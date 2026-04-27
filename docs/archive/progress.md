@@ -1,0 +1,885 @@
+# Narrative Maestro — 项目进度
+
+## 任务记录
+
+### 2026-04-27 | LLM 决议大调整：放弃 Claude，Phase 1 转向 DeepSeek + Kimi + GLM + LiteLLM
+
+**背景**：用户指出 Claude API 太贵，开发期需省成本；且产品面向中文创作者，DeepSeek / Kimi / GLM 中文语感更契合且价格远低于 Claude。决议：
+
+1. **Phase 1 LLM 范围调整**：
+   - ❌ 放弃 Anthropic Claude 家族（Opus 4.7 / Sonnet 4.6 / Haiku 4.5）
+   - ✅ 接入 DeepSeek（V3 / R1）+ Moonshot Kimi（v1-8k / 32k / 128k）+ 智谱 GLM（4 / 4-flash / 4-plus）三家中文优化模型
+   - Anthropic Claude / GPT / Gemini 留 Phase 2 评估
+2. **Gateway 实现层**：内部用 LiteLLM 适配 OpenAI 兼容协议，封装多 provider 差异；不依赖 LiteLLM Router/Proxy 高级能力
+3. **路由表全替换**（llm-gateway-spec.md §6.2）：
+   - 重模型：`writer_chapter_draft` → kimi-v1-128k / `reviewer_structural` → deepseek-reasoner / `director_verify` → deepseek-reasoner / `import_analysis` → kimi-v1-128k
+   - 中模型：`reviewer_textual` → deepseek-chat / `graphbuilder_extract` 节点段 → deepseek-chat / `director_translate` → deepseek-chat / 主归属推断 → glm-4
+   - 轻模型：`graphbuilder_extract` 关系段 → glm-4-flash / Story Arc 摘要 → glm-4-flash / 节奏度量解释 → glm-4-flash
+   - 扩展：`extension_stylist` → deepseek-chat（默认）
+4. **降级策略调整**：
+   - 仅家族内降级（DeepSeek reasoner→chat / Kimi 128k→32k→8k / GLM plus→4→flash）
+   - 不跨家族降级（避免家族切换的 prompt 适配差异 + 计费混乱 + 合规行为不同）
+   - 跨家族切换走层 5 用户介入路径
+5. **计费规则调整**（quota-billing.md §1）：
+   - 移除 Claude 特有的 `cache_creation_tokens × 1.25`
+   - 改 `cache_read_tokens × 0.1` 为 DeepSeek `prompt_cache_hit_tokens × 0.1`（仅 DeepSeek）
+   - Kimi / GLM 当前无公开 prompt cache 接口，按 input 全额计费
+   - 项目月度成本上限默认 $20 → ¥30（DeepSeek + Kimi + GLM 单价远低于 Claude）
+
+**落地范围**（约 30+ 处编辑跨 9 份文档）：
+- `architecture.md`：§11 全章重写（§11.1 LLM 范围 / §11.3 任务分层 / §11.4 家族内降级 / §11.5 摘要）+ §4.2 LLM Gateway 服务声明
+- `phase1-scope.md`：§1.3 不做的事 / §4.3 LLM 接入 / §5.16 L2 LLM 调用层 / §5.18 计量与限额 / §6.1 Phase 2 留项
+- `backend/services/llm-gateway-spec.md`：§1 实现层选型 / §5.2 层 3 家族内降级 / §6.2 路由表 / §7.2-7.4 多家族 key 池 / §8.1 TokenUsage / §10 边界 / §11 Phase 2 演进
+- `backend/services/context-orchestrator-spec.md`：§5.1.1 预算分层（重/中/轻模型示例）
+- `backend/agents/stylist-spec.md`：§2.1 设计动机 / §3.4 model_override / §3.7 模型选择能力
+- `cross-cutting/quota-billing.md`：§1 token 计费粒度 + 三家定价对照 / §2 降级模型计价 / §5 内测期占位
+- `cross-cutting/content-safety.md`：§1 L2 LLM 调用层（generic content_filter 描述）
+- `implementation-plan.md`：M1.A.12 LLM Gateway 简化版（DeepSeek-V3 起步 + LiteLLM）/ M3.A.05-06 五层兜底 + 路由表 / 外部依赖（DeepSeek M1 + Kimi/GLM M3）/ 风险登记 R1
+- `CLAUDE.md`：技术栈 LLM 行
+
+**Phase 1 边界保持不变**：
+- 流式 SSE / 五层兜底 / 平台 key 池 / BYOK 内部化 / 4 类配额 / 计量限额 — 接口契约与实现策略不动
+- LiteLLM 仅是适配工具，本系统的 §3 接口契约 / §5 兜底链 / §6 路由表 / §8 监控仍由 Gateway 自行实现
+
+**风险**：
+- LiteLLM TS SDK 若不稳定可降级为直接 fetch OpenAI 兼容协议（M1.A.12 风险预案）
+- DeepSeek / Kimi / GLM 内置内容过滤更严，可能触发更多 L2 拦截 → 由 Director 转译用户调整大纲 / 细纲
+
+### 2026-04-27 | 文档体系按方案 B 重新整理归类（前后端分离 / 层级分离 / 模块分离）
+
+**背景**：用户指出现有文档平铺在 `docs/` 下没有层级感；前端 spec 全埋在 `architecture.md §10`；横切关注点（W+ / 合规 / 计量 / Gitea / i18n）也散在 architecture 各处。提出三方案后选择方案 B（中量：子目录归类 + 拆 architecture 关键块）。
+
+**最终目录结构**（新增 README.md + 8 份新拆文档）：
+
+```
+docs/
+├── README.md                              文档导航（新建）
+├── architecture.md                        系统总架构（瘦身：1800+ → 1138 行）
+├── phase1-scope.md / implementation-plan.md
+├── backend/
+│   ├── agents/{director,writer,reviewer,graphbuilder,stylist}-spec.md
+│   ├── services/{context-orchestrator,llm-gateway}-spec.md
+│   └── data/{eventstore-spec,data-model}.md
+├── frontend/{editor-and-author-mode,pwa-offline}.md
+├── cross-cutting/{concurrency-w-plus,content-safety,quota-billing,git-governance,i18n-and-error-codes}.md
+├── archive/{design-discussions,progress}.md
+└── market-research/
+```
+
+**落地动作**：
+
+1. **Step 1 物理移动**（git mv + mv）：5 agent + 2 service + 1 data spec → backend/；design-discussions + progress → archive/；新建 frontend/ + cross-cutting/ 目录
+2. **Step 1 引用更新**：
+   - Pass 1 sed：所有 `docs/xxx-spec.md` 完整路径形式 → `docs/<新目录>/xxx-spec.md`
+   - Pass 2 sed：spec 间 backtick 互引按目录关系加相对路径前缀（`../services/` / `../data/` / `../agents/` / `../../`）
+3. **Step 2 拆 architecture 横切关注点**（5 份新文档）：§11.5 计量限额 / §8.9 内容合规 / §12.6 Gitea 治理 / §10.10 i18n / §8.8 W+ 并发 → `cross-cutting/`
+4. **Step 3 拆 architecture 前端 + 数据模型**（3 份新文档）：§10.9 PWA / §10.8.3+§10.8.4 章节编辑 → `frontend/`；§12.1-§12.5 数据模型 → `backend/data/data-model.md`
+5. **Step 4 architecture 收口**：每个被拆章节在原位留**指针 + 5-7 行摘要**；重写 §13 文档关系按新目录结构（5 子节）
+6. **Step 5 文档导航**：新建 `docs/README.md`（按问题找文档表 + 维护原则 + 编码期对照清单）
+
+**核心收益**：
+- architecture.md 从 1800+ 行瘦身到 1138 行；剩余内容下沉到 8 份独立 spec
+- 每个决议都有**唯一真相源**（spec 文件），architecture 仅保留指针 + 摘要
+- 目录层级清晰体现三分离：前端 vs 后端 / Agent vs 服务 vs 数据 / 模块 vs 横切
+- 跨文档引用用相对路径（IDE 跳转友好）
+
+**执行风险与缓解**：
+- Edit 长 old_string 字符级精确匹配（全/半角括号）易出错 → 改用 Python 脚本按章节标题定界提取，零字符级匹配
+- 拆出后引用断裂 → spec 顶部声明真相源 + 关联章节；架构层留指针；用相对路径让 IDE 跳转友好
+
+### 2026-04-27 | 起草 implementation-plan.md（编码迭代级排期文档）
+
+**背景**：用户指出 phase1-scope.md 粒度太粗，无法指导每轮迭代（缺任务粒度 / 依赖关系 / 工日估算 / DoD / 风险登记 / 外部依赖跟踪 / 架构骨架→模块映射）。phase1-scope.md 的职责是范围硬边界，不应承担排期。决议：另起 `docs/implementation-plan.md` 承接迭代级排期。
+
+**新文档结构**（568 行）：
+- §0 文档定位（与 phase1-scope.md 职责区分）
+- §1 整体路线（Phase 1 总工期 225 PD ≈ 22.5 周，2 人团队历时 ≈ 5.5 个月）
+- §2 任务粒度约定（单 task ≤ 3 PD / 编号 `M{N}.{Track}.{seq}` / 状态标记 5 种 / 任务卡字段）
+- §3 外部依赖与 blocker（Anthropic key 池 / Gitea / GitHub / 域名 / 备案 / 法务 / PostHog / 对象存储 8 项）
+- §4 **M1 详细任务清单**（30 task / 62 PD）
+  - Track A 后端基座 12 task / 23 PD
+  - Track B 核心 Agent 骨架 5 task / 12 PD
+  - Track C 前端基座 10 task / 19 PD
+  - Track D DevOps + 测试 4 task / 8 PD
+  - 每个 task 含描述 / 依赖 / DoD / 风险
+- §5-§8 M2-M5 PoR 任务清单（粒度递减，临近启动时再细化到 §4 模板粒度）
+- §9 Sprint 流程模板（每周节奏 / 任务认领 / 阻塞上报 / 范围变更）
+- §10 风险登记册（10 项已知风险）
+- §11 与其他文档关系
+- 附录 A：M1 任务依赖图（文字版 + 关键路径）
+
+**与其他文档的协作模型**：
+- `phase1-scope.md` = 范围硬边界（做什么 / 不做）
+- `implementation-plan.md` = 怎么做 / 谁先谁后 / 多久（每周 sprint 实时维护）
+- `progress.md` = 已发生的进度日志（事后追加）
+- `architecture.md` + `*-spec.md` = 实现真相源（task 描述里所有"按 §X.Y 实现"指向这些）
+
+**关键工期估算**：M1 6.5 周 / M2 5 周 / M3 3.5 周 / M4 4 周 / M5 3.5 周 = Phase 1 总 22.5 周（含每个 M 内嵌 20% 缓冲）。M1 已细化到 task 粒度，M2-M5 PoR 粒度临近时再细化（避免过早精算 + 工期估算偏差）。
+
+**`phase1-scope.md §9` 同步**：进度追踪指针改为指向 implementation-plan.md（任务排期）+ progress.md（已发生日志）双轨。
+
+### 2026-04-27 | P2 缺口闭环 3/3（导出格式归属 / 灵感离线合并 / i18n 全栈预埋）
+
+**背景**：P0 + P1 全闭环 + 跨文档终审完成后，按计划补 P2 三项次要决策。
+
+#### P2-1 导出格式归属
+
+**拍板**：**全后端 API 实现，前端只触发 + 下载**
+
+理由：
+- DOCX 二进制 → 服务端 `docx` lib 或 pandoc 子进程更稳；前端不可靠
+- AI 生成内容标识必须服务端注入防篡改
+- 项目 zip 含 git bundle，前端拿不到 git 数据
+- 大型导出走 SSE / chunked transfer 避免内存爆
+- 统一计费监控
+
+接口：
+- `POST /chapters/{id}/export?format=md|docx` chunked stream
+- `POST /volumes/{id}/export?format=md|docx&pack=zip` chunked stream
+- `POST /projects/{id}/export?format=zip` SSE 流式
+
+落地：`architecture.md §9.5.1` 新 + `phase1-scope.md §5.12` 扩展
+
+#### P2-2 灵感离线编辑合并
+
+**拍板**：**append-only + per-record last-write-wins，不做手动合并 UI**
+
+理由：灵感是流水账数据，与章节正文"精雕细琢"不同；手动合并 UI 性价比低
+
+规则：
+- 多端新增 → UUIDv7 客户端生成，独立 INSERT
+- UPDATE 冲突（revision mismatch）→ `client_updated_at` 较新方胜；败方写 EventStore `inspiration.discarded_by_remote_newer` 留痕
+- DELETE + 远端有更新 → 一次性 toast 二选一
+
+数据 schema：`inspirations` 表加 `device_id` / `client_updated_at` / `revision` 字段；`id` UUIDv7 客户端生成
+
+落地：
+- `architecture.md §10.9.6` 新（灵感离线编辑合并策略 5 子节）
+- `architecture.md §12.1.4` `inspirations` 表新增（含完整字段）
+- `phase1-scope.md §5.17` 加灵感同步规则
+- `eventstore-spec.md §4.10` 新 inspiration.* 命名空间（4 事件）
+
+#### P2-3 i18n 系统级策略（按用户参考设计 + 本项目化批判吸收）
+
+**拍板**：**架构层全栈预埋 + 单 locale（zh-CN）上线 + 全栈错误码契约堵住两个裂缝**
+
+核心两条路线：
+1. **前端类型驱动 + 真相源**：`src/i18n/zh-CN.ts` SoT；`TranslationKey = NestedKeyOf<typeof zhCN>`；后续语言 `Record<TranslationKey, string>` tsc 强制对齐
+2. **全栈错误码契约**（关键 — 堵住业务/API 层 + 后端 detail 两个常见架构裂缝）：
+   - **裂缝 A 前端 API/hook**：`ApiError(errorCode: TranslationKey, params, httpStatus, logMessage?)`；组件层 catch 后 `t(e.errorCode, e.params)` 翻译
+   - **裂缝 B 后端 Hono**：`AppError(code, params, httpStatus, logMessage?)`；全局 `onError` 仅返回 `{error_code, params}`，**不返回中文 logMessage**（仅落服务端日志，避免泄漏到客户端）
+   - 错误码命名 `{namespace}.{snake_case}`（与 EventStore 同形）
+   - 错误码清单集中在 `backend/src/errors/codes.ts`，与前端 `i18n/zh-CN.ts::errors.*` 双向对齐 + CI 校验
+
+强制约束：
+- 自定义 ESLint 规则 `nm/no-cjk-in-data-layer`（`api/**` + 业务 hook + Service 禁 CJK 字面量，CI 阻断）
+- JSX 强制 `t()` 包装
+- `Intl.*` 统一封装在 `utils/format.ts`，禁止散用 `toLocaleDateString`
+
+10 个本项目实际错误码样例（见 `architecture.md §10.10.4`）：`chapter.not_found` / `chapter.draft_revision_conflict` / `chapter.streaming_locked` / `quota.daily_token_limit_reached` / `quota.project_monthly_cost_limit_reached` / `llm.gateway_circuit_tripped` / `extension.disabled_by_circuit_breaker` / `content_safety.blocked` / `auth.session_expired` / `system.unknown`
+
+**用户参考设计的批判吸收**：保留核心思想（类型驱动 + 真相源 + 三层 fallback + 错误码契约），去掉照搬痕迹（`frontend/src/i18n/` 路径改 Next.js App Router 的 `src/i18n/`；删 `react-refresh/only-export-components` 因为 Vite 特性 Next.js 不强相关；上传场景例子换成本项目章节并发场景；后端 routes.py 改成 Hono onError）。
+
+落地：
+- `architecture.md §10.10` 新（i18n 系统级策略 5 子节，含错误码契约 + 错误码样例 + Phase 1 范围划线）
+- `phase1-scope.md §1.3 / §4.2 / §5.19 / §6.1 #6` 4 处更新
+  - §1.3 「❌ 多语言支持」改 「❌ 实际启用 locale 切换 UI（i18n 框架已预埋）」
+  - §4.2 前端栈加 i18n 预埋（自研轻量，不引 react-i18next 避免重 bundle）
+  - §5.19 新增完整 i18n 预埋决议落地
+  - §6.1 #6 多语言留 Phase 2 描述更新
+
+#### Phase 1 设计阶段全闭环
+
+✅ P0 全部 4 项 + P1 全部 4 项 + P2 全部 3 项 + 跨文档一致性审计 6 项 + P0/P1 后终审 14 处修复 = **设计阶段所有阻塞性决策已闭环**
+
+剩余非工程任务（不阻塞写代码）：
+- 算法备案（《生成式人工智能服务管理暂行办法》）
+- 用户协议 / 隐私政策起草
+
+---
+
+### 2026-04-27 | P0/P1 全闭环后跨文档终审（约 14 处一致性修复）
+
+**背景**：P1 全部 4 项闭环后，按用户要求"再做一轮终审"，重点扫 phase1-scope.md / architecture.md，并 spawn Explore subagent 并行扫其他 8 份 spec + 2 份历史归档。
+
+#### 主对话扫到的真冲突（修复 14 处）
+
+**phase1-scope.md（6 处）**：
+1. **§6.1 #7「移动端 native app / PWA」** vs §5.17 PWA 已 Phase 1 → 拆为「移动端 native app（PWA 离线已在 Phase 1 §5.17 落地）」
+2. **§7 决策回溯**只到 2026-04-25 → 补 2026-04-27 四行（P0 闭环 / P1 闭环 / PWA 加入 Phase 1）
+3. **§5.5 EventStore 事件名** `stylist_polish_rejected` / `extension_disabled_by_circuit_breaker` → 改新格式 `stylist.polish_rejected` / `extension.disabled_by_circuit_breaker`
+4. **§5.14 事件示例** `chapter_metadata_updated` 等 4 个 → 改新格式 `chapter.metadata_updated` / `outline.node_updated` / `plotline.updated` / `rules.updated`
+5. **§5.16 `content_safety_blocked`** → 改 `content_safety.blocked`
+6. **§5.18 `cost_threshold_reached`** → 改 `cost.threshold_reached`
+
+**architecture.md（6 处）**：
+1. **Line 780** 4 个 PATCH 事件名旧格式 → 改新格式
+2. **Line 826** `content_safety_blocked` → 改新格式
+3. **Line 1034** `chapter_status_changed` → 改 `chapter.status_changed`
+4. **Line 1079** `chapter_draft_discarded` → 改 `chapter.draft_discarded`
+5. **Line 1231** `EventStore.llm_call_succeeded` → 改 `EventStore.llm.call_succeeded`
+6. **§13 文档关系**：stylist-spec 描述补失败兜底；eventstore-spec 描述命名空间数 11 → 12（新增 extension）+ 事件 kind 35+ → 40+
+
+**eventstore-spec.md（1 处）**：
+- §4.6.1 extension.* 错误地嵌套在 §4.6 llm.* 子节下 → 提为独立 §4.7（content_safety 顺延 §4.8，import 顺延 §4.9）
+
+**reviewer-spec.md（1 处）**：
+- §12 文档关系 Stylist 行：补「F2 失败兜底降级到 Writer 原 DRAFT，Reviewer 照常审核 DRAFT 不感知失败链路」
+
+#### subagent 报告误报 / 历史归档无需处理
+
+- design-discussions.md 行 57 「模板作为第一优先级」→ 实际行 57 已是 📌 后续更新指针，C1-C4 决议明确"模板不作正式审核基线"——subagent 误报
+- progress.md 行 382 命名规范 → 历史归档不回写
+- llm-gateway-spec §8.4 / reviewer-spec §3.6 / eventstore-spec §4.6.1 三项小建议已在主对话补全
+
+#### 终审结论
+
+✅ Phase 1 全部 9+1 份 spec 文档（含 eventstore-spec）跨文档一致性达成；事件命名规范全文统一新格式（`{namespace}.{verb}_{past_tense}`）；P0 + P1 决议落地无残留旧措辞。
+
+✅ 工程类阻塞项零残留；Phase 2 留项清单清晰（28 项，含 PWA 已勾掉移到 Phase 1）。
+
+### 2026-04-27 | P1 缺口闭环（EventStore / Gitea / 计量限额 / Stylist 失败兜底——4/4 全闭环）
+
+**背景**：上一轮闭环全部 P0 后，按计划继续 P1 缺口（阻塞 Phase 1 上线）。本会话完成 4/4：EventStore schema + 事件版本演进（P1-1）、Gitea 治理（P1-2）、计量与限额具体策略（P1-3）、Stylist 失败兜底（P1-4）。Phase 1 上线前的工程类阻塞项全部解除（剩下 2 项是法务/运营：算法备案 + 用户协议/隐私政策）。
+
+#### P1-3 计量与限额具体策略（4 决议项）
+
+| 决议项 | 拍板结果 |
+|---|---|
+| **Q1 Token 计费粒度** | 4 类 token × 系数：input × 1.0 / output × 1.0 / cache_read × 0.1 / cache_creation × 1.25；失败 partial token 仍计入；BYOK Phase 1 不开放给客户（仅运维内部使用），按官方 API 调用模式收费 |
+| **Q2 降级模型计价** | 按实际执行模型计价（Opus→Haiku 降级则按 Haiku 4.5 单价收）；前端弹「本次使用降级模型，按 X 单价计费」；EventStore `llm_call_succeeded` 已含 `fallback_path`，财务可追溯 |
+| **Q3 软/硬上限触发动作** | 用户日 token（软）：50% 无提示 / 80% toast / 100% 阻塞 + 弹对话框；不允许自助突破；次日 00:00（user.timezone）reset。项目月度成本（软）：80% toast / 100% 阻塞 + 弹对话框；用户可自助 $0-$200，超 $200 联系客服。项目数 / 存储（硬）：阻塞「新建」动作，已有内容只读保留 |
+| **Q4 内测期占位** | 用户日 token：input 500K + output 100K；项目数：5 / 用户；存储：500 MB / 用户；项目月度成本默认 $20。全部标注「placeholder, MVP 后真实数据校准」 |
+
+**存量保留原则**：任何上限触发都不删除已生成内容（章节正文 / 草稿 / 大纲 / 图谱 / 版本历史全保留），仅阻塞"产生新消耗"动作。
+
+**落地编辑（约 7 处）**：
+- `architecture.md §4.2`：Quota Service 描述细化 + 指向 §11.5
+- `architecture.md §11.4`：自动降级行追加"按实际执行模型计费"标注
+- `architecture.md §11.5` 新增（5 子节）：Token 计费粒度 / 降级模型计价 / 软上限触发动作 / 存量保留原则 / 内测期配额占位
+- `architecture.md §12.1.0`：`quota_records` 表扩字段（input/output/cache_read/cache_creation 4 类 token 分项 + cost_consumed_usd + warn_threshold_reached / hard_limit_reached + period_start 标 user.timezone）
+- `architecture.md §12.1.1`：`projects` 表新增 `monthly_cost_limit_usd`（默认 20，0-200 自助）
+- `llm-gateway-spec.md §8.1`：CostRecord cost_estimate 注释扩展（4 类系数 + 失败 partial + 降级实价）；is_byok 注释更新为"Phase 1 仅运维内部使用"
+- `llm-gateway-spec.md §8.4`：预警章节重写——区分用户日 token / 项目月成本 / 项目数 / 存储 4 类 + 三档触发动作 + 存量保留 + 事件名编码期迁移备注
+- `llm-gateway-spec.md §10`：成本预警评估行更新为"Phase 1 启用项目月度成本上限（软）+ 用户日 token 软上限"
+- `phase1-scope.md §5.1`：用量限额行简化指向 §5.18
+- `phase1-scope.md §5.18` 新增：完整 4 决议项落地
+
+#### P1-1 EventStore schema + 事件版本演进 / P1-2 Gitea 治理
+
+（上一会话已完成，详见上一轮 progress 条目；本会话主要补 P1-3 / P1-4 闭环）
+
+#### P1-4 Stylist 失败兜底（4 决议项）
+
+| 决议项 | 拍板结果 |
+|---|---|
+| **EX1 F2 处置流程** | F1（LLM 调用失败）走 Gateway 五层兜底；F2（能力校验失败）扩展层自管：自动收紧参数（`preserve_original_strength` +1 档 / `max_word_change_ratio` × 0.5）重试 1 次 → 仍失败用 Writer 原 DRAFT。理由：F2 是确定性失败，参数不变重试无意义；不无限重试避免浪费 token |
+| **EX2 用户通知** | 前端 toast「Stylist polish 校验失败（原因：XX 超限），已使用原 DRAFT 继续」；不阻塞主流程，不弹用户介入对话框（与 Gateway 五层兜底层 5 区分）；billing 视图标注 `polish_failed: true` 让用户审计成本 |
+| **EX3 熔断器粒度** | 本项目内连续 3 次失败（F1+F2 合并计数；任何 1 次成功重置 counter）→ 自动禁用本项目扩展 + 横幅「Stylist 因连续失败已禁用」+ 用户手动重启 reset；不跨项目计数 |
+| **EX4 失败配额计费** | 消耗 token 照常计入 cost_estimate；与"自动降级实价计费"哲学一致：token 已被 LLM 烧掉，不退款；F1 路径上 Gateway 内部重试也按 §11.5 规则累计 |
+
+**两类失败模式区分**：
+- **F1 LLM 调用失败**（网络 / 限流 / `AUTH_FAILED` / `CONTENT_FILTERED` / `SCHEMA_VALIDATION_FAILED` / `EMPTY_RESPONSE` / `OUTPUT_TRUNCATED`）→ Gateway 五层兜底承担，耗尽后扩展层判失败
+- **F2 能力校验失败**（字数 ±15% / 段落 ±10% / 实体名稳定 / 段落顺序稳定，4 项任一不过）→ 扩展层自管收紧重试
+
+**落地编辑（约 5 处）**：
+- `stylist-spec.md §2.7` 重写：5 子节（两类失败模式 / F2 收紧重试 / 用户通知 / 熔断器粒度 / 失败配额计费）
+- `stylist-spec.md §3.5` 微调：指向 §2.7 的处置链而不是直接说"被拒绝"
+- `stylist-spec.md §4` 边界：失败兜底条目细化（区分 F1/F2 + 熔断器粒度）
+- `phase1-scope.md §5.5`：Stylist 失败兜底条目细化（5 子项）
+- `architecture.md §4.2`：Extension Registry 行追加失败兜底语义指针
+- `eventstore-spec.md §4.6.1` 新增（5 个事件 kind）：`extension.invocation_started` / `extension.invocation_succeeded` / `extension.f1_failed` / `stylist.polish_rejected` / `extension.disabled_by_circuit_breaker`
+
+### 2026-04-27 | 跨文档一致性审计 + P0 决策缺口闭环（13+ 项决议，约 33 处编辑）
+
+**背景**：subagent 跨文档审计报告识别 6 项一致性问题（高/中/低）+ 10 项决策缺口（P0/P1/P2）。本轮按"先确认现状再讨论"节奏，逐项核对、讨论、落地全部 P0 + 全部一致性问题；P1 / P2 缺口留下次会话处理。
+
+#### 一、跨文档一致性审计（6 项处理结果）
+
+| # | 严重度 | 问题 | 处理 |
+|---|---|---|---|
+| 1 | 高 | Reviewer 维度 8→9 残留 in 历史归档（design-discussions.md / progress.md） | A 方案：保留历史 + 加 📌 后续更新指针；design-discussions.md 12 处 + progress.md 3 处 |
+| 2 | 高 | 扩展点措辞不一致（"预留" vs "声明不实现"）+ stylist-spec 内部矛盾 | 5 处统一为"5 个扩展点抽象基类 + 执行管线 Phase 1 全建；仅 post_draft 注册实例，其他 4 个 noop 通过"（方案 Y） |
+| 3 | 高 | LLM 模型范围 in llm-gateway-spec | **误报**——§10 第一条已明确 |
+| 4 | 中 | graph_patch_* 事件名一致性 | **误报**——所有文档已统一 |
+| 5 | 中/低 | draft_substate 单一真相源 | **误报**——architecture §5.4 已是源，writer-spec 3 处显式引用 |
+| 6 | 低 | "不做/预留/留 Phase 2"措辞混用 | subagent 方向错——三种措辞各有合理语义；真正问题是 context-orchestrator-spec §9 P0-3 漏改的 1 处矛盾，已修复 |
+
+**A 方案规范**：design-discussions.md / progress.md 是工程历史归档，不回写旧条目；被后续决议覆盖时加 `**后续更新（YYYY-MM-DD｜决议名）**：...` 指针指向最新真相源。
+
+#### 二、P0 决策缺口闭环（3 项 = 26 个子决议）
+
+**P0-1 章节并发编辑冲突处理 — W+ 方案**
+
+- 决议：PG 行级乐观锁 + Git fast-forward + 字段级 PATCH + 冲突 b 弹窗
+- 4 张表加 `revision: int`：`chapters` / `outlines` / `rules` / `plotlines`
+- `DRAFTING.streaming` 期间 Valkey 短租约（唯一悲观锁场景，30s + 10s 续期）
+- "同行不同字段"也会触发冲突（明确与飞书级 OT/CRDT 的差距，留 Phase 2）
+- 冲突 UI = 弹窗对比 + 3 按钮（保留本端 / 接受对端 / 手动合并）
+- 落地：`architecture.md §5.4` 引用 + `§8.8` 新章节（5 子节）+ 4 张表 schema 加 revision；`phase1-scope.md §5.14` 新章节
+
+**P0-2 前后端状态同步 — D1-D7 + A1-A6 共 13 项决议**
+
+数据流层（D 系列）：
+- D1 流式 chunk → DRAFTING.done 一次 commit；流式期靠 EventStore（与 LLM Gateway 现有 chunk + sequence 设计一致）
+- D2 图谱**完全只读**（果不能倒因，新增 §6.0 派生性原则）—— 触发 phase1-scope §5.13 修订（"静态可视化 + 表单编辑" → "完全只读，修改入口在大纲/细纲/正文"）
+- D3 图谱表不加 revision（与 D2 一致）
+- D4 不做 undo/redo（Phase 1）；编辑器内字符级 undo 除外
+- D5 React Query / TanStack Query 管服务端状态 + Zustand 管 UI 状态
+- D6 SSE + EventEnvelope 抽象（业务事件层与传输层解耦）；Phase 2 协同编辑场景**新增** WebSocket 通道并存而非替换
+- D7 章节编辑三层保护：L1 localStorage（节流 5s）+ L2 服务端 `draft_content_temp` 字段 + L3 用户主动 commit；多 tab 走 `draft_revision` 独立乐观锁；4 个版本 API（GET versions / GET version / GET diff / POST revert）
+
+UI/交互层（A 系列，章节编辑器）：
+- A1 编辑入口：USER_REVIEW + APPROVED；章节审阅区右上角 `[编辑章节正文]`
+- A2 编辑器：**TipTap**（基于 ProseMirror，WYSIWYG markdown，类 Word 体验，默认隐藏源码）
+- A3 草稿状态指示：进入横幅 + 编辑器右上角 Google Docs 风格指示器
+- A4 退出/保存 UI：工具栏三按钮（保存版本 / 丢弃 / 退出编辑） + 三选项弹窗
+- A5 多 tab 冲突弹窗：左右对比 + 3 按钮（用本端覆盖 / 接受对端 / 稍后处理）
+- A6 状态机过渡：默认 commit 不改 status；永久 toggle `[ ] 保存后重新提交审核`（默认 off + 启发式建议自动勾选 + commit 后重置）控制是否回 REVIEWING
+
+落地：
+- `architecture.md`：§6.0 派生性原则（新）+ §5.4 状态过渡 + §8.8.1 数据分层表（章节草稿行 + 图谱行修订） + §10.5 图谱完全只读 + §10.8 前后端状态同步协议（新章节，4 子节） + chapters 表 schema 加 4 字段（draft_content_temp / draft_revision / draft_session_id / draft_updated_at）
+- `phase1-scope.md`：§4.2 状态行（+ React Query / + TipTap） + §5.10 加 4 个版本 API + 三层保护说明 + §5.13 章节审阅区"含编辑模式" + 知识图谱区"完全只读" + §5.15 章节编辑器 UI 新章节（A1-A6 决议）
+
+**P0-3 内容合规审查 — 4 层防御 + ContentSafetyService**
+
+- C1 分层防御（L1 用户输入端 / L2 LLM 调用层 / L3 用户 commit / L4 用户举报通道）
+- C2 新建 `ContentSafetyService`（普通服务，非 Agent；YAML 黑名单 + Aho-Corasick < 5ms + 命中位置返回）
+- C3 修正 graphbuilder / stylist spec 甩锅措辞："不做内容合规审核（那是 ContentSafetyService）；不做质量审核（那是 Reviewer）"
+- C4 content_filter 拦截后 4 种产品流程（聊天 / Writer / Reviewer&GraphBuilder&Stylist / commit）
+- C5 法律/政策清单（用户协议 / 隐私政策 / AI 生成标识 / 用户举报通道 / **算法备案 = P1 阻塞上线**）
+- C6 核心黑名单粒度：几十个最高敏感词（未成年 X / 暴恐 / 政治敏感）
+- + 敏感词高亮标注：TipTap `content-safety-warning` mark（红色波浪线 + tooltip + 命中位置自动 apply）
+
+落地：
+- `architecture.md §4.2` 服务层加 ContentSafetyService + `§8.9` 内容合规与平台责任新章节（3 子节）
+- `graphbuilder-spec §47` 修正措辞 + `stylist-spec §182` 修正措辞
+- `llm-gateway-spec §4.2` content_filter 行加引用 §8.9.2
+- `phase1-scope §5.16` 新章节 + `§6.1` 加 Phase 2 留项 4 行（25-28）+ `§6.2` 删除"本地敏感词检查"（错误归类）
+
+#### 三、改动累计
+
+约 33 处编辑跨 8 份文档：
+- `architecture.md`：10 处（§5.4 / §6.0 新 / §8.8 新 / §8.9 新 / §10.5 / §10.8 新 / §4.2 / 4 张表 schema 加 revision / chapters 表加 4 字段）
+- `phase1-scope.md`：8 处（§4.2 / §5.10 / §5.13 / §5.14 新 / §5.15 新 / §5.16 新 / §6.1 / §6.2）
+- `design-discussions.md`：12 处历史指针
+- `progress.md`：3 处历史指针
+- `graphbuilder-spec.md`：1 处措辞修正
+- `stylist-spec.md`：2 处措辞修正
+- `llm-gateway-spec.md`：1 处引用
+- `context-orchestrator-spec.md`：1 处 P0-3 漏改修复
+
+#### 四、Phase 2 演进决议（已写入文档，待 Linear 跟踪）
+
+新增 Phase 2 演进项（散落在多个 spec 的 Phase 2 表）：
+- 字段级 OT/CRDT（多 tab 同字段不冲突，Yjs / ShareDB）
+- 多人实时协作（Presence + 协同光标，WebSocket 通道与 SSE 并存）
+- 真正的自动版本保存（USER_REVIEW 状态变化 / 作者编辑 1-5 分钟节奏）
+- 离线编辑同步（CRDT 天然支持）
+- 图谱定位回源头工作台
+- 付费云内容安全 API（阿里云 / 腾讯云天御）
+- GDPR / 跨境数据合规
+- 实时编辑期内容合规检查（节流高亮）
+- AI 生成内容隐式水印（zero-width characters）
+
+建议补 Linear issues `NARM-17 ~ NARM-25` 系列跟踪。
+
+#### 五、遗留 P1 / P2 缺口（待下次会话处理）
+
+**P1 缺口**（4 项，阻塞 Phase 1 上线）：
+1. EventStore schema + 事件版本演进策略
+2. Gitea 治理（仓库命名、分支策略、commit 规范、谁来 commit、何时 tag、冲突处理）
+3. 计量与限额具体策略（token 计费粒度 / 降级模型计价 / 软上限触发动作 / 内测期定价占位）
+4. Stylist 失败兜底（结构校验拒绝后是重试 / 降级原 DRAFT / 通知用户）
+
+**P2 缺口**（3 项，可在实现期补）：
+1. 导出格式归属（后端 API vs 前端实现）
+2. 灵感离线编辑合并策略
+3. i18n 系统级策略
+
+#### 六、需要外部跟踪的事项
+
+- **算法备案**（《生成式人工智能服务管理暂行办法》）—— 法务/运营任务，工程不参与，但 **Phase 1 上线前必须完成**（P1 阻塞）
+- **用户协议 / 隐私政策起草** —— 法务/运营任务，Phase 1 上线前必须完成
+
+### 2026-04-25 | P0-3：Phase 1 Scope 落地 + SaaS 优先 + 4+N 可插拔扩展 Agent 编制
+
+**背景**：完成 P0-1 / P0-2 后用户决定推翻"先做单机版"原计划，**改为 SaaS 优先**——理由是 SaaS → 单机版迁移成本反而更低 + 需要获取用户数据。同时把 BYOK 从用户面向能力降级为内部 admin 工具。在 Phase 1 待定项决策过程中，用户决定**做 Stylist 但要做成可插拔的 Agent**，原因是不同模型对中文风格各有特色。这两个决策合并触发架构升级：从 5 Agent 固定编制升为 **4 核心 + N 可插拔扩展** 编制。
+
+**核心决策清单（按用户回应顺序）**：
+
+1. **SaaS 优先**：内测期免费收集用户数据 → 后续双轨定价测试；SaaS → 单机迁移成本可控
+2. **BYOK 不暴露给用户**：仅运维内部使用（管理多渠道 key 池）；用户全部走平台官方 key 池
+3. **多租户隔离方案 1**：行级隔离 `tenant_id` + PostgreSQL Row-Level Security + ORM Repository 双重防御
+4. **用户系统**：邮箱登录 + 用户名+密码登录都支持；OAuth 留 Phase 2
+5. **Git SaaS 化**：内部部署 Gitea（Apache 2.0）；isomorphic-git HTTP 读写
+6. **商业化节奏**：先邀请内测免费 → 严格控量 → 后续双轨定价测试
+7. **用量限额**：每用户每日 token 软上限（具体值 MVP 后测试敲定）
+8. **埋点方案**：PostHog 自托管（数据完全在手 + 国内访问稳定 + 比自研 events 表节省 1-2 月）
+9. **API 鉴权**：Session-based（cookie）+ CSRF；JWT 留 Phase 2
+10. **流式多实例**：sticky session（nginx ip_hash）；消息总线留 Phase 2
+11. **CI/CD**：GitHub Actions + 仅 staging 一套（内测期）+ 自动 migration
+12. **测试**：vitest + 数据库统一走 testcontainers + Playwright + 核心 90% 覆盖
+13. **模板系统**：硬编码 5 个默认题材模板（玄幻 / 仙侠 / 都市 / 历史穿越 / 现代言情甜宠），基于网文搜索调研选定
+14. **Stylist 可插拔扩展架构**：完整框架（Extension Registry + 5 扩展点）；Stylist 是首个实例注册到 `post_draft`；用户可启用 / 禁用 / 选模型；项目级粒度
+15. **移动端**：响应式最低限度 + 灵感记录（自由文本，离线缓存→联网同步）+ 章节阅读 + 审核报告 + 与 Director 交互做 review 决策；语音转文字留 Phase 2
+16. **Writer 章节内工具调用**：Phase 1 不做，预留接口；Phase 2 做（NARM-15 跟踪）
+17. **AI 调用 replay**：Phase 1 仅简化版（章节历史 + 审核报告 + git diff + EventStore 时间线）；完整 replay 留 Phase 2
+18. **导入导出**：md / docx / txt 导入；md / docx 导出；epub / pdf 留 Phase 2
+19. **图谱可视化**：vis.js 或 sigma.js 静态力导向图；编辑走表单
+20. **成本浮窗**：右上角
+
+**落地改动**：
+
+#### 架构升级（architecture.md）
+
+- §2.1 加 SaaS 形态描述与迁移成本评估
+- §3 系统总览 PlantUML 升级：加 Auth Service / Tenant Service / Extension Registry / Analytics（PostHog 自托管）/ Quota Service；CoreAgents 与 ExtAgents 拆为两个 package；DataLayer 加 Gitea / PostHog；前端流加 SSE
+- §3 增加多租户隔离原则（RLS + ORM 双重防御 + session 变量注入）
+- §4.1 编制从"5 Agent 固定"升为"4 核心 + N 可插拔扩展"；明确 5 个扩展点（Phase 1 仅 post_draft）
+- §4.1.1 协作矩阵 Stylist 列填充（"post_draft 扩展点"）；五条关键时序约束（新增第 5 条 Stylist 在 GraphBuilder 之前介入）
+- §4.2 服务层加 Auth / Tenant / Extension Registry / Analytics / Quota 五个新服务
+- §11.1 BYOK 改为"仅运维内部使用"
+- §12.1.0 新增 5 张身份与多租户表（users / tenants / tenant_members / quota_records / extension_agent_configs）
+- §12.1 全表 tenant_id + RLS policy 全局约束声明
+- §13 专项文档映射加 stylist-spec.md + phase1-scope.md
+
+#### LLM Gateway 改动（llm-gateway-spec.md）
+
+- §3.1 LLMRequest TaskKind 加 `extension_${string}` 模板
+- §5.2 层 5 用户介入路径去掉"切 BYOK"，改为"手动换模型 / 跳过 / 稍后重试 / 联系客服"
+- §6.2 路由表加 `extension_stylist → Sonnet 4.6`
+- §6.3 ModelRoutingConfig 删除 byok_keys / default_provider 字段
+- §6.4 路由解析简化（用户层不指定 provider）
+- §7 整章重写：从"双轨"改为"平台 key 池 + BYOK 内部使用"
+- §10 Phase 1 边界更新（BYOK 不暴露 + 多实例流式 sticky session）
+- §11 Phase 2 演进表加"高级用户 BYOK 入口"
+
+#### 新建 stylist-spec.md（约 380 行）
+
+- §2 可插拔扩展 Agent 框架（5 扩展点 + 注册机制 + 配置接口 + 能力声明 + 执行管线 + 失败兜底）
+- §3 Stylist 首个扩展实例（角色定位 + 工作流位置 DRAFT→Stylist→GraphBuilder→Reviewer + 输入基线 + StylistConfig + 输出契约 + 与 Reviewer 协作 + 模型选择能力）
+- §4 Phase 1 边界 / §5 Phase 2 演进 / §6 文档关系
+
+#### 同步其他 spec
+
+- `context-orchestrator-spec.md §3.1` TaskKind 加 `extension_${string}`
+- `context-orchestrator-spec.md §4.2` 加 Stylist 行 + 可插拔扩展兜底行
+- `reviewer-spec.md §3.2` sequence diagram 加 post_draft 扩展点查询 + Stylist polish + 结构对比校验步骤
+- `reviewer-spec.md §12` 引用关系加 stylist-spec.md
+- `writer-spec.md §3.2` 加 Writer 与扩展 Agent 关系说明（Writer 不感知扩展，编排由 Director 承担）
+
+#### 新建 phase1-scope.md（约 600 行）
+
+- §1 产品形态（SaaS 优先 + 内测目标 + 不做的事）
+- §2 五个里程碑 M1-M5（按端到端流程切分）
+- §3 Agent 编排 4+N
+- §4 技术栈与基础设施
+- §5 已确定的需求清单（13 大类 100+ 项打勾）
+- §6 明确不做的事项（Phase 2 留项 24 个 + 完全不做 7 个）
+- §7 关键决策回溯时间线
+- §8 范围变更流程
+- §9 进度追踪与 Phase 1 完成定义
+
+#### Linear 跟踪
+
+- NARM-15：[Phase 2] Writer 章节内工具调用（tool_use 流式协议）—— 跟 P0-2 决策对齐
+- NARM-16：[Phase 2] 可插拔扩展 Agent 框架演进（启用更多扩展点 + 内置扩展实例）—— 跟 Stylist 决策对齐
+
+**PlantUML 验证**：architecture 6 张（含升级的系统总览）+ stylist 1 张（可插拔扩展执行管线 activity diagram）+ reviewer 1 张（sequence 加 Stylist 步骤）+ writer 2 张 + graphbuilder 1 张 + llm-gateway 1 张 = 12 张全量通过。
+
+**对外影响**：
+- Phase 1 范围 lock（任何加 feature 必须先改 phase1-scope.md）
+- 4+N Agent 编制成为长期架构原则（不仅 Stylist，未来所有"非核心"功能都走可插拔扩展）
+- 多租户 + RLS 是数据层硬约束（任何新表都要带 tenant_id）
+
+**Phase 1 编码顺序建议**（不在 scope 文档强制）：
+- M1 起步：用户系统 + 多租户基础 + 单项目最小流程
+- M2：完整审核 + 图谱
+- M3：Stylist + 可插拔框架
+- M4：导入 + 移动端
+- M5：成本 + 运维
+
+### 2026-04-25 | P0-2：LLM Gateway spec 撰写
+
+**背景**：架构 §11 之前只有"多模型接入原则 + 模型路由层 + 轻重分层 + 成本可见性"四节系统级声明，但 Gateway 自身没有完整 spec——所有 Agent 都说"调用 LLM"，但 LLM 调用链路、重试、流式、兜底都没规约。本轮补齐。
+
+**用户决策（5 项）**：
+
+1. **流式输出**：必须支持流式（SSE 协议）——Writer 章节生成等直面用户的场景需要流式
+2. **重试策略**：有次数上限、不盲目重试、按返回信息主动纠错；超限熔断告警；**必须有兜底恢复方法**，不能告警就完事
+3. **模型路由**：方案 D（系统默认 + 用户按 task_kind 全局覆盖）；Phase 2 才接跨家族
+4. **BYOK**：默认走平台官方 key 池（多渠道路由保稳定），同时暴露 BYOK 接口
+5. **监控**：实时显示 token / 成本 / context 容量于前端右上或右下浮窗
+
+**Phase 1 默认路由表（11 项 task_kind）**：
+
+- **Opus 4.7（重，4 项）**：`writer_chapter_draft` / `reviewer_structural` / `import_analysis` / `director_verify`
+- **Sonnet 4.6（中，4 项）**：`reviewer_textual` / `graphbuilder_extract`（节点段） / `director_translate` / 主归属推断
+- **Haiku 4.5（轻，3 项）**：`graphbuilder_extract`（关系段） / Story Arc 摘要 / 节奏度量解释
+
+**落地改动**：
+
+- **新建 `docs/backend/services/llm-gateway-spec.md`**（约 470 行）：
+  - §1 文档定位 / §2 服务定位（核心角色、非目标、与其他服务边界）
+  - §3 调用接口（同步 + 流式 SSE 协议 + 心跳 + 断线重连）
+  - §4 重试与主动纠错（9 类错误的针对性策略 + schema 校验失败的 prompt 增强重试）
+  - §5 **五层兜底恢复链**（含 PlantUML activity diagram）：
+    - 层 1 同模型同 provider 重试
+    - 层 2 同模型切 provider（官方 → 中转 A → 中转 B）
+    - 层 3 降级模型（Opus → Sonnet → Haiku，用户可关闭，writer 默认禁止降级）
+    - 层 4 任务切片（长章节分段、Reviewer 9 维拆 9 次、GraphBuilder 按段拆）
+    - 层 5 持久化失败 + 用户介入（切 BYOK / 换模型 / 跳过 / 离线模式）
+  - §6 模型路由（默认表 + 用户覆盖 + 路由解析流程）
+  - §7 Provider 池与 BYOK（健康度管理 + 优先级链 + 安全约束）
+  - §8 Token 与成本监控（实时 + 聚合 + 预警阈值）
+  - §9 异常事件契约（11 类 EventStore 事件 + 14 个错误码）
+  - §10 Phase 1 边界 / §11 Phase 2 演进 / §12 文档关系
+
+- **architecture.md §11 重写**（瘦身 + 修正）：
+  - 11.1-11.4 改为系统级原则陈述，细节引用新 spec
+  - **修正早期"暂不设计自动降级"决议**：Phase 1 启用模型自动降级，用户可全局关闭，writer_chapter_draft 默认在禁止降级清单
+  - 11.3 默认路由表更新为新的 11 项 task_kind 分层（与 spec §6.2 对齐）
+  - 11.4 成本可见性更新为"右上 / 右下浮窗实时展示"
+
+- **architecture.md §13** 专项文档映射加 `llm-gateway-spec.md` 行
+
+**PlantUML 验证**：architecture 6 张 + llm-gateway 1 张（五层兜底 activity diagram） = 7 张全量通过。
+
+**Phase 2 演进路径（已在 spec §11 列出）**：
+- 跨家族接入（GPT / Gemini）
+- 高级流式断线续传（sequence-based）
+- 离线降级（本地小模型 fallback）
+- 智能成本优化（prompt cache 主动管理 / 动态路由 / batch 调用）
+- 用户级跨项目预警
+
+### 2026-04-25 | P0-1：GraphBuilder spec 撰写 + 规则化对齐落地
+
+**背景**：5 Agent 中唯一缺独立 spec 的是 GraphBuilder，且原 §6.5.1 / §6.6 沿用 LLM 自评 `confidence` 字段——LLM 自评置信度有系统性过度自信偏差，不可靠。本轮决议同步处理这两个问题。
+
+**用户决策（5 项）**：
+
+1. **触发入口**：仅两路（章节路径 + 导入路径），**不开放手动全量重建**（避免新手用户把全篇炸掉）
+2. **patch 原子性**：单章一个大 `pending_patch`，内部按实体类型分段（`by_type.characters / .plot_events / ...`）；事务简单，Phase 2 NARM-5 拆并行子抽取器时只需各自填充对应段
+3. **置信度**：**不出 LLM 自评数值**；改用规则化结构化标签：`provenance` (`direct_text` / `inferred_from_context`) + `evidence_refs`（至少 1 条原文段落指针）+ `requires_review`（由规则决定）
+4. **实体对齐**：GraphBuilder 做**规则化候选对齐**（4 档 `alignment_status`：`exact_match` / `candidate_match` / `ambiguous` / `new`），不做最终判定；判断权在 Reviewer 与用户。对齐算法纯代码层（名字精确/模糊匹配 + 别名集合 + 外观重叠 + 上下文重叠）
+5. **Phase 2 平滑**：Phase 1 的 prompt 按实体类型分段 + patch schema 按 `by_type` 分段，为 NARM-5 / NARM-6 留口
+
+**落地改动**：
+
+- **新建 `docs/backend/agents/graphbuilder-spec.md`**（约 380 行）：
+  - §1 文档定位 / §2 角色定位（核心、非目标、与其他 Agent 的边界）
+  - §3 触发时机（仅两路入口 + sequence diagram + 工作流约束）
+  - §4 输入上下文基线（继承通用基线 + 附加强基线）
+  - §5 抽取职责（10 类节点 + 关系层 + prompt 内部分段 + 主归属推断）
+  - §6 规则化候选对齐（4 档状态 + 算法 + 处置规则）
+  - §7 pending patch schema（`PendingPatch` / `EntityDelta` / `RelationshipDelta` 完整 TypeScript 接口 + 生命周期）
+  - §8 证据链约定 / §9 导入路径职责 / §10 异常路径 / §11 Phase 1 边界 / §12 Phase 2 演进 / §13 与其他文档关系
+
+- **architecture.md 同步**：
+  - §6.5.1 主归属判定流程：从"置信度 + 证据指针"改为"规则化标签（`provenance` / `alignment_status`）+ 证据指针"
+  - §6.6 pending 增量机制：step 1-3 全部更新，明确"不出 LLM 自评置信度数值"+ 候选合并需用户显式确认
+  - §8.6 EventStore：统一事件名 `graph_patch_created` / `graph_patch_merged` / `graph_patch_discarded`（原 §8.6 / §12 命名不一致已修正）
+  - §12.1.2 `plot_events` 表：删 `primary_plotline_confidence` 字段；新增 `primary_plotline_provenance` + `primary_plotline_alignment_status`
+  - §12.1.3 `graph_pending_patches` 表：重写为 `source` + `by_type` (jsonb) + `relationships` (jsonb) + `metadata` (jsonb)；删除原 `entities_add` / `relations_add` / `entities_modify` 旧字段
+  - §12.4 ERD class diagram：`graph_pending_patches` 节点字段更新
+  - §13 与专项文档映射：新增 `graphbuilder-spec.md` 行
+
+- **reviewer-spec.md 同步**：
+  - §4.2 structural 轮附加强基线：明确 pending 装配按 `by_type` 分段、优先呈现 `requires_review: true` 条目
+  - §6.3.2 `consistency_structural` 审核：补完整的"pending 增量消费规则"（6 条），覆盖 `creates` / `updates` / `candidates` / `relationships` / `partial_segments` / `alignment_warning`
+  - §12 与其他文档关系：新增 `graphbuilder-spec.md` 引用
+
+**PlantUML 验证**：architecture 6 张 + graphbuilder 1 张 + reviewer 1 张 + writer 2 张 = 10 张全量通过。
+
+**Phase 2 演进路径（已在 spec 内 §12 列出）**：
+- NARM-5 按实体类型子抽取器并行化：10 个节点子抽取器并发 + 1 个关系子抽取器汇总（schema 不变）
+- NARM-6 导入语义重建文件级子 agent 并发：每个文件分配子抽取器（Phase 1 已有 `source: 'import_analysis'` 与多 patch 支持）
+
+### 2026-04-24 | P0-4：Reviewer 分层两轮 + consistency 拆子维度
+
+**背景**：Phase 1 最大技术风险是 Reviewer 单次 LLM 调用产出 8 个维度的结构化报告能否稳定跑通——模型漏维度、JSON schema 不齐、维度之间判断互相串味是三类真实问题。本轮决议选方案 B：分 `textual` / `structural` 两轮 LLM 调用，9 维度按需要的 context 分到两轮。
+
+**决议**：
+- 方案：B（分层两轮）
+- `consistency` 显式拆分为 `consistency_textual`（纯文本层）+ `consistency_structural`（需结构基线）两个独立枚举值
+- 跨章节奏信号（`cross_chapter_signals`）归属 structural 轮
+- 两轮对 Director **透明**——Director 仍只看到一份合并后的 `ReviewReport`，两轮是 Reviewer 内部实现
+
+**9 维分配**：
+- textual 轮（3 维）：`style` / `character_behavior` / `consistency_textual`——只装配本章原文 + 最近几章 + 角色声线
+- structural 轮（6 维）：`structure` / `consistency_structural` / `pacing` / `foreshadowing` / `world_rules` / `plotline_progress`——装配大纲 + 细纲 + 图谱 + pending + 预计算 metrics
+
+**落地改动**：
+- `reviewer-spec.md §3.2` sequence diagram 重画：两轮 LLM 调用显式分 `== 第 1 轮 ==` / `== 第 2 轮 ==`，两轮共享 task_id
+- `reviewer-spec.md §4.2` 附加强基线按轮分装说明
+- `reviewer-spec.md §6` 全章重写：§6.1 分层两轮总览（含维度分配表 + 两轮执行关系 + Phase 2 演进路径）；§6.2 textual 轮 3 维；§6.3 structural 轮 6 维
+- `reviewer-spec.md §9.1` `ReviewIssue.dimension` 枚举扩为 9 个值；新增 `round` 字段追溯产出轮次
+- `architecture.md §7.1` 明确"统一角色、内部两轮"；§7.2 维度列表改为 9 维分层展开
+- `architecture.md §4.1.1` 协作矩阵 Reviewer 行加"内部两轮对外一份报告"；派生约束从 3 条扩为 4 条（新增 "Reviewer 分层两轮" 约束）
+- `context-orchestrator-spec.md §3.1` `AssembleRequest` 加 `task_id?` 参数；`TaskKind` 枚举值显式列出 `reviewer_textual` / `reviewer_structural`
+- `context-orchestrator-spec.md §4.2` Reviewer 行拆两行（textual / structural 各自差异化权重与附加强基线）
+- `context-orchestrator-spec.md §5.3.3` 新增"任务内多次装配"规范（共享 task_id / 独立预算 / 一次 closeTask）
+
+**PlantUML 验证**：reviewer 1 张 + architecture 6 张全量通过。
+
+**Phase 2 迁移路径**：`NARM-3 Reviewer 多维子审核器并行化` 从"2 路"继续拆到"9 路并行"——每个维度独立 LLM 调用 + 独立装配 + 并发返回。Phase 1 的两轮实现为 Phase 2 提供天然中间态。
+
+**代价评估**：两轮合起来的 token 总量约为"原单次 8 维方案"的 120-130%；换来结构化输出的显著稳定性提升 + 失败隔离（textual 失败不影响 structural）+ Phase 2 演进平滑。
+
+### 2026-04-24 | 上下文治理三层模型（Layer A / B / C）落地
+
+**背景**：用户指出 `context-orchestrator-spec.md §5.2` 借用 Claude Code 的"四级压缩"命名却改了语义——那四档原本是治理 Agent 多轮 tool-calling 积累的 live context，被我们套用到了"装配期按预算选信号"这件完全不同的事上。参考 `claude-code-architecture-analysis-v3.md §8` 重新梳理后，识别出三个真实缺口：Agent 会话内多轮 tool-calling 的历史压缩、Agent 跨任务的无状态约定、以及 Writer 长章节内流式压缩。决议升级为架构级三层模型。
+
+**落地改动**：
+
+- `architecture.md` 新增 **§8.7 上下文治理三层模型**：
+  - §8.7.1 三分离前提（transcript / UI history / live context）——同构映射到 EventStore / 前端页面 / `AssembledContext`
+  - §8.7.2 三层治理模型表（Layer A 装配齿轮 / Layer B 运行齿轮 / Layer C 任务边界）
+  - §8.7.3 层间协作原则（职责不越界 / Layer A 独立性由 Layer C 倒推保证 / Layer B 与证据链同构 / 熔断器是认输机制）
+  - §8.7.4 与 EventStore 的同构映射（compact boundary ≈ 任务边界；无状态 Agent + 事件溯源的天然组合）
+  - §8.7.5 分工与专项引用
+
+- `context-orchestrator-spec.md` **重构 §5**：章标题改为"上下文治理齿轮（Layer A / B / C）"
+  - §5.1 Layer A：装配齿轮（预算模型 + 四档装配档位 + 永不降级项）——原 §5.1/§5.2/§5.3 并入
+  - §5.2 Layer B：运行齿轮（触发对象 + 四档运行机制 B-1 工具结果预算 / B-2 tool_result 折旧 / B-3 按类型折叠 / B-4 重型压缩 + 熔断器）——新增
+  - §5.3 Layer C：任务边界与无状态原则（边界定义 + 跨任务持久化约定 + 无状态原则）——新增
+  - §3.1 接口补 `closeTask(taskId, outcome)`；`resolveEvidence` / `computeMetrics` 增加 `taskId` 参数
+  - §9 Phase 1 边界补 B-4 不触发 + Layer C 看门狗约定
+  - §10 引用关系更新为按 §8.7 / §5.2 / §5.3 精细对应
+
+- `director-spec.md §9.4` 新增两个子节：
+  - §9.4.1 独立核验中的 Layer B 运行齿轮与熔断器（证据落盘 / 决策后折旧 / 按类型折叠 / 三条熔断条件）
+  - §9.4.2 核验任务的无状态边界（每次独立核验作为独立 Layer C 任务，assemble / closeTask 配对）
+
+- `reviewer-spec.md §9` 新增 **§9.4 任务的无状态性（Layer C）**：
+  - 任务起止清晰 / 跨任务零残留 / 事实只走持久化渠道 / 与 Layer B 多轮工具调用的关系
+  - 阐明"错误事实多跳放大"是长篇写作中的风险，无状态 + 事件溯源共同切断放大链路
+  - 原 §9.4 报告要求顺延为 §9.5
+
+**验证**：
+- PlantUML 全量验证通过：架构 6 张 / reviewer 1 张 / writer 2 张；director 与 context-orchestrator 无 PlantUML 块
+- 跨文档引用检查：`§5` 引用都是整章级（writer §4 / reviewer §4.1）不受细分重构影响；`§9.4` 引用只在 director-spec 自身与 progress.md，reviewer-spec 的 §9.4/§9.5 重编号不破坏外部引用
+
+**核心决议脉络（供未来回溯）**：
+- 三层模型不是四档压缩的装饰版——它是对"Agent 工作集治理"这件事的完整分层
+- Layer A 不等于四档压缩：A 是装配期选信号，Claude Code 四档是运行期清理噪声；两者同样有四级粒度但对象不同
+- 熔断器独立于四档档位：档位是降级，熔断是认输；长篇写作的自主循环没有认输机制会失控
+- 无状态 + 事件溯源是**倒推关系**：Layer C 无状态让 Layer A 重装的独立性成立；EventStore 保留所有过程让无状态不丢失历史
+
+### 2026-04-23 | B/C 类设计决策逐条讨论与落地（6 批次改造）
+
+基于 plan 文件 `~/.claude/plans/b-c-shimmying-bird.md` 的 11 项已决议（B1-B7 + C1-C3 + 基础设施栈变更），完成六个批次的设计文档改造：
+
+**批次 1：基础设施栈切换**
+- 后端存储栈：`MongoDB + Redis` → `PostgreSQL + JSONB + Apache AGE + Valkey`（避开 SSPL / GPL / RSALv2 许可传染风险）
+- 更新 `CLAUDE.md` 技术栈声明与选型原因
+- 更新 `MEMORY.md`（项目 memory）
+- 更新 `architecture.md §3` 系统总览 PlantUML 组件图（PostgreSQL / AGE / Valkey / Git 仓库替换旧栈）
+- 更新 `architecture.md §4.2` 核心服务层描述（Knowledge Graph Service 基于 SQL + Cypher；Versioning Service 拆分 git + EventStore）
+
+**批次 2：架构级原则落地（证据链 + 事件溯源 + 独立核验 + pending 增量）**
+- `architecture.md §4.1.1` 协作矩阵补入：Reviewer 审核前 GraphBuilder 不写正式图谱；Director 独立核验权；节奏职责归并
+- 新增 `architecture.md §6.8`：图谱 pending 增量机制（`graph_pending_patches` 表 + merge/reject 流转）
+- 新增 `architecture.md §6.5.1`：plot_event 主归属判定流程（GraphBuilder 推断 + 用户图谱页复核）
+- 新增 `architecture.md §7.0`：证据链驱动的审核转译（架构级原则）——证据指针化 / 报告落盘懒加载 / Director 三种独立核验底牌
+- 新增 `architecture.md §8.6`：事件溯源（EventStore）——不可变事件 + 按需快照 + 因果链 `cause_event_id`
+
+**批次 3：B1 auto_advance 拆分 + B2 章节状态机 6 态 + Director spec**
+- `architecture.md §5.4` 章节状态机从 8 态压到 6 态：`BACKLOG → DRAFTING → REVIEWING → USER_REVIEW → {APPROVED, REVISING, BLOCKED}` + `draft_substate: streaming|paused|done`；PlantUML 重画
+- `architecture.md §9.4` 改名为"auto_advance 开关与最小可写门槛"；activity diagram 同步
+- `director-spec.md §4` 重写：`guidance_level`（话术档位）与 `auto_advance`（流程开关）正交拆分
+- `director-spec.md §5.3` 改写导入路径：素材完整 → 建议打开 auto_advance → 用户确认
+- `director-spec.md §8` 节奏职责重写为"聚合转译 + 规则化独立度量"，不再独立做文本层判断
+- `director-spec.md §9.4` 新增"独立核验职责"——按指针读原件 / 规则化度量对照 / 反质询 Reviewer
+
+**批次 4：Reviewer / Writer spec 对齐**
+- `reviewer-spec.md §3.2` sequence diagram 重画：补 GraphBuilder pending 流程 + APPROVED/REVISING 分支
+- `reviewer-spec.md §6.3` 节奏审核：统一产出章内 + 跨章节奏信号，必带规则化指标
+- `reviewer-spec.md §9` 报告 schema 升级：`evidence_refs` 结构化指针 + `metrics` 规则化指标 + `baseline_ref` 基线引用；TypeScript interface 定义
+- `writer-spec.md §3.1` sequence 更新：体现 draft_substate 子状态与 GraphBuilder pending 调用
+- `writer-spec.md §6.1` state diagram 对齐章节状态机的 DRAFTING 内部子状态
+
+**批次 5：新建 Context Orchestrator spec**
+- 新建 `docs/backend/services/context-orchestrator-spec.md`（约 300 行），Phase 1 完整规范：
+  - 调用接口（assemble / resolveEvidence / computeMetrics / Arc 摘要）
+  - Agent 差异化裁剪规则（权重表）
+  - Token 预算模型与 4 档降级齿轮（借鉴 Claude Code 设计）
+  - 证据指针解析（按 kind 分发到不同数据源 + 懒加载原则）
+  - 规则化度量引擎（Phase 1 至少 6 类指标）
+  - Story Arc 摘要触发规则（Arc 结束正式 + 中途增量）
+- `architecture.md §8.1` 瘦身并引用新 spec
+- `writer-spec §4.1` / `reviewer-spec §4.1` 的"继承通用基线"改为引用 context-orchestrator-spec
+
+**批次 6：数据模型重写 + 验证 + 记录**
+- `architecture.md §12` 全部重写为 PG schema：
+  - §12.1 PostgreSQL 表结构（projects / outlines / volumes / rules / chapters / 10 类图谱事实表 / review_reports / graph_pending_patches / event_store / snapshots / story_arcs / conversations）
+  - §12.2 Apache AGE 图 schema（节点标签 + 边类型定义）
+  - §12.3 Git 仓库布局（`chapters/v<volume>/ch<number:03d>.md`）
+  - §12.4 实体关系 ERD（PlantUML class diagram）
+  - §12.5 建模原则（实体独立可寻址 / JSONB 承载半结构化 / 关系查询走 service 层 / 正文 git + 结构化 EventStore / 事件不可变 + 按需快照）
+- PlantUML 全量验证通过：架构 6 张 / reviewer 1 张 / writer 2 张；director 与 context-orchestrator 无 PlantUML 块
+- 旧栈引用扫描：5 份 spec 内 `MongoDB / Redis / Neo4j` 零残留；progress.md 历史条目保留不改
+
+### 2026-04-22 | 设计文档 A/D 类改造：图文并茂 + 去重 + 自然语言化
+
+完成内容：
+- `architecture.md`
+  - §3 系统总览：ASCII 框图 → PlantUML component diagram，引言改为自然语言阐述分层动机
+  - §4.1 新增"Agent 协作矩阵"作为 Agent 边界的单一真相源，供三份 spec 回引
+  - §5.1 项目级状态机：ASCII 文本 → PlantUML state diagram，显式标注导入路径可进入多个阶段
+  - §5.4 章节级状态机：ASCII 箭头图 → PlantUML state diagram，补充 `NEEDS_OUTLINE_CHANGE` 阻塞语义
+  - §6.1 新增知识图谱核心对象 PlantUML class diagram，显式表达"主归属 + 附属关联"、伏笔 setup/payoff 等关键语义
+  - §8.5 新增"通用上下文基线（单一真相源）"，8 项基线集中定义，Writer/Reviewer spec 只写差异
+  - §9 新增导入流程 PlantUML activity diagram，并将引言改为自然语言
+- `director-spec.md`
+  - §2.3 简化为"引用矩阵 + Director 特有红线"
+  - §3.1 阶段感知用表格呈现主动性曲线（timing diagram 存在版本兼容问题，改用表格更稳）
+  - §3.3 转译原则改为自然语言段落
+- `reviewer-spec.md`
+  - §2.3 简化为"引用矩阵 + Reviewer 唯一定位 + 两条红线"
+  - §3.2 章节审核流程：ASCII → PlantUML sequence diagram（含 Context Orchestrator / KG 调用）
+  - §4 上下文基线：改为"继承通用基线 + Reviewer 差异（附加强基线：已确认大纲/细纲/图谱快照）"，去除与 writer-spec 的逐字重复
+- `writer-spec.md`
+  - §2.3 简化为"引用矩阵 + Writer 唯一定位 + 两条红线"
+  - §3.1 工作流 ASCII → PlantUML sequence diagram（含流式暂停-协商-恢复分支）
+  - §4 上下文基线：改为"继承通用基线 + 取材权重差异 + 预算紧张时的优先级"
+  - §6.1 新增流式写作运行态 PlantUML state diagram（IDLE/STREAMING/PAUSED/NEGOTIATING/BLOCKED/DONE）
+- 所有 PlantUML 图（架构 5 张 + reviewer 1 张 + writer 2 张，共 8 张）均通过 `plantuml -failfast2` 本地编译验证
+
+遗留：
+- B 类设计讨论点（guidance_level 拆分、章节状态机瘦身、Reviewer/GraphBuilder 时序、节奏职责归并、Stylist 降级、Context Orchestrator 独立 spec、plotline 主归属判定）待与用户逐条讨论后再改
+- C 类数据模型隐患（projects 内嵌膨胀、knowledge_graph 整文档写入、版本管理策略）待讨论 B 类后在 §12 补"建模修订标记"
+- 四份文档仍为 draft 状态
+
+### 2026-04-01 | 核心设计文档重整与 Agent spec 拆分
+
+完成内容：
+- 重写 `docs/architecture.md`，将 A-L 十二轮已确认的系统级结论正式回写进总架构文档
+- 明确 `architecture.md` 的职责边界：只保留系统级骨架、模块分层、状态机、知识图谱、上下文管理、导入导出总流程、前端信息架构总骨架、模型接入与成本策略
+- 回写 `docs/backend/agents/director-spec.md`，补齐 Director 的阶段感知原则、`guidance_level` 机制、导入分析职责、模板策略、节奏提醒、Reviewer 报告消费方式、流式写作介入原则与结构化工作台协同关系
+- 新增 `docs/backend/agents/reviewer-spec.md`，将 Reviewer 从 `architecture.md` 中拆出，独立承载审核框架、正式审核基线、输入上下文基线、审核报告结构、问题分级与阻塞规则
+- 新增 `docs/backend/agents/writer-spec.md`，定义 Writer 的角色边界、输入上下文基线、章节生成职责、流式写作机制、暂停恢复、改写重写策略与协作关系
+- 完成四份核心设计文档之间的引用一致性修补：`architecture.md` 与 `director-spec.md` 已正式引用 `writer-spec.md`
+- 审查 `docs/architecture.md`、`docs/backend/agents/director-spec.md`、`docs/backend/agents/reviewer-spec.md`、`docs/backend/agents/writer-spec.md` 四份文档的一致性，确认当前分层方式“刚刚好”，已可作为技术规范文档编写的上游真相源
+
+遗留：
+- `docs/archive/design-discussions.md` 的结论仍需逐项核对，确认是否已经全部落入设计文档
+- `docs/architecture.md`、`docs/backend/agents/director-spec.md`、`docs/backend/agents/reviewer-spec.md`、`docs/backend/agents/writer-spec.md` 当前仍为 draft 状态，待用户进一步审阅确认
+- 下一步应开始编写技术规范文档，优先候选为“章节生产与 Agent 编排技术规范”
+
+### 2026-03-28 | 用户画像与数据迁入迁出设计
+
+完成内容：
+- 更新 `docs/backend/agents/director-spec.md`：新增 Section 3 "项目 Onboarding — 用户画像与自适应引导"
+  - **用户经验探测**：首次用户通过 2-3 个自然问题推断经验水平；非首次用户用简短问法确认
+  - **引导级别（guidance_level）**：项目级属性，三级 `guided` / `balanced` / `autonomous`，影响所有阶段的 Director 行为密度
+  - **动态调整**：用户可通过对话隐式调整或在设置中显式切换
+  - **数据导入引导**：Onboarding 阶段询问是否有已有素材，导入后不跳阶段，仅作为草稿输入
+  - 后续 Section 编号顺延（3→4, 4→5, ..., 9→10）
+- 更新 `docs/architecture.md`：
+  - Section 3.8 重构为"数据迁入迁出"（原"导出"扩展为导入+导出）
+  - **导入**：P0 Markdown + 纯文本, P1 DOCX, P2 其他工具格式；导入流程：解析→Director 分析→填充草稿→正常阶段确认
+  - **导出新增**：项目数据包导出（JSON/ZIP，含大纲/细纲/图谱/版本历史）、单模块导出（角色/图谱/细纲/世界观）
+  - 项目数据模型新增 `guidance_level` / `imported_data` / `import_analysis` 字段
+  - API 新增 4 个导入导出端点
+
+完成内容（第二轮更新）：
+- 根据用户反馈重构数据导入流程，按 `guidance_level` 分流：
+  - `guided`/`balanced`：导入内容作为草稿，逐阶段引导确认
+  - `autonomous`（素材完整）：Director 自动分析全部素材 → 生成知识图谱/可视化/写作风格 → 用户一次性确认后直接续写，不从头引导
+- 明确可导入素材类型：大纲、细纲、圣经（世界观等）、人物设定、已完成章节
+- `architecture.md` 导入流程图同步更新，数据模型新增 `import_entry_stage` 字段
+
+遗留：
+- 两份文档仍为 draft 状态，待用户审阅确认
+- 导入文件的解析逻辑（Markdown 章节分割规则、DOCX 标题层级映射）需在技术规范文档中详细定义
+- `guidance_level` 对 Director prompt 的具体影响需在 prompt 设计阶段细化
+- autonomous 模式下“素材完整”的判定标准需在技术规范中定义
+
+**后续更新**：
+- (2026-04-25｜P0-3 决策 18) 导入格式从 "P0 Markdown+纯文本 / P1 DOCX / P2 其他工具格式" 修订为 "md / docx / txt 全部 P0 导入；md / docx P0 导出；epub / pdf 留 Phase 2"，详见 `phase1-scope.md`。
+
+### 2026-03-28 | Plottr 深度调研 — 对 Director 与知识图谱的设计启示
+
+完成内容：
+- 编写 `docs/market-research/plottr-deep-dive.md`，深入调研 Plottr 三大核心功能
+- **大纲模板**：拆解 40+ 情节模板（通用/角色驱动/类型专用/短篇），分析模板内部结构（plotline + scene cards + custom attributes + Traps/Pivots）
+- **可视化时间线**：二维网格布局（章节 x 情节线矩阵）、Scene Cards/Stacks、拖放交互、颜色双层编码、筛选系统、Act 三层嵌套、Timeline ↔ Outline 双向同步
+- **角色卡片**：27+ 角色模板（心理学类 + 写作方法论类）、角色与 Timeline 关联、Series Bible 跨书共享
+- **Director 优化建议**：引入模板推荐矩阵、Beat 级引导、Traps 反馈机制、多情节线并行规划
+- **知识图谱优化建议**：新增 plotlines 层、角色心理学模型（psychology/arc 结构化）、多轨道时间线前端视图
+- **Plottr 明确短板**（我们的超越方向）：无关系图谱、无伏笔追踪、无 AI 辅助、无审核机制、Timeline 手动维护
+- 建议 Phase 1 内置 8 个核心模板（P0: Three Act / Hero's Journey / Save the Cat; P1: Story Circle / Romancing the Beat / 12 Step Mystery; P2: Story Genius / Fichtean Curve）
+
+遗留：
+- 调研结论待用户审阅，确认后更新 `director-spec.md` 和 `architecture.md`
+- 知识图谱新增 plotlines 层的数据模型需要在技术规范文档中详细定义
+- 前端多轨道时间线视图的具体交互设计待后续细化
+
+**后续更新**：
+- (2026-04-25｜P0-3 决策 13) 模板建议从 "8 个核心模板（Three Act / Hero's Journey / Save the Cat / Story Circle / Romancing the Beat / 12 Step Mystery / Story Genius / Fichtean Curve）" 修订为 "5 个默认题材模板（玄幻 / 仙侠 / 都市 / 历史穿越 / 现代言情甜宠），基于网文搜索调研选定"，详见 `phase1-scope.md`。
+
+### 2026-03-18 | 市场调研与竞品分析
+
+完成内容：
+- 创建 `docs/market-research/` 目录，存放市场调研相关文档
+- 编写 `market-demand.md`：AI 辅助小说创作市场需求分析（市场规模、用户画像、痛点、趋势）
+- 编写 `competitor-analysis.md`：7 款竞品详细分析（NovelCrafter、NovelAI、Sudowrite、Squibler、Plottr、Atticus、通用 AI）
+- 编写 `competitive-assessment.md`：功能对比矩阵、Narrative Maestro 优劣势评估、竞品学习建议、战略定位建议
+- 核心结论：Narrative Maestro 在知识图谱、写审分离、状态机引导三个维度具备独有优势；主要风险在产品成熟度和社区生态
+
+遗留：
+- 竞品定价数据部分不完整（Sudowrite 具体价格待补充）
+- 中文市场竞品（秘塔写作猫等）信息获取受限，待后续补充
+- 文档待用户审阅确认
+
+### 2026-03-15 | 技术栈变更：Python → TypeScript
+
+完成内容：
+- 后端技术栈从 Python FastAPI 切换为 TypeScript Hono
+- 全栈统一 TypeScript，前端 Next.js 不变
+- 更新 CLAUDE.md、architecture.md 中的技术栈和目录结构
+- 架构文档版本升至 v0.2-draft
+
+遗留：
+- architecture.md 中其他细节（数据层驱动、测试框架等）待技术规范文档中详细定义
+- 技术规范文档尚未编写
+
+### 2026-03-14 | Director Agent 行为规范文档（初稿）
+
+完成内容：
+- 编写 `docs/backend/agents/director-spec.md`，定义 Director Agent 在各创作阶段的行为约束
+- INSPIRATION 阶段：三步收敛法（灵感捕获 → 维度发散 → 核心定型）
+- OUTLINE 阶段：世界观搭建（时代背景/社会结构/力量体系）、人物体系设计（强主角/群像自适应图谱结构、核心人物设定要素、反派设计约束、人物关系网）、主线结构（起承转合框架、卷划分、直线规划）
+- RULES 阶段：章节级细纲粒度、起承转合章节落地、直线安排约束、卷尾悬念钩子设计（5 种类型）
+- KNOWLEDGE_GRAPH 阶段：图谱结构适配（按人物结构类型生成不同拓扑）、图谱审核引导
+- WRITING 阶段：正常调度流程、异常处理、伏笔与钩子追踪
+- 通用约束：引导原则、一致性检查、Agent 协作边界、状态感知
+
+遗留：
+- 文档状态为"讨论中"，待用户确认后改为"已确认"
+- 技术规范文档尚未编写
+
+完成内容：
+- 编写 `docs/architecture.md` 产品架构设计文档，与用户逐项讨论确认
+- 确定技术栈：FastAPI + Next.js + MongoDB + Redis，多模型支持
+- 设计 5 个 Agent 分工：Director / Writer / Reviewer / GraphBuilder / Stylist
+- 设计项目级状态机（6 阶段）和章节级状态机（11 状态），章节需用户阅读确认后才能推进
+- 设计知识图谱结构（人物、剧情事件、伏笔、矛盾冲突），四大块通过 ID 互相关联
+- 设计上下文管理策略：Story Arc 驱动的可变长度滑动窗口 + 分阶段摘要压缩
+- 确认版本管理（大纲/细纲保留完整历史）、导出格式（Markdown/DOCX/EPUB/PDF）、章节长度由 Agent 自行判断
+- 前端三栏布局 + 顶部工具栏 + 底部状态栏（剧情进度基于关键剧情节点而非章节数）
+- 梳理未来扩展规划：联网搜索、发文助理、灵光乍现、灵感集、剧本模式、多用户协作
+
+遗留：
+- 技术规范文档尚未编写
+- 架构文档状态为“讨论中”，待用户最终确认后改为“已确认”
+
+**后续更新**（架构 v0.1 → v0.2-draft → 当前）：
+- (2026-03-15) 后端技术栈从 FastAPI 切换为 TypeScript Hono；前端 Next.js 不变
+- (2026-04-23｜B/C 决议批次 1) 数据层从 MongoDB + Redis 切换为 PostgreSQL + JSONB + Apache AGE + Valkey（避开 SSPL / GPL 许可传染）；章节正文走 Gitea + isomorphic-git，结构化数据走 PG EventStore
+- (2026-04-23｜B/C 决议批次 3) 章节状态机从 11 状态压到 6 态：`BACKLOG → DRAFTING → REVIEWING → USER_REVIEW → {APPROVED, REVISING, BLOCKED}`，DRAFTING 内部用 `draft_substate` 表达 streaming/paused/done
+- (2026-04-24｜上下文治理三层模型) Story Arc 驱动滑动窗口升级为 Layer A/B/C 三层治理（装配齿轮 + 运行齿轮 + 任务边界），详见 `architecture.md §8.7`
+- (2026-04-25｜P0-3) Agent 编制从 "5 个固定 Agent" 升级为 "4 核心 Agent + N 可插拔扩展 Agent"——Director / Writer / Reviewer / GraphBuilder 是核心，Stylist 是首个可插拔扩展实例（注册到 `post_draft` 扩展点）
+- 当前真相源：`architecture.md` + `phase1-scope.md` + 各 Agent spec

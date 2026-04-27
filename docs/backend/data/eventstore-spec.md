@@ -1,0 +1,475 @@
+# EventStore Spec
+
+> 本文档定义 Narrative Maestro Phase 1 的 EventStore（事件溯源底座）完整规范——schema、事件目录、命名规约、schema 演进、跨存储一致性、查询 API、保留期。
+
+## 1. 文档定位
+
+EventStore 是 Narrative Maestro 的**结构化数据版本与审计底座**。本文档承载它的完整 Phase 1 规范，向上对应 `../../architecture.md §8.6` 的架构级原则陈述。所有需要写入 / 查询 / 演进 EventStore 的代码和上层 spec 均以本文档为准。
+
+**适用范围**：所有结构化数据的修改事件（大纲 / 细纲 / 卷 / 图谱 / 章节状态 / 审核报告 / Director 转译 / 用户决策 / Agent 任务 / LLM 调用聚合 / 内容合规拦截 / 导入分析）。
+
+**不适用范围**：
+- 章节正文流式 chunk（仅在 stream_completed 时聚合一条事件）
+- 自动保存的草稿完整内容（仅记摘要，详见 §7）
+- 前端 UI 状态（弹窗 / 选中 / tab 切换）
+- 单纯查询请求（GET）
+
+## 2. 服务定位
+
+EventStore Service 作为 `Versioning Service` 的子服务（与 `Git Service` 并列），由 `../../architecture.md §4.2` 定义。
+
+| 服务 | 关系 |
+|---|---|
+| Git Service | 通过 `git_ref` 字段对齐两套存储；章节 commit 时同时写 EventStore 事件 |
+| Knowledge Graph Service | merge / reject pending 时由 KG Service 写 `graph.patch_*` 事件 |
+| Reviewer | 出报告时写 `review.report_created` |
+| Director | 转译 / 决策时写 `review.director_translated` / `review.user_decided` |
+| Context Orchestrator | Layer B 的 `tool_result_event` 落盘走 EventStore |
+| LLM Gateway | 流式调用结束时写 `llm.stream_completed`；9 类错误写 `llm.error_occurred` |
+| ContentSafetyService | 内容拦截时写 `content_safety.blocked` |
+| 业务表（chapters / outlines / rules / plotlines / volumes 等） | 任何 PATCH 在同一 PG 事务里写一条对应事件 |
+
+## 3. 数据模型
+
+### 3.1 event_store 表
+
+```text
+event_store                              # 不可变事件流（版本与审计底座）
+├── event_id (PK, uuid)
+├── tenant_id (FK, NOT NULL)             # 多租户行级隔离（RLS）
+├── project_id (FK, NOT NULL)
+├── kind (text, NOT NULL)                # 事件 kind（参考 §4 命名空间目录）
+├── kind_version (int, NOT NULL, default 1)  # 该 kind 的 schema 版本号（用于 §6 演进）
+├── actor_type (text)                    # 'system' | 'user' | 'director' | 'writer' | 'reviewer' | 'graphbuilder' | 'stylist'
+├── actor_id (uuid, nullable)            # 具体 actor 的 ID（user.id 或 agent_run.id）
+├── entity_ref (jsonb)                   # { kind: string, id: string }
+├── payload (jsonb, NOT NULL)            # 详见 §4 各 kind 的 payload schema
+├── cause_event_id (FK → event_store, nullable)   # 因果链
+├── git_ref (text, nullable)             # 章节正文 commit SHA（如适用）
+├── trace_id (text, nullable)            # 关联同一用户操作的多个事件
+├── created_at (timestamptz, NOT NULL, default now())
+-- 索引：(tenant_id, project_id, created_at desc) / (entity_ref) / (kind, kind_version) / (cause_event_id) / (trace_id)
+-- 按 created_at 月分区（pg_partman）
+-- 行级 RLS policy：USING (tenant_id = current_setting('app.tenant_id')::uuid)
+```
+
+### 3.2 snapshots 表
+
+```text
+snapshots                                # 按需快照（就近快照 + 后续事件重放）
+├── id (PK, uuid)
+├── tenant_id (FK, NOT NULL)
+├── project_id (FK, NOT NULL)
+├── entity_ref (jsonb, NOT NULL)
+├── at_event_id (FK → event_store, NOT NULL)  # 快照对应的事件时间点
+├── state (jsonb, NOT NULL)              # 该时间点的完整状态
+├── snapshot_version (int, NOT NULL)     # 快照 schema 版本（独立于事件版本演进）
+├── created_at (timestamptz, NOT NULL, default now())
+-- 索引：(tenant_id, project_id, entity_ref, at_event_id desc)
+-- 行级 RLS policy 同 event_store
+```
+
+**快照触发**（与 architecture §8.6 一致）：章节 APPROVED / 卷结束 / 用户手动"保存里程碑" / Arc 摘要生成 / 重型查询前的 prefetch。
+
+## 4. 事件 kind 命名空间目录
+
+Phase 1 共 11 个命名空间，约 35 种 kind。
+
+### 4.1 chapter.* — 章节生命周期
+
+| kind | 触发 | payload 概览 |
+|---|---|---|
+| `chapter.metadata_updated` | PATCH chapters 元数据（title / summary / story_arc_id 等） | `{ before_revision, after_revision, fields_changed: string[] }` |
+| `chapter.status_changed` | status 切换（如 BACKLOG → DRAFTING） | `{ from_status, to_status, draft_substate? }` |
+| `chapter.draft_autosaved` | L2 服务端草稿 PATCH 成功 | `{ draft_revision, char_count_delta, session_id }`（**不记完整内容** §7） |
+| `chapter.draft_discarded` | 用户主动丢弃草稿 | `{ draft_revision, session_id }` |
+| `chapter.published` | L3 用户主动 commit 到 git | `{ git_ref, idempotency_key, commit_message, content_hash, change_size }` |
+| `chapter.reverted` | git checkout 旧版本 | `{ from_git_ref, to_git_ref, target_commit_sha }` |
+| `chapter.approved` | 用户审核通过 | `{ review_report_id }` |
+
+### 4.2 outline.* / volume.* / rules.* / plotline.* — 结构化字段
+
+| kind | payload 概览 |
+|---|---|
+| `outline.node_created` / `outline.node_updated` / `outline.node_deleted` / `outline.node_moved` | `{ before_revision, after_revision, fields_changed?, parent_id?, order_index? }` |
+| `volume.created` / `volume.updated` / `volume.completed` | `{ volume_id, fields_changed }` |
+| `rules.updated` | `{ rules_id, before_revision, after_revision, fields_changed }` |
+| `plotline.created` / `plotline.updated` / `plotline.deleted` | `{ plotline_id, before_revision, after_revision, fields_changed? }` |
+
+### 4.3 graph.* — 图谱抽取
+
+| kind | payload 概览 |
+|---|---|
+| `graph.patch_created` | `{ pending_patch_id, by_type, relationships, metadata }`（详见 graphbuilder-spec §7） |
+| `graph.patch_merged` | `{ pending_patch_id, merged_entities, cause_event_id → chapter.approved }` |
+| `graph.patch_discarded` | `{ pending_patch_id, reason }` |
+
+### 4.4 review.* — 审核流程
+
+| kind | payload 概览 |
+|---|---|
+| `review.report_created` | `{ report_id, chapter_id, layer_textual_issues, layer_structural_issues, conclusion }`（详见 reviewer-spec §9） |
+| `review.director_translated` | `{ report_id, processing_paths, recommended_action }` |
+| `review.user_decided` | `{ chapter_id, decision: 'APPROVED' \| 'REVISING' \| 'BLOCKED', reason? }` |
+
+### 4.5 agent.* — Agent 任务
+
+| kind | payload |
+|---|---|
+| `agent.task_started` | `{ task_id, agent_type, task_kind }` |
+| `agent.task_progress` | `{ task_id, percent, stage }` |
+| `agent.task_completed` | `{ task_id, duration_ms }` |
+| `agent.task_abandoned` | `{ task_id, reason }` |
+
+### 4.6 llm.* — LLM 调用聚合
+
+| kind | payload |
+|---|---|
+| `llm.stream_completed` | `{ call_id, total_chunks, total_tokens, completion_status }` |
+| `llm.error_occurred` | `{ call_id, error_kind: <9 类错误码，详见 llm-gateway-spec §4.2>, retry_count }` |
+
+### 4.7 extension.* / stylist.* — 可插拔扩展 Agent
+
+详细兜底规约见 `../agents/stylist-spec.md §2.7`。F1 = LLM 调用失败（Gateway 五层兜底耗尽）；F2 = 能力校验失败（如 Stylist 字数 / 段落 / 实体名 / 顺序违反契约）。
+
+| kind | payload |
+|---|---|
+| `extension.invocation_started` | `{ task_id, extension_id, extension_point, model_used, attempt: 1 \| 2 }` |
+| `extension.invocation_succeeded` | `{ task_id, extension_id, duration_ms }` |
+| `extension.f1_failed` | `{ task_id, extension_id, gateway_error_code, fallback_path }`（LLM 调用失败，Gateway 五层兜底耗尽） |
+| `extension.disabled_by_circuit_breaker` | `{ project_id, extension_id, consecutive_failures: 3, recent_failure_kinds: ['f1' \| 'f2', ...] }` |
+| `stylist.polish_rejected` | `{ task_id, reason: 'word_count_diff' \| 'paragraph_count' \| 'entity_drift' \| 'order_swap', retry_attempts: 2, original_metrics, polished_metrics }`（F2 能力校验拒绝；其他扩展按各自能力契约定义同类专项事件） |
+
+### 4.8 content_safety.* — 内容合规
+
+| kind | payload |
+|---|---|
+| `content_safety.blocked` | `{ source: 'chat_input' \| 'chapter_draft' \| 'inspiration' \| 'commit', blocked_terms_summary, severity }`（**不记完整原文**仅记敏感片段哈希） |
+
+### 4.9 import.* — 导入流程
+
+| kind | payload |
+|---|---|
+| `import.analysis_started` | `{ source_files }` |
+| `import.analysis_confirmed` | `{ accepted_entities }` |
+
+### 4.10 inspiration.* — 灵感记录
+
+详见 `../../frontend/pwa-offline.md` 灵感离线编辑合并策略。
+
+| kind | payload |
+|---|---|
+| `inspiration.created` | `{ inspiration_id, project_id?, device_id, client_updated_at }` |
+| `inspiration.updated` | `{ inspiration_id, before_revision, after_revision, device_id, client_updated_at }` |
+| `inspiration.deleted` | `{ inspiration_id, device_id }` |
+| `inspiration.discarded_by_remote_newer` | `{ inspiration_id, discarded_content_hash, winner_revision, loser_device_id, loser_client_updated_at }`（last-write-wins 败方留痕） |
+
+## 5. 事件命名规约
+
+格式：`{namespace}.{verb}_{past_tense}`
+
+- **namespace**：模块名小写、单数（chapter / outline / graph / review）
+- **verb**：动词、过去式（created / updated / deleted / merged / discarded / started / completed / abandoned / blocked / autosaved / published / reverted）
+- **示例**：`chapter.published` / `graph.patch_merged` / `review.user_decided`
+- **不允许**：`chapter_published`（旧 snake_case）/ `chapterPublished`（驼峰）/ `chapter.publish`（现在式）
+
+**历史命名迁移**：所有 spec 中的 `graph_patch_*` / `chapter_metadata_updated` / `outline_node_updated` 等旧命名同步重命名为命名空间形式；该重命名作为 Phase 1 M1 编码期的代码任务，本 spec 的 §4 表是新命名的真相源。
+
+## 6. Schema 演进策略
+
+### 6.1 原则
+
+- 旧事件不改写（不可变约束）
+- 写时只追加新事件
+- deserialize 时按 `kind_version` 选 schema
+
+### 6.2 变更类型与处理
+
+| 变更类型 | 是否破坏 | 处理 |
+|---|---|---|
+| **加字段**（payload 加新可选字段） | 非破坏 | `kind_version` 不变；旧 deserializer 忽略未知字段（zod `.passthrough()`）；新代码读旧事件时新字段为 undefined，给默认值或合理处理 |
+| **删字段** | 破坏 | `kind_version` +1；旧版 deserializer 保留兼容旧事件；新版处理新 payload |
+| **改字段语义**（同名字段含义变了） | 破坏 | 同上；**禁止在原字段名上改语义**（防止误读） |
+| **拆事件**（一个 kind 拆成两个） | 破坏 | 旧 kind 标记 deprecated；新 kind 启用；replay 时旧 kind 仍可解析 |
+| **合并事件** | 破坏 | 旧两个 kind 标 deprecated；新 kind 处理两份历史 |
+
+### 6.3 versioned deserializer 实现
+
+```typescript
+import { z } from 'zod';
+
+// 每个 kind 维护一份 versioned schema 目录
+const eventSchemas = {
+  'graph.patch_created': {
+    1: z.object({                        // 旧版（P0-1 之前）
+      pending_patch_id: z.string(),
+      confidence: z.number(),            // LLM 自评置信度
+      entities: z.array(z.unknown()),
+    }),
+    2: z.object({                        // 新版（P0-1 后）
+      pending_patch_id: z.string(),
+      by_type: z.record(z.unknown()),
+      relationships: z.array(z.unknown()),
+      metadata: z.unknown(),
+    }),
+  },
+  'chapter.published': {
+    1: z.object({
+      git_ref: z.string(),
+      idempotency_key: z.string(),
+      commit_message: z.string(),
+      content_hash: z.string(),
+      change_size: z.number(),
+    }),
+  },
+  // ... 所有 kind
+} as const;
+
+function deserializeEvent<K extends EventKind>(raw: {
+  kind: K;
+  kind_version: number;
+  payload: unknown;
+}): InferEventPayload<K> {
+  const schemaForVersion = eventSchemas[raw.kind][raw.kind_version];
+  if (!schemaForVersion) {
+    throw new UnknownEventVersionError(raw.kind, raw.kind_version);
+  }
+  return schemaForVersion.parse(raw.payload);
+}
+```
+
+### 6.4 Replay 与历史事件兼容
+
+历史事件 deserialize 失败必须降级处理（不能让一条坏事件阻塞整个 replay）：
+
+```typescript
+async function replayEvents(entityRef: EntityRef, ts: ISODate) {
+  const events = await listEvents({ entity_ref: entityRef, until: ts });
+  for (const event of events) {
+    try {
+      const payload = deserializeEvent(event);
+      applyEvent(state, payload);
+    } catch (err) {
+      // 降级：写入 replay_skipped 日志（含 event_id），不中断
+      logger.warn('replay skipped', { event_id: event.event_id, error: err });
+    }
+  }
+}
+```
+
+## 7. 产事件操作清单
+
+### 7.1 必须产事件
+
+- 所有"对真相源的写入操作"：
+  - PATCH 业务表（chapters / outlines / rules / plotlines / volumes）
+  - git commit（章节正文 publish）
+  - 图谱 pending merge / reject
+  - Reviewer 出报告
+  - Director 转译报告 / 用户决策
+  - 章节状态机切换
+- Agent 任务生命周期（task_started / progress / completed / abandoned）
+- LLM 调用最终结果聚合（stream_completed + 9 类错误事件）
+- 安全 / 合规拦截（content_safety.blocked）
+- 导入分析关键节点
+
+### 7.2 不产事件
+
+- 单纯查询（GET）
+- 流式 chunk（高频，写 EventStore 会爆；只在 stream_completed 时聚合一条）
+- 章节自动保存草稿的**完整内容**（chapter.draft_autosaved 仅记 session_id + char_count_delta + draft_revision，不记 content）
+- 前端 UI 状态（弹窗 / 选中 / tab 切换 / 滚动位置）
+
+### 7.3 EventStore 容量考量
+
+每条事件平均 1-3KB（jsonb payload）。预估：每用户每天约 100 事件 → 100KB-300KB/用户/天；1000 用户 × 365 天 = 36M-110M 行/年。PG 单表月分区完全可承载。
+
+## 8. 跨存储事务一致性
+
+### 8.1 三种存储
+
+| 存储 | 内容 | 事务支持 |
+|---|---|---|
+| PG 业务表 | chapters / outlines / rules / plotlines 等 | ✅ 原生事务 |
+| event_store / snapshots | 不可变事件 + 快照 | ✅ 原生事务（与业务表同事务） |
+| Gitea 仓库 | 章节正文 markdown | ❌ 外部存储，不在 PG 事务 |
+
+### 8.2 一致性策略：先 git 后 PG + idempotency + reconciler
+
+**写入顺序**（以章节 publish 为例）：
+
+```
+1. 客户端：生成 idempotency_key = uuid()
+   POST /chapters/{id}/publish
+   body: { idempotency_key, draft_revision, content, commit_message }
+
+2. 服务端：
+   a. 查 (chapter_id, idempotency_key) Valkey 缓存（24h TTL）
+      - 命中 → 直接返回缓存的 git_ref（幂等）
+   b. 计算 content_hash = sha256(content)
+   c. 查 git 仓库是否已有相同 content_hash 的 commit
+      - 有 → 复用旧 SHA（不新 commit）
+      - 无 → git commit → 拿到新 SHA
+   d. PG 同事务（业务表 + event_store 原子）：
+      - UPDATE chapters SET git_ref=新SHA, revision++, draft_content_temp=null
+      - INSERT event_store (kind='chapter.published', payload={ git_ref, idempotency_key, content_hash, ... })
+   e. 成功 → 缓存 (chapter_id, idempotency_key) → SHA 到 Valkey（24h TTL）
+   f. 失败 → 返回 5xx，不缓存 idempotency_key
+```
+
+### 8.3 失败模式与用户体验
+
+| 阶段 | 失败 | 用户感知 | 处理 |
+|---|---|---|---|
+| git commit | 失败 | toast "保存失败 🔴 [重试]" | 重试（同 idempotency_key 不产生孤立 commit） |
+| git commit 成功，PG 事务失败 | 失败 | toast "保存失败 🔴 [重试]" | 重试（git 阶段 content_hash 复用 SHA） |
+| 全部成功 | 成功 | toast "已保存到云 🟢" | 草稿 L2 清空 |
+
+**关键设计**：
+- 用户从不感知 git 仓库内部状态
+- 用户处理路径 = toast + 重试按钮（与"网络断了"完全一致的体验）
+- L1 / L2 草稿在失败时保留，重试零数据丢失
+- idempotency_key + content_hash 双层去重确保重试不产生孤立 commit
+
+### 8.4 三层兜底（草稿安全保障）
+
+| 层 | 保护 |
+|---|---|
+| **L1 localStorage**（增强） | 编辑器 onChange 节流 5s + 同步状态变化触发；保留所有未同步草稿 + **同步失败永久保留**；已 commit 到 git 的草稿 7 天后自动清理（每次进入项目工作台时扫描 `nm:drafts:*`）；同步失败的草稿永久保留直到用户手动丢弃；**用户主动导出的 .md 文件不在缓存范围**（用户文件系统） |
+| L2 服务端 draft_content_temp | 跨设备 + 多 tab 共享 |
+| L3 git commit | 正式版本 |
+
+L1 缓存数据结构：
+
+```typescript
+interface LocalDraft {
+  chapter_id: string;
+  content: string;
+  draft_revision: number;
+  last_local_save_at: number;
+  last_synced_at?: number;
+  sync_status: 'pending_save' | 'synced_to_l2' | 'committed_to_git' | 'sync_failed';
+  attempts: number;
+}
+
+// localStorage key: 'nm:drafts:{project_id}:{chapter_id}'
+// 清理规则（每次进入项目工作台时扫描）：
+//   - sync_status === 'committed_to_git' && (now - last_synced_at) > 7 days → 删除
+//   - sync_status === 'sync_failed' → 永久保留（直到用户手动丢弃或同步成功）
+//   - 其他状态 → 保留
+```
+
+### 8.5 Reconciler（后台兜底，零用户感知）
+
+**唯一职责**：清理因极端异常产生的孤立 commit（idempotency 已规避 99%，这是兜底）。
+
+- 每周运行一次
+- 列出 git log 中所有 commit SHA
+- 与 PG（chapters.git_ref + 历史值）+ EventStore（所有 git_ref 字段）比对
+- 找出"任何 PG 记录都不引用"的 commit
+- **不主动删除**——依赖 git 自身 GC（无引用 commit 30 天后自动 prune）
+- 仅在异常多（如 >100 个孤立 commit/项目/月）时写运维告警
+
+**用户视角**：完全不感知。运维 / DevOps 仅在持续故障时介入。
+
+## 9. 查询 API
+
+```typescript
+interface EventDraft {
+  tenant_id: string;
+  project_id: string;
+  kind: EventKind;
+  kind_version?: number;       // 默认当前版本
+  actor_type: ActorType;
+  actor_id?: string;
+  entity_ref: EntityRef;
+  payload: unknown;            // 写入前 zod 校验
+  cause_event_id?: string;
+  git_ref?: string;
+  trace_id?: string;
+}
+
+interface EventStoreService {
+  // —— 写入（原子事务）——
+  append(event: EventDraft): Promise<Event>;
+  appendMany(events: EventDraft[]): Promise<Event[]>;  // 同事务
+
+  // —— 时间序列查询 ——
+  listEvents(filter: {
+    tenant_id: string;
+    project_id: string;
+    entity_ref?: EntityRef;
+    kind?: EventKind | EventKind[];
+    actor_id?: string;
+    trace_id?: string;
+    since?: ISODate;
+    until?: ISODate;
+    limit: number;
+    cursor?: string;
+  }): Promise<EventPage>;
+
+  // —— 实体版本查询 ——
+  getVersionAt(entity_ref: EntityRef, ts: ISODate): Promise<EntityState>;       // 就近快照 + 后续重放
+  listVersions(entity_ref: EntityRef, opts: { limit: number; cursor?: string }): Promise<VersionPage>;
+  diffVersions(entity_ref: EntityRef, base_event_id: string, head_event_id: string): Promise<EntityDiff>;
+
+  // —— 因果链 ——
+  traceCauseChain(event_id: string, depth: number): Promise<Event[]>;          // 沿 cause_event_id 上溯
+  listCausedBy(event_id: string): Promise<Event[]>;                            // 谁因这条事件发生
+
+  // —— 实时订阅（SSE，详见 architecture.md §10.8.2 EventEnvelope）——
+  subscribe(filter: SubscribeFilter): AsyncIterator<EventEnvelope>;
+}
+```
+
+**API 实现要点**：
+- 所有读 / 写都强制 RLS（tenant_id 由 `app.tenant_id` PG session 变量注入）
+- 分页用 cursor-based（避免大表 offset 性能问题）
+- `getVersionAt` 内部走"就近快照查找 → 重放后续事件"逻辑
+- `diffVersions` 用 `getVersionAt` 算两个时间点的状态差
+
+## 10. 保留期与归档策略
+
+### 10.1 Phase 1 策略
+
+- **不归档**：内测期所有事件保留在主库
+- **月分区**：`event_store` 用 `pg_partman` 按 `created_at` 月分区，便于后续整月归档
+- **快照不分区**：snapshots 数量级远小于 events，单表存放
+
+### 10.2 Phase 2 演进
+
+- 冷数据归档到对象存储（S3 / OSS）：12 个月以前的事件
+- 归档格式：parquet 列存（按 entity_ref + kind 组织，便于按条件回放）
+- 归档后主库保留事件元数据（event_id / kind / created_at / git_ref）+ payload 指针，全量 payload 在对象存储
+- 查询透明：API 层判断是否需要从对象存储取 payload
+
+## 11. Phase 1 边界与约束
+
+- 事件不可变（写入即定型，禁止 UPDATE / DELETE）
+- 单事件 payload 限制 1MB（超限的事实数据走 §7 摘要 + 引用模式）
+- chapter.draft_autosaved 仅记摘要不记完整内容（避免 EventStore 膨胀）
+- 流式 LLM chunk 不入 EventStore（仅 stream_completed 聚合一条）
+- 全表 RLS 强制 tenant_id 过滤
+- 所有事件先 zod 校验再 INSERT
+- replay 失败的单条事件降级（不阻塞整体）
+
+## 12. Phase 2 演进路径
+
+| Phase 2 工作 | 落地点 | Phase 1 预留 |
+|---|---|---|
+| 冷数据归档（S3 / OSS + parquet） | 归档 worker + API 透明取 payload | 月分区已就位，归档单位为整月 |
+| 跨项目事件聚合查询（用户级 / 租户级 BI） | 事件流 ETL 到 OLAP（ClickHouse） | tenant_id + actor_id 已就位 |
+| 因果链可视化（前端时间线 + 树状关系） | 新建可视化组件 | cause_event_id 已就位 |
+| 实时事件流给第三方（webhook / kafka） | EventBridge 模式 | EventEnvelope 抽象已就位 |
+| 跨 EventStore replay 测试沙箱（演练历史决策） | replay engine + 沙箱环境 | versioned deserializer 已就位 |
+
+## 13. 与其他文档的关系
+
+- `../../architecture.md §8.6`：架构级原则陈述（瘦身后引用本文档）
+- `data-model.md`：event_store / snapshots 表 schema（与本文档 §3 同步）
+- `../../architecture.md §10.8.2`：EventEnvelope 抽象（实时订阅的传输层契约）
+- `../../frontend/editor-and-author-mode.md`：章节正文 L1 / L2 / L3 三层保护（与本文档 §8.4 一致）
+- `../agents/graphbuilder-spec.md`：graph.* 事件 payload 详细 schema 来源
+- `../agents/reviewer-spec.md`：review.* 事件 payload 详细 schema 来源
+- `../services/llm-gateway-spec.md`：llm.* 事件与 9 类错误码定义来源
+- `../services/context-orchestrator-spec.md`：Layer B `tool_result_event` 落盘走本服务

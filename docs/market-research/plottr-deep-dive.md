@@ -2,7 +2,7 @@
 
 > 调研日期：2026-03-28
 > 版本：v0.1
-> 依赖文档：`docs/architecture.md` v0.2-draft、`docs/director-spec.md` v0.1-draft
+> 依赖文档：`docs/architecture.md` v0.2-draft、`docs/backend/agents/director-spec.md` v0.1-draft
 
 ---
 

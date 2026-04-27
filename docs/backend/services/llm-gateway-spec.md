@@ -1,0 +1,607 @@
+# LLM Gateway — 服务规范文档
+
+> 版本：v0.1-draft | 日期：2026-04-25 | 状态：讨论中
+>
+> 依赖文档：`docs/architecture.md`、`docs/backend/services/context-orchestrator-spec.md`、`docs/backend/agents/director-spec.md`、`docs/backend/agents/reviewer-spec.md`、`docs/backend/agents/writer-spec.md`、`docs/backend/agents/graphbuilder-spec.md`
+
+---
+
+## 1. 文档定位
+
+LLM Gateway 是 Narrative Maestro 中**所有 LLM 调用的唯一入口**——所有 Agent 在 Context Orchestrator 装配完上下文之后，都通过 Gateway 完成 LLM 调用。本文档定义 Gateway 在 Phase 1 的完整行为规范：调用接口、流式协议、重试与主动纠错策略、熔断与兜底恢复链、模型路由、Provider 池与 BYOK 集成、Token 与成本监控、异常事件契约。
+
+**实现层选型**：Gateway 内部使用 [LiteLLM](https://github.com/BerriAI/litellm) 作为多 provider 适配层，统一 OpenAI 兼容协议封装 DeepSeek / Kimi / GLM 三家中文优化 provider 的差异（含中转站）。LiteLLM 仅是适配工具——本文档的接口契约（§3）、五层兜底（§5）、路由表（§6）与监控（§8）仍由 Gateway 自行实现，不直接依赖 LiteLLM 的 Router/Proxy 高级能力。
+
+本文档不负责：
+
+- 上下文装配（见 `context-orchestrator-spec.md`）
+- 业务判断与 prompt 模板（见各 Agent spec）
+- 知识图谱事实数据（见 `../../architecture.md §6 / §12`）
+- LLM 自身的能力边界（由各模型 provider 的官方文档定义）
+
+---
+
+## 2. 服务定位
+
+### 2.1 核心角色
+
+LLM Gateway 是**业务无关的 LLM 调用执行层**——它不知道这次调用是审核、生成还是抽取，只负责：
+
+- 接收装配好的 prompt（messages 数组）+ 路由提示（task_kind）+ 任务标识（task_id）
+- 解析路由配置选定模型与 provider
+- 执行 LLM 调用（同步或流式）
+- 处理重试、熔断与兜底恢复
+- 记录 Token 使用、成本与异常事件
+- 把结果（同步响应或流式 chunk 序列）返回调用方
+
+### 2.2 非目标
+
+LLM Gateway **不承担**以下职责：
+
+- 不做上下文装配（那是 Context Orchestrator）
+- 不知道业务语义（不解析 prompt 内容、不理解结构化输出含义）
+- 不维护 Agent 间的逻辑（不做 task_id 跨任务关联——那是 Orchestrator 与各 Agent）
+- 不管 prompt 模板与 schema 设计（各 Agent spec 定义）
+- 不做模型能力探测（capability map 由路由表静态配置）
+- 不做提示词缓存优化（Phase 1 留待 Provider 端能力）
+
+### 2.3 与其他服务的边界
+
+| 协作方 | Gateway 承担 | 协作方承担 |
+|---|---|---|
+| **Context Orchestrator** | 接收 `AssembledContext` 转化为 messages 调用 LLM | 提供已装配的上下文 + 预算 |
+| **Writer / Reviewer / Director / GraphBuilder** | 执行 LLM 调用并返回结果（含流式） | 提供 prompt template + 业务级解析 |
+| **EventStore** | 写入 `llm_call_*` 事件（attempted / succeeded / failed / circuit_tripped 等） | 持久化与 replay |
+| **前端** | 通过 SSE 推送流式 chunk + Token 使用面板 | 渲染流式输出 + 用户操作 |
+
+---
+
+## 3. 调用接口
+
+### 3.1 主要方法
+
+```typescript
+interface LLMGateway {
+  // 同步调用（一次性返回完整响应）
+  call(request: LLMRequest): Promise<LLMResponse>;
+
+  // 流式调用（返回 chunk 流）
+  stream(request: LLMRequest): AsyncIterable<LLMStreamChunk>;
+
+  // Token 使用与成本查询
+  getUsage(scope: UsageScope): Promise<UsageReport>;
+}
+
+interface LLMRequest {
+  task_id: string;                  // 来自 Orchestrator 的任务 ID（Layer C 任务边界）
+  task_kind: TaskKind;              // 路由 hint，决定默认模型选择
+  messages: Message[];              // 装配好的对话消息（system / user / assistant / tool）
+  response_format?: 'text' | 'json' | { schema: JSONSchema };  // 输出格式约束
+  streaming: boolean;               // 是否流式
+  
+  model_override?: ModelId;         // 用户级或调用级显式指定（覆盖路由）
+  provider_override?: ProviderId;   // 用户级或调用级显式指定 provider
+  budget_tokens: number;            // 由 Orchestrator 下发的预算（Gateway 不二次裁剪，超限直接报错）
+  
+  metadata?: Record<string, unknown>;  // 透传字段（项目 ID、章节 ID 等，用于成本归因）
+}
+
+interface LLMResponse {
+  call_id: string;                  // 本次调用的唯一 ID
+  model_used: ModelId;              // 实际使用的模型（可能因兜底降级而非默认）
+  provider_used: ProviderId;        // 实际使用的 provider
+  content: string | StructuredOutput;  // 响应内容
+  usage: TokenUsage;                // 输入 / 输出 / 缓存 token 数
+  cost_estimate: number;            // 估算成本（按 model 定价 + provider 加价系数）
+  attempts: AttemptLog[];           // 重试历程（每次尝试的状态、错误、耗时）
+  fallback_path?: FallbackStep[];   // 如经历了兜底降级，记录降级路径
+}
+
+interface LLMStreamChunk {
+  type: 'content' | 'thinking' | 'tool_use' | 'usage' | 'error' | 'done';
+  call_id: string;
+  sequence: number;                 // chunk 序号，从 0 递增（用于断线重连定位）
+  payload: unknown;
+  timestamp: string;
+}
+```
+
+### 3.2 流式协议（SSE）
+
+**传输方式**：Server-Sent Events over HTTP，前端用 `EventSource` 或 `ReadableStream` 消费。WebSocket 留给前端实时通信（流式 LLM 不必走 WS）。
+
+**chunk 顺序约定**：
+
+```
+sequence 0  : { type: 'content', payload: { delta: '...' } }
+sequence 1  : { type: 'content', payload: { delta: '...' } }
+...
+sequence N  : { type: 'usage', payload: { input_tokens, output_tokens, ... } }
+sequence N+1: { type: 'done', payload: { call_id, model_used, ... } }
+```
+
+**心跳**：每 30 秒发送 `: keepalive` 注释行，防止中转站和前端代理超时关闭连接。
+
+**断线重连（Phase 1 简化版）**：
+
+- 客户端断开 → 服务端继续拉取 LLM 响应直到完成 → 完整响应写入 EventStore（`llm_stream_completed` 事件）
+- 客户端重连时携带 `call_id`，Gateway 从 EventStore 重放剩余 chunk
+- Phase 2 才考虑"边推边落盘 + 客户端按 sequence 续传"的高级机制
+
+**错误中断**：流式过程中遇错 → 推送 `{ type: 'error', payload: { code, message, retriable } }` → 然后 `{ type: 'done' }` 结束流；调用方按 §4 重试策略决定是否重发整次调用。
+
+---
+
+## 4. 重试与主动纠错策略
+
+Gateway 的重试不是盲目"再试一次"——按错误类型走**针对性纠错路径**。每次重试前必须分析上一次失败的具体原因，调整请求内容或路由后再发。
+
+### 4.1 错误分类与对应策略
+
+| 错误类型 | 信号 | 处理策略 | 最大重试次数 |
+|---|---|---|---|
+| **网络抖动 / 超时** | 连接 reset / timeout 无响应 | 指数退避（1s / 2s / 4s）后重试同 provider | 3 |
+| **限流 (429)** | HTTP 429 + `Retry-After` header | 按 `Retry-After` 等待后重试；若 header 缺失则退避 5s | 5 |
+| **认证失败 (401 / 403)** | 鉴权错误 | 立即切换备用 key，不重试同 key | 切 key 后重试 1 次 |
+| **服务端错误 (5xx)** | provider 故障 | 切换备用 provider（中转站轮换） | 切 provider 后重试 2 次 |
+| **prompt_too_long** | 输入超模型上下文窗口 | 触发 Layer B 重型压缩 → Orchestrator 重新装配 → 重发 | 1（压缩后再发不再重试） |
+| **content_filter / safety_block** | provider 安全策略拦截 | **不重试**——直接返回错误，由 Director 按 `../../cross-cutting/content-safety.md` 转译给用户（"本段无法生成，建议调整大纲 / 细纲"）；ContentSafetyService 辅助判定具体敏感类目 | 0 |
+| **schema 解析失败** | 期望 JSON 但返回非法 JSON / 字段缺失 | **主动纠错**：把校验错误附加到 prompt 重发，明确指出哪条字段不齐 | 2 |
+| **空响应** | 输出为空字符串 | 重试同模型同 provider 一次；仍空则降级模型 | 1 |
+| **token 超出 max_output** | provider 截断 | 提示调用方分段或换更大模型；不自动重试 | 0 |
+
+### 4.2 主动纠错的重试 prompt 增强
+
+针对 `schema 解析失败`，重试时在原 prompt 末尾追加：
+
+```
+[校验错误反馈]
+你上一次的输出没有通过 JSON schema 校验。具体错误：
+- 字段 "issues[0].evidence_refs" 缺失
+- 字段 "conclusion" 不是合法枚举值（你输出了 "ok"，应为 'pass' | 'proceed_with_issues' | 'must_revise' | 'must_rollback'）
+
+请按以下要求重新输出，不要包含任何解释文字，只输出 JSON：
+[原始 schema 描述]
+```
+
+这种纠错路径明显优于"原 prompt 再发一次"——后者经常重复同一错误，前者大幅提高一次重试就成功的概率。
+
+### 4.3 重试日志
+
+每次尝试都写入 `llm_call_attempted` 事件：
+
+```typescript
+interface AttemptLog {
+  attempt_no: number;
+  model: ModelId;
+  provider: ProviderId;
+  started_at: string;
+  ended_at: string;
+  outcome: 'success' | 'retriable_error' | 'fatal_error' | 'fallback_triggered';
+  error_class?: string;             // 见 §4.1 表格
+  error_message?: string;
+  http_status?: number;
+  tokens_used?: TokenUsage;         // 即使失败也可能产生 token 计费（部分 provider）
+}
+```
+
+总重试次数硬上限：**单次 `LLMRequest` 最多 5 次重试**（跨所有错误类型累计）；超限触发熔断进入 §5 兜底恢复链。
+
+---
+
+## 5. 熔断与兜底恢复链
+
+仅靠重试不够——重试穷尽后必须有**兜底恢复**让任务能继续，不能告警就完事。Gateway 实现按代价升序的兜底链，每一层都是上一层失败时的接管路径。
+
+### 5.1 五层兜底（按代价升序）
+
+```plantuml
+@startuml
+skinparam backgroundColor transparent
+start
+
+:LLM Request 进入 Gateway;
+
+partition "层 1：同模型同 provider 重试" {
+  :按 §4 错误分类纠错重试\n上限 5 次;
+  if (成功?) then (是)
+    :返回响应;
+    stop
+  endif
+}
+
+partition "层 2：同模型切 provider" {
+  :从备用 provider 池选下一个\n（官方 → 中转 A → 中转 B）;
+  if (成功?) then (是)
+    :返回响应;
+    stop
+  endif
+}
+
+partition "层 3：家族内降级模型" {
+  if (用户允许降级?) then (是)
+    :家族内降级阶梯\nDeepSeek reasoner→chat\nKimi 128k→32k→8k\nGLM plus→4→flash\n（不跨家族）;
+    if (成功?) then (是)
+      :返回响应\n(标注 fallback_path);
+      stop
+    endif
+  endif
+}
+
+partition "层 4：任务切片" {
+  if (任务可切片?) then (是)
+    :Orchestrator 介入：\n长章节分段 / 多维拆单维 / 大 patch 拆小;
+    if (切片调用全部成功?) then (是)
+      :合并结果返回;
+      stop
+    endif
+  endif
+}
+
+partition "层 5：持久化失败 + 用户介入" {
+  :任务进入 BLOCKED 状态;
+  :EventStore 写 llm_call_blocked 事件;
+  :前端弹用户介入对话框\n切 BYOK / 换模型 / 跳过本次 / 离线模式;
+  :等待用户决策;
+}
+
+stop
+@enduml
+```
+
+### 5.2 各层细节
+
+**层 1：同模型同 provider 重试**——§4 已展开。
+
+**层 2：同模型切 provider**
+
+- 官方 key 池内多渠道路由（详见 §7）：官方 → 中转 A → 中转 B → ...
+- 切 provider 时保留模型选择不变；只改路由路径
+- 单次调用最多切换 3 个 provider；全部失败则进层 3
+- 切换原因记入 `provider_switched` 事件
+
+**层 3：家族内降级模型**
+
+- 降级阶梯（**仅在同一 provider 家族内降级，不跨家族**——避免不同家族的 prompt 风格差异引入额外失败）：
+  - DeepSeek 家族：`deepseek-reasoner` → `deepseek-chat` → 进层 4
+  - Kimi 家族：`kimi-v1-128k` → `kimi-v1-32k` → `kimi-v1-8k` → 进层 4
+  - GLM 家族：`glm-4-plus` → `glm-4` → `glm-4-flash` → 进层 4
+- 跨家族切换不通过本层——若需要切换家族（例如 DeepSeek 整家族失败），用户介入路径走层 5 手动改路由
+- **必须在用户允许降级时才执行**——项目设置默认 `allow_model_downgrade: true`，用户可关闭
+- 降级时在响应中明确标注 `fallback_path: [{ from: 'kimi-v1-128k', to: 'kimi-v1-32k', reason: '...' }]`，前端弹"本次使用降级模型"提示
+- 仅适用于"质量损失可接受"的任务——`writer_chapter_draft` 默认**不允许**降级（章节生成质量影响大）；`reviewer_textual` / `director_translate` / `graphbuilder_extract` 等可降级
+
+**层 4：任务切片**
+
+- Gateway 通知 Orchestrator："本次调用无法在单次内完成，请切片"
+- 切片策略由调用方决定：
+  - Writer：长章节按 6.6 流式 tool 调用切多段
+  - Reviewer：9 维拆 9 次单维调用，最后由 Reviewer 自己合并
+  - GraphBuilder：10 类按段单独调用
+  - Director 独立核验：单次 verify 拆为多次 sub-verify
+- 切片调用走新的 LLMRequest，每个独立走重试链
+- 任一切片彻底失败则整体失败进层 5
+
+**层 5：持久化失败 + 用户介入**
+
+- 章节状态机：DRAFTING → BLOCKED；或独立任务直接终止
+- EventStore 写 `llm_call_blocked` 事件，包含完整 `attempts` 与 `fallback_path` 历程
+- 前端弹用户介入对话框，至少提供四个出口：
+  - **手动换模型**：覆盖路由表把当前 task_kind 切到其他模型（仅本次或永久）
+  - **跳过本次任务**：放弃当前章节生成 / 审核，回到上一稳定状态
+  - **稍后重试**：保持任务 BLOCKED，等待平台 key 池恢复（用户可在通知中心查看进展）
+  - **联系客服**：触发支持工单，附带 `attempts` 与 `fallback_path` 上下文
+
+### 5.3 熔断器
+
+熔断器与重试上限分开：
+
+- **重试熔断**：单次 `LLMRequest` 累计重试 5 次仍失败 → 进层 2
+- **provider 熔断**：单 provider 在 5 分钟内连续 3 次失败 → 该 provider 标记为 `degraded`，10 分钟内不路由到它（健康检查恢复后解除）
+- **任务级熔断**：单任务（Layer C 边界内）所有兜底层穷尽 → 进层 5
+
+熔断状态记入 EventStore，前端 Token 监控面板可展示当前 provider 健康度。
+
+---
+
+## 6. 模型路由
+
+### 6.1 路由方案
+
+Phase 1 采用**默认 + 覆盖（混合方案）**：
+
+- 系统内置默认路由表（见 §6.2），按 `task_kind` 选模型
+- 用户可在项目设置里**按 task_kind 全局覆盖**默认
+- 单次调用可通过 `LLMRequest.model_override` 临时覆盖（主要用于 §5 兜底降级与用户介入路径）
+
+### 6.2 Phase 1 默认路由表
+
+> 模型选型原则：长文本生成走 Kimi 128k（128k 上下文 + 中文文学语感）；复杂推理走 DeepSeek reasoner（R1 系列推理能力强）；中等结构化任务走 DeepSeek chat（V3，速度 + 性价比）；轻量任务走 GLM-4-flash（最便宜）。
+
+| 任务类型 | 默认模型 | 分层 | 理由 |
+|---|---|---|---|
+| `writer_chapter_draft` | **kimi-v1-128k** | 重 | 长 context + 中文文学语感 + 风格保持 |
+| `reviewer_textual` | deepseek-chat | 中 | 文本层 3 维判断，不需长结构基线，速度优先 |
+| `reviewer_structural` | **deepseek-reasoner** | 重 | 结构层 6 维判断 + 跨章节奏 + pending 增量审核，需复杂推理 |
+| `graphbuilder_extract`（节点段） | deepseek-chat | 中 | 多类型结构化输出，schema 严格，V3 JSON 模式稳 |
+| `graphbuilder_extract`（关系段） | glm-4-flash | 轻 | 关系层规模小、模式清晰，单价低 |
+| `director_translate` | deepseek-chat | 中 | 归纳 + 用户对话风格 |
+| `director_verify` | **deepseek-reasoner** | 重 | 独立核验需复杂推理 + 反质询 |
+| `import_analysis` | **kimi-v1-128k** | 重 | 多文档语义解析 + 跨章关联，需长 context |
+| 主归属推断（plotline） | glm-4 | 中 | 语义对照，规模小但精度要求高，GLM-4 中文语义强 |
+| Story Arc 摘要生成 | glm-4-flash | 轻 | 章节摘要类，结构化提示充分 |
+| 节奏度量解释 | glm-4-flash | 轻 | 解释规则化数值，不做判断 |
+| `extension_stylist`（首个可插拔扩展） | deepseek-chat | 中 | 文风 polish 的默认模型；用户可在项目设置覆盖（详见 `../agents/stylist-spec.md §3.7`） |
+
+### 6.3 路由配置 schema
+
+```typescript
+interface ModelRoutingConfig {
+  // 系统默认（不可改，由 §6.2 定义）
+  defaults: Record<TaskKind, ModelId>;
+
+  // 用户全局覆盖（按 task_kind）
+  user_overrides: Partial<Record<TaskKind, ModelId>>;
+
+  // 模型降级开关
+  allow_model_downgrade: boolean;        // 默认 true
+  blocked_downgrade_tasks: TaskKind[];   // 默认 ['writer_chapter_draft']，不允许降级的任务
+}
+
+// 用户层不出现 BYOK 配置——所有 LLM 调用统一走平台 key 池。
+// 平台运维侧通过 §7.3 的内部接口管理 key 池中的多渠道凭证（官方直连 + 多个中转站）。
+```
+
+### 6.4 路由解析流程
+
+每次 `LLMRequest` 进入 Gateway：
+
+1. **模型选择**：`request.model_override > user_overrides[task_kind] > defaults[task_kind]`
+2. **Provider 选择**：所有调用统一走**平台 key 池**——按健康度 + 限流余量 + 价格在多渠道（官方直连 + 多个中转站）间路由（详见 §7）。用户层不指定 provider；`request.provider_override` 仅用于平台运维侧调试与五层兜底中切换 provider 的内部传参
+3. 进入调用执行流程（§4 / §5）
+
+---
+
+## 7. 平台 Key 池
+
+### 7.1 设计原则
+
+所有 LLM 调用**统一走平台维护的官方 key 池**——用户层不再暴露 BYOK 配置。这个决策的目的：
+
+- **稳定性可控**：避免用户从各种渠道获取的不稳定 key 影响产品体验
+- **成本归集**：所有调用计费集中在平台账单，便于成本控制与商业化结算
+- **支持收集用户行为数据**：调用流量集中后可统一做使用模式分析（不涉及内容隐私的元数据层）
+
+BYOK 作为一种**内部能力**保留，仅供平台运维侧管理 key 池中的多渠道凭证使用，不暴露给最终用户（Phase 2 可视产品需要再考虑对高级用户开放）。
+
+### 7.2 多渠道 Key 池
+
+**池结构**：
+
+- 平台运维在 key 池中配置多个渠道：DeepSeek 官方 + Moonshot 官方 + 智谱 GLM 官方 + 多个中转站
+- 中转站可同时承载多家族 API（OpenAI 兼容协议大多数中转站都已支持 DeepSeek / Kimi / GLM）
+- 每次调用按健康度 + 限流余量 + 价格在多渠道间路由
+- 单 provider 失败时自动切换（与 §5 层 2 协作；同家族跨 provider，不同家族不互切）
+
+**健康度管理**：
+
+```typescript
+interface ProviderHealth {
+  provider_id: string;
+  status: 'healthy' | 'degraded' | 'down';
+  last_success_at: string;
+  recent_failures: number;          // 5 分钟窗口内
+  rate_limit_remaining?: number;    // 来自 provider 的 X-RateLimit headers
+  avg_latency_ms?: number;          // 滑动平均
+}
+```
+
+健康度信息持久化到 `provider_health` 表（Phase 2 可考虑做成内存缓存 + 持久化双写）。
+
+### 7.3 内部 Key 配置接口（仅运维侧）
+
+平台运维通过内部 admin 接口管理 key 池——不暴露给最终用户：
+
+```typescript
+interface InternalProviderConfig {
+  provider_id: string;                  // 渠道唯一标识（如 'deepseek_official' / 'moonshot_official' / 'glm_official' / 'transit_a'）
+  family: 'deepseek' | 'moonshot' | 'glm';  // 家族归属（中转站若多家族支持则注册多条记录）
+  litellm_provider_prefix: string;      // LiteLLM 适配前缀（如 'deepseek' / 'moonshot' / 'openai'——中转站统一用 OpenAI 兼容协议）
+  base_url: string;                     // 渠道 API 基地址
+  api_key_encrypted: string;            // 用平台主密钥加密
+  enabled: boolean;
+  weight: number;                       // 路由权重
+  cost_multiplier: number;              // 相对于官方定价的加价系数（中转站可能更便宜或更贵）
+  added_at: string;
+  last_validated_at: string;
+}
+```
+
+**安全约束**：
+
+- 所有 API key 用平台主密钥加密存储，不明文落库
+- 内部接口仅供运维 admin 角色访问，普通用户与项目级别都无访问权限
+- 平台密钥轮换有标准流程，渠道切换不影响业务调用（用 provider_id 抽象）
+
+### 7.4 健康检查与失败切换
+
+- 后台定时任务（每 1 分钟）对 healthy / degraded provider 发心跳请求确认存活
+- 调用时若 provider 标记为 `down` 直接跳过
+- 切换链（同家族内）：`DeepSeek 官方 → 中转 A (DeepSeek) → 中转 B (DeepSeek) → ...`（Kimi / GLM 同理），按健康度降序
+- 不跨家族切换 provider——跨家族切换通过 §5 层 5 用户介入路径手动改路由
+
+---
+
+## 8. Token 与成本监控
+
+### 8.1 监控对象
+
+每次成功的 LLM 调用都记录：
+
+```typescript
+interface TokenUsage {
+  input_tokens: number;
+  output_tokens: number;
+  cache_hit_tokens?: number;        // DeepSeek `prompt_cache_hit_tokens`（命中上下文硬盘缓存，× 0.1 折扣）
+                                    // Kimi / GLM 当前无 prompt cache 公开接口，此字段为 0
+}
+
+interface CostRecord {
+  call_id: string;
+  task_id: string;
+  task_kind: TaskKind;
+  project_id: string;
+  
+  model_used: ModelId;
+  provider_used: ProviderId;
+  is_byok: boolean;                 // Phase 1 仅运维内部使用；用户走平台 key 池
+  
+  usage: TokenUsage;
+  cost_estimate: number;            // 按 cross-cutting/quota-billing.md §1 token 系数 × 模型官方定价 × provider cost_multiplier
+                                    // input × 1.0 / output × 1.0 / cache_hit × 0.1（仅 DeepSeek）
+                                    // 失败 partial token 仍计入；家族内降级按实际执行模型计价（quota-billing.md §2）
+  
+  context_capacity: {                // 实时 context 容量（用于前端右上角显示）
+    used: number;
+    limit: number;                   // 当前模型的 context window
+    utilization: number;             // used / limit
+  };
+  
+  created_at: string;
+}
+```
+
+### 8.2 聚合维度
+
+- 项目级：累计 token / 累计成本 / 按 task_kind 分布
+- 用户级：跨项目累计
+- 时间级：按日 / 按周 / 按月
+- Agent 级：哪个 Agent 消耗最多
+
+### 8.3 前端展示接口
+
+```typescript
+interface UsageReport {
+  scope: 'project' | 'user' | 'session';
+  scope_id: string;
+  
+  current_session: {
+    tokens_used: number;
+    cost_estimate: number;
+    context_utilization: number;     // 当前 task_id 的 context 使用率
+  };
+  
+  history: {
+    by_day: Array<{ date: string; tokens: number; cost: number }>;
+    by_task_kind: Record<TaskKind, { tokens: number; cost: number }>;
+    by_model: Record<ModelId, { tokens: number; cost: number }>;
+  };
+}
+```
+
+**实时推送**：每次调用结束后通过 WebSocket 推送 `cost_updated` 事件到前端，前端右下角或右上角的成本浮窗实时刷新（具体位置由前端 UI 布局决定，详见 `../../architecture.md §10`）。
+
+### 8.4 预警与限额
+
+Quota Service（`../../architecture.md §4.2`）按 §11.5 规则消费 `quota_records`，Gateway 在每次调用前后做配额检查：
+
+**用户日 token 软上限**（`quota_records` period='daily'）：
+- 50%：无提示
+- 80%：前端 toast 提示（`warn_threshold_reached` 标记一次）
+- 100%：**阻塞** LLM 调用 + 弹对话框（"今日额度已用完，请明天再试 / 联系客服增加配额"）；不允许用户自助突破（防滥用）；次日 00:00（按用户 timezone）reset
+
+**项目月度成本上限**（`projects.monthly_cost_limit_usd`，默认 $20）：
+- 80%：前端 toast 提示
+- 100%：阻塞所有 LLM 调用 + 弹用户介入对话框（增加上限 / 暂停项目）；用户可自助调整 $0-$200 区间，超 $200 联系客服
+
+**项目数 / 存储上限**：硬上限，阻塞「新建项目」/「新建章节 / commit」动作；已有内容只读保留。
+
+**存量保留**：任何上限触发都不删除已生成内容（详见 `../../cross-cutting/quota-billing.md`）。
+
+预警事件写 EventStore（`cost_threshold_reached`，编码期统一迁移到 `cost.threshold_reached`），含 scope（user_daily_tokens / project_monthly_cost / project_count / storage）+ scope_id + threshold + current。
+
+---
+
+## 9. 异常路径与事件契约
+
+### 9.1 EventStore 事件类型
+
+| 事件类型 | 触发时机 | payload 关键字段 |
+|---|---|---|
+| `llm_call_attempted` | 每次重试前 | call_id / attempt_no / model / provider |
+| `llm_call_succeeded` | 调用成功 | call_id / usage / cost_estimate / fallback_path? |
+| `llm_call_failed` | 单次重试失败（非最终） | call_id / attempt_no / error_class / error_message |
+| `provider_switched` | 进入 §5 层 2 | call_id / from_provider / to_provider / reason |
+| `model_downgraded` | 进入 §5 层 3 | call_id / from_model / to_model / reason |
+| `task_sliced` | 进入 §5 层 4 | original_task_id / slice_task_ids[] / strategy |
+| `llm_call_blocked` | 进入 §5 层 5 | call_id / attempts[] / fallback_path[] / pending_user_decision |
+| `provider_health_changed` | provider 健康度状态变化 | provider_id / old_status / new_status |
+| `cost_threshold_reached` | 成本预警 | scope / scope_id / threshold / current |
+| `byok_validation_failed` | BYOK key 验证失败 | provider_id / reason |
+| `llm_stream_completed` | 流式调用完整结束（含错误结束） | call_id / total_chunks / completion_status |
+
+### 9.2 错误码标准
+
+```typescript
+type LLMGatewayErrorCode =
+  | 'NETWORK_ERROR'
+  | 'RATE_LIMITED'
+  | 'AUTH_FAILED'
+  | 'PROVIDER_ERROR'
+  | 'PROMPT_TOO_LONG'
+  | 'CONTENT_FILTERED'
+  | 'SCHEMA_VALIDATION_FAILED'
+  | 'EMPTY_RESPONSE'
+  | 'OUTPUT_TRUNCATED'
+  | 'PROVIDER_UNSUPPORTED'        // 模型与 provider 不匹配
+  | 'BUDGET_EXCEEDED'             // 预算超限
+  | 'COST_THRESHOLD_BLOCKED'      // 成本预警阻塞
+  | 'CIRCUIT_TRIPPED'             // §5 层 5 终态
+  | 'BYOK_INVALID';
+```
+
+每个错误对应明确的处理建议，调用方可据此决定是否进入 §5 兜底层。
+
+---
+
+## 10. Phase 1 边界与约束
+
+- **三家中文优化模型**：Phase 1 接入 DeepSeek（V3 / R1）+ Moonshot Kimi（v1-8k / 32k / 128k）+ 智谱 GLM（4 / 4-flash / 4-plus）三家族；Anthropic Claude / GPT / Gemini 留 Phase 2
+- **LiteLLM 适配**：Gateway 内部用 LiteLLM 封装多 provider 差异，统一走 OpenAI 兼容协议；不依赖 LiteLLM Router/Proxy 的高级能力（避免与本文档 §5 兜底链 / §6 路由表重复实现冲突）
+- **BYOK 不暴露给用户**：Phase 1 所有 LLM 调用走平台 key 池；BYOK 仅作为平台运维侧的内部 key 管理能力
+- **官方 key 池规模**：Phase 1 至少接入 DeepSeek / Moonshot / 智谱 三家官方直连 + 1 个多家族中转站（具体中转站选型留实现阶段）
+- **流式断线重连**：Phase 1 简化版（断线后服务端继续拉取，重连时整段重放），高级 sequence 续传留 Phase 2
+- **多实例流式路由**：Phase 1 用 sticky session 让 SSE 连接绑定到处理它的实例；消息总线模式留 Phase 2
+- **成本预警**：Phase 1 启用项目月度成本上限（软）+ 用户日 token 软上限（按 input/output/cache_hit 分项 + 总成本 ¥ 双重统计）；用户级跨项目月度成本上限留 Phase 2
+- **健康检查**：Phase 1 实现基础心跳 + 5 分钟窗口失败计数；高级 SLA 监控留 Phase 2
+- **重试与兜底**：完整 5 层兜底链 Phase 1 必须实现；§5 层 4 任务切片 Phase 1 至少支持 Reviewer 与 GraphBuilder 切片，Writer 长章节切片可降级为"分章重试"
+- **缓存**：Phase 1 仅自动消费 DeepSeek `prompt_cache_hit_tokens` 折扣；不主动做 cache_control 优化（Kimi / GLM 当前无公开 prompt cache 接口）；高级缓存策略留 Phase 2
+
+---
+
+## 11. Phase 2 演进路径
+
+| Phase 2 工作 | 落地点 | Phase 1 预留 |
+|---|---|---|
+| Anthropic Claude 家族接入 | LiteLLM 已原生支持 anthropic prefix；新增家族条目 + 路由表 | LiteLLM 适配层 + `LLMRequest.family` 字段已支持 |
+| 其他英文家族接入（GPT / Gemini） | LiteLLM 已原生支持 openai / vertex_ai prefix | 同上 |
+| 高级流式断线续传 | sequence-based 续传协议 | chunk 已带 sequence 字段，EventStore 已记录全程 |
+| 多实例消息总线流式路由 | 替换 sticky session 为 pub/sub 消息总线 | Phase 1 流式协议与事件契约不变 |
+| 智能成本优化 | prompt cache 主动管理 / 动态路由 / batch 调用 | cost monitoring 已记录详细 token 使用 |
+| 用户级跨项目预警 | 用户级 cost aggregation | CostRecord 已含 user 维度 |
+| 高级用户 BYOK 入口（按产品需要决定） | 把 §7.3 内部接口的能力面向高级用户开放 | 内部 BYOK 能力已实现，仅是开关与 UI 改造 |
+
+整体演进只是扩展，不动 Phase 1 的接口契约与事件协议。
+
+---
+
+## 12. 与其他设计文档的关系
+
+- `../../architecture.md §11`：模型接入、BYOK、成本策略——本文档展开 Phase 1 的具体实现规约
+- `../../architecture.md §8.7 / §5`：上下文治理三层模型——Gateway 是 Layer A 装配后的执行层，与 Layer B 运行齿轮的"prompt_too_long 触发重型压缩"协作
+- `context-orchestrator-spec.md §3.1 §5`：Gateway 接收 Orchestrator 装配的 messages 与 budget_tokens；不二次裁剪，超限报错由 Orchestrator 处理
+- `../agents/writer-spec.md §3.1`：Writer 通过 Gateway 流式调用 LLM；流式 chunk 直接转发前端
+- `../agents/reviewer-spec.md §3.2`：Reviewer 两轮 LLM 调用都走 Gateway；schema 校验失败走 §4.2 主动纠错路径
+- `../agents/director-spec.md §9.4`：Director 独立核验任务的多轮调用都走 Gateway；熔断与 Layer B 熔断器协同
+- `../agents/graphbuilder-spec.md §10.1`：GraphBuilder 抽取失败的处置链对应本文档 §5 兜底恢复链
+- 本文档：专注 LLM 调用链路本身，业务无关

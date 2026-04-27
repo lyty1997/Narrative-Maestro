@@ -1,0 +1,420 @@
+# Context Orchestrator — 服务规范文档
+
+> 版本：v0.1-draft | 日期：2026-04-23 | 状态：讨论中
+>
+> 依赖文档：`docs/architecture.md`、`docs/backend/agents/director-spec.md`、`docs/backend/agents/reviewer-spec.md`、`docs/backend/agents/writer-spec.md`
+
+---
+
+## 1. 文档定位
+
+Context Orchestrator 是 Narrative Maestro 的**上下文装配与证据寻址底座**。架构文档 §8 把它定性为"长篇写作系统稳定性的关键底座"，但那里只给出系统级定位。本文档展开它在 Phase 1 的完整行为规范：调用接口、装配策略、预算模型、降级策略、证据指针解析、Story Arc 摘要触发规则以及与其它服务的协作边界。
+
+本文档不负责：
+- 系统总体架构（见 `../../architecture.md`）
+- 各 Agent 行为细节（见对应 spec）
+- LLM Gateway / LiteLLM 的接入细节（见后续技术规范文档）
+
+## 2. 服务定位
+
+### 2.1 核心角色
+
+Context Orchestrator 是系统中**唯一的上下文装配入口**。所有 Agent 调用 LLM 之前，必须经过它装配上下文——Writer、Reviewer、Director、GraphBuilder、Stylist 概莫能外。它的核心职责包括：
+
+- 根据调用方（Agent 类型 + 任务类型）装配对应的上下文基线
+- 在给定 token 预算内完成裁剪与拼装，超预算时按规则降级
+- 解析证据指针（`evidence_ref`）为可直接喂给 LLM 或返回给用户的原件
+- 维护 Story Arc 摘要的生成、增量更新与检索
+- 管理长期事实层（大纲 / 细纲 / 图谱 / 角色设定 / 世界规则 / 伏笔状态等）的缓存与读取
+
+### 2.2 非目标
+
+Context Orchestrator **不承担**以下职责：
+
+- 不做任何业务判断（是否通过审核、是否采纳某个 plotline、是否推进到下一章）
+- 不生成文本（那是 Writer）、不审核文本（那是 Reviewer）、不抽取图谱（那是 GraphBuilder）
+- 不决定 token 预算的总额（预算由 LLM Gateway 基于模型类型下发）
+- 不做模型路由（LLM Gateway 负责）
+
+它的价值是"**让上下文装配这件事成为一件可控、可度量、可审计的系统能力**"——不是 LLM 调用链的附属组件。
+
+### 2.3 与其它服务的边界
+
+| 协作方 | Context Orchestrator 承担 | 协作方承担 |
+|---|---|---|
+| **Writer / Reviewer / Director / GraphBuilder** | 按任务装配上下文 | 提出任务 + 消费装配结果 |
+| **Knowledge Graph Service** | 调用 service 方法取节点 / 关系 | 提供一跳 SQL + 多跳 Cypher |
+| **LLM Gateway** | 提供装配好的上下文 | 执行模型调用 + 返回结果 |
+| **Versioning Service (git + EventStore)** | 调用读接口取历史版本或事件 | 提供 replay 与快照 |
+
+---
+
+## 3. 调用接口
+
+### 3.1 主要方法
+
+Context Orchestrator 对外暴露统一的 TypeScript 接口（最终实现以技术规范文档为准；本 spec 定义契约）：
+
+```typescript
+interface ContextOrchestrator {
+  // 核心装配方法：根据 Agent 类型 + 任务 + 预算装配上下文
+  // 隐式开启一次任务（Layer C 的任务边界起点）
+  assemble(request: AssembleRequest): Promise<AssembledContext>;
+
+  // 证据指针解析：按单个或批量指针懒加载原件
+  // 返回的原件若超过 Layer B B-1 阈值会自动落盘，返回 event_id 而非原文
+  resolveEvidence(refs: EvidenceRef[], taskId: string): Promise<EvidenceBundle>;
+
+  // 规则化度量：对给定实体/章节运行规则化指标计算
+  computeMetrics(target: MetricTarget, kinds: MetricKind[], taskId: string): Promise<Metrics>;
+
+  // Story Arc 摘要：获取 / 触发生成 / 增量更新
+  getArcSummary(projectId: string, arcId: string): Promise<ArcSummary | null>;
+  generateArcSummary(projectId: string, arcId: string, trigger: ArcTrigger): Promise<ArcSummary>;
+
+  // Layer C 任务边界：显式关闭任务，触发 live context 丢弃与事件写入 EventStore
+  closeTask(taskId: string, outcome: TaskOutcome): Promise<void>;
+}
+
+interface AssembleRequest {
+  project_id: string;
+  agent: 'writer' | 'reviewer' | 'director' | 'graphbuilder' | 'stylist';
+  task: TaskKind;            // 具体任务类型，决定裁剪策略
+  chapter_id?: string;
+  pending_patch_id?: string; // Reviewer 审核时传入，联合 pending 装配
+  budget_tokens: number;     // 由 LLM Gateway 根据模型类型下发
+  task_id?: string;          // 同一任务内的追加装配（Reviewer 两轮 / Writer 长章节）；缺省表示开启新任务
+  extra_hints?: Record<string, unknown>;  // 调用方可声明"我特别需要 X"
+}
+
+// TaskKind 枚举值（Phase 1）
+type TaskKind =
+  | 'writer_chapter_draft'          // Writer 章节生成
+  | 'reviewer_textual'              // Reviewer 第 1 轮：textual 审核
+  | 'reviewer_structural'           // Reviewer 第 2 轮：structural 审核
+  | 'director_translate'            // Director 审核报告归纳转译
+  | 'director_verify'               // Director 独立核验
+  | 'graphbuilder_extract'          // GraphBuilder 抽取 pending 增量
+  | 'import_analysis'               // 导入分析
+  | `extension_${string}`;          // 可插拔扩展 Agent（Phase 1 唯一实例 'extension_stylist'）
+
+interface AssembledContext {
+  baseline: BaselineBundle;     // 通用基线 8 项
+  extensions: ExtensionBundle;  // 本次任务的附加基线 / 附加强基线
+  metadata: {
+    total_tokens_used: number;
+    items_included: string[];    // 装配了哪些信号
+    items_dropped: string[];     // 因预算裁剪掉的信号
+    degradation_level: 0 | 1 | 2 | 3;  // 降级档位
+  };
+}
+```
+
+### 3.2 调用时序
+
+以 Reviewer 审核章节为例，完整时序：
+
+1. Director 决定触发审核，调用 `assemble({ agent: 'reviewer', task: 'chapter_review', chapter_id, pending_patch_id, budget_tokens })`
+2. Orchestrator 按"通用基线 + Reviewer 附加强基线"装配，若超预算则降级
+3. Orchestrator 返回 `AssembledContext`
+4. Director 把 context 交给 LLM Gateway 执行 Reviewer LLM 调用
+5. Reviewer 产出报告，Director 收到后若需要独立核验，调用 `resolveEvidence(refs)` + `computeMetrics(...)` 做二次验证
+
+---
+
+## 4. 装配策略
+
+### 4.1 通用基线（引用单一真相源）
+
+通用基线 8 项在 `../../architecture.md §8.5` 定义，本节不重复：当前卷目标、当前章节细纲、相关 plotline、角色状态、世界规则、最近几章原文、当前 Arc 摘要、伏笔状态。
+
+Orchestrator 默认装配这 8 项；各 Agent 的差异通过下一节的"裁剪偏好"调整权重与附加强基线。
+
+### 4.2 Agent 差异化裁剪规则
+
+| Agent | 取材权重 | 附加强基线 | 说明 |
+|---|---|---|---|
+| **Writer** | 最近几章原文 ↑↑、当前场景语境 ↑↑、在场角色状态 ↑ | 当前章节细纲（强约束） | 紧扣文本惯性与人物声线；远期伏笔、非在场人物优先压缩 |
+| **Reviewer（textual 轮）** | 本章原文 ↑↑、最近几章原文 ↑↑、在场角色声线 ↑ | 当前 Arc 摘要 + 最近章节 continuity 片段 | 第 1 轮：仅关注文本表达层（style / character_behavior / consistency_textual），不装配大纲 / 图谱 / pending |
+| **Reviewer（structural 轮）** | 当前章节细纲 ↑↑、图谱快照 ↑↑、历史章节事实 ↑ | 已确认大纲 + 已确认细纲 + 正式图谱快照 + pending 增量 + 规则化 metrics 预计算结果 | 第 2 轮：关注结构层（structure / pacing / foreshadowing / world_rules / plotline_progress / consistency_structural + 跨章节奏），需要联合正式图谱与 pending |
+| **Director** | 审核报告摘要 ↑、跨章节奏信号 ↑、用户历史决策 ↑ | review_reports 指针集 + 跨章节奏聚合窗口 | 独立核验时按需调用 resolveEvidence / computeMetrics 展开 |
+| **GraphBuilder** | 本章原文 ↑↑、已有图谱快照 ↑、plotline 列表 ↑ | 正式图谱实体快照（用于判断"新实体 vs 已有实体"） | 主要做从文本到结构的抽取，不需要远期信息 |
+| **Stylist**（可插拔扩展，post_draft 扩展点） | DRAFT 章节正文 ↑↑、风格配置 ↑、角色声线样本 ↑、最近几章原文 ↑ | 题材模板的风格指南、用户的 StylistConfig | 仅文本表达层 polish；不装配大纲/图谱/pending（防止越权改结构）；模型由用户在项目设置选 |
+| **可插拔扩展（其他实例，Phase 2 启用）** | 由扩展自身声明 | 由扩展自身声明 | Extension Registry 在执行扩展时调 `assemble({ task: 'extension_<id>' })` |
+
+权重的含义：在预算有限时优先保留高权重项，低权重项优先让位。
+
+### 4.3 装配顺序
+
+Orchestrator 按以下顺序装配并累计 token 占用：
+
+1. **必须项**（跳过即任务无法完成）：当前卷目标 + 当前章节细纲 + 对应 plotline
+2. **强基线**（Agent 附加强基线）：Reviewer 的大纲/细纲/图谱/pending、Director 的审核报告摘要等
+3. **高权重项**：各 Agent 权重表里标 ↑↑ 的信号
+4. **中权重项**：标 ↑ 的信号
+5. **其它基线项**：未列出的通用基线项按余下预算装配
+
+每一步装配前都检查预算是否足够；不够时进入降级流程。
+
+---
+
+## 5. 上下文治理齿轮（Layer A / B / C）
+
+本章按 `../../architecture.md §8.7` 定义的三层治理模型展开 Orchestrator 在每层的具体接口、档位、熔断阈值与任务边界约定。三层各司其职：**Layer A 装配齿轮**决定"这次要装什么"、**Layer B 运行齿轮**决定"运行中挤出去什么"、**Layer C 任务边界**决定"跨任务留下什么"。
+
+### 5.1 Layer A：装配齿轮
+
+#### 5.1.1 预算模型
+
+Orchestrator 不决定预算总额——预算由 LLM Gateway 根据**模型类型 × 任务类型**下发。参考默认（具体数值在技术规范阶段敲定）：
+
+| 模型类型 | 任务类型 | 典型基础预算 |
+|---|---|---|
+| 重模型（kimi-v1-128k / deepseek-reasoner） | Writer 章节生成 / 长 context 导入分析 | 60K-100K |
+| 重模型（deepseek-reasoner） | Reviewer 结构层审核 | 40K-80K |
+| 中模型（deepseek-chat） | Reviewer 文本层 / Director 归纳转译 / GraphBuilder 节点段抽取 | 8K-16K |
+| 轻模型（glm-4 / glm-4-flash） | 主归属推断 / Story Arc 摘要 / 节奏度量解释 | 2K-4K |
+
+预算是 Orchestrator 装配时的**硬约束**：即使信号再重要，超预算也必须裁剪。
+
+#### 5.1.2 四档装配档位
+
+Layer A 在一次 `assemble()` 调用内部，按预算占用渐进降级——先尝试全量装配，随占用率升高逐步让位低权重项：
+
+| 档位 | 触发条件 | 动作 | 损耗 |
+|---|---|---|---|
+| **0 无降级** | 预算充足 | 全量装配通用基线 + 附加强基线 + 高权重项 | 0 |
+| **1 轻降级** | 预算占用 > 70% | 压缩"最近几章原文"到摘要 + 关键段落；远期伏笔只保留 setup 指针 | 低 |
+| **2 中降级** | 预算占用 > 85% | 非在场人物状态压缩为一行；世界规则只装配与本章相关的子集；历史 Arc 摘要只保留最近 2-3 个 | 中 |
+| **3 重降级** | 预算占用 > 95% | 只保留"必须项 + 强基线"；其余项用 summary-only + 证据指针替代，LLM 需要时通过 resolveEvidence 按需展开 | 高 |
+
+降级结果的 `degradation_level` 字段记录在 `AssembledContext.metadata` 中；调用方可根据档位决定是否告警或切换到更小的任务切片。
+
+> 注：这四档是**装配期**的信号选择档位，不是 Agent 运行时的对话历史清理。运行时的清理与折叠机制见 §5.2 Layer B。两者同样有四级粒度但对象完全不同，不要混淆。
+
+#### 5.1.3 永远不降级的项
+
+无论 Layer A 档位多高，以下内容**不得裁剪**，宁可让任务失败：
+
+- 当前章节细纲
+- 当前卷目标
+- 当前 plot_event 的主归属 plotline 与相关冲突
+- Reviewer 任务中的 pending_patch 内容
+- Director 独立核验任务中的具体 `evidence_refs` 目标
+
+如果这些信号本身就超出预算，Orchestrator 直接返回 `BudgetExceededError`，由调用方（通常是 Director 或 LLM Gateway）决定切换模型或拆分任务。
+
+### 5.2 Layer B：运行齿轮
+
+#### 5.2.1 触发对象与介入点
+
+Layer B 治理的是**单次任务内多轮 tool-calling 积累的 live context**——典型场景：Director 独立核验连续调用 `resolveEvidence` + `computeMetrics` 若干次、Reviewer 审核时多次 `computeMetrics`、GraphBuilder 批量查询已有图谱节点做 "新实体 vs 已有" 判断。每一轮 tool round（LLM 发起 tool_call → 收到 tool_result → 进入下一轮推理）之间，Orchestrator 都按下述机制清理累积噪声。
+
+tool round 的对话切片结构固定：`[assistant(tool_call)] → [tool(tool_result)] → [assistant(...)]`。Layer B 针对的是其中的 `tool_result` 段——它往往是最庞大、最容易积累、也最容易被 Agent 消费过后就不再需要的部分。
+
+#### 5.2.2 四档运行机制（按代价升序）
+
+借鉴通用 coding agent 的分级压缩哲学（能用便宜的绝不用贵的）：
+
+| 档位 | 对象 | 手段 | 代价 |
+|---|---|---|---|
+| **B-1 工具结果预算** | 单次 tool_result 过大 | 超阈值（默认 50K 字符）落盘到 EventStore 作为 `tool_result_event`；live context 只保留 `event_id` + 2KB preview；Agent 需要完整原件时通过指针重取 | 最低 |
+| **B-2 tool_result 折旧** | 已被 Agent 消费判断的旧 tool_result | 替换为结构化占位符（如 `[resolveEvidence ev_xxx 已取用，结论：采纳 / 驳回 / 待质询]`）——Agent 需要的是"我做过什么判断"而非"原件是什么" | 低 |
+| **B-3 按类型折叠** | 同类 tool 在会话内的多次调用积累 | 同一 `tool_name` 在会话内达到阈值（如 5 次 `resolveEvidence` 或 8 次 `computeMetrics`）时，折叠为一条结构化摘要（`核验了 [ev_a, ev_b, ev_c, ...]，取用结论分布：...`），保留事件边界和时间顺序 | 中 |
+| **B-4 重型压缩** | 单任务会话接近窗口上限（预算 × 0.9） | 触发轻模型结构化摘要：整理已决策问题 / 已采纳证据 / 待定问题 / 下一步动作四栏，替换原会话前缀；保留最近 N 轮原始 tool round 不动 | 高 |
+
+Layer B 默认按"**尽量只触发 B-1/B-2**"的经济学运行——Phase 1 的任务设计已经通过 Layer C 任务边界限制单任务长度，B-4 基本不会被触发，但接口预留。
+
+**Phase 1 阈值参考**（具体数值在技术规范阶段敲定）：
+
+- B-1：单 tool_result > 50K 字符触发落盘
+- B-2：tool round 往回 3 轮之前的 tool_result 默认折旧
+- B-3：同一 `tool_name` 累计 ≥ 5 次触发折叠
+- B-4：累计 tool_result 字符 ≥ 预算 × 0.9 触发
+
+#### 5.2.3 熔断器
+
+Layer B 不允许无限循环。Orchestrator 在以下条件触发**熔断**（不是降级，而是停止自动循环、告警调用方）：
+
+- **证据指针持续 missing**：连续 3 次 `resolveEvidence` 返回 `missing`（对应实体已删除 / 指针失效），停止核验循环
+- **度量与 LLM 判断反复矛盾**：连续 2 次触发 Reviewer 反质询但结论与规则化度量仍不一致，停止交用户
+- **单任务工具产出超限**：单次任务内落盘 tool_result 总量超过 X MB（技术规范阶段敲定）
+- **单任务 tool round 数超限**：默认上限 20 轮（超过通常意味着任务切片过大或陷入循环）
+
+熔断触发后：
+
+1. Orchestrator 向调用方返回 `CircuitBreakerTripped` 错误 + 熔断原因 + 已完成事件列表
+2. 调用方（通常是 Director）把熔断事件写入 EventStore，并在用户侧提示"**需要人工介入**"
+3. 不自动重试；重新启动只能由用户显式决策（调整任务切片、放弃当前核验、切换模型等）
+
+这个机制借鉴了 Circuit Breaker 模式：**用确定性约束替代 LLM 的非确定性判断**——Agent 不知道"该坚持还是该放弃"，硬编码的熔断阈值让系统在明显出错时主动停下。
+
+### 5.3 Layer C：任务边界与无状态原则
+
+#### 5.3.1 任务边界定义
+
+**任务边界**是 Orchestrator 治理的最外层分界——每次 Agent 任务的起止点都是一次天然边界：
+
+- Writer 生成一个章节的起止
+- Reviewer 审核一个章节的起止
+- Director 一次归纳转译 / 一次独立核验任务的起止
+- GraphBuilder 一次图谱抽取任务的起止
+
+每次 `assemble()` 调用对应一次任务开始；调用方在任务结束时显式调用 `closeTask(taskId)` 或 LLM 调用链自然结束。
+
+#### 5.3.2 跨任务持久化约定
+
+跨越任务边界时：
+
+- **live context 完全丢弃**——不保留任何对话历史、tool_result 缓存、思考片段
+- **结构化产出独立持久化**——`ReviewReport` 写入 `review_reports` 表、pending patch 写入 `graph_pending_patches`、章节正文 commit 到 git 仓库
+- **过程事件进 EventStore**——任务启动、装配结果摘要（装配了哪些信号、触发了哪档降级）、熔断事件、独立核验过程、最终产出，全部作为不可变事件写入
+
+因此下次任务开始时，Orchestrator 能从 EventStore + 结构化产出表完整重建所需基线——无需依赖前一次任务的任何 live context。
+
+#### 5.3.3 任务内多次装配
+
+单次任务内部可以有多次 `assemble()` 调用，共享同一 `taskId`——这是 Layer B 运行齿轮的前提。典型场景：
+
+- **Reviewer 两轮审核**：一次审核任务内部先 `assemble({task: 'reviewer_textual'})` 开启任务，再 `assemble({task: 'reviewer_structural', task_id})` 追加装配；两轮之间 Layer B 管理跨轮 tool_result
+- **Writer 长章节分段**：章节生成过程中每 N 千字重新装配一次最新进度（Phase 1 预留接口，基本不使用）
+- **Director 独立核验多轮**：每次核验步骤可能需要针对不同证据重新装配上下文
+
+**接口约定**：
+
+- 首次 `assemble()` 不带 `task_id`，Orchestrator 开启新任务并在返回的 `AssembledContext.metadata` 中包含 `task_id`
+- 后续 `assemble()` 调用传入同一 `task_id` 即视为同任务追加装配，复用任务级缓存（EventStore 中本任务已写事件、已落盘的 tool_result preview 等）
+- 追加装配产生的 token 预算**独立计算**——每次 `assemble()` 仍然按自己的 `budget_tokens` 约束裁剪；Orchestrator 不跨轮合计预算
+- 任务关闭只需一次 `closeTask(task_id, outcome)`，关闭后该 task_id 失效；任何使用已关闭 task_id 的 `assemble()` 调用返回 `TaskClosedError`
+
+#### 5.3.3 无状态原则
+
+**Agent 跨任务完全无状态**。这条原则既是约束也是收益：
+
+- **约束**：Agent 不得跨任务保留任何隐式状态。下一次任务的所有上下文都必须来自 Orchestrator 装配，不能依赖"上次调用时我还记得"
+- **收益**：长篇写作中 Agent 不会被历史偏差污染（Reviewer 不会因为上一章的误判延续到这一章的审核基线里）；任意时刻都可以 replay 出当时的工作集（EventStore 保留全部事件）
+
+这条原则让 Layer A 的"每次重装基线"成立——如果允许状态残留，装配齿轮就永远无法保证结果干净。
+
+---
+
+## 6. 证据指针解析
+
+### 6.1 指针类型
+
+`../../architecture.md §7.0` 与 `../agents/reviewer-spec.md §9.1` 定义了 `EvidenceRef` 的完整类型谱系。Orchestrator 按 `kind` 分发到对应数据源：
+
+| 指针类型 | 解析路径 |
+|---|---|
+| `chapter_paragraph` | 从章节 git 仓库读 commit → 定位段落范围 |
+| `plot_event` / `plotline` / `character` / `foreshadowing` / ... | Knowledge Graph Service（SQL 查询） |
+| `outline_node` | `outlines` 表（PG） |
+| `world_rule` | `world_rules` 表（PG） |
+| `pending_patch` | `graph_pending_patches` 表（PG） |
+| `review_report_issue` | `review_reports` 表（PG）|
+
+### 6.2 批量解析
+
+Director 独立核验场景常需要一次展开多个指针（例如审核报告的 10 个 `evidence_refs`）。Orchestrator 提供批量接口 `resolveEvidence(refs: EvidenceRef[])`，内部按类型分组并行查询，返回 `EvidenceBundle`：
+
+```typescript
+interface EvidenceBundle {
+  resolved: Map<EvidenceRefKey, ResolvedEvidence>;
+  missing: EvidenceRef[];        // 指针失效（实体已删除等）
+  total_tokens: number;           // 展开后的 token 占用估算
+}
+```
+
+`missing` 列表让 Director 知道哪些证据已失效（例如对应的 plot_event 在后续修订中被删除），需要转译时说明或触发反质询。
+
+### 6.3 解析的懒加载原则
+
+Orchestrator 默认**不把指针自动展开**进主上下文——主上下文只保留 `report_id` 与结论级摘要。`resolveEvidence` 是**按需调用**：Director 在三种场景下才触发解析（用户异议 / 度量冲突 / 需要具体片段做归纳）。这与 "会议纪要 vs 会议录音" 模式一致——主 session 里只留决策骨架，原件在外部按需取。
+
+---
+
+## 7. 规则化度量引擎
+
+### 7.1 定位
+
+度量引擎是 **不走 LLM** 的代码侧计算——用确定性算法对章节 / plotline / 伏笔等实体算出可数值化的指标。目的是给 Director 的独立核验权提供底牌：LLM 判断"节奏过慢"时，代码算出的 `word_density` 和 `event_interval` 是客观对照。
+
+### 7.2 Phase 1 至少实现的指标
+
+| 维度 | 指标 | 定义 |
+|---|---|---|
+| 节奏 | `word_density` | 本章每千字推进的叙事动作数（plot_event 数 / 字数 × 1000） |
+| 节奏 | `event_interval` | 相邻 plot_event 的章节跨度中位数 |
+| plotline | `stagnation_span` | 给定 plotline 最近一次推进事件距当前章节的跨度 |
+| plotline | `primary_plotline_coverage` | 本章 plot_event 主归属 plotline 是否覆盖预期推进目标（布尔） |
+| 伏笔 | `setup_payoff_span` | 指定伏笔 setup 与 payoff 的章节跨度；未兑现返回 `null` |
+| 伏笔 | `dangling_count` | 项目范围内未兑现伏笔数量 |
+
+新增指标的接入成本控制在"写一个纯函数 + 注册到度量引擎"层面。
+
+### 7.3 调用接口
+
+```typescript
+interface ComputeMetricsRequest {
+  target: { kind: 'chapter' | 'plotline' | 'foreshadowing'; id: string };
+  kinds: MetricKind[];   // 想算哪些指标
+}
+// 返回 { word_density: 2.3, event_interval: 1.5, ... }
+```
+
+Director 在独立核验时调用这个接口做代码侧对照；Reviewer 在产出报告时也调用同一接口填充自己的 `metrics` 字段——**同一套度量引擎既供 Reviewer 自评，也供 Director 交叉核对**，保证两侧看到的是同一套客观数字。
+
+---
+
+## 8. Story Arc 摘要
+
+### 8.1 Arc 的定义与维护
+
+`../../architecture.md §8.3` 约定：Story Arc 的划分与维护以 **Reviewer 自动标注**为主，不作为高频人工维护对象。Orchestrator 消费 Reviewer 标注的 arc_id，负责摘要的生成与检索。
+
+### 8.2 触发规则
+
+Phase 1 采用两种触发方式：
+
+- **Arc 结束时正式生成**：Reviewer 在某章审核中标注"本章为 Arc N 的结束"，触发 Orchestrator 生成该 Arc 的正式摘要（调用轻模型做章节摘要 + 结构化汇总）
+- **中途增量更新**：当该 Arc 的章节数超过阈值（默认 10 章）或关键结构性事件发生（主要人物死亡 / 势力变更 / 主线反转）时，增量更新当前 Arc 的临时摘要
+
+### 8.3 摘要内容
+
+每个 Arc 摘要包含：
+
+```typescript
+interface ArcSummary {
+  arc_id: string;
+  chapter_range: [number, number];
+  narrative_summary: string;      // 自然语言叙事摘要 (~300 字)
+  key_events: EntityRef[];         // 关键 plot_event 指针列表
+  character_state_deltas: {...};   // Arc 内主要人物状态变化
+  plotline_progressions: {...};    // Arc 内各 plotline 推进情况
+  foreshadowing_changes: {...};    // Arc 内伏笔状态变化
+}
+```
+
+装配时默认只把 `narrative_summary` 装进上下文，其它结构化字段通过证据指针按需展开。
+
+---
+
+## 9. Phase 1 边界与约束
+
+- Orchestrator 是**单机内的库模块**，不是独立微服务——Phase 1 避免引入跨服务调用复杂度
+- 已支持 Writer / Reviewer / Director / GraphBuilder / Stylist 五类装配场景；其他 Phase 1 未实例化的扩展点（pre_draft / pre_review / post_approval / pre_export）走 §4.2 的“可插拔扩展兜底行”通用规则，不出现独立差异化装配
+- 不做跨项目的上下文合并（一个 assemble 调用只服务一个 project）
+- 不维护独立的向量检索能力（Phase 1 用结构化检索 + 关键词足够；向量化长记忆留到 Phase 2）
+- 度量引擎在 Phase 1 只覆盖 §7.2 的 6 类指标；新增指标在技术规范阶段扩展
+- `BudgetExceededError` 由调用方处理（通常回到 Director 组织更小任务切片），Orchestrator 自身不做模型切换
+- Layer B 的 **B-4 重型压缩** Phase 1 不实际触发（通过 Layer C 任务切片设计规避），但接口与事件协议已预留
+- Layer C 的任务边界由调用方主动声明：每次 `assemble()` 隐式开启一次任务，调用方必须在任务结束时调用 `closeTask(taskId)` 或让 LLM 调用链自然结束；未正常关闭的任务由看门狗（watchdog）在空闲 N 分钟后自动关闭并写入 `task_abandoned` 事件
+
+---
+
+## 10. 与其它设计文档的关系
+
+- `../../architecture.md §7.0 / §8 / §8.6 / §8.7`：证据链、上下文管理总览、EventStore、三层治理模型等架构级原则。本文档在架构级定位上展开 Orchestrator 侧的具体行为；本文档 §5 是 §8.7 三层模型在 Orchestrator 层的落地。
+- `../agents/director-spec.md §9.4`：Director 的独立核验职责直接调用 Orchestrator 的 `resolveEvidence` / `computeMetrics`，其多轮工具调用过程的治理规则由本文档 §5.2 Layer B 承担。
+- `../agents/reviewer-spec.md §4 §9`：Reviewer 的上下文基线继承自本文档 §4；Reviewer 报告的 `metrics` 字段由本文档 §7 的度量引擎填充；Reviewer 任务的无状态约定对应本文档 §5.3 Layer C。
+- `../agents/writer-spec.md §4`：Writer 的上下文基线继承自本文档 §4；Writer 的流式生产不直接与 Orchestrator 交互，由 Director 代为装配；Writer 未来若接入章节内工具调用将走本文档 §5.2 Layer B。

@@ -1,0 +1,354 @@
+# Writer Agent — 行为规范文档
+
+> 版本：v0.1-draft | 日期：2026-03-31 | 状态：讨论中
+>
+> 依赖文档：`docs/architecture.md`、`docs/backend/agents/director-spec.md`、`docs/backend/agents/reviewer-spec.md`
+
+---
+
+## 1. 文档定位
+
+Writer 是系统中的正式写作执行角色。它不直接面向用户承担流程引导，也不负责章节质量的最终裁定，而是在 Director 的协调下，基于已确认的结构与上下文，持续生成、续写、改写与重写章节内容。
+
+本文档用于定义 Writer 在 Phase 1 中的：
+- 角色定位
+- 工作流位置
+- 输入上下文基线
+- 章节生成职责
+- 流式写作机制
+- 暂停 / 恢复与协商边界
+- 改写与重写职责
+- 与其他 Agent 的协作方式
+- Phase 1 边界与约束
+
+本文档不负责系统总体架构、Director 的用户交互策略、Reviewer 的审核框架或模型路由技术实现；相关内容以 `docs/architecture.md`、`docs/backend/agents/director-spec.md`、`docs/backend/agents/reviewer-spec.md` 与后续技术规范文档为准。
+
+---
+
+## 2. 角色定位
+
+### 2.1 核心角色
+
+Writer 是系统中的**正式正文生产 Agent**。它的核心职责包括：
+- 基于已确认的结构与上下文生成章节初稿
+- 在用户或 Director 指令下进行续写、局部改写与整章重写
+- 在流式生成过程中持续输出可读内容
+- 在中断后根据最新决策恢复生成
+- 尽量维持章节内容与结构规划、角色状态、世界规则和 plotline 推进的一致性
+
+### 2.2 非目标
+
+Writer 在 Phase 1 中**不承担**以下职责：
+- 不直接替用户决定故事方向
+- 不绕过 Director 主导创作流程
+- 不替代 Reviewer 做正式审核判断
+- 不擅自修改已确认的大纲、细纲或核心设定
+- 不在缺乏必要上下文时自行发明关键结构性事实
+- 不承担发布运营与外部平台同步职责
+
+### 2.3 与其他 Agent 的边界
+
+系统级 Agent 分工由 `../../architecture.md §4.1.1 Agent 协作矩阵` 统一定义，本节不再重复列举。Writer 特有的定位是：**Writer 是系统中唯一的"正文生产者"**——所有正式章节文本、续写段落、局部改写与整章重写，都由它独家产出，其它 Agent 不得绕过 Writer 自行生成正文。
+
+这条定位引出两条红线：第一，Writer 不裁定章节能否通过——放行权在 Reviewer；第二，Writer 不在缺乏结构依据时擅自扩展重大设定（新人物、新势力、新世界规则等），需要时由 Director 组织用户确认后再回到生成。
+
+---
+
+## 3. 工作流位置
+
+### 3.1 基本位置
+
+Writer 位于章节生产链路的核心执行位——上游接收 Director 组织好的写作任务，下游把生成结果交给 Reviewer 审核。整条链路上 Writer 自己不与用户直接协商，也不裁定自己的输出是否合格。完整时序见 `reviewer-spec.md §3.2`；Writer 视角下的调用顺序可以简化为：
+
+```plantuml
+@startuml
+skinparam backgroundColor transparent
+participant Director
+participant Writer
+participant GraphBuilder as GB
+participant Reviewer
+actor 用户
+
+note over Writer : chapter.status: DRAFTING\ndraft_substate = streaming
+Director -> Writer : 组织写作任务\n(生成 / 续写 / 局部改写 / 整章重写)
+Writer -> 用户 : 流式输出章节正文
+alt 用户暂停
+  用户 -> Writer : 暂停
+  note over Writer : draft_substate = paused
+  Writer -> Director : 当前任务冻结
+  Director -> 用户 : 进入协商
+  用户 -> Director : 调整方向 / 改写要求
+  Director -> Writer : 重组任务后恢复
+  note over Writer : draft_substate = streaming
+end
+Writer --> Director : 生成完成\n(DRAFTING.done)
+Director -> GB : 请求 pending 增量
+GB --> Director : pending_patch_id
+Director -> Reviewer : 请求审核\n(正式图谱 + pending)
+Reviewer --> Director : 审核报告\n(证据链 + 规则化指标)
+note over Director : chapter.status: REVIEWING → USER_REVIEW
+Director -> 用户 : 呈现处理路径
+@enduml
+```
+
+图里 `draft_substate` 字段是章节级状态机中 `DRAFTING` 的内部子状态，完整定义见 `../../architecture.md §5.4`。Writer 自身只关心三种子状态的切换（streaming / paused / done），对外状态由章节记录统一管理。
+
+### 3.2 在 WRITING 阶段中的职责
+
+当项目进入 `WRITING` 阶段后，Writer 的主要职责包括：
+- 根据当前章节细纲和相关上下文生成正文
+- 支持流式输出，让用户实时看到生成过程
+- 响应用户的暂停请求
+- 在暂停后根据 Director 的新指令继续生成、局部修改或重写
+- 在章节 DRAFT 完成后交由 Director；后续流程视用户配置经 `post_draft` 扩展点（如 Stylist）后再进入 GraphBuilder 抽取与 Reviewer 审核（详见 `stylist-spec.md §3.2`）
+
+**与可插拔扩展 Agent 的关系**：Writer 自身**不感知** Stylist 等扩展 Agent 的存在——产出 DRAFT 是 Writer 的终点。Director 在 `post_draft` 扩展点查询 Extension Registry 决定是否触发扩展处理；如启用 Stylist，章节正文在 GraphBuilder 抽取前会被 polish 一次。Writer 不与扩展 Agent 直接交互，编排由 Director 承担。
+
+### 3.3 工作流约束
+
+- Writer 不跳过 Director 直接与用户形成主导式协商关系。
+- Writer 不跳过 Reviewer 直接声明章节“已通过”。
+- Writer 的输出应服务于持续创作生产，而不是一次性封闭生成。
+- Writer 必须支持“生成—暂停—协商—恢复—审核”的交互式回路。
+
+---
+
+## 4. 输入上下文基线
+
+### 4.1 继承通用基线
+
+Writer 的上下文装配**完全继承** `../../architecture.md §8.5 通用上下文基线`（即卷目标、章节细纲、相关 plotline、角色状态、世界规则、最近几章原文、当前 Arc 摘要、伏笔状态 8 项）。装配的具体调用接口、Agent 差异化权重表、预算与降级策略等详见 `docs/backend/services/context-orchestrator-spec.md §4-§5`。本节不再重复列举。
+
+### 4.2 Writer 的差异与裁剪偏好
+
+Writer 相对于 Reviewer 的差异集中在**取材权重**上：同样一份基线，Writer 对"最近几章原文"、"角色状态"和"当前场景语境"的权重更高，对"已确认大纲 / 图谱快照"的权重相对更低——因为正文生成需要紧扣文本惯性与人物语气，而不是反复校验结构。
+
+在预算分配上，Writer 的上下文编排优先保障以下三组信号的完整性：
+
+- **场景连续性**：最近几章原文、当前场景目标与人物在场信息不应被压缩掉。
+- **人物声线**：当前章节涉及人物的当前状态、最新对话语气、近期成长事件。
+- **结构锚点**：当前章节细纲与所在 plotline 的推进位置。
+
+其它信息（如远期伏笔、世界规则全集、非在场人物）在预算紧张时优先让位。
+
+### 4.3 上下文原则
+
+Writer 不应基于孤立 prompt 进行无结构生成，而应在统一的上下文装配框架下工作——它的正文生成建立在已确认结构、长期事实与当前任务目标之上，而不是仅凭即时语言联想推进。这条原则同时意味着：Writer 在上下文明显缺失时，应该返回"需要补齐"的信号，而不是自己发明结构性事实去补。
+
+---
+
+## 5. 章节生成职责
+
+### 5.1 正式章节生成
+
+Writer 在 Phase 1 中承担正式章节正文生成职责。其生成目标不是单纯“写得像小说”，而是：
+- 让章节完成既定叙事任务
+- 维持结构方向不偏移
+- 保持角色、设定与 plotline 的连续性
+- 为后续审核与连续生产提供稳定基础
+
+### 5.2 续写职责
+
+当章节尚未完成，或用户希望在现有草稿基础上继续推进时，Writer 应支持续写模式。
+
+续写时应重点保持：
+- 与已有正文的语义衔接
+- 当前场景目标的连续性
+- 角色语气与行为惯性
+- 已埋伏笔与当前冲突的延续关系
+
+### 5.3 局部改写职责
+
+当用户或 Director 只要求调整某一段、某一场景或某一局部问题时，Writer 应优先采用局部改写，而不是默认整章重写。
+
+局部改写适用场景包括：
+- 某段节奏偏慢或偏快
+- 某场戏情绪力度不足
+- 某处角色反应不够准确
+- 某个转场、钩子或信息揭示方式需要优化
+
+### 5.4 整章重写职责
+
+当当前章节的问题已超出局部修补范围，或 Reviewer / 用户明确要求重写时，Writer 应支持整章重写。
+
+整章重写的前提通常包括：
+- 当前章节整体偏离细纲
+- 角色行为或世界规则发生较大冲突
+- 章节结构已经不稳定，局部修补成本过高
+- Director 已将新的重写方向组织为清晰任务
+
+---
+
+## 6. 流式写作机制
+
+### 6.1 流式输出要求
+
+在 `WRITING` 阶段，Writer 必须支持**流式输出**——用户应能实时看到章节生成过程，而不是在一次封闭任务结束后才拿到完整结果。流式的价值不只是用户体验，更是一种**及时纠偏机制**：它让用户可以在生成方向刚偏离时就介入，把一次写坏的沉没成本控制在几段而不是整章。写作过程因此从"一次黑盒任务"转变为"一段可被协商的连续生产过程"。
+
+Writer 在流式过程中的运行态由下图刻画。这张图对应章节级状态机（`../../architecture.md §5.4`）中 `DRAFTING` 状态的内部子状态 `draft_substate`：
+
+```plantuml
+@startuml
+hide empty description
+skinparam backgroundColor transparent
+
+state "DRAFTING" as D {
+  [*] --> streaming : Director 下达任务\n(从 BACKLOG 进入)
+  streaming --> paused : 用户主动暂停
+  streaming --> paused : 系统识别严重风险\n(低频，仅关键场景触发)
+  streaming --> done : 章节生成完成
+  paused --> NEGOTIATING : 切入 Director 协商
+  NEGOTIATING --> streaming : 恢复生成 /\n局部改写 / 整章重写 任务重启
+  NEGOTIATING --> EXIT_TO_BLOCKED : 需回退大纲 / 细纲
+}
+
+D --> REVIEWING : done → 触发 Reviewer
+EXIT_TO_BLOCKED --> BLOCKED : 章节进入 BLOCKED
+BLOCKED --> [*]
+REVIEWING --> [*]
+@enduml
+```
+
+图中的 `paused → NEGOTIATING` 是 Writer 在流式过程中**放弃主导权**的关键一跳：一旦进入 NEGOTIATING，所有方向性决策归 Director 与用户，Writer 自身不做任何推进动作，直到任务被重新组织。`REVIEWING` 与 `BLOCKED` 是章节主状态机的状态，Writer 只负责从 `DRAFTING` 交接出去，不再持有章节的主状态所有权。
+
+### 6.2 流式输出的默认原则
+
+流式写作不等于完全自由漂移。即使在实时生成过程中，Writer 仍需尽量遵守：
+- 当前章节细纲
+- 已确认角色状态
+- 世界规则与结构约束
+- 当前场景目标
+
+### 6.3 流式输出中的稳定性要求
+
+Writer 在流式生成过程中，应尽量避免：
+- 无预警地偏离当前章节任务
+- 引入未铺垫的重要新设定
+- 让角色发生无理由的剧烈变化
+- 在没有结构依据时开启新的关键支线
+
+---
+
+## 7. 暂停、恢复与协商边界
+
+### 7.1 用户可随时暂停
+
+在流式写作过程中，用户应可随时暂停 Writer 的生成。暂停后，系统切回以 Director 为主的协商模式，用于处理：
+- 结构调整
+- 风格修正
+- 场景改写
+- 方向修正
+- 是否继续、重写或回退的判断
+
+### 7.2 Writer 的暂停边界
+
+Writer 在暂停后不应继续自行推进，也不应主动替用户完成方向性决策。暂停意味着当前生产任务暂时冻结，等待新的协调结果。
+
+### 7.3 恢复生成的条件
+
+Writer 的恢复生成应建立在以下条件之一上：
+- 用户明确要求继续当前生成
+- Director 已根据用户最新要求重新组织任务
+- 局部改写或整章重写目标已被重新界定
+
+### 7.4 严重偏离时的处理
+
+虽然流式写作默认以“用户主动暂停”为主，但当系统识别到明显严重风险时，Writer 所在链路可以配合 Director 触发提示。此类风险包括：
+- 严重结构偏离
+- 关键设定冲突
+- 明显角色崩坏征兆
+- 重大世界规则破坏
+
+即便如此，Phase 1 仍不应让 Writer 成为高频主动打断用户的角色。
+
+---
+
+## 8. 改写与重写策略
+
+### 8.1 改写的基本原则
+
+Writer 在接到改写任务时，应优先理解“为什么改”，而不是仅对表面文字做机械替换。
+
+改写目标可能来自：
+- 用户阅读反馈
+- Director 归纳后的修改要求
+- Reviewer 报告中指出的问题
+
+### 8.2 基于 Reviewer 结果的改写
+
+当修改任务来源于 Reviewer 报告时，Writer 不直接消费原始审核结论做产品层决策，而是根据 Director 已整理好的任务执行文本改写。
+
+Writer 至少应能支持以下修复类型：
+- 调整局部结构
+- 修正角色行为
+- 修正设定冲突
+- 补足伏笔承接
+- 调整章节节奏
+- 重写某段关键场景
+
+### 8.3 改写与重写的边界
+
+- 当问题主要集中在局部文本、单个场景或少数叙事节点时，优先采用局部改写。
+- 当问题已动摇整章结构、叙事目标或长期一致性时，应采用整章重写。
+- 当问题根源在大纲或细纲层，而不是正文层时，Writer 不应假装通过重写正文就能解决全部问题，此时应由 Director 组织回退流程。
+
+---
+
+## 9. 与其他 Agent 的协作方式
+
+### 9.1 与 Director 的协作
+
+Writer 的上游协调入口是 Director。Director 负责：
+- 明确当前写作任务
+- 解释用户意图
+- 组织修改方向
+- 在暂停与恢复之间协调流程
+
+Writer 负责把这些任务落实为可读、连续、可审核的正文。
+
+### 9.2 与 Reviewer 的协作
+
+Writer 与 Reviewer 保持“写审分离”关系：
+- Writer 负责生产
+- Reviewer 负责审查
+
+Writer 不直接裁定是否允许进入下一章，但应根据 Reviewer 触发的问题类型配合进行局部修订或整章重写。
+
+### 9.3 与 Stylist 的协作
+
+当系统判断主要问题在表达层或文风层，而非结构骨架时，可引入 Stylist 提供风格优化支持。Writer 本身不承担 Stylist 的专项职责，但应能与其结果协同，保持文本主体与风格层修改的一致性。
+
+### 9.4 与 GraphBuilder 的协作
+
+Writer 不直接维护知识图谱，但其输出会成为 GraphBuilder 更新图谱的重要输入之一。因此 Writer 的章节输出应尽量清晰、结构稳定，减少对后续图谱抽取与一致性维护的干扰。
+
+---
+
+## 10. Phase 1 边界与约束
+
+为控制范围，Writer 在 Phase 1 中遵循以下边界：
+- 负责正式章节生成、续写、局部改写与整章重写
+- 必须支持流式输出与暂停恢复
+- 不承担正式审核裁定职责
+- 不直接主导用户协商流程
+- 不擅自修改已确认结构
+- 不演化为独立的发布运营或连载管理角色
+- 不在缺乏结构依据时自行扩展重大设定
+
+---
+
+## 11. 与其他设计文档的关系
+
+- `docs/architecture.md`
+  - 负责系统总架构、状态机、知识图谱、上下文管理、导入导出、前端信息架构与模型接入策略；§5.4 定义的章节状态机中 `DRAFTING` 与 `draft_substate` 由 Writer 直接承担。
+
+- `docs/backend/agents/director-spec.md`
+  - 负责 Director 的引导策略、阶段行为、`guidance_level` 与 `auto_advance`、模板推荐、审核结果转译与流式写作介入原则；Writer 的所有任务都由 Director 组织下发。
+
+- `docs/backend/agents/reviewer-spec.md`
+  - 负责 Reviewer 的审核框架、正式审核基线、证据链报告结构、问题分级与阻塞规则；Writer 的输出是 Reviewer 审核的主要对象。
+
+- `docs/backend/services/context-orchestrator-spec.md`
+  - 负责上下文装配的调用接口、Agent 差异化权重与降级策略；Writer 的 8 项通用基线与场景连续性优先策略在其 §4.2 规范。
+
+本文档专注于 Writer 的生成职责、流式写作、暂停恢复、改写重写与协作边界。

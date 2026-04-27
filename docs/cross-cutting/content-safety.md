@@ -1,0 +1,86 @@
+# 内容合规与平台责任
+
+> 横切关注点 | 真相源 | 与 `../architecture.md §8.9` 顶层引用 + `../backend/services/llm-gateway-spec.md §4.2` content_filter 联动
+>
+> 本文档承载 Phase 1 内容合规 4 层防御 + ContentSafetyService 设计 + 法律 / 政策清单。架构层只保留指针；本文档为单一真相源。
+
+---
+
+## 4 层防御与 ContentSafetyService
+
+Phase 1 是 SaaS 形态，平台承担内容托管者的法律责任。中国境内须遵守《生成式人工智能服务管理暂行办法》（含算法备案、内容审核、AI 生成内容标识等要求）。本节定义工程层的合规框架；运营 / 法务事项（用户协议、隐私政策、算法备案）由非工程团队承接，本节仅标记上线前必须完成。
+
+### 1. 分层防御 + ContentSafetyService
+
+| 层 | 检查对象 | 实现 |
+|---|---|---|
+| **L1 用户输入端** | 聊天 prompt / 章节正文手动编辑 / 灵感记录 | API 入口中间件调 `ContentSafetyService.check()`；命中**核心黑名单**（YAML 硬编码，几十个最高敏感词：未成年人 X / 暴恐 / 政治敏感）→ 4XX + toast + 高亮回填 |
+| **L2 LLM 调用层** | 各 Agent 的 LLM 输入输出 | LLM provider 内置内容过滤（DeepSeek / Kimi / GLM 三家国内 provider 均有合规要求，过滤通常比 Claude content_filter 更严）；统一由 `llm-gateway-spec.md §4.2` `content_filter / safety_block` 错误码承接 → Director 转译给用户 |
+| **L3 用户主动 commit** | 章节 git commit / publish | commit 前置 hook 调 `ContentSafetyService.check()` → 拒绝 + 弹窗高亮命中段落 + `[定位] / [修改] / [申诉]` |
+| **L4 用户举报通道** | 章节阅读区 / 任何内容旁"举报"按钮 → 邮件 + 队列 | 内容暂不下架；运营人工审核 |
+
+**ContentSafetyService**（普通服务，非 Agent）统一接口：
+
+```typescript
+interface ContentSafetyResult {
+  ok: boolean;
+  blocked_terms: Array<{
+    term: string;
+    severity: 'critical' | 'warning';
+    category: string;                      // 'minor' | 'terror' | 'political' | ...
+    positions: Array<{ start: number; end: number }>;  // UTF-16 码元位置（与 JS string 一致）
+  }>;
+}
+
+interface ContentSafetyService {
+  check(text: string, source: 'chat_input' | 'chapter_draft' | 'inspiration' | 'commit'): Promise<ContentSafetyResult>;
+}
+```
+
+**实现要点**：
+- 黑名单维护在 YAML 配置文件（工程 + 法务联合维护），启动时加载到内存
+- 同步执行（Aho-Corasick 多模式匹配，O(n) 文本扫描），单次检查 < 5ms
+- 调用方：API middleware（L1）/ git commit hook（L3）/ LLM Gateway 在 content_filter 错误时辅助判定原因
+- EventStore 记录 `content_safety.blocked` 事件（含 source / blocked_terms 摘要；**不记完整原文**，仅记敏感片段用于审计）
+
+### 2. 合规事件流与敏感词高亮 UX
+
+| 拦截位置 | 用户体验 |
+|---|---|
+| 聊天输入被 L1 拦截 | 前端 toast "该输入涉及敏感内容，请调整后重发"；输入框高亮命中位置；不进 EventStore 记录原文 |
+| Writer 流式生成被 L2 拦截 | Director 收到 content_filter 错误 → 通知用户"本段无法生成（涉及敏感内容），建议调整大纲 / 细纲" → 章节回 BACKLOG 或保留 paused |
+| Reviewer / GraphBuilder / Stylist 被 L2 拦截 | Director 转译"系统在审核 / 抽取过程中遇到敏感内容，建议作者审视并修订" |
+| 用户 commit 章节被 L3 拦截 | 弹窗显示 ContentSafetyResult；TipTap 编辑器对命中段落加 `content-safety-warning` mark（红色波浪线 + hover tooltip 显示敏感词 + 分级 + 类目）+ `[定位到第一处]` / `[修改后再提交]` / `[联系客服申诉]` |
+
+**TipTap 高亮集成**（../frontend/editor-and-author-mode.md 章节正文编辑器）：
+- **Mark 名**：`content-safety-warning`；样式：红色波浪下划线 + tooltip
+- **应用时机**：编辑过程**不实时检查**（性能权衡）；用户主动点 `[保存版本]` 触发 L3，被拦截后用 positions 给所有命中位置 apply mark + 跳转到第一处
+- **删除联动**：用户编辑命中段落字符时 mark 随文本变化自动清除（TipTap 默认行为）
+
+### 3. 法律 / 政策清单 + Phase 2 演进
+
+| # | 项目 | 工程职责 | Phase 1 上线前 |
+|---|---|---|---|
+| 用户协议 | "用户对所创作内容承担最终责任，平台为创作工具" | 不参与（运营 / 法务） | **必须完成** |
+| 隐私政策 | 数据收集范围、第三方共享、用户删除权 | 不参与 | **必须完成** |
+| AI 生成内容标识 | 导出（Markdown / DOCX）时元数据加 `Generated with AI assistance` | 工程参与（M4 导出阶段） | **必须完成** |
+| 用户举报通道 | "举报"按钮 → 邮件 + 队列 | 工程参与（M5 运维阶段） | **必须完成** |
+| **算法备案** | 网信办备案（《生成式人工智能服务管理暂行办法》） | 不参与 | **P1 阻塞上线** |
+
+| Phase 2 工作 | 落地点 | Phase 1 预留 |
+|---|---|---|
+| 付费云内容安全 API（阿里云内容安全 / 腾讯云天御） | 替换或并存 ContentSafetyService 的 check 实现 | check 接口已抽象，调用方零改动 |
+| GDPR / 跨境数据 | 数据本地化 + 用户数据删除流程 | EventStore 已记录所有事件便于追溯 |
+| 实时编辑期检查（节流） | 节流实时高亮（每 N 秒扫描一次） | mark 机制已就位 |
+| AI 生成内容隐式水印 | zero-width characters + 元数据 | M4 已加显式标识 |
+
+---
+
+
+
+## 关联文档
+
+- `../architecture.md §8.9` — 架构级摘要指针
+- `../backend/services/llm-gateway-spec.md §4.2` — LLM content_filter 错误码与转译
+- `../backend/data/eventstore-spec.md §4.7` — `content_safety.blocked` 事件
+- `../archive/progress.md` — 2026-04-27 P0-3 4 层合规决议

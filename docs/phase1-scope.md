@@ -1,0 +1,524 @@
+# Narrative Maestro — Phase 1 交付范围（Scope）
+
+> 版本：v1.0 | 日期：2026-04-25 | 状态：已确认（用户决议落地）
+>
+> 本文档是 Phase 1 编码阶段的**硬边界**——任何加 feature、改范围都必须先更新本文档。
+
+---
+
+## 0. 文档定位
+
+本文档汇总 Phase 1 的全部决策——**要做什么 / 明确不做 / 留 Phase 2**——作为：
+
+- 编码阶段的范围裁定基准
+- 内测期 PMF 验证的对照清单
+- Phase 2 优先级排序的输入
+
+**本文档不取代专项 spec**：架构细节去 `architecture.md`；Agent 行为去对应 `*-spec.md`。本文档是范围与里程碑的单一真相源。
+
+---
+
+## 1. 产品形态与目标
+
+### 1.1 形态
+
+**SaaS 优先**——内测期面向邀请用户开放；后续做收费 / 订阅 / 双轨定价测试。
+
+**为什么 SaaS 优先**：
+- 商业化路径完整
+- 集中收集用户行为数据为 Phase 2 决策提供依据
+- SaaS → 单机版的迁移成本低（已按 tenant 隔离 + 事件溯源；只需关闭 Auth + 多租户层）
+
+### 1.2 内测目标
+
+- **验证 PMF**：用户是否真的用 Narrative Maestro 完成了一部完整作品
+- **收集真实使用模式**：哪些功能被高频使用 / 哪些被忽略 / 在哪一步用户流失
+- **打磨核心流程**：INSPIRATION → OUTLINE → KG → WRITING → APPROVED 的端到端流畅度
+- **校准成本模型**：粗略生成大纲 + 细纲 + 单章的 token 消耗，为收费定价提供依据
+
+### 1.3 不做的事
+
+- ❌ 上线即收费（先免费收集用户数据，定价测试在 MVP 后）
+- ❌ 多人协作编辑
+- ❌ 移动端 native app（PWA 离线已 Phase 1，详见 §5.17）
+- ❌ 实际启用 locale 切换 UI（i18n 框架已 Phase 1 全栈预埋仅 zh-CN 上线，详见 §5.19）
+- ❌ Anthropic Claude 接入（Phase 1 仅中文优化模型 DeepSeek / Kimi / GLM；Claude 留 Phase 2 评估）
+
+---
+
+## 2. 端到端流程切分
+
+Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——每个里程碑都能跑通完整 INSPIRATION → APPROVED 闭环，只是覆盖度递进。
+
+### M1：单用户单项目最小闭环
+
+**能做什么**：注册 → 创建项目 → INSPIRATION 与 Director 对话 → 简化 OUTLINE → 跳过 KG → WRITING 单章 → 简化 Reviewer → APPROVED
+
+**简化项**：
+- Reviewer 仅 textual 轮（structural 留 M2）
+- 无 GraphBuilder pending（章节直接进 Reviewer）
+- 无 Stylist 扩展
+- 无导入路径
+- 无图谱可视化
+- 用户中心仅基础信息
+
+**目标**：验证整体框架能跑通
+
+### M2：完整审核与图谱
+
+**新增**：
+- Reviewer 完整两轮（textual + structural 9 维）
+- GraphBuilder pending 增量机制
+- 图谱可视化（vis.js / sigma.js）
+- KNOWLEDGE_GRAPH 阶段完整工作台
+- 用户介入路径（手动换模型 / 跳过 / 稍后重试）
+
+**目标**：核心审核质量保障到位
+
+### M3：扩展 Agent 与 Stylist
+
+**新增**：
+- 可插拔扩展 Agent 框架（Extension Registry）
+- Stylist 注册到 `post_draft` 扩展点
+- 项目设置面板含 Stylist 启用 + 模型选择
+- 五层兜底恢复链完整实现
+
+**目标**：差异化 + 文风层质量
+
+### M4：导入路径 + 移动端 review
+
+**新增**：
+- 导入分析 IMPORT_ANALYSIS 全流程（md / docx / txt）
+- GraphBuilder 导入语义重建
+- 移动端简化 UI（灵感记录 + 章节阅读 + 审核报告 + 与 Director 交互做决策）
+- 项目操作日志页
+
+**目标**：覆盖既有作者迁入 + 随时随地交互
+
+### M5：成本与运维齐备
+
+**新增**：
+- 完整成本监控（实时浮窗 + 聚合视图 + 月度预警）
+- Quota Service 用量限额
+- PostHog 埋点接入
+- Prometheus + Grafana 运维监控
+- 数据备份（PG dump + git 增量 → 对象存储）
+- 项目整体打包导出（zip）
+- CI/CD（GitHub Actions）
+
+**目标**：进入内测就绪状态
+
+---
+
+## 3. Agent 编排（4 核心 + N 扩展）
+
+| 层 | 包含 |
+|---|---|
+| **4 核心 Agent**（不可禁用，固定参与每章流程） | Director / Writer / Reviewer / GraphBuilder |
+| **N 可插拔扩展 Agent**（用户可启用 / 禁用 / 选模型） | Phase 1 仅 Stylist（注册到 post_draft 扩展点） |
+
+**扩展点清单**（5 个扩展点的抽象基类 + 执行管线 Phase 1 全建；仅 `post_draft` 注册具体实例，其他 4 个 noop 通过）：
+
+- `pre_draft`：管线已建，无实例（noop 通过）
+- **`post_draft`**：管线已建，**Stylist 注册**
+- `pre_review`：管线已建，无实例（noop 通过）
+- `post_approval`：管线已建，无实例（noop 通过）
+- `pre_export`：管线已建，无实例（noop 通过）
+
+详细行为规约见 `stylist-spec.md`。
+
+---
+
+## 4. 技术栈与基础设施
+
+### 4.1 后端
+
+- **语言**：TypeScript
+- **框架**：Hono
+- **存储**：PostgreSQL + JSONB + Apache AGE + Valkey
+- **图谱**：AGE 在 PG 内承担多跳查询
+- **章节正文**：Gitea（Apache 2.0）每项目一仓库
+- **事件溯源**：EventStore（PG 表 + 按需快照）
+- **多租户隔离**：行级 RLS + ORM Repository 双重防御
+- **鉴权**：Session-based（cookie）+ CSRF token
+
+### 4.2 前端
+
+- **框架**：React + Next.js (App Router)
+- **状态**：Zustand（UI 状态）+ React Query / TanStack Query（服务端状态缓存 + 乐观更新 + 失败回滚）
+- **样式**：Tailwind CSS
+- **图谱可视化**：vis.js 或 sigma.js（静态力导向图）
+- **章节正文编辑器**：TipTap（基于 ProseMirror，WYSIWYG markdown，类 Word 体验，详见 `frontend/editor-and-author-mode.md`）
+- **PWA 离线**：next-pwa（应用 shell）+ Workbox（缓存策略）+ IndexedDB（用 idb 或 Dexie.js 封装大体量数据）+ Service Worker + Background Sync API；覆盖高铁 / 航班创作场景（详见 `frontend/pwa-offline.md`）
+- **i18n 预埋**：自研轻量 LanguageProvider + `useTranslation` hook（不引入 react-i18next，避免重 bundle）；类型驱动 `TranslationKey = NestedKeyOf<typeof zhCN>`；Phase 1 仅 zh-CN 上线但架构全栈预埋（详见 `cross-cutting/i18n-and-error-codes.md`）
+- **桌面优先**；移动端响应式最低限度 + 灵感记录 + review 决策
+
+### 4.3 LLM 接入
+
+- **Phase 1 中文优化优先**：DeepSeek（V3 / R1）+ Moonshot Kimi（v1-8k / 32k / 128k）+ 智谱 GLM（4 / 4-flash / 4-plus）
+- **Anthropic Claude 留 Phase 2**：Phase 1 不接 Claude（成本高 + 中文场景非首选）
+- **Gateway 内部用 LiteLLM 适配**：统一走 OpenAI 兼容协议，封装多 provider 差异
+- **统一走平台 key 池**（DeepSeek / Kimi / GLM 官方 + 中转站健康度路由）
+- **BYOK 仅运维内部使用**，不暴露给最终用户
+- **流式 SSE + 五层兜底恢复**（家族内降级：DeepSeek reasoner→chat / Kimi 128k→32k→8k / GLM plus→4→flash）
+
+### 4.4 运维
+
+- **CI/CD**：GitHub Actions（PR → lint+tsc+测试；merge 自动部署 staging；prod 手动）
+- **环境**：Phase 1 仅 staging 一套（内测期）
+- **数据库 migration**：自动 + 失败回滚 + 写 EventStore
+- **部署**：Phase 1 docker-compose；K8s 留实现阶段
+- **监控**：Prometheus + Grafana（DB / Valkey / LLM 失败率 / key 池健康度）
+- **埋点**：PostHog 自托管（数据完全在手 + 国内访问稳定）
+- **备份**：PG 每日 pg_dump + 每周全量；Gitea 每日 `git bundle` 增量 + 每周 `git clone --mirror` 全量；上传对象存储；RPO 24h / RTO 4h（详见 `cross-cutting/git-governance.md §6`）
+- **Gitea 隔离**：dev / staging / prod 各独立 Gitea 实例；通过 `GITEA_BASE_URL` 环境变量配置；数据不跨环境拷贝
+- **Gitea HA**：Phase 1 单实例 + 备份兜底（docker-compose）；Phase 2 上线前评估主备方案
+
+---
+
+## 5. 已确定要做的需求（按端到端流程组织）
+
+### 5.1 用户与租户
+
+- [x] 用户注册：邮箱 + 用户名 + 密码（邮箱验证）
+- [x] 用户登录：邮箱或用户名任一作为标识 + 密码
+- [x] Session 管理 + CSRF
+- [x] 多租户行级隔离（tenant_id + RLS + ORM 双重防御）
+- [x] 用量限额（4 类配额，详见 §5.18 计量与限额）
+- [x] 用户中心（个人信息 / 用量统计 / 限额提示 / 注销账号）
+
+### 5.2 项目生命周期
+
+- [x] 项目状态机（INSPIRATION / OUTLINE / RULES / KG / WRITING / COMPLETED / ONBOARDING / IMPORT_ANALYSIS）
+- [x] 章节状态机 6 态 + draft_substate
+- [x] guidance_level（话术档位 guided/balanced/autonomous）+ auto_advance（流程开关）正交
+- [x] 项目模板系统：硬编码 5 个默认模板（玄幻 / 仙侠 / 都市 / 历史穿越 / 现代言情甜宠），不开放编辑
+- [x] 项目设置面板：guidance_level / auto_advance / 路由覆盖 / 降级开关 / 成本预警 / 风格偏好 / Stylist 启用 + 模型选择 + 扩展 Agent 注册
+
+### 5.3 创作前期阶段
+
+- [x] INSPIRATION 阶段：用户与 Director 对话组织灵感
+- [x] OUTLINE 阶段：用户与 Director 共同确认大纲
+- [x] RULES 阶段：世界规则与力量体系定义
+- [x] KNOWLEDGE_GRAPH 阶段：图谱搭建（卷结构、plotline、人物、势力）
+- [x] IMPORT_ANALYSIS 阶段：导入既有素材 + GraphBuilder 抽取 + 用户确认
+
+### 5.4 章节生成（WRITING 阶段）
+
+- [x] Writer 流式 SSE 输出
+- [x] Writer 暂停 / 恢复
+- [x] Writer 局部改写 / 整章重写
+- [x] 章节细纲消费
+
+### 5.5 文风 polish（可插拔扩展）
+
+- [x] 可插拔扩展 Agent 框架（Extension Registry + 5 扩展点定义）
+- [x] Stylist 注册到 `post_draft`
+- [x] Stylist 模型选择（项目级粒度，用户在项目设置选）
+- [x] 结构对比校验（字数 / 段落 / 实体名 / 段落顺序）
+- [x] Stylist 失败兜底（详见 `stylist-spec.md §2.7`）：
+  - F1 LLM 调用失败 → Gateway 五层兜底
+  - F2 能力校验失败 → 自动收紧参数（preserve_original_strength +1 档 + max_word_change_ratio × 0.5）重试 1 次 → 仍失败用 Writer 原 DRAFT
+  - 前端 toast「Stylist polish 校验失败，已使用原 DRAFT 继续」+ billing 标注 `polish_failed: true`（不阻塞主流程，不弹用户介入对话框）
+  - 熔断器：本项目内连续 3 次失败（F1+F2 合并计数）→ 自动禁用 + 前端横幅 + 用户手动重启
+  - 失败的 polish 调用照常计费（与降级实价计费哲学一致）
+- [x] EventStore 事件（新命名规范见 `eventstore-spec.md §4.6.1` 与 §5）：`stylist.polish_rejected`（reason + retry_attempts）/ `extension.disabled_by_circuit_breaker`
+
+### 5.6 图谱抽取（GraphBuilder）
+
+- [x] 触发入口仅两路：章节路径 + 导入路径（不开放手动全量重建）
+- [x] 抽取 10 类节点 + 关系层
+- [x] prompt 内部按实体类型分段（Phase 2 NARM-5 留口）
+- [x] 主归属 plotline 候选推断（规则化标签，不出 LLM 自评置信度）
+- [x] 规则化候选对齐（4 档 alignment_status）
+- [x] pending patch（单章一大 patch + by_type 分段）
+- [x] 证据指针（每条抽取至少 1 条 chapter_paragraph 指针）
+- [x] 异常处置（LLM 失败 / schema 不齐 / 对齐冲突过多 / 关系无法解析）
+
+### 5.7 审核（Reviewer）
+
+- [x] 分层两轮（textual 3 维 + structural 6 维 = 9 维）
+- [x] consistency 拆 textual / structural 子维度
+- [x] 跨章节奏 cross_chapter_signals（structural 轮）
+- [x] 规则化 metrics（Context Orchestrator 度量引擎）
+- [x] 证据链报告（evidence_refs + metrics + baseline_ref + reasoning_summary）
+- [x] 报告持久化到 review_reports 表
+- [x] 一次审核 = 一次任务（Layer C 任务边界），两轮共享 task_id
+- [x] 两轮对 Director 透明（合并为一份 ReviewReport）
+
+### 5.8 Director 转译与决策
+
+- [x] 归纳转译（report_id 懒加载）
+- [x] 独立核验（resolveEvidence + computeMetrics + 反质询）
+- [x] 熔断器（连续 N 次矛盾 → 用户介入）
+- [x] 节奏聚合转译（含规则化独立度量）
+- [x] 阻塞性问题用户介入路径
+
+### 5.9 上下文管理（Context Orchestrator）
+
+- [x] 装配接口（assemble / resolveEvidence / computeMetrics / Arc 摘要）
+- [x] Agent 差异化裁剪（含 Stylist + 扩展 Agent）
+- [x] Layer A 装配齿轮（4 档预算降级 + 永不降级项）
+- [x] Layer B 运行齿轮（B-1 工具结果预算 / B-2 折旧 / B-3 按类型折叠 / B-4 重型压缩 + 熔断器）
+- [x] Layer C 任务边界 + 无状态原则
+- [x] 任务内多次装配（共享 task_id）
+- [x] Story Arc 摘要（Reviewer 自动标注 + Arc 结束生成 + 中途增量）
+- [x] 通用基线（8 项）
+
+### 5.10 版本管理
+
+- [x] 章节正文 git（Gitea 服务，每项目一仓库）
+- [x] 结构化数据 EventStore（不可变事件 + cause_event_id）
+- [x] git_ref 对齐两套存储
+- [x] 按需快照（章节 APPROVED / 卷结束 / 用户手动 / Arc 摘要生成时）
+- [x] 版本历史前端页面（list / restore / diff）
+- [x] 版本历史 API（薄封装 git）：`GET /chapters/{id}/versions`、`GET /chapters/{id}/versions/{sha}`、`GET /chapters/{id}/diff?base=&head=`、`POST /chapters/{id}/revert`
+- [x] 章节作者编辑能力（一等公民）：L1 localStorage 暂存 + L2 服务端草稿字段 + L3 用户主动 commit；多 tab 走 `draft_revision` 独立乐观锁；详见 `frontend/editor-and-author-mode.md`
+- [x] EventStore 跨存储一致性：idempotency_key + content_hash 双层去重（重试不产生孤立 commit）；后台 reconciler 月度兜底；详见 `eventstore-spec.md §8`
+- [x] 章节正文草稿 L1 增强：保留所有未同步草稿 + 同步失败永久保留；已 commit 到 git 的草稿 7 天后自动清理；用户主动导出的 .md 文件不在缓存范围
+- [x] EventStore 完整 schema（含 tenant_id / kind_version / actor_id / trace_id）+ 35+ 事件 kind 命名空间目录 + Schema 演进策略（双向兼容 + versioned deserializer）+ 查询 API；详见 `eventstore-spec.md`
+- [x] **Gitea 治理**（git 操作对用户完全不可见）：仓库 lifecycle（POST /projects 同步建 + uuid 命名 + 不随项目改名）/ Phase 1 仅 main 分支 / commit 规约 `[source] action: subject`（5 source × 5 action）/ 自动 tag（章节 APPROVED 与卷 COMPLETED）/ 用户不能 git push / 备份策略（每日 git bundle 增量 + 每周全量；RPO 24h / RTO 4h）/ Phase 1 单实例 + 备份兜底；详见 `cross-cutting/git-governance.md`
+
+### 5.11 LLM 调用基础设施
+
+- [x] LLM Gateway（同步 + 流式 SSE + sticky session 多实例 + 内部用 LiteLLM 适配多 provider）
+- [x] 12 项 task_kind 默认路由表（DeepSeek / Kimi / GLM 三家族 + extension_stylist）
+- [x] 9 类错误针对性纠错重试（含 schema 校验失败的主动纠错）
+- [x] 五层兜底恢复链（家族内降级，不跨家族）
+- [x] 平台官方 key 池（DeepSeek / Kimi / GLM 官方 + 中转站健康度路由）
+- [x] BYOK 内部 admin 接口（仅运维使用）
+- [x] Token / 成本 / context 容量实时监控
+- [x] 项目级月度成本预警（80% 提示，100% 阻塞）
+- [x] 模型自动降级（用户可关，writer_chapter_draft 默认禁降）
+
+### 5.12 导入导出
+
+- [x] 导入格式：md / docx / txt
+- [x] 导出格式：md / docx（Phase 2 加 PDF / EPUB）
+- [x] 项目整体打包导出：项目目录 + git bundle + JSON 数据 → zip
+- [x] **导出全后端 API**：前端只触发 + 下载（详见 `architecture.md §9.5.1`）
+  - `POST /chapters/{id}/export?format=md|docx` chunked stream
+  - `POST /volumes/{id}/export?format=md|docx&pack=zip` chunked stream
+  - `POST /projects/{id}/export?format=zip` SSE 流式（含 git bundle + JSON + meta head）
+- [x] AI 生成标识由服务端注入元数据（防篡改）；用户主动 commit 已过 L3 hook，导出层不再过滤
+- [x] 导出操作按 §11.5 计费规则记 `cost_estimate`（Phase 1 内测期不实际收费）
+
+### 5.13 前端展示
+
+- [x] 项目工作台
+- [x] 故事结构工作台
+- [x] 章节审阅区（含作者编辑模式入口；详见 §5.15）
+- [x] 知识图谱区（静态可视化，**完全只读**——修改入口在大纲 / 细纲 / 章节正文，详见 `architecture.md §6.0 派生性原则`）
+- [x] 审核报告区（折叠面板）
+- [x] 时间线工作台
+- [x] 导入分析确认页
+- [x] 版本历史区
+- [x] 项目设置面板
+- [x] 项目操作日志页（基于 EventStore 渲染时间线）
+- [x] 用户中心页
+- [x] 成本浮窗（右上角）
+- [x] 移动端简化 UI：灵感记录（自由文本，离线本地缓存→联网同步）+ 章节阅读 + 审核报告查看 + 操作日志查看 + 与 Director 交互做 review 决策（通过 / 打回 + 输入修改意见）
+
+### 5.14 并发与一致性（W+ 方案）
+
+- [x] 4 张表加 `revision: int` 字段：`chapters` / `outlines` / `rules` / `plotlines`
+- [x] 字段级 PATCH 接口（结构化数据，行级乐观锁，`UPDATE WHERE revision = ?`，冲突返回 409 + 当前行）
+- [x] 章节正文走 git fast-forward + base SHA 校验（提交时带 base SHA，与最新不一致即 409）
+- [x] 章节作者编辑三层保护：L1 前端 localStorage（每 5 秒节流）+ L2 服务端 `draft_content_temp` 字段（静默 5 秒或 60 秒强制）+ L3 用户主动点"保存版本"才 git commit；详见 `frontend/editor-and-author-mode.md`
+- [x] `DRAFTING.streaming` 期间 Valkey 章节级短租约（`lock:chapter:{id}` EX 30 + 10s 滚动续期，唯一悲观锁场景）
+- [x] 冲突 UI（弹窗对比对端最新状态，用户选保留哪份 / 接受对端 / 手动合并）
+- [x] EventStore 记录 `before_revision` / `after_revision`（事件示例：`chapter.metadata_updated` / `outline.node_updated` / `plotline.updated` / `rules.updated`）
+
+详见 `cross-cutting/concurrency-w-plus.md`。
+
+### 5.15 章节编辑器 UI（作者编辑模式，A1-A6 决议）
+
+- [x] **进入入口**：章节状态为 USER_REVIEW / APPROVED 时章节审阅区右上角 `[编辑章节正文]` 按钮；其他状态无此入口
+- [x] **编辑器**：TipTap WYSIWYG markdown（默认隐藏源码，作者只见富文本，类 Word 体验）；顶部工具栏 `[B] [I] [H1▾] [• 列表] [❝ 引用] [↶] [↷]` + `[</> 源码]` toggle（默认关闭）；Ctrl+B / Ctrl+I 等快捷键；Word / Docs 粘贴自动转 markdown；编辑器内置字符级 undo / redo（Ctrl+Z/Y），不与 D4 项目级 undo/redo 决议冲突
+- [x] **草稿横幅**：进入章节若 `draft_content_temp ≠ null` 顶部黄色横幅"你有未保存草稿（最后修改于 X / 来自另一台设备）" + `[继续编辑] [丢弃] [对比当前版本]`
+- [x] **实时指示器**：编辑器右上角 Google Docs 风格 🟢 已保存到云 / ⚪ 保存中… / 🔴 保存失败 [重试] / 🟡 离线 - 已存本机
+- [x] **三按钮**：工具栏右侧 `[保存版本]`（主） / `[丢弃]`（次，二次确认） / `[退出编辑]`（有未保存改动弹三选项弹窗：保存为版本 / 保留草稿稍后再编 / 丢弃改动）
+- [x] **保存版本弹窗**：版本备注输入框 + 永久 toggle `[ ] 保存后重新提交审核`（默认 off + 启发式自动勾选 + commit 后重置）
+- [x] **多 tab 冲突弹窗**：左右对比 + 3 按钮 `[用本端覆盖] [接受对端] [稍后处理]`（手动合并 = 编辑器内复制粘贴后覆盖）
+- [x] **状态机过渡**：默认 commit 不改 status；toggle 开启时 USER_REVIEW / APPROVED → REVIEWING
+
+详见 `frontend/editor-and-author-mode.md`。
+
+### 5.16 内容合规与平台责任
+
+- [x] `ContentSafetyService`（普通服务，非 Agent）：核心黑名单 YAML（几十个最高敏感词：未成年人 X / 暴恐 / 政治敏感）+ 同步 `check()` 接口（Aho-Corasick，< 5ms）+ 命中位置返回
+- [x] L1 用户输入端：API middleware 调 check，4XX 拒绝 + toast + 输入框高亮回填
+- [x] L2 LLM 调用层：依赖各 provider 内置内容过滤（DeepSeek / Kimi / GLM 均有合规要求，国内模型过滤更严），由 `llm-gateway-spec §4.2` 统一错误码承接 + Director 转译
+- [x] L3 用户主动 commit：commit 前置 hook 调 check，拒绝 + 弹窗高亮命中段落 + `[定位] / [修改] / [申诉]`
+- [x] L4 用户举报通道：章节阅读区"举报"按钮 → 邮件 + 运营审核队列
+- [x] TipTap 编辑器集成 `content-safety-warning` mark（红色波浪线 + tooltip 显示敏感词分级与类目）
+- [x] EventStore 记录 `content_safety.blocked` 事件（含 source / blocked_terms 摘要，不记完整原文）
+- [x] AI 生成内容标识：导出（Markdown / DOCX）元数据加 `Generated with AI assistance`（M4 落地）
+- [x] 用户协议 / 隐私政策（运营 / 法务承接，工程不参与）— **Phase 1 上线前必须完成**
+- [x] 算法备案（运营 / 法务承接）— **P1 阻塞 Phase 1 上线**
+
+详见 `cross-cutting/content-safety.md`。
+
+### 5.17 PWA 离线支持（覆盖高铁 / 航班创作场景）
+
+- [x] **PWA 应用 shell**：next-pwa + Workbox 缓存（HTML / JS / CSS / 字体的 stale-while-revalidate）
+- [x] **离线数据缓存**：IndexedDB（idb 或 Dexie.js 封装）—— 进入项目时预缓存最近 N 章正文 + 大纲 + 角色卡 + 审核报告
+- [x] **离线编辑能力**：USER_REVIEW + 编辑一章正文（写入 IndexedDB pending_sync 队列 + L1 localStorage）
+- [x] **离线只读能力**：阅读已生成章节、大纲 / 细纲 / 图谱 / 审核报告、灵感记录
+- [x] **后台同步**：Service Worker + Background Sync API；网络恢复后遍历 pending_sync 队列按顺序 PATCH L2，幂等保证
+- [x] **离线限制**：不支持新建章节 / 跑 LLM / 图谱编辑 / 章节状态切换；尝试时 toast"离线状态，此操作需要网络"
+- [x] **离线累积内容的服务端检查**：网络恢复后服务端 ContentSafetyService 检查（§8.9）；拦截走多 tab §10.8.3 A5 冲突弹窗流程
+- [x] **灵感离线编辑合并**（详见 `frontend/pwa-offline.md §6`）：append-only + per-record last-write-wins
+  - 多端新增 → 各自独立 INSERT（UUIDv7 客户端生成）
+  - UPDATE 冲突 → `client_updated_at` 较新方胜；败方写 EventStore `inspiration.discarded_by_remote_newer` 留痕
+  - DELETE + 远端有更新 → 一次性 toast 二选一（`[确认删除]` / `[保留远端]`）
+  - **不做手动合并冲突弹窗**（与章节正文 §10.8.3 区分）—— 灵感是流水账，不值得用户花精力 resolve
+- [x] `inspirations` 表加 `device_id` / `client_updated_at` / `revision` 字段
+
+详见 `frontend/pwa-offline.md`。
+
+### 5.18 计量与限额（Quota Service + LLM Gateway 协作）
+
+- [x] **Token 计费粒度**：分项统计 input / output / 缓存命中 token + provider 加价系数计入 `cost_estimate`
+  - `input_tokens` × 1.0 / `output_tokens` × 1.0（按各模型 input/output 官方价）
+  - DeepSeek `prompt_cache_hit_tokens` × 0.1（DeepSeek 上下文硬盘缓存命中折扣，详见 `cross-cutting/quota-billing.md §1`）
+  - Kimi / GLM 当前无 prompt cache 公开接口，按 input/output 全额计费
+  - 中转站 `cost_multiplier` 叠加（详见 `llm-gateway-spec.md §7`）
+  - 失败 partial token 仍计入；BYOK Phase 1 不开放给客户（运维内部使用），按官方 API 调用模式收费
+- [x] **降级模型计价**：自动降级（家族内 reasoner→chat / 128k→32k→8k / plus→4→flash）按实际执行模型计价（不按用户请求模型）；前端弹「本次使用降级模型，按 X 单价计费」提示
+- [x] **4 类配额 × 软硬区分**：
+  - 用户日 token 软上限（软）：50% 无提示 / 80% toast / 100% 阻塞 + 弹对话框；不允许自助突破；次日 00:00（user.timezone）reset
+  - 项目月度成本上限（软）：80% toast / 100% 阻塞 + 弹对话框；用户可项目设置面板自助 $0-$200，超 $200 联系客服；每月 1 日 reset
+  - 项目数上限（硬）：阻塞「新建项目」
+  - 存储上限（硬）：阻塞「新建章节 / commit」
+- [x] **存量保留原则**：任何上限触发都不删除已生成内容（章节正文 / 草稿 / 大纲 / 图谱 / 版本历史全保留），仅阻塞"产生新消耗"动作
+- [x] **内测期占位数值**（MVP 后真实数据校准）：
+  - 用户日 token 软上限：input 500K + output 100K（约 3-5 章 Kimi-128k 级）
+  - 项目数上限：5 个 / 用户
+  - 存储上限：500 MB / 用户
+  - 项目月度成本上限默认：¥30 / 项目（DeepSeek + Kimi + GLM 平均单价远低于 Claude，实际可下调）
+- [x] **EventStore 计量事件**：`cost.threshold_reached`（scope / scope_id / threshold / current）；其余 spec 文档中残留的旧下划线格式 `cost_threshold_reached` 编码期统一迁移
+- [x] **前端展示**：右下角浮窗实时 token / 成本 / context 容量；`/billing` 页面项目级 / 按 task_kind / 按模型聚合视图
+
+详见 `cross-cutting/quota-billing.md` + `llm-gateway-spec.md §8`。
+
+### 5.19 i18n 系统级预埋（Phase 1 仅 zh-CN 上线，架构全栈贯彻）
+
+> 决策动机：纯硬编码中文 → Phase 2 加 locale 时全文替换工作量爆炸；完整启用 locale 切换 UI → Phase 1 不需要。折中：架构预埋 + 单 locale 上线。
+
+- [x] **真相源 + 类型驱动**：`src/i18n/zh-CN.ts` Single Source of Truth；`src/i18n/types.ts` 导出 `type TranslationKey = NestedKeyOf<typeof zhCN>`；后续语言文件 `Record<TranslationKey, string>` 严格匹配（缺 key tsc 失败）
+- [x] **运行时**：`LanguageProvider` 包裹根；`useTranslation()` 返回 `{ t, locale, setLocale }`；`t(key, params?)` 支持 `{name}` 占位符；三层 fallback（当前 → zh-CN → key 字面量，永不返回 undefined）
+- [x] **全栈错误码契约**（核心，堵住两个架构裂缝）：
+  - **裂缝 A 前端 API/hook 层**：`ApiError(errorCode, params, httpStatus, logMessage?)`，`errorCode` 必须是 `TranslationKey`；组件层 catch 后用 `t(e.errorCode, e.params)` 翻译
+  - **裂缝 B 后端 Hono**：`AppError(code, params, httpStatus, logMessage?)`；全局 `app.onError` 仅返回 `{error_code, params}`，**不返回中文 logMessage**（仅落服务端日志）
+  - 错误码命名规范 `{namespace}.{snake_case}`（与 EventStore 同形），如 `chapter.not_found` / `quota.daily_token_limit_reached` / `extension.disabled_by_circuit_breaker`
+  - 错误码清单集中在 `backend/src/errors/codes.ts`（`as const` 枚举），与 `src/i18n/zh-CN.ts::errors.*` 双向对齐
+- [x] **强制约束**：
+  - 自定义 ESLint 规则 `nm/no-cjk-in-data-layer`：`src/api/**` / `src/features/**/use*.ts` / `src/features/**/*Service.ts` 禁 CJK 字面量（CI 阻断 PR）
+  - CI 校验脚本：扫前后端错误码 key 集合，缺一报错
+  - JSX 强制走 `t()`：禁止 `<button>保存</button>`，必须 `<button>{t('ui.button.save')}</button>`
+- [x] **格式化封装**：`src/utils/format.ts::formatDate / formatNumber / formatRelativeTime` 内部走 `Intl.*`；禁止散用 `Date.prototype.toLocaleString` 系列
+- [x] **Phase 1 不做**：locale 切换 UI（不暴露语言开关）/ 第二语言文件 / 邮件多 locale / RTL / 农历日期 / 货币符号 / 数字千分位本地化
+
+详见 `cross-cutting/i18n-and-error-codes.md`。
+
+---
+
+## 6. 明确不做的事项
+
+### 6.1 留 Phase 2 的项
+
+| # | 项目 | Phase 2 对应 issue（如有） |
+|---|---|---|
+| 1 | 完整 subAgent 拆分 | NARM-1 ~ NARM-7 |
+| 2 | Anthropic Claude 接入（Opus / Sonnet / Haiku 家族；Phase 1 仅 DeepSeek / Kimi / GLM） | — |
+| 2b | 其他英文家族 LLM（GPT / Gemini） | — |
+| 3 | Writer 章节内工具调用 | NARM-15 |
+| 4 | 多协作编辑 | — |
+| 5 | 模板编辑器 | — |
+| 6 | 多语言（locale 切换 UI + 第二语言文件 + 邮件多 locale；i18n 框架已在 Phase 1 §5.19 预埋） | — |
+| 7 | 移动端 native app（iOS / Android 原生壳；PWA 离线已在 Phase 1 §5.17 落地） | — |
+| 8 | 移动端语音转文字 | — |
+| 9 | 完整 AI 调用 replay（时间线播放器） | — |
+| 10 | 高级流式断线 sequence 续传 | — |
+| 11 | 多实例消息总线流式路由 | — |
+| 12 | 智能成本优化（prompt cache 主动管理） | — |
+| 13 | 用户级跨项目预警 | — |
+| 14 | 高级用户 BYOK 入口 | — |
+| 15 | 离线降级（本地小模型 fallback） | — |
+| 16 | 用户自定义扩展 Agent 上传 | — |
+| 17 | 跨扩展点串联工作流 | — |
+| 18 | 题材模板编辑器 + 自定义题材 | — |
+| 19 | 导入 PDF | — |
+| 20 | 导出 EPUB / PDF | — |
+| 21 | 完整 K8s 部署 | — |
+| 22 | OAuth 第三方登录 | — |
+| 23 | JWT 鉴权 | — |
+| 24 | 收费 / 订阅 / 充值 | — |
+| 25 | 付费云内容安全 API（阿里云内容安全 / 腾讯云天御） | — |
+| 26 | GDPR / 跨境数据合规 | — |
+| 27 | 实时编辑期内容合规检查（节流高亮） | — |
+| 28 | AI 生成内容隐式水印（zero-width characters） | — |
+
+### 6.2 完全不做（不在路线图）
+
+- 多模型并行对比（同章不同模型并跑）
+- 封面生成
+- 复杂社区能力
+- 重型发布运营后台
+- 平台外部同步（起点 / 番茄 / 晋江发布）
+- Stylist Agent 之外的"重写型 Agent"
+
+---
+
+## 7. 关键决策回溯（决策时间线）
+
+| 时间 | 决策 | 关联文档 |
+|---|---|---|
+| 2026-04-22 | 设计文档 A/D 改造（图文 / 去重 / 自然语言化） | progress.md |
+| 2026-04-23 | B/C 决议 11 项落地（PG+AGE+Valkey+Git / 证据链 / 事件溯源 / pending 增量） | progress.md / project_bc_refactor_2026-04-23.md |
+| 2026-04-24 | Phase 2 subAgent 改造拆为 NARM-1 ~ NARM-7 | project_phase2_linear_tracker.md |
+| 2026-04-24 | 上下文治理三层模型（Layer A/B/C） | project_context_governance_2026-04-24.md |
+| 2026-04-24 | Reviewer 分层两轮 + consistency 拆子维度（P0-4） | project_reviewer_two_round_2026-04-24.md |
+| 2026-04-25 | GraphBuilder spec + 规则化对齐（P0-1） | project_graphbuilder_spec_2026-04-25.md |
+| 2026-04-25 | LLM Gateway spec + 五层兜底（P0-2） | project_llm_gateway_spec_2026-04-25.md |
+| 2026-04-25 | SaaS 优先 + BYOK 内部化 | progress.md |
+| 2026-04-25 | 4 核心 + N 扩展 Agent 编制 | architecture.md §4.1 |
+| 2026-04-25 | Stylist 可插拔扩展 + 项目级模型选择 | stylist-spec.md |
+| 2026-04-25 | Phase 1 范围与里程碑（本文档） | phase1-scope.md |
+| 2026-04-27 | 跨文档一致性审计 + P0 决策缺口闭环（W+ 并发 / D1-D7+A1-A6 状态同步 / 4 层内容合规 / 图谱完全只读 / TipTap 编辑器） | project_p0_closure_2026-04-27.md |
+| 2026-04-27 | P1 决策缺口闭环 4/4：EventStore schema 演进 / Gitea 治理 / 计量与限额具体策略 / Stylist 失败兜底 | project_p1_3_metering_quota_2026-04-27.md / project_p1_4_stylist_failure_2026-04-27.md |
+| 2026-04-27 | PWA 离线支持加入 Phase 1 范围（覆盖高铁 / 航班创作场景） | phase1-scope.md §5.17 / architecture.md §10.9 |
+
+---
+
+## 8. 范围变更流程
+
+凡 Phase 1 编码阶段需要：
+
+- **加新 feature**（不在 §5 已确定清单）
+- **改技术栈选型**（不在 §4 已确定栈）
+- **加新 Agent**（核心或扩展）
+- **改里程碑边界**
+
+都必须先**更新本文档**，再开始改代码。变更需要：
+
+1. 写明变更项 + 理由 + 影响评估
+2. 与已有决策做 trade-off 对比
+3. 用户确认
+4. 同步更新对应 spec
+5. 更新 progress.md 与 memory
+
+---
+
+## 9. 进度追踪
+
+- **任务排期与每周 sprint** 按 `docs/implementation-plan.md` 跟踪（task 粒度 + 工日估算 + 依赖图 + 风险登记）
+- **已发生的进度日志** 见 `docs/archive/progress.md` 的对应章节
+
+**Phase 1 完成定义**：
+- M1 ~ M5 全部交付
+- 内测用户至少 10 人完成各自项目的端到端流程一遍
+- 关键路径无 P0 / P1 bug
+- 数据备份与恢复演练通过
+- 成本模型有真实数据支撑（不再是估算）

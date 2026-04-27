@@ -1,667 +1,1156 @@
 # Narrative Maestro — 产品架构设计文档
 
-> 版本：v0.2-draft | 日期：2026-03-15 | 状态：讨论中
+> 版本：v0.3-draft | 日期：2026-03-31 | 状态：讨论中
+>
+> 关联文档：`docs/backend/agents/director-spec.md`、`docs/backend/agents/reviewer-spec.md`
 
 ---
 
-## 1. 产品定位
+## 1. 文档定位与范围
 
-AI 辅助小说创作平台。用户通过与 Agent 对话，将一点灵感逐步发展为完整的小说作品。
+本文档是 Narrative Maestro 的**总架构设计文档**，用于定义 Phase 1 的系统级设计与核心模块边界。
 
-核心价值：**结构化创作流程 + 知识图谱驱动 + 多模型智能辅助**。
+本文档重点覆盖：
+- 产品定位与 Phase 1 边界
+- 系统总览与模块分层
+- 多 Agent 协作关系
+- 创作流程与状态机
+- 知识图谱与叙事结构模型
+- 审核体系总架构
+- 上下文管理与记忆系统
+- 导入 / 导出与语义重建总流程
+- 前端信息架构总骨架
+- 模型接入、BYOK 与成本策略
+- 数据模型概览
 
----
-
-## 2. 系统总览
-
-```
-┌─────────────────────────────────────────────────────┐
-│                    用户浏览器                         │
-│  ┌───────────────────────────────────────────────┐  │
-│  │              Next.js 前端 (React)              │  │
-│  │                                               │  │
-│  │  ┌──────────┐ ┌──────────┐ ┌──────────────┐  │  │
-│  │  │ 对话面板  │ │ 侧边栏   │ │ 知识图谱视图  │  │  │
-│  │  │          │ │ 大纲/目录 │ │ (只读展示)    │  │  │
-│  │  │          │ │ 人物/进度 │ │              │  │  │
-│  │  └──────────┘ └──────────┘ └──────────────┘  │  │
-│  └───────────────────┬───────────────────────────┘  │
-│                      │ REST + WebSocket              │
-└──────────────────────┼──────────────────────────────┘
-                       │
-┌──────────────────────┼──────────────────────────────┐
-│                 Hono 后端 (TypeScript)               │
-│                      │                               │
-│  ┌───────────────────▼───────────────────────────┐  │
-│  │              API Gateway 层                    │  │
-│  │         路由 / 认证 / 限流 / WebSocket         │  │
-│  └───────────────────┬───────────────────────────┘  │
-│                      │                               │
-│  ┌───────────────────▼───────────────────────────┐  │
-│  │            Agent 编排层 (核心)                  │  │
-│  │                                               │  │
-│  │  ┌────────────┐ ┌────────────┐ ┌───────────┐ │  │
-│  │  │ 创作导演    │ │ 写作引擎   │ │ 审核引擎   │ │  │
-│  │  │ Director   │ │ Writer     │ │ Reviewer   │ │  │
-│  │  └────────────┘ └────────────┘ └───────────┘ │  │
-│  │  ┌────────────┐ ┌────────────┐               │  │
-│  │  │ 图谱构建器  │ │ 风格润色器  │               │  │
-│  │  │ GraphBuilder│ │ Stylist    │               │  │
-│  │  └────────────┘ └────────────┘               │  │
-│  └───────────────────┬───────────────────────────┘  │
-│                      │                               │
-│  ┌───────────────────▼───────────────────────────┐  │
-│  │              服务层                             │  │
-│  │  ┌──────────┐ ┌──────────┐ ┌──────────────┐  │  │
-│  │  │ 项目管理  │ │ LLM 网关  │ │ 知识图谱服务  │  │  │
-│  │  │ Service  │ │ Gateway  │ │ KG Service   │  │  │
-│  │  └──────────┘ └──────────┘ └──────────────┘  │  │
-│  └───────────────────┬───────────────────────────┘  │
-│                      │                               │
-└──────────────────────┼──────────────────────────────┘
-                       │
-┌──────────────────────┼──────────────────────────────┐
-│                 数据层                                │
-│  ┌──────────┐  ┌──────────┐  ┌──────────────────┐  │
-│  │ MongoDB  │  │  Redis   │  │ 文件存储 (导出)   │  │
-│  │ 主存储    │  │ 缓存/会话 │  │                  │  │
-│  └──────────┘  └──────────┘  └──────────────────┘  │
-└─────────────────────────────────────────────────────┘
-```
+本文档**不展开**各核心 Agent 的详细行为规范。相关细节由专项文档承接：
+- `docs/backend/agents/director-spec.md`：Director 的引导策略、阶段行为与用户交互边界
+- `docs/backend/agents/reviewer-spec.md`：Reviewer 的审核框架、报告结构与阻塞规则
+- `docs/backend/agents/writer-spec.md`：Writer 的生成策略、流式写作与协作边界
 
 ---
 
-## 3. 核心模块设计
+## 2. 产品定位与 Phase 1 边界
 
-### 3.1 Agent 编排层
+Narrative Maestro 是一款面向长篇创作的 AI 辅助创作平台。用户通过与 Agent 协作，将灵感逐步推进为大纲、细纲、知识图谱与稳定产出的章节内容。
 
-系统的大脑。采用多 Agent 协作模式，每个 Agent 职责单一，拆分原则：**单一职责 + 可独立迭代 + prompt 隔离**。
+### 2.1 Phase 1 核心目标用户与产品形态
 
-| Agent | 职责 | 输入 | 输出 | 触发时机 |
-|-------|------|------|------|---------|
-| **Director（创作导演）** | 唯一面向用户的 Agent。理解意图、引导流程、协调其他 Agent、汇报问题 | 用户消息 + 项目上下文 | 对话回复 + Agent 调度指令 | 用户每次对话 |
-| **Writer（写作引擎）** | 纯内容生成。写作前通读大纲、细纲、知识图谱、前文 | 大纲 + 细纲 + 知识图谱 + 章节要求 + 风格配置 | 章节正文 | Director 调度 |
-| **Reviewer（审核引擎）** | 独立审核视角。检查剧情偏离、角色崩坏、伏笔遗漏、逻辑漏洞 | 章节正文 + 大纲 + 细纲 + 知识图谱 | 审核报告（通过/打回 + 具体问题） | 每章生成后自动触发 |
-| **GraphBuilder（图谱构建器）** | 结构化提取。从文本中提取实体和关系，构建/增量更新知识图谱 | 大纲 + 细纲（初建）/ 新章节（增量） | 结构化 JSON 知识图谱 | 细纲确认后 / 每章完成后 |
-| **Stylist（风格润色器）** | 只改文笔不改剧情。按目标风格润色章节 | 章节正文 + 风格模板 + 风格示例 | 润色后的章节 | 用户请求时 |
+Phase 1 以**通用长篇作者**为首要服务对象，**优先以 SaaS 形态交付**——内测期面向邀请用户开放免费访问，后续再做收费 / 订阅 / 双轨定价测试（详见 `docs/phase1-scope.md` 的商业化时间轴）。
 
-拆分理由：
-- Writer 和 Reviewer 分离：写和审不能是同一个人，Writer 需要创造性 prompt，Reviewer 需要批判性 prompt
-- GraphBuilder 独立：图谱构建是"分析提取"任务，输出为结构化 JSON，prompt 策略与创作完全不同
-- Stylist 独立：润色是可选步骤，风格 prompt 需要大量示例，与写作 prompt 混合会互相干扰
-- Director 独立：如果把"理解意图"和"写作"混在一起，prompt 臃肿，模型容易角色混乱
+**为什么 SaaS 优先**：
 
-Agent 协作流程：
+- 商业化路径完整，验证 PMF 后可直接进入收费
+- 集中收集用户行为数据，为 Phase 2 决策提供依据（埋点工具自托管 PostHog，数据完全在手）
+- SaaS → 单机版的迁移成本低（数据库、事件溯源、上下文治理已经按 project / tenant 隔离；只需关闭 Auth 与多租户层）
 
-```
-用户对话 → Director 理解意图
-                │
-    ┌───────────┼───────────────┐
-    ▼           ▼               ▼
- 引导构思    生成内容         修改讨论
-    │           │               │
-    ▼           ▼               ▼
- 大纲/细纲   Writer 写作     Director 提出
- 逐步完善    → Reviewer 审核  变更建议
-    │           │             → 用户确认
-    ▼           ▼               │
- GraphBuilder  通过/打回        ▼
- 构建图谱      │            更新大纲/细纲
-               ▼            → GraphBuilder 重建图谱
-           Stylist 润色（可选）
-               │
-               ▼
-           章节完成
-```
+补充：中文网文作者在第一阶段也可使用系统，但其连载发布运营相关需求暂不作为第一优先级能力。
 
-### 3.2 创作流程状态机
+### 2.2 Phase 1 创作工作流定位
 
-#### 3.2.1 项目级状态
+Phase 1 采用**偏连载型生产流**。
 
-一个小说项目的生命周期：
+系统应支持：
+- 章节持续推进
+- 按卷组织创作
+- backlog 管理
+- 逐章审核
+- 连续产出
 
-```
-INSPIRATION → OUTLINE → RULES → KNOWLEDGE_GRAPH → WRITING → COMPLETED
-     灵感        大纲      细纲      知识图谱         写作       完成
-```
+但第一阶段不承担：
+- 发布排期管理
+- 外部平台同步
+- 平台运营节奏后台
 
-每个阶段的进入条件：
+### 2.3 Phase 1 核心目标与非目标
 
-| 阶段 | 进入条件 | 可回退到 |
-|------|---------|---------|
-| INSPIRATION | 用户创建新项目 | — |
-| OUTLINE | 用户确认灵感方向 | INSPIRATION |
-| RULES | 用户确认大纲 | OUTLINE |
-| KNOWLEDGE_GRAPH | 用户确认细纲 | RULES |
-| WRITING | 用户确认知识图谱 | RULES（需重建图谱） |
-| COMPLETED | 所有章节状态为 APPROVED | WRITING |
+Phase 1 的核心目标是：
+- **稳定输出完本作品**
+- **提供强辅助创作能力**
 
-#### 3.2.2 章节级状态
+第一阶段明确不优先建设：
+- 多人协作
+- 封面生成
+- 复杂社区能力
+- 重型发布运营后台
 
-WRITING 阶段内部，每个章节有独立的生命周期：
+### 2.4 项目模式与扩展策略
 
-```
-PENDING → GENERATING → DRAFT → REVIEWING → REVIEW_DONE
-                                                │
-                                    ┌───────────┼───────────┐
-                                    ▼           ▼           ▼
-                                USER_READING  (等待用户阅读和反馈)
-                                    │
-                        ┌───────────┼───────────┐
-                        ▼           ▼           ▼
-                    APPROVED    REVISING     NEEDS_OUTLINE_CHANGE
-                        │           │           │
-                        ▼           ▼           ▼
-                    (可选润色)   回到 GENERATING  暂停写作，
-                        │                      进入大纲/细纲修改流程
-                        ▼
-                    STYLING → STYLED → USER_READING(润色版) → APPROVED
-```
+系统长期将支持：
+- **通用长篇模式**
+- **中文网文特色能力**
 
-章节状态说明：
+其中，Phase 1 以通用长篇写作系统为统一底座；中文网文相关能力以**题材模板族 + 规则包 + 节奏模块**的形式接入，而不是复制一套独立状态机、知识图谱与 Agent 体系。
 
-| 状态 | 含义 | 下一步 |
-|------|------|--------|
-| PENDING | 等待生成（按目录顺序排队） | 前一章 APPROVED 后自动进入 GENERATING |
-| GENERATING | Writer 正在生成内容 | 生成完成 → DRAFT |
-| DRAFT | 初稿完成 | 自动触发 Reviewer → REVIEWING |
-| REVIEWING | Reviewer 审核中 | 审核完成 → REVIEW_DONE |
-| REVIEW_DONE | 审核完成，附带审核报告 | 自动进入 USER_READING |
-| USER_READING | 用户阅读章节 + 审核报告 | 用户决定 → APPROVED / REVISING / NEEDS_OUTLINE_CHANGE |
-| APPROVED | 用户满意，章节定稿 | 触发下一章 GENERATING / 可选 STYLING |
-| REVISING | 用户要求修改，附带修改意见 | Writer 根据意见重写 → 回到 GENERATING |
-| NEEDS_OUTLINE_CHANGE | 用户认为需要改大纲/细纲 | 暂停写作，Director 引导讨论大纲变更 |
-| STYLING | Stylist 润色中 | 润色完成 → STYLED |
-| STYLED | 润色完成 | 用户确认 → APPROVED |
-
-关键约束：
-- 每个阶段必须经用户确认才能推进到下一阶段
-- 章节必须严格按顺序推进：只有当前章 APPROVED 后，下一章才能开始 GENERATING
-- 用户必须阅读完章节内容后才能做出决定（APPROVED / REVISING / NEEDS_OUTLINE_CHANGE）
-- REVISING 时，用户需提供具体修改意见（改什么、怎么改），Writer 据此重写
-- NEEDS_OUTLINE_CHANGE 会暂停整个写作流程，进入大纲/细纲修改讨论，修改确认后 GraphBuilder 重建图谱，再恢复写作
-- WRITING 阶段发现问题需修改大纲/细纲时，必须与用户讨论，Agent 无权擅自修改
-- 回退时，下游产物（如知识图谱）需要标记为"待更新"
-
-### 3.3 知识图谱结构
-
-四大块（人物、剧情事件、伏笔、矛盾冲突）通过 ID 引用互相关联，形成网状结构：
-
-```
-┌──────────────┐     involved_in      ┌──────────────┐
-│  characters  │◄────────────────────►│  plot_events  │
-│  人物         │                      │  剧情事件     │
-└──────┬───────┘                      └──────┬───────┘
-       │ relationships                        │ linked_events (因果)
-       │ (人物之间)                            │ (事件之间)
-       │                                      │
-       │ parties                              │ related_events
-       ▼                                      ▼
-┌──────────────┐    triggers/resolves  ┌──────────────┐
-│  conflicts   │◄────────────────────►│foreshadowing │
-│  矛盾冲突    │                      │  伏笔         │
-└──────────────┘                      └──────────────┘
-```
-
-关联规则：
-- 每个 plot_event 必须关联至少一个 character（involved_characters）
-- 每个 foreshadowing 必须关联至少一个 plot_event（related_events）
-- 每个 conflict 的 parties 引用 character，escalation_points 引用 plot_event
-- character 的 key_events 引用 plot_event，关系演变节点 evolution 也引用 plot_event
-- GraphBuilder 构建/更新图谱时，必须校验所有引用的完整性
-
-```
-KnowledgeGraph
-├── characters[]                    # 人物
-│   ├── id, name, aliases
-│   ├── personality_tags[]          # 性格标签
-│   ├── key_events[]                # → plot_events[].id（塑造关键事件）
-│   └── relationships[]             # 与其他人物的关系
-│       ├── target_character_id     # → characters[].id
-│       ├── relation_type           # 亲人/朋友/敌人/恋人/...
-│       └── evolution[]             # 关系演变节点
-│           ├── trigger_event       # → plot_events[].id
-│           └── changed_to          # 新关系类型
-│
-├── plot_events[]                   # 剧情事件
-│   ├── id, title, description
-│   ├── chapter_ref                 # 所属章节
-│   ├── involved_characters[]       # → characters[].id
-│   ├── linked_events[]             # → plot_events[].id（因果链）
-│   │   ├── target_event_id
-│   │   └── link_type               # causes / follows / parallels
-│   └── is_key_node: bool           # 是否关键剧情节点
-│
-├── foreshadowing[]                 # 伏笔
-│   ├── id, description
-│   ├── planted_at                  # 埋设位置（章节）
-│   ├── revealed_at                 # 引爆位置（章节，可为空）
-│   ├── related_events[]            # → plot_events[].id
-│   └── related_conflicts[]         # → conflicts[].id（伏笔可能指向矛盾引爆）
-│
-└── conflicts[]                     # 矛盾冲突
-    ├── id, description
-    ├── parties[]                   # → characters[].id（冲突各方）
-    ├── escalation_points[]         # → plot_events[].id（升级节点）
-    ├── resolution_point            # → plot_events[].id（解决节点）
-    └── related_foreshadowing[]     # → foreshadowing[].id（相关伏笔）
-```
-
-### 3.4 LLM 网关
-
-统一封装多模型调用，对上层透明。
-
-```
-LLMGateway
-├── 模型注册表（Claude / GPT / 其他）
-├── 统一请求接口
-│   ├── chat()          # 对话
-│   ├── generate()      # 长文本生成
-│   └── analyze()       # 分析/审核
-├── Prompt 模板管理
-├── Token 用量追踪
-└── 失败重试 + 降级策略
-```
-
-支持的模型通过配置文件注册，用户可在前端切换。不同 Agent 可以配置不同的默认模型（如 Writer 用更擅长创作的模型，Reviewer 用推理能力强的模型）。
-
-### 3.5 上下文管理策略
-
-Writer 写作时需要通读大纲、细纲、知识图谱、前文。当小说写到后期，上下文可能超出模型 context window。
-
-策略：**剧情阶段（Story Arc）驱动的滑动窗口 + 分阶段摘要压缩**
-
-剧情阶段标记：Reviewer 审核章节时，根据剧情发展自动标记当前章节所属的 Story Arc（如"序章铺垫"、"第一次冲突"、"高潮决战"等）。Director 在与用户讨论时也可以调整 Arc 划分。Arc 标记存储在章节元数据中。
-
-```
-Writer 的 context 构成：
-
-┌─────────────────────────────────────┐
-│ 永久保留区                           │
-│ · 大纲全文                           │
-│ · 细纲全文                           │
-│ · 知识图谱（结构化 JSON）             │
-│ · 关键决策记录（用户确认的重大剧情决定）│
-├─────────────────────────────────────┤
-│ 分阶段摘要区                         │
-│ · 已结束的 Story Arc → 按 Arc 摘要   │
-│ · 每个 Arc 一段摘要，保留关键情节转折  │
-├─────────────────────────────────────┤
-│ 当前 Arc 原文区（可变长度窗口）        │
-│ · 当前 Story Arc 内所有章节的原文      │
-│ · Arc 未结束则窗口持续增长             │
-│ · Arc 结束后，整段压缩为摘要移入上方   │
-├─────────────────────────────────────┤
-│ 当前任务区                           │
-│ · 当前章节的写作要求                  │
-│ · 用户本轮对话内容                    │
-└─────────────────────────────────────┘
-```
-
-Arc 摘要在 Reviewer 标记 Arc 结束时自动触发生成，存入项目元数据。
-
-### 3.6 章节长度控制
-
-由 Writer Agent 根据剧情节奏自行判断每章长度，不设硬性字数限制。Writer 根据当前章节承载的剧情事件密度、节奏需要自主决定篇幅。
-
-### 3.7 版本管理
-
-大纲、细纲、知识图谱的每次修改都保留历史版本，支持回溯对比。
-
-版本记录内容：
-- 修改时间
-- 修改原因（用户主动修改 / 写作阶段发现问题）
-- 变更内容（diff）
-- 触发章节（如果是写作阶段引发的修改）
-
-### 3.8 数据迁入迁出
-
-#### 3.8.1 导入（Import）
-
-支持用户将已有创作素材导入系统，降低迁移门槛。
-
-**Phase 1 支持格式**：
-
-| 优先级 | 格式 | 说明 |
-|-------|------|------|
-| P0 | Markdown | 最低门槛，支持标准 Markdown 和常见前端编辑器导出格式 |
-| P0 | 纯文本 (.txt) | 无格式文本，按空行/标记自动分割章节 |
-| P1 | DOCX | Word 文档，解析标题层级和正文 |
-| P2 | 其他工具格式 | Scrivener (.scriv)、Plottr JSON 等，后续按需支持 |
-
-**可导入素材**：大纲、细纲、圣经（世界观/力量体系/社会结构等）、人物设定、已完成章节。
-
-**导入流程**（根据 `guidance_level` 分流）：
-
-```
-用户上传文件 → 格式解析 → 结构化提取
-                              │
-              ┌───────────────┼───────────────┐
-              ▼               ▼               ▼
-        guided/balanced    autonomous       autonomous
-        （素材不完整）     （素材不完整）    （素材完整）
-              │               │               │
-              ▼               ▼               ▼
-        填充为草稿         填充为草稿      Director 自动分析
-        逐阶段引导确认     引导补全缺失    ├ 填充所有阶段
-                                           ├ 触发 GraphBuilder
-                                           ├ 生成知识图谱
-                                           └ 分析写作风格
-                                                │
-                                                ▼
-                                          向用户展示分析结果
-                                          用户确认后直接进入续写
-```
-
-关键约束：
-- `guided`/`balanced` 模式：导入内容作为草稿，Director 逐阶段引导确认
-- `autonomous` 模式且素材完整：可跳过逐阶段引导，一次性分析-确认后直接续写
-- 任何模式下，用户确认环节不可跳过
-- 支持单文件导入（一篇大纲）和批量导入（多个章节文件）
-
-#### 3.8.2 导出（Export）
-
-**作品导出**（Phase 1）：
-
-支持四种格式：Markdown、DOCX、EPUB、PDF。导出时按目录结构组织章节，包含封面信息（书名、作者）和目录页。
-
-**项目数据包导出**（Phase 1）：
-
-导出完整项目数据（JSON/ZIP），包含：
-- 大纲、细纲、知识图谱
-- 版本历史
-- 对话记录（可选）
-- 导入后可完整恢复项目状态
-
-用途：备份恢复、迁移到其他实例、多设备同步（未来）。
-
-**单模块导出**（Phase 1）：
-
-支持独立导出项目的部分数据：
-- 人物设定（角色卡片）
-- 知识图谱（结构化 JSON）
-- 某一卷/某几章的细纲
-- 世界观设定
+补充：Phase 1 的模板与引导能力优先服务于通用长篇创作场景；中文网文相关能力在第一阶段主要以可扩展接口与少量兼容性结构预留为主，而不作为独立主模式完整落地。
 
 ---
 
-## 4. 数据模型概览
+## 3. 系统总览
 
-### 4.1 MongoDB Collections
+系统自上而下分为四层：前端交互层、API 网关层、Agent 编排与核心服务层、数据层。前端只通过 REST 与 WebSocket 与后端对话；API 网关是所有入站请求的单一入口，承担鉴权、限流与会话、多租户上下文注入；Agent 编排层只包含业务角色，不直接落盘；所有持久化、模型接入、图谱访问、上下文装配、版本与事件溯源都收敛到核心服务层，由它统一与数据层交互。这样的分层让"业务角色"与"基础设施"解耦，Agent 侧换模型、换实现不影响数据一致性与版本能力。
 
+**SaaS 形态的多租户隔离**：所有 PG 表带 `tenant_id UUID NOT NULL` 字段，启用 PostgreSQL Row-Level Security (RLS)；每个 request 在 Auth Service 鉴权后由 API Gateway 设置 `app.tenant_id` session 变量，PG 的 RLS policy 自动给所有查询注入 tenant filter。**双重防御**：数据库层 RLS（硬约束）+ ORM Repository 层强制注入 tenant_id（业务层显式约束）。即使代码 bug 漏写 filter，PG 也会兜底。
+
+数据层采用 **PostgreSQL + Apache AGE + Valkey + Git 仓库（Gitea）**的组合：PostgreSQL 承担关系、文档（JSONB）与图（AGE 扩展）三种形态的持久化，是唯一的单主数据库；Valkey 作为缓存；每个项目的章节正文则落在 Gitea 服务的独立 git 仓库里，与 PostgreSQL 通过 `git_ref`（commit SHA）对齐。该组合的许可全部商业友好（PostgreSQL License / Apache 2.0 / BSD-3 / Gitea Apache 2.0），SaaS 与自托管两条路径都打开，同时单主库显著简化了运维与跨实体事务。
+
+```plantuml
+@startuml
+skinparam componentStyle rectangle
+skinparam backgroundColor transparent
+
+package "用户浏览器" as Browser {
+  [Next.js 前端 (React)] as Frontend
+  note right of Frontend
+    对话引导 / 故事结构工作台 /
+    时间线 / 知识图谱 / 章节审阅 /
+    审核报告 / 版本历史
+  end note
+}
+
+package "Hono 后端 (TypeScript)" as Backend {
+  [API Gateway\nAuth / Rate Limit / Session\n+ tenant_id 注入] as Gateway
+
+  package "核心 Agent (4)" as CoreAgents {
+    [Director]
+    [Writer]
+    [Reviewer]
+    [GraphBuilder]
+  }
+
+  package "可插拔扩展 Agent (N)" as ExtAgents {
+    [Stylist\n(post_draft hook)]
+    note bottom of ExtAgents
+      Phase 1 唯一实例：Stylist
+      Phase 2 可注册更多扩展
+      (DialogueStylist /
+       HighlightStylist / ...)
+    end note
+  }
+
+  package "核心服务层" as CoreServices {
+    [Auth Service\n(用户系统 + Session)] as Auth
+    [Tenant Service\n(多租户 + RLS 上下文)] as Tenant
+    [Extension Registry\n(可插拔 Agent 注册)] as ExtReg
+    [Project Service]
+    [Context Orchestrator /\nMemory Service] as Context
+    [Knowledge Graph Service\n(SQL + AGE Cypher)] as KGSvc
+    [LLM Gateway\n(平台 key 池)] as LLM
+    [Import / Export Service]
+    [Versioning Service\n(git + EventStore)] as Versioning
+    [Analytics Service\n(PostHog 自托管)] as Analytics
+  }
+}
+
+database "数据层" as DataLayer {
+  [PostgreSQL\n(关系 / JSONB / AGE 图\n+ RLS 多租户)]
+  [Valkey\n(缓存)]
+  [Gitea\n(章节正文 git 仓库)]
+  [对象存储\n(项目数据包 + 备份)]
+  [PostHog\n(用户行为事件)]
+}
+
+Frontend --> Gateway : REST / WebSocket / SSE
+Gateway --> Auth : 鉴权
+Gateway --> Tenant : 注入 tenant_id
+Gateway --> CoreAgents
+Gateway --> ExtAgents
+CoreAgents --> CoreServices
+ExtAgents --> ExtReg : 通过注册表调度
+ExtAgents --> CoreServices
+CoreAgents --> LLM : 统一模型调用
+ExtAgents --> LLM : 用户配置的模型
+CoreServices --> DataLayer
+@enduml
 ```
-projects                    # 小说项目
-├── _id
-├── title
-├── status                  # 状态机阶段
-├── guidance_level          # guided | balanced | autonomous（项目级）
-├── style_config            # 文笔风格配置
-├── imported_data           # 导入的原始数据引用（如有）
-├── import_analysis         # Director 对导入内容的分析摘要（如有）
-├── import_entry_stage      # 导入后的实际起始阶段（如有）
-├── created_at / updated_at
-│
-├── inspiration             # 灵感记录
-│   └── content, tags
-│
-├── outline                 # 大纲（嵌入）
-│   ├── premise             # 核心设定
-│   ├── structure[]         # 卷/篇章结构
-│   └── version_history[]   # 版本历史
-│       ├── version_number
-│       ├── timestamp
-│       ├── reason           # 修改原因
-│       ├── trigger_chapter  # 触发章节（如有）
-│       └── snapshot         # 该版本完整快照
-│
-└── rules                   # 细纲（嵌入）
-    ├── world_setting       # 世界观设定
-    ├── power_system        # 力量体系（如有）
-    ├── writing_rules       # 写作规则
-    └── version_history[]   # 版本历史（结构同上）
 
-chapters                    # 章节内容（独立 collection，内容可能很长）
-├── _id
-├── project_id
-├── volume                  # 卷（可选）
-├── chapter_number          # 章节序号（递增，不预设总数）
-├── title
-├── content                 # 正文
-├── status                  # 章节状态机（见 3.2.2）
-├── revision_count          # 修改轮次
-├── revision_notes[]        # 用户修改意见历史
-├── review_notes[]          # Reviewer 审核意见
-├── covered_plot_events[]   # 本章覆盖的关键剧情节点 ID（用于计算剧情进度）
-├── summary                 # 章节摘要（Arc 结束时批量生成，用于上下文压缩）
-├── story_arc               # 所属剧情阶段标识（Reviewer 标记）
-└── created_at / updated_at
+### 3.1 核心原则
 
-knowledge_graphs            # 知识图谱（独立 collection）
-├── _id
-├── project_id
-├── characters[]
-├── plot_events[]
-├── foreshadowing[]
-├── conflicts[]
-└── version / updated_at
+系统的长期价值并不来自单点模型能力，而来自以下六项**相互支撑**的结构性能力：结构化的创作流程让写作过程可被干预与恢复；多 Agent 分工下的写审分离保证质量判断不被生产逻辑污染；知识图谱驱动的一致性维护让长篇作品的设定稳定性可被系统性校验；Story Arc 驱动的上下文管理让长文写作在有限预算下仍能保持连续性；导入与语义重建让用户可以无缝迁入既有素材；多模型与可控成本策略让质量与预算可以按任务分层。
 
-conversations               # 对话历史
-├── _id
-├── project_id
-├── messages[]
-│   ├── role, content, timestamp
-│   └── agent_type          # 哪个 Agent 回复的
-└── context_snapshot        # 对话时的上下文快照
-```
+### 3.2 开源能力复用原则
 
-### 4.2 Redis 用途
-
-- 会话状态缓存（当前对话上下文）
-- Agent 编排中间状态
-- WebSocket 连接管理
-- 限流计数器
+Phase 1 不优先自研通用模型路由底座，而是优先复用成熟开源框架（如 **LiteLLM**）承接多模型接入、统一调用与基础路由能力。团队将研发重点放在 Agent 编排、任务策略、上下文装配、知识图谱与创作流程上。
 
 ---
 
-## 5. 前端架构
+## 4. 核心模块与职责划分
 
-### 5.1 页面布局
+### 4.1 Agent 层（4 核心 + N 可插拔扩展）
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│  顶部工具栏                                                  │
-│  ┌─────────┬──────────────┬──────────┬──────────┬────────┐  │
-│  │ 项目名   │ 创作阶段指示器 │ 模型选择  │ 风格选择  │  设置  │  │
-│  └─────────┴──────────────┴──────────┴──────────┴────────┘  │
-├────────────────┬────────────────────────┬───────────────────┤
-│                │                        │                   │
-│   左侧边栏     │      主内容区           │   右侧面板        │
-│                │                        │                   │
-│  · 项目列表    │  [对话模式]             │  · 大纲视图       │
-│  · 目录结构    │   用户与 Agent 对话     │  · 人物卡片       │
-│  · 写作进度    │                        │  · 知识图谱       │
-│  (章节状态列表) │  [阅读模式]             │  · 伏笔追踪       │
-│               │   章节内容预览          │  · 审核意见       │
-│               │                        │                   │
-├────────────────┴────────────────────────┴───────────────────┤
-│  底部状态栏                                                  │
-│  ┌──────────┬──────────┬───────────────┬─────────────────┐  │
-│  │ 总字数    │ 当前章节  │ Agent 状态     │ 剧情进度        │  │
-│  │ 12,345字  │ 第3章    │ ● Writer 写作中│ ████░░░░ 4/12  │  │
-│  └──────────┴──────────┴───────────────┴─────────────────┘  │
-└─────────────────────────────────────────────────────────────┘
-```
+系统采用 **4 个核心 Agent + N 个可插拔扩展 Agent** 的编制：核心 Agent 是创作流程的不可缺失组成（无之则流程断），扩展 Agent 是可选增强（用户在项目设置里启用 / 配置 / 选模型）。
 
-底部状态栏说明：
-- 总字数：实时统计已完成章节的总字数
-- 当前章节：当前正在处理的章节序号（不显示总章节数，因为写完之前无法确定）
-- Agent 状态：当前活跃的 Agent 及其工作状态（空闲 / 写作中 / 审核中 / 构建图谱中 / 润色中）
-- 剧情进度：基于知识图谱中"已完成的关键剧情节点 / 总关键剧情节点"计算，反映故事推进程度而非章节数量
+**4 个核心 Agent**（不可禁用、固定参与每章流程）：
 
-### 5.2 核心视图
+| Agent | 系统级职责 |
+|------|-----------|
+| **Director** | 唯一面向用户的协调入口，负责引导流程、理解意图、调度其他 Agent、归纳审核结果 |
+| **Writer** | 负责正式章节生成与按要求重写，不直接承担审核职责 |
+| **Reviewer** | 负责多维度章节审核（9 维分 textual / structural 两轮），输出结构化审核报告，并在必要时阻塞后续推进 |
+| **GraphBuilder** | 负责从结构与文本中提取实体、关系与叙事结构，构建并更新知识图谱（产 pending → 审核后 merge） |
 
-| 视图 | 功能 |
+**N 个可插拔扩展 Agent**（用户可启用 / 禁用 / 切换模型，注册到具体扩展点）：
+
+| Agent | 扩展点 | 职责 |
+|---|---|---|
+| **Stylist**（Phase 1 首个实例） | `post_draft` | Writer DRAFT 完成后做文风层 polish——人物声线对齐、用词调整、叙事语气一致性。详见 `docs/backend/agents/stylist-spec.md` |
+
+**Phase 2 候选扩展**（已预留扩展点，工程量极低）：`DialogueStylist`（专精对白润色）/ `HighlightStylist`（高潮场景强化）/ `PoeticStylist`（诗化风格）/ 题材专项 Stylist 等。
+
+**扩展点清单**（5 个扩展点的抽象基类 + 执行管线 Phase 1 全建；仅 `post_draft` 注册具体实例，其他 4 个 noop 通过）：
+
+- `pre_draft`：Writer 启动前。Phase 1 无实例（noop 通过）
+- `post_draft`：Writer DRAFT 完成后。**Phase 1 唯一注册位置（Stylist）**
+- `pre_review`：Reviewer 启动前。Phase 1 无实例（noop 通过）
+- `post_approval`：章节 APPROVED 后。Phase 1 无实例（noop 通过）
+- `pre_export`：导出前。Phase 1 无实例（noop 通过）
+
+**扩展 Agent 注册机制**：由 `Extension Registry` 服务统一管理，用户在项目设置里配置启用哪些扩展、每个扩展走什么模型。详细规约见 `docs/backend/agents/stylist-spec.md`（首个实例 + 框架规约）。
+
+#### 4.1.1 Agent 协作矩阵（单一真相源）
+
+下表是系统级的 Agent 分工约定。各 Agent 的专项 spec 不再重复"与其他 Agent 的边界"，统一回引本表；spec 只负责展开**本 Agent 特有约束**。
+
+| 动作 \ Agent | Director | Writer | Reviewer | GraphBuilder | Stylist |
+|---|---|---|---|---|---|
+| 与用户直接对话 | ✅ 唯一 | ❌ | ❌ | ❌ | ❌ |
+| 解释用户意图、组织任务 | ✅ | 消费任务 | ❌ | ❌ | ❌ |
+| 生成章节正文 / 续写 / 改写 | ❌ | ✅ 唯一 | ❌ | ❌ | ❌ |
+| 多维质量审核与阻塞决策（9 维分 textual / structural 两轮） | 消费结论 | ❌ | ✅ 唯一（内部两轮对外一份报告） | ❌ | ❌ |
+| 图谱抽取与更新 | ❌ | ❌ | 消费图谱 | ✅ 唯一 | ❌ |
+| 图谱 pending 增量产出 | ❌ | ❌ | 消费 pending + 正式图谱 | ✅ 审核前只出 pending | ❌ |
+| 正式图谱合并（merge pending） | 确认入口 | ❌ | ❌ | ✅ APPROVED 后写入 | ❌ |
+| 文风层优化 | ❌ | 基础稳定 | 低权重识别 | ❌ | ✅ 专项（post_draft 扩展点；用户可启用 / 禁用 / 选模型） |
+| 审核结果转译与处理路径 | ✅ 唯一 | ❌ | 提供证据指针 | ❌ | ❌ |
+| 独立核验（按指针读原件 / 规则化度量 / 反质询） | ✅ 唯一 | ❌ | 响应反质询 | ❌ | ❌ |
+| 宏观节奏 / 风险提醒 | ✅ 聚合转译 + 规则化独立度量 | ❌ | 产出节奏信号（章内 + 跨章） | ❌ | ❌ |
+| 修改已确认大纲 / 细纲 / 图谱 | ❌ 需用户确认 | ❌ | ❌ | ❌ 经确认后写入 | ❌ |
+
+这张表是三份 spec 之间所有"边界条款"的唯一真相源。任何新 Agent 接入、任何职责搬迁，都应先更新这张表，再反向同步到各 spec。
+
+**五条关键时序约束**（由本矩阵派生）：
+1. **Reviewer 审核前 GraphBuilder 不写入正式图谱**：Writer DRAFT 后 GraphBuilder 只产出 pending 增量；Reviewer 拿"正式图谱 + pending"联合判断；APPROVED 才合并，REVISING/BLOCKED 则丢弃 pending。
+2. **Director 保留独立核验权**：Director 不盲信 Reviewer 结论，需要时可按证据指针读原件、运行规则化度量做代码侧对照，或触发 Reviewer 反质询。
+3. **节奏职责**：Reviewer 统一产出章内 + 跨章节奏信号（带证据指针 + 规则化指标，归属 structural 轮）；Director 做跨时间窗口聚合、独立规则化度量对照、转译给用户。Director 不独立做文本层节奏判断。
+4. **Reviewer 分层两轮**：Phase 1 中一次章节审核 = 一次任务（Layer C 任务边界），任务内部先 textual 轮（3 维）后 structural 轮（6 维）。两轮 context 差异化装配、共享 `task_id`、由 Layer B 运行齿轮管理跨轮 tool_result；Reviewer 合并两轮 issues 产出一份 `ReviewReport`，Director 不感知内部两轮。Phase 2 `NARM-3` 继续从"2 路"拆到"9 路并行"。
+5. **Stylist 在 GraphBuilder 之前介入**：当用户启用 Stylist 扩展时，章节流程为 `Writer DRAFT → Stylist polish → GraphBuilder 抽取 → Reviewer 审核`。Stylist 仅修改文本表达层，不修改剧情结构与实体内容。`post_draft` 是 Stylist 的注册扩展点；其他 4 个扩展点（`pre_draft` / `pre_review` / `post_approval` / `pre_export`）Phase 1 执行管线已建但无实例注册，调用时直接 noop 通过。
+
+专项行为规范见：
+- Director：`docs/backend/agents/director-spec.md`
+- Reviewer：`docs/backend/agents/reviewer-spec.md`
+- Stylist：`docs/backend/agents/stylist-spec.md`（首个扩展 Agent + 可插拔框架规约）
+- Writer：`docs/backend/agents/writer-spec.md`
+
+### 4.2 服务层
+
+| 服务 | 职责 |
 |------|------|
-| 对话面板 | 与 Agent 交互的主界面，支持流式输出 |
-| 大纲编辑器 | 树形结构展示大纲，只读（后续迭代加编辑） |
-| 知识图谱视图 | 人物关系图（力导向图）、事件时间线、伏笔追踪表 |
-| 章节阅读器 | 预览已生成的章节内容 |
-| 进度面板 | 各章节状态、整体完成度 |
+| **Auth Service** | 用户注册（邮箱+用户名+密码）、登录（邮箱或用户名任一作为标识）、Session 管理、密码哈希、邮箱验证；Phase 2 接 OAuth 第三方登录 |
+| **Tenant Service** | 多租户隔离的核心载体：每 request 注入 `app.tenant_id` PG session 变量，配合 PostgreSQL Row-Level Security policy 实现行级隔离；ORM Repository 层强制注入 tenant_id 作为业务层防御 |
+| **Extension Registry** | 可插拔扩展 Agent 的注册中心：定义 `pre_draft` / `post_draft` / `pre_review` / `post_approval` / `pre_export` 等扩展点；用户在项目设置里注册 / 启用 / 配置扩展 Agent；Phase 1 仅 Stylist 注册到 `post_draft`。失败兜底分两层（F1 走 Gateway 五层兜底 / F2 收紧重试 1 次后降级原始输入）+ 项目级熔断器（连续 3 次失败禁用），详见 `docs/backend/agents/stylist-spec.md §2.7` |
+| **Project Service** | 管理项目状态、阶段推进、项目配置与基础元数据 |
+| **Context Orchestrator / Memory Service** | 管理长期事实、Arc 摘要、上下文装配、结构化裁剪、证据指针解析。详细行为规范见 `docs/backend/services/context-orchestrator-spec.md` |
+| **Knowledge Graph Service** | 封装图谱的统一查询接口：一跳 / 属性查询走 SQL，多跳关系查询走 Apache AGE 的 Cypher。业务层只看 service 方法，不直接写底层查询。同时承担 pending 增量的 merge / reject 流转 |
+| **LLM Gateway** | 统一 LLM 调用入口（流式 SSE + 五层兜底恢复 + 平台 key 池路由）；内部用 LiteLLM 适配多 provider。Phase 1 接入 DeepSeek + Kimi + GLM 三家中文优化模型，Anthropic Claude 留 Phase 2；详见 `docs/backend/services/llm-gateway-spec.md` |
+| **Import / Export Service** | 负责导入解析、导入分析、语义重建、项目数据包导出与作品导出 |
+| **Versioning Service** | **分为两个子服务**：**Git Service**（基于 Gitea HTTP 协议）管理章节正文的 git 仓库；**EventStore Service** 管理结构化数据（大纲节点、细纲、卷结构、图谱实体、审核报告等）的不可变事件流与按需快照。两者通过 `git_ref` 对齐 |
+| **Analytics Service** | 自托管 PostHog 集成层：用户行为埋点上报、漏斗分析、留存分析、A/B 测试、Feature Flags。**仅记录元数据**（事件类型、时间、用户 ID、章节字数等数字），不包含用户内容本身（章节正文、大纲文本） |
+| **Quota Service** | 用量限额防滥用：用户日 token 软上限 / 项目月度成本上限（软）/ 项目数上限（硬）/ 存储上限（硬）；超限触发 toast + 阻塞但保留已生成内容；按 user.timezone 周期 reset。具体计费粒度、降级计价、占位数值详见 §11.5 |
+| **ContentSafetyService** | 内容合规检查（非 Agent）：维护核心黑名单 YAML（启动加载内存），提供同步 `check()` 接口（Aho-Corasick 多模式匹配 < 5ms），返回命中位置 + 分级 + 类目；被 API middleware（L1 用户输入）/ git commit hook（L3 章节 commit）/ LLM Gateway（L2 辅助判定）调用。详见 §8.9 |
 
-### 5.3 前端技术选型
+---
 
-| 用途 | 技术 |
+## 5. 创作流程与状态机
+
+项目的生命周期由两层状态机共同描述：**项目级状态机**刻画一部作品从立项到完稿的主阶段推进；**章节级状态机**刻画 `WRITING` 阶段每一章从排期到定稿的微观生产循环。两者相互独立又相互嵌套——项目级状态只有在进入 `WRITING` 后才会频繁触发章节级状态流转。
+
+### 5.1 项目级状态机
+
+常规从零立项的项目从 `INSPIRATION` 直接起步；只有携带历史素材导入的项目，才会显式经历 `ONBOARDING` 与 `IMPORT_ANALYSIS`。`IMPORT_ANALYSIS` 是一个**必经确认关卡**——系统在此阶段向用户展示重建结果、缺失项与建议，用户确认后才能跳入后续任意阶段（不必一定从 `INSPIRATION` 重新走一遍）。
+
+```plantuml
+@startuml
+hide empty description
+skinparam backgroundColor transparent
+
+[*] --> INSPIRATION : 常规新项目
+[*] --> ONBOARDING : 携带历史素材
+ONBOARDING --> IMPORT_ANALYSIS : 素材解析完成
+IMPORT_ANALYSIS --> INSPIRATION : 用户确认后\n按建议阶段进入
+IMPORT_ANALYSIS --> OUTLINE
+IMPORT_ANALYSIS --> RULES
+IMPORT_ANALYSIS --> KNOWLEDGE_GRAPH
+IMPORT_ANALYSIS --> WRITING
+
+INSPIRATION --> OUTLINE
+OUTLINE --> RULES
+RULES --> KNOWLEDGE_GRAPH
+KNOWLEDGE_GRAPH --> WRITING
+WRITING --> COMPLETED
+COMPLETED --> [*]
+@enduml
+```
+
+### 5.2 项目级状态说明
+
+| 状态 | 含义 |
 |------|------|
-| 框架 | Next.js 14+ (App Router) |
-| 状态管理 | Zustand |
-| 图谱可视化 | D3.js 或 React Flow |
-| 富文本展示 | Tiptap（后续可升级为编辑器） |
-| 样式 | Tailwind CSS |
-| WebSocket | 原生 WebSocket / Socket.IO client |
+| `ONBOARDING` | 仅导入场景显式出现，用于识别用户方式、接收素材与准备分析 |
+| `IMPORT_ANALYSIS` | 系统完成导入解析与语义重建后，向用户展示识别结果、缺失项、风险提示与建议进入阶段 |
+| `INSPIRATION` | 灵感发散与核心设定定型 |
+| `OUTLINE` | 大纲构建与卷级结构组织 |
+| `RULES` | 细纲、章节规划、写作规则与约束 |
+| `KNOWLEDGE_GRAPH` | 图谱构建、审核与确认 |
+| `WRITING` | 章节生产、审核、修改与连续推进 |
+| `COMPLETED` | 完成主要创作流程并进入收尾导出 |
+
+### 5.3 项目级约束
+
+- 常规新项目不经过显式 `ONBOARDING`，直接从 `INSPIRATION` 开始。
+- `IMPORT_ANALYSIS` 是独立状态，用户确认前不得跳过。
+- 第一阶段暂不引入 `SERIAL_PLANNING`、`RELEASE_PLANNING`、`VOLUME_REVIEW` 等额外主状态。
+
+### 5.4 章节级状态机
+
+章节级状态机是 Phase 1 的生产主循环。它把"backlog 排期 → Writer 生成 → Reviewer 审核 → Director 转译 → 用户阅读与决策"串成一个可随时中断、可恢复的闭环，确保任何一章都必须经过用户明确阅读后才能进入下一章。
+
+Phase 1 采用 **6 个对外状态 + 1 个子状态字段** 的极简建模。6 个主状态是：`BACKLOG / DRAFTING / REVIEWING / USER_REVIEW / APPROVED / REVISING / BLOCKED`（其中 APPROVED / REVISING / BLOCKED 是 USER_REVIEW 的分支）。`DRAFTING` 内部通过 `draft_substate` 字段承载生产过程的细节（`streaming | paused | done`），对外不单独建模为状态——这是因为"选中→生成中→暂停→已生成"这些中间过渡对用户视角没有增量信息，作为子状态更贴近心智。
+
+```plantuml
+@startuml
+hide empty description
+skinparam backgroundColor transparent
+
+[*] --> BACKLOG
+BACKLOG --> DRAFTING : Director / 用户选中\ndraft_substate = streaming
+DRAFTING --> DRAFTING : 用户暂停\ndraft_substate = paused
+DRAFTING --> BACKLOG : 用户放弃本次生成
+DRAFTING --> REVIEWING : draft_substate = done\n触发 Reviewer
+REVIEWING --> USER_REVIEW : Reviewer 报告 + Director 转译完成
+USER_REVIEW --> APPROVED : 用户确认通过
+USER_REVIEW --> REVISING : 局部改写 / 整章重写
+USER_REVIEW --> BLOCKED : 上游结构问题\n(细纲/大纲/图谱基线需修)
+REVISING --> DRAFTING : 任务重组后重新生成
+BLOCKED --> [*] : 章节冻结\n等待上游结构调整后重新规划
+APPROVED --> [*] : 进入下一章 BACKLOG 选择
+@enduml
+```
+
+`BLOCKED` 替代早期设计的 `NEEDS_OUTLINE_CHANGE`，语义更泛：任何"上游结构问题导致当前章节无法在本地修补完成"的情况都走这里（不仅限于大纲/细纲，也包括图谱基线冲突、上游卷结构需要调整等）。章节进入 `BLOCKED` 后，必须由用户回到上游阶段修好结构，系统才会把当前章节重新放回 `BACKLOG` 并重新规划。
+
+`DRAFTING` 的 `draft_substate` 子状态对接流式写作机制：
+- `streaming`：Writer 正在流式输出正文
+- `paused`：用户主动暂停，或系统识别到严重风险建议暂停（详见 `writer-spec.md §6.1`）
+- `done`：本次生成完成，等待 Reviewer 触发
+
+章节状态机的并发与一致性约束（多 tab / 多设备同时操作的处理）详见 §8.8。
+
+作者在 USER_REVIEW / APPROVED 状态下手动编辑章节正文（详见 `frontend/editor-and-author-mode.md`）默认**不改 status**（保留原状态 + commit message `[author] edit: <subject>`），仅在编辑器 toolbar 显式开启 `[ ] 保存后重新提交审核` toggle 时回到 REVIEWING 走二次审核（commit message `[author] re-review: <subject>`）。详细 commit 规约见 `cross-cutting/git-governance.md §2`。
+
+### 5.5 WRITING 阶段交互约束
+
+在 `WRITING` 阶段：
+- Writer 必须支持**流式输出**
+- 用户可以在流式写作过程中**随时暂停生成**
+- 暂停后可切回与 Director 的协商模式，提出结构调整、风格修正、局部重写或回退需求
+- 写作流程必须支持**中断、恢复、改写**，而不是一次性封闭生成
+
+### 5.6 Volume 作为一等结构对象
+
+`Volume` 在 Phase 1 中是独立结构对象，而不是大纲中的普通文本字段。它至少承载：
+- 卷目标
+- 卷冲突
+- 卷高潮
+- 卷尾钩子
+- 章节范围
+- 相关 plotline 汇总
+
+第一阶段暂不为卷级结构设计复杂状态流转。
 
 ---
 
-## 6. API 设计概览
+## 6. 知识图谱与叙事结构模型
 
-### 6.1 REST API
+知识图谱是长篇写作一致性维护的事实底座。它把故事中散落在文本里的"谁、在哪里、做了什么、因为什么、引发了什么"显式化，让 Writer 写作有据可依，让 Reviewer 审核有迹可循，让用户在图谱页可以一眼看清作品的结构骨架。
 
+Phase 1 的图谱划分为两层：**核心结构层**包含参与长期一致性校验的五类对象；**扩展结构层**服务于世界观、势力、规则等长篇支撑能力。两层通过 ID 相互引用，不重复建模。
+
+### 6.0 派生性原则（果不能倒因）
+
+知识图谱是**派生层**，不是真相源——它由大纲、细纲、章节正文（以及导入素材的语义重建结果）抽取生成，由 GraphBuilder 维护，由 Reviewer 与用户在 pending 增量层面确认。
+
+由此派生的硬约束：
+- **图谱视图 Phase 1 完全只读**：不开放任何手动编辑入口（既不做拖拽编辑器，也不做实体属性表单 PATCH）。任何对图谱内容的"调整诉求"，必须回到大纲 / 细纲 / 章节正文这些**真相源**修改，由 GraphBuilder 重新抽取后图谱自动同步。
+- **不允许"改图谱让正文对齐"**：违背派生方向。如果作者认为图谱里某个人物动机不对，正确的处理是回到角色卡 / 大纲 / 已写章节修改源头描述，而不是直接改图谱节点字段。
+- **图谱表不加并发控制字段**：与 W+ 方案的"图谱实体表暂不加 revision"决议一致（详见 `cross-cutting/concurrency-w-plus.md §1`）——既然图谱不可手动编辑，没有用户级并发问题；GraphBuilder 的 pending 机制（§6.6）已经覆盖机器抽取层的并发。
+
+Phase 2 如果要支持"用户在图谱页定位 + 跳转回源头工作台"的可视化引导，本节原则仍然成立：图谱页只是定位入口，修改动作回源头。
+
+### 6.1 核心结构层
+
+Phase 1 的核心结构层由五类对象构成：`characters`（人物）、`plot_events`（剧情事件）、`foreshadowing`（伏笔）、`conflicts`（冲突）与 `plotlines`（叙事线）。其中 `plotlines` 在本阶段被正式提升为图谱核心层，与人物、剧情事件、伏笔、冲突并列——长篇作品的结构问题有相当比例来自叙事线失衡，把 plotline 留在自由文本里会让审核失焦。
+
+```plantuml
+@startuml
+hide empty members
+skinparam classAttributeIconSize 0
+skinparam backgroundColor transparent
+
+class Character {
+  id
+  name
+  goal / motivation / conflict
+  want / need / misbelief
+  personality (MBTI / 九型)
+  role_function (导师/对手/镜像/...)
+}
+
+class Plotline {
+  id
+  type : 主线/角色线/爱情线/支线/真相线/主题线
+  description
+}
+
+class PlotEvent {
+  id
+  summary
+  chapter_ref
+  flags : 高潮/高光/奖励/反转
+}
+
+class Foreshadowing {
+  id
+  status : 埋设/延续/兑现/遗忘
+}
+
+class Conflict {
+  id
+  description
+}
+
+class Faction
+class Location
+class Item
+class WorldRule
+class PowerSystem
+
+PlotEvent "*" --> "1" Plotline : 主归属
+PlotEvent "*" --> "*" Plotline : 附属关联
+PlotEvent "*" --> "*" Character : 参与
+PlotEvent "*" --> "*" Location : 发生于
+PlotEvent "*" --> "*" Conflict : 触发 / 推进
+Foreshadowing "*" --> "1" PlotEvent : setup
+Foreshadowing "*" --> "0..1" PlotEvent : payoff
+Character "*" --> "*" Faction : 归属
+Conflict "*" --> "*" Character : 卷入
+PowerSystem "1" --> "*" WorldRule : 约束
+@enduml
 ```
-# 项目管理
-POST   /api/projects                    # 创建项目
-GET    /api/projects                    # 项目列表
-GET    /api/projects/{id}               # 项目详情
-PATCH  /api/projects/{id}               # 更新项目
-DELETE /api/projects/{id}               # 删除项目
 
-# 创作流程
-POST   /api/projects/{id}/outline       # 保存/更新大纲
-POST   /api/projects/{id}/rules         # 保存/更新细纲
-POST   /api/projects/{id}/confirm-stage # 确认当前阶段，推进到下一阶段
+这张关系图同时解释了两个 Phase 1 的关键约定：`plot_event` 必须有且只有一个主归属 `plotline`，再按需附属关联其它线（便于审核时判断"这章主要推进了哪条线"）；伏笔必须锚定到 `setup` 事件，`payoff` 事件在兑现前可为空——这对应于伏笔的"埋设/延续/兑现/遗忘"状态机。
 
-# 知识图谱
-GET    /api/projects/{id}/knowledge-graph          # 获取知识图谱
-POST   /api/projects/{id}/knowledge-graph/build    # 触发图谱构建
+### 6.2 扩展结构对象
 
-# 章节
-GET    /api/projects/{id}/chapters                 # 章节列表
-GET    /api/projects/{id}/chapters/{num}            # 章节详情
-POST   /api/projects/{id}/chapters/{num}/generate  # 生成章节
-POST   /api/projects/{id}/chapters/{num}/review    # 触发审核
-POST   /api/projects/{id}/chapters/{num}/restyle   # 风格润色
+在上述核心层之外，Phase 1 还扩展以下结构对象：
+- `factions`
+- `locations`（轻量结构化）
+- `items`
+- `world_rules`
+- `power_system`
 
-# 风格
-GET    /api/styles                                 # 可用风格列表
-POST   /api/projects/{id}/style                    # 设置项目风格
+这些扩展用于增强系统对长篇世界观、关键物品、势力关系与规则一致性的理解与校验能力。
 
-# 导入导出
-POST   /api/projects/{id}/import                   # 导入创作素材（multipart/form-data）
-GET    /api/projects/{id}/export                   # 导出作品（query: format=md|docx|epub|pdf）
-GET    /api/projects/{id}/export/package           # 导出项目数据包（JSON/ZIP）
-GET    /api/projects/{id}/export/module             # 导出单模块（query: module=characters|kg|rules|world）
+### 6.3 角色模型增强
 
-# LLM 配置
-GET    /api/models                                 # 可用模型列表
-PATCH  /api/projects/{id}/model-config             # 配置项目使用的模型
-```
+Phase 1 的角色结构优先纳入以下维度：
+- Goal / Motivation / Conflict
+- Want / Need / Misbelief
+- 人格模型（如 MBTI / 九型人格）
+- 角色功能定位（导师、对手、镜像角色等）
 
-### 6.2 WebSocket
+### 6.4 世界观建模策略
 
-```
-ws://host/ws/projects/{id}/chat
+世界观采用“**核心结构化 + 细节文本保留**”的混合模型：
+- 核心骨架结构化，服务于系统理解与一致性检查
+- 细节、氛围与作者自由表达以文本形式保留
 
-# 客户端 → 服务端
-{ "type": "user_message", "content": "..." }
-{ "type": "confirm_stage" }
-{ "type": "request_review", "chapter": 1 }
+### 6.5 plotline 模型
 
-# 服务端 → 客户端
-{ "type": "agent_message", "agent": "director", "content": "...", "streaming": true }
-{ "type": "stage_changed", "from": "OUTLINE", "to": "RULES" }
-{ "type": "review_result", "chapter": 1, "passed": false, "notes": [...] }
-{ "type": "outline_change_request", "suggestion": "...", "reason": "..." }
-```
+Phase 1 的 `plotline`：
+- 不限于主线 / 支线二分
+- 支持主线、角色线、爱情线、支线、真相线、主题线等类型
+- 单个 `plot_event` 必须有一个**主归属 `plotline`**
+- 同时允许附属关联多个其他 `plotline`
+- Phase 1 不引入按卷汇总的复杂推进状态
+
+#### 6.5.1 主归属判定流程
+
+`plot_event` 的主归属 plotline 由 **GraphBuilder 在抽取阶段做规则化候选推断**，不出 LLM 自评置信度数值——避免系统性过度自信偏差。推断输出三类规则化标签 + 证据指针进入 pending 增量：
+
+- `primary_plotline_provenance`：`'direct_text'`（章节文本明确陈述）或 `'inferred_from_context'`（细纲与上下文推断）
+- `primary_plotline_alignment_status`：`'exact_match'` / `'candidate_match'` / `'ambiguous'` / `'new'`（与 §6.6 的实体对齐状态共用枚举）
+- `primary_plotline_evidence_ref`：支撑此推断的章节段落指针 + 候选 plotline 描述指针
+
+Reviewer 在 structural 轮的 `consistency_structural` 维度审核中将主归属判定作为审核重点；`requires_review: true` 的条目优先呈现。用户在前端知识图谱页可手动覆盖推断结果（`source` 字段从 `auto_inferred` 改为 `user_overridden`，手动结果永久优先）。
+
+完整推断 / 审核 / 用户覆盖流程挂在 §6.6 的 pending 增量机制与 §7.0 的证据链原则之上，不新增独立路径。具体规则化对齐算法、四档状态判定逻辑见 `docs/backend/agents/graphbuilder-spec.md §6`。
+
+### 6.6 图谱 pending 增量机制
+
+Writer 产出 DRAFT 之后、Reviewer 审核通过之前的这段时间窗口，任何从文本抽取的新实体与新关系都不能直接写入正式图谱——**否则未经审核的错误事实会污染图谱**，并被下一章的 Reviewer 当作真相消费，造成污染放大。Phase 1 通过 pending 增量机制严格隔离这段未确认状态。
+
+工作流程：
+
+1. **Writer DRAFT → GraphBuilder 产出 pending**。GraphBuilder 从新章节中抽取候选实体（新人物、新地点、新物品、新 plot_event 等）与候选关系（人物参与事件、伏笔 setup、plotline 推进等），连同**证据指针**（章节段落范围）与**规则化结构化标签**（`provenance` / `alignment_status` / `requires_review`）一起写入 `graph_pending_patches` 表，**不动正式图谱**。GraphBuilder 不出 LLM 自评置信度数值——对齐判定走规则化算法（名字 / 别名 / 外观 / 上下文匹配），最终判断权在 Reviewer 与用户。
+2. **Reviewer 审核**。Context Orchestrator 为 Reviewer 装配"**正式图谱 + 对应 pending patch**"的联合视图；Reviewer 在 structural 轮的 `consistency_structural` 维度优先审核 `requires_review: true` 的条目。
+3. **用户 APPROVED → GraphBuilder 合并 pending 进正式图谱**。Knowledge Graph Service 负责原子合并（PG 事务 + AGE 图写入），并把合并事件写入 EventStore。`creates` 段直接 INSERT；`updates` 段做合并 update；`candidates` 段需要用户**显式确认对齐目标**后才合并，未确认条目留在 EventStore 作为待解决候选。
+4. **REVISING / BLOCKED → 丢弃 pending**。章节进入重写或被阻塞时对应的 pending patch 被标记为 `discarded`，不污染正式图谱；章节重写产生的新 DRAFT 会产出新的 pending。
+
+这个机制同时解决了主归属判定、新实体引入、伏笔 setup/payoff 推断的所有场景——任何"**需要写入正式图谱的结论**"都走同一条 pending → review → merge 通路，不存在绕过审核的旁路。
+
+pending patch 内部按实体类型分段（`by_type.characters / .plot_events / ...` 各自包含 `creates / updates / candidates` 三段），关系层独立一段；这是为 Phase 2 NARM-5 的"按实体类型并行子抽取器"预留的结构化口子——届时多个子抽取器各自填充对应段，最终合成一个大 patch 提交，schema 与生命周期不变。详细 schema、对齐算法、异常处置见 `docs/backend/agents/graphbuilder-spec.md`。
+
+### 6.7 高潮 / 高光 / 奖励等节点表达
+
+高潮、高光、奖励兑现、反转等能力优先表达为 `plot_event` 上的属性，而非单独建立独立对象层。这样更利于与 plotline、卷结构、章节与审核逻辑联动。
+
+### 6.8 网文专项接入策略
+
+未来中文网文特色能力接入知识图谱时，采用"**核心对象结构化，其余 metadata / tags**"策略。
+
+优先结构化的网文专项包括：
+- 境界体系
+- 地图层级
+- 金手指机制
+- 资源体系
+- 爽点 / 奖励节点
+
+补充：`黄金三章`、`打脸 / 奖励循环`、`势力晋升` 等更强题材特征的中文网文专项能力，在 Phase 1 中暂不作为统一底座的强制结构对象落地，但应作为后续题材模板族与规则包扩展时的重要候选能力保留设计空间。
+
+网文特色能力建立在通用长篇写作系统底座之上，不单独复制系统骨架。
 
 ---
 
-## 7. 扩展性预留
+## 7. 审核体系总架构
 
-以下功能不在 Phase 1 实现，但架构设计中预留扩展点：
+### 7.0 证据链驱动的审核转译（架构级原则）
 
-| 未来功能 | 预留方式 |
-|---------|---------|
-| 联网搜索（MCP） | LLM 网关预留 tool_use 接口，Agent 可调用外部工具 |
-| 发文助理 Agent | Agent 编排层支持注册新 Agent，独立的调度服务预留 |
-| 灵光乍现 | Director Agent 预留 inspiration 模式，可独立触发 |
-| 灵感集 | MongoDB 预留 inspirations collection，API 预留端点 |
-| 剧本模式 | 项目类型字段支持 novel / screenplay，章节模型可扩展 |
-| 多用户 | 项目模型预留 owner_id / collaborators 字段，API 层预留认证中间件 |
-| 手机端 | API 设计 RESTful + WebSocket，天然支持多端 |
+Reviewer 的审核结果不是以"自由文本评论"交给 Director，而是以**证据链**的形式交接——**每一条问题都必须附带可寻址的证据指针，以及尽可能多的规则化可计算指标**。这套机制让 Director 不至于沦为 Reviewer 结论的被动放大器，保留独立核验能力；同时让审核结果可审计、可 replay、可局部回放。
+
+**机制 1：证据指针化**。每个审核问题的结构是：
+
+```
+{
+  issue_id, dimension, severity,
+  evidence_refs: [
+    { kind: "chapter_paragraph", chapter_id, paragraph_range },
+    { kind: "plot_event", plot_event_id },
+    { kind: "plotline", plotline_id },
+    { kind: "outline_node", outline_node_id },
+    ...
+  ],
+  metrics: {
+    word_density, event_interval, plotline_stagnation_span,
+    ...（视维度而定的规则化指标）
+  },
+  baseline_ref: { kind: "outline_node" | "volume_goal" | ..., id },
+  reasoning_summary: "..."
+}
+```
+
+`evidence_refs` 给 Director 提供"按指针懒加载原件"的能力；`metrics` 让 Director 可以用代码侧的规则化度量做独立对照；`baseline_ref` 说明这条问题参照的是哪个已确认的结构条目。
+
+**机制 2：报告落盘 + 懒加载**。完整的审核报告进独立 PG 表 `review_reports`，Director 主上下文只持有 `report_id` 与结论级摘要；Context Orchestrator 按指针懒加载原件，只在 Director 明确需要时才展开。这是"会议纪要 vs 会议录音"的典型实践——主 session 里只留决策骨架，原件放在外部按需取。
+
+**机制 3：Director 独立核验权**。Director 在三种场景下保留核验底牌：
+- **按指针读原件**：用户对审核结论有异议时，Director 直接按 `evidence_refs` 读回原始章节段落、plot_event、outline_node 做二次判断
+- **规则化度量对照**：字数密度、事件间距、plotline 停滞跨度这类规则化指标由 Context Orchestrator 的度量引擎独立计算，与 Reviewer 的 LLM 判断做代码侧交叉对照
+- **反质询 Reviewer**：当 Director 的规则化度量与 Reviewer 结论矛盾、或证据指针指向的原件不足以支撑结论时，触发 Reviewer 带更详细上下文的二次审核（重判）
+
+这套机制与 §6.6 的 pending 增量机制、§8.6 的事件溯源一起，构成 Phase 1 的三大信息隔离基础设施——**不为解决眼前单点问题，而为防止长篇写作中错误事实的多跳放大**。
+
+### 7.1 Reviewer 的系统角色
+
+Phase 1 中，Reviewer 对外仍是**一个统一审核角色**，不拆分为多个独立审核子 Agent（子审核器并行化属于 Phase 2 `NARM-3`）；但其内部采用**分层两轮**的审核流程——textual 轮 + structural 轮，两轮对 Director 透明，Director 只看到一份合并后的 `ReviewReport`。详细分工见 `reviewer-spec.md §6.1`。
+
+### 7.2 审核维度（9 维分层）
+
+Reviewer 覆盖 9 个维度，分到两轮：
+
+**textual 轮（3 维）**——只依赖章节原文与最近几章，不装配大纲 / 图谱 / pending：
+- `style`（文风）
+- `character_behavior`（角色行为文本层）
+- `consistency_textual`（文本内部前后矛盾、代词指代、短期 continuity）
+
+**structural 轮（6 维）**——装配大纲 / 细纲 / 图谱 / pending / 预计算 metrics：
+- `structure`（章节是否符合细纲）
+- `consistency_structural`（与已确认结构基线的对照，"吃书" 的本质）
+- `pacing`（章内 + 跨章节奏，跨章信号走本轮的 `cross_chapter_signals`）
+- `foreshadowing`（伏笔系统维护）
+- `world_rules`（世界规则、力量体系）
+- `plotline_progress`（叙事线推进）
+
+其中 `structure` / `consistency_structural` / `world_rules` / `plotline_progress` 属于核心价值维度，审核失败通常导向 `must_rollback`。
+
+> 关于 `consistency` 的拆分：原单一 `consistency` 维度在 Phase 1 明确拆为 `consistency_textual`（纯文本层）与 `consistency_structural`（需结构基线），分属两轮——拆分的依据是两类判断所需的 context 完全不同，强行放在一起会拖高 prompt 复杂度。
+
+### 7.3 正式审核基线
+
+Reviewer 的正式审核基线包括：
+- 已确认的大纲
+- 已确认的细纲
+- 知识图谱
+- plotline 结构
+
+模板不作为 Phase 1 的正式强审核基线。
+
+### 7.4 审核结果的系统作用
+
+Reviewer 输出结构化审核报告，供 Director 进行归纳、分级与转译。审核结果将影响：
+- 当前章节是否继续推进
+- 是否需要局部修改或整章重写
+- 是否需要回退大纲 / 细纲
+- 是否允许下一章进入生成
+
+### 7.5 阻塞性问题
+
+当 Reviewer 发现以下问题时，应将其视为阻塞性问题，暂停下一章推进：
+- 吃书剧情
+- 违反设定
+- 角色崩坏
+- 创建了未规划的支线
+
+Reviewer 的详细审核框架、报告结构与阻塞规则见 `docs/backend/agents/reviewer-spec.md`。
 
 ---
 
-## 8. 目录结构（初步）
+## 8. 上下文管理与记忆系统
 
+### 8.1 独立核心服务
+
+Phase 1 中，**Context Orchestrator**（含 Memory Service 职责）是一个独立核心服务，不是 LLM Gateway 的附属模块。它承担所有 Agent 在 LLM 调用前的上下文装配，同时负责证据指针解析、规则化度量引擎、Story Arc 摘要管理三项底座能力。
+
+详细的调用接口、装配策略、Token 预算与降级齿轮、证据指针解析、度量引擎、Arc 摘要触发规则等完整行为规范见 `docs/backend/services/context-orchestrator-spec.md`。本节只保留系统级定位与核心信号清单。
+
+### 8.2 长期事实层
+
+系统长期稳定保留的事实至少包括：
+- 大纲
+- 细纲
+- 图谱
+- 关键用户决策
+- 风格配置
+- 角色核心设定
+- 世界规则
+- 伏笔状态
+
+### 8.3 Story Arc 机制
+
+Story Arc 在 Phase 1 中主要由 Reviewer 自动标注，用于支撑上下文压缩、阶段摘要与长篇 continuity 管理。
+
+摘要策略：
+- Arc 结束时正式生成摘要
+- 必要时允许中途增量更新
+
+### 8.4 统一上下文装配框架
+
+系统采用统一的上下文装配框架，不同 Agent 按任务差异使用不同裁剪策略。各 Agent 不应拥有完全割裂的上下文模型，而应在统一底座上按任务差异调整取材重点与预算分配。
+
+### 8.5 通用上下文基线（单一真相源）
+
+Writer 与 Reviewer 在章节生产与审核时，共享同一组**通用上下文基线**。这组基线是 Context Orchestrator 默认必须装配的最小高价值集合，各 Agent 的 spec 不再重复列举，统一回引本节；spec 只负责说明**本 Agent 相对于通用基线的差异与裁剪偏好**。
+
+通用基线由以下 8 项组成：
+
+1. **当前卷目标**：维持章节推进不脱离卷级叙事任务。
+2. **当前章节细纲**：直接约束本章应完成的叙事动作。
+3. **相关 plotline**：定位本章属于哪条（或哪几条）叙事线上的推进节点。
+4. **角色状态**：当前出场人物的动机、情绪、关系与成长阶段快照。
+5. **世界规则**：世界规则、力量体系与势力关系的强约束。
+6. **最近几章原文**：用于维持语义衔接、短期节奏与 continuity。
+7. **当前 Arc 摘要**：在长篇压缩后仍能让 Agent 理解所处叙事阶段。
+8. **伏笔状态**：埋设、延续、兑现、遗忘的完整状态快照。
+
+不同 Agent 的差异主要体现在**取材权重**与**附加强基线**两个维度：Writer 对"最近几章原文"的权重高于其它项，因为正文生成需要紧扣文本惯性；Reviewer 则额外把"已确认大纲 / 细纲 / 图谱快照"作为强审核基线，在通用基线之上形成更硬的判断依据。具体差异由各 spec 展开。
+
+详细的调用接口、token 预算、降级策略、证据指针解析流程、Story Arc 摘要触发规则等 Context Orchestrator 的专项行为规范见 `docs/backend/services/context-orchestrator-spec.md`。
+
+### 8.6 事件溯源（EventStore）
+
+长篇写作系统对"**历史真实发生了什么**"的审计与回放能力要求远高于一般业务系统——作者会在几十章之后回头检视某条伏笔为何埋设、某个审核结论是否合理、某次大纲调整的动机是什么。Phase 1 以 **EventStore** 作为结构化数据的版本与审计底座。
+
+**架构级原则**：
+
+- **事件不可变 + 一等公民**：对大纲、细纲、卷、图谱、pending 增量、审核报告、Director 转译、用户决策的每次修改写入 `event_store` 表，只追加不修改
+- **因果链 + git_ref 双轴**：`cause_event_id` 提供事件因果链（借鉴 MetaGPT `cause_by` 与 OpenHands `Event.cause` 的设计）；`git_ref` 把结构化事件与章节正文 commit 对齐，实现"两套存储用同一逻辑时间线"
+- **按需快照**：关键节点（章节 APPROVED / 卷结束 / 用户手动 / Arc 摘要）打快照，查询走"就近快照 + 后续重放"
+- **替代独立版本管理**：EventStore 直接承担版本列表 / 回退 / 对比 / 局部提取能力，不另造版本系统；`Versioning Service` 的 EventStore 子服务封装统一查询接口
+- **跨存储一致性**：git + PG 用 idempotency_key + content_hash 双层去重，重试不产生孤立 commit；后台 reconciler 月度兜底（详见 eventstore-spec.md §8）
+
+**与其它机制协作**：与证据链（§7.0）、pending 增量（§6.6）、章节正文 git（§4.2）通过事件协议对齐。这个机制是 Phase 1 第三个信息隔离基础设施，与 §6.6 / §7.0 共同构成"防错误事实多跳放大"的三重保障。
+
+**完整规范见 `docs/backend/data/eventstore-spec.md`**——含完整 schema（含 tenant_id / kind_version / actor_id / trace_id 4 字段）、35+ 事件 kind 命名空间目录（chapter / outline / volume / rules / plotline / graph / review / agent / llm / content_safety / import 共 11 命名空间）、Schema 演进策略（双向兼容 + versioned deserializer）、跨存储一致性细则、查询 API、保留期与归档。
+
+### 8.7 上下文治理三层模型
+
+Narrative Maestro 的 Agent 不是"一问一答"式无长度积累的调用——Director 做独立核验、Reviewer 填充规则化指标、GraphBuilder 抽取实体簇，都会进入**多轮工具调用**状态。`resolveEvidence` 返回的章节原件、`computeMetrics` 返回的数值结果、图谱查询返回的节点簇，都会在单次任务内持续堆积。单纯的"装配前选信号"无法治理已运行起来的会话，需要一套三层分工模型承担完整治理。
+
+#### 8.7.1 三分离前提
+
+借鉴通用 coding agent 的工作集治理经验，系统在存储 / 展示 / 推理三个维度独立演化：
+
+- **transcript（事实流）**：系统持久化的全量事件与产出——直接复用 §8.6 的 **EventStore**，作为唯一真相源
+- **UI history（浏览视图）**：前端的版本历史页、审核报告页、对话历史区——支持用户滚屏回溯
+- **live context（工作集）**：本次 LLM 调用真正送进模型的工作集——由 Context Orchestrator 每次重装产出 `AssembledContext`
+
+三者独立演化：transcript 和 UI 可以无限增长，live context 必须始终控制在 token 预算内。三分离的意义在于：**Agent 的推理工作集不是对话历史的残留，而是每次被主动装配出来的**——这是后续三层模型能成立的前提。
+
+#### 8.7.2 三层治理模型
+
+| 层 | 对象 | 触发点 | 主要机制 |
+|---|---|---|---|
+| **Layer A 装配齿轮** | 进入 LLM 之前的信号选择 | 每次 `assemble()` 调用 | 差异化权重 + 预算档位降级 + 永不降级项 |
+| **Layer B 运行齿轮** | 单次任务内多轮 tool-calling 积累的历史 | 每轮 tool round 之间 | 工具结果落盘 + tool_result 折旧 + 按类型折叠 + 重型压缩 + 熔断器 |
+| **Layer C 任务边界** | 任务与任务之间 | 任务结束 | live context 完全丢弃；仅结构化产出与过程事件进 EventStore |
+
+#### 8.7.3 层间协作原则
+
+- **职责不越界**：Layer A 决定"这次要装什么"，Layer B 决定"运行中挤出去什么"，Layer C 决定"跨任务留下什么"——三者各司其职
+- **Layer A 的独立性由 Layer C 倒推保证**：每次 `assemble()` 都从长期事实层 + EventStore 重装基线，不依赖上一次任务的 live context 残留，因此装配结果本身天然无污染
+- **Layer B 与证据链同构**：Layer B 的"工具结果落盘"与 §7.0 证据链的"原件懒加载"是同一思想在不同对象上的应用——`resolveEvidence` 返回的大原件写入 EventStore 作为 `tool_result_event`，live context 只留 `event_id` + 少量 preview，Agent 需要时按指针重取
+- **熔断器是 Layer B 的认输机制**：连续 N 次同类失败（证据指针持续 missing / 规则化度量与 LLM 判断反复矛盾 / 反质询不收敛）即停止自动循环、告警用户，不让 LLM 陷入无限重试
+
+#### 8.7.4 与 EventStore 的同构映射
+
+通用 coding agent 的 **compact boundary** ≈ 本系统的**任务边界**：每次 Director / Reviewer / Writer / GraphBuilder 任务的起止点都是一次天然的 boundary。跨越边界时：
+
+- live context 全部丢弃
+- 要保留的信息必须转成事件进 EventStore（审核报告、Director 转译、独立核验过程、pending 增量的产生与 merge 等全部已是事件）
+- 结构化产出（`ReviewReport` / pending patch / 章节 commit）单独持久化，通过事件引用
+
+这让"**无状态 Agent + 事件溯源**"成为长篇写作系统的天然组合：Agent 本身没有跨任务的状态污染风险，历史全部以不可变事件形式保存，任意时刻都可 replay 出当时的推理工作集。
+
+#### 8.7.5 分工与专项引用
+
+- 本节（`architecture.md §8.7`）：定义三层模型与协作原则，作为架构级规约
+- `context-orchestrator-spec.md §5`：展开 Layer A / B / C 在 Orchestrator 层的具体接口、预算档位、四档运行机制、熔断阈值与无状态约定
+- `director-spec.md §9.4`：独立核验过程中 Layer B 运行齿轮与熔断器的具体应用
+- `reviewer-spec.md §9`：Reviewer 任务的 Layer C 无状态调用约定
+- `writer-spec.md §4`：Writer 长章节生成中 Layer B 的预留接口（Phase 1 不触发，为后续章节内工具调用预留）
+
+### 8.8 并发与一致性约束（W+ 方案）
+
+> **完整规约已拆出**：详见 `docs/cross-cutting/concurrency-w-plus.md`
+>
+> 摘要（5 子节）：
+> - **§1 数据分层与并发机制** — 4 张表（chapters / outlines / rules / plotlines）加 revision 行级乐观锁；图谱实体表不加 revision（与派生性原则一致）；章节正文走 git fast-forward
+> - **§2 字段级 PATCH** — UPDATE WHERE revision = ?；冲突返 409 + 当前行
+> - **§3 冲突处理 UI** — 多 tab 冲突弹窗（`[用本端覆盖] / [接受对端] / [稍后处理]`，详见 `frontend/editor-and-author-mode.md`）
+> - **§4 EventStore 与 revision 的关系** — 事件 payload 含 `before_revision` / `after_revision` 完整证据链
+> - **§5 Phase 2 演进** — 字段级 OT/CRDT（Yjs/ShareDB；多 tab 同字段不冲突）
+
+### 8.9 内容合规与平台责任
+
+> **完整规约已拆出**：详见 `docs/cross-cutting/content-safety.md`
+>
+> 摘要（3 子节）：
+> - **§1 4 层防御 + ContentSafetyService** — L1 用户输入端 / L2 LLM content_filter / L3 用户主动 commit / L4 用户举报通道；ContentSafetyService 是普通服务（非 Agent，YAML 黑名单 + Aho-Corasick < 5ms）
+> - **§2 合规事件流与敏感词高亮 UX** — TipTap 编辑器红色波浪线 + tooltip + EventStore `content_safety.blocked`
+> - **§3 法律 / 政策清单** — 用户协议 / 隐私政策 / AI 生成标识 / 举报通道 / **算法备案 P1 阻塞上线**
+
+## 9. 导入 / 导出与语义重建
+
+导入能力在 Phase 1 被定位为"让用户无缝迁入既有素材"的核心能力——不是简单的文件上传，而是要把散落的 Word、Markdown、自有设定文档，转化为可以立刻继续创作的结构化项目状态。整个导入流程可以用下图概括：
+
+```plantuml
+@startuml
+skinparam backgroundColor transparent
+start
+:用户进入 ONBOARDING;
+if (素材来源?) then (平台数据包)
+  :读取 meta head 识别头;
+  :按结构自动恢复;
+else (外部迁移素材)
+  :用户手动标注类型\n(大纲、正文、设定、草稿);
+  :解析与预处理;
+endif
+:进入 IMPORT_ANALYSIS;
+:高强度语义重建\n- 人物、势力、地点、物品\n- plotline、plot_event、伏笔\n- 大纲骨架、卷结构\n- 世界规则、力量体系;
+:生成分析报告\n(识别结果、重建结构、缺失项、风险、建议阶段);
+:用户逐项确认;
+if (素材是否达到最小可写门槛?) then (达到)
+  :Director 建议用户\n打开 auto_advance 开关;
+  if (用户打开 auto_advance?) then (是)
+    :跳过阶段确认\n直接进入建议阶段;
+  else (否)
+    :进入建议阶段的\n常规引导路径;
+  endif
+else (未达到)
+  :仅进入分析 / 建议模式\n不直接进生产流;
+endif
+stop
+@enduml
 ```
-Narrative_Maestro/
-├── docs/                       # 设计文档
-├── backend/
-│   ├── src/
-│   │   ├── index.ts            # Hono 入口
-│   │   ├── config.ts           # 配置
-│   │   ├── routes/             # API 路由
-│   │   │   ├── projects.ts
-│   │   │   ├── chapters.ts
-│   │   │   ├── knowledge-graph.ts
-│   │   │   └── websocket.ts
-│   │   ├── agents/             # Agent 编排层
-│   │   │   ├── director.ts
-│   │   │   ├── writer.ts
-│   │   │   ├── reviewer.ts
-│   │   │   ├── graph-builder.ts
-│   │   │   └── stylist.ts
-│   │   ├── services/           # 业务服务层
-│   │   │   ├── project-service.ts
-│   │   │   ├── kg-service.ts
-│   │   │   └── llm-gateway.ts
-│   │   ├── models/             # 数据模型
-│   │   │   ├── project.ts
-│   │   │   ├── chapter.ts
-│   │   │   └── knowledge-graph.ts
-│   │   └── core/               # 基础设施
-│   │       ├── database.ts
-│   │       ├── redis.ts
-│   │       └── exceptions.ts
-│   ├── tests/
-│   ├── package.json
-│   ├── tsconfig.json
-│   └── Dockerfile
-├── frontend/
-│   ├── src/
-│   │   ├── app/                # Next.js App Router
-│   │   ├── components/
-│   │   │   ├── chat/           # 对话面板
-│   │   │   ├── outline/        # 大纲视图
-│   │   │   ├── knowledge-graph/# 知识图谱可视化
-│   │   │   ├── chapters/       # 章节阅读器
-│   │   │   └── common/         # 通用组件
-│   │   ├── stores/             # Zustand 状态
-│   │   ├── hooks/              # 自定义 hooks
-│   │   ├── services/           # API 调用
-│   │   └── types/              # TypeScript 类型
-│   ├── package.json
-│   └── Dockerfile
-└── docker-compose.yml          # 本地开发一键启动
-```
+
+### 9.1 导入识别策略
+
+Phase 1 采用**双轨导入识别策略**：外部迁移进入系统的素材（Word、Markdown、纯文本等）由用户手动标注其类型，明确区分大纲、正文、设定、章节草稿；从本平台导出的项目数据包则由系统基于 `meta head` 识别头自动恢复。无论走哪条轨道，平台导出格式都必须保证用户**随时可直接获得原始文本**，不能形成封闭黑盒。
+
+### 9.2 导入分析与语义重建
+
+Phase 1 坚持**高价值核心结构优先**原则：优先重建人物/势力/地点/物品、plotline/plot_event/伏笔、大纲骨架与卷结构、世界规则与力量体系，而不追求面面俱到。风格画像在第一阶段不作为优先重建项——风格在审核体系里本身就是低权重维度，迁移时勉强重建意义不大。
+
+### 9.3 IMPORT_ANALYSIS 状态
+
+`IMPORT_ANALYSIS` 阶段至少需要向用户展示并确认：
+- 文件类型识别结果
+- 系统重建出的项目结构
+- 缺失项与风险提示
+- 建议进入的下一阶段
+- 是否采纳自动抽取出的角色 / plotline / 设定
+- 哪些内容进入长期记忆 / 核心知识层
+
+### 9.4 auto_advance 开关与最小可写门槛
+
+Phase 1 把"导入后是否跳过阶段确认直接推进"从 `guidance_level` 中独立出来，作为一个**正交的项目级开关** `auto_advance: boolean`（默认 `false`）。这样做的原因：`guidance_level`（guided / balanced / autonomous）只调节 Director 的话术密度与主动性，而"是否自动推进"是流程控制问题——把两种性质绑在同一字段上会让 autonomous 既像风格又像流程模式，边界含糊。
+
+完整交互流程：
+
+1. 导入完成后系统评估素材完整度是否达到**最小可写门槛**（参考 `director-spec.md §5`）。
+2. **未达到门槛**：无论 `auto_advance` 是否打开，只进入分析 / 建议模式，不直接进入生产流。
+3. **达到门槛 且 `auto_advance = false`**（默认）：Director 在 IMPORT_ANALYSIS 确认页**建议用户打开 auto_advance**，解释含义与收益；由用户显式打开后才跳过后续阶段确认。
+4. **达到门槛 且 `auto_advance = true`**：跳过 INSPIRATION / OUTLINE / RULES / KNOWLEDGE_GRAPH 的阶段确认，直接进入 WRITING。
+
+`auto_advance` 不只服务于导入场景——未来可扩展到"审核阻塞是否自动尝试修复"、"图谱 pending 增量是否自动合并"等细粒度流程开关。Phase 1 只实现导入场景一路，但接口预留开关粒度。
+
+### 9.5 导出策略
+
+Phase 1 优先支持以下导出对象：
+- 纯正文导出
+- 按章节导出
+- 按卷导出
+- 项目数据包导出
+
+导出格式优先级：
+- 第一阶段：Markdown / DOCX
+- 后续扩展：PDF / EPUB
+
+项目数据包导出既服务于平台内迁移、备份与恢复，也不能妨碍用户直接访问原始文本。
+
+#### 9.5.1 前后端归属
+
+**所有导出走后端 API，前端只触发 + 下载**：
+
+- DOCX 是二进制格式，服务端用稳定 lib（`docx` npm 包或 pandoc 子进程）生成；前端做不可靠
+- AI 生成内容标识（`Generated with AI assistance` 元数据）由服务端注入，防用户篡改
+- 项目数据包 zip 含 git bundle + JSON 元数据，前端拿不到 git 数据
+- 大型导出（整卷 / 整项目）需 SSE 流式或 chunked transfer，避免内存爆
+- 内容合规 L3（git commit hook）已在导出前置完成，导出层不再过滤
+- 统一计费监控（导出消耗存储与流量，按 §11.5 计费规则记 `cost_estimate`，但 Phase 1 内测期不收导出费）
+
+**Phase 1 接口契约**：
+
+| 接口 | 形式 | 说明 |
+|---|---|---|
+| `POST /chapters/{id}/export?format=md\|docx` | chunked stream | 单章节，文件名 `{volume}-{chapter}-{title}.{ext}` |
+| `POST /volumes/{id}/export?format=md\|docx&pack=zip` | chunked stream | 整卷打包（pack=zip 多文件 zip / 不带 pack 是单大文件拼接） |
+| `POST /projects/{id}/export?format=zip` | SSE 流式 | 项目数据包：含 git bundle + 大纲细纲图谱 JSON + meta head 识别头 |
+
+前端实现：`fetch(url) + Blob saveAs` 或 `<a download>` 触发浏览器下载；不在前端做 markdown→docx 转换。
+
+**Phase 2 PDF / EPUB 同样走后端**：用 Pandoc / Puppeteer 渲染引擎；前端无能力做。
 
 ---
 
-## 9. 工程度自评
+## 10. 前端信息架构
 
-**判定：刚刚好。**
+### 10.1 交互原则
 
-理由：
-- 没有过度工程：Phase 1 只实现核心创作流程，未来功能仅预留字段和接口，不提前实现
-- 没有欠工程：多 Agent 协作、状态机、知识图谱这些核心复杂度是产品刚需，不能简化
-- 知识图谱用 MongoDB 嵌套文档而非引入 Neo4j，是当前阶段的合理选择
-- 前端只读展示而非可编辑，控制了 Phase 1 的复杂度
-- 预留扩展点的成本很低（多一个字段、多一个接口定义），但为未来省去大量重构
+Phase 1 的产品理念是：**聊天是主入口，但不是唯一入口**。
+
+系统仍以 Director 对话为主要交互入口，但复杂结构查看、结构编辑、章节审阅、审核处理与版本恢复等能力应落在结构化工作台中完成。
+
+### 10.2 常驻一级工作台
+
+Phase 1 采用中等收敛的信息架构，常驻一级工作台至少包括：
+- 对话引导区
+- 项目总览 / 进度区
+- 统一故事结构工作台
+- 时间线工作台
+- 知识图谱区
+- 章节审阅区
+- 审核报告相关入口
+- 版本历史区
+
+### 10.3 阶段性工作台
+
+导入分析确认区不是常驻一级工作台，而是仅在导入分析阶段出现的**阶段性工作台 / 状态页**。
+
+### 10.4 统一故事结构工作台
+
+Phase 1 不将大纲工作台与细纲工作台拆成两个独立一级区，而是采用统一的故事结构工作台：
+- 以**大纲树**作为核心结构骨架
+- 在统一工作台内逐层展开细节
+- 提供与之联动的**时间线视窗**
+- 让用户可从结构层与时序层双向理解同一故事
+
+补充：时间线视图在 Phase 1 中应支持**只读的多轨时间线表达**，用于展示不同 plotline 在章节或关键结构节点上的分布与推进，而不在第一阶段引入复杂拖拽编辑。
+
+### 10.5 时间线与图谱的定位
+
+时间线工作台与知识图谱区都应作为一级工作台存在。二者都属于系统核心结构能力，不应被降级为附属视图。
+
+其中：
+- 时间线视图在 Phase 1 必做，并以只读多轨视图为主要呈现方式
+- **知识图谱视图 Phase 1 完全只读**——不开放任何手动编辑入口（不做拖拽编辑器，也不做实体属性表单 PATCH）。图谱是大纲 / 细纲 / 章节正文派生出的结构层（§6.0 派生性原则），作者希望调整图谱内容时应通过图谱视图定位回源头（哪一段大纲 / 细纲 / 正文产生的实体），到对应工作台修改源头，图谱由 GraphBuilder 重新抽取后自动同步
+
+### 10.6 审核报告呈现
+
+审核报告采用双层呈现方式：
+- 日常使用中，在章节审阅区侧栏 / 面板中就近展示
+- 对复杂问题、跨章节问题或需要集中查看的情况，支持进入独立审核报告页
+
+### 10.7 版本历史
+
+Phase 1 必须有版本历史能力，并提供轻量 UI。最低要求包括：
+- 版本列表
+- 回退入口
+- 基础版本对比能力
+
+补充：版本历史不仅用于恢复旧版，还应支持从旧版中提取局部满意内容并用于新版。
+
+### 10.8 前后端状态同步协议
+
+Phase 1 锁定一组前后端状态同步约定，覆盖（1）状态分层与缓存、（2）事件传输层、（3）章节正文编辑与版本管理。所有前端工作台代码沿用同一套规约。
+
+#### 10.8.1 状态分层
+
+前端状态分两类，分别用专门工具：
+
+| 类型 | 例子 | 工具 |
+|---|---|---|
+| **服务端状态**（Server State）：真相源在服务端 | 章节内容、大纲树、图谱节点、审核报告、用户配置 | **React Query / TanStack Query**——自动缓存 + stale-while-revalidate + 错误重试 + 乐观更新 + 失败回滚 |
+| **UI 状态**（Client State）：真相源在前端 | 当前选中章节 ID、弹窗开关、表单未保存内容、过滤器、tab 切换 | **Zustand**（轻量）——不存服务端实体，避免缓存失效复杂度 |
+
+每个服务端实体一个 query key（如 `['chapter', id]` / `['outlines', projectId]`）；写操作走 React Query 的 `useMutation` 内置乐观更新 / 回滚；revision 字段随 cache item 一起存储，PATCH 时带上。**禁止**把服务端实体存到 Zustand store——会重复造缓存失效轮子。
+
+#### 10.8.2 事件传输层
+
+Phase 1 用 **SSE**（Server-Sent Events）做服务端 → 客户端的所有推送，覆盖：流式 LLM chunk / 状态变更广播 / 任务进度 / 异步通知。客户端 → 服务端走普通 HTTP（PATCH / POST）。
+
+**业务事件层 EventEnvelope 抽象**（与传输协议解耦）：
+
+```typescript
+interface EventEnvelope<K extends EventKind, P = unknown> {
+  kind: K;                      // 'entity_invalidated' | 'llm_chunk' | 'task_progress' | ...
+  payload: P;
+  occurred_at: ISODate;
+  trace_id?: string;
+}
+```
+
+业务代码消费 EventEnvelope，不感知 SSE / WebSocket 差异。Phase 1 用 SSE 通道传 envelope；Phase 2 协同编辑场景**新增** WebSocket 通道并存（不替换 SSE），共用同一 envelope 契约。
+
+**典型事件 kind**：
+- `entity_invalidated`（payload: `{ entity_type, entity_id, new_revision }`）→ 前端调 `queryClient.invalidateQueries(...)` 触发 refetch
+- `llm_chunk`（payload: `{ call_id, sequence, delta }`）→ Writer 流式输出
+- `chapter.status_changed`（payload: `{ chapter_id, status, draft_substate }`）→ 多 tab 同步章节状态
+- `task_progress`（payload: `{ task_id, percent, stage }`）→ Reviewer / GraphBuilder 进度
+
+每个项目工作台开一个 SSE 长连接（`project_events`），与 LLM 流式 SSE（`llm_stream`）独立 channel。
+
+#### 10.8.3 章节正文编辑与版本管理
+
+> **完整规约已拆出**：详见 `docs/frontend/editor-and-author-mode.md`
+>
+> 摘要：
+> - 编辑器：**TipTap** WYSIWYG markdown（基于 ProseMirror，类 Word 体验）
+> - 三层草稿保护：L1 localStorage（5s 节流）+ L2 服务端 `draft_content_temp` 字段（5s 静默 / 60s 强制 / beforeunload）+ L3 用户主动 git commit
+> - A1 编辑入口：USER_REVIEW + APPROVED 状态显示 `[编辑章节正文]` 按钮
+> - A3 实时指示器（Google Docs 风格）/ A4 三按钮工具栏 / A5 多 tab 冲突弹窗 / A6 状态机过渡
+> - 4 个版本 API：`GET versions` / `GET versions/{sha}` / `GET diff` / `POST revert`
+
+#### 10.8.4 Phase 2 演进
+
+> 详见 `docs/frontend/editor-and-author-mode.md::Phase 2 演进`
+
+### 10.9 PWA 离线支持
+
+> **完整规约已拆出**：详见 `docs/frontend/pwa-offline.md`
+>
+> 摘要（6 子节）：
+> - **§1 离线支持的能力范围** — 仅 USER_REVIEW 编辑 + 灵感记录 + 只读浏览；不支持新建 / LLM / 图谱编辑
+> - **§2 技术栈** — next-pwa + Workbox + IndexedDB（idb / Dexie.js）+ Service Worker + Background Sync API
+> - **§3 同步流程** — 网络恢复后遍历 pending_sync 队列按顺序 PATCH L2，幂等保证
+> - **§4 与 `frontend/editor-and-author-mode.md` 三层保护协同** — 离线编辑写 IndexedDB pending_sync + L1 localStorage
+> - **§5 边界与 Phase 2 演进** — Phase 2 加 CRDT 多端实时合并 + 离线 LLM 队列
+> - **§6 灵感离线编辑合并策略** — append-only + per-record last-write-wins，不做手动合并 UI
+
+### 10.10 i18n 系统级策略
+
+> **完整规约已拆出**：详见 `docs/cross-cutting/i18n-and-error-codes.md`
+>
+> 摘要（5 子节）：
+> - **§1 前端：类型驱动 + 真相源** — `src/i18n/zh-CN.ts` SoT；`TranslationKey = NestedKeyOf<typeof zhCN>`；后续语言 `Record<TranslationKey, string>` 严格匹配（缺 key tsc 失败）
+> - **§2 前端：运行时** — `LanguageProvider` + `useTranslation()` + `t(key, params?)` + 三层 fallback；`Intl.*` 统一封装 `utils/format.ts`
+> - **§3 全栈错误码契约（核心）** — 堵住两个架构裂缝：A 前端 API/hook 抛 `ApiError(errorCode, params, ...)`；B 后端 Hono `app.onError` 仅返回 `{error_code, params}` 不返回中文 `logMessage`
+> - **§4 错误码样例** — 10 个本项目实际场景（chapter.not_found / chapter.draft_revision_conflict / quota.daily_token_limit_reached / ...）
+> - **§5 Phase 1 范围划线** — 仅 zh-CN 上线 + 错误码契约 + ESLint 规则 `nm/no-cjk-in-data-layer` + CI 校验前后端 key 对齐
+
+## 11. 模型接入与成本策略
+
+本节定义系统级原则，具体调用链路、流式协议、重试纠错、兜底恢复链、路由表、BYOK 集成、成本监控等完整规约见 `docs/backend/services/llm-gateway-spec.md`。
+
+### 11.1 多模型接入原则
+
+- **Phase 1 LLM 范围（中文优化优先）**：DeepSeek（V3 / R1）+ Moonshot Kimi（v1-8k / 32k / 128k）+ 智谱 GLM（4 / 4-flash / 4-plus）。**主流目标用户为中文创作者**——这三家在中文叙事质量、价格、合规适配上是最优组合
+- **Anthropic Claude 留 Phase 2**：Phase 1 不接 Claude（成本不可控、对中文创作非必要、合规审批麻烦）；Phase 2 视用户反馈再评估
+- **Gateway 内部使用 LiteLLM** 作为多 provider 适配层：DeepSeek / Kimi / GLM 都兼容 OpenAI 接口（DeepSeek 同时支持 Anthropic 接口），LiteLLM 屏蔽协议差异 + 统一 SSE chunk + 统一 tool_use；Gateway 对外接口契约稳定，Phase 2 接 Claude 仅扩 LiteLLM 配置
+- **统一走平台 key 池**：所有 LLM 调用经平台维护的 key 池（DeepSeek / Kimi / GLM 官方 + 中转站），通过路由表 + 健康度管理保证稳定；用户层不暴露 BYOK 配置——避免不稳定 key 影响体验 + 调用流量集中便于商业化结算
+- **BYOK 仅运维内部使用**：BYOK 作为平台 admin 配置 key 池中多渠道凭证的内部能力保留，不暴露给最终用户。Phase 2 视产品需要再考虑对高级用户开放
+- **统一走 LLM Gateway**：所有 Agent 的 LLM 调用都经 Gateway；接口契约由本系统定义，LiteLLM 是内部实现细节
+
+### 11.2 模型路由（默认 + 用户覆盖）
+
+Phase 1 采用"系统默认路由表 + 用户按 `task_kind` 全局覆盖"的混合方案：
+
+- **默认路由**：内置一张 `task_kind → model` 表（详见 `backend/services/llm-gateway-spec.md §6.2`）
+- **用户覆盖**：项目设置里允许用户按 task_kind 全局覆盖默认路由
+- **降级开关**：用户可控（默认开启除 `writer_chapter_draft` 外的所有任务降级），见 §11.4
+
+不开放粒度过细的覆盖（按 Agent / 按单次调用）—— UI 复杂度爆炸且使用率低，留 Phase 2 评估。
+
+### 11.3 轻重模型任务分层
+
+Phase 1 默认按下表分层（详细路由表见 `backend/services/llm-gateway-spec.md §6.2`）：
+
+- **重模型**：
+  - `writer_chapter_draft` → **kimi-128k**（长文创作 + 超长上下文，Kimi 在中文叙事流畅度上有优势）
+  - `reviewer_structural` → **deepseek-reasoner**（R1 推理强 + 价格友好，结构层 6 维 + pending 增量审核）
+  - `director_verify` → **deepseek-reasoner**（独立核验需复杂推理 + 反质询）
+  - `import_analysis` → **kimi-128k**（多文档语义解析 + 长上下文）
+- **中模型**：
+  - `reviewer_textual` → **deepseek-chat**（V3，文本层 3 维判断）
+  - `graphbuilder_extract`（节点段）→ **deepseek-chat**（多类型结构化输出，schema 严格）
+  - `director_translate` → **deepseek-chat**（归纳 + 用户对话风格）
+  - 主归属推断 → **glm-4**（语义对照，GLM 在中文实体识别上稳定）
+- **轻模型**：
+  - `graphbuilder_extract`（关系段）→ **glm-4-flash**（关系层规模小、模式清晰，flash 价格极低）
+  - Story Arc 摘要 → **glm-4-flash**
+  - 节奏度量解释 → **glm-4-flash**
+- **扩展点**：
+  - `extension_stylist` → **deepseek-chat**（文风 polish 默认，用户可在项目设置覆盖为 kimi-32k 等）
+
+分层依据：任务的推理深度、上下文规模、结构化输出复杂度、对中文创作风格的契合度、价格。
+
+### 11.4 成本与可见性策略
+
+- **实时监控**：每次调用记录 token 使用、估算成本、context 容量；前端右上角或右下角浮窗实时展示当前会话用量与成本（具体位置见 §10 前端布局）
+- **聚合视图**：billing / usage 页面提供项目级 / 按 task_kind / 按模型的累计统计
+- **预警阈值**：项目级月度成本上限可配置；80% 提示、100% 阻塞 LLM 调用并弹用户介入对话框
+- **Phase 1 启用家族内自动降级**：
+  - DeepSeek：`reasoner` → `chat`（价格更低 + 仍可处理中等复杂度）
+  - Kimi：`128k` → `32k` → `8k`（按上下文窗口降级）
+  - GLM：`4-plus` → `4` → `4-flash`
+  - **不跨家族降级**（避免风格突变 + 计费混乱 + 合规行为不同）
+  - `writer_chapter_draft` 默认在禁止降级清单里——章节生成质量影响过大，宁可阻塞等用户决策
+  - 降级时响应明确标注 `fallback_path`，前端弹"本次使用降级模型"提示 + 标注「实际计费按降级后模型单价」
+  - 用户介入路径（手动换模型 / 跳过 / 稍后重试 / 联系客服）由 `backend/services/llm-gateway-spec.md §5.2 层 5` 承担
+
+### 11.5 计量与限额具体策略
+
+> **完整规约已拆出**：详见 `docs/cross-cutting/quota-billing.md`
+>
+> 摘要（5 子节）：
+> - **§1 Token 计费粒度** — input × 1.0 / output × 1.0 / DeepSeek `cache_hit_tokens` × 0.1（仅 DeepSeek，Kimi/GLM 当前无公开 prompt cache 接口）；BYOK Phase 1 不开放给客户
+> - **§2 降级模型计价** — 按实际执行模型计价（家族内降级，不跨家族）
+> - **§3 软上限触发动作** — 4 类配额（用户日 token 软 / 项目月成本软 / 项目数硬 / 存储硬）
+> - **§4 存量保留原则** — 任何上限触发都不删除已生成内容
+> - **§5 内测期配额占位** — input 500K + output 100K / 5 项目 / 500MB / ¥30 月成本默认
+
+---
+
+## 12. 数据模型概览
+
+Phase 1 的数据落在三类存储上：**PostgreSQL**（事实 / 半结构化 / 图谱节点与关系）、**Apache AGE 图**（跨实体关系查询，与 PG 在同一实例内）、**每项目独立 git 仓库**（章节正文版本）。以下按存储类型分组说明。
+
+### 12.1 ~ 12.5 数据模型详细 schema
+
+> **完整规约已拆出**：详见 `docs/backend/data/data-model.md`
+>
+> 摘要：
+> - **§1 PostgreSQL 表结构**（14 张业务表 + RLS policy + tenant_id 全局约束）
+>   - 1.0 身份与多租户表：users / tenants / tenant_members / quota_records / extension_agent_configs
+>   - 1.1 项目与结构性实体：projects / outlines / volumes / rules / chapters / plotlines / story_arcs / conversations / inspirations
+>   - 1.2 知识图谱节点事实表（10 类实体一一独立表）
+>   - 1.3 证据链 / pending / 事件溯源 / 快照：graph_pending_patches / event_store / snapshots / review_reports
+>   - 1.4 其它支撑表：story_arcs / conversations / inspirations
+> - **§2 Apache AGE 图 schema** — 节点标签 + 边定义 + 与 PG 事实表 ID 互引
+> - **§3 Git 仓库布局** — 每项目一仓库（gitea-internal/<tenant_uuid>/<project_uuid>.git）
+> - **§4 实体关系 ERD** — PlantUML 图
+> - **§5 建模原则** — 一对多独立表 + JSONB 半结构化字段 + 证据指针 evidence_ref
+
+### 12.6 Git 仓库治理
+
+> **完整规约已拆出**：详见 `docs/cross-cutting/git-governance.md`
+>
+> 摘要（7 子节）：
+> - **§1 仓库 lifecycle** — POST /projects 同步建仓 + uuid 命名 + 不随项目改名
+> - **§2 分支与 commit 规约** — Phase 1 仅 main 分支；commit message `[source] action: subject`（5 source × 5 action）
+> - **§3 tag 规约** — 系统自动打（章节 APPROVED + 卷 COMPLETED），用户不可见
+> - **§4 写入权限与用户访问** — 服务端唯一写入方；用户不能 push；不暴露 access token
+> - **§5 容量与 git 维护** — git gc / pack 策略
+> - **§6 备份策略** — 每日 git bundle 增量 + 每周 git clone --mirror 全量；RPO 24h / RTO 4h
+> - **§7 仓库异常修复** — 受损 / 误删 / 容量爆 三类应急流程
+
+## 13. 与专项文档的映射关系
+
+文档体系按 **前后端分离 / 层级分离 / 模块分离** 三个维度组织。本架构文档保持系统级总设计地位；具体规约下沉到对应模块 / 横切 / 数据层文档。
+
+### 13.1 顶层文档（`docs/`）
+
+- `phase1-scope.md` — Phase 1 范围硬边界（要做 / 不做 / 留 Phase 2）
+- `implementation-plan.md` — Phase 1 实施路线图（M1 任务粒度 + M2-M5 PoR + sprint 模板）
+- `archive/design-discussions.md` — 历史讨论归档
+- `archive/progress.md` — 进度日志
+
+### 13.2 后端（`docs/backend/`）
+
+**Agent 智能层**（`docs/backend/agents/`）：
+- `director-spec.md` — 引导策略 + guidance_level / auto_advance + 模板推荐 + 独立核验
+- `writer-spec.md` — 输入上下文 + 流式生成 + 暂停恢复 + 改写
+- `reviewer-spec.md` — 9 维分层两轮（textual + structural）+ 证据链报告 + 阻塞规则
+- `graphbuilder-spec.md` — 抽取职责（10 类节点）+ 规则化对齐（4 档）+ pending patch
+- `stylist-spec.md` — 文风层 polish + 可插拔扩展框架规约 + F1/F2 失败兜底 + 熔断器
+
+**平台服务层**（`docs/backend/services/`）：
+- `context-orchestrator-spec.md` — 装配 / 证据指针解析 / token 预算 / Layer A/B/C 治理
+- `llm-gateway-spec.md` — 流式 SSE / 五层兜底 / 路由表 / Provider 池 / Token 监控
+
+**数据层**（`docs/backend/data/`）：
+- `eventstore-spec.md` — 完整 schema（含 tenant_id / kind_version / actor_id / trace_id）+ 40+ 事件 kind 命名空间目录 + Schema 演进 + 跨存储一致性
+- `data-model.md` — PostgreSQL 14 张业务表 + Apache AGE 图 schema + Git 仓库布局 + ERD + 建模原则
+
+### 13.3 前端（`docs/frontend/`）
+
+- `editor-and-author-mode.md` — TipTap 编辑器 + 三层草稿保护（L1/L2/L3）+ A1-A6 决议
+- `pwa-offline.md` — next-pwa + Workbox + IndexedDB + 灵感离线合并
+
+> 前端整体架构（路由 / 工作台布局 / 状态分层 / 事件传输）保留在本文件 §10.1-§10.8.2。
+
+### 13.4 横切关注点（`docs/cross-cutting/`）
+
+跨前后端、跨模块的统一规约：
+
+- `concurrency-w-plus.md` — W+ 并发方案（4 张表 revision 行级乐观锁 + git fast-forward）
+- `content-safety.md` — 4 层内容合规防御（L1-L4）+ ContentSafetyService（Aho-Corasick）
+- `quota-billing.md` — 计量与限额（4 类 token 系数 / 4 类配额 / 内测期占位）
+- `git-governance.md` — Gitea 治理（lifecycle / commit / tag / 备份 RPO 24h / RTO 4h）
+- `i18n-and-error-codes.md` — i18n 类型驱动 + 全栈错误码契约（堵住业务/API 层 + 后端 detail 两个架构裂缝）
+
+### 13.5 维护原则
+
+- **架构层只保留指针 + 摘要**，避免内容重复
+- **每份专项 spec 顶部声明真相源** + 与 architecture 的关联章节
+- **跨文档引用用相对路径**（同目录直接 `xxx.md`，跨目录 `../target/xxx.md`）
+- **新决议落地原则**：先改对应 spec（真相源），再回 architecture 同步摘要 + progress 追加时间线

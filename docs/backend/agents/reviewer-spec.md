@@ -1,0 +1,554 @@
+# Reviewer Agent — 行为规范文档
+
+> 版本：v0.1-draft | 日期：2026-03-31 | 状态：讨论中
+>
+> 依赖文档：`docs/architecture.md`、`docs/backend/agents/director-spec.md`
+
+---
+
+## 1. 文档定位
+
+Reviewer 是系统中的统一审核角色。它不负责创作推进，不直接主导与用户的协商，而是以结构化、多维度的方式，对章节内容进行质量审查，并向 Director 提供可转译、可执行的审核结果。
+
+本文档定义 Reviewer 在 Phase 1 中的：
+- 角色定位
+- 触发时机与工作流位置
+- 输入上下文基线（含 pending 增量联合装配）
+- 正式审核基线
+- 多维审核框架
+- 结论等级与问题分级
+- 阻塞性问题定义
+- 证据链驱动的审核报告输出结构（证据指针 + 规则化指标 + 基线引用）
+- 与 Director 的交接边界（含反质询响应）
+
+本文档不负责展开系统总体架构、知识图谱完整数据模型、前端信息架构与模型路由策略；相关内容以 `docs/architecture.md` 为准。
+
+---
+
+## 2. 角色定位
+
+### 2.1 核心角色
+
+Reviewer 是系统中的**统一审核角色**。对外，它以单一 Agent 身份参与创作流程；对内，它采用**多维审核框架**对章节内容进行综合审查。
+
+Reviewer 的核心目标是：
+- 检查章节是否符合已确认的结构规划
+- 检查长期一致性是否被破坏
+- 发现会影响后续创作推进的关键风险
+- 输出结构化报告，供 Director 归纳与转译
+- 在必要时阻塞下一章推进，防止错误继续扩散
+
+### 2.2 非目标
+
+Reviewer 在 Phase 1 中**不承担**以下职责：
+- 不直接替用户做创作决策
+- 不直接修改章节正文、大纲或细纲
+- 不直接与用户展开长篇协商式解释
+- 不将模板作为正式强审核基线
+- 不拆分为多个对外独立的审核子 Agent
+- 不把风格优化作为核心阻塞目标
+
+### 2.3 与其他 Agent 的边界
+
+系统级 Agent 分工由 `../../architecture.md §4.1.1 Agent 协作矩阵` 统一定义，本节不再重复列举。Reviewer 特有的定位可以用一句话概括：**Reviewer 是系统中唯一的"质量裁定者"**——它不生成、不协调、不转译，只负责在结构化基线之上独立判断章节能否通过，并在必要时阻塞下一章推进。
+
+这条定位引出两条红线：第一，Reviewer 不直接面向用户展开长篇解释，所有对用户的表达都经由 Director 转译；第二，Reviewer 只消费图谱作为审核基线，不承担图谱构建本身——避免"审核者同时维护自己的判断依据"造成的闭环污染。
+
+---
+
+## 3. 触发时机与工作流位置
+
+### 3.1 基本触发时机
+
+在 Phase 1 中，Reviewer 的默认触发时机包括：
+- 每章初稿生成完成后
+- 章节根据用户意见重写后
+- 用户明确要求对既有章节重新审核时
+
+### 3.2 在章节工作流中的位置
+
+Reviewer 坐落在章节生成与用户确认之间，是整条生产链上**唯一的质量关卡**。一次章节审核对外是**一个任务**（Layer C 任务边界），但任务内部由 Reviewer 自行编排两轮 LLM 调用——textual 轮与 structural 轮（见 §6.1）。两轮对 Director 透明，Director 只看到一份合并后的 `ReviewReport`。完整时序如下：
+
+```plantuml
+@startuml
+skinparam backgroundColor transparent
+actor 用户
+participant Director
+participant Writer
+participant GraphBuilder as GB
+participant Reviewer
+database Context as "Context\nOrchestrator"
+database KG as "Knowledge\nGraph\n(正式)"
+database Pending as "Pending\nPatches"
+
+用户 -> Director : 触发章节生成
+Director -> Context : 装配 Writer 上下文
+Context --> Director
+Director -> Writer : 组织写作任务
+Writer -> 用户 : 流式输出章节正文
+Writer --> Director : 生成完成 (DRAFTING.done)
+
+Director -> Director : 查询 ExtensionRegistry\npost_draft 扩展点
+alt 启用 Stylist
+  Director -> Context : 装配 Stylist 上下文
+  Context --> Director
+  Director -> Director : 调 Stylist (用户选定模型)\npolish 章节正文
+  Director -> Director : 结构对比校验\n字数/段落/实体名稳定
+end
+
+Director -> GB : 请求图谱抽取 (基于 polish 后正文)
+GB -> Pending : 写入候选增量\n(带置信度 + 证据指针)
+Pending --> GB
+GB --> Director : pending_patch_id
+
+Director -> Reviewer : 发起章节审核任务\n(chapter_id, pending_patch_id)
+
+== 第 1 轮：textual 审核 ==
+Reviewer -> Context : assemble(task=reviewer_textual)\n本章原文、最近几章、角色声线、Arc 摘要
+Context --> Reviewer : AssembledContext (task_id)
+Reviewer -> Reviewer : LLM 调用 1\n产出 textual issues\n(style、consistency_textual、character_behavior)
+
+== 第 2 轮：structural 审核 ==
+Reviewer -> Context : assemble(task=reviewer_structural, task_id)\n大纲、细纲、图谱+pending、预计算 metrics
+Context -> KG : 读取正式审核基线
+Context -> Pending : 读取对应 pending
+KG --> Context
+Pending --> Context
+Context --> Reviewer : AssembledContext
+Reviewer -> Reviewer : LLM 调用 2\n产出 structural issues\n(structure、pacing、foreshadowing、\nworld_rules、plotline_progress、\nconsistency_structural)\n+ cross_chapter_signals
+
+Reviewer -> Reviewer : 合并两轮 issues\n生成 ReviewReport
+Reviewer -> Context : closeTask(task_id, outcome)
+Reviewer --> Director : 结构化 ReviewReport\n(证据指针 + 规则化指标 + baseline_ref)
+
+Director -> Director : 归纳、分级、转译\n(必要时按指针读原件或规则化对照)
+Director -> 用户 : 呈现处理路径
+用户 -> Director : 决策
+
+alt APPROVED
+  Director -> GB : 合并 pending 进正式图谱
+  GB -> KG : 原子写入
+  GB -> Pending : 标记 merged
+else REVISING 或 BLOCKED
+  Director -> Pending : 丢弃 pending\n(标记 discarded)
+end
+@enduml
+```
+
+这张图同时揭示了 Reviewer 在系统里的几条硬约束：它不会被跳过（生成完直接进审核）、不会直接对用户发声（必须经 Director 转译）、也不会基于孤立章节下判断（每次都由 Context Orchestrator 从结构化基线里装配上下文）。**关键约束**：structural 轮消费的永远是"**正式图谱 + pending**"联合视图——正式图谱保证判断基于已审核事实，pending 保证本章新引入实体也能纳入审核；任何未经 APPROVED 的抽取结论都不会污染正式图谱。
+
+**两轮的独立性与合并**：textual 轮的 LLM 调用完全不依赖大纲 / 图谱 / pending，可以在 structural 基线还在装配时并行发起（实现时的常见优化，不是必须）；两轮之间通过 `task_id` 共享任务上下文（Layer B 运行齿轮管理跨轮 tool_result 的预算与折旧）；Reviewer 合并两轮 issues 时保持各自的 `dimension` 不变，仅在 `ReviewReport` 顶层对 `conclusion` 与 `overall_recommendation` 做综合评估。
+
+### 3.3 工作流约束
+
+- Reviewer 不跳过审核直接放行章节。
+- Reviewer 不绕过 Director 直接主导后续创作决策。
+- Reviewer 的报告应服务于后续流程推进，而不是停留在抽象评论层。
+- 对于阻塞性问题，Reviewer 必须明确标记风险等级与建议处理路径。
+
+---
+
+## 4. 输入上下文基线
+
+### 4.1 继承通用基线
+
+Reviewer 的上下文装配**完全继承** `../../architecture.md §8.5 通用上下文基线`（即卷目标、章节细纲、相关 plotline、角色状态、世界规则、最近几章原文、当前 Arc 摘要、伏笔状态 8 项）。装配的具体调用接口、Agent 差异化权重表、预算与降级策略等详见 `docs/backend/services/context-orchestrator-spec.md §4-§5`。本节不再重复列举。
+
+### 4.2 Reviewer 的差异与附加强基线
+
+Reviewer 的两轮审核（见 §6.1）各自有**不同的附加强基线**——这是分层设计的系统级体现，装配差异由 Context Orchestrator 按 `task` 参数自动切换。
+
+**取材权重的共同差异**：Reviewer 相对于 Writer 更看重"已确认的规划与事实"，而 Writer 更看重"文本延续性"。例如"最近几章原文"对 Writer 是贴着节奏写下去的依据，对 Reviewer 则主要用于识别 continuity 问题与短期重复。
+
+**textual 轮的附加强基线**（`task: 'reviewer_textual'`）：
+- 最近几章原文（用于识别前后文矛盾、代词指代、对话连贯性）
+- 在场角色的声线样本（对话语气、用词偏好）
+- 当前 Arc 摘要
+- **不装配大纲 / 细纲 / 正式图谱 / pending 增量**——textual 轮只关心文本表达层，去除结构性基线可显著压缩 prompt、提升结构化输出稳定性
+
+**structural 轮的附加强基线**（`task: 'reviewer_structural'`）：
+- 已确认大纲 + 已确认细纲（提供结构真相）
+- 当前正式图谱快照
+- 本次审核对应的 **pending 增量**——由 Context Orchestrator 通过 `pending_patch_id` 联合装配（见 `../../architecture.md §6.6`）。pending patch 已按 `by_type` 分段（`creates` / `updates` / `candidates` 三段），装配时优先呈现 `requires_review: true` 的条目（含 `candidate_match` / `ambiguous` / 主归属新推断 / 跨卷出场人物等）；具体 schema 见 `graphbuilder-spec.md §7`
+- 预计算的规则化指标（字数密度、事件间距、plotline 停滞跨度等，由 Context Orchestrator §7 度量引擎一次性算好）
+- 最近 N 章的 plot_event 事实列表（用于跨章节奏判断）
+
+**为什么这样拆**：structural 基线（大纲 + 图谱 + pending + metrics）占装配 token 的主体；textual 审核不需要这些，让第 1 轮 prompt 体量降到本章文本量级，能大幅降低 8 维度并列输出的压力。两轮合起来的 token 总量约为"原单次 8 维方案"的 120-130%，换来的是结构化输出的显著稳定性提升（详见 §6.1 的 Phase 1 可行性说明）。
+
+### 4.3 上下文原则
+
+Reviewer 的判断不能建立在单章孤岛之上。它每次审核都必须由 Context Orchestrator 统一装配上下文，把当前章节放进"结构规划、历史事实、当前叙事任务"三层坐标系里综合判断——任何脱离这三层的审核都只是风格评论，不具备流程决策价值。
+
+---
+
+## 5. 正式审核基线
+
+Reviewer 在 Phase 1 中的正式审核基线包括：
+- 已确认的大纲
+- 已确认的细纲
+- 知识图谱
+- plotline 结构
+
+这四类基线共同构成 Reviewer 的正式判断依据。
+
+### 5.1 审核基线的意义
+
+如果 Reviewer 只对文本本身进行自由评论，就难以稳定识别长期结构问题、连续性问题与设定破坏问题。因此，Reviewer 必须以结构化基线为前提进行审查。
+
+### 5.2 模板的地位
+
+模板在 Phase 1 中**不作为正式强审核基线**。
+
+原因：
+- 模板主要服务于 Director 在前期阶段的引导
+- 一旦用户已经确认大纲、细纲与图谱，这些用户确认过的结构应优先于模板
+- 避免模板反客为主，削弱用户已确认创作结构的权威性
+
+---
+
+## 6. 多维审核框架
+
+Reviewer 在 Phase 1 中采用**统一角色、分层两轮**的审核框架——对外仍是一个审核角色（Director 只看到一份合并报告），内部按 `textual` / `structural` 分两轮 LLM 调用完成 9 个维度的判断。
+
+### 6.1 分层两轮总览
+
+#### 6.1.1 为什么分层
+
+单次 LLM 调用覆盖 9 个维度时会遇到三类稳定性问题：模型漏维度、结构化 JSON schema 不齐、维度之间判断互相串味。分层后每轮专注的维度数砍半，prompt 复杂度和 context 体量都下来了，结构化输出稳定性显著提升。`layer` 字段早在 §9.1 `ReviewIssue` schema 里就存在（`'textual' | 'structural'`），分层两轮是把这个字段从"描述影响层"升级为"同时约束装配路径与调用轮次"。
+
+#### 6.1.2 维度分配
+
+| 轮次 | 维度 | 规则化 metrics 来源 | 需要的结构基线 |
+|---|---|---|---|
+| **textual** | `style` | — | 本章 + 最近几章原文、角色声线 |
+| **textual** | `character_behavior` | `behavior_consistency_score`（若有） | 角色状态快照（基础项，不需要图谱全量） |
+| **textual** | `consistency_textual` | — | 本章 + 最近几章原文（前后矛盾、代词指代、对话连贯性） |
+| **structural** | `structure` | — | 已确认细纲、卷目标 |
+| **structural** | `consistency_structural` | — | 已确认大纲 + 细纲 + 正式图谱 + pending 增量 |
+| **structural** | `pacing` | `word_density` / `event_interval` / `hook_position_score` | 细纲 + Arc 结构 + 最近 N 章 plot_event |
+| **structural** | `foreshadowing` | `setup_payoff_span` / `dangling_count` | 伏笔全局状态 + 图谱伏笔子图 |
+| **structural** | `world_rules` | — | 世界规则表 + 力量体系 |
+| **structural** | `plotline_progress` | `stagnation_span` / `primary_plotline_coverage` | plotline 列表 + 主归属判定结果 |
+
+跨章节奏信号（`cross_chapter_signals`）归属 **structural 轮**——它依赖 plot_event 事实列表与 plotline 停滞度量，天然属于结构层。
+
+#### 6.1.3 两轮的执行关系
+
+- **顺序**：先 textual 后 structural（结构层有更多 metrics 要装配，让 textual 先走可以减少首 token 延迟）
+- **独立性**：textual 轮的结果不作为 structural 轮的输入——两轮各自从同一份章节原文独立判断，结果在 Reviewer 内部合并
+- **合并后的 `conclusion` 与 `overall_recommendation`**：
+  - 任一轮出现 `severity: blocking` 问题 → `conclusion = must_revise` 或 `must_rollback`
+  - structural 轮的 blocking 问题通常导向 `must_rollback`（需要回退大纲 / 细纲）
+  - textual 轮的 blocking 问题通常导向 `must_revise`（局部修改 / 整章重写）
+  - 无 blocking 但有多条 `severity: important` → `conclusion = proceed_with_issues`
+
+#### 6.1.4 Phase 2 演进路径
+
+`NARM-3 Reviewer 多维子审核器并行化` 的 Phase 2 迁移路径是从 "2 路" 继续拆到 "9 路并行"——每个维度独立 LLM 调用、独立 context 装配、并发返回。Phase 1 的两轮实现为 Phase 2 提供了天然的中间态，不需要从"1 路"跳到"9 路"。
+
+### 6.2 textual 轮维度
+
+#### 6.2.1 style 审核
+
+目标：识别文风层面的明显偏移与失稳。
+
+重点关注：
+- 叙事语气是否明显偏离既有风格
+- 用词、句式、视角是否失稳
+- 文本是否出现与作品整体调性相悖的突兀变化
+
+约束：风格审核在 Phase 1 中**权重较低**，一般不作为主要阻塞项。
+
+#### 6.2.2 character_behavior 审核
+
+目标：检查人物行为是否符合角色设定与当前状态（**文本层判断**——从对话、动作描写、内心独白等文本表达中识别角色失真）。
+
+重点关注：
+- 人物动机是否在本章对话、动作中自然体现
+- 行为描写是否符合当前角色状态与成长弧线
+- 是否出现无铺垫的性格突变（从文本描写判断，不是从图谱）
+- 是否出现角色崩坏的文本表现
+
+> 说明：character_behavior 的**结构层判断**（与角色设定的长期偏离、跨章成长弧线异常等）由 structural 轮的 `consistency_structural` 承担；本维度只负责本章文本层的失真识别。
+
+#### 6.2.3 consistency_textual 审核
+
+目标：识别**文本内部**的前后矛盾，不涉及与已确认大纲、图谱的对照。
+
+重点关注：
+- 本章内前后段落是否出现逻辑自相否定
+- 代词指代是否清晰一致
+- 对话前后语气、称呼是否连贯
+- 本章时间顺序、场景切换是否出现文本层错乱
+- 与最近几章原文的 continuity 衔接（人物位置、物品持有、伤势状态等短期事实）
+
+> 与 `consistency_structural` 的边界：本维度的判断依据**只来自章节原文本身与最近几章原文**；凡需要引用已确认大纲、细纲、图谱、角色长期设定的判断，都归 structural 轮。
+
+### 6.3 structural 轮维度
+
+#### 6.3.1 structure 审核
+
+目标：检查章节是否符合既定叙事规划。
+
+重点关注：
+- 当前章节是否符合已确认细纲
+- 是否出现明显偏离大纲方向的推进
+- 是否引入不合理的新剧情分支
+- 是否正确承担当前章节应完成的叙事任务
+
+#### 6.3.2 consistency_structural 审核
+
+目标：检查章节是否破坏作品的长期稳定性——与已确认结构基线（大纲、细纲、图谱、角色设定）的对照判断。
+
+重点关注：
+- 是否与已确认设定冲突（"吃书"的本质）
+- 是否与历史章节事实冲突（通过 plot_event 历史、图谱追溯判断）
+- 是否与人物长期设定、成长弧线冲突
+- 是否引入未在结构中存在的新实体却未进 pending 增量
+- 是否把 pending 增量中的候选事实当成已确认事实使用
+
+**pending 增量的消费规则**（与 GraphBuilder 的对齐契约对应，详见 `graphbuilder-spec.md §6 / §7`）：
+
+- `by_type.<type>.creates` 段（新实体）：判断是否合理、是否真为新实体、命名是否冲突
+- `by_type.<type>.updates` 段（`exact_match` 自动对齐）：判断更新内容是否与既有事实矛盾
+- `by_type.<type>.candidates` 段（`requires_review: true` 的 `candidate_match` / `ambiguous`）：**优先重点审核**——确认建议的目标实体 ID 是否正确、列出的多候选中应选哪一个；这类条目若 Reviewer 无法决定，应在 issue 的 `suggestion` 中明确请用户决策
+- `relationships` 段：检查关系两端的节点引用是否合理、`rel_type` 是否符合本章语境
+- `metadata.partial_segments`（GraphBuilder 抽取不齐）：在审核报告里标明"图谱抽取不完整"作为一条 `severity: important` 的 issue
+- `metadata.alignment_warning`（对齐冲突过多）：触发更高敏感度的人物 / plotline 一致性核查
+
+> 与 `consistency_textual` 的边界：本维度必须引用**结构基线**（大纲、图谱、pending）才能判断；凡纯粹从本章文本 + 最近几章原文就能看出的前后矛盾，归 textual 轮。
+
+#### 6.3.3 pacing 审核（章内 + 跨章）
+
+目标：**统一产出**所有节奏相关判断——章内节奏与跨章节奏都由 structural 轮承担。
+
+**章内节奏信号**：
+- 推进密度是否过低或过高（参照预计算的 `word_density`）
+- 情节是否拖沓、跳跃或堆砌
+- 钩子是否缺失或位置失衡（参照 `hook_position_score`）
+- 当前章节在卷结构与 Arc 内的节奏位置是否合理
+
+**跨章节奏信号**（以 `cross_chapter_signals` 形式输出）：
+- plotline 长期停滞（参照 `stagnation_span`）
+- 卷高潮分布失衡
+- 主线、支线、角色线的跨章推进节律异常（参照 `event_interval`）
+
+所有节奏信号**必须带上规则化指标**——指标由 Context Orchestrator 的度量引擎预先计算并随 structural 轮装配一并下发，Reviewer 只做"指标解释 + 证据指针关联"，不做数值判断。
+
+Director 负责做跨时间窗口聚合、独立规则化度量对照与用户表达（详见 `director-spec.md §8`），Reviewer 不越权做"这条跨章信号到底该不该提醒用户"的判断。
+
+这是 Phase 1 的重要分工：**Director 不再独立做文本层节奏判断**，Reviewer 是节奏问题的唯一产出点。分工边界通过"**节奏信号的种类** + **是否带规则化指标**"清晰划定。
+
+#### 6.3.4 foreshadowing 审核
+
+目标：检查伏笔系统是否被正确维护。
+
+重点关注：
+- 已埋伏笔是否被持续承接（参照 `setup_payoff_span`）
+- 是否提前、错误或无准备地兑现伏笔
+- 是否遗忘应被维持的伏笔（参照 `dangling_count` 与伏笔状态表）
+- 是否引入无后续承接价值的新伏笔
+
+#### 6.3.5 world_rules 审核
+
+目标：检查世界规则、力量体系与设定边界是否被破坏。
+
+重点关注：
+- 世界规则是否被无理由突破
+- 力量体系是否出现越阶、越权或逻辑断裂
+- 社会结构、势力关系、关键规则是否前后矛盾
+
+#### 6.3.6 plotline_progress 审核
+
+目标：检查相关叙事线是否得到合理推进。
+
+重点关注：
+- 当前章节是否推进了应推进的 plotline（参照 `primary_plotline_coverage`）
+- 某些关键 plotline 是否长期停滞（与 pacing 的跨章信号互补——pacing 关注"节律"，plotline_progress 关注"该推的推了没"）
+- 是否错误创建了未规划的支线
+- 不同叙事线之间是否存在推进失衡
+
+---
+
+## 7. 结论等级与问题分级
+
+### 7.1 结论等级
+
+Reviewer 的审核结论至少应包含明确等级，用于支撑后续流程决策。Phase 1 建议使用以下等级：
+
+- **通过**：章节整体符合要求，可正常进入下一步。
+- **可继续推进**：存在问题，但不影响当前章节整体成立，也不阻塞下一章推进。
+- **必须修改**：章节存在明显问题，需要先修复再继续推进。
+- **必须回退**：章节问题已超出局部修补范围，需要回退到大纲或细纲层重新调整。
+
+### 7.2 问题分级
+
+为便于 Director 归纳与排序，Reviewer 应对问题进行分级：
+
+- **一般问题**：对体验有影响，但不破坏结构骨架。
+- **重要问题**：会削弱章节质量或后续稳定性，需要优先处理。
+- **阻塞问题**：会破坏长期一致性或既定结构，必须阻止下一章推进。
+
+---
+
+## 8. 阻塞性问题定义
+
+当 Reviewer 发现以下问题时，应将其视为**阻塞性问题**，暂停下一章推进，要求先处理当前问题：
+- 吃书剧情
+- 违反设定
+- 角色崩坏
+- 创建了未规划的支线
+
+### 8.1 阻塞问题的共性
+
+这些问题的共同特征是：
+- 会破坏作品的长期一致性
+- 会动摇用户已确认的结构基础
+- 如果继续推进，后续修复成本会明显放大
+
+### 8.2 阻塞后的处理建议
+
+当识别到阻塞性问题时，Reviewer 应在报告中明确建议后续路径，例如：
+- 局部修改后再审
+- 整章重写
+- 回退细纲
+- 回退大纲 / 细纲并重新对齐图谱
+
+---
+
+## 9. 审核报告输出结构
+
+Reviewer 的输出是**证据链驱动的结构化报告**——不是"自由文本评论"，也不是"文字结论 + 文本引用"，而是**每条问题都附带可寻址证据指针 + 规则化可计算指标 + 已确认基线引用**。这套结构的目的见 `../../architecture.md §7.0`（架构级证据链原则）。
+
+### 9.1 报告 schema（Phase 1）
+
+```typescript
+interface ReviewReport {
+  report_id: string;
+  chapter_id: string;
+  conclusion: 'pass' | 'proceed_with_issues' | 'must_revise' | 'must_rollback';
+  issues: ReviewIssue[];
+  overall_recommendation: 'continue' | 'local_revise' | 'rewrite_chapter' | 'rollback_outline';
+  cross_chapter_signals?: CrossChapterSignal[];  // 跨章节奏 / plotline 停滞等
+}
+
+interface ReviewIssue {
+  issue_id: string;
+  dimension: 'style' | 'character_behavior' | 'consistency_textual'   // textual 轮 3 维
+           | 'structure' | 'consistency_structural' | 'pacing'
+           | 'foreshadowing' | 'world_rules' | 'plotline_progress';   // structural 轮 6 维
+  severity: 'normal' | 'important' | 'blocking';
+  layer: 'textual' | 'structural';        // 与 dimension 所属轮次一致，冗余保留用于快速过滤与向后兼容
+  round: 'textual' | 'structural';        // 由哪一轮 LLM 调用产出（用于追溯与 Phase 2 并行化迁移）
+  summary: string;                         // 一句话问题描述
+
+  // === 证据链三要素 ===
+  evidence_refs: EvidenceRef[];            // 可寻址证据指针
+  metrics?: Record<string, number>;        // 规则化可计算指标（适用时，由 Context Orchestrator 度量引擎计算）
+  baseline_ref?: EntityRef;                // 所对比的已确认结构条目
+
+  reasoning_summary: string;               // LLM 判断的简要理由（当 metrics 缺失或需要解释时必填）
+  suggestion: string;                      // 修复建议
+  blocks_next_chapter: boolean;            // 是否阻塞下一章推进
+}
+
+type EvidenceRef =
+  | { kind: 'chapter_paragraph'; chapter_id: string; paragraph_range: [number, number] }
+  | { kind: 'plot_event'; plot_event_id: string }
+  | { kind: 'plotline'; plotline_id: string }
+  | { kind: 'character'; character_id: string }
+  | { kind: 'outline_node'; outline_node_id: string }
+  | { kind: 'world_rule'; world_rule_id: string }
+  | { kind: 'foreshadowing'; foreshadowing_id: string }
+  | { kind: 'pending_patch'; pending_patch_id: string };
+```
+
+### 9.2 规则化指标示例
+
+不同维度的 `metrics` 字段应尽量包含可计算指标，供 Director 做代码侧独立对照：
+
+- **节奏维度**：`word_density`（本章每千字推进的叙事动作数）、`event_interval`（相邻 plot_event 的章节跨度）、`hook_position_score`（钩子位置偏离理想分布的程度）
+- **伏笔维度**：`setup_payoff_span`（setup 与 payoff 的章节跨度）、`dangling_count`（未兑现伏笔计数）
+- **plotline 推进**：`stagnation_span`（该 plotline 未出现推进事件的章节跨度）、`primary_plotline_coverage`（本章是否覆盖了预期推进的主归属 plotline）
+- **角色行为**：`behavior_consistency_score`（与角色设定的偏离度，如果能度量）
+
+指标计算由 **Context Orchestrator 的规则化度量引擎**统一承担（详见 `docs/backend/services/context-orchestrator-spec.md §7`）——度量引擎是共享组件而非 Reviewer 私有。Reviewer 在产出报告时调用该引擎填充 `metrics` 字段，Director 在独立核验时调用同一引擎做代码侧对照，保证两侧看到同一套客观数字。某些维度（如风格、角色行为细节）暂无有效规则化指标时 `metrics` 字段可省略；此时 `reasoning_summary` 字段必须给出 LLM 判断的简要理由，不得仅凭一句话结论了事。
+
+### 9.3 报告持久化
+
+完整报告写入独立 PG 表 `review_reports`；Director 主上下文只持有 `report_id` 与结论级摘要（conclusion / overall_recommendation / 问题数量 / 阻塞问题数量）。Director 需要具体问题细节时通过 `report_id` 向 Context Orchestrator 懒加载。这是"**会议纪要 vs 会议录音**"模式的典型实践。
+
+### 9.4 任务的无状态性（Layer C）
+
+Reviewer 每次审核是一次**独立、无状态**的调用，严格遵循 `../../architecture.md §8.7` 定义的 Layer C 任务边界：
+
+- **任务起止清晰**：每次审核由 Director 通过 `orchestrator.assemble({ agent: 'reviewer', task: 'chapter_review', chapter_id, pending_patch_id, ... })` 显式开启；Reviewer 产出 `ReviewReport` 后由 Director 调用 `orchestrator.closeTask(taskId, outcome)` 关闭
+- **跨任务零残留**：审核章 N 的 live context（对话历史、tool_result 缓存、推理片段）在任务关闭时完全丢弃，不会影响章 N+1 的审核基线——下一次审核的所有上下文由 Orchestrator 从长期事实层 + EventStore 重新装配
+- **事实只走持久化渠道**：跨越任务边界需要保留的信息全部走结构化渠道——`ReviewReport` 进 `review_reports` 表、证据指针写入 `evidence_refs` 字段、规则化指标写入 `metrics` 字段、整份报告作为 `review_report_created` 事件进 EventStore
+- **与多轮工具调用的关系**：Reviewer 若在单次审核内调用 `computeMetrics` 填充 `metrics`、或调用 `resolveEvidence` 对 pending 增量做交叉核验，这些多轮过程的 live context 治理由 `../services/context-orchestrator-spec.md §5.2 Layer B` 承担
+
+**为什么必须无状态**：长篇写作中，Reviewer 若携带历史会话，前一章的误判（例如对某人物行为的错误解读）会污染后续章节的审核基线——这是典型的"**错误事实多跳放大**"。无状态 + 事件溯源共同切断了这条放大链路。
+
+### 9.5 报告要求
+
+- 必须可供 Director 做归纳、优先级判断与独立核验
+- 必须指出问题是"文本层问题"（`layer: 'textual'`）还是"结构层问题"（`layer: 'structural'`）——结构层问题通常导向 `must_rollback` 回退大纲 / 细纲
+- 必须尽量给出修复方向，而不是只指出错误
+- 涉及阻塞问题时显式标明 `blocks_next_chapter: true`
+- **不允许**只给文字结论而不给 `evidence_refs`——缺少证据指针的问题会被 Director 拒收（或触发反质询）
+
+---
+
+## 10. 与 Director 的交接接口
+
+### 10.1 交接原则
+
+Reviewer 不直接向用户转发原始审核报告，而是将结构化审核结果交由 Director 归纳、分级与转译。
+
+### 10.2 角色分工
+
+- **Reviewer** 负责：
+  - 识别问题
+  - 给出证据
+  - 说明影响
+  - 提出修复建议
+  - 标记是否阻塞下一章
+
+- **Director** 负责：
+  - 对问题进行优先级判断
+  - 结合当前创作阶段与用户意图组织表达
+  - 向用户给出清晰的处理路径
+  - 推动继续推进、局部修改、整章重写或回退大纲/细纲的实际流程
+
+### 10.3 至少覆盖的处理路径
+
+Director 基于 Reviewer 报告，至少应向用户组织以下处理路径：
+- 继续推进
+- 局部修改
+- 整章重写
+- 回退大纲 / 细纲
+
+---
+
+## 11. Phase 1 边界与约束
+
+为控制范围，Reviewer 在 Phase 1 中遵循以下约束：
+- 对外仍作为一个统一审核角色存在，不拆分为多个独立审核 Agent
+- 不将模板作为正式强审核基线
+- 风格审核纳入范围，但权重较低
+- 不承担直接自动改稿职责
+- 不发展为重型网文专项独立审核系统，而是在统一审核框架中吸收必要的节奏、规则与 plotline 推进检查
+
+---
+
+## 12. 与其他设计文档的关系
+
+- `docs/architecture.md`：负责系统总架构、状态机、知识图谱、上下文管理、导入导出与前端信息架构等系统级设计；§7.0 定义证据链驱动的审核转译架构原则。
+- `docs/backend/agents/director-spec.md`：负责 Director 的引导策略、用户交互方式、模板推荐、审核结果消费、独立核验与反质询流程。
+- `docs/backend/agents/writer-spec.md`：负责 Writer 的生成职责、流式写作、暂停恢复与改写边界——Reviewer 审核的对象主要来自 Writer 的输出。
+- `docs/backend/services/context-orchestrator-spec.md`：负责上下文装配的调用接口、Agent 差异化权重、证据指针解析与规则化度量引擎——Reviewer 的 `metrics` 字段由该引擎计算。
+- `docs/backend/agents/graphbuilder-spec.md`：负责 GraphBuilder 的抽取职责与 pending patch schema——Reviewer 的 `consistency_structural` 维度按 §6.3.2 的消费规则解读 pending；两份 spec 的 `alignment_status` / `requires_review` / `provenance` 字段语义共享。
+- `docs/backend/agents/stylist-spec.md`：负责 Stylist Agent 的文风层 polish 职责与可插拔扩展 Agent 框架——当用户启用 Stylist 时，Reviewer 审核的章节正文是 Stylist polish 后的版本（对 Reviewer 透明）；Reviewer 仍可在 `style` 维度审核 polish 引入的新问题。若 Stylist 触发 F2 能力校验失败兜底（详见 `stylist-spec.md §2.7`），主流程降级用 Writer 原 DRAFT 进入 GraphBuilder + Reviewer，Reviewer 照常审核该 DRAFT，不感知失败链路。
+- 本文档：专注 Reviewer 的审核职责、审核框架、报告结构与交接边界。
+
+本文档应作为后续技术规范中 Reviewer 模块设计、审核报告数据结构与上下文装配策略的上游真相源。

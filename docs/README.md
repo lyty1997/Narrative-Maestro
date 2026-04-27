@@ -1,0 +1,104 @@
+# Narrative Maestro 文档导航
+
+> 文档体系按 **前后端分离 / 层级分离 / 模块分离** 三个维度组织。本 README 是文档地图；按你要找的内容跳到对应入口。
+
+---
+
+## 目录结构
+
+```
+docs/
+├── README.md                              本文件 — 文档导航
+├── architecture.md                        系统总架构（系统级总览，瘦身后约 1100 行）
+├── phase1-scope.md                        Phase 1 范围硬边界（做什么 / 不做 / 留 Phase 2）
+├── implementation-plan.md                 Phase 1 实施路线图（M1 详细任务 + M2-M5 PoR + sprint 模板）
+│
+├── backend/                               后端
+│   ├── agents/                            Agent 智能层
+│   │   ├── director-spec.md
+│   │   ├── writer-spec.md
+│   │   ├── reviewer-spec.md
+│   │   ├── graphbuilder-spec.md
+│   │   └── stylist-spec.md
+│   ├── services/                          平台服务层
+│   │   ├── context-orchestrator-spec.md
+│   │   └── llm-gateway-spec.md
+│   └── data/                              数据层
+│       ├── eventstore-spec.md
+│       └── data-model.md
+│
+├── frontend/                              前端模块
+│   ├── editor-and-author-mode.md          TipTap 编辑器 + 三层草稿保护
+│   └── pwa-offline.md                     PWA 离线 + 灵感合并
+│
+├── cross-cutting/                         横切关注点（跨前后端 / 跨模块）
+│   ├── concurrency-w-plus.md              W+ 并发方案
+│   ├── content-safety.md                  4 层内容合规防御
+│   ├── quota-billing.md                   计量与限额
+│   ├── git-governance.md                  Gitea 治理
+│   └── i18n-and-error-codes.md            i18n + 全栈错误码契约
+│
+├── archive/                               历史归档（不主动维护，只追加）
+│   ├── design-discussions.md
+│   └── progress.md
+│
+└── market-research/                       市场调研
+    ├── chinese-webnovel-narrative-structures.md
+    ├── competitive-assessment.md
+    ├── competitor-analysis.md
+    ├── market-demand.md
+    └── plottr-deep-dive.md
+```
+
+---
+
+## 按问题找文档
+
+| 我想知道... | 去哪份文档 |
+|---|---|
+| Phase 1 要做什么 / 不做什么 | `phase1-scope.md` |
+| 这周 sprint 干哪些 task / 工日估算 | `implementation-plan.md` |
+| 系统总架构 / 模块清单 / 创作流程状态机 | `architecture.md` |
+| Director / Writer / Reviewer / GraphBuilder / Stylist 的行为规范 | `backend/agents/<name>-spec.md` |
+| 上下文装配 / token 预算 / Layer A/B/C 治理 | `backend/services/context-orchestrator-spec.md` |
+| LLM 调用 / 流式 SSE / 五层兜底 / 路由表 | `backend/services/llm-gateway-spec.md` |
+| 事件溯源 / 事件命名规范 / Schema 演进 | `backend/data/eventstore-spec.md` |
+| PG 表结构 / AGE 图 schema / Git 布局 / ERD | `backend/data/data-model.md` |
+| TipTap 编辑器 / 三层草稿 / A1-A6 决议 | `frontend/editor-and-author-mode.md` |
+| PWA 离线 / Service Worker / 灵感合并 | `frontend/pwa-offline.md` |
+| 多 tab 并发 / W+ 行级乐观锁 | `cross-cutting/concurrency-w-plus.md` |
+| 内容合规 4 层 / ContentSafetyService | `cross-cutting/content-safety.md` |
+| Token 计费粒度 / 4 类配额 / 内测期占位 | `cross-cutting/quota-billing.md` |
+| Gitea lifecycle / commit 规约 / 备份 | `cross-cutting/git-governance.md` |
+| i18n 类型驱动 / 错误码契约 | `cross-cutting/i18n-and-error-codes.md` |
+| 历史讨论 / 已发生进度 | `archive/` |
+
+---
+
+## 维护原则
+
+1. **真相源唯一**：每个决议有且仅有一份真相源 spec；架构层只保留**指针 + 摘要**，避免内容重复
+2. **每份 spec 顶部声明定位**：写明真相源属性 + 关联 architecture 章节
+3. **跨文档引用用相对路径**：同目录直接 `xxx.md`，跨目录 `../target/xxx.md`
+4. **新决议落地流程**：
+   - 先改对应 spec（真相源）
+   - 回 `architecture.md` 同步摘要指针
+   - `archive/progress.md` 追加时间线条目
+   - 必要时更新 `phase1-scope.md` 范围决议
+   - 更新 `implementation-plan.md` 任务状态
+5. **历史归档不回写**：`archive/design-discussions.md` 和 `archive/progress.md` 是工程历史，被新决议覆盖时加 📌 后续更新指针，不删旧内容
+
+---
+
+## 编码期对照
+
+每个 task 实现时严格对照对应 spec：
+
+- 实现某个 Agent → 对应 `backend/agents/<name>-spec.md`
+- 实现 LLM 调用 → `backend/services/llm-gateway-spec.md`
+- 写数据库迁移 → `backend/data/data-model.md` + `eventstore-spec.md`
+- 实现编辑器 → `frontend/editor-and-author-mode.md`
+- 处理并发冲突 → `cross-cutting/concurrency-w-plus.md`
+- 写错误处理 → `cross-cutting/i18n-and-error-codes.md`
+
+工程规范统一参考 `~/.claude/rules/*`（typescript-coding-rules / git-workflow / 并发资源安全 / 安全调度 / 中文规范等）。

@@ -1,0 +1,490 @@
+# GraphBuilder Agent — 行为规范文档
+
+> 版本：v0.1-draft | 日期：2026-04-25 | 状态：讨论中
+>
+> 依赖文档：`docs/architecture.md`、`docs/backend/agents/reviewer-spec.md`、`docs/backend/agents/director-spec.md`、`docs/backend/services/context-orchestrator-spec.md`
+
+---
+
+## 1. 文档定位
+
+本文档定义 GraphBuilder 在 Phase 1 中的完整行为规范：触发入口、抽取职责、规则化候选对齐、pending patch schema、导入路径中的特殊职责、异常处置以及 Phase 2 演进路径。
+
+GraphBuilder 是知识图谱体系（`../../architecture.md §6`）的**唯一抽取入口**——所有"从文本到结构"的转换都收敛到本 Agent，不允许其他 Agent 直接写入正式图谱或绕过 pending 增量机制写入候选事实。
+
+本文档不负责：
+
+- 知识图谱的结构定义（见 `../../architecture.md §6 / §12`）
+- pending 增量的系统级机制（见 `../../architecture.md §6.6`）
+- 主归属判定与 plot_event 模型本身（见 `../../architecture.md §6.5.1`）
+- Reviewer 如何消费 pending 增量（见 `reviewer-spec.md §4.2 / §6.3.2`）
+
+---
+
+## 2. 角色定位
+
+### 2.1 核心角色
+
+GraphBuilder 是**从文本到结构**的转换器——它读章节正文（或导入的素材文档），输出**候选**的结构化实体与关系增量，写入 `graph_pending_patches` 表，等待 Reviewer 审核与用户确认后才合并进正式图谱。
+
+它的核心职责：
+
+- 抽取本章涉及的人物、事件、伏笔、冲突、地点、物品、势力、世界规则、力量体系节点
+- 抽取跨实体关系（人物参与事件、事件推进 plotline、伏笔 setup/payoff、人物归属势力等）
+- 推断 `plot_event` 的主归属 plotline 候选
+- 对每条抽取结果做**规则化候选对齐**——判断是新实体还是疑似已有实体的更新
+- 为每条结果附加**证据指针 + 结构化标签**（不出 LLM 自评置信度数值）
+
+### 2.2 非目标
+
+GraphBuilder **不承担**以下职责：
+
+- 不做"是否合并进正式图谱"的最终决策——那是用户在 Reviewer 报告基础上的决定，由 Director 引导
+- 不做 LLM 自评置信度数值（避免系统性过度自信偏差）
+- 不直接写入正式图谱（任何写入都必须经 pending → review → APPROVED → merge 通路）
+- 不做主归属判定的最终结论——只产出规则化候选 + 证据指针，最终结论由用户在前端图谱页确认或覆盖
+- 不做"手动全量重建"——Phase 1 不开放此入口（避免新手用户误把全篇炸掉）
+- 不做内容合规审核（那是 ContentSafetyService，详见 `../../cross-cutting/content-safety.md`）、不做质量审核（那是 Reviewer）、不生成文本（那是 Writer）、不做前期引导（那是 Director）
+
+### 2.3 与其他 Agent 的边界
+
+GraphBuilder 与其他 Agent 的边界由 `../../architecture.md §4.1.1` 协作矩阵定义。本文档只展开 GraphBuilder 特有约束，不重复矩阵内容。
+
+关键边界：
+
+- Writer 产出 DRAFT 后 GraphBuilder 才被触发；Writer 不写图谱
+- Reviewer 消费 GraphBuilder 的 pending patch 做一致性审核，**不直接修改 pending 内容**——有异议通过审核报告反馈，最终修改由用户决策
+- Director 是唯一的触发入口（章节路径与导入路径）与唯一的 merge 决策入口
+- Stylist 不与 GraphBuilder 交互
+
+---
+
+## 3. 触发时机与工作流位置
+
+### 3.1 触发入口（仅两路）
+
+Phase 1 中 GraphBuilder 仅有两路触发入口，**不开放手动全量重建**：
+
+| 入口 | 触发方 | 触发时机 | 输出 |
+|---|---|---|---|
+| **章节路径** | Director | Writer DRAFT 完成后（章节状态从 `DRAFTING` 进入 `REVIEWING` 之前） | 单章节的 pending patch |
+| **导入路径** | Director（导入流程中） | 用户导入既有素材并完成 `IMPORT_ANALYSIS` 阶段的语义解析后 | 多章节、多素材的 pending patch（详见 §9） |
+
+不开放"手动全量重建"的原因：新手用户容易在无意识中触发全量重抽，导致已 APPROVED 的图谱被覆盖或被一堆候选替代——这种破坏几乎无法回退。如果未来确实需要修订某个实体，走"前端图谱页手动编辑 → 写入 EventStore"路径，不走 GraphBuilder。
+
+### 3.2 章节抽取的工作流时序
+
+完整章节生产链时序见 `reviewer-spec.md §3.2`；以下展开 GraphBuilder 内部职责的细节：
+
+```plantuml
+@startuml
+skinparam backgroundColor transparent
+actor 用户
+participant Director
+participant GB as "GraphBuilder"
+database Context as "Context\nOrchestrator"
+database KG as "Knowledge\nGraph\n(正式)"
+database Pending as "graph_pending_patches"
+database ES as "EventStore"
+
+Director -> GB : 触发抽取 (chapter_id)
+GB -> Context : assemble(task=graphbuilder_extract)\n本章原文 + 正式图谱快照 + plotline 列表
+
+Context -> KG : 读取已有实体快照
+KG --> Context
+Context --> GB : AssembledContext (task_id)
+
+GB -> GB : LLM 调用：按实体类型分段抽取\ncharacters、plot_events、...\n附 evidence_refs + provenance 标签
+GB -> GB : LLM 调用：抽取关系层\n依赖节点抽取结果
+
+GB -> GB : 规则化候选对齐\n名字、别名、外观、上下文匹配\n→ 4 档 alignment_status
+GB -> GB : 主归属 plotline 候选推断\n结合细纲 + 已有 plotline 列表
+
+GB -> Pending : 写入 pending_patch\nby_type 分段 + relationships
+Pending --> GB : patch_id
+GB -> ES : 写入 graph_patch_created 事件
+GB -> Context : closeTask(task_id, success)
+GB --> Director : pending_patch_id
+@enduml
+```
+
+### 3.3 工作流约束
+
+- GraphBuilder 不并行处理多个章节——同一项目同一时刻最多一个抽取任务（避免 pending patch 顺序错乱）
+- 抽取过程中如遇 LLM 失败、输出 schema 不齐、关系层无法解析，按 §10 异常路径处置
+- 抽取结果**永远不直接修改正式图谱**——这是系统级硬约束，违反等同于污染图谱
+
+---
+
+## 4. 输入上下文基线
+
+### 4.1 继承通用基线
+
+GraphBuilder 的上下文装配**继承** `../../architecture.md §8.5 通用上下文基线`。装配的具体调用接口、Agent 差异化权重、Token 预算等详见 `docs/backend/services/context-orchestrator-spec.md §4-§5`。
+
+### 4.2 GraphBuilder 的差异与附加强基线
+
+GraphBuilder 与 Writer / Reviewer 的差异在于：它**最不需要远期信息**，最需要"本章原文"与"已有实体快照"。
+
+附加强基线：
+
+- **本章 DRAFT 原文**（必须项，最高权重）
+- **正式图谱快照**——已有的人物、事件、伏笔、plotline 等实体清单（用于规则化对齐与判定"新 vs 已有"）
+- **当前章节细纲**——辅助主归属推断（细纲提示了本章应推进的 plotline）
+- **plotline 列表 + 类型**（主线、角色线、爱情线、支线、真相线、主题线）
+- **最近 N 章的 plot_event 简表**——辅助跨章关系判断
+
+不需要装配：
+
+- 远期伏笔的全文铺设细节（只需 setup / payoff 状态摘要）
+- 历史 Arc 摘要（只需当前 Arc 的关键人物、势力变化）
+- 完整世界规则细则（只需本章涉及的子集，由 Orchestrator 按 in-scope 标签裁剪）
+
+---
+
+## 5. 抽取职责
+
+### 5.1 抽取对象
+
+GraphBuilder 抽取 10 类实体节点 + 1 段关系层：
+
+**10 类节点实体**（与 `../data/data-model.md` 一一对应）：
+
+1. `characters` 人物
+2. `plot_events` 剧情事件
+3. `plotlines` 叙事线（仅当本章引入新 plotline 候选时；通常 plotline 由用户在 OUTLINE 阶段建立，GraphBuilder 不轻易新建）
+4. `foreshadowings` 伏笔（含 setup / payoff 候选）
+5. `conflicts` 冲突
+6. `factions` 势力
+7. `locations` 地点
+8. `items` 关键物品
+9. `world_rules` 世界规则（GraphBuilder 一般不主动新增；新增必须 `requires_review: true`）
+10. `power_systems` 力量体系
+
+**关系层**：跨实体关系增量（人物参与事件、事件推进 plotline、伏笔 setup/payoff、人物归属势力等）
+
+### 5.2 prompt 内部按实体类型分段
+
+Phase 1 是单次 LLM 调用产出全部 10 类实体 + 关系层，但 prompt 内部**严格按实体类型分段组织**：
+
+```
+[抽取任务总说明]
+请从下面的章节正文中按以下 10 类实体抽取...
+
+[节点抽取段 1：characters]
+请输出本章涉及的所有人物，按以下 schema...
+
+[节点抽取段 2：plot_events]
+...
+
+[节点抽取段 N：power_systems]
+...
+
+[关系层]
+请基于上述抽取的节点，输出跨实体关系...
+```
+
+这种分段组织的目的：
+
+- Phase 1 单 LLM 内部仍然结构清晰，输出 schema 稳定
+- **Phase 2 NARM-5 拆并行子抽取器时，每个子抽取器直接复用对应段的 prompt 模板**，不需要从头重写
+- 失败粒度可定位（如果 plot_events 段输出 schema 不齐，至少其他段不受影响）
+
+### 5.3 关系抽取（依赖节点抽取先完成）
+
+关系层必须在节点抽取**之后**进行——因为关系需要引用节点的 ID。Phase 1 实现：
+
+- 单 LLM 调用先输出全部节点（含临时 `local_id`），再输出关系（引用 `local_id`）
+- 或两次 LLM 调用：第一次抽节点，第二次基于节点结果抽关系
+
+Phase 2 NARM-5 时：10 个节点子抽取器并行 → 全部完成后由 1 个关系子抽取器汇总抽关系——这是 N+1 级并行（不是纯并行）。GraphBuilder 内部要保证关系层引用的节点 `local_id` 在最终 patch 中可解析。
+
+### 5.4 主归属推断
+
+每个新抽取的 `plot_event` 必须推断**主归属 plotline**（`../../architecture.md §6.5.1`）。GraphBuilder 的推断方法：
+
+1. **候选集合**：从已有 plotline 列表中挑出当前章节涉及的候选（参考章节细纲、最近几章 plot_event 的主归属分布）
+2. **匹配逻辑**：根据本事件的关键词、参与人物、所在场景与候选 plotline 的描述做语义对照
+3. **输出结构化**（不出置信度数值）：
+   - `primary_plotline_id`：候选 plotline ID
+   - `primary_plotline_provenance`: `'direct_text'` | `'inferred_from_context'`
+   - `primary_plotline_alignment_status`: `'exact_match'` | `'candidate_match'` | `'ambiguous'` | `'new'`
+   - `primary_plotline_evidence_ref`：支撑此推断的章节段落指针 + 候选 plotline 描述指针
+
+主归属的最终确认权在用户——前端图谱页支持手动覆盖（`source: user_overridden` 永久优先）。
+
+---
+
+## 6. 规则化候选对齐
+
+### 6.1 对齐目标
+
+对每条新抽取的实体，GraphBuilder 必须判断："这是新实体，还是疑似已有实体的更新或别名？"
+
+**关键原则**：判定走**规则化算法**，不让 LLM 自评 `is_new` 或置信度数值。LLM 只负责抽取（这章里出现了谁、干了什么），对齐由代码侧规则确定。
+
+### 6.2 四档对齐状态
+
+| 状态 | 规则 | 处置 |
+|---|---|---|
+| `exact_match` | 名字完全一致 + 别名集合重叠 ≥ K 项（K 默认 1） | 自动作为 `update` patch 针对现有实体 |
+| `candidate_match` | 名字编辑距离低于阈值，或别名部分匹配，或外观/标签重叠度高 | 作为"候选对齐"，`requires_review: true`，建议目标实体 ID |
+| `ambiguous` | 匹配到多个现有实体（多个 candidate_match 候选并存） | `requires_review: true`，列出所有候选 |
+| `new` | 无任何匹配 | 作为 `create` patch 新建实体 |
+
+### 6.3 对齐算法
+
+对齐算法**纯代码层**实现，不调用 LLM：
+
+- **名字精确匹配**：标准化（去空格、全角半角统一、大小写归一）后做哈希比对
+- **名字模糊匹配**：Levenshtein 距离或 Jaro-Winkler 相似度（阈值默认 0.85，可配置）
+- **别名集合匹配**：现有实体的 `aliases` 字段（jsonb 数组）与新抽取实体的 `aliases` 做集合交集
+- **外观、标签重叠**：人物的 `personality` / `role_function`、地点的 `tags`、物品的 `category` 等字段做规则化重叠度计算
+- **出现上下文**：当前 plotline、场景与候选实体的历史出现 plotline 列表做重叠
+
+四档状态由这些子规则的组合判定。每档的具体规则配置在技术规范阶段敲定。
+
+### 6.4 对齐结果的处置规则
+
+- `exact_match` → 直接作为 `update` 写入 patch 的 `by_type.<type>.updates` 段
+- `candidate_match` 或 `ambiguous` → 写入 `by_type.<type>.candidates` 段，`requires_review: true`，包含候选列表
+- `new` → 写入 `by_type.<type>.creates` 段
+
+Reviewer 在 structural 轮的 `consistency_structural` 维度审核时，特别关注 `requires_review: true` 的条目（详见 `reviewer-spec.md §6.3.2`）；用户决策后由 Director 触发 merge。
+
+---
+
+## 7. pending patch schema
+
+### 7.1 patch 顶层结构
+
+```typescript
+interface PendingPatch {
+  patch_id: string;
+  project_id: string;
+  chapter_id: string;
+  source: 'chapter_extract' | 'import_analysis';   // 区分两路触发入口
+  status: 'pending' | 'merged' | 'discarded';
+  created_at: string;
+  resolved_at?: string;
+
+  by_type: {
+    characters: EntityTypePatch<CharacterDelta>;
+    plot_events: EntityTypePatch<PlotEventDelta>;
+    plotlines?: EntityTypePatch<PlotlineDelta>;        // 通常为空
+    foreshadowings: EntityTypePatch<ForeshadowingDelta>;
+    conflicts: EntityTypePatch<ConflictDelta>;
+    factions: EntityTypePatch<FactionDelta>;
+    locations: EntityTypePatch<LocationDelta>;
+    items: EntityTypePatch<ItemDelta>;
+    world_rules?: EntityTypePatch<WorldRuleDelta>;     // 通常为空
+    power_systems?: EntityTypePatch<PowerSystemDelta>; // 通常为空
+  };
+
+  relationships: RelationshipDelta[];
+
+  metadata: {
+    extraction_model: string;       // 抽取使用的 LLM 模型 ID
+    extraction_event_id: string;    // EventStore 中对应的 graph_patch_created 事件 ID
+    requires_review_count: number;  // requires_review=true 的条目总数（供 Reviewer 优先排序）
+    partial_segments?: string[];    // 输出 schema 不齐的段（如 ['plot_events']）
+    alignment_warning?: boolean;    // 对齐冲突过多时设 true
+    dropped_relationships?: number; // 解析失败被丢弃的关系条目数
+  };
+}
+
+interface EntityTypePatch<TDelta> {
+  creates: TDelta[];      // alignment_status = new
+  updates: TDelta[];      // alignment_status = exact_match
+  candidates: TDelta[];   // alignment_status = candidate_match | ambiguous
+}
+```
+
+### 7.2 EntityDelta（节点抽取条目）
+
+每条节点抽取条目都遵循统一头部 + 类型特定 payload 结构：
+
+```typescript
+interface EntityDeltaBase {
+  local_id: string;                    // patch 内临时 ID，merge 时映射为正式 ID
+  alignment_status: 'exact_match' | 'candidate_match' | 'ambiguous' | 'new';
+  target_entity_id?: string;           // exact_match / candidate_match 时的目标实体 ID
+  candidate_entity_ids?: string[];     // ambiguous 时的多候选 ID 列表
+  
+  provenance: 'direct_text' | 'inferred_from_context';
+  evidence_refs: EvidenceRef[];        // 至少 1 条原文段落指针
+  requires_review: boolean;            // 由规则决定（如跨卷出场人物一定 true）
+  
+  payload: unknown;                    // 类型特定字段
+}
+```
+
+PlotEventDelta 示例（含主归属候选字段）：
+
+```typescript
+interface PlotEventDelta extends EntityDeltaBase {
+  payload: {
+    summary: string;
+    primary_plotline_id?: string;
+    primary_plotline_provenance?: 'direct_text' | 'inferred_from_context';
+    primary_plotline_alignment_status?: 'exact_match' | 'candidate_match' | 'ambiguous' | 'new';
+    primary_plotline_evidence_ref?: EvidenceRef;
+    flags?: { is_climax?: boolean; is_highlight?: boolean; is_reward?: boolean; is_twist?: boolean };
+  };
+}
+```
+
+### 7.3 RelationshipDelta（关系抽取条目）
+
+```typescript
+interface RelationshipDelta {
+  local_id: string;
+  rel_type:
+    | 'character_in_event' | 'event_advances_plotline' | 'event_triggers_conflict'
+    | 'foreshadowing_setup' | 'foreshadowing_payoff' | 'character_belongs_to_faction'
+    | 'event_in_location' | 'event_uses_item' | 'event_violates_rule'
+    | string;
+
+  source_local_id?: string;     // 引用 patch 内 local_id（节点段抽取）
+  target_local_id?: string;
+  source_entity_id?: string;    // 或直接引用已有实体 ID
+  target_entity_id?: string;
+  
+  alignment_status: 'exact_match' | 'candidate_match' | 'ambiguous' | 'new';
+  provenance: 'direct_text' | 'inferred_from_context';
+  evidence_refs: EvidenceRef[];
+  requires_review: boolean;
+  payload?: Record<string, unknown>;     // 关系特定属性
+}
+```
+
+### 7.4 patch 生命周期
+
+`pending` → `merged` 或 `discarded`，状态变更全部走 EventStore 事件：
+
+| 状态变更 | 触发 | EventStore 事件 |
+|---|---|---|
+| 创建（pending） | GraphBuilder 完成抽取 | `graph_patch_created` |
+| pending → merged | 用户 APPROVED 章节后 Director 触发 | `graph_patch_merged`（带 `cause_event_id` 指向 `chapter_approved`） |
+| pending → discarded | 章节进入 REVISING / BLOCKED | `graph_patch_discarded` |
+
+merge 是原子操作（PG 事务 + AGE 图写入），由 Knowledge Graph Service 承担：
+
+- `creates` 段直接 `INSERT`
+- `updates` 段对目标实体做合并 update
+- `candidates` 段需要用户在前端图谱页或 Reviewer 报告交互中**显式确认对齐目标**后才能合并；用户未确认的条目**不合并**，留在 EventStore 作为待解决候选
+
+---
+
+## 8. 证据链约定
+
+GraphBuilder 的输出严格遵循 `../../architecture.md §7.0 证据链驱动的审核转译`原则：
+
+- 每条 `EntityDelta` 必须有至少 1 条 `evidence_refs`（原文段落指针）
+- 每条 `RelationshipDelta` 必须有至少 1 条 `evidence_refs`
+- 主归属推断必须有 `primary_plotline_evidence_ref`
+- 缺少证据指针的抽取条目**不得写入 patch**——LLM 输出阶段就拒绝
+
+证据指针类型主要是 `chapter_paragraph`（章节段落范围），因为 GraphBuilder 的判断依据来自章节正文。
+
+---
+
+## 9. 导入路径中的 GraphBuilder 职责
+
+### 9.1 导入触发
+
+导入路径下，GraphBuilder 在 Director 完成 `IMPORT_ANALYSIS` 阶段（详见 `../../architecture.md §9.3`）后被触发，对**全部已识别的素材文档**做语义抽取——可能涉及多章节、多设定文档、多人物档案。
+
+### 9.2 导入抽取的特殊性
+
+与章节抽取不同：
+
+- 输入不是单章 DRAFT，而是导入素材集（多份 markdown、docx、自有设定文档等）
+- 不依赖 Writer 产出（导入阶段没有 Writer 介入）
+- 同一批可能产生多个 pending patch（按文档来源、章节切分）
+- 抽取规模大——单次抽取可能产生数百个新实体
+
+### 9.3 导入 patch 的合并策略
+
+导入 patch 的 `source` 字段为 `'import_analysis'`。Phase 1 的合并策略：
+
+- 用户在 IMPORT_ANALYSIS 阶段确认导入结果后，Director 一次性触发所有导入 patch 合并
+- 合并失败的 patch（如对齐冲突、跨 patch 引用断裂）保留为 `pending`，提示用户分批处理
+- 导入 patch 的 EventStore 事件 `kind = 'graph_patch_merged'`，`cause_event_id` 指向 `import_analysis_confirmed`
+
+Phase 2 的 NARM-6 会做"导入语义重建的文件级子 agent 并发"——每个文件交给一个子抽取器并行处理，最后合并 patch。Phase 1 的导入 patch schema 已经为此预留（每个 patch 自带 `source` 与文档来源标识）。
+
+---
+
+## 10. 异常路径与失败处置
+
+### 10.1 LLM 抽取失败
+
+LLM 调用失败（超时、网络中断、内容拦截）时：
+
+- 走 Context Orchestrator 的熔断器（`../services/context-orchestrator-spec.md §5.2.3`）：连续 3 次失败 → `CircuitBreakerTripped`
+- 已部分产出的 LLM 结果**不写入 patch**（避免半截抽取污染）
+- Director 收到失败后向用户提示"自动抽取失败，请稍后重试、切换模型或跳过本章抽取"
+- 写入 EventStore 的 `graph_extract_failed` 事件，记录失败原因
+
+### 10.2 输出 schema 不齐 / 段落丢失
+
+某段（如 `plot_events`）输出 schema 不齐时：
+
+- 该段标记 `extraction_status: 'partial'`
+- 其他段正常写入 patch
+- 在 `metadata.partial_segments` 列出未完成的段
+- Reviewer 收到带 `partial` 标签的 patch 后，在审核报告中标注"图谱抽取不完整"，让用户决策是否重抽
+
+### 10.3 对齐冲突过多
+
+如果一个 patch 中 `requires_review: true` 的条目超过阈值（默认 30%），说明本次抽取与现有图谱差异过大——可能是某条人物 / plotline 名字变更导致大量误判：
+
+- 标记 `metadata.alignment_warning: true`
+- Director 在用户侧弹出提示"本次抽取与现有图谱差异较大，建议人工审视"
+- 不自动 merge，等待用户决策
+
+### 10.4 跨实体关系无法解析
+
+关系层引用的 `local_id` 在节点段中未出现 / 未对齐：
+
+- 该关系条目丢弃
+- `metadata.dropped_relationships` 计数 +1
+- Reviewer 审核时可参考此信息判断是否需要重抽
+
+---
+
+## 11. Phase 1 边界与约束
+
+- 仅两路触发入口：章节路径 + 导入路径；不开放手动全量重建
+- 不出 LLM 自评置信度数值；改用规则化结构化标签（`provenance` / `alignment_status` / `requires_review`）
+- 不做实体自动合并的最终判定——`candidate_match` / `ambiguous` 一律 `requires_review: true`
+- 单次抽取覆盖 10 类实体 + 关系层（单 LLM 调用，prompt 内部分段）
+- 单一项目同一时刻最多一个抽取任务
+- 主归属判定走规则化候选 + 用户最终确认（不靠 LLM 自评置信度）
+- `world_rules` / `power_systems` / `plotlines` 三类一般不主动新增；新增必须 `requires_review: true`
+- GraphBuilder 走 Context Orchestrator 三层治理的 Layer A（装配）+ Layer C（任务边界）；Layer B 运行齿轮在 Phase 1 通常不触发
+
+---
+
+## 12. Phase 2 演进路径
+
+| Phase 2 工作 | 落地点 | Phase 1 预留 |
+|---|---|---|
+| **NARM-5 按实体类型子抽取器并行化** | 把单 LLM 调用拆成 10 个节点子抽取器并发 + 1 个关系子抽取器汇总 | Phase 1 的 prompt 已按实体类型分段；patch schema 已按 `by_type` 分段；接口不变 |
+| **NARM-6 导入语义重建的文件级子 agent 并发** | 导入路径下每个文件分配一个子抽取器并行 | Phase 1 已有 `source: 'import_analysis'` 标识与多 patch 支持 |
+
+整体演进只是把"串行 LLM 调用"换为"并行 LLM 调用"，schema、对齐算法、生命周期、EventStore 事件契约**全部不变**。
+
+---
+
+## 13. 与其他设计文档的关系
+
+- `../../architecture.md §6.5 / §6.5.1 / §6.6`：知识图谱模型、主归属判定流程、pending 增量机制——本文档展开 GraphBuilder 在这些机制中的具体行为
+- `../../architecture.md §4.1.1`：协作矩阵的 GraphBuilder 行——本文档不重复
+- `../data/data-model.md`：图谱节点表、`graph_pending_patches` 表 schema——本文档的 EntityDelta / RelationshipDelta 是其抽取期对应物
+- `../../architecture.md §7.0`：证据链原则——本文档 §8 严格遵循
+- `../../architecture.md §8.7 / §5`：上下文治理三层模型——GraphBuilder 走 Layer A + Layer C，单次抽取通常不涉及 Layer B
+- `reviewer-spec.md §4.2 / §6.3.2`：Reviewer 如何消费 pending 增量——本文档保证 patch schema 与 Reviewer 消费契约一致
+- `director-spec.md`：Director 是触发与 merge 的唯一入口
+- `../services/context-orchestrator-spec.md §3.1 / §4.2`：装配接口 `task: 'graphbuilder_extract'`、Agent 差异化权重表

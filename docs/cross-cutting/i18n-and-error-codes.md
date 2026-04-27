@@ -1,0 +1,161 @@
+# i18n 与错误码契约
+
+> 横切关注点 | 真相源 | 与 `../architecture.md §10.10` 顶层指针 联动
+>
+> Phase 1 仅 zh-CN 上线，但**架构层全栈预埋 i18n 框架**。核心两条路线：前端类型驱动 + 真相源、全栈错误码契约（堵住业务/API 层 + 后端 detail 两个常见架构裂缝）。架构层只保留指针；本文档为单一真相源。
+
+---
+
+## i18n 系统级策略
+
+Phase 1 仅 zh-CN 上线，但**架构层全栈预埋 i18n 框架**。决策动机：纯硬编码中文 → Phase 2 改造工作量爆炸；完整启用 locale 切换 → Phase 1 不需要。折中是**架构预埋 + 单 locale 上线**：Phase 1 多写 `t('...')` 包装的代价，换 Phase 2 加 locale 时增量改动极小。
+
+核心两条路线：**前端类型驱动 + 真相源**、**全栈错误码契约**（堵住业务层与后端 detail 两个常见泄漏点）。
+
+### 1. 前端：类型驱动 + 真相源
+
+- `src/i18n/zh-CN.ts` 是 **Single Source of Truth**，导出嵌套对象 `zhCN`，按 namespace 分层（`errors.*` / `ui.*` / `dialog.*` / `toast.*` / ...）
+- `src/i18n/types.ts` 导出 `type TranslationKey = NestedKeyOf<typeof zhCN>`（点路径式 key，编辑器自动补全）
+- 后续语言文件用 `Record<TranslationKey, string>` 严格匹配——**缺 key 直接 tsc 失败**，杜绝翻译漏项
+- 新增语言：只需 `src/i18n/config.ts::SUPPORTED_LOCALES` 加一行 + 新建 `src/i18n/<locale>.ts`，无其他改动
+
+文件结构（按 Next.js App Router 约定）：
+
+```
+src/i18n/
+├── config.ts             # SUPPORTED_LOCALES + DEFAULT_LOCALE = 'zh-CN'
+├── zh-CN.ts              # Single Source of Truth
+├── types.ts              # TranslationKey 类型推导
+├── provider.tsx          # LanguageProvider（'use client'）
+└── use-translation.ts    # useTranslation() hook
+```
+
+### 2. 前端：运行时
+
+- `LanguageProvider` 包裹 App Router 根布局；`useTranslation()` 返回 `{ t, locale, setLocale }`
+- `t(key, params?)` 支持 `{name}` 占位符
+- **三层 fallback**：当前 locale → zh-CN 默认 → key 字面量（永远不返回 undefined）
+- localStorage `nm:locale` 持久化偏好；切换时通过 `useEffect` 同步 `<html lang>`
+- 时间 / 数字 / 相对时间格式统一封装在 `src/utils/format.ts`，内部走 `Intl.DateTimeFormat / Intl.NumberFormat / Intl.RelativeTimeFormat`——**禁止散用** `Date.prototype.toLocaleString` 系列
+
+### 3. 全栈错误码契约（核心：堵住两个架构裂缝）
+
+⚠️ **关键架构决策**——i18n 在 JSX 层贯彻容易，但**前端业务/API 数据层 + 后端错误响应**是两个常见架构裂缝。这两层不在 React 组件树内，没法用 `useTranslation`；若直接拼中文字符串，就会绕过 i18n 系统、Phase 2 改造时一处一处搜补。**Phase 1 必须从一开始堵住**。
+
+**裂缝 A：前端 API client / 业务 hook 层**
+
+错的做法 ❌：`throw new Error('章节版本冲突')`——直接拼中文绕过 i18n
+
+正确做法 ✅—— 抛结构化 error code，组件层翻译：
+
+```typescript
+// src/api/errors.ts
+export class ApiError extends Error {
+  constructor(
+    public readonly errorCode: TranslationKey,    // 编译期保证是合法 key
+    public readonly params?: Record<string, string | number>,
+    public readonly httpStatus?: number,
+    public readonly logMessage?: string,          // 仅本地日志，不展示给用户
+  ) {
+    super(logMessage ?? errorCode);
+  }
+}
+
+// API client / 业务 hook 抛错
+throw new ApiError(
+  'errors.chapter.draft_revision_conflict',
+  { current: 12, expected: 10 },
+  409,
+);
+
+// 组件层 catch
+const { t } = useTranslation();
+try { ... } catch (e) {
+  if (e instanceof ApiError) toast.error(t(e.errorCode, e.params));
+}
+```
+
+强制约束：自定义 ESLint 规则 `nm/no-cjk-in-data-layer` 在 `src/api/**` / `src/features/**/use*.ts` / `src/features/**/*Service.ts` 文件里**禁止 CJK 字符串字面量**（CI 阻断 PR）。
+
+**裂缝 B：后端 Hono 错误响应**
+
+错的做法 ❌：`throw new HTTPException(404, { message: '章节不存在' })`——中文 detail 直接进 HTTP body，前端只能透传
+
+正确做法 ✅—— 返回结构化错误响应，logMessage 仅落日志不出墙：
+
+```typescript
+// backend/src/errors/app-error.ts
+export class AppError extends Error {
+  constructor(
+    public readonly code: ErrorCode,              // 'chapter.not_found' 等枚举
+    public readonly params: Record<string, unknown> = {},
+    public readonly httpStatus = 500,
+    public readonly logMessage?: string,          // 仅落服务端日志
+  ) { super(logMessage ?? code); }
+}
+
+// Hono 全局错误处理
+app.onError((err, c) => {
+  if (err instanceof AppError) {
+    logger.warn({ code: err.code, params: err.params, log: err.logMessage });
+    return c.json({
+      error_code: err.code,                       // 与前端 i18n key 路径一致
+      params: err.params,
+      // 注意：不返回 logMessage，避免中文从后端泄漏到客户端
+    }, err.httpStatus);
+  }
+  logger.error(err);
+  return c.json({ error_code: 'errors.system.unknown', params: {} }, 500);
+});
+
+// 业务代码
+throw new AppError('chapter.not_found', { chapter_id: id }, 404);
+```
+
+- 错误码命名规范：`{namespace}.{snake_case}`（与 EventStore 命名规范同形）
+- 错误码清单集中在 `backend/src/errors/codes.ts`（一份 `as const` 枚举），与 `src/i18n/zh-CN.ts::errors.*` 双向对齐
+- **CI 校验脚本**：扫两端 key 集合，缺一报错（防漏改）
+
+### 4. 错误码样例（本项目实际场景）
+
+仅示例，完整清单在 `backend/src/errors/codes.ts` 维护：
+
+| 错误码 | HTTP | 触发场景 |
+|---|---|---|
+| `chapter.not_found` | 404 | 访问不存在的章节 |
+| `chapter.draft_revision_conflict` | 409 | 多 tab 编辑 draft_revision 不一致（W+ §8.8） |
+| `chapter.streaming_locked` | 423 | DRAFTING.streaming Valkey 短租约被另一端持有 |
+| `quota.daily_token_limit_reached` | 429 | 用户日 token 软上限 100% 阻塞（quota-billing.md §3） |
+| `quota.project_monthly_cost_limit_reached` | 429 | 项目月成本 100% 阻塞 |
+| `llm.gateway_circuit_tripped` | 503 | LLM Gateway 五层兜底耗尽（`llm-gateway-spec §5`） |
+| `extension.disabled_by_circuit_breaker` | 423 | 扩展熔断（`stylist-spec §2.7.4`） |
+| `content_safety.blocked` | 422 | ContentSafetyService L1 / L3 拦截（§8.9） |
+| `auth.session_expired` | 401 | session 过期 |
+| `system.unknown` | 500 | 兜底（未识别异常） |
+
+### 5. Phase 1 范围划线
+
+| 项 | Phase 1 | Phase 2 |
+|---|---|---|
+| zh-CN 真相源 + `TranslationKey` 类型驱动 | ✅ | — |
+| 全栈错误码契约（前端 ApiError + 后端 AppError） | ✅ | — |
+| `nm/no-cjk-in-data-layer` ESLint 规则 + CI 前后端 key 对齐校验 | ✅ | — |
+| `Intl.*` 格式化统一封装在 `utils/format.ts` | ✅ | — |
+| `LanguageProvider` + `useTranslation` 运行时 | ✅ 上线但仅 zh-CN | — |
+| Locale 切换 UI（用户可选语言） | ❌ 不暴露 | ✅ 启用 |
+| 第二语言（en / zh-TW / 其他） | ❌ | ✅ 加文件即可 |
+| 邮件 / 推送通知模板多 locale | ❌（中文硬编码） | ✅ 拆模板 |
+| RTL 语言（阿拉伯语 / 希伯来语） | ❌ | ✅ 评估 |
+| 农历日期 / 货币符号 / 数字千分位本地化 | ❌（zh-CN 默认） | ✅ |
+
+**Phase 1 强约束**：所有用户面向文案必须走 `t()`——`<button>保存</button>` ❌，`<button>{t('ui.button.save')}</button>` ✅。是预埋成本，但 Phase 2 加 locale 时收益极大。
+
+---
+
+
+
+## 关联文档
+
+- `../architecture.md §10.10` — 架构级摘要指针
+- `../phase1-scope.md §5.19` — i18n 在 Phase 1 范围内的具体落地清单
+- `../archive/progress.md` — 2026-04-27 P2-3 i18n 决议
