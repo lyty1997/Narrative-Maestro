@@ -1,6 +1,6 @@
 # Writer Agent — 行为规范文档
 
-> 版本：v0.1-draft | 日期：2026-03-31 | 状态：讨论中
+> 版本：v1.0 | 日期：2026-05-08 | 状态：已确认（用户决议落地）
 >
 > 依赖文档：`docs/architecture.md`、`docs/backend/agents/director-spec.md`、`docs/backend/agents/reviewer-spec.md`
 

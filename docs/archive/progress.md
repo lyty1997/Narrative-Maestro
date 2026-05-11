@@ -1,8 +1,287 @@
-# Narrative Maestro — 项目进度
+﻿# Narrative Maestro — 项目进度
 
 ## 任务记录
 
-### 2026-04-27 | LLM 决议大调整：放弃 Claude，Phase 1 转向 DeepSeek + Kimi + GLM + LiteLLM
+### 2026-05-11 07:07:10 -04:00 | 编码前一致性核对
+
+**主题**：对已确认的 Phase 1 设计真相源做编码前一致性扫尾。
+
+**完成内容**：
+
+1. 统一 EventStore 事件命名残留：将 GraphBuilder / Reviewer / Stylist spec 中的旧 snake_case 事件名改为 `domain.event` 命名空间形式。
+2. 移除 `phase1-scope.md` 中“编码期再迁移旧事件名”的过时说明，避免把已完成的文档清理误当作后续代码任务。
+3. 将 `eventstore-spec.md` 的“历史命名迁移”改为“命名真相源”，明确 §4 表是 EventStore `kind` 的唯一真相源。
+4. 反向搜索确认当前真相源文档中已无 `cost_estimate`、`monthly_cost_limit_usd`、`last-write-wins`、旧事件名、Drizzle/Kysely 待决策、vis.js/sigma.js 待决策、idb/Dexie 待决策等残留。
+5. 尝试对修改过的 GraphBuilder PlantUML 图运行编译验证；脚本成功提取图块，但本机 PATH 未找到 `java`，因此未能完成 PlantUML 编译。
+
+**遗留问题**：
+
+- PlantUML 真编译仍需安装 Java 并配置 PlantUML jar；本次只完成提取验证。
+- `docs/market-research/` 中仍保留少量早期 draft 版本引用，但该目录是市场调研材料，不作为编码真相源。
+
+### 2026-05-11 | RLS policy 应用清单决议
+
+**主题**：确认 M1 采用 tenant-level RLS，预留 Phase 2 user / project-level 权限扩展。
+
+**完成内容**：
+
+1. 在 `backend/data/data-model.md` 新增 M1 RLS policy 应用清单，明确 RLS 是数据库层兜底权限检查。
+2. 明确普通 API request 必须在 Repository 事务边界使用 `SET LOCAL app.tenant_id` / `SET LOCAL app.user_id`，禁止业务 handler、Agent、普通 service 直接设置 session 变量。
+3. 明确默认 policy 模板包含 `SELECT / INSERT / UPDATE / DELETE`，并同时使用 `USING` 和 `WITH CHECK`。
+4. 明确 M1 各表 RLS 策略：`users` 不走 tenant RLS；`tenants` 用 `id = app.tenant_id`；其余带 `tenant_id` 的业务表默认启用 tenant policy。
+5. 明确 `app_user` / `app_worker` / `app_migrator` / `app_maintenance` 四类 DB role 边界，禁止业务代码使用 `BYPASSRLS`。
+6. 同步更新 `backend/data/eventstore-spec.md` 中 EventStore RLS 注释。
+
+**遗留问题**：无。后续进入编码前收尾一致性核对。
+
+### 2026-05-11 | PlantUML 验证脚本迁移
+
+**主题**：补齐 Codex 可执行的 Markdown PlantUML 提取与编译验证脚本。
+
+**完成内容**：
+
+1. 新增全局 skill 源 `codex-rules/skills/markdown-plantuml/`，其中 `scripts/compile-plantuml.ps1` 支持从 Markdown 提取 `plantuml` 围栏代码块，生成独立 `.puml` 文件，并调用 PlantUML jar 编译 PNG / SVG。
+2. 脚本支持 `-ExtractOnly`、`-JarPath`、`-Format png|svg`，并按 `-JarPath`、`PUML_JAR`、`PLANTUML_JAR`、仓库 `tools/plantuml.jar` 等顺序查找 jar。
+3. 更新 `codex-rules/rules/markdown-diagrams.md`，将项目 PlantUML 验证命令写入规范。
+4. 更新 `.gitignore`，忽略脚本生成的 `.plantuml/` 临时目录。
+5. 记录 PowerShell 三反引号解析坑点到 `codex-rules/known-issues.md`。
+6. 后续用户确认 Markdown 视觉预览改由思源笔记承担，已删除 Markdown HTML 预览脚本，只保留 PlantUML 编译验证脚本。
+7. 移除项目根目录 `scripts/` 下的临时版本，避免 Markdown / PlantUML 能力被误认为只属于本项目。
+8. 尝试将 `markdown-plantuml` 复制到 `C:\Users\Administrator\.codex\skills`，但写入全局目录的审批连续超时；当前已完成全局 skill 源文件，实际安装仍需用户手动执行或稍后重新授权。
+
+**遗留问题**：当前环境未找到 `java`，因此只能验证 PlantUML 提取流程；PlantUML 实际编译需安装 Java 并提供 PlantUML jar。`markdown-plantuml` skill 需复制到 Codex 全局 skills 目录后才能被所有项目自动发现。
+
+### 2026-05-11 | Markdown 预览脚本撤回
+
+**主题**：用户确认 Codex 内本地 Markdown live preview 不是期望效果，改为使用思源笔记查看 Markdown 渲染。
+
+**完成内容**：
+
+1. 删除 `markdown-plantuml` skill 中的 `render-markdown-preview.mjs` 和 `serve-markdown-preview.mjs`。
+2. 收窄 `markdown-plantuml` skill 职责：只负责 Markdown 内 PlantUML 图的提取、编译验证和错误修复。
+3. 更新 `markdown-diagrams.md`，明确 Markdown 视觉预览由思源笔记等外部工具承担，Codex 不维护 HTML 预览脚本。
+4. 保留 `.preview/` 忽略项，避免此前实验生成物在清理审批超时时污染 git status。
+
+**遗留问题**：`docs/backend/data/.preview/` 是此前测试生成物，删除时触发审批超时，暂未清理；它不是源码真相源。
+
+### 2026-05-11 | 外键删除语义与索引唯一约束决议
+
+**主题**：确认 soft delete 下外键不产生野指针，并补齐 M1 索引 / 唯一约束策略。
+
+**完成内容**：
+
+1. 明确 soft delete 只是把行标记为不可见，主键与外键关系仍然存在，不会像释放内存一样被其它数据覆盖。
+2. 明确核心业务外键默认 `ON DELETE RESTRICT` / `NO ACTION`，禁止用户请求直接触发 `ON DELETE CASCADE`。
+3. 明确未来 hard purge 必须由独立后台任务执行，且需先确认无运行中任务、无恢复窗口、无审计 / 计费 / 法务保留要求。
+4. 确认 M1 索引以 B-tree 为主，围绕列表、详情、冲突检测、事件回放和后台任务扫描建立；JSONB GIN / 全文索引暂缓。
+5. 确认同一租户下未删除项目标题不允许重复，使用 `unique(tenant_id, title) where deleted_at is null`。
+6. 补充 `event_store.stream_id` / `stream_revision`，并用 `unique(tenant_id, project_id, stream_id, stream_revision)` 保护同一事件流版本不重复。
+7. 更新 `backend/data/data-model.md` 和 `backend/data/eventstore-spec.md`。
+
+**遗留问题**：无。下一项待讨论：RLS policy 应用清单。
+
+### 2026-05-11 | 外键与删除策略 soft delete 决议
+
+**主题**：确认删除策略与 Git 版本回撤、EventStore 审计链不冲突。
+
+**完成内容**：
+
+1. 决议 Phase 1 核心业务数据默认 soft delete，不对项目、章节、结构化实体、审核报告、图谱事实、pending patch、扩展配置做 cascade 物理删除。
+2. 明确 EventStore 永不删除，Gitea repo Phase 1 不删除，避免 Git 正文版本与 PostgreSQL 结构化数据失配。
+3. 明确删除、恢复、章节正文回撤必须事件化：`project.deleted` / `project.restored` / `chapter.reverted`。
+4. 明确恢复项目或回撤章节时，需要更新 `deleted_at` 或 `chapters.git_ref`，并写入 EventStore 留痕。
+5. 更新 `backend/data/data-model.md` 和 `backend/data/eventstore-spec.md`。
+
+**遗留问题**：无。下一项待讨论：索引与唯一约束。
+
+### 2026-05-11 | 数据模型字段类型规范决议
+
+**主题**：确认字段类型规范，尤其是服务端权威时间、客户端时间弱信号、金额整数化。
+
+**完成内容**：
+
+1. 决议服务端权威时间统一 `timestamptz` 且由服务端生成；客户端不得覆盖 `created_at` / `updated_at` / `event_store.created_at` / quota reset 等权威时间。
+2. 决议客户端时间字段必须带 `client_` 前缀，只能作为同设备排序、UI 提示和排障弱信号，不参与安全、审计、计费、quota reset、EventStore 顺序或跨设备强判定。
+3. 决议金额 / 成本禁止 float，统一用 `*_microunits bigint` + `currency_code` enum；Phase 1 默认 `CNY`，`¥1 = 1_000_000 microunits`。
+4. 决议 token / bytes / count 用 `bigint`，revision 用 `integer not null default 1`，配置类 JSONB 默认 `{}`，列表类 JSONB 默认 `[]`，创作文本默认 `text`。
+5. 更新 `backend/data/data-model.md`、`cross-cutting/quota-billing.md`、`frontend/pwa-offline.md`、`phase1-scope.md` 和 `architecture.md`，修正 `cost_consumed_usd` / `monthly_cost_limit_usd` 及 `client_updated_at` last-write-wins 旧表述。
+
+**遗留问题**：无。下一项待讨论：外键与删除策略。
+
+### 2026-05-10 | 数据模型 PostgreSQL enum 策略决议
+
+**主题**：确认有限集合字段使用 PostgreSQL enum，而不是 `text + CHECK`。
+
+**完成内容**：
+
+1. 决议状态、角色、阶段、任务类型等有限集合字段统一使用 PostgreSQL enum，加强数据库持久化层约束。
+2. 明确 TypeScript / zod enum 与 PostgreSQL enum 必须双向对齐。
+3. 明确 enum migration 规则：新增值用 `ALTER TYPE ... ADD VALUE`；不得直接改旧值或删除旧值，避免破坏历史数据和回滚路径。
+4. 明确 enum 只保证“值合法”，不保证“状态迁移合法”；章节 / 项目等状态流转仍必须在 service 层用显式 transition function 校验。
+5. 更新 `backend/data/data-model.md` 建模原则。
+
+**遗留问题**：无。下一项待讨论：字段类型规范（金额/成本、时间戳、JSONB、revision 默认值等）。
+
+### 2026-05-10 | 数据模型 UUIDv7 生成策略决议
+
+**主题**：确认 PostgreSQL 主键和跨端幂等 ID 的 UUIDv7 生成策略。
+
+**完成内容**：
+
+1. 决议所有主键默认使用 UUIDv7，但 PostgreSQL 字段类型统一为标准 `uuid`，不依赖数据库 UUIDv7 扩展。
+2. 后端通过统一 `createUuidV7()` 生成服务端 ID。
+3. 前端仅在离线 / 幂等场景生成 UUIDv7，例如 `inspirations.id`、`draft_session_id`、`Idempotency-Key`。
+4. TypeScript 中所有业务 ID 使用 branded type，避免 `project_id` / `chapter_id` / `tenant_id` 等跨域混用。
+5. 更新 `backend/data/data-model.md` 建模原则。
+
+**遗留问题**：无。下一项待讨论：enum / 状态字段策略。
+
+### 2026-05-09 | M1 API / DTO / 日志契约落地
+
+**主题**：用户确认新增 M1 API / DTO contract，并要求前后端日志补全，错误能快速准确定位。
+
+**完成内容**：
+
+1. 新增 `docs/backend/api/m1-api-contract.md` 作为 M1 API / DTO / SSE / 日志契约真相源。
+2. 契约覆盖通用 HTTP 约定、认证 header、成功响应、分页、普通错误、409 冲突、SSE chunk、共享 DTO 代码落点和 M1 API 清单。
+3. 增加前后端日志定位规范：`trace_id` 串联一次用户操作，`request_id` 定位单次 HTTP 请求，并规定 `task_id` / `agent_run_id` / `llm_call_id` / `event_id` / `git_commit_sha` 的关联方式。
+4. 明确后端结构化 JSON 日志、前端 API / SSE / draft 日志、必须记录的事件、敏感信息红线。
+5. 更新 `docs/README.md`、`implementation-plan.md` 和 `cross-cutting/i18n-and-error-codes.md`，让 M1.A.02 / M1.C.03 实现时强制对齐该契约。
+
+**遗留问题**：具体每个 endpoint 的 zod schema 和字段枚举将在 M1.A.01 / M1.A.02 代码阶段落到 `packages/shared/src/api/`。
+
+### 2026-05-08 | 网络通信解释偏好补充
+
+**主题**：用户补充自己对网络通信也不熟悉，后续讨论 API / DTO / SSE / HTTP 等问题时需要通俗解释。
+
+**完成内容**：
+
+1. 更新 `AGENTS.md` 的用户协作与解释规范，加入网络通信说明。
+2. 更新 `codex-rules/rules/language.md`，要求首次提到 HTTP、cookie、CSRF、SSE 等网络相关术语时解释其在项目中的角色。
+3. 更新 `codex-rules/rules/codex-workflow.md`，将网络通信纳入需要贴近用户背景解释的领域。
+
+**遗留问题**：无。
+
+### 2026-05-08 | LLM Gateway ProviderAdapter 实现层决议
+
+**主题**：确认 LLM Gateway Phase 1 调用 provider 的实现方式。
+
+**完成内容**：
+
+1. 决议不使用 LiteLLM TS SDK；LiteLLM 官方主线以 Proxy Server / Python SDK 为主，npm `litellm` JS 包完整度与维护活跃度不足以作为 M1 依赖。
+2. 决议 Phase 1 用 TypeScript 原生 `OpenAICompatibleProviderAdapter` + Node.js 原生 `fetch` 调用 DeepSeek / Kimi / GLM 官方 OpenAI-compatible API 及中转站。
+3. Adapter 统一封装 URL、鉴权、SSE 解析、usage 提取、错误映射、timeout 与 abort；Gateway 自行实现路由表、重试、降级、计量和 EventStore 记录。
+4. LiteLLM Proxy Server 与 New API 类中转站仅作为后续可选外部 provider adapter 预留，不进入 M1 默认部署；若自托管 New API，需单独评估 AGPL-3.0 许可风险。
+5. 更新 `AGENTS.md`、`CLAUDE.md`、`architecture.md`、`phase1-scope.md`、`implementation-plan.md` 与 `backend/services/llm-gateway-spec.md`，移除“内部用 LiteLLM TS SDK/适配层”的实现表述。
+
+**遗留问题**：DeepSeek 官方模型名在 2026-07-24 后存在废弃提示，M1 实现前需按官方最新模型路由表再核一次。
+
+### 2026-05-08 | PWA IndexedDB 封装选型决议
+
+**主题**：确认 Phase 1 PWA 离线数据层封装。
+
+**完成内容**：
+
+1. 决议选用 `Dexie.js` 封装 IndexedDB，用于本地 schema、版本升级、索引查询、批量读写和 `pending_sync` 队列存取。
+2. 明确 Phase 1 不启用 Dexie Cloud，不引入第三方同步服务；同步协议仍由本项目后端 API + Background Sync 控制。
+3. 更新 `phase1-scope.md`、`frontend/pwa-offline.md` 与 `architecture.md`，移除 `idb / Dexie.js` 二选一表述。
+
+**遗留问题**：无。下一项待讨论：M1 API / DTO contract。
+
+### 2026-05-08 | 图谱可视化库选型决议
+
+**主题**：确认 Phase 1 / M2 图谱可视化底座。
+
+**完成内容**：
+
+1. 决议选用 `sigma.js + graphology`，由 `graphology` 承担前端图数据结构、布局和邻居查询，`sigma.js` 承担 WebGL 渲染与交互。
+2. 明确 M2 图谱页先实现静态力导向图、节点点击、邻居高亮、搜索定位、回跳大纲/章节；不做用户手动画图编辑。
+3. 更新 `phase1-scope.md` 与 `implementation-plan.md`，移除 `vis.js / sigma.js` 二选一表述。
+
+**遗留问题**：无。下一项待讨论：IndexedDB 封装 `idb` vs `Dexie.js`。
+
+### 2026-05-08 | 用户背景与代码注释规范持久化
+
+**主题**：用户要求追加项目代码开发规范：用户不熟悉 TypeScript、数据库、前端，正在学习 Agent 开发；已有 Linux、资源调度、内存管理、C/C++/Python 背景；代码注释必须到位，对话解释要通俗易懂。
+
+**完成内容**：
+
+1. 在 `AGENTS.md` 新增“用户协作与解释规范”，明确后续解释要先讲目的和权衡，再讲实现细节，并优先使用用户熟悉的底层技术 / C/C++ / Python 背景类比。
+2. 在 `codex-rules/rules/language.md` 新增“用户解释偏好”和“代码注释要求”，规定术语解释、中文注释范围、跨层契约、并发资源、数据库隔离和 TypeScript 类型技巧的注释要求。
+3. 在 `codex-rules/rules/codex-workflow.md` 新增工作原则和执行纪律，要求开发过程中的解释和代码注释贴近用户背景。
+
+**遗留问题**：无。
+
+### 2026-05-08 | ORM 与 raw SQL 边界决议
+
+**主题**：确认 M1 数据访问层选型与底层 SQL 例外边界。
+
+**完成内容**：
+
+1. 决议 Phase 1 默认 ORM 选用 Drizzle ORM + drizzle-kit，用于常规关系表 CRUD、schema 定义、migration 与类型派生。
+2. 明确 AGE Cypher、RLS session setup（如 `SET LOCAL app.tenant_id`）和少量 PostgreSQL 特性允许使用受控 raw SQL。
+3. 规定 raw SQL 只能封装在 `infra/db`、Repository 或 `KnowledgeGraphService` 等白名单模块中；业务 handler、Agent 和普通 service 不得直接拼写 raw SQL。
+4. 更新 `backend/data/data-model.md` 与 `implementation-plan.md`，消除 Drizzle vs Kysely 待决策风险。
+
+**遗留问题**：无。下一项待讨论：图谱可视化 `vis.js` vs `sigma.js`。
+
+### 2026-05-08 | Codex 工程规范移出设计文档区
+
+**主题**：用户指出 `docs/` 是项目设计文档区，Codex 工程规范不应放在其中。
+
+**完成内容**：
+
+1. 将 Codex 工程规范从 `docs/engineering/` 迁移到项目根目录 `codex-rules/rules/`。
+2. 将工具链已知问题从 `docs/known-issues.md` 迁移到 `codex-rules/known-issues.md`。
+3. 将全局入口模板迁移到 `codex-rules/global-AGENTS.md`。
+4. 更新 `AGENTS.md`、`CLAUDE.md`、`docs/README.md` 和 `implementation-plan.md` 中的路径引用。
+5. 清理 `docs/` 下工程规范文件，保持 `docs/` 只承载产品、架构、范围、实施计划与历史进度文档。
+
+**遗留问题**：迁移过程中产生的 `codex-rules-local/` 与 `codex-workflow.tmp.md` 因 Windows ACL 限制无法直接删除，已加入 `.gitignore`，不会进入版本控制。
+
+### 2026-05-08 | 设计确认状态同步 + Codex 工程规范落地
+
+**主题**：用户确认现有设计文档均已确认，并要求把 Claude Code 规则改写为 Codex 可执行工作流。
+
+**完成内容**：
+
+1. 将核心设计文档头部状态从 draft / 讨论中同步为“已确认（用户决议落地）”：
+   - `architecture.md`
+   - `backend/agents/director-spec.md`
+   - `backend/agents/writer-spec.md`
+   - `backend/agents/reviewer-spec.md`
+   - `backend/agents/graphbuilder-spec.md`
+   - `backend/agents/stylist-spec.md`
+   - `backend/services/context-orchestrator-spec.md`
+   - `backend/services/llm-gateway-spec.md`
+2. 新增 `codex-rules/rules/` 作为 Codex 工程规范真相源：
+   - `codex-workflow.md`
+   - `typescript-coding-rules.md`
+   - `typescript-testing-rules.md`
+   - `concurrency-resource-safety.md`
+   - `python-coding-rules.md`
+   - `git-workflow.md`
+   - `language.md`
+   - `markdown-diagrams.md`
+   - `tool-failure.md`
+3. 新增 `codex-rules/known-issues.md`，记录 Windows PowerShell UTF-8 读取和 `rg.exe` 拒绝访问两个已知工具链坑点。
+4. 更新 `AGENTS.md`、`CLAUDE.md`、`docs/README.md`、`implementation-plan.md`，移除对 `~/.claude/rules/*` 的依赖，改为引用 `codex-rules/rules/*`。
+
+**遗留问题**：无。下一步可进入 M1.A.01 Monorepo 工程化编码准备。
+
+### 2026-05-08 | Codex 工程规范全局化准备
+
+**主题**：用户要求将当前 Codex 可执行规范提升为全局规范，不只在 Narrative Maestro 项目内生效。
+
+**完成内容**：
+
+1. 新增 `codex-rules/global-AGENTS.md`，作为本机 `~/.codex/AGENTS.md` 的全局入口模板。
+2. 保留 `codex-rules/global-AGENTS.md` 与 `codex-rules/rules/*.md` 作为后续手动同步到用户级 `~/.codex` 的源文件。
+3. 全局化文本已在源文件中表达，不再保留安装脚本。
+
+**遗留问题**：实际写入 `C:\Users\Administrator\.codex` 需要越出当前 workspace。已发起审批请求，但自动审批多次超时；待用户明确允许后运行安装脚本完成全局落地。
+
+### 2026-04-27 | LLM 决议大调整：放弃 Claude，Phase 1 转向 DeepSeek + Kimi + GLM
 
 **背景**：用户指出 Claude API 太贵，开发期需省成本；且产品面向中文创作者，DeepSeek / Kimi / GLM 中文语感更契合且价格远低于 Claude。决议：
 
@@ -10,7 +289,7 @@
    - ❌ 放弃 Anthropic Claude 家族（Opus 4.7 / Sonnet 4.6 / Haiku 4.5）
    - ✅ 接入 DeepSeek（V3 / R1）+ Moonshot Kimi（v1-8k / 32k / 128k）+ 智谱 GLM（4 / 4-flash / 4-plus）三家中文优化模型
    - Anthropic Claude / GPT / Gemini 留 Phase 2 评估
-2. **Gateway 实现层**：内部用 LiteLLM 适配 OpenAI 兼容协议，封装多 provider 差异；不依赖 LiteLLM Router/Proxy 高级能力
+2. **Gateway 实现层**：内部用 TypeScript 原生 OpenAI-compatible ProviderAdapter + fetch 调用 provider；LiteLLM TS SDK 不作为依赖，LiteLLM Proxy 仅作为后续可选外部 adapter 预留
 3. **路由表全替换**（llm-gateway-spec.md §6.2）：
    - 重模型：`writer_chapter_draft` → kimi-v1-128k / `reviewer_structural` → deepseek-reasoner / `director_verify` → deepseek-reasoner / `import_analysis` → kimi-v1-128k
    - 中模型：`reviewer_textual` → deepseek-chat / `graphbuilder_extract` 节点段 → deepseek-chat / `director_translate` → deepseek-chat / 主归属推断 → glm-4
@@ -34,15 +313,15 @@
 - `backend/agents/stylist-spec.md`：§2.1 设计动机 / §3.4 model_override / §3.7 模型选择能力
 - `cross-cutting/quota-billing.md`：§1 token 计费粒度 + 三家定价对照 / §2 降级模型计价 / §5 内测期占位
 - `cross-cutting/content-safety.md`：§1 L2 LLM 调用层（generic content_filter 描述）
-- `implementation-plan.md`：M1.A.12 LLM Gateway 简化版（DeepSeek-V3 起步 + LiteLLM）/ M3.A.05-06 五层兜底 + 路由表 / 外部依赖（DeepSeek M1 + Kimi/GLM M3）/ 风险登记 R1
+- `implementation-plan.md`：M1.A.12 LLM Gateway 简化版（DeepSeek 起步 + OpenAI-compatible ProviderAdapter）/ M3.A.05-06 五层兜底 + 路由表 / 外部依赖（DeepSeek M1 + Kimi/GLM M3）/ 风险登记 R1
 - `CLAUDE.md`：技术栈 LLM 行
 
 **Phase 1 边界保持不变**：
 - 流式 SSE / 五层兜底 / 平台 key 池 / BYOK 内部化 / 4 类配额 / 计量限额 — 接口契约与实现策略不动
-- LiteLLM 仅是适配工具，本系统的 §3 接口契约 / §5 兜底链 / §6 路由表 / §8 监控仍由 Gateway 自行实现
+- ProviderAdapter 仅是适配工具，本系统的 §3 接口契约 / §5 兜底链 / §6 路由表 / §8 监控仍由 Gateway 自行实现
 
 **风险**：
-- LiteLLM TS SDK 若不稳定可降级为直接 fetch OpenAI 兼容协议（M1.A.12 风险预案）
+- 已确认不使用 LiteLLM TS SDK；M1.A.12 直接实现 fetch OpenAI-compatible API 的 ProviderAdapter
 - DeepSeek / Kimi / GLM 内置内容过滤更严，可能触发更多 L2 拦截 → 由 Director 转译用户调整大纲 / 细纲
 
 ### 2026-04-27 | 文档体系按方案 B 重新整理归类（前后端分离 / 层级分离 / 模块分离）
@@ -883,3 +1162,31 @@ UI/交互层（A 系列，章节编辑器）：
 - (2026-04-24｜上下文治理三层模型) Story Arc 驱动滑动窗口升级为 Layer A/B/C 三层治理（装配齿轮 + 运行齿轮 + 任务边界），详见 `architecture.md §8.7`
 - (2026-04-25｜P0-3) Agent 编制从 "5 个固定 Agent" 升级为 "4 核心 Agent + N 可插拔扩展 Agent"——Director / Writer / Reviewer / GraphBuilder 是核心，Stylist 是首个可插拔扩展实例（注册到 `post_draft` 扩展点）
 - 当前真相源：`architecture.md` + `phase1-scope.md` + 各 Agent spec
+
+### 2026-05-11 | 业务优先实施路线落地：schema / tenant / metering 先行
+
+完成内容：
+- 根据用户确认，将 M1 路线从“先搭完整 SaaS 服务框架”调整为“先写不可逆业务地基”。
+- 更新 `phase1-scope.md` / `implementation-plan.md` / `architecture.md` / `data-model.md` / `quota-billing.md` / `llm-gateway-spec.md` / `m1-api-contract.md` / `i18n-and-error-codes.md`：
+  - 认证改为 NextAuth / Auth.js，项目不自研密码、邮箱验证、session 生命周期。
+  - M1 计量改为 `llm_usage_events` 不可变流水 + `quota_monthly_buckets` 月度聚合缓存。
+  - i18n、RBAC、管理后台、完整监控告警、完整自动化测试体系后移。
+- 新增 `packages/core/migrations/0001_business_foundation.sql`：
+  - NextAuth / Auth.js 表、租户表、作品表、章节表、版本表、LLM 用量流水、月度配额桶。
+  - 业务表启用 RLS；`llm_usage_events` 增加禁止 UPDATE / DELETE 的 append-only trigger。
+- 新增 `packages/core/src` 业务内核：
+  - `TenantContext = { tenantId, userId }`。
+  - 作品 / 章节 CRUD 强制 tenant 过滤。
+  - `meteredLlmCall` 作为 LLM 唯一入口；usage ledger 写失败时调用失败。
+  - mock provider 与真实 provider 后续共用同一计量路径。
+- 新增 `tests/core/business-foundation.test.ts`，覆盖跨租户隔离、usage 记录、月度 reset、partial 失败计量、计量写失败阻塞。
+
+验证：
+- `npm.cmd test` 通过（5 tests）。
+- `npm.cmd run typecheck` 通过（当前用 Node 24 TypeScript strip 模式跑核心测试；完整 `tsc` 待安装 TS 工具链后接入）。
+- `npm.cmd run lint` 通过（当前为 Node 语法检查）。
+- 作用域内 `git diff --check` 通过，仅有 Windows CRLF 提示。
+
+遗留：
+- 旧 `implementation-plan.md §4` 仍保留历史 M1 任务清单，但 §0.5 已明确覆盖；后续可整段重排旧任务。
+- 尚未安装 TypeScript / ESLint / Drizzle / NextAuth 依赖，完整 `tsc`、数据库 migration 执行和 NextAuth adapter 接入待下一步。

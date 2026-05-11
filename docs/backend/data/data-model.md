@@ -1,8 +1,8 @@
-# 数据模型
+﻿# 数据模型
 
 > 后端数据层 | 真相源 | 与 `../../architecture.md §12` 顶层指针 + `../../cross-cutting/git-governance.md` Gitea 治理 联动
 >
-> 本文档承载 Phase 1 三类存储的完整 schema：**PostgreSQL**（关系 + JSONB，含 14 张业务表）+ **Apache AGE 图**（节点 + 边定义，与 PG 同实例）+ **Git 仓库布局**（每项目一仓库）。架构层只保留指针；本文档为单一真相源。
+> 本文档承载 Phase 1 三类存储的完整 schema：**PostgreSQL**（关系 + JSONB，含认证表、业务表、计量流水与月度聚合）+ **Apache AGE 图**（节点 + 边定义，与 PG 同实例）+ **Git 仓库布局**（每项目一仓库）。架构层只保留指针；本文档为单一真相源。
 
 ---
 
@@ -21,21 +21,40 @@ tenant_id  UUID NOT NULL REFERENCES tenants(id)
 ```sql
 ALTER TABLE <table_name> ENABLE ROW LEVEL SECURITY;
 CREATE POLICY tenant_isolation ON <table_name>
-  USING (tenant_id = current_setting('app.tenant_id')::uuid);
+  USING (tenant_id = current_setting('app.tenant_id', true)::uuid)
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true)::uuid);
 ```
 
-每个 request 在 Auth Service 鉴权后由 API Gateway 设置 session 变量 `app.tenant_id`，PG 自动给所有查询注入 tenant filter。后续 schema 列举中**省略 `tenant_id` 字段**避免重复，但实际所有表都必须包含。
+每个 request 在 NextAuth / Auth.js 确认登录态后，由业务层解析出 `TenantContext = { tenantId, userId }`，再在 Repository 事务边界设置 `app.tenant_id` / `app.user_id`。PG 自动给所有查询注入 tenant filter。后续 schema 列举中**省略 `tenant_id` 字段**避免重复，但实际所有业务表都必须包含。完整 RLS policy 应用清单见 §7。
 
 ### 1.0. 身份与多租户表
 
 ```text
-users                   # 用户账户
+users                   # NextAuth / Auth.js 用户表（认证真相源由成熟方案维护）
 ├── id (PK)
+├── name
 ├── email               # 唯一索引
-├── username            # 唯一索引（与 email 任一作为登录标识）
-├── password_hash       # bcrypt / argon2
-├── email_verified      # boolean
-├── created_at / last_login_at
+├── email_verified      # timestamptz NULL
+├── image
+├── timezone            # 默认 Asia/Shanghai，配额 period 计算用
+├── created_at / updated_at
+
+accounts                # NextAuth / Auth.js 第三方账号 / credentials 绑定
+├── user_id (FK → users)
+├── type
+├── provider
+├── provider_account_id
+├── refresh_token / access_token / expires_at / token_type / scope / id_token / session_state
+
+sessions                # NextAuth / Auth.js session
+├── session_token       # 唯一
+├── user_id (FK → users)
+├── expires
+
+verification_tokens     # NextAuth / Auth.js 验证 token（如启用 magic link / email provider）
+├── identifier
+├── token
+├── expires
 
 tenants                 # 租户（Phase 1 一用户一租户，Phase 2 可扩展为多人协作）
 ├── id (PK)
@@ -47,25 +66,43 @@ tenants                 # 租户（Phase 1 一用户一租户，Phase 2 可扩�
 tenant_members          # 租户成员（Phase 1 默认仅 owner，Phase 2 协作时扩展）
 ├── tenant_id (FK)
 ├── user_id (FK)
-├── role                # 'owner' | 'collaborator' | 'read_only'
+├── role                # M1 仅 'owner'；完整 RBAC 后移，Phase 2 再扩 collaborator/read_only
 ├── joined_at
 
-quota_records           # 用量限额跟踪（详见 §11.5）
+llm_usage_events        # LLM 用量不可变流水（计量真相源，详见 ../../cross-cutting/quota-billing.md）
 ├── id (PK)
 ├── tenant_id (FK)
 ├── user_id (FK)
-├── period              # 'daily' | 'monthly'
-├── period_start        # 该周期开始时刻（按 user.timezone 对齐到 00:00）
-├── input_tokens_consumed   # 计费维度（与 cache_read/cache_creation 分项统计）
-├── output_tokens_consumed
-├── cache_read_tokens_consumed
-├── cache_creation_tokens_consumed
-├── cost_consumed_usd   # 累计 cost_estimate（按 ../../cross-cutting/quota-billing.md §1 计费系数加总）
-├── projects_count      # 项目数（仅 period='monthly' 维护）
-├── storage_bytes       # 占用存储（仅 period='monthly' 维护）
-├── warn_threshold_reached  # boolean（80% 触发，仅一次 toast）
-├── hard_limit_reached      # boolean（100% 触发，阻塞 LLM 调用 + 弹对话框）
-├── updated_at
+├── project_id (FK → projects, nullable)
+├── chapter_id (FK → chapters, nullable)
+├── task_kind           # writer_draft / director_chat / reviewer_textual / ...
+├── provider            # deepseek / kimi / glm / mock
+├── model_requested
+├── model_used
+├── status              # succeeded | failed | partial_failed
+├── input_tokens / output_tokens / cache_hit_tokens / cache_creation_tokens
+├── cost_microunits     # 单次成本，整数微货币单位（1 CNY = 1_000_000 microunits），不使用 float
+├── currency            # currency_code enum，Phase 1 默认 CNY
+├── trace_id            # 跨 API / LLM / 计量链路定位
+├── error_code          # nullable，失败或 partial 失败时记录稳定错误码
+├── period_month        # date，按 user.timezone 对齐到当月 1 日，方便月度 reset
+├── occurred_at
+
+quota_monthly_buckets   # 月度配额聚合缓存（可由 llm_usage_events 重算，不是真相源）
+├── id (PK)
+├── tenant_id (FK)
+├── user_id (FK)
+├── project_id (FK → projects, nullable)
+├── scope               # user | project
+├── period_month        # date，当月 1 日
+├── input_tokens_consumed / output_tokens_consumed / cache_hit_tokens_consumed / cache_creation_tokens_consumed
+├── cost_consumed_microunits
+├── currency
+├── token_limit_input / token_limit_output
+├── cost_limit_microunits
+├── warn_threshold_reached
+├── hard_limit_reached
+├── recomputed_at / updated_at
 
 extension_agent_configs # 可插拔扩展 Agent 注册（项目级配置）
 ├── id (PK)
@@ -90,7 +127,8 @@ projects
 ├── auto_advance        # boolean                          （流程控制开关, 独立于 guidance_level）
 ├── model_preferences   # jsonb
 ├── style_config        # jsonb
-├── monthly_cost_limit_usd  # 项目月度成本上限（默认 20，用户可自助调整 0-200，>200 联系客服；详见 ../../cross-cutting/quota-billing.md §3）
+├── monthly_cost_limit_microunits  # 项目月度成本上限，默认 30_000_000（¥30）；用户可自助调整 0-300_000_000（¥0-¥300）；详见 ../../cross-cutting/quota-billing.md §3
+├── currency            # currency_code enum，Phase 1 默认 CNY
 ├── git_repo_path       # 章节正文 Gitea 仓库路径（如 'gitea-internal/<tenant_uuid>/<project_uuid>.git'）
 ├── created_at / updated_at
 
@@ -140,7 +178,7 @@ chapters                # 章节元数据（正文走 git，不落这张表）
 ├── draft_content_temp  # text NULL，作者编辑中的未提交草稿（../../frontend/editor-and-author-mode.md L2 层）；为 null 表示无未提交改动
 ├── draft_revision      # int NULL，draft_content_temp 自己的乐观锁版本号（与 chapters.revision 分离，避免高频草稿 PATCH 影响主行）
 ├── draft_session_id    # uuid NULL，最后写入草稿的会话 ID
-├── draft_updated_at    # timestamp NULL，草稿最后更新时间
+├── draft_updated_at    # timestamptz NULL，服务端权威草稿更新时间
 ├── created_at / updated_at
 ```
 
@@ -234,6 +272,8 @@ event_store             # 不可变事件流（版本底座；详见 eventstore-
 ├── event_id (PK)
 ├── tenant_id (FK)              # 多租户行级 RLS 隔离
 ├── project_id (FK)
+├── stream_id           # 事件流 ID，默认由 entity_ref 规范化得到，如 'chapter:<chapter_id>'
+├── stream_revision     # 同一 stream 内单调递增版本，用于 replay 与并发保护
 ├── kind                # 命名空间形式（{namespace}.{verb}_{past_tense}）：
 │                         chapter.published | chapter.metadata_updated | chapter.status_changed |
 │                         outline.node_updated | rules.updated | volume.updated | plotline.updated |
@@ -253,13 +293,14 @@ event_store             # 不可变事件流（版本底座；详见 eventstore-
 ├── trace_id            # 关联同一用户操作的多个事件
 ├── created_at
 -- 按 created_at 月分区（pg_partman）
--- 行级 RLS policy：USING (tenant_id = current_setting('app.tenant_id')::uuid)
+-- 行级 RLS policy：USING / WITH CHECK (tenant_id = current_setting('app.tenant_id', true)::uuid)
 
 snapshots               # EventStore 按需快照（就近快照 + 后续事件重放）
 ├── id (PK)
 ├── tenant_id (FK)              # 多租户行级 RLS 隔离
 ├── project_id (FK)
 ├── entity_ref          # jsonb
+├── entity_ref_hash     # 规范化 entity_ref 后的稳定 hash，用于索引 / 唯一约束
 ├── at_event_id (FK → event_store)  # 快照对应的事件时间点
 ├── state               # jsonb (该时间点的完整状态)
 ├── snapshot_version    # int，快照 schema 版本（独立于事件版本演进）
@@ -283,6 +324,7 @@ conversations           # 对话会话
 ├── project_id (FK)
 ├── messages            # jsonb
 ├── context_snapshot    # jsonb (最近一次装配结果摘要)
+├── created_at / updated_at
 
 inspirations            # 灵感记录（append-only 数据流，详见 ../../frontend/pwa-offline.md §6）
 ├── id (PK)              # UUIDv7（客户端生成，全局唯一）
@@ -290,9 +332,9 @@ inspirations            # 灵感记录（append-only 数据流，详见 ../../fr
 ├── content              # text，自由文本
 ├── tags                 # jsonb
 ├── device_id            # text，设备指纹（用于跨端追溯）
-├── client_updated_at    # timestamp，客户端本地修改时间（last-write-wins 比较基准）
+├── client_updated_at    # timestamptz，客户端本地修改时间，仅作同设备排序 / UI 辅助弱信号，不参与安全、审计、计费或跨设备强判定
 ├── revision             # int，行级乐观锁（W+ 方案，§8.8）
-├── created_at / updated_at  # 服务端时间戳
+├── created_at / updated_at  # timestamptz，服务端权威时间戳
 ```
 
 ## 2. Apache AGE 图 schema
@@ -418,6 +460,8 @@ class graph_pending_patches {
 class event_store {
   event_id PK
   project_id FK
+  stream_id
+  stream_revision
   kind
   entity_ref : jsonb
   cause_event_id FK
@@ -427,6 +471,7 @@ class event_store {
 class snapshots {
   id PK
   entity_ref : jsonb
+  entity_ref_hash
   at_event_id FK
   state : jsonb
 }
@@ -457,11 +502,147 @@ event_store "1" <-- "*" event_store : cause_event_id
 ## 5. 建模原则
 
 - **实体独立可寻址**：一对多关系优先独立表；任何需要被证据指针引用的实体必须有稳定主键
+- **UUIDv7 应用层生成**：所有主键默认使用 UUIDv7，PostgreSQL 字段类型统一为标准 `uuid`，不依赖数据库 UUIDv7 扩展。后端通过统一 `createUuidV7()` 生成服务端 ID；前端仅在离线 / 幂等场景生成 UUIDv7（如 `inspirations.id`、`draft_session_id`、`Idempotency-Key`）。TypeScript 中所有业务 ID 使用 branded type，避免 `project_id` / `chapter_id` / `tenant_id` 等跨域混用。
+- **有限集合字段使用 PostgreSQL enum**：状态、角色、阶段、任务类型等有限集合字段统一使用 PostgreSQL enum，而不是裸 `text`。这让数据库像 C/C++ enum 一样在持久化层直接拒绝非法值。TypeScript / zod enum 与 PostgreSQL enum 必须双向对齐；migration 中新增 enum value 必须显式写 `ALTER TYPE ... ADD VALUE`，不得直接改旧值或删除旧值。注意：enum 只保证“值合法”，不保证“状态迁移合法”；章节 / 项目等状态流转仍必须在 service 层用显式 transition function 校验。
+- **字段类型规范**：服务端权威时间统一 `timestamptz` 且由服务端生成；客户端时间字段必须带 `client_` 前缀，只能作为同设备排序、UI 提示和排障弱信号，不参与安全、审计、计费、quota reset、EventStore 顺序或跨设备强判定。金额 / 成本禁止 float，统一用 `*_microunits bigint` + `currency_code` enum（Phase 1 默认 `CNY`）；token / bytes / count 用 `bigint`；revision 用 `integer not null default 1`；配置类 JSONB 默认 `{}`，列表类 JSONB 默认 `[]`；创作文本默认 `text`，只有 username / email / git_ref 等硬边界字段使用 `varchar(n)`；boolean 必须 `not null` 并给默认值。
+- **删除策略默认 soft delete**：凡与 Gitea 正文版本、项目结构、审核报告、图谱事实、EventStore 因果链有关的数据，Phase 1 一律不 cascade 物理删除；删除只写 `deleted_at timestamptz` 或 status 标记，并追加 EventStore 事件。`projects` / `chapters` / `outlines` / `rules` / `volumes` / 图谱事实表 / `review_reports` / `graph_pending_patches` / `extension_agent_configs` 默认保留。`event_store` 永不删除。Gitea repo Phase 1 不删除。恢复项目 / 回撤章节正文必须事件化：更新 `deleted_at` 或 `chapters.git_ref` 的同时写 `project.restored` / `chapter.reverted` 等事件。
+- **外键删除语义**：soft delete 不会制造野指针，被删除行的主键和外键关系仍然存在，只是普通业务查询默认过滤 `deleted_at is null`。核心业务外键默认 `ON DELETE RESTRICT` / `NO ACTION`，禁止用户请求直接触发 `ON DELETE CASCADE`。未来如需 hard purge，必须先设计独立后台清理任务：确认无运行中任务、无恢复窗口、无审计 / 计费 / 法务保留要求后，按“附属数据 → 主体数据 → Gitea repo / 附件 / 缓存”的顺序物理清理；EventStore 至少保留元数据或脱敏审计记录。
 - **JSONB 承载半结构化**：大纲节点的自由文本、风格配置、置信度/证据指针等用 JSONB 灵活承载；但**强约束字段**（外键、状态枚举、时间戳）仍用原生列以利索引与查询优化
+- **ORM + SQL 边界**：Phase 1 选用 Drizzle ORM + drizzle-kit 作为默认数据访问与 migration 工具；常规关系表 CRUD、schema 定义、migration、类型派生统一走 Drizzle。AGE Cypher、多租户 RLS session setup（如 `SET LOCAL app.tenant_id`）和少量 Drizzle 无法清晰表达的 PostgreSQL 特性，允许使用受控 raw SQL，但只能封装在 `infra/db`、Repository 或 `KnowledgeGraphService` 等白名单模块中；业务 handler、Agent 和普通 service 不得直接拼写 raw SQL。业务层统一调用 typed Repository / Service 方法，不感知底层是 Drizzle 还是 raw SQL。
 - **关系查询走 service 层**：Knowledge Graph Service 内部选 SQL 还是 Cypher 对业务透明；业务代码不直接写 Cypher 或跨表 join
 - **正文走 git，结构化走 EventStore**：两者通过 `git_ref` 对齐，不造第二套版本系统
 - **事件不可变 + 按需快照**：EventStore 是版本的单一真相源；快照只是性能优化层
 - **保留必要文本空间**：长篇结构化不是目的，是为 LLM 决策提供基线；避免过度结构化伤害创作自由
+
+## 6. M1 索引与唯一约束
+
+索引按真实访问路径建立，不因为字段存在就建索引。索引可以理解成数据库维护的“目录项”：读取更快，但写入时也要更新目录，所以 M1 只建列表、详情、冲突检测、事件回放和后台任务扫描明确需要的索引。
+
+### 6.1 全局规则
+
+- 多租户业务表索引默认以 `tenant_id` 开头，配合 RLS 先缩小扫描范围。
+- soft delete 表的唯一约束使用 partial unique index：`unique (...) where deleted_at is null`，只约束未删除数据。
+- cursor pagination 默认使用 `(tenant_id, updated_at desc, id desc)`；append-only 表默认使用 `(tenant_id, created_at desc, id desc)`。
+- `revision` 不单独建索引；乐观锁更新走 `where id = ? and revision = ?`，主键先定位单行，`revision` 只负责单行内版本校验。
+- M1 以 B-tree 索引为主。JSONB GIN / 全文索引暂缓，等搜索、报表或图谱查询有真实压力后按查询计划补充。
+
+### 6.2 约束清单
+
+| 表 | M1 索引 / 唯一约束 | 说明 |
+|---|---|---|
+| `users` | `unique(email)` | 账号生命周期交给 NextAuth / Auth.js；M1 不维护 username / password_hash。 |
+| `accounts` | `unique(provider, provider_account_id)`；`index(user_id)` | NextAuth / Auth.js adapter 通过 provider 身份反查用户。 |
+| `sessions` | `unique(session_token)`；`index(user_id)`；`index(expires)` | NextAuth / Auth.js session 查询与过期清理。 |
+| `verification_tokens` | `unique(token)`；`unique(identifier, token)` | NextAuth / Auth.js 邮件或 magic link provider 需要。 |
+| `tenant_members` | `primary key (tenant_id, user_id)`；`index(user_id, tenant_id)` | 支持查租户成员，也支持反查用户属于哪些租户。 |
+| `llm_usage_events` | `index(tenant_id, user_id, period_month, occurred_at desc, id desc)`；`index(tenant_id, project_id, period_month, occurred_at desc, id desc)`；`index(tenant_id, trace_id, occurred_at desc)` | 用量流水是计量真相源，按用户 / 项目 / trace 排查和重算。 |
+| `quota_monthly_buckets` | `unique index on (tenant_id, user_id, scope, period_month, coalesce(project_id, '00000000-0000-0000-0000-000000000000'))` | 同一用户或项目同一月只有一条聚合缓存；可由 `llm_usage_events` 重算。 |
+| `projects` | `index(tenant_id, updated_at desc, id desc) where deleted_at is null`；`index(tenant_id, status, updated_at desc, id desc) where deleted_at is null`；`unique(tenant_id, title) where deleted_at is null`；未来如加 `slug`，加 `unique(tenant_id, slug) where deleted_at is null` | 同一租户下未删除项目标题不允许重复；标题写入前必须 `trim`，软删除项目不继续占用标题。 |
+| `outlines` | `index(tenant_id, project_id, parent_id, order_index) where deleted_at is null`；`unique(tenant_id, project_id, parent_id, order_index) where deleted_at is null` | 同一父节点下排序不能撞车；同级标题允许重复。 |
+| `volumes` | `unique(tenant_id, project_id, volume_number) where deleted_at is null`；`index(tenant_id, project_id, volume_number) where deleted_at is null` | 同一项目内卷号唯一。 |
+| `rules` | `unique(tenant_id, project_id, chapter_number) where deleted_at is null`；`index(tenant_id, project_id, volume_id, chapter_number) where deleted_at is null` | 一章只有一份当前细纲 / 写作规则。 |
+| `chapters` | `unique(tenant_id, project_id, chapter_number) where deleted_at is null`；`index(tenant_id, project_id, status, chapter_number) where deleted_at is null`；`index(tenant_id, project_id, volume_id, chapter_number) where deleted_at is null`；`index(tenant_id, project_id, draft_updated_at desc, id desc) where draft_content_temp is not null and deleted_at is null` | 支持章节号唯一、按状态筛选、卷内排序、恢复未提交草稿。 |
+| `characters` / `locations` / `items` / `factions` | `unique(tenant_id, project_id, name) where deleted_at is null`；`index(tenant_id, project_id, name) where deleted_at is null` | 强命名实体在同一项目内不允许同名，降低图谱合并歧义。 |
+| `plotlines` | `index(tenant_id, project_id, type) where deleted_at is null` | 叙事线按类型筛选，不按名称唯一。 |
+| `world_rules` / `power_systems` | `index(tenant_id, project_id, name) where deleted_at is null`；是否唯一由具体字段语义决定 | 世界规则和力量体系可能需要人工合并或改名，M1 先不强行统一为唯一。 |
+| `plot_events` | `index(tenant_id, project_id, chapter_id) where deleted_at is null`；`index(tenant_id, project_id, primary_plotline_id) where deleted_at is null` | 支持章节事件列表和按叙事线查事件。 |
+| `foreshadowings` | `index(tenant_id, project_id, status) where deleted_at is null`；`index(tenant_id, setup_event_id) where deleted_at is null`；`index(tenant_id, payoff_event_id) where deleted_at is null` | 伏笔常按状态、埋设事件、兑现事件追踪，不按标题唯一。 |
+| `review_reports` | `index(tenant_id, project_id, chapter_id, created_at desc, id desc)` | 每章可保留多份审核历史；如未来只允许一个“当前报告”，再增加 `is_current` partial unique。 |
+| `graph_pending_patches` | `index(tenant_id, project_id, status, created_at desc, id desc)`；`index(tenant_id, project_id, chapter_id, status)` | 支持后台扫描 pending patch 和章节页展示待处理图谱增量。 |
+| `event_store` | `primary key(event_id)`；`unique(tenant_id, project_id, stream_id, stream_revision)`；`index(tenant_id, project_id, created_at desc, event_id desc)`；`index(tenant_id, project_id, kind, created_at desc, event_id desc)`；`index(tenant_id, cause_event_id)`；`index(tenant_id, trace_id, created_at desc)` | EventStore 是审计和 replay 底座；同一 stream 的 revision 不能重复。 |
+| `snapshots` | `unique(tenant_id, project_id, entity_ref_hash, snapshot_version, at_event_id)`；`index(tenant_id, project_id, entity_ref_hash, created_at desc)` | `entity_ref` 是 JSONB，唯一约束使用规范化 JSON 后的稳定 hash。 |
+| `story_arcs` | `index(tenant_id, project_id)`；如范围查询成为热点，再加 `gist(chapter_range)` 或启用 `btree_gist` 后建组合 GiST | 支持按章节范围查 story arc；M1 先不为低频范围查询引入额外扩展。 |
+| `conversations` | `index(tenant_id, project_id, updated_at desc, id desc)` | 支持项目内会话列表。 |
+| `inspirations` | `index(tenant_id, project_id, updated_at desc, id desc)`；`index(tenant_id, updated_at desc, id desc)`；`index(tenant_id, device_id, updated_at desc, id desc)` | 支持项目内灵感、全部灵感、跨端同步排障。 |
+| `extension_agent_configs` | `unique(tenant_id, project_id, extension_id, extension_point) where deleted_at is null`；`index(tenant_id, project_id, extension_point, priority) where deleted_at is null` | 同一项目同一扩展点同一扩展只配置一次，执行时按 priority 排序。 |
+
+## 7. M1 RLS policy 应用清单
+
+RLS（Row-Level Security）是数据库层的“兜底权限检查”。后端业务代码仍然必须显式校验权限，但即使某条 SQL 忘了带 `tenant_id` 条件，PostgreSQL 也会在执行计划里自动追加租户过滤，避免跨租户读写。
+
+### 7.1 请求内 session 设置
+
+所有普通 API request 必须在 Repository 事务边界设置 RLS session 变量：
+
+```sql
+BEGIN;
+SET LOCAL app.tenant_id = '<tenant_id>';
+SET LOCAL app.user_id = '<user_id>';
+-- 后续 SELECT / INSERT / UPDATE / DELETE
+COMMIT;
+```
+
+`SET LOCAL` 只在当前事务内有效，像函数栈里的临时变量，事务结束后自动清空，不会污染连接池里的下一次请求。禁止在业务 handler、Agent 或普通 service 中直接拼写这些 SQL；它们只能由 `infra/db` 的事务 helper 统一设置。
+
+### 7.2 默认 policy 模板
+
+除特殊表外，所有带 `tenant_id` 的业务表默认使用同一个 tenant-level policy：
+
+```sql
+ALTER TABLE <table_name> ENABLE ROW LEVEL SECURITY;
+ALTER TABLE <table_name> FORCE ROW LEVEL SECURITY;
+
+CREATE POLICY <table_name>_tenant_select ON <table_name>
+  FOR SELECT
+  USING (tenant_id = current_setting('app.tenant_id', true)::uuid);
+
+CREATE POLICY <table_name>_tenant_insert ON <table_name>
+  FOR INSERT
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true)::uuid);
+
+CREATE POLICY <table_name>_tenant_update ON <table_name>
+  FOR UPDATE
+  USING (tenant_id = current_setting('app.tenant_id', true)::uuid)
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true)::uuid);
+
+CREATE POLICY <table_name>_tenant_delete ON <table_name>
+  FOR DELETE
+  USING (tenant_id = current_setting('app.tenant_id', true)::uuid);
+```
+
+`USING` 管“能不能看到 / 修改已有行”，`WITH CHECK` 管“能不能插入或改成这个租户”。`FORCE ROW LEVEL SECURITY` 用来避免表 owner 绕过 policy，migration / maintenance 必须使用单独的受控角色。
+
+### 7.3 表级应用清单
+
+| 表类别 | 表 | M1 RLS 策略 |
+|---|---|---|
+| 顶层身份 | `users` | 不启用 tenant RLS；登录阶段需要按 `email_normalized` / `username_normalized` 查用户。用户资料 API 必须在 service 层校验 `user_id`。 |
+| 租户根表 | `tenants` | Phase 1 一用户一租户，普通 API 只能读取 / 更新当前 `tenant_id`。实现可使用专用 policy：`id = current_setting('app.tenant_id', true)::uuid`。 |
+| 租户成员 | `tenant_members` | 启用 RLS：`tenant_id = app.tenant_id`。Phase 1 只写 owner；Phase 2 协作时在 service 层叠加 role 校验。 |
+| 计费 / 配额 | `llm_usage_events` / `quota_monthly_buckets` | 启用 tenant RLS，并在 service 层校验 `user_id = app.user_id` 或后台计费 role。`llm_usage_events` 只追加不更新，`quota_monthly_buckets` 是可重算缓存。 |
+| 项目主体 | `projects` | 启用默认 tenant policy。Phase 1 不做项目级成员 ACL；Phase 2 增加 project membership policy。 |
+| 结构化写作对象 | `outlines` / `volumes` / `rules` / `chapters` / `story_arcs` / `conversations` | 启用默认 tenant policy。项目归属、章节状态流转、revision 乐观锁仍由 Repository / Service 校验。 |
+| 知识图谱事实表 | `characters` / `plot_events` / `plotlines` / `foreshadowings` / `conflicts` / `factions` / `locations` / `items` / `world_rules` / `power_systems` | 启用默认 tenant policy。AGE 图查询必须通过 Knowledge Graph Service，不能绕过 PG 侧 tenant 过滤。 |
+| 审核与图谱 pending | `review_reports` / `graph_pending_patches` | 启用默认 tenant policy。后台 GraphBuilder / Reviewer 写入时也必须设置 `app.tenant_id`。 |
+| 事件与快照 | `event_store` / `snapshots` | 启用默认 tenant policy。EventStore append / replay / query 都必须在事务中设置 `app.tenant_id`。 |
+| 灵感与离线同步 | `inspirations` | 启用默认 tenant policy。`project_id nullable` 不影响 tenant 隔离；跨端同步冲突处理仍以 `tenant_id + id + revision` 为边界。 |
+| 扩展 Agent 配置 | `extension_agent_configs` | 启用默认 tenant policy。启停扩展、模型覆盖、优先级调整必须同时走 service 层权限校验。 |
+| 系统字典 / migration 元数据 | enum 类型、Drizzle migration 表、内部 schema version 表 | 不启用 tenant RLS。只允许 migration / maintenance role 访问。 |
+
+### 7.4 角色与绕过边界
+
+- `app_user`：普通 API 使用的 DB role，必须受 RLS 约束。
+- `app_worker`：后台 worker 使用的 DB role，默认仍受 RLS 约束；处理某个租户任务前必须设置 `app.tenant_id`。
+- `app_migrator`：migration 专用 role，可拥有 DDL 权限，不参与普通请求。
+- `app_maintenance`：未来 hard purge、归档、修复工具专用 role。所有使用必须有运维任务记录和结构化日志。
+
+禁止业务 handler、Agent、普通 service 使用 `BYPASSRLS` role 或 `ALTER TABLE ... DISABLE ROW LEVEL SECURITY`。需要跨租户统计或维护时，必须走独立 maintenance job，并记录 `trace_id` / 操作人 / 任务原因。
+
+### 7.5 Phase 2 扩展点
+
+M1 只做 tenant-level RLS，先防跨租户泄漏。Phase 2 多人协作时再引入更细粒度的 project-level policy，例如：
+
+```sql
+EXISTS (
+  SELECT 1
+  FROM project_members pm
+  WHERE pm.project_id = <table_name>.project_id
+    AND pm.user_id = current_setting('app.user_id', true)::uuid
+    AND pm.role IN ('owner', 'collaborator', 'read_only')
+)
+```
+
+这条规则先不进入 M1 migration，避免把协作权限提前复杂化。
 
 
 
@@ -470,5 +651,5 @@ event_store "1" <-- "*" event_store : cause_event_id
 - `../../architecture.md §12` — 架构级摘要指针
 - `../../cross-cutting/concurrency-w-plus.md` — 4 张表（chapters/outlines/rules/plotlines）revision 行级乐观锁
 - `../../cross-cutting/git-governance.md` — Gitea 治理（lifecycle / commit / tag / 备份）
-- `../../cross-cutting/quota-billing.md` — `quota_records` / `projects.monthly_cost_limit_usd` 字段语义
+- `../../cross-cutting/quota-billing.md` — `llm_usage_events` / `quota_monthly_buckets` / `projects.monthly_cost_limit_microunits` 字段语义
 - `eventstore-spec.md` — `event_store` / `snapshots` 表 schema 详细规约

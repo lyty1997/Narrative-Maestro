@@ -1,6 +1,6 @@
-# LLM Gateway — 服务规范文档
+﻿# LLM Gateway — 服务规范文档
 
-> 版本：v0.1-draft | 日期：2026-04-25 | 状态：讨论中
+> 版本：v1.0 | 日期：2026-05-08 | 状态：已确认（用户决议落地）
 >
 > 依赖文档：`docs/architecture.md`、`docs/backend/services/context-orchestrator-spec.md`、`docs/backend/agents/director-spec.md`、`docs/backend/agents/reviewer-spec.md`、`docs/backend/agents/writer-spec.md`、`docs/backend/agents/graphbuilder-spec.md`
 
@@ -10,7 +10,7 @@
 
 LLM Gateway 是 Narrative Maestro 中**所有 LLM 调用的唯一入口**——所有 Agent 在 Context Orchestrator 装配完上下文之后，都通过 Gateway 完成 LLM 调用。本文档定义 Gateway 在 Phase 1 的完整行为规范：调用接口、流式协议、重试与主动纠错策略、熔断与兜底恢复链、模型路由、Provider 池与 BYOK 集成、Token 与成本监控、异常事件契约。
 
-**实现层选型**：Gateway 内部使用 [LiteLLM](https://github.com/BerriAI/litellm) 作为多 provider 适配层，统一 OpenAI 兼容协议封装 DeepSeek / Kimi / GLM 三家中文优化 provider 的差异（含中转站）。LiteLLM 仅是适配工具——本文档的接口契约（§3）、五层兜底（§5）、路由表（§6）与监控（§8）仍由 Gateway 自行实现，不直接依赖 LiteLLM 的 Router/Proxy 高级能力。
+**实现层选型**：Gateway 内部使用 TypeScript 原生 `OpenAICompatibleProviderAdapter` 作为多 provider 适配层，通过 Node.js 原生 `fetch` 调用 DeepSeek / Kimi / GLM 官方 OpenAI-compatible API 及中转站。Adapter 统一封装 URL、鉴权、SSE 解析、usage 提取、错误映射、timeout 与 abort。LiteLLM TS SDK 不作为 Phase 1 依赖；LiteLLM Proxy Server 与 New API 类中转站仅作为后续可选外部 provider adapter 预留。
 
 本文档不负责：
 
@@ -92,7 +92,8 @@ interface LLMResponse {
   provider_used: ProviderId;        // 实际使用的 provider
   content: string | StructuredOutput;  // 响应内容
   usage: TokenUsage;                // 输入 / 输出 / 缓存 token 数
-  cost_estimate: number;            // 估算成本（按 model 定价 + provider 加价系数）
+  cost_microunits: bigint;          // 整数微货币单位成本，不使用浮点数
+  currency: 'CNY';                  // Phase 1 默认 CNY
   attempts: AttemptLog[];           // 重试历程（每次尝试的状态、错误、耗时）
   fallback_path?: FallbackStep[];   // 如经历了兜底降级，记录降级路径
 }
@@ -124,7 +125,7 @@ sequence N+1: { type: 'done', payload: { call_id, model_used, ... } }
 
 **断线重连（Phase 1 简化版）**：
 
-- 客户端断开 → 服务端继续拉取 LLM 响应直到完成 → 完整响应写入 EventStore（`llm_stream_completed` 事件）
+- 客户端断开 → 服务端继续拉取 LLM 响应直到完成 → 完整响应写入 EventStore（`llm.stream_completed` 事件）
 - 客户端重连时携带 `call_id`，Gateway 从 EventStore 重放剩余 chunk
 - Phase 2 才考虑"边推边落盘 + 客户端按 sequence 续传"的高级机制
 
@@ -406,7 +407,7 @@ interface ProviderHealth {
 interface InternalProviderConfig {
   provider_id: string;                  // 渠道唯一标识（如 'deepseek_official' / 'moonshot_official' / 'glm_official' / 'transit_a'）
   family: 'deepseek' | 'moonshot' | 'glm';  // 家族归属（中转站若多家族支持则注册多条记录）
-  litellm_provider_prefix: string;      // LiteLLM 适配前缀（如 'deepseek' / 'moonshot' / 'openai'——中转站统一用 OpenAI 兼容协议）
+  api_compatibility: 'openai_chat_completions'; // Phase 1 provider 统一走 OpenAI-compatible Chat Completions + stream
   base_url: string;                     // 渠道 API 基地址
   api_key_encrypted: string;            // 用平台主密钥加密
   enabled: boolean;
@@ -436,7 +437,9 @@ interface InternalProviderConfig {
 
 ### 8.1 监控对象
 
-每次成功的 LLM 调用都记录：
+M1 起，Gateway 对外只暴露 `meteredLlmCall(input)` 作为业务入口。所有 Agent、脚本和 API handler 禁止绕过它直接调用 provider；这条规则保证 token 消耗像磁盘 journal 一样先落流水，后续才能可靠重算成本。
+
+每次成功、失败、partial 失败的 LLM 调用都写入 `llm_usage_events`：
 
 ```typescript
 interface TokenUsage {
@@ -446,18 +449,24 @@ interface TokenUsage {
                                     // Kimi / GLM 当前无 prompt cache 公开接口，此字段为 0
 }
 
-interface CostRecord {
+interface LlmUsageEvent {
   call_id: string;
   task_id: string;
   task_kind: TaskKind;
+  tenant_id: string;
+  user_id: string;
   project_id: string;
+  chapter_id?: string;
   
+  model_requested: ModelId;
   model_used: ModelId;
   provider_used: ProviderId;
+  status: 'succeeded' | 'failed' | 'partial_failed';
   is_byok: boolean;                 // Phase 1 仅运维内部使用；用户走平台 key 池
   
   usage: TokenUsage;
-  cost_estimate: number;            // 按 cross-cutting/quota-billing.md §1 token 系数 × 模型官方定价 × provider cost_multiplier
+  cost_microunits: bigint;          // 按 cross-cutting/quota-billing.md §1 token 系数 × 模型官方定价 × provider cost_multiplier 折算
+  currency: 'CNY';                  // 金额字段统一整数化，禁止 float
                                     // input × 1.0 / output × 1.0 / cache_hit × 0.1（仅 DeepSeek）
                                     // 失败 partial token 仍计入；家族内降级按实际执行模型计价（quota-billing.md §2）
   
@@ -467,15 +476,20 @@ interface CostRecord {
     utilization: number;             // used / limit
   };
   
-  created_at: string;
+  trace_id: string;
+  error_code?: string;
+  period_month: string;              // YYYY-MM-01，按用户 timezone 对齐，供月度 reset 使用
+  occurred_at: string;
 }
 ```
 
+`llm_usage_events` 是不可变流水；`quota_monthly_buckets` 只是聚合缓存，可以从流水重算。若 provider 已返回但流水写入失败，本次调用对上层视为失败，避免“用了但没记账”。
+
 ### 8.2 聚合维度
 
-- 项目级：累计 token / 累计成本 / 按 task_kind 分布
-- 用户级：跨项目累计
-- 时间级：按日 / 按周 / 按月
+- 项目级：从 `llm_usage_events` 聚合累计 token / 累计成本 / 按 task_kind 分布
+- 用户级：跨项目累计，M1 先按月聚合
+- 时间级：M1 先按月；按日 / 按周报表后移
 - Agent 级：哪个 Agent 消耗最多
 
 ### 8.3 前端展示接口
@@ -487,38 +501,38 @@ interface UsageReport {
   
   current_session: {
     tokens_used: number;
-    cost_estimate: number;
+    cost_microunits: string;         // API JSON 中以十进制字符串传输 bigint
+    currency: 'CNY';
     context_utilization: number;     // 当前 task_id 的 context 使用率
   };
   
   history: {
-    by_day: Array<{ date: string; tokens: number; cost: number }>;
-    by_task_kind: Record<TaskKind, { tokens: number; cost: number }>;
-    by_model: Record<ModelId, { tokens: number; cost: number }>;
+    by_day: Array<{ date: string; tokens: number; cost_microunits: string; currency: 'CNY' }>;
+    by_task_kind: Record<TaskKind, { tokens: number; cost_microunits: string; currency: 'CNY' }>;
+    by_model: Record<ModelId, { tokens: number; cost_microunits: string; currency: 'CNY' }>;
   };
 }
 ```
 
-**实时推送**：每次调用结束后通过 WebSocket 推送 `cost_updated` 事件到前端，前端右下角或右上角的成本浮窗实时刷新（具体位置由前端 UI 布局决定，详见 `../../architecture.md §10`）。
+**M1 前端展示**：暂不做实时成本浮窗和 WebSocket 推送；先保证流水完整、可查、可重算。`/billing` 和实时浮窗进入内测稳定化阶段。
 
 ### 8.4 预警与限额
 
-Quota Service（`../../architecture.md §4.2`）按 §11.5 规则消费 `quota_records`，Gateway 在每次调用前后做配额检查：
+Quota Service（`../../architecture.md §4.2`）按 §11.5 规则消费 `llm_usage_events` 与 `quota_monthly_buckets`，Gateway 在每次调用前后做配额检查：
 
-**用户日 token 软上限**（`quota_records` period='daily'）：
-- 50%：无提示
-- 80%：前端 toast 提示（`warn_threshold_reached` 标记一次）
-- 100%：**阻塞** LLM 调用 + 弹对话框（"今日额度已用完，请明天再试 / 联系客服增加配额"）；不允许用户自助突破（防滥用）；次日 00:00（按用户 timezone）reset
+**用户月度 token 软上限**（`quota_monthly_buckets(scope='user')`）：
+- M1：超过占位上限后阻塞新 LLM 调用。
+- 后续：补 80% toast、日配额和更细的用户提示。
 
-**项目月度成本上限**（`projects.monthly_cost_limit_usd`，默认 $20）：
+**项目月度成本上限**（`projects.monthly_cost_limit_microunits` + `currency`，默认 ¥30）：
 - 80%：前端 toast 提示
-- 100%：阻塞所有 LLM 调用 + 弹用户介入对话框（增加上限 / 暂停项目）；用户可自助调整 $0-$200 区间，超 $200 联系客服
+- 100%：阻塞所有 LLM 调用 + 弹用户介入对话框（增加上限 / 暂停项目）；用户可自助调整 ¥0-¥300 区间，超 ¥300 联系客服
 
-**项目数 / 存储上限**：硬上限，阻塞「新建项目」/「新建章节 / commit」动作；已有内容只读保留。
+**项目数 / 存储上限**：M1 先保留 schema 与常量，完整阻塞链后移。
 
 **存量保留**：任何上限触发都不删除已生成内容（详见 `../../cross-cutting/quota-billing.md`）。
 
-预警事件写 EventStore（`cost_threshold_reached`，编码期统一迁移到 `cost.threshold_reached`），含 scope（user_daily_tokens / project_monthly_cost / project_count / storage）+ scope_id + threshold + current。
+预警事件写 EventStore（`cost.threshold_reached`），含 scope（user_monthly_tokens / project_monthly_cost / project_count / storage）+ scope_id + threshold + current。
 
 ---
 
@@ -529,16 +543,16 @@ Quota Service（`../../architecture.md §4.2`）按 §11.5 规则消费 `quota_r
 | 事件类型 | 触发时机 | payload 关键字段 |
 |---|---|---|
 | `llm_call_attempted` | 每次重试前 | call_id / attempt_no / model / provider |
-| `llm_call_succeeded` | 调用成功 | call_id / usage / cost_estimate / fallback_path? |
+| `llm_call_succeeded` | 调用成功 | call_id / usage / cost_microunits / currency / fallback_path? |
 | `llm_call_failed` | 单次重试失败（非最终） | call_id / attempt_no / error_class / error_message |
 | `provider_switched` | 进入 §5 层 2 | call_id / from_provider / to_provider / reason |
 | `model_downgraded` | 进入 §5 层 3 | call_id / from_model / to_model / reason |
 | `task_sliced` | 进入 §5 层 4 | original_task_id / slice_task_ids[] / strategy |
 | `llm_call_blocked` | 进入 §5 层 5 | call_id / attempts[] / fallback_path[] / pending_user_decision |
 | `provider_health_changed` | provider 健康度状态变化 | provider_id / old_status / new_status |
-| `cost_threshold_reached` | 成本预警 | scope / scope_id / threshold / current |
+| `cost.threshold_reached` | 成本预警 | scope / scope_id / threshold / current |
 | `byok_validation_failed` | BYOK key 验证失败 | provider_id / reason |
-| `llm_stream_completed` | 流式调用完整结束（含错误结束） | call_id / total_chunks / completion_status |
+| `llm.stream_completed` | 流式调用完整结束（含错误结束） | call_id / total_chunks / completion_status / cost_microunits / currency |
 
 ### 9.2 错误码标准
 
@@ -567,12 +581,12 @@ type LLMGatewayErrorCode =
 ## 10. Phase 1 边界与约束
 
 - **三家中文优化模型**：Phase 1 接入 DeepSeek（V3 / R1）+ Moonshot Kimi（v1-8k / 32k / 128k）+ 智谱 GLM（4 / 4-flash / 4-plus）三家族；Anthropic Claude / GPT / Gemini 留 Phase 2
-- **LiteLLM 适配**：Gateway 内部用 LiteLLM 封装多 provider 差异，统一走 OpenAI 兼容协议；不依赖 LiteLLM Router/Proxy 的高级能力（避免与本文档 §5 兜底链 / §6 路由表重复实现冲突）
+- **ProviderAdapter 适配**：Gateway 内部用 TypeScript 原生 OpenAI-compatible ProviderAdapter + fetch 封装多 provider 差异；不依赖 LiteLLM TS SDK。LiteLLM Proxy / New API 仅作为外部 OpenAI-compatible provider adapter 预留，避免与本文档 §5 兜底链 / §6 路由表重复实现冲突
 - **BYOK 不暴露给用户**：Phase 1 所有 LLM 调用走平台 key 池；BYOK 仅作为平台运维侧的内部 key 管理能力
 - **官方 key 池规模**：Phase 1 至少接入 DeepSeek / Moonshot / 智谱 三家官方直连 + 1 个多家族中转站（具体中转站选型留实现阶段）
 - **流式断线重连**：Phase 1 简化版（断线后服务端继续拉取，重连时整段重放），高级 sequence 续传留 Phase 2
 - **多实例流式路由**：Phase 1 用 sticky session 让 SSE 连接绑定到处理它的实例；消息总线模式留 Phase 2
-- **成本预警**：Phase 1 启用项目月度成本上限（软）+ 用户日 token 软上限（按 input/output/cache_hit 分项 + 总成本 ¥ 双重统计）；用户级跨项目月度成本上限留 Phase 2
+- **成本预警**：M1 启用项目月度成本上限（软）+ 用户月度 token 上限（按 input/output/cache_hit 分项 + 总成本 ¥ 双重统计）；日配额和用户级跨项目月度成本上限留后续
 - **健康检查**：Phase 1 实现基础心跳 + 5 分钟窗口失败计数；高级 SLA 监控留 Phase 2
 - **重试与兜底**：完整 5 层兜底链 Phase 1 必须实现；§5 层 4 任务切片 Phase 1 至少支持 Reviewer 与 GraphBuilder 切片，Writer 长章节切片可降级为"分章重试"
 - **缓存**：Phase 1 仅自动消费 DeepSeek `prompt_cache_hit_tokens` 折扣；不主动做 cache_control 优化（Kimi / GLM 当前无公开 prompt cache 接口）；高级缓存策略留 Phase 2
@@ -583,8 +597,8 @@ type LLMGatewayErrorCode =
 
 | Phase 2 工作 | 落地点 | Phase 1 预留 |
 |---|---|---|
-| Anthropic Claude 家族接入 | LiteLLM 已原生支持 anthropic prefix；新增家族条目 + 路由表 | LiteLLM 适配层 + `LLMRequest.family` 字段已支持 |
-| 其他英文家族接入（GPT / Gemini） | LiteLLM 已原生支持 openai / vertex_ai prefix | 同上 |
+| Anthropic Claude 家族接入 | 新增 AnthropicProviderAdapter，或通过 LiteLLM Proxy 作为外部 OpenAI-compatible adapter 接入 | Gateway adapter 边界 + `LLMRequest.family` 字段已支持 |
+| 其他英文家族接入（GPT / Gemini） | GPT 可直接走 OpenAICompatibleProviderAdapter；Gemini 可新增专用 adapter 或通过 LiteLLM Proxy 接入 | 同上 |
 | 高级流式断线续传 | sequence-based 续传协议 | chunk 已带 sequence 字段，EventStore 已记录全程 |
 | 多实例消息总线流式路由 | 替换 sticky session 为 pub/sub 消息总线 | Phase 1 流式协议与事件契约不变 |
 | 智能成本优化 | prompt cache 主动管理 / 动态路由 / batch 调用 | cost monitoring 已记录详细 token 使用 |

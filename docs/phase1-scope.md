@@ -1,4 +1,4 @@
-# Narrative Maestro — Phase 1 交付范围（Scope）
+﻿# Narrative Maestro — Phase 1 交付范围（Scope）
 
 > 版本：v1.0 | 日期：2026-04-25 | 状态：已确认（用户决议落地）
 >
@@ -41,8 +41,26 @@
 - ❌ 上线即收费（先免费收集用户数据，定价测试在 MVP 后）
 - ❌ 多人协作编辑
 - ❌ 移动端 native app（PWA 离线已 Phase 1，详见 §5.17）
-- ❌ 实际启用 locale 切换 UI（i18n 框架已 Phase 1 全栈预埋仅 zh-CN 上线，详见 §5.19）
+- ❌ M1 预埋完整 i18n 框架（先用 zh-CN 常量与稳定错误码；多语言与类型驱动 i18n 验证后再补，详见 §5.19）
 - ❌ Anthropic Claude 接入（Phase 1 仅中文优化模型 DeepSeek / Kimi / GLM；Claude 留 Phase 2 评估）
+- ❌ M1 自研认证 / 支付 / 订阅框架（认证直接接 NextAuth / Auth.js；支付与订阅计费等收费验证后再接）
+
+### 1.4 业务优先实施原则（2026-05-11 修订）
+
+Phase 1 编码顺序调整为：先把**改动代价最高的业务地基**固定住，再接成熟 SaaS 能力，最后补验证后才需要的工程化能力。
+
+**第一层：第一天必须做对**
+- 数据库 schema：用户、租户、作品、章节、版本、LLM 用量流水、月度配额桶。
+- 用量计费埋点：所有 LLM 调用必须经过 `meteredLlmCall`，记录 token / 成本 / provider / model / task_kind / trace_id。
+- 多租户基础隔离：所有业务表从第一版带 `tenant_id`；业务代码必须显式传 `TenantContext = { tenantId, userId }`。
+
+**第二层：成熟方案直接接**
+- 认证登录用 NextAuth / Auth.js；本项目只维护用户与租户的业务归属，不自研密码、邮箱验证和 session 生命周期。
+- 支付后续如需接入，微信支付 / 支付宝直接用官方 SDK，不做通用 Payment Gateway 抽象。
+- 订阅计费 Phase 1 不接 Stripe；先用数据库月度 period + reset 逻辑记录配额与成本。
+
+**第三层：验证后再补**
+- 多语言 i18n、完整 RBAC、管理后台、完善监控告警、完整自动化测试体系、复杂 CI/CD 与完整运维面板后移。
 
 ---
 
@@ -69,7 +87,7 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 **新增**：
 - Reviewer 完整两轮（textual + structural 9 维）
 - GraphBuilder pending 增量机制
-- 图谱可视化（vis.js / sigma.js）
+- 图谱可视化（sigma.js + graphology）
 - KNOWLEDGE_GRAPH 阶段完整工作台
 - 用户介入路径（手动换模型 / 跳过 / 稍后重试）
 
@@ -134,30 +152,30 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 ### 4.1 后端
 
 - **语言**：TypeScript
-- **框架**：Hono
+- **框架**：Hono（M1 只做薄业务 API；核心逻辑先沉到 `packages/core`，避免先造服务框架）
 - **存储**：PostgreSQL + JSONB + Apache AGE + Valkey
 - **图谱**：AGE 在 PG 内承担多跳查询
 - **章节正文**：Gitea（Apache 2.0）每项目一仓库
 - **事件溯源**：EventStore（PG 表 + 按需快照）
 - **多租户隔离**：行级 RLS + ORM Repository 双重防御
-- **鉴权**：Session-based（cookie）+ CSRF token
+- **鉴权**：NextAuth / Auth.js 负责登录态与 session；项目内租户隔离、作品权限和计量归属由业务表控制
 
 ### 4.2 前端
 
 - **框架**：React + Next.js (App Router)
 - **状态**：Zustand（UI 状态）+ React Query / TanStack Query（服务端状态缓存 + 乐观更新 + 失败回滚）
 - **样式**：Tailwind CSS
-- **图谱可视化**：vis.js 或 sigma.js（静态力导向图）
+- **图谱可视化**：sigma.js + graphology（WebGL 渲染 + 前端图数据结构；M2 先做静态力导向图、节点点击、邻居高亮、搜索定位、回跳大纲/章节，不做用户手动画图编辑）
 - **章节正文编辑器**：TipTap（基于 ProseMirror，WYSIWYG markdown，类 Word 体验，详见 `frontend/editor-and-author-mode.md`）
-- **PWA 离线**：next-pwa（应用 shell）+ Workbox（缓存策略）+ IndexedDB（用 idb 或 Dexie.js 封装大体量数据）+ Service Worker + Background Sync API；覆盖高铁 / 航班创作场景（详见 `frontend/pwa-offline.md`）
-- **i18n 预埋**：自研轻量 LanguageProvider + `useTranslation` hook（不引入 react-i18next，避免重 bundle）；类型驱动 `TranslationKey = NestedKeyOf<typeof zhCN>`；Phase 1 仅 zh-CN 上线但架构全栈预埋（详见 `cross-cutting/i18n-and-error-codes.md`）
+- **PWA 离线**：next-pwa（应用 shell）+ Workbox（缓存策略）+ IndexedDB（用 Dexie.js 封装大体量数据、本地 schema、索引查询和 pending_sync 队列）+ Service Worker + Background Sync API；覆盖高铁 / 航班创作场景（详见 `frontend/pwa-offline.md`）
+- **i18n**：M1 暂不做完整 i18n 框架；保留稳定错误码与 zh-CN 文案常量，多语言和类型驱动翻译系统验证后再补（详见 §5.19）
 - **桌面优先**；移动端响应式最低限度 + 灵感记录 + review 决策
 
 ### 4.3 LLM 接入
 
 - **Phase 1 中文优化优先**：DeepSeek（V3 / R1）+ Moonshot Kimi（v1-8k / 32k / 128k）+ 智谱 GLM（4 / 4-flash / 4-plus）
 - **Anthropic Claude 留 Phase 2**：Phase 1 不接 Claude（成本高 + 中文场景非首选）
-- **Gateway 内部用 LiteLLM 适配**：统一走 OpenAI 兼容协议，封装多 provider 差异
+- **Gateway 内部用 TypeScript 原生 OpenAI-compatible adapter + fetch 适配**：统一走 OpenAI Chat Completions 兼容协议，封装多 provider 差异；LiteLLM TS SDK 不作为依赖，LiteLLM Proxy 仅作为后续可选外部 adapter 预留
 - **统一走平台 key 池**（DeepSeek / Kimi / GLM 官方 + 中转站健康度路由）
 - **BYOK 仅运维内部使用**，不暴露给最终用户
 - **流式 SSE + 五层兜底恢复**（家族内降级：DeepSeek reasoner→chat / Kimi 128k→32k→8k / GLM plus→4→flash）
@@ -168,7 +186,7 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 - **环境**：Phase 1 仅 staging 一套（内测期）
 - **数据库 migration**：自动 + 失败回滚 + 写 EventStore
 - **部署**：Phase 1 docker-compose；K8s 留实现阶段
-- **监控**：Prometheus + Grafana（DB / Valkey / LLM 失败率 / key 池健康度）
+- **监控**：M1 先保证 LLM 用量流水可重算；Prometheus + Grafana 完整告警后移到内测稳定化阶段
 - **埋点**：PostHog 自托管（数据完全在手 + 国内访问稳定）
 - **备份**：PG 每日 pg_dump + 每周全量；Gitea 每日 `git bundle` 增量 + 每周 `git clone --mirror` 全量；上传对象存储；RPO 24h / RTO 4h（详见 `cross-cutting/git-governance.md §6`）
 - **Gitea 隔离**：dev / staging / prod 各独立 Gitea 实例；通过 `GITEA_BASE_URL` 环境变量配置；数据不跨环境拷贝
@@ -180,12 +198,10 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 
 ### 5.1 用户与租户
 
-- [x] 用户注册：邮箱 + 用户名 + 密码（邮箱验证）
-- [x] 用户登录：邮箱或用户名任一作为标识 + 密码
-- [x] Session 管理 + CSRF
+- [x] 用户注册 / 登录 / Session：直接接 NextAuth / Auth.js；不自研密码 hash、邮箱验证、session 生命周期
 - [x] 多租户行级隔离（tenant_id + RLS + ORM 双重防御）
-- [x] 用量限额（4 类配额，详见 §5.18 计量与限额）
-- [x] 用户中心（个人信息 / 用量统计 / 限额提示 / 注销账号）
+- [x] 用量埋点与月度配额桶（`llm_usage_events` 不可变流水 + `quota_monthly_buckets` 可重算聚合，详见 §5.18）
+- [x] 用户中心后移；M1 只保留当前用户 / 当前租户的最小上下文
 
 ### 5.2 项目生命周期
 
@@ -281,7 +297,7 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 
 ### 5.11 LLM 调用基础设施
 
-- [x] LLM Gateway（同步 + 流式 SSE + sticky session 多实例 + 内部用 LiteLLM 适配多 provider）
+- [x] LLM Gateway（同步 + 流式 SSE + sticky session 多实例 + TypeScript 原生 OpenAI-compatible adapter + fetch 适配多 provider）
 - [x] 12 项 task_kind 默认路由表（DeepSeek / Kimi / GLM 三家族 + extension_stylist）
 - [x] 9 类错误针对性纠错重试（含 schema 校验失败的主动纠错）
 - [x] 五层兜底恢复链（家族内降级，不跨家族）
@@ -301,7 +317,7 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
   - `POST /volumes/{id}/export?format=md|docx&pack=zip` chunked stream
   - `POST /projects/{id}/export?format=zip` SSE 流式（含 git bundle + JSON + meta head）
 - [x] AI 生成标识由服务端注入元数据（防篡改）；用户主动 commit 已过 L3 hook，导出层不再过滤
-- [x] 导出操作按 §11.5 计费规则记 `cost_estimate`（Phase 1 内测期不实际收费）
+- [x] 导出操作按 §11.5 计费规则记 `cost_microunits` + `currency`（Phase 1 内测期不实际收费）
 
 ### 5.13 前端展示
 
@@ -362,63 +378,53 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 ### 5.17 PWA 离线支持（覆盖高铁 / 航班创作场景）
 
 - [x] **PWA 应用 shell**：next-pwa + Workbox 缓存（HTML / JS / CSS / 字体的 stale-while-revalidate）
-- [x] **离线数据缓存**：IndexedDB（idb 或 Dexie.js 封装）—— 进入项目时预缓存最近 N 章正文 + 大纲 + 角色卡 + 审核报告
+- [x] **离线数据缓存**：IndexedDB（Dexie.js 封装）—— 进入项目时预缓存最近 N 章正文 + 大纲 + 角色卡 + 审核报告
 - [x] **离线编辑能力**：USER_REVIEW + 编辑一章正文（写入 IndexedDB pending_sync 队列 + L1 localStorage）
 - [x] **离线只读能力**：阅读已生成章节、大纲 / 细纲 / 图谱 / 审核报告、灵感记录
 - [x] **后台同步**：Service Worker + Background Sync API；网络恢复后遍历 pending_sync 队列按顺序 PATCH L2，幂等保证
 - [x] **离线限制**：不支持新建章节 / 跑 LLM / 图谱编辑 / 章节状态切换；尝试时 toast"离线状态，此操作需要网络"
 - [x] **离线累积内容的服务端检查**：网络恢复后服务端 ContentSafetyService 检查（§8.9）；拦截走多 tab §10.8.3 A5 冲突弹窗流程
-- [x] **灵感离线编辑合并**（详见 `frontend/pwa-offline.md §6`）：append-only + per-record last-write-wins
+- [x] **灵感离线编辑合并**（详见 `frontend/pwa-offline.md §6`）：append-only + 服务端权威时间 + revision 冲突处理
   - 多端新增 → 各自独立 INSERT（UUIDv7 客户端生成）
-  - UPDATE 冲突 → `client_updated_at` 较新方胜；败方写 EventStore `inspiration.discarded_by_remote_newer` 留痕
+  - UPDATE 冲突 → 不信任客户端时间直接裁决；服务端返回当前版本，默认保留服务端版本，必要时用户确认覆盖；败方写 EventStore `inspiration.update_conflict_discarded` 留痕
   - DELETE + 远端有更新 → 一次性 toast 二选一（`[确认删除]` / `[保留远端]`）
   - **不做手动合并冲突弹窗**（与章节正文 §10.8.3 区分）—— 灵感是流水账，不值得用户花精力 resolve
 - [x] `inspirations` 表加 `device_id` / `client_updated_at` / `revision` 字段
 
 详见 `frontend/pwa-offline.md`。
 
-### 5.18 计量与限额（Quota Service + LLM Gateway 协作）
+### 5.18 计量与限额（LLM 用量流水 + 月度 reset）
 
-- [x] **Token 计费粒度**：分项统计 input / output / 缓存命中 token + provider 加价系数计入 `cost_estimate`
+- [x] **唯一入口**：所有 LLM 调用必须走 `meteredLlmCall(input)`；业务代码禁止直接调用 provider SDK / fetch。
+- [x] **不可变流水**：每次成功、失败、partial 失败都写 `llm_usage_events`；记录 `tenant_id` / `user_id` / `project_id` / `task_kind` / `provider` / `model_requested` / `model_used` / token / `cost_microunits` / `trace_id`。
+- [x] **月度聚合**：`quota_monthly_buckets` 是聚合缓存，不是真相源；可从 `llm_usage_events` 重算。M1 只做月度 reset，不接真实支付。
+- [x] **Token 计费粒度**：分项统计 input / output / 缓存命中 token + provider 加价系数，折算为整数 `cost_microunits` + `currency`
   - `input_tokens` × 1.0 / `output_tokens` × 1.0（按各模型 input/output 官方价）
   - DeepSeek `prompt_cache_hit_tokens` × 0.1（DeepSeek 上下文硬盘缓存命中折扣，详见 `cross-cutting/quota-billing.md §1`）
   - Kimi / GLM 当前无 prompt cache 公开接口，按 input/output 全额计费
   - 中转站 `cost_multiplier` 叠加（详见 `llm-gateway-spec.md §7`）
   - 失败 partial token 仍计入；BYOK Phase 1 不开放给客户（运维内部使用），按官方 API 调用模式收费
 - [x] **降级模型计价**：自动降级（家族内 reasoner→chat / 128k→32k→8k / plus→4→flash）按实际执行模型计价（不按用户请求模型）；前端弹「本次使用降级模型，按 X 单价计费」提示
-- [x] **4 类配额 × 软硬区分**：
-  - 用户日 token 软上限（软）：50% 无提示 / 80% toast / 100% 阻塞 + 弹对话框；不允许自助突破；次日 00:00（user.timezone）reset
-  - 项目月度成本上限（软）：80% toast / 100% 阻塞 + 弹对话框；用户可项目设置面板自助 $0-$200，超 $200 联系客服；每月 1 日 reset
-  - 项目数上限（硬）：阻塞「新建项目」
-  - 存储上限（硬）：阻塞「新建章节 / commit」
+- [x] **M1 配额边界**：
+  - 项目月度成本上限（软）：先记录与阻塞，不做复杂 UI。
+  - 用户月度 token 上限（软）：先按月度 bucket reset，不做日配额。
+  - 项目数 / 存储上限：只保留 schema 字段与后续扩展点。
 - [x] **存量保留原则**：任何上限触发都不删除已生成内容（章节正文 / 草稿 / 大纲 / 图谱 / 版本历史全保留），仅阻塞"产生新消耗"动作
 - [x] **内测期占位数值**（MVP 后真实数据校准）：
-  - 用户日 token 软上限：input 500K + output 100K（约 3-5 章 Kimi-128k 级）
+  - 用户月度 token 软上限：input 500K + output 100K（约 3-5 章 Kimi-128k 级，MVP 后按真实数据校准）
   - 项目数上限：5 个 / 用户
   - 存储上限：500 MB / 用户
   - 项目月度成本上限默认：¥30 / 项目（DeepSeek + Kimi + GLM 平均单价远低于 Claude，实际可下调）
-- [x] **EventStore 计量事件**：`cost.threshold_reached`（scope / scope_id / threshold / current）；其余 spec 文档中残留的旧下划线格式 `cost_threshold_reached` 编码期统一迁移
-- [x] **前端展示**：右下角浮窗实时 token / 成本 / context 容量；`/billing` 页面项目级 / 按 task_kind / 按模型聚合视图
+- [x] **EventStore 计量事件**：`cost.threshold_reached`（scope / scope_id / threshold / current）
+- [x] **前端展示后移**：M1 不做成本浮窗和 `/billing`；先保证后端流水完整、可查、可重算。
 
 详见 `cross-cutting/quota-billing.md` + `llm-gateway-spec.md §8`。
 
-### 5.19 i18n 系统级预埋（Phase 1 仅 zh-CN 上线，架构全栈贯彻）
+### 5.19 i18n 系统级策略（验证后补完整框架）
 
-> 决策动机：纯硬编码中文 → Phase 2 加 locale 时全文替换工作量爆炸；完整启用 locale 切换 UI → Phase 1 不需要。折中：架构预埋 + 单 locale 上线。
-
-- [x] **真相源 + 类型驱动**：`src/i18n/zh-CN.ts` Single Source of Truth；`src/i18n/types.ts` 导出 `type TranslationKey = NestedKeyOf<typeof zhCN>`；后续语言文件 `Record<TranslationKey, string>` 严格匹配（缺 key tsc 失败）
-- [x] **运行时**：`LanguageProvider` 包裹根；`useTranslation()` 返回 `{ t, locale, setLocale }`；`t(key, params?)` 支持 `{name}` 占位符；三层 fallback（当前 → zh-CN → key 字面量，永不返回 undefined）
-- [x] **全栈错误码契约**（核心，堵住两个架构裂缝）：
-  - **裂缝 A 前端 API/hook 层**：`ApiError(errorCode, params, httpStatus, logMessage?)`，`errorCode` 必须是 `TranslationKey`；组件层 catch 后用 `t(e.errorCode, e.params)` 翻译
-  - **裂缝 B 后端 Hono**：`AppError(code, params, httpStatus, logMessage?)`；全局 `app.onError` 仅返回 `{error_code, params}`，**不返回中文 logMessage**（仅落服务端日志）
-  - 错误码命名规范 `{namespace}.{snake_case}`（与 EventStore 同形），如 `chapter.not_found` / `quota.daily_token_limit_reached` / `extension.disabled_by_circuit_breaker`
-  - 错误码清单集中在 `backend/src/errors/codes.ts`（`as const` 枚举），与 `src/i18n/zh-CN.ts::errors.*` 双向对齐
-- [x] **强制约束**：
-  - 自定义 ESLint 规则 `nm/no-cjk-in-data-layer`：`src/api/**` / `src/features/**/use*.ts` / `src/features/**/*Service.ts` 禁 CJK 字面量（CI 阻断 PR）
-  - CI 校验脚本：扫前后端错误码 key 集合，缺一报错
-  - JSX 强制走 `t()`：禁止 `<button>保存</button>`，必须 `<button>{t('ui.button.save')}</button>`
-- [x] **格式化封装**：`src/utils/format.ts::formatDate / formatNumber / formatRelativeTime` 内部走 `Intl.*`；禁止散用 `Date.prototype.toLocaleString` 系列
-- [x] **Phase 1 不做**：locale 切换 UI（不暴露语言开关）/ 第二语言文件 / 邮件多 locale / RTL / 农历日期 / 货币符号 / 数字千分位本地化
+- [x] **M1 保留项**：错误码必须稳定，API 不返回中文错误文案；用户可见中文先由页面常量承载。
+- [~] **后移项**：LanguageProvider、`TranslationKey` 类型驱动、ESLint 禁中文规则、完整 locale 文件、locale 切换 UI。
+- [x] **理由**：当前优先级是业务 schema、租户隔离和计量口径；i18n 属于可替换上层渲染，不应阻塞 Day 1 业务地基。
 
 详见 `cross-cutting/i18n-and-error-codes.md`。
 
@@ -436,7 +442,7 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 | 3 | Writer 章节内工具调用 | NARM-15 |
 | 4 | 多协作编辑 | — |
 | 5 | 模板编辑器 | — |
-| 6 | 多语言（locale 切换 UI + 第二语言文件 + 邮件多 locale；i18n 框架已在 Phase 1 §5.19 预埋） | — |
+| 6 | 多语言（完整 i18n 框架、locale 切换 UI、第二语言文件、邮件多 locale） | — |
 | 7 | 移动端 native app（iOS / Android 原生壳；PWA 离线已在 Phase 1 §5.17 落地） | — |
 | 8 | 移动端语音转文字 | — |
 | 9 | 完整 AI 调用 replay（时间线播放器） | — |

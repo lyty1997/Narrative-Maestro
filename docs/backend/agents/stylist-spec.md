@@ -1,6 +1,6 @@
 # Stylist Agent + 可插拔扩展 Agent 框架 — 行为规范文档
 
-> 版本：v0.1-draft | 日期：2026-04-25 | 状态：讨论中
+> 版本：v1.0 | 日期：2026-05-08 | 状态：已确认（用户决议落地）
 >
 > 依赖文档：`docs/architecture.md`、`docs/backend/agents/writer-spec.md`、`docs/backend/agents/reviewer-spec.md`、`docs/backend/services/context-orchestrator-spec.md`、`docs/backend/services/llm-gateway-spec.md`
 
@@ -186,14 +186,14 @@ F2 是确定性失败（参数不变重试结果同质），所以重试时**必
 | **计数粒度** | 本项目内最近**连续**失败次数（任意 polish 调用，不分章节，不跨项目） |
 | **失败定义** | F1（Gateway 五层兜底耗尽）+ F2（能力校验拒绝）**都算 1 次失败** |
 | **重置条件** | 任意 1 次成功立即重置 counter；用户手动重新启用扩展也重置 |
-| **触发动作** | 连续 3 次失败 → 自动禁用本项目该扩展 + 写 EventStore `extension_disabled_by_circuit_breaker` 事件 + 前端弹横幅「Stylist 因连续失败已禁用，前往项目设置重新启用」 |
+| **触发动作** | 连续 3 次失败 → 自动禁用本项目该扩展 + 写 EventStore `extension.disabled_by_circuit_breaker` 事件 + 前端弹横幅「Stylist 因连续失败已禁用，前往项目设置重新启用」 |
 | **不跨项目** | 一个项目的失败不影响同用户其他项目（避免单点故障扩散） |
 
 #### 2.7.5 失败的 polish 是否消耗配额
 
 **消耗**，且按 `../../cross-cutting/quota-billing.md` 计费规则正常计入：
 
-- 第 1 次 polish + 收紧重试都消耗 token + 计入 `cost_estimate`
+- 第 1 次 polish + 收紧重试都消耗 token + 计入 `cost_microunits` / `currency`
 - 哲学与"自动降级实价计费"一致：token 已经被 LLM 烧掉，无法退还
 - billing 视图为失败的调用标注 `polish_failed: true` 让用户能审计成本
 - F1 路径上 Gateway 内部的重试 / 切 provider 也按 Gateway 的计量规则累计

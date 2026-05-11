@@ -38,6 +38,8 @@ event_store                              # 不可变事件流（版本与审计�
 ├── event_id (PK, uuid)
 ├── tenant_id (FK, NOT NULL)             # 多租户行级隔离（RLS）
 ├── project_id (FK, NOT NULL)
+├── stream_id (text, NOT NULL)           # 事件流 ID，默认由 entity_ref 规范化得到，如 'chapter:<chapter_id>'
+├── stream_revision (int, NOT NULL)      # 同一 stream 内单调递增版本
 ├── kind (text, NOT NULL)                # 事件 kind（参考 §4 命名空间目录）
 ├── kind_version (int, NOT NULL, default 1)  # 该 kind 的 schema 版本号（用于 §6 演进）
 ├── actor_type (text)                    # 'system' | 'user' | 'director' | 'writer' | 'reviewer' | 'graphbuilder' | 'stylist'
@@ -48,9 +50,10 @@ event_store                              # 不可变事件流（版本与审计�
 ├── git_ref (text, nullable)             # 章节正文 commit SHA（如适用）
 ├── trace_id (text, nullable)            # 关联同一用户操作的多个事件
 ├── created_at (timestamptz, NOT NULL, default now())
--- 索引：(tenant_id, project_id, created_at desc) / (entity_ref) / (kind, kind_version) / (cause_event_id) / (trace_id)
+-- 唯一约束：unique(tenant_id, project_id, stream_id, stream_revision)
+-- 索引：(tenant_id, project_id, created_at desc, event_id desc) / (tenant_id, project_id, kind, created_at desc, event_id desc) / (tenant_id, cause_event_id) / (tenant_id, trace_id, created_at desc)
 -- 按 created_at 月分区（pg_partman）
--- 行级 RLS policy：USING (tenant_id = current_setting('app.tenant_id')::uuid)
+-- 行级 RLS policy：USING / WITH CHECK (tenant_id = current_setting('app.tenant_id', true)::uuid)
 ```
 
 ### 3.2 snapshots 表
@@ -61,11 +64,13 @@ snapshots                                # 按需快照（就近快照 + 后续�
 ├── tenant_id (FK, NOT NULL)
 ├── project_id (FK, NOT NULL)
 ├── entity_ref (jsonb, NOT NULL)
+├── entity_ref_hash (text, NOT NULL)     # 规范化 entity_ref 后的稳定 hash，用于索引 / 唯一约束
 ├── at_event_id (FK → event_store, NOT NULL)  # 快照对应的事件时间点
 ├── state (jsonb, NOT NULL)              # 该时间点的完整状态
 ├── snapshot_version (int, NOT NULL)     # 快照 schema 版本（独立于事件版本演进）
 ├── created_at (timestamptz, NOT NULL, default now())
--- 索引：(tenant_id, project_id, entity_ref, at_event_id desc)
+-- 唯一约束：unique(tenant_id, project_id, entity_ref_hash, snapshot_version, at_event_id)
+-- 索引：(tenant_id, project_id, entity_ref_hash, created_at desc)
 -- 行级 RLS policy 同 event_store
 ```
 
@@ -83,8 +88,8 @@ Phase 1 共 11 个命名空间，约 35 种 kind。
 | `chapter.status_changed` | status 切换（如 BACKLOG → DRAFTING） | `{ from_status, to_status, draft_substate? }` |
 | `chapter.draft_autosaved` | L2 服务端草稿 PATCH 成功 | `{ draft_revision, char_count_delta, session_id }`（**不记完整内容** §7） |
 | `chapter.draft_discarded` | 用户主动丢弃草稿 | `{ draft_revision, session_id }` |
+| `chapter.reverted` | 章节正文回撤到旧 git commit 或产生 revert commit | `{ from_git_ref, to_git_ref, reason?, previous_revision, next_revision }` |
 | `chapter.published` | L3 用户主动 commit 到 git | `{ git_ref, idempotency_key, commit_message, content_hash, change_size }` |
-| `chapter.reverted` | git checkout 旧版本 | `{ from_git_ref, to_git_ref, target_commit_sha }` |
 | `chapter.approved` | 用户审核通过 | `{ review_report_id }` |
 
 ### 4.2 outline.* / volume.* / rules.* / plotline.* — 结构化字段
@@ -125,7 +130,7 @@ Phase 1 共 11 个命名空间，约 35 种 kind。
 
 | kind | payload |
 |---|---|
-| `llm.stream_completed` | `{ call_id, total_chunks, total_tokens, completion_status }` |
+| `llm.stream_completed` | `{ call_id, total_chunks, total_tokens, cost_microunits, currency, completion_status }` |
 | `llm.error_occurred` | `{ call_id, error_kind: <9 类错误码，详见 llm-gateway-spec §4.2>, retry_count }` |
 
 ### 4.7 extension.* / stylist.* — 可插拔扩展 Agent
@@ -162,7 +167,14 @@ Phase 1 共 11 个命名空间，约 35 种 kind。
 | `inspiration.created` | `{ inspiration_id, project_id?, device_id, client_updated_at }` |
 | `inspiration.updated` | `{ inspiration_id, before_revision, after_revision, device_id, client_updated_at }` |
 | `inspiration.deleted` | `{ inspiration_id, device_id }` |
-| `inspiration.discarded_by_remote_newer` | `{ inspiration_id, discarded_content_hash, winner_revision, loser_device_id, loser_client_updated_at }`（last-write-wins 败方留痕） |
+| `inspiration.update_conflict_discarded` | `{ inspiration_id, discarded_content_hash, server_revision, discarded_device_id, client_updated_at, decision }`（revision 冲突败方留痕；客户端时间仅作弱信号） |
+
+### 4.x 项目删除 / 恢复事件
+
+| 事件 kind | 触发场景 | payload |
+|---|---|---|
+| `project.deleted` | 用户删除项目（soft delete） | `{ project_id, deleted_at, reason? }` |
+| `project.restored` | 用户或管理员恢复 soft-deleted 项目 | `{ project_id, restored_at }` |
 
 ## 5. 事件命名规约
 
@@ -173,7 +185,7 @@ Phase 1 共 11 个命名空间，约 35 种 kind。
 - **示例**：`chapter.published` / `graph.patch_merged` / `review.user_decided`
 - **不允许**：`chapter_published`（旧 snake_case）/ `chapterPublished`（驼峰）/ `chapter.publish`（现在式）
 
-**历史命名迁移**：所有 spec 中的 `graph_patch_*` / `chapter_metadata_updated` / `outline_node_updated` 等旧命名同步重命名为命名空间形式；该重命名作为 Phase 1 M1 编码期的代码任务，本 spec 的 §4 表是新命名的真相源。
+**命名真相源**：本 spec 的 §4 表是 EventStore `kind` 的唯一真相源；其它设计文档、API 契约、日志与前端订阅必须使用相同的命名空间形式。
 
 ## 6. Schema 演进策略
 

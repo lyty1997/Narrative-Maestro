@@ -1,4 +1,4 @@
-# Narrative Maestro 文档导航
+﻿# Narrative Maestro 文档导航
 
 > 文档体系按 **前后端分离 / 层级分离 / 模块分离** 三个维度组织。本 README 是文档地图；按你要找的内容跳到对应入口。
 
@@ -14,6 +14,8 @@ docs/
 ├── implementation-plan.md                 Phase 1 实施路线图（M1 详细任务 + M2-M5 PoR + sprint 模板）
 │
 ├── backend/                               后端
+│   ├── api/                               API 契约
+│   │   └── m1-api-contract.md             M1 API / DTO / 日志契约
 │   ├── agents/                            Agent 智能层
 │   │   ├── director-spec.md
 │   │   ├── writer-spec.md
@@ -59,6 +61,7 @@ docs/
 | Phase 1 要做什么 / 不做什么 | `phase1-scope.md` |
 | 这周 sprint 干哪些 task / 工日估算 | `implementation-plan.md` |
 | 系统总架构 / 模块清单 / 创作流程状态机 | `architecture.md` |
+| M1 API / DTO / SSE / 前后端日志契约 | `backend/api/m1-api-contract.md` |
 | Director / Writer / Reviewer / GraphBuilder / Stylist 的行为规范 | `backend/agents/<name>-spec.md` |
 | 上下文装配 / token 预算 / Layer A/B/C 治理 | `backend/services/context-orchestrator-spec.md` |
 | LLM 调用 / 流式 SSE / 五层兜底 / 路由表 | `backend/services/llm-gateway-spec.md` |
@@ -95,10 +98,23 @@ docs/
 每个 task 实现时严格对照对应 spec：
 
 - 实现某个 Agent → 对应 `backend/agents/<name>-spec.md`
+- 实现 M1 API / DTO / 前后端日志 → `backend/api/m1-api-contract.md`
 - 实现 LLM 调用 → `backend/services/llm-gateway-spec.md`
 - 写数据库迁移 → `backend/data/data-model.md` + `eventstore-spec.md`
 - 实现编辑器 → `frontend/editor-and-author-mode.md`
 - 处理并发冲突 → `cross-cutting/concurrency-w-plus.md`
 - 写错误处理 → `cross-cutting/i18n-and-error-codes.md`
 
-工程规范统一参考 `~/.claude/rules/*`（typescript-coding-rules / git-workflow / 并发资源安全 / 安全调度 / 中文规范等）。
+工程规范不放在 `docs/` 设计文档区，统一参考项目根目录 `codex-rules/`：
+
+- 通用工作流 → `codex-rules/rules/codex-workflow.md`
+- TypeScript 编码 → `codex-rules/rules/typescript-coding-rules.md`
+- TypeScript 测试 → `codex-rules/rules/typescript-testing-rules.md`
+- 并发与资源 → `codex-rules/rules/concurrency-resource-safety.md`
+- 工具失败处理 → `codex-rules/rules/tool-failure.md`
+
+
+
+
+
+

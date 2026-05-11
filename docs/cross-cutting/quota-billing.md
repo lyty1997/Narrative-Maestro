@@ -1,82 +1,59 @@
 # 计量与限额
 
-> 横切关注点 | 真相源 | 与 `../architecture.md §11.4` 模型成本策略 + `../backend/services/llm-gateway-spec.md §8` 实现规约 联动
+> 横切关注点 | 真相源 | 与 `../backend/services/llm-gateway-spec.md §8` + `../backend/data/data-model.md §1.0` 联动
 >
-> 本文档承载 Phase 1 计量 / 计费 / 限额的具体规则。`Quota Service`（架构 §4.2）按本文档规则消费 `quota_records` 与 `projects.monthly_cost_limit_usd`。
+> 本文档承载 Phase 1 计量 / 限额的具体规则。2026-05-11 修订后，M1 先做 **LLM 用量不可变流水 + 月度 reset**，不接真实支付、订阅或完整账单 UI。
 
 ---
 
-## 1. Token 计费粒度
+## 1. 核心原则
 
-每次成功（含 partial 失败）的 LLM 调用都按 token 类型 × 模型官方定价 × 平台加价系数计入 `CostRecord.cost_estimate`：
+- **唯一入口**：所有 LLM 调用必须走 `meteredLlmCall(input)`。业务代码、Agent、脚本都不能直接调用 provider SDK / fetch。
+- **流水是真相源**：`llm_usage_events` 只追加不覆盖，记录成功、失败、partial 失败的 token 与成本。它类似内核里的 append-only journal，后续账单、报表、排障都从这里回放。
+- **bucket 是缓存**：`quota_monthly_buckets` 只是月度聚合缓存，可从流水重算；修 bug 时允许清空重算，不允许把它当财务真相源。
+- **计量失败即调用失败**：如果 LLM 已返回但 usage ledger 写入失败，本次调用对上层视为失败，避免“资源被消耗但没有审计记录”。
 
-| Token 类型 | 计费系数（相对模型同类官方价） | 适用范围 | 说明 |
+## 2. Token 计费粒度
+
+每次 LLM 调用都按 token 类型 × 模型官方定价 × provider 加价系数折算为整数微货币单位：`cost_microunits bigint` + `currency = CNY`。换算规则：`¥1 = 1_000_000 microunits`，禁止使用 float。
+
+| Token 类型 | 计费系数 | 适用范围 | 说明 |
 |---|---|---|---|
-| `input_tokens` | × 1.0（按模型 input 官方价） | DeepSeek / Kimi / GLM | 全额计入 |
-| `output_tokens` | × 1.0（按模型 output 官方价，独立单价） | DeepSeek / Kimi / GLM | 全额计入 |
-| `cache_hit_tokens` | × 0.1（DeepSeek 上下文硬盘缓存命中折扣） | **仅 DeepSeek** | 来自 `prompt_cache_hit_tokens` 字段；命中即自动折扣 |
-| — | — | Kimi / GLM | 当前无公开 prompt cache 接口；按 input 全额计费 |
+| `input_tokens` | × 1.0 | DeepSeek / Kimi / GLM / mock | 按实际执行模型 input 单价 |
+| `output_tokens` | × 1.0 | DeepSeek / Kimi / GLM / mock | 按实际执行模型 output 单价 |
+| `cache_hit_tokens` | × 0.1 | 仅 DeepSeek | 来自 `prompt_cache_hit_tokens`；Kimi / GLM 当前按 0 |
+| `cache_creation_tokens` | × 1.0 | 预留 | M1 先记录字段，后续按 provider 明细校准 |
 
 附加规则：
-- **Provider 加价系数**：中转站可能 ≠ 官方，按 `ProviderPool` 配置的 `cost_multiplier` 叠加（详见 `../backend/services/llm-gateway-spec.md §7`）
-- **失败请求 partial token**：仍计入（部分 provider 即使失败也扣 token，不豁免——与 `../backend/services/llm-gateway-spec.md §4` 错误处理矩阵一致）
-- **BYOK Phase 1 不开放**：所有用户走平台 key 池，按官方 API 定价模式收费；BYOK 仅运维内部使用，不在用户账单体现（Phase 2 评估开放）
-- **三家定价对照**（截至 2026-04 公开报价，仅供 cost_estimate 计算参考；以实际 API 返回为准）：
-  - DeepSeek-V3：input ¥0.5/M（缓存命中 ¥0.1/M）/ output ¥1.5/M
-  - DeepSeek-R1：input ¥1/M（缓存命中 ¥0.2/M）/ output ¥4/M
-  - Kimi-v1-128k：input ¥60/M / output ¥60/M
-  - Kimi-v1-32k：input ¥24/M / output ¥24/M
-  - Kimi-v1-8k：input ¥12/M / output ¥12/M
-  - GLM-4-plus：input ¥50/M / output ¥50/M
-  - GLM-4：input ¥0.5/M / output ¥0.5/M
-  - GLM-4-flash：免费（限速）
+- 中转站按 `ProviderPool.cost_multiplier` 叠加。
+- 失败请求的 partial token 仍计入流水。
+- 自动降级按实际执行模型计价，不按用户请求模型计价。
+- BYOK Phase 1 不开放给客户；运维内部 key 不影响用户侧计量结构。
 
-## 2. 降级模型计价
+## 3. 月度 reset 与限额
 
-自动降级（架构 §11.4，**仅家族内**）触发时按**实际执行模型**计价：
+M1 只实现月度 period：`period_month = 用户 timezone 对齐后的当月 1 日`。
 
-- 用户请求 `kimi-v1-128k` 但实际跑 `kimi-v1-32k` → 按 32k 单价收
-- 用户请求 `deepseek-reasoner` 但实际跑 `deepseek-chat` → 按 V3 单价收
-- 用户请求 `glm-4-plus` 但实际跑 `glm-4-flash` → 按 flash 单价收（实际免费）
-- 理由：用户没拿到原模型输出质量，按原模型收费有欺骗感
-- `EventStore.llm.call_succeeded` 事件含 `fallback_path` 字段（来源模型 → 实际模型链），财务对账可追溯
-- 边界：Phase 1 不做"按要求模型给折扣补偿"——降级即降级实价；不跨家族降级（避免家族切换的 prompt 适配差异引入额外失败）
-
-## 3. 软上限触发动作
-
-四类配额，**软**vs**硬**清晰区分：
-
-| 配额对象 | 类型 | 触发动作 |
+| 对象 | M1 行为 | 后续演进 |
 |---|---|---|
-| **用户日 token 软上限**（`quota_records` period='daily'） | 软 | 50% 无提示 / 80% toast 提示 / 100% 阻塞 LLM 调用 + 弹对话框（"今日额度已用完，请明天再试 / 联系客服增加配额"）。**不允许用户自助突破**（防滥用）。次日 00:00（按用户 timezone）自动 reset |
-| **项目月度成本上限**（`projects.monthly_cost_limit_usd`，用户主动设置） | 软 | 80% toast / 100% 阻塞 LLM 调用 + 弹对话框（增加上限 / 暂停项目）。用户可项目设置面板自助调整 $0-$200 区间，超 $200 联系客服。每月 1 日 00:00（按用户 timezone）reset |
-| **项目数上限**（`quota_records.projects_count`） | 硬 | 阻塞「新建项目」动作；已有项目继续可用 |
-| **存储上限**（`quota_records.storage_bytes`） | 硬 | 阻塞「新建章节 / commit」动作；已有内容只读保留 |
+| 用户月度 token | 从 `llm_usage_events` 聚合到 `quota_monthly_buckets(scope='user')`；超过占位上限时阻塞新 LLM 调用 | 日配额、80% toast、跨项目成本预警后补 |
+| 项目月度成本 | 从流水聚合到 `quota_monthly_buckets(scope='project')`；超过 `projects.monthly_cost_limit_microunits` 时阻塞项目内新 LLM 调用 | `/billing` 页面与用户自助调额后补 |
+| 项目数 / 存储 | M1 保留 schema 和常量，不做完整阻塞链 | 内测稳定化阶段补 |
+
+内测期占位：
+- 用户月度 input token：500K
+- 用户月度 output token：100K
+- 项目月度成本上限默认：¥30 / 项目
+- 项目数上限：5 个 / 用户
+- 存储上限：500 MB / 用户
 
 ## 4. 存量保留原则
 
-任何上限触发**都不删除已生成内容**：
-- 章节正文（git）/ 草稿（draft_content_temp）/ 大纲细纲 / 图谱 / EventStore 事件 / 版本历史，全部保留
-- 仅阻塞"产生新消耗"的动作（LLM 调用 / 新建 / commit）
-- 用户解封额度后可继续
+任何上限触发都不删除已生成内容：章节正文、草稿、大纲、图谱、EventStore、Git 版本历史全部保留。限额只阻塞“产生新消耗”的动作，例如 LLM 调用、新建章节或 commit。
 
-## 5. 内测期配额占位
+## 5. 关联文档
 
-| 配额 | 占位值 | 备注 |
-|---|---|---|
-| 用户日 token 软上限 | input 500K + output 100K | 约可生成 3-5 章 Kimi-128k 级内容 |
-| 项目数上限 | 5 个 / 用户 | 防止滥用占用资源 |
-| 存储上限 | 500 MB / 用户 | 章节正文 git 压缩后远低于此 |
-| 项目月度成本上限默认 | ¥30 / 项目 | 用户可自助调整 ¥0-¥300（DeepSeek + Kimi + GLM 单价远低于 Claude，¥30 已够生成 30+ 章） |
-
-> 上述占位均标注「内测期 placeholder, MVP 后真实数据校准」；MVP 完成后按内测用户实际消耗校准 + 拆分付费档位。Phase 1 不上线收费，仅计量 + 限额防滥用。
-
----
-
-## 6. 关联文档
-
-- `../architecture.md §4.2` — Quota Service 服务声明
-- `../architecture.md §11.4` — 成本与可见性策略（实时监控 / 聚合视图 / 自动降级）
-- `../backend/services/llm-gateway-spec.md §8` — Token 与成本监控的实现规约
-- `../backend/data/eventstore-spec.md` — `cost.threshold_reached` 等计量事件
-- `../archive/progress.md` — 2026-04-27 P1-3 决议时间线
+- `../backend/data/data-model.md` — `llm_usage_events` / `quota_monthly_buckets` schema
+- `../backend/services/llm-gateway-spec.md §8` — `meteredLlmCall` 与 Gateway 计量契约
+- `../phase1-scope.md §1.4` — 业务优先实施原则
+- `../archive/progress.md` — 进度日志

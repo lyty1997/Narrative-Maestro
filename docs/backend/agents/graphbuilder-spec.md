@@ -1,6 +1,6 @@
 # GraphBuilder Agent — 行为规范文档
 
-> 版本：v0.1-draft | 日期：2026-04-25 | 状态：讨论中
+> 版本：v1.0 | 日期：2026-05-08 | 状态：已确认（用户决议落地）
 >
 > 依赖文档：`docs/architecture.md`、`docs/backend/agents/reviewer-spec.md`、`docs/backend/agents/director-spec.md`、`docs/backend/services/context-orchestrator-spec.md`
 
@@ -102,7 +102,7 @@ GB -> GB : 主归属 plotline 候选推断\n结合细纲 + 已有 plotline 列�
 
 GB -> Pending : 写入 pending_patch\nby_type 分段 + relationships
 Pending --> GB : patch_id
-GB -> ES : 写入 graph_patch_created 事件
+GB -> ES : 写入 graph.patch_created 事件
 GB -> Context : closeTask(task_id, success)
 GB --> Director : pending_patch_id
 @enduml
@@ -285,7 +285,7 @@ interface PendingPatch {
 
   metadata: {
     extraction_model: string;       // 抽取使用的 LLM 模型 ID
-    extraction_event_id: string;    // EventStore 中对应的 graph_patch_created 事件 ID
+    extraction_event_id: string;    // EventStore 中对应的 graph.patch_created 事件 ID
     requires_review_count: number;  // requires_review=true 的条目总数（供 Reviewer 优先排序）
     partial_segments?: string[];    // 输出 schema 不齐的段（如 ['plot_events']）
     alignment_warning?: boolean;    // 对齐冲突过多时设 true
@@ -364,9 +364,9 @@ interface RelationshipDelta {
 
 | 状态变更 | 触发 | EventStore 事件 |
 |---|---|---|
-| 创建（pending） | GraphBuilder 完成抽取 | `graph_patch_created` |
-| pending → merged | 用户 APPROVED 章节后 Director 触发 | `graph_patch_merged`（带 `cause_event_id` 指向 `chapter_approved`） |
-| pending → discarded | 章节进入 REVISING / BLOCKED | `graph_patch_discarded` |
+| 创建（pending） | GraphBuilder 完成抽取 | `graph.patch_created` |
+| pending → merged | 用户 APPROVED 章节后 Director 触发 | `graph.patch_merged`（带 `cause_event_id` 指向 `chapter.approved`） |
+| pending → discarded | 章节进入 REVISING / BLOCKED | `graph.patch_discarded` |
 
 merge 是原子操作（PG 事务 + AGE 图写入），由 Knowledge Graph Service 承担：
 
@@ -410,7 +410,7 @@ GraphBuilder 的输出严格遵循 `../../architecture.md §7.0 证据链驱动�
 
 - 用户在 IMPORT_ANALYSIS 阶段确认导入结果后，Director 一次性触发所有导入 patch 合并
 - 合并失败的 patch（如对齐冲突、跨 patch 引用断裂）保留为 `pending`，提示用户分批处理
-- 导入 patch 的 EventStore 事件 `kind = 'graph_patch_merged'`，`cause_event_id` 指向 `import_analysis_confirmed`
+- 导入 patch 的 EventStore 事件 `kind = 'graph.patch_merged'`，`cause_event_id` 指向 `import.analysis_confirmed`
 
 Phase 2 的 NARM-6 会做"导入语义重建的文件级子 agent 并发"——每个文件交给一个子抽取器并行处理，最后合并 patch。Phase 1 的导入 patch schema 已经为此预留（每个 patch 自带 `source` 与文档来源标识）。
 

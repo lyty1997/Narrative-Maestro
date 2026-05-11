@@ -1,6 +1,6 @@
-# Narrative Maestro — Phase 1 实施路线图
+﻿# Narrative Maestro — Phase 1 实施路线图
 
-> 版本：v0.1 | 日期：2026-04-27 | 状态：M1 已细化 / M2-M5 PoR 粒度，临近时再细化
+> 版本：v0.2 | 日期：2026-05-11 | 状态：业务优先路线已确认 / M1 改为 schema + tenant + metering 先行
 >
 > 本文档承接 `phase1-scope.md` 的范围决议，把它落地为**周级 sprint 可执行的任务清单**。范围争议回 `phase1-scope.md` 翻硬边界；编码迭代看本文档。
 
@@ -19,6 +19,48 @@
 - **每周一**：sprint 计划会议时检查上周完成项 + 调整本周排期 + 更新风险登记册
 - **每个 M 启动前**：把当前 M 的 PoR 粒度细化到任务粒度（参考 §4 M1 粒度模板）
 - **遇到范围变更**：先改 `phase1-scope.md`，再回头更新本文档
+
+---
+
+## 0.5 业务优先修订（覆盖旧 M1 后端框架优先路线）
+
+2026-05-11 用户确认：M1 不再先搭完整服务框架，而是先写不可逆业务地基。旧 §4 中自研 Auth、i18n、完整 CI/监控等任务视为后移或替换；实现时以本节和 `phase1-scope.md §1.4` 为准。
+
+### 0.5.1 第一层：第一天必须做对
+
+- **数据库 schema**：NextAuth / Auth.js 表、`tenants`、`tenant_members`、`projects`、`chapters`、`chapter_versions`、`llm_usage_events`、`quota_monthly_buckets`。
+- **计量入口**：所有 LLM 调用必须走 `meteredLlmCall`；usage 写入失败则本次 LLM 调用失败，避免“用了但没记账”。
+- **租户隔离**：业务代码必须显式传 `TenantContext = { tenantId, userId }`；所有业务表第一版带 `tenant_id`。
+
+### 0.5.2 第一周任务表
+
+| 时间 | 任务 | DoD |
+|---|---|---|
+| Day 1 | 更新 `phase1-scope.md` / 本文档 / `data-model.md` / `quota-billing.md` / `llm-gateway-spec.md` | 真相源明确 NextAuth、usage ledger、monthly bucket、i18n 后移 |
+| Day 1-2 | 落核心 schema 与 migration SQL | `llm_usage_events` 为不可变流水；`quota_monthly_buckets` 可由流水重算 |
+| Day 3 | 实现最小 `TenantContext` 与租户目录 | 登录用户可映射到默认 tenant；跨租户读取返回空 |
+| Day 4 | 实现 LLM 用量流水与 `meteredLlmCall` | mock provider 与真实 provider 后续共用同一计量路径 |
+| Day 5 | 实现作品 / 章节最小 CRUD 服务 | 创建作品、创建章节、读取章节均强制 tenant 过滤 |
+
+### 0.5.3 12 周路线
+
+| 阶段 | 时间 | 交付 |
+|---|---:|---|
+| W1 | 2026-05-18 至 05-22 | 业务地基：schema、tenant、usage ledger、NextAuth 接入边界 |
+| W2 | 2026-05-25 至 05-29 | 作品/章节核心 CRUD，章节状态字段，基础草稿保存 |
+| W3 | 2026-06-01 至 06-05 | LLM metering wrapper，mock/DeepSeek 调用，token 月度配额 |
+| W4 | 2026-06-08 至 06-12 | Director 最小对话、作品灵感记录、简化大纲 |
+| W5 | 2026-06-15 至 06-19 | Writer 单章生成、章节草稿落库、用量记录闭环 |
+| W6 | 2026-06-22 至 06-26 | Reviewer textual、APPROVED 状态、最小端到端演示 |
+| W7-W8 | 2026-06-29 至 07-10 | 图谱/审核增强：GraphBuilder pending、Reviewer 9 维第一版 |
+| W9-W10 | 2026-07-13 至 07-24 | Stylist 或导入路径二选一，依据前 6 周验证结果决定 |
+| W11-W12 | 2026-07-27 至 08-07 | 成本视图、月度 reset、最小运维脚本、内测前稳定化 |
+
+### 0.5.4 明确后移
+
+- 自研 Auth Service、邮箱验证、密码 hash、session 生命周期。
+- 完整 i18n 框架、RBAC、管理后台、完善监控告警、完整自动化测试体系。
+- 支付 / 订阅：微信支付、支付宝、Stripe 均不进入 M1；收费验证后直接接官方 SDK 或简单月度订阅逻辑。
 
 ---
 
@@ -146,10 +188,10 @@ Track 标识：
   DoD：`pnpm install` 成功；根 `pnpm typecheck && pnpm lint` 通过；commit 触发 lint-staged
   风险：—
 
-- [ ] **M1.A.02** Hono 项目骨架 + 错误码契约（1 PD）
-  描述：apps/api Hono app + 健康检查 `GET /healthz` + 全局 `app.onError` + `AppError(code, params, httpStatus, logMessage?)` 类（按 `cross-cutting/i18n-and-error-codes.md §3`）
+- [ ] **M1.A.02** Hono 项目骨架 + 错误码 / 日志契约（1 PD）
+  描述：apps/api Hono app + 健康检查 `GET /healthz` + 全局 request_id / trace_id middleware + 结构化 JSON logger + 全局 `app.onError` + `AppError(code, params, httpStatus, logMessage?)` 类（按 `backend/api/m1-api-contract.md` 与 `cross-cutting/i18n-and-error-codes.md §3`）
   依赖：M1.A.01
-  DoD：`/healthz` 返 200；故意抛 `AppError('chapter.not_found', ...)` 接口返回 `{error_code, params}` 不含中文
+  DoD：`/healthz` 返 200；所有 API 响应带 `request_id` / `trace_id`；故意抛 `AppError('chapter.not_found', ...)` 接口返回 `{error_code, params, request_id, trace_id}` 不含中文；后端日志有 `api.request_started/completed/failed`
   风险：—
 
 - [ ] **M1.A.03** docker-compose dev 数据层（1 PD）
@@ -162,7 +204,7 @@ Track 标识：
   描述：选用 Drizzle ORM + drizzle-kit；建 initial migration 含 users / tenants / tenant_members 三张表（schema 按 `backend/data/data-model.md §1.0`）
   依赖：M1.A.03
   DoD：`pnpm db:migrate` 落表；`pnpm db:rollback` 回滚成功
-  风险：选 Drizzle vs Kysely — 默认 Drizzle（zod schema 派生 + migration 一体），决策记 ADR
+  风险：已决策选 Drizzle ORM + drizzle-kit；AGE Cypher / RLS session setup / 少量 PG 特性通过受控 raw SQL 封装在白名单模块，业务层统一走 typed Repository / Service 方法
 
 - [ ] **M1.A.05** Auth Service（3 PD）
   描述：注册（邮箱验证邮件用 Maildev mock）+ 登录（邮箱或用户名）+ argon2 密码 hash + Session cookie + CSRF middleware；session 存 Valkey
@@ -207,10 +249,10 @@ Track 标识：
   风险：Gitea API 限流 — 接 retry 中间件
 
 - [ ] **M1.A.12** LLM Gateway 简化版（3 PD）
-  描述：`callStream({ task_kind, messages, model? })` SSE chunk 流式；**内部用 LiteLLM 适配 OpenAI 兼容协议**；M1 仅接 DeepSeek-V3 官方（性价比最高，便于开发期省钱）；基础 retry（429 / 网络错误指数退避）；**不做**五层兜底 / 切 provider / 完整路由表（留 M3，含家族内降级 / Kimi / GLM 接入）
-  依赖：M1.A.02；DeepSeek key ready；`litellm` npm 包安装
+  描述：`callStream({ task_kind, messages, model? })` SSE chunk 流式；**内部用 TypeScript 原生 OpenAI-compatible adapter + fetch 调用 provider**；M1 仅接 DeepSeek 官方 OpenAI-compatible API（性价比高，便于开发期省钱）；基础 retry（429 / 网络错误指数退避）；**不做**五层兜底 / 切 provider / 完整路由表（留 M3，含家族内降级 / Kimi / GLM 接入）
+  依赖：M1.A.02；DeepSeek key ready；Node.js 原生 fetch / Web Streams 可用
   DoD：调用返回 SSE 流；usage 字段（含 `prompt_cache_hit_tokens`）记到 EventStore `llm.stream_completed`；429 自动 retry 1 次
-  风险：key 没到位先用 mock provider（写好 LiteLLM 兼容接口规约后续切真）；LiteLLM TS SDK 若不稳定可降级为直接 fetch OpenAI 兼容协议
+  风险：key 没到位先用 mock provider（按 OpenAI-compatible request / SSE response 契约模拟）；provider 兼容细节集中封装在 ProviderAdapter，必要时后续接 LiteLLM Proxy 或 New API 类中转站作为外部 adapter
 
 ### 4.2 Track B — 核心 Agent 骨架（12 PD）
 
@@ -261,9 +303,9 @@ Track 标识：
   风险：—
 
 - [ ] **M1.C.03** ApiError + 全局错误处理（1 PD）
-  描述：`src/api/errors.ts::ApiError(errorCode, params, httpStatus, logMessage?)` + 全局 fetch wrapper 解析后端 `{error_code, params}` 转 ApiError；toast 显示 `t(error.errorCode, error.params)`
+  描述：`src/api/errors.ts::ApiError(errorCode, params, httpStatus, requestId, traceId, logMessage?)` + 全局 fetch wrapper 生成 / 传递 `trace_id`、解析后端 `{error_code, params, request_id, trace_id}` 转 ApiError；toast 显示 `t(error.errorCode, error.params)` 并可附错误编号
   依赖：M1.C.02 / M1.A.02
-  DoD：后端故意抛 `chapter.not_found` 前端 toast 显示中文「章节不存在」
+  DoD：后端故意抛 `chapter.not_found` 前端 toast 显示中文「章节不存在」；前端日志有 `api.request_started/completed/failed`；409 冲突能读取 `current`；API 层无中文字符串
   风险：—
 
 - [ ] **M1.C.04** 登录注册页 + 路由守卫（2 PD）
@@ -366,7 +408,7 @@ Track 标识：
 | M2.B.04 | 规则化 metrics 度量引擎（节奏 / 一致性等独立度量） | 3 PD | M2.B.03 |
 | M2.B.05 | Director 独立核验（resolveEvidence + computeMetrics + 反质询 + 熔断器） | 4 PD | M2.B.04 |
 | M2.B.06 | Story Arc 摘要（Reviewer 自动标注 + Arc 结束生成 + 中途增量） | 3 PD | M2.B.03 |
-| M2.C.01 | 图谱可视化页（vis.js 静态力导向 + 节点点击定位回大纲 / 章节） | 4 PD | M2.A.05 |
+| M2.C.01 | 图谱可视化页（sigma.js + graphology 静态力导向 + 节点点击 / 邻居高亮 / 搜索定位 / 回跳大纲或章节） | 4 PD | M2.A.05 |
 | M2.C.02 | KG 阶段完整工作台（卷结构 / plotline / 人物 / 势力 4 区块）— 完全只读 | 3 PD | M2.A.05 |
 | M2.C.03 | Reviewer 9 维报告渲染 + 折叠面板 + 证据点击跳源头 | 3 PD | M2.B.02 |
 | M2.C.04 | 用户介入路径 UI（手动换模型 / 跳过 / 稍后重试 + Director 决策入口） | 2 PD | M2.B.05 |
@@ -415,7 +457,7 @@ Track 标识：
 | M4.C.01 | 导入分析确认页（解析结果 + 缺失项 + 用户决策 UI） | 4 PD | M4.A.03 |
 | M4.C.02 | 移动端响应式简化 UI（项目列表 + 章节阅读 + 审核报告 + Director 决策） | 5 PD | M3 完成 |
 | M4.C.03 | 灵感记录页（移动端优先，自由文本 + 离线本地缓存）+ inspirations 表 | 3 PD | — |
-| M4.C.04 | 灵感离线合并（last-write-wins + 一次性 toast）+ pending_sync 队列 | 3 PD | M4.C.03 |
+| M4.C.04 | 灵感离线合并（revision 冲突处理 + 轻量用户确认）+ pending_sync 队列 | 3 PD | M4.C.03 |
 | M4.C.05 | 项目操作日志页（基于 EventStore 渲染时间线 + 折叠 + 搜索） | 3 PD | M3 完成 |
 | M4.D.01 | M4 e2e 追加（导入 docx → 重建 → 跳到 WRITING 阶段） | 2 PD | 全部 |
 
@@ -430,9 +472,9 @@ Track 标识：
 | 编号 | 任务 | 估工日 | 依赖 |
 |---|---|---|---|
 | M5.A.01 | Quota Service（4 类配额 + 软硬区分 + 存量保留原则） | 4 PD | M4 完成 |
-| M5.A.02 | quota_records 表 + 4 类 token 分项 + cost_consumed_usd 字段 | 2 PD | M5.A.01 |
+| M5.A.02 | `llm_usage_events` 报表查询 + `quota_monthly_buckets` 重算脚本 | 2 PD | M5.A.01 |
 | M5.A.03 | LLM Gateway 计费集成（4 类 token 系数 + 降级实价 + provider cost_multiplier） | 3 PD | M5.A.01 |
-| M5.A.04 | 内测期配额占位数值落配置（input 500K + output 100K / 5 项目 / 500MB / $20） | 1 PD | M5.A.01 |
+| M5.A.04 | 内测期配额占位数值落配置（input 500K + output 100K / 5 项目 / 500MB / 项目月成本 ¥30） | 1 PD | M5.A.01 |
 | M5.A.05 | 项目数据包导出 zip（git bundle + JSON + meta head + SSE 流式） | 3 PD | M3 完成 |
 | M5.A.06 | DOCX 单章 / 整卷导出（docx lib 服务端生成 + AI 生成标识注入） | 3 PD | M4.A.07 |
 | M5.A.07 | PostHog 自托管 + 埋点 SDK 接入（仅元数据，不含用户内容） | 3 PD | — |
@@ -488,7 +530,7 @@ Track 标识：
   阻塞原因：DeepSeek API key 充值未到账
   解除条件：运维确认 deepseek_official key 入库 + 测试调用通过
   预计解除：2026-05-02
-  临时绕开：先用 mock provider 推进 LiteLLM 接口契约
+  临时绕开：先用 mock provider 推进 OpenAI-compatible ProviderAdapter 接口契约
 ```
 
 ### 9.4 范围变更流程（关联 phase1-scope.md §8）
@@ -526,7 +568,7 @@ Track 标识：
 | `architecture.md` | 架构真相源 — task 描述里所有"按 §X.Y 实现"指的都是 architecture.md（除非另注 spec） |
 | `*-spec.md`（director / writer / reviewer / graphbuilder / stylist / context-orchestrator / llm-gateway / eventstore） | Agent / 服务行为规约 — 实现时严格对照对应 spec |
 | `progress.md` | 进度日志 — 每周 retro 后追加；本文档维护 task 实时状态，progress 维护"已发生的事" |
-| `CLAUDE.md` / `~/.claude/rules/*` | 工程规范 — typescript-coding-rules / git-workflow / 并发资源安全 / 安全调度 etc，每个 task 实现期对照执行 |
+| `AGENTS.md` / `codex-rules/rules/*` | Codex 工程规范 — codex-workflow / typescript-coding-rules / typescript-testing-rules / git-workflow / 并发资源安全 / 工具失败处理等，每个 task 实现期对照执行 |
 
 ---
 
@@ -565,5 +607,3 @@ W6 (联调 + 冒烟)
 
 > 关键路径：A.01 → A.04 → A.07 → B.01 → B.03 → C.09 → D.04（共约 16 PD 串行最长链）
 > 缓冲位：W6 留出 1 周专门吸收延迟与 bug 修复
-
-

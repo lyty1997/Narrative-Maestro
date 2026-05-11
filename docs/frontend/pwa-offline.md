@@ -1,4 +1,4 @@
-# PWA 离线支持
+﻿# PWA 离线支持
 
 > 前端模块 | 真相源 | 与 `../architecture.md §10.9` 顶层指针 + `editor-and-author-mode.md` §10.8.3 三层保护 联动
 >
@@ -26,9 +26,11 @@ Phase 1 必须支持作者**离线创作**（覆盖高铁 / 航班 / 网络抖�
 ### 2. 技术栈
 
 - **PWA 框架**：next-pwa（Next.js App Router 适配）
-- **离线数据存储**：IndexedDB（用 `idb` 或 `Dexie.js` 封装；localStorage 5-10MB 容量不够装多章正文）
+- **离线数据存储**：IndexedDB（用 `Dexie.js` 封装；localStorage 5-10MB 容量不够装多章正文）
 - **后台同步**：Service Worker + Background Sync API
 - **应用 shell 缓存**：Workbox（HTML / JS / CSS / 字体的 stale-while-revalidate 策略）
+
+**Dexie.js 决议**：Phase 1 离线数据不是简单 key-value，而是本地小型数据库 + 同步队列。Dexie.js 负责浏览器本地 schema、版本升级、索引查询、批量读写和 `pending_sync` 队列存取；不启用 Dexie Cloud，不引入第三方同步服务。同步协议仍由本项目后端 API + Background Sync 控制。`idb` 不作为默认封装。
 
 ### 3. 同步流程
 
@@ -66,12 +68,12 @@ Phase 1 必须支持作者**离线创作**（覆盖高铁 / 航班 / 网络抖�
 
 ### 6. 灵感离线编辑合并策略
 
-灵感记录（`inspirations` 表）是 append-only 数据流，与章节正文的"精雕细琢"不同——多端冲突走 **last-write-wins，不做手动合并 UI**：
+灵感记录（`inspirations` 表）是 append-only 数据流，与章节正文的"精雕细琢"不同。客户端时间不可信，只能作为弱信号；跨设备冲突以服务端 `revision`、服务端接收顺序和必要的用户确认为主，不用 `client_updated_at` 直接裁决胜负。
 
 | 场景 | 处理 |
 |---|---|
 | 多端同时**新增**灵感 | 各自 INSERT 独立 record（id 客户端用 UUIDv7 生成保证全局唯一），无冲突 |
-| 多端同时**修改**同一条（UPDATE 冲突 = `revision` mismatch） | 比较 `client_updated_at`：客户端较新 → 客户端胜（覆盖服务端）；服务端较新 → 放弃客户端 + 写 EventStore `inspiration.discarded_by_remote_newer`（含 `discarded_content_hash` + `winner_revision`） |
+| 多端同时**修改**同一条（UPDATE 冲突 = `revision` mismatch） | 不信任 `client_updated_at` 做跨设备裁决；服务端返回当前版本并记录冲突，默认保留服务端版本，必要时提示用户确认覆盖；败方写 EventStore `inspiration.update_conflict_discarded`（含 `discarded_content_hash` + `server_revision` + `decision`） |
 | 离线**删除** + 服务端有更新 | 联网同步时一次性 toast「该灵感已在另一设备 X 分钟前修改，是否仍要删除？」`[确认删除]` / `[保留远端版本]`；用户决策 |
 | 离线**新增 + 删除**同一条（同设备） | 操作合并为 noop，不进队列 |
 
@@ -81,18 +83,18 @@ Phase 1 必须支持作者**离线创作**（覆盖高铁 / 航班 / 网络抖�
 - `content` (text，自由文本)
 - `tags` (jsonb)
 - `device_id` (text，设备指纹)
-- `client_updated_at` (timestamp，客户端本地修改时间，用于跨端比较)
+- `client_updated_at` (timestamptz，客户端本地修改时间，仅用于同设备队列排序 / UI 提示 / 排障弱信号，不用于跨设备强判定)
 - `revision` (int，行级乐观锁，与 W+ 方案一致)
 - `created_at` / `updated_at` (服务端时间戳)
 
 **前端实现**（IndexedDB pending_sync 队列）：
-- 离线操作：`{ op: 'create' | 'update' | 'delete', record, client_updated_at }` 入队
-- 联网恢复后：按队列顺序 PATCH 服务端 `/inspirations/{id}`；服务端按本节规则 resolve
-- **不做手动合并冲突弹窗**（与章节正文的多 tab 冲突 UI `editor-and-author-mode.md` 区分）——灵感不值得让用户花精力 resolve
+- 离线操作：`{ op: 'create' | 'update' | 'delete', record, client_updated_at, idempotency_key }` 入队
+- 联网恢复后：按同设备队列顺序 PATCH 服务端 `/inspirations/{id}`；服务端以接收时间、revision、idempotency_key 和必要的用户确认为准 resolve
+- **不做复杂手动合并 UI**（与章节正文的多 tab 冲突 UI `editor-and-author-mode.md` 区分）——灵感不做逐字 merge；必要时只给“保留服务端 / 确认覆盖”这种轻量决策
 
 **EventStore 事件**：
 - `inspiration.created` / `inspiration.updated` / `inspiration.deleted`
-- `inspiration.discarded_by_remote_newer`（last-write-wins 败方留痕，便于审计与可选恢复）
+- `inspiration.update_conflict_discarded`（revision 冲突败方留痕，便于审计与可选恢复）
 
 
 
@@ -103,3 +105,4 @@ Phase 1 必须支持作者**离线创作**（覆盖高铁 / 航班 / 网络抖�
 - `../cross-cutting/concurrency-w-plus.md` — 后台同步遇到 revision 冲突时走 W+ 方案
 - `../backend/data/eventstore-spec.md §4.10` — `inspiration.*` 命名空间（4 事件）
 - `../archive/progress.md` — 2026-04-27 P2-2 灵感离线合并决议
+

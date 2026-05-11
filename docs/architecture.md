@@ -1,6 +1,6 @@
-# Narrative Maestro — 产品架构设计文档
+﻿# Narrative Maestro — 产品架构设计文档
 
-> 版本：v0.3-draft | 日期：2026-03-31 | 状态：讨论中
+> 版本：v1.0 | 日期：2026-05-08 | 状态：已确认（用户决议落地）
 >
 > 关联文档：`docs/backend/agents/director-spec.md`、`docs/backend/agents/reviewer-spec.md`
 
@@ -90,7 +90,7 @@ Phase 1 的核心目标是：
 
 系统自上而下分为四层：前端交互层、API 网关层、Agent 编排与核心服务层、数据层。前端只通过 REST 与 WebSocket 与后端对话；API 网关是所有入站请求的单一入口，承担鉴权、限流与会话、多租户上下文注入；Agent 编排层只包含业务角色，不直接落盘；所有持久化、模型接入、图谱访问、上下文装配、版本与事件溯源都收敛到核心服务层，由它统一与数据层交互。这样的分层让"业务角色"与"基础设施"解耦，Agent 侧换模型、换实现不影响数据一致性与版本能力。
 
-**SaaS 形态的多租户隔离**：所有 PG 表带 `tenant_id UUID NOT NULL` 字段，启用 PostgreSQL Row-Level Security (RLS)；每个 request 在 Auth Service 鉴权后由 API Gateway 设置 `app.tenant_id` session 变量，PG 的 RLS policy 自动给所有查询注入 tenant filter。**双重防御**：数据库层 RLS（硬约束）+ ORM Repository 层强制注入 tenant_id（业务层显式约束）。即使代码 bug 漏写 filter，PG 也会兜底。
+**SaaS 形态的多租户隔离**：所有业务表带 `tenant_id UUID NOT NULL` 字段，启用 PostgreSQL Row-Level Security (RLS)；每个 request 先由 NextAuth / Auth.js 确认登录态，再由业务层解析 `TenantContext = { tenantId, userId }` 并在 Repository 事务边界设置 `app.tenant_id` / `app.user_id`。**双重防御**：数据库层 RLS（硬约束）+ Repository 层强制注入 tenant_id（业务层显式约束）。即使代码 bug 漏写 filter，PG 也会兜底。
 
 数据层采用 **PostgreSQL + Apache AGE + Valkey + Git 仓库（Gitea）**的组合：PostgreSQL 承担关系、文档（JSONB）与图（AGE 扩展）三种形态的持久化，是唯一的单主数据库；Valkey 作为缓存；每个项目的章节正文则落在 Gitea 服务的独立 git 仓库里，与 PostgreSQL 通过 `git_ref`（commit SHA）对齐。该组合的许可全部商业友好（PostgreSQL License / Apache 2.0 / BSD-3 / Gitea Apache 2.0），SaaS 与自托管两条路径都打开，同时单主库显著简化了运维与跨实体事务。
 
@@ -109,7 +109,7 @@ package "用户浏览器" as Browser {
 }
 
 package "Hono 后端 (TypeScript)" as Backend {
-  [API Gateway\nAuth / Rate Limit / Session\n+ tenant_id 注入] as Gateway
+  [API Gateway\nNextAuth Session / Rate Limit\n+ tenant_id 注入] as Gateway
 
   package "核心 Agent (4)" as CoreAgents {
     [Director]
@@ -129,7 +129,7 @@ package "Hono 后端 (TypeScript)" as Backend {
   }
 
   package "核心服务层" as CoreServices {
-    [Auth Service\n(用户系统 + Session)] as Auth
+    [Auth Adapter\n(NextAuth / Auth.js)] as Auth
     [Tenant Service\n(多租户 + RLS 上下文)] as Tenant
     [Extension Registry\n(可插拔 Agent 注册)] as ExtReg
     [Project Service]
@@ -170,7 +170,7 @@ CoreServices --> DataLayer
 
 ### 3.2 开源能力复用原则
 
-Phase 1 不优先自研通用模型路由底座，而是优先复用成熟开源框架（如 **LiteLLM**）承接多模型接入、统一调用与基础路由能力。团队将研发重点放在 Agent 编排、任务策略、上下文装配、知识图谱与创作流程上。
+Phase 1 不引入不成熟的 TypeScript LLM SDK，也不把 LiteLLM Proxy 作为默认依赖；LLM Gateway 以本系统自研的 TypeScript 原生 OpenAI-compatible ProviderAdapter 承接多模型接入、统一调用与基础路由能力。团队将研发重点放在 Agent 编排、任务策略、上下文装配、知识图谱与创作流程上。LiteLLM Proxy 可作为后续外部 OpenAI-compatible provider adapter 预留。
 
 ---
 
@@ -245,17 +245,17 @@ Phase 1 不优先自研通用模型路由底座，而是优先复用成熟开源
 
 | 服务 | 职责 |
 |------|------|
-| **Auth Service** | 用户注册（邮箱+用户名+密码）、登录（邮箱或用户名任一作为标识）、Session 管理、密码哈希、邮箱验证；Phase 2 接 OAuth 第三方登录 |
+| **Auth Adapter** | 接入 NextAuth / Auth.js，负责登录态与 session 生命周期；本项目不自研密码、邮箱验证和 session 管理，只维护用户与租户的业务归属 |
 | **Tenant Service** | 多租户隔离的核心载体：每 request 注入 `app.tenant_id` PG session 变量，配合 PostgreSQL Row-Level Security policy 实现行级隔离；ORM Repository 层强制注入 tenant_id 作为业务层防御 |
 | **Extension Registry** | 可插拔扩展 Agent 的注册中心：定义 `pre_draft` / `post_draft` / `pre_review` / `post_approval` / `pre_export` 等扩展点；用户在项目设置里注册 / 启用 / 配置扩展 Agent；Phase 1 仅 Stylist 注册到 `post_draft`。失败兜底分两层（F1 走 Gateway 五层兜底 / F2 收紧重试 1 次后降级原始输入）+ 项目级熔断器（连续 3 次失败禁用），详见 `docs/backend/agents/stylist-spec.md §2.7` |
 | **Project Service** | 管理项目状态、阶段推进、项目配置与基础元数据 |
 | **Context Orchestrator / Memory Service** | 管理长期事实、Arc 摘要、上下文装配、结构化裁剪、证据指针解析。详细行为规范见 `docs/backend/services/context-orchestrator-spec.md` |
 | **Knowledge Graph Service** | 封装图谱的统一查询接口：一跳 / 属性查询走 SQL，多跳关系查询走 Apache AGE 的 Cypher。业务层只看 service 方法，不直接写底层查询。同时承担 pending 增量的 merge / reject 流转 |
-| **LLM Gateway** | 统一 LLM 调用入口（流式 SSE + 五层兜底恢复 + 平台 key 池路由）；内部用 LiteLLM 适配多 provider。Phase 1 接入 DeepSeek + Kimi + GLM 三家中文优化模型，Anthropic Claude 留 Phase 2；详见 `docs/backend/services/llm-gateway-spec.md` |
+| **LLM Gateway** | 统一 LLM 调用入口（流式 SSE + 五层兜底恢复 + 平台 key 池路由）；内部用 TypeScript 原生 OpenAI-compatible ProviderAdapter + fetch 适配多 provider。Phase 1 接入 DeepSeek + Kimi + GLM 三家中文优化模型，Anthropic Claude 留 Phase 2；详见 `docs/backend/services/llm-gateway-spec.md` |
 | **Import / Export Service** | 负责导入解析、导入分析、语义重建、项目数据包导出与作品导出 |
 | **Versioning Service** | **分为两个子服务**：**Git Service**（基于 Gitea HTTP 协议）管理章节正文的 git 仓库；**EventStore Service** 管理结构化数据（大纲节点、细纲、卷结构、图谱实体、审核报告等）的不可变事件流与按需快照。两者通过 `git_ref` 对齐 |
 | **Analytics Service** | 自托管 PostHog 集成层：用户行为埋点上报、漏斗分析、留存分析、A/B 测试、Feature Flags。**仅记录元数据**（事件类型、时间、用户 ID、章节字数等数字），不包含用户内容本身（章节正文、大纲文本） |
-| **Quota Service** | 用量限额防滥用：用户日 token 软上限 / 项目月度成本上限（软）/ 项目数上限（硬）/ 存储上限（硬）；超限触发 toast + 阻塞但保留已生成内容；按 user.timezone 周期 reset。具体计费粒度、降级计价、占位数值详见 §11.5 |
+| **Quota Service** | M1 先消费 `llm_usage_events` 不可变流水并维护 `quota_monthly_buckets` 月度聚合；用户日配额、完整账单 UI、复杂告警后移。具体计费粒度、降级计价、占位数值详见 §11.5 |
 | **ContentSafetyService** | 内容合规检查（非 Agent）：维护核心黑名单 YAML（启动加载内存），提供同步 `check()` 接口（Aho-Corasick 多模式匹配 < 5ms），返回命中位置 + 分级 + 类目；被 API middleware（L1 用户输入）/ git commit hook（L3 章节 commit）/ LLM Gateway（L2 辅助判定）调用。详见 §8.9 |
 
 ---
@@ -846,7 +846,7 @@ Phase 1 优先支持以下导出对象：
 - 项目数据包 zip 含 git bundle + JSON 元数据，前端拿不到 git 数据
 - 大型导出（整卷 / 整项目）需 SSE 流式或 chunked transfer，避免内存爆
 - 内容合规 L3（git commit hook）已在导出前置完成，导出层不再过滤
-- 统一计费监控（导出消耗存储与流量，按 §11.5 计费规则记 `cost_estimate`，但 Phase 1 内测期不收导出费）
+- 统一计费监控（导出消耗存储与流量，按 §11.5 计费规则记 `cost_microunits`，但 Phase 1 内测期不收导出费）
 
 **Phase 1 接口契约**：
 
@@ -980,22 +980,17 @@ interface EventEnvelope<K extends EventKind, P = unknown> {
 >
 > 摘要（6 子节）：
 > - **§1 离线支持的能力范围** — 仅 USER_REVIEW 编辑 + 灵感记录 + 只读浏览；不支持新建 / LLM / 图谱编辑
-> - **§2 技术栈** — next-pwa + Workbox + IndexedDB（idb / Dexie.js）+ Service Worker + Background Sync API
+> - **§2 技术栈** — next-pwa + Workbox + IndexedDB（Dexie.js）+ Service Worker + Background Sync API
 > - **§3 同步流程** — 网络恢复后遍历 pending_sync 队列按顺序 PATCH L2，幂等保证
 > - **§4 与 `frontend/editor-and-author-mode.md` 三层保护协同** — 离线编辑写 IndexedDB pending_sync + L1 localStorage
 > - **§5 边界与 Phase 2 演进** — Phase 2 加 CRDT 多端实时合并 + 离线 LLM 队列
-> - **§6 灵感离线编辑合并策略** — append-only + per-record last-write-wins，不做手动合并 UI
+> - **§6 灵感离线编辑合并策略** — append-only + 服务端权威时间 + revision 冲突处理，不做复杂手动合并 UI
 
 ### 10.10 i18n 系统级策略
 
 > **完整规约已拆出**：详见 `docs/cross-cutting/i18n-and-error-codes.md`
 >
-> 摘要（5 子节）：
-> - **§1 前端：类型驱动 + 真相源** — `src/i18n/zh-CN.ts` SoT；`TranslationKey = NestedKeyOf<typeof zhCN>`；后续语言 `Record<TranslationKey, string>` 严格匹配（缺 key tsc 失败）
-> - **§2 前端：运行时** — `LanguageProvider` + `useTranslation()` + `t(key, params?)` + 三层 fallback；`Intl.*` 统一封装 `utils/format.ts`
-> - **§3 全栈错误码契约（核心）** — 堵住两个架构裂缝：A 前端 API/hook 抛 `ApiError(errorCode, params, ...)`；B 后端 Hono `app.onError` 仅返回 `{error_code, params}` 不返回中文 `logMessage`
-> - **§4 错误码样例** — 10 个本项目实际场景（chapter.not_found / chapter.draft_revision_conflict / quota.daily_token_limit_reached / ...）
-> - **§5 Phase 1 范围划线** — 仅 zh-CN 上线 + 错误码契约 + ESLint 规则 `nm/no-cjk-in-data-layer` + CI 校验前后端 key 对齐
+> 2026-05-11 业务优先修订：M1 不再预埋完整 i18n 框架。保留稳定错误码与 zh-CN 文案常量；`LanguageProvider`、`TranslationKey` 类型驱动、ESLint 禁中文规则与 locale 切换 UI 后移。
 
 ## 11. 模型接入与成本策略
 
@@ -1005,10 +1000,10 @@ interface EventEnvelope<K extends EventKind, P = unknown> {
 
 - **Phase 1 LLM 范围（中文优化优先）**：DeepSeek（V3 / R1）+ Moonshot Kimi（v1-8k / 32k / 128k）+ 智谱 GLM（4 / 4-flash / 4-plus）。**主流目标用户为中文创作者**——这三家在中文叙事质量、价格、合规适配上是最优组合
 - **Anthropic Claude 留 Phase 2**：Phase 1 不接 Claude（成本不可控、对中文创作非必要、合规审批麻烦）；Phase 2 视用户反馈再评估
-- **Gateway 内部使用 LiteLLM** 作为多 provider 适配层：DeepSeek / Kimi / GLM 都兼容 OpenAI 接口（DeepSeek 同时支持 Anthropic 接口），LiteLLM 屏蔽协议差异 + 统一 SSE chunk + 统一 tool_use；Gateway 对外接口契约稳定，Phase 2 接 Claude 仅扩 LiteLLM 配置
+- **Gateway 内部使用 TypeScript 原生 OpenAI-compatible ProviderAdapter** 作为多 provider 适配层：DeepSeek / Kimi / GLM / New API 类中转站都支持或基本兼容 OpenAI Chat Completions + stream；Gateway 通过原生 `fetch` 统一 SSE chunk、usage、错误映射、超时和 abort。LiteLLM TS SDK 不作为依赖；LiteLLM Proxy 可作为后续外部 provider adapter 预留
 - **统一走平台 key 池**：所有 LLM 调用经平台维护的 key 池（DeepSeek / Kimi / GLM 官方 + 中转站），通过路由表 + 健康度管理保证稳定；用户层不暴露 BYOK 配置——避免不稳定 key 影响体验 + 调用流量集中便于商业化结算
 - **BYOK 仅运维内部使用**：BYOK 作为平台 admin 配置 key 池中多渠道凭证的内部能力保留，不暴露给最终用户。Phase 2 视产品需要再考虑对高级用户开放
-- **统一走 LLM Gateway**：所有 Agent 的 LLM 调用都经 Gateway；接口契约由本系统定义，LiteLLM 是内部实现细节
+- **统一走 LLM Gateway**：所有 Agent 的 LLM 调用都经 Gateway；接口契约由本系统定义，provider adapter / fetch / 可选 LiteLLM Proxy 都是内部实现细节
 
 ### 11.2 模型路由（默认 + 用户覆盖）
 
@@ -1045,9 +1040,9 @@ Phase 1 默认按下表分层（详细路由表见 `backend/services/llm-gateway
 
 ### 11.4 成本与可见性策略
 
-- **实时监控**：每次调用记录 token 使用、估算成本、context 容量；前端右上角或右下角浮窗实时展示当前会话用量与成本（具体位置见 §10 前端布局）
-- **聚合视图**：billing / usage 页面提供项目级 / 按 task_kind / 按模型的累计统计
-- **预警阈值**：项目级月度成本上限可配置；80% 提示、100% 阻塞 LLM 调用并弹用户介入对话框
+- **M1 计量优先**：每次调用必须先写 `llm_usage_events`；`quota_monthly_buckets` 是可重算聚合缓存。
+- **展示后移**：前端实时成本浮窗、billing / usage 页面、复杂 80% toast 在内测稳定化阶段补。
+- **预警阈值**：M1 先实现项目月度成本上限与用户月度 token 上限的阻塞逻辑；更细用户提示后移。
 - **Phase 1 启用家族内自动降级**：
   - DeepSeek：`reasoner` → `chat`（价格更低 + 仍可处理中等复杂度）
   - Kimi：`128k` → `32k` → `8k`（按上下文窗口降级）
@@ -1062,11 +1057,11 @@ Phase 1 默认按下表分层（详细路由表见 `backend/services/llm-gateway
 > **完整规约已拆出**：详见 `docs/cross-cutting/quota-billing.md`
 >
 > 摘要（5 子节）：
-> - **§1 Token 计费粒度** — input × 1.0 / output × 1.0 / DeepSeek `cache_hit_tokens` × 0.1（仅 DeepSeek，Kimi/GLM 当前无公开 prompt cache 接口）；BYOK Phase 1 不开放给客户
-> - **§2 降级模型计价** — 按实际执行模型计价（家族内降级，不跨家族）
-> - **§3 软上限触发动作** — 4 类配额（用户日 token 软 / 项目月成本软 / 项目数硬 / 存储硬）
+> - **§1 核心原则** — `meteredLlmCall` 唯一入口；`llm_usage_events` 是不可变流水；`quota_monthly_buckets` 是可重算缓存
+> - **§2 Token 计费粒度** — input × 1.0 / output × 1.0 / DeepSeek `cache_hit_tokens` × 0.1；失败 partial token 仍计入
+> - **§3 月度 reset 与限额** — M1 先做用户月度 token + 项目月度成本
 > - **§4 存量保留原则** — 任何上限触发都不删除已生成内容
-> - **§5 内测期配额占位** — input 500K + output 100K / 5 项目 / 500MB / ¥30 月成本默认
+> - **§5 关联文档** — 数据模型、LLM Gateway 与进度日志
 
 ---
 
@@ -1079,8 +1074,8 @@ Phase 1 的数据落在三类存储上：**PostgreSQL**（事实 / 半结构化 
 > **完整规约已拆出**：详见 `docs/backend/data/data-model.md`
 >
 > 摘要：
-> - **§1 PostgreSQL 表结构**（14 张业务表 + RLS policy + tenant_id 全局约束）
->   - 1.0 身份与多租户表：users / tenants / tenant_members / quota_records / extension_agent_configs
+> - **§1 PostgreSQL 表结构**（认证表 + 业务表 + RLS policy + tenant_id 全局约束）
+>   - 1.0 身份与多租户表：users / accounts / sessions / verification_tokens / tenants / tenant_members / llm_usage_events / quota_monthly_buckets / extension_agent_configs
 >   - 1.1 项目与结构性实体：projects / outlines / volumes / rules / chapters / plotlines / story_arcs / conversations / inspirations
 >   - 1.2 知识图谱节点事实表（10 类实体一一独立表）
 >   - 1.3 证据链 / pending / 事件溯源 / 快照：graph_pending_patches / event_store / snapshots / review_reports

@@ -2,13 +2,13 @@
 
 > 横切关注点 | 真相源 | 与 `../architecture.md §10.10` 顶层指针 联动
 >
-> Phase 1 仅 zh-CN 上线，但**架构层全栈预埋 i18n 框架**。核心两条路线：前端类型驱动 + 真相源、全栈错误码契约（堵住业务/API 层 + 后端 detail 两个常见架构裂缝）。架构层只保留指针；本文档为单一真相源。
+> 2026-05-11 业务优先修订：M1 不再把完整 i18n 框架作为前置工作。本文档保留为后续实现规约；M1 只强制稳定错误码和“API 不返回中文错误文案”。`LanguageProvider`、`TranslationKey` 类型驱动、ESLint 禁中文规则、完整 locale 文件与 locale 切换 UI 后移。
 
 ---
 
 ## i18n 系统级策略
 
-Phase 1 仅 zh-CN 上线，但**架构层全栈预埋 i18n 框架**。决策动机：纯硬编码中文 → Phase 2 改造工作量爆炸；完整启用 locale 切换 → Phase 1 不需要。折中是**架构预埋 + 单 locale 上线**：Phase 1 多写 `t('...')` 包装的代价，换 Phase 2 加 locale 时增量改动极小。
+M1 仅要求稳定错误码与 zh-CN 文案常量；完整 i18n 框架验证后再补。原先“架构预埋 + 单 locale 上线”的方案仍可作为后续实现参考，但不阻塞业务 schema、租户隔离和计量口径。
 
 核心两条路线：**前端类型驱动 + 真相源**、**全栈错误码契约**（堵住业务层与后端 detail 两个常见泄漏点）。
 
@@ -81,7 +81,7 @@ try { ... } catch (e) {
 
 错的做法 ❌：`throw new HTTPException(404, { message: '章节不存在' })`——中文 detail 直接进 HTTP body，前端只能透传
 
-正确做法 ✅—— 返回结构化错误响应，logMessage 仅落日志不出墙：
+正确做法 ✅—— 返回结构化错误响应，logMessage 仅落日志不出墙；完整 HTTP 错误响应还必须带 `request_id` / `trace_id`（详见 `../backend/api/m1-api-contract.md §2`）：
 
 ```typescript
 // backend/src/errors/app-error.ts
@@ -101,11 +101,18 @@ app.onError((err, c) => {
     return c.json({
       error_code: err.code,                       // 与前端 i18n key 路径一致
       params: err.params,
+      request_id: c.get('request_id'),
+      trace_id: c.get('trace_id'),
       // 注意：不返回 logMessage，避免中文从后端泄漏到客户端
     }, err.httpStatus);
   }
   logger.error(err);
-  return c.json({ error_code: 'errors.system.unknown', params: {} }, 500);
+  return c.json({
+    error_code: 'errors.system.unknown',
+    params: {},
+    request_id: c.get('request_id'),
+    trace_id: c.get('trace_id'),
+  }, 500);
 });
 
 // 业务代码

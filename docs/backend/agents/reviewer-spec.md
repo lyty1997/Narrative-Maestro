@@ -1,6 +1,6 @@
 # Reviewer Agent — 行为规范文档
 
-> 版本：v0.1-draft | 日期：2026-03-31 | 状态：讨论中
+> 版本：v1.0 | 日期：2026-05-08 | 状态：已确认（用户决议落地）
 >
 > 依赖文档：`docs/architecture.md`、`docs/backend/agents/director-spec.md`
 
@@ -484,7 +484,7 @@ Reviewer 每次审核是一次**独立、无状态**的调用，严格遵循 `..
 
 - **任务起止清晰**：每次审核由 Director 通过 `orchestrator.assemble({ agent: 'reviewer', task: 'chapter_review', chapter_id, pending_patch_id, ... })` 显式开启；Reviewer 产出 `ReviewReport` 后由 Director 调用 `orchestrator.closeTask(taskId, outcome)` 关闭
 - **跨任务零残留**：审核章 N 的 live context（对话历史、tool_result 缓存、推理片段）在任务关闭时完全丢弃，不会影响章 N+1 的审核基线——下一次审核的所有上下文由 Orchestrator 从长期事实层 + EventStore 重新装配
-- **事实只走持久化渠道**：跨越任务边界需要保留的信息全部走结构化渠道——`ReviewReport` 进 `review_reports` 表、证据指针写入 `evidence_refs` 字段、规则化指标写入 `metrics` 字段、整份报告作为 `review_report_created` 事件进 EventStore
+- **事实只走持久化渠道**：跨越任务边界需要保留的信息全部走结构化渠道——`ReviewReport` 进 `review_reports` 表、证据指针写入 `evidence_refs` 字段、规则化指标写入 `metrics` 字段、整份报告作为 `review.report_created` 事件进 EventStore
 - **与多轮工具调用的关系**：Reviewer 若在单次审核内调用 `computeMetrics` 填充 `metrics`、或调用 `resolveEvidence` 对 pending 增量做交叉核验，这些多轮过程的 live context 治理由 `../services/context-orchestrator-spec.md §5.2 Layer B` 承担
 
 **为什么必须无状态**：长篇写作中，Reviewer 若携带历史会话，前一章的误判（例如对某人物行为的错误解读）会污染后续章节的审核基线——这是典型的"**错误事实多跳放大**"。无状态 + 事件溯源共同切断了这条放大链路。
