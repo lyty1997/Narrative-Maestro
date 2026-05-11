@@ -1,0 +1,246 @@
+-- Narrative Maestro M1 business foundation.
+-- 这份 migration 先固定最难回头改的业务地基：认证表、租户边界、作品/章节、LLM 用量流水和月度配额桶。
+
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+CREATE EXTENSION IF NOT EXISTS citext;
+
+CREATE TYPE tenant_role AS ENUM ('owner');
+CREATE TYPE project_status AS ENUM (
+  'INSPIRATION',
+  'OUTLINE',
+  'RULES',
+  'KG',
+  'WRITING',
+  'COMPLETED',
+  'ONBOARDING',
+  'IMPORT_ANALYSIS'
+);
+CREATE TYPE guidance_level AS ENUM ('guided', 'balanced', 'autonomous');
+CREATE TYPE chapter_status AS ENUM ('BACKLOG', 'DRAFTING', 'REVIEWING', 'USER_REVIEW', 'APPROVED', 'REVISING', 'BLOCKED');
+CREATE TYPE draft_substate AS ENUM ('streaming', 'paused', 'done');
+CREATE TYPE llm_call_status AS ENUM ('succeeded', 'failed', 'partial_failed');
+CREATE TYPE quota_scope AS ENUM ('user', 'project');
+CREATE TYPE currency_code AS ENUM ('CNY');
+
+-- NextAuth / Auth.js 兼容表。认证生命周期交给成熟方案，业务只消费登录后的 user_id。
+CREATE TABLE users (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  name text,
+  email citext NOT NULL UNIQUE,
+  email_verified timestamptz,
+  image text,
+  timezone text NOT NULL DEFAULT 'Asia/Shanghai',
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE accounts (
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  type text NOT NULL,
+  provider text NOT NULL,
+  provider_account_id text NOT NULL,
+  refresh_token text,
+  access_token text,
+  expires_at integer,
+  token_type text,
+  scope text,
+  id_token text,
+  session_state text,
+  PRIMARY KEY (provider, provider_account_id)
+);
+CREATE INDEX accounts_user_id_idx ON accounts(user_id);
+
+CREATE TABLE sessions (
+  session_token text PRIMARY KEY,
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  expires timestamptz NOT NULL
+);
+CREATE INDEX sessions_user_id_idx ON sessions(user_id);
+CREATE INDEX sessions_expires_idx ON sessions(expires);
+
+CREATE TABLE verification_tokens (
+  identifier text NOT NULL,
+  token text NOT NULL,
+  expires timestamptz NOT NULL,
+  PRIMARY KEY (identifier, token),
+  UNIQUE (token)
+);
+
+CREATE TABLE tenants (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  name text NOT NULL,
+  owner_user_id uuid NOT NULL REFERENCES users(id),
+  plan text NOT NULL DEFAULT 'free',
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE tenant_members (
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  role tenant_role NOT NULL DEFAULT 'owner',
+  joined_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (tenant_id, user_id)
+);
+CREATE INDEX tenant_members_user_id_tenant_id_idx ON tenant_members(user_id, tenant_id);
+
+CREATE TABLE projects (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  title text NOT NULL,
+  status project_status NOT NULL DEFAULT 'INSPIRATION',
+  guidance_level guidance_level NOT NULL DEFAULT 'balanced',
+  auto_advance boolean NOT NULL DEFAULT false,
+  monthly_cost_limit_microunits bigint NOT NULL DEFAULT 30000000,
+  currency currency_code NOT NULL DEFAULT 'CNY',
+  deleted_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX projects_tenant_title_active_idx ON projects(tenant_id, title) WHERE deleted_at IS NULL;
+CREATE INDEX projects_tenant_updated_idx ON projects(tenant_id, updated_at DESC, id DESC) WHERE deleted_at IS NULL;
+
+CREATE TABLE chapters (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  chapter_number integer NOT NULL CHECK (chapter_number > 0),
+  title text NOT NULL,
+  status chapter_status NOT NULL DEFAULT 'BACKLOG',
+  draft_substate draft_substate,
+  git_ref text,
+  draft_content_temp text,
+  draft_revision integer NOT NULL DEFAULT 1,
+  draft_session_id uuid,
+  draft_updated_at timestamptz,
+  revision integer NOT NULL DEFAULT 1,
+  deleted_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX chapters_tenant_project_number_active_idx ON chapters(tenant_id, project_id, chapter_number) WHERE deleted_at IS NULL;
+CREATE INDEX chapters_tenant_project_status_idx ON chapters(tenant_id, project_id, status, chapter_number) WHERE deleted_at IS NULL;
+
+CREATE TABLE chapter_versions (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  chapter_id uuid NOT NULL REFERENCES chapters(id) ON DELETE CASCADE,
+  git_ref text NOT NULL,
+  source text NOT NULL,
+  note text,
+  created_by_user_id uuid NOT NULL REFERENCES users(id),
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX chapter_versions_git_ref_idx ON chapter_versions(tenant_id, project_id, chapter_id, git_ref);
+
+CREATE TABLE llm_usage_events (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  user_id uuid NOT NULL REFERENCES users(id),
+  project_id uuid REFERENCES projects(id) ON DELETE SET NULL,
+  chapter_id uuid REFERENCES chapters(id) ON DELETE SET NULL,
+  task_kind text NOT NULL,
+  provider text NOT NULL,
+  model_requested text NOT NULL,
+  model_used text NOT NULL,
+  status llm_call_status NOT NULL,
+  input_tokens integer NOT NULL DEFAULT 0 CHECK (input_tokens >= 0),
+  output_tokens integer NOT NULL DEFAULT 0 CHECK (output_tokens >= 0),
+  cache_hit_tokens integer NOT NULL DEFAULT 0 CHECK (cache_hit_tokens >= 0),
+  cache_creation_tokens integer NOT NULL DEFAULT 0 CHECK (cache_creation_tokens >= 0),
+  cost_microunits bigint NOT NULL DEFAULT 0 CHECK (cost_microunits >= 0),
+  currency currency_code NOT NULL DEFAULT 'CNY',
+  trace_id text NOT NULL,
+  error_code text,
+  period_month date NOT NULL,
+  occurred_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX llm_usage_user_month_idx ON llm_usage_events(tenant_id, user_id, period_month, occurred_at DESC, id DESC);
+CREATE INDEX llm_usage_project_month_idx ON llm_usage_events(tenant_id, project_id, period_month, occurred_at DESC, id DESC);
+CREATE INDEX llm_usage_trace_idx ON llm_usage_events(tenant_id, trace_id, occurred_at DESC);
+
+CREATE TABLE quota_monthly_buckets (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  user_id uuid NOT NULL REFERENCES users(id),
+  project_id uuid REFERENCES projects(id) ON DELETE CASCADE,
+  scope quota_scope NOT NULL,
+  period_month date NOT NULL,
+  input_tokens_consumed integer NOT NULL DEFAULT 0 CHECK (input_tokens_consumed >= 0),
+  output_tokens_consumed integer NOT NULL DEFAULT 0 CHECK (output_tokens_consumed >= 0),
+  cache_hit_tokens_consumed integer NOT NULL DEFAULT 0 CHECK (cache_hit_tokens_consumed >= 0),
+  cache_creation_tokens_consumed integer NOT NULL DEFAULT 0 CHECK (cache_creation_tokens_consumed >= 0),
+  cost_consumed_microunits bigint NOT NULL DEFAULT 0 CHECK (cost_consumed_microunits >= 0),
+  currency currency_code NOT NULL DEFAULT 'CNY',
+  token_limit_input integer,
+  token_limit_output integer,
+  cost_limit_microunits bigint,
+  warn_threshold_reached boolean NOT NULL DEFAULT false,
+  hard_limit_reached boolean NOT NULL DEFAULT false,
+  recomputed_at timestamptz,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX quota_monthly_bucket_unique_idx
+  ON quota_monthly_buckets(
+    tenant_id,
+    user_id,
+    scope,
+    period_month,
+    coalesce(project_id, '00000000-0000-0000-0000-000000000000'::uuid)
+  );
+
+CREATE OR REPLACE FUNCTION prevent_llm_usage_events_update()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  RAISE EXCEPTION 'llm_usage_events is append-only';
+END;
+$$;
+
+CREATE TRIGGER llm_usage_events_no_update
+BEFORE UPDATE OR DELETE ON llm_usage_events
+FOR EACH ROW EXECUTE FUNCTION prevent_llm_usage_events_update();
+
+-- RLS 是数据库层兜底，类似内核态访问控制；service 层仍必须显式传 TenantContext。
+ALTER TABLE tenants ENABLE ROW LEVEL SECURITY;
+ALTER TABLE tenants FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenants_current ON tenants
+  USING (id = current_setting('app.tenant_id', true)::uuid)
+  WITH CHECK (id = current_setting('app.tenant_id', true)::uuid);
+
+ALTER TABLE tenant_members ENABLE ROW LEVEL SECURITY;
+ALTER TABLE tenant_members FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_members_current ON tenant_members
+  USING (tenant_id = current_setting('app.tenant_id', true)::uuid)
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true)::uuid);
+
+ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
+ALTER TABLE projects FORCE ROW LEVEL SECURITY;
+CREATE POLICY projects_current ON projects
+  USING (tenant_id = current_setting('app.tenant_id', true)::uuid)
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true)::uuid);
+
+ALTER TABLE chapters ENABLE ROW LEVEL SECURITY;
+ALTER TABLE chapters FORCE ROW LEVEL SECURITY;
+CREATE POLICY chapters_current ON chapters
+  USING (tenant_id = current_setting('app.tenant_id', true)::uuid)
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true)::uuid);
+
+ALTER TABLE chapter_versions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE chapter_versions FORCE ROW LEVEL SECURITY;
+CREATE POLICY chapter_versions_current ON chapter_versions
+  USING (tenant_id = current_setting('app.tenant_id', true)::uuid)
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true)::uuid);
+
+ALTER TABLE llm_usage_events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE llm_usage_events FORCE ROW LEVEL SECURITY;
+CREATE POLICY llm_usage_events_current ON llm_usage_events
+  USING (tenant_id = current_setting('app.tenant_id', true)::uuid)
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true)::uuid);
+
+ALTER TABLE quota_monthly_buckets ENABLE ROW LEVEL SECURITY;
+ALTER TABLE quota_monthly_buckets FORCE ROW LEVEL SECURITY;
+CREATE POLICY quota_monthly_buckets_current ON quota_monthly_buckets
+  USING (tenant_id = current_setting('app.tenant_id', true)::uuid)
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true)::uuid);
