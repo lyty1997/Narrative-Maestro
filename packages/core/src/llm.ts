@@ -27,6 +27,8 @@ export interface LlmProviderResult {
 }
 
 export interface LlmProvider {
+  // Provider 是“真正花钱/消耗 token 的外设驱动”。
+  // mock、DeepSeek、Kimi、GLM 都实现同一个 complete 接口，上层不直接碰它们。
   complete(request: MeteredLlmRequest): Promise<LlmProviderResult>;
 }
 
@@ -53,6 +55,9 @@ export class MeteringWriteError extends Error {
   }
 }
 
+// meteredLlmCall 是所有 LLM 调用的唯一入口。
+// 类比 OS 里所有磁盘写入必须先经过 block layer：这里所有模型调用必须先经过计量层。
+// 核心规则：provider 返回后，必须成功写 usage ledger；如果记账失败，本次业务调用也失败。
 export async function meteredLlmCall(input: {
   readonly ctx: TenantContext;
   readonly request: MeteredLlmRequest;
@@ -65,6 +70,8 @@ export async function meteredLlmCall(input: {
   try {
     providerResult = await input.provider.complete(input.request);
   } catch (error: unknown) {
+    // provider 抛异常也要折成稳定错误码，并尝试写一条失败流水。
+    // 这样以后排查“模型没返回”和“模型返回但内容失败”时，都能从同一张流水表看。
     providerResult = {
       status: "failed",
       text: "",
@@ -76,6 +83,8 @@ export async function meteredLlmCall(input: {
   }
 
   const eventInput: LlmUsageEventInput = {
+    // 这份 eventInput 对应数据库里的 llm_usage_events。
+    // 它保存请求模型、实际模型、token、成本、traceId；后续账单和限额都从它回放。
     projectId: input.request.projectId,
     chapterId: input.request.chapterId,
     taskKind: input.request.taskKind,
@@ -127,6 +136,8 @@ export function createMockLlmProvider(input?: {
   const status = input?.status ?? "succeeded";
   return {
     async complete(request: MeteredLlmRequest): Promise<LlmProviderResult> {
+      // mock provider 不连外网、不消耗真实 key，但仍返回 usage。
+      // 这样测试可以验证“计量路径”而不依赖 DeepSeek/Kimi/GLM。
       const inputTokens = request.messages.reduce((sum, message) => sum + Math.ceil(message.content.length / 4), 0);
       const outputText = input?.text ?? "mock llm response";
       const usage: TokenUsage = {

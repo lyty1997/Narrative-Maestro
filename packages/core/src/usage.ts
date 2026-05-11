@@ -14,6 +14,8 @@ import type {
 } from "./types.ts";
 
 export interface TokenUsage {
+  // 四类 token 分开记，是为了以后能按 provider 的真实计价规则重算。
+  // 不把它们提前揉成一个 total，避免后续价格策略变化时丢信息。
   readonly inputTokens: number;
   readonly outputTokens: number;
   readonly cacheHitTokens: number;
@@ -21,6 +23,8 @@ export interface TokenUsage {
 }
 
 export interface LlmUsageEventRecord {
+  // LLM 用量流水是 append-only journal。
+  // 成功、失败、partial 失败都进同一张表，后续账单、限额、排障都从这里重放。
   readonly id: UsageEventId;
   readonly tenantId: TenantId;
   readonly userId: UserId;
@@ -57,6 +61,8 @@ export interface LlmUsageEventInput {
 }
 
 export interface QuotaMonthlyBucketRecord {
+  // 月度 bucket 是从流水聚合出来的缓存，类似 /proc 里给人看的统计快照。
+  // 它可以被重算，所以不要把它当成唯一财务真相。
   readonly id: QuotaBucketId;
   readonly tenantId: TenantId;
   readonly userId: UserId;
@@ -73,6 +79,8 @@ export interface QuotaMonthlyBucketRecord {
 }
 
 export interface UsageLedger {
+  // UsageLedger 是计量边界接口。
+  // 真实数据库实现和当前内存实现都必须遵守：appendUsageEvent 成功后才算 LLM 调用可被上层接受。
   appendUsageEvent(ctx: TenantContext, input: LlmUsageEventInput): LlmUsageEventRecord;
   listUsageEvents(ctx: TenantContext): ReadonlyArray<LlmUsageEventRecord>;
   getMonthlyBucket(
@@ -119,6 +127,8 @@ function charge(tokens: number, pricePerMillion: bigint, costMultiplier: number)
   return BigInt(Math.round(Number(base) * costMultiplier));
 }
 
+// 金额统一用 microunits(bigint)，不用 float。
+// 类比内核里时间常用纳秒整数而不是浮点秒：避免长期累计时出现精度误差。
 export function calculateCostMicrounits(input: {
   readonly modelUsed: string;
   readonly usage: TokenUsage;
@@ -138,6 +148,8 @@ export function calculateCostMicrounits(input: {
 }
 
 export function toPeriodMonth(date: Date, timezone: string): string {
+  // 月度 reset 必须按用户 timezone 算，否则跨时区用户会在错误的日期切月。
+  // 返回 YYYY-MM-01，作为 usage event 和 bucket 的共同分区键。
   const parts = new Intl.DateTimeFormat("en-CA", {
     timeZone: timezone,
     year: "numeric",
