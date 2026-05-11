@@ -1,2 +1,11 @@
 # claude环境
 .claude/
+
+# Codex 迁移过程中的临时文件
+codex-rules
+
+# PlantUML 验证脚本生成物
+.plantuml/
+
+# 已撤回的 Markdown 预览实验生成物，待有权限后清理
+.preview/
