@@ -1,0 +1,43 @@
+# 已知问题
+
+> 本文件记录项目开发中踩过的坑、根因与规避方式。每次修复 bug 或工具链问题后追加条目。
+
+---
+
+## 2026-05-08 | Windows PowerShell 读取中文 Markdown 出现乱码
+
+**现象**：直接 `Get-Content AGENTS.md` 时中文显示为乱码。
+
+**原因**：PowerShell 默认编码与文件 UTF-8 编码不一致。
+
+**处理**：读取中文 Markdown 时使用 `Get-Content -Encoding UTF8 <path>`。
+
+---
+
+## 2026-05-08 | `rg.exe` 在当前环境拒绝访问
+
+**现象**：执行 `rg --files` 返回“拒绝访问”。
+
+**原因**：当前运行环境对 `rg.exe` 执行有权限限制。
+
+**处理**：使用 PowerShell `Get-ChildItem -Recurse -File` 和 `Select-String` 作为 fallback。
+
+---
+
+## 2026-05-11 | PowerShell 字符串中的 Markdown 围栏反引号会破坏脚本解析
+
+**现象**：PlantUML 脚本中用双引号字符串直接写 Markdown 的三个反引号围栏后，PowerShell 报 `Unexpected token` 或字符串未闭合。
+
+**原因**：PowerShell 的反引号是转义符，Markdown 代码围栏的三个反引号会改变后续字符解析。
+
+**处理**：脚本里的 Markdown 围栏 regex 使用单引号字符串；面向用户的提示文本避免直接在双引号里写三个反引号。
+
+---
+
+## 2026-05-11 | Codex Windows 环境后台启动 Node 预览服务不稳定
+
+**现象**：`Start-Process` 启动 Node 服务时报 `Path/PATH` 环境变量重复；`Start-Job` 访问 ScheduledJobs 目录被拒绝；直接后台启动的 Node 进程可能很快退出。前台运行同一脚本时，Markdown 预览服务可正常监听并响应 HTTP 请求。
+
+**原因**：当前 Codex Windows 沙箱的 PowerShell 后台进程管理受环境变量和权限限制影响，不是预览服务脚本本身的 HTTP 逻辑错误。
+
+**处理**：需要稳定预览时，优先在一个可保持运行的终端中前台执行 `node <skill-dir>/scripts/serve-markdown-preview.mjs <markdown-path> --port 4173`；Codex 侧可用并行请求验证服务响应。若必须后台运行，优先用用户本机终端手动启动。
