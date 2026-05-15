@@ -82,7 +82,7 @@ export interface UsageLedger {
   // UsageLedger 是计量边界接口。
   // 真实数据库实现和当前内存实现都必须遵守：appendUsageEvent 成功后才算 LLM 调用可被上层接受。
   appendUsageEvent(ctx: TenantContext, input: LlmUsageEventInput): LlmUsageEventRecord;
-  listUsageEvents(ctx: TenantContext): ReadonlyArray<LlmUsageEventRecord>;
+  listUsageEvents(ctx: TenantContext): readonly LlmUsageEventRecord[];
   getMonthlyBucket(
     ctx: TenantContext,
     scope: QuotaScope,

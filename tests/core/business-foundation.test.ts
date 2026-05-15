@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import { test } from "vitest";
 import {
   InMemoryBusinessStore,
   MeteringWriteError,
@@ -35,6 +35,10 @@ test("tenant context isolates projects and chapters", () => {
     title: "第一章"
   });
 
+  // 关键断言：业务 ID 必须是 UUIDv7。第 15 个字符是 UUID version nibble。
+  assert.equal(alice.id[14], "7");
+  assert.equal(project.id[14], "7");
+  assert.equal(chapter.id[14], "7");
   assert.equal(store.getProject(aliceCtx, project.id)?.title, "第一本书");
   // 关键断言：同一个 project.id 在 Bob 的 TenantContext 下必须像“不存在”一样返回 null。
   assert.equal(store.getProject(bobCtx, project.id), null);
@@ -77,15 +81,61 @@ test("meteredLlmCall records immutable usage event and monthly buckets", async (
   const events = store.listUsageEvents(ctx);
   // 关键断言：一次 LLM 调用必须产生一条计量流水。
   assert.equal(events.length, 1);
-  assert.equal(events[0]?.taskKind, "test_mock");
-  assert.equal(events[0]?.periodMonth, "2026-05-01");
-  assert.equal(events[0]?.status, "succeeded");
+  const usageEvent = events[0];
+  assert.ok(usageEvent);
+  assert.equal(usageEvent.taskKind, "test_mock");
+  assert.equal(usageEvent.periodMonth, "2026-05-01");
+  assert.equal(usageEvent.status, "succeeded");
 
   const userBucket = store.getMonthlyBucket(ctx, "user", "2026-05-01");
   const projectBucket = store.getMonthlyBucket(ctx, "project", "2026-05-01", project.id);
   // 关键断言：用户级 bucket 与项目级 bucket 都从同一条 usage event 聚合而来。
-  assert.equal(userBucket?.inputTokensConsumed, events[0]?.usage.inputTokens);
-  assert.equal(projectBucket?.outputTokensConsumed, events[0]?.usage.outputTokens);
+  assert.equal(userBucket?.inputTokensConsumed, usageEvent.usage.inputTokens);
+  assert.equal(projectBucket?.outputTokensConsumed, usageEvent.usage.outputTokens);
+});
+
+// 这条测试补上计量归因边界：
+// usage event 如果带 chapterId，必须确认章节属于同一个 tenant，并且不能挂到另一个 project 的账上。
+test("usage event rejects chapter attribution outside the requested project", async () => {
+  const store = new InMemoryBusinessStore(fixedClock("2026-05-18T10:00:00.000Z"));
+  const user = store.createUser({ email: "attribution@example.com" });
+  const ctx = store.ensureDefaultTenantForUser(user.id);
+  const projectA = store.createProject(ctx, {
+    title: "项目 A",
+    guidanceLevel: "balanced",
+    autoAdvance: false
+  });
+  const projectB = store.createProject(ctx, {
+    title: "项目 B",
+    guidanceLevel: "balanced",
+    autoAdvance: false
+  });
+  const chapterA = store.createChapter(ctx, {
+    projectId: projectA.id,
+    chapterNumber: 1,
+    title: "A-1"
+  });
+
+  await assert.rejects(
+    async () =>
+      meteredLlmCall({
+        ctx,
+        ledger: store,
+        provider: createMockLlmProvider({ text: "不能串项目归因" }),
+        request: {
+          taskKind: "test_mock",
+          messages: [{ role: "user", content: "跨项目归因" }],
+          model: "mock-metered",
+          provider: "mock",
+          projectId: projectB.id,
+          chapterId: chapterA.id,
+          traceId: traceId("trace-wrong-chapter-project")
+        },
+        clock: fixedClock("2026-05-18T10:00:00.000Z")
+      }),
+    MeteringWriteError
+  );
+  assert.equal(store.listUsageEvents(ctx).length, 0);
 });
 
 // 这条测试验证月度 reset 的边界。

@@ -1,3 +1,5 @@
+import { randomBytes } from "node:crypto";
+
 // Brand 是 TypeScript 里的“编译期标签”：
 // 运行时仍然是 string，但编译器会把 UserId / ProjectId / TenantId 当成不同类型。
 // 可以类比 C 里给不同资源句柄封装不同 struct，避免把 fd 当 pid 传错。
@@ -58,8 +60,36 @@ export interface TenantContext {
   readonly userId: UserId;
 }
 
+const BYTE_TO_HEX = Array.from({ length: 256 }, (_, index) => index.toString(16).padStart(2, "0"));
+
+// UUIDv7 把毫秒时间戳放在高位，随机数放在低位。
+// 这像内核里按时间递增的日志序号：既能全局唯一，又比 UUIDv4 更适合数据库 B-tree 追加写入。
+export function createUuidV7(nowMs: number = Date.now()): string {
+  if (!Number.isSafeInteger(nowMs) || nowMs < 0) {
+    throw new Error("nowMs must be a non-negative safe integer");
+  }
+  const bytes = randomBytes(16);
+  const timestamp = BigInt(nowMs);
+  bytes[0] = Number((timestamp >> 40n) & 0xffn);
+  bytes[1] = Number((timestamp >> 32n) & 0xffn);
+  bytes[2] = Number((timestamp >> 24n) & 0xffn);
+  bytes[3] = Number((timestamp >> 16n) & 0xffn);
+  bytes[4] = Number((timestamp >> 8n) & 0xffn);
+  bytes[5] = Number(timestamp & 0xffn);
+  const versionByte = bytes[6];
+  const variantByte = bytes[8];
+  if (versionByte === undefined || variantByte === undefined) {
+    throw new Error("failed to allocate UUIDv7 random bytes");
+  }
+  bytes[6] = (versionByte & 0x0f) | 0x70;
+  bytes[8] = (variantByte & 0x3f) | 0x80;
+
+  const hex = Array.from(bytes, (byte) => BYTE_TO_HEX[byte]).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
 // 这些构造函数是 ID 进入系统边界时的窄门。
-// 现在只做非空校验；后续可在这里统一换成 UUIDv7 校验，而不用到处改业务代码。
+// 现在只做非空校验；后续若要强制 UUIDv7 格式，可在这里统一收紧，而不用到处改业务代码。
 function assertNonEmpty(value: string, label: string): void {
   if (value.trim().length === 0) {
     throw new Error(`${label} must not be empty`);

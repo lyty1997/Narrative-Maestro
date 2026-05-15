@@ -30,5 +30,5 @@ export interface ChapterCreateInput {
 export interface ChapterRepository {
   createChapter(ctx: TenantContext, input: ChapterCreateInput): ChapterRecord;
   getChapter(ctx: TenantContext, id: ChapterId): ChapterRecord | null;
-  listChapters(ctx: TenantContext, projectId: ProjectId): ReadonlyArray<ChapterRecord>;
+  listChapters(ctx: TenantContext, projectId: ProjectId): readonly ChapterRecord[];
 }

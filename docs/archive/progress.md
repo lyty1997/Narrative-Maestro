@@ -2,6 +2,173 @@
 
 ## 任务记录
 
+### 2026-05-14 22:45:41 +08:00 | CI 稳定性与压力测试
+
+**主题**：在基础入库门禁之外，补充运行时 smoke、稳定性测试和压力测试。
+
+**完成内容**：
+
+1. 新增 `scripts/runtime-check.mjs`：用 Node 22 内置 `fetch` 对 API `/healthz` 与 Web 首页做并发请求统计，输出 requests / failed / p50 / p95 / max，并按 p95 阈值失败。
+2. 新增 `scripts/runtime-dev-check.sh`：启动 `pnpm dev`，等待 API / Web 就绪后执行 runtime check，结束时自动清理 dev server。
+3. 新增 npm scripts：
+   - `pnpm test:runtime`：轻量 smoke profile，进入 PR / push CI 门禁。
+   - `pnpm test:stability`：中等请求量稳定性 profile。
+   - `pnpm test:load`：较高并发压力 profile。
+4. 更新 `.github/workflows/ci.yml`：`quality` job 增加 `pnpm test:runtime`，避免 PR 合入时只过静态检查但运行服务起不来。
+5. 新增 `.github/workflows/stability.yml`：支持 `workflow_dispatch` 手动触发，并每天 19:30 UTC 定时跑 stability + load；执行前会启动 dev services、等待健康并准备数据库。
+
+**验证**：
+
+- `pnpm test:runtime` 通过：API 12 requests / 0 fail；Web 8 requests / 0 fail。
+- `pnpm verify` 通过。
+- `pnpm test:stability` 通过：API 180 requests / 0 fail；Web 60 requests / 0 fail。
+- `pnpm test:load` 通过：API 500 requests / 0 fail；Web 120 requests / 0 fail。
+- `pnpm db:check` 通过，数据层仍处于可用状态。
+
+**遗留问题**：
+
+- 当前压力测试目标仍是 `/healthz` 与 Web 首页，属于运行面基线；真实业务压力测试要等 M1 API / DB repository / mock LLM 端到端链路稳定后再补。
+- 当前阈值按 GitHub Actions dev server 环境保守设置，不代表生产容量指标。
+
+### 2026-05-14 18:29:05 +08:00 | GitHub Actions CI 基线
+
+**主题**：补齐不依赖生产密钥的 CI 基线，让编译、lint、测试和本地数据层 migration 在 PR / dev / main push 上自动验证。
+
+**完成内容**：
+
+1. 新增 `.github/workflows/ci.yml`：
+   - `quality` job：checkout → pnpm 10.30.2 → Node 22 → `pnpm install --frozen-lockfile` → `pnpm verify` → `pnpm test:integration`。
+   - `database` job：启动 docker-compose dev services → 等待服务健康 → `db:migrate` / `db:check` → `db:rollback` / `db:migrate` / `db:check` → always 清理 volumes。
+2. 新增 `scripts/dev-wait.sh` 和 `pnpm dev:wait`，本地与 CI 共用同一套服务健康等待逻辑。
+3. CI 当前不需要任何 GitHub Secrets；只验证 mock / 本地容器链路，不触碰真实 LLM key、Gitea token 或部署凭据。
+
+**验证**：
+
+- `pnpm install --frozen-lockfile` 通过。
+- `pnpm verify` 通过。
+- `pnpm test:integration` 通过；当前为空跑入口。
+- `pnpm dev:wait` 通过，当前四个本地开发容器均 healthy。
+- `pnpm db:check` 通过，AGE / citext 与关键计量表存在。
+
+**遗留问题**：
+
+- 尚未接入真实 Playwright e2e 和覆盖率门禁；等核心 UI / API 流程稳定后再加入 CI。
+- 尚未配置部署、镜像推送、真实 LLM provider 集成测试；这些后续需要 GitHub Secrets。
+
+### 2026-05-14 11:34:19 +08:00 | 开发环境遗留项闭环
+
+**主题**：按 2026-05-13 环境复查遗留清单，补齐本地开发服务、数据库迁移验证入口与最小 API / Web 运行骨架。
+
+**完成内容**：
+
+1. 补齐 workspace 结构：新增 `pnpm-workspace.yaml`、`apps/api` Hono 骨架、`apps/web` Next.js 骨架，并新增根 `pnpm dev` 同时启动 API / Web。
+2. 补齐外部服务环境：新增 `.env.example`、`docker-compose.dev.yml`、`scripts/dev-up.sh`、`scripts/dev-reset.sh`，本地 PG+AGE / Valkey / Gitea / Maildev 均已启动并健康。
+3. 补齐数据库迁移入口：新增 `pnpm db:migrate` / `pnpm db:rollback` / `pnpm db:check`，并新增 `0001_business_foundation.down.sql`；已验证 migrate → check → rollback → migrate → check 往返。
+4. 补齐 Drizzle / NextAuth 开发依赖边界：安装 `drizzle-orm`、`drizzle-kit`、`postgres`、`next-auth`、`@auth/drizzle-adapter`，并新增 `drizzle.config.ts` 与 Drizzle schema 占位入口。
+5. 修复 2026-05-12 遗留的业务地基问题：内存 store 改用 `createUuidV7()` 生成业务 ID；`appendUsageEvent` 增加 `chapterId` 同租户 / 同 project 归属校验；migration 去除 `gen_random_uuid()` 默认值以对齐“应用层统一 UUIDv7”。
+6. 新增测试覆盖 usage chapter 归因错误；现有核心测试从 5 条增至 6 条。
+7. 更新 `.gitignore` / ESLint ignore，排除 `.env`、Next `.next/`、Playwright 验证产物，避免本地运行产物污染门禁。
+8. 记录并修复本机代理 / Next dev origin 对 localhost 验证的影响：命令行用 `curl --noproxy '*'`，Next 配置 `allowedDevOrigins: ["127.0.0.1"]` 后 HMR connected。
+
+**验证**：
+
+- `pnpm dev:services` 通过，四个容器已启动；`docker compose ps` 显示 PG、Valkey、Gitea、Maildev healthy。
+- `pnpm db:migrate` 通过。
+- `pnpm db:rollback` 通过；修复漏删 `currency_code` 后再次 `pnpm db:migrate` 通过。
+- `pnpm db:check` 通过：AGE / citext 扩展存在，`llm_usage_events` / `quota_monthly_buckets` 表存在。
+- `pnpm dev` 通过：API 监听 `http://127.0.0.1:3002`，Web 监听 `http://127.0.0.1:3000`。
+- `curl --noproxy '*' http://127.0.0.1:3002/healthz` 返回 `{"ok":true,"service":"narrative-maestro-api"}`。
+- `curl --noproxy '*' -I http://127.0.0.1:3000` 返回 HTTP 200。
+- Playwright 桌面 1280×800 与移动 390×844 视口实际渲染通过，布局无重叠；截图已生成到本地验证产物并被 `.gitignore` 忽略；重启后 console 显示 `[HMR] connected`。
+- `pnpm verify` 通过：typecheck / lint / test 全绿。
+- `pnpm test:integration` 通过；当前仍为空跑入口。
+
+**遗留问题**：
+
+- 自动化测试缺口仍存在：尚无真实集成测试用例、Playwright e2e、覆盖率门禁和 CI workflow。
+- 协作门禁仍未补：GitHub Actions、PR 模板、commitlint / lint-staged / husky 尚未建立。
+- Next dev HMR 已在 `127.0.0.1` 下验证连接成功；若换成其他 hostname，可能还需要补 `allowedDevOrigins`。
+
+### 2026-05-13 11:23:23 +08:00 | 环境缺口复查
+
+**主题**：在补齐 TypeScript 验证工具链后，复查项目开发、集成验证、测试与 CI 环境剩余缺口。
+
+**完成内容**：
+
+1. 确认本机 Node.js、pnpm、Docker、Docker Compose 可用；`psql` 与 `redis-cli` 当前不在 PATH。
+2. 复跑 `pnpm verify`，确认 `typecheck` / `lint` / `test` 全绿；复跑 `pnpm test:integration`，确认集成测试入口存在但当前无用例。
+3. 检查项目目录，确认尚无 `apps/`、`scripts/`、`.github/`、`tests/integration/`、`tests/e2e/`、compose 文件、环境变量样例和数据库迁移执行配置。
+4. 对照 `implementation-plan.md`，确认 M1.A.01 已部分满足验证门禁，但 API / Web / docker-compose / CI / e2e 相关 DoD 尚未完成。
+
+**遗留问题**：
+
+- 运行型开发环境缺口：Hono API、Next.js Web、`pnpm dev`、`/healthz` 尚未建立。
+- 外部服务环境缺口：PG + AGE、Valkey、Gitea、Maildev 的 `docker-compose.dev.yml` 与 `scripts/dev-up.sh` / `scripts/dev-reset.sh` 尚未建立。
+- 数据库验证缺口：已有 SQL migration 文件，但缺少 `pnpm db:migrate` / `pnpm db:rollback`、Drizzle 配置和 RLS / AGE 实际验证。
+- 自动化测试缺口：尚无集成测试用例、Playwright e2e、覆盖率门禁和 CI workflow。
+- 协作门禁缺口：尚无 GitHub Actions、PR 模板、commitlint / lint-staged / husky。
+
+### 2026-05-13 11:15:30 +08:00 | 补齐 TypeScript 验证环境
+
+**主题**：把现有 Node strip-types 临时检查升级为可复现的 TypeScript / ESLint / Vitest 验证门禁。
+
+**完成内容**：
+
+1. 将包管理器固定为 `pnpm@10.30.2`，新增 `pnpm-lock.yaml` 锁定开发依赖。
+2. 将根脚本调整为真实门禁：`pnpm typecheck` 执行 `tsc --noEmit`，`pnpm lint` 执行 ESLint，`pnpm test` 执行 Vitest，并新增 `pnpm verify` 串联三者。
+3. 新增 `eslint.config.js` 与 `vitest.config.ts`，接入 `typescript-eslint` 严格类型感知规则与 Node 测试环境。
+4. 将现有核心测试从 `node:test` 迁移到 Vitest；修复真实 typecheck / lint 暴露出的类型导入、只读数组写法、UUIDv7 字节索引防护和测试断言写法问题。
+5. 在 `.gitignore` 中忽略 `node_modules/`，避免本地依赖目录污染工作区。
+
+**验证**：
+
+- `pnpm typecheck` 通过。
+- `pnpm lint` 通过。
+- `pnpm test` 通过（1 个测试文件，5 个测试）。
+- `pnpm verify` 通过。
+- `pnpm test:integration` 通过；当前尚无 `tests/integration` 用例，命令按预期空跑通过。
+
+**遗留问题**：
+
+- 本次补的是不依赖外部服务的验证环境；PG / AGE / Valkey / Gitea 的 docker-compose 集成验证仍待后续补齐。
+- 当前工作区存在未跟踪 `.claude/`，与本次验证环境无关，未处理。
+
+### 2026-05-13 10:56:52 +08:00 | 开发、验证、测试环境检查
+
+**主题**：核查当前仓库的开发环境、验证脚本与测试环境是否已搭好。
+
+**完成内容**：
+
+1. 按 `docs/README.md` 定位文档入口，并尝试读取项目要求的 `codex-rules/rules/*.md` 工程规范。
+2. 检查仓库文件结构、`package.json`、`tsconfig.json`、`.gitignore`、M1 DevOps DoD 与现有核心测试。
+3. 确认本机 Node.js `v22.22.0`、npm `10.9.4`、Docker `29.3.1`、Docker Compose `v5.1.0` 可用；`psql` 与 `tsc` 命令当前不可用。
+4. 运行 `npm run lint`、`npm run typecheck`、`npm test`，三者均通过；其中 `typecheck` 当前实际复用 Node strip-types 测试，`lint` 当前只做入口文件语法检查。
+
+**遗留问题**：
+
+- 项目级开发环境尚未完整搭好：缺少 `docker-compose.dev.yml`、`scripts/dev-up.sh` / `scripts/dev-reset.sh`、`.env.example`、API / Web 应用骨架与依赖锁文件。
+- 项目规范要求的 `codex-rules/rules/*.md` 当前工作区不存在，且 `.gitignore` 忽略了 `codex-rules`，需要恢复规范来源或更新引用路径。
+- 完整验证环境尚未搭好：没有本地 `typescript` / `eslint` 工具链，`typecheck` 不是 `tsc --noEmit`，`lint` 覆盖范围不足。
+- 数据库与集成测试环境尚未搭好：已有 SQL migration，但没有可执行的 PG / AGE / Valkey / Gitea compose 环境，也没有迁移运行、回滚和 RLS 验证脚本。
+
+### 2026-05-12 16:55:27 +08:00 | 骨架代码审查
+
+**主题**：审查当前 M1 业务地基骨架代码，判断是否可补项目全局 README。
+
+**完成内容**：
+
+1. 按 `docs/README.md` 定位真相源，重点核对 `implementation-plan.md`、`data-model.md`、`eventstore-spec.md`、`quota-billing.md`、`llm-gateway-spec.md` 与当前 `packages/core` 骨架。
+2. 审查内存版 `TenantContext`、项目 / 章节 CRUD、LLM 计量入口、usage ledger、月度 bucket、SQL migration 与测试用例。
+3. 运行现有校验：`npm run typecheck`、`npm run lint`、`npm test` 均通过；当前 Node 版本为 `v22.22.0`。
+4. 发现骨架仍存在需要先处理的问题，因此未创建全局 `README.md`。
+
+**遗留问题**：
+
+- `appendUsageEvent` 只校验 `projectId` 归属，未校验 `chapterId` 是否属于当前 tenant / project；真实 migration 也缺少同租户复合外键或 service 层约束，存在计量归因串租户风险。
+- migration 使用 `gen_random_uuid()` / 代码使用 `randomUUID()`，与数据模型中“应用层统一 UUIDv7”的决议不一致。
+- 根 `typecheck` 实际只是跑 `node --experimental-strip-types --test`，没有执行 `tsc --noEmit`；`lint` 只检查 `packages/core/src/index.ts` 的语法，不能覆盖整个 TypeScript 工程。
+- 项目约束要求读取的 `codex-rules/rules/*.md` 当前工作区不存在；`docs/README.md` 和进度历史仍引用这些文件，需要恢复或更新路径。
+
 ### 2026-05-11 07:07:10 -04:00 | 编码前一致性核对
 
 **主题**：对已确认的 Phase 1 设计真相源做编码前一致性扫尾。

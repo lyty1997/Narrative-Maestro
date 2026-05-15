@@ -22,5 +22,5 @@ export interface ProjectCreateInput {
 export interface ProjectRepository {
   createProject(ctx: TenantContext, input: ProjectCreateInput): ProjectRecord;
   getProject(ctx: TenantContext, id: ProjectId): ProjectRecord | null;
-  listProjects(ctx: TenantContext): ReadonlyArray<ProjectRecord>;
+  listProjects(ctx: TenantContext): readonly ProjectRecord[];
 }

@@ -9,7 +9,7 @@ export interface LlmMessage {
 
 export interface MeteredLlmRequest {
   readonly taskKind: LlmTaskKind;
-  readonly messages: ReadonlyArray<LlmMessage>;
+  readonly messages: readonly LlmMessage[];
   readonly model: string;
   readonly provider: string;
   readonly projectId: ProjectId | null;
@@ -135,7 +135,7 @@ export function createMockLlmProvider(input?: {
 }): LlmProvider {
   const status = input?.status ?? "succeeded";
   return {
-    async complete(request: MeteredLlmRequest): Promise<LlmProviderResult> {
+    complete(request: MeteredLlmRequest): Promise<LlmProviderResult> {
       // mock provider 不连外网、不消耗真实 key，但仍返回 usage。
       // 这样测试可以验证“计量路径”而不依赖 DeepSeek/Kimi/GLM。
       const inputTokens = request.messages.reduce((sum, message) => sum + Math.ceil(message.content.length / 4), 0);
@@ -146,14 +146,14 @@ export function createMockLlmProvider(input?: {
         cacheHitTokens: 0,
         cacheCreationTokens: 0
       };
-      return {
+      return Promise.resolve({
         status,
         text: outputText,
         modelUsed: "mock-metered",
         providerUsed: "mock",
         usage,
         errorCode: status === "succeeded" ? null : input?.errorCode ?? "llm.mock_failed"
-      };
+      });
     }
   };
 }

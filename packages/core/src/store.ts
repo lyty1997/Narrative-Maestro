@@ -1,14 +1,15 @@
-import { randomUUID } from "node:crypto";
 import type { ChapterCreateInput, ChapterRecord, ChapterRepository } from "./chapters.ts";
 import type { ProjectCreateInput, ProjectRecord, ProjectRepository } from "./projects.ts";
 import type { TenantDirectory, TenantMemberRecord, TenantRecord, UserRecord } from "./tenant.ts";
 import {
   chapterId,
+  createUuidV7,
   projectId,
   quotaBucketId,
   tenantId,
   usageEventId,
   userId,
+  type ChapterId,
   type ProjectId,
   type QuotaScope,
   type TenantContext,
@@ -28,6 +29,10 @@ const DEFAULT_PROJECT_COST_LIMIT_MICROUNITS = 30_000_000n;
 // 复制一份 Date，避免测试或调用方持有同一个 Date 对象后再原地修改。
 function now(clock: () => Date): Date {
   return new Date(clock().getTime());
+}
+
+function newId(clock: () => Date): string {
+  return createUuidV7(clock().getTime());
 }
 
 // quota_monthly_buckets 是“聚合缓存”，不是计量真相源。
@@ -88,7 +93,7 @@ export class InMemoryBusinessStore implements TenantDirectory, ProjectRepository
     }
     const createdAt = now(this.#clock);
     const record: UserRecord = {
-      id: userId(randomUUID()),
+      id: userId(newId(this.#clock)),
       email,
       name: input.name ?? null,
       timezone: input.timezone ?? "Asia/Shanghai",
@@ -112,7 +117,7 @@ export class InMemoryBusinessStore implements TenantDirectory, ProjectRepository
     }
     const createdAt = now(this.#clock);
     const tenant: TenantRecord = {
-      id: tenantId(randomUUID()),
+      id: tenantId(newId(this.#clock)),
       name: `${user.email} default tenant`,
       ownerUserId: id,
       plan: "free",
@@ -153,7 +158,7 @@ export class InMemoryBusinessStore implements TenantDirectory, ProjectRepository
     }
     const createdAt = now(this.#clock);
     const record: ProjectRecord = {
-      id: projectId(randomUUID()),
+      id: projectId(newId(this.#clock)),
       tenantId: ctx.tenantId,
       title,
       status: "INSPIRATION",
@@ -173,13 +178,13 @@ export class InMemoryBusinessStore implements TenantDirectory, ProjectRepository
     const record = this.#projects.get(id);
     // 跨租户读取返回 null，而不是泄露“这个 id 存在但你不能看”。
     // 这和很多内核对象查询的安全习惯类似：权限不够时不暴露对象存在性。
-    if (record === undefined || record.tenantId !== ctx.tenantId) {
+    if (record?.tenantId !== ctx.tenantId) {
       return null;
     }
     return record;
   }
 
-  listProjects(ctx: TenantContext): ReadonlyArray<ProjectRecord> {
+  listProjects(ctx: TenantContext): readonly ProjectRecord[] {
     this.#assertTenantMember(ctx);
     return [...this.#projects.values()].filter((project) => project.tenantId === ctx.tenantId);
   }
@@ -205,7 +210,7 @@ export class InMemoryBusinessStore implements TenantDirectory, ProjectRepository
     }
     const createdAt = now(this.#clock);
     const record: ChapterRecord = {
-      id: chapterId(randomUUID()),
+      id: chapterId(newId(this.#clock)),
       tenantId: ctx.tenantId,
       projectId: input.projectId,
       chapterNumber: input.chapterNumber,
@@ -224,13 +229,13 @@ export class InMemoryBusinessStore implements TenantDirectory, ProjectRepository
   getChapter(ctx: TenantContext, id: ChapterId): ChapterRecord | null {
     this.#assertTenantMember(ctx);
     const record = this.#chapters.get(id);
-    if (record === undefined || record.tenantId !== ctx.tenantId) {
+    if (record?.tenantId !== ctx.tenantId) {
       return null;
     }
     return record;
   }
 
-  listChapters(ctx: TenantContext, id: ProjectId): ReadonlyArray<ChapterRecord> {
+  listChapters(ctx: TenantContext, id: ProjectId): readonly ChapterRecord[] {
     const project = this.getProject(ctx, id);
     if (project === null) {
       return [];
@@ -254,13 +259,22 @@ export class InMemoryBusinessStore implements TenantDirectory, ProjectRepository
         throw new Error("usage project not found in tenant");
       }
     }
+    if (input.chapterId !== null) {
+      const chapter = this.getChapter(ctx, input.chapterId);
+      if (chapter === null) {
+        throw new Error("usage chapter not found in tenant");
+      }
+      if (input.projectId !== null && chapter.projectId !== input.projectId) {
+        throw new Error("usage chapter does not belong to project");
+      }
+    }
     const user = this.#users.get(ctx.userId);
     if (user === undefined) {
       throw new Error("user not found");
     }
     const periodMonth = toPeriodMonth(input.occurredAt, user.timezone);
     const record: LlmUsageEventRecord = {
-      id: usageEventId(randomUUID()),
+      id: usageEventId(newId(this.#clock)),
       tenantId: ctx.tenantId,
       userId: ctx.userId,
       projectId: input.projectId,
@@ -288,7 +302,7 @@ export class InMemoryBusinessStore implements TenantDirectory, ProjectRepository
     return record;
   }
 
-  listUsageEvents(ctx: TenantContext): ReadonlyArray<LlmUsageEventRecord> {
+  listUsageEvents(ctx: TenantContext): readonly LlmUsageEventRecord[] {
     this.#assertTenantMember(ctx);
     return this.#usageEvents.filter((event) => event.tenantId === ctx.tenantId && event.userId === ctx.userId);
   }
@@ -325,7 +339,7 @@ export class InMemoryBusinessStore implements TenantDirectory, ProjectRepository
     const next: QuotaMonthlyBucketRecord =
       existing === undefined
         ? {
-            id: quotaBucketId(randomUUID()),
+            id: quotaBucketId(newId(this.#clock)),
             tenantId: event.tenantId,
             userId: event.userId,
             projectId: projectIdValue,

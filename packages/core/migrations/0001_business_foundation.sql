@@ -1,8 +1,8 @@
 -- Narrative Maestro M1 business foundation.
 -- 这份 migration 先固定最难回头改的业务地基：认证表、租户边界、作品/章节、LLM 用量流水和月度配额桶。
 
-CREATE EXTENSION IF NOT EXISTS pgcrypto;
 CREATE EXTENSION IF NOT EXISTS citext;
+CREATE EXTENSION IF NOT EXISTS age;
 
 CREATE TYPE tenant_role AS ENUM ('owner');
 CREATE TYPE project_status AS ENUM (
@@ -24,7 +24,7 @@ CREATE TYPE currency_code AS ENUM ('CNY');
 
 -- NextAuth / Auth.js 兼容表。认证生命周期交给成熟方案，业务只消费登录后的 user_id。
 CREATE TABLE users (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  id uuid PRIMARY KEY,
   name text,
   email citext NOT NULL UNIQUE,
   email_verified timestamptz,
@@ -67,7 +67,7 @@ CREATE TABLE verification_tokens (
 );
 
 CREATE TABLE tenants (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  id uuid PRIMARY KEY,
   name text NOT NULL,
   owner_user_id uuid NOT NULL REFERENCES users(id),
   plan text NOT NULL DEFAULT 'free',
@@ -84,7 +84,7 @@ CREATE TABLE tenant_members (
 CREATE INDEX tenant_members_user_id_tenant_id_idx ON tenant_members(user_id, tenant_id);
 
 CREATE TABLE projects (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  id uuid PRIMARY KEY,
   tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
   title text NOT NULL,
   status project_status NOT NULL DEFAULT 'INSPIRATION',
@@ -100,7 +100,7 @@ CREATE UNIQUE INDEX projects_tenant_title_active_idx ON projects(tenant_id, titl
 CREATE INDEX projects_tenant_updated_idx ON projects(tenant_id, updated_at DESC, id DESC) WHERE deleted_at IS NULL;
 
 CREATE TABLE chapters (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  id uuid PRIMARY KEY,
   tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
   project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
   chapter_number integer NOT NULL CHECK (chapter_number > 0),
@@ -121,7 +121,7 @@ CREATE UNIQUE INDEX chapters_tenant_project_number_active_idx ON chapters(tenant
 CREATE INDEX chapters_tenant_project_status_idx ON chapters(tenant_id, project_id, status, chapter_number) WHERE deleted_at IS NULL;
 
 CREATE TABLE chapter_versions (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  id uuid PRIMARY KEY,
   tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
   project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
   chapter_id uuid NOT NULL REFERENCES chapters(id) ON DELETE CASCADE,
@@ -134,7 +134,7 @@ CREATE TABLE chapter_versions (
 CREATE UNIQUE INDEX chapter_versions_git_ref_idx ON chapter_versions(tenant_id, project_id, chapter_id, git_ref);
 
 CREATE TABLE llm_usage_events (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  id uuid PRIMARY KEY,
   tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
   user_id uuid NOT NULL REFERENCES users(id),
   project_id uuid REFERENCES projects(id) ON DELETE SET NULL,
@@ -160,7 +160,7 @@ CREATE INDEX llm_usage_project_month_idx ON llm_usage_events(tenant_id, project_
 CREATE INDEX llm_usage_trace_idx ON llm_usage_events(tenant_id, trace_id, occurred_at DESC);
 
 CREATE TABLE quota_monthly_buckets (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  id uuid PRIMARY KEY,
   tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
   user_id uuid NOT NULL REFERENCES users(id),
   project_id uuid REFERENCES projects(id) ON DELETE CASCADE,
