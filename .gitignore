@@ -1,3 +1,14 @@
+# Node / pnpm 本地依赖目录
+node_modules/
+apps/**/.next/
+
+# 本机环境变量与服务数据
+.env
+
+# 浏览器验证生成物
+.playwright-mcp/
+narrative-maestro-*.png
+
 # PlantUML 验证脚本生成物
 .plantuml/
 

@@ -41,3 +41,13 @@
 **原因**：当前 Codex Windows 沙箱的 PowerShell 后台进程管理受环境变量和权限限制影响，不是预览服务脚本本身的 HTTP 逻辑错误。
 
 **处理**：需要稳定预览时，优先在一个可保持运行的终端中前台执行 `node <skill-dir>/scripts/serve-markdown-preview.mjs <markdown-path> --port 4173`；Codex 侧可用并行请求验证服务响应。若必须后台运行，优先用用户本机终端手动启动。
+
+---
+
+## 2026-05-14 | 本机代理会干扰 localhost HTTP / WebSocket 验证
+
+**现象**：`curl http://127.0.0.1:<port>` 被转到 Privoxy 并返回 502；Playwright 打开 Next dev 页面时，页面可渲染，但 HMR WebSocket 反复报 `ERR_INVALID_HTTP_RESPONSE` 或 Next 提示 dev resource cross-origin blocked。
+
+**原因**：当前环境存在本机代理配置，普通 HTTP 请求需要显式绕过代理；Next dev 还会默认拦截未配置的 dev origin。
+
+**处理**：命令行验证 localhost 时使用 `curl --noproxy '*' ...`。Next dev 在 `next.config.ts` 配置 `allowedDevOrigins: ["127.0.0.1"]` 后，Playwright console 显示 `[HMR] connected`。
