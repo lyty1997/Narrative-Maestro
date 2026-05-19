@@ -2,7 +2,15 @@ import tseslint from "typescript-eslint";
 
 export default tseslint.config(
   {
-    ignores: ["node_modules/**", "dist/**", "coverage/**", ".vitest/**", "apps/**/.next/**", "eslint.config.js"]
+    ignores: [
+      "node_modules/**",
+      "dist/**",
+      "coverage/**",
+      ".vitest/**",
+      "apps/**/.next/**",
+      "commitlint.config.cjs",
+      "eslint.config.js"
+    ]
   },
   ...tseslint.configs.strictTypeChecked,
   ...tseslint.configs.stylisticTypeChecked,

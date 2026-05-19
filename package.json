@@ -11,19 +11,36 @@
     "db:migrate": "bash scripts/db-migrate.sh",
     "db:rollback": "bash scripts/db-rollback.sh",
     "db:check": "bash scripts/db-check.sh",
+    "build": "pnpm --filter @narrative-maestro/api build && pnpm --filter @narrative-maestro/web build",
     "typecheck": "tsc --noEmit",
+    "format": "prettier --write \"**/*.{ts,tsx,js,mjs,cjs,json,yml,yaml,css}\"",
+    "format:check": "prettier --check \"**/*.{ts,tsx,js,mjs,cjs,json,yml,yaml,css}\"",
     "lint": "eslint .",
     "test": "vitest run",
-    "test:integration": "vitest run tests/integration --passWithNoTests",
+    "test:integration": "vitest run tests/integration",
     "test:runtime": "bash scripts/runtime-dev-check.sh smoke",
     "test:stability": "bash scripts/runtime-dev-check.sh stability",
     "test:load": "bash scripts/runtime-dev-check.sh load",
-    "verify": "pnpm typecheck && pnpm lint && pnpm test"
+    "verify": "pnpm format:check && pnpm typecheck && pnpm lint && pnpm test",
+    "prepare": "husky"
+  },
+  "lint-staged": {
+    "*.{ts,tsx,js,mjs,cjs,json,yml,yaml,css}": [
+      "prettier --write"
+    ],
+    "*.{ts,tsx,js,mjs}": [
+      "eslint --fix"
+    ]
   },
   "devDependencies": {
+    "@commitlint/cli": "^21.0.1",
+    "@commitlint/config-conventional": "^21.0.1",
     "@types/node": "^22.15.3",
     "drizzle-kit": "^0.31.10",
     "eslint": "^9.26.0",
+    "husky": "^9.1.7",
+    "lint-staged": "^17.0.5",
+    "prettier": "^3.8.3",
     "typescript": "^5.8.3",
     "typescript-eslint": "^8.32.0",
     "vitest": "^3.1.3"

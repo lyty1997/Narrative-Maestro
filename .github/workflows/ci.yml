@@ -42,6 +42,9 @@ jobs:
       - name: Run integration test entrypoint
         run: pnpm test:integration
 
+      - name: Verify app builds
+        run: pnpm build
+
       - name: Run runtime smoke check
         run: pnpm test:runtime
 
