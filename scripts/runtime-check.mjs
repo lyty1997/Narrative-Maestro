@@ -26,19 +26,37 @@ import { performance } from "node:perf_hooks";
 const PROFILES = {
   smoke: {
     checks: [
-      { name: "api-healthz", url: "http://127.0.0.1:3002/healthz", requests: 12, concurrency: 3, p95Ms: 1_000 },
+      {
+        name: "api-healthz",
+        url: "http://127.0.0.1:3002/healthz",
+        requests: 12,
+        concurrency: 3,
+        p95Ms: 1_000
+      },
       { name: "web-home", url: "http://127.0.0.1:3000", requests: 8, concurrency: 2, p95Ms: 2_500 }
     ]
   },
   stability: {
     checks: [
-      { name: "api-healthz", url: "http://127.0.0.1:3002/healthz", requests: 180, concurrency: 6, p95Ms: 1_000 },
+      {
+        name: "api-healthz",
+        url: "http://127.0.0.1:3002/healthz",
+        requests: 180,
+        concurrency: 6,
+        p95Ms: 1_000
+      },
       { name: "web-home", url: "http://127.0.0.1:3000", requests: 60, concurrency: 3, p95Ms: 3_500 }
     ]
   },
   load: {
     checks: [
-      { name: "api-healthz", url: "http://127.0.0.1:3002/healthz", requests: 500, concurrency: 25, p95Ms: 1_000 },
+      {
+        name: "api-healthz",
+        url: "http://127.0.0.1:3002/healthz",
+        requests: 500,
+        concurrency: 25,
+        p95Ms: 1_000
+      },
       { name: "web-home", url: "http://127.0.0.1:3000", requests: 120, concurrency: 6, p95Ms: 4_000 }
     ]
   }
@@ -131,7 +149,10 @@ async function runCheck(check) {
   );
 
   if (failed.length > 0) {
-    const sample = failed.slice(0, 3).map((result) => String(result.status)).join(", ");
+    const sample = failed
+      .slice(0, 3)
+      .map((result) => String(result.status))
+      .join(", ");
     throw new Error(`${check.name} had ${failed.length} failed requests. Sample: ${sample}`);
   }
   if (p95 > check.p95Ms) {

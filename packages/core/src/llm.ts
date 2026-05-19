@@ -138,7 +138,10 @@ export function createMockLlmProvider(input?: {
     complete(request: MeteredLlmRequest): Promise<LlmProviderResult> {
       // mock provider 不连外网、不消耗真实 key，但仍返回 usage。
       // 这样测试可以验证“计量路径”而不依赖 DeepSeek/Kimi/GLM。
-      const inputTokens = request.messages.reduce((sum, message) => sum + Math.ceil(message.content.length / 4), 0);
+      const inputTokens = request.messages.reduce(
+        (sum, message) => sum + Math.ceil(message.content.length / 4),
+        0
+      );
       const outputText = input?.text ?? "mock llm response";
       const usage: TokenUsage = {
         inputTokens,
@@ -152,7 +155,7 @@ export function createMockLlmProvider(input?: {
         modelUsed: "mock-metered",
         providerUsed: "mock",
         usage,
-        errorCode: status === "succeeded" ? null : input?.errorCode ?? "llm.mock_failed"
+        errorCode: status === "succeeded" ? null : (input?.errorCode ?? "llm.mock_failed")
       });
     }
   };

@@ -1,11 +1,4 @@
-import type {
-  ChapterId,
-  ChapterStatus,
-  DraftSubstate,
-  ProjectId,
-  TenantContext,
-  TenantId
-} from "./types.ts";
+import type { ChapterId, ChapterStatus, DraftSubstate, ProjectId, TenantContext, TenantId } from "./types.ts";
 
 export interface ChapterRecord {
   readonly id: ChapterId;

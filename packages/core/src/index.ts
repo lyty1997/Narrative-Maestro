@@ -1,8 +1,4 @@
-export type {
-  ChapterCreateInput,
-  ChapterRecord,
-  ChapterRepository
-} from "./chapters.ts";
+export type { ChapterCreateInput, ChapterRecord, ChapterRepository } from "./chapters.ts";
 export type {
   LlmMessage,
   LlmProvider,
@@ -11,18 +7,9 @@ export type {
   MeteredLlmResult
 } from "./llm.ts";
 export { createMockLlmProvider, meteredLlmCall, MeteringWriteError } from "./llm.ts";
-export type {
-  ProjectCreateInput,
-  ProjectRecord,
-  ProjectRepository
-} from "./projects.ts";
+export type { ProjectCreateInput, ProjectRecord, ProjectRepository } from "./projects.ts";
 export { InMemoryBusinessStore } from "./store.ts";
-export type {
-  TenantDirectory,
-  TenantMemberRecord,
-  TenantRecord,
-  UserRecord
-} from "./tenant.ts";
+export type { TenantDirectory, TenantMemberRecord, TenantRecord, UserRecord } from "./tenant.ts";
 export type {
   ChapterId,
   ChapterStatus,

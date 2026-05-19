@@ -44,13 +44,7 @@ function bucketKey(input: {
   readonly periodMonth: string;
   readonly projectId: ProjectId | null;
 }): string {
-  return [
-    input.tenantId,
-    input.userId,
-    input.scope,
-    input.periodMonth,
-    input.projectId ?? "user"
-  ].join(":");
+  return [input.tenantId, input.userId, input.scope, input.periodMonth, input.projectId ?? "user"].join(":");
 }
 
 // 这是 M1 的业务内核模拟器，不是最终数据库实现。
@@ -58,7 +52,9 @@ function bucketKey(input: {
 // 1. 所有业务对象必须带 tenantId；
 // 2. 任何查询都必须拿 TenantContext 过滤；
 // 3. LLM usage event 只能追加，bucket 只是可重算缓存。
-export class InMemoryBusinessStore implements TenantDirectory, ProjectRepository, ChapterRepository, UsageLedger {
+export class InMemoryBusinessStore
+  implements TenantDirectory, ProjectRepository, ChapterRepository, UsageLedger
+{
   readonly #users = new Map<UserId, UserRecord>();
   readonly #tenants = new Map<TenantId, TenantRecord>();
   readonly #tenantMembers = new Map<string, TenantMemberRecord>();
@@ -304,7 +300,9 @@ export class InMemoryBusinessStore implements TenantDirectory, ProjectRepository
 
   listUsageEvents(ctx: TenantContext): readonly LlmUsageEventRecord[] {
     this.#assertTenantMember(ctx);
-    return this.#usageEvents.filter((event) => event.tenantId === ctx.tenantId && event.userId === ctx.userId);
+    return this.#usageEvents.filter(
+      (event) => event.tenantId === ctx.tenantId && event.userId === ctx.userId
+    );
   }
 
   getMonthlyBucket(
@@ -358,7 +356,8 @@ export class InMemoryBusinessStore implements TenantDirectory, ProjectRepository
             inputTokensConsumed: existing.inputTokensConsumed + event.usage.inputTokens,
             outputTokensConsumed: existing.outputTokensConsumed + event.usage.outputTokens,
             cacheHitTokensConsumed: existing.cacheHitTokensConsumed + event.usage.cacheHitTokens,
-            cacheCreationTokensConsumed: existing.cacheCreationTokensConsumed + event.usage.cacheCreationTokens,
+            cacheCreationTokensConsumed:
+              existing.cacheCreationTokensConsumed + event.usage.cacheCreationTokens,
             costConsumedMicrounits: existing.costConsumedMicrounits + event.costMicrounits,
             updatedAt
           };
