@@ -51,3 +51,13 @@
 **原因**：当前环境存在本机代理配置，普通 HTTP 请求需要显式绕过代理；Next dev 还会默认拦截未配置的 dev origin。
 
 **处理**：命令行验证 localhost 时使用 `curl --noproxy '*' ...`。Next dev 在 `next.config.ts` 配置 `allowedDevOrigins: ["127.0.0.1"]` 后，Playwright console 显示 `[HMR] connected`。
+
+---
+
+## 2026-05-19 | Linux Codex 沙箱启动时 bwrap loopback 配置失败
+
+**现象**：在 Linux Codex 环境中执行普通只读命令时，命令尚未进入项目逻辑就失败：`bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted`。
+
+**原因**：当前容器 / 命名空间环境不允许 bubblewrap 配置 loopback 地址，属于沙箱网络命名空间初始化失败，不是项目脚本、Node、pnpm 或 rg 本身的问题。
+
+**处理**：按审批机制改用 `sandbox_permissions=require_escalated` 重新执行同一类只读或验证命令；如果只是验证 localhost 服务，仍需结合 `curl --noproxy '*'` 规避本机代理影响。

@@ -1357,3 +1357,68 @@ UI/交互层（A 系列，章节编辑器）：
 遗留：
 - 旧 `implementation-plan.md §4` 仍保留历史 M1 任务清单，但 §0.5 已明确覆盖；后续可整段重排旧任务。
 - 尚未安装 TypeScript / ESLint / Drizzle / NextAuth 依赖，完整 `tsc`、数据库 migration 执行和 NextAuth adapter 接入待下一步。
+
+### 2026-05-19 | Agent Tools 分层设计草案
+
+完成内容：
+- 根据用户决议新增 `docs/backend/services/agent-tools-spec.md`，将 Tools 明确拆成三层：
+  - L1 公共 Agent 工具箱：所有 Agent 在授权任务内可调用的通用能力。
+  - L2 Agent 独有工具箱：Director / Writer / Reviewer / GraphBuilder / Stylist 各自的业务特权工具。
+  - L3 Context Orchestrator 私有工具箱：raw Git / EventStore replay / AGE 查询 / token 估算 / 上下文压缩等底层能力，不进入 Agent tool list。
+- 明确“上下文装配不等于工具发放”：`AssembledContext` 只代表本次推理工作集，工具可见性由 Agent Runtime / Tool Registry 按 `agent_type + task_kind + project_config` 授权。
+- 更新 `docs/README.md` 文档导航，补充 Agent Tools spec 入口。
+- 更新 `docs/architecture.md` 与 `context-orchestrator-spec.md`，把 Agent Tool Registry / Toolbox 纳入核心服务层，并说明 Context Orchestrator 不再被理解为所有工具的唯一发放者。
+
+遗留：
+- 本轮仅完成设计草案，状态为待用户确认；确认后再进入代码实现。
+- 后续实现需补 `ToolRegistry` / `AgentToolbox` 类型、tool call 审计事件、L3 私有工具不进入 LLM tool list 的测试。
+
+### 2026-05-19 | Prompt Cache 友好装配设计补充
+
+完成内容：
+- 根据用户关于“所有上下文由 Context Orchestrator 装配是否会降低 KV / prompt cache 命中率、导致成本膨胀”的问题，补充 prompt-cache-friendly assembly 设计约束。
+- 更新 `docs/backend/services/context-orchestrator-spec.md`：
+  - 新增 §4.4 Prompt Cache 友好装配。
+  - 明确装配顺序为稳定系统前缀 → 稳定项目基线 → 半稳定章节上下文 → 动态任务输入。
+  - 规定结构化内容必须确定性排序和序列化，`trace_id` / `task_id` / timestamp 等运行时字段不得进入 LLM 可见 prompt。
+  - 要求 Arc summary / 项目基线摘要等可复用块记录 `source_hash` 与 `rendered_hash`，源内容未变化时不得重新生成不同措辞摘要。
+  - 在 `AssembledContext.metadata` 增加 `assembly_fingerprint` / `stable_prefix_hash` / `dynamic_suffix_hash`。
+- 更新 `docs/backend/services/llm-gateway-spec.md`：
+  - 在 `llm_usage_events` 增加 `prompt_cache_diagnostics` 诊断字段。
+  - 明确 Gateway 记录 provider 实际 `cache_hit_tokens`，并按 provider / model / task_kind 聚合 cache 命中率。
+  - Phase 1 不做 provider-specific `cache_control`，但必须消费 DeepSeek `prompt_cache_hit_tokens` 折扣并记录诊断。
+- 更新 `docs/architecture.md` §8.5 摘要，明确统一上下文装配不能牺牲 prompt cache 命中率。
+
+遗留：
+- 后续实现需补确定性序列化测试、稳定 hash 回归测试，以及 cache 命中率异常的监控查询。
+
+### 2026-05-19 18:23:39 +08:00 | 编程前质量门禁复查
+
+完成内容：
+- 对照 `docs/README.md`、`codex-rules/rules/codex-workflow.md`、`typescript-coding-rules.md`、`typescript-testing-rules.md`、`git-workflow.md` 与 `implementation-plan.md`，复查正式编码前的工程规范、代码质量规范和自动门禁。
+- 确认根目录已有 `pnpm-workspace.yaml`、严格 `tsconfig.json`、类型感知 ESLint、Vitest、`pnpm typecheck` / `pnpm lint` / `pnpm test` / `pnpm test:integration` / `pnpm verify`、GitHub Actions CI 与 nightly stability workflow。
+- 运行 `pnpm typecheck`、`pnpm lint`、`pnpm test`，三者通过；运行 `pnpm test:integration` 通过，但当前没有真实集成测试用例。
+- 发现并记录当前 Linux Codex 沙箱 `bwrap loopback` 初始化失败问题，已追加到 `codex-rules/known-issues.md`。
+
+遗留：
+- M1.A.01 中的 Prettier、Husky、lint-staged 尚未落地；commit 本地门禁仍缺。
+- M1.D.01 中的 PR / issue 模板、commitlint、分支保护仍未落地；分支保护还需要在 GitHub 仓库设置中配置。
+- CI 已跑 typecheck / lint / unit / integration 空入口 / runtime smoke / migration，但尚未跑 Web/API build、真实集成测试、Playwright e2e、覆盖率阈值和自定义规则门禁。
+
+### 2026-05-19 18:37:13 +08:00 | 编程规范与门禁缺口补齐
+
+完成内容：
+- 补齐本地提交门禁：新增 Prettier、Husky、lint-staged、commitlint；`pre-commit` 执行 staged 文件格式化与 lint，`commit-msg` 校验提交格式。
+- 补齐协作模板：新增 PR 模板、bug / feature issue 模板，以及 GitHub branch protection 设置清单。
+- 补齐 CI 构建门禁：根 `pnpm build` 串联 API 与 Web build，CI 在基础验证和集成测试后执行构建。
+- 补齐真实集成测试入口：`pnpm test:integration` 不再允许空跑，新增 `tests/integration/api-healthz.test.ts` 验证 Hono `/healthz` 契约。
+- 接入格式门禁：`pnpm verify` 现在包含 `pnpm format:check`，并对现有代码 / 配置文件做了一次 Prettier 归一化。
+
+验证：
+- `pnpm verify` 通过：format check / typecheck / lint / 7 个测试全绿。
+- `pnpm test:integration` 通过：1 个真实集成测试。
+- `pnpm build` 通过：API type build + Next production build 均通过。
+
+遗留：
+- GitHub 分支保护仍需在远端仓库 Settings 中按 `.github/BRANCH_PROTECTION.md` 手动启用。
+- Playwright e2e、覆盖率阈值、i18n key 对齐、自定义 raw SQL / CJK 字符串 lint 规则仍待后续业务骨架稳定后补。
