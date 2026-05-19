@@ -2,7 +2,7 @@
 
 > 版本：v1.0 | 日期：2026-05-08 | 状态：已确认（用户决议落地）
 >
-> 依赖文档：`docs/architecture.md`、`docs/backend/agents/director-spec.md`、`docs/backend/agents/reviewer-spec.md`、`docs/backend/agents/writer-spec.md`
+> 依赖文档：`docs/architecture.md`、`docs/backend/services/agent-tools-spec.md`、`docs/backend/agents/director-spec.md`、`docs/backend/agents/reviewer-spec.md`、`docs/backend/agents/writer-spec.md`
 
 ---
 
@@ -13,6 +13,7 @@ Context Orchestrator 是 Narrative Maestro 的**上下文装配与证据寻址�
 本文档不负责：
 - 系统总体架构（见 `../../architecture.md`）
 - 各 Agent 行为细节（见对应 spec）
+- Agent 工具箱授权与可见性（见 `agent-tools-spec.md`）
 - LLM Gateway / LiteLLM 的接入细节（见后续技术规范文档）
 
 ## 2. 服务定位
@@ -35,6 +36,7 @@ Context Orchestrator **不承担**以下职责：
 - 不生成文本（那是 Writer）、不审核文本（那是 Reviewer）、不抽取图谱（那是 GraphBuilder）
 - 不决定 token 预算的总额（预算由 LLM Gateway 基于模型类型下发）
 - 不做模型路由（LLM Gateway 负责）
+- 不作为所有 Agent 工具的唯一发放者；工具授权由 Agent Tool Registry / Toolbox 负责，Orchestrator 只提供上下文、证据、指标 facade 与私有底层读取能力
 
 它的价值是"**让上下文装配这件事成为一件可控、可度量、可审计的系统能力**"——不是 LLM 调用链的附属组件。
 
@@ -43,6 +45,7 @@ Context Orchestrator **不承担**以下职责：
 | 协作方 | Context Orchestrator 承担 | 协作方承担 |
 |---|---|---|
 | **Writer / Reviewer / Director / GraphBuilder** | 按任务装配上下文 | 提出任务 + 消费装配结果 |
+| **Agent Tool Registry / Toolbox** | 提供上下文、证据与指标类工具实现；保留 Orchestrator 私有 raw 工具 | 按 agent / task 授权 L1 公共工具与 L2 独有工具 |
 | **Knowledge Graph Service** | 调用 service 方法取节点 / 关系 | 提供一跳 SQL + 多跳 Cypher |
 | **LLM Gateway** | 提供装配好的上下文 | 执行模型调用 + 返回结果 |
 | **Versioning Service (git + EventStore)** | 调用读接口取历史版本或事件 | 提供 replay 与快照 |
@@ -54,6 +57,8 @@ Context Orchestrator **不承担**以下职责：
 ### 3.1 主要方法
 
 Context Orchestrator 对外暴露统一的 TypeScript 接口（最终实现以技术规范文档为准；本 spec 定义契约）：
+
+> 注意：以下接口是服务 facade，不表示这些方法会全部随 `AssembledContext` 暴露给 Agent。Agent 可见工具由 `agent-tools-spec.md` 的 L1 / L2 / L3 分层决定；Orchestrator 私有 raw Git / EventStore replay / AGE 查询 / token 估算等工具不得进入 LLM tool list。
 
 ```typescript
 interface ContextOrchestrator {
@@ -106,6 +111,9 @@ interface AssembledContext {
     items_included: string[];    // 装配了哪些信号
     items_dropped: string[];     // 因预算裁剪掉的信号
     degradation_level: 0 | 1 | 2 | 3;  // 降级档位
+    assembly_fingerprint: string; // 本次装配结构指纹：用于排查 prompt cache 命中率异常
+    stable_prefix_hash: string;   // 稳定前缀内容 hash；源内容不变时必须保持不变
+    dynamic_suffix_hash: string;  // 动态后缀内容 hash；用户输入 / tool_result 改变时允许变化
   };
 }
 ```
@@ -155,6 +163,51 @@ Orchestrator 按以下顺序装配并累计 token 占用：
 5. **其它基线项**：未列出的通用基线项按余下预算装配
 
 每一步装配前都检查预算是否足够；不够时进入降级流程。
+
+### 4.4 Prompt Cache 友好装配
+
+Orchestrator 的目标不只是“把上下文塞进 token 预算”，还必须避免破坏 provider 的 prompt cache / 前缀缓存命中率。否则每次装配都生成语义相同但文本不同的 prompt，会让 DeepSeek 等 provider 看到“全新输入”，导致 `cache_hit_tokens` 下降、输入 token 按全价计费，项目月度成本被放大。
+
+#### 4.4.1 分段顺序
+
+装配后的 messages 必须按“稳定前缀 → 半稳定基线 → 动态任务输入”的顺序组织：
+
+1. **稳定系统前缀**：产品级规则、Agent 职责、输出 schema、工具使用约束。除 spec 变更外不得变化。
+2. **稳定项目基线**：项目设定摘要、卷目标、长期角色设定、世界规则摘要。源内容不变时，文本与排序必须完全稳定。
+3. **半稳定章节上下文**：当前 Arc 摘要、最近章节摘要、伏笔状态、相关 plotline。章节推进或摘要版本变化时才允许变化。
+4. **高度动态任务输入**：本轮用户指令、当前章节片段、tool_result preview、错误重试说明。动态内容放在末尾，避免污染前缀缓存。
+
+#### 4.4.2 确定性序列化规则
+
+所有进入 prompt 的结构化内容必须使用确定性序列化：
+
+- 同一类条目按稳定 key 排序，例如 `volume_id`、`chapter_index`、`plotline_id`、`character_id`。
+- JSON / Markdown 模板字段顺序固定，不依赖 `Map` 遍历、数据库默认返回顺序或对象插入顺序。
+- 空字段使用统一占位策略：要么省略，要么输出固定标记，不能同一字段有时省略、有时输出空字符串。
+- 数字、日期、枚举使用统一格式；时间戳只在业务确实需要被 LLM 判断时进入 prompt。
+- `trace_id`、`task_id`、`agent_run_id`、`llm_call_id`、运行时间、随机 ID 等每次变化的观测字段不得进入 LLM 可见 prompt，只能进入 metadata / 日志 / EventStore。
+
+#### 4.4.3 内容寻址与摘要稳定性
+
+Arc summary、项目基线摘要、角色长期设定摘要等可复用块必须内容寻址：
+
+- 每个可复用块记录 `source_hash` 与 `rendered_hash`。
+- 源内容未变化时，禁止重新生成不同措辞的摘要。
+- 摘要模型升级或模板升级导致 `rendered_hash` 变化时，必须记录版本号，便于解释 cache 命中率下降。
+- 大原文优先以证据指针 + 稳定 preview 表达；只有任务确实需要时才通过 `resolveEvidence()` 展开。
+
+#### 4.4.4 缓存诊断元数据
+
+每次 `assemble()` 必须产出以下诊断字段，随 LLM 调用 metadata 写入 usage 事件：
+
+| 字段 | 含义 |
+|---|---|
+| `assembly_fingerprint` | 装配模板版本 + 分段顺序 + items 列表的结构指纹 |
+| `stable_prefix_hash` | 稳定系统前缀 + 稳定项目基线的内容 hash |
+| `dynamic_suffix_hash` | 半稳定上下文 + 本轮动态输入的内容 hash |
+| `cache_eligible_tokens_estimate` | 估算可被 provider prompt cache 复用的前缀 token 数 |
+
+Gateway 负责记录 provider 返回的实际 `cache_hit_tokens`。如果 `stable_prefix_hash` 长期不变但 `cache_hit_tokens` 持续接近 0，优先排查 Orchestrator 是否把动态字段误放入前缀，或 provider / 中转站是否不支持 prompt cache。
 
 ---
 

@@ -250,6 +250,7 @@ Phase 1 不引入不成熟的 TypeScript LLM SDK，也不把 LiteLLM Proxy 作�
 | **Extension Registry** | 可插拔扩展 Agent 的注册中心：定义 `pre_draft` / `post_draft` / `pre_review` / `post_approval` / `pre_export` 等扩展点；用户在项目设置里注册 / 启用 / 配置扩展 Agent；Phase 1 仅 Stylist 注册到 `post_draft`。失败兜底分两层（F1 走 Gateway 五层兜底 / F2 收紧重试 1 次后降级原始输入）+ 项目级熔断器（连续 3 次失败禁用），详见 `docs/backend/agents/stylist-spec.md §2.7` |
 | **Project Service** | 管理项目状态、阶段推进、项目配置与基础元数据 |
 | **Context Orchestrator / Memory Service** | 管理长期事实、Arc 摘要、上下文装配、结构化裁剪、证据指针解析。详细行为规范见 `docs/backend/services/context-orchestrator-spec.md` |
+| **Agent Tool Registry / Toolbox** | 按 `agent_type + task_kind` 授权工具箱：L1 公共 Agent 工具、L2 Agent 独有工具、L3 Context Orchestrator 私有工具。上下文装配不等于工具发放；工具权限真相源见 `docs/backend/services/agent-tools-spec.md` |
 | **Knowledge Graph Service** | 封装图谱的统一查询接口：一跳 / 属性查询走 SQL，多跳关系查询走 Apache AGE 的 Cypher。业务层只看 service 方法，不直接写底层查询。同时承担 pending 增量的 merge / reject 流转 |
 | **LLM Gateway** | 统一 LLM 调用入口（流式 SSE + 五层兜底恢复 + 平台 key 池路由）；内部用 TypeScript 原生 OpenAI-compatible ProviderAdapter + fetch 适配多 provider。Phase 1 接入 DeepSeek + Kimi + GLM 三家中文优化模型，Anthropic Claude 留 Phase 2；详见 `docs/backend/services/llm-gateway-spec.md` |
 | **Import / Export Service** | 负责导入解析、导入分析、语义重建、项目数据包导出与作品导出 |
@@ -673,7 +674,9 @@ Writer 与 Reviewer 在章节生产与审核时，共享同一组**通用上下�
 
 不同 Agent 的差异主要体现在**取材权重**与**附加强基线**两个维度：Writer 对"最近几章原文"的权重高于其它项，因为正文生成需要紧扣文本惯性；Reviewer 则额外把"已确认大纲 / 细纲 / 图谱快照"作为强审核基线，在通用基线之上形成更硬的判断依据。具体差异由各 spec 展开。
 
-详细的调用接口、token 预算、降级策略、证据指针解析流程、Story Arc 摘要触发规则等 Context Orchestrator 的专项行为规范见 `docs/backend/services/context-orchestrator-spec.md`。
+统一装配不能牺牲 prompt cache 命中率。Context Orchestrator 必须采用缓存友好的确定性装配：稳定系统前缀与项目基线放前面，动态用户输入和 tool_result 放后面；结构化内容固定排序；trace_id / timestamp 等运行时字段不得进入 LLM 可见 prompt；Arc summary 与项目基线摘要按内容 hash 复用。这样才能避免“语义相同但文本抖动”的 prompt 反复打碎 provider 前缀缓存，导致输入 token 成本放大。
+
+详细的调用接口、token 预算、降级策略、prompt cache 友好装配、证据指针解析流程、Story Arc 摘要触发规则等 Context Orchestrator 的专项行为规范见 `docs/backend/services/context-orchestrator-spec.md`。
 
 ### 8.6 事件溯源（EventStore）
 
@@ -734,6 +737,7 @@ Narrative Maestro 的 Agent 不是"一问一答"式无长度积累的调用—�
 
 - 本节（`architecture.md §8.7`）：定义三层模型与协作原则，作为架构级规约
 - `context-orchestrator-spec.md §5`：展开 Layer A / B / C 在 Orchestrator 层的具体接口、预算档位、四档运行机制、熔断阈值与无状态约定
+- `agent-tools-spec.md`：定义 L1 公共工具箱、L2 Agent 独有工具箱、L3 Context Orchestrator 私有工具箱；明确“上下文装配不等于工具发放”
 - `director-spec.md §9.4`：独立核验过程中 Layer B 运行齿轮与熔断器的具体应用
 - `reviewer-spec.md §9`：Reviewer 任务的 Layer C 无状态调用约定
 - `writer-spec.md §4`：Writer 长章节生成中 Layer B 的预留接口（Phase 1 不触发，为后续章节内工具调用预留）

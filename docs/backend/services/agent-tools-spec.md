@@ -1,0 +1,159 @@
+# Agent Tools — 分层工具箱规范
+
+> 版本：v1.0 | 日期：2026-05-19 | 状态：待用户确认（本轮设计决议草案）
+>
+> 依赖文档：`../../architecture.md`、`context-orchestrator-spec.md`、`llm-gateway-spec.md`、`../agents/director-spec.md`、`../agents/writer-spec.md`、`../agents/reviewer-spec.md`、`../agents/graphbuilder-spec.md`、`../agents/stylist-spec.md`
+
+---
+
+## 1. 文档定位
+
+本文档是 **Agent 工具箱分层** 的真相源。它回答三个问题：
+
+1. 哪些工具是所有 Agent 都能用的公共能力？
+2. 哪些工具只属于某个 Agent？
+3. 哪些底层工具只能由 Context Orchestrator 使用，不能暴露给 Agent？
+
+本文档不定义具体 prompt，也不替代各 Agent 的行为 spec。各 Agent spec 只描述“什么时候该用什么能力”，工具权限、注册与暴露边界统一以本文为准。
+
+## 2. 核心原则
+
+### 2.1 上下文装配不等于工具发放
+
+Context Orchestrator 负责装配 `AssembledContext`，但 **不需要把每个可用工具都随上下文一起交给 Agent**。
+
+正确模型是：
+
+- **上下文**：本次 LLM 推理需要看的工作集，由 Context Orchestrator 装配。
+- **工具箱**：本次 Agent 任务允许调用的能力集，由 Agent Runtime / Tool Registry 按 `agent_type + task_kind + project_config` 授权。
+- **底层适配器**：数据库、Git、AGE、EventStore、缓存、token 估算等基础设施，只能由核心服务调用。
+
+这类似 Linux 中“进程地址空间”和“系统调用表”的区别：进程能看到的内存，不等于它能调用的全部内核能力；系统调用也不是由内存快照一起发放的。
+
+### 2.2 工具按权限分层，而不是按实现位置分层
+
+一个工具可以由 Context Orchestrator 实现，也可以由 LLM Gateway、Versioning Service、Knowledge Graph Service 或 Agent Runtime 实现。关键不是代码放在哪里，而是：
+
+- 谁有权调用？
+- 输入输出是否经过 schema 校验？
+- 结果是否进入 EventStore / usage ledger？
+- 是否允许出现在 LLM 的 `tool_use` 列表中？
+
+### 2.3 Agent 不直接接触原始基础设施
+
+Agent 不直接访问 PostgreSQL、AGE Cypher、Gitea、Valkey、provider API 或 EventStore raw writer。Agent 只能调用注册过的 typed tool。这样可以把权限边界、租户隔离、审计、重试和熔断收敛到工具层。
+
+## 3. 三层工具箱
+
+### 3.1 L1：公共 Agent 工具箱
+
+公共工具箱是 Director、Writer、Reviewer、GraphBuilder、Stylist 都可以在授权任务内使用的能力。它们提供“任务运行所需的通用服务”，不表达某个 Agent 的业务特权。
+
+| 工具类别 | 能力 | 说明 |
+|---|---|---|
+| `llm.call` / `llm.stream` | 统一模型调用 | 实际入口仍是 LLM Gateway / `meteredLlmCall`；所有调用记 token 与成本 |
+| `task.progress` | 写任务进度 | 只写 agent task lifecycle 事件，不写业务状态 |
+| `task.log` | 写结构化运行日志 | 禁止写密钥、正文全文、provider key；用于 trace 追踪 |
+| `content_safety.check` | 内容合规检查 | 可用于用户输入、Agent 输出、提交前检查；结果按合规 spec 处理 |
+| `context.request` | 请求一次上下文装配 | 调用 Context Orchestrator 的 `assemble()`；返回上下文，不返回工具全集 |
+| `tool_result.record` | 工具结果登记 | 大结果按 Layer B 规则落 EventStore，只把 preview / pointer 留在 live context |
+
+公共工具箱不能绕过 Agent 的职责边界。例如 Stylist 可以用 `llm.call` 做 polish，但不能因此获得修改图谱或推进章节状态的权力。
+
+### 3.2 L2：Agent 独有工具箱
+
+独有工具箱表达每个 Agent 的业务特权。只有对应 Agent 可以调用；其他 Agent 即使知道工具名也会被 Tool Registry 拒绝。
+
+| Agent | 独有工具箱 | 权限边界 |
+|---|---|---|
+| **Director** | `workflow.transition`、`agent.dispatch`、`review.translate`、`review.challenge`、`user_decision.apply`、`graph.merge_or_discard_pending` | 唯一流程协调者；可以调度其他 Agent，但不直接写正文、不直接抽图谱 |
+| **Writer** | `draft.start_stream`、`draft.append_delta`、`draft.pause`、`draft.resume`、`draft.rewrite_region`、`draft.finish` | 只生产 / 改写 DRAFT 正文；不决定审核通过，不写正式图谱 |
+| **Reviewer** | `review.create_report`、`review.add_issue`、`review.attach_evidence_ref`、`review.attach_metric`、`review.finalize_report` | 只产出审核报告；不直接对用户发声，不修改章节正文或 pending patch |
+| **GraphBuilder** | `graph.extract_pending_patch`、`graph.align_candidate`、`graph.mark_requires_review`、`graph.write_pending_patch` | 只写候选 pending patch；不直接 merge 正式图谱 |
+| **Stylist** | `style.load_config`、`style.polish_text`、`style.validate_polish`、`style.rollback_to_original` | 只做表达层 polish；不装配大纲 / 图谱 / pending，不改变结构事实 |
+
+独有工具可以内部调用 L1 公共工具，也可以调用受控 service facade。比如 `review.attach_metric` 可以消费由 Orchestrator 度量引擎产生的指标，但 Reviewer 不获得 Orchestrator 的原始图谱查询能力。
+
+### 3.3 L3：Context Orchestrator 私有工具箱
+
+这些工具只允许 Context Orchestrator 调用，**不得出现在 Agent 的 tool list 中，也不得作为 LLM tool_use 暴露**。
+
+| 私有工具类别 | 能力 | 原因 |
+|---|---|---|
+| `raw_git.read_chapter_commit` | 按 git ref 读取章节原文 | 防止 Agent 任意读取大量正文或绕过证据指针 |
+| `raw_eventstore.replay` | 回放结构化事件 | EventStore 是真相源，回放必须由服务层控制版本与租户边界 |
+| `raw_graph.query_sql` / `raw_graph.query_cypher` | 读 AGE / 图谱快照 | 防止 Agent 越权多跳查询或把未审核事实当正式事实 |
+| `raw_db.read_model` | 读取 outline / rules / project / chapter 等表 | 所有读取必须经过 tenant、revision、状态约束 |
+| `token.estimate` | 估算上下文 token | 只服务 Layer A 装配裁剪，不是 Agent 决策工具 |
+| `context.compress` | Layer A / Layer B 压缩 | 压缩策略是系统治理，不交给 LLM 自行决定 |
+| `cache.read_write` | 读写 Valkey 缓存 | 缓存是性能层，不是业务事实 |
+
+L3 工具的输出可以被 Orchestrator 处理后变成 `AssembledContext`、`EvidenceBundle`、`Metrics` 或 `tool_result_event` 指针，但 Agent 只能看到处理后的结构化结果。
+
+## 4. Tool Registry 与授权模型
+
+Phase 1 实现时应引入 `ToolRegistry` / `AgentToolbox` 概念：
+
+```typescript
+type AgentType = 'director' | 'writer' | 'reviewer' | 'graphbuilder' | 'stylist';
+
+interface AgentToolboxRequest {
+  readonly agent: AgentType;
+  readonly task_kind: string;
+  readonly project_id: string;
+  readonly task_id: string;
+}
+
+interface AgentToolbox {
+  readonly public_tools: ReadonlyArray<ToolDefinition>;
+  readonly agent_tools: ReadonlyArray<ToolDefinition>;
+}
+```
+
+运行规则：
+
+1. Agent Runtime 根据 `agent + task_kind + project_config` 从 Tool Registry 取工具箱。
+2. L1 公共工具默认可见，但仍受任务状态、tenant、quota、content safety 约束。
+3. L2 独有工具只对对应 Agent 可见。
+4. L3 Orchestrator 私有工具不进入 Tool Registry 的 Agent 可见列表，只在 Orchestrator 内部注册。
+5. 每次 tool call 必须记录 `trace_id`、`task_id`、`agent_run_id`、`tool_name`、输入摘要、输出摘要、耗时与错误码。
+
+## 5. 与 Context Orchestrator 的关系
+
+Context Orchestrator 仍是唯一上下文装配入口，但它不再被理解为“所有工具的发放者”。它承担三类职责：
+
+1. **上下文装配**：`assemble()` 返回本次推理工作集。
+2. **证据与指标 facade**：对 Agent 暴露受控的 `resolveEvidence()` / `computeMetrics()` 等高层接口。
+3. **私有底层工具使用者**：独占 raw Git / EventStore replay / AGE 查询 / token 估算 / 压缩工具。
+
+因此，Agent 调用工具时有两条路径：
+
+- 调用 L1 / L2 工具：由 Agent Runtime / Tool Registry 授权和执行。
+- 调用证据或指标类工具：通过 Orchestrator facade 执行，但只返回经过裁剪和审计的结果。
+
+## 6. 与 Layer B 的关系
+
+Layer B 治理的是工具运行后的 live context，而不是工具授权本身。
+
+- Tool Registry 决定“这个 Agent 能不能调用这个工具”。
+- Layer B 决定“这个 tool_result 如何留在上下文里”。
+- EventStore 决定“这个工具结果和过程如何长期可审计”。
+
+三者不能混用：不能用上下文压缩代替权限控制，也不能用权限控制代替工具结果预算。
+
+## 7. Phase 1 范围
+
+Phase 1 需要落地：
+
+- L1 / L2 / L3 三层分类与静态注册表。
+- `agent + task_kind` 维度的工具授权。
+- tool call 的结构化日志与 EventStore 事件。
+- L3 私有工具不进入 LLM tool list 的硬约束。
+- `resolveEvidence()` / `computeMetrics()` 作为 Orchestrator facade 对 Agent 暴露，而 raw 查询能力只留在 Orchestrator 内部。
+
+Phase 1 不做：
+
+- 用户自定义工具 marketplace。
+- 第三方插件任意注册代码执行工具。
+- Agent 自主请求扩权。
+- 未经 spec 确认的联网搜索、文件系统访问或外部发布平台操作。
