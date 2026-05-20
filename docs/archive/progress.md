@@ -1422,3 +1422,22 @@ UI/交互层（A 系列，章节编辑器）：
 遗留：
 - GitHub 分支保护仍需在远端仓库 Settings 中按 `.github/BRANCH_PROTECTION.md` 手动启用。
 - Playwright e2e、覆盖率阈值、i18n key 对齐、自定义 raw SQL / CJK 字符串 lint 规则仍待后续业务骨架稳定后补。
+
+### 2026-05-20 00:05:57 +08:00 | M1 编码前文档收口
+
+完成内容：
+- 根据用户确认，将 `docs/backend/services/agent-tools-spec.md` 从“待用户确认”改为“已确认（用户决议落地）”，后续可作为 ToolRegistry / AgentToolbox 编码依据。
+- 重写 `docs/implementation-plan.md §4 M1 详细任务清单`，移除旧的自研 Auth / 完整 i18n 前置路线，改为 schema + tenant + metering + Project / Chapter 业务地基优先。
+- 在 `implementation-plan.md §4.0` 明确下一批 Codex 编码入口：
+  - M1.A.05 Drizzle typed schema + PG Repository。
+  - M1.A.06 Hono 错误码 / trace / 日志契约。
+  - M1.A.07 NextAuth/Auth.js 接入边界 + 默认 tenant bootstrap。
+  - M1.A.10 EventStore 最小 append / list。
+  - M1.A.08 Project / Chapter HTTP API。
+- 同步 M1 已完成项状态：工程化门禁、dev services / migration SQL、内存业务内核、`meteredLlmCall` 计量内核、Web smoke shell、协作模板、CI build 与 integration 入口。
+- 更新 M1 Definition of Done 与附录 A 任务依赖图，避免 Codex 后续被旧关键路径误导。
+
+遗留：
+- GitHub 远端 branch protection 仍需在仓库 Settings 中手动启用。
+- Dev services 与 migration 仍需在可运行 Docker 的本机环境做一次实机验收。
+- 下一步编码从 M1.A.05 / M1.A.06 开始；M1.A.09 草稿保存 + 章节状态机紧跟本批任务之后做。涉及接口、schema、状态机或错误码变化时继续先改对应真相源文档。
