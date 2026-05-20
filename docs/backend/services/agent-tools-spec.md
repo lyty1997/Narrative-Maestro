@@ -1,6 +1,6 @@
 # Agent Tools — 分层工具箱规范
 
-> 版本：v1.0 | 日期：2026-05-19 | 状态：待用户确认（本轮设计决议草案）
+> 版本：v1.0 | 日期：2026-05-20 | 状态：已确认（用户决议落地）
 >
 > 依赖文档：`../../architecture.md`、`context-orchestrator-spec.md`、`llm-gateway-spec.md`、`../agents/director-spec.md`、`../agents/writer-spec.md`、`../agents/reviewer-spec.md`、`../agents/graphbuilder-spec.md`、`../agents/stylist-spec.md`
 
