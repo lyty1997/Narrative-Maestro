@@ -39,8 +39,79 @@ DTO 是跨网络传输的数据结构体。它类似 C 里的 `struct`：字段�
 
 - Phase 1 使用 session cookie。
 - cookie 必须 `HttpOnly` + `SameSite=Lax`；生产环境启用 `Secure`。
-- 前端不读取 session cookie 内容，只通过 `/auth/me` 判断登录态。
+- 前端不读取 session cookie 内容，只通过 `/api/v1/auth/me` 判断登录态。
 - 非 GET / HEAD 请求必须带 CSRF token。
+
+### 1.3a M1 Auth.js 接入边界
+
+M1 使用 **Auth.js / NextAuth + dev-only Credentials Provider** 跑通真实 session cookie、CSRF 与默认 tenant bootstrap；不接第三方 OAuth，不自研注册、密码 hash、邮箱验证或找回密码。
+
+**Provider 开关**：
+- dev-only credentials 只允许在非生产环境启用；`AUTH_DEV_CREDENTIALS_ENABLED=true` 只作为非生产受控环境的显式开关。
+- 生产环境无论配置如何都不得启用 dev credentials；如果检测到开启，API 必须启动失败，而不是降级继续运行。
+- M1 只支持一个或少量由环境变量配置的开发账号，例如 `DEV_AUTH_EMAIL` / `DEV_AUTH_PASSWORD` / `DEV_AUTH_NAME`；不开放公开注册表单。
+
+**Session 与 cookie**：
+- 登录、登出、session 续期走 `/api/auth/*`，由 Auth.js 维护 `users` / `accounts` / `sessions`。
+- 业务 API 不读取前端传入的 `tenant_id`；`TenantContext = { tenantId, userId }` 只能由服务端根据 Auth.js session 推导。
+- 前端只通过 `GET /api/v1/auth/me` 获取当前 user / tenant / feature flags；不解析 session cookie。
+
+**CSRF**：
+- 前端 fetch wrapper 在第一次写操作前调用 Auth.js CSRF endpoint（`GET /api/auth/csrf`）获取 token，缓存在内存中。
+- 所有非 GET / HEAD 的 `/api/v1/*` 请求必须带 `X-CSRF-Token`；缺失或不匹配返回 `auth.csrf_invalid`。
+- `Idempotency-Key` 不能替代 CSRF；两者解决的问题不同：前者防重复提交，后者防跨站伪造。
+
+**默认 tenant bootstrap**：
+- 每次解析 session 后，Auth boundary 调 `ensureDefaultTenant(user)`，保证用户至少有一个 owner tenant。
+- `ensureDefaultTenant` 必须在数据库事务中执行，并用 user 维度的短事务锁或等价机制避免并发首次登录创建两个 tenant。
+- 若已存在 owner membership，直接返回该 tenant；若不存在，创建 `tenants` 与 `tenant_members(role=owner)`。
+- 默认 tenant 名称：优先 `{user.name}的工作区`，否则 `{email local-part}的工作区`；名称只作展示，不参与权限判断。
+
+**错误边界**：
+- 未登录、session 过期或 session user 不存在：`auth.session_expired`。
+- CSRF 缺失或不匹配：`auth.csrf_invalid`。
+- 客户端伪造 `tenant_id` / `user_id` 字段：zod 默认拒绝未知字段；路径资源跨租户访问一律按资源不存在返回 404。
+
+### 1.3b M1 Idempotency-Key 服务端契约
+
+`Idempotency-Key` 用来保护写请求重试，避免用户双击、浏览器 retry、网络断开重发时重复创建项目、重复触发 Writer 或重复 git commit。它像一次写 syscall 的“重放保护号”：key 标识用户意图，`request_hash` 校验这次 syscall 参数是否一致。
+
+**客户端 key 格式**：
+- 前端生成 key 时必须带业务前缀，格式为 `<scope>:<uuidv7>`，例如 `project.create:018f...`、`chapter.publish:018f...`、`writer.generate:018f...`。
+- `scope` 只用于排障和可读性，不参与权限判断；前端不得把 `tenant_id` / `user_id` 拼进 key。
+- key 只在同一次用户写操作及其 retry 中复用；用户重新点击一次新的写操作必须生成新 key。
+
+**服务端唯一作用域**：
+- PG 真相源唯一约束固定为 `(tenant_id, user_id, method, route_scope, idempotency_key)`。
+- `tenant_id` / `user_id` 只能来自服务端 session 推导出的 `TenantContext`。
+- `route_scope` 使用规范化路由模板，不使用具体 URL：例如 `/api/v1/projects/{project_id}/chapters`，避免同一接口因 path param 不同产生不可控 key 空间。
+
+**request_hash**：
+- 同一个 key 重试时，服务端必须比较 `request_hash`，不能只相信客户端 key。
+- `request_hash = sha256(method + route_scope + canonical_path_params + canonical_query + canonical_json_body)`。
+- 不纳入 hash：`X-Trace-Id`、`X-Request-Id`、`X-CSRF-Token`、cookie、`Idempotency-Key` 自身。
+- 同一作用域下 key 已存在但 `request_hash` 不同，返回 `409 request.idempotency_conflict`，不执行业务。
+
+**状态机**：
+
+```text
+missing/invalid -> rejected
+new             -> processing
+processing      -> succeeded | failed_retryable | failed_final
+failed_retryable -> processing | failed_final
+```
+
+| 状态 | 行为 |
+|---|---|
+| `processing` | 第一次请求已进入业务执行；相同 key + hash 的并发 retry 返回 `409 request.idempotency_in_progress`。 |
+| `succeeded` | 服务端 replay 原成功响应：HTTP status、response body、resource_type、resource_id 必须来自 `idempotency_keys`。 |
+| `failed_retryable` | 失败但允许同 key + 同 hash 重试，例如 Gitea 短暂不可用、网络超时；key 不算永久占用。 |
+| `failed_final` | 确定失败且不会产生成功 replay，例如业务规则拒绝；同 key + 同 hash 再来时 replay 原失败响应，用户发起新的写操作必须生成新 key。 |
+
+**失败占用规则**：
+- zod 校验失败、未认证、CSRF 失败、`request_hash` 冲突不创建 `idempotency_keys` 成功记录；这些请求还没有进入幂等保护区。
+- 进入业务执行后，必须写 `processing` 行；如果外部副作用可能已经发生，失败时更新为 `failed_retryable` 或 `failed_final`，不能直接删除行。
+- 跨存储写入（PG + Gitea + EventStore）必须先持久化幂等行，再执行副作用；恢复逻辑以 PG 中的 `idempotency_keys` 为真相源，Valkey 只能做短期加速缓存。
 
 ### 1.4 成功响应包裹
 
@@ -75,6 +146,69 @@ DTO 是跨网络传输的数据结构体。它类似 C 里的 `struct`：字段�
 ```
 
 M1 默认 cursor pagination；禁止 offset pagination 暴露给前端，避免后续大表翻页性能问题。
+
+**Cursor 编码规则（M1 固定）**：
+- `cursor` 是后端生成的不透明字符串，前端不得解析、拼接或修改，只能在下一页请求中原样传回。
+- 编码格式：`base64url(JSON.stringify(payload))`，M1 暂不签名；payload 只包含分页继续所需的排序字段和版本号。
+- 通用 payload：`{ "v": 1, "sort": "updated_at_desc", "updated_at": ISODate, "id": UUIDv7 }`。append-only 列表使用 `created_at_desc` 与 `created_at`；章节顺序列表使用 `chapter_number_asc`、`chapter_number` 与 `id`。
+- 后端解析失败、版本不支持、payload 缺字段或排序模式不匹配时返回 `request.invalid_cursor`（400）；不要静默回到第一页，避免用户误以为数据连续。
+- `limit` 必须 clamp 到各接口声明的最大值；`next_cursor = null` 表示没有下一页。
+
+| 列表接口 | 排序 | cursor payload |
+|---|---|---|
+| `GET /api/v1/projects` | `updated_at desc, id desc` | `{ v, sort: "updated_at_desc", updated_at, id }` |
+| `GET /api/v1/projects/{project_id}/director/messages` | `created_at desc, id desc` | `{ v, sort: "created_at_desc", created_at, id }` |
+| `GET /api/v1/projects/{project_id}/chapters` | `chapter_number asc, id asc` | `{ v, sort: "chapter_number_asc", chapter_number, id }` |
+| `GET /api/v1/chapters/{chapter_id}/versions` | `created_at desc, sha desc` | `{ v, sort: "created_at_desc", created_at, sha }` |
+
+---
+
+### 1.5 入站字段边界（zod 实现基线）
+
+本节是 `packages/shared/src/api/*` zod schema 的字段级基线。数据库字段可以更宽，但 API 入站先按这里限制，避免大对象、超长文本或异常 JSON 直接打到 service / DB。
+
+#### 1.5.1 通用标量
+
+| 类型 / 字段 | M1 约束 | 说明 |
+|---|---|---|
+| `UUIDv7` | UUID 字符串；入站必须符合 UUID 格式 | M1 不在 API 层强校验 v7 位型，统一由 `createUuidV7()` 生成服务端 ID |
+| `ISODate` | ISO 8601 UTC 字符串，最大 40 字符 | 服务端权威时间由后端生成；客户端时间只作弱信号 |
+| `cursor` | 1-2048 字符；base64url 字符集 | 具体 payload 见 §1.4 |
+| `Idempotency-Key` | `<scope>:<uuidv7>`；scope 2-64 字符，只允许小写字母、数字、`.`、`_`、`-`；总长不超过 128 字符 | scope 仅用于排障；服务端作用域仍按 tenant/user/method/route/key 计算 |
+| `limit` | integer；接口默认值与最大值按逐接口声明；最小 1 | 后端必须 clamp 到最大值 |
+| `revision` / `draft_revision` | integer；1 至 2_147_483_647 | PostgreSQL integer 正数范围 |
+| `chapter_number` | integer；1 至 100_000 | M1 足够覆盖长篇；防止负数和异常大值 |
+| `order_index` | integer；0 至 1_000_000 | M1 暂不做小数排序键 |
+| `content_hash` | SHA-256 hex，64 字符 | 由服务端计算，入站一般不信任客户端 |
+| `git_ref` / `sha` | 7-64 字符；hex 前缀或完整 SHA | Gitea 返回值为准；API 不接受任意长字符串 |
+
+#### 1.5.2 文本字段
+
+| 字段 | M1 约束 | 说明 |
+|---|---|---|
+| `ProjectCreateRequest.title` / `ProjectPatchRequest.title` | trim 后 1-80 字符 | 同 tenant 未删除项目唯一；空白折叠由 service 处理 |
+| `ChapterCreateRequest.title` / chapter title patch | trim 后 1-120 字符 | 章节标题展示用，不存正文 |
+| `DirectorMessageCreateRequest.content` | trim 后 1-4_000 字符 | Director 对话输入；超过应让用户拆分 |
+| `OutlinePatchRequest.title` | trim 后 1-120 字符 | 大纲节点标题 |
+| `OutlinePatchRequest.body` | 0-20_000 字符 | 大纲正文块，M1 不接超大设定集 |
+| `RulePatchRequest.detailed_outline` | 0-20_000 字符 | 单章细纲 |
+| `DraftPatchRequest.draft_content_temp` | 0-500_000 字符 | L2 临时草稿；正式版本仍走 Gitea |
+| `ChapterPublishRequest.commit_message` / `ChapterRevertRequest.commit_message` | trim 后 1-160 字符 | 走 Gitea commit message；前缀规约见 git-governance |
+| `ReviewReportSummary.issues[].summary` | 1-1_000 字符 | 前端折叠面板摘要 |
+| `ChapterVersionContentResource.content_markdown` | 出站最大 1_000_000 字符 | 单章正文读取；超限后续走下载/stream，不在 M1 普通 JSON 返回 |
+| `ChapterDiffResource.diff_unified` | 出站最大 1_000_000 字符 | 超限返回 `diff_truncated: true`（实现 DTO 时补字段） |
+
+#### 1.5.3 JSONB / 配置字段
+
+| 字段 | M1 约束 | 说明 |
+|---|---|---|
+| `model_preferences` | JSON object；序列化后不超过 16KB | 项目级模型偏好，M1 只透传受控 key |
+| `style_config` | JSON object；序列化后不超过 16KB | 风格偏好，Stylist 完整使用在 M3 |
+| `OutlinePatchRequest.metadata` | JSON object；序列化后不超过 32KB | 大纲节点自由 metadata |
+| `RulePatchRequest.writing_constraints` | JSON object；序列化后不超过 32KB | 写作约束 |
+| `RulePatchRequest.hook_design` | JSON object；序列化后不超过 16KB | 章节钩子设计 |
+
+JSON object 入站必须拒绝 `null`、array 顶层、循环结构（JSON 本身不支持但测试要覆盖）、超过 20 层嵌套的对象。未知字段默认拒绝；确需透传的配置对象用 zod `.passthrough()`，但只允许在上述 JSONB 字段内使用。
 
 ---
 
@@ -116,6 +250,54 @@ M1 默认 cursor pagination；禁止 offset pagination 暴露给前端，避免�
 }
 ```
 
+### 2.2a 409 `current` payload 固定结构
+
+所有 409 冲突错误必须返回 `current`，且 `current` 必须是服务端当前可用于 UI 对比或重试的最小资源快照。`params.expected_revision` 表示客户端提交的版本，`params.actual_revision` 表示服务端当前版本；git ref 冲突使用 `expected_git_ref` / `actual_git_ref`。
+
+```typescript
+type ConflictErrorCode =
+  | "outline.revision_conflict"
+  | "rule.revision_conflict"
+  | "chapter.revision_conflict"
+  | "chapter.draft_revision_conflict"
+  | "chapter.git_ref_conflict";
+
+interface ConflictErrorResponse<C extends ConflictErrorCode, TCurrent> {
+  error_code: C;
+  params: Record<string, string | number | boolean | null>;
+  current: TCurrent;
+  request_id: UUIDv7;
+  trace_id: UUIDv7;
+}
+```
+
+| 错误码 | `current` schema | 用途 |
+|---|---|---|
+| `outline.revision_conflict` | `OutlineNodeResource` | 前端展示服务端当前节点，用户选择覆盖 / 放弃 / 手动合并 |
+| `rule.revision_conflict` | `RuleResource` | 前端展示当前细纲 / 约束 / hook 设计 |
+| `chapter.revision_conflict` | `ChapterResource`（不含 `content_markdown`） | 章节元数据或 publish/revert 基于旧主 revision |
+| `chapter.draft_revision_conflict` | `DraftConflictCurrent` | L2 草稿多 tab / 多设备冲突 |
+| `chapter.git_ref_conflict` | `GitRefConflictCurrent` | L3 publish 基于旧正文版本，需用户先对比最新 git_ref |
+
+```typescript
+interface DraftConflictCurrent {
+  chapter_id: UUIDv7;
+  draft_revision: number;
+  draft_content_temp: string | null;
+  draft_updated_at: ISODate | null;
+  draft_session_id: UUIDv7 | null;
+}
+
+interface GitRefConflictCurrent {
+  chapter_id: UUIDv7;
+  chapter_revision: number;
+  git_ref: string | null;
+  latest_version?: ChapterVersionResource;
+}
+```
+
+`current` 不得包含完整 provider prompt、cookie、CSRF token、provider key。`chapter.draft_revision_conflict.current.draft_content_temp` 允许包含正文草稿，因为这是用户明确编辑的同一章节冲突处理所必需；其他冲突默认不返回完整正文。
+
 ### 2.3 错误分类
 
 | HTTP | 用途 | 示例 |
@@ -124,12 +306,35 @@ M1 默认 cursor pagination；禁止 offset pagination 暴露给前端，避免�
 | 401 | 未登录 / session 过期 | `auth.session_expired` |
 | 403 | 已登录但无权限 / CSRF 失败 | `auth.csrf_invalid` |
 | 404 | 资源不存在 | `chapter.not_found` |
-| 409 | revision 冲突 | `chapter.draft_revision_conflict` |
+| 409 | revision / 幂等冲突 | `chapter.draft_revision_conflict` / `request.idempotency_conflict` |
 | 422 | 内容合规或业务规则拒绝 | `content_safety.blocked` |
 | 423 | 资源被短租约锁住 | `chapter.streaming_locked` |
 | 429 | quota / provider 限流 | `quota.daily_token_limit_reached` |
 | 500 | 未预期系统错误 | `system.unknown` |
 | 503 | 外部依赖不可用 | `llm.gateway_circuit_tripped` |
+
+### 2.4 状态码 / 状态枚举分层
+
+状态码解决“当前处在哪个状态、下一步能不能做”，错误码解决“为什么失败”。两者不能混用：HTTP status 只表达传输层成功 / 失败，`error_code` 表达失败原因，业务 `status` / `stage` / `completion_status` 表达资源或任务进度。
+
+| 层 | 字段 | M1 值来源 | 前端用途 |
+|---|---|---|---|
+| HTTP transport | HTTP status | §2.3 错误分类 | 决定 fetch 成功 / 失败分支；不直接当业务状态。 |
+| API error | `error_code` | §9 错误码矩阵 | 渲染用户可见错误文案、决定是否重试。 |
+| Project resource | `ProjectResource.status` | `project_status` enum | 控制工作台阶段导航：INSPIRATION / OUTLINE / RULES / WRITING / COMPLETED；KG / IMPORT_ANALYSIS 在 M1 UI 隐藏。 |
+| Chapter resource | `ChapterResource.status` | `chapter_status` enum | 控制章节按钮：生成、审核、编辑、批准、打回。 |
+| Draft resource | `draft_substate` | `draft_substate` enum | 控制 Writer 流式中 / 完成 / 暂停展示；M1 不提供真正 pause/resume API。 |
+| Idempotency record | `idempotency_keys.status` | `idempotency_status` enum | 控制 replay、并发 in-progress、可重试失败和最终失败。 |
+| SSE progress | `ProgressPayload.stage` | §4 SSE payload enum | 控制流式生成进度 UI。 |
+| SSE terminal | `DonePayload.completion_status` | §4 SSE payload enum | 控制 stream 最终 succeeded / failed / cancelled。 |
+| LLM usage | `llm_usage_events.status` | `llm_call_status` enum | 计量与排障；前端 M1 不直接展示明细。 |
+| Frontend local | `loading` / `empty` / `error` / `conflict` 等 | `frontend/m1-frontend-contract.md` | 只用于本地 UI，不写入后端，不进入 EventStore。 |
+
+规则：
+- 所有跨网络返回的状态字段必须由 shared zod enum 固定，禁止任意字符串。
+- 新增或改名任何业务 `status` / `stage` / `completion_status`，必须先更新对应真相源文档、shared schema、数据库 enum（如涉及）和前端状态处理。
+- HTTP `2xx` 不代表业务流程完成；例如 Writer SSE 建连成功只是进入 streaming，最终是否成功以 `done.completion_status` 和章节资源状态为准。
+- `status` 字段不替代 `error_code`；失败响应仍必须返回稳定 `error_code`。
 
 ---
 
@@ -196,7 +401,7 @@ M1 默认 cursor pagination；禁止 offset pagination 暴露给前端，避免�
 - `agent.run_started` / `agent.run_completed` / `agent.run_failed`
 - `llm.call_started` / `llm.call_completed` / `llm.call_failed`
 - `llm.provider_fallback`
-- `gitea.commit_created`
+- `chapter.generated`
 
 ### 3.4 前端日志
 
@@ -273,8 +478,10 @@ X-Trace-Id: 018f...
   "trace_id": "018f...",
   "request_id": "018f...",
   "task_id": "018f...",
+  "occurred_at": "2026-05-26T00:00:00.000Z",
   "payload": {
-    "text": "这一段新生成的正文"
+    "text": "这一段新生成的正文",
+    "content_offset": 1200
   }
 }
 ```
@@ -290,6 +497,86 @@ X-Trace-Id: 018f...
 | `error` | 流式过程中失败 |
 | `done` | 流结束 |
 
+字段级 payload schema：
+
+```typescript
+type SseChunkType = "content" | "thinking" | "progress" | "usage" | "error" | "done";
+
+type WriterSseChunk =
+  | SseChunk<ContentPayload>
+  | SseChunk<ThinkingPayload>
+  | SseChunk<ProgressPayload>
+  | SseChunk<UsagePayload>
+  | SseChunk<ErrorPayload>
+  | SseChunk<DonePayload>;
+
+interface SseChunk<TPayload> {
+  type: SseChunkType;
+  sequence: number;           // 从 1 开始，同一 request 内严格递增
+  trace_id: UUIDv7;
+  request_id: UUIDv7;
+  task_id: UUIDv7;
+  occurred_at: ISODate;
+  payload: TPayload;
+}
+
+interface ContentPayload {
+  text: string;               // 1-8_000 字符；前端按收到顺序 append
+  content_offset?: number;    // 可选，服务端已生成正文的累计字符偏移
+}
+
+interface ThinkingPayload {
+  text: string;               // 1-8_000 字符；默认不展示给普通用户
+  redacted: boolean;          // true 表示 provider 返回内容已被服务端裁剪或隐藏
+}
+
+interface ProgressPayload {
+  stage:
+    | "queued"
+    | "assembling_context"
+    | "calling_provider"
+    | "streaming"
+    | "committing_git"
+    | "updating_chapter"
+    | "completed";
+  percent?: number;           // integer 0-100；无法估算时省略
+  message_key?: string;       // 前端 i18n key，不返回中文句子
+}
+
+interface UsagePayload {
+  provider: "mock" | "deepseek" | "kimi" | "glm";
+  model_used: string;
+  input_tokens: number;
+  output_tokens: number;
+  cache_hit_tokens?: number;
+  cache_creation_tokens?: number;
+  cost_microunits: number;
+  currency: CurrencyCode;
+}
+
+interface ErrorPayload {
+  error_code: string;
+  params: Record<string, string | number | boolean | null>;
+  retryable: boolean;
+}
+
+interface DonePayload {
+  completion_status: "succeeded" | "failed" | "cancelled";
+  chapter_id?: UUIDv7;
+  git_ref?: string;
+  chapter_revision?: number;
+  usage_event_id?: UUIDv7;
+  event_id?: UUIDv7;          // 对应 EventStore 聚合事件，如 chapter.generated / llm.stream_completed
+}
+```
+
+SSE 约束：
+- `sequence` 从 1 开始，同一 HTTP request 内严格递增；M1 不支持断点续传，但日志必须能用 sequence 定位丢包位置。
+- `content.payload.text` 单 chunk 最大 8KB；provider 返回更大片段时服务端必须切片。
+- `error` 与 `done` 都是终止型 chunk；发送 `error` 后必须再发送一个 `done`，且 `done.completion_status = "failed"`。
+- 成功流必须至少发送一个 `progress` 和一个 `done`；是否发送 `usage` 取决于 provider 是否能在流末返回 usage，但最终 usage 必须落 `llm_usage_events`。
+- SSE chunk 不得包含完整 prompt、provider key、cookie、CSRF token。
+
 错误 chunk：
 
 ```json
@@ -299,11 +586,13 @@ X-Trace-Id: 018f...
   "trace_id": "018f...",
   "request_id": "018f...",
   "task_id": "018f...",
+  "occurred_at": "2026-05-26T00:00:19.000Z",
   "payload": {
     "error_code": "llm.provider_timeout",
     "params": {
       "provider_id": "deepseek_official"
-    }
+    },
+    "retryable": true
   }
 }
 ```
@@ -338,111 +627,719 @@ packages/shared/src/api/
 
 ---
 
-## 6. M1 API 清单
+## 6. M1 API 范围与清单
 
-### 6.1 Auth
+M1 API 只服务“单用户单项目最小闭环”：登录态 → 默认 tenant → 创建项目 → Director 灵感对话 → 简化大纲 / 规则 → 创建章节 → Writer 生成 → Reviewer textual → 用户保存版本。GraphBuilder pending、Stylist、导入、图谱可视化、完整结构化审核、支付与管理后台不进入 M1 API。
 
 M1 认证登录由 NextAuth / Auth.js 接管。本项目不自研注册、邮箱验证、密码 hash 和 session 生命周期；业务 API 只消费已登录 session，并解析 `TenantContext = { tenantId, userId }`。
 
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| `GET` / `POST` | `/api/auth/*` | NextAuth / Auth.js 内置路由 |
-| `GET` | `/api/v1/auth/me` | 当前用户 |
-
-### 6.2 Projects
-
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| `GET` | `/api/v1/projects` | 项目列表，cursor pagination |
-| `POST` | `/api/v1/projects` | 创建项目 + 同步创建 Gitea 仓库 |
-| `GET` | `/api/v1/projects/{project_id}` | 项目详情 |
-| `PATCH` | `/api/v1/projects/{project_id}` | 更新标题 / 设置 |
-| `DELETE` | `/api/v1/projects/{project_id}` | 软删除项目 |
-
-### 6.3 Director / Inspiration
-
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| `GET` | `/api/v1/projects/{project_id}/director/messages` | Director 对话历史 |
-| `POST` | `/api/v1/projects/{project_id}/director/messages` | 用户发送消息，返回普通响应或 SSE URL |
-| `POST` | `/api/v1/projects/{project_id}/stages/advance` | 用户确认推进阶段 |
-
-### 6.4 Outline / Rules
-
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| `GET` | `/api/v1/projects/{project_id}/outline` | 大纲树 |
-| `PATCH` | `/api/v1/outlines/{outline_id}` | 更新大纲节点，必须带 revision |
-| `GET` | `/api/v1/projects/{project_id}/rules` | 章节细纲 / 写作规则列表 |
-| `PATCH` | `/api/v1/rules/{rule_id}` | 更新规则，必须带 revision |
-
-### 6.5 Chapters
-
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| `GET` | `/api/v1/projects/{project_id}/chapters` | 章节列表 |
-| `GET` | `/api/v1/chapters/{chapter_id}` | 章节元数据 + 当前正文引用 |
-| `PATCH` | `/api/v1/chapters/{chapter_id}/draft` | L2 草稿保存，必须带 draft_revision |
-| `POST` | `/api/v1/chapters/{chapter_id}/generate` | 触发 Writer 流式生成 |
-| `POST` | `/api/v1/chapters/{chapter_id}/review` | 触发 Reviewer textual |
-| `POST` | `/api/v1/chapters/{chapter_id}/publish` | 用户主动保存版本 / publish 到 Gitea |
-| `GET` | `/api/v1/chapters/{chapter_id}/versions` | git 版本列表 |
+| 模块 | 方法 | 路径 | M1 用途 |
+|---|---|---|---|
+| Auth | `GET` / `POST` | `/api/auth/*` | Auth.js 内置登录、登出、session、CSRF 路由 |
+| Auth | `GET` | `/api/v1/auth/me` | 当前用户 + 当前 tenant；触发默认 tenant 幂等 bootstrap |
+| Projects | `GET` | `/api/v1/projects` | 项目列表 |
+| Projects | `POST` | `/api/v1/projects` | 创建项目 + Gitea 仓库占位 |
+| Projects | `GET` | `/api/v1/projects/{project_id}` | 项目详情 |
+| Projects | `PATCH` | `/api/v1/projects/{project_id}` | 更新标题 / 设置 |
+| Projects | `DELETE` | `/api/v1/projects/{project_id}` | 软删除项目 |
+| Director | `GET` | `/api/v1/projects/{project_id}/director/messages` | Director 对话历史 |
+| Director | `POST` | `/api/v1/projects/{project_id}/director/messages` | 用户发送消息，M1 可同步返回或返回 SSE 入口 |
+| Workflow | `POST` | `/api/v1/projects/{project_id}/stages/advance` | 用户确认推进项目阶段 |
+| Outline | `GET` | `/api/v1/projects/{project_id}/outline` | 大纲树 |
+| Outline | `PATCH` | `/api/v1/outlines/{outline_id}` | 更新大纲节点，revision 乐观锁 |
+| Rules | `GET` | `/api/v1/projects/{project_id}/rules` | 章节细纲 / 写作规则列表 |
+| Rules | `PATCH` | `/api/v1/rules/{rule_id}` | 更新规则，revision 乐观锁 |
+| Chapters | `GET` | `/api/v1/projects/{project_id}/chapters` | 章节列表 |
+| Chapters | `POST` | `/api/v1/projects/{project_id}/chapters` | 创建章节 |
+| Chapters | `GET` | `/api/v1/chapters/{chapter_id}` | 章节元数据 + 当前正文引用 |
+| Draft | `PATCH` | `/api/v1/chapters/{chapter_id}/draft` | L2 草稿保存，draft_revision 乐观锁 |
+| Writer | `POST` | `/api/v1/chapters/{chapter_id}/generate` | 触发 Writer 流式生成 |
+| Reviewer | `POST` | `/api/v1/chapters/{chapter_id}/review` | 触发 Reviewer textual |
+| Versions | `POST` | `/api/v1/chapters/{chapter_id}/publish` | 保存版本到 Gitea |
+| Versions | `GET` | `/api/v1/chapters/{chapter_id}/versions` | 版本列表 |
+| Versions | `GET` | `/api/v1/chapters/{chapter_id}/versions/{sha}` | 读取指定版本正文 |
+| Versions | `GET` | `/api/v1/chapters/{chapter_id}/diff` | 两个版本 diff |
+| Versions | `POST` | `/api/v1/chapters/{chapter_id}/revert` | 回退到指定版本 |
 
 ---
 
-## 7. M1 核心 DTO 摘要
+## 7. M1 逐接口契约
 
-### 7.1 TenantContext
+本章是实现 Hono handler 的直接依据。每个 handler 的结构固定为：认证与 CSRF → zod parse → 解析 `TenantContext` → Repository / Service → 包装响应。业务 handler 不直接拼 SQL、不直接调用 Gitea、不直接调用 provider；这些能力必须通过 Repository 或 Service facade。
+
+### 7.1 Auth
+
+#### GET `/api/v1/auth/me`
+
+返回当前登录用户、当前 tenant 与 M1 能力开关。前端启动时先调用它，相当于用户态进程先问内核“我是谁、我能访问哪个命名空间”。该接口也是默认 tenant bootstrap 的业务边界：如果用户已登录但还没有 owner tenant，服务端必须在返回前幂等创建。
+
+**Request**：无 body。
+
+**Response `200`**：`AuthMeResponse`
+
+```json
+{
+  "data": {
+    "user": {
+      "id": "018f0000-0000-7000-8000-000000000001",
+      "name": "作者A",
+      "email": "author@example.com",
+      "image": null,
+      "timezone": "Asia/Shanghai"
+    },
+    "tenant": {
+      "id": "018f0000-0000-7000-8000-000000000010",
+      "name": "作者A的工作区",
+      "role": "owner",
+      "plan": "free"
+    },
+    "features": {
+      "graph_builder": false,
+      "stylist": false,
+      "import_analysis": false
+    }
+  },
+  "meta": {
+    "request_id": "018f...",
+    "trace_id": "018f..."
+  }
+}
+```
+
+**Errors**：`auth.session_expired`。
+
+**Side effects**：调用 `ensureDefaultTenant(user)`；首次登录后若默认 tenant 不存在，幂等创建默认 tenant 与 owner membership；重复调用不得创建第二个 tenant。
+
+### 7.2 Projects
+
+#### GET `/api/v1/projects`
+
+**Query**：`cursor?: string`、`limit?: number`（默认 20，最大 50）、`status?: ProjectStatus`。
+
+**Response `200`**：列表包裹，`data: ProjectSummary[]`。
+
+**Errors**：`auth.session_expired`、`request.validation_failed`。
+
+#### POST `/api/v1/projects`
+
+创建项目，同时准备 Gitea 仓库路径。`Idempotency-Key` 必填，避免用户双击创建出两个项目。
+
+**Headers**：`Idempotency-Key`、`X-CSRF-Token`。
+
+**Request**：`ProjectCreateRequest`
+
+```json
+{
+  "title": "长夜将明",
+  "template_id": "xuanhuan",
+  "guidance_level": "balanced",
+  "auto_advance": false,
+  "monthly_cost_limit_microunits": 30000000
+}
+```
+
+**Response `201`**：`ProjectResource`。
+
+**Errors**：`project.title_conflict`、`template.not_found`、`auth.csrf_invalid`、`gitea.unavailable`。
+
+**Side effects**：同步创建 Gitea 仓库并写 `projects.git_repo_path`；追加 `project.created` EventStore 事件。Gitea 创建失败时整次创建失败，不留下无仓库项目。`git_repo_path` 是服务端内部字段，API 只返回 `git_repo_ready`。
+
+#### GET `/api/v1/projects/{project_id}`
+
+**Response `200`**：`ProjectResource`。
+
+**Errors**：`project.not_found`。跨租户访问必须表现为 404。
+
+#### PATCH `/api/v1/projects/{project_id}`
+
+更新标题、话术档位、流程开关与项目级设置。M1 的 W+ 行级乐观锁只覆盖 `chapters` / `outlines` / `rules` / `plotlines` 四张高频结构表；`projects` 更新频率低，Phase 1 先不加 project revision。
+
+**Request**：`ProjectPatchRequest`
+
+```json
+{
+  "title": "长夜将明：第一卷",
+  "guidance_level": "guided",
+  "auto_advance": false,
+  "monthly_cost_limit_microunits": 50000000
+}
+```
+
+**Response `200`**：`ProjectResource`。
+
+**Errors**：`project.not_found`、`project.title_conflict`。
+
+**Side effects**：更新 `projects` 设置字段；追加 `project.metadata_updated` 事件。
+
+#### DELETE `/api/v1/projects/{project_id}`
+
+M1 只做软删除，不删除 Gitea repo、不删除 EventStore。
+
+**Request**：无 body。
+
+**Response `200`**：`{ "deleted": true, "project_id": "018f..." }`。
+
+**Errors**：`project.not_found`。
+
+**Side effects**：设置 `deleted_at`；追加 `project.deleted` 事件。
+
+### 7.3 Director / Inspiration
+
+#### GET `/api/v1/projects/{project_id}/director/messages`
+
+**Query**：`cursor?: string`、`limit?: number`（默认 50，最大 100）。
+
+**Response `200`**：列表包裹，`data: DirectorMessageResource[]`。
+
+**Errors**：`project.not_found`。
+
+#### POST `/api/v1/projects/{project_id}/director/messages`
+
+M1 支持同步返回；当实现方选择流式 Director 回复时，返回 `mode: "stream"` 与 `stream_url`，前端再用 SSE 消费。无论同步还是流式，用户消息必须先落库，再触发 Director。
+
+**Headers**：`Idempotency-Key`、`X-CSRF-Token`。
+
+**Request**：`DirectorMessageCreateRequest`
+
+```json
+{
+  "client_message_id": "018f0000-0000-7000-8000-000000000101",
+  "content": "我想写一个被流放的皇子重新夺回天下的故事。",
+  "response_mode": "sync"
+}
+```
+
+**Response `200`**：`DirectorMessageCreateResponse`
+
+```json
+{
+  "data": {
+    "mode": "sync",
+    "user_message": {
+      "id": "018f...",
+      "role": "user",
+      "content": "我想写一个被流放的皇子重新夺回天下的故事。",
+      "created_at": "2026-05-26T00:00:00.000Z"
+    },
+    "assistant_message": {
+      "id": "018f...",
+      "role": "director",
+      "content": "我们先固定主角的流放原因、敌对势力和第一卷目标。",
+      "created_at": "2026-05-26T00:00:01.000Z"
+    },
+    "task_id": "018f..."
+  },
+  "meta": {
+    "request_id": "018f...",
+    "trace_id": "018f..."
+  }
+}
+```
+
+**Errors**：`project.not_found`、`content_safety.blocked`、`quota.monthly_limit_reached`、`llm.gateway_circuit_tripped`。
+
+**Side effects**：写 `conversations`；追加 `conversation.message_added`、`agent.task_started/completed`、`llm.*` 聚合事件；LLM 调用必须通过 `meteredLlmCall`。
+
+#### POST `/api/v1/projects/{project_id}/stages/advance`
+
+用户确认推进阶段。M1 允许的主路径是 `INSPIRATION → OUTLINE → RULES → WRITING → COMPLETED`；`KG` 与 `IMPORT_ANALYSIS` 在 M1 UI 隐藏，不能通过该接口进入。
+
+**Request**：`StageAdvanceRequest`
+
+```json
+{
+  "from_status": "INSPIRATION",
+  "to_status": "OUTLINE",
+  "user_decision_id": "018f0000-0000-7000-8000-000000000201"
+}
+```
+
+**Response `200`**：`ProjectResource`。
+
+**Errors**：`project.not_found`、`project.invalid_transition`、`project.minimum_structure_missing`。
+
+**Side effects**：更新 `projects.status`；追加 `project.stage_advanced` 事件。
+
+### 7.4 Outline / Rules
+
+#### GET `/api/v1/projects/{project_id}/outline`
+
+**Response `200`**：`OutlineTreeResponse`。
+
+**Errors**：`project.not_found`。
+
+#### PATCH `/api/v1/outlines/{outline_id}`
+
+M1 只支持更新节点文本、标题、同级排序与 metadata；复杂拖拽重排可在 M2 扩展。
+
+**Request**：`OutlinePatchRequest`
+
+```json
+{
+  "revision": 1,
+  "title": "第一卷：流放之地",
+  "body": "主角在边境建立第一批班底。",
+  "order_index": 10,
+  "metadata": {
+    "tone": "压抑后转燃"
+  }
+}
+```
+
+**Response `200`**：`OutlineNodeResource`。
+
+**Errors**：`outline.not_found`、`outline.revision_conflict`、`outline.order_conflict`。
+
+**Side effects**：追加 `outline.node_updated` 事件。
+
+#### GET `/api/v1/projects/{project_id}/rules`
+
+**Query**：`chapter_number?: number`、`volume_id?: string`。
+
+**Response `200`**：列表包裹，`data: RuleResource[]`。
+
+**Errors**：`project.not_found`。
+
+#### PATCH `/api/v1/rules/{rule_id}`
+
+**Request**：`RulePatchRequest`
+
+```json
+{
+  "revision": 1,
+  "detailed_outline": "本章写主角第一次发现边军粮仓被侵吞。",
+  "writing_constraints": {
+    "pov": "third_person_limited",
+    "avoid": ["过早暴露幕后主使"]
+  },
+  "hook_design": {
+    "ending_hook": "粮仓账册缺了一页"
+  }
+}
+```
+
+**Response `200`**：`RuleResource`。
+
+**Errors**：`rule.not_found`、`rule.revision_conflict`。
+
+**Side effects**：追加 `rules.updated` 事件。
+
+### 7.5 Chapters / Draft / Versions
+
+#### GET `/api/v1/projects/{project_id}/chapters`
+
+**Query**：`cursor?: string`、`limit?: number`（默认 50，最大 100）、`status?: ChapterStatus`、`volume_id?: string`。
+
+**Response `200`**：列表包裹，`data: ChapterSummary[]`。
+
+**Errors**：`project.not_found`。
+
+#### POST `/api/v1/projects/{project_id}/chapters`
+
+创建章节元数据。正文不进 PG；初始 `git_ref` 为 null，`status` 默认 `BACKLOG`。
+
+**Headers**：`Idempotency-Key`、`X-CSRF-Token`。
+
+**Request**：`ChapterCreateRequest`
+
+```json
+{
+  "chapter_number": 1,
+  "title": "流放诏书",
+  "volume_id": null,
+  "rule_id": "018f0000-0000-7000-8000-000000000301"
+}
+```
+
+**Response `201`**：`ChapterResource`。
+
+**Errors**：`project.not_found`、`chapter.number_conflict`、`rule.not_found`。
+
+**Side effects**：写 `chapters`；追加 `chapter.created` 事件。
+
+#### GET `/api/v1/chapters/{chapter_id}`
+
+**Response `200`**：`ChapterResource`，包含当前 `git_ref`、草稿摘要和最近审核摘要；不默认返回完整正文，避免列表页误拉大文本。
+
+**Query**：`include_content?: boolean`。仅章节详情页需要正文时传 `true`；服务端从 Gitea 当前 `git_ref` 读取。
+
+**Errors**：`chapter.not_found`、`gitea.version_not_found`。
+
+#### PATCH `/api/v1/chapters/{chapter_id}/draft`
+
+保存作者编辑中的 L2 草稿。这里使用独立 `draft_revision`，不推进章节主 `revision`，避免 5 秒一次的草稿写入把章节元数据版本号冲得很高。
+
+**Request**：`DraftPatchRequest`
+
+```json
+{
+  "draft_content_temp": "这一章的临时正文……",
+  "draft_revision": 4,
+  "draft_session_id": "018f0000-0000-7000-8000-000000000401",
+  "client_updated_at": "2026-05-26T00:00:00.000Z"
+}
+```
+
+**Response `200`**：`DraftPatchResponse`
+
+```json
+{
+  "data": {
+    "chapter_id": "018f...",
+    "draft_revision": 5,
+    "draft_updated_at": "2026-05-26T00:00:01.000Z",
+    "sync_status": "saved_to_l2"
+  },
+  "meta": {
+    "request_id": "018f...",
+    "trace_id": "018f..."
+  }
+}
+```
+
+**Errors**：`chapter.not_found`、`chapter.draft_revision_conflict`、`chapter.edit_not_allowed`、`content_safety.blocked`。
+
+**409 current**：必须返回当前 `draft_revision`、`draft_content_temp`、`draft_updated_at`、`draft_session_id`。
+
+#### POST `/api/v1/chapters/{chapter_id}/generate`
+
+触发 Writer 生成。M1 直接返回 SSE；若前端不接受 `text/event-stream`，返回 400 `request.accept_header_required`。
+
+**Headers**：`Accept: text/event-stream`、`Idempotency-Key`、`X-CSRF-Token`。
+
+**Request**：`ChapterGenerateRequest`
+
+```json
+{
+  "chapter_revision": 1,
+  "rule_id": "018f0000-0000-7000-8000-000000000301",
+  "model_override": null
+}
+```
+
+**Response `200`**：SSE chunks，遵守 §4。完成后服务端自动 commit Writer draft 到 Gitea，并更新 `chapters.git_ref`、`status`、`draft_substate`。
+
+**Errors**：`chapter.not_found`、`chapter.invalid_transition`、`chapter.streaming_locked`、`quota.monthly_limit_reached`、`llm.gateway_circuit_tripped`。
+
+**Side effects**：`BACKLOG/REVISING → DRAFTING(streaming)`；流结束后 `DRAFTING(done) → REVIEWING`；写 `chapter.status_changed`、`llm.stream_completed`、`chapter.generated` 事件。失败时按具体阶段写 `llm.error_occurred` 或 `agent.task_failed`。
+
+#### POST `/api/v1/chapters/{chapter_id}/review`
+
+触发 Reviewer textual。M1 只跑 textual 轮，structural 留 M2。
+
+**Headers**：`Idempotency-Key`、`X-CSRF-Token`。
+
+**Request**：`ReviewCreateRequest`
+
+```json
+{
+  "chapter_revision": 2,
+  "git_ref": "9fceb02...",
+  "round": "textual"
+}
+```
+
+**Response `200`**：`ReviewReportSummary`。
+
+**Errors**：`chapter.not_found`、`chapter.invalid_transition`、`review.git_ref_mismatch`、`quota.monthly_limit_reached`、`llm.gateway_circuit_tripped`。
+
+**Side effects**：写 `review_reports`；追加 `review.report_created`、`agent.task_completed`、`llm.*` 事件；结论为 `pass` 时章节进入 `USER_REVIEW`，`needs_revision` 时进入 `REVISING`，`blocked` 时进入 `BLOCKED`。
+
+#### POST `/api/v1/chapters/{chapter_id}/publish`
+
+把 L2 草稿保存为正式版本。默认不改变章节 `status`；只有 `submit_for_review: true` 时，允许 `USER_REVIEW/APPROVED → REVIEWING`。
+
+**Headers**：`Idempotency-Key`、`X-CSRF-Token`。
+
+**Request**：`ChapterPublishRequest`
+
+```json
+{
+  "chapter_revision": 3,
+  "draft_revision": 5,
+  "base_git_ref": "9fceb02...",
+  "commit_message": "[author] edit: 调整结尾钩子",
+  "submit_for_review": false
+}
+```
+
+**Response `201`**：`ChapterVersionResource`。
+
+**Errors**：`chapter.not_found`、`chapter.revision_conflict`、`chapter.draft_revision_conflict`、`chapter.git_ref_conflict`、`content_safety.blocked`、`gitea.unavailable`。
+
+**Side effects**：Gitea commit；更新 `chapters.git_ref`、`revision`；清空 `draft_content_temp`；追加 `chapter.published` 事件。
+
+#### GET `/api/v1/chapters/{chapter_id}/versions`
+
+**Query**：`cursor?: string`、`limit?: number`（默认 20，最大 50）。
+
+**Response `200`**：列表包裹，`data: ChapterVersionResource[]`。
+
+**Errors**：`chapter.not_found`、`gitea.unavailable`。
+
+#### GET `/api/v1/chapters/{chapter_id}/versions/{sha}`
+
+**Response `200`**：`ChapterVersionContentResource`，包含 `content_markdown`。
+
+**Errors**：`chapter.not_found`、`gitea.version_not_found`。
+
+#### GET `/api/v1/chapters/{chapter_id}/diff?base={sha}&head={sha}`
+
+**Response `200`**：`ChapterDiffResource`。
+
+**Errors**：`chapter.not_found`、`gitea.version_not_found`。
+
+#### POST `/api/v1/chapters/{chapter_id}/revert`
+
+回退不是 git reset，而是创建一个新 commit，把目标版本内容重新提交为当前版本。这样历史不丢，像追加一个“恢复到旧快照”的事件。
+
+**Headers**：`Idempotency-Key`、`X-CSRF-Token`。
+
+**Request**：`ChapterRevertRequest`
+
+```json
+{
+  "chapter_revision": 4,
+  "target_sha": "2b8a1e0...",
+  "commit_message": "[author] revert: 恢复到初稿版本",
+  "submit_for_review": true
+}
+```
+
+**Response `201`**：`ChapterVersionResource`。
+
+**Errors**：`chapter.not_found`、`chapter.revision_conflict`、`gitea.version_not_found`、`gitea.unavailable`。
+
+**Side effects**：Gitea commit；更新 `chapters.git_ref`、`revision`；追加 `chapter.reverted` 事件；`submit_for_review` 为 true 时进入 `REVIEWING`。
+
+---
+
+## 8. M1 共享 DTO
+
+DTO 是前后端共享的结构体，最终以 `packages/shared/src/api/*.ts` 的 zod schema 为运行时真相源。本节先固定字段语义，代码实现时不得擅自改名或偷换枚举。
+
+### 8.1 通用类型
 
 ```typescript
+type UUIDv7 = string;
+type ISODate = string;
+
+type ProjectStatus =
+  | 'INSPIRATION'
+  | 'OUTLINE'
+  | 'RULES'
+  | 'KG'
+  | 'WRITING'
+  | 'COMPLETED'
+  | 'ONBOARDING'
+  | 'IMPORT_ANALYSIS';
+type ChapterStatus = 'BACKLOG' | 'DRAFTING' | 'REVIEWING' | 'USER_REVIEW' | 'APPROVED' | 'REVISING' | 'BLOCKED';
+type DraftSubstate = null | 'streaming' | 'paused' | 'done';
+type GuidanceLevel = 'guided' | 'balanced' | 'autonomous';
+type TemplateId = 'xuanhuan' | 'xianxia' | 'urban' | 'historical_transmigration' | 'modern_romance';
+type CurrencyCode = 'CNY';
+
 interface TenantContext {
-  tenantId: string;
-  userId: string;
+  tenantId: UUIDv7;
+  userId: UUIDv7;
 }
 ```
 
-`TenantContext` 是业务 API 的最小安全上下文：NextAuth 只证明“这个人是谁”，项目内数据归属必须继续靠 `tenantId` 约束。
-
-### 7.1a RegisterRequest（后移）
+### 8.1a Auth DTO
 
 ```typescript
-interface RegisterRequest {
-  email: string;
-  username: string;
-  password: string;
+interface AuthMeResponse {
+  user: {
+    id: UUIDv7;
+    name: string | null;
+    email: string;
+    image: string | null;
+    timezone: string;
+  };
+  tenant: {
+    id: UUIDv7;
+    name: string;
+    role: 'owner';
+    plan: 'free';
+  };
+  features: Record<'graph_builder' | 'stylist' | 'import_analysis', boolean>;
 }
 ```
 
-M1 不实现此 DTO；注册 / 登录由 NextAuth / Auth.js provider 处理。
-
-### 7.2 ProjectCreateRequest
+### 8.2 Project DTO
 
 ```typescript
 interface ProjectCreateRequest {
   title: string;
-  template_id: 'xuanhuan' | 'xianxia' | 'urban' | 'historical_transmigration' | 'modern_romance';
-  guidance_level: 'guided' | 'balanced' | 'autonomous';
+  template_id: TemplateId;
+  guidance_level: GuidanceLevel;
   auto_advance: boolean;
+  monthly_cost_limit_microunits?: number;
+}
+
+interface ProjectPatchRequest {
+  title?: string;
+  guidance_level?: GuidanceLevel;
+  auto_advance?: boolean;
+  monthly_cost_limit_microunits?: number;
+  model_preferences?: Record<string, unknown>;
+  style_config?: Record<string, unknown>;
+}
+
+interface ProjectResource {
+  id: UUIDv7;
+  title: string;
+  template_id: TemplateId;
+  status: ProjectStatus;
+  guidance_level: GuidanceLevel;
+  auto_advance: boolean;
+  git_repo_ready: boolean;
+  model_preferences: Record<string, unknown>;
+  style_config: Record<string, unknown>;
+  monthly_cost_limit_microunits: number;
+  currency: CurrencyCode;
+  created_at: ISODate;
+  updated_at: ISODate;
+}
+
+type ProjectSummary = Pick<ProjectResource, 'id' | 'title' | 'status' | 'updated_at'>;
+```
+
+### 8.3 Director / Outline / Rule DTO
+
+```typescript
+interface DirectorMessageCreateRequest {
+  client_message_id: UUIDv7;
+  content: string;
+  response_mode: 'sync' | 'stream';
+}
+
+interface DirectorMessageResource {
+  id: UUIDv7;
+  role: 'user' | 'director' | 'system';
+  content: string;
+  created_at: ISODate;
+}
+
+interface DirectorMessageCreateResponse {
+  mode: 'sync' | 'stream';
+  user_message: DirectorMessageResource;
+  assistant_message?: DirectorMessageResource;
+  task_id?: UUIDv7;
+  stream_url?: string;
+}
+
+interface StageAdvanceRequest {
+  from_status: ProjectStatus;
+  to_status: ProjectStatus;
+  user_decision_id: UUIDv7;
+}
+
+interface OutlineTreeResponse {
+  project_id: UUIDv7;
+  nodes: OutlineNodeResource[];
+}
+
+interface OutlinePatchRequest {
+  revision: number;
+  title?: string;
+  body?: string;
+  order_index?: number;
+  metadata?: Record<string, unknown>;
+}
+
+interface OutlineNodeResource {
+  id: UUIDv7;
+  project_id: UUIDv7;
+  parent_id: UUIDv7 | null;
+  order_index: number;
+  node_type: string;
+  title: string;
+  body: string;
+  metadata: Record<string, unknown>;
+  revision: number;
+  children?: OutlineNodeResource[];
+}
+
+interface RulePatchRequest {
+  revision: number;
+  detailed_outline?: string;
+  writing_constraints?: Record<string, unknown>;
+  hook_design?: Record<string, unknown>;
+}
+
+interface RuleResource {
+  id: UUIDv7;
+  project_id: UUIDv7;
+  volume_id: UUIDv7 | null;
+  chapter_number: number;
+  detailed_outline: string;
+  writing_constraints: Record<string, unknown>;
+  hook_design: Record<string, unknown>;
+  revision: number;
 }
 ```
 
-### 7.3 DraftPatchRequest
+### 8.4 Chapter / Draft / Review / Version DTO
 
 ```typescript
+interface ChapterCreateRequest {
+  chapter_number: number;
+  title: string;
+  volume_id?: UUIDv7 | null;
+  rule_id?: UUIDv7 | null;
+}
+
+interface ChapterResource {
+  id: UUIDv7;
+  project_id: UUIDv7;
+  volume_id: UUIDv7 | null;
+  chapter_number: number;
+  title: string;
+  status: ChapterStatus;
+  draft_substate: DraftSubstate;
+  git_ref: string | null;
+  revision: number;
+  draft_revision: number | null;
+  draft_updated_at: ISODate | null;
+  has_unpublished_draft: boolean;
+  latest_review?: ReviewReportSummary;
+  content_markdown?: string;
+  created_at: ISODate;
+  updated_at: ISODate;
+}
+
+type ChapterSummary = Omit<ChapterResource, 'content_markdown' | 'latest_review'>;
+
 interface DraftPatchRequest {
   draft_content_temp: string;
   draft_revision: number;
-  draft_session_id: string;
-  client_updated_at: string;
+  draft_session_id: UUIDv7;
+  client_updated_at: ISODate;
 }
-```
 
-### 7.4 ReviewReportSummary
+interface DraftPatchResponse {
+  chapter_id: UUIDv7;
+  draft_revision: number;
+  draft_updated_at: ISODate;
+  sync_status: 'saved_to_l2';
+}
 
-```typescript
+interface ChapterGenerateRequest {
+  chapter_revision: number;
+  rule_id?: UUIDv7 | null;
+  model_override?: string | null;
+}
+
+interface ReviewCreateRequest {
+  chapter_revision: number;
+  git_ref: string;
+  round: 'textual';
+}
+
 interface ReviewReportSummary {
-  id: string;
-  chapter_id: string;
+  id: UUIDv7;
+  chapter_id: UUIDv7;
   round: 'textual';
   conclusion: 'pass' | 'needs_revision' | 'blocked';
   issues: Array<{
@@ -450,23 +1347,111 @@ interface ReviewReportSummary {
     severity: 'info' | 'minor' | 'major' | 'blocking';
     summary: string;
   }>;
+  created_at: ISODate;
+}
+
+interface ChapterPublishRequest {
+  chapter_revision: number;
+  draft_revision: number;
+  base_git_ref: string | null;
+  commit_message: string;
+  submit_for_review: boolean;
+}
+
+interface ChapterVersionResource {
+  sha: string;
+  chapter_id: UUIDv7;
+  source: 'writer' | 'author' | 'revert';
+  message: string;
+  author_user_id: UUIDv7 | null;
+  created_at: ISODate;
+}
+
+interface ChapterVersionContentResource extends ChapterVersionResource {
+  content_markdown: string;
+}
+
+interface ChapterDiffResource {
+  chapter_id: UUIDv7;
+  base_sha: string;
+  head_sha: string;
+  diff_unified: string;
+  stats: {
+    added_lines: number;
+    removed_lines: number;
+  };
+  diff_truncated: boolean;
+}
+
+interface ChapterRevertRequest {
+  chapter_revision: number;
+  target_sha: string;
+  commit_message: string;
+  submit_for_review: boolean;
 }
 ```
 
 ---
 
-## 8. 实现验收
+## 9. M1 错误码矩阵
 
-M1.A.02 / M1.C.03 完成时必须满足：
+错误码是前后端共享 ABI，不能随意改名。后端日志可以有中文或英文 `message`，但 HTTP 响应只能返回 `error_code` + `params`。
 
-- 所有 API 响应都带 `request_id` 和 `trace_id`
-- 所有错误响应符合 §2
-- 409 冲突响应带 `current`
-- 后端结构化日志覆盖 request start / completed / failed
-- 前端 fetch wrapper 自动生成 / 传递 `trace_id`
-- 前端 `ApiError` 保留 `request_id` / `trace_id`，toast 展示时可附“错误编号”
-- SSE chunk 带 `sequence` / `request_id` / `trace_id` / `task_id`
-- 日志不包含敏感信息和正文全文
+| 错误码 | HTTP | 典型触发点 |
+|---|---:|---|
+| `request.validation_failed` | 400 | zod 入站校验失败 |
+| `request.accept_header_required` | 400 | Writer generate 未请求 SSE |
+| `request.invalid_cursor` | 400 | cursor 解析失败、版本不支持或排序模式不匹配 |
+| `request.idempotency_required` | 400 | 写请求缺少必填 `Idempotency-Key` |
+| `request.invalid_idempotency_key` | 400 | `Idempotency-Key` 前缀、长度或字符集不合法 |
+| `request.idempotency_in_progress` | 409 | 相同作用域、key 与 request_hash 的请求仍在执行中 |
+| `request.idempotency_conflict` | 409 | 相同作用域与 key 被不同 request_hash 复用 |
+| `auth.session_expired` | 401 | 未登录或 session 过期 |
+| `auth.csrf_invalid` | 403 | 写操作缺 CSRF 或 token 错 |
+| `auth.dev_provider_disabled` | 403 | dev-only credentials provider 在当前环境不可用 |
+| `project.not_found` | 404 | 项目不存在、已删除或跨租户 |
+| `project.title_conflict` | 409 | 同 tenant 下项目标题冲突 |
+| `project.invalid_transition` | 409 | 项目阶段非法跳转 |
+| `project.minimum_structure_missing` | 422 | 进入下一阶段前缺必要结构 |
+| `template.not_found` | 404 | 模板 ID 不在 5 个默认模板内 |
+| `outline.not_found` | 404 | 大纲节点不存在或跨租户 |
+| `outline.revision_conflict` | 409 | 大纲节点 revision 不一致 |
+| `outline.order_conflict` | 409 | 同级 order_index 冲突 |
+| `rule.not_found` | 404 | 规则不存在或跨租户 |
+| `rule.revision_conflict` | 409 | 规则 revision 不一致 |
+| `chapter.not_found` | 404 | 章节不存在、已删除或跨租户 |
+| `chapter.number_conflict` | 409 | 同项目章节号冲突 |
+| `chapter.revision_conflict` | 409 | 章节主 revision 不一致 |
+| `chapter.draft_revision_conflict` | 409 | L2 草稿 revision 不一致 |
+| `chapter.git_ref_conflict` | 409 | publish 的 base_git_ref 不是当前 git_ref |
+| `chapter.invalid_transition` | 409 | 章节状态机非法跳转 |
+| `chapter.streaming_locked` | 423 | Writer 正在流式生成，同章拒绝重复生成 |
+| `chapter.edit_not_allowed` | 422 | 当前章节状态不允许作者编辑 |
+| `review.git_ref_mismatch` | 409 | 审核请求 git_ref 与当前章节不一致 |
+| `content_safety.blocked` | 422 | 内容合规拦截 |
+| `quota.monthly_limit_reached` | 429 | 月度 token 或成本上限触发 |
+| `llm.gateway_circuit_tripped` | 503 | provider 熔断或兜底失败 |
+| `gitea.unavailable` | 503 | Gitea 不可用 |
+| `gitea.version_not_found` | 404 | 指定 commit 不存在 |
+| `system.unknown` | 500 | 未预期异常 |
+
+---
+
+## 10. 实现验收
+
+M1 API 相关任务完成时必须满足：
+
+- 所有 API 响应都带 `request_id` 和 `trace_id`。
+- 所有错误响应符合 §2，错误码只能取 §9 或对应专项 spec 已登记的稳定错误码。
+- 所有写接口先校验 CSRF，再 parse body，再进入 service。
+- 所有跨 tenant 读取都像不存在一样返回 404，不返回 403 暴露资源存在性。
+- 所有带 `revision` / `draft_revision` 的接口冲突返回 409，且响应带 `current`。
+- Project / Chapter / Outline / Rule 写操作必须追加对应 EventStore 事件。
+- 所有 LLM 调用必须通过 `meteredLlmCall`，usage 写入失败时业务调用失败。
+- Writer generate SSE chunk 带 `sequence` / `request_id` / `trace_id` / `task_id`。
+- `publish` / `revert` 不使用 git reset，必须通过新 commit 表达版本变化。
+- 后端结构化日志覆盖 request start / completed / failed，且不包含正文全文、完整 prompt、cookie、CSRF token、provider key。
+- 前端 fetch wrapper 自动生成 / 传递 `trace_id`，并保留 `request_id` / `trace_id` 供错误 toast 展示“错误编号”。
 
 ## 关联文档
 

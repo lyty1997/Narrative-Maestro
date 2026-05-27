@@ -1441,3 +1441,190 @@ UI/交互层（A 系列，章节编辑器）：
 - GitHub 远端 branch protection 仍需在仓库 Settings 中手动启用。
 - Dev services 与 migration 仍需在可运行 Docker 的本机环境做一次实机验收。
 - 下一步编码从 M1.A.05 / M1.A.06 开始；M1.A.09 草稿保存 + 章节状态机紧跟本批任务之后做。涉及接口、schema、状态机或错误码变化时继续先改对应真相源文档。
+
+### 2026-05-26 00:58:05 +08:00 | Phase 1 设计与 spec 完整度盘点
+
+完成内容：
+- 按 `docs/README.md` 文档导航复查 Phase 1 真相源：总体架构、范围、实施计划、M1 API 契约、数据模型、EventStore、Agent spec、核心服务 spec、前端与横切 spec 均已存在。
+- 确认 `architecture.md`、`phase1-scope.md`、5 个 Agent spec、Context Orchestrator、LLM Gateway、Agent Tools 等核心设计状态均为“已确认（用户决议落地）”或真相源文档。
+- 对照代码骨架确认当前实现仍停在 M1 业务地基之后：`packages/core/src/db/schema.ts` 仍为 Drizzle typed schema 占位，`apps/api/src/app.ts` 目前只有 `/healthz`，下一步仍应从 M1.A.05 / M1.A.06 开始。
+- 形成结论：当前已完成“产品架构 + 技术规范 + 核心 Agent / 服务 spec”收口，项目处于 M1 编码入口阶段，而不是继续做大方向设计阶段。
+
+遗留：
+- M1 API 契约已有通用响应、错误、日志、SSE、DTO 落点与 endpoint 清单，但还不是逐接口 OpenAPI 级手册；实现 Project / Chapter / Draft / Director 等接口前，需要补齐对应 request / response / error 示例。
+- 前端目前有编辑器与 PWA 专项 spec，但缺少按路由 / 页面 / 组件拆分的 UI API 与状态契约手册；进入 M1.C.* 前建议补一份前端模块实现 spec。
+- 层级和解耦原则清楚，但落地质量还要靠 M1.A.05-A.10 用 Repository、Service facade、ToolRegistry 与统一错误码把边界实际封住。
+
+### 2026-05-26 12:56:00 +08:00 | M1 API 逐接口 spec 补齐
+
+完成内容：
+- 扩展 `docs/backend/api/m1-api-contract.md`，将原 M1 endpoint 清单补成逐接口契约。
+- 覆盖 Auth、Projects、Director / Inspiration、阶段推进、Outline、Rules、Chapters、Draft、Writer generate、Reviewer textual、Publish、Versions、Diff、Revert。
+- 为每类接口补充 request / response / errors / side effects，明确哪些操作写 EventStore、哪些操作走 Gitea、哪些操作必须通过 `meteredLlmCall`。
+- 补齐 M1 共享 DTO 草案与错误码矩阵，作为后续 `packages/shared/src/api/*` zod schema 的实现依据。
+- 对齐当前 W+ 并发范围：project 更新暂不使用 `revision`，revision 冲突仅覆盖章节、大纲、规则、草稿等已建模对象。
+
+验证：
+- `git diff --check` 通过。
+
+遗留：
+- 本轮只补真相源 API spec，未实现 shared DTO / Hono handler。
+- 后续 M1.A.05 / M1.A.06 / M1.A.08 实现时，需要按本文档逐条落 zod schema、错误码和集成测试。
+
+### 2026-05-26 18:15:36 +08:00 | 编码前设计文档过度 / 欠工程扫描
+
+完成内容：
+- 扫描 Phase 1 范围、总体架构、实施计划、M1 API 契约、数据模型、EventStore、PWA 离线等设计文档，按“过度工程 / 欠工程 / 可保留设计地基”三类做编码前审查。
+- 确认当前阶段可以进入 M1 编码，但需要在 M1.A.05 / M1.A.10 前先收口数据模型、migration、API 契约与 EventStore 事件目录的一致性。
+- 标出可暂缓实现的复杂项：5 扩展点完整动态注册、完整 PWA 后台同步、EventStore replay / snapshot / diff 全量能力、三家 LLM 完整五层兜底、PostHog + Prometheus + Grafana 全套观测。
+
+遗留：
+- `projects` 表字段、项目创建副作用与 Gitea repo 路径需要在 `data-model.md`、migration 与 M1 API 契约之间对齐。
+- M1 API DTO 还需落成共享 zod schema，并补字段长度、cursor 编码、409 current payload、SSE payload 的实现级契约。
+- EventStore 事件 kind 目录需要补齐 API 契约中已经使用的 `project.created` / `project.metadata_updated` / `project.stage_advanced` / `chapter.created` 等事件，或反向调整 API 契约。
+
+### 2026-05-26 21:04:35 +08:00 | 欠工程 1：项目建仓与 projects 字段收口
+
+完成内容：
+- 根据用户确认，明确 M1 创建项目必须同步创建 Gitea 仓库；失败时整次项目创建失败，不留下无仓库项目。
+- 同步 `docs/backend/data/data-model.md`：`projects` 增加 `template_id`，并将 `git_repo_path` 纳入全局唯一约束说明。
+- 同步 `packages/core/migrations/0001_business_foundation.sql`：`projects` 增加 `template_id`、`model_preferences`、`style_config`、`git_repo_path`，并补 `projects_git_repo_path_idx` 与 status 列表索引。
+- 同步 `docs/backend/api/m1-api-contract.md`：`ProjectResource` 返回 `template_id`、`model_preferences`、`style_config`，并明确 `git_repo_path` 仅服务端内部保存，API 只暴露 `git_repo_ready`。
+- 同步 `docs/implementation-plan.md`：将 Gitea `createRepo` 子能力前置到 Project API 之前，消除原 M1.A.08 与 M1.A.11 的依赖倒置。
+
+验证：
+- `git diff --check` 通过。
+
+### 2026-05-26 21:27:58 +08:00 | 欠工程 2：EventStore 事件 kind 目录补齐
+
+完成内容：
+- 补齐 `docs/backend/data/eventstore-spec.md` 事件目录，将 API 已使用但未登记的 `project.created`、`project.metadata_updated`、`project.stage_advanced`、`chapter.created` 纳入真相源。
+- 增加 `chapter.generated` 表达 Writer 生成完成并提交初稿到 Gitea，避免把 `gitea.commit_created` 这种基础设施日志当成业务 EventStore 事件。
+- 增加 `agent.task_failed`，与 M1 API 中失败路径的 `agent.task_failed` 对齐。
+- 增加 `conversation.message_added`，替代原 API 草案里的 `inspiration.message_added`，使 Director 对话消息归属到 `conversations` 数据模型。
+- 同步 `docs/backend/api/m1-api-contract.md` 与 `docs/backend/data/data-model.md` 中的事件名摘要，保持 API、EventStore、数据模型三处一致。
+
+验证：
+- `git diff --check` 通过。
+
+### 2026-05-26 23:41:32 +08:00 | 欠工程 3a：M1 cursor 编码契约定稿
+
+完成内容：
+- 根据用户委托，确定 M1 cursor 为后端生成的不透明分页 handle：前端只保存并原样传回，不解析、不拼接、不修改。
+- 在 `docs/backend/api/m1-api-contract.md` 固定 cursor 编码为 `base64url(JSON.stringify(payload))`，M1 暂不签名，payload 带 `v: 1` 与排序字段。
+- 固定 M1 列表排序：项目列表 `updated_at desc, id desc`；Director 消息 `created_at desc, id desc`；章节列表 `chapter_number asc, id asc`；版本列表 `created_at desc, sha desc`。
+- 增加 `request.invalid_cursor` 错误码；cursor 解析失败、版本不支持、缺字段或排序模式不匹配时返回 400，不静默回第一页。
+
+验证：
+- `git diff --check` 通过。
+
+### 2026-05-27 00:23:47 +08:00 | 欠工程 3：M1 API 实现级 schema 契约补齐
+
+完成内容：
+- 在 `docs/backend/api/m1-api-contract.md` 增加入站字段边界，覆盖通用标量、文本字段、JSONB / 配置字段的长度、数值范围与大小限制，作为后续 zod schema 实现基线。
+- 固定 409 `current` payload：`outline.revision_conflict`、`rule.revision_conflict`、`chapter.revision_conflict`、`chapter.draft_revision_conflict`、`chapter.git_ref_conflict` 均明确返回的 current schema。
+- 补齐 SSE payload 字段级 union：`content`、`thinking`、`progress`、`usage`、`error`、`done`，并明确 sequence、occurred_at、chunk 大小、终止 chunk 与敏感信息红线。
+- 补齐 `ChapterDiffResource.diff_truncated`，与 diff 出站大小上限一致。
+
+验证：
+- `git diff --check` 通过。
+
+遗留：
+- 本轮仍只更新设计契约；shared zod schema 与 Hono handler 需要在 M1.A.06 / M1.A.08 实现。
+
+### 2026-05-27 12:37:07 +08:00 | 欠工程 4：Auth 接入边界收口
+
+完成内容：
+- 在 `docs/backend/api/m1-api-contract.md` 增加 M1 Auth.js 接入边界：Auth.js / NextAuth + dev-only Credentials Provider，只打通真实 session cookie、CSRF 与默认 tenant bootstrap，不接 OAuth，不自研注册、密码 hash、邮箱验证或找回密码。
+- 固定 `/api/auth/*` 由 Auth.js 维护，业务 API 只消费 session 推导出的 `TenantContext = { tenantId, userId }`，前端不得传入或伪造 `tenant_id` / `user_id`。
+- 明确 CSRF 获取与校验规则：前端通过 `GET /api/auth/csrf` 获取 token，所有非 GET / HEAD 的 `/api/v1/*` 写请求必须带 `X-CSRF-Token`。
+- 明确 `ensureDefaultTenant(user)` 的事务与幂等要求，避免并发首次登录创建重复 tenant。
+- 增加 `auth.dev_provider_disabled` 错误码，并同步 `docs/implementation-plan.md` 中 M1.A.07 的描述、DoD 与风险口径。
+
+验证：
+- `git diff --check` 通过。
+
+遗留：
+- 本轮只更新设计契约；Auth.js adapter、dev credentials provider、CSRF middleware 与 `ensureDefaultTenant` 实现留到 M1.A.07 编码任务。
+
+### 2026-05-27 14:40:19 +08:00 | 欠工程 5：M1 前端模块手册补齐
+
+完成内容：
+- 新增 `docs/frontend/m1-frontend-contract.md`，作为 M1.C.02-M1.C.07 前端编码真相源，覆盖路由、模块边界、API client、CSRF、Idempotency-Key、React Query key、Zustand 使用边界、错误 / 冲突处理、SSE 消费、页面级契约和测试验收。
+- 明确 Writer generate 是 `POST` SSE，前端必须用 `fetch` + `ReadableStream` 解析，不能用原生 `EventSource`；同时收口 M1 不做真正后端暂停 / 恢复，只做本地停止接收与刷新恢复。
+- 同步 `docs/README.md` 文档导航、`docs/architecture.md` 前端指针和 `docs/implementation-plan.md` Track C 任务描述。
+- 修正 Track C 中原“暂停 / 恢复”表述，避免前端 UI 承诺后端 API 尚未提供的能力。
+
+验证：
+- `git diff --check` 通过。
+- `git diff --no-index --check /dev/null docs/frontend/m1-frontend-contract.md` 无格式问题输出。
+
+遗留：
+- 本轮只更新设计契约；React Query / Zustand 依赖安装、`packages/shared` zod schema、API client、SSE parser 与页面实现留到 M1.C.02-M1.C.07 编码任务。
+
+### 2026-05-27 18:47:57 +08:00 | 欠工程 6：M1 幂等与状态码契约落盘
+
+完成内容：
+- 在 `docs/backend/api/m1-api-contract.md` 增加 M1 `Idempotency-Key` 服务端契约：前端 key 带业务前缀，服务端唯一作用域为 `(tenant_id, user_id, method, route_scope, idempotency_key)`，并用 `request_hash` 拒绝同 key 不同请求内容。
+- 增加幂等状态机：`processing`、`succeeded`、`failed_retryable`、`failed_final`；明确成功 replay、in-progress 并发、可重试失败和最终失败行为。
+- 补齐幂等错误码：`request.idempotency_required`、`request.invalid_idempotency_key`、`request.idempotency_in_progress`、`request.idempotency_conflict`。
+- 按用户提醒补齐状态码 / 状态枚举分层：HTTP status、API `error_code`、业务 `status`、SSE `stage` / `completion_status`、前端本地状态各自分工，不能混用。
+- 在 `docs/backend/data/data-model.md` 和 `packages/core/migrations/0001_business_foundation.sql` 新增 `idempotency_keys` 表与 `idempotency_status` enum，PG 作为幂等真相源，Valkey 只允许做短期加速。
+- 同步 `eventstore-spec.md`、`phase1-scope.md`、`i18n-and-error-codes.md`、`frontend/m1-frontend-contract.md` 和 `implementation-plan.md` 的幂等 / 状态码口径。
+
+验证：
+- `git diff --check` 通过。
+- `git diff --no-index --check /dev/null docs/frontend/m1-frontend-contract.md` 无格式问题输出。
+
+遗留：
+- 本轮只更新设计契约和 M1 foundation migration；Drizzle schema、IdempotencyRepository、Hono middleware、shared zod enum、前端 `statuses.ts` 和集成测试留到 M1.A.05 / M1.A.06 / M1.C.02 实现。
+
+
+### 2026-05-27 20:25:14 +08:00 | 欠工程 7：M1 Repository / 事务 / 请求管线手册补齐
+
+完成内容：
+- 新增 `docs/backend/data/repository-and-transaction-contract.md`，作为 M1.A.05 / M1.A.06 的直接编码手册，覆盖 PG Repository、事务 helper、RLS session、Hono 请求管线、幂等 Unit of Work、service facade、raw SQL 白名单与集成测试矩阵。
+- 明确 handler 不能直接访问数据库、Gitea 或 provider；所有跨存储副作用必须收敛到 service facade，Repository 只负责数据库事实。
+- 固定 `withTenantTransaction` / `withSystemTransaction` 边界，说明 `SET LOCAL app.tenant_id/app.user_id` 的事务生命周期，避免连接池串租户。
+- 明确 idempotency 与普通 PG 写、跨 Gitea 写、POST SSE 写三类路径的事务顺序和失败恢复行为。
+- 同步 `docs/README.md`、`docs/architecture.md` 与 `docs/implementation-plan.md`，让新手册成为 M1.A.05 / M1.A.06 / M1.A.08 的编码入口。
+
+验证：
+- `git diff --check` 通过。
+- `git diff --no-index --check /dev/null docs/frontend/m1-frontend-contract.md` 无格式问题输出。
+- `git diff --no-index --check /dev/null docs/backend/data/repository-and-transaction-contract.md` 无格式问题输出。
+
+遗留：
+- 本轮只更新设计契约；Drizzle schema、Repository 实现、Hono middleware、service facade、幂等集成测试和真实 PG 验证留到 M1.A.05 / M1.A.06 / M1.A.08 编码任务。
+
+
+### 2026-05-27 21:02:51 +08:00 | packages/core/src 草稿与最新设计一致性审查
+
+完成内容：
+- 复查 `packages/core/src` 现有草稿，确认其定位仍是 M1.A.03 / M1.A.04 的内存业务内核与计量样板，不是 M1.A.05 之后的真实 PG Repository / Service facade 实现。
+- 对照最新 `repository-and-transaction-contract.md`、`data-model.md`、`m1-api-contract.md` 与 `llm-gateway-spec.md`，识别出现有 Project / Chapter Repository 接口、Project / Chapter record 字段、幂等 / EventStore / Gitea 编排、LLM usage 字段与错误处理仍需按新手册重塑。
+- 确认可保留复用的部分：Brand ID、UUIDv7 生成、TenantContext 概念、跨租户返回 null 的规则、usage append-only 与 bucket 可重算原则、`meteredLlmCall` 记账失败即失败的核心语义、mock provider 测试样板。
+
+验证：
+- `npm run typecheck` 通过。
+- `npm test` 通过：2 个 test files，7 个 tests。
+
+遗留：
+- M1.A.05 实现时应新建 `db/transaction.ts`、`repositories/*`、`services/*` 边界，并将当前内存接口降级为测试 fixture / 规则样板；不要直接把 `ProjectRepository` / `ChapterRepository` 当前接口作为最终实现契约。
+
+
+### 2026-05-27 21:11:18 +08:00 | 删除 packages/core/src 旧草稿实现
+
+完成内容：
+- 按用户确认，删除 `packages/core/src` 下旧 `InMemoryBusinessStore`、旧 Project / Chapter Repository interface、旧 `meteredLlmCall`、旧 usage / tenant / type 草稿和 Drizzle schema 占位文件。
+- 删除仅依赖旧草稿的 `tests/core/business-foundation.test.ts`，避免后续测试继续保护已经废弃的接口形态。
+- 同步 `docs/implementation-plan.md`：M1.A.03 / M1.A.04 不再标记为旧草稿已完成，改为按最新 Repository / API / LLM Gateway 设计重建的待办。
+
+验证：
+- 引用检查：`tests` / `apps` / `packages` 中已无旧 `InMemoryBusinessStore`、`createMockLlmProvider` 或 `packages/core/src/index.ts` 引用。
+- `npm run typecheck` 通过。
+- `npm test` 通过：1 个 test file，1 个 test。
+- `git diff --check` 通过。
+
+遗留：
+- `drizzle.config.ts` 仍指向未来的 `packages/core/src/db/schema.ts`；该路径将在 M1.A.05 按最新设计重建 Drizzle typed schema 时恢复。

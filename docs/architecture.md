@@ -868,6 +868,8 @@ Phase 1 优先支持以下导出对象：
 
 ## 10. 前端信息架构
 
+> M1 前端模块级实现契约已拆出：详见 `docs/frontend/m1-frontend-contract.md`。本节保留产品级信息架构、状态分层与事件传输摘要；M1.C.02-M1.C.07 编码以该前端手册为直接依据。
+
 ### 10.1 交互原则
 
 Phase 1 的产品理念是：**聊天是主入口，但不是唯一入口**。
@@ -1088,6 +1090,8 @@ Phase 1 的数据落在三类存储上：**PostgreSQL**（事实 / 半结构化 
 > - **§3 Git 仓库布局** — 每项目一仓库（gitea-internal/<tenant_uuid>/<project_uuid>.git）
 > - **§4 实体关系 ERD** — PlantUML 图
 > - **§5 建模原则** — 一对多独立表 + JSONB 半结构化字段 + 证据指针 evidence_ref
+>
+> **M1 Repository / 事务 / 请求管线手册**：详见 `docs/backend/data/repository-and-transaction-contract.md`。该文档定义 M1.A.05 / M1.A.06 编码边界，包括 `withTenantTransaction`、RLS session、Repository interface、Hono middleware 顺序、幂等 Unit of Work、service facade 与集成测试矩阵。
 
 ### 12.6 Git 仓库治理
 
@@ -1128,14 +1132,16 @@ Phase 1 的数据落在三类存储上：**PostgreSQL**（事实 / 半结构化 
 
 **数据层**（`docs/backend/data/`）：
 - `eventstore-spec.md` — 完整 schema（含 tenant_id / kind_version / actor_id / trace_id）+ 40+ 事件 kind 命名空间目录 + Schema 演进 + 跨存储一致性
-- `data-model.md` — PostgreSQL 14 张业务表 + Apache AGE 图 schema + Git 仓库布局 + ERD + 建模原则
+- `data-model.md` — PostgreSQL 业务表 + Apache AGE 图 schema + Git 仓库布局 + ERD + 建模原则
+- `repository-and-transaction-contract.md` — M1 Repository / 事务 / RLS session / Hono 请求管线 / 幂等 Unit of Work 编码手册
 
 ### 13.3 前端（`docs/frontend/`）
 
+- `m1-frontend-contract.md` — M1 路由 / 模块 / API client / React Query key / SSE / 错误与冲突处理
 - `editor-and-author-mode.md` — TipTap 编辑器 + 三层草稿保护（L1/L2/L3）+ A1-A6 决议
-- `pwa-offline.md` — next-pwa + Workbox + IndexedDB + 灵感离线合并
+- `pwa-offline.md` — PWA 离线 + IndexedDB pending_sync + 灵感离线合并
 
-> 前端整体架构（路由 / 工作台布局 / 状态分层 / 事件传输）保留在本文件 §10.1-§10.8.2。
+> 前端产品级信息架构保留在本文件 §10；M1 编码级路由 / API client / 缓存 / SSE / 错误处理以 `docs/frontend/m1-frontend-contract.md` 为准。
 
 ### 13.4 横切关注点（`docs/cross-cutting/`）
 

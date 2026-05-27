@@ -6,7 +6,7 @@
 
 EventStore 是 Narrative Maestro 的**结构化数据版本与审计底座**。本文档承载它的完整 Phase 1 规范，向上对应 `../../architecture.md §8.6` 的架构级原则陈述。所有需要写入 / 查询 / 演进 EventStore 的代码和上层 spec 均以本文档为准。
 
-**适用范围**：所有结构化数据的修改事件（大纲 / 细纲 / 卷 / 图谱 / 章节状态 / 审核报告 / Director 转译 / 用户决策 / Agent 任务 / LLM 调用聚合 / 内容合规拦截 / 导入分析）。
+**适用范围**：所有结构化数据的修改事件（项目生命周期 / 对话消息 / 大纲 / 细纲 / 卷 / 图谱 / 章节状态 / 审核报告 / Director 转译 / 用户决策 / Agent 任务 / LLM 调用聚合 / 内容合规拦截 / 导入分析）。
 
 **不适用范围**：
 - 章节正文流式 chunk（仅在 stream_completed 时聚合一条事件）
@@ -27,7 +27,7 @@ EventStore Service 作为 `Versioning Service` 的子服务（与 `Git Service` 
 | Context Orchestrator | Layer B 的 `tool_result_event` 落盘走 EventStore |
 | LLM Gateway | 流式调用结束时写 `llm.stream_completed`；9 类错误写 `llm.error_occurred` |
 | ContentSafetyService | 内容拦截时写 `content_safety.blocked` |
-| 业务表（chapters / outlines / rules / plotlines / volumes 等） | 任何 PATCH 在同一 PG 事务里写一条对应事件 |
+| 业务表（projects / conversations / chapters / outlines / rules / plotlines / volumes 等） | 任何写入在同一 PG 事务里写一条对应事件 |
 
 ## 3. 数据模型
 
@@ -78,17 +78,19 @@ snapshots                                # 按需快照（就近快照 + 后续�
 
 ## 4. 事件 kind 命名空间目录
 
-Phase 1 共 11 个命名空间，约 35 种 kind。
+Phase 1 事件 kind 以本节为准；当前约 45 种 kind。
 
 ### 4.1 chapter.* — 章节生命周期
 
 | kind | 触发 | payload 概览 |
 |---|---|---|
+| `chapter.created` | 创建章节元数据 | `{ chapter_id, chapter_number, title, rule_id?, volume_id? }` |
 | `chapter.metadata_updated` | PATCH chapters 元数据（title / summary / story_arc_id 等） | `{ before_revision, after_revision, fields_changed: string[] }` |
 | `chapter.status_changed` | status 切换（如 BACKLOG → DRAFTING） | `{ from_status, to_status, draft_substate? }` |
 | `chapter.draft_autosaved` | L2 服务端草稿 PATCH 成功 | `{ draft_revision, char_count_delta, session_id }`（**不记完整内容** §7） |
 | `chapter.draft_discarded` | 用户主动丢弃草稿 | `{ draft_revision, session_id }` |
 | `chapter.reverted` | 章节正文回撤到旧 git commit 或产生 revert commit | `{ from_git_ref, to_git_ref, reason?, previous_revision, next_revision }` |
+| `chapter.generated` | Writer 生成完成并提交初稿到 Gitea | `{ git_ref, task_id, content_hash, change_size }` |
 | `chapter.published` | L3 用户主动 commit 到 git | `{ git_ref, idempotency_key, commit_message, content_hash, change_size }` |
 | `chapter.approved` | 用户审核通过 | `{ review_report_id }` |
 
@@ -124,6 +126,7 @@ Phase 1 共 11 个命名空间，约 35 种 kind。
 | `agent.task_started` | `{ task_id, agent_type, task_kind }` |
 | `agent.task_progress` | `{ task_id, percent, stage }` |
 | `agent.task_completed` | `{ task_id, duration_ms }` |
+| `agent.task_failed` | `{ task_id, error_code, retryable, duration_ms }` |
 | `agent.task_abandoned` | `{ task_id, reason }` |
 
 ### 4.6 llm.* — LLM 调用聚合
@@ -169,20 +172,31 @@ Phase 1 共 11 个命名空间，约 35 种 kind。
 | `inspiration.deleted` | `{ inspiration_id, device_id }` |
 | `inspiration.update_conflict_discarded` | `{ inspiration_id, discarded_content_hash, server_revision, discarded_device_id, client_updated_at, decision }`（revision 冲突败方留痕；客户端时间仅作弱信号） |
 
-### 4.x 项目删除 / 恢复事件
+### 4.11 project.* — 项目生命周期
 
-| 事件 kind | 触发场景 | payload |
+| kind | 触发场景 | payload |
 |---|---|---|
+| `project.created` | 创建项目且 Gitea 仓库创建成功 | `{ project_id, template_id, git_repo_path, title }` |
+| `project.metadata_updated` | PATCH 项目标题、引导档位、流程开关或项目设置 | `{ before?, after?, fields_changed: string[] }` |
+| `project.stage_advanced` | 用户确认推进项目阶段 | `{ from_status, to_status, user_decision_id? }` |
 | `project.deleted` | 用户删除项目（soft delete） | `{ project_id, deleted_at, reason? }` |
 | `project.restored` | 用户或管理员恢复 soft-deleted 项目 | `{ project_id, restored_at }` |
+
+### 4.12 conversation.* — Director 对话
+
+对话消息正文已经落在 `conversations.messages`，EventStore 只记录消息元数据与内容 hash，不重复保存完整原文。
+
+| kind | 触发场景 | payload |
+|---|---|---|
+| `conversation.message_added` | 用户或 Director 追加一条对话消息 | `{ conversation_id, message_id, role, content_hash, char_count }` |
 
 ## 5. 事件命名规约
 
 格式：`{namespace}.{verb}_{past_tense}`
 
-- **namespace**：模块名小写、单数（chapter / outline / graph / review）
+- **namespace**：模块名小写、单数（project / conversation / chapter / outline / graph / review）
 - **verb**：动词、过去式（created / updated / deleted / merged / discarded / started / completed / abandoned / blocked / autosaved / published / reverted）
-- **示例**：`chapter.published` / `graph.patch_merged` / `review.user_decided`
+- **示例**：`project.created` / `conversation.message_added` / `chapter.published` / `graph.patch_merged` / `review.user_decided`
 - **不允许**：`chapter_published`（旧 snake_case）/ `chapterPublished`（驼峰）/ `chapter.publish`（现在式）
 
 **命名真相源**：本 spec 的 §4 表是 EventStore `kind` 的唯一真相源；其它设计文档、API 契约、日志与前端订阅必须使用相同的命名空间形式。
@@ -274,13 +288,15 @@ async function replayEvents(entityRef: EntityRef, ts: ISODate) {
 ### 7.1 必须产事件
 
 - 所有"对真相源的写入操作"：
-  - PATCH 业务表（chapters / outlines / rules / plotlines / volumes）
-  - git commit（章节正文 publish）
+  - POST/PATCH/DELETE 业务表（projects / conversations / chapters / outlines / rules / plotlines / volumes）
+  - git commit（Writer 成稿、作者 publish、revert）
   - 图谱 pending merge / reject
   - Reviewer 出报告
   - Director 转译报告 / 用户决策
-  - 章节状态机切换
-- Agent 任务生命周期（task_started / progress / completed / abandoned）
+  - 章节创建与状态机切换
+  - 项目创建、设置更新、阶段推进、删除/恢复
+  - Director 对话消息追加
+- Agent 任务生命周期（task_started / progress / completed / failed / abandoned）
 - LLM 调用最终结果聚合（stream_completed + 9 类错误事件）
 - 安全 / 合规拦截（content_safety.blocked）
 - 导入分析关键节点
@@ -311,22 +327,28 @@ async function replayEvents(entityRef: EntityRef, ts: ISODate) {
 **写入顺序**（以章节 publish 为例）：
 
 ```
-1. 客户端：生成 idempotency_key = uuid()
+1. 客户端：生成 Idempotency-Key = chapter.publish:<uuidv7>
    POST /chapters/{id}/publish
-   body: { idempotency_key, draft_revision, content, commit_message }
+   headers: { Idempotency-Key }
+   body: { draft_revision, content, commit_message }
 
 2. 服务端：
-   a. 查 (chapter_id, idempotency_key) Valkey 缓存（24h TTL）
-      - 命中 → 直接返回缓存的 git_ref（幂等）
+   a. 计算 request_hash，查 PG `idempotency_keys`
+      - 无记录 → INSERT status=processing
+      - succeeded → replay response_body / git_ref（幂等）
+      - processing → 返回 request.idempotency_in_progress
+      - 同 key 不同 request_hash → 返回 request.idempotency_conflict
+      - failed_retryable + 同 request_hash → 允许继续重试
    b. 计算 content_hash = sha256(content)
    c. 查 git 仓库是否已有相同 content_hash 的 commit
       - 有 → 复用旧 SHA（不新 commit）
       - 无 → git commit → 拿到新 SHA
-   d. PG 同事务（业务表 + event_store 原子）：
+   d. PG 同事务（业务表 + event_store + idempotency_keys 原子）：
       - UPDATE chapters SET git_ref=新SHA, revision++, draft_content_temp=null
       - INSERT event_store (kind='chapter.published', payload={ git_ref, idempotency_key, content_hash, ... })
-   e. 成功 → 缓存 (chapter_id, idempotency_key) → SHA 到 Valkey（24h TTL）
-   f. 失败 → 返回 5xx，不缓存 idempotency_key
+      - UPDATE idempotency_keys SET status=succeeded, response_status=200, response_body={...}, resource_type='chapter_version', resource_id=...
+   e. 失败 → 根据是否可重试更新 idempotency_keys.status 为 failed_retryable 或 failed_final
+   f. Valkey 只允许缓存 succeeded replay 结果做短期加速，不是真相源
 ```
 
 ### 8.3 失败模式与用户体验
@@ -341,7 +363,7 @@ async function replayEvents(entityRef: EntityRef, ts: ISODate) {
 - 用户从不感知 git 仓库内部状态
 - 用户处理路径 = toast + 重试按钮（与"网络断了"完全一致的体验）
 - L1 / L2 草稿在失败时保留，重试零数据丢失
-- idempotency_key + content_hash 双层去重确保重试不产生孤立 commit
+- PG `idempotency_keys` + `request_hash` + `content_hash` 三层保护确保重试不产生重复业务记录或孤立 commit
 
 ### 8.4 三层兜底（草稿安全保障）
 

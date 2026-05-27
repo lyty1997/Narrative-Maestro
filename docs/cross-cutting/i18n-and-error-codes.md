@@ -123,6 +123,28 @@ throw new AppError('chapter.not_found', { chapter_id: id }, 404);
 - 错误码清单集中在 `backend/src/errors/codes.ts`（一份 `as const` 枚举），与 `src/i18n/zh-CN.ts::errors.*` 双向对齐
 - **CI 校验脚本**：扫两端 key 集合，缺一报错（防漏改）
 
+### 3.1 M1 分层错误码与状态码边界
+
+M1 允许每层有自己的错误 namespace，但跨 HTTP 返回给前端的 `error_code` 必须统一收口，不能把数据库、Gitea 或 provider 原始异常直接透出。
+
+| 层 | namespace / 字段 | 是否能进 HTTP `error_code` | 说明 |
+|---|---|---|---|
+| Frontend local | `ui.*` / local state | 否 | 只表示本地 UI 状态，如 loading / empty / conflict；不写后端。 |
+| API request | `request.*` / `auth.*` | 是 | 参数、认证、CSRF、幂等、cursor 等入站边界错误。 |
+| Domain service | `project.*` / `chapter.*` / `outline.*` / `rule.*` | 是 | 业务资源不存在、revision 冲突、状态机拒绝。 |
+| Gateway / quota | `llm.*` / `quota.*` | 是 | provider、模型路由、限额和计量错误。 |
+| Infra internal | `db.*` / `gitea.*` / `eventstore.*` | 默认否 | 主要进入结构化日志；必要时映射成 `system.*`、`gitea.unavailable` 或领域错误。 |
+| System fallback | `system.*` | 是 | 未预期错误、依赖不可用等兜底。 |
+
+状态码 / 状态枚举与错误码分开：
+
+- HTTP status 表示传输层结果，例如 200 / 400 / 409 / 503。
+- `error_code` 表示失败原因，例如 `request.idempotency_conflict`。
+- 业务 `status` / `stage` / `completion_status` 表示当前进度或资源状态，例如 `chapter.status=REVIEWING`、`idempotency.status=processing`、SSE `completion_status=failed`。
+- 前端按钮可用性和导航高亮看业务 status；错误文案看 error_code；fetch 分支看 HTTP status。
+
+M1 新增错误码必须同时更新：`backend/api/m1-api-contract.md §9`、shared error enum、前端 zh-CN 常量和必要的集成测试。新增业务状态必须同时更新对应数据模型 enum / shared zod enum / 前端状态映射。
+
 ### 4. 错误码样例（本项目实际场景）
 
 仅示例，完整清单在 `backend/src/errors/codes.ts` 维护：
@@ -138,6 +160,9 @@ throw new AppError('chapter.not_found', { chapter_id: id }, 404);
 | `extension.disabled_by_circuit_breaker` | 423 | 扩展熔断（`stylist-spec §2.7.4`） |
 | `content_safety.blocked` | 422 | ContentSafetyService L1 / L3 拦截（§8.9） |
 | `auth.session_expired` | 401 | session 过期 |
+| `request.idempotency_required` | 400 | 写请求缺少 `Idempotency-Key` |
+| `request.idempotency_conflict` | 409 | 同一幂等 key 被不同 request_hash 复用 |
+| `request.idempotency_in_progress` | 409 | 同一幂等请求仍在执行中 |
 | `system.unknown` | 500 | 兜底（未识别异常） |
 
 ### 5. Phase 1 范围划线

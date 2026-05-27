@@ -28,7 +28,7 @@
 
 ### 0.5.1 第一层：第一天必须做对
 
-- **数据库 schema**：NextAuth / Auth.js 表、`tenants`、`tenant_members`、`projects`、`chapters`、`chapter_versions`、`llm_usage_events`、`quota_monthly_buckets`。
+- **数据库 schema**：NextAuth / Auth.js 表、`tenants`、`tenant_members`、`projects`、`chapters`、`chapter_versions`、`llm_usage_events`、`quota_monthly_buckets`、`idempotency_keys`。
 - **计量入口**：所有 LLM 调用必须走 `meteredLlmCall`；usage 写入失败则本次 LLM 调用失败，避免“用了但没记账”。
 - **租户隔离**：业务代码必须显式传 `TenantContext = { tenantId, userId }`；所有业务表第一版带 `tenant_id`。
 
@@ -183,13 +183,14 @@ Track 标识：
 
 ### 4.0 当前 Codex 编码入口
 
-下一批编码优先从以下 5 个 task 进入，顺序不能反过来：
+下一批编码优先从以下 6 个 task 进入，顺序不能反过来：
 
 1. **M1.A.05 Drizzle typed schema + PG Repository**：把已确认 SQL 地基映射成可编译的数据库访问层。
 2. **M1.A.06 Hono 错误码 / trace / 日志契约**：先把 API 的“系统调用边界”封死，后面 Project / Chapter API 才能复用。
 3. **M1.A.07 NextAuth/Auth.js 接入边界 + 默认 tenant bootstrap**：让 API 能稳定拿到 `TenantContext`。
 4. **M1.A.10 EventStore 最小 append / list**：章节状态、Agent task、LLM 调用都要落审计事件。
-5. **M1.A.08 Project / Chapter HTTP API**：把已存在的 core 业务规则接到 Hono。
+5. **M1.A.11 Gitea HTTP client 的 createRepo 子能力**：`POST /projects` 必须同步建仓；章节 publish / diff / revert 能力仍随 M1.A.11 完整任务落地。
+6. **M1.A.08 Project / Chapter HTTP API**：把已存在的 core 业务规则接到 Hono。
 
 M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Project / Chapter API 与 EventStore 边界先稳定。
 
@@ -202,45 +203,45 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   风险：GitHub 远端 branch protection 仍需在仓库 Settings 手动启用。
 
 - [x] **M1.A.02** Dev services + 业务地基 migration SQL（2 PD）
-  描述：`docker-compose.dev.yml` 提供 PG16+AGE、Valkey、Gitea、Maildev；`0001_business_foundation.sql` 固定 NextAuth/Auth.js 表、tenant、project、chapter、chapter_versions、llm_usage_events、quota_monthly_buckets、RLS 与 append-only trigger。
+  描述：`docker-compose.dev.yml` 提供 PG16+AGE、Valkey、Gitea、Maildev；`0001_business_foundation.sql` 固定 NextAuth/Auth.js 表、tenant、project、chapter、chapter_versions、llm_usage_events、quota_monthly_buckets、idempotency_keys、RLS 与 append-only trigger。
   依赖：M1.A.01
-  DoD：dev-up / migrate / rollback / check 脚本存在；migration 明确 `llm_usage_events` 不可变、`quota_monthly_buckets` 可重算、业务表带 tenant RLS。
+  DoD：dev-up / migrate / rollback / check 脚本存在；migration 明确 `llm_usage_events` 不可变、`quota_monthly_buckets` 可重算、`idempotency_keys` 以 PG 为真相源、业务表带 tenant RLS。
   风险：docker-compose 服务启动与 Gitea admin token 仍需在本机 dev 环境做一次实机验收。
 
-- [x] **M1.A.03** TenantContext + 作品 / 章节内存业务内核（2 PD）
-  描述：`packages/core` 先用 `InMemoryBusinessStore` 固化业务规则：登录用户映射默认 tenant、跨租户读取返回空、创建项目、创建章节、章节按项目排序。
-  依赖：M1.A.01
-  DoD：核心单测覆盖 tenant 隔离、UUIDv7、项目 / 章节创建与跨租户不可见。
-  风险：这是业务内核模拟器，不是最终数据库实现；M1.A.05 需要把同一规则迁到 PG Repository。
+- [ ] **M1.A.03** TenantContext + Repository / Service domain contracts 重建（2 PD）
+  描述：旧 `InMemoryBusinessStore` 草稿已删除；按 `backend/data/repository-and-transaction-contract.md` 和 `backend/api/m1-api-contract.md` 重建 TenantContext、Project / Chapter domain record、Repository input / output 类型与 service facade 边界。
+  依赖：M1.A.01 / 最新设计文档
+  DoD：类型契约覆盖 tenant 隔离、UUIDv7、Project / Chapter 字段、跨租户不可见、错误码映射入口；不得重新暴露旧内存 Repository 接口。
+  风险：这是 M1.A.05 的前置类型地基，必须以 PG Repository / Unit of Work 为目标，不能回退到内存模拟器口径。
 
-- [x] **M1.A.04** `meteredLlmCall` + usage ledger / monthly bucket 内核（2 PD）
-  描述：所有 LLM 调用先经过 `meteredLlmCall`，provider 返回后必须写 usage event；写账失败则本次业务调用失败；月度 bucket 从不可变流水聚合。
+- [ ] **M1.A.04** LLM Gateway 计量契约重建（2 PD）
+  描述：旧 `meteredLlmCall` 草稿已删除；按 `backend/services/llm-gateway-spec.md`、`cross-cutting/quota-billing.md` 和 `backend/data/repository-and-transaction-contract.md` 重建 LLM usage DTO、UsageRepository、`meteredLlmCall` 入口与 mock provider 测试样板。
   依赖：M1.A.03
-  DoD：核心单测覆盖成功记账、partial_failed 记账、跨项目 chapter 归因拒绝、跨月 bucket、usage ledger 写入失败阻断业务。
+  DoD：核心单测覆盖成功记账、partial_failed 记账、跨项目 chapter 归因拒绝、跨月 bucket、usage ledger 写入失败阻断业务，并对齐真实 PG Repository / service facade 形态。
   风险：真实 provider streaming 与 PG 事务边界仍在 M1.A.12 / M1.A.05 落地。
 
 - [ ] **M1.A.05** Drizzle typed schema + PG Repository（3 PD）
-  描述：把 `0001_business_foundation.sql` 映射到 Drizzle typed schema；实现 users / tenants / projects / chapters / usage ledger 的 PG Repository，并在事务边界设置 `app.tenant_id` / `app.user_id`。
+  描述：把 `0001_business_foundation.sql` 映射到 Drizzle typed schema；按 `backend/data/repository-and-transaction-contract.md` 实现 users / tenants / projects / chapters / usage ledger / EventStore / idempotency 的 PG Repository、`withTenantTransaction`、`withSystemTransaction` 与 raw SQL 白名单，并在事务边界设置 `app.tenant_id` / `app.user_id`。
   依赖：M1.A.02 / M1.A.03 / M1.A.04
-  DoD：Repository 集成测试在真实 PG 上通过；跨租户查询返空；usage event 禁 UPDATE / DELETE；`pnpm db:migrate && pnpm db:check && pnpm db:rollback` 可验证。
+  DoD：Repository 集成测试在真实 PG 上通过；跨租户查询返空；usage event 禁 UPDATE / DELETE；handler 不直接 import db client；`idempotency_keys` 覆盖同 key 同 hash replay、同 key 不同 hash 冲突、processing 并发检测、failed_retryable 可重试；`pnpm db:migrate && pnpm db:check && pnpm db:rollback` 可验证。
   风险：AGE / RLS / trigger 属于 PG 特性，业务层禁止散写 raw SQL，只允许在 repository 白名单模块封装。
 
 - [ ] **M1.A.06** Hono 错误码 / trace / 日志契约（2 PD）
-  描述：在现有 `/healthz` 基础上补 `request_id` / `trace_id` middleware、结构化 JSON logger、`AppError(code, params, httpStatus, logMessage?)`、全局 `app.onError`，严格按 `backend/api/m1-api-contract.md`。
+  描述：在现有 `/healthz` 基础上补 `request_id` / `trace_id` middleware、结构化 JSON logger、HTTP status / `error_code` / 状态枚举分层、`AppError(code, params, httpStatus, logMessage?)`、全局 `app.onError`，并按 `backend/data/repository-and-transaction-contract.md` 固定 Hono 请求管线顺序。
   依赖：M1.A.01
-  DoD：成功响应包裹 `data/meta`；错误响应只含 `error_code` / `params` / `request_id` / `trace_id`；后端日志含 `api.request_started/completed/failed`；不把中文 logMessage 返回前端。
+  DoD：成功响应包裹 `data/meta`；错误响应只含 `error_code` / `params` / `request_id` / `trace_id`；HTTP status、业务 status、SSE stage / completion_status 不混用；后端日志含 `api.request_started/completed/failed`；非 GET / HEAD 写请求在 parse 后计算 `request_hash` 并交给 service facade 处理幂等；不把中文 logMessage 返回前端。
   风险：完整 i18n 后移，但错误码稳定与 API 不返回中文从本任务开始强制。
 
 - [ ] **M1.A.07** NextAuth/Auth.js 接入边界 + 默认 tenant bootstrap（2 PD）
-  描述：接 Auth.js/NextAuth Drizzle Adapter 边界；本项目不自研密码、邮箱验证、session 生命周期，只在首次登录后创建默认 tenant，并把 session user 映射为 `TenantContext`。
+  描述：接 Auth.js/NextAuth Drizzle Adapter 与 dev-only Credentials Provider；本项目不接第三方 OAuth，不自研注册、密码 hash、邮箱验证、找回密码或 session 生命周期。Auth boundary 在每次解析 session 后调用 `ensureDefaultTenant(user)`，并把 session user 映射为 `TenantContext`。
   依赖：M1.A.05 / M1.A.06
-  DoD：已登录用户可得到 `{ tenantId, userId }`；未登录 API 返回 `auth.session_expired`；默认 tenant 幂等创建；跨租户伪造 ctx 被拒。
-  风险：provider 选择可先用 dev-only credentials/mock session，正式登录体验不阻塞业务地基。
+  DoD：dev credentials 只在非生产环境可用，生产检测到开启必须启动失败；真实 session cookie 登录 / 登出可用；`GET /api/v1/auth/me` 返回 user / tenant / features，重复首次登录不会创建重复 tenant；未登录或过期 session 返回 `auth.session_expired`；非 GET / HEAD 写请求缺失或错误 CSRF 返回 `auth.csrf_invalid`；业务 DTO 不接受前端伪造的 `tenant_id` / `user_id`，跨租户资源按 404 处理；集成测试覆盖未登录、session 过期、重复登录幂等、CSRF 失败和伪造 tenant。
+  风险：正式生产登录 provider 后移；M1 只用 dev-only credentials 打通真实 cookie / CSRF / tenant 边界。
 
 - [ ] **M1.A.08** Project / Chapter HTTP API（3 PD）
-  描述：实现 `/api/v1/projects`、`/api/v1/projects/{id}`、`/api/v1/projects/{project_id}/chapters`、`/api/v1/chapters/{chapter_id}`，复用 PG Repository 与统一错误契约。
-  依赖：M1.A.05 / M1.A.06 / M1.A.07
-  DoD：创建项目、列项目、创建章节、读章节、列章节 API 集成测试通过；跨租户 GET 像不存在一样返回 404；所有写入带 `TenantContext`。
+  描述：实现 `/api/v1/projects`、`/api/v1/projects/{id}`、`/api/v1/projects/{project_id}/chapters`、`/api/v1/chapters/{chapter_id}`，复用 PG Repository、service facade / Unit of Work 与统一错误契约。
+  依赖：M1.A.05 / M1.A.06 / M1.A.07 / M1.A.10 / M1.A.11 createRepo 子能力
+  DoD：创建项目同步创建 Gitea 仓库并写入 `projects.git_repo_path`；创建项目、列项目、创建章节、读章节、列章节 API 集成测试通过；跨租户 GET 像不存在一样返回 404；所有写入带 `TenantContext`。
   风险：M1 不做完整模板编辑，只保留 5 个默认模板常量。
 
 - [ ] **M1.A.09** 章节状态机 + L2 草稿保存接口（3 PD）
@@ -256,9 +257,9 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   风险：事件命名必须遵守 eventstore-spec.md；payload 类型先用受控 JSONB，后续再补严格 schema registry。
 
 - [ ] **M1.A.11** Gitea client + 章节版本 publish（3 PD）
-  描述：封装 `GiteaClient`（createRepo / commit / tag / listVersions / getVersion / diff / revert）；创建 project 时准备仓库；章节 publish 写 commit 并登记 `chapter_versions`。
-  依赖：M1.A.02 / M1.A.08 / M1.A.10；Gitea admin token ready
-  DoD：创建 project 后 Gitea 自动建仓；发布章节产生 git commit 与 `chapter.published` 事件；版本列表可查询。
+  描述：封装 `GiteaClient`（createRepo / commit / tag / listVersions / getVersion / diff / revert）。`createRepo` 子能力必须先供 `POST /projects` 使用；章节 publish 写 commit 并登记 `chapter_versions`。
+  依赖：M1.A.02 / M1.A.05 / M1.A.06 / M1.A.10；Gitea admin token ready；publish/list/diff/revert 子能力依赖 M1.A.08
+  DoD：创建 project 后 Gitea 自动建仓并写入 `projects.git_repo_path`；发布章节产生 git commit 与 `chapter.published` 事件；版本列表可查询。
   风险：Gitea API 限流和失败重试必须集中在 client 内，不让业务层直接拼 HTTP。
 
 - [ ] **M1.A.12** LLM Gateway 简化版 + DeepSeek/mock streaming（3 PD）
@@ -302,6 +303,7 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
 ### 4.3 Track C — 前端最小闭环（13 PD）
 
 > 与 Track A 并行，但只做服务业务地基的 UI。完整 i18n、复杂设计系统、图谱视图和移动端 review 后移。
+> Track C 编码前统一对照 `docs/frontend/m1-frontend-contract.md`；前端不得绕过该手册直接手写 fetch、query key、SSE parser 或错误码渲染逻辑。
 
 - [x] **M1.C.01** Next.js App Router smoke shell（1 PD）
   描述：apps/web Next.js App Router、基础 layout / page / styles、生产 build 可通过。
@@ -310,7 +312,7 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   风险：Tailwind / React Query / Zustand 尚未接入，留给后续 UI task。
 
 - [ ] **M1.C.02** API client + 错误码渲染常量（2 PD）
-  描述：实现 fetch wrapper、trace_id 传递、`ApiError(errorCode, params, httpStatus, requestId, traceId)`；M1 用户可见中文先用 zh-CN 常量，不接完整 LanguageProvider。
+  描述：按 `frontend/m1-frontend-contract.md` 实现 fetch wrapper、trace_id 传递、CSRF 内存缓存、Idempotency-Key、query key 工厂、fetch-based SSE parser、错误码 / 状态枚举渲染常量、`ApiError(errorCode, params, httpStatus, requestId, traceId)`；M1 用户可见中文先用 zh-CN 常量，不接完整 LanguageProvider。
   依赖：M1.A.06
   DoD：后端错误响应能转成 ApiError；页面层能按错误码显示中文；API/data layer 不拼用户可见中文。
   风险：完整 `TranslationKey` / locale 切换 UI 后移，但错误码 key 不能漂。
@@ -340,7 +342,7 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   风险：拖拽排序和复杂树编辑可后移，先保证结构数据可写。
 
 - [ ] **M1.C.07** 章节生成 / 审阅 UI（3 PD）
-  描述：触发 Writer、流式渲染、暂停 / 恢复、Reviewer textual 报告折叠面板、USER_REVIEW → APPROVED 一键确认。
+  描述：触发 Writer、fetch-based SSE 流式渲染、本地停止接收 / 刷新恢复、Reviewer textual 报告折叠面板、USER_REVIEW → APPROVED 一键确认；M1 不做真正后端暂停 / 恢复。
   依赖：M1.B.04 / M1.B.05 / M1.C.04
   DoD：单章从 BACKLOG 到 APPROVED 可在 UI 跑通；关键状态和错误码可见。
   风险：局部改写、整章重写、复杂 diff 交互后移。

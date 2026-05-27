@@ -290,7 +290,7 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 - [x] 版本历史前端页面（list / restore / diff）
 - [x] 版本历史 API（薄封装 git）：`GET /chapters/{id}/versions`、`GET /chapters/{id}/versions/{sha}`、`GET /chapters/{id}/diff?base=&head=`、`POST /chapters/{id}/revert`
 - [x] 章节作者编辑能力（一等公民）：L1 localStorage 暂存 + L2 服务端草稿字段 + L3 用户主动 commit；多 tab 走 `draft_revision` 独立乐观锁；详见 `frontend/editor-and-author-mode.md`
-- [x] EventStore 跨存储一致性：idempotency_key + content_hash 双层去重（重试不产生孤立 commit）；后台 reconciler 月度兜底；详见 `eventstore-spec.md §8`
+- [x] EventStore 跨存储一致性：PG `idempotency_keys` + `request_hash` + `content_hash` 三层保护（重试不产生重复业务记录或孤立 commit）；后台 reconciler 月度兜底；详见 `eventstore-spec.md §8`
 - [x] 章节正文草稿 L1 增强：保留所有未同步草稿 + 同步失败永久保留；已 commit 到 git 的草稿 7 天后自动清理；用户主动导出的 .md 文件不在缓存范围
 - [x] EventStore 完整 schema（含 tenant_id / kind_version / actor_id / trace_id）+ 35+ 事件 kind 命名空间目录 + Schema 演进策略（双向兼容 + versioned deserializer）+ 查询 API；详见 `eventstore-spec.md`
 - [x] **Gitea 治理**（git 操作对用户完全不可见）：仓库 lifecycle（POST /projects 同步建 + uuid 命名 + 不随项目改名）/ Phase 1 仅 main 分支 / commit 规约 `[source] action: subject`（5 source × 5 action）/ 自动 tag（章节 APPROVED 与卷 COMPLETED）/ 用户不能 git push / 备份策略（每日 git bundle 增量 + 每周全量；RPO 24h / RTO 4h）/ Phase 1 单实例 + 备份兜底；详见 `cross-cutting/git-governance.md`
