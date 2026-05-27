@@ -203,7 +203,7 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   风险：GitHub 远端 branch protection 仍需在仓库 Settings 手动启用。
 
 - [x] **M1.A.02** Dev services + 业务地基 migration SQL（2 PD）
-  描述：`docker-compose.dev.yml` 提供 PG16+AGE、Valkey、Gitea、Maildev；`0001_business_foundation.sql` 固定 NextAuth/Auth.js 表、tenant、project、chapter、chapter_versions、llm_usage_events、quota_monthly_buckets、idempotency_keys、RLS 与 append-only trigger。
+  描述：`deploy/docker-compose.dev.yml` 提供 PG16+AGE、Valkey、Gitea、Maildev；`0001_business_foundation.sql` 固定 NextAuth/Auth.js 表、tenant、project、chapter、chapter_versions、llm_usage_events、quota_monthly_buckets、idempotency_keys、RLS 与 append-only trigger。
   依赖：M1.A.01
   DoD：dev-up / migrate / rollback / check 脚本存在；migration 明确 `llm_usage_events` 不可变、`quota_monthly_buckets` 可重算、`idempotency_keys` 以 PG 为真相源、业务表带 tenant RLS。
   风险：docker-compose 服务启动与 Gitea admin token 仍需在本机 dev 环境做一次实机验收。

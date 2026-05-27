@@ -28,13 +28,13 @@ while (( SECONDS < deadline )); do
   done
 
   if [[ "$all_ready" == "true" ]]; then
-    docker compose --env-file .env -f docker-compose.dev.yml ps
+    docker compose --env-file .env -f deploy/docker-compose.dev.yml ps
     exit 0
   fi
 
   sleep 3
 done
 
-docker compose --env-file .env -f docker-compose.dev.yml ps || true
+docker compose --env-file .env -f deploy/docker-compose.dev.yml ps || true
 echo "Timed out waiting for local dev services to become healthy." >&2
 exit 1

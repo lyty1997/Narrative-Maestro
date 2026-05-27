@@ -13,7 +13,7 @@ set -a
 . ./.env
 set +a
 
-docker compose --env-file .env -f docker-compose.dev.yml exec -T postgres \
+docker compose --env-file .env -f deploy/docker-compose.dev.yml exec -T postgres \
   psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-narrative}" -d "${POSTGRES_DB:-narrative_maestro}" \
   -c "LOAD 'age'; SELECT extname FROM pg_extension WHERE extname IN ('age', 'citext') ORDER BY extname;" \
   -c "SELECT to_regclass('public.llm_usage_events') AS llm_usage_events, to_regclass('public.quota_monthly_buckets') AS quota_monthly_buckets;"
