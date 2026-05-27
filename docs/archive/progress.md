@@ -1628,3 +1628,20 @@ UI/交互层（A 系列，章节编辑器）：
 
 遗留：
 - `drizzle.config.ts` 仍指向未来的 `packages/core/src/db/schema.ts`；该路径将在 M1.A.05 按最新设计重建 Drizzle typed schema 时恢复。
+
+
+### 2026-05-27 21:59:30 +08:00 | 清理开发中间产物
+
+完成内容：
+- 全项目扫描中间产物（排除 `node_modules` / `.git`），删除以下已被 `.gitignore` 忽略、可重新生成的产物（共约 79.1M）：
+  - `narrative-maestro-desktop.png` / `narrative-maestro-mobile.png`：浏览器验证截图。
+  - `.playwright-mcp/`：Playwright MCP 的 4 个 console / page 验证日志。
+  - `apps/web/.next/`：Next.js 构建缓存（下次 `dev` / `build` 自动重建）。
+- 确认并保留非垃圾文件：`scripts/` 下 8 个脚本（db-* / dev-* / runtime-check）均为已提交的正式运维工具；`tests/integration/api-healthz.test.ts` 为正式集成测试。
+
+验证：
+- 删除后 `apps` / `packages` / `docs` 未再发现散落的 `.log` / `.tmp` / `dist` / `coverage` 等产物。
+- 所删项原本均在 `.gitignore` 内，`git status` 工作区仍干净，无版本库影响。
+
+遗留：
+- 无。
