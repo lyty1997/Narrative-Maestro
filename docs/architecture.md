@@ -408,7 +408,7 @@ class Character {
 
 class Plotline {
   id
-  type : 主线/角色线/爱情线/支线/真相线/主题线
+  type : main/character/romance/subplot/mystery/thematic
   description
 }
 
@@ -421,7 +421,7 @@ class PlotEvent {
 
 class Foreshadowing {
   id
-  status : 埋设/延续/兑现/遗忘
+  status : setup/developing/paid_off/forgotten
 }
 
 class Conflict {
@@ -448,7 +448,7 @@ PowerSystem "1" --> "*" WorldRule : 约束
 @enduml
 ```
 
-这张关系图同时解释了两个 Phase 1 的关键约定：`plot_event` 必须有且只有一个主归属 `plotline`，再按需附属关联其它线（便于审核时判断"这章主要推进了哪条线"）；伏笔必须锚定到 `setup` 事件，`payoff` 事件在兑现前可为空——这对应于伏笔的"埋设/延续/兑现/遗忘"状态机。
+这张关系图同时解释了两个 Phase 1 的关键约定：`plot_event` 必须有且只有一个主归属 `plotline`，再按需附属关联其它线（便于审核时判断"这章主要推进了哪条线"）；伏笔必须锚定到 `setup` 事件，`payoff` 事件在兑现前可为空——这对应于伏笔的 `setup` / `developing` / `paid_off` / `forgotten`（埋设 / 延续 / 兑现 / 遗忘）状态机。
 
 ### 6.2 扩展结构对象
 
@@ -479,7 +479,7 @@ Phase 1 的角色结构优先纳入以下维度：
 
 Phase 1 的 `plotline`：
 - 不限于主线 / 支线二分
-- 支持主线、角色线、爱情线、支线、真相线、主题线等类型
+- 支持 `main` / `character` / `romance` / `subplot` / `mystery` / `thematic`（主线 / 角色线 / 爱情线 / 支线 / 真相线 / 主题线）六种类型
 - 单个 `plot_event` 必须有一个**主归属 `plotline`**
 - 同时允许附属关联多个其他 `plotline`
 - Phase 1 不引入按卷汇总的复杂推进状态
@@ -670,7 +670,7 @@ Writer 与 Reviewer 在章节生产与审核时，共享同一组**通用上下�
 5. **世界规则**：世界规则、力量体系与势力关系的强约束。
 6. **最近几章原文**：用于维持语义衔接、短期节奏与 continuity。
 7. **当前 Arc 摘要**：在长篇压缩后仍能让 Agent 理解所处叙事阶段。
-8. **伏笔状态**：埋设、延续、兑现、遗忘的完整状态快照。
+8. **伏笔状态**：`setup` / `developing` / `paid_off` / `forgotten`（埋设 / 延续 / 兑现 / 遗忘）的完整状态快照。
 
 不同 Agent 的差异主要体现在**取材权重**与**附加强基线**两个维度：Writer 对"最近几章原文"的权重高于其它项，因为正文生成需要紧扣文本惯性；Reviewer 则额外把"已确认大纲 / 细纲 / 图谱快照"作为强审核基线，在通用基线之上形成更硬的判断依据。具体差异由各 spec 展开。
 

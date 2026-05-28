@@ -12,7 +12,7 @@
 
 M1 前端只服务单用户单项目最小闭环：登录态 -> 默认 tenant -> 项目列表 / 创建项目 -> 项目工作台 -> Director 灵感对话 -> 简化大纲 / 规则 -> 章节生成 -> Reviewer textual -> 用户确认保存版本。
 
-M1 不做：营销 landing page、完整设计系统、完整 i18n runtime、KG 图谱页、导入页、Stylist、billing、admin、多人协作、WebSocket、完整 PWA 离线闭环。编辑器与 PWA 的专项规则继续分别以 `editor-and-author-mode.md`、`pwa-offline.md` 为真相源。
+M1 不做：营销 landing page、完整设计系统、完整 i18n runtime、KNOWLEDGE_GRAPH 阶段图谱页、IMPORT_ANALYSIS 阶段导入页、Stylist、billing、admin、多人协作、WebSocket、完整 PWA 离线闭环。编辑器与 PWA 的专项规则继续分别以 `editor-and-author-mode.md`、`pwa-offline.md` 为真相源。
 
 ---
 
@@ -84,7 +84,7 @@ apps/web/
 | `/projects/[projectId]/chapters/[chapterId]` | 章节生成 / 审阅 / 版本 | Chapter detail / generate / review / publish / versions | Writer SSE 与 Reviewer textual 的主 UI。 |
 | `/projects/[projectId]/settings` | 项目设置 | Project patch API | 只放 M1 已有字段：标题、模型偏好、风格配置、流程开关。 |
 
-M1 必须隐藏或不注册的入口：KG、IMPORT、Stylist、billing、admin、用户中心、完整移动端工作台。用户不能通过 URL 进入未实现阶段；如果直接访问，返回 404 或跳回项目工作台。
+M1 必须隐藏或不注册的入口：KNOWLEDGE_GRAPH、IMPORT_ANALYSIS、Stylist、billing、admin、用户中心、完整移动端工作台。用户不能通过 URL 进入未实现阶段；如果直接访问，返回 404 或跳回项目工作台。
 
 ---
 
@@ -313,7 +313,7 @@ Director 如果后端返回 `mode: "stream"` 与 `stream_url`，复用同一 SSE
 
 - 左侧导航：INSPIRATION、OUTLINE、RULES、WRITING、Settings。
 - 顶部显示项目标题、当前阶段、最近保存 / 生成状态。
-- KG、IMPORT、Stylist 在 M1 不显示；即使后端未来返回 feature flag，也必须等对应 spec 更新后再露出。
+- KNOWLEDGE_GRAPH、IMPORT_ANALYSIS、Stylist 在 M1 不显示；即使后端未来返回 feature flag，也必须等对应 spec 更新后再露出。
 
 ### 10.4 Director
 

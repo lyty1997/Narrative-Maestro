@@ -321,7 +321,7 @@ interface GitRefConflictCurrent {
 |---|---|---|---|
 | HTTP transport | HTTP status | §2.3 错误分类 | 决定 fetch 成功 / 失败分支；不直接当业务状态。 |
 | API error | `error_code` | §9 错误码矩阵 | 渲染用户可见错误文案、决定是否重试。 |
-| Project resource | `ProjectResource.status` | `project_status` enum | 控制工作台阶段导航：INSPIRATION / OUTLINE / RULES / WRITING / COMPLETED；KG / IMPORT_ANALYSIS 在 M1 UI 隐藏。 |
+| Project resource | `ProjectResource.status` | `project_status` enum | 控制工作台阶段导航：INSPIRATION / OUTLINE / RULES / WRITING / COMPLETED；KNOWLEDGE_GRAPH / IMPORT_ANALYSIS 在 M1 UI 隐藏。 |
 | Chapter resource | `ChapterResource.status` | `chapter_status` enum | 控制章节按钮：生成、审核、编辑、批准、打回。 |
 | Draft resource | `draft_substate` | `draft_substate` enum | 控制 Writer 流式中 / 完成 / 暂停展示；M1 不提供真正 pause/resume API。 |
 | Idempotency record | `idempotency_keys.status` | `idempotency_status` enum | 控制 replay、并发 in-progress、可重试失败和最终失败。 |
@@ -842,7 +842,7 @@ M1 支持同步返回；当实现方选择流式 Director 回复时，返回 `mo
 
 #### POST `/api/v1/projects/{project_id}/stages/advance`
 
-用户确认推进阶段。M1 允许的主路径是 `INSPIRATION → OUTLINE → RULES → WRITING → COMPLETED`；`KG` 与 `IMPORT_ANALYSIS` 在 M1 UI 隐藏，不能通过该接口进入。
+用户确认推进阶段。M1 允许的主路径是 `INSPIRATION → OUTLINE → RULES → WRITING → COMPLETED`；`KNOWLEDGE_GRAPH` 与 `IMPORT_ANALYSIS` 在 M1 UI 隐藏，不能通过该接口进入。合法转移以 §8.1 末尾的 `ALLOWED_PROJECT_TRANSITIONS` 为唯一真相源。
 
 **Request**：`StageAdvanceRequest`
 
@@ -1128,7 +1128,7 @@ type ProjectStatus =
   | 'INSPIRATION'
   | 'OUTLINE'
   | 'RULES'
-  | 'KG'
+  | 'KNOWLEDGE_GRAPH'
   | 'WRITING'
   | 'COMPLETED'
   | 'ONBOARDING'
@@ -1143,6 +1143,45 @@ interface TenantContext {
   tenantId: UUIDv7;
   userId: UUIDv7;
 }
+
+/**
+ * 项目状态机合法转移（机器可读真相源）。
+ * 架构层 PlantUML 见 ../../architecture.md §5.1；本表是 `transitionTo()` 校验器与 `project.invalid_transition` 错误码的唯一数据源。
+ */
+const ALLOWED_PROJECT_TRANSITIONS: Readonly<Record<ProjectStatus, ReadonlyArray<ProjectStatus>>> = {
+  INSPIRATION: ['OUTLINE'],
+  ONBOARDING: ['IMPORT_ANALYSIS'],
+  IMPORT_ANALYSIS: ['INSPIRATION', 'OUTLINE', 'RULES', 'KNOWLEDGE_GRAPH', 'WRITING'],
+  OUTLINE: ['RULES'],
+  RULES: ['KNOWLEDGE_GRAPH'],
+  KNOWLEDGE_GRAPH: ['WRITING'],
+  WRITING: ['COMPLETED'],
+  COMPLETED: [], // 终态
+};
+
+/** 项目初始状态：常规新项目 INSPIRATION；导入项目 ONBOARDING */
+const PROJECT_INITIAL_STATES: ReadonlyArray<ProjectStatus> = ['INSPIRATION', 'ONBOARDING'];
+
+/**
+ * 章节状态机合法转移（机器可读真相源）。
+ * 架构层 PlantUML 见 ../../architecture.md §5.4；本表是 `transitionTo()` 校验器与 `chapter.invalid_transition` 错误码的唯一数据源。
+ *
+ * - USER_REVIEW / APPROVED → REVIEWING 仅在编辑器 toggle "保存后重新提交审核" 开启时允许（见 ../../frontend/editor-and-author-mode.md）。
+ * - BLOCKED → BACKLOG 由上游结构修复后系统将本章重新放入 backlog（架构 §5.4 文字约定）。
+ * - DRAFTING 内部 `draft_substate`（streaming / paused / done）变化不算 status 转移，不在本表。
+ */
+const ALLOWED_CHAPTER_TRANSITIONS: Readonly<Record<ChapterStatus, ReadonlyArray<ChapterStatus>>> = {
+  BACKLOG: ['DRAFTING'],
+  DRAFTING: ['BACKLOG', 'REVIEWING'],
+  REVIEWING: ['USER_REVIEW'],
+  USER_REVIEW: ['APPROVED', 'REVISING', 'BLOCKED', 'REVIEWING'],
+  APPROVED: ['REVIEWING'], // 仅 toggle 开启时；否则视为终态
+  REVISING: ['DRAFTING'],
+  BLOCKED: ['BACKLOG'],
+};
+
+/** 章节新建时的初始状态 */
+const CHAPTER_INITIAL_STATE: ChapterStatus = 'BACKLOG';
 ```
 
 ### 8.1a Auth DTO

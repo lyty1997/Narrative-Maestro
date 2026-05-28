@@ -140,7 +140,7 @@ projects
 ├── id (PK)
 ├── title
 ├── template_id          # 创建时使用的内置题材模板 ID；M1 由 service 校验，不建数据库 enum，便于后续增减模板
-├── status              # INSPIRATION / OUTLINE / RULES / KG / WRITING / COMPLETED / ONBOARDING / IMPORT_ANALYSIS
+├── status              # INSPIRATION / OUTLINE / RULES / KNOWLEDGE_GRAPH / WRITING / COMPLETED / ONBOARDING / IMPORT_ANALYSIS
 ├── guidance_level      # guided | balanced | autonomous   （纯话术档位）
 ├── auto_advance        # boolean                          （流程控制开关, 独立于 guidance_level）
 ├── model_preferences   # jsonb
@@ -228,14 +228,14 @@ plot_events             # 剧情事件
 plotlines               # 叙事线
 ├── id (PK)
 ├── project_id (FK)
-├── type                # 主线 | 角色线 | 爱情线 | 支线 | 真相线 | 主题线
+├── type                # main | character | romance | subplot | mystery | thematic  （主线 / 角色线 / 爱情线 / 支线 / 真相线 / 主题线；存储用英文 key，中文做文案翻译）
 ├── description
 ├── revision            # int，行级乐观锁版本号（W+ 方案，§8.8）；UPDATE 必须 WHERE revision = ?
 
 foreshadowings          # 伏笔
 ├── id (PK)
 ├── project_id (FK)
-├── status              # 埋设 | 延续 | 兑现 | 遗忘
+├── status              # setup | developing | paid_off | forgotten  （埋设 / 延续 / 兑现 / 遗忘；与 setup_event_id / payoff_event_id 命名对齐，存储用英文 key，中文做文案翻译）
 ├── setup_event_id (FK → plot_events)
 ├── payoff_event_id (FK → plot_events, nullable)
 

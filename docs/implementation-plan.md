@@ -324,7 +324,7 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   风险：认证 UI 可先接 dev session，真实登录页随 M1.A.07 调整。
 
 - [ ] **M1.C.04** 项目工作台外壳（2 PD）
-  描述：左侧导航（INSPIRATION / OUTLINE / RULES / WRITING / 设置）+ 右侧主区 + 顶部状态指示；M1 隐藏 KG / IMPORT。
+  描述：左侧导航（INSPIRATION / OUTLINE / RULES / WRITING / 设置）+ 右侧主区 + 顶部状态指示；M1 隐藏 KNOWLEDGE_GRAPH / IMPORT_ANALYSIS。
   依赖：M1.C.03
   DoD：路由切换稳定；当前阶段高亮；项目状态来自 API。
   风险：不做 landing page，第一屏就是可用工作台。
@@ -386,7 +386,7 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
 
 ## 5. M2 PoR — 完整审核 + 图谱（50 PD / 5 周）
 
-> **目标**：把 M1 的"简化"项补齐 — Reviewer 9 维分层两轮 / GraphBuilder pending 增量 / 图谱可视化 / KG 工作台 / 用户介入路径
+> **目标**：把 M1 的"简化"项补齐 — Reviewer 9 维分层两轮 / GraphBuilder pending 增量 / 图谱可视化 / KNOWLEDGE_GRAPH 工作台 / 用户介入路径
 >
 > 临近启动时（M1 完成 80% 时）按 §4 模板细化到任务粒度
 
@@ -406,10 +406,10 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
 | M2.B.05 | Director 独立核验（resolveEvidence + computeMetrics + 反质询 + 熔断器） | 4 PD | M2.B.04 |
 | M2.B.06 | Story Arc 摘要（Reviewer 自动标注 + Arc 结束生成 + 中途增量） | 3 PD | M2.B.03 |
 | M2.C.01 | 图谱可视化页（sigma.js + graphology 静态力导向 + 节点点击 / 邻居高亮 / 搜索定位 / 回跳大纲或章节） | 4 PD | M2.A.05 |
-| M2.C.02 | KG 阶段完整工作台（卷结构 / plotline / 人物 / 势力 4 区块）— 完全只读 | 3 PD | M2.A.05 |
+| M2.C.02 | KNOWLEDGE_GRAPH 阶段完整工作台（卷结构 / plotline / 人物 / 势力 4 区块）— 完全只读 | 3 PD | M2.A.05 |
 | M2.C.03 | Reviewer 9 维报告渲染 + 折叠面板 + 证据点击跳源头 | 3 PD | M2.B.02 |
 | M2.C.04 | 用户介入路径 UI（手动换模型 / 跳过 / 稍后重试 + Director 决策入口） | 2 PD | M2.B.05 |
-| M2.D.01 | M2 e2e 用例追加（含 KG 阶段 + 9 维审核） | 2 PD | 全部 |
+| M2.D.01 | M2 e2e 用例追加（含 KNOWLEDGE_GRAPH 阶段 + 9 维审核） | 2 PD | 全部 |
 
 **M2 DoD**：9 维报告产出稳定；图谱抽取后 pending → Reviewer → 用户确认 → merge 主图谱链路通；Story Arc 摘要触发 + 装配验证
 

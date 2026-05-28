@@ -1686,3 +1686,32 @@ UI/交互层（A 系列，章节编辑器）：
 
 遗留：
 - 进阶文档检查（TS 代码块抽取编译比对 canonical 类型 / 重复 schema 块检测 / spec 头部约定 lint）未做，按需再加。
+
+
+### 2026-05-28 | 状态控制枚举跨层审查 + F1/F2/F3 落地
+
+主题：审查各层级状态控制枚举的完整性与一致性，修复 1 处真跨层不一致 + 数据层中文 enum 违反自家 i18n 约定 + 补转移矩阵真相源。
+
+完成内容：
+- **审查结论**：各层状态枚举设计完整（项目 / 章节 / Agent 任务 / LLM / 幂等 / 审核 / pending / 扩展点 / Director 引导档），按层归属清晰；4 类问题中 3 类本轮已修。
+- **F1 跨层不一致修复**：`KG` vs `KNOWLEDGE_GRAPH`——架构 §5 用 `KNOWLEDGE_GRAPH`，但 API/data/前端/计划用 `KG`。统一为 `KNOWLEDGE_GRAPH`（与架构对齐，3 处 IMPORT 简写顺手也统一为 IMPORT_ANALYSIS），共 14 处真正的 enum 引用跨 5 份文档（PlantUML 里 `database KG as ...` 别名和 `KG Service` 服务名简称不动）。
+- **F2 数据层中文 enum 替换**：违反 `i18n-and-error-codes.md §3` 禁止数据层 CJK 字面量的约定。
+  - `foreshadowings.status`: 埋设/延续/兑现/遗忘 → `setup` / `developing` / `paid_off` / `forgotten`（与 setup_event_id / payoff_event_id 命名对齐）
+  - `plotlines.type`: 主线/角色线/爱情线/支线/真相线/主题线 → `main` / `character` / `romance` / `subplot` / `mystery` / `thematic`
+  - data-model.md 改存储值；architecture.md PlantUML 与 prose 同步（保留 Chinese gloss 做文案翻译参考）
+- **F3 补转移矩阵真相源**：架构 §5.1 / §5.4 PlantUML 是可视化但非可消费数据。在 `m1-api-contract.md §8.1` 末尾新增机器可读常量：
+  - `ALLOWED_PROJECT_TRANSITIONS: Record<ProjectStatus, ProjectStatus[]>`
+  - `PROJECT_INITIAL_STATES`
+  - `ALLOWED_CHAPTER_TRANSITIONS: Record<ChapterStatus, ChapterStatus[]>`（含 USER_REVIEW/APPROVED → REVIEWING 的 toggle 条件、BLOCKED → BACKLOG 的回流注释）
+  - `CHAPTER_INITIAL_STATE`
+  - 将作为 `transitionTo()` 校验器和 `project.invalid_transition` / `chapter.invalid_transition` 错误码的唯一数据源；PlantUML 退化为可视化文档。
+
+验证：
+- `node scripts/check-doc-links.mjs` 退出码 0；新加的 JSDoc 内 `architecture.md §5.1 / §5.4` 引用被检查器一并校验通过。
+- `pnpm format:check` 全仓通过。
+- `grep KG` 真相源残留为零（仅剩 PlantUML 变量别名）；`grep 主线 \| 角色线 / 埋设 \| 延续` 在 data-model 与 architecture 真相源处为零。
+
+遗留：
+- F4（SSE chunk type / Writer UI state 无 TS 联合类型）待 `packages/contracts` 落地时一并补；目前优先级低。
+- 下游 spec（graphbuilder / reviewer / director）prose 里"主线、支线、角色线"等自然语言表述未动——读起来更顺，且真相源已英文化，无歧义。
+- `architecture.md §5` 的 PlantUML 状态机图未自动从转移矩阵生成；目前是"两份手写但同源"的关系，PlantUML 改了得回看转移矩阵。后续可加一个"PlantUML ↔ 转移矩阵一致性"校验脚本进 doc-link 检查器。

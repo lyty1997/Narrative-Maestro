@@ -33,7 +33,7 @@
 
 - **验证 PMF**：用户是否真的用 Narrative Maestro 完成了一部完整作品
 - **收集真实使用模式**：哪些功能被高频使用 / 哪些被忽略 / 在哪一步用户流失
-- **打磨核心流程**：INSPIRATION → OUTLINE → KG → WRITING → APPROVED 的端到端流畅度
+- **打磨核心流程**：INSPIRATION → OUTLINE → KNOWLEDGE_GRAPH → WRITING → APPROVED 的端到端流畅度
 - **校准成本模型**：粗略生成大纲 + 细纲 + 单章的 token 消耗，为收费定价提供依据
 
 ### 1.3 不做的事
@@ -70,7 +70,7 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 
 ### M1：单用户单项目最小闭环
 
-**能做什么**：注册 → 创建项目 → INSPIRATION 与 Director 对话 → 简化 OUTLINE → 跳过 KG → WRITING 单章 → 简化 Reviewer → APPROVED
+**能做什么**：注册 → 创建项目 → INSPIRATION 与 Director 对话 → 简化 OUTLINE → 跳过 KNOWLEDGE_GRAPH → WRITING 单章 → 简化 Reviewer → APPROVED
 
 **简化项**：
 - Reviewer 仅 textual 轮（structural 留 M2）
@@ -205,7 +205,7 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 
 ### 5.2 项目生命周期
 
-- [x] 项目状态机（INSPIRATION / OUTLINE / RULES / KG / WRITING / COMPLETED / ONBOARDING / IMPORT_ANALYSIS）
+- [x] 项目状态机（INSPIRATION / OUTLINE / RULES / KNOWLEDGE_GRAPH / WRITING / COMPLETED / ONBOARDING / IMPORT_ANALYSIS）
 - [x] 章节状态机 6 态 + draft_substate
 - [x] guidance_level（话术档位 guided/balanced/autonomous）+ auto_advance（流程开关）正交
 - [x] 项目模板系统：硬编码 5 个默认模板（玄幻 / 仙侠 / 都市 / 历史穿越 / 现代言情甜宠），不开放编辑
