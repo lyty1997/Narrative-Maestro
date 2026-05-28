@@ -2,6 +2,41 @@
 
 ## 任务记录
 
+### 2026-05-28 | 跨文档设计 review + 7 项技术修复
+
+**主题**：编码 M1 W1 启动前对 25 份 spec（约 10 000 行）做严格设计 review；找出 50+ 条问题，按"开工前必须解决（必修）/ 范围决策（待用户拍板）/ 可优化（建议）"分类。本次提交落地 7 项纯技术修复（不含范围裁剪决策）。
+
+**完成内容**：
+
+1. **#9 i18n 文档矛盾消除**（`docs/cross-cutting/i18n-and-error-codes.md`）：M1 收窄为"后端 `AppError` + Hono `onError` 不返中文 detail" + "前端 `ApiError` + `errors.ts` 常量 lookup" 两项；`LanguageProvider` / `useTranslation()` / 自定义 ESLint 规则 / CI 双端 key 对齐脚本 / `Intl.*` 封装 / JSX 强制 `t()` 全部明确推 Phase 2。§5 范围表 9 行 ✅ 改为 ❌ Phase 2 启用；§3 裂缝段澄清 M1 仅堵裂缝 B。
+
+2. **#1 data-model.md 补全 `deleted_at` 字段**：§6.2 partial unique index 依赖 `deleted_at` 但 §1.x 字段块全部缺失。在 18 张 soft-delete 表显式补 `deleted_at timestamptz NULL`：projects / outlines / volumes / rules / chapters / extension_agent_configs / characters / plot_events / plotlines / foreshadowings / 6 张极简图谱表（一句话覆盖）/ review_reports / graph_pending_patches。
+
+3. **#2 event_store 分区与唯一约束修复**（`eventstore-spec.md §3.1 §7.3 §10.1-§10.2` + `data-model.md` 同步）：删除"按 `created_at` 月分区"声明——PG 分区表 unique 必须含分区键，与 `(stream_id, stream_revision)` 同 stream 单调唯一语义不兼容。Phase 1 单表不分区，§10.2 新增"50M 行触发 HASH(tenant_id, 64) 分区"阈值策略 + maintenance role 约束。
+
+4. **#3 stream_revision 分配方案**（`eventstore-spec.md §9.1` 新增 + §9 `append` 注释 + `repository-and-transaction-contract.md §7.2 §9`）：明确并发 append 同 stream 必须走 `pg_advisory_xact_lock(hashtext(tenant_id || ':' || stream_id))` + `SELECT MAX(stream_revision) + 1`，在 `EventStoreService.append` 内部自动完成。`EventDraft` 不含 `stream_revision` 字段；同事务内多条 append 同一 stream advisory_xact_lock 可重入。raw SQL 白名单加 advisory_xact_lock 条目。
+
+5. **#4 task 枚举跨 spec 拆分为 `task_kind` + `assembly_template` 两层**（`context-orchestrator-spec.md` 接口 + 时序 + `reviewer-spec.md` 4 处 + 时序图 + `director-spec.md` + `graphbuilder-spec.md` 2 处 + `llm-gateway-spec.md §6.2` 路由 key 语义）：`TaskKind` = Layer C 任务边界（影响 task_id 生命周期 / LLM 计费 / EventStore actor / 熔断器作用域）；`AssemblyTemplate` = Layer A 装配模板（决定取哪些信号、按什么权重）。99% 场景两者同形可省略；仅 `chapter_review` 任务下两轮分别用 `reviewer_textual` / `reviewer_structural` 装配模板，共享同一 `task_id`。`director_verify` / `graphbuilder_extract` 等字面值在四份 spec 中全量对齐。路由表 key 语义明确为"按 task_kind 默认，chapter_review 任务按 assembly_template，graphbuilder_extract 按子段"。
+
+6. **#6 AGE 多租户隔离硬约束**（`data-model.md §2 §7.3` + `repository-and-transaction-contract.md §9`）：AGE 把图数据存在 `ag_catalog` PG 系统表里，§7 RLS policy 不生效——租户隔离没有数据库兜底，全靠应用层。落地三件事：① AGE 节点 properties 必须冗余 `tenant_id` / `project_id`；② 所有 Cypher 查询必须含 `WHERE n.tenant_id = $tenant_id`，由 `KnowledgeGraphService.cypher()` 私有方法启动期 `assertTenantFilter` 静态校验；③ AGE 节点 / 边写入与 PG 事实表写入必须在同一 `withTenantTransaction` 事务内。raw SQL 白名单明确"任何代码绕过 `KnowledgeGraphService.cypher()` 直接调 `ageDriver.execute(...)` 视为单点泄漏路径"。
+
+7. **#8 implementation-plan 时间表合并 + PD 求和**：① §0.5.3 12 周路线改名为"W1-W12 业务地基冲刺路线（覆盖 M1 + 部分 M2/M3）"，加注"非全 Phase 1 工期"；② §1.1 新增"单人换算"说明：完整 Phase 1 单人换算约 45 周；③ §1.2 里程碑表按 §4 任务清单逐 task 求和重核（M1 = Track A 28.5 + B 10 + C 14 + D 8 = 60.5 PD 裸 + 10 PD 缓冲 = 70 PD），加单人换算列，总计 23 周（2 人）/ 46 周（单人）；④ §4 Track A 标题数字 30 PD → 28.5 PD、Track C 13 PD → 14 PD；⑤ §4 顶部"约 61 PD"改为 60.5 PD 裸 + 10 PD 缓冲 = 70 PD。
+
+**验证**：
+
+- 全文 grep 校验：18 张表补的 `deleted_at` 字段（共 27 处字样含索引段）✓；"按 created_at 月分区"字样全清除 ✓；advisory lock 关键词 12 处 ✓；`task: 'xxx'` 字面值全部迁移到 `task_kind` / `assembly_template` ✓；AGE 强约束三处对齐 ✓；implementation-plan 单人换算 + 60.5 / 70 / 230 PD / 46 周齐全 ✓；i18n 文档 Phase 2 启用标注 6 处 ✓。
+- 文档跨引用一致性：reviewer-spec / context-orchestrator-spec / director-spec / graphbuilder-spec / llm-gateway-spec 五份在 task 枚举上完全对齐；data-model / eventstore-spec / repository-and-transaction-contract 三份在 stream_revision 分配 + AGE 兜底上完全对齐。
+
+**遗留问题**（需要用户范围决策，本次不动）：
+
+- **#5 SSE 断线重连策略**：方案 A（独立 Valkey buffer 3 PD）vs 方案 B（Phase 1 不续传 0.5 PD + 刷新拉状态）。review 推荐 B。
+- **#7 Phase 1 退化策略**（核心范围决策）：是否砍三大基础设施（pending 增量 / 证据链结构化 / Layer B 运行齿轮）/ 三家 LLM（Phase 1 锁定 DeepSeek 单家族）/ 5 扩展点抽象 / 9 维分两轮审核 / 三层草稿 L2 等。裁剪可省 25-30 PD，单人换算下 Phase 1 可压到约 30 周。
+- **#10 三个 spike 启动**（M1 W1 末尾）：AGE benchmark / Gitea vs PG / LLM schema stress test 各 1 PD；spike 任何一项不达标都直接走退化方案（AGE → PG 递归 CTE / Gitea → `chapter_versions` 表 / schema → 严格+宽松双模式）。
+
+**关联文档**：本次 review 完整 finding 在对话记录里，未独立落到 archive 文档；后续 #5/#7/#10 决议落地时再创建 `docs/archive/design-discussions.md` 条目。
+
+---
+
 ### 2026-05-14 22:45:41 +08:00 | CI 稳定性与压力测试
 
 **主题**：在基础入库门禁之外，补充运行时 smoke、稳定性测试和压力测试。

@@ -88,7 +88,7 @@ database Pending as "graph_pending_patches"
 database ES as "EventStore"
 
 Director -> GB : 触发抽取 (chapter_id)
-GB -> Context : assemble(task=graphbuilder_extract)\n本章原文 + 正式图谱快照 + plotline 列表
+GB -> Context : assemble(task_kind=graphbuilder_extract)\n本章原文 + 正式图谱快照 + plotline 列表
 
 Context -> KG : 读取已有实体快照
 KG --> Context
@@ -517,4 +517,4 @@ LLM 调用失败（超时、网络中断、内容拦截）时：
 - `../../architecture.md §8.7 / §5`：上下文治理三层模型——GraphBuilder 走 Layer A + Layer C，单次抽取通常不涉及 Layer B
 - `reviewer-spec.md §4.2 / §6.3.2`：Reviewer 如何消费 pending 增量——本文档保证 patch schema 与 Reviewer 消费契约一致
 - `director-spec.md`：Director 是触发与 merge 的唯一入口
-- `../services/context-orchestrator-spec.md §3.1 / §4.2`：装配接口 `task: 'graphbuilder_extract'`、Agent 差异化权重表
+- `../services/context-orchestrator-spec.md §3.1 / §4.2`：装配接口 `task_kind: 'graphbuilder_extract'`、Agent 差异化权重表

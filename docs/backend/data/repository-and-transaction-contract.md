@@ -317,11 +317,17 @@ sha256(method + route_scope + canonical_path_params + canonical_query + canonica
 withIdempotentUnitOfWork(ctx, { idempotencyKey, requestHash }, async (tx) => {
   // 回调内只写业务逻辑：UoW 已在外层处理好 begin / replay / conflict / in_progress 判定
   -> business repository writes        // service 组合一个或多个 Repository 单表写
-  -> eventStore.append                 // 与业务写入同一事务、同一方法相邻两步（见 eventstore-spec §7.1 写入归属）
+  -> eventStore.append                 // 与业务写入同一事务、同一方法相邻两步
+                                       //   append 内部自动：advisory_xact_lock(tenant_id, stream_id)
+                                       //                  + SELECT MAX(stream_revision)+1
+                                       //                  + INSERT
+                                       //   详见 eventstore-spec §7.1 写入归属 + §9.1 stream_revision 分配语义
   // 返回业务结果；UoW 负责 markSucceeded
 })
 // 失败时 UoW 统一 markFailedFinal / markFailedRetryable，service 不手动处理幂等状态
 ```
+
+**stream_revision 分配规则**：service 不显式传 `stream_revision`，由 `eventStore.append` 在同事务内通过 advisory lock 串行化分配。业务回调里如果连续多个 `eventStore.append` 写同一 `stream_id`（如一次 publish 写 `chapter.published` + `chapter.status_changed` 两条），同事务内 advisory lock 可重入、`MAX+1` 自然递增，无须业务关心。
 
 **硬性约束（不是"尽量"）**：业务写入、`eventStore.append`、idempotency final 状态**必须**在同一个 PG transaction 内原子提交。若 `eventStore.append` 失败，整个事务回滚、业务行不落库——绝不允许出现"业务表更新成功但无对应事件"的中间态。
 
@@ -412,7 +418,8 @@ M1 规则：
 | 场景 | 允许位置 | 原因 |
 |---|---|---|
 | `SET LOCAL app.tenant_id/app.user_id` | `db/transaction.ts` | Drizzle 无法表达 session variable。 |
-| AGE Cypher | `KnowledgeGraphService` / future graph repository | 图查询能力不属于普通 CRUD。 |
+| AGE Cypher | `KnowledgeGraphService.cypher()` 私有方法（详见 `data-model.md §2`） | 图查询能力不属于普通 CRUD。**强约束**：Cypher 字符串必须含 `WHERE <var>.tenant_id = $tenant_id` filter（启动期 `assertTenantFilter` 静态校验 + lint 检查）；节点 / 边 properties 必须冗余 `tenant_id` / `project_id`；底层 `ageDriver` 仅在 `infra/graph/` 内部可见，业务层不得 import。 |
+| `pg_advisory_xact_lock` | `eventStoreRepository.append` 内部分配 `stream_revision`（详见 `eventstore-spec.md §9.1`） | 并发 append 同 stream 串行化。 |
 | append-only trigger / RLS DDL | migration | 数据库特性。 |
 | advisory lock / `FOR UPDATE SKIP LOCKED` | repository 白名单方法 | 并发控制需要 PG 原语。 |
 
@@ -422,6 +429,7 @@ M1 规则：
 - Agent 内 raw SQL。
 - 普通 service 拼 SQL 字符串。
 - 使用 `BYPASSRLS` role 处理普通请求。
+- 任何代码绕过 `KnowledgeGraphService.cypher()` 直接调 `ageDriver.execute(...)`——AGE 内部表不在 RLS 范围（详见 `data-model.md §7.3` AGE 内部表行），单点泄漏的唯一可能路径。
 
 ---
 

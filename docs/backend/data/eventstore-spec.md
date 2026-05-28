@@ -52,7 +52,7 @@ event_store                              # 不可变事件流（版本与审计�
 ├── created_at (timestamptz, NOT NULL, default now())
 -- 唯一约束：unique(tenant_id, project_id, stream_id, stream_revision)
 -- 索引：(tenant_id, project_id, created_at desc, event_id desc) / (tenant_id, project_id, kind, created_at desc, event_id desc) / (tenant_id, cause_event_id) / (tenant_id, trace_id, created_at desc)
--- 按 created_at 月分区（pg_partman）
+-- Phase 1 单表，不分区（详见 §10.1）。PG 分区表的 unique 约束必须包含分区键，与上面"(stream_id, stream_revision) 同 stream 内唯一"语义不兼容；§7.3 容量预估 36-110M 行/年单表完全可承载，分区延后到行数突破 50M 阈值时再启用，届时切 HASH(tenant_id) 分区把 tenant_id 加入唯一约束（详见 §10.2）。
 -- 行级 RLS policy：USING / WITH CHECK (tenant_id = current_setting('app.tenant_id', true)::uuid)
 ```
 
@@ -312,7 +312,11 @@ async function replayEvents(entityRef: EntityRef, ts: ISODate) {
 
 ### 7.3 EventStore 容量考量
 
-每条事件平均 1-3KB（jsonb payload）。预估：每用户每天约 100 事件 → 100KB-300KB/用户/天；1000 用户 × 365 天 = 36M-110M 行/年。PG 单表月分区完全可承载。
+每条事件平均 1-3KB（jsonb payload）。预估：每用户每天约 100 事件 → 100KB-300KB/用户/天；1000 用户 × 365 天 = 36M-110M 行/年。
+
+**Phase 1 单表不分区**（与 §3.1 schema 注释一致）：PG B-tree 索引在 50M-100M 行规模下 p95 查询延迟仍可控（前提是 `(tenant_id, project_id, ...)` 索引前缀对齐，详见 §3.1 索引清单）。**分区触发阈值：表行数超过 50M 时启动分区迁移**（按 `HASH(tenant_id, 64)` 分区，把 tenant_id 加入唯一约束，详见 §10.2）。
+
+为什么不一上来就月分区：① PG 分区表的 unique constraint 必须包含分区键，按 `created_at` 月分区无法兼容 `(stream_id, stream_revision)` 单调唯一语义；② Phase 1 内测期单表行数远低于 50M，分区只带来运维负担（cause_event_id 跨分区 FK / pg_partman maintenance 角色 / RLS 在分区上的兼容性）；③ 分区时机由实际行数触发更稳，而非"按时间预埋"。
 
 ## 8. 跨存储事务一致性
 
@@ -410,10 +414,27 @@ interface LocalDraft {
 
 ## 9. 查询 API
 
+### 9.1 stream_revision 分配语义
+
+`stream_revision` 是 EventStore 的并发控制底线 —— 同一 `stream_id` 内必须单调递增、无空洞、无重复。文档 §3.1 的唯一约束 `unique(tenant_id, project_id, stream_id, stream_revision)` 是数据库兜底；真正避免冲突要靠 service 层显式分配。
+
+**实现契约**：
+- `EventDraft` 不含 `stream_revision` 字段，由 `EventStoreService.append` 在事务内分配
+- 分配机制 = PG 事务级 advisory lock + `SELECT MAX(stream_revision) + 1`（详见 `append` 注释）
+- advisory lock 的 key = `hashtext(tenant_id::text || ':' || stream_id)` —— **加入 tenant_id 防止跨租户 hash 碰撞**
+- 同一事务内 `appendMany` 多条事件：按各自 `stream_id` 取 lock，相同 stream_id 复用同一 lock（PG advisory_xact_lock 同一事务内可重入）
+
+**为什么不用 sequence**：① PG sequence 跨连接不可回滚，事务回滚后 sequence 已消耗（造成 stream_revision 空洞）；② sequence 在 stream 维度上拆分要求每个 stream 一个 sequence 表，运维负担大；③ advisory lock + MAX+1 在 stream_id 粒度上串行化，单 stream 写入吞吐受限但同 stream 并发 append 本来就罕见（同一章节同一刻不会有 2 个 publish）。
+
+**反模式**：禁止业务代码自己计算 `MAX(stream_revision) + 1` 后塞进 EventDraft —— 没有 advisory lock 包裹时并发 append 必撞唯一约束 → 偶发 409 污染所有写路径。
+
+### 9.2 API 列表
+
 ```typescript
 interface EventDraft {
   tenant_id: string;
   project_id: string;
+  stream_id?: string;          // 缺省时由 service 按 entity_ref 规范化派生，如 'chapter:<chapter_id>'
   kind: EventKind;
   kind_version?: number;       // 默认当前版本
   actor_type: ActorType;
@@ -423,12 +444,21 @@ interface EventDraft {
   cause_event_id?: string;
   git_ref?: string;
   trace_id?: string;
+  // 注意：stream_revision 不在 EventDraft 中；由 EventStoreService 在事务内分配（见 §9.1）
 }
 
 interface EventStoreService {
   // —— 写入（原子事务）——
+  // append 内部步骤（同 PG transaction）：
+  //   1. 解析 stream_id（缺省由 entity_ref 派生）
+  //   2. SELECT pg_advisory_xact_lock(hashtext(tenant_id::text || ':' || stream_id))
+  //      —— 事务级 advisory lock，锁粒度精确到单 stream，并发 append 同 stream 串行化
+  //   3. SELECT COALESCE(MAX(stream_revision), 0) + 1 FROM event_store
+  //      WHERE tenant_id = $1 AND stream_id = $2
+  //   4. INSERT 含分配好的 stream_revision
+  //   事务提交后 advisory_xact_lock 自动释放
   append(event: EventDraft): Promise<Event>;
-  appendMany(events: EventDraft[]): Promise<Event[]>;  // 同事务
+  appendMany(events: EventDraft[]): Promise<Event[]>;  // 同事务，按 stream_id 分组取 lock
 
   // —— 时间序列查询 ——
   listEvents(filter: {
@@ -469,10 +499,19 @@ interface EventStoreService {
 ### 10.1 Phase 1 策略
 
 - **不归档**：内测期所有事件保留在主库
-- **月分区**：`event_store` 用 `pg_partman` 按 `created_at` 月分区，便于后续整月归档
-- **快照不分区**：snapshots 数量级远小于 events，单表存放
+- **不分区**：`event_store` 与 `snapshots` 均为单表（理由见 §7.3）；M5 加表行数监控 + 50M 阈值告警
+- **行数阈值监控**：M5 Prometheus 暴露 `eventstore_total_rows` 指标，超过 50M 时告警触发分区迁移评估
 
-### 10.2 Phase 2 演进
+### 10.2 分区迁移（行数阈值触发）
+
+当 `event_store` 行数超过 50M（约对应 500-1500 名活跃用户 × 1 年）时启动分区迁移：
+
+- **分区策略**：`HASH(tenant_id) WITH 64 PARTITIONS`（不是按 `created_at` 月分区）。原因：① 把 `tenant_id` 加入分区键后，`unique(tenant_id, project_id, stream_id, stream_revision)` 约束自然兼容（分区键 ⊆ 唯一键）；② SaaS 多租户场景下租户间数据隔离 + 查询局部性更适合 HASH 而非 RANGE；③ 单租户事件落在同一分区，单事务写入不跨分区。
+- **迁移路径**：`pg_partman` 在新表上初始化 → 在线复制旧表数据（`COPY ... FROM ...`）→ 双写校验 → 切流量 → 删旧表（详细步骤实现期定）。
+- **FK 兼容性**：`event_store.cause_event_id` 跨分区 FK 在 PG 14+ 支持，但 ON DELETE 操作会变慢；Phase 1 因果链事件较稀疏不影响。
+- **maintenance role**：`pg_partman` background worker 必须用 `app_maintenance` role（不是 `app_user`）跑，避开 RLS 干扰。
+
+### 10.3 Phase 2 演进（冷数据归档）
 
 - 冷数据归档到对象存储（S3 / OSS）：12 个月以前的事件
 - 归档格式：parquet 列存（按 entity_ref + kind 组织，便于按条件回放）

@@ -301,7 +301,7 @@ Director 并不盲信 Reviewer 的 LLM 结论。这是与刚刚升级到架构�
 
 #### 9.4.2 核验任务的无状态边界
 
-每次独立核验作为**独立任务**处理（Layer C 任务边界），任务开始时 Director 调用 `orchestrator.assemble({ agent: 'director', task: 'verify', ... })`，结束时必须调用 `orchestrator.closeTask(taskId, outcome)`。跨任务不保留 live context，所有过程事件（证据取用、度量调用、反质询触发、用户决策）全部以事件形式写入 EventStore，保证可 replay。
+每次独立核验作为**独立任务**处理（Layer C 任务边界），任务开始时 Director 调用 `orchestrator.assemble({ agent: 'director', task_kind: 'director_verify', ... })`，结束时必须调用 `orchestrator.closeTask(taskId, outcome)`。跨任务不保留 live context，所有过程事件（证据取用、度量调用、反质询触发、用户决策）全部以事件形式写入 EventStore，保证可 replay。
 
 ---
 

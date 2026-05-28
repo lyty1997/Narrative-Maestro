@@ -86,24 +86,39 @@ interface ContextOrchestrator {
 interface AssembleRequest {
   project_id: string;
   agent: 'writer' | 'reviewer' | 'director' | 'graphbuilder' | 'stylist';
-  task: TaskKind;            // 具体任务类型，决定裁剪策略
+  task_kind: TaskKind;                  // Layer C 任务边界标识（一次 Agent 任务 = 一个 task_id 生命周期）
+  assembly_template?: AssemblyTemplate; // Layer A 装配模板；缺省时与 task_kind 同形
   chapter_id?: string;
-  pending_patch_id?: string; // Reviewer 审核时传入，联合 pending 装配
-  budget_tokens: number;     // 由 LLM Gateway 根据模型类型下发
-  task_id?: string;          // 同一任务内的追加装配（Reviewer 两轮 / Writer 长章节）；缺省表示开启新任务
-  extra_hints?: Record<string, unknown>;  // 调用方可声明"我特别需要 X"
+  pending_patch_id?: string;            // Reviewer structural 装配时传入，联合 pending 装配
+  budget_tokens: number;                // 由 LLM Gateway 根据模型类型下发
+  task_id?: string;                     // 跨多次 assemble 复用（如 Reviewer 章节审核任务的两轮装配共享同一 task_id）；缺省表示开启新任务
+  extra_hints?: Record<string, unknown>;
 }
 
-// TaskKind 枚举值（Phase 1）
+// Layer C 任务边界标识：每个值对应一次 Agent 任务（任务结束时调 closeTask）
+// 任务边界与 EventStore 事件、LLM 计费、熔断器作用域、Layer B 运行齿轮的 live context 生命周期均按此粒度划分
 type TaskKind =
   | 'writer_chapter_draft'          // Writer 章节生成
-  | 'reviewer_textual'              // Reviewer 第 1 轮：textual 审核
-  | 'reviewer_structural'           // Reviewer 第 2 轮：structural 审核
+  | 'chapter_review'                // Reviewer 章节审核（内部含 textual + structural 两轮装配，对外是一个任务）
   | 'director_translate'            // Director 审核报告归纳转译
   | 'director_verify'               // Director 独立核验
   | 'graphbuilder_extract'          // GraphBuilder 抽取 pending 增量
   | 'import_analysis'               // 导入分析
   | `extension_${string}`;          // 可插拔扩展 Agent（Phase 1 唯一实例 'extension_stylist'）
+
+// Layer A 装配模板：决定本次 assemble() 取哪些信号、按什么权重
+// 99% 场景下 assembly_template === task_kind（缺省即可）；仅 'chapter_review' 任务下分两轮装配
+type AssemblyTemplate =
+  | TaskKind                        // 与 task_kind 同形（默认）
+  | 'reviewer_textual'              // chapter_review 任务的第 1 轮：文本层装配（不带大纲/图谱/pending）
+  | 'reviewer_structural';          // chapter_review 任务的第 2 轮：结构层装配（带大纲/图谱/pending/metrics）
+
+// 为什么拆两层（2026-05-28 review 决议）：
+//   ① task_kind 是任务边界（Layer C），影响 task_id 生命周期、LLM 计费归属、EventStore 事件 actor / kind；
+//   ② assembly_template 是装配模板（Layer A），影响取哪些信号、按什么权重；
+//   ③ 旧设计把"chapter_review"和"reviewer_textual / reviewer_structural"塞进同一字段，导致 reviewer-spec
+//      不同章节用了不同字面量，zod 校验拒所有审核请求；拆开后 reviewer-spec 内部两轮共享 task_kind='chapter_review'
+//      + 同一 task_id，仅 assembly_template 切换，对 Director 透明（详见 reviewer-spec §3.2 / §6.1）
 
 interface AssembledContext {
   baseline: BaselineBundle;     // 通用基线 8 项
@@ -123,13 +138,20 @@ interface AssembledContext {
 
 ### 3.2 调用时序
 
-以 Reviewer 审核章节为例，完整时序：
+以 Reviewer 审核章节为例，完整时序（两轮装配共享同一 `task_id`）：
 
-1. Director 决定触发审核，调用 `assemble({ agent: 'reviewer', task: 'chapter_review', chapter_id, pending_patch_id, budget_tokens })`
-2. Orchestrator 按"通用基线 + Reviewer 附加强基线"装配，若超预算则降级
-3. Orchestrator 返回 `AssembledContext`
-4. Director 把 context 交给 LLM Gateway 执行 Reviewer LLM 调用
-5. Reviewer 产出报告，Director 收到后若需要独立核验，调用 `resolveEvidence(refs)` + `computeMetrics(...)` 做二次验证
+1. Director 决定触发审核，开任务：
+   `const ctx1 = await assemble({ agent: 'reviewer', task_kind: 'chapter_review', assembly_template: 'reviewer_textual', chapter_id, budget_tokens })`
+   → Orchestrator 分配新 `task_id`，按 textual 模板装配（不带大纲 / 图谱 / pending）
+2. Reviewer 用 ctx1 跑第 1 轮 LLM 调用，产出 textual issues
+3. Reviewer 继续追加装配第 2 轮：
+   `const ctx2 = await assemble({ agent: 'reviewer', task_kind: 'chapter_review', assembly_template: 'reviewer_structural', chapter_id, pending_patch_id, budget_tokens, task_id: ctx1.task_id })`
+   → Orchestrator 按 structural 模板装配（带大纲 / 图谱 / pending / metrics），复用 task_id 让 Layer B 跨轮 tool_result 折旧生效
+4. Reviewer 用 ctx2 跑第 2 轮 LLM 调用，产出 structural issues，合并两轮为一份 `ReviewReport`
+5. Reviewer 调 `closeTask(task_id, 'succeeded')` 关闭任务（Layer C 边界 → live context 丢弃）
+6. Director 拿到 ReviewReport，若需要独立核验，**另开任务** `assemble({ agent: 'director', task_kind: 'director_verify', ... })`，并按需调 `resolveEvidence(refs)` + `computeMetrics(...)`
+
+**两轮装配的 budget 独立计**：第 1 轮 textual 不复用第 2 轮的预算；Reviewer 两轮各自走独立 LLM 调用（详见 §5.3.3）。
 
 ---
 
@@ -151,7 +173,7 @@ Orchestrator 默认装配这 8 项；各 Agent 的差异通过下一节的"裁�
 | **Director** | 审核报告摘要 ↑、跨章节奏信号 ↑、用户历史决策 ↑ | review_reports 指针集 + 跨章节奏聚合窗口 | 独立核验时按需调用 resolveEvidence / computeMetrics 展开 |
 | **GraphBuilder** | 本章原文 ↑↑、已有图谱快照 ↑、plotline 列表 ↑ | 正式图谱实体快照（用于判断"新实体 vs 已有实体"） | 主要做从文本到结构的抽取，不需要远期信息 |
 | **Stylist**（可插拔扩展，post_draft 扩展点） | DRAFT 章节正文 ↑↑、风格配置 ↑、角色声线样本 ↑、最近几章原文 ↑ | 题材模板的风格指南、用户的 StylistConfig | 仅文本表达层 polish；不装配大纲/图谱/pending（防止越权改结构）；模型由用户在项目设置选 |
-| **可插拔扩展（其他实例，Phase 2 启用）** | 由扩展自身声明 | 由扩展自身声明 | Extension Registry 在执行扩展时调 `assemble({ task: 'extension_<id>' })` |
+| **可插拔扩展（其他实例，Phase 2 启用）** | 由扩展自身声明 | 由扩展自身声明 | Extension Registry 在执行扩展时调 `assemble({ task_kind: 'extension_<id>' })` |
 
 权重的含义：在预算有限时优先保留高权重项，低权重项优先让位。
 
@@ -334,7 +356,7 @@ Layer B 不允许无限循环。Orchestrator 在以下条件触发**熔断**（�
 
 单次任务内部可以有多次 `assemble()` 调用，共享同一 `taskId`——这是 Layer B 运行齿轮的前提。典型场景：
 
-- **Reviewer 两轮审核**：一次审核任务内部先 `assemble({task: 'reviewer_textual'})` 开启任务，再 `assemble({task: 'reviewer_structural', task_id})` 追加装配；两轮之间 Layer B 管理跨轮 tool_result
+- **Reviewer 两轮审核**：一次 `chapter_review` 任务内部先 `assemble({task_kind: 'chapter_review', assembly_template: 'reviewer_textual'})` 开启任务，再 `assemble({task_kind: 'chapter_review', assembly_template: 'reviewer_structural', task_id})` 追加装配；两轮之间 Layer B 管理跨轮 tool_result
 - **Writer 长章节分段**：章节生成过程中每 N 千字重新装配一次最新进度（Phase 1 预留接口，基本不使用）
 - **Director 独立核验多轮**：每次核验步骤可能需要针对不同证据重新装配上下文
 
