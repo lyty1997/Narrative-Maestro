@@ -314,16 +314,18 @@ sha256(method + route_scope + canonical_path_params + canonical_query + canonica
 适用于 `PATCH project`、`POST chapter` 等主要副作用在 PG 内的操作：
 
 ```text
-withTenantTransaction
-  -> idempotency.begin
-  -> 如果 replay/conflict/in_progress，直接返回或抛 AppError
-  -> business repository writes
-  -> eventStore.append
-  -> idempotency.markSucceeded / markFailedFinal
-commit
+withIdempotentUnitOfWork(ctx, { idempotencyKey, requestHash }, async (tx) => {
+  // 回调内只写业务逻辑：UoW 已在外层处理好 begin / replay / conflict / in_progress 判定
+  -> business repository writes        // service 组合一个或多个 Repository 单表写
+  -> eventStore.append                 // 与业务写入同一事务、同一方法相邻两步（见 eventstore-spec §7.1 写入归属）
+  // 返回业务结果；UoW 负责 markSucceeded
+})
+// 失败时 UoW 统一 markFailedFinal / markFailedRetryable，service 不手动处理幂等状态
 ```
 
-这类操作应尽量让业务写入、EventStore、idempotency final 状态在同一 PG transaction 内原子完成。
+**硬性约束（不是"尽量"）**：业务写入、`eventStore.append`、idempotency final 状态**必须**在同一个 PG transaction 内原子提交。若 `eventStore.append` 失败，整个事务回滚、业务行不落库——绝不允许出现"业务表更新成功但无对应事件"的中间态。
+
+**职责切分（UoW vs Service）**：idempotency 的 `begin` / replay / conflict 判定 / `markSucceeded` / `markFailed` 状态机由 `withIdempotentUnitOfWork` 这个**统一 helper** 拥有，不在每个 service 方法里重复实现；Service Facade 的回调**只**承载业务校验 + Repository 写 + `eventStore.append`。这样 N 个 service 不再各抄一遍幂等样板，幂等与事务边界收敛到一处。
 
 ### 7.3 跨存储写操作
 
@@ -365,14 +367,12 @@ M1 规则：
 
 ### 8.1 ProjectService.createProject
 
-职责：
+职责（idempotency 状态机由 `withIdempotentUnitOfWork` 承担，本方法不手动 begin / mark；见 §7.2 / §7.3 职责切分）：
 
-1. 校验 idempotency header 和 request hash。
-2. 写入 / 读取 `idempotency_keys`。
-3. 生成 `project_id` 和 `git_repo_path`。
-4. 同步调用 `GiteaClient.createRepo(git_repo_path)`。
-5. PG transaction 内写 `projects`、EventStore `project.created`、idempotency success。
-6. 返回 `ProjectResource`，不暴露内部 `git_repo_path`。
+1. 生成 `project_id` 和 `git_repo_path`。
+2. 同步调用 `GiteaClient.createRepo(git_repo_path)`（跨存储外部副作用，走 §7.3 的"先建仓 → 后 PG"顺序）。
+3. 在 UoW 回调的 PG transaction 内写 `projects`、append EventStore `project.created`。
+4. 返回 `ProjectResource`，不暴露内部 `git_repo_path`；`markSucceeded` 与失败兜底由 UoW 完成。
 
 `ProjectRepository.insertProject` 不能自己调用 Gitea；Gitea 是 service facade 的外部依赖。
 

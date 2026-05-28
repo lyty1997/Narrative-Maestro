@@ -16,12 +16,13 @@
     "format": "prettier --write \"**/*.{ts,tsx,js,mjs,cjs,json,yml,yaml,css}\"",
     "format:check": "prettier --check \"**/*.{ts,tsx,js,mjs,cjs,json,yml,yaml,css}\"",
     "lint": "eslint .",
+    "check:docs": "node scripts/check-doc-links.mjs",
     "test": "vitest run",
     "test:integration": "vitest run tests/integration",
     "test:runtime": "bash scripts/runtime-dev-check.sh smoke",
     "test:stability": "bash scripts/runtime-dev-check.sh stability",
     "test:load": "bash scripts/runtime-dev-check.sh load",
-    "verify": "pnpm format:check && pnpm typecheck && pnpm lint && pnpm test",
+    "verify": "pnpm check:docs && pnpm format:check && pnpm typecheck && pnpm lint && pnpm test",
     "prepare": "husky"
   },
   "lint-staged": {

@@ -145,7 +145,7 @@ Gateway 的重试不是盲目"再试一次"——按错误类型走**针对性�
 | **限流 (429)** | HTTP 429 + `Retry-After` header | 按 `Retry-After` 等待后重试；若 header 缺失则退避 5s | 5 |
 | **认证失败 (401 / 403)** | 鉴权错误 | 立即切换备用 key，不重试同 key | 切 key 后重试 1 次 |
 | **服务端错误 (5xx)** | provider 故障 | 切换备用 provider（中转站轮换） | 切 provider 后重试 2 次 |
-| **prompt_too_long** | 输入超模型上下文窗口 | 触发 Layer B 重型压缩 → Orchestrator 重新装配 → 重发 | 1（压缩后再发不再重试） |
+| **prompt_too_long** | 输入超模型上下文窗口 | 向**编排方**（Director / Agent Runtime）返回 `prompt_too_long` 结构化信号；由编排方按更小预算重新调用 `Orchestrator.assemble()` 后重发。Gateway **不直接回调 Orchestrator**（单向依赖约定见 `context-orchestrator-spec.md §5.1.3`） | 1（重装后再发不再重试） |
 | **content_filter / safety_block** | provider 安全策略拦截 | **不重试**——直接返回错误，由 Director 按 `../../cross-cutting/content-safety.md` 转译给用户（"本段无法生成，建议调整大纲 / 细纲"）；ContentSafetyService 辅助判定具体敏感类目 | 0 |
 | **schema 解析失败** | 期望 JSON 但返回非法 JSON / 字段缺失 | **主动纠错**：把校验错误附加到 prompt 重发，明确指出哪条字段不齐 | 2 |
 | **空响应** | 输出为空字符串 | 重试同模型同 provider 一次；仍空则降级模型 | 1 |
@@ -274,7 +274,7 @@ stop
 
 **层 4：任务切片**
 
-- Gateway 通知 Orchestrator："本次调用无法在单次内完成，请切片"
+- Gateway 向**编排方**（Director / Agent Runtime）返回 `task_slice_required` 信号："本次调用无法在单次内完成，请切片"；切片由编排方驱动 Orchestrator 重新装配，Gateway **不反向调用 Orchestrator**（单向依赖见 `context-orchestrator-spec.md §5.1.3`）
 - 切片策略由调用方决定：
   - Writer：长章节按 6.6 流式 tool 调用切多段
   - Reviewer：9 维拆 9 次单维调用，最后由 Reviewer 自己合并

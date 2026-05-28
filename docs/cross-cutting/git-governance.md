@@ -75,6 +75,6 @@ Phase 1 章节正文走 Gitea 仓库存储，git 操作对用户**完全不可�
 ## 关联文档
 
 - `../architecture.md §12.6` — 架构级摘要指针
-- `../architecture.md §12.3` — Git 仓库布局（每项目一仓库）
+- `../backend/data/data-model.md §3` — Git 仓库布局（每项目一仓库）
 - `../phase1-scope.md §4.4 / §5.10` — Gitea 部署与版本管理范围
 - `../archive/progress.md` — 2026-04-27 P1-2 Gitea 治理决议

@@ -36,5 +36,10 @@ export default tseslint.config(
       ],
       "@typescript-eslint/switch-exhaustiveness-check": "error"
     }
+  },
+  {
+    // 工具脚本（纯 Node，不纳入 app tsconfig 类型图）：保留语法 lint，关掉依赖类型信息的 type-checked 规则
+    files: ["scripts/**/*.{mjs,js}"],
+    ...tseslint.configs.disableTypeChecked
   }
 );

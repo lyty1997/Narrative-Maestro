@@ -301,6 +301,8 @@ async function replayEvents(entityRef: EntityRef, ts: ISODate) {
 - 安全 / 合规拦截（content_safety.blocked）
 - 导入分析关键节点
 
+> **谁负责写事件（写入归属）**：事件由**服务层（Service Facade）**在与业务写入**同一个 `withTenantTransaction` 事务内**追加，**不由 Repository 写**（Repository 只做单表读写，不懂事件语义），**也不由 HTTP handler 写**（handler 只做装配与转译）。固定形态为：`service` 在同一事务内让 `businessRepository.write()` 与 `eventStoreRepository.append()` 成对相邻出现（见 `repository-and-transaction-contract.md §7.2 / §8`）。这条归属约定堵住"业务写了但事件忘了写"的漂移——业务写入与事件追加在代码上必须是同一方法的相邻两步。
+
 ### 7.2 不产事件
 
 - 单纯查询（GET）

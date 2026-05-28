@@ -1645,3 +1645,44 @@ UI/交互层（A 系列，章节编辑器）：
 
 遗留：
 - 无。
+
+
+### 2026-05-28 | 架构内聚/耦合审查 + 补齐 6 条跨文档契约缝隙
+
+主题：应用户要求审查设计是否符合"高内聚、低耦合、模块分离、层次清晰"，并直接补齐审查发现的接口缝隙。
+
+完成内容：
+- **审查结论**：四个维度设计层面均达标（4 层分层 + Agent 不碰基础设施 + 协作矩阵单一真相源 + 扩展点插件化 + 三大信息隔离基础设施）；最大风险是"跨文档单一真相源"靠人工维持，接口契约易漂移。
+- **补齐 6 条缝隙（共 12 处编辑跨 5 份 spec）**：
+  1. Orchestrator ↔ LLM Gateway 潜在循环耦合 → 显式**单向依赖约定**：Gateway 遇 `prompt_too_long` / 需切片时返回结构化信号给编排方（Director / Agent Runtime），由编排方重新驱动 `assemble()`，二者互不直接调用。改 `context-orchestrator-spec §5.1.3` + `llm-gateway-spec §4.1 / §5.2`。
+  2. EventStore 写入归属未定义 → 明确事件由**服务层**在与业务写入**同一事务**内成对追加，非 Repository / 非 handler；append 失败整事务回滚。改 `eventstore-spec §7.1` + `repository-and-transaction-contract §7.2`。
+  3. 跨层 DTO 对不上 → `AssembledContext.metadata` 补 `cache_eligible_tokens_estimate`；`computeMetrics` 补 `Metrics` 返回接口 + 尽力计算（单指标 null 不整体失败）语义；agent-tools 指向真相源签名。改 `context-orchestrator-spec §3.1 / §7.3` + `agent-tools-spec §5`。
+  4. Service Facade 自管幂等 → 抽 `withIdempotentUnitOfWork` helper 拥有 begin/mark 状态机，service 回调只留业务 + eventStore.append。改 `repository-and-transaction-contract §7.2 / §8.1`。
+  5. Tool Registry 授权数据源不清 → 明确 `(agent,task_kind)→{L1,L2}` 是编译期静态表，`project_config` 从 `extension_agent_configs` 读且只能收窄不能扩权。改 `agent-tools-spec §4`。
+  6. Orchestrator §2.2 "不做业务判断" 与 Layer B 自主压缩表面矛盾 → 加边界澄清：叙事业务判断 vs 系统级上下文治理。改 `context-orchestrator-spec §2.2`。
+
+遗留：
+- 契约校验自动化尚未落地（错误码对齐 CI + 跨服务 DTO 单源派生）。当前无 `codes.ts` / zod schema / i18n 常量，待 M1 对应脚手架就位后逐项接入；建议把"接口契约 CI 检查"作为防文档漂移的根本对策推广。
+
+
+### 2026-05-28 | 文档漂移防线：docs 跨引用完整性检查器落地 + 修复 2 处真漂移
+
+主题：把"防文档漂移"从纪律下沉为自动化检查（针对 markdown，区别于针对 .ts 代码的契约 CI）。
+
+完成内容：
+- 新增 `scripts/check-doc-links.mjs`（零依赖，仅 node 内置）：校验 docs/ 跨文档引用完整性。
+  - E1 文件引用 `xxx.md` → 目标可解析（兼容本仓库 4 种路径写法 + 裸文件名兜底）；E2 章节引用 `xxx.md §N.N` → 目标文件存在 + 该编号标题真实存在；W2 同文件 `](#slug)` 锚点。
+  - 豁免：`docs/archive/**`（append-only 历史，规定不回写）、占位示例（`<name>-spec.md`/`xxx.md`/`ch001.md`）、`project_*.md`（私有 memory 讨论记录，不在 docs/ 内）。
+  - 设计决策：**移除**"无文件名裸 `§N`"检查——本仓库 `xxx.md §3.1 / §6.2` 写法会让后续裸 `§` 假阳性爆表（首跑 311 条 WARN）；约定改为跨文件引用必须带文件名。
+- 接入：`package.json` 加 `check:docs` 脚本并并入 `verify`（→ 本地 `pnpm verify` + CI `quality` job 自动覆盖）；`.husky/pre-commit` 追加全语料扫描（毫秒级）。
+- `eslint.config.js` 加 `scripts/**` override（`disableTypeChecked`）——纯 Node 脚本不纳入 app tsconfig 类型图，否则 strict-type-checked 把内置导入当 any 刷屏。
+- **修复 2 处真漂移**（文档大改后遗留的悬空指针）：
+  - `git-governance.md` 指向 `architecture.md §12.3`（已不存在）→ 改指真相源 `data-model.md §3 Git 仓库布局`。
+  - `phase1-scope.md` 指向 `eventstore-spec.md §4.6.1`（不存在，stylist 事件在 §4.7）→ 改 §4.7。
+
+验证：
+- `node scripts/check-doc-links.mjs` 退出码 0，31 份 md 全部引用完整。
+- `pnpm format:check` 全仓通过；`eslint scripts/check-doc-links.mjs` PASS。
+
+遗留：
+- 进阶文档检查（TS 代码块抽取编译比对 canonical 类型 / 重复 schema 块检测 / spec 头部约定 lint）未做，按需再加。

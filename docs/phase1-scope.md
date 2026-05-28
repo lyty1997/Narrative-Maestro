@@ -238,7 +238,7 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
   - 前端 toast「Stylist polish 校验失败，已使用原 DRAFT 继续」+ billing 标注 `polish_failed: true`（不阻塞主流程，不弹用户介入对话框）
   - 熔断器：本项目内连续 3 次失败（F1+F2 合并计数）→ 自动禁用 + 前端横幅 + 用户手动重启
   - 失败的 polish 调用照常计费（与降级实价计费哲学一致）
-- [x] EventStore 事件（新命名规范见 `eventstore-spec.md §4.6.1` 与 §5）：`stylist.polish_rejected`（reason + retry_attempts）/ `extension.disabled_by_circuit_breaker`
+- [x] EventStore 事件（新命名规范见 `eventstore-spec.md §4.7` 与 §5）：`stylist.polish_rejected`（reason + retry_attempts）/ `extension.disabled_by_circuit_breaker`
 
 ### 5.6 图谱抽取（GraphBuilder）
 

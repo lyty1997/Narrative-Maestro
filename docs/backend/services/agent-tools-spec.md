@@ -118,6 +118,11 @@ interface AgentToolbox {
 4. L3 Orchestrator 私有工具不进入 Tool Registry 的 Agent 可见列表，只在 Orchestrator 内部注册。
 5. 每次 tool call 必须记录 `trace_id`、`task_id`、`agent_run_id`、`tool_name`、输入摘要、输出摘要、耗时与错误码。
 
+**授权数据来源（避免权限数据源不清）**：上面规则用到的 `(agent, task_kind, project_config)` 三元组分两类来源——
+
+- **`(agent, task_kind) → {L1, L2}` 基础映射**：是**编译期静态注册表**（代码内常量，随 spec 演进，不可运行时改写），保证默认权限可审计、可 diff。
+- **`project_config`（项目级启停 / 模型覆盖 / 优先级）**：从 PG 表 `extension_agent_configs` 读取（见 `../data/data-model.md`），它只能**收窄**静态表授予的权限（启用 / 禁用某扩展、限定其扩展点与模型），**不能扩权**——项目配置打不开静态表里没注册的工具。两者关系是"静态表定义可能的最大集，项目配置在其内做减法"。
+
 ## 5. 与 Context Orchestrator 的关系
 
 Context Orchestrator 仍是唯一上下文装配入口，但它不再被理解为“所有工具的发放者”。它承担三类职责：
@@ -130,6 +135,8 @@ Context Orchestrator 仍是唯一上下文装配入口，但它不再被理解�
 
 - 调用 L1 / L2 工具：由 Agent Runtime / Tool Registry 授权和执行。
 - 调用证据或指标类工具：通过 Orchestrator facade 执行，但只返回经过裁剪和审计的结果。
+
+**facade 接口契约的真相源**：`resolveEvidence()` / `computeMetrics()` 暴露给 Agent 的**完整签名与返回 DTO** 统一以 `context-orchestrator-spec.md §3.1（方法签名）/ §6.2（EvidenceBundle）/ §7.3（Metrics + 尽力计算语义）` 为准，本文档不重复定义，只声明可见性：这两个 facade 对授权 Agent 可见，其底层 raw 查询能力（L3）私有不可见。
 
 ## 6. 与 Layer B 的关系
 

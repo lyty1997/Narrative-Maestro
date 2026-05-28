@@ -32,11 +32,13 @@ Context Orchestrator 是系统中**唯一的上下文装配入口**。所有 Age
 
 Context Orchestrator **不承担**以下职责：
 
-- 不做任何业务判断（是否通过审核、是否采纳某个 plotline、是否推进到下一章）
+- 不做任何**叙事业务判断**（是否通过审核、是否采纳某个 plotline、是否推进到下一章）——这类判断归 Agent 与用户
 - 不生成文本（那是 Writer）、不审核文本（那是 Reviewer）、不抽取图谱（那是 GraphBuilder）
 - 不决定 token 预算的总额（预算由 LLM Gateway 基于模型类型下发）
 - 不做模型路由（LLM Gateway 负责）
 - 不作为所有 Agent 工具的唯一发放者；工具授权由 Agent Tool Registry / Toolbox 负责，Orchestrator 只提供上下文、证据、指标 facade 与私有底层读取能力
+
+> **业务判断 vs 上下文治理（边界澄清）**：上面"不做业务判断"特指**叙事业务**层面的裁定。上下文治理决策——Layer A 的装配档位选择、Layer B 的 tool_result 折旧 / 折叠 / 重型压缩 / 熔断——**是** Orchestrator 的核心职责，属于**系统治理**，不在"业务判断"之列。一句话区分：Orchestrator 决定"这次往模型里装什么、运行中挤掉什么"，但绝不决定"故事该怎么走、这章能不能过"。
 
 它的价值是"**让上下文装配这件事成为一件可控、可度量、可审计的系统能力**"——不是 LLM 调用链的附属组件。
 
@@ -114,6 +116,7 @@ interface AssembledContext {
     assembly_fingerprint: string; // 本次装配结构指纹：用于排查 prompt cache 命中率异常
     stable_prefix_hash: string;   // 稳定前缀内容 hash；源内容不变时必须保持不变
     dynamic_suffix_hash: string;  // 动态后缀内容 hash；用户输入 / tool_result 改变时允许变化
+    cache_eligible_tokens_estimate: number;  // 估算可被 provider prompt cache 复用的前缀 token 数（与 §4.4.4 诊断字段一致，由 Gateway 透传写入 usage 事件）
   };
 }
 ```
@@ -255,7 +258,9 @@ Layer A 在一次 `assemble()` 调用内部，按预算占用渐进降级——�
 - Reviewer 任务中的 pending_patch 内容
 - Director 独立核验任务中的具体 `evidence_refs` 目标
 
-如果这些信号本身就超出预算，Orchestrator 直接返回 `BudgetExceededError`，由调用方（通常是 Director 或 LLM Gateway）决定切换模型或拆分任务。
+如果这些信号本身就超出预算，Orchestrator 直接返回 `BudgetExceededError`，由**编排方**（Director / Agent Runtime，而非 LLM Gateway）决定切换模型或拆分任务后**重新调用 `assemble()`**。
+
+> **单向依赖约定（防循环耦合）**：Orchestrator 与 LLM Gateway 之间只有一个方向的数据流——Orchestrator 产出 `AssembledContext` 交给编排方，编排方再交给 Gateway 执行。Gateway 遇到 `prompt_too_long` / 需要切片时**不直接回调 Orchestrator 重装**，而是把结构化信号返回给编排方，由编排方按更小预算重新驱动 `assemble()`。Orchestrator 也不调用 Gateway（生成 Arc 摘要等内部 LLM 需求走独立的轻模型调用入口，不构成对装配链的反向依赖）。控制环的闭合点永远是编排方，二者互不直接调用。
 
 ### 5.2 Layer B：运行齿轮
 
@@ -412,8 +417,17 @@ interface ComputeMetricsRequest {
   target: { kind: 'chapter' | 'plotline' | 'foreshadowing'; id: string };
   kinds: MetricKind[];   // 想算哪些指标
 }
-// 返回 { word_density: 2.3, event_interval: 1.5, ... }
+
+// 返回结构：每个被请求的指标都有一项；不可计算的指标返回 null（而非整体失败）
+interface Metrics {
+  values: Partial<Record<MetricKind, number | null>>;  // 如 { word_density: 2.3, setup_payoff_span: null }
+  // 单个指标无法计算（伏笔未兑现 / 数据缺失 / 目标实体不存在）时该项为 null，
+  // 并在 unavailable 中给出原因；computeMetrics 整体不因单指标缺失而抛错
+  unavailable: Array<{ kind: MetricKind; reason: 'not_applicable' | 'missing_data' | 'target_not_found' }>;
+}
 ```
+
+**契约约定**：`computeMetrics` 是**尽力计算**语义——请求 N 个指标时，能算的返回数值、算不了的返回 `null` 并记入 `unavailable`，绝不因为某一项算不出就让整个调用失败。这样 Director / Reviewer 拿到结果后可以区分"指标 = 0"（真的是 0）和"指标无法计算"（null），不会把缺失误读成 0。
 
 Director 在独立核验时调用这个接口做代码侧对照；Reviewer 在产出报告时也调用同一接口填充自己的 `metrics` 字段——**同一套度量引擎既供 Reviewer 自评，也供 Director 交叉核对**，保证两侧看到的是同一套客观数字。
 
