@@ -374,6 +374,36 @@ merge 是原子操作（PG 事务 + AGE 图写入），由 Knowledge Graph Servi
 - `updates` 段对目标实体做合并 update
 - `candidates` 段需要用户在前端图谱页或 Reviewer 报告交互中**显式确认对齐目标**后才能合并；用户未确认的条目**不合并**，留在 EventStore 作为待解决候选
 
+### 7.5 实体状态机迁移规则（伏笔）
+
+伏笔状态字段（`foreshadowings.status`）跨章节渐进迁移，由 GraphBuilder 抽取写入（详见 §5 抽取职责）或作者通过源头编辑触发（架构 §6.0 派生性原则）。机器可读真相源如下，"伏笔状态非法跳转"校验器以本表为唯一数据源：
+
+```typescript
+type ForeshadowingStatus = 'setup' | 'developing' | 'paid_off' | 'forgotten';
+
+/**
+ * 伏笔状态机合法转移（机器可读真相源）。
+ * 架构层关系图见 ../../architecture.md §6.1；存储字段定义见 ../data/data-model.md `foreshadowings.status`。
+ *
+ * 迁移驱动方：
+ * - 抽取驱动：GraphBuilder 在后续章节抽取时检测引用 → developing；检测 payoff 事件 → paid_off（同时回填 payoff_event_id）
+ * - 源头驱动：作者修改大纲 / 细纲 / 章节正文导致 GraphBuilder 重抽取后状态变化；或作者主动标注遗忘
+ * - 修复驱动：作者重新激活被遗忘的伏笔（forgotten → developing），后续章节再抽取走 developing → paid_off
+ *
+ * - paid_off 是终态：兑现不可逆（要"反兑现"必须通过源头编辑回到上游章节删除 payoff 事件 → GraphBuilder 重抽取触发新一轮状态迁移）
+ * - forgotten → paid_off 不直接允许：必须先 developing 再 paid_off，避免跨过"被引用建构"阶段的隐式兑现
+ */
+const ALLOWED_FORESHADOWING_TRANSITIONS: Readonly<Record<ForeshadowingStatus, ReadonlyArray<ForeshadowingStatus>>> = {
+  setup: ['developing', 'paid_off', 'forgotten'],
+  developing: ['paid_off', 'forgotten'],
+  paid_off: [], // 终态
+  forgotten: ['developing'],
+};
+
+/** 伏笔新建时的初始状态（GraphBuilder 抽取到 setup 事件时 INSERT） */
+const FORESHADOWING_INITIAL_STATE: ForeshadowingStatus = 'setup';
+```
+
 ---
 
 ## 8. 证据链约定

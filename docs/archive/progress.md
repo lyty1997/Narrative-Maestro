@@ -1715,3 +1715,23 @@ UI/交互层（A 系列，章节编辑器）：
 - F4（SSE chunk type / Writer UI state 无 TS 联合类型）待 `packages/contracts` 落地时一并补；目前优先级低。
 - 下游 spec（graphbuilder / reviewer / director）prose 里"主线、支线、角色线"等自然语言表述未动——读起来更顺，且真相源已英文化，无歧义。
 - `architecture.md §5` 的 PlantUML 状态机图未自动从转移矩阵生成；目前是"两份手写但同源"的关系，PlantUML 改了得回看转移矩阵。后续可加一个"PlantUML ↔ 转移矩阵一致性"校验脚本进 doc-link 检查器。
+
+
+### 2026-05-28 | 补两处遗漏的运行状态机转移契约
+
+主题：用户校准"状态控制 = 运行时状态迁移枚举"严格口径后，重审发现 2 处真·遗漏（有迁移行为但无显式枚举 + 转移表），按 F3 同模式补齐。
+
+完成内容：
+- **伏笔状态机（ForeshadowingStatus）**：值已英化但缺转移规则。在 `graphbuilder-spec §7.5` 新增机器可读 `ALLOWED_FORESHADOWING_TRANSITIONS` 常量 + 初始状态 + 迁移驱动方注释（抽取驱动 / 源头驱动 / 修复驱动 三类）。`paid_off` 设为终态、`forgotten → paid_off` 不直接允许（须经 developing），保证派生层不绕过"引用建构"阶段。
+- **扩展 Agent 运行状态机（ExtensionStatus）**：原 `extension_agent_configs.enabled boolean` 三态丢失，把"用户主动禁用 vs 熔断器禁用"两种语义压平了。改为：
+  - data-model 把字段从 `enabled boolean` 改为 `status enum`（enabled / disabled_by_user / disabled_by_circuit_breaker）+ 新加 `consecutive_failures int default 0` 用于熔断器计数
+  - `stylist-spec §2.9` 新增机器可读 `ALLOWED_EXTENSION_TRANSITIONS` 常量 + 初始状态 + 5 条迁移驱动方注释；显式禁止"任何状态 → enabled 自动发生"（必须用户显式动作）和"disabled_by_user → disabled_by_circuit_breaker"（已禁用不会被熔断器进一步降级）
+- **索引化 m1-api-contract §8.1**：在 F3 已加的 const 块末尾追加跨域索引注释，指向 graphbuilder §7.5 / stylist §2.9 / architecture §5.4（DraftSubstate）/ 事件驱动状态的位置，让"§8.1 = 全仓状态机注册表"成立。
+
+验证：
+- `node scripts/check-doc-links.mjs` 退出码 0；新加 JSDoc 引用（§6.1 / §2.4 / §2.7.4 / §2.7.5）全部通过校验。
+- `pnpm format:check` 全仓通过。
+- `grep extension.*enabled` 残留检查：原 `enabled boolean` 字段被替换，无悬空引用。
+
+遗留：
+- 事件驱动的"状态"（agent.task_* / llm.call_* / provider health）目前从事件流派生当前态，没有 `agent_tasks.status` 这类 status 字段。这是与事件溯源架构（架构 §8.6）一致的有意设计，不算遗漏；只是查询当前态需要 EventStore replay 或聚合视图。Phase 2 视性能再决定要不要加 status 投影表。

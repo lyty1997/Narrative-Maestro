@@ -126,7 +126,8 @@ extension_agent_configs # 可插拔扩展 Agent 注册（项目级配置）
 ├── project_id (FK)
 ├── extension_id        # 如 'stylist' / 'dialogue_stylist' / ...
 ├── extension_point     # 'pre_draft' | 'post_draft' | 'pre_review' | 'post_approval' | 'pre_export'
-├── enabled             # boolean
+├── status              # 'enabled' | 'disabled_by_user' | 'disabled_by_circuit_breaker'  （运行状态机；转移规则见 ../agents/stylist-spec.md §2.9）
+├── consecutive_failures # int default 0；F1+F2 合并的最近连续失败计数，任 1 次成功重置为 0，达到 3 触发熔断（见 ../agents/stylist-spec.md §2.7.4）
 ├── model_override      # 用户为该扩展指定的模型 ID（覆盖默认路由）
 ├── config              # jsonb（扩展特定配置，如 Stylist 的风格偏好）
 ├── priority            # int（同扩展点多个扩展时的执行顺序）

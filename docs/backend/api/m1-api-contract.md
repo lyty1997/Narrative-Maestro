@@ -1182,6 +1182,14 @@ const ALLOWED_CHAPTER_TRANSITIONS: Readonly<Record<ChapterStatus, ReadonlyArray<
 
 /** 章节新建时的初始状态 */
 const CHAPTER_INITIAL_STATE: ChapterStatus = 'BACKLOG';
+
+/**
+ * 本仓库其它状态机的真相源（按域分布，本节做索引）：
+ * - 伏笔状态机 `ALLOWED_FORESHADOWING_TRANSITIONS`：见 ../agents/graphbuilder-spec.md §7.5
+ * - 扩展运行状态机 `ALLOWED_EXTENSION_TRANSITIONS`：见 ../agents/stylist-spec.md §2.9
+ * - DraftSubstate（streaming / paused / done）子状态：架构层 ../../architecture.md §5.4 PlantUML（不在 status 层校验）
+ * - 事件驱动的"状态"（Agent 任务 / LLM 调用 / Provider 健康）：见对应 spec，无显式 status 字段（从事件流派生当前态）
+ */
 ```
 
 ### 8.1a Auth DTO
