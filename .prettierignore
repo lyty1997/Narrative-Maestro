@@ -1,7 +1,0 @@
-node_modules/
-dist/
-coverage/
-.vitest/
-.claude/
-apps/**/.next/
-pnpm-lock.yaml
