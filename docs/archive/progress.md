@@ -1770,3 +1770,54 @@ UI/交互层（A 系列，章节编辑器）：
 
 遗留：
 - 事件驱动的"状态"（agent.task_* / llm.call_* / provider health）目前从事件流派生当前态，没有 `agent_tasks.status` 这类 status 字段。这是与事件溯源架构（架构 §8.6）一致的有意设计，不算遗漏；只是查询当前态需要 EventStore replay 或聚合视图。Phase 2 视性能再决定要不要加 status 投影表。
+
+
+### 2026-06-01 | 进入编码阶段：Linear M1 任务拆解落地 + Phase 2 tracker 重建
+
+主题：设计阶段全闭环后启动「构建工程骨架」第一步——把 `implementation-plan.md §4` 的 M1 拆解映射成 Linear issue（team=AxiomMind / project=Narrative_Maestro / key=AXMI），归档过时的旧 Phase 2 issue 并按当前设计重建。
+
+完成内容：
+- **归档旧 Phase 2 issue**：AXMI-1~7 / 15 / 16（仍 active 的 9 个）全部 Canceled；AXMI-8~14 早已 Duplicate/Canceled。理由：内容已过时（写「固定 5 Agent」「8 维 Reviewer」，与当前「4 核心+N 扩展」「9 维 Reviewer」不符）。
+- **创建 M1 里程碑**：`M1 — 单用户单项目最小闭环`（target 2026-08-22），描述含范围真相源指针与不做项。
+- **创建 28 个 M1 task issue（AXMI-27~54）**，1:1 映射 plan §4，按附录 A 依赖图设 blocked-by：
+  - 已完成入档 Done（5）：A.01=27 / A.02=28 / C.01=29 / D.01=30 / D.02=31（与 commit b8961ec 等一致：bootstrap 已落地，业务层待按定稿契约重建）
+  - Track A 待办 Todo/High（10）：A.03=32 / A.04=33 / A.06=34 / A.05=35 / A.10=36 / A.07=37 / A.11=38 / A.08=39 / A.09=40 / A.12=41
+  - Track B Backlog（5）：B.01=42 / B.02=43 / B.03=44 / B.04=45 / B.05=46
+  - Track C Backlog（6）：C.02=47 / C.03=48 / C.04=49 / C.05=50 / C.06=51 / C.07=52
+  - Track D Backlog（2）：D.03=53 / D.04=54
+  - 每个新模块 issue 按 issue-workflow 规范补「API 对齐（引用对应 spec 章节 + 关键签名/字段/错误码 + 跨层契约字段）」+「mock/fixture 自测证据门槛（无证据不勾 Done）」
+- **重建 Phase 2 tracker（AXMI-55 父 + 56~62 子）**：按当前设计修正——4 核心+N 扩展 / 9 维 Reviewer；7 条子工作流（deriveChildContext 基础设施 / Reviewer 9 维并行 / GraphBuilder 10 类并行 / 导入文件级并发 / Director 反质询=子 agent / Writer tool_use / 扩展框架演进），父 tracker 正文含完整路线图，是 Phase 2 唯一现行真相源。
+
+验证：
+- 全部 issue 经 Linear MCP 创建成功并回读确认（id、milestone、blocked-by、parent 关系无误）。
+- 当前编码入口（plan §4.0）：A.05/A.06/A.07/A.10/A.11/A.08 六个 task；真正可立即开工的是 A.03、A.06（仅依赖已完成的 A.01）。
+
+遗留：
+- Linear MCP 走的是已过移除日期的 SSE 传输，写操作约 1/3~1/2 概率被「pre-removal deprecation」随机拒绝，靠重试逐个成功（最多重试 ~6 次）。后续如需大批量 Linear 写操作，建议先迁移到 `https://mcp.linear.app/mcp` 新端点。
+- M2~M5 暂不在 Linear 落地（用户决策「仅 M1 task 级」）；按 plan「M1 完成 80% 时再细化」原则，临近启动再建。
+- 代码尚未开始写；下一步从 A.03（TenantContext/Repository 类型契约重建）+ A.06（Hono 错误码/trace 管线）两个无前置阻塞的入口启动，每 task 一个可独立 PR。
+
+
+### 2026-06-01 | bootstrap 代码审查 → 推倒重建（含 A.01）
+
+主题：用户要求实测 `pnpm verify && pnpm build` 并审 bootstrap 代码。审出 2 个明确 bug，用户决策「趁早期全部推倒（含 A.01）、按定稿契约重建」。
+
+审查结论：
+- `pnpm build` ✅ 通过（api `tsc -p apps/api` + web `next build`）。
+- `pnpm verify` 🔴 失败（exit 2，卡 `tsc --noEmit`）。**dev 分支 CI 的 quality job 一直是红的**（自 2026-05-28 加 `check-doc-links.mjs` 起；之后全是 docs 提交没人注意）。
+- 🔴 缺陷 1：根 `tsconfig.json` 把 `scripts/**/*.mjs` 纳入 `checkJs:true` 全 strict，与 `eslint.config.js` 明确把 scripts `disableTypeChecked`「不纳入类型图」的意图冲突 → `check-doc-links.mjs` 报 17 处 implicit-any/possibly-undefined。
+- 🔴 缺陷 2：`0001_business_foundation.sql` 的 `project_status` 枚举用 `'KG'`，而真相源（`m1-api-contract.md §8.1` ProjectStatus + `ALLOWED_PROJECT_TRANSITIONS` / `data-model.md` / `architecture.md`）全是 `'KNOWLEDGE_GRAPH'`。`fec16fc`「状态枚举跨层统一」只改了文档没改 migration。会在 A.05/A.08 联调时炸 `invalid input value for enum`。
+- 🟡 其余：FORCE RLS 下 `tenants`/`tenant_members` 缺系统/受控角色（A.07 `ensureDefaultTenant` 先有鸡蛋问题，需 A.05 落实）；`quota_monthly_buckets` 缺 `scope ⟺ project_id` 一致性 CHECK；表无 `updated_at` 自动 bump trigger（靠 A.05 手动 set）。
+- 做得对的：业务表全 FORCE RLS + WITH CHECK、`llm_usage_events` append-only trigger、`draft_revision`/`revision` 分离、chapter/draft 枚举与契约一致、idempotency 表对齐 §1.3b。
+
+动作：
+- 新建分支 `feature/s1-bootstrap-rebuild`；teardown commit `85b3a56` 删除 43 个跟踪文件（apps/ packages/ deploy/ .github/ scripts/ tests/ + 根构建配置 + .husky + .env.example），保留 `docs/ codex-rules/ AGENTS.md CLAUDE.md .gitignore .claude`，未跟踪的 `.env`（真实密钥）原样保留。全部内容可从 git 历史恢复。
+- Linear reopen `AXMI-27/28/29/30/31`（A.01/A.02/C.01/D.01/D.02）→ Todo（A.01 升 High）。
+
+重建原则（待执行）：
+- 同样的栈与严格度（pnpm workspace + 全 strict tsconfig + eslint strictTypeChecked），但把 2 个 bug 设计掉：① scripts/*.mjs 要么补类型标注、要么单独宽松 tsconfig（与 eslint 意图对齐，二选一待定）；② migration `project_status` 直接用 `KNOWLEDGE_GRAPH`，且补一条「migration 枚举 ↔ 契约 ProjectStatus 一致性」检查防再漂。
+- 每 task 一个可独立 PR；先 A.01 再 A.02/C.01/D.01/D.02。
+
+遗留：
+- 重建尚未开始；待与用户确认重建方式（scripts 类型处理路线 / 是否一次性重搭 vs 逐 task PR）后动手。
+- `AXMI-28/29/30/31` 描述里的「状态：已完成 / DoD [X]」为旧文案，重建对应 task 时刷新。
