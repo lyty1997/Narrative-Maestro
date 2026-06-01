@@ -1821,3 +1821,20 @@ UI/交互层（A 系列，章节编辑器）：
 遗留：
 - 重建尚未开始；待与用户确认重建方式（scripts 类型处理路线 / 是否一次性重搭 vs 逐 task PR）后动手。
 - `AXMI-28/29/30/31` 描述里的「状态：已完成 / DoD [X]」为旧文案，重建对应 task 时刷新。
+
+
+### 2026-06-01 | bootstrap 重建完成（脚手架一次性重搭 + 2 bug 设计掉）
+
+主题：用户拍板「scripts 补 JSDoc 标注 / 脚手架一次性重搭」。执行重建并验证全绿。
+
+完成内容（commit `d8047e4`，分支 `feature/s1-bootstrap-rebuild`）：
+- 从 `85b3a56^` 取回已验证脚手架做基线（44 文件），按定稿契约修复：
+  - **bug #2**：migration `project_status` `'KG'` → `'KNOWLEDGE_GRAPH'`（对齐 `m1-api-contract.md §8.1` ProjectStatus）；加真相源注释，A.05 落 Drizzle enum 时补「Drizzle == migration == 契约」自动一致性测试（已写入 AXMI-35 待办语义）。
+  - **bug #1**：`scripts/check-doc-links.mjs` 补完整 JSDoc 标注（typedef + @param/@returns + undefined 守卫，对齐 `runtime-check.mjs` 既有约定），过根 tsconfig strict checkJs。根 tsconfig 维持把 scripts 纳入类型图（用户选 A：补标注而非排除）。
+  - **🟡 硬化**：`quota_monthly_buckets` 加 `quota_scope_project_match` CHECK（`(scope='project') = (project_id IS NOT NULL)`）。
+- 验证：`pnpm install --offline` 成功；`pnpm verify` 全绿（check:docs / format / typecheck / lint / test 1 passed）+ `pnpm build` 全绿（api tsc + next build）。**这次 verify 是真绿**（exit 0 显式确认），修好了 dev 分支 CI quality job 自 05-28 起的红。
+
+状态/遗留：
+- 分支未推；CI（含 `database` job 真实 PG migration up/rollback + AGE/RLS/trigger）尚未在远端跑过。migration 的真实 PG 执行仍挂在 CI database job / `AXMI-53`（M1.D.03 实机验收，需 Docker，本机沙箱起不了）。
+- `AXMI-27/28/29/30/31` 仍为 Todo（用户刚 reopen，未擅自回 Done）；建议推分支 → CI 绿后再关 27/29/30/31，A.02 待 database job + D.03。
+- 下一步业务编码入口不变：A.03（AXMI-32）+ A.06（AXMI-34）。
