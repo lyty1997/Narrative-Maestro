@@ -104,12 +104,12 @@ GB --> Director : pending_patch_id
 Director -> Reviewer : 发起章节审核任务\n(chapter_id, pending_patch_id)
 
 == 第 1 轮：textual 审核 ==
-Reviewer -> Context : assemble(task=reviewer_textual)\n本章原文、最近几章、角色声线、Arc 摘要
+Reviewer -> Context : assemble(task_kind=chapter_review,\nassembly_template=reviewer_textual)\n本章原文、最近几章、角色声线、Arc 摘要
 Context --> Reviewer : AssembledContext (task_id)
 Reviewer -> Reviewer : LLM 调用 1\n产出 textual issues\n(style、consistency_textual、character_behavior)
 
-== 第 2 轮：structural 审核 ==
-Reviewer -> Context : assemble(task=reviewer_structural, task_id)\n大纲、细纲、图谱+pending、预计算 metrics
+== 第 2 轮：structural 审核（同 task_id）==
+Reviewer -> Context : assemble(task_kind=chapter_review,\nassembly_template=reviewer_structural,\ntask_id)\n大纲、细纲、图谱+pending、预计算 metrics
 Context -> KG : 读取正式审核基线
 Context -> Pending : 读取对应 pending
 KG --> Context
@@ -160,13 +160,13 @@ Reviewer 的两轮审核（见 §6.1）各自有**不同的附加强基线**—�
 
 **取材权重的共同差异**：Reviewer 相对于 Writer 更看重"已确认的规划与事实"，而 Writer 更看重"文本延续性"。例如"最近几章原文"对 Writer 是贴着节奏写下去的依据，对 Reviewer 则主要用于识别 continuity 问题与短期重复。
 
-**textual 轮的附加强基线**（`task: 'reviewer_textual'`）：
+**textual 轮的附加强基线**（`assembly_template: 'reviewer_textual'`，在 `task_kind: 'chapter_review'` 任务下）：
 - 最近几章原文（用于识别前后文矛盾、代词指代、对话连贯性）
 - 在场角色的声线样本（对话语气、用词偏好）
 - 当前 Arc 摘要
 - **不装配大纲 / 细纲 / 正式图谱 / pending 增量**——textual 轮只关心文本表达层，去除结构性基线可显著压缩 prompt、提升结构化输出稳定性
 
-**structural 轮的附加强基线**（`task: 'reviewer_structural'`）：
+**structural 轮的附加强基线**（`assembly_template: 'reviewer_structural'`，同一 `chapter_review` 任务的第 2 轮）：
 - 已确认大纲 + 已确认细纲（提供结构真相）
 - 当前正式图谱快照
 - 本次审核对应的 **pending 增量**——由 Context Orchestrator 通过 `pending_patch_id` 联合装配（见 `../../architecture.md §6.6`）。pending patch 已按 `by_type` 分段（`creates` / `updates` / `candidates` 三段），装配时优先呈现 `requires_review: true` 的条目（含 `candidate_match` / `ambiguous` / 主归属新推断 / 跨卷出场人物等）；具体 schema 见 `graphbuilder-spec.md §7`
@@ -482,7 +482,7 @@ type EvidenceRef =
 
 Reviewer 每次审核是一次**独立、无状态**的调用，严格遵循 `../../architecture.md §8.7` 定义的 Layer C 任务边界：
 
-- **任务起止清晰**：每次审核由 Director 通过 `orchestrator.assemble({ agent: 'reviewer', task: 'chapter_review', chapter_id, pending_patch_id, ... })` 显式开启；Reviewer 产出 `ReviewReport` 后由 Director 调用 `orchestrator.closeTask(taskId, outcome)` 关闭
+- **任务起止清晰**：每次审核由 Director 通过 `orchestrator.assemble({ agent: 'reviewer', task_kind: 'chapter_review', assembly_template: 'reviewer_textual', chapter_id, ... })` 显式开启第 1 轮；Reviewer 内部再调一次 `assemble({ assembly_template: 'reviewer_structural', task_id, pending_patch_id, ... })` 完成第 2 轮；产出合并的 `ReviewReport` 后由 Director 调用 `orchestrator.closeTask(taskId, outcome)` 关闭（详见 `../services/context-orchestrator-spec.md §3.2`）
 - **跨任务零残留**：审核章 N 的 live context（对话历史、tool_result 缓存、推理片段）在任务关闭时完全丢弃，不会影响章 N+1 的审核基线——下一次审核的所有上下文由 Orchestrator 从长期事实层 + EventStore 重新装配
 - **事实只走持久化渠道**：跨越任务边界需要保留的信息全部走结构化渠道——`ReviewReport` 进 `review_reports` 表、证据指针写入 `evidence_refs` 字段、规则化指标写入 `metrics` 字段、整份报告作为 `review.report_created` 事件进 EventStore
 - **与多轮工具调用的关系**：Reviewer 若在单次审核内调用 `computeMetrics` 填充 `metrics`、或调用 `resolveEvidence` 对 pending 增量做交叉核验，这些多轮过程的 live context 治理由 `../services/context-orchestrator-spec.md §5.2 Layer B` 承担

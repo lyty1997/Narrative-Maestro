@@ -319,6 +319,8 @@ Phase 1 采用**默认 + 覆盖（混合方案）**：
 
 > 模型选型原则：长文本生成走 Kimi 128k（128k 上下文 + 中文文学语感）；复杂推理走 DeepSeek reasoner（R1 系列推理能力强）；中等结构化任务走 DeepSeek chat（V3，速度 + 性价比）；轻量任务走 GLM-4-flash（最便宜）。
 
+> **路由 key 语义**（与 `context-orchestrator-spec.md §3.1` `TaskKind` / `AssemblyTemplate` 对齐）：默认按 `task_kind` 查路由；对于 `chapter_review` 任务，**按 `assembly_template` 查**（即两轮分别走 `reviewer_textual` / `reviewer_structural` 行）；对于 `graphbuilder_extract` 任务，按子段（节点段 / 关系段）查；Orchestrator 内部 LLM（主归属推断 / Story Arc 摘要 / 节奏度量解释）由 Orchestrator 在调用 Gateway 时显式传入对应 `task_kind`。详细分配规则见各 Agent spec。
+
 | 任务类型 | 默认模型 | 分层 | 理由 |
 |---|---|---|---|
 | `writer_chapter_draft` | **kimi-v1-128k** | 重 | 长 context + 中文文学语感 + 风格保持 |

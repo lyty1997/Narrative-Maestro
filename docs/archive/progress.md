@@ -2,6 +2,41 @@
 
 ## 任务记录
 
+### 2026-05-28 | 跨文档设计 review + 7 项技术修复
+
+**主题**：编码 M1 W1 启动前对 25 份 spec（约 10 000 行）做严格设计 review；找出 50+ 条问题，按"开工前必须解决（必修）/ 范围决策（待用户拍板）/ 可优化（建议）"分类。本次提交落地 7 项纯技术修复（不含范围裁剪决策）。
+
+**完成内容**：
+
+1. **#9 i18n 文档矛盾消除**（`docs/cross-cutting/i18n-and-error-codes.md`）：M1 收窄为"后端 `AppError` + Hono `onError` 不返中文 detail" + "前端 `ApiError` + `errors.ts` 常量 lookup" 两项；`LanguageProvider` / `useTranslation()` / 自定义 ESLint 规则 / CI 双端 key 对齐脚本 / `Intl.*` 封装 / JSX 强制 `t()` 全部明确推 Phase 2。§5 范围表 9 行 ✅ 改为 ❌ Phase 2 启用；§3 裂缝段澄清 M1 仅堵裂缝 B。
+
+2. **#1 data-model.md 补全 `deleted_at` 字段**：§6.2 partial unique index 依赖 `deleted_at` 但 §1.x 字段块全部缺失。在 18 张 soft-delete 表显式补 `deleted_at timestamptz NULL`：projects / outlines / volumes / rules / chapters / extension_agent_configs / characters / plot_events / plotlines / foreshadowings / 6 张极简图谱表（一句话覆盖）/ review_reports / graph_pending_patches。
+
+3. **#2 event_store 分区与唯一约束修复**（`eventstore-spec.md §3.1 §7.3 §10.1-§10.2` + `data-model.md` 同步）：删除"按 `created_at` 月分区"声明——PG 分区表 unique 必须含分区键，与 `(stream_id, stream_revision)` 同 stream 单调唯一语义不兼容。Phase 1 单表不分区，§10.2 新增"50M 行触发 HASH(tenant_id, 64) 分区"阈值策略 + maintenance role 约束。
+
+4. **#3 stream_revision 分配方案**（`eventstore-spec.md §9.1` 新增 + §9 `append` 注释 + `repository-and-transaction-contract.md §7.2 §9`）：明确并发 append 同 stream 必须走 `pg_advisory_xact_lock(hashtext(tenant_id || ':' || stream_id))` + `SELECT MAX(stream_revision) + 1`，在 `EventStoreService.append` 内部自动完成。`EventDraft` 不含 `stream_revision` 字段；同事务内多条 append 同一 stream advisory_xact_lock 可重入。raw SQL 白名单加 advisory_xact_lock 条目。
+
+5. **#4 task 枚举跨 spec 拆分为 `task_kind` + `assembly_template` 两层**（`context-orchestrator-spec.md` 接口 + 时序 + `reviewer-spec.md` 4 处 + 时序图 + `director-spec.md` + `graphbuilder-spec.md` 2 处 + `llm-gateway-spec.md §6.2` 路由 key 语义）：`TaskKind` = Layer C 任务边界（影响 task_id 生命周期 / LLM 计费 / EventStore actor / 熔断器作用域）；`AssemblyTemplate` = Layer A 装配模板（决定取哪些信号、按什么权重）。99% 场景两者同形可省略；仅 `chapter_review` 任务下两轮分别用 `reviewer_textual` / `reviewer_structural` 装配模板，共享同一 `task_id`。`director_verify` / `graphbuilder_extract` 等字面值在四份 spec 中全量对齐。路由表 key 语义明确为"按 task_kind 默认，chapter_review 任务按 assembly_template，graphbuilder_extract 按子段"。
+
+6. **#6 AGE 多租户隔离硬约束**（`data-model.md §2 §7.3` + `repository-and-transaction-contract.md §9`）：AGE 把图数据存在 `ag_catalog` PG 系统表里，§7 RLS policy 不生效——租户隔离没有数据库兜底，全靠应用层。落地三件事：① AGE 节点 properties 必须冗余 `tenant_id` / `project_id`；② 所有 Cypher 查询必须含 `WHERE n.tenant_id = $tenant_id`，由 `KnowledgeGraphService.cypher()` 私有方法启动期 `assertTenantFilter` 静态校验；③ AGE 节点 / 边写入与 PG 事实表写入必须在同一 `withTenantTransaction` 事务内。raw SQL 白名单明确"任何代码绕过 `KnowledgeGraphService.cypher()` 直接调 `ageDriver.execute(...)` 视为单点泄漏路径"。
+
+7. **#8 implementation-plan 时间表合并 + PD 求和**：① §0.5.3 12 周路线改名为"W1-W12 业务地基冲刺路线（覆盖 M1 + 部分 M2/M3）"，加注"非全 Phase 1 工期"；② §1.1 新增"单人换算"说明：完整 Phase 1 单人换算约 45 周；③ §1.2 里程碑表按 §4 任务清单逐 task 求和重核（M1 = Track A 28.5 + B 10 + C 14 + D 8 = 60.5 PD 裸 + 10 PD 缓冲 = 70 PD），加单人换算列，总计 23 周（2 人）/ 46 周（单人）；④ §4 Track A 标题数字 30 PD → 28.5 PD、Track C 13 PD → 14 PD；⑤ §4 顶部"约 61 PD"改为 60.5 PD 裸 + 10 PD 缓冲 = 70 PD。
+
+**验证**：
+
+- 全文 grep 校验：18 张表补的 `deleted_at` 字段（共 27 处字样含索引段）✓；"按 created_at 月分区"字样全清除 ✓；advisory lock 关键词 12 处 ✓；`task: 'xxx'` 字面值全部迁移到 `task_kind` / `assembly_template` ✓；AGE 强约束三处对齐 ✓；implementation-plan 单人换算 + 60.5 / 70 / 230 PD / 46 周齐全 ✓；i18n 文档 Phase 2 启用标注 6 处 ✓。
+- 文档跨引用一致性：reviewer-spec / context-orchestrator-spec / director-spec / graphbuilder-spec / llm-gateway-spec 五份在 task 枚举上完全对齐；data-model / eventstore-spec / repository-and-transaction-contract 三份在 stream_revision 分配 + AGE 兜底上完全对齐。
+
+**遗留问题**（需要用户范围决策，本次不动）：
+
+- **#5 SSE 断线重连策略**：方案 A（独立 Valkey buffer 3 PD）vs 方案 B（Phase 1 不续传 0.5 PD + 刷新拉状态）。review 推荐 B。
+- **#7 Phase 1 退化策略**（核心范围决策）：是否砍三大基础设施（pending 增量 / 证据链结构化 / Layer B 运行齿轮）/ 三家 LLM（Phase 1 锁定 DeepSeek 单家族）/ 5 扩展点抽象 / 9 维分两轮审核 / 三层草稿 L2 等。裁剪可省 25-30 PD，单人换算下 Phase 1 可压到约 30 周。
+- **#10 三个 spike 启动**（M1 W1 末尾）：AGE benchmark / Gitea vs PG / LLM schema stress test 各 1 PD；spike 任何一项不达标都直接走退化方案（AGE → PG 递归 CTE / Gitea → `chapter_versions` 表 / schema → 严格+宽松双模式）。
+
+**关联文档**：本次 review 完整 finding 在对话记录里，未独立落到 archive 文档；后续 #5/#7/#10 决议落地时再创建 `docs/archive/design-discussions.md` 条目。
+
+---
+
 ### 2026-05-14 22:45:41 +08:00 | CI 稳定性与压力测试
 
 **主题**：在基础入库门禁之外，补充运行时 smoke、稳定性测试和压力测试。
@@ -1735,3 +1770,71 @@ UI/交互层（A 系列，章节编辑器）：
 
 遗留：
 - 事件驱动的"状态"（agent.task_* / llm.call_* / provider health）目前从事件流派生当前态，没有 `agent_tasks.status` 这类 status 字段。这是与事件溯源架构（架构 §8.6）一致的有意设计，不算遗漏；只是查询当前态需要 EventStore replay 或聚合视图。Phase 2 视性能再决定要不要加 status 投影表。
+
+
+### 2026-06-01 | 进入编码阶段：Linear M1 任务拆解落地 + Phase 2 tracker 重建
+
+主题：设计阶段全闭环后启动「构建工程骨架」第一步——把 `implementation-plan.md §4` 的 M1 拆解映射成 Linear issue（team=AxiomMind / project=Narrative_Maestro / key=AXMI），归档过时的旧 Phase 2 issue 并按当前设计重建。
+
+完成内容：
+- **归档旧 Phase 2 issue**：AXMI-1~7 / 15 / 16（仍 active 的 9 个）全部 Canceled；AXMI-8~14 早已 Duplicate/Canceled。理由：内容已过时（写「固定 5 Agent」「8 维 Reviewer」，与当前「4 核心+N 扩展」「9 维 Reviewer」不符）。
+- **创建 M1 里程碑**：`M1 — 单用户单项目最小闭环`（target 2026-08-22），描述含范围真相源指针与不做项。
+- **创建 28 个 M1 task issue（AXMI-27~54）**，1:1 映射 plan §4，按附录 A 依赖图设 blocked-by：
+  - 已完成入档 Done（5）：A.01=27 / A.02=28 / C.01=29 / D.01=30 / D.02=31（与 commit b8961ec 等一致：bootstrap 已落地，业务层待按定稿契约重建）
+  - Track A 待办 Todo/High（10）：A.03=32 / A.04=33 / A.06=34 / A.05=35 / A.10=36 / A.07=37 / A.11=38 / A.08=39 / A.09=40 / A.12=41
+  - Track B Backlog（5）：B.01=42 / B.02=43 / B.03=44 / B.04=45 / B.05=46
+  - Track C Backlog（6）：C.02=47 / C.03=48 / C.04=49 / C.05=50 / C.06=51 / C.07=52
+  - Track D Backlog（2）：D.03=53 / D.04=54
+  - 每个新模块 issue 按 issue-workflow 规范补「API 对齐（引用对应 spec 章节 + 关键签名/字段/错误码 + 跨层契约字段）」+「mock/fixture 自测证据门槛（无证据不勾 Done）」
+- **重建 Phase 2 tracker（AXMI-55 父 + 56~62 子）**：按当前设计修正——4 核心+N 扩展 / 9 维 Reviewer；7 条子工作流（deriveChildContext 基础设施 / Reviewer 9 维并行 / GraphBuilder 10 类并行 / 导入文件级并发 / Director 反质询=子 agent / Writer tool_use / 扩展框架演进），父 tracker 正文含完整路线图，是 Phase 2 唯一现行真相源。
+
+验证：
+- 全部 issue 经 Linear MCP 创建成功并回读确认（id、milestone、blocked-by、parent 关系无误）。
+- 当前编码入口（plan §4.0）：A.05/A.06/A.07/A.10/A.11/A.08 六个 task；真正可立即开工的是 A.03、A.06（仅依赖已完成的 A.01）。
+
+遗留：
+- Linear MCP 走的是已过移除日期的 SSE 传输，写操作约 1/3~1/2 概率被「pre-removal deprecation」随机拒绝，靠重试逐个成功（最多重试 ~6 次）。后续如需大批量 Linear 写操作，建议先迁移到 `https://mcp.linear.app/mcp` 新端点。
+- M2~M5 暂不在 Linear 落地（用户决策「仅 M1 task 级」）；按 plan「M1 完成 80% 时再细化」原则，临近启动再建。
+- 代码尚未开始写；下一步从 A.03（TenantContext/Repository 类型契约重建）+ A.06（Hono 错误码/trace 管线）两个无前置阻塞的入口启动，每 task 一个可独立 PR。
+
+
+### 2026-06-01 | bootstrap 代码审查 → 推倒重建（含 A.01）
+
+主题：用户要求实测 `pnpm verify && pnpm build` 并审 bootstrap 代码。审出 2 个明确 bug，用户决策「趁早期全部推倒（含 A.01）、按定稿契约重建」。
+
+审查结论：
+- `pnpm build` ✅ 通过（api `tsc -p apps/api` + web `next build`）。
+- `pnpm verify` 🔴 失败（exit 2，卡 `tsc --noEmit`）。**dev 分支 CI 的 quality job 一直是红的**（自 2026-05-28 加 `check-doc-links.mjs` 起；之后全是 docs 提交没人注意）。
+- 🔴 缺陷 1：根 `tsconfig.json` 把 `scripts/**/*.mjs` 纳入 `checkJs:true` 全 strict，与 `eslint.config.js` 明确把 scripts `disableTypeChecked`「不纳入类型图」的意图冲突 → `check-doc-links.mjs` 报 17 处 implicit-any/possibly-undefined。
+- 🔴 缺陷 2：`0001_business_foundation.sql` 的 `project_status` 枚举用 `'KG'`，而真相源（`m1-api-contract.md §8.1` ProjectStatus + `ALLOWED_PROJECT_TRANSITIONS` / `data-model.md` / `architecture.md`）全是 `'KNOWLEDGE_GRAPH'`。`fec16fc`「状态枚举跨层统一」只改了文档没改 migration。会在 A.05/A.08 联调时炸 `invalid input value for enum`。
+- 🟡 其余：FORCE RLS 下 `tenants`/`tenant_members` 缺系统/受控角色（A.07 `ensureDefaultTenant` 先有鸡蛋问题，需 A.05 落实）；`quota_monthly_buckets` 缺 `scope ⟺ project_id` 一致性 CHECK；表无 `updated_at` 自动 bump trigger（靠 A.05 手动 set）。
+- 做得对的：业务表全 FORCE RLS + WITH CHECK、`llm_usage_events` append-only trigger、`draft_revision`/`revision` 分离、chapter/draft 枚举与契约一致、idempotency 表对齐 §1.3b。
+
+动作：
+- 新建分支 `feature/s1-bootstrap-rebuild`；teardown commit `85b3a56` 删除 43 个跟踪文件（apps/ packages/ deploy/ .github/ scripts/ tests/ + 根构建配置 + .husky + .env.example），保留 `docs/ codex-rules/ AGENTS.md CLAUDE.md .gitignore .claude`，未跟踪的 `.env`（真实密钥）原样保留。全部内容可从 git 历史恢复。
+- Linear reopen `AXMI-27/28/29/30/31`（A.01/A.02/C.01/D.01/D.02）→ Todo（A.01 升 High）。
+
+重建原则（待执行）：
+- 同样的栈与严格度（pnpm workspace + 全 strict tsconfig + eslint strictTypeChecked），但把 2 个 bug 设计掉：① scripts/*.mjs 要么补类型标注、要么单独宽松 tsconfig（与 eslint 意图对齐，二选一待定）；② migration `project_status` 直接用 `KNOWLEDGE_GRAPH`，且补一条「migration 枚举 ↔ 契约 ProjectStatus 一致性」检查防再漂。
+- 每 task 一个可独立 PR；先 A.01 再 A.02/C.01/D.01/D.02。
+
+遗留：
+- 重建尚未开始；待与用户确认重建方式（scripts 类型处理路线 / 是否一次性重搭 vs 逐 task PR）后动手。
+- `AXMI-28/29/30/31` 描述里的「状态：已完成 / DoD [X]」为旧文案，重建对应 task 时刷新。
+
+
+### 2026-06-01 | bootstrap 重建完成（脚手架一次性重搭 + 2 bug 设计掉）
+
+主题：用户拍板「scripts 补 JSDoc 标注 / 脚手架一次性重搭」。执行重建并验证全绿。
+
+完成内容（commit `d8047e4`，分支 `feature/s1-bootstrap-rebuild`）：
+- 从 `85b3a56^` 取回已验证脚手架做基线（44 文件），按定稿契约修复：
+  - **bug #2**：migration `project_status` `'KG'` → `'KNOWLEDGE_GRAPH'`（对齐 `m1-api-contract.md §8.1` ProjectStatus）；加真相源注释，A.05 落 Drizzle enum 时补「Drizzle == migration == 契约」自动一致性测试（已写入 AXMI-35 待办语义）。
+  - **bug #1**：`scripts/check-doc-links.mjs` 补完整 JSDoc 标注（typedef + @param/@returns + undefined 守卫，对齐 `runtime-check.mjs` 既有约定），过根 tsconfig strict checkJs。根 tsconfig 维持把 scripts 纳入类型图（用户选 A：补标注而非排除）。
+  - **🟡 硬化**：`quota_monthly_buckets` 加 `quota_scope_project_match` CHECK（`(scope='project') = (project_id IS NOT NULL)`）。
+- 验证：`pnpm install --offline` 成功；`pnpm verify` 全绿（check:docs / format / typecheck / lint / test 1 passed）+ `pnpm build` 全绿（api tsc + next build）。**这次 verify 是真绿**（exit 0 显式确认），修好了 dev 分支 CI quality job 自 05-28 起的红。
+
+状态/遗留：
+- 分支未推；CI（含 `database` job 真实 PG migration up/rollback + AGE/RLS/trigger）尚未在远端跑过。migration 的真实 PG 执行仍挂在 CI database job / `AXMI-53`（M1.D.03 实机验收，需 Docker，本机沙箱起不了）。
+- `AXMI-27/28/29/30/31` 仍为 Todo（用户刚 reopen，未擅自回 Done）；建议推分支 → CI 绿后再关 27/29/30/31，A.02 待 database job + D.03。
+- 下一步业务编码入口不变：A.03（AXMI-32）+ A.06（AXMI-34）。

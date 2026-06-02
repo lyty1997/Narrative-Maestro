@@ -131,6 +131,7 @@ extension_agent_configs # 可插拔扩展 Agent 注册（项目级配置）
 ├── model_override      # 用户为该扩展指定的模型 ID（覆盖默认路由）
 ├── config              # jsonb（扩展特定配置，如 Stylist 的风格偏好）
 ├── priority            # int（同扩展点多个扩展时的执行顺序）
+├── deleted_at          # timestamptz NULL；soft delete 标记，普通查询默认 where deleted_at is null（详见 §5 删除策略 + §6.2 partial unique index）
 ├── created_at / updated_at
 ```
 
@@ -149,6 +150,7 @@ projects
 ├── monthly_cost_limit_microunits  # 项目月度成本上限，默认 30_000_000（¥30）；用户可自助调整 0-300_000_000（¥0-¥300）；详见 ../../cross-cutting/quota-billing.md §3
 ├── currency            # currency_code enum，Phase 1 默认 CNY
 ├── git_repo_path       # 章节正文 Gitea 仓库路径（如 'gitea-internal/<tenant_uuid>/<project_uuid>.git'）
+├── deleted_at          # timestamptz NULL；soft delete 标记，普通查询默认 where deleted_at is null（详见 §5 删除策略 + §6.2 partial unique index）
 ├── created_at / updated_at
 
 outlines                # 大纲节点，支持嵌套树
@@ -161,6 +163,7 @@ outlines                # 大纲节点，支持嵌套树
 ├── body                # text
 ├── metadata            # jsonb (自由字段: 主题 / 风格倾向 / 注记)
 ├── revision            # int，行级乐观锁版本号（W+ 方案，§8.8）；UPDATE 必须 WHERE revision = ?
+├── deleted_at          # timestamptz NULL；soft delete 标记（同上）
 
 volumes                 # 卷结构（一等结构对象）
 ├── id (PK)
@@ -171,6 +174,7 @@ volumes                 # 卷结构（一等结构对象）
 ├── chapter_range       # int4range [first, last]
 ├── related_plotlines   # jsonb (plotline_id 列表)
 ├── metadata            # jsonb
+├── deleted_at          # timestamptz NULL；soft delete 标记（同上）
 
 rules                   # 章节级细纲与写作规则
 ├── id (PK)
@@ -181,6 +185,7 @@ rules                   # 章节级细纲与写作规则
 ├── writing_constraints # jsonb
 ├── hook_design         # jsonb
 ├── revision            # int，行级乐观锁版本号（W+ 方案，§8.8）；UPDATE 必须 WHERE revision = ?
+├── deleted_at          # timestamptz NULL；soft delete 标记（同上）
 
 chapters                # 章节元数据（正文走 git，不落这张表）
 ├── id (PK)
@@ -198,6 +203,7 @@ chapters                # 章节元数据（正文走 git，不落这张表）
 ├── draft_revision      # int NULL，draft_content_temp 自己的乐观锁版本号（与 chapters.revision 分离，避免高频草稿 PATCH 影响主行）
 ├── draft_session_id    # uuid NULL，最后写入草稿的会话 ID
 ├── draft_updated_at    # timestamptz NULL，服务端权威草稿更新时间
+├── deleted_at          # timestamptz NULL；soft delete 标记（详见 §5 删除策略 + §6.2 partial unique index）
 ├── created_at / updated_at
 ```
 
@@ -213,6 +219,7 @@ characters              # 人物
 ├── personality         # jsonb (MBTI / 九型 / ...)
 ├── role_function       # 导师 | 对手 | 镜像 | ...
 ├── profile             # jsonb (其它自由字段)
+├── deleted_at          # timestamptz NULL；soft delete 标记（详见 §5 删除策略 + §6.2 partial unique index）
 
 plot_events             # 剧情事件
 ├── id (PK)
@@ -225,6 +232,7 @@ plot_events             # 剧情事件
 ├── primary_plotline_source           # 'auto_inferred' | 'user_overridden'
 ├── primary_plotline_evidence_ref     # jsonb (证据指针)
 ├── flags               # jsonb ({is_climax, is_highlight, is_reward, is_twist})
+├── deleted_at          # timestamptz NULL；soft delete 标记（同上）
 
 plotlines               # 叙事线
 ├── id (PK)
@@ -232,6 +240,7 @@ plotlines               # 叙事线
 ├── type                # main | character | romance | subplot | mystery | thematic  （主线 / 角色线 / 爱情线 / 支线 / 真相线 / 主题线；存储用英文 key，中文做文案翻译）
 ├── description
 ├── revision            # int，行级乐观锁版本号（W+ 方案，§8.8）；UPDATE 必须 WHERE revision = ?
+├── deleted_at          # timestamptz NULL；soft delete 标记（同上）
 
 foreshadowings          # 伏笔
 ├── id (PK)
@@ -239,6 +248,7 @@ foreshadowings          # 伏笔
 ├── status              # setup | developing | paid_off | forgotten  （埋设 / 延续 / 兑现 / 遗忘；与 setup_event_id / payoff_event_id 命名对齐，存储用英文 key，中文做文案翻译）
 ├── setup_event_id (FK → plot_events)
 ├── payoff_event_id (FK → plot_events, nullable)
+├── deleted_at          # timestamptz NULL；soft delete 标记（同上）
 
 conflicts               # 冲突
 factions                # 势力
@@ -247,6 +257,7 @@ items                   # 关键物品
 world_rules             # 世界规则
 power_systems           # 力量体系
 -- 字段结构参见 §6 对应扩展结构对象描述；最小字段：id / project_id / name / description + 必要扩展
+-- 所有图谱事实表统一带 `deleted_at timestamptz NULL`（与 §5 soft delete 策略 + §6.2 partial unique index 对齐）
 ```
 
 上述实体均以 PK 作为证据指针的 `id`，支持跨实体懒加载。
@@ -262,6 +273,7 @@ review_reports          # 审核报告落盘
 ├── overall_recommendation
 ├── issues              # jsonb (ReviewIssue[] - 见 reviewer-spec.md §9.1)
 ├── cross_chapter_signals  # jsonb
+├── deleted_at          # timestamptz NULL；soft delete 标记（详见 §5 删除策略）
 ├── created_at
 
 graph_pending_patches   # GraphBuilder 的 pending 增量
@@ -284,6 +296,7 @@ graph_pending_patches   # GraphBuilder 的 pending 增量
 ├── metadata            # jsonb (extraction_model / extraction_event_id /
 │                       #         requires_review_count / partial_segments? /
 │                       #         alignment_warning? / dropped_relationships?)
+├── deleted_at          # timestamptz NULL；soft delete 标记（同上）
 ├── created_at / resolved_at
 -- 详细 schema 见 graphbuilder-spec.md §7
 
@@ -313,7 +326,7 @@ event_store             # 不可变事件流（版本底座；详见 eventstore-
 ├── git_ref             # 正文 commit SHA（如适用，与 chapters.git_ref 对齐）
 ├── trace_id            # 关联同一用户操作的多个事件
 ├── created_at
--- 按 created_at 月分区（pg_partman）
+-- Phase 1 单表，不分区（详见 eventstore-spec.md §7.3 / §10.1-§10.2）。分区触发阈值：表行数 > 50M 时切 HASH(tenant_id, 64) 分区
 -- 行级 RLS policy：USING / WITH CHECK (tenant_id = current_setting('app.tenant_id', true)::uuid)
 
 snapshots               # EventStore 按需快照（就近快照 + 后续事件重放）
@@ -362,7 +375,19 @@ inspirations            # 灵感记录（append-only 数据流，详见 ../../fr
 
 在同一 PostgreSQL 实例内开启 AGE 扩展，建立单张项目级图（或按 project_id 分图）。节点与边定义：
 
-**节点标签**（与 §12.1 的事实表一一对应，通过主键互相引用）：
+> **多租户安全硬约束**（2026-05-28 review 后新增）：AGE 内部表（`ag_catalog.ag_label_*`）是 PG 系统表，**不在 §7 RLS policy 作用域内**。要求：
+>
+> ① **所有 AGE 节点 properties 必须冗余 `tenant_id`（uuid）和 `project_id`（uuid）字段**；写入节点时由 `KnowledgeGraphService` 强制注入，业务代码不暴露 setProperty。
+>
+> ② **所有 Cypher 查询必须以 `WHERE n.tenant_id = $tenant_id` 起头**；`KnowledgeGraphService` 内部封装 wrapper，禁止业务代码或其它 service 直接构造 raw Cypher。详见 `repository-and-transaction-contract.md §9` raw SQL 白名单。
+>
+> ③ **节点 / 边的写入与 PG 事实表写入必须在同一 `withTenantTransaction` 事务内**（详见 `eventstore-spec.md §7.1` 写入归属），否则会出现 PG 落了节点 / AGE 没落（或反之）的双写不一致。
+>
+> ④ Phase 2 多人协作启用 project-level RLS 后，AGE 节点同样需要冗余 `project_id` 并在 Cypher 上强制 filter。
+>
+> 这条约束的存在是因为 AGE 把图数据存在 `ag_catalog` 内部 schema 里，PG `CREATE POLICY ... ON ag_catalog.ag_label_*` 不会生效；如果 service 单点写错 / 忘记 filter，就会跨租户读到其它租户的图谱。RLS 在 PG 业务表上是"硬兜底"，在 AGE 上是**没有兜底**——只能由应用层显式纪律保证。
+
+**节点标签**（与 §12.1 的事实表一一对应，通过主键互相引用，properties 含 `tenant_id` / `project_id` 冗余字段）：
 - `Character` / `PlotEvent` / `Plotline` / `Foreshadowing` / `Conflict` / `Faction` / `Location` / `Item` / `WorldRule` / `PowerSystem`
 
 **边类型**：
@@ -380,6 +405,36 @@ inspirations            # 灵感记录（append-only 数据流，详见 ../../fr
 | `CONSTRAINED_BY` | WorldRule → PowerSystem | 世界规则受力量体系约束 |
 
 Knowledge Graph Service 对外暴露查询方法，内部决定走 SQL（一跳 / 属性查询）还是 Cypher（多跳关系查询）。业务层不需要感知分流。
+
+**租户隔离落地骨架**（service 内部）：
+
+```typescript
+class KnowledgeGraphService {
+  // 唯一对外 cypher 入口；业务代码禁止绕过它直接执行 Cypher
+  private async cypher(query: string, params: Record<string, unknown>): Promise<Row[]> {
+    const { tenantId, projectId } = getTenantContext();           // 从 AsyncLocalStorage 取
+    // 静态校验（启动期 + lint）：query 必须含 "n.tenant_id = $tenant_id"
+    assertTenantFilter(query);                                    // 缺失 → throw（启动期 fail-fast）
+    return ageDriver.execute(query, { ...params, tenant_id: tenantId, project_id: projectId });
+  }
+
+  // 写入节点必走 createNode，自动注入 tenant_id / project_id
+  async createCharacter(input: CharacterInput): Promise<Character> {
+    return withTenantTransaction(async (tx) => {
+      await tx.execute(/* INSERT into PG characters table */);
+      await this.cypher(
+        `MATCH (n:Character {tenant_id: $tenant_id, project_id: $project_id})
+         WHERE n.tenant_id = $tenant_id  -- 形式化校验通过
+         CREATE ... RETURN n`,
+        { ... }
+      );
+      await eventStore.append({ kind: 'graph.entity_created', ... });
+    });
+  }
+}
+```
+
+**禁止反模式**：业务 handler / 其它 service / Agent 工具直接调 `ageDriver.execute(...)` 或拼 Cypher 字符串绕过 `KnowledgeGraphService.cypher` —— 这是单点泄漏的唯一可能路径。`ageDriver` 作为底层依赖只在 `infra/graph/` 内部可见，业务层不能 import。
 
 ## 3. Git 仓库布局
 
@@ -637,6 +692,7 @@ CREATE POLICY <table_name>_tenant_delete ON <table_name>
 | 项目主体 | `projects` | 启用默认 tenant policy。Phase 1 不做项目级成员 ACL；Phase 2 增加 project membership policy。 |
 | 结构化写作对象 | `outlines` / `volumes` / `rules` / `chapters` / `story_arcs` / `conversations` | 启用默认 tenant policy。项目归属、章节状态流转、revision 乐观锁仍由 Repository / Service 校验。 |
 | 知识图谱事实表 | `characters` / `plot_events` / `plotlines` / `foreshadowings` / `conflicts` / `factions` / `locations` / `items` / `world_rules` / `power_systems` | 启用默认 tenant policy。AGE 图查询必须通过 Knowledge Graph Service，不能绕过 PG 侧 tenant 过滤。 |
+| AGE 内部表 | `ag_catalog.*`（AGE 节点 / 边持久化） | **不在 RLS 范围**——AGE 把图数据存在 PG 系统表里，RLS policy 不生效。租户隔离全靠 `KnowledgeGraphService` 应用层兜底：节点 properties 冗余 `tenant_id` + 所有 Cypher 强制 `WHERE n.tenant_id = $tenant_id` filter（详见 §2 多租户安全硬约束）。`ag_catalog` 仅 `KnowledgeGraphService` 内部可访问，业务层禁止 import 底层 `ageDriver`。 |
 | 审核与图谱 pending | `review_reports` / `graph_pending_patches` | 启用默认 tenant policy。后台 GraphBuilder / Reviewer 写入时也必须设置 `app.tenant_id`。 |
 | 事件与快照 | `event_store` / `snapshots` | 启用默认 tenant policy。EventStore append / replay / query 都必须在事务中设置 `app.tenant_id`。 |
 | 灵感与离线同步 | `inspirations` | 启用默认 tenant policy。`project_id nullable` 不影响 tenant 隔离；跨端同步冲突处理仍以 `tenant_id + id + revision` 为边界。 |

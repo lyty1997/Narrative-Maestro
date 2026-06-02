@@ -14,3 +14,7 @@ narrative-maestro-*.png
 
 # 已撤回的 Markdown 预览实验生成物，待有权限后清理
 .preview/
+
+# Claude Code 本地凭据与运行时文件（禁止入库 —— 含 API token / 会话锁）
+.claude/*.env
+.claude/*.lock

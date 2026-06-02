@@ -5,11 +5,14 @@ CREATE EXTENSION IF NOT EXISTS citext;
 CREATE EXTENSION IF NOT EXISTS age;
 
 CREATE TYPE tenant_role AS ENUM ('owner');
+-- project_status 的取值必须与契约真相源 m1-api-contract.md §8.1 的 ProjectStatus 完全一致
+-- （含 ALLOWED_PROJECT_TRANSITIONS / PROJECT_INITIAL_STATES）。A.05 落 Drizzle enum 时补一条
+-- 「Drizzle enum == 本 migration enum == 契约 ProjectStatus」自动一致性测试，防跨层再漂。
 CREATE TYPE project_status AS ENUM (
   'INSPIRATION',
   'OUTLINE',
   'RULES',
-  'KG',
+  'KNOWLEDGE_GRAPH',
   'WRITING',
   'COMPLETED',
   'ONBOARDING',
@@ -185,7 +188,10 @@ CREATE TABLE quota_monthly_buckets (
   warn_threshold_reached boolean NOT NULL DEFAULT false,
   hard_limit_reached boolean NOT NULL DEFAULT false,
   recomputed_at timestamptz,
-  updated_at timestamptz NOT NULL DEFAULT now()
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  -- scope 与 project_id 必须严格对应：'project' 必带 project_id、'user' 必为 NULL，
+  -- 否则唯一索引里 coalesce(project_id, 零 uuid) 会产生语义歧义的桶。
+  CONSTRAINT quota_scope_project_match CHECK ((scope = 'project') = (project_id IS NOT NULL))
 );
 CREATE UNIQUE INDEX quota_monthly_bucket_unique_idx
   ON quota_monthly_buckets(
