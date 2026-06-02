@@ -13,6 +13,6 @@ set -a
 . ./.env
 set +a
 
-docker compose --env-file .env -f docker-compose.dev.yml exec -T postgres \
+docker compose --env-file .env -f deploy/docker-compose.dev.yml exec -T postgres \
   psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-narrative}" -d "${POSTGRES_DB:-narrative_maestro}" \
   < packages/core/migrations/0001_business_foundation.sql

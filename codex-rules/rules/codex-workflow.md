@@ -30,6 +30,7 @@
    - Git：`git-workflow.md`
    - 语言：`language.md`
    - 工具失败：`tool-failure.md`
+   - Issue 编写 / 拆解：`issue-workflow.md`
 3. 阅读本任务对应的业务 spec。
 4. 检查是否存在 `codex-rules/known-issues.md`；若存在，先读相关条目。
 5. 明确本次改动边界、验收标准和需要跑的检查。

@@ -5,7 +5,9 @@ export default defineConfig({
   schema: "./packages/core/src/db/schema.ts",
   out: "./packages/core/migrations/drizzle",
   dbCredentials: {
-    url: process.env["DATABASE_URL"] ?? "postgresql://narrative:narrative_dev_password@127.0.0.1:5432/narrative_maestro"
+    url:
+      process.env["DATABASE_URL"] ??
+      "postgresql://narrative:narrative_dev_password@127.0.0.1:5432/narrative_maestro"
   },
   migrations: {
     table: "__drizzle_migrations",

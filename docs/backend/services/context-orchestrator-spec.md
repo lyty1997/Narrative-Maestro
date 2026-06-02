@@ -2,7 +2,7 @@
 
 > 版本：v1.0 | 日期：2026-05-08 | 状态：已确认（用户决议落地）
 >
-> 依赖文档：`docs/architecture.md`、`docs/backend/agents/director-spec.md`、`docs/backend/agents/reviewer-spec.md`、`docs/backend/agents/writer-spec.md`
+> 依赖文档：`docs/architecture.md`、`docs/backend/services/agent-tools-spec.md`、`docs/backend/agents/director-spec.md`、`docs/backend/agents/reviewer-spec.md`、`docs/backend/agents/writer-spec.md`
 
 ---
 
@@ -13,6 +13,7 @@ Context Orchestrator 是 Narrative Maestro 的**上下文装配与证据寻址�
 本文档不负责：
 - 系统总体架构（见 `../../architecture.md`）
 - 各 Agent 行为细节（见对应 spec）
+- Agent 工具箱授权与可见性（见 `agent-tools-spec.md`）
 - LLM Gateway / LiteLLM 的接入细节（见后续技术规范文档）
 
 ## 2. 服务定位
@@ -31,10 +32,13 @@ Context Orchestrator 是系统中**唯一的上下文装配入口**。所有 Age
 
 Context Orchestrator **不承担**以下职责：
 
-- 不做任何业务判断（是否通过审核、是否采纳某个 plotline、是否推进到下一章）
+- 不做任何**叙事业务判断**（是否通过审核、是否采纳某个 plotline、是否推进到下一章）——这类判断归 Agent 与用户
 - 不生成文本（那是 Writer）、不审核文本（那是 Reviewer）、不抽取图谱（那是 GraphBuilder）
 - 不决定 token 预算的总额（预算由 LLM Gateway 基于模型类型下发）
 - 不做模型路由（LLM Gateway 负责）
+- 不作为所有 Agent 工具的唯一发放者；工具授权由 Agent Tool Registry / Toolbox 负责，Orchestrator 只提供上下文、证据、指标 facade 与私有底层读取能力
+
+> **业务判断 vs 上下文治理（边界澄清）**：上面"不做业务判断"特指**叙事业务**层面的裁定。上下文治理决策——Layer A 的装配档位选择、Layer B 的 tool_result 折旧 / 折叠 / 重型压缩 / 熔断——**是** Orchestrator 的核心职责，属于**系统治理**，不在"业务判断"之列。一句话区分：Orchestrator 决定"这次往模型里装什么、运行中挤掉什么"，但绝不决定"故事该怎么走、这章能不能过"。
 
 它的价值是"**让上下文装配这件事成为一件可控、可度量、可审计的系统能力**"——不是 LLM 调用链的附属组件。
 
@@ -43,6 +47,7 @@ Context Orchestrator **不承担**以下职责：
 | 协作方 | Context Orchestrator 承担 | 协作方承担 |
 |---|---|---|
 | **Writer / Reviewer / Director / GraphBuilder** | 按任务装配上下文 | 提出任务 + 消费装配结果 |
+| **Agent Tool Registry / Toolbox** | 提供上下文、证据与指标类工具实现；保留 Orchestrator 私有 raw 工具 | 按 agent / task 授权 L1 公共工具与 L2 独有工具 |
 | **Knowledge Graph Service** | 调用 service 方法取节点 / 关系 | 提供一跳 SQL + 多跳 Cypher |
 | **LLM Gateway** | 提供装配好的上下文 | 执行模型调用 + 返回结果 |
 | **Versioning Service (git + EventStore)** | 调用读接口取历史版本或事件 | 提供 replay 与快照 |
@@ -54,6 +59,8 @@ Context Orchestrator **不承担**以下职责：
 ### 3.1 主要方法
 
 Context Orchestrator 对外暴露统一的 TypeScript 接口（最终实现以技术规范文档为准；本 spec 定义契约）：
+
+> 注意：以下接口是服务 facade，不表示这些方法会全部随 `AssembledContext` 暴露给 Agent。Agent 可见工具由 `agent-tools-spec.md` 的 L1 / L2 / L3 分层决定；Orchestrator 私有 raw Git / EventStore replay / AGE 查询 / token 估算等工具不得进入 LLM tool list。
 
 ```typescript
 interface ContextOrchestrator {
@@ -79,24 +86,39 @@ interface ContextOrchestrator {
 interface AssembleRequest {
   project_id: string;
   agent: 'writer' | 'reviewer' | 'director' | 'graphbuilder' | 'stylist';
-  task: TaskKind;            // 具体任务类型，决定裁剪策略
+  task_kind: TaskKind;                  // Layer C 任务边界标识（一次 Agent 任务 = 一个 task_id 生命周期）
+  assembly_template?: AssemblyTemplate; // Layer A 装配模板；缺省时与 task_kind 同形
   chapter_id?: string;
-  pending_patch_id?: string; // Reviewer 审核时传入，联合 pending 装配
-  budget_tokens: number;     // 由 LLM Gateway 根据模型类型下发
-  task_id?: string;          // 同一任务内的追加装配（Reviewer 两轮 / Writer 长章节）；缺省表示开启新任务
-  extra_hints?: Record<string, unknown>;  // 调用方可声明"我特别需要 X"
+  pending_patch_id?: string;            // Reviewer structural 装配时传入，联合 pending 装配
+  budget_tokens: number;                // 由 LLM Gateway 根据模型类型下发
+  task_id?: string;                     // 跨多次 assemble 复用（如 Reviewer 章节审核任务的两轮装配共享同一 task_id）；缺省表示开启新任务
+  extra_hints?: Record<string, unknown>;
 }
 
-// TaskKind 枚举值（Phase 1）
+// Layer C 任务边界标识：每个值对应一次 Agent 任务（任务结束时调 closeTask）
+// 任务边界与 EventStore 事件、LLM 计费、熔断器作用域、Layer B 运行齿轮的 live context 生命周期均按此粒度划分
 type TaskKind =
   | 'writer_chapter_draft'          // Writer 章节生成
-  | 'reviewer_textual'              // Reviewer 第 1 轮：textual 审核
-  | 'reviewer_structural'           // Reviewer 第 2 轮：structural 审核
+  | 'chapter_review'                // Reviewer 章节审核（内部含 textual + structural 两轮装配，对外是一个任务）
   | 'director_translate'            // Director 审核报告归纳转译
   | 'director_verify'               // Director 独立核验
   | 'graphbuilder_extract'          // GraphBuilder 抽取 pending 增量
   | 'import_analysis'               // 导入分析
   | `extension_${string}`;          // 可插拔扩展 Agent（Phase 1 唯一实例 'extension_stylist'）
+
+// Layer A 装配模板：决定本次 assemble() 取哪些信号、按什么权重
+// 99% 场景下 assembly_template === task_kind（缺省即可）；仅 'chapter_review' 任务下分两轮装配
+type AssemblyTemplate =
+  | TaskKind                        // 与 task_kind 同形（默认）
+  | 'reviewer_textual'              // chapter_review 任务的第 1 轮：文本层装配（不带大纲/图谱/pending）
+  | 'reviewer_structural';          // chapter_review 任务的第 2 轮：结构层装配（带大纲/图谱/pending/metrics）
+
+// 为什么拆两层（2026-05-28 review 决议）：
+//   ① task_kind 是任务边界（Layer C），影响 task_id 生命周期、LLM 计费归属、EventStore 事件 actor / kind；
+//   ② assembly_template 是装配模板（Layer A），影响取哪些信号、按什么权重；
+//   ③ 旧设计把"chapter_review"和"reviewer_textual / reviewer_structural"塞进同一字段，导致 reviewer-spec
+//      不同章节用了不同字面量，zod 校验拒所有审核请求；拆开后 reviewer-spec 内部两轮共享 task_kind='chapter_review'
+//      + 同一 task_id，仅 assembly_template 切换，对 Director 透明（详见 reviewer-spec §3.2 / §6.1）
 
 interface AssembledContext {
   baseline: BaselineBundle;     // 通用基线 8 项
@@ -106,19 +128,30 @@ interface AssembledContext {
     items_included: string[];    // 装配了哪些信号
     items_dropped: string[];     // 因预算裁剪掉的信号
     degradation_level: 0 | 1 | 2 | 3;  // 降级档位
+    assembly_fingerprint: string; // 本次装配结构指纹：用于排查 prompt cache 命中率异常
+    stable_prefix_hash: string;   // 稳定前缀内容 hash；源内容不变时必须保持不变
+    dynamic_suffix_hash: string;  // 动态后缀内容 hash；用户输入 / tool_result 改变时允许变化
+    cache_eligible_tokens_estimate: number;  // 估算可被 provider prompt cache 复用的前缀 token 数（与 §4.4.4 诊断字段一致，由 Gateway 透传写入 usage 事件）
   };
 }
 ```
 
 ### 3.2 调用时序
 
-以 Reviewer 审核章节为例，完整时序：
+以 Reviewer 审核章节为例，完整时序（两轮装配共享同一 `task_id`）：
 
-1. Director 决定触发审核，调用 `assemble({ agent: 'reviewer', task: 'chapter_review', chapter_id, pending_patch_id, budget_tokens })`
-2. Orchestrator 按"通用基线 + Reviewer 附加强基线"装配，若超预算则降级
-3. Orchestrator 返回 `AssembledContext`
-4. Director 把 context 交给 LLM Gateway 执行 Reviewer LLM 调用
-5. Reviewer 产出报告，Director 收到后若需要独立核验，调用 `resolveEvidence(refs)` + `computeMetrics(...)` 做二次验证
+1. Director 决定触发审核，开任务：
+   `const ctx1 = await assemble({ agent: 'reviewer', task_kind: 'chapter_review', assembly_template: 'reviewer_textual', chapter_id, budget_tokens })`
+   → Orchestrator 分配新 `task_id`，按 textual 模板装配（不带大纲 / 图谱 / pending）
+2. Reviewer 用 ctx1 跑第 1 轮 LLM 调用，产出 textual issues
+3. Reviewer 继续追加装配第 2 轮：
+   `const ctx2 = await assemble({ agent: 'reviewer', task_kind: 'chapter_review', assembly_template: 'reviewer_structural', chapter_id, pending_patch_id, budget_tokens, task_id: ctx1.task_id })`
+   → Orchestrator 按 structural 模板装配（带大纲 / 图谱 / pending / metrics），复用 task_id 让 Layer B 跨轮 tool_result 折旧生效
+4. Reviewer 用 ctx2 跑第 2 轮 LLM 调用，产出 structural issues，合并两轮为一份 `ReviewReport`
+5. Reviewer 调 `closeTask(task_id, 'succeeded')` 关闭任务（Layer C 边界 → live context 丢弃）
+6. Director 拿到 ReviewReport，若需要独立核验，**另开任务** `assemble({ agent: 'director', task_kind: 'director_verify', ... })`，并按需调 `resolveEvidence(refs)` + `computeMetrics(...)`
+
+**两轮装配的 budget 独立计**：第 1 轮 textual 不复用第 2 轮的预算；Reviewer 两轮各自走独立 LLM 调用（详见 §5.3.3）。
 
 ---
 
@@ -140,7 +173,7 @@ Orchestrator 默认装配这 8 项；各 Agent 的差异通过下一节的"裁�
 | **Director** | 审核报告摘要 ↑、跨章节奏信号 ↑、用户历史决策 ↑ | review_reports 指针集 + 跨章节奏聚合窗口 | 独立核验时按需调用 resolveEvidence / computeMetrics 展开 |
 | **GraphBuilder** | 本章原文 ↑↑、已有图谱快照 ↑、plotline 列表 ↑ | 正式图谱实体快照（用于判断"新实体 vs 已有实体"） | 主要做从文本到结构的抽取，不需要远期信息 |
 | **Stylist**（可插拔扩展，post_draft 扩展点） | DRAFT 章节正文 ↑↑、风格配置 ↑、角色声线样本 ↑、最近几章原文 ↑ | 题材模板的风格指南、用户的 StylistConfig | 仅文本表达层 polish；不装配大纲/图谱/pending（防止越权改结构）；模型由用户在项目设置选 |
-| **可插拔扩展（其他实例，Phase 2 启用）** | 由扩展自身声明 | 由扩展自身声明 | Extension Registry 在执行扩展时调 `assemble({ task: 'extension_<id>' })` |
+| **可插拔扩展（其他实例，Phase 2 启用）** | 由扩展自身声明 | 由扩展自身声明 | Extension Registry 在执行扩展时调 `assemble({ task_kind: 'extension_<id>' })` |
 
 权重的含义：在预算有限时优先保留高权重项，低权重项优先让位。
 
@@ -155,6 +188,51 @@ Orchestrator 按以下顺序装配并累计 token 占用：
 5. **其它基线项**：未列出的通用基线项按余下预算装配
 
 每一步装配前都检查预算是否足够；不够时进入降级流程。
+
+### 4.4 Prompt Cache 友好装配
+
+Orchestrator 的目标不只是“把上下文塞进 token 预算”，还必须避免破坏 provider 的 prompt cache / 前缀缓存命中率。否则每次装配都生成语义相同但文本不同的 prompt，会让 DeepSeek 等 provider 看到“全新输入”，导致 `cache_hit_tokens` 下降、输入 token 按全价计费，项目月度成本被放大。
+
+#### 4.4.1 分段顺序
+
+装配后的 messages 必须按“稳定前缀 → 半稳定基线 → 动态任务输入”的顺序组织：
+
+1. **稳定系统前缀**：产品级规则、Agent 职责、输出 schema、工具使用约束。除 spec 变更外不得变化。
+2. **稳定项目基线**：项目设定摘要、卷目标、长期角色设定、世界规则摘要。源内容不变时，文本与排序必须完全稳定。
+3. **半稳定章节上下文**：当前 Arc 摘要、最近章节摘要、伏笔状态、相关 plotline。章节推进或摘要版本变化时才允许变化。
+4. **高度动态任务输入**：本轮用户指令、当前章节片段、tool_result preview、错误重试说明。动态内容放在末尾，避免污染前缀缓存。
+
+#### 4.4.2 确定性序列化规则
+
+所有进入 prompt 的结构化内容必须使用确定性序列化：
+
+- 同一类条目按稳定 key 排序，例如 `volume_id`、`chapter_index`、`plotline_id`、`character_id`。
+- JSON / Markdown 模板字段顺序固定，不依赖 `Map` 遍历、数据库默认返回顺序或对象插入顺序。
+- 空字段使用统一占位策略：要么省略，要么输出固定标记，不能同一字段有时省略、有时输出空字符串。
+- 数字、日期、枚举使用统一格式；时间戳只在业务确实需要被 LLM 判断时进入 prompt。
+- `trace_id`、`task_id`、`agent_run_id`、`llm_call_id`、运行时间、随机 ID 等每次变化的观测字段不得进入 LLM 可见 prompt，只能进入 metadata / 日志 / EventStore。
+
+#### 4.4.3 内容寻址与摘要稳定性
+
+Arc summary、项目基线摘要、角色长期设定摘要等可复用块必须内容寻址：
+
+- 每个可复用块记录 `source_hash` 与 `rendered_hash`。
+- 源内容未变化时，禁止重新生成不同措辞的摘要。
+- 摘要模型升级或模板升级导致 `rendered_hash` 变化时，必须记录版本号，便于解释 cache 命中率下降。
+- 大原文优先以证据指针 + 稳定 preview 表达；只有任务确实需要时才通过 `resolveEvidence()` 展开。
+
+#### 4.4.4 缓存诊断元数据
+
+每次 `assemble()` 必须产出以下诊断字段，随 LLM 调用 metadata 写入 usage 事件：
+
+| 字段 | 含义 |
+|---|---|
+| `assembly_fingerprint` | 装配模板版本 + 分段顺序 + items 列表的结构指纹 |
+| `stable_prefix_hash` | 稳定系统前缀 + 稳定项目基线的内容 hash |
+| `dynamic_suffix_hash` | 半稳定上下文 + 本轮动态输入的内容 hash |
+| `cache_eligible_tokens_estimate` | 估算可被 provider prompt cache 复用的前缀 token 数 |
+
+Gateway 负责记录 provider 返回的实际 `cache_hit_tokens`。如果 `stable_prefix_hash` 长期不变但 `cache_hit_tokens` 持续接近 0，优先排查 Orchestrator 是否把动态字段误放入前缀，或 provider / 中转站是否不支持 prompt cache。
 
 ---
 
@@ -202,7 +280,9 @@ Layer A 在一次 `assemble()` 调用内部，按预算占用渐进降级——�
 - Reviewer 任务中的 pending_patch 内容
 - Director 独立核验任务中的具体 `evidence_refs` 目标
 
-如果这些信号本身就超出预算，Orchestrator 直接返回 `BudgetExceededError`，由调用方（通常是 Director 或 LLM Gateway）决定切换模型或拆分任务。
+如果这些信号本身就超出预算，Orchestrator 直接返回 `BudgetExceededError`，由**编排方**（Director / Agent Runtime，而非 LLM Gateway）决定切换模型或拆分任务后**重新调用 `assemble()`**。
+
+> **单向依赖约定（防循环耦合）**：Orchestrator 与 LLM Gateway 之间只有一个方向的数据流——Orchestrator 产出 `AssembledContext` 交给编排方，编排方再交给 Gateway 执行。Gateway 遇到 `prompt_too_long` / 需要切片时**不直接回调 Orchestrator 重装**，而是把结构化信号返回给编排方，由编排方按更小预算重新驱动 `assemble()`。Orchestrator 也不调用 Gateway（生成 Arc 摘要等内部 LLM 需求走独立的轻模型调用入口，不构成对装配链的反向依赖）。控制环的闭合点永远是编排方，二者互不直接调用。
 
 ### 5.2 Layer B：运行齿轮
 
@@ -276,7 +356,7 @@ Layer B 不允许无限循环。Orchestrator 在以下条件触发**熔断**（�
 
 单次任务内部可以有多次 `assemble()` 调用，共享同一 `taskId`——这是 Layer B 运行齿轮的前提。典型场景：
 
-- **Reviewer 两轮审核**：一次审核任务内部先 `assemble({task: 'reviewer_textual'})` 开启任务，再 `assemble({task: 'reviewer_structural', task_id})` 追加装配；两轮之间 Layer B 管理跨轮 tool_result
+- **Reviewer 两轮审核**：一次 `chapter_review` 任务内部先 `assemble({task_kind: 'chapter_review', assembly_template: 'reviewer_textual'})` 开启任务，再 `assemble({task_kind: 'chapter_review', assembly_template: 'reviewer_structural', task_id})` 追加装配；两轮之间 Layer B 管理跨轮 tool_result
 - **Writer 长章节分段**：章节生成过程中每 N 千字重新装配一次最新进度（Phase 1 预留接口，基本不使用）
 - **Director 独立核验多轮**：每次核验步骤可能需要针对不同证据重新装配上下文
 
@@ -359,8 +439,17 @@ interface ComputeMetricsRequest {
   target: { kind: 'chapter' | 'plotline' | 'foreshadowing'; id: string };
   kinds: MetricKind[];   // 想算哪些指标
 }
-// 返回 { word_density: 2.3, event_interval: 1.5, ... }
+
+// 返回结构：每个被请求的指标都有一项；不可计算的指标返回 null（而非整体失败）
+interface Metrics {
+  values: Partial<Record<MetricKind, number | null>>;  // 如 { word_density: 2.3, setup_payoff_span: null }
+  // 单个指标无法计算（伏笔未兑现 / 数据缺失 / 目标实体不存在）时该项为 null，
+  // 并在 unavailable 中给出原因；computeMetrics 整体不因单指标缺失而抛错
+  unavailable: Array<{ kind: MetricKind; reason: 'not_applicable' | 'missing_data' | 'target_not_found' }>;
+}
 ```
+
+**契约约定**：`computeMetrics` 是**尽力计算**语义——请求 N 个指标时，能算的返回数值、算不了的返回 `null` 并记入 `unavailable`，绝不因为某一项算不出就让整个调用失败。这样 Director / Reviewer 拿到结果后可以区分"指标 = 0"（真的是 0）和"指标无法计算"（null），不会把缺失误读成 0。
 
 Director 在独立核验时调用这个接口做代码侧对照；Reviewer 在产出报告时也调用同一接口填充自己的 `metrics` 字段——**同一套度量引擎既供 Reviewer 自评，也供 Director 交叉核对**，保证两侧看到的是同一套客观数字。
 

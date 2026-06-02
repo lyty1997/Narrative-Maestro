@@ -1,3 +1,8 @@
+# 显式钉死 compose 项目名：项目名默认取 compose 文件所在目录的 basename，
+# 决定卷名前缀（narrative_maestro_postgres-data 等）。本文件从根目录移入 deploy/ 后，
+# 若不固定 name，项目名会变成 "deploy" 导致已有开发数据卷被孤儿化。
+name: narrative_maestro
+
 services:
   postgres:
     image: apache/age:dev_snapshot_PG16

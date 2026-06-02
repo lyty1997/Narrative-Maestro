@@ -1,6 +1,6 @@
 ﻿# Narrative Maestro — Phase 1 实施路线图
 
-> 版本：v0.2 | 日期：2026-05-11 | 状态：业务优先路线已确认 / M1 改为 schema + tenant + metering 先行
+> 版本：v0.3 | 日期：2026-05-20 | 状态：M1 任务表已按业务地基路线收口
 >
 > 本文档承接 `phase1-scope.md` 的范围决议，把它落地为**周级 sprint 可执行的任务清单**。范围争议回 `phase1-scope.md` 翻硬边界；编码迭代看本文档。
 
@@ -11,7 +11,7 @@
 | 维度 | `phase1-scope.md` | 本文档 `implementation-plan.md` |
 |---|---|---|
 | 职责 | 做什么 / 不做 / 留 Phase 2 的硬边界 | 怎么做 / 谁先谁后 / 多久能完成 |
-| 决策粒度 | 模块级（"做用户中心"） | 任务级（"实现注册接口 + 邮箱验证 + 单测"） |
+| 决策粒度 | 模块级（"做用户中心"） | 任务级（"实现项目创建接口 + 租户隔离测试"） |
 | 变更频率 | 极低（范围一旦定就不轻易改） | 每周 sprint 收尾 + 周一计划时迭代更新 |
 | 主要受众 | 决策方 / PMF 评估 | 编码者 / sprint 计划 |
 
@@ -28,7 +28,7 @@
 
 ### 0.5.1 第一层：第一天必须做对
 
-- **数据库 schema**：NextAuth / Auth.js 表、`tenants`、`tenant_members`、`projects`、`chapters`、`chapter_versions`、`llm_usage_events`、`quota_monthly_buckets`。
+- **数据库 schema**：NextAuth / Auth.js 表、`tenants`、`tenant_members`、`projects`、`chapters`、`chapter_versions`、`llm_usage_events`、`quota_monthly_buckets`、`idempotency_keys`。
 - **计量入口**：所有 LLM 调用必须走 `meteredLlmCall`；usage 写入失败则本次 LLM 调用失败，避免“用了但没记账”。
 - **租户隔离**：业务代码必须显式传 `TenantContext = { tenantId, userId }`；所有业务表第一版带 `tenant_id`。
 
@@ -42,7 +42,11 @@
 | Day 4 | 实现 LLM 用量流水与 `meteredLlmCall` | mock provider 与真实 provider 后续共用同一计量路径 |
 | Day 5 | 实现作品 / 章节最小 CRUD 服务 | 创建作品、创建章节、读取章节均强制 tenant 过滤 |
 
-### 0.5.3 12 周路线
+### 0.5.3 W1-W12 业务地基冲刺路线（覆盖 M1 + 部分 M2/M3）
+
+> ⚠️ **本表非全 Phase 1 工期**——12 周对应 M1（W1-W6）+ 部分 M2 / M3 内容（W7-W12）；完整 Phase 1 累计 22.5 周（含 M4 / M5），详见 §1.2。
+>
+> 内测期上线还依赖算法备案与用户协议（详见 §3 外部依赖），即使 W12 完成工程也未必能立刻开放真实用户。
 
 | 阶段 | 时间 | 交付 |
 |---|---:|---|
@@ -51,10 +55,10 @@
 | W3 | 2026-06-01 至 06-05 | LLM metering wrapper，mock/DeepSeek 调用，token 月度配额 |
 | W4 | 2026-06-08 至 06-12 | Director 最小对话、作品灵感记录、简化大纲 |
 | W5 | 2026-06-15 至 06-19 | Writer 单章生成、章节草稿落库、用量记录闭环 |
-| W6 | 2026-06-22 至 06-26 | Reviewer textual、APPROVED 状态、最小端到端演示 |
-| W7-W8 | 2026-06-29 至 07-10 | 图谱/审核增强：GraphBuilder pending、Reviewer 9 维第一版 |
-| W9-W10 | 2026-07-13 至 07-24 | Stylist 或导入路径二选一，依据前 6 周验证结果决定 |
-| W11-W12 | 2026-07-27 至 08-07 | 成本视图、月度 reset、最小运维脚本、内测前稳定化 |
+| W6 | 2026-06-22 至 06-26 | Reviewer textual、APPROVED 状态、最小端到端演示（**M1 完成**） |
+| W7-W8 | 2026-06-29 至 07-10 | 图谱/审核增强：GraphBuilder pending、Reviewer 9 维第一版（属 M2） |
+| W9-W10 | 2026-07-13 至 07-24 | Stylist 或导入路径二选一，依据前 6 周验证结果决定（属 M2/M3 部分） |
+| W11-W12 | 2026-07-27 至 08-07 | 成本视图、月度 reset、最小运维脚本、内测前稳定化（M2/M3 部分；M4/M5 仍待启动） |
 
 ### 0.5.4 明确后移
 
@@ -69,33 +73,39 @@
 ### 1.1 估算前提
 
 - **团队规模假设**：2 名全栈工程师 + 0.5 DevOps（兼） — 实际人数变化时按比例换算
-- **工日粒度**：1 人·日（PD = person-day），1 周按 5 PD 算
-- **缓冲系数**：每个 M 内嵌 20% 缓冲（应对 bug 修复 / 评审返工 / 外部依赖延迟）
-- **不计入工期**：法务任务（算法备案 / 用户协议）—— 由运营 / 法务并行推进，不阻塞编码
+- **单人换算**（2026-05-28 review 后补）：本项目实际为**单人开发**，按 2 人估算的工期需按比例放大约 2× → **完整 Phase 1 单人换算 ≈ 45 周（约 11 个月）**。决定真实交付节奏时以单人换算为准；2 人估算只用于沟通工日规模。
+- **工日粒度**：1 人·日（PD = person-day），1 周按 5 PD 算（单人）/ 10 PD 算（2 人团队）
+- **缓冲系数**：M1 通过 §附录 A 末尾的 W6 缓冲位吸收（约 1 周 / 10 PD ≈ 16% 缓冲）；M2-M5 PoR 估算数字含 20% 缓冲（即估算数字本身已包括缓冲）
+- **不计入工期**：法务任务（算法备案 / 用户协议）—— 由运营 / 法务并行推进，不阻塞编码；但算法备案审批常态 1-3 个月，**即使工程完成也可能延迟内测开放**
 
 ### 1.2 里程碑工期估算
 
-| 里程碑 | 主要交付 | 估算工日（人·日） | 历时（2 人团队） | 累计周数 |
-|---|---|---|---|---|
-| **M1** | 单用户单项目最小闭环 | 65 PD | 6.5 周 | 6.5 |
-| **M2** | 完整审核 + 图谱 | 50 PD | 5.0 周 | 11.5 |
-| **M3** | 扩展 Agent + Stylist + 五层兜底完整 | 35 PD | 3.5 周 | 15.0 |
-| **M4** | 导入路径 + 移动端 review | 40 PD | 4.0 周 | 19.0 |
-| **M5** | 计量 + 监控 + 备份 + 打包导出 + CI/CD | 35 PD | 3.5 周 | 22.5 |
-| **总计** | Phase 1 内测就绪 | **225 PD** | **22.5 周** | ≈ 5.5 个月 |
+> M1 估算口径已按 §4 任务清单**逐 task 求和重核**：Track A 28.5 PD + Track B 10 PD + Track C 14 PD + Track D 8 PD = **60.5 PD 裸工日**；W6 留 1 周（10 PD）作为缓冲位吸收延迟与 bug 修复，因此 M1 计划工日 = 60.5 + 10 ≈ **70 PD**，历时按 2 人团队约 7 周。M2-M5 仍为 PoR 粒度估算（数字含 20% 缓冲）。
 
-> **估算口径**：本表是技术实现工期，**不含**等待用户内测反馈、PMF 校准、定价迭代、备案审批等业务 / 外部环节。
+| 里程碑 | 主要交付 | 估算工日（人·日） | 历时（2 人团队） | 历时（单人） | 累计周数（2 人 / 单人） |
+|---|---|---|---|---|---|
+| **M1** | 单用户单项目最小闭环 | 60.5 PD（裸）+ 10 PD（缓冲）= 70 PD | 7 周 | 14 周 | 7 / 14 |
+| **M2** | 完整审核 + 图谱 | 50 PD | 5.0 周 | 10 周 | 12 / 24 |
+| **M3** | 扩展 Agent + Stylist + 五层兜底完整 | 35 PD | 3.5 周 | 7 周 | 15.5 / 31 |
+| **M4** | 导入路径 + 移动端 review | 40 PD | 4.0 周 | 8 周 | 19.5 / 39 |
+| **M5** | 计量 + 监控 + 备份 + 打包导出 + CI/CD | 35 PD | 3.5 周 | 7 周 | **23 / 46** |
+| **总计** | Phase 1 内测就绪 | **230 PD** | **23 周（≈ 5.5 个月）** | **46 周（≈ 11 个月）** | — |
+
+> **估算口径**：本表是技术实现工期，**不含**等待用户内测反馈、PMF 校准、定价迭代、备案审批等业务 / 外部环节。备案审批可能将"内测开放时间"再后推 1-3 个月。
 >
-> **置信度**：M1 高（已展开任务粒度）；M2 中；M3-M5 低（PoR 粒度，临近再细化时大概率上下浮动 ±20%）。
+> **置信度**：M1 高（已展开任务粒度，重算后求和精确）；M2 中；M3-M5 低（PoR 粒度，临近再细化时大概率上下浮动 ±20%）。
+>
+> **范围裁剪建议**：当前估算未应用 review 报告 #7（Phase 1 退化策略）建议。若采纳 #7 裁剪三大基础设施 / 三家 LLM / 5 扩展点 / 9 维审核中的部分项，可节省 25-30 PD（详见 review 报告），单人换算下可缩到 ~30 周。该决策属范围级，需用户拍板。
 
 ### 1.3 关键路径
 
 > 下游任务必须等上游完成才能启动；同 Track 内多 task 顺序由各 Track 内细化决定。
 
 ```
-M1 后端基座（Auth + DB + EventStore + Gitea client + LLM Gateway 简化版）
-  → M1 Agent 骨架（Director + Writer + Reviewer textual + Context Orchestrator 骨架）
-  → M1 端到端串通（注册 → 创建项目 → INSPIRATION → 简化大纲 → WRITING → APPROVED）
+M1 业务地基（schema + tenant + metering + Project/Chapter）
+  → M1 API 契约落地（错误码 / trace / Project/Chapter / draft）
+  → M1 Agent 骨架（Context Orchestrator + Director + Writer + Reviewer textual）
+  → M1 端到端串通（登录态 → 默认租户 → 创建项目 → INSPIRATION → 简化大纲 → WRITING → APPROVED）
   → M2 GraphBuilder pending 增量
   → M2 Reviewer structural 6 维 + cross_chapter_signals
   → M3 Extension Registry + Stylist 实例
@@ -174,222 +184,218 @@ Track 标识：
 
 ## 4. M1 详细任务清单
 
-> **目标**：单用户单项目最小闭环 — 用户注册 → 创建项目 → INSPIRATION 与 Director 对话 → 简化 OUTLINE → WRITING 单章 → 简化 Reviewer textual → APPROVED
+> **目标**：单用户单项目最小闭环 — 登录态 / 默认租户 → 创建项目 → INSPIRATION 与 Director 对话 → 简化 OUTLINE → WRITING 单章 → 简化 Reviewer textual → APPROVED
 >
-> **不做项**（已在 `phase1-scope.md §2 M1`）：Reviewer structural / GraphBuilder pending / Stylist / 导入 / 图谱可视化 / 完整用户中心
+> **不做项**（已在 `phase1-scope.md §2 M1`）：自研注册 / 密码 / 邮件验证、Reviewer structural、GraphBuilder pending、Stylist、导入、图谱可视化、完整用户中心、完整 i18n 运行时。
 >
-> **总工日**：62 PD（含 3 PD 缓冲）；2 人团队历时约 6.5 周
+> **总工日**：60.5 PD 裸工日（Track A 28.5 / Track B 10 / Track C 14 / Track D 8，2026-05-28 review 重核后求和精确）+ 10 PD 缓冲位（§附录 A 末尾 W6）= **70 PD**；2 人团队历时约 7 周，单人换算约 14 周。已完成项按 2026-05-20 工作区状态标记。
 
-### 4.1 Track A — 后端基座（23 PD）
+### 4.0 当前 Codex 编码入口
 
-- [ ] **M1.A.01** Monorepo 工程化（owner / 1 PD）
-  描述：pnpm workspace（apps/api + apps/web + packages/shared）+ tsconfig 严格模式（按 typescript-coding-rules.md）+ eslint + prettier + husky + lint-staged
+下一批编码优先从以下 6 个 task 进入，顺序不能反过来：
+
+1. **M1.A.05 Drizzle typed schema + PG Repository**：把已确认 SQL 地基映射成可编译的数据库访问层。
+2. **M1.A.06 Hono 错误码 / trace / 日志契约**：先把 API 的“系统调用边界”封死，后面 Project / Chapter API 才能复用。
+3. **M1.A.07 NextAuth/Auth.js 接入边界 + 默认 tenant bootstrap**：让 API 能稳定拿到 `TenantContext`。
+4. **M1.A.10 EventStore 最小 append / list**：章节状态、Agent task、LLM 调用都要落审计事件。
+5. **M1.A.11 Gitea HTTP client 的 createRepo 子能力**：`POST /projects` 必须同步建仓；章节 publish / diff / revert 能力仍随 M1.A.11 完整任务落地。
+6. **M1.A.08 Project / Chapter HTTP API**：把已存在的 core 业务规则接到 Hono。
+
+M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Project / Chapter API 与 EventStore 边界先稳定。
+
+### 4.1 Track A — 后端业务地基（28.5 PD）
+
+- [x] **M1.A.01** Monorepo 工程化与质量门禁（1.5 PD）
+  描述：pnpm workspace、apps/api、apps/web、packages/core、严格 tsconfig、ESLint、Prettier、Husky、lint-staged、commitlint、CI build、真实 integration test 入口。
   依赖：—
-  DoD：`pnpm install` 成功；根 `pnpm typecheck && pnpm lint` 通过；commit 触发 lint-staged
-  风险：—
+  DoD：`pnpm verify` / `pnpm test:integration` / `pnpm build` 通过；提交格式由 commitlint 校验；PR / issue 模板已落地。
+  风险：GitHub 远端 branch protection 仍需在仓库 Settings 手动启用。
 
-- [ ] **M1.A.02** Hono 项目骨架 + 错误码 / 日志契约（1 PD）
-  描述：apps/api Hono app + 健康检查 `GET /healthz` + 全局 request_id / trace_id middleware + 结构化 JSON logger + 全局 `app.onError` + `AppError(code, params, httpStatus, logMessage?)` 类（按 `backend/api/m1-api-contract.md` 与 `cross-cutting/i18n-and-error-codes.md §3`）
+- [x] **M1.A.02** Dev services + 业务地基 migration SQL（2 PD）
+  描述：`deploy/docker-compose.dev.yml` 提供 PG16+AGE、Valkey、Gitea、Maildev；`0001_business_foundation.sql` 固定 NextAuth/Auth.js 表、tenant、project、chapter、chapter_versions、llm_usage_events、quota_monthly_buckets、idempotency_keys、RLS 与 append-only trigger。
   依赖：M1.A.01
-  DoD：`/healthz` 返 200；所有 API 响应带 `request_id` / `trace_id`；故意抛 `AppError('chapter.not_found', ...)` 接口返回 `{error_code, params, request_id, trace_id}` 不含中文；后端日志有 `api.request_started/completed/failed`
-  风险：—
+  DoD：dev-up / migrate / rollback / check 脚本存在；migration 明确 `llm_usage_events` 不可变、`quota_monthly_buckets` 可重算、`idempotency_keys` 以 PG 为真相源、业务表带 tenant RLS。
+  风险：docker-compose 服务启动与 Gitea admin token 仍需在本机 dev 环境做一次实机验收。
 
-- [ ] **M1.A.03** docker-compose dev 数据层（1 PD）
-  描述：PG 16 + AGE 扩展 + Valkey 7 + Gitea 单机；scripts/dev-up.sh 一键启动；按 .env 注入 GITEA_BASE_URL / DB_URL
-  依赖：M1.A.01；外部 Gitea 镜像 ready
-  DoD：`scripts/dev-up.sh` 后 `psql / redis-cli / curl gitea` 三方都通；AGE 扩展 `LOAD 'age'` 成功
-  风险：Gitea 初次启动需手动建 admin token —— 写 README 步骤
+- [ ] **M1.A.03** TenantContext + Repository / Service domain contracts 重建（2 PD）
+  描述：旧 `InMemoryBusinessStore` 草稿已删除；按 `backend/data/repository-and-transaction-contract.md` 和 `backend/api/m1-api-contract.md` 重建 TenantContext、Project / Chapter domain record、Repository input / output 类型与 service facade 边界。
+  依赖：M1.A.01 / 最新设计文档
+  DoD：类型契约覆盖 tenant 隔离、UUIDv7、Project / Chapter 字段、跨租户不可见、错误码映射入口；不得重新暴露旧内存 Repository 接口。
+  风险：这是 M1.A.05 的前置类型地基，必须以 PG Repository / Unit of Work 为目标，不能回退到内存模拟器口径。
 
-- [ ] **M1.A.04** ORM + migration + 身份表（2 PD）
-  描述：选用 Drizzle ORM + drizzle-kit；建 initial migration 含 users / tenants / tenant_members 三张表（schema 按 `backend/data/data-model.md §1.0`）
+- [ ] **M1.A.04** LLM Gateway 计量契约重建（2 PD）
+  描述：旧 `meteredLlmCall` 草稿已删除；按 `backend/services/llm-gateway-spec.md`、`cross-cutting/quota-billing.md` 和 `backend/data/repository-and-transaction-contract.md` 重建 LLM usage DTO、UsageRepository、`meteredLlmCall` 入口与 mock provider 测试样板。
   依赖：M1.A.03
-  DoD：`pnpm db:migrate` 落表；`pnpm db:rollback` 回滚成功
-  风险：已决策选 Drizzle ORM + drizzle-kit；AGE Cypher / RLS session setup / 少量 PG 特性通过受控 raw SQL 封装在白名单模块，业务层统一走 typed Repository / Service 方法
+  DoD：核心单测覆盖成功记账、partial_failed 记账、跨项目 chapter 归因拒绝、跨月 bucket、usage ledger 写入失败阻断业务，并对齐真实 PG Repository / service facade 形态。
+  风险：真实 provider streaming 与 PG 事务边界仍在 M1.A.12 / M1.A.05 落地。
 
-- [ ] **M1.A.05** Auth Service（3 PD）
-  描述：注册（邮箱验证邮件用 Maildev mock）+ 登录（邮箱或用户名）+ argon2 密码 hash + Session cookie + CSRF middleware；session 存 Valkey
-  依赖：M1.A.04
-  DoD：注册 → 邮件验证 → 登录三接口可调；session cookie HttpOnly + SameSite=Lax；伪造 CSRF 被拒；单测覆盖率 ≥ 70%
-  风险：邮件服务 Phase 1 用 Maildev，prod 切真 SMTP 留 M5
+- [ ] **M1.A.05** Drizzle typed schema + PG Repository（3 PD）
+  描述：把 `0001_business_foundation.sql` 映射到 Drizzle typed schema；按 `backend/data/repository-and-transaction-contract.md` 实现 users / tenants / projects / chapters / usage ledger / EventStore / idempotency 的 PG Repository、`withTenantTransaction`、`withSystemTransaction` 与 raw SQL 白名单，并在事务边界设置 `app.tenant_id` / `app.user_id`。
+  依赖：M1.A.02 / M1.A.03 / M1.A.04
+  DoD：Repository 集成测试在真实 PG 上通过；跨租户查询返空；usage event 禁 UPDATE / DELETE；handler 不直接 import db client；`idempotency_keys` 覆盖同 key 同 hash replay、同 key 不同 hash 冲突、processing 并发检测、failed_retryable 可重试；`pnpm db:migrate && pnpm db:check && pnpm db:rollback` 可验证。
+  风险：AGE / RLS / trigger 属于 PG 特性，业务层禁止散写 raw SQL，只允许在 repository 白名单模块封装。
 
-- [ ] **M1.A.06** RLS + tenant 注入（1 PD）
-  描述：每张业务表加 `tenant_id` + RLS policy；Hono middleware 鉴权后 `SET LOCAL app.tenant_id = $session.tenant_id`
+- [ ] **M1.A.06** Hono 错误码 / trace / 日志契约（2 PD）
+  描述：在现有 `/healthz` 基础上补 `request_id` / `trace_id` middleware、结构化 JSON logger、HTTP status / `error_code` / 状态枚举分层、`AppError(code, params, httpStatus, logMessage?)`、全局 `app.onError`，并按 `backend/data/repository-and-transaction-contract.md` 固定 Hono 请求管线顺序。
+  依赖：M1.A.01
+  DoD：成功响应包裹 `data/meta`；错误响应只含 `error_code` / `params` / `request_id` / `trace_id`；HTTP status、业务 status、SSE stage / completion_status 不混用；后端日志含 `api.request_started/completed/failed`；非 GET / HEAD 写请求在 parse 后计算 `request_hash` 并交给 service facade 处理幂等；不把中文 logMessage 返回前端。
+  风险：完整 i18n 后移，但错误码稳定与 API 不返回中文从本任务开始强制。
+
+- [ ] **M1.A.07** NextAuth/Auth.js 接入边界 + 默认 tenant bootstrap（2 PD）
+  描述：接 Auth.js/NextAuth Drizzle Adapter 与 dev-only Credentials Provider；本项目不接第三方 OAuth，不自研注册、密码 hash、邮箱验证、找回密码或 session 生命周期。Auth boundary 在每次解析 session 后调用 `ensureDefaultTenant(user)`，并把 session user 映射为 `TenantContext`。
+  依赖：M1.A.05 / M1.A.06
+  DoD：dev credentials 只在非生产环境可用，生产检测到开启必须启动失败；真实 session cookie 登录 / 登出可用；`GET /api/v1/auth/me` 返回 user / tenant / features，重复首次登录不会创建重复 tenant；未登录或过期 session 返回 `auth.session_expired`；非 GET / HEAD 写请求缺失或错误 CSRF 返回 `auth.csrf_invalid`；业务 DTO 不接受前端伪造的 `tenant_id` / `user_id`，跨租户资源按 404 处理；集成测试覆盖未登录、session 过期、重复登录幂等、CSRF 失败和伪造 tenant。
+  风险：正式生产登录 provider 后移；M1 只用 dev-only credentials 打通真实 cookie / CSRF / tenant 边界。
+
+- [ ] **M1.A.08** Project / Chapter HTTP API（3 PD）
+  描述：实现 `/api/v1/projects`、`/api/v1/projects/{id}`、`/api/v1/projects/{project_id}/chapters`、`/api/v1/chapters/{chapter_id}`，复用 PG Repository、service facade / Unit of Work 与统一错误契约。
+  依赖：M1.A.05 / M1.A.06 / M1.A.07 / M1.A.10 / M1.A.11 createRepo 子能力
+  DoD：创建项目同步创建 Gitea 仓库并写入 `projects.git_repo_path`；创建项目、列项目、创建章节、读章节、列章节 API 集成测试通过；跨租户 GET 像不存在一样返回 404；所有写入带 `TenantContext`。
+  风险：M1 不做完整模板编辑，只保留 5 个默认模板常量。
+
+- [ ] **M1.A.09** 章节状态机 + L2 草稿保存接口（3 PD）
+  描述：实现 6 态章节状态机、`draft_substate`、`PATCH /api/v1/chapters/{id}/draft`、draft_revision 冲突、5s 静默 / 60s 强制 / beforeunload 三类前端保存入口的服务端契约。
+  依赖：M1.A.08 / M1.A.10
+  DoD：合法 transition 单测全过；非法 transition 返回 `chapter.invalid_transition`；draft revision 冲突返回 409 + current；状态变化写 EventStore。
+  风险：高频草稿写入不能影响章节主 `revision`，二者按 data-model.md 分离。
+
+- [ ] **M1.A.10** EventStore 最小 append / list（2 PD）
+  描述：落 `event_store` / `snapshots` 表与 `append(event)` / `listEvents(filter)`；M1 不做完整 replay/deserializer，只保证审计流水可查。
   依赖：M1.A.05
-  DoD：故意伪造跨租户查询返 0 行；ORM Repository 层禁直接 raw SQL（lint 规则）
-  风险：—
+  DoD：append `chapter.status_changed` / `llm.stream_completed` / `agent.task_completed` 示例事件；同 stream revision 单调递增；按 entity_ref / project / trace 可查询。
+  风险：事件命名必须遵守 eventstore-spec.md；payload 类型先用受控 JSONB，后续再补严格 schema registry。
 
-- [ ] **M1.A.07** EventStore 表 + 基础接口（2 PD）
-  描述：建 event_store + snapshots 表（按 eventstore-spec.md §3）；实现 `append(event)` / `listEvents(filter)` 接口；不做 deserializer / replay（M2）
-  依赖：M1.A.04
-  DoD：append 一条 `chapter.metadata_updated` 事件；listEvents 按 entity_ref 拉到；性能 append < 5ms p95
-  风险：—
+- [ ] **M1.A.11** Gitea client + 章节版本 publish（3 PD）
+  描述：封装 `GiteaClient`（createRepo / commit / tag / listVersions / getVersion / diff / revert）。`createRepo` 子能力必须先供 `POST /projects` 使用；章节 publish 写 commit 并登记 `chapter_versions`。
+  依赖：M1.A.02 / M1.A.05 / M1.A.06 / M1.A.10；Gitea admin token ready；publish/list/diff/revert 子能力依赖 M1.A.08
+  DoD：创建 project 后 Gitea 自动建仓并写入 `projects.git_repo_path`；发布章节产生 git commit 与 `chapter.published` 事件；版本列表可查询。
+  风险：Gitea API 限流和失败重试必须集中在 client 内，不让业务层直接拼 HTTP。
 
-- [ ] **M1.A.08** Project CRUD（2 PD）
-  描述：projects 表 + POST/GET/PATCH/DELETE /projects；含 5 题材模板硬编码常量；guidance_level / auto_advance 字段
-  依赖：M1.A.06
-  DoD：CRUD 4 接口 e2e 通过；跨租户 GET 拿不到他人 project
-  风险：—
+- [ ] **M1.A.12** LLM Gateway 简化版 + DeepSeek/mock streaming（3 PD）
+  描述：`callStream({ task_kind, messages, model? })` 输出 SSE chunk；M1 先支持 mock provider + DeepSeek OpenAI-compatible adapter；基础 429 / 网络错误 retry 1 次；完整五层兜底留 M3。
+  依赖：M1.A.04 / M1.A.06 / M1.A.10；DeepSeek key ready
+  DoD：SSE chunk 协议符合 m1-api-contract.md；usage 字段写 `llm_usage_events` 和 EventStore；provider 失败返回稳定错误码；mock provider 可用于 e2e。
+  风险：真实 key 未就绪时先用 mock 推进端到端；DeepSeek `prompt_cache_hit_tokens` 需保留字段映射。
 
-- [ ] **M1.A.09** OUTLINE / RULES 简化 CRUD（2 PD）
-  描述：outlines / volumes / rules / plotlines 4 张表 + 字段级 PATCH 接口（W+ 行级乐观锁，按 `cross-cutting/concurrency-w-plus.md`）；Phase 1 M1 仅需基础 CRUD
-  依赖：M1.A.07 / M1.A.08
-  DoD：PATCH 带 revision 冲突返 409 + 当前行；无 revision 字段时拒绝
-  风险：—
-
-- [ ] **M1.A.10** Chapter 表 + L2 草稿接口（2 PD）
-  描述：chapters 表（含 draft_content_temp / draft_revision / draft_session_id / draft_updated_at）+ `PATCH /chapters/{id}/draft` 三层保护 L2 接口
-  依赖：M1.A.07
-  DoD：5s 静默 / 60s 强制 / beforeunload 三场景接口都能落库；冲突返 409
-  风险：—
-
-- [ ] **M1.A.11** Gitea client + 仓库 lifecycle（3 PD）
-  描述：封装 `GiteaClient`（createRepo / commit / tag / listVersions / getVersion / diff / revert）；POST /projects 同步建仓（uuid 命名）；commit message 规约 `[source] action: subject`
-  依赖：M1.A.03 / M1.A.08；Gitea admin token ready
-  DoD：创建 project 后 Gitea 自动建仓；POST /chapters/{id}/publish 写 commit；GET /chapters/{id}/versions 拉到 commit 列表
-  风险：Gitea API 限流 — 接 retry 中间件
-
-- [ ] **M1.A.12** LLM Gateway 简化版（3 PD）
-  描述：`callStream({ task_kind, messages, model? })` SSE chunk 流式；**内部用 TypeScript 原生 OpenAI-compatible adapter + fetch 调用 provider**；M1 仅接 DeepSeek 官方 OpenAI-compatible API（性价比高，便于开发期省钱）；基础 retry（429 / 网络错误指数退避）；**不做**五层兜底 / 切 provider / 完整路由表（留 M3，含家族内降级 / Kimi / GLM 接入）
-  依赖：M1.A.02；DeepSeek key ready；Node.js 原生 fetch / Web Streams 可用
-  DoD：调用返回 SSE 流；usage 字段（含 `prompt_cache_hit_tokens`）记到 EventStore `llm.stream_completed`；429 自动 retry 1 次
-  风险：key 没到位先用 mock provider（按 OpenAI-compatible request / SSE response 契约模拟）；provider 兼容细节集中封装在 ProviderAdapter，必要时后续接 LiteLLM Proxy 或 New API 类中转站作为外部 adapter
-
-### 4.2 Track B — 核心 Agent 骨架（12 PD）
+### 4.2 Track B — Agent / 工具 / 编排骨架（10 PD）
 
 - [ ] **M1.B.01** Context Orchestrator 骨架（2 PD）
-  描述：`assemble({ agent, task, project_id, chapter_id?, budget_tokens })` 装配通用基线 8 项；**不做**Layer A 4 档降级 / Layer B 运行齿轮 / 度量引擎（留 M2）
-  依赖：M1.A.07 / M1.A.09
-  DoD：返回 AssembledContext 含基线 8 项 + total_tokens；超预算返 BudgetExceededError
-  风险：—
+  描述：`assemble({ agent, task, project_id, chapter_id?, budget_tokens })` 装配 M1 通用基线；返回 `AssembledContext` 与 token 估算；不做 Layer A/B/C 完整治理。
+  依赖：M1.A.08 / M1.A.10
+  DoD：返回 items_included / items_dropped / total_tokens；超预算返回 `BudgetExceededError`；输出顺序遵守 prompt-cache-friendly assembly。
+  风险：M1 先用确定性模板 + 简单 token 估算，复杂压缩留 M2。
 
-- [ ] **M1.B.02** Director Agent 骨架（3 PD）
-  描述：INSPIRATION 阶段 Director 引导对话；简化决策（仅"进入下一阶段"判定，不含独立核验 / 反质询 / 节奏聚合）；流式输出
+- [ ] **M1.B.02** ToolRegistry 静态骨架（1 PD）
+  描述：按 `agent-tools-spec.md` 建 L1/L2/L3 静态注册表与 `AgentToolbox` 类型；M1 先验证 L3 私有工具不会进入 Agent 可见 tool list。
+  依赖：M1.A.10 / M1.B.01
+  DoD：Director / Writer / Reviewer 取到各自工具箱；GraphBuilder / Stylist 先占位；单测证明 Orchestrator raw 工具不可见。
+  风险：只做静态授权，不做 marketplace / 插件动态注册。
+
+- [ ] **M1.B.03** Director Agent 骨架（3 PD）
+  描述：INSPIRATION 阶段 Director 引导对话；M1 只做进入 OUTLINE 的用户确认，不做独立核验 / 反质询 / 节奏聚合。
+  依赖：M1.A.12 / M1.B.01 / M1.B.02
+  DoD：用户与 Director 多轮对话；用户主动确认后 project status 跳 OUTLINE；EventStore 记 `agent.task_completed`。
+  风险：Director 不直接写正文、不直接抽图谱，流程变更通过授权工具执行。
+
+- [ ] **M1.B.04** Writer Agent 骨架（2 PD）
+  描述：`POST /chapters/{id}/generate` 触发 DRAFTING.streaming → SSE chunk → 完成后草稿 / git commit；Valkey 短租约 30s 续期。
+  依赖：M1.A.09 / M1.A.11 / M1.A.12 / M1.B.01
+  DoD：单章生成跑通；客户端断开后租约按 TTL 释放；EventStore 记 `chapter.draft_started/completed`。
+  风险：流式 sequence 续传留 Phase 2，M1 用户刷新恢复。
+
+- [ ] **M1.B.05** Reviewer textual 单轮（2 PD）
+  描述：仅 textual 3 维（style / pacing / consistency_textual）；简化 ReviewReport，不做 structural 6 维与完整 evidence refs。
   依赖：M1.A.12 / M1.B.01
-  DoD：用户与 Director 多轮对话；用户主动确认后 status 跳 OUTLINE；EventStore 记 `agent.task_completed`
-  风险：—
+  DoD：审核完写 `review_reports`；返回 report summary；EventStore 记 `review.completed`。
+  风险：M1 不让 Reviewer 直接推进章节，通过 Director / 用户确认进入 APPROVED。
 
-- [ ] **M1.B.03** Writer Agent 骨架（3 PD）
-  描述：`POST /chapters/{id}/draft` 触发流式生成 → DRAFTING.streaming 状态 → SSE chunk 推前端 → 完成时 `commit` 到 git；Valkey 短租约 30s 续期
-  依赖：M1.A.10 / M1.A.11 / M1.A.12 / M1.B.01
-  DoD：单章生成跑通；中断恢复（Ctrl+C 客户端）后租约 30s 后释放；EventStore 记 `chapter.draft_started/completed`
-  风险：流式断线 sequence 续传留 Phase 2，M1 仅做基础
+### 4.3 Track C — 前端最小闭环（14 PD）
 
-- [ ] **M1.B.04** Reviewer textual 单轮（2 PD）
-  描述：仅 textual 3 维（style / pacing / consistency_textual）；简化 ReviewReport（无 evidence_refs 完整定位，仅 dimension + conclusion + summary）
-  依赖：M1.A.12 / M1.B.01
-  DoD：审核完返报告；report 写 review_reports 表；EventStore 记 `review.completed`
-  风险：—
+> 与 Track A 并行，但只做服务业务地基的 UI。完整 i18n、复杂设计系统、图谱视图和移动端 review 后移。
+> Track C 编码前统一对照 `docs/frontend/m1-frontend-contract.md`；前端不得绕过该手册直接手写 fetch、query key、SSE parser 或错误码渲染逻辑。
 
-- [ ] **M1.B.05** 章节状态机 + EventStore 事件（2 PD）
-  描述：6 态状态机 + draft_substate 转移函数；非法转移抛 `chapter.invalid_transition`；写 `chapter.status_changed` / `chapter.draft_autosaved` / `chapter.published`
-  依赖：M1.A.07 / M1.A.10
-  DoD：状态机图所有合法 transition 单测通过；非法 transition 返 409
-  风险：—
-
-### 4.3 Track C — 前端基座（19 PD）
-
-> 与 Track A 并行：Track C 第 1 周可独立推进（C.01-C.03）；从第 2 周起按需对接 A 的接口（必要时用 MSW mock）
-
-- [ ] **M1.C.01** Next.js App Router 项目（1 PD）
-  描述：apps/web Next.js 15 App Router + Tailwind + tsconfig 严格 + ESLint
+- [x] **M1.C.01** Next.js App Router smoke shell（1 PD）
+  描述：apps/web Next.js App Router、基础 layout / page / styles、生产 build 可通过。
   依赖：M1.A.01
-  DoD：`pnpm dev` 起 web；`/healthz` 页可访问
-  风险：—
+  DoD：`pnpm --filter @narrative-maestro/web build` 通过；首页能作为后续工作台挂载点。
+  风险：Tailwind / React Query / Zustand 尚未接入，留给后续 UI task。
 
-- [ ] **M1.C.02** 状态层 + i18n 骨架（2 PD）
-  描述：Zustand store（UI state） + React Query Provider + LanguageProvider（i18n 按 `cross-cutting/i18n-and-error-codes.md`）+ src/i18n/zh-CN.ts 占位 + TranslationKey 类型推导 + utils/format.ts Intl 封装
-  依赖：M1.C.01
-  DoD：`useTranslation` 在任意 client component 可用；切换 locale 同步 `<html lang>`；缺 key 编译期失败
-  风险：—
+- [ ] **M1.C.02** API client + 错误码渲染常量（2 PD）
+  描述：按 `frontend/m1-frontend-contract.md` 实现 fetch wrapper、trace_id 传递、CSRF 内存缓存、Idempotency-Key、query key 工厂、fetch-based SSE parser、错误码 / 状态枚举渲染常量、`ApiError(errorCode, params, httpStatus, requestId, traceId)`；M1 用户可见中文先用 zh-CN 常量，不接完整 LanguageProvider。
+  依赖：M1.A.06
+  DoD：后端错误响应能转成 ApiError；页面层能按错误码显示中文；API/data layer 不拼用户可见中文。
+  风险：完整 `TranslationKey` / locale 切换 UI 后移，但错误码 key 不能漂。
 
-- [ ] **M1.C.03** ApiError + 全局错误处理（1 PD）
-  描述：`src/api/errors.ts::ApiError(errorCode, params, httpStatus, requestId, traceId, logMessage?)` + 全局 fetch wrapper 生成 / 传递 `trace_id`、解析后端 `{error_code, params, request_id, trace_id}` 转 ApiError；toast 显示 `t(error.errorCode, error.params)` 并可附错误编号
-  依赖：M1.C.02 / M1.A.02
-  DoD：后端故意抛 `chapter.not_found` 前端 toast 显示中文「章节不存在」；前端日志有 `api.request_started/completed/failed`；409 冲突能读取 `current`；API 层无中文字符串
-  风险：—
+- [ ] **M1.C.03** 项目列表 + 创建项目 UI（2 PD）
+  描述：`/projects` 列表页 + 新建项目表单（标题、5 个默认模板、guidance_level、auto_advance）。
+  依赖：M1.A.08 / M1.C.02
+  DoD：创建成功跳 `/projects/{id}`；API 失败显示错误码对应文案；loading / empty / error 状态完整。
+  风险：认证 UI 可先接 dev session，真实登录页随 M1.A.07 调整。
 
-- [ ] **M1.C.04** 登录注册页 + 路由守卫（2 PD）
-  描述：`/login` `/register` `/verify-email` 页 + Session 持久化 + 中间件守卫未登录跳 /login
-  依赖：M1.A.05 / M1.C.03
-  DoD：注册 → 邮件验证 → 登录后跳 /projects；未登录访问 /projects 跳 /login
-  风险：—
+- [ ] **M1.C.04** 项目工作台外壳（2 PD）
+  描述：左侧导航（INSPIRATION / OUTLINE / RULES / WRITING / 设置）+ 右侧主区 + 顶部状态指示；M1 隐藏 KNOWLEDGE_GRAPH / IMPORT_ANALYSIS。
+  依赖：M1.C.03
+  DoD：路由切换稳定；当前阶段高亮；项目状态来自 API。
+  风险：不做 landing page，第一屏就是可用工作台。
 
-- [ ] **M1.C.05** 项目列表 + 创建（2 PD）
-  描述：`/projects` 列表页 + 新建项目流程（5 题材模板单选 + 标题 + guidance_level）
+- [ ] **M1.C.05** Director 对话 UI（2 PD）
+  描述：消息流、输入框、SSE chunk 渲染、typing indicator、用户主动“进入大纲阶段”按钮。
+  依赖：M1.B.03 / M1.C.04
+  DoD：用户输入后看到 Director 流式回复；确认后 project status 跳 OUTLINE。
+  风险：SSE 断线续传留 Phase 2，M1 手动刷新。
+
+- [ ] **M1.C.06** OUTLINE 简化工作台（2 PD）
+  描述：大纲节点增删改 + 字段级 PATCH；409 冲突 M1 只提供重新加载。
   依赖：M1.A.08 / M1.C.04
-  DoD：列表显示项目卡片；新建后跳 `/projects/{id}`
-  风险：—
+  DoD：基础大纲编辑可保存；多 tab 同改触发 409 并展示当前服务端值。
+  风险：拖拽排序和复杂树编辑可后移，先保证结构数据可写。
 
-- [ ] **M1.C.06** 项目工作台外壳（2 PD）
-  描述：左侧导航（INSPIRATION / OUTLINE / RULES / KG / WRITING / 设置）+ 右侧主区 + 顶部章节状态指示
-  依赖：M1.C.05
-  DoD：路由切换流畅；当前阶段高亮；M1 简化版 KG / IMPORT 阶段隐藏
-  风险：—
+- [ ] **M1.C.07** 章节生成 / 审阅 UI（3 PD）
+  描述：触发 Writer、fetch-based SSE 流式渲染、本地停止接收 / 刷新恢复、Reviewer textual 报告折叠面板、USER_REVIEW → APPROVED 一键确认；M1 不做真正后端暂停 / 恢复。
+  依赖：M1.B.04 / M1.B.05 / M1.C.04
+  DoD：单章从 BACKLOG 到 APPROVED 可在 UI 跑通；关键状态和错误码可见。
+  风险：局部改写、整章重写、复杂 diff 交互后移。
 
-- [ ] **M1.C.07** Director 对话 UI（2 PD）
-  描述：消息流 + 输入框 + 流式 SSE chunk 渲染（typing indicator）+ 用户主动「进入大纲阶段」按钮
-  依赖：M1.B.02 / M1.C.06
-  DoD：用户输入后看到 Director 流式回复；进入下一阶段后状态跳转
-  风险：SSE 断线重连留 Phase 2；M1 用户手动刷新即可
+### 4.4 Track D — DevOps + 验证（8 PD）
 
-- [ ] **M1.C.08** OUTLINE 工作台简化（2 PD）
-  描述：树状大纲编辑器（react-arborist 或自研拖拽）+ 字段级 PATCH 调用 + 409 冲突弹窗（M1 简化版：仅"重新加载"按钮）
-  依赖：M1.A.09 / M1.C.06
-  DoD：增删改大纲节点正常；多 tab 同改触发 409 并重载
-  风险：—
+- [x] **M1.D.01** 仓库协作模板 + 本地提交门禁（2 PD）
+  描述：PR 模板、bug / feature issue 模板、branch protection checklist、commitlint、Husky pre-commit / commit-msg、lint-staged。
+  依赖：M1.A.01
+  DoD：提交信息不合规会被 commit-msg 拒绝；staged 文件格式化 / lint；远端 branch protection 有配置清单。
+  风险：GitHub Settings 里的保护规则仍需 owner 手动启用。
 
-- [ ] **M1.C.09** 章节生成 UI（3 PD）
-  描述：触发 Writer / 流式渲染 / 暂停 / 恢复 / 重写（局部 / 整章）；底部三按钮工具栏（章节状态机驱动）
-  依赖：M1.B.03 / M1.B.05 / M1.C.06
-  DoD：触发后流式渲染；暂停后保留已生成；恢复继续；EventStore 时间线可见
-  风险：—
+- [x] **M1.D.02** CI build + 真实 integration 入口（2 PD）
+  描述：GitHub Actions 跑 format/typecheck/lint/test/integration/build/runtime smoke；新增 `tests/integration/api-healthz.test.ts` 防止集成测试空跑。
+  依赖：M1.A.01 / M1.C.01
+  DoD：`pnpm verify`、`pnpm test:integration`、`pnpm build` 本地通过；CI 执行 build。
+  风险：Playwright e2e、覆盖率阈值、自定义 i18n/raw SQL lint 规则后续补。
 
-- [ ] **M1.C.10** 章节审阅 + Reviewer 报告（2 PD）
-  描述：审阅区折叠面板显示 Reviewer textual 3 维报告；USER_REVIEW → APPROVED 一键确认 + 二次确认弹窗
-  依赖：M1.B.04 / M1.B.05 / M1.C.09
-  DoD：用户确认后 status 跳 APPROVED；EventStore 记 `chapter.approved`
-  风险：—
+- [ ] **M1.D.03** Dev services 实机验收与 README（1 PD）
+  描述：fresh clone 后 `pnpm install && pnpm dev:services && pnpm db:migrate && pnpm db:check`，补 Gitea admin token / reset 流程说明。
+  依赖：M1.A.02 / M1.A.05
+  DoD：PG / AGE / Valkey / Gitea / Maildev 均可启动；migration 和 rollback 在本地真实服务通过。
+  风险：当前 Codex 沙箱可能不能直接启动 Docker；需要在用户本机或可用 dev 环境验收。
 
-### 4.4 Track D — DevOps + 测试（8 PD）
-
-- [ ] **M1.D.01** GitHub 仓库初始化（1 PD）
-  描述：建仓 + main 保护（必须 PR + 至少 1 review + CI 通过）+ PR / issue 模板 + commitlint（按 git-workflow.md：feat/fix/docs/style/refactor/test/chore + scope）
-  依赖：—
-  DoD：试 push 直接 main 被拒；PR 模板自动加载；commit message 不符合 commitlint 拒绝
-  风险：—
-
-- [ ] **M1.D.02** docker-compose 一键启动（2 PD）
-  描述：根 docker-compose.dev.yml（PG / AGE / Valkey / Gitea / Maildev / API / Web）+ scripts/dev-up.sh + scripts/dev-reset.sh（清数据库）
-  依赖：M1.A.03
-  DoD：fresh clone 后 `pnpm install && scripts/dev-up.sh` 5 分钟内全栈起来
-  风险：—
-
-- [ ] **M1.D.03** GitHub Actions CI（2 PD）
-  描述：PR 触发 → pnpm install + tsc + eslint + 后端单测 + 前端单测 + 构建；merge main 触发可选 staging 部署（Phase 1 staging 留 M5，M1 只到构建）
-  依赖：M1.D.01 / M1.A.01 / M1.C.01
-  DoD：PR 上 CI 全绿才能 merge；故意 lint 错误 PR 被阻断
-  风险：—
-
-- [ ] **M1.D.04** 端到端冒烟用例（3 PD）
-  描述：Playwright e2e：注册 → 验证邮件 → 登录 → 创建项目 → 与 Director 对话 → 提交大纲 → 触发 WRITING → 审核通过 → APPROVED；运行在 docker-compose 起的环境
+- [ ] **M1.D.04** M1 Playwright 端到端冒烟（3 PD）
+  描述：dev session 登录 → 创建项目 → Director 对话 → 提交大纲 → 触发 WRITING → Reviewer textual → APPROVED；LLM 使用 mock provider。
   依赖：M1 全部完成
-  DoD：CI 中 e2e 任务跑通；任何一步失败明确报错
-  风险：LLM mock provider vs 真 key — Phase 1 M1 e2e 用 mock 保证稳定，真 key 联调单独手测
+  DoD：CI 或本地 dev 服务中 e2e 跑通；失败时能定位到 API / SSE / Agent / UI 哪层。
+  风险：真 provider 联调单独手测，M1 e2e 以 mock 稳定性优先。
 
 ### 4.5 M1 验收标准（Definition of Done）
 
 - 所有 task 状态 `[x]`，对应 PR 已合主干
-- `pnpm typecheck && pnpm lint && pnpm test` 在 main 分支全绿
+- `pnpm verify && pnpm test:integration && pnpm build` 在 main 分支全绿
 - e2e 冒烟用例（M1.D.04）CI 跑通
-- 单测覆盖率：核心模块（Auth / EventStore / Gitea client / Agent 骨架）≥ 70%
-- 手动验收：fresh 环境 docker-compose 起，单人完整跑通注册 → APPROVED 路径，无阻塞错误
+- 单测覆盖率：核心模块（TenantContext / Project / Chapter / usage ledger / EventStore / Gitea client / Agent 骨架）≥ 70%
+- 手动验收：fresh 环境 docker-compose 起，单人完整跑通登录态 / 默认租户 → APPROVED 路径，无阻塞错误
 - `progress.md` 追加 M1 完成条目；本文档更新对应任务状态
 
 ---
 
 ## 5. M2 PoR — 完整审核 + 图谱（50 PD / 5 周）
 
-> **目标**：把 M1 的"简化"项补齐 — Reviewer 9 维分层两轮 / GraphBuilder pending 增量 / 图谱可视化 / KG 工作台 / 用户介入路径
+> **目标**：把 M1 的"简化"项补齐 — Reviewer 9 维分层两轮 / GraphBuilder pending 增量 / 图谱可视化 / KNOWLEDGE_GRAPH 工作台 / 用户介入路径
 >
 > 临近启动时（M1 完成 80% 时）按 §4 模板细化到任务粒度
 
@@ -409,10 +415,10 @@ Track 标识：
 | M2.B.05 | Director 独立核验（resolveEvidence + computeMetrics + 反质询 + 熔断器） | 4 PD | M2.B.04 |
 | M2.B.06 | Story Arc 摘要（Reviewer 自动标注 + Arc 结束生成 + 中途增量） | 3 PD | M2.B.03 |
 | M2.C.01 | 图谱可视化页（sigma.js + graphology 静态力导向 + 节点点击 / 邻居高亮 / 搜索定位 / 回跳大纲或章节） | 4 PD | M2.A.05 |
-| M2.C.02 | KG 阶段完整工作台（卷结构 / plotline / 人物 / 势力 4 区块）— 完全只读 | 3 PD | M2.A.05 |
+| M2.C.02 | KNOWLEDGE_GRAPH 阶段完整工作台（卷结构 / plotline / 人物 / 势力 4 区块）— 完全只读 | 3 PD | M2.A.05 |
 | M2.C.03 | Reviewer 9 维报告渲染 + 折叠面板 + 证据点击跳源头 | 3 PD | M2.B.02 |
 | M2.C.04 | 用户介入路径 UI（手动换模型 / 跳过 / 稍后重试 + Director 决策入口） | 2 PD | M2.B.05 |
-| M2.D.01 | M2 e2e 用例追加（含 KG 阶段 + 9 维审核） | 2 PD | 全部 |
+| M2.D.01 | M2 e2e 用例追加（含 KNOWLEDGE_GRAPH 阶段 + 9 维审核） | 2 PD | 全部 |
 
 **M2 DoD**：9 维报告产出稳定；图谱抽取后 pending → Reviewer → 用户确认 → merge 主图谱链路通；Story Arc 摘要触发 + 装配验证
 
@@ -518,7 +524,7 @@ Track 标识：
 在每个 `[ ]` task 前补 owner + 起始日：
 
 ```
-- [→] M1.A.05 Auth Service（@alice / 2026-04-29 起 / 3 PD）
+- [→] M1.A.05 Drizzle typed schema + PG Repository（@alice / 2026-05-20 起 / 3 PD）
 ```
 
 ### 9.3 阻塞上报模板
@@ -576,34 +582,36 @@ Track 标识：
 
 ```
 W1 (起跑)
-  Track A: A.01 → (A.02 / A.03)
-            A.03 → A.04
+  Track A: A.01 → A.02 → (A.03 / A.04)
   Track C: C.01 (与 A.01 并行)
-  Track D: D.01 (Day 1) → D.02
+  Track D: D.01 / D.02
 
 W2 (基座成型)
-  Track A: A.04 → A.05 → A.06
-            A.04 → A.07 / A.08
-  Track B: B.01 (依赖 A.07)
-  Track C: C.02 → C.03 (依赖 A.02 错误码契约)
-  Track D: D.03 (依赖 A.01 / C.01)
+  Track A: A.05 → A.06 → A.07
+            A.05 → A.10
+  Track C: C.02 (依赖 A.06)
+  Track D: D.03 (依赖 A.02/A.05)
 
 W3 (业务表 + Gitea/LLM)
-  Track A: A.09 / A.10 / A.11 / A.12
-  Track C: C.04 → C.05 → C.06
+  Track A: A.08 → A.09
+            A.11 / A.12
+  Track B: B.01 (依赖 A.08/A.10)
+            B.02 (依赖 B.01/A.10)
+  Track C: C.03 → C.04
 
 W4 (Agent + 业务 UI)
-  Track B: B.02 (依赖 A.12+B.01) / B.03 (依赖 A.10+A.11+A.12+B.01)
-  Track C: C.07 (依赖 B.02) / C.08 (依赖 A.09)
+  Track B: B.03 (依赖 A.12+B.01+B.02)
+            B.04 (依赖 A.09+A.11+A.12+B.01)
+  Track C: C.05 (依赖 B.03) / C.06 (依赖 A.08)
 
 W5 (审核 + 收尾 UI)
-  Track B: B.04 / B.05
-  Track C: C.09 (依赖 B.03) / C.10 (依赖 B.04+B.05)
+  Track B: B.05
+  Track C: C.07 (依赖 B.04+B.05)
 
 W6 (联调 + 冒烟)
   Track D: D.04 (依赖 M1 全部)
   全员: bug 修复 + DoD 验收
 ```
 
-> 关键路径：A.01 → A.04 → A.07 → B.01 → B.03 → C.09 → D.04（共约 16 PD 串行最长链）
+> 关键路径：A.01 → A.02 → A.05 → A.06/A.07 → A.08 → A.09 → B.04/B.05 → C.07 → D.04（共约 18 PD 串行最长链）
 > 缓冲位：W6 留出 1 周专门吸收延迟与 bug 修复

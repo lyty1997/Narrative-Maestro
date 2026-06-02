@@ -9,8 +9,8 @@ if [[ ! -f .env ]]; then
   echo "Created .env from .env.example"
 fi
 
-docker compose --env-file .env -f docker-compose.dev.yml up -d postgres valkey gitea maildev
-docker compose --env-file .env -f docker-compose.dev.yml ps
+docker compose --env-file .env -f deploy/docker-compose.dev.yml up -d postgres valkey gitea maildev
+docker compose --env-file .env -f deploy/docker-compose.dev.yml ps
 
 echo
 echo "Dev services are starting. Run 'pnpm db:check' after health checks settle."

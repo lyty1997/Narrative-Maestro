@@ -5,11 +5,14 @@ CREATE EXTENSION IF NOT EXISTS citext;
 CREATE EXTENSION IF NOT EXISTS age;
 
 CREATE TYPE tenant_role AS ENUM ('owner');
+-- project_status 的取值必须与契约真相源 m1-api-contract.md §8.1 的 ProjectStatus 完全一致
+-- （含 ALLOWED_PROJECT_TRANSITIONS / PROJECT_INITIAL_STATES）。A.05 落 Drizzle enum 时补一条
+-- 「Drizzle enum == 本 migration enum == 契约 ProjectStatus」自动一致性测试，防跨层再漂。
 CREATE TYPE project_status AS ENUM (
   'INSPIRATION',
   'OUTLINE',
   'RULES',
-  'KG',
+  'KNOWLEDGE_GRAPH',
   'WRITING',
   'COMPLETED',
   'ONBOARDING',
@@ -21,6 +24,7 @@ CREATE TYPE draft_substate AS ENUM ('streaming', 'paused', 'done');
 CREATE TYPE llm_call_status AS ENUM ('succeeded', 'failed', 'partial_failed');
 CREATE TYPE quota_scope AS ENUM ('user', 'project');
 CREATE TYPE currency_code AS ENUM ('CNY');
+CREATE TYPE idempotency_status AS ENUM ('processing', 'succeeded', 'failed_retryable', 'failed_final');
 
 -- NextAuth / Auth.js 兼容表。认证生命周期交给成熟方案，业务只消费登录后的 user_id。
 CREATE TABLE users (
@@ -87,17 +91,23 @@ CREATE TABLE projects (
   id uuid PRIMARY KEY,
   tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
   title text NOT NULL,
+  template_id text NOT NULL,
   status project_status NOT NULL DEFAULT 'INSPIRATION',
   guidance_level guidance_level NOT NULL DEFAULT 'balanced',
   auto_advance boolean NOT NULL DEFAULT false,
+  model_preferences jsonb NOT NULL DEFAULT '{}'::jsonb,
+  style_config jsonb NOT NULL DEFAULT '{}'::jsonb,
   monthly_cost_limit_microunits bigint NOT NULL DEFAULT 30000000,
   currency currency_code NOT NULL DEFAULT 'CNY',
+  git_repo_path text NOT NULL,
   deleted_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE UNIQUE INDEX projects_tenant_title_active_idx ON projects(tenant_id, title) WHERE deleted_at IS NULL;
+CREATE UNIQUE INDEX projects_git_repo_path_idx ON projects(git_repo_path);
 CREATE INDEX projects_tenant_updated_idx ON projects(tenant_id, updated_at DESC, id DESC) WHERE deleted_at IS NULL;
+CREATE INDEX projects_tenant_status_updated_idx ON projects(tenant_id, status, updated_at DESC, id DESC) WHERE deleted_at IS NULL;
 
 CREATE TABLE chapters (
   id uuid PRIMARY KEY,
@@ -178,7 +188,10 @@ CREATE TABLE quota_monthly_buckets (
   warn_threshold_reached boolean NOT NULL DEFAULT false,
   hard_limit_reached boolean NOT NULL DEFAULT false,
   recomputed_at timestamptz,
-  updated_at timestamptz NOT NULL DEFAULT now()
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  -- scope 与 project_id 必须严格对应：'project' 必带 project_id、'user' 必为 NULL，
+  -- 否则唯一索引里 coalesce(project_id, 零 uuid) 会产生语义歧义的桶。
+  CONSTRAINT quota_scope_project_match CHECK ((scope = 'project') = (project_id IS NOT NULL))
 );
 CREATE UNIQUE INDEX quota_monthly_bucket_unique_idx
   ON quota_monthly_buckets(
@@ -188,6 +201,30 @@ CREATE UNIQUE INDEX quota_monthly_bucket_unique_idx
     period_month,
     coalesce(project_id, '00000000-0000-0000-0000-000000000000'::uuid)
   );
+
+CREATE TABLE idempotency_keys (
+  id uuid PRIMARY KEY,
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  user_id uuid NOT NULL REFERENCES users(id),
+  method text NOT NULL CHECK (method IN ('POST', 'PATCH', 'DELETE')),
+  route_scope text NOT NULL CHECK (char_length(route_scope) BETWEEN 1 AND 200),
+  idempotency_key text NOT NULL CHECK (char_length(idempotency_key) BETWEEN 39 AND 128),
+  request_hash char(64) NOT NULL,
+  status idempotency_status NOT NULL,
+  response_status integer CHECK (response_status IS NULL OR response_status BETWEEN 100 AND 599),
+  response_body jsonb,
+  resource_type text,
+  resource_id uuid,
+  error_code text,
+  expires_at timestamptz NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX idempotency_keys_scope_unique_idx
+  ON idempotency_keys(tenant_id, user_id, method, route_scope, idempotency_key);
+CREATE INDEX idempotency_keys_tenant_user_status_idx
+  ON idempotency_keys(tenant_id, user_id, status, updated_at DESC);
+CREATE INDEX idempotency_keys_expires_idx ON idempotency_keys(expires_at);
 
 CREATE OR REPLACE FUNCTION prevent_llm_usage_events_update()
 RETURNS trigger
@@ -242,5 +279,11 @@ CREATE POLICY llm_usage_events_current ON llm_usage_events
 ALTER TABLE quota_monthly_buckets ENABLE ROW LEVEL SECURITY;
 ALTER TABLE quota_monthly_buckets FORCE ROW LEVEL SECURITY;
 CREATE POLICY quota_monthly_buckets_current ON quota_monthly_buckets
+  USING (tenant_id = current_setting('app.tenant_id', true)::uuid)
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true)::uuid);
+
+ALTER TABLE idempotency_keys ENABLE ROW LEVEL SECURITY;
+ALTER TABLE idempotency_keys FORCE ROW LEVEL SECURITY;
+CREATE POLICY idempotency_keys_current ON idempotency_keys
   USING (tenant_id = current_setting('app.tenant_id', true)::uuid)
   WITH CHECK (tenant_id = current_setting('app.tenant_id', true)::uuid);

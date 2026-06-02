@@ -19,7 +19,7 @@
 - 前端：React + Next.js
 - 数据层：PostgreSQL + JSONB + Apache AGE（图谱）+ Valkey（缓存）
 - 版本存储：章节正文用 Gitea（每项目一仓库，HTTP API 调用），结构化数据用 EventStore（PG 表 + 按需快照）；详见 `docs/cross-cutting/git-governance.md`
-- LLM：Phase 1 接入 DeepSeek（V3 / R1）+ Moonshot Kimi（v1-8k / 32k / 128k）+ 智谱 GLM（4 / 4-flash / 4-plus）三家中文优化模型；LLM Gateway 用 TypeScript 原生 OpenAI-compatible adapter + fetch 适配多 provider；Anthropic Codex / GPT / Gemini 留 Phase 2 评估
+- LLM：Phase 1 接入 DeepSeek（V3 / R1）+ Moonshot Kimi（v1-8k / 32k / 128k）+ 智谱 GLM（4 / 4-flash / 4-plus）三家中文优化模型；LLM Gateway 用 TypeScript 原生 OpenAI-compatible adapter + fetch 适配多 provider；Anthropic Claude / GPT / Gemini 留 Phase 2 评估
 - 编码前查看 `codex-rules/rules/codex-workflow.md`、`codex-rules/rules/typescript-coding-rules.md` 和 `codex-rules/rules/typescript-testing-rules.md`
 - 涉及 Python 工具脚本、并发资源、Git、语言、Markdown 图或工具失败处理时，查看 `codex-rules/rules/` 下对应规范
 

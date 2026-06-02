@@ -145,7 +145,7 @@ Gateway 的重试不是盲目"再试一次"——按错误类型走**针对性�
 | **限流 (429)** | HTTP 429 + `Retry-After` header | 按 `Retry-After` 等待后重试；若 header 缺失则退避 5s | 5 |
 | **认证失败 (401 / 403)** | 鉴权错误 | 立即切换备用 key，不重试同 key | 切 key 后重试 1 次 |
 | **服务端错误 (5xx)** | provider 故障 | 切换备用 provider（中转站轮换） | 切 provider 后重试 2 次 |
-| **prompt_too_long** | 输入超模型上下文窗口 | 触发 Layer B 重型压缩 → Orchestrator 重新装配 → 重发 | 1（压缩后再发不再重试） |
+| **prompt_too_long** | 输入超模型上下文窗口 | 向**编排方**（Director / Agent Runtime）返回 `prompt_too_long` 结构化信号；由编排方按更小预算重新调用 `Orchestrator.assemble()` 后重发。Gateway **不直接回调 Orchestrator**（单向依赖约定见 `context-orchestrator-spec.md §5.1.3`） | 1（重装后再发不再重试） |
 | **content_filter / safety_block** | provider 安全策略拦截 | **不重试**——直接返回错误，由 Director 按 `../../cross-cutting/content-safety.md` 转译给用户（"本段无法生成，建议调整大纲 / 细纲"）；ContentSafetyService 辅助判定具体敏感类目 | 0 |
 | **schema 解析失败** | 期望 JSON 但返回非法 JSON / 字段缺失 | **主动纠错**：把校验错误附加到 prompt 重发，明确指出哪条字段不齐 | 2 |
 | **空响应** | 输出为空字符串 | 重试同模型同 provider 一次；仍空则降级模型 | 1 |
@@ -274,7 +274,7 @@ stop
 
 **层 4：任务切片**
 
-- Gateway 通知 Orchestrator："本次调用无法在单次内完成，请切片"
+- Gateway 向**编排方**（Director / Agent Runtime）返回 `task_slice_required` 信号："本次调用无法在单次内完成，请切片"；切片由编排方驱动 Orchestrator 重新装配，Gateway **不反向调用 Orchestrator**（单向依赖见 `context-orchestrator-spec.md §5.1.3`）
 - 切片策略由调用方决定：
   - Writer：长章节按 6.6 流式 tool 调用切多段
   - Reviewer：9 维拆 9 次单维调用，最后由 Reviewer 自己合并
@@ -318,6 +318,8 @@ Phase 1 采用**默认 + 覆盖（混合方案）**：
 ### 6.2 Phase 1 默认路由表
 
 > 模型选型原则：长文本生成走 Kimi 128k（128k 上下文 + 中文文学语感）；复杂推理走 DeepSeek reasoner（R1 系列推理能力强）；中等结构化任务走 DeepSeek chat（V3，速度 + 性价比）；轻量任务走 GLM-4-flash（最便宜）。
+
+> **路由 key 语义**（与 `context-orchestrator-spec.md §3.1` `TaskKind` / `AssemblyTemplate` 对齐）：默认按 `task_kind` 查路由；对于 `chapter_review` 任务，**按 `assembly_template` 查**（即两轮分别走 `reviewer_textual` / `reviewer_structural` 行）；对于 `graphbuilder_extract` 任务，按子段（节点段 / 关系段）查；Orchestrator 内部 LLM（主归属推断 / Story Arc 摘要 / 节奏度量解释）由 Orchestrator 在调用 Gateway 时显式传入对应 `task_kind`。详细分配规则见各 Agent spec。
 
 | 任务类型 | 默认模型 | 分层 | 理由 |
 |---|---|---|---|
@@ -475,6 +477,13 @@ interface LlmUsageEvent {
     limit: number;                   // 当前模型的 context window
     utilization: number;             // used / limit
   };
+
+  prompt_cache_diagnostics?: {        // Orchestrator 装配侧的缓存诊断；不进入 LLM prompt
+    assembly_fingerprint: string;     // 装配结构指纹，定位模板或排序抖动
+    stable_prefix_hash: string;       // 稳定前缀 hash；源内容不变时应保持不变
+    dynamic_suffix_hash: string;      // 动态后缀 hash；随用户输入 / tool_result 变化
+    cache_eligible_tokens_estimate: number; // 估算可复用前缀 token 数
+  };
   
   trace_id: string;
   error_code?: string;
@@ -491,6 +500,17 @@ interface LlmUsageEvent {
 - 用户级：跨项目累计，M1 先按月聚合
 - 时间级：M1 先按月；按日 / 按周报表后移
 - Agent 级：哪个 Agent 消耗最多
+- Cache 级：按 provider / model / task_kind 聚合 `cache_hit_tokens / input_tokens`；DeepSeek 命中率异常下降时，用 `stable_prefix_hash` 与 `assembly_fingerprint` 判断是 Orchestrator 装配抖动，还是 provider / 中转站缓存能力不足
+
+### 8.2.1 Prompt Cache 计量约束
+
+Gateway 不负责重排 messages，也不为了提高缓存命中修改 Orchestrator 的装配结果；它只做三件事：
+
+1. **透传诊断字段**：把 Orchestrator metadata 中的 `assembly_fingerprint`、`stable_prefix_hash`、`dynamic_suffix_hash`、`cache_eligible_tokens_estimate` 写入 `llm_usage_events.prompt_cache_diagnostics`。
+2. **记录实际命中**：从 provider usage 中提取 `cache_hit_tokens`。DeepSeek 使用 `prompt_cache_hit_tokens`；Kimi / GLM 当前无公开 prompt cache 字段，按 0 记录。
+3. **成本归因**：成本计算仍以 provider 实际返回 usage 为准。估算字段只用于诊断，不参与账单。
+
+若同一 `stable_prefix_hash` 在连续调用中保持不变，但 `cache_hit_tokens / input_tokens` 明显低于预期，Gateway 只记录监控信号，不自动改写 prompt；修复入口在 `context-orchestrator-spec.md §4.4` 的确定性装配规则。
 
 ### 8.3 前端展示接口
 
@@ -589,7 +609,7 @@ type LLMGatewayErrorCode =
 - **成本预警**：M1 启用项目月度成本上限（软）+ 用户月度 token 上限（按 input/output/cache_hit 分项 + 总成本 ¥ 双重统计）；日配额和用户级跨项目月度成本上限留后续
 - **健康检查**：Phase 1 实现基础心跳 + 5 分钟窗口失败计数；高级 SLA 监控留 Phase 2
 - **重试与兜底**：完整 5 层兜底链 Phase 1 必须实现；§5 层 4 任务切片 Phase 1 至少支持 Reviewer 与 GraphBuilder 切片，Writer 长章节切片可降级为"分章重试"
-- **缓存**：Phase 1 仅自动消费 DeepSeek `prompt_cache_hit_tokens` 折扣；不主动做 cache_control 优化（Kimi / GLM 当前无公开 prompt cache 接口）；高级缓存策略留 Phase 2
+- **缓存**：Phase 1 仅自动消费 DeepSeek `prompt_cache_hit_tokens` 折扣；不主动做 provider-specific `cache_control` 优化（Kimi / GLM 当前无公开 prompt cache 接口）。但 Orchestrator 必须按 `context-orchestrator-spec.md §4.4` 做 prompt-cache-friendly 确定性装配，Gateway 必须记录 cache 诊断字段；高级显式缓存策略留 Phase 2
 
 ---
 

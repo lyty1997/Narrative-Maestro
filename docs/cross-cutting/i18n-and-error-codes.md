@@ -2,15 +2,19 @@
 
 > 横切关注点 | 真相源 | 与 `../architecture.md §10.10` 顶层指针 联动
 >
-> 2026-05-11 业务优先修订：M1 不再把完整 i18n 框架作为前置工作。本文档保留为后续实现规约；M1 只强制稳定错误码和“API 不返回中文错误文案”。`LanguageProvider`、`TranslationKey` 类型驱动、ESLint 禁中文规则、完整 locale 文件与 locale 切换 UI 后移。
+> 2026-05-11 业务优先修订（**2026-05-28 review 后再次澄清**）：M1 只做两件事 —— ① 后端 `AppError(code, params)` + Hono `onError` 全局拦截，确保 **API 不返回中文 detail**；② 前端 `ApiError(errorCode, params)` + `src/api/errors.ts` 维护错误码 → zh-CN 文案**常量映射**（不是 runtime `t()`）。
+>
+> 下列条目**全部后移 Phase 2**，本文档 §1-§4 仅作 Phase 2 实现规约参考：`LanguageProvider` / `useTranslation()` 运行时、`TranslationKey` 类型驱动、`nm/no-cjk-in-data-layer` ESLint 规则、CI 双端 key 对齐校验脚本、`Intl.*` 统一封装、JSX 强制 `t()`、locale 切换 UI、第二语言文件。
+>
+> 这一收窄的目标是把 M1 错误码契约工作量控制在 1.5 PD 内（后端 1 PD + 前端 0.5 PD），把"全栈预埋"形态的 3-5 PD 增量留到真正引入第二语言时再投入。
 
 ---
 
 ## i18n 系统级策略
 
-M1 仅要求稳定错误码与 zh-CN 文案常量；完整 i18n 框架验证后再补。原先“架构预埋 + 单 locale 上线”的方案仍可作为后续实现参考，但不阻塞业务 schema、租户隔离和计量口径。
+M1 仅要求稳定错误码与 zh-CN 文案常量；完整 i18n 框架验证后再补。下文 §1-§4 描述的"架构预埋 + 单 locale 上线"方案是 **Phase 2 实现规约参考**，不在 M1 范围内、不阻塞 M1 业务 schema、租户隔离和计量口径。
 
-核心两条路线：**前端类型驱动 + 真相源**、**全栈错误码契约**（堵住业务层与后端 detail 两个常见泄漏点）。
+核心两条路线：**前端类型驱动 + 真相源**、**全栈错误码契约**（堵住业务层与后端 detail 两个常见泄漏点）。**Phase 1 只落地"全栈错误码契约"的最小子集**（结构化错误对象 + 后端不返中文 + 前端常量 lookup），其余推 Phase 2。
 
 ### 1. 前端：类型驱动 + 真相源
 
@@ -40,7 +44,7 @@ src/i18n/
 
 ### 3. 全栈错误码契约（核心：堵住两个架构裂缝）
 
-⚠️ **关键架构决策**——i18n 在 JSX 层贯彻容易，但**前端业务/API 数据层 + 后端错误响应**是两个常见架构裂缝。这两层不在 React 组件树内，没法用 `useTranslation`；若直接拼中文字符串，就会绕过 i18n 系统、Phase 2 改造时一处一处搜补。**Phase 1 必须从一开始堵住**。
+⚠️ **关键架构决策**——i18n 在 JSX 层贯彻容易，但**前端业务/API 数据层 + 后端错误响应**是两个常见架构裂缝。这两层不在 React 组件树内，没法用 `useTranslation`；若直接拼中文字符串，就会绕过 i18n 系统、Phase 2 改造时一处一处搜补。**Phase 1 只堵后端裂缝 B（API 不返中文 detail）+ 前端裂缝 A 的结构化错误对象**（`ApiError(errorCode, params)`）；裂缝 A 的中文文案在 Phase 1 走 `errors.ts` 常量 lookup，**不上 `useTranslation`**。ESLint 自定义规则、CI 双端 key 对齐脚本、`Intl.*` 封装统一推 Phase 2。
 
 **裂缝 A：前端 API client / 业务 hook 层**
 
@@ -68,14 +72,21 @@ throw new ApiError(
   409,
 );
 
-// 组件层 catch
-const { t } = useTranslation();
+// Phase 1 组件层 catch（常量 lookup）
+import { ERROR_MESSAGES } from '@/api/errors';
 try { ... } catch (e) {
-  if (e instanceof ApiError) toast.error(t(e.errorCode, e.params));
+  if (e instanceof ApiError) {
+    const tpl = ERROR_MESSAGES[e.errorCode] ?? ERROR_MESSAGES['system.unknown'];
+    toast.error(formatMessage(tpl, e.params));  // 简单占位符替换，不引入 i18n runtime
+  }
 }
+
+// Phase 2 启用 useTranslation 后改为：toast.error(t(e.errorCode, e.params))
 ```
 
-强制约束：自定义 ESLint 规则 `nm/no-cjk-in-data-layer` 在 `src/api/**` / `src/features/**/use*.ts` / `src/features/**/*Service.ts` 文件里**禁止 CJK 字符串字面量**（CI 阻断 PR）。
+**Phase 1 约束**（强约束）：`src/api/**` / `src/features/**/use*.ts` / `src/features/**/*Service.ts` 文件里**禁止拼用户可见中文字符串**——这条 M1 仅靠 code review 把关，**不上自定义 ESLint 规则**。
+
+**Phase 2 启用**：自定义 ESLint 规则 `nm/no-cjk-in-data-layer`（CI 阻断 PR）；引入第二语言时一并落地。
 
 **裂缝 B：后端 Hono 错误响应**
 
@@ -120,8 +131,31 @@ throw new AppError('chapter.not_found', { chapter_id: id }, 404);
 ```
 
 - 错误码命名规范：`{namespace}.{snake_case}`（与 EventStore 命名规范同形）
-- 错误码清单集中在 `backend/src/errors/codes.ts`（一份 `as const` 枚举），与 `src/i18n/zh-CN.ts::errors.*` 双向对齐
-- **CI 校验脚本**：扫两端 key 集合，缺一报错（防漏改）
+- 错误码清单集中在 `backend/src/errors/codes.ts`（一份 `as const` 枚举）
+- **Phase 1**：前端 `src/api/errors.ts` 维护 `ERROR_MESSAGES: Record<ErrorCode, string>` 常量映射，与后端 codes.ts 通过 code review 保持一致
+- **Phase 2 启用**：CI 校验脚本扫两端 key 集合缺一报错；前端切到 `src/i18n/zh-CN.ts::errors.*` 嵌套对象 + `TranslationKey` 类型驱动
+
+### 3.1 M1 分层错误码与状态码边界
+
+M1 允许每层有自己的错误 namespace，但跨 HTTP 返回给前端的 `error_code` 必须统一收口，不能把数据库、Gitea 或 provider 原始异常直接透出。
+
+| 层 | namespace / 字段 | 是否能进 HTTP `error_code` | 说明 |
+|---|---|---|---|
+| Frontend local | `ui.*` / local state | 否 | 只表示本地 UI 状态，如 loading / empty / conflict；不写后端。 |
+| API request | `request.*` / `auth.*` | 是 | 参数、认证、CSRF、幂等、cursor 等入站边界错误。 |
+| Domain service | `project.*` / `chapter.*` / `outline.*` / `rule.*` | 是 | 业务资源不存在、revision 冲突、状态机拒绝。 |
+| Gateway / quota | `llm.*` / `quota.*` | 是 | provider、模型路由、限额和计量错误。 |
+| Infra internal | `db.*` / `gitea.*` / `eventstore.*` | 默认否 | 主要进入结构化日志；必要时映射成 `system.*`、`gitea.unavailable` 或领域错误。 |
+| System fallback | `system.*` | 是 | 未预期错误、依赖不可用等兜底。 |
+
+状态码 / 状态枚举与错误码分开：
+
+- HTTP status 表示传输层结果，例如 200 / 400 / 409 / 503。
+- `error_code` 表示失败原因，例如 `request.idempotency_conflict`。
+- 业务 `status` / `stage` / `completion_status` 表示当前进度或资源状态，例如 `chapter.status=REVIEWING`、`idempotency.status=processing`、SSE `completion_status=failed`。
+- 前端按钮可用性和导航高亮看业务 status；错误文案看 error_code；fetch 分支看 HTTP status。
+
+M1 新增错误码必须同时更新：`backend/api/m1-api-contract.md §9`、shared error enum、前端 zh-CN 常量和必要的集成测试。新增业务状态必须同时更新对应数据模型 enum / shared zod enum / 前端状态映射。
 
 ### 4. 错误码样例（本项目实际场景）
 
@@ -138,24 +172,34 @@ throw new AppError('chapter.not_found', { chapter_id: id }, 404);
 | `extension.disabled_by_circuit_breaker` | 423 | 扩展熔断（`stylist-spec §2.7.4`） |
 | `content_safety.blocked` | 422 | ContentSafetyService L1 / L3 拦截（§8.9） |
 | `auth.session_expired` | 401 | session 过期 |
+| `request.idempotency_required` | 400 | 写请求缺少 `Idempotency-Key` |
+| `request.idempotency_conflict` | 409 | 同一幂等 key 被不同 request_hash 复用 |
+| `request.idempotency_in_progress` | 409 | 同一幂等请求仍在执行中 |
 | `system.unknown` | 500 | 兜底（未识别异常） |
 
 ### 5. Phase 1 范围划线
 
 | 项 | Phase 1 | Phase 2 |
 |---|---|---|
-| zh-CN 真相源 + `TranslationKey` 类型驱动 | ✅ | — |
-| 全栈错误码契约（前端 ApiError + 后端 AppError） | ✅ | — |
-| `nm/no-cjk-in-data-layer` ESLint 规则 + CI 前后端 key 对齐校验 | ✅ | — |
-| `Intl.*` 格式化统一封装在 `utils/format.ts` | ✅ | — |
-| `LanguageProvider` + `useTranslation` 运行时 | ✅ 上线但仅 zh-CN | — |
-| Locale 切换 UI（用户可选语言） | ❌ 不暴露 | ✅ 启用 |
+| 后端 `AppError(code, params, httpStatus, logMessage?)` + Hono `onError` 全局拦截 | ✅ | — |
+| 后端 API **不返回中文 detail**（只返 `error_code` + `params` + `request_id` + `trace_id`） | ✅ | — |
+| 前端 `ApiError(errorCode, params, httpStatus)` 结构化错误对象 | ✅ | — |
+| 前端 `src/api/errors.ts` 错误码 → zh-CN 文案**常量 lookup** | ✅ | — |
+| `src/i18n/zh-CN.ts` 嵌套对象真相源 + `TranslationKey` 类型驱动 | ❌ | ✅ 引入第二语言时启用 |
+| `nm/no-cjk-in-data-layer` ESLint 自定义规则 + CI 双端 key 对齐脚本 | ❌ | ✅ 启用 |
+| `Intl.*` 格式化统一封装在 `utils/format.ts` | ❌（M1 散用 `Intl.DateTimeFormat`） | ✅ 启用 |
+| `LanguageProvider` + `useTranslation()` runtime | ❌ | ✅ 启用 |
+| JSX 强制 `t('ui.button.save')` 替代 `<button>保存</button>` | ❌（M1 直接写中文） | ✅ 启用 |
+| Locale 切换 UI（用户可选语言） | ❌ | ✅ 启用 |
 | 第二语言（en / zh-TW / 其他） | ❌ | ✅ 加文件即可 |
 | 邮件 / 推送通知模板多 locale | ❌（中文硬编码） | ✅ 拆模板 |
 | RTL 语言（阿拉伯语 / 希伯来语） | ❌ | ✅ 评估 |
 | 农历日期 / 货币符号 / 数字千分位本地化 | ❌（zh-CN 默认） | ✅ |
 
-**Phase 1 强约束**：所有用户面向文案必须走 `t()`——`<button>保存</button>` ❌，`<button>{t('ui.button.save')}</button>` ✅。是预埋成本，但 Phase 2 加 locale 时收益极大。
+**Phase 1 约束**：
+- 后端任何 HTTP 响应 body 禁止出现中文（含 `detail` / `message` / 错误描述），违反走 code review 把关；
+- 前端 `src/api/**` / `src/features/**/use*.ts` / `src/features/**/*Service.ts` 三类文件禁止拼用户可见中文，违反走 code review 把关（ESLint 自定义规则 Phase 2 启用后由 CI 兜底）；
+- 用户可见 JSX 文案 Phase 1 直接写中文字符串可接受，**但所有错误展示必须走 `errors.ts` 常量 lookup**（让 Phase 2 切 `t()` 时改 50 处而非 500 处）。
 
 ---
 

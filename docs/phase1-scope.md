@@ -33,7 +33,7 @@
 
 - **验证 PMF**：用户是否真的用 Narrative Maestro 完成了一部完整作品
 - **收集真实使用模式**：哪些功能被高频使用 / 哪些被忽略 / 在哪一步用户流失
-- **打磨核心流程**：INSPIRATION → OUTLINE → KG → WRITING → APPROVED 的端到端流畅度
+- **打磨核心流程**：INSPIRATION → OUTLINE → KNOWLEDGE_GRAPH → WRITING → APPROVED 的端到端流畅度
 - **校准成本模型**：粗略生成大纲 + 细纲 + 单章的 token 消耗，为收费定价提供依据
 
 ### 1.3 不做的事
@@ -70,7 +70,7 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 
 ### M1：单用户单项目最小闭环
 
-**能做什么**：注册 → 创建项目 → INSPIRATION 与 Director 对话 → 简化 OUTLINE → 跳过 KG → WRITING 单章 → 简化 Reviewer → APPROVED
+**能做什么**：注册 → 创建项目 → INSPIRATION 与 Director 对话 → 简化 OUTLINE → 跳过 KNOWLEDGE_GRAPH → WRITING 单章 → 简化 Reviewer → APPROVED
 
 **简化项**：
 - Reviewer 仅 textual 轮（structural 留 M2）
@@ -205,7 +205,7 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 
 ### 5.2 项目生命周期
 
-- [x] 项目状态机（INSPIRATION / OUTLINE / RULES / KG / WRITING / COMPLETED / ONBOARDING / IMPORT_ANALYSIS）
+- [x] 项目状态机（INSPIRATION / OUTLINE / RULES / KNOWLEDGE_GRAPH / WRITING / COMPLETED / ONBOARDING / IMPORT_ANALYSIS）
 - [x] 章节状态机 6 态 + draft_substate
 - [x] guidance_level（话术档位 guided/balanced/autonomous）+ auto_advance（流程开关）正交
 - [x] 项目模板系统：硬编码 5 个默认模板（玄幻 / 仙侠 / 都市 / 历史穿越 / 现代言情甜宠），不开放编辑
@@ -238,7 +238,7 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
   - 前端 toast「Stylist polish 校验失败，已使用原 DRAFT 继续」+ billing 标注 `polish_failed: true`（不阻塞主流程，不弹用户介入对话框）
   - 熔断器：本项目内连续 3 次失败（F1+F2 合并计数）→ 自动禁用 + 前端横幅 + 用户手动重启
   - 失败的 polish 调用照常计费（与降级实价计费哲学一致）
-- [x] EventStore 事件（新命名规范见 `eventstore-spec.md §4.6.1` 与 §5）：`stylist.polish_rejected`（reason + retry_attempts）/ `extension.disabled_by_circuit_breaker`
+- [x] EventStore 事件（新命名规范见 `eventstore-spec.md §4.7` 与 §5）：`stylist.polish_rejected`（reason + retry_attempts）/ `extension.disabled_by_circuit_breaker`
 
 ### 5.6 图谱抽取（GraphBuilder）
 
@@ -290,7 +290,7 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 - [x] 版本历史前端页面（list / restore / diff）
 - [x] 版本历史 API（薄封装 git）：`GET /chapters/{id}/versions`、`GET /chapters/{id}/versions/{sha}`、`GET /chapters/{id}/diff?base=&head=`、`POST /chapters/{id}/revert`
 - [x] 章节作者编辑能力（一等公民）：L1 localStorage 暂存 + L2 服务端草稿字段 + L3 用户主动 commit；多 tab 走 `draft_revision` 独立乐观锁；详见 `frontend/editor-and-author-mode.md`
-- [x] EventStore 跨存储一致性：idempotency_key + content_hash 双层去重（重试不产生孤立 commit）；后台 reconciler 月度兜底；详见 `eventstore-spec.md §8`
+- [x] EventStore 跨存储一致性：PG `idempotency_keys` + `request_hash` + `content_hash` 三层保护（重试不产生重复业务记录或孤立 commit）；后台 reconciler 月度兜底；详见 `eventstore-spec.md §8`
 - [x] 章节正文草稿 L1 增强：保留所有未同步草稿 + 同步失败永久保留；已 commit 到 git 的草稿 7 天后自动清理；用户主动导出的 .md 文件不在缓存范围
 - [x] EventStore 完整 schema（含 tenant_id / kind_version / actor_id / trace_id）+ 35+ 事件 kind 命名空间目录 + Schema 演进策略（双向兼容 + versioned deserializer）+ 查询 API；详见 `eventstore-spec.md`
 - [x] **Gitea 治理**（git 操作对用户完全不可见）：仓库 lifecycle（POST /projects 同步建 + uuid 命名 + 不随项目改名）/ Phase 1 仅 main 分支 / commit 规约 `[source] action: subject`（5 source × 5 action）/ 自动 tag（章节 APPROVED 与卷 COMPLETED）/ 用户不能 git push / 备份策略（每日 git bundle 增量 + 每周全量；RPO 24h / RTO 4h）/ Phase 1 单实例 + 备份兜底；详见 `cross-cutting/git-governance.md`

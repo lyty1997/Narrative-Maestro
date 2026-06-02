@@ -24,12 +24,15 @@ docs/
 │   │   └── stylist-spec.md
 │   ├── services/                          平台服务层
 │   │   ├── context-orchestrator-spec.md
+│   │   ├── agent-tools-spec.md
 │   │   └── llm-gateway-spec.md
 │   └── data/                              数据层
 │       ├── eventstore-spec.md
-│       └── data-model.md
+│       ├── data-model.md
+│       └── repository-and-transaction-contract.md  M1 Repository / 事务 / 请求管线手册
 │
 ├── frontend/                              前端模块
+│   ├── m1-frontend-contract.md            M1 路由 / API client / 状态 / SSE / 错误处理
 │   ├── editor-and-author-mode.md          TipTap 编辑器 + 三层草稿保护
 │   └── pwa-offline.md                     PWA 离线 + 灵感合并
 │
@@ -64,9 +67,12 @@ docs/
 | M1 API / DTO / SSE / 前后端日志契约 | `backend/api/m1-api-contract.md` |
 | Director / Writer / Reviewer / GraphBuilder / Stylist 的行为规范 | `backend/agents/<name>-spec.md` |
 | 上下文装配 / token 预算 / Layer A/B/C 治理 | `backend/services/context-orchestrator-spec.md` |
+| Agent 公共工具箱 / 独有工具箱 / Orchestrator 私有工具 | `backend/services/agent-tools-spec.md` |
 | LLM 调用 / 流式 SSE / 五层兜底 / 路由表 | `backend/services/llm-gateway-spec.md` |
 | 事件溯源 / 事件命名规范 / Schema 演进 | `backend/data/eventstore-spec.md` |
 | PG 表结构 / AGE 图 schema / Git 布局 / ERD | `backend/data/data-model.md` |
+| M1 Repository / 事务 / RLS / 幂等请求管线 | `backend/data/repository-and-transaction-contract.md` |
+| M1 前端路由 / API client / 状态 / SSE / 错误处理 | `frontend/m1-frontend-contract.md` |
 | TipTap 编辑器 / 三层草稿 / A1-A6 决议 | `frontend/editor-and-author-mode.md` |
 | PWA 离线 / Service Worker / 灵感合并 | `frontend/pwa-offline.md` |
 | 多 tab 并发 / W+ 行级乐观锁 | `cross-cutting/concurrency-w-plus.md` |
@@ -99,6 +105,8 @@ docs/
 
 - 实现某个 Agent → 对应 `backend/agents/<name>-spec.md`
 - 实现 M1 API / DTO / 前后端日志 → `backend/api/m1-api-contract.md`
+- 实现 PG Repository / 事务 / 请求管线 → `backend/data/repository-and-transaction-contract.md`
+- 实现 M1 前端路由 / API client / SSE / 错误处理 → `frontend/m1-frontend-contract.md`
 - 实现 LLM 调用 → `backend/services/llm-gateway-spec.md`
 - 写数据库迁移 → `backend/data/data-model.md` + `eventstore-spec.md`
 - 实现编辑器 → `frontend/editor-and-author-mode.md`
@@ -112,9 +120,3 @@ docs/
 - TypeScript 测试 → `codex-rules/rules/typescript-testing-rules.md`
 - 并发与资源 → `codex-rules/rules/concurrency-resource-safety.md`
 - 工具失败处理 → `codex-rules/rules/tool-failure.md`
-
-
-
-
-
-

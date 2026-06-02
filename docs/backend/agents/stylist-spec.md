@@ -208,6 +208,38 @@ F2 是确定性失败（参数不变重试结果同质），所以重试时**必
 
 `../services/llm-gateway-spec.md §6.2` 路由表为 Phase 1 的 Stylist 加默认值 `extension_stylist → sonnet-4-6`。
 
+### 2.9 扩展运行状态机
+
+每个 `(project_id, extension_id)` 组合有独立的运行态。状态字段存储在 `extension_agent_configs.status`（见 `../data/data-model.md`），由用户操作（§2.4）和熔断器（§2.7.4）驱动迁移。机器可读真相源如下：
+
+```typescript
+type ExtensionStatus = 'enabled' | 'disabled_by_user' | 'disabled_by_circuit_breaker';
+
+/**
+ * 扩展 Agent 运行状态机合法转移（机器可读真相源）。
+ * 字段定义见 ../data/data-model.md `extension_agent_configs.status`。
+ *
+ * 迁移驱动方：
+ * - enabled → disabled_by_user：用户在项目设置里关闭扩展（§2.4）
+ * - enabled → disabled_by_circuit_breaker：连续 3 次失败触发熔断（§2.7.4），同时写 EventStore `extension.disabled_by_circuit_breaker` 事件
+ * - disabled_by_user → enabled：用户在项目设置里重新启用；同时 `consecutive_failures` 重置为 0
+ * - disabled_by_circuit_breaker → enabled：用户手动重启（前端横幅入口，§2.7.4）；同时 `consecutive_failures` 重置为 0
+ * - disabled_by_circuit_breaker → disabled_by_user：用户决定永久关闭而非重启
+ *
+ * 不允许的迁移：
+ * - 任何状态 → enabled 自动发生（无系统级自动恢复，必须用户显式动作，避免坏扩展循环失败）
+ * - disabled_by_user → disabled_by_circuit_breaker（用户已禁用的扩展不会被熔断器进一步降级，熔断器只对 enabled 状态计数）
+ */
+const ALLOWED_EXTENSION_TRANSITIONS: Readonly<Record<ExtensionStatus, ReadonlyArray<ExtensionStatus>>> = {
+  enabled: ['disabled_by_user', 'disabled_by_circuit_breaker'],
+  disabled_by_user: ['enabled'],
+  disabled_by_circuit_breaker: ['enabled', 'disabled_by_user'],
+};
+
+/** 扩展首次注册时的初始状态（用户在 §2.4 启用扩展时 INSERT） */
+const EXTENSION_INITIAL_STATE: ExtensionStatus = 'enabled';
+```
+
 ---
 
 ## 3. Stylist Agent（首个扩展实例）

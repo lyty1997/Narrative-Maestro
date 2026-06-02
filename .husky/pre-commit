@@ -1,0 +1,4 @@
+pnpm exec lint-staged
+
+# 文档跨引用完整性（全语料扫描，零依赖、毫秒级）：防 spec 改名/改章节号后引用悬空
+node scripts/check-doc-links.mjs

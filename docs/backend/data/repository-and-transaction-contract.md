@@ -1,0 +1,484 @@
+# M1 Repository / Transaction / Request Pipeline 手册
+
+> 后端数据层 + API 边界 | 真相源 | 与 `data-model.md`、`eventstore-spec.md`、`../api/m1-api-contract.md`、`../../implementation-plan.md §4.1` 联动
+>
+> 本文档定义 M1.A.05 / M1.A.06 的直接编码边界：PG Repository、事务 helper、RLS session、幂等保护、Hono 请求管线、跨存储 service facade 与集成测试矩阵。
+
+---
+
+## 1. 定位
+
+`data-model.md` 定义“表长什么样”，`m1-api-contract.md` 定义“HTTP 怎么进出”，本文档定义“代码怎么把它们安全串起来”。
+
+可以把 Hono handler 理解成 syscall 入口，把 Repository 理解成内核驱动，把 PostgreSQL RLS 理解成页表权限兜底。handler 不能直接拼 SQL，也不能直接碰 Gitea / provider；它只能调用 service facade。Repository 只负责数据库事实，不负责 HTTP、cookie、CSRF 或前端文案。
+
+M1 目标：
+
+- 所有业务数据库访问都在 `withTenantTransaction(ctx, fn)` 内完成。
+- 所有业务表查询都自动处于 `SET LOCAL app.tenant_id/app.user_id` 的事务上下文中。
+- 所有写请求统一走 `Idempotency-Key` 保护。
+- 所有跨存储副作用由 service facade 编排，不能散落在 handler。
+- 所有错误统一转成 `AppError(error_code, params, httpStatus)`。
+
+---
+
+## 2. 目标代码落点
+
+```text
+apps/api/src/
+├── app.ts
+├── middleware/
+│   ├── request-context.ts        # request_id / trace_id / logger child
+│   ├── auth-boundary.ts          # Auth.js session -> TenantContext
+│   ├── csrf.ts                   # 非 GET / HEAD 校验 X-CSRF-Token
+│   └── error-handler.ts          # AppError -> HTTP error response
+└── routes/
+    ├── projects.ts
+    ├── chapters.ts
+    └── health.ts
+
+packages/core/src/
+├── db/
+│   ├── client.ts                 # postgres / drizzle 初始化
+│   ├── schema.ts                 # Drizzle typed schema
+│   ├── transaction.ts            # withTenantTransaction / withSystemTransaction
+│   └── raw-sql.ts                # SET LOCAL / AGE / 受控 SQL 白名单
+├── repositories/
+│   ├── idempotency-repository.ts
+│   ├── tenant-repository.ts
+│   ├── project-repository.ts
+│   ├── chapter-repository.ts
+│   ├── usage-repository.ts
+│   └── eventstore-repository.ts
+└── services/
+    ├── project-service.ts        # 创建项目 + Gitea + EventStore + 幂等
+    ├── chapter-service.ts
+    ├── auth-service.ts           # ensureDefaultTenant
+    └── unit-of-work.ts           # 组合事务 / 幂等 / repository factory
+```
+
+M1 可以按任务逐步创建这些目录；文件名可微调，但边界职责不能变。
+
+---
+
+## 3. 上下文对象
+
+### 3.1 RequestContext
+
+每个 HTTP request 一进 Hono 就生成：
+
+```typescript
+interface RequestContext {
+  requestId: string;
+  traceId: string;
+  startedAt: Date;
+  routeScope?: string;
+}
+```
+
+规则：
+
+- `requestId` 后端生成，单个 HTTP request 唯一。
+- `traceId` 前端优先传入，后端兜底生成；一次用户操作内可跨 HTTP / SSE / Agent / LLM 复用。
+- 结构化日志必须带 `request_id` / `trace_id`。
+
+### 3.2 TenantContext
+
+认证成功后由 Auth boundary 生成：
+
+```typescript
+interface TenantContext {
+  tenantId: TenantId;
+  userId: UserId;
+}
+```
+
+规则：
+
+- `tenantId` / `userId` 只来自 Auth.js session + `ensureDefaultTenant(user)`。
+- 前端 body、query、header 中出现 `tenant_id` / `user_id` 必须被 zod unknown-field 策略拒绝。
+- Repository 方法必须显式接收 `TenantContext` 或运行在已绑定 ctx 的 transaction 对象里。
+
+---
+
+## 4. Hono 请求管线
+
+### 4.1 全局顺序
+
+普通业务 API 固定顺序：
+
+```text
+request-context
+  -> route match
+  -> auth-boundary
+  -> csrf for non-GET/HEAD
+  -> zod parse path/query/body
+  -> routeScope + requestHash for writes
+  -> service facade / UnitOfWork
+  -> response wrapper
+  -> error-handler
+```
+
+注意：幂等不能完全放在 zod parse 之前，因为 `request_hash` 必须基于规范化后的 path params / query / body 计算。middleware 只负责校验 header 是否存在、格式是否合法；真正的 `begin/replay/complete/fail` 由 service facade 调 `IdempotencyRepository` 完成。
+
+### 4.2 Handler 模板
+
+```typescript
+app.post('/api/v1/projects', async (c) => {
+  const request = parseWithSchema(ProjectCreateRequestSchema, c);
+  const ctx = c.get('tenantContext');
+  const requestContext = c.get('requestContext');
+
+  const result = await projectService.createProject(ctx, requestContext, request, {
+    idempotencyKey: requireIdempotencyKey(c),
+    routeScope: '/api/v1/projects'
+  });
+
+  return ok(c, result);
+});
+```
+
+禁止：
+
+- handler 直接 `db.select()` / `db.execute()`。
+- handler 直接调用 Gitea / LLM provider。
+- handler 自己拼 `error_code` response。
+- handler 自己设置 `SET LOCAL app.tenant_id`。
+
+---
+
+## 5. Transaction Helper
+
+### 5.1 withTenantTransaction
+
+```typescript
+async function withTenantTransaction<T>(
+  ctx: TenantContext,
+  fn: (tx: TenantDb) => Promise<T>
+): Promise<T>;
+```
+
+职责：
+
+1. 开 PG transaction。
+2. 执行受控 raw SQL：
+   - `SET LOCAL app.tenant_id = <ctx.tenantId>`
+   - `SET LOCAL app.user_id = <ctx.userId>`
+3. 创建只绑定本 transaction 的 Repository factory。
+4. commit / rollback。
+
+`SET LOCAL` 像函数栈里的临时变量，只在当前事务内有效，事务结束自动清空，避免连接池串租户。
+
+### 5.2 TenantDb
+
+```typescript
+interface TenantDb {
+  projects: ProjectRepository;
+  chapters: ChapterRepository;
+  usage: UsageRepository;
+  idempotency: IdempotencyRepository;
+  eventStore: EventStoreRepository;
+}
+```
+
+Repository 不再单独接收裸 `db`。所有方法默认运行在同一事务和同一 RLS ctx 中。
+
+### 5.3 withSystemTransaction
+
+只允许 migration、maintenance、测试 fixture 使用：
+
+```typescript
+async function withSystemTransaction<T>(fn: (tx: SystemDb) => Promise<T>): Promise<T>;
+```
+
+普通 API、Agent、worker 不能用 `withSystemTransaction` 绕过 RLS。后台 worker 处理某个租户任务时仍必须用 `withTenantTransaction`。
+
+---
+
+## 6. Repository 边界
+
+### 6.1 通用规则
+
+- Repository 只返回 domain record 或 `null`，不返回 HTTP response。
+- 跨租户读统一返回 `null` 或空列表，不暴露“资源存在但无权访问”。
+- 写操作必须依赖数据库唯一约束和 service 层业务校验双保险。
+- Repository 抛出的数据库异常必须在 service 层映射成稳定 `AppError`。
+- Repository 方法名表达业务意图，避免暴露泛用 `update(table, patch)`。
+
+### 6.2 ProjectRepository
+
+M1 必需：
+
+```typescript
+interface ProjectRepository {
+  listProjects(input: { cursor?: Cursor; limit: number }): Promise<ProjectRecordPage>;
+  findProjectById(projectId: ProjectId): Promise<ProjectRecord | null>;
+  insertProject(input: ProjectInsert): Promise<ProjectRecord>;
+  updateProjectMetadata(projectId: ProjectId, patch: ProjectMetadataPatch): Promise<ProjectRecord | null>;
+  softDeleteProject(projectId: ProjectId): Promise<ProjectRecord | null>;
+}
+```
+
+`insertProject` 不创建 Gitea repo；它只写 PG。创建项目的跨存储顺序由 `ProjectService.createProject` 负责。
+
+### 6.3 ChapterRepository
+
+M1 必需：
+
+```typescript
+interface ChapterRepository {
+  listChapters(projectId: ProjectId, input: { cursor?: Cursor; limit: number }): Promise<ChapterRecordPage>;
+  findChapterById(chapterId: ChapterId): Promise<ChapterRecord | null>;
+  insertChapter(input: ChapterInsert): Promise<ChapterRecord>;
+  updateChapterStatus(input: ChapterStatusTransition): Promise<ChapterRecord | null>;
+  saveDraft(input: DraftSaveInput): Promise<DraftSaveResult>;
+  publishGitRef(input: ChapterPublishInput): Promise<ChapterRecord | null>;
+}
+```
+
+状态迁移合法性不由 Repository 自己猜，必须由 service 调 transition function 校验后再调用 Repository。
+
+### 6.4 UsageRepository
+
+M1 必需：
+
+```typescript
+interface UsageRepository {
+  appendUsageEvent(input: LlmUsageEventInput): Promise<LlmUsageEventRecord>;
+  upsertMonthlyBucket(delta: UsageDelta): Promise<QuotaMonthlyBucketRecord>;
+}
+```
+
+`llm_usage_events` append 失败必须让上层 LLM 调用失败。禁止 UPDATE / DELETE usage event。
+
+### 6.5 EventStoreRepository
+
+M1 必需：
+
+```typescript
+interface EventStoreRepository {
+  append(event: EventStoreAppendInput): Promise<EventStoreRecord>;
+  list(filter: EventStoreFilter): Promise<EventStoreRecord[]>;
+}
+```
+
+EventStore append 与业务表更新必须尽量放在同一 PG transaction 中。跨 Gitea 的外部副作用按 §8 处理。
+
+### 6.6 IdempotencyRepository
+
+M1 必需：
+
+```typescript
+type IdempotencyBeginResult =
+  | { kind: 'started'; record: IdempotencyRecord }
+  | { kind: 'replay_success'; responseStatus: number; responseBody: unknown }
+  | { kind: 'replay_failure'; responseStatus: number; responseBody: unknown }
+  | { kind: 'in_progress' }
+  | { kind: 'conflict' };
+
+interface IdempotencyRepository {
+  begin(input: IdempotencyBeginInput): Promise<IdempotencyBeginResult>;
+  markSucceeded(input: IdempotencySuccessInput): Promise<void>;
+  markFailedRetryable(input: IdempotencyFailureInput): Promise<void>;
+  markFailedFinal(input: IdempotencyFailureInput): Promise<void>;
+}
+```
+
+规则：
+
+- `begin` 使用唯一约束 `(tenant_id, user_id, method, route_scope, idempotency_key)`。
+- 已存在且 `request_hash` 不同：返回 `conflict`，service 映射为 `request.idempotency_conflict`。
+- 已存在且 `processing` 未超时：返回 `in_progress`，service 映射为 `request.idempotency_in_progress`。
+- 已存在且 `succeeded`：replay `response_status` / `response_body`。
+- 已存在且 `failed_retryable` 且 hash 相同：允许重新进入 `processing`。
+- 已存在且 `failed_final`：replay 原失败响应。
+
+M1 processing 超时默认 15 分钟；`writer.generate` 可设 60 分钟。超时后同 key + 同 hash 可由 service 把记录重新置为 `processing` 并重试。
+
+---
+
+## 7. Idempotency + Unit of Work
+
+### 7.1 request_hash
+
+`request_hash` 由 service 在 zod parse 后计算：
+
+```text
+sha256(method + route_scope + canonical_path_params + canonical_query + canonical_json_body)
+```
+
+不纳入 hash：`X-Trace-Id`、`X-Request-Id`、`X-CSRF-Token`、cookie、`Idempotency-Key`。
+
+### 7.2 普通 PG 写操作
+
+适用于 `PATCH project`、`POST chapter` 等主要副作用在 PG 内的操作：
+
+```text
+withIdempotentUnitOfWork(ctx, { idempotencyKey, requestHash }, async (tx) => {
+  // 回调内只写业务逻辑：UoW 已在外层处理好 begin / replay / conflict / in_progress 判定
+  -> business repository writes        // service 组合一个或多个 Repository 单表写
+  -> eventStore.append                 // 与业务写入同一事务、同一方法相邻两步
+                                       //   append 内部自动：advisory_xact_lock(tenant_id, stream_id)
+                                       //                  + SELECT MAX(stream_revision)+1
+                                       //                  + INSERT
+                                       //   详见 eventstore-spec §7.1 写入归属 + §9.1 stream_revision 分配语义
+  // 返回业务结果；UoW 负责 markSucceeded
+})
+// 失败时 UoW 统一 markFailedFinal / markFailedRetryable，service 不手动处理幂等状态
+```
+
+**stream_revision 分配规则**：service 不显式传 `stream_revision`，由 `eventStore.append` 在同事务内通过 advisory lock 串行化分配。业务回调里如果连续多个 `eventStore.append` 写同一 `stream_id`（如一次 publish 写 `chapter.published` + `chapter.status_changed` 两条），同事务内 advisory lock 可重入、`MAX+1` 自然递增，无须业务关心。
+
+**硬性约束（不是"尽量"）**：业务写入、`eventStore.append`、idempotency final 状态**必须**在同一个 PG transaction 内原子提交。若 `eventStore.append` 失败，整个事务回滚、业务行不落库——绝不允许出现"业务表更新成功但无对应事件"的中间态。
+
+**职责切分（UoW vs Service）**：idempotency 的 `begin` / replay / conflict 判定 / `markSucceeded` / `markFailed` 状态机由 `withIdempotentUnitOfWork` 这个**统一 helper** 拥有，不在每个 service 方法里重复实现；Service Facade 的回调**只**承载业务校验 + Repository 写 + `eventStore.append`。这样 N 个 service 不再各抄一遍幂等样板，幂等与事务边界收敛到一处。
+
+### 7.3 跨存储写操作
+
+适用于 `POST /projects` 创建 Gitea repo、`publish` 写 git commit：
+
+```text
+short PG tx:
+  -> idempotency.begin(status=processing)
+  -> commit processing record
+external side effect:
+  -> Gitea createRepo / commit
+final PG tx:
+  -> write business rows
+  -> append EventStore
+  -> idempotency.markSucceeded
+```
+
+失败规则：
+
+- 外部副作用未发生：`failed_retryable` 或 `failed_final`。
+- 外部副作用可能已经发生：不能删除 idempotency 行；必须保留 `failed_retryable`，重试时用外部系统的幂等特征恢复。
+- Gitea createRepo 重试时，若 repo path 已存在且属于同一项目预期 path，视为成功继续。
+- Gitea commit 重试时，先按 `content_hash` 查已有 commit，存在则复用 SHA。
+
+### 7.4 SSE 写操作
+
+`writer.generate` 是 `POST` + SSE，不能用普通 JSON replay 原始响应。
+
+M1 规则：
+
+- `processing`：同 key retry 返回 `request.idempotency_in_progress` 或 `chapter.streaming_locked`。
+- `succeeded`：返回一个短 SSE stream，只发送 `progress(completed)` + `done(succeeded)`，payload 带 `chapter_id` / `git_ref` / `chapter_revision`；前端随后 refetch 章节详情。
+- `failed_final`：返回 SSE `error` + `done(failed)` 或普通错误响应，二者必须在接口实现前固定在对应 handler 测试中。
+- M1 不做 chunk 级 replay；断线恢复按 API 契约刷新章节状态。
+
+---
+
+## 8. Service Facade
+
+### 8.1 ProjectService.createProject
+
+职责（idempotency 状态机由 `withIdempotentUnitOfWork` 承担，本方法不手动 begin / mark；见 §7.2 / §7.3 职责切分）：
+
+1. 生成 `project_id` 和 `git_repo_path`。
+2. 同步调用 `GiteaClient.createRepo(git_repo_path)`（跨存储外部副作用，走 §7.3 的"先建仓 → 后 PG"顺序）。
+3. 在 UoW 回调的 PG transaction 内写 `projects`、append EventStore `project.created`。
+4. 返回 `ProjectResource`，不暴露内部 `git_repo_path`；`markSucceeded` 与失败兜底由 UoW 完成。
+
+`ProjectRepository.insertProject` 不能自己调用 Gitea；Gitea 是 service facade 的外部依赖。
+
+### 8.2 ChapterService.createChapter
+
+职责：
+
+1. 校验项目属于当前 tenant。
+2. 校验章节号唯一和标题边界。
+3. PG transaction 内写 `chapters`、EventStore `chapter.created`、idempotency success。
+
+### 8.3 ChapterService.publish
+
+职责：
+
+1. 校验 `draft_revision` / `chapter_revision` / `git_ref`。
+2. 调 Gitea commit 或复用 content_hash 对应 commit。
+3. PG transaction 内更新 `chapters.git_ref` / `revision`，写 `chapter_versions`，append EventStore，mark idempotency success。
+
+### 8.4 AuthService.ensureDefaultTenant
+
+职责：
+
+1. 在事务内按 user 维度加短事务锁或等价机制。
+2. 查 owner membership。
+3. 不存在则创建 `tenants` + `tenant_members(role=owner)`。
+4. 返回 `TenantContext`。
+
+该方法不走 HTTP `Idempotency-Key`，但必须数据库幂等。
+
+---
+
+## 9. Raw SQL 白名单
+
+允许 raw SQL 的位置：
+
+| 场景 | 允许位置 | 原因 |
+|---|---|---|
+| `SET LOCAL app.tenant_id/app.user_id` | `db/transaction.ts` | Drizzle 无法表达 session variable。 |
+| AGE Cypher | `KnowledgeGraphService.cypher()` 私有方法（详见 `data-model.md §2`） | 图查询能力不属于普通 CRUD。**强约束**：Cypher 字符串必须含 `WHERE <var>.tenant_id = $tenant_id` filter（启动期 `assertTenantFilter` 静态校验 + lint 检查）；节点 / 边 properties 必须冗余 `tenant_id` / `project_id`；底层 `ageDriver` 仅在 `infra/graph/` 内部可见，业务层不得 import。 |
+| `pg_advisory_xact_lock` | `eventStoreRepository.append` 内部分配 `stream_revision`（详见 `eventstore-spec.md §9.1`） | 并发 append 同 stream 串行化。 |
+| append-only trigger / RLS DDL | migration | 数据库特性。 |
+| advisory lock / `FOR UPDATE SKIP LOCKED` | repository 白名单方法 | 并发控制需要 PG 原语。 |
+
+禁止：
+
+- handler 内 raw SQL。
+- Agent 内 raw SQL。
+- 普通 service 拼 SQL 字符串。
+- 使用 `BYPASSRLS` role 处理普通请求。
+- 任何代码绕过 `KnowledgeGraphService.cypher()` 直接调 `ageDriver.execute(...)`——AGE 内部表不在 RLS 范围（详见 `data-model.md §7.3` AGE 内部表行），单点泄漏的唯一可能路径。
+
+---
+
+## 10. 错误映射
+
+Repository 不直接返回 HTTP status。service facade 负责映射：
+
+| 场景 | AppError |
+|---|---|
+| zod parse 失败 | `request.validation_failed` / 400 |
+| 缺 idempotency key | `request.idempotency_required` / 400 |
+| key 格式非法 | `request.invalid_idempotency_key` / 400 |
+| 同 key 不同 hash | `request.idempotency_conflict` / 409 |
+| 同 key 正在执行 | `request.idempotency_in_progress` / 409 |
+| 跨租户资源不存在 | `*.not_found` / 404 |
+| 唯一约束冲突 | 对应 `*.title_conflict` / `*.order_conflict` / 409 |
+| revision 不一致 | 对应 `*.revision_conflict` / 409 + current |
+| Gitea 不可用 | `gitea.unavailable` / 503 |
+| 未识别数据库异常 | `system.unknown` / 500，详细原因只进日志 |
+
+错误 response 只含 `error_code`、`params`、`request_id`、`trace_id`。中文说明只在前端 zh-CN 常量中。
+
+---
+
+## 11. 集成测试矩阵
+
+M1.A.05 / M1.A.06 完成前至少覆盖：
+
+| 测试 | 目标 |
+|---|---|
+| `withTenantTransaction` 设置 RLS | 事务内能读当前 tenant，事务外不泄漏 session variable。 |
+| 跨租户 GET 返回 null / 404 | 租户 A 不能通过裸 ID 读租户 B 项目 / 章节。 |
+| 跨租户 INSERT 被 RLS 拒绝 | 即使 Repository bug 传错 tenant_id，PG 也拒绝。 |
+| `llm_usage_events` append-only | UPDATE / DELETE 抛数据库错误。 |
+| `idempotency_keys` 同 key 同 hash replay | 第二次请求不重复写业务行，返回原 response。 |
+| `idempotency_keys` 同 key 不同 hash | 返回 `request.idempotency_conflict`，不执行业务。 |
+| `processing` 并发检测 | 并发 retry 返回 `request.idempotency_in_progress`。 |
+| `failed_retryable` 可重试 | 同 key + 同 hash 可以再次进入 processing。 |
+| 创建项目跨存储失败恢复 | Gitea 成功 PG 失败后，重试不创建第二个 repo。 |
+| handler 不直接访问 DB | lint 或结构测试约束 apps/api routes 不 import db client。 |
+
+测试 fixture 可以使用 `withSystemTransaction` 创建用户 / tenant，但业务行为测试必须走 `withTenantTransaction` 或 HTTP API。
+
+---
+
+## 12. 关联文档
+
+- `data-model.md` — PostgreSQL 表、RLS、索引、idempotency_keys 真相源
+- `eventstore-spec.md` — EventStore append / 跨存储一致性
+- `../api/m1-api-contract.md` — HTTP 契约、错误码、状态枚举、Idempotency-Key
+- `../../cross-cutting/i18n-and-error-codes.md` — 错误码分层与前端文案边界
+- `../../implementation-plan.md §4.1` — M1.A.05 / M1.A.06 实施任务

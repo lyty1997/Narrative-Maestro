@@ -54,4 +54,4 @@ jobs:
 
       - name: Stop local dev services
         if: always()
-        run: docker compose --env-file .env -f docker-compose.dev.yml down -v --remove-orphans
+        run: docker compose --env-file .env -f deploy/docker-compose.dev.yml down -v --remove-orphans
