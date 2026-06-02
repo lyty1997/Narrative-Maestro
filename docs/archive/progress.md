@@ -1838,3 +1838,21 @@ UI/交互层（A 系列，章节编辑器）：
 - 分支未推；CI（含 `database` job 真实 PG migration up/rollback + AGE/RLS/trigger）尚未在远端跑过。migration 的真实 PG 执行仍挂在 CI database job / `AXMI-53`（M1.D.03 实机验收，需 Docker，本机沙箱起不了）。
 - `AXMI-27/28/29/30/31` 仍为 Todo（用户刚 reopen，未擅自回 Done）；建议推分支 → CI 绿后再关 27/29/30/31，A.02 待 database job + D.03。
 - 下一步业务编码入口不变：A.03（AXMI-32）+ A.06（AXMI-34）。
+
+
+### 2026-06-02 | bootstrap 重建 PR #1 合并 + 远端 CI 全绿，AXMI-27~31 闭环
+
+主题：把 `feature/s1-bootstrap-rebuild` 推上 GitHub、开 PR #1、CI 实跑验证后合并进 dev。
+
+完成内容：
+- PR #1（feature/s1-bootstrap-rebuild → dev）**远端 CI 两个 job 全绿**：
+  - quality（verify + 集成 + build + runtime smoke）pass 49s。
+  - database（真实 PG：docker 起 `apache/age:dev_snapshot_PG16` → `db:migrate`（CREATE EXTENSION citext/age + 9× CREATE TYPE 含 `KNOWLEDGE_GRAPH` + CREATE POLICY RLS）→ db:check → rollback → 再 migrate）pass 46s。**本机无 Docker 验不了的真实 PG 迁移缺口已补上。**
+- 合并方式 merge commit `68d31d4`，删除 feature 分支。
+- `AXMI-27/28/29/30/31` 全部置 Done（bootstrap 这批真闭环）。
+- 副作用修正：gh 合并删分支切回 dev 时把 3 个 `.claude/*_claude_code.env`（已 `git rm --cached` 撤跟踪的）磁盘本体一并删了；已从历史（`35070e2^`）恢复到磁盘（未跟踪 + 已 gitignore）。陈旧远端分支引用已 prune。
+
+遗留 / 后续：
+- 安全：旧 token 仍在 git 历史（按决策不洗历史），靠用户轮换密钥兜底（用户负责）。
+- CI 有 Node.js 20 actions 弃用警告（checkout@v4 等，2026-06-16 起强制 Node 24）——后续顺手升 action 版本。
+- 下一步：业务编码 A.03（AXMI-32 类型契约）+ A.06（AXMI-34 Hono 管线），各起独立 feature 分支 + PR。
