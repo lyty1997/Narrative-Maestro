@@ -1856,3 +1856,27 @@ UI/交互层（A 系列，章节编辑器）：
 - 安全：旧 token 仍在 git 历史（按决策不洗历史），靠用户轮换密钥兜底（用户负责）。
 - CI 有 Node.js 20 actions 弃用警告（checkout@v4 等，2026-06-16 起强制 Node 24）——后续顺手升 action 版本。
 - 下一步：业务编码 A.03（AXMI-32 类型契约）+ A.06（AXMI-34 Hono 管线），各起独立 feature 分支 + PR。
+
+
+### 2026-06-03 | AXMI-32 动手前契约对齐（7 处跨文档修复）+ 合并进 main
+
+主题：A.03（AXMI-32 类型契约重建）动手前按「先对齐 API」通读真相源，批判性扫出 9 处 domain/wire 与命名不一致，与用户逐条确认后改 7 处并合并进 main。
+
+决策（用户拍板）：
+- 包边界：建 `@narrative-maestro/core` + `@narrative-maestro/shared`（M1 子集），依赖方向 core→shared（core 只 import 词表枚举/标量/错误码，不 import wire DTO）。
+- ID 策略：全栈 `UUIDv7 = string`（有意覆盖「branded type 防混用」的全局 TS 规范；ProjectId 等落纯别名，后续可非破坏升级 brand）。
+- service 边界：service facade 只说 domain（command 入 / record 出），wire↔domain 映射收口到 `apps/api` 边界 → core 传输无关。
+- F9 幂等去 HTTP 化：唯一作用域 `method+route_scope` → 传输无关 `operation_type`；`request_hash = sha256(operationType + command_input)`；idempotency key 的 scope 前缀降级为「须等于 operation_type」的可读冗余。
+
+完成内容（commit `cf98f58`，PR #3 → main `e42032f`）：
+- 改 7 处共 22 edit / 5 文件：repository-and-transaction-contract（9）+ m1-api-contract（7）+ data-model（3）+ eventstore-spec（1）+ migration 0001（2）。
+- F2 EventStore 命名消歧 / F3 TenantContext 去重 / F5 ErrorCode 归属（A.03 出枚举+映射表、A.06 出 AppError）/ F6+F7 domain↔wire 分层 + mappers 落 apps/api / F8 microunits 安全区间（bigint→number）/ F9 见上。
+- pre-commit `check-doc-links` 零悬空；远端 CI 双 job 全绿后 PR #3 merge commit 合并；dev 保留为工作分支。
+
+坑点：
+- 本仓库 main 合并一律走 dev→main PR（PR #1/#2/#3 同模式），不直接 push；push 前先 `git fetch`（本地 remote-tracking 易过期，曾被「remote 有你没有的提交」挡下，未强推）。
+- commitlint `subject-case` 拒绝拉丁大写/编号开头的主题（"A.03…" 被拒），中文开头才过。
+
+遗留 / 下一步：
+- A.03 代码未写：待 bootstrap 两个包 + 落 ~15 个类型文件 + DoD mock 自测（stub Repository + 正常/跨租户两类输入，证据贴回 AXMI-32）+ `pnpm typecheck`。
+- 连带提醒：A.05（AXMI-35）落 Drizzle schema 时 idempotency_keys 已是 `operation_type`（非 method/route_scope），且需补「Drizzle enum == migration == 契约」一致性测试；A.06（AXMI-34）的 AppError 复用 A.03 的 ErrorCode 枚举。
