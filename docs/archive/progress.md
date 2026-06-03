@@ -1901,3 +1901,17 @@ UI/交互层（A 系列，章节编辑器）：
 - **migration 缺口**（转 A.05/AXMI-35）：migration 0001 chapters 表无 `volume_id`/`rule_id` 列，volumes/outlines/rules 表未建，但 API 契约有 volume_id；ChapterRecord 已按 migration 省略，M1 wire volume_id/rule_id 由边界忽略，A.05 决定补列还是恒 null。
 - 次要文档不一致：m1-api-contract §2.3 示例用了 `quota.daily_token_limit_reached`（不在 §9 矩阵），§9 用 `quota.monthly_limit_reached`；已按 §9 矩阵落 ErrorCode，示例可后续清理。
 - AXMI-32 待用户 review 后置 Done；A.03 → main 走 dev→main PR；下一并行入口 A.06（AXMI-34 Hono 管线，复用 ErrorCode 枚举）。
+
+
+### 2026-06-03 | A.03 落地后两处缺口就地修复（volume_id 补列 + 配额错误码细粒度）
+
+主题：用户拍板把上一条「遗留」的两处不一致就地修掉（不再转后续），全仓收敛。📌 本条覆盖上方「migration 缺口 / 次要文档不一致」两条遗留。
+
+完成内容：
+- **volume_id 补列**（commit `9dd065e` fix(data)）：data-model + ChapterResource 都有 volume_id，唯 migration 0001 chapters 缺——补可空 `volume_id` 列（volumes 表未建故暂不加 FK，落地后 ALTER ADD）；联动 ChapterRecord/ChapterInsert/CreateChapterCommand 加 volumeId。修正口径：`rule_id` 非 chapters 列（rule↔chapter 经 rules.chapter_number 关联），不进 domain。
+- **配额错误码细粒度**（commit `d9b37c6` fix(shared)）：§9 矩阵原用笼统 `quota.monthly_limit_reached`，与 §2.3 + i18n §4 两张示例表 + 4-配额设计的 `quota.daily_token_limit_reached` + `quota.project_monthly_cost_limit_reached` 冲突；用户定以细粒度为准。改 shared ErrorCode ABI（穷尽校验自动保证 ERROR_CODES 与 ERROR_HTTP_STATUS 一致）+ §9 矩阵拆两行 + §2.3 示例 + 三处 endpoint Errors 列表 + m1-frontend §8.2（用 `quota.*` 通配）。i18n §4 本就细粒度。
+- 两次 `pnpm verify` 全绿；tsc 的 Record<ErrorCode,number> 穷尽校验在改 ABI 时正确报错、强制同步映射表——证明单源设计有效。
+
+遗留 / 下一步：
+- AXMI-32（含两处缺口修复）待 review；A.03 → main 走 dev→main PR（dev 领先 main：a71b67b 进度 + a3db8bd/0447848 + eed4d1a + 9dd065e + d9b37c6）。
+- 下一并行编码入口 A.06（AXMI-34 Hono 管线，复用 A.03 ErrorCode/AppError）。
