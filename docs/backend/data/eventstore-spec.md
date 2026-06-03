@@ -447,6 +447,8 @@ interface EventDraft {
   // 注意：stream_revision 不在 EventDraft 中；由 EventStoreService 在事务内分配（见 §9.1）
 }
 
+// M1 Repository 落地名 = `EventStoreRepository`（packages/core），是本 service 的 M1 子集（仅 append / listEvents）；
+// 命名以 repository-and-transaction-contract.md §6.5 为准，其 `EventStoreAppendInput` 复用本文件 `EventDraft`（去 stream_revision）、`EventStoreRecord` 复用 `Event`。
 interface EventStoreService {
   // —— 写入（原子事务）——
   // append 内部步骤（同 PG transaction）：

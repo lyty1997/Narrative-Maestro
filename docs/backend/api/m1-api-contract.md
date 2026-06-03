@@ -78,17 +78,17 @@ M1 使用 **Auth.js / NextAuth + dev-only Credentials Provider** 跑通真实 se
 
 **客户端 key 格式**：
 - 前端生成 key 时必须带业务前缀，格式为 `<scope>:<uuidv7>`，例如 `project.create:018f...`、`chapter.publish:018f...`、`writer.generate:018f...`。
-- `scope` 只用于排障和可读性，不参与权限判断；前端不得把 `tenant_id` / `user_id` 拼进 key。
+- `scope` 前缀用于排障与可读性；服务端以路由推导的 `operation_type` 为权威操作身份，并断言 `key.scope === operation_type`，不一致即 `request.invalid_idempotency_key`。前端不得把 `tenant_id` / `user_id` 拼进 key。
 - key 只在同一次用户写操作及其 retry 中复用；用户重新点击一次新的写操作必须生成新 key。
 
 **服务端唯一作用域**：
-- PG 真相源唯一约束固定为 `(tenant_id, user_id, method, route_scope, idempotency_key)`。
+- PG 真相源唯一约束固定为 `(tenant_id, user_id, operation_type, idempotency_key)`。
 - `tenant_id` / `user_id` 只能来自服务端 session 推导出的 `TenantContext`。
-- `route_scope` 使用规范化路由模板，不使用具体 URL：例如 `/api/v1/projects/{project_id}/chapters`，避免同一接口因 path param 不同产生不可控 key 空间。
+- `operation_type` 是传输无关的业务操作标识（如 `project.create` / `chapter.publish`），由 HTTP 边界按路由静态推导，**替代旧的 `method` + `route_scope`**：业务层不被 HTTP 概念绑架，同一操作经不同传输入口仍是同一幂等作用域。
 
 **request_hash**：
 - 同一个 key 重试时，服务端必须比较 `request_hash`，不能只相信客户端 key。
-- `request_hash = sha256(method + route_scope + canonical_path_params + canonical_query + canonical_json_body)`。
+- `request_hash = sha256(operation_type + canonical_json(command_input))`，其中 `command_input` 已含全部资源标识（path 参数已并入强类型 command 字段）与 body；不含 HTTP method/route 字符串。
 - 不纳入 hash：`X-Trace-Id`、`X-Request-Id`、`X-CSRF-Token`、cookie、`Idempotency-Key` 自身。
 - 同一作用域下 key 已存在但 `request_hash` 不同，返回 `409 request.idempotency_conflict`，不执行业务。
 
@@ -174,11 +174,12 @@ M1 默认 cursor pagination；禁止 offset pagination 暴露给前端，避免�
 | `UUIDv7` | UUID 字符串；入站必须符合 UUID 格式 | M1 不在 API 层强校验 v7 位型，统一由 `createUuidV7()` 生成服务端 ID |
 | `ISODate` | ISO 8601 UTC 字符串，最大 40 字符 | 服务端权威时间由后端生成；客户端时间只作弱信号 |
 | `cursor` | 1-2048 字符；base64url 字符集 | 具体 payload 见 §1.4 |
-| `Idempotency-Key` | `<scope>:<uuidv7>`；scope 2-64 字符，只允许小写字母、数字、`.`、`_`、`-`；总长不超过 128 字符 | scope 仅用于排障；服务端作用域仍按 tenant/user/method/route/key 计算 |
+| `Idempotency-Key` | `<scope>:<uuidv7>`；scope 2-64 字符，只允许小写字母、数字、`.`、`_`、`-`；总长不超过 128 字符 | scope 须等于服务端 `operation_type`；唯一作用域按 tenant/user/operation_type/key 计算 |
 | `limit` | integer；接口默认值与最大值按逐接口声明；最小 1 | 后端必须 clamp 到最大值 |
 | `revision` / `draft_revision` | integer；1 至 2_147_483_647 | PostgreSQL integer 正数范围 |
 | `chapter_number` | integer；1 至 100_000 | M1 足够覆盖长篇；防止负数和异常大值 |
 | `order_index` | integer；0 至 1_000_000 | M1 暂不做小数排序键 |
+| `*_microunits` | integer；0 至 9_007_199_254_740_991 (2^53−1) | PG 列是 bigint；M1 成本远低于此，API/JS 用 number 安全；累加值（如 `cost_consumed_microunits`）接近上限前需升级 string/bigint |
 | `content_hash` | SHA-256 hex，64 字符 | 由服务端计算，入站一般不信任客户端 |
 | `git_ref` / `sha` | 7-64 字符；hex 前缀或完整 SHA | Gitea 返回值为准；API 不接受任意长字符串 |
 
@@ -1139,10 +1140,9 @@ type GuidanceLevel = 'guided' | 'balanced' | 'autonomous';
 type TemplateId = 'xuanhuan' | 'xianxia' | 'urban' | 'historical_transmigration' | 'modern_romance';
 type CurrencyCode = 'CNY';
 
-interface TenantContext {
-  tenantId: UUIDv7;
-  userId: UUIDv7;
-}
+// TenantContext 是服务端内部上下文（Auth boundary 推导），非 wire DTO、不在 packages/shared；
+// 前端不构造也不接收。真相源见 repository-and-transaction-contract.md §3.2 + packages/core/src/context.ts。
+// 此处仅保留指针，字段定义不在 API 契约重复，避免双真相源漂移。
 
 /**
  * 项目状态机合法转移（机器可读真相源）。
@@ -1443,6 +1443,8 @@ interface ChapterRevertRequest {
 ## 9. M1 错误码矩阵
 
 错误码是前后端共享 ABI，不能随意改名。后端日志可以有中文或英文 `message`，但 HTTP 响应只能返回 `error_code` + `params`。
+
+> **落地归属**：`ErrorCode` 联合类型 + `ERROR_HTTP_STATUS`(code→httpStatus) 映射表由 **M1.A.03** 落在 `packages/shared/src/api/errors.ts`（纯类型 + 数据，无行为）；**M1.A.06** 的 `AppError(code, params, httpStatus, logMessage?)` 在其上实现。本表是两个并行任务的唯一改名入口。
 
 | 错误码 | HTTP | 典型触发点 |
 |---|---:|---|

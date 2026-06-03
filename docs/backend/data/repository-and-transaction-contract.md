@@ -32,10 +32,13 @@ apps/api/src/
 │   ├── auth-boundary.ts          # Auth.js session -> TenantContext
 │   ├── csrf.ts                   # 非 GET / HEAD 校验 X-CSRF-Token
 │   └── error-handler.ts          # AppError -> HTTP error response
-└── routes/
-    ├── projects.ts
-    ├── chapters.ts
-    └── health.ts
+├── routes/
+│   ├── projects.ts
+│   ├── chapters.ts
+│   └── health.ts
+└── mappers/                      # wire DTO <-> domain command/record 双向映射（唯一转换层；core 不放映射）
+    ├── project-mapper.ts
+    └── chapter-mapper.ts
 
 packages/core/src/
 ├── db/
@@ -113,7 +116,7 @@ request-context
   -> auth-boundary
   -> csrf for non-GET/HEAD
   -> zod parse path/query/body
-  -> routeScope + requestHash for writes
+  -> wire→domain 映射 + operationType 标注（写请求；request_hash 由 service 用 domain 量计算）
   -> service facade / UnitOfWork
   -> response wrapper
   -> error-handler
@@ -125,16 +128,22 @@ request-context
 
 ```typescript
 app.post('/api/v1/projects', async (c) => {
-  const request = parseWithSchema(ProjectCreateRequestSchema, c);
+  // 1) 解析 wire DTO（snake_case）
+  const dto = parseWithSchema(ProjectCreateRequestSchema, c);
   const ctx = c.get('tenantContext');
   const requestContext = c.get('requestContext');
 
-  const result = await projectService.createProject(ctx, requestContext, request, {
-    idempotencyKey: requireIdempotencyKey(c),
-    routeScope: '/api/v1/projects'
+  // 2) wire -> domain command（边界映射；service 见不到 wire DTO）
+  const command = toCreateProjectCommand(dto);
+
+  // 3) 调 service：入参/出参都是 domain；HTTP 概念只剩业务化的 operationType
+  const record = await projectService.createProject(ctx, requestContext, command, {
+    operationType: 'project.create',
+    idempotencyKey: requireIdempotencyKey(c)
   });
 
-  return ok(c, result);
+  // 4) domain record -> wire resource（边界映射，剔除内部 git_repo_path）
+  return ok(c, toProjectResource(record));
 });
 ```
 
@@ -204,6 +213,7 @@ async function withSystemTransaction<T>(fn: (tx: SystemDb) => Promise<T>): Promi
 - 写操作必须依赖数据库唯一约束和 service 层业务校验双保险。
 - Repository 抛出的数据库异常必须在 service 层映射成稳定 `AppError`。
 - Repository 方法名表达业务意图，避免暴露泛用 `update(table, patch)`。
+- **domain ↔ wire 分层**：Repository I/O 与 service facade 全程只说 domain 形状（camelCase，如 `ProjectRecord`/`ChapterInsert`）；wire DTO（snake_case，如 `ProjectResource`/`ProjectCreateRequest`）是 HTTP 边界形状，二者刻意分离。wire↔domain 双向映射**只在 `apps/api` 边界完成**（§2 `mappers/`），`packages/core` 不 import 任何 wire DTO，只 import shared 的词表（枚举 / 标量 / 错误码）。
 
 ### 6.2 ProjectRepository
 
@@ -262,6 +272,8 @@ interface EventStoreRepository {
 }
 ```
 
+> **M1 命名落地**：`EventStoreAppendInput` 复用 `eventstore-spec.md §9.2` 的 `EventDraft`（去掉 `stream_revision`，由 service 在事务内分配）；`EventStoreRecord` 复用 `Event`。M1 仅用 `append` + `list`，是 `EventStoreService` 的子集；命名以本节为准。
+
 EventStore append 与业务表更新必须尽量放在同一 PG transaction 中。跨 Gitea 的外部副作用按 §8 处理。
 
 ### 6.6 IdempotencyRepository
@@ -286,7 +298,7 @@ interface IdempotencyRepository {
 
 规则：
 
-- `begin` 使用唯一约束 `(tenant_id, user_id, method, route_scope, idempotency_key)`。
+- `begin` 使用唯一约束 `(tenant_id, user_id, operation_type, idempotency_key)`。
 - 已存在且 `request_hash` 不同：返回 `conflict`，service 映射为 `request.idempotency_conflict`。
 - 已存在且 `processing` 未超时：返回 `in_progress`，service 映射为 `request.idempotency_in_progress`。
 - 已存在且 `succeeded`：replay `response_status` / `response_body`。
@@ -301,13 +313,13 @@ M1 processing 超时默认 15 分钟；`writer.generate` 可设 60 分钟。超�
 
 ### 7.1 request_hash
 
-`request_hash` 由 service 在 zod parse 后计算：
+`request_hash` 由 service 用 domain 量计算（配料全是业务量，无 HTTP method/route，故在 service 算不算分层泄漏）：
 
 ```text
-sha256(method + route_scope + canonical_path_params + canonical_query + canonical_json_body)
+sha256(operationType + canonical_json(command_input))
 ```
 
-不纳入 hash：`X-Trace-Id`、`X-Request-Id`、`X-CSRF-Token`、cookie、`Idempotency-Key`。
+`command_input` 已含全部资源标识（path 参数已并入强类型 command 字段，如 `chapter.create` 的 `projectId`、`chapter.publish` 的 `chapterId`）与 body，无需单独的 route 字符串。不纳入 hash：`X-Trace-Id`、`X-Request-Id`、`X-CSRF-Token`、cookie、`Idempotency-Key`。
 
 ### 7.2 普通 PG 写操作
 
@@ -371,6 +383,25 @@ M1 规则：
 
 ## 8. Service Facade
 
+写命令统一上下文（传输无关；HTTP method/route 不进入 service）：
+
+```typescript
+type OperationType =
+  | 'project.create' | 'project.update' | 'project.delete'
+  | 'chapter.create' | 'chapter.draft.save'
+  | 'chapter.publish' | 'chapter.revert'
+  | 'chapter.generate' | 'chapter.review'
+  | 'director.message.create' | 'project.stage.advance'
+  | 'outline.update' | 'rule.update';
+
+interface CommandContext {
+  operationType: OperationType;   // 业务操作标识；唯一约束与 request_hash 的权威来源
+  idempotencyKey: string;         // 客户端 <scope>:<uuidv7>；服务端断言 scope === operationType
+}
+```
+
+所有写 service 方法统一签名 `(ctx: TenantContext, requestContext: RequestContext, command: <DomainCommand>, opts: CommandContext): Promise<<DomainRecord>>`；入参/出参均为 domain 形状，wire↔domain 映射在 `apps/api` 边界完成（见 §2 `mappers/` 与 §6.1）。
+
 ### 8.1 ProjectService.createProject
 
 职责（idempotency 状态机由 `withIdempotentUnitOfWork` 承担，本方法不手动 begin / mark；见 §7.2 / §7.3 职责切分）：
@@ -378,7 +409,7 @@ M1 规则：
 1. 生成 `project_id` 和 `git_repo_path`。
 2. 同步调用 `GiteaClient.createRepo(git_repo_path)`（跨存储外部副作用，走 §7.3 的"先建仓 → 后 PG"顺序）。
 3. 在 UoW 回调的 PG transaction 内写 `projects`、append EventStore `project.created`。
-4. 返回 `ProjectResource`，不暴露内部 `git_repo_path`；`markSucceeded` 与失败兜底由 UoW 完成。
+4. 返回 `ProjectRecord`（domain）；由 `apps/api` 边界映射为 `ProjectResource` 时剔除内部 `git_repo_path`；`markSucceeded` 与失败兜底由 UoW 完成。
 
 `ProjectRepository.insertProject` 不能自己调用 Gitea；Gitea 是 service facade 的外部依赖。
 

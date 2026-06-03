@@ -206,8 +206,9 @@ CREATE TABLE idempotency_keys (
   id uuid PRIMARY KEY,
   tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
   user_id uuid NOT NULL REFERENCES users(id),
-  method text NOT NULL CHECK (method IN ('POST', 'PATCH', 'DELETE')),
-  route_scope text NOT NULL CHECK (char_length(route_scope) BETWEEN 1 AND 200),
+  -- operation_type 是传输无关的业务操作标识（如 project.create / chapter.publish），
+  -- 替代旧的 method + route_scope，避免把 HTTP 概念绑进幂等身份；详见 m1-api-contract §1.3b。
+  operation_type text NOT NULL CHECK (char_length(operation_type) BETWEEN 1 AND 64),
   idempotency_key text NOT NULL CHECK (char_length(idempotency_key) BETWEEN 39 AND 128),
   request_hash char(64) NOT NULL,
   status idempotency_status NOT NULL,
@@ -221,7 +222,7 @@ CREATE TABLE idempotency_keys (
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE UNIQUE INDEX idempotency_keys_scope_unique_idx
-  ON idempotency_keys(tenant_id, user_id, method, route_scope, idempotency_key);
+  ON idempotency_keys(tenant_id, user_id, operation_type, idempotency_key);
 CREATE INDEX idempotency_keys_tenant_user_status_idx
   ON idempotency_keys(tenant_id, user_id, status, updated_at DESC);
 CREATE INDEX idempotency_keys_expires_idx ON idempotency_keys(expires_at);

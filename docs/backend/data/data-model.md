@@ -108,10 +108,9 @@ idempotency_keys       # 写请求幂等保护真相源（防重复创建 / 重�
 ├── id (PK)
 ├── tenant_id (FK)
 ├── user_id (FK)
-├── method              # POST / PATCH / DELETE
-├── route_scope         # 规范化路由模板，如 /api/v1/projects/{project_id}/chapters
-├── idempotency_key     # 前端传入，格式 <scope>:<uuidv7>，scope 只用于排障
-├── request_hash        # sha256(method + route_scope + canonical params/query/body)
+├── operation_type      # 传输无关业务操作标识，如 project.create / chapter.publish（替代旧 method + route_scope）
+├── idempotency_key     # 前端传入，格式 <scope>:<uuidv7>，scope 须等于 operation_type
+├── request_hash        # sha256(operation_type + canonical_json(command_input))
 ├── status              # processing | succeeded | failed_retryable | failed_final
 ├── response_status     # succeeded 或 failed_final 时可回放的 HTTP status
 ├── response_body       # succeeded 或 failed_final 时可回放的响应 body（不含 cookie / CSRF / provider key）
@@ -579,7 +578,7 @@ event_store "1" <-- "*" event_store : cause_event_id
 
 - **实体独立可寻址**：一对多关系优先独立表；任何需要被证据指针引用的实体必须有稳定主键
 - **UUIDv7 应用层生成**：所有主键默认使用 UUIDv7，PostgreSQL 字段类型统一为标准 `uuid`，不依赖数据库 UUIDv7 扩展。后端通过统一 `createUuidV7()` 生成服务端 ID；前端仅在离线 / 幂等场景生成 UUIDv7（如 `inspirations.id`、`draft_session_id`、`Idempotency-Key`）。TypeScript 中所有业务 ID 使用 branded type，避免 `project_id` / `chapter_id` / `tenant_id` 等跨域混用。
-- **幂等真相源落 PG**：所有带 `Idempotency-Key` 的写请求在进入业务副作用前写入 `idempotency_keys`，唯一作用域为 `(tenant_id, user_id, method, route_scope, idempotency_key)`。key 是客户端重放保护号，`request_hash` 是服务端计算的参数 checksum；同 key 不同 hash 必须拒绝。Valkey 只能做短期加速缓存，不能作为幂等真相源。
+- **幂等真相源落 PG**：所有带 `Idempotency-Key` 的写请求在进入业务副作用前写入 `idempotency_keys`，唯一作用域为 `(tenant_id, user_id, operation_type, idempotency_key)`。key 是客户端重放保护号，`request_hash` 是服务端按 `operation_type + command_input` 计算的参数 checksum；同 key 不同 hash 必须拒绝。Valkey 只能做短期加速缓存，不能作为幂等真相源。
 - **有限集合字段使用 PostgreSQL enum**：状态、角色、阶段、任务类型等有限集合字段统一使用 PostgreSQL enum，而不是裸 `text`。这让数据库像 C/C++ enum 一样在持久化层直接拒绝非法值。TypeScript / zod enum 与 PostgreSQL enum 必须双向对齐；migration 中新增 enum value 必须显式写 `ALTER TYPE ... ADD VALUE`，不得直接改旧值或删除旧值。注意：enum 只保证“值合法”，不保证“状态迁移合法”；章节 / 项目等状态流转仍必须在 service 层用显式 transition function 校验。
 - **字段类型规范**：服务端权威时间统一 `timestamptz` 且由服务端生成；客户端时间字段必须带 `client_` 前缀，只能作为同设备排序、UI 提示和排障弱信号，不参与安全、审计、计费、quota reset、EventStore 顺序或跨设备强判定。金额 / 成本禁止 float，统一用 `*_microunits bigint` + `currency_code` enum（Phase 1 默认 `CNY`）；token / bytes / count 用 `bigint`；revision 用 `integer not null default 1`；配置类 JSONB 默认 `{}`，列表类 JSONB 默认 `[]`；创作文本默认 `text`，只有 username / email / git_ref 等硬边界字段使用 `varchar(n)`；boolean 必须 `not null` 并给默认值。
 - **删除策略默认 soft delete**：凡与 Gitea 正文版本、项目结构、审核报告、图谱事实、EventStore 因果链有关的数据，Phase 1 一律不 cascade 物理删除；删除只写 `deleted_at timestamptz` 或 status 标记，并追加 EventStore 事件。`projects` / `chapters` / `outlines` / `rules` / `volumes` / 图谱事实表 / `review_reports` / `graph_pending_patches` / `extension_agent_configs` 默认保留。`event_store` 永不删除。Gitea repo Phase 1 不删除。恢复项目 / 回撤章节正文必须事件化：更新 `deleted_at` 或 `chapters.git_ref` 的同时写 `project.restored` / `chapter.reverted` 等事件。
@@ -614,7 +613,7 @@ event_store "1" <-- "*" event_store : cause_event_id
 | `tenant_members` | `primary key (tenant_id, user_id)`；`index(user_id, tenant_id)` | 支持查租户成员，也支持反查用户属于哪些租户。 |
 | `llm_usage_events` | `index(tenant_id, user_id, period_month, occurred_at desc, id desc)`；`index(tenant_id, project_id, period_month, occurred_at desc, id desc)`；`index(tenant_id, trace_id, occurred_at desc)` | 用量流水是计量真相源，按用户 / 项目 / trace 排查和重算。 |
 | `quota_monthly_buckets` | `unique index on (tenant_id, user_id, scope, period_month, coalesce(project_id, '00000000-0000-0000-0000-000000000000'))` | 同一用户或项目同一月只有一条聚合缓存；可由 `llm_usage_events` 重算。 |
-| `idempotency_keys` | `unique(tenant_id, user_id, method, route_scope, idempotency_key)`；`index(tenant_id, user_id, status, updated_at desc)`；`index(expires_at)` | 支持写请求 replay、processing 并发检测和 TTL 清理；`request_hash` 用于拒绝同 key 不同 body。 |
+| `idempotency_keys` | `unique(tenant_id, user_id, operation_type, idempotency_key)`；`index(tenant_id, user_id, status, updated_at desc)`；`index(expires_at)` | 支持写请求 replay、processing 并发检测和 TTL 清理；`request_hash` 用于拒绝同 key 不同 body。 |
 | `projects` | `index(tenant_id, updated_at desc, id desc) where deleted_at is null`；`index(tenant_id, status, updated_at desc, id desc) where deleted_at is null`；`unique(tenant_id, title) where deleted_at is null`；`unique(git_repo_path)`；未来如加 `slug`，加 `unique(tenant_id, slug) where deleted_at is null` | 同一租户下未删除项目标题不允许重复；标题写入前必须 `trim`，软删除项目不继续占用标题。`git_repo_path` 全局唯一，确保一个项目只绑定一个 Gitea 仓库路径。 |
 | `outlines` | `index(tenant_id, project_id, parent_id, order_index) where deleted_at is null`；`unique(tenant_id, project_id, parent_id, order_index) where deleted_at is null` | 同一父节点下排序不能撞车；同级标题允许重复。 |
 | `volumes` | `unique(tenant_id, project_id, volume_number) where deleted_at is null`；`index(tenant_id, project_id, volume_number) where deleted_at is null` | 同一项目内卷号唯一。 |
