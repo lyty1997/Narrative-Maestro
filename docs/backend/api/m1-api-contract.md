@@ -837,7 +837,7 @@ M1 支持同步返回；当实现方选择流式 Director 回复时，返回 `mo
 }
 ```
 
-**Errors**：`project.not_found`、`content_safety.blocked`、`quota.monthly_limit_reached`、`llm.gateway_circuit_tripped`。
+**Errors**：`project.not_found`、`content_safety.blocked`、`quota.daily_token_limit_reached`、`quota.project_monthly_cost_limit_reached`、`llm.gateway_circuit_tripped`。
 
 **Side effects**：写 `conversations`；追加 `conversation.message_added`、`agent.task_started/completed`、`llm.*` 聚合事件；LLM 调用必须通过 `meteredLlmCall`。
 
@@ -1020,7 +1020,7 @@ M1 只支持更新节点文本、标题、同级排序与 metadata；复杂拖�
 
 **Response `200`**：SSE chunks，遵守 §4。完成后服务端自动 commit Writer draft 到 Gitea，并更新 `chapters.git_ref`、`status`、`draft_substate`。
 
-**Errors**：`chapter.not_found`、`chapter.invalid_transition`、`chapter.streaming_locked`、`quota.monthly_limit_reached`、`llm.gateway_circuit_tripped`。
+**Errors**：`chapter.not_found`、`chapter.invalid_transition`、`chapter.streaming_locked`、`quota.daily_token_limit_reached`、`quota.project_monthly_cost_limit_reached`、`llm.gateway_circuit_tripped`。
 
 **Side effects**：`BACKLOG/REVISING → DRAFTING(streaming)`；流结束后 `DRAFTING(done) → REVIEWING`；写 `chapter.status_changed`、`llm.stream_completed`、`chapter.generated` 事件。失败时按具体阶段写 `llm.error_occurred` 或 `agent.task_failed`。
 
@@ -1042,7 +1042,7 @@ M1 只支持更新节点文本、标题、同级排序与 metadata；复杂拖�
 
 **Response `200`**：`ReviewReportSummary`。
 
-**Errors**：`chapter.not_found`、`chapter.invalid_transition`、`review.git_ref_mismatch`、`quota.monthly_limit_reached`、`llm.gateway_circuit_tripped`。
+**Errors**：`chapter.not_found`、`chapter.invalid_transition`、`review.git_ref_mismatch`、`quota.daily_token_limit_reached`、`quota.project_monthly_cost_limit_reached`、`llm.gateway_circuit_tripped`。
 
 **Side effects**：写 `review_reports`；追加 `review.report_created`、`agent.task_completed`、`llm.*` 事件；结论为 `pass` 时章节进入 `USER_REVIEW`，`needs_revision` 时进入 `REVISING`，`blocked` 时进入 `BLOCKED`。
 
@@ -1478,7 +1478,8 @@ interface ChapterRevertRequest {
 | `chapter.edit_not_allowed` | 422 | 当前章节状态不允许作者编辑 |
 | `review.git_ref_mismatch` | 409 | 审核请求 git_ref 与当前章节不一致 |
 | `content_safety.blocked` | 422 | 内容合规拦截 |
-| `quota.monthly_limit_reached` | 429 | 月度 token 或成本上限触发 |
+| `quota.daily_token_limit_reached` | 429 | 用户日 token 软上限 100% 阻塞 |
+| `quota.project_monthly_cost_limit_reached` | 429 | 项目月成本上限 100% 阻塞 |
 | `llm.gateway_circuit_tripped` | 503 | provider 熔断或兜底失败 |
 | `gitea.unavailable` | 503 | Gitea 不可用 |
 | `gitea.version_not_found` | 404 | 指定 commit 不存在 |
