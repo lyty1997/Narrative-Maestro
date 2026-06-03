@@ -1,0 +1,180 @@
+/**
+ * Domain record（camelCase，服务端内部）——映射 PostgreSQL 行（migration 0001）。
+ * 对齐 `docs/backend/data/data-model.md` + `packages/core/migrations/0001_business_foundation.sql`。
+ *
+ * 这是 domain 形状，不是 wire DTO；A.05 落 Drizzle 时补「Drizzle $inferSelect == 本 record」一致性测试。
+ * microunits：PG 列是 bigint，M1 用 number（§1.5.1 安全区间，远低于 2^53）。
+ */
+import type {
+  ChapterStatus,
+  CurrencyCode,
+  DraftSubstate,
+  GuidanceLevel,
+  OperationType,
+  ProjectStatus,
+  UUIDv7
+} from "@narrative-maestro/shared";
+
+import type { ChapterId, ProjectId, TenantId, UserId } from "../context.ts";
+
+// projects 表
+export interface ProjectRecord {
+  id: ProjectId;
+  tenantId: TenantId;
+  title: string;
+  templateId: string; // PG text（非 enum）；service 出入口按 TemplateId 校验
+  status: ProjectStatus;
+  guidanceLevel: GuidanceLevel;
+  autoAdvance: boolean;
+  modelPreferences: Readonly<Record<string, unknown>>;
+  styleConfig: Readonly<Record<string, unknown>>;
+  monthlyCostLimitMicrounits: number;
+  currency: CurrencyCode;
+  gitRepoPath: string; // 内部字段，映射 wire 时剔除
+  deletedAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+// chapters 表（正文走 git，不在此表）
+export interface ChapterRecord {
+  id: ChapterId;
+  tenantId: TenantId;
+  projectId: ProjectId;
+  chapterNumber: number;
+  title: string;
+  status: ChapterStatus;
+  draftSubstate: DraftSubstate; // null | 'streaming' | 'paused' | 'done'
+  gitRef: string | null;
+  draftContentTemp: string | null;
+  draftRevision: number;
+  draftSessionId: UUIDv7 | null;
+  draftUpdatedAt: Date | null;
+  revision: number;
+  deletedAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+// chapter_versions 表
+export interface ChapterVersionRecord {
+  id: UUIDv7;
+  tenantId: TenantId;
+  projectId: ProjectId;
+  chapterId: ChapterId;
+  gitRef: string;
+  source: string; // 'writer' | 'author' | 'revert'（PG text）
+  note: string | null;
+  createdByUserId: UserId;
+  createdAt: Date;
+}
+
+// tenants 表
+export interface TenantRecord {
+  id: TenantId;
+  name: string;
+  ownerUserId: UserId;
+  plan: string; // 'free'（M1）
+  createdAt: Date;
+}
+
+// tenant_members 表
+export interface TenantMemberRecord {
+  tenantId: TenantId;
+  userId: UserId;
+  role: "owner"; // tenant_role enum，M1 仅 owner
+  joinedAt: Date;
+}
+
+// llm_usage_events 表（append-only 计量流水）
+export type LlmCallStatus = "succeeded" | "failed" | "partial_failed";
+export interface LlmUsageEventRecord {
+  id: UUIDv7;
+  tenantId: TenantId;
+  userId: UserId;
+  projectId: ProjectId | null;
+  chapterId: ChapterId | null;
+  taskKind: string;
+  provider: string;
+  modelRequested: string;
+  modelUsed: string;
+  status: LlmCallStatus;
+  inputTokens: number;
+  outputTokens: number;
+  cacheHitTokens: number;
+  cacheCreationTokens: number;
+  costMicrounits: number;
+  currency: CurrencyCode;
+  traceId: string;
+  errorCode: string | null;
+  periodMonth: string; // date（YYYY-MM-DD），按 user.timezone 对齐当月 1 日
+  occurredAt: Date;
+}
+
+// quota_monthly_buckets 表（可由 usage 重算，非真相源）
+export type QuotaScope = "user" | "project";
+export interface QuotaMonthlyBucketRecord {
+  id: UUIDv7;
+  tenantId: TenantId;
+  userId: UserId;
+  projectId: ProjectId | null;
+  scope: QuotaScope;
+  periodMonth: string;
+  inputTokensConsumed: number;
+  outputTokensConsumed: number;
+  cacheHitTokensConsumed: number;
+  cacheCreationTokensConsumed: number;
+  costConsumedMicrounits: number;
+  currency: CurrencyCode;
+  tokenLimitInput: number | null;
+  tokenLimitOutput: number | null;
+  costLimitMicrounits: number | null;
+  warnThresholdReached: boolean;
+  hardLimitReached: boolean;
+  recomputedAt: Date | null;
+  updatedAt: Date;
+}
+
+// event_store 表（不可变事件流；详见 eventstore-spec §3.1）
+export interface EntityRef {
+  kind: string;
+  id: string;
+}
+export type ActorType = "system" | "user" | "director" | "writer" | "reviewer" | "graphbuilder" | "stylist";
+export interface EventStoreRecord {
+  eventId: UUIDv7;
+  tenantId: TenantId;
+  projectId: ProjectId;
+  streamId: string;
+  streamRevision: number;
+  kind: string;
+  kindVersion: number;
+  actorType: ActorType;
+  actorId: UUIDv7 | null;
+  entityRef: EntityRef;
+  payload: unknown;
+  causeEventId: UUIDv7 | null;
+  gitRef: string | null;
+  traceId: string | null;
+  createdAt: Date;
+}
+
+// idempotency_keys 表（F9 后：operation_type 单列，无 method/route_scope）
+export type IdempotencyStatus = "processing" | "succeeded" | "failed_retryable" | "failed_final";
+export interface IdempotencyRecord {
+  id: UUIDv7;
+  tenantId: TenantId;
+  userId: UserId;
+  operationType: OperationType;
+  idempotencyKey: string;
+  requestHash: string;
+  status: IdempotencyStatus;
+  responseStatus: number | null; // replay 用 HTTP status（持久层蓄意保留 wire，§6.6 唯一例外）
+  responseBody: unknown;
+  resourceType: string | null;
+  resourceId: UUIDv7 | null;
+  errorCode: string | null;
+  expiresAt: Date;
+  createdAt: Date;
+  updatedAt: Date;
+}
