@@ -1,0 +1,123 @@
+/**
+ * M1 错误码 ABI（前后端共享，不能随意改名）。
+ *
+ * 归属（F5）：本文件出「错误码枚举 + code→httpStatus 映射表」，纯类型 + 数据、无行为；
+ * M1.A.06 的 `AppError(code, params, httpStatus, logMessage?)` 在其上实现行为。
+ * HTTP 响应只返回 `error_code` + `params`，中文文案只在前端 i18n。
+ *
+ * 对齐真相源：`docs/backend/api/m1-api-contract.md §9`（错误码矩阵）+ `§2`（错误响应契约）。
+ */
+import { z } from "zod";
+
+import type { UUIDv7 } from "./common.ts";
+
+// ── 错误码全集（§9 矩阵；用 as const 元组做单源，下方 ErrorCode / schema / 状态表都从它派生）──
+export const ERROR_CODES = [
+  "request.validation_failed",
+  "request.accept_header_required",
+  "request.invalid_cursor",
+  "request.idempotency_required",
+  "request.invalid_idempotency_key",
+  "request.idempotency_in_progress",
+  "request.idempotency_conflict",
+  "auth.session_expired",
+  "auth.csrf_invalid",
+  "auth.dev_provider_disabled",
+  "project.not_found",
+  "project.title_conflict",
+  "project.invalid_transition",
+  "project.minimum_structure_missing",
+  "template.not_found",
+  "outline.not_found",
+  "outline.revision_conflict",
+  "outline.order_conflict",
+  "rule.not_found",
+  "rule.revision_conflict",
+  "chapter.not_found",
+  "chapter.number_conflict",
+  "chapter.revision_conflict",
+  "chapter.draft_revision_conflict",
+  "chapter.git_ref_conflict",
+  "chapter.invalid_transition",
+  "chapter.streaming_locked",
+  "chapter.edit_not_allowed",
+  "review.git_ref_mismatch",
+  "content_safety.blocked",
+  "quota.monthly_limit_reached",
+  "llm.gateway_circuit_tripped",
+  "gitea.unavailable",
+  "gitea.version_not_found",
+  "system.unknown"
+] as const;
+
+export type ErrorCode = (typeof ERROR_CODES)[number];
+export const ErrorCodeSchema = z.enum(ERROR_CODES);
+
+// code → 默认 HTTP status（§9 第二列）。类型 Record<ErrorCode, number> 强制穷尽：漏一个 code 编译失败。
+export const ERROR_HTTP_STATUS: Readonly<Record<ErrorCode, number>> = {
+  "request.validation_failed": 400,
+  "request.accept_header_required": 400,
+  "request.invalid_cursor": 400,
+  "request.idempotency_required": 400,
+  "request.invalid_idempotency_key": 400,
+  "request.idempotency_in_progress": 409,
+  "request.idempotency_conflict": 409,
+  "auth.session_expired": 401,
+  "auth.csrf_invalid": 403,
+  "auth.dev_provider_disabled": 403,
+  "project.not_found": 404,
+  "project.title_conflict": 409,
+  "project.invalid_transition": 409,
+  "project.minimum_structure_missing": 422,
+  "template.not_found": 404,
+  "outline.not_found": 404,
+  "outline.revision_conflict": 409,
+  "outline.order_conflict": 409,
+  "rule.not_found": 404,
+  "rule.revision_conflict": 409,
+  "chapter.not_found": 404,
+  "chapter.number_conflict": 409,
+  "chapter.revision_conflict": 409,
+  "chapter.draft_revision_conflict": 409,
+  "chapter.git_ref_conflict": 409,
+  "chapter.invalid_transition": 409,
+  "chapter.streaming_locked": 423,
+  "chapter.edit_not_allowed": 422,
+  "review.git_ref_mismatch": 409,
+  "content_safety.blocked": 422,
+  "quota.monthly_limit_reached": 429,
+  "llm.gateway_circuit_tripped": 503,
+  "gitea.unavailable": 503,
+  "gitea.version_not_found": 404,
+  "system.unknown": 500
+};
+
+// ── 409 冲突错误码子集（§2.2a）；`current` 的具体形状由各域 DTO 提供 ──
+export const CONFLICT_ERROR_CODES = [
+  "outline.revision_conflict",
+  "rule.revision_conflict",
+  "chapter.revision_conflict",
+  "chapter.draft_revision_conflict",
+  "chapter.git_ref_conflict"
+] as const satisfies readonly ErrorCode[];
+export type ConflictErrorCode = (typeof CONFLICT_ERROR_CODES)[number];
+
+// params 只允许可序列化标量（§2.2a：Record<string, string|number|boolean|null>）。
+export type ErrorParams = Readonly<Record<string, string | number | boolean | null>>;
+
+// ── 错误响应封套（后端产出 → 前端 i18n 渲染）──
+export interface ErrorResponse {
+  error_code: ErrorCode;
+  params: ErrorParams;
+  request_id: UUIDv7;
+  trace_id: UUIDv7;
+}
+
+// 409 冲突封套：额外带服务端当前值快照 `current`，供前端对比 / 覆盖 / 放弃（§2.2a）。
+export interface ConflictErrorResponse<C extends ConflictErrorCode, TCurrent> {
+  error_code: C;
+  params: ErrorParams;
+  current: TCurrent;
+  request_id: UUIDv7;
+  trace_id: UUIDv7;
+}
