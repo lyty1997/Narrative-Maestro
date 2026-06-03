@@ -1,10 +1,11 @@
 /**
  * ChapterRepository 边界（§6.3）。状态迁移合法性不由 Repository 猜——service 调 transition 校验后再调本接口。
- * M1 chapters 表无 volume_id / rule_id 列（见 commands.ts 缺口说明），故 ChapterInsert 不含它们。
+ * chapters 有 volume_id 列（volumes 表 M1 未建，列可空、暂无 FK）；rule_id 非 chapters 列
+ * （rule↔chapter 经 rules.chapter_number 关联，不是 FK），故不在 Insert。
  */
 import type { ChapterStatus } from "@narrative-maestro/shared";
 
-import type { ChapterId, Page, PageQuery, ProjectId, TenantId } from "../context.ts";
+import type { ChapterId, Page, PageQuery, ProjectId, TenantId, VolumeId } from "../context.ts";
 import type { ChapterRecord } from "../domain/records.ts";
 
 export type ChapterRecordPage = Page<ChapterRecord>;
@@ -13,6 +14,7 @@ export interface ChapterInsert {
   id: ChapterId;
   tenantId: TenantId;
   projectId: ProjectId;
+  volumeId?: VolumeId | null; // 可空；M1 一般 null（volumes 表未建）
   chapterNumber: number;
   title: string;
 }

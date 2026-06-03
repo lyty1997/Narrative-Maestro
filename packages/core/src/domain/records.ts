@@ -15,7 +15,7 @@ import type {
   UUIDv7
 } from "@narrative-maestro/shared";
 
-import type { ChapterId, ProjectId, TenantId, UserId } from "../context.ts";
+import type { ChapterId, ProjectId, TenantId, UserId, VolumeId } from "../context.ts";
 
 // projects 表
 export interface ProjectRecord {
@@ -41,6 +41,7 @@ export interface ChapterRecord {
   id: ChapterId;
   tenantId: TenantId;
   projectId: ProjectId;
+  volumeId: VolumeId | null; // chapters.volume_id；volumes 表 M1 未建，列可空、暂无 FK，一般为 null
   chapterNumber: number;
   title: string;
   status: ChapterStatus;

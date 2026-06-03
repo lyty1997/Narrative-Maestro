@@ -113,6 +113,9 @@ CREATE TABLE chapters (
   id uuid PRIMARY KEY,
   tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
   project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  -- volume_id：章节所属卷（data-model.md chapters）。volumes 表 M1 暂未建，先建可空列、不加 FK；
+  -- volumes 落地后再 ALTER TABLE ADD CONSTRAINT 补 FK。M1 一般为 NULL。
+  volume_id uuid,
   chapter_number integer NOT NULL CHECK (chapter_number > 0),
   title text NOT NULL,
   status chapter_status NOT NULL DEFAULT 'BACKLOG',
