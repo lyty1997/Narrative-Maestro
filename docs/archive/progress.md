@@ -1880,3 +1880,24 @@ UI/交互层（A 系列，章节编辑器）：
 遗留 / 下一步：
 - A.03 代码未写：待 bootstrap 两个包 + 落 ~15 个类型文件 + DoD mock 自测（stub Repository + 正常/跨租户两类输入，证据贴回 AXMI-32）+ `pnpm typecheck`。
 - 连带提醒：A.05（AXMI-35）落 Drizzle schema 时 idempotency_keys 已是 `operation_type`（非 method/route_scope），且需补「Drizzle enum == migration == 契约」一致性测试；A.06（AXMI-34）的 AppError 复用 A.03 的 ErrorCode 枚举。
+
+
+### 2026-06-03 | AXMI-32 类型契约落地（shared + core 两包 + mock 自测全绿）
+
+主题：bootstrap `@narrative-maestro/shared` + `@narrative-maestro/core` 两个 workspace 包，落 M1 类型契约层，`pnpm verify` 全绿，证据贴回 AXMI-32。AXMI-32 已置 In Progress（PR #3 自动关联）。
+
+完成内容（commit `a3db8bd` feat(shared) + `0447848` feat(data)）：
+- shared（6 文件）：common（标量/枚举/OperationType/状态机转移表）+ errors（ErrorCode 全集 + ERROR_HTTP_STATUS 映射 + 409 封套）+ auth/projects/chapters；全部 zod 单源、`type = z.infer`。装 zod 3.25。
+- core（14 文件）：context（TenantContext/RequestContext/CommandContext/ID 别名=string/分页）+ domain（9 record 对齐 migration 0001 + 3 command）+ 6 Repository 接口 + I/O 类型 + TenantDb/SystemDb + 三个事务 helper 签名 + Project/Chapter/Auth service 接口（domain 入/出，无 PG 实现）。
+- mock 自测（tests/core/axmi32-type-contract.test.ts）：stub Repository 模拟 RLS 隔离 + 参考 ProjectService，3 用例（正常创建 / 跨租户 not_found / 错误码映射）全 pass。
+- DoD 全满足：无 InMemory*Store 残留；tenant 隔离 / 跨租户不可见 / 错误码映射入口覆盖；verify 五项全绿。
+
+坑点（沉淀）：
+- 项目 commitlint scope-enum 无 `core`（仅 api/web/shared/agents/data/llm/docs/infra/tests/repo）；core 包提交用 `data` scope。
+- `verbatimModuleSyntax` 严格：schema 只在 `typeof` 用 → 必须 `import type`（凑数 import 会被 consistent-type-imports 拒）；`prefer-optional-chain` 会抓 `x === undefined || x.y` 析取形态，要拆成独立 undefined 守卫的 if。
+- PostToolUse 安全 hook 每次 Write/Edit 跑 tsc+eslint，按 leaf-first 依赖顺序写文件可保持图始终可编译。
+
+遗留 / 下一步：
+- **migration 缺口**（转 A.05/AXMI-35）：migration 0001 chapters 表无 `volume_id`/`rule_id` 列，volumes/outlines/rules 表未建，但 API 契约有 volume_id；ChapterRecord 已按 migration 省略，M1 wire volume_id/rule_id 由边界忽略，A.05 决定补列还是恒 null。
+- 次要文档不一致：m1-api-contract §2.3 示例用了 `quota.daily_token_limit_reached`（不在 §9 矩阵），§9 用 `quota.monthly_limit_reached`；已按 §9 矩阵落 ErrorCode，示例可后续清理。
+- AXMI-32 待用户 review 后置 Done；A.03 → main 走 dev→main PR；下一并行入口 A.06（AXMI-34 Hono 管线，复用 ErrorCode 枚举）。
