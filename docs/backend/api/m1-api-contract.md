@@ -77,7 +77,7 @@ M1 使用 **Auth.js / NextAuth + dev-only Credentials Provider** 跑通真实 se
 `Idempotency-Key` 用来保护写请求重试，避免用户双击、浏览器 retry、网络断开重发时重复创建项目、重复触发 Writer 或重复 git commit。它像一次写 syscall 的“重放保护号”：key 标识用户意图，`request_hash` 校验这次 syscall 参数是否一致。
 
 **客户端 key 格式**：
-- 前端生成 key 时必须带业务前缀，格式为 `<scope>:<uuidv7>`，例如 `project.create:018f...`、`chapter.publish:018f...`、`writer.generate:018f...`。
+- 前端生成 key 时必须带业务前缀，格式为 `<scope>:<uuidv7>`，例如 `project.create:018f...`、`chapter.publish:018f...`、`chapter.generate:018f...`。
 - `scope` 前缀用于排障与可读性；服务端以路由推导的 `operation_type` 为权威操作身份，并断言 `key.scope === operation_type`，不一致即 `request.invalid_idempotency_key`。前端不得把 `tenant_id` / `user_id` 拼进 key。
 - key 只在同一次用户写操作及其 retry 中复用；用户重新点击一次新的写操作必须生成新 key。
 
