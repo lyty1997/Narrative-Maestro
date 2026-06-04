@@ -1942,3 +1942,21 @@ UI/交互层（A 系列，章节编辑器）：
 收尾：`pnpm verify` 全绿（check:docs/format/typecheck/lint/4 tests）；AXMI-32 贴 review 记录评论、AXMI-35 贴转入评论（Linear SSE 随机拒，各重试 1-2 次成功）。
 
 **补记（同日，用户追问后反转 #6）**：用户问「草稿这些非空原本能填什么值」，逐字段一查发现——四个草稿列里 `draft_content_temp`/`draft_session_id`/`draft_updated_at` 都没有诚实的非空空值（本就可空），**只有 `draft_revision` 是计数器、初值 1 天然有意义**，所以 migration 原来的 `NOT NULL DEFAULT 1` 不是手误。关键洞察：「有没有草稿」这个信号 `has_unpublished_draft` 布尔位已单独承载，不需靠 draft_revision=null 表达；可空反而让高频草稿保存的乐观锁多一条 `IS NULL → 1` 首存特判。用户拍**方案 B**：draft_revision 改回非空 `NOT NULL DEFAULT 1`，**反向**把契约 §8.4 + data-model 这两个「可空方」对齐成非空（commit `4ea2201` fix(data) migration+domain、`da2e4c0` docs+shared）。即上方 #6「统一可空」那条作废，以本补记为准。坑点：`fix(shared)` commit 主题以 `ChapterResource` 拉丁大写开头被 commitlint subject-case 拒，chapters.ts 遂被并入 `da2e4c0`（docs commit）——scope 略错但已推，不 rewrite dev 历史。dev 现领先 main 13 提交，待 dev→main PR。
+
+### 2026-06-04 | 外部 review（Codex 扫描）6 条全接受 + 修复
+
+主题：第二份外部 review（Codex）扫出 6 条，逐条核对代码/文档后**全接受**（无反驳）——其中 #4 打到我这次自己写的 event_store CASCADE、#2 是我那轮 max-effort review 的盲区。已全修，PR #4 合并后的 3 个新 commit 推 dev、CI 真 PG 全绿。
+
+修复（commit `99cb4b8` data / `fd40139` shared / `1f3a668` docs）：
+- **#1 bootstrap 撞 RLS**（P1）：FORCE RLS 下登录阶段无 tenantId 查不了 membership。用户拍方案 a——`withSystemTransaction` 连 **BYPASSRLS 专用角色**（contract §5.3 写明）+ migration 加 `tenant_members(user_id) WHERE role='owner'` partial unique 兜底 bootstrap 幂等。
+- **#2 publish 无法原子校验**（P1，我的盲区）：`ChapterPublishInput` 只有 expectedRevision，补 `expectedDraftRevision` + `expectedBaseGitRef`（同条 UPDATE 校验三把锁 + 清草稿），contract §6.3 写明禁「先 SELECT 后 UPDATE」。
+- **#3 zod 不 .strict()**（P2）：§212 要求未知字段拒绝，但裸 z.object() 是 strip。8 个入站 DTO 加 `.strict()`（伪造 tenant_id 本就被 auth context 覆盖、非越权，但违契约 + 丢纵深）。
+- **#4 ON DELETE CASCADE 撞 §584**（P2，含我的 event_store）：projects/chapters/chapter_versions/event_store FK 由 CASCADE 改 RESTRICT（event_store 永不删、绝不 cascade）；auth 表 + llm_usage SET NULL 保留。
+- **#5 drizzle.config 指向不存在的 schema.ts**（P2）：是 A.05 交付物，CI 走裸 SQL 不经 drizzle-kit，当前不 breaking；加注释标待 A.05。
+- **#6 operation_type 示例漂移**（P3）：§80 `writer.generate` → `chapter.generate`（否则前端照抄被判 invalid_idempotency_key）。
+
+坑点（沉淀）：
+- 加 `.strict()` 后 prettier 会把 `z.object({...}).strict()` 重排成多行链式；format:check 先红，`prettier --write` 一把过——直接接受其排版。
+- migration 多张表的 `tenant_id ... REFERENCES tenants(id) ON DELETE CASCADE` 行字字相同，Edit 必须带上下文（后随的表专属列/注释）才能唯一匹配。
+
+收尾：`pnpm verify` 全绿；dev push CI（含 Dev services and migration 真 PG）全绿，验证 FK RESTRICT + partial unique 索引建得成。dev 领先 main 3 提交，待新一轮 dev→main PR。
