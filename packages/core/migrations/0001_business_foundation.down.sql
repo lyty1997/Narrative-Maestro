@@ -2,6 +2,7 @@ DROP TRIGGER IF EXISTS llm_usage_events_no_update ON llm_usage_events;
 DROP FUNCTION IF EXISTS prevent_llm_usage_events_update();
 
 DROP TABLE IF EXISTS idempotency_keys;
+DROP TABLE IF EXISTS event_store;
 DROP TABLE IF EXISTS quota_monthly_buckets;
 DROP TABLE IF EXISTS llm_usage_events;
 DROP TABLE IF EXISTS chapter_versions;

@@ -7,7 +7,7 @@ import type { CreateChapterCommand, PublishChapterCommand } from "../domain/comm
 import type { ChapterRecord, ChapterVersionRecord } from "../domain/records.ts";
 
 export interface ChapterService {
-  // 校验项目属于当前 tenant + 章节号唯一 → 写 chapters + append chapter.created。
+  // 校验项目属于当前 tenant + 章节号唯一 +（若带 ruleId）规则存在且属本 tenant 否则 rule.not_found → 写 chapters + append chapter.created。
   createChapter(
     ctx: TenantContext,
     requestContext: RequestContext,

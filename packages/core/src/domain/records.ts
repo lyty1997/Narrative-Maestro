@@ -15,7 +15,7 @@ import type {
   UUIDv7
 } from "@narrative-maestro/shared";
 
-import type { ChapterId, ProjectId, TenantId, UserId, VolumeId } from "../context.ts";
+import type { ChapterId, ProjectId, StoryArcId, TenantId, UserId, VolumeId } from "../context.ts";
 
 // projects 表
 export interface ProjectRecord {
@@ -47,8 +47,10 @@ export interface ChapterRecord {
   status: ChapterStatus;
   draftSubstate: DraftSubstate; // null | 'streaming' | 'paused' | 'done'
   gitRef: string | null;
+  storyArcId: StoryArcId | null; // chapters.story_arc_id；story_arcs 表 M1 未建，列可空、暂无 FK，一般为 null
+  summary: string | null; // chapters.summary；章节摘要，创建时 null，由后续流程回填
   draftContentTemp: string | null;
-  draftRevision: number;
+  draftRevision: number | null; // 可空：NULL = 无草稿；首次保存草稿时置 1（对齐 data-model「int NULL」+ §8.4）
   draftSessionId: UUIDv7 | null;
   draftUpdatedAt: Date | null;
   revision: number;

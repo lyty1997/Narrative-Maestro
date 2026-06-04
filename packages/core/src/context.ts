@@ -15,6 +15,7 @@ export type ChapterId = UUIDv7;
 export type VolumeId = UUIDv7;
 export type RuleId = UUIDv7;
 export type OutlineId = UUIDv7;
+export type StoryArcId = UUIDv7;
 
 // ── 上下文对象 ─────────────────────────────────────────────────────────────
 // RequestContext（§3.1）：每个 HTTP request 一进 Hono 即生成。
