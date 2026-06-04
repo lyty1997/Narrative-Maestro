@@ -86,10 +86,14 @@ CREATE TABLE tenant_members (
   PRIMARY KEY (tenant_id, user_id)
 );
 CREATE INDEX tenant_members_user_id_tenant_id_idx ON tenant_members(user_id, tenant_id);
+-- 一个 user 只能有一个 owner tenant：默认 tenant bootstrap 幂等的 DB 兜底（配合 §5.3 BYPASSRLS 系统事务）。
+-- M1 role enum 仅 'owner'，本 partial unique 即「每 user 至多一个 owner membership」；Phase 2 多租户时 user 仍可作非 owner 加入他租户。
+CREATE UNIQUE INDEX tenant_members_one_owner_per_user_idx ON tenant_members(user_id) WHERE role = 'owner';
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY,
-  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  -- 核心业务链 FK 用 RESTRICT（data-model §584：禁用户请求触发 cascade 物理删除；hard purge 走受控 maintenance job）。
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
   title text NOT NULL,
   template_id text NOT NULL,
   status project_status NOT NULL DEFAULT 'INSPIRATION',
@@ -111,8 +115,8 @@ CREATE INDEX projects_tenant_status_updated_idx ON projects(tenant_id, status, u
 
 CREATE TABLE chapters (
   id uuid PRIMARY KEY,
-  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-  project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+  project_id uuid NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,
   -- volume_id：章节所属卷（data-model.md chapters）。volumes 表 M1 暂未建，先建可空列、不加 FK；
   -- volumes 落地后再 ALTER TABLE ADD CONSTRAINT 补 FK。M1 一般为 NULL。
   volume_id uuid,
@@ -142,9 +146,9 @@ CREATE INDEX chapters_tenant_project_status_idx ON chapters(tenant_id, project_i
 
 CREATE TABLE chapter_versions (
   id uuid PRIMARY KEY,
-  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-  project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-  chapter_id uuid NOT NULL REFERENCES chapters(id) ON DELETE CASCADE,
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+  project_id uuid NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,
+  chapter_id uuid NOT NULL REFERENCES chapters(id) ON DELETE RESTRICT,
   git_ref text NOT NULL,
   source text NOT NULL,
   note text,
@@ -159,8 +163,9 @@ CREATE UNIQUE INDEX chapter_versions_git_ref_idx ON chapter_versions(tenant_id, 
 -- entity_ref 用 jsonb 存 { kind, id }；stream_id 默认由 entity_ref 规范化得到（如 'chapter:<id>'）。
 CREATE TABLE event_store (
   event_id uuid PRIMARY KEY,
-  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-  project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  -- event_store 永不删除（data-model §584）：tenant/project FK 用 RESTRICT，杜绝 cascade 删审计流。
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+  project_id uuid NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,
   stream_id text NOT NULL,
   stream_revision integer NOT NULL,
   kind text NOT NULL,

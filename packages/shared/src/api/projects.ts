@@ -20,26 +20,30 @@ import {
 const JsonObjectSchema = z.record(z.string(), z.unknown());
 
 // POST /api/v1/projects 入站。
-export const ProjectCreateRequestSchema = z.object({
-  title: z.string().trim().min(1).max(80),
-  template_id: TemplateIdSchema,
-  guidance_level: GuidanceLevelSchema,
-  auto_advance: z.boolean(),
-  // 上限 300_000_000 microunits（¥300）：data-model §149 文档上限；防止超 2^53 精度丢失 / 超 bigint 溢出 500。
-  monthly_cost_limit_microunits: z.number().int().min(0).max(300_000_000).optional()
-});
+export const ProjectCreateRequestSchema = z
+  .object({
+    title: z.string().trim().min(1).max(80),
+    template_id: TemplateIdSchema,
+    guidance_level: GuidanceLevelSchema,
+    auto_advance: z.boolean(),
+    // 上限 300_000_000 microunits（¥300）：data-model §149 文档上限；防止超 2^53 精度丢失 / 超 bigint 溢出 500。
+    monthly_cost_limit_microunits: z.number().int().min(0).max(300_000_000).optional()
+  })
+  .strict();
 export type ProjectCreateRequest = z.infer<typeof ProjectCreateRequestSchema>;
 
 // PATCH /api/v1/projects/{id} 入站（字段级 PATCH，全部可选）。
-export const ProjectPatchRequestSchema = z.object({
-  title: z.string().trim().min(1).max(80).optional(),
-  guidance_level: GuidanceLevelSchema.optional(),
-  auto_advance: z.boolean().optional(),
-  // 同 create：上限 300_000_000 microunits（¥300，data-model §149）。
-  monthly_cost_limit_microunits: z.number().int().min(0).max(300_000_000).optional(),
-  model_preferences: JsonObjectSchema.optional(),
-  style_config: JsonObjectSchema.optional()
-});
+export const ProjectPatchRequestSchema = z
+  .object({
+    title: z.string().trim().min(1).max(80).optional(),
+    guidance_level: GuidanceLevelSchema.optional(),
+    auto_advance: z.boolean().optional(),
+    // 同 create：上限 300_000_000 microunits（¥300，data-model §149）。
+    monthly_cost_limit_microunits: z.number().int().min(0).max(300_000_000).optional(),
+    model_preferences: JsonObjectSchema.optional(),
+    style_config: JsonObjectSchema.optional()
+  })
+  .strict();
 export type ProjectPatchRequest = z.infer<typeof ProjectPatchRequestSchema>;
 
 // 出站资源（不暴露内部 git_repo_path；git_repo_ready 由 service 从 ProjectRecord 映射）。

@@ -194,13 +194,15 @@ Repository 不再单独接收裸 `db`。所有方法默认运行在同一事务�
 
 ### 5.3 withSystemTransaction
 
-只允许 migration、maintenance、测试 fixture 使用：
+只允许 migration、maintenance、**默认 tenant bootstrap**（`ensureDefaultTenant`，§8.4）、测试 fixture 使用：
 
 ```typescript
 async function withSystemTransaction<T>(fn: (tx: SystemDb) => Promise<T>): Promise<T>;
 ```
 
 普通 API、Agent、worker 不能用 `withSystemTransaction` 绕过 RLS。后台 worker 处理某个租户任务时仍必须用 `withTenantTransaction`。
+
+**RLS 绕过机制（实现约束）**：`tenants` / `tenant_members` 是 `FORCE ROW LEVEL SECURITY`，连表 owner 都受 policy 约束，故登录阶段（还没 tenantId）无法用普通连接按 `user_id` 查 membership。`withSystemTransaction` 必须连一个**带 `BYPASSRLS` 属性的专用系统角色**（仅用于 migration / maintenance / bootstrap，绝不跑普通业务），它无视 RLS 直接按 `user_id` 查/建默认 tenant。bootstrap 幂等再由 DB 唯一约束 `tenant_members(user_id) WHERE role='owner'` 兜底（migration 0001），保证并发首次登录不会建出两个 owner tenant。
 
 ---
 
@@ -247,6 +249,8 @@ interface ChapterRepository {
 ```
 
 状态迁移合法性不由 Repository 自己猜，必须由 service 调 transition function 校验后再调用 Repository。
+
+`publishGitRef` 的 `ChapterPublishInput` 必须在**同一条 UPDATE** 内原子校验三把锁——`expectedRevision`（主行）、`expectedDraftRevision`（草稿锁）、`expectedBaseGitRef`（当前 git_ref 须等于 base），任一不匹配分别返回 `chapter.revision_conflict` / `chapter.draft_revision_conflict` / `chapter.git_ref_conflict`；成功时同条 UPDATE 清空 `draft_content_temp`（草稿已发布）。禁止「先 SELECT 后 UPDATE」的非原子写法。
 
 ### 6.4 UsageRepository
 
