@@ -1347,7 +1347,7 @@ interface ChapterResource {
   draft_substate: DraftSubstate;
   git_ref: string | null;
   revision: number;
-  draft_revision: number | null;
+  draft_revision: number;
   draft_updated_at: ISODate | null;
   has_unpublished_draft: boolean;
   latest_review?: ReviewReportSummary;

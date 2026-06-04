@@ -199,7 +199,7 @@ chapters                # 章节元数据（正文走 git，不落这张表）
 ├── summary             # 章节摘要
 ├── revision            # int，行级乐观锁版本号（W+ 方案，§8.8）；UPDATE 必须 WHERE revision = ?（含 status / draft_substate / git_ref 切换）
 ├── draft_content_temp  # text NULL，作者编辑中的未提交草稿（../../frontend/editor-and-author-mode.md L2 层）；为 null 表示无未提交改动
-├── draft_revision      # int NULL，draft_content_temp 自己的乐观锁版本号（与 chapters.revision 分离，避免高频草稿 PATCH 影响主行）
+├── draft_revision      # int NOT NULL DEFAULT 1，draft_content_temp 自己的乐观锁版本号（与 chapters.revision 分离，避免高频草稿 PATCH 影响主行）
 ├── draft_session_id    # uuid NULL，最后写入草稿的会话 ID
 ├── draft_updated_at    # timestamptz NULL，服务端权威草稿更新时间
 ├── deleted_at          # timestamptz NULL；soft delete 标记（详见 §5 删除策略 + §6.2 partial unique index）

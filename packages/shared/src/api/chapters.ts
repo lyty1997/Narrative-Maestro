@@ -46,7 +46,7 @@ export const ChapterResourceSchema = z.object({
   draft_substate: DraftSubstateSchema,
   git_ref: z.string().nullable(),
   revision: RevisionSchema,
-  draft_revision: RevisionSchema.nullable(),
+  draft_revision: RevisionSchema,
   draft_updated_at: IsoDateSchema.nullable(),
   has_unpublished_draft: z.boolean(),
   latest_review: ReviewReportSummarySchema.optional(),
