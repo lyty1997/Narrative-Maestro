@@ -1960,3 +1960,28 @@ UI/交互层（A 系列，章节编辑器）：
 - migration 多张表的 `tenant_id ... REFERENCES tenants(id) ON DELETE CASCADE` 行字字相同，Edit 必须带上下文（后随的表专属列/注释）才能唯一匹配。
 
 收尾：`pnpm verify` 全绿；dev push CI（含 Dev services and migration 真 PG）全绿，验证 FK RESTRICT + partial unique 索引建得成。dev 领先 main 3 提交，待新一轮 dev→main PR。
+
+### 2026-06-04 | A.04（AXMI-33）LLM Gateway 计量契约重建
+
+主题：建全系统唯一 LLM 业务入口 `meteredLlmCall` 的**计量契约 + 计量逻辑 + mock 自测**。真相源 llm-gateway-spec §8 + quota-billing §1 + context-orchestrator §3.1（TaskKind）。路由/重试/五层兜底/SSE 流式属 A.12，不在本任务。
+
+动手前对齐（6 gap 决策）：G1 三列全补（llm_usage_events 补 call_id/task_id/is_byok，commit `4ef2c7a` 地基先行）/ G2 taskKind 收紧 string→TaskKind / G3 microunits 用 `number`（§1.5.1 安全区间）/ G4 TokenUsage 补 cache_creation / G5 context_capacity 仅随 result 返回**不入 ledger** / G6 命名按 A.03。
+
+落地（commit `a275d4c`，主体）：
+- **shared**：`TaskKindSchema` 单源——形状是「6 固定值 + `extension_${string}` 模板字面量」联合，故 `z.union([z.enum(6 固定), z.custom 校验 extension_ 前缀])`，**不能裸 z.enum**（穷举不了模板字面量）；`z.infer` 出来正好等于 spec 联合类型。
+- **新建 `@narrative-maestro/llm` 包**（packages/llm，依赖 core+shared+zod，已进 workspace + 根 deps）：
+  - `cost.ts`：token 计费系数表（input×1/output×1/cacheHit×0.1 仅 DeepSeek/cacheCreation×1）+ `computeCostMicrounits`（**公式在 src，模型单价是注入配置**，A.12 供正式价；缺登记抛 `UnknownModelPricingError`）；cache 类 token 走 inputPerToken，末尾 `Math.round` 取整微元。
+  - `metered-call.ts`：`meteredLlmCall`「先用后记账」——①归因校验（chapterId 非空⟹projectId 非空，章节成本必须能归项目）②调 provider（**事务外**，不能持 PG 事务等 LLM 返回）③算成本（失败/partial 的已耗 token 照计）④**短 tenant 事务**原子写 usage event + user/project 双 bucket ⑤写失败抛 `MeteringWriteError` 阻断业务（「用了但没记账」绝不允许）。不参与业务幂等 UoW，形态对应 contract §7.3。
+  - `mock-provider.ts`：注入式确定性 `MockLlmProvider`（responder 回调，测试 + 本地无 key 开发共用）。
+- **tests/llm/metered-call.test.ts**（仓库第 2 个测试套）：内存 UsageRepository + withTenantTransaction 替身，5 条——成功记账（手算 cost=5040 核对 + 双 bucket）/ 失败也记账（status=failed，input token 仍计入）/ 归因拒绝（不调 provider 不写流水）/ 跨月分桶（注入时钟跨月，periodMonth 不混）/ 记账写失败阻断（抛 MeteringWriteError）。
+
+事务边界判定（动手前读 contract §7 定死）：LLM 是慢网络调用，**不能**夹在 PG 事务里；故 meteredLlmCall 调完 provider 再开自己的短事务记账，等价 §7.3「外部副作用夹在短事务之间」。provider.call 若抛传输层异常（无 usage/callId）直接上抛，由 A.12 重试/兜底接管。
+
+A.04 留作下游（非本任务阻塞）：真实 PG UsageRepository（A.05）、DeepSeek/Kimi/GLM provider adapter + 路由 + 正式单价表（A.12）。
+
+坑点（沉淀）：
+- 新增 workspace 包：除 packages/llm/package.json 外，**根 package.json deps 也要加 `@narrative-maestro/llm: workspace:*`** 否则根 vitest 解析不到；改完跑 `pnpm install` 重链。
+- 模板字面量类型（`extension_${string}`）做 zod 校验只能 `z.union([z.enum, z.custom<T>(fn)])`，z.custom 的类型参数固定 T、运行时跑 fn，二者缺一不可。
+- `z.object().strict()` 同前坑：prettier 会重排多行；新文件 format:check 先红，`prettier --write` 一把过。
+
+收尾：`pnpm verify` 全绿（check:docs/format/typecheck/lint + 9 tests，含本任务 5 条）；commit `4ef2c7a`(G1 地基) + `a275d4c`(主体) 推 dev，CI（含真 PG）全绿。dev 领先 main 待新一轮 dev→main PR。
