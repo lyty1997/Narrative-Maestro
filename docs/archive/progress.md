@@ -1939,4 +1939,6 @@ UI/交互层（A 系列，章节编辑器）：
 - 添加 import 后再补用它的字段，中间态会被 PostToolUse eslint 抓 `no-unused-vars`（hook 的 eslint 单文件能跑规则，但报「未找到配置」警告）；下一编辑补上用法即解，最终 `pnpm verify` 为准。
 - 同一 review fix 常跨 data+shared+docs，按 commitlint scope-enum 拆 3 个 commit（data/shared/docs）比塞一个干净。
 
-收尾：`pnpm verify` 全绿（check:docs/format/typecheck/lint/4 tests）；AXMI-32 贴 review 记录评论、AXMI-35 贴转入评论（Linear SSE 随机拒，各重试 1-2 次成功）。dev 领先 main：原 7 提交 + `1d3a76f`/`55f01ca`/`e99aa5e` = 10 提交，待 dev→main PR。
+收尾：`pnpm verify` 全绿（check:docs/format/typecheck/lint/4 tests）；AXMI-32 贴 review 记录评论、AXMI-35 贴转入评论（Linear SSE 随机拒，各重试 1-2 次成功）。
+
+**补记（同日，用户追问后反转 #6）**：用户问「草稿这些非空原本能填什么值」，逐字段一查发现——四个草稿列里 `draft_content_temp`/`draft_session_id`/`draft_updated_at` 都没有诚实的非空空值（本就可空），**只有 `draft_revision` 是计数器、初值 1 天然有意义**，所以 migration 原来的 `NOT NULL DEFAULT 1` 不是手误。关键洞察：「有没有草稿」这个信号 `has_unpublished_draft` 布尔位已单独承载，不需靠 draft_revision=null 表达；可空反而让高频草稿保存的乐观锁多一条 `IS NULL → 1` 首存特判。用户拍**方案 B**：draft_revision 改回非空 `NOT NULL DEFAULT 1`，**反向**把契约 §8.4 + data-model 这两个「可空方」对齐成非空（commit `4ea2201` fix(data) migration+domain、`da2e4c0` docs+shared）。即上方 #6「统一可空」那条作废，以本补记为准。坑点：`fix(shared)` commit 主题以 `ChapterResource` 拉丁大写开头被 commitlint subject-case 拒，chapters.ts 遂被并入 `da2e4c0`（docs commit）——scope 略错但已推，不 rewrite dev 历史。dev 现领先 main 13 提交，待 dev→main PR。
