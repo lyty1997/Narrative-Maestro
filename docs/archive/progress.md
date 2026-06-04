@@ -1915,3 +1915,28 @@ UI/交互层（A 系列，章节编辑器）：
 遗留 / 下一步：
 - AXMI-32（含两处缺口修复）待 review；A.03 → main 走 dev→main PR（dev 领先 main：a71b67b 进度 + a3db8bd/0447848 + eed4d1a + 9dd065e + d9b37c6）。
 - 下一并行编码入口 A.06（AXMI-34 Hono 管线，复用 A.03 ErrorCode/AppError）。
+
+
+### 2026-06-04 | A.03 落地后 max-effort code review + 修复 8 项缺口
+
+主题：A.03 合并后跑 `/code-review max`（9 角度 fan-out + 1 票验证 + sweep），扫出 12 项；用户逐条拍板，就地修 8、转 A.05 两项、整洁度 4 项暂不修。📌 本条覆盖上方「AXMI-32 待 review」——AXMI-32 已 Done。
+
+发现与修复（3 commit：`1d3a76f` data / `55f01ca` shared / `e99aa5e` docs，已推 dev）：
+- **rule_id 丢弃**（契约缺陷）：POST chapters 契约 §951/§957 收 rule_id 且文档 rule.not_found，但 CreateChapterCommand 漏 ruleId → 边界映射静默丢弃、service 永远无法校验/返回 404。修：CreateChapterCommand 加 `ruleId?: RuleId|null`（service 入参，不存 chapters 行）+ 改正错误的「非列即不进 command」注释。
+- **event_store 无 DDL**（契约缺陷）：records.ts 新声明 EventStoreRecord/Repository 且 §7.2 要求与业务写同事务 append，但 migration 0001 无建表、注释却称「对齐 0001」。修：按 eventstore-spec §3.1 在 0001 补建 event_store 表（15 列 + 唯一约束 + 5 索引 + RLS + down drop）。
+- **chapters 漏 story_arc_id/summary**：data-model §1.1 声明两列，migration+ChapterRecord 都缺（这次只补了 volume_id）。修：补两列（story_arcs 未建故 story_arc_id 可空无 FK，同 volume_id 待遇）+ 联动 ChapterRecord + 新增 StoryArcId 别名。
+- **draft_revision 可空性三方打架**：契约 §8.4 `number|null` + data-model「int NULL」vs migration `NOT NULL DEFAULT 1` vs domain 非空。深挖判定 migration 是离群值（draft_content_temp/draft_updated_at/draft_revision 是「无草稿即三者皆 null」一组）。修：统一可空——migration 去 NOT NULL/DEFAULT、ChapterRecord.draftRevision→number|null、wire 保持可空。
+- **monthly_cost 无 .max()**：zod 只 `.min(0)`，超 2^53 精度丢失/超 bigint 溢出 500，违反 data-model §149「0-300_000_000」。修：create+patch 加 `.max(300_000_000)`。
+- **revision 裸 int**：ChapterResource/DraftPatchResponse/两个 409-current 的 revision 字段裸 `z.number().int()`，入站却用 RevisionSchema。修：全部复用 RevisionSchema（保留各自可空性）。
+- **IsoDate 只验长度**：`z.string().max(40)` 放任 "not-a-date"。修：加 `.datetime({offset:true})`。
+- **§7.2 文档示例漏 operationType**：UoW 调用示例 opts 缺 operationType（IdempotentCommandContext 要求）。修：补回。
+- **幂等 key CHECK 魔数 39**：真实最短 key 48（`rule.update:`+uuid）。修：改结构正则 `^<scope>:<uuidv7>$`。
+
+转 A.05（AXMI-35，已贴评论）：① operation_type 由 text 升 PG 枚举 + 一致性测试；② 跨租户测试覆盖补 list/update/softDelete + 「存在但隐藏」断言。
+暂不修（整洁度低优）：7 个 *Id 别名全等 UUIDv7、ProjectInsert/Patch 重复 CreateProjectCommand 字段组、replay_success/failure 同负载、records 内联枚举联合（第三份枚举拷贝）。
+
+坑点（沉淀）：
+- 添加 import 后再补用它的字段，中间态会被 PostToolUse eslint 抓 `no-unused-vars`（hook 的 eslint 单文件能跑规则，但报「未找到配置」警告）；下一编辑补上用法即解，最终 `pnpm verify` 为准。
+- 同一 review fix 常跨 data+shared+docs，按 commitlint scope-enum 拆 3 个 commit（data/shared/docs）比塞一个干净。
+
+收尾：`pnpm verify` 全绿（check:docs/format/typecheck/lint/4 tests）；AXMI-32 贴 review 记录评论、AXMI-35 贴转入评论（Linear SSE 随机拒，各重试 1-2 次成功）。dev 领先 main：原 7 提交 + `1d3a76f`/`55f01ca`/`e99aa5e` = 10 提交，待 dev→main PR。
