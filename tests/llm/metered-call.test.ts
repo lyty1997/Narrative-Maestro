@@ -203,14 +203,14 @@ describe("meteredLlmCall —— 计量契约（mock 自测）", () => {
     expect(store.buckets.get(`project:${USER_A}:${PROJECT_A}:2026-06-01`)?.costConsumedMicrounits).toBe(5040);
   });
 
-  it("失败也记账：provider 返回 failed + 已耗 input token → 记 failed 流水，token 仍计入", async () => {
+  it("partial_failed 记账：部分失败（有部分 content + 已耗 token）→ 记 partial_failed 流水，token 仍计入", async () => {
     const store = makeUsageStore();
     const provider = new MockLlmProvider(() =>
       okResult({
-        status: "failed",
-        content: "",
-        errorCode: "provider.timeout",
-        usage: { inputTokens: 800, outputTokens: 0, cacheHitTokens: 0, cacheCreationTokens: 0 }
+        status: "partial_failed",
+        content: "只写到一半就断流的正文…",
+        errorCode: "provider.stream_truncated",
+        usage: { inputTokens: 1000, outputTokens: 200, cacheHitTokens: 0, cacheCreationTokens: 0 }
       })
     );
     const deps = makeDeps(provider, { withTenantTransaction: store.withTenantTransaction });
@@ -223,13 +223,13 @@ describe("meteredLlmCall —— 计量契约（mock 自测）", () => {
 
     const result = await meteredLlmCall(deps, ctx, baseInput);
 
-    // cost = 800×1×2 = 1600（失败但 input token 已消耗，照计）
-    expect(result.status).toBe("failed");
-    expect(result.costMicrounits).toBe(1600);
+    // cost = 1000×1×2 + 200×1×6 = 2000 + 1200 = 3200（部分失败但已耗 token 照计）
+    expect(result.status).toBe("partial_failed");
+    expect(result.costMicrounits).toBe(3200);
     expect(store.events).toHaveLength(1);
-    expect(store.events[0]?.status).toBe("failed");
-    expect(store.events[0]?.errorCode).toBe("provider.timeout");
-    expect(store.buckets.get(`user:${USER_A}:-:2026-06-01`)?.inputTokensConsumed).toBe(800);
+    expect(store.events[0]?.status).toBe("partial_failed");
+    expect(store.events[0]?.errorCode).toBe("provider.stream_truncated");
+    expect(store.buckets.get(`user:${USER_A}:-:2026-06-01`)?.inputTokensConsumed).toBe(1000);
   });
 
   it("归因拒绝：chapterId 非空但 projectId 为空 → AttributionError，不调 provider、不写流水", async () => {
