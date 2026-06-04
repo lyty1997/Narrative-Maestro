@@ -13,8 +13,8 @@ import { z } from "zod";
 export const UuidSchema = z.string().uuid();
 export type UUIDv7 = z.infer<typeof UuidSchema>;
 
-// ISODate：ISO 8601 UTC 字符串，最大 40 字符（§1.5.1）。服务端权威时间由后端生成。
-export const IsoDateSchema = z.string().max(40);
+// ISODate：ISO 8601 时间字符串（校验 datetime 格式，允许 Z 或 ±HH:MM 偏移），最大 40 字符（§1.5.1）。服务端权威时间由后端生成 UTC。
+export const IsoDateSchema = z.string().datetime({ offset: true }).max(40);
 export type ISODate = z.infer<typeof IsoDateSchema>;
 
 // ── 枚举（zod 单源）──────────────────────────────────────────────────────────

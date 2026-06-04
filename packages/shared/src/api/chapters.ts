@@ -45,8 +45,8 @@ export const ChapterResourceSchema = z.object({
   status: ChapterStatusSchema,
   draft_substate: DraftSubstateSchema,
   git_ref: z.string().nullable(),
-  revision: z.number().int(),
-  draft_revision: z.number().int().nullable(),
+  revision: RevisionSchema,
+  draft_revision: RevisionSchema.nullable(),
   draft_updated_at: IsoDateSchema.nullable(),
   has_unpublished_draft: z.boolean(),
   latest_review: ReviewReportSummarySchema.optional(),
@@ -82,7 +82,7 @@ export type DraftPatchRequest = z.infer<typeof DraftPatchRequestSchema>;
 
 export const DraftPatchResponseSchema = z.object({
   chapter_id: UuidSchema,
-  draft_revision: z.number().int(),
+  draft_revision: RevisionSchema,
   draft_updated_at: IsoDateSchema,
   sync_status: z.literal("saved_to_l2")
 });
@@ -145,7 +145,7 @@ export type ChapterDiffResource = z.infer<typeof ChapterDiffResourceSchema>;
 // ── 409 冲突 current 形状（§2.2a）──────────────────────────────────────────
 export const DraftConflictCurrentSchema = z.object({
   chapter_id: UuidSchema,
-  draft_revision: z.number().int(),
+  draft_revision: RevisionSchema,
   draft_content_temp: z.string().nullable(),
   draft_updated_at: IsoDateSchema.nullable(),
   draft_session_id: UuidSchema.nullable()
@@ -154,7 +154,7 @@ export type DraftConflictCurrent = z.infer<typeof DraftConflictCurrentSchema>;
 
 export const GitRefConflictCurrentSchema = z.object({
   chapter_id: UuidSchema,
-  chapter_revision: z.number().int(),
+  chapter_revision: RevisionSchema,
   git_ref: z.string().nullable(),
   latest_version: ChapterVersionResourceSchema.optional()
 });
