@@ -28,11 +28,13 @@ export const ReviewReportSummarySchema = z.object({
 });
 export type ReviewReportSummary = z.infer<typeof ReviewReportSummarySchema>;
 
-export const ReviewCreateRequestSchema = z.object({
-  chapter_revision: RevisionSchema,
-  git_ref: GitRefSchema,
-  round: z.literal("textual")
-});
+export const ReviewCreateRequestSchema = z
+  .object({
+    chapter_revision: RevisionSchema,
+    git_ref: GitRefSchema,
+    round: z.literal("textual")
+  })
+  .strict();
 export type ReviewCreateRequest = z.infer<typeof ReviewCreateRequestSchema>;
 
 // ── 章节资源 ──────────────────────────────────────────────────────────────
@@ -63,21 +65,25 @@ export const ChapterSummarySchema = ChapterResourceSchema.omit({
 });
 export type ChapterSummary = z.infer<typeof ChapterSummarySchema>;
 
-export const ChapterCreateRequestSchema = z.object({
-  chapter_number: z.number().int().min(1).max(100_000),
-  title: z.string().trim().min(1).max(120),
-  volume_id: UuidSchema.nullable().optional(),
-  rule_id: UuidSchema.nullable().optional()
-});
+export const ChapterCreateRequestSchema = z
+  .object({
+    chapter_number: z.number().int().min(1).max(100_000),
+    title: z.string().trim().min(1).max(120),
+    volume_id: UuidSchema.nullable().optional(),
+    rule_id: UuidSchema.nullable().optional()
+  })
+  .strict();
 export type ChapterCreateRequest = z.infer<typeof ChapterCreateRequestSchema>;
 
 // ── L2 草稿保存（draft_revision 乐观锁）──────────────────────────────────────
-export const DraftPatchRequestSchema = z.object({
-  draft_content_temp: z.string().max(500_000),
-  draft_revision: RevisionSchema,
-  draft_session_id: UuidSchema,
-  client_updated_at: IsoDateSchema
-});
+export const DraftPatchRequestSchema = z
+  .object({
+    draft_content_temp: z.string().max(500_000),
+    draft_revision: RevisionSchema,
+    draft_session_id: UuidSchema,
+    client_updated_at: IsoDateSchema
+  })
+  .strict();
 export type DraftPatchRequest = z.infer<typeof DraftPatchRequestSchema>;
 
 export const DraftPatchResponseSchema = z.object({
@@ -89,29 +95,35 @@ export const DraftPatchResponseSchema = z.object({
 export type DraftPatchResponse = z.infer<typeof DraftPatchResponseSchema>;
 
 // ── Writer 生成 ──────────────────────────────────────────────────────────
-export const ChapterGenerateRequestSchema = z.object({
-  chapter_revision: RevisionSchema,
-  rule_id: UuidSchema.nullable().optional(),
-  model_override: z.string().nullable().optional()
-});
+export const ChapterGenerateRequestSchema = z
+  .object({
+    chapter_revision: RevisionSchema,
+    rule_id: UuidSchema.nullable().optional(),
+    model_override: z.string().nullable().optional()
+  })
+  .strict();
 export type ChapterGenerateRequest = z.infer<typeof ChapterGenerateRequestSchema>;
 
 // ── 版本（Gitea commit）──────────────────────────────────────────────────
-export const ChapterPublishRequestSchema = z.object({
-  chapter_revision: RevisionSchema,
-  draft_revision: RevisionSchema,
-  base_git_ref: GitRefSchema.nullable(),
-  commit_message: z.string().trim().min(1).max(160),
-  submit_for_review: z.boolean()
-});
+export const ChapterPublishRequestSchema = z
+  .object({
+    chapter_revision: RevisionSchema,
+    draft_revision: RevisionSchema,
+    base_git_ref: GitRefSchema.nullable(),
+    commit_message: z.string().trim().min(1).max(160),
+    submit_for_review: z.boolean()
+  })
+  .strict();
 export type ChapterPublishRequest = z.infer<typeof ChapterPublishRequestSchema>;
 
-export const ChapterRevertRequestSchema = z.object({
-  chapter_revision: RevisionSchema,
-  target_sha: GitRefSchema,
-  commit_message: z.string().trim().min(1).max(160),
-  submit_for_review: z.boolean()
-});
+export const ChapterRevertRequestSchema = z
+  .object({
+    chapter_revision: RevisionSchema,
+    target_sha: GitRefSchema,
+    commit_message: z.string().trim().min(1).max(160),
+    submit_for_review: z.boolean()
+  })
+  .strict();
 export type ChapterRevertRequest = z.infer<typeof ChapterRevertRequestSchema>;
 
 export const ChapterVersionResourceSchema = z.object({
