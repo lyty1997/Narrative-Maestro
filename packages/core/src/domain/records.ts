@@ -12,6 +12,7 @@ import type {
   GuidanceLevel,
   OperationType,
   ProjectStatus,
+  TaskKind,
   UUIDv7
 } from "@narrative-maestro/shared";
 
@@ -99,7 +100,7 @@ export interface LlmUsageEventRecord {
   chapterId: ChapterId | null;
   callId: string; // 本次 provider 调用唯一 ID
   taskId: string; // Orchestrator 任务边界 ID（Layer C）
-  taskKind: string;
+  taskKind: TaskKind; // 任务类型（计费归属维度）；真相源 context-orchestrator-spec §3.1
   provider: string;
   modelRequested: string;
   modelUsed: string;

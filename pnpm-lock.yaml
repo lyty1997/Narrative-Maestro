@@ -14,6 +14,9 @@ importers:
       '@narrative-maestro/core':
         specifier: workspace:*
         version: link:packages/core
+      '@narrative-maestro/llm':
+        specifier: workspace:*
+        version: link:packages/llm
       '@narrative-maestro/shared':
         specifier: workspace:*
         version: link:packages/shared
@@ -98,6 +101,18 @@ importers:
       '@narrative-maestro/shared':
         specifier: workspace:*
         version: link:../shared
+
+  packages/llm:
+    dependencies:
+      '@narrative-maestro/core':
+        specifier: workspace:*
+        version: link:../core
+      '@narrative-maestro/shared':
+        specifier: workspace:*
+        version: link:../shared
+      zod:
+        specifier: ^3.23.8
+        version: 3.25.76
 
   packages/shared:
     dependencies:

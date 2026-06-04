@@ -80,6 +80,34 @@ export const OperationTypeSchema = z.enum([
 ]);
 export type OperationType = z.infer<typeof OperationTypeSchema>;
 
+// ── TaskKind：Layer C 任务边界标识（LLM 计费 / EventStore actor / 熔断器作用域同此粒度）──────
+// 真相源 `docs/backend/services/context-orchestrator-spec.md §3.1`。
+// 形状是「6 个固定值 + extension_<slug> 模板字面量」的联合——后者无法用 z.enum 穷举，
+// 故拆成 z.union([固定 enum, z.custom 校验扩展前缀])，z.infer 出来正好等于 spec 的联合类型：
+//   'writer_chapter_draft' | ... | 'import_analysis' | `extension_${string}`
+// 扩展槽 Phase 1 唯一实例是 'extension_stylist'（post_draft 扩展点）。
+export const FIXED_TASK_KINDS = [
+  "writer_chapter_draft", // Writer 章节生成
+  "chapter_review", // Reviewer 章节审核（内部含 textual + structural 两轮装配，对外是一个任务）
+  "director_translate", // Director 审核报告归纳转译
+  "director_verify", // Director 独立核验
+  "graphbuilder_extract", // GraphBuilder 抽取 pending 增量
+  "import_analysis" // 导入分析
+] as const;
+
+// 扩展任务前缀正则：extension_ 后跟小写 slug（字母开头，字母/数字/下划线）。
+const EXTENSION_TASK_KIND_RE = /^extension_[a-z][a-z0-9_]*$/;
+
+export const TaskKindSchema = z.union([
+  z.enum(FIXED_TASK_KINDS),
+  // z.custom<T>：运行时跑校验函数，类型侧固定为 T（模板字面量），不参与穷举。
+  z.custom<`extension_${string}`>(
+    (value) => typeof value === "string" && EXTENSION_TASK_KIND_RE.test(value),
+    { message: "task_kind 非法：扩展任务须形如 extension_<slug>（小写 slug）" }
+  )
+]);
+export type TaskKind = z.infer<typeof TaskKindSchema>;
+
 // ── 状态机转移表（机器可读真相源；架构层 PlantUML 见 architecture.md §5.1/§5.4）──────
 // `transitionTo()` 校验器与 `*.invalid_transition` 错误码以本表为唯一数据源。
 // 用 `satisfies` 强制：① 覆盖全部状态键（漏一个编译失败）② 取值都是合法状态。
