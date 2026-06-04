@@ -1856,3 +1856,89 @@ UI/交互层（A 系列，章节编辑器）：
 - 安全：旧 token 仍在 git 历史（按决策不洗历史），靠用户轮换密钥兜底（用户负责）。
 - CI 有 Node.js 20 actions 弃用警告（checkout@v4 等，2026-06-16 起强制 Node 24）——后续顺手升 action 版本。
 - 下一步：业务编码 A.03（AXMI-32 类型契约）+ A.06（AXMI-34 Hono 管线），各起独立 feature 分支 + PR。
+
+
+### 2026-06-03 | AXMI-32 动手前契约对齐（7 处跨文档修复）+ 合并进 main
+
+主题：A.03（AXMI-32 类型契约重建）动手前按「先对齐 API」通读真相源，批判性扫出 9 处 domain/wire 与命名不一致，与用户逐条确认后改 7 处并合并进 main。
+
+决策（用户拍板）：
+- 包边界：建 `@narrative-maestro/core` + `@narrative-maestro/shared`（M1 子集），依赖方向 core→shared（core 只 import 词表枚举/标量/错误码，不 import wire DTO）。
+- ID 策略：全栈 `UUIDv7 = string`（有意覆盖「branded type 防混用」的全局 TS 规范；ProjectId 等落纯别名，后续可非破坏升级 brand）。
+- service 边界：service facade 只说 domain（command 入 / record 出），wire↔domain 映射收口到 `apps/api` 边界 → core 传输无关。
+- F9 幂等去 HTTP 化：唯一作用域 `method+route_scope` → 传输无关 `operation_type`；`request_hash = sha256(operationType + command_input)`；idempotency key 的 scope 前缀降级为「须等于 operation_type」的可读冗余。
+
+完成内容（commit `cf98f58`，PR #3 → main `e42032f`）：
+- 改 7 处共 22 edit / 5 文件：repository-and-transaction-contract（9）+ m1-api-contract（7）+ data-model（3）+ eventstore-spec（1）+ migration 0001（2）。
+- F2 EventStore 命名消歧 / F3 TenantContext 去重 / F5 ErrorCode 归属（A.03 出枚举+映射表、A.06 出 AppError）/ F6+F7 domain↔wire 分层 + mappers 落 apps/api / F8 microunits 安全区间（bigint→number）/ F9 见上。
+- pre-commit `check-doc-links` 零悬空；远端 CI 双 job 全绿后 PR #3 merge commit 合并；dev 保留为工作分支。
+
+坑点：
+- 本仓库 main 合并一律走 dev→main PR（PR #1/#2/#3 同模式），不直接 push；push 前先 `git fetch`（本地 remote-tracking 易过期，曾被「remote 有你没有的提交」挡下，未强推）。
+- commitlint `subject-case` 拒绝拉丁大写/编号开头的主题（"A.03…" 被拒），中文开头才过。
+
+遗留 / 下一步：
+- A.03 代码未写：待 bootstrap 两个包 + 落 ~15 个类型文件 + DoD mock 自测（stub Repository + 正常/跨租户两类输入，证据贴回 AXMI-32）+ `pnpm typecheck`。
+- 连带提醒：A.05（AXMI-35）落 Drizzle schema 时 idempotency_keys 已是 `operation_type`（非 method/route_scope），且需补「Drizzle enum == migration == 契约」一致性测试；A.06（AXMI-34）的 AppError 复用 A.03 的 ErrorCode 枚举。
+
+
+### 2026-06-03 | AXMI-32 类型契约落地（shared + core 两包 + mock 自测全绿）
+
+主题：bootstrap `@narrative-maestro/shared` + `@narrative-maestro/core` 两个 workspace 包，落 M1 类型契约层，`pnpm verify` 全绿，证据贴回 AXMI-32。AXMI-32 已置 In Progress（PR #3 自动关联）。
+
+完成内容（commit `a3db8bd` feat(shared) + `0447848` feat(data)）：
+- shared（6 文件）：common（标量/枚举/OperationType/状态机转移表）+ errors（ErrorCode 全集 + ERROR_HTTP_STATUS 映射 + 409 封套）+ auth/projects/chapters；全部 zod 单源、`type = z.infer`。装 zod 3.25。
+- core（14 文件）：context（TenantContext/RequestContext/CommandContext/ID 别名=string/分页）+ domain（9 record 对齐 migration 0001 + 3 command）+ 6 Repository 接口 + I/O 类型 + TenantDb/SystemDb + 三个事务 helper 签名 + Project/Chapter/Auth service 接口（domain 入/出，无 PG 实现）。
+- mock 自测（tests/core/axmi32-type-contract.test.ts）：stub Repository 模拟 RLS 隔离 + 参考 ProjectService，3 用例（正常创建 / 跨租户 not_found / 错误码映射）全 pass。
+- DoD 全满足：无 InMemory*Store 残留；tenant 隔离 / 跨租户不可见 / 错误码映射入口覆盖；verify 五项全绿。
+
+坑点（沉淀）：
+- 项目 commitlint scope-enum 无 `core`（仅 api/web/shared/agents/data/llm/docs/infra/tests/repo）；core 包提交用 `data` scope。
+- `verbatimModuleSyntax` 严格：schema 只在 `typeof` 用 → 必须 `import type`（凑数 import 会被 consistent-type-imports 拒）；`prefer-optional-chain` 会抓 `x === undefined || x.y` 析取形态，要拆成独立 undefined 守卫的 if。
+- PostToolUse 安全 hook 每次 Write/Edit 跑 tsc+eslint，按 leaf-first 依赖顺序写文件可保持图始终可编译。
+
+遗留 / 下一步：
+- **migration 缺口**（转 A.05/AXMI-35）：migration 0001 chapters 表无 `volume_id`/`rule_id` 列，volumes/outlines/rules 表未建，但 API 契约有 volume_id；ChapterRecord 已按 migration 省略，M1 wire volume_id/rule_id 由边界忽略，A.05 决定补列还是恒 null。
+- 次要文档不一致：m1-api-contract §2.3 示例用了 `quota.daily_token_limit_reached`（不在 §9 矩阵），§9 用 `quota.monthly_limit_reached`；已按 §9 矩阵落 ErrorCode，示例可后续清理。
+- AXMI-32 待用户 review 后置 Done；A.03 → main 走 dev→main PR；下一并行入口 A.06（AXMI-34 Hono 管线，复用 ErrorCode 枚举）。
+
+
+### 2026-06-03 | A.03 落地后两处缺口就地修复（volume_id 补列 + 配额错误码细粒度）
+
+主题：用户拍板把上一条「遗留」的两处不一致就地修掉（不再转后续），全仓收敛。📌 本条覆盖上方「migration 缺口 / 次要文档不一致」两条遗留。
+
+完成内容：
+- **volume_id 补列**（commit `9dd065e` fix(data)）：data-model + ChapterResource 都有 volume_id，唯 migration 0001 chapters 缺——补可空 `volume_id` 列（volumes 表未建故暂不加 FK，落地后 ALTER ADD）；联动 ChapterRecord/ChapterInsert/CreateChapterCommand 加 volumeId。修正口径：`rule_id` 非 chapters 列（rule↔chapter 经 rules.chapter_number 关联），不进 domain。
+- **配额错误码细粒度**（commit `d9b37c6` fix(shared)）：§9 矩阵原用笼统 `quota.monthly_limit_reached`，与 §2.3 + i18n §4 两张示例表 + 4-配额设计的 `quota.daily_token_limit_reached` + `quota.project_monthly_cost_limit_reached` 冲突；用户定以细粒度为准。改 shared ErrorCode ABI（穷尽校验自动保证 ERROR_CODES 与 ERROR_HTTP_STATUS 一致）+ §9 矩阵拆两行 + §2.3 示例 + 三处 endpoint Errors 列表 + m1-frontend §8.2（用 `quota.*` 通配）。i18n §4 本就细粒度。
+- 两次 `pnpm verify` 全绿；tsc 的 Record<ErrorCode,number> 穷尽校验在改 ABI 时正确报错、强制同步映射表——证明单源设计有效。
+
+遗留 / 下一步：
+- AXMI-32（含两处缺口修复）待 review；A.03 → main 走 dev→main PR（dev 领先 main：a71b67b 进度 + a3db8bd/0447848 + eed4d1a + 9dd065e + d9b37c6）。
+- 下一并行编码入口 A.06（AXMI-34 Hono 管线，复用 A.03 ErrorCode/AppError）。
+
+
+### 2026-06-04 | A.03 落地后 max-effort code review + 修复 8 项缺口
+
+主题：A.03 合并后跑 `/code-review max`（9 角度 fan-out + 1 票验证 + sweep），扫出 12 项；用户逐条拍板，就地修 8、转 A.05 两项、整洁度 4 项暂不修。📌 本条覆盖上方「AXMI-32 待 review」——AXMI-32 已 Done。
+
+发现与修复（3 commit：`1d3a76f` data / `55f01ca` shared / `e99aa5e` docs，已推 dev）：
+- **rule_id 丢弃**（契约缺陷）：POST chapters 契约 §951/§957 收 rule_id 且文档 rule.not_found，但 CreateChapterCommand 漏 ruleId → 边界映射静默丢弃、service 永远无法校验/返回 404。修：CreateChapterCommand 加 `ruleId?: RuleId|null`（service 入参，不存 chapters 行）+ 改正错误的「非列即不进 command」注释。
+- **event_store 无 DDL**（契约缺陷）：records.ts 新声明 EventStoreRecord/Repository 且 §7.2 要求与业务写同事务 append，但 migration 0001 无建表、注释却称「对齐 0001」。修：按 eventstore-spec §3.1 在 0001 补建 event_store 表（15 列 + 唯一约束 + 5 索引 + RLS + down drop）。
+- **chapters 漏 story_arc_id/summary**：data-model §1.1 声明两列，migration+ChapterRecord 都缺（这次只补了 volume_id）。修：补两列（story_arcs 未建故 story_arc_id 可空无 FK，同 volume_id 待遇）+ 联动 ChapterRecord + 新增 StoryArcId 别名。
+- **draft_revision 可空性三方打架**：契约 §8.4 `number|null` + data-model「int NULL」vs migration `NOT NULL DEFAULT 1` vs domain 非空。深挖判定 migration 是离群值（draft_content_temp/draft_updated_at/draft_revision 是「无草稿即三者皆 null」一组）。修：统一可空——migration 去 NOT NULL/DEFAULT、ChapterRecord.draftRevision→number|null、wire 保持可空。
+- **monthly_cost 无 .max()**：zod 只 `.min(0)`，超 2^53 精度丢失/超 bigint 溢出 500，违反 data-model §149「0-300_000_000」。修：create+patch 加 `.max(300_000_000)`。
+- **revision 裸 int**：ChapterResource/DraftPatchResponse/两个 409-current 的 revision 字段裸 `z.number().int()`，入站却用 RevisionSchema。修：全部复用 RevisionSchema（保留各自可空性）。
+- **IsoDate 只验长度**：`z.string().max(40)` 放任 "not-a-date"。修：加 `.datetime({offset:true})`。
+- **§7.2 文档示例漏 operationType**：UoW 调用示例 opts 缺 operationType（IdempotentCommandContext 要求）。修：补回。
+- **幂等 key CHECK 魔数 39**：真实最短 key 48（`rule.update:`+uuid）。修：改结构正则 `^<scope>:<uuidv7>$`。
+
+转 A.05（AXMI-35，已贴评论）：① operation_type 由 text 升 PG 枚举 + 一致性测试；② 跨租户测试覆盖补 list/update/softDelete + 「存在但隐藏」断言。
+暂不修（整洁度低优）：7 个 *Id 别名全等 UUIDv7、ProjectInsert/Patch 重复 CreateProjectCommand 字段组、replay_success/failure 同负载、records 内联枚举联合（第三份枚举拷贝）。
+
+坑点（沉淀）：
+- 添加 import 后再补用它的字段，中间态会被 PostToolUse eslint 抓 `no-unused-vars`（hook 的 eslint 单文件能跑规则，但报「未找到配置」警告）；下一编辑补上用法即解，最终 `pnpm verify` 为准。
+- 同一 review fix 常跨 data+shared+docs，按 commitlint scope-enum 拆 3 个 commit（data/shared/docs）比塞一个干净。
+
+收尾：`pnpm verify` 全绿（check:docs/format/typecheck/lint/4 tests）；AXMI-32 贴 review 记录评论、AXMI-35 贴转入评论（Linear SSE 随机拒，各重试 1-2 次成功）。
+
+**补记（同日，用户追问后反转 #6）**：用户问「草稿这些非空原本能填什么值」，逐字段一查发现——四个草稿列里 `draft_content_temp`/`draft_session_id`/`draft_updated_at` 都没有诚实的非空空值（本就可空），**只有 `draft_revision` 是计数器、初值 1 天然有意义**，所以 migration 原来的 `NOT NULL DEFAULT 1` 不是手误。关键洞察：「有没有草稿」这个信号 `has_unpublished_draft` 布尔位已单独承载，不需靠 draft_revision=null 表达；可空反而让高频草稿保存的乐观锁多一条 `IS NULL → 1` 首存特判。用户拍**方案 B**：draft_revision 改回非空 `NOT NULL DEFAULT 1`，**反向**把契约 §8.4 + data-model 这两个「可空方」对齐成非空（commit `4ea2201` fix(data) migration+domain、`da2e4c0` docs+shared）。即上方 #6「统一可空」那条作废，以本补记为准。坑点：`fix(shared)` commit 主题以 `ChapterResource` 拉丁大写开头被 commitlint subject-case 拒，chapters.ts 遂被并入 `da2e4c0`（docs commit）——scope 略错但已推，不 rewrite dev 历史。dev 现领先 main 13 提交，待 dev→main PR。

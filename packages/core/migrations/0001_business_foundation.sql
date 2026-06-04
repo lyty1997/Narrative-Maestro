@@ -113,12 +113,22 @@ CREATE TABLE chapters (
   id uuid PRIMARY KEY,
   tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
   project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  -- volume_id：章节所属卷（data-model.md chapters）。volumes 表 M1 暂未建，先建可空列、不加 FK；
+  -- volumes 落地后再 ALTER TABLE ADD CONSTRAINT 补 FK。M1 一般为 NULL。
+  volume_id uuid,
   chapter_number integer NOT NULL CHECK (chapter_number > 0),
   title text NOT NULL,
   status chapter_status NOT NULL DEFAULT 'BACKLOG',
   draft_substate draft_substate,
   git_ref text,
+  -- story_arc_id：章节所属故事弧（data-model.md chapters §1.1）。story_arcs 表 M1 未建，先建可空列、不加 FK；
+  -- story_arcs 落地后再 ALTER TABLE ADD CONSTRAINT 补 FK。M1 一般为 NULL。
+  story_arc_id uuid,
+  -- summary：章节摘要（data-model.md chapters §1.1）。创建时 NULL，由后续上下文/Agent 流程回填。
+  summary text,
   draft_content_temp text,
+  -- draft_revision：草稿乐观锁版本号，NOT NULL DEFAULT 1（计数器初值 1，首存即有可比版本，无需 null 特判）。
+  -- 「无草稿」由 has_unpublished_draft / draft_content_temp IS NULL 表示；与主行 revision 分离，避免高频草稿 PATCH 影响主行。
   draft_revision integer NOT NULL DEFAULT 1,
   draft_session_id uuid,
   draft_updated_at timestamptz,
@@ -142,6 +152,34 @@ CREATE TABLE chapter_versions (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE UNIQUE INDEX chapter_versions_git_ref_idx ON chapter_versions(tenant_id, project_id, chapter_id, git_ref);
+
+-- event_store：不可变事件流（版本与审计底座）。物理 schema 见 eventstore-spec.md §3.1，索引/约束见 data-model.md §6.2。
+-- §7.2 硬约束：append 必须与业务表写入在同一 PG 事务，故 event_store 与业务表同库同 migration。
+-- actor_type 按 spec §3.1 用 text（7 种 actor，Phase 2 会加新 Agent 类型，刻意不收敛成 PG enum）。
+-- entity_ref 用 jsonb 存 { kind, id }；stream_id 默认由 entity_ref 规范化得到（如 'chapter:<id>'）。
+CREATE TABLE event_store (
+  event_id uuid PRIMARY KEY,
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  stream_id text NOT NULL,
+  stream_revision integer NOT NULL,
+  kind text NOT NULL,
+  kind_version integer NOT NULL DEFAULT 1,
+  actor_type text,
+  actor_id uuid,
+  entity_ref jsonb,
+  payload jsonb NOT NULL,
+  cause_event_id uuid REFERENCES event_store(event_id),
+  git_ref text,
+  trace_id text,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+-- 同一 stream 内 revision 单调唯一（append 内 advisory_xact_lock + MAX+1 分配，见 eventstore-spec §9.1）。
+CREATE UNIQUE INDEX event_store_stream_revision_idx ON event_store(tenant_id, project_id, stream_id, stream_revision);
+CREATE INDEX event_store_tenant_project_created_idx ON event_store(tenant_id, project_id, created_at DESC, event_id DESC);
+CREATE INDEX event_store_tenant_project_kind_created_idx ON event_store(tenant_id, project_id, kind, created_at DESC, event_id DESC);
+CREATE INDEX event_store_cause_idx ON event_store(tenant_id, cause_event_id);
+CREATE INDEX event_store_trace_idx ON event_store(tenant_id, trace_id, created_at DESC);
 
 CREATE TABLE llm_usage_events (
   id uuid PRIMARY KEY,
@@ -209,7 +247,10 @@ CREATE TABLE idempotency_keys (
   -- operation_type 是传输无关的业务操作标识（如 project.create / chapter.publish），
   -- 替代旧的 method + route_scope，避免把 HTTP 概念绑进幂等身份；详见 m1-api-contract §1.3b。
   operation_type text NOT NULL CHECK (char_length(operation_type) BETWEEN 1 AND 64),
-  idempotency_key text NOT NULL CHECK (char_length(idempotency_key) BETWEEN 39 AND 128),
+  -- idempotency_key 格式 <scope>:<uuidv7>（scope 须等于 operation_type）；用结构正则替代脆弱的长度魔数（旧 39 下界算偏）。
+  idempotency_key text NOT NULL
+    CHECK (char_length(idempotency_key) <= 128
+           AND idempotency_key ~ '^[a-z][a-z0-9_.]*:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'),
   request_hash char(64) NOT NULL,
   status idempotency_status NOT NULL,
   response_status integer CHECK (response_status IS NULL OR response_status BETWEEN 100 AND 599),
@@ -268,6 +309,12 @@ CREATE POLICY chapters_current ON chapters
 ALTER TABLE chapter_versions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE chapter_versions FORCE ROW LEVEL SECURITY;
 CREATE POLICY chapter_versions_current ON chapter_versions
+  USING (tenant_id = current_setting('app.tenant_id', true)::uuid)
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true)::uuid);
+
+ALTER TABLE event_store ENABLE ROW LEVEL SECURITY;
+ALTER TABLE event_store FORCE ROW LEVEL SECURITY;
+CREATE POLICY event_store_current ON event_store
   USING (tenant_id = current_setting('app.tenant_id', true)::uuid)
   WITH CHECK (tenant_id = current_setting('app.tenant_id', true)::uuid);
 

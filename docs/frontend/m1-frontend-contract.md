@@ -254,7 +254,7 @@ Zustand 只存 UI 状态：当前侧栏折叠、当前打开的弹窗、当前�
 | `*.revision_conflict` | 打开 conflict dialog；M1 大纲 / 规则默认提供“重新加载服务端版本”。 |
 | `chapter.draft_revision_conflict` | 走编辑器多 tab 冲突弹窗，详见 `editor-and-author-mode.md`。 |
 | `chapter.git_ref_conflict` | 提示先查看最新版本 / diff，再重新发布。 |
-| `quota.monthly_limit_reached` | 阻塞新 LLM 操作，显示配额已达上限；M1 不跳 billing 页。 |
+| `quota.*` | 阻塞新 LLM 操作，显示配额已达上限（日 token / 项目月成本）；M1 不跳 billing 页。 |
 | `llm.gateway_circuit_tripped` | 显示稍后重试；不自动循环调用。 |
 
 ### 8.3 状态枚举处理

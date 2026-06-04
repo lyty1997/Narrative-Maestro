@@ -1,0 +1,49 @@
+/**
+ * IdempotencyRepository 边界（§6.6）。F9 后唯一约束 = (tenant_id, user_id, operation_type, idempotency_key)。
+ * 状态机 processing → succeeded | failed_retryable | failed_final；replay 复现原 HTTP 响应。
+ * begin/replay/conflict/in_progress 判定 + markSucceeded/Failed 由 withIdempotentUnitOfWork 统一驱动（§7.2）。
+ */
+import type { OperationType } from "@narrative-maestro/shared";
+
+import type { TenantId, UserId } from "../context.ts";
+import type { IdempotencyRecord } from "../domain/records.ts";
+
+export interface IdempotencyBeginInput {
+  tenantId: TenantId;
+  userId: UserId;
+  operationType: OperationType;
+  idempotencyKey: string;
+  requestHash: string;
+  expiresAt: Date;
+}
+
+// begin 的判定结果（§6.6）：已存在且 hash 不同 → conflict；processing 未超时 → in_progress；
+// succeeded / failed_final → replay 原响应；failed_retryable 且 hash 同 → 可重新进入 processing（started）。
+export type IdempotencyBeginResult =
+  | { kind: "started"; record: IdempotencyRecord }
+  | { kind: "replay_success"; responseStatus: number; responseBody: unknown }
+  | { kind: "replay_failure"; responseStatus: number; responseBody: unknown }
+  | { kind: "in_progress" }
+  | { kind: "conflict" };
+
+export interface IdempotencySuccessInput {
+  id: string;
+  responseStatus: number;
+  responseBody: unknown;
+  resourceType?: string;
+  resourceId?: string;
+}
+
+export interface IdempotencyFailureInput {
+  id: string;
+  responseStatus: number;
+  responseBody: unknown;
+  errorCode: string;
+}
+
+export interface IdempotencyRepository {
+  begin(input: IdempotencyBeginInput): Promise<IdempotencyBeginResult>;
+  markSucceeded(input: IdempotencySuccessInput): Promise<void>;
+  markFailedRetryable(input: IdempotencyFailureInput): Promise<void>;
+  markFailedFinal(input: IdempotencyFailureInput): Promise<void>;
+}

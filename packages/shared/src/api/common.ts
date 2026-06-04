@@ -1,0 +1,114 @@
+/**
+ * M1 共享通用类型（wire 形状真相源）。
+ *
+ * 单源原则（DoD）：所有枚举/标量以 zod schema 为运行时真相源，TS 类型一律 `z.infer` 派生，
+ * 禁止手抄一份平行的 `type`。前端 fetch 出入站、后端 API 入站都引用这里的 schema。
+ *
+ * 对齐真相源：`docs/backend/api/m1-api-contract.md §8.1` + `§1.5.1`（字段约束）。
+ */
+import { z } from "zod";
+
+// ── 标量 ──────────────────────────────────────────────────────────────────
+// UUIDv7：M1 不在 API 层强校验 v7 位型（§1.5.1），只校验 UUID 格式；服务端统一用 createUuidV7() 生成。
+export const UuidSchema = z.string().uuid();
+export type UUIDv7 = z.infer<typeof UuidSchema>;
+
+// ISODate：ISO 8601 时间字符串（校验 datetime 格式，允许 Z 或 ±HH:MM 偏移），最大 40 字符（§1.5.1）。服务端权威时间由后端生成 UTC。
+export const IsoDateSchema = z.string().datetime({ offset: true }).max(40);
+export type ISODate = z.infer<typeof IsoDateSchema>;
+
+// ── 枚举（zod 单源）──────────────────────────────────────────────────────────
+export const ProjectStatusSchema = z.enum([
+  "INSPIRATION",
+  "OUTLINE",
+  "RULES",
+  "KNOWLEDGE_GRAPH",
+  "WRITING",
+  "COMPLETED",
+  "ONBOARDING",
+  "IMPORT_ANALYSIS"
+]);
+export type ProjectStatus = z.infer<typeof ProjectStatusSchema>;
+
+export const ChapterStatusSchema = z.enum([
+  "BACKLOG",
+  "DRAFTING",
+  "REVIEWING",
+  "USER_REVIEW",
+  "APPROVED",
+  "REVISING",
+  "BLOCKED"
+]);
+export type ChapterStatus = z.infer<typeof ChapterStatusSchema>;
+
+// DraftSubstate：DRAFTING 内部子状态，null 表示非流式态（§8.1）。
+export const DraftSubstateSchema = z.enum(["streaming", "paused", "done"]).nullable();
+export type DraftSubstate = z.infer<typeof DraftSubstateSchema>;
+
+export const GuidanceLevelSchema = z.enum(["guided", "balanced", "autonomous"]);
+export type GuidanceLevel = z.infer<typeof GuidanceLevelSchema>;
+
+export const TemplateIdSchema = z.enum([
+  "xuanhuan",
+  "xianxia",
+  "urban",
+  "historical_transmigration",
+  "modern_romance"
+]);
+export type TemplateId = z.infer<typeof TemplateIdSchema>;
+
+export const CurrencyCodeSchema = z.enum(["CNY"]);
+export type CurrencyCode = z.infer<typeof CurrencyCodeSchema>;
+
+// ── OperationType：传输无关业务操作标识（F9）──────────────────────────────────
+// 替代旧 method + route_scope，是幂等唯一作用域与 request_hash 的权威来源。
+// 详见 `repository-and-transaction-contract.md §7.1 / §8` + `m1-api-contract.md §1.3b`。
+export const OperationTypeSchema = z.enum([
+  "project.create",
+  "project.update",
+  "project.delete",
+  "chapter.create",
+  "chapter.draft.save",
+  "chapter.publish",
+  "chapter.revert",
+  "chapter.generate",
+  "chapter.review",
+  "director.message.create",
+  "project.stage.advance",
+  "outline.update",
+  "rule.update"
+]);
+export type OperationType = z.infer<typeof OperationTypeSchema>;
+
+// ── 状态机转移表（机器可读真相源；架构层 PlantUML 见 architecture.md §5.1/§5.4）──────
+// `transitionTo()` 校验器与 `*.invalid_transition` 错误码以本表为唯一数据源。
+// 用 `satisfies` 强制：① 覆盖全部状态键（漏一个编译失败）② 取值都是合法状态。
+export const ALLOWED_PROJECT_TRANSITIONS = {
+  INSPIRATION: ["OUTLINE"],
+  ONBOARDING: ["IMPORT_ANALYSIS"],
+  IMPORT_ANALYSIS: ["INSPIRATION", "OUTLINE", "RULES", "KNOWLEDGE_GRAPH", "WRITING"],
+  OUTLINE: ["RULES"],
+  RULES: ["KNOWLEDGE_GRAPH"],
+  KNOWLEDGE_GRAPH: ["WRITING"],
+  WRITING: ["COMPLETED"],
+  COMPLETED: [] // 终态
+} as const satisfies Record<ProjectStatus, readonly ProjectStatus[]>;
+
+// 项目初始态：常规新项目 INSPIRATION；导入项目 ONBOARDING（§8.1）。
+export const PROJECT_INITIAL_STATES = [
+  "INSPIRATION",
+  "ONBOARDING"
+] as const satisfies readonly ProjectStatus[];
+
+export const ALLOWED_CHAPTER_TRANSITIONS = {
+  BACKLOG: ["DRAFTING"],
+  DRAFTING: ["BACKLOG", "REVIEWING"],
+  REVIEWING: ["USER_REVIEW"],
+  USER_REVIEW: ["APPROVED", "REVISING", "BLOCKED", "REVIEWING"],
+  APPROVED: ["REVIEWING"], // 仅编辑器 toggle 开启时；否则视为终态
+  REVISING: ["DRAFTING"],
+  BLOCKED: ["BACKLOG"]
+} as const satisfies Record<ChapterStatus, readonly ChapterStatus[]>;
+
+// 章节新建初始态（§8.1）。
+export const CHAPTER_INITIAL_STATE = "BACKLOG" as const satisfies ChapterStatus;

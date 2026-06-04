@@ -1,0 +1,19 @@
+/**
+ * @narrative-maestro/core 公共出口。
+ *
+ * 服务端内部类型契约：上下文 + domain record/command + Repository/Service 接口 + 事务 helper 签名。
+ * 全部传输无关，不含 PG 实现（A.05）、不含 wire DTO（只在 apps/api 边界映射）。
+ */
+export * from "./context.ts";
+export * from "./domain/records.ts";
+export * from "./domain/commands.ts";
+export * from "./repositories/project-repository.ts";
+export * from "./repositories/chapter-repository.ts";
+export * from "./repositories/usage-repository.ts";
+export * from "./repositories/eventstore-repository.ts";
+export * from "./repositories/idempotency-repository.ts";
+export * from "./repositories/tenant-repository.ts";
+export * from "./db/transaction.ts";
+export * from "./services/project-service.ts";
+export * from "./services/chapter-service.ts";
+export * from "./services/auth-service.ts";

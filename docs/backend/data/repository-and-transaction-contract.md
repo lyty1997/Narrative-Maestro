@@ -326,7 +326,7 @@ sha256(operationType + canonical_json(command_input))
 适用于 `PATCH project`、`POST chapter` 等主要副作用在 PG 内的操作：
 
 ```text
-withIdempotentUnitOfWork(ctx, { idempotencyKey, requestHash }, async (tx) => {
+withIdempotentUnitOfWork(ctx, { operationType, idempotencyKey, requestHash }, async (tx) => {
   // 回调内只写业务逻辑：UoW 已在外层处理好 begin / replay / conflict / in_progress 判定
   -> business repository writes        // service 组合一个或多个 Repository 单表写
   -> eventStore.append                 // 与业务写入同一事务、同一方法相邻两步
