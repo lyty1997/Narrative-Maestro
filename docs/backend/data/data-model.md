@@ -75,11 +75,14 @@ llm_usage_events        # LLM 用量不可变流水（计量真相源，详见 .
 ├── user_id (FK)
 ├── project_id (FK → projects, nullable)
 ├── chapter_id (FK → chapters, nullable)
-├── task_kind           # writer_draft / director_chat / reviewer_textual / ...
+├── call_id             # 本次 provider 调用唯一 ID（追溯具体 LLM 调用）
+├── task_id             # Orchestrator 任务边界 ID（Layer C，追溯到发起任务）
+├── task_kind           # writer_chapter_draft / chapter_review / director_translate / director_verify / graphbuilder_extract / import_analysis / extension_*
 ├── provider            # deepseek / kimi / glm / mock
 ├── model_requested
 ├── model_used
 ├── status              # succeeded | failed | partial_failed
+├── is_byok             # 是否用户自带 key；M1 BYOK 不开放、恒 false（Phase 2 计费归属预留）
 ├── input_tokens / output_tokens / cache_hit_tokens / cache_creation_tokens
 ├── cost_microunits     # 单次成本，整数微货币单位（1 CNY = 1_000_000 microunits），不使用 float
 ├── currency            # currency_code enum，Phase 1 默认 CNY

@@ -97,11 +97,14 @@ export interface LlmUsageEventRecord {
   userId: UserId;
   projectId: ProjectId | null;
   chapterId: ChapterId | null;
+  callId: string; // 本次 provider 调用唯一 ID
+  taskId: string; // Orchestrator 任务边界 ID（Layer C）
   taskKind: string;
   provider: string;
   modelRequested: string;
   modelUsed: string;
   status: LlmCallStatus;
+  isByok: boolean; // 是否用户自带 key；M1 恒 false
   inputTokens: number;
   outputTokens: number;
   cacheHitTokens: number;

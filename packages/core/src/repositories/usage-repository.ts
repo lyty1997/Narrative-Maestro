@@ -17,11 +17,14 @@ export interface LlmUsageEventInput {
   userId: UserId;
   projectId?: ProjectId | null;
   chapterId?: ChapterId | null;
+  callId: string;
+  taskId: string;
   taskKind: string;
   provider: string;
   modelRequested: string;
   modelUsed: string;
   status: LlmCallStatus;
+  isByok: boolean;
   inputTokens: number;
   outputTokens: number;
   cacheHitTokens: number;
