@@ -50,7 +50,7 @@ export interface ChapterRecord {
   storyArcId: StoryArcId | null; // chapters.story_arc_id；story_arcs 表 M1 未建，列可空、暂无 FK，一般为 null
   summary: string | null; // chapters.summary；章节摘要，创建时 null，由后续流程回填
   draftContentTemp: string | null;
-  draftRevision: number | null; // 可空：NULL = 无草稿；首次保存草稿时置 1（对齐 data-model「int NULL」+ §8.4）
+  draftRevision: number; // NOT NULL DEFAULT 1；「无草稿」用 has_unpublished_draft 表示（不靠 null）
   draftSessionId: UUIDv7 | null;
   draftUpdatedAt: Date | null;
   revision: number;

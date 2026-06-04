@@ -127,9 +127,9 @@ CREATE TABLE chapters (
   -- summary：章节摘要（data-model.md chapters §1.1）。创建时 NULL，由后续上下文/Agent 流程回填。
   summary text,
   draft_content_temp text,
-  -- draft_revision：草稿乐观锁版本号，可空（NULL = 无草稿；对齐 data-model「int NULL」+ m1-api-contract §8.4 draft_revision: number|null）。
-  -- 首次保存草稿时 service 置 1；与主行 revision（NOT NULL DEFAULT 1）分离，避免高频草稿 PATCH 影响主行。
-  draft_revision integer,
+  -- draft_revision：草稿乐观锁版本号，NOT NULL DEFAULT 1（计数器初值 1，首存即有可比版本，无需 null 特判）。
+  -- 「无草稿」由 has_unpublished_draft / draft_content_temp IS NULL 表示；与主行 revision 分离，避免高频草稿 PATCH 影响主行。
+  draft_revision integer NOT NULL DEFAULT 1,
   draft_session_id uuid,
   draft_updated_at timestamptz,
   revision integer NOT NULL DEFAULT 1,
