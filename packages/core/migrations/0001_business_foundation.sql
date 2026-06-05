@@ -192,11 +192,16 @@ CREATE TABLE llm_usage_events (
   user_id uuid NOT NULL REFERENCES users(id),
   project_id uuid REFERENCES projects(id) ON DELETE SET NULL,
   chapter_id uuid REFERENCES chapters(id) ON DELETE SET NULL,
+  -- call_id：本次 provider 调用唯一 ID；task_id：Orchestrator 任务边界 ID（Layer C）。审计可追溯到具体调用/任务（review G1）。
+  call_id text NOT NULL,
+  task_id text NOT NULL,
   task_kind text NOT NULL,
   provider text NOT NULL,
   model_requested text NOT NULL,
   model_used text NOT NULL,
   status llm_call_status NOT NULL,
+  -- is_byok：本次是否走用户自带 key；M1 BYOK 不开放给用户、恒 false（Phase 2 计费归属预留，review G1）。
+  is_byok boolean NOT NULL DEFAULT false,
   input_tokens integer NOT NULL DEFAULT 0 CHECK (input_tokens >= 0),
   output_tokens integer NOT NULL DEFAULT 0 CHECK (output_tokens >= 0),
   cache_hit_tokens integer NOT NULL DEFAULT 0 CHECK (cache_hit_tokens >= 0),

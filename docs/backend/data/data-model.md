@@ -75,11 +75,14 @@ llm_usage_events        # LLM 用量不可变流水（计量真相源，详见 .
 ├── user_id (FK)
 ├── project_id (FK → projects, nullable)
 ├── chapter_id (FK → chapters, nullable)
-├── task_kind           # writer_draft / director_chat / reviewer_textual / ...
+├── call_id             # 本次 provider 调用唯一 ID（追溯具体 LLM 调用）
+├── task_id             # Orchestrator 任务边界 ID（Layer C，追溯到发起任务）
+├── task_kind           # writer_chapter_draft / chapter_review / director_translate / director_verify / graphbuilder_extract / import_analysis / extension_*
 ├── provider            # deepseek / kimi / glm / mock
 ├── model_requested
 ├── model_used
 ├── status              # succeeded | failed | partial_failed
+├── is_byok             # 是否用户自带 key；M1 BYOK 不开放、恒 false（Phase 2 计费归属预留）
 ├── input_tokens / output_tokens / cache_hit_tokens / cache_creation_tokens
 ├── cost_microunits     # 单次成本，整数微货币单位（1 CNY = 1_000_000 microunits），不使用 float
 ├── currency            # currency_code enum，Phase 1 默认 CNY
@@ -705,7 +708,17 @@ CREATE POLICY <table_name>_tenant_delete ON <table_name>
 - `app_migrator`：migration 专用 role，可拥有 DDL 权限，不参与普通请求。
 - `app_maintenance`：未来 hard purge、归档、修复工具专用 role。所有使用必须有运维任务记录和结构化日志。
 
-禁止业务 handler、Agent、普通 service 使用 `BYPASSRLS` role 或 `ALTER TABLE ... DISABLE ROW LEVEL SECURITY`。需要跨租户统计或维护时，必须走独立 maintenance job，并记录 `trace_id` / 操作人 / 任务原因。
+**M1.A.05 落地映射**（把上面抽象角色收敛到 M1 实际建的两个 DB role + 两条运行时连接串）：
+
+| 运行时连接 | DB role | 角色属性 | 用途 |
+|---|---|---|---|
+| `APP_DATABASE_URL` | `app_user` | `NOSUPERUSER NOBYPASSRLS` | 所有业务事务（`withTenantTransaction`），RLS 真生效 |
+| `SYSTEM_DATABASE_URL` | `system_user` | `NOSUPERUSER BYPASSRLS` | 默认 tenant bootstrap / maintenance / 测试 fixture（`withSystemTransaction`），按 `user_id` 跨租户查建 |
+
+- migration（`CREATE EXTENSION age` 等 DDL，需超级权限）由超级用户（dev 下 `narrative`）执行，**不**作为运行时连接；`app_user` / `system_user` 由 migration 创建并 GRANT 表权限。
+- **启动硬断言**：app 池初始化时查 `SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user`，断言**两者皆 false**，否则抛错拒启动——把「业务连接绕过 RLS」从编码纪律变成开机即炸的物理门（超级用户 / BYPASSRLS 会让 `FORCE ROW LEVEL SECURITY` 形同虚设，跨租户隔离测试会假绿）。system 池对称断言 `rolbypassrls = true`，保证 bootstrap 能按 `user_id` 查 membership。
+
+禁止业务 handler、Agent、普通 service 使用 `BYPASSRLS` role 或 `ALTER TABLE ... DISABLE ROW LEVEL SECURITY`。需要跨租户统计或维护时，必须走独立 maintenance job（M1 即 `system_user` + 运维脚本），并记录 `trace_id` / 操作人 / 任务原因。
 
 ### 7.5 Phase 2 扩展点
 

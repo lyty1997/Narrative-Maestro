@@ -1,0 +1,112 @@
+/**
+ * @narrative-maestro/llm 计量契约类型（A.04）。
+ *
+ * 本包只负责「LLM 调用计量」这一件事：把底层 provider 调用包一层，产出可信的 token/成本流水。
+ * 路由、重试、五层兜底、SSE 流式属 LLM Gateway 后续任务（A.12+），不在此包。
+ *
+ * 分层：本包依赖 core（事务 helper + UsageRepository 契约 + domain 状态枚举）与 shared（TaskKind/标量），
+ * core/shared 都不反向依赖本包（无环）。
+ */
+import type {
+  ChapterId,
+  LlmCallStatus,
+  ProjectId,
+  TenantContext,
+  TenantId,
+  UserId
+} from "@narrative-maestro/core";
+import type { CurrencyCode, TaskKind } from "@narrative-maestro/shared";
+
+// ── 标识串 ───────────────────────────────────────────────────────────────────
+// M1 计量只把 model/provider 当字符串标识记账；模型词表与路由属后续任务（A.12）。
+export type ModelId = string;
+export type ProviderId = string;
+
+// ── provider 实际返回的 token 计数（对齐 llm-gateway-spec §8.1 TokenUsage，camelCase domain 形状）──
+export interface TokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheHitTokens: number; // DeepSeek prompt_cache_hit_tokens（× 0.1）；Kimi/GLM 记 0
+  cacheCreationTokens: number; // 预留，M1 provider 多为 0
+}
+
+// 实时 context 容量（llm-gateway-spec §8.1）——仅随 result 返回给前端展示，G5 决议「不进 ledger」。
+export interface ContextCapacity {
+  used: number;
+  limit: number; // 当前模型 context window
+  utilization: number; // used / limit
+}
+
+// ── provider 调用接口（可 mock）──────────────────────────────────────────────
+export type LlmMessageRole = "system" | "user" | "assistant" | "tool";
+export interface LlmMessage {
+  role: LlmMessageRole;
+  content: string;
+}
+
+// 传给底层 provider 的最小请求（A.04 计量打桩用；不含路由/重试/流式参数）。
+export interface LlmProviderRequest {
+  taskId: string;
+  taskKind: TaskKind;
+  model: ModelId; // 请求模型（model_requested）
+  messages: readonly LlmMessage[];
+  budgetTokens: number;
+}
+
+// provider 调用结果：成功/失败/部分失败都带 usage（失败也要尽量带已消耗 token，供「失败也记账」）。
+export interface LlmProviderResult {
+  callId: string;
+  modelUsed: ModelId; // 实际执行模型（可能因兜底降级 ≠ 请求模型）
+  providerUsed: ProviderId;
+  content: string;
+  usage: TokenUsage;
+  status: LlmCallStatus;
+  contextCapacity: ContextCapacity;
+  errorCode?: string | null;
+}
+
+// 底层 provider 抽象：meteredLlmCall 包在它外面做记账。真实实现（DeepSeek/Kimi/GLM adapter）在 A.12。
+export interface LlmProvider {
+  call(request: Readonly<LlmProviderRequest>): Promise<LlmProviderResult>;
+}
+
+// ── meteredLlmCall 入参/出参 ─────────────────────────────────────────────────
+// 计费归因上下文：cost 必然归属某 tenant+user；可选归属 project/chapter（章节成本必须能归到项目）。
+export interface MeteringContext {
+  tenantId: TenantId;
+  userId: UserId;
+  projectId: ProjectId | null;
+  chapterId: ChapterId | null;
+}
+
+// 章节归因校验钩子：返回 chapterId 实际所属的 projectId（章节不存在 / 跨租户不可见时返回 null）。
+// 注入式设计——让 meteredLlmCall 拥有「chapter ∈ project」不变量（解析出的 project 必须等于归因 project），
+// 却把 DB 查询委托给调用方（通常是已持 chapter repo 的 chapter-service），meteredLlmCall 自身保持 DB 无关。
+export type ResolveChapterProjectId = (
+  ctx: Readonly<TenantContext>,
+  chapterId: ChapterId
+) => Promise<ProjectId | null>;
+
+export interface MeteredLlmCallInput {
+  taskId: string;
+  taskKind: TaskKind;
+  model: ModelId; // 请求模型
+  messages: readonly LlmMessage[];
+  budgetTokens: number;
+  traceId: string;
+  isByok?: boolean; // 默认 false（M1 用户走平台 key 池）
+}
+
+export interface MeteredLlmCallResult {
+  callId: string;
+  modelRequested: ModelId;
+  modelUsed: ModelId;
+  providerUsed: ProviderId;
+  content: string;
+  usage: TokenUsage;
+  status: LlmCallStatus;
+  costMicrounits: number; // 整数微货币（¥1 = 1_000_000）
+  currency: CurrencyCode;
+  contextCapacity: ContextCapacity; // 仅展示，未持久化（G5）
+  periodMonth: string; // 本次记账归属账期（YYYY-MM-01）
+}

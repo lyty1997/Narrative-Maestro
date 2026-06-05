@@ -494,6 +494,15 @@ interface LlmUsageEvent {
 
 `llm_usage_events` 是不可变流水；`quota_monthly_buckets` 只是聚合缓存，可以从流水重算。若 provider 已返回但流水写入失败，本次调用对上层视为失败，避免“用了但没记账”。
 
+#### 8.1.1 成本归因校验（调用前 fail-fast）
+
+`meteredLlmCall` 在**调用 provider 之前**先校验成本归因，避免把钱花在归错账的请求上（A.04 落地）：
+
+1. **结构性**：`chapter_id` 非空 ⟹ `project_id` 必须非空（章节成本必须能归属到某项目）。
+2. **`chapter ∈ project` 强校验**：经注入的 `resolveChapterProjectId(ctx, chapterId)` 钩子解析章节**实际所属** `project_id`，与归因 `project_id` 比对——**跨项目**（章节实属 B 却归因 A）、章节不存在 / 跨租户不可见（解析返回 null）、带 `chapter_id` 却未注入解析钩子，一律抛 `AttributionError` 拒绝，**不发起 provider 调用、不写流水**。
+
+> 分层：计量层**拥有不变量**（解析出的 project 必须等于归因 project），但把章节归属的 **DB 查询委托给注入钩子**（通常由已持 chapter repo 的 `chapter-service` 实现），`meteredLlmCall` 自身保持 DB 无关。
+
 ### 8.2 聚合维度
 
 - 项目级：从 `llm_usage_events` 聚合累计 token / 累计成本 / 按 task_kind 分布

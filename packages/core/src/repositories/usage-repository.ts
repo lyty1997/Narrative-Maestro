@@ -2,7 +2,7 @@
  * UsageRepository 边界（§6.4）。llm_usage_events 是 append-only：禁止 UPDATE / DELETE；
  * append 失败必须让上层 LLM 调用失败（计量真相源不能丢）。
  */
-import type { CurrencyCode } from "@narrative-maestro/shared";
+import type { CurrencyCode, TaskKind } from "@narrative-maestro/shared";
 
 import type { ChapterId, ProjectId, TenantId, UserId } from "../context.ts";
 import type {
@@ -17,11 +17,14 @@ export interface LlmUsageEventInput {
   userId: UserId;
   projectId?: ProjectId | null;
   chapterId?: ChapterId | null;
-  taskKind: string;
+  callId: string;
+  taskId: string;
+  taskKind: TaskKind;
   provider: string;
   modelRequested: string;
   modelUsed: string;
   status: LlmCallStatus;
+  isByok: boolean;
   inputTokens: number;
   outputTokens: number;
   cacheHitTokens: number;
