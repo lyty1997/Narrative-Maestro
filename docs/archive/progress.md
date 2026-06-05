@@ -2039,3 +2039,16 @@ A.04 留作下游（非本任务阻塞）：真实 PG UsageRepository（A.05）�
 设计取舍：枚举比对顺序敏感（PG enum 有序，降级/迁移可能依赖序）用 `toEqual` 而非 set；`DraftSubstateSchema` 是 `z.enum(...).nullable()` 取 options 须先 `.unwrap()`；测试白盒以相对路径 reach 进 core 内部 schema（不走包边界，是「core 内部一致性」测试的恰当形态）。
 
 遗留 / 下一步：余 #10 事务 helper PG 实现（`withTenantTransaction` set_config + `withSystemTransaction`）/ #11 PG Repository ×6 / #12 真 PG 集成测试矩阵。
+
+### 2026-06-06 | A.05-3 事务 helper PG 实现（AXMI-35 子任务 3/5）
+
+主题：实现 `withTenantTransaction` / `withSystemTransaction`，把「进事务 → 注 RLS 上下文 → 建 Repository → 提交/回滚」串起来。
+
+完成内容（随本次 A.05-3 提交，dev）：
+- `transaction.ts` 加 `createPgTransactions(deps)`：用 Drizzle `db.transaction` 跑事务（**保证一个事务内所有查询同连接**——这是 `set_config(is_local=true)` 与后续查询同连接、RLS 真生效的前提）。业务池跑 `withTenantTransaction`（进事务先 `setTenantSession` 注 `app.tenant_id/app.user_id`），系统池跑 `withSystemTransaction`（BYPASSRLS，不设 tenant 上下文）。Repository 工厂 `buildTenantDb`/`buildSystemDb` **注入式**（实现留 #11），`DbTransaction` 类型从 `db.transaction` 回调参数提取。
+- `raw-sql.ts`：`setTenantSession` 从 postgres.js Sql 改为 **Drizzle 执行器**（新增 `SqlExecutor` 最小接口 `{ execute(SQL) }`，Drizzle db / 事务都满足），`set_config` 仍用 `${}` bind 参数防注入；保留 UUID 兜底。
+- `raw-sql.test.ts`：3 条单测（合法 ctx 发一次 set_config / 非法 tenantId、userId 抛错且不发查询）。
+
+证据：`pnpm verify` 全绿（52 tests，新增 3 条）。**为什么选 Drizzle `db.transaction` 而非 postgres.js `sql.begin`**：后者返回类型是 `Promise<UnwrapPromiseArray<T>>`，对泛型 T 无法干净赋给 `Promise<T>`（要么 `as` 断言违规、要么类型炸），Drizzle 的 `transaction<T>` 直接 `Promise<T>` 干净。
+
+遗留 / 下一步：`createPgTransactions` 的**真事务 RLS 行为**（set_config 真生效、跨租户真隔离）放 #12 集成矩阵验证（需真 PG + 种子数据 + test:db 门控，不能进默认跑在无 PG quality job 的 `tests/`）；余 #11 PG Repository ×6 / #12 集成矩阵。

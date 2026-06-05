@@ -1,9 +1,15 @@
 /**
- * 事务 helper 与 Repository 工厂边界（§5 / §7.2）。本文件只给类型签名，PG 实现在 A.05。
+ * 事务 helper 与 Repository 工厂边界（§5 / §7.2）。
  *
- * 核心约束：所有业务库访问都在 withTenantTransaction 内完成，事务里先 SET LOCAL app.tenant_id/app.user_id
+ * 类型签名 + withTenantTransaction / withSystemTransaction 的 PG 实现（A.05-3）；Repository 工厂
+ * （buildTenantDb / buildSystemDb）由 A.05-4 注入，幂等 UoW（withIdempotentUnitOfWork）的实现留 A.05-4。
+ *
+ * 核心约束：所有业务库访问都在 withTenantTransaction 内完成，事务里先 set_config 设 app.tenant_id/app.user_id
  * （RLS 上下文），再创建只绑定本事务的 Repository 工厂（TenantDb）。Repository 不再单独接收裸 db。
  */
+import { drizzle } from "drizzle-orm/postgres-js";
+import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
+
 import type { CommandContext, TenantContext } from "../context.ts";
 import type { ChapterRepository } from "../repositories/chapter-repository.ts";
 import type { EventStoreRepository } from "../repositories/eventstore-repository.ts";
@@ -11,6 +17,9 @@ import type { IdempotencyRepository } from "../repositories/idempotency-reposito
 import type { ProjectRepository } from "../repositories/project-repository.ts";
 import type { TenantRepository } from "../repositories/tenant-repository.ts";
 import type { UsageRepository } from "../repositories/usage-repository.ts";
+import type { DbClient } from "./client.ts";
+import { setTenantSession } from "./raw-sql.ts";
+import * as schema from "./schema.ts";
 
 // 绑定到单一事务 + RLS ctx 的 Repository 工厂（§5.2）。
 export interface TenantDb {
@@ -47,3 +56,49 @@ export type WithIdempotentUnitOfWork = <T>(
   opts: IdempotentCommandContext,
   fn: TenantTransactionFn<T>
 ) => Promise<T>;
+
+// ── A.05-3 PG 实现 ──────────────────────────────────────────────────────────
+
+// 绑定到某个连接池的 Drizzle db（带 schema，支持关系查询）。
+export type AppDatabase = PostgresJsDatabase<typeof schema>;
+// 从 db.transaction 回调参数提取「带 schema 的事务执行器」类型；app / system 池共用同一 schema，故同型。
+export type DbTransaction = Parameters<Parameters<AppDatabase["transaction"]>[0]>[0];
+
+// Repository 工厂：给定绑定到本事务的 Drizzle 执行器（+ ctx）产出 TenantDb / SystemDb；实现在 A.05-4。
+export type TenantDbFactory = (tx: DbTransaction, ctx: Readonly<TenantContext>) => TenantDb;
+export type SystemDbFactory = (tx: DbTransaction) => SystemDb;
+
+export interface PgTransactionDeps {
+  readonly client: DbClient;
+  readonly buildTenantDb: TenantDbFactory;
+  readonly buildSystemDb: SystemDbFactory;
+}
+
+export interface PgTransactions {
+  readonly withTenantTransaction: WithTenantTransaction;
+  readonly withSystemTransaction: WithSystemTransaction;
+}
+
+/**
+ * 组装 PG 事务 helper：
+ * - withTenantTransaction 跑业务池（app_user），进事务先 set_config 注入 RLS 上下文，再建只绑定本事务的 TenantDb。
+ * - withSystemTransaction 跑系统池（system_role，BYPASSRLS），不设 tenant 上下文，仅 bootstrap / 维护 / fixture。
+ *
+ * 关键：Drizzle 的 db.transaction 保证「一个事务内所有查询走同一条连接」——这是 set_config(is_local=true)
+ * 与后续 Repository 查询同连接、RLS 真生效的前提（换连接则 SET LOCAL 失效）。
+ */
+export function createPgTransactions(deps: Readonly<PgTransactionDeps>): PgTransactions {
+  const appDb = drizzle(deps.client.app, { schema });
+  const systemDb = drizzle(deps.client.system, { schema });
+
+  const withTenantTransaction: WithTenantTransaction = (ctx, fn) =>
+    appDb.transaction(async (tx) => {
+      await setTenantSession(tx, ctx);
+      return fn(deps.buildTenantDb(tx, ctx));
+    });
+
+  const withSystemTransaction: WithSystemTransaction = (fn) =>
+    systemDb.transaction(async (tx) => fn(deps.buildSystemDb(tx)));
+
+  return { withTenantTransaction, withSystemTransaction };
+}
