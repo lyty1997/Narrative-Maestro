@@ -1991,3 +1991,16 @@ A.04 留作下游（非本任务阻塞）：真实 PG UsageRepository（A.05）�
 - **关键分层洞察**：计量层**拥有不变量**（比对逻辑），但把 chapter→project 的 **DB 查询委托注入方**（chapter-service 持 repo），`meteredLlmCall` 仍 DB 无关——既满足「强校验在计量层」又不破 DB 无关。校验放调用前是为**跨项目归因 fail-fast 省一次 LLM 调用**。
 - 单测 5→**8**（归因拆 结构空/跨项目/不可见/缺钩子 4 条）；真相源 `llm-gateway-spec §8.1.1` 补「成本归因校验（调用前 fail-fast）」。`pnpm verify` 全绿（12 tests），CI 全绿。
 - 遗留：给 AXMI-33 的「强校验下沉」跟进评论 SSE 连续拒未贴，待 MCP 缓过来补；dev 领先 main 5 提交待 dev→main PR。
+
+### 2026-06-05 | RLS 超级用户绕过风险审查
+
+主题：按用户要求审查当前设计/实现里是否存在「超级用户绕过 RLS」地雷。
+
+结论：
+- **存在 P1 配置地雷**：dev compose 的 `POSTGRES_USER=narrative` 是数据库初始化用户，按 PostgreSQL 官方镜像语义会成为超级用户；`.env.example` 的 `DATABASE_URL` 也直接使用该用户。若后续 API/worker 复用这个 URL，PostgreSQL 超级用户会绕过 RLS，`FORCE ROW LEVEL SECURITY` 也挡不住超级用户。
+- 设计文档本身已经写清 `app_user/app_worker/app_migrator/app_maintenance` 四类 role 边界，并禁止普通业务使用 `BYPASSRLS`；migration 也对业务表启用了 `ENABLE + FORCE ROW LEVEL SECURITY`。
+- 当前代码仍是事务/Repository interface 骨架，尚无真实 PG pool / Drizzle transaction 实现，因此没有发现普通业务代码已经实际调用系统事务绕过 RLS。
+
+遗留 / 下一步：
+- A.05 落 PG 实现前，需先补 role/bootstrap migration 或 init SQL：普通 API URL 必须是 `NOSUPERUSER NOBYPASSRLS` 的 `app_user`，系统/bootstrap URL 必须单独命名和注入。
+- `db-check` / CI 真 PG 测试需要增加 `current_user`、`rolsuper`、`rolbypassrls`、跨租户 SELECT/INSERT 拒绝断言，避免以后把超级用户 URL 接进业务池。
