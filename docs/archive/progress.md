@@ -2004,3 +2004,38 @@ A.04 留作下游（非本任务阻塞）：真实 PG UsageRepository（A.05）�
 遗留 / 下一步：
 - A.05 落 PG 实现前，需先补 role/bootstrap migration 或 init SQL：普通 API URL 必须是 `NOSUPERUSER NOBYPASSRLS` 的 `app_user`，系统/bootstrap URL 必须单独命名和注入。
 - `db-check` / CI 真 PG 测试需要增加 `current_user`、`rolsuper`、`rolbypassrls`、跨租户 SELECT/INSERT 拒绝断言，避免以后把超级用户 URL 接进业务池。
+
+### 2026-06-05 | A.05-1 双角色 RLS 地基落地（AXMI-35 子任务 1/5）
+
+主题：把上一条「RLS 超级用户绕过审查」的遗留项变成代码——物理双角色 + 启动硬断言，闭掉「业务连接绕过 RLS」的口子。
+
+完成内容（commit `5367cbc`，dev）：
+- **migration 0001**：建 `app_user`(NOSUPERUSER NOBYPASSRLS 业务池) + `system_role`(NOSUPERUSER BYPASSRLS 系统池)；按表精确 GRANT（append-only 的 event_store/llm_usage_events 只授 SELECT/INSERT）+ ALTER DEFAULT PRIVILEGES；CREATE 包 DO 块幂等、安全属性用 ALTER ROLE 强制；down.sql 对称回收（撤默认权限解 pg_default_acl 依赖后 DROP ROLE）。
+- **scripts**：`db-roles.sh` 从环境变量注入 LOGIN+密码（密码不入 migration SQL，psql `:'pw'` 安全引用）；`db-check.sh` 加角色属性硬断言（不符 RAISE EXCEPTION→CI 红）；CI database job 每次 `db:migrate` 后接 `db:roles`。
+- **packages/core/src/db**：`client.ts` 双池 + `createDbClient` 启动硬断言（业务池须 NOBYPASSRLS、系统池须 BYPASSRLS，不符拒启动）；`env.ts` 用 zod 统一校验 APP/SYSTEM_DATABASE_URL；`raw-sql.ts` 用 `set_config(...,is_local=true)` 实现 SET LOCAL 白名单（bind 参数防注入）。
+- **证据**：`pnpm verify` 全绿（21 tests，含本任务 9 条角色断言/env 校验单测）；真 PG 跑 rollback→migrate→roles→check 两轮往返全 exit=0、断言 NOTICE 通过、rollback 后残留角色数=0；app_user(f/f) 与 system_role(f/t) 用 `.env` 凭据**真登录**、属性正是 client.ts 启动断言期望值。
+
+踩坑：
+- **PG16 `system_user` 是保留关键字**（`pg_get_keywords` 返回 R），作裸标识符 `CREATE ROLE system_user` 直接语法错误，`app_user` 不撞。→ 改名 `system_role`（不和保留字硬刚，比双引号稳），known-issues 留档。
+- 本地 `.env` 是旧文件无新变量（CI 从 `.env.example` 新拷无此问题）→ `cp .env.example .env` 重生成。
+- Edit 前必须用 Read 工具读过（Bash cat 读的不算）——db-check.sh / .env.example / progress.md 各踩一次。
+
+遗留 / 下一步：
+- 本地 dev 领先 origin/dev 1 提交（`5367cbc`），**未推**（CI database job 在 push 触发，会在干净 ubuntu PG 重证一遍）。
+- A.05 余下 4 子任务：#9 Drizzle `schema.ts` + 枚举一致性测试 / #10 事务 helper PG 实现（`withTenantTransaction` set_config + `withSystemTransaction`）/ #11 PG Repository ×6 / #12 真 PG 集成测试矩阵（跨租户 SELECT/INSERT 拒绝 + append-only + 幂等 4 态 + handler 不 import db）。
+- AXMI-35 整体 Done 待 5 子任务全闭环；Linear 评论待累积（SSE 写仍偶发拒）。
+
+### 2026-06-06 | A.05-2 Drizzle schema 镜像 + 三方枚举一致性测试（AXMI-35 子任务 2/5）
+
+主题：把 migration 0001 翻成 Drizzle 类型化 schema（供 A.05-4 Repository 写带类型查询），并补 migration 第 9 行注释点名的「防跨层漂移」测试。
+
+完成内容（随本次 A.05-2 提交，dev）：
+- `schema.ts`：migration 0001 的查询层镜像——9 个 pgEnum + users + 9 张业务表（自引用 event_store.cause_event_id 用 `AnyPgColumn` 标注 / email 用 citext customType / microunits 用 `bigint mode:number`）。**不复刻**索引 / CHECK / RLS（migration 仍是唯一真相源）、**不含** auth adapter 表（accounts/sessions/verification_tokens 归 NextAuth 层）。schema.ts 刻意不进 core 公共 index——它是查询层内部件，apps 仍只碰 service/repo。
+- `schema-enum-consistency.test.ts`：运行时读 migration .sql 正则抽 `CREATE TYPE` 取值，三方比对 `Drizzle pgEnum.enumValues == migration == 契约 zod options`（顺序敏感）；5 个枚举有契约对应方（project_status/guidance_level/chapter_status/draft_substate/currency_code），4 个内部枚举仅 Drizzle==migration；另加 operation_type 长度(1..64)+scope 文法(`^[a-z][a-z0-9_.]*$`) 校验。28 测试。
+- core 加 `drizzle-orm` 依赖（避免 phantom dep）。
+
+证据：`pnpm verify` 全绿（49 tests，新增 28 条）。
+
+设计取舍：枚举比对顺序敏感（PG enum 有序，降级/迁移可能依赖序）用 `toEqual` 而非 set；`DraftSubstateSchema` 是 `z.enum(...).nullable()` 取 options 须先 `.unwrap()`；测试白盒以相对路径 reach 进 core 内部 schema（不走包边界，是「core 内部一致性」测试的恰当形态）。
+
+遗留 / 下一步：余 #10 事务 helper PG 实现（`withTenantTransaction` set_config + `withSystemTransaction`）/ #11 PG Repository ×6 / #12 真 PG 集成测试矩阵。

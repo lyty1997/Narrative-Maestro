@@ -1,0 +1,278 @@
+/**
+ * Drizzle 类型化 schema：migration 0001 的「查询层镜像」。
+ *
+ * 真相源仍是手写的 `migrations/0001_business_foundation.sql`（索引 / 约束 / RLS / 触发器以它为准）；
+ * 本文件只把「表 + 列类型 + 枚举」翻成 Drizzle 类型，供 Repository（A.05-4）写带类型的查询。
+ * 二者一致性由 `tests/core/db/schema-enum-consistency.test.ts` 守护：Drizzle pgEnum == migration CREATE TYPE == 契约 zod 枚举。
+ *
+ * 注意：我们**不**用 drizzle-kit 从本文件生成 migration（migration 是手写 SQL），故此处不复刻索引 / CHECK / RLS。
+ * auth 适配表（accounts / sessions / verification_tokens）归 NextAuth Drizzle adapter 层，不在 core schema。
+ */
+import type { AnyPgColumn } from "drizzle-orm/pg-core";
+import {
+  bigint,
+  boolean,
+  char,
+  customType,
+  date,
+  integer,
+  jsonb,
+  pgEnum,
+  pgTable,
+  primaryKey,
+  text,
+  timestamp,
+  uuid
+} from "drizzle-orm/pg-core";
+
+// citext：大小写不敏感文本（email 用）。Drizzle 无内建 citext，用 customType 映射到 PG 的 citext 列类型。
+const citext = customType<{ data: string }>({
+  dataType() {
+    return "citext";
+  }
+});
+
+// ── 枚举（与 migration 0001 的 CREATE TYPE ... AS ENUM 严格对应；一致性测试逐字段比对）──
+export const tenantRoleEnum = pgEnum("tenant_role", ["owner"]);
+export const projectStatusEnum = pgEnum("project_status", [
+  "INSPIRATION",
+  "OUTLINE",
+  "RULES",
+  "KNOWLEDGE_GRAPH",
+  "WRITING",
+  "COMPLETED",
+  "ONBOARDING",
+  "IMPORT_ANALYSIS"
+]);
+export const guidanceLevelEnum = pgEnum("guidance_level", ["guided", "balanced", "autonomous"]);
+export const chapterStatusEnum = pgEnum("chapter_status", [
+  "BACKLOG",
+  "DRAFTING",
+  "REVIEWING",
+  "USER_REVIEW",
+  "APPROVED",
+  "REVISING",
+  "BLOCKED"
+]);
+export const draftSubstateEnum = pgEnum("draft_substate", ["streaming", "paused", "done"]);
+export const llmCallStatusEnum = pgEnum("llm_call_status", ["succeeded", "failed", "partial_failed"]);
+export const quotaScopeEnum = pgEnum("quota_scope", ["user", "project"]);
+export const currencyCodeEnum = pgEnum("currency_code", ["CNY"]);
+export const idempotencyStatusEnum = pgEnum("idempotency_status", [
+  "processing",
+  "succeeded",
+  "failed_retryable",
+  "failed_final"
+]);
+
+// ── 表（仅 core Repository 触及的 users + 9 张业务表）──
+
+// 认证用户表（NextAuth 写入；core 只读 / 做 FK 引用）。
+export const users = pgTable("users", {
+  id: uuid("id").primaryKey(),
+  name: text("name"),
+  email: citext("email").notNull().unique(),
+  emailVerified: timestamp("email_verified", { withTimezone: true }),
+  image: text("image"),
+  timezone: text("timezone").notNull().default("Asia/Shanghai"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
+});
+
+export const tenants = pgTable("tenants", {
+  id: uuid("id").primaryKey(),
+  name: text("name").notNull(),
+  ownerUserId: uuid("owner_user_id")
+    .notNull()
+    .references(() => users.id),
+  plan: text("plan").notNull().default("free"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+});
+
+export const tenantMembers = pgTable(
+  "tenant_members",
+  {
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "cascade" }),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    role: tenantRoleEnum("role").notNull().default("owner"),
+    joinedAt: timestamp("joined_at", { withTimezone: true }).notNull().defaultNow()
+  },
+  (t) => [primaryKey({ columns: [t.tenantId, t.userId] })]
+);
+
+export const projects = pgTable("projects", {
+  id: uuid("id").primaryKey(),
+  // 核心业务链 FK 用 RESTRICT（禁用户请求触发 cascade 物理删除；hard purge 走受控 maintenance）。
+  tenantId: uuid("tenant_id")
+    .notNull()
+    .references(() => tenants.id, { onDelete: "restrict" }),
+  title: text("title").notNull(),
+  templateId: text("template_id").notNull(),
+  status: projectStatusEnum("status").notNull().default("INSPIRATION"),
+  guidanceLevel: guidanceLevelEnum("guidance_level").notNull().default("balanced"),
+  autoAdvance: boolean("auto_advance").notNull().default(false),
+  modelPreferences: jsonb("model_preferences").$type<Record<string, unknown>>().notNull().default({}),
+  styleConfig: jsonb("style_config").$type<Record<string, unknown>>().notNull().default({}),
+  monthlyCostLimitMicrounits: bigint("monthly_cost_limit_microunits", { mode: "number" })
+    .notNull()
+    .default(30000000),
+  currency: currencyCodeEnum("currency").notNull().default("CNY"),
+  gitRepoPath: text("git_repo_path").notNull(),
+  deletedAt: timestamp("deleted_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
+});
+
+export const chapters = pgTable("chapters", {
+  id: uuid("id").primaryKey(),
+  tenantId: uuid("tenant_id")
+    .notNull()
+    .references(() => tenants.id, { onDelete: "restrict" }),
+  projectId: uuid("project_id")
+    .notNull()
+    .references(() => projects.id, { onDelete: "restrict" }),
+  // volume_id / story_arc_id：M1 先建可空列、不加 FK（volumes / story_arcs 表未建），落地后再 ALTER 补 FK。
+  volumeId: uuid("volume_id"),
+  chapterNumber: integer("chapter_number").notNull(),
+  title: text("title").notNull(),
+  status: chapterStatusEnum("status").notNull().default("BACKLOG"),
+  draftSubstate: draftSubstateEnum("draft_substate"),
+  gitRef: text("git_ref"),
+  storyArcId: uuid("story_arc_id"),
+  summary: text("summary"),
+  draftContentTemp: text("draft_content_temp"),
+  // draft_revision：草稿乐观锁，与主行 revision 分离，初值 1。
+  draftRevision: integer("draft_revision").notNull().default(1),
+  draftSessionId: uuid("draft_session_id"),
+  draftUpdatedAt: timestamp("draft_updated_at", { withTimezone: true }),
+  revision: integer("revision").notNull().default(1),
+  deletedAt: timestamp("deleted_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
+});
+
+export const chapterVersions = pgTable("chapter_versions", {
+  id: uuid("id").primaryKey(),
+  tenantId: uuid("tenant_id")
+    .notNull()
+    .references(() => tenants.id, { onDelete: "restrict" }),
+  projectId: uuid("project_id")
+    .notNull()
+    .references(() => projects.id, { onDelete: "restrict" }),
+  chapterId: uuid("chapter_id")
+    .notNull()
+    .references(() => chapters.id, { onDelete: "restrict" }),
+  gitRef: text("git_ref").notNull(),
+  source: text("source").notNull(),
+  note: text("note"),
+  createdByUserId: uuid("created_by_user_id")
+    .notNull()
+    .references(() => users.id),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+});
+
+export const eventStore = pgTable("event_store", {
+  eventId: uuid("event_id").primaryKey(),
+  tenantId: uuid("tenant_id")
+    .notNull()
+    .references(() => tenants.id, { onDelete: "restrict" }),
+  projectId: uuid("project_id")
+    .notNull()
+    .references(() => projects.id, { onDelete: "restrict" }),
+  streamId: text("stream_id").notNull(),
+  streamRevision: integer("stream_revision").notNull(),
+  kind: text("kind").notNull(),
+  kindVersion: integer("kind_version").notNull().default(1),
+  actorType: text("actor_type"),
+  actorId: uuid("actor_id"),
+  entityRef: jsonb("entity_ref").$type<{ kind: string; id: string }>(),
+  payload: jsonb("payload").$type<Record<string, unknown>>().notNull(),
+  // 自引用 FK：因果链 cause_event_id → event_store.event_id；Drizzle 自引用须显式 AnyPgColumn 返回标注。
+  causeEventId: uuid("cause_event_id").references((): AnyPgColumn => eventStore.eventId),
+  gitRef: text("git_ref"),
+  traceId: text("trace_id"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+});
+
+export const llmUsageEvents = pgTable("llm_usage_events", {
+  id: uuid("id").primaryKey(),
+  tenantId: uuid("tenant_id")
+    .notNull()
+    .references(() => tenants.id, { onDelete: "cascade" }),
+  userId: uuid("user_id")
+    .notNull()
+    .references(() => users.id),
+  projectId: uuid("project_id").references(() => projects.id, { onDelete: "set null" }),
+  chapterId: uuid("chapter_id").references(() => chapters.id, { onDelete: "set null" }),
+  callId: text("call_id").notNull(),
+  taskId: text("task_id").notNull(),
+  taskKind: text("task_kind").notNull(),
+  provider: text("provider").notNull(),
+  modelRequested: text("model_requested").notNull(),
+  modelUsed: text("model_used").notNull(),
+  status: llmCallStatusEnum("status").notNull(),
+  isByok: boolean("is_byok").notNull().default(false),
+  inputTokens: integer("input_tokens").notNull().default(0),
+  outputTokens: integer("output_tokens").notNull().default(0),
+  cacheHitTokens: integer("cache_hit_tokens").notNull().default(0),
+  cacheCreationTokens: integer("cache_creation_tokens").notNull().default(0),
+  costMicrounits: bigint("cost_microunits", { mode: "number" }).notNull().default(0),
+  currency: currencyCodeEnum("currency").notNull().default("CNY"),
+  traceId: text("trace_id").notNull(),
+  errorCode: text("error_code"),
+  periodMonth: date("period_month").notNull(),
+  occurredAt: timestamp("occurred_at", { withTimezone: true }).notNull().defaultNow()
+});
+
+export const quotaMonthlyBuckets = pgTable("quota_monthly_buckets", {
+  id: uuid("id").primaryKey(),
+  tenantId: uuid("tenant_id")
+    .notNull()
+    .references(() => tenants.id, { onDelete: "cascade" }),
+  userId: uuid("user_id")
+    .notNull()
+    .references(() => users.id),
+  projectId: uuid("project_id").references(() => projects.id, { onDelete: "cascade" }),
+  scope: quotaScopeEnum("scope").notNull(),
+  periodMonth: date("period_month").notNull(),
+  inputTokensConsumed: integer("input_tokens_consumed").notNull().default(0),
+  outputTokensConsumed: integer("output_tokens_consumed").notNull().default(0),
+  cacheHitTokensConsumed: integer("cache_hit_tokens_consumed").notNull().default(0),
+  cacheCreationTokensConsumed: integer("cache_creation_tokens_consumed").notNull().default(0),
+  costConsumedMicrounits: bigint("cost_consumed_microunits", { mode: "number" }).notNull().default(0),
+  currency: currencyCodeEnum("currency").notNull().default("CNY"),
+  tokenLimitInput: integer("token_limit_input"),
+  tokenLimitOutput: integer("token_limit_output"),
+  costLimitMicrounits: bigint("cost_limit_microunits", { mode: "number" }),
+  warnThresholdReached: boolean("warn_threshold_reached").notNull().default(false),
+  hardLimitReached: boolean("hard_limit_reached").notNull().default(false),
+  recomputedAt: timestamp("recomputed_at", { withTimezone: true }),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
+});
+
+export const idempotencyKeys = pgTable("idempotency_keys", {
+  id: uuid("id").primaryKey(),
+  tenantId: uuid("tenant_id")
+    .notNull()
+    .references(() => tenants.id, { onDelete: "cascade" }),
+  userId: uuid("user_id")
+    .notNull()
+    .references(() => users.id),
+  // operation_type 是 text + CHECK（非 PG 枚举，刻意可扩展）；取值集合一致性由测试守护。
+  operationType: text("operation_type").notNull(),
+  idempotencyKey: text("idempotency_key").notNull(),
+  requestHash: char("request_hash", { length: 64 }).notNull(),
+  status: idempotencyStatusEnum("status").notNull(),
+  responseStatus: integer("response_status"),
+  responseBody: jsonb("response_body").$type<unknown>(),
+  resourceType: text("resource_type"),
+  resourceId: uuid("resource_id"),
+  errorCode: text("error_code"),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
+});
