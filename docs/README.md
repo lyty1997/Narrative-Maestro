@@ -52,7 +52,8 @@ docs/
     ├── competitive-assessment.md
     ├── competitor-analysis.md
     ├── market-demand.md
-    └── plottr-deep-dive.md
+    ├── plottr-deep-dive.md
+    └── quark-ai-writing.md
 ```
 
 ---
