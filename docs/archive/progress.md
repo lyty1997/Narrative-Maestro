@@ -1985,3 +1985,9 @@ A.04 留作下游（非本任务阻塞）：真实 PG UsageRepository（A.05）�
 - `z.object().strict()` 同前坑：prettier 会重排多行；新文件 format:check 先红，`prettier --write` 一把过。
 
 收尾：`pnpm verify` 全绿（check:docs/format/typecheck/lint + 9 tests，含本任务 5 条）；commit `4ef2c7a`(G1 地基) + `a275d4c`(主体) 推 dev，CI（含真 PG）全绿。dev 领先 main 待新一轮 dev→main PR。
+
+**核对 DoD + 强校验下沉（同日续）**：用户让核对 AXMI-33 是否完整交付——逐条比对验收清单发现一处不忠：DoD 点名 `partial_failed` 单测，我原写成 `failed`，已改真 `partial_failed`（commit `d813754`）。读 `get_issue` 通、`save_issue` 重试通——AXMI-33 置 **In Progress** + 贴 DoD 勾稽证据评论（SSE 写随机拒，重试 1 次过）。随后用户拍板「把 `chapter ∈ project` 强校验也下沉到计量层」：
+- 做法（commit `7c3c181`）：新增**注入式** `ResolveChapterProjectId` 钩子（返回章节实属 projectId / 不可见返回 null）；`assertChapterAttribution` 在**调 provider 之前 fail-fast**——结构性（chapterId⟹projectId）+ 强校验（解析 project 须等于归因 project；跨项目/不可见/缺钩子一律 `AttributionError`，不调用不写流水）。
+- **关键分层洞察**：计量层**拥有不变量**（比对逻辑），但把 chapter→project 的 **DB 查询委托注入方**（chapter-service 持 repo），`meteredLlmCall` 仍 DB 无关——既满足「强校验在计量层」又不破 DB 无关。校验放调用前是为**跨项目归因 fail-fast 省一次 LLM 调用**。
+- 单测 5→**8**（归因拆 结构空/跨项目/不可见/缺钩子 4 条）；真相源 `llm-gateway-spec §8.1.1` 补「成本归因校验（调用前 fail-fast）」。`pnpm verify` 全绿（12 tests），CI 全绿。
+- 遗留：给 AXMI-33 的「强校验下沉」跟进评论 SSE 连续拒未贴，待 MCP 缓过来补；dev 领先 main 5 提交待 dev→main PR。
