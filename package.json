@@ -9,6 +9,7 @@
     "dev:wait": "bash scripts/dev-wait.sh",
     "dev:reset": "bash scripts/dev-reset.sh",
     "db:migrate": "bash scripts/db-migrate.sh",
+    "db:roles": "bash scripts/db-roles.sh",
     "db:rollback": "bash scripts/db-rollback.sh",
     "db:check": "bash scripts/db-check.sh",
     "build": "pnpm --filter @narrative-maestro/api build && pnpm --filter @narrative-maestro/web build",

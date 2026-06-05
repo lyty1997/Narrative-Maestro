@@ -205,7 +205,7 @@ async function withSystemTransaction<T>(fn: (tx: SystemDb) => Promise<T>): Promi
 **RLS 绕过机制（M1.A.05 实现约束）**：`tenants` / `tenant_members` 是 `FORCE ROW LEVEL SECURITY`，连表 owner 都受 policy 约束，故登录阶段（还没 tenantId）无法用普通连接按 `user_id` 查 membership。落地用**两个物理隔离的连接池 + 两个 DB role**（详见 `data-model.md §7.4` 落地映射）：
 
 - `APP_DATABASE_URL` → `app_user`（`NOSUPERUSER NOBYPASSRLS`）：`withTenantTransaction` 专用，RLS 真生效。
-- `SYSTEM_DATABASE_URL` → `system_user`（`NOSUPERUSER BYPASSRLS`）：`withSystemTransaction` 专用（migration 运行时除外——DDL 由超级用户单独跑），无视 RLS 按 `user_id` 查/建默认 tenant，仅 bootstrap / maintenance / 测试 fixture，绝不跑普通业务。
+- `SYSTEM_DATABASE_URL` → `system_role`（`NOSUPERUSER BYPASSRLS`）：`withSystemTransaction` 专用（migration 运行时除外——DDL 由超级用户单独跑），无视 RLS 按 `user_id` 查/建默认 tenant，仅 bootstrap / maintenance / 测试 fixture，绝不跑普通业务。
 
 **为什么不是「单连接 + `SET LOCAL ROLE`」**：那是「每次记得切角色」的编码纪律，漏一次业务就以超级用户身份裸奔（`FORCE RLS` 也管不住超级用户 / BYPASSRLS），跨租户测试还会假绿。两个物理 role 让「业务绕过 RLS」成为不可能。**启动硬断言**：app 池初始化即查 `SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user`，断言两者皆 `false`，否则抛错拒启动；system 池对称断言 `rolbypassrls = true`。
 

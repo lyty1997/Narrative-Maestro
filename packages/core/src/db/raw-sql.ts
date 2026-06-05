@@ -1,0 +1,31 @@
+/**
+ * 受控 raw SQL 白名单（§9）。Drizzle 表达不了 PG session variable，故 SET LOCAL 这类原语集中在此唯一落点，
+ * 业务层与 handler 一律禁止拼 SQL。
+ */
+import type { Sql } from "postgres";
+
+import type { TenantContext } from "../context.ts";
+
+// UUID 字面校验：tenantId/userId 直达 SQL 前的最后一道防御（即便上游已校验，这里兜底）。
+const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+
+/**
+ * 在「当前事务」内设置 RLS 会话变量 app.tenant_id / app.user_id。
+ *
+ * 用 set_config(name, value, is_local=true) 而非 `SET LOCAL ... = ...`：前者能把值作为 bind 参数传入，
+ * 彻底杜绝字符串拼接注入；is_local=true 等价 SET LOCAL —— 仅当前事务有效，事务结束自动清空，
+ * 连接归还连接池后不会把租户上下文串给下一个请求。必须在一个已开启的事务里调用（否则退化为 session 级）。
+ */
+export async function setTenantSession(sql: Sql, ctx: Readonly<TenantContext>): Promise<void> {
+  if (!UUID_RE.test(ctx.tenantId)) {
+    throw new Error(`setTenantSession：tenantId 不是合法 UUID（${ctx.tenantId}）`);
+  }
+  if (!UUID_RE.test(ctx.userId)) {
+    throw new Error(`setTenantSession：userId 不是合法 UUID（${ctx.userId}）`);
+  }
+  await sql`
+    SELECT
+      set_config('app.tenant_id', ${ctx.tenantId}, true),
+      set_config('app.user_id', ${ctx.userId}, true)
+  `;
+}

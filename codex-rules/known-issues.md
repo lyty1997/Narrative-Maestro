@@ -61,3 +61,15 @@
 **原因**：当前容器 / 命名空间环境不允许 bubblewrap 配置 loopback 地址，属于沙箱网络命名空间初始化失败，不是项目脚本、Node、pnpm 或 rg 本身的问题。
 
 **处理**：按审批机制改用 `sandbox_permissions=require_escalated` 重新执行同一类只读或验证命令；如果只是验证 localhost 服务，仍需结合 `curl --noproxy '*'` 规避本机代理影响。
+
+---
+
+## 2026-06-05 | PostgreSQL 16 把 `system_user` 当保留关键字，作角色名建角色报语法错误
+
+**现象**：migration 里 `CREATE ROLE system_user NOLOGIN;` 报 `syntax error at or near "system_user"`；down.sql 的 `... REVOKE ALL ON TABLES FROM system_user` 同样报错。同结构的 `app_user` 一切正常。
+
+**原因**：SQL:2023 / PostgreSQL 16 新增了 `SYSTEM_USER` 关键字（返回认证身份），且为**保留字**——`SELECT catcode FROM pg_get_keywords() WHERE word='system_user'` 返回 `R`（`app_user` 返回空，非关键字）。词法器把裸标识符 `system_user` 解析成关键字而非角色名。注意：字符串字面量 `'system_user'`（如 `WHERE rolname='system_user'`）不受影响，只有**裸标识符位置**（CREATE / ALTER / GRANT / REVOKE / DROP ROLE）会炸。
+
+**处理**：双角色改名 `system_user` → `system_role`（`app_user` 不撞关键字，保留）。原则：**不和保留字硬刚，直接换非保留名**——比双引号 `"system_user"` 更稳（后者让名字大小写敏感，且每处 SQL 都得记得加引号，漏一处即炸）。
+
+**预防**：给 DB 对象（角色 / 表 / 列 / 类型）起名前，对照目标 PG 版本的保留字表，或直接 `pg_get_keywords()` 自查候选标识符；`user` / `session_user` / `current_user` / `system_user` 这类「看着像普通名词」的反而最危险。
