@@ -5,7 +5,7 @@
  * withTenantTransaction 替身直接把同一个内存 UsageRepository 交给回调（模拟「同事务原子写」）。
  * 真实 PG UsageRepository 实现是 A.05，本测试只证明 A.04 的计量契约自洽且可实现。
  *
- * 覆盖 5 条：成功记账 / 失败也记账 / 归因拒绝 / 跨月分桶 / 记账写失败阻断业务。
+ * 覆盖 8 条：成功记账 / partial_failed 记账 / 归因（结构空 + 强校验跨项目/不可见/缺钩子）/ 跨月分桶 / 记账写失败阻断。
  */
 import { describe, expect, it } from "vitest";
 
@@ -28,12 +28,14 @@ import type {
   MeteredLlmCallDeps,
   MeteredLlmCallInput,
   MeteringContext,
-  ModelPricingTable
+  ModelPricingTable,
+  ResolveChapterProjectId
 } from "@narrative-maestro/llm";
 
 const TENANT_A = "00000000-0000-7000-8000-00000000000a";
 const USER_A = "00000000-0000-7000-8000-0000000000a1";
 const PROJECT_A = "00000000-0000-7000-8000-0000000000p1";
+const PROJECT_B = "00000000-0000-7000-8000-0000000000p2";
 const CHAPTER_A = "00000000-0000-7000-8000-0000000000c1";
 
 // mock 模型单价（微元/token）：取整数让成本可手算核对。input 类 2、output 6。
@@ -156,16 +158,24 @@ const baseInput: MeteredLlmCallInput = {
   traceId: "trace-1"
 };
 
+// 章节→项目归属解析钩子工厂：按固定映射返回 chapter 的 owner project（未登记 → null，模拟不存在/不可见）。
+function chapterOwnedBy(owners: Readonly<Record<string, string>>): ResolveChapterProjectId {
+  return (_ctx, chapterId) => Promise.resolve(owners[chapterId] ?? null);
+}
+
 function makeDeps(
   provider: LlmProvider,
-  over: Partial<Pick<MeteredLlmCallDeps, "withTenantTransaction" | "clock">> = {}
+  over: Partial<Pick<MeteredLlmCallDeps, "withTenantTransaction" | "clock" | "resolveChapterProjectId">> = {}
 ): MeteredLlmCallDeps {
   return {
     provider,
     withTenantTransaction: over.withTenantTransaction ?? makeUsageStore().withTenantTransaction,
     pricing: PRICING,
     clock: over.clock ?? { now: (): Date => new Date("2026-06-15T10:00:00.000Z") },
-    currency: "CNY"
+    currency: "CNY",
+    ...(over.resolveChapterProjectId !== undefined
+      ? { resolveChapterProjectId: over.resolveChapterProjectId }
+      : {})
   };
 }
 
@@ -173,7 +183,10 @@ describe("meteredLlmCall —— 计量契约（mock 自测）", () => {
   it("成功记账：返回手算成本，写 1 条 succeeded 流水 + user/project 双 bucket", async () => {
     const store = makeUsageStore();
     const provider = new MockLlmProvider(() => okResult());
-    const deps = makeDeps(provider, { withTenantTransaction: store.withTenantTransaction });
+    const deps = makeDeps(provider, {
+      withTenantTransaction: store.withTenantTransaction,
+      resolveChapterProjectId: chapterOwnedBy({ [CHAPTER_A]: PROJECT_A })
+    });
     const ctx: MeteringContext = {
       tenantId: TENANT_A,
       userId: USER_A,
@@ -183,7 +196,7 @@ describe("meteredLlmCall —— 计量契约（mock 自测）", () => {
 
     const result = await meteredLlmCall(deps, ctx, baseInput);
 
-    // cost = 1000×1×2 + 500×1×6 + 200×0.1×2 + 0 = 2000 + 3000 + 40 = 5040
+    // cost = 1000×1×2 + 500×1×6 + 200×0.1×2 + 0 = 2000 + 3000 + 40 = 5040（chapter 归因校验通过：实属 A）
     expect(result.costMicrounits).toBe(5040);
     expect(result.status).toBe("succeeded");
     expect(result.currency).toBe("CNY");
@@ -232,7 +245,7 @@ describe("meteredLlmCall —— 计量契约（mock 自测）", () => {
     expect(store.buckets.get(`user:${USER_A}:-:2026-06-01`)?.inputTokensConsumed).toBe(1000);
   });
 
-  it("归因拒绝：chapterId 非空但 projectId 为空 → AttributionError，不调 provider、不写流水", async () => {
+  it("归因结构校验：chapterId 非空但 projectId 为空 → AttributionError，不调 provider、不写流水", async () => {
     const store = makeUsageStore();
     let providerCalls = 0;
     const provider = new MockLlmProvider(() => {
@@ -244,6 +257,72 @@ describe("meteredLlmCall —— 计量契约（mock 自测）", () => {
       tenantId: TENANT_A,
       userId: USER_A,
       projectId: null,
+      chapterId: CHAPTER_A
+    };
+
+    await expect(meteredLlmCall(deps, ctx, baseInput)).rejects.toBeInstanceOf(AttributionError);
+    expect(providerCalls).toBe(0);
+    expect(store.events).toHaveLength(0);
+  });
+
+  it("归因强校验·跨项目：章节实属 B 却归因 A → AttributionError，不调 provider、不写流水", async () => {
+    const store = makeUsageStore();
+    let providerCalls = 0;
+    const provider = new MockLlmProvider(() => {
+      providerCalls += 1;
+      return okResult();
+    });
+    const deps = makeDeps(provider, {
+      withTenantTransaction: store.withTenantTransaction,
+      resolveChapterProjectId: chapterOwnedBy({ [CHAPTER_A]: PROJECT_B })
+    });
+    const ctx: MeteringContext = {
+      tenantId: TENANT_A,
+      userId: USER_A,
+      projectId: PROJECT_A,
+      chapterId: CHAPTER_A
+    };
+
+    await expect(meteredLlmCall(deps, ctx, baseInput)).rejects.toBeInstanceOf(AttributionError);
+    expect(providerCalls).toBe(0);
+    expect(store.events).toHaveLength(0);
+  });
+
+  it("归因强校验·章节不可见：resolver 返回 null（不存在/跨租户）→ AttributionError，不写流水", async () => {
+    const store = makeUsageStore();
+    let providerCalls = 0;
+    const provider = new MockLlmProvider(() => {
+      providerCalls += 1;
+      return okResult();
+    });
+    const deps = makeDeps(provider, {
+      withTenantTransaction: store.withTenantTransaction,
+      resolveChapterProjectId: chapterOwnedBy({}) // 空映射：任何 chapterId 解析为 null
+    });
+    const ctx: MeteringContext = {
+      tenantId: TENANT_A,
+      userId: USER_A,
+      projectId: PROJECT_A,
+      chapterId: CHAPTER_A
+    };
+
+    await expect(meteredLlmCall(deps, ctx, baseInput)).rejects.toBeInstanceOf(AttributionError);
+    expect(providerCalls).toBe(0);
+    expect(store.events).toHaveLength(0);
+  });
+
+  it("归因强校验·缺钩子：带 chapterId 却没注入 resolveChapterProjectId → AttributionError（配置错误）", async () => {
+    const store = makeUsageStore();
+    let providerCalls = 0;
+    const provider = new MockLlmProvider(() => {
+      providerCalls += 1;
+      return okResult();
+    });
+    const deps = makeDeps(provider, { withTenantTransaction: store.withTenantTransaction });
+    const ctx: MeteringContext = {
+      tenantId: TENANT_A,
+      userId: USER_A,
+      projectId: PROJECT_A,
       chapterId: CHAPTER_A
     };
 

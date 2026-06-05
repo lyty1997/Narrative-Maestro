@@ -7,7 +7,14 @@
  * 分层：本包依赖 core（事务 helper + UsageRepository 契约 + domain 状态枚举）与 shared（TaskKind/标量），
  * core/shared 都不反向依赖本包（无环）。
  */
-import type { ChapterId, LlmCallStatus, ProjectId, TenantId, UserId } from "@narrative-maestro/core";
+import type {
+  ChapterId,
+  LlmCallStatus,
+  ProjectId,
+  TenantContext,
+  TenantId,
+  UserId
+} from "@narrative-maestro/core";
 import type { CurrencyCode, TaskKind } from "@narrative-maestro/shared";
 
 // ── 标识串 ───────────────────────────────────────────────────────────────────
@@ -71,6 +78,14 @@ export interface MeteringContext {
   projectId: ProjectId | null;
   chapterId: ChapterId | null;
 }
+
+// 章节归因校验钩子：返回 chapterId 实际所属的 projectId（章节不存在 / 跨租户不可见时返回 null）。
+// 注入式设计——让 meteredLlmCall 拥有「chapter ∈ project」不变量（解析出的 project 必须等于归因 project），
+// 却把 DB 查询委托给调用方（通常是已持 chapter repo 的 chapter-service），meteredLlmCall 自身保持 DB 无关。
+export type ResolveChapterProjectId = (
+  ctx: Readonly<TenantContext>,
+  chapterId: ChapterId
+) => Promise<ProjectId | null>;
 
 export interface MeteredLlmCallInput {
   taskId: string;

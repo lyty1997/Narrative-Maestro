@@ -2,7 +2,8 @@
  * meteredLlmCall —— 全系统唯一 LLM 业务入口（llm-gateway-spec §8.1 / quota-billing §1）。
  *
  * 职责（「先用后记账」）：
- *   1) 归因校验：chapterId 非空时 projectId 必须非空（章节成本必须能归到项目）。
+ *   1) 归因校验（调 provider 之前 fail-fast）：chapterId 非空 ⟹ projectId 非空；并经注入的
+ *      resolveChapterProjectId 强校验 chapter ∈ project（解析章节实属 project，跨项目/不可见即拒绝，不浪费 LLM 调用）。
  *   2) 调 provider（网络调用，在任何 PG 事务之外——不能持着事务等 LLM 返回）。
  *   3) 按 usage 算成本（失败/部分失败的已耗 token 也计入）。
  *   4) 在一个短的 tenant 事务里把 usage event + user/project 月度 bucket 原子写入。
@@ -28,6 +29,7 @@ import type {
   MeteredLlmCallResult,
   MeteringContext,
   ProviderId,
+  ResolveChapterProjectId,
   TokenUsage
 } from "./contract.ts";
 import { computeCostMicrounits, type ModelPricingTable } from "./cost.ts";
@@ -56,6 +58,8 @@ export interface MeteredLlmCallDeps {
   pricing: ModelPricingTable;
   // provider 加价系数（ProviderPool.cost_multiplier）；M1 mock 默认 1。
   providerCostMultiplier?: (provider: ProviderId) => number;
+  // 章节归因强校验钩子：带 chapterId 的调用必传，解析章节实属 project 与归因比对（DB 查询委托调用方，保持本层 DB 无关）。
+  resolveChapterProjectId?: ResolveChapterProjectId;
   // 注入时钟：算账期 period_month 用（不直接 new Date()，便于测试跨月）。
   clock: { now: () => Date };
   currency: CurrencyCode; // M1 'CNY'
@@ -94,15 +98,47 @@ function buildDelta(
   };
 }
 
+// 章节归因校验（调 provider 之前 fail-fast）：
+//   ① chapterId 非空 ⟹ projectId 非空（章节成本必须能归项目）；
+//   ② 强校验 chapter ∈ project——经注入的 resolveChapterProjectId 解析章节实际所属 project 与归因比对，
+//      跨项目 / 章节不存在或不可见一律拒绝（带 chapterId 却没注入解析钩子也视为配置错误）。
+async function assertChapterAttribution(
+  deps: Readonly<MeteredLlmCallDeps>,
+  tenantCtx: Readonly<TenantContext>,
+  meterCtx: Readonly<MeteringContext>
+): Promise<void> {
+  if (meterCtx.chapterId === null) {
+    return; // 无章节归因，跳过。
+  }
+  if (meterCtx.projectId === null) {
+    throw new AttributionError("计量归因非法：chapterId 非空但 projectId 为空（章节成本必须能归属到项目）");
+  }
+  if (deps.resolveChapterProjectId === undefined) {
+    throw new AttributionError(
+      "计量归因非法：带 chapterId 的调用必须注入 resolveChapterProjectId 以校验 chapter ∈ project"
+    );
+  }
+  const ownerProjectId = await deps.resolveChapterProjectId(tenantCtx, meterCtx.chapterId);
+  if (ownerProjectId === null) {
+    throw new AttributionError(
+      `计量归因非法：章节不存在或不可见，无法归因（chapterId=${meterCtx.chapterId}）`
+    );
+  }
+  if (ownerProjectId !== meterCtx.projectId) {
+    throw new AttributionError(
+      `计量归因跨项目：章节 ${meterCtx.chapterId} 实属项目 ${ownerProjectId}，不可计入项目 ${meterCtx.projectId}`
+    );
+  }
+}
+
 export async function meteredLlmCall(
   deps: Readonly<MeteredLlmCallDeps>,
   meterCtx: Readonly<MeteringContext>,
   input: Readonly<MeteredLlmCallInput>
 ): Promise<MeteredLlmCallResult> {
-  // 1) 归因校验：有 chapterId 必须有 projectId（章节成本必须能归属到项目）。
-  if (meterCtx.chapterId !== null && meterCtx.projectId === null) {
-    throw new AttributionError("计量归因非法：chapterId 非空但 projectId 为空（章节成本必须能归属到项目）");
-  }
+  // 1) 归因校验（调 provider 之前 fail-fast：跨项目 / 缺失归因不浪费 LLM 调用）。
+  const tenantCtx: TenantContext = { tenantId: meterCtx.tenantId, userId: meterCtx.userId };
+  await assertChapterAttribution(deps, tenantCtx, meterCtx);
 
   const isByok = input.isByok ?? false;
   const multiplierFn = deps.providerCostMultiplier ?? ((): number => 1);
@@ -126,7 +162,6 @@ export async function meteredLlmCall(
   const periodMonth = resolvePeriodMonth(deps.clock.now());
 
   // 4) 短 tenant 事务：usage event + user/project bucket 原子写入。
-  const tenantCtx: TenantContext = { tenantId: meterCtx.tenantId, userId: meterCtx.userId };
   const usageEvent: LlmUsageEventInput = {
     tenantId: meterCtx.tenantId,
     userId: meterCtx.userId,
