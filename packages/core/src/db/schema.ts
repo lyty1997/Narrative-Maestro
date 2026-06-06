@@ -190,7 +190,8 @@ export const eventStore = pgTable("event_store", {
   actorType: text("actor_type"),
   actorId: uuid("actor_id"),
   entityRef: jsonb("entity_ref").$type<{ kind: string; id: string }>(),
-  payload: jsonb("payload").$type<Record<string, unknown>>().notNull(),
+  // payload 形状按事件 kind 各异（写入前由 service 用 zod 按 kind 校验），故 domain 与列均为 unknown。
+  payload: jsonb("payload").$type<unknown>().notNull(),
   // 自引用 FK：因果链 cause_event_id → event_store.event_id；Drizzle 自引用须显式 AnyPgColumn 返回标注。
   causeEventId: uuid("cause_event_id").references((): AnyPgColumn => eventStore.eventId),
   gitRef: text("git_ref"),

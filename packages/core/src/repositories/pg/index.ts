@@ -1,0 +1,39 @@
+/**
+ * PG Repository 工厂（A.05-4）。把绑定到某个事务的 Drizzle 执行器装配成 TenantDb / SystemDb。
+ * 注入给 createPgTransactions（A.05-3）：withTenantTransaction → buildTenantDb，withSystemTransaction → buildSystemDb。
+ *
+ * 边界：buildTenantDb 跑在业务池事务（RLS 真生效）；buildSystemDb 跑在系统池事务（BYPASSRLS，仅 bootstrap/维护/fixture）。
+ */
+import type { DbTransaction, SystemDb, TenantDb } from "../../db/transaction.ts";
+import { PgChapterRepository } from "./chapter-repository.ts";
+import { PgEventStoreRepository } from "./eventstore-repository.ts";
+import { PgIdempotencyRepository } from "./idempotency-repository.ts";
+import { PgProjectRepository } from "./project-repository.ts";
+import { PgTenantRepository } from "./tenant-repository.ts";
+import { PgUsageRepository } from "./usage-repository.ts";
+
+export function buildTenantDb(tx: DbTransaction): TenantDb {
+  return {
+    projects: new PgProjectRepository(tx),
+    chapters: new PgChapterRepository(tx),
+    usage: new PgUsageRepository(tx),
+    idempotency: new PgIdempotencyRepository(tx),
+    eventStore: new PgEventStoreRepository(tx)
+  };
+}
+
+export function buildSystemDb(tx: DbTransaction): SystemDb {
+  return {
+    tenants: new PgTenantRepository(tx),
+    projects: new PgProjectRepository(tx),
+    chapters: new PgChapterRepository(tx)
+  };
+}
+
+export { PgChapterRepository } from "./chapter-repository.ts";
+export { PgEventStoreRepository } from "./eventstore-repository.ts";
+export { PgIdempotencyRepository } from "./idempotency-repository.ts";
+export { PgProjectRepository } from "./project-repository.ts";
+export { PgTenantRepository } from "./tenant-repository.ts";
+export { PgUsageRepository } from "./usage-repository.ts";
+export { DraftRevisionConflictError, RepositoryConflictError } from "./errors.ts";

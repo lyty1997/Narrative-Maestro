@@ -17,6 +17,7 @@ export * from "./db/client.ts";
 export * from "./db/env.ts";
 export * from "./db/raw-sql.ts";
 export * from "./db/transaction.ts";
+export * from "./repositories/pg/index.ts";
 export * from "./services/project-service.ts";
 export * from "./services/chapter-service.ts";
 export * from "./services/auth-service.ts";

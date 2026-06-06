@@ -2052,3 +2052,23 @@ A.04 留作下游（非本任务阻塞）：真实 PG UsageRepository（A.05）�
 证据：`pnpm verify` 全绿（52 tests，新增 3 条）。**为什么选 Drizzle `db.transaction` 而非 postgres.js `sql.begin`**：后者返回类型是 `Promise<UnwrapPromiseArray<T>>`，对泛型 T 无法干净赋给 `Promise<T>`（要么 `as` 断言违规、要么类型炸），Drizzle 的 `transaction<T>` 直接 `Promise<T>` 干净。
 
 遗留 / 下一步：`createPgTransactions` 的**真事务 RLS 行为**（set_config 真生效、跨租户真隔离）放 #12 集成矩阵验证（需真 PG + 种子数据 + test:db 门控，不能进默认跑在无 PG quality job 的 `tests/`）；余 #11 PG Repository ×6 / #12 集成矩阵。
+
+### 2026-06-06 | A.05-4 PG Repository 实现（AXMI-35 子任务 4/5，代码完成待 #12 验证）
+
+主题：把 6 个 Repository 接口（A.03 定义）落成真实 Drizzle PG 实现 + 工厂，注入给 A.05-3 的 `createPgTransactions`。
+
+完成内容（随本次 A.05-4 提交，dev）：
+- **createUuidV7**（落 `packages/shared/src/id.ts`，同构）：Web Crypto + DataView 实现 UUIDv7（48 位时间戳 + version7 + variant），服务端 repo（event/usage 行 id）与客户端灵感离线 id 共用；不引 node:crypto，前端可用。3 单测（过 UuidSchema / version=7 / 唯一 / 时间有序）。实测 zod 3.25 `.uuid()` 接受 v7。
+- **6 个 PG Repository**（`repositories/pg/`）：project（keyset 分页 + 软删 + metadata patch）/ chapter（三类乐观锁：status revision / draft_revision / publish 三锁原子 UPDATE）/ usage（append-only 插入 + 月桶 upsert）/ eventstore（`pg_advisory_xact_lock` 串行化 + MAX+1 分配 stream_revision）/ idempotency（`SELECT FOR UPDATE` 行锁 + processing/replay/conflict/重入 状态机）/ tenant（join 查 owner membership + bootstrap 建 tenant+member）。
+- **工厂** `buildTenantDb`/`buildSystemDb`（`repositories/pg/index.ts`）装配 repo，从 core index 导出供 app 注入 `createPgTransactions`。
+- 辅助：`cursor.ts`（base64url keyset 游标 + toPage）/ `mappers.ts`（3 处「DB 列宽于 domain」窄化：event actorType/entityRef、idempotency operationType、usage taskKind，用 zod parse / 类型守卫不用 as）/ `errors.ts`（saveDraft 冲突错误）。
+
+关键技术点 / 踩坑：
+- **Drizzle `onConflictDoUpdate.target` 不接受 SQL 表达式** → `quota_monthly_buckets` 的 coalesce 表达式唯一索引无法用 builder 匹配，改**受控原始 sql upsert（参数化）+ 之后 Drizzle typed SELECT 取回**（避免 RETURNING 的 snake_case 手动映射）。
+- **多数表 `$inferSelect` 与 domain record 结构相容**（schema 列名 camelCase 镜像 domain），repo 直接返回行；仅 3 处列可空性/类型宽于 domain 需窄化映射。
+- event_store `payload` schema $type 从 `Record` 改 `unknown`（payload 按 kind 各异，写入前 service 用 zod 校验）。
+- `TenantDbFactory` 去掉 ctx 参（RLS 上下文已由 set_config 注入会话，Insert 入参自带 tenantId）。
+
+证据：`pnpm verify` 全绿（55 tests，新增 createUuidV7 3 条）；类型/lint 全过。**但 600 行 repo 尚未跑过真 SQL**——advisory lock 分配 revision、upsert 表达式索引匹配、FOR UPDATE 状态机这些 typecheck 抓不到的，留 **#12 真 PG 集成矩阵**验证。按「无证据不勾 Done」规则，#11 代码已提交但任务保持 in_progress 至 #12 通过。
+
+遗留 / 下一步：#12 真 PG 集成测试矩阵（§11 十项 + 验证本任务 6 repo 的真实行为 + #10 跨租户真隔离）。

@@ -64,8 +64,9 @@ export type AppDatabase = PostgresJsDatabase<typeof schema>;
 // 从 db.transaction 回调参数提取「带 schema 的事务执行器」类型；app / system 池共用同一 schema，故同型。
 export type DbTransaction = Parameters<Parameters<AppDatabase["transaction"]>[0]>[0];
 
-// Repository 工厂：给定绑定到本事务的 Drizzle 执行器（+ ctx）产出 TenantDb / SystemDb；实现在 A.05-4。
-export type TenantDbFactory = (tx: DbTransaction, ctx: Readonly<TenantContext>) => TenantDb;
+// Repository 工厂：给定绑定到本事务的 Drizzle 执行器，产出 TenantDb / SystemDb；实现在 A.05-4。
+// 不传 ctx：租户上下文已由 set_config 注入会话（RLS 生效），Insert 入参也自带 tenantId，故工厂无需 ctx。
+export type TenantDbFactory = (tx: DbTransaction) => TenantDb;
 export type SystemDbFactory = (tx: DbTransaction) => SystemDb;
 
 export interface PgTransactionDeps {
@@ -94,7 +95,7 @@ export function createPgTransactions(deps: Readonly<PgTransactionDeps>): PgTrans
   const withTenantTransaction: WithTenantTransaction = (ctx, fn) =>
     appDb.transaction(async (tx) => {
       await setTenantSession(tx, ctx);
-      return fn(deps.buildTenantDb(tx, ctx));
+      return fn(deps.buildTenantDb(tx));
     });
 
   const withSystemTransaction: WithSystemTransaction = (fn) =>
