@@ -3,7 +3,8 @@
  *
  * 真相源仍是手写的 `migrations/0001_business_foundation.sql`（索引 / 约束 / RLS / 触发器以它为准）；
  * 本文件只把「表 + 列类型 + 枚举」翻成 Drizzle 类型，供 Repository（A.05-4）写带类型的查询。
- * 二者一致性由 `tests/core/db/schema-enum-consistency.test.ts` 守护：Drizzle pgEnum == migration CREATE TYPE == 契约 zod 枚举。
+ * 二者一致性由测试守护：枚举值由 `tests/core/db/schema-enum-consistency.test.ts`（Drizzle pgEnum == migration CREATE TYPE == 契约 zod 枚举）；
+ * 列名 / 可空由 `tests/db-integration/schema-guards.test.ts`（Drizzle 列 vs 真 PG information_schema）。类型 / 默认值仍需人工与 migration 核对。
  *
  * 注意：我们**不**用 drizzle-kit 从本文件生成 migration（migration 是手写 SQL），故此处不复刻索引 / CHECK / RLS。
  * auth 适配表（accounts / sessions / verification_tokens）归 NextAuth Drizzle adapter 层，不在 core schema。
