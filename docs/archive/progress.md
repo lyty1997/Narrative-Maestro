@@ -2101,3 +2101,17 @@ A.04 留作下游（非本任务阻塞）：真实 PG UsageRepository（A.05）�
 证据：`pnpm test:db` 11/11（真 docker PG）；`pnpm verify` 五项全绿（55 单元测试）。根因 + 处理 + 预防已追加 `codex-rules/known-issues.md`（2 条）。
 
 遗留 / 下一步：review 标记的 **P1**（period_month 用户时区分桶 / event_store + chapter_versions append-only 触发器缺失 / cost.ts 缓存 token 重复计费契约歧义 / buildSystemDb 暴露业务仓库给 BYPASSRLS 系统池）待用户确认后处理；P2/P3/清理项见 review 输出。
+
+### 2026-06-08 | code review P1 四项全修（每项单独提交）
+
+主题：承接同日 P0 修复，把 review 标记的 4 个 P1 逐项闭环，每项单独提交 + 真 PG / 单元验证。
+
+完成内容（dev，4 commit）：
+- **② append-only 触发器补齐**（`3b0c437`）：抽通用 `prevent_append_only_mutation()` 挂 llm_usage_events + event_store + chapter_versions 三张「永不删除」表（原仅第一张有），修 migration 假注释（曾谎称 event_store 受保护），契约 §6.5 补 GRANT + 触发器双防线说明；回归测试证系统池（BYPASSRLS）改 / 删后两表均被拒。
+- **③ 计量 token 不相交契约**（`5dae676`）：cost.ts 按 input×1.0 + cacheHit×0.1 + cacheCreation×1.0 三笔独立线项相加，隐含三者不相交；契约 `TokenUsage.inputTokens` 须为 cache-miss 部分（DeepSeek `prompt_cache_miss_tokens`），防 A.12 adapter 误填总量重复计费；contract.ts / cost.ts / quota-billing.md §2 三处注释。
+- **① period_month 用户时区分桶**（`252cd26`）：`resolvePeriodMonth` 从 UTC 改用 `Intl` 按 user.timezone 投影取年月（缺陷：默认 UTC+8 每月初 8h 错配上月桶，违 quota-billing §3）；deps 注入 `resolveUserTimezone` 钩子（同构 `resolveChapterProjectId`），缺省 / 脏时区回退 `Asia/Shanghai`；llm-gateway-spec §8.1.2 补说明 + 2 跨时区测试。
+- **④ SystemDb 收窄**（`2d51e25`）：从 `{tenants, projects, chapters}` 收窄到 `{tenants}`，业务写入经 BYPASSRLS 系统池绕 RLS 从注释纪律升级为**类型层不可达**（grep 证 `sys.projects` / `sys.chapters` 零调用方）；契约 §5.3 补说明。
+
+证据：每项提交前 `pnpm verify` 五项全绿；②④ 另跑 `pnpm test:db` 12/12（含新增系统池删审计表被拒用例）；①③ 单元 57 全绿。
+
+收尾：本轮 code review（P0 2 项 + P1 4 项）全部闭环，**6 commit 在 dev（未推 origin）**。遗留 P2/P3/清理项（见 review 输出，如 eventstore append/list 索引、`reclaim` 按 PK、`UUID_RE` 复用 shared、bigint `mode:'number'` 等）优先级低，可随后续相关任务顺带。下一步：dev→main PR 时机 / A.06 主线。
