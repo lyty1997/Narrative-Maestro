@@ -151,6 +151,55 @@ describe("A.05-5 Repository 运行时行为", () => {
     ).rejects.toThrow(/append-only/i);
   });
 
+  // append-only 守护必须覆盖全部三张「永不删除」表：event_store（事件审计真相源）/ chapter_versions（版本台账）
+  // 而非仅 llm_usage_events——system_role(BYPASSRLS) 有全量 DML 授权，唯一拦它的是触发器。
+  it("event_store / chapter_versions 的 UPDATE/DELETE 被 append-only 触发器拒（系统池亦然）", async () => {
+    const { userId, tenantId } = await seedTenant();
+    const insert = makeProjectInsert(tenantId);
+    await withTenantTransaction({ tenantId, userId }, (db) => db.projects.insertProject(insert));
+
+    // event_store：tenant 池 append 一条，再用系统池试图改 / 删。
+    const evt = await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.eventStore.append({
+        tenantId,
+        projectId: insert.id,
+        kind: "project.created",
+        actorType: "system",
+        entityRef: { kind: "project", id: insert.id },
+        payload: {}
+      })
+    );
+    await expect(
+      client.system`update event_store set kind = 'tampered' where event_id = ${evt.eventId}`
+    ).rejects.toThrow(/append-only/i);
+    await expect(client.system`delete from event_store where event_id = ${evt.eventId}`).rejects.toThrow(
+      /append-only/i
+    );
+
+    // chapter_versions：无 repo，系统池直接插一行合法版本，再试图改 / 删。
+    const chapterId = createUuidV7();
+    await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.chapters.insertChapter({
+        id: chapterId,
+        tenantId,
+        projectId: insert.id,
+        chapterNumber: 1,
+        title: "第一章"
+      })
+    );
+    const versionId = createUuidV7();
+    await client.system`
+      insert into chapter_versions (id, tenant_id, project_id, chapter_id, git_ref, source, created_by_user_id)
+      values (${versionId}, ${tenantId}, ${insert.id}, ${chapterId}, ${"a".repeat(40)}, 'commit', ${userId})
+    `;
+    await expect(
+      client.system`update chapter_versions set note = 'tampered' where id = ${versionId}`
+    ).rejects.toThrow(/append-only/i);
+    await expect(client.system`delete from chapter_versions where id = ${versionId}`).rejects.toThrow(
+      /append-only/i
+    );
+  });
+
   it("eventstore 同 stream 连续 append 分配递增 revision（advisory lock + MAX+1）", async () => {
     const { userId, tenantId } = await seedTenant();
     const insert = makeProjectInsert(tenantId);

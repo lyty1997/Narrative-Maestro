@@ -1,5 +1,7 @@
+DROP TRIGGER IF EXISTS chapter_versions_no_update ON chapter_versions;
+DROP TRIGGER IF EXISTS event_store_no_update ON event_store;
 DROP TRIGGER IF EXISTS llm_usage_events_no_update ON llm_usage_events;
-DROP FUNCTION IF EXISTS prevent_llm_usage_events_update();
+DROP FUNCTION IF EXISTS prevent_append_only_mutation();
 
 DROP TABLE IF EXISTS idempotency_keys;
 DROP TABLE IF EXISTS event_store;

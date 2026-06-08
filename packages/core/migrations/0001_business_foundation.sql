@@ -278,18 +278,30 @@ CREATE INDEX idempotency_keys_tenant_user_status_idx
   ON idempotency_keys(tenant_id, user_id, status, updated_at DESC);
 CREATE INDEX idempotency_keys_expires_idx ON idempotency_keys(expires_at);
 
-CREATE OR REPLACE FUNCTION prevent_llm_usage_events_update()
+-- append-only 守护：三张「永不删除」表——llm_usage_events（计量流水）/ event_store（事件审计，data-model §584「永不删除」的版本单一真相源）/
+-- chapter_versions（章节版本台账）——的 UPDATE/DELETE 一律由触发器硬拒。这是双兜底中「触发器」这一层：
+-- app_user 靠不授 UPDATE/DELETE 权限挡住，但 system_role（BYPASSRLS + 全量 DML 授权）只能靠触发器挡——
+-- BYPASSRLS 只跳过 RLS policy，不跳过 BEFORE 触发器，故维护脚本/裸 SQL 也删不动审计与版本台账。TG_TABLE_NAME 让报错带具体表名。
+CREATE OR REPLACE FUNCTION prevent_append_only_mutation()
 RETURNS trigger
 LANGUAGE plpgsql
 AS $$
 BEGIN
-  RAISE EXCEPTION 'llm_usage_events is append-only';
+  RAISE EXCEPTION '% is append-only', TG_TABLE_NAME;
 END;
 $$;
 
 CREATE TRIGGER llm_usage_events_no_update
 BEFORE UPDATE OR DELETE ON llm_usage_events
-FOR EACH ROW EXECUTE FUNCTION prevent_llm_usage_events_update();
+FOR EACH ROW EXECUTE FUNCTION prevent_append_only_mutation();
+
+CREATE TRIGGER event_store_no_update
+BEFORE UPDATE OR DELETE ON event_store
+FOR EACH ROW EXECUTE FUNCTION prevent_append_only_mutation();
+
+CREATE TRIGGER chapter_versions_no_update
+BEFORE UPDATE OR DELETE ON chapter_versions
+FOR EACH ROW EXECUTE FUNCTION prevent_append_only_mutation();
 
 -- RLS 是数据库层兜底，类似内核态访问控制；service 层仍必须显式传 TenantContext。
 ALTER TABLE tenants ENABLE ROW LEVEL SECURITY;
@@ -385,7 +397,7 @@ GRANT SELECT, INSERT         ON chapter_versions, event_store, llm_usage_events 
 GRANT SELECT, INSERT, UPDATE ON quota_monthly_buckets, idempotency_keys        TO app_user;
 
 -- system_role（系统池，bootstrap / 维护 / fixture）：全量 DML（含 auth 表与全部业务表）。BYPASSRLS 已使其无视 RLS。
--- 注意：llm_usage_events / event_store 的 append-only 触发器对 system_role 同样生效（append-only 是绝对约束）。
+-- 注意：llm_usage_events / event_store / chapter_versions 的 append-only 触发器对 system_role 同样生效——BYPASSRLS 跳过 RLS policy 但不跳过 BEFORE 触发器，故 append-only 是连系统池也无法绕过的绝对约束。
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO system_role;
 
 -- 默认权限：未来 migration 新建的表自动授予——system_role 全量、app_user 仅读（写权限随新表显式 GRANT，保持最小授权）。

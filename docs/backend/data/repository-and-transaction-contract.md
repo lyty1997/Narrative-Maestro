@@ -286,6 +286,8 @@ EventStore append 与业务表更新必须尽量放在同一 PG transaction 中�
 
 `list` 的排序契约：按 `(created_at, stream_revision, event_id)` **降序**，而非仅 `(created_at, event_id)`。原因：同一事务内连续写的多条同 stream 事件（如一次 publish 写 `chapter.published` + `chapter.status_changed`，见 §7.2 stream_revision 分配规则）共享同一 `created_at`——PG `now()` 取**事务开始时刻**，故同事务多条事件时间戳完全相同；而 `event_id`（UUIDv7）低 74 位随机，同毫秒内无法定序。必须把 `append` 单调分配的 `stream_revision` 作为定序键，才能保证单 stream 回放的因果顺序**确定且可复现**（单 stream 内 `created_at` 降序与 `stream_revision` 降序一致，跨 stream 时 `stream_revision` 仅作消除随机性的稳定次级键）。
 
+`event_store` 与 `chapter_versions` 是 **append-only**：迁移层用 `BEFORE UPDATE OR DELETE` 触发器（`prevent_append_only_mutation`，统一覆盖三张永不删除表）硬拒任何改 / 删——这是 `system_role`（BYPASSRLS）唯一拦得住的防线（BYPASSRLS 跳过 RLS policy 但**不**跳过触发器，故维护脚本 / 裸 SQL 也删不动审计与版本台账）。`app_user` 另由「不授 UPDATE/DELETE 权限」兜底，与触发器构成 GRANT + 触发器双防线，与 `llm_usage_events`（§6.4）同等对待。
+
 ### 6.6 IdempotencyRepository
 
 M1 必需：
