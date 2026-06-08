@@ -201,9 +201,10 @@ export const eventStore = pgTable("event_store", {
 
 export const llmUsageEvents = pgTable("llm_usage_events", {
   id: uuid("id").primaryKey(),
+  // 审计流水 append-only：tenant FK 用 RESTRICT（与 migration 0001 一致；原 CASCADE 与 append-only 触发器矛盾）。
   tenantId: uuid("tenant_id")
     .notNull()
-    .references(() => tenants.id, { onDelete: "cascade" }),
+    .references(() => tenants.id, { onDelete: "restrict" }),
   userId: uuid("user_id")
     .notNull()
     .references(() => users.id),

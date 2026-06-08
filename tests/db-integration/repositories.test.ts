@@ -457,4 +457,39 @@ describe("A.05-5 Repository 运行时行为", () => {
       withTenantTransaction({ tenantId, userId }, (db) => db.eventStore.list({ streamId, limit: 10 }))
     ).rejects.toThrow(/entity_ref/);
   });
+
+  // 回归 #7：llm_usage_events.tenant_id 改 RESTRICT 后，有流水的 tenant 删除被 FK 干净挡住，
+  // 而非 CASCADE 触发删流水 → 撞 append-only 触发器的误导性报错。
+  it("有 llm_usage_events 的 tenant 删除被 FK RESTRICT 拒（非 append-only 误导）", async () => {
+    const { userId, tenantId } = await seedTenant();
+    await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.usage.appendUsageEvent({
+        tenantId,
+        userId,
+        projectId: null,
+        chapterId: null,
+        callId: createUuidV7(),
+        taskId: createUuidV7(),
+        taskKind: "writer_chapter_draft",
+        provider: "deepseek",
+        modelRequested: "deepseek-chat",
+        modelUsed: "deepseek-chat",
+        status: "succeeded",
+        isByok: false,
+        inputTokens: 10,
+        outputTokens: 5,
+        cacheHitTokens: 0,
+        cacheCreationTokens: 0,
+        costMicrounits: 15,
+        currency: "CNY",
+        traceId: createUuidV7(),
+        errorCode: null,
+        periodMonth: "2026-06-01"
+      })
+    );
+    // RESTRICT：删 tenant 被有引用的流水挡住，报 FK 违反（而非 CASCADE→触发器的 append-only 错）。
+    await expect(client.system`delete from tenants where id = ${tenantId}`).rejects.toThrow(
+      /foreign key|still referenced/i
+    );
+  });
 });

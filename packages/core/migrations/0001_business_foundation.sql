@@ -188,7 +188,10 @@ CREATE INDEX event_store_trace_idx ON event_store(tenant_id, trace_id, created_a
 
 CREATE TABLE llm_usage_events (
   id uuid PRIMARY KEY,
-  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  -- 审计流水永不删除（append-only 触发器拦改 / 删）：tenant FK 用 RESTRICT，与 event_store / chapter_versions 一致。
+  -- 原 CASCADE 与触发器自相矛盾——删 tenant 本想级联删流水，但触发器拦删 → 抛误导性「append-only」错；
+  -- RESTRICT 让删 tenant 直接、明确地被有流水挡住（hard purge 走受控 maintenance，非用户路径）。
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
   user_id uuid NOT NULL REFERENCES users(id),
   project_id uuid REFERENCES projects(id) ON DELETE SET NULL,
   chapter_id uuid REFERENCES chapters(id) ON DELETE SET NULL,
