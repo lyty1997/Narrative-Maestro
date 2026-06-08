@@ -129,10 +129,10 @@ export class PgIdempotencyRepository implements IdempotencyRepository {
         if (row.expiresAt.getTime() > Date.now()) {
           return { kind: "in_progress" };
         }
-        return this.reclaim(input);
+        return this.reclaim(row, input);
       case "failed_retryable":
         // hash 已在上面确认相同 → 允许重新进入 processing。
-        return this.reclaim(input);
+        return this.reclaim(row, input);
       default: {
         const exhaustive: never = row.status;
         throw new Error(`idempotency：未处理状态 ${String(exhaustive)}`);
@@ -140,8 +140,9 @@ export class PgIdempotencyRepository implements IdempotencyRepository {
     }
   }
 
-  // 重入 processing：清空上次响应、刷新 expiresAt（持锁中，安全）。
-  private async reclaim(input: IdempotencyBeginInput): Promise<IdempotencyBeginResult> {
+  // 重入 processing：清空上次响应、刷新 expiresAt（持锁中，安全）。按主键 row.id 更新——
+  // evaluate 已持 FOR UPDATE 锁定的 row，直接用其 PK，与 markSucceeded/markFailed 一致，省去重拼 4 列复合条件。
+  private async reclaim(row: IdempotencyRow, input: IdempotencyBeginInput): Promise<IdempotencyBeginResult> {
     const rows = await this.tx
       .update(idempotencyKeys)
       .set({
@@ -153,14 +154,7 @@ export class PgIdempotencyRepository implements IdempotencyRepository {
         errorCode: null,
         updatedAt: new Date()
       })
-      .where(
-        and(
-          eq(idempotencyKeys.tenantId, input.tenantId),
-          eq(idempotencyKeys.userId, input.userId),
-          eq(idempotencyKeys.operationType, input.operationType),
-          eq(idempotencyKeys.idempotencyKey, input.idempotencyKey)
-        )
-      )
+      .where(eq(idempotencyKeys.id, row.id))
       .returning();
     return { kind: "started", record: toIdempotencyRecord(requireRow(rows, "idempotency.reclaim")) };
   }

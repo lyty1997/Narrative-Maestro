@@ -492,4 +492,41 @@ describe("A.05-5 Repository 运行时行为", () => {
       /foreign key|still referenced/i
     );
   });
+
+  // 回归 #14：reclaim 改按主键更新后，failed_retryable + 同 hash 再 begin 须重入 started 且复用同一行。
+  it("幂等 reclaim：failed_retryable + 同 hash 再 begin → 重入 started（按 PK 更新同一行）", async () => {
+    const { userId, tenantId } = await seedTenant();
+    const key = `project.create:${createUuidV7()}`;
+    const base = {
+      tenantId,
+      userId,
+      operationType: "project.create" as const,
+      idempotencyKey: key,
+      expiresAt: new Date(Date.now() + 15 * 60 * 1000)
+    };
+    const hash = "c".repeat(64);
+    const r1 = await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.idempotency.begin({ ...base, requestHash: hash })
+    );
+    expect(r1.kind).toBe("started");
+    if (r1.kind !== "started") throw new Error("r1 应为 started");
+    await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.idempotency.markFailedRetryable({
+        id: r1.record.id,
+        responseStatus: 503,
+        responseBody: { error: "transient" },
+        errorCode: "provider.unavailable"
+      })
+    );
+    // 同 hash 再 begin → reclaim 重入 processing（started），复用同一行（按 PK 更新）、清空上次错误。
+    const r2 = await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.idempotency.begin({ ...base, requestHash: hash })
+    );
+    expect(r2.kind).toBe("started");
+    if (r2.kind === "started") {
+      expect(r2.record.id).toBe(r1.record.id);
+      expect(r2.record.status).toBe("processing");
+      expect(r2.record.errorCode).toBeNull();
+    }
+  });
 });

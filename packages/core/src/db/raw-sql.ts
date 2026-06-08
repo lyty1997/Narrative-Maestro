@@ -5,6 +5,8 @@
 import { sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
 
+import { UuidSchema } from "@narrative-maestro/shared";
+
 import type { TenantContext } from "../context.ts";
 
 // 能执行一条 drizzle SQL 的最小执行器（Drizzle db 或其事务对象都满足；解耦于具体事务类型，便于注入测试）。
@@ -12,21 +14,21 @@ export interface SqlExecutor {
   execute(query: SQL): Promise<unknown>;
 }
 
-// UUID 字面校验：tenantId/userId 直达 SQL 前的最后一道防御（即便上游已校验，这里兜底）。
-const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
-
 /**
  * 在「当前事务」内设置 RLS 会话变量 app.tenant_id / app.user_id。
  *
  * 用 set_config(name, value, is_local=true) 而非 `SET LOCAL ... = ...`：前者能把值作为 bind 参数传入，
  * 彻底杜绝字符串拼接注入；is_local=true 等价 SET LOCAL —— 仅当前事务有效，事务结束自动清空，
  * 连接归还连接池后不会把租户上下文串给下一个请求。必须在一个已开启的事务（同一连接）里调用。
+ *
+ * UUID 字面校验复用 shared 的 UuidSchema（单一 UUID 真相源，避免与 API 边界口径漂移）——
+ * tenantId/userId 直达 SQL 前的最后一道防注入兜底（即便上游已校验，这里仍兜底）。
  */
 export async function setTenantSession(executor: SqlExecutor, ctx: Readonly<TenantContext>): Promise<void> {
-  if (!UUID_RE.test(ctx.tenantId)) {
+  if (!UuidSchema.safeParse(ctx.tenantId).success) {
     throw new Error(`setTenantSession：tenantId 不是合法 UUID（${ctx.tenantId}）`);
   }
-  if (!UUID_RE.test(ctx.userId)) {
+  if (!UuidSchema.safeParse(ctx.userId).success) {
     throw new Error(`setTenantSession：userId 不是合法 UUID（${ctx.userId}）`);
   }
   // ${} 在 drizzle 模板里成为 bind 参数（$1/$2），不拼进 SQL 文本。
