@@ -2115,3 +2115,22 @@ A.04 留作下游（非本任务阻塞）：真实 PG UsageRepository（A.05）�
 证据：每项提交前 `pnpm verify` 五项全绿；②④ 另跑 `pnpm test:db` 12/12（含新增系统池删审计表被拒用例）；①③ 单元 57 全绿。
 
 收尾：本轮 code review（P0 2 项 + P1 4 项）全部闭环，**6 commit 在 dev（未推 origin）**。遗留 P2/P3/清理项（见 review 输出，如 eventstore append/list 索引、`reclaim` 按 PK、`UUID_RE` 复用 shared、bigint `mode:'number'` 等）优先级低，可随后续相关任务顺带。下一步：dev→main PR 时机 / A.06 主线。
+
+### 2026-06-08 | code review 剩余项清理（#7–#14，4 commit）
+
+主题：把 review top-15 里 P0/P1 之外的剩余 9 项逐组处理，每组单独提交 + 真 PG / 单元验证。
+
+完成内容（dev，4 commit）：
+- **eventstore 自洽 #8/#10**（`6d36dc9`）：EventStoreFilter 加 `streamId?` 让 append 自定义 streamId override 有查询入口（否则 entityRef 派生名查不到）；toEventStoreRecord 用 zod 校验 `entity_ref {kind,id}` 形状（畸形 jsonb 读取即抛）。
+- **#7 FK RESTRICT**（`73829e9`）：`llm_usage_events.tenant_id` CASCADE→RESTRICT，消除与 append-only 触发器矛盾、与 event_store/chapter_versions 审计表一致。
+- **清理 #13/#14**（`3ed47aa`）：raw-sql 复用 shared `UuidSchema`（删手写 UUID_RE，实测 `z.uuid()` 宽松等价）；idempotency `reclaim` 改按主键更新（省 4 列复合 where）。
+- **覆盖测试 #11/#12**（`a3dacaf`）：新 `schema-guards.test.ts`——Drizzle 列名/可空 vs 真 PG `information_schema` 对比 + 带 tenant_id 表 FORCE RLS+policy 的 `pg_catalog` 断言；schema.ts 头注释去 over-claim。
+
+证据：每组 `pnpm verify` 全绿；②④ 涉 PG 的走 rollback+migrate+`test:db`；最终 `test:db` **27/27**（repositories 16 + schema-guards 11）。
+
+**不改 / 跳过（带理由）**：
+- **#9** eventstore advisory-lock / MAX 不含 project_id——符合 `eventstore-spec §9.1` 明确设计（stream_id 内嵌全局唯一 entity uuid），加 project_id 反而偏离真相源。
+- **#15** upsert RETURNING（review 自承 tradeoff，引入手动 snake_case 映射）/ **bigint mode:'number'**（改 mode 类型传染大、¥ 上限下不可达）/ 纯效率项（串行 awaits、缺索引、`providerCostMultiplier` dead option）——非 bug，留后续性能任务。
+- **B3** down 删 citext/age——`DROP EXTENSION age` 动 ag_catalog 有 rollback 炸裂风险，review 自承 harmless，跳过。
+
+收尾：本轮 code review 全 15 项处理完毕（P0/P1 共 6 修 + 本轮 7 修 + #9/#15 等明示跳过）。dev 共 **10 commit 未推 origin**。下一步：dev→main PR 时机 / A.06 主线。
