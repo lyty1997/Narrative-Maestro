@@ -2072,3 +2072,18 @@ A.04 留作下游（非本任务阻塞）：真实 PG UsageRepository（A.05）�
 证据：`pnpm verify` 全绿（55 tests，新增 createUuidV7 3 条）；类型/lint 全过。**但 600 行 repo 尚未跑过真 SQL**——advisory lock 分配 revision、upsert 表达式索引匹配、FOR UPDATE 状态机这些 typecheck 抓不到的，留 **#12 真 PG 集成矩阵**验证。按「无证据不勾 Done」规则，#11 代码已提交但任务保持 in_progress 至 #12 通过。
 
 遗留 / 下一步：#12 真 PG 集成测试矩阵（§11 十项 + 验证本任务 6 repo 的真实行为 + #10 跨租户真隔离）。
+
+### 2026-06-07 | A.05-5 真 PG 集成测试矩阵（AXMI-35 子任务 5/5，A.05 收官）
+
+主题：用真 docker PG 验证 A.05-1/-3/-4 的运行时行为，闭合「无证据不勾 Done」——给前面只过了 typecheck 的 600 行 repo 补真 SQL 证据。
+
+完成内容（commit 待填，dev）：
+- **门控 harness**：新 `vitest.db.config.ts`（只收 `tests/db-integration/**`）+ 默认 `vitest.config.ts` 加 exclude（使无 PG 的 CI quality job 不会跑到）+ `scripts/test-db.sh`（source .env 后跑 db 配置）+ `pnpm test:db` 脚本 + tsconfig include 补 `vitest.db.config.ts`。CI database job 在 migrate+roles 后接 `pnpm test:db`。
+- **9 用例矩阵**（`tests/db-integration/repositories.test.ts`，自隔离：每例用 createUuidV7 造全新 tenant/user/project，无需 truncate）：
+  - RLS：本租户插入/读回 ✓ / 跨租户裸 ID 读返回 null ✓ / 插他租户 tenant_id 被 RLS WITH CHECK 拒 ✓ / 双角色属性运行时复核（app NOBYPASSRLS、system BYPASSRLS）✓
+  - Repository 行为：llm_usage_events UPDATE 被 append-only 触发器拒（系统池有授权也拒）✓ / eventstore 同 stream 连续 append 分配 revision **[1,2,3]**（advisory lock + MAX+1）✓ / upsertMonthlyBucket 同 key 二次累加 100→200/cost 300（**coalesce 表达式索引 upsert**）✓ / 幂等状态机 started→in_progress→conflict→replay_success ✓ / findOwnerTenantByUser 返回 bootstrap tenant ✓
+
+证据：**`pnpm test:db` 9/9 全过**（真 docker PG）；`pnpm verify` 55 tests 全绿（默认套件正确排除 db-integration）；build ✓。typecheck 抓不到的运行时点（advisory revision 分配、表达式索引 upsert、FOR UPDATE 状态机、RLS 真隔离、append-only 触发器）全部跑通，**A.05-4 的 600 行 repo 零运行时 bug**。
+
+收官：A.05（AXMI-35）5 子任务全闭环——#8 双角色地基 / #9 Drizzle schema + 三方枚举 / #10 事务 helper / #11 PG Repository ×6 / #12 真 PG 矩阵。#11 + #12 一并勾 Done。
+下一步：A.05 整体进 dev→main PR 时机；并行入口 A.06（AXMI-34 Hono 管线）/ A.07（service facade）/ provider adapter A.12。

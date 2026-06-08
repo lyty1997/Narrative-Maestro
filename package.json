@@ -20,6 +20,7 @@
     "check:docs": "node scripts/check-doc-links.mjs",
     "test": "vitest run",
     "test:integration": "vitest run tests/integration",
+    "test:db": "bash scripts/test-db.sh",
     "test:runtime": "bash scripts/runtime-dev-check.sh smoke",
     "test:stability": "bash scripts/runtime-dev-check.sh stability",
     "test:load": "bash scripts/runtime-dev-check.sh load",
