@@ -71,7 +71,10 @@ export class PgEventStoreRepository implements EventStoreRepository {
       .select()
       .from(eventStore)
       .where(conds.length > 0 ? and(...conds) : undefined)
-      .orderBy(desc(eventStore.createdAt), desc(eventStore.eventId))
+      // 定序键含 stream_revision：同事务连续 append 的多条同 stream 事件共享同一 created_at
+      // （PG now() 取事务开始时刻），event_id（UUIDv7）低位随机无法定序，必须用单调分配的
+      // stream_revision 才能让单 stream 回放因果序确定、可复现（见契约 §6.5）。
+      .orderBy(desc(eventStore.createdAt), desc(eventStore.streamRevision), desc(eventStore.eventId))
       .limit(filter.limit);
     return rows.map(toEventStoreRecord);
   }

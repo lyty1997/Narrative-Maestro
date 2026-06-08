@@ -10,6 +10,7 @@ import {
   buildTenantDb,
   createDbClient,
   createPgTransactions,
+  DraftRevisionConflictError,
   loadDbPoolConfigFromEnv
 } from "@narrative-maestro/core";
 import type {
@@ -256,5 +257,106 @@ describe("A.05-5 Repository 运行时行为", () => {
     const { userId, tenantId } = await seedTenant();
     const found = await withSystemTransaction((sys) => sys.tenants.findOwnerTenantByUser(userId));
     expect(found?.id).toBe(tenantId);
+  });
+
+  // 回归：eventstore list 必须用 stream_revision 定序，否则同事务多条同 stream 事件（同 created_at）
+  // 靠随机 event_id 排序，回放因果序乱掉。
+  it("eventstore list 按 stream_revision 定序回放（同事务同 created_at 也不乱序）", async () => {
+    const { userId, tenantId } = await seedTenant();
+    const insert = makeProjectInsert(tenantId);
+    await withTenantTransaction({ tenantId, userId }, (db) => db.projects.insertProject(insert));
+    const entityRef = { kind: "project", id: insert.id };
+    // 同一事务连续 append 3 条同 stream 事件 → 三条共享同一 created_at（PG now() 取事务开始时刻）。
+    await withTenantTransaction({ tenantId, userId }, async (db) => {
+      await db.eventStore.append({
+        tenantId,
+        projectId: insert.id,
+        kind: "project.created",
+        actorType: "system",
+        entityRef,
+        payload: {}
+      });
+      await db.eventStore.append({
+        tenantId,
+        projectId: insert.id,
+        kind: "project.updated",
+        actorType: "system",
+        entityRef,
+        payload: {}
+      });
+      await db.eventStore.append({
+        tenantId,
+        projectId: insert.id,
+        kind: "project.updated",
+        actorType: "system",
+        entityRef,
+        payload: {}
+      });
+    });
+    const events = await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.eventStore.list({ entityRef, limit: 10 })
+    );
+    // 前提：三条 created_at 完全相同（同事务），故唯一可靠的定序键只能是 stream_revision。
+    expect(new Set(events.map((e) => e.createdAt.getTime())).size).toBe(1);
+    // 必须按 stream_revision 降序确定返回，不依赖随机的 event_id（UUIDv7 低位随机）。
+    expect(events.map((e) => e.streamRevision)).toEqual([3, 2, 1]);
+  });
+
+  // 回归：publishGitRef 必须推进 draft_revision，使发布前抢读到旧 draft_revision 的在途 saveDraft 失效，
+  // 否则在途自动保存会把发布前旧草稿写回 draft_content_temp（草稿"诈尸"）。
+  it("publishGitRef 推进 draft_revision，使发布前在途 saveDraft 失效（防草稿诈尸）", async () => {
+    const { userId, tenantId } = await seedTenant();
+    const insert = makeProjectInsert(tenantId);
+    await withTenantTransaction({ tenantId, userId }, (db) => db.projects.insertProject(insert));
+    const chapterId = createUuidV7();
+    await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.chapters.insertChapter({
+        id: chapterId,
+        tenantId,
+        projectId: insert.id,
+        chapterNumber: 1,
+        title: "第一章"
+      })
+    );
+    // 存一次草稿：draft_revision 1 → 2。
+    const saved = await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.chapters.saveDraft({
+        chapterId,
+        draftContentTemp: "草稿正文",
+        expectedDraftRevision: 1,
+        draftSessionId: createUuidV7()
+      })
+    );
+    expect(saved.draftRevision).toBe(2);
+    // 发布：校验 draft_revision=2 通过，清空草稿并把 draft_revision 推到 3。
+    const published = await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.chapters.publishGitRef({
+        chapterId,
+        gitRef: "a".repeat(40),
+        expectedRevision: 1,
+        expectedDraftRevision: 2,
+        expectedBaseGitRef: null,
+        newRevision: 2
+      })
+    );
+    expect(published?.draftRevision).toBe(3);
+    expect(published?.draftContentTemp).toBeNull();
+    // 关键断言：模拟发布前抢读到 draft_revision=2 的在途自动保存——必须冲突失败，不能把旧草稿写回。
+    await expect(
+      withTenantTransaction({ tenantId, userId }, (db) =>
+        db.chapters.saveDraft({
+          chapterId,
+          draftContentTemp: "发布前旧草稿（不应被写回）",
+          expectedDraftRevision: 2,
+          draftSessionId: createUuidV7()
+        })
+      )
+    ).rejects.toThrow(DraftRevisionConflictError);
+    // 复核：草稿内容未被诈尸写回，draft_revision 停在 3。
+    const fresh = await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.chapters.findChapterById(chapterId)
+    );
+    expect(fresh?.draftContentTemp).toBeNull();
+    expect(fresh?.draftRevision).toBe(3);
   });
 });

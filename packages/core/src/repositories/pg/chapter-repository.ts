@@ -127,6 +127,9 @@ export class PgChapterRepository implements ChapterRepository {
         gitRef: input.gitRef,
         revision: input.newRevision,
         draftContentTemp: null,
+        // 推进草稿锁：发布成功须使所有在途 saveDraft（持发布前 draft_revision）的乐观锁失效，
+        // 否则在途自动保存会把发布前旧草稿写回 draft_content_temp（草稿"诈尸"，lost update）。见契约 §6.3。
+        draftRevision: sql`${chapters.draftRevision} + 1`,
         updatedAt: new Date()
       })
       .where(

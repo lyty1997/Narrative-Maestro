@@ -2087,3 +2087,17 @@ A.04 留作下游（非本任务阻塞）：真实 PG UsageRepository（A.05）�
 
 收官：A.05（AXMI-35）5 子任务全闭环——#8 双角色地基 / #9 Drizzle schema + 三方枚举 / #10 事务 helper / #11 PG Repository ×6 / #12 真 PG 矩阵。#11 + #12 一并勾 Done。
 下一步：A.05 整体进 dev→main PR 时机；并行入口 A.06（AXMI-34 Hono 管线）/ A.07（service facade）/ provider adapter A.12。
+
+### 2026-06-08 | code review（max effort）P0 两处 PG 行为修复
+
+主题：对 A.04+A.05（`main...dev`）做 max effort code review（9 finder 角度 + 对抗验证 + 缺口 sweep），落地两个必修 P0 数据完整性 bug。
+
+完成内容（dev）：
+- **Bug #1 事件回放乱序**（`pg/eventstore-repository.ts`）：`list` 排序 `created_at DESC, event_id DESC` → `created_at DESC, stream_revision DESC, event_id DESC`。根因：同事务多条同 stream 事件 `created_at` 全等（PG `now()` 取事务开始时刻），退化到随机的 UUIDv7 低位 `event_id` 定序；改用单调分配的 `stream_revision` 做确定性次级键。不改「最近 N 条」语义。
+- **Bug #2 草稿诈尸**（`pg/chapter-repository.ts`）：`publishGitRef` 同条 UPDATE 加 `draft_revision = draft_revision + 1`。根因：发布清空 `draft_content_temp` 但不推进草稿乐观锁，发布前在途 saveDraft（持旧 `draft_revision`）落地仍命中锁、把旧草稿写回（lost update）。自增使在途旧请求命中 `DraftRevisionConflictError`。
+- **契约真相源**：`repository-and-transaction-contract.md §6.3`（publishGitRef 推进 `draft_revision` 硬约束）+ §6.5（list 排序约束）补齐。
+- **回归测试**（+2，`tests/db-integration/repositories.test.ts`，11/11 真 PG 全过）：eventstore list 同事务 3 条断言 `created_at` 全等 + 返回 `[3,2,1]`；publish 后用旧 `expectedDraftRevision` saveDraft 断言抛冲突 + 草稿未写回。
+
+证据：`pnpm test:db` 11/11（真 docker PG）；`pnpm verify` 五项全绿（55 单元测试）。根因 + 处理 + 预防已追加 `codex-rules/known-issues.md`（2 条）。
+
+遗留 / 下一步：review 标记的 **P1**（period_month 用户时区分桶 / event_store + chapter_versions append-only 触发器缺失 / cost.ts 缓存 token 重复计费契约歧义 / buildSystemDb 暴露业务仓库给 BYPASSRLS 系统池）待用户确认后处理；P2/P3/清理项见 review 输出。
