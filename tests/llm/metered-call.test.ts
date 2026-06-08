@@ -5,7 +5,8 @@
  * withTenantTransaction 替身直接把同一个内存 UsageRepository 交给回调（模拟「同事务原子写」）。
  * 真实 PG UsageRepository 实现是 A.05，本测试只证明 A.04 的计量契约自洽且可实现。
  *
- * 覆盖 8 条：成功记账 / partial_failed 记账 / 归因（结构空 + 强校验跨项目/不可见/缺钩子）/ 跨月分桶 / 记账写失败阻断。
+ * 覆盖 10 条：成功记账 / partial_failed 记账 / 归因（结构空 + 强校验跨项目/不可见/缺钩子）/ 跨月分桶 /
+ * 账期用户时区对齐（正偏移跨月 + 负偏移/缺钩子回退）/ 记账写失败阻断。
  */
 import { describe, expect, it } from "vitest";
 
@@ -165,7 +166,12 @@ function chapterOwnedBy(owners: Readonly<Record<string, string>>): ResolveChapte
 
 function makeDeps(
   provider: LlmProvider,
-  over: Partial<Pick<MeteredLlmCallDeps, "withTenantTransaction" | "clock" | "resolveChapterProjectId">> = {}
+  over: Partial<
+    Pick<
+      MeteredLlmCallDeps,
+      "withTenantTransaction" | "clock" | "resolveChapterProjectId" | "resolveUserTimezone"
+    >
+  > = {}
 ): MeteredLlmCallDeps {
   return {
     provider,
@@ -175,7 +181,8 @@ function makeDeps(
     currency: "CNY",
     ...(over.resolveChapterProjectId !== undefined
       ? { resolveChapterProjectId: over.resolveChapterProjectId }
-      : {})
+      : {}),
+    ...(over.resolveUserTimezone !== undefined ? { resolveUserTimezone: over.resolveUserTimezone } : {})
   };
 }
 
@@ -360,6 +367,42 @@ describe("meteredLlmCall —— 计量契约（mock 自测）", () => {
     // 两个月各一个 user bucket，各自只含本月一次调用的 5040，不混。
     expect(store.buckets.get(`user:${USER_A}:-:2026-06-01`)?.costConsumedMicrounits).toBe(5040);
     expect(store.buckets.get(`user:${USER_A}:-:2026-07-01`)?.costConsumedMicrounits).toBe(5040);
+  });
+
+  it("账期按用户时区对齐：UTC 仍是上月、用户时区(UTC+8)已跨月 → 归入新月", async () => {
+    const store = makeUsageStore();
+    const provider = new MockLlmProvider(() => okResult());
+    // 2026-06-30T16:30Z：UTC 还是 6 月，但 Asia/Shanghai(UTC+8) 本地已是 7-01 00:30。
+    const deps = makeDeps(provider, {
+      withTenantTransaction: store.withTenantTransaction,
+      clock: { now: (): Date => new Date("2026-06-30T16:30:00.000Z") },
+      resolveUserTimezone: () => Promise.resolve("Asia/Shanghai")
+    });
+    const ctx: MeteringContext = { tenantId: TENANT_A, userId: USER_A, projectId: null, chapterId: null };
+
+    const result = await meteredLlmCall(deps, ctx, baseInput);
+    // 按用户时区归 7 月，而非 UTC 的 6 月；流水与返回一致。
+    expect(result.periodMonth).toBe("2026-07-01");
+    expect(store.events[0]?.periodMonth).toBe("2026-07-01");
+  });
+
+  it("账期按用户时区对齐：负偏移(America/New_York)本地未跨月仍归旧月；缺钩子回退默认时区(非 UTC)", async () => {
+    const provider = new MockLlmProvider(() => okResult());
+    const ctx: MeteringContext = { tenantId: TENANT_A, userId: USER_A, projectId: null, chapterId: null };
+
+    // 2026-07-01T02:00Z：UTC 已 7 月，但 America/New_York(UTC-4) 本地是 6-30 22:00 → 仍归 6 月。
+    const nyDeps = makeDeps(provider, {
+      clock: { now: (): Date => new Date("2026-07-01T02:00:00.000Z") },
+      resolveUserTimezone: () => Promise.resolve("America/New_York")
+    });
+    expect((await meteredLlmCall(nyDeps, ctx, baseInput)).periodMonth).toBe("2026-06-01");
+
+    // 缺省未注入 resolveUserTimezone：回退 Asia/Shanghai 而非 UTC。
+    // 2026-06-30T16:30Z UTC 看是 6 月，SH(UTC+8) 本地已 7-01 → 7 月（证明缺省不是 UTC）。
+    const defaultDeps = makeDeps(provider, {
+      clock: { now: (): Date => new Date("2026-06-30T16:30:00.000Z") }
+    });
+    expect((await meteredLlmCall(defaultDeps, ctx, baseInput)).periodMonth).toBe("2026-07-01");
   });
 
   it("记账写失败阻断业务：usage 事务抛错 → meteredLlmCall 抛 MeteringWriteError", async () => {

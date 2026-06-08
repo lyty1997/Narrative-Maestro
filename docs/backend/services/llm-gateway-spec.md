@@ -503,6 +503,10 @@ interface LlmUsageEvent {
 
 > 分层：计量层**拥有不变量**（解析出的 project 必须等于归因 project），但把章节归属的 **DB 查询委托给注入钩子**（通常由已持 chapter repo 的 `chapter-service` 实现），`meteredLlmCall` 自身保持 DB 无关。
 
+#### 8.1.2 账期 period_month 按用户时区对齐
+
+`period_month`（`YYYY-MM-01`，记账归属月）必须按**用户时区**对齐，而非 UTC——否则 UTC+8 用户在月初前 8 小时内的调用会被错配进上月桶，月度限额在每个月界失准。`meteredLlmCall` 用注入的 `resolveUserTimezone(ctx)` 钩子取 `users.timezone`（IANA 名；DB 查询同样委托调用方，与 `resolveChapterProjectId` 对称），再用 `Intl` 把调用时刻投影到该时区取年月。钩子未注入或时区非法（DB 脏数据）时回退默认时区 `Asia/Shanghai`（与 `users.timezone` DB 默认一致），绝不让账期计算抛错阻断计费。
+
 ### 8.2 聚合维度
 
 - 项目级：从 `llm_usage_events` 聚合累计 token / 累计成本 / 按 task_kind 分布
