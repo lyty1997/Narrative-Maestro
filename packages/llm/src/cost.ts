@@ -5,6 +5,9 @@
  * 公式：cost_microunits = round( Σ(tokenᵢ × 系数ᵢ × 单价ᵢ) × provider_cost_multiplier )
  *   - 金额整数化：¥1 = 1_000_000 microunits，禁止 float 落库（中间用 number 计算，末尾 round 取整）。
  *   - cache_hit / cache_creation 都是 input 侧 token，单价走 inputPerToken，仅系数不同。
+ *   - 关键不变量：inputTokens / cacheHitTokens / cacheCreationTokens 三者**互不相交**（契约见 contract.ts TokenUsage）。
+ *     公式按三笔独立线项相加，故 provider adapter 必须保证 inputTokens 已剔除缓存命中部分（DeepSeek 取 prompt_cache_miss_tokens，
+ *     而非 prompt_tokens 总量），否则命中 token 会被同时按 ×1.0 与 ×0.1 计两遍 → 超额计费。
  */
 import type { ModelId, TokenUsage } from "./contract.ts";
 
