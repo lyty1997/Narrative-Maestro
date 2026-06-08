@@ -23,10 +23,9 @@ export function buildTenantDb(tx: DbTransaction): TenantDb {
 }
 
 export function buildSystemDb(tx: DbTransaction): SystemDb {
+  // 只装配 tenants（bootstrap 所需）；不暴露 project/chapter 仓库——业务写入不能经 BYPASSRLS 系统池绕 RLS（见 SystemDb 注释）。
   return {
-    tenants: new PgTenantRepository(tx),
-    projects: new PgProjectRepository(tx),
-    chapters: new PgChapterRepository(tx)
+    tenants: new PgTenantRepository(tx)
   };
 }
 

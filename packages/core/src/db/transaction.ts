@@ -31,10 +31,11 @@ export interface TenantDb {
 }
 
 // 系统事务：仅 migration / maintenance / 测试 fixture（§5.3），不绕 RLS 跑普通业务。
+// 刻意只暴露 tenants——bootstrap（ensureDefaultTenant，登录期还没 tenantId）唯一所需。业务 project/chapter 写入
+// 必须走 withTenantTransaction（RLS 真生效），故不在此暴露，使「业务写入经 BYPASSRLS 系统池绕过 RLS」在类型层即不可达
+// （收窄面而非靠注释纪律）。将来若有维护任务确需 project/chapter，应另开窄接口显式承载，而非复用业务 Repository。
 export interface SystemDb {
   tenants: TenantRepository;
-  projects: ProjectRepository;
-  chapters: ChapterRepository;
 }
 
 export type TenantTransactionFn<T> = (tx: TenantDb) => Promise<T>;

@@ -197,7 +197,7 @@ Repository 不再单独接收裸 `db`。所有方法默认运行在同一事务�
 async function withSystemTransaction<T>(fn: (tx: SystemDb) => Promise<T>): Promise<T>;
 ```
 
-普通 API、Agent、worker 不能用 `withSystemTransaction` 绕过 RLS。后台 worker 处理某个租户任务时仍必须用 `withTenantTransaction`。
+普通 API、Agent、worker 不能用 `withSystemTransaction` 绕过 RLS。后台 worker 处理某个租户任务时仍必须用 `withTenantTransaction`。`SystemDb` 刻意只暴露 `tenants`（bootstrap 唯一所需），不含 `projects` / `chapters` 业务仓库——把「业务写入不得经 BYPASSRLS 系统池」从注释纪律升级为**类型层不可达**；将来维护任务确需 project/chapter 时另开窄接口显式承载，不复用业务 Repository。
 
 **RLS 绕过机制（M1.A.05 实现约束）**：`tenants` / `tenant_members` 是 `FORCE ROW LEVEL SECURITY`，连表 owner 都受 policy 约束，故登录阶段（还没 tenantId）无法用普通连接按 `user_id` 查 membership。落地用**两个物理隔离的连接池 + 两个 DB role**（详见 `data-model.md §7.4` 落地映射）：
 
