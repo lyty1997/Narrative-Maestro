@@ -408,4 +408,53 @@ describe("A.05-5 Repository 运行时行为", () => {
     expect(fresh?.draftContentTemp).toBeNull();
     expect(fresh?.draftRevision).toBe(3);
   });
+
+  // 回归 #8：append 用自定义 streamId 的事件，list 须能按 streamId 直接查到（entityRef 派生名查不到它）。
+  it("eventstore list 按 streamId 直接查（覆盖 append 自定义 streamId 的流）", async () => {
+    const { userId, tenantId } = await seedTenant();
+    const insert = makeProjectInsert(tenantId);
+    await withTenantTransaction({ tenantId, userId }, (db) => db.projects.insertProject(insert));
+    const customStream = `saga:${createUuidV7()}`;
+    await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.eventStore.append({
+        tenantId,
+        projectId: insert.id,
+        streamId: customStream,
+        kind: "saga.started",
+        actorType: "system",
+        entityRef: { kind: "project", id: insert.id },
+        payload: {}
+      })
+    );
+    // 按 streamId 直接查 → 命中。
+    const byStream = await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.eventStore.list({ streamId: customStream, limit: 10 })
+    );
+    expect(byStream).toHaveLength(1);
+    expect(byStream[0]?.streamId).toBe(customStream);
+    // 按 entityRef 派生流名（project:<id>）查 → 查不到自定义流（证明两口径不混）。
+    const byEntity = await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.eventStore.list({ entityRef: { kind: "project", id: insert.id }, limit: 10 })
+    );
+    expect(byEntity).toHaveLength(0);
+  });
+
+  // 回归 #10：entity_ref 畸形（缺 id）的行被读取时，toEventStoreRecord 须抛错，而非返回 id=undefined 的"合法"记录。
+  it("toEventStoreRecord 校验 entity_ref 形状：畸形 jsonb 读取时抛错", async () => {
+    const { userId, tenantId } = await seedTenant();
+    const insert = makeProjectInsert(tenantId);
+    await withTenantTransaction({ tenantId, userId }, (db) => db.projects.insertProject(insert));
+    // 系统池裸 SQL 插一行 entity_ref 缺 id 的畸形事件（绕过 repo 写入路径）。
+    const streamId = `project:${insert.id}`;
+    await client.system`
+      insert into event_store
+        (event_id, tenant_id, project_id, stream_id, stream_revision, kind, actor_type, entity_ref, payload)
+      values
+        (${createUuidV7()}, ${tenantId}, ${insert.id}, ${streamId}, 1, 'x', 'system',
+         ${JSON.stringify({ kind: "project" })}::jsonb, '{}'::jsonb)
+    `;
+    await expect(
+      withTenantTransaction({ tenantId, userId }, (db) => db.eventStore.list({ streamId, limit: 10 }))
+    ).rejects.toThrow(/entity_ref/);
+  });
 });

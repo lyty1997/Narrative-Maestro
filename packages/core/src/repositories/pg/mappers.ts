@@ -6,11 +6,14 @@
  *   - llm_usage_events.task_kind（text）→ domain TaskKind（联合 + 模板字面量）
  * 窄化用 zod parse / 类型守卫，不用 `as`。
  */
+import { z } from "zod";
+
 import { OperationTypeSchema, TaskKindSchema } from "@narrative-maestro/shared";
 
 import type { eventStore, idempotencyKeys, llmUsageEvents } from "../../db/schema.ts";
 import type {
   ActorType,
+  EntityRef,
   EventStoreRecord,
   IdempotencyRecord,
   LlmUsageEventRecord
@@ -40,14 +43,19 @@ function isActorType(value: string): value is ActorType {
   return ACTOR_TYPES.has(value);
 }
 
+// entity_ref 是 jsonb（DB 列宽于 domain）：只判空不够，须校验 { kind, id } 形状——
+// 防非 repo 路径 / backfill 写入畸形 jsonb 后被当成合法 EntityRef（消费方读 entityRef.id 运行时 undefined）。
+const EntityRefSchema = z.object({ kind: z.string().min(1), id: z.string().min(1) });
+
 export function toEventStoreRecord(row: typeof eventStore.$inferSelect): EventStoreRecord {
   if (row.actorType === null || !isActorType(row.actorType)) {
     throw new Error(`event_store.actor_type 非法或为空：${String(row.actorType)}`);
   }
-  if (row.entityRef === null) {
-    throw new Error("event_store.entity_ref 不应为空（append 必带 entityRef）");
+  const entityRef: z.SafeParseReturnType<unknown, EntityRef> = EntityRefSchema.safeParse(row.entityRef);
+  if (!entityRef.success) {
+    throw new Error(`event_store.entity_ref 形状非法或为空：${JSON.stringify(row.entityRef)}`);
   }
-  return { ...row, actorType: row.actorType, entityRef: row.entityRef };
+  return { ...row, actorType: row.actorType, entityRef: entityRef.data };
 }
 
 export function toIdempotencyRecord(row: typeof idempotencyKeys.$inferSelect): IdempotencyRecord {
