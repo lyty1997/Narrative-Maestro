@@ -136,14 +136,18 @@ app.post("/api/v1/projects", async (c) => {
   // 2) wire -> domain command（边界映射；service 见不到 wire DTO）
   const command = toCreateProjectCommand(dto);
 
-  // 3) 调 service：入参/出参都是 domain；HTTP 概念只剩业务化的 operationType
-  const record = await projectService.createProject(ctx, requestContext, command, {
+  // 3) 调 service：入参/出参都是 domain；HTTP 概念只剩业务化的 operationType。
+  //    service 内部组装 UoW opts 调 withIdempotentUnitOfWork，返回 IdempotentOutcome（§7.2）。
+  const outcome = await projectService.createProject(ctx, requestContext, command, {
     operationType: "project.create",
     idempotencyKey: requireIdempotencyKey(c)
   });
 
-  // 4) domain record -> wire resource（边界映射，剔除内部 git_repo_path）
-  return ok(c, toProjectResource(record));
+  // 4) 据 replayed 分流：首次 → domain record 映射 wire（剔除内部 git_repo_path）；
+  //    replay 命中 → 直接回持久化 snapshot 作 wire 响应体，meta 用**当次**请求（业务一致，非逐字节）。
+  return outcome.replayed
+    ? replayResponse(c, outcome) // A.08 helper：snapshot 作 data + 当次 meta + outcome.responseStatus
+    : ok(c, toProjectResource(outcome.result));
 });
 ```
 
@@ -455,7 +459,9 @@ interface CommandContext {
 }
 ```
 
-所有写 service 方法统一签名 `(ctx: TenantContext, requestContext: RequestContext, command: <DomainCommand>, opts: CommandContext): Promise<<DomainRecord>>`；入参/出参均为 domain 形状，wire↔domain 映射在 `apps/api` 边界完成（见 §2 `mappers/` 与 §6.1）。
+所有写 service 方法统一签名 `(ctx: TenantContext, requestContext: RequestContext, command: <DomainCommand>, opts: CommandContext): Promise<IdempotentOutcome<DomainRecord>>`；入参均为 domain 形状，返回 **IdempotentOutcome**（§7.2）而非裸 record——service 内部用 command 算 `requestHash` + 组装 UoW opts 调 `withIdempotentUnitOfWork`，replay 命中时只有持久化 snapshot、无 domain result，故必须透出 outcome 由 handler 据 `replayed` 分流。wire↔domain 映射在 `apps/api` 边界完成（见 §2 `mappers/` 与 §6.1）。
+
+> 📌 A.07 落地后置：`services/project-service.ts` / `chapter-service.ts` 现存的 interface stub 仍写 `Promise<ProjectRecord>` / `Promise<ChapterRecord>`（A.03 留），与上行 outcome 签名 + §4.2 模板的裸 record 形态将在 **A.08 实现 service 时统一改造**（A.08 同时落 core `DomainError` → `AppError` 的边界 translator）。A.07 只交付 `withIdempotentUnitOfWork` + `computeRequestHash` helper 本体（纯 PG 路径），不含 §8.1–§8.4 具体实现、§7.3 跨存储（Gitea，留 A.11）、§7.4 SSE。
 
 ### 8.1 ProjectService.createProject
 
