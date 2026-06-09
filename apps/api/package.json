@@ -10,7 +10,9 @@
   },
   "dependencies": {
     "@hono/node-server": "^1.14.0",
-    "hono": "^4.7.0"
+    "@narrative-maestro/shared": "workspace:*",
+    "hono": "^4.7.0",
+    "pino": "^9.0.0"
   },
   "devDependencies": {
     "tsx": "^4.19.0"

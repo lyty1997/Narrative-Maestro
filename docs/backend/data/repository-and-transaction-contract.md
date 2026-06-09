@@ -154,6 +154,31 @@ app.post("/api/v1/projects", async (c) => {
 - handler 自己拼 `error_code` response。
 - handler 自己设置 `SET LOCAL app.tenant_id`。
 
+### 4.3 A.06 落地契约（系统调用边界）
+
+A.06 只交付管线**基础设施**（不含业务 endpoint / service / auth 真实现）。
+
+**AppError**（`apps/api/src/lib/app-error.ts`，在 `shared/api/errors.ts` 的纯数据之上建行为）：
+
+```typescript
+class AppError extends Error {
+  readonly code: ErrorCode;
+  readonly params: ErrorParams;   // 默认 {}
+  readonly httpStatus: number;    // 默认 ERROR_HTTP_STATUS[code]，可覆盖
+  readonly logMessage?: string;   // 仅落日志，绝不进 HTTP 响应体
+  constructor(code: ErrorCode, opts?: { params?; httpStatus?; logMessage?; cause? });
+}
+// 409 冲突子类：额外携带服务端当前值快照 current（§2.2a）。current 用 unknown（后端 throw 不需泛型）；
+// 前端的强类型快照走 shared 的 ConflictErrorResponse<C, TCurrent>（wire 层），与后端 throw 解耦。
+class ConflictError extends AppError { readonly current: unknown; }
+```
+
+**模块清单**（`apps/api/src/`）：`lib/app-error.ts` / `lib/logger.ts`（pino 结构化 JSON，§3.3）/ `lib/response.ts`（`ok` / `okList` 封套，§1.4）/ `middleware/request-context.ts`（request_id + trace_id + logger child）/ `middleware/error-handler.ts`（全局 `onError`）。
+
+**onError 行为**：`AppError` → `{ error_code, params, request_id, trace_id }`（409 额外带 `current`）+ 其 `httpStatus`；非 `AppError`（未预期）→ `system.unknown` 500，日志记完整 error + stack，响应**不泄露内部**。
+
+**占位决策**：管线 §4.1 的 `auth-boundary` / `csrf` 在 A.06 仅留**位置**（noop 占位），真实现留 A.10（Auth.js）；幂等 begin/replay 归 A.07 service facade；业务 endpoint + wire↔domain mapper 归 A.08。`/healthz` 保持裸 `{ ok, service }`，不走业务 envelope。
+
 ---
 
 ## 5. Transaction Helper

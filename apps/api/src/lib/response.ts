@@ -1,0 +1,33 @@
+/**
+ * 成功响应封套（m1-api-contract §1.4）。meta 注入 request_id / trace_id，供前端链路追踪。
+ * 失败响应不走这里——由 error-handler 的全局 onError 统一产出 ErrorResponse。
+ */
+import type { Context } from "hono";
+import type { ContentfulStatusCode } from "hono/utils/http-status";
+
+import type { AppEnv } from "../types.ts";
+
+// 列表分页信息（§1.4）；cursor 不透明，前端原样回传，禁止解析 / 拼接。
+export interface PageMeta {
+  cursor: string | null;
+  next_cursor: string | null;
+  limit: number;
+  has_more: boolean;
+}
+
+// 从请求上下文取 meta（request_id / trace_id）——request-context middleware 保证已挂载。
+function buildMeta(c: Context<AppEnv>): { request_id: string; trace_id: string } {
+  const rc = c.get("requestContext");
+  return { request_id: rc.requestId, trace_id: rc.traceId };
+}
+
+// 普通对象成功响应：{ data, meta }。status 默认 200，创建类可传 201。
+// data 用 unknown：本 helper 只把它序列化成 JSON，返回类型不携带 data 形状（具体 wire 类型由 handler 侧保证）。
+export function ok(c: Context<AppEnv>, data: unknown, status: ContentfulStatusCode = 200): Response {
+  return c.json({ data, meta: buildMeta(c) }, status);
+}
+
+// 列表成功响应：{ data, page, meta }（cursor 分页，§1.4）。
+export function okList(c: Context<AppEnv>, items: readonly unknown[], page: Readonly<PageMeta>): Response {
+  return c.json({ data: items, page, meta: buildMeta(c) });
+}
