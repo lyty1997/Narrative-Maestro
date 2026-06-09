@@ -114,6 +114,24 @@ GB --> Director : pending_patch_id
 - 抽取过程中如遇 LLM 失败、输出 schema 不齐、关系层无法解析，按 §10 异常路径处置
 - 抽取结果**永远不直接修改正式图谱**——这是系统级硬约束，违反等同于污染图谱
 
+### 3.4 任务内受控自驱 ReAct
+
+GraphBuilder 的抽取任务采用 `../../architecture.md §8.7.2.1` 的任务内受控自驱 ReAct loop。它需要一定自主性，因为"抽实体 → 查已有实体 → 候选对齐 → 抽关系 → 回查证据"天然是多轮过程；固定一两次 LLM 调用容易漏掉同名人物、别名、跨章关系或 pending 中的模糊候选。
+
+允许自驱的行为：
+
+- 抽取节点后，按实体类型自主查询正式图谱快照，做 "新实体 vs 已有实体" 候选对齐。
+- 对 `candidate_match` / `ambiguous` 条目回查章节片段、别名、外观、上下文关系，补足 evidence refs。
+- 关系层解析不稳定时，回查已抽节点与本章原文片段，再重试关系抽取。
+- 主归属 plotline 候选不足时，读取当前章节细纲和 plotline 列表做二次推断。
+
+红线：
+
+- 自驱循环只能产出 pending patch，不得直接写正式图谱。
+- 不得把 LLM 自评置信度数值当成合并依据；仍使用规则化候选对齐状态与证据指针。
+- 不得并行处理同一项目的多个章节抽取任务。
+- 达到 tool round 上限、连续无新增候选或证据不足时，必须以 `no_new_information` / `uncertain_needs_user` / `circuit_breaker` 结束，并把未决项标记为 `requires_review: true`。
+
 ---
 
 ## 4. 输入上下文基线

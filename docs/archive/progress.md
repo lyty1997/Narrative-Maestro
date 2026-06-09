@@ -2134,3 +2134,17 @@ A.04 留作下游（非本任务阻塞）：真实 PG UsageRepository（A.05）�
 - **B3** down 删 citext/age——`DROP EXTENSION age` 动 ag_catalog 有 rollback 炸裂风险，review 自承 harmless，跳过。
 
 收尾：本轮 code review 全 15 项处理完毕（P0/P1 共 6 修 + 本轮 7 修 + #9/#15 等明示跳过）。dev 共 **10 commit 未推 origin**。下一步：dev→main PR 时机 / A.06 主线。
+
+### 2026-06-09 | Agent 内层运行范式：任务内受控自驱 ReAct 设计落盘
+
+主题：将 Director / Writer / Reviewer / GraphBuilder 的内层执行从固定少轮工具调用，升级为“任务内受控自驱 ReAct loop”，减少用户微操，同时保留状态机、权限、预算和熔断边界。
+
+完成内容：
+- `docs/architecture.md`：在 Agent 层与 §8.7 明确核心 Agent 的内层运行范式：Agent 可在单个 `task_id` 内自主决定工具调用次数与顺序，但必须受 Agent Runtime、Tool Registry、Layer B、预算、无新增信息停止与熔断约束；跨任务仍完全无状态。
+- `docs/backend/services/context-orchestrator-spec.md`：补 `AgentNextAction` / `AgentStopReason` 契约，扩展 Layer B 为受控自驱 ReAct loop 的 live context 治理层，增加无新增信息停止条件。
+- `docs/backend/services/agent-tools-spec.md`：补 Agent Runtime 自驱循环授权顺序，明确 Tool Registry 管“能不能调工具”，Runtime 管“这一轮还能不能继续”，Layer B 管 tool_result 如何留在上下文。
+- `director-spec.md` / `writer-spec.md` / `reviewer-spec.md` / `graphbuilder-spec.md`：分别补充各自可自驱的场景、停止条件和越权红线。
+
+验证：文档级变更，未运行代码测试；已用 `rg` 与 `git diff` 检查新术语、引用与旧冲突文案。未新增 / 修改 PlantUML 图，因此无图编译需求。
+
+遗留：后续实现 Agent Runtime 时，需要把 `AgentNextAction` / `AgentStopReason` 落成 shared schema，并在 tool call 日志、EventStore 事件与 Runtime 熔断处理中对齐。

@@ -180,6 +180,8 @@ Phase 1 不引入不成熟的 TypeScript LLM SDK，也不把 LiteLLM Proxy 作�
 
 系统采用 **4 个核心 Agent + N 个可插拔扩展 Agent** 的编制：核心 Agent 是创作流程的不可缺失组成（无之则流程断），扩展 Agent 是可选增强（用户在项目设置里启用 / 配置 / 选模型）。
 
+**内层运行范式**：核心 Agent 在外层状态机与 Director 编排之内，采用**任务内受控自驱 ReAct loop**。这里的 ReAct 指“推理 → 工具调用 → 观察结果 → 再决策”的任务内循环，不是跨任务常驻记忆，也不是无限自动执行。Agent 可以在单个 `task_id` 内自主决定是否继续查证据、计算指标、请求补充上下文或重试子步骤；但每一轮都必须受 Agent Runtime 的工具权限、token / tool 预算、最大 tool round、无新增信息停止条件、Layer B 上下文治理与熔断器约束。跨越 Layer C 任务边界后，live context 仍然完全丢弃，长期事实只通过结构化产出与 EventStore 保留。
+
 **4 个核心 Agent**（不可禁用、固定参与每章流程）：
 
 | Agent | 系统级职责 |
@@ -228,12 +230,13 @@ Phase 1 不引入不成熟的 TypeScript LLM SDK，也不把 LiteLLM Proxy 作�
 
 这张表是三份 spec 之间所有"边界条款"的唯一真相源。任何新 Agent 接入、任何职责搬迁，都应先更新这张表，再反向同步到各 spec。
 
-**五条关键时序约束**（由本矩阵派生）：
+**六条关键时序约束**（由本矩阵派生）：
 1. **Reviewer 审核前 GraphBuilder 不写入正式图谱**：Writer DRAFT 后 GraphBuilder 只产出 pending 增量；Reviewer 拿"正式图谱 + pending"联合判断；APPROVED 才合并，REVISING/BLOCKED 则丢弃 pending。
 2. **Director 保留独立核验权**：Director 不盲信 Reviewer 结论，需要时可按证据指针读原件、运行规则化度量做代码侧对照，或触发 Reviewer 反质询。
 3. **节奏职责**：Reviewer 统一产出章内 + 跨章节奏信号（带证据指针 + 规则化指标，归属 structural 轮）；Director 做跨时间窗口聚合、独立规则化度量对照、转译给用户。Director 不独立做文本层节奏判断。
 4. **Reviewer 分层两轮**：Phase 1 中一次章节审核 = 一次任务（Layer C 任务边界），任务内部先 textual 轮（3 维）后 structural 轮（6 维）。两轮 context 差异化装配、共享 `task_id`、由 Layer B 运行齿轮管理跨轮 tool_result；Reviewer 合并两轮 issues 产出一份 `ReviewReport`，Director 不感知内部两轮。Phase 2 `NARM-3` 继续从"2 路"拆到"9 路并行"。
 5. **Stylist 在 GraphBuilder 之前介入**：当用户启用 Stylist 扩展时，章节流程为 `Writer DRAFT → Stylist polish → GraphBuilder 抽取 → Reviewer 审核`。Stylist 仅修改文本表达层，不修改剧情结构与实体内容。`post_draft` 是 Stylist 的注册扩展点；其他 4 个扩展点（`pre_draft` / `pre_review` / `post_approval` / `pre_export`）Phase 1 执行管线已建但无实例注册，调用时直接 noop 通过。
+6. **自驱 ReAct 只存在于任务边界内**：Director / Writer / Reviewer / GraphBuilder 可以在自己的 `task_kind` 内自主决定工具调用次数与顺序，但不得跨任务保留隐式状态，不得绕过 Tool Registry 扩权，不得用工具循环直接推进用户确认、正式图谱 merge 或章节状态流转；达到预算、无新增信息或熔断条件时必须停止并产出结构化 `stop_reason`。
 
 专项行为规范见：
 - Director：`docs/backend/agents/director-spec.md`
@@ -696,7 +699,7 @@ Writer 与 Reviewer 在章节生产与审核时，共享同一组**通用上下�
 
 ### 8.7 上下文治理三层模型
 
-Narrative Maestro 的 Agent 不是"一问一答"式无长度积累的调用——Director 做独立核验、Reviewer 填充规则化指标、GraphBuilder 抽取实体簇，都会进入**多轮工具调用**状态。`resolveEvidence` 返回的章节原件、`computeMetrics` 返回的数值结果、图谱查询返回的节点簇，都会在单次任务内持续堆积。单纯的"装配前选信号"无法治理已运行起来的会话，需要一套三层分工模型承担完整治理。
+Narrative Maestro 的 Agent 不是"一问一答"式无长度积累的调用——Director 做独立核验、Reviewer 填充规则化指标、GraphBuilder 抽取实体簇、Writer 在生成中发现上下文缺口时，都会进入**任务内受控自驱 ReAct loop**。`resolveEvidence` 返回的章节原件、`computeMetrics` 返回的数值结果、图谱查询返回的节点簇，都会在单次任务内持续堆积。单纯的"装配前选信号"无法治理已运行起来的会话，需要一套三层分工模型承担完整治理。
 
 #### 8.7.1 三分离前提
 
@@ -715,6 +718,30 @@ Narrative Maestro 的 Agent 不是"一问一答"式无长度积累的调用—�
 | **Layer A 装配齿轮** | 进入 LLM 之前的信号选择 | 每次 `assemble()` 调用 | 差异化权重 + 预算档位降级 + 永不降级项 |
 | **Layer B 运行齿轮** | 单次任务内多轮 tool-calling 积累的历史 | 每轮 tool round 之间 | 工具结果落盘 + tool_result 折旧 + 按类型折叠 + 重型压缩 + 熔断器 |
 | **Layer C 任务边界** | 任务与任务之间 | 任务结束 | live context 完全丢弃；仅结构化产出与过程事件进 EventStore |
+
+#### 8.7.2.1 任务内受控自驱 ReAct loop
+
+所有核心 Agent 的内层运行采用同一条原则：**Agent 自己决定下一步，Runtime 决定能不能做、还能做多久、结果如何进入审计链**。
+
+一次任务内的最小循环如下：
+
+1. Agent Runtime 通过 `assemble()` 开启或追加一个 `task_id`，并按 `agent_type + task_kind + project_config` 取得工具箱。
+2. Agent 基于当前上下文输出结构化 `next_action`：调用工具、补充上下文、完成任务或升级给用户。
+3. Runtime 校验工具权限、任务状态、预算、最大 tool round、无新增信息计数与内容安全边界。
+4. 工具执行后，Layer B 对 `tool_result` 做落盘、折旧、折叠或压缩，必要时触发熔断。
+5. Agent 消费裁剪后的 observation，自主决定继续或结束。
+6. 任务结束时必须产出结构化结果与 `stop_reason`，调用 `closeTask()`；需要保留的信息写入业务表 / Git / EventStore。
+
+`next_action` 与 `stop_reason` 是审计对象，不是提示词内部私货。每轮继续行动都要说明 `rationale`，每次结束都要说明为什么足够、为什么不确定或为什么需要人工介入。这样可以减少用户交互次数，同时避免 Agent 无限发散。
+
+各 Agent 的典型自驱范围：
+
+| Agent | 允许自驱的任务内行为 | 明确禁止 |
+|---|---|---|
+| **Director** | 多轮取证、规则化度量、反质询 Reviewer、归纳用户可选路径 | 不替用户做关键确认；不直接写正文 / 图谱事实 |
+| **Writer** | 生成前检查上下文缺口；生成中按片段补上下文；局部改写时对齐细纲与人物状态 | 不发明重大结构事实；不自行宣布审核通过 |
+| **Reviewer** | 在 textual / structural 两轮内自主补证据、算 metrics、核对 pending 与正式图谱，直到足以出报告或声明不确定 | 不修改正文、pending patch 或正式图谱；不直接面向用户协商 |
+| **GraphBuilder** | 抽取后自主查询已有实体快照、做候选对齐、回查章节片段、补关系层证据 | 不直接 merge 正式图谱；不做质量审核或内容合规裁定 |
 
 #### 8.7.3 层间协作原则
 
@@ -737,10 +764,10 @@ Narrative Maestro 的 Agent 不是"一问一答"式无长度积累的调用—�
 
 - 本节（`architecture.md §8.7`）：定义三层模型与协作原则，作为架构级规约
 - `context-orchestrator-spec.md §5`：展开 Layer A / B / C 在 Orchestrator 层的具体接口、预算档位、四档运行机制、熔断阈值与无状态约定
-- `agent-tools-spec.md`：定义 L1 公共工具箱、L2 Agent 独有工具箱、L3 Context Orchestrator 私有工具箱；明确“上下文装配不等于工具发放”
+- `agent-tools-spec.md`：定义 L1 公共工具箱、L2 Agent 独有工具箱、L3 Context Orchestrator 私有工具箱；明确“上下文装配不等于工具发放”，并约束 Agent Runtime 的自驱 tool loop 权限检查
 - `director-spec.md §9.4`：独立核验过程中 Layer B 运行齿轮与熔断器的具体应用
 - `reviewer-spec.md §9`：Reviewer 任务的 Layer C 无状态调用约定
-- `writer-spec.md §4`：Writer 长章节生成中 Layer B 的预留接口（Phase 1 不触发，为后续章节内工具调用预留）
+- `writer-spec.md §4`：Writer 任务内受控自驱 ReAct 的上下文自检、分段补装配与生成红线
 
 ### 8.8 并发与一致性约束（W+ 方案）
 

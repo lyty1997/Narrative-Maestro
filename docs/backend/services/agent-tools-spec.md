@@ -123,6 +123,21 @@ interface AgentToolbox {
 - **`(agent, task_kind) → {L1, L2}` 基础映射**：是**编译期静态注册表**（代码内常量，随 spec 演进，不可运行时改写），保证默认权限可审计、可 diff。
 - **`project_config`（项目级启停 / 模型覆盖 / 优先级）**：从 PG 表 `extension_agent_configs` 读取（见 `../data/data-model.md`），它只能**收窄**静态表授予的权限（启用 / 禁用某扩展、限定其扩展点与模型），**不能扩权**——项目配置打不开静态表里没注册的工具。两者关系是"静态表定义可能的最大集，项目配置在其内做减法"。
 
+### 4.1 Agent Runtime 自驱循环授权
+
+所有核心 Agent 都可以在单次 `task_id` 内运行受控自驱 ReAct loop，但循环中的每个 `next_action` 都必须由 Agent Runtime 做权限与预算检查。Tool Registry 只回答"这个工具在这个任务中能不能调"，Runtime 还要回答"现在这一轮还能不能继续调"。
+
+运行期校验顺序：
+
+1. **任务状态检查**：`task_id` 必须未关闭，且章节 / 项目状态允许该任务继续。
+2. **工具可见性检查**：`tool_name` 必须存在于当前 `AgentToolbox.public_tools` 或 `agent_tools`。
+3. **参数 schema 检查**：工具入参必须通过 typed schema，禁止 LLM 拼出未定义字段绕过权限。
+4. **预算检查**：校验本任务剩余 token、tool round、tool_result 落盘额度与 provider 额度。
+5. **信息增益检查**：若连续低增益或无新增信息，Runtime 要求 Agent 结束或升级给 Director。
+6. **执行与审计**：工具执行结果进入 Layer B；本轮 `rationale`、输入输出摘要、错误码与 stop / continue 决策写 EventStore。
+
+Agent 自主决定工具调用次数和顺序，但不能自主扩权、不能跳过 schema、不能绕过 Layer B，也不能在熔断后自动重启任务。
+
 ## 5. 与 Context Orchestrator 的关系
 
 Context Orchestrator 仍是唯一上下文装配入口，但它不再被理解为“所有工具的发放者”。它承担三类职责：
@@ -140,9 +155,10 @@ Context Orchestrator 仍是唯一上下文装配入口，但它不再被理解�
 
 ## 6. 与 Layer B 的关系
 
-Layer B 治理的是工具运行后的 live context，而不是工具授权本身。
+Layer B 治理的是工具运行后的 live context，而不是工具授权本身；Agent Runtime 治理的是任务内自驱循环能否继续推进。
 
 - Tool Registry 决定“这个 Agent 能不能调用这个工具”。
+- Agent Runtime 决定“这一轮 next_action 是否还能执行”。
 - Layer B 决定“这个 tool_result 如何留在上下文里”。
 - EventStore 决定“这个工具结果和过程如何长期可审计”。
 
@@ -155,6 +171,7 @@ Phase 1 需要落地：
 - L1 / L2 / L3 三层分类与静态注册表。
 - `agent + task_kind` 维度的工具授权。
 - tool call 的结构化日志与 EventStore 事件。
+- Agent Runtime 对 `AgentNextAction` / `AgentStopReason` 的结构化解释、预算检查与熔断处理。
 - L3 私有工具不进入 LLM tool list 的硬约束。
 - `resolveEvidence()` / `computeMetrics()` 作为 Orchestrator facade 对 Agent 暴露，而 raw 查询能力只留在 Orchestrator 内部。
 

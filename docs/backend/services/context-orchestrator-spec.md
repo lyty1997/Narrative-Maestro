@@ -134,6 +134,42 @@ interface AssembledContext {
     cache_eligible_tokens_estimate: number;  // 估算可被 provider prompt cache 复用的前缀 token 数（与 §4.4.4 诊断字段一致，由 Gateway 透传写入 usage 事件）
   };
 }
+
+// Agent Runtime 的任务内自驱 ReAct loop 决策契约。
+// Orchestrator 负责上下文与 Layer B 治理；Runtime 负责解释这些动作、校验工具权限并执行。
+type AgentNextAction =
+  | {
+      kind: 'call_tool';
+      tool_name: string;
+      args: unknown;
+      rationale: string;          // 为什么还需要这一轮工具调用，必须进入 task log
+      expected_information_gain: 'low' | 'medium' | 'high';
+    }
+  | {
+      kind: 'request_context';
+      assembly_template?: AssemblyTemplate;
+      extra_hints: Record<string, unknown>;
+      rationale: string;
+    }
+  | {
+      kind: 'finish';
+      stop_reason: AgentStopReason;
+      output_ref?: string;        // ReviewReport / pending_patch / git_ref / EventStore event_id 等结构化产出指针
+    }
+  | {
+      kind: 'escalate';
+      stop_reason: Extract<AgentStopReason, 'uncertain_needs_user' | 'circuit_breaker' | 'budget_near_limit'>;
+      user_message_hint: string;  // 给 Director 转译用，不直接裸露给用户
+    };
+
+type AgentStopReason =
+  | 'task_complete'               // 任务完成，证据与输出足够
+  | 'enough_evidence'             // 审核 / 核验类任务证据足够
+  | 'budget_near_limit'           // token / tool 预算接近上限，停止并交给 Director
+  | 'no_new_information'          // 连续若干轮无新增有效信息
+  | 'uncertain_needs_user'        // 仍不确定，需要用户决策或补材料
+  | 'circuit_breaker'             // Layer B / Gateway / Tool Registry 熔断
+  | 'blocked_by_policy';          // 权限、内容安全或状态机限制阻止继续
 ```
 
 ### 3.2 调用时序
@@ -288,9 +324,19 @@ Layer A 在一次 `assemble()` 调用内部，按预算占用渐进降级——�
 
 #### 5.2.1 触发对象与介入点
 
-Layer B 治理的是**单次任务内多轮 tool-calling 积累的 live context**——典型场景：Director 独立核验连续调用 `resolveEvidence` + `computeMetrics` 若干次、Reviewer 审核时多次 `computeMetrics`、GraphBuilder 批量查询已有图谱节点做 "新实体 vs 已有" 判断。每一轮 tool round（LLM 发起 tool_call → 收到 tool_result → 进入下一轮推理）之间，Orchestrator 都按下述机制清理累积噪声。
+Layer B 治理的是**单次任务内受控自驱 ReAct loop 积累的 live context**——典型场景：Director 独立核验连续调用 `resolveEvidence` + `computeMetrics` 若干次、Reviewer 审核时自主补证据与多次计算 metrics、GraphBuilder 批量查询已有图谱节点做 "新实体 vs 已有" 判断、Writer 在长章节生成中请求更小上下文切片。每一轮 tool round（LLM 发起 tool_call → 收到 tool_result → 进入下一轮推理）之间，Orchestrator 都按下述机制清理累积噪声。
 
 tool round 的对话切片结构固定：`[assistant(tool_call)] → [tool(tool_result)] → [assistant(...)]`。Layer B 针对的是其中的 `tool_result` 段——它往往是最庞大、最容易积累、也最容易被 Agent 消费过后就不再需要的部分。
+
+#### 5.2.1.1 自驱循环的治理边界
+
+Agent 可以决定“是否继续行动”，但不能自己决定“是否有权行动”。任务内自驱循环必须同时满足以下约束：
+
+- **工具权限先于推理意愿**：任何 `call_tool` 先经 Tool Registry 校验；Agent 想调用但未授权时，Runtime 返回 `blocked_by_policy`，并写入 task log。
+- **继续行动必须有信息增益理由**：每次 `call_tool` / `request_context` 都必须包含 `rationale` 与预期信息增益；连续低增益或无新增信息触发停止。
+- **停止原因结构化**：任务结束必须产出 `AgentStopReason`，禁止只用自然语言说“完成了”。
+- **只读与写入分离**：自驱循环中的读证据、算指标、候选对齐可以自主执行；正式状态推进、用户确认、正式图谱 merge、章节发布等写入动作仍由对应 L2 工具与外层状态机控制。
+- **跨任务无记忆**：循环只在当前 `task_id` 内存在；`closeTask()` 后 live context、tool_result 缓存和中间推理全部丢弃。
 
 #### 5.2.2 四档运行机制（按代价升序）
 
@@ -311,6 +357,7 @@ Layer B 默认按"**尽量只触发 B-1/B-2**"的经济学运行——Phase 1 �
 - B-2：tool round 往回 3 轮之前的 tool_result 默认折旧
 - B-3：同一 `tool_name` 累计 ≥ 5 次触发折叠
 - B-4：累计 tool_result 字符 ≥ 预算 × 0.9 触发
+- 无新增信息停止：连续 3 轮 `expected_information_gain='low'` 且 observation 未产生新证据 / 新指标 / 新候选时，Runtime 应要求 Agent `finish` 或 `escalate`
 
 #### 5.2.3 熔断器
 
@@ -320,6 +367,7 @@ Layer B 不允许无限循环。Orchestrator 在以下条件触发**熔断**（�
 - **度量与 LLM 判断反复矛盾**：连续 2 次触发 Reviewer 反质询但结论与规则化度量仍不一致，停止交用户
 - **单任务工具产出超限**：单次任务内落盘 tool_result 总量超过 X MB（技术规范阶段敲定）
 - **单任务 tool round 数超限**：默认上限 20 轮（超过通常意味着任务切片过大或陷入循环）
+- **无新增信息循环**：连续 3 轮没有新证据、新指标、新候选或新用户可决策项，停止自动循环
 
 熔断触发后：
 
@@ -357,7 +405,7 @@ Layer B 不允许无限循环。Orchestrator 在以下条件触发**熔断**（�
 单次任务内部可以有多次 `assemble()` 调用，共享同一 `taskId`——这是 Layer B 运行齿轮的前提。典型场景：
 
 - **Reviewer 两轮审核**：一次 `chapter_review` 任务内部先 `assemble({task_kind: 'chapter_review', assembly_template: 'reviewer_textual'})` 开启任务，再 `assemble({task_kind: 'chapter_review', assembly_template: 'reviewer_structural', task_id})` 追加装配；两轮之间 Layer B 管理跨轮 tool_result
-- **Writer 长章节分段**：章节生成过程中每 N 千字重新装配一次最新进度（Phase 1 预留接口，基本不使用）
+- **Writer 长章节分段**：章节生成过程中按需重新装配最新进度或缺失约束，作为 `writer_chapter_draft` 任务内受控自驱循环的一部分
 - **Director 独立核验多轮**：每次核验步骤可能需要针对不同证据重新装配上下文
 
 **接口约定**：
