@@ -139,6 +139,8 @@ end
 
 **两轮的独立性与合并**：textual 轮的 LLM 调用完全不依赖大纲 / 图谱 / pending，可以在 structural 基线还在装配时并行发起（实现时的常见优化，不是必须）；两轮之间通过 `task_id` 共享任务上下文（Layer B 运行齿轮管理跨轮 tool_result 的预算与折旧）；Reviewer 合并两轮 issues 时保持各自的 `dimension` 不变，仅在 `ReviewReport` 顶层对 `conclusion` 与 `overall_recommendation` 做综合评估。
 
+**两轮内部允许自驱查证**：textual / structural 是装配模板与审核层次，不是固定死的工具轮次。Reviewer 在同一个 `chapter_review` 任务内可以根据当前证据自主决定是否继续调用 `resolveEvidence`、`computeMetrics`、pending patch 对照或补充上下文，直到足以产出报告、达到预算 / tool round 上限，或触发 `uncertain_needs_user` / `circuit_breaker`。这一自驱循环必须遵循 `../../architecture.md §8.7.2.1` 与 `../services/context-orchestrator-spec.md §5.2`，每轮继续查证都要有结构化 `rationale`。
+
 ### 3.3 工作流约束
 
 - Reviewer 不跳过审核直接放行章节。
@@ -486,6 +488,7 @@ Reviewer 每次审核是一次**独立、无状态**的调用，严格遵循 `..
 - **跨任务零残留**：审核章 N 的 live context（对话历史、tool_result 缓存、推理片段）在任务关闭时完全丢弃，不会影响章 N+1 的审核基线——下一次审核的所有上下文由 Orchestrator 从长期事实层 + EventStore 重新装配
 - **事实只走持久化渠道**：跨越任务边界需要保留的信息全部走结构化渠道——`ReviewReport` 进 `review_reports` 表、证据指针写入 `evidence_refs` 字段、规则化指标写入 `metrics` 字段、整份报告作为 `review.report_created` 事件进 EventStore
 - **与多轮工具调用的关系**：Reviewer 若在单次审核内调用 `computeMetrics` 填充 `metrics`、或调用 `resolveEvidence` 对 pending 增量做交叉核验，这些多轮过程的 live context 治理由 `../services/context-orchestrator-spec.md §5.2 Layer B` 承担
+- **自驱停止条件**：Reviewer 结束审核时必须给出 `stop_reason`。证据足够时使用 `enough_evidence` 或 `task_complete`；证据不足但继续查证已无新增信息时使用 `no_new_information`；预算或熔断触发时使用 `budget_near_limit` / `circuit_breaker` 并交由 Director 转译。
 
 **为什么必须无状态**：长篇写作中，Reviewer 若携带历史会话，前一章的误判（例如对某人物行为的错误解读）会污染后续章节的审核基线——这是典型的"**错误事实多跳放大**"。无状态 + 事件溯源共同切断了这条放大链路。
 

@@ -127,18 +127,18 @@ request-context
 ### 4.2 Handler 模板
 
 ```typescript
-app.post('/api/v1/projects', async (c) => {
+app.post("/api/v1/projects", async (c) => {
   // 1) 解析 wire DTO（snake_case）
   const dto = parseWithSchema(ProjectCreateRequestSchema, c);
-  const ctx = c.get('tenantContext');
-  const requestContext = c.get('requestContext');
+  const ctx = c.get("tenantContext");
+  const requestContext = c.get("requestContext");
 
   // 2) wire -> domain command（边界映射；service 见不到 wire DTO）
   const command = toCreateProjectCommand(dto);
 
   // 3) 调 service：入参/出参都是 domain；HTTP 概念只剩业务化的 operationType
   const record = await projectService.createProject(ctx, requestContext, command, {
-    operationType: 'project.create',
+    operationType: "project.create",
     idempotencyKey: requireIdempotencyKey(c)
   });
 
@@ -161,10 +161,7 @@ app.post('/api/v1/projects', async (c) => {
 ### 5.1 withTenantTransaction
 
 ```typescript
-async function withTenantTransaction<T>(
-  ctx: TenantContext,
-  fn: (tx: TenantDb) => Promise<T>
-): Promise<T>;
+async function withTenantTransaction<T>(ctx: TenantContext, fn: (tx: TenantDb) => Promise<T>): Promise<T>;
 ```
 
 职责：
@@ -200,12 +197,12 @@ Repository 不再单独接收裸 `db`。所有方法默认运行在同一事务�
 async function withSystemTransaction<T>(fn: (tx: SystemDb) => Promise<T>): Promise<T>;
 ```
 
-普通 API、Agent、worker 不能用 `withSystemTransaction` 绕过 RLS。后台 worker 处理某个租户任务时仍必须用 `withTenantTransaction`。
+普通 API、Agent、worker 不能用 `withSystemTransaction` 绕过 RLS。后台 worker 处理某个租户任务时仍必须用 `withTenantTransaction`。`SystemDb` 刻意只暴露 `tenants`（bootstrap 唯一所需），不含 `projects` / `chapters` 业务仓库——把「业务写入不得经 BYPASSRLS 系统池」从注释纪律升级为**类型层不可达**；将来维护任务确需 project/chapter 时另开窄接口显式承载，不复用业务 Repository。
 
 **RLS 绕过机制（M1.A.05 实现约束）**：`tenants` / `tenant_members` 是 `FORCE ROW LEVEL SECURITY`，连表 owner 都受 policy 约束，故登录阶段（还没 tenantId）无法用普通连接按 `user_id` 查 membership。落地用**两个物理隔离的连接池 + 两个 DB role**（详见 `data-model.md §7.4` 落地映射）：
 
 - `APP_DATABASE_URL` → `app_user`（`NOSUPERUSER NOBYPASSRLS`）：`withTenantTransaction` 专用，RLS 真生效。
-- `SYSTEM_DATABASE_URL` → `system_user`（`NOSUPERUSER BYPASSRLS`）：`withSystemTransaction` 专用（migration 运行时除外——DDL 由超级用户单独跑），无视 RLS 按 `user_id` 查/建默认 tenant，仅 bootstrap / maintenance / 测试 fixture，绝不跑普通业务。
+- `SYSTEM_DATABASE_URL` → `system_role`（`NOSUPERUSER BYPASSRLS`）：`withSystemTransaction` 专用（migration 运行时除外——DDL 由超级用户单独跑），无视 RLS 按 `user_id` 查/建默认 tenant，仅 bootstrap / maintenance / 测试 fixture，绝不跑普通业务。
 
 **为什么不是「单连接 + `SET LOCAL ROLE`」**：那是「每次记得切角色」的编码纪律，漏一次业务就以超级用户身份裸奔（`FORCE RLS` 也管不住超级用户 / BYPASSRLS），跨租户测试还会假绿。两个物理 role 让「业务绕过 RLS」成为不可能。**启动硬断言**：app 池初始化即查 `SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user`，断言两者皆 `false`，否则抛错拒启动；system 池对称断言 `rolbypassrls = true`。
 
@@ -257,7 +254,7 @@ interface ChapterRepository {
 
 状态迁移合法性不由 Repository 自己猜，必须由 service 调 transition function 校验后再调用 Repository。
 
-`publishGitRef` 的 `ChapterPublishInput` 必须在**同一条 UPDATE** 内原子校验三把锁——`expectedRevision`（主行）、`expectedDraftRevision`（草稿锁）、`expectedBaseGitRef`（当前 git_ref 须等于 base），任一不匹配分别返回 `chapter.revision_conflict` / `chapter.draft_revision_conflict` / `chapter.git_ref_conflict`；成功时同条 UPDATE 清空 `draft_content_temp`（草稿已发布）。禁止「先 SELECT 后 UPDATE」的非原子写法。
+`publishGitRef` 的 `ChapterPublishInput` 必须在**同一条 UPDATE** 内原子校验三把锁——`expectedRevision`（主行）、`expectedDraftRevision`（草稿锁）、`expectedBaseGitRef`（当前 git_ref 须等于 base），任一不匹配分别返回 `chapter.revision_conflict` / `chapter.draft_revision_conflict` / `chapter.git_ref_conflict`；成功时同条 UPDATE 清空 `draft_content_temp`（草稿已发布）+ **内部自增主行 `revision`（`= revision + 1`，与 `updateChapterStatus` 一致、对齐 eventstore-spec 发布流程的 `revision++`；不外露 `newRevision`，避免 caller 传错跳号 / 回写同版本 / 污染 EventStore before-after 证据链）** + **推进 `draft_revision`（`= draft_revision + 1`），使所有在途 `saveDraft` 的草稿锁立即失效**。后者是硬约束：若发布只清空内容而不推进 `draft_revision`，则发布前抢读到旧 `draft_revision` 的在途自动保存仍能命中乐观锁，把发布前的旧草稿写回 `draft_content_temp`（草稿"诈尸"，lost update）。禁止「先 SELECT 后 UPDATE」的非原子写法。
 
 ### 6.4 UsageRepository
 
@@ -287,17 +284,23 @@ interface EventStoreRepository {
 
 EventStore append 与业务表更新必须尽量放在同一 PG transaction 中。跨 Gitea 的外部副作用按 §8 处理。
 
+`list` 的流定位：传 `entityRef` 时由 `{kind}:{id}` 派生 `stream_id`（与 `append` 派生口径一致），传 `streamId` 时直接按流查（覆盖 `append` 用过自定义 `streamId` 的流；二者并存时 `streamId` 优先）。
+
+`list` 的排序契约：按 `(created_at, stream_revision, event_id)` **降序**，而非仅 `(created_at, event_id)`。原因：同一事务内连续写的多条同 stream 事件（如一次 publish 写 `chapter.published` + `chapter.status_changed`，见 §7.2 stream_revision 分配规则）共享同一 `created_at`——PG `now()` 取**事务开始时刻**，故同事务多条事件时间戳完全相同；而 `event_id`（UUIDv7）低 74 位随机，同毫秒内无法定序。必须把 `append` 单调分配的 `stream_revision` 作为定序键，才能保证单 stream 回放的因果顺序**确定且可复现**（单 stream 内 `created_at` 降序与 `stream_revision` 降序一致，跨 stream 时 `stream_revision` 仅作消除随机性的稳定次级键）。
+
+`event_store` 与 `chapter_versions` 是 **append-only**：迁移层用 `BEFORE UPDATE OR DELETE` 触发器（`prevent_append_only_mutation`，统一覆盖三张永不删除表）硬拒任何改 / 删——这是 `system_role`（BYPASSRLS）唯一拦得住的防线（BYPASSRLS 跳过 RLS policy 但**不**跳过触发器，故维护脚本 / 裸 SQL 也删不动审计与版本台账）。`app_user` 另由「不授 UPDATE/DELETE 权限」兜底，与触发器构成 GRANT + 触发器双防线，与 `llm_usage_events`（§6.4）同等对待。
+
 ### 6.6 IdempotencyRepository
 
 M1 必需：
 
 ```typescript
 type IdempotencyBeginResult =
-  | { kind: 'started'; record: IdempotencyRecord }
-  | { kind: 'replay_success'; responseStatus: number; responseBody: unknown }
-  | { kind: 'replay_failure'; responseStatus: number; responseBody: unknown }
-  | { kind: 'in_progress' }
-  | { kind: 'conflict' };
+  | { kind: "started"; record: IdempotencyRecord }
+  | { kind: "replay_success"; responseStatus: number; responseBody: unknown }
+  | { kind: "replay_failure"; responseStatus: number; responseBody: unknown }
+  | { kind: "in_progress" }
+  | { kind: "conflict" };
 
 interface IdempotencyRepository {
   begin(input: IdempotencyBeginInput): Promise<IdempotencyBeginResult>;
@@ -398,16 +401,23 @@ M1 规则：
 
 ```typescript
 type OperationType =
-  | 'project.create' | 'project.update' | 'project.delete'
-  | 'chapter.create' | 'chapter.draft.save'
-  | 'chapter.publish' | 'chapter.revert'
-  | 'chapter.generate' | 'chapter.review'
-  | 'director.message.create' | 'project.stage.advance'
-  | 'outline.update' | 'rule.update';
+  | "project.create"
+  | "project.update"
+  | "project.delete"
+  | "chapter.create"
+  | "chapter.draft.save"
+  | "chapter.publish"
+  | "chapter.revert"
+  | "chapter.generate"
+  | "chapter.review"
+  | "director.message.create"
+  | "project.stage.advance"
+  | "outline.update"
+  | "rule.update";
 
 interface CommandContext {
-  operationType: OperationType;   // 业务操作标识；唯一约束与 request_hash 的权威来源
-  idempotencyKey: string;         // 客户端 <scope>:<uuidv7>；服务端断言 scope === operationType
+  operationType: OperationType; // 业务操作标识；唯一约束与 request_hash 的权威来源
+  idempotencyKey: string; // 客户端 <scope>:<uuidv7>；服务端断言 scope === operationType
 }
 ```
 
@@ -457,13 +467,13 @@ interface CommandContext {
 
 允许 raw SQL 的位置：
 
-| 场景 | 允许位置 | 原因 |
-|---|---|---|
-| `SET LOCAL app.tenant_id/app.user_id` | `db/transaction.ts` | Drizzle 无法表达 session variable。 |
-| AGE Cypher | `KnowledgeGraphService.cypher()` 私有方法（详见 `data-model.md §2`） | 图查询能力不属于普通 CRUD。**强约束**：Cypher 字符串必须含 `WHERE <var>.tenant_id = $tenant_id` filter（启动期 `assertTenantFilter` 静态校验 + lint 检查）；节点 / 边 properties 必须冗余 `tenant_id` / `project_id`；底层 `ageDriver` 仅在 `infra/graph/` 内部可见，业务层不得 import。 |
-| `pg_advisory_xact_lock` | `eventStoreRepository.append` 内部分配 `stream_revision`（详见 `eventstore-spec.md §9.1`） | 并发 append 同 stream 串行化。 |
-| append-only trigger / RLS DDL | migration | 数据库特性。 |
-| advisory lock / `FOR UPDATE SKIP LOCKED` | repository 白名单方法 | 并发控制需要 PG 原语。 |
+| 场景                                     | 允许位置                                                                                   | 原因                                                                                                                                                                                                                                                                                     |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SET LOCAL app.tenant_id/app.user_id`    | `db/transaction.ts`                                                                        | Drizzle 无法表达 session variable。                                                                                                                                                                                                                                                      |
+| AGE Cypher                               | `KnowledgeGraphService.cypher()` 私有方法（详见 `data-model.md §2`）                       | 图查询能力不属于普通 CRUD。**强约束**：Cypher 字符串必须含 `WHERE <var>.tenant_id = $tenant_id` filter（启动期 `assertTenantFilter` 静态校验 + lint 检查）；节点 / 边 properties 必须冗余 `tenant_id` / `project_id`；底层 `ageDriver` 仅在 `infra/graph/` 内部可见，业务层不得 import。 |
+| `pg_advisory_xact_lock`                  | `eventStoreRepository.append` 内部分配 `stream_revision`（详见 `eventstore-spec.md §9.1`） | 并发 append 同 stream 串行化。                                                                                                                                                                                                                                                           |
+| append-only trigger / RLS DDL            | migration                                                                                  | 数据库特性。                                                                                                                                                                                                                                                                             |
+| advisory lock / `FOR UPDATE SKIP LOCKED` | repository 白名单方法                                                                      | 并发控制需要 PG 原语。                                                                                                                                                                                                                                                                   |
 
 禁止：
 
@@ -479,18 +489,18 @@ interface CommandContext {
 
 Repository 不直接返回 HTTP status。service facade 负责映射：
 
-| 场景 | AppError |
-|---|---|
-| zod parse 失败 | `request.validation_failed` / 400 |
-| 缺 idempotency key | `request.idempotency_required` / 400 |
-| key 格式非法 | `request.invalid_idempotency_key` / 400 |
-| 同 key 不同 hash | `request.idempotency_conflict` / 409 |
-| 同 key 正在执行 | `request.idempotency_in_progress` / 409 |
-| 跨租户资源不存在 | `*.not_found` / 404 |
-| 唯一约束冲突 | 对应 `*.title_conflict` / `*.order_conflict` / 409 |
-| revision 不一致 | 对应 `*.revision_conflict` / 409 + current |
-| Gitea 不可用 | `gitea.unavailable` / 503 |
-| 未识别数据库异常 | `system.unknown` / 500，详细原因只进日志 |
+| 场景               | AppError                                           |
+| ------------------ | -------------------------------------------------- |
+| zod parse 失败     | `request.validation_failed` / 400                  |
+| 缺 idempotency key | `request.idempotency_required` / 400               |
+| key 格式非法       | `request.invalid_idempotency_key` / 400            |
+| 同 key 不同 hash   | `request.idempotency_conflict` / 409               |
+| 同 key 正在执行    | `request.idempotency_in_progress` / 409            |
+| 跨租户资源不存在   | `*.not_found` / 404                                |
+| 唯一约束冲突       | 对应 `*.title_conflict` / `*.order_conflict` / 409 |
+| revision 不一致    | 对应 `*.revision_conflict` / 409 + current         |
+| Gitea 不可用       | `gitea.unavailable` / 503                          |
+| 未识别数据库异常   | `system.unknown` / 500，详细原因只进日志           |
 
 错误 response 只含 `error_code`、`params`、`request_id`、`trace_id`。中文说明只在前端 zh-CN 常量中。
 
@@ -500,18 +510,18 @@ Repository 不直接返回 HTTP status。service facade 负责映射：
 
 M1.A.05 / M1.A.06 完成前至少覆盖：
 
-| 测试 | 目标 |
-|---|---|
-| `withTenantTransaction` 设置 RLS | 事务内能读当前 tenant，事务外不泄漏 session variable。 |
-| 跨租户 GET 返回 null / 404 | 租户 A 不能通过裸 ID 读租户 B 项目 / 章节。 |
-| 跨租户 INSERT 被 RLS 拒绝 | 即使 Repository bug 传错 tenant_id，PG 也拒绝。 |
-| `llm_usage_events` append-only | UPDATE / DELETE 抛数据库错误。 |
-| `idempotency_keys` 同 key 同 hash replay | 第二次请求不重复写业务行，返回原 response。 |
-| `idempotency_keys` 同 key 不同 hash | 返回 `request.idempotency_conflict`，不执行业务。 |
-| `processing` 并发检测 | 并发 retry 返回 `request.idempotency_in_progress`。 |
-| `failed_retryable` 可重试 | 同 key + 同 hash 可以再次进入 processing。 |
-| 创建项目跨存储失败恢复 | Gitea 成功 PG 失败后，重试不创建第二个 repo。 |
-| handler 不直接访问 DB | lint 或结构测试约束 apps/api routes 不 import db client。 |
+| 测试                                     | 目标                                                      |
+| ---------------------------------------- | --------------------------------------------------------- |
+| `withTenantTransaction` 设置 RLS         | 事务内能读当前 tenant，事务外不泄漏 session variable。    |
+| 跨租户 GET 返回 null / 404               | 租户 A 不能通过裸 ID 读租户 B 项目 / 章节。               |
+| 跨租户 INSERT 被 RLS 拒绝                | 即使 Repository bug 传错 tenant_id，PG 也拒绝。           |
+| `llm_usage_events` append-only           | UPDATE / DELETE 抛数据库错误。                            |
+| `idempotency_keys` 同 key 同 hash replay | 第二次请求不重复写业务行，返回原 response。               |
+| `idempotency_keys` 同 key 不同 hash      | 返回 `request.idempotency_conflict`，不执行业务。         |
+| `processing` 并发检测                    | 并发 retry 返回 `request.idempotency_in_progress`。       |
+| `failed_retryable` 可重试                | 同 key + 同 hash 可以再次进入 processing。                |
+| 创建项目跨存储失败恢复                   | Gitea 成功 PG 失败后，重试不创建第二个 repo。             |
+| handler 不直接访问 DB                    | lint 或结构测试约束 apps/api routes 不 import db client。 |
 
 测试 fixture 可以使用 `withSystemTransaction` 创建用户 / tenant，但业务行为测试必须走 `withTenantTransaction` 或 HTTP API。
 

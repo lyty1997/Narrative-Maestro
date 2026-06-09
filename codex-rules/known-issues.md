@@ -61,3 +61,39 @@
 **原因**：当前容器 / 命名空间环境不允许 bubblewrap 配置 loopback 地址，属于沙箱网络命名空间初始化失败，不是项目脚本、Node、pnpm 或 rg 本身的问题。
 
 **处理**：按审批机制改用 `sandbox_permissions=require_escalated` 重新执行同一类只读或验证命令；如果只是验证 localhost 服务，仍需结合 `curl --noproxy '*'` 规避本机代理影响。
+
+---
+
+## 2026-06-05 | PostgreSQL 16 把 `system_user` 当保留关键字，作角色名建角色报语法错误
+
+**现象**：migration 里 `CREATE ROLE system_user NOLOGIN;` 报 `syntax error at or near "system_user"`；down.sql 的 `... REVOKE ALL ON TABLES FROM system_user` 同样报错。同结构的 `app_user` 一切正常。
+
+**原因**：SQL:2023 / PostgreSQL 16 新增了 `SYSTEM_USER` 关键字（返回认证身份），且为**保留字**——`SELECT catcode FROM pg_get_keywords() WHERE word='system_user'` 返回 `R`（`app_user` 返回空，非关键字）。词法器把裸标识符 `system_user` 解析成关键字而非角色名。注意：字符串字面量 `'system_user'`（如 `WHERE rolname='system_user'`）不受影响，只有**裸标识符位置**（CREATE / ALTER / GRANT / REVOKE / DROP ROLE）会炸。
+
+**处理**：双角色改名 `system_user` → `system_role`（`app_user` 不撞关键字，保留）。原则：**不和保留字硬刚，直接换非保留名**——比双引号 `"system_user"` 更稳（后者让名字大小写敏感，且每处 SQL 都得记得加引号，漏一处即炸）。
+
+**预防**：给 DB 对象（角色 / 表 / 列 / 类型）起名前，对照目标 PG 版本的保留字表，或直接 `pg_get_keywords()` 自查候选标识符；`user` / `session_user` / `current_user` / `system_user` 这类「看着像普通名词」的反而最危险。
+
+---
+
+## 2026-06-08 | EventStore.list 用随机 event_id 当定序键，同事务多条同 stream 事件回放乱序（code review P0）
+
+**现象**：`PgEventStoreRepository.list` 排序为 `ORDER BY created_at DESC, event_id DESC`。同一 `withTenantTransaction` 内连续 `append` 的多条同 stream 事件（如一次 publish 写 `chapter.published` + `chapter.status_changed`）回放顺序随机，事件溯源状态重建可能错乱。
+
+**原因**：① PG `now()`（`created_at` 默认值）取**事务开始时刻**，故同事务多条事件 `created_at` 完全相同，主排序键失效；② 退化到 tiebreaker `event_id`（UUIDv7）时，其低 74 位是 `getRandomValues` 随机，同毫秒内无法定序。表里由 advisory lock 单调分配的 `stream_revision` 才是正确定序键，却没用在 `ORDER BY` 上。
+
+**处理**：排序改为 `ORDER BY created_at DESC, stream_revision DESC, event_id DESC`，把 `stream_revision` 作为确定性次级键（单 stream 内 `created_at` 降序 ≡ `stream_revision` 降序；跨 stream 时仅作消除随机性的稳定键）。不改 `desc + limit`「最近 N 条」语义。契约真相源 `repository-and-transaction-contract.md §6.5` 补 list 排序约束。回归测试：同事务 append 3 条，断言 `created_at` 全等 + list 返回 `[3,2,1]`。
+
+**预防**：事件溯源 / 审计表的「顺序」必须绑定单调分配的业务序号（`stream_revision` / sequence），绝不能拿时间戳或随机 UUID 低位冒充因果序；`now()` 在事务内恒定这一 PG 语义尤其容易踩。
+
+---
+
+## 2026-06-08 | publishGitRef 不推进 draft_revision，发布后在途 saveDraft 把旧草稿"诈尸"写回（code review P0）
+
+**现象**：`publishGitRef` 成功后清空 `draft_content_temp` 但不动 `draft_revision`。发布前抢读到旧 `draft_revision` 的在途自动保存（autosave）随后落地，乐观锁仍匹配，把发布前旧草稿写回 `draft_content_temp`——用户刚发布成功又冒出一个装着旧内容的「未发布草稿」（lost update）。
+
+**原因**：草稿乐观锁 `draft_revision` 是个 CAS 版本号；发布清空了被锁保护的数据，却没让版本号 +1，等价于「改了共享内存但忘了 bump 版本号」，持旧版本号的 CAS 仍能成功覆盖。
+
+**处理**：`publishGitRef` 的同条 UPDATE 里加 `draft_revision = draft_revision + 1`（drizzle `sql\`${chapters.draftRevision} + 1\``），使所有持发布前 `draft_revision` 的在途 saveDraft 命中 `DraftRevisionConflictError`。自增无需 caller 传值，不改接口契约。契约真相源 §6.3 补该硬约束。回归测试：saveDraft → publish → 再用旧 `expectedDraftRevision` saveDraft 断言抛 `DraftRevisionConflictError` + 复核草稿未被写回。
+
+**预防**：乐观锁保护的数据被「清空 / 转移」时，锁版本号必须在同一原子写里一并推进，使所有在途旧版本号请求失效；凡是「清空 `draft_content_temp`」的路径都要连带 bump `draft_revision`。

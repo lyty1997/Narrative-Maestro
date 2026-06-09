@@ -1,0 +1,49 @@
+/**
+ * A.05-3 raw-sql 单测：setTenantSession 的 RLS 上下文注入 + UUID 兜底防注入（注入式执行器，不连 PG）。
+ * createPgTransactions 的真事务行为（set_config 真生效、RLS 真隔离）属 A.05-5 集成矩阵，需真 PG。
+ */
+import { describe, expect, it } from "vitest";
+
+import { setTenantSession } from "@narrative-maestro/core";
+import type { SqlExecutor } from "@narrative-maestro/core";
+
+const VALID_TENANT = "00000000-0000-0000-0000-0000000000a1";
+const VALID_USER = "00000000-0000-0000-0000-0000000000b2";
+
+// 记录式执行器：捕获 execute 收到的 query，断言「发了几次」。
+function recordingExecutor(): { executor: SqlExecutor; calls: unknown[] } {
+  const calls: unknown[] = [];
+  return {
+    calls,
+    executor: {
+      execute: (query) => {
+        calls.push(query);
+        return Promise.resolve();
+      }
+    }
+  };
+}
+
+describe("setTenantSession", () => {
+  it("合法 ctx → 执行一次 set_config 查询", async () => {
+    const { executor, calls } = recordingExecutor();
+    await setTenantSession(executor, { tenantId: VALID_TENANT, userId: VALID_USER });
+    expect(calls).toHaveLength(1);
+  });
+
+  it("非法 tenantId → 抛错且不发任何查询（UUID 兜底防注入）", async () => {
+    const { executor, calls } = recordingExecutor();
+    await expect(setTenantSession(executor, { tenantId: "not-a-uuid", userId: VALID_USER })).rejects.toThrow(
+      /tenantId/
+    );
+    expect(calls).toHaveLength(0);
+  });
+
+  it("非法 userId → 抛错且不发任何查询", async () => {
+    const { executor, calls } = recordingExecutor();
+    await expect(setTenantSession(executor, { tenantId: VALID_TENANT, userId: "bad" })).rejects.toThrow(
+      /userId/
+    );
+    expect(calls).toHaveLength(0);
+  });
+});

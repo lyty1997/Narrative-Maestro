@@ -1,0 +1,15 @@
+import { defineConfig } from "vitest/config";
+
+// 真 PG 集成测试专用配置：只收 tests/db-integration/**，需要 docker PG + 已 migrate + db:roles。
+// 与默认 vitest.config.ts 分离，使默认 `pnpm test`（CI quality job 无 PG）不会跑到这些用例。
+export default defineConfig({
+  test: {
+    environment: "node",
+    include: ["tests/db-integration/**/*.test.ts"],
+    restoreMocks: true,
+    // 共享同一个 DB，文件间串行、单 fork，避免并发 seed 互相干扰。
+    fileParallelism: false,
+    testTimeout: 20000,
+    hookTimeout: 20000
+  }
+});

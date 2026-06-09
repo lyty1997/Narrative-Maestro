@@ -81,13 +81,18 @@ jobs:
       - name: Verify migration up
         run: |
           pnpm db:migrate
+          pnpm db:roles
           pnpm db:check
 
       - name: Verify migration rollback and re-apply
         run: |
           pnpm db:rollback
           pnpm db:migrate
+          pnpm db:roles
           pnpm db:check
+
+      - name: Run PG integration matrix
+        run: pnpm test:db
 
       - name: Stop local dev services
         if: always()

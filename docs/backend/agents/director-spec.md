@@ -285,6 +285,8 @@ Director 并不盲信 Reviewer 的 LLM 结论。这是与刚刚升级到架构�
 
 三种底牌的使用原则：**独立核验不是默认流程**，而是"证据不足 / 用户异议 / 度量冲突"时的主动权利。常规章节审核仍走 Reviewer 单次产出 → Director 归纳转译的快速路径，避免不必要的二次核验消耗 token。
 
+Director 的独立核验采用 `../../architecture.md §8.7.2.1` 定义的**任务内受控自驱 ReAct loop**：Director 可以在 `director_verify` 任务内自主决定继续取哪条证据、计算哪类指标、是否反质询 Reviewer、是否停止并呈现给用户；但每一轮 `next_action` 都必须经过 Agent Runtime / Tool Registry 权限校验和 Layer B 治理。Director 不得用自驱循环替用户做关键确认，也不得绕过 `workflow.transition` / `user_decision.apply` 的状态机约束直接推进流程。
+
 #### 9.4.1 独立核验中的 Layer B 运行齿轮与熔断器
 
 独立核验是 Director 最典型的**多轮工具调用**场景——反复 `resolveEvidence` 取证据、`computeMetrics` 跑度量、必要时触发反质询。这类过程的 live context 治理严格按 `../services/context-orchestrator-spec.md §5.2 Layer B 运行齿轮`进行，不允许 Director 自己累积对话历史：
@@ -296,8 +298,9 @@ Director 并不盲信 Reviewer 的 LLM 结论。这是与刚刚升级到架构�
   - 连续 3 次 `resolveEvidence` 返回 missing（指针失效）
   - 连续 2 次反质询仍无法让 LLM 判断与规则化度量收敛
   - 单次核验任务 tool round 数达到上限（默认 20 轮）
+  - 连续 3 轮未产生新证据、新指标或新的用户可决策项
 
-熔断触发后 Director 的责任：把熔断事件写入 EventStore（作为 `verification_circuit_tripped`）、在用户侧呈现"**需要人工介入**"的明确提示（包括已完成的核验步骤与当前矛盾点），不自动重试。重启核验只能由用户显式决策。
+熔断触发后 Director 的责任：把熔断事件写入 EventStore（作为 `verification_circuit_tripped`）、在用户侧呈现"**需要人工介入**"的明确提示（包括已完成的核验步骤、当前矛盾点与 `stop_reason`），不自动重试。重启核验只能由用户显式决策。
 
 #### 9.4.2 核验任务的无状态边界
 

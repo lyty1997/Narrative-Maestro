@@ -25,6 +25,7 @@
     "scripts/**/*.mjs",
     "tests/**/*.ts",
     "vitest.config.ts",
+    "vitest.db.config.ts",
     "drizzle.config.ts"
   ]
 }

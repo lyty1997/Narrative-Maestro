@@ -713,12 +713,12 @@ CREATE POLICY <table_name>_tenant_delete ON <table_name>
 | 运行时连接 | DB role | 角色属性 | 用途 |
 |---|---|---|---|
 | `APP_DATABASE_URL` | `app_user` | `NOSUPERUSER NOBYPASSRLS` | 所有业务事务（`withTenantTransaction`），RLS 真生效 |
-| `SYSTEM_DATABASE_URL` | `system_user` | `NOSUPERUSER BYPASSRLS` | 默认 tenant bootstrap / maintenance / 测试 fixture（`withSystemTransaction`），按 `user_id` 跨租户查建 |
+| `SYSTEM_DATABASE_URL` | `system_role` | `NOSUPERUSER BYPASSRLS` | 默认 tenant bootstrap / maintenance / 测试 fixture（`withSystemTransaction`），按 `user_id` 跨租户查建 |
 
-- migration（`CREATE EXTENSION age` 等 DDL，需超级权限）由超级用户（dev 下 `narrative`）执行，**不**作为运行时连接；`app_user` / `system_user` 由 migration 创建并 GRANT 表权限。
+- migration（`CREATE EXTENSION age` 等 DDL，需超级权限）由超级用户（dev 下 `narrative`）执行，**不**作为运行时连接；`app_user` / `system_role` 由 migration 创建并 GRANT 表权限。
 - **启动硬断言**：app 池初始化时查 `SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user`，断言**两者皆 false**，否则抛错拒启动——把「业务连接绕过 RLS」从编码纪律变成开机即炸的物理门（超级用户 / BYPASSRLS 会让 `FORCE ROW LEVEL SECURITY` 形同虚设，跨租户隔离测试会假绿）。system 池对称断言 `rolbypassrls = true`，保证 bootstrap 能按 `user_id` 查 membership。
 
-禁止业务 handler、Agent、普通 service 使用 `BYPASSRLS` role 或 `ALTER TABLE ... DISABLE ROW LEVEL SECURITY`。需要跨租户统计或维护时，必须走独立 maintenance job（M1 即 `system_user` + 运维脚本），并记录 `trace_id` / 操作人 / 任务原因。
+禁止业务 handler、Agent、普通 service 使用 `BYPASSRLS` role 或 `ALTER TABLE ... DISABLE ROW LEVEL SECURITY`。需要跨租户统计或维护时，必须走独立 maintenance job（M1 即 `system_role` + 运维脚本），并记录 `trace_id` / 操作人 / 任务原因。
 
 ### 7.5 Phase 2 扩展点
 

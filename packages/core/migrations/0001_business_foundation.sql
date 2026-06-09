@@ -188,7 +188,10 @@ CREATE INDEX event_store_trace_idx ON event_store(tenant_id, trace_id, created_a
 
 CREATE TABLE llm_usage_events (
   id uuid PRIMARY KEY,
-  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  -- 审计流水永不删除（append-only 触发器拦改 / 删）：tenant FK 用 RESTRICT，与 event_store / chapter_versions 一致。
+  -- 原 CASCADE 与触发器自相矛盾——删 tenant 本想级联删流水，但触发器拦删 → 抛误导性「append-only」错；
+  -- RESTRICT 让删 tenant 直接、明确地被有流水挡住（hard purge 走受控 maintenance，非用户路径）。
+  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
   user_id uuid NOT NULL REFERENCES users(id),
   project_id uuid REFERENCES projects(id) ON DELETE SET NULL,
   chapter_id uuid REFERENCES chapters(id) ON DELETE SET NULL,
@@ -278,18 +281,30 @@ CREATE INDEX idempotency_keys_tenant_user_status_idx
   ON idempotency_keys(tenant_id, user_id, status, updated_at DESC);
 CREATE INDEX idempotency_keys_expires_idx ON idempotency_keys(expires_at);
 
-CREATE OR REPLACE FUNCTION prevent_llm_usage_events_update()
+-- append-only 守护：三张「永不删除」表——llm_usage_events（计量流水）/ event_store（事件审计，data-model §584「永不删除」的版本单一真相源）/
+-- chapter_versions（章节版本台账）——的 UPDATE/DELETE 一律由触发器硬拒。这是双兜底中「触发器」这一层：
+-- app_user 靠不授 UPDATE/DELETE 权限挡住，但 system_role（BYPASSRLS + 全量 DML 授权）只能靠触发器挡——
+-- BYPASSRLS 只跳过 RLS policy，不跳过 BEFORE 触发器，故维护脚本/裸 SQL 也删不动审计与版本台账。TG_TABLE_NAME 让报错带具体表名。
+CREATE OR REPLACE FUNCTION prevent_append_only_mutation()
 RETURNS trigger
 LANGUAGE plpgsql
 AS $$
 BEGIN
-  RAISE EXCEPTION 'llm_usage_events is append-only';
+  RAISE EXCEPTION '% is append-only', TG_TABLE_NAME;
 END;
 $$;
 
 CREATE TRIGGER llm_usage_events_no_update
 BEFORE UPDATE OR DELETE ON llm_usage_events
-FOR EACH ROW EXECUTE FUNCTION prevent_llm_usage_events_update();
+FOR EACH ROW EXECUTE FUNCTION prevent_append_only_mutation();
+
+CREATE TRIGGER event_store_no_update
+BEFORE UPDATE OR DELETE ON event_store
+FOR EACH ROW EXECUTE FUNCTION prevent_append_only_mutation();
+
+CREATE TRIGGER chapter_versions_no_update
+BEFORE UPDATE OR DELETE ON chapter_versions
+FOR EACH ROW EXECUTE FUNCTION prevent_append_only_mutation();
 
 -- RLS 是数据库层兜底，类似内核态访问控制；service 层仍必须显式传 TenantContext。
 ALTER TABLE tenants ENABLE ROW LEVEL SECURITY;
@@ -345,3 +360,49 @@ ALTER TABLE idempotency_keys FORCE ROW LEVEL SECURITY;
 CREATE POLICY idempotency_keys_current ON idempotency_keys
   USING (tenant_id = current_setting('app.tenant_id', true)::uuid)
   WITH CHECK (tenant_id = current_setting('app.tenant_id', true)::uuid);
+
+-- ── M1.A.05 双角色：把「绕过 RLS 的能力」做成物理隔离（真相源 repository-and-transaction-contract §5.3 + data-model §7.4）──
+-- 为什么要两个角色：业务连接（app_user，NOBYPASSRLS）下 FORCE RLS 真生效，跨租户读写会被 PG 直接拒绝；
+--   系统连接（system_role，BYPASSRLS）只用于「登录期 bootstrap / 维护 / 测试 fixture」——那时还没有 tenantId，
+--   无法靠 RLS 按 user_id 查 membership。两个物理 role 让「业务以超级权限裸奔」从「编码纪律」升级为「不可能」。
+--   类比：app_user 是普通用户态进程（受页表/权限约束），system_role 是内核态（可越权，但仅限受控的引导/维护路径）。
+-- 角色在 migration 内建（只含结构 + 授权，无密码，可安全入库）；LOGIN + 密码由 scripts/db-roles.sh 从环境变量注入。
+-- 幂等：CREATE 包在 DO 块按 pg_roles 判存；安全关键属性用 ALTER ROLE 每次无条件拉正（但绝不碰 LOGIN/密码）；GRANT 本身可重复执行。
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_user') THEN
+    CREATE ROLE app_user NOLOGIN;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'system_role') THEN
+    CREATE ROLE system_role NOLOGIN;
+  END IF;
+END
+$$;
+
+-- 安全关键属性幂等强制：每次 migrate 都把属性拉回正确值（哪怕角色由旧版本创建过）。
+-- 刻意不在此处 ALTER LOGIN / PASSWORD —— 登录能力与密码是 db-roles.sh 的职责，避免被 migrate 清掉。
+ALTER ROLE app_user    NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
+ALTER ROLE system_role NOSUPERUSER   BYPASSRLS NOCREATEDB NOCREATEROLE;
+
+-- schema 使用权（PG15+ public schema 默认 ACL 收紧，显式授予更稳）。
+GRANT USAGE ON SCHEMA public TO app_user, system_role;
+
+-- app_user（业务池，最小授权 + append-only 双重防线）：
+--   · users：仅读（请求期读取当前用户基本信息）。
+--   · tenants / tenant_members：仅读（写入＝bootstrap，归 system_role）。
+--   · projects / chapters：读 + 增 + 改（软删＝UPDATE deleted_at，无物理 DELETE）。
+--   · chapter_versions / event_store / llm_usage_events：仅 读 + 追加（append-only，不授 UPDATE/DELETE，与触发器双重兜底）。
+--   · quota_monthly_buckets / idempotency_keys：读 + 增 + 改（upsert 累加 / 幂等状态机）。
+GRANT SELECT                 ON users                                          TO app_user;
+GRANT SELECT                 ON tenants, tenant_members                        TO app_user;
+GRANT SELECT, INSERT, UPDATE ON projects, chapters                             TO app_user;
+GRANT SELECT, INSERT         ON chapter_versions, event_store, llm_usage_events TO app_user;
+GRANT SELECT, INSERT, UPDATE ON quota_monthly_buckets, idempotency_keys        TO app_user;
+
+-- system_role（系统池，bootstrap / 维护 / fixture）：全量 DML（含 auth 表与全部业务表）。BYPASSRLS 已使其无视 RLS。
+-- 注意：llm_usage_events / event_store / chapter_versions 的 append-only 触发器对 system_role 同样生效——BYPASSRLS 跳过 RLS policy 但不跳过 BEFORE 触发器，故 append-only 是连系统池也无法绕过的绝对约束。
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO system_role;
+
+-- 默认权限：未来 migration 新建的表自动授予——system_role 全量、app_user 仅读（写权限随新表显式 GRANT，保持最小授权）。
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO system_role;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO app_user;

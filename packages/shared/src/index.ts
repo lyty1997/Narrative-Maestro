@@ -6,6 +6,7 @@
  */
 export * from "./api/common.ts";
 export * from "./api/errors.ts";
+export * from "./id.ts";
 export * from "./api/auth.ts";
 export * from "./api/projects.ts";
 export * from "./api/chapters.ts";

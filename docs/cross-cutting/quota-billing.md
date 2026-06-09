@@ -25,6 +25,7 @@
 | `cache_creation_tokens` | × 1.0 | 预留 | M1 先记录字段，后续按 provider 明细校准 |
 
 附加规则：
+- `input_tokens` / `cache_hit_tokens` / `cache_creation_tokens` 三者**互不相交**：`input_tokens` 仅指未命中缓存的 prompt token（DeepSeek 取 `prompt_cache_miss_tokens`，**非** `prompt_tokens` 总量），否则命中部分会被同时按 ×1.0（混入 input）与 ×0.1 计两遍 → 超额计费。adapter（A.12）落地时须遵此拆分。
 - 中转站按 `ProviderPool.cost_multiplier` 叠加。
 - 失败请求的 partial token 仍计入流水。
 - 自动降级按实际执行模型计价，不按用户请求模型计价。

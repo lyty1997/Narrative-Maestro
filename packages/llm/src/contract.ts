@@ -24,10 +24,14 @@ export type ProviderId = string;
 
 // ── provider 实际返回的 token 计数（对齐 llm-gateway-spec §8.1 TokenUsage，camelCase domain 形状）──
 export interface TokenUsage {
+  // input 类 token 中**未命中缓存**的部分（DeepSeek 的 prompt_cache_miss_tokens；无 prompt 缓存的 provider 即全部 prompt token）。
+  // 关键不变量：inputTokens 与 cacheHitTokens / cacheCreationTokens 三者**互不相交**——计费按
+  // inputTokens×1.0 + cacheHitTokens×0.1 + cacheCreationTokens×1.0 三笔独立线项相加（见 cost.ts），
+  // 故 A.12 provider adapter 绝不能把总 prompt_tokens（含命中部分）填进 inputTokens，否则命中部分会被重复计费。
   inputTokens: number;
   outputTokens: number;
-  cacheHitTokens: number; // DeepSeek prompt_cache_hit_tokens（× 0.1）；Kimi/GLM 记 0
-  cacheCreationTokens: number; // 预留，M1 provider 多为 0
+  cacheHitTokens: number; // DeepSeek prompt_cache_hit_tokens（× 0.1）；与 inputTokens 不相交；Kimi/GLM 记 0
+  cacheCreationTokens: number; // 预留（× 1.0），与 inputTokens 不相交；M1 provider 多为 0
 }
 
 // 实时 context 容量（llm-gateway-spec §8.1）——仅随 result 返回给前端展示，G5 决议「不进 ledger」。

@@ -1,0 +1,533 @@
+/**
+ * A.05-5 真 PG 集成矩阵：验证 A.05-1/-3/-4 的运行时行为（RLS 真隔离、append-only、advisory revision、
+ * 表达式索引 upsert、幂等状态机、bootstrap）。需 docker PG + db:migrate + db:roles；用 `pnpm test:db` 跑。
+ * 自隔离：每个用例用 createUuidV7 造全新 tenant/user/project，互不干扰，无需 truncate。
+ */
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+import {
+  buildSystemDb,
+  buildTenantDb,
+  createDbClient,
+  createPgTransactions,
+  DraftRevisionConflictError,
+  loadDbPoolConfigFromEnv
+} from "@narrative-maestro/core";
+import type {
+  DbClient,
+  ProjectInsert,
+  UsageDelta,
+  WithSystemTransaction,
+  WithTenantTransaction
+} from "@narrative-maestro/core";
+import { createUuidV7 } from "@narrative-maestro/shared";
+
+let client: DbClient;
+let withTenantTransaction: WithTenantTransaction;
+let withSystemTransaction: WithSystemTransaction;
+
+beforeAll(async () => {
+  // createDbClient 内含启动硬断言：app 池须 NOBYPASSRLS、system 池须 BYPASSRLS——不符这里就抛、整个套件红。
+  client = await createDbClient(loadDbPoolConfigFromEnv(process.env));
+  const tx = createPgTransactions({ client, buildTenantDb, buildSystemDb });
+  withTenantTransaction = tx.withTenantTransaction;
+  withSystemTransaction = tx.withSystemTransaction;
+});
+
+afterAll(async () => {
+  await client.close();
+});
+
+// 造一个 user（裸 SQL，无 user repo）+ tenant（走 tenant repo，顺带测 bootstrap 写入）。
+async function seedTenant(): Promise<{ userId: string; tenantId: string }> {
+  const userId = createUuidV7();
+  const tenantId = createUuidV7();
+  await client.system`insert into users (id, email) values (${userId}, ${`${userId}@test.local`})`;
+  await withSystemTransaction(async (sys) => {
+    await sys.tenants.insertTenantWithOwner({
+      id: tenantId,
+      name: `t-${tenantId.slice(0, 8)}`,
+      ownerUserId: userId
+    });
+  });
+  return { userId, tenantId };
+}
+
+function makeProjectInsert(tenantId: string): ProjectInsert {
+  const id = createUuidV7();
+  return {
+    id,
+    tenantId,
+    title: "测试项目",
+    templateId: "xuanhuan",
+    guidanceLevel: "balanced",
+    autoAdvance: false,
+    monthlyCostLimitMicrounits: 30_000_000,
+    gitRepoPath: `repos/${id}`
+  };
+}
+
+describe("A.05-5 RLS 与跨租户隔离", () => {
+  it("withTenantTransaction 内可插入并读回本租户项目", async () => {
+    const { userId, tenantId } = await seedTenant();
+    const insert = makeProjectInsert(tenantId);
+    const created = await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.projects.insertProject(insert)
+    );
+    expect(created.id).toBe(insert.id);
+    const found = await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.projects.findProjectById(insert.id)
+    );
+    expect(found?.id).toBe(insert.id);
+  });
+
+  it("跨租户裸 ID 读项目返回 null（RLS 隔离）", async () => {
+    const a = await seedTenant();
+    const b = await seedTenant();
+    const insert = makeProjectInsert(a.tenantId);
+    await withTenantTransaction({ tenantId: a.tenantId, userId: a.userId }, (db) =>
+      db.projects.insertProject(insert)
+    );
+    const fromB = await withTenantTransaction({ tenantId: b.tenantId, userId: b.userId }, (db) =>
+      db.projects.findProjectById(insert.id)
+    );
+    expect(fromB).toBeNull();
+  });
+
+  it("插入他租户 tenant_id 被 RLS WITH CHECK 拒绝", async () => {
+    const a = await seedTenant();
+    const b = await seedTenant();
+    const bad = { ...makeProjectInsert(a.tenantId), tenantId: b.tenantId };
+    await expect(
+      withTenantTransaction({ tenantId: a.tenantId, userId: a.userId }, (db) =>
+        db.projects.insertProject(bad)
+      )
+    ).rejects.toThrow();
+  });
+
+  it("业务池角色 NOBYPASSRLS、系统池 BYPASSRLS（运行时复核启动断言）", async () => {
+    const appRole = await client.app<{ rolsuper: boolean; rolbypassrls: boolean }[]>`
+      select rolsuper, rolbypassrls from pg_roles where rolname = current_user
+    `;
+    expect(appRole[0]).toMatchObject({ rolsuper: false, rolbypassrls: false });
+    const sysRole = await client.system<{ rolsuper: boolean; rolbypassrls: boolean }[]>`
+      select rolsuper, rolbypassrls from pg_roles where rolname = current_user
+    `;
+    expect(sysRole[0]).toMatchObject({ rolsuper: false, rolbypassrls: true });
+  });
+});
+
+describe("A.05-5 Repository 运行时行为", () => {
+  it("llm_usage_events UPDATE 被 append-only 触发器拒绝", async () => {
+    const { userId, tenantId } = await seedTenant();
+    const event = await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.usage.appendUsageEvent({
+        tenantId,
+        userId,
+        projectId: null,
+        chapterId: null,
+        callId: createUuidV7(),
+        taskId: createUuidV7(),
+        taskKind: "writer_chapter_draft",
+        provider: "deepseek",
+        modelRequested: "deepseek-chat",
+        modelUsed: "deepseek-chat",
+        status: "succeeded",
+        isByok: false,
+        inputTokens: 10,
+        outputTokens: 5,
+        cacheHitTokens: 0,
+        cacheCreationTokens: 0,
+        costMicrounits: 15,
+        currency: "CNY",
+        traceId: createUuidV7(),
+        errorCode: null,
+        periodMonth: "2026-06-01"
+      })
+    );
+    // 系统池有 UPDATE 授权，但触发器仍拒——证明 append-only 是绝对约束（双兜底中的触发器这一层）。
+    await expect(
+      client.system`update llm_usage_events set input_tokens = 999 where id = ${event.id}`
+    ).rejects.toThrow(/append-only/i);
+  });
+
+  // append-only 守护必须覆盖全部三张「永不删除」表：event_store（事件审计真相源）/ chapter_versions（版本台账）
+  // 而非仅 llm_usage_events——system_role(BYPASSRLS) 有全量 DML 授权，唯一拦它的是触发器。
+  it("event_store / chapter_versions 的 UPDATE/DELETE 被 append-only 触发器拒（系统池亦然）", async () => {
+    const { userId, tenantId } = await seedTenant();
+    const insert = makeProjectInsert(tenantId);
+    await withTenantTransaction({ tenantId, userId }, (db) => db.projects.insertProject(insert));
+
+    // event_store：tenant 池 append 一条，再用系统池试图改 / 删。
+    const evt = await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.eventStore.append({
+        tenantId,
+        projectId: insert.id,
+        kind: "project.created",
+        actorType: "system",
+        entityRef: { kind: "project", id: insert.id },
+        payload: {}
+      })
+    );
+    await expect(
+      client.system`update event_store set kind = 'tampered' where event_id = ${evt.eventId}`
+    ).rejects.toThrow(/append-only/i);
+    await expect(client.system`delete from event_store where event_id = ${evt.eventId}`).rejects.toThrow(
+      /append-only/i
+    );
+
+    // chapter_versions：无 repo，系统池直接插一行合法版本，再试图改 / 删。
+    const chapterId = createUuidV7();
+    await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.chapters.insertChapter({
+        id: chapterId,
+        tenantId,
+        projectId: insert.id,
+        chapterNumber: 1,
+        title: "第一章"
+      })
+    );
+    const versionId = createUuidV7();
+    await client.system`
+      insert into chapter_versions (id, tenant_id, project_id, chapter_id, git_ref, source, created_by_user_id)
+      values (${versionId}, ${tenantId}, ${insert.id}, ${chapterId}, ${"a".repeat(40)}, 'commit', ${userId})
+    `;
+    await expect(
+      client.system`update chapter_versions set note = 'tampered' where id = ${versionId}`
+    ).rejects.toThrow(/append-only/i);
+    await expect(client.system`delete from chapter_versions where id = ${versionId}`).rejects.toThrow(
+      /append-only/i
+    );
+  });
+
+  it("eventstore 同 stream 连续 append 分配递增 revision（advisory lock + MAX+1）", async () => {
+    const { userId, tenantId } = await seedTenant();
+    const insert = makeProjectInsert(tenantId);
+    await withTenantTransaction({ tenantId, userId }, (db) => db.projects.insertProject(insert));
+    const entityRef = { kind: "project", id: insert.id };
+    const revs = await withTenantTransaction({ tenantId, userId }, async (db) => {
+      const e1 = await db.eventStore.append({
+        tenantId,
+        projectId: insert.id,
+        kind: "project.created",
+        actorType: "system",
+        entityRef,
+        payload: {}
+      });
+      const e2 = await db.eventStore.append({
+        tenantId,
+        projectId: insert.id,
+        kind: "project.updated",
+        actorType: "system",
+        entityRef,
+        payload: {}
+      });
+      const e3 = await db.eventStore.append({
+        tenantId,
+        projectId: insert.id,
+        kind: "project.updated",
+        actorType: "system",
+        entityRef,
+        payload: {}
+      });
+      return [e1.streamRevision, e2.streamRevision, e3.streamRevision];
+    });
+    expect(revs).toEqual([1, 2, 3]);
+  });
+
+  it("upsertMonthlyBucket 同 key 二次累加（coalesce 表达式索引 upsert）", async () => {
+    const { userId, tenantId } = await seedTenant();
+    const delta: UsageDelta = {
+      tenantId,
+      userId,
+      projectId: null,
+      scope: "user",
+      periodMonth: "2026-06-01",
+      inputTokens: 100,
+      outputTokens: 50,
+      cacheHitTokens: 0,
+      cacheCreationTokens: 0,
+      costMicrounits: 150,
+      currency: "CNY"
+    };
+    const first = await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.usage.upsertMonthlyBucket(delta)
+    );
+    expect(first.inputTokensConsumed).toBe(100);
+    const second = await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.usage.upsertMonthlyBucket(delta)
+    );
+    expect(second.inputTokensConsumed).toBe(200);
+    expect(second.costConsumedMicrounits).toBe(300);
+  });
+
+  it("幂等状态机：started → in_progress → conflict → replay_success", async () => {
+    const { userId, tenantId } = await seedTenant();
+    const key = `project.create:${createUuidV7()}`;
+    const base = {
+      tenantId,
+      userId,
+      operationType: "project.create" as const,
+      idempotencyKey: key,
+      expiresAt: new Date(Date.now() + 15 * 60 * 1000)
+    };
+    const hashX = "a".repeat(64);
+
+    const r1 = await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.idempotency.begin({ ...base, requestHash: hashX })
+    );
+    expect(r1.kind).toBe("started");
+
+    const r2 = await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.idempotency.begin({ ...base, requestHash: hashX })
+    );
+    expect(r2.kind).toBe("in_progress");
+
+    const r3 = await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.idempotency.begin({ ...base, requestHash: "b".repeat(64) })
+    );
+    expect(r3.kind).toBe("conflict");
+
+    if (r1.kind !== "started") throw new Error("r1 应为 started");
+    await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.idempotency.markSucceeded({ id: r1.record.id, responseStatus: 201, responseBody: { ok: true } })
+    );
+
+    const r4 = await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.idempotency.begin({ ...base, requestHash: hashX })
+    );
+    expect(r4.kind).toBe("replay_success");
+    if (r4.kind === "replay_success") {
+      expect(r4.responseStatus).toBe(201);
+    }
+  });
+
+  it("findOwnerTenantByUser 返回 bootstrap 建的 tenant", async () => {
+    const { userId, tenantId } = await seedTenant();
+    const found = await withSystemTransaction((sys) => sys.tenants.findOwnerTenantByUser(userId));
+    expect(found?.id).toBe(tenantId);
+  });
+
+  // 回归：eventstore list 必须用 stream_revision 定序，否则同事务多条同 stream 事件（同 created_at）
+  // 靠随机 event_id 排序，回放因果序乱掉。
+  it("eventstore list 按 stream_revision 定序回放（同事务同 created_at 也不乱序）", async () => {
+    const { userId, tenantId } = await seedTenant();
+    const insert = makeProjectInsert(tenantId);
+    await withTenantTransaction({ tenantId, userId }, (db) => db.projects.insertProject(insert));
+    const entityRef = { kind: "project", id: insert.id };
+    // 同一事务连续 append 3 条同 stream 事件 → 三条共享同一 created_at（PG now() 取事务开始时刻）。
+    await withTenantTransaction({ tenantId, userId }, async (db) => {
+      await db.eventStore.append({
+        tenantId,
+        projectId: insert.id,
+        kind: "project.created",
+        actorType: "system",
+        entityRef,
+        payload: {}
+      });
+      await db.eventStore.append({
+        tenantId,
+        projectId: insert.id,
+        kind: "project.updated",
+        actorType: "system",
+        entityRef,
+        payload: {}
+      });
+      await db.eventStore.append({
+        tenantId,
+        projectId: insert.id,
+        kind: "project.updated",
+        actorType: "system",
+        entityRef,
+        payload: {}
+      });
+    });
+    const events = await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.eventStore.list({ entityRef, limit: 10 })
+    );
+    // 前提：三条 created_at 完全相同（同事务），故唯一可靠的定序键只能是 stream_revision。
+    expect(new Set(events.map((e) => e.createdAt.getTime())).size).toBe(1);
+    // 必须按 stream_revision 降序确定返回，不依赖随机的 event_id（UUIDv7 低位随机）。
+    expect(events.map((e) => e.streamRevision)).toEqual([3, 2, 1]);
+  });
+
+  // 回归：publishGitRef 必须推进 draft_revision，使发布前抢读到旧 draft_revision 的在途 saveDraft 失效，
+  // 否则在途自动保存会把发布前旧草稿写回 draft_content_temp（草稿"诈尸"）。
+  it("publishGitRef 推进 draft_revision，使发布前在途 saveDraft 失效（防草稿诈尸）", async () => {
+    const { userId, tenantId } = await seedTenant();
+    const insert = makeProjectInsert(tenantId);
+    await withTenantTransaction({ tenantId, userId }, (db) => db.projects.insertProject(insert));
+    const chapterId = createUuidV7();
+    await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.chapters.insertChapter({
+        id: chapterId,
+        tenantId,
+        projectId: insert.id,
+        chapterNumber: 1,
+        title: "第一章"
+      })
+    );
+    // 存一次草稿：draft_revision 1 → 2。
+    const saved = await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.chapters.saveDraft({
+        chapterId,
+        draftContentTemp: "草稿正文",
+        expectedDraftRevision: 1,
+        draftSessionId: createUuidV7()
+      })
+    );
+    expect(saved.draftRevision).toBe(2);
+    // 发布：校验 draft_revision=2 通过，清空草稿并把 draft_revision 推到 3。
+    const published = await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.chapters.publishGitRef({
+        chapterId,
+        gitRef: "a".repeat(40),
+        expectedRevision: 1,
+        expectedDraftRevision: 2,
+        expectedBaseGitRef: null
+      })
+    );
+    // 主行 revision 由 repository 内部自增（1→2），不再由 caller 传 newRevision。
+    expect(published?.revision).toBe(2);
+    expect(published?.draftRevision).toBe(3);
+    expect(published?.draftContentTemp).toBeNull();
+    // 关键断言：模拟发布前抢读到 draft_revision=2 的在途自动保存——必须冲突失败，不能把旧草稿写回。
+    await expect(
+      withTenantTransaction({ tenantId, userId }, (db) =>
+        db.chapters.saveDraft({
+          chapterId,
+          draftContentTemp: "发布前旧草稿（不应被写回）",
+          expectedDraftRevision: 2,
+          draftSessionId: createUuidV7()
+        })
+      )
+    ).rejects.toThrow(DraftRevisionConflictError);
+    // 复核：草稿内容未被诈尸写回，draft_revision 停在 3。
+    const fresh = await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.chapters.findChapterById(chapterId)
+    );
+    expect(fresh?.draftContentTemp).toBeNull();
+    expect(fresh?.draftRevision).toBe(3);
+  });
+
+  // 回归 #8：append 用自定义 streamId 的事件，list 须能按 streamId 直接查到（entityRef 派生名查不到它）。
+  it("eventstore list 按 streamId 直接查（覆盖 append 自定义 streamId 的流）", async () => {
+    const { userId, tenantId } = await seedTenant();
+    const insert = makeProjectInsert(tenantId);
+    await withTenantTransaction({ tenantId, userId }, (db) => db.projects.insertProject(insert));
+    const customStream = `saga:${createUuidV7()}`;
+    await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.eventStore.append({
+        tenantId,
+        projectId: insert.id,
+        streamId: customStream,
+        kind: "saga.started",
+        actorType: "system",
+        entityRef: { kind: "project", id: insert.id },
+        payload: {}
+      })
+    );
+    // 按 streamId 直接查 → 命中。
+    const byStream = await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.eventStore.list({ streamId: customStream, limit: 10 })
+    );
+    expect(byStream).toHaveLength(1);
+    expect(byStream[0]?.streamId).toBe(customStream);
+    // 按 entityRef 派生流名（project:<id>）查 → 查不到自定义流（证明两口径不混）。
+    const byEntity = await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.eventStore.list({ entityRef: { kind: "project", id: insert.id }, limit: 10 })
+    );
+    expect(byEntity).toHaveLength(0);
+  });
+
+  // 回归 #10：entity_ref 畸形（缺 id）的行被读取时，toEventStoreRecord 须抛错，而非返回 id=undefined 的"合法"记录。
+  it("toEventStoreRecord 校验 entity_ref 形状：畸形 jsonb 读取时抛错", async () => {
+    const { userId, tenantId } = await seedTenant();
+    const insert = makeProjectInsert(tenantId);
+    await withTenantTransaction({ tenantId, userId }, (db) => db.projects.insertProject(insert));
+    // 系统池裸 SQL 插一行 entity_ref 缺 id 的畸形事件（绕过 repo 写入路径）。
+    const streamId = `project:${insert.id}`;
+    await client.system`
+      insert into event_store
+        (event_id, tenant_id, project_id, stream_id, stream_revision, kind, actor_type, entity_ref, payload)
+      values
+        (${createUuidV7()}, ${tenantId}, ${insert.id}, ${streamId}, 1, 'x', 'system',
+         ${JSON.stringify({ kind: "project" })}::jsonb, '{}'::jsonb)
+    `;
+    await expect(
+      withTenantTransaction({ tenantId, userId }, (db) => db.eventStore.list({ streamId, limit: 10 }))
+    ).rejects.toThrow(/entity_ref/);
+  });
+
+  // 回归 #7：llm_usage_events.tenant_id 改 RESTRICT 后，有流水的 tenant 删除被 FK 干净挡住，
+  // 而非 CASCADE 触发删流水 → 撞 append-only 触发器的误导性报错。
+  it("有 llm_usage_events 的 tenant 删除被 FK RESTRICT 拒（非 append-only 误导）", async () => {
+    const { userId, tenantId } = await seedTenant();
+    await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.usage.appendUsageEvent({
+        tenantId,
+        userId,
+        projectId: null,
+        chapterId: null,
+        callId: createUuidV7(),
+        taskId: createUuidV7(),
+        taskKind: "writer_chapter_draft",
+        provider: "deepseek",
+        modelRequested: "deepseek-chat",
+        modelUsed: "deepseek-chat",
+        status: "succeeded",
+        isByok: false,
+        inputTokens: 10,
+        outputTokens: 5,
+        cacheHitTokens: 0,
+        cacheCreationTokens: 0,
+        costMicrounits: 15,
+        currency: "CNY",
+        traceId: createUuidV7(),
+        errorCode: null,
+        periodMonth: "2026-06-01"
+      })
+    );
+    // RESTRICT：删 tenant 被有引用的流水挡住，报 FK 违反（而非 CASCADE→触发器的 append-only 错）。
+    await expect(client.system`delete from tenants where id = ${tenantId}`).rejects.toThrow(
+      /foreign key|still referenced/i
+    );
+  });
+
+  // 回归 #14：reclaim 改按主键更新后，failed_retryable + 同 hash 再 begin 须重入 started 且复用同一行。
+  it("幂等 reclaim：failed_retryable + 同 hash 再 begin → 重入 started（按 PK 更新同一行）", async () => {
+    const { userId, tenantId } = await seedTenant();
+    const key = `project.create:${createUuidV7()}`;
+    const base = {
+      tenantId,
+      userId,
+      operationType: "project.create" as const,
+      idempotencyKey: key,
+      expiresAt: new Date(Date.now() + 15 * 60 * 1000)
+    };
+    const hash = "c".repeat(64);
+    const r1 = await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.idempotency.begin({ ...base, requestHash: hash })
+    );
+    expect(r1.kind).toBe("started");
+    if (r1.kind !== "started") throw new Error("r1 应为 started");
+    await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.idempotency.markFailedRetryable({
+        id: r1.record.id,
+        responseStatus: 503,
+        responseBody: { error: "transient" },
+        errorCode: "provider.unavailable"
+      })
+    );
+    // 同 hash 再 begin → reclaim 重入 processing（started），复用同一行（按 PK 更新）、清空上次错误。
+    const r2 = await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.idempotency.begin({ ...base, requestHash: hash })
+    );
+    expect(r2.kind).toBe("started");
+    if (r2.kind === "started") {
+      expect(r2.record.id).toBe(r1.record.id);
+      expect(r2.record.status).toBe("processing");
+      expect(r2.record.errorCode).toBeNull();
+    }
+  });
+});

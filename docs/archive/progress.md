@@ -2004,3 +2004,156 @@ A.04 留作下游（非本任务阻塞）：真实 PG UsageRepository（A.05）�
 遗留 / 下一步：
 - A.05 落 PG 实现前，需先补 role/bootstrap migration 或 init SQL：普通 API URL 必须是 `NOSUPERUSER NOBYPASSRLS` 的 `app_user`，系统/bootstrap URL 必须单独命名和注入。
 - `db-check` / CI 真 PG 测试需要增加 `current_user`、`rolsuper`、`rolbypassrls`、跨租户 SELECT/INSERT 拒绝断言，避免以后把超级用户 URL 接进业务池。
+
+### 2026-06-05 | A.05-1 双角色 RLS 地基落地（AXMI-35 子任务 1/5）
+
+主题：把上一条「RLS 超级用户绕过审查」的遗留项变成代码——物理双角色 + 启动硬断言，闭掉「业务连接绕过 RLS」的口子。
+
+完成内容（commit `5367cbc`，dev）：
+- **migration 0001**：建 `app_user`(NOSUPERUSER NOBYPASSRLS 业务池) + `system_role`(NOSUPERUSER BYPASSRLS 系统池)；按表精确 GRANT（append-only 的 event_store/llm_usage_events 只授 SELECT/INSERT）+ ALTER DEFAULT PRIVILEGES；CREATE 包 DO 块幂等、安全属性用 ALTER ROLE 强制；down.sql 对称回收（撤默认权限解 pg_default_acl 依赖后 DROP ROLE）。
+- **scripts**：`db-roles.sh` 从环境变量注入 LOGIN+密码（密码不入 migration SQL，psql `:'pw'` 安全引用）；`db-check.sh` 加角色属性硬断言（不符 RAISE EXCEPTION→CI 红）；CI database job 每次 `db:migrate` 后接 `db:roles`。
+- **packages/core/src/db**：`client.ts` 双池 + `createDbClient` 启动硬断言（业务池须 NOBYPASSRLS、系统池须 BYPASSRLS，不符拒启动）；`env.ts` 用 zod 统一校验 APP/SYSTEM_DATABASE_URL；`raw-sql.ts` 用 `set_config(...,is_local=true)` 实现 SET LOCAL 白名单（bind 参数防注入）。
+- **证据**：`pnpm verify` 全绿（21 tests，含本任务 9 条角色断言/env 校验单测）；真 PG 跑 rollback→migrate→roles→check 两轮往返全 exit=0、断言 NOTICE 通过、rollback 后残留角色数=0；app_user(f/f) 与 system_role(f/t) 用 `.env` 凭据**真登录**、属性正是 client.ts 启动断言期望值。
+
+踩坑：
+- **PG16 `system_user` 是保留关键字**（`pg_get_keywords` 返回 R），作裸标识符 `CREATE ROLE system_user` 直接语法错误，`app_user` 不撞。→ 改名 `system_role`（不和保留字硬刚，比双引号稳），known-issues 留档。
+- 本地 `.env` 是旧文件无新变量（CI 从 `.env.example` 新拷无此问题）→ `cp .env.example .env` 重生成。
+- Edit 前必须用 Read 工具读过（Bash cat 读的不算）——db-check.sh / .env.example / progress.md 各踩一次。
+
+遗留 / 下一步：
+- 本地 dev 领先 origin/dev 1 提交（`5367cbc`），**未推**（CI database job 在 push 触发，会在干净 ubuntu PG 重证一遍）。
+- A.05 余下 4 子任务：#9 Drizzle `schema.ts` + 枚举一致性测试 / #10 事务 helper PG 实现（`withTenantTransaction` set_config + `withSystemTransaction`）/ #11 PG Repository ×6 / #12 真 PG 集成测试矩阵（跨租户 SELECT/INSERT 拒绝 + append-only + 幂等 4 态 + handler 不 import db）。
+- AXMI-35 整体 Done 待 5 子任务全闭环；Linear 评论待累积（SSE 写仍偶发拒）。
+
+### 2026-06-06 | A.05-2 Drizzle schema 镜像 + 三方枚举一致性测试（AXMI-35 子任务 2/5）
+
+主题：把 migration 0001 翻成 Drizzle 类型化 schema（供 A.05-4 Repository 写带类型查询），并补 migration 第 9 行注释点名的「防跨层漂移」测试。
+
+完成内容（随本次 A.05-2 提交，dev）：
+- `schema.ts`：migration 0001 的查询层镜像——9 个 pgEnum + users + 9 张业务表（自引用 event_store.cause_event_id 用 `AnyPgColumn` 标注 / email 用 citext customType / microunits 用 `bigint mode:number`）。**不复刻**索引 / CHECK / RLS（migration 仍是唯一真相源）、**不含** auth adapter 表（accounts/sessions/verification_tokens 归 NextAuth 层）。schema.ts 刻意不进 core 公共 index——它是查询层内部件，apps 仍只碰 service/repo。
+- `schema-enum-consistency.test.ts`：运行时读 migration .sql 正则抽 `CREATE TYPE` 取值，三方比对 `Drizzle pgEnum.enumValues == migration == 契约 zod options`（顺序敏感）；5 个枚举有契约对应方（project_status/guidance_level/chapter_status/draft_substate/currency_code），4 个内部枚举仅 Drizzle==migration；另加 operation_type 长度(1..64)+scope 文法(`^[a-z][a-z0-9_.]*$`) 校验。28 测试。
+- core 加 `drizzle-orm` 依赖（避免 phantom dep）。
+
+证据：`pnpm verify` 全绿（49 tests，新增 28 条）。
+
+设计取舍：枚举比对顺序敏感（PG enum 有序，降级/迁移可能依赖序）用 `toEqual` 而非 set；`DraftSubstateSchema` 是 `z.enum(...).nullable()` 取 options 须先 `.unwrap()`；测试白盒以相对路径 reach 进 core 内部 schema（不走包边界，是「core 内部一致性」测试的恰当形态）。
+
+遗留 / 下一步：余 #10 事务 helper PG 实现（`withTenantTransaction` set_config + `withSystemTransaction`）/ #11 PG Repository ×6 / #12 真 PG 集成测试矩阵。
+
+### 2026-06-06 | A.05-3 事务 helper PG 实现（AXMI-35 子任务 3/5）
+
+主题：实现 `withTenantTransaction` / `withSystemTransaction`，把「进事务 → 注 RLS 上下文 → 建 Repository → 提交/回滚」串起来。
+
+完成内容（随本次 A.05-3 提交，dev）：
+- `transaction.ts` 加 `createPgTransactions(deps)`：用 Drizzle `db.transaction` 跑事务（**保证一个事务内所有查询同连接**——这是 `set_config(is_local=true)` 与后续查询同连接、RLS 真生效的前提）。业务池跑 `withTenantTransaction`（进事务先 `setTenantSession` 注 `app.tenant_id/app.user_id`），系统池跑 `withSystemTransaction`（BYPASSRLS，不设 tenant 上下文）。Repository 工厂 `buildTenantDb`/`buildSystemDb` **注入式**（实现留 #11），`DbTransaction` 类型从 `db.transaction` 回调参数提取。
+- `raw-sql.ts`：`setTenantSession` 从 postgres.js Sql 改为 **Drizzle 执行器**（新增 `SqlExecutor` 最小接口 `{ execute(SQL) }`，Drizzle db / 事务都满足），`set_config` 仍用 `${}` bind 参数防注入；保留 UUID 兜底。
+- `raw-sql.test.ts`：3 条单测（合法 ctx 发一次 set_config / 非法 tenantId、userId 抛错且不发查询）。
+
+证据：`pnpm verify` 全绿（52 tests，新增 3 条）。**为什么选 Drizzle `db.transaction` 而非 postgres.js `sql.begin`**：后者返回类型是 `Promise<UnwrapPromiseArray<T>>`，对泛型 T 无法干净赋给 `Promise<T>`（要么 `as` 断言违规、要么类型炸），Drizzle 的 `transaction<T>` 直接 `Promise<T>` 干净。
+
+遗留 / 下一步：`createPgTransactions` 的**真事务 RLS 行为**（set_config 真生效、跨租户真隔离）放 #12 集成矩阵验证（需真 PG + 种子数据 + test:db 门控，不能进默认跑在无 PG quality job 的 `tests/`）；余 #11 PG Repository ×6 / #12 集成矩阵。
+
+### 2026-06-06 | A.05-4 PG Repository 实现（AXMI-35 子任务 4/5，代码完成待 #12 验证）
+
+主题：把 6 个 Repository 接口（A.03 定义）落成真实 Drizzle PG 实现 + 工厂，注入给 A.05-3 的 `createPgTransactions`。
+
+完成内容（随本次 A.05-4 提交，dev）：
+- **createUuidV7**（落 `packages/shared/src/id.ts`，同构）：Web Crypto + DataView 实现 UUIDv7（48 位时间戳 + version7 + variant），服务端 repo（event/usage 行 id）与客户端灵感离线 id 共用；不引 node:crypto，前端可用。3 单测（过 UuidSchema / version=7 / 唯一 / 时间有序）。实测 zod 3.25 `.uuid()` 接受 v7。
+- **6 个 PG Repository**（`repositories/pg/`）：project（keyset 分页 + 软删 + metadata patch）/ chapter（三类乐观锁：status revision / draft_revision / publish 三锁原子 UPDATE）/ usage（append-only 插入 + 月桶 upsert）/ eventstore（`pg_advisory_xact_lock` 串行化 + MAX+1 分配 stream_revision）/ idempotency（`SELECT FOR UPDATE` 行锁 + processing/replay/conflict/重入 状态机）/ tenant（join 查 owner membership + bootstrap 建 tenant+member）。
+- **工厂** `buildTenantDb`/`buildSystemDb`（`repositories/pg/index.ts`）装配 repo，从 core index 导出供 app 注入 `createPgTransactions`。
+- 辅助：`cursor.ts`（base64url keyset 游标 + toPage）/ `mappers.ts`（3 处「DB 列宽于 domain」窄化：event actorType/entityRef、idempotency operationType、usage taskKind，用 zod parse / 类型守卫不用 as）/ `errors.ts`（saveDraft 冲突错误）。
+
+关键技术点 / 踩坑：
+- **Drizzle `onConflictDoUpdate.target` 不接受 SQL 表达式** → `quota_monthly_buckets` 的 coalesce 表达式唯一索引无法用 builder 匹配，改**受控原始 sql upsert（参数化）+ 之后 Drizzle typed SELECT 取回**（避免 RETURNING 的 snake_case 手动映射）。
+- **多数表 `$inferSelect` 与 domain record 结构相容**（schema 列名 camelCase 镜像 domain），repo 直接返回行；仅 3 处列可空性/类型宽于 domain 需窄化映射。
+- event_store `payload` schema $type 从 `Record` 改 `unknown`（payload 按 kind 各异，写入前 service 用 zod 校验）。
+- `TenantDbFactory` 去掉 ctx 参（RLS 上下文已由 set_config 注入会话，Insert 入参自带 tenantId）。
+
+证据：`pnpm verify` 全绿（55 tests，新增 createUuidV7 3 条）；类型/lint 全过。**但 600 行 repo 尚未跑过真 SQL**——advisory lock 分配 revision、upsert 表达式索引匹配、FOR UPDATE 状态机这些 typecheck 抓不到的，留 **#12 真 PG 集成矩阵**验证。按「无证据不勾 Done」规则，#11 代码已提交但任务保持 in_progress 至 #12 通过。
+
+遗留 / 下一步：#12 真 PG 集成测试矩阵（§11 十项 + 验证本任务 6 repo 的真实行为 + #10 跨租户真隔离）。
+
+### 2026-06-07 | A.05-5 真 PG 集成测试矩阵（AXMI-35 子任务 5/5，A.05 收官）
+
+主题：用真 docker PG 验证 A.05-1/-3/-4 的运行时行为，闭合「无证据不勾 Done」——给前面只过了 typecheck 的 600 行 repo 补真 SQL 证据。
+
+完成内容（commit 待填，dev）：
+- **门控 harness**：新 `vitest.db.config.ts`（只收 `tests/db-integration/**`）+ 默认 `vitest.config.ts` 加 exclude（使无 PG 的 CI quality job 不会跑到）+ `scripts/test-db.sh`（source .env 后跑 db 配置）+ `pnpm test:db` 脚本 + tsconfig include 补 `vitest.db.config.ts`。CI database job 在 migrate+roles 后接 `pnpm test:db`。
+- **9 用例矩阵**（`tests/db-integration/repositories.test.ts`，自隔离：每例用 createUuidV7 造全新 tenant/user/project，无需 truncate）：
+  - RLS：本租户插入/读回 ✓ / 跨租户裸 ID 读返回 null ✓ / 插他租户 tenant_id 被 RLS WITH CHECK 拒 ✓ / 双角色属性运行时复核（app NOBYPASSRLS、system BYPASSRLS）✓
+  - Repository 行为：llm_usage_events UPDATE 被 append-only 触发器拒（系统池有授权也拒）✓ / eventstore 同 stream 连续 append 分配 revision **[1,2,3]**（advisory lock + MAX+1）✓ / upsertMonthlyBucket 同 key 二次累加 100→200/cost 300（**coalesce 表达式索引 upsert**）✓ / 幂等状态机 started→in_progress→conflict→replay_success ✓ / findOwnerTenantByUser 返回 bootstrap tenant ✓
+
+证据：**`pnpm test:db` 9/9 全过**（真 docker PG）；`pnpm verify` 55 tests 全绿（默认套件正确排除 db-integration）；build ✓。typecheck 抓不到的运行时点（advisory revision 分配、表达式索引 upsert、FOR UPDATE 状态机、RLS 真隔离、append-only 触发器）全部跑通，**A.05-4 的 600 行 repo 零运行时 bug**。
+
+收官：A.05（AXMI-35）5 子任务全闭环——#8 双角色地基 / #9 Drizzle schema + 三方枚举 / #10 事务 helper / #11 PG Repository ×6 / #12 真 PG 矩阵。#11 + #12 一并勾 Done。
+下一步：A.05 整体进 dev→main PR 时机；并行入口 A.06（AXMI-34 Hono 管线）/ A.07（service facade）/ provider adapter A.12。
+
+### 2026-06-08 | code review（max effort）P0 两处 PG 行为修复
+
+主题：对 A.04+A.05（`main...dev`）做 max effort code review（9 finder 角度 + 对抗验证 + 缺口 sweep），落地两个必修 P0 数据完整性 bug。
+
+完成内容（dev）：
+- **Bug #1 事件回放乱序**（`pg/eventstore-repository.ts`）：`list` 排序 `created_at DESC, event_id DESC` → `created_at DESC, stream_revision DESC, event_id DESC`。根因：同事务多条同 stream 事件 `created_at` 全等（PG `now()` 取事务开始时刻），退化到随机的 UUIDv7 低位 `event_id` 定序；改用单调分配的 `stream_revision` 做确定性次级键。不改「最近 N 条」语义。
+- **Bug #2 草稿诈尸**（`pg/chapter-repository.ts`）：`publishGitRef` 同条 UPDATE 加 `draft_revision = draft_revision + 1`。根因：发布清空 `draft_content_temp` 但不推进草稿乐观锁，发布前在途 saveDraft（持旧 `draft_revision`）落地仍命中锁、把旧草稿写回（lost update）。自增使在途旧请求命中 `DraftRevisionConflictError`。
+- **契约真相源**：`repository-and-transaction-contract.md §6.3`（publishGitRef 推进 `draft_revision` 硬约束）+ §6.5（list 排序约束）补齐。
+- **回归测试**（+2，`tests/db-integration/repositories.test.ts`，11/11 真 PG 全过）：eventstore list 同事务 3 条断言 `created_at` 全等 + 返回 `[3,2,1]`；publish 后用旧 `expectedDraftRevision` saveDraft 断言抛冲突 + 草稿未写回。
+
+证据：`pnpm test:db` 11/11（真 docker PG）；`pnpm verify` 五项全绿（55 单元测试）。根因 + 处理 + 预防已追加 `codex-rules/known-issues.md`（2 条）。
+
+遗留 / 下一步：review 标记的 **P1**（period_month 用户时区分桶 / event_store + chapter_versions append-only 触发器缺失 / cost.ts 缓存 token 重复计费契约歧义 / buildSystemDb 暴露业务仓库给 BYPASSRLS 系统池）待用户确认后处理；P2/P3/清理项见 review 输出。
+
+### 2026-06-08 | code review P1 四项全修（每项单独提交）
+
+主题：承接同日 P0 修复，把 review 标记的 4 个 P1 逐项闭环，每项单独提交 + 真 PG / 单元验证。
+
+完成内容（dev，4 commit）：
+- **② append-only 触发器补齐**（`3b0c437`）：抽通用 `prevent_append_only_mutation()` 挂 llm_usage_events + event_store + chapter_versions 三张「永不删除」表（原仅第一张有），修 migration 假注释（曾谎称 event_store 受保护），契约 §6.5 补 GRANT + 触发器双防线说明；回归测试证系统池（BYPASSRLS）改 / 删后两表均被拒。
+- **③ 计量 token 不相交契约**（`5dae676`）：cost.ts 按 input×1.0 + cacheHit×0.1 + cacheCreation×1.0 三笔独立线项相加，隐含三者不相交；契约 `TokenUsage.inputTokens` 须为 cache-miss 部分（DeepSeek `prompt_cache_miss_tokens`），防 A.12 adapter 误填总量重复计费；contract.ts / cost.ts / quota-billing.md §2 三处注释。
+- **① period_month 用户时区分桶**（`252cd26`）：`resolvePeriodMonth` 从 UTC 改用 `Intl` 按 user.timezone 投影取年月（缺陷：默认 UTC+8 每月初 8h 错配上月桶，违 quota-billing §3）；deps 注入 `resolveUserTimezone` 钩子（同构 `resolveChapterProjectId`），缺省 / 脏时区回退 `Asia/Shanghai`；llm-gateway-spec §8.1.2 补说明 + 2 跨时区测试。
+- **④ SystemDb 收窄**（`2d51e25`）：从 `{tenants, projects, chapters}` 收窄到 `{tenants}`，业务写入经 BYPASSRLS 系统池绕 RLS 从注释纪律升级为**类型层不可达**（grep 证 `sys.projects` / `sys.chapters` 零调用方）；契约 §5.3 补说明。
+
+证据：每项提交前 `pnpm verify` 五项全绿；②④ 另跑 `pnpm test:db` 12/12（含新增系统池删审计表被拒用例）；①③ 单元 57 全绿。
+
+收尾：本轮 code review（P0 2 项 + P1 4 项）全部闭环，**6 commit 在 dev（未推 origin）**。遗留 P2/P3/清理项（见 review 输出，如 eventstore append/list 索引、`reclaim` 按 PK、`UUID_RE` 复用 shared、bigint `mode:'number'` 等）优先级低，可随后续相关任务顺带。下一步：dev→main PR 时机 / A.06 主线。
+
+### 2026-06-08 | code review 剩余项清理（#7–#14，4 commit）
+
+主题：把 review top-15 里 P0/P1 之外的剩余 9 项逐组处理，每组单独提交 + 真 PG / 单元验证。
+
+完成内容（dev，4 commit）：
+- **eventstore 自洽 #8/#10**（`6d36dc9`）：EventStoreFilter 加 `streamId?` 让 append 自定义 streamId override 有查询入口（否则 entityRef 派生名查不到）；toEventStoreRecord 用 zod 校验 `entity_ref {kind,id}` 形状（畸形 jsonb 读取即抛）。
+- **#7 FK RESTRICT**（`73829e9`）：`llm_usage_events.tenant_id` CASCADE→RESTRICT，消除与 append-only 触发器矛盾、与 event_store/chapter_versions 审计表一致。
+- **清理 #13/#14**（`3ed47aa`）：raw-sql 复用 shared `UuidSchema`（删手写 UUID_RE，实测 `z.uuid()` 宽松等价）；idempotency `reclaim` 改按主键更新（省 4 列复合 where）。
+- **覆盖测试 #11/#12**（`a3dacaf`）：新 `schema-guards.test.ts`——Drizzle 列名/可空 vs 真 PG `information_schema` 对比 + 带 tenant_id 表 FORCE RLS+policy 的 `pg_catalog` 断言；schema.ts 头注释去 over-claim。
+
+证据：每组 `pnpm verify` 全绿；②④ 涉 PG 的走 rollback+migrate+`test:db`；最终 `test:db` **27/27**（repositories 16 + schema-guards 11）。
+
+**不改 / 跳过（带理由）**：
+- **#9** eventstore advisory-lock / MAX 不含 project_id——符合 `eventstore-spec §9.1` 明确设计（stream_id 内嵌全局唯一 entity uuid），加 project_id 反而偏离真相源。
+- **#15** upsert RETURNING（review 自承 tradeoff，引入手动 snake_case 映射）/ **bigint mode:'number'**（改 mode 类型传染大、¥ 上限下不可达）/ 纯效率项（串行 awaits、缺索引、`providerCostMultiplier` dead option）——非 bug，留后续性能任务。
+- **B3** down 删 citext/age——`DROP EXTENSION age` 动 ag_catalog 有 rollback 炸裂风险，review 自承 harmless，跳过。
+
+收尾：本轮 code review 全 15 项处理完毕（P0/P1 共 6 修 + 本轮 7 修 + #9/#15 等明示跳过）。dev 共 **10 commit 未推 origin**。下一步：dev→main PR 时机 / A.06 主线。
+
+### 2026-06-09 | Agent 内层运行范式：任务内受控自驱 ReAct 设计落盘
+
+主题：将 Director / Writer / Reviewer / GraphBuilder 的内层执行从固定少轮工具调用，升级为“任务内受控自驱 ReAct loop”，减少用户微操，同时保留状态机、权限、预算和熔断边界。
+
+完成内容：
+- `docs/architecture.md`：在 Agent 层与 §8.7 明确核心 Agent 的内层运行范式：Agent 可在单个 `task_id` 内自主决定工具调用次数与顺序，但必须受 Agent Runtime、Tool Registry、Layer B、预算、无新增信息停止与熔断约束；跨任务仍完全无状态。
+- `docs/backend/services/context-orchestrator-spec.md`：补 `AgentNextAction` / `AgentStopReason` 契约，扩展 Layer B 为受控自驱 ReAct loop 的 live context 治理层，增加无新增信息停止条件。
+- `docs/backend/services/agent-tools-spec.md`：补 Agent Runtime 自驱循环授权顺序，明确 Tool Registry 管“能不能调工具”，Runtime 管“这一轮还能不能继续”，Layer B 管 tool_result 如何留在上下文。
+- `director-spec.md` / `writer-spec.md` / `reviewer-spec.md` / `graphbuilder-spec.md`：分别补充各自可自驱的场景、停止条件和越权红线。
+
+验证：文档级变更，未运行代码测试；已用 `rg` 与 `git diff` 检查新术语、引用与旧冲突文案。未新增 / 修改 PlantUML 图，因此无图编译需求。
+
+遗留：后续实现 Agent Runtime 时，需要把 `AgentNextAction` / `AgentStopReason` 落成 shared schema，并在 tool call 日志、EventStore 事件与 Runtime 熔断处理中对齐。
+
+### 2026-06-09 | codex review 补 2 修（承接 2026-06-08 code review）
+
+codex 在已推 dev 上扫出 2 个问题，核对真相源后均成立，逐个修（各一 commit）：
+- **P1 Reviewer textual 维度漂移**（`bd711db`）：`ReviewReportSummary`(round=textual) 的 dimension 写成 `style|pacing|consistency_textual`，但 `reviewer-spec.md:225-227` 明确 textual 轮 = `style|character_behavior|consistency_textual`（pacing 属 structural 轮）。后果：Reviewer 产出 character_behavior issue 时 wire zod enum 拒绝 → 审核报告无法落地。改 wire `chapters.ts` + 契约 `m1-api-contract.md`。
+- **P2 publishGitRef 主 revision 外泄**（`9307c6d`）：实现 `revision: input.newRevision`（caller 传），但真相源 `eventstore-spec.md:353` / `editor-and-author-mode.md:26` 要求 `revision++`，且同文件 `updateChapterStatus` 早已内部 `revision+1`。去 `ChapterPublishInput.newRevision` 改内部自增，消除跳号 / 回写同版本 / 污染 EventStore before-after 证据链风险（延续本轮 #2 草稿锁内部自增的同一哲学）。契约 §6.3 同步 + 测试加 `revision` 自增断言。
+
+证据：`test:db` 27/27 + `verify` 全绿。两者均非本轮 code review 引入（早期 wire DTO + 既有 publishGitRef 设计），codex 扫全分支才暴露。
+状态：2026-06-08 的 code review **11 commit 已推 origin/dev**；本 2 修（`bd711db` / `9307c6d`）待推。

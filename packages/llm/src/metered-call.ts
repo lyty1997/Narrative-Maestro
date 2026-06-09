@@ -60,16 +60,31 @@ export interface MeteredLlmCallDeps {
   providerCostMultiplier?: (provider: ProviderId) => number;
   // 章节归因强校验钩子：带 chapterId 的调用必传，解析章节实属 project 与归因比对（DB 查询委托调用方，保持本层 DB 无关）。
   resolveChapterProjectId?: ResolveChapterProjectId;
+  // 用户时区解析钩子（注入式，同 resolveChapterProjectId）：返回 user.timezone（IANA 名），账期 period_month 按它对齐到「用户当月」。
+  // 缺省（未注入）回退 'Asia/Shanghai'（与 users.timezone DB 默认一致）；DB 查询委托调用方，本层保持 DB 无关。
+  resolveUserTimezone?: (ctx: Readonly<TenantContext>) => Promise<string>;
   // 注入时钟：算账期 period_month 用（不直接 new Date()，便于测试跨月）。
   clock: { now: () => Date };
   currency: CurrencyCode; // M1 'CNY'
 }
 
-// period_month：账期归属月的 1 日（YYYY-MM-01）。
-// M1 按 UTC 月对齐；按 user.timezone 对齐留后续（user.timezone 进 schema 后替换此处）。
-function resolvePeriodMonth(now: Date): string {
-  const yyyy = now.getUTCFullYear().toString().padStart(4, "0");
-  const mm = (now.getUTCMonth() + 1).toString().padStart(2, "0");
+// 账期 period_month 缺省时区：与 users.timezone DB 默认一致；钩子未注入或时区脏数据时回退到它。
+const PERIOD_FALLBACK_TIMEZONE = "Asia/Shanghai";
+
+// period_month：账期归属月的 1 日（YYYY-MM-01），按**用户时区**对齐（quota-billing §3）。
+// 用 Intl 把 now（UTC 瞬间）投影到用户时区的日历年月——例如 UTC+8 用户在 UTC 6-30 16:30 调用，
+// 本地已是 7-01，应归 7 月而非 UTC 的 6 月。非法 IANA 时区（DB 脏数据）回退默认时区，绝不让账期计算抛错阻断计费。
+function resolvePeriodMonth(now: Date, timeZone: string): string {
+  const format = (tz: string): Intl.DateTimeFormatPart[] =>
+    new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit" }).formatToParts(now);
+  let parts: Intl.DateTimeFormatPart[];
+  try {
+    parts = format(timeZone);
+  } catch {
+    parts = format(PERIOD_FALLBACK_TIMEZONE);
+  }
+  const yyyy = parts.find((p) => p.type === "year")?.value ?? "0000";
+  const mm = parts.find((p) => p.type === "month")?.value ?? "01";
   return `${yyyy}-${mm}-01`;
 }
 
@@ -159,7 +174,11 @@ export async function meteredLlmCall(
     deps.pricing,
     multiplierFn(result.providerUsed)
   );
-  const periodMonth = resolvePeriodMonth(deps.clock.now());
+  // 账期按用户时区对齐：解析 user.timezone（缺钩子回退默认时区），再把当前时刻投影到该时区取年月。
+  const timeZone = deps.resolveUserTimezone
+    ? await deps.resolveUserTimezone(tenantCtx)
+    : PERIOD_FALLBACK_TIMEZONE;
+  const periodMonth = resolvePeriodMonth(deps.clock.now(), timeZone);
 
   // 4) 短 tenant 事务：usage event + user/project bucket 原子写入。
   const usageEvent: LlmUsageEventInput = {

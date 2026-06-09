@@ -1,0 +1,149 @@
+/**
+ * ChapterRepository 的 PG 实现（§6.3）。状态迁移合法性由 service 先校验，本层只做带乐观锁的原子写。
+ * 三类乐观锁：updateChapterStatus 用主行 revision；saveDraft 用 draft_revision；publishGitRef 同条 UPDATE 校验三把锁。
+ */
+import { and, asc, eq, isNull, sql } from "drizzle-orm";
+import { z } from "zod";
+
+import type { ChapterId, PageQuery, ProjectId } from "../../context.ts";
+import { chapters } from "../../db/schema.ts";
+import type { DbTransaction } from "../../db/transaction.ts";
+import type { ChapterRecord } from "../../domain/records.ts";
+import type {
+  ChapterInsert,
+  ChapterPublishInput,
+  ChapterRecordPage,
+  ChapterRepository,
+  ChapterStatusTransition,
+  DraftSaveInput,
+  DraftSaveResult
+} from "../chapter-repository.ts";
+import { decodeCursor, encodeCursor, toPage } from "./cursor.ts";
+import { DraftRevisionConflictError } from "./errors.ts";
+import { requireRow } from "./mappers.ts";
+
+// 游标形状：chapter_number（章节列表按章号升序）。
+const ChapterCursorSchema = z.object({ n: z.number() });
+
+export class PgChapterRepository implements ChapterRepository {
+  constructor(private readonly tx: DbTransaction) {}
+
+  async listChapters(projectId: ProjectId, input: PageQuery): Promise<ChapterRecordPage> {
+    const conds = [eq(chapters.projectId, projectId), isNull(chapters.deletedAt)];
+    if (input.cursor !== undefined) {
+      const { n } = ChapterCursorSchema.parse(decodeCursor(input.cursor));
+      conds.push(sql`${chapters.chapterNumber} > ${n}`);
+    }
+    const rows = await this.tx
+      .select()
+      .from(chapters)
+      .where(and(...conds))
+      .orderBy(asc(chapters.chapterNumber))
+      .limit(input.limit + 1);
+    return toPage(rows, input.limit, (r): string => encodeCursor({ n: r.chapterNumber }));
+  }
+
+  async findChapterById(chapterId: ChapterId): Promise<ChapterRecord | null> {
+    const rows = await this.tx.select().from(chapters).where(eq(chapters.id, chapterId)).limit(1);
+    return rows[0] ?? null;
+  }
+
+  async insertChapter(input: ChapterInsert): Promise<ChapterRecord> {
+    const rows = await this.tx
+      .insert(chapters)
+      .values({
+        id: input.id,
+        tenantId: input.tenantId,
+        projectId: input.projectId,
+        volumeId: input.volumeId ?? null,
+        chapterNumber: input.chapterNumber,
+        title: input.title
+      })
+      .returning();
+    return requireRow(rows, "insertChapter");
+  }
+
+  async updateChapterStatus(input: ChapterStatusTransition): Promise<ChapterRecord | null> {
+    // 乐观锁：from_status + expectedRevision 同时匹配才更新，revision +1；不匹配返回 null（service 映射冲突）。
+    const rows = await this.tx
+      .update(chapters)
+      .set({ status: input.toStatus, revision: sql`${chapters.revision} + 1`, updatedAt: new Date() })
+      .where(
+        and(
+          eq(chapters.id, input.chapterId),
+          eq(chapters.status, input.fromStatus),
+          eq(chapters.revision, input.expectedRevision),
+          isNull(chapters.deletedAt)
+        )
+      )
+      .returning();
+    return rows[0] ?? null;
+  }
+
+  async saveDraft(input: DraftSaveInput): Promise<DraftSaveResult> {
+    const now = new Date();
+    const rows = await this.tx
+      .update(chapters)
+      .set({
+        draftContentTemp: input.draftContentTemp,
+        draftRevision: sql`${chapters.draftRevision} + 1`,
+        draftSessionId: input.draftSessionId,
+        draftUpdatedAt: now
+      })
+      .where(
+        and(
+          eq(chapters.id, input.chapterId),
+          eq(chapters.draftRevision, input.expectedDraftRevision),
+          isNull(chapters.deletedAt)
+        )
+      )
+      .returning({
+        chapterId: chapters.id,
+        draftRevision: chapters.draftRevision,
+        draftUpdatedAt: chapters.draftUpdatedAt
+      });
+    const row = rows[0];
+    if (row === undefined) {
+      // 接口无 null 档，草稿锁冲突只能抛错（service 映射 chapter.draft_revision_conflict）。
+      throw new DraftRevisionConflictError();
+    }
+    return {
+      chapterId: row.chapterId,
+      draftRevision: row.draftRevision,
+      draftUpdatedAt: row.draftUpdatedAt ?? now
+    };
+  }
+
+  async publishGitRef(input: ChapterPublishInput): Promise<ChapterRecord | null> {
+    // 三锁原子 UPDATE：revision + draft_revision + base git_ref 同时匹配才发布；同条 UPDATE 清空草稿。
+    // 任一不匹配返回 null，service 再读现状区分 revision_conflict / draft_revision_conflict / git_ref_conflict。
+    const baseGitRefCond =
+      input.expectedBaseGitRef === null
+        ? isNull(chapters.gitRef)
+        : eq(chapters.gitRef, input.expectedBaseGitRef);
+    const rows = await this.tx
+      .update(chapters)
+      .set({
+        gitRef: input.gitRef,
+        // 主行 revision 内部自增（与 updateChapterStatus 一致 + 对齐 eventstore-spec 发布流程的 revision++）：
+        // 不接受 caller 传入，杜绝传错跳号 / 回写同版本 / 污染 EventStore before-after revision 证据链。
+        revision: sql`${chapters.revision} + 1`,
+        draftContentTemp: null,
+        // 推进草稿锁：发布成功须使所有在途 saveDraft（持发布前 draft_revision）的乐观锁失效，
+        // 否则在途自动保存会把发布前旧草稿写回 draft_content_temp（草稿"诈尸"，lost update）。见契约 §6.3。
+        draftRevision: sql`${chapters.draftRevision} + 1`,
+        updatedAt: new Date()
+      })
+      .where(
+        and(
+          eq(chapters.id, input.chapterId),
+          eq(chapters.revision, input.expectedRevision),
+          eq(chapters.draftRevision, input.expectedDraftRevision),
+          baseGitRefCond,
+          isNull(chapters.deletedAt)
+        )
+      )
+      .returning();
+    return rows[0] ?? null;
+  }
+}
