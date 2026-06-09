@@ -41,13 +41,14 @@ export interface DraftSaveResult {
 }
 
 // publish：在同一条 UPDATE 内原子校验三把锁 + 清草稿（§6.3）；service 从 PublishChapterCommand 映射各 expected*。
+// 主行 revision 由本方法内部自增（revision+1，与 updateChapterStatus 一致），不外露 newRevision——
+// 版本号是乐观锁 / EventStore before-after 证据链来源，caller 传入易跳号 / 回写同版本 / 污染证据链。
 export interface ChapterPublishInput {
   chapterId: ChapterId;
   gitRef: string; // 新发布的 commit SHA
   expectedRevision: number; // 主行乐观锁，不匹配 → chapter.revision_conflict
   expectedDraftRevision: number; // 草稿锁，不匹配 → chapter.draft_revision_conflict
   expectedBaseGitRef: string | null; // 当前 git_ref 须等于 base，不匹配 → chapter.git_ref_conflict
-  newRevision: number; // 同条 UPDATE 推进主行 revision 并清空 draft_content_temp
 }
 
 export interface ChapterRepository {

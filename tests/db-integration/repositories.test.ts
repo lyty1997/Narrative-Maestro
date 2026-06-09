@@ -384,10 +384,11 @@ describe("A.05-5 Repository 运行时行为", () => {
         gitRef: "a".repeat(40),
         expectedRevision: 1,
         expectedDraftRevision: 2,
-        expectedBaseGitRef: null,
-        newRevision: 2
+        expectedBaseGitRef: null
       })
     );
+    // 主行 revision 由 repository 内部自增（1→2），不再由 caller 传 newRevision。
+    expect(published?.revision).toBe(2);
     expect(published?.draftRevision).toBe(3);
     expect(published?.draftContentTemp).toBeNull();
     // 关键断言：模拟发布前抢读到 draft_revision=2 的在途自动保存——必须冲突失败，不能把旧草稿写回。

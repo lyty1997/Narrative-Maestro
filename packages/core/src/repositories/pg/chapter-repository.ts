@@ -125,7 +125,9 @@ export class PgChapterRepository implements ChapterRepository {
       .update(chapters)
       .set({
         gitRef: input.gitRef,
-        revision: input.newRevision,
+        // 主行 revision 内部自增（与 updateChapterStatus 一致 + 对齐 eventstore-spec 发布流程的 revision++）：
+        // 不接受 caller 传入，杜绝传错跳号 / 回写同版本 / 污染 EventStore before-after revision 证据链。
+        revision: sql`${chapters.revision} + 1`,
         draftContentTemp: null,
         // 推进草稿锁：发布成功须使所有在途 saveDraft（持发布前 draft_revision）的乐观锁失效，
         // 否则在途自动保存会把发布前旧草稿写回 draft_content_temp（草稿"诈尸"，lost update）。见契约 §6.3。
