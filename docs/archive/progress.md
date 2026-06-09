@@ -2157,3 +2157,22 @@ codex 在已推 dev 上扫出 2 个问题，核对真相源后均成立，逐个
 
 证据：`test:db` 27/27 + `verify` 全绿。两者均非本轮 code review 引入（早期 wire DTO + 既有 publishGitRef 设计），codex 扫全分支才暴露。
 状态：2026-06-08 的 code review **11 commit 已推 origin/dev**；本 2 修（`bd711db` / `9307c6d`）待推。
+
+### 2026-06-09 | A.06 Hono 请求管线骨架（AXMI-34）
+
+主题：把 API「系统调用边界」封死——错误码 / trace / 日志契约 + AppError + 全局 onError + envelope，为 A.07 / A.08 复用打底。基础设施层（2 PD），不含业务 endpoint。
+
+完成内容（dev `18942ca`，未推）：
+- **决策**（用户确认）：logger 用 pino（成熟库）；auth-boundary / csrf 纯占位留 A.10。
+- **AppError**（`apps/api/src/lib/app-error.ts`）：在 shared 错误码 ABI 之上建行为，httpStatus 默认取 `ERROR_HTTP_STATUS[code]`；`ConflictError` 带 current 快照（去泛型，current: unknown）；logMessage 仅落日志不进响应。
+- **pino logger**（`lib/logger.ts`）：结构化 JSON 一行一事件（ts / level / event / request_id / trace_id），redact 脱敏；`request-context` middleware 生成 request_id（UUIDv7）+ trace_id（X-Trace-Id 优先 / 兜底）+ logger child，打 api.request_started / completed。
+- **全局 onError**（`middleware/error-handler.ts`）：AppError → `{error_code,params,request_id,trace_id}`(+409 current) + httpStatus；未预期 → system.unknown 500，日志记 stack 但响应不泄露内部。
+- **envelope helper**（`lib/response.ts`）：ok / okList（§1.4）；`app.ts` 固定 §4.1 管线顺序，/healthz 保持裸。
+- 契约 §4.3 落地说明 + 7 个 mock 测试（Hono `app.request()` 内存打：envelope / 错误码映射 / 409 current / 未预期脱敏 / trace 优先）。
+
+踩坑：
+- tests/ 直接 `import 'hono'` resolve 失败（pnpm 不 hoist，hono 只在 apps/api/node_modules）→ 加 hono 到**根 devDependencies**（测试基础设施依赖）。
+- `expect.stringMatching` 返回 any 触发 no-unsafe-assignment → 改 `JSON.stringify` + 正则验 UUID 字段（无 stringMatching / as / 新依赖）。
+- onError 日志 obj 里的 `message` 字段与 pino messageKey 撞（重复 JSON key）→ message 只由 msg 参数承载。
+
+证据：`pnpm verify` 五项全绿（64 tests，新增 A.06 7 条）。下游 A.07 service facade / A.08 业务 endpoint 复用本管线。
