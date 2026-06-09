@@ -1390,7 +1390,7 @@ interface ReviewReportSummary {
   round: 'textual';
   conclusion: 'pass' | 'needs_revision' | 'blocked';
   issues: Array<{
-    dimension: 'style' | 'pacing' | 'consistency_textual';
+    dimension: 'style' | 'character_behavior' | 'consistency_textual';
     severity: 'info' | 'minor' | 'major' | 'blocking';
     summary: string;
   }>;

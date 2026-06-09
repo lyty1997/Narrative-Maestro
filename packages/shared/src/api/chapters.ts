@@ -19,7 +19,7 @@ export const ReviewReportSummarySchema = z.object({
   conclusion: z.enum(["pass", "needs_revision", "blocked"]),
   issues: z.array(
     z.object({
-      dimension: z.enum(["style", "pacing", "consistency_textual"]),
+      dimension: z.enum(["style", "character_behavior", "consistency_textual"]),
       severity: z.enum(["info", "minor", "major", "blocking"]),
       summary: z.string().min(1).max(1_000)
     })
