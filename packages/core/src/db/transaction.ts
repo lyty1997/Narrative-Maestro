@@ -2,7 +2,8 @@
  * 事务 helper 与 Repository 工厂边界（§5 / §7.2）。
  *
  * 类型签名 + withTenantTransaction / withSystemTransaction 的 PG 实现（A.05-3）；Repository 工厂
- * （buildTenantDb / buildSystemDb）由 A.05-4 注入，幂等 UoW（withIdempotentUnitOfWork）的实现留 A.05-4。
+ * （buildTenantDb / buildSystemDb）由 A.05-4 注入；幂等 UoW（withIdempotentUnitOfWork）的实现见
+ * services/idempotent-uow.ts（A.07 service facade）。
  *
  * 核心约束：所有业务库访问都在 withTenantTransaction 内完成，事务里先 set_config 设 app.tenant_id/app.user_id
  * （RLS 上下文），再创建只绑定本事务的 Repository 工厂（TenantDb）。Repository 不再单独接收裸 db。
@@ -47,16 +48,34 @@ export type WithTenantTransaction = <T>(ctx: TenantContext, fn: TenantTransactio
 // withSystemTransaction（§5.3）。
 export type WithSystemTransaction = <T>(fn: SystemTransactionFn<T>) => Promise<T>;
 
-// 幂等 UoW 的 opts：CommandContext（operationType + idempotencyKey）+ service 算好的 requestHash。
-export type IdempotentCommandContext = CommandContext & { requestHash: string };
+// 幂等 UoW 选项（§7.2）：CommandContext（operationType + idempotencyKey）+ service 算好的 requestHash
+// + 成功落库所需描述（status 语义 / 资源标识 / 快照序列化器）。泛型 T = 业务回调返回的 domain 结果。
+export interface IdempotentUowOptions<T> extends CommandContext {
+  requestHash: string;
+  // 业务成功语义状态：资源新建=201 / 其余=200。写入幂等表 response_status；apps/api replay 时复用（meta 仍用当次请求）。
+  // 这是“业务成功语义”（是否新建资源）而非 HTTP method/route，故不违反 §8「HTTP 概念不进 service」。
+  successStatus: number;
+  resourceType: string; // 资源类型（如 "chapter"），审计/索引
+  resourceId: string; // 资源主键（service 写前已生成 UUIDv7）
+  // domain 结果 → 可持久化 JSON 快照的纯函数。A.08 注入 domain→wire 资源映射，使快照 JSON-safe 且 replay 业务一致；
+  // 注入而非 core 内写：core 不 import wire DTO（§2 分层），只调用调用方给的序列化器。
+  toSnapshot: (result: T) => unknown;
+}
 
-// withIdempotentUnitOfWork（§7.2）：begin/replay/conflict/in_progress 判定 + markSucceeded/Failed 由它统一拥有；
-// 回调只承载业务校验 + Repository 写 + eventStore.append（同一 PG 事务原子提交）。
+// withIdempotentUnitOfWork 的返回（§7.2）：首次执行带 domain 结果；命中重放带首次持久化的 status + 快照响应体。
+// 失败 replay(failed_final) / in_progress / conflict / 未预期错误 → 一律 throw（DomainError，由 apps/api 边界映射）。
+// apps/api 据 replayed 分流：首次 → domain→wire 映射；重放 → responseBody 直接作 wire 响应体（配当次 meta + responseStatus）。
+export type IdempotentOutcome<T> =
+  | { readonly replayed: false; readonly result: T }
+  | { readonly replayed: true; readonly responseStatus: number; readonly responseBody: unknown };
+
+// withIdempotentUnitOfWork（§7.2）：begin/replay/conflict/in_progress 判定 + markSucceeded/Failed 状态机由它统一拥有；
+// 业务回调只承载业务校验 + Repository 写 + eventStore.append（在成功路径 tx2 内与 markSucceeded 原子提交）。
 export type WithIdempotentUnitOfWork = <T>(
   ctx: TenantContext,
-  opts: IdempotentCommandContext,
+  opts: IdempotentUowOptions<T>,
   fn: TenantTransactionFn<T>
-) => Promise<T>;
+) => Promise<IdempotentOutcome<T>>;
 
 // ── A.05-3 PG 实现 ──────────────────────────────────────────────────────────
 

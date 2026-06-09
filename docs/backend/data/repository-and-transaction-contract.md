@@ -340,9 +340,9 @@ interface IdempotencyRepository {
 - `begin` 使用唯一约束 `(tenant_id, user_id, operation_type, idempotency_key)`。
 - 已存在且 `request_hash` 不同：返回 `conflict`，service 映射为 `request.idempotency_conflict`。
 - 已存在且 `processing` 未超时：返回 `in_progress`，service 映射为 `request.idempotency_in_progress`。
-- 已存在且 `succeeded`：replay `response_status` / `response_body`。
+- 已存在且 `succeeded`：replay 复现首次成功的**业务 payload + status 语义**（`response_status` + 持久化的资源快照 `response_body`，非完整 HTTP envelope），meta 用当次请求（业务一致，非逐字节相同）。
 - 已存在且 `failed_retryable` 且 hash 相同：允许重新进入 `processing`。
-- 已存在且 `failed_final`：replay 原失败响应。
+- 已存在且 `failed_final`：replay 复现首次的 `error_code` + status（`response_status`），meta 用当次请求。
 
 M1 processing 超时默认 15 分钟；`writer.generate` 可设 60 分钟。超时后同 key + 同 hash 可由 service 把记录重新置为 `processing` 并重试。
 
@@ -365,24 +365,33 @@ sha256(operationType + canonical_json(command_input))
 适用于 `PATCH project`、`POST chapter` 等主要副作用在 PG 内的操作：
 
 ```text
-withIdempotentUnitOfWork(ctx, { operationType, idempotencyKey, requestHash }, async (tx) => {
-  // 回调内只写业务逻辑：UoW 已在外层处理好 begin / replay / conflict / in_progress 判定
-  -> business repository writes        // service 组合一个或多个 Repository 单表写
-  -> eventStore.append                 // 与业务写入同一事务、同一方法相邻两步
-                                       //   append 内部自动：advisory_xact_lock(tenant_id, stream_id)
-                                       //                  + SELECT MAX(stream_revision)+1
-                                       //                  + INSERT
-                                       //   详见 eventstore-spec §7.1 写入归属 + §9.1 stream_revision 分配语义
-  // 返回业务结果；UoW 负责 markSucceeded
-})
-// 失败时 UoW 统一 markFailedFinal / markFailedRetryable，service 不手动处理幂等状态
+const outcome = await withIdempotentUnitOfWork(
+  ctx,
+  { operationType, idempotencyKey, requestHash, successStatus, resourceType, resourceId, toSnapshot },
+  async (tx) => {
+    // 回调只写业务逻辑：UoW 外层已处理 begin / replay / conflict / in_progress 判定
+    -> business repository writes        // service 组合一个或多个 Repository 单表写
+    -> eventStore.append                 // 与业务写入 + markSucceeded 同一事务（下述 tx2）相邻三步
+                                         //   append 内部自动：advisory_xact_lock(tenant_id, stream_id)
+                                         //                  + SELECT MAX(stream_revision)+1 + INSERT
+    return record                        // 返回 domain 结果；UoW 在 tx2 内 markSucceeded(toSnapshot(record))
+  }
+);
+// outcome：{ replayed:false, result } 首次执行 ｜ { replayed:true, responseStatus, responseBody } 重放命中
+// 失败 replay(failed_final) / in_progress / conflict / 未预期错误 → throw（apps/api 边界映射成 AppError）
 ```
 
 **stream_revision 分配规则**：service 不显式传 `stream_revision`，由 `eventStore.append` 在同事务内通过 advisory lock 串行化分配。业务回调里如果连续多个 `eventStore.append` 写同一 `stream_id`（如一次 publish 写 `chapter.published` + `chapter.status_changed` 两条），同事务内 advisory lock 可重入、`MAX+1` 自然递增，无须业务关心。
 
-**硬性约束（不是"尽量"）**：业务写入、`eventStore.append`、idempotency final 状态**必须**在同一个 PG transaction 内原子提交。若 `eventStore.append` 失败，整个事务回滚、业务行不落库——绝不允许出现"业务表更新成功但无对应事件"的中间态。
+**硬性约束（不是"尽量"）**：业务写入、`eventStore.append`、idempotency **成功**终态（`markSucceeded`）**必须**在同一个 PG transaction（下述 tx2）内原子提交（**失败**终态因业务回滚必然另起事务，见下“三事务结构”）。若 `eventStore.append` 失败，整个事务回滚、业务行不落库——绝不允许出现"业务表更新成功但无对应事件"的中间态。
 
 **职责切分（UoW vs Service）**：idempotency 的 `begin` / replay / conflict 判定 / `markSucceeded` / `markFailed` 状态机由 `withIdempotentUnitOfWork` 这个**统一 helper** 拥有，不在每个 service 方法里重复实现；Service Facade 的回调**只**承载业务校验 + Repository 写 + `eventStore.append`。这样 N 个 service 不再各抄一遍幂等样板，幂等与事务边界收敛到一处。
+
+**三事务结构 + opts 语义 + replay 一致性（A.07 落地）**：
+
+- **事务切分**：① `begin` 独立短事务提交（使 `processing` 标记 / 失败终态能在业务回滚后存活）→ ② 业务写 + `append` + `markSucceeded` 同一事务原子（即上文 tx2）→ ③ 业务回调抛错时另起事务 `markFailedFinal`（确定性业务拒绝，携 `error_code`）/ `markFailedRetryable`（未预期错误）。进程在 ②③ 之间崩溃则 `processing` 行留到 `expiresAt` 超时，由后续重试 reclaim。
+- **opts 字段**：`successStatus`（业务成功语义状态，create=201 / 其余=200）、`resourceType` / `resourceId`（资源标识，service 写前已生成 UUIDv7）、`toSnapshot(result)`（domain → 可持久化 JSON 快照的纯函数；A.08 注入 domain→wire 资源映射，使快照 JSON-safe，core 不 import wire DTO）。
+- **replay 一致性**：复现的是**业务 payload + status 语义**，`meta.request_id` / `trace_id` 用**当次** replay 请求（重放也要可观测、可 trace），故非逐字节相同。幂等表只存资源快照 + status + `error_code`，**不存完整 HTTP envelope / meta**。
 
 ### 7.3 跨存储写操作
 

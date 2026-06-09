@@ -2176,3 +2176,28 @@ codex 在已推 dev 上扫出 2 个问题，核对真相源后均成立，逐个
 - onError 日志 obj 里的 `message` 字段与 pino messageKey 撞（重复 JSON key）→ message 只由 msg 参数承载。
 
 证据：`pnpm verify` 五项全绿（64 tests，新增 A.06 7 条）。下游 A.07 service facade / A.08 业务 endpoint 复用本管线。
+
+### 2026-06-09 | A.07 service-facade 幂等 UoW（withIdempotentUnitOfWork + request_hash）
+
+主题：落地 A.08 endpoint 复用的地基——统一幂等 + Unit of Work 编排 helper，把 begin/replay/conflict/in_progress 判定 + markSucceeded/Failed 状态机收敛到一处，N 个 service 不再各抄一遍幂等样板。纯 PG 路径（不依赖 Gitea）；跨存储 project.create / chapter.publish 完整实现留 A.11 后。
+
+⚠️ 动手前澄清两处真相源冲突（用户拍板 + Codex 复核）：
+
+- **编号漂移**：memory + contract §4.3 + 我上轮收尾话称「A.07 = service facade」，但 implementation-plan §4.1 字面把 A.07 编号给了 NextAuth/Auth.js，service facade 实为 A.08 组成部分、无独立编号。用户确认先推 service-facade/UoW（口头仍叫 A.07）；修正我上轮 📌 的自相矛盾，并在 plan 标注编号现实。
+- **replay 一致性定义（Codex 关键修正）**：原「逐字节相同 replay」不严谨——`ok()` 每次从当次请求生成新 `meta.request_id/trace_id`。改为 **业务 payload + status 语义一致，meta 用当次 replay 请求**；幂等表只存资源快照 + status + error_code，**不存完整 HTTP envelope**。同步修 records.ts:179 / m1-api-contract:107 / contract §6.6 措辞。
+
+完成内容（core 代码 + 真相源对齐 + 测试）：
+
+- **三事务编排**（`services/idempotent-uow.ts`）：tx1 `begin` 独立提交（processing/失败终态在业务回滚后存活）→ tx2 业务写 + `append` + `markSucceeded` 同事务原子 → tx3 业务抛错另起事务 `markFailedFinal`(DomainError final) / `markFailedRetryable`(未预期)。tx3 best-effort，经 `onBackgroundError` 上报后吞次级失败，不掩盖原始业务错误。
+- **返回 `IdempotentOutcome<T>`**（`db/transaction.ts` 精化类型）：`{replayed:false,result}` 首次 ｜ `{replayed:true,responseStatus,responseBody}` 重放；in_progress/conflict/未预期 → throw。opts 加 successStatus/resourceType/resourceId/`toSnapshot`（A.08 注入 domain→wire 序列化器，core 不 import wire DTO）。
+- **computeRequestHash**（`services/request-hash.ts`）：sha256(op + canonical_json)，递归按 key 升序（字段顺序无关）、数组保序，node:crypto。
+- **DomainError**（`errors.ts`）：core 域错误携 shared ErrorCode + params + httpStatus + idempotencyFinal；apps/api 边界映射成 AppError。`IdempotencyInProgress/ConflictError` 子类。
+- 测试：request-hash 8 单元（进 verify）+ idempotent-uow 真 PG 5 矩阵（首次+重放 / conflict / in_progress / failed_final 重放 / failed_retryable 重执行）。
+
+踩坑：
+
+- `typeof value` 存进变量后 TS 不回头收窄 value，逼出 `as` 断言 → 改直接 `typeof value === ...` 就地收窄，消 `as`。
+- 测试里 `async () => { throw }` 触发 `require-await`（无 await）→ 改 `() => Promise.reject(err)`。
+
+证据：`pnpm verify`（72 单元，新增 8 request-hash）+ `pnpm test:db` 32 集成（新增 UoW 5/5）全绿。下游 A.08 endpoint 注入 wire mapper 消费本 helper。
+状态：A.06（`18942ca`/`a771879`/`409bca2`）已在 origin/dev；本 A.07 待提交。

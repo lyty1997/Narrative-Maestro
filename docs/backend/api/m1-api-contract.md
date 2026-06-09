@@ -104,7 +104,7 @@ failed_retryable -> processing | failed_final
 | 状态 | 行为 |
 |---|---|
 | `processing` | 第一次请求已进入业务执行；相同 key + hash 的并发 retry 返回 `409 request.idempotency_in_progress`。 |
-| `succeeded` | 服务端 replay 原成功响应：HTTP status、response body、resource_type、resource_id 必须来自 `idempotency_keys`。 |
+| `succeeded` | 服务端 replay 命中：复现**业务 payload + HTTP status 语义**——status、resource_type、resource_id 与首次成功一致，payload 来自 `idempotency_keys` 持久化的**资源快照**（非完整 HTTP envelope）。但 `meta.request_id` / `trace_id` 反映**当次** replay 请求，故是“业务一致”而非逐字节相同（重放也要可观测、可 trace）。 |
 | `failed_retryable` | 失败但允许同 key + 同 hash 重试，例如 Gitea 短暂不可用、网络超时；key 不算永久占用。 |
 | `failed_final` | 确定失败且不会产生成功 replay，例如业务规则拒绝；同 key + 同 hash 再来时 replay 原失败响应，用户发起新的写操作必须生成新 key。 |
 

@@ -1,0 +1,62 @@
+/**
+ * computeRequestHash 单元测试（§7.1）：纯函数，不连 PG。
+ * 核心性质：确定性、对象字段顺序无关、数组顺序敏感、operationType 参与、嵌套规范化、输出 64 hex。
+ */
+import { describe, expect, it } from "vitest";
+
+import { computeRequestHash } from "@narrative-maestro/core";
+
+describe("computeRequestHash（§7.1）", () => {
+  it("同 operationType + 同输入 → 同 hash（确定性）", () => {
+    const a = computeRequestHash("project.create", { title: "x", templateId: "xuanhuan" });
+    const b = computeRequestHash("project.create", { title: "x", templateId: "xuanhuan" });
+    expect(a).toBe(b);
+  });
+
+  it("对象字段书写顺序不影响 hash（canonical 按 key 升序）", () => {
+    const a = computeRequestHash("project.create", {
+      title: "x",
+      templateId: "xuanhuan",
+      autoAdvance: false
+    });
+    const b = computeRequestHash("project.create", {
+      autoAdvance: false,
+      templateId: "xuanhuan",
+      title: "x"
+    });
+    expect(a).toBe(b);
+  });
+
+  it("嵌套对象同样按 key 规范化", () => {
+    const a = computeRequestHash("chapter.create", { meta: { a: 1, b: 2 }, n: 3 });
+    const b = computeRequestHash("chapter.create", { n: 3, meta: { b: 2, a: 1 } });
+    expect(a).toBe(b);
+  });
+
+  it("数组顺序是语义的一部分 → 不同顺序产出不同 hash", () => {
+    const a = computeRequestHash("chapter.create", { tags: ["x", "y"] });
+    const b = computeRequestHash("chapter.create", { tags: ["y", "x"] });
+    expect(a).not.toBe(b);
+  });
+
+  it("operationType 参与 hash → 同输入不同操作产出不同 hash", () => {
+    const input = { id: "1" };
+    expect(computeRequestHash("project.create", input)).not.toBe(computeRequestHash("project.update", input));
+  });
+
+  it("undefined 属性不参与（与缺省该属性等价）", () => {
+    const a = computeRequestHash("project.create", { title: "x", volumeId: undefined });
+    const b = computeRequestHash("project.create", { title: "x" });
+    expect(a).toBe(b);
+  });
+
+  it("null 与缺省不等价（null 是显式值）", () => {
+    const a = computeRequestHash("chapter.create", { ruleId: null });
+    const b = computeRequestHash("chapter.create", {});
+    expect(a).not.toBe(b);
+  });
+
+  it("输出为 64 位小写 hex（sha256）", () => {
+    expect(computeRequestHash("project.create", { title: "x" })).toMatch(/^[0-9a-f]{64}$/);
+  });
+});
