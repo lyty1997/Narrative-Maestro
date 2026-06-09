@@ -239,6 +239,7 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   描述：在现有 `/healthz` 基础上补 `request_id` / `trace_id` middleware、结构化 JSON logger、HTTP status / `error_code` / 状态枚举分层、`AppError(code, params, httpStatus, logMessage?)`、全局 `app.onError`，并按 `backend/data/repository-and-transaction-contract.md` 固定 Hono 请求管线顺序。
   依赖：M1.A.01
   DoD：成功响应包裹 `data/meta`；错误响应只含 `error_code` / `params` / `request_id` / `trace_id`；HTTP status、业务 status、SSE stage / completion_status 不混用；后端日志含 `api.request_started/completed/failed`；非 GET / HEAD 写请求在 parse 后计算 `request_hash` 并交给 service facade 处理幂等；不把中文 logMessage 返回前端。
+  📌 边界注（2026-06-09）：上行“`request_hash` + service facade 处理幂等”子项物理上依赖 zod parse 后的规范化 domain 量，实际落地在 **A.07**（service facade begin/replay/complete/fail）+ **A.08**（zod parse + wire→domain），A.06 仅在请求管线留位置（见 `backend/data/repository-and-transaction-contract.md §4.3` 占位决策）。**A.06 自身验收不含该子项**，勿据此判 A.06 未完成。
   风险：完整 i18n 后移，但错误码稳定与 API 不返回中文从本任务开始强制。
 
 - [ ] **M1.A.07** NextAuth/Auth.js 接入边界 + 默认 tenant bootstrap（2 PD）
