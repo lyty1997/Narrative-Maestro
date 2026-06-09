@@ -461,30 +461,41 @@ interface CommandContext {
 
 所有写 service 方法统一签名 `(ctx: TenantContext, requestContext: RequestContext, command: <DomainCommand>, opts: CommandContext): Promise<IdempotentOutcome<DomainRecord>>`；入参均为 domain 形状，返回 **IdempotentOutcome**（§7.2）而非裸 record——service 内部用 command 算 `requestHash` + 组装 UoW opts 调 `withIdempotentUnitOfWork`，replay 命中时只有持久化 snapshot、无 domain result，故必须透出 outcome 由 handler 据 `replayed` 分流。wire↔domain 映射在 `apps/api` 边界完成（见 §2 `mappers/` 与 §6.1）。
 
-> 📌 A.07 落地后置：`services/project-service.ts` / `chapter-service.ts` 现存的 interface stub 仍写 `Promise<ProjectRecord>` / `Promise<ChapterRecord>`（A.03 留），与上行 outcome 签名 + §4.2 模板的裸 record 形态将在 **A.08 实现 service 时统一改造**（A.08 同时落 core `DomainError` → `AppError` 的边界 translator）。A.07 只交付 `withIdempotentUnitOfWork` + `computeRequestHash` helper 本体（纯 PG 路径），不含 §8.1–§8.4 具体实现、§7.3 跨存储（Gitea，留 A.11）、§7.4 SSE。
+> 📌 A.08 落地进度（2026-06-09，切片 1「核心 service 层」）：`services/project-service.ts` / `chapter-service.ts` 已从 interface stub 改为工厂实现（`createProjectService(deps)` / `createChapterService(deps)`），写方法签名统一改为返回 `IdempotentOutcome<DomainRecord>`，真 PG 集成测试覆盖。本切片落地：ProjectService `createProject`(UoW) / `listProjects` / `getProject` / `patchProject` / `deleteProject`，ChapterService `createChapter`(UoW) / `getChapter` / `listChapters`。
+>
+> **仍顺延（切片 2，gated on A.07-字面 Auth.js）**：Hono 路由接线 + `DomainError → AppError` 边界 translator + wire mapper（真 `toSnapshot`）——它们都需 `TenantContext` 来自 Auth.js session。`publish`（§8.3）跨存储 Gitea commit 留 **A.11**；`ensureDefaultTenant`（§8.4）随 Auth boundary 留 **A.07-字面**；SSE `generate` / `review`（§7.4）留 **B.04 / B.05**。
+>
+> **编号澄清**：本节工作流口头称「A.07 service facade」，但 `implementation-plan.md §4.1` 字面把 A.07 编号给了 NextAuth/Auth.js；service facade 实为 A.08 组件。A.07 阶段只先行交付了 `withIdempotentUnitOfWork` + `computeRequestHash` helper 本体（纯 PG），本 A.08 切片在其上建 service 层。
 
 ### 8.1 ProjectService.createProject
 
 职责（idempotency 状态机由 `withIdempotentUnitOfWork` 承担，本方法不手动 begin / mark；见 §7.2 / §7.3 职责切分）：
 
-1. 生成 `project_id` 和 `git_repo_path`。
-2. 同步调用 `GiteaClient.createRepo(git_repo_path)`（跨存储外部副作用，走 §7.3 的"先建仓 → 后 PG"顺序）。
-3. 在 UoW 回调的 PG transaction 内写 `projects`、append EventStore `project.created`。
-4. 返回 `ProjectRecord`（domain）；由 `apps/api` 边界映射为 `ProjectResource` 时剔除内部 `git_repo_path`；`markSucceeded` 与失败兜底由 UoW 完成。
+1. 生成 `project_id`（UUIDv7）与确定性 `git_repo_path = repos/{project_id}`（纯计算，不需调外部）。
+2. 调 `withIdempotentUnitOfWork(ctx, opts, fn)`；`opts` 由 service 组装：`requestHash = computeRequestHash("project.create", command)`、`successStatus = 201`、`resourceType = "project"`、`resourceId = project_id`、`toSnapshot`（domain→wire 序列化器，构造期注入，core 不 import wire DTO）。
+3. 在 UoW 回调 `fn`（tx2）内按序：① `gitRepoProvisioner.createRepo({ gitRepoPath })`（跨存储外部副作用）→ ② `insertProject` → ③ append EventStore `project.created`。`markSucceeded` 在同一 tx2 由 UoW 完成。
+4. 返回 `IdempotentOutcome<ProjectRecord>`；apps/api 据 `replayed` 分流（首次 domain→wire 映射剔除内部 `git_repo_path`，重放直接用 snapshot）。
 
-`ProjectRepository.insertProject` 不能自己调用 Gitea；Gitea 是 service facade 的外部依赖。
+**跨存储顺序与幂等（§1.3b / §7.3）**：tx1（begin）已先于 tx2 独立提交 `processing` 幂等行，故 `createRepo` 这个外部副作用发生在「幂等行已持久化」之后，满足"先持久化幂等行、再做副作用"。代价：`createRepo` 在 tx2（PG 事务）内执行，事务在 Gitea HTTP 调用期间保持打开——M1 单用户低并发可接受；若 A.11/M2 实测 Gitea 时延占用 app 池连接成为问题，再把建仓移到 tx1 与 tx2 之间的钩子（需扩展 UoW helper）。**要求 A.11 的 `createRepo` 幂等**（create-or-get）：tx2 在 createRepo 成功后若 `insertProject`/append 失败回滚，Gitea 仓会留作孤儿；同 key+hash 重试会 reclaim → 重入 tx2 → 再次 `createRepo`，故必须可重复调用不报错。
+
+**唯一冲突**：同租户未删除项目 `title` 唯一由 `projects_tenant_title_active_idx` 强制。`insertProject` 命中 23505 → 抛 `RepositoryConflictError("project.title_conflict")`；service 在 `fn` 内捕获并转 `DomainError("project.title_conflict", { params:{ title } })`（`idempotencyFinal=true`）→ UoW `markFailedFinal`，同 key+hash 重放原 409（语义正确：重试同请求仍冲突；不同 key 是新意图，应另出 409）。`ProjectRepository.insertProject` 不能自己调用 Gitea；建仓是 service facade 的外部依赖。
+
+> 📌 本切片用注入的 `GitRepoProvisioner` 端口（`services/git-repo-provisioner.ts`），测试注入 fake（瞬时成功）；真实 Gitea adapter = **A.11**。
 
 ### 8.2 ChapterService.createChapter
 
-职责：
+职责（同样走 `withIdempotentUnitOfWork` → 返回 `IdempotentOutcome<ChapterRecord>`，`successStatus=201` / `resourceType="chapter"`）：
 
-1. 校验项目属于当前 tenant。
-2. 校验章节号唯一和标题边界。
-3. PG transaction 内写 `chapters`、EventStore `chapter.created`、idempotency success。
+1. 校验项目属于当前 tenant：`fn` 内 `findProjectById(projectId)` 命中 null（RLS + service 双保险）→ `DomainError("project.not_found")`。
+2. tx2 内写 `chapters`、append EventStore `chapter.created`。章节号唯一由 `chapters_tenant_project_number_active_idx` 强制：`insertChapter` 命中 23505 → `RepositoryConflictError("chapter.number_conflict")`；service 转 `DomainError("chapter.number_conflict", { params:{ chapter_number } })`（final）→ UoW `markFailedFinal`。
+
+> 📌 `ruleId` 校验顺延：契约本意是「`ruleId` 存在时校验规则属本租户，否则 `rule.not_found`」，但 A.05 未建 `RuleRepository`（rules 表无对应仓）。本切片 `createChapter` 接受 `ruleId` 但**不校验**（M1 测试与主路径 `ruleId=null`）；`rule.not_found` 校验随 RuleRepository 落地后补。
 
 ### 8.3 ChapterService.publish
 
-职责：
+> 📌 顺延 **A.11**：publish 需 Gitea commit（跨存储「先建 commit → 后 PG」，§7.3）+ `chapter_versions` 登记，依赖 Gitea client 未就绪。`ChapterRepository.publishGitRef`（三把锁原子 UPDATE）已在 A.05 备好，等 A.11 的 Gitea client 接通即可组装。interface 暂保留方法签名但不实现。
+
+职责（A.11 实现）：
 
 1. 校验 `draft_revision` / `chapter_revision` / `git_ref`。
 2. 调 Gitea commit 或复用 content_hash 对应 commit。
@@ -492,7 +503,9 @@ interface CommandContext {
 
 ### 8.4 AuthService.ensureDefaultTenant
 
-职责：
+> 📌 顺延 **A.07-字面（Auth.js）**：本方法是 Auth boundary 在解析 session 后的消费方（`m1-api-contract §1.3a`），随 Auth.js 接入一起落地。`TenantRepository.insertTenantWithOwner`（A.05）已备好底层写入；本切片不实现 service 包装。
+
+职责（A.07-字面实现）：
 
 1. 在事务内按 user 维度加短事务锁或等价机制。
 2. 查 owner membership。
@@ -500,6 +513,11 @@ interface CommandContext {
 4. 返回 `TenantContext`。
 
 该方法不走 HTTP `Idempotency-Key`，但必须数据库幂等。
+
+### 8.5 读方法与非幂等写（PATCH / DELETE）
+
+- **读**（`listProjects` / `getProject` / `getChapter` / `listChapters`）：直接 `withTenantTransaction`（无幂等、无 append）。`get*` 命中 null → `DomainError("*.not_found")`；`listChapters` 先 `findProjectById` 校验 project 属租户，跨租户表现为 404。
+- **PATCH / DELETE**（`patchProject` / `deleteProject`）：§7.2 未要求 `Idempotency-Key`，故**不走 `withIdempotentUnitOfWork`**，直接 `withTenantTransaction` 内更新 + append（`project.metadata_updated` / `project.deleted`），返回 domain record（非 `IdempotentOutcome`）。`updateProjectMetadata` / `softDeleteProject` 命中 null → `DomainError("project.not_found")`；patch 改名命中 title 唯一冲突同 §8.1 映射 `project.title_conflict`。
 
 ---
 

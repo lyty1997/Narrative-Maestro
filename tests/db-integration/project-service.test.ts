@@ -1,0 +1,192 @@
+/**
+ * A.08 ProjectService 真 PG 集成矩阵：在真库上验证 create(UoW)/list/get/patch/delete 的契约行为。
+ * 需 docker PG + db:migrate + db:roles；用 `pnpm test:db` 跑。每个用例造全新 tenant 自隔离。
+ *
+ * 覆盖：① createProject 首次落库 + 同 key 同 hash 重放（不重复执行、createRepo 不再调）
+ *      ② title 唯一冲突 → DomainError(final) 不落库 + 重放原 409 错误体
+ *      ③ getProject 跨租户 / 不存在 → project.not_found ④ patchProject 改名 + 软删后 not_found
+ *      ⑤ deleteProject 软删幂等（再删 not_found）⑥ listProjects 分页。
+ */
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+import {
+  buildSystemDb,
+  buildTenantDb,
+  createDbClient,
+  createIdempotentUnitOfWork,
+  createPgTransactions,
+  createProjectService,
+  DomainError,
+  loadDbPoolConfigFromEnv
+} from "@narrative-maestro/core";
+import type {
+  CommandContext,
+  CreateProjectCommand,
+  DbClient,
+  GitRepoProvisioner,
+  ProjectRecord,
+  ProjectService,
+  RequestContext,
+  TenantContext,
+  WithSystemTransaction
+} from "@narrative-maestro/core";
+import type { OperationType } from "@narrative-maestro/shared";
+import { createUuidV7 } from "@narrative-maestro/shared";
+
+let client: DbClient;
+let withSystemTransaction: WithSystemTransaction;
+let service: ProjectService;
+
+// fake 建仓端口（真实 Gitea = A.11）：记录调用次数，验证 replay 时 fn 不再跑故不再建仓。
+const createRepo = vi.fn(() => Promise.resolve());
+const provisioner: GitRepoProvisioner = { createRepo };
+
+// 注入的快照序列化器（A.08 路由会注入真实 domain→wire mapper）：产出 JSON-safe 资源快照。
+const toProjectSnapshot = (p: ProjectRecord): unknown => ({ id: p.id, title: p.title, status: p.status });
+
+beforeAll(async () => {
+  client = await createDbClient(loadDbPoolConfigFromEnv(process.env));
+  const tx = createPgTransactions({ client, buildTenantDb, buildSystemDb });
+  withSystemTransaction = tx.withSystemTransaction;
+  const { withIdempotentUnitOfWork } = createIdempotentUnitOfWork({
+    withTenantTransaction: tx.withTenantTransaction
+  });
+  service = createProjectService({
+    withTenantTransaction: tx.withTenantTransaction,
+    withIdempotentUnitOfWork,
+    gitRepoProvisioner: provisioner,
+    toProjectSnapshot
+  });
+});
+
+beforeEach(() => {
+  createRepo.mockClear();
+});
+
+afterAll(async () => {
+  await client.close();
+});
+
+// 造 user（裸 SQL）+ tenant（走 repo），返回 TenantContext。
+async function seedTenant(): Promise<TenantContext> {
+  const userId = createUuidV7();
+  const tenantId = createUuidV7();
+  await client.system`insert into users (id, email) values (${userId}, ${`${userId}@test.local`})`;
+  await withSystemTransaction((sys) =>
+    sys.tenants.insertTenantWithOwner({
+      id: tenantId,
+      name: `t-${tenantId.slice(0, 8)}`,
+      ownerUserId: userId
+    })
+  );
+  return { tenantId, userId };
+}
+
+function mkReq(): RequestContext {
+  return { requestId: createUuidV7(), traceId: createUuidV7(), startedAt: new Date() };
+}
+function mkCmd(title: string): CreateProjectCommand {
+  return { title, templateId: "xuanhuan", guidanceLevel: "balanced", autoAdvance: false };
+}
+// 每次新 key（同一次写操作的 retry 才复用）；operationType 即幂等作用域。
+function mkOpts(operationType: OperationType): CommandContext {
+  return { operationType, idempotencyKey: `${operationType}:${createUuidV7()}` };
+}
+
+describe("A.08 ProjectService 真 PG", () => {
+  it("createProject 首次落库 + 同 key 同 hash 重放命中（业务只发生一次，createRepo 不再调）", async () => {
+    const ctx = await seedTenant();
+    const opts = mkOpts("project.create");
+
+    const out1 = await service.createProject(ctx, mkReq(), mkCmd("我的书"), opts);
+    if (out1.replayed) throw new Error("期望首次执行（replayed=false）");
+    expect(out1.result.tenantId).toBe(ctx.tenantId);
+    expect(out1.result.status).toBe("INSPIRATION");
+    expect(out1.result.gitRepoPath).toBe(`repos/${out1.result.id}`);
+    expect(createRepo).toHaveBeenCalledOnce();
+
+    // 重放：同 opts（同 key）+ 同 command（同 hash）→ 命中首次快照，fn 不再跑。
+    const out2 = await service.createProject(ctx, mkReq(), mkCmd("我的书"), opts);
+    expect(out2.replayed).toBe(true);
+    if (out2.replayed) {
+      expect(out2.responseStatus).toBe(201);
+      expect(out2.responseBody).toEqual({ id: out1.result.id, title: "我的书", status: "INSPIRATION" });
+    }
+    expect(createRepo).toHaveBeenCalledOnce(); // 仍只 1 次
+    const page = await service.listProjects(ctx, { limit: 50 });
+    expect(page.items.length).toBe(1);
+  });
+
+  it("title 唯一冲突 → DomainError(final) 不落库；同 key 重放原 409 错误体", async () => {
+    const ctx = await seedTenant();
+    await service.createProject(ctx, mkReq(), mkCmd("重名"), mkOpts("project.create"));
+
+    const optsDup = mkOpts("project.create"); // 不同 key、同标题
+    await expect(service.createProject(ctx, mkReq(), mkCmd("重名"), optsDup)).rejects.toBeInstanceOf(
+      DomainError
+    );
+    const page = await service.listProjects(ctx, { limit: 50 });
+    expect(page.items.length).toBe(1); // 冲突未落第二行
+
+    const replay = await service.createProject(ctx, mkReq(), mkCmd("重名"), optsDup);
+    expect(replay.replayed).toBe(true);
+    if (replay.replayed) {
+      expect(replay.responseStatus).toBe(409);
+      expect(replay.responseBody).toEqual({
+        error_code: "project.title_conflict",
+        params: { title: "重名" }
+      });
+    }
+  });
+
+  it("getProject：不存在 / 跨租户 → project.not_found", async () => {
+    const ctxA = await seedTenant();
+    const ctxB = await seedTenant();
+    const out = await service.createProject(ctxA, mkReq(), mkCmd("A 的书"), mkOpts("project.create"));
+    if (out.replayed) throw new Error("应首次执行");
+
+    await expect(service.getProject(ctxA, out.result.id)).resolves.toMatchObject({ id: out.result.id });
+    // 跨租户用裸 ID 读 → RLS 返 null → not_found
+    await expect(service.getProject(ctxB, out.result.id)).rejects.toBeInstanceOf(DomainError);
+    // 随机不存在 ID
+    await expect(service.getProject(ctxA, createUuidV7())).rejects.toBeInstanceOf(DomainError);
+  });
+
+  it("patchProject 改名生效；不存在 → not_found", async () => {
+    const ctx = await seedTenant();
+    const out = await service.createProject(ctx, mkReq(), mkCmd("旧名"), mkOpts("project.create"));
+    if (out.replayed) throw new Error("应首次执行");
+
+    const patched = await service.patchProject(ctx, mkReq(), out.result.id, { title: "新名" });
+    expect(patched.title).toBe("新名");
+    await expect(service.patchProject(ctx, mkReq(), createUuidV7(), { title: "x" })).rejects.toBeInstanceOf(
+      DomainError
+    );
+  });
+
+  it("deleteProject 软删后 getProject not_found；再删 not_found（幂等）", async () => {
+    const ctx = await seedTenant();
+    const out = await service.createProject(ctx, mkReq(), mkCmd("待删"), mkOpts("project.create"));
+    if (out.replayed) throw new Error("应首次执行");
+
+    await service.deleteProject(ctx, mkReq(), out.result.id);
+    await expect(service.getProject(ctx, out.result.id)).rejects.toBeInstanceOf(DomainError);
+    const page = await service.listProjects(ctx, { limit: 50 });
+    expect(page.items.length).toBe(0); // 软删项目不在列表
+    await expect(service.deleteProject(ctx, mkReq(), out.result.id)).rejects.toBeInstanceOf(DomainError);
+  });
+
+  it("listProjects 分页：limit=1 给 nextCursor，续页取下一条", async () => {
+    const ctx = await seedTenant();
+    await service.createProject(ctx, mkReq(), mkCmd("书一"), mkOpts("project.create"));
+    await service.createProject(ctx, mkReq(), mkCmd("书二"), mkOpts("project.create"));
+
+    const p1 = await service.listProjects(ctx, { limit: 1 });
+    expect(p1.items.length).toBe(1);
+    const cursor = p1.nextCursor;
+    if (cursor === null) throw new Error("期望 limit=1 时有 nextCursor");
+    const p2 = await service.listProjects(ctx, { limit: 1, cursor });
+    expect(p2.items.length).toBe(1);
+    expect(p2.items[0]?.id).not.toBe(p1.items[0]?.id);
+  });
+});

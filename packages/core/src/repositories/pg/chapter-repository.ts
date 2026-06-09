@@ -19,7 +19,7 @@ import type {
   DraftSaveResult
 } from "../chapter-repository.ts";
 import { decodeCursor, encodeCursor, toPage } from "./cursor.ts";
-import { DraftRevisionConflictError } from "./errors.ts";
+import { DraftRevisionConflictError, isUniqueViolation, RepositoryConflictError } from "./errors.ts";
 import { requireRow } from "./mappers.ts";
 
 // 游标形状：chapter_number（章节列表按章号升序）。
@@ -49,18 +49,27 @@ export class PgChapterRepository implements ChapterRepository {
   }
 
   async insertChapter(input: ChapterInsert): Promise<ChapterRecord> {
-    const rows = await this.tx
-      .insert(chapters)
-      .values({
-        id: input.id,
-        tenantId: input.tenantId,
-        projectId: input.projectId,
-        volumeId: input.volumeId ?? null,
-        chapterNumber: input.chapterNumber,
-        title: input.title
-      })
-      .returning();
-    return requireRow(rows, "insertChapter");
+    try {
+      const rows = await this.tx
+        .insert(chapters)
+        .values({
+          id: input.id,
+          tenantId: input.tenantId,
+          projectId: input.projectId,
+          volumeId: input.volumeId ?? null,
+          chapterNumber: input.chapterNumber,
+          title: input.title
+        })
+        .returning();
+      return requireRow(rows, "insertChapter");
+    } catch (err) {
+      // 同租户同项目未删除章节 chapter_number 唯一（chapters_tenant_project_number_active_idx）；
+      // 命中 → 稳定冲突码，service 转 DomainError("chapter.number_conflict")。
+      if (isUniqueViolation(err, "chapters_tenant_project_number_active_idx")) {
+        throw new RepositoryConflictError("chapter.number_conflict", "章节号在同项目下已存在");
+      }
+      throw err;
+    }
   }
 
   async updateChapterStatus(input: ChapterStatusTransition): Promise<ChapterRecord | null> {

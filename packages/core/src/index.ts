@@ -21,6 +21,7 @@ export * from "./repositories/pg/index.ts";
 export * from "./errors.ts";
 export * from "./services/request-hash.ts";
 export * from "./services/idempotent-uow.ts";
+export * from "./services/git-repo-provisioner.ts";
 export * from "./services/project-service.ts";
 export * from "./services/chapter-service.ts";
 export * from "./services/auth-service.ts";

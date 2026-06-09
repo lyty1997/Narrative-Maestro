@@ -2201,3 +2201,26 @@ codex 在已推 dev 上扫出 2 个问题，核对真相源后均成立，逐个
 
 证据：`pnpm verify`（72 单元，新增 8 request-hash）+ `pnpm test:db` 32 集成（新增 UoW 5/5）全绿。下游 A.08 endpoint 注入 wire mapper 消费本 helper。
 状态：A.06（`18942ca`/`a771879`/`409bca2`）已在 origin/dev；本 A.07 待提交。
+
+### 2026-06-09 | A.08 切片 1：Project/Chapter 核心 service 层（纯 PG，端口注入 Gitea）
+
+主题：在 A.07 UoW helper + A.05 PG repo 之上建 Project/Chapter 业务 service 层。完整 A.08（HTTP API + 同步建仓 + session 推 TenantContext）依赖 A.07-字面（Auth.js）+ A.11（Gitea client），二者未就绪 → 切片：本轮只交付**完全不被上游阻塞、能独立真 PG 出证据**的核心 service 层；Hono 路由 + dev-auth 缝 + `DomainError→AppError` translator 顺延 Auth.js 后（用户选「甲方案：核心优先」，且 service 层是永久层、非返工的两遍）。
+
+完成内容：
+
+- **ProjectService**（`services/project-service.ts`，工厂 `createProjectService(deps)`）：createProject(UoW→`IdempotentOutcome`) / listProjects / getProject / patchProject / deleteProject。
+- **ChapterService**（`services/chapter-service.ts`）：createChapter(UoW) / getChapter / listChapters；**publish 顺延 A.11**（需 Gitea commit，interface 保留、impl reject）。
+- **GitRepoProvisioner 端口**（`services/git-repo-provisioner.ts`）：project.create 建仓注入式，UoW tx2 内先建仓再写 PG（tx1 已提交幂等行，满足 §1.3b「先持久化幂等行再做副作用」）；真实 Gitea = A.11，要求其 createRepo 幂等（孤儿仓重试可重入）。
+- **PG repo 唯一冲突映射**：`isUniqueViolation`（23505 + 约束名，兼容 postgres.js 直抛 / Drizzle cause 包裹）；insertProject / insertChapter 命中 title / number 唯一索引 → `RepositoryConflictError(code)` → service 转 `DomainError(final)` → UoW markFailedFinal（同 key+hash 重放原 409）。
+- **签名演进**：service 写方法从 `Promise<Record>`（A.03 stub）改为 `Promise<IdempotentOutcome>`；契约 §8 同步（+顺延项标注 publish→A.11 / ensureDefaultTenant→A.07-字面 / 路由+translator→Auth.js 后）；axmi32 契约 demo 测试随签名演进更新。
+- 读校验 tenant：get* 命中 null / 软删 / 跨租户 → `*.not_found`；listChapters 先校验 project 属租户（跨租户 404 而非空列表）。PATCH / DELETE 无 Idempotency-Key → 不走 UoW，直接 withTenantTransaction + append。
+
+踩坑：
+
+- service 外层方法用**非 async**（直接 return 事务 helper 的 promise），async 逻辑放回调内 → 规避本项目启用的 `require-await`。
+- `prefer-optional-chain`：`x === null || x.y !== null` → 改 `x?.y === null` 正向判定，既过 lint 又让 TS 把 x 收窄为非空。
+- 改 ProjectService 签名后 A.03 留的 `axmi32-type-contract.test.ts` 引用旧返回形态炸 → 更新参考 mock（补齐 5 方法 + IdempotentOutcome 解包）；契约测试本就该跟签名走。
+- exactOptionalPropertyTypes：分页 `cursor: x ?? undefined` 不允许显式 undefined → guard 收窄成 string 再传。
+
+证据：`pnpm verify` 72 单元 + `pnpm test:db` 44 集成（新增 ProjectService 6 + ChapterService 6）全绿。
+状态：本 A.08 切片 1 待提交（dev）。下一步：A.07-字面（Auth.js）/ A.11（Gitea）就绪后接 Hono 路由 + `DomainError→AppError` translator + wire mapper。

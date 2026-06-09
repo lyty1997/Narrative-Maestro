@@ -1,20 +1,186 @@
 /**
- * ProjectService facade（§8.1）。入参/出参均为 domain；wire↔domain 映射在 apps/api 边界（F6/F7）。
- * 幂等状态机由 withIdempotentUnitOfWork 承担，本接口方法不手动 begin/mark（§7.2 职责切分）。
+ * ProjectService facade（§8.1 / §8.5）的工厂实现。
+ *
+ * 分层：入参/出参均为 domain（ProjectRecord / *Command）；wire↔domain 映射在 apps/api 边界（F6/F7），故本文件不 import wire DTO。
+ * 幂等 + Unit of Work 由 withIdempotentUnitOfWork 承担（§7.2），create 不手动 begin/mark；PATCH/DELETE 无 Idempotency-Key（§8.5），直接走 withTenantTransaction。
+ *
+ * 关键约束：所有库访问都在事务回调里完成（RLS 上下文已由 withTenantTransaction 注入）；
+ * 外层方法刻意非 async、直接 return 事务 helper 的 promise——业务逻辑在回调内，避免「async 却无 await」。
  */
-import type { CommandContext, ProjectId, RequestContext, TenantContext } from "../context.ts";
-import type { CreateProjectCommand } from "../domain/commands.ts";
+import { createUuidV7 } from "@narrative-maestro/shared";
+
+import type {
+  CommandContext,
+  Page,
+  PageQuery,
+  ProjectId,
+  RequestContext,
+  TenantContext
+} from "../context.ts";
+import type {
+  IdempotentOutcome,
+  WithIdempotentUnitOfWork,
+  WithTenantTransaction
+} from "../db/transaction.ts";
+import type { CreateProjectCommand, PatchProjectCommand } from "../domain/commands.ts";
 import type { ProjectRecord } from "../domain/records.ts";
+import { DomainError } from "../errors.ts";
+import { RepositoryConflictError } from "../repositories/pg/errors.ts";
+import type { GitRepoProvisioner } from "./git-repo-provisioner.ts";
+import { computeRequestHash } from "./request-hash.ts";
+
+// M1 项目月度成本默认上限：¥30 = 30_000_000 microunits（cross-cutting/quota-billing）；wire 省略该字段时用此默认。
+const DEFAULT_MONTHLY_COST_LIMIT_MICROUNITS = 30_000_000;
 
 export interface ProjectService {
-  // 创建项目：生成 project_id + git_repo_path → Gitea createRepo（跨存储）→ UoW 回调内写 projects + append project.created。
+  // 创建项目：UoW 回调内先建仓（端口）→ 写 projects → append project.created；返回 IdempotentOutcome（首次=record，重放=snapshot）。
   createProject(
     ctx: TenantContext,
     requestContext: RequestContext,
     command: CreateProjectCommand,
     opts: CommandContext
-  ): Promise<ProjectRecord>;
-
-  // 读：跨租户资源按不存在处理——Repository 返回 null，service 映射为 project.not_found（§6.1 / §10）。
+  ): Promise<IdempotentOutcome<ProjectRecord>>;
+  // 读：跨租户由 RLS 返空；软删项目按不存在处理。
+  listProjects(ctx: TenantContext, query: PageQuery): Promise<Page<ProjectRecord>>;
   getProject(ctx: TenantContext, projectId: ProjectId): Promise<ProjectRecord>;
+  // 非幂等写（§8.5）：直接事务 + append；命中 null → project.not_found。
+  patchProject(
+    ctx: TenantContext,
+    requestContext: RequestContext,
+    projectId: ProjectId,
+    command: PatchProjectCommand
+  ): Promise<ProjectRecord>;
+  deleteProject(ctx: TenantContext, requestContext: RequestContext, projectId: ProjectId): Promise<void>;
+}
+
+export interface ProjectServiceDeps {
+  readonly withTenantTransaction: WithTenantTransaction;
+  readonly withIdempotentUnitOfWork: WithIdempotentUnitOfWork;
+  readonly gitRepoProvisioner: GitRepoProvisioner;
+  // domain ProjectRecord → JSON-safe 资源快照：A.08 路由注入真实 wire mapper；core 不 import wire DTO（注入而非内写）。
+  readonly toProjectSnapshot: (project: ProjectRecord) => unknown;
+}
+
+export function createProjectService(deps: Readonly<ProjectServiceDeps>): ProjectService {
+  return {
+    createProject(ctx, requestContext, command, opts) {
+      // project_id 与 git_repo_path 在事务外确定性生成（纯计算）；requestHash 基于规范化 domain command（§1.3b）。
+      const projectId = createUuidV7();
+      const gitRepoPath = `repos/${projectId}`;
+      const requestHash = computeRequestHash(opts.operationType, command);
+      return deps.withIdempotentUnitOfWork(
+        ctx,
+        {
+          operationType: opts.operationType,
+          idempotencyKey: opts.idempotencyKey,
+          requestHash,
+          successStatus: 201,
+          resourceType: "project",
+          resourceId: projectId,
+          toSnapshot: deps.toProjectSnapshot
+        },
+        async (tx) => {
+          // 跨存储顺序（§8.1）：tx1(begin) 已独立提交 processing 幂等行 → 这里先建仓（外部副作用）再写 PG。
+          await deps.gitRepoProvisioner.createRepo({ gitRepoPath });
+          let project: ProjectRecord;
+          try {
+            project = await tx.projects.insertProject({
+              id: projectId,
+              tenantId: ctx.tenantId,
+              title: command.title,
+              templateId: command.templateId,
+              guidanceLevel: command.guidanceLevel,
+              autoAdvance: command.autoAdvance,
+              monthlyCostLimitMicrounits:
+                command.monthlyCostLimitMicrounits ?? DEFAULT_MONTHLY_COST_LIMIT_MICROUNITS,
+              gitRepoPath
+            });
+          } catch (err) {
+            // repo 的稳定冲突码 → domain 终态错误（final）：UoW markFailedFinal，同 key+hash 重放原 409。
+            if (err instanceof RepositoryConflictError && err.code === "project.title_conflict") {
+              throw new DomainError("project.title_conflict", { params: { title: command.title } });
+            }
+            throw err;
+          }
+          await tx.eventStore.append({
+            tenantId: ctx.tenantId,
+            projectId,
+            kind: "project.created",
+            actorType: "user",
+            actorId: ctx.userId,
+            entityRef: { kind: "project", id: projectId },
+            payload: { title: command.title, template_id: command.templateId },
+            traceId: requestContext.traceId
+          });
+          return project;
+        }
+      );
+    },
+
+    listProjects(ctx, query) {
+      return deps.withTenantTransaction(ctx, (tx) => tx.projects.listProjects(query));
+    },
+
+    getProject(ctx, projectId) {
+      return deps.withTenantTransaction(ctx, async (tx) => {
+        const project = await tx.projects.findProjectById(projectId);
+        // findProjectById 不过滤 deleted_at：仅「存在且未软删」可见；其余（不存在 / 软删 / 跨租户 RLS 返 null）按 not_found。
+        if (project?.deletedAt === null) {
+          return project;
+        }
+        throw new DomainError("project.not_found", { params: { project_id: projectId } });
+      });
+    },
+
+    patchProject(ctx, requestContext, projectId, command) {
+      return deps.withTenantTransaction(ctx, async (tx) => {
+        let updated: ProjectRecord | null;
+        try {
+          // PatchProjectCommand 与 ProjectMetadataPatch 当前同形，直接透传（只更新带的字段）。
+          updated = await tx.projects.updateProjectMetadata(projectId, command);
+        } catch (err) {
+          if (err instanceof RepositoryConflictError && err.code === "project.title_conflict") {
+            throw new DomainError("project.title_conflict", { params: { title: command.title ?? null } });
+          }
+          throw err;
+        }
+        // updateProjectMetadata 的 where 含 isNull(deleted_at)：不存在或已软删 → null → not_found。
+        if (updated === null) {
+          throw new DomainError("project.not_found", { params: { project_id: projectId } });
+        }
+        await tx.eventStore.append({
+          tenantId: ctx.tenantId,
+          projectId,
+          kind: "project.metadata_updated",
+          actorType: "user",
+          actorId: ctx.userId,
+          entityRef: { kind: "project", id: projectId },
+          // 审计不外露字段值（可能含大 JSON 配置）；变更明细的 before/after 留 M2 EventStore 严格 schema。
+          payload: {},
+          traceId: requestContext.traceId
+        });
+        return updated;
+      });
+    },
+
+    deleteProject(ctx, requestContext, projectId) {
+      // 软删（§7.2）：不删 Gitea / 不删 EventStore；softDeleteProject 的 where 含 isNull(deleted_at)，已删再删返 null → not_found。
+      return deps.withTenantTransaction(ctx, async (tx) => {
+        const deleted = await tx.projects.softDeleteProject(projectId);
+        if (deleted === null) {
+          throw new DomainError("project.not_found", { params: { project_id: projectId } });
+        }
+        await tx.eventStore.append({
+          tenantId: ctx.tenantId,
+          projectId,
+          kind: "project.deleted",
+          actorType: "user",
+          actorId: ctx.userId,
+          entityRef: { kind: "project", id: projectId },
+          payload: {},
+          traceId: requestContext.traceId
+        });
+      });
+    }
+  };
 }

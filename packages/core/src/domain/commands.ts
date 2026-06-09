@@ -18,6 +18,18 @@ export interface CreateProjectCommand {
   monthlyCostLimitMicrounits?: number;
 }
 
+// PATCH /projects/{id}：字段级更新，全部可选；只带的字段才更新（语义对齐 m1-api-contract §7.2）。
+// 与 ProjectRepository.ProjectMetadataPatch 当前同形（service 直接透传），但分层独立——
+// command 是 service 入参契约，repo patch 是仓入参，二者将来可独立演进。
+export interface PatchProjectCommand {
+  title?: string;
+  guidanceLevel?: GuidanceLevel;
+  autoAdvance?: boolean;
+  monthlyCostLimitMicrounits?: number;
+  modelPreferences?: Readonly<Record<string, unknown>>;
+  styleConfig?: Readonly<Record<string, unknown>>;
+}
+
 export interface CreateChapterCommand {
   projectId: ProjectId;
   volumeId?: VolumeId | null;
