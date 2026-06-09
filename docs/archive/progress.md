@@ -2148,3 +2148,12 @@ A.04 留作下游（非本任务阻塞）：真实 PG UsageRepository（A.05）�
 验证：文档级变更，未运行代码测试；已用 `rg` 与 `git diff` 检查新术语、引用与旧冲突文案。未新增 / 修改 PlantUML 图，因此无图编译需求。
 
 遗留：后续实现 Agent Runtime 时，需要把 `AgentNextAction` / `AgentStopReason` 落成 shared schema，并在 tool call 日志、EventStore 事件与 Runtime 熔断处理中对齐。
+
+### 2026-06-09 | codex review 补 2 修（承接 2026-06-08 code review）
+
+codex 在已推 dev 上扫出 2 个问题，核对真相源后均成立，逐个修（各一 commit）：
+- **P1 Reviewer textual 维度漂移**（`bd711db`）：`ReviewReportSummary`(round=textual) 的 dimension 写成 `style|pacing|consistency_textual`，但 `reviewer-spec.md:225-227` 明确 textual 轮 = `style|character_behavior|consistency_textual`（pacing 属 structural 轮）。后果：Reviewer 产出 character_behavior issue 时 wire zod enum 拒绝 → 审核报告无法落地。改 wire `chapters.ts` + 契约 `m1-api-contract.md`。
+- **P2 publishGitRef 主 revision 外泄**（`9307c6d`）：实现 `revision: input.newRevision`（caller 传），但真相源 `eventstore-spec.md:353` / `editor-and-author-mode.md:26` 要求 `revision++`，且同文件 `updateChapterStatus` 早已内部 `revision+1`。去 `ChapterPublishInput.newRevision` 改内部自增，消除跳号 / 回写同版本 / 污染 EventStore before-after 证据链风险（延续本轮 #2 草稿锁内部自增的同一哲学）。契约 §6.3 同步 + 测试加 `revision` 自增断言。
+
+证据：`test:db` 27/27 + `verify` 全绿。两者均非本轮 code review 引入（早期 wire DTO + 既有 publishGitRef 设计），codex 扫全分支才暴露。
+状态：2026-06-08 的 code review **11 commit 已推 origin/dev**；本 2 修（`bd711db` / `9307c6d`）待推。
