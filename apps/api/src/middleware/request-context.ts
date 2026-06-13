@@ -17,7 +17,8 @@ export const requestContext = createMiddleware<AppEnv>(async (c, next) => {
   const requestId = createUuidV7();
   const incomingTrace = c.req.header(TRACE_HEADER);
   const traceId = incomingTrace !== undefined && incomingTrace.length > 0 ? incomingTrace : createUuidV7();
-  const ctx: RequestContext = { requestId, traceId, startedAt: Date.now() };
+  // startedAt 用 Date（与 core RequestContext §3.1 一致）；算 duration_ms 时再取 getTime()。
+  const ctx: RequestContext = { requestId, traceId, startedAt: new Date() };
   const logger = rootLogger.child({ request_id: requestId, trace_id: traceId });
 
   c.set("requestContext", ctx);
@@ -33,7 +34,7 @@ export const requestContext = createMiddleware<AppEnv>(async (c, next) => {
       method: c.req.method,
       path: c.req.path,
       status: c.res.status,
-      duration_ms: Date.now() - ctx.startedAt
+      duration_ms: Date.now() - ctx.startedAt.getTime()
     },
     "request completed"
   );

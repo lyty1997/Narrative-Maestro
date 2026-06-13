@@ -32,7 +32,12 @@ export function createLogger(): AppLogger {
         "*.token",
         "*.access_token",
         "*.refresh_token",
-        "*.id_token"
+        "*.id_token",
+        // session / CSRF 令牌：pino redact 按 key 段精确匹配，"*.token" 匹配不到
+        // sessionToken / session_token / csrf_token，故显式补上——这些字段若随对象被记录会明文落盘。
+        "*.sessionToken",
+        "*.session_token",
+        "*.csrf_token"
       ],
       remove: true
     }

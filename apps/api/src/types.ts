@@ -1,16 +1,16 @@
 /**
- * apps/api 的 Hono 环境类型（HTTP 边界对象，传输相关——刻意不放 core，core 是传输无关层）。
+ * apps/api 的 Hono 环境类型（HTTP 边界对象，传输相关）。
+ *
+ * RequestContext 不在此重复定义：它是 core 契约 §3.1 的跨层类型（service 写方法签名也消费它），
+ * 由 core 单点拥有；apps/api 直接复用并 re-export，避免两份同名类型分叉——曾经 apps/api 用
+ * startedAt: number、core 用 startedAt: Date，A.08 接线把 c.var 传进 service 时会撞类型。
  */
-import type { TenantContext, TenantRecord, UserRecord } from "@narrative-maestro/core";
+import type { RequestContext, TenantContext, TenantRecord, UserRecord } from "@narrative-maestro/core";
 
 import type { AppLogger } from "./lib/logger.ts";
 
-// 每个 HTTP 请求一个；由 request-context middleware 生成并挂到 c（契约 §3.1 / m1-api-contract §3.2）。
-export interface RequestContext {
-  requestId: string; // 后端生成，单次 HTTP 请求唯一
-  traceId: string; // 前端 X-Trace-Id 优先、后端兜底；一次用户操作链路（API + SSE + Agent + LLM）复用
-  startedAt: number; // Date.now() 毫秒，用于算 duration_ms
-}
+// 复用 core 的 RequestContext（§3.1 / m1-api-contract §3.2），供本包 middleware 等模块从这里导入。
+export type { RequestContext };
 
 // Hono 泛型环境：c.get("requestContext") / c.get("logger") 由此获得强类型，无需 as 断言。
 export interface AppEnv {
