@@ -2247,3 +2247,23 @@ codex 在已推 dev 上扫出 2 个问题，核对真相源后均成立，逐个
 
 证据：`pnpm verify` 78 单元（新增 auth-middleware 6）+ `pnpm test:db` 56 集成（新增 AuthService 6 + api-auth 全流程 6）全绿。
 状态：A.07甲 待提交（dev）。下一步：**A.08 业务路由**（Hono 路由消费 A.08 service + 组合根加 project/chapter service + 注入 wire mapper 作 toSnapshot + `DomainError→AppError` translator + CSRF 现可被真写路由触发）；A.11（Gitea）/ 真 NextAuth+OAuth（Phase 2）另算。
+
+### 2026-06-13 | CI 修复 +「server 启动即连真实 DB」辐射面排查
+
+主题：A.07甲 把 `server.ts` 从「裸 Hono app（不碰 DB）」改成「`createApp` + 组合根 `buildContainer`→`createDbClient`（启动即连双池 + 断言角色）」，DB 从此是启动硬依赖。先修 CI 红，再系统排查这一变化的全部辐射面。
+
+完成内容：
+
+- **CI 红根因 + 修复（commit `ab1d42a`，已推 origin/dev）**：runtime smoke check 在无 PG 的 `quality` job 跑 `pnpm dev` → server 缺 `APP_DATABASE_URL` → ZodError `process.exit(1)` → /healthz 超时。修：① `runtime-dev-check.sh` 启 server 前 source `.env`；② smoke check 从 `quality` 移到有 PG 的 `database` job（migrate+db:roles 之后）；③ `stability.yml` 补 `db:roles`。CI run 27464799907 双 job 绿。
+- **辐射面排查（3 面干净）**：① 无 PG 的 quality job 测试——`tests/integration/` 三文件只 import `loadAppConfig`+`createApp`(注 stub)，无一 import container/buildContainer/createDbClient → 不连库 ✓；② `test:db` 连接峰值——`vitest.db.config.ts` `fileParallelism:false` 串行 + 双池 max10 + 7 文件全 `afterAll close` → 峰值≤20 不撞 PG 上限 ✓；③ CI `.env` 来源——database job 第一步 dev:services(dev-up.sh) `cp .env.example .env` 自动创建、后续全 source，CI 真绿非侥幸 ✓。
+- **雷 A 修复（`fix(infra)`）**：`runtime-dev-check.sh` 的 `.env` 处理（上次写「存在才 source」）与全仓 db 脚本（dev-up/db-migrate/db-roles/test-db 统一「不存在则 cp .env.example + 无条件 source」）不一致 → 单独跑 `pnpm test:runtime`（未先 dev:services）会静默跳过 source、server 起不来。改成同范式自愈。
+- **雷 B 修复（`fix(api)`）**：`client.ts` 的 `close()`（app.end+system.end）实现完整、`container.ts` 注释承诺「dbClient 仅供 shutdown 持有引用」，但 `server.ts` 拿 container 只取 authService、`dbClient` 引用被丢、无任何信号 handler → `kill` 重启时 postgres.js 双池不 drain（违反 concurrency-resource-safety）。补 SIGTERM/SIGINT handler：先 `server.close`（停接新连接）→ 再 `dbClient.close`（drain 双池）→ exit；10s 超时兜底（unref）防 close 卡死。
+
+踩坑：
+
+- `node --import tsx` 从仓库根跑找不到 tsx（pnpm 不提升 devDep 到 root）→ 验证脚本改 `cd apps/api` 跑，node 仍是顶层进程、SIGTERM 直达 handler。
+- 探活循环无真实延迟（curl 对 connrefused 立即返回）→ SIGTERM 在 handler 注册前到达、走默认终止(143) → 改 `sleep 1` 轮询等 healthz 200 再发信号。
+- `server.close` 回调 err 类型为 `Error|undefined`（不含 null）→ 多写的 `!== null` 触发 `no-unnecessary-condition`，去掉。
+
+证据：`pnpm verify` 78 单元全绿；真实启动验证——healthz 第 3s 200 → SIGTERM → 日志「收到 SIGTERM，开始优雅关闭…」→ 退出码 0（非默认终止 143）。
+状态：CI fix `ab1d42a` 已在 origin/dev；本次 2 修复（server 优雅关闭 + 脚本 .env 范式）待提交（dev）。
