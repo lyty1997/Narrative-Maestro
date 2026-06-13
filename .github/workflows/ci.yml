@@ -45,9 +45,6 @@ jobs:
       - name: Verify app builds
         run: pnpm build
 
-      - name: Run runtime smoke check
-        run: pnpm test:runtime
-
   database:
     name: Dev services and migration
     runs-on: ubuntu-latest
@@ -93,6 +90,11 @@ jobs:
 
       - name: Run PG integration matrix
         run: pnpm test:db
+
+      # runtime smoke check 移到本 job：apps/api server 现在启动即连双池 + 断言角色（方案甲后端自管 session
+      # 后 server.ts 依赖真 DB），quality job 无 PG 故起不来；这里 PG 已起 + migrate + db:roles，server 能正常 boot。
+      - name: Run runtime smoke check
+        run: pnpm test:runtime
 
       - name: Stop local dev services
         if: always()

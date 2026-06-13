@@ -44,6 +44,7 @@ jobs:
         run: |
           pnpm db:rollback
           pnpm db:migrate
+          pnpm db:roles
           pnpm db:check
 
       - name: Run stability profile
