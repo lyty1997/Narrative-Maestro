@@ -97,3 +97,15 @@
 **处理**：`publishGitRef` 的同条 UPDATE 里加 `draft_revision = draft_revision + 1`（drizzle `sql\`${chapters.draftRevision} + 1\``），使所有持发布前 `draft_revision` 的在途 saveDraft 命中 `DraftRevisionConflictError`。自增无需 caller 传值，不改接口契约。契约真相源 §6.3 补该硬约束。回归测试：saveDraft → publish → 再用旧 `expectedDraftRevision` saveDraft 断言抛 `DraftRevisionConflictError` + 复核草稿未被写回。
 
 **预防**：乐观锁保护的数据被「清空 / 转移」时，锁版本号必须在同一原子写里一并推进，使所有在途旧版本号请求失效；凡是「清空 `draft_content_temp`」的路径都要连带 bump `draft_revision`。
+
+---
+
+## 2026-06-13 | 同一事务内 INSERT 抛 23505 会中止整个事务，唯一冲突恢复要用 ON CONFLICT DO NOTHING（code review 加固）
+
+**现象**：`PgAuthRepository.upsertUserByEmail` 在同一个 `withSystemTransaction` 内「先 `findUserByEmail` 后 `insert`」。并发同 email 首次登录时两请求都查到 null 都插入，后者命中 `users.email` 唯一约束（SQLSTATE 23505）抛错——原实现未捕获，冒泡成 `system.unknown` 500；而**即便想在同一事务里 `catch` 后重查恢复，重查也会直接报 `current transaction is aborted, commands ignored until end of transaction block`**。
+
+**原因**：PostgreSQL 语义——事务内任一语句报错后，事务即进入 aborted 状态，后续所有命令被拒绝直到 `ROLLBACK` / `COMMIT`（除非用 SAVEPOINT 包住出错语句）。所以「同事务 `try { insert } catch { 重查 }`」这个在单连接 / 无事务下成立的模式，在**事务内不成立**：catch 里的重查必然失败。对比 `AuthService.ensureDefaultTenant` 能 `catch + 重查`，是因为它的 insert 与重查分属**两个独立 `withSystemTransaction`**（前者回滚后，后者是全新事务）。
+
+**处理**：改用 `INSERT ... ON CONFLICT DO NOTHING`（drizzle `.onConflictDoNothing()`）：冲突时**不抛错**，事务不中止 → `.returning()` 返回空 → 在**同一事务内**安全重查取回并发已建的行；附带不覆盖既存 `name`，也不依赖 PG 自动生成的约束名（`users_email_key`）。
+
+**预防**：在「同一事务内」从唯一冲突恢复，优先 `ON CONFLICT DO NOTHING / DO UPDATE`，不要 `try/catch + 重查`（事务已 aborted）。若确需 catch 后继续用同一事务，必须先 `SAVEPOINT` 包住可能出错的语句、出错后 `ROLLBACK TO SAVEPOINT`。判断依据：恢复逻辑与出错语句是否共用同一个 `withTenantTransaction` / `withSystemTransaction`——共用就用 ON CONFLICT，分属两个独立事务才可 catch+重查（见 `ensureDefaultTenant`）。

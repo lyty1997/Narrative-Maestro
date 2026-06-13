@@ -2267,3 +2267,23 @@ codex 在已推 dev 上扫出 2 个问题，核对真相源后均成立，逐个
 
 证据：`pnpm verify` 78 单元全绿；真实启动验证——healthz 第 3s 200 → SIGTERM → 日志「收到 SIGTERM，开始优雅关闭…」→ 退出码 0（非默认终止 143）。
 状态：CI fix `ab1d42a` 已在 origin/dev；本次 2 修复（server 优雅关闭 + 脚本 .env 范式）待提交（dev）。
+
+### 2026-06-13 | 对 A.06/A.07/A.08/A.07甲 整分支做 max-effort code review + 落地 3 处加固
+
+主题：对 `main...HEAD`（A.06 管线 + A.07 幂等 UoW + A.08 service 层 + A.07甲 认证，52 文件）做多角度 code review（9 finder 角度 + sweep），去重后产出 15 条；与用户逐条复核真实性后，**只修当下便宜且现在就生效的 3 条**，其余按"等接入 A.08/前端/A.11/M2 再修"或"效率/可商榷"分类记录、不动。
+
+复核结论（精确性回看，未改的）：
+- 撤回/降级 3 条：`/api/auth/*` 写无 CSRF（被 `SameSite=Lax` 实际挡住）、auth-before-csrf"DB 放大"（伪造 cookie 仅 1 次 `findSessionUser`，非 DoS）、`not_found` 标 `idempotencyFinal=true`（契约"new key for new op"下偏 by-design）。
+- 等接入再修 4 条：`toSnapshot` 在 tx2 抛错回滚成功写（A.08 注真 mapper）、`/csrf` 每次轮换 cookie 破坏多 tab（前端接入）、title_conflict 留 Gitea 孤儿仓（A.11）、`chapter.created` 事件丢 `volumeId`（M2 事件 schema）。
+- 效率/清理/可商榷不动：`ensureDefaultTenant` 每请求 2 系统池事务、per-service 冲突重写重复、`NODE_ENV` fail-open、空 PATCH 发空事件等。
+
+完成内容（本次 3 修，dev）：
+- **统一 `RequestContext`**（`apps/api/src/types.ts` + `middleware/request-context.ts`）：删掉 apps/api 的本地重复定义（`startedAt: number`），改 `import type { RequestContext } from "@narrative-maestro/core"` + `export type` 复用 core 契约 §3.1 单一真相源（`startedAt: Date`）；middleware 生成改 `new Date()`，`duration_ms` 改 `ctx.startedAt.getTime()`。消除 A.08 接线时 `c.var` 传进 service 的 `Date` vs `number` 类型分叉。
+- **`upsertUserByEmail` 并发安全**（`packages/core/src/repositories/pg/auth-repository.ts`）：先查后插的 insert 改 `.onConflictDoNothing()` + 同事务重查兜底——并发同 email 首次登录不再抛裸 23505 → 500；移除随之失活的 `requireRow` 导入。详见 known-issues「同一事务内 INSERT 抛 23505 会中止整个事务」。
+- **日志脱敏补全**（`apps/api/src/lib/logger.ts`）：pino redact 补 `*.sessionToken` / `*.session_token` / `*.csrf_token`（`*.token` 按 key 段精确匹配，匹配不到这几个驼峰/下划线键）。
+
+踩坑：
+- `upsertUserByEmail` 的 find+insert 在**同一** `withSystemTransaction` 内 → insert 抛 23505 会中止整个事务、同事务内 `catch+重查` 必失败（`current transaction is aborted`）→ 故不能照搬 `ensureDefaultTenant` 的 catch+重查（它是两个独立事务），改用 `onConflictDoNothing`（不抛错→不中止）。已沉淀 known-issues。
+
+证据：`pnpm verify` 78 单元全绿 + `pnpm test:db` 56 集成（含 auth-service 6 + api-auth 6）全绿；tsc / eslint / typos / format / check:docs 全过。
+状态：本 3 修待提交（dev）。其余 review 项按上述分类，等对应模块接入时再处理。
