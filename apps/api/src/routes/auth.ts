@@ -1,0 +1,110 @@
+/**
+ * Auth 路由（方案甲，§1.3a / §7.1）。
+ * - /api/auth/*（lifecycle，不经 auth-boundary，登录前无 session）：dev-login / logout / csrf。
+ * - /api/v1/auth/me（经 auth-boundary，读 c.var 已挂的 user/tenant）：返回 AuthMeResponse。
+ */
+import { randomBytes } from "node:crypto";
+
+import { Hono } from "hono";
+import { deleteCookie, getCookie, setCookie } from "hono/cookie";
+import { z } from "zod";
+
+import type { AuthService, AuthSession } from "@narrative-maestro/core";
+import type { AuthMeResponse } from "@narrative-maestro/shared";
+
+import type { AppConfig } from "../config/env.ts";
+import { AppError } from "../lib/app-error.ts";
+import { parseJsonBody } from "../lib/parse.ts";
+import { ok } from "../lib/response.ts";
+import type { AppEnv } from "../types.ts";
+
+// dev-login 入站：email + password（严格，拒未知字段，防夹带 tenant_id 之类）。
+const DevLoginSchema = z.object({ email: z.string().email(), password: z.string().min(1) }).strict();
+
+// session cookie：HttpOnly + SameSite=Lax + 生产 Secure；maxAge 与 session TTL 对齐。
+function setSessionCookie(
+  c: Parameters<typeof setCookie>[0],
+  config: Readonly<AppConfig>,
+  session: AuthSession
+): void {
+  setCookie(c, config.session.cookieName, session.sessionToken, {
+    httpOnly: true,
+    sameSite: "Lax",
+    secure: config.session.secure,
+    path: "/",
+    maxAge: Math.floor(config.session.ttlMs / 1000)
+  });
+}
+
+// csrf cookie：同样 HttpOnly（双提交里前端从响应体而非 cookie 读 token）。
+function setCsrfCookie(c: Parameters<typeof setCookie>[0], config: Readonly<AppConfig>, token: string): void {
+  setCookie(c, config.session.csrfCookieName, token, {
+    httpOnly: true,
+    sameSite: "Lax",
+    secure: config.session.secure,
+    path: "/",
+    maxAge: Math.floor(config.session.ttlMs / 1000)
+  });
+}
+
+export interface AuthRouteDeps {
+  readonly authService: AuthService;
+  readonly config: Readonly<AppConfig>;
+}
+
+// 挂在 /api/auth：登录 / 登出 / 取 CSRF token（均不经 auth-boundary）。
+export function createAuthLifecycleRoutes(deps: Readonly<AuthRouteDeps>): Hono<AppEnv> {
+  const { authService, config } = deps;
+  const routes = new Hono<AppEnv>();
+
+  routes.post("/dev-login", async (c) => {
+    if (!config.devCredentials.enabled) {
+      throw new AppError("auth.dev_provider_disabled", { logMessage: "dev 登录未启用（生产或未配开关）" });
+    }
+    const creds = config.devCredentials; // 收窄为 enabled 分支：email/password/name 必有
+    const body = await parseJsonBody(c, DevLoginSchema);
+    if (body.email !== creds.email || body.password !== creds.password) {
+      // 错误码矩阵无「凭证错误」码，dev 误输按未认证处理（401）。
+      throw new AppError("auth.session_expired", { logMessage: "dev 凭证不匹配" });
+    }
+    const session = await authService.startSession({ email: creds.email, name: creds.name });
+    setSessionCookie(c, config, session);
+    return ok(c, { user_id: session.userId });
+  });
+
+  routes.post("/logout", async (c) => {
+    const token = getCookie(c, config.session.cookieName);
+    if (token !== undefined) {
+      await authService.endSession(token);
+    }
+    deleteCookie(c, config.session.cookieName, { path: "/" });
+    return ok(c, { ok: true });
+  });
+
+  routes.get("/csrf", (c) => {
+    const token = randomBytes(32).toString("base64url");
+    setCsrfCookie(c, config, token);
+    return ok(c, { csrf_token: token });
+  });
+
+  return routes;
+}
+
+// 挂在 /api/v1/auth：当前 user / tenant / features（auth-boundary 已把 user/tenant 挂到 c.var）。
+export function createAuthMeRoutes(): Hono<AppEnv> {
+  const routes = new Hono<AppEnv>();
+
+  routes.get("/me", (c) => {
+    const user = c.get("sessionUser");
+    const tenant = c.get("sessionTenant");
+    // M1 只有 owner membership、只有 free plan，故 role/plan 取字面量（与 AuthMeResponseSchema 对齐）。
+    const body: AuthMeResponse = {
+      user: { id: user.id, name: user.name, email: user.email, image: user.image, timezone: user.timezone },
+      tenant: { id: tenant.id, name: tenant.name, role: "owner", plan: "free" },
+      features: { graph_builder: false, stylist: false, import_analysis: false }
+    };
+    return ok(c, body);
+  });
+
+  return routes;
+}

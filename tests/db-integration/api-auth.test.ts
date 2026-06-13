@@ -1,0 +1,133 @@
+/**
+ * A.07甲 auth HTTP 全流程 真 PG 集成：用真 container（真 PG）+ createApp，经 Hono app.request 打通
+ * dev-login → 下发 cookie → /api/v1/auth/me（auth-boundary 验 session + ensureDefaultTenant）。
+ * 需 docker PG + db:migrate + db:roles；用 `pnpm test:db` 跑。
+ *
+ * 覆盖：① 未登录 → 401 ② 登录→cookie→/auth/me 返回 user/tenant/features ③ 重复登录 tenant 幂等
+ *      ④ 凭证错误 → 401 ⑤ 夹带未知字段（伪造 tenant_id）→ 400 ⑥ logout 后旧 cookie 失效 → 401。
+ */
+import type { Hono } from "hono";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+import { createApp } from "../../apps/api/src/app.ts";
+import { loadAppConfig } from "../../apps/api/src/config/env.ts";
+import { buildContainer } from "../../apps/api/src/container.ts";
+import type { Container } from "../../apps/api/src/container.ts";
+import type { AppEnv } from "../../apps/api/src/types.ts";
+
+const DEV_EMAIL = "dev@test.local";
+const DEV_PASSWORD = "devpass-123";
+
+const config = loadAppConfig({
+  NODE_ENV: "test",
+  AUTH_DEV_CREDENTIALS_ENABLED: "true",
+  DEV_AUTH_EMAIL: DEV_EMAIL,
+  DEV_AUTH_PASSWORD: DEV_PASSWORD,
+  DEV_AUTH_NAME: "开发者"
+});
+
+let container: Container;
+let app: Hono<AppEnv>;
+
+beforeAll(async () => {
+  // DB 连接来自 process.env（test-db.sh 注入）；auth 配置用上面显式 config（dev 凭证确定化）。
+  container = await buildContainer(config, process.env);
+  app = createApp({ authService: container.authService, config });
+});
+
+afterAll(async () => {
+  await container.dbClient.close();
+});
+
+// 从 Set-Cookie 抽 nm.session 值，组成回传用的 Cookie header。
+function extractSessionCookie(res: Response): string {
+  const sc = res.headers.getSetCookie().find((ck) => ck.startsWith("nm.session="));
+  if (sc === undefined) {
+    throw new Error("未在 Set-Cookie 找到 nm.session");
+  }
+  const value = sc.slice("nm.session=".length).split(";")[0];
+  if (value === undefined || value.length === 0) {
+    throw new Error("nm.session 值为空");
+  }
+  return `nm.session=${value}`;
+}
+
+async function devLogin(): Promise<string> {
+  const res = await app.request("/api/auth/dev-login", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email: DEV_EMAIL, password: DEV_PASSWORD })
+  });
+  expect(res.status).toBe(200);
+  return extractSessionCookie(res);
+}
+
+// 从 /auth/me 响应安全取 tenant.id（JSON.stringify + 正则，避开对 unknown 的不安全成员访问；
+// me handler 输出 tenant:{ id 在首位 }，JSON 保序）。
+async function meTenantId(cookie: string): Promise<string> {
+  const res = await app.request("/api/v1/auth/me", { headers: { Cookie: cookie } });
+  expect(res.status).toBe(200);
+  const body: unknown = await res.json();
+  const id = /"tenant":\{"id":"([^"]+)"/.exec(JSON.stringify(body))?.[1];
+  if (id === undefined) {
+    throw new Error("未能从 /auth/me 提取 tenant.id");
+  }
+  return id;
+}
+
+describe("A.07甲 auth HTTP 全流程 真 PG", () => {
+  it("未登录 GET /api/v1/auth/me → 401 auth.session_expired", async () => {
+    const res = await app.request("/api/v1/auth/me");
+    expect(res.status).toBe(401);
+    const body: unknown = await res.json();
+    expect(body).toMatchObject({ error_code: "auth.session_expired" });
+  });
+
+  it("dev-login → cookie → /auth/me 返回 user/tenant/features", async () => {
+    const cookie = await devLogin();
+    const res = await app.request("/api/v1/auth/me", { headers: { Cookie: cookie } });
+    expect(res.status).toBe(200);
+    const body: unknown = await res.json();
+    expect(body).toMatchObject({
+      data: {
+        user: { email: DEV_EMAIL },
+        tenant: { role: "owner", plan: "free" },
+        features: { graph_builder: false, stylist: false, import_analysis: false }
+      }
+    });
+  });
+
+  it("重复 dev-login：默认 tenant 幂等（同 tenant.id）", async () => {
+    const id1 = await meTenantId(await devLogin());
+    const id2 = await meTenantId(await devLogin());
+    expect(id1).toBe(id2);
+  });
+
+  it("dev-login 凭证错误 → 401", async () => {
+    const res = await app.request("/api/auth/dev-login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: DEV_EMAIL, password: "wrong" })
+    });
+    expect(res.status).toBe(401);
+  });
+
+  it("dev-login 夹带未知字段（伪造 tenant_id）→ 400 request.validation_failed", async () => {
+    const res = await app.request("/api/auth/dev-login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: DEV_EMAIL, password: DEV_PASSWORD, tenant_id: "forged" })
+    });
+    expect(res.status).toBe(400);
+    const body: unknown = await res.json();
+    expect(body).toMatchObject({ error_code: "request.validation_failed" });
+  });
+
+  it("logout 后旧 cookie → /auth/me 401", async () => {
+    const cookie = await devLogin();
+    expect((await app.request("/api/v1/auth/me", { headers: { Cookie: cookie } })).status).toBe(200);
+    const out = await app.request("/api/auth/logout", { method: "POST", headers: { Cookie: cookie } });
+    expect(out.status).toBe(200);
+    expect((await app.request("/api/v1/auth/me", { headers: { Cookie: cookie } })).status).toBe(401);
+  });
+});

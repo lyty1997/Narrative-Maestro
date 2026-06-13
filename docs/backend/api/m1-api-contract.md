@@ -42,35 +42,41 @@ DTO 是跨网络传输的数据结构体。它类似 C 里的 `struct`：字段�
 - 前端不读取 session cookie 内容，只通过 `/api/v1/auth/me` 判断登录态。
 - 非 GET / HEAD 请求必须带 CSRF token。
 
-### 1.3a M1 Auth.js 接入边界
+### 1.3a M1 认证边界（后端自管 session）
 
-M1 使用 **Auth.js / NextAuth + dev-only Credentials Provider** 跑通真实 session cookie、CSRF 与默认 tenant bootstrap；不接第三方 OAuth，不自研注册、密码 hash、邮箱验证或找回密码。
+> **方案甲（2026-06-09 决议）**：M1 **不引入 NextAuth/Auth.js 运行时**，由 Hono 后端自管 session 边界。原因——契约原稿假设的「NextAuth + dev Credentials + 数据库 session」组合**技术上不成立**：NextAuth 的 Credentials Provider 强制 JWT 无状态 session、**无法写 `sessions` 表**（与 migration 0001 建的数据库 session 模式矛盾）；且当前依赖 `next-auth@4` 与 `@auth/drizzle-adapter@1`（v5 适配器）版本错配、与 Next.js 16 App Router 不搭。M1 只需「dev-only 登录打通真实 cookie / CSRF / tenant 边界」，后端自管即可全部满足，且**用上 migration 已建的 `sessions` 表**。
+>
+> **Phase 2 兼容**：`sessions` 表（`session_token` / `user_id` / `expires`）与 cookie 形态保持 NextAuth 兼容；将来接真 OAuth（Google 等）时换上 NextAuth v5（数据库 session 策略）即可平滑替换，业务侧 `TenantContext` 推导逻辑不变。
 
-**Provider 开关**：
-- dev-only credentials 只允许在非生产环境启用；`AUTH_DEV_CREDENTIALS_ENABLED=true` 只作为非生产受控环境的显式开关。
-- 生产环境无论配置如何都不得启用 dev credentials；如果检测到开启，API 必须启动失败，而不是降级继续运行。
-- M1 只支持一个或少量由环境变量配置的开发账号，例如 `DEV_AUTH_EMAIL` / `DEV_AUTH_PASSWORD` / `DEV_AUTH_NAME`；不开放公开注册表单。
+M1 用 **dev-only 登录** 跑通真实 session cookie、CSRF 与默认 tenant bootstrap；不接第三方 OAuth，不自研注册、密码 hash、邮箱验证或找回密码。`users` / `sessions` 是 NextAuth 兼容表，但 M1 由后端直接读写（认证生命周期不外包给 NextAuth 运行时）。
+
+**dev 登录开关**：
+- dev-only 登录只允许在非生产环境启用；`AUTH_DEV_CREDENTIALS_ENABLED=true` 是非生产受控环境的显式开关。
+- 生产环境无论配置如何都不得启用；检测到 `NODE_ENV=production` 且开关开启时，API 必须**启动失败**，而非降级继续。
+- M1 只支持环境变量配置的开发账号 `DEV_AUTH_EMAIL` / `DEV_AUTH_PASSWORD` / `DEV_AUTH_NAME`；密码为 dev 凭证，登录时与环境变量**明文比对**（不落库、不 hash），不开放公开注册。
 
 **Session 与 cookie**：
-- 登录、登出、session 续期走 `/api/auth/*`，由 Auth.js 维护 `users` / `accounts` / `sessions`。
-- 业务 API 不读取前端传入的 `tenant_id`；`TenantContext = { tenantId, userId }` 只能由服务端根据 Auth.js session 推导。
+- 登录 `POST /api/auth/dev-login`、登出 `POST /api/auth/logout`、CSRF token `GET /api/auth/csrf` 走 `/api/auth/*`（**不经业务 auth-boundary**，登录前无 session）；后端校验 dev 凭证后在 `sessions` 表写一行（`session_token` 随机、`expires = now + TTL`，M1 默认 30 天）并下发 cookie。
+- session cookie：名 `nm.session`，值为不透明 `session_token`；`HttpOnly` + `SameSite=Lax`，生产加 `Secure`；`Path=/`。后端每个 `/api/v1/*` 请求读该 cookie → 查 `sessions`（`session_token` 命中且 `expires > now`）→ `user_id`。
+- 业务 API 不读取前端传入的 `tenant_id`；`TenantContext = { tenantId, userId }` 只能由服务端根据 session 推导。
 - 前端只通过 `GET /api/v1/auth/me` 获取当前 user / tenant / feature flags；不解析 session cookie。
 
-**CSRF**：
-- 前端 fetch wrapper 在第一次写操作前调用 Auth.js CSRF endpoint（`GET /api/auth/csrf`）获取 token，缓存在内存中。
-- 所有非 GET / HEAD 的 `/api/v1/*` 请求必须带 `X-CSRF-Token`；缺失或不匹配返回 `auth.csrf_invalid`。
+**CSRF**（双提交 cookie 模式）：
+- 前端 fetch wrapper 在第一次写操作前调用 `GET /api/auth/csrf` 获取 token（响应体返回 `csrf_token`，缓存在内存中；后端同时下发 `nm.csrf` cookie = 同 token，`HttpOnly` + `SameSite=Lax`）。
+- 所有非 GET / HEAD 的 `/api/v1/*` 请求必须带 `X-CSRF-Token`；后端校验 `X-CSRF-Token` header 与 `nm.csrf` cookie 相等，缺失或不匹配返回 `auth.csrf_invalid`。跨站攻击者拿不到 `HttpOnly` cookie 的 token、也无法设置匹配 header，故被拦。
 - `Idempotency-Key` 不能替代 CSRF；两者解决的问题不同：前者防重复提交，后者防跨站伪造。
 
 **默认 tenant bootstrap**：
-- 每次解析 session 后，Auth boundary 调 `ensureDefaultTenant(user)`，保证用户至少有一个 owner tenant。
-- `ensureDefaultTenant` 必须在数据库事务中执行，并用 user 维度的短事务锁或等价机制避免并发首次登录创建两个 tenant。
+- 每次解析 session 后，auth-boundary 调 `ensureDefaultTenant(user)`，保证用户至少有一个 owner tenant；走 `withSystemTransaction`（登录期还没 tenantId，无法靠 RLS 查 membership）。
+- 并发首次登录的幂等由唯一索引 `tenant_members(user_id) WHERE role='owner'`（migration 0001）兜底：先查 owner membership，无则插入；并发下第二个插入命中唯一冲突 → 重查返回已建 tenant（即契约所称「等价机制」，无需额外 advisory lock）。
 - 若已存在 owner membership，直接返回该 tenant；若不存在，创建 `tenants` 与 `tenant_members(role=owner)`。
 - 默认 tenant 名称：优先 `{user.name}的工作区`，否则 `{email local-part}的工作区`；名称只作展示，不参与权限判断。
 
 **错误边界**：
-- 未登录、session 过期或 session user 不存在：`auth.session_expired`。
-- CSRF 缺失或不匹配：`auth.csrf_invalid`。
-- 客户端伪造 `tenant_id` / `user_id` 字段：zod 默认拒绝未知字段；路径资源跨租户访问一律按资源不存在返回 404。
+- 未登录、session 过期或 session user 不存在：`auth.session_expired`（401）。
+- CSRF 缺失或不匹配：`auth.csrf_invalid`（403）。
+- dev 登录在生产被禁用时按 `auth.dev_provider_disabled`（403）拒绝。
+- 客户端伪造 `tenant_id` / `user_id` 字段：业务 DTO zod `.strict()` 拒绝未知字段（`request.validation_failed`）；路径资源跨租户访问一律按资源不存在返回 404。
 
 ### 1.3b M1 Idempotency-Key 服务端契约
 
@@ -632,11 +638,13 @@ packages/shared/src/api/
 
 M1 API 只服务“单用户单项目最小闭环”：登录态 → 默认 tenant → 创建项目 → Director 灵感对话 → 简化大纲 / 规则 → 创建章节 → Writer 生成 → Reviewer textual → 用户保存版本。GraphBuilder pending、Stylist、导入、图谱可视化、完整结构化审核、支付与管理后台不进入 M1 API。
 
-M1 认证登录由 NextAuth / Auth.js 接管。本项目不自研注册、邮箱验证、密码 hash 和 session 生命周期；业务 API 只消费已登录 session，并解析 `TenantContext = { tenantId, userId }`。
+M1 认证由**后端自管 session**（方案甲，见 §1.3a）：dev-only 登录写 `sessions` 表 + 下发 cookie，后端校验 session 推导 `TenantContext`。本项目不自研注册、邮箱验证、密码 hash；M1 不跑 NextAuth 运行时（`sessions` 表保持 NextAuth 兼容，真 OAuth 留 Phase 2）。
 
 | 模块 | 方法 | 路径 | M1 用途 |
 |---|---|---|---|
-| Auth | `GET` / `POST` | `/api/auth/*` | Auth.js 内置登录、登出、session、CSRF 路由 |
+| Auth | `POST` | `/api/auth/dev-login` | dev-only 登录（env-gated）：校验凭证 → 写 session + 下发 cookie |
+| Auth | `POST` | `/api/auth/logout` | 删除 session + 清 cookie |
+| Auth | `GET` | `/api/auth/csrf` | 下发 CSRF token（响应体 + `nm.csrf` cookie，双提交） |
 | Auth | `GET` | `/api/v1/auth/me` | 当前用户 + 当前 tenant；触发默认 tenant 幂等 bootstrap |
 | Projects | `GET` | `/api/v1/projects` | 项目列表 |
 | Projects | `POST` | `/api/v1/projects` | 创建项目 + Gitea 仓库占位 |

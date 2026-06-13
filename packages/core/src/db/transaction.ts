@@ -12,6 +12,7 @@ import { drizzle } from "drizzle-orm/postgres-js";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 
 import type { CommandContext, TenantContext } from "../context.ts";
+import type { AuthRepository } from "../repositories/auth-repository.ts";
 import type { ChapterRepository } from "../repositories/chapter-repository.ts";
 import type { EventStoreRepository } from "../repositories/eventstore-repository.ts";
 import type { IdempotencyRepository } from "../repositories/idempotency-repository.ts";
@@ -37,6 +38,9 @@ export interface TenantDb {
 // （收窄面而非靠注释纪律）。将来若有维护任务确需 project/chapter，应另开窄接口显式承载，而非复用业务 Repository。
 export interface SystemDb {
   tenants: TenantRepository;
+  // auth：sessions / users 读写（方案甲后端自管 session）。与 tenants 同属系统池——都是全局无 RLS 表，
+  // 登录期还没 tenantId，必须 BYPASSRLS 才能按 user/session 查。不暴露业务 project/chapter（见上注）。
+  auth: AuthRepository;
 }
 
 export type TenantTransactionFn<T> = (tx: TenantDb) => Promise<T>;

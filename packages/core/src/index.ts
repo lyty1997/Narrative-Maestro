@@ -13,6 +13,7 @@ export * from "./repositories/usage-repository.ts";
 export * from "./repositories/eventstore-repository.ts";
 export * from "./repositories/idempotency-repository.ts";
 export * from "./repositories/tenant-repository.ts";
+export * from "./repositories/auth-repository.ts";
 export * from "./db/client.ts";
 export * from "./db/env.ts";
 export * from "./db/raw-sql.ts";

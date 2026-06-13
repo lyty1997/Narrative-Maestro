@@ -90,6 +90,18 @@ export interface TenantMemberRecord {
   joinedAt: Date;
 }
 
+// users 表（NextAuth 兼容；M1 方案甲由后端 AuthRepository 直接读写）
+export interface UserRecord {
+  id: UserId;
+  name: string | null;
+  email: string;
+  emailVerified: Date | null;
+  image: string | null;
+  timezone: string; // IANA 时区，默认 Asia/Shanghai；计量 period_month 按它对齐当月
+  createdAt: Date;
+  updatedAt: Date;
+}
+
 // llm_usage_events 表（append-only 计量流水）
 export type LlmCallStatus = "succeeded" | "failed" | "partial_failed";
 export interface LlmUsageEventRecord {

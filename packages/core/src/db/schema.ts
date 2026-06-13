@@ -7,7 +7,8 @@
  * 列名 / 可空由 `tests/db-integration/schema-guards.test.ts`（Drizzle 列 vs 真 PG information_schema）。类型 / 默认值仍需人工与 migration 核对。
  *
  * 注意：我们**不**用 drizzle-kit 从本文件生成 migration（migration 是手写 SQL），故此处不复刻索引 / CHECK / RLS。
- * auth 适配表（accounts / sessions / verification_tokens）归 NextAuth Drizzle adapter 层，不在 core schema。
+ * auth 表：M1 方案甲后端自管 session，故 `users` / `sessions` 镜像在此（供 AuthRepository 写带类型查询）；
+ * `accounts` / `verification_tokens`（OAuth / 邮箱验证）M1 不用，留 Phase 2 接 NextAuth 时补，暂不在 core schema。
  */
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import {
@@ -68,7 +69,7 @@ export const idempotencyStatusEnum = pgEnum("idempotency_status", [
 
 // ── 表（仅 core Repository 触及的 users + 9 张业务表）──
 
-// 认证用户表（NextAuth 写入；core 只读 / 做 FK 引用）。
+// 认证用户表（NextAuth 兼容；M1 方案甲由后端 AuthRepository 直接读写）。
 export const users = pgTable("users", {
   id: uuid("id").primaryKey(),
   name: text("name"),
@@ -78,6 +79,14 @@ export const users = pgTable("users", {
   timezone: text("timezone").notNull().default("Asia/Shanghai"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
+});
+
+// 数据库 session 表（NextAuth 兼容形态：session_token / user_id / expires）。
+// M1 方案甲：后端 dev-login 写一行 + 下发 cookie，auth-boundary 读 cookie 查这张表验 session。
+export const sessions = pgTable("sessions", {
+  sessionToken: text("session_token").primaryKey(),
+  userId: uuid("user_id").notNull(),
+  expires: timestamp("expires", { withTimezone: true }).notNull()
 });
 
 export const tenants = pgTable("tenants", {

@@ -503,16 +503,15 @@ interface CommandContext {
 
 ### 8.4 AuthService.ensureDefaultTenant
 
-> 📌 顺延 **A.07-字面（Auth.js）**：本方法是 Auth boundary 在解析 session 后的消费方（`m1-api-contract §1.3a`），随 Auth.js 接入一起落地。`TenantRepository.insertTenantWithOwner`（A.05）已备好底层写入；本切片不实现 service 包装。
+> ✅ A.07甲 已实现（2026-06-13，方案甲后端自管 session）。`AuthService`（`services/auth-service.ts`）含 `ensureDefaultTenant` + session 生命周期（`startSession` / `resolveSession` / `endSession`）；全部走 `withSystemTransaction`（sessions/users/tenants 系统池表，登录期无 tenantId）。auth-boundary（apps/api）消费见 `m1-api-contract §1.3a`。
 
-职责（A.07-字面实现）：
+职责：
 
-1. 在事务内按 user 维度加短事务锁或等价机制。
-2. 查 owner membership。
-3. 不存在则创建 `tenants` + `tenant_members(role=owner)`。
-4. 返回 `TenantContext`。
+1. 查 owner membership（`findOwnerTenantByUser`）。
+2. 不存在则创建 `tenants` + `tenant_members(role=owner)`。
+3. **返回 owner `TenantRecord`**（含 name/plan，供 `/auth/me` 用；`TenantContext = { tenantId: rec.id, userId }` 由 auth-boundary 派生）。
 
-该方法不走 HTTP `Idempotency-Key`，但必须数据库幂等。
+并发首次登录的幂等：靠唯一索引 `tenant_members(user_id) WHERE role='owner'`（migration 0001）兜底——并发第二个插入命中唯一冲突 → 重查返回已建 tenant（即「等价机制」，无需 advisory lock）。该方法不走 HTTP `Idempotency-Key`，但必须数据库幂等。
 
 ### 8.5 读方法与非幂等写（PATCH / DELETE）
 

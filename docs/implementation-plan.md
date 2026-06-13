@@ -244,6 +244,7 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
 
 - [ ] **M1.A.07** NextAuth/Auth.js 接入边界 + 默认 tenant bootstrap（2 PD）
   描述：接 Auth.js/NextAuth Drizzle Adapter 与 dev-only Credentials Provider；本项目不接第三方 OAuth，不自研注册、密码 hash、邮箱验证、找回密码或 session 生命周期。Auth boundary 在每次解析 session 后调用 `ensureDefaultTenant(user)`，并把 session user 映射为 `TenantContext`。
+  📌 方案甲调整（2026-06-09）：动手前发现「NextAuth Credentials + 数据库 session」不成立（Credentials 强制 JWT、写不了 `sessions` 表）+ `next-auth@4` 与 `@auth/drizzle-adapter@1`(v5) 版本错配 + 与 Next16 不搭。决议 **M1 不跑 NextAuth 运行时，改后端自管 session**（读 cookie→查 `sessions` 表→`ensureDefaultTenant`→`TenantContext`；dev-login 写 session 行）。用上 migration 已建的 `sessions` 表，真相源见 `backend/api/m1-api-contract.md §1.3a`；NextAuth/OAuth 留 Phase 2（表+cookie 保持兼容可平滑替换）。
   依赖：M1.A.05 / M1.A.06
   DoD：dev credentials 只在非生产环境可用，生产检测到开启必须启动失败；真实 session cookie 登录 / 登出可用；`GET /api/v1/auth/me` 返回 user / tenant / features，重复首次登录不会创建重复 tenant；未登录或过期 session 返回 `auth.session_expired`；非 GET / HEAD 写请求缺失或错误 CSRF 返回 `auth.csrf_invalid`；业务 DTO 不接受前端伪造的 `tenant_id` / `user_id`，跨租户资源按 404 处理；集成测试覆盖未登录、session 过期、重复登录幂等、CSRF 失败和伪造 tenant。
   风险：正式生产登录 provider 后移；M1 只用 dev-only credentials 打通真实 cookie / CSRF / tenant 边界。

@@ -1,17 +1,129 @@
 /**
- * AuthService facade（§8.4）。ensureDefaultTenant 不走 HTTP Idempotency-Key，但必须数据库幂等
- * （user 维度短事务锁，避免并发首次登录创建两个 tenant）。
+ * AuthService facade（方案甲，§8.4 + m1-api-contract §1.3a）——后端自管 session 的编排层。
+ *
+ * 全部走 withSystemTransaction：sessions / users / tenants 都是系统池表（全局无 RLS），登录期还没 tenantId。
+ * ensureDefaultTenant 不走 HTTP Idempotency-Key，但必须数据库幂等——并发首次登录靠唯一索引
+ * tenant_members(user_id) WHERE role='owner' 兜底（即契约所称「等价机制」，无需 advisory lock）。
  */
-import type { TenantContext } from "../context.ts";
+import { randomBytes } from "node:crypto";
 
-// 来自 Auth.js session 的已认证用户（service 只消费登录后的 user，不管认证生命周期）。
+import { createUuidV7 } from "@narrative-maestro/shared";
+
+import type { UserId } from "../context.ts";
+import type { WithSystemTransaction } from "../db/transaction.ts";
+import type { TenantRecord, UserRecord } from "../domain/records.ts";
+import { isUniqueViolation } from "../repositories/pg/errors.ts";
+
+// 已认证用户的最小信息（ensureDefaultTenant 只需 id/name/email 算默认 tenant 名）。
 export interface AuthUser {
-  id: string;
+  id: UserId;
   name: string | null;
   email: string;
 }
 
+// startSession 产出：apps/api 据此下发 session cookie（值=sessionToken，过期由 expires 推）。
+export interface AuthSession {
+  sessionToken: string;
+  userId: UserId;
+  expires: Date;
+}
+
+// resolveSession 产出：auth-boundary 据此把 user + tenant 挂到请求上下文（TenantContext 由 tenant 派生，/auth/me 用 tenant 名/plan）。
+export interface ResolvedSession {
+  user: UserRecord;
+  tenant: TenantRecord;
+}
+
 export interface AuthService {
-  // 已有 owner membership → 返回该 tenant 的 ctx；否则创建 tenants + tenant_members(owner) 再返回。
-  ensureDefaultTenant(user: AuthUser): Promise<TenantContext>;
+  // §8.4：保证 user 至少有一个 owner tenant，返回其 owner TenantRecord（TenantContext 由 {id, ownerUserId} 派生）；并发幂等靠唯一索引兜底。
+  ensureDefaultTenant(user: AuthUser): Promise<TenantRecord>;
+  // dev-login：凭证已由 apps/api 校验，这里 upsert user + 建 session，返回 token。
+  startSession(input: { email: string; name: string | null }): Promise<AuthSession>;
+  // auth-boundary：cookie 里的 token → 有效 session 的 user → ensureDefaultTenant；无效/过期/无 user → null。
+  resolveSession(sessionToken: string): Promise<ResolvedSession | null>;
+  // logout：删 session 行（幂等——行不存在也不报错）。
+  endSession(sessionToken: string): Promise<void>;
+}
+
+export interface AuthServiceDeps {
+  readonly withSystemTransaction: WithSystemTransaction;
+  readonly sessionTtlMs: number;
+  // 可注入以便测试确定化；缺省用 node:crypto / new Date。
+  readonly generateSessionToken?: () => string;
+  readonly now?: () => Date;
+}
+
+// 默认 session token：32 字节随机 → base64url（高熵不透明串）。
+function defaultSessionToken(): string {
+  return randomBytes(32).toString("base64url");
+}
+
+// 默认 tenant 名（§1.3a）：优先 {name}的工作区，否则 {email local-part}的工作区。
+function defaultTenantName(user: AuthUser): string {
+  const name = user.name?.trim();
+  if (name !== undefined && name.length > 0) {
+    return `${name}的工作区`;
+  }
+  const local = user.email.split("@")[0];
+  return `${local !== undefined && local.length > 0 ? local : user.email}的工作区`;
+}
+
+export function createAuthService(deps: Readonly<AuthServiceDeps>): AuthService {
+  const genToken = deps.generateSessionToken ?? defaultSessionToken;
+  const now = deps.now ?? ((): Date => new Date());
+
+  const ensureDefaultTenant = async (user: AuthUser): Promise<TenantRecord> => {
+    const existing = await deps.withSystemTransaction((sys) => sys.tenants.findOwnerTenantByUser(user.id));
+    if (existing !== null) {
+      return existing;
+    }
+    try {
+      const { tenant } = await deps.withSystemTransaction((sys) =>
+        sys.tenants.insertTenantWithOwner({
+          id: createUuidV7(),
+          name: defaultTenantName(user),
+          ownerUserId: user.id
+        })
+      );
+      return tenant;
+    } catch (err) {
+      // 并发首次登录：唯一索引兜底 → 另一请求已建 → 重查返回（事务已回滚，无孤儿 tenant）。
+      if (isUniqueViolation(err, "tenant_members_one_owner_per_user_idx")) {
+        const again = await deps.withSystemTransaction((sys) => sys.tenants.findOwnerTenantByUser(user.id));
+        if (again !== null) {
+          return again;
+        }
+      }
+      throw err;
+    }
+  };
+
+  return {
+    ensureDefaultTenant,
+
+    async startSession(input) {
+      const user = await deps.withSystemTransaction((sys) =>
+        sys.auth.upsertUserByEmail({ id: createUuidV7(), email: input.email, name: input.name })
+      );
+      const sessionToken = genToken();
+      const expires = new Date(now().getTime() + deps.sessionTtlMs);
+      await deps.withSystemTransaction((sys) =>
+        sys.auth.createSession({ sessionToken, userId: user.id, expires })
+      );
+      return { sessionToken, userId: user.id, expires };
+    },
+
+    async resolveSession(sessionToken) {
+      const user = await deps.withSystemTransaction((sys) => sys.auth.findSessionUser(sessionToken, now()));
+      if (user === null) {
+        return null;
+      }
+      const tenant = await ensureDefaultTenant({ id: user.id, name: user.name, email: user.email });
+      return { user, tenant };
+    },
+
+    endSession(sessionToken) {
+      return deps.withSystemTransaction((sys) => sys.auth.deleteSession(sessionToken));
+    }
+  };
 }

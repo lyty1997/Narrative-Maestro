@@ -1,0 +1,37 @@
+/**
+ * auth-boundary middleware（管线第二段，§4.1 / §1.3a）：只挂 /api/v1/*。
+ *
+ * 读 session cookie → authService.resolveSession（查 sessions 表 + ensureDefaultTenant）→ 把
+ * sessionUser / sessionTenant / TenantContext 挂到 c，供后续 handler 与业务 service 使用。
+ * 无 cookie / 无效 / 过期 / session 指向已删 user → auth.session_expired（401）。业务 handler 不再重复验 session。
+ */
+import { getCookie } from "hono/cookie";
+import { createMiddleware } from "hono/factory";
+import type { MiddlewareHandler } from "hono";
+
+import type { AuthService } from "@narrative-maestro/core";
+
+import type { AppConfig } from "../config/env.ts";
+import { AppError } from "../lib/app-error.ts";
+import type { AppEnv } from "../types.ts";
+
+export function authBoundary(
+  authService: AuthService,
+  config: Readonly<AppConfig>
+): MiddlewareHandler<AppEnv> {
+  return createMiddleware<AppEnv>(async (c, next) => {
+    const token = getCookie(c, config.session.cookieName);
+    if (token === undefined || token.length === 0) {
+      throw new AppError("auth.session_expired", { logMessage: "缺少 session cookie" });
+    }
+    const resolved = await authService.resolveSession(token);
+    if (resolved === null) {
+      throw new AppError("auth.session_expired", { logMessage: "session 无效 / 过期 / user 不存在" });
+    }
+    c.set("sessionUser", resolved.user);
+    c.set("sessionTenant", resolved.tenant);
+    // TenantContext 由 owner tenant + user 派生；业务 service 据此设 RLS app.tenant_id / app.user_id。
+    c.set("tenantContext", { tenantId: resolved.tenant.id, userId: resolved.user.id });
+    await next();
+  });
+}

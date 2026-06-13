@@ -72,6 +72,9 @@ importers:
       '@hono/node-server':
         specifier: ^1.14.0
         version: 1.19.14(hono@4.12.18)
+      '@narrative-maestro/core':
+        specifier: workspace:*
+        version: link:../../packages/core
       '@narrative-maestro/shared':
         specifier: workspace:*
         version: link:../../packages/shared
@@ -81,6 +84,9 @@ importers:
       pino:
         specifier: ^9.0.0
         version: 9.14.0
+      zod:
+        specifier: ^3.23.8
+        version: 3.25.76
     devDependencies:
       tsx:
         specifier: ^4.19.0

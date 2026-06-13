@@ -2224,3 +2224,26 @@ codex 在已推 dev 上扫出 2 个问题，核对真相源后均成立，逐个
 
 证据：`pnpm verify` 72 单元 + `pnpm test:db` 44 集成（新增 ProjectService 6 + ChapterService 6）全绿。
 状态：本 A.08 切片 1 待提交（dev）。下一步：A.07-字面（Auth.js）/ A.11（Gitea）就绪后接 Hono 路由 + `DomainError→AppError` translator + wire mapper。
+
+### 2026-06-13 | A.07-字面（认证边界 + 默认 tenant bootstrap）— 方案甲：后端自管 session
+
+主题：实现 plan §4.1 字面 A.07（NextAuth/Auth.js 接入边界）。**动手前探查发现假设的 auth 技术栈内部 3 处不一致**：① NextAuth 的 Credentials Provider 技术上不能用数据库 session（强制 JWT），与 migration 已建的 `sessions` 表矛盾；② 依赖 `next-auth@4` + `@auth/drizzle-adapter@1`(v5 适配器) 版本错配；③ next-auth v4 与 Next16 App Router 不搭。用户拍板**方案甲：M1 不跑 NextAuth 运行时，后端自管 session**（读 cookie→查 `sessions` 表→`ensureDefaultTenant`→`TenantContext`；dev-login 写 session 行）。用上 `sessions` 表，真 PG 可测，直接解锁 A.08 路由；NextAuth/OAuth 留 Phase 2（表+cookie 保持兼容）。先改真相源 §1.3a 再编码。
+
+完成内容（三段）：
+
+- **① 真相源**：重写 `m1-api-contract §1.3a`（后端自管 session 全契约：dev-login / cookie `nm.session` / CSRF 双提交 / tenant bootstrap）+ §6 路由表对齐 + plan §4.1 与 contract §8.4 📌 注记。
+- **② core/data**：`UserRecord`（domain）+ `sessions` 表加进 Drizzle schema（原注释「归 NextAuth adapter」，方案甲后端自管故纳入）+ `AuthRepository`（findUserByEmail/upsertUserByEmail/createSession/findSessionUser/deleteSession，系统池）挂 `SystemDb` + `AuthService`（`ensureDefaultTenant` 返回 owner `TenantRecord`、唯一索引兜底；`startSession`/`resolveSession`/`endSession`）。真 PG 6 测。
+- **③ apps/api**：`config/env.ts`（zod 校验 + 生产硬断言：`NODE_ENV=production` 且 dev 开关开 → 启动失败）+ **组合根 `createApp(deps)`**（注真 PG）+ `auth-boundary` 中间件（cookie→`resolveSession`→挂 `TenantContext`/user/tenant）+ CSRF 双提交中间件 + 路由（dev-login/logout/csrf + `/api/v1/auth/me` 出 `AuthMeResponse`）+ `server.ts` 配置校验失败即 `process.exit(1)`。中间件 6 单测 + 全流程 6 真 PG 测。
+
+关键设计：session cookie `nm.session`（HttpOnly+SameSite=Lax+生产 Secure，值=随机 base64url token，TTL 30 天）；CSRF 双提交（`nm.csrf` cookie + 响应体 token + `X-CSRF-Token` header，中间件比对 header==cookie）；`/api/auth/*` 不经 auth-boundary（登录前无 session）；`ensureDefaultTenant` 返回 `TenantRecord`（`/auth/me` 需 name/plan，`TenantContext` 由 auth-boundary 派生）；组合根是 apps/api 唯一碰 DB 处，A.08 路由再加 project/chapter service。
+
+踩坑：
+
+- NextAuth Credentials + 数据库 session 不成立（强制 JWT），契约 §1.3a 原稿自相矛盾 → 方案甲绕开。
+- apps/api 原本没依赖 `@narrative-maestro/core` 与 `zod` → package.json 补 + `pnpm install`。
+- `zod` 只在 workspace 包、不在 root → 根目录测试 import 不到 → api-auth 测试改用 `JSON.stringify`+正则取 tenant.id（沿用 api-pipeline 既有手法）。
+- `ensureDefaultTenant` 返回类型由 `TenantContext` 改 `TenantRecord`（/auth/me 需 name/plan）→ 连带改 auth-service.test 断言（`.id`/`.ownerUserId`）。
+- app.ts 由模块级 `app` 单例改 `createApp(deps)` 工厂 → 现有 `api-healthz` 测试改用 `createApp(占位 service)`；`api-pipeline` 自建 test app 不受影响。
+
+证据：`pnpm verify` 78 单元（新增 auth-middleware 6）+ `pnpm test:db` 56 集成（新增 AuthService 6 + api-auth 全流程 6）全绿。
+状态：A.07甲 待提交（dev）。下一步：**A.08 业务路由**（Hono 路由消费 A.08 service + 组合根加 project/chapter service + 注入 wire mapper 作 toSnapshot + `DomainError→AppError` translator + CSRF 现可被真写路由触发）；A.11（Gitea）/ 真 NextAuth+OAuth（Phase 2）另算。
