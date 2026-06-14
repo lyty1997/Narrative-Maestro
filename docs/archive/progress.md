@@ -2287,3 +2287,34 @@ codex 在已推 dev 上扫出 2 个问题，核对真相源后均成立，逐个
 
 证据：`pnpm verify` 78 单元全绿 + `pnpm test:db` 56 集成（含 auth-service 6 + api-auth 6）全绿；tsc / eslint / typos / format / check:docs 全过。
 状态：本 3 修待提交（dev）。其余 review 项按上述分类，等对应模块接入时再处理。
+
+---
+
+## 2026-06-14 | A.11 createRepo 子能力 + A.08 业务路由接通（两刀，dev 提交 60ca4e5 / 94520c6）
+
+主题：把已建好但「哑」的管线 / 认证 / service 层接成可调的 `/api/v1` 业务 API，并落地建项目所需的 Gitea 建仓真实现。先与用户对齐设计点（决策 Option A：`git_repo_path=repos/{projectId}` 保持不变，GiteaClient 映射 `nm-platform` org，改 git-governance §1 命名行而非改已合并 service），再编码。
+
+**刀一 A.11 createRepo（`60ca4e5`，scope=infra）**：
+- `packages/core/src/adapters/gitea/client.ts`：`createGiteaClient` 实现 `GitRepoProvisioner` 端口——原生 `fetch` + `AbortController` 超时；`POST /api/v1/orgs/{org}/repos`，201 成功 / 409（仓已存在）按 create-or-get 幂等视为成功满足端口契约 / 其余非 2xx + 网络失败抛错（→ UoW markFailedRetryable）；repo 名取 `git_repo_path` 末段。
+- `packages/core/src/adapters/gitea/env.ts`：`loadGiteaConfigFromEnv`（zod 统一校验层，token 必填 → 启动期 fail-fast）。
+- `scripts/gitea-init.sh`（幂等）+ `dev-up.sh` 接线 + `package.json gitea:init`：建 admin → 生成平台 token 写回本机 `.env` → 建 `nm-platform` org；`.env.example` 加 `GITEA_ORG` / `GITEA_ADMIN_TOKEN` 占位（解决「dev-up 不自动生成 token」）。
+- `docs/cross-cutting/git-governance.md §1` 命名行对齐 M1 实际路径映射。
+- 测试 `tests/integration/gitea-client.test.ts` 5 例（201/409 幂等/5xx/网络失败/非法路径）。
+
+**刀二 A.08 业务路由（`94520c6`，scope=api）**：
+- 组合根 `container.ts` 装配 project/chapter service，注入真 GiteaClient + wire mapper 作幂等 `toSnapshot`（core 不 import wire DTO，由边界注入序列化器）。
+- `routes/projects.ts`：POST/GET/GET:id/PATCH/DELETE + 嵌套 POST/GET `:id/chapters`；`routes/chapters.ts`：GET:id。写路由经 `requireCommandContext` 取 `Idempotency-Key`（scope 须等 operation_type，缺失/不符 → 400），按 `outcome.replayed` 分流首次 vs 重放（重放用首次快照 + status，meta 当次请求）。
+- `lib/wire/{project,chapter}-mapper.ts`：domain→wire 经 `schema.parse` 兜底（剔 `git_repo_path`、Date→ISO、契约校验，收口 review #8）；PATCH 空 body 短路不发空事件（收口 review #15）。
+- 配套 `lib/idempotency.ts` / `route-helpers.ts`（UUID 参数→not_found、分页 clamp、PageMeta）/ `domain-error-translator.ts`。
+- 测试 `tests/integration/api-projects.test.ts` 14 例（envelope/幂等头/CSRF/错误翻译/空 PATCH 短路/domain↔wire）。
+
+踩坑：
+- **Hono `app.route()` 子 app handler 抛错，父 `app.use` 中间件 `try{await next()}` catch 收不到**——起初把 DomainError→AppError 翻译做成中间件，结果业务路由抛的 DomainError 直达根 `onError` 被吞成 500。改为在全局 `onError` 里归一化翻译（onError 才是「一定收到」的边界），删掉失效中间件。已沉淀 known-issues。
+- `buildContainer` 现会装配 GiteaClient（要求 Gitea token），不碰建仓的 db 测试（api-auth）需注入 dummy Gitea env 才能 build container（生产仍 fail-fast）。
+
+遗留 / 顺延：
+- publish / versions / diff / revert 路由 + `ChapterService.publish` 真实现留**完整 A.11（#16）**（需 Gitea commit）。
+- GiteaClient 的真·端到端建仓未实跑（避免动用户 `.env`/Gitea 状态）；已只读验证 gitea CLI 经 compose 可达 + healthz pass。用户跑 `pnpm dev:up`（或 `pnpm gitea:init`）即生成 token 后可联调。
+- A.09（#19，blocked-by A.08）可启动。
+
+证据：`pnpm verify` 97 单元全绿（+14 路由 +5 gitea）+ `pnpm test:db` 56 集成全绿；tsc / eslint / typos / format / check:docs 全过。两刀已提交 dev（`60ca4e5` / `94520c6`），未推 origin。

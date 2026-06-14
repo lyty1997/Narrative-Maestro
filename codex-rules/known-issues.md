@@ -109,3 +109,15 @@
 **处理**：改用 `INSERT ... ON CONFLICT DO NOTHING`（drizzle `.onConflictDoNothing()`）：冲突时**不抛错**，事务不中止 → `.returning()` 返回空 → 在**同一事务内**安全重查取回并发已建的行；附带不覆盖既存 `name`，也不依赖 PG 自动生成的约束名（`users_email_key`）。
 
 **预防**：在「同一事务内」从唯一冲突恢复，优先 `ON CONFLICT DO NOTHING / DO UPDATE`，不要 `try/catch + 重查`（事务已 aborted）。若确需 catch 后继续用同一事务，必须先 `SAVEPOINT` 包住可能出错的语句、出错后 `ROLLBACK TO SAVEPOINT`。判断依据：恢复逻辑与出错语句是否共用同一个 `withTenantTransaction` / `withSystemTransaction`——共用就用 ON CONFLICT，分属两个独立事务才可 catch+重查（见 `ensureDefaultTenant`）。
+
+---
+
+## 2026-06-14 | Hono：app.route() 挂载的子 app handler 抛错，父 app.use 中间件的 try{await next()} catch 收不到
+
+**现象**：A.08 起初把「业务 `DomainError` → `AppError` 翻译」做成一个 `domain-error-boundary` 中间件，`app.use("/api/v1/*", ...)` 内 `try { await next() } catch`。但经 `app.route("/api/v1/projects", subApp)` 挂载的路由 handler 抛出的 `DomainError`，这个父中间件的 catch **收不到**——错误未被翻译，直达全局 `app.onError` 被当未预期错误吞成 `system.unknown` 500（测试里 `project.title_conflict` 期望 409 却得 500）。
+
+**原因**：Hono 里 `app.route()` 挂载的是一个子 Hono 实例（sub-app）；子 app handler 内抛出的异常由根 dispatch 的错误处理**直接路由到根 `app.onError`**，不会回传父 app 那条 `app.use` 中间件链的 `await next()`（即不 reject 父中间件的 next promise）。所以「用父中间件 try/catch 包住下游业务路由错误」这个在同一 app 实例内成立的模式，对 `app.route()` 子 app 不成立。对比：同 app 实例上直接 `app.get/post` 注册的 handler 抛错，父中间件能 catch（A.07 的 auth/csrf 中间件就是这么拦 AppError 的，故那条路 OK）。
+
+**处理**：把边界翻译从中间件移到全局 `onError`：`const normalized = isDomainError(err) ? translateDomainError(err) : err; if (normalized instanceof AppError) {...}`。`onError` 是「一定能收到」所有路由（含子 app）抛错的真边界。删掉失效的 `domain-error-boundary` 中间件。回归：`api-projects.test.ts` 里 service 抛 `DomainError(project.title_conflict)` 断言 409、`project.not_found` 断言 404 均过。
+
+**预防**：在 Hono 里要统一处理「所有路由（尤其 `app.route()` 子 app）」抛出的错误，落点选 `app.onError`，别指望父 `app.use` 中间件的 `try{await next()}`——后者只可靠覆盖同 app 实例上直接注册的 handler。需要在响应前对错误做归一化 / 翻译，就在 onError 里做。
