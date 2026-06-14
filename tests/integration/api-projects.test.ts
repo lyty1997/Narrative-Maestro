@@ -1,0 +1,307 @@
+/**
+ * A.08 业务路由契约自测（mock service，不连 PG）：用真 createApp（含 auth-boundary + CSRF +
+ * domain-error-boundary + 路由 + wire mapper），通过 Hono app.request 验证 envelope / 幂等头 / 错误翻译 /
+ * 空 PATCH 短路 / CSRF 守护 / domain↔wire 映射。service 用假实现，按用例注入返回或抛错。
+ */
+import { describe, expect, it } from "vitest";
+
+import { DomainError } from "@narrative-maestro/core";
+import type {
+  AuthService,
+  ChapterRecord,
+  ChapterService,
+  ProjectRecord,
+  ProjectService,
+  TenantRecord,
+  UserRecord
+} from "@narrative-maestro/core";
+
+import { createApp } from "../../apps/api/src/app.ts";
+import { loadAppConfig } from "../../apps/api/src/config/env.ts";
+
+const TS = new Date("2026-06-14T00:00:00.000Z");
+const PROJECT_ID = "00000000-0000-7000-8000-000000000100";
+const CHAPTER_ID = "00000000-0000-7000-8000-000000000200";
+
+const fakeUser: UserRecord = {
+  id: "00000000-0000-7000-8000-000000000001",
+  name: "测试用户",
+  email: "u@test.local",
+  emailVerified: null,
+  image: null,
+  timezone: "Asia/Shanghai",
+  createdAt: TS,
+  updatedAt: TS
+};
+const fakeTenant: TenantRecord = {
+  id: "00000000-0000-7000-8000-000000000010",
+  name: "测试工作区",
+  ownerUserId: fakeUser.id,
+  plan: "free",
+  createdAt: TS
+};
+const fakeProject: ProjectRecord = {
+  id: PROJECT_ID,
+  tenantId: fakeTenant.id,
+  title: "我的书",
+  templateId: "xuanhuan",
+  status: "INSPIRATION",
+  guidanceLevel: "balanced",
+  autoAdvance: false,
+  modelPreferences: {},
+  styleConfig: {},
+  monthlyCostLimitMicrounits: 30_000_000,
+  currency: "CNY",
+  gitRepoPath: `repos/${PROJECT_ID}`,
+  deletedAt: null,
+  createdAt: TS,
+  updatedAt: TS
+};
+const fakeChapter: ChapterRecord = {
+  id: CHAPTER_ID,
+  tenantId: fakeTenant.id,
+  projectId: PROJECT_ID,
+  volumeId: null,
+  chapterNumber: 1,
+  title: "第一章",
+  status: "BACKLOG",
+  draftSubstate: null,
+  gitRef: null,
+  storyArcId: null,
+  summary: null,
+  draftContentTemp: null,
+  draftRevision: 1,
+  draftSessionId: null,
+  draftUpdatedAt: null,
+  revision: 1,
+  deletedAt: null,
+  createdAt: TS,
+  updatedAt: TS
+};
+
+const fakeAuthService: AuthService = {
+  ensureDefaultTenant: () => Promise.reject(new Error("stub")),
+  startSession: () => Promise.reject(new Error("stub")),
+  resolveSession: (token) =>
+    Promise.resolve(token === "good" ? { user: fakeUser, tenant: fakeTenant } : null),
+  endSession: () => Promise.resolve()
+};
+
+const config = loadAppConfig({ NODE_ENV: "test" });
+const reject = (): Promise<never> => Promise.reject(new Error("service method not used in this case"));
+
+// 用部分覆盖构造测试 app：未覆盖的 service 方法默认 reject（被调到即测试失败，反证未走预期分支）。
+function buildApp(over: { project?: Partial<ProjectService>; chapter?: Partial<ChapterService> } = {}) {
+  const projectService: ProjectService = {
+    createProject: reject,
+    listProjects: reject,
+    getProject: reject,
+    patchProject: reject,
+    deleteProject: reject,
+    ...over.project
+  };
+  const chapterService: ChapterService = {
+    createChapter: reject,
+    getChapter: reject,
+    listChapters: reject,
+    publish: reject,
+    ...over.chapter
+  };
+  return createApp({ authService: fakeAuthService, projectService, chapterService, config });
+}
+
+// 读请求只需 session cookie；写请求加 CSRF 双提交 + Idempotency-Key。
+const readHeaders = { Cookie: "nm.session=good" };
+function writeHeaders(idempotencyKey?: string): Record<string, string> {
+  const h: Record<string, string> = {
+    Cookie: "nm.session=good; nm.csrf=csrf1",
+    "X-CSRF-Token": "csrf1",
+    "content-type": "application/json"
+  };
+  if (idempotencyKey !== undefined) {
+    h["Idempotency-Key"] = idempotencyKey;
+  }
+  return h;
+}
+const CREATE_BODY = JSON.stringify({
+  title: "我的书",
+  template_id: "xuanhuan",
+  guidance_level: "balanced",
+  auto_advance: false
+});
+
+describe("A.08 业务路由", () => {
+  it("POST /projects 首次 → 201 + domain→wire 资源（无 git_repo_path、git_repo_ready=true）", async () => {
+    const app = buildApp({
+      project: { createProject: () => Promise.resolve({ replayed: false, result: fakeProject }) }
+    });
+    const res = await app.request("/api/v1/projects", {
+      method: "POST",
+      headers: writeHeaders(`project.create:${PROJECT_ID}`),
+      body: CREATE_BODY
+    });
+    expect(res.status).toBe(201);
+    const body: unknown = await res.json();
+    expect(body).toMatchObject({
+      data: { id: PROJECT_ID, title: "我的书", template_id: "xuanhuan", git_repo_ready: true }
+    });
+    expect(JSON.stringify(body)).not.toContain("git_repo_path");
+  });
+
+  it("POST /projects 重放命中 → 用首次快照 + status，不重跑业务", async () => {
+    const snapshot = { id: PROJECT_ID, title: "我的书", status: "INSPIRATION" };
+    const app = buildApp({
+      project: {
+        createProject: () => Promise.resolve({ replayed: true, responseStatus: 201, responseBody: snapshot })
+      }
+    });
+    const res = await app.request("/api/v1/projects", {
+      method: "POST",
+      headers: writeHeaders(`project.create:${PROJECT_ID}`),
+      body: CREATE_BODY
+    });
+    expect(res.status).toBe(201);
+    const body: unknown = await res.json();
+    expect(body).toMatchObject({ data: snapshot });
+  });
+
+  it("POST /projects 缺 Idempotency-Key → 400 request.invalid_idempotency_key（service 不被调）", async () => {
+    const app = buildApp(); // createProject 默认 reject：被调到即测试失败
+    const res = await app.request("/api/v1/projects", {
+      method: "POST",
+      headers: writeHeaders(),
+      body: CREATE_BODY
+    });
+    expect(res.status).toBe(400);
+    const body: unknown = await res.json();
+    expect(body).toMatchObject({ error_code: "request.invalid_idempotency_key" });
+  });
+
+  it("POST /projects 幂等键 scope 与 operation_type 不一致 → 400", async () => {
+    const app = buildApp();
+    const res = await app.request("/api/v1/projects", {
+      method: "POST",
+      headers: writeHeaders(`chapter.create:${PROJECT_ID}`),
+      body: CREATE_BODY
+    });
+    expect(res.status).toBe(400);
+  });
+
+  it("POST /projects 缺 X-CSRF-Token → 403（真写路由被 CSRF 守护）", async () => {
+    const app = buildApp();
+    const res = await app.request("/api/v1/projects", {
+      method: "POST",
+      headers: { Cookie: "nm.session=good", "content-type": "application/json" },
+      body: CREATE_BODY
+    });
+    expect(res.status).toBe(403);
+    const body: unknown = await res.json();
+    expect(body).toMatchObject({ error_code: "auth.csrf_invalid" });
+  });
+
+  it("POST /projects 标题冲突 → service 抛 DomainError → 边界翻译成 409 project.title_conflict", async () => {
+    const app = buildApp({
+      project: {
+        createProject: () =>
+          Promise.reject(new DomainError("project.title_conflict", { params: { title: "我的书" } }))
+      }
+    });
+    const res = await app.request("/api/v1/projects", {
+      method: "POST",
+      headers: writeHeaders(`project.create:${PROJECT_ID}`),
+      body: CREATE_BODY
+    });
+    expect(res.status).toBe(409);
+    const body: unknown = await res.json();
+    expect(body).toMatchObject({ error_code: "project.title_conflict", params: { title: "我的书" } });
+  });
+
+  it("GET /projects → 列表 envelope（summary + page meta）", async () => {
+    const app = buildApp({
+      project: { listProjects: () => Promise.resolve({ items: [fakeProject], nextCursor: null }) }
+    });
+    const res = await app.request("/api/v1/projects", { headers: readHeaders });
+    expect(res.status).toBe(200);
+    const body: unknown = await res.json();
+    expect(body).toMatchObject({
+      data: [{ id: PROJECT_ID, title: "我的书", status: "INSPIRATION" }],
+      page: { next_cursor: null, has_more: false }
+    });
+  });
+
+  it("GET /projects/{id} → 200 资源", async () => {
+    const app = buildApp({ project: { getProject: () => Promise.resolve(fakeProject) } });
+    const res = await app.request(`/api/v1/projects/${PROJECT_ID}`, { headers: readHeaders });
+    expect(res.status).toBe(200);
+    const body: unknown = await res.json();
+    expect(body).toMatchObject({ data: { id: PROJECT_ID } });
+  });
+
+  it("GET /projects/{非 UUID} → 404 project.not_found（service 不被调）", async () => {
+    const app = buildApp(); // getProject 默认 reject
+    const res = await app.request("/api/v1/projects/not-a-uuid", { headers: readHeaders });
+    expect(res.status).toBe(404);
+    const body: unknown = await res.json();
+    expect(body).toMatchObject({ error_code: "project.not_found" });
+  });
+
+  it("GET /projects/{id} service 抛 not_found → 404", async () => {
+    const app = buildApp({
+      project: {
+        getProject: () =>
+          Promise.reject(new DomainError("project.not_found", { params: { project_id: PROJECT_ID } }))
+      }
+    });
+    const res = await app.request(`/api/v1/projects/${PROJECT_ID}`, { headers: readHeaders });
+    expect(res.status).toBe(404);
+  });
+
+  it("PATCH /projects/{id} 空 body → 短路回当前资源（patchProject 不被调）", async () => {
+    const app = buildApp({ project: { getProject: () => Promise.resolve(fakeProject) } });
+    const res = await app.request(`/api/v1/projects/${PROJECT_ID}`, {
+      method: "PATCH",
+      headers: writeHeaders(),
+      body: JSON.stringify({})
+    });
+    expect(res.status).toBe(200);
+    const body: unknown = await res.json();
+    expect(body).toMatchObject({ data: { id: PROJECT_ID } });
+  });
+
+  it("PATCH /projects/{id} 带字段 → 调 patchProject → 200", async () => {
+    const updated: ProjectRecord = { ...fakeProject, title: "新名" };
+    const app = buildApp({ project: { patchProject: () => Promise.resolve(updated) } });
+    const res = await app.request(`/api/v1/projects/${PROJECT_ID}`, {
+      method: "PATCH",
+      headers: writeHeaders(),
+      body: JSON.stringify({ title: "新名" })
+    });
+    expect(res.status).toBe(200);
+    const body: unknown = await res.json();
+    expect(body).toMatchObject({ data: { title: "新名" } });
+  });
+
+  it("POST /projects/{id}/chapters 首次 → 201 章节资源", async () => {
+    const app = buildApp({
+      chapter: { createChapter: () => Promise.resolve({ replayed: false, result: fakeChapter }) }
+    });
+    const res = await app.request(`/api/v1/projects/${PROJECT_ID}/chapters`, {
+      method: "POST",
+      headers: writeHeaders(`chapter.create:${CHAPTER_ID}`),
+      body: JSON.stringify({ chapter_number: 1, title: "第一章" })
+    });
+    expect(res.status).toBe(201);
+    const body: unknown = await res.json();
+    expect(body).toMatchObject({
+      data: { id: CHAPTER_ID, project_id: PROJECT_ID, chapter_number: 1, has_unpublished_draft: false }
+    });
+  });
+
+  it("GET /chapters/{id} → 200 章节资源", async () => {
+    const app = buildApp({ chapter: { getChapter: () => Promise.resolve(fakeChapter) } });
+    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}`, { headers: readHeaders });
+    expect(res.status).toBe(200);
+    const body: unknown = await res.json();
+    expect(body).toMatchObject({ data: { id: CHAPTER_ID, status: "BACKLOG" } });
+  });
+});

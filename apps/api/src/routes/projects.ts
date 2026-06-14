@@ -1,0 +1,147 @@
+/**
+ * 业务路由：项目 CRUD + 项目下章节 create/list（挂 /api/v1/projects，已过 auth-boundary + CSRF + domain-error-boundary）。
+ *
+ * 分层：handler 只做 wire↔domain 映射 + 调 service + 按 outcome 分流，业务规则全在 core service。
+ * - 写入幂等（create）：requireCommandContext 取 Idempotency-Key → service 走 UoW；outcome.replayed 决定首次 vs 重放。
+ * - PATCH/DELETE：非幂等（§8.5），不取 key、不走 UoW。
+ * - DomainError（not_found / *_conflict）由 domain-error-boundary 统一翻译，handler 不 try/catch。
+ */
+import { Hono } from "hono";
+
+import type { ChapterService, ProjectService } from "@narrative-maestro/core";
+import type {
+  CreateChapterCommand,
+  CreateProjectCommand,
+  PatchProjectCommand
+} from "@narrative-maestro/core";
+import {
+  ChapterCreateRequestSchema,
+  ProjectCreateRequestSchema,
+  ProjectPatchRequestSchema
+} from "@narrative-maestro/shared";
+
+import { requireCommandContext } from "../lib/idempotency.ts";
+import { parseJsonBody } from "../lib/parse.ts";
+import { ok, okList, okWithStatus } from "../lib/response.ts";
+import { parsePageQuery, requireUuidParam, toPageMeta } from "../lib/route-helpers.ts";
+import { chapterRecordToResource, chapterRecordToSummary } from "../lib/wire/chapter-mapper.ts";
+import { projectRecordToResource, projectRecordToSummary } from "../lib/wire/project-mapper.ts";
+import type { AppEnv } from "../types.ts";
+
+export interface BusinessRouteDeps {
+  readonly projectService: ProjectService;
+  readonly chapterService: ChapterService;
+}
+
+export function createProjectRoutes(deps: Readonly<BusinessRouteDeps>): Hono<AppEnv> {
+  const routes = new Hono<AppEnv>();
+
+  // POST /api/v1/projects：建项目（幂等 + 同事务建仓）。
+  routes.post("/", async (c) => {
+    const ctx = c.get("tenantContext");
+    const requestContext = c.get("requestContext");
+    const body = await parseJsonBody(c, ProjectCreateRequestSchema);
+    const command: CreateProjectCommand = {
+      title: body.title,
+      templateId: body.template_id,
+      guidanceLevel: body.guidance_level,
+      autoAdvance: body.auto_advance,
+      // exactOptionalPropertyTypes：可选字段按存在与否条件展开。
+      ...(body.monthly_cost_limit_microunits !== undefined
+        ? { monthlyCostLimitMicrounits: body.monthly_cost_limit_microunits }
+        : {})
+    };
+    const cmdCtx = requireCommandContext(c, "project.create");
+    const outcome = await deps.projectService.createProject(ctx, requestContext, command, cmdCtx);
+    if (outcome.replayed) {
+      // 重放：直接用首次持久化的资源快照 + status（meta 仍是当次请求，§1.3b business-consistent replay）。
+      return okWithStatus(c, outcome.responseBody, outcome.responseStatus);
+    }
+    return ok(c, projectRecordToResource(outcome.result), 201);
+  });
+
+  // GET /api/v1/projects：列表（cursor 分页）。
+  routes.get("/", async (c) => {
+    const ctx = c.get("tenantContext");
+    const { query, cursor } = parsePageQuery(c);
+    const page = await deps.projectService.listProjects(ctx, query);
+    const items = page.items.map(projectRecordToSummary);
+    return okList(c, items, toPageMeta(page.nextCursor, query.limit, cursor));
+  });
+
+  // GET /api/v1/projects/{projectId}：单个项目。
+  routes.get("/:projectId", async (c) => {
+    const ctx = c.get("tenantContext");
+    const projectId = requireUuidParam(c, "projectId", "project.not_found");
+    const project = await deps.projectService.getProject(ctx, projectId);
+    return ok(c, projectRecordToResource(project));
+  });
+
+  // PATCH /api/v1/projects/{projectId}：字段级更新（全部可选）。
+  routes.patch("/:projectId", async (c) => {
+    const ctx = c.get("tenantContext");
+    const requestContext = c.get("requestContext");
+    const projectId = requireUuidParam(c, "projectId", "project.not_found");
+    const body = await parseJsonBody(c, ProjectPatchRequestSchema);
+    // 空 PATCH 短路（review #15）：无任何字段时直接回当前资源，不发空 metadata_updated 事件 / 不空跑一次 UPDATE。
+    if (Object.keys(body).length === 0) {
+      const current = await deps.projectService.getProject(ctx, projectId);
+      return ok(c, projectRecordToResource(current));
+    }
+    const command: PatchProjectCommand = {
+      ...(body.title !== undefined ? { title: body.title } : {}),
+      ...(body.guidance_level !== undefined ? { guidanceLevel: body.guidance_level } : {}),
+      ...(body.auto_advance !== undefined ? { autoAdvance: body.auto_advance } : {}),
+      ...(body.monthly_cost_limit_microunits !== undefined
+        ? { monthlyCostLimitMicrounits: body.monthly_cost_limit_microunits }
+        : {}),
+      ...(body.model_preferences !== undefined ? { modelPreferences: body.model_preferences } : {}),
+      ...(body.style_config !== undefined ? { styleConfig: body.style_config } : {})
+    };
+    const updated = await deps.projectService.patchProject(ctx, requestContext, projectId, command);
+    return ok(c, projectRecordToResource(updated));
+  });
+
+  // DELETE /api/v1/projects/{projectId}：软删（不删 Gitea / EventStore）。
+  routes.delete("/:projectId", async (c) => {
+    const ctx = c.get("tenantContext");
+    const requestContext = c.get("requestContext");
+    const projectId = requireUuidParam(c, "projectId", "project.not_found");
+    await deps.projectService.deleteProject(ctx, requestContext, projectId);
+    return ok(c, { id: projectId, deleted: true });
+  });
+
+  // POST /api/v1/projects/{projectId}/chapters：建章节（幂等）。
+  routes.post("/:projectId/chapters", async (c) => {
+    const ctx = c.get("tenantContext");
+    const requestContext = c.get("requestContext");
+    const projectId = requireUuidParam(c, "projectId", "project.not_found");
+    const body = await parseJsonBody(c, ChapterCreateRequestSchema);
+    const command: CreateChapterCommand = {
+      projectId,
+      chapterNumber: body.chapter_number,
+      title: body.title,
+      // volume_id / rule_id 可为 null（显式无）或缺省（不带）；null 要透传，undefined 才省略。
+      ...(body.volume_id !== undefined ? { volumeId: body.volume_id } : {}),
+      ...(body.rule_id !== undefined ? { ruleId: body.rule_id } : {})
+    };
+    const cmdCtx = requireCommandContext(c, "chapter.create");
+    const outcome = await deps.chapterService.createChapter(ctx, requestContext, command, cmdCtx);
+    if (outcome.replayed) {
+      return okWithStatus(c, outcome.responseBody, outcome.responseStatus);
+    }
+    return ok(c, chapterRecordToResource(outcome.result), 201);
+  });
+
+  // GET /api/v1/projects/{projectId}/chapters：章节列表（先校验 project 属租户，§8.5）。
+  routes.get("/:projectId/chapters", async (c) => {
+    const ctx = c.get("tenantContext");
+    const projectId = requireUuidParam(c, "projectId", "project.not_found");
+    const { query, cursor } = parsePageQuery(c);
+    const page = await deps.chapterService.listChapters(ctx, projectId, query);
+    const items = page.items.map(chapterRecordToSummary);
+    return okList(c, items, toPageMeta(page.nextCursor, query.limit, cursor));
+  });
+
+  return routes;
+}

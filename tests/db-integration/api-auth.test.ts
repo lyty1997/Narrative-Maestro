@@ -31,8 +31,21 @@ let app: Hono<AppEnv>;
 
 beforeAll(async () => {
   // DB 连接来自 process.env（test-db.sh 注入）；auth 配置用上面显式 config（dev 凭证确定化）。
-  container = await buildContainer(config, process.env);
-  app = createApp({ authService: container.authService, config });
+  // buildContainer 现会装配 GiteaClient（loadGiteaConfigFromEnv 要求 token）；本测试不碰建仓，
+  // 故注入 dummy Gitea env 让 container 能装配起来（createGiteaClient 只建对象、不发网络）。
+  const envWithGitea: Record<string, string | undefined> = {
+    ...process.env,
+    GITEA_BASE_URL: "http://127.0.0.1:3001",
+    GITEA_ADMIN_TOKEN: "test-dummy-token",
+    GITEA_ORG: "nm-platform"
+  };
+  container = await buildContainer(config, envWithGitea);
+  app = createApp({
+    authService: container.authService,
+    projectService: container.projectService,
+    chapterService: container.chapterService,
+    config
+  });
 });
 
 afterAll(async () => {

@@ -37,7 +37,12 @@ function loadConfigOrExit(): AppConfig {
 async function main(): Promise<void> {
   const config = loadConfigOrExit();
   const container = await buildContainer(config, process.env);
-  const app = createApp({ authService: container.authService, config });
+  const app = createApp({
+    authService: container.authService,
+    projectService: container.projectService,
+    chapterService: container.chapterService,
+    config
+  });
   const port = readPort();
   const server = serve({ fetch: app.fetch, port }, (info) => {
     console.log(`API listening on http://127.0.0.1:${info.port}`);

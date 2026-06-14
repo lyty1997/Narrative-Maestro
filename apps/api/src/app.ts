@@ -4,7 +4,7 @@
  */
 import { Hono } from "hono";
 
-import type { AuthService } from "@narrative-maestro/core";
+import type { AuthService, ChapterService, ProjectService } from "@narrative-maestro/core";
 
 import type { AppConfig } from "./config/env.ts";
 import { authBoundary } from "./middleware/auth-boundary.ts";
@@ -12,10 +12,14 @@ import { csrfProtection } from "./middleware/csrf.ts";
 import { onError } from "./middleware/error-handler.ts";
 import { requestContext } from "./middleware/request-context.ts";
 import { createAuthLifecycleRoutes, createAuthMeRoutes } from "./routes/auth.ts";
+import { createChapterRoutes } from "./routes/chapters.ts";
+import { createProjectRoutes } from "./routes/projects.ts";
 import type { AppEnv } from "./types.ts";
 
 export interface AppDeps {
   readonly authService: AuthService;
+  readonly projectService: ProjectService;
+  readonly chapterService: ChapterService;
   readonly config: Readonly<AppConfig>;
 }
 
@@ -30,9 +34,12 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
 
   // /api/v1/*：先 auth-boundary（验 session → 挂 TenantContext），再 CSRF（非 GET/HEAD 双提交），再业务路由。
   // 注册顺序即执行顺序：use 必须先于 route，否则中间件不覆盖后挂的路由。
+  // 业务 DomainError → AppError 的翻译在全局 onError 里做（经 app.route 挂载的子 app handler 抛错直达根 onError）。
   app.use("/api/v1/*", authBoundary(deps.authService, deps.config));
   app.use("/api/v1/*", csrfProtection(deps.config));
   app.route("/api/v1/auth", createAuthMeRoutes());
+  app.route("/api/v1/projects", createProjectRoutes(deps));
+  app.route("/api/v1/chapters", createChapterRoutes(deps));
 
   // healthz 保持裸 { ok, service }（基础设施健康检查，不走业务 envelope、不经 auth）。
   app.get("/healthz", (c) => c.json({ ok: true, service: "narrative-maestro-api" }));

@@ -1,22 +1,34 @@
 /**
  * 组合根：启动期把 core 的 PG 客户端 / 事务 helper / service 装配好，注入给 createApp。
- * 这是 apps/api 唯一碰 DB 连接的地方——handler / middleware 只拿装配好的 service，不自己建连接。
- * A.08 路由接入时，这里再加 projectService / chapterService（注入 wire mapper 作 toSnapshot）。
+ * 这是 apps/api 唯一碰 DB 连接 + Gitea 配置的地方——handler / middleware 只拿装配好的 service。
+ *
+ * A.08 接线点：project/chapter service 在此装配，并把 apps/api 的 wire mapper 注入作 toSnapshot
+ * （core 不 import wire DTO，由边界注入序列化器，使幂等快照与路由出参用同一份映射）。
+ * gitRepoProvisioner 注入真 GiteaClient（A.11）；loadGiteaConfigFromEnv 缺 token 即启动期 fail-fast。
  */
 import {
   buildSystemDb,
   buildTenantDb,
   createAuthService,
+  createChapterService,
   createDbClient,
+  createGiteaClient,
+  createIdempotentUnitOfWork,
   createPgTransactions,
-  loadDbPoolConfigFromEnv
+  createProjectService,
+  loadDbPoolConfigFromEnv,
+  loadGiteaConfigFromEnv
 } from "@narrative-maestro/core";
-import type { AuthService, DbClient } from "@narrative-maestro/core";
+import type { AuthService, ChapterService, DbClient, ProjectService } from "@narrative-maestro/core";
 
 import type { AppConfig } from "./config/env.ts";
+import { chapterRecordToResource } from "./lib/wire/chapter-mapper.ts";
+import { projectRecordToResource } from "./lib/wire/project-mapper.ts";
 
 export interface Container {
   readonly authService: AuthService;
+  readonly projectService: ProjectService;
+  readonly chapterService: ChapterService;
   readonly dbClient: DbClient; // 仅供优雅关闭（shutdown 时 .close()）持有引用
 }
 
@@ -26,9 +38,31 @@ export async function buildContainer(
 ): Promise<Container> {
   const dbClient = await createDbClient(loadDbPoolConfigFromEnv(envSource));
   const tx = createPgTransactions({ client: dbClient, buildTenantDb, buildSystemDb });
+  const { withIdempotentUnitOfWork } = createIdempotentUnitOfWork({
+    withTenantTransaction: tx.withTenantTransaction
+  });
+
   const authService = createAuthService({
     withSystemTransaction: tx.withSystemTransaction,
     sessionTtlMs: config.session.ttlMs
   });
-  return { authService, dbClient };
+
+  // GiteaClient：建项目时的跨存储建仓端口；配置缺 token → loadGiteaConfigFromEnv 抛 ZodError → 启动失败。
+  const gitRepoProvisioner = createGiteaClient(loadGiteaConfigFromEnv(envSource));
+
+  const projectService = createProjectService({
+    withTenantTransaction: tx.withTenantTransaction,
+    withIdempotentUnitOfWork,
+    gitRepoProvisioner,
+    // 注入 wire mapper：domain ProjectRecord → JSON-safe wire 快照（首次响应与重放响应同一份映射）。
+    toProjectSnapshot: projectRecordToResource
+  });
+
+  const chapterService = createChapterService({
+    withTenantTransaction: tx.withTenantTransaction,
+    withIdempotentUnitOfWork,
+    toChapterSnapshot: chapterRecordToResource
+  });
+
+  return { authService, projectService, chapterService, dbClient };
 }

@@ -2,17 +2,31 @@ import assert from "node:assert/strict";
 
 import { test } from "vitest";
 
-import type { AuthService } from "@narrative-maestro/core";
+import type { AuthService, ChapterService, ProjectService } from "@narrative-maestro/core";
 
 import { createApp } from "../../apps/api/src/app.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
 
-// /healthz 不碰 authService：用永不被调用的占位 service（被调到即 reject，反证 healthz 不依赖 auth/DB）。
+// /healthz 不碰任何 service：用永不被调用的占位（被调到即 reject，反证 healthz 不依赖 auth/业务/DB）。
+const reject = (): Promise<never> => Promise.reject(new Error("stub: not used in healthz test"));
 const stubAuthService: AuthService = {
-  ensureDefaultTenant: () => Promise.reject(new Error("stub: not used in healthz test")),
-  startSession: () => Promise.reject(new Error("stub: not used in healthz test")),
-  resolveSession: () => Promise.reject(new Error("stub: not used in healthz test")),
-  endSession: () => Promise.reject(new Error("stub: not used in healthz test"))
+  ensureDefaultTenant: reject,
+  startSession: reject,
+  resolveSession: reject,
+  endSession: reject
+};
+const stubProjectService: ProjectService = {
+  createProject: reject,
+  listProjects: reject,
+  getProject: reject,
+  patchProject: reject,
+  deleteProject: reject
+};
+const stubChapterService: ChapterService = {
+  createChapter: reject,
+  getChapter: reject,
+  listChapters: reject,
+  publish: reject
 };
 
 const config = loadAppConfig({ NODE_ENV: "test" });
@@ -20,7 +34,12 @@ const config = loadAppConfig({ NODE_ENV: "test" });
 // 这条集成测试直接打 Hono app 的 fetch 入口，不启动真实端口、不连 PG。
 // 它守住 API 最小运行契约：路由注册、中间件链和 JSON 响应必须能一起工作。
 test("GET /healthz returns the API health contract", async () => {
-  const app = createApp({ authService: stubAuthService, config });
+  const app = createApp({
+    authService: stubAuthService,
+    projectService: stubProjectService,
+    chapterService: stubChapterService,
+    config
+  });
   const response = await app.request("/healthz");
   const body: unknown = await response.json();
 

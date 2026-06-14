@@ -31,3 +31,12 @@ export function ok(c: Context<AppEnv>, data: unknown, status: ContentfulStatusCo
 export function okList(c: Context<AppEnv>, items: readonly unknown[], page: Readonly<PageMeta>): Response {
   return c.json({ data: items, page, meta: buildMeta(c) });
 }
+
+// 动态 status 的成功响应：幂等重放命中时，status 是运行期从幂等表读出的 number（非字面量），
+// 走不了 c.json 的 ContentfulStatusCode 字面量约束，故用原生 Response（同 onError 的处理），meta 仍注入当次请求。
+export function okWithStatus(c: Context<AppEnv>, data: unknown, status: number): Response {
+  return new Response(JSON.stringify({ data, meta: buildMeta(c) }), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8" }
+  });
+}

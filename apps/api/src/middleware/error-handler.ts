@@ -8,6 +8,7 @@ import type { Context } from "hono";
 import { ERROR_HTTP_STATUS } from "@narrative-maestro/shared";
 
 import { AppError, ConflictError } from "../lib/app-error.ts";
+import { isDomainError, translateDomainError } from "../lib/domain-error-translator.ts";
 import type { AppEnv } from "../types.ts";
 
 // 统一 JSON 响应：status 为动态 number，用原生 Response 避开 Hono c.json 的字面量 status 类型约束（不用 as 断言）。
@@ -23,28 +24,33 @@ export function onError(err: Error, c: Context<AppEnv>): Response {
   const rc = c.get("requestContext");
   const logger = c.get("logger");
 
-  if (err instanceof AppError) {
+  // 边界翻译（契约 §10）：core 的 DomainError（service 业务拒绝）在此归一化成等价 AppError，再走统一响应路径。
+  // 放 onError 而非中间件：经 app.route() 挂载的子 app handler 抛错直达根 onError，不回传父中间件的 next()，
+  // onError 才是「一定能收到」的边界。
+  const normalized: Error = isDomainError(err) ? translateDomainError(err) : err;
+
+  if (normalized instanceof AppError) {
     logger.error(
       {
         event: "api.request_failed",
         method: c.req.method,
         path: c.req.path,
-        status: err.httpStatus,
-        error_code: err.code
+        status: normalized.httpStatus,
+        error_code: normalized.code
       },
       // message（人读）由 pino msg 参数承载，避免与结构化字段同名重复；缺 logMessage 时退化为 code。
-      err.logMessage ?? err.code
+      normalized.logMessage ?? normalized.code
     );
     return jsonResponse(
       {
-        error_code: err.code,
-        params: err.params,
+        error_code: normalized.code,
+        params: normalized.params,
         // 409 冲突额外回带服务端当前值快照（§2.2a）。
-        ...(err instanceof ConflictError ? { current: err.current } : {}),
+        ...(normalized instanceof ConflictError ? { current: normalized.current } : {}),
         request_id: rc.requestId,
         trace_id: rc.traceId
       },
-      err.httpStatus
+      normalized.httpStatus
     );
   }
 
