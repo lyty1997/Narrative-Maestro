@@ -117,6 +117,25 @@ describe("A.08 ProjectService 真 PG", () => {
     expect(page.items.length).toBe(1);
   });
 
+  // A.11-P1（#20）：建仓已从 tx2 回调内上移到 tx1/tx2 之间的外部副作用钩子。验证「钩子失败 → 业务行不落库
+  // （钩子在 tx2 之前）+ generic error → failed_retryable → 同 key 重试重新建仓并落库」，与迁移前等价。
+  it("建仓失败（钩子抛错）→ 项目不落库；同 key 重试重新建仓并落库", async () => {
+    const ctx = await seedTenant();
+    const opts = mkOpts("project.create");
+    createRepo.mockRejectedValueOnce(new Error("gitea down")); // 仅首次抛错，重试回落基础实现（resolve）
+
+    await expect(service.createProject(ctx, mkReq(), mkCmd("建仓失败"), opts)).rejects.toThrow("gitea down");
+    // 钩子在 tx2 之前抛错 → 没有任何 PG 业务行落库
+    expect((await service.listProjects(ctx, { limit: 50 })).items.length).toBe(0);
+    expect(createRepo).toHaveBeenCalledOnce();
+
+    // 同 key + 同 command（同 request_hash）重试：generic error → failed_retryable → reclaim → started → 重新建仓 + 落库。
+    const out = await service.createProject(ctx, mkReq(), mkCmd("建仓失败"), opts);
+    expect(out.replayed).toBe(false);
+    expect(createRepo).toHaveBeenCalledTimes(2);
+    expect((await service.listProjects(ctx, { limit: 50 })).items.length).toBe(1);
+  });
+
   it("title 唯一冲突 → DomainError(final) 不落库；同 key 重放原 409 错误体", async () => {
     const ctx = await seedTenant();
     await service.createProject(ctx, mkReq(), mkCmd("重名"), mkOpts("project.create"));

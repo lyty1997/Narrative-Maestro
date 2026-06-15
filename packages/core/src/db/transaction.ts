@@ -52,9 +52,22 @@ export type WithTenantTransaction = <T>(ctx: TenantContext, fn: TenantTransactio
 // withSystemTransaction（§5.3）。
 export type WithSystemTransaction = <T>(fn: SystemTransactionFn<T>) => Promise<T>;
 
+// 外部副作用钩子（A.11 / chapter-publish-spec §3.2）：在 tx1(begin 已提交) 之后、tx2(业务) 之前执行的
+// **非事务**副作用——如 Gitea 建仓 / commit。这样 PG 业务事务不必在外部 HTTP 往返期间持有连接（§7.3 理想时序：
+// 把「调外部系统」从「持有 DB 行锁的临界区内」挪到临界区之前）。产出值 E 透传给业务回调 fn 作第二参（如 { sha }）。
+// 钩子自管所需的只读短事务（如 publish 读草稿 + 预校验三锁），不需要 begin 记录，故只收 ctx。
+// 仅 begin=started（首次 / reclaim）才执行；replay 命中**不执行**（避免重复副作用）。
+export type ExternalEffectFn<E> = (ctx: TenantContext) => Promise<E>;
+
+// 幂等 UoW 的业务回调：tx = 绑定本事务的 TenantDb；effect = externalEffect 钩子产出（无钩子时为 undefined）。
+// E 默认 undefined（与 IdempotentUowOptions / WithIdempotentUnitOfWork 的泛型默认一致）。
+// 兼容旧形：仅收 tx 的回调（如 createChapter）在结构上仍可赋给本类型（少一个参数可赋给多一个参数的函数）。
+export type IdempotentUowFn<T, E = undefined> = (tx: TenantDb, effect: E) => Promise<T>;
+
 // 幂等 UoW 选项（§7.2）：CommandContext（operationType + idempotencyKey）+ service 算好的 requestHash
-// + 成功落库所需描述（status 语义 / 资源标识 / 快照序列化器）。泛型 T = 业务回调返回的 domain 结果。
-export interface IdempotentUowOptions<T> extends CommandContext {
+// + 成功落库所需描述（status 语义 / 资源标识 / 快照序列化器）+ 可选外部副作用钩子。
+// 泛型 T = 业务回调返回的 domain 结果；E = 外部副作用钩子产出（默认 undefined = 无钩子，行为与改造前完全一致）。
+export interface IdempotentUowOptions<T, E = undefined> extends CommandContext {
   requestHash: string;
   // 业务成功语义状态：资源新建=201 / 其余=200。写入幂等表 response_status；apps/api replay 时复用（meta 仍用当次请求）。
   // 这是“业务成功语义”（是否新建资源）而非 HTTP method/route，故不违反 §8「HTTP 概念不进 service」。
@@ -64,6 +77,8 @@ export interface IdempotentUowOptions<T> extends CommandContext {
   // domain 结果 → 可持久化 JSON 快照的纯函数。A.08 注入 domain→wire 资源映射，使快照 JSON-safe 且 replay 业务一致；
   // 注入而非 core 内写：core 不 import wire DTO（§2 分层），只调用调用方给的序列化器。
   toSnapshot: (result: T) => unknown;
+  // 可选外部副作用钩子（见 ExternalEffectFn）：在 tx1 与 tx2 之间执行，产出透传给 fn。省略 = 纯 PG 写。
+  externalEffect?: ExternalEffectFn<E>;
 }
 
 // withIdempotentUnitOfWork 的返回（§7.2）：首次执行带 domain 结果；命中重放带首次持久化的 status + 快照响应体。
@@ -75,10 +90,10 @@ export type IdempotentOutcome<T> =
 
 // withIdempotentUnitOfWork（§7.2）：begin/replay/conflict/in_progress 判定 + markSucceeded/Failed 状态机由它统一拥有；
 // 业务回调只承载业务校验 + Repository 写 + eventStore.append（在成功路径 tx2 内与 markSucceeded 原子提交）。
-export type WithIdempotentUnitOfWork = <T>(
+export type WithIdempotentUnitOfWork = <T, E = undefined>(
   ctx: TenantContext,
-  opts: IdempotentUowOptions<T>,
-  fn: TenantTransactionFn<T>
+  opts: IdempotentUowOptions<T, E>,
+  fn: IdempotentUowFn<T, E>
 ) => Promise<IdempotentOutcome<T>>;
 
 // ── A.05-3 PG 实现 ──────────────────────────────────────────────────────────

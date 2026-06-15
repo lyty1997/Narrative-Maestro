@@ -77,11 +77,14 @@ export function createProjectService(deps: Readonly<ProjectServiceDeps>): Projec
           successStatus: 201,
           resourceType: "project",
           resourceId: projectId,
-          toSnapshot: deps.toProjectSnapshot
+          toSnapshot: deps.toProjectSnapshot,
+          // 跨存储顺序（§8.1 / chapter-publish-spec §3.4）：建仓从 tx2 回调内上移到 tx1 与 tx2 之间的外部副作用钩子，
+          // PG 业务事务不再在 Gitea HTTP 往返期间持有连接。createRepo 仍 create-or-get 幂等（迁移不改其幂等契约）；
+          // replay 命中不跑钩子（避免重复建仓）；钩子失败 → markFailedRetryable（同 key 可重试，见 idempotent-uow §3.3）。
+          externalEffect: () => deps.gitRepoProvisioner.createRepo({ gitRepoPath })
         },
         async (tx) => {
-          // 跨存储顺序（§8.1）：tx1(begin) 已独立提交 processing 幂等行 → 这里先建仓（外部副作用）再写 PG。
-          await deps.gitRepoProvisioner.createRepo({ gitRepoPath });
+          // tx1(begin) + 建仓(钩子) 均已完成 → tx2 只做本地原子写（insert + append），不含外部 I/O。
           let project: ProjectRecord;
           try {
             project = await tx.projects.insertProject({

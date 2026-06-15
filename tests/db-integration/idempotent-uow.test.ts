@@ -22,6 +22,7 @@ import {
 import type {
   ChapterRecord,
   DbClient,
+  IdempotentUowFn,
   IdempotentUowOptions,
   ProjectInsert,
   TenantContext,
@@ -243,5 +244,244 @@ describe("A.07 withIdempotentUnitOfWork 真 PG", () => {
     expect(out.replayed).toBe(false);
     expect(fn2).toHaveBeenCalledOnce();
     expect(await countChapters(ctx, projectId)).toBe(1);
+  });
+});
+
+// A.11-P1（#20）：tx1(begin) 与 tx2(业务) 之间的外部副作用钩子。验证「先持久化幂等行→做外部副作用→再原子业务写」的
+// 编排：产出透传、只跑一次、replay 不重跑（不重复副作用）、钩子失败的 retryable/final 两条分流。
+describe("A.11-P1 外部副作用钩子（tx1/tx2 之间）", () => {
+  it("钩子产出值透传给业务回调 + 钩子只执行一次（成功路径）", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const key = `chapter.create:${createUuidV7()}`;
+    const chapterId = createUuidV7();
+    const hook = vi.fn((): Promise<{ sha: string }> => Promise.resolve({ sha: "abc123" }));
+    const opts: IdempotentUowOptions<ChapterRecord, { sha: string }> = {
+      operationType: "chapter.create",
+      idempotencyKey: key,
+      requestHash: HASH_A,
+      successStatus: 201,
+      resourceType: "chapter",
+      resourceId: chapterId,
+      toSnapshot: (c) => ({ id: c.id }),
+      externalEffect: hook
+    };
+    const businessFn = chapterFn(ctx, projectId, chapterId, 1, "钩子章");
+    let capturedSha: string | null = null;
+
+    const out = await withIdempotentUnitOfWork(ctx, opts, async (tx, effect) => {
+      capturedSha = effect.sha; // 验证钩子产出透传到业务回调
+      return businessFn(tx);
+    });
+
+    expect(out.replayed).toBe(false);
+    expect(hook).toHaveBeenCalledOnce();
+    expect(capturedSha).toBe("abc123");
+    expect(await countChapters(ctx, projectId)).toBe(1);
+  });
+
+  it("重放命中不执行钩子（避免重复副作用）", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const key = `chapter.create:${createUuidV7()}`;
+    const chapterId = createUuidV7();
+    const hook = vi.fn((): Promise<void> => Promise.resolve());
+    const opts: IdempotentUowOptions<ChapterRecord, void> = {
+      operationType: "chapter.create",
+      idempotencyKey: key,
+      requestHash: HASH_A,
+      successStatus: 201,
+      resourceType: "chapter",
+      resourceId: chapterId,
+      toSnapshot: (c) => ({ id: c.id }),
+      externalEffect: hook
+    };
+
+    const out1 = await withIdempotentUnitOfWork(ctx, opts, chapterFn(ctx, projectId, chapterId, 1, "第一章"));
+    expect(out1.replayed).toBe(false);
+    expect(hook).toHaveBeenCalledOnce();
+
+    // 同 key 同 hash 重放：直接回快照，钩子不再跑（fn 若跑会插第二章 → 计数变 2）。
+    const out2 = await withIdempotentUnitOfWork(
+      ctx,
+      opts,
+      chapterFn(ctx, projectId, createUuidV7(), 2, "第二章")
+    );
+    expect(out2.replayed).toBe(true);
+    expect(hook).toHaveBeenCalledOnce();
+    expect(await countChapters(ctx, projectId)).toBe(1);
+  });
+
+  it("钩子抛错（非 DomainError）→ failed_retryable，业务不落库；同 key 重试重新执行钩子+业务", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const key = `chapter.create:${createUuidV7()}`;
+    const chapterId = createUuidV7();
+    const hook = vi.fn((): Promise<void> => Promise.resolve());
+    hook.mockRejectedValueOnce(new Error("gitea down")); // 仅首次抛错，重试回落基础实现（resolve）
+    const opts: IdempotentUowOptions<ChapterRecord, void> = {
+      operationType: "chapter.create",
+      idempotencyKey: key,
+      requestHash: HASH_A,
+      successStatus: 201,
+      resourceType: "chapter",
+      resourceId: chapterId,
+      toSnapshot: (c) => ({ id: c.id }),
+      externalEffect: hook
+    };
+    const fn = vi.fn(chapterFn(ctx, projectId, chapterId, 1, "重试成功"));
+
+    await expect(withIdempotentUnitOfWork(ctx, opts, fn)).rejects.toThrow("gitea down");
+    expect(fn).not.toHaveBeenCalled(); // 钩子先于 tx2，钩子失败 → 业务回调根本没跑
+    expect(await countChapters(ctx, projectId)).toBe(0);
+
+    // 同 key 同 hash 重试：generic error → failed_retryable → reclaim → started → 钩子重跑(成功)+业务执行。
+    const out = await withIdempotentUnitOfWork(ctx, opts, fn);
+    expect(out.replayed).toBe(false);
+    expect(hook).toHaveBeenCalledTimes(2);
+    expect(fn).toHaveBeenCalledOnce();
+    expect(await countChapters(ctx, projectId)).toBe(1);
+  });
+
+  it("钩子抛 DomainError(final) → failed_final，业务不落库；同 key 重放原失败", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const key = `chapter.create:${createUuidV7()}`;
+    const chapterId = createUuidV7();
+    const hook = vi.fn(
+      (): Promise<void> =>
+        Promise.reject(new DomainError("gitea.version_not_found", { params: { git_ref: "deadbeef" } }))
+    );
+    const opts: IdempotentUowOptions<ChapterRecord, void> = {
+      operationType: "chapter.create",
+      idempotencyKey: key,
+      requestHash: HASH_A,
+      successStatus: 201,
+      resourceType: "chapter",
+      resourceId: chapterId,
+      toSnapshot: (c) => ({ id: c.id }),
+      externalEffect: hook
+    };
+    const fn = vi.fn(chapterFn(ctx, projectId, chapterId, 1, "不该执行"));
+
+    await expect(withIdempotentUnitOfWork(ctx, opts, fn)).rejects.toBeInstanceOf(DomainError);
+    expect(fn).not.toHaveBeenCalled();
+    expect(await countChapters(ctx, projectId)).toBe(0);
+
+    // 同 key 同 hash → 重放原失败（DomainError final → failed_final），钩子/业务都不再跑。
+    const out = await withIdempotentUnitOfWork(ctx, opts, fn);
+    expect(out.replayed).toBe(true);
+    if (out.replayed) {
+      expect(out.responseStatus).toBe(404);
+      expect(out.responseBody).toEqual({
+        error_code: "gitea.version_not_found",
+        params: { git_ref: "deadbeef" }
+      });
+    }
+    expect(hook).toHaveBeenCalledOnce();
+    expect(fn).not.toHaveBeenCalled();
+  });
+
+  it("钩子成功但 tx2 抛错（PG 抖动/崩溃）→ failed_retryable；同 key 重试钩子重跑 + 业务自愈（§3.5-③ 前置）", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const key = `chapter.create:${createUuidV7()}`;
+    const chapterId = createUuidV7();
+    const hook = vi.fn((): Promise<{ sha: string }> => Promise.resolve({ sha: "cafe" }));
+    const opts: IdempotentUowOptions<ChapterRecord, { sha: string }> = {
+      operationType: "chapter.create",
+      idempotencyKey: key,
+      requestHash: HASH_A,
+      successStatus: 201,
+      resourceType: "chapter",
+      resourceId: chapterId,
+      toSnapshot: (c) => ({ id: c.id }),
+      externalEffect: hook
+    };
+
+    // 第一次：钩子成功（外部副作用已发生）但 tx2 业务回调抛 generic 错 → tx2 回滚 + failed_retryable（不删幂等行）。
+    // 这是钩子引入后最贴近生产 publish 失败形态的组合，也是 §3.5-③「commit 已发生、PG 未变 → 同 key 自愈」的前置。
+    const failingFn: IdempotentUowFn<ChapterRecord, { sha: string }> = () =>
+      Promise.reject(new Error("pg blip"));
+    await expect(withIdempotentUnitOfWork(ctx, opts, failingFn)).rejects.toThrow("pg blip");
+    expect(hook).toHaveBeenCalledOnce(); // 副作用已发生
+    expect(await countChapters(ctx, projectId)).toBe(0); // tx2 回滚，无业务行
+
+    // 同 key 同 hash 重试：failed_retryable → reclaim → started → 钩子重跑 + 业务成功（验证 retryable 而非 final）。
+    let reentrySha: string | null = null;
+    const okFn: IdempotentUowFn<ChapterRecord, { sha: string }> = (tx, effect) => {
+      reentrySha = effect.sha; // 重入后钩子产出仍正确透传给业务回调
+      return chapterFn(ctx, projectId, chapterId, 1, "自愈成功")(tx);
+    };
+    const out = await withIdempotentUnitOfWork(ctx, opts, okFn);
+    expect(out.replayed).toBe(false);
+    expect(reentrySha).toBe("cafe");
+    expect(hook).toHaveBeenCalledTimes(2); // 钩子在重入后重跑（非 final、未消费 key）
+    expect(await countChapters(ctx, projectId)).toBe(1);
+  });
+
+  it("begin=conflict（同 key 不同 hash）→ 不执行钩子", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const key = `chapter.create:${createUuidV7()}`;
+    const chapterId = createUuidV7();
+    const hook = vi.fn((): Promise<void> => Promise.resolve());
+    const opts: IdempotentUowOptions<ChapterRecord, void> = {
+      operationType: "chapter.create",
+      idempotencyKey: key,
+      requestHash: HASH_A,
+      successStatus: 201,
+      resourceType: "chapter",
+      resourceId: chapterId,
+      toSnapshot: (c) => ({ id: c.id }),
+      externalEffect: hook
+    };
+    // 先用 HASH_A 占位成功一次（钩子跑 1 次），再清计数。
+    await withIdempotentUnitOfWork(ctx, opts, chapterFn(ctx, projectId, chapterId, 1, "占位"));
+    hook.mockClear();
+
+    // 同 key 不同 hash（HASH_B）→ conflict：早退发生在钩子之前，钩子不应触发（钉死「钩子仅 started 才跑」）。
+    const optsB: IdempotentUowOptions<ChapterRecord, void> = {
+      ...opts,
+      requestHash: HASH_B,
+      resourceId: createUuidV7()
+    };
+    await expect(
+      withIdempotentUnitOfWork(ctx, optsB, chapterFn(ctx, projectId, createUuidV7(), 2, "x"))
+    ).rejects.toBeInstanceOf(IdempotencyConflictError);
+    expect(hook).not.toHaveBeenCalled();
+  });
+
+  it("begin=in_progress（processing 未超时）→ 不执行钩子", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const key = `chapter.create:${createUuidV7()}`;
+    const chapterId = createUuidV7();
+    // 直接 seed 一个已提交、未超时的 processing 行（模拟前一次请求仍在执行）。
+    await withTenantTransaction(ctx, (db) =>
+      db.idempotency.begin({
+        tenantId: ctx.tenantId,
+        userId: ctx.userId,
+        operationType: "chapter.create",
+        idempotencyKey: key,
+        requestHash: HASH_A,
+        expiresAt: new Date(Date.now() + 10 * 60 * 1000)
+      })
+    );
+    const hook = vi.fn((): Promise<void> => Promise.resolve());
+    const opts: IdempotentUowOptions<ChapterRecord, void> = {
+      operationType: "chapter.create",
+      idempotencyKey: key,
+      requestHash: HASH_A,
+      successStatus: 201,
+      resourceType: "chapter",
+      resourceId: chapterId,
+      toSnapshot: (c) => ({ id: c.id }),
+      externalEffect: hook
+    };
+    await expect(
+      withIdempotentUnitOfWork(ctx, opts, chapterFn(ctx, projectId, chapterId, 1, "x"))
+    ).rejects.toBeInstanceOf(IdempotencyInProgressError);
+    expect(hook).not.toHaveBeenCalled();
   });
 });

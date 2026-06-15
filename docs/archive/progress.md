@@ -508,6 +508,7 @@
    - 项目月度成本上限默认 $20 → ¥30（DeepSeek + Kimi + GLM 单价远低于 Claude）
 
 **落地范围**（约 30+ 处编辑跨 9 份文档）：
+
 - `architecture.md`：§11 全章重写（§11.1 LLM 范围 / §11.3 任务分层 / §11.4 家族内降级 / §11.5 摘要）+ §4.2 LLM Gateway 服务声明
 - `phase1-scope.md`：§1.3 不做的事 / §4.3 LLM 接入 / §5.16 L2 LLM 调用层 / §5.18 计量与限额 / §6.1 Phase 2 留项
 - `backend/services/llm-gateway-spec.md`：§1 实现层选型 / §5.2 层 3 家族内降级 / §6.2 路由表 / §7.2-7.4 多家族 key 池 / §8.1 TokenUsage / §10 边界 / §11 Phase 2 演进
@@ -519,10 +520,12 @@
 - `CLAUDE.md`：技术栈 LLM 行
 
 **Phase 1 边界保持不变**：
+
 - 流式 SSE / 五层兜底 / 平台 key 池 / BYOK 内部化 / 4 类配额 / 计量限额 — 接口契约与实现策略不动
 - ProviderAdapter 仅是适配工具，本系统的 §3 接口契约 / §5 兜底链 / §6 路由表 / §8 监控仍由 Gateway 自行实现
 
 **风险**：
+
 - 已确认不使用 LiteLLM TS SDK；M1.A.12 直接实现 fetch OpenAI-compatible API 的 ProviderAdapter
 - DeepSeek / Kimi / GLM 内置内容过滤更严，可能触发更多 L2 拦截 → 由 Director 转译用户调整大纲 / 细纲
 
@@ -559,12 +562,14 @@ docs/
 6. **Step 5 文档导航**：新建 `docs/README.md`（按问题找文档表 + 维护原则 + 编码期对照清单）
 
 **核心收益**：
+
 - architecture.md 从 1800+ 行瘦身到 1138 行；剩余内容下沉到 8 份独立 spec
 - 每个决议都有**唯一真相源**（spec 文件），architecture 仅保留指针 + 摘要
 - 目录层级清晰体现三分离：前端 vs 后端 / Agent vs 服务 vs 数据 / 模块 vs 横切
 - 跨文档引用用相对路径（IDE 跳转友好）
 
 **执行风险与缓解**：
+
 - Edit 长 old_string 字符级精确匹配（全/半角括号）易出错 → 改用 Python 脚本按章节标题定界提取，零字符级匹配
 - 拆出后引用断裂 → spec 顶部声明真相源 + 关联章节；架构层留指针；用相对路径让 IDE 跳转友好
 
@@ -573,6 +578,7 @@ docs/
 **背景**：用户指出 phase1-scope.md 粒度太粗，无法指导每轮迭代（缺任务粒度 / 依赖关系 / 工日估算 / DoD / 风险登记 / 外部依赖跟踪 / 架构骨架→模块映射）。phase1-scope.md 的职责是范围硬边界，不应承担排期。决议：另起 `docs/implementation-plan.md` 承接迭代级排期。
 
 **新文档结构**（568 行）：
+
 - §0 文档定位（与 phase1-scope.md 职责区分）
 - §1 整体路线（Phase 1 总工期 225 PD ≈ 22.5 周，2 人团队历时 ≈ 5.5 个月）
 - §2 任务粒度约定（单 task ≤ 3 PD / 编号 `M{N}.{Track}.{seq}` / 状态标记 5 种 / 任务卡字段）
@@ -590,6 +596,7 @@ docs/
 - 附录 A：M1 任务依赖图（文字版 + 关键路径）
 
 **与其他文档的协作模型**：
+
 - `phase1-scope.md` = 范围硬边界（做什么 / 不做）
 - `implementation-plan.md` = 怎么做 / 谁先谁后 / 多久（每周 sprint 实时维护）
 - `progress.md` = 已发生的进度日志（事后追加）
@@ -608,6 +615,7 @@ docs/
 **拍板**：**全后端 API 实现，前端只触发 + 下载**
 
 理由：
+
 - DOCX 二进制 → 服务端 `docx` lib 或 pandoc 子进程更稳；前端不可靠
 - AI 生成内容标识必须服务端注入防篡改
 - 项目 zip 含 git bundle，前端拿不到 git 数据
@@ -615,6 +623,7 @@ docs/
 - 统一计费监控
 
 接口：
+
 - `POST /chapters/{id}/export?format=md|docx` chunked stream
 - `POST /volumes/{id}/export?format=md|docx&pack=zip` chunked stream
 - `POST /projects/{id}/export?format=zip` SSE 流式
@@ -628,6 +637,7 @@ docs/
 理由：灵感是流水账数据，与章节正文"精雕细琢"不同；手动合并 UI 性价比低
 
 规则：
+
 - 多端新增 → UUIDv7 客户端生成，独立 INSERT
 - UPDATE 冲突（revision mismatch）→ `client_updated_at` 较新方胜；败方写 EventStore `inspiration.discarded_by_remote_newer` 留痕
 - DELETE + 远端有更新 → 一次性 toast 二选一
@@ -635,16 +645,18 @@ docs/
 数据 schema：`inspirations` 表加 `device_id` / `client_updated_at` / `revision` 字段；`id` UUIDv7 客户端生成
 
 落地：
+
 - `architecture.md §10.9.6` 新（灵感离线编辑合并策略 5 子节）
 - `architecture.md §12.1.4` `inspirations` 表新增（含完整字段）
 - `phase1-scope.md §5.17` 加灵感同步规则
-- `eventstore-spec.md §4.10` 新 inspiration.* 命名空间（4 事件）
+- `eventstore-spec.md §4.10` 新 inspiration.\* 命名空间（4 事件）
 
 #### P2-3 i18n 系统级策略（按用户参考设计 + 本项目化批判吸收）
 
 **拍板**：**架构层全栈预埋 + 单 locale（zh-CN）上线 + 全栈错误码契约堵住两个裂缝**
 
 核心两条路线：
+
 1. **前端类型驱动 + 真相源**：`src/i18n/zh-CN.ts` SoT；`TranslationKey = NestedKeyOf<typeof zhCN>`；后续语言 `Record<TranslationKey, string>` tsc 强制对齐
 2. **全栈错误码契约**（关键 — 堵住业务/API 层 + 后端 detail 两个常见架构裂缝）：
    - **裂缝 A 前端 API/hook**：`ApiError(errorCode: TranslationKey, params, httpStatus, logMessage?)`；组件层 catch 后 `t(e.errorCode, e.params)` 翻译
@@ -653,6 +665,7 @@ docs/
    - 错误码清单集中在 `backend/src/errors/codes.ts`，与前端 `i18n/zh-CN.ts::errors.*` 双向对齐 + CI 校验
 
 强制约束：
+
 - 自定义 ESLint 规则 `nm/no-cjk-in-data-layer`（`api/**` + 业务 hook + Service 禁 CJK 字面量，CI 阻断）
 - JSX 强制 `t()` 包装
 - `Intl.*` 统一封装在 `utils/format.ts`，禁止散用 `toLocaleDateString`
@@ -662,6 +675,7 @@ docs/
 **用户参考设计的批判吸收**：保留核心思想（类型驱动 + 真相源 + 三层 fallback + 错误码契约），去掉照搬痕迹（`frontend/src/i18n/` 路径改 Next.js App Router 的 `src/i18n/`；删 `react-refresh/only-export-components` 因为 Vite 特性 Next.js 不强相关；上传场景例子换成本项目章节并发场景；后端 routes.py 改成 Hono onError）。
 
 落地：
+
 - `architecture.md §10.10` 新（i18n 系统级策略 5 子节，含错误码契约 + 错误码样例 + Phase 1 范围划线）
 - `phase1-scope.md §1.3 / §4.2 / §5.19 / §6.1 #6` 4 处更新
   - §1.3 「❌ 多语言支持」改 「❌ 实际启用 locale 切换 UI（i18n 框架已预埋）」
@@ -674,6 +688,7 @@ docs/
 ✅ P0 全部 4 项 + P1 全部 4 项 + P2 全部 3 项 + 跨文档一致性审计 6 项 + P0/P1 后终审 14 处修复 = **设计阶段所有阻塞性决策已闭环**
 
 剩余非工程任务（不阻塞写代码）：
+
 - 算法备案（《生成式人工智能服务管理暂行办法》）
 - 用户协议 / 隐私政策起草
 
@@ -686,6 +701,7 @@ docs/
 #### 主对话扫到的真冲突（修复 14 处）
 
 **phase1-scope.md（6 处）**：
+
 1. **§6.1 #7「移动端 native app / PWA」** vs §5.17 PWA 已 Phase 1 → 拆为「移动端 native app（PWA 离线已在 Phase 1 §5.17 落地）」
 2. **§7 决策回溯**只到 2026-04-25 → 补 2026-04-27 四行（P0 闭环 / P1 闭环 / PWA 加入 Phase 1）
 3. **§5.5 EventStore 事件名** `stylist_polish_rejected` / `extension_disabled_by_circuit_breaker` → 改新格式 `stylist.polish_rejected` / `extension.disabled_by_circuit_breaker`
@@ -694,6 +710,7 @@ docs/
 6. **§5.18 `cost_threshold_reached`** → 改 `cost.threshold_reached`
 
 **architecture.md（6 处）**：
+
 1. **Line 780** 4 个 PATCH 事件名旧格式 → 改新格式
 2. **Line 826** `content_safety_blocked` → 改新格式
 3. **Line 1034** `chapter_status_changed` → 改 `chapter.status_changed`
@@ -702,9 +719,11 @@ docs/
 6. **§13 文档关系**：stylist-spec 描述补失败兜底；eventstore-spec 描述命名空间数 11 → 12（新增 extension）+ 事件 kind 35+ → 40+
 
 **eventstore-spec.md（1 处）**：
-- §4.6.1 extension.* 错误地嵌套在 §4.6 llm.* 子节下 → 提为独立 §4.7（content_safety 顺延 §4.8，import 顺延 §4.9）
+
+- §4.6.1 extension._ 错误地嵌套在 §4.6 llm._ 子节下 → 提为独立 §4.7（content_safety 顺延 §4.8，import 顺延 §4.9）
 
 **reviewer-spec.md（1 处）**：
+
 - §12 文档关系 Stylist 行：补「F2 失败兜底降级到 Writer 原 DRAFT，Reviewer 照常审核 DRAFT 不感知失败链路」
 
 #### subagent 报告误报 / 历史归档无需处理
@@ -725,16 +744,17 @@ docs/
 
 #### P1-3 计量与限额具体策略（4 决议项）
 
-| 决议项 | 拍板结果 |
-|---|---|
-| **Q1 Token 计费粒度** | 4 类 token × 系数：input × 1.0 / output × 1.0 / cache_read × 0.1 / cache_creation × 1.25；失败 partial token 仍计入；BYOK Phase 1 不开放给客户（仅运维内部使用），按官方 API 调用模式收费 |
-| **Q2 降级模型计价** | 按实际执行模型计价（Opus→Haiku 降级则按 Haiku 4.5 单价收）；前端弹「本次使用降级模型，按 X 单价计费」；EventStore `llm_call_succeeded` 已含 `fallback_path`，财务可追溯 |
+| 决议项                   | 拍板结果                                                                                                                                                                                                                                                                 |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Q1 Token 计费粒度**    | 4 类 token × 系数：input × 1.0 / output × 1.0 / cache_read × 0.1 / cache_creation × 1.25；失败 partial token 仍计入；BYOK Phase 1 不开放给客户（仅运维内部使用），按官方 API 调用模式收费                                                                                |
+| **Q2 降级模型计价**      | 按实际执行模型计价（Opus→Haiku 降级则按 Haiku 4.5 单价收）；前端弹「本次使用降级模型，按 X 单价计费」；EventStore `llm_call_succeeded` 已含 `fallback_path`，财务可追溯                                                                                                  |
 | **Q3 软/硬上限触发动作** | 用户日 token（软）：50% 无提示 / 80% toast / 100% 阻塞 + 弹对话框；不允许自助突破；次日 00:00（user.timezone）reset。项目月度成本（软）：80% toast / 100% 阻塞 + 弹对话框；用户可自助 $0-$200，超 $200 联系客服。项目数 / 存储（硬）：阻塞「新建」动作，已有内容只读保留 |
-| **Q4 内测期占位** | 用户日 token：input 500K + output 100K；项目数：5 / 用户；存储：500 MB / 用户；项目月度成本默认 $20。全部标注「placeholder, MVP 后真实数据校准」 |
+| **Q4 内测期占位**        | 用户日 token：input 500K + output 100K；项目数：5 / 用户；存储：500 MB / 用户；项目月度成本默认 $20。全部标注「placeholder, MVP 后真实数据校准」                                                                                                                         |
 
 **存量保留原则**：任何上限触发都不删除已生成内容（章节正文 / 草稿 / 大纲 / 图谱 / 版本历史全保留），仅阻塞"产生新消耗"动作。
 
 **落地编辑（约 7 处）**：
+
 - `architecture.md §4.2`：Quota Service 描述细化 + 指向 §11.5
 - `architecture.md §11.4`：自动降级行追加"按实际执行模型计费"标注
 - `architecture.md §11.5` 新增（5 子节）：Token 计费粒度 / 降级模型计价 / 软上限触发动作 / 存量保留原则 / 内测期配额占位
@@ -752,18 +772,20 @@ docs/
 
 #### P1-4 Stylist 失败兜底（4 决议项）
 
-| 决议项 | 拍板结果 |
-|---|---|
-| **EX1 F2 处置流程** | F1（LLM 调用失败）走 Gateway 五层兜底；F2（能力校验失败）扩展层自管：自动收紧参数（`preserve_original_strength` +1 档 / `max_word_change_ratio` × 0.5）重试 1 次 → 仍失败用 Writer 原 DRAFT。理由：F2 是确定性失败，参数不变重试无意义；不无限重试避免浪费 token |
-| **EX2 用户通知** | 前端 toast「Stylist polish 校验失败（原因：XX 超限），已使用原 DRAFT 继续」；不阻塞主流程，不弹用户介入对话框（与 Gateway 五层兜底层 5 区分）；billing 视图标注 `polish_failed: true` 让用户审计成本 |
-| **EX3 熔断器粒度** | 本项目内连续 3 次失败（F1+F2 合并计数；任何 1 次成功重置 counter）→ 自动禁用本项目扩展 + 横幅「Stylist 因连续失败已禁用」+ 用户手动重启 reset；不跨项目计数 |
-| **EX4 失败配额计费** | 消耗 token 照常计入 cost_estimate；与"自动降级实价计费"哲学一致：token 已被 LLM 烧掉，不退款；F1 路径上 Gateway 内部重试也按 §11.5 规则累计 |
+| 决议项               | 拍板结果                                                                                                                                                                                                                                                         |
+| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **EX1 F2 处置流程**  | F1（LLM 调用失败）走 Gateway 五层兜底；F2（能力校验失败）扩展层自管：自动收紧参数（`preserve_original_strength` +1 档 / `max_word_change_ratio` × 0.5）重试 1 次 → 仍失败用 Writer 原 DRAFT。理由：F2 是确定性失败，参数不变重试无意义；不无限重试避免浪费 token |
+| **EX2 用户通知**     | 前端 toast「Stylist polish 校验失败（原因：XX 超限），已使用原 DRAFT 继续」；不阻塞主流程，不弹用户介入对话框（与 Gateway 五层兜底层 5 区分）；billing 视图标注 `polish_failed: true` 让用户审计成本                                                             |
+| **EX3 熔断器粒度**   | 本项目内连续 3 次失败（F1+F2 合并计数；任何 1 次成功重置 counter）→ 自动禁用本项目扩展 + 横幅「Stylist 因连续失败已禁用」+ 用户手动重启 reset；不跨项目计数                                                                                                      |
+| **EX4 失败配额计费** | 消耗 token 照常计入 cost_estimate；与"自动降级实价计费"哲学一致：token 已被 LLM 烧掉，不退款；F1 路径上 Gateway 内部重试也按 §11.5 规则累计                                                                                                                      |
 
 **两类失败模式区分**：
+
 - **F1 LLM 调用失败**（网络 / 限流 / `AUTH_FAILED` / `CONTENT_FILTERED` / `SCHEMA_VALIDATION_FAILED` / `EMPTY_RESPONSE` / `OUTPUT_TRUNCATED`）→ Gateway 五层兜底承担，耗尽后扩展层判失败
 - **F2 能力校验失败**（字数 ±15% / 段落 ±10% / 实体名稳定 / 段落顺序稳定，4 项任一不过）→ 扩展层自管收紧重试
 
 **落地编辑（约 5 处）**：
+
 - `stylist-spec.md §2.7` 重写：5 子节（两类失败模式 / F2 收紧重试 / 用户通知 / 熔断器粒度 / 失败配额计费）
 - `stylist-spec.md §3.5` 微调：指向 §2.7 的处置链而不是直接说"被拒绝"
 - `stylist-spec.md §4` 边界：失败兜底条目细化（区分 F1/F2 + 熔断器粒度）
@@ -777,14 +799,14 @@ docs/
 
 #### 一、跨文档一致性审计（6 项处理结果）
 
-| # | 严重度 | 问题 | 处理 |
-|---|---|---|---|
-| 1 | 高 | Reviewer 维度 8→9 残留 in 历史归档（design-discussions.md / progress.md） | A 方案：保留历史 + 加 📌 后续更新指针；design-discussions.md 12 处 + progress.md 3 处 |
-| 2 | 高 | 扩展点措辞不一致（"预留" vs "声明不实现"）+ stylist-spec 内部矛盾 | 5 处统一为"5 个扩展点抽象基类 + 执行管线 Phase 1 全建；仅 post_draft 注册实例，其他 4 个 noop 通过"（方案 Y） |
-| 3 | 高 | LLM 模型范围 in llm-gateway-spec | **误报**——§10 第一条已明确 |
-| 4 | 中 | graph_patch_* 事件名一致性 | **误报**——所有文档已统一 |
-| 5 | 中/低 | draft_substate 单一真相源 | **误报**——architecture §5.4 已是源，writer-spec 3 处显式引用 |
-| 6 | 低 | "不做/预留/留 Phase 2"措辞混用 | subagent 方向错——三种措辞各有合理语义；真正问题是 context-orchestrator-spec §9 P0-3 漏改的 1 处矛盾，已修复 |
+| #   | 严重度 | 问题                                                                      | 处理                                                                                                          |
+| --- | ------ | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| 1   | 高     | Reviewer 维度 8→9 残留 in 历史归档（design-discussions.md / progress.md） | A 方案：保留历史 + 加 📌 后续更新指针；design-discussions.md 12 处 + progress.md 3 处                         |
+| 2   | 高     | 扩展点措辞不一致（"预留" vs "声明不实现"）+ stylist-spec 内部矛盾         | 5 处统一为"5 个扩展点抽象基类 + 执行管线 Phase 1 全建；仅 post_draft 注册实例，其他 4 个 noop 通过"（方案 Y） |
+| 3   | 高     | LLM 模型范围 in llm-gateway-spec                                          | **误报**——§10 第一条已明确                                                                                    |
+| 4   | 中     | graph*patch*\* 事件名一致性                                               | **误报**——所有文档已统一                                                                                      |
+| 5   | 中/低  | draft_substate 单一真相源                                                 | **误报**——architecture §5.4 已是源，writer-spec 3 处显式引用                                                  |
+| 6   | 低     | "不做/预留/留 Phase 2"措辞混用                                            | subagent 方向错——三种措辞各有合理语义；真正问题是 context-orchestrator-spec §9 P0-3 漏改的 1 处矛盾，已修复   |
 
 **A 方案规范**：design-discussions.md / progress.md 是工程历史归档，不回写旧条目；被后续决议覆盖时加 `**后续更新（YYYY-MM-DD｜决议名）**：...` 指针指向最新真相源。
 
@@ -802,6 +824,7 @@ docs/
 **P0-2 前后端状态同步 — D1-D7 + A1-A6 共 13 项决议**
 
 数据流层（D 系列）：
+
 - D1 流式 chunk → DRAFTING.done 一次 commit；流式期靠 EventStore（与 LLM Gateway 现有 chunk + sequence 设计一致）
 - D2 图谱**完全只读**（果不能倒因，新增 §6.0 派生性原则）—— 触发 phase1-scope §5.13 修订（"静态可视化 + 表单编辑" → "完全只读，修改入口在大纲/细纲/正文"）
 - D3 图谱表不加 revision（与 D2 一致）
@@ -811,6 +834,7 @@ docs/
 - D7 章节编辑三层保护：L1 localStorage（节流 5s）+ L2 服务端 `draft_content_temp` 字段 + L3 用户主动 commit；多 tab 走 `draft_revision` 独立乐观锁；4 个版本 API（GET versions / GET version / GET diff / POST revert）
 
 UI/交互层（A 系列，章节编辑器）：
+
 - A1 编辑入口：USER_REVIEW + APPROVED；章节审阅区右上角 `[编辑章节正文]`
 - A2 编辑器：**TipTap**（基于 ProseMirror，WYSIWYG markdown，类 Word 体验，默认隐藏源码）
 - A3 草稿状态指示：进入横幅 + 编辑器右上角 Google Docs 风格指示器
@@ -819,6 +843,7 @@ UI/交互层（A 系列，章节编辑器）：
 - A6 状态机过渡：默认 commit 不改 status；永久 toggle `[ ] 保存后重新提交审核`（默认 off + 启发式建议自动勾选 + commit 后重置）控制是否回 REVIEWING
 
 落地：
+
 - `architecture.md`：§6.0 派生性原则（新）+ §5.4 状态过渡 + §8.8.1 数据分层表（章节草稿行 + 图谱行修订） + §10.5 图谱完全只读 + §10.8 前后端状态同步协议（新章节，4 子节） + chapters 表 schema 加 4 字段（draft_content_temp / draft_revision / draft_session_id / draft_updated_at）
 - `phase1-scope.md`：§4.2 状态行（+ React Query / + TipTap） + §5.10 加 4 个版本 API + 三层保护说明 + §5.13 章节审阅区"含编辑模式" + 知识图谱区"完全只读" + §5.15 章节编辑器 UI 新章节（A1-A6 决议）
 
@@ -830,9 +855,10 @@ UI/交互层（A 系列，章节编辑器）：
 - C4 content_filter 拦截后 4 种产品流程（聊天 / Writer / Reviewer&GraphBuilder&Stylist / commit）
 - C5 法律/政策清单（用户协议 / 隐私政策 / AI 生成标识 / 用户举报通道 / **算法备案 = P1 阻塞上线**）
 - C6 核心黑名单粒度：几十个最高敏感词（未成年 X / 暴恐 / 政治敏感）
-- + 敏感词高亮标注：TipTap `content-safety-warning` mark（红色波浪线 + tooltip + 命中位置自动 apply）
+- - 敏感词高亮标注：TipTap `content-safety-warning` mark（红色波浪线 + tooltip + 命中位置自动 apply）
 
 落地：
+
 - `architecture.md §4.2` 服务层加 ContentSafetyService + `§8.9` 内容合规与平台责任新章节（3 子节）
 - `graphbuilder-spec §47` 修正措辞 + `stylist-spec §182` 修正措辞
 - `llm-gateway-spec §4.2` content_filter 行加引用 §8.9.2
@@ -841,6 +867,7 @@ UI/交互层（A 系列，章节编辑器）：
 #### 三、改动累计
 
 约 33 处编辑跨 8 份文档：
+
 - `architecture.md`：10 处（§5.4 / §6.0 新 / §8.8 新 / §8.9 新 / §10.5 / §10.8 新 / §4.2 / 4 张表 schema 加 revision / chapters 表加 4 字段）
 - `phase1-scope.md`：8 处（§4.2 / §5.10 / §5.13 / §5.14 新 / §5.15 新 / §5.16 新 / §6.1 / §6.2）
 - `design-discussions.md`：12 处历史指针
@@ -853,6 +880,7 @@ UI/交互层（A 系列，章节编辑器）：
 #### 四、Phase 2 演进决议（已写入文档，待 Linear 跟踪）
 
 新增 Phase 2 演进项（散落在多个 spec 的 Phase 2 表）：
+
 - 字段级 OT/CRDT（多 tab 同字段不冲突，Yjs / ShareDB）
 - 多人实时协作（Presence + 协同光标，WebSocket 通道与 SSE 并存）
 - 真正的自动版本保存（USER_REVIEW 状态变化 / 作者编辑 1-5 分钟节奏）
@@ -868,12 +896,14 @@ UI/交互层（A 系列，章节编辑器）：
 #### 五、遗留 P1 / P2 缺口（待下次会话处理）
 
 **P1 缺口**（4 项，阻塞 Phase 1 上线）：
+
 1. EventStore schema + 事件版本演进策略
 2. Gitea 治理（仓库命名、分支策略、commit 规范、谁来 commit、何时 tag、冲突处理）
 3. 计量与限额具体策略（token 计费粒度 / 降级模型计价 / 软上限触发动作 / 内测期定价占位）
 4. Stylist 失败兜底（结构校验拒绝后是重试 / 降级原 DRAFT / 通知用户）
 
 **P2 缺口**（3 项，可在实现期补）：
+
 1. 导出格式归属（后端 API vs 前端实现）
 2. 灵感离线编辑合并策略
 3. i18n 系统级策略
@@ -970,11 +1000,13 @@ UI/交互层（A 系列，章节编辑器）：
 **PlantUML 验证**：architecture 6 张（含升级的系统总览）+ stylist 1 张（可插拔扩展执行管线 activity diagram）+ reviewer 1 张（sequence 加 Stylist 步骤）+ writer 2 张 + graphbuilder 1 张 + llm-gateway 1 张 = 12 张全量通过。
 
 **对外影响**：
+
 - Phase 1 范围 lock（任何加 feature 必须先改 phase1-scope.md）
 - 4+N Agent 编制成为长期架构原则（不仅 Stylist，未来所有"非核心"功能都走可插拔扩展）
 - 多租户 + RLS 是数据层硬约束（任何新表都要带 tenant_id）
 
 **Phase 1 编码顺序建议**（不在 scope 文档强制）：
+
 - M1 起步：用户系统 + 多租户基础 + 单项目最小流程
 - M2：完整审核 + 图谱
 - M3：Stylist + 可插拔框架
@@ -1028,6 +1060,7 @@ UI/交互层（A 系列，章节编辑器）：
 **PlantUML 验证**：architecture 6 张 + llm-gateway 1 张（五层兜底 activity diagram） = 7 张全量通过。
 
 **Phase 2 演进路径（已在 spec §11 列出）**：
+
 - 跨家族接入（GPT / Gemini）
 - 高级流式断线续传（sequence-based）
 - 离线降级（本地小模型 fallback）
@@ -1074,6 +1107,7 @@ UI/交互层（A 系列，章节编辑器）：
 **PlantUML 验证**：architecture 6 张 + graphbuilder 1 张 + reviewer 1 张 + writer 2 张 = 10 张全量通过。
 
 **Phase 2 演进路径（已在 spec 内 §12 列出）**：
+
 - NARM-5 按实体类型子抽取器并行化：10 个节点子抽取器并发 + 1 个关系子抽取器汇总（schema 不变）
 - NARM-6 导入语义重建文件级子 agent 并发：每个文件分配子抽取器（Phase 1 已有 `source: 'import_analysis'` 与多 patch 支持）
 
@@ -1082,16 +1116,19 @@ UI/交互层（A 系列，章节编辑器）：
 **背景**：Phase 1 最大技术风险是 Reviewer 单次 LLM 调用产出 8 个维度的结构化报告能否稳定跑通——模型漏维度、JSON schema 不齐、维度之间判断互相串味是三类真实问题。本轮决议选方案 B：分 `textual` / `structural` 两轮 LLM 调用，9 维度按需要的 context 分到两轮。
 
 **决议**：
+
 - 方案：B（分层两轮）
 - `consistency` 显式拆分为 `consistency_textual`（纯文本层）+ `consistency_structural`（需结构基线）两个独立枚举值
 - 跨章节奏信号（`cross_chapter_signals`）归属 structural 轮
 - 两轮对 Director **透明**——Director 仍只看到一份合并后的 `ReviewReport`，两轮是 Reviewer 内部实现
 
 **9 维分配**：
+
 - textual 轮（3 维）：`style` / `character_behavior` / `consistency_textual`——只装配本章原文 + 最近几章 + 角色声线
 - structural 轮（6 维）：`structure` / `consistency_structural` / `pacing` / `foreshadowing` / `world_rules` / `plotline_progress`——装配大纲 + 细纲 + 图谱 + pending + 预计算 metrics
 
 **落地改动**：
+
 - `reviewer-spec.md §3.2` sequence diagram 重画：两轮 LLM 调用显式分 `== 第 1 轮 ==` / `== 第 2 轮 ==`，两轮共享 task_id
 - `reviewer-spec.md §4.2` 附加强基线按轮分装说明
 - `reviewer-spec.md §6` 全章重写：§6.1 分层两轮总览（含维度分配表 + 两轮执行关系 + Phase 2 演进路径）；§6.2 textual 轮 3 维；§6.3 structural 轮 6 维
@@ -1139,10 +1176,12 @@ UI/交互层（A 系列，章节编辑器）：
   - 原 §9.4 报告要求顺延为 §9.5
 
 **验证**：
+
 - PlantUML 全量验证通过：架构 6 张 / reviewer 1 张 / writer 2 张；director 与 context-orchestrator 无 PlantUML 块
 - 跨文档引用检查：`§5` 引用都是整章级（writer §4 / reviewer §4.1）不受细分重构影响；`§9.4` 引用只在 director-spec 自身与 progress.md，reviewer-spec 的 §9.4/§9.5 重编号不破坏外部引用
 
 **核心决议脉络（供未来回溯）**：
+
 - 三层模型不是四档压缩的装饰版——它是对"Agent 工作集治理"这件事的完整分层
 - Layer A 不等于四档压缩：A 是装配期选信号，Claude Code 四档是运行期清理噪声；两者同样有四级粒度但对象不同
 - 熔断器独立于四档档位：档位是降级，熔断是认输；长篇写作的自主循环没有认输机制会失控
@@ -1153,6 +1192,7 @@ UI/交互层（A 系列，章节编辑器）：
 基于 plan 文件 `~/.claude/plans/b-c-shimmying-bird.md` 的 11 项已决议（B1-B7 + C1-C3 + 基础设施栈变更），完成六个批次的设计文档改造：
 
 **批次 1：基础设施栈切换**
+
 - 后端存储栈：`MongoDB + Redis` → `PostgreSQL + JSONB + Apache AGE + Valkey`（避开 SSPL / GPL / RSALv2 许可传染风险）
 - 更新 `CLAUDE.md` 技术栈声明与选型原因
 - 更新 `MEMORY.md`（项目 memory）
@@ -1160,6 +1200,7 @@ UI/交互层（A 系列，章节编辑器）：
 - 更新 `architecture.md §4.2` 核心服务层描述（Knowledge Graph Service 基于 SQL + Cypher；Versioning Service 拆分 git + EventStore）
 
 **批次 2：架构级原则落地（证据链 + 事件溯源 + 独立核验 + pending 增量）**
+
 - `architecture.md §4.1.1` 协作矩阵补入：Reviewer 审核前 GraphBuilder 不写正式图谱；Director 独立核验权；节奏职责归并
 - 新增 `architecture.md §6.8`：图谱 pending 增量机制（`graph_pending_patches` 表 + merge/reject 流转）
 - 新增 `architecture.md §6.5.1`：plot_event 主归属判定流程（GraphBuilder 推断 + 用户图谱页复核）
@@ -1167,6 +1208,7 @@ UI/交互层（A 系列，章节编辑器）：
 - 新增 `architecture.md §8.6`：事件溯源（EventStore）——不可变事件 + 按需快照 + 因果链 `cause_event_id`
 
 **批次 3：B1 auto_advance 拆分 + B2 章节状态机 6 态 + Director spec**
+
 - `architecture.md §5.4` 章节状态机从 8 态压到 6 态：`BACKLOG → DRAFTING → REVIEWING → USER_REVIEW → {APPROVED, REVISING, BLOCKED}` + `draft_substate: streaming|paused|done`；PlantUML 重画
 - `architecture.md §9.4` 改名为"auto_advance 开关与最小可写门槛"；activity diagram 同步
 - `director-spec.md §4` 重写：`guidance_level`（话术档位）与 `auto_advance`（流程开关）正交拆分
@@ -1175,6 +1217,7 @@ UI/交互层（A 系列，章节编辑器）：
 - `director-spec.md §9.4` 新增"独立核验职责"——按指针读原件 / 规则化度量对照 / 反质询 Reviewer
 
 **批次 4：Reviewer / Writer spec 对齐**
+
 - `reviewer-spec.md §3.2` sequence diagram 重画：补 GraphBuilder pending 流程 + APPROVED/REVISING 分支
 - `reviewer-spec.md §6.3` 节奏审核：统一产出章内 + 跨章节奏信号，必带规则化指标
 - `reviewer-spec.md §9` 报告 schema 升级：`evidence_refs` 结构化指针 + `metrics` 规则化指标 + `baseline_ref` 基线引用；TypeScript interface 定义
@@ -1182,6 +1225,7 @@ UI/交互层（A 系列，章节编辑器）：
 - `writer-spec.md §6.1` state diagram 对齐章节状态机的 DRAFTING 内部子状态
 
 **批次 5：新建 Context Orchestrator spec**
+
 - 新建 `docs/backend/services/context-orchestrator-spec.md`（约 300 行），Phase 1 完整规范：
   - 调用接口（assemble / resolveEvidence / computeMetrics / Arc 摘要）
   - Agent 差异化裁剪规则（权重表）
@@ -1193,6 +1237,7 @@ UI/交互层（A 系列，章节编辑器）：
 - `writer-spec §4.1` / `reviewer-spec §4.1` 的"继承通用基线"改为引用 context-orchestrator-spec
 
 **批次 6：数据模型重写 + 验证 + 记录**
+
 - `architecture.md §12` 全部重写为 PG schema：
   - §12.1 PostgreSQL 表结构（projects / outlines / volumes / rules / chapters / 10 类图谱事实表 / review_reports / graph_pending_patches / event_store / snapshots / story_arcs / conversations）
   - §12.2 Apache AGE 图 schema（节点标签 + 边类型定义）
@@ -1205,6 +1250,7 @@ UI/交互层（A 系列，章节编辑器）：
 ### 2026-04-22 | 设计文档 A/D 类改造：图文并茂 + 去重 + 自然语言化
 
 完成内容：
+
 - `architecture.md`
   - §3 系统总览：ASCII 框图 → PlantUML component diagram，引言改为自然语言阐述分层动机
   - §4.1 新增"Agent 协作矩阵"作为 Agent 边界的单一真相源，供三份 spec 回引
@@ -1229,6 +1275,7 @@ UI/交互层（A 系列，章节编辑器）：
 - 所有 PlantUML 图（架构 5 张 + reviewer 1 张 + writer 2 张，共 8 张）均通过 `plantuml -failfast2` 本地编译验证
 
 遗留：
+
 - B 类设计讨论点（guidance_level 拆分、章节状态机瘦身、Reviewer/GraphBuilder 时序、节奏职责归并、Stylist 降级、Context Orchestrator 独立 spec、plotline 主归属判定）待与用户逐条讨论后再改
 - C 类数据模型隐患（projects 内嵌膨胀、knowledge_graph 整文档写入、版本管理策略）待讨论 B 类后在 §12 补"建模修订标记"
 - 四份文档仍为 draft 状态
@@ -1236,6 +1283,7 @@ UI/交互层（A 系列，章节编辑器）：
 ### 2026-04-01 | 核心设计文档重整与 Agent spec 拆分
 
 完成内容：
+
 - 重写 `docs/architecture.md`，将 A-L 十二轮已确认的系统级结论正式回写进总架构文档
 - 明确 `architecture.md` 的职责边界：只保留系统级骨架、模块分层、状态机、知识图谱、上下文管理、导入导出总流程、前端信息架构总骨架、模型接入与成本策略
 - 回写 `docs/backend/agents/director-spec.md`，补齐 Director 的阶段感知原则、`guidance_level` 机制、导入分析职责、模板策略、节奏提醒、Reviewer 报告消费方式、流式写作介入原则与结构化工作台协同关系
@@ -1245,6 +1293,7 @@ UI/交互层（A 系列，章节编辑器）：
 - 审查 `docs/architecture.md`、`docs/backend/agents/director-spec.md`、`docs/backend/agents/reviewer-spec.md`、`docs/backend/agents/writer-spec.md` 四份文档的一致性，确认当前分层方式“刚刚好”，已可作为技术规范文档编写的上游真相源
 
 遗留：
+
 - `docs/archive/design-discussions.md` 的结论仍需逐项核对，确认是否已经全部落入设计文档
 - `docs/architecture.md`、`docs/backend/agents/director-spec.md`、`docs/backend/agents/reviewer-spec.md`、`docs/backend/agents/writer-spec.md` 当前仍为 draft 状态，待用户进一步审阅确认
 - 下一步应开始编写技术规范文档，优先候选为“章节生产与 Agent 编排技术规范”
@@ -1252,6 +1301,7 @@ UI/交互层（A 系列，章节编辑器）：
 ### 2026-03-28 | 用户画像与数据迁入迁出设计
 
 完成内容：
+
 - 更新 `docs/backend/agents/director-spec.md`：新增 Section 3 "项目 Onboarding — 用户画像与自适应引导"
   - **用户经验探测**：首次用户通过 2-3 个自然问题推断经验水平；非首次用户用简短问法确认
   - **引导级别（guidance_level）**：项目级属性，三级 `guided` / `balanced` / `autonomous`，影响所有阶段的 Director 行为密度
@@ -1266,6 +1316,7 @@ UI/交互层（A 系列，章节编辑器）：
   - API 新增 4 个导入导出端点
 
 完成内容（第二轮更新）：
+
 - 根据用户反馈重构数据导入流程，按 `guidance_level` 分流：
   - `guided`/`balanced`：导入内容作为草稿，逐阶段引导确认
   - `autonomous`（素材完整）：Director 自动分析全部素材 → 生成知识图谱/可视化/写作风格 → 用户一次性确认后直接续写，不从头引导
@@ -1273,17 +1324,20 @@ UI/交互层（A 系列，章节编辑器）：
 - `architecture.md` 导入流程图同步更新，数据模型新增 `import_entry_stage` 字段
 
 遗留：
+
 - 两份文档仍为 draft 状态，待用户审阅确认
 - 导入文件的解析逻辑（Markdown 章节分割规则、DOCX 标题层级映射）需在技术规范文档中详细定义
 - `guidance_level` 对 Director prompt 的具体影响需在 prompt 设计阶段细化
 - autonomous 模式下“素材完整”的判定标准需在技术规范中定义
 
 **后续更新**：
+
 - (2026-04-25｜P0-3 决策 18) 导入格式从 "P0 Markdown+纯文本 / P1 DOCX / P2 其他工具格式" 修订为 "md / docx / txt 全部 P0 导入；md / docx P0 导出；epub / pdf 留 Phase 2"，详见 `phase1-scope.md`。
 
 ### 2026-03-28 | Plottr 深度调研 — 对 Director 与知识图谱的设计启示
 
 完成内容：
+
 - 编写 `docs/market-research/plottr-deep-dive.md`，深入调研 Plottr 三大核心功能
 - **大纲模板**：拆解 40+ 情节模板（通用/角色驱动/类型专用/短篇），分析模板内部结构（plotline + scene cards + custom attributes + Traps/Pivots）
 - **可视化时间线**：二维网格布局（章节 x 情节线矩阵）、Scene Cards/Stacks、拖放交互、颜色双层编码、筛选系统、Act 三层嵌套、Timeline ↔ Outline 双向同步
@@ -1294,16 +1348,19 @@ UI/交互层（A 系列，章节编辑器）：
 - 建议 Phase 1 内置 8 个核心模板（P0: Three Act / Hero's Journey / Save the Cat; P1: Story Circle / Romancing the Beat / 12 Step Mystery; P2: Story Genius / Fichtean Curve）
 
 遗留：
+
 - 调研结论待用户审阅，确认后更新 `director-spec.md` 和 `architecture.md`
 - 知识图谱新增 plotlines 层的数据模型需要在技术规范文档中详细定义
 - 前端多轨道时间线视图的具体交互设计待后续细化
 
 **后续更新**：
+
 - (2026-04-25｜P0-3 决策 13) 模板建议从 "8 个核心模板（Three Act / Hero's Journey / Save the Cat / Story Circle / Romancing the Beat / 12 Step Mystery / Story Genius / Fichtean Curve）" 修订为 "5 个默认题材模板（玄幻 / 仙侠 / 都市 / 历史穿越 / 现代言情甜宠），基于网文搜索调研选定"，详见 `phase1-scope.md`。
 
 ### 2026-03-18 | 市场调研与竞品分析
 
 完成内容：
+
 - 创建 `docs/market-research/` 目录，存放市场调研相关文档
 - 编写 `market-demand.md`：AI 辅助小说创作市场需求分析（市场规模、用户画像、痛点、趋势）
 - 编写 `competitor-analysis.md`：7 款竞品详细分析（NovelCrafter、NovelAI、Sudowrite、Squibler、Plottr、Atticus、通用 AI）
@@ -1311,6 +1368,7 @@ UI/交互层（A 系列，章节编辑器）：
 - 核心结论：Narrative Maestro 在知识图谱、写审分离、状态机引导三个维度具备独有优势；主要风险在产品成熟度和社区生态
 
 遗留：
+
 - 竞品定价数据部分不完整（Sudowrite 具体价格待补充）
 - 中文市场竞品（秘塔写作猫等）信息获取受限，待后续补充
 - 文档待用户审阅确认
@@ -1318,18 +1376,21 @@ UI/交互层（A 系列，章节编辑器）：
 ### 2026-03-15 | 技术栈变更：Python → TypeScript
 
 完成内容：
+
 - 后端技术栈从 Python FastAPI 切换为 TypeScript Hono
 - 全栈统一 TypeScript，前端 Next.js 不变
 - 更新 CLAUDE.md、architecture.md 中的技术栈和目录结构
 - 架构文档版本升至 v0.2-draft
 
 遗留：
+
 - architecture.md 中其他细节（数据层驱动、测试框架等）待技术规范文档中详细定义
 - 技术规范文档尚未编写
 
 ### 2026-03-14 | Director Agent 行为规范文档（初稿）
 
 完成内容：
+
 - 编写 `docs/backend/agents/director-spec.md`，定义 Director Agent 在各创作阶段的行为约束
 - INSPIRATION 阶段：三步收敛法（灵感捕获 → 维度发散 → 核心定型）
 - OUTLINE 阶段：世界观搭建（时代背景/社会结构/力量体系）、人物体系设计（强主角/群像自适应图谱结构、核心人物设定要素、反派设计约束、人物关系网）、主线结构（起承转合框架、卷划分、直线规划）
@@ -1339,10 +1400,12 @@ UI/交互层（A 系列，章节编辑器）：
 - 通用约束：引导原则、一致性检查、Agent 协作边界、状态感知
 
 遗留：
+
 - 文档状态为"讨论中"，待用户确认后改为"已确认"
 - 技术规范文档尚未编写
 
 完成内容：
+
 - 编写 `docs/architecture.md` 产品架构设计文档，与用户逐项讨论确认
 - 确定技术栈：FastAPI + Next.js + MongoDB + Redis，多模型支持
 - 设计 5 个 Agent 分工：Director / Writer / Reviewer / GraphBuilder / Stylist
@@ -1354,10 +1417,12 @@ UI/交互层（A 系列，章节编辑器）：
 - 梳理未来扩展规划：联网搜索、发文助理、灵光乍现、灵感集、剧本模式、多用户协作
 
 遗留：
+
 - 技术规范文档尚未编写
 - 架构文档状态为“讨论中”，待用户最终确认后改为“已确认”
 
 **后续更新**（架构 v0.1 → v0.2-draft → 当前）：
+
 - (2026-03-15) 后端技术栈从 FastAPI 切换为 TypeScript Hono；前端 Next.js 不变
 - (2026-04-23｜B/C 决议批次 1) 数据层从 MongoDB + Redis 切换为 PostgreSQL + JSONB + Apache AGE + Valkey（避开 SSPL / GPL 许可传染）；章节正文走 Gitea + isomorphic-git，结构化数据走 PG EventStore
 - (2026-04-23｜B/C 决议批次 3) 章节状态机从 11 状态压到 6 态：`BACKLOG → DRAFTING → REVIEWING → USER_REVIEW → {APPROVED, REVISING, BLOCKED}`，DRAFTING 内部用 `draft_substate` 表达 streaming/paused/done
@@ -1368,6 +1433,7 @@ UI/交互层（A 系列，章节编辑器）：
 ### 2026-05-11 | 业务优先实施路线落地：schema / tenant / metering 先行
 
 完成内容：
+
 - 根据用户确认，将 M1 路线从“先搭完整 SaaS 服务框架”调整为“先写不可逆业务地基”。
 - 更新 `phase1-scope.md` / `implementation-plan.md` / `architecture.md` / `data-model.md` / `quota-billing.md` / `llm-gateway-spec.md` / `m1-api-contract.md` / `i18n-and-error-codes.md`：
   - 认证改为 NextAuth / Auth.js，项目不自研密码、邮箱验证、session 生命周期。
@@ -1384,18 +1450,21 @@ UI/交互层（A 系列，章节编辑器）：
 - 新增 `tests/core/business-foundation.test.ts`，覆盖跨租户隔离、usage 记录、月度 reset、partial 失败计量、计量写失败阻塞。
 
 验证：
+
 - `npm.cmd test` 通过（5 tests）。
 - `npm.cmd run typecheck` 通过（当前用 Node 24 TypeScript strip 模式跑核心测试；完整 `tsc` 待安装 TS 工具链后接入）。
 - `npm.cmd run lint` 通过（当前为 Node 语法检查）。
 - 作用域内 `git diff --check` 通过，仅有 Windows CRLF 提示。
 
 遗留：
+
 - 旧 `implementation-plan.md §4` 仍保留历史 M1 任务清单，但 §0.5 已明确覆盖；后续可整段重排旧任务。
 - 尚未安装 TypeScript / ESLint / Drizzle / NextAuth 依赖，完整 `tsc`、数据库 migration 执行和 NextAuth adapter 接入待下一步。
 
 ### 2026-05-19 | Agent Tools 分层设计草案
 
 完成内容：
+
 - 根据用户决议新增 `docs/backend/services/agent-tools-spec.md`，将 Tools 明确拆成三层：
   - L1 公共 Agent 工具箱：所有 Agent 在授权任务内可调用的通用能力。
   - L2 Agent 独有工具箱：Director / Writer / Reviewer / GraphBuilder / Stylist 各自的业务特权工具。
@@ -1405,12 +1474,14 @@ UI/交互层（A 系列，章节编辑器）：
 - 更新 `docs/architecture.md` 与 `context-orchestrator-spec.md`，把 Agent Tool Registry / Toolbox 纳入核心服务层，并说明 Context Orchestrator 不再被理解为所有工具的唯一发放者。
 
 遗留：
+
 - 本轮仅完成设计草案，状态为待用户确认；确认后再进入代码实现。
 - 后续实现需补 `ToolRegistry` / `AgentToolbox` 类型、tool call 审计事件、L3 私有工具不进入 LLM tool list 的测试。
 
 ### 2026-05-19 | Prompt Cache 友好装配设计补充
 
 完成内容：
+
 - 根据用户关于“所有上下文由 Context Orchestrator 装配是否会降低 KV / prompt cache 命中率、导致成本膨胀”的问题，补充 prompt-cache-friendly assembly 设计约束。
 - 更新 `docs/backend/services/context-orchestrator-spec.md`：
   - 新增 §4.4 Prompt Cache 友好装配。
@@ -1425,17 +1496,20 @@ UI/交互层（A 系列，章节编辑器）：
 - 更新 `docs/architecture.md` §8.5 摘要，明确统一上下文装配不能牺牲 prompt cache 命中率。
 
 遗留：
+
 - 后续实现需补确定性序列化测试、稳定 hash 回归测试，以及 cache 命中率异常的监控查询。
 
 ### 2026-05-19 18:23:39 +08:00 | 编程前质量门禁复查
 
 完成内容：
+
 - 对照 `docs/README.md`、`codex-rules/rules/codex-workflow.md`、`typescript-coding-rules.md`、`typescript-testing-rules.md`、`git-workflow.md` 与 `implementation-plan.md`，复查正式编码前的工程规范、代码质量规范和自动门禁。
 - 确认根目录已有 `pnpm-workspace.yaml`、严格 `tsconfig.json`、类型感知 ESLint、Vitest、`pnpm typecheck` / `pnpm lint` / `pnpm test` / `pnpm test:integration` / `pnpm verify`、GitHub Actions CI 与 nightly stability workflow。
 - 运行 `pnpm typecheck`、`pnpm lint`、`pnpm test`，三者通过；运行 `pnpm test:integration` 通过，但当前没有真实集成测试用例。
 - 发现并记录当前 Linux Codex 沙箱 `bwrap loopback` 初始化失败问题，已追加到 `codex-rules/known-issues.md`。
 
 遗留：
+
 - M1.A.01 中的 Prettier、Husky、lint-staged 尚未落地；commit 本地门禁仍缺。
 - M1.D.01 中的 PR / issue 模板、commitlint、分支保护仍未落地；分支保护还需要在 GitHub 仓库设置中配置。
 - CI 已跑 typecheck / lint / unit / integration 空入口 / runtime smoke / migration，但尚未跑 Web/API build、真实集成测试、Playwright e2e、覆盖率阈值和自定义规则门禁。
@@ -1443,6 +1517,7 @@ UI/交互层（A 系列，章节编辑器）：
 ### 2026-05-19 18:37:13 +08:00 | 编程规范与门禁缺口补齐
 
 完成内容：
+
 - 补齐本地提交门禁：新增 Prettier、Husky、lint-staged、commitlint；`pre-commit` 执行 staged 文件格式化与 lint，`commit-msg` 校验提交格式。
 - 补齐协作模板：新增 PR 模板、bug / feature issue 模板，以及 GitHub branch protection 设置清单。
 - 补齐 CI 构建门禁：根 `pnpm build` 串联 API 与 Web build，CI 在基础验证和集成测试后执行构建。
@@ -1450,17 +1525,20 @@ UI/交互层（A 系列，章节编辑器）：
 - 接入格式门禁：`pnpm verify` 现在包含 `pnpm format:check`，并对现有代码 / 配置文件做了一次 Prettier 归一化。
 
 验证：
+
 - `pnpm verify` 通过：format check / typecheck / lint / 7 个测试全绿。
 - `pnpm test:integration` 通过：1 个真实集成测试。
 - `pnpm build` 通过：API type build + Next production build 均通过。
 
 遗留：
+
 - GitHub 分支保护仍需在远端仓库 Settings 中按 `.github/BRANCH_PROTECTION.md` 手动启用。
 - Playwright e2e、覆盖率阈值、i18n key 对齐、自定义 raw SQL / CJK 字符串 lint 规则仍待后续业务骨架稳定后补。
 
 ### 2026-05-20 00:05:57 +08:00 | M1 编码前文档收口
 
 完成内容：
+
 - 根据用户确认，将 `docs/backend/services/agent-tools-spec.md` 从“待用户确认”改为“已确认（用户决议落地）”，后续可作为 ToolRegistry / AgentToolbox 编码依据。
 - 重写 `docs/implementation-plan.md §4 M1 详细任务清单`，移除旧的自研 Auth / 完整 i18n 前置路线，改为 schema + tenant + metering + Project / Chapter 业务地基优先。
 - 在 `implementation-plan.md §4.0` 明确下一批 Codex 编码入口：
@@ -1473,6 +1551,7 @@ UI/交互层（A 系列，章节编辑器）：
 - 更新 M1 Definition of Done 与附录 A 任务依赖图，避免 Codex 后续被旧关键路径误导。
 
 遗留：
+
 - GitHub 远端 branch protection 仍需在仓库 Settings 中手动启用。
 - Dev services 与 migration 仍需在可运行 Docker 的本机环境做一次实机验收。
 - 下一步编码从 M1.A.05 / M1.A.06 开始；M1.A.09 草稿保存 + 章节状态机紧跟本批任务之后做。涉及接口、schema、状态机或错误码变化时继续先改对应真相源文档。
@@ -1480,19 +1559,22 @@ UI/交互层（A 系列，章节编辑器）：
 ### 2026-05-26 00:58:05 +08:00 | Phase 1 设计与 spec 完整度盘点
 
 完成内容：
+
 - 按 `docs/README.md` 文档导航复查 Phase 1 真相源：总体架构、范围、实施计划、M1 API 契约、数据模型、EventStore、Agent spec、核心服务 spec、前端与横切 spec 均已存在。
 - 确认 `architecture.md`、`phase1-scope.md`、5 个 Agent spec、Context Orchestrator、LLM Gateway、Agent Tools 等核心设计状态均为“已确认（用户决议落地）”或真相源文档。
 - 对照代码骨架确认当前实现仍停在 M1 业务地基之后：`packages/core/src/db/schema.ts` 仍为 Drizzle typed schema 占位，`apps/api/src/app.ts` 目前只有 `/healthz`，下一步仍应从 M1.A.05 / M1.A.06 开始。
 - 形成结论：当前已完成“产品架构 + 技术规范 + 核心 Agent / 服务 spec”收口，项目处于 M1 编码入口阶段，而不是继续做大方向设计阶段。
 
 遗留：
+
 - M1 API 契约已有通用响应、错误、日志、SSE、DTO 落点与 endpoint 清单，但还不是逐接口 OpenAPI 级手册；实现 Project / Chapter / Draft / Director 等接口前，需要补齐对应 request / response / error 示例。
-- 前端目前有编辑器与 PWA 专项 spec，但缺少按路由 / 页面 / 组件拆分的 UI API 与状态契约手册；进入 M1.C.* 前建议补一份前端模块实现 spec。
+- 前端目前有编辑器与 PWA 专项 spec，但缺少按路由 / 页面 / 组件拆分的 UI API 与状态契约手册；进入 M1.C.\* 前建议补一份前端模块实现 spec。
 - 层级和解耦原则清楚，但落地质量还要靠 M1.A.05-A.10 用 Repository、Service facade、ToolRegistry 与统一错误码把边界实际封住。
 
 ### 2026-05-26 12:56:00 +08:00 | M1 API 逐接口 spec 补齐
 
 完成内容：
+
 - 扩展 `docs/backend/api/m1-api-contract.md`，将原 M1 endpoint 清单补成逐接口契约。
 - 覆盖 Auth、Projects、Director / Inspiration、阶段推进、Outline、Rules、Chapters、Draft、Writer generate、Reviewer textual、Publish、Versions、Diff、Revert。
 - 为每类接口补充 request / response / errors / side effects，明确哪些操作写 EventStore、哪些操作走 Gitea、哪些操作必须通过 `meteredLlmCall`。
@@ -1500,20 +1582,24 @@ UI/交互层（A 系列，章节编辑器）：
 - 对齐当前 W+ 并发范围：project 更新暂不使用 `revision`，revision 冲突仅覆盖章节、大纲、规则、草稿等已建模对象。
 
 验证：
+
 - `git diff --check` 通过。
 
 遗留：
+
 - 本轮只补真相源 API spec，未实现 shared DTO / Hono handler。
 - 后续 M1.A.05 / M1.A.06 / M1.A.08 实现时，需要按本文档逐条落 zod schema、错误码和集成测试。
 
 ### 2026-05-26 18:15:36 +08:00 | 编码前设计文档过度 / 欠工程扫描
 
 完成内容：
+
 - 扫描 Phase 1 范围、总体架构、实施计划、M1 API 契约、数据模型、EventStore、PWA 离线等设计文档，按“过度工程 / 欠工程 / 可保留设计地基”三类做编码前审查。
 - 确认当前阶段可以进入 M1 编码，但需要在 M1.A.05 / M1.A.10 前先收口数据模型、migration、API 契约与 EventStore 事件目录的一致性。
 - 标出可暂缓实现的复杂项：5 扩展点完整动态注册、完整 PWA 后台同步、EventStore replay / snapshot / diff 全量能力、三家 LLM 完整五层兜底、PostHog + Prometheus + Grafana 全套观测。
 
 遗留：
+
 - `projects` 表字段、项目创建副作用与 Gitea repo 路径需要在 `data-model.md`、migration 与 M1 API 契约之间对齐。
 - M1 API DTO 还需落成共享 zod schema，并补字段长度、cursor 编码、409 current payload、SSE payload 的实现级契约。
 - EventStore 事件 kind 目录需要补齐 API 契约中已经使用的 `project.created` / `project.metadata_updated` / `project.stage_advanced` / `chapter.created` 等事件，或反向调整 API 契约。
@@ -1521,6 +1607,7 @@ UI/交互层（A 系列，章节编辑器）：
 ### 2026-05-26 21:04:35 +08:00 | 欠工程 1：项目建仓与 projects 字段收口
 
 完成内容：
+
 - 根据用户确认，明确 M1 创建项目必须同步创建 Gitea 仓库；失败时整次项目创建失败，不留下无仓库项目。
 - 同步 `docs/backend/data/data-model.md`：`projects` 增加 `template_id`，并将 `git_repo_path` 纳入全局唯一约束说明。
 - 同步 `packages/core/migrations/0001_business_foundation.sql`：`projects` 增加 `template_id`、`model_preferences`、`style_config`、`git_repo_path`，并补 `projects_git_repo_path_idx` 与 status 列表索引。
@@ -1528,11 +1615,13 @@ UI/交互层（A 系列，章节编辑器）：
 - 同步 `docs/implementation-plan.md`：将 Gitea `createRepo` 子能力前置到 Project API 之前，消除原 M1.A.08 与 M1.A.11 的依赖倒置。
 
 验证：
+
 - `git diff --check` 通过。
 
 ### 2026-05-26 21:27:58 +08:00 | 欠工程 2：EventStore 事件 kind 目录补齐
 
 完成内容：
+
 - 补齐 `docs/backend/data/eventstore-spec.md` 事件目录，将 API 已使用但未登记的 `project.created`、`project.metadata_updated`、`project.stage_advanced`、`chapter.created` 纳入真相源。
 - 增加 `chapter.generated` 表达 Writer 生成完成并提交初稿到 Gitea，避免把 `gitea.commit_created` 这种基础设施日志当成业务 EventStore 事件。
 - 增加 `agent.task_failed`，与 M1 API 中失败路径的 `agent.task_failed` 对齐。
@@ -1540,36 +1629,43 @@ UI/交互层（A 系列，章节编辑器）：
 - 同步 `docs/backend/api/m1-api-contract.md` 与 `docs/backend/data/data-model.md` 中的事件名摘要，保持 API、EventStore、数据模型三处一致。
 
 验证：
+
 - `git diff --check` 通过。
 
 ### 2026-05-26 23:41:32 +08:00 | 欠工程 3a：M1 cursor 编码契约定稿
 
 完成内容：
+
 - 根据用户委托，确定 M1 cursor 为后端生成的不透明分页 handle：前端只保存并原样传回，不解析、不拼接、不修改。
 - 在 `docs/backend/api/m1-api-contract.md` 固定 cursor 编码为 `base64url(JSON.stringify(payload))`，M1 暂不签名，payload 带 `v: 1` 与排序字段。
 - 固定 M1 列表排序：项目列表 `updated_at desc, id desc`；Director 消息 `created_at desc, id desc`；章节列表 `chapter_number asc, id asc`；版本列表 `created_at desc, sha desc`。
 - 增加 `request.invalid_cursor` 错误码；cursor 解析失败、版本不支持、缺字段或排序模式不匹配时返回 400，不静默回第一页。
 
 验证：
+
 - `git diff --check` 通过。
 
 ### 2026-05-27 00:23:47 +08:00 | 欠工程 3：M1 API 实现级 schema 契约补齐
 
 完成内容：
+
 - 在 `docs/backend/api/m1-api-contract.md` 增加入站字段边界，覆盖通用标量、文本字段、JSONB / 配置字段的长度、数值范围与大小限制，作为后续 zod schema 实现基线。
 - 固定 409 `current` payload：`outline.revision_conflict`、`rule.revision_conflict`、`chapter.revision_conflict`、`chapter.draft_revision_conflict`、`chapter.git_ref_conflict` 均明确返回的 current schema。
 - 补齐 SSE payload 字段级 union：`content`、`thinking`、`progress`、`usage`、`error`、`done`，并明确 sequence、occurred_at、chunk 大小、终止 chunk 与敏感信息红线。
 - 补齐 `ChapterDiffResource.diff_truncated`，与 diff 出站大小上限一致。
 
 验证：
+
 - `git diff --check` 通过。
 
 遗留：
+
 - 本轮仍只更新设计契约；shared zod schema 与 Hono handler 需要在 M1.A.06 / M1.A.08 实现。
 
 ### 2026-05-27 12:37:07 +08:00 | 欠工程 4：Auth 接入边界收口
 
 完成内容：
+
 - 在 `docs/backend/api/m1-api-contract.md` 增加 M1 Auth.js 接入边界：Auth.js / NextAuth + dev-only Credentials Provider，只打通真实 session cookie、CSRF 与默认 tenant bootstrap，不接 OAuth，不自研注册、密码 hash、邮箱验证或找回密码。
 - 固定 `/api/auth/*` 由 Auth.js 维护，业务 API 只消费 session 推导出的 `TenantContext = { tenantId, userId }`，前端不得传入或伪造 `tenant_id` / `user_id`。
 - 明确 CSRF 获取与校验规则：前端通过 `GET /api/auth/csrf` 获取 token，所有非 GET / HEAD 的 `/api/v1/*` 写请求必须带 `X-CSRF-Token`。
@@ -1577,29 +1673,35 @@ UI/交互层（A 系列，章节编辑器）：
 - 增加 `auth.dev_provider_disabled` 错误码，并同步 `docs/implementation-plan.md` 中 M1.A.07 的描述、DoD 与风险口径。
 
 验证：
+
 - `git diff --check` 通过。
 
 遗留：
+
 - 本轮只更新设计契约；Auth.js adapter、dev credentials provider、CSRF middleware 与 `ensureDefaultTenant` 实现留到 M1.A.07 编码任务。
 
 ### 2026-05-27 14:40:19 +08:00 | 欠工程 5：M1 前端模块手册补齐
 
 完成内容：
+
 - 新增 `docs/frontend/m1-frontend-contract.md`，作为 M1.C.02-M1.C.07 前端编码真相源，覆盖路由、模块边界、API client、CSRF、Idempotency-Key、React Query key、Zustand 使用边界、错误 / 冲突处理、SSE 消费、页面级契约和测试验收。
 - 明确 Writer generate 是 `POST` SSE，前端必须用 `fetch` + `ReadableStream` 解析，不能用原生 `EventSource`；同时收口 M1 不做真正后端暂停 / 恢复，只做本地停止接收与刷新恢复。
 - 同步 `docs/README.md` 文档导航、`docs/architecture.md` 前端指针和 `docs/implementation-plan.md` Track C 任务描述。
 - 修正 Track C 中原“暂停 / 恢复”表述，避免前端 UI 承诺后端 API 尚未提供的能力。
 
 验证：
+
 - `git diff --check` 通过。
 - `git diff --no-index --check /dev/null docs/frontend/m1-frontend-contract.md` 无格式问题输出。
 
 遗留：
+
 - 本轮只更新设计契约；React Query / Zustand 依赖安装、`packages/shared` zod schema、API client、SSE parser 与页面实现留到 M1.C.02-M1.C.07 编码任务。
 
 ### 2026-05-27 18:47:57 +08:00 | 欠工程 6：M1 幂等与状态码契约落盘
 
 完成内容：
+
 - 在 `docs/backend/api/m1-api-contract.md` 增加 M1 `Idempotency-Key` 服务端契约：前端 key 带业务前缀，服务端唯一作用域为 `(tenant_id, user_id, method, route_scope, idempotency_key)`，并用 `request_hash` 拒绝同 key 不同请求内容。
 - 增加幂等状态机：`processing`、`succeeded`、`failed_retryable`、`failed_final`；明确成功 replay、in-progress 并发、可重试失败和最终失败行为。
 - 补齐幂等错误码：`request.idempotency_required`、`request.invalid_idempotency_key`、`request.idempotency_in_progress`、`request.idempotency_conflict`。
@@ -1608,16 +1710,18 @@ UI/交互层（A 系列，章节编辑器）：
 - 同步 `eventstore-spec.md`、`phase1-scope.md`、`i18n-and-error-codes.md`、`frontend/m1-frontend-contract.md` 和 `implementation-plan.md` 的幂等 / 状态码口径。
 
 验证：
+
 - `git diff --check` 通过。
 - `git diff --no-index --check /dev/null docs/frontend/m1-frontend-contract.md` 无格式问题输出。
 
 遗留：
-- 本轮只更新设计契约和 M1 foundation migration；Drizzle schema、IdempotencyRepository、Hono middleware、shared zod enum、前端 `statuses.ts` 和集成测试留到 M1.A.05 / M1.A.06 / M1.C.02 实现。
 
+- 本轮只更新设计契约和 M1 foundation migration；Drizzle schema、IdempotencyRepository、Hono middleware、shared zod enum、前端 `statuses.ts` 和集成测试留到 M1.A.05 / M1.A.06 / M1.C.02 实现。
 
 ### 2026-05-27 20:25:14 +08:00 | 欠工程 7：M1 Repository / 事务 / 请求管线手册补齐
 
 完成内容：
+
 - 新增 `docs/backend/data/repository-and-transaction-contract.md`，作为 M1.A.05 / M1.A.06 的直接编码手册，覆盖 PG Repository、事务 helper、RLS session、Hono 请求管线、幂等 Unit of Work、service facade、raw SQL 白名单与集成测试矩阵。
 - 明确 handler 不能直接访问数据库、Gitea 或 provider；所有跨存储副作用必须收敛到 service facade，Repository 只负责数据库事实。
 - 固定 `withTenantTransaction` / `withSystemTransaction` 边界，说明 `SET LOCAL app.tenant_id/app.user_id` 的事务生命周期，避免连接池串租户。
@@ -1625,68 +1729,76 @@ UI/交互层（A 系列，章节编辑器）：
 - 同步 `docs/README.md`、`docs/architecture.md` 与 `docs/implementation-plan.md`，让新手册成为 M1.A.05 / M1.A.06 / M1.A.08 的编码入口。
 
 验证：
+
 - `git diff --check` 通过。
 - `git diff --no-index --check /dev/null docs/frontend/m1-frontend-contract.md` 无格式问题输出。
 - `git diff --no-index --check /dev/null docs/backend/data/repository-and-transaction-contract.md` 无格式问题输出。
 
 遗留：
-- 本轮只更新设计契约；Drizzle schema、Repository 实现、Hono middleware、service facade、幂等集成测试和真实 PG 验证留到 M1.A.05 / M1.A.06 / M1.A.08 编码任务。
 
+- 本轮只更新设计契约；Drizzle schema、Repository 实现、Hono middleware、service facade、幂等集成测试和真实 PG 验证留到 M1.A.05 / M1.A.06 / M1.A.08 编码任务。
 
 ### 2026-05-27 21:02:51 +08:00 | packages/core/src 草稿与最新设计一致性审查
 
 完成内容：
+
 - 复查 `packages/core/src` 现有草稿，确认其定位仍是 M1.A.03 / M1.A.04 的内存业务内核与计量样板，不是 M1.A.05 之后的真实 PG Repository / Service facade 实现。
 - 对照最新 `repository-and-transaction-contract.md`、`data-model.md`、`m1-api-contract.md` 与 `llm-gateway-spec.md`，识别出现有 Project / Chapter Repository 接口、Project / Chapter record 字段、幂等 / EventStore / Gitea 编排、LLM usage 字段与错误处理仍需按新手册重塑。
 - 确认可保留复用的部分：Brand ID、UUIDv7 生成、TenantContext 概念、跨租户返回 null 的规则、usage append-only 与 bucket 可重算原则、`meteredLlmCall` 记账失败即失败的核心语义、mock provider 测试样板。
 
 验证：
+
 - `npm run typecheck` 通过。
 - `npm test` 通过：2 个 test files，7 个 tests。
 
 遗留：
-- M1.A.05 实现时应新建 `db/transaction.ts`、`repositories/*`、`services/*` 边界，并将当前内存接口降级为测试 fixture / 规则样板；不要直接把 `ProjectRepository` / `ChapterRepository` 当前接口作为最终实现契约。
 
+- M1.A.05 实现时应新建 `db/transaction.ts`、`repositories/*`、`services/*` 边界，并将当前内存接口降级为测试 fixture / 规则样板；不要直接把 `ProjectRepository` / `ChapterRepository` 当前接口作为最终实现契约。
 
 ### 2026-05-27 21:11:18 +08:00 | 删除 packages/core/src 旧草稿实现
 
 完成内容：
+
 - 按用户确认，删除 `packages/core/src` 下旧 `InMemoryBusinessStore`、旧 Project / Chapter Repository interface、旧 `meteredLlmCall`、旧 usage / tenant / type 草稿和 Drizzle schema 占位文件。
 - 删除仅依赖旧草稿的 `tests/core/business-foundation.test.ts`，避免后续测试继续保护已经废弃的接口形态。
 - 同步 `docs/implementation-plan.md`：M1.A.03 / M1.A.04 不再标记为旧草稿已完成，改为按最新 Repository / API / LLM Gateway 设计重建的待办。
 
 验证：
+
 - 引用检查：`tests` / `apps` / `packages` 中已无旧 `InMemoryBusinessStore`、`createMockLlmProvider` 或 `packages/core/src/index.ts` 引用。
 - `npm run typecheck` 通过。
 - `npm test` 通过：1 个 test file，1 个 test。
 - `git diff --check` 通过。
 
 遗留：
-- `drizzle.config.ts` 仍指向未来的 `packages/core/src/db/schema.ts`；该路径将在 M1.A.05 按最新设计重建 Drizzle typed schema 时恢复。
 
+- `drizzle.config.ts` 仍指向未来的 `packages/core/src/db/schema.ts`；该路径将在 M1.A.05 按最新设计重建 Drizzle typed schema 时恢复。
 
 ### 2026-05-27 21:59:30 +08:00 | 清理开发中间产物
 
 完成内容：
+
 - 全项目扫描中间产物（排除 `node_modules` / `.git`），删除以下已被 `.gitignore` 忽略、可重新生成的产物（共约 79.1M）：
   - `narrative-maestro-desktop.png` / `narrative-maestro-mobile.png`：浏览器验证截图。
   - `.playwright-mcp/`：Playwright MCP 的 4 个 console / page 验证日志。
   - `apps/web/.next/`：Next.js 构建缓存（下次 `dev` / `build` 自动重建）。
-- 确认并保留非垃圾文件：`scripts/` 下 8 个脚本（db-* / dev-* / runtime-check）均为已提交的正式运维工具；`tests/integration/api-healthz.test.ts` 为正式集成测试。
+- 确认并保留非垃圾文件：`scripts/` 下 8 个脚本（db-_ / dev-_ / runtime-check）均为已提交的正式运维工具；`tests/integration/api-healthz.test.ts` 为正式集成测试。
 
 验证：
+
 - 删除后 `apps` / `packages` / `docs` 未再发现散落的 `.log` / `.tmp` / `dist` / `coverage` 等产物。
 - 所删项原本均在 `.gitignore` 内，`git status` 工作区仍干净，无版本库影响。
 
 遗留：
-- 无。
 
+- 无。
 
 ### 2026-05-28 | 架构内聚/耦合审查 + 补齐 6 条跨文档契约缝隙
 
 主题：应用户要求审查设计是否符合"高内聚、低耦合、模块分离、层次清晰"，并直接补齐审查发现的接口缝隙。
 
 完成内容：
+
 - **审查结论**：四个维度设计层面均达标（4 层分层 + Agent 不碰基础设施 + 协作矩阵单一真相源 + 扩展点插件化 + 三大信息隔离基础设施）；最大风险是"跨文档单一真相源"靠人工维持，接口契约易漂移。
 - **补齐 6 条缝隙（共 12 处编辑跨 5 份 spec）**：
   1. Orchestrator ↔ LLM Gateway 潜在循环耦合 → 显式**单向依赖约定**：Gateway 遇 `prompt_too_long` / 需切片时返回结构化信号给编排方（Director / Agent Runtime），由编排方重新驱动 `assemble()`，二者互不直接调用。改 `context-orchestrator-spec §5.1.3` + `llm-gateway-spec §4.1 / §5.2`。
@@ -1697,14 +1809,15 @@ UI/交互层（A 系列，章节编辑器）：
   6. Orchestrator §2.2 "不做业务判断" 与 Layer B 自主压缩表面矛盾 → 加边界澄清：叙事业务判断 vs 系统级上下文治理。改 `context-orchestrator-spec §2.2`。
 
 遗留：
-- 契约校验自动化尚未落地（错误码对齐 CI + 跨服务 DTO 单源派生）。当前无 `codes.ts` / zod schema / i18n 常量，待 M1 对应脚手架就位后逐项接入；建议把"接口契约 CI 检查"作为防文档漂移的根本对策推广。
 
+- 契约校验自动化尚未落地（错误码对齐 CI + 跨服务 DTO 单源派生）。当前无 `codes.ts` / zod schema / i18n 常量，待 M1 对应脚手架就位后逐项接入；建议把"接口契约 CI 检查"作为防文档漂移的根本对策推广。
 
 ### 2026-05-28 | 文档漂移防线：docs 跨引用完整性检查器落地 + 修复 2 处真漂移
 
 主题：把"防文档漂移"从纪律下沉为自动化检查（针对 markdown，区别于针对 .ts 代码的契约 CI）。
 
 完成内容：
+
 - 新增 `scripts/check-doc-links.mjs`（零依赖，仅 node 内置）：校验 docs/ 跨文档引用完整性。
   - E1 文件引用 `xxx.md` → 目标可解析（兼容本仓库 4 种路径写法 + 裸文件名兜底）；E2 章节引用 `xxx.md §N.N` → 目标文件存在 + 该编号标题真实存在；W2 同文件 `](#slug)` 锚点。
   - 豁免：`docs/archive/**`（append-only 历史，规定不回写）、占位示例（`<name>-spec.md`/`xxx.md`/`ch001.md`）、`project_*.md`（私有 memory 讨论记录，不在 docs/ 内）。
@@ -1716,18 +1829,20 @@ UI/交互层（A 系列，章节编辑器）：
   - `phase1-scope.md` 指向 `eventstore-spec.md §4.6.1`（不存在，stylist 事件在 §4.7）→ 改 §4.7。
 
 验证：
+
 - `node scripts/check-doc-links.mjs` 退出码 0，31 份 md 全部引用完整。
 - `pnpm format:check` 全仓通过；`eslint scripts/check-doc-links.mjs` PASS。
 
 遗留：
-- 进阶文档检查（TS 代码块抽取编译比对 canonical 类型 / 重复 schema 块检测 / spec 头部约定 lint）未做，按需再加。
 
+- 进阶文档检查（TS 代码块抽取编译比对 canonical 类型 / 重复 schema 块检测 / spec 头部约定 lint）未做，按需再加。
 
 ### 2026-05-28 | 状态控制枚举跨层审查 + F1/F2/F3 落地
 
 主题：审查各层级状态控制枚举的完整性与一致性，修复 1 处真跨层不一致 + 数据层中文 enum 违反自家 i18n 约定 + 补转移矩阵真相源。
 
 完成内容：
+
 - **审查结论**：各层状态枚举设计完整（项目 / 章节 / Agent 任务 / LLM / 幂等 / 审核 / pending / 扩展点 / Director 引导档），按层归属清晰；4 类问题中 3 类本轮已修。
 - **F1 跨层不一致修复**：`KG` vs `KNOWLEDGE_GRAPH`——架构 §5 用 `KNOWLEDGE_GRAPH`，但 API/data/前端/计划用 `KG`。统一为 `KNOWLEDGE_GRAPH`（与架构对齐，3 处 IMPORT 简写顺手也统一为 IMPORT_ANALYSIS），共 14 处真正的 enum 引用跨 5 份文档（PlantUML 里 `database KG as ...` 别名和 `KG Service` 服务名简称不动）。
 - **F2 数据层中文 enum 替换**：违反 `i18n-and-error-codes.md §3` 禁止数据层 CJK 字面量的约定。
@@ -1742,21 +1857,23 @@ UI/交互层（A 系列，章节编辑器）：
   - 将作为 `transitionTo()` 校验器和 `project.invalid_transition` / `chapter.invalid_transition` 错误码的唯一数据源；PlantUML 退化为可视化文档。
 
 验证：
+
 - `node scripts/check-doc-links.mjs` 退出码 0；新加的 JSDoc 内 `architecture.md §5.1 / §5.4` 引用被检查器一并校验通过。
 - `pnpm format:check` 全仓通过。
 - `grep KG` 真相源残留为零（仅剩 PlantUML 变量别名）；`grep 主线 \| 角色线 / 埋设 \| 延续` 在 data-model 与 architecture 真相源处为零。
 
 遗留：
+
 - F4（SSE chunk type / Writer UI state 无 TS 联合类型）待 `packages/contracts` 落地时一并补；目前优先级低。
 - 下游 spec（graphbuilder / reviewer / director）prose 里"主线、支线、角色线"等自然语言表述未动——读起来更顺，且真相源已英文化，无歧义。
 - `architecture.md §5` 的 PlantUML 状态机图未自动从转移矩阵生成；目前是"两份手写但同源"的关系，PlantUML 改了得回看转移矩阵。后续可加一个"PlantUML ↔ 转移矩阵一致性"校验脚本进 doc-link 检查器。
-
 
 ### 2026-05-28 | 补两处遗漏的运行状态机转移契约
 
 主题：用户校准"状态控制 = 运行时状态迁移枚举"严格口径后，重审发现 2 处真·遗漏（有迁移行为但无显式枚举 + 转移表），按 F3 同模式补齐。
 
 完成内容：
+
 - **伏笔状态机（ForeshadowingStatus）**：值已英化但缺转移规则。在 `graphbuilder-spec §7.5` 新增机器可读 `ALLOWED_FORESHADOWING_TRANSITIONS` 常量 + 初始状态 + 迁移驱动方注释（抽取驱动 / 源头驱动 / 修复驱动 三类）。`paid_off` 设为终态、`forgotten → paid_off` 不直接允许（须经 developing），保证派生层不绕过"引用建构"阶段。
 - **扩展 Agent 运行状态机（ExtensionStatus）**：原 `extension_agent_configs.enabled boolean` 三态丢失，把"用户主动禁用 vs 熔断器禁用"两种语义压平了。改为：
   - data-model 把字段从 `enabled boolean` 改为 `status enum`（enabled / disabled_by_user / disabled_by_circuit_breaker）+ 新加 `consecutive_failures int default 0` 用于熔断器计数
@@ -1764,19 +1881,21 @@ UI/交互层（A 系列，章节编辑器）：
 - **索引化 m1-api-contract §8.1**：在 F3 已加的 const 块末尾追加跨域索引注释，指向 graphbuilder §7.5 / stylist §2.9 / architecture §5.4（DraftSubstate）/ 事件驱动状态的位置，让"§8.1 = 全仓状态机注册表"成立。
 
 验证：
+
 - `node scripts/check-doc-links.mjs` 退出码 0；新加 JSDoc 引用（§6.1 / §2.4 / §2.7.4 / §2.7.5）全部通过校验。
 - `pnpm format:check` 全仓通过。
 - `grep extension.*enabled` 残留检查：原 `enabled boolean` 字段被替换，无悬空引用。
 
 遗留：
-- 事件驱动的"状态"（agent.task_* / llm.call_* / provider health）目前从事件流派生当前态，没有 `agent_tasks.status` 这类 status 字段。这是与事件溯源架构（架构 §8.6）一致的有意设计，不算遗漏；只是查询当前态需要 EventStore replay 或聚合视图。Phase 2 视性能再决定要不要加 status 投影表。
 
+- 事件驱动的"状态"（agent.task*\* / llm.call*\* / provider health）目前从事件流派生当前态，没有 `agent_tasks.status` 这类 status 字段。这是与事件溯源架构（架构 §8.6）一致的有意设计，不算遗漏；只是查询当前态需要 EventStore replay 或聚合视图。Phase 2 视性能再决定要不要加 status 投影表。
 
 ### 2026-06-01 | 进入编码阶段：Linear M1 任务拆解落地 + Phase 2 tracker 重建
 
 主题：设计阶段全闭环后启动「构建工程骨架」第一步——把 `implementation-plan.md §4` 的 M1 拆解映射成 Linear issue（team=AxiomMind / project=Narrative_Maestro / key=AXMI），归档过时的旧 Phase 2 issue 并按当前设计重建。
 
 完成内容：
+
 - **归档旧 Phase 2 issue**：AXMI-1~7 / 15 / 16（仍 active 的 9 个）全部 Canceled；AXMI-8~14 早已 Duplicate/Canceled。理由：内容已过时（写「固定 5 Agent」「8 维 Reviewer」，与当前「4 核心+N 扩展」「9 维 Reviewer」不符）。
 - **创建 M1 里程碑**：`M1 — 单用户单项目最小闭环`（target 2026-08-22），描述含范围真相源指针与不做项。
 - **创建 28 个 M1 task issue（AXMI-27~54）**，1:1 映射 plan §4，按附录 A 依赖图设 blocked-by：
@@ -1789,20 +1908,22 @@ UI/交互层（A 系列，章节编辑器）：
 - **重建 Phase 2 tracker（AXMI-55 父 + 56~62 子）**：按当前设计修正——4 核心+N 扩展 / 9 维 Reviewer；7 条子工作流（deriveChildContext 基础设施 / Reviewer 9 维并行 / GraphBuilder 10 类并行 / 导入文件级并发 / Director 反质询=子 agent / Writer tool_use / 扩展框架演进），父 tracker 正文含完整路线图，是 Phase 2 唯一现行真相源。
 
 验证：
+
 - 全部 issue 经 Linear MCP 创建成功并回读确认（id、milestone、blocked-by、parent 关系无误）。
 - 当前编码入口（plan §4.0）：A.05/A.06/A.07/A.10/A.11/A.08 六个 task；真正可立即开工的是 A.03、A.06（仅依赖已完成的 A.01）。
 
 遗留：
+
 - Linear MCP 走的是已过移除日期的 SSE 传输，写操作约 1/3~1/2 概率被「pre-removal deprecation」随机拒绝，靠重试逐个成功（最多重试 ~6 次）。后续如需大批量 Linear 写操作，建议先迁移到 `https://mcp.linear.app/mcp` 新端点。
 - M2~M5 暂不在 Linear 落地（用户决策「仅 M1 task 级」）；按 plan「M1 完成 80% 时再细化」原则，临近启动再建。
 - 代码尚未开始写；下一步从 A.03（TenantContext/Repository 类型契约重建）+ A.06（Hono 错误码/trace 管线）两个无前置阻塞的入口启动，每 task 一个可独立 PR。
-
 
 ### 2026-06-01 | bootstrap 代码审查 → 推倒重建（含 A.01）
 
 主题：用户要求实测 `pnpm verify && pnpm build` 并审 bootstrap 代码。审出 2 个明确 bug，用户决策「趁早期全部推倒（含 A.01）、按定稿契约重建」。
 
 审查结论：
+
 - `pnpm build` ✅ 通过（api `tsc -p apps/api` + web `next build`）。
 - `pnpm verify` 🔴 失败（exit 2，卡 `tsc --noEmit`）。**dev 分支 CI 的 quality job 一直是红的**（自 2026-05-28 加 `check-doc-links.mjs` 起；之后全是 docs 提交没人注意）。
 - 🔴 缺陷 1：根 `tsconfig.json` 把 `scripts/**/*.mjs` 纳入 `checkJs:true` 全 strict，与 `eslint.config.js` 明确把 scripts `disableTypeChecked`「不纳入类型图」的意图冲突 → `check-doc-links.mjs` 报 17 处 implicit-any/possibly-undefined。
@@ -1811,23 +1932,26 @@ UI/交互层（A 系列，章节编辑器）：
 - 做得对的：业务表全 FORCE RLS + WITH CHECK、`llm_usage_events` append-only trigger、`draft_revision`/`revision` 分离、chapter/draft 枚举与契约一致、idempotency 表对齐 §1.3b。
 
 动作：
+
 - 新建分支 `feature/s1-bootstrap-rebuild`；teardown commit `85b3a56` 删除 43 个跟踪文件（apps/ packages/ deploy/ .github/ scripts/ tests/ + 根构建配置 + .husky + .env.example），保留 `docs/ codex-rules/ AGENTS.md CLAUDE.md .gitignore .claude`，未跟踪的 `.env`（真实密钥）原样保留。全部内容可从 git 历史恢复。
 - Linear reopen `AXMI-27/28/29/30/31`（A.01/A.02/C.01/D.01/D.02）→ Todo（A.01 升 High）。
 
 重建原则（待执行）：
-- 同样的栈与严格度（pnpm workspace + 全 strict tsconfig + eslint strictTypeChecked），但把 2 个 bug 设计掉：① scripts/*.mjs 要么补类型标注、要么单独宽松 tsconfig（与 eslint 意图对齐，二选一待定）；② migration `project_status` 直接用 `KNOWLEDGE_GRAPH`，且补一条「migration 枚举 ↔ 契约 ProjectStatus 一致性」检查防再漂。
+
+- 同样的栈与严格度（pnpm workspace + 全 strict tsconfig + eslint strictTypeChecked），但把 2 个 bug 设计掉：① scripts/\*.mjs 要么补类型标注、要么单独宽松 tsconfig（与 eslint 意图对齐，二选一待定）；② migration `project_status` 直接用 `KNOWLEDGE_GRAPH`，且补一条「migration 枚举 ↔ 契约 ProjectStatus 一致性」检查防再漂。
 - 每 task 一个可独立 PR；先 A.01 再 A.02/C.01/D.01/D.02。
 
 遗留：
+
 - 重建尚未开始；待与用户确认重建方式（scripts 类型处理路线 / 是否一次性重搭 vs 逐 task PR）后动手。
 - `AXMI-28/29/30/31` 描述里的「状态：已完成 / DoD [X]」为旧文案，重建对应 task 时刷新。
-
 
 ### 2026-06-01 | bootstrap 重建完成（脚手架一次性重搭 + 2 bug 设计掉）
 
 主题：用户拍板「scripts 补 JSDoc 标注 / 脚手架一次性重搭」。执行重建并验证全绿。
 
 完成内容（commit `d8047e4`，分支 `feature/s1-bootstrap-rebuild`）：
+
 - 从 `85b3a56^` 取回已验证脚手架做基线（44 文件），按定稿契约修复：
   - **bug #2**：migration `project_status` `'KG'` → `'KNOWLEDGE_GRAPH'`（对齐 `m1-api-contract.md §8.1` ProjectStatus）；加真相源注释，A.05 落 Drizzle enum 时补「Drizzle == migration == 契约」自动一致性测试（已写入 AXMI-35 待办语义）。
   - **bug #1**：`scripts/check-doc-links.mjs` 补完整 JSDoc 标注（typedef + @param/@returns + undefined 守卫，对齐 `runtime-check.mjs` 既有约定），过根 tsconfig strict checkJs。根 tsconfig 维持把 scripts 纳入类型图（用户选 A：补标注而非排除）。
@@ -1835,16 +1959,17 @@ UI/交互层（A 系列，章节编辑器）：
 - 验证：`pnpm install --offline` 成功；`pnpm verify` 全绿（check:docs / format / typecheck / lint / test 1 passed）+ `pnpm build` 全绿（api tsc + next build）。**这次 verify 是真绿**（exit 0 显式确认），修好了 dev 分支 CI quality job 自 05-28 起的红。
 
 状态/遗留：
+
 - 分支未推；CI（含 `database` job 真实 PG migration up/rollback + AGE/RLS/trigger）尚未在远端跑过。migration 的真实 PG 执行仍挂在 CI database job / `AXMI-53`（M1.D.03 实机验收，需 Docker，本机沙箱起不了）。
 - `AXMI-27/28/29/30/31` 仍为 Todo（用户刚 reopen，未擅自回 Done）；建议推分支 → CI 绿后再关 27/29/30/31，A.02 待 database job + D.03。
 - 下一步业务编码入口不变：A.03（AXMI-32）+ A.06（AXMI-34）。
-
 
 ### 2026-06-02 | bootstrap 重建 PR #1 合并 + 远端 CI 全绿，AXMI-27~31 闭环
 
 主题：把 `feature/s1-bootstrap-rebuild` 推上 GitHub、开 PR #1、CI 实跑验证后合并进 dev。
 
 完成内容：
+
 - PR #1（feature/s1-bootstrap-rebuild → dev）**远端 CI 两个 job 全绿**：
   - quality（verify + 集成 + build + runtime smoke）pass 49s。
   - database（真实 PG：docker 起 `apache/age:dev_snapshot_PG16` → `db:migrate`（CREATE EXTENSION citext/age + 9× CREATE TYPE 含 `KNOWLEDGE_GRAPH` + CREATE POLICY RLS）→ db:check → rollback → 再 migrate）pass 46s。**本机无 Docker 验不了的真实 PG 迁移缺口已补上。**
@@ -1853,75 +1978,82 @@ UI/交互层（A 系列，章节编辑器）：
 - 副作用修正：gh 合并删分支切回 dev 时把 3 个 `.claude/*_claude_code.env`（已 `git rm --cached` 撤跟踪的）磁盘本体一并删了；已从历史（`35070e2^`）恢复到磁盘（未跟踪 + 已 gitignore）。陈旧远端分支引用已 prune。
 
 遗留 / 后续：
+
 - 安全：旧 token 仍在 git 历史（按决策不洗历史），靠用户轮换密钥兜底（用户负责）。
 - CI 有 Node.js 20 actions 弃用警告（checkout@v4 等，2026-06-16 起强制 Node 24）——后续顺手升 action 版本。
 - 下一步：业务编码 A.03（AXMI-32 类型契约）+ A.06（AXMI-34 Hono 管线），各起独立 feature 分支 + PR。
-
 
 ### 2026-06-03 | AXMI-32 动手前契约对齐（7 处跨文档修复）+ 合并进 main
 
 主题：A.03（AXMI-32 类型契约重建）动手前按「先对齐 API」通读真相源，批判性扫出 9 处 domain/wire 与命名不一致，与用户逐条确认后改 7 处并合并进 main。
 
 决策（用户拍板）：
+
 - 包边界：建 `@narrative-maestro/core` + `@narrative-maestro/shared`（M1 子集），依赖方向 core→shared（core 只 import 词表枚举/标量/错误码，不 import wire DTO）。
 - ID 策略：全栈 `UUIDv7 = string`（有意覆盖「branded type 防混用」的全局 TS 规范；ProjectId 等落纯别名，后续可非破坏升级 brand）。
 - service 边界：service facade 只说 domain（command 入 / record 出），wire↔domain 映射收口到 `apps/api` 边界 → core 传输无关。
 - F9 幂等去 HTTP 化：唯一作用域 `method+route_scope` → 传输无关 `operation_type`；`request_hash = sha256(operationType + command_input)`；idempotency key 的 scope 前缀降级为「须等于 operation_type」的可读冗余。
 
 完成内容（commit `cf98f58`，PR #3 → main `e42032f`）：
+
 - 改 7 处共 22 edit / 5 文件：repository-and-transaction-contract（9）+ m1-api-contract（7）+ data-model（3）+ eventstore-spec（1）+ migration 0001（2）。
 - F2 EventStore 命名消歧 / F3 TenantContext 去重 / F5 ErrorCode 归属（A.03 出枚举+映射表、A.06 出 AppError）/ F6+F7 domain↔wire 分层 + mappers 落 apps/api / F8 microunits 安全区间（bigint→number）/ F9 见上。
 - pre-commit `check-doc-links` 零悬空；远端 CI 双 job 全绿后 PR #3 merge commit 合并；dev 保留为工作分支。
 
 坑点：
+
 - 本仓库 main 合并一律走 dev→main PR（PR #1/#2/#3 同模式），不直接 push；push 前先 `git fetch`（本地 remote-tracking 易过期，曾被「remote 有你没有的提交」挡下，未强推）。
 - commitlint `subject-case` 拒绝拉丁大写/编号开头的主题（"A.03…" 被拒），中文开头才过。
 
 遗留 / 下一步：
+
 - A.03 代码未写：待 bootstrap 两个包 + 落 ~15 个类型文件 + DoD mock 自测（stub Repository + 正常/跨租户两类输入，证据贴回 AXMI-32）+ `pnpm typecheck`。
 - 连带提醒：A.05（AXMI-35）落 Drizzle schema 时 idempotency_keys 已是 `operation_type`（非 method/route_scope），且需补「Drizzle enum == migration == 契约」一致性测试；A.06（AXMI-34）的 AppError 复用 A.03 的 ErrorCode 枚举。
-
 
 ### 2026-06-03 | AXMI-32 类型契约落地（shared + core 两包 + mock 自测全绿）
 
 主题：bootstrap `@narrative-maestro/shared` + `@narrative-maestro/core` 两个 workspace 包，落 M1 类型契约层，`pnpm verify` 全绿，证据贴回 AXMI-32。AXMI-32 已置 In Progress（PR #3 自动关联）。
 
 完成内容（commit `a3db8bd` feat(shared) + `0447848` feat(data)）：
+
 - shared（6 文件）：common（标量/枚举/OperationType/状态机转移表）+ errors（ErrorCode 全集 + ERROR_HTTP_STATUS 映射 + 409 封套）+ auth/projects/chapters；全部 zod 单源、`type = z.infer`。装 zod 3.25。
 - core（14 文件）：context（TenantContext/RequestContext/CommandContext/ID 别名=string/分页）+ domain（9 record 对齐 migration 0001 + 3 command）+ 6 Repository 接口 + I/O 类型 + TenantDb/SystemDb + 三个事务 helper 签名 + Project/Chapter/Auth service 接口（domain 入/出，无 PG 实现）。
 - mock 自测（tests/core/axmi32-type-contract.test.ts）：stub Repository 模拟 RLS 隔离 + 参考 ProjectService，3 用例（正常创建 / 跨租户 not_found / 错误码映射）全 pass。
-- DoD 全满足：无 InMemory*Store 残留；tenant 隔离 / 跨租户不可见 / 错误码映射入口覆盖；verify 五项全绿。
+- DoD 全满足：无 InMemory\*Store 残留；tenant 隔离 / 跨租户不可见 / 错误码映射入口覆盖；verify 五项全绿。
 
 坑点（沉淀）：
+
 - 项目 commitlint scope-enum 无 `core`（仅 api/web/shared/agents/data/llm/docs/infra/tests/repo）；core 包提交用 `data` scope。
 - `verbatimModuleSyntax` 严格：schema 只在 `typeof` 用 → 必须 `import type`（凑数 import 会被 consistent-type-imports 拒）；`prefer-optional-chain` 会抓 `x === undefined || x.y` 析取形态，要拆成独立 undefined 守卫的 if。
 - PostToolUse 安全 hook 每次 Write/Edit 跑 tsc+eslint，按 leaf-first 依赖顺序写文件可保持图始终可编译。
 
 遗留 / 下一步：
+
 - **migration 缺口**（转 A.05/AXMI-35）：migration 0001 chapters 表无 `volume_id`/`rule_id` 列，volumes/outlines/rules 表未建，但 API 契约有 volume_id；ChapterRecord 已按 migration 省略，M1 wire volume_id/rule_id 由边界忽略，A.05 决定补列还是恒 null。
 - 次要文档不一致：m1-api-contract §2.3 示例用了 `quota.daily_token_limit_reached`（不在 §9 矩阵），§9 用 `quota.monthly_limit_reached`；已按 §9 矩阵落 ErrorCode，示例可后续清理。
 - AXMI-32 待用户 review 后置 Done；A.03 → main 走 dev→main PR；下一并行入口 A.06（AXMI-34 Hono 管线，复用 ErrorCode 枚举）。
-
 
 ### 2026-06-03 | A.03 落地后两处缺口就地修复（volume_id 补列 + 配额错误码细粒度）
 
 主题：用户拍板把上一条「遗留」的两处不一致就地修掉（不再转后续），全仓收敛。📌 本条覆盖上方「migration 缺口 / 次要文档不一致」两条遗留。
 
 完成内容：
+
 - **volume_id 补列**（commit `9dd065e` fix(data)）：data-model + ChapterResource 都有 volume_id，唯 migration 0001 chapters 缺——补可空 `volume_id` 列（volumes 表未建故暂不加 FK，落地后 ALTER ADD）；联动 ChapterRecord/ChapterInsert/CreateChapterCommand 加 volumeId。修正口径：`rule_id` 非 chapters 列（rule↔chapter 经 rules.chapter_number 关联），不进 domain。
 - **配额错误码细粒度**（commit `d9b37c6` fix(shared)）：§9 矩阵原用笼统 `quota.monthly_limit_reached`，与 §2.3 + i18n §4 两张示例表 + 4-配额设计的 `quota.daily_token_limit_reached` + `quota.project_monthly_cost_limit_reached` 冲突；用户定以细粒度为准。改 shared ErrorCode ABI（穷尽校验自动保证 ERROR_CODES 与 ERROR_HTTP_STATUS 一致）+ §9 矩阵拆两行 + §2.3 示例 + 三处 endpoint Errors 列表 + m1-frontend §8.2（用 `quota.*` 通配）。i18n §4 本就细粒度。
 - 两次 `pnpm verify` 全绿；tsc 的 Record<ErrorCode,number> 穷尽校验在改 ABI 时正确报错、强制同步映射表——证明单源设计有效。
 
 遗留 / 下一步：
+
 - AXMI-32（含两处缺口修复）待 review；A.03 → main 走 dev→main PR（dev 领先 main：a71b67b 进度 + a3db8bd/0447848 + eed4d1a + 9dd065e + d9b37c6）。
 - 下一并行编码入口 A.06（AXMI-34 Hono 管线，复用 A.03 ErrorCode/AppError）。
-
 
 ### 2026-06-04 | A.03 落地后 max-effort code review + 修复 8 项缺口
 
 主题：A.03 合并后跑 `/code-review max`（9 角度 fan-out + 1 票验证 + sweep），扫出 12 项；用户逐条拍板，就地修 8、转 A.05 两项、整洁度 4 项暂不修。📌 本条覆盖上方「AXMI-32 待 review」——AXMI-32 已 Done。
 
 发现与修复（3 commit：`1d3a76f` data / `55f01ca` shared / `e99aa5e` docs，已推 dev）：
+
 - **rule_id 丢弃**（契约缺陷）：POST chapters 契约 §951/§957 收 rule_id 且文档 rule.not_found，但 CreateChapterCommand 漏 ruleId → 边界映射静默丢弃、service 永远无法校验/返回 404。修：CreateChapterCommand 加 `ruleId?: RuleId|null`（service 入参，不存 chapters 行）+ 改正错误的「非列即不进 command」注释。
 - **event_store 无 DDL**（契约缺陷）：records.ts 新声明 EventStoreRecord/Repository 且 §7.2 要求与业务写同事务 append，但 migration 0001 无建表、注释却称「对齐 0001」。修：按 eventstore-spec §3.1 在 0001 补建 event_store 表（15 列 + 唯一约束 + 5 索引 + RLS + down drop）。
 - **chapters 漏 story_arc_id/summary**：data-model §1.1 声明两列，migration+ChapterRecord 都缺（这次只补了 volume_id）。修：补两列（story_arcs 未建故 story_arc_id 可空无 FK，同 volume_id 待遇）+ 联动 ChapterRecord + 新增 StoryArcId 别名。
@@ -1933,9 +2065,10 @@ UI/交互层（A 系列，章节编辑器）：
 - **幂等 key CHECK 魔数 39**：真实最短 key 48（`rule.update:`+uuid）。修：改结构正则 `^<scope>:<uuidv7>$`。
 
 转 A.05（AXMI-35，已贴评论）：① operation_type 由 text 升 PG 枚举 + 一致性测试；② 跨租户测试覆盖补 list/update/softDelete + 「存在但隐藏」断言。
-暂不修（整洁度低优）：7 个 *Id 别名全等 UUIDv7、ProjectInsert/Patch 重复 CreateProjectCommand 字段组、replay_success/failure 同负载、records 内联枚举联合（第三份枚举拷贝）。
+暂不修（整洁度低优）：7 个 \*Id 别名全等 UUIDv7、ProjectInsert/Patch 重复 CreateProjectCommand 字段组、replay_success/failure 同负载、records 内联枚举联合（第三份枚举拷贝）。
 
 坑点（沉淀）：
+
 - 添加 import 后再补用它的字段，中间态会被 PostToolUse eslint 抓 `no-unused-vars`（hook 的 eslint 单文件能跑规则，但报「未找到配置」警告）；下一编辑补上用法即解，最终 `pnpm verify` 为准。
 - 同一 review fix 常跨 data+shared+docs，按 commitlint scope-enum 拆 3 个 commit（data/shared/docs）比塞一个干净。
 
@@ -1948,6 +2081,7 @@ UI/交互层（A 系列，章节编辑器）：
 主题：第二份外部 review（Codex）扫出 6 条，逐条核对代码/文档后**全接受**（无反驳）——其中 #4 打到我这次自己写的 event_store CASCADE、#2 是我那轮 max-effort review 的盲区。已全修，PR #4 合并后的 3 个新 commit 推 dev、CI 真 PG 全绿。
 
 修复（commit `99cb4b8` data / `fd40139` shared / `1f3a668` docs）：
+
 - **#1 bootstrap 撞 RLS**（P1）：FORCE RLS 下登录阶段无 tenantId 查不了 membership。用户拍方案 a——`withSystemTransaction` 连 **BYPASSRLS 专用角色**（contract §5.3 写明）+ migration 加 `tenant_members(user_id) WHERE role='owner'` partial unique 兜底 bootstrap 幂等。
 - **#2 publish 无法原子校验**（P1，我的盲区）：`ChapterPublishInput` 只有 expectedRevision，补 `expectedDraftRevision` + `expectedBaseGitRef`（同条 UPDATE 校验三把锁 + 清草稿），contract §6.3 写明禁「先 SELECT 后 UPDATE」。
 - **#3 zod 不 .strict()**（P2）：§212 要求未知字段拒绝，但裸 z.object() 是 strip。8 个入站 DTO 加 `.strict()`（伪造 tenant_id 本就被 auth context 覆盖、非越权，但违契约 + 丢纵深）。
@@ -1956,6 +2090,7 @@ UI/交互层（A 系列，章节编辑器）：
 - **#6 operation_type 示例漂移**（P3）：§80 `writer.generate` → `chapter.generate`（否则前端照抄被判 invalid_idempotency_key）。
 
 坑点（沉淀）：
+
 - 加 `.strict()` 后 prettier 会把 `z.object({...}).strict()` 重排成多行链式；format:check 先红，`prettier --write` 一把过——直接接受其排版。
 - migration 多张表的 `tenant_id ... REFERENCES tenants(id) ON DELETE CASCADE` 行字字相同，Edit 必须带上下文（后随的表专属列/注释）才能唯一匹配。
 
@@ -1968,6 +2103,7 @@ UI/交互层（A 系列，章节编辑器）：
 动手前对齐（6 gap 决策）：G1 三列全补（llm_usage_events 补 call_id/task_id/is_byok，commit `4ef2c7a` 地基先行）/ G2 taskKind 收紧 string→TaskKind / G3 microunits 用 `number`（§1.5.1 安全区间）/ G4 TokenUsage 补 cache_creation / G5 context_capacity 仅随 result 返回**不入 ledger** / G6 命名按 A.03。
 
 落地（commit `a275d4c`，主体）：
+
 - **shared**：`TaskKindSchema` 单源——形状是「6 固定值 + `extension_${string}` 模板字面量」联合，故 `z.union([z.enum(6 固定), z.custom 校验 extension_ 前缀])`，**不能裸 z.enum**（穷举不了模板字面量）；`z.infer` 出来正好等于 spec 联合类型。
 - **新建 `@narrative-maestro/llm` 包**（packages/llm，依赖 core+shared+zod，已进 workspace + 根 deps）：
   - `cost.ts`：token 计费系数表（input×1/output×1/cacheHit×0.1 仅 DeepSeek/cacheCreation×1）+ `computeCostMicrounits`（**公式在 src，模型单价是注入配置**，A.12 供正式价；缺登记抛 `UnknownModelPricingError`）；cache 类 token 走 inputPerToken，末尾 `Math.round` 取整微元。
@@ -1980,6 +2116,7 @@ UI/交互层（A 系列，章节编辑器）：
 A.04 留作下游（非本任务阻塞）：真实 PG UsageRepository（A.05）、DeepSeek/Kimi/GLM provider adapter + 路由 + 正式单价表（A.12）。
 
 坑点（沉淀）：
+
 - 新增 workspace 包：除 packages/llm/package.json 外，**根 package.json deps 也要加 `@narrative-maestro/llm: workspace:*`** 否则根 vitest 解析不到；改完跑 `pnpm install` 重链。
 - 模板字面量类型（`extension_${string}`）做 zod 校验只能 `z.union([z.enum, z.custom<T>(fn)])`，z.custom 的类型参数固定 T、运行时跑 fn，二者缺一不可。
 - `z.object().strict()` 同前坑：prettier 会重排多行；新文件 format:check 先红，`prettier --write` 一把过。
@@ -1987,6 +2124,7 @@ A.04 留作下游（非本任务阻塞）：真实 PG UsageRepository（A.05）�
 收尾：`pnpm verify` 全绿（check:docs/format/typecheck/lint + 9 tests，含本任务 5 条）；commit `4ef2c7a`(G1 地基) + `a275d4c`(主体) 推 dev，CI（含真 PG）全绿。dev 领先 main 待新一轮 dev→main PR。
 
 **核对 DoD + 强校验下沉（同日续）**：用户让核对 AXMI-33 是否完整交付——逐条比对验收清单发现一处不忠：DoD 点名 `partial_failed` 单测，我原写成 `failed`，已改真 `partial_failed`（commit `d813754`）。读 `get_issue` 通、`save_issue` 重试通——AXMI-33 置 **In Progress** + 贴 DoD 勾稽证据评论（SSE 写随机拒，重试 1 次过）。随后用户拍板「把 `chapter ∈ project` 强校验也下沉到计量层」：
+
 - 做法（commit `7c3c181`）：新增**注入式** `ResolveChapterProjectId` 钩子（返回章节实属 projectId / 不可见返回 null）；`assertChapterAttribution` 在**调 provider 之前 fail-fast**——结构性（chapterId⟹projectId）+ 强校验（解析 project 须等于归因 project；跨项目/不可见/缺钩子一律 `AttributionError`，不调用不写流水）。
 - **关键分层洞察**：计量层**拥有不变量**（比对逻辑），但把 chapter→project 的 **DB 查询委托注入方**（chapter-service 持 repo），`meteredLlmCall` 仍 DB 无关——既满足「强校验在计量层」又不破 DB 无关。校验放调用前是为**跨项目归因 fail-fast 省一次 LLM 调用**。
 - 单测 5→**8**（归因拆 结构空/跨项目/不可见/缺钩子 4 条）；真相源 `llm-gateway-spec §8.1.1` 补「成本归因校验（调用前 fail-fast）」。`pnpm verify` 全绿（12 tests），CI 全绿。
@@ -1997,11 +2135,13 @@ A.04 留作下游（非本任务阻塞）：真实 PG UsageRepository（A.05）�
 主题：按用户要求审查当前设计/实现里是否存在「超级用户绕过 RLS」地雷。
 
 结论：
+
 - **存在 P1 配置地雷**：dev compose 的 `POSTGRES_USER=narrative` 是数据库初始化用户，按 PostgreSQL 官方镜像语义会成为超级用户；`.env.example` 的 `DATABASE_URL` 也直接使用该用户。若后续 API/worker 复用这个 URL，PostgreSQL 超级用户会绕过 RLS，`FORCE ROW LEVEL SECURITY` 也挡不住超级用户。
 - 设计文档本身已经写清 `app_user/app_worker/app_migrator/app_maintenance` 四类 role 边界，并禁止普通业务使用 `BYPASSRLS`；migration 也对业务表启用了 `ENABLE + FORCE ROW LEVEL SECURITY`。
 - 当前代码仍是事务/Repository interface 骨架，尚无真实 PG pool / Drizzle transaction 实现，因此没有发现普通业务代码已经实际调用系统事务绕过 RLS。
 
 遗留 / 下一步：
+
 - A.05 落 PG 实现前，需先补 role/bootstrap migration 或 init SQL：普通 API URL 必须是 `NOSUPERUSER NOBYPASSRLS` 的 `app_user`，系统/bootstrap URL 必须单独命名和注入。
 - `db-check` / CI 真 PG 测试需要增加 `current_user`、`rolsuper`、`rolbypassrls`、跨租户 SELECT/INSERT 拒绝断言，避免以后把超级用户 URL 接进业务池。
 
@@ -2010,17 +2150,20 @@ A.04 留作下游（非本任务阻塞）：真实 PG UsageRepository（A.05）�
 主题：把上一条「RLS 超级用户绕过审查」的遗留项变成代码——物理双角色 + 启动硬断言，闭掉「业务连接绕过 RLS」的口子。
 
 完成内容（commit `5367cbc`，dev）：
+
 - **migration 0001**：建 `app_user`(NOSUPERUSER NOBYPASSRLS 业务池) + `system_role`(NOSUPERUSER BYPASSRLS 系统池)；按表精确 GRANT（append-only 的 event_store/llm_usage_events 只授 SELECT/INSERT）+ ALTER DEFAULT PRIVILEGES；CREATE 包 DO 块幂等、安全属性用 ALTER ROLE 强制；down.sql 对称回收（撤默认权限解 pg_default_acl 依赖后 DROP ROLE）。
 - **scripts**：`db-roles.sh` 从环境变量注入 LOGIN+密码（密码不入 migration SQL，psql `:'pw'` 安全引用）；`db-check.sh` 加角色属性硬断言（不符 RAISE EXCEPTION→CI 红）；CI database job 每次 `db:migrate` 后接 `db:roles`。
 - **packages/core/src/db**：`client.ts` 双池 + `createDbClient` 启动硬断言（业务池须 NOBYPASSRLS、系统池须 BYPASSRLS，不符拒启动）；`env.ts` 用 zod 统一校验 APP/SYSTEM_DATABASE_URL；`raw-sql.ts` 用 `set_config(...,is_local=true)` 实现 SET LOCAL 白名单（bind 参数防注入）。
 - **证据**：`pnpm verify` 全绿（21 tests，含本任务 9 条角色断言/env 校验单测）；真 PG 跑 rollback→migrate→roles→check 两轮往返全 exit=0、断言 NOTICE 通过、rollback 后残留角色数=0；app_user(f/f) 与 system_role(f/t) 用 `.env` 凭据**真登录**、属性正是 client.ts 启动断言期望值。
 
 踩坑：
+
 - **PG16 `system_user` 是保留关键字**（`pg_get_keywords` 返回 R），作裸标识符 `CREATE ROLE system_user` 直接语法错误，`app_user` 不撞。→ 改名 `system_role`（不和保留字硬刚，比双引号稳），known-issues 留档。
 - 本地 `.env` 是旧文件无新变量（CI 从 `.env.example` 新拷无此问题）→ `cp .env.example .env` 重生成。
 - Edit 前必须用 Read 工具读过（Bash cat 读的不算）——db-check.sh / .env.example / progress.md 各踩一次。
 
 遗留 / 下一步：
+
 - 本地 dev 领先 origin/dev 1 提交（`5367cbc`），**未推**（CI database job 在 push 触发，会在干净 ubuntu PG 重证一遍）。
 - A.05 余下 4 子任务：#9 Drizzle `schema.ts` + 枚举一致性测试 / #10 事务 helper PG 实现（`withTenantTransaction` set_config + `withSystemTransaction`）/ #11 PG Repository ×6 / #12 真 PG 集成测试矩阵（跨租户 SELECT/INSERT 拒绝 + append-only + 幂等 4 态 + handler 不 import db）。
 - AXMI-35 整体 Done 待 5 子任务全闭环；Linear 评论待累积（SSE 写仍偶发拒）。
@@ -2030,8 +2173,9 @@ A.04 留作下游（非本任务阻塞）：真实 PG UsageRepository（A.05）�
 主题：把 migration 0001 翻成 Drizzle 类型化 schema（供 A.05-4 Repository 写带类型查询），并补 migration 第 9 行注释点名的「防跨层漂移」测试。
 
 完成内容（随本次 A.05-2 提交，dev）：
+
 - `schema.ts`：migration 0001 的查询层镜像——9 个 pgEnum + users + 9 张业务表（自引用 event_store.cause_event_id 用 `AnyPgColumn` 标注 / email 用 citext customType / microunits 用 `bigint mode:number`）。**不复刻**索引 / CHECK / RLS（migration 仍是唯一真相源）、**不含** auth adapter 表（accounts/sessions/verification_tokens 归 NextAuth 层）。schema.ts 刻意不进 core 公共 index——它是查询层内部件，apps 仍只碰 service/repo。
-- `schema-enum-consistency.test.ts`：运行时读 migration .sql 正则抽 `CREATE TYPE` 取值，三方比对 `Drizzle pgEnum.enumValues == migration == 契约 zod options`（顺序敏感）；5 个枚举有契约对应方（project_status/guidance_level/chapter_status/draft_substate/currency_code），4 个内部枚举仅 Drizzle==migration；另加 operation_type 长度(1..64)+scope 文法(`^[a-z][a-z0-9_.]*$`) 校验。28 测试。
+- `schema-enum-consistency.test.ts`：运行时读 migration .sql 正则抽 `CREATE TYPE` 取值，三方比对 `Drizzle pgEnum.enumValues == migration == 契约 zod options`（顺序敏感）；5 个枚举有契约对应方（project*status/guidance_level/chapter_status/draft_substate/currency_code），4 个内部枚举仅 Drizzle==migration；另加 operation_type 长度(1..64)+scope 文法(`^[a-z]a-z0-9*.]\*$`) 校验。28 测试。
 - core 加 `drizzle-orm` 依赖（避免 phantom dep）。
 
 证据：`pnpm verify` 全绿（49 tests，新增 28 条）。
@@ -2045,6 +2189,7 @@ A.04 留作下游（非本任务阻塞）：真实 PG UsageRepository（A.05）�
 主题：实现 `withTenantTransaction` / `withSystemTransaction`，把「进事务 → 注 RLS 上下文 → 建 Repository → 提交/回滚」串起来。
 
 完成内容（随本次 A.05-3 提交，dev）：
+
 - `transaction.ts` 加 `createPgTransactions(deps)`：用 Drizzle `db.transaction` 跑事务（**保证一个事务内所有查询同连接**——这是 `set_config(is_local=true)` 与后续查询同连接、RLS 真生效的前提）。业务池跑 `withTenantTransaction`（进事务先 `setTenantSession` 注 `app.tenant_id/app.user_id`），系统池跑 `withSystemTransaction`（BYPASSRLS，不设 tenant 上下文）。Repository 工厂 `buildTenantDb`/`buildSystemDb` **注入式**（实现留 #11），`DbTransaction` 类型从 `db.transaction` 回调参数提取。
 - `raw-sql.ts`：`setTenantSession` 从 postgres.js Sql 改为 **Drizzle 执行器**（新增 `SqlExecutor` 最小接口 `{ execute(SQL) }`，Drizzle db / 事务都满足），`set_config` 仍用 `${}` bind 参数防注入；保留 UUID 兜底。
 - `raw-sql.test.ts`：3 条单测（合法 ctx 发一次 set_config / 非法 tenantId、userId 抛错且不发查询）。
@@ -2058,12 +2203,14 @@ A.04 留作下游（非本任务阻塞）：真实 PG UsageRepository（A.05）�
 主题：把 6 个 Repository 接口（A.03 定义）落成真实 Drizzle PG 实现 + 工厂，注入给 A.05-3 的 `createPgTransactions`。
 
 完成内容（随本次 A.05-4 提交，dev）：
+
 - **createUuidV7**（落 `packages/shared/src/id.ts`，同构）：Web Crypto + DataView 实现 UUIDv7（48 位时间戳 + version7 + variant），服务端 repo（event/usage 行 id）与客户端灵感离线 id 共用；不引 node:crypto，前端可用。3 单测（过 UuidSchema / version=7 / 唯一 / 时间有序）。实测 zod 3.25 `.uuid()` 接受 v7。
 - **6 个 PG Repository**（`repositories/pg/`）：project（keyset 分页 + 软删 + metadata patch）/ chapter（三类乐观锁：status revision / draft_revision / publish 三锁原子 UPDATE）/ usage（append-only 插入 + 月桶 upsert）/ eventstore（`pg_advisory_xact_lock` 串行化 + MAX+1 分配 stream_revision）/ idempotency（`SELECT FOR UPDATE` 行锁 + processing/replay/conflict/重入 状态机）/ tenant（join 查 owner membership + bootstrap 建 tenant+member）。
 - **工厂** `buildTenantDb`/`buildSystemDb`（`repositories/pg/index.ts`）装配 repo，从 core index 导出供 app 注入 `createPgTransactions`。
 - 辅助：`cursor.ts`（base64url keyset 游标 + toPage）/ `mappers.ts`（3 处「DB 列宽于 domain」窄化：event actorType/entityRef、idempotency operationType、usage taskKind，用 zod parse / 类型守卫不用 as）/ `errors.ts`（saveDraft 冲突错误）。
 
 关键技术点 / 踩坑：
+
 - **Drizzle `onConflictDoUpdate.target` 不接受 SQL 表达式** → `quota_monthly_buckets` 的 coalesce 表达式唯一索引无法用 builder 匹配，改**受控原始 sql upsert（参数化）+ 之后 Drizzle typed SELECT 取回**（避免 RETURNING 的 snake_case 手动映射）。
 - **多数表 `$inferSelect` 与 domain record 结构相容**（schema 列名 camelCase 镜像 domain），repo 直接返回行；仅 3 处列可空性/类型宽于 domain 需窄化映射。
 - event_store `payload` schema $type 从 `Record` 改 `unknown`（payload 按 kind 各异，写入前 service 用 zod 校验）。
@@ -2078,6 +2225,7 @@ A.04 留作下游（非本任务阻塞）：真实 PG UsageRepository（A.05）�
 主题：用真 docker PG 验证 A.05-1/-3/-4 的运行时行为，闭合「无证据不勾 Done」——给前面只过了 typecheck 的 600 行 repo 补真 SQL 证据。
 
 完成内容（commit 待填，dev）：
+
 - **门控 harness**：新 `vitest.db.config.ts`（只收 `tests/db-integration/**`）+ 默认 `vitest.config.ts` 加 exclude（使无 PG 的 CI quality job 不会跑到）+ `scripts/test-db.sh`（source .env 后跑 db 配置）+ `pnpm test:db` 脚本 + tsconfig include 补 `vitest.db.config.ts`。CI database job 在 migrate+roles 后接 `pnpm test:db`。
 - **9 用例矩阵**（`tests/db-integration/repositories.test.ts`，自隔离：每例用 createUuidV7 造全新 tenant/user/project，无需 truncate）：
   - RLS：本租户插入/读回 ✓ / 跨租户裸 ID 读返回 null ✓ / 插他租户 tenant_id 被 RLS WITH CHECK 拒 ✓ / 双角色属性运行时复核（app NOBYPASSRLS、system BYPASSRLS）✓
@@ -2093,6 +2241,7 @@ A.04 留作下游（非本任务阻塞）：真实 PG UsageRepository（A.05）�
 主题：对 A.04+A.05（`main...dev`）做 max effort code review（9 finder 角度 + 对抗验证 + 缺口 sweep），落地两个必修 P0 数据完整性 bug。
 
 完成内容（dev）：
+
 - **Bug #1 事件回放乱序**（`pg/eventstore-repository.ts`）：`list` 排序 `created_at DESC, event_id DESC` → `created_at DESC, stream_revision DESC, event_id DESC`。根因：同事务多条同 stream 事件 `created_at` 全等（PG `now()` 取事务开始时刻），退化到随机的 UUIDv7 低位 `event_id` 定序；改用单调分配的 `stream_revision` 做确定性次级键。不改「最近 N 条」语义。
 - **Bug #2 草稿诈尸**（`pg/chapter-repository.ts`）：`publishGitRef` 同条 UPDATE 加 `draft_revision = draft_revision + 1`。根因：发布清空 `draft_content_temp` 但不推进草稿乐观锁，发布前在途 saveDraft（持旧 `draft_revision`）落地仍命中锁、把旧草稿写回（lost update）。自增使在途旧请求命中 `DraftRevisionConflictError`。
 - **契约真相源**：`repository-and-transaction-contract.md §6.3`（publishGitRef 推进 `draft_revision` 硬约束）+ §6.5（list 排序约束）补齐。
@@ -2107,6 +2256,7 @@ A.04 留作下游（非本任务阻塞）：真实 PG UsageRepository（A.05）�
 主题：承接同日 P0 修复，把 review 标记的 4 个 P1 逐项闭环，每项单独提交 + 真 PG / 单元验证。
 
 完成内容（dev，4 commit）：
+
 - **② append-only 触发器补齐**（`3b0c437`）：抽通用 `prevent_append_only_mutation()` 挂 llm_usage_events + event_store + chapter_versions 三张「永不删除」表（原仅第一张有），修 migration 假注释（曾谎称 event_store 受保护），契约 §6.5 补 GRANT + 触发器双防线说明；回归测试证系统池（BYPASSRLS）改 / 删后两表均被拒。
 - **③ 计量 token 不相交契约**（`5dae676`）：cost.ts 按 input×1.0 + cacheHit×0.1 + cacheCreation×1.0 三笔独立线项相加，隐含三者不相交；契约 `TokenUsage.inputTokens` 须为 cache-miss 部分（DeepSeek `prompt_cache_miss_tokens`），防 A.12 adapter 误填总量重复计费；contract.ts / cost.ts / quota-billing.md §2 三处注释。
 - **① period_month 用户时区分桶**（`252cd26`）：`resolvePeriodMonth` 从 UTC 改用 `Intl` 按 user.timezone 投影取年月（缺陷：默认 UTC+8 每月初 8h 错配上月桶，违 quota-billing §3）；deps 注入 `resolveUserTimezone` 钩子（同构 `resolveChapterProjectId`），缺省 / 脏时区回退 `Asia/Shanghai`；llm-gateway-spec §8.1.2 补说明 + 2 跨时区测试。
@@ -2121,6 +2271,7 @@ A.04 留作下游（非本任务阻塞）：真实 PG UsageRepository（A.05）�
 主题：把 review top-15 里 P0/P1 之外的剩余 9 项逐组处理，每组单独提交 + 真 PG / 单元验证。
 
 完成内容（dev，4 commit）：
+
 - **eventstore 自洽 #8/#10**（`6d36dc9`）：EventStoreFilter 加 `streamId?` 让 append 自定义 streamId override 有查询入口（否则 entityRef 派生名查不到）；toEventStoreRecord 用 zod 校验 `entity_ref {kind,id}` 形状（畸形 jsonb 读取即抛）。
 - **#7 FK RESTRICT**（`73829e9`）：`llm_usage_events.tenant_id` CASCADE→RESTRICT，消除与 append-only 触发器矛盾、与 event_store/chapter_versions 审计表一致。
 - **清理 #13/#14**（`3ed47aa`）：raw-sql 复用 shared `UuidSchema`（删手写 UUID_RE，实测 `z.uuid()` 宽松等价）；idempotency `reclaim` 改按主键更新（省 4 列复合 where）。
@@ -2129,6 +2280,7 @@ A.04 留作下游（非本任务阻塞）：真实 PG UsageRepository（A.05）�
 证据：每组 `pnpm verify` 全绿；②④ 涉 PG 的走 rollback+migrate+`test:db`；最终 `test:db` **27/27**（repositories 16 + schema-guards 11）。
 
 **不改 / 跳过（带理由）**：
+
 - **#9** eventstore advisory-lock / MAX 不含 project_id——符合 `eventstore-spec §9.1` 明确设计（stream_id 内嵌全局唯一 entity uuid），加 project_id 反而偏离真相源。
 - **#15** upsert RETURNING（review 自承 tradeoff，引入手动 snake_case 映射）/ **bigint mode:'number'**（改 mode 类型传染大、¥ 上限下不可达）/ 纯效率项（串行 awaits、缺索引、`providerCostMultiplier` dead option）——非 bug，留后续性能任务。
 - **B3** down 删 citext/age——`DROP EXTENSION age` 动 ag_catalog 有 rollback 炸裂风险，review 自承 harmless，跳过。
@@ -2140,6 +2292,7 @@ A.04 留作下游（非本任务阻塞）：真实 PG UsageRepository（A.05）�
 主题：将 Director / Writer / Reviewer / GraphBuilder 的内层执行从固定少轮工具调用，升级为“任务内受控自驱 ReAct loop”，减少用户微操，同时保留状态机、权限、预算和熔断边界。
 
 完成内容：
+
 - `docs/architecture.md`：在 Agent 层与 §8.7 明确核心 Agent 的内层运行范式：Agent 可在单个 `task_id` 内自主决定工具调用次数与顺序，但必须受 Agent Runtime、Tool Registry、Layer B、预算、无新增信息停止与熔断约束；跨任务仍完全无状态。
 - `docs/backend/services/context-orchestrator-spec.md`：补 `AgentNextAction` / `AgentStopReason` 契约，扩展 Layer B 为受控自驱 ReAct loop 的 live context 治理层，增加无新增信息停止条件。
 - `docs/backend/services/agent-tools-spec.md`：补 Agent Runtime 自驱循环授权顺序，明确 Tool Registry 管“能不能调工具”，Runtime 管“这一轮还能不能继续”，Layer B 管 tool_result 如何留在上下文。
@@ -2152,6 +2305,7 @@ A.04 留作下游（非本任务阻塞）：真实 PG UsageRepository（A.05）�
 ### 2026-06-09 | codex review 补 2 修（承接 2026-06-08 code review）
 
 codex 在已推 dev 上扫出 2 个问题，核对真相源后均成立，逐个修（各一 commit）：
+
 - **P1 Reviewer textual 维度漂移**（`bd711db`）：`ReviewReportSummary`(round=textual) 的 dimension 写成 `style|pacing|consistency_textual`，但 `reviewer-spec.md:225-227` 明确 textual 轮 = `style|character_behavior|consistency_textual`（pacing 属 structural 轮）。后果：Reviewer 产出 character_behavior issue 时 wire zod enum 拒绝 → 审核报告无法落地。改 wire `chapters.ts` + 契约 `m1-api-contract.md`。
 - **P2 publishGitRef 主 revision 外泄**（`9307c6d`）：实现 `revision: input.newRevision`（caller 传），但真相源 `eventstore-spec.md:353` / `editor-and-author-mode.md:26` 要求 `revision++`，且同文件 `updateChapterStatus` 早已内部 `revision+1`。去 `ChapterPublishInput.newRevision` 改内部自增，消除跳号 / 回写同版本 / 污染 EventStore before-after 证据链风险（延续本轮 #2 草稿锁内部自增的同一哲学）。契约 §6.3 同步 + 测试加 `revision` 自增断言。
 
@@ -2163,6 +2317,7 @@ codex 在已推 dev 上扫出 2 个问题，核对真相源后均成立，逐个
 主题：把 API「系统调用边界」封死——错误码 / trace / 日志契约 + AppError + 全局 onError + envelope，为 A.07 / A.08 复用打底。基础设施层（2 PD），不含业务 endpoint。
 
 完成内容（dev `18942ca`，未推）：
+
 - **决策**（用户确认）：logger 用 pino（成熟库）；auth-boundary / csrf 纯占位留 A.10。
 - **AppError**（`apps/api/src/lib/app-error.ts`）：在 shared 错误码 ABI 之上建行为，httpStatus 默认取 `ERROR_HTTP_STATUS[code]`；`ConflictError` 带 current 快照（去泛型，current: unknown）；logMessage 仅落日志不进响应。
 - **pino logger**（`lib/logger.ts`）：结构化 JSON 一行一事件（ts / level / event / request_id / trace_id），redact 脱敏；`request-context` middleware 生成 request_id（UUIDv7）+ trace_id（X-Trace-Id 优先 / 兜底）+ logger child，打 api.request_started / completed。
@@ -2171,6 +2326,7 @@ codex 在已推 dev 上扫出 2 个问题，核对真相源后均成立，逐个
 - 契约 §4.3 落地说明 + 7 个 mock 测试（Hono `app.request()` 内存打：envelope / 错误码映射 / 409 current / 未预期脱敏 / trace 优先）。
 
 踩坑：
+
 - tests/ 直接 `import 'hono'` resolve 失败（pnpm 不 hoist，hono 只在 apps/api/node_modules）→ 加 hono 到**根 devDependencies**（测试基础设施依赖）。
 - `expect.stringMatching` 返回 any 触发 no-unsafe-assignment → 改 `JSON.stringify` + 正则验 UUID 字段（无 stringMatching / as / 新依赖）。
 - onError 日志 obj 里的 `message` 字段与 pino messageKey 撞（重复 JSON key）→ message 只由 msg 参数承载。
@@ -2273,16 +2429,19 @@ codex 在已推 dev 上扫出 2 个问题，核对真相源后均成立，逐个
 主题：对 `main...HEAD`（A.06 管线 + A.07 幂等 UoW + A.08 service 层 + A.07甲 认证，52 文件）做多角度 code review（9 finder 角度 + sweep），去重后产出 15 条；与用户逐条复核真实性后，**只修当下便宜且现在就生效的 3 条**，其余按"等接入 A.08/前端/A.11/M2 再修"或"效率/可商榷"分类记录、不动。
 
 复核结论（精确性回看，未改的）：
+
 - 撤回/降级 3 条：`/api/auth/*` 写无 CSRF（被 `SameSite=Lax` 实际挡住）、auth-before-csrf"DB 放大"（伪造 cookie 仅 1 次 `findSessionUser`，非 DoS）、`not_found` 标 `idempotencyFinal=true`（契约"new key for new op"下偏 by-design）。
 - 等接入再修 4 条：`toSnapshot` 在 tx2 抛错回滚成功写（A.08 注真 mapper）、`/csrf` 每次轮换 cookie 破坏多 tab（前端接入）、title_conflict 留 Gitea 孤儿仓（A.11）、`chapter.created` 事件丢 `volumeId`（M2 事件 schema）。
 - 效率/清理/可商榷不动：`ensureDefaultTenant` 每请求 2 系统池事务、per-service 冲突重写重复、`NODE_ENV` fail-open、空 PATCH 发空事件等。
 
 完成内容（本次 3 修，dev）：
+
 - **统一 `RequestContext`**（`apps/api/src/types.ts` + `middleware/request-context.ts`）：删掉 apps/api 的本地重复定义（`startedAt: number`），改 `import type { RequestContext } from "@narrative-maestro/core"` + `export type` 复用 core 契约 §3.1 单一真相源（`startedAt: Date`）；middleware 生成改 `new Date()`，`duration_ms` 改 `ctx.startedAt.getTime()`。消除 A.08 接线时 `c.var` 传进 service 的 `Date` vs `number` 类型分叉。
 - **`upsertUserByEmail` 并发安全**（`packages/core/src/repositories/pg/auth-repository.ts`）：先查后插的 insert 改 `.onConflictDoNothing()` + 同事务重查兜底——并发同 email 首次登录不再抛裸 23505 → 500；移除随之失活的 `requireRow` 导入。详见 known-issues「同一事务内 INSERT 抛 23505 会中止整个事务」。
 - **日志脱敏补全**（`apps/api/src/lib/logger.ts`）：pino redact 补 `*.sessionToken` / `*.session_token` / `*.csrf_token`（`*.token` 按 key 段精确匹配，匹配不到这几个驼峰/下划线键）。
 
 踩坑：
+
 - `upsertUserByEmail` 的 find+insert 在**同一** `withSystemTransaction` 内 → insert 抛 23505 会中止整个事务、同事务内 `catch+重查` 必失败（`current transaction is aborted`）→ 故不能照搬 `ensureDefaultTenant` 的 catch+重查（它是两个独立事务），改用 `onConflictDoNothing`（不抛错→不中止）。已沉淀 known-issues。
 
 证据：`pnpm verify` 78 单元全绿 + `pnpm test:db` 56 集成（含 auth-service 6 + api-auth 6）全绿；tsc / eslint / typos / format / check:docs 全过。
@@ -2295,6 +2454,7 @@ codex 在已推 dev 上扫出 2 个问题，核对真相源后均成立，逐个
 主题：把已建好但「哑」的管线 / 认证 / service 层接成可调的 `/api/v1` 业务 API，并落地建项目所需的 Gitea 建仓真实现。先与用户对齐设计点（决策 Option A：`git_repo_path=repos/{projectId}` 保持不变，GiteaClient 映射 `nm-platform` org，改 git-governance §1 命名行而非改已合并 service），再编码。
 
 **刀一 A.11 createRepo（`60ca4e5`，scope=infra）**：
+
 - `packages/core/src/adapters/gitea/client.ts`：`createGiteaClient` 实现 `GitRepoProvisioner` 端口——原生 `fetch` + `AbortController` 超时；`POST /api/v1/orgs/{org}/repos`，201 成功 / 409（仓已存在）按 create-or-get 幂等视为成功满足端口契约 / 其余非 2xx + 网络失败抛错（→ UoW markFailedRetryable）；repo 名取 `git_repo_path` 末段。
 - `packages/core/src/adapters/gitea/env.ts`：`loadGiteaConfigFromEnv`（zod 统一校验层，token 必填 → 启动期 fail-fast）。
 - `scripts/gitea-init.sh`（幂等）+ `dev-up.sh` 接线 + `package.json gitea:init`：建 admin → 生成平台 token 写回本机 `.env` → 建 `nm-platform` org；`.env.example` 加 `GITEA_ORG` / `GITEA_ADMIN_TOKEN` 占位（解决「dev-up 不自动生成 token」）。
@@ -2302,6 +2462,7 @@ codex 在已推 dev 上扫出 2 个问题，核对真相源后均成立，逐个
 - 测试 `tests/integration/gitea-client.test.ts` 5 例（201/409 幂等/5xx/网络失败/非法路径）。
 
 **刀二 A.08 业务路由（`94520c6`，scope=api）**：
+
 - 组合根 `container.ts` 装配 project/chapter service，注入真 GiteaClient + wire mapper 作幂等 `toSnapshot`（core 不 import wire DTO，由边界注入序列化器）。
 - `routes/projects.ts`：POST/GET/GET:id/PATCH/DELETE + 嵌套 POST/GET `:id/chapters`；`routes/chapters.ts`：GET:id。写路由经 `requireCommandContext` 取 `Idempotency-Key`（scope 须等 operation_type，缺失/不符 → 400），按 `outcome.replayed` 分流首次 vs 重放（重放用首次快照 + status，meta 当次请求）。
 - `lib/wire/{project,chapter}-mapper.ts`：domain→wire 经 `schema.parse` 兜底（剔 `git_repo_path`、Date→ISO、契约校验，收口 review #8）；PATCH 空 body 短路不发空事件（收口 review #15）。
@@ -2309,12 +2470,101 @@ codex 在已推 dev 上扫出 2 个问题，核对真相源后均成立，逐个
 - 测试 `tests/integration/api-projects.test.ts` 14 例（envelope/幂等头/CSRF/错误翻译/空 PATCH 短路/domain↔wire）。
 
 踩坑：
+
 - **Hono `app.route()` 子 app handler 抛错，父 `app.use` 中间件 `try{await next()}` catch 收不到**——起初把 DomainError→AppError 翻译做成中间件，结果业务路由抛的 DomainError 直达根 `onError` 被吞成 500。改为在全局 `onError` 里归一化翻译（onError 才是「一定收到」的边界），删掉失效中间件。已沉淀 known-issues。
 - `buildContainer` 现会装配 GiteaClient（要求 Gitea token），不碰建仓的 db 测试（api-auth）需注入 dummy Gitea env 才能 build container（生产仍 fail-fast）。
 
 遗留 / 顺延：
+
 - publish / versions / diff / revert 路由 + `ChapterService.publish` 真实现留**完整 A.11（#16）**（需 Gitea commit）。
 - GiteaClient 的真·端到端建仓未实跑（避免动用户 `.env`/Gitea 状态）；已只读验证 gitea CLI 经 compose 可达 + healthz pass。用户跑 `pnpm dev:up`（或 `pnpm gitea:init`）即生成 token 后可联调。
 - A.09（#19，blocked-by A.08）可启动。
 
 证据：`pnpm verify` 97 单元全绿（+14 路由 +5 gitea）+ `pnpm test:db` 56 集成全绿；tsc / eslint / typos / format / check:docs 全过。两刀已提交 dev（`60ca4e5` / `94520c6`），未推 origin。
+
+---
+
+## 2026-06-14 — A.11 publish 链：就绪评估 + 设计 + 切片拆解（未写代码）
+
+主题：评估「完整 A.11 publish 链」可否开工 → 6-agent 工作流通读 service/adapter/schema/contract/governance/uow + 亲自核验 crux 文件 + 权威 spec。
+
+结论：**地基全就绪可开工**——`publishGitRef`（三锁，A.05 已建）/ `chapter_versions` 表（含 append-only 触发器）/ `PublishChapterCommand` / `ChapterVersionRecord` / GiteaClient createRepo 范式 / 全部错误码已在 shared ABI / 跨存储流程已规范（`eventstore-spec §8.2` + `repo-contract §7.3`）。`ChapterService.publish` 现为 `Promise.reject` 占位，路由未挂。Gitea 已 `pnpm gitea:init` 就绪（用户已跑，admin=narrative_admin/org=nm-platform/token 写 .env）→ P6 真集成测试无前置阻塞。
+
+两项用户拍板：① 推进方式=**分片逐个闭环 + GitHub 子 issue 跟踪**；② 事务架构=**扩展 `withIdempotentUnitOfWork` 在 tx1/tx2 之间加外部副作用钩子**（贴 §7.3 + 迁移现有 createProject）。
+
+产出：
+
+- 设计文档 `docs/backend/services/chapter-publish-spec.md`（D1–D8 抉择 + UoW 钩子 + content_hash 幂等机制 + publish 时序图[已编译] + 版本读 + revert）。
+- GitHub：父 #16 挂拆分 tracker；建子 issue #20(P1 UoW 钩子)/#21(P2 commit 内核)/#22(P3 publish 切片)/#23(P4 版本读)/#24(P5 revert)/#25(P6 真集成测试)；DAG `P0→(P1,P2)→P3→(P4,P5)→P6`；#18 去冲突（基础 CRUD 路由勾掉=已落地 `94520c6`，版本类路由归 A.11 切片）。
+
+关键勘误（防漂移）：
+
+- `chapter.reverted` 事件**并非缺口**——`eventstore-spec.md:92` 已有 catalog 条目（`{from_git_ref,to_git_ref,reason?,previous_revision,next_revision}`），但形状预定于「revert=新前向 commit」明确前、无 zod、与兄弟 `chapter.published` 分叉。设计文档 §6.2 提议对齐（待确认后才改真相源 spec）。
+- 正文不在 publish 请求体——读服务端 L2 草稿 `draft_content_temp`（`m1-api-contract ChapterPublishRequest` 无 content）。
+- publish 返回类型需纠偏：现 interface 裸 `{chapter,version}` → 统一为 `IdempotentOutcome`。
+
+遗留：设计文档待用户确认（尤其 D7 `chapter.reverted` 形状）后方可进 P1 编码。未写任何生产代码。
+
+---
+
+## 2026-06-15 — A.11 publish 设计评审收口（8 点，仍未写代码）
+
+主题：用户对 `chapter-publish-spec.md` 做了一轮硬核评审（8 点），全部处理 + 校准 Gitea 真实 API。**未写生产代码**。
+
+逐条收口：
+
+1. **「不产生孤儿 commit」是空头承诺** → 重写诚实一致性模型（§1 ⚠️ + 新 §3.5）：commit 前钩子读事务**预校验三锁**（常见冲突无孤儿）/ 残留崩溃·并发窗口归 `failed_retryable` + content_hash 自愈收敛（草稿未清→重试复用 HEAD SHA 补登）+ 月度对账兜底。不变量：**重复永不发生 + 数据永不丢**（非「绝无孤儿」）。
+2. **`chapter.reverted` 先改真相源** → 已改 `eventstore-spec §4.1` catalog 行 + 补 zod registry。定稿 payload `{git_ref(新), target_sha, from_git_ref, idempotency_key, commit_message, content_hash, change_size}`（对齐 `chapter.published` + revert 专属；旧 `to_git_ref/reason/prev/next_revision` 废弃，无消费者非破坏）。
+3. **revert 复用 publishGitRef 会删草稿** → 新增 `revertGitRef`（`repo-contract §6.3`）：仅校主行 revision、不碰 `draft_content_temp`/`draft_revision`，保留未发布草稿。
+4. **revert 错误码不符 API** → revertGitRef 错误面仅 `chapter.revision_conflict`（+not_found/gitea.\*），与契约 revert 矩阵一致（不外露 draft/git_ref conflict）。
+5. **首发文件不存在** → `getFile` 404→`null`→`PUT /contents` 不带 sha 创建文件分支（§4.1）。
+6. **Gitea endpoint 校准**（按运行实例 swagger **1.24.6**）：raw=`GET /raw/{filepath}?ref=`（ref 是 query 非路径段）；`/compare` 仅返回 `{commits,total_commits}` **无 diff 文本** → diff 改 **TS 端**用两版 raw 正文计算（unified+增删行+1e6 截断）。
+7. **无变化发布语义**（不同 key 发相同内容非重放）→ tx2 step0 `findByGitRef` 命中→幂等无操作返回既有版本(200)、不发事件、不重复登记（D10）；未命中才登记（含 §3.5 自愈）。
+8. **错误码名错** → `chapter.invalid_state_transition` → `chapter.invalid_transition`（ABI 实名）。
+
+真相源改动：`eventstore-spec.md`（chapter.reverted catalog+zod）、`repository-and-transaction-contract.md §6.3`（revertGitRef 接口+语义）。设计文档新增 D9/D10/D11 + §3.5 + 时序图重编译（预校验/findByGitRef/TOCTOU/诚实 note）。GitHub #16/#22/#24 已贴评审收口评论。
+
+环境勘误：Gitea 实例在 **端口 3001**（非 3000；3000 被 Privoxy 占），curl 需 `--noproxy '*'`；版本 1.24.6。
+
+遗留：设计（含 8 点修订）待用户最终确认 → 进 P1（#20 UoW 钩子）。
+
+---
+
+## 2026-06-15 — A.11 publish 设计评审第二轮收口（6 点「机制能否落地」，仍未写代码）
+
+主题：用户第二轮评审聚焦「新增机制能否真实落地」，6 点全处理。
+
+1. **无变化短路把草稿留 L2**（发布成功却 has_unpublished_draft=true）→ 无变化路径**仍 `clearPublishedDraft`**（清草稿+推 draft_revision，不增版本/事件/主 revision）；新增 `ChapterRepository.clearPublishedDraft`（repo-contract §6.3）。
+2. **D10 想返 200 但 UoW successStatus 固定**（`transaction.ts` `successStatus: number`）→ 放弃动态 200，**所有 publish 成功统一 201**（含无变化/重放），不改共享 UoW。
+3. **TOCTOU 自愈过度乐观**（request_hash 含原 command，expected\* 不自动变当前值）→ 拆两类：(a) 崩溃/DB 抖动（PG 未变，tx2 **抛错**）= retryable 同 key 自愈；(b) **真并发**（tx2 `publishGitRef` 返回 **null**）= **failed_final 409 冲突**，不承诺同 key 收敛，残留 commit 交对账。§3.3/§3.5 重写。
+4. **复用 repo HEAD SHA 语义不稳**（一仓多文件，HEAD 可能别章节 commit）→ 复用 contents **`last_commit_sha`**（本文件最后 commit），绝不用 repo 分支 HEAD；新增 D12。
+5. **ChapterVersionRepository 缺契约** → 写入 repo-contract §6.3：`insertVersion`/`findByGitRef`/`listVersions`（排序 `created_at DESC, git_ref DESC` + 唯一冲突 + append-only）。
+6. **eventstore-spec §8 旧 publish 描述不一致** → 同步 §8.2/§8.3：body 不含 content（读 draft_content_temp）/ 首次 201 / 文件 last_commit_sha / 诚实孤儿措辞。
+
+真相源改动：`eventstore-spec §8.2/§8.3`、`repository-and-transaction-contract §6.3`（clearPublishedDraft + ChapterVersionRepository 接口/语义）。设计文档 §3.3/§3.5/§4.1/§4.2/§4.3/§6.1/§8 + D3/D9/D10/D12 重写，时序图重编译（255 行，exit 0）。GitHub #16/#21/#22 已贴第二轮收口评论。
+
+遗留：设计两轮评审全收口，待用户最终确认 → 进 P1（#20 UoW 钩子）。仍未写任何生产代码。
+
+---
+
+## 2026-06-16 — A.11-P1（#20）落地：UoW 外部副作用钩子 + createProject 迁移
+
+主题：实现 A.11 publish 链第一切片——扩展 `withIdempotentUnitOfWork`，在 tx1(begin) 与 tx2(业务) 之间新增可选「外部副作用钩子」`externalEffect`，并把 `createProject` 的 Gitea 建仓 `createRepo` 从 tx2 回调内上移到该钩子。**首次写生产代码**。
+
+落地内容：
+
+- **类型（`packages/core/src/db/transaction.ts`）**：新增 `ExternalEffectFn<E> = (ctx) => Promise<E>`（落地较设计初稿的 `(ctx, beginResult)` 简化为只收 ctx——钩子自管只读短事务，不需 begin 记录，也不泄露 idempotency record 形状）、`IdempotentUowFn<T, E = undefined>`；`IdempotentUowOptions<T, E = undefined>` 加可选 `externalEffect?`；`WithIdempotentUnitOfWork` 改 `<T, E = undefined>`。**默认 E=undefined 保证所有无钩子旧调用签名/行为完全不变**。
+- **编排（`idempotent-uow.ts`）**：钩子在 tx1 提交后、tx2 前执行，与 tx2 **同处一个 try** → 任一失败都走 tx3 `markFailure`（`classifyFailure` 决定 final/retryable）；replay/in_progress/conflict 均在钩子**之前** return（不触发副作用）。实现改显式泛型 arrow（`async <T, E = undefined>(...)`）使钩子产出能按名收窄到 E。
+- **迁移（`project-service.ts`）**：`createRepo` 移到 `externalEffect`，tx2 只剩 insert + append（不再在 Gitea HTTP 往返期间持 PG 连接）；createRepo 幂等契约不变。
+- **设计文档**：`chapter-publish-spec §3.2` 同步落地签名（钩子只收 ctx）；修 3 处悬空引用 `m1-api-contract §7.6`→`§7.5 / §8.4`（端点实际在 §7.5、DTO 在 §8.4）。
+
+测试与门禁：`pnpm verify` 97 单测 + `pnpm test:db` 64 真 PG（idempotent-uow +7 钩子用例 / project-service +1 建仓失败用例）全绿；tsc/eslint/prettier/check:docs 全过。
+
+code review（max-effort 三视角并行：类型安全 / 失败语义 vs §3.3·§3.5 / 测试覆盖）→ 处理：
+
+- 🔴 major 补测：**钩子成功但 tx2 抛错 → failed_retryable → 同 key 重试钩子重跑 + 自愈**（§3.5-③ 前置，最贴近生产 publish 失败形态）。
+- 🟡 补测：有钩子时 conflict / in_progress 早退**不执行钩子**（钉死「钩子仅 started 触发」）。
+- 🟡 `IdempotentUowFn` 加 `= undefined` 默认；`as E` 注释改诚实（健全性依赖调用约定，未类型层强制）。
+- ⏸️ 延后（建 **#26**）：`E` 与 `externalEffect` 未类型层关联的不健全洞（「钉死非 undefined E 却省略钩子→运行期 TypeError」）——现有两消费者都安全，且条件类型/重载收紧会退化 E 推断，故作 follow-up 不阻塞。
+
+遗留：P1 收官，dev 待提交。下一步按 DAG 进 **P2（#21 GiteaClient commit 内核）**（P3 blocked-by P1+P2）。
