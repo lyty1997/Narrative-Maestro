@@ -278,12 +278,29 @@ interface ChapterRepository {
   updateChapterStatus(input: ChapterStatusTransition): Promise<ChapterRecord | null>;
   saveDraft(input: DraftSaveInput): Promise<DraftSaveResult>;
   publishGitRef(input: ChapterPublishInput): Promise<ChapterRecord | null>;
+  revertGitRef(input: ChapterRevertInput): Promise<ChapterRecord | null>;
+  clearPublishedDraft(input: { chapterId: ChapterId; expectedDraftRevision: number }): Promise<ChapterRecord | null>;
+}
+
+interface ChapterVersionRepository {
+  insertVersion(input: ChapterVersionInsert): Promise<ChapterVersionRecord>;
+  findByGitRef(chapterId: ChapterId, gitRef: string): Promise<ChapterVersionRecord | null>;
+  listVersions(chapterId: ChapterId, input: { cursor?: Cursor; limit: number }): Promise<Page<ChapterVersionRecord>>;
 }
 ```
 
 状态迁移合法性不由 Repository 自己猜，必须由 service 调 transition function 校验后再调用 Repository。
 
 `publishGitRef` 的 `ChapterPublishInput` 必须在**同一条 UPDATE** 内原子校验三把锁——`expectedRevision`（主行）、`expectedDraftRevision`（草稿锁）、`expectedBaseGitRef`（当前 git_ref 须等于 base），任一不匹配分别返回 `chapter.revision_conflict` / `chapter.draft_revision_conflict` / `chapter.git_ref_conflict`；成功时同条 UPDATE 清空 `draft_content_temp`（草稿已发布）+ **内部自增主行 `revision`（`= revision + 1`，与 `updateChapterStatus` 一致、对齐 eventstore-spec 发布流程的 `revision++`；不外露 `newRevision`，避免 caller 传错跳号 / 回写同版本 / 污染 EventStore before-after 证据链）** + **推进 `draft_revision`（`= draft_revision + 1`），使所有在途 `saveDraft` 的草稿锁立即失效**。后者是硬约束：若发布只清空内容而不推进 `draft_revision`，则发布前抢读到旧 `draft_revision` 的在途自动保存仍能命中乐观锁，把发布前的旧草稿写回 `draft_content_temp`（草稿"诈尸"，lost update）。禁止「先 SELECT 后 UPDATE」的非原子写法。
+
+`revertGitRef`（A.11 新增，区别于 `publishGitRef`）：`ChapterRevertInput = { chapterId, gitRef(revert 新 commit SHA), expectedRevision }`。同一条 UPDATE 内**只校验主行 `expectedRevision`**（不匹配 → `chapter.revision_conflict`），成功时设 `git_ref = 新SHA` + 内部自增 `revision`，**不触碰 `draft_content_temp` / `draft_revision`**——revert 操作的是「已发布正文线」，与用户未发布草稿正交，故**不丢草稿、不暴露 `draft_revision_conflict` / `git_ref_conflict`**（与 `m1-api-contract` revert 错误矩阵一致：仅 `chapter.revision_conflict`）。当前 `git_ref` 由 service 读取后内部用作 EventStore `from_git_ref` 留痕，不作为客户端可传的乐观锁（revert 请求体无 `base_git_ref`）。
+
+`clearPublishedDraft`（A.11 新增，**无变化发布**收口用）：单条 UPDATE 校验 `expectedDraftRevision`（不匹配 → `chapter.draft_revision_conflict`），成功时清 `draft_content_temp` + 内部自增 `draft_revision`，**不动主行 `revision` / `git_ref`**。用于「草稿内容 == 当前已发布版本」的 publish：无新版本可登记，但草稿须收口（否则前端 `has_unpublished_draft` 永真，见 `../services/chapter-publish-spec.md §4.2 step0 / D10`）。
+
+`ChapterVersionRepository`（A.11 新增，承载 `chapter_versions` 表）：
+- `insertVersion`：append-only 插入，`ChapterVersionInsert = { id, tenantId, projectId, chapterId, gitRef, source('writer'|'author'|'revert'), note?|null, createdByUserId }`；唯一约束 `(tenant_id, project_id, chapter_id, git_ref)`，命中即调用方按「无变化短路 / 自愈」语义处理（见 publish-spec §4.2）。表受 append-only 触发器保护，无 update/delete。
+- `findByGitRef`：按 `(chapterId, gitRef)` 取版本行（RLS 限本租户），用于无变化短路与自愈判定。
+- `listVersions`：游标分页，排序 `created_at DESC, git_ref DESC`（对齐 `m1-api-contract §1.5`）；`source`/`createdByUserId`/`gitRef`/`createdAt` 为权威字段，commit message 由 service 层向 Gitea 取后拼装（见 publish-spec §5）。
 
 ### 6.4 UsageRepository
 
