@@ -7,7 +7,7 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { createGiteaClient } from "@narrative-maestro/core";
+import { createGiteaClient, sha256Hex } from "@narrative-maestro/core";
 import type { GiteaConfig } from "@narrative-maestro/core";
 
 // baseUrl 故意带末尾斜杠，验证内部规整不会拼出 //api。
@@ -24,14 +24,28 @@ interface RecordedCall {
 }
 const recordedCalls: RecordedCall[] = [];
 
-// 用带形参的 impl 安装 fetch stub：把 (input, init) 记进强类型数组，再返回调用方给的响应。
-function stubFetch(responder: () => Promise<Response>): ReturnType<typeof vi.fn> {
+// 用带形参的 impl 安装 fetch stub：把 (input, init) 记进强类型数组，再把它们交给 responder 决定响应。
+// responder 收 (input, init) 以便按 method（GET vs PUT）分流——commitFile 会先 GET 后 PUT 两次调用。
+// 既有零参回调 `() => Promise.resolve(...)` 仍可赋值（少参可赋给多参的函数）。
+function stubFetch(
+  responder: (input: string | URL | Request, init: RequestInit | undefined) => Promise<Response>
+): ReturnType<typeof vi.fn> {
   const fetchMock = vi.fn((input: string | URL | Request, init?: RequestInit) => {
     recordedCalls.push({ input, init });
-    return responder();
+    return responder(input, init);
   });
   vi.stubGlobal("fetch", fetchMock);
   return fetchMock;
+}
+
+// 构造 application/json 响应。
+function jsonResponse(payload: unknown, status: number): Response {
+  return new Response(JSON.stringify(payload), { status, headers: { "content-type": "application/json" } });
+}
+
+// 把文本编码成 Gitea contents API 返回的 base64 正文（与适配器解码口径一致）。
+function b64(text: string): string {
+  return Buffer.from(text, "utf8").toString("base64");
 }
 
 afterEach(() => {
@@ -90,5 +104,297 @@ describe("A.11 GiteaClient.createRepo", () => {
     const client = createGiteaClient(config);
     await expect(client.createRepo({ gitRepoPath: "" })).rejects.toThrow(/非法 git_repo_path/);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("A.11-P2 GiteaClient.getFile", () => {
+  it("200 → base64 解码 + 返回 blobSha/lastCommitSha；URL/headers 映射正确", async () => {
+    const fetchMock = stubFetch(() =>
+      Promise.resolve(
+        jsonResponse(
+          { content: b64("正文ABC"), sha: "blob-1", last_commit_sha: "commit-1", encoding: "base64" },
+          200
+        )
+      )
+    );
+    const client = createGiteaClient(config);
+
+    const result = await client.getFile("repos/p1", "chapters/v01/ch001.md", "main");
+    expect(result).toEqual({ content: "正文ABC", blobSha: "blob-1", lastCommitSha: "commit-1" });
+    expect(fetchMock).toHaveBeenCalledOnce();
+
+    const call = recordedCalls[0];
+    // 末尾斜杠已规整；org=nm-platform、repo=末段 p1；filePath 原样入 path；ref 走 query。
+    expect(call?.input).toBe(
+      "http://127.0.0.1:3001/api/v1/repos/nm-platform/p1/contents/chapters/v01/ch001.md?ref=main"
+    );
+    expect(call?.init?.method).toBe("GET");
+    expect(new Headers(call?.init?.headers).get("authorization")).toBe("token test-token-secret");
+    expect(call?.init?.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it("404 → null（文件不存在 = 首次发布）", async () => {
+    stubFetch(() => Promise.resolve(new Response("not found", { status: 404 })));
+    const client = createGiteaClient(config);
+    await expect(client.getFile("repos/p1", "chapters/v01/ch001.md", "main")).resolves.toBeNull();
+  });
+
+  it("500 → 抛错", async () => {
+    stubFetch(() => Promise.resolve(new Response("boom", { status: 500 })));
+    const client = createGiteaClient(config);
+    await expect(client.getFile("repos/p1", "chapters/v01/ch001.md", "main")).rejects.toThrow(/status=500/);
+  });
+});
+
+describe("A.11-P2 GiteaClient.commitFile", () => {
+  // commitFile 入参基底：各用例覆写 content/contentHash。
+  const baseInput = {
+    gitRepoPath: "repos/p1",
+    filePath: "chapters/v01/ch001.md",
+    message: "[author] edit: ch1",
+    author: { name: "丹尼斯", email: "user-1@nm.local" }
+  } as const;
+
+  it("首发（GET 404）→ PUT 不带 sha 创建 → {reused:false}；committer 固定、author 传入、body 无 sha", async () => {
+    const fetchMock = stubFetch((_input, init) =>
+      init?.method === "PUT"
+        ? Promise.resolve(jsonResponse({ commit: { sha: "new-commit-1" } }, 201))
+        : Promise.resolve(new Response("not found", { status: 404 }))
+    );
+    const client = createGiteaClient(config);
+
+    const result = await client.commitFile({
+      ...baseInput,
+      content: "首发正文",
+      contentHash: sha256Hex("首发正文")
+    });
+    expect(result).toEqual({ sha: "new-commit-1", reused: false });
+    expect(fetchMock).toHaveBeenCalledTimes(2); // 先 GET 后 PUT
+
+    const put = recordedCalls[1];
+    expect(put?.init?.method).toBe("PUT");
+    expect(put?.input).toBe(
+      "http://127.0.0.1:3001/api/v1/repos/nm-platform/p1/contents/chapters/v01/ch001.md"
+    );
+    const body = put?.init?.body;
+    if (typeof body !== "string") throw new Error("期望 PUT body 是 JSON 字符串");
+    expect(body).toContain(`"content":"${b64("首发正文")}"`);
+    expect(body).toContain('"message":"[author] edit: ch1"');
+    expect(body).toContain('"branch":"main"');
+    expect(body).toContain('"author":{"name":"丹尼斯","email":"user-1@nm.local"}');
+    // committer 固定平台账号（git-governance §2），调用方无法覆盖。
+    expect(body).toContain('"committer":{"name":"narrative-maestro","email":"noreply@nm.local"}');
+    expect(body).not.toContain('"sha"'); // 首发不带 blob sha = 创建文件
+  });
+
+  it("更新（GET 命中、内容不同）→ PUT 带当前 blob sha（文件级乐观锁）→ {reused:false}", async () => {
+    const fetchMock = stubFetch((_input, init) =>
+      init?.method === "PUT"
+        ? Promise.resolve(jsonResponse({ commit: { sha: "new-commit-2" } }, 200))
+        : Promise.resolve(
+            jsonResponse({ content: b64("旧正文"), sha: "blob-old", last_commit_sha: "commit-old" }, 200)
+          )
+    );
+    const client = createGiteaClient(config);
+
+    const result = await client.commitFile({
+      ...baseInput,
+      content: "新正文",
+      contentHash: sha256Hex("新正文")
+    });
+    expect(result).toEqual({ sha: "new-commit-2", reused: false });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const put = recordedCalls[1];
+    const body = put?.init?.body;
+    if (typeof body !== "string") throw new Error("期望 PUT body 是 JSON 字符串");
+    expect(body).toContain('"sha":"blob-old"');
+  });
+
+  it("content_hash 命中（内容未变）→ 复用 lastCommitSha、不发起 PUT → {reused:true}", async () => {
+    const fetchMock = stubFetch((_input, init) => {
+      if (init?.method === "PUT") throw new Error("命中复用不应发起 PUT");
+      return Promise.resolve(
+        jsonResponse({ content: b64("同一正文"), sha: "blob-x", last_commit_sha: "commit-reuse" }, 200)
+      );
+    });
+    const client = createGiteaClient(config);
+
+    const result = await client.commitFile({
+      ...baseInput,
+      content: "同一正文",
+      contentHash: sha256Hex("同一正文")
+    });
+    expect(result).toEqual({ sha: "commit-reuse", reused: true });
+    expect(fetchMock).toHaveBeenCalledOnce(); // 只有 GET，无 PUT
+  });
+
+  it("PUT 409（blob 冲突 = 并发改写）→ 抛错（service 据此映射冲突错误码）", async () => {
+    stubFetch((_input, init) =>
+      init?.method === "PUT"
+        ? Promise.resolve(new Response("conflict", { status: 409 }))
+        : Promise.resolve(
+            jsonResponse({ content: b64("旧"), sha: "blob-old", last_commit_sha: "c-old" }, 200)
+          )
+    );
+    const client = createGiteaClient(config);
+    await expect(
+      client.commitFile({ ...baseInput, content: "新", contentHash: sha256Hex("新") })
+    ).rejects.toThrow(/status=409/);
+  });
+
+  it("超时（计时器 abort 取消请求）→ 抛网络失败错误，且不泄露 token", async () => {
+    // fetch 永不自行 resolve，只在 signal abort 时 reject——由 fetchWithTimeout 的 setTimeout 触发，真实走超时路径。
+    stubFetch(
+      (_input, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            reject(new Error("aborted"));
+          });
+        })
+    );
+    const client = createGiteaClient({ ...config, timeoutMs: 10 });
+    const err: unknown = await client
+      .getFile("repos/p1", "chapters/v01/ch001.md", "main")
+      .catch((e: unknown) => e);
+    if (!(err instanceof Error)) throw new Error("期望抛 Error");
+    expect(err.message).toMatch(/网络失败/);
+    expect(err.message).not.toContain("test-token-secret"); // token 在 header，不进 URL/message
+  });
+});
+
+describe("A.11-P2 GiteaClient 健壮性加固（评审补测）", () => {
+  const commitBase = {
+    gitRepoPath: "repos/p1",
+    filePath: "chapters/v01/ch001.md",
+    message: "[author] edit: x",
+    author: { name: "丹尼斯", email: "user-1@nm.local" }
+  } as const;
+
+  // 真实 Gitea contents API 按 RFC 每 76 字符折行返回 base64。解码必须忽略换行，否则 content_hash 比对错乱（D3 命门）。
+  function foldedB64(text: string): string {
+    return b64(text).replace(/(.{76})/g, "$1\n");
+  }
+
+  it("getFile：折行 base64 解码正确（与无换行口径一致）", async () => {
+    const text = "这是一段足够长的章节正文".repeat(20); // 保证 base64 超 76 字符产生折行
+    stubFetch(() =>
+      Promise.resolve(
+        jsonResponse({ content: foldedB64(text), sha: "blob-f", last_commit_sha: "commit-f" }, 200)
+      )
+    );
+    const client = createGiteaClient(config);
+    const result = await client.getFile("repos/p1", "chapters/v01/ch001.md", "main");
+    expect(result?.content).toBe(text);
+  });
+
+  it("commitFile：折行 base64 当前内容 + content_hash 命中 → 复用、不发 PUT", async () => {
+    const text = "同一段正文".repeat(30);
+    const fetchMock = stubFetch((_input, init) => {
+      if (init?.method === "PUT") throw new Error("命中复用不应发起 PUT");
+      return Promise.resolve(
+        jsonResponse({ content: foldedB64(text), sha: "blob-f", last_commit_sha: "commit-reuse" }, 200)
+      );
+    });
+    const client = createGiteaClient(config);
+    const result = await client.commitFile({ ...commitBase, content: text, contentHash: sha256Hex(text) });
+    expect(result).toEqual({ sha: "commit-reuse", reused: true });
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("getFile：空文件 content:null → 归一成空串（不抛错）", async () => {
+    stubFetch(() =>
+      Promise.resolve(
+        jsonResponse({ content: null, sha: "blob-empty", last_commit_sha: "commit-empty" }, 200)
+      )
+    );
+    const client = createGiteaClient(config);
+    const result = await client.getFile("repos/p1", "chapters/v01/ch001.md", "main");
+    expect(result).toEqual({ content: "", blobSha: "blob-empty", lastCommitSha: "commit-empty" });
+  });
+
+  it("commitFile：空正文 + 当前也为空（content_hash 命中）→ 复用、不发 PUT", async () => {
+    const fetchMock = stubFetch((_input, init) => {
+      if (init?.method === "PUT") throw new Error("命中复用不应发起 PUT");
+      return Promise.resolve(jsonResponse({ content: "", sha: "blob-e", last_commit_sha: "commit-e" }, 200));
+    });
+    const client = createGiteaClient(config);
+    const result = await client.commitFile({ ...commitBase, content: "", contentHash: sha256Hex("") });
+    expect(result).toEqual({ sha: "commit-e", reused: true });
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("commitFile：空正文首发（GET 404）→ PUT 创建、body content 为空串、不带 sha", async () => {
+    const fetchMock = stubFetch((_input, init) =>
+      init?.method === "PUT"
+        ? Promise.resolve(jsonResponse({ commit: { sha: "new-empty" } }, 201))
+        : Promise.resolve(new Response("not found", { status: 404 }))
+    );
+    const client = createGiteaClient(config);
+    const result = await client.commitFile({ ...commitBase, content: "", contentHash: sha256Hex("") });
+    expect(result).toEqual({ sha: "new-empty", reused: false });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const put = recordedCalls[1];
+    const body = put?.init?.body;
+    if (typeof body !== "string") throw new Error("期望 PUT body 是 JSON 字符串");
+    expect(body).toContain('"content":""');
+    expect(body).not.toContain('"sha"');
+  });
+
+  it("commitFile：contentHash 与 content 不自洽（口径漂移）→ 提交前直接抛错，不发任何请求", async () => {
+    const fetchMock = stubFetch(() => Promise.resolve(jsonResponse({ commit: { sha: "x" } }, 200)));
+    const client = createGiteaClient(config);
+    await expect(
+      client.commitFile({ ...commitBase, content: "真正内容", contentHash: sha256Hex("不同内容") })
+    ).rejects.toThrow(/不自洽/);
+    expect(fetchMock).not.toHaveBeenCalled(); // 守护在发请求之前
+  });
+
+  it("getFile：200 但 body 漏 last_commit_sha → 受控错误（可被 service 映射），而非裸 ZodError", async () => {
+    stubFetch(() => Promise.resolve(jsonResponse({ content: b64("x"), sha: "blob-1" }, 200)));
+    const client = createGiteaClient(config);
+    await expect(client.getFile("repos/p1", "chapters/v01/ch001.md", "main")).rejects.toThrow(/响应不符预期/);
+  });
+
+  it("commitFile：PUT 200 但漏 commit.sha → 受控错误", async () => {
+    stubFetch((_input, init) =>
+      init?.method === "PUT"
+        ? Promise.resolve(jsonResponse({ wrong: "shape" }, 200))
+        : Promise.resolve(new Response("not found", { status: 404 }))
+    );
+    const client = createGiteaClient(config);
+    await expect(
+      client.commitFile({ ...commitBase, content: "新", contentHash: sha256Hex("新") })
+    ).rejects.toThrow(/响应不符预期/);
+  });
+
+  it("getFile：403（无效 token/无权限）→ 抛错且不泄露 token", async () => {
+    stubFetch(() => Promise.resolve(new Response("forbidden", { status: 403 })));
+    const client = createGiteaClient(config);
+    const err: unknown = await client
+      .getFile("repos/p1", "chapters/v01/ch001.md", "main")
+      .catch((e: unknown) => e);
+    if (!(err instanceof Error)) throw new Error("期望抛 Error");
+    expect(err.message).toMatch(/status=403/);
+    expect(err.message).not.toContain("test-token-secret");
+  });
+
+  it("commitFile：PUT 阶段超时（GET 正常、PUT abort）→ 抛网络失败", async () => {
+    const fetchMock = stubFetch((_input, init) => {
+      if (init?.method === "PUT") {
+        return new Promise<Response>((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => {
+            reject(new Error("aborted"));
+          });
+        });
+      }
+      return Promise.resolve(
+        jsonResponse({ content: b64("旧"), sha: "blob-old", last_commit_sha: "c-old" }, 200)
+      );
+    });
+    const client = createGiteaClient({ ...config, timeoutMs: 10 });
+    await expect(
+      client.commitFile({ ...commitBase, content: "新", contentHash: sha256Hex("新") })
+    ).rejects.toThrow(/网络失败/);
+    expect(fetchMock).toHaveBeenCalledTimes(2); // GET 成功 + PUT 超时
   });
 });

@@ -2568,3 +2568,28 @@ code review（max-effort 三视角并行：类型安全 / 失败语义 vs §3.3�
 - ⏸️ 延后（建 **#26**）：`E` 与 `externalEffect` 未类型层关联的不健全洞（「钉死非 undefined E 却省略钩子→运行期 TypeError」）——现有两消费者都安全，且条件类型/重载收紧会退化 E 推断，故作 follow-up 不阻塞。
 
 遗留：P1 收官，dev 待提交。下一步按 DAG 进 **P2（#21 GiteaClient commit 内核）**（P3 blocked-by P1+P2）。
+
+---
+
+## 2026-06-16 — A.11-P2（#21）落地：GiteaClient commit 内核 getFile + commitFile（content_hash 幂等）
+
+主题：实现 A.11 publish 链第二切片——给 GiteaClient 加「读单文件 + 幂等提交单文件」两个方法，作为 P3 publish 钩子的 Gitea 端基建。
+
+落地内容：
+
+- **新端口（`packages/core/src/services/git-content-store.ts`）**：`GitContentStore`（`getFile` + `commitFile`）。与 `GitRepoProvisioner`（建仓，项目级）分属两个**窄端口**，按消费者切分；`createGiteaClient` 改返 `GitRepoProvisioner & GitContentStore`（既有以 `GitRepoProvisioner` 注入的 container 零改动）。
+- **共享哈希（`content-hash.ts`）**：`sha256Hex(content)`——content_hash 唯一真相源，P2 commitFile 比对与 P3 钩子算 event payload 必须字节级一致，故单点抽出。
+- **实现（`adapters/gitea/client.ts`）**：`getFile` GET contents（base64 解码 + 返 `{content, blobSha, lastCommitSha}`，404→null）；`commitFile` content_hash 幂等——提交前 getFile 比对 `sha256(当前正文)==contentHash` → 命中复用**本文件 last_commit_sha**（非分支 HEAD，D12）不发 PUT；否则首发不带 sha 创建 / 内容不同带 blob sha 更新（文件级乐观锁）。committer 固定 `narrative-maestro<noreply@nm.local>`、author 取自入参（git-governance §2）；抽 `fetchWithTimeout` 复用（含 createRepo）；token 仅在 header 不进 URL/message。
+- **偏离 issue 文本**：① 弃 `baseBlobSha` 入参——commitFile 自读当前 blob sha（乐观锁值更准，且 Gitea 自身校验 sha 不符即 409/422）；② `getFile` 增返 `lastCommitSha`——对齐真相源 `chapter-publish-spec §4.1 D12`（issue 文本早于该决策）。设计未变，无需改 spec。
+
+测试与门禁：`pnpm verify` **115** 单测（gitea-client +18：getFile/commitFile 矩阵 + 评审补测）+ `pnpm test:db` **64**（P2 无 DB 改动）全绿；tsc/eslint/prettier/check:docs 全过。
+
+code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并发 / 类型安全资源 / 测试覆盖 → 对抗式复核）：13 findings **全 P2，零 P0/P1**（repo-missing vs file-missing 404 歧义经复核降为 P2：M1 仓必随项目建好，仓真缺失会在后续 PUT 自爆，按 spec「404→首发」处理，不加每次发布多一次往返的 repo 探测）。采纳并折进本提交的加固：
+
+- contentHash 自洽守护：commitFile 入口断言 `sha256(content)==contentHash`，把「调用方口径漂移→静默坏幂等」升级为提交即炸。
+- 空文件容错：`GiteaContentsSchema.content` 放宽 nullable + 解码 `?? ""`（空正文章节是合法可达态，否则被误判 503）。
+- zod 解析失败归一：`parseGitea` 用 safeParse，畸形 200（漏 last_commit_sha / 漏 commit.sha）→ 受控「响应不符预期」错误（可被 service 映射），不让裸 ZodError 钻过错误映射。
+- 连接卫生：早返回路径（201/409/404）`discardBody` 主动取消 body，undici 及时归还连接。
+- 补测：折行 base64 解码 + content_hash 命中、空正文首发/复用、口径漂移即抛、PUT 阶段超时、403、响应畸形。
+
+遗留：P2 收官，dev 待提交（与 P1 共 3 commit 未推 origin/dev）。下一步按 DAG 进 **P3（#22 publish 跨存储时序：钩子内预校验+commitFile → tx2 原子）**（blocked-by P1+P2，现已解锁）。

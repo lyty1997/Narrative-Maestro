@@ -1,27 +1,73 @@
 /**
- * GiteaClient：GitRepoProvisioner 端口（services/git-repo-provisioner.ts）的真实现（A.11 createRepo 切片）。
- *
- * 角色：ProjectService 建项目时要在 Gitea 同步建一个仓库存章节正文。本 client 把端口的窄方法 createRepo
- * 翻译成一次 Gitea HTTP API 调用，让 ProjectService 不直接耦合 Gitea（类比 C 里 `.c` 实现 `.h` 接口）。
+ * GiteaClient：把 GitRepoProvisioner（建仓，A.11-P0）+ GitContentStore（读/幂等提交单文件，A.11-P2）两个窄端口
+ * 翻译成 Gitea HTTP API 调用，让 Project/Chapter service 不直接耦合 Gitea（类比 C 里 `.c` 实现多个 `.h` 接口）。
  *
  * 命名映射（git-governance §1，决策 Option A）：内部路径 `git_repo_path = repos/{project_uuid}` →
  * owner = 配置的 org（nm-platform）、repo 名 = 路径末段（project_uuid，全局唯一 UUIDv7）。
  *
- * 幂等（端口契约 §8.1）：createRepo 必须 create-or-get 幂等。UoW 的 tx2 在 createRepo 成功后若后续
- * insertProject/append 失败回滚，Gitea 仓会留作孤儿；同 key+hash 的重试 reclaim → 重入 tx2 → 再次调用
- * createRepo，故「仓已存在（409）」必须视为成功而非报错。repo 名是全局唯一 UUIDv7、org 固定，故 409
- * 可靠地表示「正是这个仓已存在」，不会误判成别人的同名仓。
+ * 幂等：
+ *   - createRepo（端口契约 §8.1）：create-or-get——409「仓已存在」视为成功（同 key 重试 reclaim 会重入 tx2 再次建仓）。
+ *   - commitFile（chapter-publish-spec §4.1 D3）：content_hash 幂等——提交前读当前文件正文算 sha256 与传入 contentHash
+ *     比对，相等即复用既有 commit、不发起 PUT（崩溃/重试不产生重复 commit）。
+ *
+ * Gitea 1.24.6 端点（运行实例 swagger 校准）：
+ *   GET  /api/v1/repos/{owner}/{repo}/contents/{filepath}?ref={ref}  → { content(base64), sha(blob), last_commit_sha }
+ *   PUT  /api/v1/repos/{owner}/{repo}/contents/{filepath}            → { commit: { sha } }（新 commit）
+ * token 走 `Authorization: token <token>`（非 Bearer），绝不入日志 / 响应体 / URL。
  */
-import type { GitRepoProvisioner } from "../../services/git-repo-provisioner.ts";
+import { z } from "zod";
+
+import { sha256Hex } from "../../services/content-hash.ts";
+import type {
+  CommitFileInput,
+  CommitFileResult,
+  GetFileResult,
+  GitContentStore
+} from "../../services/git-content-store.ts";
+import type { CreateRepoInput, GitRepoProvisioner } from "../../services/git-repo-provisioner.ts";
 
 export interface GiteaConfig {
-  readonly baseUrl: string; // 形如 http://127.0.0.1:3001（不含末尾斜杠也可，内部会规整）
+  readonly baseUrl: string; // 形如 http://127.0.0.1:3001（含末尾斜杠也可，内部会规整）
   readonly token: string; // 平台 admin 个人访问令牌；绝不入日志/响应体
   readonly org: string; // 承载仓库的 org（owner）
   readonly timeoutMs?: number; // 单次请求超时；缺省 10s
 }
 
 const DEFAULT_TIMEOUT_MS = 10_000;
+
+// commit committer 固定为平台账号（git-governance §2）；埋在适配器内，调用方只传 author（用户）。
+const COMMITTER = { name: "narrative-maestro", email: "noreply@nm.local" } as const;
+
+// 只挑本适配器消费的字段；zod 默认剥离未知键，故 Gitea 多返的字段被忽略，不破坏类型安全。
+const GiteaContentsSchema = z.object({
+  // 空文件（0 字节）在部分 Gitea 版本/路径下 content 可能回 null/空串——放宽为 nullable，解码时 `?? ""`，
+  // 让「合法的空正文章节」走正常的 content==='' 比对路径，而非被 z.string() 误判成响应异常 → 503。
+  content: z.string().nullable(), // base64 编码的文件正文（空文件可能为 null）
+  sha: z.string(), // blob sha（PUT 更新的乐观锁）
+  last_commit_sha: z.string() // 最后改动本文件的 commit sha
+});
+const GiteaCommitResponseSchema = z.object({
+  commit: z.object({ sha: z.string() }) // 新产生的 commit sha
+});
+
+/**
+ * 校验 Gitea 响应形态：safeParse 失败 → 抛**受控**错误（而非裸 ZodError 冒泡）。
+ * 这样「200 但 body 不符预期（如漏返 last_commit_sha）」与「PUT 200 漏返 commit.sha」会变成一个可被 service 层
+ * 统一映射（gitea.unavailable）的明确错误，而不是钻过错误映射的未分类异常。cause 是 ZodError，无 token。
+ */
+function parseGitea<T>(schema: z.ZodType<T>, raw: unknown, context: string): T {
+  const result = schema.safeParse(raw);
+  if (!result.success) {
+    throw new Error(`Gitea 响应不符预期（${context}）`, { cause: result.error });
+  }
+  return result.data;
+}
+
+// 不读 body 的早返回路径（201/409/404）主动丢弃响应体，让 undici 及时归还连接（资源安全：句柄生命周期）。
+// 取消失败无害（body 可能已被消费 / 无 body），用 .catch 吞掉以避免空 catch 块。
+async function discardBody(response: Response): Promise<void> {
+  await response.body?.cancel().catch(() => undefined);
+}
 
 // 从 git_repo_path 取末段作为 Gitea repo 名。`repos/{projectId}` → `{projectId}`。
 function extractRepoName(gitRepoPath: string): string {
@@ -31,6 +77,24 @@ function extractRepoName(gitRepoPath: string): string {
     throw new Error(`非法 git_repo_path（无有效末段）：${gitRepoPath}`);
   }
   return last;
+}
+
+// contents API 的 URL：filepath 按段编码（保留 `/` 作分隔，段内特殊字符转义）。
+function buildContentsUrl(base: string, org: string, repo: string, filePath: string): string {
+  const encodedPath = filePath
+    .split("/")
+    .filter((segment) => segment.length > 0)
+    .map((segment) => encodeURIComponent(segment))
+    .join("/");
+  return `${base}/api/v1/repos/${encodeURIComponent(org)}/${encodeURIComponent(repo)}/contents/${encodedPath}`;
+}
+
+// base64 编解码：Gitea contents API 以 base64 收发正文。Buffer 解码时忽略空白/换行，故对 Gitea 的折行 base64 安全。
+function encodeBase64(text: string): string {
+  return Buffer.from(text, "utf8").toString("base64");
+}
+function decodeBase64(b64: string): string {
+  return Buffer.from(b64, "base64").toString("utf8");
 }
 
 // 读响应体首部分供排障（截断防超大 body）；读失败不二次抛错，只回占位串。
@@ -43,59 +107,142 @@ async function safeReadText(response: Response): Promise<string> {
   }
 }
 
-export function createGiteaClient(config: Readonly<GiteaConfig>): GitRepoProvisioner {
+/**
+ * 带超时的 fetch：AbortController + setTimeout 兜底（资源安全规范），避免 fetch 永久挂起拖死在途事务。
+ * 网络层失败（连接拒绝 / DNS / 超时 abort）统一抛错；URL 入 message 供排障（token 在 header，不进 URL/message）。
+ */
+async function fetchWithTimeout(
+  url: string,
+  init: Readonly<RequestInit>,
+  timeoutMs: number
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort();
+  }, timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err) {
+    throw new Error(`Gitea 请求网络失败：${url}`, { cause: err });
+  } finally {
+    // 无论成功/失败都清理定时器（资源安全：setTimeout 必须在作用域结束时清理）。
+    clearTimeout(timer);
+  }
+}
+
+export function createGiteaClient(config: Readonly<GiteaConfig>): GitRepoProvisioner & GitContentStore {
   const timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   // 规整 baseUrl：去掉末尾斜杠，避免拼出 `//api/...`。
   const base = config.baseUrl.replace(/\/+$/, "");
 
-  return {
-    async createRepo(input): Promise<void> {
-      const repoName = extractRepoName(input.gitRepoPath);
-      const url = `${base}/api/v1/orgs/${encodeURIComponent(config.org)}/repos`;
+  // 统一鉴权 + JSON 头。Gitea 个人访问令牌走 `Authorization: token <token>`（非 Bearer）。
+  const authJsonHeaders = (): Record<string, string> => ({
+    authorization: `token ${config.token}`,
+    "content-type": "application/json",
+    accept: "application/json"
+  });
 
-      // AbortController：网络请求必须可取消 + 超时兜底（资源安全规范），避免 fetch 永久挂起拖死在途事务。
-      const controller = new AbortController();
-      const timer = setTimeout(() => {
-        controller.abort();
-      }, timeoutMs);
-
-      let response: Response;
-      try {
-        response = await fetch(url, {
-          method: "POST",
-          headers: {
-            // Gitea 个人访问令牌走 `Authorization: token <token>`（非 Bearer）。
-            authorization: `token ${config.token}`,
-            "content-type": "application/json",
-            accept: "application/json"
-          },
-          body: JSON.stringify({
-            name: repoName,
-            private: true,
-            auto_init: true, // 初始化 README.md + 默认分支（git-governance §1）
-            default_branch: "main"
-          }),
-          signal: controller.signal
-        });
-      } catch (err) {
-        // 网络层失败（连接拒绝 / DNS / 超时 abort）→ 抛错：UoW tx2 回滚 + markFailedRetryable（同 key 可重试）。
-        throw new Error(`Gitea createRepo 网络失败：repo=${repoName}`, { cause: err });
-      } finally {
-        // 无论成功/失败都清理定时器（资源安全：setTimeout 必须在作用域结束时清理）。
-        clearTimeout(timer);
-      }
-
-      // 201 Created：建仓成功。
-      if (response.status === 201) {
-        return;
-      }
-      // 409 Conflict：仓已存在 → 视为成功（create-or-get 幂等，见文件头注释）。
-      if (response.status === 409) {
-        return;
-      }
-      // 其余（401/403/404/422/5xx）→ 抛错。响应体首段入 cause 供排障，绝不外露给前端。
-      const detail = await safeReadText(response);
-      throw new Error(`Gitea createRepo 失败：status=${response.status} repo=${repoName}`, { cause: detail });
+  const createRepo = async (input: Readonly<CreateRepoInput>): Promise<void> => {
+    const repoName = extractRepoName(input.gitRepoPath);
+    const url = `${base}/api/v1/orgs/${encodeURIComponent(config.org)}/repos`;
+    const response = await fetchWithTimeout(
+      url,
+      {
+        method: "POST",
+        headers: authJsonHeaders(),
+        body: JSON.stringify({
+          name: repoName,
+          private: true,
+          auto_init: true, // 初始化 README.md + 默认分支（git-governance §1）
+          default_branch: "main"
+        })
+      },
+      timeoutMs
+    );
+    if (response.status === 201 || response.status === 409) {
+      // 201=建仓成功；409=仓已存在 → create-or-get 幂等成功（见文件头）。两者都不读 body，主动丢弃释放连接。
+      await discardBody(response);
+      return;
     }
+    const detail = await safeReadText(response);
+    throw new Error(`Gitea createRepo 失败：status=${response.status} repo=${repoName}`, { cause: detail });
   };
+
+  const getFile = async (
+    gitRepoPath: string,
+    filePath: string,
+    ref: string
+  ): Promise<GetFileResult | null> => {
+    const repoName = extractRepoName(gitRepoPath);
+    const url = `${buildContentsUrl(base, config.org, repoName, filePath)}?ref=${encodeURIComponent(ref)}`;
+    const response = await fetchWithTimeout(url, { method: "GET", headers: authJsonHeaders() }, timeoutMs);
+    if (response.status === 404) {
+      // 文件（或仓）不存在 → 视为首次发布（§4.1 review #5）。不读 body，主动丢弃释放连接。
+      // 注：404 无法区分「仓不存在」与「文件不存在」；M1 仓必随项目建好，故按首发处理，仓真缺失会在后续 PUT 自爆为错误。
+      await discardBody(response);
+      return null;
+    }
+    if (!response.ok) {
+      const detail = await safeReadText(response);
+      throw new Error(`Gitea getFile 失败：status=${response.status} repo=${repoName} path=${filePath}`, {
+        cause: detail
+      });
+    }
+    const raw: unknown = await response.json(); // json() 回 any → 先收成 unknown，再 zod 收窄（不用 as）
+    const parsed = parseGitea(GiteaContentsSchema, raw, `getFile contents ${repoName}/${filePath}`);
+    return {
+      content: decodeBase64(parsed.content ?? ""), // 空文件 content 可能为 null → 归一成空串
+      blobSha: parsed.sha,
+      lastCommitSha: parsed.last_commit_sha
+    };
+  };
+
+  const commitFile = async (input: Readonly<CommitFileInput>): Promise<CommitFileResult> => {
+    const repoName = extractRepoName(input.gitRepoPath);
+    const branch = input.branch ?? "main";
+    // 自洽守护：contentHash 必须 == sha256(content)。两者由调用方各自计算（content-hash.ts 要求字节级一致），
+    // 一旦漂移会静默破坏幂等（误判命中→漏提交真实改动；或永不命中→重复 commit）。在此把「口径漂移」从
+    // 静默错误升级为提交即炸的硬错误（系统边界运行时校验，代价是多算一次 sha256，正文级可忽略）。
+    if (sha256Hex(input.content) !== input.contentHash) {
+      throw new Error(
+        `commitFile：contentHash 与 content 不自洽（调用方哈希口径漂移）path=${input.filePath}`
+      );
+    }
+    // 提交前读当前文件，判 content_hash 是否命中（§4.1 D3 幂等）。
+    const current = await getFile(input.gitRepoPath, input.filePath, branch);
+    if (current !== null && sha256Hex(current.content) === input.contentHash) {
+      // 内容未变 → 复用本文件 last_commit_sha，不发起 PUT、不产生重复 commit。
+      return { sha: current.lastCommitSha, reused: true };
+    }
+    const url = buildContentsUrl(base, config.org, repoName, input.filePath);
+    const body = {
+      content: encodeBase64(input.content),
+      message: input.message,
+      branch,
+      author: { name: input.author.name, email: input.author.email },
+      committer: COMMITTER,
+      // 更新已存在文件必须带当前 blob sha（文件级乐观锁，Gitea 校验不符即 409/422）；首发不带 sha = 创建文件。
+      ...(current !== null ? { sha: current.blobSha } : {})
+    };
+    const response = await fetchWithTimeout(
+      url,
+      { method: "PUT", headers: authJsonHeaders(), body: JSON.stringify(body) },
+      timeoutMs
+    );
+    if (!response.ok) {
+      // 含 409/422（blob 冲突=并发改写）与 5xx——一律抛错，由 service 映射 gitea.unavailable / 冲突错误码。
+      const detail = await safeReadText(response);
+      throw new Error(
+        `Gitea commitFile 失败：status=${response.status} repo=${repoName} path=${input.filePath}`,
+        {
+          cause: detail
+        }
+      );
+    }
+    const raw: unknown = await response.json();
+    const parsed = parseGitea(GiteaCommitResponseSchema, raw, `commitFile PUT ${repoName}/${input.filePath}`);
+    return { sha: parsed.commit.sha, reused: false };
+  };
+
+  return { createRepo, getFile, commitFile };
 }
