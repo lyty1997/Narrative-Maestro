@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 import { DomainError } from "@narrative-maestro/core";
 import type {
   AuthService,
+  ChapterPublishResult,
   ChapterRecord,
   ChapterService,
   ProjectRecord,
@@ -303,5 +304,164 @@ describe("A.08 业务路由", () => {
     expect(res.status).toBe(200);
     const body: unknown = await res.json();
     expect(body).toMatchObject({ data: { id: CHAPTER_ID, status: "BACKLOG" } });
+  });
+
+  // ── A.11-P3 publish 路由 ──────────────────────────────────────────────────
+  const SHA = "9fceb02d0ae598e95dc970b74767f19372d61af8";
+  const fakePublishResult: ChapterPublishResult = {
+    chapter: { ...fakeChapter, gitRef: SHA, revision: 2 },
+    version: {
+      id: "00000000-0000-7000-8000-000000000300",
+      tenantId: fakeTenant.id,
+      projectId: PROJECT_ID,
+      chapterId: CHAPTER_ID,
+      gitRef: SHA,
+      source: "author",
+      note: null,
+      createdByUserId: fakeUser.id,
+      createdAt: TS
+    },
+    commitMessage: "[author] edit: 调整结尾"
+  };
+  const PUBLISH_BODY = JSON.stringify({
+    chapter_revision: 1,
+    draft_revision: 2,
+    base_git_ref: null,
+    commit_message: "[author] edit: 调整结尾",
+    submit_for_review: false
+  });
+
+  it("POST /chapters/{id}/publish 首次 → 201 ChapterVersionResource", async () => {
+    const app = buildApp({
+      chapter: { publish: () => Promise.resolve({ replayed: false, result: fakePublishResult }) }
+    });
+    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/publish`, {
+      method: "POST",
+      headers: writeHeaders(`chapter.publish:${CHAPTER_ID}`),
+      body: PUBLISH_BODY
+    });
+    expect(res.status).toBe(201);
+    const body: unknown = await res.json();
+    expect(body).toMatchObject({
+      data: {
+        sha: SHA,
+        chapter_id: CHAPTER_ID,
+        source: "author",
+        message: "[author] edit: 调整结尾",
+        author_user_id: fakeUser.id
+      }
+    });
+  });
+
+  it("POST /chapters/{id}/publish 重放命中 → 用首次快照 + status，不重跑业务", async () => {
+    const snapshot = { sha: SHA, chapter_id: CHAPTER_ID, source: "author", message: "x" };
+    const app = buildApp({
+      chapter: {
+        publish: () => Promise.resolve({ replayed: true, responseStatus: 201, responseBody: snapshot })
+      }
+    });
+    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/publish`, {
+      method: "POST",
+      headers: writeHeaders(`chapter.publish:${CHAPTER_ID}`),
+      body: PUBLISH_BODY
+    });
+    expect(res.status).toBe(201);
+    const body: unknown = await res.json();
+    expect(body).toMatchObject({ data: snapshot });
+  });
+
+  it("POST /chapters/{id}/publish 失败终态重放 → 错误封套（顶层 error_code，非 data 包裹，review P2）", async () => {
+    // 幂等失败终态重放：service 回 replayed:true + 非 2xx responseStatus + {error_code, params} 体。
+    // 路由须走错误封套（顶层 error_code），而非 okWithStatus 误包成 {data:{error_code}}。
+    const app = buildApp({
+      chapter: {
+        publish: () =>
+          Promise.resolve({
+            replayed: true,
+            responseStatus: 409,
+            responseBody: { error_code: "chapter.git_ref_conflict", params: { chapter_id: CHAPTER_ID } }
+          })
+      }
+    });
+    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/publish`, {
+      method: "POST",
+      headers: writeHeaders(`chapter.publish:${CHAPTER_ID}`),
+      body: PUBLISH_BODY
+    });
+    expect(res.status).toBe(409);
+    const body: unknown = await res.json();
+    // 顶层 error_code（与 onError 同形），且不得被包进 data。
+    expect(body).toMatchObject({
+      error_code: "chapter.git_ref_conflict",
+      params: { chapter_id: CHAPTER_ID }
+    });
+    expect(body).not.toHaveProperty("data");
+  });
+
+  it("POST /chapters/{id}/publish 缺 Idempotency-Key → 400（service 不被调）", async () => {
+    const app = buildApp(); // publish 默认 reject：被调到即测试失败
+    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/publish`, {
+      method: "POST",
+      headers: writeHeaders(),
+      body: PUBLISH_BODY
+    });
+    expect(res.status).toBe(400);
+    const body: unknown = await res.json();
+    expect(body).toMatchObject({ error_code: "request.invalid_idempotency_key" });
+  });
+
+  it("POST /chapters/{id}/publish 幂等键 scope 与 chapter.publish 不一致 → 400", async () => {
+    const app = buildApp();
+    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/publish`, {
+      method: "POST",
+      headers: writeHeaders(`chapter.create:${CHAPTER_ID}`),
+      body: PUBLISH_BODY
+    });
+    expect(res.status).toBe(400);
+  });
+
+  it("POST /chapters/{id}/publish 缺 X-CSRF-Token → 403", async () => {
+    const app = buildApp();
+    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/publish`, {
+      method: "POST",
+      headers: { Cookie: "nm.session=good", "content-type": "application/json" },
+      body: PUBLISH_BODY
+    });
+    expect(res.status).toBe(403);
+    const body: unknown = await res.json();
+    expect(body).toMatchObject({ error_code: "auth.csrf_invalid" });
+  });
+
+  it("POST /chapters/{id}/publish service 抛冲突 → 边界翻译成 409 git_ref_conflict", async () => {
+    const app = buildApp({
+      chapter: {
+        publish: () =>
+          Promise.reject(new DomainError("chapter.git_ref_conflict", { params: { chapter_id: CHAPTER_ID } }))
+      }
+    });
+    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/publish`, {
+      method: "POST",
+      headers: writeHeaders(`chapter.publish:${CHAPTER_ID}`),
+      body: PUBLISH_BODY
+    });
+    expect(res.status).toBe(409);
+    const body: unknown = await res.json();
+    expect(body).toMatchObject({ error_code: "chapter.git_ref_conflict" });
+  });
+
+  it("POST /chapters/{id}/publish service 抛 gitea.unavailable → 503", async () => {
+    const app = buildApp({
+      chapter: {
+        publish: () => Promise.reject(new DomainError("gitea.unavailable", { idempotencyFinal: false }))
+      }
+    });
+    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/publish`, {
+      method: "POST",
+      headers: writeHeaders(`chapter.publish:${CHAPTER_ID}`),
+      body: PUBLISH_BODY
+    });
+    expect(res.status).toBe(503);
+    const body: unknown = await res.json();
+    expect(body).toMatchObject({ error_code: "gitea.unavailable" });
   });
 });

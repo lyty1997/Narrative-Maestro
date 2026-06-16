@@ -31,7 +31,12 @@ export function authBoundary(
     c.set("sessionUser", resolved.user);
     c.set("sessionTenant", resolved.tenant);
     // TenantContext 由 owner tenant + user 派生；业务 service 据此设 RLS app.tenant_id / app.user_id。
-    c.set("tenantContext", { tenantId: resolved.tenant.id, userId: resolved.user.id });
+    // userName 透传 session user 显示名（A.11 publish 的 git commit author 用；null 表示用户未设名）。
+    c.set("tenantContext", {
+      tenantId: resolved.tenant.id,
+      userId: resolved.user.id,
+      userName: resolved.user.name
+    });
     await next();
   });
 }

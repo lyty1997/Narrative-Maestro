@@ -14,6 +14,7 @@ import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import type { CommandContext, TenantContext } from "../context.ts";
 import type { AuthRepository } from "../repositories/auth-repository.ts";
 import type { ChapterRepository } from "../repositories/chapter-repository.ts";
+import type { ChapterVersionRepository } from "../repositories/chapter-version-repository.ts";
 import type { EventStoreRepository } from "../repositories/eventstore-repository.ts";
 import type { IdempotencyRepository } from "../repositories/idempotency-repository.ts";
 import type { ProjectRepository } from "../repositories/project-repository.ts";
@@ -27,6 +28,8 @@ import * as schema from "./schema.ts";
 export interface TenantDb {
   projects: ProjectRepository;
   chapters: ChapterRepository;
+  // chapter_versions 台账（A.11）：与 chapters 同租户事务内写，append chapter.published 同事务原子（§7.2）。
+  chapterVersions: ChapterVersionRepository;
   usage: UsageRepository;
   idempotency: IdempotencyRepository;
   eventStore: EventStoreRepository;

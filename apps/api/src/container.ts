@@ -22,7 +22,7 @@ import {
 import type { AuthService, ChapterService, DbClient, ProjectService } from "@narrative-maestro/core";
 
 import type { AppConfig } from "./config/env.ts";
-import { chapterRecordToResource } from "./lib/wire/chapter-mapper.ts";
+import { chapterPublishResultToVersionResource, chapterRecordToResource } from "./lib/wire/chapter-mapper.ts";
 import { projectRecordToResource } from "./lib/wire/project-mapper.ts";
 
 export interface Container {
@@ -47,13 +47,14 @@ export async function buildContainer(
     sessionTtlMs: config.session.ttlMs
   });
 
-  // GiteaClient：建项目时的跨存储建仓端口；配置缺 token → loadGiteaConfigFromEnv 抛 ZodError → 启动失败。
-  const gitRepoProvisioner = createGiteaClient(loadGiteaConfigFromEnv(envSource));
+  // GiteaClient：一个实例同时实现 GitRepoProvisioner（建仓，项目级）+ GitContentStore（读/提交文件，章节级）。
+  // 配置缺 token → loadGiteaConfigFromEnv 抛 ZodError → 启动失败。
+  const giteaClient = createGiteaClient(loadGiteaConfigFromEnv(envSource));
 
   const projectService = createProjectService({
     withTenantTransaction: tx.withTenantTransaction,
     withIdempotentUnitOfWork,
-    gitRepoProvisioner,
+    gitRepoProvisioner: giteaClient,
     // 注入 wire mapper：domain ProjectRecord → JSON-safe wire 快照（首次响应与重放响应同一份映射）。
     toProjectSnapshot: projectRecordToResource
   });
@@ -61,7 +62,11 @@ export async function buildContainer(
   const chapterService = createChapterService({
     withTenantTransaction: tx.withTenantTransaction,
     withIdempotentUnitOfWork,
-    toChapterSnapshot: chapterRecordToResource
+    // publish 钩子用同一 GiteaClient 的 GitContentStore 面（读草稿对应文件 + 幂等 commit）。
+    gitContentStore: giteaClient,
+    toChapterSnapshot: chapterRecordToResource,
+    // publish 结果 → ChapterVersionResource（幂等快照 + 首次响应同一份映射）。
+    toChapterVersionSnapshot: chapterPublishResultToVersionResource
   });
 
   return { authService, projectService, chapterService, dbClient };

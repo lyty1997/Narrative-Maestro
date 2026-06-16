@@ -51,6 +51,15 @@ export interface ChapterPublishInput {
   expectedBaseGitRef: string | null; // 当前 git_ref 须等于 base，不匹配 → chapter.git_ref_conflict
 }
 
+// clearPublishedDraft（A.11 §6.3）：「无变化发布」收口用——草稿内容 == 当前已发布版本时无新版本可登记，
+// 但草稿仍须清空、推进 draft_revision（否则前端 has_unpublished_draft 永真，见 chapter-publish-spec §4.2 step0 / D10）。
+// 单条 UPDATE 校验 expectedDraftRevision（不匹配 → null → service 映射 chapter.draft_revision_conflict）；
+// 只清 draft_content_temp + 自增 draft_revision，**不动主行 revision / git_ref**（与 publishGitRef 区分：后者推进主线）。
+export interface ClearPublishedDraftInput {
+  chapterId: ChapterId;
+  expectedDraftRevision: number;
+}
+
 export interface ChapterRepository {
   listChapters(projectId: ProjectId, input: PageQuery): Promise<ChapterRecordPage>;
   findChapterById(chapterId: ChapterId): Promise<ChapterRecord | null>;
@@ -58,4 +67,6 @@ export interface ChapterRepository {
   updateChapterStatus(input: ChapterStatusTransition): Promise<ChapterRecord | null>;
   saveDraft(input: DraftSaveInput): Promise<DraftSaveResult>;
   publishGitRef(input: ChapterPublishInput): Promise<ChapterRecord | null>;
+  // 无变化发布收口（A.11 §6.3）：清草稿 + 推 draft_revision，不动主行；草稿锁不匹配返 null。
+  clearPublishedDraft(input: ClearPublishedDraftInput): Promise<ChapterRecord | null>;
 }

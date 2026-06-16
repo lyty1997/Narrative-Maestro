@@ -1,14 +1,26 @@
 /**
- * 业务路由：单章节读取（挂 /api/v1/chapters，已过 auth-boundary + CSRF + domain-error-boundary）。
+ * 业务路由：单章节读取 + publish（挂 /api/v1/chapters，已过 auth-boundary + CSRF + domain-error-boundary）。
  *
- * 章节 create/list 是项目下子资源（在 routes/projects.ts）；本路由只承载顶层 by-id 读取。
- * publish / versions / diff / revert 需 Gitea commit，留完整 A.11，本切片不挂。
+ * 章节 create/list 是项目下子资源（在 routes/projects.ts）；本路由承载顶层 by-id 读取与 publish。
+ * versions / diff / revert 留 A.11 后续切片（P4/P5），本切片不挂。
+ *
+ * 分层同 projects 路由：handler 只做 wire↔domain 映射 + 调 service + 按 outcome 分流；
+ * publish 是幂等写——requireCommandContext 取 Idempotency-Key（scope=chapter.publish），service 走 UoW；
+ * DomainError（not_found / *_conflict / gitea.unavailable）由全局 onError 翻译（沿用「子 app 抛错父中间件 catch 不到」修法）。
  */
 import { Hono } from "hono";
 
-import { ok } from "../lib/response.ts";
+import type { PublishChapterCommand } from "@narrative-maestro/core";
+import { ChapterPublishRequestSchema } from "@narrative-maestro/shared";
+
+import { requireCommandContext } from "../lib/idempotency.ts";
+import { parseJsonBody } from "../lib/parse.ts";
+import { ok, replayResponse } from "../lib/response.ts";
 import { requireUuidParam } from "../lib/route-helpers.ts";
-import { chapterRecordToResource } from "../lib/wire/chapter-mapper.ts";
+import {
+  chapterPublishResultToVersionResource,
+  chapterRecordToResource
+} from "../lib/wire/chapter-mapper.ts";
 import type { BusinessRouteDeps } from "./projects.ts";
 import type { AppEnv } from "../types.ts";
 
@@ -21,6 +33,30 @@ export function createChapterRoutes(deps: Readonly<BusinessRouteDeps>): Hono<App
     const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found");
     const chapter = await deps.chapterService.getChapter(ctx, chapterId);
     return ok(c, chapterRecordToResource(chapter));
+  });
+
+  // POST /api/v1/chapters/{chapterId}/publish：把 L2 草稿提交为正式版本（幂等 + 跨存储 Gitea commit）。
+  // 正文不在请求体——服务端从 draft_content_temp 读（D4）。成功统一 201 ChapterVersionResource。
+  routes.post("/:chapterId/publish", async (c) => {
+    const ctx = c.get("tenantContext");
+    const requestContext = c.get("requestContext");
+    const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found");
+    const body = await parseJsonBody(c, ChapterPublishRequestSchema);
+    const command: PublishChapterCommand = {
+      chapterId,
+      chapterRevision: body.chapter_revision,
+      draftRevision: body.draft_revision,
+      baseGitRef: body.base_git_ref,
+      commitMessage: body.commit_message,
+      submitForReview: body.submit_for_review
+    };
+    const cmdCtx = requireCommandContext(c, "chapter.publish");
+    const outcome = await deps.chapterService.publish(ctx, requestContext, command, cmdCtx);
+    if (outcome.replayed) {
+      // 重放：用首次持久化快照 + status；成功(2xx)走 data 封套、失败终态(409/503)走错误封套（replayResponse 分流）。
+      return replayResponse(c, outcome.responseBody, outcome.responseStatus);
+    }
+    return ok(c, chapterPublishResultToVersionResource(outcome.result), 201);
   });
 
   return routes;

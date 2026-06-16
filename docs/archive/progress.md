@@ -2593,3 +2593,28 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 - 补测：折行 base64 解码 + content_hash 命中、空正文首发/复用、口径漂移即抛、PUT 阶段超时、403、响应畸形。
 
 遗留：P2 收官，dev 待提交（与 P1 共 3 commit 未推 origin/dev）。下一步按 DAG 进 **P3（#22 publish 跨存储时序：钩子内预校验+commitFile → tx2 原子）**（blocked-by P1+P2，现已解锁）。
+
+## 2026-06-17 — A.11-P3（#22）落地：ChapterService.publish 真实现 + POST /publish 路由（含对抗复核收口）
+
+**主题**：把 `ChapterService.publish` 从 `reject` 占位做成真实现——UoW + 外部副作用钩子（P1）+ `commitFile`（P2）拼成跨存储 publish 时序，端到端可用。
+
+**落地（13 处源码 + 2 处测试）**：
+- core 契约：`TenantContext.userName`（commit author 身份，可选非破坏，auth-boundary 注入）+ 新建 `ChapterVersionRepository`（`insertVersion`/`findByGitRef`）+ `ChapterRepository.clearPublishedDraft`（无变化收口）+ `TenantDb.chapterVersions` 接线 + index 导出。
+- core PG：`PgChapterVersionRepository`（`insertVersion` 探测 23505 唯一索引 `chapter_versions_git_ref_idx` → `RepositoryConflictError(chapter.git_ref_conflict)`；`findByGitRef`）+ `PgChapterRepository.clearPublishedDraft`（只清 `draft_content_temp`+推 `draft_revision`，不动主行）+ 工厂装配。
+- `ChapterService.publish`：UoW `successStatus=201` + 钩子（只读短事务读草稿 + 预校验三锁 + submit_for_review 状态前置 + `commitFile` content_hash 幂等；Gitea 失败包 `gitea.unavailable` retryable）→ tx2 原子（无变化短路 `findByGitRef`→`clearPublishedDraft` / 自愈 fall-through / `publishGitRef` 三锁终校 / `insertVersion` / append `chapter.published` / `submit_for_review` 迁 REVIEWING + `chapter.status_changed`）。返回纠偏为 `IdempotentOutcome<ChapterPublishResult{chapter,version,commitMessage}>`（`message` 需 commit msg 而版本表不存它）。
+- apps/api：wire mapper `chapterPublishResultToVersionResource` + container 注入 `gitContentStore`/`toChapterVersionSnapshot`（同一 GiteaClient 实例既是 `GitRepoProvisioner` 又是 `GitContentStore`）+ `POST /chapters/{id}/publish`（强制 Idempotency-Key+CSRF / `replayed` 分流）+ auth-boundary 透传 userName。
+
+**对抗复核（ultracode Workflow，4 视角 × 对抗验证，16 agent）**：12 finding，确认 9 / 剔除 3（误报：change_size 自愈=0 符合「相对 HEAD」定义 / 双 getFile 窗口无害 / fake 忽略 ref 单分支等价）。**确认项已全部收口**：
+- **P1**：无变化短路漏 `submit_for_review` 迁移（USER_REVIEW/APPROVED + 内容未变 + submit→静默不进审核流）→ 抽 `applySubmitForReview` helper，短路/正常分支共用。
+- **P2**：`insertVersion` 唯一冲突 `RepositoryConflictError` 未翻译→冒泡 500 → tx2 加 try/catch 翻 `DomainError(chapter.git_ref_conflict)`（同 createChapter 范式）。
+- **P2**：失败终态重放经 `okWithStatus` 误包成 `{data:{error_code}}` 成功封套（系统性，三写路由都有）→ 新增 `replayResponse` 分流 helper（2xx→data 封套 / 非 2xx→错误封套），projects+chapters 三处统一切换。
+- **P2/P3**：`chapter.published` payload 零断言 / `submit_for_review` 缺终值断言 / git_ref 正则锁死 fake / 无变化 message 漂移（文档化 §4.2 step0）/ eventstore 注释空头承诺（改诚实）→ 全部补齐。
+
+**坑点 / 决策**：
+- `submit_for_review` 状态前置移到钩子预校验（非法迁移 commit 前拒，无孤儿）+ tx2 step4 再校（防御）。
+- `chapterTransitionAllowed` 先赋 `readonly ChapterStatus[]` 再 `includes`，绕开 `as const` 元组把实参收窄到字面量（无 as 断言）。
+- 文件路径 M1 固定 `chapters/v01/ch{num:03d}.md`（volumeId 恒 null）；author = userName 回退 userId + `<user_id@nm.local>`。
+
+**门禁**：`pnpm verify` 123 单元（api-projects 22）+ `pnpm test:db` 74 集成（chapter-service 16：首发/重放/无变化收口/崩溃自愈/submit_for_review 正反/无变化+submit/change_size 符号/三冲突 commit前拒/跨租户/insertVersion 冲突）全绿。
+
+**遗留**：① dev 待提交（P3 全部改动未 commit）。② **review #7 不在 P3 修**：`chapter.created` 事件 payload 漏 `chapter_id`（A.08 既有代码、出 P3 范围；id 已在 entity_ref，spec §4.1 catalog 本身不自洽——留 follow-up，倾向更新 catalog）。③ P3 用真 PG + 假 Gitea，真 Gitea 端到端矩阵留 **P6（#25）**。下一步按 DAG 解锁 **P4（#23 版本读 list/getVersion/diff）+ P5（#24 revert）**。

@@ -22,7 +22,7 @@ import {
 
 import { requireCommandContext } from "../lib/idempotency.ts";
 import { parseJsonBody } from "../lib/parse.ts";
-import { ok, okList, okWithStatus } from "../lib/response.ts";
+import { ok, okList, replayResponse } from "../lib/response.ts";
 import { parsePageQuery, requireUuidParam, toPageMeta } from "../lib/route-helpers.ts";
 import { chapterRecordToResource, chapterRecordToSummary } from "../lib/wire/chapter-mapper.ts";
 import { projectRecordToResource, projectRecordToSummary } from "../lib/wire/project-mapper.ts";
@@ -54,8 +54,8 @@ export function createProjectRoutes(deps: Readonly<BusinessRouteDeps>): Hono<App
     const cmdCtx = requireCommandContext(c, "project.create");
     const outcome = await deps.projectService.createProject(ctx, requestContext, command, cmdCtx);
     if (outcome.replayed) {
-      // 重放：直接用首次持久化的资源快照 + status（meta 仍是当次请求，§1.3b business-consistent replay）。
-      return okWithStatus(c, outcome.responseBody, outcome.responseStatus);
+      // 重放：首次快照 + status（§1.3b business-consistent replay）；成功走 data 封套、失败终态走错误封套（replayResponse 分流）。
+      return replayResponse(c, outcome.responseBody, outcome.responseStatus);
     }
     return ok(c, projectRecordToResource(outcome.result), 201);
   });
@@ -128,7 +128,7 @@ export function createProjectRoutes(deps: Readonly<BusinessRouteDeps>): Hono<App
     const cmdCtx = requireCommandContext(c, "chapter.create");
     const outcome = await deps.chapterService.createChapter(ctx, requestContext, command, cmdCtx);
     if (outcome.replayed) {
-      return okWithStatus(c, outcome.responseBody, outcome.responseStatus);
+      return replayResponse(c, outcome.responseBody, outcome.responseStatus);
     }
     return ok(c, chapterRecordToResource(outcome.result), 201);
   });

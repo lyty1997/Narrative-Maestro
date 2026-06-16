@@ -15,6 +15,7 @@ import type {
   ChapterRecordPage,
   ChapterRepository,
   ChapterStatusTransition,
+  ClearPublishedDraftInput,
   DraftSaveInput,
   DraftSaveResult
 } from "../chapter-repository.ts";
@@ -149,6 +150,29 @@ export class PgChapterRepository implements ChapterRepository {
           eq(chapters.revision, input.expectedRevision),
           eq(chapters.draftRevision, input.expectedDraftRevision),
           baseGitRefCond,
+          isNull(chapters.deletedAt)
+        )
+      )
+      .returning();
+    return rows[0] ?? null;
+  }
+
+  async clearPublishedDraft(input: ClearPublishedDraftInput): Promise<ChapterRecord | null> {
+    // 无变化发布收口（§6.3 / chapter-publish-spec §4.2 step0）：草稿内容 == 当前已发布版本时无新版本可登记，
+    // 但草稿须清空 + 推进 draft_revision（否则前端 has_unpublished_draft 永真）。
+    // 仅校验 draft_revision 一把锁；**不动主行 revision / git_ref**（与 publishGitRef 区分：不推进发布主线）。
+    // 不匹配返回 null，service 映射 chapter.draft_revision_conflict。
+    const rows = await this.tx
+      .update(chapters)
+      .set({
+        draftContentTemp: null,
+        draftRevision: sql`${chapters.draftRevision} + 1`,
+        updatedAt: new Date()
+      })
+      .where(
+        and(
+          eq(chapters.id, input.chapterId),
+          eq(chapters.draftRevision, input.expectedDraftRevision),
           isNull(chapters.deletedAt)
         )
       )

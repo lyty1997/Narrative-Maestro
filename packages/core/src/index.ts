@@ -9,6 +9,7 @@ export * from "./domain/records.ts";
 export * from "./domain/commands.ts";
 export * from "./repositories/project-repository.ts";
 export * from "./repositories/chapter-repository.ts";
+export * from "./repositories/chapter-version-repository.ts";
 export * from "./repositories/usage-repository.ts";
 export * from "./repositories/eventstore-repository.ts";
 export * from "./repositories/idempotency-repository.ts";

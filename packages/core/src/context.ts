@@ -30,6 +30,10 @@ export interface RequestContext {
 export interface TenantContext {
   tenantId: TenantId;
   userId: UserId;
+  // 操作者显示名（A.11 publish/revert 的 git commit author 用，git-governance §2）。可选：
+  // 身份信息归 context（而非塞进 command 污染 request_hash 的「意图」语义）；auth-boundary 从 session user 注入，
+  // 缺省（如纯计量/测试构造的 ctx）时 service 回退用 userId 作 author 名。null 表示用户未设显示名。
+  userName?: string | null;
 }
 
 // 写命令统一上下文（F9）：传输无关；HTTP method/route 不进入 service。

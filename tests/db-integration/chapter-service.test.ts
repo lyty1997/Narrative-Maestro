@@ -4,7 +4,10 @@
  *
  * 覆盖：① createChapter 首次落库 + 同 key 同 hash 重放 ② 父项目不存在 / 跨租户 → project.not_found
  *      ③ 章节号唯一冲突 → DomainError(final) + 重放原 409 ④ getChapter 跨租户 / 不存在 → chapter.not_found
- *      ⑤ listChapters 按章号升序 + 跨租户项目 not_found ⑥ publish 顺延 A.11 即 reject。
+ *      ⑤ listChapters 按章号升序 + 跨租户项目 not_found
+ *      ⑥ publish（A.11-P3，真 PG + 假 Gitea）：首发 commit+版本行+事件 / 同 key 重放 / 无变化收口 /
+ *         崩溃自愈补登（§3.5-③）/ submit_for_review 迁 REVIEWING / 三类冲突 commit 前拒（无孤儿）/ 跨租户 not_found。
+ *         真 Gitea 端到端矩阵留 P6（#25）。
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
@@ -16,27 +19,73 @@ import {
   createIdempotentUnitOfWork,
   createPgTransactions,
   DomainError,
-  loadDbPoolConfigFromEnv
+  loadDbPoolConfigFromEnv,
+  RepositoryConflictError,
+  sha256Hex
 } from "@narrative-maestro/core";
 import type {
+  ChapterId,
+  ChapterRecord,
   ChapterService,
   CommandContext,
   CreateChapterCommand,
   DbClient,
+  GitContentStore,
   ProjectId,
   ProjectInsert,
+  PublishChapterCommand,
   RequestContext,
   TenantContext,
   WithSystemTransaction,
   WithTenantTransaction
 } from "@narrative-maestro/core";
-import type { OperationType } from "@narrative-maestro/shared";
+import type { ChapterStatus, OperationType } from "@narrative-maestro/shared";
 import { createUuidV7 } from "@narrative-maestro/shared";
+
+// ── fake GitContentStore：内存版，镜像真 GiteaClient 的 content_hash 幂等语义（P3 用真 PG + 假 Gitea，
+// 真 Gitea 端到端留 P6/#25）。content 未变则复用既有 commit（reused=true，不计 put）；变了产生新 commit。
+interface FakeGitStore {
+  readonly port: GitContentStore;
+  putCount(): number; // 实际发起的「新 commit」次数（复用不计）——验「无变化不新 commit」「冲突 commit 前拒」
+}
+function createFakeGitStore(): FakeGitStore {
+  const files = new Map<string, { content: string; blobSha: string; lastCommitSha: string }>();
+  let puts = 0;
+  const key = (repo: string, path: string): string => `${repo}::${path}`;
+  const port: GitContentStore = {
+    getFile(repo, path) {
+      const f = files.get(key(repo, path));
+      return Promise.resolve(
+        f === undefined ? null : { content: f.content, blobSha: f.blobSha, lastCommitSha: f.lastCommitSha }
+      );
+    },
+    commitFile(input) {
+      if (sha256Hex(input.content) !== input.contentHash) {
+        return Promise.reject(new Error("fake: contentHash 与 content 不自洽"));
+      }
+      const k = key(input.gitRepoPath, input.filePath);
+      const cur = files.get(k);
+      if (cur !== undefined && sha256Hex(cur.content) === input.contentHash) {
+        return Promise.resolve({ sha: cur.lastCommitSha, reused: true });
+      }
+      puts += 1;
+      const sha = sha256Hex(`commit:${String(puts)}:${input.content}`); // 64 hex，过 GitRefSchema
+      files.set(k, {
+        content: input.content,
+        blobSha: sha256Hex(`blob:${input.content}`),
+        lastCommitSha: sha
+      });
+      return Promise.resolve({ sha, reused: false });
+    }
+  };
+  return { port, putCount: () => puts };
+}
 
 let client: DbClient;
 let withTenantTransaction: WithTenantTransaction;
 let withSystemTransaction: WithSystemTransaction;
 let service: ChapterService;
+let fakeGit: FakeGitStore;
 
 beforeAll(async () => {
   client = await createDbClient(loadDbPoolConfigFromEnv(process.env));
@@ -46,10 +95,18 @@ beforeAll(async () => {
   const { withIdempotentUnitOfWork } = createIdempotentUnitOfWork({
     withTenantTransaction: tx.withTenantTransaction
   });
+  fakeGit = createFakeGitStore();
   service = createChapterService({
     withTenantTransaction: tx.withTenantTransaction,
     withIdempotentUnitOfWork,
-    toChapterSnapshot: (c): unknown => ({ id: c.id, chapter_number: c.chapterNumber, title: c.title })
+    gitContentStore: fakeGit.port,
+    toChapterSnapshot: (c): unknown => ({ id: c.id, chapter_number: c.chapterNumber, title: c.title }),
+    // 版本资源快照：测试只需断言 sha/source/message 三项（真 wire mapper 在 api-projects.test.ts 覆盖）。
+    toChapterVersionSnapshot: (r): unknown => ({
+      sha: r.version.gitRef,
+      source: r.version.source,
+      message: r.commitMessage
+    })
   });
 });
 
@@ -96,6 +153,96 @@ function mkCmd(projectId: ProjectId, chapterNumber: number, title: string): Crea
 }
 function mkOpts(operationType: OperationType): CommandContext {
   return { operationType, idempotencyKey: `${operationType}:${createUuidV7()}` };
+}
+
+// 建章节 + saveDraft 写 draft_content_temp（publish 正文来源）。返回 chapterId + 草稿保存后的 draftRevision（=2）。
+async function seedChapterWithDraft(
+  ctx: TenantContext,
+  projectId: ProjectId,
+  chapterNumber: number,
+  draftContent: string
+): Promise<{ chapterId: ChapterId; draftRevision: number }> {
+  const out = await service.createChapter(
+    ctx,
+    mkReq(),
+    mkCmd(projectId, chapterNumber, `第${String(chapterNumber)}章`),
+    mkOpts("chapter.create")
+  );
+  if (out.replayed) throw new Error("应首次执行");
+  const chapterId = out.result.id;
+  const saved = await withTenantTransaction(ctx, (db) =>
+    db.chapters.saveDraft({
+      chapterId,
+      draftContentTemp: draftContent,
+      expectedDraftRevision: 1, // 新章节初值 1
+      draftSessionId: createUuidV7()
+    })
+  );
+  return { chapterId, draftRevision: saved.draftRevision };
+}
+
+// 读章节现状（断言 git_ref / draft 收口用）。
+function readChapter(ctx: TenantContext, chapterId: ChapterId) {
+  return withTenantTransaction(ctx, (db) => db.chapters.findChapterById(chapterId));
+}
+// 该章节流的事件 kind 列表（断言 chapter.published / status_changed）。
+async function chapterEventKinds(ctx: TenantContext, chapterId: ChapterId): Promise<string[]> {
+  const events = await withTenantTransaction(ctx, (db) =>
+    db.eventStore.list({ entityRef: { kind: "chapter", id: chapterId }, limit: 50 })
+  );
+  return events.map((e) => e.kind);
+}
+// 取该章节流某 kind 最新一条事件的 payload（断言 chapter.published / status_changed 载荷契约）。
+async function latestEventPayload(ctx: TenantContext, chapterId: ChapterId, kind: string): Promise<unknown> {
+  const events = await withTenantTransaction(ctx, (db) =>
+    db.eventStore.list({ entityRef: { kind: "chapter", id: chapterId }, kind, limit: 10 })
+  );
+  return events[0]?.payload ?? null;
+}
+// 读章节并断言存在（避免 ! 非空断言）。
+async function mustReadChapter(ctx: TenantContext, chapterId: ChapterId): Promise<ChapterRecord> {
+  const ch = await readChapter(ctx, chapterId);
+  if (ch === null) throw new Error("章节应存在");
+  return ch;
+}
+// 用当前 revision 做一次状态迁移（走状态机，校验合法性）。
+async function transitionChapter(
+  ctx: TenantContext,
+  chapterId: ChapterId,
+  from: ChapterStatus,
+  to: ChapterStatus
+): Promise<void> {
+  await withTenantTransaction(ctx, async (db) => {
+    const ch = await db.chapters.findChapterById(chapterId);
+    if (ch === null) throw new Error("章节应存在");
+    const r = await db.chapters.updateChapterStatus({
+      chapterId,
+      fromStatus: from,
+      toStatus: to,
+      expectedRevision: ch.revision
+    });
+    if (r === null) throw new Error(`状态迁移失败 ${from}->${to}`);
+  });
+}
+// publish 命令 builder：默认 chapterRevision=1 / draftRevision=2（seedChapterWithDraft 后的现状）。
+function pubCmd(
+  over: Readonly<{
+    chapterId: ChapterId;
+    chapterRevision?: number;
+    draftRevision?: number;
+    baseGitRef?: string | null;
+    commitMessage?: string;
+    submitForReview?: boolean;
+  }>
+): PublishChapterCommand {
+  return {
+    chapterId: over.chapterId,
+    chapterRevision: over.chapterRevision ?? 1,
+    draftRevision: over.draftRevision ?? 2,
+    baseGitRef: over.baseGitRef ?? null,
+    commitMessage: over.commitMessage ?? "[author] edit: 测试",
+    submitForReview: over.submitForReview ?? false
+  };
 }
 
 describe("A.08 ChapterService 真 PG", () => {
@@ -187,31 +334,380 @@ describe("A.08 ChapterService 真 PG", () => {
     await expect(service.listChapters(ctxB, projectId, { limit: 50 })).rejects.toBeInstanceOf(DomainError);
   });
 
-  it("publish 顺延 A.11：调用即 reject", async () => {
+  it("publish 首发：建 commit + 版本行 + chapter.published 事件 + 推进 git_ref / 清草稿，返 201", async () => {
     const ctx = await seedTenant();
     const projectId = await seedProject(ctx);
-    const out = await service.createChapter(
+    const content = "第一章正文";
+    const { chapterId } = await seedChapterWithDraft(ctx, projectId, 1, content);
+    const before = fakeGit.putCount();
+
+    const opts = mkOpts("chapter.publish");
+    const out = await service.publish(
+      ctx,
+      mkReq(),
+      pubCmd({ chapterId, commitMessage: "[author] edit: 首发" }),
+      opts
+    );
+    if (out.replayed) throw new Error("期望首次执行（replayed=false）");
+    expect(fakeGit.putCount() - before).toBe(1); // 文件不存在 → 创建 commit（首发）
+    expect(out.result.version.source).toBe("author");
+    // git_ref 按契约口径校验（GitRefSchema = 7-64 字符），不锁死 fake 的 64-hex 形态（真 Gitea SHA-1=40 hex，review #8）。
+    expect(out.result.version.gitRef.length).toBeGreaterThanOrEqual(7);
+    expect(out.result.version.gitRef.length).toBeLessThanOrEqual(64);
+
+    const ch = await mustReadChapter(ctx, chapterId);
+    expect(ch.gitRef).toBe(out.result.version.gitRef);
+    expect(ch.revision).toBe(2); // publishGitRef +1
+    expect(ch.draftContentTemp).toBeNull(); // 草稿清空
+    expect(ch.draftRevision).toBe(3); // saveDraft 后 2 → publishGitRef 推 → 3
+
+    // chapter.published 事件 payload 契约（eventstore-spec §8.2 / §4.1，review #3）：逐字段断言，
+    // 防 content_hash/change_size/idempotency_key 任一回归（如把 content_hash 误填 sha、change_size 算反）静默漏过。
+    expect(await chapterEventKinds(ctx, chapterId)).toContain("chapter.published");
+    expect(await latestEventPayload(ctx, chapterId, "chapter.published")).toEqual({
+      git_ref: out.result.version.gitRef,
+      idempotency_key: opts.idempotencyKey,
+      commit_message: "[author] edit: 首发",
+      content_hash: sha256Hex(content),
+      change_size: content.length // 首发 = 正文长度（HEAD 不存在 → 减 0）
+    });
+    // 版本行落库
+    const v = await withTenantTransaction(ctx, (db) =>
+      db.chapterVersions.findByGitRef(chapterId, out.result.version.gitRef)
+    );
+    expect(v?.source).toBe("author");
+  });
+
+  it("publish 同 key 重放：不跑钩子（无新 commit）/ 不新增版本行，回 201 原快照", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const { chapterId } = await seedChapterWithDraft(ctx, projectId, 1, "正文A");
+    const opts = mkOpts("chapter.publish");
+    const cmd = pubCmd({ chapterId, commitMessage: "[author] edit: A" });
+
+    const out1 = await service.publish(ctx, mkReq(), cmd, opts);
+    if (out1.replayed) throw new Error("期望首次执行");
+    const afterFirst = fakeGit.putCount();
+
+    const out2 = await service.publish(ctx, mkReq(), cmd, opts); // 同 key 同 hash
+    expect(out2.replayed).toBe(true);
+    if (out2.replayed) {
+      expect(out2.responseStatus).toBe(201);
+      expect(out2.responseBody).toEqual({
+        sha: out1.result.version.gitRef,
+        source: "author",
+        message: "[author] edit: A"
+      });
+    }
+    expect(fakeGit.putCount()).toBe(afterFirst); // 钩子未跑（replay 命中）
+  });
+
+  it("无变化发布：内容 == 已发布版本 → 不新增版本/事件，但清草稿 + 不动主行，201", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const { chapterId } = await seedChapterWithDraft(ctx, projectId, 1, "稳定正文");
+    const first = await service.publish(
+      ctx,
+      mkReq(),
+      pubCmd({ chapterId, commitMessage: "[author] edit: v1" }),
+      mkOpts("chapter.publish")
+    );
+    if (first.replayed) throw new Error("期望首次执行");
+    const sha = first.result.version.gitRef;
+
+    // 首发已清草稿；再写同样内容的草稿（draft_revision 现为 3）。
+    const afterFirst = await mustReadChapter(ctx, chapterId);
+    const saved = await withTenantTransaction(ctx, (db) =>
+      db.chapters.saveDraft({
+        chapterId,
+        draftContentTemp: "稳定正文",
+        expectedDraftRevision: afterFirst.draftRevision,
+        draftSessionId: createUuidV7()
+      })
+    );
+    const putsBefore = fakeGit.putCount();
+
+    const out = await service.publish(
+      ctx,
+      mkReq(),
+      pubCmd({ chapterId, chapterRevision: 2, draftRevision: saved.draftRevision, baseGitRef: sha }),
+      mkOpts("chapter.publish")
+    );
+    if (out.replayed) throw new Error("期望首次执行（不同 key）");
+    expect(fakeGit.putCount()).toBe(putsBefore); // 内容未变 → reused，无新 commit
+    expect(out.result.version.gitRef).toBe(sha); // 复用本文件 last_commit_sha（review #4）
+
+    const ch = await mustReadChapter(ctx, chapterId);
+    expect(ch.draftContentTemp).toBeNull(); // 草稿仍被清（D10 / review #1）
+    expect(ch.gitRef).toBe(sha); // 主行 git_ref 不变
+    expect(ch.revision).toBe(2); // 无变化短路不动主行 revision
+    const publishedCount = (await chapterEventKinds(ctx, chapterId)).filter(
+      (k) => k === "chapter.published"
+    ).length;
+    expect(publishedCount).toBe(1); // 无新 published 事件
+  });
+
+  it("自愈：commit 已存在但无版本行（崩溃残留）→ 复用 SHA 补登版本行 + 事件（§3.5-③）", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const { chapterId } = await seedChapterWithDraft(ctx, projectId, 1, "自愈正文");
+    // 模拟「上次 commit 成功但 tx2 回滚」：直接经 fake 提交该章节文件，PG 侧无版本行。
+    const content = "自愈正文";
+    const orphan = await fakeGit.port.commitFile({
+      gitRepoPath: `repos/${projectId}`,
+      filePath: "chapters/v01/ch001.md",
+      content,
+      contentHash: sha256Hex(content),
+      message: "[author] edit: orphan",
+      author: { name: "x", email: "x@nm.local" }
+    });
+    expect(orphan.reused).toBe(false);
+    const putsBefore = fakeGit.putCount();
+
+    const out = await service.publish(
+      ctx,
+      mkReq(),
+      pubCmd({ chapterId, commitMessage: "[author] edit: 自愈" }),
+      mkOpts("chapter.publish")
+    );
+    if (out.replayed) throw new Error("期望首次执行");
+    expect(fakeGit.putCount()).toBe(putsBefore); // 复用 orphan commit，无新 commit
+    expect(out.result.version.gitRef).toBe(orphan.sha); // 复用 SHA
+
+    const v = await withTenantTransaction(ctx, (db) =>
+      db.chapterVersions.findByGitRef(chapterId, orphan.sha)
+    );
+    expect(v).not.toBeNull(); // 版本行补登
+    expect(await chapterEventKinds(ctx, chapterId)).toContain("chapter.published");
+    expect((await mustReadChapter(ctx, chapterId)).gitRef).toBe(orphan.sha);
+  });
+
+  it("submit_for_review=true：USER_REVIEW → REVIEWING + chapter.status_changed 事件", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const created = await service.createChapter(
       ctx,
       mkReq(),
       mkCmd(projectId, 1, "第一章"),
       mkOpts("chapter.create")
     );
-    if (out.replayed) throw new Error("应首次执行");
+    if (created.replayed) throw new Error("应首次执行");
+    const chapterId = created.result.id;
+    // 走状态机到 USER_REVIEW（BACKLOG→DRAFTING→REVIEWING→USER_REVIEW），revision 1→4。
+    await transitionChapter(ctx, chapterId, "BACKLOG", "DRAFTING");
+    await transitionChapter(ctx, chapterId, "DRAFTING", "REVIEWING");
+    await transitionChapter(ctx, chapterId, "REVIEWING", "USER_REVIEW");
+    const saved = await withTenantTransaction(ctx, (db) =>
+      db.chapters.saveDraft({
+        chapterId,
+        draftContentTemp: "审后修订正文",
+        expectedDraftRevision: 1,
+        draftSessionId: createUuidV7()
+      })
+    );
 
+    const out = await service.publish(
+      ctx,
+      mkReq(),
+      pubCmd({
+        chapterId,
+        chapterRevision: 4,
+        draftRevision: saved.draftRevision,
+        submitForReview: true
+      }),
+      mkOpts("chapter.publish")
+    );
+    if (out.replayed) throw new Error("期望首次执行");
+    expect(out.result.chapter.status).toBe("REVIEWING");
+    const kinds = await chapterEventKinds(ctx, chapterId);
+    expect(kinds).toContain("chapter.published");
+    expect(kinds).toContain("chapter.status_changed");
+    // 双自增账（全 publish 流程唯一双推 revision 分支，review #9）：revision 4→publishGitRef→5→status_change→6；
+    // draftRevision 2→publishGitRef→3（状态迁移不动草稿锁）。锁死避免漏自增/expectedRevision 用错静默漏过。
+    const ch = await mustReadChapter(ctx, chapterId);
+    expect(ch.revision).toBe(6);
+    expect(ch.draftRevision).toBe(3);
+    expect(await latestEventPayload(ctx, chapterId, "chapter.status_changed")).toEqual({
+      from_status: "USER_REVIEW",
+      to_status: "REVIEWING"
+    });
+  });
+
+  it("submit_for_review=true 但状态 BACKLOG 不可 → REVIEWING：chapter.invalid_transition，commit 前拒（无孤儿）", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const { chapterId } = await seedChapterWithDraft(ctx, projectId, 1, "正文");
+    const putsBefore = fakeGit.putCount();
+    await expect(
+      service.publish(ctx, mkReq(), pubCmd({ chapterId, submitForReview: true }), mkOpts("chapter.publish"))
+    ).rejects.toMatchObject({ code: "chapter.invalid_transition" });
+    expect(fakeGit.putCount()).toBe(putsBefore); // 状态前置在 commit 前拒，无孤儿
+    expect(await chapterEventKinds(ctx, chapterId)).not.toContain("chapter.published");
+  });
+
+  it("publish 三类冲突在 commit 前拒（无孤儿）：revision / draft_revision / git_ref", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const { chapterId } = await seedChapterWithDraft(ctx, projectId, 1, "正文");
+    const putsBefore = fakeGit.putCount();
+
+    await expect(
+      service.publish(ctx, mkReq(), pubCmd({ chapterId, chapterRevision: 99 }), mkOpts("chapter.publish"))
+    ).rejects.toMatchObject({ code: "chapter.revision_conflict" });
+    await expect(
+      service.publish(ctx, mkReq(), pubCmd({ chapterId, draftRevision: 99 }), mkOpts("chapter.publish"))
+    ).rejects.toMatchObject({ code: "chapter.draft_revision_conflict" });
     await expect(
       service.publish(
         ctx,
         mkReq(),
-        {
-          chapterId: out.result.id,
-          chapterRevision: 1,
-          draftRevision: 1,
-          baseGitRef: null,
-          commitMessage: "x",
-          submitForReview: false
-        },
+        pubCmd({ chapterId, baseGitRef: "deadbeef0000" }),
         mkOpts("chapter.publish")
       )
-    ).rejects.toThrow(/A\.11/);
+    ).rejects.toMatchObject({ code: "chapter.git_ref_conflict" });
+
+    expect(fakeGit.putCount()).toBe(putsBefore); // 三类冲突均预校验拒，无 commit
+  });
+
+  it("publish 跨租户：B 发 A 的章节 → chapter.not_found，无 commit", async () => {
+    const ctxA = await seedTenant();
+    const ctxB = await seedTenant();
+    const projectId = await seedProject(ctxA);
+    const { chapterId } = await seedChapterWithDraft(ctxA, projectId, 1, "正文");
+    const putsBefore = fakeGit.putCount();
+    await expect(
+      service.publish(ctxB, mkReq(), pubCmd({ chapterId }), mkOpts("chapter.publish"))
+    ).rejects.toMatchObject({ code: "chapter.not_found" });
+    expect(fakeGit.putCount()).toBe(putsBefore);
+  });
+
+  it("无变化发布 + submit_for_review=true：USER_REVIEW 内容未变也要迁 REVIEWING（review P1 回归）", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const created = await service.createChapter(
+      ctx,
+      mkReq(),
+      mkCmd(projectId, 1, "第一章"),
+      mkOpts("chapter.create")
+    );
+    if (created.replayed) throw new Error("应首次执行");
+    const chapterId = created.result.id;
+    // 走到 USER_REVIEW（revision 1→4），saveDraft 写内容（draftRevision 1→2）。
+    await transitionChapter(ctx, chapterId, "BACKLOG", "DRAFTING");
+    await transitionChapter(ctx, chapterId, "DRAFTING", "REVIEWING");
+    await transitionChapter(ctx, chapterId, "REVIEWING", "USER_REVIEW");
+    const stable = "稳定正文";
+    await withTenantTransaction(ctx, (db) =>
+      db.chapters.saveDraft({
+        chapterId,
+        draftContentTemp: stable,
+        expectedDraftRevision: 1,
+        draftSessionId: createUuidV7()
+      })
+    );
+    // 首次发布（submitForReview=false，仍停 USER_REVIEW）：revision 4→5、draftRevision 2→3、git_ref=sha。
+    const first = await service.publish(
+      ctx,
+      mkReq(),
+      pubCmd({ chapterId, chapterRevision: 4, draftRevision: 2, submitForReview: false }),
+      mkOpts("chapter.publish")
+    );
+    if (first.replayed) throw new Error("期望首次执行");
+    const sha = first.result.version.gitRef;
+    expect((await mustReadChapter(ctx, chapterId)).status).toBe("USER_REVIEW");
+
+    // 再写同样内容草稿（draftRevision 3→4），带 submit_for_review=true 再发布 → 无变化短路。
+    await withTenantTransaction(ctx, (db) =>
+      db.chapters.saveDraft({
+        chapterId,
+        draftContentTemp: stable,
+        expectedDraftRevision: 3,
+        draftSessionId: createUuidV7()
+      })
+    );
+    const putsBefore = fakeGit.putCount();
+    const out = await service.publish(
+      ctx,
+      mkReq(),
+      pubCmd({ chapterId, chapterRevision: 5, draftRevision: 4, baseGitRef: sha, submitForReview: true }),
+      mkOpts("chapter.publish")
+    );
+    if (out.replayed) throw new Error("期望首次执行（不同 key）");
+    expect(fakeGit.putCount()).toBe(putsBefore); // 内容未变 → reused，无新 commit
+    expect(out.result.version.gitRef).toBe(sha); // 复用既有版本 SHA（短路）
+    // 关键：短路路径也兑现了状态迁移（修前此处会静默停在 USER_REVIEW）。
+    expect(out.result.chapter.status).toBe("REVIEWING");
+    const ch = await mustReadChapter(ctx, chapterId);
+    expect(ch.status).toBe("REVIEWING");
+    expect(ch.draftContentTemp).toBeNull(); // 草稿被清
+    expect(ch.gitRef).toBe(sha); // 主行 git_ref 不变（短路不动）
+    const kinds = await chapterEventKinds(ctx, chapterId);
+    expect(kinds.filter((k) => k === "chapter.published").length).toBe(1); // 短路不新增 published
+    expect(kinds).toContain("chapter.status_changed"); // 但迁移事件照发
+  });
+
+  it("publish 二次发布内容变更：change_size = 新长 − 旧长（锁 HEAD 非空分支 + 符号）", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const { chapterId } = await seedChapterWithDraft(ctx, projectId, 1, "短");
+    const first = await service.publish(
+      ctx,
+      mkReq(),
+      pubCmd({ chapterId, commitMessage: "[author] edit: v1" }),
+      mkOpts("chapter.publish")
+    );
+    if (first.replayed) throw new Error("期望首次执行");
+    // 写更长草稿再发布（chapterRevision=2, draftRevision=3, base=首发 sha）。
+    const longer = "长得多的正文内容";
+    await withTenantTransaction(ctx, (db) =>
+      db.chapters.saveDraft({
+        chapterId,
+        draftContentTemp: longer,
+        expectedDraftRevision: 3,
+        draftSessionId: createUuidV7()
+      })
+    );
+    const out = await service.publish(
+      ctx,
+      mkReq(),
+      pubCmd({
+        chapterId,
+        chapterRevision: 2,
+        draftRevision: 4,
+        baseGitRef: first.result.version.gitRef,
+        commitMessage: "[author] edit: v2"
+      }),
+      mkOpts("chapter.publish")
+    );
+    if (out.replayed) throw new Error("期望首次执行");
+    const payload = await latestEventPayload(ctx, chapterId, "chapter.published");
+    expect(payload).toMatchObject({
+      content_hash: sha256Hex(longer),
+      change_size: longer.length - "短".length // 正差值（HEAD 非空分支）
+    });
+  });
+
+  it("chapter_versions 唯一 (chapter, git_ref) 撞车 → RepositoryConflictError(chapter.git_ref_conflict)（review P2 仓层兜底）", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const { chapterId } = await seedChapterWithDraft(ctx, projectId, 1, "正文");
+    const sha = sha256Hex("dup-version-sha");
+    const insertOnce = (): Promise<unknown> =>
+      withTenantTransaction(ctx, (db) =>
+        db.chapterVersions.insertVersion({
+          id: createUuidV7(),
+          tenantId: ctx.tenantId,
+          projectId,
+          chapterId,
+          gitRef: sha,
+          source: "author",
+          note: null,
+          createdByUserId: ctx.userId
+        })
+      );
+    await insertOnce(); // 首插成功
+    // 同 (tenant,project,chapter,git_ref) 再插 → 23505 → 仓层翻成稳定冲突码（service 再转 DomainError 对外 409）。
+    await expect(insertOnce()).rejects.toBeInstanceOf(RepositoryConflictError);
+    await expect(insertOnce()).rejects.toMatchObject({ code: "chapter.git_ref_conflict" });
   });
 });
