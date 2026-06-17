@@ -39,6 +39,7 @@ import type {
   ProjectInsert,
   PublishChapterCommand,
   RequestContext,
+  RevertChapterCommand,
   TenantContext,
   WithSystemTransaction,
   WithTenantTransaction
@@ -294,6 +295,25 @@ function pubCmd(
     draftRevision: over.draftRevision ?? 2,
     baseGitRef: over.baseGitRef ?? null,
     commitMessage: over.commitMessage ?? "[author] edit: 测试",
+    submitForReview: over.submitForReview ?? false
+  };
+}
+
+// revert 命令 builder（A.11-P5）：必带 chapterRevision + targetSha；commitMessage / submitForReview 缺省。
+function revCmd(
+  over: Readonly<{
+    chapterId: ChapterId;
+    chapterRevision: number;
+    targetSha: string;
+    commitMessage?: string;
+    submitForReview?: boolean;
+  }>
+): RevertChapterCommand {
+  return {
+    chapterId: over.chapterId,
+    chapterRevision: over.chapterRevision,
+    targetSha: over.targetSha,
+    commitMessage: over.commitMessage ?? "[author] revert: 测试",
     submitForReview: over.submitForReview ?? false
   };
 }
@@ -998,5 +1018,308 @@ describe("A.08 ChapterService 真 PG", () => {
     const got = [...page1.items, ...page2.items].map((i) => i.version.gitRef);
     expect(new Set(got).size).toBe(3); // 跨页无重复
     expect([...got].sort()).toEqual([...shas].sort()); // 集合相等 → 无遗漏（若退化为只比 created_at 会重/漏）
+  });
+
+  // ── A.11-P5 revert ───────────────────────────────────────────────────────────
+  it("revert 幸福路径：目标正文作新前向 commit + 版本行 source=revert + chapter.reverted 事件 + 保草稿", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const { chapterId } = await seedChapterWithDraft(ctx, projectId, 1, "占位");
+    const contentA = "初稿正文"; // 4 字
+    const shaA = await publishContent(ctx, chapterId, contentA, "[author] edit: A");
+    const contentB = "二稿正文更长一些"; // 8 字（change_size 为负，锁符号）
+    const shaB = await publishContent(ctx, chapterId, contentB, "[author] edit: B");
+    // 发布后留一份未发布草稿，验 revert **不动草稿**（review #3 关键——与 publish 清草稿的本质区别）。
+    const afterPub = await mustReadChapter(ctx, chapterId);
+    const draftSaved = await withTenantTransaction(ctx, (db) =>
+      db.chapters.saveDraft({
+        chapterId,
+        draftContentTemp: "未发布草稿",
+        expectedDraftRevision: afterPub.draftRevision,
+        draftSessionId: createUuidV7()
+      })
+    );
+    const before = await mustReadChapter(ctx, chapterId);
+    const putsBefore = fakeGit.putCount();
+    const opts = mkOpts("chapter.revert");
+
+    const out = await service.revert(
+      ctx,
+      mkReq(),
+      revCmd({
+        chapterId,
+        chapterRevision: before.revision,
+        targetSha: shaA,
+        commitMessage: "[author] revert: 回到初稿"
+      }),
+      opts
+    );
+    if (out.replayed) throw new Error("期望首次执行（replayed=false）");
+    expect(fakeGit.putCount() - putsBefore).toBe(1); // 目标内容 ≠ 当前 → 新前向 commit（非 git reset 回旧 sha）
+    const newSha = out.result.version.gitRef;
+    expect(out.result.version.source).toBe("revert");
+    expect(newSha).not.toBe(shaA); // 新 commit
+    expect(newSha).not.toBe(shaB);
+
+    const ch = await mustReadChapter(ctx, chapterId);
+    expect(ch.gitRef).toBe(newSha);
+    expect(ch.revision).toBe(before.revision + 1); // revertGitRef +1
+    // 关键：草稿原样保留——revert 操作发布线，与草稿正交（review #3）。
+    expect(ch.draftContentTemp).toBe("未发布草稿");
+    expect(ch.draftRevision).toBe(draftSaved.draftRevision); // draft_revision 不被推进
+
+    // chapter.reverted payload 逐字段（§6.2）：防 target_sha/from_git_ref/content_hash/change_size 任一回归。
+    expect(await chapterEventKinds(ctx, chapterId)).toContain("chapter.reverted");
+    expect(await latestEventPayload(ctx, chapterId, "chapter.reverted")).toEqual({
+      git_ref: newSha,
+      target_sha: shaA,
+      from_git_ref: shaB,
+      idempotency_key: opts.idempotencyKey,
+      commit_message: "[author] revert: 回到初稿",
+      content_hash: sha256Hex(contentA),
+      change_size: contentA.length - contentB.length // 负值（回退到更短的初稿）
+    });
+    // 恢复出来的版本正文 == 目标初稿（getVersion 取新 commit 正文）。
+    expect((await service.getVersion(ctx, chapterId, newSha)).content).toBe(contentA);
+    // 版本行落库 source=revert。
+    const v = await withTenantTransaction(ctx, (db) => db.chapterVersions.findByGitRef(chapterId, newSha));
+    expect(v?.source).toBe("revert");
+  });
+
+  it("revert revision_conflict：chapter_revision 不匹配 → 409，commit 前预校验拒（无孤儿）", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const { chapterId } = await seedChapterWithDraft(ctx, projectId, 1, "正文");
+    const shaA = await publishContent(ctx, chapterId, "甲", "[author] edit: A");
+    const putsBefore = fakeGit.putCount();
+    await expect(
+      service.revert(
+        ctx,
+        mkReq(),
+        revCmd({ chapterId, chapterRevision: 99, targetSha: shaA }),
+        mkOpts("chapter.revert")
+      )
+    ).rejects.toMatchObject({ code: "chapter.revision_conflict" });
+    expect(fakeGit.putCount()).toBe(putsBefore); // 主行锁预校验在 commit 前拒
+  });
+
+  it("revert 目标 sha 不存在 → gitea.version_not_found，无 commit", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const { chapterId } = await seedChapterWithDraft(ctx, projectId, 1, "正文");
+    await publishContent(ctx, chapterId, "甲", "[author] edit: A");
+    const before = await mustReadChapter(ctx, chapterId);
+    const putsBefore = fakeGit.putCount();
+    await expect(
+      service.revert(
+        ctx,
+        mkReq(),
+        revCmd({ chapterId, chapterRevision: before.revision, targetSha: sha256Hex("从未提交的目标") }),
+        mkOpts("chapter.revert")
+      )
+    ).rejects.toMatchObject({ code: "gitea.version_not_found" });
+    expect(fakeGit.putCount()).toBe(putsBefore); // 目标正文取不到 → commit 前拒
+  });
+
+  it("revert 同 key 重放：不跑钩子（无新 commit）/ 不新增版本行，回 201 原快照", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const { chapterId } = await seedChapterWithDraft(ctx, projectId, 1, "占位");
+    const shaA = await publishContent(ctx, chapterId, "甲稿", "[author] edit: A");
+    await publishContent(ctx, chapterId, "乙稿内容", "[author] edit: B");
+    const before = await mustReadChapter(ctx, chapterId);
+    const opts = mkOpts("chapter.revert");
+    const cmd = revCmd({
+      chapterId,
+      chapterRevision: before.revision,
+      targetSha: shaA,
+      commitMessage: "[author] revert: r1"
+    });
+
+    const out1 = await service.revert(ctx, mkReq(), cmd, opts);
+    if (out1.replayed) throw new Error("期望首次执行");
+    const afterFirst = fakeGit.putCount();
+
+    const out2 = await service.revert(ctx, mkReq(), cmd, opts); // 同 key 同 hash
+    expect(out2.replayed).toBe(true);
+    if (out2.replayed) {
+      expect(out2.responseStatus).toBe(201);
+      expect(out2.responseBody).toEqual({
+        sha: out1.result.version.gitRef,
+        source: "revert",
+        message: "[author] revert: r1"
+      });
+    }
+    expect(fakeGit.putCount()).toBe(afterFirst); // 钩子未跑（replay 命中）
+  });
+
+  it("revert + submit_for_review=true：USER_REVIEW → REVIEWING + chapter.reverted + chapter.status_changed", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const created = await service.createChapter(
+      ctx,
+      mkReq(),
+      mkCmd(projectId, 1, "第一章"),
+      mkOpts("chapter.create")
+    );
+    if (created.replayed) throw new Error("应首次执行");
+    const chapterId = created.result.id;
+    // 走到 USER_REVIEW（编辑入口）。
+    await transitionChapter(ctx, chapterId, "BACKLOG", "DRAFTING");
+    await transitionChapter(ctx, chapterId, "DRAFTING", "REVIEWING");
+    await transitionChapter(ctx, chapterId, "REVIEWING", "USER_REVIEW");
+    const shaA = await publishContent(ctx, chapterId, "甲稿", "[author] edit: A");
+    await publishContent(ctx, chapterId, "乙稿内容更长", "[author] edit: B");
+    const before = await mustReadChapter(ctx, chapterId);
+
+    const out = await service.revert(
+      ctx,
+      mkReq(),
+      revCmd({ chapterId, chapterRevision: before.revision, targetSha: shaA, submitForReview: true }),
+      mkOpts("chapter.revert")
+    );
+    if (out.replayed) throw new Error("期望首次执行");
+    expect(out.result.version.source).toBe("revert");
+    expect(out.result.chapter.status).toBe("REVIEWING");
+    const kinds = await chapterEventKinds(ctx, chapterId);
+    expect(kinds).toContain("chapter.reverted");
+    expect(kinds).toContain("chapter.status_changed");
+    // revertGitRef +1 后再 status 迁移 +1（唯一双自增分支）。
+    expect((await mustReadChapter(ctx, chapterId)).revision).toBe(before.revision + 2);
+    expect(await latestEventPayload(ctx, chapterId, "chapter.status_changed")).toEqual({
+      from_status: "USER_REVIEW",
+      to_status: "REVIEWING"
+    });
+  });
+
+  it("revert 跨租户：B revert A 的章节 → chapter.not_found，无 commit", async () => {
+    const ctxA = await seedTenant();
+    const ctxB = await seedTenant();
+    const projectId = await seedProject(ctxA);
+    const { chapterId } = await seedChapterWithDraft(ctxA, projectId, 1, "正文");
+    const shaA = await publishContent(ctxA, chapterId, "甲", "[author] edit: A");
+    const before = await mustReadChapter(ctxA, chapterId);
+    const putsBefore = fakeGit.putCount();
+    await expect(
+      service.revert(
+        ctxB,
+        mkReq(),
+        revCmd({ chapterId, chapterRevision: before.revision, targetSha: shaA }),
+        mkOpts("chapter.revert")
+      )
+    ).rejects.toMatchObject({ code: "chapter.not_found" });
+    expect(fakeGit.putCount()).toBe(putsBefore);
+  });
+
+  it("revert 无变化短路：target 内容 == 当前 → 复用既有版本、无新 commit、**不动草稿**（与 publish D10 区分）", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const { chapterId } = await seedChapterWithDraft(ctx, projectId, 1, "占位");
+    const shaA = await publishContent(ctx, chapterId, "稳定正文", "[author] edit: A");
+    // 发布后写一份未发布草稿。
+    const afterPub = await mustReadChapter(ctx, chapterId);
+    const draftSaved = await withTenantTransaction(ctx, (db) =>
+      db.chapters.saveDraft({
+        chapterId,
+        draftContentTemp: "保留草稿",
+        expectedDraftRevision: afterPub.draftRevision,
+        draftSessionId: createUuidV7()
+      })
+    );
+    const before = await mustReadChapter(ctx, chapterId);
+    const putsBefore = fakeGit.putCount();
+
+    // 回退到 shaA，但 shaA 内容 == 当前 HEAD → reused 短路。
+    const out = await service.revert(
+      ctx,
+      mkReq(),
+      revCmd({ chapterId, chapterRevision: before.revision, targetSha: shaA }),
+      mkOpts("chapter.revert")
+    );
+    if (out.replayed) throw new Error("期望首次执行（不同 key）");
+    expect(fakeGit.putCount()).toBe(putsBefore); // 内容未变 → 无新 commit
+    expect(out.result.version.gitRef).toBe(shaA); // 复用既有版本 SHA
+    // 复用的是既有 author 版本行（非伪造 source=revert 新行）——锁死短路返回身份（cov-4 加固）。
+    expect(out.result.version.source).toBe("author");
+
+    const ch = await mustReadChapter(ctx, chapterId);
+    expect(ch.revision).toBe(before.revision); // 短路不动主行
+    expect(ch.gitRef).toBe(shaA);
+    // 关键：revert 短路也**不清草稿**（与 publish 的 D10「无变化仍清草稿」相反）。
+    expect(ch.draftContentTemp).toBe("保留草稿");
+    expect(ch.draftRevision).toBe(draftSaved.draftRevision);
+    // 短路不发 chapter.reverted。
+    expect((await chapterEventKinds(ctx, chapterId)).filter((k) => k === "chapter.reverted").length).toBe(0);
+  });
+
+  it("revert + submit_for_review=true 但状态 BACKLOG 不可 → REVIEWING：chapter.invalid_transition，commit 前拒（无孤儿）", async () => {
+    // cov-1：对称 publish 同款用例（chapter.test 643），锁死 revert 的 submit_for_review 状态前置在 commit 前拒。
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const { chapterId } = await seedChapterWithDraft(ctx, projectId, 1, "正文");
+    const shaA = await publishContent(ctx, chapterId, "甲", "[author] edit: A"); // 章节仍停 BACKLOG（publish 不迁状态）
+    const before = await mustReadChapter(ctx, chapterId);
+    const putsBefore = fakeGit.putCount();
+    await expect(
+      service.revert(
+        ctx,
+        mkReq(),
+        revCmd({ chapterId, chapterRevision: before.revision, targetSha: shaA, submitForReview: true }),
+        mkOpts("chapter.revert")
+      )
+    ).rejects.toMatchObject({ code: "chapter.invalid_transition" });
+    expect(fakeGit.putCount()).toBe(putsBefore); // 状态前置在钩子读阶段拒，未触碰 Gitea（无孤儿）
+    expect(await chapterEventKinds(ctx, chapterId)).not.toContain("chapter.reverted");
+  });
+
+  it("revert 崩溃自愈：reused=true 但无版本行（残留孤儿 commit）→ 复用 SHA 补登 source=revert 版本行 + 事件 + 保草稿（§3.5-③）", async () => {
+    // cov-2：对称 publish 自愈用例（chapter.test 537），但额外锁死 revert 独有不变量——source=revert + **不动草稿**。
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    // seedChapterWithDraft 写 draft（draftRevision→2），从不发布 → PG git_ref=null、无版本行。
+    const { chapterId, draftRevision } = await seedChapterWithDraft(ctx, projectId, 1, "未发布草稿");
+    // 模拟「上次 revert 的 commit 成功但 tx2 回滚」：直接经 fake 提交目标正文，成为文件 HEAD，PG 侧无版本行。
+    const targetContent = "目标历史正文";
+    const orphan = await fakeGit.port.commitFile({
+      gitRepoPath: `repos/${projectId}`,
+      filePath: "chapters/v01/ch001.md",
+      content: targetContent,
+      contentHash: sha256Hex(targetContent),
+      message: "[author] revert: orphan",
+      author: { name: "x", email: "x@nm.local" }
+    });
+    expect(orphan.reused).toBe(false);
+    const before = await mustReadChapter(ctx, chapterId);
+    const putsBefore = fakeGit.putCount();
+
+    // revert 到 orphan.sha：getFile(orphan.sha)=目标正文 == 当前 HEAD（orphan 即 HEAD）→ commitFile reused=true、
+    // sha=orphan.sha；findByGitRef(orphan.sha)=null（PG 无版本行）→ fall-through 补登（非短路 return）。
+    const out = await service.revert(
+      ctx,
+      mkReq(),
+      revCmd({
+        chapterId,
+        chapterRevision: before.revision,
+        targetSha: orphan.sha,
+        commitMessage: "[author] revert: 自愈"
+      }),
+      mkOpts("chapter.revert")
+    );
+    if (out.replayed) throw new Error("期望首次执行");
+    expect(fakeGit.putCount()).toBe(putsBefore); // 复用 orphan commit，无新 commit
+    expect(out.result.version.gitRef).toBe(orphan.sha); // 复用 SHA
+    expect(out.result.version.source).toBe("revert"); // 自愈补登的 source 是 revert（非 author）——revert 独有不变量
+
+    const v = await withTenantTransaction(ctx, (db) =>
+      db.chapterVersions.findByGitRef(chapterId, orphan.sha)
+    );
+    expect(v?.source).toBe("revert"); // 版本行补登且 source=revert
+    expect(await chapterEventKinds(ctx, chapterId)).toContain("chapter.reverted"); // 自愈仍发事件
+    const ch = await mustReadChapter(ctx, chapterId);
+    expect(ch.gitRef).toBe(orphan.sha); // 主行 git_ref 推进
+    expect(ch.revision).toBe(before.revision + 1); // revertGitRef +1
+    // 关键：自愈路径也**不动草稿**（revert 独有，publish 自愈会经 publishGitRef 清草稿）。
+    expect(ch.draftContentTemp).toBe("未发布草稿");
+    expect(ch.draftRevision).toBe(draftRevision);
   });
 });

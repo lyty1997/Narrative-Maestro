@@ -14,6 +14,7 @@ import type {
   ChapterPublishInput,
   ChapterRecordPage,
   ChapterRepository,
+  ChapterRevertInput,
   ChapterStatusTransition,
   ClearPublishedDraftInput,
   DraftSaveInput,
@@ -173,6 +174,31 @@ export class PgChapterRepository implements ChapterRepository {
         and(
           eq(chapters.id, input.chapterId),
           eq(chapters.draftRevision, input.expectedDraftRevision),
+          isNull(chapters.deletedAt)
+        )
+      )
+      .returning();
+    return rows[0] ?? null;
+  }
+
+  async revertGitRef(input: ChapterRevertInput): Promise<ChapterRecord | null> {
+    // 回退（§6.3 / chapter-publish-spec §6）：仅主行 revision 一把锁——匹配才更新，设新 git_ref + revision+1。
+    // 与 publishGitRef 的本质区别：**不碰草稿列**（draft_content_temp / draft_revision 原样保留）——revert 操作
+    // 「已发布正文线」，用户未发布草稿与之正交，绝不能被 revert 误清（chapter-publish-spec §6.1 / repo-contract §6.3）。
+    // 不匹配返回 null，service 映射 chapter.revision_conflict（revert 错误面只有这一种冲突）。
+    const rows = await this.tx
+      .update(chapters)
+      .set({
+        gitRef: input.gitRef,
+        // 主行 revision 内部自增（与 publishGitRef / updateChapterStatus 一致 + 对齐 eventstore-spec revision++）：
+        // 不接受 caller 传入，杜绝跳号 / 回写同版本 / 污染 EventStore before-after revision 证据链。
+        revision: sql`${chapters.revision} + 1`,
+        updatedAt: new Date()
+      })
+      .where(
+        and(
+          eq(chapters.id, input.chapterId),
+          eq(chapters.revision, input.expectedRevision),
           isNull(chapters.deletedAt)
         )
       )

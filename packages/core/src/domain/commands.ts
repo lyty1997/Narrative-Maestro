@@ -48,3 +48,17 @@ export interface PublishChapterCommand {
   commitMessage: string;
   submitForReview: boolean;
 }
+
+// 回退命令（A.11-P5 / chapter-publish-spec §6）：把 targetSha 历史版本正文作为**新前向 commit** 重提（非 git reset）。
+// 与 publish 不同——revert 操作「已发布正文线」，与用户未发布草稿正交：
+//   ① 只带主行乐观锁 chapterRevision（不匹配 → chapter.revision_conflict），**无** draftRevision / baseGitRef；
+//   ② 故错误面只暴露 chapter.revision_conflict（+ not_found / gitea.version_not_found / gitea.unavailable），
+//      不外露 draft_revision_conflict / git_ref_conflict（与 m1-api-contract §7.5 revert 矩阵严格一致）。
+// 当前 git_ref 由 service 内部读取作 chapter.reverted 事件 from_git_ref 留痕，不作客户端可传的乐观锁。
+export interface RevertChapterCommand {
+  chapterId: ChapterId;
+  chapterRevision: number;
+  targetSha: string; // 被恢复的历史 commit SHA（其正文将作为新 commit 重提）
+  commitMessage: string;
+  submitForReview: boolean;
+}

@@ -2648,3 +2648,31 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **门禁**：`pnpm verify` 138 单元（chapter-diff 7 + api-projects 新增 versions/diff 路由）+ `pnpm test:db` 81 集成（chapter-service 新增 listVersions 倒序+message+分页 / 空页不调 Gitea / Gitea 不可用 / getVersion 正文+message+未登记+跨租户+file===null / diff 增删行+不存在 / keyset tiebreaker）全绿。
 
 **遗留 / follow-up**：① **#27**（cursor 健壮性：畸形/跨列表 cursor 应 400 + project-repo 同款毫秒精度收口，pre-existing 跨切片）。② **#28**（`chapter_versions.source` 加 PG CHECK + 读侧防御不对称，pre-existing）。③ 孤儿缓冲空串回退路径（M1≈0）未针对性测，低值留观。④ 真 Gitea 端到端矩阵留 **P6（#25）**。下一步 DAG 解锁 **P5（#24 revert）**。
+
+## 2026-06-17 — A.11-P5（#24）章节 revert 落地 + 对抗复核收口（dev 待提交）
+
+**目标**：`ChapterService.revert` 真实现 + `POST /chapters/{id}/revert` 路由。revert ≠ git reset：取 `target_sha` 历史版本正文作为**新前向 commit** 重提，新 SHA + `chapter.reverted` 事件。DAG `P3→(P4,P5)→P6` 的 P5。
+
+**落地**：
+- 新增 `RevertChapterCommand`（仅 `chapterRevision` 主行锁 + `targetSha`，**无** draftRevision/baseGitRef）+ `revertGitRef`（repo-contract §6.3：仅校主行 revision、set git_ref+revision++、**不碰草稿列**——revert 操作发布线，与草稿正交）。
+- service `revert`：钩子内「读+预校验主行 revision+取目标正文 getFile(target_sha)+commitFile（content_hash 幂等）」→ tx2「revertGitRef + insertVersion(source=revert) + chapter.reverted（§6.2 同构 chapter.published + 专属 target_sha/from_git_ref）+ submit_for_review 迁 REVIEWING」。无变化短路（target==当前 HEAD）返回既有版本、**不清草稿**（与 publish D10 相反）；崩溃自愈 fall-through（reused 但无版本行）补登。
+- `applySubmitForReview` 提到模块级（publish/revert 共用单源），publish 原内联闭包同步重构为调用它（行为等价，回归由既有 publish 用例守护）。
+- 错误面：冲突族仅 `chapter.revision_conflict`（不外露 draft_revision_conflict/git_ref_conflict）+ not_found / gitea.version_not_found / gitea.unavailable；`chapter.invalid_transition`（submit_for_review 非法迁移，与 publish 共用守护）。结果与 publish 同形（`ChapterVersionResource`，201），复用 `chapterPublishResultToVersionResource` + `ChapterPublishResult`（不改名）。
+- apps/api：POST /revert 路由（幂等 scope=chapter.revert + CSRF + replayed 分流）；container 无需改（revert 用既有 gitContentStore + toChapterVersionSnapshot，不依赖 gitHistoryReader）。
+
+**对抗复核（ultracode Workflow，4 视角 × 对抗验证，10 agent）**：6 finding，确认 3 / 剔除 3，全部收口：
+- **P2 测试（cov-2）**：revert 崩溃自愈 fall-through（reused=true 但无版本行）零覆盖 → 补真 PG 用例，额外锁死 revert 独有不变量（source=revert + **不动草稿**，区别 publish 经 publishGitRef 清草稿）。
+- **P3 测试（cov-1）**：revert+submit_for_review 非法迁移 → invalid_transition 零覆盖（publish 有对应用例）→ 补对称用例（commit 前拒 + 无孤儿 + 不发 chapter.reverted）。
+- **P3 文档（rev-1）**：`chapter.invalid_transition` 不在 §7.5 revert/publish 错误面 → 两端点 Errors 行补列（诚实化）+ chapter-publish-spec §6.1 澄清「错误面仅 revision_conflict」指冲突族。
+- **剔除 3**（验证无害）：revert-1（与 rev-1 同源，publish/revert 对称非 P5 引入）/ cov-3（负向断言冗余，现有"期望成功"断言已截获回归）/ cov-4（短路 source 误写被 DB 唯一约束 + 零事件断言双拦截）——cov-4 的 `source` 断言顺手折进。
+
+**坑点 / 决策**：
+- revert 与草稿**正交**是其独立存在根因：`revertGitRef` 绝不动 `draft_content_temp`/`draft_revision`；无变化短路 + 自愈 fall-through 均**不清草稿**（与 publish D10/§3.5-③ 相反）——revert 三处独有不变量，cov-2 专门锁死。
+- `chapter.invalid_transition` publish/revert 共用（applySubmitForReview）但**不属冲突族**——契约 §7.5 两端点 Errors 原均遗漏，按对称诚实化补列；它是 submit_for_review 状态机前置守护，commit 前拒（无孤儿）。
+- `insertVersion` 23505 在 revert 翻成 `revision_conflict`（不外露 git_ref_conflict，对齐错误面）——revertGitRef 主行锁已串行化，此分支正确运行下不可达，纯防御。
+
+**契约真相源更新**：chapter-publish-spec §6.1（措辞）+ §6.3（P5 落地细化 7 点）/ m1-api-contract §7.5（revert+publish Errors 补 invalid_transition + revert 冲突族说明）。
+
+**门禁**：`pnpm verify` **147** 单元（api-projects 新增 revert 路由 9 例）+ `pnpm test:db` **90** 集成（chapter-service 新增 revert 真 PG 9 例：幸福路径含保草稿+事件逐字段+负 change_size / revision_conflict / version_not_found / 重放 / submit_for_review 迁 REVIEWING / 跨租户 / 无变化短路不清草稿 / invalid_transition / 自愈 fall-through）全绿。
+
+**遗留 / follow-up**：① 真 Gitea 端到端矩阵 **P6（#25）**——P5 完成后 DAG 仅剩 P6。② #27（cursor 健壮性）/ #28（source PG CHECK）不变。

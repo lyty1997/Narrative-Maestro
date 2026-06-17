@@ -1074,7 +1074,7 @@ M1 只支持更新节点文本、标题、同级排序与 metadata；复杂拖�
 
 **Response `201`**：`ChapterVersionResource`。
 
-**Errors**：`chapter.not_found`、`chapter.revision_conflict`、`chapter.draft_revision_conflict`、`chapter.git_ref_conflict`、`content_safety.blocked`、`gitea.unavailable`。
+**Errors**：`chapter.not_found`、`chapter.revision_conflict`、`chapter.draft_revision_conflict`、`chapter.git_ref_conflict`、`chapter.invalid_transition`（仅 `submit_for_review=true` 且当前状态不可迁 `REVIEWING` 时）、`content_safety.blocked`、`gitea.unavailable`。
 
 **Side effects**：Gitea commit；更新 `chapters.git_ref`、`revision`；清空 `draft_content_temp`；追加 `chapter.published` 事件。
 
@@ -1117,7 +1117,7 @@ M1 只支持更新节点文本、标题、同级排序与 metadata；复杂拖�
 
 **Response `201`**：`ChapterVersionResource`。
 
-**Errors**：`chapter.not_found`、`chapter.revision_conflict`、`gitea.version_not_found`、`gitea.unavailable`。
+**Errors**：`chapter.not_found`、`chapter.revision_conflict`、`chapter.invalid_transition`（仅 `submit_for_review=true` 且当前状态不可迁 `REVIEWING` 时）、`gitea.version_not_found`、`gitea.unavailable`。冲突族只暴露 `chapter.revision_conflict`（不外露 `draft_revision_conflict` / `git_ref_conflict`——revert 仅主行单锁、不碰草稿）。
 
 **Side effects**：Gitea commit；更新 `chapters.git_ref`、`revision`；追加 `chapter.reverted` 事件；`submit_for_review` 为 true 时进入 `REVIEWING`。
 

@@ -109,6 +109,7 @@ function buildApp(over: { project?: Partial<ProjectService>; chapter?: Partial<C
     getChapter: reject,
     listChapters: reject,
     publish: reject,
+    revert: reject,
     listVersions: reject,
     getVersion: reject,
     diffVersions: reject,
@@ -469,6 +470,164 @@ describe("A.08 业务路由", () => {
     expect(res.status).toBe(503);
     const body: unknown = await res.json();
     expect(body).toMatchObject({ error_code: "gitea.unavailable" });
+  });
+
+  // ── A.11-P5 revert 路由 ──────────────────────────────────────────────────
+  const REVERT_SHA = "1111111111111111111111111111111111111111";
+  const fakeRevertResult: ChapterPublishResult = {
+    chapter: { ...fakeChapter, gitRef: REVERT_SHA, revision: 5 },
+    version: { ...fakePublishResult.version, gitRef: REVERT_SHA, source: "revert" },
+    commitMessage: "[author] revert: 恢复到初稿"
+  };
+  const REVERT_BODY = JSON.stringify({
+    chapter_revision: 4,
+    target_sha: SHA,
+    commit_message: "[author] revert: 恢复到初稿",
+    submit_for_review: false
+  });
+
+  it("POST /chapters/{id}/revert 首次 → 201 ChapterVersionResource（source=revert）", async () => {
+    const app = buildApp({
+      chapter: { revert: () => Promise.resolve({ replayed: false, result: fakeRevertResult }) }
+    });
+    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/revert`, {
+      method: "POST",
+      headers: writeHeaders(`chapter.revert:${CHAPTER_ID}`),
+      body: REVERT_BODY
+    });
+    expect(res.status).toBe(201);
+    const body: unknown = await res.json();
+    expect(body).toMatchObject({
+      data: {
+        sha: REVERT_SHA,
+        chapter_id: CHAPTER_ID,
+        source: "revert",
+        message: "[author] revert: 恢复到初稿",
+        author_user_id: fakeUser.id
+      }
+    });
+  });
+
+  it("POST /chapters/{id}/revert 重放命中 → 用首次快照 + status，不重跑业务", async () => {
+    const snapshot = { sha: REVERT_SHA, chapter_id: CHAPTER_ID, source: "revert", message: "x" };
+    const app = buildApp({
+      chapter: {
+        revert: () => Promise.resolve({ replayed: true, responseStatus: 201, responseBody: snapshot })
+      }
+    });
+    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/revert`, {
+      method: "POST",
+      headers: writeHeaders(`chapter.revert:${CHAPTER_ID}`),
+      body: REVERT_BODY
+    });
+    expect(res.status).toBe(201);
+    expect(await res.json()).toMatchObject({ data: snapshot });
+  });
+
+  it("POST /chapters/{id}/revert 失败终态重放 → 错误封套（顶层 error_code，非 data 包裹）", async () => {
+    const app = buildApp({
+      chapter: {
+        revert: () =>
+          Promise.resolve({
+            replayed: true,
+            responseStatus: 409,
+            responseBody: { error_code: "chapter.revision_conflict", params: { chapter_id: CHAPTER_ID } }
+          })
+      }
+    });
+    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/revert`, {
+      method: "POST",
+      headers: writeHeaders(`chapter.revert:${CHAPTER_ID}`),
+      body: REVERT_BODY
+    });
+    expect(res.status).toBe(409);
+    const body: unknown = await res.json();
+    expect(body).toMatchObject({
+      error_code: "chapter.revision_conflict",
+      params: { chapter_id: CHAPTER_ID }
+    });
+    expect(body).not.toHaveProperty("data");
+  });
+
+  it("POST /chapters/{id}/revert 缺 Idempotency-Key → 400（service 不被调）", async () => {
+    const app = buildApp(); // revert 默认 reject：被调到即测试失败
+    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/revert`, {
+      method: "POST",
+      headers: writeHeaders(),
+      body: REVERT_BODY
+    });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error_code: "request.invalid_idempotency_key" });
+  });
+
+  it("POST /chapters/{id}/revert 幂等键 scope 与 chapter.revert 不一致 → 400", async () => {
+    const app = buildApp();
+    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/revert`, {
+      method: "POST",
+      headers: writeHeaders(`chapter.publish:${CHAPTER_ID}`), // 用 publish scope → 与 chapter.revert 不符
+      body: REVERT_BODY
+    });
+    expect(res.status).toBe(400);
+  });
+
+  it("POST /chapters/{id}/revert 缺 X-CSRF-Token → 403", async () => {
+    const app = buildApp();
+    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/revert`, {
+      method: "POST",
+      headers: { Cookie: "nm.session=good", "content-type": "application/json" },
+      body: REVERT_BODY
+    });
+    expect(res.status).toBe(403);
+    expect(await res.json()).toMatchObject({ error_code: "auth.csrf_invalid" });
+  });
+
+  it("POST /chapters/{id}/revert service 抛 revision_conflict → 409", async () => {
+    const app = buildApp({
+      chapter: {
+        revert: () =>
+          Promise.reject(new DomainError("chapter.revision_conflict", { params: { chapter_id: CHAPTER_ID } }))
+      }
+    });
+    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/revert`, {
+      method: "POST",
+      headers: writeHeaders(`chapter.revert:${CHAPTER_ID}`),
+      body: REVERT_BODY
+    });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ error_code: "chapter.revision_conflict" });
+  });
+
+  it("POST /chapters/{id}/revert service 抛 version_not_found → 404（目标 sha 不存在）", async () => {
+    const app = buildApp({
+      chapter: {
+        revert: () =>
+          Promise.reject(
+            new DomainError("gitea.version_not_found", { params: { chapter_id: CHAPTER_ID, sha: SHA } })
+          )
+      }
+    });
+    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/revert`, {
+      method: "POST",
+      headers: writeHeaders(`chapter.revert:${CHAPTER_ID}`),
+      body: REVERT_BODY
+    });
+    expect(res.status).toBe(404);
+    expect(await res.json()).toMatchObject({ error_code: "gitea.version_not_found" });
+  });
+
+  it("POST /chapters/{id}/revert service 抛 gitea.unavailable → 503", async () => {
+    const app = buildApp({
+      chapter: {
+        revert: () => Promise.reject(new DomainError("gitea.unavailable", { idempotencyFinal: false }))
+      }
+    });
+    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/revert`, {
+      method: "POST",
+      headers: writeHeaders(`chapter.revert:${CHAPTER_ID}`),
+      body: REVERT_BODY
+    });
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ error_code: "gitea.unavailable" });
   });
 
   // ── A.11-P4 版本读路由 ──────────────────────────────────────────────────────

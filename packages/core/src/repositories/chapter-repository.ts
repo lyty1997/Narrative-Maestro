@@ -51,6 +51,17 @@ export interface ChapterPublishInput {
   expectedBaseGitRef: string | null; // 当前 git_ref 须等于 base，不匹配 → chapter.git_ref_conflict
 }
 
+// revert：把目标历史版本正文作为**新前向 commit** 重提后推进主行（§6.3 / chapter-publish-spec §6）。
+// 同一条 UPDATE 内**只校验主行 expectedRevision**（不匹配 → null → service 映射 chapter.revision_conflict），
+// 成功时 set git_ref = 新SHA + 内部自增 revision；**绝不触碰 draft_content_temp / draft_revision**——
+// revert 操作的是「已发布正文线」，与用户未发布草稿正交，故不丢草稿、不外露 draft_revision_conflict / git_ref_conflict
+// （与 publishGitRef 的三锁 + 清草稿严格区分；错误面与 m1-api-contract §7.5 revert 矩阵一致）。
+export interface ChapterRevertInput {
+  chapterId: ChapterId;
+  gitRef: string; // revert 产生的新 commit SHA
+  expectedRevision: number; // 主行乐观锁，不匹配 → chapter.revision_conflict
+}
+
 // clearPublishedDraft（A.11 §6.3）：「无变化发布」收口用——草稿内容 == 当前已发布版本时无新版本可登记，
 // 但草稿仍须清空、推进 draft_revision（否则前端 has_unpublished_draft 永真，见 chapter-publish-spec §4.2 step0 / D10）。
 // 单条 UPDATE 校验 expectedDraftRevision（不匹配 → null → service 映射 chapter.draft_revision_conflict）；
@@ -69,4 +80,6 @@ export interface ChapterRepository {
   publishGitRef(input: ChapterPublishInput): Promise<ChapterRecord | null>;
   // 无变化发布收口（A.11 §6.3）：清草稿 + 推 draft_revision，不动主行；草稿锁不匹配返 null。
   clearPublishedDraft(input: ClearPublishedDraftInput): Promise<ChapterRecord | null>;
+  // 回退（A.11-P5 §6.3）：仅主行 revision 锁，set git_ref + revision+1，不碰草稿列；revision 不匹配返 null。
+  revertGitRef(input: ChapterRevertInput): Promise<ChapterRecord | null>;
 }

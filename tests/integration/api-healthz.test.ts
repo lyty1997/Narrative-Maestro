@@ -27,6 +27,7 @@ const stubChapterService: ChapterService = {
   getChapter: reject,
   listChapters: reject,
   publish: reject,
+  revert: reject,
   listVersions: reject,
   getVersion: reject,
   diffVersions: reject
