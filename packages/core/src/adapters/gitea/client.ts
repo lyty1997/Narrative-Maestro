@@ -10,9 +10,11 @@
  *   - commitFile（chapter-publish-spec §4.1 D3）：content_hash 幂等——提交前读当前文件正文算 sha256 与传入 contentHash
  *     比对，相等即复用既有 commit、不发起 PUT（崩溃/重试不产生重复 commit）。
  *
- * Gitea 1.24.6 端点（运行实例 swagger 校准）：
+ * Gitea 1.24.6 端点（运行实例 swagger + P6 真 e2e 校准）：
  *   GET  /api/v1/repos/{owner}/{repo}/contents/{filepath}?ref={ref}  → { content(base64), sha(blob), last_commit_sha }
- *   PUT  /api/v1/repos/{owner}/{repo}/contents/{filepath}            → { commit: { sha } }（新 commit）
+ *   POST /api/v1/repos/{owner}/{repo}/contents/{filepath}            → { commit: { sha } }（**创建**新文件，不带 sha）
+ *   PUT  /api/v1/repos/{owner}/{repo}/contents/{filepath}            → { commit: { sha } }（**更新**已存在文件，必带 blob sha）
+ * 注：PUT 无 sha 会 422「[SHA]: Required」——创建必须 POST、更新才用 PUT（P6 e2e 暴露 P2 设计稿误用 PUT 兼建/改）。
  * token 走 `Authorization: token <token>`（非 Bearer），绝不入日志 / 响应体 / URL。
  */
 import { z } from "zod";
@@ -231,12 +233,16 @@ export function createGiteaClient(
       branch,
       author: { name: input.author.name, email: input.author.email },
       committer: COMMITTER,
-      // 更新已存在文件必须带当前 blob sha（文件级乐观锁，Gitea 校验不符即 409/422）；首发不带 sha = 创建文件。
+      // 更新已存在文件必须带当前 blob sha（文件级乐观锁，Gitea 校验不符即 409/422）；创建不带 sha。
       ...(current !== null ? { sha: current.blobSha } : {})
     };
+    // Gitea 1.24.6：**创建用 POST、更新用 PUT**。PUT 无 sha 会 422「[SHA]: Required」——
+    // PUT 语义是「改已存在文件，必带 blob sha」，建文件必须走 POST（A.11-P6 真 Gitea e2e 暴露：
+    // P2 设计稿误以为 PUT 可兼建/改）。两者均返 { commit: { sha } }（201/200 都 .ok）。
+    const method = current === null ? "POST" : "PUT";
     const response = await fetchWithTimeout(
       url,
-      { method: "PUT", headers: authJsonHeaders(), body: JSON.stringify(body) },
+      { method, headers: authJsonHeaders(), body: JSON.stringify(body) },
       timeoutMs
     );
     if (!response.ok) {
@@ -250,7 +256,12 @@ export function createGiteaClient(
       );
     }
     const raw: unknown = await response.json();
-    const parsed = parseGitea(GiteaCommitResponseSchema, raw, `commitFile PUT ${repoName}/${input.filePath}`);
+    // context 标签随实际动词（POST 创建 / PUT 更新）：畸形响应排障时不把 POST 误标 PUT（P6 review P6-2）。
+    const parsed = parseGitea(
+      GiteaCommitResponseSchema,
+      raw,
+      `commitFile ${method} ${repoName}/${input.filePath}`
+    );
     return { sha: parsed.commit.sha, reused: false };
   };
 
@@ -282,7 +293,9 @@ export function createGiteaClient(
     const raw: unknown = await response.json();
     const parsed = parseGitea(GiteaCommitListSchema, raw, `listCommits ${repoName}/${filePath}`);
     // 只外露 {sha, message}：commit.message 是 git 权威文案（D5），与 PG 版本行的 source/author 互补。
-    return parsed.map((item) => ({ sha: item.sha, message: item.commit.message }));
+    // trimEnd：git 存储会在 commit message 末尾追加换行，Gitea API 原样返回（如 "edit: v1\n"）——在适配器边界归一化
+    // 去掉尾部空白/换行，使返回 message 与提交时一致（round-trip），不把 git 存储 artifact 泄漏到 wire/前端（P6 真 Gitea 暴露）。
+    return parsed.map((item) => ({ sha: item.sha, message: item.commit.message.trimEnd() }));
   };
 
   return { createRepo, getFile, commitFile, listCommits };

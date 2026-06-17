@@ -360,7 +360,7 @@ async function replayEvents(entityRef: EntityRef, ts: ISODate) {
    b. 读 draft_content_temp 作正文；预校验三锁（不符即 commit 前拒，无孤儿）；content_hash = sha256(正文)
    c. getFile(本章节 filePath) 比对当前文件内容
       - 命中 content_hash → 复用该**文件 last_commit_sha**（不新 commit；非 repo 分支 HEAD）
-      - 否则 → PUT /contents（首发不带 sha 创建 / 否则带 blob sha）→ 新 commit SHA
+      - 否则 → 首发走 POST /contents（不带 sha 创建）/ 更新走 PUT /contents（带 blob sha）→ 新 commit SHA（P6 真 Gitea 校准：PUT 无 sha → 422「[SHA]: Required」）
    d. PG 同事务（业务表 + chapter_versions + event_store + idempotency_keys 原子）：
       - UPDATE chapters SET git_ref=新SHA, revision++, draft_revision++, draft_content_temp=null
       - INSERT chapter_versions + event_store (kind='chapter.published', payload={ git_ref, idempotency_key, commit_message, content_hash, change_size })

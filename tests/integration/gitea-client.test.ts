@@ -155,9 +155,10 @@ describe("A.11-P2 GiteaClient.commitFile", () => {
     author: { name: "丹尼斯", email: "user-1@nm.local" }
   } as const;
 
-  it("首发（GET 404）→ PUT 不带 sha 创建 → {reused:false}；committer 固定、author 传入、body 无 sha", async () => {
+  it("首发（GET 404）→ POST 不带 sha 创建 → {reused:false}；committer 固定、author 传入、body 无 sha", async () => {
+    // Gitea 1.24.6：创建走 POST（无 sha）；PUT 无 sha 会 422「[SHA]: Required」（P6 真 Gitea 暴露，见 client.ts）。
     const fetchMock = stubFetch((_input, init) =>
-      init?.method === "PUT"
+      init?.method === "POST"
         ? Promise.resolve(jsonResponse({ commit: { sha: "new-commit-1" } }, 201))
         : Promise.resolve(new Response("not found", { status: 404 }))
     );
@@ -169,22 +170,22 @@ describe("A.11-P2 GiteaClient.commitFile", () => {
       contentHash: sha256Hex("首发正文")
     });
     expect(result).toEqual({ sha: "new-commit-1", reused: false });
-    expect(fetchMock).toHaveBeenCalledTimes(2); // 先 GET 后 PUT
+    expect(fetchMock).toHaveBeenCalledTimes(2); // 先 GET 后 POST
 
-    const put = recordedCalls[1];
-    expect(put?.init?.method).toBe("PUT");
-    expect(put?.input).toBe(
+    const created = recordedCalls[1];
+    expect(created?.init?.method).toBe("POST"); // 创建用 POST（非 PUT）
+    expect(created?.input).toBe(
       "http://127.0.0.1:3001/api/v1/repos/nm-platform/p1/contents/chapters/v01/ch001.md"
     );
-    const body = put?.init?.body;
-    if (typeof body !== "string") throw new Error("期望 PUT body 是 JSON 字符串");
+    const body = created?.init?.body;
+    if (typeof body !== "string") throw new Error("期望 POST body 是 JSON 字符串");
     expect(body).toContain(`"content":"${b64("首发正文")}"`);
     expect(body).toContain('"message":"[author] edit: ch1"');
     expect(body).toContain('"branch":"main"');
     expect(body).toContain('"author":{"name":"丹尼斯","email":"user-1@nm.local"}');
     // committer 固定平台账号（git-governance §2），调用方无法覆盖。
     expect(body).toContain('"committer":{"name":"narrative-maestro","email":"noreply@nm.local"}');
-    expect(body).not.toContain('"sha"'); // 首发不带 blob sha = 创建文件
+    expect(body).not.toContain('"sha"'); // 创建不带 blob sha
   });
 
   it("更新（GET 命中、内容不同）→ PUT 带当前 blob sha（文件级乐观锁）→ {reused:false}", async () => {
@@ -323,9 +324,9 @@ describe("A.11-P2 GiteaClient 健壮性加固（评审补测）", () => {
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
-  it("commitFile：空正文首发（GET 404）→ PUT 创建、body content 为空串、不带 sha", async () => {
+  it("commitFile：空正文首发（GET 404）→ POST 创建、body content 为空串、不带 sha", async () => {
     const fetchMock = stubFetch((_input, init) =>
-      init?.method === "PUT"
+      init?.method === "POST"
         ? Promise.resolve(jsonResponse({ commit: { sha: "new-empty" } }, 201))
         : Promise.resolve(new Response("not found", { status: 404 }))
     );
@@ -333,9 +334,9 @@ describe("A.11-P2 GiteaClient 健壮性加固（评审补测）", () => {
     const result = await client.commitFile({ ...commitBase, content: "", contentHash: sha256Hex("") });
     expect(result).toEqual({ sha: "new-empty", reused: false });
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    const put = recordedCalls[1];
-    const body = put?.init?.body;
-    if (typeof body !== "string") throw new Error("期望 PUT body 是 JSON 字符串");
+    const created = recordedCalls[1];
+    const body = created?.init?.body;
+    if (typeof body !== "string") throw new Error("期望 POST body 是 JSON 字符串");
     expect(body).toContain('"content":""');
     expect(body).not.toContain('"sha"');
   });
@@ -355,10 +356,10 @@ describe("A.11-P2 GiteaClient 健壮性加固（评审补测）", () => {
     await expect(client.getFile("repos/p1", "chapters/v01/ch001.md", "main")).rejects.toThrow(/响应不符预期/);
   });
 
-  it("commitFile：PUT 200 但漏 commit.sha → 受控错误", async () => {
+  it("commitFile：创建响应（POST）漏 commit.sha → 受控错误", async () => {
     stubFetch((_input, init) =>
-      init?.method === "PUT"
-        ? Promise.resolve(jsonResponse({ wrong: "shape" }, 200))
+      init?.method === "POST"
+        ? Promise.resolve(jsonResponse({ wrong: "shape" }, 201))
         : Promise.resolve(new Response("not found", { status: 404 }))
     );
     const client = createGiteaClient(config);

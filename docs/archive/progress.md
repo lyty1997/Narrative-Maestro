@@ -2676,3 +2676,24 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **门禁**：`pnpm verify` **147** 单元（api-projects 新增 revert 路由 9 例）+ `pnpm test:db` **90** 集成（chapter-service 新增 revert 真 PG 9 例：幸福路径含保草稿+事件逐字段+负 change_size / revision_conflict / version_not_found / 重放 / submit_for_review 迁 REVIEWING / 跨租户 / 无变化短路不清草稿 / invalid_transition / 自愈 fall-through）全绿。
 
 **遗留 / follow-up**：① 真 Gitea 端到端矩阵 **P6（#25）**——P5 完成后 DAG 仅剩 P6。② #27（cursor 健壮性）/ #28（source PG CHECK）不变。
+
+## 2026-06-18 — A.11-P6（#25）真 Gitea e2e + commitFile POST/PUT 修复（A.11 publish 链收官，dev 待提交）
+
+**目标**：DAG 最后一片。用**真 GiteaClient**（HTTP 调真 Gitea 1.24.6）替代 P1–P5 的内存 fake，验证 fake 假设与真实例一致。
+
+**落地**：新建 `tests/db-integration/chapter-publish-e2e.test.ts`（真 Gitea + 真 PG），5 用例：①幸福路径全链路 create项目(建仓)→章节→草稿→publish→versions→getVersion→diff→revert ②幂等重放 ③无变化发布 ④崩溃自愈 ⑤冲突+跨租户。门控 `describe.skipIf(无 GITEA_ADMIN_TOKEN)`（CI 无 token 整组 skip，test:db 仍绿）+ beforeAll 探测不可达即抛错；每用例建真仓 `nm-platform/{projectId}`，afterAll best-effort 删仓。
+
+**P6 抓到并修复 2 个 fake-vs-真 Gitea 差异**（前 5 片用内存 fake 掩盖，正是 P6 存在意义）：
+- **创建必须 POST，非 PUT**：Gitea 1.24.6 `PUT /contents` 无 `sha` → 422「[SHA]: Required」（PUT 语义=改已存在文件、必带 blob sha）。`commitFile` 改 `current===null ? POST : PUT`；3 处创建路径单测（gitea-client.test.ts）从 PUT 改 POST。
+- **commit message 尾换行**：git 存储在 message 末追加 `\n`，Gitea API 原样返回 → `listCommits` 映射加 `trimEnd()` 在适配器边界归一化（round-trip 一致，不泄漏 git artifact 到 wire）。
+
+**对抗复核（ultracode Workflow，3 视角 × 对抗验证，11 agent）**：8 finding → 确认 2 / 剔除 6：
+- **P6-1（P2）**：真相源 spec 仍写「首发用 PUT 创建」与已修代码漂移 → chapter-publish-spec §2 D3 + §4.1 step3 + 端点清单 + eventstore-spec §8.3 全量校准为 POST 创建 / PUT 更新。
+- **P6-2（P3）**：`parseGitea` context 标签硬编码「commitFile PUT」→ 随 `method` 动态化（POST 创建失败排障不误标 PUT）。
+- **剔除 6**（验证无害）：blobSha 乐观锁失配统一塌缩为 `gitea.unavailable` 非冲突（service 不消费 Gitea 409/422 差异）/ createRepo 409 自 Gitea 1.8.0 文档级稳定 + unit 已覆盖 / 空正文·深分页·SHA-256 仓·beforeAll 池泄漏均 M1 不可达或已注释。
+
+**坑点**：① Gitea 1.24.6 `PUT /contents` 强制要 sha（连创建），建文件必须 POST——fake 仅建模逻辑（建/改都产 commit）掩盖了动词差异，真 e2e 才暴露；② Gitea commit message 回读带 git 追加的尾换行，适配器边界须 `trimEnd` 归一；③ 真 Gitea SHA-1=40 hex（fake 用 64 hex），e2e 断言用 `/^[0-9a-f]{40}$/` 锁真实形态。
+
+**门禁**：`pnpm verify` **147** + `pnpm test:db` **95**（含 5 真 Gitea e2e）全绿。
+
+**A.11 publish 链 P1–P6 全闭环**（#16 收官）。follow-up #27/#28 不变；空正文/深分页真 Gitea e2e（M1 不可达）留观。

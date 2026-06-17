@@ -24,7 +24,7 @@
 | --- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
 | D1  | Gitea commit 相对 PG 事务的位置 | **扩展 UoW，在 tx1 与 tx2 之间加外部副作用钩子**（用户拍板）；并迁移现有 `createProject.createRepo` 到同一钩子                                                                                                                                                                                               | `repo-contract §7.3` 理想时序：PG 业务事务不在 HTTP 调用期间持有连接                                                   |
 | D2  | publish 返回类型                | 由现 interface 的裸 `{chapter, version}` 纠偏为 **`IdempotentOutcome<ChapterVersionResource 快照>`**，与所有写方法统一                                                                                                                                                                                       | `repo-contract §8` 写方法统一签名                                                                                      |
-| D3  | Gitea commit 幂等               | commit 前算 `content_hash=sha256(正文)`，`getFile` 比对当前文件内容：命中→复用本文件 `last_commit_sha`（非 repo HEAD，见 D12）不新 commit；否则带 blob sha 做 `PUT /contents`（首发不带 sha 创建）                                                                                                           | `eventstore-spec §8.2c` / `repo-contract §7.3`                                                                         |
+| D3  | Gitea commit 幂等               | commit 前算 `content_hash=sha256(正文)`，`getFile` 比对当前文件内容：命中→复用本文件 `last_commit_sha`（非 repo HEAD，见 D12）不新 commit；否则首发走 `POST /contents`（不带 sha 创建）、更新走 `PUT /contents`（带 blob sha）——P6 真 Gitea 校准：PUT 无 sha 会 422 | `eventstore-spec §8.2c` / `repo-contract §7.3`                                                                         |
 | D4  | 正文来源                        | publish 请求体**不含正文**；正文 = 服务端 L2 草稿 `chapters.draft_content_temp`（钩子内读）                                                                                                                                                                                                                  | `m1-api-contract` `ChapterPublishRequest`（无 content 字段）                                                           |
 | D5  | 版本列表数据源                  | PG `chapter_versions`（source/author/sha 权威 + 游标分页）**联** Gitea 取 commit message                                                                                                                                                                                                                     | `ChapterVersionResource.message`(commit msg) ≠ domain `note`(版本备注)；故 GET /versions 有 `gitea.unavailable` 错误码 |
 | D6  | revert 语义                     | **不是 git reset**：读 target_sha 正文 → 作为新 commit 重提 → 新 SHA + `chapter.reverted` 事件；用**新 `revertGitRef`**（仅校主行 `revision`、**不碰草稿**），错误面仅 `chapter.revision_conflict`，与 API 矩阵一致                                                                                          | `m1-api-contract` §7.5 revert                                                                                          |
@@ -149,13 +149,13 @@ end note
 2. `content_hash = sha256(正文)`；`change_size` = 正文长度 − HEAD 正文长度（首发 = 正文长度）。
 3. `GiteaClient.commitFile`（D3 幂等）：
    - `getFile(repoPath, filePath, "main")` → `{ content, blobSha, lastCommitSha }` 或 **`null`（404=文件不存在=首次发布，review #5）**；`lastCommitSha` = contents API 的 `last_commit_sha`（**最后改动本文件的 commit，非 repo 分支 HEAD**——review #4：本项目一仓多文件，HEAD 可能是别章节的 commit）。
-   - **首发（null）** → `PUT /contents/{path}` **不带 sha（创建文件）** → 新 commit SHA；
+   - **首发（null）** → `POST /contents/{path}` **不带 sha（创建文件）** → 新 commit SHA（**P6 真 Gitea 校准**：1.24.6 创建必须 POST；PUT 无 sha 会 422「[SHA]: Required」，PUT 仅用于更新）；
    - 已存在且 `sha256(当前文件正文) === content_hash` → 复用 **`lastCommitSha`**（`reused=true`），**不新建 commit**；
    - 已存在且内容不同 → `PUT /contents/{path}` **带 `blobSha`（更新，文件级乐观锁）** → 新 commit SHA。
    - author = 用户显示名 `<user_id@nm.local>`、committer = `narrative-maestro <noreply@nm.local>`（`git-governance §2`）；Gitea 不可用/超时 → 抛错 → `gitea.unavailable`(503, retryable)。
 4. 钩子产出 `{ sha, reused, contentHash, changeSize }` 传入 tx2（`sha` = 新 commit SHA 或复用的本文件 `lastCommitSha`，**始终指向本章节文件的 commit**）。
 
-> `repoPath` 来自 `projects.git_repo_path`（`repos/{project_uuid}`，GiteaClient 据末段映射 org+repo）；`filePath` 见 D8。Gitea 1.24.6 端点（运行实例 swagger 校准）：`GET /repos/{owner}/{repo}/contents/{filepath}?ref=main`（返回 `content`(base64)/`sha`(blob)/**`last_commit_sha`**）、`PUT /repos/{owner}/{repo}/contents/{filepath}`（body 含 `content`(base64)/`message`/`branch`/`author`/`committer`/可选 `sha`；响应 `commit.sha`=新 commit）。
+> `repoPath` 来自 `projects.git_repo_path`（`repos/{project_uuid}`，GiteaClient 据末段映射 org+repo）；`filePath` 见 D8。Gitea 1.24.6 端点（运行实例 swagger + **P6 真 e2e 校准**）：`GET /repos/{owner}/{repo}/contents/{filepath}?ref=main`（返回 `content`(base64)/`sha`(blob)/**`last_commit_sha`**）、`POST /repos/{owner}/{repo}/contents/{filepath}`（**创建**，body 含 `content`(base64)/`message`/`branch`/`author`/`committer`，**不带 sha**；响应 `commit.sha`）、`PUT /repos/{owner}/{repo}/contents/{filepath}`（**更新**，body 同上 **必带 blob `sha`**；响应 `commit.sha`）。注：PUT 无 sha 会 422「[SHA]: Required」——创建必须 POST。
 
 ### 4.2 tx2（PG 原子）
 
@@ -278,6 +278,17 @@ Gitea 1.24.6 端点按运行实例 swagger 校准（review #6）。
 | 边界           | diff 超 1e6 截断；revert 到不存在 SHA → `gitea.version_not_found`                                                                                                                                         |
 | revert 保草稿  | 有未发布草稿时 revert：草稿 `draft_content_temp`/`draft_revision` 不变（review #3）                                                                                                                       |
 | 版本 SHA 语义  | 一仓多文件：另一章节刚 commit 后，本章节无变化发布/登记的 SHA 仍指向**本文件** commit，非他章 HEAD（review #4）                                                                                           |
+
+### 8.1 P6 落地结论（2026-06-18）
+
+新建 `tests/db-integration/chapter-publish-e2e.test.ts`：真 Gitea 1.24.6 + 真 PG，5 用例覆盖①幸福路径全链路（create项目建仓→章节→草稿→publish→versions→getVersion→diff→revert）②幂等重放③无变化发布④崩溃自愈⑤冲突+跨租户。门控 `describe.skipIf(无 GITEA_ADMIN_TOKEN)`（CI 无 token 整组 skip，`pnpm test:db` 仍绿）+ beforeAll 探测不可达即抛错；每用例建真仓 `nm-platform/{projectId}`，afterAll best-effort 删仓。
+
+**P6 抓到并修复 2 个 fake-vs-真 Gitea 差异**（前 5 片用内存 fake 掩盖）：
+
+1. **创建必须 POST，非 PUT**：Gitea 1.24.6 `PUT /contents` 无 `sha` 返 422「[SHA]: Required」（PUT 语义＝改已存在文件、必带 blob sha）。`commitFile` 创建路径改 `current===null ? POST : PUT`；真相源 §2 D3 / §4.1 step3 + 端点清单 / `eventstore-spec` §8.3 已同步校准。
+2. **commit message 尾换行**：git 存储在 message 末尾追加 `\n`，Gitea API 原样返回；`listCommits` 映射加 `trimEnd()` 在适配器边界归一化（与提交时 round-trip 一致，不泄漏 git 存储 artifact 到 wire）。
+
+**对抗复核**（Workflow 3 视角 × 对抗验证，11 agent）：8 finding → 确认 2（P6-1 真相源动词漂移已全量校准 / P6-2 `parseGitea` 标签随 method 动态化）/ 剔除 6（blobSha 乐观锁失配统一塌缩为 `gitea.unavailable` 非冲突、createRepo 409 自 Gitea 1.8.0 文档级稳定 + unit 已覆盖、空正文/深分页/SHA-256/beforeAll 泄漏均 M1 不可达或已注释）。门禁 `pnpm verify` 147 + `pnpm test:db` 95（含 5 e2e）全绿。**A.11 publish 链 P1–P6 全闭环。**
 
 ---
 
