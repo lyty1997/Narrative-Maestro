@@ -4,15 +4,25 @@
  * chapter_versions 是 append-only（migration 0001：BEFORE UPDATE/DELETE 触发器硬拒 + 仅授 SELECT/INSERT），
  * 故本类只 insert + select。Drizzle 行结构（camelCase）与 ChapterVersionRecord 同形，直接返回（同 PgChapterRepository）。
  */
-import { and, eq } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
+import { z } from "zod";
 
-import type { ChapterId } from "../../context.ts";
+import type { ChapterId, PageQuery } from "../../context.ts";
 import { chapterVersions } from "../../db/schema.ts";
 import type { DbTransaction } from "../../db/transaction.ts";
 import type { ChapterVersionRecord } from "../../domain/records.ts";
-import type { ChapterVersionInsert, ChapterVersionRepository } from "../chapter-version-repository.ts";
+import type {
+  ChapterVersionInsert,
+  ChapterVersionRecordPage,
+  ChapterVersionRepository
+} from "../chapter-version-repository.ts";
+import { decodeCursor, encodeCursor, toPage } from "./cursor.ts";
 import { isUniqueViolation, RepositoryConflictError } from "./errors.ts";
 import { requireRow } from "./mappers.ts";
+
+// 游标形状：(created_at ISO, git_ref)。对应 ORDER BY created_at DESC, git_ref DESC 的 keyset。
+// git_ref 作 tiebreaker（同事务批量插入时 created_at 可能全等，git_ref 是 commit sha 唯一）。
+const ChapterVersionCursorSchema = z.object({ c: z.string(), g: z.string() });
 
 export class PgChapterVersionRepository implements ChapterVersionRepository {
   constructor(private readonly tx: DbTransaction) {}
@@ -56,5 +66,32 @@ export class PgChapterVersionRepository implements ChapterVersionRepository {
       .where(and(eq(chapterVersions.chapterId, chapterId), eq(chapterVersions.gitRef, gitRef)))
       .limit(1);
     return rows[0] ?? null;
+  }
+
+  async listVersions(chapterId: ChapterId, input: PageQuery): Promise<ChapterVersionRecordPage> {
+    // RLS 已限本租户；按 chapter_id 过滤本章节版本。append-only 表无 deleted_at，不需软删过滤。
+    const conds = [eq(chapterVersions.chapterId, chapterId)];
+    if (input.cursor !== undefined) {
+      const { c, g } = ChapterVersionCursorSchema.parse(decodeCursor(input.cursor));
+      // 行值比较实现 keyset：(created_at, git_ref) < (上一页末行)。git_ref 作 tiebreaker 防同时刻批量插入跳行。
+      // 关键：游标里的 created_at 来自 JS Date（毫秒精度，PG 的微秒已被截断），故 keyset 两侧都按**毫秒粒度**比较
+      //（date_trunc 到 ms）——否则同事务批量插入的同一时刻行（PG 存微秒，µs > 游标 ms）会被整组判「不小于游标」漏翻（跳页）。
+      conds.push(
+        sql`(date_trunc('milliseconds', ${chapterVersions.createdAt}), ${chapterVersions.gitRef}) < (${c}::timestamptz, ${g})`
+      );
+    }
+    const rows = await this.tx
+      .select()
+      .from(chapterVersions)
+      .where(and(...conds))
+      // ORDER BY 与 keyset 同用毫秒粒度表达式：同毫秒行的次序完全由 git_ref 次级键决定（与游标一致，防跳页/重复）。
+      .orderBy(
+        sql`date_trunc('milliseconds', ${chapterVersions.createdAt}) desc`,
+        desc(chapterVersions.gitRef)
+      )
+      .limit(input.limit + 1);
+    return toPage(rows, input.limit, (r): string =>
+      encodeCursor({ c: r.createdAt.toISOString(), g: r.gitRef })
+    );
   }
 }

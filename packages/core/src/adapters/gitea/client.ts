@@ -24,6 +24,7 @@ import type {
   GetFileResult,
   GitContentStore
 } from "../../services/git-content-store.ts";
+import type { GitCommitMeta, GitCommitQuery, GitHistoryReader } from "../../services/git-history-reader.ts";
 import type { CreateRepoInput, GitRepoProvisioner } from "../../services/git-repo-provisioner.ts";
 
 export interface GiteaConfig {
@@ -49,6 +50,13 @@ const GiteaContentsSchema = z.object({
 const GiteaCommitResponseSchema = z.object({
   commit: z.object({ sha: z.string() }) // 新产生的 commit sha
 });
+// commits 列表（GET /commits）：每项 { sha, commit:{ message } }；只挑 listVersions/getVersion 需要的两字段。
+const GiteaCommitListSchema = z.array(
+  z.object({
+    sha: z.string(),
+    commit: z.object({ message: z.string() })
+  })
+);
 
 /**
  * 校验 Gitea 响应形态：safeParse 失败 → 抛**受控**错误（而非裸 ZodError 冒泡）。
@@ -130,7 +138,9 @@ async function fetchWithTimeout(
   }
 }
 
-export function createGiteaClient(config: Readonly<GiteaConfig>): GitRepoProvisioner & GitContentStore {
+export function createGiteaClient(
+  config: Readonly<GiteaConfig>
+): GitRepoProvisioner & GitContentStore & GitHistoryReader {
   const timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   // 规整 baseUrl：去掉末尾斜杠，避免拼出 `//api/...`。
   const base = config.baseUrl.replace(/\/+$/, "");
@@ -244,5 +254,36 @@ export function createGiteaClient(config: Readonly<GiteaConfig>): GitRepoProvisi
     return { sha: parsed.commit.sha, reused: false };
   };
 
-  return { createRepo, getFile, commitFile };
+  const listCommits = async (
+    gitRepoPath: string,
+    filePath: string,
+    query: Readonly<GitCommitQuery>
+  ): Promise<readonly GitCommitMeta[]> => {
+    const repoName = extractRepoName(gitRepoPath);
+    // URLSearchParams 构造 query（编码规范：URL 用 URLSearchParams，不手拼）：sha=历史起点 / path=按文件过滤 / limit=上限。
+    const params = new URLSearchParams({
+      sha: query.ref,
+      path: filePath,
+      limit: String(query.limit)
+    });
+    const url = `${base}/api/v1/repos/${encodeURIComponent(config.org)}/${encodeURIComponent(repoName)}/commits?${params.toString()}`;
+    const response = await fetchWithTimeout(url, { method: "GET", headers: authJsonHeaders() }, timeoutMs);
+    if (response.status === 404) {
+      // 仓/文件/ref 不存在 → 端口契约返回空数组（service 据 PG 行是否存在决定 not_found 语义）。不读 body，主动丢弃。
+      await discardBody(response);
+      return [];
+    }
+    if (!response.ok) {
+      const detail = await safeReadText(response);
+      throw new Error(`Gitea listCommits 失败：status=${response.status} repo=${repoName} path=${filePath}`, {
+        cause: detail
+      });
+    }
+    const raw: unknown = await response.json();
+    const parsed = parseGitea(GiteaCommitListSchema, raw, `listCommits ${repoName}/${filePath}`);
+    // 只外露 {sha, message}：commit.message 是 git 权威文案（D5），与 PG 版本行的 source/author 互补。
+    return parsed.map((item) => ({ sha: item.sha, message: item.commit.message }));
+  };
+
+  return { createRepo, getFile, commitFile, listCommits };
 }

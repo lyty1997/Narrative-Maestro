@@ -7,6 +7,8 @@
  *      ⑤ listChapters 按章号升序 + 跨租户项目 not_found
  *      ⑥ publish（A.11-P3，真 PG + 假 Gitea）：首发 commit+版本行+事件 / 同 key 重放 / 无变化收口 /
  *         崩溃自愈补登（§3.5-③）/ submit_for_review 迁 REVIEWING / 三类冲突 commit 前拒（无孤儿）/ 跨租户 not_found。
+ *      ⑦ 版本读（A.11-P4）：listVersions 倒序 + 拼 Gitea message + 游标分页 + 空页不调 Gitea + Gitea 不可用；
+ *         getVersion 正文+message / 未登记 sha / 跨租户 / Gitea 不可用；diffVersions 增删行 / sha 不存在。
  *         真 Gitea 端到端矩阵留 P6（#25）。
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -30,7 +32,9 @@ import type {
   CommandContext,
   CreateChapterCommand,
   DbClient,
+  GetFileResult,
   GitContentStore,
+  GitHistoryReader,
   ProjectId,
   ProjectInsert,
   PublishChapterCommand,
@@ -42,43 +46,91 @@ import type {
 import type { ChapterStatus, OperationType } from "@narrative-maestro/shared";
 import { createUuidV7 } from "@narrative-maestro/shared";
 
-// ── fake GitContentStore：内存版，镜像真 GiteaClient 的 content_hash 幂等语义（P3 用真 PG + 假 Gitea，
-// 真 Gitea 端到端留 P6/#25）。content 未变则复用既有 commit（reused=true，不计 put）；变了产生新 commit。
+// ── fake GitContentStore & GitHistoryReader：内存版，镜像真 GiteaClient（P3/P4 用真 PG + 假 Gitea，
+// 真 Gitea 端到端留 P6/#25）。相对 P3 升级：按 commit sha 存历史正文（getVersion/diff 取历史版本正文需要），
+// 维护 per-file commit 顺序（listVersions/getVersion 拼 message）。content 未变则复用既有 commit（reused=true，不计 put）。
 interface FakeGitStore {
-  readonly port: GitContentStore;
+  readonly port: GitContentStore & GitHistoryReader;
   putCount(): number; // 实际发起的「新 commit」次数（复用不计）——验「无变化不新 commit」「冲突 commit 前拒」
+  listCommitsCount(): number; // listCommits 被调次数——验「空版本页不调 Gitea」
+  setDown(down: boolean): void; // 模拟 Gitea 不可用：getFile/listCommits/commitFile 抛错 → service 映射 gitea.unavailable
 }
 function createFakeGitStore(): FakeGitStore {
-  const files = new Map<string, { content: string; blobSha: string; lastCommitSha: string }>();
+  // 每个新 commit 记一条（sha 全局唯一）：按 sha 存历史正文，支撑 getFile(ref=历史sha) / diff。
+  const commits = new Map<
+    string,
+    { repo: string; path: string; content: string; message: string; blobSha: string }
+  >();
+  const headByFile = new Map<string, string>(); // repo::path -> main HEAD sha
+  const orderByFile = new Map<string, string[]>(); // repo::path -> [sha 旧..新]（listCommits 反转成倒序）
   let puts = 0;
-  const key = (repo: string, path: string): string => `${repo}::${path}`;
-  const port: GitContentStore = {
-    getFile(repo, path) {
-      const f = files.get(key(repo, path));
-      return Promise.resolve(
-        f === undefined ? null : { content: f.content, blobSha: f.blobSha, lastCommitSha: f.lastCommitSha }
-      );
+  let listCalls = 0;
+  let down = false;
+  const fileKey = (repo: string, path: string): string => `${repo}::${path}`;
+  const ensureUp = (): void => {
+    if (down) throw new Error("fake: Gitea 不可用");
+  };
+  const readAtMain = (repo: string, path: string): GetFileResult | null => {
+    const head = headByFile.get(fileKey(repo, path));
+    if (head === undefined) return null;
+    const c = commits.get(head);
+    return c === undefined ? null : { content: c.content, blobSha: c.blobSha, lastCommitSha: head };
+  };
+  const port: GitContentStore & GitHistoryReader = {
+    getFile(repo, path, ref) {
+      ensureUp();
+      // ref="main" → 取该文件 HEAD；否则按历史 commit sha 取（getVersion/diff）。
+      if (ref === "main") return Promise.resolve(readAtMain(repo, path));
+      const c = commits.get(ref);
+      if (c === undefined) return Promise.resolve(null);
+      // sha 存在但属别的仓/文件 → 视为本文件无此版本（一仓多文件，sha 全局唯一不会撞，此判仅防御）。
+      if (c.repo !== repo || c.path !== path) return Promise.resolve(null);
+      return Promise.resolve({ content: c.content, blobSha: c.blobSha, lastCommitSha: ref });
     },
     commitFile(input) {
+      ensureUp();
       if (sha256Hex(input.content) !== input.contentHash) {
         return Promise.reject(new Error("fake: contentHash 与 content 不自洽"));
       }
-      const k = key(input.gitRepoPath, input.filePath);
-      const cur = files.get(k);
-      if (cur !== undefined && sha256Hex(cur.content) === input.contentHash) {
-        return Promise.resolve({ sha: cur.lastCommitSha, reused: true });
+      const head = readAtMain(input.gitRepoPath, input.filePath);
+      if (head !== null && sha256Hex(head.content) === input.contentHash) {
+        return Promise.resolve({ sha: head.lastCommitSha, reused: true });
       }
       puts += 1;
       const sha = sha256Hex(`commit:${String(puts)}:${input.content}`); // 64 hex，过 GitRefSchema
-      files.set(k, {
+      const k = fileKey(input.gitRepoPath, input.filePath);
+      commits.set(sha, {
+        repo: input.gitRepoPath,
+        path: input.filePath,
         content: input.content,
-        blobSha: sha256Hex(`blob:${input.content}`),
-        lastCommitSha: sha
+        message: input.message,
+        blobSha: sha256Hex(`blob:${input.content}`)
       });
+      headByFile.set(k, sha);
+      const order = orderByFile.get(k) ?? [];
+      order.push(sha);
+      orderByFile.set(k, order);
       return Promise.resolve({ sha, reused: false });
+    },
+    listCommits(repo, path, query) {
+      ensureUp();
+      listCalls += 1;
+      const order = orderByFile.get(fileKey(repo, path)) ?? [];
+      const newestFirst = [...order].reverse();
+      const start = newestFirst.indexOf(query.ref);
+      if (start < 0) return Promise.resolve([]); // ref 非本文件 commit（孤儿/边界）→ 空
+      const slice = newestFirst.slice(start, start + query.limit);
+      return Promise.resolve(slice.map((sha) => ({ sha, message: commits.get(sha)?.message ?? "" })));
     }
   };
-  return { port, putCount: () => puts };
+  return {
+    port,
+    putCount: () => puts,
+    listCommitsCount: () => listCalls,
+    setDown: (value) => {
+      down = value;
+    }
+  };
 }
 
 let client: DbClient;
@@ -100,6 +152,7 @@ beforeAll(async () => {
     withTenantTransaction: tx.withTenantTransaction,
     withIdempotentUnitOfWork,
     gitContentStore: fakeGit.port,
+    gitHistoryReader: fakeGit.port, // 同一 fake 实现两端口（镜像真 GiteaClient 的端口交集）
     toChapterSnapshot: (c): unknown => ({ id: c.id, chapter_number: c.chapterNumber, title: c.title }),
     // 版本资源快照：测试只需断言 sha/source/message 三项（真 wire mapper 在 api-projects.test.ts 覆盖）。
     toChapterVersionSnapshot: (r): unknown => ({
@@ -243,6 +296,40 @@ function pubCmd(
     commitMessage: over.commitMessage ?? "[author] edit: 测试",
     submitForReview: over.submitForReview ?? false
   };
+}
+
+// 发布一个新版本（P4 读测试用）：读现状 → saveDraft(content) → publish，自动用当前 revision/draft_revision/git_ref，
+// 返回新版本 sha。串行调用即可堆出多版本（每版内容不同 → 不同 sha → 新 commit）。
+async function publishContent(
+  ctx: TenantContext,
+  chapterId: ChapterId,
+  content: string,
+  message: string
+): Promise<string> {
+  const before = await mustReadChapter(ctx, chapterId);
+  const saved = await withTenantTransaction(ctx, (db) =>
+    db.chapters.saveDraft({
+      chapterId,
+      draftContentTemp: content,
+      expectedDraftRevision: before.draftRevision,
+      draftSessionId: createUuidV7()
+    })
+  );
+  const out = await service.publish(
+    ctx,
+    mkReq(),
+    {
+      chapterId,
+      chapterRevision: before.revision,
+      draftRevision: saved.draftRevision,
+      baseGitRef: before.gitRef,
+      commitMessage: message,
+      submitForReview: false
+    },
+    mkOpts("chapter.publish")
+  );
+  if (out.replayed) throw new Error("期望首次执行");
+  return out.result.version.gitRef;
 }
 
 describe("A.08 ChapterService 真 PG", () => {
@@ -709,5 +796,207 @@ describe("A.08 ChapterService 真 PG", () => {
     // 同 (tenant,project,chapter,git_ref) 再插 → 23505 → 仓层翻成稳定冲突码（service 再转 DomainError 对外 409）。
     await expect(insertOnce()).rejects.toBeInstanceOf(RepositoryConflictError);
     await expect(insertOnce()).rejects.toMatchObject({ code: "chapter.git_ref_conflict" });
+  });
+
+  // ── A.11-P4 版本读 ──────────────────────────────────────────────────────────
+  it("listVersions：多版本 created_at 倒序 + 拼 Gitea commit message + 游标分页", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const created = await service.createChapter(
+      ctx,
+      mkReq(),
+      mkCmd(projectId, 1, "第一章"),
+      mkOpts("chapter.create")
+    );
+    if (created.replayed) throw new Error("应首次执行");
+    const chapterId = created.result.id;
+    // 串行发三版（内容各异 → 三个不同 commit），记录 sha → message 期望。
+    const sha1 = await publishContent(ctx, chapterId, "正文 v1", "[author] edit: m1");
+    const sha2 = await publishContent(ctx, chapterId, "正文 v2", "[author] edit: m2");
+    const sha3 = await publishContent(ctx, chapterId, "正文 v3", "[author] edit: m3");
+
+    const all = await service.listVersions(ctx, chapterId, { limit: 50 });
+    // 倒序：最新（v3）在前；message 由 Gitea 按 sha 拼装（D5）。
+    expect(all.items.map((i) => i.version.gitRef)).toEqual([sha3, sha2, sha1]);
+    expect(all.items.map((i) => i.commitMessage)).toEqual([
+      "[author] edit: m3",
+      "[author] edit: m2",
+      "[author] edit: m1"
+    ]);
+    expect(all.items.every((i) => i.version.source === "author")).toBe(true);
+
+    // 游标分页：每页 2 条 → 第一页 [v3,v2] + nextCursor，第二页 [v1]。
+    const page1 = await service.listVersions(ctx, chapterId, { limit: 2 });
+    expect(page1.items.map((i) => i.version.gitRef)).toEqual([sha3, sha2]);
+    expect(page1.nextCursor).not.toBeNull();
+    const cursor = page1.nextCursor;
+    if (cursor === null) throw new Error("应有 nextCursor");
+    const page2 = await service.listVersions(ctx, chapterId, { limit: 2, cursor });
+    expect(page2.items.map((i) => i.version.gitRef)).toEqual([sha1]);
+    expect(page2.items[0]?.commitMessage).toBe("[author] edit: m1");
+  });
+
+  it("listVersions：无版本 → 空列表，且不调 Gitea（listCommits 零调用）", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const created = await service.createChapter(
+      ctx,
+      mkReq(),
+      mkCmd(projectId, 1, "第一章"),
+      mkOpts("chapter.create")
+    );
+    if (created.replayed) throw new Error("应首次执行");
+    const before = fakeGit.listCommitsCount();
+    const page = await service.listVersions(ctx, created.result.id, { limit: 50 });
+    expect(page.items).toEqual([]);
+    expect(page.nextCursor).toBeNull();
+    expect(fakeGit.listCommitsCount()).toBe(before); // 空页不碰 Gitea
+  });
+
+  it("listVersions：有版本但 Gitea 不可用 → gitea.unavailable", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const { chapterId } = await seedChapterWithDraft(ctx, projectId, 1, "正文");
+    await service.publish(ctx, mkReq(), pubCmd({ chapterId }), mkOpts("chapter.publish"));
+    fakeGit.setDown(true);
+    try {
+      await expect(service.listVersions(ctx, chapterId, { limit: 50 })).rejects.toMatchObject({
+        code: "gitea.unavailable"
+      });
+    } finally {
+      fakeGit.setDown(false); // 复位：共享 fakeGit 实例，勿污染后续用例
+    }
+  });
+
+  it("getVersion：取正文 + message；未登记 sha / 跨租户 / Gitea 不可用", async () => {
+    const ctxA = await seedTenant();
+    const ctxB = await seedTenant();
+    const projectId = await seedProject(ctxA);
+    const created = await service.createChapter(
+      ctxA,
+      mkReq(),
+      mkCmd(projectId, 1, "第一章"),
+      mkOpts("chapter.create")
+    );
+    if (created.replayed) throw new Error("应首次执行");
+    const chapterId = created.result.id;
+    const sha = await publishContent(ctxA, chapterId, "正文内容C", "[author] edit: mc");
+
+    const got = await service.getVersion(ctxA, chapterId, sha);
+    expect(got.version.gitRef).toBe(sha);
+    expect(got.content).toBe("正文内容C");
+    expect(got.commitMessage).toBe("[author] edit: mc");
+
+    // 未登记 sha（合法格式但无版本行）→ version_not_found（findByGitRef 兜底，commit 前不碰 Gitea）。
+    await expect(service.getVersion(ctxA, chapterId, sha256Hex("nope"))).rejects.toMatchObject({
+      code: "gitea.version_not_found"
+    });
+    // 跨租户 → chapter.not_found（RLS + service 双保险）。
+    await expect(service.getVersion(ctxB, chapterId, sha)).rejects.toMatchObject({
+      code: "chapter.not_found"
+    });
+    // 版本已登记但 Gitea 不可用 → gitea.unavailable。
+    fakeGit.setDown(true);
+    try {
+      await expect(service.getVersion(ctxA, chapterId, sha)).rejects.toMatchObject({
+        code: "gitea.unavailable"
+      });
+    } finally {
+      fakeGit.setDown(false);
+    }
+  });
+
+  it("diffVersions：两版 unified diff 增删行；sha 不存在 → version_not_found", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const created = await service.createChapter(
+      ctx,
+      mkReq(),
+      mkCmd(projectId, 1, "第一章"),
+      mkOpts("chapter.create")
+    );
+    if (created.replayed) throw new Error("应首次执行");
+    const chapterId = created.result.id;
+    const base = await publishContent(ctx, chapterId, "line1\nline2\n", "[author] edit: v1");
+    const head = await publishContent(ctx, chapterId, "line1\nline2 changed\nline3\n", "[author] edit: v2");
+
+    const diff = await service.diffVersions(ctx, chapterId, base, head);
+    expect(diff.baseSha).toBe(base);
+    expect(diff.headSha).toBe(head);
+    expect(diff.truncated).toBe(false);
+    // 精确锁（toBe，非 >=）：line1\nline2 → line1\nline2 changed\nline3 = +2(line2 changed/line3) / -1(line2)。
+    // 端到端唯一跑真算法的锁，松到只抓「归零」的 >= 会放过偏多/偏少回归（review P2）。
+    expect(diff.addedLines).toBe(2);
+    expect(diff.removedLines).toBe(1);
+    expect(diff.diffUnified).toContain("line2 changed");
+
+    // 任一 sha 不存在（Gitea 取不到正文）→ version_not_found。
+    await expect(service.diffVersions(ctx, chapterId, base, sha256Hex("nope"))).rejects.toMatchObject({
+      code: "gitea.version_not_found"
+    });
+  });
+
+  it("getVersion：PG 有版本行但 Gitea 取不到正文（commit GC / ref 失效）→ gitea.version_not_found", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const { chapterId } = await seedChapterWithDraft(ctx, projectId, 1, "正文");
+    // 直接登记一个版本行，其 git_ref 从未 commit 进 fake Gitea（模拟 commit 被 GC / ref 失效的残留登记）。
+    const orphanSha = sha256Hex("registered-but-no-gitea-blob");
+    await withTenantTransaction(ctx, (db) =>
+      db.chapterVersions.insertVersion({
+        id: createUuidV7(),
+        tenantId: ctx.tenantId,
+        projectId,
+        chapterId,
+        gitRef: orphanSha,
+        source: "author",
+        note: null,
+        createdByUserId: ctx.userId
+      })
+    );
+    // findByGitRef 命中（登记在册）→ 放行到事务外 getFile → 返 null（Gitea 无此 blob）→ file===null 分支。
+    // 区别于「未登记 sha」用例（那条在 findByGitRef===null 兜底，commit 前不碰 Gitea）。
+    await expect(service.getVersion(ctx, chapterId, orphanSha)).rejects.toMatchObject({
+      code: "gitea.version_not_found"
+    });
+  });
+
+  it("listVersions keyset tiebreaker：同事务多版本 created_at 全等 → 分页跨页不重不漏（git_ref 次级键）", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const created = await service.createChapter(
+      ctx,
+      mkReq(),
+      mkCmd(projectId, 1, "第一章"),
+      mkOpts("chapter.create")
+    );
+    if (created.replayed) throw new Error("应首次执行");
+    const chapterId = created.result.id;
+    // 同一事务插 3 行：now() 在单事务内恒定 → created_at 全等，排序 / 游标只能靠 git_ref 次级键决定次序。
+    const shas = ["aaaa", "bbbb", "cccc"].map((s) => sha256Hex(s));
+    await withTenantTransaction(ctx, async (db) => {
+      for (const gitRef of shas) {
+        await db.chapterVersions.insertVersion({
+          id: createUuidV7(),
+          tenantId: ctx.tenantId,
+          projectId,
+          chapterId,
+          gitRef,
+          source: "author",
+          note: null,
+          createdByUserId: ctx.userId
+        });
+      }
+    });
+    // limit=2 翻两页：拼接必须 == 全集（无重无漏）——keyset 不变量，不依赖 PG 排序与 JS sort 一致（避开 collation 假设）。
+    const page1 = await service.listVersions(ctx, chapterId, { limit: 2 });
+    expect(page1.items.length).toBe(2);
+    expect(page1.nextCursor).not.toBeNull();
+    const cursor = page1.nextCursor;
+    if (cursor === null) throw new Error("应有 nextCursor");
+    const page2 = await service.listVersions(ctx, chapterId, { limit: 2, cursor });
+    const got = [...page1.items, ...page2.items].map((i) => i.version.gitRef);
+    expect(new Set(got).size).toBe(3); // 跨页无重复
+    expect([...got].sort()).toEqual([...shas].sort()); // 集合相等 → 无遗漏（若退化为只比 created_at 会重/漏）
   });
 });

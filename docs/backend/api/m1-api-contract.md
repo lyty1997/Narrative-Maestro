@@ -1090,13 +1090,13 @@ M1 只支持更新节点文本、标题、同级排序与 metadata；复杂拖�
 
 **Response `200`**：`ChapterVersionContentResource`，包含 `content_markdown`。
 
-**Errors**：`chapter.not_found`、`gitea.version_not_found`。
+**Errors**：`chapter.not_found`、`gitea.version_not_found`、`gitea.unavailable`。
 
 #### GET `/api/v1/chapters/{chapter_id}/diff?base={sha}&head={sha}`
 
 **Response `200`**：`ChapterDiffResource`。
 
-**Errors**：`chapter.not_found`、`gitea.version_not_found`。
+**Errors**：`chapter.not_found`、`gitea.version_not_found`、`gitea.unavailable`。
 
 #### POST `/api/v1/chapters/{chapter_id}/revert`
 

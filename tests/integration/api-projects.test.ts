@@ -11,6 +11,9 @@ import type {
   ChapterPublishResult,
   ChapterRecord,
   ChapterService,
+  ChapterVersionContent,
+  ChapterVersionDiff,
+  ChapterVersionListItem,
   ProjectRecord,
   ProjectService,
   TenantRecord,
@@ -106,6 +109,9 @@ function buildApp(over: { project?: Partial<ProjectService>; chapter?: Partial<C
     getChapter: reject,
     listChapters: reject,
     publish: reject,
+    listVersions: reject,
+    getVersion: reject,
+    diffVersions: reject,
     ...over.chapter
   };
   return createApp({ authService: fakeAuthService, projectService, chapterService, config });
@@ -463,5 +469,140 @@ describe("A.08 业务路由", () => {
     expect(res.status).toBe(503);
     const body: unknown = await res.json();
     expect(body).toMatchObject({ error_code: "gitea.unavailable" });
+  });
+
+  // ── A.11-P4 版本读路由 ──────────────────────────────────────────────────────
+  const SHA2 = "abcdef1234567890abcdef1234567890abcdef12";
+
+  it("GET /chapters/{id}/versions → 200 列表 envelope（ChapterVersionResource[] + page meta）", async () => {
+    const item: ChapterVersionListItem = {
+      version: fakePublishResult.version,
+      commitMessage: "[author] edit: m1"
+    };
+    const app = buildApp({
+      chapter: { listVersions: () => Promise.resolve({ items: [item], nextCursor: "Y3Vyc29yLTE" }) }
+    });
+    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/versions`, { headers: readHeaders });
+    expect(res.status).toBe(200);
+    const body: unknown = await res.json();
+    expect(body).toMatchObject({
+      data: [
+        {
+          sha: SHA,
+          chapter_id: CHAPTER_ID,
+          source: "author",
+          message: "[author] edit: m1",
+          author_user_id: fakeUser.id
+        }
+      ],
+      page: { next_cursor: "Y3Vyc29yLTE", has_more: true }
+    });
+  });
+
+  it("GET /chapters/{id}/versions?limit=80 → clamp 到 50（契约 §7.5 上限，不放宽到全局 100）", async () => {
+    let seenLimit = 0;
+    const app = buildApp({
+      chapter: {
+        listVersions: (_ctx, _chapterId, query) => {
+          seenLimit = query.limit;
+          return Promise.resolve({ items: [], nextCursor: null });
+        }
+      }
+    });
+    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/versions?limit=80`, {
+      headers: readHeaders
+    });
+    expect(res.status).toBe(200);
+    expect(seenLimit).toBe(50); // 80 被 clamp 到版本列表上限 50，而非全局缺省 100
+  });
+
+  it("GET /chapters/{id}/versions service 抛 gitea.unavailable → 503", async () => {
+    const app = buildApp({
+      chapter: {
+        listVersions: () => Promise.reject(new DomainError("gitea.unavailable", { idempotencyFinal: false }))
+      }
+    });
+    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/versions`, { headers: readHeaders });
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ error_code: "gitea.unavailable" });
+  });
+
+  it("GET /chapters/{id}/versions/{sha} → 200 ChapterVersionContentResource（含 content_markdown）", async () => {
+    const content: ChapterVersionContent = {
+      version: fakePublishResult.version,
+      content: "第一章正文内容",
+      commitMessage: "[author] edit: m1"
+    };
+    const app = buildApp({ chapter: { getVersion: () => Promise.resolve(content) } });
+    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/versions/${SHA}`, { headers: readHeaders });
+    expect(res.status).toBe(200);
+    const body: unknown = await res.json();
+    expect(body).toMatchObject({
+      data: {
+        sha: SHA,
+        chapter_id: CHAPTER_ID,
+        content_markdown: "第一章正文内容",
+        message: "[author] edit: m1"
+      }
+    });
+  });
+
+  it("GET /chapters/{id}/versions/{sha} service 抛 version_not_found → 404", async () => {
+    const app = buildApp({
+      chapter: {
+        getVersion: () =>
+          Promise.reject(
+            new DomainError("gitea.version_not_found", { params: { chapter_id: CHAPTER_ID, sha: SHA } })
+          )
+      }
+    });
+    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/versions/${SHA}`, { headers: readHeaders });
+    expect(res.status).toBe(404);
+    expect(await res.json()).toMatchObject({ error_code: "gitea.version_not_found" });
+  });
+
+  it("GET /chapters/{id}/diff?base&head → 200 ChapterDiffResource", async () => {
+    const diff: ChapterVersionDiff = {
+      chapterId: CHAPTER_ID,
+      baseSha: SHA,
+      headSha: SHA2,
+      diffUnified: "@@ -1 +1 @@\n-旧\n+新\n",
+      addedLines: 1,
+      removedLines: 1,
+      truncated: false
+    };
+    const app = buildApp({ chapter: { diffVersions: () => Promise.resolve(diff) } });
+    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/diff?base=${SHA}&head=${SHA2}`, {
+      headers: readHeaders
+    });
+    expect(res.status).toBe(200);
+    const body: unknown = await res.json();
+    expect(body).toMatchObject({
+      data: {
+        chapter_id: CHAPTER_ID,
+        base_sha: SHA,
+        head_sha: SHA2,
+        stats: { added_lines: 1, removed_lines: 1 },
+        diff_truncated: false
+      }
+    });
+  });
+
+  it("GET /chapters/{id}/diff 缺 head → 400 request.validation_failed（service 不被调）", async () => {
+    const app = buildApp(); // diffVersions 默认 reject：被调到即测试失败
+    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/diff?base=${SHA}`, {
+      headers: readHeaders
+    });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error_code: "request.validation_failed" });
+  });
+
+  it("GET /chapters/{id}/diff base 非法 git ref → 400（service 不被调）", async () => {
+    const app = buildApp();
+    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/diff?base=xx&head=${SHA}`, {
+      headers: readHeaders
+    });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error_code: "request.validation_failed" });
   });
 });

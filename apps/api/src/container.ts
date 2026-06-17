@@ -64,6 +64,8 @@ export async function buildContainer(
     withIdempotentUnitOfWork,
     // publish 钩子用同一 GiteaClient 的 GitContentStore 面（读草稿对应文件 + 幂等 commit）。
     gitContentStore: giteaClient,
+    // 版本读（A.11-P4）用同一 GiteaClient 的 GitHistoryReader 面（取 commit message）。
+    gitHistoryReader: giteaClient,
     toChapterSnapshot: chapterRecordToResource,
     // publish 结果 → ChapterVersionResource（幂等快照 + 首次响应同一份映射）。
     toChapterVersionSnapshot: chapterPublishResultToVersionResource

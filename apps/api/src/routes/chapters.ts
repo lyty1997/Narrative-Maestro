@@ -9,20 +9,41 @@
  * DomainError（not_found / *_conflict / gitea.unavailable）由全局 onError 翻译（沿用「子 app 抛错父中间件 catch 不到」修法）。
  */
 import { Hono } from "hono";
+import type { Context } from "hono";
 
 import type { PublishChapterCommand } from "@narrative-maestro/core";
 import { ChapterPublishRequestSchema } from "@narrative-maestro/shared";
 
+import { AppError } from "../lib/app-error.ts";
 import { requireCommandContext } from "../lib/idempotency.ts";
 import { parseJsonBody } from "../lib/parse.ts";
-import { ok, replayResponse } from "../lib/response.ts";
-import { requireUuidParam } from "../lib/route-helpers.ts";
+import { ok, okList, replayResponse } from "../lib/response.ts";
+import { parsePageQuery, requireUuidParam, toPageMeta } from "../lib/route-helpers.ts";
 import {
   chapterPublishResultToVersionResource,
-  chapterRecordToResource
+  chapterRecordToResource,
+  chapterVersionContentToResource,
+  chapterVersionDiffToResource,
+  chapterVersionListItemToResource
 } from "../lib/wire/chapter-mapper.ts";
 import type { BusinessRouteDeps } from "./projects.ts";
 import type { AppEnv } from "../types.ts";
+
+// 版本列表每页上限（契约 m1-api-contract §7.5：默认 20、最大 50），覆盖 parsePageQuery 缺省的 100。
+const VERSIONS_MAX_LIMIT = 50;
+
+// 版本 sha / diff base·head 的轻量校验（git ref：7-64 位字母数字，对齐 shared GitRefSchema 长度口径）。
+// 格式不合法 → request.validation_failed(400)，避免把空串 / 垃圾透传给 Gitea 拿到错位的 503。
+const GIT_REF_RE = /^[A-Za-z0-9]{7,64}$/;
+function requireGitRef(c: Context<AppEnv>, value: string | undefined, field: string): string {
+  if (value === undefined || !GIT_REF_RE.test(value)) {
+    throw new AppError("request.validation_failed", {
+      params: { field },
+      logMessage: `版本 ref 参数 ${field} 非法 git ref：${value ?? "<undefined>"}`
+    });
+  }
+  return value;
+}
 
 export function createChapterRoutes(deps: Readonly<BusinessRouteDeps>): Hono<AppEnv> {
   const routes = new Hono<AppEnv>();
@@ -57,6 +78,39 @@ export function createChapterRoutes(deps: Readonly<BusinessRouteDeps>): Hono<App
       return replayResponse(c, outcome.responseBody, outcome.responseStatus);
     }
     return ok(c, chapterPublishResultToVersionResource(outcome.result), 201);
+  });
+
+  // GET /api/v1/chapters/{chapterId}/versions：版本列表（cursor 分页）。PG 行权威 + Gitea 拼 message（D5）。
+  // 读端点不走幂等/CSRF；service 先校验章节属租户（chapter.not_found），Gitea 不可用 → gitea.unavailable。
+  routes.get("/:chapterId/versions", async (c) => {
+    const ctx = c.get("tenantContext");
+    const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found");
+    // 版本列表上限 50（契约 §7.5），覆盖 parsePageQuery 缺省的 100。
+    const { query, cursor } = parsePageQuery(c, VERSIONS_MAX_LIMIT);
+    const page = await deps.chapterService.listVersions(ctx, chapterId, query);
+    const items = page.items.map(chapterVersionListItemToResource);
+    return okList(c, items, toPageMeta(page.nextCursor, query.limit, cursor));
+  });
+
+  // GET /api/v1/chapters/{chapterId}/versions/{sha}：读指定版本正文（ChapterVersionContentResource）。
+  // sha 非已登记版本 / Gitea 取不到正文 → gitea.version_not_found(404)。sha 由 service findByGitRef 兜底，无需路由校验。
+  routes.get("/:chapterId/versions/:sha", async (c) => {
+    const ctx = c.get("tenantContext");
+    const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found");
+    const sha = c.req.param("sha"); // 路由已匹配，必有值
+    const content = await deps.chapterService.getVersion(ctx, chapterId, sha);
+    return ok(c, chapterVersionContentToResource(content));
+  });
+
+  // GET /api/v1/chapters/{chapterId}/diff?base={sha}&head={sha}：两版 unified diff（TS 端算，D11）。
+  // base/head 必填且须为合法 git ref（缺省/非法 → request.validation_failed 400）；任一不存在 → gitea.version_not_found。
+  routes.get("/:chapterId/diff", async (c) => {
+    const ctx = c.get("tenantContext");
+    const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found");
+    const baseSha = requireGitRef(c, c.req.query("base"), "base");
+    const headSha = requireGitRef(c, c.req.query("head"), "head");
+    const diff = await deps.chapterService.diffVersions(ctx, chapterId, baseSha, headSha);
+    return ok(c, chapterVersionDiffToResource(diff));
   });
 
   return routes;

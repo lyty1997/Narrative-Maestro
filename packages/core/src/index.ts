@@ -26,6 +26,8 @@ export * from "./services/content-hash.ts";
 export * from "./services/idempotent-uow.ts";
 export * from "./services/git-repo-provisioner.ts";
 export * from "./services/git-content-store.ts";
+export * from "./services/git-history-reader.ts";
+export * from "./services/chapter-diff.ts";
 export * from "./adapters/gitea/client.ts";
 export * from "./adapters/gitea/env.ts";
 export * from "./services/project-service.ts";

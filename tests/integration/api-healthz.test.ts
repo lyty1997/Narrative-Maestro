@@ -26,7 +26,10 @@ const stubChapterService: ChapterService = {
   createChapter: reject,
   getChapter: reject,
   listChapters: reject,
-  publish: reject
+  publish: reject,
+  listVersions: reject,
+  getVersion: reject,
+  diffVersions: reject
 };
 
 const config = loadAppConfig({ NODE_ENV: "test" });

@@ -28,8 +28,10 @@ import type { CreateChapterCommand, PublishChapterCommand } from "../domain/comm
 import type { ChapterRecord, ChapterVersionRecord } from "../domain/records.ts";
 import { DomainError } from "../errors.ts";
 import { RepositoryConflictError } from "../repositories/pg/errors.ts";
+import { computeUnifiedDiff } from "./chapter-diff.ts";
 import { sha256Hex } from "./content-hash.ts";
 import type { CommitAuthor, GitContentStore } from "./git-content-store.ts";
+import type { GitHistoryReader } from "./git-history-reader.ts";
 import { computeRequestHash } from "./request-hash.ts";
 
 // publish 目标分支（M1 仅 main，git-governance §2）。
@@ -42,6 +44,32 @@ export interface ChapterPublishResult {
   chapter: ChapterRecord;
   version: ChapterVersionRecord;
   commitMessage: string;
+}
+
+// ── 版本读 domain 结果（A.11-P4 / §5）：PG 行权威 + Gitea 取的 message/正文，apps/api 边界映射成 wire DTO ──
+
+// listVersions 列表项：PG 版本行（source/author/sha/created_at 权威）+ 该 commit 的 message（Gitea 取，D5）。
+export interface ChapterVersionListItem {
+  version: ChapterVersionRecord;
+  commitMessage: string; // Gitea commit message；映射窗口外的孤儿（M1≈0）回退空串（§5.1-2）
+}
+
+// getVersion 结果：版本元数据（PG 行）+ 正文（Gitea getFile by sha）+ message。
+export interface ChapterVersionContent {
+  version: ChapterVersionRecord;
+  content: string;
+  commitMessage: string;
+}
+
+// diffVersions 结果：两版 diff（含 chapterId 便于 mapper 1:1 映射 ChapterDiffResource）。
+export interface ChapterVersionDiff {
+  chapterId: ChapterId;
+  baseSha: string;
+  headSha: string;
+  diffUnified: string;
+  addedLines: number;
+  removedLines: number;
+  truncated: boolean;
 }
 
 // 外部副作用钩子（§4.1）产出：commit SHA + 幂等判据 + 写事件所需的派生量，透传给 tx2。
@@ -73,6 +101,23 @@ export interface ChapterService {
     command: PublishChapterCommand,
     opts: CommandContext
   ): Promise<IdempotentOutcome<ChapterPublishResult>>;
+  // 版本读（A.11-P4 / §5）：均先校验章节属租户（chapter.not_found），再在 PG 事务外调 Gitea 组装。
+  // 列表：PG keyset 分页（权威）+ Gitea 拼 message；Gitea 不可用 → gitea.unavailable。空页不调 Gitea。
+  listVersions(
+    ctx: TenantContext,
+    chapterId: ChapterId,
+    query: PageQuery
+  ): Promise<Page<ChapterVersionListItem>>;
+  // 单版本正文：PG findByGitRef 取元数据 + Gitea getFile 取正文 + listCommits 取 message。
+  // 版本未登记 / Gitea 取不到正文 → gitea.version_not_found；网络/5xx → gitea.unavailable。
+  getVersion(ctx: TenantContext, chapterId: ChapterId, sha: string): Promise<ChapterVersionContent>;
+  // 两版 diff：取两版正文在 TS 端算 unified（D11）；任一 sha 不存在 → gitea.version_not_found。
+  diffVersions(
+    ctx: TenantContext,
+    chapterId: ChapterId,
+    baseSha: string,
+    headSha: string
+  ): Promise<ChapterVersionDiff>;
 }
 
 export interface ChapterServiceDeps {
@@ -80,6 +125,8 @@ export interface ChapterServiceDeps {
   readonly withIdempotentUnitOfWork: WithIdempotentUnitOfWork;
   // 章节正文读/幂等提交端口（A.11-P2）：publish 钩子注入真 GiteaClient（同实例亦实现 GitRepoProvisioner）。
   readonly gitContentStore: GitContentStore;
+  // commit 历史读端口（A.11-P4）：listVersions/getVersion 取 commit message 用（同实例 GiteaClient）。
+  readonly gitHistoryReader: GitHistoryReader;
   // domain ChapterRecord → JSON-safe 资源快照（A.08 路由注入真实 wire mapper；core 不 import wire DTO）。
   readonly toChapterSnapshot: (chapter: ChapterRecord) => unknown;
   // publish 结果 → ChapterVersionResource 快照（边界注入；幂等重放与首次响应用同一份映射，core 不 import wire DTO）。
@@ -128,6 +175,21 @@ function classifyPublishConflict(
 function chapterTransitionAllowed(from: ChapterStatus, to: ChapterStatus): boolean {
   const allowed: readonly ChapterStatus[] = ALLOWED_CHAPTER_TRANSITIONS[from];
   return allowed.includes(to);
+}
+
+// listVersions 取 message 时 Gitea commit 拉取的孤儿缓冲（§5.1-2）：以本页最新 sha 为起点多拉几条，
+// 容忍 §3.5-④ 残留的未登记孤儿 commit（M1≈0）夹在本页 sha 之间挤占窗口。落映射窗口外的 sha → message 回退空串。
+const VERSION_MESSAGE_FETCH_BUFFER = 10;
+
+// Gitea 读调用统一错误包装：端口在网络/5xx 抛裸 Error → 翻成 gitea.unavailable(503)；
+// 返回值原样透传（含 null，由调用方区分「不存在」与「不可用」）。DomainError 直接冒泡（不二次包装）。
+async function callGitea<T>(label: string, fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (err instanceof DomainError) throw err;
+    throw new DomainError("gitea.unavailable", { message: label, cause: err });
+  }
 }
 
 export function createChapterService(deps: Readonly<ChapterServiceDeps>): ChapterService {
@@ -415,6 +477,122 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
           return { chapter: finalChapter, version, commitMessage: command.commitMessage };
         }
       );
+    },
+
+    async listVersions(ctx, chapterId, query) {
+      // ① 短租户事务：校验章节属租户（not_found）+ 取建仓路径/章节号 + PG 版本分页（分页权威，§5.1-2）。
+      const read = await deps.withTenantTransaction(ctx, async (tx) => {
+        const chapter = await tx.chapters.findChapterById(chapterId);
+        if (chapter?.deletedAt !== null) {
+          throw new DomainError("chapter.not_found", { params: { chapter_id: chapterId } });
+        }
+        const project = await tx.projects.findProjectById(chapter.projectId);
+        if (project?.deletedAt !== null) {
+          // 项目软删 / 不存在 → 章节版本不可读（按 not_found 统一对外）。
+          throw new DomainError("chapter.not_found", { params: { chapter_id: chapterId } });
+        }
+        const page = await tx.chapterVersions.listVersions(chapterId, query);
+        return { page, gitRepoPath: project.gitRepoPath, chapterNumber: chapter.chapterNumber };
+      });
+      // ② 空页不调 Gitea（无版本 → 无 message 可取，避免无谓的 gitea.unavailable 噪声）。
+      if (read.page.items.length === 0) {
+        return { items: [], nextCursor: read.page.nextCursor };
+      }
+      // ③ 事务外取 message：以本页最新 sha 为历史起点拉 commit（深页也正确），建 sha→message 映射回填。
+      const filePath = buildChapterFilePath(read.chapterNumber);
+      // items 非空（②已判），?. ?? 仅为 noUncheckedIndexedAccess 类型收窄；回退值实际不可达。
+      const firstSha = read.page.items[0]?.gitRef ?? PUBLISH_BRANCH;
+      const commits = await callGitea("listVersions commits", () =>
+        deps.gitHistoryReader.listCommits(read.gitRepoPath, filePath, {
+          ref: firstSha,
+          limit: read.page.items.length + VERSION_MESSAGE_FETCH_BUFFER
+        })
+      );
+      const messageBySha = new Map(commits.map((commit) => [commit.sha, commit.message]));
+      const items = read.page.items.map((version) => ({
+        version,
+        // 落映射窗口外的孤儿（M1≈0）→ 空串，权威 message 仍可由 GET /versions/{sha} 自纠（§5.1-2）。
+        commitMessage: messageBySha.get(version.gitRef) ?? ""
+      }));
+      return { items, nextCursor: read.page.nextCursor };
+    },
+
+    async getVersion(ctx, chapterId, sha) {
+      // ① 短租户事务：校验章节 + 取版本行（未登记 → version_not_found）+ 建仓路径/章节号。
+      const read = await deps.withTenantTransaction(ctx, async (tx) => {
+        const chapter = await tx.chapters.findChapterById(chapterId);
+        if (chapter?.deletedAt !== null) {
+          throw new DomainError("chapter.not_found", { params: { chapter_id: chapterId } });
+        }
+        const version = await tx.chapterVersions.findByGitRef(chapterId, sha);
+        if (version === null) {
+          // 该 sha 不是本章节已登记版本 → 版本不存在（对齐 §5 / 契约错误面 gitea.version_not_found）。
+          throw new DomainError("gitea.version_not_found", { params: { chapter_id: chapterId, sha } });
+        }
+        const project = await tx.projects.findProjectById(chapter.projectId);
+        if (project?.deletedAt !== null) {
+          throw new DomainError("chapter.not_found", { params: { chapter_id: chapterId } });
+        }
+        return { version, gitRepoPath: project.gitRepoPath, chapterNumber: chapter.chapterNumber };
+      });
+      // ② 事务外取正文（getFile by sha；null=404 → version_not_found，区别于抛错的 unavailable）。
+      const filePath = buildChapterFilePath(read.chapterNumber);
+      const file = await callGitea("getVersion getFile", () =>
+        deps.gitContentStore.getFile(read.gitRepoPath, filePath, sha)
+      );
+      if (file === null) {
+        // PG 有版本行但 Gitea 取不到正文（commit GC / ref 失效）→ 版本不存在。
+        throw new DomainError("gitea.version_not_found", { params: { chapter_id: chapterId, sha } });
+      }
+      // ③ 取该 commit 的 message（ref=sha, limit 1）；取不到回退空串（极罕见，正文已拿到不致命）。
+      const commits = await callGitea("getVersion listCommits", () =>
+        deps.gitHistoryReader.listCommits(read.gitRepoPath, filePath, { ref: sha, limit: 1 })
+      );
+      return { version: read.version, content: file.content, commitMessage: commits[0]?.message ?? "" };
+    },
+
+    async diffVersions(ctx, chapterId, baseSha, headSha) {
+      // ① 短租户事务：校验章节属租户 + 取建仓路径/章节号（diff 不要求 sha 已登记，按 Gitea 是否有正文判定）。
+      const read = await deps.withTenantTransaction(ctx, async (tx) => {
+        const chapter = await tx.chapters.findChapterById(chapterId);
+        if (chapter?.deletedAt !== null) {
+          throw new DomainError("chapter.not_found", { params: { chapter_id: chapterId } });
+        }
+        const project = await tx.projects.findProjectById(chapter.projectId);
+        if (project?.deletedAt !== null) {
+          throw new DomainError("chapter.not_found", { params: { chapter_id: chapterId } });
+        }
+        return { gitRepoPath: project.gitRepoPath, chapterNumber: chapter.chapterNumber };
+      });
+      // ② 事务外并行取两版正文。任一 null（404）→ version_not_found；任一抛错 → unavailable（Promise.all 短路）。
+      const filePath = buildChapterFilePath(read.chapterNumber);
+      const [baseFile, headFile] = await callGitea("diffVersions getFile", () =>
+        Promise.all([
+          deps.gitContentStore.getFile(read.gitRepoPath, filePath, baseSha),
+          deps.gitContentStore.getFile(read.gitRepoPath, filePath, headSha)
+        ])
+      );
+      if (baseFile === null) {
+        throw new DomainError("gitea.version_not_found", {
+          params: { chapter_id: chapterId, sha: baseSha }
+        });
+      }
+      if (headFile === null) {
+        throw new DomainError("gitea.version_not_found", {
+          params: { chapter_id: chapterId, sha: headSha }
+        });
+      }
+      // ③ TS 端算 unified diff（D11）：标签用两版 sha 便于排障；增删行取截断前全量。
+      const diff = computeUnifiedDiff(baseFile.content, headFile.content, baseSha, headSha);
+      return {
+        chapterId,
+        baseSha,
+        headSha,
+        diffUnified: diff.diffUnified,
+        addedLines: diff.addedLines,
+        removedLines: diff.removedLines,
+        truncated: diff.truncated
+      };
     }
   };
 }

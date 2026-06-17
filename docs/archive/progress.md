@@ -2618,3 +2618,33 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **门禁**：`pnpm verify` 123 单元（api-projects 22）+ `pnpm test:db` 74 集成（chapter-service 16：首发/重放/无变化收口/崩溃自愈/submit_for_review 正反/无变化+submit/change_size 符号/三冲突 commit前拒/跨租户/insertVersion 冲突）全绿。
 
 **遗留**：① dev 待提交（P3 全部改动未 commit）。② **review #7 不在 P3 修**：`chapter.created` 事件 payload 漏 `chapter_id`（A.08 既有代码、出 P3 范围；id 已在 entity_ref，spec §4.1 catalog 本身不自洽——留 follow-up，倾向更新 catalog）。③ P3 用真 PG + 假 Gitea，真 Gitea 端到端矩阵留 **P6（#25）**。下一步按 DAG 解锁 **P4（#23 版本读 list/getVersion/diff）+ P5（#24 revert）**。
+
+---
+
+## 2026-06-17 A.11-P4（#23）版本读切片落地 + 对抗评审收口（dev 待提交）
+
+**主题**：`ChapterService.listVersions / getVersion / diffVersions` 三读方法 + `GET /versions`、`/versions/{sha}`、`/diff` 三路由真实现。版本列表 = PG 行（source/author/sha/created_at 权威）联 Gitea commit message（D5）；单版本正文 = PG findByGitRef + Gitea getFile；diff = 两版正文 TS 端 jsdiff 算。
+
+**落地（新增 + 改动）**：
+- core 端口：新窄端口 `GitHistoryReader.listCommits`（与 GitRepoProvisioner / GitContentStore 并列，GiteaClient 实现三端口交集）；GiteaClient `listCommits`（GET /commits?sha&path&limit，URLSearchParams，404→[]，zod 收窄）。
+- core 仓储：`ChapterVersionRepository.listVersions`（keyset 游标，`created_at desc, git_ref desc`，git_ref 次级键）。
+- core 工具：`services/chapter-diff.ts`（依赖 `diff`/jsdiff ^9 MIT 零运行时依赖）——`structuredPatch` 统计增删行 + `createTwoFilesPatch` 出 unified 文本 + 1e6 截断（增删行取截断前全量）。
+- core service：三读方法均「短租户事务读 PG（校验章节属租户）→ 事务外调 Gitea → 组装」，**不**在 Gitea HTTP 往返期间持 PG 连接；`callGitea` 统一把端口裸错翻 `gitea.unavailable`、返回值（含 null）透传由调用方判 `gitea.version_not_found`；listVersions 以本页最新 sha 为历史起点拉 commit（深页正确）+ 孤儿缓冲 + 空串回退；空版本页不调 Gitea。
+- apps/api：3 wire mapper（`versionResourceFields` 共享 + content/diff）+ container 注入 `gitHistoryReader=giteaClient` + 3 GET 路由（读不走幂等/CSRF，diff 的 base/head 走 `requireGitRef` 校验 → `request.validation_failed`，版本列表 limit 上限 50 §7.5）。
+
+**对抗复核（ultracode Workflow，4 视角 × 对抗验证，18 agent）**：14 finding，确认 11 / 剔除 3。确认项处理：
+- **P1 测试**：diff 截断路径零覆盖 → 新建 `tests/core/chapter-diff.test.ts`（纯函数单测：精确增删行 / `--`·`++` 行回归 / 1e6 截断且统计取全量 / identical）。
+- **P2 正确性**：`computeUnifiedDiff` 旧「文本前缀 + 三连号排除」对以 `--`/`++` 开头的正文行（markdown 水平线 `---`、front-matter `---`/TOML `+++`）系统性少计 → 改走 `structuredPatch` 的 hunk.lines（无文件头歧义）。
+- **P2 契约**：版本列表 limit clamp 偏离 §7.5（全局 100 vs 声明 50）→ `parsePageQuery(c, maxLimit?)` 参数化，/versions 传 50 + 路由测试锁。
+- **P2 测试**：getVersion「PG 有行但 Gitea 取不到正文（file===null）」分支补测；diff 增删行断言 `toBeGreaterThanOrEqual` → `toBe` 精确锁。
+- **P3 文档**：/versions/{sha}、/diff 的错误面补 `gitea.unavailable`（m1-api-contract §7.5 + chapter-publish-spec §5）。
+- **P3 测试 + 真 bug（bonus）**：补 keyset tiebreaker 测试（同事务多版本 created_at 全等），**暴露并修复**真精度 bug——游标 created_at 来自 JS Date（毫秒），PG 存微秒，同毫秒批量行因 µs>游标 ms 被整组漏翻（跳页）→ keyset 两侧 `date_trunc('milliseconds', created_at)` 统一到毫秒粒度。
+
+**坑点 / 决策**：
+- diff 增删行**必须**走 structuredPatch 结构化 hunk 而非扫 unified 文本——文本里删行 `---`→`----`、增行 `++…`→`+++…` 与文件头前缀撞，三连号排除规则会少计正文行。
+- keyset 游标含时间戳时，JS Date 毫秒 vs PG 微秒精度差会让同毫秒行跳页——ORDER BY 与 keyset 谓词须用**同一** `date_trunc` 表达式统一精度。
+- getVersion 的 `file===null`（404→version_not_found）必须在 `callGitea` **外**判：callGitea 只翻「抛出」的错为 unavailable，「返回 null」透传，否则 version_not_found 被吞成 unavailable。
+
+**门禁**：`pnpm verify` 138 单元（chapter-diff 7 + api-projects 新增 versions/diff 路由）+ `pnpm test:db` 81 集成（chapter-service 新增 listVersions 倒序+message+分页 / 空页不调 Gitea / Gitea 不可用 / getVersion 正文+message+未登记+跨租户+file===null / diff 增删行+不存在 / keyset tiebreaker）全绿。
+
+**遗留 / follow-up**：① **#27**（cursor 健壮性：畸形/跨列表 cursor 应 400 + project-repo 同款毫秒精度收口，pre-existing 跨切片）。② **#28**（`chapter_versions.source` 加 PG CHECK + 读侧防御不对称，pre-existing）。③ 孤儿缓冲空串回退路径（M1≈0）未针对性测，低值留观。④ 真 Gitea 端到端矩阵留 **P6（#25）**。下一步 DAG 解锁 **P5（#24 revert）**。
