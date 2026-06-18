@@ -313,6 +313,41 @@ describe("A.11-P2 GiteaClient 健壮性加固（评审补测）", () => {
     expect(result).toEqual({ content: "", blobSha: "blob-empty", lastCommitSha: "commit-empty" });
   });
 
+  it("getFile：空文件 content:null 且 size:0 → 仍归一成空串（size===0 不触发超限检测）", async () => {
+    // 真 Gitea 对空文件会带 size:0；检测必须只在 size>0 时触发，size:0 是合法空正文。
+    stubFetch(() =>
+      Promise.resolve(
+        jsonResponse({ content: null, sha: "blob-e0", last_commit_sha: "commit-e0", size: 0 }, 200)
+      )
+    );
+    const client = createGiteaClient(config);
+    const result = await client.getFile("repos/p1", "chapters/v01/ch001.md", "main");
+    expect(result).toEqual({ content: "", blobSha: "blob-e0", lastCommitSha: "commit-e0" });
+  });
+
+  it("getFile：超限大文件（content:null 但 size>0）→ 受控错误（不静默当空正文）", async () => {
+    // 真 Gitea 1.24.6 对 >10 MiB 文件省略正文：content/encoding=null 但 size=真实字节数（已实测）。
+    // 此前会被静默解码成空串 → getVersion/diff 读到空内容、commitFile 误判 content_hash；现升级为受控错误。
+    stubFetch(() =>
+      Promise.resolve(
+        jsonResponse(
+          {
+            content: null,
+            encoding: null,
+            sha: "blob-big",
+            last_commit_sha: "commit-big",
+            size: 11_534_336
+          },
+          200
+        )
+      )
+    );
+    const client = createGiteaClient(config);
+    await expect(client.getFile("repos/p1", "chapters/v01/ch001.md", "main")).rejects.toThrow(
+      /未返回文件正文/
+    );
+  });
+
   it("commitFile：空正文 + 当前也为空（content_hash 命中）→ 复用、不发 PUT", async () => {
     const fetchMock = stubFetch((_input, init) => {
       if (init?.method === "PUT") throw new Error("命中复用不应发起 PUT");

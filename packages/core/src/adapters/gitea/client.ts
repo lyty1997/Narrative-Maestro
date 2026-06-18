@@ -43,11 +43,18 @@ const COMMITTER = { name: "narrative-maestro", email: "noreply@nm.local" } as co
 
 // 只挑本适配器消费的字段；zod 默认剥离未知键，故 Gitea 多返的字段被忽略，不破坏类型安全。
 const GiteaContentsSchema = z.object({
-  // 空文件（0 字节）在部分 Gitea 版本/路径下 content 可能回 null/空串——放宽为 nullable，解码时 `?? ""`，
-  // 让「合法的空正文章节」走正常的 content==='' 比对路径，而非被 z.string() 误判成响应异常 → 503。
-  content: z.string().nullable(), // base64 编码的文件正文（空文件可能为 null）
+  // content 为 null 有两种成因，必须靠 size 区分（见 getFile 解码逻辑）：
+  //   ① 空文件（0 字节）——部分 Gitea 版本/路径回 null/空串，size=0，是合法空正文；
+  //   ② 文件超过 contents API blob 上限——Gitea 省略正文，content/encoding 回 null 但 size=真实字节数。
+  //      已对运行实例 1.24.6 实测：≤8 MiB 正常返 content，>10 MiB（默认 DEFAULT_MAX_BLOB_SIZE）即 content=null。
+  // 故放宽为 nullable，解码时按 size 分流：size>0 却无正文 → 受控错误（不可静默当空正文）。
+  content: z.string().nullable(), // base64 编码的文件正文（空文件 / 超限文件可能为 null）
   sha: z.string(), // blob sha（PUT 更新的乐观锁）
-  last_commit_sha: z.string() // 最后改动本文件的 commit sha
+  last_commit_sha: z.string(), // 最后改动本文件的 commit sha
+  // 文件真实字节数（Gitea 对文件恒返回，与是否省略 content 无关）——用于区分「空文件」与「超限省略正文」。
+  // 设为 optional 而非 required：真 Gitea 恒带 size，但若某响应缺省 size，宁可退回旧行为（按空串处理）也不要
+  // 因缺一个字段把所有文件读取打成解析失败 503——optional 让缺省 size 时检测不触发、不影响正常文件。
+  size: z.number().int().nonnegative().optional()
 });
 const GiteaCommitResponseSchema = z.object({
   commit: z.object({ sha: z.string() }) // 新产生的 commit sha
@@ -202,8 +209,19 @@ export function createGiteaClient(
     }
     const raw: unknown = await response.json(); // json() 回 any → 先收成 unknown，再 zod 收窄（不用 as）
     const parsed = parseGitea(GiteaContentsSchema, raw, `getFile contents ${repoName}/${filePath}`);
+    const content = decodeBase64(parsed.content ?? ""); // 空文件 / 超限文件 content 可能为 null → 先归一
+    // 解码后正文为空、但 size 表明文件非空 → Gitea 省略了正文（超 contents API blob 上限，默认 10 MiB）。
+    // 绝不能静默当「空正文」返回：否则 getVersion/diff 会把超限大章节读成空内容（静默数据丢失），
+    // commitFile 会用 sha256("") 误判 content_hash（漏提交真实改动 / 错误复用）。升级为受控错误（callGitea
+    // / publish 钩子映射成 gitea.unavailable），让调用方显式失败而非拿到错误的空正文。
+    // 真·空文件（size===0 或 size 缺省）与空串自洽，不触发，仍走正常空正文路径。
+    if (content.length === 0 && (parsed.size ?? 0) > 0) {
+      throw new Error(
+        `Gitea 未返回文件正文（疑似超出 contents API 体积上限）：repo=${repoName} path=${filePath} size=${String(parsed.size)}`
+      );
+    }
     return {
-      content: decodeBase64(parsed.content ?? ""), // 空文件 content 可能为 null → 归一成空串
+      content,
       blobSha: parsed.sha,
       lastCommitSha: parsed.last_commit_sha
     };

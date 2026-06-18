@@ -121,3 +121,15 @@
 **处理**：把边界翻译从中间件移到全局 `onError`：`const normalized = isDomainError(err) ? translateDomainError(err) : err; if (normalized instanceof AppError) {...}`。`onError` 是「一定能收到」所有路由（含子 app）抛错的真边界。删掉失效的 `domain-error-boundary` 中间件。回归：`api-projects.test.ts` 里 service 抛 `DomainError(project.title_conflict)` 断言 409、`project.not_found` 断言 404 均过。
 
 **预防**：在 Hono 里要统一处理「所有路由（尤其 `app.route()` 子 app）」抛出的错误，落点选 `app.onError`，别指望父 `app.use` 中间件的 `try{await next()}`——后者只可靠覆盖同 app 实例上直接注册的 handler。需要在响应前对错误做归一化 / 翻译，就在 onError 里做。
+
+---
+
+## 2026-06-18 | Gitea contents API：超过 blob 上限（默认 10 MiB）的大文件 content 回 null，不能静默当空正文（code review #1 修复）
+
+**现象**：`GiteaClient.getFile` 原实现 `content: decodeBase64(parsed.content ?? "")`，把 Gitea 返回的 `content: null` 无条件归一成空串。schema 当初放宽 `content: z.string().nullable()` 的注释只提到「0 字节空文件」，但实际上 **Gitea 对超过 contents API blob 上限的文件也会省略正文**——`content`/`encoding` 回 `null`、但 `size` 仍是真实字节数。代码无法区分「真·空文件」与「超限被省略正文」，后者会被静默读成空内容：`getVersion`/`diff` 把超限大章节读成空（静默数据丢失），`commitFile` 用 `sha256("")` 误判 content_hash（漏提交真实改动 / 错误复用 commit）。
+
+**原因**：对运行实例 Gitea **1.24.6** 实测 `GET /repos/{o}/{r}/contents/{path}`：≤8 MiB 文件正常返 base64 `content`、`encoding:"base64"`；**>10 MiB（默认 `DEFAULT_MAX_BLOB_SIZE`）文件 `content:null`、`encoding:null`，但 `size`=真实字节数**。即 `content` 为 null 有两种成因（空文件 size=0 / 超限 size>0），唯一可靠的区分字段是 `size`。
+
+**处理**：① schema 增 `size: z.number().int().nonnegative().optional()`（Gitea 对文件恒返回；设 optional 而非 required，避免某响应缺 size 就把所有文件读取打成解析失败 503，缺省时退回旧行为）。② `getFile` 解码后判 `content.length === 0 && (parsed.size ?? 0) > 0` → 抛受控错误（`callGitea` / publish 钩子映射成 `gitea.unavailable` 503，显式失败而非拿到错误空正文）。真·空文件（size===0 或缺省）与空串自洽，不触发。回归：`gitea-client.test.ts` 加 2 用例（size:0 空文件仍归一空串 / content:null+size>0 抛「未返回文件正文」）；`pnpm verify` 149 + `pnpm test:db` 95 全绿。
+
+**预防**：解析外部 API 的「可空内容字段」时，先问「null 有几种成因、能否区分」——若同一个 null 既代表「合法空值」又代表「内容被服务端省略 / 截断」，必须找一个旁证字段（这里是 `size`）区分，不能用 `?? ""` 一律兜底成空，否则把「读取失败」伪装成「合法空数据」。判据：`空值 && 旁证表明非空` → 升级为受控错误，不静默。
