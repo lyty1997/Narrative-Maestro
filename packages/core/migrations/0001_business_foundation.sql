@@ -141,7 +141,12 @@ CREATE TABLE chapters (
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now()
 );
-CREATE UNIQUE INDEX chapters_tenant_project_number_active_idx ON chapters(tenant_id, project_id, chapter_number) WHERE deleted_at IS NULL;
+-- chapter_number 全局唯一（**全量、含软删行**，刻意不加 WHERE deleted_at IS NULL）——号永不复用（code review #2）：
+-- ① 章节正文按号拼 git 路径 chapters/v01/chNNN.md（chapter-publish-spec D8）；② rules 经 rules.chapter_number 关联章节。
+-- 若沿用「部分唯一索引（仅活跃行）」，软删一个章节后其号被新章节复用 → 新章节在 git 路径上撞旧章节历史正文（content_hash
+-- 误判/changeSize 错算/已删正文经 diff 复现），rules 关联也会从旧章节静默错指到新章节。改全量唯一根治：号一旦用过永不释放。
+-- 代价：软删（M1 未接通）后该号不可回收，留待软删功能配套硬删 / renumber 设计。
+CREATE UNIQUE INDEX chapters_tenant_project_number_idx ON chapters(tenant_id, project_id, chapter_number);
 CREATE INDEX chapters_tenant_project_status_idx ON chapters(tenant_id, project_id, status, chapter_number) WHERE deleted_at IS NULL;
 
 CREATE TABLE chapter_versions (

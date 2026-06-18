@@ -133,3 +133,15 @@
 **处理**：① schema 增 `size: z.number().int().nonnegative().optional()`（Gitea 对文件恒返回；设 optional 而非 required，避免某响应缺 size 就把所有文件读取打成解析失败 503，缺省时退回旧行为）。② `getFile` 解码后判 `content.length === 0 && (parsed.size ?? 0) > 0` → 抛受控错误（`callGitea` / publish 钩子映射成 `gitea.unavailable` 503，显式失败而非拿到错误空正文）。真·空文件（size===0 或缺省）与空串自洽，不触发。回归：`gitea-client.test.ts` 加 2 用例（size:0 空文件仍归一空串 / content:null+size>0 抛「未返回文件正文」）；`pnpm verify` 149 + `pnpm test:db` 95 全绿。
 
 **预防**：解析外部 API 的「可空内容字段」时，先问「null 有几种成因、能否区分」——若同一个 null 既代表「合法空值」又代表「内容被服务端省略 / 截断」，必须找一个旁证字段（这里是 `size`）区分，不能用 `?? ""` 一律兜底成空，否则把「读取失败」伪装成「合法空数据」。判据：`空值 && 旁证表明非空` → 升级为受控错误，不静默。
+
+---
+
+## 2026-06-18 | chapter_number 必须永不复用：文件路径 + rules 关联都键在号上，部分唯一索引留软删复用隐患（code review #2）
+
+**现象**：章节正文 git 路径按 `chapters/v01/ch{num:03d}.md` 拼（D8），且 `rules` 经 `rules.chapter_number` 关联章节——两处都把 `chapter_number` 当**稳定身份键**。但唯一索引原为**部分索引** `unique(tenant_id, project_id, chapter_number) WHERE deleted_at IS NULL`（仅约束活跃行）。一旦「软删一个章节 + 新章节复用同号」，新章节会：① 在 git 路径上撞旧章节历史正文（commitFile 的 content_hash 误判命中/漏提交、changeSize 错算、已删正文经 diffVersions 复现）；② 让指向该号的 rules 从旧章节静默错指到新章节。M1 软删尚未接通故**当前不可达**，是潜伏设计隐患。
+
+**原因**：`chapter_number` 是用户建章时给定、且无 PATCH 改号（仅软删+重建可换号）。部分唯一索引（仅活跃行）是 soft-delete 的常见默认，但它隐含「号可在软删后复用」——与「把号当文件路径/外键身份键」的用法冲突。根因是**身份键可被复用**。
+
+**处理**（用户选「号永不复用」而非「路径改 chapter_id」，保住 data-model §3 人类可读导出布局 `ch001.md`）：把该唯一索引改成**全量**（去掉 `WHERE deleted_at IS NULL`，含软删行）`chapters_tenant_project_number_idx`——号一旦用过永不释放。同步改真相源：`chapter-publish-spec` D8 / `data-model` §3+§13 / 仓层 `insertChapter` 冲突映射索引名 / `buildChapterFilePath` 注释。回归：`chapter-service.test` 加「软删后同号再建 → number_conflict」用例（用 `client.system` 直接置 deleted_at 模拟未来软删）；改 migration 后须 `db:rollback && db:migrate && db:roles` 重建库再 `test:db`（96 全绿）+ `verify` 149 全绿。代价：软删（未接通）后该号不可回收，留待软删功能配套硬删 / renumber。
+
+**预防**：把某列当「文件路径段 / 外键关联键 / 对外稳定标识」用时，先确认它**不可复用**。soft-delete 项目尤其要警惕：部分唯一索引（`WHERE deleted_at IS NULL`）默认允许软删后复用值——若该值被当身份键，要么改全量唯一索引（值永不复用），要么身份键改用不可变主键（如 UUID 行 id）。判据：「这个值被删后能否被另一个实体重新占用？若能且它被别处当身份引用 → 串台」。

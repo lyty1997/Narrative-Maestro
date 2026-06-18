@@ -65,10 +65,13 @@ export class PgChapterRepository implements ChapterRepository {
         .returning();
       return requireRow(rows, "insertChapter");
     } catch (err) {
-      // 同租户同项目未删除章节 chapter_number 唯一（chapters_tenant_project_number_active_idx）；
-      // 命中 → 稳定冲突码，service 转 DomainError("chapter.number_conflict")。
-      if (isUniqueViolation(err, "chapters_tenant_project_number_active_idx")) {
-        throw new RepositoryConflictError("chapter.number_conflict", "章节号在同项目下已存在");
+      // 同租户同项目 chapter_number 全局唯一（含软删行，chapters_tenant_project_number_idx，code review #2）——
+      // 号永不复用（保文件路径 + rules↔number 关联不串台）；命中 → 稳定冲突码，service 转 DomainError("chapter.number_conflict")。
+      if (isUniqueViolation(err, "chapters_tenant_project_number_idx")) {
+        throw new RepositoryConflictError(
+          "chapter.number_conflict",
+          "章节号在同项目下已存在（含已软删，号永不复用）"
+        );
       }
       throw err;
     }

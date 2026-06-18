@@ -411,6 +411,42 @@ describe("A.08 ChapterService 真 PG", () => {
     }
   });
 
+  it("章节号永不复用：软删后同号再建仍 → number_conflict（全量唯一索引，code review #2）", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const out1 = await service.createChapter(
+      ctx,
+      mkReq(),
+      mkCmd(projectId, 1, "第一章"),
+      mkOpts("chapter.create")
+    );
+    if (out1.replayed) throw new Error("期望首次执行");
+    // M1 软删未接通——用系统池直接置 deleted_at，模拟「未来软删该章节」。
+    await client.system`update chapters set deleted_at = now() where id = ${out1.result.id}`;
+
+    // 若沿用部分唯一索引（WHERE deleted_at IS NULL），软删后 1 号空出 → 这次会成功复用号（正是 #2 隐患：
+    // 新章节在 git 路径上撞旧章节历史正文 / rules↔number 关联错指）。改全量唯一索引后号永不复用 → number_conflict(final)。
+    const optsDup = mkOpts("chapter.create");
+    await expect(
+      service.createChapter(ctx, mkReq(), mkCmd(projectId, 1, "复用号"), optsDup)
+    ).rejects.toBeInstanceOf(DomainError);
+
+    // 同 key 重放原 409 → 证明落的是 number_conflict（含软删行的全量唯一索引命中）。
+    const replay = await service.createChapter(ctx, mkReq(), mkCmd(projectId, 1, "复用号"), optsDup);
+    expect(replay.replayed).toBe(true);
+    if (replay.replayed) {
+      expect(replay.responseStatus).toBe(409);
+      expect(replay.responseBody).toEqual({
+        error_code: "chapter.number_conflict",
+        params: { chapter_number: 1 }
+      });
+    }
+
+    // 活跃章节为 0（软删的不计、复用建失败未落新行）。
+    const page = await service.listChapters(ctx, projectId, { limit: 50 });
+    expect(page.items.length).toBe(0);
+  });
+
   it("getChapter：不存在 / 跨租户 → chapter.not_found", async () => {
     const ctxA = await seedTenant();
     const ctxB = await seedTenant();
