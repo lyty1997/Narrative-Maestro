@@ -242,7 +242,8 @@ export function createGiteaClient(
     const current = await getFile(input.gitRepoPath, input.filePath, branch);
     if (current !== null && sha256Hex(current.content) === input.contentHash) {
       // 内容未变 → 复用本文件 last_commit_sha，不发起 PUT、不产生重复 commit。
-      return { sha: current.lastCommitSha, reused: true };
+      // previousContentLength = 当前正文长度（reused 下 == 新正文长度，调用方会据此弃为 null，见端口注释）。
+      return { sha: current.lastCommitSha, reused: true, previousContentLength: current.content.length };
     }
     const url = buildContentsUrl(base, config.org, repoName, input.filePath);
     const body = {
@@ -280,7 +281,12 @@ export function createGiteaClient(
       raw,
       `commitFile ${method} ${repoName}/${input.filePath}`
     );
-    return { sha: parsed.commit.sha, reused: false };
+    // previousContentLength：更新时 = 旧正文长度（current 非空）；首发时 current===null → null（HEAD 不存在）。
+    return {
+      sha: parsed.commit.sha,
+      reused: false,
+      previousContentLength: current === null ? null : current.content.length
+    };
   };
 
   const listCommits = async (

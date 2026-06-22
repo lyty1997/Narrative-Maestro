@@ -396,12 +396,11 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
                 chapterNumber: chapter.chapterNumber
               };
             });
-            // ② content_hash + change_size；③ commitFile（D3 幂等）。Gitea 失败 → gitea.unavailable(503, retryable)。
+            // ② content_hash；③ commitFile（D3 幂等，内部读 HEAD 带出 previousContentLength）；
+            //    ④ change_size = 正文长度 − previousContentLength。Gitea 失败 → gitea.unavailable(503, retryable)。
             const filePath = buildChapterFilePath(read.chapterNumber);
             const contentHash = sha256Hex(read.content);
             try {
-              const head = await deps.gitContentStore.getFile(read.gitRepoPath, filePath, PUBLISH_BRANCH);
-              const changeSize = read.content.length - (head?.content.length ?? 0);
               const commit = await deps.gitContentStore.commitFile({
                 gitRepoPath: read.gitRepoPath,
                 filePath,
@@ -410,12 +409,17 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
                 message: command.commitMessage,
                 author: buildCommitAuthor(effectCtx)
               });
+              // change_size = 新正文长度 − commit 前 HEAD 正文长度。HEAD 长度由 commitFile 内部那次 getFile
+              // 顺带带出（previousContentLength，首发=null → 减 0），钩子**不再单独读一次 HEAD**——单次读既作
+              // content_hash 幂等判据、又算 delta，消除双读 + 「changeSize 与 reused 判定基于两次不同快照」的不一致
+              // （code review #9）。
+              const changeSize = read.content.length - (commit.previousContentLength ?? 0);
               return {
                 sha: commit.sha,
                 reused: commit.reused,
                 contentHash,
-                // reused（content_hash 命中：无变化 / §3.5-③ 自愈复用）时 head 已等于新正文 → changeSize
-                // 退化为 0（并发窗口下则是相对瞬时中间态的无意义差值），都不反映真实 delta，会谎报「无变化」。
+                // reused（content_hash 命中：无变化 / §3.5-③ 自愈复用）时 commit 前 HEAD 已等于新正文 →
+                // previousContentLength == 新正文长度、changeSize 退化为 0，不反映真实 delta、会谎报「无变化」。
                 // 唯一会落事件的 reused 路径是自愈 fall-through，真实 delta 在崩溃 commit 落地后已无法从 HEAD 复原，
                 // 故诚实记 null（未知，code review #3），而非误导性的 0。
                 changeSize: commit.reused ? null : changeSize,
@@ -597,10 +601,8 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
                   params: { chapter_id: command.chapterId, sha: command.targetSha }
                 });
               }
-              // ③ content_hash(目标正文) + change_size（目标正文 − 当前 HEAD 正文，可正可负）。
+              // ③ content_hash(目标正文)。
               const contentHash = sha256Hex(target.content);
-              const head = await deps.gitContentStore.getFile(read.gitRepoPath, filePath, PUBLISH_BRANCH);
-              const changeSize = target.content.length - (head?.content.length ?? 0);
               // ④ commitFile（D3 幂等，复用语义同 §4.1）：把目标正文作为新前向 commit 重提；目标正文 == 当前 HEAD → reused。
               const commit = await deps.gitContentStore.commitFile({
                 gitRepoPath: read.gitRepoPath,
@@ -610,11 +612,15 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
                 message: command.commitMessage,
                 author: buildCommitAuthor(effectCtx)
               });
+              // change_size = 目标正文长度 − commit 前 HEAD 正文长度（可正可负）。HEAD 长度由 commitFile 内部
+              // getFile 顺带带出（previousContentLength），钩子不再单独读 HEAD（消除双读，code review #10）。
+              // 注：上面按 targetSha 的那次 getFile 取的是「目标版本正文」、与 HEAD 是两个不同 ref，**不可省**。
+              const changeSize = target.content.length - (commit.previousContentLength ?? 0);
               return {
                 sha: commit.sha,
                 reused: commit.reused,
                 contentHash,
-                // reused 复用 → changeSize 退化为 0（不反映真实 delta）会谎报无变化；记 null（同 publish §4.1，code review #3）。
+                // reused 复用 → commit 前 HEAD 已等于目标正文、changeSize 退化为 0（谎报无变化）→ 记 null（同 publish §4.1，code review #3）。
                 changeSize: commit.reused ? null : changeSize,
                 projectId: read.projectId,
                 fromGitRef: read.fromGitRef

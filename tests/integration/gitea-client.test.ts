@@ -169,7 +169,7 @@ describe("A.11-P2 GiteaClient.commitFile", () => {
       content: "首发正文",
       contentHash: sha256Hex("首发正文")
     });
-    expect(result).toEqual({ sha: "new-commit-1", reused: false });
+    expect(result).toEqual({ sha: "new-commit-1", reused: false, previousContentLength: null }); // 首发 HEAD 不存在
     expect(fetchMock).toHaveBeenCalledTimes(2); // 先 GET 后 POST
 
     const created = recordedCalls[1];
@@ -203,7 +203,7 @@ describe("A.11-P2 GiteaClient.commitFile", () => {
       content: "新正文",
       contentHash: sha256Hex("新正文")
     });
-    expect(result).toEqual({ sha: "new-commit-2", reused: false });
+    expect(result).toEqual({ sha: "new-commit-2", reused: false, previousContentLength: "旧正文".length }); // 旧正文长度
     expect(fetchMock).toHaveBeenCalledTimes(2);
     const put = recordedCalls[1];
     const body = put?.init?.body;
@@ -225,7 +225,7 @@ describe("A.11-P2 GiteaClient.commitFile", () => {
       content: "同一正文",
       contentHash: sha256Hex("同一正文")
     });
-    expect(result).toEqual({ sha: "commit-reuse", reused: true });
+    expect(result).toEqual({ sha: "commit-reuse", reused: true, previousContentLength: "同一正文".length });
     expect(fetchMock).toHaveBeenCalledOnce(); // 只有 GET，无 PUT
   });
 
@@ -298,7 +298,7 @@ describe("A.11-P2 GiteaClient 健壮性加固（评审补测）", () => {
     });
     const client = createGiteaClient(config);
     const result = await client.commitFile({ ...commitBase, content: text, contentHash: sha256Hex(text) });
-    expect(result).toEqual({ sha: "commit-reuse", reused: true });
+    expect(result).toEqual({ sha: "commit-reuse", reused: true, previousContentLength: text.length });
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
@@ -355,7 +355,7 @@ describe("A.11-P2 GiteaClient 健壮性加固（评审补测）", () => {
     });
     const client = createGiteaClient(config);
     const result = await client.commitFile({ ...commitBase, content: "", contentHash: sha256Hex("") });
-    expect(result).toEqual({ sha: "commit-e", reused: true });
+    expect(result).toEqual({ sha: "commit-e", reused: true, previousContentLength: 0 }); // 当前也为空
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
@@ -367,7 +367,7 @@ describe("A.11-P2 GiteaClient 健壮性加固（评审补测）", () => {
     );
     const client = createGiteaClient(config);
     const result = await client.commitFile({ ...commitBase, content: "", contentHash: sha256Hex("") });
-    expect(result).toEqual({ sha: "new-empty", reused: false });
+    expect(result).toEqual({ sha: "new-empty", reused: false, previousContentLength: null }); // 空正文首发，HEAD 不存在
     expect(fetchMock).toHaveBeenCalledTimes(2);
     const created = recordedCalls[1];
     const body = created?.init?.body;

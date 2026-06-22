@@ -146,14 +146,14 @@ end note
 ### 4.1 钩子内（PG 事务外；预校验 + Gitea commit）
 
 1. **读 + 预校验**（只读短事务）：读章节，校验属当前 tenant、未软删、状态前置（§7）；**预校验三锁**（`expectedRevision`/`expectedDraftRevision`/`expectedBaseGitRef` == 当前值，§3.5-①），不符即抛 `DomainError(final)`（**commit 前拒绝 → 无孤儿**）。读 `draft_content_temp` 作待提交正文（D4）；无草稿可发 → `chapter.not_found`（M1 场景）。
-2. `content_hash = sha256(正文)`；`change_size` = 正文长度 − HEAD 正文长度（首发 = 正文长度）。**`reused` 时记 `null`**（无变化 / §3.5-③ 自愈复用下 HEAD 已等于新正文，差值退化为 0、并发窗口下则为相对瞬时中间态的无意义值，都不反映真实 delta、会谎报「无变化」；自愈是唯一会落事件的 `reused` 路径，真实 delta 在崩溃 commit 落地后已无法从 HEAD 复原，故诚实记 `null`，code review #3）。
-3. `GiteaClient.commitFile`（D3 幂等）：
-   - `getFile(repoPath, filePath, "main")` → `{ content, blobSha, lastCommitSha }` 或 **`null`（404=文件不存在=首次发布，review #5）**；`lastCommitSha` = contents API 的 `last_commit_sha`（**最后改动本文件的 commit，非 repo 分支 HEAD**——review #4：本项目一仓多文件，HEAD 可能是别章节的 commit）。
+2. `content_hash = sha256(正文)`（`change_size` 改在 commitFile 之后算，见 step 4——commitFile 内部那次 `getFile` 已读到 HEAD 正文，顺带带出其长度 `previousContentLength`，钩子**不再单独读一次 HEAD**，消除双读，code review #9/#10）。
+3. `GiteaClient.commitFile`（D3 幂等）返回 `{ sha, reused, previousContentLength }`：
+   - `getFile(repoPath, filePath, "main")` → `{ content, blobSha, lastCommitSha }` 或 **`null`（404=文件不存在=首次发布，review #5）**；`lastCommitSha` = contents API 的 `last_commit_sha`（**最后改动本文件的 commit，非 repo 分支 HEAD**——review #4：本项目一仓多文件，HEAD 可能是别章节的 commit）。`previousContentLength` = 这次读到的当前正文长度（首发=`null`），既是 content_hash 幂等判据的副产物、又供钩子算 `change_size`（单次读两用，故无需第二次 HEAD 读）。
    - **首发（null）** → `POST /contents/{path}` **不带 sha（创建文件）** → 新 commit SHA（**P6 真 Gitea 校准**：1.24.6 创建必须 POST；PUT 无 sha 会 422「[SHA]: Required」，PUT 仅用于更新）；
    - 已存在且 `sha256(当前文件正文) === content_hash` → 复用 **`lastCommitSha`**（`reused=true`），**不新建 commit**；
    - 已存在且内容不同 → `PUT /contents/{path}` **带 `blobSha`（更新，文件级乐观锁）** → 新 commit SHA。
    - author = 用户显示名 `<user_id@nm.local>`、committer = `narrative-maestro <noreply@nm.local>`（`git-governance §2`）；Gitea 不可用/超时 → 抛错 → `gitea.unavailable`(503, retryable)。
-4. 钩子产出 `{ sha, reused, contentHash, changeSize }` 传入 tx2（`sha` = 新 commit SHA 或复用的本文件 `lastCommitSha`，**始终指向本章节文件的 commit**）。
+4. `change_size` = 正文长度 − `previousContentLength`（首发 `previousContentLength=null` → = 正文长度）。**`reused` 时记 `null`**（无变化 / §3.5-③ 自愈复用下 HEAD 已等于新正文，差值退化为 0、并发窗口下则为相对瞬时中间态的无意义值，都不反映真实 delta、会谎报「无变化」；自愈是唯一会落事件的 `reused` 路径，真实 delta 在崩溃 commit 落地后已无法从 HEAD 复原，故诚实记 `null`，code review #3）。钩子产出 `{ sha, reused, contentHash, changeSize }` 传入 tx2（`sha` = 新 commit SHA 或复用的本文件 `lastCommitSha`，**始终指向本章节文件的 commit**）。
 
 > `repoPath` 来自 `projects.git_repo_path`（`repos/{project_uuid}`，GiteaClient 据末段映射 org+repo）；`filePath` 见 D8。Gitea 1.24.6 端点（运行实例 swagger + **P6 真 e2e 校准**）：`GET /repos/{owner}/{repo}/contents/{filepath}?ref=main`（返回 `content`(base64)/`sha`(blob)/**`last_commit_sha`**）、`POST /repos/{owner}/{repo}/contents/{filepath}`（**创建**，body 含 `content`(base64)/`message`/`branch`/`author`/`committer`，**不带 sha**；响应 `commit.sha`）、`PUT /repos/{owner}/{repo}/contents/{filepath}`（**更新**，body 同上 **必带 blob `sha`**；响应 `commit.sha`）。注：PUT 无 sha 会 422「[SHA]: Required」——创建必须 POST。
 

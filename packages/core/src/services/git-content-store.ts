@@ -50,6 +50,12 @@ export interface CommitFileResult {
   readonly sha: string;
   // true = 正文与当前文件一致、未发起 PUT（复用既有 commit）；false = 实际产生了新 commit（新建或更新）。
   readonly reused: boolean;
+  // **commit 前**本文件的正文长度（= 实现内部为判 content_hash 而读的那次 getFile 的 content.length）；
+  // 文件不存在（首发）= null。把这次读到的长度顺带带出，让调用方算 change_size（新正文长度 − previousContentLength）
+  // 时**复用同一次读**、无需再单独读一遍 HEAD（消除 publish/revert 钩子的双读，code review #9/#10）。
+  // 注：reused 时本文件正文 == 新正文（这正是 content_hash 命中的原因）→ previousContentLength == 新正文长度、
+  // 据此算出的 change_size 恒为 0，会谎报「无变化」，故调用方在 reused 时丢弃此差值、记 null（见 chapter-service #3）。
+  readonly previousContentLength: number | null;
 }
 
 export interface GitContentStore {

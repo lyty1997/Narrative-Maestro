@@ -95,7 +95,12 @@ function createFakeGitStore(): FakeGitStore {
       }
       const head = readAtMain(input.gitRepoPath, input.filePath);
       if (head !== null && sha256Hex(head.content) === input.contentHash) {
-        return Promise.resolve({ sha: head.lastCommitSha, reused: true });
+        // previousContentLength = 当前 HEAD 正文长度（reused，镜像真 GiteaClient）。
+        return Promise.resolve({
+          sha: head.lastCommitSha,
+          reused: true,
+          previousContentLength: head.content.length
+        });
       }
       puts += 1;
       const sha = sha256Hex(`commit:${String(puts)}:${input.content}`); // 64 hex，过 GitRefSchema
@@ -111,7 +116,12 @@ function createFakeGitStore(): FakeGitStore {
       const order = orderByFile.get(k) ?? [];
       order.push(sha);
       orderByFile.set(k, order);
-      return Promise.resolve({ sha, reused: false });
+      // previousContentLength = commit 前 HEAD 正文长度：首发 head===null → null，否则旧正文长度（镜像真 GiteaClient）。
+      return Promise.resolve({
+        sha,
+        reused: false,
+        previousContentLength: head === null ? null : head.content.length
+      });
     },
     listCommits(repo, path, query) {
       ensureUp();

@@ -157,3 +157,13 @@
 **处理**：钩子产出改 `changeSize: commit.reused ? null : changeSize`（effect 类型 `number | null`）。`reused` 是唯一会让 changeSize 失真的情形，且唯一会落事件的 reused 路径正是自愈 fall-through（无变化短路 return 不发事件），故 null 精确命中自愈。null = 「已知未知」，强制下游显式处理而非把 0 当真。同步真相源：`eventstore-spec` zod registry（published+reverted `change_size: z.number().nullable()`）/ `chapter-publish-spec §4.1 计算说明 + §6.2 reverted payload 表`。**未采用**「读 baseGitRef 正文重算真实 delta」——为崩溃恢复期的可观测性字段多发一次 Gitea 往返属过度工程，null 已诚实表达「此次未测量」。全仓无任何代码消费 `change_size`（仅 producer+测试+文档）→ 加宽到 null 安全。回归：publish/revert 两条自愈用例各加 `change_size: null` 全 payload 断言；`pnpm verify` + `pnpm test:db` 全绿。
 
 **预防**：当一个派生量在「复用/幂等命中」分支下会退化成机械常量（这里 reused⟹0）时，别让它冒充正常测量值落库。问「这个 0 是真测出来的，还是因为参照物已被自身改写而恒为 0？」——后者应记 `null`（未知）而非 0（无变化），让消费者无法把恢复态误当真实态。数据建模通则：null=未知 ≠ 0=测得为零。
+
+## 2026-06-22 | publish/revert 钩子对同一文件 HEAD 双读，应让 commitFile 把内部读到的长度带出复用（code review #9/#10）
+
+**现象**：publish/revert 外部副作用钩子里，为算 `change_size` 先 `getFile(repoPath, filePath, "main")` 读一次 HEAD 取正文长度；紧接着 `commitFile(...)` 内部为判 content_hash 幂等**又** `getFile(...,"main")` 读同一文件一次。同一文件、同一 ref、连续两次 Gitea contents API 往返——每次 publish / revert 都白白多打一次 HTTP（revert 另有一次按 `targetSha` 的读，那是取目标版本正文、不同 ref，不算冗余）。
+
+**原因**：`change_size` 与 content_hash 判据都需要「commit 前本文件正文」，但两段代码各读各的，没人把读到的结果传给对方。除了多一次网络往返，还有隐性不一致：`change_size` 基于钩子读的快照、`reused` 基于 commitFile 读的快照，并发改写下两次读可能落在不同 HEAD。
+
+**处理**：`CommitFileResult` 新增 `previousContentLength: number | null`——commitFile 把它内部那次 `getFile` 读到的当前正文长度（首发=`null`）顺带返回。钩子删掉自己的 `getFile(HEAD)`，改在 commitFile 之后 `change_size = 正文长度 − (commit.previousContentLength ?? 0)`。一次读两用：既是 content_hash 幂等判据、又算 delta；publish/revert 各省一次 Gitea 往返，且 `change_size` 与 `reused` 自此同源（消除跨快照不一致）。`reused?null`（#3）与 `previousContentLength=null→减0`（首发）逻辑不变，故对所有 reachable 路径**逐值等价**（首发=正文长度 / 更新=新长−旧长 / reused→null）。错误 parity 保持：超限/网络失败的抛点从钩子 getFile 移到 commitFile 内部 getFile，仍在同一 try/catch 映射 `gitea.unavailable`。同步真相源 `chapter-publish-spec §4.1`（step 2/3/4 重排：content_hash → commitFile 返回 previousContentLength → change_size）+ 端口 `git-content-store.ts` CommitFileResult 注释。`pnpm verify` 149 + `pnpm test:db` 96（含 5 真 Gitea e2e）全绿。
+
+**预防**：两个相邻步骤都需要「同一外部资源的同一快照」时（这里都要 commit 前的 HEAD 正文），让**先读的那一方把结果带出**给后用方复用，而非各读各的——既省往返、又保证两个派生量基于同一快照（避免「A 用 T0 读、B 用 T1 读」在并发下错配）。端口返回值里多带一个「读时顺手就有」的副产物（previousContentLength），比让调用方为同一份数据再发一次请求更省、更一致。判断标准：若两次读的是同一 (resource, ref)，第二次大概率可消除。
