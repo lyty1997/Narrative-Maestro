@@ -607,11 +607,12 @@ describe("A.08 ChapterService 真 PG", () => {
     expect(orphan.reused).toBe(false);
     const putsBefore = fakeGit.putCount();
 
+    const opts = mkOpts("chapter.publish");
     const out = await service.publish(
       ctx,
       mkReq(),
       pubCmd({ chapterId, commitMessage: "[author] edit: 自愈" }),
-      mkOpts("chapter.publish")
+      opts
     );
     if (out.replayed) throw new Error("期望首次执行");
     expect(fakeGit.putCount()).toBe(putsBefore); // 复用 orphan commit，无新 commit
@@ -622,6 +623,15 @@ describe("A.08 ChapterService 真 PG", () => {
     );
     expect(v).not.toBeNull(); // 版本行补登
     expect(await chapterEventKinds(ctx, chapterId)).toContain("chapter.published");
+    // 自愈补登的 chapter.published：change_size 记 **null**（reused 复用 → HEAD 已是新正文，
+    // 机械算成 0 会谎报「无变化」；诚实记未知，code review #3）。逐字段锁防回归。
+    expect(await latestEventPayload(ctx, chapterId, "chapter.published")).toEqual({
+      git_ref: orphan.sha,
+      idempotency_key: opts.idempotencyKey,
+      commit_message: "[author] edit: 自愈",
+      content_hash: sha256Hex(content),
+      change_size: null
+    });
     expect((await mustReadChapter(ctx, chapterId)).gitRef).toBe(orphan.sha);
   });
 
@@ -1330,6 +1340,7 @@ describe("A.08 ChapterService 真 PG", () => {
 
     // revert 到 orphan.sha：getFile(orphan.sha)=目标正文 == 当前 HEAD（orphan 即 HEAD）→ commitFile reused=true、
     // sha=orphan.sha；findByGitRef(orphan.sha)=null（PG 无版本行）→ fall-through 补登（非短路 return）。
+    const opts = mkOpts("chapter.revert");
     const out = await service.revert(
       ctx,
       mkReq(),
@@ -1339,7 +1350,7 @@ describe("A.08 ChapterService 真 PG", () => {
         targetSha: orphan.sha,
         commitMessage: "[author] revert: 自愈"
       }),
-      mkOpts("chapter.revert")
+      opts
     );
     if (out.replayed) throw new Error("期望首次执行");
     expect(fakeGit.putCount()).toBe(putsBefore); // 复用 orphan commit，无新 commit
@@ -1351,6 +1362,16 @@ describe("A.08 ChapterService 真 PG", () => {
     );
     expect(v?.source).toBe("revert"); // 版本行补登且 source=revert
     expect(await chapterEventKinds(ctx, chapterId)).toContain("chapter.reverted"); // 自愈仍发事件
+    // 自愈补登的 chapter.reverted：change_size 记 **null**（同 publish 自愈，code review #3）；逐字段锁防回归。
+    expect(await latestEventPayload(ctx, chapterId, "chapter.reverted")).toEqual({
+      git_ref: orphan.sha,
+      target_sha: orphan.sha,
+      from_git_ref: before.gitRef, // 章节从未发布 → null
+      idempotency_key: opts.idempotencyKey,
+      commit_message: "[author] revert: 自愈",
+      content_hash: sha256Hex(targetContent),
+      change_size: null
+    });
     const ch = await mustReadChapter(ctx, chapterId);
     expect(ch.gitRef).toBe(orphan.sha); // 主行 git_ref 推进
     expect(ch.revision).toBe(before.revision + 1); // revertGitRef +1

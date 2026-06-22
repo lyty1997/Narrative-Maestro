@@ -146,7 +146,7 @@ end note
 ### 4.1 钩子内（PG 事务外；预校验 + Gitea commit）
 
 1. **读 + 预校验**（只读短事务）：读章节，校验属当前 tenant、未软删、状态前置（§7）；**预校验三锁**（`expectedRevision`/`expectedDraftRevision`/`expectedBaseGitRef` == 当前值，§3.5-①），不符即抛 `DomainError(final)`（**commit 前拒绝 → 无孤儿**）。读 `draft_content_temp` 作待提交正文（D4）；无草稿可发 → `chapter.not_found`（M1 场景）。
-2. `content_hash = sha256(正文)`；`change_size` = 正文长度 − HEAD 正文长度（首发 = 正文长度）。
+2. `content_hash = sha256(正文)`；`change_size` = 正文长度 − HEAD 正文长度（首发 = 正文长度）。**`reused` 时记 `null`**（无变化 / §3.5-③ 自愈复用下 HEAD 已等于新正文，差值退化为 0、并发窗口下则为相对瞬时中间态的无意义值，都不反映真实 delta、会谎报「无变化」；自愈是唯一会落事件的 `reused` 路径，真实 delta 在崩溃 commit 落地后已无法从 HEAD 复原，故诚实记 `null`，code review #3）。
 3. `GiteaClient.commitFile`（D3 幂等）：
    - `getFile(repoPath, filePath, "main")` → `{ content, blobSha, lastCommitSha }` 或 **`null`（404=文件不存在=首次发布，review #5）**；`lastCommitSha` = contents API 的 `last_commit_sha`（**最后改动本文件的 commit，非 repo 分支 HEAD**——review #4：本项目一仓多文件，HEAD 可能是别章节的 commit）。
    - **首发（null）** → `POST /contents/{path}` **不带 sha（创建文件）** → 新 commit SHA（**P6 真 Gitea 校准**：1.24.6 创建必须 POST；PUT 无 sha 会 422「[SHA]: Required」，PUT 仅用于更新）；
@@ -236,7 +236,7 @@ Gitea 1.24.6 端点按运行实例 swagger 校准（review #6）。
 | `idempotency_key` | string       | 同 `chapter.published`                    |
 | `commit_message`  | string       | 新 commit message                         |
 | `content_hash`    | string       | sha256(目标正文)                          |
-| `change_size`     | number       | 正文长度变化                              |
+| `change_size`     | number\|null | 正文长度变化（`reused` 自愈复用 → `null`，同 §4.1，code review #3） |
 
 `entity_ref={kind:"chapter",id}`，`actor_type="user"`，`gitRef` 列填新 SHA。旧 catalog 的 `to_git_ref`/`reason`/`previous_revision`/`next_revision` 已废弃（无消费者 → 非破坏性变更）。
 

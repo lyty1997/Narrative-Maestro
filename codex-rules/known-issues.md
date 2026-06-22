@@ -145,3 +145,15 @@
 **处理**（用户选「号永不复用」而非「路径改 chapter_id」，保住 data-model §3 人类可读导出布局 `ch001.md`）：把该唯一索引改成**全量**（去掉 `WHERE deleted_at IS NULL`，含软删行）`chapters_tenant_project_number_idx`——号一旦用过永不释放。同步改真相源：`chapter-publish-spec` D8 / `data-model` §3+§13 / 仓层 `insertChapter` 冲突映射索引名 / `buildChapterFilePath` 注释。回归：`chapter-service.test` 加「软删后同号再建 → number_conflict」用例（用 `client.system` 直接置 deleted_at 模拟未来软删）；改 migration 后须 `db:rollback && db:migrate && db:roles` 重建库再 `test:db`（96 全绿）+ `verify` 149 全绿。代价：软删（未接通）后该号不可回收，留待软删功能配套硬删 / renumber。
 
 **预防**：把某列当「文件路径段 / 外键关联键 / 对外稳定标识」用时，先确认它**不可复用**。soft-delete 项目尤其要警惕：部分唯一索引（`WHERE deleted_at IS NULL`）默认允许软删后复用值——若该值被当身份键，要么改全量唯一索引（值永不复用），要么身份键改用不可变主键（如 UUID 行 id）。判据：「这个值被删后能否被另一个实体重新占用？若能且它被别处当身份引用 → 串台」。
+
+---
+
+## 2026-06-22 | publish/revert 崩溃自愈补登事件的 change_size 谎报 0，应记 null（code review #3）
+
+**现象**：publish/revert 钩子内 `change_size = 正文长度 − getFile(HEAD).正文长度`，传入 tx2 写进 `chapter.published`/`chapter.reverted` 事件。崩溃自愈路径（上次 commit 成功但 tx2 回滚 → 同 key 重试 `reused=true`、PG 无版本行 → fall-through 补登版本行+事件）下，HEAD 此刻**已经是上次崩溃 commit 落下的新正文**，于是 `新正文长度 − 新正文长度 = 0`——事件把一次真实有内容变更的发布**谎报成「无变化」**。统计/审计若按 `change_size` 累加估算写作量，会静默漏计所有自愈发布。
+
+**原因**：`reused=true` 的语义是「content_hash 命中、文件已含此正文」，故 getFile(HEAD) 读回的就是新正文本身 → `changeSize` **退化为 0**（正常路径；并发窗口下则是相对瞬时中间态的无意义差值），都不是真实测量。而真实 delta（相对崩溃前已发布版本）在那次 commit 落地推进 HEAD 后已无法仅凭读 HEAD 复原（要回溯本文件 parent commit，一仓多文件下 D12 还不平凡）。P3 那轮对抗复核曾把此项判为误报（「符合『相对 HEAD』定义」），本次 xhigh review 重新定性：定义本身在自愈下产出误导值。
+
+**处理**：钩子产出改 `changeSize: commit.reused ? null : changeSize`（effect 类型 `number | null`）。`reused` 是唯一会让 changeSize 失真的情形，且唯一会落事件的 reused 路径正是自愈 fall-through（无变化短路 return 不发事件），故 null 精确命中自愈。null = 「已知未知」，强制下游显式处理而非把 0 当真。同步真相源：`eventstore-spec` zod registry（published+reverted `change_size: z.number().nullable()`）/ `chapter-publish-spec §4.1 计算说明 + §6.2 reverted payload 表`。**未采用**「读 baseGitRef 正文重算真实 delta」——为崩溃恢复期的可观测性字段多发一次 Gitea 往返属过度工程，null 已诚实表达「此次未测量」。全仓无任何代码消费 `change_size`（仅 producer+测试+文档）→ 加宽到 null 安全。回归：publish/revert 两条自愈用例各加 `change_size: null` 全 payload 断言；`pnpm verify` + `pnpm test:db` 全绿。
+
+**预防**：当一个派生量在「复用/幂等命中」分支下会退化成机械常量（这里 reused⟹0）时，别让它冒充正常测量值落库。问「这个 0 是真测出来的，还是因为参照物已被自身改写而恒为 0？」——后者应记 `null`（未知）而非 0（无变化），让消费者无法把恢复态误当真实态。数据建模通则：null=未知 ≠ 0=测得为零。

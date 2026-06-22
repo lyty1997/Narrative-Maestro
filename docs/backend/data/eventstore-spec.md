@@ -245,7 +245,7 @@ const eventSchemas = {
       idempotency_key: z.string(),
       commit_message: z.string(),
       content_hash: z.string(),
-      change_size: z.number(),
+      change_size: z.number().nullable(), // reused（无变化/§3.5-③ 自愈复用）下 HEAD 已是新正文、差值机械为 0 会谎报无变化 → 记 null（未知，code review #3）
     }),
   },
   'chapter.reverted': {
@@ -256,7 +256,7 @@ const eventSchemas = {
       idempotency_key: z.string(),
       commit_message: z.string(),
       content_hash: z.string(),     // sha256(目标版本正文)
-      change_size: z.number(),
+      change_size: z.number().nullable(), // 同 chapter.published：reused 自愈复用 → null（code review #3）
     }),
   },
   // ... 所有 kind

@@ -83,7 +83,7 @@ interface PublishEffect {
   sha: string; // 始终指向本章节文件的 commit（新 commit 或复用的 last_commit_sha，D12）
   reused: boolean; // true = content_hash 命中、未新建 commit（无变化 / 自愈复用）
   contentHash: string; // sha256(正文)，写进 chapter.published 事件
-  changeSize: number; // 正文长度 − HEAD 正文长度（首发 = 正文长度）
+  changeSize: number | null; // 正文长度 − HEAD 正文长度（首发 = 正文长度）；reused（无变化/自愈复用）→ null（HEAD 已是新正文，0 会谎报无变化，code review #3）
   projectId: ProjectId; // insertVersion / event append 需要（从钩子读到的章节带出，免 tx2 再读）
 }
 
@@ -92,7 +92,7 @@ interface RevertEffect {
   sha: string; // revert 新 commit（或目标正文 == 当前 HEAD 时复用的 last_commit_sha）
   reused: boolean; // true = 目标正文 == 当前 HEAD → content_hash 命中、未新建 commit
   contentHash: string; // sha256(目标版本正文)，写进 chapter.reverted 事件
-  changeSize: number; // 目标正文长度 − 当前 HEAD 正文长度
+  changeSize: number | null; // 目标正文长度 − 当前 HEAD 正文长度；reused → null（同 PublishEffect，code review #3）
   projectId: ProjectId;
   fromGitRef: string | null; // revert 前的 chapters.git_ref（事件 from_git_ref；当前无发布版本时为 null）
 }
@@ -414,7 +414,11 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
                 sha: commit.sha,
                 reused: commit.reused,
                 contentHash,
-                changeSize,
+                // reused（content_hash 命中：无变化 / §3.5-③ 自愈复用）时 head 已等于新正文 → changeSize
+                // 退化为 0（并发窗口下则是相对瞬时中间态的无意义差值），都不反映真实 delta，会谎报「无变化」。
+                // 唯一会落事件的 reused 路径是自愈 fall-through，真实 delta 在崩溃 commit 落地后已无法从 HEAD 复原，
+                // 故诚实记 null（未知，code review #3），而非误导性的 0。
+                changeSize: commit.reused ? null : changeSize,
                 projectId: read.projectId
               };
             } catch (err) {
@@ -610,7 +614,8 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
                 sha: commit.sha,
                 reused: commit.reused,
                 contentHash,
-                changeSize,
+                // reused 复用 → changeSize 退化为 0（不反映真实 delta）会谎报无变化；记 null（同 publish §4.1，code review #3）。
+                changeSize: commit.reused ? null : changeSize,
                 projectId: read.projectId,
                 fromGitRef: read.fromGitRef
               };
