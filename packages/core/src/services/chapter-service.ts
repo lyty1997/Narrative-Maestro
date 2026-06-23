@@ -20,7 +20,9 @@ import type {
   TenantContext
 } from "../context.ts";
 import type {
+  ExternalEffectFn,
   IdempotentOutcome,
+  IdempotentUowOptions,
   TenantDb,
   WithIdempotentUnitOfWork,
   WithTenantTransaction
@@ -30,7 +32,7 @@ import type {
   PublishChapterCommand,
   RevertChapterCommand
 } from "../domain/commands.ts";
-import type { ChapterRecord, ChapterVersionRecord } from "../domain/records.ts";
+import type { ChapterRecord, ChapterVersionRecord, ProjectRecord } from "../domain/records.ts";
 import { DomainError } from "../errors.ts";
 import { RepositoryConflictError } from "../repositories/pg/errors.ts";
 import { computeUnifiedDiff } from "./chapter-diff.ts";
@@ -265,6 +267,54 @@ async function callGitea<T>(label: string, fn: () => Promise<T>): Promise<T> {
   }
 }
 
+// ── 章节 / 项目可见性守卫（统一 not_found 语义，code review #13）─────────────────────────────
+// findChapterById / findProjectById 都不过滤 deleted_at：仅「存在且未软删」算可见，其余（不存在 / 跨租户
+// RLS 不可见 / 已软删）一律按 not_found。把这条规则 + 非空收窄抽成单源，替换原先散落各读路径的
+// `if (x?.deletedAt !== null) throw not_found` 复制——少写一处守卫就会把软删 / 越权数据漏出去。
+
+// 取「存在且未软删」的章节，否则 chapter.not_found。返回已收窄的非空 ChapterRecord。
+async function requireVisibleChapter(tx: TenantDb, chapterId: ChapterId): Promise<ChapterRecord> {
+  const chapter = await tx.chapters.findChapterById(chapterId);
+  if (chapter?.deletedAt === null) return chapter;
+  throw new DomainError("chapter.not_found", { params: { chapter_id: chapterId } });
+}
+
+// 取章节归属项目（须可见），否则按 chapter.not_found 对外——项目软删 / 不存在时章节不可操作，对调用方
+// 统一表现为「章节不存在」（不外露项目状态）。返回 project 供取 git_repo_path 等。
+async function requireOwningProject(
+  tx: TenantDb,
+  projectId: ProjectId,
+  chapterId: ChapterId
+): Promise<ProjectRecord> {
+  const project = await tx.projects.findProjectById(projectId);
+  if (project?.deletedAt === null) return project;
+  throw new DomainError("chapter.not_found", { params: { chapter_id: chapterId } });
+}
+
+// publish / revert 共享的 UoW 选项骨架（code review #12）：两者出参同形 ChapterVersionResource、成功统一 201
+//（§4.3 单一固定值）、资源类型 chapter_version、用事务外预生成的 versionId 作 resourceId、同一份
+// toChapterVersionSnapshot 序列化器。仅 externalEffect（读 + 预校验 + commitFile）与 tx2 业务回调按操作语义分流。
+// 抽出骨架避免两处复制这 7 个字段——漏改一处（如只在 publish 改 successStatus）会让 publish / revert 的幂等
+// 快照口径悄悄漂移。E = 外部副作用钩子产出类型（PublishEffect / RevertEffect），由调用方显式指定。
+function buildVersionUowOptions<E>(args: {
+  readonly opts: CommandContext;
+  readonly requestHash: string;
+  readonly versionId: string;
+  readonly toSnapshot: (result: ChapterPublishResult) => unknown;
+  readonly externalEffect: ExternalEffectFn<E>;
+}): IdempotentUowOptions<ChapterPublishResult, E> {
+  return {
+    operationType: args.opts.operationType,
+    idempotencyKey: args.opts.idempotencyKey,
+    requestHash: args.requestHash,
+    successStatus: 201,
+    resourceType: "chapter_version",
+    resourceId: args.versionId,
+    toSnapshot: args.toSnapshot,
+    externalEffect: args.externalEffect
+  };
+}
+
 export function createChapterService(deps: Readonly<ChapterServiceDeps>): ChapterService {
   return {
     createChapter(ctx, requestContext, command, opts) {
@@ -322,14 +372,8 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
     },
 
     getChapter(ctx, chapterId) {
-      return deps.withTenantTransaction(ctx, async (tx) => {
-        const chapter = await tx.chapters.findChapterById(chapterId);
-        // findChapterById 不过滤 deleted_at：仅「存在且未软删」可见，其余按 not_found。
-        if (chapter?.deletedAt === null) {
-          return chapter;
-        }
-        throw new DomainError("chapter.not_found", { params: { chapter_id: chapterId } });
-      });
+      // 「存在且未软删」可见，其余 chapter.not_found（语义集中在 requireVisibleChapter，code review #13）。
+      return deps.withTenantTransaction(ctx, (tx) => requireVisibleChapter(tx, chapterId));
     },
 
     listChapters(ctx, projectId, query) {
@@ -350,24 +394,16 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
       const requestHash = computeRequestHash(opts.operationType, command);
       return deps.withIdempotentUnitOfWork<ChapterPublishResult, PublishEffect>(
         ctx,
-        {
-          operationType: opts.operationType,
-          idempotencyKey: opts.idempotencyKey,
+        buildVersionUowOptions<PublishEffect>({
+          opts,
           requestHash,
-          // publish 成功统一 201（新版本 / 无变化收口 / 重放），见 chapter-publish-spec §4.3 / review #2。
-          successStatus: 201,
-          resourceType: "chapter_version",
-          resourceId: versionId,
+          versionId,
           toSnapshot: deps.toChapterVersionSnapshot,
           // ── 外部副作用钩子（P1 §3.2）：tx1 提交后、tx2 前——读草稿 + 预校验三锁 + commitFile ──
           externalEffect: async (effectCtx) => {
             // ① 读 + 预校验（只读短事务，§4.1 step1）：stale 客户端在此被 final 拒，commit 前拒、无 Gitea 孤儿。
             const read = await deps.withTenantTransaction(effectCtx, async (tx) => {
-              const chapter = await tx.chapters.findChapterById(command.chapterId);
-              // chapter?.deletedAt !== null 同时覆盖「不存在(null)」与「已软删」→ 收窄 chapter 为非空（同 getChapter 范式）。
-              if (chapter?.deletedAt !== null) {
-                throw new DomainError("chapter.not_found", { params: { chapter_id: command.chapterId } });
-              }
+              const chapter = await requireVisibleChapter(tx, command.chapterId);
               const conflict = classifyPublishConflict(command, chapter);
               if (conflict !== null) throw conflict;
               // submit_for_review 的状态前置也在 commit 前校验（§3.5-①「状态前置」）：非法迁移在此 final 拒，
@@ -384,11 +420,8 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
                   params: { chapter_id: command.chapterId }
                 });
               }
-              const project = await tx.projects.findProjectById(chapter.projectId);
-              if (project?.deletedAt !== null) {
-                // 项目软删 / 不存在 → 章节不可发布（按 not_found 统一对外）。
-                throw new DomainError("chapter.not_found", { params: { chapter_id: command.chapterId } });
-              }
+              // 项目软删 / 不存在 → 章节不可发布（按 not_found 统一对外，见 requireOwningProject）。
+              const project = await requireOwningProject(tx, chapter.projectId, command.chapterId);
               return {
                 projectId: chapter.projectId,
                 gitRepoPath: project.gitRepoPath, // 权威取 projects.git_repo_path（不硬编码 repos/{id} 约定）
@@ -434,7 +467,7 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
               });
             }
           }
-        },
+        }),
         // ── tx2：业务原子写（§4.2）。effect = 钩子产出 ──
         async (tx, effect) => {
           // submit_for_review 迁移用模块级 applySubmitForReview（publish/revert 共用，单源）；
@@ -476,10 +509,7 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
           });
           if (published === null) {
             // 预校验已过却 UPDATE 未命中 = commit 后被真并发改写（§3.5-④）：再读现状定错误码，final 409，残留 commit 交对账。
-            const current = await tx.chapters.findChapterById(command.chapterId);
-            if (current?.deletedAt !== null) {
-              throw new DomainError("chapter.not_found", { params: { chapter_id: command.chapterId } });
-            }
+            const current = await requireVisibleChapter(tx, command.chapterId);
             throw (
               classifyPublishConflict(command, current) ??
               new DomainError("chapter.revision_conflict", { params: { chapter_id: command.chapterId } })
@@ -548,23 +578,16 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
       const requestHash = computeRequestHash(opts.operationType, command);
       return deps.withIdempotentUnitOfWork<ChapterPublishResult, RevertEffect>(
         ctx,
-        {
-          operationType: opts.operationType,
-          idempotencyKey: opts.idempotencyKey,
-          // revert 成功统一 201（新版本 / 无变化短路 / 重放），与 publish 一致（§4.3 successStatus 单一固定值）。
-          successStatus: 201,
+        buildVersionUowOptions<RevertEffect>({
+          opts,
           requestHash,
-          resourceType: "chapter_version",
-          resourceId: versionId,
+          versionId,
           toSnapshot: deps.toChapterVersionSnapshot,
           // ── 外部副作用钩子（§6.1）：tx1 提交后、tx2 前——读 + 预校验主行 revision + 取目标正文 + commitFile ──
           externalEffect: async (effectCtx) => {
             // ① 读 + 预校验（只读短事务）：仅校主行 revision（revert 错误面只含 revision_conflict，不碰草稿锁）。
             const read = await deps.withTenantTransaction(effectCtx, async (tx) => {
-              const chapter = await tx.chapters.findChapterById(command.chapterId);
-              if (chapter?.deletedAt !== null) {
-                throw new DomainError("chapter.not_found", { params: { chapter_id: command.chapterId } });
-              }
+              const chapter = await requireVisibleChapter(tx, command.chapterId);
               if (chapter.revision !== command.chapterRevision) {
                 // commit 前拒（无 Gitea 孤儿）；revert 唯一冲突类型。
                 throw new DomainError("chapter.revision_conflict", {
@@ -577,10 +600,7 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
                   params: { from_status: chapter.status, to_status: "REVIEWING" }
                 });
               }
-              const project = await tx.projects.findProjectById(chapter.projectId);
-              if (project?.deletedAt !== null) {
-                throw new DomainError("chapter.not_found", { params: { chapter_id: command.chapterId } });
-              }
+              const project = await requireOwningProject(tx, chapter.projectId, command.chapterId);
               return {
                 projectId: chapter.projectId,
                 gitRepoPath: project.gitRepoPath,
@@ -634,7 +654,7 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
               });
             }
           }
-        },
+        }),
         // ── tx2：业务原子写（§6.1）。effect = 钩子产出 ──
         async (tx, effect) => {
           // step0 无变化短路（§6.1）：reused 且版本行已存在 → 返回既有版本，**不 clearPublishedDraft**——
@@ -643,10 +663,7 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
             const existing = await tx.chapterVersions.findByGitRef(command.chapterId, effect.sha);
             if (existing !== null) {
               // 短路不动主行/草稿；submit_for_review 迁移读现状章节（revision 未变）后照常执行。
-              const current = await tx.chapters.findChapterById(command.chapterId);
-              if (current?.deletedAt !== null) {
-                throw new DomainError("chapter.not_found", { params: { chapter_id: command.chapterId } });
-              }
+              const current = await requireVisibleChapter(tx, command.chapterId);
               const finalChapter = await applySubmitForReview({
                 tx,
                 ctx,
@@ -730,15 +747,9 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
     async listVersions(ctx, chapterId, query) {
       // ① 短租户事务：校验章节属租户（not_found）+ 取建仓路径/章节号 + PG 版本分页（分页权威，§5.1-2）。
       const read = await deps.withTenantTransaction(ctx, async (tx) => {
-        const chapter = await tx.chapters.findChapterById(chapterId);
-        if (chapter?.deletedAt !== null) {
-          throw new DomainError("chapter.not_found", { params: { chapter_id: chapterId } });
-        }
-        const project = await tx.projects.findProjectById(chapter.projectId);
-        if (project?.deletedAt !== null) {
-          // 项目软删 / 不存在 → 章节版本不可读（按 not_found 统一对外）。
-          throw new DomainError("chapter.not_found", { params: { chapter_id: chapterId } });
-        }
+        const chapter = await requireVisibleChapter(tx, chapterId);
+        // 项目软删 / 不存在 → 章节版本不可读（按 not_found 统一对外，见 requireOwningProject）。
+        const project = await requireOwningProject(tx, chapter.projectId, chapterId);
         const page = await tx.chapterVersions.listVersions(chapterId, query);
         return { page, gitRepoPath: project.gitRepoPath, chapterNumber: chapter.chapterNumber };
       });
@@ -768,19 +779,13 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
     async getVersion(ctx, chapterId, sha) {
       // ① 短租户事务：校验章节 + 取版本行（未登记 → version_not_found）+ 建仓路径/章节号。
       const read = await deps.withTenantTransaction(ctx, async (tx) => {
-        const chapter = await tx.chapters.findChapterById(chapterId);
-        if (chapter?.deletedAt !== null) {
-          throw new DomainError("chapter.not_found", { params: { chapter_id: chapterId } });
-        }
+        const chapter = await requireVisibleChapter(tx, chapterId);
         const version = await tx.chapterVersions.findByGitRef(chapterId, sha);
         if (version === null) {
           // 该 sha 不是本章节已登记版本 → 版本不存在（对齐 §5 / 契约错误面 gitea.version_not_found）。
           throw new DomainError("gitea.version_not_found", { params: { chapter_id: chapterId, sha } });
         }
-        const project = await tx.projects.findProjectById(chapter.projectId);
-        if (project?.deletedAt !== null) {
-          throw new DomainError("chapter.not_found", { params: { chapter_id: chapterId } });
-        }
+        const project = await requireOwningProject(tx, chapter.projectId, chapterId);
         return { version, gitRepoPath: project.gitRepoPath, chapterNumber: chapter.chapterNumber };
       });
       // ② 事务外取正文（getFile by sha；null=404 → version_not_found，区别于抛错的 unavailable）。
@@ -802,14 +807,8 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
     async diffVersions(ctx, chapterId, baseSha, headSha) {
       // ① 短租户事务：校验章节属租户 + 取建仓路径/章节号（diff 不要求 sha 已登记，按 Gitea 是否有正文判定）。
       const read = await deps.withTenantTransaction(ctx, async (tx) => {
-        const chapter = await tx.chapters.findChapterById(chapterId);
-        if (chapter?.deletedAt !== null) {
-          throw new DomainError("chapter.not_found", { params: { chapter_id: chapterId } });
-        }
-        const project = await tx.projects.findProjectById(chapter.projectId);
-        if (project?.deletedAt !== null) {
-          throw new DomainError("chapter.not_found", { params: { chapter_id: chapterId } });
-        }
+        const chapter = await requireVisibleChapter(tx, chapterId);
+        const project = await requireOwningProject(tx, chapter.projectId, chapterId);
         return { gitRepoPath: project.gitRepoPath, chapterNumber: chapter.chapterNumber };
       });
       // ② 事务外并行取两版正文。任一 null（404）→ version_not_found；任一抛错 → unavailable（Promise.all 短路）。

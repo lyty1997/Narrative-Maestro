@@ -167,3 +167,23 @@
 **处理**：`CommitFileResult` 新增 `previousContentLength: number | null`——commitFile 把它内部那次 `getFile` 读到的当前正文长度（首发=`null`）顺带返回。钩子删掉自己的 `getFile(HEAD)`，改在 commitFile 之后 `change_size = 正文长度 − (commit.previousContentLength ?? 0)`。一次读两用：既是 content_hash 幂等判据、又算 delta；publish/revert 各省一次 Gitea 往返，且 `change_size` 与 `reused` 自此同源（消除跨快照不一致）。`reused?null`（#3）与 `previousContentLength=null→减0`（首发）逻辑不变，故对所有 reachable 路径**逐值等价**（首发=正文长度 / 更新=新长−旧长 / reused→null）。错误 parity 保持：超限/网络失败的抛点从钩子 getFile 移到 commitFile 内部 getFile，仍在同一 try/catch 映射 `gitea.unavailable`。同步真相源 `chapter-publish-spec §4.1`（step 2/3/4 重排：content_hash → commitFile 返回 previousContentLength → change_size）+ 端口 `git-content-store.ts` CommitFileResult 注释。`pnpm verify` 149 + `pnpm test:db` 96（含 5 真 Gitea e2e）全绿。
 
 **预防**：两个相邻步骤都需要「同一外部资源的同一快照」时（这里都要 commit 前的 HEAD 正文），让**先读的那一方把结果带出**给后用方复用，而非各读各的——既省往返、又保证两个派生量基于同一快照（避免「A 用 T0 读、B 用 T1 读」在并发下错配）。端口返回值里多带一个「读时顺手就有」的副产物（previousContentLength），比让调用方为同一份数据再发一次请求更省、更一致。判断标准：若两次读的是同一 (resource, ref)，第二次大概率可消除。
+
+## 2026-06-23 | publish/revert 散落的 not_found 守卫与 UoW 选项字面量重复，抽单源但不强并分叉的业务体（code review #12/#13）
+
+**现象**：chapter-service 里 `findChapterById/findProjectById → if (x?.deletedAt !== null) throw not_found` 这段守卫被复制 13 处（章节 8 / 项目 5）；publish 与 revert 又各自手写一份逐字段相同的 7 字段 UoW 选项字面量（operationType/idempotencyKey/requestHash/successStatus/resourceType/resourceId/toSnapshot）。复制的守卫**漏写一处**会把软删 / 越权数据漏出去（安全漏洞，非风格问题）；复制的选项**漏改一处**（如只在 publish 改 successStatus）会让两条写链的幂等快照口径悄悄漂移。
+
+**原因**：publish 与 revert 是「外壳相同、内核故意不同」的一对——UoW 编排骨架 + 可见性守卫完全一致，但 externalEffect / tx2 业务体（草稿处理、冲突面、事件 kind/payload、source）按操作语义**刻意分流**，且这些差异正是历轮 review 反复加固的不变量（publish 清草稿 / revert 绝不碰草稿；publish 三锁冲突面 / revert 仅 revision_conflict）。
+
+**处理**：#13 抽 `requireVisibleChapter`（8 站点）+ `requireOwningProject`（5 站点）两个模块级守卫，统一 not_found 语义与非空收窄；**故意保留** createChapter/listChapters 内联——它们抛的是 `project.not_found`（项目作主语，参数 `project_id`），统一进去会同时改错误码和参数键。#12 抽 `buildVersionUowOptions<E>` 收口 7 字段选项骨架（successStatus 写死 201 = §4.3 单一固定值），`E=PublishEffect/RevertEffect` 显式实例化。**没有**把两条 externalEffect/tx2 合并成参数化模板——那会把刻意的分流藏进回调、得不偿失。纯结构重构无契约/错误码/数据模型变更，真相源文档不动。对抗复核（3 视角 × 默认证伪）全判逐值等价、零缺陷；`pnpm verify` 149 + `pnpm test:db` 96 全绿。
+
+**预防**：对「并行但分叉」的一对流程做去重时，只抽**真正逐字符相同**的骨架（守卫 / 选项 / 编排外壳），分叉的业务体保持显式展开。判据：若去重要靠往回调里塞 if / 配置项来还原差异，就是抽过头了——重复的是结构、不是逻辑，硬合并会把刻意的不变量差异埋进抽象、让下次改 publish 不小心也改了 revert。守卫类重复**优先**抽，因为「漏写一处守卫」是安全问题；分叉的业务体**优先**不抽，因为可读的线性展开比省几行更重要。
+
+## 2026-06-23 | 文件级 tsc 把 .js emit 进 packages/*/src，撞坏 format:check / eslint；要在 git+prettier+eslint 三处各自 ignore
+
+**现象**：`pnpm verify` 在 format:check 阶段对 packages/core/src 下 ~39 个 `.js` 报「Code style issues」、eslint 又对其中 context.js/errors.js/index.js 报「not found by the project service」。这些 `.js` 与同名 `.ts` 并排、内容是后者的编译产物、全部未跟踪（`git ls-files` 跟踪数 0）。改动文件没碰它们，verify 却红在一堆「没动过的文件」上。
+
+**原因**：packages/*/src 是纯 TypeScript，运行时直接走 .ts（package.json `exports` 指向 `./src/index.ts`，无 dist 构建步骤）。但某个**文件级 `tsc <file>`**（显式传文件名时会忽略 tsconfig 的 noEmit、且不带 `--noEmit`）会把该文件 + 其传递依赖逐个 emit 成 `.js` 落到 src 旁边。根因在仓库外（全局 post-edit 钩子按文件跑 tsc）→ 仓库内改不动钩子，只能让各检查器各自忽略。关键坑：prettier 用 `.prettierignore`、eslint 用 `eslint.config.js` 的 `ignores`、git 用 `.gitignore`——**三套独立的忽略机制**，只补一处，另两处照样红（先补了 git+prettier，eslint 仍报）。
+
+**处理**：在 `.gitignore` + `.prettierignore` + `eslint.config.js` 三处各加 `packages/*/src/**/*.{js,d.ts,js.map}`（eslint 是 `ignores` 数组三条 glob），并删掉现存 39 个未跟踪产物。三套机制各自验证生效（format:check / eslint / `git status` 全净）。
+
+**预防**：纯 TS 源码目录里出现 `.js` 一律视作编译污染，别提交也别让它进任何检查器扫描面。给「源码目录的构建产物」配忽略时记住 prettier/eslint/git 三套 ignore 互不通用、要逐一配齐。定位「verify 突然红在一堆没动过的文件上」时，第一反应是 `git status` 看是不是未跟踪的 emit 产物，而不是真去 format/lint 它们。

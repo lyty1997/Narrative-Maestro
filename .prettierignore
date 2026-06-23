@@ -5,3 +5,8 @@ coverage/
 .claude/
 apps/**/.next/
 pnpm-lock.yaml
+
+# TS 源码目录里的编译产物（误跑 tsc 的 emit），与 .gitignore 同步——不参与 format:check
+packages/*/src/**/*.js
+packages/*/src/**/*.d.ts
+packages/*/src/**/*.js.map
