@@ -187,3 +187,15 @@
 **处理**：在 `.gitignore` + `.prettierignore` + `eslint.config.js` 三处各加 `packages/*/src/**/*.{js,d.ts,js.map}`（eslint 是 `ignores` 数组三条 glob），并删掉现存 39 个未跟踪产物。三套机制各自验证生效（format:check / eslint / `git status` 全净）。
 
 **预防**：纯 TS 源码目录里出现 `.js` 一律视作编译污染，别提交也别让它进任何检查器扫描面。给「源码目录的构建产物」配忽略时记住 prettier/eslint/git 三套 ignore 互不通用、要逐一配齐。定位「verify 突然红在一堆没动过的文件上」时，第一反应是 `git status` 看是不是未跟踪的 emit 产物，而不是真去 format/lint 它们。
+
+## 2026-06-24 | createProject 钩子建仓后 tx2 final 失败 → Gitea 仓成永久孤儿，需 UoW opt-in 补偿钩子回收（GitHub #10）
+
+**现象**：A.11-P1 把 `createProject` 建仓从 tx2 回调内上移到 UoW `externalEffect` 钩子（tx1 后、tx2 前）。钩子建仓成功后，tx2 `insertProject` 命中同租户重名 `title_conflict`（**final**）→ 抛 `DomainError(final)` → `markFailedFinal` + rethrow。钩子建的 Gitea 仓没有回收路径：**retryable** 失败由同 key reclaim 重跑钩子 + `createRepo` create-or-get 幂等复用同仓（已覆盖）；**final** 失败下同 key 重放命中 `failed_final` → 不再跑钩子 → 仓永久孤儿。每个新 Idempotency-Key 的重名建项目尝试泄漏一个孤儿仓，长期累积。触发条件 = A.11 接真 Gitea（fake provisioner 无副作用触发不到，A.11 落地后激活）。
+
+**原因**：UoW 通用层只有「建副作用」（externalEffect）没有「拆副作用」的对称机制；service 层又拿不到「钩子是否成功执行 + 失败是 final 还是 retryable」这两个判断（都在 UoW 内部），无法自己可靠地决定何时删仓。
+
+**处理**：给 `withIdempotentUnitOfWork` 加 **opt-in** 补偿钩子 `compensateExternalEffect?: (effect, ctx) => Promise<void>`（与 externalEffect 对称）。catch 块先 `classifyFailure(err)` 得 `cls`、`markFailure(cls)`、再 `if (cls.final && effectRan && opts.compensateExternalEffect)` best-effort 调补偿器（吞错经 `onBackgroundError` 上报，**绝不覆盖**rethrow 的原始业务错误），最后 `throw err`。三条件缺一不补偿：**retryable 不补**（留副作用给 reclaim 复用）、**钩子自身失败(effectRan=false)不补**（无副作用可拆 / 留给 reclaim）、**没注入补偿器不补**（publish/revert 即如此，commit 残留走对账）。`effectRan` 用独立布尔——**不能**用 `effect !== undefined` 替代，因 `createRepo` 返回 `void`、effect 恒 undefined 会把「已建仓」误判成「没建」。端口加 `deleteRepo`（GiteaClient `DELETE /repos/{org}/{repo}`，**幂等**：204/404 都算成功）。`createProject` 注入 `compensateExternalEffect: () => deleteRepo({ gitRepoPath })`（闭包捕获本次 path）。同步真相源 `chapter-publish-spec §3.2/§3.4` + `repo-contract §8.1`（并纠正其 A.11-P1 遗留的「tx2 内 createRepo」漂移）。对抗复核 4 视角（触发条件 / 并发幂等 / 错误路径回归 / 契约文档）全 `fix_sound` 高置信零 P0–P2；`pnpm verify` 153 + `pnpm test:db` 101（含真 PG 补偿矩阵 5 例：final 触发 / retryable 不触发 / effectRan=false 不触发 / 无补偿器 / 补偿器抛错经 onBackgroundError 且不覆盖原始错误）全绿。
+
+**残留边界（诚实标注）**：补偿是 best-effort——若 `deleteRepo` 自身失败（Gitea 故障）或崩溃在 `markFailedFinal` 与 `deleteRepo` 之间，仓仍残留且无自动回收（Reconciler 只清孤立 commit、不扫孤儿空仓），靠 `onBackgroundError` 观测。**严格优于修复前**（原来每次 `title_conflict` 都泄漏；现在仅「final 冲突 ∩ Gitea 故障」双重故障才泄漏一个空仓、无数据损失），M1 可接受。彻底闭合需一个孤儿仓对账（列 Gitea org 下 repo vs `projects.git_repo_path` 回收无引用空仓），留 follow-up issue。
+
+**预防**：跨存储「先建外部副作用 → 再写 PG」的 create，必须为「PG 终态(final)拒绝」配一条补偿路径，否则副作用泄漏。补偿的触发判断（副作用是否已建 + 失败是否 final）放**最懂时序的 UoW 通用层**、用 opt-in 钩子承载，而非让每个 service 推理 UoW 内部时序（脆弱）。区分 final/retryable 是关键：retryable 留副作用给重试复用、final 才拆。补偿一律 best-effort + 不覆盖原始业务错误；并诚实标注「补偿也失败」的残留边界，别假装 100% 闭合。

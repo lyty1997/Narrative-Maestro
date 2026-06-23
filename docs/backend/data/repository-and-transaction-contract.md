@@ -490,10 +490,10 @@ interface CommandContext {
 
 1. 生成 `project_id`（UUIDv7）与确定性 `git_repo_path = repos/{project_id}`（纯计算，不需调外部）。
 2. 调 `withIdempotentUnitOfWork(ctx, opts, fn)`；`opts` 由 service 组装：`requestHash = computeRequestHash("project.create", command)`、`successStatus = 201`、`resourceType = "project"`、`resourceId = project_id`、`toSnapshot`（domain→wire 序列化器，构造期注入，core 不 import wire DTO）。
-3. 在 UoW 回调 `fn`（tx2）内按序：① `gitRepoProvisioner.createRepo({ gitRepoPath })`（跨存储外部副作用）→ ② `insertProject` → ③ append EventStore `project.created`。`markSucceeded` 在同一 tx2 由 UoW 完成。
+3. UoW `externalEffect` 钩子（tx1 提交后、tx2 前）执行 ① `gitRepoProvisioner.createRepo({ gitRepoPath })`（跨存储外部副作用）；tx2 回调 `fn` 内按序 ② `insertProject` → ③ append EventStore `project.created`。`markSucceeded` 在同一 tx2 由 UoW 完成。（A.11-P1 把建仓从 tx2 内上移到钩子，见 `chapter-publish-spec §3.4`。）
 4. 返回 `IdempotentOutcome<ProjectRecord>`；apps/api 据 `replayed` 分流（首次 domain→wire 映射剔除内部 `git_repo_path`，重放直接用 snapshot）。
 
-**跨存储顺序与幂等（§1.3b / §7.3）**：tx1（begin）已先于 tx2 独立提交 `processing` 幂等行，故 `createRepo` 这个外部副作用发生在「幂等行已持久化」之后，满足"先持久化幂等行、再做副作用"。代价：`createRepo` 在 tx2（PG 事务）内执行，事务在 Gitea HTTP 调用期间保持打开——M1 单用户低并发可接受；若 A.11/M2 实测 Gitea 时延占用 app 池连接成为问题，再把建仓移到 tx1 与 tx2 之间的钩子（需扩展 UoW helper）。**要求 A.11 的 `createRepo` 幂等**（create-or-get）：tx2 在 createRepo 成功后若 `insertProject`/append 失败回滚，Gitea 仓会留作孤儿；同 key+hash 重试会 reclaim → 重入 tx2 → 再次 `createRepo`，故必须可重复调用不报错。
+**跨存储顺序与幂等（§1.3b / §7.3）**：tx1（begin）已先于钩子独立提交 `processing` 幂等行，故 `createRepo` 这个外部副作用发生在「幂等行已持久化」之后，满足"先持久化幂等行、再做副作用"。A.11-P1 已把建仓从 tx2 内上移到 tx1 与 tx2 之间的 `externalEffect` 钩子（扩展了 UoW helper），PG 业务事务**不再**在 Gitea HTTP 往返期间持有连接。**`createRepo` 幂等**（create-or-get）：钩子建仓成功后若 tx2 `insertProject`/append 失败回滚，Gitea 仓会留作孤儿——**retryable** 失败由同 key+hash 重试 reclaim → 重跑钩子 → `createRepo` 复用同仓（故必须可重复调用不报错）；**final** 失败（如 `title_conflict`，同 key 重放不再跑钩子）则由注入的 `compensateExternalEffect` → `deleteRepo` best-effort 同步删仓回收（#10，见 `chapter-publish-spec §3.2 / §3.4`）。`deleteRepo` 幂等：仓不存在（404）视为已删。
 
 **唯一冲突**：同租户未删除项目 `title` 唯一由 `projects_tenant_title_active_idx` 强制。`insertProject` 命中 23505 → 抛 `RepositoryConflictError("project.title_conflict")`；service 在 `fn` 内捕获并转 `DomainError("project.title_conflict", { params:{ title } })`（`idempotencyFinal=true`）→ UoW `markFailedFinal`，同 key+hash 重放原 409（语义正确：重试同请求仍冲突；不同 key 是新意图，应另出 409）。`ProjectRepository.insertProject` 不能自己调用 Gitea；建仓是 service facade 的外部依赖。
 

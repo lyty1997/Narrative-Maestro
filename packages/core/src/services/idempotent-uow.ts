@@ -71,8 +71,12 @@ export function createIdempotentUnitOfWork(deps: Readonly<IdempotentUowDeps>): {
   const { withTenantTransaction } = deps;
 
   // tx3：另起事务记失败终态。best-effort——次级失败经 onBackgroundError 上报后吞掉，不覆盖原始业务错误。
-  async function markFailure(ctx: TenantContext, recordId: string, err: unknown): Promise<void> {
-    const cls = classifyFailure(err);
+  // cls 由调用方（catch 块）先分类好传入：补偿判断（§3.2 三条件之一 final）与本函数共用同一份分类，避免重复 classify。
+  async function markFailure(
+    ctx: TenantContext,
+    recordId: string,
+    cls: FailureClassification
+  ): Promise<void> {
     const input: IdempotencyFailureInput = {
       id: recordId,
       responseStatus: cls.httpStatus,
@@ -123,18 +127,27 @@ export function createIdempotentUnitOfWork(deps: Readonly<IdempotentUowDeps>): {
 
     const recordId = begun.record.id;
 
+    // effectRan：externalEffect 是否成功执行完毕。补偿（§3.2）只在「钩子已建副作用」时才有意义——钩子自身失败
+    // （effectRan=false）时副作用可能没建/建了一半，留给重试 reclaim，不补偿。effect/effectRan 提到 try 外声明，
+    // 让 catch 也能读到（catch 与 try 同级）。不能用 `effect !== undefined` 替代 effectRan：钩子可能合法返回
+    // undefined（如 createRepo 的 Promise<void>），那样会把「已建仓」误判成「没建」。
+    let effectRan = false;
+    let effect: E = undefined as E;
+
     // tx1(begin) 已独立提交（processing 行存活）→ 外部副作用钩子（§3.2）→ tx2 业务原子。
-    // 钩子与 tx2 同处一个 try：两者任一失败都走 tx3 markFailure。钩子失败时外部副作用「可能已发生」，
-    // 由 classifyFailure 决定 final/retryable——retryable 不删幂等行，保留同 key 自愈空间（详见 chapter-publish-spec §3.3）。
+    // 钩子与 tx2 同处一个 try：两者任一失败都走 tx3 markFailure；final 失败且钩子已执行时再 best-effort 补偿（§3.2，#10）。
     try {
       // ── 外部副作用钩子：tx1 提交后、tx2 开启前（仅 begin=started 走到这里，replay 已在上面 return，不重复副作用）──
-      // 无钩子（createChapter 等纯 PG 写）→ effect=undefined（默认 E=undefined），与改造前行为完全一致。
-      // `as E` 把 `E | undefined` 收窄回 `E`。健全性依赖调用约定「提供非 undefined E ⇔ 提供 externalEffect」：
+      // 无钩子（createChapter 等纯 PG 写）→ effect 保持 undefined（默认 E=undefined），与改造前行为完全一致。
+      // `as E` 把 `undefined` 收窄回 `E`。健全性依赖调用约定「提供非 undefined E ⇔ 提供 externalEffect」：
       //   - 正常用法 E 由 externalEffect 的返回类型推断，约定天然成立；
       //   - 该约定当前未在类型层强制（externalEffect 是可选属性，E 与其未关联），靠调用方自律——
-      //     若有人显式钉死非 undefined E 却省略 externalEffect，else 分支会把 undefined 当 E 漏给 fn（运行期隐患）。
+      //     若有人显式钉死非 undefined E 却省略 externalEffect，effect 会保持 undefined 漏给 fn（运行期隐患）。
       // 现有消费者（createProject 传钩子 / createChapter 用默认 E=undefined）均遵守；收紧为关联联合见 #26。
-      const effect = (opts.externalEffect ? await opts.externalEffect(ctx) : undefined) as E;
+      if (opts.externalEffect) {
+        effect = await opts.externalEffect(ctx);
+        effectRan = true;
+      }
 
       // ── tx2：业务写 + append + markSucceeded 同一事务原子 ─────────────────────────
       const result = await withTenantTransaction(ctx, async (tx) => {
@@ -150,11 +163,22 @@ export function createIdempotentUnitOfWork(deps: Readonly<IdempotentUowDeps>): {
       });
       return { replayed: false, result };
     } catch (err) {
-      // ── tx3：记失败终态（best-effort），随后**重新抛出原始业务错误** ──────────────
+      // ── tx3：记失败终态（best-effort）。先分类——cls.final 同时决定 markFailedFinal/Retryable 与是否补偿。──
+      const cls = classifyFailure(err);
       try {
-        await markFailure(ctx, recordId, err);
+        await markFailure(ctx, recordId, cls);
       } catch (markErr) {
         deps.onBackgroundError?.("idempotency.markFailure", markErr);
+      }
+      // ── 补偿外部副作用（§3.2，回应 #10）：仅 final + 钩子已成功执行 + 调用方提供补偿器，三者同时满足才拆。──
+      // retryable 不补偿（留副作用给同 key 重试 reclaim 复用）；钩子未成功执行不补偿（无副作用可拆 / 留给 reclaim）。
+      // best-effort：补偿自身抛错经 onBackgroundError 上报，**不覆盖**下面 rethrow 的原始业务错误。
+      if (cls.final && effectRan && opts.compensateExternalEffect) {
+        try {
+          await opts.compensateExternalEffect(effect, ctx);
+        } catch (compErr) {
+          deps.onBackgroundError?.("idempotency.compensateExternalEffect", compErr);
+        }
       }
       throw err;
     }

@@ -51,6 +51,7 @@
 
 ```text
 opts.externalEffect?: (ctx) => Promise<E>   // tx1 提交后、tx2 开启前执行；产出 E 透传给 fn
+opts.compensateExternalEffect?: (effect, ctx) => Promise<void>   // tx2 终态(final)失败时 best-effort 拆掉钩子已建的副作用（opt-in，#10）
 fn: (tx, effect: E) => Promise<R>           // effect 为钩子产出（如 { sha }）；无钩子时 E=undefined
 ```
 
@@ -58,6 +59,7 @@ fn: (tx, effect: E) => Promise<R>           // effect 为钩子产出（如 { sh
 - 泛型 `E` 默认 `undefined`：无 `externalEffect` 的调用（createChapter 等纯 PG 写）签名与行为**完全不变**，`fn` 仍可只声明 `(tx)`，`effect` 为 `undefined`。
 - 钩子在 **tx1 已提交之后**执行：保证「先持久化幂等行、再做外部副作用」，崩溃窗口里幂等行已落地（processing），重试可 reclaim。
 - 钩子与 tx2 同处一个 `try`：两者任一抛错都走 tx3 `markFailure`（`classifyFailure` 决定 final/retryable），钩子失败时副作用「可能已发生」→ 不删幂等行。
+- **补偿钩子 `compensateExternalEffect`（opt-in，回应 #10）**：仅当三者同时满足时，UoW 在 `markFailure` 之后 **best-effort** 调一次补偿器拆掉副作用——① 失败被分类为 **final**（同 key 重放不再跑钩子 → 副作用确定成孤儿）；② 钩子**已成功执行过**（`effectRan` 标志，非钩子自身失败；钩子失败时副作用可能没建/建了一半，留给重试 reclaim）；③ 调用方提供了补偿器。补偿吞错经 `onBackgroundError` 上报，**绝不覆盖**要返回用户的原始业务错误。**retryable 不补偿**——留副作用给同 key 重试复用（createRepo create-or-get / commit content_hash）。补偿是 opt-in：`createProject` 提供（删孤儿仓，§3.4），`publish`/`revert` **不提供**——其 commit 残留按 §3.5-④ 走对账，删历史 commit 既危险又无必要。
 
 ### 3.3 失败语义（对齐 §7.3）
 
@@ -72,6 +74,10 @@ fn: (tx, effect: E) => Promise<R>           // effect 为钩子产出（如 { sh
 ### 3.4 createProject 迁移
 
 `createProject` 把 `gitRepoProvisioner.createRepo` 从 tx2 回调内移到 `externalEffect` 钩子（createRepo 仍 create-or-get 幂等，迁移不改其幂等契约）。回归测试：真 PG + fake provisioner，覆盖建仓成功/失败/重放，确认与迁移前等价。
+
+**孤儿仓补偿（#10）**：钩子建仓后若 tx2 命中 `title_conflict`（**final**），同 key 重放不再跑钩子 → 仓永久孤儿（每个新 Idempotency-Key 的重名尝试泄漏一个）。故 createProject 同时注入 `compensateExternalEffect: () => gitRepoProvisioner.deleteRepo({ gitRepoPath })`，由 UoW 在 final 失败时 best-effort 删仓（§3.2 三条件）。retryable 失败不删——留给同 key 重试 reclaim 复用同仓。`deleteRepo` 幂等：仓不存在（404）视为已达目标。与 publish/revert 的对比：后者**不**注入补偿器，commit 残留交对账（删历史 commit 危险且无必要），建仓孤儿则可安全直接删。
+
+**残留边界（诚实标注）**：补偿是 best-effort——若 `deleteRepo` 自身失败（Gitea 故障）或进程崩溃在 `markFailedFinal` 与 `deleteRepo` 之间，仓仍残留；此时幂等行已 `failed_final`、同 key 重放不再跑钩子，故仓无自动回收，仅靠 `onBackgroundError` 观测。这严格优于修复前（修复前**每次** `title_conflict` 都泄漏；修复后仅「final 冲突 ∩ Gitea 故障」双重故障才泄漏一个空仓、无数据损失、不阻塞用户），M1 可接受。`eventstore-spec §8` 的 Reconciler 只清孤立 commit、不扫孤儿空仓，故彻底闭合需一个孤儿仓对账（列 Gitea org 下 repo vs `projects.git_repo_path` 回收无引用空仓），留 follow-up。
 
 ### 3.5 一致性模型与孤儿处理（回应 review #1）
 

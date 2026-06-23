@@ -81,7 +81,11 @@ export function createProjectService(deps: Readonly<ProjectServiceDeps>): Projec
           // 跨存储顺序（§8.1 / chapter-publish-spec §3.4）：建仓从 tx2 回调内上移到 tx1 与 tx2 之间的外部副作用钩子，
           // PG 业务事务不再在 Gitea HTTP 往返期间持有连接。createRepo 仍 create-or-get 幂等（迁移不改其幂等契约）；
           // replay 命中不跑钩子（避免重复建仓）；钩子失败 → markFailedRetryable（同 key 可重试，见 idempotent-uow §3.3）。
-          externalEffect: () => deps.gitRepoProvisioner.createRepo({ gitRepoPath })
+          externalEffect: () => deps.gitRepoProvisioner.createRepo({ gitRepoPath }),
+          // 孤儿仓补偿（#10，chapter-publish-spec §3.2/§3.4）：tx2 命中 title_conflict（final）→ 同 key 重放不再跑钩子
+          //（仓永久孤儿）→ UoW 在 final 失败时 best-effort 调本钩子删仓。retryable 失败不调（留给重试 reclaim 复用同仓）。
+          // deleteRepo 幂等（仓不存在=已删）；失败由 UoW 吞掉经 onBackgroundError 上报，不影响返回给用户的 409。
+          compensateExternalEffect: () => deps.gitRepoProvisioner.deleteRepo({ gitRepoPath })
         },
         async (tx) => {
           // tx1(begin) + 建仓(钩子) 均已完成 → tx2 只做本地原子写（insert + append），不含外部 I/O。

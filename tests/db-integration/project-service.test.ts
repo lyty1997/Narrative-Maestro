@@ -22,7 +22,9 @@ import {
 import type {
   CommandContext,
   CreateProjectCommand,
+  CreateRepoInput,
   DbClient,
+  DeleteRepoInput,
   GitRepoProvisioner,
   ProjectRecord,
   ProjectService,
@@ -38,8 +40,11 @@ let withSystemTransaction: WithSystemTransaction;
 let service: ProjectService;
 
 // fake 建仓端口（真实 Gitea = A.11）：记录调用次数，验证 replay 时 fn 不再跑故不再建仓。
-const createRepo = vi.fn(() => Promise.resolve());
-const provisioner: GitRepoProvisioner = { createRepo };
+// 显式声明入参签名（而非默认无参 vi.fn）→ `.mock.calls[i][0]` 有类型，可断言「补偿删的正是冲突那次建的 path」。
+const createRepo = vi.fn<(input: CreateRepoInput) => Promise<void>>(() => Promise.resolve());
+// deleteRepo（#10 孤儿仓补偿）：UoW 在 createProject 的 final 失败时 best-effort 调用拆孤儿仓。fake 默认成功（幂等删）。
+const deleteRepo = vi.fn<(input: DeleteRepoInput) => Promise<void>>(() => Promise.resolve());
+const provisioner: GitRepoProvisioner = { createRepo, deleteRepo };
 
 // 注入的快照序列化器（A.08 路由会注入真实 domain→wire mapper）：产出 JSON-safe 资源快照。
 const toProjectSnapshot = (p: ProjectRecord): unknown => ({ id: p.id, title: p.title, status: p.status });
@@ -61,6 +66,8 @@ beforeAll(async () => {
 
 beforeEach(() => {
   createRepo.mockClear();
+  deleteRepo.mockClear();
+  createRepo.mockReturnValue(Promise.resolve()); // 清掉上个用例可能设的 mockRejectedValueOnce 残留
 });
 
 afterAll(async () => {
@@ -134,6 +141,8 @@ describe("A.08 ProjectService 真 PG", () => {
     expect(out.replayed).toBe(false);
     expect(createRepo).toHaveBeenCalledTimes(2);
     expect((await service.listProjects(ctx, { limit: 50 })).items.length).toBe(1);
+    // #10：第一次钩子自身失败（effectRan=false）→ 无副作用可拆；该次失败又是 retryable → 两重原因都不补偿 → 全程不删仓。
+    expect(deleteRepo).not.toHaveBeenCalled();
   });
 
   it("title 唯一冲突 → DomainError(final) 不落库；同 key 重放原 409 错误体", async () => {
@@ -146,6 +155,12 @@ describe("A.08 ProjectService 真 PG", () => {
     );
     const page = await service.listProjects(ctx, { limit: 50 });
     expect(page.items.length).toBe(1); // 冲突未落第二行
+
+    // #10：第二次（冲突那次）钩子已建仓、tx2 title_conflict 是 final → UoW best-effort 补偿删孤儿仓恰一次，
+    // 且删的正是第二次建的那个仓（createRepo 第 2 次调用的 path）；第一次成功的仓不删。
+    expect(createRepo).toHaveBeenCalledTimes(2);
+    expect(deleteRepo).toHaveBeenCalledOnce();
+    expect(deleteRepo.mock.calls[0]?.[0]).toEqual(createRepo.mock.calls[1]?.[0]);
 
     const replay = await service.createProject(ctx, mkReq(), mkCmd("重名"), optsDup);
     expect(replay.replayed).toBe(true);

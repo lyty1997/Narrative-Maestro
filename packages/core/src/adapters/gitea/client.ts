@@ -27,7 +27,11 @@ import type {
   GitContentStore
 } from "../../services/git-content-store.ts";
 import type { GitCommitMeta, GitCommitQuery, GitHistoryReader } from "../../services/git-history-reader.ts";
-import type { CreateRepoInput, GitRepoProvisioner } from "../../services/git-repo-provisioner.ts";
+import type {
+  CreateRepoInput,
+  DeleteRepoInput,
+  GitRepoProvisioner
+} from "../../services/git-repo-provisioner.ts";
 
 export interface GiteaConfig {
   readonly baseUrl: string; // 形如 http://127.0.0.1:3001（含末尾斜杠也可，内部会规整）
@@ -187,6 +191,20 @@ export function createGiteaClient(
     throw new Error(`Gitea createRepo 失败：status=${response.status} repo=${repoName}`, { cause: detail });
   };
 
+  // 删孤儿仓（#10）：DELETE /repos/{owner}/{repo}。仅由 UoW 在 createProject 的 final 失败时 best-effort 调用。
+  // 幂等：204=删成功 / 404=仓本就不存在（已达「已删」目标）→ 都视为成功。其余 status 抛错，由 UoW 吞掉经 onBackgroundError 上报。
+  const deleteRepo = async (input: Readonly<DeleteRepoInput>): Promise<void> => {
+    const repoName = extractRepoName(input.gitRepoPath);
+    const url = `${base}/api/v1/repos/${encodeURIComponent(config.org)}/${encodeURIComponent(repoName)}`;
+    const response = await fetchWithTimeout(url, { method: "DELETE", headers: authJsonHeaders() }, timeoutMs);
+    if (response.status === 204 || response.status === 404) {
+      await discardBody(response);
+      return;
+    }
+    const detail = await safeReadText(response);
+    throw new Error(`Gitea deleteRepo 失败：status=${response.status} repo=${repoName}`, { cause: detail });
+  };
+
   const getFile = async (
     gitRepoPath: string,
     filePath: string,
@@ -322,5 +340,5 @@ export function createGiteaClient(
     return parsed.map((item) => ({ sha: item.sha, message: item.commit.message.trimEnd() }));
   };
 
-  return { createRepo, getFile, commitFile, listCommits };
+  return { createRepo, deleteRepo, getFile, commitFile, listCommits };
 }

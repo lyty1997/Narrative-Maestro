@@ -107,6 +107,40 @@ describe("A.11 GiteaClient.createRepo", () => {
   });
 });
 
+describe("#10 GiteaClient.deleteRepo（孤儿仓回收）", () => {
+  it("204 → 删仓成功，且 URL/method/headers 映射正确（DELETE /repos/{org}/{repo}）", async () => {
+    const fetchMock = stubFetch(() => Promise.resolve(new Response(null, { status: 204 })));
+    const client = createGiteaClient(config);
+
+    await expect(client.deleteRepo({ gitRepoPath: "repos/018f-proj-id" })).resolves.toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledOnce();
+
+    const call = recordedCalls[0];
+    expect(call?.input).toBe("http://127.0.0.1:3001/api/v1/repos/nm-platform/018f-proj-id");
+    expect(call?.init?.method).toBe("DELETE");
+    expect(new Headers(call?.init?.headers).get("authorization")).toBe("token test-token-secret");
+    expect(call?.init?.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it("404（仓本就不存在）→ 幂等视为已删成功，不抛错", async () => {
+    stubFetch(() => Promise.resolve(new Response("not found", { status: 404 })));
+    const client = createGiteaClient(config);
+    await expect(client.deleteRepo({ gitRepoPath: "repos/gone" })).resolves.toBeUndefined();
+  });
+
+  it("500 → 抛错（由 UoW 吞掉经 onBackgroundError 上报，不覆盖原始业务错误）", async () => {
+    stubFetch(() => Promise.resolve(new Response("boom", { status: 500 })));
+    const client = createGiteaClient(config);
+    await expect(client.deleteRepo({ gitRepoPath: "repos/p1" })).rejects.toThrow(/status=500/);
+  });
+
+  it("网络层失败（fetch reject）→ 抛错", async () => {
+    stubFetch(() => Promise.reject(new Error("ECONNREFUSED")));
+    const client = createGiteaClient(config);
+    await expect(client.deleteRepo({ gitRepoPath: "repos/p2" })).rejects.toThrow(/网络失败/);
+  });
+});
+
 describe("A.11-P2 GiteaClient.getFile", () => {
   it("200 → base64 解码 + 返回 blobSha/lastCommitSha；URL/headers 映射正确", async () => {
     const fetchMock = stubFetch(() =>

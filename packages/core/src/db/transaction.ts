@@ -62,6 +62,13 @@ export type WithSystemTransaction = <T>(fn: SystemTransactionFn<T>) => Promise<T
 // 仅 begin=started（首次 / reclaim）才执行；replay 命中**不执行**（避免重复副作用）。
 export type ExternalEffectFn<E> = (ctx: TenantContext) => Promise<E>;
 
+// 外部副作用补偿钩子（chapter-publish-spec §3.2，回应 #10）：当业务以**终态(final)**失败、且 externalEffect 钩子
+// **已成功执行过**时，UoW 在 markFailure 之后 best-effort 调用它拆掉钩子建立的副作用（如 createProject 删孤儿 Gitea
+// 仓）。retryable 失败**不**调用——留副作用给同 key 重试 reclaim 复用（createRepo create-or-get / commit content_hash）。
+// 收 effect（钩子产出，定位要拆什么）+ ctx，返回 void。补偿自身抛错由 UoW 吞掉经 onBackgroundError 上报，绝不覆盖
+// 要返回用户的原始业务错误。opt-in：不提供 = 不补偿（publish/revert 的 commit 残留按 §3.5-④ 对账处理，不删历史 commit）。
+export type CompensateEffectFn<E> = (effect: E, ctx: TenantContext) => Promise<void>;
+
 // 幂等 UoW 的业务回调：tx = 绑定本事务的 TenantDb；effect = externalEffect 钩子产出（无钩子时为 undefined）。
 // E 默认 undefined（与 IdempotentUowOptions / WithIdempotentUnitOfWork 的泛型默认一致）。
 // 兼容旧形：仅收 tx 的回调（如 createChapter）在结构上仍可赋给本类型（少一个参数可赋给多一个参数的函数）。
@@ -82,6 +89,9 @@ export interface IdempotentUowOptions<T, E = undefined> extends CommandContext {
   toSnapshot: (result: T) => unknown;
   // 可选外部副作用钩子（见 ExternalEffectFn）：在 tx1 与 tx2 之间执行，产出透传给 fn。省略 = 纯 PG 写。
   externalEffect?: ExternalEffectFn<E>;
+  // 可选补偿钩子（见 CompensateEffectFn）：仅在「final 失败 + externalEffect 已成功执行」时 best-effort 调用拆副作用。
+  // 省略 = 不补偿。E 与 externalEffect 共享（补偿器收同一 effect 产出）。
+  compensateExternalEffect?: CompensateEffectFn<E>;
 }
 
 // withIdempotentUnitOfWork 的返回（§7.2）：首次执行带 domain 结果；命中重放带首次持久化的 status + 快照响应体。

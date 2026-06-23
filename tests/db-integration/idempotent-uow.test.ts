@@ -21,6 +21,7 @@ import {
 } from "@narrative-maestro/core";
 import type {
   ChapterRecord,
+  CompensateEffectFn,
   DbClient,
   IdempotentUowFn,
   IdempotentUowOptions,
@@ -483,5 +484,126 @@ describe("A.11-P1 外部副作用钩子（tx1/tx2 之间）", () => {
       withIdempotentUnitOfWork(ctx, opts, chapterFn(ctx, projectId, chapterId, 1, "x"))
     ).rejects.toBeInstanceOf(IdempotencyInProgressError);
     expect(hook).not.toHaveBeenCalled();
+  });
+});
+
+describe("#10 补偿钩子 compensateExternalEffect（final 失败拆外部副作用）", () => {
+  // 共用 opts：钩子产出 { sha }，补偿器由用例注入；业务回调按需抛 final/retryable。
+  function makeHookOpts(
+    key: string,
+    chapterId: string,
+    compensate: CompensateEffectFn<{ sha: string }>
+  ): IdempotentUowOptions<ChapterRecord, { sha: string }> {
+    return {
+      operationType: "chapter.create",
+      idempotencyKey: key,
+      requestHash: HASH_A,
+      successStatus: 201,
+      resourceType: "chapter",
+      resourceId: chapterId,
+      toSnapshot: (c) => ({ id: c.id }),
+      externalEffect: () => Promise.resolve({ sha: "side-effect-sha" }),
+      compensateExternalEffect: compensate
+    };
+  }
+
+  // DomainError 默认 final（模拟 createProject 的 title_conflict：钩子已建仓、tx2 业务终态拒绝）。
+  const finalFn: IdempotentUowFn<ChapterRecord, { sha: string }> = () =>
+    Promise.reject(new DomainError("chapter.number_conflict", { params: { chapter_number: 1 } }));
+
+  it("业务 final 失败 + 钩子已执行 → 补偿调用一次（收到钩子产出 effect + ctx），原始错误仍抛出", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const key = `chapter.create:${createUuidV7()}`;
+    const compensate = vi.fn<(effect: { sha: string }, ctx: TenantContext) => Promise<void>>(() =>
+      Promise.resolve()
+    );
+    const opts = makeHookOpts(key, createUuidV7(), compensate);
+
+    await expect(withIdempotentUnitOfWork(ctx, opts, finalFn)).rejects.toBeInstanceOf(DomainError);
+    expect(compensate).toHaveBeenCalledOnce();
+    expect(compensate).toHaveBeenCalledWith({ sha: "side-effect-sha" }, ctx); // 拿到钩子产出 + ctx
+    expect(await countChapters(ctx, projectId)).toBe(0); // tx2 回滚，无业务行
+  });
+
+  it("业务 retryable 失败 + 钩子已执行 → 不补偿（留副作用给同 key 重试 reclaim 复用）", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const key = `chapter.create:${createUuidV7()}`;
+    const compensate = vi.fn<(effect: { sha: string }, ctx: TenantContext) => Promise<void>>(() =>
+      Promise.resolve()
+    );
+    const opts = makeHookOpts(key, createUuidV7(), compensate);
+    const retryableFn: IdempotentUowFn<ChapterRecord, { sha: string }> = () =>
+      Promise.reject(new Error("pg blip")); // generic → system.unknown → retryable
+
+    await expect(withIdempotentUnitOfWork(ctx, opts, retryableFn)).rejects.toThrow("pg blip");
+    expect(compensate).not.toHaveBeenCalled();
+    expect(await countChapters(ctx, projectId)).toBe(0);
+  });
+
+  it("钩子自身失败（effectRan=false）→ 不补偿（无副作用可拆 / 留给 reclaim）", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const key = `chapter.create:${createUuidV7()}`;
+    const chapterId = createUuidV7();
+    const compensate = vi.fn<(effect: { sha: string }, ctx: TenantContext) => Promise<void>>(() =>
+      Promise.resolve()
+    );
+    const opts: IdempotentUowOptions<ChapterRecord, { sha: string }> = {
+      ...makeHookOpts(key, chapterId, compensate),
+      externalEffect: () => Promise.reject(new Error("gitea down")) // 钩子未产出 → effectRan=false
+    };
+    const fn = vi.fn(chapterFn(ctx, projectId, chapterId, 1, "不该执行"));
+
+    await expect(withIdempotentUnitOfWork(ctx, opts, fn)).rejects.toThrow("gitea down");
+    expect(fn).not.toHaveBeenCalled();
+    expect(compensate).not.toHaveBeenCalled();
+  });
+
+  it("final 失败但未提供补偿器（opt-in，如 publish/revert）→ 正常抛原始错误，不因缺补偿器报错", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const key = `chapter.create:${createUuidV7()}`;
+    const opts: IdempotentUowOptions<ChapterRecord, { sha: string }> = {
+      operationType: "chapter.create",
+      idempotencyKey: key,
+      requestHash: HASH_A,
+      successStatus: 201,
+      resourceType: "chapter",
+      resourceId: createUuidV7(),
+      toSnapshot: (c) => ({ id: c.id }),
+      externalEffect: () => Promise.resolve({ sha: "no-compensator" })
+      // 故意不提供 compensateExternalEffect（opt-in）
+    };
+
+    await expect(withIdempotentUnitOfWork(ctx, opts, finalFn)).rejects.toBeInstanceOf(DomainError);
+    expect(await countChapters(ctx, projectId)).toBe(0);
+  });
+
+  it("补偿器自身抛错 → 经 onBackgroundError 上报，且不覆盖原始业务错误", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const key = `chapter.create:${createUuidV7()}`;
+    const onBackgroundError = vi.fn();
+    const uow = createIdempotentUnitOfWork({
+      withTenantTransaction,
+      onBackgroundError
+    }).withIdempotentUnitOfWork;
+    const compErr = new Error("deleteRepo 5xx");
+    const compensate = vi.fn<(effect: { sha: string }, ctx: TenantContext) => Promise<void>>(() =>
+      Promise.reject(compErr)
+    );
+    const opts = makeHookOpts(key, createUuidV7(), compensate);
+
+    // rethrow 的必须是**原始**业务错误（按 code 钉死），不是补偿器的错——否则补偿失败会把 409 掩盖成别的。
+    const thrown = await uow(ctx, opts, finalFn).catch((e: unknown) => e);
+    expect(thrown).toBeInstanceOf(DomainError);
+    if (thrown instanceof DomainError) {
+      expect(thrown.code).toBe("chapter.number_conflict");
+    }
+    expect(compensate).toHaveBeenCalledOnce();
+    expect(onBackgroundError).toHaveBeenCalledWith("idempotency.compensateExternalEffect", compErr);
+    expect(await countChapters(ctx, projectId)).toBe(0);
   });
 });
