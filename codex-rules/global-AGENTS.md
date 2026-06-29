@@ -20,6 +20,7 @@
 - 涉及 Markdown 预览、Markdown 内 PlantUML 图新增 / 修改 / 报错修复时，使用全局 skill `markdown-plantuml`。该 skill 应安装在 `~/.codex/skills/markdown-plantuml`，脚本位于其 `scripts/` 目录。
 - 先设计后编码：项目已有设计流程时遵循项目流程；没有时，先明确需求、边界、接口、验收标准，再动手实现。
 - 实现时优先遵循项目既有架构、代码风格、测试方式和工具链。
+- 编码时避免埋雷：不要为了交付用多余兜底掩盖问题；应把问题暴露出来，定位并解决根因。
 - 手工编辑优先使用 `apply_patch`；不得回滚用户已有改动。
 - 代码改动后运行相关 typecheck / lint / test；无法运行时说明原因。
 - UI 改动必须做实际渲染或截图验证。

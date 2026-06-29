@@ -2697,3 +2697,14 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **门禁**：`pnpm verify` **147** + `pnpm test:db` **95**（含 5 真 Gitea e2e）全绿。
 
 **A.11 publish 链 P1–P6 全闭环**（#16 收官）。follow-up #27/#28 不变；空正文/深分页真 Gitea e2e（M1 不可达）留观。
+
+## 2026-06-29 — Codex 全局工程规范补充
+
+**主题**：补充编码纪律，明确禁止为了交付进度用多余兜底掩盖问题。
+
+**完成内容**：
+- `codex-rules/global-AGENTS.md` 的默认工作流新增约束：编码时避免埋雷，问题应暴露、定位并解决根因。
+
+**验证**：文档规范更新，无代码改动；未运行 typecheck / lint / test。
+
+**遗留**：无。
