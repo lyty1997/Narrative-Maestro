@@ -199,3 +199,13 @@
 **残留边界（诚实标注）**：补偿是 best-effort——若 `deleteRepo` 自身失败（Gitea 故障）或崩溃在 `markFailedFinal` 与 `deleteRepo` 之间，仓仍残留且无自动回收（Reconciler 只清孤立 commit、不扫孤儿空仓），靠 `onBackgroundError` 观测。**严格优于修复前**（原来每次 `title_conflict` 都泄漏；现在仅「final 冲突 ∩ Gitea 故障」双重故障才泄漏一个空仓、无数据损失），M1 可接受。彻底闭合需一个孤儿仓对账（列 Gitea org 下 repo vs `projects.git_repo_path` 回收无引用空仓），留 follow-up issue。
 
 **预防**：跨存储「先建外部副作用 → 再写 PG」的 create，必须为「PG 终态(final)拒绝」配一条补偿路径，否则副作用泄漏。补偿的触发判断（副作用是否已建 + 失败是否 final）放**最懂时序的 UoW 通用层**、用 opt-in 钩子承载，而非让每个 service 推理 UoW 内部时序（脆弱）。区分 final/retryable 是关键：retryable 留副作用给重试复用、final 才拆。补偿一律 best-effort + 不覆盖原始业务错误；并诚实标注「补偿也失败」的残留边界，别假装 100% 闭合。
+
+## 2026-07-07 | 项目 registry=npmmirror 导致 pnpm audit 报 endpoint 不存在（假成功，非真无漏洞）
+
+**现象**：给 #39 加 CI 依赖审计，本地 `pnpm audit` 报 `ERR_PNPM_AUDIT_ENDPOINT_NOT_EXISTS`（`https://registry.npmmirror.com/-/npm/v1/security/audits/quick` 不存在）。看似「扫不出漏洞 = 干净」，实为镜像根本不实现 audit 接口。
+
+**原因**：用户 `~/.npmrc` 把 registry 指向国内镜像 npmmirror（加速 install），但 audit 的 advisory 查询端点只有官方 `registry.npmjs.org` 实现，镜像返回不存在。
+
+**处理**：audit 命令显式加 `--registry=https://registry.npmjs.org`。改官方源后实测暴露 17 项真漏洞（1 critical + 2 high + 13 moderate + 1 low），逐项修 high+ 见 commit `436d3f3`（vitest/hono/vite）。CI job 也钉官方源——CI 默认虽是官方源，但显式钉防日后有人加仓库级 `.npmrc` 镜像把门禁搞挂。
+
+**预防**：凡走 registry advisory API 的命令（`pnpm audit` 等），镜像环境下必须 `--registry` 官方源；install/下载可继续用镜像。断言「audit 说没漏洞」前先确认它真连到了官方 advisory 库——别把「端点不存在」当成「树是干净的」（典型假成功 = 埋雷）。
