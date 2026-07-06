@@ -8,6 +8,7 @@ import { createApp } from "./app.ts";
 import type { AppConfig } from "./config/env.ts";
 import { loadAppConfig } from "./config/env.ts";
 import { buildContainer } from "./container.ts";
+import { rootLogger } from "./lib/logger.ts";
 
 const DEFAULT_PORT = 3002;
 
@@ -52,12 +53,14 @@ async function main(): Promise<void> {
   // 顺序固定「先 HTTP 后 DB」：避免在途请求拿到已被关闭的连接。guard 防同一进程被重复信号触发多次关闭；
   // 10s 超时兜底防 close 卡死（如 postgres.js 在途事务迟迟不结束），与编排层 SIGKILL fallback 对齐。
   let shuttingDown = false;
-  const shutdown = (signal: string): void => {
+  // reason=关闭原因（信号名或致命错误名）；exitCode=正常关闭退出码——信号触发用 0，
+  // 致命错误（未捕获异常/未处理 rejection）用 1，让编排层的 restart 策略把进程重新拉起。
+  const shutdown = (reason: string, exitCode = 0): void => {
     if (shuttingDown) {
       return;
     }
     shuttingDown = true;
-    console.log(`收到 ${signal}，开始优雅关闭…`);
+    console.log(`收到 ${reason}，开始优雅关闭…`);
     // unref：兜底 timer 不应自己拖住事件循环阻止进程正常退出。
     const forceExit = setTimeout(() => {
       console.error("优雅关闭超时（10s），强制退出。");
@@ -73,7 +76,7 @@ async function main(): Promise<void> {
           if (hadError) {
             console.error("HTTP server 关闭出错：", httpErr);
           }
-          process.exit(hadError ? 1 : 0);
+          process.exit(hadError ? 1 : exitCode);
         })
         .catch((dbErr: unknown) => {
           console.error("关闭 DB 连接出错：", dbErr);
@@ -86,6 +89,28 @@ async function main(): Promise<void> {
       shutdown(signal);
     });
   }
+
+  // 进程级兜底：未捕获异常 / 未处理的 Promise rejection 意味着进程状态已不可信——
+  // 先结构化记录（fatal + stack）让失败可见、绝不静默（对齐「不埋雷」规范），再走优雅关闭 + exit(1)，
+  // 由编排层 restart 拉起，而非带病继续运行。Node 默认也会因此杀进程，这里显式接管以确保 DB 连接被 drain。
+  process.on("uncaughtException", (err: Error) => {
+    rootLogger.fatal(
+      { event: "process.uncaught_exception", err_message: err.message, stack: err.stack },
+      "未捕获异常，触发优雅关闭"
+    );
+    shutdown("uncaughtException", 1);
+  });
+  process.on("unhandledRejection", (reason: unknown) => {
+    const detail =
+      reason instanceof Error
+        ? { err_message: reason.message, stack: reason.stack }
+        : { err_message: String(reason) };
+    rootLogger.fatal(
+      { event: "process.unhandled_rejection", ...detail },
+      "未处理的 Promise rejection，触发优雅关闭"
+    );
+    shutdown("unhandledRejection", 1);
+  });
 }
 
 main().catch((err: unknown) => {
