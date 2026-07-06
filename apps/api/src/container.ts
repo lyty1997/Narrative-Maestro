@@ -22,6 +22,7 @@ import {
 import type { AuthService, ChapterService, DbClient, ProjectService } from "@narrative-maestro/core";
 
 import type { AppConfig } from "./config/env.ts";
+import { rootLogger } from "./lib/logger.ts";
 import { chapterPublishResultToVersionResource, chapterRecordToResource } from "./lib/wire/chapter-mapper.ts";
 import { projectRecordToResource } from "./lib/wire/project-mapper.ts";
 
@@ -39,7 +40,20 @@ export async function buildContainer(
   const dbClient = await createDbClient(loadDbPoolConfigFromEnv(envSource));
   const tx = createPgTransactions({ client: dbClient, buildTenantDb, buildSystemDb });
   const { withIdempotentUnitOfWork } = createIdempotentUnitOfWork({
-    withTenantTransaction: tx.withTenantTransaction
+    withTenantTransaction: tx.withTenantTransaction,
+    // tx3 记失败终态 / 外部副作用补偿的「次级失败」经此上报——绝不静默吞（对齐「不埋雷」规范）。
+    // 只结构化记录、不覆盖原始业务错误：让 processing 卡单、孤儿仓补偿失败对运维可见，供对账（#37）兜底。
+    onBackgroundError: (context, err) => {
+      rootLogger.error(
+        {
+          event: "idempotency.background_error",
+          context,
+          err_message: err instanceof Error ? err.message : String(err),
+          stack: err instanceof Error ? err.stack : undefined
+        },
+        "幂等 UoW 后台操作失败"
+      );
+    }
   });
 
   const authService = createAuthService({
