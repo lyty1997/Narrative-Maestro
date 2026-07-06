@@ -2708,3 +2708,24 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **验证**：文档规范更新，无代码改动；未运行 typecheck / lint / test。
 
 **遗留**：无。
+
+## 2026-07-06 — 项目六维度全面评估（只读，无代码改动）
+
+**主题**：5 路并行调查（设计文档完整性 / 架构耦合 / 工程质量 / 7×24 稳定性 / 安全性），按设计完整性、可迭代性、内聚耦合与扩展性、可维护性、稳定性、信息安全六维度出评估报告（会话内交付）。
+
+**关键结论**：
+- 设计完整性优：20/20 子系统有真相源、活跃 spec 零真实 TODO、check-doc-links 自动守护；缺口在运维文档（威胁模型 / SLO / runbook / 容量规划零着落）；`implementation-plan.md` 勾选状态滞后实际约 1.5 个月（进度真相在本文件）；`docs/README.md` 未索引 `chapter-publish-spec.md`。
+- 架构优：包依赖单向无环（shared←core←{llm,api}）、三窄 Git 端口 + 组合根标准六边形、领域/wire 三层零字段泄漏、手写源码零 `as any`/`@ts-ignore`；坏味道集中在 `chapter-service.ts` 845 行 + publish/revert 钩子体结构性重复；llm 包是已建契约未接线孤岛。
+- 工程质量优：tsconfig/eslint 严格度拉满、221 用例（92 真 PG + 5 真 Gitea e2e 门控）、CI 验迁移 down/up 重放；**零依赖安全扫描**（无 pnpm audit / Dependabot / CodeQL）。
+- 稳定性是六维中最弱（正确性内核生产级、可用性外壳缺失）：无应用 Dockerfile / compose 无 restart / 无 supervisor、无 unhandledRejection 兜底、healthz 纯 liveness 不探 DB、无 statement_timeout / pool error 监听、对账 sweeper 仅设计、**`container.ts:41-43` 未接 `onBackgroundError`（bug 级：tx3 markFailure/补偿失败被静默吞）**、配额只记账不拦截、无备份自动化、压测只打 /healthz。
+- 安全：数据层示范级（9 业务表 FORCE RLS + 双物理角色启动断言 + SystemDb 类型收窄 + append-only 触发器 + 全库零 SQL 拼接 + logger redact）；**生产环境目前无可用登录方式**（dev-login 被生产硬断言禁用、真实认证未落地）、无 TLS/安全头方案、无认证限流/安全审计、session token 明文入库、无 session GC。
+- 迭代摩擦：`db-migrate.sh:18` 硬编码 0001 单迁移文件（加第二个迁移必须改脚本）；schema 守护不盖列类型/默认值/索引/CHECK；main 落后 dev 31 commits。
+
+**改进优先级**：
+- P0（上生产前阻断）：真实认证 + 认证限流；部署外壳（Dockerfile + restart + 反代 TLS + 安全头）；备份自动化 + 恢复演练；进程兜底（unhandledRejection / readyz 真探测 / statement_timeout / pool error 监听）；onBackgroundError 接线。
+- P1：迁移 runner 多文件化；对账 sweeper 落地；配额执行 + HTTP 限流（LLM 接线前）；CI 加 pnpm audit + Dependabot；metrics（/metrics + 慢查询）。
+- P2：chapter-service 拆分与 publish/revert 收敛；implementation-plan 勾选同步机制；session token 哈希入库；README 索引补漏；压测覆盖真实业务路径。
+
+**验证**：只读评估，未改产品代码；未运行门禁。
+
+**遗留**：P0–P2 清单待拍板后按 issue-workflow 拆子 issue 跟踪。
