@@ -1,8 +1,10 @@
 # 安全边界设计（Security Boundary）
 
-> **状态：草稿（待用户 review 确认后方可进入编码）。** 本文是 2026-07-06 评估中「安全应用/运维边界层（评级 C）」的正式设计答复，
+> **状态：设计已确认（2026-07-09 用户确认关键决策，可进入编码）。** 本文是 2026-07-06 评估中「安全应用/运维边界层（评级 C）」的正式设计答复，
 > 覆盖 GitHub issue #33（真实认证：邀请码/白名单）/#38（HTTP 限流：Valkey 令牌桶）/#42（会话 token 哈希 + GC + users 表 RLS 纵深），
 > 并把 #39（依赖扫描，已实现）纳入供应链基线。
+>
+> **决策记录（2026-07-09）**：① Gitea 用 SQLite 后端（见 deployment §5.3）；② session 迁移用**就地回填、不强制重登**（§4.1）；③ 登录端 CSRF 推迟到 M2（§6）；④ 准入用**一次性邀请码**（§3.2）。
 >
 > **真相源关系**：本文是「安全边界」横切真相源；基础设施/网络/TLS/密钥编排在姊妹文档 [`deployment-and-operations.md`](./deployment-and-operations.md)。
 > 错误码新增须对齐 [`i18n-and-error-codes.md`](./i18n-and-error-codes.md) 的 `{namespace}.{snake_case}` 约定与穷尽类型双表。
@@ -68,10 +70,12 @@ svc --> pg
 
 ### 3.2 M1 方案：邀请码 + 邮箱白名单
 
-内测准入不需要完整的注册/邮箱验证/找回流程，只需「**受控放行 + 可审计**」。分两种粒度，按需取：
+内测准入不需要完整的注册/邮箱验证/找回流程，只需「**受控放行 + 可审计**」。**M1 决策（2026-07-09）：采用一次性邀请码**（可消费、每码限一人、可追责）；邮箱白名单作为可选叠加层（想再收紧到「码对且邮箱也在名单」时启用）。
 
-- **邮箱白名单（最简，零 DB）**：`AUTH_EMAIL_ALLOWLIST` 环境变量（逗号分隔）→ 解析成 `ReadonlySet<string>`；登录时 `if (!allowlist.has(email)) throw AppError('auth.email_not_allowed')`。适合「我就邀请这几十个人」。
-- **一次性邀请码（可消费 + 审计）**：新表 `invite_codes(code PK, used_by, used_at, expires_at)`，注册时 `UPDATE ... WHERE code=$1 AND used_at IS NULL RETURNING`（原子一次性消费）→ `upsertUserByEmail` → `createSession`。适合「发码、每码限一人、可追责」。
+- **一次性邀请码（M1 采用）**：新表 `invite_codes(code PK, used_by, used_at, expires_at)`，注册时
+  `UPDATE invite_codes SET used_by=$user, used_at=now() WHERE code=$1 AND used_at IS NULL RETURNING *`
+  ——**原子一次性消费**：`WHERE used_at IS NULL` + `RETURNING` 让并发抢同一码只有一个成功（数据库行锁保证），空返回即「码无效/已用/过期」→ `auth.invite_invalid`。消费成功后 `upsertUserByEmail` → `createSession`。需建迁移 + `InviteRepository`（跑 system 池，同 `auth-repository` 模式）。签发端（生成码）M1 可先用一条 admin 脚本/SQL 插入，管理 UI 留后。
+- **邮箱白名单（可选叠加）**：`AUTH_EMAIL_ALLOWLIST` 环境变量 → `ReadonlySet<string>`；启用时在消费邀请码**之前**先 `if (!allowlist.has(email)) throw AppError('auth.email_not_allowed')`。零 DB，加一道门。
 
 **接线点（改动面小，复用现有 session 内核）**：
 
@@ -123,7 +127,15 @@ export function hashSessionToken(raw: string): string {
 // service 层 resolveSession/endSession 先 hashSessionToken(cookieToken) 再调 repo
 ```
 
-> **迁移**：M1 可直接切换（使所有现存会话失效、强制重登，最省事），无需回填。
+> **迁移（决策②：就地回填，不强制重登）**：因现表**已存明文 token**，可把它们就地哈希成摘要，存量 cookie（仍是明文 raw）继续命中，用户无感——不必强制重登。步骤：
+>
+> 1. `ALTER TABLE sessions ADD COLUMN token_hash char(64);`
+> 2. 回填：`UPDATE sessions SET token_hash = encode(sha256(convert_to(session_token,'UTF8')),'hex');`
+>    —— 用 PG 内置 `sha256`；`convert_to(...,'UTF8')` 取字符串的 UTF-8 字节，**与 Node `createHash('sha256').update(raw)` 逐字节一致**（token 是 base64url ASCII，两侧字节相同），保证存量摘要能被应用层校验命中。
+> 3. 给 `token_hash` 建唯一索引/设为新查询键；部署改读代码（`resolveSession/endSession` 先 `hashSessionToken(cookieToken)` 再按 `token_hash` 查）。**此刻存量会话全部有效，零重登。**
+> 4. 确认无旧路径后 `ALTER TABLE sessions DROP COLUMN session_token;`——此后库中只剩摘要，达成安全目标。
+>
+> 单实例 M1 步骤 1–3 可合成「一次迁移 + 一次部署」；未来多实例需按「加列回填 → 双读过渡 → 切主键 → 删列」分步灰度。代价仅是过渡期多一列，换来零用户打扰。
 
 ### 4.2 过期会话 GC：惰性 + 定时互补
 
@@ -217,8 +229,8 @@ return { allowed, math.floor(tokens), retry }
 
 | 优先级 | 项 | issue | 说明 |
 |---|---|---|---|
-| P0 | 邀请码/白名单准入 + 新错误码 | #33 | 堵「生产无登录」P0 |
-| P0 | session token 存 SHA-256 摘要 | #42 | 堵「明文入库脱库即劫持」 |
+| P0 | 一次性邀请码准入（`invite_codes` 表 + `InviteRepository`）+ 新错误码 | #33 | 堵「生产无登录」P0 |
+| P0 | session token 存 SHA-256 摘要（就地回填、不强制重登） | #42 | 堵「明文入库脱库即劫持」 |
 | P1 | Valkey 令牌桶限流（双档）+ 429 错误码 | #38 | 依赖 Valkey 接线（现起了未用） |
 | P1 | session 定时 GC + `users` 表 RLS 纵深 | #42 | 与摘要同批 |
 | — | 依赖扫描 Dependabot + CI audit | #39 | ✅ 已实现 |
