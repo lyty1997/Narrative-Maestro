@@ -349,9 +349,8 @@ describe("A.11-P1 外部副作用钩子（tx1/tx2 之间）", () => {
     const projectId = await seedProject(ctx);
     const key = `chapter.create:${createUuidV7()}`;
     const chapterId = createUuidV7();
-    const hook = vi.fn(
-      (): Promise<void> =>
-        Promise.reject(new DomainError("gitea.version_not_found", { params: { git_ref: "deadbeef" } }))
+    const hook = vi.fn((): Promise<void> =>
+      Promise.reject(new DomainError("gitea.version_not_found", { params: { git_ref: "deadbeef" } }))
     );
     const opts: IdempotentUowOptions<ChapterRecord, void> = {
       operationType: "chapter.create",
