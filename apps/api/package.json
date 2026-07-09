@@ -9,7 +9,7 @@
     "lint": "eslint ."
   },
   "dependencies": {
-    "@hono/node-server": "^1.14.0",
+    "@hono/node-server": "^2.0.8",
     "@narrative-maestro/core": "workspace:*",
     "@narrative-maestro/shared": "workspace:*",
     "hono": "^4.12.25",
