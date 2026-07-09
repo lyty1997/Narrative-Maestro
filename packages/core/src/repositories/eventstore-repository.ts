@@ -15,7 +15,9 @@ export interface EventStoreAppendInput {
   actorType: ActorType;
   actorId?: string;
   entityRef: EntityRef;
-  payload: unknown; // 写入前 zod 校验（按 kind）
+  // payload 形状按 kind 各异，由 service 拼装。注：M1 append 暂**不**在仓层按 kind 做 zod 校验
+  // （per-kind payload registry 留后续切片接入，见 eventstore-spec §6.3/§11）；当前字段正确性靠 service 与契约人工对齐。
+  payload: unknown;
   causeEventId?: string;
   gitRef?: string;
   traceId?: string;

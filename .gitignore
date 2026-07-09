@@ -2,6 +2,12 @@
 node_modules/
 apps/**/.next/
 
+# TS 源码目录里的编译产物（packages/*/src 是纯 TypeScript，运行时直接走 .ts；
+# 误跑 tsc 的 emit 会把 .js/.d.ts/.js.map 落到 src 旁边——禁止入库，否则 format:check 也会扫到它们）
+packages/*/src/**/*.js
+packages/*/src/**/*.d.ts
+packages/*/src/**/*.js.map
+
 # 本机环境变量与服务数据
 .env
 

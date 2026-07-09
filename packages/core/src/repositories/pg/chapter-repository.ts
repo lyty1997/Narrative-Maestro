@@ -14,12 +14,14 @@ import type {
   ChapterPublishInput,
   ChapterRecordPage,
   ChapterRepository,
+  ChapterRevertInput,
   ChapterStatusTransition,
+  ClearPublishedDraftInput,
   DraftSaveInput,
   DraftSaveResult
 } from "../chapter-repository.ts";
 import { decodeCursor, encodeCursor, toPage } from "./cursor.ts";
-import { DraftRevisionConflictError } from "./errors.ts";
+import { DraftRevisionConflictError, isUniqueViolation, RepositoryConflictError } from "./errors.ts";
 import { requireRow } from "./mappers.ts";
 
 // 游标形状：chapter_number（章节列表按章号升序）。
@@ -49,18 +51,30 @@ export class PgChapterRepository implements ChapterRepository {
   }
 
   async insertChapter(input: ChapterInsert): Promise<ChapterRecord> {
-    const rows = await this.tx
-      .insert(chapters)
-      .values({
-        id: input.id,
-        tenantId: input.tenantId,
-        projectId: input.projectId,
-        volumeId: input.volumeId ?? null,
-        chapterNumber: input.chapterNumber,
-        title: input.title
-      })
-      .returning();
-    return requireRow(rows, "insertChapter");
+    try {
+      const rows = await this.tx
+        .insert(chapters)
+        .values({
+          id: input.id,
+          tenantId: input.tenantId,
+          projectId: input.projectId,
+          volumeId: input.volumeId ?? null,
+          chapterNumber: input.chapterNumber,
+          title: input.title
+        })
+        .returning();
+      return requireRow(rows, "insertChapter");
+    } catch (err) {
+      // 同租户同项目 chapter_number 全局唯一（含软删行，chapters_tenant_project_number_idx，code review #2）——
+      // 号永不复用（保文件路径 + rules↔number 关联不串台）；命中 → 稳定冲突码，service 转 DomainError("chapter.number_conflict")。
+      if (isUniqueViolation(err, "chapters_tenant_project_number_idx")) {
+        throw new RepositoryConflictError(
+          "chapter.number_conflict",
+          "章节号在同项目下已存在（含已软删，号永不复用）"
+        );
+      }
+      throw err;
+    }
   }
 
   async updateChapterStatus(input: ChapterStatusTransition): Promise<ChapterRecord | null> {
@@ -140,6 +154,54 @@ export class PgChapterRepository implements ChapterRepository {
           eq(chapters.revision, input.expectedRevision),
           eq(chapters.draftRevision, input.expectedDraftRevision),
           baseGitRefCond,
+          isNull(chapters.deletedAt)
+        )
+      )
+      .returning();
+    return rows[0] ?? null;
+  }
+
+  async clearPublishedDraft(input: ClearPublishedDraftInput): Promise<ChapterRecord | null> {
+    // 无变化发布收口（§6.3 / chapter-publish-spec §4.2 step0）：草稿内容 == 当前已发布版本时无新版本可登记，
+    // 但草稿须清空 + 推进 draft_revision（否则前端 has_unpublished_draft 永真）。
+    // 仅校验 draft_revision 一把锁；**不动主行 revision / git_ref**（与 publishGitRef 区分：不推进发布主线）。
+    // 不匹配返回 null，service 映射 chapter.draft_revision_conflict。
+    const rows = await this.tx
+      .update(chapters)
+      .set({
+        draftContentTemp: null,
+        draftRevision: sql`${chapters.draftRevision} + 1`,
+        updatedAt: new Date()
+      })
+      .where(
+        and(
+          eq(chapters.id, input.chapterId),
+          eq(chapters.draftRevision, input.expectedDraftRevision),
+          isNull(chapters.deletedAt)
+        )
+      )
+      .returning();
+    return rows[0] ?? null;
+  }
+
+  async revertGitRef(input: ChapterRevertInput): Promise<ChapterRecord | null> {
+    // 回退（§6.3 / chapter-publish-spec §6）：仅主行 revision 一把锁——匹配才更新，设新 git_ref + revision+1。
+    // 与 publishGitRef 的本质区别：**不碰草稿列**（draft_content_temp / draft_revision 原样保留）——revert 操作
+    // 「已发布正文线」，用户未发布草稿与之正交，绝不能被 revert 误清（chapter-publish-spec §6.1 / repo-contract §6.3）。
+    // 不匹配返回 null，service 映射 chapter.revision_conflict（revert 错误面只有这一种冲突）。
+    const rows = await this.tx
+      .update(chapters)
+      .set({
+        gitRef: input.gitRef,
+        // 主行 revision 内部自增（与 publishGitRef / updateChapterStatus 一致 + 对齐 eventstore-spec revision++）：
+        // 不接受 caller 传入，杜绝跳号 / 回写同版本 / 污染 EventStore before-after revision 证据链。
+        revision: sql`${chapters.revision} + 1`,
+        updatedAt: new Date()
+      })
+      .where(
+        and(
+          eq(chapters.id, input.chapterId),
+          eq(chapters.revision, input.expectedRevision),
           isNull(chapters.deletedAt)
         )
       )

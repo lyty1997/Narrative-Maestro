@@ -16,7 +16,7 @@ Phase 1 章节正文走 Gitea 仓库存储，git 操作对用户**完全不可�
 |---|---|
 | **初始化时机** | POST /projects 时同步建仓库（调 Gitea API 创建 + 初始化 README.md + main 分支）；失败回滚 PG 事务（与 §8.6 EventStore 跨存储一致性策略一致） |
 | **owner / 可见性** | owner = 平台账号 `nm-platform`（统一管理）；visibility = `private` |
-| **命名** | `gitea-internal/<tenant_uuid>/<project_uuid>.git`（uuid 标识，与项目展示名解耦——项目改名**不改仓库名**） |
+| **命名** | M1 实际：内部路径 `git_repo_path = repos/{project_uuid}`（存 PG `projects.git_repo_path`，由 ProjectService 确定性生成）；GiteaClient 据路径末段映射 → owner = `nm-platform` org、repo 名 = `{project_uuid}`。uuid 标识与项目展示名解耦——项目改名**不改仓库名**。多租户按 tenant 分 org（`gitea-internal/<tenant_uuid>/<project_uuid>`）留 Phase 2 评估。 |
 | **环境隔离** | dev / staging / prod 各独立 Gitea 实例，通过 `GITEA_BASE_URL` 环境变量配置；数据**不跨环境拷贝** |
 
 ### 2. 分支与 commit 规约

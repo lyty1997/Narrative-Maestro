@@ -6,6 +6,19 @@ cd "$ROOT_DIR"
 
 profile="${1:-smoke}"
 
+# 加载 dev 环境（APP_DATABASE_URL / SYSTEM_DATABASE_URL 等）：apps/api server 启动要连双池 + 断言角色，
+# 缺这些 env 直接 ZodError 退出、/healthz 永不就绪。与 db 脚本（dev-up/db-migrate/db-roles/test-db）完全同范式：
+# .env 不存在则从 .env.example 兜底，再 set -a 无条件 source —— 这样单独跑 `pnpm test:runtime`（未先跑
+# dev:services）也能自愈，而不是「存在才 source」时静默跳过、server 缺 env 起不来。前提仍是其指向的 PG
+# 已起 + migrate + db:roles（CI database job 顺序保证）。
+if [[ ! -f .env ]]; then
+  cp .env.example .env
+fi
+set -a
+# shellcheck disable=SC1091
+. ./.env
+set +a
+
 pnpm dev > /tmp/narrative-maestro-runtime-dev.log 2>&1 &
 dev_pid=$!
 

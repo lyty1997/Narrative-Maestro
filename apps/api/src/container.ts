@@ -1,0 +1,89 @@
+/**
+ * 组合根：启动期把 core 的 PG 客户端 / 事务 helper / service 装配好，注入给 createApp。
+ * 这是 apps/api 唯一碰 DB 连接 + Gitea 配置的地方——handler / middleware 只拿装配好的 service。
+ *
+ * A.08 接线点：project/chapter service 在此装配，并把 apps/api 的 wire mapper 注入作 toSnapshot
+ * （core 不 import wire DTO，由边界注入序列化器，使幂等快照与路由出参用同一份映射）。
+ * gitRepoProvisioner 注入真 GiteaClient（A.11）；loadGiteaConfigFromEnv 缺 token 即启动期 fail-fast。
+ */
+import {
+  buildSystemDb,
+  buildTenantDb,
+  createAuthService,
+  createChapterService,
+  createDbClient,
+  createGiteaClient,
+  createIdempotentUnitOfWork,
+  createPgTransactions,
+  createProjectService,
+  loadDbPoolConfigFromEnv,
+  loadGiteaConfigFromEnv
+} from "@narrative-maestro/core";
+import type { AuthService, ChapterService, DbClient, ProjectService } from "@narrative-maestro/core";
+
+import type { AppConfig } from "./config/env.ts";
+import { rootLogger } from "./lib/logger.ts";
+import { chapterPublishResultToVersionResource, chapterRecordToResource } from "./lib/wire/chapter-mapper.ts";
+import { projectRecordToResource } from "./lib/wire/project-mapper.ts";
+
+export interface Container {
+  readonly authService: AuthService;
+  readonly projectService: ProjectService;
+  readonly chapterService: ChapterService;
+  readonly dbClient: DbClient; // 仅供优雅关闭（shutdown 时 .close()）持有引用
+}
+
+export async function buildContainer(
+  config: Readonly<AppConfig>,
+  envSource: Readonly<Record<string, string | undefined>>
+): Promise<Container> {
+  const dbClient = await createDbClient(loadDbPoolConfigFromEnv(envSource));
+  const tx = createPgTransactions({ client: dbClient, buildTenantDb, buildSystemDb });
+  const { withIdempotentUnitOfWork } = createIdempotentUnitOfWork({
+    withTenantTransaction: tx.withTenantTransaction,
+    // tx3 记失败终态 / 外部副作用补偿的「次级失败」经此上报——绝不静默吞（对齐「不埋雷」规范）。
+    // 只结构化记录、不覆盖原始业务错误：让 processing 卡单、孤儿仓补偿失败对运维可见，供对账（#37）兜底。
+    onBackgroundError: (context, err) => {
+      rootLogger.error(
+        {
+          event: "idempotency.background_error",
+          context,
+          err_message: err instanceof Error ? err.message : String(err),
+          stack: err instanceof Error ? err.stack : undefined
+        },
+        "幂等 UoW 后台操作失败"
+      );
+    }
+  });
+
+  const authService = createAuthService({
+    withSystemTransaction: tx.withSystemTransaction,
+    sessionTtlMs: config.session.ttlMs
+  });
+
+  // GiteaClient：一个实例同时实现 GitRepoProvisioner（建仓，项目级）+ GitContentStore（读/提交文件，章节级）。
+  // 配置缺 token → loadGiteaConfigFromEnv 抛 ZodError → 启动失败。
+  const giteaClient = createGiteaClient(loadGiteaConfigFromEnv(envSource));
+
+  const projectService = createProjectService({
+    withTenantTransaction: tx.withTenantTransaction,
+    withIdempotentUnitOfWork,
+    gitRepoProvisioner: giteaClient,
+    // 注入 wire mapper：domain ProjectRecord → JSON-safe wire 快照（首次响应与重放响应同一份映射）。
+    toProjectSnapshot: projectRecordToResource
+  });
+
+  const chapterService = createChapterService({
+    withTenantTransaction: tx.withTenantTransaction,
+    withIdempotentUnitOfWork,
+    // publish 钩子用同一 GiteaClient 的 GitContentStore 面（读草稿对应文件 + 幂等 commit）。
+    gitContentStore: giteaClient,
+    // 版本读（A.11-P4）用同一 GiteaClient 的 GitHistoryReader 面（取 commit message）。
+    gitHistoryReader: giteaClient,
+    toChapterSnapshot: chapterRecordToResource,
+    // publish 结果 → ChapterVersionResource（幂等快照 + 首次响应同一份映射）。
+    toChapterVersionSnapshot: chapterPublishResultToVersionResource
+  });
+
+  return { authService, projectService, chapterService, dbClient };
+}

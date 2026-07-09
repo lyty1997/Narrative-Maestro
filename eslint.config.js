@@ -9,7 +9,11 @@ export default tseslint.config(
       ".vitest/**",
       "apps/**/.next/**",
       "commitlint.config.cjs",
-      "eslint.config.js"
+      "eslint.config.js",
+      // TS 源码目录里的编译产物（误跑 tsc 的 emit），与 .gitignore / .prettierignore 同步——不参与 lint
+      "packages/*/src/**/*.js",
+      "packages/*/src/**/*.d.ts",
+      "packages/*/src/**/*.js.map"
     ]
   },
   ...tseslint.configs.strictTypeChecked,

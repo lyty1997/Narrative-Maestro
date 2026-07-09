@@ -20,3 +20,42 @@ export class DraftRevisionConflictError extends RepositoryConflictError {
     this.name = "DraftRevisionConflictError";
   }
 }
+
+// ── 唯一约束冲突探测（INSERT 路径）─────────────────────────────────────────────
+// 多数冲突由 Repository 返回 null 表达（update/publish），但 INSERT 没有 null 档：唯一约束撞了只能由驱动抛错。
+// 这里把 PG 的 SQLSTATE 23505（unique_violation）+ 约束名识别出来，让 insert* 转成稳定的 RepositoryConflictError，
+// 再由 service 映射成 DomainError（如 project.title_conflict / chapter.number_conflict）。
+
+// postgres.js 的 PostgresError 自带 `code`(SQLSTATE) 与 `constraint_name`；
+// Drizzle 在部分版本会把原始错误包进 `cause`，故两层都探。
+interface PgErrorShape {
+  readonly code?: unknown;
+  readonly constraint_name?: unknown;
+  readonly cause?: unknown;
+}
+
+// 从错误（或其 cause 链）里取 SQLSTATE code 与约束名；非 PG 错误返回 null。
+function readPgError(err: unknown): { code: string; constraint: string | undefined } | null {
+  if (typeof err !== "object" || err === null) return null;
+  const e = err as PgErrorShape;
+  if (typeof e.code === "string") {
+    return {
+      code: e.code,
+      constraint: typeof e.constraint_name === "string" ? e.constraint_name : undefined
+    };
+  }
+  // 外层没有 SQLSTATE → 可能是 Drizzle 包裹层，下探 cause（原始 postgres.js 错误同时带 code + constraint_name）。
+  if (e.cause !== undefined) return readPgError(e.cause);
+  return null;
+}
+
+/**
+ * 唯一约束冲突（SQLSTATE 23505）判定；传 `constraintName` 时进一步限定到具体约束/索引，
+ * 避免「同表多个唯一约束」误判（如 projects 既有 title 唯一又有 git_repo_path 唯一）。
+ */
+export function isUniqueViolation(err: unknown, constraintName?: string): boolean {
+  // pg 为 null 时 pg?.code 是 undefined，同样 !== "23505"；过了这道守卫 TS 把 pg 收窄为非空。
+  const pg = readPgError(err);
+  if (pg?.code !== "23505") return false;
+  return constraintName === undefined || pg.constraint === constraintName;
+}

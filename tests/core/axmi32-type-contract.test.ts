@@ -3,7 +3,7 @@
  *
  * 这里不连 PG：用内存 Map 当「单张 projects 表」，stub Repository 按 ctx.tenantId 过滤行来模拟 RLS 隔离；
  * 再用一个最小参考 ProjectService 演示契约——createProject 出 domain record、getProject 跨租户映射 not_found。
- * 真实 PG Repository / Service 实现是 A.05 / A.07，本测试只证明 A.03 的类型契约自洽且可实现。
+ * 真实 PG Repository / Service 实现是 A.05 / A.08，本测试用内存替身证明 A.03 的类型契约自洽且可实现，并随契约演进同步。
  */
 import { describe, expect, it } from "vitest";
 
@@ -104,7 +104,8 @@ function makeProjectStore(): (ctx: TenantContext) => ProjectRepository {
   });
 }
 
-// 最小参考 ProjectService（演示 §8.1 / §6.1 / §10 契约；生产实现在 A.07）。
+// 最小参考 ProjectService（演示 §8.1 / §6.1 / §10 契约；生产实现在 A.08 createProjectService）。
+// 随契约演进同步：createProject 现返回 IdempotentOutcome（首次=result），故参考实现包一层 { replayed:false, result }。
 function makeReferenceProjectService(reposFor: (ctx: TenantContext) => ProjectRepository): ProjectService {
   let idSeq = 0;
   const makeId = (): ProjectId => {
@@ -113,12 +114,12 @@ function makeReferenceProjectService(reposFor: (ctx: TenantContext) => ProjectRe
   };
 
   return {
-    createProject: (ctx, _requestContext, command, opts) => {
+    createProject: async (ctx, _requestContext, command, opts) => {
       // operationType 是幂等作用域来源；service 在此校验它与本操作一致（CommandContext 契约点）。
       if (opts.operationType !== "project.create") {
         throw new ContractError("system.unknown");
       }
-      return reposFor(ctx).insertProject({
+      const result = await reposFor(ctx).insertProject({
         id: makeId(),
         tenantId: ctx.tenantId,
         title: command.title,
@@ -128,7 +129,10 @@ function makeReferenceProjectService(reposFor: (ctx: TenantContext) => ProjectRe
         monthlyCostLimitMicrounits: command.monthlyCostLimitMicrounits ?? 30_000_000,
         gitRepoPath: `gitea-internal/${ctx.tenantId}/project.git`
       });
+      // 参考实现只演示首次成功形态；replay 机制由生产 withIdempotentUnitOfWork 承担（见 idempotent-uow.test.ts）。
+      return { replayed: false, result };
     },
+    listProjects: (ctx, query) => reposFor(ctx).listProjects(query),
     getProject: async (ctx, projectId) => {
       const found = await reposFor(ctx).findProjectById(projectId);
       // 跨租户 → Repository 返回 null → service 映射为 project.not_found（不暴露资源存在性，§6.1/§10）。
@@ -136,6 +140,19 @@ function makeReferenceProjectService(reposFor: (ctx: TenantContext) => ProjectRe
         throw new ContractError("project.not_found");
       }
       return found;
+    },
+    patchProject: async (ctx, _requestContext, projectId, command) => {
+      const updated = await reposFor(ctx).updateProjectMetadata(projectId, command);
+      if (updated === null) {
+        throw new ContractError("project.not_found");
+      }
+      return updated;
+    },
+    deleteProject: async (ctx, _requestContext, projectId) => {
+      const deleted = await reposFor(ctx).softDeleteProject(projectId);
+      if (deleted === null) {
+        throw new ContractError("project.not_found");
+      }
     }
   };
 }
@@ -166,7 +183,11 @@ const mkOpts = (): CommandContext => ({
 describe("AXMI-32 类型契约 — service facade 行为（mock 自测）", () => {
   it("正常：createProject 返回带本租户 tenantId 的 ProjectRecord", async () => {
     const service = makeReferenceProjectService(makeProjectStore());
-    const created = await service.createProject(ctxA, mkReq(), mkCmd("我的小说"), mkOpts());
+    const outcome = await service.createProject(ctxA, mkReq(), mkCmd("我的小说"), mkOpts());
+    if (outcome.replayed) {
+      throw new Error("参考实现首次执行应 replayed=false");
+    }
+    const created = outcome.result;
     expect(created.tenantId).toBe(TENANT_A);
     expect(created.title).toBe("我的小说");
     expect(created.status).toBe("INSPIRATION");
@@ -178,7 +199,11 @@ describe("AXMI-32 类型契约 — service facade 行为（mock 自测）", () =
   it("跨租户：B 用裸 ID 读 A 的项目 → project.not_found（RLS 替身返回 null）", async () => {
     const store = makeProjectStore();
     const service = makeReferenceProjectService(store);
-    const created = await service.createProject(ctxA, mkReq(), mkCmd("A 的项目"), mkOpts());
+    const outcome = await service.createProject(ctxA, mkReq(), mkCmd("A 的项目"), mkOpts());
+    if (outcome.replayed) {
+      throw new Error("参考实现首次执行应 replayed=false");
+    }
+    const created = outcome.result;
     // A 自己能读到
     await expect(service.getProject(ctxA, created.id)).resolves.toMatchObject({
       id: created.id,

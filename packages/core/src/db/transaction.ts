@@ -2,7 +2,8 @@
  * 事务 helper 与 Repository 工厂边界（§5 / §7.2）。
  *
  * 类型签名 + withTenantTransaction / withSystemTransaction 的 PG 实现（A.05-3）；Repository 工厂
- * （buildTenantDb / buildSystemDb）由 A.05-4 注入，幂等 UoW（withIdempotentUnitOfWork）的实现留 A.05-4。
+ * （buildTenantDb / buildSystemDb）由 A.05-4 注入；幂等 UoW（withIdempotentUnitOfWork）的实现见
+ * services/idempotent-uow.ts（A.07 service facade）。
  *
  * 核心约束：所有业务库访问都在 withTenantTransaction 内完成，事务里先 set_config 设 app.tenant_id/app.user_id
  * （RLS 上下文），再创建只绑定本事务的 Repository 工厂（TenantDb）。Repository 不再单独接收裸 db。
@@ -11,7 +12,9 @@ import { drizzle } from "drizzle-orm/postgres-js";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 
 import type { CommandContext, TenantContext } from "../context.ts";
+import type { AuthRepository } from "../repositories/auth-repository.ts";
 import type { ChapterRepository } from "../repositories/chapter-repository.ts";
+import type { ChapterVersionRepository } from "../repositories/chapter-version-repository.ts";
 import type { EventStoreRepository } from "../repositories/eventstore-repository.ts";
 import type { IdempotencyRepository } from "../repositories/idempotency-repository.ts";
 import type { ProjectRepository } from "../repositories/project-repository.ts";
@@ -25,6 +28,8 @@ import * as schema from "./schema.ts";
 export interface TenantDb {
   projects: ProjectRepository;
   chapters: ChapterRepository;
+  // chapter_versions 台账（A.11）：与 chapters 同租户事务内写，append chapter.published 同事务原子（§7.2）。
+  chapterVersions: ChapterVersionRepository;
   usage: UsageRepository;
   idempotency: IdempotencyRepository;
   eventStore: EventStoreRepository;
@@ -36,6 +41,9 @@ export interface TenantDb {
 // （收窄面而非靠注释纪律）。将来若有维护任务确需 project/chapter，应另开窄接口显式承载，而非复用业务 Repository。
 export interface SystemDb {
   tenants: TenantRepository;
+  // auth：sessions / users 读写（方案甲后端自管 session）。与 tenants 同属系统池——都是全局无 RLS 表，
+  // 登录期还没 tenantId，必须 BYPASSRLS 才能按 user/session 查。不暴露业务 project/chapter（见上注）。
+  auth: AuthRepository;
 }
 
 export type TenantTransactionFn<T> = (tx: TenantDb) => Promise<T>;
@@ -47,16 +55,59 @@ export type WithTenantTransaction = <T>(ctx: TenantContext, fn: TenantTransactio
 // withSystemTransaction（§5.3）。
 export type WithSystemTransaction = <T>(fn: SystemTransactionFn<T>) => Promise<T>;
 
-// 幂等 UoW 的 opts：CommandContext（operationType + idempotencyKey）+ service 算好的 requestHash。
-export type IdempotentCommandContext = CommandContext & { requestHash: string };
+// 外部副作用钩子（A.11 / chapter-publish-spec §3.2）：在 tx1(begin 已提交) 之后、tx2(业务) 之前执行的
+// **非事务**副作用——如 Gitea 建仓 / commit。这样 PG 业务事务不必在外部 HTTP 往返期间持有连接（§7.3 理想时序：
+// 把「调外部系统」从「持有 DB 行锁的临界区内」挪到临界区之前）。产出值 E 透传给业务回调 fn 作第二参（如 { sha }）。
+// 钩子自管所需的只读短事务（如 publish 读草稿 + 预校验三锁），不需要 begin 记录，故只收 ctx。
+// 仅 begin=started（首次 / reclaim）才执行；replay 命中**不执行**（避免重复副作用）。
+export type ExternalEffectFn<E> = (ctx: TenantContext) => Promise<E>;
 
-// withIdempotentUnitOfWork（§7.2）：begin/replay/conflict/in_progress 判定 + markSucceeded/Failed 由它统一拥有；
-// 回调只承载业务校验 + Repository 写 + eventStore.append（同一 PG 事务原子提交）。
-export type WithIdempotentUnitOfWork = <T>(
+// 外部副作用补偿钩子（chapter-publish-spec §3.2，回应 #10）：当业务以**终态(final)**失败、且 externalEffect 钩子
+// **已成功执行过**时，UoW 在 markFailure 之后 best-effort 调用它拆掉钩子建立的副作用（如 createProject 删孤儿 Gitea
+// 仓）。retryable 失败**不**调用——留副作用给同 key 重试 reclaim 复用（createRepo create-or-get / commit content_hash）。
+// 收 effect（钩子产出，定位要拆什么）+ ctx，返回 void。补偿自身抛错由 UoW 吞掉经 onBackgroundError 上报，绝不覆盖
+// 要返回用户的原始业务错误。opt-in：不提供 = 不补偿（publish/revert 的 commit 残留按 §3.5-④ 对账处理，不删历史 commit）。
+export type CompensateEffectFn<E> = (effect: E, ctx: TenantContext) => Promise<void>;
+
+// 幂等 UoW 的业务回调：tx = 绑定本事务的 TenantDb；effect = externalEffect 钩子产出（无钩子时为 undefined）。
+// E 默认 undefined（与 IdempotentUowOptions / WithIdempotentUnitOfWork 的泛型默认一致）。
+// 兼容旧形：仅收 tx 的回调（如 createChapter）在结构上仍可赋给本类型（少一个参数可赋给多一个参数的函数）。
+export type IdempotentUowFn<T, E = undefined> = (tx: TenantDb, effect: E) => Promise<T>;
+
+// 幂等 UoW 选项（§7.2）：CommandContext（operationType + idempotencyKey）+ service 算好的 requestHash
+// + 成功落库所需描述（status 语义 / 资源标识 / 快照序列化器）+ 可选外部副作用钩子。
+// 泛型 T = 业务回调返回的 domain 结果；E = 外部副作用钩子产出（默认 undefined = 无钩子，行为与改造前完全一致）。
+export interface IdempotentUowOptions<T, E = undefined> extends CommandContext {
+  requestHash: string;
+  // 业务成功语义状态：资源新建=201 / 其余=200。写入幂等表 response_status；apps/api replay 时复用（meta 仍用当次请求）。
+  // 这是“业务成功语义”（是否新建资源）而非 HTTP method/route，故不违反 §8「HTTP 概念不进 service」。
+  successStatus: number;
+  resourceType: string; // 资源类型（如 "chapter"），审计/索引
+  resourceId: string; // 资源主键（service 写前已生成 UUIDv7）
+  // domain 结果 → 可持久化 JSON 快照的纯函数。A.08 注入 domain→wire 资源映射，使快照 JSON-safe 且 replay 业务一致；
+  // 注入而非 core 内写：core 不 import wire DTO（§2 分层），只调用调用方给的序列化器。
+  toSnapshot: (result: T) => unknown;
+  // 可选外部副作用钩子（见 ExternalEffectFn）：在 tx1 与 tx2 之间执行，产出透传给 fn。省略 = 纯 PG 写。
+  externalEffect?: ExternalEffectFn<E>;
+  // 可选补偿钩子（见 CompensateEffectFn）：仅在「final 失败 + externalEffect 已成功执行」时 best-effort 调用拆副作用。
+  // 省略 = 不补偿。E 与 externalEffect 共享（补偿器收同一 effect 产出）。
+  compensateExternalEffect?: CompensateEffectFn<E>;
+}
+
+// withIdempotentUnitOfWork 的返回（§7.2）：首次执行带 domain 结果；命中重放带首次持久化的 status + 快照响应体。
+// 失败 replay(failed_final) / in_progress / conflict / 未预期错误 → 一律 throw（DomainError，由 apps/api 边界映射）。
+// apps/api 据 replayed 分流：首次 → domain→wire 映射；重放 → responseBody 直接作 wire 响应体（配当次 meta + responseStatus）。
+export type IdempotentOutcome<T> =
+  | { readonly replayed: false; readonly result: T }
+  | { readonly replayed: true; readonly responseStatus: number; readonly responseBody: unknown };
+
+// withIdempotentUnitOfWork（§7.2）：begin/replay/conflict/in_progress 判定 + markSucceeded/Failed 状态机由它统一拥有；
+// 业务回调只承载业务校验 + Repository 写 + eventStore.append（在成功路径 tx2 内与 markSucceeded 原子提交）。
+export type WithIdempotentUnitOfWork = <T, E = undefined>(
   ctx: TenantContext,
-  opts: IdempotentCommandContext,
-  fn: TenantTransactionFn<T>
-) => Promise<T>;
+  opts: IdempotentUowOptions<T, E>,
+  fn: IdempotentUowFn<T, E>
+) => Promise<IdempotentOutcome<T>>;
 
 // ── A.05-3 PG 实现 ──────────────────────────────────────────────────────────
 

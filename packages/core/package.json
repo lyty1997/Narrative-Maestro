@@ -16,6 +16,7 @@
   },
   "dependencies": {
     "@narrative-maestro/shared": "workspace:*",
+    "diff": "^9.0.0",
     "drizzle-orm": "^0.45.2",
     "postgres": "^3.4.9",
     "zod": "^3.23.8"

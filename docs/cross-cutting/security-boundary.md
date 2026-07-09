@@ -1,0 +1,245 @@
+# 安全边界设计（Security Boundary）
+
+> **状态：设计已确认（2026-07-09 用户确认关键决策，可进入编码）。** 本文是 2026-07-06 评估中「安全应用/运维边界层（评级 C）」的正式设计答复，
+> 覆盖 GitHub issue #33（真实认证：邀请码/白名单）/#38（HTTP 限流：Valkey 令牌桶）/#42（会话 token 哈希 + GC + users 表 RLS 纵深），
+> 并把 #39（依赖扫描，已实现）纳入供应链基线。
+>
+> **决策记录（2026-07-09）**：① Gitea 用 SQLite 后端（见 deployment §5.3）；② session 迁移用**就地回填、不强制重登**（§4.1）；③ 登录端 CSRF 推迟到 M2（§6）；④ 准入用**一次性邀请码**（§3.2）。
+>
+> **真相源关系**：本文是「安全边界」横切真相源；基础设施/网络/TLS/密钥编排在姊妹文档 [`deployment-and-operations.md`](./deployment-and-operations.md)。
+> 错误码新增须对齐 [`i18n-and-error-codes.md`](./i18n-and-error-codes.md) 的 `{namespace}.{snake_case}` 约定与穷尽类型双表。
+
+## 1. 目的与范围
+
+M1 是**内测**：小规模、可信度较高的邀请用户。安全目标不是「抗国家级 APT」，而是**把评估实锤的几个真问题堵上**——生产无登录入口、会话 token 明文入库、无限流、无依赖扫描——并明确 M1 的信任边界与暴露面。范围是「应用与网络安全边界」；数据层多租户隔离（RLS）已在 [`concurrency-w-plus.md`](./concurrency-w-plus.md) 与数据层实现中落地，本文只做纵深回顾 + 补一处缺口（§8）。
+
+## 2. 威胁模型与信任边界
+
+**M1 关注的威胁**（按优先级）：① 无认证导致的未授权访问（生产 dev-login 被禁后**当前无任何登录入口**＝P0）；② 会话劫持（token 明文入库，脱库即全量会话可重放）；③ 暴力破解/撞库（登录端无限流）；④ 跨租户越权（RLS 已防，回顾）；⑤ 供应链漏洞（依赖扫描，已补 #39）。**暂不在 M1 范围**：DDoS 抗量、WAF、密钥轮转自动化（记入 Phase 2）。
+
+```plantuml
+@startuml
+title Narrative Maestro 信任边界与请求准入（M1）
+skinparam componentStyle rectangle
+skinparam defaultTextAlignment center
+skinparam shadowing false
+
+actor 用户 as user
+actor 攻击者 as attacker
+
+package "公网·不可信区" {
+  [浏览器 cookie\nnm.session, nm.csrf] as cookie
+}
+package "边界层：Caddy + Hono 中间件链" {
+  [Caddy\nTLS + 安全响应头\n唯一 443 入口] as caddy
+  [request-context\nrequest_id, trace_id] as ctx
+  [rateLimit 认证档\n按 IP] as rlAuth
+  [auth-boundary\nresolveSession] as authb
+  [rateLimit API 档\n按 userId] as rlApi
+  [csrfProtection\n双提交] as csrf
+}
+package "应用·可信区" {
+  [AuthService\n邀请码 + 白名单] as auth
+  [业务 service] as svc
+}
+package "数据·可信区" {
+  database "PostgreSQL\nFORCE RLS (app_user)\nsessions.token_hash" as pg
+}
+
+user --> caddy
+attacker ..> caddy : 撞库·伪造·重放
+caddy --> ctx
+ctx --> rlAuth : 认证前 api.auth
+rlAuth --> auth
+ctx --> authb : 已认证 api.v1
+authb --> rlApi
+rlApi --> csrf
+csrf --> svc
+auth --> pg
+svc --> pg
+@enduml
+```
+
+**信任边界**：`Caddy` 是唯一跨越「公网→内网」的入口；`auth-boundary` 是「未认证→已认证」的关口；`FORCE RLS` 是「应用→跨租户数据」的最后防线。cookie 属不可信区（客户端可篡改），故服务端**只信服务端能验证的东西**（session 摘要比对、CSRF 双提交、RLS 由 DB 强制）。
+
+## 3. 认证与准入（#33）
+
+### 3.1 现状（评估实锤）
+
+后端自管 DB session（方案甲，弃 NextAuth 运行时）：`createAuthService`（`packages/core/src/services/auth-service.ts:71`）编排 `startSession/resolveSession/endSession`，`PgAuthRepository` 落 `sessions` 表；HTTP 边界 `auth-boundary` + `csrf` 双中间件把守 `/api/v1/*`。**但唯一登录入口是 `dev-login`，且生产被两层硬断言禁用**（`config/env.ts:25-30` 启动 fail-fast + `routes/auth.ts:61-63` 每请求守卫）——即**生产等于无登录方式（P0）**。`accounts/verification_tokens` 表建了但 M1 不用（留 Phase 2）。
+
+### 3.2 M1 方案：邀请码 + 邮箱白名单
+
+内测准入不需要完整的注册/邮箱验证/找回流程，只需「**受控放行 + 可审计**」。**M1 决策（2026-07-09）：采用一次性邀请码**（可消费、每码限一人、可追责）；邮箱白名单作为可选叠加层（想再收紧到「码对且邮箱也在名单」时启用）。
+
+- **一次性邀请码（M1 采用）**：新表 `invite_codes(code PK, used_by, used_at, expires_at)`，注册时
+  `UPDATE invite_codes SET used_by=$user, used_at=now() WHERE code=$1 AND used_at IS NULL RETURNING *`
+  ——**原子一次性消费**：`WHERE used_at IS NULL` + `RETURNING` 让并发抢同一码只有一个成功（数据库行锁保证），空返回即「码无效/已用/过期」→ `auth.invite_invalid`。消费成功后 `upsertUserByEmail` → `createSession`。需建迁移 + `InviteRepository`（跑 system 池，同 `auth-repository` 模式）。签发端（生成码）M1 可先用一条 admin 脚本/SQL 插入，管理 UI 留后。
+- **邮箱白名单（可选叠加）**：`AUTH_EMAIL_ALLOWLIST` 环境变量 → `ReadonlySet<string>`；启用时在消费邀请码**之前**先 `if (!allowlist.has(email)) throw AppError('auth.email_not_allowed')`。零 DB，加一道门。
+
+**接线点（改动面小，复用现有 session 内核）**：
+
+```ts
+// 1) 新错误码（packages/shared/src/api/errors.ts —— 穷尽类型双表，两处都加否则 tsc 失败）
+//    ERROR_CODES        += 'auth.invite_invalid' | 'auth.email_not_allowed'
+//    ERROR_HTTP_STATUS  += { 'auth.invite_invalid': 403, 'auth.email_not_allowed': 403 }
+
+// 2) 配置层（apps/api/src/config/env.ts）
+//    AUTH_EMAIL_ALLOWLIST: z.string().optional()  → config.auth.allowlist: ReadonlySet<string>
+//    AUTH_INVITE_CODES:    z.string().optional()  → 静态码集合；或走 DB 表
+
+// 3) AuthService 扩一个方法（复用 startSession 内核，不新造 token 逻辑）
+interface AuthService {
+  registerWithInvite(input: { email: string; name: string | null; inviteCode: string }): Promise<AuthSession>;
+  // 内部：consumeInvite(code) → upsertUserByEmail(email) → createSession(...)
+}
+
+// 4) 路由（apps/api/src/routes/auth.ts createAuthLifecycleRoutes 内，与 /dev-login 并列）
+routes.post("/register", async (c) => {              // 落 /api/auth/*：注册前无 session，不经 auth-boundary
+  const body = await parseJsonBody(c, RegisterSchema.strict());  // strict 拒未知字段，防夹带 tenant_id
+  const session = await deps.authService.registerWithInvite(body);
+  setSessionCookie(c, deps.config, session);         // 复用现成 cookie 下发
+  return ok(c, { user_id: session.userId });
+});
+```
+
+> `dev-login` 保留作本地开发唯一入口（生产两层断言禁用不变）。真实密码注册/邮箱验证/找回是 M2（#33 的 follow-up），M1 邀请码足够。`upsertUserByEmail` 只认 email、不覆盖 name——二次注册同 email 会保留旧 name，注册逻辑需显式处理。
+
+## 4. 会话安全（#42）
+
+### 4.1 token 明文入库 → 存 SHA-256 摘要
+
+**现状风险**：`session token` 是 32 字节随机串，**明文即当 `sessions` 表主键存入**（`schema.ts:87`），cookie 里的值逐字符等于 DB 主键。`sessions` 是 bearer-token 库——一旦 DB 泄露（注入 / 备份失窃 / 只读副本 / 日志转储），攻击者拿到所有在线 token 原文即可全量会话劫持，等价于明文存密码。
+
+**方案**：**cookie 仍存明文 raw（下发给客户端不变），入库改存 `sha256hex(raw)`**；校验时对 cookie token 现算摘要再按 `token_hash` 查。关键取舍——
+
+- **无需慢哈希（bcrypt/argon2）**：慢哈希是为**低熵密码**抗暴破；256-bit 高熵随机 token 空间 2^256，单次 SHA-256 足够，用慢哈希纯属浪费 CPU 且拖慢每请求认证。
+- **无需 per-token 盐**：盐解决低熵碰撞与彩虹表，2^256 空间下无意义。
+- **可选加固**：`HMAC-SHA256(raw, SERVER_PEPPER)`——使仅泄 DB（无 pepper 密钥）时摘要也不可用。
+
+```ts
+import { createHash } from "node:crypto";
+export function hashSessionToken(raw: string): string {
+  return createHash("sha256").update(raw).digest("hex");   // 64 hex
+}
+// schema: sessions PK 由 session_token(text) 改为 token_hash char(64)
+// createSession(hashSessionToken(raw), ...) / findSessionUser WHERE token_hash=$1 AND expires>now
+// service 层 resolveSession/endSession 先 hashSessionToken(cookieToken) 再调 repo
+```
+
+> **迁移（决策②：就地回填，不强制重登）**：因现表**已存明文 token**，可把它们就地哈希成摘要，存量 cookie（仍是明文 raw）继续命中，用户无感——不必强制重登。步骤：
+>
+> 1. `ALTER TABLE sessions ADD COLUMN token_hash char(64);`
+> 2. 回填：`UPDATE sessions SET token_hash = encode(sha256(convert_to(session_token,'UTF8')),'hex');`
+>    —— 用 PG 内置 `sha256`；`convert_to(...,'UTF8')` 取字符串的 UTF-8 字节，**与 Node `createHash('sha256').update(raw)` 逐字节一致**（token 是 base64url ASCII，两侧字节相同），保证存量摘要能被应用层校验命中。
+> 3. 给 `token_hash` 建唯一索引/设为新查询键；部署改读代码（`resolveSession/endSession` 先 `hashSessionToken(cookieToken)` 再按 `token_hash` 查）。**此刻存量会话全部有效，零重登。**
+> 4. 确认无旧路径后 `ALTER TABLE sessions DROP COLUMN session_token;`——此后库中只剩摘要，达成安全目标。
+>
+> 单实例 M1 步骤 1–3 可合成「一次迁移 + 一次部署」；未来多实例需按「加列回填 → 双读过渡 → 切主键 → 删列」分步灰度。代价仅是过渡期多一列，换来零用户打扰。
+
+### 4.2 过期会话 GC：惰性 + 定时互补
+
+**现状**：仅 `logout` 删行，**无定时 GC**；`findSessionUser` 读时用 `expires>now` 过滤，过期行永不物理删除→无限累积。
+
+**方案**（两者分工，缺一不可）：
+
+| 机制 | 职责 | 说明 |
+|---|---|---|
+| **惰性过滤**（已有） | **安全边界** | `expires>now` 保证过期会话永不被认证——安全**不依赖** reaper 时效 |
+| **定时清理**（新增） | **存储卫生** | `DELETE FROM sessions WHERE expires<now()`（幂等，多副本并发无害），回收「用户再不回来」的僵尸行 |
+
+定时清理优先 `pg_cron`（每小时）；无 pg_cron 时用 app 端 `setInterval` + pg advisory lock（避免多副本同跑）+ 大表分批 `LIMIT 5000` 循环，**并追踪 timer 句柄在 shutdown 时 `clearInterval`**（遵守 [并发资源规范](../../codex-rules/rules/) 「禁裸 setInterval 无清理」）。`sessions_expires_idx` 索引已存在，扫表 GC 很便宜。
+
+> **纪律**：GC 时序 ≠ 安全边界。即便 reaper 延迟/没跑，读路径 `expires>now` 也保证过期会话不被认可——**千万别把 reaper 当成让会话失效的手段**。
+
+## 5. HTTP 限流（#38）
+
+### 5.1 算法：Valkey 令牌桶 + 单条 Lua 脚本
+
+**现状**：全仓无任何限流。**方案**用**令牌桶 + 单条 Lua 脚本（`EVALSHA`）**：O(1) 内存（hash 两字段 `tokens/ts`）、单脚本原子无竞态、容忍合法突发（`capacity`）同时约束均值（`refill`）、天然算出 `retry_after`。为什么不选别的：固定窗口有边界突刺 + INCR/EXPIRE 非原子；滑动窗口日志 O(N) 内存高频昂贵；GCRA 参数最难调。
+
+**原子性**靠 Valkey 单线程把整条脚本执行到完成（read-refill-check-consume 全在一次 `EVAL` 内），无需分布式锁。**时钟源用脚本内 `redis.call('TIME')`** 而非各 app 节点本地时间，规避多副本时钟漂移。
+
+```lua
+-- KEYS[1]=桶键 rl:<tier>:<dim>:<id>  ARGV: capacity, rate(每秒), cost
+local t = redis.call('TIME'); local now = tonumber(t[1]) + tonumber(t[2])/1e6
+local st = redis.call('HMGET', KEYS[1], 'tokens', 'ts')
+local tokens = tonumber(st[1]); local ts = tonumber(st[2])
+if tokens == nil then tokens = tonumber(ARGV[1]); ts = now end       -- 首次满桶
+tokens = math.min(tonumber(ARGV[1]), tokens + math.max(0, now-ts)*tonumber(ARGV[2]))
+local allowed, retry = 0, 0
+if tokens >= tonumber(ARGV[3]) then allowed = 1; tokens = tokens - tonumber(ARGV[3])
+else retry = math.ceil((tonumber(ARGV[3]) - tokens)/tonumber(ARGV[2])) end
+redis.call('HSET', KEYS[1], 'tokens', tokens, 'ts', now)
+redis.call('EXPIRE', KEYS[1], math.ceil(tonumber(ARGV[1])/tonumber(ARGV[2])) + 1)  -- ≥空桶补满耗时
+return { allowed, math.floor(tokens), retry }
+```
+
+> **与 §3.3（deployment）的协同**：此处令牌桶键**故意带 `EXPIRE`**（闲置回收），而 deployment 的 `valkey.conf` 用 `volatile-lru`——带 TTL 的键在内存压力下**可能被逐出**。这对**限流是可接受的**（逐出＝重置为满桶＝短暂放宽，fail-open 方向），但 W+ 短租约锁那类「不可误删」的键必须无 TTL。这条纪律务必在实现时对齐两文档。
+
+### 5.2 双档配置与中间件位置
+
+双档只是参数差异（`cost` 恒为 1；LLM 贵接口额度由 `quota-billing` 单独管，不叠进限流）：
+
+| 档 | capacity | refill | 维度键 | 挂载位置 |
+|---|---|---|---|---|
+| **认证严格档** | 5 | 5/60（≈12s 补 1） | 按 IP（或 IP+email） | `/api/auth/*`，**在 `route('/api/auth')` 之前**（登录端不经 auth-boundary，只能按 IP） |
+| **普通 API 档** | 120 | 2/s | 按 userId（匿名退回 IP） | `/api/v1/*`，**在 auth-boundary 之后、csrf/业务之前**（此时 `c.var` 已有 userId） |
+
+超限抛 `RateLimitError extends AppError('request.rate_limit_exceeded', 429)`，走**现有 `onError` 统一封套**（不另建 429 响应体），并在 `onError` 命中该分支时补 `Retry-After` / `RateLimit-Limit` / `RateLimit-Remaining` 响应头。新错误码三处同步：`shared` 的 `ERROR_CODES` + `ERROR_HTTP_STATUS=429` + 前端 `ERROR_MESSAGES`（穷尽类型，漏登记 tsc 直接失败——这是护栏）。与既有 `quota.*`（429，额度耗尽）**语义区分别混用**。
+
+### 5.3 降级与信任边界
+
+- **Valkey 宕机 = fail-open + `logger.warn` 留痕**（遵守 work-norm「降级必须留痕」），不让缓存故障拖垮整站。但**认证严格档 fail-open 会短暂打开撞库窗口**——属安全权衡，需告警，必要时该档降级到进程内内存令牌桶兜底而非纯放行。
+- **`clientIp` 是信任边界坑**：`X-Forwarded-For` 可被客户端伪造，**只能信任受控反代（Caddy）注入的首跳**，否则攻击者伪造 XFF 即可绕过 IP 限流或污染他人桶。实现需显式约定「信任的代理头 + 只信最外层可信跳」。
+- 认证档按 IP 单维度对 NAT/公司出口/移动网络共享 IP 会误伤，且换 IP 池可绕过；定向撞库同一账号更适合 **IP+email 组合键**，或至少只对**登录失败**计数。
+
+## 6. CSRF 与 Cookie 姿态
+
+**现状**：`csrfProtection`（`middleware/csrf.ts`）双提交——非安全方法校验 `X-CSRF-Token` header == `nm.csrf` cookie，仅挂 `/api/v1/*`。session cookie `nm.session`：`httpOnly + SameSite=Lax + 生产 Secure + maxAge=ttl`。
+
+**评估点**：`/api/auth/*`（含 `/dev-login` 与新增 `/register`）**未挂 csrfProtection**——这些是 POST 状态改变端点，当前只靠 `SameSite=Lax` 防跨站。M1 决策：登录/注册类端点**依赖 `SameSite=Lax` + §5 认证档限流**兜住（Lax 已阻止跨站表单自动 POST 带 cookie，且注册前本无 session 可劫持）；是否给登录端也加 CSRF 留作 M2 评估项。cookie 保持 `httpOnly`（防 XSS 读取）+ 生产强制 `Secure`。
+
+## 7. 网络暴露面
+
+**最小暴露原则**（与 [`deployment-and-operations.md`](./deployment-and-operations.md) §2/§5 同步）：
+
+- **只有 Caddy 对公网映射 443/80**；PostgreSQL(5432) / Gitea(3000) / Valkey(6379) / api(3002) **全部只在 compose 内网 bridge**，宿主不 `ports:` 映射它们到公网。
+- Gitea `HTTP_ADDR=127.0.0.1`（只让 Caddy 连）；`/metrics`（#40）仅内网或加 basic-auth，不经公网。
+- 云服务器安全组只放行 22(SSH，最好限源 IP) + 80 + 443；数据库/缓存端口一律不对公网开。
+- **TLS 强制**：生产全站 HTTPS + HSTS（Caddy 自动，见 deployment §5.2）；HTTP(80) 仅用于 ACME 与 301 跳转。
+
+## 8. 数据层纵深回顾（含 #42 补缺）
+
+**已具备（回顾）**：多租户 `FORCE ROW LEVEL SECURITY` on 9 表 + 双物理角色（`app_user` NOBYPASSRLS 承业务 / `system_role` BYPASSRLS 仅登录期 bootstrap），启动期角色硬断言（配错角色即拒启动）。这是**纵深防御的最后一层**——即便应用层漏过滤，DB 也按 `tenant_id` 拒绝跨租户读写。
+
+**补缺（#42）**：`users` 表补 RLS 纵深——登录期查用户走 `system_role`（无 tenantId，合理），但应给 `users` 也加行级策略作纵深，避免 `app_user` 路径意外读到跨租户用户行。此项与 §4 的 session 哈希、GC 同属 #42，一并落地。
+
+## 9. 传输与响应头
+
+生产安全响应头由 Caddy 统一注入（HSTS / `X-Content-Type-Options:nosniff` / `X-Frame-Options:DENY` / `Referrer-Policy` / CSP / 抹 `Server`/`X-Powered-By`），配置见 [`deployment-and-operations.md`](./deployment-and-operations.md) §5.2。要点：**内网 `tls internal` 站点不发 HSTS**；CSP 上线前用浏览器 Console 核对 Next.js 内联脚本拦截项；Gitea 子域不套应用 CSP（自带）。
+
+## 10. 供应链（#39，已实现）
+
+依赖漏洞扫描已落地（commit `436d3f3` + `2110f1a`）：`.github/dependabot.yml` 每周扫 npm + github-actions；CI `pnpm audit --audit-level high` 阻断 high/critical。**首次接入即挖出并修复 1 critical + 2 high**（vitest UI RCE / hono CORS 反射 / vite 路径绕过）。**坑点**：项目 registry 走 npmmirror 镜像**不实现 audit 端点**，audit 必须 `--registry=官方源`（详见 `codex-rules/known-issues.md`）。后续 moderate/low 由 Dependabot 周 PR 跟进。
+
+## 11. 落地路线图
+
+设计确认后，按此顺序推进（先设计后编码）：
+
+| 优先级 | 项 | issue | 说明 |
+|---|---|---|---|
+| P0 | 一次性邀请码准入（`invite_codes` 表 + `InviteRepository`）+ 新错误码 | #33 | 堵「生产无登录」P0 |
+| P0 | session token 存 SHA-256 摘要（就地回填、不强制重登） | #42 | 堵「明文入库脱库即劫持」 |
+| P1 | Valkey 令牌桶限流（双档）+ 429 错误码 | #38 | 依赖 Valkey 接线（现起了未用） |
+| P1 | session 定时 GC + `users` 表 RLS 纵深 | #42 | 与摘要同批 |
+| — | 依赖扫描 Dependabot + CI audit | #39 | ✅ 已实现 |
+
+> **依赖前置**：#38 限流需要先把 Valkey 接进 `container.ts`（现 compose 起了但 M1 代码未消费）——这一步与 [`concurrency-w-plus.md`](./concurrency-w-plus.md) 的 W+ 短租约共用 Valkey 客户端，宜一并接线。
+
+## 关联文档
+
+- [`deployment-and-operations.md`](./deployment-and-operations.md)——网络暴露/TLS/安全头/密钥/Valkey 资源（基础设施侧真相源）
+- [`i18n-and-error-codes.md`](./i18n-and-error-codes.md)——错误码 `{namespace}.{snake_case}` 约定与穷尽双表
+- [`concurrency-w-plus.md`](./concurrency-w-plus.md)——Valkey 短租约（限流与之共用客户端）
+- `codex-rules/known-issues.md`——pnpm audit 镜像 registry 坑点

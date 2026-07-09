@@ -84,6 +84,26 @@ describe("loadDbPoolConfigFromEnv", () => {
     expect(config.maxConnections).toBe(20);
   });
 
+  it("未给任何超时项 → timeouts 缺省（属性不存在，运行时走 client.ts 的 DEFAULT_POOL_TIMEOUTS）", () => {
+    const config = loadDbPoolConfigFromEnv(base);
+    expect(config.timeouts).toBeUndefined();
+  });
+
+  it("超时项字符串被 coerce，且只带上 env 里确实覆盖的项", () => {
+    const config = loadDbPoolConfigFromEnv({
+      ...base,
+      DB_STATEMENT_TIMEOUT_MS: "15000",
+      DB_CONNECT_TIMEOUT_SEC: "5"
+    });
+    // 未覆盖的 idle/maxLifetime/idleInTx 不出现在 partial 里，交给默认值兜底。
+    expect(config.timeouts).toEqual({ statementTimeoutMs: 15_000, connectTimeoutSec: 5 });
+  });
+
+  it("超时项非正数 → 校验抛错（暴露配错，不静默降级）", () => {
+    expect(() => loadDbPoolConfigFromEnv({ ...base, DB_IDLE_TIMEOUT_SEC: "0" })).toThrow();
+    expect(() => loadDbPoolConfigFromEnv({ ...base, DB_STATEMENT_TIMEOUT_MS: "-1" })).toThrow();
+  });
+
   it("非 postgres 协议 → 校验抛错", () => {
     expect(() => loadDbPoolConfigFromEnv({ ...base, APP_DATABASE_URL: "mysql://x/y" })).toThrow();
   });

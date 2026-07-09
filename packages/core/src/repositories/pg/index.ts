@@ -5,7 +5,9 @@
  * 边界：buildTenantDb 跑在业务池事务（RLS 真生效）；buildSystemDb 跑在系统池事务（BYPASSRLS，仅 bootstrap/维护/fixture）。
  */
 import type { DbTransaction, SystemDb, TenantDb } from "../../db/transaction.ts";
+import { PgAuthRepository } from "./auth-repository.ts";
 import { PgChapterRepository } from "./chapter-repository.ts";
+import { PgChapterVersionRepository } from "./chapter-version-repository.ts";
 import { PgEventStoreRepository } from "./eventstore-repository.ts";
 import { PgIdempotencyRepository } from "./idempotency-repository.ts";
 import { PgProjectRepository } from "./project-repository.ts";
@@ -16,6 +18,7 @@ export function buildTenantDb(tx: DbTransaction): TenantDb {
   return {
     projects: new PgProjectRepository(tx),
     chapters: new PgChapterRepository(tx),
+    chapterVersions: new PgChapterVersionRepository(tx),
     usage: new PgUsageRepository(tx),
     idempotency: new PgIdempotencyRepository(tx),
     eventStore: new PgEventStoreRepository(tx)
@@ -23,13 +26,17 @@ export function buildTenantDb(tx: DbTransaction): TenantDb {
 }
 
 export function buildSystemDb(tx: DbTransaction): SystemDb {
-  // 只装配 tenants（bootstrap 所需）；不暴露 project/chapter 仓库——业务写入不能经 BYPASSRLS 系统池绕 RLS（见 SystemDb 注释）。
+  // 装配 tenants（bootstrap）+ auth（session/user 读写）；二者都是系统池合法用途（全局无 RLS 表）。
+  // 仍不暴露 project/chapter 仓库——业务写入不能经 BYPASSRLS 系统池绕 RLS（见 SystemDb 注释）。
   return {
-    tenants: new PgTenantRepository(tx)
+    tenants: new PgTenantRepository(tx),
+    auth: new PgAuthRepository(tx)
   };
 }
 
+export { PgAuthRepository } from "./auth-repository.ts";
 export { PgChapterRepository } from "./chapter-repository.ts";
+export { PgChapterVersionRepository } from "./chapter-version-repository.ts";
 export { PgEventStoreRepository } from "./eventstore-repository.ts";
 export { PgIdempotencyRepository } from "./idempotency-repository.ts";
 export { PgProjectRepository } from "./project-repository.ts";

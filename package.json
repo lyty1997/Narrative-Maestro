@@ -3,6 +3,11 @@
   "private": true,
   "packageManager": "pnpm@10.30.2",
   "type": "module",
+  "pnpm": {
+    "overrides": {
+      "vite": "^7.3.5"
+    }
+  },
   "scripts": {
     "dev": "pnpm --parallel --filter @narrative-maestro/api --filter @narrative-maestro/web dev",
     "dev:services": "bash scripts/dev-up.sh",
@@ -12,6 +17,7 @@
     "db:roles": "bash scripts/db-roles.sh",
     "db:rollback": "bash scripts/db-rollback.sh",
     "db:check": "bash scripts/db-check.sh",
+    "gitea:init": "bash scripts/gitea-init.sh",
     "build": "pnpm --filter @narrative-maestro/api build && pnpm --filter @narrative-maestro/web build",
     "typecheck": "tsc --noEmit",
     "format": "prettier --write \"**/*.{ts,tsx,js,mjs,cjs,json,yml,yaml,css}\"",
@@ -41,12 +47,13 @@
     "@types/node": "^22.15.3",
     "drizzle-kit": "^0.31.10",
     "eslint": "^9.26.0",
+    "hono": "^4.12.25",
     "husky": "^9.1.7",
     "lint-staged": "^17.0.5",
     "prettier": "^3.8.3",
     "typescript": "^5.8.3",
     "typescript-eslint": "^8.32.0",
-    "vitest": "^3.1.3"
+    "vitest": "^3.2.6"
   },
   "dependencies": {
     "@narrative-maestro/core": "workspace:*",

@@ -1,0 +1,37 @@
+# Dependabot：让 GitHub 每周自动扫描依赖，对可升级/有漏洞的包开 PR（补 #39 依赖扫描缺口）。
+# 作用类比：相当于给依赖装了个「定期体检 + 自动开工单」的机器人，安全通告和过时依赖不再靠人肉盯。
+# npm 生态识别 pnpm-lock.yaml，覆盖整个 workspace（根目录一处即可管到各 packages/*）。
+version: 2
+updates:
+  # 应用依赖（npm/pnpm）：每周扫一次，minor/patch 归组减少 PR 噪音，major 单独开 PR 需人工审。
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Asia/Shanghai"
+    open-pull-requests-limit: 10
+    commit-message:
+      prefix: "chore(repo)" # 对齐项目 commitlint 的 type(scope) 约定，避免 PR 触发 lint 失败
+    groups:
+      # 生产依赖的 minor/patch 合并成一个 PR（低风险、批量升）。
+      production-minor-patch:
+        dependency-type: "production"
+        update-types: ["minor", "patch"]
+      # 开发依赖（构建/测试工具链）的 minor/patch 合并成另一个 PR。
+      development-minor-patch:
+        dependency-type: "development"
+        update-types: ["minor", "patch"]
+    # major 升级不归组：破坏性变更风险高，逐个开 PR 单独评审。
+
+  # CI 用到的 GitHub Actions 也要跟版本（避免用到废弃/有漏洞的 action 版本）。
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Asia/Shanghai"
+    commit-message:
+      prefix: "chore(repo)"

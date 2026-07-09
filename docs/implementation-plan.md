@@ -239,10 +239,12 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   描述：在现有 `/healthz` 基础上补 `request_id` / `trace_id` middleware、结构化 JSON logger、HTTP status / `error_code` / 状态枚举分层、`AppError(code, params, httpStatus, logMessage?)`、全局 `app.onError`，并按 `backend/data/repository-and-transaction-contract.md` 固定 Hono 请求管线顺序。
   依赖：M1.A.01
   DoD：成功响应包裹 `data/meta`；错误响应只含 `error_code` / `params` / `request_id` / `trace_id`；HTTP status、业务 status、SSE stage / completion_status 不混用；后端日志含 `api.request_started/completed/failed`；非 GET / HEAD 写请求在 parse 后计算 `request_hash` 并交给 service facade 处理幂等；不把中文 logMessage 返回前端。
+  📌 边界注（2026-06-09）：上行“`request_hash` + service facade 处理幂等”子项物理上依赖 zod parse 后的规范化 domain 量。其落点是 **service-facade / 幂等 UoW helper**（`withIdempotentUnitOfWork` + `computeRequestHash`；我们的笔记口头称“A.07 service facade”，实为 A.08 endpoint 复用的独立组件，已先于 A.08 单独落地）与 **A.08**（zod parse + wire→domain）。**注意编号：本 plan §4.1 字面把 A.07 编号给了 NextAuth/Auth.js**，“A.07 service facade”只是工作流里的口头标签，二者勿混（见 `backend/data/repository-and-transaction-contract.md §4.3` 占位决策与 §7.2 UoW 契约）。A.06 仅在请求管线留位置。**A.06 自身验收不含该子项**，勿据此判 A.06 未完成。
   风险：完整 i18n 后移，但错误码稳定与 API 不返回中文从本任务开始强制。
 
 - [ ] **M1.A.07** NextAuth/Auth.js 接入边界 + 默认 tenant bootstrap（2 PD）
   描述：接 Auth.js/NextAuth Drizzle Adapter 与 dev-only Credentials Provider；本项目不接第三方 OAuth，不自研注册、密码 hash、邮箱验证、找回密码或 session 生命周期。Auth boundary 在每次解析 session 后调用 `ensureDefaultTenant(user)`，并把 session user 映射为 `TenantContext`。
+  📌 方案甲调整（2026-06-09）：动手前发现「NextAuth Credentials + 数据库 session」不成立（Credentials 强制 JWT、写不了 `sessions` 表）+ `next-auth@4` 与 `@auth/drizzle-adapter@1`(v5) 版本错配 + 与 Next16 不搭。决议 **M1 不跑 NextAuth 运行时，改后端自管 session**（读 cookie→查 `sessions` 表→`ensureDefaultTenant`→`TenantContext`；dev-login 写 session 行）。用上 migration 已建的 `sessions` 表，真相源见 `backend/api/m1-api-contract.md §1.3a`；NextAuth/OAuth 留 Phase 2（表+cookie 保持兼容可平滑替换）。
   依赖：M1.A.05 / M1.A.06
   DoD：dev credentials 只在非生产环境可用，生产检测到开启必须启动失败；真实 session cookie 登录 / 登出可用；`GET /api/v1/auth/me` 返回 user / tenant / features，重复首次登录不会创建重复 tenant；未登录或过期 session 返回 `auth.session_expired`；非 GET / HEAD 写请求缺失或错误 CSRF 返回 `auth.csrf_invalid`；业务 DTO 不接受前端伪造的 `tenant_id` / `user_id`，跨租户资源按 404 处理；集成测试覆盖未登录、session 过期、重复登录幂等、CSRF 失败和伪造 tenant。
   风险：正式生产登录 provider 后移；M1 只用 dev-only credentials 打通真实 cookie / CSRF / tenant 边界。

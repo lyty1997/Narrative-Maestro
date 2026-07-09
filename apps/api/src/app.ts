@@ -1,10 +1,51 @@
+/**
+ * createApp 工厂：给定装配好的 service + config，组出 Hono app（固定 §4.1 管线顺序）。
+ * 改工厂（而非模块级 app 单例）是为了注入依赖——生产用真 PG（server.ts），测试可注入真/假 service。
+ */
 import { Hono } from "hono";
 
-export const app = new Hono();
+import type { AuthService, ChapterService, ProjectService } from "@narrative-maestro/core";
 
-app.get("/healthz", (c) =>
-  c.json({
-    ok: true,
-    service: "narrative-maestro-api"
-  })
-);
+import type { AppConfig } from "./config/env.ts";
+import { authBoundary } from "./middleware/auth-boundary.ts";
+import { csrfProtection } from "./middleware/csrf.ts";
+import { onError } from "./middleware/error-handler.ts";
+import { requestContext } from "./middleware/request-context.ts";
+import { createAuthLifecycleRoutes, createAuthMeRoutes } from "./routes/auth.ts";
+import { createChapterRoutes } from "./routes/chapters.ts";
+import { createProjectRoutes } from "./routes/projects.ts";
+import type { AppEnv } from "./types.ts";
+
+export interface AppDeps {
+  readonly authService: AuthService;
+  readonly projectService: ProjectService;
+  readonly chapterService: ChapterService;
+  readonly config: Readonly<AppConfig>;
+}
+
+export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
+  const app = new Hono<AppEnv>();
+
+  // 管线第一道（§4.1）：request-context（request_id / trace_id / 请求级 logger）。全路由适用。
+  app.use("*", requestContext);
+
+  // /api/auth/*：登录 / 登出 / CSRF token——刻意不经 auth-boundary（登录前还没 session）。
+  app.route("/api/auth", createAuthLifecycleRoutes(deps));
+
+  // /api/v1/*：先 auth-boundary（验 session → 挂 TenantContext），再 CSRF（非 GET/HEAD 双提交），再业务路由。
+  // 注册顺序即执行顺序：use 必须先于 route，否则中间件不覆盖后挂的路由。
+  // 业务 DomainError → AppError 的翻译在全局 onError 里做（经 app.route 挂载的子 app handler 抛错直达根 onError）。
+  app.use("/api/v1/*", authBoundary(deps.authService, deps.config));
+  app.use("/api/v1/*", csrfProtection(deps.config));
+  app.route("/api/v1/auth", createAuthMeRoutes());
+  app.route("/api/v1/projects", createProjectRoutes(deps));
+  app.route("/api/v1/chapters", createChapterRoutes(deps));
+
+  // healthz 保持裸 { ok, service }（基础设施健康检查，不走业务 envelope、不经 auth）。
+  app.get("/healthz", (c) => c.json({ ok: true, service: "narrative-maestro-api" }));
+
+  // 全局错误兜底（管线最后一道）：AppError → ErrorResponse，未预期 → system.unknown 500（不泄露内部）。
+  app.onError(onError);
+
+  return app;
+}

@@ -89,7 +89,7 @@ Phase 1 事件 kind 以本节为准；当前约 45 种 kind。
 | `chapter.status_changed` | status 切换（如 BACKLOG → DRAFTING） | `{ from_status, to_status, draft_substate? }` |
 | `chapter.draft_autosaved` | L2 服务端草稿 PATCH 成功 | `{ draft_revision, char_count_delta, session_id }`（**不记完整内容** §7） |
 | `chapter.draft_discarded` | 用户主动丢弃草稿 | `{ draft_revision, session_id }` |
-| `chapter.reverted` | 章节正文回撤到旧 git commit 或产生 revert commit | `{ from_git_ref, to_git_ref, reason?, previous_revision, next_revision }` |
+| `chapter.reverted` | revert：把目标历史版本内容作为**新前向 commit** 重提（非 git reset） | `{ git_ref, target_sha, from_git_ref, idempotency_key, commit_message, content_hash, change_size }`（2026-06-14 与 `chapter.published` 同构对齐 + revert 专属 `target_sha`/`from_git_ref`；详见 `../services/chapter-publish-spec.md §6.2`） |
 | `chapter.generated` | Writer 生成完成并提交初稿到 Gitea | `{ git_ref, task_id, content_hash, change_size }` |
 | `chapter.published` | L3 用户主动 commit 到 git | `{ git_ref, idempotency_key, commit_message, content_hash, change_size }` |
 | `chapter.approved` | 用户审核通过 | `{ review_report_id }` |
@@ -245,7 +245,18 @@ const eventSchemas = {
       idempotency_key: z.string(),
       commit_message: z.string(),
       content_hash: z.string(),
-      change_size: z.number(),
+      change_size: z.number().nullable(), // reused（无变化/§3.5-③ 自愈复用）下 HEAD 已是新正文、差值机械为 0 会谎报无变化 → 记 null（未知，code review #3）
+    }),
+  },
+  'chapter.reverted': {
+    1: z.object({
+      git_ref: z.string(),          // revert 产生的新 commit SHA（新 HEAD）
+      target_sha: z.string(),       // 被恢复的历史 commit SHA
+      from_git_ref: z.string().nullable(), // revert 前的 chapters.git_ref
+      idempotency_key: z.string(),
+      commit_message: z.string(),
+      content_hash: z.string(),     // sha256(目标版本正文)
+      change_size: z.number().nullable(), // 同 chapter.published：reused 自愈复用 → null（code review #3）
     }),
   },
   // ... 所有 kind
@@ -336,24 +347,25 @@ async function replayEvents(entityRef: EntityRef, ts: ISODate) {
 1. 客户端：生成 Idempotency-Key = chapter.publish:<uuidv7>
    POST /chapters/{id}/publish
    headers: { Idempotency-Key }
-   body: { draft_revision, content, commit_message }
+   body: { chapter_revision, draft_revision, base_git_ref, commit_message, submit_for_review }
+   // 正文不在 body：服务端读 draft_content_temp（L2 草稿）。详见 ../services/chapter-publish-spec.md（A.11 权威）
 
 2. 服务端：
    a. 计算 request_hash，查 PG `idempotency_keys`
       - 无记录 → INSERT status=processing
-      - succeeded → replay response_body / git_ref（幂等）
+      - succeeded → replay response_body / git_ref（幂等，回放原 status=201）
       - processing → 返回 request.idempotency_in_progress
       - 同 key 不同 request_hash → 返回 request.idempotency_conflict
       - failed_retryable + 同 request_hash → 允许继续重试
-   b. 计算 content_hash = sha256(content)
-   c. 查 git 仓库是否已有相同 content_hash 的 commit
-      - 有 → 复用旧 SHA（不新 commit）
-      - 无 → git commit → 拿到新 SHA
-   d. PG 同事务（业务表 + event_store + idempotency_keys 原子）：
-      - UPDATE chapters SET git_ref=新SHA, revision++, draft_content_temp=null
-      - INSERT event_store (kind='chapter.published', payload={ git_ref, idempotency_key, content_hash, ... })
-      - UPDATE idempotency_keys SET status=succeeded, response_status=200, response_body={...}, resource_type='chapter_version', resource_id=...
-   e. 失败 → 根据是否可重试更新 idempotency_keys.status 为 failed_retryable 或 failed_final
+   b. 读 draft_content_temp 作正文；预校验三锁（不符即 commit 前拒，无孤儿）；content_hash = sha256(正文)
+   c. getFile(本章节 filePath) 比对当前文件内容
+      - 命中 content_hash → 复用该**文件 last_commit_sha**（不新 commit；非 repo 分支 HEAD）
+      - 否则 → 首发走 POST /contents（不带 sha 创建）/ 更新走 PUT /contents（带 blob sha）→ 新 commit SHA（P6 真 Gitea 校准：PUT 无 sha → 422「[SHA]: Required」）
+   d. PG 同事务（业务表 + chapter_versions + event_store + idempotency_keys 原子）：
+      - UPDATE chapters SET git_ref=新SHA, revision++, draft_revision++, draft_content_temp=null
+      - INSERT chapter_versions + event_store (kind='chapter.published', payload={ git_ref, idempotency_key, commit_message, content_hash, change_size })
+      - UPDATE idempotency_keys SET status=succeeded, response_status=201, response_body={...}, resource_type='chapter_version', resource_id=...
+   e. 失败 → DomainError(final 并发冲突)→failed_final / 抛错(崩溃·5xx)→failed_retryable
    f. Valkey 只允许缓存 succeeded replay 结果做短期加速，不是真相源
 ```
 
@@ -361,15 +373,15 @@ async function replayEvents(entityRef: EntityRef, ts: ISODate) {
 
 | 阶段 | 失败 | 用户感知 | 处理 |
 |---|---|---|---|
-| git commit | 失败 | toast "保存失败 🔴 [重试]" | 重试（同 idempotency_key 不产生孤立 commit） |
-| git commit 成功，PG 事务失败 | 失败 | toast "保存失败 🔴 [重试]" | 重试（git 阶段 content_hash 复用 SHA） |
+| git commit | 失败 | toast "保存失败 🔴 [重试]" | 重试（content_hash + idempotency_key 保证不产生**重复** commit） |
+| git commit 成功，PG 事务失败 | 失败 | toast "保存失败 🔴 [重试]" | (a)崩溃/抖动→同 key 重试 content_hash 复用 SHA 自愈；(b)真并发→提示 refetch，残留 commit 对账回收 |
 | 全部成功 | 成功 | toast "已保存到云 🟢" | 草稿 L2 清空 |
 
 **关键设计**：
 - 用户从不感知 git 仓库内部状态
 - 用户处理路径 = toast + 重试按钮（与"网络断了"完全一致的体验）
 - L1 / L2 草稿在失败时保留，重试零数据丢失
-- PG `idempotency_keys` + `request_hash` + `content_hash` 三层保护确保重试不产生重复业务记录或孤立 commit
+- PG `idempotency_keys` + `request_hash` + `content_hash` 三层保护确保重试不产生**重复**业务记录；崩溃残留的未登记 commit 由同 key 重试自愈或月度对账回收（不是「绝无残留 commit」，详见 `../services/chapter-publish-spec.md §3.5`）
 
 ### 8.4 三层兜底（草稿安全保障）
 

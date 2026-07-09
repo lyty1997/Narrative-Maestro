@@ -136,14 +136,18 @@ app.post("/api/v1/projects", async (c) => {
   // 2) wire -> domain command（边界映射；service 见不到 wire DTO）
   const command = toCreateProjectCommand(dto);
 
-  // 3) 调 service：入参/出参都是 domain；HTTP 概念只剩业务化的 operationType
-  const record = await projectService.createProject(ctx, requestContext, command, {
+  // 3) 调 service：入参/出参都是 domain；HTTP 概念只剩业务化的 operationType。
+  //    service 内部组装 UoW opts 调 withIdempotentUnitOfWork，返回 IdempotentOutcome（§7.2）。
+  const outcome = await projectService.createProject(ctx, requestContext, command, {
     operationType: "project.create",
     idempotencyKey: requireIdempotencyKey(c)
   });
 
-  // 4) domain record -> wire resource（边界映射，剔除内部 git_repo_path）
-  return ok(c, toProjectResource(record));
+  // 4) 据 replayed 分流：首次 → domain record 映射 wire（剔除内部 git_repo_path）；
+  //    replay 命中 → 直接回持久化 snapshot 作 wire 响应体，meta 用**当次**请求（业务一致，非逐字节）。
+  return outcome.replayed
+    ? replayResponse(c, outcome) // A.08 helper：snapshot 作 data + 当次 meta + outcome.responseStatus
+    : ok(c, toProjectResource(outcome.result));
 });
 ```
 
@@ -153,6 +157,31 @@ app.post("/api/v1/projects", async (c) => {
 - handler 直接调用 Gitea / LLM provider。
 - handler 自己拼 `error_code` response。
 - handler 自己设置 `SET LOCAL app.tenant_id`。
+
+### 4.3 A.06 落地契约（系统调用边界）
+
+A.06 只交付管线**基础设施**（不含业务 endpoint / service / auth 真实现）。
+
+**AppError**（`apps/api/src/lib/app-error.ts`，在 `shared/api/errors.ts` 的纯数据之上建行为）：
+
+```typescript
+class AppError extends Error {
+  readonly code: ErrorCode;
+  readonly params: ErrorParams;   // 默认 {}
+  readonly httpStatus: number;    // 默认 ERROR_HTTP_STATUS[code]，可覆盖
+  readonly logMessage?: string;   // 仅落日志，绝不进 HTTP 响应体
+  constructor(code: ErrorCode, opts?: { params?; httpStatus?; logMessage?; cause? });
+}
+// 409 冲突子类：额外携带服务端当前值快照 current（§2.2a）。current 用 unknown（后端 throw 不需泛型）；
+// 前端的强类型快照走 shared 的 ConflictErrorResponse<C, TCurrent>（wire 层），与后端 throw 解耦。
+class ConflictError extends AppError { readonly current: unknown; }
+```
+
+**模块清单**（`apps/api/src/`）：`lib/app-error.ts` / `lib/logger.ts`（pino 结构化 JSON，§3.3）/ `lib/response.ts`（`ok` / `okList` 封套，§1.4）/ `middleware/request-context.ts`（request_id + trace_id + logger child）/ `middleware/error-handler.ts`（全局 `onError`）。
+
+**onError 行为**：`AppError` → `{ error_code, params, request_id, trace_id }`（409 额外带 `current`）+ 其 `httpStatus`；非 `AppError`（未预期）→ `system.unknown` 500，日志记完整 error + stack，响应**不泄露内部**。
+
+**占位决策**：管线 §4.1 的 `auth-boundary` / `csrf` 在 A.06 仅留**位置**（noop 占位），真实现留 A.10（Auth.js）；幂等 begin/replay 归 A.07 service facade；业务 endpoint + wire↔domain mapper 归 A.08。`/healthz` 保持裸 `{ ok, service }`，不走业务 envelope。
 
 ---
 
@@ -249,12 +278,29 @@ interface ChapterRepository {
   updateChapterStatus(input: ChapterStatusTransition): Promise<ChapterRecord | null>;
   saveDraft(input: DraftSaveInput): Promise<DraftSaveResult>;
   publishGitRef(input: ChapterPublishInput): Promise<ChapterRecord | null>;
+  revertGitRef(input: ChapterRevertInput): Promise<ChapterRecord | null>;
+  clearPublishedDraft(input: { chapterId: ChapterId; expectedDraftRevision: number }): Promise<ChapterRecord | null>;
+}
+
+interface ChapterVersionRepository {
+  insertVersion(input: ChapterVersionInsert): Promise<ChapterVersionRecord>;
+  findByGitRef(chapterId: ChapterId, gitRef: string): Promise<ChapterVersionRecord | null>;
+  listVersions(chapterId: ChapterId, input: { cursor?: Cursor; limit: number }): Promise<Page<ChapterVersionRecord>>;
 }
 ```
 
 状态迁移合法性不由 Repository 自己猜，必须由 service 调 transition function 校验后再调用 Repository。
 
 `publishGitRef` 的 `ChapterPublishInput` 必须在**同一条 UPDATE** 内原子校验三把锁——`expectedRevision`（主行）、`expectedDraftRevision`（草稿锁）、`expectedBaseGitRef`（当前 git_ref 须等于 base），任一不匹配分别返回 `chapter.revision_conflict` / `chapter.draft_revision_conflict` / `chapter.git_ref_conflict`；成功时同条 UPDATE 清空 `draft_content_temp`（草稿已发布）+ **内部自增主行 `revision`（`= revision + 1`，与 `updateChapterStatus` 一致、对齐 eventstore-spec 发布流程的 `revision++`；不外露 `newRevision`，避免 caller 传错跳号 / 回写同版本 / 污染 EventStore before-after 证据链）** + **推进 `draft_revision`（`= draft_revision + 1`），使所有在途 `saveDraft` 的草稿锁立即失效**。后者是硬约束：若发布只清空内容而不推进 `draft_revision`，则发布前抢读到旧 `draft_revision` 的在途自动保存仍能命中乐观锁，把发布前的旧草稿写回 `draft_content_temp`（草稿"诈尸"，lost update）。禁止「先 SELECT 后 UPDATE」的非原子写法。
+
+`revertGitRef`（A.11 新增，区别于 `publishGitRef`）：`ChapterRevertInput = { chapterId, gitRef(revert 新 commit SHA), expectedRevision }`。同一条 UPDATE 内**只校验主行 `expectedRevision`**（不匹配 → `chapter.revision_conflict`），成功时设 `git_ref = 新SHA` + 内部自增 `revision`，**不触碰 `draft_content_temp` / `draft_revision`**——revert 操作的是「已发布正文线」，与用户未发布草稿正交，故**不丢草稿、不暴露 `draft_revision_conflict` / `git_ref_conflict`**（与 `m1-api-contract` revert 错误矩阵一致：仅 `chapter.revision_conflict`）。当前 `git_ref` 由 service 读取后内部用作 EventStore `from_git_ref` 留痕，不作为客户端可传的乐观锁（revert 请求体无 `base_git_ref`）。
+
+`clearPublishedDraft`（A.11 新增，**无变化发布**收口用）：单条 UPDATE 校验 `expectedDraftRevision`（不匹配 → `chapter.draft_revision_conflict`），成功时清 `draft_content_temp` + 内部自增 `draft_revision`，**不动主行 `revision` / `git_ref`**。用于「草稿内容 == 当前已发布版本」的 publish：无新版本可登记，但草稿须收口（否则前端 `has_unpublished_draft` 永真，见 `../services/chapter-publish-spec.md §4.2 step0 / D10`）。
+
+`ChapterVersionRepository`（A.11 新增，承载 `chapter_versions` 表）：
+- `insertVersion`：append-only 插入，`ChapterVersionInsert = { id, tenantId, projectId, chapterId, gitRef, source('writer'|'author'|'revert'), note?|null, createdByUserId }`；唯一约束 `(tenant_id, project_id, chapter_id, git_ref)`，命中即调用方按「无变化短路 / 自愈」语义处理（见 publish-spec §4.2）。表受 append-only 触发器保护，无 update/delete。
+- `findByGitRef`：按 `(chapterId, gitRef)` 取版本行（RLS 限本租户），用于无变化短路与自愈判定。
+- `listVersions`：游标分页，排序 `created_at DESC, git_ref DESC`（对齐 `m1-api-contract §1.5`）；`source`/`createdByUserId`/`gitRef`/`createdAt` 为权威字段，commit message 由 service 层向 Gitea 取后拼装（见 publish-spec §5）。
 
 ### 6.4 UsageRepository
 
@@ -315,9 +361,9 @@ interface IdempotencyRepository {
 - `begin` 使用唯一约束 `(tenant_id, user_id, operation_type, idempotency_key)`。
 - 已存在且 `request_hash` 不同：返回 `conflict`，service 映射为 `request.idempotency_conflict`。
 - 已存在且 `processing` 未超时：返回 `in_progress`，service 映射为 `request.idempotency_in_progress`。
-- 已存在且 `succeeded`：replay `response_status` / `response_body`。
+- 已存在且 `succeeded`：replay 复现首次成功的**业务 payload + status 语义**（`response_status` + 持久化的资源快照 `response_body`，非完整 HTTP envelope），meta 用当次请求（业务一致，非逐字节相同）。
 - 已存在且 `failed_retryable` 且 hash 相同：允许重新进入 `processing`。
-- 已存在且 `failed_final`：replay 原失败响应。
+- 已存在且 `failed_final`：replay 复现首次的 `error_code` + status（`response_status`），meta 用当次请求。
 
 M1 processing 超时默认 15 分钟；`writer.generate` 可设 60 分钟。超时后同 key + 同 hash 可由 service 把记录重新置为 `processing` 并重试。
 
@@ -340,24 +386,33 @@ sha256(operationType + canonical_json(command_input))
 适用于 `PATCH project`、`POST chapter` 等主要副作用在 PG 内的操作：
 
 ```text
-withIdempotentUnitOfWork(ctx, { operationType, idempotencyKey, requestHash }, async (tx) => {
-  // 回调内只写业务逻辑：UoW 已在外层处理好 begin / replay / conflict / in_progress 判定
-  -> business repository writes        // service 组合一个或多个 Repository 单表写
-  -> eventStore.append                 // 与业务写入同一事务、同一方法相邻两步
-                                       //   append 内部自动：advisory_xact_lock(tenant_id, stream_id)
-                                       //                  + SELECT MAX(stream_revision)+1
-                                       //                  + INSERT
-                                       //   详见 eventstore-spec §7.1 写入归属 + §9.1 stream_revision 分配语义
-  // 返回业务结果；UoW 负责 markSucceeded
-})
-// 失败时 UoW 统一 markFailedFinal / markFailedRetryable，service 不手动处理幂等状态
+const outcome = await withIdempotentUnitOfWork(
+  ctx,
+  { operationType, idempotencyKey, requestHash, successStatus, resourceType, resourceId, toSnapshot },
+  async (tx) => {
+    // 回调只写业务逻辑：UoW 外层已处理 begin / replay / conflict / in_progress 判定
+    -> business repository writes        // service 组合一个或多个 Repository 单表写
+    -> eventStore.append                 // 与业务写入 + markSucceeded 同一事务（下述 tx2）相邻三步
+                                         //   append 内部自动：advisory_xact_lock(tenant_id, stream_id)
+                                         //                  + SELECT MAX(stream_revision)+1 + INSERT
+    return record                        // 返回 domain 结果；UoW 在 tx2 内 markSucceeded(toSnapshot(record))
+  }
+);
+// outcome：{ replayed:false, result } 首次执行 ｜ { replayed:true, responseStatus, responseBody } 重放命中
+// 失败 replay(failed_final) / in_progress / conflict / 未预期错误 → throw（apps/api 边界映射成 AppError）
 ```
 
 **stream_revision 分配规则**：service 不显式传 `stream_revision`，由 `eventStore.append` 在同事务内通过 advisory lock 串行化分配。业务回调里如果连续多个 `eventStore.append` 写同一 `stream_id`（如一次 publish 写 `chapter.published` + `chapter.status_changed` 两条），同事务内 advisory lock 可重入、`MAX+1` 自然递增，无须业务关心。
 
-**硬性约束（不是"尽量"）**：业务写入、`eventStore.append`、idempotency final 状态**必须**在同一个 PG transaction 内原子提交。若 `eventStore.append` 失败，整个事务回滚、业务行不落库——绝不允许出现"业务表更新成功但无对应事件"的中间态。
+**硬性约束（不是"尽量"）**：业务写入、`eventStore.append`、idempotency **成功**终态（`markSucceeded`）**必须**在同一个 PG transaction（下述 tx2）内原子提交（**失败**终态因业务回滚必然另起事务，见下“三事务结构”）。若 `eventStore.append` 失败，整个事务回滚、业务行不落库——绝不允许出现"业务表更新成功但无对应事件"的中间态。
 
 **职责切分（UoW vs Service）**：idempotency 的 `begin` / replay / conflict 判定 / `markSucceeded` / `markFailed` 状态机由 `withIdempotentUnitOfWork` 这个**统一 helper** 拥有，不在每个 service 方法里重复实现；Service Facade 的回调**只**承载业务校验 + Repository 写 + `eventStore.append`。这样 N 个 service 不再各抄一遍幂等样板，幂等与事务边界收敛到一处。
+
+**三事务结构 + opts 语义 + replay 一致性（A.07 落地）**：
+
+- **事务切分**：① `begin` 独立短事务提交（使 `processing` 标记 / 失败终态能在业务回滚后存活）→ ② 业务写 + `append` + `markSucceeded` 同一事务原子（即上文 tx2）→ ③ 业务回调抛错时另起事务 `markFailedFinal`（确定性业务拒绝，携 `error_code`）/ `markFailedRetryable`（未预期错误）。进程在 ②③ 之间崩溃则 `processing` 行留到 `expiresAt` 超时，由后续重试 reclaim。
+- **opts 字段**：`successStatus`（业务成功语义状态，create=201 / 其余=200）、`resourceType` / `resourceId`（资源标识，service 写前已生成 UUIDv7）、`toSnapshot(result)`（domain → 可持久化 JSON 快照的纯函数；A.08 注入 domain→wire 资源映射，使快照 JSON-safe，core 不 import wire DTO）。
+- **replay 一致性**：复现的是**业务 payload + status 语义**，`meta.request_id` / `trace_id` 用**当次** replay 请求（重放也要可观测、可 trace），故非逐字节相同。幂等表只存资源快照 + status + `error_code`，**不存完整 HTTP envelope / meta**。
 
 ### 7.3 跨存储写操作
 
@@ -421,30 +476,43 @@ interface CommandContext {
 }
 ```
 
-所有写 service 方法统一签名 `(ctx: TenantContext, requestContext: RequestContext, command: <DomainCommand>, opts: CommandContext): Promise<<DomainRecord>>`；入参/出参均为 domain 形状，wire↔domain 映射在 `apps/api` 边界完成（见 §2 `mappers/` 与 §6.1）。
+所有写 service 方法统一签名 `(ctx: TenantContext, requestContext: RequestContext, command: <DomainCommand>, opts: CommandContext): Promise<IdempotentOutcome<DomainRecord>>`；入参均为 domain 形状，返回 **IdempotentOutcome**（§7.2）而非裸 record——service 内部用 command 算 `requestHash` + 组装 UoW opts 调 `withIdempotentUnitOfWork`，replay 命中时只有持久化 snapshot、无 domain result，故必须透出 outcome 由 handler 据 `replayed` 分流。wire↔domain 映射在 `apps/api` 边界完成（见 §2 `mappers/` 与 §6.1）。
+
+> 📌 A.08 落地进度（2026-06-09，切片 1「核心 service 层」）：`services/project-service.ts` / `chapter-service.ts` 已从 interface stub 改为工厂实现（`createProjectService(deps)` / `createChapterService(deps)`），写方法签名统一改为返回 `IdempotentOutcome<DomainRecord>`，真 PG 集成测试覆盖。本切片落地：ProjectService `createProject`(UoW) / `listProjects` / `getProject` / `patchProject` / `deleteProject`，ChapterService `createChapter`(UoW) / `getChapter` / `listChapters`。
+>
+> **仍顺延（切片 2，gated on A.07-字面 Auth.js）**：Hono 路由接线 + `DomainError → AppError` 边界 translator + wire mapper（真 `toSnapshot`）——它们都需 `TenantContext` 来自 Auth.js session。`publish`（§8.3）跨存储 Gitea commit 留 **A.11**；`ensureDefaultTenant`（§8.4）随 Auth boundary 留 **A.07-字面**；SSE `generate` / `review`（§7.4）留 **B.04 / B.05**。
+>
+> **编号澄清**：本节工作流口头称「A.07 service facade」，但 `implementation-plan.md §4.1` 字面把 A.07 编号给了 NextAuth/Auth.js；service facade 实为 A.08 组件。A.07 阶段只先行交付了 `withIdempotentUnitOfWork` + `computeRequestHash` helper 本体（纯 PG），本 A.08 切片在其上建 service 层。
 
 ### 8.1 ProjectService.createProject
 
 职责（idempotency 状态机由 `withIdempotentUnitOfWork` 承担，本方法不手动 begin / mark；见 §7.2 / §7.3 职责切分）：
 
-1. 生成 `project_id` 和 `git_repo_path`。
-2. 同步调用 `GiteaClient.createRepo(git_repo_path)`（跨存储外部副作用，走 §7.3 的"先建仓 → 后 PG"顺序）。
-3. 在 UoW 回调的 PG transaction 内写 `projects`、append EventStore `project.created`。
-4. 返回 `ProjectRecord`（domain）；由 `apps/api` 边界映射为 `ProjectResource` 时剔除内部 `git_repo_path`；`markSucceeded` 与失败兜底由 UoW 完成。
+1. 生成 `project_id`（UUIDv7）与确定性 `git_repo_path = repos/{project_id}`（纯计算，不需调外部）。
+2. 调 `withIdempotentUnitOfWork(ctx, opts, fn)`；`opts` 由 service 组装：`requestHash = computeRequestHash("project.create", command)`、`successStatus = 201`、`resourceType = "project"`、`resourceId = project_id`、`toSnapshot`（domain→wire 序列化器，构造期注入，core 不 import wire DTO）。
+3. UoW `externalEffect` 钩子（tx1 提交后、tx2 前）执行 ① `gitRepoProvisioner.createRepo({ gitRepoPath })`（跨存储外部副作用）；tx2 回调 `fn` 内按序 ② `insertProject` → ③ append EventStore `project.created`。`markSucceeded` 在同一 tx2 由 UoW 完成。（A.11-P1 把建仓从 tx2 内上移到钩子，见 `chapter-publish-spec §3.4`。）
+4. 返回 `IdempotentOutcome<ProjectRecord>`；apps/api 据 `replayed` 分流（首次 domain→wire 映射剔除内部 `git_repo_path`，重放直接用 snapshot）。
 
-`ProjectRepository.insertProject` 不能自己调用 Gitea；Gitea 是 service facade 的外部依赖。
+**跨存储顺序与幂等（§1.3b / §7.3）**：tx1（begin）已先于钩子独立提交 `processing` 幂等行，故 `createRepo` 这个外部副作用发生在「幂等行已持久化」之后，满足"先持久化幂等行、再做副作用"。A.11-P1 已把建仓从 tx2 内上移到 tx1 与 tx2 之间的 `externalEffect` 钩子（扩展了 UoW helper），PG 业务事务**不再**在 Gitea HTTP 往返期间持有连接。**`createRepo` 幂等**（create-or-get）：钩子建仓成功后若 tx2 `insertProject`/append 失败回滚，Gitea 仓会留作孤儿——**retryable** 失败由同 key+hash 重试 reclaim → 重跑钩子 → `createRepo` 复用同仓（故必须可重复调用不报错）；**final** 失败（如 `title_conflict`，同 key 重放不再跑钩子）则由注入的 `compensateExternalEffect` → `deleteRepo` best-effort 同步删仓回收（#10，见 `chapter-publish-spec §3.2 / §3.4`）。`deleteRepo` 幂等：仓不存在（404）视为已删。
+
+**唯一冲突**：同租户未删除项目 `title` 唯一由 `projects_tenant_title_active_idx` 强制。`insertProject` 命中 23505 → 抛 `RepositoryConflictError("project.title_conflict")`；service 在 `fn` 内捕获并转 `DomainError("project.title_conflict", { params:{ title } })`（`idempotencyFinal=true`）→ UoW `markFailedFinal`，同 key+hash 重放原 409（语义正确：重试同请求仍冲突；不同 key 是新意图，应另出 409）。`ProjectRepository.insertProject` 不能自己调用 Gitea；建仓是 service facade 的外部依赖。
+
+> 📌 本切片用注入的 `GitRepoProvisioner` 端口（`services/git-repo-provisioner.ts`），测试注入 fake（瞬时成功）；真实 Gitea adapter = **A.11**。
 
 ### 8.2 ChapterService.createChapter
 
-职责：
+职责（同样走 `withIdempotentUnitOfWork` → 返回 `IdempotentOutcome<ChapterRecord>`，`successStatus=201` / `resourceType="chapter"`）：
 
-1. 校验项目属于当前 tenant。
-2. 校验章节号唯一和标题边界。
-3. PG transaction 内写 `chapters`、EventStore `chapter.created`、idempotency success。
+1. 校验项目属于当前 tenant：`fn` 内 `findProjectById(projectId)` 命中 null（RLS + service 双保险）→ `DomainError("project.not_found")`。
+2. tx2 内写 `chapters`、append EventStore `chapter.created`。章节号唯一由 `chapters_tenant_project_number_active_idx` 强制：`insertChapter` 命中 23505 → `RepositoryConflictError("chapter.number_conflict")`；service 转 `DomainError("chapter.number_conflict", { params:{ chapter_number } })`（final）→ UoW `markFailedFinal`。
+
+> 📌 `ruleId` 校验顺延：契约本意是「`ruleId` 存在时校验规则属本租户，否则 `rule.not_found`」，但 A.05 未建 `RuleRepository`（rules 表无对应仓）。本切片 `createChapter` 接受 `ruleId` 但**不校验**（M1 测试与主路径 `ruleId=null`）；`rule.not_found` 校验随 RuleRepository 落地后补。
 
 ### 8.3 ChapterService.publish
 
-职责：
+> 📌 顺延 **A.11**：publish 需 Gitea commit（跨存储「先建 commit → 后 PG」，§7.3）+ `chapter_versions` 登记，依赖 Gitea client 未就绪。`ChapterRepository.publishGitRef`（三把锁原子 UPDATE）已在 A.05 备好，等 A.11 的 Gitea client 接通即可组装。interface 暂保留方法签名但不实现。
+
+职责（A.11 实现）：
 
 1. 校验 `draft_revision` / `chapter_revision` / `git_ref`。
 2. 调 Gitea commit 或复用 content_hash 对应 commit。
@@ -452,14 +520,20 @@ interface CommandContext {
 
 ### 8.4 AuthService.ensureDefaultTenant
 
+> ✅ A.07甲 已实现（2026-06-13，方案甲后端自管 session）。`AuthService`（`services/auth-service.ts`）含 `ensureDefaultTenant` + session 生命周期（`startSession` / `resolveSession` / `endSession`）；全部走 `withSystemTransaction`（sessions/users/tenants 系统池表，登录期无 tenantId）。auth-boundary（apps/api）消费见 `m1-api-contract §1.3a`。
+
 职责：
 
-1. 在事务内按 user 维度加短事务锁或等价机制。
-2. 查 owner membership。
-3. 不存在则创建 `tenants` + `tenant_members(role=owner)`。
-4. 返回 `TenantContext`。
+1. 查 owner membership（`findOwnerTenantByUser`）。
+2. 不存在则创建 `tenants` + `tenant_members(role=owner)`。
+3. **返回 owner `TenantRecord`**（含 name/plan，供 `/auth/me` 用；`TenantContext = { tenantId: rec.id, userId }` 由 auth-boundary 派生）。
 
-该方法不走 HTTP `Idempotency-Key`，但必须数据库幂等。
+并发首次登录的幂等：靠唯一索引 `tenant_members(user_id) WHERE role='owner'`（migration 0001）兜底——并发第二个插入命中唯一冲突 → 重查返回已建 tenant（即「等价机制」，无需 advisory lock）。该方法不走 HTTP `Idempotency-Key`，但必须数据库幂等。
+
+### 8.5 读方法与非幂等写（PATCH / DELETE）
+
+- **读**（`listProjects` / `getProject` / `getChapter` / `listChapters`）：直接 `withTenantTransaction`（无幂等、无 append）。`get*` 命中 null → `DomainError("*.not_found")`；`listChapters` 先 `findProjectById` 校验 project 属租户，跨租户表现为 404。
+- **PATCH / DELETE**（`patchProject` / `deleteProject`）：§7.2 未要求 `Idempotency-Key`，故**不走 `withIdempotentUnitOfWork`**，直接 `withTenantTransaction` 内更新 + append（`project.metadata_updated` / `project.deleted`），返回 domain record（非 `IdempotentOutcome`）。`updateProjectMetadata` / `softDeleteProject` 命中 null → `DomainError("project.not_found")`；patch 改名命中 title 唯一冲突同 §8.1 映射 `project.title_conflict`。
 
 ---
 

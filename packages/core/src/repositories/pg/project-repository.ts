@@ -16,6 +16,7 @@ import type {
   ProjectRepository
 } from "../project-repository.ts";
 import { decodeCursor, encodeCursor, toPage } from "./cursor.ts";
+import { isUniqueViolation, RepositoryConflictError } from "./errors.ts";
 import { requireRow } from "./mappers.ts";
 
 // 游标形状：(updated_at ISO, id)。对应 ORDER BY updated_at DESC, id DESC 的 keyset。
@@ -46,20 +47,29 @@ export class PgProjectRepository implements ProjectRepository {
   }
 
   async insertProject(input: ProjectInsert): Promise<ProjectRecord> {
-    const rows = await this.tx
-      .insert(projects)
-      .values({
-        id: input.id,
-        tenantId: input.tenantId,
-        title: input.title,
-        templateId: input.templateId,
-        guidanceLevel: input.guidanceLevel,
-        autoAdvance: input.autoAdvance,
-        monthlyCostLimitMicrounits: input.monthlyCostLimitMicrounits,
-        gitRepoPath: input.gitRepoPath
-      })
-      .returning();
-    return requireRow(rows, "insertProject");
+    try {
+      const rows = await this.tx
+        .insert(projects)
+        .values({
+          id: input.id,
+          tenantId: input.tenantId,
+          title: input.title,
+          templateId: input.templateId,
+          guidanceLevel: input.guidanceLevel,
+          autoAdvance: input.autoAdvance,
+          monthlyCostLimitMicrounits: input.monthlyCostLimitMicrounits,
+          gitRepoPath: input.gitRepoPath
+        })
+        .returning();
+      return requireRow(rows, "insertProject");
+    } catch (err) {
+      // 同租户未删除项目 title 唯一（projects_tenant_title_active_idx）；命中 → 稳定冲突码，
+      // service 转 DomainError("project.title_conflict")。限定约束名，避免 git_repo_path 唯一索引误判。
+      if (isUniqueViolation(err, "projects_tenant_title_active_idx")) {
+        throw new RepositoryConflictError("project.title_conflict", "项目标题在同租户下已存在");
+      }
+      throw err;
+    }
   }
 
   async updateProjectMetadata(

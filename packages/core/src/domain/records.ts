@@ -90,6 +90,18 @@ export interface TenantMemberRecord {
   joinedAt: Date;
 }
 
+// users 表（NextAuth 兼容；M1 方案甲由后端 AuthRepository 直接读写）
+export interface UserRecord {
+  id: UserId;
+  name: string | null;
+  email: string;
+  emailVerified: Date | null;
+  image: string | null;
+  timezone: string; // IANA 时区，默认 Asia/Shanghai；计量 period_month 按它对齐当月
+  createdAt: Date;
+  updatedAt: Date;
+}
+
 // llm_usage_events 表（append-only 计量流水）
 export type LlmCallStatus = "succeeded" | "failed" | "partial_failed";
 export interface LlmUsageEventRecord {
@@ -176,8 +188,8 @@ export interface IdempotencyRecord {
   idempotencyKey: string;
   requestHash: string;
   status: IdempotencyStatus;
-  responseStatus: number | null; // replay 用 HTTP status（持久层蓄意保留 wire，§6.6 唯一例外）
-  responseBody: unknown;
+  responseStatus: number | null; // 首次成功/失败的 status 语义（§6.6/§7.2 business-consistent replay，非逐字节）
+  responseBody: unknown; // 首次的资源快照 / 错误体（非完整 HTTP envelope；meta 不入库，replay 用当次请求重新生成）
   resourceType: string | null;
   resourceId: UUIDv7 | null;
   errorCode: string | null;

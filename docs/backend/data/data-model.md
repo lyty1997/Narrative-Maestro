@@ -455,6 +455,7 @@ novel.git/
 ```
 
 - 章节正文按 `chapters/v{volume_number}/ch{chapter_number:03d}.md` 组织
+- 路径键在 `chapter_number` 上，故 `chapter_number` **全局唯一且永不复用**（§13 唯一索引为全量、含软删行，code review #2）：软删一个章节后其号不可再被新章节占用，保证文件路径稳定不与旧章节正文串台，并保护 `rules↔chapter_number` 关联（代价：软删后该号不可回收，由后续软删功能配套硬删 / renumber）
 - `chapters.git_ref` 字段保存当前正文对应的 commit SHA
 - 版本历史 = `git log`；版本对比 = `git diff`
 - TypeScript 端通过 `simple-git` 或 `isomorphic-git` 封装操作
@@ -621,7 +622,7 @@ event_store "1" <-- "*" event_store : cause_event_id
 | `outlines` | `index(tenant_id, project_id, parent_id, order_index) where deleted_at is null`；`unique(tenant_id, project_id, parent_id, order_index) where deleted_at is null` | 同一父节点下排序不能撞车；同级标题允许重复。 |
 | `volumes` | `unique(tenant_id, project_id, volume_number) where deleted_at is null`；`index(tenant_id, project_id, volume_number) where deleted_at is null` | 同一项目内卷号唯一。 |
 | `rules` | `unique(tenant_id, project_id, chapter_number) where deleted_at is null`；`index(tenant_id, project_id, volume_id, chapter_number) where deleted_at is null` | 一章只有一份当前细纲 / 写作规则。 |
-| `chapters` | `unique(tenant_id, project_id, chapter_number) where deleted_at is null`；`index(tenant_id, project_id, status, chapter_number) where deleted_at is null`；`index(tenant_id, project_id, volume_id, chapter_number) where deleted_at is null`；`index(tenant_id, project_id, draft_updated_at desc, id desc) where draft_content_temp is not null and deleted_at is null` | 支持章节号唯一、按状态筛选、卷内排序、恢复未提交草稿。 |
+| `chapters` | `unique(tenant_id, project_id, chapter_number)`（**全量、含软删行**，code review #2：chapter_number 永不复用，使按号拼的 git 文件路径稳定、且 rules↔chapter_number 关联不被软删复用号串台）；`index(tenant_id, project_id, status, chapter_number) where deleted_at is null`；`index(tenant_id, project_id, volume_id, chapter_number) where deleted_at is null`；`index(tenant_id, project_id, draft_updated_at desc, id desc) where draft_content_temp is not null and deleted_at is null` | 支持章节号唯一（永不复用）、按状态筛选、卷内排序、恢复未提交草稿。 |
 | `characters` / `locations` / `items` / `factions` | `unique(tenant_id, project_id, name) where deleted_at is null`；`index(tenant_id, project_id, name) where deleted_at is null` | 强命名实体在同一项目内不允许同名，降低图谱合并歧义。 |
 | `plotlines` | `index(tenant_id, project_id, type) where deleted_at is null` | 叙事线按类型筛选，不按名称唯一。 |
 | `world_rules` / `power_systems` | `index(tenant_id, project_id, name) where deleted_at is null`；是否唯一由具体字段语义决定 | 世界规则和力量体系可能需要人工合并或改名，M1 先不强行统一为唯一。 |

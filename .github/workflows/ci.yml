@@ -45,8 +45,35 @@ jobs:
       - name: Verify app builds
         run: pnpm build
 
-      - name: Run runtime smoke check
-        run: pnpm test:runtime
+  dependency-audit:
+    name: Dependency vulnerability audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.30.2
+          run_install: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # 只在 high/critical 级漏洞时失败：这类需立刻处理；moderate/low 由 Dependabot 每周 PR 跟进，
+      # 不让一条低危通告随机挂掉无关 PR（暴露真问题，但不制造噪音）。
+      # 显式指向官方 registry：audit 接口仅官方源实现，国内镜像（如 npmmirror）返回 endpoint 不存在会误挂。
+      - name: Audit dependencies (fail on high+)
+        run: pnpm audit --audit-level high --registry=https://registry.npmjs.org
 
   database:
     name: Dev services and migration
@@ -93,6 +120,11 @@ jobs:
 
       - name: Run PG integration matrix
         run: pnpm test:db
+
+      # runtime smoke check 移到本 job：apps/api server 现在启动即连双池 + 断言角色（方案甲后端自管 session
+      # 后 server.ts 依赖真 DB），quality job 无 PG 故起不来；这里 PG 已起 + migrate + db:roles，server 能正常 boot。
+      - name: Run runtime smoke check
+        run: pnpm test:runtime
 
       - name: Stop local dev services
         if: always()
