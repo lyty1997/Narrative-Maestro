@@ -44,7 +44,7 @@
   "devDependencies": {
     "@commitlint/cli": "^21.0.1",
     "@commitlint/config-conventional": "^21.0.1",
-    "@types/node": "^22.15.3",
+    "@types/node": "^26.1.1",
     "drizzle-kit": "^0.31.10",
     "eslint": "^9.26.0",
     "hono": "^4.12.25",
