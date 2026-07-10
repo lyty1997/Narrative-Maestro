@@ -13,7 +13,6 @@ import { OperationTypeSchema, TaskKindSchema } from "@narrative-maestro/shared";
 import type { eventStore, idempotencyKeys, llmUsageEvents } from "../../db/schema.ts";
 import type {
   ActorType,
-  EntityRef,
   EventStoreRecord,
   IdempotencyRecord,
   LlmUsageEventRecord
@@ -51,7 +50,9 @@ export function toEventStoreRecord(row: typeof eventStore.$inferSelect): EventSt
   if (row.actorType === null || !isActorType(row.actorType)) {
     throw new Error(`event_store.actor_type 非法或为空：${String(row.actorType)}`);
   }
-  const entityRef: z.SafeParseReturnType<unknown, EntityRef> = EntityRefSchema.safeParse(row.entityRef);
+  // safeParse 返回判别联合 { success: true, data } | { success: false, error }；类型交给 zod 推断
+  // （zod v4 移除了 v3 的具名类型 SafeParseReturnType，显式标注反而绑死内部类型名、不可移植）。
+  const entityRef = EntityRefSchema.safeParse(row.entityRef);
   if (!entityRef.success) {
     throw new Error(`event_store.entity_ref 形状非法或为空：${JSON.stringify(row.entityRef)}`);
   }

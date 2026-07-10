@@ -19,7 +19,7 @@ import { ok } from "../lib/response.ts";
 import type { AppEnv } from "../types.ts";
 
 // dev-login 入站：email + password（严格，拒未知字段，防夹带 tenant_id 之类）。
-const DevLoginSchema = z.object({ email: z.string().email(), password: z.string().min(1) }).strict();
+const DevLoginSchema = z.object({ email: z.email(), password: z.string().min(1) }).strict();
 
 // session cookie：HttpOnly + SameSite=Lax + 生产 Secure；maxAge 与 session TTL 对齐。
 function setSessionCookie(
