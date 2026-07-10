@@ -17,6 +17,6 @@
   "dependencies": {
     "@narrative-maestro/core": "workspace:*",
     "@narrative-maestro/shared": "workspace:*",
-    "zod": "^3.23.8"
+    "zod": "^4.4.3"
   }
 }
