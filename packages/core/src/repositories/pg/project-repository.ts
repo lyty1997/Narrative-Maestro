@@ -15,7 +15,7 @@ import type {
   ProjectRecordPage,
   ProjectRepository
 } from "../project-repository.ts";
-import { decodeCursor, encodeCursor, toPage } from "./cursor.ts";
+import { decodeAndParseCursor, encodeCursor, toPage } from "./cursor.ts";
 import { isUniqueViolation, RepositoryConflictError } from "./errors.ts";
 import { requireRow } from "./mappers.ts";
 
@@ -28,15 +28,21 @@ export class PgProjectRepository implements ProjectRepository {
   async listProjects(input: PageQuery): Promise<ProjectRecordPage> {
     const conds = [isNull(projects.deletedAt)];
     if (input.cursor !== undefined) {
-      const { u, i } = ProjectCursorSchema.parse(decodeCursor(input.cursor));
-      // 行值比较实现 keyset：(updated_at, id) < (上一页末行)。
-      conds.push(sql`(${projects.updatedAt}, ${projects.id}) < (${u}::timestamptz, ${i}::uuid)`);
+      const { u, i } = decodeAndParseCursor(input.cursor, ProjectCursorSchema);
+      // 行值比较实现 keyset：(updated_at, id) < (上一页末行)。updated_at 按**毫秒粒度**比较
+      //（date_trunc 到 ms）——游标里的 u 来自 JS Date.toISOString()（毫秒精度），PG 存微秒；同毫秒 updated_at
+      // 的两行若不截断，其 µs > 游标 ms 会被整组判「不小于游标」漏翻（跳页）。与 chapter-version-repository 同款修复
+      //（#27：project 独立事务、updated_at 撞同毫秒概率极低故未暴露，仍按对称收口）。
+      conds.push(
+        sql`(date_trunc('milliseconds', ${projects.updatedAt}), ${projects.id}) < (${u}::timestamptz, ${i}::uuid)`
+      );
     }
     const rows = await this.tx
       .select()
       .from(projects)
       .where(and(...conds))
-      .orderBy(desc(projects.updatedAt), desc(projects.id))
+      // ORDER BY 与 keyset 同用毫秒粒度表达式：同毫秒行的次序完全由 id 次级键决定（与游标一致，防跳页/重复）。
+      .orderBy(sql`date_trunc('milliseconds', ${projects.updatedAt}) desc`, desc(projects.id))
       .limit(input.limit + 1);
     return toPage(rows, input.limit, (r): string => encodeCursor({ u: r.updatedAt.toISOString(), i: r.id }));
   }

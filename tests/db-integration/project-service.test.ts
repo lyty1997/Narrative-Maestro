@@ -7,6 +7,8 @@
  *      ③ getProject 跨租户 / 不存在 → project.not_found ④ patchProject 改名 + 软删后 not_found
  *      ⑤ deleteProject 软删幂等（再删 not_found）⑥ listProjects 分页。
  */
+import { Buffer } from "node:buffer";
+
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -254,5 +256,61 @@ describe("A.08 ProjectService 真 PG", () => {
     const p2 = await service.listProjects(ctx, { limit: 1, cursor });
     expect(p2.items.length).toBe(1);
     expect(p2.items[0]?.id).not.toBe(p1.items[0]?.id);
+  });
+
+  it("listProjects：畸形游标（字符集合法但内容非 JSON）→ request.invalid_cursor 而非 500（#27）", async () => {
+    const ctx = await seedTenant();
+    // base64url 字符集合法（过 route 层字符集闸），但解码后是非 JSON 文本 → decodeCursor 的 JSON.parse 抛
+    // SyntaxError → decodeAndParseCursor 翻成 DomainError('request.invalid_cursor')（不再冒泡成 system.unknown/500）。
+    const badCursor = Buffer.from("not-json{", "utf8").toString("base64url");
+    await expect(service.listProjects(ctx, { limit: 10, cursor: badCursor })).rejects.toMatchObject({
+      code: "request.invalid_cursor",
+      httpStatus: 400
+    });
+    await expect(service.listProjects(ctx, { limit: 10, cursor: badCursor })).rejects.toBeInstanceOf(
+      DomainError
+    );
+  });
+
+  it("listProjects：跨列表游标（chapter-version 形状 {c,g} 回传 projects）→ request.invalid_cursor（#27）", async () => {
+    const ctx = await seedTenant();
+    // 合法 base64url + 合法 JSON，但字段形状是 chapter-version 游标 {c,g}，projects 期望 {u,i} → ProjectCursorSchema
+    // 校验失败（ZodError）→ invalid_cursor（非 500）。模拟前端把 A 列表游标误回传 B 列表接口。
+    const crossCursor = Buffer.from(
+      JSON.stringify({ c: "2026-06-14T00:00:00.000Z", g: "deadbeef" }),
+      "utf8"
+    ).toString("base64url");
+    await expect(service.listProjects(ctx, { limit: 10, cursor: crossCursor })).rejects.toMatchObject({
+      code: "request.invalid_cursor",
+      httpStatus: 400
+    });
+  });
+
+  it("listProjects 分页：同毫秒 updated_at 多项目跨页不漏（date_trunc 毫秒对齐，#27）", async () => {
+    const ctx = await seedTenant();
+    const ids: string[] = [];
+    for (const title of ["书甲", "书乙", "书丙"]) {
+      const out = await service.createProject(ctx, mkReq(), mkCmd(title), mkOpts("project.create"));
+      if (out.replayed) throw new Error("应首次执行");
+      ids.push(out.result.id);
+    }
+    // 裸 SQL 强制三项目 updated_at 落同一毫秒(.123)、仅微秒不同(.123001/.123002/.123003)。projects 非 append-only 可 UPDATE。
+    // 不截断毫秒时：ORDER BY updated_at DESC 由微秒定序，但游标只有毫秒精度(.123000)——同毫秒而微秒更大的行会被
+    // keyset 整组判「不小于游标」漏翻，limit=1 翻页只能取到 1/3。date_trunc 到毫秒后由 id 次级键定序，三页全覆盖。
+    const rows = ids.map((id, k) => ({ id, ts: `2026-06-14 12:00:00.12300${k + 1}+00` }));
+    for (const { id, ts } of rows) {
+      await client.system`update projects set updated_at = ${ts}::timestamptz where id = ${id}`;
+    }
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < 3; page++) {
+      const query = cursor !== undefined ? { limit: 1, cursor } : { limit: 1 };
+      const p = await service.listProjects(ctx, query);
+      for (const item of p.items) seen.push(item.id);
+      if (p.nextCursor === null) break;
+      cursor = p.nextCursor;
+    }
+    expect(new Set(seen).size).toBe(3); // 跨页无重复
+    expect([...seen].sort()).toEqual([...ids].sort()); // 集合相等 → 无遗漏（退化为只比 updated_at 会漏 2 个）
   });
 });

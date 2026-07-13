@@ -16,7 +16,7 @@ import type {
   ChapterVersionRecordPage,
   ChapterVersionRepository
 } from "../chapter-version-repository.ts";
-import { decodeCursor, encodeCursor, toPage } from "./cursor.ts";
+import { decodeAndParseCursor, encodeCursor, toPage } from "./cursor.ts";
 import { isUniqueViolation, RepositoryConflictError } from "./errors.ts";
 import { requireRow } from "./mappers.ts";
 
@@ -72,7 +72,7 @@ export class PgChapterVersionRepository implements ChapterVersionRepository {
     // RLS 已限本租户；按 chapter_id 过滤本章节版本。append-only 表无 deleted_at，不需软删过滤。
     const conds = [eq(chapterVersions.chapterId, chapterId)];
     if (input.cursor !== undefined) {
-      const { c, g } = ChapterVersionCursorSchema.parse(decodeCursor(input.cursor));
+      const { c, g } = decodeAndParseCursor(input.cursor, ChapterVersionCursorSchema);
       // 行值比较实现 keyset：(created_at, git_ref) < (上一页末行)。git_ref 作 tiebreaker 防同时刻批量插入跳行。
       // 关键：游标里的 created_at 来自 JS Date（毫秒精度，PG 的微秒已被截断），故 keyset 两侧都按**毫秒粒度**比较
       //（date_trunc 到 ms）——否则同事务批量插入的同一时刻行（PG 存微秒，µs > 游标 ms）会被整组判「不小于游标」漏翻（跳页）。

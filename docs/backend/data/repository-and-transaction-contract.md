@@ -302,6 +302,11 @@ interface ChapterVersionRepository {
 - `findByGitRef`：按 `(chapterId, gitRef)` 取版本行（RLS 限本租户），用于无变化短路与自愈判定。
 - `listVersions`：游标分页，排序 `created_at DESC, git_ref DESC`（对齐 `m1-api-contract §1.5`）；`source`/`createdByUserId`/`gitRef`/`createdAt` 为权威字段，commit message 由 service 层向 Gitea 取后拼装（见 publish-spec §5）。
 
+#### keyset 游标健壮性约定（三列表 repo 统一，#27）
+
+- **解码翻译**：project / chapter / chapter-version 三个列表 repo 统一经 `decodeAndParseCursor(cursor, schema)` 解码，把两类「畸形游标」翻成 `DomainError('request.invalid_cursor')`（400）而非裸抛：① 字符集合法但内容非 JSON 的串（`JSON.parse` 抛 `SyntaxError`）；② 把 A 列表游标回传 B 列表（跨列表 / 缺字段，zod 校验失败）。若不翻译，二者都不是 DomainError/AppError → 全局 `onError` 吞成 `system.unknown`(500)，把「客户端传坏游标」误报成服务器错误（对齐 `m1-api-contract §1.4/§1.5.1`）。`route-helpers.parsePageQuery` 仅校验 base64url 字符集，不做形状校验，故翻译落在 repo 解码点。
+- **时间戳游标毫秒精度**：以 `(updated_at|created_at, 次级键)` 为 keyset 的列表（`listProjects` / `listVersions`），游标时间戳来自 JS `Date.toISOString()`（毫秒精度），而 PG 列存微秒——keyset 行值比较与 ORDER BY **两侧都用 `date_trunc('milliseconds', …)`** 对齐到毫秒，否则同毫秒不同微秒的行（µs > 游标 ms）会被整组判「不小于游标」漏翻（跳页）。`listChapters` 以整数 `chapter_number` 为游标，无此问题。
+
 ### 6.4 UsageRepository
 
 M1 必需：

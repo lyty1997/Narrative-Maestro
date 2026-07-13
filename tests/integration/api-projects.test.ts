@@ -237,6 +237,19 @@ describe("A.08 业务路由", () => {
     });
   });
 
+  it("GET /projects?cursor= 合法字符集但坏游标 → service 抛 request.invalid_cursor → 400（#27）", async () => {
+    // cursor 字符集合法（base64url），故过 parsePageQuery 的字符集闸、进到 service；repo 的 decodeAndParseCursor
+    // 对「解码非 JSON / 跨列表形状不符」抛 DomainError('request.invalid_cursor')。此处 mock service 直接抛该
+    // DomainError，验证 apps/api 边界把它映射成 400（而非 repo 裸抛 SyntaxError/ZodError 被吞成 500）。
+    const app = buildApp({
+      project: { listProjects: () => Promise.reject(new DomainError("request.invalid_cursor")) }
+    });
+    const res = await app.request("/api/v1/projects?cursor=bm90LWpzb24", { headers: readHeaders });
+    expect(res.status).toBe(400);
+    const body: unknown = await res.json();
+    expect(body).toMatchObject({ error_code: "request.invalid_cursor" });
+  });
+
   it("GET /projects/{id} → 200 资源", async () => {
     const app = buildApp({ project: { getProject: () => Promise.resolve(fakeProject) } });
     const res = await app.request(`/api/v1/projects/${PROJECT_ID}`, { headers: readHeaders });
