@@ -221,3 +221,13 @@
 **处理**：观察某 commit 的 CI，改用 `gh run list --repo X --branch main --workflow CI --limit 5 --json headSha,status,conclusion` 再在 jq/脚本里 `select(.headSha[0:7]=="<sha>")` 命中；或直接取该分支最近一条 `status=="completed"` 的 run 读 `conclusion`。本次 `--commit 195cc34` 空转，换 `--branch main` 读 `headSha` 立即命中 `success`。
 
 **预防**：写「循环等某条件」的脚本前，**先单独跑一次判据、确认目标已达成时它确实为真**，别把「过滤返回空」默认成「还没跑完」——空转的 until 循环不会报错，只会静默超时，比直接失败更难发现。CI 观察闭环的责任在我：判据写错要立刻换写法自查（对齐工具失败处理规范），不能挂个跑不出结果的后台任务就甩给用户手动推进。
+
+## 2026-07-13 | gh CLI 两个坑：`gh pr edit --base` 撞 GraphQL projectCards、`gh pr checks` 不支持 `--json`
+
+**现象**：把 Dependabot PR 的 base 从 main 改到 dev 时，① `gh pr edit <n> --base dev` 报 `GraphQL: Projects (classic) is being deprecated ... (repository.pullRequest.projectCards)`，且 **base 没改成功**（`gh pr view` 仍显示 `base: main`）；② 想在轮询脚本里用 `gh pr checks <n> --json state` 判 pending，报 `unknown flag: --json`，导致判据恒为「?」、until 循环空跑到上限。
+
+**原因**：① `gh pr edit` 内部走 GraphQL 会顺带查 `projectCards`（classic Projects），本仓库/账号该功能已被 GitHub 弃用 → 整个 mutation 报错回滚，base 修改未提交；② 本机 `gh` 版本的 `gh pr checks` 子命令**不支持** `--json`（只有 `--watch`/`--required`/`--web`），只有 `gh pr view`/`gh run list` 支持 `--json`。
+
+**处理**：① 改 PR base 用 REST API 绕开 GraphQL：`gh api repos/<owner>/<repo>/pulls/<n> -X PATCH -f base=dev`（返回 `.base.ref` 确认）；② 判 PR 检查状态改用 `gh pr view <n> --json statusCheckRollup --jq '.statusCheckRollup[]|{name,status,conclusion}'`（或 `gh pr checks <n>` 纯文本输出自己 grep `pass/fail`），不要对 `gh pr checks` 传 `--json`。
+
+**预防**：`gh pr edit` 凡涉及 GraphQL 侧字段（base/项目/里程碑）在 classic-Projects 已弃用的仓库上易整体失败，优先用 REST `gh api ... -X PATCH`。用 `--json` 前先确认该子命令支持（`gh <cmd> --help` 看 flags），`gh pr checks` 与 `gh pr view` 的能力不对等。改配置/状态类命令**执行后必须回读确认真的改了**（本次 base 没改成功但命令未硬失败，只在 stderr 吐 GraphQL 警告，易被忽略）。
