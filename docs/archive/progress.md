@@ -2762,3 +2762,22 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **验证**：`pnpm typecheck` 全绿；非 DB 套件 156 passed；`pnpm test:db` 103 passed（8 文件，含 2 新例 + chapter-publish-e2e 真 Gitea 链路经同一改造后 UoW 回归）。commit `08b2745`（`fix(data)`，scope 白名单无 `core` 故归 data 层，pre-commit prettier/eslint --fix + 引用扫描通过）落 `dev`。三 issue 均以 completed 关闭并贴 file:line + 测试证据评论。
 
 **遗留**：修复在 `dev`（本地已 commit，**尚未 push**，故暂无 CI 触发）；随下一次 dev→main 发布 PR 一并推送并观察 CI。follow-up #26（UoW 泛型联合收紧）/#27（cursor 健壮性）/#28（source PG CHECK）仍开，非本轮范围。
+
+> 📌 后续：#8/#29/#10 及 dependabot #62 已随发布 PR **#64** 合入 `main`（merge commit `997b9dc`，main CI `29259786260` 全绿）。
+
+## 2026-07-13 — #14 收敛 repo 冲突→DomainError 翻译（translateRepositoryConflict）
+
+**主题**：清理 A.11 max-effort review 遗留的 #14——createProject/patchProject/createChapter/publish/revert 五处 insert 路径各自手抄 `catch → instanceof RepositoryConflictError + code 匹配 → throw DomainError(补 params)` 样板，重复五份、漏抄即丢 params 或忘 rethrow（维护成本 + 漂移风险）。纯重构、无行为变更。
+
+**对原 issue 建议的修正（关键）**：原建议「让 RepositoryConflictError 携带 params，由 classifyFailure 统一透传，删掉 per-service catch」**会引入回归**，未采纳。原因：`classifyFailure` 只决定幂等记录（replay 路径）落库形状；而**首次（非 replay）**冲突请求的 HTTP 响应由 UoW 外层 catch（`idempotent-uow.ts:207`）**原样 re-throw** 后交 apps/api 全局 `onError`（`error-handler.ts:30`）映射，而 onError **只认 `DomainError`/`AppError`**——放任 `RepositoryConflictError` 冒泡会被吞成 **500 而非 409**。故翻译必须留在 service 边界，让「首次经 onError」与「replay 经 classifyFailure」两路同码同 params。另：实际 **5 处**（非原文 3 处），且第 5 处 revert 是**语义改写**（`chapter.git_ref_conflict → chapter.revision_conflict`，§6.1 不外露内部索引冲突），非透传。
+
+**完成内容**：
+- **新增 `packages/core/src/services/conflict-translation.ts`** + barrel 导出 —— `translateRepositoryConflict(err, conflictCode, domainCode, params)`：命中预期冲突码即抛等价 `DomainError`（final），否则返回 void 交调用点 `throw err` 上抛。返回 void 而非 `never`+内部 `throw err`：后者 `throw <unknown>` 触发 `only-throw-error`；把 rethrow 留在调用点的 catch 绑定 `throw err`（规则接受）既 lint 干净、又让编译器强制补 rethrow（漏写则变量 used-before-assigned 编译报错，堵住吞错）。签名允许 `conflictCode ≠ domainCode`，天然覆盖 revert 改写。
+- **5 处 catch** 从「4 行样板」降为「1 行数据 + `throw err`」，消除新增唯一索引写漏抄丢 params 的漂移。
+- **`classifyFailure` 内 `RepositoryConflictError` 分支保留**（不删），改注释讲清「死分支→防御网」：它是 #8 教训的 defense-in-depth，漏翻译时兜 `failed_final`（确定性错误重试必再抛，绝不落 `failed_retryable` 重试风暴）。
+- **文档** `repository-and-transaction-contract.md §10` 补翻译收敛点 + 边界架构理由。
+- **tests/core/conflict-translation.test.ts** 5 例（命中翻译含 final/409/params、改写 git_ref→revision、子类 `DraftRevisionConflictError` instanceof、码不匹配放行、非冲突异常放行）。
+
+**验证（零回归）**：`pnpm typecheck` 全绿；非 DB 套件 **161 passed**（14 文件，+5 新单测）；`pnpm test:db` **103 passed**（8 文件，project-service/chapter-service/publish-e2e 真 PG 回归）；api-pipeline 集成测试实测 `POST /revert → 409 chapter.revision_conflict` 证改写路径端到端经 onError 仍正确。commit `06af22a`（`refactor(data)`）落 `dev`，pre-commit eslint --fix + markdown 引用扫描通过；#14 以 completed 关闭并贴证据评论。
+
+**遗留**：commit 在 `dev` 本地，**尚未 push**（dev 领先 origin/dev 1）；随下次 dev→main 发布一并推送观察 CI。follow-up #26/#27/#28 仍开。
