@@ -2729,3 +2729,18 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **验证**：只读评估，未改产品代码；未运行门禁。
 
 **遗留**：P0–P2 清单待拍板后按 issue-workflow 拆子 issue 跟踪。
+
+## 2026-07-13 — Dependabot 依赖清理 + zod v4 迁移 + dev/main 分叉修复
+
+**主题**：处理积压的 14 个 Dependabot PR，完成 zod v3→v4 破坏性迁移，并修复 dev 落后 main 的分叉、把 Dependabot 改冲 dev。
+
+**完成内容**：
+- **12 个存量 Dependabot PR 全部落地**（#48-#59）：10 个绿灯直接 squash 合入 main；#52（prettier 3.9.4）修一个测试文件格式后合并；#53/#56/#59 因 lockfile 串行冲突逐个 `@dependabot rebase` 后合并。
+- **#58 zod 3.25.76→4.4.3 破坏性迁移**（`fix(shared)` 6235964）：装 zod 4 后用 `tsc`+`eslint` 取权威破坏清单（1 编译硬破坏 + 8 处 `no-deprecated`，`strict-type-checked` 默认启用），改 4 文件——`mappers.ts` 去掉 v4 已删的 `z.SafeParseReturnType` 具名标注交推断（连带删未用 import）；`common.ts` `UuidSchema` 用 **`z.guid()` 而非 `z.uuid()`**（v4 `z.uuid()` 按 RFC 9562 校验 version/variant 位，比文档「只校验格式」意图更严、实测打挂 setTenantSession UUID 兜底测试，`z.guid()` 保 v3 宽松语义零漂移）；`IsoDateSchema` `z.string().datetime()`→`z.iso.datetime()`；`env.ts`/`auth.ts` `z.string().email()`→`z.email()`、`z.ZodIssueCode.custom`→`"custom"`。verify 156 测试 + CI database（真 PG）全绿。
+- **新 2 个 Dependabot PR**：#60 hono 4.12.28→4.12.30、#62 development-minor-patch 组 3 个 dev 依赖（#61 被 Dependabot 以「可用别的方式更新」关闭、由 #62 取代），均 retarget 到 dev 后合入 dev。
+- **dev/main 分叉修复**：Dependabot 此前默认冲 main 导致 dev 落后 13 commits。`git merge origin/main` 合回 dev（无冲突，156 测试绿）→ 给 `dependabot.yml` 两生态加 `target-branch: "dev"` → 开 **dev→main 发布 PR #63** 把配置送上默认分支 main 使其生效（Dependabot 只从默认分支读配置）。至此 Dependabot 未来 PR 改冲 dev，恢复 dev→main 单向流。
+- **known-issues 新增 2 条**：`gh run list --commit` 过滤恒空须用 `--branch`+`headSha`；`gh pr edit --base` 撞 GraphQL projectCards 弃用须用 `gh api PATCH`、`gh pr checks` 不支持 `--json` 须用 `gh pr view statusCheckRollup`。
+
+**验证**：每次 push/merge 后均用 `--branch`+`headSha` 判据观察 CI 至转绿；main、dev 最新 CI 三 job（typecheck+lint+156 测试 / test:db / audit）全 success；open PR 清零、远程只剩 dev/main。
+
+**遗留**：无。dev 现领先 main（正常主干态）；后续依赖 PR 由 Dependabot 自动冲 dev。
