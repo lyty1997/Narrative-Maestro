@@ -412,6 +412,7 @@ const outcome = await withIdempotentUnitOfWork(
 
 - **事务切分**：① `begin` 独立短事务提交（使 `processing` 标记 / 失败终态能在业务回滚后存活）→ ② 业务写 + `append` + `markSucceeded` 同一事务原子（即上文 tx2）→ ③ 业务回调抛错时另起事务 `markFailedFinal`（确定性业务拒绝，携 `error_code`）/ `markFailedRetryable`（未预期错误）。进程在 ②③ 之间崩溃则 `processing` 行留到 `expiresAt` 超时，由后续重试 reclaim。
 - **opts 字段**：`successStatus`（业务成功语义状态，create=201 / 其余=200）、`resourceType` / `resourceId`（资源标识，service 写前已生成 UUIDv7）、`toSnapshot(result)`（domain → 可持久化 JSON 快照的纯函数；A.08 注入 domain→wire 资源映射，使快照 JSON-safe，core 不 import wire DTO）。
+- **`toSnapshot` 失败分类（#8）**：`toSnapshot` 在 tx2 内 `markSucceeded` 前调用，落在「决定 tx2 成败」的事务边界内——这是**刻意的**，`markSucceeded` 必须与业务写 + `append` 原子（否则出现「有成功标记但快照无效」或反之的中间态）。契约既约定它是**纯函数**（无 IO、确定性），其抛错必属**确定性映射 bug**（意外 null / 不可序列化字段 / mapper 自身缺陷），**重试必再抛**。故 UoW **不**把它归入上条 ③ 的「未预期错误 → `failed_retryable`」（那会造成「本应成功的写被回滚 + 确定性 bug 被判可重试」的重试风暴），而是：① 抛出前经 `onBackgroundError("idempotency.toSnapshot", err)` **响亮上报**（不埋雷）；② tx2 照常回滚（拿不到有效快照就不留半成品成功行）；③ 落 **`failed_final`**（同 key 后续 replay 原失败，不占 key 重试）；④ 对外仍以 `system.unknown` / 500 呈现，绝不泄露内部映射细节。core 内以独立错误类 `SnapshotSerializationError` 承载（不是 `DomainError` 的「业务拒绝」，而是内部序列化缺陷的确定性子类）。
 - **replay 一致性**：复现的是**业务 payload + status 语义**，`meta.request_id` / `trace_id` 用**当次** replay 请求（重放也要可观测、可 trace），故非逐字节相同。幂等表只存资源快照 + status + `error_code`，**不存完整 HTTP envelope / meta**。
 
 ### 7.3 跨存储写操作

@@ -17,7 +17,8 @@ import {
   DomainError,
   IdempotencyConflictError,
   IdempotencyInProgressError,
-  loadDbPoolConfigFromEnv
+  loadDbPoolConfigFromEnv,
+  SnapshotSerializationError
 } from "@narrative-maestro/core";
 import type {
   ChapterRecord,
@@ -604,5 +605,82 @@ describe("#10 补偿钩子 compensateExternalEffect（final 失败拆外部副�
     expect(compensate).toHaveBeenCalledOnce();
     expect(onBackgroundError).toHaveBeenCalledWith("idempotency.compensateExternalEffect", compErr);
     expect(await countChapters(ctx, projectId)).toBe(0);
+  });
+});
+
+describe("#8 toSnapshot 抛错 → failed_final（而非 failed_retryable）+ onBackgroundError 上报", () => {
+  it("toSnapshot 抛错 → tx2 回滚（无业务行）+ onBackgroundError('idempotency.toSnapshot') 上报 + 抛 SnapshotSerializationError", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const key = `chapter.create:${createUuidV7()}`;
+    const chapterId = createUuidV7();
+    const onBackgroundError = vi.fn();
+    const uow = createIdempotentUnitOfWork({
+      withTenantTransaction,
+      onBackgroundError
+    }).withIdempotentUnitOfWork;
+    const snapErr = new Error("mapper 意外 null 字段");
+    const opts: IdempotentUowOptions<ChapterRecord> = {
+      operationType: "chapter.create",
+      idempotencyKey: key,
+      requestHash: HASH_A,
+      successStatus: 201,
+      resourceType: "chapter",
+      resourceId: chapterId,
+      // 违反纯函数契约：确定性抛错（模拟 A.08 真实 wire mapper 撞上意外 null / 不可序列化字段）。
+      toSnapshot: () => {
+        throw snapErr;
+      }
+    };
+
+    const thrown = await uow(ctx, opts, chapterFn(ctx, projectId, chapterId, 1, "会被回滚")).catch(
+      (e: unknown) => e
+    );
+    // 抛的是 SnapshotSerializationError（非裸 Error），原始 mapper 错挂在 cause 上供排查。
+    expect(thrown).toBeInstanceOf(SnapshotSerializationError);
+    expect((thrown as SnapshotSerializationError).cause).toBe(snapErr);
+    // 响亮上报（不埋雷）：context 固定为 "idempotency.toSnapshot"，带原始错误。
+    expect(onBackgroundError).toHaveBeenCalledWith("idempotency.toSnapshot", snapErr);
+    // tx2 回滚：业务行 + 事件都不落库（拿不到有效快照就不留半成品成功行）。
+    expect(await countChapters(ctx, projectId)).toBe(0);
+  });
+
+  it("归 failed_final：同 key 同 hash 重试 → replay_failure（不重跑业务）+ status 500 + system.unknown", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const key = `chapter.create:${createUuidV7()}`;
+    const chapterId = createUuidV7();
+    let throwOnSnapshot = true;
+    const opts: IdempotentUowOptions<ChapterRecord> = {
+      operationType: "chapter.create",
+      idempotencyKey: key,
+      requestHash: HASH_A,
+      successStatus: 201,
+      resourceType: "chapter",
+      resourceId: chapterId,
+      toSnapshot: (c) => {
+        if (throwOnSnapshot) throw new Error("确定性 mapper bug");
+        return { id: c.id };
+      }
+    };
+
+    // 第一次：toSnapshot 抛错 → 落 failed_final（走 module 级 uow，无 onBackgroundError 也不影响分类）。
+    await expect(
+      withIdempotentUnitOfWork(ctx, opts, chapterFn(ctx, projectId, chapterId, 1, "首次"))
+    ).rejects.toBeInstanceOf(SnapshotSerializationError);
+    expect(await countChapters(ctx, projectId)).toBe(0);
+
+    // 第二次同 key 同 hash：final → begin 命中 replay_failure，业务回调 fn 根本不跑，返回首次失败的 status/body。
+    // 对照（若错判 retryable）：会 reclaim→started→重跑 fn→即便快照这次不抛也会新建业务行，count 变 1——本用例即钉死不发生。
+    throwOnSnapshot = false; // 即便快照这次能成功，final 也不该给它重跑机会
+    const fn = vi.fn(chapterFn(ctx, projectId, chapterId, 1, "不该重跑"));
+    const out = await withIdempotentUnitOfWork(ctx, opts, fn);
+    expect(out.replayed).toBe(true);
+    if (out.replayed) {
+      expect(out.responseStatus).toBe(500);
+      expect(out.responseBody).toEqual({ error_code: "system.unknown", params: {} });
+    }
+    expect(fn).not.toHaveBeenCalled(); // final：业务不重跑
+    expect(await countChapters(ctx, projectId)).toBe(0); // 仍无业务行
   });
 });

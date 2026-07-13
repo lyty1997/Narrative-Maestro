@@ -62,3 +62,21 @@ export class IdempotencyConflictError extends DomainError {
     });
   }
 }
+
+/**
+ * 幂等 UoW 的 `toSnapshot`（domain→JSON 快照）序列化失败（§7.2「toSnapshot 失败分类」，#8）。
+ *
+ * 契约约定 `toSnapshot` 是**纯函数**（无 IO、确定性的形状映射），故它抛错必是**确定性映射 bug**
+ * （意外 null / 不可序列化字段 / mapper 自身缺陷），重试必再抛。UoW 用本错误替代裸抛，使 classifyFailure
+ * 把它归 `failed_final`（而非未预期错误默认的 `failed_retryable`，避免「本应成功的写被回滚 + 确定性 bug 被判可重试」的重试风暴）。
+ *
+ * **独立于 `DomainError`**：它不是 service facade 的「业务拒绝」，而是内部序列化缺陷——语义上属未预期内部
+ * 错误的确定性子类，对外仍以 `system.unknown` / 500 呈现（不泄露内部映射细节）；抛出前由 UoW 经
+ * `onBackgroundError("idempotency.toSnapshot", cause)` 响亮上报（不埋雷）。原始 mapper 错误挂在 `cause` 上供排查。
+ */
+export class SnapshotSerializationError extends Error {
+  constructor(cause: unknown) {
+    super("幂等快照序列化失败：toSnapshot 违反纯函数契约抛错（详见 cause）", { cause });
+    this.name = "SnapshotSerializationError";
+  }
+}
