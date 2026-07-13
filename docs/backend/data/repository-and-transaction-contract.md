@@ -535,6 +535,7 @@ interface CommandContext {
 
 - **读**（`listProjects` / `getProject` / `getChapter` / `listChapters`）：直接 `withTenantTransaction`（无幂等、无 append）。`get*` 命中 null → `DomainError("*.not_found")`；`listChapters` 先 `findProjectById` 校验 project 属租户，跨租户表现为 404。
 - **PATCH / DELETE**（`patchProject` / `deleteProject`）：§7.2 未要求 `Idempotency-Key`，故**不走 `withIdempotentUnitOfWork`**，直接 `withTenantTransaction` 内更新 + append（`project.metadata_updated` / `project.deleted`），返回 domain record（非 `IdempotentOutcome`）。`updateProjectMetadata` / `softDeleteProject` 命中 null → `DomainError("project.not_found")`；patch 改名命中 title 唯一冲突同 §8.1 映射 `project.title_conflict`。
+- **空 patch no-op（#15）**：`patchProject` 收到**无任何可写字段**的 command（全 undefined）时**短路**——不 `updateProjectMetadata`（不 bump `updated_at`）、不 append 空 payload 的 `project.metadata_updated` 事件，直接 `findProjectById` 回当前资源（仍强制 not_found：不存在 / 软删）。空 PATCH 语义上是 no-op（非错误 → 200 + 当前资源），与 apps/api 路由层的空 body 短路一致。守卫落在 **service**（传输无关的不变量强制层，`hasWritablePatchField`）而非仅路由：非 HTTP 调用方 / 未来别的路由传空 command 也不能污染事件流 + 击穿 `updated_at` 缓存。路由层短路是保留的传输层快路径（defense-in-depth，两层不同职责）。
 
 ---
 

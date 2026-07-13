@@ -30,13 +30,15 @@ import type {
   ProjectService,
   RequestContext,
   TenantContext,
-  WithSystemTransaction
+  WithSystemTransaction,
+  WithTenantTransaction
 } from "@narrative-maestro/core";
 import type { OperationType } from "@narrative-maestro/shared";
 import { createUuidV7 } from "@narrative-maestro/shared";
 
 let client: DbClient;
 let withSystemTransaction: WithSystemTransaction;
+let withTenantTransaction: WithTenantTransaction;
 let service: ProjectService;
 
 // fake 建仓端口（真实 Gitea = A.11）：记录调用次数，验证 replay 时 fn 不再跑故不再建仓。
@@ -53,6 +55,7 @@ beforeAll(async () => {
   client = await createDbClient(loadDbPoolConfigFromEnv(process.env));
   const tx = createPgTransactions({ client, buildTenantDb, buildSystemDb });
   withSystemTransaction = tx.withSystemTransaction;
+  withTenantTransaction = tx.withTenantTransaction;
   const { withIdempotentUnitOfWork } = createIdempotentUnitOfWork({
     withTenantTransaction: tx.withTenantTransaction
   });
@@ -196,6 +199,35 @@ describe("A.08 ProjectService 真 PG", () => {
     await expect(service.patchProject(ctx, mkReq(), createUuidV7(), { title: "x" })).rejects.toBeInstanceOf(
       DomainError
     );
+  });
+
+  it("patchProject 空 command 短路（#15）：不 append metadata_updated / 不 bump updated_at / 回当前资源；不存在仍 not_found", async () => {
+    const ctx = await seedTenant();
+    const out = await service.createProject(ctx, mkReq(), mkCmd("原名"), mkOpts("project.create"));
+    if (out.replayed) throw new Error("应首次执行");
+    const before = out.result;
+
+    // 空 command（全 undefined）→ no-op 短路：回当前资源、title 不变、updated_at 未 bump。
+    const patched = await service.patchProject(ctx, mkReq(), before.id, {});
+    expect(patched.id).toBe(before.id);
+    expect(patched.title).toBe("原名");
+    expect(patched.updatedAt.getTime()).toBe(before.updatedAt.getTime());
+
+    // 事件流只有 project.created —— 未 append 空 payload 的 project.metadata_updated（不污染事件流）。
+    const events = await withTenantTransaction(ctx, (db) =>
+      db.eventStore.list({ entityRef: { kind: "project", id: before.id }, limit: 50 })
+    );
+    expect(events.map((e) => e.kind)).toEqual(["project.created"]);
+
+    // 空 command patch 不存在的项目 → 短路路径也强制存在性 → not_found（findProjectById 返 null 分支）。
+    await expect(service.patchProject(ctx, mkReq(), createUuidV7(), {})).rejects.toBeInstanceOf(DomainError);
+
+    // 空 command patch 已软删的项目 → 仍 not_found（findProjectById 不滤 deleted_at → 返回软删行，
+    // 靠短路守卫 current.deletedAt !== null 拦下；驱动的是与「不存在」不同的另一分支，锁死契约 §8.5「软删→not_found」）。
+    const del = await service.createProject(ctx, mkReq(), mkCmd("待删空patch"), mkOpts("project.create"));
+    if (del.replayed) throw new Error("应首次执行");
+    await service.deleteProject(ctx, mkReq(), del.result.id);
+    await expect(service.patchProject(ctx, mkReq(), del.result.id, {})).rejects.toBeInstanceOf(DomainError);
   });
 
   it("deleteProject 软删后 getProject not_found；再删 not_found（幂等）", async () => {

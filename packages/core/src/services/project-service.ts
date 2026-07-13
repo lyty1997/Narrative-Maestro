@@ -32,6 +32,13 @@ import { computeRequestHash } from "./request-hash.ts";
 // M1 项目月度成本默认上限：¥30 = 30_000_000 microunits（cross-cutting/quota-billing）；wire 省略该字段时用此默认。
 const DEFAULT_MONTHLY_COST_LIMIT_MICROUNITS = 30_000_000;
 
+// 「空 patch」判定（#15）：PatchProjectCommand 全字段可选，任一字段 !== undefined 即有可写内容。
+// 用 Object.values 而非逐字段枚举——command 是纯数据 interface（无方法），新增可选字段时此处无需同步维护；
+// 兼容两种「空」表示：路由层按定义字段条件展开（空 = 无键）与直接调用方传 { title: undefined }（键在值 undefined）。
+function hasWritablePatchField(command: PatchProjectCommand): boolean {
+  return Object.values(command).some((value) => value !== undefined);
+}
+
 export interface ProjectService {
   // 创建项目：UoW 回调内先建仓（端口）→ 写 projects → append project.created；返回 IdempotentOutcome（首次=record，重放=snapshot）。
   createProject(
@@ -142,6 +149,19 @@ export function createProjectService(deps: Readonly<ProjectServiceDeps>): Projec
 
     patchProject(ctx, requestContext, projectId, command) {
       return deps.withTenantTransaction(ctx, async (tx) => {
+        // 空 patch 短路（#15，defense-in-depth）：无任何可写字段时不 UPDATE、不 append 空 payload 的
+        // metadata_updated 事件、不 bump updated_at，直接回当前资源。空 PATCH 语义上是 no-op（非错误），
+        // 与 apps/api 路由层短路一致（200 + 当前资源）。守卫落在 service（传输无关的不变量强制层）而非
+        // 仅依赖路由：非 HTTP 调用方 / 未来别的路由若传空 command，也不能污染事件流 + 击穿 updated_at 缓存。
+        // 仍强制 not_found（不存在 / 软删）：findProjectById 不滤 deleted_at，故显式判 deletedAt。
+        if (!hasWritablePatchField(command)) {
+          const current = await tx.projects.findProjectById(projectId);
+          // 同 getProject：仅「存在且未软删」可见；null / 软删 / 跨租户 RLS 返 null 均按 not_found。
+          if (current?.deletedAt === null) {
+            return current;
+          }
+          throw new DomainError("project.not_found", { params: { project_id: projectId } });
+        }
         let updated: ProjectRecord | null;
         try {
           // PatchProjectCommand 与 ProjectMetadataPatch 当前同形，直接透传（只更新带的字段）。
