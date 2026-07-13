@@ -10,11 +10,13 @@ import { z } from "zod";
 
 // ── 标量 ──────────────────────────────────────────────────────────────────
 // UUIDv7：M1 不在 API 层强校验 v7 位型（§1.5.1），只校验 UUID 格式；服务端统一用 createUuidV7() 生成。
-export const UuidSchema = z.string().uuid();
+// zod v4 迁移：v4 的 z.uuid() 会按 RFC 9562 校验 version/variant 位（比「只校验格式」更严，会拒绝
+// 非 RFC 变体的 UUID 字面）；这里要保持 v3 .uuid() 的宽松语义（任意 8-4-4-4-12 十六进制），故用 z.guid()。
+export const UuidSchema = z.guid();
 export type UUIDv7 = z.infer<typeof UuidSchema>;
 
 // ISODate：ISO 8601 时间字符串（校验 datetime 格式，允许 Z 或 ±HH:MM 偏移），最大 40 字符（§1.5.1）。服务端权威时间由后端生成 UTC。
-export const IsoDateSchema = z.string().datetime({ offset: true }).max(40);
+export const IsoDateSchema = z.iso.datetime({ offset: true }).max(40);
 export type ISODate = z.infer<typeof IsoDateSchema>;
 
 // ── 枚举（zod 单源）──────────────────────────────────────────────────────────

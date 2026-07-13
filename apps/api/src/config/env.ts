@@ -15,7 +15,7 @@ const EnvSchema = z
   .object({
     NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
     AUTH_DEV_CREDENTIALS_ENABLED: BoolFromEnv,
-    DEV_AUTH_EMAIL: z.string().email().optional(),
+    DEV_AUTH_EMAIL: z.email().optional(),
     DEV_AUTH_PASSWORD: z.string().min(1).optional(),
     DEV_AUTH_NAME: z.string().min(1).optional(),
     SESSION_TTL_DAYS: z.coerce.number().int().positive().max(365).default(30)
@@ -24,7 +24,7 @@ const EnvSchema = z
     // 生产硬断言（§1.3a）：生产环境绝不允许 dev 登录开关开启——检测到即校验失败 → 启动失败，而非降级。
     if (env.NODE_ENV === "production" && env.AUTH_DEV_CREDENTIALS_ENABLED) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         message: "生产环境不得启用 AUTH_DEV_CREDENTIALS_ENABLED"
       });
     }
@@ -34,7 +34,7 @@ const EnvSchema = z
       (env.DEV_AUTH_EMAIL === undefined || env.DEV_AUTH_PASSWORD === undefined)
     ) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         message: "启用 dev 登录需同时配置 DEV_AUTH_EMAIL 与 DEV_AUTH_PASSWORD"
       });
     }
