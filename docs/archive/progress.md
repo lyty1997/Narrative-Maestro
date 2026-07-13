@@ -2800,3 +2800,33 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **验证**：`pnpm typecheck` 绿；非 DB **161 passed**；`pnpm test:db` **104 passed**（#15 用例覆盖：空 command → 回当前资源 + updated_at 未 bump + 事件流只 `[project.created]`；空 command 打不存在 id / 已软删项目 → 均 not_found）。commit `169c145`（`fix(data)`）push `origin/dev`，dev CI **全绿**；#15 completed 关闭贴证据评论。
 
 **遗留**：dev 已领先 main（#14+#15 两批，正常主干态），随下次 dev→main 发布 PR 一并入 main。follow-up #26/#27/#28、#9(CSRF 等前端)/#11(volumeId 属 M2)、P0 簇 #30-#35 仍开。
+
+## 2026-07-14 — follow-up 加固三连 #28 / #27 / #26（逐项闭环 + 合 main 前对抗复核）
+
+**主题**：清掉三个 A.11 review 遗留的加固 follow-up，逐项本地验收 + 单独 commit，合 main 前跑一轮多 agent 对抗复核。
+
+**#28（`e930076` `fix(data)`）chapter_versions.source 加 PG CHECK + 读写防御不对称收口**
+- 读写不对称：写侧 TS 已限 `ChapterVersionSource`（writer|author|revert），但 DB 层 source 是裸 text 无约束；读侧 mapper 仅 wire `z.enum` 兜底，越界值 → 裸 ZodError → onError 吞成 `system.unknown/500`（listVersions 单条坏行令整页 500）。
+- 治本：migration **0002** 加 `CHECK source IN ('writer','author','revert')`（越界值写入即拒，连 BYPASSRLS 系统池也逃不掉）；读侧 enum 退化为纯冗余。source 取值集合三处同步（DB CHECK / core 类型 / wire enum）沉淀到 chapter-mapper 注释 + known-issues。
+- **附带修 #36**：`db-migrate.sh` / `db-rollback.sh` 原硬编码只跑 0001 单文件 → 改为按序遍历目录（migrate 升序、rollback 降序），否则 0002 永不被应用。
+- 测试：`repositories.test` 原 raw `source='commit'`（越界）改合法 `'author'` + 新增 CHECK 拒绝越界值的正向证据用例。
+
+**#27（`b30b6db` `fix(data)`）keyset 游标健壮性：畸形/跨列表 cursor 翻 400 + 时间戳毫秒精度**
+- `cursor.ts` 新增 `decodeAndParseCursor(cursor, schema)`：把「字符集合法但非 JSON」（SyntaxError）与「跨列表/缺字段」（ZodError）都翻 `DomainError('request.invalid_cursor')`（400），否则裸抛经 onError 落 `system.unknown/500`（把「客户端传坏游标」误报成服务器错误）。三个 list repo 统一改调，不再各自裸 parse。
+- `project-repository.listProjects` 的 `(updated_at,id)` 游标补 `date_trunc('milliseconds')`（keyset + ORDER BY 两侧），与 listVersions 同款——同毫秒不同微秒的行不再被整组漏翻（跳页）。chapter 游标用整数 chapter_number 无此问题。
+- 文档 `repository-and-transaction-contract.md` 补「keyset 游标健壮性约定（三列表 repo 统一）」小节。
+
+**#26（`2b848a8` `refactor(data)`）收紧 IdempotentUowOptions——「E≠undefined ⟺ 提供 externalEffect」类型层强制**
+- 原 externalEffect 是与泛型 E 无关的可选属性：钉死非 undefined E 却省略 externalEffect 编译零报错、运行期 effect=undefined 漏给 fn → TypeError（潜在地雷）。
+- 改判别式：`IdempotentUowOptions<T,E> = [E] extends [undefined] ? NoEffect : WithEffect`（WithEffect 的 externalEffect 必填）→ 非法组合类型层不可达。实现体用内部宽类型 `IdempotentUowOptionsAny` 承接（避开未解析条件类型的成员访问报错），靠参数逆变整体赋给条件类型签名，无需断言。
+- 消费者适配：project-service 把 createProject 的 fn 提取为 `const persistProject: IdempotentUowFn<ProjectRecord, void>`（E=void 由 fn 反推，避开 inference-into-conditional 退化 + eslint no-invalid-void-type）；chapter-service `buildVersionUowOptions` 返回 WithEffect 变体。**零运行时行为变更**。
+- 新增 `tests/core/idempotent-uow-types.test.ts`：`@ts-expect-error` 编译期守卫锁定两类非法组合（收紧被移除则 tsc 因「未使用的 @ts-expect-error」失败）。
+
+**合 main 前对抗复核**（多 agent workflow：5 维度 review → 逐条 REFUTE-default 验证，8 agent）：3 CONFIRMED（2 REFUTED），全部采纳，收敛到 `f704bc4`（`fix(data)`）：
+- **[HIGH #28]** `0002...down.sql` 缺**表级** `IF EXISTS`——`DROP CONSTRAINT IF EXISTS` 只护约束不护表；stability.yml 是 rollback-first（空库先 db:rollback），降序先跑 0002.down 时 chapter_versions 表尚不存在 → `relation does not exist` → ON_ERROR_STOP 令整个 rollback 挂掉（本地 rollback 在 populated 库跑故没暴露，复核在空库端到端复现）。修：`ALTER TABLE IF EXISTS`。
+- **[#27]** 游标「结构合法但取值非法」子集仍冒泡 500：schema 只校验字段为 `z.string()`，不校验合法时间戳/UUID，`{u:"x",i:"y"}` 直到 keyset `::timestamptz`/`::uuid` 强转才在 PG 报错。修：`u/c→z.iso.datetime()`、`i→z.guid()`（宽松、兼容 UUIDv7），非法值直接 ZodError→400。
+- **[#27]** chapter/version 列表游标错误路径零测试覆盖（原 diff 只测 project）：补 listChapters/listVersions 的畸形+跨列表+值级非法游标用例。
+
+**验证（每项独立 + 复核后全量）**：`pnpm verify` 绿（typecheck/lint/非 DB **163 passed**，+2 = #26 类型守卫 + #27 api 边界）；`rollback×2`（第二次空库，Fix A 验证）exit 0 + migrate 恢复；`pnpm test:db` **111 passed**（8 文件，+6 = #28 CHECK 拒绝 / #27 project 畸形·跨列表·值级 / chapter·version 游标错误路径 / project 同毫秒不漏页）。四 commit（`e930076`/`b30b6db`/`2b848a8`/`f704bc4`）落 dev，pre-commit markdown 引用扫描通过。
+
+**遗留**：四 commit 在 dev（本地），push origin/dev 观察 CI 后关闭 #26/#27/#28；dev 领先 main 四批（#8 已随 #64 入 main；#14/#15/#26/#27/#28 待本次 dev→main 发布 PR 一并入 main）。#9(CSRF 等前端)/#11(volumeId M2)、P0 簇 #30-#35 仍开。
