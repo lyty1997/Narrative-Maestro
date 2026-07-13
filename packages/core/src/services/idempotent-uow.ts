@@ -22,7 +22,12 @@ import type {
   WithIdempotentUnitOfWork,
   WithTenantTransaction
 } from "../db/transaction.ts";
-import { DomainError, IdempotencyConflictError, IdempotencyInProgressError } from "../errors.ts";
+import {
+  DomainError,
+  IdempotencyConflictError,
+  IdempotencyInProgressError,
+  SnapshotSerializationError
+} from "../errors.ts";
 import type { IdempotencyFailureInput } from "../repositories/idempotency-repository.ts";
 import { RepositoryConflictError } from "../repositories/pg/errors.ts";
 
@@ -59,6 +64,12 @@ function classifyFailure(err: unknown): FailureClassification {
   // RepositoryConflictError：确定性业务冲突（如草稿版本冲突）。httpStatus 由 apps/api 据 code 映射，409 仅审计占位。
   if (err instanceof RepositoryConflictError) {
     return { final: true, errorCode: err.code, httpStatus: 409, params: {} };
+  }
+  // SnapshotSerializationError：toSnapshot 违反纯函数契约抛错（#8，§7.2「toSnapshot 失败分类」）。
+  // 纯函数抛错=确定性映射 bug，重试必再抛 → 归 final（避免 failed_retryable 的重试风暴）；对外仍 system.unknown/500
+  // 不泄露内部。UoW 已在抛出前经 onBackgroundError 响亮上报，此处只决定落库终态。放在默认分支前拦截。
+  if (err instanceof SnapshotSerializationError) {
+    return { final: true, errorCode: "system.unknown", httpStatus: 500, params: {} };
   }
   // 未预期错误：可重试、不污染为 final；error_code 落 system.unknown，响应体不泄露内部细节。
   return { final: false, errorCode: "system.unknown", httpStatus: 500, params: {} };
@@ -152,10 +163,23 @@ export function createIdempotentUnitOfWork(deps: Readonly<IdempotentUowDeps>): {
       // ── tx2：业务写 + append + markSucceeded 同一事务原子 ─────────────────────────
       const result = await withTenantTransaction(ctx, async (tx) => {
         const value = await fn(tx, effect);
+        // toSnapshot 是纯序列化契约（§7.2）：无 IO、确定性。它落在 tx2「决定成败」边界内是刻意的——
+        // markSucceeded 必须与业务写 + append 原子（不留「有成功标记但快照无效」或反之的中间态）。
+        // 但若 mapper 违反纯函数契约抛错（#8：意外 null / 不可序列化字段），裸抛会被外层 catch 误归为
+        // 「未预期瞬时错误 → failed_retryable」→「本应成功的写被回滚 + 确定性 bug 被判可重试」的重试风暴。
+        // 故在此显式捕获：onBackgroundError 响亮上报（不埋雷）+ 转成 SnapshotSerializationError
+        // （classifyFailure 归 final）；tx2 照常回滚（拿不到有效快照就不留半成品成功行），但落 failed_final。
+        let responseBody: unknown;
+        try {
+          responseBody = opts.toSnapshot(value); // 由调用方注入的序列化器产出 JSON-safe 快照
+        } catch (snapErr) {
+          deps.onBackgroundError?.("idempotency.toSnapshot", snapErr);
+          throw new SnapshotSerializationError(snapErr);
+        }
         await tx.idempotency.markSucceeded({
           id: recordId,
           responseStatus: opts.successStatus,
-          responseBody: opts.toSnapshot(value), // 由调用方注入的序列化器产出 JSON-safe 快照
+          responseBody,
           resourceType: opts.resourceType,
           resourceId: opts.resourceId
         });

@@ -2729,3 +2729,36 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **验证**：只读评估，未改产品代码；未运行门禁。
 
 **遗留**：P0–P2 清单待拍板后按 issue-workflow 拆子 issue 跟踪。
+
+## 2026-07-13 — Dependabot 依赖清理 + zod v4 迁移 + dev/main 分叉修复
+
+**主题**：处理积压的 14 个 Dependabot PR，完成 zod v3→v4 破坏性迁移，并修复 dev 落后 main 的分叉、把 Dependabot 改冲 dev。
+
+**完成内容**：
+- **12 个存量 Dependabot PR 全部落地**（#48-#59）：10 个绿灯直接 squash 合入 main；#52（prettier 3.9.4）修一个测试文件格式后合并；#53/#56/#59 因 lockfile 串行冲突逐个 `@dependabot rebase` 后合并。
+- **#58 zod 3.25.76→4.4.3 破坏性迁移**（`fix(shared)` 6235964）：装 zod 4 后用 `tsc`+`eslint` 取权威破坏清单（1 编译硬破坏 + 8 处 `no-deprecated`，`strict-type-checked` 默认启用），改 4 文件——`mappers.ts` 去掉 v4 已删的 `z.SafeParseReturnType` 具名标注交推断（连带删未用 import）；`common.ts` `UuidSchema` 用 **`z.guid()` 而非 `z.uuid()`**（v4 `z.uuid()` 按 RFC 9562 校验 version/variant 位，比文档「只校验格式」意图更严、实测打挂 setTenantSession UUID 兜底测试，`z.guid()` 保 v3 宽松语义零漂移）；`IsoDateSchema` `z.string().datetime()`→`z.iso.datetime()`；`env.ts`/`auth.ts` `z.string().email()`→`z.email()`、`z.ZodIssueCode.custom`→`"custom"`。verify 156 测试 + CI database（真 PG）全绿。
+- **新 2 个 Dependabot PR**：#60 hono 4.12.28→4.12.30、#62 development-minor-patch 组 3 个 dev 依赖（#61 被 Dependabot 以「可用别的方式更新」关闭、由 #62 取代），均 retarget 到 dev 后合入 dev。
+- **dev/main 分叉修复**：Dependabot 此前默认冲 main 导致 dev 落后 13 commits。`git merge origin/main` 合回 dev（无冲突，156 测试绿）→ 给 `dependabot.yml` 两生态加 `target-branch: "dev"` → 开 **dev→main 发布 PR #63** 把配置送上默认分支 main 使其生效（Dependabot 只从默认分支读配置）。至此 Dependabot 未来 PR 改冲 dev，恢复 dev→main 单向流。
+- **known-issues 新增 2 条**：`gh run list --commit` 过滤恒空须用 `--branch`+`headSha`；`gh pr edit --base` 撞 GraphQL projectCards 弃用须用 `gh api PATCH`、`gh pr checks` 不支持 `--json` 须用 `gh pr view statusCheckRollup`。
+
+**验证**：每次 push/merge 后均用 `--branch`+`headSha` 判据观察 CI 至转绿；main、dev 最新 CI 三 job（typecheck+lint+156 测试 / test:db / audit）全 success；open PR 清零、远程只剩 dev/main。
+
+**遗留**：无。dev 现领先 main（正常主干态）；后续依赖 PR 由 Dependabot 自动冲 dev。
+
+## 2026-07-13 — 幂等 UoW bug 收口：#29 / #10 关闭 + #8 修复（toSnapshot 失败分类）
+
+**主题**：核对三个幂等 UoW 相关 open issue 的真实状态，关闭已在 A.11 落地的 #29（onBackgroundError 未接线）与 #10（孤儿仓补偿），修复仍真实敞口且已被 A.11 组合根激活的 #8（toSnapshot 在 tx2 内抛错把成功写误判为 failed_retryable）。
+
+**完成内容**：
+- **#29 关闭（已修，贴证据）**：`container.ts:46-56` 已把 `onBackgroundError` 接线到 rootLogger.error（event `idempotency.background_error`），tx3 markFailure / 补偿的次级失败不再被静默吞；测试 `idempotent-uow.test.ts:583` 覆盖。
+- **#10 关闭（已修，贴证据）**：`project-service.ts:84-88` createProject 走 UoW 时提供 `externalEffect: createRepo` + `compensateExternalEffect: deleteRepo`；UoW 补偿仅在 `cls.final && effectRan && compensateExternalEffect` 三条件同时满足才拆孤儿仓（`idempotent-uow.ts:200-206`）；`project-service.test.ts:162-163` 证 title_conflict 回滚后 deleteRepo 以同参被调一次、`:145` 证成功路径不拆。
+- **#8 修复（本次核心，commit `08b2745`）**——根因：tx2 内**裸调用** `opts.toSnapshot(value)`，mapper 违反纯函数契约抛错时逃出 tx2 → 已提交的「业务写+append+markSucceeded」整体回滚 → 外层 catch 落 `classifyFailure` 默认分支误归 `failed_retryable` → 本应成功的写被回滚 + 确定性 bug 被判可重试的**重试风暴** + 次级失败静默（违反不埋雷）。A.11 组合根接入真实 wire mapper 后激活。修复 4 文件：
+  - 先改真相源 `docs/backend/data/repository-and-transaction-contract.md` §7.2 补「toSnapshot 失败分类」条款；
+  - `errors.ts:77-82` 新增 `SnapshotSerializationError`（独立于 DomainError，内部序列化缺陷的确定性子类，原始错误挂 `cause`）；
+  - `idempotent-uow.ts:172-178` tx2 内对 toSnapshot 显式 try/catch → `onBackgroundError("idempotency.toSnapshot", err)` 响亮上报 + 转抛 `SnapshotSerializationError`，tx2 照常回滚（拿不到有效快照不留半成品成功行，原子性不变量不破）；
+  - `idempotent-uow.ts:71-73` `classifyFailure` 默认分支**之前**新增 `SnapshotSerializationError → final:true`（`failed_final`，杜绝重试风暴），对外仍 `system.unknown`/500 不泄露内部；
+  - `idempotent-uow.test.ts` 新增 2 真 PG 例：①抛 `SnapshotSerializationError` 且 `.cause` 一致 + onBackgroundError 被调 + `countChapters===0`（证 tx2 回滚）；②failed_final replay 二次同 key → `replayed:true`/500/`{error_code:"system.unknown"}` 且业务 fn 未被二次调用（证 final 不可重试）。
+
+**验证**：`pnpm typecheck` 全绿；非 DB 套件 156 passed；`pnpm test:db` 103 passed（8 文件，含 2 新例 + chapter-publish-e2e 真 Gitea 链路经同一改造后 UoW 回归）。commit `08b2745`（`fix(data)`，scope 白名单无 `core` 故归 data 层，pre-commit prettier/eslint --fix + 引用扫描通过）落 `dev`。三 issue 均以 completed 关闭并贴 file:line + 测试证据评论。
+
+**遗留**：修复在 `dev`（本地已 commit，**尚未 push**，故暂无 CI 触发）；随下一次 dev→main 发布 PR 一并推送并观察 CI。follow-up #26（UoW 泛型联合收紧）/#27（cursor 健壮性）/#28（source PG CHECK）仍开，非本轮范围。
