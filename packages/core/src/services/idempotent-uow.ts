@@ -61,7 +61,11 @@ function classifyFailure(err: unknown): FailureClassification {
       params: err.params
     };
   }
-  // RepositoryConflictError：确定性业务冲突（如草稿版本冲突）。httpStatus 由 apps/api 据 code 映射，409 仅审计占位。
+  // RepositoryConflictError：确定性业务冲突（唯一约束撞了 / 草稿版本冲突）。**防御网**——正常写路径下 service
+  // facade 已在 fn 内经 translateRepositoryConflict 把它翻成 DomainError（走上面的分支，携全量 params），
+  // 故这里通常不可达；保留是 defense-in-depth：万一某写路径漏翻译让它冒泡至此，也兜成 final（同 #8 教训：
+  // 确定性错误重试必再抛，绝不能落 failed_retryable 造成重试风暴）。httpStatus 由 apps/api 据 code 映射，
+  // 409 仅审计占位；params 空（主路径的全量 params 由 service 翻译时据 command 构造，此防御路径不复现该上下文）。
   if (err instanceof RepositoryConflictError) {
     return { final: true, errorCode: err.code, httpStatus: 409, params: {} };
   }

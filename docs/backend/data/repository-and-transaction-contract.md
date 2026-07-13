@@ -579,6 +579,9 @@ Repository 不直接返回 HTTP status。service facade 负责映射：
 
 错误 response 只含 `error_code`、`params`、`request_id`、`trace_id`。中文说明只在前端 zh-CN 常量中。
 
+- **唯一约束冲突（INSERT 路径）的翻译收敛（#14）**：`insertProject` / `insertChapter` / `insertVersion` 命中 23505 抛稳定 `RepositoryConflictError(code)`；service facade 在 `fn` 内经 **`translateRepositoryConflict(err, conflictCode, domainCode, params)`**（`packages/core/src/services/conflict-translation.ts`）统一翻成等价 `DomainError`（`idempotencyFinal=true`），收敛原先 create/patch/publish/revert **五处** 手抄的 `instanceof + code 匹配 + 补 params` 样板，杜绝「漏抄丢 params / 忘 rethrow」漂移。允许 `conflictCode ≠ domainCode`：revert 撞 `chapter.git_ref_conflict` 须改写成 `chapter.revision_conflict`（不外露内部索引冲突，`chapter-publish-spec §6.1`）。
+- **为何翻译留在 service 边界、而非收敛到 UoW `classifyFailure`**：首次（非 replay）冲突请求的 HTTP 响应由 `withIdempotentUnitOfWork` 外层 catch **原样 re-throw** 后交 apps/api 全局 `onError` 映射，而 `onError` 只认 `DomainError` / `AppError`——放任 `RepositoryConflictError` 冒泡会被当未预期错误吞成 **500** 而非 409。故 core 必须在此翻成 `DomainError`，让「首次经 onError」与「replay 经 classifyFailure」两路**同码同 params**。`classifyFailure` 内对 `RepositoryConflictError` 的分支是**防御网**（漏翻译时兜成 `failed_final`，避免 #8 式 retryable 重试风暴），非主翻译路径。
+
 ---
 
 ## 11. 集成测试矩阵

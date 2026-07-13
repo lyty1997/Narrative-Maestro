@@ -25,7 +25,7 @@ import type {
 import type { CreateProjectCommand, PatchProjectCommand } from "../domain/commands.ts";
 import type { ProjectRecord } from "../domain/records.ts";
 import { DomainError } from "../errors.ts";
-import { RepositoryConflictError } from "../repositories/pg/errors.ts";
+import { translateRepositoryConflict } from "./conflict-translation.ts";
 import type { GitRepoProvisioner } from "./git-repo-provisioner.ts";
 import { computeRequestHash } from "./request-hash.ts";
 
@@ -103,10 +103,11 @@ export function createProjectService(deps: Readonly<ProjectServiceDeps>): Projec
               gitRepoPath
             });
           } catch (err) {
-            // repo 的稳定冲突码 → domain 终态错误（final）：UoW markFailedFinal，同 key+hash 重放原 409。
-            if (err instanceof RepositoryConflictError && err.code === "project.title_conflict") {
-              throw new DomainError("project.title_conflict", { params: { title: command.title } });
-            }
+            // repo 稳定冲突码 → domain 终态错误（final）：UoW markFailedFinal，同 key+hash 重放原 409。
+            // 翻译逻辑收敛在 translateRepositoryConflict；非该冲突码则由下方 `throw err` 原样上抛。
+            translateRepositoryConflict(err, "project.title_conflict", "project.title_conflict", {
+              title: command.title
+            });
             throw err;
           }
           await tx.eventStore.append({
@@ -146,9 +147,10 @@ export function createProjectService(deps: Readonly<ProjectServiceDeps>): Projec
           // PatchProjectCommand 与 ProjectMetadataPatch 当前同形，直接透传（只更新带的字段）。
           updated = await tx.projects.updateProjectMetadata(projectId, command);
         } catch (err) {
-          if (err instanceof RepositoryConflictError && err.code === "project.title_conflict") {
-            throw new DomainError("project.title_conflict", { params: { title: command.title ?? null } });
-          }
+          // 改名撞同租户 title 唯一（§8.4）→ 同 §8.1 映射 project.title_conflict；非该冲突码则原样上抛。
+          translateRepositoryConflict(err, "project.title_conflict", "project.title_conflict", {
+            title: command.title ?? null
+          });
           throw err;
         }
         // updateProjectMetadata 的 where 含 isNull(deleted_at)：不存在或已软删 → null → not_found。
