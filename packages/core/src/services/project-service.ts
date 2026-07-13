@@ -19,18 +19,26 @@ import type {
 } from "../context.ts";
 import type {
   IdempotentOutcome,
+  IdempotentUowFn,
   WithIdempotentUnitOfWork,
   WithTenantTransaction
 } from "../db/transaction.ts";
 import type { CreateProjectCommand, PatchProjectCommand } from "../domain/commands.ts";
 import type { ProjectRecord } from "../domain/records.ts";
 import { DomainError } from "../errors.ts";
-import { RepositoryConflictError } from "../repositories/pg/errors.ts";
+import { translateRepositoryConflict } from "./conflict-translation.ts";
 import type { GitRepoProvisioner } from "./git-repo-provisioner.ts";
 import { computeRequestHash } from "./request-hash.ts";
 
 // M1 项目月度成本默认上限：¥30 = 30_000_000 microunits（cross-cutting/quota-billing）；wire 省略该字段时用此默认。
 const DEFAULT_MONTHLY_COST_LIMIT_MICROUNITS = 30_000_000;
+
+// 「空 patch」判定（#15）：PatchProjectCommand 全字段可选，任一字段 !== undefined 即有可写内容。
+// 用 Object.values 而非逐字段枚举——command 是纯数据 interface（无方法），新增可选字段时此处无需同步维护；
+// 兼容两种「空」表示：路由层按定义字段条件展开（空 = 无键）与直接调用方传 { title: undefined }（键在值 undefined）。
+function hasWritablePatchField(command: PatchProjectCommand): boolean {
+  return Object.values(command).some((value) => value !== undefined);
+}
 
 export interface ProjectService {
   // 创建项目：UoW 回调内先建仓（端口）→ 写 projects → append project.created；返回 IdempotentOutcome（首次=record，重放=snapshot）。
@@ -68,6 +76,45 @@ export function createProjectService(deps: Readonly<ProjectServiceDeps>): Projec
       const projectId = createUuidV7();
       const gitRepoPath = `repos/${projectId}`;
       const requestHash = computeRequestHash(opts.operationType, command);
+      // tx2 业务回调：本地原子写（insert projects + append project.created）。显式标注 IdempotentUowFn<ProjectRecord, void>
+      // 在类型层钉死 E=void（createRepo 副作用产出为 void）——UoW 选项据此走 WithEffect 变体、强制配 externalEffect（#26）。
+      // 为何在 fn 上标注而非调用点给 <ProjectRecord, void> 泛型实参：调用类型实参位的 void 触发 eslint no-invalid-void-type，
+      // 而类型注解位的 void（IdempotentUowFn<…, void>）合法；且 E 由本 fn 的 effect 形参反推，避开 inference-into-conditional 退化。
+      const persistProject: IdempotentUowFn<ProjectRecord, void> = async (tx) => {
+        // tx1(begin) + 建仓(钩子) 均已完成 → tx2 只做本地原子写（insert + append），不含外部 I/O。
+        let project: ProjectRecord;
+        try {
+          project = await tx.projects.insertProject({
+            id: projectId,
+            tenantId: ctx.tenantId,
+            title: command.title,
+            templateId: command.templateId,
+            guidanceLevel: command.guidanceLevel,
+            autoAdvance: command.autoAdvance,
+            monthlyCostLimitMicrounits:
+              command.monthlyCostLimitMicrounits ?? DEFAULT_MONTHLY_COST_LIMIT_MICROUNITS,
+            gitRepoPath
+          });
+        } catch (err) {
+          // repo 稳定冲突码 → domain 终态错误（final）：UoW markFailedFinal，同 key+hash 重放原 409。
+          // 翻译逻辑收敛在 translateRepositoryConflict；非该冲突码则由下方 `throw err` 原样上抛。
+          translateRepositoryConflict(err, "project.title_conflict", "project.title_conflict", {
+            title: command.title
+          });
+          throw err;
+        }
+        await tx.eventStore.append({
+          tenantId: ctx.tenantId,
+          projectId,
+          kind: "project.created",
+          actorType: "user",
+          actorId: ctx.userId,
+          entityRef: { kind: "project", id: projectId },
+          payload: { title: command.title, template_id: command.templateId },
+          traceId: requestContext.traceId
+        });
+        return project;
+      };
       return deps.withIdempotentUnitOfWork(
         ctx,
         {
@@ -87,40 +134,7 @@ export function createProjectService(deps: Readonly<ProjectServiceDeps>): Projec
           // deleteRepo 幂等（仓不存在=已删）；失败由 UoW 吞掉经 onBackgroundError 上报，不影响返回给用户的 409。
           compensateExternalEffect: () => deps.gitRepoProvisioner.deleteRepo({ gitRepoPath })
         },
-        async (tx) => {
-          // tx1(begin) + 建仓(钩子) 均已完成 → tx2 只做本地原子写（insert + append），不含外部 I/O。
-          let project: ProjectRecord;
-          try {
-            project = await tx.projects.insertProject({
-              id: projectId,
-              tenantId: ctx.tenantId,
-              title: command.title,
-              templateId: command.templateId,
-              guidanceLevel: command.guidanceLevel,
-              autoAdvance: command.autoAdvance,
-              monthlyCostLimitMicrounits:
-                command.monthlyCostLimitMicrounits ?? DEFAULT_MONTHLY_COST_LIMIT_MICROUNITS,
-              gitRepoPath
-            });
-          } catch (err) {
-            // repo 的稳定冲突码 → domain 终态错误（final）：UoW markFailedFinal，同 key+hash 重放原 409。
-            if (err instanceof RepositoryConflictError && err.code === "project.title_conflict") {
-              throw new DomainError("project.title_conflict", { params: { title: command.title } });
-            }
-            throw err;
-          }
-          await tx.eventStore.append({
-            tenantId: ctx.tenantId,
-            projectId,
-            kind: "project.created",
-            actorType: "user",
-            actorId: ctx.userId,
-            entityRef: { kind: "project", id: projectId },
-            payload: { title: command.title, template_id: command.templateId },
-            traceId: requestContext.traceId
-          });
-          return project;
-        }
+        persistProject
       );
     },
 
@@ -141,14 +155,28 @@ export function createProjectService(deps: Readonly<ProjectServiceDeps>): Projec
 
     patchProject(ctx, requestContext, projectId, command) {
       return deps.withTenantTransaction(ctx, async (tx) => {
+        // 空 patch 短路（#15，defense-in-depth）：无任何可写字段时不 UPDATE、不 append 空 payload 的
+        // metadata_updated 事件、不 bump updated_at，直接回当前资源。空 PATCH 语义上是 no-op（非错误），
+        // 与 apps/api 路由层短路一致（200 + 当前资源）。守卫落在 service（传输无关的不变量强制层）而非
+        // 仅依赖路由：非 HTTP 调用方 / 未来别的路由若传空 command，也不能污染事件流 + 击穿 updated_at 缓存。
+        // 仍强制 not_found（不存在 / 软删）：findProjectById 不滤 deleted_at，故显式判 deletedAt。
+        if (!hasWritablePatchField(command)) {
+          const current = await tx.projects.findProjectById(projectId);
+          // 同 getProject：仅「存在且未软删」可见；null / 软删 / 跨租户 RLS 返 null 均按 not_found。
+          if (current?.deletedAt === null) {
+            return current;
+          }
+          throw new DomainError("project.not_found", { params: { project_id: projectId } });
+        }
         let updated: ProjectRecord | null;
         try {
           // PatchProjectCommand 与 ProjectMetadataPatch 当前同形，直接透传（只更新带的字段）。
           updated = await tx.projects.updateProjectMetadata(projectId, command);
         } catch (err) {
-          if (err instanceof RepositoryConflictError && err.code === "project.title_conflict") {
-            throw new DomainError("project.title_conflict", { params: { title: command.title ?? null } });
-          }
+          // 改名撞同租户 title 唯一（§8.4）→ 同 §8.1 映射 project.title_conflict；非该冲突码则原样上抛。
+          translateRepositoryConflict(err, "project.title_conflict", "project.title_conflict", {
+            title: command.title ?? null
+          });
           throw err;
         }
         // updateProjectMetadata 的 where 含 isNull(deleted_at)：不存在或已软删 → null → not_found。

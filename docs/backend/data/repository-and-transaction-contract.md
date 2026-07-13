@@ -302,6 +302,11 @@ interface ChapterVersionRepository {
 - `findByGitRef`：按 `(chapterId, gitRef)` 取版本行（RLS 限本租户），用于无变化短路与自愈判定。
 - `listVersions`：游标分页，排序 `created_at DESC, git_ref DESC`（对齐 `m1-api-contract §1.5`）；`source`/`createdByUserId`/`gitRef`/`createdAt` 为权威字段，commit message 由 service 层向 Gitea 取后拼装（见 publish-spec §5）。
 
+#### keyset 游标健壮性约定（三列表 repo 统一，#27）
+
+- **解码翻译**：project / chapter / chapter-version 三个列表 repo 统一经 `decodeAndParseCursor(cursor, schema)` 解码，把两类「畸形游标」翻成 `DomainError('request.invalid_cursor')`（400）而非裸抛：① 字符集合法但内容非 JSON 的串（`JSON.parse` 抛 `SyntaxError`）；② 把 A 列表游标回传 B 列表（跨列表 / 缺字段，zod 校验失败）。若不翻译，二者都不是 DomainError/AppError → 全局 `onError` 吞成 `system.unknown`(500)，把「客户端传坏游标」误报成服务器错误（对齐 `m1-api-contract §1.4/§1.5.1`）。`route-helpers.parsePageQuery` 仅校验 base64url 字符集，不做形状校验，故翻译落在 repo 解码点。
+- **时间戳游标毫秒精度**：以 `(updated_at|created_at, 次级键)` 为 keyset 的列表（`listProjects` / `listVersions`），游标时间戳来自 JS `Date.toISOString()`（毫秒精度），而 PG 列存微秒——keyset 行值比较与 ORDER BY **两侧都用 `date_trunc('milliseconds', …)`** 对齐到毫秒，否则同毫秒不同微秒的行（µs > 游标 ms）会被整组判「不小于游标」漏翻（跳页）。`listChapters` 以整数 `chapter_number` 为游标，无此问题。
+
 ### 6.4 UsageRepository
 
 M1 必需：
@@ -535,6 +540,7 @@ interface CommandContext {
 
 - **读**（`listProjects` / `getProject` / `getChapter` / `listChapters`）：直接 `withTenantTransaction`（无幂等、无 append）。`get*` 命中 null → `DomainError("*.not_found")`；`listChapters` 先 `findProjectById` 校验 project 属租户，跨租户表现为 404。
 - **PATCH / DELETE**（`patchProject` / `deleteProject`）：§7.2 未要求 `Idempotency-Key`，故**不走 `withIdempotentUnitOfWork`**，直接 `withTenantTransaction` 内更新 + append（`project.metadata_updated` / `project.deleted`），返回 domain record（非 `IdempotentOutcome`）。`updateProjectMetadata` / `softDeleteProject` 命中 null → `DomainError("project.not_found")`；patch 改名命中 title 唯一冲突同 §8.1 映射 `project.title_conflict`。
+- **空 patch no-op（#15）**：`patchProject` 收到**无任何可写字段**的 command（全 undefined）时**短路**——不 `updateProjectMetadata`（不 bump `updated_at`）、不 append 空 payload 的 `project.metadata_updated` 事件，直接 `findProjectById` 回当前资源（仍强制 not_found：不存在 / 软删）。空 PATCH 语义上是 no-op（非错误 → 200 + 当前资源），与 apps/api 路由层的空 body 短路一致。守卫落在 **service**（传输无关的不变量强制层，`hasWritablePatchField`）而非仅路由：非 HTTP 调用方 / 未来别的路由传空 command 也不能污染事件流 + 击穿 `updated_at` 缓存。路由层短路是保留的传输层快路径（defense-in-depth，两层不同职责）。
 
 ---
 
@@ -578,6 +584,9 @@ Repository 不直接返回 HTTP status。service facade 负责映射：
 | 未识别数据库异常   | `system.unknown` / 500，详细原因只进日志           |
 
 错误 response 只含 `error_code`、`params`、`request_id`、`trace_id`。中文说明只在前端 zh-CN 常量中。
+
+- **唯一约束冲突（INSERT 路径）的翻译收敛（#14）**：`insertProject` / `insertChapter` / `insertVersion` 命中 23505 抛稳定 `RepositoryConflictError(code)`；service facade 在 `fn` 内经 **`translateRepositoryConflict(err, conflictCode, domainCode, params)`**（`packages/core/src/services/conflict-translation.ts`）统一翻成等价 `DomainError`（`idempotencyFinal=true`），收敛原先 create/patch/publish/revert **五处** 手抄的 `instanceof + code 匹配 + 补 params` 样板，杜绝「漏抄丢 params / 忘 rethrow」漂移。允许 `conflictCode ≠ domainCode`：revert 撞 `chapter.git_ref_conflict` 须改写成 `chapter.revision_conflict`（不外露内部索引冲突，`chapter-publish-spec §6.1`）。
+- **为何翻译留在 service 边界、而非收敛到 UoW `classifyFailure`**：首次（非 replay）冲突请求的 HTTP 响应由 `withIdempotentUnitOfWork` 外层 catch **原样 re-throw** 后交 apps/api 全局 `onError` 映射，而 `onError` 只认 `DomainError` / `AppError`——放任 `RepositoryConflictError` 冒泡会被当未预期错误吞成 **500** 而非 409。故 core 必须在此翻成 `DomainError`，让「首次经 onError」与「replay 经 classifyFailure」两路**同码同 params**。`classifyFailure` 内对 `RepositoryConflictError` 的分支是**防御网**（漏翻译时兜成 `failed_final`，避免 #8 式 retryable 重试风暴），非主翻译路径。
 
 ---
 

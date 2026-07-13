@@ -20,7 +20,7 @@ import type {
   DraftSaveInput,
   DraftSaveResult
 } from "../chapter-repository.ts";
-import { decodeCursor, encodeCursor, toPage } from "./cursor.ts";
+import { decodeAndParseCursor, encodeCursor, toPage } from "./cursor.ts";
 import { DraftRevisionConflictError, isUniqueViolation, RepositoryConflictError } from "./errors.ts";
 import { requireRow } from "./mappers.ts";
 
@@ -33,7 +33,7 @@ export class PgChapterRepository implements ChapterRepository {
   async listChapters(projectId: ProjectId, input: PageQuery): Promise<ChapterRecordPage> {
     const conds = [eq(chapters.projectId, projectId), isNull(chapters.deletedAt)];
     if (input.cursor !== undefined) {
-      const { n } = ChapterCursorSchema.parse(decodeCursor(input.cursor));
+      const { n } = decodeAndParseCursor(input.cursor, ChapterCursorSchema);
       conds.push(sql`${chapters.chapterNumber} > ${n}`);
     }
     const rows = await this.tx

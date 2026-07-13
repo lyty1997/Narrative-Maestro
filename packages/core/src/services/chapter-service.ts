@@ -22,7 +22,7 @@ import type {
 import type {
   ExternalEffectFn,
   IdempotentOutcome,
-  IdempotentUowOptions,
+  IdempotentUowOptionsWithEffect,
   TenantDb,
   WithIdempotentUnitOfWork,
   WithTenantTransaction
@@ -34,8 +34,8 @@ import type {
 } from "../domain/commands.ts";
 import type { ChapterRecord, ChapterVersionRecord, ProjectRecord } from "../domain/records.ts";
 import { DomainError } from "../errors.ts";
-import { RepositoryConflictError } from "../repositories/pg/errors.ts";
 import { computeUnifiedDiff } from "./chapter-diff.ts";
+import { translateRepositoryConflict } from "./conflict-translation.ts";
 import { sha256Hex } from "./content-hash.ts";
 import type { CommitAuthor, GitContentStore } from "./git-content-store.ts";
 import type { GitHistoryReader } from "./git-history-reader.ts";
@@ -302,7 +302,9 @@ function buildVersionUowOptions<E>(args: {
   readonly versionId: string;
   readonly toSnapshot: (result: ChapterPublishResult) => unknown;
   readonly externalEffect: ExternalEffectFn<E>;
-}): IdempotentUowOptions<ChapterPublishResult, E> {
+  // 返回 WithEffect 变体（而非条件类型 IdempotentUowOptions<…,E>）：本 helper 恒提供 externalEffect，且泛型 E 未解析时
+  // 对象字面量无法赋给条件类型（inference into conditional 退化，#26）——直接用有钩子变体既精确又避开该坑。
+}): IdempotentUowOptionsWithEffect<ChapterPublishResult, E> {
   return {
     operationType: args.opts.operationType,
     idempotencyKey: args.opts.idempotencyKey,
@@ -348,12 +350,10 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
               title: command.title
             });
           } catch (err) {
-            // 章节号唯一冲突（repo 稳定码）→ domain 终态错误（final）：同 key+hash 重放原 409。
-            if (err instanceof RepositoryConflictError && err.code === "chapter.number_conflict") {
-              throw new DomainError("chapter.number_conflict", {
-                params: { chapter_number: command.chapterNumber }
-              });
-            }
+            // 章节号唯一冲突（repo 稳定码）→ domain 终态错误（final）：同 key+hash 重放原 409；非该冲突码则原样上抛。
+            translateRepositoryConflict(err, "chapter.number_conflict", "chapter.number_conflict", {
+              chapter_number: command.chapterNumber
+            });
             throw err;
           }
           await tx.eventStore.append({
@@ -531,11 +531,10 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
               createdByUserId: ctx.userId
             });
           } catch (err) {
-            if (err instanceof RepositoryConflictError && err.code === "chapter.git_ref_conflict") {
-              throw new DomainError("chapter.git_ref_conflict", {
-                params: { chapter_id: command.chapterId }
-              });
-            }
+            // git_ref 唯一冲突（并发自愈竞态，§3.5-④）→ 终态 final；非该冲突码则原样上抛。
+            translateRepositoryConflict(err, "chapter.git_ref_conflict", "chapter.git_ref_conflict", {
+              chapter_id: command.chapterId
+            });
             throw err;
           }
           // step3 append chapter.published（与业务行同事务原子，§7.2）。
@@ -703,11 +702,10 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
           } catch (err) {
             // git_ref 唯一冲突：revert 错误面**不含** git_ref_conflict（§6.1）。revertGitRef 主行锁已串行化 →
             // 正确运行下不可达（纯防御）；翻成 revision_conflict 终态（客户端 refetch），不外露 git_ref_conflict。
-            if (err instanceof RepositoryConflictError && err.code === "chapter.git_ref_conflict") {
-              throw new DomainError("chapter.revision_conflict", {
-                params: { chapter_id: command.chapterId }
-              });
-            }
+            // 故 conflictCode(git_ref_conflict) ≠ domainCode(revision_conflict)——helper 支持两者不同；非该冲突码则原样上抛。
+            translateRepositoryConflict(err, "chapter.git_ref_conflict", "chapter.revision_conflict", {
+              chapter_id: command.chapterId
+            });
             throw err;
           }
           // step3 append chapter.reverted（与 chapter.published 同构 + revert 专属 target_sha/from_git_ref，§6.2）。

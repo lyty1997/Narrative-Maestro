@@ -190,7 +190,7 @@ describe("A.05-5 Repository 运行时行为", () => {
     const versionId = createUuidV7();
     await client.system`
       insert into chapter_versions (id, tenant_id, project_id, chapter_id, git_ref, source, created_by_user_id)
-      values (${versionId}, ${tenantId}, ${insert.id}, ${chapterId}, ${"a".repeat(40)}, 'commit', ${userId})
+      values (${versionId}, ${tenantId}, ${insert.id}, ${chapterId}, ${"a".repeat(40)}, 'author', ${userId})
     `;
     await expect(
       client.system`update chapter_versions set note = 'tampered' where id = ${versionId}`
@@ -198,6 +198,39 @@ describe("A.05-5 Repository 运行时行为", () => {
     await expect(client.system`delete from chapter_versions where id = ${versionId}`).rejects.toThrow(
       /append-only/i
     );
+  });
+
+  // #28 治本证据：chapter_versions.source 的 DB CHECK（migration 0002）拒绝越界值。写侧 TS 已限
+  // ChapterVersionSource（writer|author|revert），但 DB 原为裸 text——手工 SQL / 未来迁移可写脏值，读侧
+  // z.enum 会把它变成不透明 500。加 CHECK 后越界值**写入即被拒**（连 BYPASSRLS 系统池也逃不掉），读侧退化为纯冗余。
+  it("chapter_versions.source 越界值被 DB CHECK 约束拒（migration 0002，#28）", async () => {
+    const { userId, tenantId } = await seedTenant();
+    const insert = makeProjectInsert(tenantId);
+    await withTenantTransaction({ tenantId, userId }, (db) => db.projects.insertProject(insert));
+    const chapterId = createUuidV7();
+    await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.chapters.insertChapter({
+        id: chapterId,
+        tenantId,
+        projectId: insert.id,
+        chapterNumber: 1,
+        title: "第一章"
+      })
+    );
+    // 'commit' 不在 (writer|author|revert) 集合内 → CHECK 违规，插入即失败（系统池亦无法绕过）。
+    await expect(
+      client.system`
+        insert into chapter_versions (id, tenant_id, project_id, chapter_id, git_ref, source, created_by_user_id)
+        values (${createUuidV7()}, ${tenantId}, ${insert.id}, ${chapterId}, ${"b".repeat(40)}, 'commit', ${userId})
+      `
+    ).rejects.toThrow(/chapter_versions_source_check/i);
+    // 合法值仍可插入（约束不误伤正常写路径）。
+    await expect(
+      client.system`
+        insert into chapter_versions (id, tenant_id, project_id, chapter_id, git_ref, source, created_by_user_id)
+        values (${createUuidV7()}, ${tenantId}, ${insert.id}, ${chapterId}, ${"c".repeat(40)}, 'author', ${userId})
+      `
+    ).resolves.not.toThrow();
   });
 
   it("eventstore 同 stream 连续 append 分配递增 revision（advisory lock + MAX+1）", async () => {

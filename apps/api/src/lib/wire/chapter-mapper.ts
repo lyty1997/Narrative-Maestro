@@ -60,7 +60,11 @@ export function chapterRecordToSummary(chapter: Readonly<ChapterRecord>): Chapte
 
 // 共享：domain 版本行 + commit message → ChapterVersionResource 字段（snake_case）。
 // message = git commit 文案（D5：不存 chapter_versions，由 service 联 Gitea / publish 结果带出）；
-// source 是 PG text，由 schema 校验落到 'writer'|'author'|'revert' 枚举（不合法即 parse 抛错，review #8）。
+// source 是 PG text，由 wire schema 的 z.enum(['writer','author','revert']) 校验（不合法即 parse 抛错，review #8）。
+// ⚠️ source 取值集合分布在**三处**，扩展/修改须同步全部，漏一处则读接口 500（#28，known-issues 有沉淀）：
+//   ① DB CHECK chapter_versions_source_check（migration 0002，写入即拒越界值——治本防线）；
+//   ② core ChapterVersionSource 类型（chapter-version-repository.ts，写侧类型闸）；
+//   ③ 此处 wire z.enum（读侧冗余校验——有了 DB CHECK 后正常不再触发，仅防手工 SQL 遗留脏数据）。
 function versionResourceFields(
   version: Readonly<ChapterVersionRecord>,
   commitMessage: string

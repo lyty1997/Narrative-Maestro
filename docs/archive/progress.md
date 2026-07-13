@@ -2762,3 +2762,71 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **验证**：`pnpm typecheck` 全绿；非 DB 套件 156 passed；`pnpm test:db` 103 passed（8 文件，含 2 新例 + chapter-publish-e2e 真 Gitea 链路经同一改造后 UoW 回归）。commit `08b2745`（`fix(data)`，scope 白名单无 `core` 故归 data 层，pre-commit prettier/eslint --fix + 引用扫描通过）落 `dev`。三 issue 均以 completed 关闭并贴 file:line + 测试证据评论。
 
 **遗留**：修复在 `dev`（本地已 commit，**尚未 push**，故暂无 CI 触发）；随下一次 dev→main 发布 PR 一并推送并观察 CI。follow-up #26（UoW 泛型联合收紧）/#27（cursor 健壮性）/#28（source PG CHECK）仍开，非本轮范围。
+
+> 📌 后续：#8/#29/#10 及 dependabot #62 已随发布 PR **#64** 合入 `main`（merge commit `997b9dc`，main CI `29259786260` 全绿）。
+
+## 2026-07-13 — #14 收敛 repo 冲突→DomainError 翻译（translateRepositoryConflict）
+
+**主题**：清理 A.11 max-effort review 遗留的 #14——createProject/patchProject/createChapter/publish/revert 五处 insert 路径各自手抄 `catch → instanceof RepositoryConflictError + code 匹配 → throw DomainError(补 params)` 样板，重复五份、漏抄即丢 params 或忘 rethrow（维护成本 + 漂移风险）。纯重构、无行为变更。
+
+**对原 issue 建议的修正（关键）**：原建议「让 RepositoryConflictError 携带 params，由 classifyFailure 统一透传，删掉 per-service catch」**会引入回归**，未采纳。原因：`classifyFailure` 只决定幂等记录（replay 路径）落库形状；而**首次（非 replay）**冲突请求的 HTTP 响应由 UoW 外层 catch（`idempotent-uow.ts:207`）**原样 re-throw** 后交 apps/api 全局 `onError`（`error-handler.ts:30`）映射，而 onError **只认 `DomainError`/`AppError`**——放任 `RepositoryConflictError` 冒泡会被吞成 **500 而非 409**。故翻译必须留在 service 边界，让「首次经 onError」与「replay 经 classifyFailure」两路同码同 params。另：实际 **5 处**（非原文 3 处），且第 5 处 revert 是**语义改写**（`chapter.git_ref_conflict → chapter.revision_conflict`，§6.1 不外露内部索引冲突），非透传。
+
+**完成内容**：
+- **新增 `packages/core/src/services/conflict-translation.ts`** + barrel 导出 —— `translateRepositoryConflict(err, conflictCode, domainCode, params)`：命中预期冲突码即抛等价 `DomainError`（final），否则返回 void 交调用点 `throw err` 上抛。返回 void 而非 `never`+内部 `throw err`：后者 `throw <unknown>` 触发 `only-throw-error`；把 rethrow 留在调用点的 catch 绑定 `throw err`（规则接受）既 lint 干净、又让编译器强制补 rethrow（漏写则变量 used-before-assigned 编译报错，堵住吞错）。签名允许 `conflictCode ≠ domainCode`，天然覆盖 revert 改写。
+- **5 处 catch** 从「4 行样板」降为「1 行数据 + `throw err`」，消除新增唯一索引写漏抄丢 params 的漂移。
+- **`classifyFailure` 内 `RepositoryConflictError` 分支保留**（不删），改注释讲清「死分支→防御网」：它是 #8 教训的 defense-in-depth，漏翻译时兜 `failed_final`（确定性错误重试必再抛，绝不落 `failed_retryable` 重试风暴）。
+- **文档** `repository-and-transaction-contract.md §10` 补翻译收敛点 + 边界架构理由。
+- **tests/core/conflict-translation.test.ts** 5 例（命中翻译含 final/409/params、改写 git_ref→revision、子类 `DraftRevisionConflictError` instanceof、码不匹配放行、非冲突异常放行）。
+
+**验证（零回归）**：`pnpm typecheck` 全绿；非 DB 套件 **161 passed**（14 文件，+5 新单测）；`pnpm test:db` **103 passed**（8 文件，project-service/chapter-service/publish-e2e 真 PG 回归）；api-pipeline 集成测试实测 `POST /revert → 409 chapter.revision_conflict` 证改写路径端到端经 onError 仍正确。commit `06af22a`（`refactor(data)`）落 `dev`，pre-commit eslint --fix + markdown 引用扫描通过；#14 以 completed 关闭并贴证据评论。
+
+**遗留**：commit 在 `dev` 本地，**尚未 push**（dev 领先 origin/dev 1）；随下次 dev→main 发布一并推送观察 CI。follow-up #26/#27/#28 仍开。
+
+> 📌 后续：#14（`06af22a`）+ 本条 progress（`722a0d7`）已 push 到 `origin/dev`，dev CI `29263368704` 全绿。
+
+## 2026-07-13 — #15 patchProject 空 command 短路 no-op
+
+**主题**：清理 #15——全 undefined 的 `PatchProjectCommand` 原会走 `updateProjectMetadata`（`set` 恒含 `updatedAt`）→ 返回非 null → service append **空 payload** 的 `project.metadata_updated` 事件 + bump `updated_at`：无实际变更却污染事件流 + 击穿 `updated_at` 缓存。
+
+**关键判断**：`apps/api` 路由层其实已挡空 body（`routes/projects.ts:87` 空 body 短路，`api-projects.test.ts:267` 锁定「patchProject 不被调」），但那只护 HTTP 入口。issue 点名 bug 在 **service 层**——传输无关的不变量强制层，非 HTTP 调用方 / 未来别的路由传空 command 仍中招。故守卫补在 service（与 #14「翻译必须落 service 边界」同源）。空 PATCH 语义定为 **no-op（非错误）→ 200 + 当前资源**（与已落地的路由层行为一致，未改 400）。
+
+**完成内容**：
+- `project-service.ts` `patchProject` 顶部短路：`hasWritablePatchField(command)` 为假 → 不 UPDATE / 不 append / 不 bump，`findProjectById` 回当前资源，**仍强制 not_found**（不存在 / 软删，`current?.deletedAt === null` 同 `getProject` 可见性）。
+- 新增模块级纯函数 `hasWritablePatchField`（`Object.values(command).some(v => v !== undefined)`，自适应新字段）。
+- **路由层空 body 短路保留**为传输层快路径（defense-in-depth，两层不同职责、各有测试；非 #14 那种可漂移重复）。
+- 文档 `repository-and-transaction-contract.md §8.5` 补「空 patch no-op」条款。
+- **对抗复核**（多 agent workflow：3 维度 review → 对抗验证）：5 原始发现 → 1 CONFIRMED（空 patch 打**软删项目** → not_found 分支无测试，原测试只覆盖随机不存在 id）+ 4 REFUTED（均「假设性未来重构风险 / 非当前 bug」正确驳回）。据 CONFIRMED 补软删分支用例。
+
+**验证**：`pnpm typecheck` 绿；非 DB **161 passed**；`pnpm test:db` **104 passed**（#15 用例覆盖：空 command → 回当前资源 + updated_at 未 bump + 事件流只 `[project.created]`；空 command 打不存在 id / 已软删项目 → 均 not_found）。commit `169c145`（`fix(data)`）push `origin/dev`，dev CI **全绿**；#15 completed 关闭贴证据评论。
+
+**遗留**：dev 已领先 main（#14+#15 两批，正常主干态），随下次 dev→main 发布 PR 一并入 main。follow-up #26/#27/#28、#9(CSRF 等前端)/#11(volumeId 属 M2)、P0 簇 #30-#35 仍开。
+
+## 2026-07-14 — follow-up 加固三连 #28 / #27 / #26（逐项闭环 + 合 main 前对抗复核）
+
+**主题**：清掉三个 A.11 review 遗留的加固 follow-up，逐项本地验收 + 单独 commit，合 main 前跑一轮多 agent 对抗复核。
+
+**#28（`e930076` `fix(data)`）chapter_versions.source 加 PG CHECK + 读写防御不对称收口**
+- 读写不对称：写侧 TS 已限 `ChapterVersionSource`（writer|author|revert），但 DB 层 source 是裸 text 无约束；读侧 mapper 仅 wire `z.enum` 兜底，越界值 → 裸 ZodError → onError 吞成 `system.unknown/500`（listVersions 单条坏行令整页 500）。
+- 治本：migration **0002** 加 `CHECK source IN ('writer','author','revert')`（越界值写入即拒，连 BYPASSRLS 系统池也逃不掉）；读侧 enum 退化为纯冗余。source 取值集合三处同步（DB CHECK / core 类型 / wire enum）沉淀到 chapter-mapper 注释 + known-issues。
+- **附带修 #36**：`db-migrate.sh` / `db-rollback.sh` 原硬编码只跑 0001 单文件 → 改为按序遍历目录（migrate 升序、rollback 降序），否则 0002 永不被应用。
+- 测试：`repositories.test` 原 raw `source='commit'`（越界）改合法 `'author'` + 新增 CHECK 拒绝越界值的正向证据用例。
+
+**#27（`b30b6db` `fix(data)`）keyset 游标健壮性：畸形/跨列表 cursor 翻 400 + 时间戳毫秒精度**
+- `cursor.ts` 新增 `decodeAndParseCursor(cursor, schema)`：把「字符集合法但非 JSON」（SyntaxError）与「跨列表/缺字段」（ZodError）都翻 `DomainError('request.invalid_cursor')`（400），否则裸抛经 onError 落 `system.unknown/500`（把「客户端传坏游标」误报成服务器错误）。三个 list repo 统一改调，不再各自裸 parse。
+- `project-repository.listProjects` 的 `(updated_at,id)` 游标补 `date_trunc('milliseconds')`（keyset + ORDER BY 两侧），与 listVersions 同款——同毫秒不同微秒的行不再被整组漏翻（跳页）。chapter 游标用整数 chapter_number 无此问题。
+- 文档 `repository-and-transaction-contract.md` 补「keyset 游标健壮性约定（三列表 repo 统一）」小节。
+
+**#26（`2b848a8` `refactor(data)`）收紧 IdempotentUowOptions——「E≠undefined ⟺ 提供 externalEffect」类型层强制**
+- 原 externalEffect 是与泛型 E 无关的可选属性：钉死非 undefined E 却省略 externalEffect 编译零报错、运行期 effect=undefined 漏给 fn → TypeError（潜在地雷）。
+- 改判别式：`IdempotentUowOptions<T,E> = [E] extends [undefined] ? NoEffect : WithEffect`（WithEffect 的 externalEffect 必填）→ 非法组合类型层不可达。实现体用内部宽类型 `IdempotentUowOptionsAny` 承接（避开未解析条件类型的成员访问报错），靠参数逆变整体赋给条件类型签名，无需断言。
+- 消费者适配：project-service 把 createProject 的 fn 提取为 `const persistProject: IdempotentUowFn<ProjectRecord, void>`（E=void 由 fn 反推，避开 inference-into-conditional 退化 + eslint no-invalid-void-type）；chapter-service `buildVersionUowOptions` 返回 WithEffect 变体。**零运行时行为变更**。
+- 新增 `tests/core/idempotent-uow-types.test.ts`：`@ts-expect-error` 编译期守卫锁定两类非法组合（收紧被移除则 tsc 因「未使用的 @ts-expect-error」失败）。
+
+**合 main 前对抗复核**（多 agent workflow：5 维度 review → 逐条 REFUTE-default 验证，8 agent）：3 CONFIRMED（2 REFUTED），全部采纳，收敛到 `f704bc4`（`fix(data)`）：
+- **[HIGH #28]** `0002...down.sql` 缺**表级** `IF EXISTS`——`DROP CONSTRAINT IF EXISTS` 只护约束不护表；stability.yml 是 rollback-first（空库先 db:rollback），降序先跑 0002.down 时 chapter_versions 表尚不存在 → `relation does not exist` → ON_ERROR_STOP 令整个 rollback 挂掉（本地 rollback 在 populated 库跑故没暴露，复核在空库端到端复现）。修：`ALTER TABLE IF EXISTS`。
+- **[#27]** 游标「结构合法但取值非法」子集仍冒泡 500：schema 只校验字段为 `z.string()`，不校验合法时间戳/UUID，`{u:"x",i:"y"}` 直到 keyset `::timestamptz`/`::uuid` 强转才在 PG 报错。修：`u/c→z.iso.datetime()`、`i→z.guid()`（宽松、兼容 UUIDv7），非法值直接 ZodError→400。
+- **[#27]** chapter/version 列表游标错误路径零测试覆盖（原 diff 只测 project）：补 listChapters/listVersions 的畸形+跨列表+值级非法游标用例。
+
+**验证（每项独立 + 复核后全量）**：`pnpm verify` 绿（typecheck/lint/非 DB **163 passed**，+2 = #26 类型守卫 + #27 api 边界）；`rollback×2`（第二次空库，Fix A 验证）exit 0 + migrate 恢复；`pnpm test:db` **111 passed**（8 文件，+6 = #28 CHECK 拒绝 / #27 project 畸形·跨列表·值级 / chapter·version 游标错误路径 / project 同毫秒不漏页）。四 commit（`e930076`/`b30b6db`/`2b848a8`/`f704bc4`）落 dev，pre-commit markdown 引用扫描通过。
+
+**遗留**：四 commit 在 dev（本地），push origin/dev 观察 CI 后关闭 #26/#27/#28；dev 领先 main 四批（#8 已随 #64 入 main；#14/#15/#26/#27/#28 待本次 dev→main 发布 PR 一并入 main）。#9(CSRF 等前端)/#11(volumeId M2)、P0 簇 #30-#35 仍开。

@@ -231,3 +231,17 @@
 **处理**：① 改 PR base 用 REST API 绕开 GraphQL：`gh api repos/<owner>/<repo>/pulls/<n> -X PATCH -f base=dev`（返回 `.base.ref` 确认）；② 判 PR 检查状态改用 `gh pr view <n> --json statusCheckRollup --jq '.statusCheckRollup[]|{name,status,conclusion}'`（或 `gh pr checks <n>` 纯文本输出自己 grep `pass/fail`），不要对 `gh pr checks` 传 `--json`。
 
 **预防**：`gh pr edit` 凡涉及 GraphQL 侧字段（base/项目/里程碑）在 classic-Projects 已弃用的仓库上易整体失败，优先用 REST `gh api ... -X PATCH`。用 `--json` 前先确认该子命令支持（`gh <cmd> --help` 看 flags），`gh pr checks` 与 `gh pr view` 的能力不对等。改配置/状态类命令**执行后必须回读确认真的改了**（本次 base 没改成功但命令未硬失败，只在 stderr 吐 GraphQL 警告，易被忽略）。
+
+---
+
+## 2026-07-14 | chapter_versions.source 取值集合分布三处，改一处漏两处 → 版本读接口不透明 500（#28）
+
+**现象**：`chapter_versions.source` 若出现越界值（非 writer|author|revert），GET 版本列表/单版本接口返回 `system.unknown` 500，且 listVersions 单条坏行会令**整页** 500，前端拿不到任何可读错误。
+
+**原因**：读写防御不对称。写侧 TS 已限死（`ChapterVersionSource` 类型 + 唯一插入点写 'author'/'revert'），但 DB 层 `source` 原为裸 `text NOT NULL` **无约束**（migration 0001），手工 SQL / 未来迁移可写脏值；读侧 mapper 只有 wire `z.enum` 兜底，越界值 → 裸 ZodError → 全局 onError 吞成不透明 500（fail-closed 成 500 而非可读错误）。
+
+**处理**：① 治本——加 DB CHECK `chapter_versions_source_check`（migration 0002），越界值写入即被拒（连 BYPASSRLS 系统池也逃不掉，因 CHECK 与触发器一样不受 BYPASSRLS 影响）；读侧 z.enum 退化为纯冗余。② 沉淀——source 取值集合**分布三处，改一处必须同步另两处，漏一处则读接口 500**：`migrations 0002 的 CHECK` / `core ChapterVersionSource 类型` / `shared wire z.enum`。已在 `apps/api/src/lib/wire/chapter-mapper.ts` 的 `versionResourceFields` 注释标注三处清单。
+
+**预防**：凡「DB 列宽于 domain 枚举」（DB 存 text、应用侧才收窄成有限集合）的字段，**写侧类型闸 + 读侧 schema 校验都不够**——必须在 DB 加 CHECK 把越界值挡在写入点，否则读侧唯一防线一旦 fail-closed 就是不透明 500。新增此类字段时先问：DB 层能不能用 CHECK / enum 把非法值挡在最外层？
+
+> 附带修复：`scripts/db-migrate.sh` / `scripts/db-rollback.sh` 原硬编码只跑 `0001` 单文件（#36），新增 0002 迁移必须让脚本按序遍历目录（migrate 升序、rollback 降序）才能应用——本次一并改为多文件遍历。

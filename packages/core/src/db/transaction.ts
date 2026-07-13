@@ -74,25 +74,44 @@ export type CompensateEffectFn<E> = (effect: E, ctx: TenantContext) => Promise<v
 // 兼容旧形：仅收 tx 的回调（如 createChapter）在结构上仍可赋给本类型（少一个参数可赋给多一个参数的函数）。
 export type IdempotentUowFn<T, E = undefined> = (tx: TenantDb, effect: E) => Promise<T>;
 
-// 幂等 UoW 选项（§7.2）：CommandContext（operationType + idempotencyKey）+ service 算好的 requestHash
-// + 成功落库所需描述（status 语义 / 资源标识 / 快照序列化器）+ 可选外部副作用钩子。
-// 泛型 T = 业务回调返回的 domain 结果；E = 外部副作用钩子产出（默认 undefined = 无钩子，行为与改造前完全一致）。
-export interface IdempotentUowOptions<T, E = undefined> extends CommandContext {
+// ── 幂等 UoW 选项（§7.2）：分三层把「E 与 externalEffect 必须一致」收紧成类型层不变量（#26）───────────────
+// 共用骨架：CommandContext（operationType + idempotencyKey）+ service 算好的 requestHash + 成功落库描述
+// （status 语义 / 资源标识 / 快照序列化器）。T = 业务回调返回的 domain 结果。
+export interface IdempotentUowOptionsBase<T> extends CommandContext {
   requestHash: string;
   // 业务成功语义状态：资源新建=201 / 其余=200。写入幂等表 response_status；apps/api replay 时复用（meta 仍用当次请求）。
-  // 这是“业务成功语义”（是否新建资源）而非 HTTP method/route，故不违反 §8「HTTP 概念不进 service」。
+  // 这是"业务成功语义"（是否新建资源）而非 HTTP method/route，故不违反 §8「HTTP 概念不进 service」。
   successStatus: number;
   resourceType: string; // 资源类型（如 "chapter"），审计/索引
   resourceId: string; // 资源主键（service 写前已生成 UUIDv7）
   // domain 结果 → 可持久化 JSON 快照的纯函数。A.08 注入 domain→wire 资源映射，使快照 JSON-safe 且 replay 业务一致；
   // 注入而非 core 内写：core 不 import wire DTO（§2 分层），只调用调用方给的序列化器。
   toSnapshot: (result: T) => unknown;
-  // 可选外部副作用钩子（见 ExternalEffectFn）：在 tx1 与 tx2 之间执行，产出透传给 fn。省略 = 纯 PG 写。
-  externalEffect?: ExternalEffectFn<E>;
-  // 可选补偿钩子（见 CompensateEffectFn）：仅在「final 失败 + externalEffect 已成功执行」时 best-effort 调用拆副作用。
-  // 省略 = 不补偿。E 与 externalEffect 共享（补偿器收同一 effect 产出）。
+}
+
+// 无外部副作用钩子变体（E=undefined）：externalEffect / compensate 只能缺省或显式 undefined——纯 PG 写路径（createChapter）。
+export interface IdempotentUowOptionsNoEffect<T> extends IdempotentUowOptionsBase<T> {
+  externalEffect?: undefined;
+  compensateExternalEffect?: undefined;
+}
+
+// 有外部副作用钩子变体（E≠undefined）：externalEffect **必填**（E 由其产出类型确定），compensate 可选（opt-in 拆副作用）。
+// 见 ExternalEffectFn / CompensateEffectFn。createProject（建 Gitea 仓）/ chapter publish·revert（commit）走此变体。
+export interface IdempotentUowOptionsWithEffect<T, E> extends IdempotentUowOptionsBase<T> {
+  externalEffect: ExternalEffectFn<E>;
   compensateExternalEffect?: CompensateEffectFn<E>;
 }
+
+// 公开选项类型：按 E 是否为 undefined **在类型层**分流到上面两变体（#26 收紧核心）——
+//   E=undefined ⟺ 无钩子（NoEffect）；E≠undefined ⟺ 必须提供 externalEffect（WithEffect）。
+// 于是「显式钉死非 undefined E 却省略 externalEffect」这一非法组合类型层不可达（改造前 externalEffect 是与 E 无关的
+// 可选属性，钉 IdempotentUowOptions<T,{sha}> 却漏 externalEffect 时编译零报错，运行期却 effect=undefined 漏给 fn
+// → 读 effect.sha 崩 TypeError）。用 [E] 元组包裹避免裸 `E extends undefined` 触发联合分发。
+// 注意：从 externalEffect 的返回类型**推断 E 进条件类型**会退化（inference into conditional types），故 create 路径
+// 的调用方须显式给出泛型实参（如 createProject 的 <ProjectRecord, void>），不能依赖裸推断——见各 service 调用点注释。
+export type IdempotentUowOptions<T, E = undefined> = [E] extends [undefined]
+  ? IdempotentUowOptionsNoEffect<T>
+  : IdempotentUowOptionsWithEffect<T, E>;
 
 // withIdempotentUnitOfWork 的返回（§7.2）：首次执行带 domain 结果；命中重放带首次持久化的 status + 快照响应体。
 // 失败 replay(failed_final) / in_progress / conflict / 未预期错误 → 一律 throw（DomainError，由 apps/api 边界映射）。

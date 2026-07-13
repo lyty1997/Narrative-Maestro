@@ -11,6 +11,8 @@
  *         getVersion 正文+message / 未登记 sha / 跨租户 / Gitea 不可用；diffVersions 增删行 / sha 不存在。
  *         真 Gitea 端到端矩阵留 P6（#25）。
  */
+import { Buffer } from "node:buffer";
+
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import {
@@ -1388,5 +1390,58 @@ describe("A.08 ChapterService 真 PG", () => {
     // 关键：自愈路径也**不动草稿**（revert 独有，publish 自愈会经 publishGitRef 清草稿）。
     expect(ch.draftContentTemp).toBe("未发布草稿");
     expect(ch.draftRevision).toBe(draftRevision);
+  });
+});
+
+// #27 复核补测：decodeCursor→decodeAndParseCursor 的接线在 3 个 list repo 都改了，但原 diff 只测了 project；
+// 这里补 chapter / chapter-version 两条列表接口的**畸形 / 跨列表 / 值级非法**游标错误路径，锁死它们各自的调用接线
+// （防有人把某个 repo 回退成裸 parse，坏游标重新冒泡成 system.unknown/500 而全绿）。
+describe("#27 复核补测：chapter / version 列表游标错误路径 → request.invalid_cursor(400)", () => {
+  // 字符集合法但内容非 JSON → decodeCursor 内 JSON.parse 抛 SyntaxError → invalid_cursor。
+  const malformed = Buffer.from("not-json{", "utf8").toString("base64url");
+  const b64 = (v: unknown): string => Buffer.from(JSON.stringify(v), "utf8").toString("base64url");
+
+  it("listChapters：畸形游标 / 跨列表游标 → invalid_cursor", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    await expect(
+      service.listChapters(ctx, projectId, { limit: 10, cursor: malformed })
+    ).rejects.toMatchObject({ code: "request.invalid_cursor", httpStatus: 400 });
+    // 跨列表：project 形状 {u,i} 回传 chapters（期望 {n}）→ 缺字段 ZodError → invalid_cursor。
+    await expect(
+      service.listChapters(ctx, projectId, {
+        limit: 10,
+        cursor: b64({ u: "2026-06-14T00:00:00.000Z", i: "x" })
+      })
+    ).rejects.toMatchObject({ code: "request.invalid_cursor" });
+  });
+
+  it("listVersions：畸形 / 跨列表 / 值级非法游标 → invalid_cursor", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const created = await service.createChapter(
+      ctx,
+      mkReq(),
+      mkCmd(projectId, 1, "第一章"),
+      mkOpts("chapter.create")
+    );
+    if (created.replayed) throw new Error("应首次执行");
+    const chapterId = created.result.id;
+
+    await expect(
+      service.listVersions(ctx, chapterId, { limit: 10, cursor: malformed })
+    ).rejects.toMatchObject({ code: "request.invalid_cursor", httpStatus: 400 });
+    // 跨列表：project 形状 {u,i} 回传 versions（期望 {c,g}）→ ZodError → invalid_cursor。
+    await expect(
+      service.listVersions(ctx, chapterId, {
+        limit: 10,
+        cursor: b64({ u: "2026-06-14T00:00:00.000Z", i: "x" })
+      })
+    ).rejects.toMatchObject({ code: "request.invalid_cursor" });
+    // 值级非法（#27 复核）：结构合法 {c,g} 但 c 非 ISO 时间戳 → z.iso.datetime() ZodError → invalid_cursor(400)，
+    // 而非到 ${c}::timestamptz 强转才在 PG 报错冒泡成 system.unknown/500。
+    await expect(
+      service.listVersions(ctx, chapterId, { limit: 10, cursor: b64({ c: "not-a-date", g: "deadbeef" }) })
+    ).rejects.toMatchObject({ code: "request.invalid_cursor", httpStatus: 400 });
   });
 });
