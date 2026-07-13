@@ -2830,3 +2830,5 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **验证（每项独立 + 复核后全量）**：`pnpm verify` 绿（typecheck/lint/非 DB **163 passed**，+2 = #26 类型守卫 + #27 api 边界）；`rollback×2`（第二次空库，Fix A 验证）exit 0 + migrate 恢复；`pnpm test:db` **111 passed**（8 文件，+6 = #28 CHECK 拒绝 / #27 project 畸形·跨列表·值级 / chapter·version 游标错误路径 / project 同毫秒不漏页）。四 commit（`e930076`/`b30b6db`/`2b848a8`/`f704bc4`）落 dev，pre-commit markdown 引用扫描通过。
 
 **遗留**：四 commit 在 dev（本地），push origin/dev 观察 CI 后关闭 #26/#27/#28；dev 领先 main 四批（#8 已随 #64 入 main；#14/#15/#26/#27/#28 待本次 dev→main 发布 PR 一并入 main）。#9(CSRF 等前端)/#11(volumeId M2)、P0 簇 #30-#35 仍开。
+
+> 📌 收官（同日）：本批经发布 PR **#65** squash 入 `main`（merge `b31d7694`，main CI run `29273890791` 全绿），#14/#15/#26/#27/#28 均已关闭并贴证据评论。#63/#64 squash 造成的 dev↔main 分叉（仅 append-only 文档冲突）经 `merge origin/main` 回 dev（`c2ee685`，内容 no-op、记录 main 为第二父）消除。另注：**#36「迁移 runner 多文件化」部分已随 #28 的 `db-migrate.sh`/`db-rollback.sh` 目录遍历落地**，只剩「迁移台账表」未做，#36 保持 open。
