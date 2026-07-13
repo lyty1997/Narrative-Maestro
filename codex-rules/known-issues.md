@@ -209,3 +209,15 @@
 **处理**：audit 命令显式加 `--registry=https://registry.npmjs.org`。改官方源后实测暴露 17 项真漏洞（1 critical + 2 high + 13 moderate + 1 low），逐项修 high+ 见 commit `436d3f3`（vitest/hono/vite）。CI job 也钉官方源——CI 默认虽是官方源，但显式钉防日后有人加仓库级 `.npmrc` 镜像把门禁搞挂。
 
 **预防**：凡走 registry advisory API 的命令（`pnpm audit` 等），镜像环境下必须 `--registry` 官方源；install/下载可继续用镜像。断言「audit 说没漏洞」前先确认它真连到了官方 advisory 库——别把「端点不存在」当成「树是干净的」（典型假成功 = 埋雷）。
+
+---
+
+## 2026-07-09 | `gh run list --commit <sha>` 过滤恒返回空，观察 CI 须改用 `--branch` + `headSha` 比对
+
+**现象**：合并 PR 后想轮询某 commit 的 CI 是否跑完，用 `gh run list --repo X --commit <sha> --json status,conclusion` 作判据，命令**恒返回空数组**。挂进 `until ...; do sleep 15; done` 后台监控里，条件永远不满足 → 循环空转到超时 → 从不吐结果、从不主动通知，只能人工反复催「CI 过了没」。监控形同虚设。
+
+**原因**：`gh run list` 的 `--commit` 过滤在本仓库匹配不到 run（与 run 记录的 head_sha / 触发事件类型有关，squash-merge 产生的新 commit 尤其容易对不上）。而 `--branch <branch>` 能正常列出该分支最近的 run，每条 run 的 `headSha` 字段可自行比对。
+
+**处理**：观察某 commit 的 CI，改用 `gh run list --repo X --branch main --workflow CI --limit 5 --json headSha,status,conclusion` 再在 jq/脚本里 `select(.headSha[0:7]=="<sha>")` 命中；或直接取该分支最近一条 `status=="completed"` 的 run 读 `conclusion`。本次 `--commit 195cc34` 空转，换 `--branch main` 读 `headSha` 立即命中 `success`。
+
+**预防**：写「循环等某条件」的脚本前，**先单独跑一次判据、确认目标已达成时它确实为真**，别把「过滤返回空」默认成「还没跑完」——空转的 until 循环不会报错，只会静默超时，比直接失败更难发现。CI 观察闭环的责任在我：判据写错要立刻换写法自查（对齐工具失败处理规范），不能挂个跑不出结果的后台任务就甩给用户手动推进。
