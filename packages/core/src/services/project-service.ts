@@ -19,6 +19,7 @@ import type {
 } from "../context.ts";
 import type {
   IdempotentOutcome,
+  IdempotentUowFn,
   WithIdempotentUnitOfWork,
   WithTenantTransaction
 } from "../db/transaction.ts";
@@ -75,6 +76,45 @@ export function createProjectService(deps: Readonly<ProjectServiceDeps>): Projec
       const projectId = createUuidV7();
       const gitRepoPath = `repos/${projectId}`;
       const requestHash = computeRequestHash(opts.operationType, command);
+      // tx2 业务回调：本地原子写（insert projects + append project.created）。显式标注 IdempotentUowFn<ProjectRecord, void>
+      // 在类型层钉死 E=void（createRepo 副作用产出为 void）——UoW 选项据此走 WithEffect 变体、强制配 externalEffect（#26）。
+      // 为何在 fn 上标注而非调用点给 <ProjectRecord, void> 泛型实参：调用类型实参位的 void 触发 eslint no-invalid-void-type，
+      // 而类型注解位的 void（IdempotentUowFn<…, void>）合法；且 E 由本 fn 的 effect 形参反推，避开 inference-into-conditional 退化。
+      const persistProject: IdempotentUowFn<ProjectRecord, void> = async (tx) => {
+        // tx1(begin) + 建仓(钩子) 均已完成 → tx2 只做本地原子写（insert + append），不含外部 I/O。
+        let project: ProjectRecord;
+        try {
+          project = await tx.projects.insertProject({
+            id: projectId,
+            tenantId: ctx.tenantId,
+            title: command.title,
+            templateId: command.templateId,
+            guidanceLevel: command.guidanceLevel,
+            autoAdvance: command.autoAdvance,
+            monthlyCostLimitMicrounits:
+              command.monthlyCostLimitMicrounits ?? DEFAULT_MONTHLY_COST_LIMIT_MICROUNITS,
+            gitRepoPath
+          });
+        } catch (err) {
+          // repo 稳定冲突码 → domain 终态错误（final）：UoW markFailedFinal，同 key+hash 重放原 409。
+          // 翻译逻辑收敛在 translateRepositoryConflict；非该冲突码则由下方 `throw err` 原样上抛。
+          translateRepositoryConflict(err, "project.title_conflict", "project.title_conflict", {
+            title: command.title
+          });
+          throw err;
+        }
+        await tx.eventStore.append({
+          tenantId: ctx.tenantId,
+          projectId,
+          kind: "project.created",
+          actorType: "user",
+          actorId: ctx.userId,
+          entityRef: { kind: "project", id: projectId },
+          payload: { title: command.title, template_id: command.templateId },
+          traceId: requestContext.traceId
+        });
+        return project;
+      };
       return deps.withIdempotentUnitOfWork(
         ctx,
         {
@@ -94,41 +134,7 @@ export function createProjectService(deps: Readonly<ProjectServiceDeps>): Projec
           // deleteRepo 幂等（仓不存在=已删）；失败由 UoW 吞掉经 onBackgroundError 上报，不影响返回给用户的 409。
           compensateExternalEffect: () => deps.gitRepoProvisioner.deleteRepo({ gitRepoPath })
         },
-        async (tx) => {
-          // tx1(begin) + 建仓(钩子) 均已完成 → tx2 只做本地原子写（insert + append），不含外部 I/O。
-          let project: ProjectRecord;
-          try {
-            project = await tx.projects.insertProject({
-              id: projectId,
-              tenantId: ctx.tenantId,
-              title: command.title,
-              templateId: command.templateId,
-              guidanceLevel: command.guidanceLevel,
-              autoAdvance: command.autoAdvance,
-              monthlyCostLimitMicrounits:
-                command.monthlyCostLimitMicrounits ?? DEFAULT_MONTHLY_COST_LIMIT_MICROUNITS,
-              gitRepoPath
-            });
-          } catch (err) {
-            // repo 稳定冲突码 → domain 终态错误（final）：UoW markFailedFinal，同 key+hash 重放原 409。
-            // 翻译逻辑收敛在 translateRepositoryConflict；非该冲突码则由下方 `throw err` 原样上抛。
-            translateRepositoryConflict(err, "project.title_conflict", "project.title_conflict", {
-              title: command.title
-            });
-            throw err;
-          }
-          await tx.eventStore.append({
-            tenantId: ctx.tenantId,
-            projectId,
-            kind: "project.created",
-            actorType: "user",
-            actorId: ctx.userId,
-            entityRef: { kind: "project", id: projectId },
-            payload: { title: command.title, template_id: command.templateId },
-            traceId: requestContext.traceId
-          });
-          return project;
-        }
+        persistProject
       );
     },
 

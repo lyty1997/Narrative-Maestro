@@ -22,7 +22,7 @@ import type {
 import type {
   ExternalEffectFn,
   IdempotentOutcome,
-  IdempotentUowOptions,
+  IdempotentUowOptionsWithEffect,
   TenantDb,
   WithIdempotentUnitOfWork,
   WithTenantTransaction
@@ -302,7 +302,9 @@ function buildVersionUowOptions<E>(args: {
   readonly versionId: string;
   readonly toSnapshot: (result: ChapterPublishResult) => unknown;
   readonly externalEffect: ExternalEffectFn<E>;
-}): IdempotentUowOptions<ChapterPublishResult, E> {
+  // 返回 WithEffect 变体（而非条件类型 IdempotentUowOptions<…,E>）：本 helper 恒提供 externalEffect，且泛型 E 未解析时
+  // 对象字面量无法赋给条件类型（inference into conditional 退化，#26）——直接用有钩子变体既精确又避开该坑。
+}): IdempotentUowOptionsWithEffect<ChapterPublishResult, E> {
   return {
     operationType: args.opts.operationType,
     idempotencyKey: args.opts.idempotencyKey,

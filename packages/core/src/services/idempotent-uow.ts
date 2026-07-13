@@ -16,9 +16,11 @@ import type { ErrorParams } from "@narrative-maestro/shared";
 
 import type { TenantContext } from "../context.ts";
 import type {
+  CompensateEffectFn,
+  ExternalEffectFn,
   IdempotentOutcome,
   IdempotentUowFn,
-  IdempotentUowOptions,
+  IdempotentUowOptionsBase,
   WithIdempotentUnitOfWork,
   WithTenantTransaction
 } from "../db/transaction.ts";
@@ -33,6 +35,19 @@ import { RepositoryConflictError } from "../repositories/pg/errors.ts";
 
 // §6.6：M1 processing 超时默认 15 分钟（writer.generate 可在 opts 调长，本 helper 通过 deps 统一设）。
 const DEFAULT_IDEMPOTENCY_TTL_MS = 15 * 60 * 1000;
+
+// 实现内部用的「宽」选项类型（#26）：externalEffect / compensate 均可选。公开签名 WithIdempotentUnitOfWork 用条件类型
+// IdempotentUowOptions<T,E> 把「E≠undefined ⟺ 必带 externalEffect」收紧成**调用点**不变量；但本实现是单一泛型体、
+// 看不到该条件收窄，无法在未解析的条件类型上按名访问 opts.externalEffect（会报「属性不存在」）。故实现承接本宽类型：
+// 公开的 NoEffect / WithEffect 两变体都可赋给它（required→optional 收窄、undefined→optional 兼容），实现整体赋给
+// createIdempotentUnitOfWork 返回的 WithIdempotentUnitOfWork（其 opts 为条件类型）时靠参数逆变自然对齐、无需断言。
+interface IdempotentUowOptionsAny<T, E> extends IdempotentUowOptionsBase<T> {
+  // 显式 `| undefined`（exactOptionalPropertyTypes）：使 NoEffect 变体的 `externalEffect?: undefined` 与
+  // WithEffect 变体的 `externalEffect: ExternalEffectFn<E>` 都能赋给本宽类型——否则前者的显式 undefined 不被接受，
+  // 实现整体无法赋给公开条件类型签名。
+  externalEffect?: ExternalEffectFn<E> | undefined;
+  compensateExternalEffect?: CompensateEffectFn<E> | undefined;
+}
 
 export interface IdempotentUowDeps {
   readonly withTenantTransaction: WithTenantTransaction;
@@ -107,7 +122,7 @@ export function createIdempotentUnitOfWork(deps: Readonly<IdempotentUowDeps>): {
   // 实现显式声明泛型 <T, E> 并显式标注参数（生成的钩子产出值得以按名收窄到 E）；签名与 WithIdempotentUnitOfWork 一致。
   const withIdempotentUnitOfWork = async <T, E = undefined>(
     ctx: TenantContext,
-    opts: IdempotentUowOptions<T, E>,
+    opts: IdempotentUowOptionsAny<T, E>,
     fn: IdempotentUowFn<T, E>
   ): Promise<IdempotentOutcome<T>> => {
     // ── tx1：begin（独立提交）─────────────────────────────────────────────────
@@ -153,12 +168,12 @@ export function createIdempotentUnitOfWork(deps: Readonly<IdempotentUowDeps>): {
     // 钩子与 tx2 同处一个 try：两者任一失败都走 tx3 markFailure；final 失败且钩子已执行时再 best-effort 补偿（§3.2，#10）。
     try {
       // ── 外部副作用钩子：tx1 提交后、tx2 开启前（仅 begin=started 走到这里，replay 已在上面 return，不重复副作用）──
-      // 无钩子（createChapter 等纯 PG 写）→ effect 保持 undefined（默认 E=undefined），与改造前行为完全一致。
-      // `as E` 把 `undefined` 收窄回 `E`。健全性依赖调用约定「提供非 undefined E ⇔ 提供 externalEffect」：
-      //   - 正常用法 E 由 externalEffect 的返回类型推断，约定天然成立；
-      //   - 该约定当前未在类型层强制（externalEffect 是可选属性，E 与其未关联），靠调用方自律——
-      //     若有人显式钉死非 undefined E 却省略 externalEffect，effect 会保持 undefined 漏给 fn（运行期隐患）。
-      // 现有消费者（createProject 传钩子 / createChapter 用默认 E=undefined）均遵守；收紧为关联联合见 #26。
+      // 无钩子（createChapter 等纯 PG 写）→ effect 保持 undefined（此时公开签名已保证 E=undefined），与改造前行为一致。
+      // 上面 `undefined as E` 是单一泛型实现体内无法回避的局部占位断言，但**已由类型层背书**（#26 已落地）：
+      // 公开签名 IdempotentUowOptions<T,E> 按 [E] extends [undefined] 分流 NoEffect / WithEffect，把不变量
+      // 「E≠undefined ⟺ 提供 externalEffect」从「调用方自律」升级为**调用点类型约束**——「钉死非 undefined E 却省略
+      // externalEffect」这一非法组合类型层不可达（原可编译却运行期 effect=undefined 漏给 fn → TypeError）。
+      // 于是无钩子路径下 E 必为 undefined，`undefined as E` 恒等安全；有钩子路径 effect 随即被下面的钩子产出覆盖。
       if (opts.externalEffect) {
         effect = await opts.externalEffect(ctx);
         effectRan = true;
