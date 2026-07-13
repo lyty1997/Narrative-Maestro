@@ -2781,3 +2781,22 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **验证（零回归）**：`pnpm typecheck` 全绿；非 DB 套件 **161 passed**（14 文件，+5 新单测）；`pnpm test:db` **103 passed**（8 文件，project-service/chapter-service/publish-e2e 真 PG 回归）；api-pipeline 集成测试实测 `POST /revert → 409 chapter.revision_conflict` 证改写路径端到端经 onError 仍正确。commit `06af22a`（`refactor(data)`）落 `dev`，pre-commit eslint --fix + markdown 引用扫描通过；#14 以 completed 关闭并贴证据评论。
 
 **遗留**：commit 在 `dev` 本地，**尚未 push**（dev 领先 origin/dev 1）；随下次 dev→main 发布一并推送观察 CI。follow-up #26/#27/#28 仍开。
+
+> 📌 后续：#14（`06af22a`）+ 本条 progress（`722a0d7`）已 push 到 `origin/dev`，dev CI `29263368704` 全绿。
+
+## 2026-07-13 — #15 patchProject 空 command 短路 no-op
+
+**主题**：清理 #15——全 undefined 的 `PatchProjectCommand` 原会走 `updateProjectMetadata`（`set` 恒含 `updatedAt`）→ 返回非 null → service append **空 payload** 的 `project.metadata_updated` 事件 + bump `updated_at`：无实际变更却污染事件流 + 击穿 `updated_at` 缓存。
+
+**关键判断**：`apps/api` 路由层其实已挡空 body（`routes/projects.ts:87` 空 body 短路，`api-projects.test.ts:267` 锁定「patchProject 不被调」），但那只护 HTTP 入口。issue 点名 bug 在 **service 层**——传输无关的不变量强制层，非 HTTP 调用方 / 未来别的路由传空 command 仍中招。故守卫补在 service（与 #14「翻译必须落 service 边界」同源）。空 PATCH 语义定为 **no-op（非错误）→ 200 + 当前资源**（与已落地的路由层行为一致，未改 400）。
+
+**完成内容**：
+- `project-service.ts` `patchProject` 顶部短路：`hasWritablePatchField(command)` 为假 → 不 UPDATE / 不 append / 不 bump，`findProjectById` 回当前资源，**仍强制 not_found**（不存在 / 软删，`current?.deletedAt === null` 同 `getProject` 可见性）。
+- 新增模块级纯函数 `hasWritablePatchField`（`Object.values(command).some(v => v !== undefined)`，自适应新字段）。
+- **路由层空 body 短路保留**为传输层快路径（defense-in-depth，两层不同职责、各有测试；非 #14 那种可漂移重复）。
+- 文档 `repository-and-transaction-contract.md §8.5` 补「空 patch no-op」条款。
+- **对抗复核**（多 agent workflow：3 维度 review → 对抗验证）：5 原始发现 → 1 CONFIRMED（空 patch 打**软删项目** → not_found 分支无测试，原测试只覆盖随机不存在 id）+ 4 REFUTED（均「假设性未来重构风险 / 非当前 bug」正确驳回）。据 CONFIRMED 补软删分支用例。
+
+**验证**：`pnpm typecheck` 绿；非 DB **161 passed**；`pnpm test:db` **104 passed**（#15 用例覆盖：空 command → 回当前资源 + updated_at 未 bump + 事件流只 `[project.created]`；空 command 打不存在 id / 已软删项目 → 均 not_found）。commit `169c145`（`fix(data)`）push `origin/dev`，dev CI **全绿**；#15 completed 关闭贴证据评论。
+
+**遗留**：dev 已领先 main（#14+#15 两批，正常主干态），随下次 dev→main 发布 PR 一并入 main。follow-up #26/#27/#28、#9(CSRF 等前端)/#11(volumeId 属 M2)、P0 簇 #30-#35 仍开。
