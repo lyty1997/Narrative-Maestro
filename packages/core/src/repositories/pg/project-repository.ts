@@ -20,7 +20,11 @@ import { isUniqueViolation, RepositoryConflictError } from "./errors.ts";
 import { requireRow } from "./mappers.ts";
 
 // 游标形状：(updated_at ISO, id)。对应 ORDER BY updated_at DESC, id DESC 的 keyset。
-const ProjectCursorSchema = z.object({ u: z.string(), i: z.string() });
+// 值级校验（#27 复核）：u 必须是合法 ISO 时间戳、i 必须是 UUID——否则「结构合法但取值非法」的伪造游标会通过
+// schema、直到 keyset 的 ${u}::timestamptz / ${i}::uuid 强转才在 PG 端报错，冒泡成 system.unknown(500) 而非
+// request.invalid_cursor(400)。收紧后非法值直接 ZodError → decodeAndParseCursor 翻 400。i 用 z.guid()（宽松
+// 8-4-4-4-12，与 shared UuidSchema 一致、兼容 UUIDv7），u 用 z.iso.datetime()（接受 toISOString 的 Z 结尾）。
+const ProjectCursorSchema = z.object({ u: z.iso.datetime(), i: z.guid() });
 
 export class PgProjectRepository implements ProjectRepository {
   constructor(private readonly tx: DbTransaction) {}

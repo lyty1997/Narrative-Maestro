@@ -286,6 +286,20 @@ describe("A.08 ProjectService 真 PG", () => {
     });
   });
 
+  it("listProjects：值级非法游标（结构合法但 u 非时间戳 / i 非 UUID）→ request.invalid_cursor（#27 复核）", async () => {
+    const ctx = await seedTenant();
+    // 结构合法 {u,i} 且字段都是 string（过 ProjectCursorSchema 的旧 z.string()），但 u 非 ISO 时间戳、i 非 UUID。
+    // 收紧为 z.iso.datetime()/z.guid() 后 → ZodError → invalid_cursor(400)，而非到 ${u}::timestamptz / ${i}::uuid
+    // 强转才在 PG 报错冒泡成 system.unknown/500。
+    const valueInvalid = Buffer.from(JSON.stringify({ u: "not-a-date", i: "not-a-uuid" }), "utf8").toString(
+      "base64url"
+    );
+    await expect(service.listProjects(ctx, { limit: 10, cursor: valueInvalid })).rejects.toMatchObject({
+      code: "request.invalid_cursor",
+      httpStatus: 400
+    });
+  });
+
   it("listProjects 分页：同毫秒 updated_at 多项目跨页不漏（date_trunc 毫秒对齐，#27）", async () => {
     const ctx = await seedTenant();
     const ids: string[] = [];
