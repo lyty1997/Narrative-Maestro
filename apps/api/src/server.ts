@@ -10,20 +10,6 @@ import { loadAppConfig } from "./config/env.ts";
 import { buildContainer } from "./container.ts";
 import { rootLogger } from "./lib/logger.ts";
 
-const DEFAULT_PORT = 3002;
-
-function readPort(): number {
-  const raw = process.env["PORT"];
-  if (raw === undefined) {
-    return DEFAULT_PORT;
-  }
-  const port = Number.parseInt(raw, 10);
-  if (!Number.isInteger(port) || port <= 0 || port > 65_535) {
-    throw new Error("PORT must be an integer between 1 and 65535");
-  }
-  return port;
-}
-
 // 配置校验失败（含「生产启用 dev 登录」硬断言）→ 打印后退出，绝不降级继续。
 function loadConfigOrExit(): AppConfig {
   try {
@@ -44,8 +30,8 @@ async function main(): Promise<void> {
     chapterService: container.chapterService,
     config
   });
-  const port = readPort();
-  const server = serve({ fetch: app.fetch, port }, (info) => {
+  // 端口由 loadAppConfig 经 zod 校验后给出（#46：不再自读 process.env['PORT']，越界/非法在配置校验阶段已 fail-fast）。
+  const server = serve({ fetch: app.fetch, port: config.port }, (info) => {
     console.log(`API listening on http://127.0.0.1:${info.port}`);
   });
 

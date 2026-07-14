@@ -11,6 +11,9 @@ const BoolFromEnv = z
   .optional()
   .transform((v) => v === "true");
 
+// HTTP server 监听端口缺省值（#46：从 server.ts 手写 readPort 收编到 zod，此处为单一真相源）。
+const DEFAULT_API_PORT = 3002;
+
 const EnvSchema = z
   .object({
     // #13 fail-closed：NODE_ENV 必填、无默认值。缺失或拼写错值（prod/staging 等）一律触发 z.enum 校验失败
@@ -24,7 +27,11 @@ const EnvSchema = z
     DEV_AUTH_EMAIL: z.email().optional(),
     DEV_AUTH_PASSWORD: z.string().min(1).optional(),
     DEV_AUTH_NAME: z.string().min(1).optional(),
-    SESSION_TTL_DAYS: z.coerce.number().int().positive().max(365).default(30)
+    SESSION_TTL_DAYS: z.coerce.number().int().positive().max(365).default(30),
+    // #46：HTTP 监听端口纳入 zod（此前 server.ts 直读 process.env['PORT'] 手写校验，违「禁止直接 process.env」）。
+    // coerce 用 Number() 比原 parseInt 更严：非纯数字（如 "3002abc"）会 NaN → 抛，不再宽松截断（fail-closed）。
+    // 缺省沿用 3002；范围 1..65535，越界即启动失败而非静默降级。
+    PORT: z.coerce.number().int().min(1).max(65_535).default(DEFAULT_API_PORT)
   })
   .superRefine((env, ctx) => {
     // 生产硬断言（§1.3a）：生产环境绝不允许 dev 登录开关开启——检测到即校验失败 → 启动失败，而非降级。
@@ -58,6 +65,8 @@ export type DevCredentials =
 
 export interface AppConfig {
   readonly isProduction: boolean;
+  // HTTP server 监听端口（#46：由 zod 校验后的强类型，server.ts 直接用，不再自读 process.env）。
+  readonly port: number;
   readonly devCredentials: DevCredentials;
   readonly session: {
     readonly cookieName: string;
@@ -77,7 +86,8 @@ export function loadAppConfig(source: Readonly<Record<string, string | undefined
     DEV_AUTH_EMAIL: source["DEV_AUTH_EMAIL"],
     DEV_AUTH_PASSWORD: source["DEV_AUTH_PASSWORD"],
     DEV_AUTH_NAME: source["DEV_AUTH_NAME"],
-    SESSION_TTL_DAYS: source["SESSION_TTL_DAYS"]
+    SESSION_TTL_DAYS: source["SESSION_TTL_DAYS"],
+    PORT: source["PORT"]
   });
   const isProduction = env.NODE_ENV === "production";
   // superRefine 已保证 enabled 时 email/password 必有，这里收窄成 union 的 enabled 分支。
@@ -94,6 +104,7 @@ export function loadAppConfig(source: Readonly<Record<string, string | undefined
       : { enabled: false };
   return {
     isProduction,
+    port: env.PORT,
     devCredentials,
     session: {
       cookieName: SESSION_COOKIE_NAME,

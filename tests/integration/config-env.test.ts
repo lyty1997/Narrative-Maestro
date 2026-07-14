@@ -10,6 +10,7 @@
  *   5) 生产硬断言：production + dev 登录开关 → 抛（现在不可再被「漏设 NODE_ENV」绕过）
  *   6) dev 登录开关开但凭证不全 → 抛；凭证齐全 → devCredentials 收窄为 enabled 分支
  *   7) SESSION_TTL_DAYS 默认 30 天 → ttlMs 换算正确
+ *   8) PORT（#46）：缺省 3002 / 合法值解析 / 非法值（0、负、越界、非数字）拒启动
  */
 import { describe, expect, it } from "vitest";
 
@@ -77,5 +78,22 @@ describe("#13 loadAppConfig fail-closed", () => {
   it("SESSION_TTL_DAYS 默认 30 天 → ttlMs 换算正确", () => {
     const config = loadAppConfig({ NODE_ENV: "development" });
     expect(config.session.ttlMs).toBe(30 * 24 * 60 * 60 * 1000);
+  });
+
+  it("PORT 缺省 → 3002（#46：默认值单一真相源在 zod schema）", () => {
+    const config = loadAppConfig({ NODE_ENV: "development" });
+    expect(config.port).toBe(3002);
+  });
+
+  it("PORT 合法值 → coerce 成 number", () => {
+    const config = loadAppConfig({ NODE_ENV: "development", PORT: "8080" });
+    expect(config.port).toBe(8080);
+  });
+
+  it("PORT 非法值（0 / 负 / 越界 / 非数字）→ 拒启动（fail-closed，不静默降级）", () => {
+    // z.coerce.number() 用 Number()：非纯数字 "abc"/"3002abc" → NaN → 抛（比原 parseInt 宽松截断更严）。
+    for (const port of ["0", "-1", "70000", "abc", "3002abc"]) {
+      expect(() => loadAppConfig({ NODE_ENV: "development", PORT: port })).toThrow();
+    }
   });
 });

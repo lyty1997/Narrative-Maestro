@@ -332,8 +332,8 @@ find "$BACKUP_ROOT" -name 'nm_*.tar.gpg*' -mtime +14 -delete
 ## 11. 密钥与环境变量管理
 
 - **生产密钥绝不落仓**：DB 密码 / `GITEA_ADMIN_TOKEN` / GPG 口令 / COS 密钥走宿主 `.env`（`chmod 600`）或密钥管理，仓库只留 `.env.example` 占位。
-- **`.env.example` 待清理（#43 关联）**：现仍含 `NEXTAUTH_URL/NEXTAUTH_SECRET`（方案甲已弃 NextAuth），却缺 `NODE_ENV/PORT/AUTH_DEV_CREDENTIALS_ENABLED/DEV_AUTH_*`。**环境变量真相源是三个 zod loader**（`apps/api/config/env.ts`、`core/db/env.ts`、`core/adapters/gitea/env.ts`），不是 `.env.example`。
-- **`PORT` 收编**：`server.ts` 目前直读 `process.env['PORT']`，与「禁止直接 process.env」纪律有一处出入，建议收进 zod env schema。
+- **`.env.example` 已清理（#46，2026-07-14）**：删除陈旧的 `NEXTAUTH_URL/NEXTAUTH_SECRET`（方案甲已弃 NextAuth 运行时），补齐 `PORT/AUTH_DEV_CREDENTIALS_ENABLED/DEV_AUTH_*/SESSION_TTL_DAYS/GITEA_TIMEOUT_MS`，并在文件顶部标注**环境变量真相源是三个 zod loader**（`apps/api/config/env.ts`、`core/db/env.ts`、`core/adapters/gitea/env.ts`），`.env.example` 仅为样例清单不参与校验。
+- **`PORT` 已收编（#46，2026-07-14）**：`server.ts` 不再直读 `process.env['PORT']`，已纳入 `apps/api/config/env.ts` 的 zod `EnvSchema`（`z.coerce.number().int().min(1).max(65535).default(3002)`），越界/非数字在启动配置校验阶段 fail-fast，`server.ts` 直接用 `config.port`。
 
 ## 12. 落地路线图
 
