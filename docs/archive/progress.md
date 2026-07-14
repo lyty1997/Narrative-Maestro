@@ -2854,3 +2854,24 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **验证**：`pnpm verify` **175 passed**（+12）；`pnpm test:db` **115 passed**（+4）；dev CI run `29297905524` success。#31 关闭并贴证据评论。
 
 **遗留**：`c651954` 在 dev，随下一发布 PR 入 main（`Closes #31` 在 dev 不自动生效）。P0 生产就绪簇剩 #30(容器化)/#32(readyz)/#33(生产登录·需设计)/#34(部署外壳)/#35(备份)；轻量自足剩 #13(NODE_ENV fail-open)/#12(resolveSession 每请求 ensureDefaultTenant)/#46(env zod)；#36 迁移台账表仍 open。
+
+## 2026-07-14 — #13 NODE_ENV fail-open 收口（改必填 fail-closed）
+
+**主题**：清轻量自足簇里的 #13（安全加固，非功能 bug）。用户选型「NODE_ENV 改必填」；`3f73bb6`（`fix(api)`）落 dev。
+
+**根因（含 issue 前提修正）**：`config/env.ts` 里 `NODE_ENV: z.enum([...]).default("development")` —— **唯一 fail-open 口子是这个静默默认**。生产漏设 NODE_ENV → 回落 development → `isProduction=false` → session/csrf cookie 无 `Secure`（明文 HTTP 可截获）+ 生产禁 dev-login 硬断言被架空（若 `AUTH_DEV_CREDENTIALS_ENABLED=true` 则可达）。安全网只在 NODE_ENV 精确等于 `"production"` 时生效。
+- **修正 issue 原文一处前提**：「写成 prod/staging 也触发」实际**不会**——`z.enum` 早已拒绝未知值（那部分本就 fail-closed，启动即失败）。真正的漏洞只有静默默认。
+
+**改动（3 文件 + 1 新测试）**
+- `env.ts`：`NODE_ENV` 删 `.default` 改必填，附 zod v4 `error` 自定义提示。缺失/错值一律校验失败 → `server.ts` `loadConfigOrExit` → `process.exit(1)`，误配置一律**拒启动**。
+- `.env.example`：补 `NODE_ENV=development`（经 `set -a; source .env` 喂 `pnpm dev` / `test:runtime`；否则改必填后 smoke check 会红）。
+- `tests/integration/config-env.test.ts`（新，此前零覆盖）：缺失/错值拒启动、production→Secure、development/test→非 Secure、生产硬断言不可再被漏设绕过、dev 凭证不全/齐全收窄、ttlMs 换算，共 **8 例**。
+- 设计真相源 `security-boundary.md` §6 记录 fail-closed 姿态。
+
+**对抗核实**（体量小，针对性 grep 而非多 agent workflow）：①deploy 仅 `docker-compose.dev.yml`（只起 infra，**不启动 apps/api**），**尚无生产启动路径**（#30/#34 open），故改必填不砸任何现存 prod boot；未来建容器须设 `NODE_ENV=production`（漏设即响亮拒启动＝要的护栏）。②全仓仅 `loadAppConfig` 一处消费 NODE_ENV，无旁路直读、无遗漏。
+
+**选型留痕**：选「改必填」而非「独立 `SESSION_COOKIE_SECURE` flag」——enum 已拒拼写错，唯一漏洞是静默默认，删默认最小且一刀堵住 cookie-Secure 与 dev-login 两处；引入 M1 暂无场景的旋钮属过度工程。代价：所有部署/本地须显式声明 NODE_ENV（本就应如此）。
+
+**验证**：`pnpm verify` **183 passed**（+8 config-env）；dev CI run `29303712591` 三 job 全绿——其中 **database job 的 runtime smoke check 真启动服务器**，端到端验证 `.env.example` 的 NODE_ENV 生效。#13 关闭并贴证据评论。
+
+**遗留**：`3f73bb6` 在 dev，随下一发布 PR 入 main。轻量自足剩 #12(resolveSession 每请求 ensureDefaultTenant)/#46(env zod)；P0 生产就绪簇 #30/#32/#33/#34/#35 全开；#36 迁移台账表 open。
