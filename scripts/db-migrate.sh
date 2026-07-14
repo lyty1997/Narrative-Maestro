@@ -45,10 +45,14 @@ SQL
 bootstrap_ledger
 
 # 读已应用版本进关联数组（幂等判据：已记录的迁移不再重放）。
+# preexisting 单独计数：空关联数组在 set -u 下取 ${#APPLIED[@]} 会报 unbound（declare -A 未赋值时 [@] 下标未绑定，
+# bash 5.2 亦然），fresh 库账本为空正好触发——故用计数器统计已应用条数，全程不碰 ${#APPLIED[@]}。
 declare -A APPLIED
+preexisting=0
 while IFS= read -r version; do
   if [[ -n "$version" ]]; then
     APPLIED["$version"]=1
+    preexisting=$((preexisting + 1))
   fi
 done < <(printf 'SELECT version FROM nm_meta.schema_migrations;\n' | query_sql)
 
@@ -83,4 +87,4 @@ if [[ "$seen" -eq 0 ]]; then
   echo "✗ 未找到任何迁移文件（packages/core/migrations/*.sql）" >&2
   exit 1
 fi
-echo "✓ 迁移完成：新应用 $applied_now，跳过 $skipped，账本共 $(( ${#APPLIED[@]} + applied_now )) 条"
+echo "✓ 迁移完成：新应用 $applied_now，跳过 $skipped，账本共 $(( preexisting + applied_now )) 条"
