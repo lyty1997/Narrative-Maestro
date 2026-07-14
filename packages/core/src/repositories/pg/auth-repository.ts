@@ -4,10 +4,10 @@
  */
 import { and, eq, gt } from "drizzle-orm";
 
-import { sessions, users } from "../../db/schema.ts";
+import { sessions, tenantMembers, tenants, users } from "../../db/schema.ts";
 import type { DbTransaction } from "../../db/transaction.ts";
 import type { UserRecord } from "../../domain/records.ts";
-import type { AuthRepository, SessionInsert, UserUpsert } from "../auth-repository.ts";
+import type { AuthRepository, SessionInsert, SessionUserWithTenant, UserUpsert } from "../auth-repository.ts";
 
 export class PgAuthRepository implements AuthRepository {
   constructor(private readonly tx: DbTransaction) {}
@@ -50,24 +50,30 @@ export class PgAuthRepository implements AuthRepository {
     });
   }
 
-  async findSessionUser(sessionToken: string, now: Date): Promise<UserRecord | null> {
-    // join sessions → users，只取未过期（expires > now）那条；显式列投影成扁平 UserRecord。
+  async findSessionUserWithOwnerTenant(
+    sessionToken: string,
+    now: Date
+  ): Promise<SessionUserWithTenant | null> {
+    // 单查询取回「未过期 session 的 user + 其 owner tenant」：
+    //   sessions ⨝ users（INNER，user 必存在）
+    //           ⟕ tenant_members ON userId 且 role='owner'（LEFT，tenant 可能尚未 bootstrap）
+    //           ⟕ tenants ON tenants.id = tenant_members.tenant_id（LEFT）
+    // 选整表对象（user: users / tenant: tenants）而非散列：drizzle 对 LEFT JOIN 的整表选择
+    // 会把 tenant 推断为「整个对象可空」，无 owner tenant 时 row.tenant === null，narrowing 干净。
+    // 唯一索引 tenant_members(user_id) WHERE role='owner' 保证 LEFT JOIN 至多一行，limit(1) 确定。
     const rows = await this.tx
-      .select({
-        id: users.id,
-        name: users.name,
-        email: users.email,
-        emailVerified: users.emailVerified,
-        image: users.image,
-        timezone: users.timezone,
-        createdAt: users.createdAt,
-        updatedAt: users.updatedAt
-      })
+      .select({ user: users, tenant: tenants })
       .from(sessions)
       .innerJoin(users, eq(users.id, sessions.userId))
+      .leftJoin(tenantMembers, and(eq(tenantMembers.userId, users.id), eq(tenantMembers.role, "owner")))
+      .leftJoin(tenants, eq(tenants.id, tenantMembers.tenantId))
       .where(and(eq(sessions.sessionToken, sessionToken), gt(sessions.expires, now)))
       .limit(1);
-    return rows[0] ?? null;
+    const row = rows[0];
+    if (row === undefined) {
+      return null; // session 无效 / 已过期 / user 已删 → 顶层 null（401 语义）
+    }
+    return { user: row.user, tenant: row.tenant };
   }
 
   async deleteSession(sessionToken: string): Promise<void> {

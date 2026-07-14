@@ -536,6 +536,8 @@ interface CommandContext {
 ### 8.4 AuthService.ensureDefaultTenant
 
 > ✅ A.07甲 已实现（2026-06-13，方案甲后端自管 session）。`AuthService`（`services/auth-service.ts`）含 `ensureDefaultTenant` + session 生命周期（`startSession` / `resolveSession` / `endSession`）；全部走 `withSystemTransaction`（sessions/users/tenants 系统池表，登录期无 tenantId）。auth-boundary（apps/api）消费见 `m1-api-contract §1.3a`。
+>
+> 📌 #12（2026-07-14）热路径去重：`ensureDefaultTenant` 的调用点从「`resolveSession` 每请求」移到「`startSession` 登录一次」。`resolveSession` 改用 `AuthRepository.findSessionUserWithOwnerTenant`（`sessions ⨝ users ⟕ tenant_members(owner) ⟕ tenants` 单 join）一次取回 `{user, tenant}`，稳态每个 `/api/v1/*` 请求从 **2 个系统池事务降到 1 个**；仅当 join 命中有效 session 但用户无 owner tenant（老 session / bootstrap 漏跑）时才自愈退回 `ensureDefaultTenant`。故 §8.4 职责本身不变，仅调用时机与热路径读法变化。
 
 职责：
 

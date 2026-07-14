@@ -6,7 +6,7 @@
  * dev-login 写 session，auth-boundary 每请求读 session 验有效性。
  */
 import type { UserId } from "../context.ts";
-import type { UserRecord } from "../domain/records.ts";
+import type { TenantRecord, UserRecord } from "../domain/records.ts";
 
 // dev-login 首次：按 email upsert user（不存在则插入，存在返回现有、不覆盖 name）。
 export interface UserUpsert {
@@ -21,12 +21,20 @@ export interface SessionInsert {
   expires: Date;
 }
 
+// findSessionUserWithOwnerTenant 的产出：有效 session 对应的 user，及其 owner tenant（可能尚未 bootstrap → null）。
+// 顶层返回 null 表示 session 本身无效（不命中 / 已过期 / user 已删）；tenant 为 null 表示 session 有效但缺 owner tenant。
+export interface SessionUserWithTenant {
+  user: UserRecord;
+  tenant: TenantRecord | null;
+}
+
 export interface AuthRepository {
   findUserByEmail(email: string): Promise<UserRecord | null>;
   upsertUserByEmail(input: UserUpsert): Promise<UserRecord>;
   createSession(input: SessionInsert): Promise<void>;
-  // 一次 join 查「未过期 session 对应的 user」：session_token 命中且 expires > now 才返回，否则 null。
-  // auth-boundary 每个 /api/v1/* 请求调用，故合成单查询省往返。
-  findSessionUser(sessionToken: string, now: Date): Promise<UserRecord | null>;
+  // 一次 join 查「未过期 session 对应的 user + 其 owner tenant」：session_token 命中且 expires > now 才返回，否则 null。
+  // owner tenant 用 LEFT JOIN（尚未 bootstrap 时为 null，由 service 层自愈补建）。auth-boundary 每个 /api/v1/* 请求
+  // 调用，稳态一次 join 取回 user+tenant，省掉此前 ensureDefaultTenant 的第二个系统池事务（#12）。
+  findSessionUserWithOwnerTenant(sessionToken: string, now: Date): Promise<SessionUserWithTenant | null>;
   deleteSession(sessionToken: string): Promise<void>;
 }

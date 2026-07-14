@@ -105,6 +105,11 @@ export function createAuthService(deps: Readonly<AuthServiceDeps>): AuthService 
       const user = await deps.withSystemTransaction((sys) =>
         sys.auth.upsertUserByEmail({ id: createUuidV7(), email: input.email, name: input.name })
       );
+      // 默认 tenant bootstrap 放在登录一次（#12）：把此前每个 /api/v1 请求都跑的 ensureDefaultTenant
+      // 前移到这里，之后 resolveSession 的单 join 稳态命中 tenant，热路径省一个系统池事务。
+      // 注意：这是独立事务（非与 upsert/createSession 合并）——ensureDefaultTenant 的并发幂等依赖唯一
+      // 冲突后在「新事务」里重查（PG 里插入失败会 abort 当前事务），合并会破坏该不变量。
+      await ensureDefaultTenant({ id: user.id, name: user.name, email: user.email });
       const sessionToken = genToken();
       const expires = new Date(now().getTime() + deps.sessionTtlMs);
       await deps.withSystemTransaction((sys) =>
@@ -114,12 +119,25 @@ export function createAuthService(deps: Readonly<AuthServiceDeps>): AuthService 
     },
 
     async resolveSession(sessionToken) {
-      const user = await deps.withSystemTransaction((sys) => sys.auth.findSessionUser(sessionToken, now()));
-      if (user === null) {
-        return null;
+      // 单 join 一次取回 user + owner tenant（稳态 1 个系统池事务）。
+      const resolution = await deps.withSystemTransaction((sys) =>
+        sys.auth.findSessionUserWithOwnerTenant(sessionToken, now())
+      );
+      if (resolution === null) {
+        return null; // session 无效 / 过期 / user 已删
       }
-      const tenant = await ensureDefaultTenant({ id: user.id, name: user.name, email: user.email });
-      return { user, tenant };
+      // 稳态：登录时已 bootstrap，join 直接带回 tenant，无需第二个事务。
+      if (resolution.tenant !== null) {
+        return { user: resolution.user, tenant: resolution.tenant };
+      }
+      // 自愈兜底：session 有效但用户尚无 owner tenant（登录前建的老 session / bootstrap 漏跑）
+      // → 退回补建，避免把用户锁在 401 之外（不埋雷：暴露并修复缺口，而非静默失败）。
+      const tenant = await ensureDefaultTenant({
+        id: resolution.user.id,
+        name: resolution.user.name,
+        email: resolution.user.email
+      });
+      return { user: resolution.user, tenant };
     },
 
     endSession(sessionToken) {

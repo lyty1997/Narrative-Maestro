@@ -67,7 +67,9 @@ M1 用 **dev-only 登录** 跑通真实 session cookie、CSRF 与默认 tenant b
 - `Idempotency-Key` 不能替代 CSRF；两者解决的问题不同：前者防重复提交，后者防跨站伪造。
 
 **默认 tenant bootstrap**：
-- 每次解析 session 后，auth-boundary 调 `ensureDefaultTenant(user)`，保证用户至少有一个 owner tenant；走 `withSystemTransaction`（登录期还没 tenantId，无法靠 RLS 查 membership）。
+- bootstrap 在**登录时执行一次**（`startSession` 内调 `ensureDefaultTenant(user)`），保证用户至少有一个 owner tenant；走 `withSystemTransaction`（登录期还没 tenantId，无法靠 RLS 查 membership）。
+- **热路径不重复 bootstrap**（#12）：`resolveSession` 用单条 join（`sessions ⨝ users ⟕ tenant_members(owner) ⟕ tenants`）一次取回 `{user, tenant}`，稳态每个 `/api/v1/*` 请求只需 1 个系统池事务（此前是 `findSessionUser` + `ensureDefaultTenant` 两个）。
+- **自愈兜底**：若 join 命中有效 session 但用户尚无 owner tenant（老 session 或 bootstrap 漏跑），`resolveSession` 退回调 `ensureDefaultTenant` 补建，不锁死用户。
 - 并发首次登录的幂等由唯一索引 `tenant_members(user_id) WHERE role='owner'`（migration 0001）兜底：先查 owner membership，无则插入；并发下第二个插入命中唯一冲突 → 重查返回已建 tenant（即契约所称「等价机制」，无需额外 advisory lock）。
 - 若已存在 owner membership，直接返回该 tenant；若不存在，创建 `tenants` 与 `tenant_members(role=owner)`。
 - 默认 tenant 名称：优先 `{user.name}的工作区`，否则 `{email local-part}的工作区`；名称只作展示，不参与权限判断。
@@ -717,7 +719,7 @@ M1 认证由**后端自管 session**（方案甲，见 §1.3a）：dev-only 登�
 
 **Errors**：`auth.session_expired`。
 
-**Side effects**：调用 `ensureDefaultTenant(user)`；首次登录后若默认 tenant 不存在，幂等创建默认 tenant 与 owner membership；重复调用不得创建第二个 tenant。
+**Side effects**：无（稳态）。默认 tenant 已在登录（`startSession`）时 bootstrap，`resolveSession` 走单 join 直接读回；仅当 join 命中有效 session 但用户尚无 owner tenant 时才自愈调 `ensureDefaultTenant(user)` 幂等补建（不创建第二个 tenant）。详见 §1.3a「默认 tenant bootstrap」。
 
 ### 7.2 Projects
 
