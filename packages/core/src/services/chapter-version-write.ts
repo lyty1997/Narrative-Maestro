@@ -1,0 +1,262 @@
+/**
+ * 章节写链核心（#41）：写链依赖/契约类型 + createChapter + publish/revert 共享的版本写机制。
+ *
+ * publish（A.11-P3 / §8.3）与 revert（A.11-P5 / §6）是同一形状的「版本写」——UoW（外部副作用钩子 commit +
+ * tx2 原子写 git_ref + chapter_versions + 事件）——共同骨架收在 buildVersionTx2Handler + buildVersionUowOptions，
+ * 差异用 VersionWritePlan 策略注入。两操作各自的钩子体（读+预校验+gitea I/O，语义分歧大）分别落在 chapter-publish.ts /
+ * chapter-revert.ts，由 facade 组合；本文件**不** import 那两文件，保依赖单向无环。跨存储一致性模型见 chapter-publish-spec §3.5。
+ */
+import { createUuidV7 } from "@narrative-maestro/shared";
+import type { ErrorCode } from "@narrative-maestro/shared";
+
+import type { ChapterId, CommandContext, RequestContext, TenantContext } from "../context.ts";
+import type {
+  ExternalEffectFn,
+  IdempotentOutcome,
+  IdempotentUowOptionsWithEffect,
+  TenantDb,
+  WithIdempotentUnitOfWork,
+  WithTenantTransaction
+} from "../db/transaction.ts";
+import type {
+  CreateChapterCommand,
+  PublishChapterCommand,
+  RevertChapterCommand
+} from "../domain/commands.ts";
+import type { ChapterRecord, ChapterVersionRecord } from "../domain/records.ts";
+import { DomainError } from "../errors.ts";
+import type { ChapterVersionSource } from "../repositories/chapter-version-repository.ts";
+import {
+  applySubmitForReview,
+  type ChapterPublishResult,
+  type VersionEffect
+} from "./chapter-service-support.ts";
+import { translateRepositoryConflict } from "./conflict-translation.ts";
+import type { GitContentStore } from "./git-content-store.ts";
+import { computeRequestHash } from "./request-hash.ts";
+
+// publish 外部副作用钩子产出 = 共同字段 VersionEffect（publish 无额外字段）。
+export type PublishEffect = VersionEffect;
+
+// revert 外部副作用钩子产出 = 共同字段 + revert 专属 fromGitRef（写 chapter.reverted.from_git_ref 留痕）。
+export interface RevertEffect extends VersionEffect {
+  fromGitRef: string | null; // revert 前的 chapters.git_ref（事件 from_git_ref；当前无发布版本时为 null）
+}
+
+// 写链依赖（facade 的 ChapterServiceDeps 是其超集，结构兼容直接传入）。chapter-publish.ts / chapter-revert.ts 共用。
+export interface ChapterWriteDeps {
+  readonly withTenantTransaction: WithTenantTransaction;
+  readonly withIdempotentUnitOfWork: WithIdempotentUnitOfWork;
+  // 章节正文读/幂等提交端口（A.11-P2）：publish/revert 钩子注入真 GiteaClient。
+  readonly gitContentStore: GitContentStore;
+  // domain ChapterRecord → JSON-safe 资源快照（createChapter 用；core 不 import wire DTO）。
+  readonly toChapterSnapshot: (chapter: ChapterRecord) => unknown;
+  // publish/revert 结果 → ChapterVersionResource 快照（幂等重放与首次响应用同一份映射）。
+  readonly toChapterVersionSnapshot: (result: ChapterPublishResult) => unknown;
+}
+
+// 写方法组（facade 的 ChapterService 继承本接口 → 保证签名不漂移）。
+export interface ChapterWriteMethods {
+  // 创建章节：校验 project 属租户 → UoW 内写 chapters + append chapter.created；返回 IdempotentOutcome。
+  createChapter(
+    ctx: TenantContext,
+    requestContext: RequestContext,
+    command: CreateChapterCommand,
+    opts: CommandContext
+  ): Promise<IdempotentOutcome<ChapterRecord>>;
+  // 发布：把 L2 草稿提交为正式版本（A.11 §4）。钩子内 Gitea commit + 预校验三锁，tx2 原子写
+  // publishGitRef + chapter_versions + chapter.published（+ submit_for_review 时迁 REVIEWING）。成功统一 201。
+  publish(
+    ctx: TenantContext,
+    requestContext: RequestContext,
+    command: PublishChapterCommand,
+    opts: CommandContext
+  ): Promise<IdempotentOutcome<ChapterPublishResult>>;
+  // 回退（A.11-P5 / §6）：把 targetSha 历史版本正文作为新前向 commit 重提（非 git reset）。钩子内取目标正文 +
+  // 预校验主行 revision，tx2 用 revertGitRef（仅主行锁、**不碰草稿**）+ chapter_versions(source=revert) + chapter.reverted。成功统一 201。
+  revert(
+    ctx: TenantContext,
+    requestContext: RequestContext,
+    command: RevertChapterCommand,
+    opts: CommandContext
+  ): Promise<IdempotentOutcome<ChapterPublishResult>>;
+}
+
+// publish / revert 共享的 UoW 选项骨架（code review #12）：两者出参同形 ChapterVersionResource、成功统一 201
+//（§4.3 单一固定值）、资源类型 chapter_version、用事务外预生成的 versionId 作 resourceId、同一份 toChapterVersionSnapshot。
+// 抽出骨架避免两处复制这 7 个字段——漏改一处（如只在 publish 改 successStatus）会让 publish / revert 的幂等快照口径悄悄漂移。
+// E = 外部副作用钩子产出类型（PublishEffect / RevertEffect）。返回 WithEffect 变体（而非条件类型）：本 helper 恒提供
+// externalEffect，且泛型 E 未解析时对象字面量无法赋给条件类型（inference into conditional 退化，#26）——直接用有钩子变体既精确又避坑。
+export function buildVersionUowOptions<E>(args: {
+  readonly opts: CommandContext;
+  readonly requestHash: string;
+  readonly versionId: string;
+  readonly toSnapshot: (result: ChapterPublishResult) => unknown;
+  readonly externalEffect: ExternalEffectFn<E>;
+}): IdempotentUowOptionsWithEffect<ChapterPublishResult, E> {
+  return {
+    operationType: args.opts.operationType,
+    idempotencyKey: args.opts.idempotencyKey,
+    requestHash: args.requestHash,
+    successStatus: 201,
+    resourceType: "chapter_version",
+    resourceId: args.versionId,
+    toSnapshot: args.toSnapshot,
+    externalEffect: args.externalEffect
+  };
+}
+
+// publish/revert 的分流策略（差异注入点）。buildVersionTx2Handler 只依赖 VersionEffect 的共同字段编排 tx2 骨架，
+// 5 处操作特有逻辑由本 plan 提供（钩子体本身在 chapter-publish.ts / chapter-revert.ts 各自实现后填入 externalEffect）。
+export interface VersionWritePlan<E extends VersionEffect> {
+  // 外部副作用钩子整体由 plan 提供（读+预校验+gitea I/O 的错误语义 publish/revert 不同——publish 读在独立 PG 事务
+  // 纯 final 预校验、revert 取目标正文属 retryable 面——不强行合并）。
+  readonly externalEffect: ExternalEffectFn<E>;
+  // tx2 短路（reused 且版本行已存在）：对主行/草稿的处理，返回给 applySubmitForReview 的章节现状。
+  //   publish → clearPublishedDraft（清 L2 草稿，D10）；revert → requireVisibleChapter（**不碰草稿**，§6.1）。
+  readonly onReusedExisting: (tx: TenantDb, effect: E) => Promise<ChapterRecord>;
+  // tx2 step1 写 git_ref（乐观锁）：命中返回更新后章节；未命中（预校验后被真并发改写）实现内部抛对应 final 409。
+  //   publish → publishGitRef 三锁 + 未命中再读现状分类；revert → revertGitRef 单锁 + 未命中 revision_conflict。
+  readonly applyGitRef: (tx: TenantDb, effect: E) => Promise<ChapterRecord>;
+  // tx2 step2 insertVersion 的 source + git_ref 唯一冲突翻译成的 domainCode（conflictCode 恒为 git_ref_conflict）。
+  readonly versionSource: ChapterVersionSource;
+  readonly insertConflictDomainCode: ErrorCode;
+  // tx2 step3 append 事件（kind + payload 差异）。闭包内自带 ctx/command/opts/requestContext。
+  // 返回 Promise<unknown>：append 产出 EventStoreRecord，但编排层只 await、不使用其结果（Promise<void> 会因
+  // void 在 Promise 内为不变位而拒 Promise<EventStoreRecord>，故用 unknown 承接「完成即可、结果不用」）。
+  readonly appendEvent: (tx: TenantDb, effect: E) => Promise<unknown>;
+}
+
+// publish/revert 共享的 tx2 原子写骨架（#41）：短路 → 写 git_ref → insertVersion → 事件 → submit_for_review，
+// 差异经 plan 注入，使「短路清草稿与否」「三锁/单锁」「事件 kind/payload」「version source」单源，杜绝改一处漏另一处的漂移。
+// 只产出 tx2 handler、不自己调 withIdempotentUnitOfWork：UoW 的 options 参数是条件类型 IdempotentUowOptions<R,E>，
+// 泛型 E 未解析时条件类型悬着、WithEffect 变体不可赋（#26 的 inference-into-conditional 退化）；故由 publish/revert
+// 各自用**具体 E**（PublishEffect/RevertEffect）直接调 withIdempotentUnitOfWork（条件类型即解析），本函数只管共享的 tx2 编排。
+export function buildVersionTx2Handler<E extends VersionEffect>(
+  ctx: TenantContext,
+  requestContext: RequestContext,
+  params: {
+    readonly versionId: string;
+    readonly chapterId: ChapterId;
+    readonly commitMessage: string;
+    readonly submitForReview: boolean;
+    readonly plan: VersionWritePlan<E>;
+  }
+): (tx: TenantDb, effect: E) => Promise<ChapterPublishResult> {
+  const { versionId, chapterId, commitMessage, submitForReview, plan } = params;
+  // ── tx2：业务原子写（§4.2 / §6.1）。effect = 钩子产出 ──
+  return async (tx, effect) => {
+    // step0 无变化短路（D10 / review #1）：reused 且版本行已存在 → 不新增版本/事件，按操作语义收口后返回既有版本。
+    if (effect.reused) {
+      const existing = await tx.chapterVersions.findByGitRef(chapterId, effect.sha);
+      if (existing !== null) {
+        const chapter = await plan.onReusedExisting(tx, effect);
+        // 无变化也要兑现 submit_for_review 迁移（否则「点了重新提交审核却没进审核流」静默失败，review P1）。
+        const finalChapter = await applySubmitForReview({
+          tx,
+          ctx,
+          requestContext,
+          chapter,
+          submitForReview,
+          projectId: effect.projectId
+        });
+        return { chapter: finalChapter, version: existing, commitMessage };
+      }
+      // reused 但无版本行 → §3.5-③ 崩溃自愈：复用 SHA 正常补登版本行 + 事件，落入 step1–4。
+    }
+    // step1 写 git_ref（乐观锁；命中返回更新后主行，未命中由 plan 抛 final 409，残留 commit 交对账）。
+    const updated = await plan.applyGitRef(tx, effect);
+    // step2 insertVersion（append-only；note=null：commit message 另存事件/Gitea）。唯一约束
+    //（tenant,project,chapter,git_ref）撞车（并发自愈竞态）→ 翻成 final 409，避免冒泡成未分类 500（review P2）。
+    let version: ChapterVersionRecord;
+    try {
+      version = await tx.chapterVersions.insertVersion({
+        id: versionId,
+        tenantId: ctx.tenantId,
+        projectId: effect.projectId,
+        chapterId,
+        gitRef: effect.sha,
+        source: plan.versionSource,
+        note: null,
+        createdByUserId: ctx.userId
+      });
+    } catch (err) {
+      translateRepositoryConflict(err, "chapter.git_ref_conflict", plan.insertConflictDomainCode, {
+        chapter_id: chapterId
+      });
+      throw err;
+    }
+    // step3 append 事件（与业务行同事务原子，§7.2）。
+    await plan.appendEvent(tx, effect);
+    // step4 submit_for_review 迁移（与短路分支共用 helper）。
+    const finalChapter = await applySubmitForReview({
+      tx,
+      ctx,
+      requestContext,
+      chapter: updated,
+      submitForReview,
+      projectId: effect.projectId
+    });
+    return { chapter: finalChapter, version, commitMessage };
+  };
+}
+
+// 创建章节（§8.2）：校验父项目属租户 → UoW 单事务写 chapters + append chapter.created。
+// 与 publish/revert 的版本写不同（无 Gitea 副作用、无版本行），故不走 buildVersionTx2Handler，独立实现。
+export function createChapterOp(
+  deps: Readonly<ChapterWriteDeps>,
+  ctx: TenantContext,
+  requestContext: RequestContext,
+  command: Readonly<CreateChapterCommand>,
+  opts: CommandContext
+): Promise<IdempotentOutcome<ChapterRecord>> {
+  const chapterId = createUuidV7();
+  const requestHash = computeRequestHash(opts.operationType, command);
+  return deps.withIdempotentUnitOfWork(
+    ctx,
+    {
+      operationType: opts.operationType,
+      idempotencyKey: opts.idempotencyKey,
+      requestHash,
+      successStatus: 201,
+      resourceType: "chapter",
+      resourceId: chapterId,
+      toSnapshot: deps.toChapterSnapshot
+    },
+    async (tx) => {
+      // 校验父项目属当前 tenant（RLS + service 双保险）：不存在 / 软删 / 跨租户 RLS 返 null → project.not_found。
+      const project = await tx.projects.findProjectById(command.projectId);
+      if (project?.deletedAt !== null) {
+        throw new DomainError("project.not_found", { params: { project_id: command.projectId } });
+      }
+      let chapter: ChapterRecord;
+      try {
+        chapter = await tx.chapters.insertChapter({
+          id: chapterId,
+          tenantId: ctx.tenantId,
+          projectId: command.projectId,
+          volumeId: command.volumeId ?? null,
+          chapterNumber: command.chapterNumber,
+          title: command.title
+        });
+      } catch (err) {
+        // 章节号唯一冲突（repo 稳定码）→ domain 终态错误（final）：同 key+hash 重放原 409；非该冲突码则原样上抛。
+        translateRepositoryConflict(err, "chapter.number_conflict", "chapter.number_conflict", {
+          chapter_number: command.chapterNumber
+        });
+        throw err;
+      }
+      await tx.eventStore.append({
+        tenantId: ctx.tenantId,
+        projectId: command.projectId,
+        kind: "chapter.created",
+        actorType: "user",
+        actorId: ctx.userId,
+        entityRef: { kind: "chapter", id: chapterId },
+        payload: { title: command.title, chapter_number: command.chapterNumber },
+        traceId: requestContext.traceId
+      });
+      return chapter;
+    }
+  );
+}

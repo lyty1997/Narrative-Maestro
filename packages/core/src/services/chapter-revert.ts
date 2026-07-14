@@ -1,0 +1,173 @@
+/**
+ * 章节 revert 操作（A.11-P5 / §6）（#41 从 chapter-service.ts 抽出，与 publish 分文件）。
+ *
+ * revert ≠ git reset（D6）：把 targetSha 历史版本正文作为**新前向 commit** 重提 → 新 SHA + chapter.reverted。
+ * 钩子内读 + 预校验主行 revision（revert 错误面仅 revision_conflict，不碰草稿锁）+ 取目标正文 + Gitea commit；
+ * tx2（共享 buildVersionTx2Handler）用 revertGitRef（仅主行锁、**不碰草稿**，与 publish 的 D10 关键区别）+
+ * chapter_versions(source=revert) + chapter.reverted。差异经 VersionWritePlan 注入，共享骨架见 chapter-version-write.ts。
+ */
+import { createUuidV7 } from "@narrative-maestro/shared";
+
+import type { CommandContext, RequestContext, TenantContext } from "../context.ts";
+import type { IdempotentOutcome } from "../db/transaction.ts";
+import type { RevertChapterCommand } from "../domain/commands.ts";
+import { DomainError } from "../errors.ts";
+import {
+  buildChapterFilePath,
+  buildCommitAuthor,
+  type ChapterPublishResult,
+  chapterTransitionAllowed,
+  commitAndMeasureChange,
+  requireOwningProject,
+  requireVisibleChapter
+} from "./chapter-service-support.ts";
+import {
+  buildVersionTx2Handler,
+  buildVersionUowOptions,
+  type ChapterWriteDeps,
+  type RevertEffect,
+  type VersionWritePlan
+} from "./chapter-version-write.ts";
+import { sha256Hex } from "./content-hash.ts";
+import type { GetFileResult } from "./git-content-store.ts";
+import { computeRequestHash } from "./request-hash.ts";
+
+export function revertChapter(
+  deps: Readonly<ChapterWriteDeps>,
+  ctx: TenantContext,
+  requestContext: RequestContext,
+  command: Readonly<RevertChapterCommand>,
+  opts: CommandContext
+): Promise<IdempotentOutcome<ChapterPublishResult>> {
+  // 版本行主键事务外预生成（同 publish）；无变化短路返回既有版本（id≠versionId，但 resourceId 仅审计不影响 replay）。
+  const versionId = createUuidV7();
+  const requestHash = computeRequestHash(opts.operationType, command);
+  const plan: VersionWritePlan<RevertEffect> = {
+    // ── 外部副作用钩子（§6.1）：读 + 预校验主行 revision + 取目标正文 + commitFile ──
+    externalEffect: async (effectCtx) => {
+      // ① 读 + 预校验（只读短事务）：仅校主行 revision（revert 错误面只含 revision_conflict，不碰草稿锁）。
+      const read = await deps.withTenantTransaction(effectCtx, async (tx) => {
+        const chapter = await requireVisibleChapter(tx, command.chapterId);
+        if (chapter.revision !== command.chapterRevision) {
+          // commit 前拒（无 Gitea 孤儿）；revert 唯一冲突类型。
+          throw new DomainError("chapter.revision_conflict", {
+            params: { chapter_id: command.chapterId }
+          });
+        }
+        // submit_for_review 状态前置也在 commit 前校验（同 publish §3.5-①）：非法迁移在此拒，避免 commit 后才发现产生孤儿。
+        if (command.submitForReview && !chapterTransitionAllowed(chapter.status, "REVIEWING")) {
+          throw new DomainError("chapter.invalid_transition", {
+            params: { from_status: chapter.status, to_status: "REVIEWING" }
+          });
+        }
+        const project = await requireOwningProject(tx, chapter.projectId, command.chapterId);
+        return {
+          projectId: chapter.projectId,
+          gitRepoPath: project.gitRepoPath,
+          chapterNumber: chapter.chapterNumber,
+          fromGitRef: chapter.gitRef // revert 前的发布线 SHA（事件 from_git_ref 留痕；无发布版本时 null）
+        };
+      });
+      const filePath = buildChapterFilePath(read.chapterNumber);
+      // ② 取目标版本正文（getFile by targetSha）：与 commit 同属「副作用可能已发生」的 retryable 面（idempotencyFinal:false）——
+      // 不同于 publish 的 read 阶段（独立 PG 事务、纯 final 预校验），故此处单独 retryable 包装、**不用 callGitea**（那是 final）。
+      // null（404）= 目标版本不存在 → version_not_found（commit 前拒）。注：此读取「目标版本正文」，与 commit 内部读的 HEAD 是两个不同 ref，不可省。
+      let target: GetFileResult | null;
+      try {
+        target = await deps.gitContentStore.getFile(read.gitRepoPath, filePath, command.targetSha);
+      } catch (err) {
+        if (err instanceof DomainError) throw err;
+        throw new DomainError("gitea.unavailable", {
+          idempotencyFinal: false,
+          message: "Gitea 提交 / 读取失败（revert）",
+          cause: err
+        });
+      }
+      if (target === null) {
+        throw new DomainError("gitea.version_not_found", {
+          params: { chapter_id: command.chapterId, sha: command.targetSha }
+        });
+      }
+      // ③ content_hash(目标正文)；④ commitFile + change_size（把目标正文作为新前向 commit 重提；== 当前 HEAD → reused）。
+      const contentHash = sha256Hex(target.content);
+      const measure = await commitAndMeasureChange(deps.gitContentStore, {
+        gitRepoPath: read.gitRepoPath,
+        filePath,
+        content: target.content,
+        contentHash,
+        message: command.commitMessage,
+        author: buildCommitAuthor(effectCtx),
+        failureMessage: "Gitea 提交 / 读取失败（revert）"
+      });
+      return {
+        sha: measure.sha,
+        reused: measure.reused,
+        contentHash,
+        changeSize: measure.changeSize,
+        projectId: read.projectId,
+        fromGitRef: read.fromGitRef
+      };
+    },
+    // 短路：**不 clearPublishedDraft**——revert 操作已发布正文线，与草稿正交，绝不动草稿（与 publish 的 D10 关键区别）。
+    // 读现状章节（revision 未变）供 submit_for_review 用。
+    onReusedExisting: (tx) => requireVisibleChapter(tx, command.chapterId),
+    // step1 revertGitRef：仅主行 revision 锁，set git_ref + revision+1，不碰草稿（§6.3）；未命中 → final revision_conflict，残留 commit 交对账。
+    applyGitRef: async (tx, effect) => {
+      const reverted = await tx.chapters.revertGitRef({
+        chapterId: command.chapterId,
+        gitRef: effect.sha,
+        expectedRevision: command.chapterRevision
+      });
+      if (reverted === null) {
+        // revert 只有 revision 一把锁，直接 revision_conflict（无需像 publish 再读现状区分三类）。
+        throw new DomainError("chapter.revision_conflict", {
+          params: { chapter_id: command.chapterId }
+        });
+      }
+      return reverted;
+    },
+    versionSource: "revert", // source=revert（回退新 commit）
+    // git_ref 唯一冲突：revert 错误面**不含** git_ref_conflict（§6.1）。revertGitRef 主行锁已串行化 → 正确运行下不可达
+    //（纯防御）；翻成 revision_conflict 终态（客户端 refetch），不外露 git_ref_conflict（故 conflictCode≠domainCode）。
+    insertConflictDomainCode: "chapter.revision_conflict",
+    // step3 append chapter.reverted（同构 + revert 专属 target_sha/from_git_ref，§6.2）。
+    appendEvent: (tx, effect) =>
+      tx.eventStore.append({
+        tenantId: ctx.tenantId,
+        projectId: effect.projectId,
+        kind: "chapter.reverted",
+        actorType: "user",
+        actorId: ctx.userId,
+        entityRef: { kind: "chapter", id: command.chapterId },
+        gitRef: effect.sha,
+        payload: {
+          git_ref: effect.sha,
+          target_sha: command.targetSha,
+          from_git_ref: effect.fromGitRef,
+          idempotency_key: opts.idempotencyKey,
+          commit_message: command.commitMessage,
+          content_hash: effect.contentHash,
+          change_size: effect.changeSize
+        },
+        traceId: requestContext.traceId
+      })
+  };
+  // 具体 E=RevertEffect 直接调 UoW（条件类型即解析）。
+  return deps.withIdempotentUnitOfWork<ChapterPublishResult, RevertEffect>(
+    ctx,
+    buildVersionUowOptions<RevertEffect>({
+      opts,
+      requestHash,
+      versionId,
+      toSnapshot: deps.toChapterVersionSnapshot,
+      externalEffect: plan.externalEffect
+    }),
+    buildVersionTx2Handler<RevertEffect>(ctx, requestContext, {
+      versionId,
+      chapterId: command.chapterId,
+      commitMessage: command.commitMessage,
+      submitForReview: command.submitForReview,
+      plan
+    })
+  );
+}
