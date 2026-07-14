@@ -2832,3 +2832,25 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **遗留**：四 commit 在 dev（本地），push origin/dev 观察 CI 后关闭 #26/#27/#28；dev 领先 main 四批（#8 已随 #64 入 main；#14/#15/#26/#27/#28 待本次 dev→main 发布 PR 一并入 main）。#9(CSRF 等前端)/#11(volumeId M2)、P0 簇 #30-#35 仍开。
 
 > 📌 收官（同日）：本批经发布 PR **#65** squash 入 `main`（merge `b31d7694`，main CI run `29273890791` 全绿），#14/#15/#26/#27/#28 均已关闭并贴证据评论。#63/#64 squash 造成的 dev↔main 分叉（仅 append-only 文档冲突）经 `merge origin/main` 回 dev（`c2ee685`，内容 no-op、记录 main 为第二父）消除。另注：**#36「迁移 runner 多文件化」部分已随 #28 的 `db-migrate.sh`/`db-rollback.sh` 目录遍历落地**，只剩「迁移台账表」未做，#36 保持 open。
+
+## 2026-07-14 — #31 DB 连接池加固收口（连接事件走 logger + statement_timeout 双池分档）
+
+**主题**：清 P0 生产就绪簇里的 #31。承 `a60ccff`（超时/回收/GUC 硬上限，已在 main）补齐剩余三项验收；`c651954`（`fix(data)`）落 dev。
+
+**关键认知修正——issue 原文按 node-postgres 心智写，本项目实为 postgres.js**
+- **无 `pool.on('error')` 事件**。连接错误实际去向：在途查询被强杀 → reject 到调用方 → service → `onError` 记 error（既有路径）；空闲连接被强杀 → postgres.js 内部透明重连（**无进程崩溃风险**，不像 node-postgres unhandled `'error'` 会崩进程）。故 criterion 2 落为**可见性**而非新增 pool error 事件。
+- 源码实证：`src/index.js:425` 用户回调 `options.onclose(c.id)` 只收 connId、error 被内部消费；`connection.js:915` `onnotice(parseError(x))` 只在收 NoticeResponse 时触发（连接终止是 ErrorResponse/socket close，不触发 onnotice）。
+
+**改动（4 文件 + 2 测试 + 文档）**
+- **验收项2 连接事件走 logger**：新增 `DbClientLogger` 端口（core 不依赖 pino；apps/api 用 rootLogger 适配注入）。`createPoolEventHandlers`：`onnotice` 从 `()=>{}`（静默吞一切）改为放行 severity≥WARNING（V 字段，回退本地化 S）到 warn——**修掉原本埋掉 PG 警告的雷**；`onclose` 记 debug 连接生命周期（拿不到关闭原因，不谎报 error）。
+- **验收项3 statement_timeout 分档**：`DbPoolTimeouts` 加 `systemStatementTimeoutMs`（默认 5min），app 池用严格 `statementTimeoutMs`（30s）/ system 池用宽松值——维护/bootstrap/长任务（对账 sweeper #37）落 system 池不被业务 30s 砍。确认 `meteredLlmCall` 不跨 LLM HTTP 持事务，故分档落**双池角色**而非 per-tx `SET LOCAL`（避免过度工程）。env 加 `DB_SYSTEM_STATEMENT_TIMEOUT_MS`。`idle_in_transaction_session_timeout` 两池同 60s（谁都不该开着事务空转持锁）。
+- **验收项4 真 PG 验证**：`tests/db-integration/db-pool-hardening.test.ts`——慢查询触发 57014 + 连接归还（`max=1` 证不拖垮池）/ 双池分档行为 / onnotice 端到端 wiring（`RAISE WARNING`→注入 logger.warn，守接线回归）/ idle-in-tx 事务中止 + 宽 idle 对照钉因果。快线 `tests/core/db/pool-event-handlers.test.ts` 补 severity 过滤单测。docs `repository-and-transaction-contract.md` 补 §5.4。
+
+**对抗复核**（4 视角 workflow：review → 逐条 REFUTE-default 验证，7 agent）：correctness/postgres-api **零发现**；3 CONFIRMED 全收敛——
+- **[MEDIUM 诚实]** container.ts 注释笼统写「连接被后端强杀…可见」归因 onnotice/onclose，但 onnotice 不应连接终止、onclose 记 debug 在 prod info 级被吞，与 docs/client.ts 诚实叙述自相矛盾 → 改诚实版（分事件点明可见性边界，在途强杀走既有 onError）。
+- **[MEDIUM 测试]** onnotice 端到端 wiring 零覆盖（纯函数单测走不到 buildOptions→postgres()；集成用 NOOP logger 且不触发 notice），删 `onnotice: handlers.onnotice` CI 仍全绿 → 补 RAISE WARNING wiring 测试。
+- **[LOW 测试]** idle-in-tx 旋钮无运行时测试（回归保护对称性缺口）→ 补 25P03/连接终止 + 对照用例（实测超时发生在事务空闲瞬间，postgres.js surface 的是 `CONNECTION_CLOSED` 非 25P03，故断言用 `.rejects.toThrow()` + 宽 idle 对照钉因果）。
+
+**验证**：`pnpm verify` **175 passed**（+12）；`pnpm test:db` **115 passed**（+4）；dev CI run `29297905524` success。#31 关闭并贴证据评论。
+
+**遗留**：`c651954` 在 dev，随下一发布 PR 入 main（`Closes #31` 在 dev 不自动生效）。P0 生产就绪簇剩 #30(容器化)/#32(readyz)/#33(生产登录·需设计)/#34(部署外壳)/#35(备份)；轻量自足剩 #13(NODE_ENV fail-open)/#12(resolveSession 每请求 ensureDefaultTenant)/#46(env zod)；#36 迁移台账表仍 open。
