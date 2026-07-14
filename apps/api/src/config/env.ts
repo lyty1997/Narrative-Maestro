@@ -13,7 +13,13 @@ const BoolFromEnv = z
 
 const EnvSchema = z
   .object({
-    NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
+    // #13 fail-closed：NODE_ENV 必填、无默认值。缺失或拼写错值（prod/staging 等）一律触发 z.enum 校验失败
+    // → server.ts loadConfigOrExit 打印后 process.exit(1)，绝不静默回落 "development"。否则生产漏设 NODE_ENV
+    // 会让 isProduction=false → cookie 无 Secure（明文 HTTP 可截获）+ 下方 dev-login 生产硬断言被架空。
+    NODE_ENV: z.enum(["development", "test", "production"], {
+      error:
+        "必须显式设置 NODE_ENV=development|test|production（#13：不再默认 development，防生产 fail-open）"
+    }),
     AUTH_DEV_CREDENTIALS_ENABLED: BoolFromEnv,
     DEV_AUTH_EMAIL: z.email().optional(),
     DEV_AUTH_PASSWORD: z.string().min(1).optional(),

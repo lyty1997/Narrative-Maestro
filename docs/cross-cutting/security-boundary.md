@@ -200,6 +200,8 @@ return { allowed, math.floor(tokens), retry }
 
 **评估点**：`/api/auth/*`（含 `/dev-login` 与新增 `/register`）**未挂 csrfProtection**——这些是 POST 状态改变端点，当前只靠 `SameSite=Lax` 防跨站。M1 决策：登录/注册类端点**依赖 `SameSite=Lax` + §5 认证档限流**兜住（Lax 已阻止跨站表单自动 POST 带 cookie，且注册前本无 session 可劫持）；是否给登录端也加 CSRF 留作 M2 评估项。cookie 保持 `httpOnly`（防 XSS 读取）+ 生产强制 `Secure`。
 
+**NODE_ENV fail-closed（#13）**：cookie `Secure`（本节）与 §3.1 的 dev-login 生产禁令都从 `isProduction = NODE_ENV === "production"` 派生。为杜绝「生产漏设 NODE_ENV → 静默回落 `development` → cookie 非 Secure（明文 HTTP 可截获）+ 硬断言被架空、dev-login 可达」这条 fail-open，`NODE_ENV` 在 `config/env.ts` 改为**必填、无默认值**：缺失即 `z.enum` 校验失败 → `server.ts` `loadConfigOrExit` 打印后 `process.exit(1)`，绝不带病启动。`z.enum(["development","test","production"])` 同时拒绝拼写错值（`prod`/`staging` 等 → 启动失败）——即误配置一律 fail-closed（拒启动），而非 fail-open（不安全态运行）。代价：所有部署与本地开发都必须**显式声明** `NODE_ENV`；本地在 `.env` 写 `NODE_ENV=development`（`.env.example` 已含），CI/测试均已显式传 `NODE_ENV`，故不受影响。
+
 ## 7. 网络暴露面
 
 **最小暴露原则**（与 [`deployment-and-operations.md`](./deployment-and-operations.md) §2/§5 同步）：
