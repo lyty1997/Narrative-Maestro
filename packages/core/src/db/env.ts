@@ -35,6 +35,8 @@ export const DbEnvSchema = z.object({
   DB_IDLE_TIMEOUT_SEC: z.coerce.number().int().positive().max(3600).optional(),
   DB_MAX_LIFETIME_SEC: z.coerce.number().int().positive().max(86_400).optional(),
   DB_STATEMENT_TIMEOUT_MS: z.coerce.number().int().positive().max(600_000).optional(),
+  // system 池（维护 / bootstrap / 长任务）的 statement_timeout：与业务 app 池分档，长任务不被 30s 砍（#31）。
+  DB_SYSTEM_STATEMENT_TIMEOUT_MS: z.coerce.number().int().positive().max(600_000).optional(),
   DB_IDLE_IN_TX_TIMEOUT_MS: z.coerce.number().int().positive().max(600_000).optional()
 });
 
@@ -53,6 +55,7 @@ export function loadDbPoolConfigFromEnv(source: Readonly<Record<string, string |
     DB_IDLE_TIMEOUT_SEC: source["DB_IDLE_TIMEOUT_SEC"],
     DB_MAX_LIFETIME_SEC: source["DB_MAX_LIFETIME_SEC"],
     DB_STATEMENT_TIMEOUT_MS: source["DB_STATEMENT_TIMEOUT_MS"],
+    DB_SYSTEM_STATEMENT_TIMEOUT_MS: source["DB_SYSTEM_STATEMENT_TIMEOUT_MS"],
     DB_IDLE_IN_TX_TIMEOUT_MS: source["DB_IDLE_IN_TX_TIMEOUT_MS"]
   });
   // 只收集「env 里确实给了」的覆盖项，构成 Partial；缺省项留给 client.ts 的默认值。
@@ -62,6 +65,9 @@ export function loadDbPoolConfigFromEnv(source: Readonly<Record<string, string |
     ...(env.DB_IDLE_TIMEOUT_SEC !== undefined ? { idleTimeoutSec: env.DB_IDLE_TIMEOUT_SEC } : {}),
     ...(env.DB_MAX_LIFETIME_SEC !== undefined ? { maxLifetimeSec: env.DB_MAX_LIFETIME_SEC } : {}),
     ...(env.DB_STATEMENT_TIMEOUT_MS !== undefined ? { statementTimeoutMs: env.DB_STATEMENT_TIMEOUT_MS } : {}),
+    ...(env.DB_SYSTEM_STATEMENT_TIMEOUT_MS !== undefined
+      ? { systemStatementTimeoutMs: env.DB_SYSTEM_STATEMENT_TIMEOUT_MS }
+      : {}),
     ...(env.DB_IDLE_IN_TX_TIMEOUT_MS !== undefined
       ? { idleInTransactionTimeoutMs: env.DB_IDLE_IN_TX_TIMEOUT_MS }
       : {})

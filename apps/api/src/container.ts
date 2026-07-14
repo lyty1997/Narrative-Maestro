@@ -19,7 +19,13 @@ import {
   loadDbPoolConfigFromEnv,
   loadGiteaConfigFromEnv
 } from "@narrative-maestro/core";
-import type { AuthService, ChapterService, DbClient, ProjectService } from "@narrative-maestro/core";
+import type {
+  AuthService,
+  ChapterService,
+  DbClient,
+  DbClientLogger,
+  ProjectService
+} from "@narrative-maestro/core";
 
 import type { AppConfig } from "./config/env.ts";
 import { rootLogger } from "./lib/logger.ts";
@@ -37,7 +43,21 @@ export async function buildContainer(
   config: Readonly<AppConfig>,
   envSource: Readonly<Record<string, string | undefined>>
 ): Promise<Container> {
-  const dbClient = await createDbClient(loadDbPoolConfigFromEnv(envSource));
+  // 把 pino rootLogger 适配成 core 的 DbClientLogger 端口（core 不依赖 pino）。两条连接事件经此落结构化日志，
+  // 各自可见性边界不同（诚实版，不谎报「强杀必可见」）：
+  //   - onnotice(severity≥WARNING) → warn：PG 端警告/错误**通知**可见（修正原 onnotice:()=>{} 静默吞警告）。
+  //   - onclose(connId) → debug：连接回收/重连的低信号生命周期。空闲连接被后端强杀/网络抖动时 postgres.js
+  //     内部透明重连、仅此 debug 留痕（默认 LOG_LEVEL=info 不打）；正在执行的查询被强杀/断链的错误另经
+  //     query reject → service → onError 记 error 可见，不在本路径（#31 可见性加固）。
+  const dbLogger: DbClientLogger = {
+    debug: (obj, msg) => {
+      rootLogger.debug(obj, msg);
+    },
+    warn: (obj, msg) => {
+      rootLogger.warn(obj, msg);
+    }
+  };
+  const dbClient = await createDbClient(loadDbPoolConfigFromEnv(envSource), { logger: dbLogger });
   const tx = createPgTransactions({ client: dbClient, buildTenantDb, buildSystemDb });
   const { withIdempotentUnitOfWork } = createIdempotentUnitOfWork({
     withTenantTransaction: tx.withTenantTransaction,

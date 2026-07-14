@@ -99,6 +99,12 @@ describe("loadDbPoolConfigFromEnv", () => {
     expect(config.timeouts).toEqual({ statementTimeoutMs: 15_000, connectTimeoutSec: 5 });
   });
 
+  it("DB_SYSTEM_STATEMENT_TIMEOUT_MS 覆盖 → 进 timeouts.systemStatementTimeoutMs（与业务 statement 分档，#31）", () => {
+    const config = loadDbPoolConfigFromEnv({ ...base, DB_SYSTEM_STATEMENT_TIMEOUT_MS: "120000" });
+    // 只带 system 项；业务 statementTimeoutMs 未覆盖故不出现（交给 client.ts 默认 30s）。
+    expect(config.timeouts).toEqual({ systemStatementTimeoutMs: 120_000 });
+  });
+
   it("超时项非正数 → 校验抛错（暴露配错，不静默降级）", () => {
     expect(() => loadDbPoolConfigFromEnv({ ...base, DB_IDLE_TIMEOUT_SEC: "0" })).toThrow();
     expect(() => loadDbPoolConfigFromEnv({ ...base, DB_STATEMENT_TIMEOUT_MS: "-1" })).toThrow();

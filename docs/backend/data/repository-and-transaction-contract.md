@@ -237,6 +237,15 @@ async function withSystemTransaction<T>(fn: (tx: SystemDb) => Promise<T>): Promi
 
 bootstrap 幂等再由 DB 唯一约束 `tenant_members(user_id) WHERE role='owner'` 兜底（migration 0001），保证并发首次登录不会建出两个 owner tenant。
 
+### 5.4 连接池加固（#31）
+
+双池共享一套 postgres.js 健壮性选项，默认值单一真相源 `DEFAULT_POOL_TIMEOUTS`（`db/client.ts`），env 逐项可覆盖（`db/env.ts`，非正数 / 超上限即抛错，不静默降级）：
+
+- **超时 / 回收**：`connect_timeout`（10s，连不上即 fail-fast，不无限挂起）/ `idle_timeout`（30s）/ `max_lifetime`（30min，回收空闲与长命连接，2GB 小机省内存）。
+- **语句级硬上限（GUC，连接建立时随 `connection` 下发）**：`statement_timeout` 由 PG 主动中断慢查询、`idle_in_transaction_session_timeout`（60s）中断「持锁又占池位」的卡单事务。二者防单条跑飞查询把 `max`（默认 10）个连接连同行锁一起拖垮整池。
+- **`statement_timeout` 分档（业务 vs 长任务）**：**app 池**取严格值（默认 30s，保护用户可感延迟与池容量）；**system 池**取宽松值（默认 5min，`DB_SYSTEM_STATEMENT_TIMEOUT_MS` 可调）——维护 / bootstrap / 未来对账 sweeper（#37）等长任务落在 system 池，不应被业务的 30s 砍。两池的 `idle_in_transaction_session_timeout` 仍同为 60s：无论哪池都不该「开着事务空转持锁」。若将来出现单条合法 >30s 的**业务**查询，用事务内 `SET LOCAL statement_timeout` 局部放宽，而非放宽整个 app 池。
+- **连接事件可见（不埋雷）**：postgres.js **没有** node-postgres 那种池级 `.on('error')` 事件。连接错误的实际去向是——查询期错误 reject 到调用方（经 service → `onError` 记 error），空闲连接被后端强杀则 postgres.js 内部透明重连（无进程崩溃风险）。故加固点是**可见性**：`createDbClient` 注入结构化 logger（`DbClientLogger` 端口，core 不依赖具体日志库；apps/api 用 pino 适配），`onclose(connId)` 记 debug（连接生命周期；公开 API 拿不到关闭原因，故不谎报为 error），`onnotice` 由「静默吞掉一切」改为只放行 severity≥WARNING 到 warn（原 `onnotice: () => {}` 把 PG 端警告一并埋掉）。`application_name=nm-app/nm-system` 让 `pg_stat_activity` 能区分连接来自哪个池，排障时「谁在跑长事务 / 谁占满连接」一眼可辨。
+
 ---
 
 ## 6. Repository 边界
