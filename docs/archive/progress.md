@@ -2917,3 +2917,24 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **验证**：`pnpm verify` **17 files / 186 passed**（+3 PORT 用例）；prettier `--check` 三改动 TS 文件全过。未跑 `test:db`（本次不碰 DB 层）。
 
 **遗留**：`44f1993` 在 dev（`Closes #46` 在 dev 不自动生效），随下一发布 PR 入 main。轻量自足簇**清空**（#13/#12/#46 全收口，#36 迁移台账表另属 #36 主线仍 open）；P0 生产就绪簇 #30/#32/#33/#34/#35 全开（#33 生产登录需先设计讨论）；M1 功能 #17(LLM Gateway)/#19(章节状态机) 待启。
+
+---
+
+### 2026-07-14 | 开主线前清障批次：CSRF #9/#42 + 审计 #39 + 迁移台账 #36
+
+**主题**：进 M1 功能主线（#17 LLM Gateway / #19 章节状态机）前先「打扫」——清可干净收口的真 bug + 补轻量设计缺口。用户圈定 4 项：#9/#42/#39/#36。
+
+**完成内容**：
+
+1. **#9 CSRF token 签发幂等（真 bug）** —— `GET /api/auth/csrf` 原每次 `randomBytes` 轮换 token 覆盖 `nm.csrf` cookie，多 tab / React 重挂载再拉一次就把 cookie 轮成新值，令另一 tab 在途写的 header（旧 token）与 cookie（新 token）不符 → 误判 403 `auth.csrf_invalid`。改 **read-or-mint**：有 cookie 复用、无（或空串）则新建，多 tab 收敛同一 token。补 `tests/integration/api-auth-csrf-token.test.ts` 3 用例。（`b7cd7e2`）
+2. **#42 子项 · CSRF 双提交常数时间比较** —— `csrfProtection` 裸 `header !== cookie` → `crypto.timingSafeEqual`（`timingSafeStrEqual` 先判长度再等长比较），消按字符短路的时序侧信道（纵深防御，token 定长 base64url、长度非机密）。补中间件「等长不匹配」用例。**#42 整体仍 open**（session 哈希入库 / 过期 GC / users RLS 三子项需设计）。（`b7cd7e2`）
+3. **#39 依赖审计门禁 + Dependabot（验证关闭）** —— §10 早标「已实现」：CI `dependency-audit`（`pnpm audit --audit-level high --registry=官方源`）+ `.github/dependabot.yml` 均在 `origin/main` 生效，Dependabot 已开 `#48/#49/#50` actions 升级 PR。本地实测 high+ **exit 0**（余 3 moderate 交周更）。贴证据关闭 #39。
+4. **#36 迁移 runner 台账（闭合）** —— 多文件遍历已随 #28 落，本次补 `nm_meta.schema_migrations` 账本：`db-migrate.sh` 引导账本→读已应用集合→升序扫、已记录跳过 / 未记录外层事务 apply+记账（原子）；`db-rollback.sh` 按账本 `version DESC` 回滚+销账、空账本 no-op。账本**刻意放 `nm_meta` 非 public**：躲开 0001 `GRANT ON ALL TABLES public → system_role`，否则 0001.down `DROP ROLE` 因残留 ACL 依赖失败令 CI rollback 红。（`9afa6b8`）
+
+**验证**：`pnpm verify` **18 files / 190 passed**（+#9 三 + #42 一 用例）；prettier `--check` 全过；文档链接 check:docs 无悬空。#36 用**独立 throwaway 容器**跑真迁移 SQL 4 阶段全通过——账本表未授权 system_role（解耦成立）、**DROP ROLE 无 ACL 阻塞**、幂等跳过、回滚销账、账本表留存、干净重放。#36 完整 bash 往返交 CI（fresh 容器 migrate→rollback→migrate）。
+
+**对抗核实**：#9 全仓仅 `/csrf` 一处签发 token、`csrfProtection` 一处比对；#42 `timingSafeEqual` 要求等长否则抛→先判长度短路；#36 核实两个守护测试（#11 drift 用显式表白名单 / #12 RLS 只扫带 tenant_id 的 public 表）对 `nm_meta` 账本表双双隐形。
+
+**选型留痕**：均判「刚刚好」——#9 恢复 §1.3a 双提交既定意图（非改契约）；#42 只做低风险常数时间子项，其余留设计；#39 零代码验证；#36 自建裸 SQL 账本（issue 预定，不引 drizzle-kit），过渡态采「一次性重置 dev 库」不做 baseline 采纳逻辑（避免过度工程）。
+
+**遗留**：`b7cd7e2`/`9afa6b8` 在 dev，随下一发布 PR 入 main。**过渡态雷**：现存无账本的 dev 库下次 `db:migrate` 会撞「表已存在」，需一次性重置（`docker compose rm -sf postgres && docker volume rm narrative_maestro_postgres-data` 再 migrate，详 deployment §8）。#42 三子项 / #36 已闭 / #39 已关。下一步进 M1 功能主线或 P0 生产就绪簇（#33 生产登录需先设计）。
