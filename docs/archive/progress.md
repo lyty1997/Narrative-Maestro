@@ -2938,3 +2938,27 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **选型留痕**：均判「刚刚好」——#9 恢复 §1.3a 双提交既定意图（非改契约）；#42 只做低风险常数时间子项，其余留设计；#39 零代码验证；#36 自建裸 SQL 账本（issue 预定，不引 drizzle-kit），过渡态采「一次性重置 dev 库」不做 baseline 采纳逻辑（避免过度工程）。
 
 **遗留**：`b7cd7e2`/`9afa6b8` 在 dev，随下一发布 PR 入 main。**过渡态雷**：现存无账本的 dev 库下次 `db:migrate` 会撞「表已存在」，需一次性重置（`docker compose rm -sf postgres && docker volume rm narrative_maestro_postgres-data` 再 migrate，详 deployment §8）。#42 三子项 / #36 已闭 / #39 已关。下一步进 M1 功能主线或 P0 生产就绪簇（#33 生产登录需先设计）。
+
+### 2026-07-14 | 清障续：#43 文档补漏 + #41 拆分 chapter-service
+
+**主题**：清障批次收官后，继续清两项 P2（用户「开#41、#43」）——#43 纯文档零决策、#41 纯重构（测试保护下小步、行为不变）。
+
+**完成内容**：
+
+1. **#43 文档维护补漏（`c520118`）** —— ① `docs/README.md` 目录树 + 「按问题找文档」表补 `chapter-publish-spec.md`（A.11 真相源）；② `implementation-plan.md` 顶部加**进度真相源横幅**（勾选冻结于规划期、进度以 `archive/progress.md` + GitHub Issues 为准；取 issue 提供的「顶部明示」选项而非逐项勾选——批量勾 30 个 task 本身还会再腐烂）；③ 文档头两套风格统一为**真相源行式**：8 份 backend spec（5 agents + agent-tools/context-orchestrator/llm-gateway）版本戳头 → `定位 | 真相源 | 与 …联动`（路径 token 原样保留不动链接校验），README §维护原则第 2 条明示约定（真相源 spec 用真相源行、不用会腐烂的日期戳；例外顶层规划总览与 `market-research/` 时点调研保留版本戳）。选真相源行为准：版本戳里的冻结日期正是本 issue 抱怨的漂移同源。
+
+2. **#41 拆分 chapter-service.ts 843 行 + 收敛 publish/revert 重复（`67ff6a5`）** —— 单文件读写混装、全仓唯一超 400 行 → 6 个 <400 行内聚文件（最大 262）：
+   - `chapter-service.ts` 80（facade：契约 + 组合 + re-export 结果类型，**公开面不变、不改 index.ts**）
+   - `chapter-service-support.ts` 200（读写共享 helper + `commitAndMeasureChange`）
+   - `chapter-version-read.ts` 181（listVersions/getVersion/diffVersions）
+   - `chapter-version-write.ts` 262（写链契约类型 + `createChapterOp` + 共享机制 `buildVersionUowOptions`/`buildVersionTx2Handler`/`VersionWritePlan`）
+   - `chapter-publish.ts` 186 / `chapter-revert.ts` 173（两操作各自钩子体，读+预校验+gitea I/O 语义分歧大不合并）
+   - publish/revert 共同 tx2 骨架经 `buildVersionTx2Handler` 单源，差异（三锁+清草稿 vs 单锁+不碰草稿 / 事件 kind/payload / source / 冲突码）用 `VersionWritePlan` 策略注入；依赖单向无环（support←write-core←publish/revert←facade，write-core 不 import publish/revert）。
+
+**验证**：`pnpm verify` **18 files / 190 passed**；`pnpm test:db` **9 files / 116 passed**——与重构前基线逐一吻合（行为零变化）；`check:docs` 35 份无悬空。dev CI `29326879793`（Dependency audit + Dev services and migration + Typecheck/lint/tests）全绿。
+
+**两处保真坑**：① **#26 inference-into-conditional 在编排层复现**——泛型 E 传 UoW 条件类型 options 时 WithEffect 变体不可赋 → 让 publish/revert 各用**具体 E** 直调 UoW、tx2 骨架单独抽 handler；② **revert 取 targetSha 正文属 retryable 面**（`idempotencyFinal:false`）——抽取时**不能**用 `callGitea`（那是 final），否则幂等键分类从 retryable 变 final，故保留内联 retryable 包装、只 commitFile 段走共享 `commitAndMeasureChange`。
+
+**选型留痕**：#41 二次拆分（先 4 文件、write.ts 仍 548 → 再切出 publish/revert 各成文件）判「刚刚好」——issue 前提即「845 是全仓唯一超 400」，压到最大 262 才诚实收口；publish/revert 各自 ~180 行是两操作独立不重复的钩子体（重复部分已被 `buildVersionTx2Handler`/`commitAndMeasureChange` 消除），一文件一操作非过度碎片化。
+
+**遗留**：`c520118`/`67ff6a5` 在 dev，随下一发布 PR 入 main。#43/#41 已贴证据关闭。P2 剩 #42 三子项（需设计）/#44 压测；M1 功能主线 #17 LLM Gateway / #19 章节状态机；P0 生产就绪簇 #30/#32/#33/#34/#35（#33 生产登录需先设计）。
