@@ -2896,3 +2896,24 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **验证**：`pnpm verify` **17 files / 183 passed**；`pnpm test:db` **9 files / 116 passed**（+1 自愈用例，真 PG 下 join 查询与自愈分支均过）。外部契约（`resolveSession` 返回 `{user,tenant}`、401 语义、`/auth/me` 响应）不变，现有 6 用例保持绿。
 
 **遗留**：改动在 `bugfix/issue12-resolve-session`，待 push + 合 dev（本地 bwrap 沙箱坏，git/gh 走 `dangerouslyDisableSandbox`）。轻量自足剩 #46(env zod)/#36(迁移台账表)；P0 生产就绪簇 #30/#32/#33/#34/#35 全开。
+
+## 2026-07-14 — #46 env 收口（PORT 纳入 zod + .env.example 清 NextAuth 残留）
+
+**主题**：清轻量自足簇最后一项 #46（[P2][hardening] config 卫生，非功能 bug）。分支 `bugfix/issue46-env-hardening`；`44f1993`（`fix(api)`）落 dev。
+
+**根因（issue 两条）**：①`server.ts` 直读 `process.env['PORT']` 手写 `readPort` 校验，是「禁止直接 process.env，必须走统一校验层」纪律的最后一处出入；②`.env.example` 陈旧——仍含方案甲已弃的 `NEXTAUTH_URL/SECRET`（误导），却缺 `PORT/AUTH_DEV_CREDENTIALS_ENABLED/DEV_AUTH_*` 等 zod loader 必需/常用项。**环境变量真相源是三个 zod loader**（`apps/api/config/env.ts`、`core/db/env.ts`、`core/adapters/gitea/env.ts`），`.env.example` 只是样例清单。
+
+**改动（2 代码 + 1 测试 + 1 配置 + 1 文档）**
+- `apps/api/config/env.ts`：`PORT` 纳入 `EnvSchema`（`z.coerce.number().int().min(1).max(65535).default(3002)`），`AppConfig` 加 `readonly port`，`loadAppConfig` 回填 `port: env.PORT`。默认值命名常量 `DEFAULT_API_PORT` 单一真相源。
+- `apps/api/server.ts`：删 `DEFAULT_PORT` + `readPort()`，`serve` 改用 `config.port`。改进：`z.coerce.number()` 用 `Number()`，比原 `parseInt` 更严——`"3002abc"` 原宽松截断成 3002，现 NaN → 抛（fail-closed，对齐「不埋雷」）。
+- `tests/integration/config-env.test.ts`：补 PORT 三组——缺省→3002 / 合法 `"8080"`→8080 / 非法 `["0","-1","70000","abc","3002abc"]`→抛。
+- `.env.example`：删 `NEXTAUTH_URL/SECRET`；补 `PORT`、`AUTH_DEV_CREDENTIALS_ENABLED`、`DEV_AUTH_*`（可选项注释态）、`SESSION_TTL_DAYS`、`GITEA_TIMEOUT_MS`；顶部加真相源导航（三个 loader）+ 标注 `POSTGRES_*/VALKEY_*/MAILDEV_*/DATABASE_URL` 是 docker-compose/迁移用、不经 loader。**保留** `DATABASE_URL`（`drizzle.config.ts` 迁移 fallback 读它）与全部 docker 基建变量。
+- `deployment-and-operations.md` §11：两条「待清理/建议收编」→「已收口 #46」。
+
+**对抗核实**（体量小，针对性 grep 而非多 agent）：①`PORT` 全仓仅 `server.ts` 消费，无旁路；`NEXTAUTH` 全仓 `.ts/.tsx` 零引用（仅遗留在 doc + .env.example），删之不砸 web(:3000) 启动。②smoke check（`runtime-dev-check.sh`）`cp .env.example .env; set -a; source` 后探针**硬编码** `:3002`——`.env.example` 设 `PORT=3002` 且 zod 默认亦 3002，端口一致不会红；新增 `AUTH_DEV_CREDENTIALS_ENABLED=false` 经 `BoolFromEnv`→false、`NODE_ENV=development` 不触发生产硬断言。③`DATABASE_URL` 由 `drizzle.config.ts:11` 用（保留）。
+
+**选型留痕**：判为「刚刚好」——纯边界/配置卫生，无状态机/契约变更，issue body 即规格。PORT 默认沉进 zod `.default()` 而非留 `server.ts` 常量，与 `SESSION_TTL_DAYS` 一致的单源姿态。
+
+**验证**：`pnpm verify` **17 files / 186 passed**（+3 PORT 用例）；prettier `--check` 三改动 TS 文件全过。未跑 `test:db`（本次不碰 DB 层）。
+
+**遗留**：`44f1993` 在 dev（`Closes #46` 在 dev 不自动生效），随下一发布 PR 入 main。轻量自足簇**清空**（#13/#12/#46 全收口，#36 迁移台账表另属 #36 主线仍 open）；P0 生产就绪簇 #30/#32/#33/#34/#35 全开（#33 生产登录需先设计讨论）；M1 功能 #17(LLM Gateway)/#19(章节状态机) 待启。
