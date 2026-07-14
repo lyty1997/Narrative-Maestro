@@ -82,7 +82,15 @@ export function createAuthLifecycleRoutes(deps: Readonly<AuthRouteDeps>): Hono<A
   });
 
   routes.get("/csrf", (c) => {
-    const token = randomBytes(32).toString("base64url");
+    // #9：CSRF token 签发改 read-or-mint 幂等——已有 nm.csrf cookie 就复用（并原样回给前端），无则新建。
+    // 原实现每次调用都 randomBytes 轮换 token 并覆盖 cookie：多 tab / React 重挂载只要再拉一次 /csrf，
+    // 就把 cookie 轮成新值，令第一个 tab 在途写请求的 header（旧 token）与 cookie（新 token）不符
+    // → csrfProtection 判不匹配 → 403 auth.csrf_invalid。幂等后多 tab 收敛到同一 token，双提交仍成立
+    // （token 依旧不可被跨站读取 HttpOnly cookie 或设置匹配 header）。空串 cookie 视作缺失（重新签发）。
+    const existing = getCookie(c, config.session.csrfCookieName);
+    const token =
+      existing !== undefined && existing.length > 0 ? existing : randomBytes(32).toString("base64url");
+    // 无论新建还是复用都重设 cookie：刷新 maxAge（滑动过期），并保证复用时 cookie 属性（HttpOnly/Secure）与当前配置一致。
     setCsrfCookie(c, config, token);
     return ok(c, { csrf_token: token });
   });

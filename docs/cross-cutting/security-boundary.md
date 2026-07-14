@@ -198,6 +198,10 @@ return { allowed, math.floor(tokens), retry }
 
 **现状**：`csrfProtection`（`middleware/csrf.ts`）双提交——非安全方法校验 `X-CSRF-Token` header == `nm.csrf` cookie，仅挂 `/api/v1/*`。session cookie `nm.session`：`httpOnly + SameSite=Lax + 生产 Secure + maxAge=ttl`。
 
+**token 签发幂等（#9）**：`GET /api/auth/csrf`（`routes/auth.ts`）采 **read-or-mint**——已有 `nm.csrf` cookie 就复用并原样回给前端，无（或空串）则 `randomBytes(32)` 新建。**原实现每次调用都轮换 token 覆盖 cookie**，导致多 tab / React 重挂载再拉一次 `/csrf` 就把 cookie 轮成新值，令另一 tab 在途写请求的 header（旧 token）与 cookie（新 token）不符 → 误判 403。幂等后多 tab 收敛到同一 token；双提交前提不变（token 仍不可被跨站读取 HttpOnly cookie 或设置匹配 header）。
+
+**常数时间比较（#42）**：`csrfProtection` 用 `crypto.timingSafeEqual`（`timingSafeStrEqual` 先判长度再等长比较）替代裸 `!==`，避免按字符短路早退经响应时序泄漏「已匹配前缀长度」——纵深防御，token 为定长 base64url、长度非机密。
+
 **评估点**：`/api/auth/*`（含 `/dev-login` 与新增 `/register`）**未挂 csrfProtection**——这些是 POST 状态改变端点，当前只靠 `SameSite=Lax` 防跨站。M1 决策：登录/注册类端点**依赖 `SameSite=Lax` + §5 认证档限流**兜住（Lax 已阻止跨站表单自动 POST 带 cookie，且注册前本无 session 可劫持）；是否给登录端也加 CSRF 留作 M2 评估项。cookie 保持 `httpOnly`（防 XSS 读取）+ 生产强制 `Secure`。
 
 **NODE_ENV fail-closed（#13）**：cookie `Secure`（本节）与 §3.1 的 dev-login 生产禁令都从 `isProduction = NODE_ENV === "production"` 派生。为杜绝「生产漏设 NODE_ENV → 静默回落 `development` → cookie 非 Secure（明文 HTTP 可截获）+ 硬断言被架空、dev-login 可达」这条 fail-open，`NODE_ENV` 在 `config/env.ts` 改为**必填、无默认值**：缺失即 `z.enum` 校验失败 → `server.ts` `loadConfigOrExit` 打印后 `process.exit(1)`，绝不带病启动。`z.enum(["development","test","production"])` 同时拒绝拼写错值（`prod`/`staging` 等 → 启动失败）——即误配置一律 fail-closed（拒启动），而非 fail-open（不安全态运行）。代价：所有部署与本地开发都必须**显式声明** `NODE_ENV`；本地在 `.env` 写 `NODE_ENV=development`（`.env.example` 已含），CI/测试均已显式传 `NODE_ENV`，故不受影响。

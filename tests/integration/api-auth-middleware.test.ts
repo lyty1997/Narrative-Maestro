@@ -101,4 +101,14 @@ describe("A.07甲 auth-boundary + CSRF 中间件", () => {
     });
     expect(res.status).toBe(403);
   });
+
+  it("有效 session + POST + CSRF header 与 cookie 等长但不同 → 403（#42：走 timingSafeEqual 等长比较路径）", async () => {
+    // 上一例 header/cookie 长度不同（timingSafeStrEqual 长度短路直接判不等）；此例特意等长，
+    // 确保常数时间比较在等长时也能正确判不匹配（否则等长分支若被绕过会误放行）。
+    const res = await buildApp().request("/api/v1/ping", {
+      method: "POST",
+      headers: { Cookie: "nm.session=good; nm.csrf=abcdef", "X-CSRF-Token": "abcdeX" }
+    });
+    expect(res.status).toBe(403);
+  });
 });
