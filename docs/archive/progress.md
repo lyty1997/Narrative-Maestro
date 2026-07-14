@@ -2875,3 +2875,24 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **验证**：`pnpm verify` **183 passed**（+8 config-env）；dev CI run `29303712591` 三 job 全绿——其中 **database job 的 runtime smoke check 真启动服务器**，端到端验证 `.env.example` 的 NODE_ENV 生效。#13 关闭并贴证据评论。
 
 **遗留**：`3f73bb6` 在 dev，随下一发布 PR 入 main。轻量自足剩 #12(resolveSession 每请求 ensureDefaultTenant)/#46(env zod)；P0 生产就绪簇 #30/#32/#33/#34/#35 全开；#36 迁移台账表 open。
+
+## 2026-07-14 — #12 resolveSession 热路径去重（2 事务 → 1）
+
+**主题**：清轻量自足簇里的 #12（perf 缺陷，非功能 bug）。用户确认按方案修复；分支 `bugfix/issue12-resolve-session`。
+
+**根因**：`resolveSession` 对每个 `/api/v1/*` 请求跑 2 个系统池（BYPASSRLS）事务——`findSessionUser`（事务 1）+ `ensureDefaultTenant → findOwnerTenantByUser`（事务 2），即便 tenant 早已 bootstrap。auth 热路径固定成本翻倍；M1 单用户无感，量上来后每请求白跑一个系统池事务往返。
+
+**改动（3 代码文件 + 1 测试 + 2 文档）**
+- `repositories/auth-repository.ts`（port）：`findSessionUser` → `findSessionUserWithOwnerTenant`，返回 `{ user, tenant: TenantRecord | null } | null`（新增 `SessionUserWithTenant` 类型）。仅 `resolveSession` 消费，替换无旁路。
+- `repositories/pg/auth-repository.ts`：单查询 `sessions ⨝ users ⟕ tenant_members(owner) ⟕ tenants`。选**整表对象**（`{ user: users, tenant: tenants }`）而非散列——drizzle 对 LEFT JOIN 的整表选择把 tenant 推断为「整个对象可空」，无 owner tenant 时 `row.tenant === null`，narrowing 干净。唯一索引 `tenant_members(user_id) WHERE role='owner'` 保证 LEFT JOIN 至多一行，`limit(1)` 确定。
+- `services/auth-service.ts`：① `startSession` 登录时 eager 调一次 `ensureDefaultTenant`（bootstrap 从热路径前移到登录一次）；② `resolveSession` 三态——`null`→401 语义不变；`tenant!=null`→稳态直接返回（**1 事务收工**）；`tenant==null`→自愈退回 `ensureDefaultTenant` 补建（老 session / bootstrap 漏跑不锁死用户）。
+- `tests/db-integration/auth-service.test.ts`：加自愈用例（直接建裸 user+session 跳过 bootstrap → resolveSession 补建并幂等）。
+- 文档：`m1-api-contract.md` §1.3a「默认 tenant bootstrap」+ /auth/me side-effects、`repository-and-transaction-contract.md` §8.4 同步「登录 bootstrap + join 读 + 自愈」。
+
+**事务账**：稳态请求 **2→1**；成本移到登录（30 天一次）：复登 2→3、首登 2→4。
+
+**刻意不做（避免过度工程）**：①**不折叠事务**——`ensureDefaultTenant` 并发幂等依赖唯一冲突后在**新事务**里重查（PG 插入失败会 abort 当前事务），合并 upsert/bootstrap/createSession 会破坏该不变量（正是 `auth-service.ts` 头注释的坑）；②**不做 Valkey 会话缓存**（issue 标「可选」，M1 低流量不需要，引入缓存失效复杂度属过度）。
+
+**验证**：`pnpm verify` **17 files / 183 passed**；`pnpm test:db` **9 files / 116 passed**（+1 自愈用例，真 PG 下 join 查询与自愈分支均过）。外部契约（`resolveSession` 返回 `{user,tenant}`、401 语义、`/auth/me` 响应）不变，现有 6 用例保持绿。
+
+**遗留**：改动在 `bugfix/issue12-resolve-session`，待 push + 合 dev（本地 bwrap 沙箱坏，git/gh 走 `dangerouslyDisableSandbox`）。轻量自足剩 #46(env zod)/#36(迁移台账表)；P0 生产就绪簇 #30/#32/#33/#34/#35 全开。
