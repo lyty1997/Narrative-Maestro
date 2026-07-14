@@ -13,29 +13,74 @@ set -a
 . ./.env
 set +a
 
-# 按文件名升序应用**所有** up 迁移（排除 *.down.sql）。命名约定 NNNN_desc.sql 使字典序 == 执行序。
-# 原脚本硬编码只跑 0001，新增迁移（如 0002 source CHECK）永不被应用（known-issues #36）——改为遍历目录根治。
-# 无迁移状态表：沿用「假定库为空 / 刚 rollback 过」的既有契约（CI: fresh PG 或 rollback→migrate 循环），
-# 只把「1 个文件」泛化为「N 个文件按序」，不引入 schema_migrations 跟踪（超出本次范围）。
+# 灌 SQL（迁移 DDL / 事务）：ON_ERROR_STOP=1 使任何语句出错即中止 → 外层事务未达 COMMIT，连接断开时隐式回滚。
 run_sql() {
   docker compose --env-file .env -f deploy/docker-compose.dev.yml exec -T postgres \
     psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-narrative}" -d "${POSTGRES_DB:-narrative_maestro}"
 }
+# 查询（-tAX：仅数据行 / 不对齐 / 不读 psqlrc）：读账本已应用版本，每行一个 version。
+query_sql() {
+  docker compose --env-file .env -f deploy/docker-compose.dev.yml exec -T postgres \
+    psql -tAX -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-narrative}" -d "${POSTGRES_DB:-narrative_maestro}"
+}
 
+# 迁移账本（#36）。刻意放独立 schema nm_meta 而非 public：
+#   0001 里的 `GRANT ... ON ALL TABLES IN SCHEMA public TO system_role` 与 `ALTER DEFAULT PRIVILEGES
+#   IN SCHEMA public` 会把 public 下所有表（含账本）授权给 system_role；而 0001.down 的 `DROP ROLE
+#   system_role` 只 `REVOKE ON SCHEMA public`、不撤表级 ACL，账本表又不随业务表一起 DROP，残留 ACL 依赖
+#   会让 DROP ROLE 失败（CI 的 rollback 步骤直接红）。放 nm_meta 后账本只归超级用户 narrative，运行时角色
+#   （app_user/system_role）永不触及——既躲开授权面，也对 RLS 守护（只扫带 tenant_id 的 public 表）与
+#   Drizzle 漂移守护（只比对显式镜像表清单）隐形。账本无法自己记录「自己被创建」，故用 IF NOT EXISTS 引导、
+#   不做成编号迁移。
+bootstrap_ledger() {
+  run_sql <<'SQL'
+CREATE SCHEMA IF NOT EXISTS nm_meta;
+CREATE TABLE IF NOT EXISTS nm_meta.schema_migrations (
+  version    text        PRIMARY KEY,
+  applied_at timestamptz NOT NULL DEFAULT now()
+);
+SQL
+}
+
+bootstrap_ledger
+
+# 读已应用版本进关联数组（幂等判据：已记录的迁移不再重放）。
+declare -A APPLIED
+while IFS= read -r version; do
+  if [[ -n "$version" ]]; then
+    APPLIED["$version"]=1
+  fi
+done < <(printf 'SELECT version FROM nm_meta.schema_migrations;\n' | query_sql)
+
+# 按文件名升序应用 up 迁移（排除 *.down.sql）。命名约定 NNNN_desc.sql 使字典序 == 执行序。
 shopt -s nullglob
-applied=0
+seen=0
+applied_now=0
+skipped=0
 for migration in packages/core/migrations/*.sql; do
-  # 跳过回滚脚本（*.down.sql 也匹配 *.sql）。
   case "$migration" in
     *.down.sql) continue ;;
   esac
-  echo "▶ 应用迁移：$migration"
-  run_sql < "$migration"
-  applied=$((applied + 1))
+  seen=$((seen + 1))
+  version="$(basename "$migration" .sql)"
+  if [[ -n "${APPLIED[$version]:-}" ]]; then
+    echo "· 跳过（已应用）：$version"
+    skipped=$((skipped + 1))
+    continue
+  fi
+  echo "▶ 应用迁移：$version"
+  # 外层事务把「迁移 DDL」与「写账本」绑成原子：任一失败整体回滚，杜绝「apply 成功却没记账」的账本漂移。
+  # 迁移文件内部的 BEGIN 都是 DO $$ 块（PL/pgSQL），非 SQL 事务控制，可安全嵌在外层事务内。
+  {
+    echo "BEGIN;"
+    cat "$migration"
+    printf "\nINSERT INTO nm_meta.schema_migrations(version) VALUES ('%s');\nCOMMIT;\n" "$version"
+  } | run_sql
+  applied_now=$((applied_now + 1))
 done
 
-if [[ "$applied" -eq 0 ]]; then
+if [[ "$seen" -eq 0 ]]; then
   echo "✗ 未找到任何迁移文件（packages/core/migrations/*.sql）" >&2
   exit 1
 fi
-echo "✓ 已应用 $applied 个迁移"
+echo "✓ 迁移完成：新应用 $applied_now，跳过 $skipped，账本共 $(( ${#APPLIED[@]} + applied_now )) 条"
