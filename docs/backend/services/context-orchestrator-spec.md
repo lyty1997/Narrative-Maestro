@@ -1,8 +1,6 @@
 # Context Orchestrator — 服务规范文档
 
-> 版本：v1.0 | 日期：2026-05-08 | 状态：已确认（用户决议落地）
->
-> 依赖文档：`docs/architecture.md`、`docs/backend/services/agent-tools-spec.md`、`docs/backend/agents/director-spec.md`、`docs/backend/agents/reviewer-spec.md`、`docs/backend/agents/writer-spec.md`
+> 后端服务层 | 真相源 | 与 `docs/architecture.md`、`docs/backend/services/agent-tools-spec.md`、`docs/backend/agents/director-spec.md`、`docs/backend/agents/reviewer-spec.md`、`docs/backend/agents/writer-spec.md` 联动
 
 ---
 

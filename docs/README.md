@@ -25,7 +25,8 @@ docs/
 │   ├── services/                          平台服务层
 │   │   ├── context-orchestrator-spec.md
 │   │   ├── agent-tools-spec.md
-│   │   └── llm-gateway-spec.md
+│   │   ├── llm-gateway-spec.md
+│   │   └── chapter-publish-spec.md         章节 publish/revert/版本读链设计（A.11）
 │   └── data/                              数据层
 │       ├── eventstore-spec.md
 │       ├── data-model.md
@@ -72,6 +73,7 @@ docs/
 | 上下文装配 / token 预算 / Layer A/B/C 治理 | `backend/services/context-orchestrator-spec.md` |
 | Agent 公共工具箱 / 独有工具箱 / Orchestrator 私有工具 | `backend/services/agent-tools-spec.md` |
 | LLM 调用 / 流式 SSE / 五层兜底 / 路由表 | `backend/services/llm-gateway-spec.md` |
+| 章节 publish / revert / 版本读 / 跨存储一致性（A.11） | `backend/services/chapter-publish-spec.md` |
 | 事件溯源 / 事件命名规范 / Schema 演进 | `backend/data/eventstore-spec.md` |
 | PG 表结构 / AGE 图 schema / Git 布局 / ERD | `backend/data/data-model.md` |
 | M1 Repository / 事务 / RLS / 幂等请求管线 | `backend/data/repository-and-transaction-contract.md` |
@@ -92,7 +94,7 @@ docs/
 ## 维护原则
 
 1. **真相源唯一**：每个决议有且仅有一份真相源 spec；架构层只保留**指针 + 摘要**，避免内容重复
-2. **每份 spec 顶部声明定位**：写明真相源属性 + 关联 architecture 章节
+2. **每份 spec 顶部声明定位（统一文档头风格）**：真相源 spec 一律用「定位 / 真相源 / 联动文档」行（例：`> 后端数据层 | 真相源 | 与 …联动`），写明真相源属性 + 关联章节；**不用会随时间腐烂的「版本 / 日期 / 状态」戳**——日期戳一旦冻结就与实际脱节（正是本类文档漂移的根源）。例外两类可保留版本戳：顶层规划总览（`architecture.md` / `phase1-scope.md` / `implementation-plan.md`，整体版本化）与 `market-research/` 时点调研（快照本就该带日期）
 3. **跨文档引用用相对路径**：同目录直接 `xxx.md`，跨目录 `../target/xxx.md`
 4. **新决议落地流程**：
    - 先改对应 spec（真相源）
