@@ -54,26 +54,42 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6
-        with:
-          version: 10.30.2
-          run_install: false
-
+      # 用 osv-scanner（读 pnpm-lock.yaml、查 osv.dev）替代 pnpm audit：npm 于 2026-07 退役了
+      # /-/npm/v1/security/audits/quick 及旧 fallback 端点（返回 410），pnpm audit（含 10.30.2）命中即整体报错退出、
+      # CI 全仓变红。osv-scanner 不依赖 npm 退役端点，直接解析 lockfile，无需装 node_modules。（#39 门禁迁移）
       - name: Setup Node.js
         uses: actions/setup-node@v6
         with:
           node-version: 22
-          cache: pnpm
 
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+      # 动态解析最新 release 的 linux-amd64 资产下载（避免硬编码版本/资产名猜错）。schema 变动由 gate 脚本 fail-closed 兜底。
+      - name: Install osv-scanner
+        run: |
+          TAG=$(curl -sSfL https://api.github.com/repos/google/osv-scanner/releases/latest \
+            | node -e "const d=JSON.parse(require('fs').readFileSync(0));console.log(d.tag_name)")
+          echo "osv-scanner 最新 tag: $TAG"
+          ASSET=$(curl -sSfL "https://api.github.com/repos/google/osv-scanner/releases/tags/$TAG" \
+            | node -e "const d=JSON.parse(require('fs').readFileSync(0));const a=(d.assets||[]).find(a=>/osv-scanner/.test(a.name)&&/linux/.test(a.name)&&/amd64/.test(a.name)&&!/\.(sig|pem|deb|rpm|apk|sbom|json|txt)$/.test(a.name));console.log(a?a.browser_download_url:'')")
+          echo "资产: $ASSET"
+          test -n "$ASSET"
+          curl -sSfL -o /usr/local/bin/osv-scanner "$ASSET"
+          chmod +x /usr/local/bin/osv-scanner
+          osv-scanner --version
 
-      # 只在 high/critical 级漏洞时失败：这类需立刻处理；moderate/low 由 Dependabot 每周 PR 跟进，
-      # 不让一条低危通告随机挂掉无关 PR（暴露真问题，但不制造噪音）。
-      # 显式指向官方 registry：audit 接口仅官方源实现，国内镜像（如 npmmirror）返回 endpoint 不存在会误挂。
-      - name: Audit dependencies (fail on high+)
-        run: pnpm audit --audit-level high --registry=https://registry.npmjs.org
+      # 扫 lockfile → JSON。osv-scanner 查到任意漏洞即 exit 1（含 moderate/low），故 || true 收下，
+      # 由下一步 gate 脚本按严重度裁决（沿用旧策略：仅 high+ 阻断）。
+      - name: Scan dependencies (osv-scanner)
+        run: osv-scanner scan source --lockfile=pnpm-lock.yaml --format=json --output=osv.json || true
+
+      # 排障探针：打印 osv.json 顶层计数与样例字段，便于确认 osv-scanner 输出 schema 与 gate 脚本一致。
+      - name: Probe osv.json schema
+        run: |
+          node -e "const j=require('./osv.json');const p=(j.results||[]).flatMap(r=>r.packages||[]);const v=p.flatMap(x=>x.vulnerabilities||[]);const g=p.flatMap(x=>x.groups||[]);console.log('packages',p.length,'vulns',v.length,'groups',g.length);console.log('sample group',JSON.stringify(g[0]||null));console.log('sample vuln.db_specific',JSON.stringify((v[0]||{}).database_specific||null))"
+
+      # 只在 high/critical 级漏洞时失败（对齐旧 pnpm audit --audit-level high）：这类需立刻处理；
+      # moderate/low 由 Dependabot 每周 PR 跟进，不让一条低危通告随机挂无关 PR（暴露真问题，但不制造噪音）。
+      - name: Gate on high+ severity
+        run: node scripts/audit-osv-gate.mjs osv.json
 
   database:
     name: Dev services and migration
