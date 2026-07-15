@@ -1179,6 +1179,44 @@ describe("A.08 ChapterService 真 PG", () => {
     expect(fakeGit.putCount()).toBe(putsBefore); // 目标正文取不到 → commit 前拒
   });
 
+  it("revert targetSha 读网络失败 → gitea.unavailable 且幂等 **retryable**：同 key 恢复后重试重新执行成功（#41 保真点②回归守卫）", async () => {
+    // 守卫 #41 的保真点②：revert 钩子取 targetSha 正文的 getFile 网络失败，必须归 idempotencyFinal:false（retryable）——
+    // 该读与 commit 同属「副作用可能已发生」的 retryable 面，revert 内联 try 包装（**不**走 callGitea，那是 final）。
+    // 断言用行为法：宕机→抛 503（幂等键落 failed_retryable）；恢复后同 key 同 hash 重试 reclaim→重新执行成功。
+    // 若将来有人把该读误改成 callGitea（final），幂等键会是 failed_final、此处重试将**重放** 503 而非重跑 → 本用例失败拦住回归。
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const { chapterId } = await seedChapterWithDraft(ctx, projectId, 1, "占位");
+    const shaA = await publishContent(ctx, chapterId, "甲稿", "[author] edit: A"); // revert 目标
+    await publishContent(ctx, chapterId, "乙稿内容更长", "[author] edit: B"); // 推进 HEAD，使 revert 到 shaA 产生真新 commit（非 reused）
+    const before = await mustReadChapter(ctx, chapterId);
+    const opts = mkOpts("chapter.revert");
+    const cmd = revCmd({
+      chapterId,
+      chapterRevision: before.revision,
+      targetSha: shaA,
+      commitMessage: "[author] revert: retryable 用例"
+    });
+    const putsBefore = fakeGit.putCount();
+
+    // ① Gitea 宕：钩子读 targetSha 正文时 getFile 抛通用 Error → 内联 retryable 包装成 gitea.unavailable(503)。
+    fakeGit.setDown(true);
+    await expect(service.revert(ctx, mkReq(), cmd, opts)).rejects.toMatchObject({
+      code: "gitea.unavailable"
+    });
+    expect(fakeGit.putCount()).toBe(putsBefore); // 读阶段就抛，commit 未发生
+
+    // ② Gitea 恢复 + 同 key 同 hash 重试：failed_retryable → reclaim → started → 钩子+业务重新执行成功（replayed=false）。
+    fakeGit.setDown(false);
+    const out = await service.revert(ctx, mkReq(), cmd, opts);
+    if (out.replayed) {
+      throw new Error("retryable 应重新执行而非重放上次失败——revert targetSha 读被误判为 final？");
+    }
+    expect(out.result.version.source).toBe("revert");
+    expect(fakeGit.putCount() - putsBefore).toBe(1); // 恢复后真正 commit 一次
+    expect(await chapterEventKinds(ctx, chapterId)).toContain("chapter.reverted");
+  });
+
   it("revert 同 key 重放：不跑钩子（无新 commit）/ 不新增版本行，回 201 原快照", async () => {
     const ctx = await seedTenant();
     const projectId = await seedProject(ctx);
