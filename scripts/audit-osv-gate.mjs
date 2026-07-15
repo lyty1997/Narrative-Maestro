@@ -1,17 +1,38 @@
 #!/usr/bin/env node
 // osv-scanner 结果按严重度裁决依赖审计门禁（#39 gate）。
 //
-// 背景：npm 于 2026-07 退役 `/-/npm/v1/security/audits/quick`（及旧 fallback），返回 410 →
-// `pnpm audit`（含 pnpm 10.30.2）整体报错退出，CI audit job 全仓变红。改用 osv-scanner（读 pnpm-lock.yaml、
+// 背景：npm 于 2026-07 退役 `/-/npm/v1/security/audits/quick`（及旧 fallback）→ 返回 410，
+// `pnpm audit`（含 pnpm 10.30.2）整体报错退出、CI audit job 全仓变红。改用 osv-scanner（读 pnpm-lock.yaml、
 // 查 osv.dev，不依赖 npm 退役端点）。osv-scanner 自身「查到任意漏洞即 exit 1」，本脚本承接其 --format=json 输出、
 // 只在 HIGH / CRITICAL 时失败——对齐旧 `pnpm audit --audit-level high` 策略：high+ 立即阻断，moderate/low 放行
 // （由 Dependabot 每周 PR 跟进，不让一条低危通告随机挂无关 PR）。
 //
+// 分级口径：**优先 GHSA 严重度标签**（osv.dev `database_specific.severity`）——这正是旧 npm/pnpm audit 用的口径；
+// 仅当某漏洞无 GHSA 标签时，才回退用 osv-scanner 聚合的 CVSS 基础分（`groups[].max_severity`）。
+// 注意二者可能不一致：如 uuid GHSA-w5hq-g745-h8pq 的 CVSS_V3 为 7.5（按分算 high）但 GHSA 标签是 MODERATE——
+// 忠实迁移沿用标签口径、不擅自把门禁收紧成 CVSS 阈值（那是另一个策略决定）。
+//
 // 入参：osv-scanner `--format=json` 输出文件路径。
-// fail-closed：文件缺失 / 非法 JSON → exit 1（宁可挂，也不把「没扫成功」当「没漏洞」放过）。
+// fail-closed：文件缺失 / 非法 JSON / 有漏洞却全无法分级（schema 漂移）→ exit 1（宁可挂，也不把「没读懂」当「没 high+」）。
 import { readFileSync } from "node:fs";
 
-// CVSS 基础分 → 严重度标签（对齐 GHSA / npm audit 阈值）。
+/**
+ * GHSA 严重度标签归一（osv.dev database_specific.severity：LOW / MODERATE / HIGH / CRITICAL；CVSS 术语 MEDIUM→MODERATE）。
+ * @param {unknown} label
+ * @returns {string | null} 归一后的标签，无法识别返回 null
+ */
+function severityFromLabel(label) {
+  const s = String(label ?? "").toUpperCase();
+  if (s === "CRITICAL" || s === "HIGH" || s === "LOW") return s;
+  if (s === "MODERATE" || s === "MEDIUM") return "MODERATE";
+  return null;
+}
+
+/**
+ * CVSS 基础分 → 严重度（仅在无 GHSA 标签时回退用；对齐 GHSA/npm 阈值）。
+ * @param {unknown} score CVSS 基础分（字符串或数字）
+ * @returns {string | null} NaN → null
+ */
 function severityFromCvss(score) {
   const n = Number.parseFloat(String(score));
   if (Number.isNaN(n)) return null;
@@ -28,6 +49,7 @@ if (path === undefined) {
   process.exit(1);
 }
 
+/** @type {unknown} */
 let report;
 try {
   report = JSON.parse(readFileSync(path, "utf8"));
@@ -37,64 +59,83 @@ try {
   process.exit(1);
 }
 
-// 汇总每个（包@@漏洞 id）的严重度：优先 group.max_severity（osv-scanner 已聚合的 CVSS 基础分），
-// 回退 vulnerability.database_specific.severity（GHSA 字符串 LOW/MODERATE/HIGH/CRITICAL）。按 key 去重。
-const buckets = { CRITICAL: [], HIGH: [], MODERATE: [], LOW: [], NONE: [], UNKNOWN: [] };
-const seen = new Set();
+// 用 Map 存分级桶（避免 checkJs 下用字符串索引对象字面量报 no-index-signature）。
+/** @type {Map<string, string[]>} */
+const buckets = new Map([
+  ["CRITICAL", []],
+  ["HIGH", []],
+  ["MODERATE", []],
+  ["LOW", []],
+  ["NONE", []],
+  ["UNKNOWN", []]
+]);
+/** @param {string} name @returns {string[]} */
+function bucketFor(name) {
+  let b = buckets.get(name);
+  if (b === undefined) {
+    b = [];
+    buckets.set(name, b);
+  }
+  return b;
+}
 
-for (const result of report.results ?? []) {
-  for (const pkg of result.packages ?? []) {
-    const pkgName = pkg.package?.name ?? "?";
-    // group.ids → 该 group 的 CVSS 聚合严重度映射。
+const seen = new Set();
+const results = Array.isArray(/** @type {any} */ (report)?.results)
+  ? /** @type {any} */ (report).results
+  : [];
+for (const result of results) {
+  for (const pkg of result?.packages ?? []) {
+    const pkgName = pkg?.package?.name ?? "?";
+    // group.ids → 该 group 的 CVSS 聚合分严重度（回退用）。
+    /** @type {Map<string, string>} */
     const cvssById = new Map();
-    for (const group of pkg.groups ?? []) {
-      const sev = severityFromCvss(group.max_severity ?? "");
+    for (const group of pkg?.groups ?? []) {
+      const sev = severityFromCvss(group?.max_severity ?? "");
       if (sev !== null) {
-        for (const id of group.ids ?? []) cvssById.set(id, sev);
+        for (const id of group?.ids ?? []) cvssById.set(id, sev);
       }
     }
-    for (const vuln of pkg.vulnerabilities ?? []) {
-      const id = vuln.id ?? "?";
+    for (const vuln of pkg?.vulnerabilities ?? []) {
+      const id = vuln?.id ?? "?";
       const key = `${pkgName}@@${id}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      let sev = cvssById.get(id) ?? null;
-      if (sev === null) {
-        const dbSev = String(vuln.database_specific?.severity ?? "").toUpperCase();
-        // GHSA 用 MODERATE，CVSS 术语 MEDIUM，归一到 MODERATE。
-        sev = dbSev === "MEDIUM" ? "MODERATE" : dbSev;
-      }
-      (buckets[sev] ?? buckets.UNKNOWN).push(`${pkgName} ${id}`);
+      // 优先 GHSA 标签，标签缺失才回退 CVSS 聚合分。
+      const sev = severityFromLabel(vuln?.database_specific?.severity) ?? cvssById.get(id) ?? "UNKNOWN";
+      bucketFor(sev).push(`${pkgName} ${id}`);
     }
   }
 }
 
-const blocking = [...buckets.CRITICAL, ...buckets.HIGH];
-const passing = [...buckets.MODERATE, ...buckets.LOW, ...buckets.NONE, ...buckets.UNKNOWN];
+const blocking = [...bucketFor("CRITICAL"), ...bucketFor("HIGH")];
+const passing = [
+  ...bucketFor("MODERATE"),
+  ...bucketFor("LOW"),
+  ...bucketFor("NONE"),
+  ...bucketFor("UNKNOWN")
+];
 const total = seen.size;
-const classified = total - buckets.UNKNOWN.length;
+const classified = total - bucketFor("UNKNOWN").length;
 
 console.log(
-  `osv-scanner 门禁汇总：CRITICAL ${buckets.CRITICAL.length} / HIGH ${buckets.HIGH.length} / ` +
-    `MODERATE ${buckets.MODERATE.length} / LOW ${buckets.LOW.length} / ` +
-    `NONE ${buckets.NONE.length} / UNKNOWN ${buckets.UNKNOWN.length}`
+  `osv-scanner 门禁汇总：CRITICAL ${bucketFor("CRITICAL").length} / HIGH ${bucketFor("HIGH").length} / ` +
+    `MODERATE ${bucketFor("MODERATE").length} / LOW ${bucketFor("LOW").length} / ` +
+    `NONE ${bucketFor("NONE").length} / UNKNOWN ${bucketFor("UNKNOWN").length}`
 );
+if (passing.length > 0) {
+  console.log("· 放行（moderate/low/none/unknown，交 Dependabot 周更）：");
+  for (const item of passing) console.log(`    ${item}`);
+}
 
 // fail-closed 守卫：有漏洞却一条都分不出级（全 UNKNOWN）——极可能是 osv-scanner 输出 schema 变了、
-// max_severity / database_specific.severity 字段没读到，会把「没读懂严重度」误判成「没 high+」放绿（fail-open）。
-// 宁可挂：exit 1 提示排查，别让 high+ 因解析漂移悄悄溜过。
+// database_specific.severity / max_severity 字段没读到，会把「没读懂严重度」误判成「没 high+」放绿。宁可挂。
 if (total > 0 && classified === 0) {
   console.error(
     `✗ 扫到 ${total} 条漏洞却全部无法分级（schema 可能变动）——fail-closed 阻断，请核对 osv-scanner 输出字段。`
   );
   process.exit(1);
 }
-if (passing.length > 0) {
-  // 放行项也打出来（可见但不阻断）：交 Dependabot 周更跟进。UNKNOWN（无 CVSS 且无 GHSA 严重度，多为
-  // 保留态 CVE）不阻断以免噪音，但显式列出可见。
-  console.log("· 放行（moderate/low/none/unknown，交 Dependabot 周更）：");
-  for (const item of passing) console.log(`    ${item}`);
-}
+
 if (blocking.length > 0) {
   console.error("✗ 存在 high+ 漏洞（需立即处理，阻断本次 CI）：");
   for (const item of blocking) console.error(`    ${item}`);
