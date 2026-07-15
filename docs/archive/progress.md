@@ -2962,3 +2962,25 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **选型留痕**：#41 二次拆分（先 4 文件、write.ts 仍 548 → 再切出 publish/revert 各成文件）判「刚刚好」——issue 前提即「845 是全仓唯一超 400」，压到最大 262 才诚实收口；publish/revert 各自 ~180 行是两操作独立不重复的钩子体（重复部分已被 `buildVersionTx2Handler`/`commitAndMeasureChange` 消除），一文件一操作非过度碎片化。
 
 **遗留**：`c520118`/`67ff6a5` 在 dev，随下一发布 PR 入 main。#43/#41 已贴证据关闭。P2 剩 #42 三子项（需设计）/#44 压测；M1 功能主线 #17 LLM Gateway / #19 章节状态机；P0 生产就绪簇 #30/#32/#33/#34/#35（#33 生产登录需先设计）。
+
+### 2026-07-15 | #41 保真点②补回归测试 + 依赖审计门禁迁 osv-scanner
+
+**主题**：用户追问 #41 拆分时提到的两个「坑」是否仍在/有无 issue 跟踪 → 核实后补测试收口 ②；期间 push 触发发现 npm 退役 audit 端点致 #39 门禁全仓 CI 红 → 迁 osv-scanner。
+
+**完成内容**：
+
+1. **#41 两坑核实**（均已消化，非遗留 bug）：① 条件类型退化——已解决，残留仅 publish/revert 各一段 ~13 行 UoW 调用壳（TS 条件类型限制强制、匹配原结构，不值 issue）；② revert targetSha 读 retryable——代码正确但**不变量此前仅注释守、无测试**（盲区早于 #41）。用户选「现在补测试」。
+
+2. **#41 ② 回归测试**（`25d2da5`）—— `chapter-service.test.ts` 加 `revert targetSha 读网络失败 → gitea.unavailable 且幂等 retryable`：`fakeGit.setDown(true)` 令 getFile 抛通用 Error → revert 内联 retryable 包装成 503（幂等键 failed_retryable）；恢复后同 key 同 hash 重试**重新执行成功**（replayed=false）。若误改成 callGitea（final）则重试重放 503 而非重跑 → 用例失败拦回归。test:db 116→117 全绿。
+
+3. **依赖审计门禁迁 osv-scanner**（`4b4ba86` + `536d191`）—— npm 2026-07 退役 `/-/npm/v1/security/audits/quick`（及旧 fallback）端点（410），`pnpm audit`（含 pnpm 10.30.2）命中即 `ERR_PNPM_AUDIT_BAD_RESPONSE` 整体报错退出、`dependency-audit` job 全仓变红（**非查出漏洞**，本地复现确认）。改用 **osv-scanner**（读 `pnpm-lock.yaml`、查 osv.dev）+ `scripts/audit-osv-gate.mjs`：
+   - CI 动态解析最新 release 的 linux-amd64 资产下载（避免硬编码版本/资产名猜错）+ scan→JSON + schema 探针
+   - gate 分级**优先 GHSA 标签**（`database_specific.severity`，对齐旧 `--audit-level high` 口径）、CVSS 分（`groups[].max_severity`）仅标签缺失回退——**不擅自收紧成 CVSS 阈值**
+   - fail-closed：报告缺失/非法 JSON/有漏洞却全无法分级（schema 漂移）→ 阻断
+   - 真相源 §10（security-boundary.md）同步更新
+
+**关键坑**：首版 gate 按 CVSS `max_severity`（>=7=high）判，把 uuid `GHSA-w5hq-g745-h8pq`（CVSS_V3 7.5 但 GHSA 标签 MODERATE）误升级 high 阻断——与旧 npm audit 的**标签口径**不符。查 osv.dev 实测 3 通告（esbuild/postcss/uuid）标签均 MODERATE，改标签优先后放行、CI 绿。另坑：repo tsc 开 checkJs 连 `.mjs` 一起查，脚本隐式 any（`score` 参数 / `buckets[sev]` 索引）挂 typecheck job → 加 JSDoc 类型 + 分级桶改 Map。
+
+**验证**：dev CI `29391928206` 三 job（Typecheck/lint/tests 含 117 测试 + Dev services and migration + Dependency vulnerability audit）全绿。gate 本地 5 情形单测全过。
+
+**遗留**：`25d2da5`/`4b4ba86`/`536d191` 在 dev，随下一发布 PR 入 main。osv-scanner CI 用「latest」未 pin（fail-closed 兜 schema 漂移，可后续 pin 版本）。#39 已关（本次为外因 CI 回归修复，贴评论留痕不重开）。

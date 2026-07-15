@@ -227,7 +227,9 @@ return { allowed, math.floor(tokens), retry }
 
 ## 10. 供应链（#39，已实现）
 
-依赖漏洞扫描已落地（commit `436d3f3` + `2110f1a`）：`.github/dependabot.yml` 每周扫 npm + github-actions；CI `pnpm audit --audit-level high` 阻断 high/critical。**首次接入即挖出并修复 1 critical + 2 high**（vitest UI RCE / hono CORS 反射 / vite 路径绕过）。**坑点**：项目 registry 走 npmmirror 镜像**不实现 audit 端点**，audit 必须 `--registry=官方源`（详见 `codex-rules/known-issues.md`）。后续 moderate/low 由 Dependabot 周 PR 跟进。
+依赖漏洞扫描已落地（commit `436d3f3` + `2110f1a`）：`.github/dependabot.yml` 每周扫 npm + github-actions；CI `dependency-audit` job 阻断 high/critical。**首次接入即挖出并修复 1 critical + 2 high**（vitest UI RCE / hono CORS 反射 / vite 路径绕过）。后续 moderate/low 由 Dependabot 周 PR 跟进。
+
+**2026-07-15 工具迁移（`4b4ba86` + `536d191`）**：npm 退役 `/-/npm/v1/security/audits/quick`（及旧 fallback）端点（返回 410），`pnpm audit`（含 pnpm 10.30.2）命中即整体报错退出、audit job 全仓变红（非查出漏洞）。改用 **osv-scanner**（读 `pnpm-lock.yaml`、查 osv.dev，不依赖 npm 退役端点）+ `scripts/audit-osv-gate.mjs` 按严重度裁决。**分级口径**：优先 GHSA 严重度标签（osv.dev `database_specific.severity`，对齐旧 `--audit-level high` 的口径）；CVSS 聚合分（`groups[].max_severity`）仅标签缺失时回退——**不擅自收紧成 CVSS 阈值**（如 uuid `GHSA-w5hq-g745-h8pq` 的 CVSS_V3 为 7.5、按分算 high，但 GHSA 标签 MODERATE，仍放行）。**fail-closed**：报告缺失 / 非法 JSON / 有漏洞却全部无法分级（schema 漂移）→ 阻断，绝不把「没读懂」当「没 high+」放绿。旧 npmmirror registry 「audit 端点不实现」坑点随 `pnpm audit` 弃用一并作废。
 
 ## 11. 落地路线图
 
@@ -248,4 +250,4 @@ return { allowed, math.floor(tokens), retry }
 - [`deployment-and-operations.md`](./deployment-and-operations.md)——网络暴露/TLS/安全头/密钥/Valkey 资源（基础设施侧真相源）
 - [`i18n-and-error-codes.md`](./i18n-and-error-codes.md)——错误码 `{namespace}.{snake_case}` 约定与穷尽双表
 - [`concurrency-w-plus.md`](./concurrency-w-plus.md)——Valkey 短租约（限流与之共用客户端）
-- `codex-rules/known-issues.md`——pnpm audit 镜像 registry 坑点
+- `scripts/audit-osv-gate.mjs`——osv-scanner 结果按 GHSA 标签裁决 high+ 门禁（§10，替代已被 npm 端点退役打挂的 pnpm audit）
