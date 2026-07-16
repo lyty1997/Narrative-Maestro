@@ -76,10 +76,18 @@ jobs:
           chmod +x /usr/local/bin/osv-scanner
           osv-scanner --version
 
-      # 扫 lockfile → JSON。osv-scanner 查到任意漏洞即 exit 1（含 moderate/low），故 || true 收下，
-      # 由下一步 gate 脚本按严重度裁决（沿用旧策略：仅 high+ 阻断）。
+      # 扫 lockfile → JSON。osv-scanner：0=无发现、1=有发现；仅这两种结果交给下一步按严重度裁决。
+      # 其它退出码表示扫描失败或未发现可扫描包，必须原码失败，不能伪装成零漏洞。
       - name: Scan dependencies (osv-scanner)
-        run: osv-scanner scan source --lockfile=pnpm-lock.yaml --format=json --output=osv.json || true
+        run: |
+          set +e
+          osv-scanner scan source --lockfile=pnpm-lock.yaml --format=json --output=osv.json
+          status=$?
+          set -e
+          if [ "$status" -ne 0 ] && [ "$status" -ne 1 ]; then
+            echo "osv-scanner 执行失败，退出码：$status" >&2
+            exit "$status"
+          fi
 
       # 排障探针：打印 osv.json 顶层计数与样例字段，便于确认 osv-scanner 输出 schema 与 gate 脚本一致。
       - name: Probe osv.json schema
@@ -134,7 +142,7 @@ jobs:
           pnpm db:roles
           pnpm db:check
 
-      - name: Verify 0003 legacy-data upgrade and rollback
+      - name: Verify 0003/0004 legacy-data upgrade and rollback
         run: bash scripts/test-migration-0003.sh
 
       - name: Run PG integration matrix

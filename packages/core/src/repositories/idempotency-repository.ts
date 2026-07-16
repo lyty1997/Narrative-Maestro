@@ -14,6 +14,8 @@ export interface IdempotencyBeginInput {
   operationType: OperationType;
   idempotencyKey: string;
   requestHash: string;
+  // 仅用于已上线规范化规则的向后兼容：调用方枚举语义等价的旧 hash；新记录始终写 requestHash。
+  compatibleRequestHashes?: readonly string[];
   expiresAt: Date;
 }
 

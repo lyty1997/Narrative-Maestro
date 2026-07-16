@@ -4,8 +4,6 @@
  * create 走幂等 UoW，保证 rules 行、rules.created 与成功快照原子；PATCH 依 revision 乐观锁，
  * 与项目 PATCH 一样直接走 tenant transaction，不额外叠 Idempotency-Key。
  */
-import { isDeepStrictEqual } from "node:util";
-
 import { createUuidV7 } from "@narrative-maestro/shared";
 
 import type { CommandContext, ProjectId, RequestContext, TenantContext } from "../context.ts";
@@ -19,6 +17,7 @@ import type { RuleRecord } from "../domain/records.ts";
 import { ConflictDomainError, DomainError } from "../errors.ts";
 import type { RuleListQuery, RuleRecordPage, RuleRevisionPatch } from "../repositories/rule-repository.ts";
 import { translateRepositoryConflict } from "./conflict-translation.ts";
+import { jsonValuesEqual } from "./json-semantics.ts";
 import { computeRequestHash } from "./request-hash.ts";
 
 export interface RuleService {
@@ -58,12 +57,12 @@ function changedRulePatch(
   }
   if (
     command.writingConstraints !== undefined &&
-    !isDeepStrictEqual(command.writingConstraints, current.writingConstraints)
+    !jsonValuesEqual(command.writingConstraints, current.writingConstraints)
   ) {
     patch.writingConstraints = command.writingConstraints;
     fieldsChanged.push("writing_constraints");
   }
-  if (command.hookDesign !== undefined && !isDeepStrictEqual(command.hookDesign, current.hookDesign)) {
+  if (command.hookDesign !== undefined && !jsonValuesEqual(command.hookDesign, current.hookDesign)) {
     patch.hookDesign = command.hookDesign;
     fieldsChanged.push("hook_design");
   }

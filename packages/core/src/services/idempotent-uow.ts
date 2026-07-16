@@ -167,6 +167,9 @@ export function createIdempotentUnitOfWork(deps: Readonly<IdempotentUowDeps>): {
         operationType: opts.operationType,
         idempotencyKey: opts.idempotencyKey,
         requestHash: opts.requestHash,
+        ...(opts.compatibleRequestHashes === undefined
+          ? {}
+          : { compatibleRequestHashes: opts.compatibleRequestHashes }),
         expiresAt: new Date(Date.now() + ttlMs)
       })
     );

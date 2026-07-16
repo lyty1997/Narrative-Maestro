@@ -38,9 +38,15 @@ SQL
 
 bootstrap_ledger
 
-# 按账本 version 降序回滚（应用序的逆：先撤 0002 再撤 0001）。账本是回滚清单的唯一真相源——
+# 按账本 version 降序回滚（应用顺序的逆序）。账本是回滚清单的唯一真相源——
 # 只回滚「确已应用」的迁移，避免对未应用迁移空跑 down。
-mapfile -t versions < <(printf 'SELECT version FROM nm_meta.schema_migrations ORDER BY version DESC;\n' | query_sql | sed '/^$/d')
+if ! ledger_output="$(
+  printf 'SELECT version FROM nm_meta.schema_migrations ORDER BY version DESC;\n' | query_sql
+)"; then
+  echo "✗ 读取迁移账本失败，无法安全回滚" >&2
+  exit 1
+fi
+mapfile -t versions < <(printf '%s\n' "$ledger_output" | sed '/^$/d')
 
 if [[ "${#versions[@]}" -eq 0 ]]; then
   echo "· 账本为空，无已应用迁移可回滚（no-op）"

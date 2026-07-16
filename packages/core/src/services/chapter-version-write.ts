@@ -85,6 +85,35 @@ export interface ChapterWriteMethods {
   ): Promise<IdempotentOutcome<ChapterPublishResult>>;
 }
 
+// 0003 前 chapter.create 直接 hash 原始 command，因此 nullish 可选字段会因“省略 / 显式 null”形成不同旧 hash。
+// 新契约把两种写法统一为 null；为仍可 replay 的旧幂等行枚举语义等价的有限笛卡尔积，不能把其它业务字段纳入兼容面。
+function legacyCreateChapterRequestHashes(
+  operationType: CommandContext["operationType"],
+  command: Readonly<CreateChapterCommand>,
+  canonicalHash: string
+): readonly string[] {
+  const volumeVariants: readonly (CreateChapterCommand["volumeId"] | undefined)[] =
+    command.volumeId == null ? [undefined, null] : [command.volumeId];
+  const ruleVariants: readonly (CreateChapterCommand["ruleId"] | undefined)[] =
+    command.ruleId == null ? [undefined, null] : [command.ruleId];
+  const hashes = new Set<string>();
+
+  for (const volumeId of volumeVariants) {
+    for (const ruleId of ruleVariants) {
+      // 先克隆完整 command，再只切换两个历史规范化字段；未来新增业务字段时不会被手工重建静默漏掉。
+      const legacyCommand: CreateChapterCommand = { ...command };
+      if (volumeId === undefined) delete legacyCommand.volumeId;
+      else legacyCommand.volumeId = volumeId;
+      if (ruleId === undefined) delete legacyCommand.ruleId;
+      else legacyCommand.ruleId = ruleId;
+      hashes.add(computeRequestHash(operationType, legacyCommand));
+    }
+  }
+
+  hashes.delete(canonicalHash);
+  return [...hashes];
+}
+
 // publish / revert 共享的 UoW 选项骨架（code review #12）：两者出参同形 ChapterVersionResource、成功统一 201
 //（§4.3 单一固定值）、资源类型 chapter_version、用事务外预生成的 versionId 作 resourceId、同一份 toChapterVersionSnapshot。
 // 抽出骨架避免两处复制这 7 个字段——漏改一处（如只在 publish 改 successStatus）会让 publish / revert 的幂等快照口径悄悄漂移。
@@ -223,12 +252,14 @@ export function createChapterOp(
     volumeId: command.volumeId ?? null,
     ruleId: command.ruleId ?? null
   });
+  const compatibleRequestHashes = legacyCreateChapterRequestHashes(opts.operationType, command, requestHash);
   return deps.withIdempotentUnitOfWork(
     ctx,
     {
       operationType: opts.operationType,
       idempotencyKey: opts.idempotencyKey,
       requestHash,
+      compatibleRequestHashes,
       successStatus: 201,
       resourceType: "chapter",
       resourceId: chapterId,

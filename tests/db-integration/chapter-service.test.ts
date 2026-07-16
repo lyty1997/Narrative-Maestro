@@ -18,6 +18,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   buildSystemDb,
   buildTenantDb,
+  computeRequestHash,
   createChapterService,
   createDbClient,
   createIdempotentUnitOfWork,
@@ -503,6 +504,59 @@ describe("A.08 ChapterService 真 PG", () => {
         title: "第一章"
       }
     });
+  });
+
+  it("createChapter：0003 前省略可选字段的旧 hash 仍可按等价 null 语义 replay", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const volumeId = defaultVolumeId(projectId);
+    const ruleId = await seedRule(ctx, projectId, volumeId, 43);
+    const cases: readonly {
+      readonly original: CreateChapterCommand;
+      readonly retry: CreateChapterCommand;
+    }[] = [
+      {
+        original: mkCmd(projectId, 41, "双省略"),
+        retry: { ...mkCmd(projectId, 41, "双省略"), volumeId: null, ruleId: null }
+      },
+      {
+        original: { ...mkCmd(projectId, 42, "省略规则"), volumeId },
+        retry: { ...mkCmd(projectId, 42, "省略规则"), volumeId, ruleId: null }
+      },
+      {
+        original: { ...mkCmd(projectId, 43, "省略卷"), ruleId },
+        retry: { ...mkCmd(projectId, 43, "省略卷"), volumeId: null, ruleId }
+      }
+    ];
+
+    for (const testCase of cases) {
+      const opts = mkOpts("chapter.create");
+      const first = await service.createChapter(ctx, mkReq(), testCase.original, opts);
+      if (first.replayed) throw new Error("应首次执行");
+
+      const legacyHash = computeRequestHash("chapter.create", testCase.original);
+      const canonicalHash = computeRequestHash("chapter.create", {
+        ...testCase.original,
+        volumeId: testCase.original.volumeId ?? null,
+        ruleId: testCase.original.ruleId ?? null
+      });
+      expect(legacyHash).not.toBe(canonicalHash);
+      await client.system`
+        update idempotency_keys
+        set request_hash = ${legacyHash}
+        where tenant_id = ${ctx.tenantId}
+          and user_id = ${ctx.userId}
+          and operation_type = 'chapter.create'
+          and idempotency_key = ${opts.idempotencyKey}
+      `;
+
+      const replay = await service.createChapter(ctx, mkReq(), testCase.retry, opts);
+      expect(replay).toMatchObject({ replayed: true, responseStatus: 201 });
+
+      await expect(
+        service.createChapter(ctx, mkReq(), { ...testCase.retry, title: "业务内容已改变" }, opts)
+      ).rejects.toMatchObject({ code: "request.idempotency_conflict", httpStatus: 409 });
+    }
   });
 
   it("createChapter：缺省/null 解析真实默认卷，显式卷原样落库，跨项目卷 → volume.not_found", async () => {

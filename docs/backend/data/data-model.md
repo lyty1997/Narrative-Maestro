@@ -213,7 +213,7 @@ chapters                # 章节元数据（正文走 git，不落这张表）
 
 创建 Chapter / Rule 时，`volume_id` 省略或为 `null` 仅表示“使用当前项目的默认卷”；service 必须在事务内按当前 tenant、active project 与 active `volume_number=1` 解析出真实 UUID 后再写入，数据库中的 `chapters.volume_id` / `rules.volume_id` 永远非空。显式 UUID 必须命中同 tenant、同 project、未软删的 Volume，否则返回 `volume.not_found`。创建 Chapter 时如带 `rule_id`，该 Rule 还必须同 tenant、同 project、同 `chapter_number`、同解析后的 `volume_id` 且未软删；任一不符统一返回 `rule.not_found`，避免泄露跨租户或跨项目资源。
 
-**既有数据迁移顺序**：先创建 `volumes` / `rules` 表；再为每个既有项目补一条上述默认卷，并把该项目所有 `chapters.volume_id` 回填为其真实 ID；最后为 `chapters.volume_id` 增加 FK 与 `NOT NULL`。迁移不改写 append-only 历史事件，也不为回填状态伪造 `volume.created`；旧事件缺少 `volume_id` 时按其 `project_id` 对应的默认卷解释，缺少 `rule_id` 时只表示当时没有可验证的规则断言，不得伪造 Rule。仍在 TTL 内、`resource_id` 可确认指向真实章节的旧 `chapter.create` 成功幂等快照，无论原 `volume_id` 是空还是未经 FK 验证的任意非空 UUID，都随迁移覆盖为该章节归属的真实默认卷 ID，确保 replay 继续符合新的非空 wire schema。
+**既有数据迁移顺序**：先创建 `volumes` / `rules` 表；再为每个既有项目补一条上述默认卷，并把该项目所有 `chapters.volume_id` 回填为其真实 ID；最后为 `chapters.volume_id` 增加 FK 与 `NOT NULL`。迁移不改写 append-only 历史事件，也不为回填状态伪造 `volume.created`；旧事件缺少 `volume_id` 时按其 `project_id` 对应的默认卷解释，缺少 `rule_id` 时只表示当时没有可验证的规则断言，不得伪造 Rule。仍保留且可回放、`resource_id` 可确认指向真实章节的旧 `chapter.create` 成功幂等快照，无论 `expires_at` 或原 `volume_id` 如何，都随迁移覆盖为该章节归属的真实默认卷 ID，确保 replay 继续符合新的非空 wire schema。
 
 ### 1.2. 知识图谱节点事实表（每类实体独立表）
 

@@ -3066,3 +3066,11 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **验证**：计量定向测试 19/19；`pnpm verify` 全绿（20 files / 239 tests），文档链接、Prettier、TypeScript 与 ESLint 均通过。
 
 **遗留**：#17 实现 concrete adapter 时须校验 provider 响应 model 不得暗中换模，并对同一 LLMRequest 的归因 / 时区查询做 request-scoped memoize。
+
+### 2026-07-16 | Review 五项已知缺陷修复
+
+**完成内容**：OSV 门禁同时校验扫描器退出码与顶层 `results` schema，异常不再伪装零漏洞；`chapter.create` 在规范化主 hash 外兼容 0003 前 optional 字段省略/null 的等价旧 hash，非等价请求仍冲突；0003 up/down 取消 succeeded 快照的 TTL 截断，并以 0004 修复已记账跳过旧迁移的数据库；`db-rollback.sh` 先捕获并验证账本查询，失败不再误报 no-op；Rule PATCH 使用 JSON/JSONB 规范化比较，`-0`/`0` 同值不推进 revision 或追加事件。
+
+**验证**：`pnpm verify` 全绿（22 files / 246 tests）；`pnpm test:db` 真 PostgreSQL 全绿（10 files / 139 tests）；0002→0003→0004→0004.down→0003.down 隔离迁移往返、`pnpm build`、`pnpm db:check` 均通过。本机已执行旧版 0003 的开发库应用 0004 时实修 421 条成功快照。
+
+**遗留**：改动尚未提交；`db-migrate.sh` 另有同类 process-substitution 状态传播风险，但不属于本轮 review 的五项已知缺陷，未混入本次修复。

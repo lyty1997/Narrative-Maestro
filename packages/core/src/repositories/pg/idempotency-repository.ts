@@ -108,7 +108,8 @@ export class PgIdempotencyRepository implements IdempotencyRepository {
   }
 
   private async evaluate(row: IdempotencyRow, input: IdempotencyBeginInput): Promise<IdempotencyBeginResult> {
-    if (row.requestHash !== input.requestHash) {
+    const compatible = input.compatibleRequestHashes?.includes(row.requestHash) ?? false;
+    if (row.requestHash !== input.requestHash && !compatible) {
       return { kind: "conflict" };
     }
     switch (row.status) {

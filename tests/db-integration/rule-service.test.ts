@@ -402,6 +402,28 @@ describe("RuleService 真 PG", () => {
     });
   });
 
+  it("patchRule：JSONB 规范化后相同的 -0/0 是 no-op，不误报 revision_conflict", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const command: CreateRuleCommand = {
+      ...mkCmd(projectId, 1, "数值规范化"),
+      writingConstraints: { weight: 0, nested: { bias: 0 } }
+    };
+    const created = await service.createRule(ctx, mkReq(), command, mkOpts());
+    if (created.replayed) throw new Error("应首次执行");
+    const updatedAt = created.result.updatedAt.getTime();
+
+    const noOp = await service.patchRule(ctx, mkReq(), {
+      ruleId: created.result.id,
+      revision: 1,
+      writingConstraints: { nested: { bias: -0 }, weight: -0 }
+    });
+
+    expect(noOp.revision).toBe(1);
+    expect(noOp.updatedAt.getTime()).toBe(updatedAt);
+    expect((await ruleEvents(ctx, noOp.id)).map((event) => event.kind)).toEqual(["rules.created"]);
+  });
+
   it("patchRule：不存在与跨租户读取都统一为 rule.not_found", async () => {
     const ctxA = await seedTenant();
     const ctxB = await seedTenant();

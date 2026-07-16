@@ -671,4 +671,44 @@ describe("A.05-5 Repository 运行时行为", () => {
       expect(r2.record.errorCode).toBeNull();
     }
   });
+
+  it("幂等 reclaim：兼容旧 hash 重入后将记录升级为当前主 hash", async () => {
+    const { userId, tenantId } = await seedTenant();
+    const key = `chapter.create:${createUuidV7()}`;
+    const base = {
+      tenantId,
+      userId,
+      operationType: "chapter.create" as const,
+      idempotencyKey: key,
+      expiresAt: new Date(Date.now() + 15 * 60 * 1000)
+    };
+    const legacyHash = "d".repeat(64);
+    const canonicalHash = "e".repeat(64);
+    const first = await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.idempotency.begin({ ...base, requestHash: legacyHash })
+    );
+    if (first.kind !== "started") throw new Error("首次 begin 应 started");
+    await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.idempotency.markFailedRetryable({
+        id: first.record.id,
+        responseStatus: 503,
+        responseBody: { error: "transient" },
+        errorCode: "system.unknown"
+      })
+    );
+
+    const reclaimed = await withTenantTransaction({ tenantId, userId }, (db) =>
+      db.idempotency.begin({
+        ...base,
+        requestHash: canonicalHash,
+        compatibleRequestHashes: [legacyHash]
+      })
+    );
+    expect(reclaimed.kind).toBe("started");
+    if (reclaimed.kind === "started") {
+      expect(reclaimed.record.id).toBe(first.record.id);
+      expect(reclaimed.record.requestHash).toBe(canonicalHash);
+      expect(reclaimed.record.status).toBe("processing");
+    }
+  });
 });

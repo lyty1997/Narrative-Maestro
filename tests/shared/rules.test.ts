@@ -50,4 +50,13 @@ describe("Rules JSONB wire 边界", () => {
       RulePatchRequestSchema.safeParse({ revision: 1, hook_design: { invalid: undefined } }).success
     ).toBe(false);
   });
+
+  it("接受 JSON/JSONB 可表示的 -0", () => {
+    expect(
+      RulePatchRequestSchema.safeParse({
+        revision: 1,
+        writing_constraints: { weight: -0 }
+      }).success
+    ).toBe(true);
+  });
 });

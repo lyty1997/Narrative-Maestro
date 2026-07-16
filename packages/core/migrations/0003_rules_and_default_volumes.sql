@@ -1,7 +1,7 @@
 -- M1.A.13：真实默认卷 + Rules 数据地基。
 --
 -- 迁移顺序刻意固定为：建表 → 为全部既有项目（含软删）补默认卷 → 覆盖回填全部旧章节 →
--- 规范化仍在 TTL 内的成功幂等快照 → 收紧 chapters.volume_id NOT NULL + 复合归属 FK → RLS/授权。
+-- 规范化全部仍保留的成功幂等快照 → 收紧 chapters.volume_id NOT NULL + 复合归属 FK → RLS/授权。
 -- 这样既不信任 0001 时期无 FK 的历史 volume_id，也不会在收紧约束时留下悬空值。
 
 -- 复合归属 FK 的父键：project.id 虽全局唯一，仍显式带 tenant_id，防子表把别租户 ID 与本租户拼接。
@@ -147,7 +147,7 @@ WHERE v.tenant_id = c.tenant_id
   AND v.volume_number = 1
   AND v.deleted_at IS NULL;
 
--- 成功快照是 replay 的 wire 资源；规范化仍在 TTL 内、resource_id 确认指向章节的全部 chapter.create 快照。
+-- 成功快照会在记录仍存在期间无条件 replay；规范化 resource_id 确认指向章节的全部 chapter.create 快照。
 -- 旧非空 volume_id 与旧章节行一样未经 FK 验证，也必须覆盖，不能 replay 一个已被迁移丢弃的悬空 UUID。
 UPDATE idempotency_keys AS i
 SET
@@ -158,7 +158,6 @@ WHERE i.tenant_id = c.tenant_id
   AND i.resource_id = c.id
   AND i.operation_type = 'chapter.create'
   AND i.status = 'succeeded'
-  AND i.expires_at > now()
   AND jsonb_typeof(i.response_body) = 'object';
 
 ALTER TABLE chapters

@@ -16,7 +16,6 @@ BEGIN
         updated_at = now()
       WHERE operation_type = 'chapter.create'
         AND status = 'succeeded'
-        AND expires_at > now()
         AND jsonb_typeof(response_body) = 'object'
         AND response_body ? 'volume_id'
     $sql$;

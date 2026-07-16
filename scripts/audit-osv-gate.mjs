@@ -59,6 +59,18 @@ try {
   process.exit(1);
 }
 
+if (
+  typeof report !== "object" ||
+  report === null ||
+  !Object.hasOwn(report, "results") ||
+  !Array.isArray(Reflect.get(report, "results"))
+) {
+  console.error(
+    `✗ osv-scanner 报告结构无效（${path}）：顶层 results 必须是数组；扫描器可能执行失败或输出 schema 已变更。`
+  );
+  process.exit(1);
+}
+
 // 用 Map 存分级桶（避免 checkJs 下用字符串索引对象字面量报 no-index-signature）。
 /** @type {Map<string, string[]>} */
 const buckets = new Map([
@@ -80,9 +92,7 @@ function bucketFor(name) {
 }
 
 const seen = new Set();
-const results = Array.isArray(/** @type {any} */ (report)?.results)
-  ? /** @type {any} */ (report).results
-  : [];
+const results = /** @type {any[]} */ (Reflect.get(report, "results"));
 for (const result of results) {
   for (const pkg of result?.packages ?? []) {
     const pkgName = pkg?.package?.name ?? "?";

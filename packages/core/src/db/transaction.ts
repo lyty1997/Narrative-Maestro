@@ -83,6 +83,8 @@ export type IdempotentUowFn<T, E = undefined> = (tx: TenantDb, effect: E) => Pro
 // （status 语义 / 资源标识 / 快照序列化器）。T = 业务回调返回的 domain 结果。
 export interface IdempotentUowOptionsBase<T> extends CommandContext {
   requestHash: string;
+  // 历史规范化兼容值；只能由 service 从同一 domain command 的等价旧表示计算，不能用来放宽业务差异。
+  compatibleRequestHashes?: readonly string[];
   // 业务成功语义状态：资源新建=201 / 其余=200。写入幂等表 response_status；apps/api replay 时复用（meta 仍用当次请求）。
   // 这是"业务成功语义"（是否新建资源）而非 HTTP method/route，故不违反 §8「HTTP 概念不进 service」。
   successStatus: number;

@@ -56,6 +56,26 @@ describe("computeRequestHash（§7.1）", () => {
     expect(a).not.toBe(b);
   });
 
+  it("锁定 0003 前 chapter.create 旧 hash，防兼容向量随 canonical 算法漂移", () => {
+    const base = {
+      projectId: "00000000-0000-7000-8000-000000000100",
+      chapterNumber: 7,
+      title: "旧哈希"
+    };
+    const volumeId = "00000000-0000-7000-8000-000000000150";
+    const ruleId = "00000000-0000-7000-8000-000000000160";
+
+    expect([
+      computeRequestHash("chapter.create", base),
+      computeRequestHash("chapter.create", { ...base, volumeId }),
+      computeRequestHash("chapter.create", { ...base, ruleId })
+    ]).toEqual([
+      "57328ef3cbafa5411492fea4469f12fa4862b1f1973e60e8c729ad38220be973",
+      "b9b0d5346bc570672f91d6dd65c6a33ee346673c3cdac2c011bffe08d987b3e7",
+      "2ba765f2c9024bb8df2da087f13154debe0419288f55d6634868d95e42763558"
+    ]);
+  });
+
   it("输出为 64 位小写 hex（sha256）", () => {
     expect(computeRequestHash("project.create", { title: "x" })).toMatch(/^[0-9a-f]{64}$/);
   });

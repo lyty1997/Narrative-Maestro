@@ -143,8 +143,8 @@ VALUES
     'deleted-project-chapter'
   );
 
--- 未来 TTL + succeeded + resource_id 命中真实章节的 object 快照都必须规范化：null / 旧非空 / 缺字段。
--- expired、failed、错 resource_id、非 object 则不得被 up 误改；rule.create 用于验证 down 清理悬空 replay。
+-- succeeded + resource_id 命中真实章节的 object 快照都必须规范化：null / 旧非空 / 缺字段 / expired。
+-- failed、错 resource_id、非 object 则不得被 up 误改；rule.create 用于验证 down 清理悬空 replay。
 INSERT INTO idempotency_keys (
   id,
   tenant_id,
@@ -387,17 +387,21 @@ BEGIN
   IF actual IS DISTINCT FROM deleted_volume_id::text THEN
     RAISE EXCEPTION '未来 TTL/缺字段 snapshot 或软删项目未规范化';
   END IF;
+  SELECT response_body ->> 'volume_id' INTO actual
+  FROM idempotency_keys WHERE id = '00000000-0000-7000-8000-000000000404';
+  IF actual IS DISTINCT FROM active_volume_id::text THEN
+    RAISE EXCEPTION 'expired succeeded snapshot 未规范化';
+  END IF;
   FOR actual IN
     SELECT response_body ->> 'volume_id'
     FROM idempotency_keys
     WHERE id IN (
-      '00000000-0000-7000-8000-000000000404',
       '00000000-0000-7000-8000-000000000405',
       '00000000-0000-7000-8000-000000000406'
     )
   LOOP
     IF actual IS DISTINCT FROM '00000000-0000-7000-8000-00000000f001' THEN
-      RAISE EXCEPTION 'expired/failed/错 resource snapshot 被 up 误改';
+      RAISE EXCEPTION 'failed/错 resource snapshot 被 up 误改';
     END IF;
   END LOOP;
   IF (
@@ -432,6 +436,56 @@ END
 $migration_0003_up$;
 SQL
 
+echo "▶ 模拟旧版 0003 已记账后应用 0004 数据补丁"
+psql_db "$TEST_DB" --single-transaction <<'SQL'
+UPDATE idempotency_keys
+SET response_body = jsonb_set(
+  response_body,
+  '{volume_id}',
+  to_jsonb('00000000-0000-7000-8000-00000000f001'::text),
+  true
+)
+WHERE id = '00000000-0000-7000-8000-000000000404';
+SQL
+apply_sql_file packages/core/migrations/0004_chapter_create_snapshot_replay.sql
+psql_db "$TEST_DB" --single-transaction <<'SQL'
+DO $migration_0004_up$
+DECLARE
+  expected text;
+  actual text;
+BEGIN
+  SELECT c.volume_id::text INTO expected
+  FROM chapters AS c
+  WHERE c.id = '00000000-0000-7000-8000-000000000301';
+  SELECT response_body ->> 'volume_id' INTO actual
+  FROM idempotency_keys
+  WHERE id = '00000000-0000-7000-8000-000000000404';
+  IF actual IS DISTINCT FROM expected THEN
+    RAISE EXCEPTION '0004 未修复旧版 0003 遗留的 expired succeeded snapshot';
+  END IF;
+END
+$migration_0004_up$;
+SQL
+apply_sql_file packages/core/migrations/0004_chapter_create_snapshot_replay.down.sql
+psql_db "$TEST_DB" --single-transaction <<'SQL'
+DO $migration_0004_down$
+DECLARE
+  expected text;
+  actual text;
+BEGIN
+  SELECT c.volume_id::text INTO expected
+  FROM chapters AS c
+  WHERE c.id = '00000000-0000-7000-8000-000000000301';
+  SELECT response_body ->> 'volume_id' INTO actual
+  FROM idempotency_keys
+  WHERE id = '00000000-0000-7000-8000-000000000404';
+  IF actual IS DISTINCT FROM expected THEN
+    RAISE EXCEPTION '0004.down 不得重新引入不可回放的旧 snapshot';
+  END IF;
+END
+$migration_0004_down$;
+SQL
+
 echo "▶ 回滚 0003 并验证 0002 形态恢复"
 apply_sql_file packages/core/migrations/0003_rules_and_default_volumes.down.sql
 psql_db "$TEST_DB" --single-transaction <<'SQL'
@@ -464,7 +518,7 @@ BEGIN
     RAISE EXCEPTION '0003.down 残留指向已删除 Rule 的 replay';
   END IF;
 
-  -- down 只把仍有效的成功 object chapter.create 快照恢复为旧契约 null；expired/failed/array 保持原样。
+  -- down 把全部成功 object chapter.create 快照恢复为旧契约 null，不以 expires_at 截断；failed/array 保持原样。
   FOR actual IN
     SELECT response_body ->> 'volume_id'
     FROM idempotency_keys
@@ -472,6 +526,7 @@ BEGIN
       '00000000-0000-7000-8000-000000000401',
       '00000000-0000-7000-8000-000000000402',
       '00000000-0000-7000-8000-000000000403',
+      '00000000-0000-7000-8000-000000000404',
       '00000000-0000-7000-8000-000000000406'
     )
   LOOP
@@ -482,13 +537,10 @@ BEGIN
   FOR actual IN
     SELECT response_body ->> 'volume_id'
     FROM idempotency_keys
-    WHERE id IN (
-      '00000000-0000-7000-8000-000000000404',
-      '00000000-0000-7000-8000-000000000405'
-    )
+    WHERE id = '00000000-0000-7000-8000-000000000405'
   LOOP
     IF actual IS DISTINCT FROM '00000000-0000-7000-8000-00000000f001' THEN
-      RAISE EXCEPTION '0003.down 误改 expired/failed snapshot';
+      RAISE EXCEPTION '0003.down 误改 failed snapshot';
     END IF;
   END LOOP;
   IF (
@@ -504,4 +556,4 @@ END
 $migration_0003_down$;
 SQL
 
-echo "✓ 0002 → 0003 → 0003.down 旧数据迁移回归通过（隔离库：$TEST_DB）"
+echo "✓ 0002 → 0003 → 0004 → 0004.down → 0003.down 旧数据迁移回归通过（隔离库：$TEST_DB）"
