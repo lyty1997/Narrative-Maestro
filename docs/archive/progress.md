@@ -2985,6 +2985,32 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 
 **遗留**：`25d2da5`/`4b4ba86`/`536d191` 在 dev，随下一发布 PR 入 main。osv-scanner CI 用「latest」未 pin（fail-closed 兜 schema 漂移，可后续 pin 版本）。#39 已关（本次为外因 CI 回归修复，贴评论留痕不重开）。
 
+### 2026-07-15 | 精炼 Agent 项目入口
+
+**完成内容**：将根 `AGENTS.md` 收敛为「设计硬门槛 + 按需导航」；移除已由 `docs/` 或 `codex-rules/` 承载的技术栈、选型理由、通用执行纪律与解释细则，并要求已知问题按关键词检索，降低重复注入与上下文噪声。
+
+**验证**：核对全部导航目标存在；本次仅改规则文档，无代码门禁与 UI 验证项。
+
+**遗留**：无。
+
+### 2026-07-15 | codex-rules Topic 化与语义压缩
+
+**完成内容**：新增 `codex-rules/README.md` 唯一工程规则入口，按工作流、TypeScript、测试、资源、Python、Git/CI、Issue、语言、Markdown 图、失败处理和已知问题路由；根 `AGENTS.md` 与 `docs/README.md` 收敛为单入口导航。重写全局入口及 10 份规则文档，删除版本戳、重复清单、可由配置读取的枚举和跨 topic 复述。`known-issues.md` 从事故长文改为四类 Topic 检索表，只保留关键词与稳定规避不变量；历史细节仍由 Git / issue / progress 承载。PlantUML skill 与脚本按需加载且属于可执行实现，保持不变。
+
+**压缩结果**：`codex-rules/` 总量由 75,455 B / 1,230 行降至 28,091 B / 517 行（含未改动的 8,473 B skill + 脚本），减少 62.8%；`known-issues.md` 由 37,772 B 降至 4,813 B；根 `AGENTS.md` 进一步降至 648 B / 13 行。
+
+**验证**：`git diff --check` 通过；`pnpm check:docs` 扫描 35 份设计文档，无悬空引用；新入口与规则间 Markdown 链接逐项核对目标存在。本次无代码、UI 或运行时改动，不运行对应门禁。
+
+**遗留**：`check:docs` 当前只扫描 `docs/`，本次以逐项文件存在性核对补足 `AGENTS.md` / `codex-rules/` 链接；若未来希望自动覆盖工程规则，可单独设计扩展检查器范围。
+
+### 2026-07-15 | 清理失效 known issues
+
+**完成内容**：核对 22 条 Topic 后删除已失效的 `ENV-04`（已停用的 Markdown HTML 预览后台启动路径）与 `GH-01`（当前仓库实测 `gh run list --commit <精确 headSha>` 已正常返回 run）；`GH-02` 删除新版 CLI 已支持的 `gh pr checks --json` 旧限制，仅保留本机 `gh 2.45.0` 仍适用的 `pr edit/projectCards` 故障，并改成“优先升级、旧版复现时才走 REST”的版本限定规则。
+
+**验证**：`git diff --check` 与 `pnpm check:docs` 通过；本次仅改规则索引与历史进度，无代码、UI 或运行时验证项。
+
+**遗留**：本机 `gh` 升级后应重新核对 `GH-02`，若不再复现即可删除。
+
 ### 2026-07-15 | #66/#68/#69 收口
 
 **完成内容**：

@@ -120,10 +120,4 @@ docs/
 - 处理并发冲突 → `cross-cutting/concurrency-w-plus.md`
 - 写错误处理 → `cross-cutting/i18n-and-error-codes.md`
 
-工程规范不放在 `docs/` 设计文档区，统一参考项目根目录 `codex-rules/`：
-
-- 通用工作流 → `codex-rules/rules/codex-workflow.md`
-- TypeScript 编码 → `codex-rules/rules/typescript-coding-rules.md`
-- TypeScript 测试 → `codex-rules/rules/typescript-testing-rules.md`
-- 并发与资源 → `codex-rules/rules/concurrency-resource-safety.md`
-- 工具失败处理 → `codex-rules/rules/tool-failure.md`
+工程规范不在 `docs/` 重复维护；从 [`codex-rules/README.md`](../codex-rules/README.md) 按 topic 加载。

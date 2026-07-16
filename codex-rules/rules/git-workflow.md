@@ -1,77 +1,14 @@
-# Git 工作流
+# Git / CI 规则
 
-> 版本：v1.0 | 日期：2026-05-08 | 状态：已确认（用户决议落地）
+## 分支与提交
 
----
+- `main` 为发布分支，不直提；`dev` 为开发主干。长期分支用 `feature/s{N}-*`、`bugfix/*`、`release/*`；Codex 临时分支默认 `codex/*`，用户指定优先。
+- commit header：`<type>(<scope>): <English> / <中文>`，总长不超过 100；`type` 为 `feat|fix|docs|style|refactor|test|chore`。以 commitlint 为最终判据。
+- 不写 AI / 模型署名或无关 footer；一个 commit 对应一个可验收意图，不混合纯格式化与行为改动。
+- 提交前验证、密钥检查、spec / progress 同步遵循 [`codex-workflow.md`](codex-workflow.md)。
 
-## 1. 分支
+## Push / PR 后闭环
 
-- `main`：稳定发布分支，不直接提交。
-- `dev`：开发主干。
-- 人工长期功能分支：`feature/s{N}-{描述}`、`bugfix/{描述}`、`release/{版本}`。
-- Codex 临时工作分支默认使用 `codex/{任务描述}`，除非用户指定其他命名。
-
----
-
-## 2. 提交格式
-
-```text
-<type>(<scope>): <English 主题> / <中文主题>
-```
-
-中英双语、英文在前，用 ` / ` 分隔英文与中文两段。由 `commitlint`（`.husky/commit-msg` 调用）机器校验，注意 `header-max-length` 上限 100 字符（含 `type(scope): ` 前缀），两段主题都要写简洁。
-
-`type` 取值：
-
-- `feat`
-- `fix`
-- `docs`
-- `style`
-- `refactor`
-- `test`
-- `chore`
-
-常用 `scope`：
-
-- `api`
-- `web`
-- `shared`
-- `agents`
-- `data`
-- `llm`
-- `docs`
-- `infra`
-
-示例：
-
-```text
-docs(engineering): add codex coding workflow / 增加 Codex 编码工作流
-```
-
-提交信息不得包含 AI 署名、模型名称或无关协作者 footer。
-
----
-
-## 3. 提交前
-
-- 运行与改动相关的类型检查、lint、测试。
-- 确认没有密钥、token、密码、真实用户内容进入提交。
-- 文档变更确认链接和路径有效。
-- 代码变更确认对应 spec / progress 已同步。
-
----
-
-## 4. Patch 粒度
-
-- 每个可验收 feature 尽量独立提交，便于回滚。
-- 大任务拆成文档、基础设施、后端、前端、测试等小提交。
-- 不把纯格式化和行为改动混在同一提交里。
-
----
-
-## 5. push / merge 后 — 必须观察 CI
-
-- push 到 `main`/`dev`，或合并 PR 后，必须主动观察 `.github/workflows/ci.yml` 的运行结果，不能推完/合完就视为任务结束。
-- 有 PR 时用 `gh pr checks <PR号> --watch` 跟踪；直接 push 到分支时用 `gh run watch`（或先 `gh run list --branch <分支名>` 找到对应 run 再 `gh run watch <run-id>`）。
-- CI 未通过（`quality` / `dependency-audit` / `database` 任一 job 失败）：定位失败原因 → 本地修复并重跑对应命令（`pnpm verify`、`pnpm test:db` 等）验证 → 重新推送 → 再次观察，直到全部转绿。`stability.yml` 是每日 cron + 手动触发，不在 push/merge 即时观察范围内。
-- 不允许在 CI 红色或状态未知的情况下汇报任务完成。
+- push 或 merge 后必须观察 `.github/workflows/ci.yml`；PR 用 `gh pr checks <n> --watch`，直接分支用 `gh run list --branch <branch>` 定位后 `gh run watch <id>`。
+- 任一必需 job 失败：定位根因 → 本地复现 / 修复 → 重跑 → push → 再观察，直到绿色。
+- CI 红色或状态未知不得汇报完成。CLI 特殊坑按关键词检索 [`../known-issues.md`](../known-issues.md) 的 GitHub / CI topic。
