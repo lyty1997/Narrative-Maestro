@@ -1896,7 +1896,7 @@ UI/交互层（A 系列，章节编辑器）：
 
 完成内容：
 
-- **归档旧 Phase 2 issue**：AXMI-1~7 / 15 / 16（仍 active 的 9 个）全部 Canceled；AXMI-8~14 早已 Duplicate/Canceled。理由：内容已过时（写「固定 5 Agent」「8 维 Reviewer」，与当前「4 核心+N 扩展」「9 维 Reviewer」不符）。
+- **归档旧 Phase 2 issue**：AXMI-1~~7 / 15 / 16（仍 active 的 9 个）全部 Canceled；AXMI-8~~14 早已 Duplicate/Canceled。理由：内容已过时（写「固定 5 Agent」「8 维 Reviewer」，与当前「4 核心+N 扩展」「9 维 Reviewer」不符）。
 - **创建 M1 里程碑**：`M1 — 单用户单项目最小闭环`（target 2026-08-22），描述含范围真相源指针与不做项。
 - **创建 28 个 M1 task issue（AXMI-27~54）**，1:1 映射 plan §4，按附录 A 依赖图设 blocked-by：
   - 已完成入档 Done（5）：A.01=27 / A.02=28 / C.01=29 / D.01=30 / D.02=31（与 commit b8961ec 等一致：bootstrap 已落地，业务层待按定稿契约重建）
@@ -2599,18 +2599,21 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **主题**：把 `ChapterService.publish` 从 `reject` 占位做成真实现——UoW + 外部副作用钩子（P1）+ `commitFile`（P2）拼成跨存储 publish 时序，端到端可用。
 
 **落地（13 处源码 + 2 处测试）**：
+
 - core 契约：`TenantContext.userName`（commit author 身份，可选非破坏，auth-boundary 注入）+ 新建 `ChapterVersionRepository`（`insertVersion`/`findByGitRef`）+ `ChapterRepository.clearPublishedDraft`（无变化收口）+ `TenantDb.chapterVersions` 接线 + index 导出。
 - core PG：`PgChapterVersionRepository`（`insertVersion` 探测 23505 唯一索引 `chapter_versions_git_ref_idx` → `RepositoryConflictError(chapter.git_ref_conflict)`；`findByGitRef`）+ `PgChapterRepository.clearPublishedDraft`（只清 `draft_content_temp`+推 `draft_revision`，不动主行）+ 工厂装配。
 - `ChapterService.publish`：UoW `successStatus=201` + 钩子（只读短事务读草稿 + 预校验三锁 + submit_for_review 状态前置 + `commitFile` content_hash 幂等；Gitea 失败包 `gitea.unavailable` retryable）→ tx2 原子（无变化短路 `findByGitRef`→`clearPublishedDraft` / 自愈 fall-through / `publishGitRef` 三锁终校 / `insertVersion` / append `chapter.published` / `submit_for_review` 迁 REVIEWING + `chapter.status_changed`）。返回纠偏为 `IdempotentOutcome<ChapterPublishResult{chapter,version,commitMessage}>`（`message` 需 commit msg 而版本表不存它）。
 - apps/api：wire mapper `chapterPublishResultToVersionResource` + container 注入 `gitContentStore`/`toChapterVersionSnapshot`（同一 GiteaClient 实例既是 `GitRepoProvisioner` 又是 `GitContentStore`）+ `POST /chapters/{id}/publish`（强制 Idempotency-Key+CSRF / `replayed` 分流）+ auth-boundary 透传 userName。
 
 **对抗复核（ultracode Workflow，4 视角 × 对抗验证，16 agent）**：12 finding，确认 9 / 剔除 3（误报：change_size 自愈=0 符合「相对 HEAD」定义 / 双 getFile 窗口无害 / fake 忽略 ref 单分支等价）。**确认项已全部收口**：
+
 - **P1**：无变化短路漏 `submit_for_review` 迁移（USER_REVIEW/APPROVED + 内容未变 + submit→静默不进审核流）→ 抽 `applySubmitForReview` helper，短路/正常分支共用。
 - **P2**：`insertVersion` 唯一冲突 `RepositoryConflictError` 未翻译→冒泡 500 → tx2 加 try/catch 翻 `DomainError(chapter.git_ref_conflict)`（同 createChapter 范式）。
 - **P2**：失败终态重放经 `okWithStatus` 误包成 `{data:{error_code}}` 成功封套（系统性，三写路由都有）→ 新增 `replayResponse` 分流 helper（2xx→data 封套 / 非 2xx→错误封套），projects+chapters 三处统一切换。
 - **P2/P3**：`chapter.published` payload 零断言 / `submit_for_review` 缺终值断言 / git_ref 正则锁死 fake / 无变化 message 漂移（文档化 §4.2 step0）/ eventstore 注释空头承诺（改诚实）→ 全部补齐。
 
 **坑点 / 决策**：
+
 - `submit_for_review` 状态前置移到钩子预校验（非法迁移 commit 前拒，无孤儿）+ tx2 step4 再校（防御）。
 - `chapterTransitionAllowed` 先赋 `readonly ChapterStatus[]` 再 `includes`，绕开 `as const` 元组把实参收窄到字面量（无 as 断言）。
 - 文件路径 M1 固定 `chapters/v01/ch{num:03d}.md`（volumeId 恒 null）；author = userName 回退 userId + `<user_id@nm.local>`。
@@ -2626,6 +2629,7 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **主题**：`ChapterService.listVersions / getVersion / diffVersions` 三读方法 + `GET /versions`、`/versions/{sha}`、`/diff` 三路由真实现。版本列表 = PG 行（source/author/sha/created_at 权威）联 Gitea commit message（D5）；单版本正文 = PG findByGitRef + Gitea getFile；diff = 两版正文 TS 端 jsdiff 算。
 
 **落地（新增 + 改动）**：
+
 - core 端口：新窄端口 `GitHistoryReader.listCommits`（与 GitRepoProvisioner / GitContentStore 并列，GiteaClient 实现三端口交集）；GiteaClient `listCommits`（GET /commits?sha&path&limit，URLSearchParams，404→[]，zod 收窄）。
 - core 仓储：`ChapterVersionRepository.listVersions`（keyset 游标，`created_at desc, git_ref desc`，git_ref 次级键）。
 - core 工具：`services/chapter-diff.ts`（依赖 `diff`/jsdiff ^9 MIT 零运行时依赖）——`structuredPatch` 统计增删行 + `createTwoFilesPatch` 出 unified 文本 + 1e6 截断（增删行取截断前全量）。
@@ -2633,6 +2637,7 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 - apps/api：3 wire mapper（`versionResourceFields` 共享 + content/diff）+ container 注入 `gitHistoryReader=giteaClient` + 3 GET 路由（读不走幂等/CSRF，diff 的 base/head 走 `requireGitRef` 校验 → `request.validation_failed`，版本列表 limit 上限 50 §7.5）。
 
 **对抗复核（ultracode Workflow，4 视角 × 对抗验证，18 agent）**：14 finding，确认 11 / 剔除 3。确认项处理：
+
 - **P1 测试**：diff 截断路径零覆盖 → 新建 `tests/core/chapter-diff.test.ts`（纯函数单测：精确增删行 / `--`·`++` 行回归 / 1e6 截断且统计取全量 / identical）。
 - **P2 正确性**：`computeUnifiedDiff` 旧「文本前缀 + 三连号排除」对以 `--`/`++` 开头的正文行（markdown 水平线 `---`、front-matter `---`/TOML `+++`）系统性少计 → 改走 `structuredPatch` 的 hunk.lines（无文件头歧义）。
 - **P2 契约**：版本列表 limit clamp 偏离 §7.5（全局 100 vs 声明 50）→ `parsePageQuery(c, maxLimit?)` 参数化，/versions 传 50 + 路由测试锁。
@@ -2641,6 +2646,7 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 - **P3 测试 + 真 bug（bonus）**：补 keyset tiebreaker 测试（同事务多版本 created_at 全等），**暴露并修复**真精度 bug——游标 created_at 来自 JS Date（毫秒），PG 存微秒，同毫秒批量行因 µs>游标 ms 被整组漏翻（跳页）→ keyset 两侧 `date_trunc('milliseconds', created_at)` 统一到毫秒粒度。
 
 **坑点 / 决策**：
+
 - diff 增删行**必须**走 structuredPatch 结构化 hunk 而非扫 unified 文本——文本里删行 `---`→`----`、增行 `++…`→`+++…` 与文件头前缀撞，三连号排除规则会少计正文行。
 - keyset 游标含时间戳时，JS Date 毫秒 vs PG 微秒精度差会让同毫秒行跳页——ORDER BY 与 keyset 谓词须用**同一** `date_trunc` 表达式统一精度。
 - getVersion 的 `file===null`（404→version_not_found）必须在 `callGitea` **外**判：callGitea 只翻「抛出」的错为 unavailable，「返回 null」透传，否则 version_not_found 被吞成 unavailable。
@@ -2654,6 +2660,7 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **目标**：`ChapterService.revert` 真实现 + `POST /chapters/{id}/revert` 路由。revert ≠ git reset：取 `target_sha` 历史版本正文作为**新前向 commit** 重提，新 SHA + `chapter.reverted` 事件。DAG `P3→(P4,P5)→P6` 的 P5。
 
 **落地**：
+
 - 新增 `RevertChapterCommand`（仅 `chapterRevision` 主行锁 + `targetSha`，**无** draftRevision/baseGitRef）+ `revertGitRef`（repo-contract §6.3：仅校主行 revision、set git_ref+revision++、**不碰草稿列**——revert 操作发布线，与草稿正交）。
 - service `revert`：钩子内「读+预校验主行 revision+取目标正文 getFile(target_sha)+commitFile（content_hash 幂等）」→ tx2「revertGitRef + insertVersion(source=revert) + chapter.reverted（§6.2 同构 chapter.published + 专属 target_sha/from_git_ref）+ submit_for_review 迁 REVIEWING」。无变化短路（target==当前 HEAD）返回既有版本、**不清草稿**（与 publish D10 相反）；崩溃自愈 fall-through（reused 但无版本行）补登。
 - `applySubmitForReview` 提到模块级（publish/revert 共用单源），publish 原内联闭包同步重构为调用它（行为等价，回归由既有 publish 用例守护）。
@@ -2661,12 +2668,14 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 - apps/api：POST /revert 路由（幂等 scope=chapter.revert + CSRF + replayed 分流）；container 无需改（revert 用既有 gitContentStore + toChapterVersionSnapshot，不依赖 gitHistoryReader）。
 
 **对抗复核（ultracode Workflow，4 视角 × 对抗验证，10 agent）**：6 finding，确认 3 / 剔除 3，全部收口：
+
 - **P2 测试（cov-2）**：revert 崩溃自愈 fall-through（reused=true 但无版本行）零覆盖 → 补真 PG 用例，额外锁死 revert 独有不变量（source=revert + **不动草稿**，区别 publish 经 publishGitRef 清草稿）。
 - **P3 测试（cov-1）**：revert+submit_for_review 非法迁移 → invalid_transition 零覆盖（publish 有对应用例）→ 补对称用例（commit 前拒 + 无孤儿 + 不发 chapter.reverted）。
 - **P3 文档（rev-1）**：`chapter.invalid_transition` 不在 §7.5 revert/publish 错误面 → 两端点 Errors 行补列（诚实化）+ chapter-publish-spec §6.1 澄清「错误面仅 revision_conflict」指冲突族。
 - **剔除 3**（验证无害）：revert-1（与 rev-1 同源，publish/revert 对称非 P5 引入）/ cov-3（负向断言冗余，现有"期望成功"断言已截获回归）/ cov-4（短路 source 误写被 DB 唯一约束 + 零事件断言双拦截）——cov-4 的 `source` 断言顺手折进。
 
 **坑点 / 决策**：
+
 - revert 与草稿**正交**是其独立存在根因：`revertGitRef` 绝不动 `draft_content_temp`/`draft_revision`；无变化短路 + 自愈 fall-through 均**不清草稿**（与 publish D10/§3.5-③ 相反）——revert 三处独有不变量，cov-2 专门锁死。
 - `chapter.invalid_transition` publish/revert 共用（applySubmitForReview）但**不属冲突族**——契约 §7.5 两端点 Errors 原均遗漏，按对称诚实化补列；它是 submit_for_review 状态机前置守护，commit 前拒（无孤儿）。
 - `insertVersion` 23505 在 revert 翻成 `revision_conflict`（不外露 git_ref_conflict，对齐错误面）——revertGitRef 主行锁已串行化，此分支正确运行下不可达，纯防御。
@@ -2684,10 +2693,12 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **落地**：新建 `tests/db-integration/chapter-publish-e2e.test.ts`（真 Gitea + 真 PG），5 用例：①幸福路径全链路 create项目(建仓)→章节→草稿→publish→versions→getVersion→diff→revert ②幂等重放 ③无变化发布 ④崩溃自愈 ⑤冲突+跨租户。门控 `describe.skipIf(无 GITEA_ADMIN_TOKEN)`（CI 无 token 整组 skip，test:db 仍绿）+ beforeAll 探测不可达即抛错；每用例建真仓 `nm-platform/{projectId}`，afterAll best-effort 删仓。
 
 **P6 抓到并修复 2 个 fake-vs-真 Gitea 差异**（前 5 片用内存 fake 掩盖，正是 P6 存在意义）：
+
 - **创建必须 POST，非 PUT**：Gitea 1.24.6 `PUT /contents` 无 `sha` → 422「[SHA]: Required」（PUT 语义=改已存在文件、必带 blob sha）。`commitFile` 改 `current===null ? POST : PUT`；3 处创建路径单测（gitea-client.test.ts）从 PUT 改 POST。
 - **commit message 尾换行**：git 存储在 message 末追加 `\n`，Gitea API 原样返回 → `listCommits` 映射加 `trimEnd()` 在适配器边界归一化（round-trip 一致，不泄漏 git artifact 到 wire）。
 
 **对抗复核（ultracode Workflow，3 视角 × 对抗验证，11 agent）**：8 finding → 确认 2 / 剔除 6：
+
 - **P6-1（P2）**：真相源 spec 仍写「首发用 PUT 创建」与已修代码漂移 → chapter-publish-spec §2 D3 + §4.1 step3 + 端点清单 + eventstore-spec §8.3 全量校准为 POST 创建 / PUT 更新。
 - **P6-2（P3）**：`parseGitea` context 标签硬编码「commitFile PUT」→ 随 `method` 动态化（POST 创建失败排障不误标 PUT）。
 - **剔除 6**（验证无害）：blobSha 乐观锁失配统一塌缩为 `gitea.unavailable` 非冲突（service 不消费 Gitea 409/422 差异）/ createRepo 409 自 Gitea 1.8.0 文档级稳定 + unit 已覆盖 / 空正文·深分页·SHA-256 仓·beforeAll 池泄漏均 M1 不可达或已注释。
@@ -2703,6 +2714,7 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **主题**：补充编码纪律，明确禁止为了交付进度用多余兜底掩盖问题。
 
 **完成内容**：
+
 - `codex-rules/global-AGENTS.md` 的默认工作流新增约束：编码时避免埋雷，问题应暴露、定位并解决根因。
 
 **验证**：文档规范更新，无代码改动；未运行 typecheck / lint / test。
@@ -2714,6 +2726,7 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **主题**：5 路并行调查（设计文档完整性 / 架构耦合 / 工程质量 / 7×24 稳定性 / 安全性），按设计完整性、可迭代性、内聚耦合与扩展性、可维护性、稳定性、信息安全六维度出评估报告（会话内交付）。
 
 **关键结论**：
+
 - 设计完整性优：20/20 子系统有真相源、活跃 spec 零真实 TODO、check-doc-links 自动守护；缺口在运维文档（威胁模型 / SLO / runbook / 容量规划零着落）；`implementation-plan.md` 勾选状态滞后实际约 1.5 个月（进度真相在本文件）；`docs/README.md` 未索引 `chapter-publish-spec.md`。
 - 架构优：包依赖单向无环（shared←core←{llm,api}）、三窄 Git 端口 + 组合根标准六边形、领域/wire 三层零字段泄漏、手写源码零 `as any`/`@ts-ignore`；坏味道集中在 `chapter-service.ts` 845 行 + publish/revert 钩子体结构性重复；llm 包是已建契约未接线孤岛。
 - 工程质量优：tsconfig/eslint 严格度拉满、221 用例（92 真 PG + 5 真 Gitea e2e 门控）、CI 验迁移 down/up 重放；**零依赖安全扫描**（无 pnpm audit / Dependabot / CodeQL）。
@@ -2722,6 +2735,7 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 - 迭代摩擦：`db-migrate.sh:18` 硬编码 0001 单迁移文件（加第二个迁移必须改脚本）；schema 守护不盖列类型/默认值/索引/CHECK；main 落后 dev 31 commits。
 
 **改进优先级**：
+
 - P0（上生产前阻断）：真实认证 + 认证限流；部署外壳（Dockerfile + restart + 反代 TLS + 安全头）；备份自动化 + 恢复演练；进程兜底（unhandledRejection / readyz 真探测 / statement_timeout / pool error 监听）；onBackgroundError 接线。
 - P1：迁移 runner 多文件化；对账 sweeper 落地；配额执行 + HTTP 限流（LLM 接线前）；CI 加 pnpm audit + Dependabot；metrics（/metrics + 慢查询）。
 - P2：chapter-service 拆分与 publish/revert 收敛；implementation-plan 勾选同步机制；session token 哈希入库；README 索引补漏；压测覆盖真实业务路径。
@@ -2735,6 +2749,7 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **主题**：处理积压的 14 个 Dependabot PR，完成 zod v3→v4 破坏性迁移，并修复 dev 落后 main 的分叉、把 Dependabot 改冲 dev。
 
 **完成内容**：
+
 - **12 个存量 Dependabot PR 全部落地**（#48-#59）：10 个绿灯直接 squash 合入 main；#52（prettier 3.9.4）修一个测试文件格式后合并；#53/#56/#59 因 lockfile 串行冲突逐个 `@dependabot rebase` 后合并。
 - **#58 zod 3.25.76→4.4.3 破坏性迁移**（`fix(shared)` 6235964）：装 zod 4 后用 `tsc`+`eslint` 取权威破坏清单（1 编译硬破坏 + 8 处 `no-deprecated`，`strict-type-checked` 默认启用），改 4 文件——`mappers.ts` 去掉 v4 已删的 `z.SafeParseReturnType` 具名标注交推断（连带删未用 import）；`common.ts` `UuidSchema` 用 **`z.guid()` 而非 `z.uuid()`**（v4 `z.uuid()` 按 RFC 9562 校验 version/variant 位，比文档「只校验格式」意图更严、实测打挂 setTenantSession UUID 兜底测试，`z.guid()` 保 v3 宽松语义零漂移）；`IsoDateSchema` `z.string().datetime()`→`z.iso.datetime()`；`env.ts`/`auth.ts` `z.string().email()`→`z.email()`、`z.ZodIssueCode.custom`→`"custom"`。verify 156 测试 + CI database（真 PG）全绿。
 - **新 2 个 Dependabot PR**：#60 hono 4.12.28→4.12.30、#62 development-minor-patch 组 3 个 dev 依赖（#61 被 Dependabot 以「可用别的方式更新」关闭、由 #62 取代），均 retarget 到 dev 后合入 dev。
@@ -2750,6 +2765,7 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **主题**：核对三个幂等 UoW 相关 open issue 的真实状态，关闭已在 A.11 落地的 #29（onBackgroundError 未接线）与 #10（孤儿仓补偿），修复仍真实敞口且已被 A.11 组合根激活的 #8（toSnapshot 在 tx2 内抛错把成功写误判为 failed_retryable）。
 
 **完成内容**：
+
 - **#29 关闭（已修，贴证据）**：`container.ts:46-56` 已把 `onBackgroundError` 接线到 rootLogger.error（event `idempotency.background_error`），tx3 markFailure / 补偿的次级失败不再被静默吞；测试 `idempotent-uow.test.ts:583` 覆盖。
 - **#10 关闭（已修，贴证据）**：`project-service.ts:84-88` createProject 走 UoW 时提供 `externalEffect: createRepo` + `compensateExternalEffect: deleteRepo`；UoW 补偿仅在 `cls.final && effectRan && compensateExternalEffect` 三条件同时满足才拆孤儿仓（`idempotent-uow.ts:200-206`）；`project-service.test.ts:162-163` 证 title_conflict 回滚后 deleteRepo 以同参被调一次、`:145` 证成功路径不拆。
 - **#8 修复（本次核心，commit `08b2745`）**——根因：tx2 内**裸调用** `opts.toSnapshot(value)`，mapper 违反纯函数契约抛错时逃出 tx2 → 已提交的「业务写+append+markSucceeded」整体回滚 → 外层 catch 落 `classifyFailure` 默认分支误归 `failed_retryable` → 本应成功的写被回滚 + 确定性 bug 被判可重试的**重试风暴** + 次级失败静默（违反不埋雷）。A.11 组合根接入真实 wire mapper 后激活。修复 4 文件：
@@ -2772,6 +2788,7 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **对原 issue 建议的修正（关键）**：原建议「让 RepositoryConflictError 携带 params，由 classifyFailure 统一透传，删掉 per-service catch」**会引入回归**，未采纳。原因：`classifyFailure` 只决定幂等记录（replay 路径）落库形状；而**首次（非 replay）**冲突请求的 HTTP 响应由 UoW 外层 catch（`idempotent-uow.ts:207`）**原样 re-throw** 后交 apps/api 全局 `onError`（`error-handler.ts:30`）映射，而 onError **只认 `DomainError`/`AppError`**——放任 `RepositoryConflictError` 冒泡会被吞成 **500 而非 409**。故翻译必须留在 service 边界，让「首次经 onError」与「replay 经 classifyFailure」两路同码同 params。另：实际 **5 处**（非原文 3 处），且第 5 处 revert 是**语义改写**（`chapter.git_ref_conflict → chapter.revision_conflict`，§6.1 不外露内部索引冲突），非透传。
 
 **完成内容**：
+
 - **新增 `packages/core/src/services/conflict-translation.ts`** + barrel 导出 —— `translateRepositoryConflict(err, conflictCode, domainCode, params)`：命中预期冲突码即抛等价 `DomainError`（final），否则返回 void 交调用点 `throw err` 上抛。返回 void 而非 `never`+内部 `throw err`：后者 `throw <unknown>` 触发 `only-throw-error`；把 rethrow 留在调用点的 catch 绑定 `throw err`（规则接受）既 lint 干净、又让编译器强制补 rethrow（漏写则变量 used-before-assigned 编译报错，堵住吞错）。签名允许 `conflictCode ≠ domainCode`，天然覆盖 revert 改写。
 - **5 处 catch** 从「4 行样板」降为「1 行数据 + `throw err`」，消除新增唯一索引写漏抄丢 params 的漂移。
 - **`classifyFailure` 内 `RepositoryConflictError` 分支保留**（不删），改注释讲清「死分支→防御网」：它是 #8 教训的 defense-in-depth，漏翻译时兜 `failed_final`（确定性错误重试必再抛，绝不落 `failed_retryable` 重试风暴）。
@@ -2791,6 +2808,7 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **关键判断**：`apps/api` 路由层其实已挡空 body（`routes/projects.ts:87` 空 body 短路，`api-projects.test.ts:267` 锁定「patchProject 不被调」），但那只护 HTTP 入口。issue 点名 bug 在 **service 层**——传输无关的不变量强制层，非 HTTP 调用方 / 未来别的路由传空 command 仍中招。故守卫补在 service（与 #14「翻译必须落 service 边界」同源）。空 PATCH 语义定为 **no-op（非错误）→ 200 + 当前资源**（与已落地的路由层行为一致，未改 400）。
 
 **完成内容**：
+
 - `project-service.ts` `patchProject` 顶部短路：`hasWritablePatchField(command)` 为假 → 不 UPDATE / 不 append / 不 bump，`findProjectById` 回当前资源，**仍强制 not_found**（不存在 / 软删，`current?.deletedAt === null` 同 `getProject` 可见性）。
 - 新增模块级纯函数 `hasWritablePatchField`（`Object.values(command).some(v => v !== undefined)`，自适应新字段）。
 - **路由层空 body 短路保留**为传输层快路径（defense-in-depth，两层不同职责、各有测试；非 #14 那种可漂移重复）。
@@ -2806,23 +2824,27 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **主题**：清掉三个 A.11 review 遗留的加固 follow-up，逐项本地验收 + 单独 commit，合 main 前跑一轮多 agent 对抗复核。
 
 **#28（`e930076` `fix(data)`）chapter_versions.source 加 PG CHECK + 读写防御不对称收口**
+
 - 读写不对称：写侧 TS 已限 `ChapterVersionSource`（writer|author|revert），但 DB 层 source 是裸 text 无约束；读侧 mapper 仅 wire `z.enum` 兜底，越界值 → 裸 ZodError → onError 吞成 `system.unknown/500`（listVersions 单条坏行令整页 500）。
 - 治本：migration **0002** 加 `CHECK source IN ('writer','author','revert')`（越界值写入即拒，连 BYPASSRLS 系统池也逃不掉）；读侧 enum 退化为纯冗余。source 取值集合三处同步（DB CHECK / core 类型 / wire enum）沉淀到 chapter-mapper 注释 + known-issues。
 - **附带修 #36**：`db-migrate.sh` / `db-rollback.sh` 原硬编码只跑 0001 单文件 → 改为按序遍历目录（migrate 升序、rollback 降序），否则 0002 永不被应用。
 - 测试：`repositories.test` 原 raw `source='commit'`（越界）改合法 `'author'` + 新增 CHECK 拒绝越界值的正向证据用例。
 
 **#27（`b30b6db` `fix(data)`）keyset 游标健壮性：畸形/跨列表 cursor 翻 400 + 时间戳毫秒精度**
+
 - `cursor.ts` 新增 `decodeAndParseCursor(cursor, schema)`：把「字符集合法但非 JSON」（SyntaxError）与「跨列表/缺字段」（ZodError）都翻 `DomainError('request.invalid_cursor')`（400），否则裸抛经 onError 落 `system.unknown/500`（把「客户端传坏游标」误报成服务器错误）。三个 list repo 统一改调，不再各自裸 parse。
 - `project-repository.listProjects` 的 `(updated_at,id)` 游标补 `date_trunc('milliseconds')`（keyset + ORDER BY 两侧），与 listVersions 同款——同毫秒不同微秒的行不再被整组漏翻（跳页）。chapter 游标用整数 chapter_number 无此问题。
 - 文档 `repository-and-transaction-contract.md` 补「keyset 游标健壮性约定（三列表 repo 统一）」小节。
 
 **#26（`2b848a8` `refactor(data)`）收紧 IdempotentUowOptions——「E≠undefined ⟺ 提供 externalEffect」类型层强制**
+
 - 原 externalEffect 是与泛型 E 无关的可选属性：钉死非 undefined E 却省略 externalEffect 编译零报错、运行期 effect=undefined 漏给 fn → TypeError（潜在地雷）。
 - 改判别式：`IdempotentUowOptions<T,E> = [E] extends [undefined] ? NoEffect : WithEffect`（WithEffect 的 externalEffect 必填）→ 非法组合类型层不可达。实现体用内部宽类型 `IdempotentUowOptionsAny` 承接（避开未解析条件类型的成员访问报错），靠参数逆变整体赋给条件类型签名，无需断言。
 - 消费者适配：project-service 把 createProject 的 fn 提取为 `const persistProject: IdempotentUowFn<ProjectRecord, void>`（E=void 由 fn 反推，避开 inference-into-conditional 退化 + eslint no-invalid-void-type）；chapter-service `buildVersionUowOptions` 返回 WithEffect 变体。**零运行时行为变更**。
 - 新增 `tests/core/idempotent-uow-types.test.ts`：`@ts-expect-error` 编译期守卫锁定两类非法组合（收紧被移除则 tsc 因「未使用的 @ts-expect-error」失败）。
 
 **合 main 前对抗复核**（多 agent workflow：5 维度 review → 逐条 REFUTE-default 验证，8 agent）：3 CONFIRMED（2 REFUTED），全部采纳，收敛到 `f704bc4`（`fix(data)`）：
+
 - **[HIGH #28]** `0002...down.sql` 缺**表级** `IF EXISTS`——`DROP CONSTRAINT IF EXISTS` 只护约束不护表；stability.yml 是 rollback-first（空库先 db:rollback），降序先跑 0002.down 时 chapter_versions 表尚不存在 → `relation does not exist` → ON_ERROR_STOP 令整个 rollback 挂掉（本地 rollback 在 populated 库跑故没暴露，复核在空库端到端复现）。修：`ALTER TABLE IF EXISTS`。
 - **[#27]** 游标「结构合法但取值非法」子集仍冒泡 500：schema 只校验字段为 `z.string()`，不校验合法时间戳/UUID，`{u:"x",i:"y"}` 直到 keyset `::timestamptz`/`::uuid` 强转才在 PG 报错。修：`u/c→z.iso.datetime()`、`i→z.guid()`（宽松、兼容 UUIDv7），非法值直接 ZodError→400。
 - **[#27]** chapter/version 列表游标错误路径零测试覆盖（原 diff 只测 project）：补 listChapters/listVersions 的畸形+跨列表+值级非法游标用例。
@@ -2838,15 +2860,18 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **主题**：清 P0 生产就绪簇里的 #31。承 `a60ccff`（超时/回收/GUC 硬上限，已在 main）补齐剩余三项验收；`c651954`（`fix(data)`）落 dev。
 
 **关键认知修正——issue 原文按 node-postgres 心智写，本项目实为 postgres.js**
+
 - **无 `pool.on('error')` 事件**。连接错误实际去向：在途查询被强杀 → reject 到调用方 → service → `onError` 记 error（既有路径）；空闲连接被强杀 → postgres.js 内部透明重连（**无进程崩溃风险**，不像 node-postgres unhandled `'error'` 会崩进程）。故 criterion 2 落为**可见性**而非新增 pool error 事件。
 - 源码实证：`src/index.js:425` 用户回调 `options.onclose(c.id)` 只收 connId、error 被内部消费；`connection.js:915` `onnotice(parseError(x))` 只在收 NoticeResponse 时触发（连接终止是 ErrorResponse/socket close，不触发 onnotice）。
 
 **改动（4 文件 + 2 测试 + 文档）**
+
 - **验收项2 连接事件走 logger**：新增 `DbClientLogger` 端口（core 不依赖 pino；apps/api 用 rootLogger 适配注入）。`createPoolEventHandlers`：`onnotice` 从 `()=>{}`（静默吞一切）改为放行 severity≥WARNING（V 字段，回退本地化 S）到 warn——**修掉原本埋掉 PG 警告的雷**；`onclose` 记 debug 连接生命周期（拿不到关闭原因，不谎报 error）。
 - **验收项3 statement_timeout 分档**：`DbPoolTimeouts` 加 `systemStatementTimeoutMs`（默认 5min），app 池用严格 `statementTimeoutMs`（30s）/ system 池用宽松值——维护/bootstrap/长任务（对账 sweeper #37）落 system 池不被业务 30s 砍。确认 `meteredLlmCall` 不跨 LLM HTTP 持事务，故分档落**双池角色**而非 per-tx `SET LOCAL`（避免过度工程）。env 加 `DB_SYSTEM_STATEMENT_TIMEOUT_MS`。`idle_in_transaction_session_timeout` 两池同 60s（谁都不该开着事务空转持锁）。
 - **验收项4 真 PG 验证**：`tests/db-integration/db-pool-hardening.test.ts`——慢查询触发 57014 + 连接归还（`max=1` 证不拖垮池）/ 双池分档行为 / onnotice 端到端 wiring（`RAISE WARNING`→注入 logger.warn，守接线回归）/ idle-in-tx 事务中止 + 宽 idle 对照钉因果。快线 `tests/core/db/pool-event-handlers.test.ts` 补 severity 过滤单测。docs `repository-and-transaction-contract.md` 补 §5.4。
 
 **对抗复核**（4 视角 workflow：review → 逐条 REFUTE-default 验证，7 agent）：correctness/postgres-api **零发现**；3 CONFIRMED 全收敛——
+
 - **[MEDIUM 诚实]** container.ts 注释笼统写「连接被后端强杀…可见」归因 onnotice/onclose，但 onnotice 不应连接终止、onclose 记 debug 在 prod info 级被吞，与 docs/client.ts 诚实叙述自相矛盾 → 改诚实版（分事件点明可见性边界，在途强杀走既有 onError）。
 - **[MEDIUM 测试]** onnotice 端到端 wiring 零覆盖（纯函数单测走不到 buildOptions→postgres()；集成用 NOOP logger 且不触发 notice），删 `onnotice: handlers.onnotice` CI 仍全绿 → 补 RAISE WARNING wiring 测试。
 - **[LOW 测试]** idle-in-tx 旋钮无运行时测试（回归保护对称性缺口）→ 补 25P03/连接终止 + 对照用例（实测超时发生在事务空闲瞬间，postgres.js surface 的是 `CONNECTION_CLOSED` 非 25P03，故断言用 `.rejects.toThrow()` + 宽 idle 对照钉因果）。
@@ -2860,9 +2885,11 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **主题**：清轻量自足簇里的 #13（安全加固，非功能 bug）。用户选型「NODE_ENV 改必填」；`3f73bb6`（`fix(api)`）落 dev。
 
 **根因（含 issue 前提修正）**：`config/env.ts` 里 `NODE_ENV: z.enum([...]).default("development")` —— **唯一 fail-open 口子是这个静默默认**。生产漏设 NODE_ENV → 回落 development → `isProduction=false` → session/csrf cookie 无 `Secure`（明文 HTTP 可截获）+ 生产禁 dev-login 硬断言被架空（若 `AUTH_DEV_CREDENTIALS_ENABLED=true` 则可达）。安全网只在 NODE_ENV 精确等于 `"production"` 时生效。
+
 - **修正 issue 原文一处前提**：「写成 prod/staging 也触发」实际**不会**——`z.enum` 早已拒绝未知值（那部分本就 fail-closed，启动即失败）。真正的漏洞只有静默默认。
 
 **改动（3 文件 + 1 新测试）**
+
 - `env.ts`：`NODE_ENV` 删 `.default` 改必填，附 zod v4 `error` 自定义提示。缺失/错值一律校验失败 → `server.ts` `loadConfigOrExit` → `process.exit(1)`，误配置一律**拒启动**。
 - `.env.example`：补 `NODE_ENV=development`（经 `set -a; source .env` 喂 `pnpm dev` / `test:runtime`；否则改必填后 smoke check 会红）。
 - `tests/integration/config-env.test.ts`（新，此前零覆盖）：缺失/错值拒启动、production→Secure、development/test→非 Secure、生产硬断言不可再被漏设绕过、dev 凭证不全/齐全收窄、ttlMs 换算，共 **8 例**。
@@ -2883,6 +2910,7 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **根因**：`resolveSession` 对每个 `/api/v1/*` 请求跑 2 个系统池（BYPASSRLS）事务——`findSessionUser`（事务 1）+ `ensureDefaultTenant → findOwnerTenantByUser`（事务 2），即便 tenant 早已 bootstrap。auth 热路径固定成本翻倍；M1 单用户无感，量上来后每请求白跑一个系统池事务往返。
 
 **改动（3 代码文件 + 1 测试 + 2 文档）**
+
 - `repositories/auth-repository.ts`（port）：`findSessionUser` → `findSessionUserWithOwnerTenant`，返回 `{ user, tenant: TenantRecord | null } | null`（新增 `SessionUserWithTenant` 类型）。仅 `resolveSession` 消费，替换无旁路。
 - `repositories/pg/auth-repository.ts`：单查询 `sessions ⨝ users ⟕ tenant_members(owner) ⟕ tenants`。选**整表对象**（`{ user: users, tenant: tenants }`）而非散列——drizzle 对 LEFT JOIN 的整表选择把 tenant 推断为「整个对象可空」，无 owner tenant 时 `row.tenant === null`，narrowing 干净。唯一索引 `tenant_members(user_id) WHERE role='owner'` 保证 LEFT JOIN 至多一行，`limit(1)` 确定。
 - `services/auth-service.ts`：① `startSession` 登录时 eager 调一次 `ensureDefaultTenant`（bootstrap 从热路径前移到登录一次）；② `resolveSession` 三态——`null`→401 语义不变；`tenant!=null`→稳态直接返回（**1 事务收工**）；`tenant==null`→自愈退回 `ensureDefaultTenant` 补建（老 session / bootstrap 漏跑不锁死用户）。
@@ -2904,6 +2932,7 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **根因（issue 两条）**：①`server.ts` 直读 `process.env['PORT']` 手写 `readPort` 校验，是「禁止直接 process.env，必须走统一校验层」纪律的最后一处出入；②`.env.example` 陈旧——仍含方案甲已弃的 `NEXTAUTH_URL/SECRET`（误导），却缺 `PORT/AUTH_DEV_CREDENTIALS_ENABLED/DEV_AUTH_*` 等 zod loader 必需/常用项。**环境变量真相源是三个 zod loader**（`apps/api/config/env.ts`、`core/db/env.ts`、`core/adapters/gitea/env.ts`），`.env.example` 只是样例清单。
 
 **改动（2 代码 + 1 测试 + 1 配置 + 1 文档）**
+
 - `apps/api/config/env.ts`：`PORT` 纳入 `EnvSchema`（`z.coerce.number().int().min(1).max(65535).default(3002)`），`AppConfig` 加 `readonly port`，`loadAppConfig` 回填 `port: env.PORT`。默认值命名常量 `DEFAULT_API_PORT` 单一真相源。
 - `apps/api/server.ts`：删 `DEFAULT_PORT` + `readPort()`，`serve` 改用 `config.port`。改进：`z.coerce.number()` 用 `Number()`，比原 `parseInt` 更严——`"3002abc"` 原宽松截断成 3002，现 NaN → 抛（fail-closed，对齐「不埋雷」）。
 - `tests/integration/config-env.test.ts`：补 PORT 三组——缺省→3002 / 合法 `"8080"`→8080 / 非法 `["0","-1","70000","abc","3002abc"]`→抛。
