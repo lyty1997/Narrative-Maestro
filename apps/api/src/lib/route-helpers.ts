@@ -27,7 +27,7 @@ export function requireUuidParam(
   c: Context<AppEnv>,
   paramName: string,
   notFoundCode: "project.not_found" | "chapter.not_found" | "rule.not_found",
-  errorParamName: string = paramName
+  errorParamName: "project_id" | "chapter_id" | "rule_id"
 ): string {
   // 动态参数名下 Hono 返回 string | undefined；undefined 与非 UUID 一并按「不存在」处理。
   const value = c.req.param(paramName);
@@ -46,13 +46,23 @@ export interface ParsedPageQuery {
   readonly cursor: string | undefined;
 }
 
+export interface PageQueryOptions {
+  readonly maxLimit?: number;
+  readonly defaultLimit?: number;
+}
+
 /**
- * 解析 ?limit= / ?cursor=。limit 缺省 20、clamp 到 [1, maxLimit]；cursor 校验 base64url 字符集，非法 → request.invalid_cursor。
- * maxLimit 按端点契约传入（缺省 MAX_LIMIT=100；版本列表 §7.5 传 50），后端必须 clamp 到该上限（§1.4）。
+ * 解析 ?limit= / ?cursor=。limit 缺省 defaultLimit、clamp 到 [1, maxLimit]；cursor 校验 base64url 字符集，
+ * 非法 → request.invalid_cursor。各端点按契约覆盖默认值或上限（如章节列表默认 50、项目/版本列表最大 50）。
  */
-export function parsePageQuery(c: Context<AppEnv>, maxLimit: number = MAX_LIMIT): ParsedPageQuery {
+export function parsePageQuery(
+  c: Context<AppEnv>,
+  options: Readonly<PageQueryOptions> = {}
+): ParsedPageQuery {
+  const maxLimit = options.maxLimit ?? MAX_LIMIT;
+  const defaultLimit = options.defaultLimit ?? DEFAULT_LIMIT;
   const rawLimit = c.req.query("limit");
-  let limit = DEFAULT_LIMIT;
+  let limit = Math.min(Math.max(defaultLimit, 1), maxLimit);
   if (rawLimit !== undefined) {
     const parsed = Number.parseInt(rawLimit, 10);
     // 非数字 → 退回默认；数字则 clamp 到 [1, maxLimit]。

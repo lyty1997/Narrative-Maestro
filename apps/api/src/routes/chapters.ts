@@ -50,7 +50,7 @@ export function createChapterRoutes(deps: Readonly<BusinessRouteDeps>): Hono<App
   // GET /api/v1/chapters/{chapterId}：单个章节（不存在 / 软删 / 跨租户 → chapter.not_found）。
   routes.get("/:chapterId", async (c) => {
     const ctx = c.get("tenantContext");
-    const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found");
+    const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found", "chapter_id");
     const chapter = await deps.chapterService.getChapter(ctx, chapterId);
     return ok(c, chapterRecordToResource(chapter));
   });
@@ -60,7 +60,7 @@ export function createChapterRoutes(deps: Readonly<BusinessRouteDeps>): Hono<App
   routes.post("/:chapterId/publish", async (c) => {
     const ctx = c.get("tenantContext");
     const requestContext = c.get("requestContext");
-    const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found");
+    const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found", "chapter_id");
     const body = await parseJsonBody(c, ChapterPublishRequestSchema);
     const command: PublishChapterCommand = {
       chapterId,
@@ -85,7 +85,7 @@ export function createChapterRoutes(deps: Readonly<BusinessRouteDeps>): Hono<App
   routes.post("/:chapterId/revert", async (c) => {
     const ctx = c.get("tenantContext");
     const requestContext = c.get("requestContext");
-    const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found");
+    const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found", "chapter_id");
     const body = await parseJsonBody(c, ChapterRevertRequestSchema);
     const command: RevertChapterCommand = {
       chapterId,
@@ -107,9 +107,9 @@ export function createChapterRoutes(deps: Readonly<BusinessRouteDeps>): Hono<App
   // 读端点不走幂等/CSRF；service 先校验章节属租户（chapter.not_found），Gitea 不可用 → gitea.unavailable。
   routes.get("/:chapterId/versions", async (c) => {
     const ctx = c.get("tenantContext");
-    const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found");
+    const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found", "chapter_id");
     // 版本列表上限 50（契约 §7.5），覆盖 parsePageQuery 缺省的 100。
-    const { query, cursor } = parsePageQuery(c, VERSIONS_MAX_LIMIT);
+    const { query, cursor } = parsePageQuery(c, { maxLimit: VERSIONS_MAX_LIMIT });
     const page = await deps.chapterService.listVersions(ctx, chapterId, query);
     const items = page.items.map(chapterVersionListItemToResource);
     return okList(c, items, toPageMeta(page.nextCursor, query.limit, cursor));
@@ -119,7 +119,7 @@ export function createChapterRoutes(deps: Readonly<BusinessRouteDeps>): Hono<App
   // sha 非已登记版本 / Gitea 取不到正文 → gitea.version_not_found(404)。sha 由 service findByGitRef 兜底，无需路由校验。
   routes.get("/:chapterId/versions/:sha", async (c) => {
     const ctx = c.get("tenantContext");
-    const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found");
+    const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found", "chapter_id");
     const sha = c.req.param("sha"); // 路由已匹配，必有值
     const content = await deps.chapterService.getVersion(ctx, chapterId, sha);
     return ok(c, chapterVersionContentToResource(content));
@@ -129,7 +129,7 @@ export function createChapterRoutes(deps: Readonly<BusinessRouteDeps>): Hono<App
   // base/head 必填且须为合法 git ref（缺省/非法 → request.validation_failed 400）；任一不存在 → gitea.version_not_found。
   routes.get("/:chapterId/diff", async (c) => {
     const ctx = c.get("tenantContext");
-    const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found");
+    const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found", "chapter_id");
     const baseSha = requireGitRef(c, c.req.query("base"), "base");
     const headSha = requireGitRef(c, c.req.query("head"), "head");
     const diff = await deps.chapterService.diffVersions(ctx, chapterId, baseSha, headSha);

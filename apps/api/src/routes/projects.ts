@@ -33,6 +33,10 @@ import { projectRecordToResource, projectRecordToSummary } from "../lib/wire/pro
 import { ruleRecordToResource } from "../lib/wire/rule-mapper.ts";
 import type { AppEnv } from "../types.ts";
 
+const PROJECTS_MAX_LIMIT = 50;
+const CHAPTERS_DEFAULT_LIMIT = 50;
+const CHAPTERS_MAX_LIMIT = 100;
+
 export interface BusinessRouteDeps {
   readonly projectService: ProjectService;
   readonly chapterService: ChapterService;
@@ -69,7 +73,7 @@ export function createProjectRoutes(deps: Readonly<BusinessRouteDeps>): Hono<App
   // GET /api/v1/projects：列表（cursor 分页）。
   routes.get("/", async (c) => {
     const ctx = c.get("tenantContext");
-    const { query, cursor } = parsePageQuery(c);
+    const { query, cursor } = parsePageQuery(c, { maxLimit: PROJECTS_MAX_LIMIT });
     const page = await deps.projectService.listProjects(ctx, query);
     const items = page.items.map(projectRecordToSummary);
     return okList(c, items, toPageMeta(page.nextCursor, query.limit, cursor));
@@ -78,7 +82,7 @@ export function createProjectRoutes(deps: Readonly<BusinessRouteDeps>): Hono<App
   // GET /api/v1/projects/{projectId}：单个项目。
   routes.get("/:projectId", async (c) => {
     const ctx = c.get("tenantContext");
-    const projectId = requireUuidParam(c, "projectId", "project.not_found");
+    const projectId = requireUuidParam(c, "projectId", "project.not_found", "project_id");
     const project = await deps.projectService.getProject(ctx, projectId);
     return ok(c, projectRecordToResource(project));
   });
@@ -87,7 +91,7 @@ export function createProjectRoutes(deps: Readonly<BusinessRouteDeps>): Hono<App
   routes.patch("/:projectId", async (c) => {
     const ctx = c.get("tenantContext");
     const requestContext = c.get("requestContext");
-    const projectId = requireUuidParam(c, "projectId", "project.not_found");
+    const projectId = requireUuidParam(c, "projectId", "project.not_found", "project_id");
     const body = await parseJsonBody(c, ProjectPatchRequestSchema);
     // 空 PATCH 短路（review #15）：无任何字段时直接回当前资源，不发空 metadata_updated 事件 / 不空跑一次 UPDATE。
     if (Object.keys(body).length === 0) {
@@ -112,7 +116,7 @@ export function createProjectRoutes(deps: Readonly<BusinessRouteDeps>): Hono<App
   routes.delete("/:projectId", async (c) => {
     const ctx = c.get("tenantContext");
     const requestContext = c.get("requestContext");
-    const projectId = requireUuidParam(c, "projectId", "project.not_found");
+    const projectId = requireUuidParam(c, "projectId", "project.not_found", "project_id");
     await deps.projectService.deleteProject(ctx, requestContext, projectId);
     return ok(c, { id: projectId, deleted: true });
   });
@@ -121,7 +125,7 @@ export function createProjectRoutes(deps: Readonly<BusinessRouteDeps>): Hono<App
   routes.post("/:projectId/chapters", async (c) => {
     const ctx = c.get("tenantContext");
     const requestContext = c.get("requestContext");
-    const projectId = requireUuidParam(c, "projectId", "project.not_found");
+    const projectId = requireUuidParam(c, "projectId", "project.not_found", "project_id");
     const body = await parseJsonBody(c, ChapterCreateRequestSchema);
     const command: CreateChapterCommand = {
       projectId,
@@ -142,8 +146,11 @@ export function createProjectRoutes(deps: Readonly<BusinessRouteDeps>): Hono<App
   // GET /api/v1/projects/{projectId}/chapters：章节列表（先校验 project 属租户，§8.5）。
   routes.get("/:projectId/chapters", async (c) => {
     const ctx = c.get("tenantContext");
-    const projectId = requireUuidParam(c, "projectId", "project.not_found");
-    const { query, cursor } = parsePageQuery(c);
+    const projectId = requireUuidParam(c, "projectId", "project.not_found", "project_id");
+    const { query, cursor } = parsePageQuery(c, {
+      maxLimit: CHAPTERS_MAX_LIMIT,
+      defaultLimit: CHAPTERS_DEFAULT_LIMIT
+    });
     const page = await deps.chapterService.listChapters(ctx, projectId, query);
     const items = page.items.map(chapterRecordToSummary);
     return okList(c, items, toPageMeta(page.nextCursor, query.limit, cursor));
@@ -153,7 +160,7 @@ export function createProjectRoutes(deps: Readonly<BusinessRouteDeps>): Hono<App
   routes.post("/:projectId/rules", async (c) => {
     const ctx = c.get("tenantContext");
     const requestContext = c.get("requestContext");
-    const projectId = requireUuidParam(c, "projectId", "project.not_found");
+    const projectId = requireUuidParam(c, "projectId", "project.not_found", "project_id");
     const body = await parseJsonBody(c, RuleCreateRequestSchema);
     const command: CreateRuleCommand = {
       projectId,
@@ -174,7 +181,7 @@ export function createProjectRoutes(deps: Readonly<BusinessRouteDeps>): Hono<App
   // GET /api/v1/projects/{projectId}/rules：按 chapter_number / volume_id 可选过滤的 cursor 列表。
   routes.get("/:projectId/rules", async (c) => {
     const ctx = c.get("tenantContext");
-    const projectId = requireUuidParam(c, "projectId", "project.not_found");
+    const projectId = requireUuidParam(c, "projectId", "project.not_found", "project_id");
     const { query: pageQuery, cursor } = parsePageQuery(c);
     const rawChapterNumber = c.req.query("chapter_number");
     const rawVolumeId = c.req.query("volume_id");

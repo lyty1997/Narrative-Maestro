@@ -243,7 +243,7 @@ describe("A.08 业务路由", () => {
     expect(body).toMatchObject({ data: snapshot });
   });
 
-  it("POST /projects 缺 Idempotency-Key → 400 request.invalid_idempotency_key（service 不被调）", async () => {
+  it("POST /projects 缺 Idempotency-Key → 400 request.idempotency_required（service 不被调）", async () => {
     const app = buildApp(); // createProject 默认 reject：被调到即测试失败
     const res = await app.request("/api/v1/projects", {
       method: "POST",
@@ -252,10 +252,10 @@ describe("A.08 业务路由", () => {
     });
     expect(res.status).toBe(400);
     const body: unknown = await res.json();
-    expect(body).toMatchObject({ error_code: "request.invalid_idempotency_key" });
+    expect(body).toMatchObject({ error_code: "request.idempotency_required" });
   });
 
-  it("POST /projects 幂等键 scope 与 operation_type 不一致 → 400", async () => {
+  it("POST /projects 幂等键 scope 与 operation_type 不一致 → 400 request.invalid_idempotency_key", async () => {
     const app = buildApp();
     const res = await app.request("/api/v1/projects", {
       method: "POST",
@@ -263,6 +263,18 @@ describe("A.08 业务路由", () => {
       body: CREATE_BODY
     });
     expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error_code: "request.invalid_idempotency_key" });
+  });
+
+  it("POST /projects 幂等键 ID 非 UUID → 400 request.invalid_idempotency_key", async () => {
+    const app = buildApp();
+    const res = await app.request("/api/v1/projects", {
+      method: "POST",
+      headers: writeHeaders("project.create:not-a-uuid"),
+      body: CREATE_BODY
+    });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error_code: "request.invalid_idempotency_key" });
   });
 
   it("POST /projects 缺 X-CSRF-Token → 403（真写路由被 CSRF 守护）", async () => {
@@ -307,6 +319,24 @@ describe("A.08 业务路由", () => {
     });
   });
 
+  it("GET /projects?limit=100 → clamp 到项目列表上限 50，service 与 page meta 口径一致", async () => {
+    let seenLimit = 0;
+    const app = buildApp({
+      project: {
+        listProjects: (_ctx, query) => {
+          seenLimit = query.limit;
+          return Promise.resolve({ items: [], nextCursor: null });
+        }
+      }
+    });
+    const res = await app.request("/api/v1/projects?limit=100", { headers: readHeaders });
+    expect(res.status).toBe(200);
+    expect(seenLimit).toBe(50);
+    expect(await res.json()).toMatchObject({
+      page: { cursor: null, next_cursor: null, limit: 50, has_more: false }
+    });
+  });
+
   it("GET /projects?cursor= 合法字符集但坏游标 → service 抛 request.invalid_cursor → 400（#27）", async () => {
     // cursor 字符集合法（base64url），故过 parsePageQuery 的字符集闸、进到 service；repo 的 decodeAndParseCursor
     // 对「解码非 JSON / 跨列表形状不符」抛 DomainError('request.invalid_cursor')。此处 mock service 直接抛该
@@ -328,15 +358,19 @@ describe("A.08 业务路由", () => {
     expect(body).toMatchObject({ data: { id: PROJECT_ID } });
   });
 
-  it("GET /projects/{非 UUID} → 404 project.not_found（service 不被调）", async () => {
+  it("GET /projects/{非 UUID} → project.not_found，params 使用 wire project_id（service 不被调）", async () => {
     const app = buildApp(); // getProject 默认 reject
     const res = await app.request("/api/v1/projects/not-a-uuid", { headers: readHeaders });
     expect(res.status).toBe(404);
     const body: unknown = await res.json();
-    expect(body).toMatchObject({ error_code: "project.not_found" });
+    expect(body).toMatchObject({
+      error_code: "project.not_found",
+      params: { project_id: "not-a-uuid" }
+    });
+    expect(body).not.toHaveProperty("params.projectId");
   });
 
-  it("GET /projects/{id} service 抛 not_found → 404", async () => {
+  it("GET /projects/{id} service 抛同一 project.not_found → 保持相同 snake_case params shape", async () => {
     const app = buildApp({
       project: {
         getProject: () =>
@@ -345,6 +379,10 @@ describe("A.08 业务路由", () => {
     });
     const res = await app.request(`/api/v1/projects/${PROJECT_ID}`, { headers: readHeaders });
     expect(res.status).toBe(404);
+    expect(await res.json()).toMatchObject({
+      error_code: "project.not_found",
+      params: { project_id: PROJECT_ID }
+    });
   });
 
   it("PATCH /projects/{id} 空 body → 短路回当前资源（patchProject 不被调）", async () => {
@@ -388,12 +426,69 @@ describe("A.08 业务路由", () => {
     });
   });
 
+  it("POST /projects/{id}/chapters 缺 Idempotency-Key → request.idempotency_required", async () => {
+    const app = buildApp(); // createChapter 默认 reject：被调到即测试失败
+    const res = await app.request(`/api/v1/projects/${PROJECT_ID}/chapters`, {
+      method: "POST",
+      headers: writeHeaders(),
+      body: JSON.stringify({ chapter_number: 1, title: "第一章" })
+    });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error_code: "request.idempotency_required" });
+  });
+
+  it("GET /projects/{id}/chapters 缺省 limit=50，并原样进入 page meta", async () => {
+    let seenLimit = 0;
+    const app = buildApp({
+      chapter: {
+        listChapters: (_ctx, projectId, query) => {
+          expect(projectId).toBe(PROJECT_ID);
+          seenLimit = query.limit;
+          return Promise.resolve({ items: [], nextCursor: null });
+        }
+      }
+    });
+    const res = await app.request(`/api/v1/projects/${PROJECT_ID}/chapters`, { headers: readHeaders });
+    expect(res.status).toBe(200);
+    expect(seenLimit).toBe(50);
+    expect(await res.json()).toMatchObject({
+      page: { cursor: null, next_cursor: null, limit: 50, has_more: false }
+    });
+  });
+
   it("GET /chapters/{id} → 200 章节资源", async () => {
     const app = buildApp({ chapter: { getChapter: () => Promise.resolve(fakeChapter) } });
     const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}`, { headers: readHeaders });
     expect(res.status).toBe(200);
     const body: unknown = await res.json();
     expect(body).toMatchObject({ data: { id: CHAPTER_ID, status: "BACKLOG" } });
+  });
+
+  it("GET /chapters/{非 UUID} → chapter.not_found，params 使用 wire chapter_id（service 不被调）", async () => {
+    const app = buildApp();
+    const res = await app.request("/api/v1/chapters/not-a-uuid", { headers: readHeaders });
+    expect(res.status).toBe(404);
+    const body: unknown = await res.json();
+    expect(body).toMatchObject({
+      error_code: "chapter.not_found",
+      params: { chapter_id: "not-a-uuid" }
+    });
+    expect(body).not.toHaveProperty("params.chapterId");
+  });
+
+  it("GET /chapters/{id} service 抛同一 chapter.not_found → 保持相同 snake_case params shape", async () => {
+    const app = buildApp({
+      chapter: {
+        getChapter: () =>
+          Promise.reject(new DomainError("chapter.not_found", { params: { chapter_id: CHAPTER_ID } }))
+      }
+    });
+    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}`, { headers: readHeaders });
+    expect(res.status).toBe(404);
+    expect(await res.json()).toMatchObject({
+      error_code: "chapter.not_found",
+      params: { chapter_id: CHAPTER_ID }
+    });
   });
 
   // ── A.11-P3 publish 路由 ──────────────────────────────────────────────────
@@ -508,7 +603,7 @@ describe("A.08 业务路由", () => {
     expect(await res.json()).toMatchObject({ error_code: "system.unknown", params: {} });
   });
 
-  it("POST /chapters/{id}/publish 缺 Idempotency-Key → 400（service 不被调）", async () => {
+  it("POST /chapters/{id}/publish 缺 Idempotency-Key → request.idempotency_required（service 不被调）", async () => {
     const app = buildApp(); // publish 默认 reject：被调到即测试失败
     const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/publish`, {
       method: "POST",
@@ -517,7 +612,7 @@ describe("A.08 业务路由", () => {
     });
     expect(res.status).toBe(400);
     const body: unknown = await res.json();
-    expect(body).toMatchObject({ error_code: "request.invalid_idempotency_key" });
+    expect(body).toMatchObject({ error_code: "request.idempotency_required" });
   });
 
   it("POST /chapters/{id}/publish 幂等键 scope 与 chapter.publish 不一致 → 400", async () => {
@@ -528,6 +623,7 @@ describe("A.08 业务路由", () => {
       body: PUBLISH_BODY
     });
     expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error_code: "request.invalid_idempotency_key" });
   });
 
   it("POST /chapters/{id}/publish 缺 X-CSRF-Token → 403", async () => {
@@ -659,7 +755,7 @@ describe("A.08 业务路由", () => {
     expect(body).not.toHaveProperty("data");
   });
 
-  it("POST /chapters/{id}/revert 缺 Idempotency-Key → 400（service 不被调）", async () => {
+  it("POST /chapters/{id}/revert 缺 Idempotency-Key → request.idempotency_required（service 不被调）", async () => {
     const app = buildApp(); // revert 默认 reject：被调到即测试失败
     const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/revert`, {
       method: "POST",
@@ -667,7 +763,7 @@ describe("A.08 业务路由", () => {
       body: REVERT_BODY
     });
     expect(res.status).toBe(400);
-    expect(await res.json()).toMatchObject({ error_code: "request.invalid_idempotency_key" });
+    expect(await res.json()).toMatchObject({ error_code: "request.idempotency_required" });
   });
 
   it("POST /chapters/{id}/revert 幂等键 scope 与 chapter.revert 不一致 → 400", async () => {
@@ -678,6 +774,7 @@ describe("A.08 业务路由", () => {
       body: REVERT_BODY
     });
     expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error_code: "request.invalid_idempotency_key" });
   });
 
   it("POST /chapters/{id}/revert 缺 X-CSRF-Token → 403", async () => {
@@ -940,7 +1037,7 @@ describe("A.08 业务路由", () => {
     expect(res.status).toBe(201);
   });
 
-  it("POST /projects/{id}/rules 缺 Idempotency-Key → 400，且 detailed_outline 允许空字符串", async () => {
+  it("POST /projects/{id}/rules 缺 Idempotency-Key → idempotency_required，且 detailed_outline 允许空字符串", async () => {
     const app = buildApp();
     const res = await app.request(`/api/v1/projects/${PROJECT_ID}/rules`, {
       method: "POST",
@@ -948,7 +1045,7 @@ describe("A.08 业务路由", () => {
       body: JSON.stringify({ chapter_number: 1, detailed_outline: "" })
     });
     expect(res.status).toBe(400);
-    expect(await res.json()).toMatchObject({ error_code: "request.invalid_idempotency_key" });
+    expect(await res.json()).toMatchObject({ error_code: "request.idempotency_required" });
   });
 
   it("POST /projects/{id}/rules 重放命中 → 复用首次 201 快照", async () => {
@@ -1096,10 +1193,12 @@ describe("A.08 业务路由", () => {
       body: JSON.stringify({ revision: 1 })
     });
     expect(res.status).toBe(404);
-    expect(await res.json()).toMatchObject({
+    const body: unknown = await res.json();
+    expect(body).toMatchObject({
       error_code: "rule.not_found",
       params: { rule_id: "not-a-uuid" }
     });
+    expect(body).not.toHaveProperty("params.ruleId");
   });
 
   it("PATCH /rules/{id} 禁止更改 volume_id/chapter_number", async () => {

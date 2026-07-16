@@ -10,6 +10,7 @@
 import type { Context } from "hono";
 
 import type { CommandContext } from "@narrative-maestro/core";
+import { UuidSchema } from "@narrative-maestro/shared";
 import type { OperationType } from "@narrative-maestro/shared";
 
 import { AppError } from "./app-error.ts";
@@ -20,12 +21,12 @@ const MAX_KEY_LENGTH = 128;
 
 /**
  * 从请求头取 Idempotency-Key 并校验，产出 service 所需的 CommandContext。
- * 缺失 / 超长 / scope 与 operation_type 不一致 / 冒号后为空 → request.invalid_idempotency_key（400）。
+ * 缺失 → request.idempotency_required；空值、超长、scope 不一致或 ID 非 UUID → request.invalid_idempotency_key。
  */
 export function requireCommandContext(c: Context<AppEnv>, operationType: OperationType): CommandContext {
   const key = c.req.header("Idempotency-Key");
-  if (key === undefined || key.length === 0) {
-    throw new AppError("request.invalid_idempotency_key", {
+  if (key === undefined) {
+    throw new AppError("request.idempotency_required", {
       logMessage: `写请求缺少 Idempotency-Key（operation_type=${operationType}）`
     });
   }
@@ -38,7 +39,7 @@ export function requireCommandContext(c: Context<AppEnv>, operationType: Operati
   const colonIndex = key.indexOf(":");
   const scope = colonIndex >= 0 ? key.slice(0, colonIndex) : "";
   const id = colonIndex >= 0 ? key.slice(colonIndex + 1) : "";
-  if (scope !== operationType || id.length === 0) {
+  if (scope !== operationType || !UuidSchema.safeParse(id).success) {
     throw new AppError("request.invalid_idempotency_key", {
       logMessage: `Idempotency-Key 形态非法：期望 ${operationType}:<id>，实得 scope=${scope}`
     });
