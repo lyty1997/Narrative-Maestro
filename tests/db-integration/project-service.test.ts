@@ -286,7 +286,7 @@ describe("A.08 ProjectService 真 PG", () => {
     });
   });
 
-  it("listProjects：值级非法游标（结构合法但 u 非时间戳 / i 非 UUID）→ request.invalid_cursor（#27 复核）", async () => {
+  it("listProjects：值级非法游标（含 PG 不接受的 year 0000）→ request.invalid_cursor（#27/#68 复核）", async () => {
     const ctx = await seedTenant();
     // 结构合法 {u,i} 且字段都是 string（过 ProjectCursorSchema 的旧 z.string()），但 u 非 ISO 时间戳、i 非 UUID。
     // 收紧为 z.iso.datetime()/z.guid() 后 → ZodError → invalid_cursor(400)，而非到 ${u}::timestamptz / ${i}::uuid
@@ -295,6 +295,16 @@ describe("A.08 ProjectService 真 PG", () => {
       "base64url"
     );
     await expect(service.listProjects(ctx, { limit: 10, cursor: valueInvalid })).rejects.toMatchObject({
+      code: "request.invalid_cursor",
+      httpStatus: 400
+    });
+
+    // z.iso.datetime() 会接受 year 0000，但 PG timestamptz 参数强转会抛 22008；必须在 schema 边界拒绝。
+    const pgInvalid = Buffer.from(
+      JSON.stringify({ u: "0000-01-01T00:00:00.000Z", i: ctx.tenantId }),
+      "utf8"
+    ).toString("base64url");
+    await expect(service.listProjects(ctx, { limit: 10, cursor: pgInvalid })).rejects.toMatchObject({
       code: "request.invalid_cursor",
       httpStatus: 400
     });

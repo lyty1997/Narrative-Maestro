@@ -10,7 +10,12 @@ import type { ChapterId, Page, PageQuery, ProjectId, TenantContext } from "../co
 import type { WithIdempotentUnitOfWork, WithTenantTransaction } from "../db/transaction.ts";
 import type { ChapterRecord } from "../domain/records.ts";
 import { DomainError } from "../errors.ts";
-import { type ChapterPublishResult, requireVisibleChapter } from "./chapter-service-support.ts";
+import type { ChapterConflictCurrentMapper, ChapterConflictErrorCode } from "./chapter-conflict.ts";
+import {
+  type ChapterPublishResult,
+  requireOwningProject,
+  requireVisibleChapter
+} from "./chapter-service-support.ts";
 import type { GitContentStore } from "./git-content-store.ts";
 import type { GitHistoryReader } from "./git-history-reader.ts";
 import {
@@ -27,6 +32,7 @@ import { revertChapter } from "./chapter-revert.ts";
 // re-export 结果类型：拆分前它们定义并导出在本文件，包根 `export * from "./services/chapter-service.ts"`
 // 据此把它们暴露给 apps/api 的 wire mapper。拆分后类型迁到子模块，此处 re-export 保公开面不变（不改 index.ts）。
 export type { ChapterPublishResult, ChapterVersionContent, ChapterVersionDiff, ChapterVersionListItem };
+export type { ChapterConflictErrorCode };
 
 // 对外服务契约：写方法组 + 版本读方法组（各自 spec 见子模块）+ 基础章节读（getChapter/listChapters）。
 // 继承 ChapterWriteMethods / ChapterVersionReadMethods 而非重抄签名 → 子模块工厂返回类型与本契约同源、不漂移。
@@ -47,6 +53,8 @@ export interface ChapterServiceDeps {
   readonly toChapterSnapshot: (chapter: ChapterRecord) => unknown;
   // publish 结果 → ChapterVersionResource 快照（边界注入；幂等重放与首次响应用同一份映射，core 不 import wire DTO）。
   readonly toChapterVersionSnapshot: (result: ChapterPublishResult) => unknown;
+  // 三类章节乐观锁冲突 → JSON-safe current（API 边界注入经 Zod 校验的 wire mapper）。
+  readonly toChapterConflictCurrent: ChapterConflictCurrentMapper;
 }
 
 export function createChapterService(deps: Readonly<ChapterServiceDeps>): ChapterService {
@@ -62,8 +70,12 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
     ...versionRead,
 
     getChapter(ctx, chapterId) {
-      // 「存在且未软删」可见，其余 chapter.not_found（语义集中在 requireVisibleChapter，code review #13）。
-      return deps.withTenantTransaction(ctx, (tx) => requireVisibleChapter(tx, chapterId));
+      return deps.withTenantTransaction(ctx, async (tx) => {
+        const chapter = await requireVisibleChapter(tx, chapterId);
+        // 项目软删 / 不存在时章节同样不可见；统一返回 chapter.not_found，不外露归属项目状态（#66）。
+        await requireOwningProject(tx, chapter.projectId, chapterId);
+        return chapter;
+      });
     },
 
     listChapters(ctx, projectId, query) {

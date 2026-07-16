@@ -5,6 +5,8 @@
 import type { Context } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 
+import { CONFLICT_ERROR_CODES } from "@narrative-maestro/shared";
+
 import type { AppEnv } from "../types.ts";
 
 // 列表分页信息（§1.4）；cursor 不透明，前端原样回传，禁止解析 / 拼接。
@@ -42,25 +44,34 @@ export function okWithStatus(c: Context<AppEnv>, data: unknown, status: number):
 }
 
 /**
- * 幂等重放响应分流：成功终态快照（2xx）→ data 成功封套；失败终态快照（非 2xx，幂等表存的形如 {error_code, params}）→
+ * 幂等重放响应分流：成功终态快照（2xx）→ data 成功封套；失败终态快照（非 2xx，普通错误为
+ * {error_code, params}，ConflictErrorCode 另带 current）→
  * 错误封套（与 onError 同形 {error_code, params, request_id, trace_id} + 原 status）。
  *
  * 不分流的话，失败重放会被 okWithStatus 误包成 `{data:{error_code,...}}`——状态码虽是 409/503，body 却是成功封套，
  * 前端按顶层 error_code 解析拿到 undefined（实际嵌在 data 里），违反 wire 错误契约（m1-api-contract §1.4 / §2.2）。
- * responseBody 由 service 的幂等表回放给出：成功是资源快照、失败是 {error_code, params}（idempotent-uow markFailure 落库形状）。
+ * responseBody 由 service 的幂等表回放给出：成功是资源快照，失败是首次冻结的业务错误 payload。
  */
 export function replayResponse(c: Context<AppEnv>, responseBody: unknown, status: number): Response {
   if (status < 400) {
     return okWithStatus(c, responseBody, status);
   }
   const rc = c.get("requestContext");
-  // 失败终态快照恒为对象 {error_code, params}；防御性兜底非对象情形为 system.unknown。
-  const errorBody =
-    typeof responseBody === "object" && responseBody !== null
-      ? responseBody
-      : { error_code: "system.unknown", params: {} };
+  // 历史 failed_final 可能留有「ConflictErrorCode 但没有 current」的旧快照；继续按 409 回放会违反错误 ABI。
+  // 非对象，或冲突 current 不是对象时统一 fail closed 为 500。新写链的 current 已在边界 mapper 通过 Zod。
+  const isObject = typeof responseBody === "object" && responseBody !== null;
+  const errorCode = isObject && "error_code" in responseBody ? responseBody.error_code : undefined;
+  const isConflictCode = CONFLICT_ERROR_CODES.some((code) => code === errorCode);
+  const hasConflictCurrent =
+    isObject &&
+    "current" in responseBody &&
+    typeof responseBody.current === "object" &&
+    responseBody.current !== null;
+  const malformed = !isObject || (isConflictCode && !hasConflictCurrent);
+  const errorBody = malformed ? { error_code: "system.unknown", params: {} } : responseBody;
+  const responseStatus = malformed ? 500 : status;
   return new Response(JSON.stringify({ ...errorBody, request_id: rc.requestId, trace_id: rc.traceId }), {
-    status,
+    status: responseStatus,
     headers: { "content-type": "application/json; charset=utf-8" }
   });
 }

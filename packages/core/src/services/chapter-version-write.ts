@@ -7,7 +7,6 @@
  * chapter-revert.ts，由 facade 组合；本文件**不** import 那两文件，保依赖单向无环。跨存储一致性模型见 chapter-publish-spec §3.5。
  */
 import { createUuidV7 } from "@narrative-maestro/shared";
-import type { ErrorCode } from "@narrative-maestro/shared";
 
 import type { ChapterId, CommandContext, RequestContext, TenantContext } from "../context.ts";
 import type {
@@ -26,6 +25,8 @@ import type {
 import type { ChapterRecord, ChapterVersionRecord } from "../domain/records.ts";
 import { DomainError } from "../errors.ts";
 import type { ChapterVersionSource } from "../repositories/chapter-version-repository.ts";
+import { RepositoryConflictError } from "../repositories/pg/errors.ts";
+import type { ChapterConflictCurrentMapper } from "./chapter-conflict.ts";
 import {
   applySubmitForReview,
   type ChapterPublishResult,
@@ -53,6 +54,8 @@ export interface ChapterWriteDeps {
   readonly toChapterSnapshot: (chapter: ChapterRecord) => unknown;
   // publish/revert 结果 → ChapterVersionResource 快照（幂等重放与首次响应用同一份映射）。
   readonly toChapterVersionSnapshot: (result: ChapterPublishResult) => unknown;
+  // 三类章节乐观锁冲突 → JSON-safe current（由 API 边界 mapper 生成，core 不 import wire DTO）。
+  readonly toChapterConflictCurrent: ChapterConflictCurrentMapper;
 }
 
 // 写方法组（facade 的 ChapterService 继承本接口 → 保证签名不漂移）。
@@ -118,9 +121,8 @@ export interface VersionWritePlan<E extends VersionEffect> {
   // tx2 step1 写 git_ref（乐观锁）：命中返回更新后章节；未命中（预校验后被真并发改写）实现内部抛对应 final 409。
   //   publish → publishGitRef 三锁 + 未命中再读现状分类；revert → revertGitRef 单锁 + 未命中 revision_conflict。
   readonly applyGitRef: (tx: TenantDb, effect: E) => Promise<ChapterRecord>;
-  // tx2 step2 insertVersion 的 source + git_ref 唯一冲突翻译成的 domainCode（conflictCode 恒为 git_ref_conflict）。
+  // tx2 step2 insertVersion 的 source。
   readonly versionSource: ChapterVersionSource;
-  readonly insertConflictDomainCode: ErrorCode;
   // tx2 step3 append 事件（kind + payload 差异）。闭包内自带 ctx/command/opts/requestContext。
   // 返回 Promise<unknown>：append 产出 EventStoreRecord，但编排层只 await、不使用其结果（Promise<void> 会因
   // void 在 Promise 内为不变位而拒 Promise<EventStoreRecord>，故用 unknown 承接「完成即可、结果不用」）。
@@ -166,8 +168,9 @@ export function buildVersionTx2Handler<E extends VersionEffect>(
     }
     // step1 写 git_ref（乐观锁；命中返回更新后主行，未命中由 plan 抛 final 409，残留 commit 交对账）。
     const updated = await plan.applyGitRef(tx, effect);
-    // step2 insertVersion（append-only；note=null：commit message 另存事件/Gitea）。唯一约束
-    //（tenant,project,chapter,git_ref）撞车（并发自愈竞态）→ 翻成 final 409，避免冒泡成未分类 500（review P2）。
+    // step2 insertVersion（append-only；note=null：commit message 另存事件/Gitea）。此时 step1 对 chapter 的更新只存在于
+    // 尚未提交的 tx2；若唯一约束撞车，整笔事务会回滚，当前事务里的 chapter 已不是可对外宣称的 committed current。
+    // 因此不能伪装成 revision/git_ref 409，只能作为确定性内部不变量错误记 final 500，并保留原始 cause。
     let version: ChapterVersionRecord;
     try {
       version = await tx.chapterVersions.insertVersion({
@@ -181,9 +184,12 @@ export function buildVersionTx2Handler<E extends VersionEffect>(
         createdByUserId: ctx.userId
       });
     } catch (err) {
-      translateRepositoryConflict(err, "chapter.git_ref_conflict", plan.insertConflictDomainCode, {
-        chapter_id: chapterId
-      });
+      if (err instanceof RepositoryConflictError && err.code === "chapter.git_ref_conflict") {
+        throw new DomainError("system.unknown", {
+          message: "insertVersion 唯一约束冲突：无法从将回滚的 tx2 构造可信 committed current",
+          cause: err
+        });
+      }
       throw err;
     }
     // step3 append 事件（与业务行同事务原子，§7.2）。

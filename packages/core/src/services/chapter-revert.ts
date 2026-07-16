@@ -12,6 +12,7 @@ import type { CommandContext, RequestContext, TenantContext } from "../context.t
 import type { IdempotentOutcome } from "../db/transaction.ts";
 import type { RevertChapterCommand } from "../domain/commands.ts";
 import { DomainError } from "../errors.ts";
+import { chapterWriteInvariant, makeChapterConflictError } from "./chapter-conflict.ts";
 import {
   buildChapterFilePath,
   buildCommitAuthor,
@@ -50,8 +51,10 @@ export function revertChapter(
         const chapter = await requireVisibleChapter(tx, command.chapterId);
         if (chapter.revision !== command.chapterRevision) {
           // commit 前拒（无 Gitea 孤儿）；revert 唯一冲突类型。
-          throw new DomainError("chapter.revision_conflict", {
-            params: { chapter_id: command.chapterId }
+          throw makeChapterConflictError(deps.toChapterConflictCurrent, {
+            code: "chapter.revision_conflict",
+            chapter,
+            expectedRevision: command.chapterRevision
           });
         }
         // submit_for_review 状态前置也在 commit 前校验（同 publish §3.5-①）：非法迁移在此拒，避免 commit 后才发现产生孤儿。
@@ -119,17 +122,19 @@ export function revertChapter(
         expectedRevision: command.chapterRevision
       });
       if (reverted === null) {
-        // revert 只有 revision 一把锁，直接 revision_conflict（无需像 publish 再读现状区分三类）。
-        throw new DomainError("chapter.revision_conflict", {
-          params: { chapter_id: command.chapterId }
-        });
+        const current = await requireVisibleChapter(tx, command.chapterId);
+        if (current.revision !== command.chapterRevision) {
+          throw makeChapterConflictError(deps.toChapterConflictCurrent, {
+            code: "chapter.revision_conflict",
+            chapter: current,
+            expectedRevision: command.chapterRevision
+          });
+        }
+        throw chapterWriteInvariant("revertGitRef 返回 null，但同事务重读后 revision 仍与 expected 匹配");
       }
       return reverted;
     },
     versionSource: "revert", // source=revert（回退新 commit）
-    // git_ref 唯一冲突：revert 错误面**不含** git_ref_conflict（§6.1）。revertGitRef 主行锁已串行化 → 正确运行下不可达
-    //（纯防御）；翻成 revision_conflict 终态（客户端 refetch），不外露 git_ref_conflict（故 conflictCode≠domainCode）。
-    insertConflictDomainCode: "chapter.revision_conflict",
     // step3 append chapter.reverted（同构 + revert 专属 target_sha/from_git_ref，§6.2）。
     appendEvent: (tx, effect) =>
       tx.eventStore.append({

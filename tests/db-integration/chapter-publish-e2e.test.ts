@@ -120,6 +120,13 @@ describe.skipIf(!giteaConfigured)("A.11-P6 真 Gitea + 真 PG e2e", () => {
         sha: r.version.gitRef,
         source: r.version.source,
         message: r.commitMessage
+      }),
+      toChapterConflictCurrent: (code, chapter): unknown => ({
+        kind: code,
+        chapter_id: chapter.id,
+        revision: chapter.revision,
+        draft_revision: chapter.draftRevision,
+        git_ref: chapter.gitRef
       })
     });
     ready = true;

@@ -5,10 +5,15 @@
  * 类型安全：不读 vi.fn 的 `.mock.calls`（它退化成 any[]），改用自建强类型数组记录 (input, init)；
  * body 先用 typeof 窄化成 string 再做子串断言，不用 JSON.parse(any) / as。
  */
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { createServer } from "node:http";
+import type { Server, ServerResponse } from "node:http";
 
-import { createGiteaClient, sha256Hex } from "@narrative-maestro/core";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+
+import { createGiteaClient, DomainError, sha256Hex } from "@narrative-maestro/core";
 import type { GiteaConfig } from "@narrative-maestro/core";
+
+import { commitAndMeasureChange } from "../../packages/core/src/services/chapter-service-support.ts";
 
 // baseUrl 故意带末尾斜杠，验证内部规整不会拼出 //api。
 const config: GiteaConfig = {
@@ -466,5 +471,202 @@ describe("A.11-P2 GiteaClient 健壮性加固（评审补测）", () => {
       client.commitFile({ ...commitBase, content: "新", contentHash: sha256Hex("新") })
     ).rejects.toThrow(/网络失败/);
     expect(fetchMock).toHaveBeenCalledTimes(2); // GET 成功 + PUT 超时
+  });
+});
+
+describe("#69 GiteaClient 响应体端到端超时", () => {
+  const timeoutMs = 150;
+  const watchdogMs = 1_500;
+  const reachedStalls = new Set<string>();
+  const stalledResponses = new Set<ServerResponse>();
+  let server: Server | undefined;
+  let baseUrl = "";
+
+  function stallJson(response: ServerResponse, status: number, marker: string): void {
+    reachedStalls.add(marker);
+    stalledResponses.add(response);
+    response.once("close", () => {
+      stalledResponses.delete(response);
+    });
+    // 明确先把 headers + 一段不完整 JSON 发给客户端，再永久停住 body；这与「不发响应头」是不同故障面。
+    response.writeHead(status, { "content-type": "application/json" });
+    response.flushHeaders();
+    response.write('{"partial":');
+  }
+
+  beforeAll(async () => {
+    server = createServer((request, response) => {
+      request.resume(); // 消费客户端请求体，避免测试 server 自己留下背压或 socket 资源。
+      response.on("error", () => undefined); // 客户端按期 abort 会关闭 socket；server 端该错误是预期收尾。
+      const method = request.method ?? "GET";
+      const url = request.url ?? "";
+
+      if (method === "POST" && url === "/api/v1/orgs/nm-platform/repos") {
+        stallJson(response, 500, "createRepo");
+        return;
+      }
+      if (method === "DELETE" && url === "/api/v1/repos/nm-platform/delete-stall") {
+        stallJson(response, 500, "deleteRepo");
+        return;
+      }
+      if (method === "GET" && url.startsWith("/api/v1/repos/nm-platform/get-stall/contents/")) {
+        stallJson(response, 200, "getFile");
+        return;
+      }
+      if (url.startsWith("/api/v1/repos/nm-platform/commit-stall/contents/")) {
+        if (method === "GET") {
+          response.writeHead(404, { "content-type": "text/plain" });
+          response.end("not found");
+          return;
+        }
+        if (method === "POST") {
+          stallJson(response, 201, "commitFile");
+          return;
+        }
+      }
+      if (method === "GET" && url.startsWith("/api/v1/repos/nm-platform/list-stall/commits?")) {
+        stallJson(response, 200, "listCommits");
+        return;
+      }
+
+      response.writeHead(404, { "content-type": "text/plain" });
+      response.end("unexpected test route");
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      const current = server;
+      if (current === undefined) {
+        reject(new Error("stub server 未创建"));
+        return;
+      }
+      const onError = (error: Error): void => {
+        current.off("listening", onListening);
+        reject(error);
+      };
+      const onListening = (): void => {
+        current.off("error", onError);
+        resolve();
+      };
+      current.once("error", onError);
+      current.once("listening", onListening);
+      current.listen(0, "127.0.0.1");
+    });
+
+    const address = server.address();
+    if (address === null || typeof address === "string") {
+      throw new Error("stub server 未取得 TCP 监听地址");
+    }
+    baseUrl = `http://127.0.0.1:${address.port}`;
+  });
+
+  afterEach(() => {
+    reachedStalls.clear();
+  });
+
+  afterAll(async () => {
+    const current = server;
+    if (current === undefined) return;
+    if (!current.listening) return; // beforeAll 的 listen 若失败，无 server 生命周期可关闭。
+    const closed = new Promise<void>((resolve, reject) => {
+      current.close((error) => {
+        if (error !== undefined) {
+          reject(error);
+          return;
+        }
+        resolve();
+      });
+    });
+    // 回归失败时 watchdog 可能先结束断言；显式销毁仍悬挂的响应与连接，保证测试无残留资源。
+    for (const response of stalledResponses) response.destroy();
+    current.closeAllConnections();
+    await closed;
+  });
+
+  function client() {
+    return createGiteaClient({ baseUrl, token: "stall-test-token", org: "nm-platform", timeoutMs });
+  }
+
+  async function expectTimedBodyFailure(
+    marker: string,
+    operation: () => Promise<unknown>
+  ): Promise<{ readonly error: Error; readonly elapsedMs: number }> {
+    type Outcome =
+      | { readonly kind: "resolved" }
+      | { readonly kind: "rejected"; readonly error: unknown }
+      | { readonly kind: "watchdog" };
+
+    const startedAt = performance.now();
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
+    const operationOutcome: Promise<Outcome> = operation().then(
+      (): Outcome => ({ kind: "resolved" }),
+      (error: unknown): Outcome => ({ kind: "rejected", error })
+    );
+    const outcome = await Promise.race<Outcome>([
+      operationOutcome,
+      new Promise<Outcome>((resolve) => {
+        watchdog = setTimeout(() => {
+          resolve({ kind: "watchdog" });
+        }, watchdogMs);
+      })
+    ]);
+    if (watchdog !== undefined) clearTimeout(watchdog);
+    const elapsedMs = performance.now() - startedAt;
+
+    expect(reachedStalls.has(marker)).toBe(true); // server 确实已发 headers/部分 body，不是 connect/header 超时。
+    expect(outcome.kind).toBe("rejected");
+    expect(elapsedMs).toBeGreaterThanOrEqual(timeoutMs * 0.7);
+    expect(elapsedMs).toBeLessThan(watchdogMs);
+    if (outcome.kind !== "rejected" || !(outcome.error instanceof Error)) {
+      throw new Error(`${marker} 应在响应体阶段按 GITEA_TIMEOUT_MS 抛 Error`);
+    }
+    return { error: outcome.error, elapsedMs };
+  }
+
+  it("createRepo：500 headers 后 error body 停滞 → safeReadText 受同一超时约束", async () => {
+    const result = await expectTimedBodyFailure("createRepo", () =>
+      client().createRepo({ gitRepoPath: "repos/create-stall" })
+    );
+    expect(result.error.message).toMatch(/status=500/);
+  });
+
+  it("deleteRepo：500 headers 后 error body 停滞 → safeReadText 受同一超时约束", async () => {
+    const result = await expectTimedBodyFailure("deleteRepo", () =>
+      client().deleteRepo({ gitRepoPath: "repos/delete-stall" })
+    );
+    expect(result.error.message).toMatch(/status=500/);
+  });
+
+  it("getFile：200 headers 后 JSON body 停滞 → 约 timeoutMs 抛 AbortError", async () => {
+    const result = await expectTimedBodyFailure("getFile", () =>
+      client().getFile("repos/get-stall", "chapters/v01/ch001.md", "main")
+    );
+    expect(result.error.name).toBe("AbortError");
+  });
+
+  it("commitFile：201 headers 后 JSON body 停滞 → 仍归类 retryable gitea.unavailable", async () => {
+    const content = "新正文";
+    const result = await expectTimedBodyFailure("commitFile", () =>
+      commitAndMeasureChange(client(), {
+        gitRepoPath: "repos/commit-stall",
+        filePath: "chapters/v01/ch001.md",
+        content,
+        contentHash: sha256Hex(content),
+        message: "[author] edit: timeout regression",
+        author: { name: "测试作者", email: "test-user@nm.local" },
+        failureMessage: "Gitea 提交 / 读取失败"
+      })
+    );
+    expect(result.error).toBeInstanceOf(DomainError);
+    if (!(result.error instanceof DomainError)) throw new Error("期望 service 边界抛 DomainError");
+    expect(result.error.code).toBe("gitea.unavailable");
+    expect(result.error.idempotencyFinal).toBe(false);
+    expect(result.error.cause).toBeInstanceOf(Error);
+  });
+
+  it("listCommits：200 headers 后 JSON body 停滞 → 约 timeoutMs 抛 AbortError", async () => {
+    const result = await expectTimedBodyFailure("listCommits", () =>
+      client().listCommits("repos/list-stall", "chapters/v01/ch001.md", { ref: "main", limit: 20 })
+    );
+    expect(result.error.name).toBe("AbortError");
   });
 });

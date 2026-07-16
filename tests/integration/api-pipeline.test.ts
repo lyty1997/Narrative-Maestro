@@ -8,6 +8,8 @@
 import { Hono } from "hono";
 import { describe, expect, it } from "vitest";
 
+import { ConflictDomainError, DomainError } from "@narrative-maestro/core";
+
 import { AppError, ConflictError } from "../../apps/api/src/lib/app-error.ts";
 import { ok, okList } from "../../apps/api/src/lib/response.ts";
 import { onError } from "../../apps/api/src/middleware/error-handler.ts";
@@ -36,6 +38,18 @@ function buildTestApp(): Hono<AppEnv> {
   app.get("/conflict", () => {
     throw new ConflictError("chapter.revision_conflict", { revision: 5 }, { params: { expected: 4 } });
   });
+  app.get("/domain-conflict", () => {
+    throw new ConflictDomainError(
+      "chapter.revision_conflict",
+      { id: "chapter-1", revision: 5 },
+      { params: { expected_revision: 4, actual_revision: 5 } }
+    );
+  });
+  app.get("/malformed-domain-conflict", () => {
+    throw new DomainError("chapter.revision_conflict", {
+      params: { internal_secret: "must not become an incomplete 409" }
+    });
+  });
   app.get("/boom", () => {
     throw new Error("internal db exploded — must not leak");
   });
@@ -44,6 +58,17 @@ function buildTestApp(): Hono<AppEnv> {
 }
 
 describe("A.06 请求管线", () => {
+  it("ConflictDomainError 构造即固定为幂等失败终态并强制携带 current", () => {
+    const current = { revision: 5 };
+    const err = new ConflictDomainError("chapter.revision_conflict", current, {
+      params: { expected_revision: 4, actual_revision: 5 }
+    });
+
+    expect(err.idempotencyFinal).toBe(true);
+    expect(err.current).toBe(current);
+    expect(err.code).toBe("chapter.revision_conflict");
+  });
+
   it("ok 封套：{ data, meta }，meta 注入 request_id/trace_id（UUIDv7）", async () => {
     const res = await buildTestApp().request("/ok");
     expect(res.status).toBe(200);
@@ -86,6 +111,28 @@ describe("A.06 请求管线", () => {
       params: { expected: 4 },
       current: { revision: 5 }
     });
+  });
+
+  it("ConflictDomainError → 边界翻译为 ConflictError，保留 params/current", async () => {
+    const res = await buildTestApp().request("/domain-conflict");
+    expect(res.status).toBe(409);
+    const body: unknown = await res.json();
+    expect(body).toMatchObject({
+      error_code: "chapter.revision_conflict",
+      params: { expected_revision: 4, actual_revision: 5 },
+      current: { id: "chapter-1", revision: 5 }
+    });
+  });
+
+  it("普通 DomainError 误用 ConflictErrorCode → fail closed 为 system.unknown 500", async () => {
+    const res = await buildTestApp().request("/malformed-domain-conflict");
+    expect(res.status).toBe(500);
+    const raw = await res.text();
+    expect(raw).not.toContain("internal_secret");
+    expect(raw).not.toContain("incomplete 409");
+    const body: unknown = JSON.parse(raw);
+    expect(body).toMatchObject({ error_code: "system.unknown", params: {} });
+    expect(body).not.toHaveProperty("current");
   });
 
   it("未预期错误 → system.unknown 500，且不泄露内部 message/stack", async () => {

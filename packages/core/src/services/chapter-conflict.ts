@@ -1,0 +1,89 @@
+/**
+ * 章节乐观锁冲突的构造单源。
+ *
+ * core 只持有 ChapterRecord，不依赖 apps/api 的 wire DTO；具体 `current` 形状由 API 边界注入的纯 mapper
+ * 生成。mapper 抛错代表确定性的契约/序列化缺陷，必须作为 final 500 暴露，不能把一个缺失 current 的
+ * 畸形 409 写进幂等记录。
+ */
+import type { ConflictErrorCode } from "@narrative-maestro/shared";
+
+import type { ChapterRecord } from "../domain/records.ts";
+import { ConflictDomainError, DomainError } from "../errors.ts";
+
+export type ChapterConflictErrorCode = Extract<
+  ConflictErrorCode,
+  "chapter.revision_conflict" | "chapter.draft_revision_conflict" | "chapter.git_ref_conflict"
+>;
+
+export type ChapterConflictCurrentMapper = (
+  code: ChapterConflictErrorCode,
+  chapter: Readonly<ChapterRecord>
+) => unknown;
+
+type ChapterConflictInput =
+  | {
+      readonly code: "chapter.revision_conflict";
+      readonly chapter: Readonly<ChapterRecord>;
+      readonly expectedRevision: number;
+    }
+  | {
+      readonly code: "chapter.draft_revision_conflict";
+      readonly chapter: Readonly<ChapterRecord>;
+      readonly expectedRevision: number;
+    }
+  | {
+      readonly code: "chapter.git_ref_conflict";
+      readonly chapter: Readonly<ChapterRecord>;
+      readonly expectedGitRef: string | null;
+    };
+
+/**
+ * 生成必带 current 的章节冲突。discriminated union 让每个冲突码只能携带对应的 expected/actual 参数，
+ * 避免调用点漏字段或把 draft revision 填进主 revision。
+ */
+export function makeChapterConflictError(
+  toCurrent: ChapterConflictCurrentMapper,
+  input: ChapterConflictInput
+): ConflictDomainError<ChapterConflictErrorCode> {
+  let current: unknown;
+  try {
+    current = toCurrent(input.code, input.chapter);
+  } catch (cause) {
+    throw new DomainError("system.unknown", {
+      message: `章节冲突 current 映射失败：${input.code}`,
+      cause
+    });
+  }
+
+  switch (input.code) {
+    case "chapter.revision_conflict":
+      return new ConflictDomainError(input.code, current, {
+        params: {
+          chapter_id: input.chapter.id,
+          expected_revision: input.expectedRevision,
+          actual_revision: input.chapter.revision
+        }
+      });
+    case "chapter.draft_revision_conflict":
+      return new ConflictDomainError(input.code, current, {
+        params: {
+          chapter_id: input.chapter.id,
+          expected_revision: input.expectedRevision,
+          actual_revision: input.chapter.draftRevision
+        }
+      });
+    case "chapter.git_ref_conflict":
+      return new ConflictDomainError(input.code, current, {
+        params: {
+          chapter_id: input.chapter.id,
+          expected_git_ref: input.expectedGitRef,
+          actual_git_ref: input.chapter.gitRef
+        }
+      });
+  }
+}
+
+/** 条件 UPDATE 返回 null，但同事务重读后锁值仍全部匹配：这不是客户端冲突，而是实现不变量损坏。 */
+export function chapterWriteInvariant(message: string): DomainError {
+  return new DomainError("system.unknown", { message });
+}

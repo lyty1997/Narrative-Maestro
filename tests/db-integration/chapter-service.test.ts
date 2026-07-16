@@ -3,7 +3,7 @@
  * 需 docker PG + db:migrate + db:roles；用 `pnpm test:db` 跑。每个用例造全新 tenant/project 自隔离。
  *
  * 覆盖：① createChapter 首次落库 + 同 key 同 hash 重放 ② 父项目不存在 / 跨租户 → project.not_found
- *      ③ 章节号唯一冲突 → DomainError(final) + 重放原 409 ④ getChapter 跨租户 / 不存在 → chapter.not_found
+ *      ③ 章节号唯一冲突 → DomainError(final) + 重放原 409 ④ getChapter 跨租户 / 不存在 / 归属项目软删 → chapter.not_found
  *      ⑤ listChapters 按章号升序 + 跨租户项目 not_found
  *      ⑥ publish（A.11-P3，真 PG + 假 Gitea）：首发 commit+版本行+事件 / 同 key 重放 / 无变化收口 /
  *         崩溃自愈补登（§3.5-③）/ submit_for_review 迁 REVIEWING / 三类冲突 commit 前拒（无孤儿）/ 跨租户 not_found。
@@ -28,8 +28,10 @@ import {
   sha256Hex
 } from "@narrative-maestro/core";
 import type {
+  ChapterConflictErrorCode,
   ChapterId,
   ChapterRecord,
+  ChapterRepository,
   ChapterService,
   CommandContext,
   CreateChapterCommand,
@@ -44,6 +46,7 @@ import type {
   RevertChapterCommand,
   TenantContext,
   WithSystemTransaction,
+  WithIdempotentUnitOfWork,
   WithTenantTransaction
 } from "@narrative-maestro/core";
 import type { ChapterStatus, OperationType } from "@narrative-maestro/shared";
@@ -149,31 +152,54 @@ function createFakeGitStore(): FakeGitStore {
 let client: DbClient;
 let withTenantTransaction: WithTenantTransaction;
 let withSystemTransaction: WithSystemTransaction;
+let withIdempotentUnitOfWork: WithIdempotentUnitOfWork;
 let service: ChapterService;
 let fakeGit: FakeGitStore;
+
+function testConflictCurrent(code: ChapterConflictErrorCode, chapter: Readonly<ChapterRecord>): unknown {
+  return {
+    kind: code,
+    chapter_id: chapter.id,
+    revision: chapter.revision,
+    draft_revision: chapter.draftRevision,
+    git_ref: chapter.gitRef
+  };
+}
+
+function createTestChapterService(
+  gitContentStore: GitContentStore = fakeGit.port,
+  toChapterConflictCurrent: (
+    code: ChapterConflictErrorCode,
+    chapter: Readonly<ChapterRecord>
+  ) => unknown = testConflictCurrent,
+  uow: WithIdempotentUnitOfWork = withIdempotentUnitOfWork,
+  transaction: WithTenantTransaction = withTenantTransaction
+): ChapterService {
+  return createChapterService({
+    withTenantTransaction: transaction,
+    withIdempotentUnitOfWork: uow,
+    gitContentStore,
+    gitHistoryReader: fakeGit.port,
+    toChapterSnapshot: (c): unknown => ({ id: c.id, chapter_number: c.chapterNumber, title: c.title }),
+    toChapterVersionSnapshot: (r): unknown => ({
+      sha: r.version.gitRef,
+      source: r.version.source,
+      message: r.commitMessage
+    }),
+    toChapterConflictCurrent
+  });
+}
 
 beforeAll(async () => {
   client = await createDbClient(loadDbPoolConfigFromEnv(process.env));
   const tx = createPgTransactions({ client, buildTenantDb, buildSystemDb });
   withTenantTransaction = tx.withTenantTransaction;
   withSystemTransaction = tx.withSystemTransaction;
-  const { withIdempotentUnitOfWork } = createIdempotentUnitOfWork({
+  ({ withIdempotentUnitOfWork } = createIdempotentUnitOfWork({
     withTenantTransaction: tx.withTenantTransaction
-  });
+  }));
   fakeGit = createFakeGitStore();
-  service = createChapterService({
-    withTenantTransaction: tx.withTenantTransaction,
-    withIdempotentUnitOfWork,
-    gitContentStore: fakeGit.port,
-    gitHistoryReader: fakeGit.port, // 同一 fake 实现两端口（镜像真 GiteaClient 的端口交集）
-    toChapterSnapshot: (c): unknown => ({ id: c.id, chapter_number: c.chapterNumber, title: c.title }),
-    // 版本资源快照：测试只需断言 sha/source/message 三项（真 wire mapper 在 api-projects.test.ts 覆盖）。
-    toChapterVersionSnapshot: (r): unknown => ({
-      sha: r.version.gitRef,
-      source: r.version.source,
-      message: r.commitMessage
-    })
-  });
+  service = createTestChapterService();
 });
 
 afterAll(async () => {
@@ -459,7 +485,7 @@ describe("A.08 ChapterService 真 PG", () => {
     expect(page.items.length).toBe(0);
   });
 
-  it("getChapter：不存在 / 跨租户 → chapter.not_found", async () => {
+  it("getChapter：不存在 / 跨租户 / 归属项目软删 → chapter.not_found", async () => {
     const ctxA = await seedTenant();
     const ctxB = await seedTenant();
     const projectId = await seedProject(ctxA);
@@ -474,6 +500,18 @@ describe("A.08 ChapterService 真 PG", () => {
     await expect(service.getChapter(ctxA, out.result.id)).resolves.toMatchObject({ id: out.result.id });
     await expect(service.getChapter(ctxB, out.result.id)).rejects.toBeInstanceOf(DomainError);
     await expect(service.getChapter(ctxA, createUuidV7())).rejects.toBeInstanceOf(DomainError);
+
+    await withTenantTransaction(ctxA, (db) => db.projects.softDeleteProject(projectId));
+    // 项目软删不级联章节行：这里锁死 getChapter 必须额外校验归属项目，而非只看 chapters.deleted_at。
+    await expect(readChapter(ctxA, out.result.id)).resolves.toMatchObject({
+      id: out.result.id,
+      deletedAt: null
+    });
+    await expect(service.getChapter(ctxA, out.result.id)).rejects.toMatchObject({
+      code: "chapter.not_found",
+      httpStatus: 404,
+      params: { chapter_id: out.result.id }
+    });
   });
 
   it("listChapters 按章号升序；跨租户项目 → project.not_found", async () => {
@@ -710,28 +748,168 @@ describe("A.08 ChapterService 真 PG", () => {
     expect(await chapterEventKinds(ctx, chapterId)).not.toContain("chapter.published");
   });
 
-  it("publish 三类冲突在 commit 前拒（无孤儿）：revision / draft_revision / git_ref", async () => {
+  it("publish 三类冲突：精确 params + current，commit 前拒且 replay 冻结首次快照", async () => {
+    const putsBefore = fakeGit.putCount();
+    const cases = [
+      {
+        code: "chapter.revision_conflict" as const,
+        command: (chapterId: ChapterId) => pubCmd({ chapterId, chapterRevision: 99 }),
+        params: (chapterId: ChapterId) => ({
+          chapter_id: chapterId,
+          expected_revision: 99,
+          actual_revision: 1
+        })
+      },
+      {
+        code: "chapter.draft_revision_conflict" as const,
+        command: (chapterId: ChapterId) => pubCmd({ chapterId, draftRevision: 99 }),
+        params: (chapterId: ChapterId) => ({
+          chapter_id: chapterId,
+          expected_revision: 99,
+          actual_revision: 2
+        })
+      },
+      {
+        code: "chapter.git_ref_conflict" as const,
+        command: (chapterId: ChapterId) => pubCmd({ chapterId, baseGitRef: "deadbeef0000" }),
+        params: (chapterId: ChapterId) => ({
+          chapter_id: chapterId,
+          expected_git_ref: "deadbeef0000",
+          actual_git_ref: null
+        })
+      }
+    ];
+
+    for (const scenario of cases) {
+      const ctx = await seedTenant();
+      const projectId = await seedProject(ctx);
+      const { chapterId } = await seedChapterWithDraft(ctx, projectId, 1, "正文");
+      const command = scenario.command(chapterId);
+      const opts = mkOpts("chapter.publish");
+      const current = {
+        kind: scenario.code,
+        chapter_id: chapterId,
+        revision: 1,
+        draft_revision: 2,
+        git_ref: null
+      };
+
+      await expect(service.publish(ctx, mkReq(), command, opts)).rejects.toMatchObject({
+        name: "ConflictDomainError",
+        code: scenario.code,
+        params: scenario.params(chapterId),
+        current
+      });
+
+      // 首次失败后改变 DB 现状；同 key replay 仍必须返回首次冻结的 current，不得重新读取成 draft_revision=3。
+      await withTenantTransaction(ctx, (db) =>
+        db.chapters.saveDraft({
+          chapterId,
+          draftContentTemp: "失败后的新草稿",
+          expectedDraftRevision: 2,
+          draftSessionId: createUuidV7()
+        })
+      );
+      const replay = await service.publish(ctx, mkReq(), command, opts);
+      expect(replay).toEqual({
+        replayed: true,
+        responseStatus: 409,
+        responseBody: { error_code: scenario.code, params: scenario.params(chapterId), current }
+      });
+    }
+
+    expect(fakeGit.putCount()).toBe(putsBefore); // 三类冲突均预校验拒，无 commit
+  });
+
+  it("冲突 current mapper 抛错 → final system.unknown/500，replay 不再执行 mapper", async () => {
     const ctx = await seedTenant();
     const projectId = await seedProject(ctx);
     const { chapterId } = await seedChapterWithDraft(ctx, projectId, 1, "正文");
+    let mapperCalls = 0;
+    const mapperCause = new Error("mapper-bug");
+    const mapperFailService = createTestChapterService(fakeGit.port, () => {
+      mapperCalls += 1;
+      throw mapperCause;
+    });
+    const command = pubCmd({ chapterId, chapterRevision: 99 });
+    const opts = mkOpts("chapter.publish");
+
+    let caught: unknown;
+    try {
+      await mapperFailService.publish(ctx, mkReq(), command, opts);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(DomainError);
+    expect(caught).toMatchObject({ code: "system.unknown", httpStatus: 500, cause: mapperCause });
+    expect(mapperCalls).toBe(1);
+
+    await expect(mapperFailService.publish(ctx, mkReq(), command, opts)).resolves.toEqual({
+      replayed: true,
+      responseStatus: 500,
+      responseBody: { error_code: "system.unknown", params: {} }
+    });
+    expect(mapperCalls).toBe(1);
+  });
+
+  it("publishGitRef 返回 null 但重读锁仍匹配 → final system.unknown/500，不伪造冲突", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const { chapterId } = await seedChapterWithDraft(ctx, projectId, 1, "正文");
+    let mapperCalls = 0;
+
+    // 用真实事务/Repository，只把 publishGitRef 的返回值故障注入为 null；随后 requireVisibleChapter 仍从真 PG
+    // 读到三把锁完全匹配，精确命中 service 的内部不变量分支。
+    const invariantTransaction: WithTenantTransaction = (tenantCtx, fn) =>
+      withTenantTransaction(tenantCtx, (db) => {
+        const chapters: ChapterRepository = {
+          listChapters: db.chapters.listChapters.bind(db.chapters),
+          findChapterById: db.chapters.findChapterById.bind(db.chapters),
+          insertChapter: db.chapters.insertChapter.bind(db.chapters),
+          updateChapterStatus: db.chapters.updateChapterStatus.bind(db.chapters),
+          saveDraft: db.chapters.saveDraft.bind(db.chapters),
+          publishGitRef: () => Promise.resolve(null),
+          clearPublishedDraft: db.chapters.clearPublishedDraft.bind(db.chapters),
+          revertGitRef: db.chapters.revertGitRef.bind(db.chapters)
+        };
+        return fn({ ...db, chapters });
+      });
+    const invariantUow = createIdempotentUnitOfWork({
+      withTenantTransaction: invariantTransaction
+    }).withIdempotentUnitOfWork;
+    const invariantService = createTestChapterService(
+      fakeGit.port,
+      (code, chapter) => {
+        mapperCalls += 1;
+        return testConflictCurrent(code, chapter);
+      },
+      invariantUow,
+      invariantTransaction
+    );
+    const command = pubCmd({ chapterId });
+    const opts = mkOpts("chapter.publish");
     const putsBefore = fakeGit.putCount();
 
-    await expect(
-      service.publish(ctx, mkReq(), pubCmd({ chapterId, chapterRevision: 99 }), mkOpts("chapter.publish"))
-    ).rejects.toMatchObject({ code: "chapter.revision_conflict" });
-    await expect(
-      service.publish(ctx, mkReq(), pubCmd({ chapterId, draftRevision: 99 }), mkOpts("chapter.publish"))
-    ).rejects.toMatchObject({ code: "chapter.draft_revision_conflict" });
-    await expect(
-      service.publish(
-        ctx,
-        mkReq(),
-        pubCmd({ chapterId, baseGitRef: "deadbeef0000" }),
-        mkOpts("chapter.publish")
-      )
-    ).rejects.toMatchObject({ code: "chapter.git_ref_conflict" });
+    await expect(invariantService.publish(ctx, mkReq(), command, opts)).rejects.toMatchObject({
+      code: "system.unknown",
+      httpStatus: 500,
+      params: {}
+    });
+    expect(mapperCalls).toBe(0);
+    expect(fakeGit.putCount()).toBe(putsBefore + 1); // 外部 commit 已发生；PG tx2 必须整体回滚。
+    expect(await mustReadChapter(ctx, chapterId)).toMatchObject({
+      revision: 1,
+      draftRevision: 2,
+      gitRef: null
+    });
+    expect(await chapterEventKinds(ctx, chapterId)).not.toContain("chapter.published");
 
-    expect(fakeGit.putCount()).toBe(putsBefore); // 三类冲突均预校验拒，无 commit
+    await expect(invariantService.publish(ctx, mkReq(), command, opts)).resolves.toEqual({
+      replayed: true,
+      responseStatus: 500,
+      responseBody: { error_code: "system.unknown", params: {} }
+    });
+    expect(fakeGit.putCount()).toBe(putsBefore + 1);
   });
 
   it("publish 跨租户：B 发 A 的章节 → chapter.not_found，无 commit", async () => {
@@ -852,7 +1030,7 @@ describe("A.08 ChapterService 真 PG", () => {
     });
   });
 
-  it("chapter_versions 唯一 (chapter, git_ref) 撞车 → RepositoryConflictError(chapter.git_ref_conflict)（review P2 仓层兜底）", async () => {
+  it("chapter_versions 唯一 (chapter, git_ref) 撞车 → 仓层稳定 RepositoryConflictError", async () => {
     const ctx = await seedTenant();
     const projectId = await seedProject(ctx);
     const { chapterId } = await seedChapterWithDraft(ctx, projectId, 1, "正文");
@@ -871,9 +1049,67 @@ describe("A.08 ChapterService 真 PG", () => {
         })
       );
     await insertOnce(); // 首插成功
-    // 同 (tenant,project,chapter,git_ref) 再插 → 23505 → 仓层翻成稳定冲突码（service 再转 DomainError 对外 409）。
+    // 同 (tenant,project,chapter,git_ref) 再插 → 23505 → 仓层翻成稳定冲突码。
     await expect(insertOnce()).rejects.toBeInstanceOf(RepositoryConflictError);
     await expect(insertOnce()).rejects.toMatchObject({ code: "chapter.git_ref_conflict" });
+  });
+
+  it("publish insertVersion 23505：不伪造 409，final system.unknown/500 并回滚主行", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const { chapterId } = await seedChapterWithDraft(ctx, projectId, 1, "正文");
+    const duplicateSha = sha256Hex("defensive-insert-version-conflict");
+    await withTenantTransaction(ctx, (db) =>
+      db.chapterVersions.insertVersion({
+        id: createUuidV7(),
+        tenantId: ctx.tenantId,
+        projectId,
+        chapterId,
+        gitRef: duplicateSha,
+        source: "author",
+        note: null,
+        createdByUserId: ctx.userId
+      })
+    );
+
+    let commits = 0;
+    const forcedDuplicateStore: GitContentStore = {
+      getFile: fakeGit.port.getFile.bind(fakeGit.port),
+      commitFile: () => {
+        commits += 1;
+        return Promise.resolve({
+          sha: duplicateSha,
+          reused: false,
+          previousContentLength: null
+        });
+      }
+    };
+    const defensiveService = createTestChapterService(forcedDuplicateStore);
+    const command = pubCmd({ chapterId });
+    const opts = mkOpts("chapter.publish");
+
+    let caught: unknown;
+    try {
+      await defensiveService.publish(ctx, mkReq(), command, opts);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(DomainError);
+    expect(caught).toMatchObject({
+      code: "system.unknown",
+      httpStatus: 500,
+      cause: { code: "chapter.git_ref_conflict" }
+    });
+    const after = await mustReadChapter(ctx, chapterId);
+    expect(after).toMatchObject({ revision: 1, draftRevision: 2, gitRef: null });
+    expect(await chapterEventKinds(ctx, chapterId)).not.toContain("chapter.published");
+
+    await expect(defensiveService.publish(ctx, mkReq(), command, opts)).resolves.toEqual({
+      replayed: true,
+      responseStatus: 500,
+      responseBody: { error_code: "system.unknown", params: {} }
+    });
+    expect(commits).toBe(1);
   });
 
   // ── A.11-P4 版本读 ──────────────────────────────────────────────────────────
@@ -1144,20 +1380,47 @@ describe("A.08 ChapterService 真 PG", () => {
     expect(v?.source).toBe("revert");
   });
 
-  it("revert revision_conflict：chapter_revision 不匹配 → 409，commit 前预校验拒（无孤儿）", async () => {
+  it("revert revision_conflict：精确 params + current，commit 前拒且 replay 冻结快照", async () => {
     const ctx = await seedTenant();
     const projectId = await seedProject(ctx);
     const { chapterId } = await seedChapterWithDraft(ctx, projectId, 1, "正文");
     const shaA = await publishContent(ctx, chapterId, "甲", "[author] edit: A");
     const putsBefore = fakeGit.putCount();
-    await expect(
-      service.revert(
-        ctx,
-        mkReq(),
-        revCmd({ chapterId, chapterRevision: 99, targetSha: shaA }),
-        mkOpts("chapter.revert")
-      )
-    ).rejects.toMatchObject({ code: "chapter.revision_conflict" });
+    const before = await mustReadChapter(ctx, chapterId);
+    const command = revCmd({ chapterId, chapterRevision: 99, targetSha: shaA });
+    const opts = mkOpts("chapter.revert");
+    const current = testConflictCurrent("chapter.revision_conflict", before);
+    await expect(service.revert(ctx, mkReq(), command, opts)).rejects.toMatchObject({
+      name: "ConflictDomainError",
+      code: "chapter.revision_conflict",
+      params: {
+        chapter_id: chapterId,
+        expected_revision: 99,
+        actual_revision: before.revision
+      },
+      current
+    });
+    await withTenantTransaction(ctx, (db) =>
+      db.chapters.saveDraft({
+        chapterId,
+        draftContentTemp: "revert 失败后的新草稿",
+        expectedDraftRevision: before.draftRevision,
+        draftSessionId: createUuidV7()
+      })
+    );
+    await expect(service.revert(ctx, mkReq(), command, opts)).resolves.toEqual({
+      replayed: true,
+      responseStatus: 409,
+      responseBody: {
+        error_code: "chapter.revision_conflict",
+        params: {
+          chapter_id: chapterId,
+          expected_revision: 99,
+          actual_revision: before.revision
+        },
+        current
+      }
+    });
     expect(fakeGit.putCount()).toBe(putsBefore); // 主行锁预校验在 commit 前拒
   });
 
@@ -1439,7 +1702,7 @@ describe("#27 复核补测：chapter / version 列表游标错误路径 → requ
   const malformed = Buffer.from("not-json{", "utf8").toString("base64url");
   const b64 = (v: unknown): string => Buffer.from(JSON.stringify(v), "utf8").toString("base64url");
 
-  it("listChapters：畸形游标 / 跨列表游标 → invalid_cursor", async () => {
+  it("listChapters：畸形 / 跨列表 / 值级非法游标 → invalid_cursor", async () => {
     const ctx = await seedTenant();
     const projectId = await seedProject(ctx);
     await expect(
@@ -1452,6 +1715,16 @@ describe("#27 复核补测：chapter / version 列表游标错误路径 → requ
         cursor: b64({ u: "2026-06-14T00:00:00.000Z", i: "x" })
       })
     ).rejects.toMatchObject({ code: "request.invalid_cursor" });
+    // 值级非法（#68）：结构合法 {n}，但小数 / 负数 / int4 越界须在 zod 边界翻成 400，不能穿到 PG 变 500。
+    for (const n of [1.5, 1e20, -1, 2_147_483_648]) {
+      await expect(
+        service.listChapters(ctx, projectId, { limit: 10, cursor: b64({ n }) })
+      ).rejects.toMatchObject({ code: "request.invalid_cursor", httpStatus: 400 });
+    }
+    // PG int4 正上界仍是合法游标值；值域不能因防越界而误收窄。
+    await expect(
+      service.listChapters(ctx, projectId, { limit: 10, cursor: b64({ n: 2_147_483_647 }) })
+    ).resolves.toEqual({ items: [], nextCursor: null });
   });
 
   it("listVersions：畸形 / 跨列表 / 值级非法游标 → invalid_cursor", async () => {
@@ -1481,5 +1754,22 @@ describe("#27 复核补测：chapter / version 列表游标错误路径 → requ
     await expect(
       service.listVersions(ctx, chapterId, { limit: 10, cursor: b64({ c: "not-a-date", g: "deadbeef" }) })
     ).rejects.toMatchObject({ code: "request.invalid_cursor", httpStatus: 400 });
+    // z.iso.datetime() 接受 year 0000、z.string() 接受 NUL，但 PG timestamptz/text 参数分别会抛 22008/22021。
+    for (const cursor of [
+      b64({ c: "0000-01-01T00:00:00.000Z", g: "deadbeef" }),
+      b64({ c: "2026-06-14T00:00:00.000Z", g: "contains\u0000nul" })
+    ]) {
+      await expect(service.listVersions(ctx, chapterId, { limit: 10, cursor })).rejects.toMatchObject({
+        code: "request.invalid_cursor",
+        httpStatus: 400
+      });
+    }
+    // 普通任意 text 仍可安全进入 keyset；只拒绝 PG 本身无法表示的 NUL。
+    await expect(
+      service.listVersions(ctx, chapterId, {
+        limit: 10,
+        cursor: b64({ c: "2026-06-14T00:00:00.000Z", g: "not-a-sha-but-valid-text" })
+      })
+    ).resolves.toEqual({ items: [], nextCursor: null });
   });
 });

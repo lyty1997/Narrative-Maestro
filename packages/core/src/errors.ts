@@ -7,7 +7,7 @@
  * 但 `DomainError` 多带 params / httpStatus / 幂等终态语义，覆盖 service facade 的业务拒绝场景。
  */
 import { ERROR_HTTP_STATUS } from "@narrative-maestro/shared";
-import type { ErrorCode, ErrorParams } from "@narrative-maestro/shared";
+import type { ConflictErrorCode, ErrorCode, ErrorParams } from "@narrative-maestro/shared";
 
 // DomainError 构造选项：httpStatus 缺省取 ERROR_HTTP_STATUS[code]（单源，避免与 shared 状态表漂移）。
 export interface DomainErrorOptions {
@@ -36,6 +36,24 @@ export class DomainError extends Error {
     this.httpStatus = opts.httpStatus ?? ERROR_HTTP_STATUS[code];
     this.params = opts.params ?? {};
     this.idempotencyFinal = opts.idempotencyFinal ?? true;
+  }
+}
+
+/**
+ * 需要向调用方返回服务端当前值快照的乐观锁冲突。
+ *
+ * 与普通 `DomainError` 分型，确保 `ConflictErrorCode` 的正常生产路径无法漏掉 `current`；幂等 UoW 会把
+ * `code + params + current` 一起冻结为失败终态，API 边界再翻译成带 `current` 的 ConflictError。
+ */
+export class ConflictDomainError<C extends ConflictErrorCode> extends DomainError {
+  override readonly code: C;
+  readonly current: unknown;
+
+  constructor(code: C, current: unknown, opts: Readonly<Omit<DomainErrorOptions, "idempotencyFinal">> = {}) {
+    super(code, { ...opts, idempotencyFinal: true });
+    this.name = "ConflictDomainError";
+    this.code = code;
+    this.current = current;
   }
 }
 

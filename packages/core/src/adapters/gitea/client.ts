@@ -129,24 +129,32 @@ async function safeReadText(response: Response): Promise<string> {
 }
 
 /**
- * 带超时的 fetch：AbortController + setTimeout 兜底（资源安全规范），避免 fetch 永久挂起拖死在途事务。
- * 网络层失败（连接拒绝 / DNS / 超时 abort）统一抛错；URL 入 message 供排障（token 在 header，不进 URL/message）。
+ * 带超时的完整 HTTP 请求：AbortController 覆盖 fetch（连接 + 响应头）和 handleResponse（响应体消费）。
+ * fetch 在响应头到达时就 resolve，故 timer 必须等 handleResponse 完成后再清理；否则 GITEA_TIMEOUT_MS 会在
+ * response.json()/text() 前失效，body stall 退化成 undici 默认约 300s 超时（#69）。
+ * 网络层失败（连接拒绝 / DNS / fetch 阶段 abort）统一抛错；body 阶段 AbortError 原样交给既有 service 边界
+ * 映射为 gitea.unavailable，保持 publish/revert 的 retryable 幂等语义。
  */
-async function fetchWithTimeout(
+async function fetchWithTimeout<T>(
   url: string,
   init: Readonly<RequestInit>,
-  timeoutMs: number
-): Promise<Response> {
+  timeoutMs: number,
+  handleResponse: (response: Response) => Promise<T>
+): Promise<T> {
   const controller = new AbortController();
   const timer = setTimeout(() => {
     controller.abort();
   }, timeoutMs);
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
-  } catch (err) {
-    throw new Error(`Gitea 请求网络失败：${url}`, { cause: err });
+    let response: Response;
+    try {
+      response = await fetch(url, { ...init, signal: controller.signal });
+    } catch (err) {
+      throw new Error(`Gitea 请求网络失败：${url}`, { cause: err });
+    }
+    return await handleResponse(response);
   } finally {
-    // 无论成功/失败都清理定时器（资源安全：setTimeout 必须在作用域结束时清理）。
+    // 响应体正常消费、读取失败或 abort 后都清理定时器（资源安全：setTimeout 必须在作用域结束时清理）。
     clearTimeout(timer);
   }
 }
@@ -168,7 +176,7 @@ export function createGiteaClient(
   const createRepo = async (input: Readonly<CreateRepoInput>): Promise<void> => {
     const repoName = extractRepoName(input.gitRepoPath);
     const url = `${base}/api/v1/orgs/${encodeURIComponent(config.org)}/repos`;
-    const response = await fetchWithTimeout(
+    await fetchWithTimeout(
       url,
       {
         method: "POST",
@@ -180,15 +188,19 @@ export function createGiteaClient(
           default_branch: "main"
         })
       },
-      timeoutMs
+      timeoutMs,
+      async (response) => {
+        if (response.status === 201 || response.status === 409) {
+          // 201=建仓成功；409=仓已存在 → create-or-get 幂等成功（见文件头）。两者都不读 body，主动丢弃释放连接。
+          await discardBody(response);
+          return;
+        }
+        const detail = await safeReadText(response);
+        throw new Error(`Gitea createRepo 失败：status=${response.status} repo=${repoName}`, {
+          cause: detail
+        });
+      }
     );
-    if (response.status === 201 || response.status === 409) {
-      // 201=建仓成功；409=仓已存在 → create-or-get 幂等成功（见文件头）。两者都不读 body，主动丢弃释放连接。
-      await discardBody(response);
-      return;
-    }
-    const detail = await safeReadText(response);
-    throw new Error(`Gitea createRepo 失败：status=${response.status} repo=${repoName}`, { cause: detail });
   };
 
   // 删孤儿仓（#10）：DELETE /repos/{owner}/{repo}。仅由 UoW 在 createProject 的 final 失败时 best-effort 调用。
@@ -196,13 +208,21 @@ export function createGiteaClient(
   const deleteRepo = async (input: Readonly<DeleteRepoInput>): Promise<void> => {
     const repoName = extractRepoName(input.gitRepoPath);
     const url = `${base}/api/v1/repos/${encodeURIComponent(config.org)}/${encodeURIComponent(repoName)}`;
-    const response = await fetchWithTimeout(url, { method: "DELETE", headers: authJsonHeaders() }, timeoutMs);
-    if (response.status === 204 || response.status === 404) {
-      await discardBody(response);
-      return;
-    }
-    const detail = await safeReadText(response);
-    throw new Error(`Gitea deleteRepo 失败：status=${response.status} repo=${repoName}`, { cause: detail });
+    await fetchWithTimeout(
+      url,
+      { method: "DELETE", headers: authJsonHeaders() },
+      timeoutMs,
+      async (response) => {
+        if (response.status === 204 || response.status === 404) {
+          await discardBody(response);
+          return;
+        }
+        const detail = await safeReadText(response);
+        throw new Error(`Gitea deleteRepo 失败：status=${response.status} repo=${repoName}`, {
+          cause: detail
+        });
+      }
+    );
   };
 
   const getFile = async (
@@ -212,37 +232,43 @@ export function createGiteaClient(
   ): Promise<GetFileResult | null> => {
     const repoName = extractRepoName(gitRepoPath);
     const url = `${buildContentsUrl(base, config.org, repoName, filePath)}?ref=${encodeURIComponent(ref)}`;
-    const response = await fetchWithTimeout(url, { method: "GET", headers: authJsonHeaders() }, timeoutMs);
-    if (response.status === 404) {
-      // 文件（或仓）不存在 → 视为首次发布（§4.1 review #5）。不读 body，主动丢弃释放连接。
-      // 注：404 无法区分「仓不存在」与「文件不存在」；M1 仓必随项目建好，故按首发处理，仓真缺失会在后续 PUT 自爆为错误。
-      await discardBody(response);
-      return null;
-    }
-    if (!response.ok) {
-      const detail = await safeReadText(response);
-      throw new Error(`Gitea getFile 失败：status=${response.status} repo=${repoName} path=${filePath}`, {
-        cause: detail
-      });
-    }
-    const raw: unknown = await response.json(); // json() 回 any → 先收成 unknown，再 zod 收窄（不用 as）
-    const parsed = parseGitea(GiteaContentsSchema, raw, `getFile contents ${repoName}/${filePath}`);
-    const content = decodeBase64(parsed.content ?? ""); // 空文件 / 超限文件 content 可能为 null → 先归一
-    // 解码后正文为空、但 size 表明文件非空 → Gitea 省略了正文（超 contents API blob 上限，默认 10 MiB）。
-    // 绝不能静默当「空正文」返回：否则 getVersion/diff 会把超限大章节读成空内容（静默数据丢失），
-    // commitFile 会用 sha256("") 误判 content_hash（漏提交真实改动 / 错误复用）。升级为受控错误（callGitea
-    // / publish 钩子映射成 gitea.unavailable），让调用方显式失败而非拿到错误的空正文。
-    // 真·空文件（size===0 或 size 缺省）与空串自洽，不触发，仍走正常空正文路径。
-    if (content.length === 0 && (parsed.size ?? 0) > 0) {
-      throw new Error(
-        `Gitea 未返回文件正文（疑似超出 contents API 体积上限）：repo=${repoName} path=${filePath} size=${String(parsed.size)}`
-      );
-    }
-    return {
-      content,
-      blobSha: parsed.sha,
-      lastCommitSha: parsed.last_commit_sha
-    };
+    return fetchWithTimeout(
+      url,
+      { method: "GET", headers: authJsonHeaders() },
+      timeoutMs,
+      async (response) => {
+        if (response.status === 404) {
+          // 文件（或仓）不存在 → 视为首次发布（§4.1 review #5）。不读 body，主动丢弃释放连接。
+          // 注：404 无法区分「仓不存在」与「文件不存在」；M1 仓必随项目建好，故按首发处理，仓真缺失会在后续 PUT 自爆为错误。
+          await discardBody(response);
+          return null;
+        }
+        if (!response.ok) {
+          const detail = await safeReadText(response);
+          throw new Error(`Gitea getFile 失败：status=${response.status} repo=${repoName} path=${filePath}`, {
+            cause: detail
+          });
+        }
+        const raw: unknown = await response.json(); // json() 回 any → 先收成 unknown，再 zod 收窄（不用 as）
+        const parsed = parseGitea(GiteaContentsSchema, raw, `getFile contents ${repoName}/${filePath}`);
+        const content = decodeBase64(parsed.content ?? ""); // 空文件 / 超限文件 content 可能为 null → 先归一
+        // 解码后正文为空、但 size 表明文件非空 → Gitea 省略了正文（超 contents API blob 上限，默认 10 MiB）。
+        // 绝不能静默当「空正文」返回：否则 getVersion/diff 会把超限大章节读成空内容（静默数据丢失），
+        // commitFile 会用 sha256("") 误判 content_hash（漏提交真实改动 / 错误复用）。升级为受控错误（callGitea
+        // / publish 钩子映射成 gitea.unavailable），让调用方显式失败而非拿到错误的空正文。
+        // 真·空文件（size===0 或 size 缺省）与空串自洽，不触发，仍走正常空正文路径。
+        if (content.length === 0 && (parsed.size ?? 0) > 0) {
+          throw new Error(
+            `Gitea 未返回文件正文（疑似超出 contents API 体积上限）：repo=${repoName} path=${filePath} size=${String(parsed.size)}`
+          );
+        }
+        return {
+          content,
+          blobSha: parsed.sha,
+          lastCommitSha: parsed.last_commit_sha
+        };
+      }
+    );
   };
 
   const commitFile = async (input: Readonly<CommitFileInput>): Promise<CommitFileResult> => {
@@ -277,34 +303,36 @@ export function createGiteaClient(
     // PUT 语义是「改已存在文件，必带 blob sha」，建文件必须走 POST（A.11-P6 真 Gitea e2e 暴露：
     // P2 设计稿误以为 PUT 可兼建/改）。两者均返 { commit: { sha } }（201/200 都 .ok）。
     const method = current === null ? "POST" : "PUT";
-    const response = await fetchWithTimeout(
+    return fetchWithTimeout(
       url,
       { method, headers: authJsonHeaders(), body: JSON.stringify(body) },
-      timeoutMs
-    );
-    if (!response.ok) {
-      // 含 409/422（blob 冲突=并发改写）与 5xx——一律抛错，由 service 映射 gitea.unavailable / 冲突错误码。
-      const detail = await safeReadText(response);
-      throw new Error(
-        `Gitea commitFile 失败：status=${response.status} repo=${repoName} path=${input.filePath}`,
-        {
-          cause: detail
+      timeoutMs,
+      async (response) => {
+        if (!response.ok) {
+          // 含 409/422（blob 冲突=并发改写）与 5xx——一律抛错，由 service 映射 gitea.unavailable / 冲突错误码。
+          const detail = await safeReadText(response);
+          throw new Error(
+            `Gitea commitFile 失败：status=${response.status} repo=${repoName} path=${input.filePath}`,
+            {
+              cause: detail
+            }
+          );
         }
-      );
-    }
-    const raw: unknown = await response.json();
-    // context 标签随实际动词（POST 创建 / PUT 更新）：畸形响应排障时不把 POST 误标 PUT（P6 review P6-2）。
-    const parsed = parseGitea(
-      GiteaCommitResponseSchema,
-      raw,
-      `commitFile ${method} ${repoName}/${input.filePath}`
+        const raw: unknown = await response.json();
+        // context 标签随实际动词（POST 创建 / PUT 更新）：畸形响应排障时不把 POST 误标 PUT（P6 review P6-2）。
+        const parsed = parseGitea(
+          GiteaCommitResponseSchema,
+          raw,
+          `commitFile ${method} ${repoName}/${input.filePath}`
+        );
+        // previousContentLength：更新时 = 旧正文长度（current 非空）；首发时 current===null → null（HEAD 不存在）。
+        return {
+          sha: parsed.commit.sha,
+          reused: false,
+          previousContentLength: current === null ? null : current.content.length
+        };
+      }
     );
-    // previousContentLength：更新时 = 旧正文长度（current 非空）；首发时 current===null → null（HEAD 不存在）。
-    return {
-      sha: parsed.commit.sha,
-      reused: false,
-      previousContentLength: current === null ? null : current.content.length
-    };
   };
 
   const listCommits = async (
@@ -320,24 +348,33 @@ export function createGiteaClient(
       limit: String(query.limit)
     });
     const url = `${base}/api/v1/repos/${encodeURIComponent(config.org)}/${encodeURIComponent(repoName)}/commits?${params.toString()}`;
-    const response = await fetchWithTimeout(url, { method: "GET", headers: authJsonHeaders() }, timeoutMs);
-    if (response.status === 404) {
-      // 仓/文件/ref 不存在 → 端口契约返回空数组（service 据 PG 行是否存在决定 not_found 语义）。不读 body，主动丢弃。
-      await discardBody(response);
-      return [];
-    }
-    if (!response.ok) {
-      const detail = await safeReadText(response);
-      throw new Error(`Gitea listCommits 失败：status=${response.status} repo=${repoName} path=${filePath}`, {
-        cause: detail
-      });
-    }
-    const raw: unknown = await response.json();
-    const parsed = parseGitea(GiteaCommitListSchema, raw, `listCommits ${repoName}/${filePath}`);
-    // 只外露 {sha, message}：commit.message 是 git 权威文案（D5），与 PG 版本行的 source/author 互补。
-    // trimEnd：git 存储会在 commit message 末尾追加换行，Gitea API 原样返回（如 "edit: v1\n"）——在适配器边界归一化
-    // 去掉尾部空白/换行，使返回 message 与提交时一致（round-trip），不把 git 存储 artifact 泄漏到 wire/前端（P6 真 Gitea 暴露）。
-    return parsed.map((item) => ({ sha: item.sha, message: item.commit.message.trimEnd() }));
+    return fetchWithTimeout(
+      url,
+      { method: "GET", headers: authJsonHeaders() },
+      timeoutMs,
+      async (response) => {
+        if (response.status === 404) {
+          // 仓/文件/ref 不存在 → 端口契约返回空数组（service 据 PG 行是否存在决定 not_found 语义）。不读 body，主动丢弃。
+          await discardBody(response);
+          return [];
+        }
+        if (!response.ok) {
+          const detail = await safeReadText(response);
+          throw new Error(
+            `Gitea listCommits 失败：status=${response.status} repo=${repoName} path=${filePath}`,
+            {
+              cause: detail
+            }
+          );
+        }
+        const raw: unknown = await response.json();
+        const parsed = parseGitea(GiteaCommitListSchema, raw, `listCommits ${repoName}/${filePath}`);
+        // 只外露 {sha, message}：commit.message 是 git 权威文案（D5），与 PG 版本行的 source/author 互补。
+        // trimEnd：git 存储会在 commit message 末尾追加换行，Gitea API 原样返回（如 "edit: v1\n"）——在适配器边界归一化
+        // 去掉尾部空白/换行，使返回 message 与提交时一致（round-trip），不把 git 存储 artifact 泄漏到 wire/前端（P6 真 Gitea 暴露）。
+        return parsed.map((item) => ({ sha: item.sha, message: item.commit.message.trimEnd() }));
+      }
+    );
   };
 
   return { createRepo, deleteRepo, getFile, commitFile, listCommits };

@@ -10,7 +10,9 @@ import {
   ChapterResourceSchema,
   ChapterSummarySchema,
   ChapterVersionContentResourceSchema,
-  ChapterVersionResourceSchema
+  ChapterVersionResourceSchema,
+  DraftConflictCurrentSchema,
+  GitRefConflictCurrentSchema
 } from "@narrative-maestro/shared";
 import type {
   ChapterDiffResource,
@@ -21,6 +23,7 @@ import type {
 } from "@narrative-maestro/shared";
 
 import type {
+  ChapterConflictErrorCode,
   ChapterPublishResult,
   ChapterRecord,
   ChapterVersionContent,
@@ -56,6 +59,36 @@ export function chapterRecordToResource(chapter: Readonly<ChapterRecord>): Chapt
 
 export function chapterRecordToSummary(chapter: Readonly<ChapterRecord>): ChapterSummary {
   return ChapterSummarySchema.parse(baseChapterFields(chapter));
+}
+
+/**
+ * 章节乐观锁冲突的 wire current 单源。
+ *
+ * 三种形状都经过对应 schema.parse，既保证首次冲突响应的 DTO，也保证幂等 failed_final 冻结的是同一份
+ * JSON-safe 快照。git_ref 冲突不为 `latest_version` 额外访问 Gitea；该可选字段在 M1 直接省略。
+ */
+export function toChapterConflictCurrent(
+  code: ChapterConflictErrorCode,
+  chapter: Readonly<ChapterRecord>
+): unknown {
+  switch (code) {
+    case "chapter.revision_conflict":
+      return ChapterSummarySchema.parse(baseChapterFields(chapter));
+    case "chapter.draft_revision_conflict":
+      return DraftConflictCurrentSchema.parse({
+        chapter_id: chapter.id,
+        draft_revision: chapter.draftRevision,
+        draft_content_temp: chapter.draftContentTemp,
+        draft_updated_at: chapter.draftUpdatedAt === null ? null : chapter.draftUpdatedAt.toISOString(),
+        draft_session_id: chapter.draftSessionId
+      });
+    case "chapter.git_ref_conflict":
+      return GitRefConflictCurrentSchema.parse({
+        chapter_id: chapter.id,
+        chapter_revision: chapter.revision,
+        git_ref: chapter.gitRef
+      });
+  }
 }
 
 // 共享：domain 版本行 + commit message → ChapterVersionResource 字段（snake_case）。

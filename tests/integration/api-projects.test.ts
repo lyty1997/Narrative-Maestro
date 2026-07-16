@@ -5,7 +5,7 @@
  */
 import { describe, expect, it } from "vitest";
 
-import { DomainError } from "@narrative-maestro/core";
+import { ConflictDomainError, DomainError } from "@narrative-maestro/core";
 import type {
   AuthService,
   ChapterPublishResult,
@@ -82,6 +82,46 @@ const fakeChapter: ChapterRecord = {
   createdAt: TS,
   updatedAt: TS
 };
+
+const chapterSummaryCurrent = {
+  id: CHAPTER_ID,
+  project_id: PROJECT_ID,
+  volume_id: null,
+  chapter_number: 1,
+  title: "第一章",
+  status: "BACKLOG",
+  draft_substate: null,
+  git_ref: null,
+  revision: 1,
+  draft_revision: 1,
+  draft_updated_at: null,
+  has_unpublished_draft: false,
+  created_at: TS.toISOString(),
+  updated_at: TS.toISOString()
+};
+const chapterConflictCases = [
+  {
+    code: "chapter.revision_conflict" as const,
+    params: { chapter_id: CHAPTER_ID, expected_revision: 2, actual_revision: 1 },
+    current: chapterSummaryCurrent
+  },
+  {
+    code: "chapter.draft_revision_conflict" as const,
+    params: { chapter_id: CHAPTER_ID, expected_revision: 2, actual_revision: 1 },
+    current: {
+      chapter_id: CHAPTER_ID,
+      draft_revision: 1,
+      draft_content_temp: null,
+      draft_updated_at: null,
+      draft_session_id: null
+    }
+  },
+  {
+    code: "chapter.git_ref_conflict" as const,
+    params: { chapter_id: CHAPTER_ID, expected_git_ref: "deadbeef", actual_git_ref: null },
+    current: { chapter_id: CHAPTER_ID, chapter_revision: 1, git_ref: null }
+  }
+];
 
 const fakeAuthService: AuthService = {
   ensureDefaultTenant: () => Promise.reject(new Error("stub")),
@@ -390,16 +430,42 @@ describe("A.08 业务路由", () => {
     expect(body).toMatchObject({ data: snapshot });
   });
 
-  it("POST /chapters/{id}/publish 失败终态重放 → 错误封套（顶层 error_code，非 data 包裹，review P2）", async () => {
-    // 幂等失败终态重放：service 回 replayed:true + 非 2xx responseStatus + {error_code, params} 体。
-    // 路由须走错误封套（顶层 error_code），而非 okWithStatus 误包成 {data:{error_code}}。
+  it.each(chapterConflictCases)(
+    "POST /chapters/{id}/publish $code 失败终态重放 → 冻结 params/current 的错误封套",
+    async ({ code, params, current }) => {
+      const app = buildApp({
+        chapter: {
+          publish: () =>
+            Promise.resolve({
+              replayed: true,
+              responseStatus: 409,
+              responseBody: { error_code: code, params, current }
+            })
+        }
+      });
+      const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/publish`, {
+        method: "POST",
+        headers: writeHeaders(`chapter.publish:${CHAPTER_ID}`),
+        body: PUBLISH_BODY
+      });
+      expect(res.status).toBe(409);
+      const body: unknown = await res.json();
+      expect(body).toMatchObject({ error_code: code, params, current });
+      expect(body).not.toHaveProperty("data");
+    }
+  );
+
+  it("POST /chapters/{id}/publish 旧 conflict replay 缺 current → fail closed 500", async () => {
     const app = buildApp({
       chapter: {
         publish: () =>
           Promise.resolve({
             replayed: true,
             responseStatus: 409,
-            responseBody: { error_code: "chapter.git_ref_conflict", params: { chapter_id: CHAPTER_ID } }
+            responseBody: {
+              error_code: "chapter.git_ref_conflict",
+              params: { chapter_id: CHAPTER_ID }
+            }
           })
       }
     });
@@ -408,14 +474,8 @@ describe("A.08 业务路由", () => {
       headers: writeHeaders(`chapter.publish:${CHAPTER_ID}`),
       body: PUBLISH_BODY
     });
-    expect(res.status).toBe(409);
-    const body: unknown = await res.json();
-    // 顶层 error_code（与 onError 同形），且不得被包进 data。
-    expect(body).toMatchObject({
-      error_code: "chapter.git_ref_conflict",
-      params: { chapter_id: CHAPTER_ID }
-    });
-    expect(body).not.toHaveProperty("data");
+    expect(res.status).toBe(500);
+    expect(await res.json()).toMatchObject({ error_code: "system.unknown", params: {} });
   });
 
   it("POST /chapters/{id}/publish 缺 Idempotency-Key → 400（service 不被调）", async () => {
@@ -452,22 +512,23 @@ describe("A.08 业务路由", () => {
     expect(body).toMatchObject({ error_code: "auth.csrf_invalid" });
   });
 
-  it("POST /chapters/{id}/publish service 抛冲突 → 边界翻译成 409 git_ref_conflict", async () => {
-    const app = buildApp({
-      chapter: {
-        publish: () =>
-          Promise.reject(new DomainError("chapter.git_ref_conflict", { params: { chapter_id: CHAPTER_ID } }))
-      }
-    });
-    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/publish`, {
-      method: "POST",
-      headers: writeHeaders(`chapter.publish:${CHAPTER_ID}`),
-      body: PUBLISH_BODY
-    });
-    expect(res.status).toBe(409);
-    const body: unknown = await res.json();
-    expect(body).toMatchObject({ error_code: "chapter.git_ref_conflict" });
-  });
+  it.each(chapterConflictCases)(
+    "POST /chapters/{id}/publish service 首次抛 $code → 409 + exact params/current",
+    async ({ code, params, current }) => {
+      const app = buildApp({
+        chapter: {
+          publish: () => Promise.reject(new ConflictDomainError(code, current, { params }))
+        }
+      });
+      const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/publish`, {
+        method: "POST",
+        headers: writeHeaders(`chapter.publish:${CHAPTER_ID}`),
+        body: PUBLISH_BODY
+      });
+      expect(res.status).toBe(409);
+      expect(await res.json()).toMatchObject({ error_code: code, params, current });
+    }
+  );
 
   it("POST /chapters/{id}/publish service 抛 gitea.unavailable → 503", async () => {
     const app = buildApp({
@@ -538,13 +599,18 @@ describe("A.08 业务路由", () => {
   });
 
   it("POST /chapters/{id}/revert 失败终态重放 → 错误封套（顶层 error_code，非 data 包裹）", async () => {
+    const params = { chapter_id: CHAPTER_ID, expected_revision: 4, actual_revision: 1 };
     const app = buildApp({
       chapter: {
         revert: () =>
           Promise.resolve({
             replayed: true,
             responseStatus: 409,
-            responseBody: { error_code: "chapter.revision_conflict", params: { chapter_id: CHAPTER_ID } }
+            responseBody: {
+              error_code: "chapter.revision_conflict",
+              params,
+              current: chapterSummaryCurrent
+            }
           })
       }
     });
@@ -557,7 +623,8 @@ describe("A.08 业务路由", () => {
     const body: unknown = await res.json();
     expect(body).toMatchObject({
       error_code: "chapter.revision_conflict",
-      params: { chapter_id: CHAPTER_ID }
+      params,
+      current: chapterSummaryCurrent
     });
     expect(body).not.toHaveProperty("data");
   });
@@ -595,10 +662,13 @@ describe("A.08 业务路由", () => {
   });
 
   it("POST /chapters/{id}/revert service 抛 revision_conflict → 409", async () => {
+    const params = { chapter_id: CHAPTER_ID, expected_revision: 4, actual_revision: 1 };
     const app = buildApp({
       chapter: {
         revert: () =>
-          Promise.reject(new DomainError("chapter.revision_conflict", { params: { chapter_id: CHAPTER_ID } }))
+          Promise.reject(
+            new ConflictDomainError("chapter.revision_conflict", chapterSummaryCurrent, { params })
+          )
       }
     });
     const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/revert`, {
@@ -607,7 +677,11 @@ describe("A.08 业务路由", () => {
       body: REVERT_BODY
     });
     expect(res.status).toBe(409);
-    expect(await res.json()).toMatchObject({ error_code: "chapter.revision_conflict" });
+    expect(await res.json()).toMatchObject({
+      error_code: "chapter.revision_conflict",
+      params,
+      current: chapterSummaryCurrent
+    });
   });
 
   it("POST /chapters/{id}/revert service 抛 version_not_found → 404（目标 sha 不存在）", async () => {

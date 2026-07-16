@@ -11,6 +11,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   buildSystemDb,
   buildTenantDb,
+  ConflictDomainError,
   createDbClient,
   createIdempotentUnitOfWork,
   createPgTransactions,
@@ -18,6 +19,7 @@ import {
   IdempotencyConflictError,
   IdempotencyInProgressError,
   loadDbPoolConfigFromEnv,
+  RepositoryConflictError,
   SnapshotSerializationError
 } from "@narrative-maestro/core";
 import type {
@@ -227,6 +229,102 @@ describe("A.07 withIdempotentUnitOfWork 真 PG", () => {
       });
     }
     expect(fn2).not.toHaveBeenCalled();
+  });
+
+  it("ConflictDomainError(final) → 首次抛出；同 key replay 冻结首次 params + current", async () => {
+    const ctx = await seedTenant();
+    const key = `chapter.publish:${createUuidV7()}`;
+    const chapterId = createUuidV7();
+    const params = {
+      chapter_id: chapterId,
+      expected_revision: 6,
+      actual_revision: 7
+    };
+    const current = {
+      id: chapterId,
+      revision: 7,
+      status: "DRAFT",
+      title: "首次冲突快照"
+    };
+    const conflict = new ConflictDomainError("chapter.revision_conflict", current, { params });
+
+    await expect(
+      withIdempotentUnitOfWork(ctx, makeOpts(key, HASH_A, chapterId), () => Promise.reject(conflict))
+    ).rejects.toBe(conflict);
+
+    // 首次失败落库后，调用方手里的对象即使变化，replay 也必须返回当时持久化的快照，不得引用内存对象或重读现状。
+    params.actual_revision = 8;
+    current.revision = 8;
+    current.title = "后续现状";
+
+    const fn = vi.fn(chapterFn(ctx, createUuidV7(), chapterId, 1, "不该执行"));
+    const replay = await withIdempotentUnitOfWork(ctx, makeOpts(key, HASH_A, chapterId), fn);
+    expect(replay.replayed).toBe(true);
+    if (replay.replayed) {
+      expect(replay.responseStatus).toBe(409);
+      expect(replay.responseBody).toEqual({
+        error_code: "chapter.revision_conflict",
+        params: {
+          chapter_id: chapterId,
+          expected_revision: 6,
+          actual_revision: 7
+        },
+        current: {
+          id: chapterId,
+          revision: 7,
+          status: "DRAFT",
+          title: "首次冲突快照"
+        }
+      });
+    }
+    expect(fn).not.toHaveBeenCalled();
+  });
+
+  it("普通 DomainError 误用 ConflictErrorCode → replay fail closed 为 final system.unknown/500", async () => {
+    const ctx = await seedTenant();
+    const key = `chapter.publish:${createUuidV7()}`;
+    const chapterId = createUuidV7();
+    const malformedConflict = new DomainError("chapter.revision_conflict", {
+      params: { chapter_id: chapterId, expected_revision: 1, actual_revision: 2 }
+    });
+
+    await expect(
+      withIdempotentUnitOfWork(ctx, makeOpts(key, HASH_A, chapterId), () => Promise.reject(malformedConflict))
+    ).rejects.toBe(malformedConflict);
+
+    const fn = vi.fn(chapterFn(ctx, createUuidV7(), chapterId, 1, "不该执行"));
+    const replay = await withIdempotentUnitOfWork(ctx, makeOpts(key, HASH_A, chapterId), fn);
+    expect(replay.replayed).toBe(true);
+    if (replay.replayed) {
+      expect(replay.responseStatus).toBe(500);
+      expect(replay.responseBody).toEqual({ error_code: "system.unknown", params: {} });
+    }
+    expect(fn).not.toHaveBeenCalled();
+  });
+
+  it("漏翻译的 RepositoryConflictError(ConflictErrorCode) → replay fail closed 为 final system.unknown/500", async () => {
+    const ctx = await seedTenant();
+    const key = `chapter.publish:${createUuidV7()}`;
+    const chapterId = createUuidV7();
+    const untranslatedConflict = new RepositoryConflictError(
+      "chapter.git_ref_conflict",
+      "模拟 service 漏翻译 repository 冲突"
+    );
+
+    await expect(
+      withIdempotentUnitOfWork(ctx, makeOpts(key, HASH_A, chapterId), () =>
+        Promise.reject(untranslatedConflict)
+      )
+    ).rejects.toBe(untranslatedConflict);
+
+    const fn = vi.fn(chapterFn(ctx, createUuidV7(), chapterId, 1, "不该执行"));
+    const replay = await withIdempotentUnitOfWork(ctx, makeOpts(key, HASH_A, chapterId), fn);
+    expect(replay.replayed).toBe(true);
+    if (replay.replayed) {
+      expect(replay.responseStatus).toBe(500);
+      expect(replay.responseBody).toEqual({ error_code: "system.unknown", params: {} });
+    }
+    expect(fn).not.toHaveBeenCalled();
   });
 
   it("业务未预期错误 → failed_retryable；同 key 同 hash 重试时重新执行", async () => {

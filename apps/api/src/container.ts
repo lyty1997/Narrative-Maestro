@@ -29,7 +29,11 @@ import type {
 
 import type { AppConfig } from "./config/env.ts";
 import { rootLogger } from "./lib/logger.ts";
-import { chapterPublishResultToVersionResource, chapterRecordToResource } from "./lib/wire/chapter-mapper.ts";
+import {
+  chapterPublishResultToVersionResource,
+  chapterRecordToResource,
+  toChapterConflictCurrent
+} from "./lib/wire/chapter-mapper.ts";
 import { projectRecordToResource } from "./lib/wire/project-mapper.ts";
 
 export interface Container {
@@ -101,6 +105,8 @@ export async function buildContainer(
     // 版本读（A.11-P4）用同一 GiteaClient 的 GitHistoryReader 面（取 commit message）。
     gitHistoryReader: giteaClient,
     toChapterSnapshot: chapterRecordToResource,
+    // 三类乐观锁冲突的 current 由 wire 边界构造；core 只依赖注入的纯 mapper，不反向依赖 API DTO。
+    toChapterConflictCurrent,
     // publish 结果 → ChapterVersionResource（幂等快照 + 首次响应同一份映射）。
     toChapterVersionSnapshot: chapterPublishResultToVersionResource
   });

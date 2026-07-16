@@ -13,6 +13,11 @@ import type { PublishChapterCommand } from "../domain/commands.ts";
 import type { ChapterRecord } from "../domain/records.ts";
 import { DomainError } from "../errors.ts";
 import {
+  chapterWriteInvariant,
+  makeChapterConflictError,
+  type ChapterConflictCurrentMapper
+} from "./chapter-conflict.ts";
+import {
   buildChapterFilePath,
   buildCommitAuthor,
   type ChapterPublishResult,
@@ -31,21 +36,32 @@ import {
 import { sha256Hex } from "./content-hash.ts";
 import { computeRequestHash } from "./request-hash.ts";
 
-// 三锁失配 → 对应 409 DomainError(final)；全中返 null。优先级：主行 revision > base git_ref > draft_revision。
+// 三锁失配 → 对应 409 ConflictDomainError(final)；全中返 null。优先级：主行 revision > base git_ref > draft_revision。
 // 既用于钩子内预校验（commit 前拒、无孤儿），也用于 tx2 publishGitRef 返 null 时再读现状定错误码（§3.5-④）。
 function classifyPublishConflict(
+  toCurrent: ChapterConflictCurrentMapper,
   command: Readonly<PublishChapterCommand>,
   chapter: Readonly<ChapterRecord>
-): DomainError | null {
+): ReturnType<typeof makeChapterConflictError> | null {
   if (chapter.revision !== command.chapterRevision) {
-    return new DomainError("chapter.revision_conflict", { params: { chapter_id: command.chapterId } });
+    return makeChapterConflictError(toCurrent, {
+      code: "chapter.revision_conflict",
+      chapter,
+      expectedRevision: command.chapterRevision
+    });
   }
   if (chapter.gitRef !== command.baseGitRef) {
-    return new DomainError("chapter.git_ref_conflict", { params: { chapter_id: command.chapterId } });
+    return makeChapterConflictError(toCurrent, {
+      code: "chapter.git_ref_conflict",
+      chapter,
+      expectedGitRef: command.baseGitRef
+    });
   }
   if (chapter.draftRevision !== command.draftRevision) {
-    return new DomainError("chapter.draft_revision_conflict", {
-      params: { chapter_id: command.chapterId }
+    return makeChapterConflictError(toCurrent, {
+      code: "chapter.draft_revision_conflict",
+      chapter,
+      expectedRevision: command.draftRevision
     });
   }
   return null;
@@ -67,7 +83,7 @@ export function publishChapter(
       // ① 读 + 预校验（只读短事务，§4.1 step1）：stale 客户端在此被 final 拒，commit 前拒、无 Gitea 孤儿。
       const read = await deps.withTenantTransaction(effectCtx, async (tx) => {
         const chapter = await requireVisibleChapter(tx, command.chapterId);
-        const conflict = classifyPublishConflict(command, chapter);
+        const conflict = classifyPublishConflict(deps.toChapterConflictCurrent, command, chapter);
         if (conflict !== null) throw conflict;
         // submit_for_review 的状态前置也在 commit 前校验（§3.5-①）：非法迁移在此 final 拒，避免「commit 已落、
         // tx2 step4 才发现状态不可迁」产生 Gitea 孤儿。tx2 step4 用 publish 后现状再校一次（防御）。
@@ -119,9 +135,17 @@ export function publishChapter(
         expectedDraftRevision: command.draftRevision
       });
       if (cleared === null) {
-        throw new DomainError("chapter.draft_revision_conflict", {
-          params: { chapter_id: command.chapterId }
-        });
+        const current = await requireVisibleChapter(tx, command.chapterId);
+        if (current.draftRevision !== command.draftRevision) {
+          throw makeChapterConflictError(deps.toChapterConflictCurrent, {
+            code: "chapter.draft_revision_conflict",
+            chapter: current,
+            expectedRevision: command.draftRevision
+          });
+        }
+        throw chapterWriteInvariant(
+          "clearPublishedDraft 返回 null，但同事务重读后 draft_revision 仍与 expected 匹配"
+        );
       }
       return cleared;
     },
@@ -136,15 +160,13 @@ export function publishChapter(
       });
       if (published === null) {
         const current = await requireVisibleChapter(tx, command.chapterId);
-        throw (
-          classifyPublishConflict(command, current) ??
-          new DomainError("chapter.revision_conflict", { params: { chapter_id: command.chapterId } })
-        );
+        const conflict = classifyPublishConflict(deps.toChapterConflictCurrent, command, current);
+        if (conflict !== null) throw conflict;
+        throw chapterWriteInvariant("publishGitRef 返回 null，但同事务重读后三把乐观锁仍全部匹配");
       }
       return published;
     },
     versionSource: "author", // source=author（用户 publish）
-    insertConflictDomainCode: "chapter.git_ref_conflict", // git_ref 唯一冲突（并发自愈竞态）→ final git_ref_conflict
     // step3 append chapter.published。
     appendEvent: (tx, effect) =>
       tx.eventStore.append({

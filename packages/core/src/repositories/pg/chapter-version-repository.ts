@@ -16,16 +16,24 @@ import type {
   ChapterVersionRecordPage,
   ChapterVersionRepository
 } from "../chapter-version-repository.ts";
-import { decodeAndParseCursor, encodeCursor, toPage } from "./cursor.ts";
+import {
+  decodeAndParseCursor,
+  encodeCursor,
+  PostgresTextCursorSchema,
+  PostgresTimestamptzCursorSchema,
+  toPage
+} from "./cursor.ts";
 import { isUniqueViolation, RepositoryConflictError } from "./errors.ts";
 import { requireRow } from "./mappers.ts";
 
 // 游标形状：(created_at ISO, git_ref)。对应 ORDER BY created_at DESC, git_ref DESC 的 keyset。
 // git_ref 作 tiebreaker（同事务批量插入时 created_at 可能全等，git_ref 是 commit sha 唯一）。
-// 值级校验（#27 复核）：c 必须是合法 ISO 时间戳——否则伪造 { c:"x" } 会通过 schema、到 ${c}::timestamptz 强转才
-// 在 PG 报错冒泡成 500。收紧为 z.iso.datetime() 使非法值走 ZodError → invalid_cursor(400)。g 是 commit sha（text，
-// keyset 不强转），保持 z.string()。
-const ChapterVersionCursorSchema = z.object({ c: z.iso.datetime(), g: z.string() });
+// 值级校验（#27/#68 复核）：c 须是 PG timestamptz 可接受的 ISO 时间戳，g 须是 PG text 可接受的字符串；
+// z.iso.datetime() 仍放行 year 0000，z.string() 仍放行 NUL，二者都会在扩展查询参数路径抛 SQLSTATE、冒泡成 500。
+const ChapterVersionCursorSchema = z.object({
+  c: PostgresTimestamptzCursorSchema,
+  g: PostgresTextCursorSchema
+});
 
 export class PgChapterVersionRepository implements ChapterVersionRepository {
   constructor(private readonly tx: DbTransaction) {}

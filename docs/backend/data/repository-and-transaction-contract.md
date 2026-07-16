@@ -177,9 +177,11 @@ class AppError extends Error {
 class ConflictError extends AppError { readonly current: unknown; }
 ```
 
+core 使用 `ConflictDomainError<ConflictErrorCode>`（`current` 必填、`idempotencyFinal=true`），由 apps/api 翻成 `ConflictError`；普通 `DomainError` 不增加可选 `current`。章节 current 由 apps/api 注入的纯 Zod mapper 从 `ChapterRecord` 投影，core 不依赖 wire DTO。
+
 **模块清单**（`apps/api/src/`）：`lib/app-error.ts` / `lib/logger.ts`（pino 结构化 JSON，§3.3）/ `lib/response.ts`（`ok` / `okList` 封套，§1.4）/ `middleware/request-context.ts`（request_id + trace_id + logger child）/ `middleware/error-handler.ts`（全局 `onError`）。
 
-**onError 行为**：`AppError` → `{ error_code, params, request_id, trace_id }`（409 额外带 `current`）+ 其 `httpStatus`；非 `AppError`（未预期）→ `system.unknown` 500，日志记完整 error + stack，响应**不泄露内部**。
+**onError 行为**：`AppError` → `{ error_code, params, request_id, trace_id }`（`ConflictError` 额外带必填 `current`）+ 其 `httpStatus`；非 `AppError`（未预期）→ `system.unknown` 500。普通 `DomainError(ConflictErrorCode)` 必须 fail closed 为 500，禁止产出缺 `current` 的 409。
 
 **占位决策**：管线 §4.1 的 `auth-boundary` / `csrf` 在 A.06 仅留**位置**（noop 占位），真实现留 A.10（Auth.js）；幂等 begin/replay 归 A.07 service facade；业务 endpoint + wire↔domain mapper 归 A.08。`/healthz` 保持裸 `{ ok, service }`，不走业务 envelope。
 
@@ -313,7 +315,7 @@ interface ChapterVersionRepository {
 
 #### keyset 游标健壮性约定（三列表 repo 统一，#27）
 
-- **解码翻译**：project / chapter / chapter-version 三个列表 repo 统一经 `decodeAndParseCursor(cursor, schema)` 解码，把两类「畸形游标」翻成 `DomainError('request.invalid_cursor')`（400）而非裸抛：① 字符集合法但内容非 JSON 的串（`JSON.parse` 抛 `SyntaxError`）；② 把 A 列表游标回传 B 列表（跨列表 / 缺字段，zod 校验失败）。若不翻译，二者都不是 DomainError/AppError → 全局 `onError` 吞成 `system.unknown`(500)，把「客户端传坏游标」误报成服务器错误（对齐 `m1-api-contract §1.4/§1.5.1`）。`route-helpers.parsePageQuery` 仅校验 base64url 字符集，不做形状校验，故翻译落在 repo 解码点。
+- **解码翻译**：project / chapter / chapter-version 三个列表 repo 统一经 `decodeAndParseCursor(cursor, schema)` 解码，把三类「非法游标」翻成 `DomainError('request.invalid_cursor')`（400）而非裸抛：① 字符集合法但内容非 JSON 的串（`JSON.parse` 抛 `SyntaxError`）；② 把 A 列表游标回传 B 列表（跨列表 / 缺字段，zod 校验失败）；③ 形状正确但字段值不满足排序键数据库值域——章节号须是 PG `integer` 范围内正整数；时间戳除 ISO 校验外须排除 PG `timestamptz` 不接受的 year 0000；text 次级键须排除 PG text 不接受的 NUL。若不翻译，前两类及值级校验缺口都可能越过 DomainError/AppError 边界 → 全局 `onError` 吞成 `system.unknown`(500)，把「客户端传坏游标」误报成服务器错误（对齐 `m1-api-contract §1.4/§1.5.1`）。`route-helpers.parsePageQuery` 仅校验 base64url 字符集，不做 JSON / schema 校验，故翻译落在 repo 解码点。
 - **时间戳游标毫秒精度**：以 `(updated_at|created_at, 次级键)` 为 keyset 的列表（`listProjects` / `listVersions`），游标时间戳来自 JS `Date.toISOString()`（毫秒精度），而 PG 列存微秒——keyset 行值比较与 ORDER BY **两侧都用 `date_trunc('milliseconds', …)`** 对齐到毫秒，否则同毫秒不同微秒的行（µs > 游标 ms）会被整组判「不小于游标」漏翻（跳页）。`listChapters` 以整数 `chapter_number` 为游标，无此问题。
 
 ### 6.4 UsageRepository
@@ -377,7 +379,7 @@ interface IdempotencyRepository {
 - 已存在且 `processing` 未超时：返回 `in_progress`，service 映射为 `request.idempotency_in_progress`。
 - 已存在且 `succeeded`：replay 复现首次成功的**业务 payload + status 语义**（`response_status` + 持久化的资源快照 `response_body`，非完整 HTTP envelope），meta 用当次请求（业务一致，非逐字节相同）。
 - 已存在且 `failed_retryable` 且 hash 相同：允许重新进入 `processing`。
-- 已存在且 `failed_final`：replay 复现首次的 `error_code` + status（`response_status`），meta 用当次请求。
+- 已存在且 `failed_final`：replay 复现首次冻结的错误 payload + status；`ConflictErrorCode` 的 payload 含 `current`，meta 用当次请求。
 
 M1 processing 超时默认 15 分钟；`writer.generate` 可设 60 分钟。超时后同 key + 同 hash 可由 service 把记录重新置为 `processing` 并重试。
 
@@ -424,10 +426,10 @@ const outcome = await withIdempotentUnitOfWork(
 
 **三事务结构 + opts 语义 + replay 一致性（A.07 落地）**：
 
-- **事务切分**：① `begin` 独立短事务提交（使 `processing` 标记 / 失败终态能在业务回滚后存活）→ ② 业务写 + `append` + `markSucceeded` 同一事务原子（即上文 tx2）→ ③ 业务回调抛错时另起事务 `markFailedFinal`（确定性业务拒绝，携 `error_code`）/ `markFailedRetryable`（未预期错误）。进程在 ②③ 之间崩溃则 `processing` 行留到 `expiresAt` 超时，由后续重试 reclaim。
+- **事务切分**：① `begin` 独立短事务提交（使 `processing` 标记 / 失败终态能在业务回滚后存活）→ ② 业务写 + `append` + `markSucceeded` 同一事务原子（即上文 tx2）→ ③ 业务回调抛错时另起事务 `markFailedFinal`（确定性业务拒绝，携完整错误 payload）/ `markFailedRetryable`（未预期错误）。进程在 ②③ 之间崩溃则 `processing` 行留到 `expiresAt` 超时，由后续重试 reclaim。
 - **opts 字段**：`successStatus`（业务成功语义状态，create=201 / 其余=200）、`resourceType` / `resourceId`（资源标识，service 写前已生成 UUIDv7）、`toSnapshot(result)`（domain → 可持久化 JSON 快照的纯函数；A.08 注入 domain→wire 资源映射，使快照 JSON-safe，core 不 import wire DTO）。
 - **`toSnapshot` 失败分类（#8）**：`toSnapshot` 在 tx2 内 `markSucceeded` 前调用，落在「决定 tx2 成败」的事务边界内——这是**刻意的**，`markSucceeded` 必须与业务写 + `append` 原子（否则出现「有成功标记但快照无效」或反之的中间态）。契约既约定它是**纯函数**（无 IO、确定性），其抛错必属**确定性映射 bug**（意外 null / 不可序列化字段 / mapper 自身缺陷），**重试必再抛**。故 UoW **不**把它归入上条 ③ 的「未预期错误 → `failed_retryable`」（那会造成「本应成功的写被回滚 + 确定性 bug 被判可重试」的重试风暴），而是：① 抛出前经 `onBackgroundError("idempotency.toSnapshot", err)` **响亮上报**（不埋雷）；② tx2 照常回滚（拿不到有效快照就不留半成品成功行）；③ 落 **`failed_final`**（同 key 后续 replay 原失败，不占 key 重试）；④ 对外仍以 `system.unknown` / 500 呈现，绝不泄露内部映射细节。core 内以独立错误类 `SnapshotSerializationError` 承载（不是 `DomainError` 的「业务拒绝」，而是内部序列化缺陷的确定性子类）。
-- **replay 一致性**：复现的是**业务 payload + status 语义**，`meta.request_id` / `trace_id` 用**当次** replay 请求（重放也要可观测、可 trace），故非逐字节相同。幂等表只存资源快照 + status + `error_code`，**不存完整 HTTP envelope / meta**。
+- **replay 一致性**：复现的是**业务 payload + status 语义**，`meta.request_id` / `trace_id` 用当次 replay 请求。失败快照通常为 `{ error_code, params }`；`ConflictDomainError` 为 `{ error_code, params, current }`。UoW 须先识别该专用错误；普通 Domain/Repository 冲突码一律 final 500 fail closed。
 
 ### 7.3 跨存储写操作
 
@@ -596,7 +598,7 @@ Repository 不直接返回 HTTP status。service facade 负责映射：
 
 错误 response 只含 `error_code`、`params`、`request_id`、`trace_id`。中文说明只在前端 zh-CN 常量中。
 
-- **唯一约束冲突（INSERT 路径）的翻译收敛（#14）**：`insertProject` / `insertChapter` / `insertVersion` 命中 23505 抛稳定 `RepositoryConflictError(code)`；service facade 在 `fn` 内经 **`translateRepositoryConflict(err, conflictCode, domainCode, params)`**（`packages/core/src/services/conflict-translation.ts`）统一翻成等价 `DomainError`（`idempotencyFinal=true`），收敛原先 create/patch/publish/revert **五处** 手抄的 `instanceof + code 匹配 + 补 params` 样板，杜绝「漏抄丢 params / 忘 rethrow」漂移。允许 `conflictCode ≠ domainCode`：revert 撞 `chapter.git_ref_conflict` 须改写成 `chapter.revision_conflict`（不外露内部索引冲突，`chapter-publish-spec §6.1`）。
+- **唯一约束冲突（INSERT 路径）的翻译收敛（#14/#67）**：`insertProject` / `insertChapter` 的 23505 仍由 `translateRepositoryConflict` 翻成普通终态 `DomainError`。`insertVersion` 的 git_ref 23505 发生在事务已暂存章节更新之后，回滚前无法取得可信的 committed `current`，也不代表真实 revision/ref mismatch；因此 fail closed 为 final `system.unknown` 500 并保留 cause，不伪造 409。
 - **为何翻译留在 service 边界、而非收敛到 UoW `classifyFailure`**：首次（非 replay）冲突请求的 HTTP 响应由 `withIdempotentUnitOfWork` 外层 catch **原样 re-throw** 后交 apps/api 全局 `onError` 映射，而 `onError` 只认 `DomainError` / `AppError`——放任 `RepositoryConflictError` 冒泡会被当未预期错误吞成 **500** 而非 409。故 core 必须在此翻成 `DomainError`，让「首次经 onError」与「replay 经 classifyFailure」两路**同码同 params**。`classifyFailure` 内对 `RepositoryConflictError` 的分支是**防御网**（漏翻译时兜成 `failed_final`，避免 #8 式 retryable 重试风暴），非主翻译路径。
 
 ---

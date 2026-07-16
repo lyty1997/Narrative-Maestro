@@ -24,8 +24,9 @@ import { decodeAndParseCursor, encodeCursor, toPage } from "./cursor.ts";
 import { DraftRevisionConflictError, isUniqueViolation, RepositoryConflictError } from "./errors.ts";
 import { requireRow } from "./mappers.ts";
 
-// 游标形状：chapter_number（章节列表按章号升序）。
-const ChapterCursorSchema = z.object({ n: z.number() });
+// 游标形状：chapter_number（章节列表按章号升序）。值域须与 PG int4 正整数一致；否则扩展查询协议会把
+// 1.5 / 越界数按 integer 参数解析并抛 22P02 / 22003，错误会越过 invalid_cursor 边界变成 500（#68）。
+const ChapterCursorSchema = z.object({ n: z.number().int().positive().max(2_147_483_647) });
 
 export class PgChapterRepository implements ChapterRepository {
   constructor(private readonly tx: DbTransaction) {}

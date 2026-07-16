@@ -2984,3 +2984,22 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **验证**：dev CI `29391928206` 三 job（Typecheck/lint/tests 含 117 测试 + Dev services and migration + Dependency vulnerability audit）全绿。gate 本地 5 情形单测全过。
 
 **遗留**：`25d2da5`/`4b4ba86`/`536d191` 在 dev，随下一发布 PR 入 main。osv-scanner CI 用「latest」未 pin（fail-closed 兜 schema 漂移，可后续 pin 版本）。#39 已关（本次为外因 CI 回归修复，贴评论留痕不重开）。
+
+### 2026-07-15 | #66/#68/#69 收口
+
+**完成内容**：
+
+1. **#66 章节读取补齐所属项目可见性** —— `getChapter` 在同一事务内先取可见章节，再经 `requireOwningProject` 校验所属项目；项目软删除而章节本身仍未删除时，统一精确返回 `chapter.not_found`。补真 PostgreSQL 回归测试，并审计其余章节读取路径均已有同类守卫。
+2. **#68 PostgreSQL cursor 参数边界** —— `ChapterCursorSchema.n` 收紧为 PostgreSQL `int4` 可表示范围内的正整数，拦截小数、负数和溢出值，避免扩展查询协议参数触发 `22P02`/`22003` 后冒成 500。按 issue 要求审计同类 cursor 后，同时封住 `timestamptz` 不接受 ISO year `0000`、PostgreSQL text 不接受 NUL 的两条实参路径，并补项目/章节/版本 cursor 真库测试。发现但未顺手改变既有 `{v,sort,...}` 文档与实现 `{u,i}`/`{n}`/`{c,g}` 的接口漂移，留待独立设计确认。
+3. **#69 Gitea 响应体超时** —— 将 timeout 生命周期从“收到 headers”延长到 response handler 完整消费 body；create/delete/get/commit/list 五条路径全部覆盖。用真实本地 HTTP stub 发送 headers 和半截 body 后停住，五条路径均在约 150ms 中止；commit 路径确认仍映射为 retryable `gitea.unavailable`。
+   **验证**：`pnpm verify` 全绿（18 files / 195 tests）；`pnpm test:db` 真 PostgreSQL 全绿（9 files / 117 tests）；文档链接、Prettier、TypeScript、ESLint 均通过。#69 五个停滞 body 用例实测约 151–156ms 中止。
+
+**遗留**：cursor payload 的文档/实现漂移另立契约任务处理，不与 #68 的输入防御混改。尚未推送或关闭 GitHub issues。
+
+### 2026-07-16 | #67 冲突 current 与幂等重放
+
+**完成内容**：为章节 revision、draft revision、git ref 三类 409 引入强制携带 current 的 `ConflictDomainError`；由 API 注入纯 Zod mapper，把 `ChapterRecord` 映射为各错误码的 wire current。首次失败与同 key 重放冻结同一份 `{ error_code, params, current }`，并精确固定 expected/actual 参数。publish/revert 在条件更新未命中时于同事务重读；若锁仍匹配则按不变量破坏返回 final 500。`insertVersion` 的防御性 23505 因事务将回滚、无法提供可信 committed current，同样 fail closed 为 `system.unknown` 500。普通 `DomainError`、泄漏的 repository conflict、mapper 失败及缺 current 的旧失败快照均不得伪装成 409。
+
+**验证**：`pnpm verify` 全绿（19 files / 207 tests）；`pnpm test:db` 真 PostgreSQL 全绿（9 files / 123 tests）；定向冲突链路测试 4 files / 64 tests 全绿。
+
+**遗留**：尚未推送或关闭 GitHub issue #67。

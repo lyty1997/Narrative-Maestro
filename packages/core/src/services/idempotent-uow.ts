@@ -12,7 +12,7 @@
  * 职责切分：begin / replay / conflict / in_progress 判定 + markSucceeded/Failed 状态机由本 helper 拥有；
  * 业务回调 fn 只承载业务校验 + Repository 写 + eventStore.append。N 个 service 不再各抄一遍幂等样板。
  */
-import type { ErrorParams } from "@narrative-maestro/shared";
+import { CONFLICT_ERROR_CODES, type ConflictErrorCode, type ErrorParams } from "@narrative-maestro/shared";
 
 import type { TenantContext } from "../context.ts";
 import type {
@@ -25,6 +25,7 @@ import type {
   WithTenantTransaction
 } from "../db/transaction.ts";
 import {
+  ConflictDomainError,
   DomainError,
   IdempotencyConflictError,
   IdempotencyInProgressError,
@@ -59,16 +60,40 @@ export interface IdempotentUowDeps {
 }
 
 // 失败分类结果：决定记 failed_final 还是 failed_retryable，以及落库的错误体形状。
-interface FailureClassification {
+interface FailureClassificationBase {
   readonly final: boolean;
   readonly errorCode: string;
   readonly httpStatus: number;
   readonly params: ErrorParams;
 }
 
+type FailureClassification =
+  FailureClassificationBase | (FailureClassificationBase & { readonly current: unknown });
+
+const CONFLICT_ERROR_CODE_SET: ReadonlySet<string> = new Set(CONFLICT_ERROR_CODES);
+
 function classifyFailure(err: unknown): FailureClassification {
+  // ConflictDomainError 必须先于 DomainError：三类章节冲突的 current 是首次失败时的冻结快照，必须随失败体一起落库，
+  // replay 不得重新读库。专用类型由构造器钉死 final=true；这里仍显式写 true，避免未来父类字段改动破坏契约。
+  if (err instanceof ConflictDomainError) {
+    // 泛型 class 经 instanceof 收窄会丢成 ConflictDomainError<any>；构造器已把 C 约束为 ConflictErrorCode，
+    // 这里恢复该静态上界，避免 any 逃逸到持久化分类。
+    const conflict = err as ConflictDomainError<ConflictErrorCode>;
+    return {
+      final: true,
+      errorCode: conflict.code,
+      httpStatus: conflict.httpStatus,
+      params: conflict.params,
+      current: conflict.current
+    };
+  }
   // DomainError：service facade 的业务拒绝，自带终态语义 + 错误码 + params。
   if (err instanceof DomainError) {
+    // CONFLICT_ERROR_CODES 的 wire 契约要求 current 必填。普通 DomainError 无法携带这份快照，若漏用了它，
+    // 必须 fail closed 成 final 500；否则首次请求与 replay 会产出缺 current 的畸形 409，且永远占住幂等 key。
+    if (CONFLICT_ERROR_CODE_SET.has(err.code)) {
+      return { final: true, errorCode: "system.unknown", httpStatus: 500, params: {} };
+    }
     return {
       final: err.idempotencyFinal,
       errorCode: err.code,
@@ -82,6 +107,10 @@ function classifyFailure(err: unknown): FailureClassification {
   // 确定性错误重试必再抛，绝不能落 failed_retryable 造成重试风暴）。httpStatus 由 apps/api 据 code 映射，
   // 409 仅审计占位；params 空（主路径的全量 params 由 service 翻译时据 command 构造，此防御路径不复现该上下文）。
   if (err instanceof RepositoryConflictError) {
+    // 与上面的 DomainError 同理：漏翻译的 ConflictErrorCode 没有可信 current，不能伪造 409。
+    if (CONFLICT_ERROR_CODE_SET.has(err.code)) {
+      return { final: true, errorCode: "system.unknown", httpStatus: 500, params: {} };
+    }
     return { final: true, errorCode: err.code, httpStatus: 409, params: {} };
   }
   // SnapshotSerializationError：toSnapshot 违反纯函数契约抛错（#8，§7.2「toSnapshot 失败分类」）。
@@ -107,11 +136,16 @@ export function createIdempotentUnitOfWork(deps: Readonly<IdempotentUowDeps>): {
     recordId: string,
     cls: FailureClassification
   ): Promise<void> {
+    const responseBody =
+      "current" in cls
+        ? { error_code: cls.errorCode, params: cls.params, current: cls.current }
+        : { error_code: cls.errorCode, params: cls.params };
     const input: IdempotencyFailureInput = {
       id: recordId,
       responseStatus: cls.httpStatus,
-      // 错误体用 wire 形状 { error_code, params }（不含 meta），replay 时 apps/api 直接据此包错误响应 + 当次 meta。
-      responseBody: { error_code: cls.errorCode, params: cls.params },
+      // 错误体不含 meta：普通错误为 { error_code, params }；冲突额外冻结 current。replay 时 apps/api
+      // 直接据此包响应，并补本次请求的 meta；绝不重读业务表覆盖首次冲突快照。
+      responseBody,
       errorCode: cls.errorCode
     };
     await withTenantTransaction(ctx, (tx) =>

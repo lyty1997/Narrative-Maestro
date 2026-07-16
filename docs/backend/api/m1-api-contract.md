@@ -114,7 +114,7 @@ failed_retryable -> processing | failed_final
 | `processing` | 第一次请求已进入业务执行；相同 key + hash 的并发 retry 返回 `409 request.idempotency_in_progress`。 |
 | `succeeded` | 服务端 replay 命中：复现**业务 payload + HTTP status 语义**——status、resource_type、resource_id 与首次成功一致，payload 来自 `idempotency_keys` 持久化的**资源快照**（非完整 HTTP envelope）。但 `meta.request_id` / `trace_id` 反映**当次** replay 请求，故是“业务一致”而非逐字节相同（重放也要可观测、可 trace）。 |
 | `failed_retryable` | 失败但允许同 key + 同 hash 重试，例如 Gitea 短暂不可用、网络超时；key 不算永久占用。 |
-| `failed_final` | 确定失败且不会产生成功 replay，例如业务规则拒绝；同 key + 同 hash 再来时 replay 原失败响应，用户发起新的写操作必须生成新 key。 |
+| `failed_final` | 确定失败；replay 返回首次冻结的错误 payload + status。普通错误保存 `{ error_code, params }`，`ConflictErrorCode` 另存必填 `current`；request/trace id 使用本次请求的新值。 |
 
 **失败占用规则**：
 - zod 校验失败、未认证、CSRF 失败、`request_hash` 冲突不创建 `idempotency_keys` 成功记录；这些请求还没有进入幂等保护区。
@@ -240,19 +240,22 @@ JSON object 入站必须拒绝 `null`、array 顶层、循环结构（JSON 本�
 
 ### 2.2 409 冲突错误
 
-409 用于 revision 不一致。可以理解成“你基于旧版本修改，但内存里的共享对象已经被另一个线程更新了”。响应必须带服务端当前值，让前端能弹出对比 / 覆盖 / 放弃。
+本节只约束 `ConflictErrorCode` 所列的 revision / git ref 乐观锁冲突；它们必须带服务端当前值。唯一约束、非法状态迁移、幂等冲突等其它 409 走普通错误封套，不带 `current`。
 
 ```json
 {
   "error_code": "chapter.draft_revision_conflict",
   "params": {
+    "chapter_id": "018f...",
     "expected_revision": 3,
     "actual_revision": 4
   },
   "current": {
-    "id": "018f...",
+    "chapter_id": "018f...",
     "draft_revision": 4,
-    "draft_content_temp": "服务端当前草稿"
+    "draft_content_temp": "服务端当前草稿",
+    "draft_updated_at": "2026-05-26T00:00:01.000Z",
+    "draft_session_id": "018f..."
   },
   "request_id": "018f...",
   "trace_id": "018f..."
@@ -261,7 +264,7 @@ JSON object 入站必须拒绝 `null`、array 顶层、循环结构（JSON 本�
 
 ### 2.2a 409 `current` payload 固定结构
 
-所有 409 冲突错误必须返回 `current`，且 `current` 必须是服务端当前可用于 UI 对比或重试的最小资源快照。`params.expected_revision` 表示客户端提交的版本，`params.actual_revision` 表示服务端当前版本；git ref 冲突使用 `expected_git_ref` / `actual_git_ref`。
+所有 `ConflictErrorCode` 冲突必须返回 `current`，且 `current` 必须是服务端当前可用于 UI 对比或重试的最小资源快照。
 
 ```typescript
 type ConflictErrorCode =
@@ -288,6 +291,8 @@ interface ConflictErrorResponse<C extends ConflictErrorCode, TCurrent> {
 | `chapter.draft_revision_conflict` | `DraftConflictCurrent` | L2 草稿多 tab / 多设备冲突 |
 | `chapter.git_ref_conflict` | `GitRefConflictCurrent` | L3 publish 基于旧正文版本，需用户先对比最新 git_ref |
 
+章节冲突参数固定为：revision / draft 冲突携 `chapter_id`、`expected_revision`、`actual_revision`；git ref 冲突携 `chapter_id`、`expected_git_ref`、`actual_git_ref`。
+
 ```typescript
 interface DraftConflictCurrent {
   chapter_id: UUIDv7;
@@ -306,6 +311,8 @@ interface GitRefConflictCurrent {
 ```
 
 `current` 不得包含完整 provider prompt、cookie、CSRF token、provider key。`chapter.draft_revision_conflict.current.draft_content_temp` 允许包含正文草稿，因为这是用户明确编辑的同一章节冲突处理所必需；其他冲突默认不返回完整正文。
+
+core 以必带 `current` 的专用冲突错误承载本族错误；UoW 将 `{ error_code, params, current }` 冻结入 `failed_final`，首次响应与 replay 共用该快照且 replay 不重查数据库。冲突码若缺 `current`，边界必须 fail closed 为 `system.unknown` 500。
 
 ### 2.3 错误分类
 
@@ -1505,7 +1512,7 @@ M1 API 相关任务完成时必须满足：
 - 所有错误响应符合 §2，错误码只能取 §9 或对应专项 spec 已登记的稳定错误码。
 - 所有写接口先校验 CSRF，再 parse body，再进入 service。
 - 所有跨 tenant 读取都像不存在一样返回 404，不返回 403 暴露资源存在性。
-- 所有带 `revision` / `draft_revision` 的接口冲突返回 409，且响应带 `current`。
+- 所有 `ConflictErrorCode` 乐观锁 / git ref 冲突返回 409 且带 `current`；其它 409 走普通错误封套。
 - Project / Chapter / Outline / Rule 写操作必须追加对应 EventStore 事件。
 - 所有 LLM 调用必须通过 `meteredLlmCall`，usage 写入失败时业务调用失败。
 - Writer generate SSE chunk 带 `sequence` / `request_id` / `trace_id` / `task_id`。
