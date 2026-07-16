@@ -276,10 +276,10 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   风险：Gitea API 限流和失败重试必须集中在 client 内，不让业务层直接拼 HTTP。
 
 - [ ] **M1.A.12** LLM Gateway 简化版 + DeepSeek/mock streaming（3 PD）
-  描述：`callStream({ task_kind, messages, model? })` 输出 SSE chunk；M1 先支持 mock provider + DeepSeek OpenAI-compatible adapter；基础 429 / 网络错误 retry 1 次；完整五层兜底留 M3。
+  描述：`callStream({ task_kind, messages, model? })` 输出 SSE chunk；M1 先支持 mock provider + `DeepSeek / deepseek-v4-flash` OpenAI-compatible adapter；Gateway 为每次物理请求生成 concrete attempt，adapter 内不重试 / 降级；基础 429 / 网络错误 retry 1 次由 Gateway 生成新 attempt，完整五层兜底留 M3。
   依赖：M1.A.04 / M1.A.06 / M1.A.10；DeepSeek key ready
-  DoD：SSE chunk 协议符合 m1-api-contract.md；usage 字段写 `llm_usage_events` 和 EventStore；provider 失败返回稳定错误码；mock provider 可用于 e2e。
-  风险：真实 key 未就绪时先用 mock 推进端到端；DeepSeek `prompt_cache_hit_tokens` 需保留字段映射。
+  DoD：SSE chunk 协议符合 m1-api-contract.md；每个有 usage 的 attempt 独立写 `llm_usage_events` 和 EventStore；provider 失败返回稳定错误码；mock provider 可用于 e2e。
+  风险：真实 key 未就绪时先用 mock 推进端到端；DeepSeek adapter 的 `input_tokens` 必须取 `prompt_cache_miss_tokens`，`cache_hit_tokens` 取 `prompt_cache_hit_tokens`，不得用总 `prompt_tokens` 造成重复计费。
 
 ### 4.2 Track B — Agent / 工具 / 编排骨架（10 PD）
 

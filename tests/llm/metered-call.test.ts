@@ -5,8 +5,8 @@
  * withTenantTransaction 替身直接把同一个内存 UsageRepository 交给回调（模拟「同事务原子写」）。
  * 真实 PG UsageRepository 实现是 A.05，本测试只证明 A.04 的计量契约自洽且可实现。
  *
- * 覆盖 10 条：成功记账 / partial_failed 记账 / 归因（结构空 + 强校验跨项目/不可见/缺钩子）/ 跨月分桶 /
- * 账期用户时区对齐（正偏移跨月 + 负偏移/缺钩子回退）/ 记账写失败阻断。
+ * 覆盖：成功与失败 attempt 独立记账 / 定价与 provider-attempt 预检 / 归因（结构空 + 强校验跨项目/不可见/缺钩子）/
+ * 跨月分桶 / 账期用户时区解析 fail-fast + 时区对齐（正偏移跨月 + 负偏移/缺钩子回退）/ 记账写失败阻断。
  */
 import { describe, expect, it } from "vitest";
 
@@ -21,6 +21,7 @@ import {
   AttributionError,
   MeteringWriteError,
   MockLlmProvider,
+  ProviderAttemptError,
   meteredLlmCall
 } from "@narrative-maestro/llm";
 import type {
@@ -30,6 +31,7 @@ import type {
   MeteredLlmCallInput,
   MeteringContext,
   ModelPricingTable,
+  ProviderAttemptPlan,
   ResolveChapterProjectId
 } from "@narrative-maestro/llm";
 
@@ -38,10 +40,13 @@ const USER_A = "00000000-0000-7000-8000-0000000000a1";
 const PROJECT_A = "00000000-0000-7000-8000-0000000000p1";
 const PROJECT_B = "00000000-0000-7000-8000-0000000000p2";
 const CHAPTER_A = "00000000-0000-7000-8000-0000000000c1";
+const MOCK_PROVIDER_ID = "mock";
+const FALLBACK_MODEL = "mock-chat-lite";
 
 // mock 模型单价（微元/token）：取整数让成本可手算核对。input 类 2、output 6。
 const PRICING: ModelPricingTable = {
-  "mock-chat": { inputPerToken: 2, outputPerToken: 6 }
+  "mock-chat": { inputPerToken: 2, outputPerToken: 6 },
+  [FALLBACK_MODEL]: { inputPerToken: 1, outputPerToken: 4 }
 };
 
 const FIXED_OCCURRED_AT = new Date("2026-06-15T00:00:00.000Z");
@@ -140,8 +145,6 @@ function makeUsageStore(): {
 function okResult(over: Partial<LlmProviderResult> = {}): LlmProviderResult {
   return {
     callId: "call-1",
-    modelUsed: "mock-chat",
-    providerUsed: "mock",
     content: "生成的正文片段",
     usage: { inputTokens: 1000, outputTokens: 500, cacheHitTokens: 200, cacheCreationTokens: 0 },
     status: "succeeded",
@@ -153,11 +156,19 @@ function okResult(over: Partial<LlmProviderResult> = {}): LlmProviderResult {
 const baseInput: MeteredLlmCallInput = {
   taskId: "task-1",
   taskKind: "writer_chapter_draft",
-  model: "mock-chat",
+  modelRequested: "mock-chat",
+  attempt: { attemptNo: 1, reason: "primary", model: "mock-chat", providerId: MOCK_PROVIDER_ID },
   messages: [{ role: "user", content: "写第一章" }],
   budgetTokens: 8000,
   traceId: "trace-1"
 };
+
+function withAttempt(
+  attempt: Readonly<ProviderAttemptPlan>,
+  over: Partial<Omit<MeteredLlmCallInput, "attempt">> = {}
+): MeteredLlmCallInput {
+  return { ...baseInput, ...over, attempt };
+}
 
 // 章节→项目归属解析钩子工厂：按固定映射返回 chapter 的 owner project（未登记 → null，模拟不存在/不可见）。
 function chapterOwnedBy(owners: Readonly<Record<string, string>>): ResolveChapterProjectId {
@@ -177,6 +188,7 @@ function makeDeps(
     provider,
     withTenantTransaction: over.withTenantTransaction ?? makeUsageStore().withTenantTransaction,
     pricing: PRICING,
+    providerCostMultiplier: () => 1,
     clock: over.clock ?? { now: (): Date => new Date("2026-06-15T10:00:00.000Z") },
     currency: "CNY",
     ...(over.resolveChapterProjectId !== undefined
@@ -189,7 +201,7 @@ function makeDeps(
 describe("meteredLlmCall —— 计量契约（mock 自测）", () => {
   it("成功记账：返回手算成本，写 1 条 succeeded 流水 + user/project 双 bucket", async () => {
     const store = makeUsageStore();
-    const provider = new MockLlmProvider(() => okResult());
+    const provider = new MockLlmProvider(MOCK_PROVIDER_ID, () => okResult());
     const deps = makeDeps(provider, {
       withTenantTransaction: store.withTenantTransaction,
       resolveChapterProjectId: chapterOwnedBy({ [CHAPTER_A]: PROJECT_A })
@@ -225,7 +237,7 @@ describe("meteredLlmCall —— 计量契约（mock 自测）", () => {
 
   it("partial_failed 记账：部分失败（有部分 content + 已耗 token）→ 记 partial_failed 流水，token 仍计入", async () => {
     const store = makeUsageStore();
-    const provider = new MockLlmProvider(() =>
+    const provider = new MockLlmProvider(MOCK_PROVIDER_ID, () =>
       okResult({
         status: "partial_failed",
         content: "只写到一半就断流的正文…",
@@ -255,7 +267,7 @@ describe("meteredLlmCall —— 计量契约（mock 自测）", () => {
   it("归因结构校验：chapterId 非空但 projectId 为空 → AttributionError，不调 provider、不写流水", async () => {
     const store = makeUsageStore();
     let providerCalls = 0;
-    const provider = new MockLlmProvider(() => {
+    const provider = new MockLlmProvider(MOCK_PROVIDER_ID, () => {
       providerCalls += 1;
       return okResult();
     });
@@ -275,7 +287,7 @@ describe("meteredLlmCall —— 计量契约（mock 自测）", () => {
   it("归因强校验·跨项目：章节实属 B 却归因 A → AttributionError，不调 provider、不写流水", async () => {
     const store = makeUsageStore();
     let providerCalls = 0;
-    const provider = new MockLlmProvider(() => {
+    const provider = new MockLlmProvider(MOCK_PROVIDER_ID, () => {
       providerCalls += 1;
       return okResult();
     });
@@ -298,7 +310,7 @@ describe("meteredLlmCall —— 计量契约（mock 自测）", () => {
   it("归因强校验·章节不可见：resolver 返回 null（不存在/跨租户）→ AttributionError，不写流水", async () => {
     const store = makeUsageStore();
     let providerCalls = 0;
-    const provider = new MockLlmProvider(() => {
+    const provider = new MockLlmProvider(MOCK_PROVIDER_ID, () => {
       providerCalls += 1;
       return okResult();
     });
@@ -321,7 +333,7 @@ describe("meteredLlmCall —— 计量契约（mock 自测）", () => {
   it("归因强校验·缺钩子：带 chapterId 却没注入 resolveChapterProjectId → AttributionError（配置错误）", async () => {
     const store = makeUsageStore();
     let providerCalls = 0;
-    const provider = new MockLlmProvider(() => {
+    const provider = new MockLlmProvider(MOCK_PROVIDER_ID, () => {
       providerCalls += 1;
       return okResult();
     });
@@ -341,7 +353,7 @@ describe("meteredLlmCall —— 计量契约（mock 自测）", () => {
   it("跨月分桶：注入时钟跨月 → 两条流水 periodMonth 不同，bucket 按月分桶互不累加", async () => {
     const store = makeUsageStore();
     let seq = 0;
-    const provider = new MockLlmProvider(() => {
+    const provider = new MockLlmProvider(MOCK_PROVIDER_ID, () => {
       seq += 1;
       return okResult({ callId: `call-${seq}` });
     });
@@ -369,9 +381,346 @@ describe("meteredLlmCall —— 计量契约（mock 自测）", () => {
     expect(store.buckets.get(`user:${USER_A}:-:2026-07-01`)?.costConsumedMicrounits).toBe(5040);
   });
 
+  it("用户时区 resolver reject → provider 前 fail-fast，不烧 token、不进入 usage 事务", async () => {
+    const store = makeUsageStore();
+    let providerCalls = 0;
+    const provider = new MockLlmProvider(MOCK_PROVIDER_ID, () => {
+      providerCalls += 1;
+      return okResult();
+    });
+    let ledgerTransactionCalls = 0;
+    const countingTransaction: WithTenantTransaction = (tenantCtx, fn) => {
+      ledgerTransactionCalls += 1;
+      return store.withTenantTransaction(tenantCtx, fn);
+    };
+    const timezoneFailure = new Error("user timezone lookup failed");
+    let timezoneResolverCalls = 0;
+    const deps = makeDeps(provider, {
+      withTenantTransaction: countingTransaction,
+      resolveUserTimezone: () => {
+        timezoneResolverCalls += 1;
+        return Promise.reject(timezoneFailure);
+      }
+    });
+    const ctx: MeteringContext = {
+      tenantId: TENANT_A,
+      userId: USER_A,
+      projectId: PROJECT_A,
+      chapterId: null
+    };
+
+    await expect(meteredLlmCall(deps, ctx, baseInput)).rejects.toBe(timezoneFailure);
+    expect(timezoneResolverCalls).toBe(1);
+    expect(providerCalls).toBe(0);
+    expect(ledgerTransactionCalls).toBe(0);
+    expect(store.events).toHaveLength(0);
+    expect(store.buckets.size).toBe(0);
+  });
+
+  it.each([
+    {
+      label: "primary",
+      modelRequested: "unpriced-primary",
+      attempt: {
+        attemptNo: 1,
+        reason: "primary" as const,
+        model: "unpriced-primary",
+        providerId: MOCK_PROVIDER_ID
+      }
+    },
+    {
+      label: "model_downgrade",
+      modelRequested: "mock-chat",
+      attempt: {
+        attemptNo: 2,
+        reason: "model_downgrade" as const,
+        model: "unpriced-fallback",
+        providerId: MOCK_PROVIDER_ID
+      }
+    }
+  ])(
+    "未登记 $label attempt 单价 → provider 前 UnknownModelPricingError",
+    async ({ modelRequested, attempt }) => {
+      const store = makeUsageStore();
+      let providerCalls = 0;
+      const provider = new MockLlmProvider(MOCK_PROVIDER_ID, () => {
+        providerCalls += 1;
+        return okResult();
+      });
+      const deps = makeDeps(provider, { withTenantTransaction: store.withTenantTransaction });
+      const ctx: MeteringContext = {
+        tenantId: TENANT_A,
+        userId: USER_A,
+        projectId: PROJECT_A,
+        chapterId: null
+      };
+
+      const outcome = meteredLlmCall(deps, ctx, withAttempt(attempt, { modelRequested }));
+      await expect(outcome).rejects.toMatchObject({
+        name: "UnknownModelPricingError",
+        model: attempt.model
+      });
+      expect(providerCalls).toBe(0);
+      expect(store.events).toHaveLength(0);
+      expect(store.buckets.size).toBe(0);
+    }
+  );
+
+  it("attempt.providerId 与具体 adapter 不匹配 → provider 前 ProviderAttemptError", async () => {
+    const store = makeUsageStore();
+    let providerCalls = 0;
+    const provider = new MockLlmProvider("actual-provider", () => {
+      providerCalls += 1;
+      return okResult();
+    });
+    const deps = makeDeps(provider, { withTenantTransaction: store.withTenantTransaction });
+    const ctx: MeteringContext = {
+      tenantId: TENANT_A,
+      userId: USER_A,
+      projectId: PROJECT_A,
+      chapterId: null
+    };
+    const input = withAttempt({
+      attemptNo: 1,
+      reason: "primary",
+      model: "mock-chat",
+      providerId: "planned-provider"
+    });
+
+    await expect(meteredLlmCall(deps, ctx, input)).rejects.toBeInstanceOf(ProviderAttemptError);
+    expect(providerCalls).toBe(0);
+    expect(store.events).toHaveLength(0);
+    expect(store.buckets.size).toBe(0);
+  });
+
+  it("attemptNo 非正安全整数 → provider 前 ProviderAttemptError", async () => {
+    const store = makeUsageStore();
+    let providerCalls = 0;
+    const provider = new MockLlmProvider(MOCK_PROVIDER_ID, () => {
+      providerCalls += 1;
+      return okResult();
+    });
+    const deps = makeDeps(provider, { withTenantTransaction: store.withTenantTransaction });
+    const ctx: MeteringContext = {
+      tenantId: TENANT_A,
+      userId: USER_A,
+      projectId: PROJECT_A,
+      chapterId: null
+    };
+    const input = withAttempt({
+      attemptNo: 0,
+      reason: "primary",
+      model: "mock-chat",
+      providerId: MOCK_PROVIDER_ID
+    });
+
+    await expect(meteredLlmCall(deps, ctx, input)).rejects.toBeInstanceOf(ProviderAttemptError);
+    expect(providerCalls).toBe(0);
+    expect(store.events).toHaveLength(0);
+    expect(store.buckets.size).toBe(0);
+  });
+
+  it("attempt 模型单价含负值 → provider 前 InvalidModelPricingError", async () => {
+    const store = makeUsageStore();
+    let providerCalls = 0;
+    const provider = new MockLlmProvider(MOCK_PROVIDER_ID, () => {
+      providerCalls += 1;
+      return okResult();
+    });
+    const deps: MeteredLlmCallDeps = {
+      ...makeDeps(provider, { withTenantTransaction: store.withTenantTransaction }),
+      pricing: {
+        ...PRICING,
+        "mock-chat": { inputPerToken: -1, outputPerToken: 6 }
+      }
+    };
+    const ctx: MeteringContext = {
+      tenantId: TENANT_A,
+      userId: USER_A,
+      projectId: PROJECT_A,
+      chapterId: null
+    };
+
+    const outcome = meteredLlmCall(deps, ctx, baseInput);
+    await expect(outcome).rejects.toMatchObject({
+      name: "InvalidModelPricingError",
+      model: "mock-chat",
+      field: "inputPerToken",
+      value: -1
+    });
+    expect(providerCalls).toBe(0);
+    expect(store.events).toHaveLength(0);
+    expect(store.buckets.size).toBe(0);
+  });
+
+  it("provider multiplier 非有限非负数 → provider 前 InvalidProviderCostMultiplierError", async () => {
+    const store = makeUsageStore();
+    let providerCalls = 0;
+    const provider = new MockLlmProvider(MOCK_PROVIDER_ID, () => {
+      providerCalls += 1;
+      return okResult();
+    });
+    const deps: MeteredLlmCallDeps = {
+      ...makeDeps(provider, { withTenantTransaction: store.withTenantTransaction }),
+      providerCostMultiplier: () => Number.POSITIVE_INFINITY
+    };
+    const ctx: MeteringContext = {
+      tenantId: TENANT_A,
+      userId: USER_A,
+      projectId: PROJECT_A,
+      chapterId: null
+    };
+
+    await expect(meteredLlmCall(deps, ctx, baseInput)).rejects.toMatchObject({
+      name: "InvalidProviderCostMultiplierError",
+      providerId: MOCK_PROVIDER_ID,
+      multiplier: Number.POSITIVE_INFINITY
+    });
+    expect(providerCalls).toBe(0);
+    expect(store.events).toHaveLength(0);
+    expect(store.buckets.size).toBe(0);
+  });
+
+  it("已定价 model_downgrade → 保留原 modelRequested，并按 attempt 记录实际 model/provider", async () => {
+    const store = makeUsageStore();
+    const provider = new MockLlmProvider(MOCK_PROVIDER_ID, (request) => {
+      expect(request.model).toBe(FALLBACK_MODEL);
+      return okResult({ callId: "call-downgrade" });
+    });
+    const deps = makeDeps(provider, { withTenantTransaction: store.withTenantTransaction });
+    const ctx: MeteringContext = {
+      tenantId: TENANT_A,
+      userId: USER_A,
+      projectId: PROJECT_A,
+      chapterId: null
+    };
+    const input = withAttempt({
+      attemptNo: 2,
+      reason: "model_downgrade",
+      model: FALLBACK_MODEL,
+      providerId: MOCK_PROVIDER_ID
+    });
+
+    const result = await meteredLlmCall(deps, ctx, input);
+
+    expect(result).toMatchObject({
+      callId: "call-downgrade",
+      modelRequested: "mock-chat",
+      modelUsed: FALLBACK_MODEL,
+      providerUsed: MOCK_PROVIDER_ID,
+      costMicrounits: 3020
+    });
+    expect(store.events).toHaveLength(1);
+    expect(store.events[0]).toMatchObject({
+      modelRequested: "mock-chat",
+      modelUsed: FALLBACK_MODEL,
+      provider: MOCK_PROVIDER_ID,
+      costMicrounits: 3020
+    });
+  });
+
+  it("两个物理 attempts 各自记独立流水：失败已耗 token 与后续降级成功都进入 bucket", async () => {
+    const store = makeUsageStore();
+    let providerCalls = 0;
+    const provider = new MockLlmProvider(MOCK_PROVIDER_ID, (request) => {
+      providerCalls += 1;
+      if (providerCalls === 1) {
+        expect(request.model).toBe("mock-chat");
+        return okResult({
+          callId: "call-primary-failed",
+          content: "",
+          status: "failed",
+          errorCode: "provider.timeout_after_usage",
+          usage: { inputTokens: 100, outputTokens: 50, cacheHitTokens: 0, cacheCreationTokens: 0 }
+        });
+      }
+      expect(request.model).toBe(FALLBACK_MODEL);
+      return okResult({
+        callId: "call-downgrade-ok",
+        usage: { inputTokens: 80, outputTokens: 40, cacheHitTokens: 0, cacheCreationTokens: 0 }
+      });
+    });
+    const deps = makeDeps(provider, { withTenantTransaction: store.withTenantTransaction });
+    const ctx: MeteringContext = {
+      tenantId: TENANT_A,
+      userId: USER_A,
+      projectId: PROJECT_A,
+      chapterId: null
+    };
+
+    const failed = await meteredLlmCall(
+      deps,
+      ctx,
+      withAttempt({
+        attemptNo: 1,
+        reason: "primary",
+        model: "mock-chat",
+        providerId: MOCK_PROVIDER_ID
+      })
+    );
+    expect(failed).toMatchObject({ status: "failed", costMicrounits: 500 });
+    expect(store.events).toHaveLength(1);
+    expect(store.buckets.get(`user:${USER_A}:-:2026-06-01`)).toMatchObject({
+      inputTokensConsumed: 100,
+      outputTokensConsumed: 50,
+      costConsumedMicrounits: 500
+    });
+    expect(store.buckets.get(`project:${USER_A}:${PROJECT_A}:2026-06-01`)).toMatchObject({
+      inputTokensConsumed: 100,
+      outputTokensConsumed: 50,
+      costConsumedMicrounits: 500
+    });
+
+    const succeeded = await meteredLlmCall(
+      deps,
+      ctx,
+      withAttempt({
+        attemptNo: 2,
+        reason: "model_downgrade",
+        model: FALLBACK_MODEL,
+        providerId: MOCK_PROVIDER_ID
+      })
+    );
+
+    expect(providerCalls).toBe(2);
+    expect(succeeded).toMatchObject({ status: "succeeded", costMicrounits: 240 });
+    expect(store.events).toHaveLength(2);
+    expect(store.events).toEqual([
+      expect.objectContaining({
+        callId: "call-primary-failed",
+        status: "failed",
+        modelRequested: "mock-chat",
+        modelUsed: "mock-chat",
+        inputTokens: 100,
+        outputTokens: 50,
+        costMicrounits: 500,
+        errorCode: "provider.timeout_after_usage"
+      }),
+      expect.objectContaining({
+        callId: "call-downgrade-ok",
+        status: "succeeded",
+        modelRequested: "mock-chat",
+        modelUsed: FALLBACK_MODEL,
+        inputTokens: 80,
+        outputTokens: 40,
+        costMicrounits: 240
+      })
+    ]);
+    for (const bucket of [
+      store.buckets.get(`user:${USER_A}:-:2026-06-01`),
+      store.buckets.get(`project:${USER_A}:${PROJECT_A}:2026-06-01`)
+    ]) {
+      expect(bucket).toMatchObject({
+        inputTokensConsumed: 180,
+        outputTokensConsumed: 90,
+        costConsumedMicrounits: 740
+      });
+    }
+  });
+
   it("账期按用户时区对齐：UTC 仍是上月、用户时区(UTC+8)已跨月 → 归入新月", async () => {
     const store = makeUsageStore();
-    const provider = new MockLlmProvider(() => okResult());
+    const provider = new MockLlmProvider(MOCK_PROVIDER_ID, () => okResult());
     // 2026-06-30T16:30Z：UTC 还是 6 月，但 Asia/Shanghai(UTC+8) 本地已是 7-01 00:30。
     const deps = makeDeps(provider, {
       withTenantTransaction: store.withTenantTransaction,
@@ -387,7 +736,7 @@ describe("meteredLlmCall —— 计量契约（mock 自测）", () => {
   });
 
   it("账期按用户时区对齐：负偏移(America/New_York)本地未跨月仍归旧月；缺钩子回退默认时区(非 UTC)", async () => {
-    const provider = new MockLlmProvider(() => okResult());
+    const provider = new MockLlmProvider(MOCK_PROVIDER_ID, () => okResult());
     const ctx: MeteringContext = { tenantId: TENANT_A, userId: USER_A, projectId: null, chapterId: null };
 
     // 2026-07-01T02:00Z：UTC 已 7 月，但 America/New_York(UTC-4) 本地是 6-30 22:00 → 仍归 6 月。
@@ -406,7 +755,7 @@ describe("meteredLlmCall —— 计量契约（mock 自测）", () => {
   });
 
   it("记账写失败阻断业务：usage 事务抛错 → meteredLlmCall 抛 MeteringWriteError", async () => {
-    const provider = new MockLlmProvider(() => okResult());
+    const provider = new MockLlmProvider(MOCK_PROVIDER_ID, () => okResult());
     const failingTx: WithTenantTransaction = () => Promise.reject(new Error("pg connection lost"));
     const deps = makeDeps(provider, { withTenantTransaction: failingTx });
     const ctx: MeteringContext = {

@@ -4,8 +4,9 @@
  * 职责（「先用后记账」）：
  *   1) 归因校验（调 provider 之前 fail-fast）：chapterId 非空 ⟹ projectId 非空；并经注入的
  *      resolveChapterProjectId 强校验 chapter ∈ project（解析章节实属 project，跨项目/不可见即拒绝，不浪费 LLM 调用）。
- *   2) 调 provider（网络调用，在任何 PG 事务之外——不能持着事务等 LLM 返回）。
- *   3) 按 usage 算成本（失败/部分失败的已耗 token 也计入）。
+ *   2) 外呼前校验 attempt / provider 身份 / 实际模型定价 / provider 加价系数，再调具体 adapter
+ *      （网络调用在任何 PG 事务之外——不能持着事务等 LLM 返回）。
+ *   3) 按已预检的 attempt 模型价格与 usage 算成本（失败/部分失败的已耗 token 也计入）。
  *   4) 在一个短的 tenant 事务里把 usage event + user/project 月度 bucket 原子写入。
  *   5) 记账写失败 ⇒ 本次调用对上层视为失败（抛 MeteringWriteError）——「用了但没记账」绝不允许。
  *
@@ -32,7 +33,7 @@ import type {
   ResolveChapterProjectId,
   TokenUsage
 } from "./contract.ts";
-import { computeCostMicrounits, type ModelPricingTable } from "./cost.ts";
+import { computeCostMicrounits, resolveModelPricing, type ModelPricingTable } from "./cost.ts";
 
 // 计量流水写入失败：本次调用视为失败（用了但没记账不允许），用独立类型让上层可识别。
 export class MeteringWriteError extends Error {
@@ -50,14 +51,35 @@ export class AttributionError extends Error {
   }
 }
 
+// Gateway 传入的 attempt 与具体 adapter 不一致或 attempt_no 非法：外呼尚未发生，属于调用契约错误。
+export class ProviderAttemptError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ProviderAttemptError";
+  }
+}
+
+// ProviderPool 加价系数配置非法：外呼前硬失败，禁止 NaN / Infinity / 负成本进入账本。
+export class InvalidProviderCostMultiplierError extends Error {
+  readonly providerId: ProviderId;
+  readonly multiplier: number;
+
+  constructor(providerId: ProviderId, multiplier: number) {
+    super(`provider 加价系数非法：${providerId} 必须是有限非负数，实际为 ${String(multiplier)}`);
+    this.name = "InvalidProviderCostMultiplierError";
+    this.providerId = providerId;
+    this.multiplier = multiplier;
+  }
+}
+
 export interface MeteredLlmCallDeps {
   provider: LlmProvider;
   // 记账短事务：开 PG 事务 → SET LOCAL RLS → 给 UsageRepository（appendUsageEvent / upsertMonthlyBucket）。
   withTenantTransaction: WithTenantTransaction;
-  // 模型单价表（配置数据，A.12 供正式价；缺登记 → computeCostMicrounits 抛 UnknownModelPricingError）。
+  // 模型单价表（配置数据，A.12 供正式价；actual attempt 外呼前解析并校验，缺登记即 fail-fast）。
   pricing: ModelPricingTable;
-  // provider 加价系数（ProviderPool.cost_multiplier）；M1 mock 默认 1。
-  providerCostMultiplier?: (provider: ProviderId) => number;
+  // provider 加价系数（ProviderPool.cost_multiplier）；组合根必须显式注入，mock 也显式返回 1，禁止缺配置静默错计。
+  providerCostMultiplier: (provider: ProviderId) => number;
   // 章节归因强校验钩子：带 chapterId 的调用必传，解析章节实属 project 与归因比对（DB 查询委托调用方，保持本层 DB 无关）。
   resolveChapterProjectId?: ResolveChapterProjectId;
   // 用户时区解析钩子（注入式，同 resolveChapterProjectId）：返回 user.timezone（IANA 名），账期 period_month 按它对齐到「用户当月」。
@@ -146,6 +168,22 @@ async function assertChapterAttribution(
   }
 }
 
+function assertProviderAttempt(
+  provider: Readonly<LlmProvider>,
+  attempt: Readonly<MeteredLlmCallInput["attempt"]>
+): void {
+  if (!Number.isSafeInteger(attempt.attemptNo) || attempt.attemptNo < 1) {
+    throw new ProviderAttemptError(
+      `provider attempt 非法：attemptNo 必须是 >= 1 的安全整数，实际为 ${String(attempt.attemptNo)}`
+    );
+  }
+  if (provider.providerId !== attempt.providerId) {
+    throw new ProviderAttemptError(
+      `provider attempt 身份不匹配：计划为 ${attempt.providerId}，实际 adapter 为 ${provider.providerId}`
+    );
+  }
+}
+
 export async function meteredLlmCall(
   deps: Readonly<MeteredLlmCallDeps>,
   meterCtx: Readonly<MeteringContext>,
@@ -155,31 +193,33 @@ export async function meteredLlmCall(
   const tenantCtx: TenantContext = { tenantId: meterCtx.tenantId, userId: meterCtx.userId };
   await assertChapterAttribution(deps, tenantCtx, meterCtx);
 
-  const isByok = input.isByok ?? false;
-  const multiplierFn = deps.providerCostMultiplier ?? ((): number => 1);
+  // Gateway 已钉死本次具体 attempt；所有会导致无法可信记账的配置错误都必须在外呼前暴露。
+  assertProviderAttempt(deps.provider, input.attempt);
+  const modelPricing = resolveModelPricing(input.attempt.model, deps.pricing);
+  const providerCostMultiplier = deps.providerCostMultiplier(input.attempt.providerId);
+  if (!Number.isFinite(providerCostMultiplier) || providerCostMultiplier < 0) {
+    throw new InvalidProviderCostMultiplierError(input.attempt.providerId, providerCostMultiplier);
+  }
 
-  // 2) 调 provider（事务之外）。
-  const result = await deps.provider.call({
-    taskId: input.taskId,
-    taskKind: input.taskKind,
-    model: input.model,
-    messages: input.messages,
-    budgetTokens: input.budgetTokens
-  });
-
-  // 3) 算成本（按实际执行模型 modelUsed 计价；失败/部分失败的已耗 token 也计入）。
-  const costMicrounits = computeCostMicrounits(
-    result.usage,
-    result.modelUsed,
-    deps.pricing,
-    multiplierFn(result.providerUsed)
-  );
-  // 账期按用户时区对齐：解析 user.timezone（缺钩子回退默认时区），再把当前时刻投影到该时区取年月。
+  // 时区解析可能访问 DB；必须在 provider 前完成。解析失败时 fail-fast，不能先消耗 token 再留下无流水调用。
   const timeZone = deps.resolveUserTimezone
     ? await deps.resolveUserTimezone(tenantCtx)
     : PERIOD_FALLBACK_TIMEZONE;
   const periodMonth = resolvePeriodMonth(deps.clock.now(), timeZone);
 
+  const isByok = input.isByok ?? false;
+
+  // 2) 调 provider（事务之外）。
+  const result = await deps.provider.call({
+    taskId: input.taskId,
+    taskKind: input.taskKind,
+    model: input.attempt.model,
+    messages: input.messages,
+    budgetTokens: input.budgetTokens
+  });
+
+  // 3) 算成本：只使用外呼前已经解析/验证并快照的实际 attempt 模型价格与 multiplier。
+  const costMicrounits = computeCostMicrounits(result.usage, modelPricing, providerCostMultiplier);
   // 4) 短 tenant 事务：usage event + user/project bucket 原子写入。
   const usageEvent: LlmUsageEventInput = {
     tenantId: meterCtx.tenantId,
@@ -189,9 +229,9 @@ export async function meteredLlmCall(
     callId: result.callId,
     taskId: input.taskId,
     taskKind: input.taskKind,
-    provider: result.providerUsed,
-    modelRequested: input.model,
-    modelUsed: result.modelUsed,
+    provider: input.attempt.providerId,
+    modelRequested: input.modelRequested,
+    modelUsed: input.attempt.model,
     status: result.status,
     isByok,
     inputTokens: result.usage.inputTokens,
@@ -234,9 +274,9 @@ export async function meteredLlmCall(
 
   return {
     callId: result.callId,
-    modelRequested: input.model,
-    modelUsed: result.modelUsed,
-    providerUsed: result.providerUsed,
+    modelRequested: input.modelRequested,
+    modelUsed: input.attempt.model,
+    providerUsed: input.attempt.providerId,
     content: result.content,
     usage: result.usage,
     status: result.status,

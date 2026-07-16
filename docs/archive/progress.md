@@ -3003,3 +3003,11 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **验证**：`pnpm verify` 全绿（19 files / 207 tests）；`pnpm test:db` 真 PostgreSQL 全绿（9 files / 123 tests）；定向冲突链路测试 4 files / 64 tests 全绿。
 
 **遗留**：尚未推送或关闭 GitHub issue #67。
+
+### 2026-07-16 | #70 LLM 物理 attempt 计量边界
+
+**完成内容**：`resolveUserTimezone` 前移到 provider 外呼前；新增 concrete `ProviderAttemptPlan`，由 Gateway 预选实际 provider / model，adapter 单次只执行一个 attempt。实际模型价格、provider 身份与 multiplier 均在外呼前 fail-fast；失败或 partial usage 与后续重试 / 降级分别落独立流水。M1 Gateway 接线基线定为 `DeepSeek / deepseek-v4-flash`。
+
+**验证**：计量定向测试 19/19；`pnpm verify` 全绿（20 files / 239 tests），文档链接、Prettier、TypeScript 与 ESLint 均通过。
+
+**遗留**：#17 实现 concrete adapter 时须校验 provider 响应 model 不得暗中换模，并对同一 LLMRequest 的归因 / 时区查询做 request-scoped memoize。

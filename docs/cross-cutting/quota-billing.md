@@ -12,6 +12,8 @@
 - **流水是真相源**：`llm_usage_events` 只追加不覆盖，记录成功、失败、partial 失败的 token 与成本。它类似内核里的 append-only journal，后续账单、报表、排障都从这里回放。
 - **bucket 是缓存**：`quota_monthly_buckets` 只是月度聚合缓存，可从流水重算；修 bug 时允许清空重算，不允许把它当财务真相源。
 - **计量失败即调用失败**：如果 LLM 已返回但 usage ledger 写入失败，本次调用对上层视为失败，避免“资源被消耗但没有审计记录”。
+- **按物理 attempt 计量**：Gateway 每次先确定唯一的 `(provider, model)`，再通过 `meteredLlmCall` 执行一次可能消耗 token 的 provider 请求。adapter 内禁止自行重试、切 provider 或降级；Gateway 的每次重试 / 切换 / 降级都生成新的 attempt，成功、失败或 partial usage 分别写独立流水。
+- **价格先决条件**：每个 attempt 外呼前必须确认实际模型单价已登记、provider `cost_multiplier` 合法；配置缺失时 fail-fast，不得先消耗 token 再估价、记 0 或套用请求模型价格。
 
 ## 2. Token 计费粒度
 

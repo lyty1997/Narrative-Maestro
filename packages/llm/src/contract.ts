@@ -22,6 +22,16 @@ import type { CurrencyCode, TaskKind } from "@narrative-maestro/shared";
 export type ModelId = string;
 export type ProviderId = string;
 
+// Gateway 在进入计量边界前必须把「本次具体尝试」钉死；provider adapter 只执行该计划，不再自行改写模型/渠道身份。
+export type ProviderAttemptReason = "primary" | "retry" | "provider_switch" | "model_downgrade";
+
+export interface ProviderAttemptPlan {
+  attemptNo: number;
+  reason: ProviderAttemptReason;
+  model: ModelId;
+  providerId: ProviderId;
+}
+
 // ── provider 实际返回的 token 计数（对齐 llm-gateway-spec §8.1 TokenUsage，camelCase domain 形状）──
 export interface TokenUsage {
   // input 类 token 中**未命中缓存**的部分（DeepSeek 的 prompt_cache_miss_tokens；无 prompt 缓存的 provider 即全部 prompt token）。
@@ -52,7 +62,7 @@ export interface LlmMessage {
 export interface LlmProviderRequest {
   taskId: string;
   taskKind: TaskKind;
-  model: ModelId; // 请求模型（model_requested）
+  model: ModelId; // 本次 attempt 已选定的实际调用模型（model_used）
   messages: readonly LlmMessage[];
   budgetTokens: number;
 }
@@ -60,8 +70,6 @@ export interface LlmProviderRequest {
 // provider 调用结果：成功/失败/部分失败都带 usage（失败也要尽量带已消耗 token，供「失败也记账」）。
 export interface LlmProviderResult {
   callId: string;
-  modelUsed: ModelId; // 实际执行模型（可能因兜底降级 ≠ 请求模型）
-  providerUsed: ProviderId;
   content: string;
   usage: TokenUsage;
   status: LlmCallStatus;
@@ -71,6 +79,7 @@ export interface LlmProviderResult {
 
 // 底层 provider 抽象：meteredLlmCall 包在它外面做记账。真实实现（DeepSeek/Kimi/GLM adapter）在 A.12。
 export interface LlmProvider {
+  readonly providerId: ProviderId; // adapter 的规范渠道身份；必须与 attempt.providerId 一致。
   call(request: Readonly<LlmProviderRequest>): Promise<LlmProviderResult>;
 }
 
@@ -94,7 +103,8 @@ export type ResolveChapterProjectId = (
 export interface MeteredLlmCallInput {
   taskId: string;
   taskKind: TaskKind;
-  model: ModelId; // 请求模型
+  modelRequested: ModelId; // 业务最初请求模型（用于审计；可能与本次 attempt.model 不同）
+  attempt: Readonly<ProviderAttemptPlan>; // Gateway 已决定的本次具体尝试；计量以它作为实际模型/渠道权威来源。
   messages: readonly LlmMessage[];
   budgetTokens: number;
   traceId: string;

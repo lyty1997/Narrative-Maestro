@@ -315,6 +315,8 @@ Phase 1 采用**默认 + 覆盖（混合方案）**：
 
 ### 6.2 Phase 1 默认路由表
 
+> **M1 接线基线**：M1.A.12 先只接 `DeepSeek / deepseek-v4-flash`（加 mock provider），所有已开放的 M1 task 暂由该模型承接；下表是多 provider 路由完整落地后的目标配置。旧兼容名 `deepseek-chat` / `deepseek-reasoner` 不作为新实现的 wire model id。
+
 > 模型选型原则：长文本生成走 Kimi 128k（128k 上下文 + 中文文学语感）；复杂推理走 DeepSeek reasoner（R1 系列推理能力强）；中等结构化任务走 DeepSeek chat（V3，速度 + 性价比）；轻量任务走 GLM-4-flash（最便宜）。
 
 > **路由 key 语义**（与 `context-orchestrator-spec.md §3.1` `TaskKind` / `AssemblyTemplate` 对齐）：默认按 `task_kind` 查路由；对于 `chapter_review` 任务，**按 `assembly_template` 查**（即两轮分别走 `reviewer_textual` / `reviewer_structural` 行）；对于 `graphbuilder_extract` 任务，按子段（节点段 / 关系段）查；Orchestrator 内部 LLM（主归属推断 / Story Arc 摘要 / 节奏度量解释）由 Orchestrator 在调用 Gateway 时显式传入对应 `task_kind`。详细分配规则见各 Agent spec。
@@ -492,7 +494,28 @@ interface LlmUsageEvent {
 
 `llm_usage_events` 是不可变流水；`quota_monthly_buckets` 只是聚合缓存，可以从流水重算。若 provider 已返回但流水写入失败，本次调用对上层视为失败，避免“用了但没记账”。
 
-#### 8.1.1 成本归因校验（调用前 fail-fast）
+#### 8.1.1 Provider attempt 执行边界
+
+Gateway 在任何 provider 外呼前先生成一次不可变执行计划：
+
+```typescript
+type ProviderAttemptReason = 'primary' | 'retry' | 'provider_switch' | 'model_downgrade';
+
+interface ProviderAttemptPlan {
+  providerId: ProviderId;           // 本次物理请求的 canonical provider id
+  model: ModelId;                   // 本次实际执行、实际计价的 canonical model id
+  attemptNo: number;                // 同一 LLMRequest 内从 1 递增
+  reason: ProviderAttemptReason;
+}
+```
+
+- `model_requested` 始终保留最初路由 / 用户选择；`model_used` 与 `provider_used` 来自本 attempt 的预选计划。
+- concrete adapter 一次只能执行计划中的一个物理请求，且其 canonical `providerId` 必须与计划一致；adapter 内禁止重试、切 provider 或降级。Gateway 驱动这些动作，并让每个可能消耗 token 的 attempt 独立经过 `meteredLlmCall`。
+- 外呼前必须校验 `attemptNo >= 1`、实际模型价格存在且有效、provider `cost_multiplier` 为有限非负数。任何校验失败都不得调用 provider。
+- provider 失败但返回 usage、或流式中断形成 partial usage 时，该 attempt 仍先独立落 usage event；没有 usage / call id 的传输失败按 §4 分类后由 Gateway 决定下一个 attempt。
+- 路由、价格查表和 adapter 选择均为进程内操作，不新增 LLM HTTP 往返，也不改写 prompt，因而不增加 token；每个已消耗 token 的 attempt 结束后会多一次必要的本地记账事务。Gateway 对同一 `LLMRequest` 内不变的归因 / 用户时区查询做 request-scoped memoize，重试时不得重复访问 DB。
+
+#### 8.1.2 成本归因校验（调用前 fail-fast）
 
 `meteredLlmCall` 在**调用 provider 之前**先校验成本归因，避免把钱花在归错账的请求上（A.04 落地）：
 
@@ -501,9 +524,9 @@ interface LlmUsageEvent {
 
 > 分层：计量层**拥有不变量**（解析出的 project 必须等于归因 project），但把章节归属的 **DB 查询委托给注入钩子**（通常由已持 chapter repo 的 `chapter-service` 实现），`meteredLlmCall` 自身保持 DB 无关。
 
-#### 8.1.2 账期 period_month 按用户时区对齐
+#### 8.1.3 账期 period_month 按用户时区对齐
 
-`period_month`（`YYYY-MM-01`，记账归属月）必须按**用户时区**对齐，而非 UTC——否则 UTC+8 用户在月初前 8 小时内的调用会被错配进上月桶，月度限额在每个月界失准。`meteredLlmCall` 用注入的 `resolveUserTimezone(ctx)` 钩子取 `users.timezone`（IANA 名；DB 查询同样委托调用方，与 `resolveChapterProjectId` 对称），再用 `Intl` 把调用时刻投影到该时区取年月。钩子未注入或时区非法（DB 脏数据）时回退默认时区 `Asia/Shanghai`（与 `users.timezone` DB 默认一致），绝不让账期计算抛错阻断计费。
+`period_month`（`YYYY-MM-01`，记账归属月）必须按**用户时区**对齐，而非 UTC——否则 UTC+8 用户在月初前 8 小时内的调用会被错配进上月桶，月度限额在每个月界失准。`meteredLlmCall` 用注入的 `resolveUserTimezone(ctx)` 钩子取 `users.timezone`（IANA 名；DB 查询同样委托调用方，与 `resolveChapterProjectId` 对称），再用 `Intl` 把调用时刻投影到该时区取年月。时区查询在 provider 外呼前完成，查询失败直接 fail-fast；钩子未注入或时区非法（DB 脏数据）时回退默认时区 `Asia/Shanghai`（与 `users.timezone` DB 默认一致），绝不让账期计算抛错阻断计费。
 
 ### 8.2 聚合维度
 
