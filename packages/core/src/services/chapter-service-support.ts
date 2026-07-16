@@ -41,8 +41,9 @@ export interface VersionEffect {
   projectId: ProjectId; // insertVersion / event append 需要（从钩子读到的章节带出，免 tx2 再读）
 }
 
-// D8 / data-model §3：章节文件路径 chapters/v{vol:02d}/ch{num:03d}.md。M1 volumes 表未建、chapters.volume_id 恒 null，
-// 故卷段固定 v01（volumeId 是 UUID 非卷号，无法据它推编号）；volumes 落地后再据 volume_number 映射。
+// D8 / data-model §3：章节文件路径 chapters/v{vol:02d}/ch{num:03d}.md。当前 M1 只创建且只对外可达项目的
+// 真实默认 1 号卷，故卷段固定 v01；以后开放 Volume 创建 / 拆卷 API 时，本函数须接收 service 从 VolumeRepository
+// 解析出的 volume_number，不能拿 UUID 猜卷号。
 // 按 chapter_number 拼路径是安全的：该号全局唯一且**永不复用**（chapters_tenant_project_number_idx 全量唯一索引、
 // 含软删行，code review #2）——软删后同号不可再建，故路径不会与旧章节的历史正文串台。
 export function buildChapterFilePath(chapterNumber: number): string {

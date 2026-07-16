@@ -34,6 +34,14 @@ const citext = customType<{ data: string }>({
   }
 });
 
+// int4range：postgres.js 以 canonical range 字面量读写（如 "[1,100001)"）；domain 保持 string，
+// 避免在查询层另造与 PostgreSQL 上下界/开闭区间语义不等价的对象模型。
+const int4range = customType<{ data: string; driverData: string }>({
+  dataType() {
+    return "int4range";
+  }
+});
+
 // ── 枚举（与 migration 0001 的 CREATE TYPE ... AS ENUM 严格对应；一致性测试逐字段比对）──
 export const tenantRoleEnum = pgEnum("tenant_role", ["owner"]);
 export const projectStatusEnum = pgEnum("project_status", [
@@ -67,7 +75,7 @@ export const idempotencyStatusEnum = pgEnum("idempotency_status", [
   "failed_final"
 ]);
 
-// ── 表（仅 core Repository 触及的 users + 9 张业务表）──
+// ── 表（仅 core Repository 触及的认证 + 业务表）──
 
 // 认证用户表（NextAuth 兼容；M1 方案甲由后端 AuthRepository 直接读写）。
 export const users = pgTable("users", {
@@ -137,6 +145,49 @@ export const projects = pgTable("projects", {
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
 });
 
+export const volumes = pgTable("volumes", {
+  id: uuid("id").primaryKey(),
+  tenantId: uuid("tenant_id")
+    .notNull()
+    .references(() => tenants.id, { onDelete: "restrict" }),
+  projectId: uuid("project_id")
+    .notNull()
+    .references(() => projects.id, { onDelete: "restrict" }),
+  volumeNumber: integer("volume_number").notNull(),
+  title: text("title").notNull(),
+  goal: text("goal").notNull().default(""),
+  conflict: text("conflict").notNull().default(""),
+  climax: text("climax").notNull().default(""),
+  hook: text("hook").notNull().default(""),
+  chapterRange: int4range("chapter_range").notNull(),
+  relatedPlotlines: jsonb("related_plotlines").$type<readonly string[]>().notNull().default([]),
+  metadata: jsonb("metadata").$type<Record<string, unknown>>().notNull().default({}),
+  deletedAt: timestamp("deleted_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
+});
+
+export const rules = pgTable("rules", {
+  id: uuid("id").primaryKey(),
+  tenantId: uuid("tenant_id")
+    .notNull()
+    .references(() => tenants.id, { onDelete: "restrict" }),
+  projectId: uuid("project_id")
+    .notNull()
+    .references(() => projects.id, { onDelete: "restrict" }),
+  volumeId: uuid("volume_id")
+    .notNull()
+    .references(() => volumes.id, { onDelete: "restrict" }),
+  chapterNumber: integer("chapter_number").notNull(),
+  detailedOutline: text("detailed_outline").notNull(),
+  writingConstraints: jsonb("writing_constraints").$type<Record<string, unknown>>().notNull().default({}),
+  hookDesign: jsonb("hook_design").$type<Record<string, unknown>>().notNull().default({}),
+  revision: integer("revision").notNull().default(1),
+  deletedAt: timestamp("deleted_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
+});
+
 export const chapters = pgTable("chapters", {
   id: uuid("id").primaryKey(),
   tenantId: uuid("tenant_id")
@@ -145,8 +196,10 @@ export const chapters = pgTable("chapters", {
   projectId: uuid("project_id")
     .notNull()
     .references(() => projects.id, { onDelete: "restrict" }),
-  // volume_id / story_arc_id：M1 先建可空列、不加 FK（volumes / story_arcs 表未建），落地后再 ALTER 补 FK。
-  volumeId: uuid("volume_id"),
+  // volume_id：真实卷 UUID，0003 已为旧数据回填默认卷并收紧 NOT NULL + 同 tenant/project 复合 FK。
+  volumeId: uuid("volume_id")
+    .notNull()
+    .references(() => volumes.id, { onDelete: "restrict" }),
   chapterNumber: integer("chapter_number").notNull(),
   title: text("title").notNull(),
   status: chapterStatusEnum("status").notNull().default("BACKLOG"),

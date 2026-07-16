@@ -16,6 +16,7 @@ import {
   createIdempotentUnitOfWork,
   createPgTransactions,
   createProjectService,
+  createRuleService,
   loadDbPoolConfigFromEnv,
   loadGiteaConfigFromEnv
 } from "@narrative-maestro/core";
@@ -24,7 +25,8 @@ import type {
   ChapterService,
   DbClient,
   DbClientLogger,
-  ProjectService
+  ProjectService,
+  RuleService
 } from "@narrative-maestro/core";
 
 import type { AppConfig } from "./config/env.ts";
@@ -35,11 +37,13 @@ import {
   toChapterConflictCurrent
 } from "./lib/wire/chapter-mapper.ts";
 import { projectRecordToResource } from "./lib/wire/project-mapper.ts";
+import { ruleRecordToResource } from "./lib/wire/rule-mapper.ts";
 
 export interface Container {
   readonly authService: AuthService;
   readonly projectService: ProjectService;
   readonly chapterService: ChapterService;
+  readonly ruleService: RuleService;
   readonly dbClient: DbClient; // 仅供优雅关闭（shutdown 时 .close()）持有引用
 }
 
@@ -111,5 +115,12 @@ export async function buildContainer(
     toChapterVersionSnapshot: chapterPublishResultToVersionResource
   });
 
-  return { authService, projectService, chapterService, dbClient };
+  const ruleService = createRuleService({
+    withTenantTransaction: tx.withTenantTransaction,
+    withIdempotentUnitOfWork,
+    // 同一 mapper 同时作为 create 幂等快照与 revision_conflict current，确保首次/重放/冲突形状一致。
+    toRuleSnapshot: ruleRecordToResource
+  });
+
+  return { authService, projectService, chapterService, ruleService, dbClient };
 }

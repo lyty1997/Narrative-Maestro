@@ -16,7 +16,7 @@ import type {
   UUIDv7
 } from "@narrative-maestro/shared";
 
-import type { ChapterId, ProjectId, StoryArcId, TenantId, UserId, VolumeId } from "../context.ts";
+import type { ChapterId, ProjectId, RuleId, StoryArcId, TenantId, UserId, VolumeId } from "../context.ts";
 
 // projects 表
 export interface ProjectRecord {
@@ -37,12 +37,47 @@ export interface ProjectRecord {
   updatedAt: Date;
 }
 
+// volumes 表（M1 每个项目至少有一条 active volume_number=1 的真实默认卷）
+export interface VolumeRecord {
+  id: VolumeId;
+  tenantId: TenantId;
+  projectId: ProjectId;
+  volumeNumber: number;
+  title: string;
+  goal: string;
+  conflict: string;
+  climax: string;
+  hook: string;
+  chapterRange: string; // PG int4range canonical 字面量，如 "[1,100001)"
+  relatedPlotlines: readonly UUIDv7[];
+  metadata: Readonly<Record<string, unknown>>;
+  deletedAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+// rules 表（每章一份 active 细纲/写作约束；revision 为 W+ 乐观锁）
+export interface RuleRecord {
+  id: RuleId;
+  tenantId: TenantId;
+  projectId: ProjectId;
+  volumeId: VolumeId;
+  chapterNumber: number;
+  detailedOutline: string;
+  writingConstraints: Readonly<Record<string, unknown>>;
+  hookDesign: Readonly<Record<string, unknown>>;
+  revision: number;
+  deletedAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
 // chapters 表（正文走 git，不在此表）
 export interface ChapterRecord {
   id: ChapterId;
   tenantId: TenantId;
   projectId: ProjectId;
-  volumeId: VolumeId | null; // chapters.volume_id；volumes 表 M1 未建，列可空、暂无 FK，一般为 null
+  volumeId: VolumeId; // chapters.volume_id；真实卷 UUID，NOT NULL + 同 tenant/project 复合 FK
   chapterNumber: number;
   title: string;
   status: ChapterStatus;

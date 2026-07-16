@@ -170,10 +170,10 @@ outlines                # 大纲节点，支持嵌套树
 volumes                 # 卷结构（一等结构对象）
 ├── id (PK)
 ├── project_id (FK)
-├── volume_number
+├── volume_number       # integer > 0；M1 每个项目创建时同步创建 volume_number=1 的真实默认卷
 ├── title
 ├── goal / conflict / climax / hook    # 均 text
-├── chapter_range       # int4range [first, last]
+├── chapter_range       # int4range [first, last)；默认卷初始为 [1,100001)，覆盖 M1 允许的章节号 1..100000
 ├── related_plotlines   # jsonb (plotline_id 列表)
 ├── metadata            # jsonb
 ├── deleted_at          # timestamptz NULL；soft delete 标记（同上）
@@ -181,7 +181,7 @@ volumes                 # 卷结构（一等结构对象）
 rules                   # 章节级细纲与写作规则
 ├── id (PK)
 ├── project_id (FK)
-├── volume_id (FK → volumes)
+├── volume_id (FK → volumes, NOT NULL)
 ├── chapter_number
 ├── detailed_outline    # text
 ├── writing_constraints # jsonb
@@ -192,7 +192,7 @@ rules                   # 章节级细纲与写作规则
 chapters                # 章节元数据（正文走 git，不落这张表）
 ├── id (PK)
 ├── project_id (FK)
-├── volume_id (FK)
+├── volume_id (FK → volumes, NOT NULL)
 ├── chapter_number
 ├── title
 ├── status              # BACKLOG | DRAFTING | REVIEWING | USER_REVIEW | APPROVED | REVISING | BLOCKED
@@ -208,6 +208,12 @@ chapters                # 章节元数据（正文走 git，不落这张表）
 ├── deleted_at          # timestamptz NULL；soft delete 标记（详见 §5 删除策略 + §6.2 partial unique index）
 ├── created_at / updated_at
 ```
+
+**M1 默认卷不变量**：`ProjectService.createProject` 必须在创建 `projects` 行的同一 PG 事务内创建一条真实 `volumes` 行：`volume_number=1`、`title='第一卷'`、`chapter_range='[1,100001)'::int4range`，其余文本为空字符串、`related_plotlines=[]`、`metadata={}`。它不是全局占位 UUID，也不在 `volume_id` 中保存 `default` / 全零 UUID 等哨兵值；每个项目拥有自己的默认卷 ID。M1 不提供删除或改号默认卷的接口；后续正式分卷切片可调整 `chapter_range`。
+
+创建 Chapter / Rule 时，`volume_id` 省略或为 `null` 仅表示“使用当前项目的默认卷”；service 必须在事务内按当前 tenant、active project 与 active `volume_number=1` 解析出真实 UUID 后再写入，数据库中的 `chapters.volume_id` / `rules.volume_id` 永远非空。显式 UUID 必须命中同 tenant、同 project、未软删的 Volume，否则返回 `volume.not_found`。创建 Chapter 时如带 `rule_id`，该 Rule 还必须同 tenant、同 project、同 `chapter_number`、同解析后的 `volume_id` 且未软删；任一不符统一返回 `rule.not_found`，避免泄露跨租户或跨项目资源。
+
+**既有数据迁移顺序**：先创建 `volumes` / `rules` 表；再为每个既有项目补一条上述默认卷，并把该项目所有 `chapters.volume_id` 回填为其真实 ID；最后为 `chapters.volume_id` 增加 FK 与 `NOT NULL`。迁移不改写 append-only 历史事件，也不为回填状态伪造 `volume.created`；旧事件缺少 `volume_id` 时按其 `project_id` 对应的默认卷解释，缺少 `rule_id` 时只表示当时没有可验证的规则断言，不得伪造 Rule。仍在 TTL 内、`resource_id` 可确认指向真实章节的旧 `chapter.create` 成功幂等快照，无论原 `volume_id` 是空还是未经 FK 验证的任意非空 UUID，都随迁移覆盖为该章节归属的真实默认卷 ID，确保 replay 继续符合新的非空 wire schema。
 
 ### 1.2. 知识图谱节点事实表（每类实体独立表）
 
@@ -312,7 +318,7 @@ event_store             # 不可变事件流（版本底座；详见 eventstore-
 │                         project.created | project.metadata_updated | project.stage_advanced |
 │                         conversation.message_added |
 │                         chapter.created | chapter.generated | chapter.published | chapter.metadata_updated | chapter.status_changed |
-│                         outline.node_updated | rules.updated | volume.updated | plotline.updated |
+│                         outline.node_updated | rules.created | rules.updated | volume.created | volume.updated | plotline.updated |
 │                         graph.patch_created | graph.patch_merged | graph.patch_discarded |
 │                         review.report_created | review.director_translated | review.user_decided |
 │                         agent.task_started | agent.task_completed | agent.task_failed |
@@ -620,8 +626,8 @@ event_store "1" <-- "*" event_store : cause_event_id
 | `idempotency_keys` | `unique(tenant_id, user_id, operation_type, idempotency_key)`；`index(tenant_id, user_id, status, updated_at desc)`；`index(expires_at)` | 支持写请求 replay、processing 并发检测和 TTL 清理；`request_hash` 用于拒绝同 key 不同 body。 |
 | `projects` | `index(tenant_id, updated_at desc, id desc) where deleted_at is null`；`index(tenant_id, status, updated_at desc, id desc) where deleted_at is null`；`unique(tenant_id, title) where deleted_at is null`；`unique(git_repo_path)`；未来如加 `slug`，加 `unique(tenant_id, slug) where deleted_at is null` | 同一租户下未删除项目标题不允许重复；标题写入前必须 `trim`，软删除项目不继续占用标题。`git_repo_path` 全局唯一，确保一个项目只绑定一个 Gitea 仓库路径。 |
 | `outlines` | `index(tenant_id, project_id, parent_id, order_index) where deleted_at is null`；`unique(tenant_id, project_id, parent_id, order_index) where deleted_at is null` | 同一父节点下排序不能撞车；同级标题允许重复。 |
-| `volumes` | `unique(tenant_id, project_id, volume_number) where deleted_at is null`；`index(tenant_id, project_id, volume_number) where deleted_at is null` | 同一项目内卷号唯一。 |
-| `rules` | `unique(tenant_id, project_id, chapter_number) where deleted_at is null`；`index(tenant_id, project_id, volume_id, chapter_number) where deleted_at is null` | 一章只有一份当前细纲 / 写作规则。 |
+| `volumes` | `unique(tenant_id, project_id, volume_number) where deleted_at is null`；`unique(tenant_id, project_id, id)`（供同项目复合 FK）；`index(tenant_id, project_id, volume_number) where deleted_at is null` | 同一项目内卷号唯一；active `volume_number=1` 是项目默认卷。 |
+| `rules` | `unique(tenant_id, project_id, chapter_number) where deleted_at is null`；`index(tenant_id, project_id, chapter_number, id) where deleted_at is null`；`index(tenant_id, project_id, volume_id, chapter_number, id) where deleted_at is null` | 一章只有一份当前细纲 / 写作规则；两个索引分别支持全项目与按卷的 keyset 列表。 |
 | `chapters` | `unique(tenant_id, project_id, chapter_number)`（**全量、含软删行**，code review #2：chapter_number 永不复用，使按号拼的 git 文件路径稳定、且 rules↔chapter_number 关联不被软删复用号串台）；`index(tenant_id, project_id, status, chapter_number) where deleted_at is null`；`index(tenant_id, project_id, volume_id, chapter_number) where deleted_at is null`；`index(tenant_id, project_id, draft_updated_at desc, id desc) where draft_content_temp is not null and deleted_at is null` | 支持章节号唯一（永不复用）、按状态筛选、卷内排序、恢复未提交草稿。 |
 | `characters` / `locations` / `items` / `factions` | `unique(tenant_id, project_id, name) where deleted_at is null`；`index(tenant_id, project_id, name) where deleted_at is null` | 强命名实体在同一项目内不允许同名，降低图谱合并歧义。 |
 | `plotlines` | `index(tenant_id, project_id, type) where deleted_at is null` | 叙事线按类型筛选，不按名称唯一。 |

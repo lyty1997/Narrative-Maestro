@@ -41,7 +41,7 @@ export type ReviewCreateRequest = z.infer<typeof ReviewCreateRequestSchema>;
 export const ChapterResourceSchema = z.object({
   id: UuidSchema,
   project_id: UuidSchema,
-  volume_id: UuidSchema.nullable(),
+  volume_id: UuidSchema,
   chapter_number: z.number().int().min(1).max(100_000),
   title: z.string(),
   status: ChapterStatusSchema,

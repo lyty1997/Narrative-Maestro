@@ -1,6 +1,6 @@
 /**
  * ChapterRepository 边界（§6.3）。状态迁移合法性不由 Repository 猜——service 调 transition 校验后再调本接口。
- * chapters 有 volume_id 列（volumes 表 M1 未建，列可空、暂无 FK）；rule_id 非 chapters 列
+ * chapters.volume_id 是真实卷 UUID（NOT NULL + 同 tenant/project 复合 FK）；rule_id 非 chapters 列
  * （rule↔chapter 经 rules.chapter_number 关联，不是 FK），故不在 Insert。
  */
 import type { ChapterStatus } from "@narrative-maestro/shared";
@@ -14,7 +14,7 @@ export interface ChapterInsert {
   id: ChapterId;
   tenantId: TenantId;
   projectId: ProjectId;
-  volumeId?: VolumeId | null; // 可空；M1 一般 null（volumes 表未建）
+  volumeId: VolumeId;
   chapterNumber: number;
   title: string;
 }

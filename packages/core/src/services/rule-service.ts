@@ -1,0 +1,240 @@
+/**
+ * RuleService：M1 章节级细纲 / 写作约束纵切。
+ *
+ * create 走幂等 UoW，保证 rules 行、rules.created 与成功快照原子；PATCH 依 revision 乐观锁，
+ * 与项目 PATCH 一样直接走 tenant transaction，不额外叠 Idempotency-Key。
+ */
+import { isDeepStrictEqual } from "node:util";
+
+import { createUuidV7 } from "@narrative-maestro/shared";
+
+import type { CommandContext, ProjectId, RequestContext, TenantContext } from "../context.ts";
+import type {
+  IdempotentOutcome,
+  WithIdempotentUnitOfWork,
+  WithTenantTransaction
+} from "../db/transaction.ts";
+import type { CreateRuleCommand, PatchRuleCommand } from "../domain/commands.ts";
+import type { RuleRecord } from "../domain/records.ts";
+import { ConflictDomainError, DomainError } from "../errors.ts";
+import type { RuleListQuery, RuleRecordPage, RuleRevisionPatch } from "../repositories/rule-repository.ts";
+import { translateRepositoryConflict } from "./conflict-translation.ts";
+import { computeRequestHash } from "./request-hash.ts";
+
+export interface RuleService {
+  createRule(
+    ctx: TenantContext,
+    requestContext: RequestContext,
+    command: CreateRuleCommand,
+    opts: CommandContext
+  ): Promise<IdempotentOutcome<RuleRecord>>;
+  listRules(ctx: TenantContext, projectId: ProjectId, query: RuleListQuery): Promise<RuleRecordPage>;
+  patchRule(
+    ctx: TenantContext,
+    requestContext: RequestContext,
+    command: PatchRuleCommand
+  ): Promise<RuleRecord>;
+}
+
+export interface RuleServiceDeps {
+  readonly withTenantTransaction: WithTenantTransaction;
+  readonly withIdempotentUnitOfWork: WithIdempotentUnitOfWork;
+  readonly toRuleSnapshot: (rule: RuleRecord) => unknown;
+}
+
+function changedRulePatch(
+  current: RuleRecord,
+  command: PatchRuleCommand
+): {
+  readonly patch: Omit<RuleRevisionPatch, "ruleId" | "expectedRevision">;
+  readonly fieldsChanged: readonly string[];
+} {
+  const patch: Omit<RuleRevisionPatch, "ruleId" | "expectedRevision"> = {};
+  const fieldsChanged: string[] = [];
+
+  if (command.detailedOutline !== undefined && command.detailedOutline !== current.detailedOutline) {
+    patch.detailedOutline = command.detailedOutline;
+    fieldsChanged.push("detailed_outline");
+  }
+  if (
+    command.writingConstraints !== undefined &&
+    !isDeepStrictEqual(command.writingConstraints, current.writingConstraints)
+  ) {
+    patch.writingConstraints = command.writingConstraints;
+    fieldsChanged.push("writing_constraints");
+  }
+  if (command.hookDesign !== undefined && !isDeepStrictEqual(command.hookDesign, current.hookDesign)) {
+    patch.hookDesign = command.hookDesign;
+    fieldsChanged.push("hook_design");
+  }
+  return { patch, fieldsChanged };
+}
+
+function revisionConflict(
+  deps: Readonly<RuleServiceDeps>,
+  rule: RuleRecord,
+  expectedRevision: number
+): ConflictDomainError<"rule.revision_conflict"> {
+  return new ConflictDomainError("rule.revision_conflict", deps.toRuleSnapshot(rule), {
+    params: {
+      rule_id: rule.id,
+      expected_revision: expectedRevision,
+      actual_revision: rule.revision
+    }
+  });
+}
+
+export function createRuleService(deps: Readonly<RuleServiceDeps>): RuleService {
+  return {
+    createRule(ctx, requestContext, command, opts) {
+      const ruleId = createUuidV7();
+      // API 契约声明 volume_id 缺省与 null 等价；先规范化再 hash，避免同一业务请求重试误判冲突。
+      const requestHash = computeRequestHash(opts.operationType, {
+        ...command,
+        volumeId: command.volumeId ?? null
+      });
+      const requestedVolumeId = command.volumeId;
+      return deps.withIdempotentUnitOfWork(
+        ctx,
+        {
+          operationType: opts.operationType,
+          idempotencyKey: opts.idempotencyKey,
+          requestHash,
+          successStatus: 201,
+          resourceType: "rule",
+          resourceId: ruleId,
+          toSnapshot: deps.toRuleSnapshot
+        },
+        async (tx) => {
+          const project = await tx.projects.findProjectById(command.projectId);
+          if (project?.deletedAt !== null) {
+            throw new DomainError("project.not_found", {
+              params: { project_id: command.projectId }
+            });
+          }
+
+          const useDefaultVolume = requestedVolumeId === undefined || requestedVolumeId === null;
+          const volume = useDefaultVolume
+            ? await tx.volumes.findDefaultByProject(command.projectId)
+            : await tx.volumes.findActiveById(requestedVolumeId);
+          if (volume === null && useDefaultVolume) {
+            throw new DomainError("system.unknown", {
+              message: `项目 ${command.projectId} 缺少 active 默认卷，违反项目创建/迁移不变量`
+            });
+          }
+          if (volume?.projectId !== command.projectId) {
+            throw new DomainError("volume.not_found", {
+              params: {
+                project_id: command.projectId,
+                volume_id: requestedVolumeId ?? null
+              }
+            });
+          }
+
+          let rule: RuleRecord;
+          try {
+            rule = await tx.rules.insertRule({
+              id: ruleId,
+              tenantId: ctx.tenantId,
+              projectId: command.projectId,
+              volumeId: volume.id,
+              chapterNumber: command.chapterNumber,
+              detailedOutline: command.detailedOutline,
+              writingConstraints: command.writingConstraints,
+              hookDesign: command.hookDesign
+            });
+          } catch (err) {
+            translateRepositoryConflict(err, "rule.chapter_conflict", "rule.chapter_conflict", {
+              project_id: command.projectId,
+              chapter_number: command.chapterNumber
+            });
+            throw err;
+          }
+
+          await tx.eventStore.append({
+            tenantId: ctx.tenantId,
+            projectId: command.projectId,
+            kind: "rules.created",
+            actorType: "user",
+            actorId: ctx.userId,
+            entityRef: { kind: "rule", id: ruleId },
+            payload: {
+              rule_id: ruleId,
+              project_id: command.projectId,
+              volume_id: volume.id,
+              chapter_number: command.chapterNumber,
+              detailed_outline: command.detailedOutline,
+              writing_constraints: command.writingConstraints,
+              hook_design: command.hookDesign,
+              revision: rule.revision
+            },
+            traceId: requestContext.traceId
+          });
+          return rule;
+        }
+      );
+    },
+
+    listRules(ctx, projectId, query) {
+      return deps.withTenantTransaction(ctx, async (tx) => {
+        const project = await tx.projects.findProjectById(projectId);
+        if (project?.deletedAt !== null) {
+          throw new DomainError("project.not_found", { params: { project_id: projectId } });
+        }
+        return tx.rules.listRules(projectId, query);
+      });
+    },
+
+    patchRule(ctx, requestContext, command) {
+      return deps.withTenantTransaction(ctx, async (tx) => {
+        const current = await tx.rules.findRuleById(command.ruleId);
+        if (current === null) {
+          throw new DomainError("rule.not_found", { params: { rule_id: command.ruleId } });
+        }
+        const owningProject = await tx.projects.findProjectById(current.projectId);
+        const owningVolume = await tx.volumes.findActiveById(current.volumeId);
+        if (owningProject?.deletedAt !== null || owningVolume?.projectId !== current.projectId) {
+          throw new DomainError("rule.not_found", { params: { rule_id: command.ruleId } });
+        }
+        if (current.revision !== command.revision) {
+          throw revisionConflict(deps, current, command.revision);
+        }
+
+        const { patch, fieldsChanged } = changedRulePatch(current, command);
+        if (fieldsChanged.length === 0) {
+          return current;
+        }
+
+        const updated = await tx.rules.updateRule({
+          ruleId: command.ruleId,
+          expectedRevision: command.revision,
+          ...patch
+        });
+        if (updated === null) {
+          const latest = await tx.rules.findRuleById(command.ruleId);
+          if (latest === null) {
+            throw new DomainError("rule.not_found", { params: { rule_id: command.ruleId } });
+          }
+          throw revisionConflict(deps, latest, command.revision);
+        }
+
+        await tx.eventStore.append({
+          tenantId: ctx.tenantId,
+          projectId: updated.projectId,
+          kind: "rules.updated",
+          actorType: "user",
+          actorId: ctx.userId,
+          entityRef: { kind: "rule", id: updated.id },
+          payload: {
+            rule_id: updated.id,
+            before_revision: current.revision,
+            after_revision: updated.revision,
+            fields_changed: fieldsChanged
+          },
+          traceId: requestContext.traceId
+        });
+        return updated;
+      });
+    }
+  };
+}

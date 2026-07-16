@@ -16,6 +16,8 @@ import type {
   ChapterVersionListItem,
   ProjectRecord,
   ProjectService,
+  RuleRecord,
+  RuleService,
   TenantRecord,
   UserRecord
 } from "@narrative-maestro/core";
@@ -26,6 +28,8 @@ import { loadAppConfig } from "../../apps/api/src/config/env.ts";
 const TS = new Date("2026-06-14T00:00:00.000Z");
 const PROJECT_ID = "00000000-0000-7000-8000-000000000100";
 const CHAPTER_ID = "00000000-0000-7000-8000-000000000200";
+const VOLUME_ID = "00000000-0000-7000-8000-000000000300";
+const RULE_ID = "00000000-0000-7000-8000-000000000400";
 
 const fakeUser: UserRecord = {
   id: "00000000-0000-7000-8000-000000000001",
@@ -65,7 +69,7 @@ const fakeChapter: ChapterRecord = {
   id: CHAPTER_ID,
   tenantId: fakeTenant.id,
   projectId: PROJECT_ID,
-  volumeId: null,
+  volumeId: VOLUME_ID,
   chapterNumber: 1,
   title: "第一章",
   status: "BACKLOG",
@@ -82,11 +86,25 @@ const fakeChapter: ChapterRecord = {
   createdAt: TS,
   updatedAt: TS
 };
+const fakeRule: RuleRecord = {
+  id: RULE_ID,
+  tenantId: fakeTenant.id,
+  projectId: PROJECT_ID,
+  volumeId: VOLUME_ID,
+  chapterNumber: 1,
+  detailedOutline: "主角发现粮仓账目异常",
+  writingConstraints: { pov: "third_person_limited" },
+  hookDesign: { ending_hook: "账册缺页" },
+  revision: 1,
+  deletedAt: null,
+  createdAt: TS,
+  updatedAt: TS
+};
 
 const chapterSummaryCurrent = {
   id: CHAPTER_ID,
   project_id: PROJECT_ID,
-  volume_id: null,
+  volume_id: VOLUME_ID,
   chapter_number: 1,
   title: "第一章",
   status: "BACKLOG",
@@ -135,7 +153,13 @@ const config = loadAppConfig({ NODE_ENV: "test" });
 const reject = (): Promise<never> => Promise.reject(new Error("service method not used in this case"));
 
 // 用部分覆盖构造测试 app：未覆盖的 service 方法默认 reject（被调到即测试失败，反证未走预期分支）。
-function buildApp(over: { project?: Partial<ProjectService>; chapter?: Partial<ChapterService> } = {}) {
+function buildApp(
+  over: {
+    project?: Partial<ProjectService>;
+    chapter?: Partial<ChapterService>;
+    rule?: Partial<RuleService>;
+  } = {}
+) {
   const projectService: ProjectService = {
     createProject: reject,
     listProjects: reject,
@@ -155,7 +179,13 @@ function buildApp(over: { project?: Partial<ProjectService>; chapter?: Partial<C
     diffVersions: reject,
     ...over.chapter
   };
-  return createApp({ authService: fakeAuthService, projectService, chapterService, config });
+  const ruleService: RuleService = {
+    createRule: reject,
+    listRules: reject,
+    patchRule: reject,
+    ...over.rule
+  };
+  return createApp({ authService: fakeAuthService, projectService, chapterService, ruleService, config });
 }
 
 // 读请求只需 session cookie；写请求加 CSRF 双提交 + Idempotency-Key。
@@ -847,6 +877,237 @@ describe("A.08 业务路由", () => {
     const app = buildApp();
     const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/diff?base=xx&head=${SHA}`, {
       headers: readHeaders
+    });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error_code: "request.validation_failed" });
+  });
+
+  // ── Rules 垂直切片 HTTP 边界 ────────────────────────────────────────────
+  it("POST /projects/{id}/rules 首次 → 201，缺省 JSON 字段映射为空对象", async () => {
+    const app = buildApp({
+      rule: {
+        createRule: (_ctx, _requestContext, command, opts) => {
+          expect(command).toEqual({
+            projectId: PROJECT_ID,
+            chapterNumber: 1,
+            detailedOutline: "主角发现粮仓账目异常",
+            writingConstraints: {},
+            hookDesign: {}
+          });
+          expect(opts.operationType).toBe("rule.create");
+          return Promise.resolve({ replayed: false, result: fakeRule });
+        }
+      }
+    });
+    const res = await app.request(`/api/v1/projects/${PROJECT_ID}/rules`, {
+      method: "POST",
+      headers: writeHeaders(`rule.create:${RULE_ID}`),
+      body: JSON.stringify({ chapter_number: 1, detailed_outline: "主角发现粮仓账目异常" })
+    });
+    expect(res.status).toBe(201);
+    expect(await res.json()).toMatchObject({
+      data: {
+        id: RULE_ID,
+        project_id: PROJECT_ID,
+        volume_id: VOLUME_ID,
+        chapter_number: 1,
+        detailed_outline: fakeRule.detailedOutline,
+        revision: 1
+      }
+    });
+  });
+
+  it("POST /projects/{id}/rules volume_id=null 原样进入命令边界", async () => {
+    const app = buildApp({
+      rule: {
+        createRule: (_ctx, _requestContext, command) => {
+          expect(command.volumeId).toBeNull();
+          return Promise.resolve({ replayed: false, result: fakeRule });
+        }
+      }
+    });
+    const res = await app.request(`/api/v1/projects/${PROJECT_ID}/rules`, {
+      method: "POST",
+      headers: writeHeaders(`rule.create:${RULE_ID}`),
+      body: JSON.stringify({
+        chapter_number: 1,
+        volume_id: null,
+        detailed_outline: "",
+        writing_constraints: {},
+        hook_design: {}
+      })
+    });
+    expect(res.status).toBe(201);
+  });
+
+  it("POST /projects/{id}/rules 缺 Idempotency-Key → 400，且 detailed_outline 允许空字符串", async () => {
+    const app = buildApp();
+    const res = await app.request(`/api/v1/projects/${PROJECT_ID}/rules`, {
+      method: "POST",
+      headers: writeHeaders(),
+      body: JSON.stringify({ chapter_number: 1, detailed_outline: "" })
+    });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error_code: "request.invalid_idempotency_key" });
+  });
+
+  it("POST /projects/{id}/rules 重放命中 → 复用首次 201 快照", async () => {
+    const snapshot = {
+      id: RULE_ID,
+      project_id: PROJECT_ID,
+      volume_id: VOLUME_ID,
+      chapter_number: 1,
+      detailed_outline: "首次快照",
+      writing_constraints: {},
+      hook_design: {},
+      revision: 1
+    };
+    const app = buildApp({
+      rule: {
+        createRule: () => Promise.resolve({ replayed: true, responseStatus: 201, responseBody: snapshot })
+      }
+    });
+    const res = await app.request(`/api/v1/projects/${PROJECT_ID}/rules`, {
+      method: "POST",
+      headers: writeHeaders(`rule.create:${RULE_ID}`),
+      body: JSON.stringify({ chapter_number: 1, detailed_outline: "重试请求" })
+    });
+    expect(res.status).toBe(201);
+    expect(await res.json()).toMatchObject({ data: snapshot });
+  });
+
+  it.each([
+    ["volume.not_found" as const, 404],
+    ["rule.chapter_conflict" as const, 409]
+  ])("POST /projects/{id}/rules service 抛 %s → %i", async (code, status) => {
+    const app = buildApp({
+      rule: {
+        createRule: () => Promise.reject(new DomainError(code))
+      }
+    });
+    const res = await app.request(`/api/v1/projects/${PROJECT_ID}/rules`, {
+      method: "POST",
+      headers: writeHeaders(`rule.create:${RULE_ID}`),
+      body: JSON.stringify({ chapter_number: 1, detailed_outline: "" })
+    });
+    expect(res.status).toBe(status);
+    expect(await res.json()).toMatchObject({ error_code: code });
+  });
+
+  it("GET /projects/{id}/rules 解析 cursor 分页和两个业务过滤", async () => {
+    const app = buildApp({
+      rule: {
+        listRules: (_ctx, projectId, query) => {
+          expect(projectId).toBe(PROJECT_ID);
+          expect(query).toEqual({
+            limit: 7,
+            cursor: "next_1",
+            chapterNumber: 1,
+            volumeId: VOLUME_ID
+          });
+          return Promise.resolve({ items: [fakeRule], nextCursor: "next_2" });
+        }
+      }
+    });
+    const res = await app.request(
+      `/api/v1/projects/${PROJECT_ID}/rules?limit=7&cursor=next_1&chapter_number=1&volume_id=${VOLUME_ID}`,
+      { headers: readHeaders }
+    );
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      data: [{ id: RULE_ID, volume_id: VOLUME_ID }],
+      page: { cursor: "next_1", next_cursor: "next_2", limit: 7, has_more: true }
+    });
+  });
+
+  it.each([
+    ["chapter_number=0", "非法章节号"],
+    ["chapter_number=1.5", "小数章节号"],
+    ["volume_id=not-a-uuid", "非法卷 UUID"]
+  ])("GET /projects/{id}/rules %s → 400 request.validation_failed（%s）", async (query) => {
+    const app = buildApp();
+    const res = await app.request(`/api/v1/projects/${PROJECT_ID}/rules?${query}`, {
+      headers: readHeaders
+    });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error_code: "request.validation_failed" });
+  });
+
+  it("PATCH /rules/{id} 无幂等头也可更新，且只映射可变字段", async () => {
+    const updated = { ...fakeRule, detailedOutline: "新细纲", revision: 2 };
+    const app = buildApp({
+      rule: {
+        patchRule: (_ctx, _requestContext, command) => {
+          expect(command).toEqual({ ruleId: RULE_ID, revision: 1, detailedOutline: "新细纲" });
+          return Promise.resolve(updated);
+        }
+      }
+    });
+    const res = await app.request(`/api/v1/rules/${RULE_ID}`, {
+      method: "PATCH",
+      headers: writeHeaders(),
+      body: JSON.stringify({ revision: 1, detailed_outline: "新细纲" })
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      data: { id: RULE_ID, detailed_outline: "新细纲", revision: 2 }
+    });
+  });
+
+  it("PATCH /rules/{id} revision 冲突 → 409 + 完整 RuleResource current", async () => {
+    const current = {
+      id: RULE_ID,
+      project_id: PROJECT_ID,
+      volume_id: VOLUME_ID,
+      chapter_number: 1,
+      detailed_outline: fakeRule.detailedOutline,
+      writing_constraints: fakeRule.writingConstraints,
+      hook_design: fakeRule.hookDesign,
+      revision: 1
+    };
+    const app = buildApp({
+      rule: {
+        patchRule: () =>
+          Promise.reject(
+            new ConflictDomainError("rule.revision_conflict", current, {
+              params: { rule_id: RULE_ID, expected_revision: 2, actual_revision: 1 }
+            })
+          )
+      }
+    });
+    const res = await app.request(`/api/v1/rules/${RULE_ID}`, {
+      method: "PATCH",
+      headers: writeHeaders(),
+      body: JSON.stringify({ revision: 2 })
+    });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({
+      error_code: "rule.revision_conflict",
+      params: { rule_id: RULE_ID, expected_revision: 2, actual_revision: 1 },
+      current
+    });
+  });
+
+  it("PATCH /rules/{id} 非法 UUID → rule.not_found，params 使用 wire snake_case", async () => {
+    const app = buildApp();
+    const res = await app.request("/api/v1/rules/not-a-uuid", {
+      method: "PATCH",
+      headers: writeHeaders(),
+      body: JSON.stringify({ revision: 1 })
+    });
+    expect(res.status).toBe(404);
+    expect(await res.json()).toMatchObject({
+      error_code: "rule.not_found",
+      params: { rule_id: "not-a-uuid" }
+    });
+  });
+
+  it("PATCH /rules/{id} 禁止更改 volume_id/chapter_number", async () => {
+    const app = buildApp();
+    const res = await app.request(`/api/v1/rules/${RULE_ID}`, {
+      method: "PATCH",
+      headers: writeHeaders(),
+      body: JSON.stringify({ revision: 1, volume_id: VOLUME_ID, chapter_number: 2 })
     });
     expect(res.status).toBe(400);
     expect(await res.json()).toMatchObject({ error_code: "request.validation_failed" });

@@ -1,0 +1,59 @@
+/**
+ * Rule DTO（wire，snake_case）。
+ * 对齐 `docs/backend/api/m1-api-contract.md §7.4 / §8.3`。
+ *
+ * `volume_id` 只允许在 create 命令边界省略或传 null，表示由服务端解析项目的真实默认卷；
+ * RuleResource 始终返回已解析并持久化的非空 UUID。
+ */
+import { z } from "zod";
+
+import { UuidSchema } from "./common.ts";
+import { createBoundedJsonObjectSchema } from "./json-object.ts";
+
+const RevisionSchema = z.number().int().min(1).max(2_147_483_647);
+const ChapterNumberSchema = z.number().int().min(1).max(100_000);
+const JsonObjectSchema = z.record(z.string(), z.unknown());
+const WritingConstraintsSchema = createBoundedJsonObjectSchema(32 * 1024);
+const HookDesignSchema = createBoundedJsonObjectSchema(16 * 1024);
+
+export const RuleCreateRequestSchema = z
+  .object({
+    chapter_number: ChapterNumberSchema,
+    volume_id: UuidSchema.nullable().optional(),
+    detailed_outline: z.string().max(20_000),
+    writing_constraints: WritingConstraintsSchema.optional().default({}),
+    hook_design: HookDesignSchema.optional().default({})
+  })
+  .strict();
+export type RuleCreateRequest = z.infer<typeof RuleCreateRequestSchema>;
+
+export const RulePatchRequestSchema = z
+  .object({
+    revision: RevisionSchema,
+    detailed_outline: z.string().max(20_000).optional(),
+    writing_constraints: WritingConstraintsSchema.optional(),
+    hook_design: HookDesignSchema.optional()
+  })
+  .strict();
+export type RulePatchRequest = z.infer<typeof RulePatchRequestSchema>;
+
+export const RuleResourceSchema = z.object({
+  id: UuidSchema,
+  project_id: UuidSchema,
+  volume_id: UuidSchema,
+  chapter_number: ChapterNumberSchema,
+  detailed_outline: z.string().max(20_000),
+  writing_constraints: JsonObjectSchema,
+  hook_design: JsonObjectSchema,
+  revision: RevisionSchema
+});
+export type RuleResource = z.infer<typeof RuleResourceSchema>;
+
+// GET /projects/{project_id}/rules 的可选业务过滤；cursor / limit 由通用分页 helper 处理。
+export const RuleListFiltersSchema = z
+  .object({
+    chapter_number: ChapterNumberSchema.optional(),
+    volume_id: UuidSchema.optional()
+  })
+  .strict();
+export type RuleListFilters = z.infer<typeof RuleListFiltersSchema>;

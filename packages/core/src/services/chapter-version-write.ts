@@ -217,7 +217,12 @@ export function createChapterOp(
   opts: CommandContext
 ): Promise<IdempotentOutcome<ChapterRecord>> {
   const chapterId = createUuidV7();
-  const requestHash = computeRequestHash(opts.operationType, command);
+  // volume_id / rule_id 的缺省与 null 均是同一 API 语义，必须在幂等 hash 前归一化。
+  const requestHash = computeRequestHash(opts.operationType, {
+    ...command,
+    volumeId: command.volumeId ?? null,
+    ruleId: command.ruleId ?? null
+  });
   return deps.withIdempotentUnitOfWork(
     ctx,
     {
@@ -235,13 +240,42 @@ export function createChapterOp(
       if (project?.deletedAt !== null) {
         throw new DomainError("project.not_found", { params: { project_id: command.projectId } });
       }
+      const useDefaultVolume = command.volumeId === undefined || command.volumeId === null;
+      const volume = useDefaultVolume
+        ? await tx.volumes.findDefaultByProject(command.projectId)
+        : await tx.volumes.findActiveById(command.volumeId);
+      if (volume === null && useDefaultVolume) {
+        throw new DomainError("system.unknown", {
+          message: `项目 ${command.projectId} 缺少 active 默认卷，违反项目创建/迁移不变量`
+        });
+      }
+      if (volume?.projectId !== command.projectId) {
+        throw new DomainError("volume.not_found", {
+          params: {
+            project_id: command.projectId,
+            volume_id: command.volumeId ?? null
+          }
+        });
+      }
+
+      const ruleId = command.ruleId ?? null;
+      if (ruleId !== null) {
+        const rule = await tx.rules.findRuleById(ruleId);
+        if (
+          rule?.projectId !== command.projectId ||
+          rule.chapterNumber !== command.chapterNumber ||
+          rule.volumeId !== volume.id
+        ) {
+          throw new DomainError("rule.not_found", { params: { rule_id: ruleId } });
+        }
+      }
       let chapter: ChapterRecord;
       try {
         chapter = await tx.chapters.insertChapter({
           id: chapterId,
           tenantId: ctx.tenantId,
           projectId: command.projectId,
-          volumeId: command.volumeId ?? null,
+          volumeId: volume.id,
           chapterNumber: command.chapterNumber,
           title: command.title
         });
@@ -256,10 +290,18 @@ export function createChapterOp(
         tenantId: ctx.tenantId,
         projectId: command.projectId,
         kind: "chapter.created",
+        kindVersion: 2,
         actorType: "user",
         actorId: ctx.userId,
         entityRef: { kind: "chapter", id: chapterId },
-        payload: { title: command.title, chapter_number: command.chapterNumber },
+        payload: {
+          chapter_id: chapterId,
+          project_id: command.projectId,
+          volume_id: volume.id,
+          rule_id: ruleId,
+          chapter_number: command.chapterNumber,
+          title: command.title
+        },
         traceId: requestContext.traceId
       });
       return chapter;

@@ -44,7 +44,9 @@ import type {
   PublishChapterCommand,
   RequestContext,
   RevertChapterCommand,
+  RuleId,
   TenantContext,
+  VolumeId,
   WithSystemTransaction,
   WithIdempotentUnitOfWork,
   WithTenantTransaction
@@ -155,6 +157,7 @@ let withSystemTransaction: WithSystemTransaction;
 let withIdempotentUnitOfWork: WithIdempotentUnitOfWork;
 let service: ChapterService;
 let fakeGit: FakeGitStore;
+const defaultVolumeByProject = new Map<ProjectId, VolumeId>();
 
 function testConflictCurrent(code: ChapterConflictErrorCode, chapter: Readonly<ChapterRecord>): unknown {
   return {
@@ -220,20 +223,87 @@ async function seedTenant(): Promise<TenantContext> {
   return { tenantId, userId };
 }
 
-// 章节需先有 project（chapters.project_id FK）；直接经 repo 落项目（本测试聚焦 ChapterService）。
+// 章节需先有 project + 真实默认卷；直接经 repo 落 fixture（本测试聚焦 ChapterService）。
 async function seedProject(ctx: TenantContext): Promise<ProjectId> {
   const id = createUuidV7();
+  const defaultVolumeId = createUuidV7();
   const insert: ProjectInsert = {
     id,
     tenantId: ctx.tenantId,
-    title: `p-${id.slice(0, 8)}`,
+    title: `p-${id}`,
     templateId: "xuanhuan",
     guidanceLevel: "balanced",
     autoAdvance: false,
     monthlyCostLimitMicrounits: 30_000_000,
     gitRepoPath: `repos/${id}`
   };
-  await withTenantTransaction(ctx, (db) => db.projects.insertProject(insert));
+  await withTenantTransaction(ctx, async (db) => {
+    await db.projects.insertProject(insert);
+    await db.volumes.insertVolume({
+      id: defaultVolumeId,
+      tenantId: ctx.tenantId,
+      projectId: id,
+      volumeNumber: 1,
+      title: "第一卷",
+      goal: "",
+      conflict: "",
+      climax: "",
+      hook: "",
+      chapterRange: "[1,100001)",
+      relatedPlotlines: [],
+      metadata: {}
+    });
+  });
+  defaultVolumeByProject.set(id, defaultVolumeId);
+  return id;
+}
+
+function defaultVolumeId(projectId: ProjectId): VolumeId {
+  const volumeId = defaultVolumeByProject.get(projectId);
+  if (volumeId === undefined) throw new Error(`project ${projectId} 缺默认卷 fixture`);
+  return volumeId;
+}
+
+async function seedVolume(ctx: TenantContext, projectId: ProjectId, volumeNumber: number): Promise<VolumeId> {
+  const id = createUuidV7();
+  await withTenantTransaction(ctx, (db) =>
+    db.volumes.insertVolume({
+      id,
+      tenantId: ctx.tenantId,
+      projectId,
+      volumeNumber,
+      title: `第${String(volumeNumber)}卷`,
+      goal: "",
+      conflict: "",
+      climax: "",
+      hook: "",
+      chapterRange: "[1,100001)",
+      relatedPlotlines: [],
+      metadata: {}
+    })
+  );
+  return id;
+}
+
+async function seedRule(
+  ctx: TenantContext,
+  projectId: ProjectId,
+  volumeId: VolumeId,
+  chapterNumber: number
+): Promise<RuleId> {
+  const id = createUuidV7();
+  await withTenantTransaction(ctx, (db) =>
+    db.rules.insertRule({
+      id,
+      tenantId: ctx.tenantId,
+      projectId,
+      volumeId,
+      chapterNumber,
+      detailedOutline: `第${String(chapterNumber)}章细纲`,
+      writingConstraints: { pov: "limited" },
+      hookDesign: { ending: "cliffhanger" }
+    })
+  );
   return id;
 }
 
@@ -391,7 +461,7 @@ async function publishContent(
 }
 
 describe("A.08 ChapterService 真 PG", () => {
-  it("createChapter 首次落库 + 同 key 同 hash 重放命中", async () => {
+  it("createChapter 首次缺省落库 + 同 key 用显式 null 重放命中", async () => {
     const ctx = await seedTenant();
     const projectId = await seedProject(ctx);
     const opts = mkOpts("chapter.create");
@@ -400,9 +470,15 @@ describe("A.08 ChapterService 真 PG", () => {
     if (out1.replayed) throw new Error("期望首次执行（replayed=false）");
     expect(out1.result.chapterNumber).toBe(1);
     expect(out1.result.projectId).toBe(projectId);
+    expect(out1.result.volumeId).toBe(defaultVolumeId(projectId));
     expect(out1.result.status).toBe("BACKLOG");
 
-    const out2 = await service.createChapter(ctx, mkReq(), mkCmd(projectId, 1, "第一章"), opts);
+    const out2 = await service.createChapter(
+      ctx,
+      mkReq(),
+      { ...mkCmd(projectId, 1, "第一章"), volumeId: null, ruleId: null },
+      opts
+    );
     expect(out2.replayed).toBe(true);
     if (out2.replayed) {
       expect(out2.responseStatus).toBe(201);
@@ -410,6 +486,137 @@ describe("A.08 ChapterService 真 PG", () => {
     }
     const page = await service.listChapters(ctx, projectId, { limit: 50 });
     expect(page.items.length).toBe(1);
+
+    const createdEvents = await withTenantTransaction(ctx, (db) =>
+      db.eventStore.list({ entityRef: { kind: "chapter", id: out1.result.id }, limit: 10 })
+    );
+    expect(createdEvents).toHaveLength(1);
+    expect(createdEvents[0]).toMatchObject({
+      kind: "chapter.created",
+      kindVersion: 2,
+      payload: {
+        chapter_id: out1.result.id,
+        project_id: projectId,
+        volume_id: defaultVolumeId(projectId),
+        rule_id: null,
+        chapter_number: 1,
+        title: "第一章"
+      }
+    });
+  });
+
+  it("createChapter：缺省/null 解析真实默认卷，显式卷原样落库，跨项目卷 → volume.not_found", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const otherProjectId = await seedProject(ctx);
+    const explicitVolumeId = await seedVolume(ctx, projectId, 2);
+
+    const omitted = await service.createChapter(
+      ctx,
+      mkReq(),
+      mkCmd(projectId, 1, "缺省卷"),
+      mkOpts("chapter.create")
+    );
+    const explicitNull = await service.createChapter(
+      ctx,
+      mkReq(),
+      { ...mkCmd(projectId, 2, "空卷"), volumeId: null },
+      mkOpts("chapter.create")
+    );
+    const explicit = await service.createChapter(
+      ctx,
+      mkReq(),
+      { ...mkCmd(projectId, 3, "第二卷"), volumeId: explicitVolumeId },
+      mkOpts("chapter.create")
+    );
+    if (omitted.replayed || explicitNull.replayed || explicit.replayed) {
+      throw new Error("均应首次执行");
+    }
+    expect(omitted.result.volumeId).toBe(defaultVolumeId(projectId));
+    expect(explicitNull.result.volumeId).toBe(defaultVolumeId(projectId));
+    expect(explicit.result.volumeId).toBe(explicitVolumeId);
+
+    const foreignVolumeId = defaultVolumeId(otherProjectId);
+    await expect(
+      service.createChapter(
+        ctx,
+        mkReq(),
+        { ...mkCmd(projectId, 4, "错卷"), volumeId: foreignVolumeId },
+        mkOpts("chapter.create")
+      )
+    ).rejects.toMatchObject({
+      code: "volume.not_found",
+      httpStatus: 404,
+      params: { project_id: projectId, volume_id: foreignVolumeId }
+    });
+  });
+
+  it("createChapter：合法 rule 进入 v2 事件；跨章/跨卷/跨项目 rule 均 → rule.not_found", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const volumeId = defaultVolumeId(projectId);
+    const validRuleId = await seedRule(ctx, projectId, volumeId, 10);
+
+    const valid = await service.createChapter(
+      ctx,
+      mkReq(),
+      { ...mkCmd(projectId, 10, "合法规则"), ruleId: validRuleId },
+      mkOpts("chapter.create")
+    );
+    if (valid.replayed) throw new Error("应首次执行");
+    const createdPayload = await latestEventPayload(ctx, valid.result.id, "chapter.created");
+    expect(createdPayload).toEqual({
+      chapter_id: valid.result.id,
+      project_id: projectId,
+      volume_id: volumeId,
+      rule_id: validRuleId,
+      chapter_number: 10,
+      title: "合法规则"
+    });
+
+    const wrongChapterRuleId = await seedRule(ctx, projectId, volumeId, 11);
+    await expect(
+      service.createChapter(
+        ctx,
+        mkReq(),
+        { ...mkCmd(projectId, 12, "错章规则"), ruleId: wrongChapterRuleId },
+        mkOpts("chapter.create")
+      )
+    ).rejects.toMatchObject({
+      code: "rule.not_found",
+      httpStatus: 404,
+      params: { rule_id: wrongChapterRuleId }
+    });
+
+    const secondVolumeId = await seedVolume(ctx, projectId, 2);
+    const wrongVolumeRuleId = await seedRule(ctx, projectId, secondVolumeId, 13);
+    await expect(
+      service.createChapter(
+        ctx,
+        mkReq(),
+        { ...mkCmd(projectId, 13, "错卷规则"), ruleId: wrongVolumeRuleId },
+        mkOpts("chapter.create")
+      )
+    ).rejects.toMatchObject({
+      code: "rule.not_found",
+      httpStatus: 404,
+      params: { rule_id: wrongVolumeRuleId }
+    });
+
+    const otherProjectId = await seedProject(ctx);
+    const wrongProjectRuleId = await seedRule(ctx, otherProjectId, defaultVolumeId(otherProjectId), 14);
+    await expect(
+      service.createChapter(
+        ctx,
+        mkReq(),
+        { ...mkCmd(projectId, 14, "错项目规则"), ruleId: wrongProjectRuleId },
+        mkOpts("chapter.create")
+      )
+    ).rejects.toMatchObject({
+      code: "rule.not_found",
+      httpStatus: 404,
+      params: { rule_id: wrongProjectRuleId }
+    });
   });
 
   it("createChapter：父项目不存在 / 跨租户 → project.not_found（不落库）", async () => {

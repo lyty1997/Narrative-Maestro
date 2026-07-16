@@ -4,7 +4,7 @@
  */
 import { Hono } from "hono";
 
-import type { AuthService, ChapterService, ProjectService } from "@narrative-maestro/core";
+import type { AuthService, ChapterService, ProjectService, RuleService } from "@narrative-maestro/core";
 
 import type { AppConfig } from "./config/env.ts";
 import { authBoundary } from "./middleware/auth-boundary.ts";
@@ -14,12 +14,14 @@ import { requestContext } from "./middleware/request-context.ts";
 import { createAuthLifecycleRoutes, createAuthMeRoutes } from "./routes/auth.ts";
 import { createChapterRoutes } from "./routes/chapters.ts";
 import { createProjectRoutes } from "./routes/projects.ts";
+import { createRuleRoutes } from "./routes/rules.ts";
 import type { AppEnv } from "./types.ts";
 
 export interface AppDeps {
   readonly authService: AuthService;
   readonly projectService: ProjectService;
   readonly chapterService: ChapterService;
+  readonly ruleService: RuleService;
   readonly config: Readonly<AppConfig>;
 }
 
@@ -40,6 +42,7 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
   app.route("/api/v1/auth", createAuthMeRoutes());
   app.route("/api/v1/projects", createProjectRoutes(deps));
   app.route("/api/v1/chapters", createChapterRoutes(deps));
+  app.route("/api/v1/rules", createRuleRoutes(deps));
 
   // healthz 保持裸 { ok, service }（基础设施健康检查，不走业务 envelope、不经 auth）。
   app.get("/healthz", (c) => c.json({ ok: true, service: "narrative-maestro-api" }));

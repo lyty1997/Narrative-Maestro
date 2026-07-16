@@ -23,9 +23,11 @@ import {
   llmUsageEvents,
   projects,
   quotaMonthlyBuckets,
+  rules,
   tenantMembers,
   tenants,
-  users
+  users,
+  volumes
 } from "../../packages/core/src/db/schema.ts";
 
 // core Repository 触及的全部表（Drizzle 镜像 vs 真 PG 比对范围）。
@@ -34,6 +36,8 @@ const TABLES: readonly Table[] = [
   tenants,
   tenantMembers,
   projects,
+  volumes,
+  rules,
   chapters,
   chapterVersions,
   eventStore,

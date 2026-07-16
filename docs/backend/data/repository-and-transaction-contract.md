@@ -50,11 +50,14 @@ packages/core/src/
 │   ├── idempotency-repository.ts
 │   ├── tenant-repository.ts
 │   ├── project-repository.ts
+│   ├── volume-repository.ts
+│   ├── rule-repository.ts
 │   ├── chapter-repository.ts
 │   ├── usage-repository.ts
 │   └── eventstore-repository.ts
 └── services/
     ├── project-service.ts        # 创建项目 + Gitea + EventStore + 幂等
+    ├── rule-service.ts           # Rule 创建 / 列表 / revision PATCH
     ├── chapter-service.ts
     ├── auth-service.ts           # ensureDefaultTenant
     └── unit-of-work.ts           # 组合事务 / 幂等 / repository factory
@@ -313,9 +316,28 @@ interface ChapterVersionRepository {
 - `findByGitRef`：按 `(chapterId, gitRef)` 取版本行（RLS 限本租户），用于无变化短路与自愈判定。
 - `listVersions`：游标分页，排序 `created_at DESC, git_ref DESC`（对齐 `m1-api-contract §1.5`）；`source`/`createdByUserId`/`gitRef`/`createdAt` 为权威字段，commit message 由 service 层向 Gitea 取后拼装（见 publish-spec §5）。
 
-#### keyset 游标健壮性约定（三列表 repo 统一，#27）
+### 6.3a VolumeRepository / RuleRepository
 
-- **解码翻译**：project / chapter / chapter-version 三个列表 repo 统一经 `decodeAndParseCursor(cursor, schema)` 解码，把三类「非法游标」翻成 `DomainError('request.invalid_cursor')`（400）而非裸抛：① 字符集合法但内容非 JSON 的串（`JSON.parse` 抛 `SyntaxError`）；② 把 A 列表游标回传 B 列表（跨列表 / 缺字段，zod 校验失败）；③ 形状正确但字段值不满足排序键数据库值域——章节号须是 PG `integer` 范围内正整数；时间戳除 ISO 校验外须排除 PG `timestamptz` 不接受的 year 0000；text 次级键须排除 PG text 不接受的 NUL。若不翻译，前两类及值级校验缺口都可能越过 DomainError/AppError 边界 → 全局 `onError` 吞成 `system.unknown`(500)，把「客户端传坏游标」误报成服务器错误（对齐 `m1-api-contract §1.4/§1.5.1`）。`route-helpers.parsePageQuery` 仅校验 base64url 字符集，不做 JSON / schema 校验，故翻译落在 repo 解码点。
+```typescript
+interface VolumeRepository {
+  findActiveById(volumeId: VolumeId): Promise<VolumeRecord | null>;
+  findDefaultByProject(projectId: ProjectId): Promise<VolumeRecord | null>; // active volume_number=1
+  insertVolume(input: VolumeInsert): Promise<VolumeRecord>;
+}
+
+interface RuleRepository {
+  listRules(projectId: ProjectId, input: { cursor?: Cursor; limit: number; chapterNumber?: number; volumeId?: VolumeId }): Promise<RuleRecordPage>;
+  findRuleById(ruleId: RuleId): Promise<RuleRecord | null>;
+  insertRule(input: RuleInsert): Promise<RuleRecord>;
+  updateRule(input: RuleRevisionPatch): Promise<RuleRecord | null>;
+}
+```
+
+两个 Repository 仍只返回 tenant transaction 内可见且未软删的记录。service 负责断言 Volume 与 Project 的归属，以及 Rule 与 Chapter 的 project/chapter/volume 四元组一致性；显式资源不符分别折叠为 `volume.not_found` / `rule.not_found`。Rules 列表按 `(chapter_number ASC, id ASC)` keyset；cursor 解码和值域错误统一翻译成 `request.invalid_cursor`。`updateRule` 只允许改 `detailedOutline` / `writingConstraints` / `hookDesign`，并在同一条 UPDATE 内校验 expected revision、实际变化后 `revision = revision + 1`；无实际变化不更新行。
+
+#### keyset 游标健壮性约定（列表 repo 统一，#27）
+
+- **解码翻译**：project / chapter / rule / chapter-version 列表 repo 统一经 `decodeAndParseCursor(cursor, schema)` 解码，把三类「非法游标」翻成 `DomainError('request.invalid_cursor')`（400）而非裸抛：① 字符集合法但内容非 JSON 的串（`JSON.parse` 抛 `SyntaxError`）；② 把 A 列表游标回传 B 列表（跨列表 / 缺字段，zod 校验失败）；③ 形状正确但字段值不满足排序键数据库值域——章节号须是 PG `integer` 范围内正整数；时间戳除 ISO 校验外须排除 PG `timestamptz` 不接受的 year 0000；text 次级键须排除 PG text 不接受的 NUL。若不翻译，前两类及值级校验缺口都可能越过 DomainError/AppError 边界 → 全局 `onError` 吞成 `system.unknown`(500)，把「客户端传坏游标」误报成服务器错误（对齐 `m1-api-contract §1.4/§1.5.1`）。`route-helpers.parsePageQuery` 仅校验 base64url 字符集，不做 JSON / schema 校验，故翻译落在 repo 解码点。
 - **时间戳游标毫秒精度**：以 `(updated_at|created_at, 次级键)` 为 keyset 的列表（`listProjects` / `listVersions`），游标时间戳来自 JS `Date.toISOString()`（毫秒精度），而 PG 列存微秒——keyset 行值比较与 ORDER BY **两侧都用 `date_trunc('milliseconds', …)`** 对齐到毫秒，否则同毫秒不同微秒的行（µs > 游标 ms）会被整组判「不小于游标」漏翻（跳页）。`listChapters` 以整数 `chapter_number` 为游标，无此问题。
 
 ### 6.4 UsageRepository
@@ -395,7 +417,7 @@ M1 processing 超时默认 15 分钟；`writer.generate` 可设 60 分钟。超�
 sha256(operationType + canonical_json(command_input))
 ```
 
-`command_input` 已含全部资源标识（path 参数已并入强类型 command 字段，如 `chapter.create` 的 `projectId`、`chapter.publish` 的 `chapterId`）与 body，无需单独的 route 字符串。不纳入 hash：`X-Trace-Id`、`X-Request-Id`、`X-CSRF-Token`、cookie、`Idempotency-Key`。
+`command_input` 已含全部资源标识（path 参数已并入强类型 command 字段，如 `chapter.create` 的 `projectId`、`chapter.publish` 的 `chapterId`）与 body，无需单独的 route 字符串。API 声明为同义的输入必须先归一化再 hash：`rule.create.volume_id` 省略/`null` 均归一为 `null`；`chapter.create.volume_id` 与 `rule_id` 同理。不纳入 hash：`X-Trace-Id`、`X-Request-Id`、`X-CSRF-Token`、cookie、`Idempotency-Key`。
 
 ### 7.2 普通 PG 写操作
 
@@ -485,7 +507,7 @@ type OperationType =
   | "director.message.create"
   | "project.stage.advance"
   | "outline.update"
-  | "rule.update";
+  | "rule.create";
 
 interface CommandContext {
   operationType: OperationType; // 业务操作标识；唯一约束与 request_hash 的权威来源
@@ -507,7 +529,7 @@ interface CommandContext {
 
 1. 生成 `project_id`（UUIDv7）与确定性 `git_repo_path = repos/{project_id}`（纯计算，不需调外部）。
 2. 调 `withIdempotentUnitOfWork(ctx, opts, fn)`；`opts` 由 service 组装：`requestHash = computeRequestHash("project.create", command)`、`successStatus = 201`、`resourceType = "project"`、`resourceId = project_id`、`toSnapshot`（domain→wire 序列化器，构造期注入，core 不 import wire DTO）。
-3. UoW `externalEffect` 钩子（tx1 提交后、tx2 前）执行 ① `gitRepoProvisioner.createRepo({ gitRepoPath })`（跨存储外部副作用）；tx2 回调 `fn` 内按序 ② `insertProject` → ③ append EventStore `project.created`。`markSucceeded` 在同一 tx2 由 UoW 完成。（A.11-P1 把建仓从 tx2 内上移到钩子，见 `chapter-publish-spec §3.4`。）
+3. UoW `externalEffect` 钩子（tx1 提交后、tx2 前）执行 ① `gitRepoProvisioner.createRepo({ gitRepoPath })`（跨存储外部副作用）；tx2 回调 `fn` 内按序 ② `insertProject` → ③ `insertVolume` 创建项目专属默认卷（`volume_number=1`、`title=第一卷`、`chapter_range=[1,100001)`）→ ④ append `project.created` 与 `volume.created`。`markSucceeded` 在同一 tx2 由 UoW 完成；默认卷失败必须连项目一起回滚。（A.11-P1 把建仓从 tx2 内上移到钩子，见 `chapter-publish-spec §3.4`。）
 4. 返回 `IdempotentOutcome<ProjectRecord>`；apps/api 据 `replayed` 分流（首次 domain→wire 映射剔除内部 `git_repo_path`，重放直接用 snapshot）。
 
 **跨存储顺序与幂等（§1.3b / §7.3）**：tx1（begin）已先于钩子独立提交 `processing` 幂等行，故 `createRepo` 这个外部副作用发生在「幂等行已持久化」之后，满足"先持久化幂等行、再做副作用"。A.11-P1 已把建仓从 tx2 内上移到 tx1 与 tx2 之间的 `externalEffect` 钩子（扩展了 UoW helper），PG 业务事务**不再**在 Gitea HTTP 往返期间持有连接。**`createRepo` 幂等**（create-or-get）：钩子建仓成功后若 tx2 `insertProject`/append 失败回滚，Gitea 仓会留作孤儿——**retryable** 失败由同 key+hash 重试 reclaim → 重跑钩子 → `createRepo` 复用同仓（故必须可重复调用不报错）；**final** 失败（如 `title_conflict`，同 key 重放不再跑钩子）则由注入的 `compensateExternalEffect` → `deleteRepo` best-effort 同步删仓回收（#10，见 `chapter-publish-spec §3.2 / §3.4`）。`deleteRepo` 幂等：仓不存在（404）视为已删。
@@ -521,9 +543,15 @@ interface CommandContext {
 职责（同样走 `withIdempotentUnitOfWork` → 返回 `IdempotentOutcome<ChapterRecord>`，`successStatus=201` / `resourceType="chapter"`）：
 
 1. 校验项目属于当前 tenant：`fn` 内 `findProjectById(projectId)` 命中 null（RLS + service 双保险）→ `DomainError("project.not_found")`。
-2. tx2 内写 `chapters`、append EventStore `chapter.created`。章节号唯一由 `chapters_tenant_project_number_active_idx` 强制：`insertChapter` 命中 23505 → `RepositoryConflictError("chapter.number_conflict")`；service 转 `DomainError("chapter.number_conflict", { params:{ chapter_number } })`（final）→ UoW `markFailedFinal`。
+2. `volumeId` 缺省/null 时用 `findDefaultByProject` 解析 active `volume_number=1`；显式 ID 用 `findActiveById` 并断言同 project。不命中统一 `volume.not_found`，不得把 null/哨兵写入章节行。
+3. `ruleId` 非空时查 active Rule，并断言同 tenant、project、chapterNumber 与上一步真实 volumeId；任一不符统一 `rule.not_found`。null/缺省表示本次不作 Rule 断言。
+4. tx2 内写 `chapters`、append 含真实 `volume_id` 与精确 `rule_id`（或 null）的 EventStore `chapter.created`。章节号唯一由 `chapters_tenant_project_number_idx` 强制：`insertChapter` 命中 23505 → `RepositoryConflictError("chapter.number_conflict")`；service 转 `DomainError("chapter.number_conflict", { params:{ chapter_number } })`（final）→ UoW `markFailedFinal`。
 
-> 📌 `ruleId` 校验顺延：契约本意是「`ruleId` 存在时校验规则属本租户，否则 `rule.not_found`」，但 A.05 未建 `RuleRepository`（rules 表无对应仓）。本切片 `createChapter` 接受 `ruleId` 但**不校验**（M1 测试与主路径 `ruleId=null`）；`rule.not_found` 校验随 RuleRepository 落地后补。
+### 8.2a RuleService
+
+- `createRule` 使用 `operationType="rule.create"`、201 成功语义和 Rule wire snapshot；先校验 active Project，再按与 Chapter 相同规则解析真实 Volume。`insertRule` 的 `(tenant_id, project_id, chapter_number) WHERE deleted_at IS NULL` 唯一冲突翻译为 final `rule.chapter_conflict`；Rule 与 `rules.created`、幂等成功快照同事务。
+- `listRules` 先验证 active Project，再调用 cursor Repository；GET 不产事件。
+- `patchRule` 直接走 `withTenantTransaction`，不经过幂等 UoW。仅三个内容字段可改；revision 不匹配必须抛 `new ConflictDomainError("rule.revision_conflict", currentRuleResource, { params: { rule_id, expected_revision, actual_revision } })`。实际字段无变化时返回当前记录且不加 revision/不 append；有变化时 UPDATE 与 `rules.updated` 同事务。
 
 ### 8.3 ChapterService.publish
 
@@ -618,6 +646,9 @@ M1.A.05 / M1.A.06 完成前至少覆盖：
 | `processing` 并发检测                    | 并发 retry 返回 `request.idempotency_in_progress`。       |
 | `failed_retryable` 可重试                | 同 key + 同 hash 可以再次进入 processing。                |
 | 创建项目跨存储失败恢复                   | Gitea 成功 PG 失败后，重试不创建第二个 repo。             |
+| 项目默认卷原子创建 / 旧数据回填          | 每项目恰有 active volume 1；项目与默认卷同成败；Chapter volume_id 非空且有 FK。 |
+| Rule 创建 / 列表 / revision PATCH        | 真 PG 覆盖 create replay、chapter 冲突、keyset、无变化不增 revision、PATCH 409 current。 |
+| Chapter 的 Volume / Rule 断言            | 默认卷解析成功；显式跨 tenant/project/deleted 卷与错 chapter/volume Rule 均按稳定 404 拒绝。 |
 | handler 不直接访问 DB                    | lint 或结构测试约束 apps/api routes 不 import db client。 |
 
 测试 fixture 可以使用 `withSystemTransaction` 创建用户 / tenant，但业务行为测试必须走 `withTenantTransaction` 或 HTTP API。

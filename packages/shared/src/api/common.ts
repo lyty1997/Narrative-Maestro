@@ -78,7 +78,7 @@ export const OperationTypeSchema = z.enum([
   "director.message.create",
   "project.stage.advance",
   "outline.update",
-  "rule.update"
+  "rule.create"
 ]);
 export type OperationType = z.infer<typeof OperationTypeSchema>;
 

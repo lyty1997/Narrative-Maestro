@@ -134,6 +134,9 @@ jobs:
           pnpm db:roles
           pnpm db:check
 
+      - name: Verify 0003 legacy-data upgrade and rollback
+        run: bash scripts/test-migration-0003.sh
+
       - name: Run PG integration matrix
         run: pnpm test:db
 

@@ -18,8 +18,10 @@ import type { ChapterVersionRepository } from "../repositories/chapter-version-r
 import type { EventStoreRepository } from "../repositories/eventstore-repository.ts";
 import type { IdempotencyRepository } from "../repositories/idempotency-repository.ts";
 import type { ProjectRepository } from "../repositories/project-repository.ts";
+import type { RuleRepository } from "../repositories/rule-repository.ts";
 import type { TenantRepository } from "../repositories/tenant-repository.ts";
 import type { UsageRepository } from "../repositories/usage-repository.ts";
+import type { VolumeRepository } from "../repositories/volume-repository.ts";
 import type { DbClient } from "./client.ts";
 import { setTenantSession } from "./raw-sql.ts";
 import * as schema from "./schema.ts";
@@ -27,6 +29,8 @@ import * as schema from "./schema.ts";
 // 绑定到单一事务 + RLS ctx 的 Repository 工厂（§5.2）。
 export interface TenantDb {
   projects: ProjectRepository;
+  volumes: VolumeRepository;
+  rules: RuleRepository;
   chapters: ChapterRepository;
   // chapter_versions 台账（A.11）：与 chapters 同租户事务内写，append chapter.published 同事务原子（§7.2）。
   chapterVersions: ChapterVersionRepository;

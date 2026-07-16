@@ -84,7 +84,7 @@ Phase 1 事件 kind 以本节为准；当前约 45 种 kind。
 
 | kind | 触发 | payload 概览 |
 |---|---|---|
-| `chapter.created` | 创建章节元数据 | `{ chapter_id, chapter_number, title, rule_id?, volume_id? }` |
+| `chapter.created` | 创建章节元数据 | v2：`{ chapter_id, chapter_number, title, rule_id: uuid|null, volume_id: uuid }`；volume_id 必为解析后的真实卷 ID |
 | `chapter.metadata_updated` | PATCH chapters 元数据（title / summary / story_arc_id 等） | `{ before_revision, after_revision, fields_changed: string[] }` |
 | `chapter.status_changed` | status 切换（如 BACKLOG → DRAFTING） | `{ from_status, to_status, draft_substate? }` |
 | `chapter.draft_autosaved` | L2 服务端草稿 PATCH 成功 | `{ draft_revision, char_count_delta, session_id }`（**不记完整内容** §7） |
@@ -99,8 +99,10 @@ Phase 1 事件 kind 以本节为准；当前约 45 种 kind。
 | kind | payload 概览 |
 |---|---|
 | `outline.node_created` / `outline.node_updated` / `outline.node_deleted` / `outline.node_moved` | `{ before_revision, after_revision, fields_changed?, parent_id?, order_index? }` |
-| `volume.created` / `volume.updated` / `volume.completed` | `{ volume_id, fields_changed }` |
-| `rules.updated` | `{ rules_id, before_revision, after_revision, fields_changed }` |
+| `volume.created` | `{ volume_id, volume_number, title, chapter_range, is_default }`；项目创建时默认卷 `is_default=true` |
+| `volume.updated` / `volume.completed` | `{ volume_id, fields_changed }` |
+| `rules.created` | `{ rule_id, volume_id, chapter_number, detailed_outline, writing_constraints, hook_design, revision }` |
+| `rules.updated` | `{ rule_id, before_revision, after_revision, fields_changed }` |
 | `plotline.created` / `plotline.updated` / `plotline.deleted` | `{ plotline_id, before_revision, after_revision, fields_changed? }` |
 
 ### 4.3 graph.* — 图谱抽取
@@ -176,7 +178,7 @@ Phase 1 事件 kind 以本节为准；当前约 45 种 kind。
 
 | kind | 触发场景 | payload |
 |---|---|---|
-| `project.created` | 创建项目且 Gitea 仓库创建成功 | `{ project_id, template_id, git_repo_path, title }` |
+| `project.created` | 创建项目且 Gitea 仓库创建成功 | v2：`{ project_id, template_id, git_repo_path, title, default_volume_id }` |
 | `project.metadata_updated` | PATCH 项目标题、引导档位、流程开关或项目设置 | `{ before?, after?, fields_changed: string[] }` |
 | `project.stage_advanced` | 用户确认推进项目阶段 | `{ from_status, to_status, user_decision_id? }` |
 | `project.deleted` | 用户删除项目（soft delete） | `{ project_id, deleted_at, reason? }` |
@@ -276,6 +278,12 @@ function deserializeEvent<K extends EventKind>(raw: {
 ```
 
 ### 6.4 Replay 与历史事件兼容
+
+Rules / 默认卷纵切把 `project.created` 与 `chapter.created` 的新写入版本提升为 `kind_version=2`，因为新增字段对新事件是必填而不是“可有可无”的装饰字段：
+
+- `project.created` v1 可能只有 title/template 等旧字段；读取时从 `entity_ref` 取得 project ID，并从当前 `volumes(volume_number=1)` 解析默认卷。v2 必须显式带完整 `project_id/template_id/git_repo_path/title/default_volume_id`。
+- `chapter.created` v1 可能缺 `chapter_id`、`volume_id`、`rule_id`；chapter ID 可由 `entity_ref` 补出，缺 `volume_id` 按该项目迁移后真实默认卷解释，缺 `rule_id` 只表示历史上没有可验证断言。v2 必须显式带非空真实 `volume_id` 与 `rule_id`（无断言时为 null）。
+- migration 不回写 append-only 旧事件，也不为回填状态伪造 `volume.created` / 旧 Rule；历史 replay 按项目默认卷解释缺失字段。只有新项目创建才在同一事务追加 `project.created` v2 + `volume.created` v1，新 Rule 创建 / 更新分别追加 `rules.created` / `rules.updated`。
 
 历史事件 deserialize 失败必须降级处理（不能让一条坏事件阻塞整个 replay）：
 

@@ -8,29 +8,35 @@
  */
 import { Hono } from "hono";
 
-import type { ChapterService, ProjectService } from "@narrative-maestro/core";
+import type { ChapterService, ProjectService, RuleListQuery, RuleService } from "@narrative-maestro/core";
 import type {
   CreateChapterCommand,
   CreateProjectCommand,
+  CreateRuleCommand,
   PatchProjectCommand
 } from "@narrative-maestro/core";
 import {
   ChapterCreateRequestSchema,
   ProjectCreateRequestSchema,
-  ProjectPatchRequestSchema
+  ProjectPatchRequestSchema,
+  RuleCreateRequestSchema,
+  RuleListFiltersSchema
 } from "@narrative-maestro/shared";
 
+import { AppError } from "../lib/app-error.ts";
 import { requireCommandContext } from "../lib/idempotency.ts";
 import { parseJsonBody } from "../lib/parse.ts";
 import { ok, okList, replayResponse } from "../lib/response.ts";
 import { parsePageQuery, requireUuidParam, toPageMeta } from "../lib/route-helpers.ts";
 import { chapterRecordToResource, chapterRecordToSummary } from "../lib/wire/chapter-mapper.ts";
 import { projectRecordToResource, projectRecordToSummary } from "../lib/wire/project-mapper.ts";
+import { ruleRecordToResource } from "../lib/wire/rule-mapper.ts";
 import type { AppEnv } from "../types.ts";
 
 export interface BusinessRouteDeps {
   readonly projectService: ProjectService;
   readonly chapterService: ChapterService;
+  readonly ruleService: RuleService;
 }
 
 export function createProjectRoutes(deps: Readonly<BusinessRouteDeps>): Hono<AppEnv> {
@@ -141,6 +147,53 @@ export function createProjectRoutes(deps: Readonly<BusinessRouteDeps>): Hono<App
     const page = await deps.chapterService.listChapters(ctx, projectId, query);
     const items = page.items.map(chapterRecordToSummary);
     return okList(c, items, toPageMeta(page.nextCursor, query.limit, cursor));
+  });
+
+  // POST /api/v1/projects/{projectId}/rules：建章节规则（幂等，不触发 LLM）。
+  routes.post("/:projectId/rules", async (c) => {
+    const ctx = c.get("tenantContext");
+    const requestContext = c.get("requestContext");
+    const projectId = requireUuidParam(c, "projectId", "project.not_found");
+    const body = await parseJsonBody(c, RuleCreateRequestSchema);
+    const command: CreateRuleCommand = {
+      projectId,
+      chapterNumber: body.chapter_number,
+      detailedOutline: body.detailed_outline,
+      writingConstraints: body.writing_constraints,
+      hookDesign: body.hook_design,
+      ...(body.volume_id !== undefined ? { volumeId: body.volume_id } : {})
+    };
+    const cmdCtx = requireCommandContext(c, "rule.create");
+    const outcome = await deps.ruleService.createRule(ctx, requestContext, command, cmdCtx);
+    if (outcome.replayed) {
+      return replayResponse(c, outcome.responseBody, outcome.responseStatus);
+    }
+    return ok(c, ruleRecordToResource(outcome.result), 201);
+  });
+
+  // GET /api/v1/projects/{projectId}/rules：按 chapter_number / volume_id 可选过滤的 cursor 列表。
+  routes.get("/:projectId/rules", async (c) => {
+    const ctx = c.get("tenantContext");
+    const projectId = requireUuidParam(c, "projectId", "project.not_found");
+    const { query: pageQuery, cursor } = parsePageQuery(c);
+    const rawChapterNumber = c.req.query("chapter_number");
+    const rawVolumeId = c.req.query("volume_id");
+    const filters = RuleListFiltersSchema.safeParse({
+      ...(rawChapterNumber !== undefined ? { chapter_number: Number(rawChapterNumber) } : {}),
+      ...(rawVolumeId !== undefined ? { volume_id: rawVolumeId } : {})
+    });
+    if (!filters.success) {
+      throw new AppError("request.validation_failed", {
+        logMessage: `Rules 列表过滤参数非法：${filters.error.message}`
+      });
+    }
+    const query: RuleListQuery = {
+      ...pageQuery,
+      ...(filters.data.chapter_number !== undefined ? { chapterNumber: filters.data.chapter_number } : {}),
+      ...(filters.data.volume_id !== undefined ? { volumeId: filters.data.volume_id } : {})
+    };
+    const page = await deps.ruleService.listRules(ctx, projectId, query);
+    return okList(c, page.items.map(ruleRecordToResource), toPageMeta(page.nextCursor, query.limit, cursor));
   });
 
   return routes;

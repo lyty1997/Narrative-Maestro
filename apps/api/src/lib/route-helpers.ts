@@ -21,18 +21,19 @@ const CURSOR_RE = /^[A-Za-z0-9_-]{1,2048}$/;
 
 /**
  * 读 path 参数并校验是 UUID；非法 → 直接按「资源不存在」处理（404），避免把非法字符串塞进 uuid 列触发 PG 500。
- * notFoundCode 由调用方按资源种类传入（project.not_found / chapter.not_found）。
+ * notFoundCode 由调用方按资源种类传入；errorParamName 可把内部 camelCase 路由名映射为 wire snake_case。
  */
 export function requireUuidParam(
   c: Context<AppEnv>,
   paramName: string,
-  notFoundCode: "project.not_found" | "chapter.not_found"
+  notFoundCode: "project.not_found" | "chapter.not_found" | "rule.not_found",
+  errorParamName: string = paramName
 ): string {
   // 动态参数名下 Hono 返回 string | undefined；undefined 与非 UUID 一并按「不存在」处理。
   const value = c.req.param(paramName);
   if (value === undefined || !UuidSchema.safeParse(value).success) {
     throw new AppError(notFoundCode, {
-      params: { [paramName]: value ?? "" },
+      params: { [errorParamName]: value ?? "" },
       logMessage: `path 参数 ${paramName} 非 UUID：${value ?? "<undefined>"}`
     });
   }

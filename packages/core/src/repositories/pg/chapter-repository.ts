@@ -59,7 +59,7 @@ export class PgChapterRepository implements ChapterRepository {
           id: input.id,
           tenantId: input.tenantId,
           projectId: input.projectId,
-          volumeId: input.volumeId ?? null,
+          volumeId: input.volumeId,
           chapterNumber: input.chapterNumber,
           title: input.title
         })

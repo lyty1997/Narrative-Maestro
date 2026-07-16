@@ -28,6 +28,7 @@ async function main(): Promise<void> {
     authService: container.authService,
     projectService: container.projectService,
     chapterService: container.chapterService,
+    ruleService: container.ruleService,
     config
   });
   // 端口由 loadAppConfig 经 zod 校验后给出（#46：不再自读 process.env['PORT']，越界/非法在配置校验阶段已 fail-fast）。

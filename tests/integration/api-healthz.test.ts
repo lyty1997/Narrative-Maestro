@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 
 import { test } from "vitest";
 
-import type { AuthService, ChapterService, ProjectService } from "@narrative-maestro/core";
+import type { AuthService, ChapterService, ProjectService, RuleService } from "@narrative-maestro/core";
 
 import { createApp } from "../../apps/api/src/app.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
@@ -32,6 +32,11 @@ const stubChapterService: ChapterService = {
   getVersion: reject,
   diffVersions: reject
 };
+const stubRuleService: RuleService = {
+  createRule: reject,
+  listRules: reject,
+  patchRule: reject
+};
 
 const config = loadAppConfig({ NODE_ENV: "test" });
 
@@ -42,6 +47,7 @@ test("GET /healthz returns the API health contract", async () => {
     authService: stubAuthService,
     projectService: stubProjectService,
     chapterService: stubChapterService,
+    ruleService: stubRuleService,
     config
   });
   const response = await app.request("/healthz");

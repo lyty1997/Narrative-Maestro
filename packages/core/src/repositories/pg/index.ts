@@ -11,12 +11,16 @@ import { PgChapterVersionRepository } from "./chapter-version-repository.ts";
 import { PgEventStoreRepository } from "./eventstore-repository.ts";
 import { PgIdempotencyRepository } from "./idempotency-repository.ts";
 import { PgProjectRepository } from "./project-repository.ts";
+import { PgRuleRepository } from "./rule-repository.ts";
 import { PgTenantRepository } from "./tenant-repository.ts";
 import { PgUsageRepository } from "./usage-repository.ts";
+import { PgVolumeRepository } from "./volume-repository.ts";
 
 export function buildTenantDb(tx: DbTransaction): TenantDb {
   return {
     projects: new PgProjectRepository(tx),
+    volumes: new PgVolumeRepository(tx),
+    rules: new PgRuleRepository(tx),
     chapters: new PgChapterRepository(tx),
     chapterVersions: new PgChapterVersionRepository(tx),
     usage: new PgUsageRepository(tx),
@@ -40,6 +44,8 @@ export { PgChapterVersionRepository } from "./chapter-version-repository.ts";
 export { PgEventStoreRepository } from "./eventstore-repository.ts";
 export { PgIdempotencyRepository } from "./idempotency-repository.ts";
 export { PgProjectRepository } from "./project-repository.ts";
+export { PgRuleRepository } from "./rule-repository.ts";
 export { PgTenantRepository } from "./tenant-repository.ts";
 export { PgUsageRepository } from "./usage-repository.ts";
+export { PgVolumeRepository } from "./volume-repository.ts";
 export { DraftRevisionConflictError, RepositoryConflictError } from "./errors.ts";

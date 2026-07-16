@@ -44,6 +44,7 @@ beforeAll(async () => {
     authService: container.authService,
     projectService: container.projectService,
     chapterService: container.chapterService,
+    ruleService: container.ruleService,
     config
   });
 });

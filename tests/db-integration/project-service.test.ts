@@ -117,6 +117,19 @@ describe("A.08 ProjectService 真 PG", () => {
     expect(out1.result.gitRepoPath).toBe(`repos/${out1.result.id}`);
     expect(createRepo).toHaveBeenCalledOnce();
 
+    const defaultVolume = await withTenantTransaction(ctx, (db) =>
+      db.volumes.findDefaultByProject(out1.result.id)
+    );
+    expect(defaultVolume).toMatchObject({
+      tenantId: ctx.tenantId,
+      projectId: out1.result.id,
+      volumeNumber: 1,
+      title: "第一卷",
+      chapterRange: "[1,100001)",
+      deletedAt: null
+    });
+    if (defaultVolume === null) throw new Error("创建项目必须同事务创建真实默认卷");
+
     // 重放：同 opts（同 key）+ 同 command（同 hash）→ 命中首次快照，fn 不再跑。
     const out2 = await service.createProject(ctx, mkReq(), mkCmd("我的书"), opts);
     expect(out2.replayed).toBe(true);
@@ -127,6 +140,38 @@ describe("A.08 ProjectService 真 PG", () => {
     expect(createRepo).toHaveBeenCalledOnce(); // 仍只 1 次
     const page = await service.listProjects(ctx, { limit: 50 });
     expect(page.items.length).toBe(1);
+
+    // replay 不得重复造默认卷或重复 append 事件；两条创建事件分属 project / volume 流。
+    const projectEvents = await withTenantTransaction(ctx, (db) =>
+      db.eventStore.list({ entityRef: { kind: "project", id: out1.result.id }, limit: 10 })
+    );
+    expect(projectEvents).toHaveLength(1);
+    expect(projectEvents[0]).toMatchObject({
+      kind: "project.created",
+      kindVersion: 2,
+      payload: {
+        project_id: out1.result.id,
+        title: "我的书",
+        template_id: "xuanhuan",
+        git_repo_path: `repos/${out1.result.id}`,
+        default_volume_id: defaultVolume.id
+      }
+    });
+    const volumeEvents = await withTenantTransaction(ctx, (db) =>
+      db.eventStore.list({ entityRef: { kind: "volume", id: defaultVolume.id }, limit: 10 })
+    );
+    expect(volumeEvents).toHaveLength(1);
+    expect(volumeEvents[0]).toMatchObject({
+      kind: "volume.created",
+      kindVersion: 1,
+      payload: {
+        volume_id: defaultVolume.id,
+        volume_number: 1,
+        title: "第一卷",
+        chapter_range: "[1,100001)",
+        is_default: true
+      }
+    });
   });
 
   // A.11-P1（#20）：建仓已从 tx2 回调内上移到 tx1/tx2 之间的外部副作用钩子。验证「钩子失败 → 业务行不落库

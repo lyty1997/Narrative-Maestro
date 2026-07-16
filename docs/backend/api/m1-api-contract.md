@@ -166,6 +166,7 @@ M1 默认 cursor pagination；禁止 offset pagination 暴露给前端，避免�
 |---|---|---|
 | `GET /api/v1/projects` | `updated_at desc, id desc` | `{ v, sort: "updated_at_desc", updated_at, id }` |
 | `GET /api/v1/projects/{project_id}/director/messages` | `created_at desc, id desc` | `{ v, sort: "created_at_desc", created_at, id }` |
+| `GET /api/v1/projects/{project_id}/rules` | `chapter_number asc, id asc` | `{ v, sort: "chapter_number_asc", chapter_number, id }` |
 | `GET /api/v1/projects/{project_id}/chapters` | `chapter_number asc, id asc` | `{ v, sort: "chapter_number_asc", chapter_number, id }` |
 | `GET /api/v1/chapters/{chapter_id}/versions` | `created_at desc, sha desc` | `{ v, sort: "created_at_desc", created_at, sha }` |
 
@@ -200,7 +201,7 @@ M1 默认 cursor pagination；禁止 offset pagination 暴露给前端，避免�
 | `DirectorMessageCreateRequest.content` | trim 后 1-4_000 字符 | Director 对话输入；超过应让用户拆分 |
 | `OutlinePatchRequest.title` | trim 后 1-120 字符 | 大纲节点标题 |
 | `OutlinePatchRequest.body` | 0-20_000 字符 | 大纲正文块，M1 不接超大设定集 |
-| `RulePatchRequest.detailed_outline` | 0-20_000 字符 | 单章细纲 |
+| `RuleCreateRequest.detailed_outline` / `RulePatchRequest.detailed_outline` | 0-20_000 字符 | 单章细纲；create 必须显式提供（允许空字符串），patch 可选 |
 | `DraftPatchRequest.draft_content_temp` | 0-500_000 字符 | L2 临时草稿；正式版本仍走 Gitea |
 | `ChapterPublishRequest.commit_message` / `ChapterRevertRequest.commit_message` | trim 后 1-160 字符 | 走 Gitea commit message；前缀规约见 git-governance |
 | `ReviewReportSummary.issues[].summary` | 1-1_000 字符 | 前端折叠面板摘要 |
@@ -214,8 +215,8 @@ M1 默认 cursor pagination；禁止 offset pagination 暴露给前端，避免�
 | `model_preferences` | JSON object；序列化后不超过 16KB | 项目级模型偏好，M1 只透传受控 key |
 | `style_config` | JSON object；序列化后不超过 16KB | 风格偏好，Stylist 完整使用在 M3 |
 | `OutlinePatchRequest.metadata` | JSON object；序列化后不超过 32KB | 大纲节点自由 metadata |
-| `RulePatchRequest.writing_constraints` | JSON object；序列化后不超过 32KB | 写作约束 |
-| `RulePatchRequest.hook_design` | JSON object；序列化后不超过 16KB | 章节钩子设计 |
+| `RuleCreateRequest.writing_constraints` / `RulePatchRequest.writing_constraints` | JSON object；序列化后不超过 32KB | 写作约束；create 缺省为 `{}` |
+| `RuleCreateRequest.hook_design` / `RulePatchRequest.hook_design` | JSON object；序列化后不超过 16KB | 章节钩子设计；create 缺省为 `{}` |
 
 JSON object 入站必须拒绝 `null`、array 顶层、循环结构（JSON 本身不支持但测试要覆盖）、超过 20 层嵌套的对象。未知字段默认拒绝；确需透传的配置对象用 zod `.passthrough()`，但只允许在上述 JSONB 字段内使用。
 
@@ -666,6 +667,7 @@ M1 认证由**后端自管 session**（方案甲，见 §1.3a）：dev-only 登�
 | Outline | `GET` | `/api/v1/projects/{project_id}/outline` | 大纲树 |
 | Outline | `PATCH` | `/api/v1/outlines/{outline_id}` | 更新大纲节点，revision 乐观锁 |
 | Rules | `GET` | `/api/v1/projects/{project_id}/rules` | 章节细纲 / 写作规则列表 |
+| Rules | `POST` | `/api/v1/projects/{project_id}/rules` | 人工与未来 Director 共用的规则创建入口 |
 | Rules | `PATCH` | `/api/v1/rules/{rule_id}` | 更新规则，revision 乐观锁 |
 | Chapters | `GET` | `/api/v1/projects/{project_id}/chapters` | 章节列表 |
 | Chapters | `POST` | `/api/v1/projects/{project_id}/chapters` | 创建章节 |
@@ -760,7 +762,7 @@ M1 认证由**后端自管 session**（方案甲，见 §1.3a）：dev-only 登�
 
 **Errors**：`project.title_conflict`、`template.not_found`、`auth.csrf_invalid`、`gitea.unavailable`。
 
-**Side effects**：同步创建 Gitea 仓库并写 `projects.git_repo_path`；追加 `project.created` EventStore 事件。Gitea 创建失败时整次创建失败，不留下无仓库项目。`git_repo_path` 是服务端内部字段，API 只返回 `git_repo_ready`。
+**Side effects**：同步创建 Gitea 仓库；随后在同一 PG 事务内写 `projects.git_repo_path`，并创建项目专属的真实默认卷（`volume_number=1`、`title="第一卷"`、初始 `chapter_range=[1,100001)`）；追加 `project.created` 与 `volume.created` EventStore 事件。任一 PG 写入失败则项目与默认卷一起回滚，Gitea 按既有幂等 / 补偿契约处理。`git_repo_path` 是服务端内部字段，API 只返回 `git_repo_ready`。
 
 #### GET `/api/v1/projects/{project_id}`
 
@@ -912,13 +914,45 @@ M1 只支持更新节点文本、标题、同级排序与 metadata；复杂拖�
 
 #### GET `/api/v1/projects/{project_id}/rules`
 
-**Query**：`chapter_number?: number`、`volume_id?: string`。
+**Query**：`cursor?: string`、`limit?: number`（默认 20，最大 100）、`chapter_number?: number`、`volume_id?: string`。
 
-**Response `200`**：列表包裹，`data: RuleResource[]`。
+**Response `200`**：cursor 列表包裹，`data: RuleResource[]`；固定按 `chapter_number asc, id asc` 排序，cursor 形状见 §1.4。
 
 **Errors**：`project.not_found`。
 
+#### POST `/api/v1/projects/{project_id}/rules`
+
+人工编辑器与未来 Director 共用同一创建入口；本接口不触发 LLM，也不推进项目阶段。
+
+**Headers**：`Idempotency-Key: rule.create:<uuidv7>`、`X-CSRF-Token`。
+
+**Request**：`RuleCreateRequest`
+
+```json
+{
+  "chapter_number": 1,
+  "volume_id": null,
+  "detailed_outline": "本章写主角第一次发现边军粮仓被侵吞。",
+  "writing_constraints": {
+    "pov": "third_person_limited"
+  },
+  "hook_design": {
+    "ending_hook": "粮仓账册缺了一页"
+  }
+}
+```
+
+`volume_id` 省略或为 `null` 时，服务端解析当前项目 active `volume_number=1` 的真实默认卷；响应和落库均返回 / 保存该 UUID，绝不保存 `null` 或哨兵字面量。显式 UUID 必须属于当前 tenant/project 且未软删。
+
+**Response `201`**：`RuleResource`。
+
+**Errors**：`project.not_found`、`volume.not_found`、`rule.chapter_conflict`。
+
+**Side effects**：在同一 PG 事务内写 `rules`、追加 `rules.created`，并冻结幂等成功快照。同一项目同一 `chapter_number` 只能存在一条未删除 Rule；唯一约束竞争统一返回 `rule.chapter_conflict`（普通 409，无 `current`）。
+
 #### PATCH `/api/v1/rules/{rule_id}`
+
+**Headers**：`X-CSRF-Token`。
 
 **Request**：`RulePatchRequest`
 
@@ -940,7 +974,9 @@ M1 只支持更新节点文本、标题、同级排序与 metadata；复杂拖�
 
 **Errors**：`rule.not_found`、`rule.revision_conflict`。
 
-**Side effects**：追加 `rules.updated` 事件。
+`chapter_number` / `volume_id` 不可由 PATCH 改动。service 先按 `rule_id + expected revision` 执行乐观锁；revision 过期返回 `rule.revision_conflict`，`params={ rule_id, expected_revision, actual_revision }` 且 `current` 为完整 `RuleResource`。如果提供的可变字段与当前值完全相同（包括只传 `revision` 的空业务 patch），返回当前资源，不推进 revision、不写 `rules.updated`；但仍校验传入 revision，旧 revision 仍返回 409。
+
+**Side effects**：实际有字段变化时，单条原子 UPDATE 将 revision 加 1，并在同一 tenant transaction 追加 `rules.updated`。PATCH 依 revision 乐观锁防 lost update，不使用 `Idempotency-Key` 或幂等 replay。
 
 ### 7.5 Chapters / Draft / Versions
 
@@ -969,11 +1005,13 @@ M1 只支持更新节点文本、标题、同级排序与 metadata；复杂拖�
 }
 ```
 
+`volume_id` 省略或为 `null` 时，服务端解析项目真实默认卷，响应与数据库中的 `volume_id` 必须为该卷 UUID。显式 `volume_id` 必须命中同 tenant、同 project、未软删 Volume。`rule_id` 省略或为 `null` 表示不绑定规则断言；非空时必须命中同 tenant、同 project、同 `chapter_number`、同解析后 `volume_id` 且未软删的 Rule，任一不符统一按不存在处理。
+
 **Response `201`**：`ChapterResource`。
 
-**Errors**：`project.not_found`、`chapter.number_conflict`、`rule.not_found`。
+**Errors**：`project.not_found`、`volume.not_found`、`chapter.number_conflict`、`rule.not_found`。
 
-**Side effects**：写 `chapters`；追加 `chapter.created` 事件。
+**Side effects**：写 `chapters`；追加含真实 `volume_id` 与精确 `rule_id`（无断言时为 `null`）的 `chapter.created` 事件。
 
 #### GET `/api/v1/chapters/{chapter_id}`
 
@@ -1038,6 +1076,8 @@ M1 只支持更新节点文本、标题、同级排序与 metadata；复杂拖�
 **Response `200`**：SSE chunks，遵守 §4。完成后服务端自动 commit Writer draft 到 Gitea，并更新 `chapters.git_ref`、`status`、`draft_substate`。
 
 **Errors**：`chapter.not_found`、`chapter.invalid_transition`、`chapter.streaming_locked`、`quota.daily_token_limit_reached`、`quota.project_monthly_cost_limit_reached`、`llm.gateway_circuit_tripped`。
+
+Writer 切片接线时，非空 `rule_id` 必须再次断言其与 Chapter 同 tenant/project/chapter_number/volume 且未软删；不匹配返回 `rule.not_found`。Rules 后端纵切本身不实现 Writer 消费。
 
 **Side effects**：`BACKLOG/REVISING → DRAFTING(streaming)`；流结束后 `DRAFTING(done) → REVIEWING`；写 `chapter.status_changed`、`llm.stream_completed`、`chapter.generated` 事件。失败时按具体阶段写 `llm.error_occurred` 或 `agent.task_failed`。
 
@@ -1332,10 +1372,18 @@ interface RulePatchRequest {
   hook_design?: Record<string, unknown>;
 }
 
+interface RuleCreateRequest {
+  chapter_number: number;
+  volume_id?: UUIDv7 | null; // 缺省/null = 项目真实默认卷；只在命令边界可空
+  detailed_outline: string;
+  writing_constraints?: Record<string, unknown>;
+  hook_design?: Record<string, unknown>;
+}
+
 interface RuleResource {
   id: UUIDv7;
   project_id: UUIDv7;
-  volume_id: UUIDv7 | null;
+  volume_id: UUIDv7;
   chapter_number: number;
   detailed_outline: string;
   writing_constraints: Record<string, unknown>;
@@ -1357,7 +1405,7 @@ interface ChapterCreateRequest {
 interface ChapterResource {
   id: UUIDv7;
   project_id: UUIDv7;
-  volume_id: UUIDv7 | null;
+  volume_id: UUIDv7;
   chapter_number: number;
   title: string;
   status: ChapterStatus;
@@ -1484,7 +1532,9 @@ interface ChapterRevertRequest {
 | `outline.revision_conflict` | 409 | 大纲节点 revision 不一致 |
 | `outline.order_conflict` | 409 | 同级 order_index 冲突 |
 | `rule.not_found` | 404 | 规则不存在或跨租户 |
+| `rule.chapter_conflict` | 409 | 同一项目同一章节号已有未删除 Rule |
 | `rule.revision_conflict` | 409 | 规则 revision 不一致 |
+| `volume.not_found` | 404 | 显式卷不存在、已删除、跨 tenant 或不属于当前项目 |
 | `chapter.not_found` | 404 | 章节不存在、已删除或跨租户 |
 | `chapter.number_conflict` | 409 | 同项目章节号冲突 |
 | `chapter.revision_conflict` | 409 | 章节主 revision 不一致 |

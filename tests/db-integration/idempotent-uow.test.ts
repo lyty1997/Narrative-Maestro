@@ -44,6 +44,7 @@ let client: DbClient;
 let withTenantTransaction: WithTenantTransaction;
 let withSystemTransaction: WithSystemTransaction;
 let withIdempotentUnitOfWork: WithIdempotentUnitOfWork;
+const defaultVolumeByProject = new Map<string, string>();
 
 beforeAll(async () => {
   client = await createDbClient(loadDbPoolConfigFromEnv(process.env));
@@ -74,9 +75,10 @@ async function seedTenant(): Promise<TenantContext> {
   return { tenantId, userId };
 }
 
-// 章节需先有 project（chapters.project_id FK）。
+// 章节需先有 project + 真实默认卷（chapters.volume_id 为非空复合 FK）。
 async function seedProject(ctx: TenantContext): Promise<string> {
   const id = createUuidV7();
+  const volumeId = createUuidV7();
   const insert: ProjectInsert = {
     id,
     tenantId: ctx.tenantId,
@@ -87,7 +89,24 @@ async function seedProject(ctx: TenantContext): Promise<string> {
     monthlyCostLimitMicrounits: 30_000_000,
     gitRepoPath: `repos/${id}`
   };
-  await withTenantTransaction(ctx, (db) => db.projects.insertProject(insert));
+  await withTenantTransaction(ctx, async (db) => {
+    await db.projects.insertProject(insert);
+    await db.volumes.insertVolume({
+      id: volumeId,
+      tenantId: ctx.tenantId,
+      projectId: id,
+      volumeNumber: 1,
+      title: "第一卷",
+      goal: "",
+      conflict: "",
+      climax: "",
+      hook: "",
+      chapterRange: "[1,100001)",
+      relatedPlotlines: [],
+      metadata: {}
+    });
+  });
+  defaultVolumeByProject.set(id, volumeId);
   return id;
 }
 
@@ -100,10 +119,13 @@ function chapterFn(
   title: string
 ): TenantTransactionFn<ChapterRecord> {
   return async (tx) => {
+    const volumeId = defaultVolumeByProject.get(projectId);
+    if (volumeId === undefined) throw new Error(`project ${projectId} 缺默认卷 fixture`);
     const chapter = await tx.chapters.insertChapter({
       id: chapterId,
       tenantId: ctx.tenantId,
       projectId,
+      volumeId,
       chapterNumber,
       title
     });

@@ -12,13 +12,14 @@ const TS = new Date("2026-07-16T01:02:03.000Z");
 const DRAFT_TS = new Date("2026-07-16T04:05:06.000Z");
 const CHAPTER_ID = "00000000-0000-7000-8000-000000000200";
 const PROJECT_ID = "00000000-0000-7000-8000-000000000100";
+const VOLUME_ID = "00000000-0000-7000-8000-000000000150";
 const DRAFT_SESSION_ID = "00000000-0000-7000-8000-000000000300";
 
 const chapter: ChapterRecord = {
   id: CHAPTER_ID,
   tenantId: "00000000-0000-7000-8000-000000000010",
   projectId: PROJECT_ID,
-  volumeId: null,
+  volumeId: VOLUME_ID,
   chapterNumber: 7,
   title: "潮汐之后",
   status: "DRAFTING",
@@ -43,7 +44,7 @@ describe("toChapterConflictCurrent", () => {
     expect(current).toEqual({
       id: CHAPTER_ID,
       project_id: PROJECT_ID,
-      volume_id: null,
+      volume_id: VOLUME_ID,
       chapter_number: 7,
       title: "潮汐之后",
       status: "DRAFTING",

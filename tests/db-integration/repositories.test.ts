@@ -67,6 +67,38 @@ function makeProjectInsert(tenantId: string): ProjectInsert {
   };
 }
 
+async function insertProjectWithDefaultVolume(
+  ctx: Readonly<{ tenantId: string; userId: string }>,
+  insert: ProjectInsert
+): Promise<string> {
+  const volumeId = createUuidV7();
+  await withTenantTransaction(ctx, async (db) => {
+    await db.projects.insertProject(insert);
+    await db.volumes.insertVolume({
+      id: volumeId,
+      tenantId: ctx.tenantId,
+      projectId: insert.id,
+      volumeNumber: 1,
+      title: "第一卷",
+      goal: "",
+      conflict: "",
+      climax: "",
+      hook: "",
+      chapterRange: "[1,100001)",
+      relatedPlotlines: [],
+      metadata: {}
+    });
+  });
+  return volumeId;
+}
+
+function pgConstraintName(error: unknown): string | undefined {
+  if (typeof error !== "object" || error === null) return undefined;
+  const candidate = error as { constraint_name?: unknown; cause?: unknown };
+  if (typeof candidate.constraint_name === "string") return candidate.constraint_name;
+  return pgConstraintName(candidate.cause);
+}
+
 describe("A.05-5 RLS 与跨租户隔离", () => {
   it("withTenantTransaction 内可插入并读回本租户项目", async () => {
     const { userId, tenantId } = await seedTenant();
@@ -103,6 +135,79 @@ describe("A.05-5 RLS 与跨租户隔离", () => {
         db.projects.insertProject(bad)
       )
     ).rejects.toThrow();
+  });
+
+  it("Volume/Rule 按裸 ID 跨租户读取均返回 null（新表 FORCE RLS）", async () => {
+    const a = await seedTenant();
+    const b = await seedTenant();
+    const project = makeProjectInsert(a.tenantId);
+    const volumeId = await insertProjectWithDefaultVolume(a, project);
+    const ruleId = createUuidV7();
+    await withTenantTransaction(a, (db) =>
+      db.rules.insertRule({
+        id: ruleId,
+        tenantId: a.tenantId,
+        projectId: project.id,
+        volumeId,
+        chapterNumber: 1,
+        detailedOutline: "第一章细纲",
+        writingConstraints: {},
+        hookDesign: {}
+      })
+    );
+
+    const visibleVolume = await withTenantTransaction(a, (db) => db.volumes.findActiveById(volumeId));
+    expect(visibleVolume?.chapterRange).toBe("[1,100001)");
+
+    const invisible = await withTenantTransaction(b, async (db) => ({
+      volume: await db.volumes.findActiveById(volumeId),
+      rule: await db.rules.findRuleById(ruleId)
+    }));
+    expect(invisible).toEqual({ volume: null, rule: null });
+  });
+
+  it("同租户跨项目复用 volume_id 插 Chapter/Rule 均被复合归属 FK 拒绝", async () => {
+    const ctx = await seedTenant();
+    const projectA = { ...makeProjectInsert(ctx.tenantId), title: "项目 A" };
+    const projectB = { ...makeProjectInsert(ctx.tenantId), title: "项目 B" };
+    const volumeAId = await insertProjectWithDefaultVolume(ctx, projectA);
+    await withTenantTransaction(ctx, (db) => db.projects.insertProject(projectB));
+
+    let chapterError: unknown;
+    try {
+      await withTenantTransaction(ctx, (db) =>
+        db.chapters.insertChapter({
+          id: createUuidV7(),
+          tenantId: ctx.tenantId,
+          projectId: projectB.id,
+          volumeId: volumeAId,
+          chapterNumber: 1,
+          title: "错误卷章节"
+        })
+      );
+    } catch (error) {
+      chapterError = error;
+    }
+    expect(pgConstraintName(chapterError)).toBe("chapters_volume_owner_fk");
+
+    let ruleError: unknown;
+    try {
+      await withTenantTransaction(ctx, (db) =>
+        db.rules.insertRule({
+          id: createUuidV7(),
+          tenantId: ctx.tenantId,
+          projectId: projectB.id,
+          volumeId: volumeAId,
+          chapterNumber: 1,
+          detailedOutline: "错误卷规则",
+          writingConstraints: {},
+          hookDesign: {}
+        })
+      );
+    } catch (error) {
+      ruleError = error;
+    }
+    expect(pgConstraintName(ruleError)).toBe("rules_volume_owner_fk");
   });
 
   it("业务池角色 NOBYPASSRLS、系统池 BYPASSRLS（运行时复核启动断言）", async () => {
@@ -156,7 +261,7 @@ describe("A.05-5 Repository 运行时行为", () => {
   it("event_store / chapter_versions 的 UPDATE/DELETE 被 append-only 触发器拒（系统池亦然）", async () => {
     const { userId, tenantId } = await seedTenant();
     const insert = makeProjectInsert(tenantId);
-    await withTenantTransaction({ tenantId, userId }, (db) => db.projects.insertProject(insert));
+    const volumeId = await insertProjectWithDefaultVolume({ tenantId, userId }, insert);
 
     // event_store：tenant 池 append 一条，再用系统池试图改 / 删。
     const evt = await withTenantTransaction({ tenantId, userId }, (db) =>
@@ -183,6 +288,7 @@ describe("A.05-5 Repository 运行时行为", () => {
         id: chapterId,
         tenantId,
         projectId: insert.id,
+        volumeId,
         chapterNumber: 1,
         title: "第一章"
       })
@@ -206,13 +312,14 @@ describe("A.05-5 Repository 运行时行为", () => {
   it("chapter_versions.source 越界值被 DB CHECK 约束拒（migration 0002，#28）", async () => {
     const { userId, tenantId } = await seedTenant();
     const insert = makeProjectInsert(tenantId);
-    await withTenantTransaction({ tenantId, userId }, (db) => db.projects.insertProject(insert));
+    const volumeId = await insertProjectWithDefaultVolume({ tenantId, userId }, insert);
     const chapterId = createUuidV7();
     await withTenantTransaction({ tenantId, userId }, (db) =>
       db.chapters.insertChapter({
         id: chapterId,
         tenantId,
         projectId: insert.id,
+        volumeId,
         chapterNumber: 1,
         title: "第一章"
       })
@@ -389,13 +496,14 @@ describe("A.05-5 Repository 运行时行为", () => {
   it("publishGitRef 推进 draft_revision，使发布前在途 saveDraft 失效（防草稿诈尸）", async () => {
     const { userId, tenantId } = await seedTenant();
     const insert = makeProjectInsert(tenantId);
-    await withTenantTransaction({ tenantId, userId }, (db) => db.projects.insertProject(insert));
+    const volumeId = await insertProjectWithDefaultVolume({ tenantId, userId }, insert);
     const chapterId = createUuidV7();
     await withTenantTransaction({ tenantId, userId }, (db) =>
       db.chapters.insertChapter({
         id: chapterId,
         tenantId,
         projectId: insert.id,
+        volumeId,
         chapterNumber: 1,
         title: "第一章"
       })

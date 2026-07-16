@@ -1,0 +1,432 @@
+/**
+ * Rules 纵切真 PG 回归：真实默认卷解析、create 幂等/冲突、列表 keyset/过滤、PATCH revision CAS，
+ * 以及 rules.created / rules.updated 与业务行的原子落库。每个用例造独立 tenant/project。
+ */
+import { Buffer } from "node:buffer";
+
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+import {
+  buildSystemDb,
+  buildTenantDb,
+  ConflictDomainError,
+  createDbClient,
+  createIdempotentUnitOfWork,
+  createPgTransactions,
+  createRuleService,
+  loadDbPoolConfigFromEnv
+} from "@narrative-maestro/core";
+import type {
+  CommandContext,
+  CreateRuleCommand,
+  DbClient,
+  ProjectId,
+  ProjectInsert,
+  RequestContext,
+  RuleRecord,
+  RuleService,
+  TenantContext,
+  VolumeId,
+  WithSystemTransaction,
+  WithTenantTransaction
+} from "@narrative-maestro/core";
+import { createUuidV7 } from "@narrative-maestro/shared";
+
+let client: DbClient;
+let withTenantTransaction: WithTenantTransaction;
+let withSystemTransaction: WithSystemTransaction;
+let service: RuleService;
+const defaultVolumeByProject = new Map<ProjectId, VolumeId>();
+
+const toRuleSnapshot = (rule: RuleRecord): unknown => ({
+  id: rule.id,
+  project_id: rule.projectId,
+  volume_id: rule.volumeId,
+  chapter_number: rule.chapterNumber,
+  detailed_outline: rule.detailedOutline,
+  writing_constraints: rule.writingConstraints,
+  hook_design: rule.hookDesign,
+  revision: rule.revision
+});
+
+beforeAll(async () => {
+  client = await createDbClient(loadDbPoolConfigFromEnv(process.env));
+  const tx = createPgTransactions({ client, buildTenantDb, buildSystemDb });
+  withTenantTransaction = tx.withTenantTransaction;
+  withSystemTransaction = tx.withSystemTransaction;
+  const { withIdempotentUnitOfWork } = createIdempotentUnitOfWork({
+    withTenantTransaction: tx.withTenantTransaction
+  });
+  service = createRuleService({
+    withTenantTransaction: tx.withTenantTransaction,
+    withIdempotentUnitOfWork,
+    toRuleSnapshot
+  });
+});
+
+afterAll(async () => {
+  await client.close();
+});
+
+async function seedTenant(): Promise<TenantContext> {
+  const userId = createUuidV7();
+  const tenantId = createUuidV7();
+  await client.system`insert into users (id, email) values (${userId}, ${`${userId}@test.local`})`;
+  await withSystemTransaction((sys) =>
+    sys.tenants.insertTenantWithOwner({
+      id: tenantId,
+      name: `t-${tenantId.slice(0, 8)}`,
+      ownerUserId: userId
+    })
+  );
+  return { tenantId, userId };
+}
+
+async function seedProject(ctx: TenantContext): Promise<ProjectId> {
+  const id = createUuidV7();
+  const defaultVolumeId = createUuidV7();
+  const project: ProjectInsert = {
+    id,
+    tenantId: ctx.tenantId,
+    title: `p-${id}`,
+    templateId: "xuanhuan",
+    guidanceLevel: "balanced",
+    autoAdvance: false,
+    monthlyCostLimitMicrounits: 30_000_000,
+    gitRepoPath: `repos/${id}`
+  };
+  await withTenantTransaction(ctx, async (db) => {
+    await db.projects.insertProject(project);
+    await db.volumes.insertVolume({
+      id: defaultVolumeId,
+      tenantId: ctx.tenantId,
+      projectId: id,
+      volumeNumber: 1,
+      title: "第一卷",
+      goal: "",
+      conflict: "",
+      climax: "",
+      hook: "",
+      chapterRange: "[1,100001)",
+      relatedPlotlines: [],
+      metadata: {}
+    });
+  });
+  defaultVolumeByProject.set(id, defaultVolumeId);
+  return id;
+}
+
+function defaultVolumeId(projectId: ProjectId): VolumeId {
+  const volumeId = defaultVolumeByProject.get(projectId);
+  if (volumeId === undefined) throw new Error(`project ${projectId} 缺默认卷 fixture`);
+  return volumeId;
+}
+
+async function seedVolume(ctx: TenantContext, projectId: ProjectId, volumeNumber: number): Promise<VolumeId> {
+  const id = createUuidV7();
+  await withTenantTransaction(ctx, (db) =>
+    db.volumes.insertVolume({
+      id,
+      tenantId: ctx.tenantId,
+      projectId,
+      volumeNumber,
+      title: `第${String(volumeNumber)}卷`,
+      goal: "",
+      conflict: "",
+      climax: "",
+      hook: "",
+      chapterRange: "[1,100001)",
+      relatedPlotlines: [],
+      metadata: {}
+    })
+  );
+  return id;
+}
+
+function mkReq(): RequestContext {
+  return { requestId: createUuidV7(), traceId: createUuidV7(), startedAt: new Date() };
+}
+
+function mkOpts(): CommandContext {
+  return { operationType: "rule.create", idempotencyKey: `rule.create:${createUuidV7()}` };
+}
+
+function mkCmd(projectId: ProjectId, chapterNumber: number, detailedOutline: string): CreateRuleCommand {
+  return {
+    projectId,
+    chapterNumber,
+    detailedOutline,
+    writingConstraints: { pov: "limited", banned: ["ooc"] },
+    hookDesign: { ending: "cliffhanger" }
+  };
+}
+
+function ruleEvents(ctx: TenantContext, ruleId: string) {
+  return withTenantTransaction(ctx, (db) =>
+    db.eventStore.list({ entityRef: { kind: "rule", id: ruleId }, limit: 20 })
+  );
+}
+
+describe("RuleService 真 PG", () => {
+  it("createRule：缺省卷解析为真实默认卷，同 key 用显式 null replay 不重复写行/事件", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const command = mkCmd(projectId, 1, "开篇遭遇追杀");
+    const opts = mkOpts();
+
+    const first = await service.createRule(ctx, mkReq(), command, opts);
+    if (first.replayed) throw new Error("应首次执行");
+    expect(first.result).toMatchObject({
+      tenantId: ctx.tenantId,
+      projectId,
+      volumeId: defaultVolumeId(projectId),
+      chapterNumber: 1,
+      detailedOutline: "开篇遭遇追杀",
+      writingConstraints: command.writingConstraints,
+      hookDesign: command.hookDesign,
+      revision: 1,
+      deletedAt: null
+    });
+
+    const replay = await service.createRule(ctx, mkReq(), { ...command, volumeId: null }, opts);
+    expect(replay).toEqual({
+      replayed: true,
+      responseStatus: 201,
+      responseBody: toRuleSnapshot(first.result)
+    });
+    expect((await service.listRules(ctx, projectId, { limit: 50 })).items).toHaveLength(1);
+
+    const events = await ruleEvents(ctx, first.result.id);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      kind: "rules.created",
+      kindVersion: 1,
+      entityRef: { kind: "rule", id: first.result.id },
+      payload: {
+        rule_id: first.result.id,
+        project_id: projectId,
+        volume_id: defaultVolumeId(projectId),
+        chapter_number: 1,
+        detailed_outline: command.detailedOutline,
+        writing_constraints: command.writingConstraints,
+        hook_design: command.hookDesign,
+        revision: 1
+      }
+    });
+  });
+
+  it("createRule：null 同样走默认卷，显式卷原样落库，跨项目卷 → volume.not_found", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const explicitVolumeId = await seedVolume(ctx, projectId, 2);
+    const otherProjectId = await seedProject(ctx);
+
+    const withNull = await service.createRule(
+      ctx,
+      mkReq(),
+      { ...mkCmd(projectId, 1, "默认卷"), volumeId: null },
+      mkOpts()
+    );
+    const explicit = await service.createRule(
+      ctx,
+      mkReq(),
+      { ...mkCmd(projectId, 2, "第二卷"), volumeId: explicitVolumeId },
+      mkOpts()
+    );
+    if (withNull.replayed || explicit.replayed) throw new Error("均应首次执行");
+    expect(withNull.result.volumeId).toBe(defaultVolumeId(projectId));
+    expect(explicit.result.volumeId).toBe(explicitVolumeId);
+
+    const foreignVolumeId = defaultVolumeId(otherProjectId);
+    await expect(
+      service.createRule(
+        ctx,
+        mkReq(),
+        { ...mkCmd(projectId, 3, "错卷"), volumeId: foreignVolumeId },
+        mkOpts()
+      )
+    ).rejects.toMatchObject({
+      code: "volume.not_found",
+      httpStatus: 404,
+      params: { project_id: projectId, volume_id: foreignVolumeId }
+    });
+  });
+
+  it("createRule：父项目不存在/跨租户 → project.not_found", async () => {
+    const ctxA = await seedTenant();
+    const ctxB = await seedTenant();
+    const projectA = await seedProject(ctxA);
+
+    await expect(
+      service.createRule(ctxB, mkReq(), mkCmd(projectA, 1, "跨租户"), mkOpts())
+    ).rejects.toMatchObject({ code: "project.not_found", httpStatus: 404 });
+    await expect(
+      service.createRule(ctxA, mkReq(), mkCmd(createUuidV7(), 1, "不存在"), mkOpts())
+    ).rejects.toMatchObject({ code: "project.not_found", httpStatus: 404 });
+  });
+
+  it("同项目同章 duplicate → rule.chapter_conflict(final)，同 key 重放冻结原 409", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    await service.createRule(ctx, mkReq(), mkCmd(projectId, 7, "原细纲"), mkOpts());
+    const duplicate = mkCmd(projectId, 7, "重复细纲");
+    const opts = mkOpts();
+
+    await expect(service.createRule(ctx, mkReq(), duplicate, opts)).rejects.toMatchObject({
+      code: "rule.chapter_conflict",
+      httpStatus: 409,
+      params: { project_id: projectId, chapter_number: 7 }
+    });
+    const replay = await service.createRule(ctx, mkReq(), duplicate, opts);
+    expect(replay).toEqual({
+      replayed: true,
+      responseStatus: 409,
+      responseBody: {
+        error_code: "rule.chapter_conflict",
+        params: { project_id: projectId, chapter_number: 7 }
+      }
+    });
+    expect((await service.listRules(ctx, projectId, { limit: 50 })).items).toHaveLength(1);
+  });
+
+  it("listRules：章号升序 keyset 无漏项，并支持 chapter/volume 过滤与父项目可见性", async () => {
+    const ctxA = await seedTenant();
+    const ctxB = await seedTenant();
+    const projectId = await seedProject(ctxA);
+    const secondVolumeId = await seedVolume(ctxA, projectId, 2);
+    for (const chapterNumber of [3, 1]) {
+      await service.createRule(
+        ctxA,
+        mkReq(),
+        mkCmd(projectId, chapterNumber, `细纲${String(chapterNumber)}`),
+        mkOpts()
+      );
+    }
+    await service.createRule(
+      ctxA,
+      mkReq(),
+      { ...mkCmd(projectId, 2, "细纲2"), volumeId: secondVolumeId },
+      mkOpts()
+    );
+
+    const first = await service.listRules(ctxA, projectId, { limit: 2 });
+    expect(first.items.map((rule) => rule.chapterNumber)).toEqual([1, 2]);
+    if (first.nextCursor === null) throw new Error("应有第二页游标");
+    const second = await service.listRules(ctxA, projectId, { limit: 2, cursor: first.nextCursor });
+    expect(second.items.map((rule) => rule.chapterNumber)).toEqual([3]);
+    expect(second.nextCursor).toBeNull();
+
+    const byChapter = await service.listRules(ctxA, projectId, { limit: 50, chapterNumber: 2 });
+    expect(byChapter.items.map((rule) => rule.chapterNumber)).toEqual([2]);
+    const byVolume = await service.listRules(ctxA, projectId, {
+      limit: 50,
+      volumeId: secondVolumeId
+    });
+    expect(byVolume.items.map((rule) => rule.chapterNumber)).toEqual([2]);
+
+    await expect(service.listRules(ctxB, projectId, { limit: 50 })).rejects.toMatchObject({
+      code: "project.not_found",
+      httpStatus: 404
+    });
+    const malformed = Buffer.from("not-json{", "utf8").toString("base64url");
+    await expect(service.listRules(ctxA, projectId, { limit: 50, cursor: malformed })).rejects.toMatchObject({
+      code: "request.invalid_cursor",
+      httpStatus: 400
+    });
+  });
+
+  it("patchRule：CAS 更新并 append 事件；同值 no-op；旧 revision 返回冻结 current", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const created = await service.createRule(ctx, mkReq(), mkCmd(projectId, 1, "旧细纲"), mkOpts());
+    if (created.replayed) throw new Error("应首次执行");
+
+    const updated = await service.patchRule(ctx, mkReq(), {
+      ruleId: created.result.id,
+      revision: 1,
+      detailedOutline: "新细纲",
+      hookDesign: { ending: "reveal" }
+    });
+    expect(updated).toMatchObject({
+      id: created.result.id,
+      detailedOutline: "新细纲",
+      hookDesign: { ending: "reveal" },
+      revision: 2
+    });
+    const updatedAt = updated.updatedAt.getTime();
+
+    const revisionOnly = await service.patchRule(ctx, mkReq(), {
+      ruleId: updated.id,
+      revision: 2
+    });
+    expect(revisionOnly.revision).toBe(2);
+    expect(revisionOnly.updatedAt.getTime()).toBe(updatedAt);
+
+    const noOp = await service.patchRule(ctx, mkReq(), {
+      ruleId: updated.id,
+      revision: 2,
+      detailedOutline: "新细纲",
+      writingConstraints: { banned: ["ooc"], pov: "limited" },
+      hookDesign: { ending: "reveal" }
+    });
+    expect(noOp.revision).toBe(2);
+    expect(noOp.updatedAt.getTime()).toBe(updatedAt);
+
+    const events = await ruleEvents(ctx, updated.id);
+    expect(events.map((event) => event.kind)).toEqual(["rules.updated", "rules.created"]);
+    expect(events[0]).toMatchObject({
+      payload: {
+        rule_id: updated.id,
+        before_revision: 1,
+        after_revision: 2,
+        fields_changed: ["detailed_outline", "hook_design"]
+      }
+    });
+
+    let conflict: unknown;
+    try {
+      await service.patchRule(ctx, mkReq(), {
+        ruleId: updated.id,
+        revision: 1,
+        detailedOutline: "过期修改"
+      });
+    } catch (error) {
+      conflict = error;
+    }
+    expect(conflict).toBeInstanceOf(ConflictDomainError);
+    expect(conflict).toMatchObject({
+      code: "rule.revision_conflict",
+      httpStatus: 409,
+      params: { rule_id: updated.id, expected_revision: 1, actual_revision: 2 },
+      current: toRuleSnapshot(updated)
+    });
+  });
+
+  it("patchRule：不存在与跨租户读取都统一为 rule.not_found", async () => {
+    const ctxA = await seedTenant();
+    const ctxB = await seedTenant();
+    const projectId = await seedProject(ctxA);
+    const created = await service.createRule(ctxA, mkReq(), mkCmd(projectId, 1, "细纲"), mkOpts());
+    if (created.replayed) throw new Error("应首次执行");
+
+    await expect(
+      service.patchRule(ctxB, mkReq(), {
+        ruleId: created.result.id,
+        revision: 1,
+        detailedOutline: "越权"
+      })
+    ).rejects.toMatchObject({
+      code: "rule.not_found",
+      httpStatus: 404,
+      params: { rule_id: created.result.id }
+    });
+    const missingId = createUuidV7();
+    await expect(
+      service.patchRule(ctxA, mkReq(), { ruleId: missingId, revision: 1, detailedOutline: "不存在" })
+    ).rejects.toMatchObject({
+      code: "rule.not_found",
+      httpStatus: 404,
+      params: { rule_id: missingId }
+    });
+  });
+});

@@ -32,6 +32,9 @@ import { computeRequestHash } from "./request-hash.ts";
 
 // M1 项目月度成本默认上限：¥30 = 30_000_000 microunits（cross-cutting/quota-billing）；wire 省略该字段时用此默认。
 const DEFAULT_MONTHLY_COST_LIMIT_MICROUNITS = 30_000_000;
+const DEFAULT_VOLUME_NUMBER = 1;
+const DEFAULT_VOLUME_TITLE = "第一卷";
+const DEFAULT_VOLUME_CHAPTER_RANGE = "[1,100001)";
 
 // 「空 patch」判定（#15）：PatchProjectCommand 全字段可选，任一字段 !== undefined 即有可写内容。
 // 用 Object.values 而非逐字段枚举——command 是纯数据 interface（无方法），新增可选字段时此处无需同步维护；
@@ -74,6 +77,7 @@ export function createProjectService(deps: Readonly<ProjectServiceDeps>): Projec
     createProject(ctx, requestContext, command, opts) {
       // project_id 与 git_repo_path 在事务外确定性生成（纯计算）；requestHash 基于规范化 domain command（§1.3b）。
       const projectId = createUuidV7();
+      const defaultVolumeId = createUuidV7();
       const gitRepoPath = `repos/${projectId}`;
       const requestHash = computeRequestHash(opts.operationType, command);
       // tx2 业务回调：本地原子写（insert projects + append project.created）。显式标注 IdempotentUowFn<ProjectRecord, void>
@@ -103,14 +107,51 @@ export function createProjectService(deps: Readonly<ProjectServiceDeps>): Projec
           });
           throw err;
         }
+        await tx.volumes.insertVolume({
+          id: defaultVolumeId,
+          tenantId: ctx.tenantId,
+          projectId,
+          volumeNumber: DEFAULT_VOLUME_NUMBER,
+          title: DEFAULT_VOLUME_TITLE,
+          goal: "",
+          conflict: "",
+          climax: "",
+          hook: "",
+          chapterRange: DEFAULT_VOLUME_CHAPTER_RANGE,
+          relatedPlotlines: [],
+          metadata: {}
+        });
         await tx.eventStore.append({
           tenantId: ctx.tenantId,
           projectId,
           kind: "project.created",
+          kindVersion: 2,
           actorType: "user",
           actorId: ctx.userId,
           entityRef: { kind: "project", id: projectId },
-          payload: { title: command.title, template_id: command.templateId },
+          payload: {
+            project_id: projectId,
+            title: command.title,
+            template_id: command.templateId,
+            git_repo_path: gitRepoPath,
+            default_volume_id: defaultVolumeId
+          },
+          traceId: requestContext.traceId
+        });
+        await tx.eventStore.append({
+          tenantId: ctx.tenantId,
+          projectId,
+          kind: "volume.created",
+          actorType: "user",
+          actorId: ctx.userId,
+          entityRef: { kind: "volume", id: defaultVolumeId },
+          payload: {
+            volume_id: defaultVolumeId,
+            volume_number: DEFAULT_VOLUME_NUMBER,
+            title: DEFAULT_VOLUME_TITLE,
+            chapter_range: DEFAULT_VOLUME_CHAPTER_RANGE,
+            is_default: true
+          },
           traceId: requestContext.traceId
         });
         return project;
