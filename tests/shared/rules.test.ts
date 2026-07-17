@@ -15,6 +15,11 @@ function nestedObject(depth: number): Record<string, unknown> {
   return value;
 }
 
+function textObjectWithJsonBytes(bytes: number): { text: string } {
+  const emptyObjectBytes = new TextEncoder().encode(JSON.stringify({ text: "" })).byteLength;
+  return { text: "a".repeat(bytes - emptyObjectBytes) };
+}
+
 describe("Rules JSONB wire 边界", () => {
   it("允许最多 20 层，并拒绝第 21 层", () => {
     const base = { chapter_number: 1, detailed_outline: "" };
@@ -26,18 +31,37 @@ describe("Rules JSONB wire 边界", () => {
     ).toBe(false);
   });
 
-  it("按 UTF-8 字节分别限制 writing_constraints=32KB、hook_design=16KB", () => {
+  it("按 UTF-8 字节精确允许上限，并拒绝 writing_constraints/hook_design 的上限 +1", () => {
     const base = { chapter_number: 1, detailed_outline: "" };
+    const writingAtLimit = textObjectWithJsonBytes(32 * 1024);
+    const writingOverLimit = { text: `${writingAtLimit.text}a` };
+    const hookAtLimit = textObjectWithJsonBytes(16 * 1024);
+    const hookOverLimit = { text: `${hookAtLimit.text}a` };
+
+    expect(new TextEncoder().encode(JSON.stringify(writingAtLimit))).toHaveLength(32 * 1024);
+    expect(new TextEncoder().encode(JSON.stringify(hookAtLimit))).toHaveLength(16 * 1024);
     expect(
       RuleCreateRequestSchema.safeParse({
         ...base,
-        writing_constraints: { text: "中".repeat(11_000) }
+        writing_constraints: writingAtLimit
+      }).success
+    ).toBe(true);
+    expect(
+      RuleCreateRequestSchema.safeParse({
+        ...base,
+        writing_constraints: writingOverLimit
       }).success
     ).toBe(false);
     expect(
       RulePatchRequestSchema.safeParse({
         revision: 1,
-        hook_design: { text: "中".repeat(5_500) }
+        hook_design: hookAtLimit
+      }).success
+    ).toBe(true);
+    expect(
+      RulePatchRequestSchema.safeParse({
+        revision: 1,
+        hook_design: hookOverLimit
       }).success
     ).toBe(false);
   });

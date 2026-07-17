@@ -3127,3 +3127,13 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **验证**：全量头部审计 229/229；`pnpm verify` 全绿（26 files / 304 tests）；`pnpm test:db` 真 PostgreSQL 全绿（10 files / 152 tests）；隔离库完成 0002→0003→0004→0004.down→0003.down migration 往返；`pnpm db:check`、Shell `bash -n`、Node `--check`、Prettier 与 `git diff --check` 均通过。
 
 **遗留**：未新增独立 CI 文件头检查器；后续新增文件由工程规则与代码审查约束。
+
+### 2026-07-17 | 测试套件有效性审计与空转用例清理
+
+**完成内容**：逐一审查 36 个测试文件及 459 个运行时用例，结合 AST 扫描核对无断言、条件断言、skip/todo/only、弱断言、纯 mock、自建参考实现和编译期占位。删除 `axmi32-type-contract.test.ts` 的 3 个自测用例：其项目仓储与服务均由测试文件自行实现，无法验证生产实现；将 `idempotent-uow-types.test.ts` 从伪装成 Vitest 的运行时占位迁为纯 `typecheck` 契约文件，保留全部 `@ts-expect-error` 类型护栏但不再计作运行时测试。
+
+**补强内容**：UUIDv7 时间测试改用受控系统时间，精确验证同毫秒与跨毫秒的 48-bit 时间戳；Rule JSONB 改为精确验证 16/32 KiB 上限可接受且上限加 1 字节被拒；`setTenantSession` 断言编译后的 SQL 占位符和 tenant/user 参数，避免只数调用次数；真 PostgreSQL 的 system timeout 与合法 chapter version 写入改为断言查询哨兵和持久化结果；Gitea 请求测试去掉可被后续 optional chain 掩盖的冗余存在性断言。审计后运行时测试为 34 个文件、455 个用例，未发现无断言、无保护条件断言或未说明的 skip。
+
+**验证**：`pnpm verify` 全绿（24 files / 300 tests；docs、Prettier、TypeScript、ESLint、Vitest 均通过）；`pnpm test:db` 真 PostgreSQL + 配置启用的真 Gitea E2E 全绿（10 files / 155 tests）；Gitea 客户端定向 34/34；AST 静态扫描确认唯一条件 skip 仍是显式依赖环境的真 Gitea E2E 门禁，当前环境实际执行而未跳过。
+
+**边界**：本轮只清理测试资产并强化断言，不改变生产代码、接口、数据模型、外部状态或安全边界；未发现需保留为后续任务的已知空转用例。

@@ -52,8 +52,9 @@ describe("#31 连接池加固（真 PG）", () => {
 
   it("statement_timeout 分档：同一 0.4s 查询，app 池(200ms)被砍、system 池(5min)放行", async () => {
     await expect(client.app`select pg_sleep(0.4)`).rejects.toMatchObject({ code: "57014" });
-    // system 池宽松（5min >> 0.4s）：resolve 即证明分档生效——长任务不被业务 30s 砍。
-    await expect(client.system`select pg_sleep(0.4)`).resolves.toBeDefined();
+    // system 池宽松（5min >> 0.4s）：查询完整执行并返回哨兵值，证明长任务未被业务超时砍掉。
+    const rows = await client.system<{ ok: number }[]>`select pg_sleep(0.4), 1 as ok`;
+    expect(rows[0]?.ok).toBe(1);
   });
 
   it("onnotice 端到端：PG RAISE WARNING → 注入的 logger.warn 收到 db.pool.notice（守 wiring 回归）", async () => {

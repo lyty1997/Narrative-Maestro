@@ -338,12 +338,15 @@ describe("A.05-5 Repository 运行时行为", () => {
       `
     ).rejects.toThrow(/chapter_versions_source_check/i);
     // 合法值仍可插入（约束不误伤正常写路径）。
-    await expect(
-      client.system`
-        insert into chapter_versions (id, tenant_id, project_id, chapter_id, git_ref, source, created_by_user_id)
-        values (${createUuidV7()}, ${tenantId}, ${insert.id}, ${chapterId}, ${"c".repeat(40)}, 'author', ${userId})
-      `
-    ).resolves.not.toThrow();
+    const validVersionId = createUuidV7();
+    await client.system`
+      insert into chapter_versions (id, tenant_id, project_id, chapter_id, git_ref, source, created_by_user_id)
+      values (${validVersionId}, ${tenantId}, ${insert.id}, ${chapterId}, ${"c".repeat(40)}, 'author', ${userId})
+    `;
+    const validRows = await client.system<{ source: string }[]>`
+      select source from chapter_versions where id = ${validVersionId}
+    `;
+    expect(validRows).toEqual([{ source: "author" }]);
   });
 
   it("eventstore 同 stream 连续 append 分配递增 revision（advisory lock + MAX+1）", async () => {

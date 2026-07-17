@@ -73,10 +73,10 @@ describe("A.11 GiteaClient.createRepo", () => {
     expect(fetchMock).toHaveBeenCalledOnce();
 
     const call = recordedCalls[0];
-    expect(call).toBeDefined();
+    if (call === undefined) throw new Error("期望记录一次 Gitea createRepo 请求");
     // 末尾斜杠已规整，org 入 path，repo 名取路径末段。
-    expect(call?.input).toBe("http://127.0.0.1:3001/api/v1/orgs/nm-platform/repos");
-    const init = call?.init;
+    expect(call.input).toBe("http://127.0.0.1:3001/api/v1/orgs/nm-platform/repos");
+    const init = call.init;
     expect(init?.method).toBe("POST");
     expect(new Headers(init?.headers).get("authorization")).toBe("token test-token-secret");
     expect(init?.signal).toBeInstanceOf(AbortSignal);

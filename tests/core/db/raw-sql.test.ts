@@ -10,15 +10,18 @@
  */
 import { describe, expect, it } from "vitest";
 
+import { PgDialect } from "drizzle-orm/pg-core";
+import type { SQL } from "drizzle-orm";
+
 import { setTenantSession } from "@narrative-maestro/core";
 import type { SqlExecutor } from "@narrative-maestro/core";
 
 const VALID_TENANT = "00000000-0000-0000-0000-0000000000a1";
 const VALID_USER = "00000000-0000-0000-0000-0000000000b2";
 
-// 记录式执行器：捕获 execute 收到的 query，断言「发了几次」。
-function recordingExecutor(): { executor: SqlExecutor; calls: unknown[] } {
-  const calls: unknown[] = [];
+// 记录式执行器：捕获 execute 收到的 SQL，再由 PostgreSQL dialect 编译并核对占位符与参数。
+function recordingExecutor(): { executor: SqlExecutor; calls: SQL[] } {
+  const calls: SQL[] = [];
   return {
     calls,
     executor: {
@@ -31,10 +34,18 @@ function recordingExecutor(): { executor: SqlExecutor; calls: unknown[] } {
 }
 
 describe("setTenantSession", () => {
-  it("合法 ctx → 执行一次 set_config 查询", async () => {
+  it("合法 ctx → 仅执行参数化 set_config，tenant/user 不拼进 SQL 文本", async () => {
     const { executor, calls } = recordingExecutor();
     await setTenantSession(executor, { tenantId: VALID_TENANT, userId: VALID_USER });
     expect(calls).toHaveLength(1);
+    const query = calls[0];
+    if (query === undefined) throw new Error("期望捕获一条 set_config 查询");
+
+    const compiled = new PgDialect().sqlToQuery(query);
+    expect(compiled.sql).toBe(
+      "select set_config('app.tenant_id', $1, true), set_config('app.user_id', $2, true)"
+    );
+    expect(compiled.params).toEqual([VALID_TENANT, VALID_USER]);
   });
 
   it("非法 tenantId → 抛错且不发任何查询（UUID 兜底防注入）", async () => {
