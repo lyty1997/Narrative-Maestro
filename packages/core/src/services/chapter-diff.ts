@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：实现章节文本差异流程及其业务不变量。
+ */
+
+/**
  * 章节版本 diff 计算（A.11-P4 / chapter-publish-spec §5.1）。
  *
  * 为什么在 TS 端算：Gitea 1.24.6 `/compare` 只返回 commit 列表、不返回 diff 文本（D11）。章节是单文件，

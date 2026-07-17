@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：使用真实 PostgreSQL 验证认证服务的事务、权限与回归边界。
+ */
+
+/**
  * A.07甲 AuthService 真 PG 集成矩阵（方案甲，后端自管 session）。
  * 需 docker PG + db:migrate + db:roles；用 `pnpm test:db` 跑。每个用例用唯一 email 自隔离。
  *

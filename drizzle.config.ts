@@ -1,3 +1,9 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：配置 Drizzle Kit 的 PostgreSQL schema、迁移目录与开发连接。
+ */
+
 import { defineConfig } from "drizzle-kit";
 
 export default defineConfig({

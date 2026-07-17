@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：解析并校验 Gitea adapter 所需环境配置。
+ */
+
+/**
  * Gitea 适配器环境变量的统一校验层（§5.3 + TS 规范「环境变量禁止直接 process.env，必须走统一校验层」）。
  *
  * 角色：章节正文走 Gitea 仓库存储（git-governance §1）。本 loader 把启动期的 Gitea 连接配置（base URL +

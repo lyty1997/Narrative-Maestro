@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：定义共享 API 错误的共享 wire schema、DTO 与输入边界。
+ */
+
+/**
  * M1 错误码 ABI（前后端共享，不能随意改名）。
  *
  * 归属（F5）：本文件出「错误码枚举 + code→httpStatus 映射表」，纯类型 + 数据、无行为；

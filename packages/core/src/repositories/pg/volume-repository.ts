@@ -1,3 +1,9 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：实现卷的 PostgreSQL 查询、写入与映射行为。
+ */
+
 /** VolumeRepository 的 PG 实现。所有查询运行于已注入 RLS 上下文的 tenant transaction。 */
 import { and, eq, isNull } from "drizzle-orm";
 

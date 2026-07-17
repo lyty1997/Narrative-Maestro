@@ -1,4 +1,10 @@
-﻿# Narrative Maestro — Agent 入口
+﻿<!--
+作者：lyty1997（Vincent-lu）
+GitHub：https://github.com/lyty1997
+文件摘要：定义 Narrative Maestro 的 Agent 入口、设计门槛与规则导航。
+-->
+
+# Narrative Maestro — Agent 入口
 
 > 仅保留默认注入所需约束；具体内容按链接加载，禁止在此复制。
 

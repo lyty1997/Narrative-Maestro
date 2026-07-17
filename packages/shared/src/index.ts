@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：汇总并导出 Shared 包的 API 契约与基础类型。
+ */
+
+/**
  * @narrative-maestro/shared 公共出口。
  *
  * 前后端共享的 wire DTO + zod schema + 错误码 ABI + 枚举词表。

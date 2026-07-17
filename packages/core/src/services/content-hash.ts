@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：按 UTF-8 字节计算章节正文的稳定 SHA-256 哈希。
+ */
+
+/**
  * content_hash 计算（A.11 / chapter-publish-spec §4.1 / eventstore-spec §8.2c）。
  *
  * `content_hash = sha256(章节正文)`（小写 hex）。它是「正文是否真的变了」的唯一判据，被两处共用且必须**字节级一致**：

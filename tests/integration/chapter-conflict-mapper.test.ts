@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：验证章节冲突 wire current 映射的 API 或外部适配集成边界。
+ */
+
+/**
  * 章节冲突 current 的 domain→wire 映射：锁定三种快照形状、内部字段剔除，以及每条分支都经共享 schema
  * 校验。纯映射测试，不连 PG/Gitea。
  */

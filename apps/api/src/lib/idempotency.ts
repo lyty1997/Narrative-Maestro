@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：提供API 幂等请求能力及其 API 层边界。
+ */
+
+/**
  * 写请求的 Idempotency-Key → CommandContext 解析（m1-api-contract §1.3b）。
  *
  * 角色：幂等键是「一次写操作的重放保护号」——客户端格式 `<scope>:<uuidv7>`，服务端以路由静态推导的

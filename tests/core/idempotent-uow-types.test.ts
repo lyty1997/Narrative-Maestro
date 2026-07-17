@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：验证幂等工作单元编译期类型约束的核心行为、类型契约与回归场景。
+ */
+
+/**
  * #26 幂等 UoW 选项类型收紧的**编译期**契约测试：用 @ts-expect-error 锁定「非法「E ↔ externalEffect」组合
  * 类型层不可达」。纯类型断言（无 PG）——真正的守卫在 tsc（pnpm typecheck，include 含 tests/**）：若哪天收紧被
  * 移除（externalEffect 退回与 E 无关的可选属性），被守卫行不再报错，tsc 会因「未使用的 @ts-expect-error」而失败。

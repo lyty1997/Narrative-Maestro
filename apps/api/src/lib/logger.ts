@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：提供结构化请求日志能力及其 API 层边界。
+ */
+
+/**
  * 结构化 JSON 日志（对齐 m1-api-contract §3.3）：一行一事件，含 ts / level / event / request_id / trace_id 等。
  *
  * 用 pino：高性能 + child bindings（请求级 logger 继承 request_id/trace_id）+ redact 脱敏。

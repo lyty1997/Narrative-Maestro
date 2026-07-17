@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：使用真实 PostgreSQL 验证规则应用服务的事务、权限与回归边界。
+ */
+
+/**
  * Rules 纵切真 PG 回归：真实默认卷解析、create 幂等/冲突、列表 keyset/过滤、PATCH revision CAS，
  * 以及 rules.created / rules.updated 与业务行的原子落库。每个用例造独立 tenant/project。
  */

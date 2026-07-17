@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：使用真实 PostgreSQL 验证PostgreSQL 仓储实现的事务、权限与回归边界。
+ */
+
+/**
  * A.05-5 真 PG 集成矩阵：验证 A.05-1/-3/-4 的运行时行为（RLS 真隔离、append-only、advisory revision、
  * 表达式索引 upsert、幂等状态机、bootstrap）。需 docker PG + db:migrate + db:roles；用 `pnpm test:db` 跑。
  * 自隔离：每个用例用 createUuidV7 造全新 tenant/user/project，互不干扰，无需 truncate。

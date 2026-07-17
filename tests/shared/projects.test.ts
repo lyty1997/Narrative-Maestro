@@ -1,3 +1,9 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：验证项目的共享 schema、序列化与输入边界。
+ */
+
 /** Projects wire schema：守住配置 JSONB 的 16KB/20 层边界，并保持出站资源兼容。 */
 import { describe, expect, it } from "vitest";
 

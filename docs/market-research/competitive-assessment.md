@@ -1,3 +1,9 @@
+<!--
+作者：lyty1997（Vincent-lu）
+GitHub：https://github.com/lyty1997
+文件摘要：记录《Narrative Maestro — 竞争力评估与学习建议》的市场调研、比较分析与产品启示。
+-->
+
 # Narrative Maestro — 竞争力评估与学习建议
 
 > 调研日期：2026-03-18

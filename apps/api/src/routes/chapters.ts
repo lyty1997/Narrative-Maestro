@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：定义章节 API 路由、输入校验与响应映射。
+ */
+
+/**
  * 业务路由：单章节读取 + publish / revert + 版本读（挂 /api/v1/chapters，已过 auth-boundary + CSRF + domain-error-boundary）。
  *
  * 章节 create/list 是项目下子资源（在 routes/projects.ts）；本路由承载顶层 by-id 读取、publish（P3）、版本读 versions/diff（P4）、revert（P5）。

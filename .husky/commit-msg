@@ -1,1 +1,5 @@
+# 作者：lyty1997（Vincent-lu）
+# GitHub：https://github.com/lyty1997
+# 文件摘要：在 commit-msg 阶段执行 commitlint 提交信息门禁。
+
 pnpm exec commitlint --edit "$1"

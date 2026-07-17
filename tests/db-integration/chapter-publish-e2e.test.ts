@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：使用真实 PostgreSQL 验证章节发布跨 PostgreSQL 与 Gitea 链路的事务、权限与回归边界。
+ */
+
+/**
  * A.11-P6（#25）真 Gitea + 真 PG 端到端矩阵：用**真 GiteaClient**（HTTP 调真 Gitea 实例）替代前几片的内存 fake，
  * 验证 fake 所假设的 Gitea 行为与真实例一致——content_hash 复用、last_commit_sha 语义、404 首发、commit message 回读、
  * SHA 形态（真 Gitea SHA-1=40 hex）。前置：docker PG + db:migrate + db:roles + `pnpm gitea:init`（admin/org/token 写 .env）。

@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：实现LLM 用量的 PostgreSQL 查询、写入与映射行为。
+ */
+
+/**
  * UsageRepository 的 PG 实现（§6.4）。llm_usage_events 是 append-only（触发器 + 无 UPDATE/DELETE 授权双兜底）；
  * quota_monthly_buckets 用 INSERT ... ON CONFLICT DO UPDATE 累加（唯一索引含 coalesce 表达式，故 target 用 sql 表达）。
  * event/bucket 的行 id 由本层用 createUuidV7 生成（接口入参不带 id）。

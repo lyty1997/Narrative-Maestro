@@ -1,3 +1,9 @@
+<!--
+作者：lyty1997（Vincent-lu）
+GitHub：https://github.com/lyty1997
+文件摘要：定义《M1 前端模块实现手册》的设计内容、约束与维护边界。
+-->
+
 # M1 前端模块实现手册
 
 > 前端模块 | 真相源 | 与 `../implementation-plan.md §4.3`、`../architecture.md §10`、`../backend/api/m1-api-contract.md` 联动

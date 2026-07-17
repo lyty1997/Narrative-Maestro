@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：定义LLM 用量仓储接口与数据访问契约。
+ */
+
+/**
  * UsageRepository 边界（§6.4）。llm_usage_events 是 append-only：禁止 UPDATE / DELETE；
  * append 失败必须让上层 LLM 调用失败（计量真相源不能丢）。
  */

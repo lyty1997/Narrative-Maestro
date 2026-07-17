@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：使用真实 PostgreSQL 验证章节应用服务的事务、权限与回归边界。
+ */
+
+/**
  * A.08 ChapterService 真 PG 集成矩阵：create(UoW)/get/list 的契约行为 + publish 顺延校验。
  * 需 docker PG + db:migrate + db:roles；用 `pnpm test:db` 跑。每个用例造全新 tenant/project 自隔离。
  *

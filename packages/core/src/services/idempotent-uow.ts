@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：实现幂等跨存储工作单元流程及其业务不变量。
+ */
+
+/**
  * withIdempotentUnitOfWork 的实现（§7.2）——幂等 + Unit of Work 的统一编排 helper。
  *
  * 三事务结构（见契约 §7.2「三事务结构」）：

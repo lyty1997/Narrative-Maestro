@@ -1,3 +1,7 @@
+-- 作者：lyty1997（Vincent-lu）
+-- GitHub：https://github.com/lyty1997
+-- 文件摘要：移除章节版本来源字段的数据库约束。
+
 -- 0002 回滚：撤 chapter_versions.source 的 CHECK 约束（#28）。
 -- 表级 `ALTER TABLE IF EXISTS` + 约束级 `DROP CONSTRAINT IF EXISTS` 双重 IF EXISTS 使空跑安全（#27/#28 复核修复）：
 -- 关键——`DROP CONSTRAINT IF EXISTS` 只护约束不护表；db-rollback.sh 按降序逆序回滚（0002.down 在 0001.down 之前跑），

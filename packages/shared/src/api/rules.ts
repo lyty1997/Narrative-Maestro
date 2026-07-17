@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：定义规则的共享 wire schema、DTO 与输入边界。
+ */
+
+/**
  * Rule DTO（wire，snake_case）。
  * 对齐 `docs/backend/api/m1-api-contract.md §7.4 / §8.3`。
  *

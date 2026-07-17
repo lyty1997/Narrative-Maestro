@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：定义核心领域错误、冲突快照与稳定失败语义。
+ */
+
+/**
  * core 层域错误基类（§10 错误映射 / §7.2 幂等失败分类）。
  *
  * 分层动机：core 传输无关，**不依赖** apps/api 的 `AppError`（那是 HTTP 边界的行为类）。core 只携带稳定的

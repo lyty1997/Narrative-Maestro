@@ -1,3 +1,9 @@
+<!--
+作者：lyty1997（Vincent-lu）
+GitHub：https://github.com/lyty1997
+文件摘要：索引工具链与环境中的已知问题、关键词和稳定规避方式。
+-->
+
 # 已知问题 Topic 索引
 
 > 本文件是**回归检索表**，不是事故报告。只按错误、组件或 ID 关键词检索；历史经过见 Git / issue / [`progress.md`](../docs/archive/progress.md)，当前行为以 `docs/` 真相源为准。

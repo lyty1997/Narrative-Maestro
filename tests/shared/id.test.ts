@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：验证共享标识符 schema的共享 schema、序列化与输入边界。
+ */
+
+/**
  * createUuidV7 单测：格式合规（过 UuidSchema）、version=7、variant 合规、唯一性、时间有序。
  */
 import { describe, expect, it } from "vitest";

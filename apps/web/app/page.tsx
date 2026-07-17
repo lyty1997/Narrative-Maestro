@@ -1,3 +1,9 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：提供 Web 应用首页的基础界面与产品入口。
+ */
+
 export default function HomePage(): React.ReactElement {
   return (
     <main className="workspace-shell">

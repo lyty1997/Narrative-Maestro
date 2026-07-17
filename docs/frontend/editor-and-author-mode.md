@@ -1,3 +1,9 @@
+<!--
+作者：lyty1997（Vincent-lu）
+GitHub：https://github.com/lyty1997
+文件摘要：定义《章节作者编辑模式（A1-A6）》的设计内容、约束与维护边界。
+-->
+
 # 章节作者编辑模式（A1-A6）
 
 > 前端模块 | 真相源 | 与 `../architecture.md §10.8.3` 顶层指针 + `../cross-cutting/concurrency-w-plus.md` 多 tab 冲突 UI 联动

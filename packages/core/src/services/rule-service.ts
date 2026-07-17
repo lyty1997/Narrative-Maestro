@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：实现规则应用服务流程及其业务不变量。
+ */
+
+/**
  * RuleService：M1 章节级细纲 / 写作约束纵切。
  *
  * create 走幂等 UoW，保证 rules 行、rules.created 与成功快照原子；PATCH 依 revision 乐观锁，

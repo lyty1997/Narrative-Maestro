@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：实现EventStore的 PostgreSQL 查询、写入与映射行为。
+ */
+
+/**
  * EventStoreRepository 的 PG 实现（§6.5 / eventstore-spec §9.1）。
  * append 在同事务内：advisory_xact_lock 串行化同 (tenant, stream) 的 revision 分配 → MAX+1 → INSERT。
  * tenant 隔离由 RLS（事务已设 app.tenant_id）兜底，查询不再显式带 tenant_id 条件。

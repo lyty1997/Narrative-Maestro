@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：实现受控 Gitea HTTP 客户端与内容提交语义。
+ */
+
+/**
  * GiteaClient：把 GitRepoProvisioner（建仓，A.11-P0）+ GitContentStore（读/幂等提交单文件，A.11-P2）两个窄端口
  * 翻译成 Gitea HTTP API 调用，让 Project/Chapter service 不直接耦合 Gitea（类比 C 里 `.c` 实现多个 `.h` 接口）。
  *

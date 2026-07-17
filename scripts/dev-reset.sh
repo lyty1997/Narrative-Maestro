@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+
+# 作者：lyty1997（Vincent-lu）
+# GitHub：https://github.com/lyty1997
+# 文件摘要：重置本地开发服务及其持久化数据并重新初始化环境。
+
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

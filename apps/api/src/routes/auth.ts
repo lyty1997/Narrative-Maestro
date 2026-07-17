@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：定义认证 API 路由、输入校验与响应映射。
+ */
+
+/**
  * Auth 路由（方案甲，§1.3a / §7.1）。
  * - /api/auth/*（lifecycle，不经 auth-boundary，登录前无 session）：dev-login / logout / csrf。
  * - /api/v1/auth/me（经 auth-boundary，读 c.var 已挂的 user/tenant）：返回 AuthMeResponse。

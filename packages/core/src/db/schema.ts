@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：定义 Drizzle 数据库表、枚举与关系镜像。
+ */
+
+/**
  * Drizzle 类型化 schema：migration 0001 的「查询层镜像」。
  *
  * 真相源仍是手写的 `migrations/0001_business_foundation.sql`（索引 / 约束 / RLS / 触发器以它为准）；

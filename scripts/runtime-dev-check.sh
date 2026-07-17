@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+
+# 作者：lyty1997（Vincent-lu）
+# GitHub：https://github.com/lyty1997
+# 文件摘要：编排开发服务启动、迁移和运行时 smoke、stability 或 load 检查。
+
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

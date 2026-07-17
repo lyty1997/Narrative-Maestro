@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：验证认证与 CSRF token 管线的 API 或外部适配集成边界。
+ */
+
+/**
  * #9 GET /api/auth/csrf token 签发幂等性契约（mock，不连 PG）：
  * 用真实 createAuthLifecycleRoutes + 假 authService 组测试 app，验证 read-or-mint——
  * 有 nm.csrf cookie 复用同 token、无则新建。防回归退回「每次轮换 token」导致多 tab / 在途写被 403。

@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：定义项目 API 路由、输入校验与响应映射。
+ */
+
+/**
  * 业务路由：项目 CRUD + 项目下章节 create/list（挂 /api/v1/projects，已过 auth-boundary + CSRF + domain-error-boundary）。
  *
  * 分层：handler 只做 wire↔domain 映射 + 调 service + 按 outcome 分流，业务规则全在 core service。

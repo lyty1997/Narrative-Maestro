@@ -1,3 +1,9 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：负责规则领域对象到 API wire DTO 的稳定映射。
+ */
+
 /** Rule domain→wire 映射：内部 camelCase 记录转为稳定的 snake_case RuleResource。 */
 import { RuleResourceSchema } from "@narrative-maestro/shared";
 import type { RuleResource } from "@narrative-maestro/shared";

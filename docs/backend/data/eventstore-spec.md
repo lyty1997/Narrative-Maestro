@@ -1,3 +1,9 @@
+<!--
+作者：lyty1997（Vincent-lu）
+GitHub：https://github.com/lyty1997
+文件摘要：定义《EventStore Spec》的设计内容、约束与维护边界。
+-->
+
 # EventStore Spec
 
 > 本文档定义 Narrative Maestro Phase 1 的 EventStore（事件溯源底座）完整规范——schema、事件目录、命名规约、schema 演进、跨存储一致性、查询 API、保留期。

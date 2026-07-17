@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：提供请求参数解析与 schema 校验能力及其 API 层边界。
+ */
+
+/**
  * 入站 JSON body 的 zod 解析（系统边界校验，§5）。解析失败统一映射成 request.validation_failed（400），
  * 内部细节（zod 报文）只落 logMessage、不进响应体。各路由 handler 复用，避免散写 try/catch。
  */

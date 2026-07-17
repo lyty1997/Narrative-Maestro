@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：启动 API HTTP 服务并管理进程级运行时生命周期。
+ */
+
+/**
  * 生产/dev 启动入口：校验配置（生产硬断言失败即退出）→ 装配 container（真 PG）→ createApp → serve。
  */
 import { serve } from "@hono/node-server";

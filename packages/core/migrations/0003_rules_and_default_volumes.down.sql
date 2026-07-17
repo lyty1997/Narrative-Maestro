@@ -1,3 +1,7 @@
+-- 作者：lyty1997（Vincent-lu）
+-- GitHub：https://github.com/lyty1997
+-- 文件摘要：回滚规则、默认卷及其章节关联数据结构。
+
 ALTER TABLE IF EXISTS chapters DROP CONSTRAINT IF EXISTS chapters_volume_owner_fk;
 DROP INDEX IF EXISTS chapters_tenant_project_volume_chapter_idx;
 ALTER TABLE IF EXISTS chapters ALTER COLUMN volume_id DROP NOT NULL;

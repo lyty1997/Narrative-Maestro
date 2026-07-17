@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：封装带租户上下文的 PostgreSQL 事务执行边界。
+ */
+
+/**
  * 事务 helper 与 Repository 工厂边界（§5 / §7.2）。
  *
  * 类型签名 + withTenantTransaction / withSystemTransaction 的 PG 实现（A.05-3）；Repository 工厂

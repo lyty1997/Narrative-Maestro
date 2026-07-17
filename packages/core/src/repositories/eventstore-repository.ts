@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：定义EventStore仓储接口与数据访问契约。
+ */
+
+/**
  * EventStoreRepository 边界（§6.5）——是 eventstore-spec §9.2 EventStoreService 的 M1 子集（仅 append + list）。
  * EventStoreAppendInput 复用 EventDraft 形状：不含 stream_revision，由 append 在事务内用 advisory lock + MAX+1 分配。
  * append 与业务表更新必须在同一 PG 事务（§7.2 硬约束）。

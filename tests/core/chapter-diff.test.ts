@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：验证章节文本差异的核心行为、类型契约与回归场景。
+ */
+
+/**
  * computeUnifiedDiff 单元测试（A.11-P4 / chapter-publish-spec §5.1）：纯函数，不连 PG/Gitea。
  *
  * 锁死三组契约不变量（对应 review P1/P2）：

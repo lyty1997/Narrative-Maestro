@@ -1,3 +1,9 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：定义JSON 对象输入边界的共享 wire schema、DTO 与输入边界。
+ */
+
 /** JSONB 入站对象的共同安全边界：只收 JSON 值、拒绝循环/过深结构，并按 UTF-8 字节限制大小。 */
 import { z } from "zod";
 

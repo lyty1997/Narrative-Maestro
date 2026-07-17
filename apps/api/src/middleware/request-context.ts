@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：实现请求上下文与追踪标识中间件及其请求安全边界。
+ */
+
+/**
  * request-context middleware（管线第一道，§4.1）：每请求生成 request_id（后端 UUIDv7）+
  * trace_id（X-Trace-Id header 优先、后端兜底）+ startedAt，挂到 c；创建带 request_id/trace_id 的
  * 请求级 logger child（c.get("logger")）。请求前后打 api.request_started / api.request_completed。

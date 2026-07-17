@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：使用真实 PostgreSQL 验证幂等跨存储工作单元的事务、权限与回归边界。
+ */
+
+/**
  * A.07 withIdempotentUnitOfWork 真 PG 集成矩阵：验证三事务编排 + 幂等状态机在真库上的行为。
  * 需 docker PG + db:migrate + db:roles；用 `pnpm test:db` 跑。每个用例造全新 tenant/project/key 自隔离。
  *

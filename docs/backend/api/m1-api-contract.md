@@ -1,3 +1,9 @@
+<!--
+作者：lyty1997（Vincent-lu）
+GitHub：https://github.com/lyty1997
+文件摘要：定义《M1 API / DTO / 日志契约》的设计内容、约束与维护边界。
+-->
+
 # M1 API / DTO / 日志契约
 
 > 后端 API 层 | 真相源 | 与 `../../implementation-plan.md §4 M1`、`../../cross-cutting/i18n-and-error-codes.md` 联动

@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：提供API 应用错误能力及其 API 层边界。
+ */
+
+/**
  * AppError：业务 / 系统错误基类（在 shared 错误码 ABI 的纯数据之上建行为，契约见 repository-and-transaction-contract §4.3）。
  *
  * HTTP 响应只暴露 code + params（+ 409 的 current）；logMessage 仅落日志，绝不进响应体——

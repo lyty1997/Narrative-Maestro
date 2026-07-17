@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：使用真实 PostgreSQL 验证数据库连接池安全与关闭边界的事务、权限与回归边界。
+ */
+
+/**
  * #31 连接池加固·真 PG 集成验证：需 docker PG + db:migrate + db:roles，用 `pnpm test:db` 跑。
  *
  * 覆盖四件运行时行为（纯单测证不了，必须真 PG）：

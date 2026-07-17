@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：集中封装经审查的参数化原生 SQL 查询。
+ */
+
+/**
  * 受控 raw SQL 白名单（§9）。Drizzle 表达不了 PG session variable，故 SET LOCAL 这类原语集中在此唯一落点，
  * 业务层与 handler 一律禁止拼 SQL。
  */

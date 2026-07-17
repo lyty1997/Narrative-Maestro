@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：使用真实 PostgreSQL 验证项目应用服务的事务、权限与回归边界。
+ */
+
+/**
  * A.08 ProjectService 真 PG 集成矩阵：在真库上验证 create(UoW)/list/get/patch/delete 的契约行为。
  * 需 docker PG + db:migrate + db:roles；用 `pnpm test:db` 跑。每个用例造全新 tenant 自隔离。
  *

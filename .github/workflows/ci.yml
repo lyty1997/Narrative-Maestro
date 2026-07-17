@@ -1,3 +1,7 @@
+# 作者：lyty1997（Vincent-lu）
+# GitHub：https://github.com/lyty1997
+# 文件摘要：编排主开发分支与 Pull Request 的质量、迁移和依赖审计门禁。
+
 name: CI
 
 on:

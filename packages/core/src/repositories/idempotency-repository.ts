@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：定义幂等记录仓储接口与数据访问契约。
+ */
+
+/**
  * IdempotencyRepository 边界（§6.6）。F9 后唯一约束 = (tenant_id, user_id, operation_type, idempotency_key)。
  * 状态机 processing → succeeded | failed_retryable | failed_final；replay 复现原 HTTP 响应。
  * begin/replay/conflict/in_progress 判定 + markSucceeded/Failed 由 withIdempotentUnitOfWork 统一驱动（§7.2）。

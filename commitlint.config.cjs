@@ -1,3 +1,9 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：配置双语 Conventional Commit 的类型、scope 与正文校验规则。
+ */
+
 module.exports = {
   extends: ["@commitlint/config-conventional"],
   rules: {

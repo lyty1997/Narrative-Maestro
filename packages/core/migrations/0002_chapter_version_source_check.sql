@@ -1,3 +1,7 @@
+-- 作者：lyty1997（Vincent-lu）
+-- GitHub：https://github.com/lyty1997
+-- 文件摘要：为章节版本来源字段增加数据库枚举约束。
+
 -- 0002：chapter_versions.source 加 CHECK 约束（#28）。
 --
 -- 动机（读写防御不对称收口）：

@@ -1,4 +1,10 @@
 <#
+作者：lyty1997（Vincent-lu）
+GitHub：https://github.com/lyty1997
+文件摘要：提取并编译 Markdown 中的 PlantUML 图，验证产物可生成。
+#>
+
+<#
 .SYNOPSIS
 Extract and compile PlantUML blocks from a Markdown file.
 

@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：验证项目 API的 API 或外部适配集成边界。
+ */
+
+/**
  * A.08 业务路由契约自测（mock service，不连 PG）：用真 createApp（含 auth-boundary + CSRF +
  * domain-error-boundary + 路由 + wire mapper），通过 Hono app.request 验证 envelope / 幂等头 / 错误翻译 /
  * 空 PATCH 短路 / CSRF 守护 / domain↔wire 映射。service 用假实现，按用例注入返回或抛错。

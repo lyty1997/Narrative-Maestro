@@ -1,3 +1,9 @@
+<!--
+作者：lyty1997（Vincent-lu）
+GitHub：https://github.com/lyty1997
+文件摘要：提供 Pull Request 的变更、验证与风险说明模板。
+-->
+
 ## 变更说明
 
 - 

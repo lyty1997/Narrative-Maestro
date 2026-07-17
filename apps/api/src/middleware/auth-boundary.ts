@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：实现认证边界中间件及其请求安全边界。
+ */
+
+/**
  * auth-boundary middleware（管线第二段，§4.1 / §1.3a）：只挂 /api/v1/*。
  *
  * 读 session cookie → authService.resolveSession（查 sessions 表 + ensureDefaultTenant）→ 把

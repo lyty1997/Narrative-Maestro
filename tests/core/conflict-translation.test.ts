@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：验证数据库并发冲突翻译的核心行为、类型契约与回归场景。
+ */
+
+/**
  * translateRepositoryConflict 单测（#14）：把 repo 层 RepositoryConflictError 收敛翻译成 service facade
  * 的普通 DomainError。锁定三条分支——命中翻译（含 final/409/params）、码不匹配放行、非冲突异常放行。
  * ConflictErrorCode 已由类型层排除，必须走携 current 的专用错误。纯逻辑、无 PG，走默认 vitest 配置。

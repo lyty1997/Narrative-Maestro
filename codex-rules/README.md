@@ -1,3 +1,9 @@
+<!--
+作者：lyty1997（Vincent-lu）
+GitHub：https://github.com/lyty1997
+文件摘要：提供工程规则的唯一入口、topic 路由与维护边界。
+-->
+
 # Codex 工程规则索引
 
 > 工程规范唯一入口。按任务选择 topic；产品与架构真相源在 [`docs/README.md`](../docs/README.md)。

@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：定义认证的共享 wire schema、DTO 与输入边界。
+ */
+
+/**
  * Auth DTO（wire）。对齐 `docs/backend/api/m1-api-contract.md §8.1a`。
  *
  * 注意：`TenantContext` 不在这里——它是服务端内部上下文（非 wire DTO，前端不接收），

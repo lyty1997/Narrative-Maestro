@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：使用真实 PostgreSQL 验证认证 API的事务、权限与回归边界。
+ */
+
+/**
  * A.07甲 auth HTTP 全流程 真 PG 集成：用真 container（真 PG）+ createApp，经 Hono app.request 打通
  * dev-login → 下发 cookie → /api/v1/auth/me（auth-boundary 验 session + ensureDefaultTenant）。
  * 需 docker PG + db:migrate + db:roles；用 `pnpm test:db` 跑。

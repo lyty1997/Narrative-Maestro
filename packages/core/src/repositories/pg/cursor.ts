@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：编码、解码并校验 PostgreSQL keyset 分页 cursor。
+ */
+
+/**
  * keyset 分页游标的不透明编解码（base64url(JSON)）。前端拿到当不透明串回传，不解析内部结构。
  * 解码出 unknown，由各 Repository 用 zod 校验自己的游标形状（避免 any 蔓延）。
  */

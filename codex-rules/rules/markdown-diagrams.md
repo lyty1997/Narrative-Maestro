@@ -1,3 +1,9 @@
+<!--
+作者：lyty1997（Vincent-lu）
+GitHub：https://github.com/lyty1997
+文件摘要：规定《Markdown 图规则》涉及的工程纪律、执行边界与验证要求。
+-->
+
 # Markdown 图规则
 
 > 修改含 PlantUML 的文档时，同时加载并执行 [`markdown-plantuml` skill](../skills/markdown-plantuml/SKILL.md)。

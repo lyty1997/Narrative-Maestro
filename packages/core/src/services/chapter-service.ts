@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：实现章节应用服务流程及其业务不变量。
+ */
+
+/**
  * ChapterService facade（§8.2 / §8.3 / §8.5）：组合「写链」「基础章节读」「版本读链」为对外单一门面。
  *
  * #41 拆分后本文件只做三件事：① 声明对外契约 ChapterService / ChapterServiceDeps；② 组合三个方法组

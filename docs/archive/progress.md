@@ -1,4 +1,10 @@
-﻿# Narrative Maestro — 项目进度
+﻿<!--
+作者：lyty1997（Vincent-lu）
+GitHub：https://github.com/lyty1997
+文件摘要：记录 Narrative Maestro 的开发进展、验证结果与遗留事项。
+-->
+
+# Narrative Maestro — 项目进度
 
 ## 任务记录
 
@@ -3103,3 +3109,21 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **过程告警**：本次验证曾把 `pnpm db:rollback` 误按“只回最新”理解，但仓库 runner 实际会降序回滚**全部**已应用迁移，因而清空了本机开发库业务数据。随后已 fresh apply 0001–0005、重建 roles 并通过全量真库测试，schema 已恢复；原开发数据无法恢复。稳定规避已新增 `known-issues.md` 的 DB-05：全链 rollback 只用于可丢数据环境，单迁移往返必须使用隔离库。
 
 **遗留**：本轮圈定且具备设计结论的 Open Bug issues 已全部实现；远端 issue 状态未改，改动尚未提交或推送。
+
+### 2026-07-17 | 强化 Git 提交与 CI 工作流规范
+
+**完成内容**：扩充 `codex-rules/rules/git-workflow.md`，明确工作区保护、分支操作授权、完整双语提交信息模板、提交前变更与敏感信息检查、特殊风险边界声明、`git commit -F` 使用要求，以及 push / merge 后必须观察 CI 至 `completed` 且 `conclusion=success` 的完成判据；保留仓库既有分支命名、commitlint 与 GitHub CLI 约束。
+
+**验证**：`pnpm check:docs` 通过（扫描 35 份 Markdown，无悬空引用）；`git diff --check` 通过。
+
+**遗留**：无。
+
+### 2026-07-17 | 全仓一方文件补齐作者与内容摘要
+
+**完成内容**：为 229 个一方维护、支持原生注释的源码、测试、脚本、migration、文档与工程配置统一补齐 `lyty1997（Vincent-lu）`、GitHub 地址和逐文件职责摘要；其中 227 个新增、2 个沿用本轮已写头部。Markdown / HTML comment、TypeScript / JavaScript block comment、Shell / YAML comment、SQL comment 与 PowerShell comment 均按格式适配；BOM、shebang 和 GitHub / Skill front matter 保持解析要求的位置。`.claude/skills` 外部资产、自动生成文件、锁文件、二进制及 JSON 等不支持注释的机器格式明确排除，未错误标记第三方作者。
+
+**规则同步**：在 `codex-rules/rules/language.md` 新增文件头适用范围、固定身份字段、摘要质量、前导内容与排除规则；`codex-workflow.md` 从任何仓库修改都会加载的工作流入口引用该规范。历史 migration 仅增加注释，SQL 语义未改变。
+
+**验证**：全量头部审计 229/229；`pnpm verify` 全绿（26 files / 304 tests）；`pnpm test:db` 真 PostgreSQL 全绿（10 files / 152 tests）；隔离库完成 0002→0003→0004→0004.down→0003.down migration 往返；`pnpm db:check`、Shell `bash -n`、Node `--check`、Prettier 与 `git diff --check` 均通过。
+
+**遗留**：未新增独立 CI 文件头检查器；后续新增文件由工程规则与代码审查约束。

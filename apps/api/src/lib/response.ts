@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：提供统一 API 成功与失败响应能力及其 API 层边界。
+ */
+
+/**
  * 成功响应封套（m1-api-contract §1.4）。meta 注入 request_id / trace_id，供前端链路追踪。
  * 失败响应不走这里——由 error-handler 的全局 onError 统一产出 ErrorResponse。
  */

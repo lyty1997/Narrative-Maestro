@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：验证数据库业务地基、角色与 RLS的核心数据库行为与失败边界。
+ */
+
+/**
  * A.05-1 DB 地基单测：角色断言逻辑 + 环境变量校验层（不连 PG，用 fake sql / 纯对象）。
  * 真·连接级断言（app_user 真的 NOBYPASSRLS、跨租户被拒）属 A.05-5 集成测试矩阵，需真 PG。
  */

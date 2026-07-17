@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+
+# 作者：lyty1997（Vincent-lu）
+# GitHub：https://github.com/lyty1997
+# 文件摘要：在隔离数据库验证 0003 migration 的升级、回滚与兼容路径。
+
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

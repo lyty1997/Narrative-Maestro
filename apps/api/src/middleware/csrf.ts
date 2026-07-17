@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：实现CSRF 防护中间件及其请求安全边界。
+ */
+
+/**
  * CSRF middleware（双提交 cookie 模式，§1.3a）：只挂 /api/v1/*。
  *
  * GET / HEAD / OPTIONS 是安全方法（无副作用），跳过；其余方法校验 X-CSRF-Token header 与 nm.csrf cookie 相等。

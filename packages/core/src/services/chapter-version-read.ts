@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：实现章节版本读取流程及其业务不变量。
+ */
+
+/**
  * 章节版本读链（A.11-P4 / §5）：listVersions / getVersion / diffVersions（#41 从 chapter-service.ts 抽出）。
  *
  * 三者同一形状：先在短租户事务里校验章节属租户（chapter.not_found）+ 取建仓路径/章节号（+ 版本行），

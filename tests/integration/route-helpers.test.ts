@@ -1,3 +1,9 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：验证API 路由辅助函数的 API 或外部适配集成边界。
+ */
+
 /** 通用分页 query 边界：limit 必须完整解析为正十进制整数，合法大值才 clamp。 */
 import { Hono } from "hono";
 import { describe, expect, it } from "vitest";

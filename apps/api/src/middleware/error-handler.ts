@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：实现全局错误处理中间件及其请求安全边界。
+ */
+
+/**
  * 全局 onError（管线最后一道，§4.1）：把任何抛出的错误统一转成 ErrorResponse。
  * - AppError → { error_code, params, request_id, trace_id }（ConflictError 额外带 current）+ 其 httpStatus；日志 api.request_failed。
  * - 非 AppError（未预期）→ system.unknown 500，日志记完整 error + stack，响应体**不泄露内部**。

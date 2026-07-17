@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：实现章节的 PostgreSQL 查询、写入与映射行为。
+ */
+
+/**
  * ChapterRepository 的 PG 实现（§6.3）。状态迁移合法性由 service 先校验，本层只做带乐观锁的原子写。
  * 三类乐观锁：updateChapterStatus 用主行 revision；saveDraft 用 draft_revision；publishGitRef 同条 UPDATE 校验三把锁。
  */

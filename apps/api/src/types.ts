@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：定义 API 层共享依赖、上下文与应用类型。
+ */
+
+/**
  * apps/api 的 Hono 环境类型（HTTP 边界对象，传输相关）。
  *
  * RequestContext 不在此重复定义：它是 core 契约 §3.1 的跨层类型（service 写方法签名也消费它），

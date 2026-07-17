@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：实现章节并发冲突快照流程及其业务不变量。
+ */
+
+/**
  * 章节乐观锁冲突的构造单源。
  *
  * core 只持有 ChapterRecord，不依赖 apps/api 的 wire DTO；具体 `current` 形状由 API 边界注入的纯 mapper

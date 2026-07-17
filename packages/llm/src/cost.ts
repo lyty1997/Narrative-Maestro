@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：计算 LLM token 用量对应的成本与计费单位。
+ */
+
+/**
  * 计量成本计算（A.04）。系数表来自 `docs/cross-cutting/quota-billing.md §1`；
  * 模型单价是配置数据（由 caller / A.12 路由层供给正式价），本文件只持有「公式」，不内置假价。
  *

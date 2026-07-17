@@ -1,4 +1,10 @@
-﻿# PWA 离线支持
+﻿<!--
+作者：lyty1997（Vincent-lu）
+GitHub：https://github.com/lyty1997
+文件摘要：定义《PWA 离线支持》的设计内容、约束与维护边界。
+-->
+
+# PWA 离线支持
 
 > 前端模块 | 真相源 | 与 `../architecture.md §10.9` 顶层指针 + `editor-and-author-mode.md` §10.8.3 三层保护 联动
 >

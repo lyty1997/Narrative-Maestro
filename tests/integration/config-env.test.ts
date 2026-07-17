@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：验证环境配置校验的 API 或外部适配集成边界。
+ */
+
+/**
  * #13 loadAppConfig fail-closed 契约（纯单测，不连 PG / 不建 app）：
  * 守住「NODE_ENV 必填、误配置一律拒启动」这条安全姿态，防回归退回静默默认 development 的 fail-open。
  *

@@ -1,3 +1,9 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：配置默认单元与非数据库集成测试的 Vitest 运行范围。
+ */
+
 import { defineConfig } from "vitest/config";
 
 export default defineConfig({

@@ -1,3 +1,9 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：验证规则的共享 schema、序列化与输入边界。
+ */
+
 /** Rules wire schema：守住 JSONB 字节、深度、循环结构与 JSON 值边界。 */
 import { describe, expect, it } from "vitest";
 

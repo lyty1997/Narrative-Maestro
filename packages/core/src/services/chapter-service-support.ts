@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：定义章节服务拆分模块共用的依赖、输入与辅助类型。
+ */
+
+/**
  * ChapterService 写/读两条链共享的内部支撑（#41 从单体 chapter-service.ts 抽出）。
  *
  * 只放「两条链都要用、且无副作用或副作用语义单一」的模块级件：路径/作者拼装、状态机迁移、

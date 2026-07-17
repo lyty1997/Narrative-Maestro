@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：验证数据库连接池事件处理的核心数据库行为与失败边界。
+ */
+
+/**
  * #31 连接池加固单测（快线，不连 PG）：createPoolEventHandlers 的 onnotice 严重度过滤 + onclose 生命周期日志。
  * 验证「PG 警告及以上才 warn、常规通知抑制」「连接关闭记 debug 不谎报 error」——连接事件可见、不埋雷。
  */

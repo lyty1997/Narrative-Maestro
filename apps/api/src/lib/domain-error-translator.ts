@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：提供领域错误到 API 错误的转换能力及其 API 层边界。
+ */
+
+/**
  * DomainError（core，传输无关）→ AppError（apps/api，HTTP 边界行为类）的翻译（契约 §10）。
  *
  * 为什么需要：core service 拒绝业务时抛 DomainError（携稳定 ErrorCode + params + httpStatus），但它不是

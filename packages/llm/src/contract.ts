@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：定义 LLM 调用、provider attempt 与计量结果契约。
+ */
+
+/**
  * @narrative-maestro/llm 计量契约类型（A.04）。
  *
  * 本包只负责「LLM 调用计量」这一件事：把底层 provider 调用包一层，产出可信的 token/成本流水。

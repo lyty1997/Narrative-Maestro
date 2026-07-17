@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+
+# 作者：lyty1997（Vincent-lu）
+# GitHub：https://github.com/lyty1997
+# 文件摘要：幂等初始化开发 Gitea 管理员、平台 token 与组织。
+
 # Gitea 开发实例 bootstrap（幂等）：建 admin 用户 → 生成平台 access token → 建承载 org → 写回 .env。
 #
 # 为什么需要：compose 起的 Gitea 装了 INSTALL_LOCK=true / DISABLE_REGISTRATION=true，没有 admin 用户、

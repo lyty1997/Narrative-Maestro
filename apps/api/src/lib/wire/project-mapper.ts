@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：负责项目领域对象到 API wire DTO 的稳定映射。
+ */
+
+/**
  * Project domain↔wire 映射（边界 F6/F7）：ProjectRecord（camelCase，含内部字段）→ ProjectResource（snake_case wire）。
  *
  * 为什么在 apps/api 这层：core service 传输无关、不 import wire DTO（分层 §2）。映射放边界，并把本函数注入

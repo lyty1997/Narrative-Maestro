@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：定义 UUIDv7 等共享标识符 schema 与品牌类型。
+ */
+
+/**
  * UUIDv7 生成（同构）：服务端 Repository 生成 event / usage 行 id、客户端灵感离线生成 id，共用此实现。
  * 用 Web Crypto（globalThis.crypto.getRandomValues），不依赖 node:crypto，避免把 node 内置模块带进前端 bundle。
  *

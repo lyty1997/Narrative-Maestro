@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：实现项目的 PostgreSQL 查询、写入与映射行为。
+ */
+
+/**
  * ProjectRepository 的 PG 实现（§6.2）。运行在 withTenantTransaction 的事务里，RLS 已设 app.tenant_id：
  * 故 SELECT 自动只见本租户行、跨租户读得 null；INSERT 的 tenant_id 由 RLS WITH CHECK 兜底。
  */

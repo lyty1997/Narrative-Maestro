@@ -1,3 +1,9 @@
+<!--
+作者：lyty1997（Vincent-lu）
+GitHub：https://github.com/lyty1997
+文件摘要：定义《Reviewer Agent — 行为规范文档》的设计内容、约束与维护边界。
+-->
+
 # Reviewer Agent — 行为规范文档
 
 > 后端 Agent 层 | 真相源 | 与 `docs/architecture.md`、`docs/backend/agents/director-spec.md` 联动

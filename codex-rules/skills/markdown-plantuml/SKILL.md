@@ -3,6 +3,12 @@ name: markdown-plantuml
 description: Validate PlantUML diagrams embedded in Markdown. Use when Codex needs to create, edit, debug, or verify Markdown documents containing PlantUML fenced blocks, or when PlantUML rendering errors need to be diagnosed.
 ---
 
+<!--
+作者：lyty1997（Vincent-lu）
+GitHub：https://github.com/lyty1997
+文件摘要：说明《Markdown PlantUML》技能的适用范围、执行流程与验证方式。
+-->
+
 # Markdown PlantUML
 
 Use this skill for Markdown documents that need PlantUML extraction, PlantUML compilation, or rendering error checks.

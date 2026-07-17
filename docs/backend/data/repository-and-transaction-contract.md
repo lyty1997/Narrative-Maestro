@@ -1,3 +1,9 @@
+<!--
+作者：lyty1997（Vincent-lu）
+GitHub：https://github.com/lyty1997
+文件摘要：定义《M1 Repository / Transaction / Request Pipeline 手册》的设计内容、约束与维护边界。
+-->
+
 # M1 Repository / Transaction / Request Pipeline 手册
 
 > 后端数据层 + API 边界 | 真相源 | 与 `data-model.md`、`eventstore-spec.md`、`../api/m1-api-contract.md`、`../../implementation-plan.md §4.1` 联动

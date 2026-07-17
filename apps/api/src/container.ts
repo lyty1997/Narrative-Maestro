@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：组装 API 服务的数据库、领域服务与外部依赖容器。
+ */
+
+/**
  * 组合根：启动期把 core 的 PG 客户端 / 事务 helper / service 装配好，注入给 createApp。
  * 这是 apps/api 唯一碰 DB 连接 + Gitea 配置的地方——handler / middleware 只拿装配好的 service。
  *

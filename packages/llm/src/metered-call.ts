@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：编排 LLM 物理调用、重试降级与逐 attempt 计量。
+ */
+
+/**
  * meteredLlmCall —— 全系统唯一 LLM 业务入口（llm-gateway-spec §8.1 / quota-billing §1）。
  *
  * 职责（「先用后记账」）：

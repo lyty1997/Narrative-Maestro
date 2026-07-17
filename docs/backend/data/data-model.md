@@ -1,4 +1,10 @@
-﻿# 数据模型
+﻿<!--
+作者：lyty1997（Vincent-lu）
+GitHub：https://github.com/lyty1997
+文件摘要：定义《数据模型》的设计内容、约束与维护边界。
+-->
+
+# 数据模型
 
 > 后端数据层 | 真相源 | 与 `../../architecture.md §12` 顶层指针 + `../../cross-cutting/git-governance.md` Gitea 治理 联动
 >

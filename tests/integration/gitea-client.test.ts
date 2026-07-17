@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：验证Gitea 客户端的 API 或外部适配集成边界。
+ */
+
+/**
  * A.11 GiteaClient 契约自测（mock fetch，不连真 Gitea）：验证 createRepo 把端口方法翻译成正确的 Gitea
  * HTTP 调用，且 409（仓已存在）按幂等成功处理、其余非 2xx/网络失败按错误抛出。
  *

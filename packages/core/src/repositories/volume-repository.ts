@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：定义卷仓储接口与数据访问契约。
+ */
+
+/**
  * VolumeRepository 边界（§6.3a）。M1 不开放卷管理 API，但 Project/Chapter/Rule service 都依赖这条数据边界：
  * 项目创建真实默认卷；创建 Chapter/Rule 时把缺省 volume_id 解析成 active volume_number=1。
  */

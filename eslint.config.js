@@ -1,3 +1,9 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：配置项目 TypeScript 与 JavaScript 的静态检查范围和规则。
+ */
+
 import tseslint from "typescript-eslint";
 
 export default tseslint.config(

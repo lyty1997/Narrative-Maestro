@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：定义API 通用分页与基础字段的共享 wire schema、DTO 与输入边界。
+ */
+
+/**
  * M1 共享通用类型（wire 形状真相源）。
  *
  * 单源原则（DoD）：所有枚举/标量以 zod schema 为运行时真相源，TS 类型一律 `z.infer` 派生，

@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：解析并校验 PostgreSQL 连接与池配置。
+ */
+
+/**
  * DB 连接环境变量的统一校验层（§5.3 + TS 规范「环境变量禁止直接 process.env，必须走统一校验层」）。
  * 用 zod 在系统边界把字符串校验/收窄成强类型 DbPoolConfig；调用方（apps/api）把 process.env 整包传进来，
  * 让 process.env 的读取只发生在边界、且必经校验，core 本身不直接碰 node 全局。

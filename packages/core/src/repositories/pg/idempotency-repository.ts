@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：实现幂等记录的 PostgreSQL 查询、写入与映射行为。
+ */
+
+/**
  * IdempotencyRepository 的 PG 实现（§6.6）。begin 用 SELECT ... FOR UPDATE 锁住同 key 行，串行化并发判定；
  * 状态机：processing(未超时→in_progress / 超时→重入) / succeeded→replay / failed_final→replay / failed_retryable(同 hash)→重入 / hash 不同→conflict。
  */

@@ -1,3 +1,7 @@
+-- 作者：lyty1997（Vincent-lu）
+-- GitHub：https://github.com/lyty1997
+-- 文件摘要：回滚 M1 业务基础数据库对象与相关函数。
+
 DROP TRIGGER IF EXISTS chapter_versions_no_update ON chapter_versions;
 DROP TRIGGER IF EXISTS event_store_no_update ON event_store;
 DROP TRIGGER IF EXISTS llm_usage_events_no_update ON llm_usage_events;

@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：定义认证仓储接口与数据访问契约。
+ */
+
+/**
  * AuthRepository 边界（方案甲，m1-api-contract §1.3a）——`sessions` / `users` 表的系统池读写。
  *
  * 这些是 NextAuth 兼容的全局表（无 tenant_id、无 RLS）；登录期还没 tenantId，无法靠 RLS 过滤，

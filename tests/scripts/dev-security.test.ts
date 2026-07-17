@@ -1,3 +1,9 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：验证开发环境端口与敏感文件安全的成功、失败与安全边界。
+ */
+
 import { spawnSync } from "node:child_process";
 import {
   chmodSync,

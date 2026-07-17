@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：验证LLM 调用计量与降级的调用、计量与失败场景。
+ */
+
+/**
  * A.04 meteredLlmCall 计量契约自测（DoD：mock provider + 内存 usage stub，断言记账行为）。
  *
  * 不连 PG：用内存数组当 llm_usage_events、内存 Map 当 quota_monthly_buckets，

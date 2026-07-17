@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：实现Git 章节内容存储流程及其业务不变量。
+ */
+
+/**
  * GitContentStore 端口（A.11-P2 / chapter-publish-spec §4.1）：章节正文在 Gitea 仓库里的「读单文件 + 幂等提交单文件」。
  *
  * 与 GitRepoProvisioner（建仓，项目级）分属两个**窄端口**——按消费者切分：ProjectService 只要建仓，

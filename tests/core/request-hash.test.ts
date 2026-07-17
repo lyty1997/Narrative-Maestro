@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：验证幂等请求哈希的核心行为、类型契约与回归场景。
+ */
+
+/**
  * computeRequestHash 单元测试（§7.1）：纯函数，不连 PG。
  * 核心性质：确定性、对象字段顺序无关、数组顺序敏感、operationType 参与、嵌套规范化、输出 64 hex。
  */

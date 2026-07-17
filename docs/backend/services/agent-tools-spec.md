@@ -1,3 +1,9 @@
+<!--
+作者：lyty1997（Vincent-lu）
+GitHub：https://github.com/lyty1997
+文件摘要：定义《Agent Tools — 分层工具箱规范》的设计内容、约束与维护边界。
+-->
+
 # Agent Tools — 分层工具箱规范
 
 > 后端服务层 | 真相源 | 与 `../../architecture.md`、`context-orchestrator-spec.md`、`llm-gateway-spec.md`、`../agents/director-spec.md`、`../agents/writer-spec.md`、`../agents/reviewer-spec.md`、`../agents/graphbuilder-spec.md`、`../agents/stylist-spec.md` 联动

@@ -1,4 +1,10 @@
-﻿# Narrative Maestro — Phase 1 实施路线图
+﻿<!--
+作者：lyty1997（Vincent-lu）
+GitHub：https://github.com/lyty1997
+文件摘要：定义《Narrative Maestro — Phase 1 实施路线图》的设计内容、约束与维护边界。
+-->
+
+# Narrative Maestro — Phase 1 实施路线图
 
 > 版本：v0.3 | 日期：2026-05-20 | 状态：M1 任务表已按业务地基路线收口
 >

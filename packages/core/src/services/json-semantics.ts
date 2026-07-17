@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：实现JSON 规范化与语义比较流程及其业务不变量。
+ */
+
+/**
  * JSON 规范化语义：对象 key 排序、数组保序，并沿用 JSON.stringify 的数值表示（因此 -0 与 0 等价）。
  * request_hash 与 JSONB PATCH 变化判断共用，避免应用层比较与 PostgreSQL jsonb 的实际写入语义漂移。
  */

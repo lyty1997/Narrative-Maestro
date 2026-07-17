@@ -1,3 +1,9 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：实现规则的 PostgreSQL 查询、写入与映射行为。
+ */
+
 /** RuleRepository 的 PG 实现：active 可见性、稳定 keyset、唯一冲突和 revision CAS 均在本层收口。 */
 import { and, asc, eq, isNull, or, sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";

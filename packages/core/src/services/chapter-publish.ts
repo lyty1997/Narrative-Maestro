@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：实现章节发布流程及其业务不变量。
+ */
+
+/**
  * 章节 publish 操作（A.11-P3 / §8.3）（#41 从 chapter-service.ts 抽出，与 revert 分文件）。
  *
  * 钩子内读 L2 草稿 + 预校验三锁（主行 revision > base git_ref > draft_revision）+ Gitea commit（content_hash 幂等）；

@@ -1,3 +1,9 @@
+<!--
+作者：lyty1997（Vincent-lu）
+GitHub：https://github.com/lyty1997
+文件摘要：规定《Python 工具脚本规则》涉及的工程纪律、执行边界与验证要求。
+-->
+
 # Python 工具脚本规则
 
 > Python 仅用于本地工具、数据处理、文档渲染与迁移辅助；业务主栈仍是 TypeScript。

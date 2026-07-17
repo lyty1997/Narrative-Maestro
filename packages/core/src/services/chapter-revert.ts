@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：实现章节回退流程及其业务不变量。
+ */
+
+/**
  * 章节 revert 操作（A.11-P5 / §6）（#41 从 chapter-service.ts 抽出，与 publish 分文件）。
  *
  * revert ≠ git reset（D6）：把 targetSha 历史版本正文作为**新前向 commit** 重提 → 新 SHA + chapter.reverted。

@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：组装 Hono API 应用、路由与中间件管线。
+ */
+
+/**
  * createApp 工厂：给定装配好的 service + config，组出 Hono app（固定 §4.1 管线顺序）。
  * 改工厂（而非模块级 app 单例）是为了注入依赖——生产用真 PG（server.ts），测试可注入真/假 service。
  */

@@ -1,3 +1,9 @@
+<!--
+作者：lyty1997（Vincent-lu）
+GitHub：https://github.com/lyty1997
+文件摘要：归档 Narrative Maestro 的设计讨论、决议演进与后续指针。
+-->
+
 Narrative Maestro — 产品架构细化讨论范围
 
 ---

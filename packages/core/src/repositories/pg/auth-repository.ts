@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：实现认证的 PostgreSQL 查询、写入与映射行为。
+ */
+
+/**
  * AuthRepository 的 PG 实现（方案甲）。跑在 withSystemTransaction（system_role，BYPASSRLS）——
  * sessions / users 是全局无 RLS 表，登录期还没 tenantId。Drizzle 带类型查询，schema 镜像见 db/schema.ts。
  */

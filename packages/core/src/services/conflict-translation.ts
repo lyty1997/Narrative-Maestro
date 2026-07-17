@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：将仓储并发失败翻译为带 current 的领域冲突。
+ */
+
+/**
  * Repository 冲突（insert 唯一约束撞了）→ service facade `DomainError` 的翻译收敛点（§10 错误映射 / §8.1-§8.2）。
  *
  * 为什么收敛到一个 helper：createProject / patchProject / createChapter 的普通唯一约束路径原本各自手抄

@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：定义规则仓储接口与数据访问契约。
+ */
+
+/**
  * RuleRepository 边界（§6.3a）。列表按 (chapter_number ASC, id ASC) keyset；写入冲突和 revision CAS
  * 在 Repository 收敛成稳定结果，业务归属/四元组断言由 service 负责。
  */

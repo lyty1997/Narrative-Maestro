@@ -1,3 +1,9 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：配置真实 PostgreSQL 集成测试的串行 Vitest 运行环境。
+ */
+
 import { defineConfig } from "vitest/config";
 
 // 真 PG 集成测试专用配置：只收 tests/db-integration/**，需要 docker PG + 已 migrate + db:roles。

@@ -1,4 +1,10 @@
-﻿# Narrative Maestro 文档导航
+﻿<!--
+作者：lyty1997（Vincent-lu）
+GitHub：https://github.com/lyty1997
+文件摘要：定义《Narrative Maestro 文档导航》的设计内容、约束与维护边界。
+-->
+
+# Narrative Maestro 文档导航
 
 > 文档体系按 **前后端分离 / 层级分离 / 模块分离** 三个维度组织。本 README 是文档地图；按你要找的内容跳到对应入口。
 

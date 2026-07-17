@@ -1,3 +1,9 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：定义规则 API 路由、输入校验与响应映射。
+ */
+
 /** Rule 顶层路由：按 rule_id 做 revision 乐观锁更新。创建和列表是项目子资源，见 projects.ts。 */
 import { Hono } from "hono";
 

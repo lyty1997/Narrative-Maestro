@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：验证AXMI32 标识符类型契约的核心行为、类型契约与回归场景。
+ */
+
+/**
  * AXMI-32 类型契约 mock 自测（DoD：stub Repository + 正常/跨租户两类输入，断言 service facade 行为）。
  *
  * 这里不连 PG：用内存 Map 当「单张 projects 表」，stub Repository 按 ctx.tenantId 过滤行来模拟 RLS 隔离；

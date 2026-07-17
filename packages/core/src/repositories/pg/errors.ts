@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：识别 PostgreSQL SQLSTATE 并转换为稳定仓储错误。
+ */
+
+/**
  * Repository 层冲突错误：携带稳定 error code，由 service 映射成 AppError + HTTP 状态（§10）。
  * M1 暂用轻量类；AppError 基类落地（A.06/A.07）后可改为继承它。
  *

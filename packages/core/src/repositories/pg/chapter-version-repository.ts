@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：实现章节版本的 PostgreSQL 查询、写入与映射行为。
+ */
+
+/**
  * ChapterVersionRepository 的 PG 实现（§6.3 / chapter-publish-spec §4.2）。
  *
  * chapter_versions 是 append-only（migration 0001：BEFORE UPDATE/DELETE 触发器硬拒 + 仅授 SELECT/INSERT），

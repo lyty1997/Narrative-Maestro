@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：定义章节版本仓储接口与数据访问契约。
+ */
+
+/**
  * ChapterVersionRepository 边界（§6.3 / chapter-publish-spec §4.2）——承载 `chapter_versions` 表（章节版本台账）。
  *
  * 表是 **append-only**：DB 层有 BEFORE UPDATE/DELETE 触发器硬拒 + 仅授 SELECT/INSERT（migration 0001），

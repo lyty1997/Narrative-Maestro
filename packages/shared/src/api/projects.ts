@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：定义项目的共享 wire schema、DTO 与输入边界。
+ */
+
+/**
  * Project DTO（wire，snake_case）。
  * 对齐 `docs/backend/api/m1-api-contract.md §8.2` + 字段约束 `§1.5.2 / §1.5.3`。
  *

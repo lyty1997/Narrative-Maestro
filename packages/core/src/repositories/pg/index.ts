@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：组装并导出 PostgreSQL 仓储实现集合。
+ */
+
+/**
  * PG Repository 工厂（A.05-4）。把绑定到某个事务的 Drizzle 执行器装配成 TenantDb / SystemDb。
  * 注入给 createPgTransactions（A.05-3）：withTenantTransaction → buildTenantDb，withSystemTransaction → buildSystemDb。
  *

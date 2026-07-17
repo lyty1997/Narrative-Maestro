@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：汇总并导出 Core 包对外公开的领域能力。
+ */
+
+/**
  * @narrative-maestro/core 公共出口。
  *
  * 服务端内部类型契约：上下文 + domain record/command + Repository/Service 接口 + 事务 helper 签名。

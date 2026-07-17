@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：使用真实 PostgreSQL 验证数据库 schema 防御性约束的事务、权限与回归边界。
+ */
+
+/**
  * schema / RLS 守护（code review #11 + #12）。需真 PG（information_schema + pg_catalog），用 `pnpm test:db` 跑。
  *
  * #11：Drizzle schema 是手维护的 migration「查询层镜像」，过去只有枚举一致性测试守护，

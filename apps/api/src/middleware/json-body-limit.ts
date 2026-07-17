@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：实现JSON 请求体分档限制中间件及其请求安全边界。
+ */
+
+/**
  * #77 JSON 请求体解析前硬上限。按原始字节计数，位于 auth/CSRF 之后、c.req.json() 之前。
  *
  * Hono bodyLimit 同时覆盖可信 Content-Length 快拒与未知长度/chunked 增量计数；onError 只抛 AppError，

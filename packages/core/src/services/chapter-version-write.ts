@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：实现章节版本写入流程及其业务不变量。
+ */
+
+/**
  * 章节写链核心（#41）：写链依赖/契约类型 + createChapter + publish/revert 共享的版本写机制。
  *
  * publish（A.11-P3 / §8.3）与 revert（A.11-P5 / §6）是同一形状的「版本写」——UoW（外部副作用钩子 commit +

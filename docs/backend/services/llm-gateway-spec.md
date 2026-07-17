@@ -1,4 +1,10 @@
-﻿# LLM Gateway — 服务规范文档
+﻿<!--
+作者：lyty1997（Vincent-lu）
+GitHub：https://github.com/lyty1997
+文件摘要：定义《LLM Gateway — 服务规范文档》的设计内容、约束与维护边界。
+-->
+
+# LLM Gateway — 服务规范文档
 
 > 后端服务层 | 真相源 | 与 `docs/architecture.md`、`docs/backend/services/context-orchestrator-spec.md`、`docs/backend/agents/director-spec.md`、`docs/backend/agents/reviewer-spec.md`、`docs/backend/agents/writer-spec.md`、`docs/backend/agents/graphbuilder-spec.md` 联动
 

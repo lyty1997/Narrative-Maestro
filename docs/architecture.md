@@ -1,4 +1,10 @@
-﻿# Narrative Maestro — 产品架构设计文档
+﻿<!--
+作者：lyty1997（Vincent-lu）
+GitHub：https://github.com/lyty1997
+文件摘要：定义《Narrative Maestro — 产品架构设计文档》的设计内容、约束与维护边界。
+-->
+
+# Narrative Maestro — 产品架构设计文档
 
 > 版本：v1.0 | 日期：2026-05-08 | 状态：已确认（用户决议落地）
 >

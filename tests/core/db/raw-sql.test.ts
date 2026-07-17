@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：验证受控原生 SQL的核心数据库行为与失败边界。
+ */
+
+/**
  * A.05-3 raw-sql 单测：setTenantSession 的 RLS 上下文注入 + UUID 兜底防注入（注入式执行器，不连 PG）。
  * createPgTransactions 的真事务行为（set_config 真生效、RLS 真隔离）属 A.05-5 集成矩阵，需真 PG。
  */

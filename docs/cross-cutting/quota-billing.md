@@ -1,3 +1,9 @@
+<!--
+作者：lyty1997（Vincent-lu）
+GitHub：https://github.com/lyty1997
+文件摘要：定义《计量与限额》的设计内容、约束与维护边界。
+-->
+
 # 计量与限额
 
 > 横切关注点 | 真相源 | 与 `../backend/services/llm-gateway-spec.md §8` + `../backend/data/data-model.md §1.0` 联动

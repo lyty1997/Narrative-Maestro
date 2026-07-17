@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：实现Git 章节历史读取流程及其业务不变量。
+ */
+
+/**
  * GitHistoryReader 端口（A.11-P4 / chapter-publish-spec §5.1）：读章节文件在 Gitea 仓库里的「commit 历史 message」。
  *
  * 与 GitRepoProvisioner（建仓）/ GitContentStore（读/提交单文件）并列为第三个**窄端口**——按消费者切分：

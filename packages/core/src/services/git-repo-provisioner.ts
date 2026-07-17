@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：实现项目 Git 仓库初始化流程及其业务不变量。
+ */
+
+/**
  * GitRepoProvisioner 端口（§8.1）：project.create 的跨存储外部副作用——在 Gitea 建仓 / 失败时删孤儿仓。
  *
  * 这个端口让 ProjectService 不直接耦合 Gitea HTTP：service 只依赖这个窄接口，真实现 = A.11（GiteaClient adapter），

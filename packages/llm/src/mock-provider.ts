@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：提供可控的 LLM provider 测试替身与调用记录。
+ */
+
+/**
  * MockLlmProvider —— 确定性假 provider（A.04）。
  *
  * 用途：① 计量逻辑单测（成功/失败/部分失败、跨月各次调用结果可控）；② 本地无真 key 时跑通链路。

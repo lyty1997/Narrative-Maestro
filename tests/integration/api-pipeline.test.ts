@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：验证API 中间件执行顺序的 API 或外部适配集成边界。
+ */
+
+/**
  * A.06 请求管线契约自测（mock，不连 PG）：用 A.06 真实的 middleware / onError / response helper
  * 组一个测试 app，通过 Hono app.request() 内存打入口，验证 envelope / 错误码映射 / 脱敏 / trace_id。
  *

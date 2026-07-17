@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：验证认证中间件的 API 或外部适配集成边界。
+ */
+
+/**
  * A.07甲 auth-boundary + CSRF 中间件契约自测（mock，不连 PG）：用真实中间件 + 假 authService 组测试 app，
  * 通过 Hono app.request() 验证未登录拦截、session 解析、CSRF 双提交校验。
  * （CSRF 需要非 GET /api/v1 写路由触发；A.08 业务写路由未落地前，这里用临时 /api/v1/ping POST 路由覆盖。）

@@ -1,3 +1,9 @@
+<!--
+作者：lyty1997（Vincent-lu）
+GitHub：https://github.com/lyty1997
+文件摘要：说明 GitHub 分支保护规则的配置项与核验清单。
+-->
+
 # Branch Protection Checklist
 
 GitHub 分支保护属于远端仓库设置，不能只靠代码文件生效。仓库创建后按下面配置：

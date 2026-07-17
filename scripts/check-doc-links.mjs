@@ -1,4 +1,11 @@
 #!/usr/bin/env node
+
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：检查 docs 内 Markdown 文件与章节引用是否完整有效。
+ */
+
 // docs/ 跨文档引用完整性检查器
 // 直击"文档漂移"主症状：改了 spec 章节号 / 文件名后，散落各处的引用悬空。
 //

@@ -1,5 +1,11 @@
 #!/usr/bin/env node
 
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：对运行中 API 执行并发请求并校验延迟与成功率阈值。
+ */
+
 import { performance } from "node:perf_hooks";
 
 /**

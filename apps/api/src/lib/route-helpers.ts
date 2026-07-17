@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：提供API 路由辅助函数能力及其 API 层边界。
+ */
+
+/**
  * 业务路由的共用边界小工具：path UUID 校验、列表分页 query 解析、domain Page → wire PageMeta。
  * 把这些散在各 handler 的样板收敛到一处，handler 只表达业务。
  */

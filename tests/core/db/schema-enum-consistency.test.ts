@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：验证schema 与领域枚举一致性的核心数据库行为与失败边界。
+ */
+
+/**
  * A.05-2 三方枚举一致性：Drizzle pgEnum == migration 0001 CREATE TYPE == 契约 zod 枚举。
  *
  * migration 0001 第 9 行注释点名要补的「防跨层漂移」测试——任一处枚举增删/改序，本测试即红。

@@ -1,3 +1,9 @@
+<!--
+作者：lyty1997（Vincent-lu）
+GitHub：https://github.com/lyty1997
+文件摘要：定义《章节 publish 链设计（A.11）》的设计内容、约束与维护边界。
+-->
+
 # 章节 publish 链设计（A.11）
 
 > 模块详细设计 | 上游真相源：`../data/eventstore-spec.md §8`（跨存储一致性）、`../data/repository-and-transaction-contract.md §7.3 / §8.3`、`../../cross-cutting/git-governance.md`、`../api/m1-api-contract.md §7.5 / §8.4`

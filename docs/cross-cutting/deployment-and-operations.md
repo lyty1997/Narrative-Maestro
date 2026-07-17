@@ -1,3 +1,9 @@
+<!--
+作者：lyty1997（Vincent-lu）
+GitHub：https://github.com/lyty1997
+文件摘要：定义《运维与部署设计（Deployment & Operations）》的设计内容、约束与维护边界。
+-->
+
 # 运维与部署设计（Deployment & Operations）
 
 > **状态：设计已确认（2026-07-09 用户确认关键决策，可进入编码）。** 本文是 2026-07-06 六维度评估中「运维外壳缺失（稳定性最弱维）」的正式设计答复，

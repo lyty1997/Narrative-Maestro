@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：定义贯穿核心业务层的租户与请求执行上下文。
+ */
+
+/**
  * 服务端内部上下文与基础类型（传输无关）。
  * 对齐 `docs/backend/data/repository-and-transaction-contract.md §3`。
  *

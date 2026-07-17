@@ -1,3 +1,9 @@
+<!--
+作者：lyty1997（Vincent-lu）
+GitHub：https://github.com/lyty1997
+文件摘要：定义《W+ 并发与一致性方案》的设计内容、约束与维护边界。
+-->
+
 # W+ 并发与一致性方案
 
 > 横切关注点 | 真相源 | 与 `../architecture.md §8.8` 顶层指针 + `../frontend/editor-and-author-mode.md`（多 tab 冲突 UI）联动

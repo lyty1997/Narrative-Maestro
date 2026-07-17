@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：定义领域记录及其领域类型约束。
+ */
+
+/**
  * Domain record（camelCase，服务端内部）——映射 PostgreSQL 行（migration 0001）。
  * 对齐 `docs/backend/data/data-model.md` + `packages/core/migrations/0001_business_foundation.sql`。
  *

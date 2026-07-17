@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：解析并校验 API 服务运行所需的环境配置。
+ */
+
+/**
  * apps/api 运行时配置的统一校验层（TS 规范：环境变量禁止直接 process.env，必须走统一校验层）。
  * 用 zod 在启动边界把字符串校验/收窄成强类型 AppConfig。auth / session 是 HTTP 边界关切，故落 apps/api
  * （DB 连接配置另在 core/db/env.ts）。生产硬断言（dev 登录不得在生产启用）在此 parse 时抛错 → 启动失败。

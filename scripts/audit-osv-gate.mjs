@@ -1,4 +1,11 @@
 #!/usr/bin/env node
+
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：解析 osv-scanner 报告并按项目严重度口径裁决依赖审计门禁。
+ */
+
 // osv-scanner 结果按严重度裁决依赖审计门禁（#39 gate）。
 //
 // 背景：npm 于 2026-07 退役 `/-/npm/v1/security/audits/quick`（及旧 fallback）→ 返回 410，

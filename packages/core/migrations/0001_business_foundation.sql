@@ -1,3 +1,7 @@
+-- 作者：lyty1997（Vincent-lu）
+-- GitHub：https://github.com/lyty1997
+-- 文件摘要：创建 M1 业务基础表、租户边界、事件与用量数据结构。
+
 -- Narrative Maestro M1 business foundation.
 -- 这份 migration 先固定最难回头改的业务地基：认证表、租户边界、作品/章节、LLM 用量流水和月度配额桶。
 

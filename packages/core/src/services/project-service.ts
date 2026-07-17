@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：实现项目应用服务流程及其业务不变量。
+ */
+
+/**
  * ProjectService facade（§8.1 / §8.5）的工厂实现。
  *
  * 分层：入参/出参均为 domain（ProjectRecord / *Command）；wire↔domain 映射在 apps/api 边界（F6/F7），故本文件不 import wire DTO。

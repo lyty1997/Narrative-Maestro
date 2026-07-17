@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+
+# 作者：lyty1997（Vincent-lu）
+# GitHub：https://github.com/lyty1997
+# 文件摘要：提供本地环境文件的权限校验与原子更新函数。
+
 # 本地 .env 生命周期安全 helper：创建/修权/原子更新都保持 owner-only，且拒绝 symlink/非普通文件。
 
 ensure_private_env_file() {

@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：定义领域命令及其领域类型约束。
+ */
+
+/**
  * Domain command（service 写入口的 domain 入参；wire DTO 由 apps/api 边界映射成这些）。
  * 对齐 `docs/backend/data/repository-and-transaction-contract.md §8`。
  *

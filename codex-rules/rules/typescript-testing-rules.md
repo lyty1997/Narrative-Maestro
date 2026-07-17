@@ -1,3 +1,9 @@
+<!--
+作者：lyty1997（Vincent-lu）
+GitHub：https://github.com/lyty1997
+文件摘要：规定《TypeScript 测试规则》涉及的工程纪律、执行边界与验证要求。
+-->
+
 # TypeScript 测试规则
 
 > 实际命令、框架配置与覆盖率采集以仓库配置为准。

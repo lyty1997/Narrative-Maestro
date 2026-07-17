@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：定义章节仓储接口与数据访问契约。
+ */
+
+/**
  * ChapterRepository 边界（§6.3）。状态迁移合法性不由 Repository 猜——service 调 transition 校验后再调本接口。
  * chapters.volume_id 是真实卷 UUID（NOT NULL + 同 tenant/project 复合 FK）；rule_id 非 chapters 列
  * （rule↔chapter 经 rules.chapter_number 关联，不是 FK），故不在 Insert。

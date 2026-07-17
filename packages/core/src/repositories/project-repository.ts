@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：定义项目仓储接口与数据访问契约。
+ */
+
+/**
  * ProjectRepository 边界（§6.2）。只返回 domain record 或 null，不返回 HTTP response。
  * 跨租户读统一返回 null（RLS + service 双保险），不暴露「资源存在但无权访问」。
  * insertProject 不碰 Gitea——跨存储顺序由 ProjectService 负责（§8.1）。

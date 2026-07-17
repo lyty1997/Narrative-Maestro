@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：验证JSON 请求体分档限制的 API 或外部适配集成边界。
+ */
+
+/**
  * #77 JSON body 解析前字节边界：路由分档、Content-Length 快拒、未知长度/chunked 增量计数与精确边界。
  */
 import { Hono } from "hono";

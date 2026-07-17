@@ -1,3 +1,7 @@
+-- 作者：lyty1997（Vincent-lu）
+-- GitHub：https://github.com/lyty1997
+-- 文件摘要：为幂等操作增加不可变的跨存储身份上下文。
+
 -- #73：跨存储操作在外部副作用前持久化服务端生成的稳定身份，retryable reclaim 必须复用首次值。
 ALTER TABLE idempotency_keys
   ADD COLUMN operation_context jsonb;

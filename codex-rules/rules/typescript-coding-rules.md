@@ -1,3 +1,9 @@
+<!--
+作者：lyty1997（Vincent-lu）
+GitHub：https://github.com/lyty1997
+文件摘要：规定《TypeScript 规则》涉及的工程纪律、执行边界与验证要求。
+-->
+
 # TypeScript 规则
 
 > 适用于 `apps/*`、`packages/*` 的 TypeScript / TSX。`tsconfig`、ESLint 与 package scripts 是可执行真相源；不得放宽它们绕过问题。

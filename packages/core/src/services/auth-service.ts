@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：实现认证服务流程及其业务不变量。
+ */
+
+/**
  * AuthService facade（方案甲，§8.4 + m1-api-contract §1.3a）——后端自管 session 的编排层。
  *
  * 全部走 withSystemTransaction：sessions / users / tenants 都是系统池表（全局无 RLS），登录期还没 tenantId。

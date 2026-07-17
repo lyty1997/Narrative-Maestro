@@ -1,3 +1,9 @@
+<!--
+作者：lyty1997（Vincent-lu）
+GitHub：https://github.com/lyty1997
+文件摘要：规定《并发与资源生命周期》涉及的工程纪律、执行边界与验证要求。
+-->
+
 # 并发与资源生命周期
 
 > 适用于后台任务、timer、listener、stream、连接、worker、子进程、文件句柄及 socket。

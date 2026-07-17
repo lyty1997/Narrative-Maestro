@@ -1,3 +1,9 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：验证API 健康检查的 API 或外部适配集成边界。
+ */
+
 import assert from "node:assert/strict";
 
 import { test } from "vitest";

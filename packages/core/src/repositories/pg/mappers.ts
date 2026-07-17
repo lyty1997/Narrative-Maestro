@@ -1,4 +1,10 @@
 /**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：把 PostgreSQL 查询行映射为强类型领域记录。
+ */
+
+/**
  * 行 → domain record 映射。多数表 Drizzle `$inferSelect` 与 domain record 结构相容，Repository 直接返回行；
  * 仅以下三处「DB 列宽于 domain」需窄化：
  *   - event_store.actor_type（可空 text） / entity_ref（可空 jsonb）→ domain 要求非空 ActorType / EntityRef

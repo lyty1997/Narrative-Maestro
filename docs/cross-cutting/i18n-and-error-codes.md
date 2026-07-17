@@ -1,3 +1,9 @@
+<!--
+作者：lyty1997（Vincent-lu）
+GitHub：https://github.com/lyty1997
+文件摘要：定义《i18n 与错误码契约》的设计内容、约束与维护边界。
+-->
+
 # i18n 与错误码契约
 
 > 横切关注点 | 真相源 | 与 `../architecture.md §10.10` 顶层指针 联动
