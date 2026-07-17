@@ -222,6 +222,7 @@ export interface IdempotencyRecord {
   operationType: OperationType;
   idempotencyKey: string;
   requestHash: string;
+  operationContext: unknown; // nullable jsonb；需要恢复身份的 operation 由专属 decoder 收窄
   status: IdempotencyStatus;
   responseStatus: number | null; // 首次成功/失败的 status 语义（§6.6/§7.2 business-consistent replay，非逐字节）
   responseBody: unknown; // 首次的资源快照 / 错误体（非完整 HTTP envelope；meta 不入库，replay 用当次请求重新生成）

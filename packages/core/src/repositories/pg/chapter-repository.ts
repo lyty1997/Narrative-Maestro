@@ -5,45 +5,65 @@
 import { and, asc, eq, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 
-import type { ChapterId, PageQuery, ProjectId } from "../../context.ts";
+import type { ChapterId, ProjectId } from "../../context.ts";
 import { chapters } from "../../db/schema.ts";
 import type { DbTransaction } from "../../db/transaction.ts";
 import type { ChapterRecord } from "../../domain/records.ts";
 import type {
   ChapterInsert,
+  ChapterListQuery,
   ChapterPublishInput,
   ChapterRecordPage,
   ChapterRepository,
   ChapterRevertInput,
   ChapterStatusTransition,
-  ClearPublishedDraftInput,
+  ClearPublishedDraftIfCurrentInput,
   DraftSaveInput,
-  DraftSaveResult
+  DraftSaveResult,
+  LockChapterRevisionInput
 } from "../chapter-repository.ts";
 import { decodeAndParseCursor, encodeCursor, toPage } from "./cursor.ts";
 import { DraftRevisionConflictError, isUniqueViolation, RepositoryConflictError } from "./errors.ts";
 import { requireRow } from "./mappers.ts";
 
-// 游标形状：chapter_number（章节列表按章号升序）。值域须与 PG int4 正整数一致；否则扩展查询协议会把
-// 1.5 / 越界数按 integer 参数解析并抛 22P02 / 22003，错误会越过 invalid_cursor 边界变成 500（#68）。
-const ChapterCursorSchema = z.object({ n: z.number().int().positive().max(2_147_483_647) });
+const PgPositiveIntegerSchema = z.number().int().positive().max(2_147_483_647);
+// M1 固定 cursor ABI；id 是同 chapter_number 的稳定次级键。旧 shorthand {n} 一次性失效。
+const ChapterCursorSchema = z
+  .object({
+    v: z.literal(1),
+    sort: z.literal("chapter_number_asc"),
+    chapter_number: PgPositiveIntegerSchema,
+    id: z.guid()
+  })
+  .strict();
 
 export class PgChapterRepository implements ChapterRepository {
   constructor(private readonly tx: DbTransaction) {}
 
-  async listChapters(projectId: ProjectId, input: PageQuery): Promise<ChapterRecordPage> {
+  async listChapters(projectId: ProjectId, input: ChapterListQuery): Promise<ChapterRecordPage> {
     const conds = [eq(chapters.projectId, projectId), isNull(chapters.deletedAt)];
+    if (input.status !== undefined) conds.push(eq(chapters.status, input.status));
+    if (input.volumeId !== undefined) conds.push(eq(chapters.volumeId, input.volumeId));
     if (input.cursor !== undefined) {
-      const { n } = decodeAndParseCursor(input.cursor, ChapterCursorSchema);
-      conds.push(sql`${chapters.chapterNumber} > ${n}`);
+      const cursor = decodeAndParseCursor(input.cursor, ChapterCursorSchema);
+      conds.push(
+        sql`(${chapters.chapterNumber}, ${chapters.id}) > (${cursor.chapter_number}, ${cursor.id}::uuid)`
+      );
     }
     const rows = await this.tx
       .select()
       .from(chapters)
       .where(and(...conds))
-      .orderBy(asc(chapters.chapterNumber))
+      .orderBy(asc(chapters.chapterNumber), asc(chapters.id))
       .limit(input.limit + 1);
-    return toPage(rows, input.limit, (r): string => encodeCursor({ n: r.chapterNumber }));
+    return toPage(rows, input.limit, (row): string =>
+      encodeCursor({
+        v: 1,
+        sort: "chapter_number_asc",
+        chapter_number: row.chapterNumber,
+        id: row.id
+      })
+    );
   }
 
   async findChapterById(chapterId: ChapterId): Promise<ChapterRecord | null> {
@@ -162,11 +182,15 @@ export class PgChapterRepository implements ChapterRepository {
     return rows[0] ?? null;
   }
 
-  async clearPublishedDraft(input: ClearPublishedDraftInput): Promise<ChapterRecord | null> {
-    // 无变化发布收口（§6.3 / chapter-publish-spec §4.2 step0）：草稿内容 == 当前已发布版本时无新版本可登记，
-    // 但草稿须清空 + 推进 draft_revision（否则前端 has_unpublished_draft 永真）。
-    // 仅校验 draft_revision 一把锁；**不动主行 revision / git_ref**（与 publishGitRef 区分：不推进发布主线）。
-    // 不匹配返回 null，service 映射 chapter.draft_revision_conflict。
+  async clearPublishedDraftIfCurrent(
+    input: ClearPublishedDraftIfCurrentInput
+  ): Promise<ChapterRecord | null> {
+    // #74：reused+existing 也必须在 tx2 重验与正常 publish 相同的三把锁。单条 UPDATE 既是最终校验，
+    // 也是清草稿的线性化点；任一锁失配都不能先清草稿再报冲突。
+    const baseGitRefCond =
+      input.expectedBaseGitRef === null
+        ? isNull(chapters.gitRef)
+        : eq(chapters.gitRef, input.expectedBaseGitRef);
     const rows = await this.tx
       .update(chapters)
       .set({
@@ -177,11 +201,30 @@ export class PgChapterRepository implements ChapterRepository {
       .where(
         and(
           eq(chapters.id, input.chapterId),
+          eq(chapters.revision, input.expectedRevision),
           eq(chapters.draftRevision, input.expectedDraftRevision),
+          baseGitRefCond,
           isNull(chapters.deletedAt)
         )
       )
       .returning();
+    return rows[0] ?? null;
+  }
+
+  async lockChapterRevision(input: LockChapterRevisionInput): Promise<ChapterRecord | null> {
+    // #74：无变化 revert 不写主行，但仍需一个最终线性化点，防预校验后并发推进主线却返回旧版本成功。
+    const rows = await this.tx
+      .select()
+      .from(chapters)
+      .where(
+        and(
+          eq(chapters.id, input.chapterId),
+          eq(chapters.revision, input.expectedRevision),
+          isNull(chapters.deletedAt)
+        )
+      )
+      .limit(1)
+      .for("update");
     return rows[0] ?? null;
   }
 

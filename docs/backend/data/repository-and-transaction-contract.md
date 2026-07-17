@@ -118,6 +118,7 @@ request-context
   -> route match
   -> auth-boundary
   -> csrf for non-GET/HEAD
+  -> JSON body byte limit（解析前；按路由分档）
   -> zod parse path/query/body
   -> wire→domain 映射 + operationType 标注（写请求；request_hash 由 service 用 domain 量计算）
   -> service facade / UnitOfWork
@@ -125,7 +126,7 @@ request-context
   -> error-handler
 ```
 
-注意：幂等不能完全放在 zod parse 之前，因为 `request_hash` 必须基于规范化后的 path params / query / body 计算。middleware 只负责校验 header 是否存在、格式是否合法；真正的 `begin/replay/complete/fail` 由 service facade 调 `IdempotencyRepository` 完成。
+注意：幂等不能完全放在 zod parse 之前，因为 `request_hash` 必须基于规范化后的 path params / query / body 计算。middleware 只负责校验 header 是否存在、格式是否合法；真正的 `begin/replay/complete/fail` 由 service facade 调 `IdempotencyRepository` 完成。JSON body limit 位于 auth/CSRF 之后、`c.req.json()` 之前：无效认证/CSRF 请求不先读取大 body，合法写请求则在解析和 service/DB 之前受硬字节上限约束；未认证的 `/api/auth/*` 使用独立的小型 JSON 档。
 
 ### 4.2 Handler 模板
 
@@ -250,6 +251,7 @@ bootstrap 幂等再由 DB 唯一约束 `tenant_members(user_id) WHERE role='owne
 - **语句级硬上限（GUC，连接建立时随 `connection` 下发）**：`statement_timeout` 由 PG 主动中断慢查询、`idle_in_transaction_session_timeout`（60s）中断「持锁又占池位」的卡单事务。二者防单条跑飞查询把 `max`（默认 10）个连接连同行锁一起拖垮整池。
 - **`statement_timeout` 分档（业务 vs 长任务）**：**app 池**取严格值（默认 30s，保护用户可感延迟与池容量）；**system 池**取宽松值（默认 5min，`DB_SYSTEM_STATEMENT_TIMEOUT_MS` 可调）——维护 / bootstrap / 未来对账 sweeper（#37）等长任务落在 system 池，不应被业务的 30s 砍。两池的 `idle_in_transaction_session_timeout` 仍同为 60s：无论哪池都不该「开着事务空转持锁」。若将来出现单条合法 >30s 的**业务**查询，用事务内 `SET LOCAL statement_timeout` 局部放宽，而非放宽整个 app 池。
 - **连接事件可见（不埋雷）**：postgres.js **没有** node-postgres 那种池级 `.on('error')` 事件。连接错误的实际去向是——查询期错误 reject 到调用方（经 service → `onError` 记 error），空闲连接被后端强杀则 postgres.js 内部透明重连（无进程崩溃风险）。故加固点是**可见性**：`createDbClient` 注入结构化 logger（`DbClientLogger` 端口，core 不依赖具体日志库；apps/api 用 pino 适配），`onclose(connId)` 记 debug（连接生命周期；公开 API 拿不到关闭原因，故不谎报为 error），`onnotice` 由「静默吞掉一切」改为只放行 severity≥WARNING 到 warn（原 `onnotice: () => {}` 把 PG 端警告一并埋掉）。`application_name=nm-app/nm-system` 让 `pg_stat_activity` 能区分连接来自哪个池，排障时「谁在跑长事务 / 谁占满连接」一眼可辨。
+- **关闭失败必须可见**：`DbClient.close()` 对 app/system 两池执行全量关闭；任一失败都 reject，双侧失败用 `AggregateError` 保留两个根因。`server.ts` 的既有 shutdown catch 据此记录 fatal 并以 1 退出，不能把连接池关闭失败伪装成正常退出。
 
 ---
 
@@ -270,7 +272,7 @@ M1 必需：
 
 ```typescript
 interface ProjectRepository {
-  listProjects(input: { cursor?: Cursor; limit: number }): Promise<ProjectRecordPage>;
+  listProjects(input: { cursor?: Cursor; limit: number; status?: ProjectStatus }): Promise<ProjectRecordPage>;
   findProjectById(projectId: ProjectId): Promise<ProjectRecord | null>;
   insertProject(input: ProjectInsert): Promise<ProjectRecord>;
   updateProjectMetadata(projectId: ProjectId, patch: ProjectMetadataPatch): Promise<ProjectRecord | null>;
@@ -286,14 +288,15 @@ M1 必需：
 
 ```typescript
 interface ChapterRepository {
-  listChapters(projectId: ProjectId, input: { cursor?: Cursor; limit: number }): Promise<ChapterRecordPage>;
+  listChapters(projectId: ProjectId, input: { cursor?: Cursor; limit: number; status?: ChapterStatus; volumeId?: VolumeId }): Promise<ChapterRecordPage>;
   findChapterById(chapterId: ChapterId): Promise<ChapterRecord | null>;
   insertChapter(input: ChapterInsert): Promise<ChapterRecord>;
   updateChapterStatus(input: ChapterStatusTransition): Promise<ChapterRecord | null>;
   saveDraft(input: DraftSaveInput): Promise<DraftSaveResult>;
   publishGitRef(input: ChapterPublishInput): Promise<ChapterRecord | null>;
   revertGitRef(input: ChapterRevertInput): Promise<ChapterRecord | null>;
-  clearPublishedDraft(input: { chapterId: ChapterId; expectedDraftRevision: number }): Promise<ChapterRecord | null>;
+  clearPublishedDraftIfCurrent(input: { chapterId: ChapterId; expectedRevision: number; expectedDraftRevision: number; expectedBaseGitRef: string | null }): Promise<ChapterRecord | null>;
+  lockChapterRevision(input: { chapterId: ChapterId; expectedRevision: number }): Promise<ChapterRecord | null>;
 }
 
 interface ChapterVersionRepository {
@@ -309,7 +312,9 @@ interface ChapterVersionRepository {
 
 `revertGitRef`（A.11 新增，区别于 `publishGitRef`）：`ChapterRevertInput = { chapterId, gitRef(revert 新 commit SHA), expectedRevision }`。同一条 UPDATE 内**只校验主行 `expectedRevision`**（不匹配 → `chapter.revision_conflict`），成功时设 `git_ref = 新SHA` + 内部自增 `revision`，**不触碰 `draft_content_temp` / `draft_revision`**——revert 操作的是「已发布正文线」，与用户未发布草稿正交，故**不丢草稿、不暴露 `draft_revision_conflict` / `git_ref_conflict`**（与 `m1-api-contract` revert 错误矩阵一致：仅 `chapter.revision_conflict`）。当前 `git_ref` 由 service 读取后内部用作 EventStore `from_git_ref` 留痕，不作为客户端可传的乐观锁（revert 请求体无 `base_git_ref`）。
 
-`clearPublishedDraft`（A.11 新增，**无变化发布**收口用）：单条 UPDATE 校验 `expectedDraftRevision`（不匹配 → `chapter.draft_revision_conflict`），成功时清 `draft_content_temp` + 内部自增 `draft_revision`，**不动主行 `revision` / `git_ref`**。用于「草稿内容 == 当前已发布版本」的 publish：无新版本可登记，但草稿须收口（否则前端 `has_unpublished_draft` 永真，见 `../services/chapter-publish-spec.md §4.2 step0 / D10`）。
+`clearPublishedDraftIfCurrent`（A.11 **无变化发布**收口，#74 加固）：单条 UPDATE 必须同时校验 `expectedRevision`、`expectedDraftRevision`、`expectedBaseGitRef` 三把锁；任一失配返回 null，由 service 在同事务重读并按 revision → git ref → draft 优先级构造带 `current` 的对应 409。命中时只清 `draft_content_temp` + 内部自增 `draft_revision`，**不动主行 `revision` / `git_ref`**，因此既保留“无新版本/事件”的 D10 语义，又把清草稿与最终并发条件放在同一个线性化点。禁止退回“先 SELECT 三锁、再只按 draft_revision UPDATE”的非原子写法。
+
+`lockChapterRevision`（A.11 **无变化 revert**最终校验，#74）：以 `SELECT ... FOR UPDATE` 锁住 active chapter，并在同一查询校验 `expectedRevision`；不匹配返回 null，由 service 映射 `chapter.revision_conflict`，匹配则返回持锁现状直到 tx2 提交。该方法**不修改** `revision` / `git_ref` / 草稿列、不产生事件；它是 reused+existing revert 的线性化点，防止预校验与 tx2 之间的并发写被误报为成功。revert 的公开冲突面仍只有主 revision。
 
 `ChapterVersionRepository`（A.11 新增，承载 `chapter_versions` 表）：
 - `insertVersion`：append-only 插入，`ChapterVersionInsert = { id, tenantId, projectId, chapterId, gitRef, source('writer'|'author'|'revert'), note?|null, createdByUserId }`；唯一约束 `(tenant_id, project_id, chapter_id, git_ref)`，命中即调用方按「无变化短路 / 自愈」语义处理（见 publish-spec §4.2）。表受 append-only 触发器保护，无 update/delete。
@@ -338,6 +343,7 @@ interface RuleRepository {
 #### keyset 游标健壮性约定（列表 repo 统一，#27）
 
 - **解码翻译**：project / chapter / rule / chapter-version 列表 repo 统一经 `decodeAndParseCursor(cursor, schema)` 解码，把三类「非法游标」翻成 `DomainError('request.invalid_cursor')`（400）而非裸抛：① 字符集合法但内容非 JSON 的串（`JSON.parse` 抛 `SyntaxError`）；② 把 A 列表游标回传 B 列表（跨列表 / 缺字段，zod 校验失败）；③ 形状正确但字段值不满足排序键数据库值域——章节号须是 PG `integer` 范围内正整数；时间戳除 ISO 校验外须排除 PG `timestamptz` 不接受的 year 0000；text 次级键须排除 PG text 不接受的 NUL。若不翻译，前两类及值级校验缺口都可能越过 DomainError/AppError 边界 → 全局 `onError` 吞成 `system.unknown`(500)，把「客户端传坏游标」误报成服务器错误（对齐 `m1-api-contract §1.4/§1.5.1`）。`route-helpers.parsePageQuery` 仅校验 base64url 字符集，不做 JSON / schema 校验，故翻译落在 repo 解码点。
+- **固定 payload 与旧值失效**：四类 repo 都严格校验 `v=1`、对应 `sort` 和完整字段名；project / chapter / version 的历史 shorthand `{u,i}` / `{n}` / `{c,g}` 不兼容双读，统一按缺字段返回 `request.invalid_cursor`。章节 keyset 使用 `(chapter_number ASC, id ASC)`，不能只比较章号而漏掉契约次级键。
 - **时间戳游标毫秒精度**：以 `(updated_at|created_at, 次级键)` 为 keyset 的列表（`listProjects` / `listVersions`），游标时间戳来自 JS `Date.toISOString()`（毫秒精度），而 PG 列存微秒——keyset 行值比较与 ORDER BY **两侧都用 `date_trunc('milliseconds', …)`** 对齐到毫秒，否则同毫秒不同微秒的行（µs > 游标 ms）会被整组判「不小于游标」漏翻（跳页）。`listChapters` 以整数 `chapter_number` 为游标，无此问题。
 
 ### 6.4 UsageRepository
@@ -402,6 +408,8 @@ interface IdempotencyRepository {
 - 已存在且 `succeeded`：replay 复现首次成功的**业务 payload + status 语义**（`response_status` + 持久化的资源快照 `response_body`，非完整 HTTP envelope），meta 用当次请求（业务一致，非逐字节相同）。
 - 已存在且 `failed_retryable` 且 hash 相同：允许重新进入 `processing`。
 - 已存在且 `failed_final`：replay 复现首次冻结的错误 payload + status；`ConflictErrorCode` 的 payload 含 `current`，meta 用当次请求。
+- 新记录可由 `begin` 同步保存服务端生成的 `operation_context`；已存在同 key+hash 的记录无论 processing reclaim 或 failed_retryable reclaim，都必须返回首次值并忽略本次候选值，绝不覆盖。hash 冲突先于 context 使用判定。
+- `operation_context` 只用于恢复外部副作用所需的稳定身份，必须经 operation 专属严格 decoder 校验。需要 context 的 started/reclaim 行若值缺失或损坏，UoW 以确定性内部错误响亮上报并落 final `system.unknown`，不得按普通未知错误归为 retryable 形成重试风暴。
 
 M1 processing 超时默认 15 分钟；`writer.generate` 可设 60 分钟。超时后同 key + 同 hash 可由 service 把记录重新置为 `processing` 并重试。
 
@@ -426,7 +434,7 @@ sha256(operationType + canonical_json(command_input))
 ```text
 const outcome = await withIdempotentUnitOfWork(
   ctx,
-  { operationType, idempotencyKey, requestHash, successStatus, resourceType, resourceId, toSnapshot },
+  { operationType, idempotencyKey, requestHash, successStatus, resourceType, resourceIdOf, toSnapshot },
   async (tx) => {
     // 回调只写业务逻辑：UoW 外层已处理 begin / replay / conflict / in_progress 判定
     -> business repository writes        // service 组合一个或多个 Repository 单表写
@@ -449,7 +457,8 @@ const outcome = await withIdempotentUnitOfWork(
 **三事务结构 + opts 语义 + replay 一致性（A.07 落地）**：
 
 - **事务切分**：① `begin` 独立短事务提交（使 `processing` 标记 / 失败终态能在业务回滚后存活）→ ② 业务写 + `append` + `markSucceeded` 同一事务原子（即上文 tx2）→ ③ 业务回调抛错时另起事务 `markFailedFinal`（确定性业务拒绝，携完整错误 payload）/ `markFailedRetryable`（未预期错误）。进程在 ②③ 之间崩溃则 `processing` 行留到 `expiresAt` 超时，由后续重试 reclaim。
-- **opts 字段**：`successStatus`（业务成功语义状态，create=201 / 其余=200）、`resourceType` / `resourceId`（资源标识，service 写前已生成 UUIDv7）、`toSnapshot(result)`（domain → 可持久化 JSON 快照的纯函数；A.08 注入 domain→wire 资源映射，使快照 JSON-safe，core 不 import wire DTO）。
+- **opts 字段**：`successStatus`（业务成功语义状态，create=201 / 其余=200）、`resourceType` / `resourceIdOf(result)`（从 tx2 实际结果提取成功主资源 ID，避免 reclaim 或无变化短路把本次未使用的预生成 ID 写入审计列）、`toSnapshot(result)`（domain → 可持久化 JSON 快照的纯函数；A.08 注入 domain→wire 资源映射，使快照 JSON-safe，core 不 import wire DTO）。`resourceIdOf` 与 `toSnapshot` 都是无 IO 的确定性投影；抛错按映射缺陷 fail closed 为 final `system.unknown`。
+- **可恢复 operation context（#73）**：需要在外部副作用前稳定服务端身份的操作可额外提供 `operationContext={ initialValue, decode }`。tx1 新建行时持久化 `initialValue`；reclaim 返回首次值；UoW 只把经 `decode` 验证后的 context 传给 `externalEffect`。无此需求的纯 PG 写和 chapter publish/revert 省略该选项，行为不变。context 不是 request_hash 的一部分——它是同一用户意图的服务端执行身份，而非客户端命令字段。
 - **`toSnapshot` 失败分类（#8）**：`toSnapshot` 在 tx2 内 `markSucceeded` 前调用，落在「决定 tx2 成败」的事务边界内——这是**刻意的**，`markSucceeded` 必须与业务写 + `append` 原子（否则出现「有成功标记但快照无效」或反之的中间态）。契约既约定它是**纯函数**（无 IO、确定性），其抛错必属**确定性映射 bug**（意外 null / 不可序列化字段 / mapper 自身缺陷），**重试必再抛**。故 UoW **不**把它归入上条 ③ 的「未预期错误 → `failed_retryable`」（那会造成「本应成功的写被回滚 + 确定性 bug 被判可重试」的重试风暴），而是：① 抛出前经 `onBackgroundError("idempotency.toSnapshot", err)` **响亮上报**（不埋雷）；② tx2 照常回滚（拿不到有效快照就不留半成品成功行）；③ 落 **`failed_final`**（同 key 后续 replay 原失败，不占 key 重试）；④ 对外仍以 `system.unknown` / 500 呈现，绝不泄露内部映射细节。core 内以独立错误类 `SnapshotSerializationError` 承载（不是 `DomainError` 的「业务拒绝」，而是内部序列化缺陷的确定性子类）。
 - **replay 一致性**：复现的是**业务 payload + status 语义**，`meta.request_id` / `trace_id` 用当次 replay 请求。失败快照通常为 `{ error_code, params }`；`ConflictDomainError` 为 `{ error_code, params, current }`。UoW 须先识别该专用错误；普通 Domain/Repository 冲突码一律 final 500 fail closed。
 
@@ -459,10 +468,10 @@ const outcome = await withIdempotentUnitOfWork(
 
 ```text
 short PG tx:
-  -> idempotency.begin(status=processing)
-  -> commit processing record
+  -> idempotency.begin(status=processing, operation_context?=首次服务端身份)
+  -> commit processing record + immutable operation_context
 external side effect:
-  -> Gitea createRepo / commit
+  -> Gitea createRepo / commit（使用 begin 返回并校验后的 context）
 final PG tx:
   -> write business rows
   -> append EventStore
@@ -473,7 +482,7 @@ final PG tx:
 
 - 外部副作用未发生：`failed_retryable` 或 `failed_final`。
 - 外部副作用可能已经发生：不能删除 idempotency 行；必须保留 `failed_retryable`，重试时用外部系统的幂等特征恢复。
-- Gitea createRepo 重试时，若 repo path 已存在且属于同一项目预期 path，视为成功继续。
+- Gitea createRepo 重试时，必须先从幂等行恢复首次 `project_id` / `default_volume_id`，再推导同一 repo path；若该 path 已存在且属于同一项目预期 path，视为成功继续。禁止在 reclaim 时重新生成身份。
 - Gitea commit 重试时，先按 `content_hash` 查已有 commit，存在则复用 SHA。
 
 ### 7.4 SSE 写操作
@@ -527,12 +536,12 @@ interface CommandContext {
 
 职责（idempotency 状态机由 `withIdempotentUnitOfWork` 承担，本方法不手动 begin / mark；见 §7.2 / §7.3 职责切分）：
 
-1. 生成 `project_id`（UUIDv7）与确定性 `git_repo_path = repos/{project_id}`（纯计算，不需调外部）。
-2. 调 `withIdempotentUnitOfWork(ctx, opts, fn)`；`opts` 由 service 组装：`requestHash = computeRequestHash("project.create", command)`、`successStatus = 201`、`resourceType = "project"`、`resourceId = project_id`、`toSnapshot`（domain→wire 序列化器，构造期注入，core 不 import wire DTO）。
-3. UoW `externalEffect` 钩子（tx1 提交后、tx2 前）执行 ① `gitRepoProvisioner.createRepo({ gitRepoPath })`（跨存储外部副作用）；tx2 回调 `fn` 内按序 ② `insertProject` → ③ `insertVolume` 创建项目专属默认卷（`volume_number=1`、`title=第一卷`、`chapter_range=[1,100001)`）→ ④ append `project.created` 与 `volume.created`。`markSucceeded` 在同一 tx2 由 UoW 完成；默认卷失败必须连项目一起回滚。（A.11-P1 把建仓从 tx2 内上移到钩子，见 `chapter-publish-spec §3.4`。）
+1. 计算 `requestHash`，并生成本次候选 `ProjectCreateOperationContextV1 = { v:1, project_id:UUIDv7, default_volume_id:UUIDv7 }`；`git_repo_path = repos/{project_id}` 只从 context 推导。
+2. 调 `withIdempotentUnitOfWork(ctx, opts, fn)`；`opts` 固定 `operationContext={ initialValue:candidate, decode:strictV1 }`、`successStatus=201`、`resourceType="project"`、`resourceIdOf=(project)=>project.id`、`toSnapshot`。tx1 对新 key 保存候选 context；failed_retryable / 过期 processing reclaim 则返回首次 context，忽略本次候选。
+3. UoW `externalEffect(ctx, persistedContext)`（tx1 提交后、tx2 前）执行 ① 用持久化 `project_id` 推导 path 并 `gitRepoProvisioner.createRepo`；成功后把同一 identity 作为 effect 交给 tx2。tx2 回调按序 ② `insertProject` → ③ 用持久化 `default_volume_id` 执行 `insertVolume`（`volume_number=1`、`title=第一卷`、`chapter_range=[1,100001)`）→ ④ append `project.created` 与 `volume.created`。`markSucceeded` 在同一 tx2 由 UoW 完成；默认卷失败必须连项目一起回滚。（A.11-P1 把建仓从 tx2 内上移到钩子，见 `chapter-publish-spec §3.4`。）
 4. 返回 `IdempotentOutcome<ProjectRecord>`；apps/api 据 `replayed` 分流（首次 domain→wire 映射剔除内部 `git_repo_path`，重放直接用 snapshot）。
 
-**跨存储顺序与幂等（§1.3b / §7.3）**：tx1（begin）已先于钩子独立提交 `processing` 幂等行，故 `createRepo` 这个外部副作用发生在「幂等行已持久化」之后，满足"先持久化幂等行、再做副作用"。A.11-P1 已把建仓从 tx2 内上移到 tx1 与 tx2 之间的 `externalEffect` 钩子（扩展了 UoW helper），PG 业务事务**不再**在 Gitea HTTP 往返期间持有连接。**`createRepo` 幂等**（create-or-get）：钩子建仓成功后若 tx2 `insertProject`/append 失败回滚，Gitea 仓会留作孤儿——**retryable** 失败由同 key+hash 重试 reclaim → 重跑钩子 → `createRepo` 复用同仓（故必须可重复调用不报错）；**final** 失败（如 `title_conflict`，同 key 重放不再跑钩子）则由注入的 `compensateExternalEffect` → `deleteRepo` best-effort 同步删仓回收（#10，见 `chapter-publish-spec §3.2 / §3.4`）。`deleteRepo` 幂等：仓不存在（404）视为已删。
+**跨存储顺序与幂等（§1.3b / §7.3）**：tx1（begin）先原子持久化 `processing + operation_context`，再执行建仓，满足“先保存可恢复意图身份、再做副作用”。钩子建仓成功后若 tx2 失败回滚，**retryable** reclaim 必须恢复同一 `project_id/default_volume_id`，因此 `createRepo` create-or-get 只会命中同一 path；即使 Gitea 已建仓但响应在网络中丢失，下一次仍不会换 path。**final** 失败（如 `title_conflict`）由 `compensateExternalEffect` 使用同一持久化 identity best-effort `deleteRepo`。历史 started/retryable 行没有合法 context 时无法证明旧副作用对应哪个 path，必须 final 500 + 告警，交孤儿仓对账，不能用新身份“猜测恢复”。
 
 **唯一冲突**：同租户未删除项目 `title` 唯一由 `projects_tenant_title_active_idx` 强制。`insertProject` 命中 23505 → 抛 `RepositoryConflictError("project.title_conflict")`；service 在 `fn` 内捕获并转 `DomainError("project.title_conflict", { params:{ title } })`（`idempotencyFinal=true`）→ UoW `markFailedFinal`，同 key+hash 重放原 409（语义正确：重试同请求仍冲突；不同 key 是新意图，应另出 409）。`ProjectRepository.insertProject` 不能自己调用 Gitea；建仓是 service facade 的外部依赖。
 
@@ -579,7 +588,7 @@ interface CommandContext {
 
 ### 8.5 读方法与非幂等写（PATCH / DELETE）
 
-- **读**（`listProjects` / `getProject` / `getChapter` / `listChapters`）：直接 `withTenantTransaction`（无幂等、无 append）。`get*` 命中 null → `DomainError("*.not_found")`；`listChapters` 先 `findProjectById` 校验 project 属租户，跨租户表现为 404。
+- **读**（`listProjects` / `getProject` / `getChapter` / `getChapterWithContent` / `listChapters`）：PG 部分直接 `withTenantTransaction`（无幂等、无 append）。`get*` 命中 null → `DomainError("*.not_found")`；`listChapters` 先 `findProjectById` 校验 project 属租户，跨租户表现为 404。项目/章节列表的 `status`、章节列表的 `volumeId` 进入 Repository SQL `WHERE`，过滤条件下仍沿用同一 keyset。`getChapterWithContent` 在短事务内取权威 `git_ref` / repo / path 后释放连接，再到 Gitea 读正文；`git_ref=null` 或正文不存在映射 `gitea.version_not_found`。
 - **PATCH / DELETE**（`patchProject` / `deleteProject`）：§7.2 未要求 `Idempotency-Key`，故**不走 `withIdempotentUnitOfWork`**，直接 `withTenantTransaction` 内更新 + append（`project.metadata_updated` / `project.deleted`），返回 domain record（非 `IdempotentOutcome`）。`updateProjectMetadata` / `softDeleteProject` 命中 null → `DomainError("project.not_found")`；patch 改名命中 title 唯一冲突同 §8.1 映射 `project.title_conflict`。
 - **空 patch no-op（#15）**：`patchProject` 收到**无任何可写字段**的 command（全 undefined）时**短路**——不 `updateProjectMetadata`（不 bump `updated_at`）、不 append 空 payload 的 `project.metadata_updated` 事件，直接 `findProjectById` 回当前资源（仍强制 not_found：不存在 / 软删）。空 PATCH 语义上是 no-op（非错误 → 200 + 当前资源），与 apps/api 路由层的空 body 短路一致。守卫落在 **service**（传输无关的不变量强制层，`hasWritablePatchField`）而非仅路由：非 HTTP 调用方 / 未来别的路由传空 command 也不能污染事件流 + 击穿 `updated_at` 缓存。路由层短路是保留的传输层快路径（defense-in-depth，两层不同职责）。
 
@@ -645,7 +654,7 @@ M1.A.05 / M1.A.06 完成前至少覆盖：
 | `idempotency_keys` 同 key 不同 hash      | 返回 `request.idempotency_conflict`，不执行业务。         |
 | `processing` 并发检测                    | 并发 retry 返回 `request.idempotency_in_progress`。       |
 | `failed_retryable` 可重试                | 同 key + 同 hash 可以再次进入 processing。                |
-| 创建项目跨存储失败恢复                   | Gitea 成功 PG 失败后，重试不创建第二个 repo。             |
+| 创建项目跨存储失败恢复                   | Gitea 成功 PG 失败或建仓响应丢失后，同 key reclaim 复用同一 project/default-volume/path，只存在一个 repo；旧行缺 context fail closed。 |
 | 项目默认卷原子创建 / 旧数据回填          | 每项目恰有 active volume 1；项目与默认卷同成败；Chapter volume_id 非空且有 FK。 |
 | Rule 创建 / 列表 / revision PATCH        | 真 PG 覆盖 create replay、chapter 冲突、keyset、无变化不增 revision、PATCH 409 current。 |
 | Chapter 的 Volume / Rule 断言            | 默认卷解析成功；显式跨 tenant/project/deleted 卷与错 chapter/volume Rule 均按稳定 404 拒绝。 |

@@ -3,12 +3,16 @@
  * 跨租户读统一返回 null（RLS + service 双保险），不暴露「资源存在但无权访问」。
  * insertProject 不碰 Gitea——跨存储顺序由 ProjectService 负责（§8.1）。
  */
-import type { GuidanceLevel } from "@narrative-maestro/shared";
+import type { GuidanceLevel, ProjectStatus } from "@narrative-maestro/shared";
 
 import type { Page, PageQuery, ProjectId, TenantId } from "../context.ts";
 import type { ProjectRecord } from "../domain/records.ts";
 
 export type ProjectRecordPage = Page<ProjectRecord>;
+
+export interface ProjectListQuery extends PageQuery {
+  status?: ProjectStatus;
+}
 
 export interface ProjectInsert {
   id: ProjectId;
@@ -31,7 +35,7 @@ export interface ProjectMetadataPatch {
 }
 
 export interface ProjectRepository {
-  listProjects(input: PageQuery): Promise<ProjectRecordPage>;
+  listProjects(input: ProjectListQuery): Promise<ProjectRecordPage>;
   findProjectById(projectId: ProjectId): Promise<ProjectRecord | null>;
   insertProject(input: ProjectInsert): Promise<ProjectRecord>;
   updateProjectMetadata(projectId: ProjectId, patch: ProjectMetadataPatch): Promise<ProjectRecord | null>;

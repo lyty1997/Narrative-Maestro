@@ -9,9 +9,9 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-if [[ ! -f .env ]]; then
-  cp .env.example .env
-fi
+# shellcheck source=scripts/lib/env-file.sh
+. "$ROOT_DIR/scripts/lib/env-file.sh"
+ensure_private_env_file "$ROOT_DIR/.env" "$ROOT_DIR/.env.example"
 
 set -a
 # shellcheck disable=SC1091
@@ -25,17 +25,6 @@ GITEA_BASE_URL="${GITEA_BASE_URL:-http://127.0.0.1:3001}"
 GITEA_ORG="${GITEA_ORG:-nm-platform}"
 
 COMPOSE=(docker compose --env-file .env -f deploy/docker-compose.dev.yml)
-
-# 整行替换 .env 里的某个 key（不存在则追加）。用 awk 避免 sed 在含特殊字符值上的分隔符问题。
-update_env_var() {
-  local key="$1" value="$2" file=".env"
-  if grep -q "^${key}=" "$file"; then
-    awk -v k="$key" -v v="$value" 'BEGIN{FS=OFS="="} $1==k{print k"="v; next} {print}' "$file" >"${file}.tmp"
-    mv "${file}.tmp" "$file"
-  else
-    printf '%s=%s\n' "$key" "$value" >>"$file"
-  fi
-}
 
 # 1) 等 Gitea 健康（最多 60s）：/api/healthz 200 才继续，避免对未就绪实例发命令。
 echo "等待 Gitea 健康检查（${GITEA_BASE_URL}/api/healthz）…"
@@ -79,7 +68,7 @@ else
     exit 1
   fi
   TOKEN="$(printf '%s' "$TOKEN" | tr -d '[:space:]')"
-  update_env_var GITEA_ADMIN_TOKEN "$TOKEN"
+  update_env_var_secure "$ROOT_DIR/.env" GITEA_ADMIN_TOKEN "$TOKEN"
   echo "  token 已生成并写回 .env。"
 fi
 

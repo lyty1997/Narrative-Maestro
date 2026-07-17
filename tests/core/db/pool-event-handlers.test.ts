@@ -4,7 +4,7 @@
  */
 import { describe, expect, it, vi } from "vitest";
 
-import { createPoolEventHandlers } from "@narrative-maestro/core";
+import { closeDbPools, createPoolEventHandlers } from "@narrative-maestro/core";
 
 // spy logger：typed mock 本身即结构满足 DbClientLogger（debug/warn 可按端口签名调用），既能直接传给被测函数，
 // 又能用 .mock.calls 强类型断言。显式给 vi.fn 函数签名，避免裸 Mock 类型过松导致 calls 退化为 any。
@@ -71,5 +71,40 @@ describe("createPoolEventHandlers.onclose（连接生命周期）", () => {
     expect(logger.debug).toHaveBeenCalledTimes(1);
     const [obj] = logger.debug.mock.calls[0] ?? [];
     expect(obj).toMatchObject({ event: "db.pool.connection_closed", pool: "nm-system", connId: 7 });
+  });
+});
+
+describe("closeDbPools（双池关闭错误传播）", () => {
+  it.each(["app", "system"] as const)("%s 单侧失败：两个池都尝试关闭，最终 reject 原错误", async (side) => {
+    const failure = new Error(`${side} close failed`);
+    const appEnd = vi.fn<() => Promise<unknown>>(() =>
+      side === "app" ? Promise.reject(failure) : Promise.resolve()
+    );
+    const systemEnd = vi.fn<() => Promise<unknown>>(() =>
+      side === "system" ? Promise.reject(failure) : Promise.resolve()
+    );
+
+    await expect(closeDbPools([{ end: appEnd }, { end: systemEnd }])).rejects.toBe(failure);
+    expect(appEnd).toHaveBeenCalledOnce();
+    expect(systemEnd).toHaveBeenCalledOnce();
+  });
+
+  it("双侧失败：两个根因都进入 AggregateError", async () => {
+    const appFailure = new Error("app close failed");
+    const systemFailure = new Error("system close failed");
+    const appEnd = vi.fn<() => Promise<unknown>>(() => Promise.reject(appFailure));
+    const systemEnd = vi.fn<() => Promise<unknown>>(() => Promise.reject(systemFailure));
+
+    let caught: unknown;
+    try {
+      await closeDbPools([{ end: appEnd }, { end: systemEnd }]);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(AggregateError);
+    if (!(caught instanceof AggregateError)) throw new Error("期望 AggregateError");
+    expect(caught.errors).toEqual([appFailure, systemFailure]);
+    expect(appEnd).toHaveBeenCalledOnce();
+    expect(systemEnd).toHaveBeenCalledOnce();
   });
 });

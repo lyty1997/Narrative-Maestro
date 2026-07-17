@@ -82,6 +82,20 @@ export class IdempotencyConflictError extends DomainError {
 }
 
 /**
+ * 幂等成功结果的确定性投影失败。`resourceIdOf` 与 `toSnapshot` 都在 tx2 的成功终态边界内执行；任一抛错都
+ * 必须回滚 tx2、响亮上报并冻结为 final `system.unknown`，不能当成瞬时错误反复重跑业务写。
+ */
+export class IdempotencyResultProjectionError extends Error {
+  constructor(
+    readonly projection: "resourceIdOf" | "toSnapshot",
+    cause: unknown
+  ) {
+    super(`幂等成功结果投影失败：${projection} 违反纯函数契约抛错（详见 cause）`, { cause });
+    this.name = "IdempotencyResultProjectionError";
+  }
+}
+
+/**
  * 幂等 UoW 的 `toSnapshot`（domain→JSON 快照）序列化失败（§7.2「toSnapshot 失败分类」，#8）。
  *
  * 契约约定 `toSnapshot` 是**纯函数**（无 IO、确定性的形状映射），故它抛错必是**确定性映射 bug**
@@ -92,9 +106,22 @@ export class IdempotencyConflictError extends DomainError {
  * 错误的确定性子类，对外仍以 `system.unknown` / 500 呈现（不泄露内部映射细节）；抛出前由 UoW 经
  * `onBackgroundError("idempotency.toSnapshot", cause)` 响亮上报（不埋雷）。原始 mapper 错误挂在 `cause` 上供排查。
  */
-export class SnapshotSerializationError extends Error {
+export class SnapshotSerializationError extends IdempotencyResultProjectionError {
   constructor(cause: unknown) {
-    super("幂等快照序列化失败：toSnapshot 违反纯函数契约抛错（详见 cause）", { cause });
+    super("toSnapshot", cause);
     this.name = "SnapshotSerializationError";
+  }
+}
+
+/**
+ * 需要恢复身份的幂等记录缺少或损坏 operation_context。
+ *
+ * 此时无法证明外部副作用对应哪个资源身份，重新生成会把同一用户意图分叉到第二个仓库/资源。它属于确定性的
+ * 持久化不变量损坏：UoW 响亮上报并冻结为 final system.unknown，禁止归入 retryable 形成无限重试。
+ */
+export class IdempotencyOperationContextError extends Error {
+  constructor(cause: unknown) {
+    super("幂等 operation_context 缺失或非法，无法安全恢复外部副作用身份", { cause });
+    this.name = "IdempotencyOperationContextError";
   }
 }

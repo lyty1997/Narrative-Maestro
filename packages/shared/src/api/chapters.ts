@@ -75,6 +75,21 @@ export const ChapterCreateRequestSchema = z
   .strict();
 export type ChapterCreateRequest = z.infer<typeof ChapterCreateRequestSchema>;
 
+// GET /projects/{project_id}/chapters 的业务过滤；cursor / limit 由通用分页 helper 处理。
+export const ChapterListFiltersSchema = z
+  .object({
+    status: ChapterStatusSchema.optional(),
+    volume_id: UuidSchema.optional()
+  })
+  .strict();
+export type ChapterListFilters = z.infer<typeof ChapterListFiltersSchema>;
+
+// GET /chapters/{chapter_id} 查询参数。HTTP query 是字符串，只接受完整的 true / false 字面量。
+export const ChapterDetailQuerySchema = z
+  .object({ include_content: z.enum(["true", "false"]).optional() })
+  .strict();
+export type ChapterDetailQuery = z.infer<typeof ChapterDetailQuerySchema>;
+
 // ── L2 草稿保存（draft_revision 乐观锁）──────────────────────────────────────
 export const DraftPatchRequestSchema = z
   .object({

@@ -62,9 +62,9 @@ export type WithSystemTransaction = <T>(fn: SystemTransactionFn<T>) => Promise<T
 // 外部副作用钩子（A.11 / chapter-publish-spec §3.2）：在 tx1(begin 已提交) 之后、tx2(业务) 之前执行的
 // **非事务**副作用——如 Gitea 建仓 / commit。这样 PG 业务事务不必在外部 HTTP 往返期间持有连接（§7.3 理想时序：
 // 把「调外部系统」从「持有 DB 行锁的临界区内」挪到临界区之前）。产出值 E 透传给业务回调 fn 作第二参（如 { sha }）。
-// 钩子自管所需的只读短事务（如 publish 读草稿 + 预校验三锁），不需要 begin 记录，故只收 ctx。
+// C 是经 operation 专属 decoder 校验后的不可变恢复上下文；无此需求的操作取默认 undefined。
 // 仅 begin=started（首次 / reclaim）才执行；replay 命中**不执行**（避免重复副作用）。
-export type ExternalEffectFn<E> = (ctx: TenantContext) => Promise<E>;
+export type ExternalEffectFn<E, C = undefined> = (ctx: TenantContext, operationContext: C) => Promise<E>;
 
 // 外部副作用补偿钩子（chapter-publish-spec §3.2，回应 #10）：当业务以**终态(final)**失败、且 externalEffect 钩子
 // **已成功执行过**时，UoW 在 markFailure 之后 best-effort 调用它拆掉钩子建立的副作用（如 createProject 删孤儿 Gitea
@@ -89,24 +89,37 @@ export interface IdempotentUowOptionsBase<T> extends CommandContext {
   // 这是"业务成功语义"（是否新建资源）而非 HTTP method/route，故不违反 §8「HTTP 概念不进 service」。
   successStatus: number;
   resourceType: string; // 资源类型（如 "chapter"），审计/索引
-  resourceId: string; // 资源主键（service 写前已生成 UUIDv7）
+  // 从 tx2 实际结果提取成功主资源 ID；无变化短路 / reclaim 不得写入本次未使用的候选 ID。
+  resourceIdOf: (result: T) => string;
   // domain 结果 → 可持久化 JSON 快照的纯函数。A.08 注入 domain→wire 资源映射，使快照 JSON-safe 且 replay 业务一致；
   // 注入而非 core 内写：core 不 import wire DTO（§2 分层），只调用调用方给的序列化器。
   toSnapshot: (result: T) => unknown;
 }
 
+// 需要跨存储恢复身份的 operation 提供候选值 + 严格 decoder。候选只在首次 begin 写入；reclaim 使用 DB 首次值。
+export interface IdempotentOperationContext<C> {
+  readonly initialValue: C;
+  readonly decode: (value: unknown) => C;
+}
+
+type IdempotentOperationContextOptions<C> = [C] extends [undefined]
+  ? { readonly operationContext?: undefined }
+  : { readonly operationContext: IdempotentOperationContext<C> };
+
 // 无外部副作用钩子变体（E=undefined）：externalEffect / compensate 只能缺省或显式 undefined——纯 PG 写路径（createChapter）。
 export interface IdempotentUowOptionsNoEffect<T> extends IdempotentUowOptionsBase<T> {
   externalEffect?: undefined;
   compensateExternalEffect?: undefined;
+  operationContext?: undefined;
 }
 
 // 有外部副作用钩子变体（E≠undefined）：externalEffect **必填**（E 由其产出类型确定），compensate 可选（opt-in 拆副作用）。
 // 见 ExternalEffectFn / CompensateEffectFn。createProject（建 Gitea 仓）/ chapter publish·revert（commit）走此变体。
-export interface IdempotentUowOptionsWithEffect<T, E> extends IdempotentUowOptionsBase<T> {
-  externalEffect: ExternalEffectFn<E>;
-  compensateExternalEffect?: CompensateEffectFn<E>;
-}
+export type IdempotentUowOptionsWithEffect<T, E, C = undefined> = IdempotentUowOptionsBase<T> &
+  IdempotentOperationContextOptions<C> & {
+    externalEffect: ExternalEffectFn<E, C>;
+    compensateExternalEffect?: CompensateEffectFn<E>;
+  };
 
 // 公开选项类型：按 E 是否为 undefined **在类型层**分流到上面两变体（#26 收紧核心）——
 //   E=undefined ⟺ 无钩子（NoEffect）；E≠undefined ⟺ 必须提供 externalEffect（WithEffect）。
@@ -114,10 +127,10 @@ export interface IdempotentUowOptionsWithEffect<T, E> extends IdempotentUowOptio
 // 可选属性，钉 IdempotentUowOptions<T,{sha}> 却漏 externalEffect 时编译零报错，运行期却 effect=undefined 漏给 fn
 // → 读 effect.sha 崩 TypeError）。用 [E] 元组包裹避免裸 `E extends undefined` 触发联合分发。
 // 注意：从 externalEffect 的返回类型**推断 E 进条件类型**会退化（inference into conditional types），故 create 路径
-// 的调用方须显式给出泛型实参（如 createProject 的 <ProjectRecord, void>），不能依赖裸推断——见各 service 调用点注释。
-export type IdempotentUowOptions<T, E = undefined> = [E] extends [undefined]
+// 的调用方须显式给出具体 E（需要恢复上下文时也给出 C），不能依赖裸推断——见各 service 调用点注释。
+export type IdempotentUowOptions<T, E = undefined, C = undefined> = [E] extends [undefined]
   ? IdempotentUowOptionsNoEffect<T>
-  : IdempotentUowOptionsWithEffect<T, E>;
+  : IdempotentUowOptionsWithEffect<T, E, C>;
 
 // withIdempotentUnitOfWork 的返回（§7.2）：首次执行带 domain 结果；命中重放带首次持久化的 status + 快照响应体。
 // 失败 replay(failed_final) / in_progress / conflict / 未预期错误 → 一律 throw（DomainError，由 apps/api 边界映射）。
@@ -128,9 +141,9 @@ export type IdempotentOutcome<T> =
 
 // withIdempotentUnitOfWork（§7.2）：begin/replay/conflict/in_progress 判定 + markSucceeded/Failed 状态机由它统一拥有；
 // 业务回调只承载业务校验 + Repository 写 + eventStore.append（在成功路径 tx2 内与 markSucceeded 原子提交）。
-export type WithIdempotentUnitOfWork = <T, E = undefined>(
+export type WithIdempotentUnitOfWork = <T, E = undefined, C = undefined>(
   ctx: TenantContext,
-  opts: IdempotentUowOptions<T, E>,
+  opts: IdempotentUowOptions<T, E, C>,
   fn: IdempotentUowFn<T, E>
 ) => Promise<IdempotentOutcome<T>>;
 

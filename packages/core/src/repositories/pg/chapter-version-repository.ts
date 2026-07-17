@@ -30,10 +30,14 @@ import { requireRow } from "./mappers.ts";
 // git_ref 作 tiebreaker（同事务批量插入时 created_at 可能全等，git_ref 是 commit sha 唯一）。
 // 值级校验（#27/#68 复核）：c 须是 PG timestamptz 可接受的 ISO 时间戳，g 须是 PG text 可接受的字符串；
 // z.iso.datetime() 仍放行 year 0000，z.string() 仍放行 NUL，二者都会在扩展查询参数路径抛 SQLSTATE、冒泡成 500。
-const ChapterVersionCursorSchema = z.object({
-  c: PostgresTimestamptzCursorSchema,
-  g: PostgresTextCursorSchema
-});
+const ChapterVersionCursorSchema = z
+  .object({
+    v: z.literal(1),
+    sort: z.literal("created_at_desc"),
+    created_at: PostgresTimestamptzCursorSchema,
+    sha: PostgresTextCursorSchema
+  })
+  .strict();
 
 export class PgChapterVersionRepository implements ChapterVersionRepository {
   constructor(private readonly tx: DbTransaction) {}
@@ -83,12 +87,12 @@ export class PgChapterVersionRepository implements ChapterVersionRepository {
     // RLS 已限本租户；按 chapter_id 过滤本章节版本。append-only 表无 deleted_at，不需软删过滤。
     const conds = [eq(chapterVersions.chapterId, chapterId)];
     if (input.cursor !== undefined) {
-      const { c, g } = decodeAndParseCursor(input.cursor, ChapterVersionCursorSchema);
+      const cursor = decodeAndParseCursor(input.cursor, ChapterVersionCursorSchema);
       // 行值比较实现 keyset：(created_at, git_ref) < (上一页末行)。git_ref 作 tiebreaker 防同时刻批量插入跳行。
       // 关键：游标里的 created_at 来自 JS Date（毫秒精度，PG 的微秒已被截断），故 keyset 两侧都按**毫秒粒度**比较
       //（date_trunc 到 ms）——否则同事务批量插入的同一时刻行（PG 存微秒，µs > 游标 ms）会被整组判「不小于游标」漏翻（跳页）。
       conds.push(
-        sql`(date_trunc('milliseconds', ${chapterVersions.createdAt}), ${chapterVersions.gitRef}) < (${c}::timestamptz, ${g})`
+        sql`(date_trunc('milliseconds', ${chapterVersions.createdAt}), ${chapterVersions.gitRef}) < (${cursor.created_at}::timestamptz, ${cursor.sha})`
       );
     }
     const rows = await this.tx
@@ -101,8 +105,13 @@ export class PgChapterVersionRepository implements ChapterVersionRepository {
         desc(chapterVersions.gitRef)
       )
       .limit(input.limit + 1);
-    return toPage(rows, input.limit, (r): string =>
-      encodeCursor({ c: r.createdAt.toISOString(), g: r.gitRef })
+    return toPage(rows, input.limit, (row): string =>
+      encodeCursor({
+        v: 1,
+        sort: "created_at_desc",
+        created_at: row.createdAt.toISOString(),
+        sha: row.gitRef
+      })
     );
   }
 }

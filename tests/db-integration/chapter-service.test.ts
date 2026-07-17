@@ -152,6 +152,54 @@ function createFakeGitStore(): FakeGitStore {
   };
 }
 
+interface DeferredSignal {
+  readonly promise: Promise<void>;
+  resolve(): void;
+}
+
+function createDeferredSignal(): DeferredSignal {
+  let resolvePromise: (() => void) | null = null;
+  const promise = new Promise<void>((resolve) => {
+    resolvePromise = resolve;
+  });
+  return {
+    promise,
+    resolve() {
+      if (resolvePromise === null) throw new Error("deferred signal 未初始化");
+      resolvePromise();
+    }
+  };
+}
+
+// 把 externalEffect 卡在 commitFile 已完成、结果返回 UoW 之前，精确打开「预校验/外部 effect 与 tx2」并发窗口。
+function createCommitBarrierStore(base: GitContentStore): {
+  readonly port: GitContentStore;
+  readonly effectCompleted: Promise<void>;
+  release(): void;
+} {
+  const completed = createDeferredSignal();
+  const release = createDeferredSignal();
+  let shouldBlock = true;
+  return {
+    port: {
+      getFile: (repo, path, ref) => base.getFile(repo, path, ref),
+      commitFile: async (input) => {
+        const result = await base.commitFile(input);
+        if (shouldBlock) {
+          shouldBlock = false;
+          completed.resolve();
+          await release.promise;
+        }
+        return result;
+      }
+    },
+    effectCompleted: completed.promise,
+    release: () => {
+      release.resolve();
+    }
+  };
+}
+
 let client: DbClient;
 let withTenantTransaction: WithTenantTransaction;
 let withSystemTransaction: WithSystemTransaction;
@@ -775,6 +823,53 @@ describe("A.08 ChapterService 真 PG", () => {
     });
   });
 
+  it("getChapterWithContent：已发布读当前正文；git_ref=null/正文缺失/依赖失败使用稳定错误语义", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const plain = await service.createChapter(
+      ctx,
+      mkReq(),
+      mkCmd(projectId, 1, "未发布章"),
+      mkOpts("chapter.create")
+    );
+    if (plain.replayed) throw new Error("应首次执行");
+    await expect(service.getChapterWithContent(ctx, plain.result.id)).rejects.toMatchObject({
+      code: "gitea.version_not_found",
+      httpStatus: 404,
+      params: { chapter_id: plain.result.id, sha: null }
+    });
+
+    const content = "当前已发布正文";
+    const { chapterId } = await seedChapterWithDraft(ctx, projectId, 2, content);
+    const published = await service.publish(ctx, mkReq(), pubCmd({ chapterId }), mkOpts("chapter.publish"));
+    if (published.replayed) throw new Error("应首次执行");
+    await expect(service.getChapterWithContent(ctx, chapterId)).resolves.toMatchObject({
+      chapter: { id: chapterId, gitRef: published.result.version.gitRef },
+      content
+    });
+
+    fakeGit.setDown(true);
+    try {
+      await expect(service.getChapterWithContent(ctx, chapterId)).rejects.toMatchObject({
+        code: "gitea.unavailable",
+        httpStatus: 503
+      });
+    } finally {
+      fakeGit.setDown(false);
+    }
+
+    const missingStore: GitContentStore = {
+      getFile: () => Promise.resolve(null),
+      commitFile: fakeGit.port.commitFile.bind(fakeGit.port)
+    };
+    const missingService = createTestChapterService(missingStore);
+    await expect(missingService.getChapterWithContent(ctx, chapterId)).rejects.toMatchObject({
+      code: "gitea.version_not_found",
+      httpStatus: 404,
+      params: { chapter_id: chapterId, sha: published.result.version.gitRef }
+    });
+  });
+
   it("listChapters 按章号升序；跨租户项目 → project.not_found", async () => {
     const ctxA = await seedTenant();
     const ctxB = await seedTenant();
@@ -786,6 +881,55 @@ describe("A.08 ChapterService 真 PG", () => {
     expect(page.items.map((c) => c.chapterNumber)).toEqual([1, 2]);
     // B 列 A 的项目 → project.not_found（而非空列表）
     await expect(service.listChapters(ctxB, projectId, { limit: 50 })).rejects.toBeInstanceOf(DomainError);
+  });
+
+  it("listChapters status/volume 组合过滤下 keyset 无重复漏项，cursor 使用固定完整 payload", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const volumeTwo = await seedVolume(ctx, projectId, 2);
+    const createdIds: string[] = [];
+    for (const chapterNumber of [1, 2, 3]) {
+      const out = await service.createChapter(
+        ctx,
+        mkReq(),
+        {
+          ...mkCmd(projectId, chapterNumber, `第${String(chapterNumber)}章`),
+          volumeId: chapterNumber === 3 ? defaultVolumeId(projectId) : volumeTwo
+        },
+        mkOpts("chapter.create")
+      );
+      if (out.replayed) throw new Error("应首次执行");
+      createdIds.push(out.result.id);
+    }
+    const draftingId = createdIds[1];
+    if (draftingId === undefined) throw new Error("缺章节 fixture");
+    await client.system`update chapters set status = 'DRAFTING' where id = ${draftingId}`;
+
+    const first = await service.listChapters(ctx, projectId, {
+      limit: 1,
+      status: "BACKLOG",
+      volumeId: volumeTwo
+    });
+    expect(first.items.map((chapter) => chapter.chapterNumber)).toEqual([1]);
+    expect(first.nextCursor).toBeNull();
+
+    const volumePage = await service.listChapters(ctx, projectId, { limit: 1, volumeId: volumeTwo });
+    const cursor = volumePage.nextCursor;
+    if (cursor === null) throw new Error("同卷两章应有第二页");
+    expect(JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"))).toMatchObject({
+      v: 1,
+      sort: "chapter_number_asc",
+      chapter_number: 1,
+      id: volumePage.items[0]?.id
+    });
+    const volumePageTwo = await service.listChapters(ctx, projectId, {
+      limit: 1,
+      volumeId: volumeTwo,
+      cursor
+    });
+    const seen = [...volumePage.items, ...volumePageTwo.items].map((chapter) => chapter.id);
+    expect(new Set(seen).size).toBe(2);
+    expect([...seen].sort()).toEqual(createdIds.slice(0, 2).sort());
   });
 
   it("publish 首发：建 commit + 版本行 + chapter.published 事件 + 推进 git_ref / 清草稿，返 201", async () => {
@@ -881,11 +1025,12 @@ describe("A.08 ChapterService 真 PG", () => {
     );
     const putsBefore = fakeGit.putCount();
 
+    const noopOpts = mkOpts("chapter.publish");
     const out = await service.publish(
       ctx,
       mkReq(),
       pubCmd({ chapterId, chapterRevision: 2, draftRevision: saved.draftRevision, baseGitRef: sha }),
-      mkOpts("chapter.publish")
+      noopOpts
     );
     if (out.replayed) throw new Error("期望首次执行（不同 key）");
     expect(fakeGit.putCount()).toBe(putsBefore); // 内容未变 → reused，无新 commit
@@ -899,6 +1044,80 @@ describe("A.08 ChapterService 真 PG", () => {
       (k) => k === "chapter.published"
     ).length;
     expect(publishedCount).toBe(1); // 无新 published 事件
+    const idem = await client.system<{ resource_id: string | null }[]>`
+      select resource_id
+      from idempotency_keys
+      where tenant_id = ${ctx.tenantId}
+        and user_id = ${ctx.userId}
+        and idempotency_key = ${noopOpts.idempotencyKey}
+    `;
+    expect(idem[0]?.resource_id).toBe(first.result.version.id); // #73：实际既有版本 ID，非本次未使用候选
+  });
+
+  it("#74 无变化 publish 的 effect→tx2 窗口发生主 revision 并发推进：返回 409 且绝不清草稿", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const { chapterId } = await seedChapterWithDraft(ctx, projectId, 1, "并发稳定正文");
+    const first = await service.publish(
+      ctx,
+      mkReq(),
+      pubCmd({ chapterId, commitMessage: "[author] edit: v1" }),
+      mkOpts("chapter.publish")
+    );
+    if (first.replayed) throw new Error("期望首次执行");
+    const beforeDraft = await mustReadChapter(ctx, chapterId);
+    const saved = await withTenantTransaction(ctx, (db) =>
+      db.chapters.saveDraft({
+        chapterId,
+        draftContentTemp: "并发稳定正文",
+        expectedDraftRevision: beforeDraft.draftRevision,
+        draftSessionId: createUuidV7()
+      })
+    );
+    const before = await mustReadChapter(ctx, chapterId);
+    const barrier = createCommitBarrierStore(fakeGit.port);
+    const barrierService = createTestChapterService(barrier.port);
+    const inFlight = barrierService.publish(
+      ctx,
+      mkReq(),
+      pubCmd({
+        chapterId,
+        chapterRevision: before.revision,
+        draftRevision: saved.draftRevision,
+        baseGitRef: before.gitRef
+      }),
+      mkOpts("chapter.publish")
+    );
+
+    await barrier.effectCompleted;
+    try {
+      const moved = await withTenantTransaction(ctx, (db) =>
+        db.chapters.updateChapterStatus({
+          chapterId,
+          fromStatus: before.status,
+          toStatus: "DRAFTING",
+          expectedRevision: before.revision
+        })
+      );
+      expect(moved).not.toBeNull();
+    } finally {
+      barrier.release();
+    }
+
+    await expect(inFlight).rejects.toMatchObject({
+      code: "chapter.revision_conflict",
+      params: {
+        expected_revision: before.revision,
+        actual_revision: before.revision + 1
+      }
+    });
+    const after = await mustReadChapter(ctx, chapterId);
+    expect(after.draftContentTemp).toBe("并发稳定正文");
+    expect(after.draftRevision).toBe(saved.draftRevision);
+    expect(after.gitRef).toBe(before.gitRef);
+    expect((await chapterEventKinds(ctx, chapterId)).filter((k) => k === "chapter.published")).toHaveLength(
+      1
+    );
   });
 
   it("自愈：commit 已存在但无版本行（崩溃残留）→ 复用 SHA 补登版本行 + 事件（§3.5-③）", async () => {
@@ -1130,7 +1349,8 @@ describe("A.08 ChapterService 真 PG", () => {
           updateChapterStatus: db.chapters.updateChapterStatus.bind(db.chapters),
           saveDraft: db.chapters.saveDraft.bind(db.chapters),
           publishGitRef: () => Promise.resolve(null),
-          clearPublishedDraft: db.chapters.clearPublishedDraft.bind(db.chapters),
+          clearPublishedDraftIfCurrent: db.chapters.clearPublishedDraftIfCurrent.bind(db.chapters),
+          lockChapterRevision: db.chapters.lockChapterRevision.bind(db.chapters),
           revertGitRef: db.chapters.revertGitRef.bind(db.chapters)
         };
         return fn({ ...db, chapters });
@@ -1406,6 +1626,12 @@ describe("A.08 ChapterService 真 PG", () => {
     expect(page1.nextCursor).not.toBeNull();
     const cursor = page1.nextCursor;
     if (cursor === null) throw new Error("应有 nextCursor");
+    expect(JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"))).toMatchObject({
+      v: 1,
+      sort: "created_at_desc",
+      created_at: page1.items[1]?.version.createdAt.toISOString(),
+      sha: sha2
+    });
     const page2 = await service.listVersions(ctx, chapterId, { limit: 2, cursor });
     expect(page2.items.map((i) => i.version.gitRef)).toEqual([sha1]);
     expect(page2.items[0]?.commitMessage).toBe("[author] edit: m1");
@@ -1872,6 +2098,59 @@ describe("A.08 ChapterService 真 PG", () => {
     expect((await chapterEventKinds(ctx, chapterId)).filter((k) => k === "chapter.reverted").length).toBe(0);
   });
 
+  it("#74 无变化 revert 的 effect→tx2 窗口发生主 revision 并发推进：返回 409，不拼旧版本假成功", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const { chapterId } = await seedChapterWithDraft(ctx, projectId, 1, "占位");
+    const sha = await publishContent(ctx, chapterId, "revert 并发稳定正文", "[author] edit: A");
+    const afterPublish = await mustReadChapter(ctx, chapterId);
+    const saved = await withTenantTransaction(ctx, (db) =>
+      db.chapters.saveDraft({
+        chapterId,
+        draftContentTemp: "revert 并发保留草稿",
+        expectedDraftRevision: afterPublish.draftRevision,
+        draftSessionId: createUuidV7()
+      })
+    );
+    const before = await mustReadChapter(ctx, chapterId);
+    const barrier = createCommitBarrierStore(fakeGit.port);
+    const barrierService = createTestChapterService(barrier.port);
+    const inFlight = barrierService.revert(
+      ctx,
+      mkReq(),
+      revCmd({ chapterId, chapterRevision: before.revision, targetSha: sha }),
+      mkOpts("chapter.revert")
+    );
+
+    await barrier.effectCompleted;
+    try {
+      const moved = await withTenantTransaction(ctx, (db) =>
+        db.chapters.updateChapterStatus({
+          chapterId,
+          fromStatus: before.status,
+          toStatus: "DRAFTING",
+          expectedRevision: before.revision
+        })
+      );
+      expect(moved).not.toBeNull();
+    } finally {
+      barrier.release();
+    }
+
+    await expect(inFlight).rejects.toMatchObject({
+      code: "chapter.revision_conflict",
+      params: {
+        expected_revision: before.revision,
+        actual_revision: before.revision + 1
+      }
+    });
+    const after = await mustReadChapter(ctx, chapterId);
+    expect(after.gitRef).toBe(sha);
+    expect(after.draftContentTemp).toBe("revert 并发保留草稿");
+    expect(after.draftRevision).toBe(saved.draftRevision);
+    expect((await chapterEventKinds(ctx, chapterId)).filter((k) => k === "chapter.reverted")).toHaveLength(0);
+  });
+
   it("revert + submit_for_review=true 但状态 BACKLOG 不可 → REVIEWING：chapter.invalid_transition，commit 前拒（无孤儿）", async () => {
     // cov-1：对称 publish 同款用例（chapter.test 643），锁死 revert 的 submit_for_review 状态前置在 commit 前拒。
     const ctx = await seedTenant();
@@ -1969,22 +2248,46 @@ describe("#27 复核补测：chapter / version 列表游标错误路径 → requ
     await expect(
       service.listChapters(ctx, projectId, { limit: 10, cursor: malformed })
     ).rejects.toMatchObject({ code: "request.invalid_cursor", httpStatus: 400 });
-    // 跨列表：project 形状 {u,i} 回传 chapters（期望 {n}）→ 缺字段 ZodError → invalid_cursor。
+    // 跨列表：project cursor 回传 chapters（sort/字段均不匹配）→ ZodError → invalid_cursor。
     await expect(
       service.listChapters(ctx, projectId, {
         limit: 10,
-        cursor: b64({ u: "2026-06-14T00:00:00.000Z", i: "x" })
+        cursor: b64({
+          v: 1,
+          sort: "updated_at_desc",
+          updated_at: "2026-06-14T00:00:00.000Z",
+          id: createUuidV7()
+        })
       })
     ).rejects.toMatchObject({ code: "request.invalid_cursor" });
-    // 值级非法（#68）：结构合法 {n}，但小数 / 负数 / int4 越界须在 zod 边界翻成 400，不能穿到 PG 变 500。
+    await expect(
+      service.listChapters(ctx, projectId, { limit: 10, cursor: b64({ n: 1 }) })
+    ).rejects.toMatchObject({ code: "request.invalid_cursor", httpStatus: 400 });
+    // 值级非法（#68）：固定 payload 内 chapter_number 小数 / 负数 / int4 越界须在 zod 边界翻 400。
     for (const n of [1.5, 1e20, -1, 2_147_483_648]) {
       await expect(
-        service.listChapters(ctx, projectId, { limit: 10, cursor: b64({ n }) })
+        service.listChapters(ctx, projectId, {
+          limit: 10,
+          cursor: b64({
+            v: 1,
+            sort: "chapter_number_asc",
+            chapter_number: n,
+            id: createUuidV7()
+          })
+        })
       ).rejects.toMatchObject({ code: "request.invalid_cursor", httpStatus: 400 });
     }
     // PG int4 正上界仍是合法游标值；值域不能因防越界而误收窄。
     await expect(
-      service.listChapters(ctx, projectId, { limit: 10, cursor: b64({ n: 2_147_483_647 }) })
+      service.listChapters(ctx, projectId, {
+        limit: 10,
+        cursor: b64({
+          v: 1,
+          sort: "chapter_number_asc",
+          chapter_number: 2_147_483_647,
+          id: createUuidV7()
+        })
+      })
     ).resolves.toEqual({ items: [], nextCursor: null });
   });
 
@@ -2003,22 +2306,45 @@ describe("#27 复核补测：chapter / version 列表游标错误路径 → requ
     await expect(
       service.listVersions(ctx, chapterId, { limit: 10, cursor: malformed })
     ).rejects.toMatchObject({ code: "request.invalid_cursor", httpStatus: 400 });
-    // 跨列表：project 形状 {u,i} 回传 versions（期望 {c,g}）→ ZodError → invalid_cursor。
+    // 跨列表：project cursor 回传 versions → ZodError → invalid_cursor。
     await expect(
       service.listVersions(ctx, chapterId, {
         limit: 10,
-        cursor: b64({ u: "2026-06-14T00:00:00.000Z", i: "x" })
+        cursor: b64({
+          v: 1,
+          sort: "updated_at_desc",
+          updated_at: "2026-06-14T00:00:00.000Z",
+          id: createUuidV7()
+        })
       })
     ).rejects.toMatchObject({ code: "request.invalid_cursor" });
-    // 值级非法（#27 复核）：结构合法 {c,g} 但 c 非 ISO 时间戳 → z.iso.datetime() ZodError → invalid_cursor(400)，
-    // 而非到 ${c}::timestamptz 强转才在 PG 报错冒泡成 system.unknown/500。
     await expect(
-      service.listVersions(ctx, chapterId, { limit: 10, cursor: b64({ c: "not-a-date", g: "deadbeef" }) })
+      service.listVersions(ctx, chapterId, {
+        limit: 10,
+        cursor: b64({ c: "2026-06-14T00:00:00.000Z", g: "deadbeef" })
+      })
+    ).rejects.toMatchObject({ code: "request.invalid_cursor", httpStatus: 400 });
+    // 值级非法（#27 复核）：固定 payload 的 created_at 非 ISO → invalid_cursor(400)。
+    await expect(
+      service.listVersions(ctx, chapterId, {
+        limit: 10,
+        cursor: b64({ v: 1, sort: "created_at_desc", created_at: "not-a-date", sha: "deadbeef" })
+      })
     ).rejects.toMatchObject({ code: "request.invalid_cursor", httpStatus: 400 });
     // z.iso.datetime() 接受 year 0000、z.string() 接受 NUL，但 PG timestamptz/text 参数分别会抛 22008/22021。
     for (const cursor of [
-      b64({ c: "0000-01-01T00:00:00.000Z", g: "deadbeef" }),
-      b64({ c: "2026-06-14T00:00:00.000Z", g: "contains\u0000nul" })
+      b64({
+        v: 1,
+        sort: "created_at_desc",
+        created_at: "0000-01-01T00:00:00.000Z",
+        sha: "deadbeef"
+      }),
+      b64({
+        v: 1,
+        sort: "created_at_desc",
+        created_at: "2026-06-14T00:00:00.000Z",
+        sha: "contains\u0000nul"
+      })
     ]) {
       await expect(service.listVersions(ctx, chapterId, { limit: 10, cursor })).rejects.toMatchObject({
         code: "request.invalid_cursor",
@@ -2029,7 +2355,12 @@ describe("#27 复核补测：chapter / version 列表游标错误路径 → requ
     await expect(
       service.listVersions(ctx, chapterId, {
         limit: 10,
-        cursor: b64({ c: "2026-06-14T00:00:00.000Z", g: "not-a-sha-but-valid-text" })
+        cursor: b64({
+          v: 1,
+          sort: "created_at_desc",
+          created_at: "2026-06-14T00:00:00.000Z",
+          sha: "not-a-sha-but-valid-text"
+        })
       })
     ).resolves.toEqual({ items: [], nextCursor: null });
   });

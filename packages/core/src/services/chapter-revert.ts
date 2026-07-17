@@ -40,7 +40,7 @@ export function revertChapter(
   command: Readonly<RevertChapterCommand>,
   opts: CommandContext
 ): Promise<IdempotentOutcome<ChapterPublishResult>> {
-  // 版本行主键事务外预生成（同 publish）；无变化短路返回既有版本（id≠versionId，但 resourceId 仅审计不影响 replay）。
+  // 版本行主键事务外预生成（同 publish）；成功 resource_id 由实际结果提取，短路记录既有 version.id。
   const versionId = createUuidV7();
   const requestHash = computeRequestHash(opts.operationType, command);
   const plan: VersionWritePlan<RevertEffect> = {
@@ -111,9 +111,25 @@ export function revertChapter(
         fromGitRef: read.fromGitRef
       };
     },
-    // 短路：**不 clearPublishedDraft**——revert 操作已发布正文线，与草稿正交，绝不动草稿（与 publish 的 D10 关键区别）。
-    // 读现状章节（revision 未变）供 submit_for_review 用。
-    onReusedExisting: (tx) => requireVisibleChapter(tx, command.chapterId),
+    // 短路：持行锁做最终 revision 校验；**不清草稿、不写主行**。匹配现状供 submit_for_review 使用。
+    onReusedExisting: async (tx) => {
+      const locked = await tx.chapters.lockChapterRevision({
+        chapterId: command.chapterId,
+        expectedRevision: command.chapterRevision
+      });
+      if (locked !== null) return locked;
+      const current = await requireVisibleChapter(tx, command.chapterId);
+      if (current.revision !== command.chapterRevision) {
+        throw makeChapterConflictError(deps.toChapterConflictCurrent, {
+          code: "chapter.revision_conflict",
+          chapter: current,
+          expectedRevision: command.chapterRevision
+        });
+      }
+      throw chapterWriteInvariant(
+        "lockChapterRevision 返回 null，但同事务重读后 revision 仍与 expected 匹配"
+      );
+    },
     // step1 revertGitRef：仅主行 revision 锁，set git_ref + revision+1，不碰草稿（§6.3）；未命中 → final revision_conflict，残留 commit 交对账。
     applyGitRef: async (tx, effect) => {
       const reverted = await tx.chapters.revertGitRef({
@@ -163,7 +179,6 @@ export function revertChapter(
     buildVersionUowOptions<RevertEffect>({
       opts,
       requestHash,
-      versionId,
       toSnapshot: deps.toChapterVersionSnapshot,
       externalEffect: plan.externalEffect
     }),

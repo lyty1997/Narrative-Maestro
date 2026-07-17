@@ -25,6 +25,7 @@ const stubProjectService: ProjectService = {
 const stubChapterService: ChapterService = {
   createChapter: reject,
   getChapter: reject,
+  getChapterWithContent: reject,
   listChapters: reject,
   publish: reject,
   revert: reject,

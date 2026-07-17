@@ -172,6 +172,7 @@ M1 新增错误码必须同时更新：`backend/api/m1-api-contract.md §9`、sh
 | `extension.disabled_by_circuit_breaker` | 423 | 扩展熔断（`stylist-spec §2.7.4`） |
 | `content_safety.blocked` | 422 | ContentSafetyService L1 / L3 拦截（§8.9） |
 | `auth.session_expired` | 401 | session 过期 |
+| `request.body_too_large` | 413 | JSON 请求体在解析前超过路由字节上限；客户端应缩小请求，不按系统故障重试 |
 | `request.idempotency_required` | 400 | 写请求缺少 `Idempotency-Key` |
 | `request.idempotency_conflict` | 409 | 同一幂等 key 被不同 request_hash 复用 |
 | `request.idempotency_in_progress` | 409 | 同一幂等请求仍在执行中 |

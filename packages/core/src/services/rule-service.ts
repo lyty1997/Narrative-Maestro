@@ -101,7 +101,7 @@ export function createRuleService(deps: Readonly<RuleServiceDeps>): RuleService 
           requestHash,
           successStatus: 201,
           resourceType: "rule",
-          resourceId: ruleId,
+          resourceIdOf: (rule) => rule.id,
           toSnapshot: deps.toRuleSnapshot
         },
         async (tx) => {

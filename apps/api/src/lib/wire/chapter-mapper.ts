@@ -53,8 +53,14 @@ function baseChapterFields(chapter: Readonly<ChapterRecord>): Record<string, unk
   };
 }
 
-export function chapterRecordToResource(chapter: Readonly<ChapterRecord>): ChapterResource {
-  return ChapterResourceSchema.parse(baseChapterFields(chapter));
+export function chapterRecordToResource(
+  chapter: Readonly<ChapterRecord>,
+  contentMarkdown?: string
+): ChapterResource {
+  const fields = baseChapterFields(chapter);
+  return ChapterResourceSchema.parse(
+    contentMarkdown === undefined ? fields : { ...fields, content_markdown: contentMarkdown }
+  );
 }
 
 export function chapterRecordToSummary(chapter: Readonly<ChapterRecord>): ChapterSummary {

@@ -37,6 +37,7 @@ export class PgIdempotencyRepository implements IdempotencyRepository {
         operationType: input.operationType,
         idempotencyKey: input.idempotencyKey,
         requestHash: input.requestHash,
+        ...(input.operationContext === undefined ? {} : { operationContext: input.operationContext }),
         status: "processing",
         expiresAt: input.expiresAt
       })

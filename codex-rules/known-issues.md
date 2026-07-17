@@ -18,6 +18,7 @@
 | ENV-05 | localhost、Privoxy、502、HMR WebSocket | 本地探针用 `curl --noproxy '*'`；Next dev origin 按项目配置 `allowedDevOrigins`。 |
 | ENV-06 | `bwrap: loopback`、`RTM_NEWADDR` | 这是沙箱初始化失败，不是项目命令失败；按审批机制以 `require_escalated` 重跑必要命令。 |
 | ENV-07 | 文件级 `tsc`、`packages/*/src/*.js`、format / eslint 突然失败 | 禁止用 `tsc <file>` 产出源码旁 emit；污染物须同时由 git、Prettier、ESLint 三套 ignore 隔离，并检查 `git status`。 |
+| ENV-08 | `.env`、0664、shell source、token、临时文件替换 | source 前经统一 helper 强制 owner-only 普通文件；创建用 `umask 077`，含密钥更新用 0600 临时文件原子替换，拒绝 symlink。 |
 
 ## PostgreSQL、数据与 API
 
@@ -28,6 +29,7 @@
 | DB-03 | `23505`、`transaction is aborted`、并发 upsert | 同一事务用 `ON CONFLICT` 或 savepoint；不能 catch 唯一冲突后直接在已中止事务重查。 |
 | API-01 | Hono、`app.route()`、父 middleware catch、`system.unknown` | 子 app 错误统一在根 `app.onError` 归一化；不要依赖父 `app.use` 的 `try/await next` 捕获。 |
 | DB-04 | `chapter_versions.source`、越界、读接口 500 | 枚举三处必须同步：DB CHECK、core domain type、shared wire schema；DB 在写入点拒绝脏值。 |
+| DB-05 | `pnpm db:rollback`、只回最新、开发数据消失 | 本仓 rollback runner 会降序回滚**全部**已应用迁移并清业务表；只在可丢数据环境用于全链往返，单迁移验证须建隔离库，执行前不得按“只回最新”理解。 |
 
 ## 章节、Gitea 与跨存储
 

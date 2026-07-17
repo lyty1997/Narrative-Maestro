@@ -15,9 +15,11 @@ import {
   TemplateIdSchema,
   UuidSchema
 } from "./common.ts";
+import { createBoundedJsonObjectSchema } from "./json-object.ts";
 
-// JSONB 配置对象：M1 只透传受控对象（§1.5.3，序列化大小上限由 service 校验，不在类型层表达）。
+// 出站 JSONB 只验证 object 形状；入站另用有字节/深度/JSON 值边界的 schema，避免把越界对象写进 PG。
 const JsonObjectSchema = z.record(z.string(), z.unknown());
+const ProjectConfigSchema = createBoundedJsonObjectSchema(16 * 1024);
 
 // POST /api/v1/projects 入站。
 export const ProjectCreateRequestSchema = z
@@ -40,8 +42,8 @@ export const ProjectPatchRequestSchema = z
     auto_advance: z.boolean().optional(),
     // 同 create：上限 300_000_000 microunits（¥300，data-model §149）。
     monthly_cost_limit_microunits: z.number().int().min(0).max(300_000_000).optional(),
-    model_preferences: JsonObjectSchema.optional(),
-    style_config: JsonObjectSchema.optional()
+    model_preferences: ProjectConfigSchema.optional(),
+    style_config: ProjectConfigSchema.optional()
   })
   .strict();
 export type ProjectPatchRequest = z.infer<typeof ProjectPatchRequestSchema>;
@@ -72,3 +74,13 @@ export const ProjectSummarySchema = ProjectResourceSchema.pick({
   updated_at: true
 });
 export type ProjectSummary = z.infer<typeof ProjectSummarySchema>;
+
+// GET /projects 的业务过滤；cursor / limit 由 API 的通用分页 helper 处理。
+export const ProjectListFiltersSchema = z.object({ status: ProjectStatusSchema.optional() }).strict();
+export type ProjectListFilters = z.infer<typeof ProjectListFiltersSchema>;
+
+// DELETE /projects/{project_id} 固定响应。用独立 schema 守住对外字段名，避免内部 `id` 漂到 wire。
+export const ProjectDeleteResponseSchema = z
+  .object({ project_id: UuidSchema, deleted: z.literal(true) })
+  .strict();
+export type ProjectDeleteResponse = z.infer<typeof ProjectDeleteResponseSchema>;

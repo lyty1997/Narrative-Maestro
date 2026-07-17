@@ -6,12 +6,15 @@
  * 的 listVersions/getVersion/diffVersions）；③ re-export 结果类型，保持包根 `export *` 的公开面与拆分前一致。
  * 具体实现与设计抉择分见各子模块；跨存储一致性模型见 chapter-publish-spec §3.5。
  */
-import type { ChapterId, Page, PageQuery, ProjectId, TenantContext } from "../context.ts";
+import type { ChapterId, Page, ProjectId, TenantContext } from "../context.ts";
 import type { WithIdempotentUnitOfWork, WithTenantTransaction } from "../db/transaction.ts";
 import type { ChapterRecord } from "../domain/records.ts";
 import { DomainError } from "../errors.ts";
+import type { ChapterListQuery } from "../repositories/chapter-repository.ts";
 import type { ChapterConflictCurrentMapper, ChapterConflictErrorCode } from "./chapter-conflict.ts";
 import {
+  buildChapterFilePath,
+  callGitea,
   type ChapterPublishResult,
   requireOwningProject,
   requireVisibleChapter
@@ -34,12 +37,23 @@ import { revertChapter } from "./chapter-revert.ts";
 export type { ChapterPublishResult, ChapterVersionContent, ChapterVersionDiff, ChapterVersionListItem };
 export type { ChapterConflictErrorCode };
 
+export interface ChapterWithContent {
+  readonly chapter: ChapterRecord;
+  readonly content: string;
+}
+
 // 对外服务契约：写方法组 + 版本读方法组（各自 spec 见子模块）+ 基础章节读（getChapter/listChapters）。
 // 继承 ChapterWriteMethods / ChapterVersionReadMethods 而非重抄签名 → 子模块工厂返回类型与本契约同源、不漂移。
 export interface ChapterService extends ChapterWriteMethods, ChapterVersionReadMethods {
   // 读：不存在 / 软删 / 跨租户 → chapter.not_found；列章节先校验 project 属租户（跨租户 404 而非空列表）。
   getChapter(ctx: TenantContext, chapterId: ChapterId): Promise<ChapterRecord>;
-  listChapters(ctx: TenantContext, projectId: ProjectId, query: PageQuery): Promise<Page<ChapterRecord>>;
+  // include_content=true 专用：短 PG 事务取权威 git_ref/repo/path，事务外读 Gitea；无当前版本按 version_not_found。
+  getChapterWithContent(ctx: TenantContext, chapterId: ChapterId): Promise<ChapterWithContent>;
+  listChapters(
+    ctx: TenantContext,
+    projectId: ProjectId,
+    query: ChapterListQuery
+  ): Promise<Page<ChapterRecord>>;
 }
 
 export interface ChapterServiceDeps {
@@ -76,6 +90,33 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
         await requireOwningProject(tx, chapter.projectId, chapterId);
         return chapter;
       });
+    },
+
+    async getChapterWithContent(ctx, chapterId) {
+      const read = await deps.withTenantTransaction(ctx, async (tx) => {
+        const chapter = await requireVisibleChapter(tx, chapterId);
+        const project = await requireOwningProject(tx, chapter.projectId, chapterId);
+        if (chapter.gitRef === null) {
+          throw new DomainError("gitea.version_not_found", {
+            params: { chapter_id: chapterId, sha: null }
+          });
+        }
+        return {
+          chapter,
+          gitRepoPath: project.gitRepoPath,
+          filePath: buildChapterFilePath(chapter.chapterNumber),
+          gitRef: chapter.gitRef
+        };
+      });
+      const file = await callGitea("getChapterWithContent getFile", () =>
+        deps.gitContentStore.getFile(read.gitRepoPath, read.filePath, read.gitRef)
+      );
+      if (file === null) {
+        throw new DomainError("gitea.version_not_found", {
+          params: { chapter_id: chapterId, sha: read.gitRef }
+        });
+      }
+      return { chapter: read.chapter, content: file.content };
     },
 
     listChapters(ctx, projectId, query) {

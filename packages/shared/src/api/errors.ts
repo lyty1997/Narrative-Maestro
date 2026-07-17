@@ -14,6 +14,7 @@ import type { UUIDv7 } from "./common.ts";
 // ── 错误码全集（§9 矩阵；用 as const 元组做单源，下方 ErrorCode / schema / 状态表都从它派生）──
 export const ERROR_CODES = [
   "request.validation_failed",
+  "request.body_too_large",
   "request.accept_header_required",
   "request.invalid_cursor",
   "request.idempotency_required",
@@ -59,6 +60,7 @@ export const ErrorCodeSchema = z.enum(ERROR_CODES);
 // code → 默认 HTTP status（§9 第二列）。类型 Record<ErrorCode, number> 强制穷尽：漏一个 code 编译失败。
 export const ERROR_HTTP_STATUS: Readonly<Record<ErrorCode, number>> = {
   "request.validation_failed": 400,
+  "request.body_too_large": 413,
   "request.accept_header_required": 400,
   "request.invalid_cursor": 400,
   "request.idempotency_required": 400,

@@ -185,12 +185,37 @@ describe("A.08 ProjectService 真 PG", () => {
     // 钩子在 tx2 之前抛错 → 没有任何 PG 业务行落库
     expect((await service.listProjects(ctx, { limit: 50 })).items.length).toBe(0);
     expect(createRepo).toHaveBeenCalledOnce();
+    const firstPath = createRepo.mock.calls[0]?.[0].gitRepoPath;
+    if (firstPath === undefined) throw new Error("首次 createRepo 调用缺 path");
 
     // 同 key + 同 command（同 request_hash）重试：generic error → failed_retryable → reclaim → started → 重新建仓 + 落库。
     const out = await service.createProject(ctx, mkReq(), mkCmd("建仓失败"), opts);
     expect(out.replayed).toBe(false);
     expect(createRepo).toHaveBeenCalledTimes(2);
+    // #73：第二次 service 调用虽会生成新候选 ID，reclaim 必须忽略它并恢复首次 context，故仓路径完全相同。
+    expect(createRepo.mock.calls[1]?.[0].gitRepoPath).toBe(firstPath);
+    if (out.replayed) throw new Error("期望 retryable reclaim 首次成功");
+    expect(out.result.gitRepoPath).toBe(firstPath);
+    expect(firstPath).toBe(`repos/${out.result.id}`);
     expect((await service.listProjects(ctx, { limit: 50 })).items.length).toBe(1);
+    const defaultVolume = await withTenantTransaction(ctx, (db) =>
+      db.volumes.findDefaultByProject(out.result.id)
+    );
+    const idempotencyRows = await client.system<{ operation_context: unknown; resource_id: string | null }[]>`
+      select operation_context, resource_id
+      from idempotency_keys
+      where tenant_id = ${ctx.tenantId}
+        and user_id = ${ctx.userId}
+        and idempotency_key = ${opts.idempotencyKey}
+    `;
+    expect(idempotencyRows[0]).toEqual({
+      operation_context: {
+        v: 1,
+        project_id: out.result.id,
+        default_volume_id: defaultVolume?.id
+      },
+      resource_id: out.result.id
+    });
     // #10：第一次钩子自身失败（effectRan=false）→ 无副作用可拆；该次失败又是 retryable → 两重原因都不补偿 → 全程不删仓。
     expect(deleteRepo).not.toHaveBeenCalled();
   });
@@ -248,6 +273,64 @@ describe("A.08 ProjectService 真 PG", () => {
     );
   });
 
+  it("patchProject 改名撞 active title 唯一约束 → 稳定 project.title_conflict，原记录不变", async () => {
+    const ctx = await seedTenant();
+    const first = await service.createProject(ctx, mkReq(), mkCmd("甲"), mkOpts("project.create"));
+    const second = await service.createProject(ctx, mkReq(), mkCmd("乙"), mkOpts("project.create"));
+    if (first.replayed || second.replayed) throw new Error("应首次执行");
+
+    await expect(service.patchProject(ctx, mkReq(), second.result.id, { title: "甲" })).rejects.toMatchObject(
+      {
+        code: "project.title_conflict",
+        httpStatus: 409,
+        params: { title: "甲" }
+      }
+    );
+    await expect(service.getProject(ctx, second.result.id)).resolves.toMatchObject({ title: "乙" });
+  });
+
+  it("PATCH/DELETE 事件写入完整稳定 payload，并与业务写同事务可见", async () => {
+    const ctx = await seedTenant();
+    const out = await service.createProject(ctx, mkReq(), mkCmd("事件项目"), mkOpts("project.create"));
+    if (out.replayed) throw new Error("应首次执行");
+
+    await service.patchProject(ctx, mkReq(), out.result.id, {
+      title: "事件项目改名",
+      autoAdvance: true,
+      modelPreferences: { model: "deepseek" },
+      styleConfig: { pov: "limited" }
+    });
+    const patchEvents = await withTenantTransaction(ctx, (db) =>
+      db.eventStore.list({
+        entityRef: { kind: "project", id: out.result.id },
+        kind: "project.metadata_updated",
+        limit: 10
+      })
+    );
+    expect(patchEvents).toHaveLength(1);
+    expect(patchEvents[0]?.payload).toEqual({
+      fields_changed: ["title", "auto_advance", "model_preferences", "style_config"]
+    });
+
+    await service.deleteProject(ctx, mkReq(), out.result.id);
+    const deleteEvents = await withTenantTransaction(ctx, (db) =>
+      db.eventStore.list({
+        entityRef: { kind: "project", id: out.result.id },
+        kind: "project.deleted",
+        limit: 10
+      })
+    );
+    expect(deleteEvents).toHaveLength(1);
+    expect(deleteEvents[0]?.payload).toMatchObject({ project_id: out.result.id });
+    const payload = deleteEvents[0]?.payload;
+    const deletedAt =
+      typeof payload === "object" && payload !== null && "deleted_at" in payload
+        ? payload.deleted_at
+        : undefined;
+    expect(typeof deletedAt).toBe("string");
+    expect(Number.isNaN(Date.parse(String(deletedAt)))).toBe(false);
+  });
+
   it("patchProject 空 command 短路（#15）：不 append metadata_updated / 不 bump updated_at / 回当前资源；不存在仍 not_found", async () => {
     const ctx = await seedTenant();
     const out = await service.createProject(ctx, mkReq(), mkCmd("原名"), mkOpts("project.create"));
@@ -298,9 +381,40 @@ describe("A.08 ProjectService 真 PG", () => {
     expect(p1.items.length).toBe(1);
     const cursor = p1.nextCursor;
     if (cursor === null) throw new Error("期望 limit=1 时有 nextCursor");
+    expect(JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"))).toMatchObject({
+      v: 1,
+      sort: "updated_at_desc",
+      updated_at: p1.items[0]?.updatedAt.toISOString(),
+      id: p1.items[0]?.id
+    });
     const p2 = await service.listProjects(ctx, { limit: 1, cursor });
     expect(p2.items.length).toBe(1);
     expect(p2.items[0]?.id).not.toBe(p1.items[0]?.id);
+  });
+
+  it("listProjects status 过滤下 keyset 无重复/漏项", async () => {
+    const ctx = await seedTenant();
+    const ids: string[] = [];
+    for (const title of ["写作一", "写作二", "非写作"]) {
+      const out = await service.createProject(ctx, mkReq(), mkCmd(title), mkOpts("project.create"));
+      if (out.replayed) throw new Error("应首次执行");
+      ids.push(out.result.id);
+    }
+    const writingOne = ids[0];
+    const writingTwo = ids[1];
+    if (writingOne === undefined || writingTwo === undefined) throw new Error("缺项目 fixture");
+    await client.system`update projects set status = 'WRITING' where id in (${writingOne}, ${writingTwo})`;
+
+    const first = await service.listProjects(ctx, { limit: 1, status: "WRITING" });
+    if (first.nextCursor === null) throw new Error("过滤后两项应有第二页");
+    const second = await service.listProjects(ctx, {
+      limit: 1,
+      status: "WRITING",
+      cursor: first.nextCursor
+    });
+    const seen = [...first.items, ...second.items].map((item) => item.id);
+    expect(new Set(seen).size).toBe(2);
+    expect([...seen].sort()).toEqual([writingOne, writingTwo].sort());
   });
 
   it("listProjects：畸形游标（字符集合法但内容非 JSON）→ request.invalid_cursor 而非 500（#27）", async () => {
@@ -319,13 +433,28 @@ describe("A.08 ProjectService 真 PG", () => {
 
   it("listProjects：跨列表游标（chapter-version 形状 {c,g} 回传 projects）→ request.invalid_cursor（#27）", async () => {
     const ctx = await seedTenant();
-    // 合法 base64url + 合法 JSON，但字段形状是 chapter-version 游标 {c,g}，projects 期望 {u,i} → ProjectCursorSchema
+    // 合法 base64url + 合法 JSON，但字段形状是 chapter-version 游标，projects 期望 updated_at_desc → schema
     // 校验失败（ZodError）→ invalid_cursor（非 500）。模拟前端把 A 列表游标误回传 B 列表接口。
     const crossCursor = Buffer.from(
-      JSON.stringify({ c: "2026-06-14T00:00:00.000Z", g: "deadbeef" }),
+      JSON.stringify({
+        v: 1,
+        sort: "created_at_desc",
+        created_at: "2026-06-14T00:00:00.000Z",
+        sha: "deadbeef"
+      }),
       "utf8"
     ).toString("base64url");
     await expect(service.listProjects(ctx, { limit: 10, cursor: crossCursor })).rejects.toMatchObject({
+      code: "request.invalid_cursor",
+      httpStatus: 400
+    });
+
+    // pre-contract shorthand 不含 v/sort/完整字段名：按既有「缺字段即 invalid_cursor」规则一次性失效。
+    const legacyShorthand = Buffer.from(
+      JSON.stringify({ u: "2026-06-14T00:00:00.000Z", i: ctx.tenantId }),
+      "utf8"
+    ).toString("base64url");
+    await expect(service.listProjects(ctx, { limit: 10, cursor: legacyShorthand })).rejects.toMatchObject({
       code: "request.invalid_cursor",
       httpStatus: 400
     });
@@ -333,12 +462,12 @@ describe("A.08 ProjectService 真 PG", () => {
 
   it("listProjects：值级非法游标（含 PG 不接受的 year 0000）→ request.invalid_cursor（#27/#68 复核）", async () => {
     const ctx = await seedTenant();
-    // 结构合法 {u,i} 且字段都是 string（过 ProjectCursorSchema 的旧 z.string()），但 u 非 ISO 时间戳、i 非 UUID。
-    // 收紧为 z.iso.datetime()/z.guid() 后 → ZodError → invalid_cursor(400)，而非到 ${u}::timestamptz / ${i}::uuid
+    // 固定 payload 结构合法但排序键取值非法 → ZodError → invalid_cursor(400)，而非到 PG 强转才失败。
     // 强转才在 PG 报错冒泡成 system.unknown/500。
-    const valueInvalid = Buffer.from(JSON.stringify({ u: "not-a-date", i: "not-a-uuid" }), "utf8").toString(
-      "base64url"
-    );
+    const valueInvalid = Buffer.from(
+      JSON.stringify({ v: 1, sort: "updated_at_desc", updated_at: "not-a-date", id: "not-a-uuid" }),
+      "utf8"
+    ).toString("base64url");
     await expect(service.listProjects(ctx, { limit: 10, cursor: valueInvalid })).rejects.toMatchObject({
       code: "request.invalid_cursor",
       httpStatus: 400
@@ -346,7 +475,12 @@ describe("A.08 ProjectService 真 PG", () => {
 
     // z.iso.datetime() 会接受 year 0000，但 PG timestamptz 参数强转会抛 22008；必须在 schema 边界拒绝。
     const pgInvalid = Buffer.from(
-      JSON.stringify({ u: "0000-01-01T00:00:00.000Z", i: ctx.tenantId }),
+      JSON.stringify({
+        v: 1,
+        sort: "updated_at_desc",
+        updated_at: "0000-01-01T00:00:00.000Z",
+        id: ctx.tenantId
+      }),
       "utf8"
     ).toString("base64url");
     await expect(service.listProjects(ctx, { limit: 10, cursor: pgInvalid })).rejects.toMatchObject({

@@ -160,7 +160,8 @@ M1 默认 cursor pagination；禁止 offset pagination 暴露给前端，避免�
 - 编码格式：`base64url(JSON.stringify(payload))`，M1 暂不签名；payload 只包含分页继续所需的排序字段和版本号。
 - 通用 payload：`{ "v": 1, "sort": "updated_at_desc", "updated_at": ISODate, "id": UUIDv7 }`。append-only 列表使用 `created_at_desc` 与 `created_at`；章节顺序列表使用 `chapter_number_asc`、`chapter_number` 与 `id`。
 - 后端解析失败、版本不支持、payload 缺字段或排序模式不匹配时返回 `request.invalid_cursor`（400）；不要静默回到第一页，避免用户误以为数据连续。
-- `limit` 必须 clamp 到各接口声明的最大值；`next_cursor = null` 表示没有下一页。
+- M1 尚未发布的 shorthand payload（`{u,i}` / `{n}` / `{c,g}`）不设双读兼容窗：它们缺 `v` / `sort` / 完整字段名，按上一条一次性失效并返回 `request.invalid_cursor`；客户端收到后刷新列表。
+- `limit` 只接受完整正十进制整数表示；垃圾后缀、指数、小数、空串、非数字、0/负数均返回 `request.validation_failed`，合法值再 clamp 到各接口声明的最大值。`next_cursor = null` 表示没有下一页。
 
 | 列表接口 | 排序 | cursor payload |
 |---|---|---|
@@ -184,7 +185,7 @@ M1 默认 cursor pagination；禁止 offset pagination 暴露给前端，避免�
 | `ISODate` | ISO 8601 UTC 字符串，最大 40 字符 | 服务端权威时间由后端生成；客户端时间只作弱信号 |
 | `cursor` | 1-2048 字符；base64url 字符集 | 具体 payload 见 §1.4 |
 | `Idempotency-Key` | `<scope>:<uuidv7>`；scope 2-64 字符，只允许小写字母、数字、`.`、`_`、`-`；总长不超过 128 字符 | scope 须等于服务端 `operation_type`；唯一作用域按 tenant/user/operation_type/key 计算 |
-| `limit` | integer；接口默认值与最大值按逐接口声明；最小 1 | 后端必须 clamp 到最大值 |
+| `limit` | 完整正十进制 integer；接口默认值与最大值按逐接口声明；最小 1 | 非完整整数返回校验失败；合法值 clamp 到最大值 |
 | `revision` / `draft_revision` | integer；1 至 2_147_483_647 | PostgreSQL integer 正数范围 |
 | `chapter_number` | integer；1 至 100_000 | M1 足够覆盖长篇；防止负数和异常大值 |
 | `order_index` | integer；0 至 1_000_000 | M1 暂不做小数排序键 |
@@ -219,6 +220,21 @@ M1 默认 cursor pagination；禁止 offset pagination 暴露给前端，避免�
 | `RuleCreateRequest.hook_design` / `RulePatchRequest.hook_design` | JSON object；序列化后不超过 16KB | 章节钩子设计；create 缺省为 `{}` |
 
 JSON object 入站必须拒绝 `null`、array 顶层、循环结构（JSON 本身不支持但测试要覆盖）、超过 20 层嵌套的对象。未知字段默认拒绝；确需透传的配置对象用 zod `.passthrough()`，但只允许在上述 JSONB 字段内使用。
+
+### 1.5.4 JSON 请求体解析前硬上限（#77）
+
+所有 JSON 写请求必须在 `c.req.json()` / `JSON.parse` 之前按**原始请求体字节数**执行硬上限；字段级 zod / JSONB 限制不能替代该边界。`Content-Length` 明确超限时立即拒绝，未知长度或 `Transfer-Encoding: chunked` 时增量计数并在首次越界时停止读取。恰好等于上限允许，超过 1 byte 即拒绝。
+
+| 档位 | `max_bytes` | 适用请求 |
+|---|---:|---|
+| compact（默认） | 32 KiB | auth、chapter create/publish/revert 等小型命令；未来未显式分类的 JSON 路由默认落此档，fail closed |
+| project | 64 KiB | Project create/patch；容纳两个各 16 KiB 的配置对象及 envelope |
+| long-config | 256 KiB | Rule create/patch、Outline 等含 20,000 字符文本与 32/16 KiB JSONB 的请求 |
+| draft | 4 MiB | `DraftPatchRequest.draft_content_temp`；现契约是 500,000 **字符**，最坏 JSON 转义约 6 bytes/UTF-16 code unit，故不能误设为 500 KiB/1 MiB |
+
+中间件顺序固定为 `request-context → auth → CSRF → dynamic body limit → JSON parse → zod → service`；因此超限请求不进入 service、UoW 或 DB。`/api/auth/*` 不经业务 auth/CSRF，单独使用 compact 档。Hono body-limit 的 `onError` 必须抛统一 `AppError("request.body_too_large", { params:{ max_bytes } })`，由全局 error handler 生成标准错误封套；不得直接返回纯文本，也不得落成 `system.unknown`。
+
+`request.body_too_large` 是解析前传输边界错误，与解析成功后的 `request.validation_failed` 分离。响应不回显实际 body、内容片段或敏感 header，只可携带本路由的 `max_bytes`。
 
 ---
 
@@ -324,6 +340,7 @@ core 以必带 `current` 的专用冲突错误承载本族错误；UoW 将 `{ er
 | 403 | 已登录但无权限 / CSRF 失败 | `auth.csrf_invalid` |
 | 404 | 资源不存在 | `chapter.not_found` |
 | 409 | revision / 幂等冲突 | `chapter.draft_revision_conflict` / `request.idempotency_conflict` |
+| 413 | JSON 请求体超过解析前字节上限 | `request.body_too_large` |
 | 422 | 内容合规或业务规则拒绝 | `content_safety.blocked` |
 | 423 | 资源被短租约锁住 | `chapter.streaming_locked` |
 | 429 | quota / provider 限流 | `quota.daily_token_limit_reached` |
@@ -1017,7 +1034,7 @@ M1 只支持更新节点文本、标题、同级排序与 metadata；复杂拖�
 
 **Response `200`**：`ChapterResource`，包含当前 `git_ref`、草稿摘要和最近审核摘要；不默认返回完整正文，避免列表页误拉大文本。
 
-**Query**：`include_content?: boolean`。仅章节详情页需要正文时传 `true`；服务端从 Gitea 当前 `git_ref` 读取。
+**Query**：`include_content?: boolean`。仅接受 `true` / `false`；缺省或 `false` 只读 PG 元数据、不访问 Gitea，`true` 时从 Gitea 当前 `git_ref` 读取并返回 `content_markdown`。`true` 但 `git_ref=null`（尚无发布版本），或该 ref 下正文不存在时，返回 `gitea.version_not_found`。
 
 **Errors**：`chapter.not_found`、`gitea.version_not_found`。
 
@@ -1514,6 +1531,7 @@ interface ChapterRevertRequest {
 | 错误码 | HTTP | 典型触发点 |
 |---|---:|---|
 | `request.validation_failed` | 400 | zod 入站校验失败 |
+| `request.body_too_large` | 413 | JSON body 在解析前超过路由字节上限；params 固定含 `max_bytes` |
 | `request.accept_header_required` | 400 | Writer generate 未请求 SSE |
 | `request.invalid_cursor` | 400 | cursor 解析失败、版本不支持或排序模式不匹配 |
 | `request.idempotency_required` | 400 | 写请求缺少必填 `Idempotency-Key` |
@@ -1561,6 +1579,7 @@ M1 API 相关任务完成时必须满足：
 - 所有 API 响应都带 `request_id` 和 `trace_id`。
 - 所有错误响应符合 §2，错误码只能取 §9 或对应专项 spec 已登记的稳定错误码。
 - 所有写接口先校验 CSRF，再 parse body，再进入 service。
+- 所有 JSON 写接口在 CSRF 后、parse body 前执行 §1.5.4 动态字节上限；`Content-Length` 与 chunked 都必须覆盖，超限不调用 service/DB。
 - 所有跨 tenant 读取都像不存在一样返回 404，不返回 403 暴露资源存在性。
 - 所有 `ConflictErrorCode` 乐观锁 / git ref 冲突返回 409 且带 `current`；其它 409 走普通错误封套。
 - Project / Chapter / Outline / Rule 写操作必须追加对应 EventStore 事件。

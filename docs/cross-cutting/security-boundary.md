@@ -1,10 +1,10 @@
 # 安全边界设计（Security Boundary）
 
 > **状态：设计已确认（2026-07-09 用户确认关键决策，可进入编码）。** 本文是 2026-07-06 评估中「安全应用/运维边界层（评级 C）」的正式设计答复，
-> 覆盖 GitHub issue #33（真实认证：邀请码/白名单）/#38（HTTP 限流：Valkey 令牌桶）/#42（会话 token 哈希 + GC + users 表 RLS 纵深），
+> 覆盖 GitHub issue #33（真实认证：邀请码/白名单）/#38（HTTP 限流：Valkey 令牌桶）/#42（会话 token 哈希 + GC + users 表 RLS 纵深）/#77（JSON body 解析前内存边界），
 > 并把 #39（依赖扫描，已实现）纳入供应链基线。
 >
-> **决策记录（2026-07-09）**：① Gitea 用 SQLite 后端（见 deployment §5.3）；② session 迁移用**就地回填、不强制重登**（§4.1）；③ 登录端 CSRF 推迟到 M2（§6）；④ 准入用**一次性邀请码**（§3.2）。
+> **决策记录（2026-07-09）**：① Gitea 用 SQLite 后端（见 deployment §5.3）；② session 迁移用**就地回填、不强制重登**（§4.1）；③ 登录端 CSRF 推迟到 M2（§6）；④ 准入用**一次性邀请码**（§3.2）。**2026-07-17 补充确认**：⑤ JSON body 使用解析前动态字节上限 + 稳定 413（§5.4）。
 >
 > **真相源关系**：本文是「安全边界」横切真相源；基础设施/网络/TLS/密钥编排在姊妹文档 [`deployment-and-operations.md`](./deployment-and-operations.md)。
 > 错误码新增须对齐 [`i18n-and-error-codes.md`](./i18n-and-error-codes.md) 的 `{namespace}.{snake_case}` 约定与穷尽类型双表。
@@ -15,7 +15,7 @@ M1 是**内测**：小规模、可信度较高的邀请用户。安全目标不�
 
 ## 2. 威胁模型与信任边界
 
-**M1 关注的威胁**（按优先级）：① 无认证导致的未授权访问（生产 dev-login 被禁后**当前无任何登录入口**＝P0）；② 会话劫持（token 明文入库，脱库即全量会话可重放）；③ 暴力破解/撞库（登录端无限流）；④ 跨租户越权（RLS 已防，回顾）；⑤ 供应链漏洞（依赖扫描，已补 #39）。**暂不在 M1 范围**：DDoS 抗量、WAF、密钥轮转自动化（记入 Phase 2）。
+**M1 关注的威胁**（按优先级）：① 无认证导致的未授权访问（生产 dev-login 被禁后**当前无任何登录入口**＝P0）；② 会话劫持（token 明文入库，脱库即全量会话可重放）；③ 暴力破解/撞库（登录端无限流）；④ 跨租户越权（RLS 已防，回顾）；⑤ 已认证用户用无界 JSON body 消耗进程内存；⑥ 供应链漏洞（依赖扫描，已补 #39）。**暂不在 M1 范围**：抗分布式 DDoS、WAF、密钥轮转自动化（记入 Phase 2）；#77 的单请求内存硬上限属于应用自身必须具备的资源边界，不等同于 DDoS 防护。
 
 ```plantuml
 @startuml
@@ -152,7 +152,7 @@ export function hashSessionToken(raw: string): string {
 
 > **纪律**：GC 时序 ≠ 安全边界。即便 reaper 延迟/没跑，读路径 `expires>now` 也保证过期会话不被认可——**千万别把 reaper 当成让会话失效的手段**。
 
-## 5. HTTP 限流（#38）
+## 5. HTTP 资源准入（#38/#77）
 
 ### 5.1 算法：Valkey 令牌桶 + 单条 Lua 脚本
 
@@ -194,6 +194,14 @@ return { allowed, math.floor(tokens), retry }
 - **`clientIp` 是信任边界坑**：`X-Forwarded-For` 可被客户端伪造，**只能信任受控反代（Caddy）注入的首跳**，否则攻击者伪造 XFF 即可绕过 IP 限流或污染他人桶。实现需显式约定「信任的代理头 + 只信最外层可信跳」。
 - 认证档按 IP 单维度对 NAT/公司出口/移动网络共享 IP 会误伤，且换 IP 池可绕过；定向撞库同一账号更适合 **IP+email 组合键**，或至少只对**登录失败**计数。
 
+### 5.4 JSON body 解析前内存边界（#77）
+
+字段级 zod `.max()` 与 JSONB 16/32 KiB 约束发生在 JSON 已完整进入内存之后，不能防止超大 `Content-Length` 或 chunked body 先耗尽进程。所有 JSON 写请求因此必须在解析前执行原始字节限制，同时覆盖已声明长度与流式未知长度；越界即停止读取，抛 `request.body_too_large` / 413，不进入 service、UoW 或 DB，也不记录成 `system.unknown`。
+
+限额由 API 真相源 [`m1-api-contract.md §1.5.4`](../backend/api/m1-api-contract.md) 固定：默认 compact 32 KiB、Project 64 KiB、Rule/Outline 256 KiB、500,000 字符 Draft 4 MiB。路由分类器必须有安全默认值，未来新增 JSON 路由即使漏分类也只能被 32 KiB 拒严，不能回到无限制。中间件位于 `request-context → auth → CSRF` 之后、JSON parse 之前；这样未认证或 CSRF 无效请求不会迫使应用先缓冲大 body，而合法请求仍受硬边界。
+
+413 走既有统一错误封套，只返回 `params.max_bytes`，不回显 body、实际内容片段或敏感 header。该边界限制单请求内存，不替代 §5.1 的请求频率控制、Caddy 连接/读取超时或未来 WAF/DDoS 防护。
+
 ## 6. CSRF 与 Cookie 姿态
 
 **现状**：`csrfProtection`（`middleware/csrf.ts`）双提交——非安全方法校验 `X-CSRF-Token` header == `nm.csrf` cookie，仅挂 `/api/v1/*`。session cookie `nm.session`：`httpOnly + SameSite=Lax + 生产 Secure + maxAge=ttl`。
@@ -211,6 +219,7 @@ return { allowed, math.floor(tokens), retry }
 **最小暴露原则**（与 [`deployment-and-operations.md`](./deployment-and-operations.md) §2/§5 同步）：
 
 - **只有 Caddy 对公网映射 443/80**；PostgreSQL(5432) / Gitea(3000) / Valkey(6379) / api(3002) **全部只在 compose 内网 bridge**，宿主不 `ports:` 映射它们到公网。
+- dev compose 的确需 host 访问端口也全部固定到 `127.0.0.1`，默认不监听 `0.0.0.0`；局域网联调必须显式修改绑定并同步检查主机防火墙，不能由默认配置静默暴露。
 - Gitea `HTTP_ADDR=127.0.0.1`（只让 Caddy 连）；`/metrics`（#40）仅内网或加 basic-auth，不经公网。
 - 云服务器安全组只放行 22(SSH，最好限源 IP) + 80 + 443；数据库/缓存端口一律不对公网开。
 - **TLS 强制**：生产全站 HTTPS + HSTS（Caddy 自动，见 deployment §5.2）；HTTP(80) 仅用于 ACME 与 301 跳转。
@@ -241,6 +250,7 @@ return { allowed, math.floor(tokens), retry }
 | P0 | session token 存 SHA-256 摘要（就地回填、不强制重登） | #42 | 堵「明文入库脱库即劫持」 |
 | P1 | Valkey 令牌桶限流（双档）+ 429 错误码 | #38 | 依赖 Valkey 接线（现起了未用） |
 | P1 | session 定时 GC + `users` 表 RLS 纵深 | #42 | 与摘要同批 |
+| P2 | JSON body 动态字节上限 + 稳定 413 | #77 | 无外部依赖；先更新 API 错误 ABI |
 | — | 依赖扫描 Dependabot + CI audit | #39 | ✅ 已实现 |
 
 > **依赖前置**：#38 限流需要先把 Valkey 接进 `container.ts`（现 compose 起了但 M1 代码未消费）——这一步与 [`concurrency-w-plus.md`](./concurrency-w-plus.md) 的 W+ 短租约共用 Valkey 客户端，宜一并接线。

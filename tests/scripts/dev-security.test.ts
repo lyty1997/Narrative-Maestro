@@ -1,0 +1,119 @@
+import { spawnSync } from "node:child_process";
+import {
+  chmodSync,
+  lstatSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync
+} from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+import { afterEach, describe, expect, it } from "vitest";
+
+const ENV_HELPER = path.join(process.cwd(), "scripts/lib/env-file.sh");
+const COMPOSE_FILE = path.join(process.cwd(), "deploy/docker-compose.dev.yml");
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function fixture(): { dir: string; envFile: string; example: string } {
+  const dir = mkdtempSync(path.join(tmpdir(), "nm-env-security-"));
+  tempDirs.push(dir);
+  const envFile = path.join(dir, ".env");
+  const example = path.join(dir, ".env.example");
+  writeFileSync(example, "GITEA_ADMIN_TOKEN=\nSAFE_KEY=original\n", { mode: 0o644 });
+  return { dir, envFile, example };
+}
+
+function runHelper(script: string, args: readonly string[]) {
+  return spawnSync("bash", ["-c", script, "nm-env-test", ENV_HELPER, ...args], {
+    encoding: "utf8"
+  });
+}
+
+describe("dev compose 默认暴露面", () => {
+  it("所有 host 端口都显式绑定 127.0.0.1", () => {
+    const lines = readFileSync(COMPOSE_FILE, "utf8").split("\n");
+    const mappings: string[] = [];
+    let portsIndent: number | undefined;
+    for (const line of lines) {
+      const trimmed = line.trim();
+      const indent = line.length - line.trimStart().length;
+      if (trimmed === "ports:") {
+        portsIndent = indent;
+        continue;
+      }
+      if (portsIndent === undefined) continue;
+      if (trimmed.length > 0 && indent <= portsIndent) {
+        portsIndent = undefined;
+        continue;
+      }
+      if (trimmed.startsWith("- ")) mappings.push(trimmed.slice(2).replaceAll('"', ""));
+    }
+
+    expect(mappings).toHaveLength(6);
+    expect(mappings.every((mapping) => mapping.startsWith("127.0.0.1:"))).toBe(true);
+  });
+});
+
+describe(".env owner-only 生命周期", () => {
+  it("umask 002 下首次创建及 token 原子更新后都保持 0600，且不输出 token", () => {
+    const { dir, envFile, example } = fixture();
+    const token = "dummy-secret-token";
+    const result = runHelper(
+      `set -euo pipefail
+source "$1"
+umask 002
+ensure_private_env_file "$2" "$3"
+update_env_var_secure "$2" GITEA_ADMIN_TOKEN "$4"`,
+      [envFile, example, token]
+    );
+
+    expect(result.status).toBe(0);
+    expect(statSync(envFile).mode & 0o777).toBe(0o600);
+    expect(readFileSync(envFile, "utf8")).toContain(`GITEA_ADMIN_TOKEN=${token}\n`);
+    expect(readdirSync(dir).filter((name) => name.startsWith(".env.tmp."))).toEqual([]);
+    expect(`${result.stdout}${result.stderr}`).not.toContain(token);
+  });
+
+  it("已存在的 0664 普通文件在 source 前被收紧为 0600", () => {
+    const { envFile, example } = fixture();
+    writeFileSync(envFile, "SAFE_KEY=existing\n", { mode: 0o664 });
+    chmodSync(envFile, 0o664);
+    const result = runHelper(
+      `set -euo pipefail
+source "$1"
+ensure_private_env_file "$2" "$3"
+source "$2"`,
+      [envFile, example]
+    );
+
+    expect(result.status).toBe(0);
+    expect(statSync(envFile).mode & 0o777).toBe(0o600);
+  });
+
+  it("拒绝 symlink .env，不跟随 chmod/source", () => {
+    const { dir, envFile, example } = fixture();
+    const target = path.join(dir, "target");
+    writeFileSync(target, "SAFE_KEY=target\n", { mode: 0o644 });
+    symlinkSync(target, envFile);
+    const result = runHelper(
+      `set -euo pipefail
+source "$1"
+ensure_private_env_file "$2" "$3"`,
+      [envFile, example]
+    );
+
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("拒绝使用符号链接");
+    expect(lstatSync(envFile).isSymbolicLink()).toBe(true);
+    expect(statSync(target).mode & 0o777).toBe(0o644);
+  });
+});

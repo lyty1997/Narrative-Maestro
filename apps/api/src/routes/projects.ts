@@ -8,7 +8,14 @@
  */
 import { Hono } from "hono";
 
-import type { ChapterService, ProjectService, RuleListQuery, RuleService } from "@narrative-maestro/core";
+import type {
+  ChapterListQuery,
+  ChapterService,
+  ProjectListQuery,
+  ProjectService,
+  RuleListQuery,
+  RuleService
+} from "@narrative-maestro/core";
 import type {
   CreateChapterCommand,
   CreateProjectCommand,
@@ -17,7 +24,10 @@ import type {
 } from "@narrative-maestro/core";
 import {
   ChapterCreateRequestSchema,
+  ChapterListFiltersSchema,
   ProjectCreateRequestSchema,
+  ProjectDeleteResponseSchema,
+  ProjectListFiltersSchema,
   ProjectPatchRequestSchema,
   RuleCreateRequestSchema,
   RuleListFiltersSchema
@@ -73,7 +83,21 @@ export function createProjectRoutes(deps: Readonly<BusinessRouteDeps>): Hono<App
   // GET /api/v1/projects：列表（cursor 分页）。
   routes.get("/", async (c) => {
     const ctx = c.get("tenantContext");
-    const { query, cursor } = parsePageQuery(c, { maxLimit: PROJECTS_MAX_LIMIT });
+    const { query: pageQuery, cursor } = parsePageQuery(c, { maxLimit: PROJECTS_MAX_LIMIT });
+    const rawStatus = c.req.query("status");
+    const filters = ProjectListFiltersSchema.safeParse({
+      ...(rawStatus !== undefined ? { status: rawStatus } : {})
+    });
+    if (!filters.success) {
+      throw new AppError("request.validation_failed", {
+        params: { field: "status" },
+        logMessage: `Projects 列表 status 非法：${rawStatus ?? "<undefined>"}`
+      });
+    }
+    const query: ProjectListQuery = {
+      ...pageQuery,
+      ...(filters.data.status !== undefined ? { status: filters.data.status } : {})
+    };
     const page = await deps.projectService.listProjects(ctx, query);
     const items = page.items.map(projectRecordToSummary);
     return okList(c, items, toPageMeta(page.nextCursor, query.limit, cursor));
@@ -118,7 +142,7 @@ export function createProjectRoutes(deps: Readonly<BusinessRouteDeps>): Hono<App
     const requestContext = c.get("requestContext");
     const projectId = requireUuidParam(c, "projectId", "project.not_found", "project_id");
     await deps.projectService.deleteProject(ctx, requestContext, projectId);
-    return ok(c, { id: projectId, deleted: true });
+    return ok(c, ProjectDeleteResponseSchema.parse({ project_id: projectId, deleted: true }));
   });
 
   // POST /api/v1/projects/{projectId}/chapters：建章节（幂等）。
@@ -147,10 +171,27 @@ export function createProjectRoutes(deps: Readonly<BusinessRouteDeps>): Hono<App
   routes.get("/:projectId/chapters", async (c) => {
     const ctx = c.get("tenantContext");
     const projectId = requireUuidParam(c, "projectId", "project.not_found", "project_id");
-    const { query, cursor } = parsePageQuery(c, {
+    const { query: pageQuery, cursor } = parsePageQuery(c, {
       maxLimit: CHAPTERS_MAX_LIMIT,
       defaultLimit: CHAPTERS_DEFAULT_LIMIT
     });
+    const rawStatus = c.req.query("status");
+    const rawVolumeId = c.req.query("volume_id");
+    const filters = ChapterListFiltersSchema.safeParse({
+      ...(rawStatus !== undefined ? { status: rawStatus } : {}),
+      ...(rawVolumeId !== undefined ? { volume_id: rawVolumeId } : {})
+    });
+    if (!filters.success) {
+      throw new AppError("request.validation_failed", {
+        params: { field: "status_or_volume_id" },
+        logMessage: `Chapters 列表过滤参数非法：${filters.error.message}`
+      });
+    }
+    const query: ChapterListQuery = {
+      ...pageQuery,
+      ...(filters.data.status !== undefined ? { status: filters.data.status } : {}),
+      ...(filters.data.volume_id !== undefined ? { volumeId: filters.data.volume_id } : {})
+    };
     const page = await deps.chapterService.listChapters(ctx, projectId, query);
     const items = page.items.map(chapterRecordToSummary);
     return okList(c, items, toPageMeta(page.nextCursor, query.limit, cursor));

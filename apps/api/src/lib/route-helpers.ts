@@ -16,6 +16,7 @@ import type { AppEnv } from "../types.ts";
 //（如 §7.5 版本列表上限 50）——避免单一全局常量对「上限更小」的端点放宽页大小。
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;
+const DECIMAL_INTEGER_RE = /^[0-9]+$/;
 // cursor 不透明字符串字符集（§1.5.2：base64url，1-2048 字符）。
 const CURSOR_RE = /^[A-Za-z0-9_-]{1,2048}$/;
 
@@ -64,11 +65,15 @@ export function parsePageQuery(
   const rawLimit = c.req.query("limit");
   let limit = Math.min(Math.max(defaultLimit, 1), maxLimit);
   if (rawLimit !== undefined) {
-    const parsed = Number.parseInt(rawLimit, 10);
-    // 非数字 → 退回默认；数字则 clamp 到 [1, maxLimit]。
-    if (Number.isInteger(parsed)) {
-      limit = Math.min(Math.max(parsed, 1), maxLimit);
+    // Number.parseInt 会把 20junk/1e2/1.5 静默截成 20/1/1；API integer 必须完整消费输入。
+    const parsed = Number(rawLimit);
+    if (!DECIMAL_INTEGER_RE.test(rawLimit) || !Number.isSafeInteger(parsed) || parsed < 1) {
+      throw new AppError("request.validation_failed", {
+        params: { field: "limit" },
+        logMessage: `limit 必须是正十进制安全整数：${rawLimit}`
+      });
     }
+    limit = Math.min(parsed, maxLimit);
   }
 
   const cursor = c.req.query("cursor");

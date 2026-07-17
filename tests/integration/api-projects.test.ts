@@ -3,7 +3,7 @@
  * domain-error-boundary + 路由 + wire mapper），通过 Hono app.request 验证 envelope / 幂等头 / 错误翻译 /
  * 空 PATCH 短路 / CSRF 守护 / domain↔wire 映射。service 用假实现，按用例注入返回或抛错。
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { ConflictDomainError, DomainError } from "@narrative-maestro/core";
 import type {
@@ -171,6 +171,7 @@ function buildApp(
   const chapterService: ChapterService = {
     createChapter: reject,
     getChapter: reject,
+    getChapterWithContent: reject,
     listChapters: reject,
     publish: reject,
     revert: reject,
@@ -207,6 +208,7 @@ const CREATE_BODY = JSON.stringify({
   guidance_level: "balanced",
   auto_advance: false
 });
+const OVERSIZED_PROJECT_BODY = JSON.stringify({ title: "x".repeat(70 * 1024) });
 
 describe("A.08 业务路由", () => {
   it("POST /projects 首次 → 201 + domain→wire 资源（无 git_repo_path、git_repo_ready=true）", async () => {
@@ -289,6 +291,60 @@ describe("A.08 业务路由", () => {
     expect(body).toMatchObject({ error_code: "auth.csrf_invalid" });
   });
 
+  it("#77 POST /projects 超 64 KiB → 413，且不调用 service", async () => {
+    const createProject = vi.fn<ProjectService["createProject"]>(() =>
+      Promise.reject(new Error("超限请求不应调用 service"))
+    );
+    const app = buildApp({ project: { createProject } });
+    const res = await app.request("/api/v1/projects", {
+      method: "POST",
+      headers: writeHeaders(`project.create:${PROJECT_ID}`),
+      body: OVERSIZED_PROJECT_BODY
+    });
+    expect(res.status).toBe(413);
+    expect(await res.json()).toMatchObject({
+      error_code: "request.body_too_large",
+      params: { max_bytes: 64 * 1024 }
+    });
+    expect(createProject).not.toHaveBeenCalled();
+  });
+
+  it("#77 auth/CSRF 先于 body limit：无 session 返回 401，缺 CSRF 返回 403，均不调用 service", async () => {
+    const createProject = vi.fn<ProjectService["createProject"]>(() =>
+      Promise.reject(new Error("前置边界拒绝后不应调用 service"))
+    );
+    const app = buildApp({ project: { createProject } });
+    const unauthenticated = await app.request("/api/v1/projects", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: OVERSIZED_PROJECT_BODY
+    });
+    expect(unauthenticated.status).toBe(401);
+    expect(await unauthenticated.json()).toMatchObject({ error_code: "auth.session_expired" });
+
+    const csrfInvalid = await app.request("/api/v1/projects", {
+      method: "POST",
+      headers: { Cookie: "nm.session=good", "content-type": "application/json" },
+      body: OVERSIZED_PROJECT_BODY
+    });
+    expect(csrfInvalid.status).toBe(403);
+    expect(await csrfInvalid.json()).toMatchObject({ error_code: "auth.csrf_invalid" });
+    expect(createProject).not.toHaveBeenCalled();
+  });
+
+  it("#77 /api/auth/* 使用 compact 32 KiB 档", async () => {
+    const res = await buildApp().request("/api/auth/dev-login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: "x".repeat(40 * 1024) })
+    });
+    expect(res.status).toBe(413);
+    expect(await res.json()).toMatchObject({
+      error_code: "request.body_too_large",
+      params: { max_bytes: 32 * 1024 }
+    });
+  });
+
   it("POST /projects 标题冲突 → service 抛 DomainError → 边界翻译成 409 project.title_conflict", async () => {
     const app = buildApp({
       project: {
@@ -335,6 +391,25 @@ describe("A.08 业务路由", () => {
     expect(await res.json()).toMatchObject({
       page: { cursor: null, next_cursor: null, limit: 50, has_more: false }
     });
+  });
+
+  it("GET /projects?status=WRITING → 严格校验并把过滤条件传入 service", async () => {
+    const app = buildApp({
+      project: {
+        listProjects: (_ctx, query) => {
+          expect(query.status).toBe("WRITING");
+          return Promise.resolve({ items: [], nextCursor: null });
+        }
+      }
+    });
+    const res = await app.request("/api/v1/projects?status=WRITING", { headers: readHeaders });
+    expect(res.status).toBe(200);
+  });
+
+  it("GET /projects?status=INVALID → 400 request.validation_failed（service 不被调）", async () => {
+    const res = await buildApp().request("/api/v1/projects?status=INVALID", { headers: readHeaders });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error_code: "request.validation_failed" });
   });
 
   it("GET /projects?cursor= 合法字符集但坏游标 → service 抛 request.invalid_cursor → 400（#27）", async () => {
@@ -410,6 +485,37 @@ describe("A.08 业务路由", () => {
     expect(body).toMatchObject({ data: { title: "新名" } });
   });
 
+  it("PATCH /projects/{id} 改名冲突 → 409 project.title_conflict + title params", async () => {
+    const app = buildApp({
+      project: {
+        patchProject: () =>
+          Promise.reject(new DomainError("project.title_conflict", { params: { title: "重名" } }))
+      }
+    });
+    const res = await app.request(`/api/v1/projects/${PROJECT_ID}`, {
+      method: "PATCH",
+      headers: writeHeaders(),
+      body: JSON.stringify({ title: "重名" })
+    });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({
+      error_code: "project.title_conflict",
+      params: { title: "重名" }
+    });
+  });
+
+  it("DELETE /projects/{id} → 固定返回 project_id，不暴露内部 id 字段", async () => {
+    const app = buildApp({ project: { deleteProject: () => Promise.resolve() } });
+    const res = await app.request(`/api/v1/projects/${PROJECT_ID}`, {
+      method: "DELETE",
+      headers: writeHeaders()
+    });
+    expect(res.status).toBe(200);
+    const body: unknown = await res.json();
+    expect(body).toMatchObject({ data: { project_id: PROJECT_ID, deleted: true } });
+    expect(body).not.toHaveProperty("data.id");
+  });
+
   it("POST /projects/{id}/chapters 首次 → 201 章节资源", async () => {
     const app = buildApp({
       chapter: { createChapter: () => Promise.resolve({ replayed: false, result: fakeChapter }) }
@@ -456,12 +562,107 @@ describe("A.08 业务路由", () => {
     });
   });
 
+  it("GET /projects/{id}/chapters 应用 status + volume_id 组合过滤", async () => {
+    const app = buildApp({
+      chapter: {
+        listChapters: (_ctx, projectId, query) => {
+          expect(projectId).toBe(PROJECT_ID);
+          expect(query).toMatchObject({ status: "BACKLOG", volumeId: VOLUME_ID });
+          return Promise.resolve({ items: [], nextCursor: null });
+        }
+      }
+    });
+    const res = await app.request(
+      `/api/v1/projects/${PROJECT_ID}/chapters?status=BACKLOG&volume_id=${VOLUME_ID}`,
+      { headers: readHeaders }
+    );
+    expect(res.status).toBe(200);
+  });
+
+  it.each(["status=INVALID", "volume_id=not-a-uuid"])(
+    "GET /projects/{id}/chapters?%s → 400 request.validation_failed",
+    async (query) => {
+      const res = await buildApp().request(`/api/v1/projects/${PROJECT_ID}/chapters?${query}`, {
+        headers: readHeaders
+      });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ error_code: "request.validation_failed" });
+    }
+  );
+
+  it.each([
+    "/api/v1/projects?limit=20junk",
+    `/api/v1/projects/${PROJECT_ID}/chapters?limit=20junk`,
+    `/api/v1/projects/${PROJECT_ID}/rules?limit=20junk`,
+    `/api/v1/chapters/${CHAPTER_ID}/versions?limit=20junk`
+  ])("列表端点 %s 严格拒绝非完整 integer limit", async (url) => {
+    const res = await buildApp().request(url, { headers: readHeaders });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error_code: "request.validation_failed" });
+  });
+
   it("GET /chapters/{id} → 200 章节资源", async () => {
     const app = buildApp({ chapter: { getChapter: () => Promise.resolve(fakeChapter) } });
     const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}`, { headers: readHeaders });
     expect(res.status).toBe(200);
     const body: unknown = await res.json();
     expect(body).toMatchObject({ data: { id: CHAPTER_ID, status: "BACKLOG" } });
+  });
+
+  it("GET /chapters/{id}?include_content=false → 只走元数据读，不调用正文方法", async () => {
+    const app = buildApp({ chapter: { getChapter: () => Promise.resolve(fakeChapter) } });
+    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}?include_content=false`, {
+      headers: readHeaders
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).not.toHaveProperty("data.content_markdown");
+  });
+
+  it("GET /chapters/{id}?include_content=true → 返回 Gitea 当前正文", async () => {
+    const gitRef = "a".repeat(40);
+    const app = buildApp({
+      chapter: {
+        getChapterWithContent: () =>
+          Promise.resolve({ chapter: { ...fakeChapter, gitRef }, content: "当前章节正文" })
+      }
+    });
+    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}?include_content=true`, {
+      headers: readHeaders
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      data: { id: CHAPTER_ID, git_ref: gitRef, content_markdown: "当前章节正文" }
+    });
+  });
+
+  it.each(["1", "TRUE", "yes", ""])(
+    "GET /chapters/{id}?include_content=%s → 400 request.validation_failed",
+    async (value) => {
+      const res = await buildApp().request(
+        `/api/v1/chapters/${CHAPTER_ID}?include_content=${encodeURIComponent(value)}`,
+        { headers: readHeaders }
+      );
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ error_code: "request.validation_failed" });
+    }
+  );
+
+  it("include_content=true 且无当前 git_ref → 404 gitea.version_not_found", async () => {
+    const app = buildApp({
+      chapter: {
+        getChapterWithContent: () =>
+          Promise.reject(
+            new DomainError("gitea.version_not_found", {
+              params: { chapter_id: CHAPTER_ID, sha: null }
+            })
+          )
+      }
+    });
+    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}?include_content=true`, {
+      headers: readHeaders
+    });
+    expect(res.status).toBe(404);
+    expect(await res.json()).toMatchObject({ error_code: "gitea.version_not_found" });
   });
 
   it("GET /chapters/{非 UUID} → chapter.not_found，params 使用 wire chapter_id（service 不被调）", async () => {

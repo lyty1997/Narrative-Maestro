@@ -331,6 +331,7 @@ export const idempotencyKeys = pgTable("idempotency_keys", {
   operationType: text("operation_type").notNull(),
   idempotencyKey: text("idempotency_key").notNull(),
   requestHash: char("request_hash", { length: 64 }).notNull(),
+  operationContext: jsonb("operation_context").$type<unknown>(),
   status: idempotencyStatusEnum("status").notNull(),
   responseStatus: integer("response_status"),
   responseBody: jsonb("response_body").$type<unknown>(),

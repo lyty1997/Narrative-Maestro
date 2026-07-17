@@ -11,7 +11,11 @@ import { Hono } from "hono";
 import type { Context } from "hono";
 
 import type { PublishChapterCommand, RevertChapterCommand } from "@narrative-maestro/core";
-import { ChapterPublishRequestSchema, ChapterRevertRequestSchema } from "@narrative-maestro/shared";
+import {
+  ChapterDetailQuerySchema,
+  ChapterPublishRequestSchema,
+  ChapterRevertRequestSchema
+} from "@narrative-maestro/shared";
 
 import { AppError } from "../lib/app-error.ts";
 import { requireCommandContext } from "../lib/idempotency.ts";
@@ -51,6 +55,20 @@ export function createChapterRoutes(deps: Readonly<BusinessRouteDeps>): Hono<App
   routes.get("/:chapterId", async (c) => {
     const ctx = c.get("tenantContext");
     const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found", "chapter_id");
+    const rawIncludeContent = c.req.query("include_content");
+    const parsedQuery = ChapterDetailQuerySchema.safeParse({
+      ...(rawIncludeContent !== undefined ? { include_content: rawIncludeContent } : {})
+    });
+    if (!parsedQuery.success) {
+      throw new AppError("request.validation_failed", {
+        params: { field: "include_content" },
+        logMessage: `include_content 非 true/false：${rawIncludeContent ?? "<undefined>"}`
+      });
+    }
+    if (parsedQuery.data.include_content === "true") {
+      const detail = await deps.chapterService.getChapterWithContent(ctx, chapterId);
+      return ok(c, chapterRecordToResource(detail.chapter, detail.content));
+    }
     const chapter = await deps.chapterService.getChapter(ctx, chapterId);
     return ok(c, chapterRecordToResource(chapter));
   });

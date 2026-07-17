@@ -19,6 +19,7 @@ import type {
   CompensateEffectFn,
   ExternalEffectFn,
   IdempotentOutcome,
+  IdempotentOperationContext,
   IdempotentUowFn,
   IdempotentUowOptionsBase,
   WithIdempotentUnitOfWork,
@@ -29,6 +30,8 @@ import {
   DomainError,
   IdempotencyConflictError,
   IdempotencyInProgressError,
+  IdempotencyOperationContextError,
+  IdempotencyResultProjectionError,
   SnapshotSerializationError
 } from "../errors.ts";
 import type { IdempotencyFailureInput } from "../repositories/idempotency-repository.ts";
@@ -38,16 +41,18 @@ import { RepositoryConflictError } from "../repositories/pg/errors.ts";
 const DEFAULT_IDEMPOTENCY_TTL_MS = 15 * 60 * 1000;
 
 // 实现内部用的「宽」选项类型（#26）：externalEffect / compensate 均可选。公开签名 WithIdempotentUnitOfWork 用条件类型
-// IdempotentUowOptions<T,E> 把「E≠undefined ⟺ 必带 externalEffect」收紧成**调用点**不变量；但本实现是单一泛型体、
+// IdempotentUowOptions<T,E,C> 把「E≠undefined ⟺ 必带 externalEffect」及恢复上下文收紧成**调用点**不变量；
+// 但本实现是单一泛型体、
 // 看不到该条件收窄，无法在未解析的条件类型上按名访问 opts.externalEffect（会报「属性不存在」）。故实现承接本宽类型：
 // 公开的 NoEffect / WithEffect 两变体都可赋给它（required→optional 收窄、undefined→optional 兼容），实现整体赋给
 // createIdempotentUnitOfWork 返回的 WithIdempotentUnitOfWork（其 opts 为条件类型）时靠参数逆变自然对齐、无需断言。
-interface IdempotentUowOptionsAny<T, E> extends IdempotentUowOptionsBase<T> {
+interface IdempotentUowOptionsAny<T, E, C> extends IdempotentUowOptionsBase<T> {
   // 显式 `| undefined`（exactOptionalPropertyTypes）：使 NoEffect 变体的 `externalEffect?: undefined` 与
   // WithEffect 变体的 `externalEffect: ExternalEffectFn<E>` 都能赋给本宽类型——否则前者的显式 undefined 不被接受，
   // 实现整体无法赋给公开条件类型签名。
-  externalEffect?: ExternalEffectFn<E> | undefined;
+  externalEffect?: ExternalEffectFn<E, C> | undefined;
   compensateExternalEffect?: CompensateEffectFn<E> | undefined;
+  operationContext?: IdempotentOperationContext<C> | undefined;
 }
 
 export interface IdempotentUowDeps {
@@ -113,10 +118,14 @@ function classifyFailure(err: unknown): FailureClassification {
     }
     return { final: true, errorCode: err.code, httpStatus: 409, params: {} };
   }
-  // SnapshotSerializationError：toSnapshot 违反纯函数契约抛错（#8，§7.2「toSnapshot 失败分类」）。
-  // 纯函数抛错=确定性映射 bug，重试必再抛 → 归 final（避免 failed_retryable 的重试风暴）；对外仍 system.unknown/500
+  // resourceIdOf / toSnapshot 违反纯函数契约抛错（#8/#73，§7.2 成功结果投影）。
+  // 确定性映射 bug 重试必再抛 → 归 final（避免 failed_retryable 的重试风暴）；对外仍 system.unknown/500
   // 不泄露内部。UoW 已在抛出前经 onBackgroundError 响亮上报，此处只决定落库终态。放在默认分支前拦截。
-  if (err instanceof SnapshotSerializationError) {
+  if (err instanceof IdempotencyResultProjectionError) {
+    return { final: true, errorCode: "system.unknown", httpStatus: 500, params: {} };
+  }
+  // operation_context 缺失/损坏时重新生成 identity 会重复外部资源；这是确定性持久化不变量损坏，必须冻结。
+  if (err instanceof IdempotencyOperationContextError) {
     return { final: true, errorCode: "system.unknown", httpStatus: 500, params: {} };
   }
   // 未预期错误：可重试、不污染为 final；error_code 落 system.unknown，响应体不泄露内部细节。
@@ -153,10 +162,11 @@ export function createIdempotentUnitOfWork(deps: Readonly<IdempotentUowDeps>): {
     );
   }
 
-  // 实现显式声明泛型 <T, E> 并显式标注参数（生成的钩子产出值得以按名收窄到 E）；签名与 WithIdempotentUnitOfWork 一致。
-  const withIdempotentUnitOfWork = async <T, E = undefined>(
+  // 实现显式声明泛型 <T, E, C> 并显式标注参数（钩子产出与恢复上下文得以按名收窄）；
+  // 签名与 WithIdempotentUnitOfWork 一致。
+  const withIdempotentUnitOfWork = async <T, E = undefined, C = undefined>(
     ctx: TenantContext,
-    opts: IdempotentUowOptionsAny<T, E>,
+    opts: IdempotentUowOptionsAny<T, E, C>,
     fn: IdempotentUowFn<T, E>
   ): Promise<IdempotentOutcome<T>> => {
     // ── tx1：begin（独立提交）─────────────────────────────────────────────────
@@ -170,6 +180,9 @@ export function createIdempotentUnitOfWork(deps: Readonly<IdempotentUowDeps>): {
         ...(opts.compatibleRequestHashes === undefined
           ? {}
           : { compatibleRequestHashes: opts.compatibleRequestHashes }),
+        ...(opts.operationContext === undefined
+          ? {}
+          : { operationContext: opts.operationContext.initialValue }),
         expiresAt: new Date(Date.now() + ttlMs)
       })
     );
@@ -200,32 +213,50 @@ export function createIdempotentUnitOfWork(deps: Readonly<IdempotentUowDeps>): {
     // undefined（如 createRepo 的 Promise<void>），那样会把「已建仓」误判成「没建」。
     let effectRan = false;
     let effect: E = undefined as E;
+    let operationContext: C = undefined as C;
 
     // tx1(begin) 已独立提交（processing 行存活）→ 外部副作用钩子（§3.2）→ tx2 业务原子。
     // 钩子与 tx2 同处一个 try：两者任一失败都走 tx3 markFailure；final 失败且钩子已执行时再 best-effort 补偿（§3.2，#10）。
     try {
+      // 需要恢复身份的 operation 必须只使用 tx1 返回的首次持久化值。新建与 reclaim 统一走严格 decoder；
+      // 历史 processing/retryable 行若缺列值或形状损坏，不能生成新 identity 猜测恢复，冻结 final 500 并告警。
+      if (opts.operationContext !== undefined) {
+        try {
+          operationContext = opts.operationContext.decode(begun.record.operationContext);
+        } catch (contextErr) {
+          deps.onBackgroundError?.("idempotency.operationContext", contextErr);
+          throw new IdempotencyOperationContextError(contextErr);
+        }
+      }
       // ── 外部副作用钩子：tx1 提交后、tx2 开启前（仅 begin=started 走到这里，replay 已在上面 return，不重复副作用）──
       // 无钩子（createChapter 等纯 PG 写）→ effect 保持 undefined（此时公开签名已保证 E=undefined），与改造前行为一致。
       // 上面 `undefined as E` 是单一泛型实现体内无法回避的局部占位断言，但**已由类型层背书**（#26 已落地）：
-      // 公开签名 IdempotentUowOptions<T,E> 按 [E] extends [undefined] 分流 NoEffect / WithEffect，把不变量
+      // 公开签名 IdempotentUowOptions<T,E,C> 按 [E] extends [undefined] 分流 NoEffect / WithEffect，把不变量
       // 「E≠undefined ⟺ 提供 externalEffect」从「调用方自律」升级为**调用点类型约束**——「钉死非 undefined E 却省略
       // externalEffect」这一非法组合类型层不可达（原可编译却运行期 effect=undefined 漏给 fn → TypeError）。
       // 于是无钩子路径下 E 必为 undefined，`undefined as E` 恒等安全；有钩子路径 effect 随即被下面的钩子产出覆盖。
       if (opts.externalEffect) {
-        effect = await opts.externalEffect(ctx);
+        effect = await opts.externalEffect(ctx, operationContext);
         effectRan = true;
       }
 
       // ── tx2：业务写 + append + markSucceeded 同一事务原子 ─────────────────────────
       const result = await withTenantTransaction(ctx, async (tx) => {
         const value = await fn(tx, effect);
-        // toSnapshot 是纯序列化契约（§7.2）：无 IO、确定性。它落在 tx2「决定成败」边界内是刻意的——
+        // resourceIdOf / toSnapshot 是纯投影契约（§7.2）：无 IO、确定性。它们落在 tx2「决定成败」边界内是刻意的——
         // markSucceeded 必须与业务写 + append 原子（不留「有成功标记但快照无效」或反之的中间态）。
         // 但若 mapper 违反纯函数契约抛错（#8：意外 null / 不可序列化字段），裸抛会被外层 catch 误归为
         // 「未预期瞬时错误 → failed_retryable」→「本应成功的写被回滚 + 确定性 bug 被判可重试」的重试风暴。
         // 故在此显式捕获：onBackgroundError 响亮上报（不埋雷）+ 转成 SnapshotSerializationError
         // （classifyFailure 归 final）；tx2 照常回滚（拿不到有效快照就不留半成品成功行），但落 failed_final。
         let responseBody: unknown;
+        let resourceId: string;
+        try {
+          resourceId = opts.resourceIdOf(value);
+        } catch (resourceErr) {
+          deps.onBackgroundError?.("idempotency.resourceIdOf", resourceErr);
+          throw new IdempotencyResultProjectionError("resourceIdOf", resourceErr);
+        }
         try {
           responseBody = opts.toSnapshot(value); // 由调用方注入的序列化器产出 JSON-safe 快照
         } catch (snapErr) {
@@ -237,7 +268,7 @@ export function createIdempotentUnitOfWork(deps: Readonly<IdempotentUowDeps>): {
           responseStatus: opts.successStatus,
           responseBody,
           resourceType: opts.resourceType,
-          resourceId: opts.resourceId
+          resourceId
         });
         return value;
       });

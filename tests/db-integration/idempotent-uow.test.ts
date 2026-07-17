@@ -18,6 +18,8 @@ import {
   DomainError,
   IdempotencyConflictError,
   IdempotencyInProgressError,
+  IdempotencyOperationContextError,
+  IdempotencyResultProjectionError,
   loadDbPoolConfigFromEnv,
   RepositoryConflictError,
   SnapshotSerializationError
@@ -39,6 +41,27 @@ import { createUuidV7 } from "@narrative-maestro/shared";
 
 const HASH_A = "a".repeat(64);
 const HASH_B = "b".repeat(64);
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+interface RecoveryContext {
+  readonly v: 1;
+  readonly resource_id: string;
+}
+function decodeRecoveryContext(value: unknown): RecoveryContext {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error("operation context 须为 object");
+  }
+  if (
+    Object.keys(value).sort().join(",") !== "resource_id,v" ||
+    !("v" in value) ||
+    value.v !== 1 ||
+    !("resource_id" in value) ||
+    typeof value.resource_id !== "string" ||
+    !UUID_RE.test(value.resource_id)
+  ) {
+    throw new Error("operation context 非严格 v1");
+  }
+  return { v: 1, resource_id: value.resource_id };
+}
 
 let client: DbClient;
 let withTenantTransaction: WithTenantTransaction;
@@ -149,7 +172,7 @@ function makeOpts(key: string, requestHash: string, resourceId: string): Idempot
     requestHash,
     successStatus: 201,
     resourceType: "chapter",
-    resourceId,
+    resourceIdOf: () => resourceId,
     // 注入的快照序列化器（A.08 真实会注入 domain→wire mapper）：产出 JSON-safe 资源快照。
     toSnapshot: (c) => ({ id: c.id, chapter_number: c.chapterNumber, title: c.title })
   };
@@ -384,7 +407,7 @@ describe("A.11-P1 外部副作用钩子（tx1/tx2 之间）", () => {
       requestHash: HASH_A,
       successStatus: 201,
       resourceType: "chapter",
-      resourceId: chapterId,
+      resourceIdOf: () => chapterId,
       toSnapshot: (c) => ({ id: c.id }),
       externalEffect: hook
     };
@@ -414,7 +437,7 @@ describe("A.11-P1 外部副作用钩子（tx1/tx2 之间）", () => {
       requestHash: HASH_A,
       successStatus: 201,
       resourceType: "chapter",
-      resourceId: chapterId,
+      resourceIdOf: () => chapterId,
       toSnapshot: (c) => ({ id: c.id }),
       externalEffect: hook
     };
@@ -447,7 +470,7 @@ describe("A.11-P1 外部副作用钩子（tx1/tx2 之间）", () => {
       requestHash: HASH_A,
       successStatus: 201,
       resourceType: "chapter",
-      resourceId: chapterId,
+      resourceIdOf: () => chapterId,
       toSnapshot: (c) => ({ id: c.id }),
       externalEffect: hook
     };
@@ -479,7 +502,7 @@ describe("A.11-P1 外部副作用钩子（tx1/tx2 之间）", () => {
       requestHash: HASH_A,
       successStatus: 201,
       resourceType: "chapter",
-      resourceId: chapterId,
+      resourceIdOf: () => chapterId,
       toSnapshot: (c) => ({ id: c.id }),
       externalEffect: hook
     };
@@ -515,7 +538,7 @@ describe("A.11-P1 外部副作用钩子（tx1/tx2 之间）", () => {
       requestHash: HASH_A,
       successStatus: 201,
       resourceType: "chapter",
-      resourceId: chapterId,
+      resourceIdOf: () => chapterId,
       toSnapshot: (c) => ({ id: c.id }),
       externalEffect: hook
     };
@@ -553,7 +576,7 @@ describe("A.11-P1 外部副作用钩子（tx1/tx2 之间）", () => {
       requestHash: HASH_A,
       successStatus: 201,
       resourceType: "chapter",
-      resourceId: chapterId,
+      resourceIdOf: () => chapterId,
       toSnapshot: (c) => ({ id: c.id }),
       externalEffect: hook
     };
@@ -565,7 +588,7 @@ describe("A.11-P1 外部副作用钩子（tx1/tx2 之间）", () => {
     const optsB: IdempotentUowOptions<ChapterRecord, void> = {
       ...opts,
       requestHash: HASH_B,
-      resourceId: createUuidV7()
+      resourceIdOf: () => createUuidV7()
     };
     await expect(
       withIdempotentUnitOfWork(ctx, optsB, chapterFn(ctx, projectId, createUuidV7(), 2, "x"))
@@ -596,7 +619,7 @@ describe("A.11-P1 外部副作用钩子（tx1/tx2 之间）", () => {
       requestHash: HASH_A,
       successStatus: 201,
       resourceType: "chapter",
-      resourceId: chapterId,
+      resourceIdOf: () => chapterId,
       toSnapshot: (c) => ({ id: c.id }),
       externalEffect: hook
     };
@@ -604,6 +627,208 @@ describe("A.11-P1 外部副作用钩子（tx1/tx2 之间）", () => {
       withIdempotentUnitOfWork(ctx, opts, chapterFn(ctx, projectId, chapterId, 1, "x"))
     ).rejects.toBeInstanceOf(IdempotencyInProgressError);
     expect(hook).not.toHaveBeenCalled();
+  });
+});
+
+describe("#73 不可变 operation_context + 实际 resource_id", () => {
+  function recoveryOpts(
+    key: string,
+    candidate: RecoveryContext,
+    hook: (ctx: TenantContext, operationContext: RecoveryContext) => Promise<RecoveryContext>,
+    decode: (value: unknown) => RecoveryContext = decodeRecoveryContext
+  ): IdempotentUowOptions<ChapterRecord, RecoveryContext, RecoveryContext> {
+    return {
+      operationType: "project.create",
+      idempotencyKey: key,
+      requestHash: HASH_A,
+      successStatus: 201,
+      resourceType: "chapter",
+      resourceIdOf: (chapter) => chapter.id,
+      toSnapshot: (chapter) => ({ id: chapter.id }),
+      operationContext: {
+        initialValue: candidate,
+        decode
+      },
+      externalEffect: hook
+    };
+  }
+
+  it("retryable reclaim 忽略新候选并复用首次 context；resource_id 取 tx2 实际结果", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const key = `project.create:${createUuidV7()}`;
+    const firstContext: RecoveryContext = { v: 1, resource_id: createUuidV7() };
+    const retryCandidate: RecoveryContext = { v: 1, resource_id: createUuidV7() };
+    const seen: string[] = [];
+    let calls = 0;
+    const hook = vi.fn((_ctx: TenantContext, operationContext: RecoveryContext) => {
+      seen.push(operationContext.resource_id);
+      calls += 1;
+      if (calls === 1) return Promise.reject(new Error("external transient"));
+      return Promise.resolve(operationContext);
+    });
+    const business: IdempotentUowFn<ChapterRecord, RecoveryContext> = (tx, effect) =>
+      chapterFn(ctx, projectId, effect.resource_id, 1, "恢复身份")(tx);
+
+    await expect(
+      withIdempotentUnitOfWork<ChapterRecord, RecoveryContext, RecoveryContext>(
+        ctx,
+        recoveryOpts(key, firstContext, hook),
+        business
+      )
+    ).rejects.toThrow("external transient");
+
+    const out = await withIdempotentUnitOfWork<ChapterRecord, RecoveryContext, RecoveryContext>(
+      ctx,
+      recoveryOpts(key, retryCandidate, hook),
+      business
+    );
+    if (out.replayed) throw new Error("retryable reclaim 应重新执行");
+    expect(out.result.id).toBe(firstContext.resource_id);
+    expect(seen).toEqual([firstContext.resource_id, firstContext.resource_id]);
+    expect(seen).not.toContain(retryCandidate.resource_id);
+
+    const rows = await client.system<
+      { operation_context: unknown; resource_id: string | null; status: string }[]
+    >`
+      select operation_context, resource_id, status
+      from idempotency_keys
+      where tenant_id = ${ctx.tenantId} and user_id = ${ctx.userId} and idempotency_key = ${key}
+    `;
+    expect(rows[0]).toEqual({
+      operation_context: firstContext,
+      resource_id: firstContext.resource_id,
+      status: "succeeded"
+    });
+
+    await expect(
+      client.system`
+        update idempotency_keys
+        set operation_context = jsonb_build_object(
+          'v', ${retryCandidate.v}::integer,
+          'resource_id', ${retryCandidate.resource_id}::text
+        )
+        where tenant_id = ${ctx.tenantId} and user_id = ${ctx.userId} and idempotency_key = ${key}
+      `
+    ).rejects.toThrow(/operation_context is immutable/);
+  });
+
+  it.each([
+    { label: "缺失", stored: undefined },
+    { label: "损坏", stored: { v: 2, resource_id: createUuidV7() } }
+  ] as const)("历史 retryable context $label → final system.unknown，不执行副作用", async ({ stored }) => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const key = `project.create:${createUuidV7()}`;
+    const seeded = await withTenantTransaction(ctx, (db) =>
+      db.idempotency.begin({
+        tenantId: ctx.tenantId,
+        userId: ctx.userId,
+        operationType: "project.create",
+        idempotencyKey: key,
+        requestHash: HASH_A,
+        ...(stored === undefined ? {} : { operationContext: stored }),
+        expiresAt: new Date(Date.now() + 60_000)
+      })
+    );
+    if (seeded.kind !== "started") throw new Error("fixture 幂等行应首次 started");
+    await withTenantTransaction(ctx, (db) =>
+      db.idempotency.markFailedRetryable({
+        id: seeded.record.id,
+        responseStatus: 500,
+        responseBody: { error_code: "system.unknown", params: {} },
+        errorCode: "system.unknown"
+      })
+    );
+
+    const onBackgroundError = vi.fn();
+    const guardedUow = createIdempotentUnitOfWork({
+      withTenantTransaction,
+      onBackgroundError
+    }).withIdempotentUnitOfWork;
+    const hook = vi.fn((_ctx: TenantContext, operationContext: RecoveryContext): Promise<RecoveryContext> =>
+      Promise.resolve(operationContext)
+    );
+    const opts = recoveryOpts(key, { v: 1, resource_id: createUuidV7() }, hook);
+    const fn: IdempotentUowFn<ChapterRecord, RecoveryContext> = (tx, effect) =>
+      chapterFn(ctx, projectId, effect.resource_id, 1, "不应执行")(tx);
+
+    await expect(
+      guardedUow<ChapterRecord, RecoveryContext, RecoveryContext>(ctx, opts, fn)
+    ).rejects.toBeInstanceOf(IdempotencyOperationContextError);
+    expect(hook).not.toHaveBeenCalled();
+    expect(onBackgroundError).toHaveBeenCalledOnce();
+    expect(onBackgroundError.mock.calls[0]?.[0]).toBe("idempotency.operationContext");
+
+    const replay = await guardedUow<ChapterRecord, RecoveryContext, RecoveryContext>(ctx, opts, fn);
+    expect(replay).toEqual({
+      replayed: true,
+      responseStatus: 500,
+      responseBody: { error_code: "system.unknown", params: {} }
+    });
+    expect(hook).not.toHaveBeenCalled();
+  });
+
+  it("历史 succeeded 行 context 为空仍直接 replay，不触发 decoder/副作用", async () => {
+    const ctx = await seedTenant();
+    const key = `project.create:${createUuidV7()}`;
+    const begun = await withTenantTransaction(ctx, (db) =>
+      db.idempotency.begin({
+        tenantId: ctx.tenantId,
+        userId: ctx.userId,
+        operationType: "project.create",
+        idempotencyKey: key,
+        requestHash: HASH_A,
+        expiresAt: new Date(Date.now() + 60_000)
+      })
+    );
+    if (begun.kind !== "started") throw new Error("fixture 幂等行应首次 started");
+    const resourceId = createUuidV7();
+    await withTenantTransaction(ctx, (db) =>
+      db.idempotency.markSucceeded({
+        id: begun.record.id,
+        responseStatus: 201,
+        responseBody: { id: resourceId },
+        resourceType: "project",
+        resourceId
+      })
+    );
+    const hook = vi.fn((_ctx: TenantContext, operationContext: RecoveryContext): Promise<RecoveryContext> =>
+      Promise.resolve(operationContext)
+    );
+    const decoder = vi.fn(decodeRecoveryContext);
+    const opts = recoveryOpts(key, { v: 1, resource_id: createUuidV7() }, hook, decoder);
+
+    await expect(
+      withIdempotentUnitOfWork<ChapterRecord, RecoveryContext, RecoveryContext>(ctx, opts, () =>
+        Promise.reject(new Error("不应执行"))
+      )
+    ).resolves.toEqual({
+      replayed: true,
+      responseStatus: 201,
+      responseBody: { id: resourceId }
+    });
+    expect(decoder).not.toHaveBeenCalled();
+    expect(hook).not.toHaveBeenCalled();
+  });
+
+  it("operation_context 必须是至多 4 KiB 的 JSON object", async () => {
+    const ctx = await seedTenant();
+    await expect(
+      withTenantTransaction(ctx, (db) =>
+        db.idempotency.begin({
+          tenantId: ctx.tenantId,
+          userId: ctx.userId,
+          operationType: "project.create",
+          idempotencyKey: `project.create:${createUuidV7()}`,
+          requestHash: HASH_A,
+          operationContext: { payload: "x".repeat(5000) },
+          expiresAt: new Date(Date.now() + 60_000)
+        })
+      )
+    ).rejects.toMatchObject({
+      cause: { constraint_name: "idempotency_keys_operation_context_shape_check" }
+    });
   });
 });
 
@@ -620,7 +845,7 @@ describe("#10 补偿钩子 compensateExternalEffect（final 失败拆外部副�
       requestHash: HASH_A,
       successStatus: 201,
       resourceType: "chapter",
-      resourceId: chapterId,
+      resourceIdOf: () => chapterId,
       toSnapshot: (c) => ({ id: c.id }),
       externalEffect: () => Promise.resolve({ sha: "side-effect-sha" }),
       compensateExternalEffect: compensate
@@ -691,7 +916,7 @@ describe("#10 补偿钩子 compensateExternalEffect（final 失败拆外部副�
       requestHash: HASH_A,
       successStatus: 201,
       resourceType: "chapter",
-      resourceId: createUuidV7(),
+      resourceIdOf: () => createUuidV7(),
       toSnapshot: (c) => ({ id: c.id }),
       externalEffect: () => Promise.resolve({ sha: "no-compensator" })
       // 故意不提供 compensateExternalEffect（opt-in）
@@ -746,7 +971,7 @@ describe("#8 toSnapshot 抛错 → failed_final（而非 failed_retryable）+ on
       requestHash: HASH_A,
       successStatus: 201,
       resourceType: "chapter",
-      resourceId: chapterId,
+      resourceIdOf: () => chapterId,
       // 违反纯函数契约：确定性抛错（模拟 A.08 真实 wire mapper 撞上意外 null / 不可序列化字段）。
       toSnapshot: () => {
         throw snapErr;
@@ -777,7 +1002,7 @@ describe("#8 toSnapshot 抛错 → failed_final（而非 failed_retryable）+ on
       requestHash: HASH_A,
       successStatus: 201,
       resourceType: "chapter",
-      resourceId: chapterId,
+      resourceIdOf: () => chapterId,
       toSnapshot: (c) => {
         if (throwOnSnapshot) throw new Error("确定性 mapper bug");
         return { id: c.id };
@@ -802,5 +1027,53 @@ describe("#8 toSnapshot 抛错 → failed_final（而非 failed_retryable）+ on
     }
     expect(fn).not.toHaveBeenCalled(); // final：业务不重跑
     expect(await countChapters(ctx, projectId)).toBe(0); // 仍无业务行
+  });
+});
+
+describe("#73 resourceIdOf 从 tx2 实际结果投影资源 ID", () => {
+  it("投影抛错 → tx2 回滚、响亮上报并冻结 final 500，重放不再执行业务", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const key = `chapter.create:${createUuidV7()}`;
+    const chapterId = createUuidV7();
+    const projectionErr = new Error("实际结果缺少主资源 ID");
+    const onBackgroundError = vi.fn();
+    const guardedUow = createIdempotentUnitOfWork({
+      withTenantTransaction,
+      onBackgroundError
+    }).withIdempotentUnitOfWork;
+    let projectionBroken = true;
+    const opts: IdempotentUowOptions<ChapterRecord> = {
+      operationType: "chapter.create",
+      idempotencyKey: key,
+      requestHash: HASH_A,
+      successStatus: 201,
+      resourceType: "chapter",
+      resourceIdOf: (chapter) => {
+        if (projectionBroken) throw projectionErr;
+        return chapter.id;
+      },
+      toSnapshot: (chapter) => ({ id: chapter.id })
+    };
+
+    const thrown = await guardedUow(ctx, opts, chapterFn(ctx, projectId, chapterId, 1, "会被回滚")).catch(
+      (err: unknown) => err
+    );
+    expect(thrown).toBeInstanceOf(IdempotencyResultProjectionError);
+    expect((thrown as IdempotencyResultProjectionError).projection).toBe("resourceIdOf");
+    expect((thrown as IdempotencyResultProjectionError).cause).toBe(projectionErr);
+    expect(onBackgroundError).toHaveBeenCalledWith("idempotency.resourceIdOf", projectionErr);
+    expect(await countChapters(ctx, projectId)).toBe(0);
+
+    projectionBroken = false;
+    const business = vi.fn(chapterFn(ctx, projectId, chapterId, 1, "不应重跑"));
+    const replay = await guardedUow(ctx, opts, business);
+    expect(replay).toEqual({
+      replayed: true,
+      responseStatus: 500,
+      responseBody: { error_code: "system.unknown", params: {} }
+    });
+    expect(business).not.toHaveBeenCalled();
+    expect(await countChapters(ctx, projectId)).toBe(0);
   });
 });

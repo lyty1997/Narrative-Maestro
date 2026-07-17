@@ -4,9 +4,9 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-if [[ ! -f .env ]]; then
-  cp .env.example .env
-fi
+# shellcheck source=scripts/lib/env-file.sh
+. "$ROOT_DIR/scripts/lib/env-file.sh"
+ensure_private_env_file "$ROOT_DIR/.env" "$ROOT_DIR/.env.example"
 
 set -a
 # shellcheck disable=SC1091

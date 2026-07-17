@@ -19,12 +19,14 @@ import { isUniqueViolation, RepositoryConflictError } from "./errors.ts";
 import { requireRow } from "./mappers.ts";
 
 const PgPositiveIntegerSchema = z.number().int().positive().max(2_147_483_647);
-const RuleCursorSchema = z.object({
-  v: z.literal(1),
-  sort: z.literal("chapter_number_asc"),
-  chapter_number: PgPositiveIntegerSchema,
-  id: z.guid()
-});
+const RuleCursorSchema = z
+  .object({
+    v: z.literal(1),
+    sort: z.literal("chapter_number_asc"),
+    chapter_number: PgPositiveIntegerSchema,
+    id: z.guid()
+  })
+  .strict();
 
 export class PgRuleRepository implements RuleRepository {
   constructor(private readonly tx: DbTransaction) {}

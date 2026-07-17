@@ -261,6 +261,11 @@ describe.skipIf(!giteaConfigured)("A.11-P6 真 Gitea + 真 PG e2e", () => {
     const got1 = await chapterService.getVersion(ctx, chapterId, sha1);
     expect(got1.content).toBe(v1);
     expect(got1.commitMessage).toBe("[author] edit: v1");
+    // GET chapter include_content=true 的 service 读链：按当前 git_ref 从真 Gitea 取正文。
+    await expect(chapterService.getChapterWithContent(ctx, chapterId)).resolves.toMatchObject({
+      chapter: { id: chapterId, gitRef: sha1 },
+      content: v1
+    });
 
     // v2 发布（多一行 → 新 commit）。
     const v2 = "第一章初稿正文。\n开篇。\n新增第三段。\n";

@@ -5,12 +5,13 @@
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 
-import type { PageQuery, ProjectId } from "../../context.ts";
+import type { ProjectId } from "../../context.ts";
 import { projects } from "../../db/schema.ts";
 import type { DbTransaction } from "../../db/transaction.ts";
 import type { ProjectRecord } from "../../domain/records.ts";
 import type {
   ProjectInsert,
+  ProjectListQuery,
   ProjectMetadataPatch,
   ProjectRecordPage,
   ProjectRepository
@@ -19,26 +20,30 @@ import { decodeAndParseCursor, encodeCursor, PostgresTimestamptzCursorSchema, to
 import { isUniqueViolation, RepositoryConflictError } from "./errors.ts";
 import { requireRow } from "./mappers.ts";
 
-// 游标形状：(updated_at ISO, id)。对应 ORDER BY updated_at DESC, id DESC 的 keyset。
-// 值级校验（#27 复核）：u 必须是合法 ISO 时间戳、i 必须是 UUID——否则「结构合法但取值非法」的伪造游标会通过
-// schema、直到 keyset 的 ${u}::timestamptz / ${i}::uuid 强转才在 PG 端报错，冒泡成 system.unknown(500) 而非
-// request.invalid_cursor(400)。收紧后非法值直接 ZodError → decodeAndParseCursor 翻 400。i 用 z.guid()（宽松
-// 8-4-4-4-12，与 shared UuidSchema 一致、兼容 UUIDv7）；u 还须排除 PG timestamptz 不接受的 ISO year 0000。
-const ProjectCursorSchema = z.object({ u: PostgresTimestamptzCursorSchema, i: z.guid() });
+// M1 固定 cursor ABI；旧 shorthand {u,i} 一次性失效并按 invalid_cursor 返回，不静默降级到第一页。
+const ProjectCursorSchema = z
+  .object({
+    v: z.literal(1),
+    sort: z.literal("updated_at_desc"),
+    updated_at: PostgresTimestamptzCursorSchema,
+    id: z.guid()
+  })
+  .strict();
 
 export class PgProjectRepository implements ProjectRepository {
   constructor(private readonly tx: DbTransaction) {}
 
-  async listProjects(input: PageQuery): Promise<ProjectRecordPage> {
+  async listProjects(input: ProjectListQuery): Promise<ProjectRecordPage> {
     const conds = [isNull(projects.deletedAt)];
+    if (input.status !== undefined) conds.push(eq(projects.status, input.status));
     if (input.cursor !== undefined) {
-      const { u, i } = decodeAndParseCursor(input.cursor, ProjectCursorSchema);
+      const cursor = decodeAndParseCursor(input.cursor, ProjectCursorSchema);
       // 行值比较实现 keyset：(updated_at, id) < (上一页末行)。updated_at 按**毫秒粒度**比较
       //（date_trunc 到 ms）——游标里的 u 来自 JS Date.toISOString()（毫秒精度），PG 存微秒；同毫秒 updated_at
       // 的两行若不截断，其 µs > 游标 ms 会被整组判「不小于游标」漏翻（跳页）。与 chapter-version-repository 同款修复
       //（#27：project 独立事务、updated_at 撞同毫秒概率极低故未暴露，仍按对称收口）。
       conds.push(
-        sql`(date_trunc('milliseconds', ${projects.updatedAt}), ${projects.id}) < (${u}::timestamptz, ${i}::uuid)`
+        sql`(date_trunc('milliseconds', ${projects.updatedAt}), ${projects.id}) < (${cursor.updated_at}::timestamptz, ${cursor.id}::uuid)`
       );
     }
     const rows = await this.tx
@@ -48,7 +53,14 @@ export class PgProjectRepository implements ProjectRepository {
       // ORDER BY 与 keyset 同用毫秒粒度表达式：同毫秒行的次序完全由 id 次级键决定（与游标一致，防跳页/重复）。
       .orderBy(sql`date_trunc('milliseconds', ${projects.updatedAt}) desc`, desc(projects.id))
       .limit(input.limit + 1);
-    return toPage(rows, input.limit, (r): string => encodeCursor({ u: r.updatedAt.toISOString(), i: r.id }));
+    return toPage(rows, input.limit, (row): string =>
+      encodeCursor({
+        v: 1,
+        sort: "updated_at_desc",
+        updated_at: row.updatedAt.toISOString(),
+        id: row.id
+      })
+    );
   }
 
   async findProjectById(projectId: ProjectId): Promise<ProjectRecord | null> {
@@ -97,12 +109,20 @@ export class PgProjectRepository implements ProjectRepository {
     if (patch.modelPreferences !== undefined) set.modelPreferences = { ...patch.modelPreferences };
     if (patch.styleConfig !== undefined) set.styleConfig = { ...patch.styleConfig };
 
-    const rows = await this.tx
-      .update(projects)
-      .set(set)
-      .where(and(eq(projects.id, projectId), isNull(projects.deletedAt)))
-      .returning();
-    return rows[0] ?? null;
+    try {
+      const rows = await this.tx
+        .update(projects)
+        .set(set)
+        .where(and(eq(projects.id, projectId), isNull(projects.deletedAt)))
+        .returning();
+      return rows[0] ?? null;
+    } catch (err) {
+      // INSERT / UPDATE 两条标题写路径必须对同一约束给出同一稳定业务冲突；其它 PG 异常原样上抛。
+      if (isUniqueViolation(err, "projects_tenant_title_active_idx")) {
+        throw new RepositoryConflictError("project.title_conflict", "项目标题在同租户下已存在");
+      }
+      throw err;
+    }
   }
 
   async softDeleteProject(projectId: ProjectId): Promise<ProjectRecord | null> {

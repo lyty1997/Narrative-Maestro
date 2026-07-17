@@ -74,7 +74,7 @@ export function publishChapter(
   command: Readonly<PublishChapterCommand>,
   opts: CommandContext
 ): Promise<IdempotentOutcome<ChapterPublishResult>> {
-  // 版本行主键事务外预生成（resourceId 审计/索引用）。无变化短路返回既有版本（id≠versionId），但 resourceId 仅审计、replay 以快照为准。
+  // 版本行主键事务外预生成；成功 resource_id 由实际结果提取，无变化短路会记录既有 version.id。
   const versionId = createUuidV7();
   const requestHash = computeRequestHash(opts.operationType, command);
   const plan: VersionWritePlan<PublishEffect> = {
@@ -128,23 +128,20 @@ export function publishChapter(
         projectId: read.projectId
       };
     },
-    // 短路：清 L2 草稿（D10）。clearPublishedDraft 不动主行 → 返回的 cleared.revision 供 submit_for_review 用。
+    // 短路：三锁原子重验后清 L2 草稿（D10/#74）；不动主行 → cleared.revision 供 submit_for_review 用。
     onReusedExisting: async (tx) => {
-      const cleared = await tx.chapters.clearPublishedDraft({
+      const cleared = await tx.chapters.clearPublishedDraftIfCurrent({
         chapterId: command.chapterId,
-        expectedDraftRevision: command.draftRevision
+        expectedRevision: command.chapterRevision,
+        expectedDraftRevision: command.draftRevision,
+        expectedBaseGitRef: command.baseGitRef
       });
       if (cleared === null) {
         const current = await requireVisibleChapter(tx, command.chapterId);
-        if (current.draftRevision !== command.draftRevision) {
-          throw makeChapterConflictError(deps.toChapterConflictCurrent, {
-            code: "chapter.draft_revision_conflict",
-            chapter: current,
-            expectedRevision: command.draftRevision
-          });
-        }
+        const conflict = classifyPublishConflict(deps.toChapterConflictCurrent, command, current);
+        if (conflict !== null) throw conflict;
         throw chapterWriteInvariant(
-          "clearPublishedDraft 返回 null，但同事务重读后 draft_revision 仍与 expected 匹配"
+          "clearPublishedDraftIfCurrent 返回 null，但同事务重读后三把乐观锁仍全部匹配"
         );
       }
       return cleared;
@@ -193,7 +190,6 @@ export function publishChapter(
     buildVersionUowOptions<PublishEffect>({
       opts,
       requestHash,
-      versionId,
       toSnapshot: deps.toChapterVersionSnapshot,
       externalEffect: plan.externalEffect
     }),

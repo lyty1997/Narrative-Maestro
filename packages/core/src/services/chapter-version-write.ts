@@ -115,14 +115,13 @@ function legacyCreateChapterRequestHashes(
 }
 
 // publish / revert 共享的 UoW 选项骨架（code review #12）：两者出参同形 ChapterVersionResource、成功统一 201
-//（§4.3 单一固定值）、资源类型 chapter_version、用事务外预生成的 versionId 作 resourceId、同一份 toChapterVersionSnapshot。
+//（§4.3 单一固定值）、资源类型 chapter_version、从实际结果提取 version.id、同一份 toChapterVersionSnapshot。
 // 抽出骨架避免两处复制这 7 个字段——漏改一处（如只在 publish 改 successStatus）会让 publish / revert 的幂等快照口径悄悄漂移。
 // E = 外部副作用钩子产出类型（PublishEffect / RevertEffect）。返回 WithEffect 变体（而非条件类型）：本 helper 恒提供
 // externalEffect，且泛型 E 未解析时对象字面量无法赋给条件类型（inference into conditional 退化，#26）——直接用有钩子变体既精确又避坑。
 export function buildVersionUowOptions<E>(args: {
   readonly opts: CommandContext;
   readonly requestHash: string;
-  readonly versionId: string;
   readonly toSnapshot: (result: ChapterPublishResult) => unknown;
   readonly externalEffect: ExternalEffectFn<E>;
 }): IdempotentUowOptionsWithEffect<ChapterPublishResult, E> {
@@ -132,7 +131,7 @@ export function buildVersionUowOptions<E>(args: {
     requestHash: args.requestHash,
     successStatus: 201,
     resourceType: "chapter_version",
-    resourceId: args.versionId,
+    resourceIdOf: (result) => result.version.id,
     toSnapshot: args.toSnapshot,
     externalEffect: args.externalEffect
   };
@@ -144,8 +143,8 @@ export interface VersionWritePlan<E extends VersionEffect> {
   // 外部副作用钩子整体由 plan 提供（读+预校验+gitea I/O 的错误语义 publish/revert 不同——publish 读在独立 PG 事务
   // 纯 final 预校验、revert 取目标正文属 retryable 面——不强行合并）。
   readonly externalEffect: ExternalEffectFn<E>;
-  // tx2 短路（reused 且版本行已存在）：对主行/草稿的处理，返回给 applySubmitForReview 的章节现状。
-  //   publish → clearPublishedDraft（清 L2 草稿，D10）；revert → requireVisibleChapter（**不碰草稿**，§6.1）。
+  // tx2 短路（reused 且版本行已存在）：执行最终并发校验并返回给 applySubmitForReview 的章节现状。
+  //   publish → 三锁 clearPublishedDraftIfCurrent；revert → revision SELECT FOR UPDATE（**不碰草稿**）。
   readonly onReusedExisting: (tx: TenantDb, effect: E) => Promise<ChapterRecord>;
   // tx2 step1 写 git_ref（乐观锁）：命中返回更新后章节；未命中（预校验后被真并发改写）实现内部抛对应 final 409。
   //   publish → publishGitRef 三锁 + 未命中再读现状分类；revert → revertGitRef 单锁 + 未命中 revision_conflict。
@@ -262,7 +261,7 @@ export function createChapterOp(
       compatibleRequestHashes,
       successStatus: 201,
       resourceType: "chapter",
-      resourceId: chapterId,
+      resourceIdOf: (chapter) => chapter.id,
       toSnapshot: deps.toChapterSnapshot
     },
     async (tx) => {

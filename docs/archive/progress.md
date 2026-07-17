@@ -3074,3 +3074,32 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **验证**：`pnpm verify` 全绿（22 files / 246 tests）；`pnpm test:db` 真 PostgreSQL 全绿（10 files / 139 tests）；0002→0003→0004→0004.down→0003.down 隔离迁移往返、`pnpm build`、`pnpm db:check` 均通过。本机已执行旧版 0003 的开发库应用 0004 时实修 421 条成功快照。
 
 **遗留**：改动尚未提交；`db-migrate.sh` 另有同类 process-substitution 状态传播风险，但不属于本轮 review 的五项已知缺陷，未混入本次修复。
+
+### 2026-07-17 | Open Bug Issues 排雷（#75/#76/#78–#84）
+
+**完成内容**：
+
+1. **开发环境安全（#75/#81）** —— Compose 的 PostgreSQL、Valkey、Gitea HTTP/SSH、Maildev Web/SMTP 六个宿主机端口全部显式绑定 `127.0.0.1`；新增统一 `.env` 安全 helper，文件在创建、读取前修复为 `0600`，敏感值通过同目录临时文件原子更新，并拒绝符号链接、非当前用户文件及非普通文件。
+2. **项目 API（#76/#78/#79/#83/#84）** —— PATCH 项目标题唯一冲突稳定映射为 `project.title_conflict`；入站 `model_preferences` / `style_config` 增加 16 KiB UTF-8 与 20 层深度边界；项目列表支持严格 `status` 过滤；项目事件 payload 改为稳定 snake_case 字段集并补齐删除时间；DELETE 响应固定为 `{ project_id, deleted: true }`。
+3. **章节 API（#79/#80）** —— 章节列表支持严格 `status` / `volume_id` 过滤并保持 keyset 分页；详情新增严格 `include_content=true|false`，内容读取在短事务内确定可见章节、所属项目及权威 Git 定位，事务外读取 Gitea，并区分版本不存在与服务不可用。
+4. **分页与资源释放（#82）** —— 项目、章节、版本 cursor 统一为文档规定的固定完整 payload，旧缩写一次性失效；`limit` 改为严格正十进制安全整数并继续按上限截断；双连接池关闭改为全部尝试且不吞错误。
+5. **既有修复复验（#66–#69）** —— 所属项目可见性、409 `current`、cursor PostgreSQL 参数边界及 Gitea body 超时均已在当前历史实现，本轮随完整门禁和真依赖测试再次通过。
+
+**验证**：`pnpm verify` 全绿（25 files / 289 tests）；`pnpm test:db` 真 PostgreSQL + 配置启用的真 Gitea E2E 全绿（10 files / 144 tests）；定向新增回归 6 files / 121 tests；`bash -n scripts/*.sh scripts/lib/*.sh`、Compose 配置解析及 `git diff --check` 均通过。
+
+**设计门槛遗留**：#73 需要持久化 createProject operation identity，涉及数据模型/UoW 语义；#74 要求 publish/revert 已提交短路也执行最终 CAS，与当前真相源明确语义冲突；#77 需要新增稳定 413/error code。三项均须先更新真相源并获确认，未混入本轮实现。远端 issue 状态未改，改动尚未提交或推送。
+
+### 2026-07-17 | Open Bug Issues 排雷收口（#73/#74/#77）
+
+**完成内容**：
+
+1. **#73 跨存储幂等恢复身份 + 真实资源 ID** —— 新增 migration 0005：`idempotency_keys.operation_context` 为 nullable、严格 JSON object、最大 4 KiB，并由数据库触发器禁止首次插入后改写。UoW 在 tx1 新记录保存候选，retryable/超时 reclaim 忽略新候选并复用首次值；operation 专属 decoder 在任何外部副作用前 fail closed。`project.create` v1 固定保存 `project_id/default_volume_id`，Gitea path、项目与默认卷都只用持久化身份。成功 `resource_id` 改由 `resourceIdOf(tx2Result)` 提取，publish/revert 无变化短路不再记录未使用的候选版本 ID。两类确定性结果投影失败均回滚 tx2、结构化告警并冻结 final 500。
+2. **#74 publish/revert 无变化短路最终并发校验** —— publish 的 `reused+existing` 改为单条三锁条件 UPDATE，匹配才清草稿并推进 `draft_revision`；失配绝不先清草稿。revert 的同类短路改为 `SELECT ... FOR UPDATE` 校验主 revision，仍不碰草稿。两条路径在 Gitea effect 与 tx2 之间发生并发推进时均返回带 current 的 409，不再拼旧版本假成功，也不新增版本/业务事件。
+3. **#77 JSON body 解析前硬上限** —— 新增统一动态 body-limit 中间件与 `request.body_too_large`/413：compact 32 KiB、Project 64 KiB、Rule/Outline 256 KiB、Draft 4 MiB；覆盖可信 `Content-Length` 快拒与未知长度流式计数，精确允许上限、`+1 byte` 拒绝。管线固定在业务 auth/CSRF 后、JSON parse 前；auth 路由单独走 compact，未分类写路由 fail closed 到 compact，响应只带 `max_bytes`。
+4. **设计与护栏同步** —— 数据模型、Repository/UoW、章节发布、API、安全边界、i18n/error-code 真相源已先更新并获用户确认；PlantUML 抽取编译 1/1 通过。新增 operation context 编译期非法组合守卫、数据库不可变/容量守卫、恢复重试、真实资源 ID、结果投影失败、并发 barrier 与 body-limit 分档/顺序测试。
+
+**验证**：`pnpm verify` 全绿（26 files / 304 tests）；`pnpm test:db` 真 PostgreSQL + 配置启用的真 Gitea E2E 全绿（10 files / 152 tests）；定向非 DB 3 files / 99 tests；migration 0001→0005 fresh apply、roles 重建、完整 down/up 链与 `git diff --check` 通过。
+
+**过程告警**：本次验证曾把 `pnpm db:rollback` 误按“只回最新”理解，但仓库 runner 实际会降序回滚**全部**已应用迁移，因而清空了本机开发库业务数据。随后已 fresh apply 0001–0005、重建 roles 并通过全量真库测试，schema 已恢复；原开发数据无法恢复。稳定规避已新增 `known-issues.md` 的 DB-05：全链 rollback 只用于可丢数据环境，单迁移往返必须使用隔离库。
+
+**遗留**：本轮圈定且具备设计结论的 Open Bug issues 已全部实现；远端 issue 状态未改，改动尚未提交或推送。

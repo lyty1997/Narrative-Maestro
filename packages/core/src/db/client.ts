@@ -69,6 +69,27 @@ export interface DbClient {
   close: () => Promise<void>;
 }
 
+interface CloseableDbPool {
+  end(): Promise<unknown>;
+}
+
+/**
+ * 关闭全部池后再汇总失败：不能因第一个 reject 跳过另一个池，也不能把 rejected 结果静默当成功。
+ * 单侧失败保留原 Error；双侧失败用 AggregateError 同时暴露两个根因，供 server 记录并 exit(1)。
+ */
+export async function closeDbPools(pools: readonly CloseableDbPool[]): Promise<void> {
+  const settled = await Promise.allSettled(pools.map((pool) => pool.end()));
+  const errors = settled.flatMap((result) => {
+    if (result.status === "fulfilled") return [];
+    return [result.reason instanceof Error ? result.reason : new Error(String(result.reason))];
+  });
+  if (errors.length === 1) {
+    const error = errors[0];
+    if (error !== undefined) throw error;
+  }
+  if (errors.length > 1) throw new AggregateError(errors, "多个 DB 连接池关闭失败");
+}
+
 /**
  * 结构化日志端口（#31 连接事件可见性）：core 不依赖具体日志库（pino 在 apps/api），
  * 只声明连接池事件所需的最小方法。形态对齐 pino——先结构化字段对象、再人读消息。
@@ -209,7 +230,7 @@ export async function createDbClient(
     buildOptions("nm-system", timeouts.systemStatementTimeoutMs)
   );
   const close = async (): Promise<void> => {
-    await Promise.allSettled([app.end(), system.end()]);
+    await closeDbPools([app, system]);
   };
   try {
     await assertRoleAttributes(app, { rolsuper: false, rolbypassrls: false }, "业务池(app_user)");

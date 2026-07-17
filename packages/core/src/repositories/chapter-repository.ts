@@ -10,6 +10,11 @@ import type { ChapterRecord } from "../domain/records.ts";
 
 export type ChapterRecordPage = Page<ChapterRecord>;
 
+export interface ChapterListQuery extends PageQuery {
+  status?: ChapterStatus;
+  volumeId?: VolumeId;
+}
+
 export interface ChapterInsert {
   id: ChapterId;
   tenantId: TenantId;
@@ -62,24 +67,31 @@ export interface ChapterRevertInput {
   expectedRevision: number; // 主行乐观锁，不匹配 → chapter.revision_conflict
 }
 
-// clearPublishedDraft（A.11 §6.3）：「无变化发布」收口用——草稿内容 == 当前已发布版本时无新版本可登记，
-// 但草稿仍须清空、推进 draft_revision（否则前端 has_unpublished_draft 永真，见 chapter-publish-spec §4.2 step0 / D10）。
-// 单条 UPDATE 校验 expectedDraftRevision（不匹配 → null → service 映射 chapter.draft_revision_conflict）；
-// 只清 draft_content_temp + 自增 draft_revision，**不动主行 revision / git_ref**（与 publishGitRef 区分：后者推进主线）。
-export interface ClearPublishedDraftInput {
+// 无变化 publish 的最终线性化点：同一条 UPDATE 重验三锁后才清草稿；不推进主 revision/git_ref。
+export interface ClearPublishedDraftIfCurrentInput {
   chapterId: ChapterId;
+  expectedRevision: number;
   expectedDraftRevision: number;
+  expectedBaseGitRef: string | null;
+}
+
+// 无变化 revert 的最终线性化点：持行锁校验主 revision，不修改任何字段。
+export interface LockChapterRevisionInput {
+  chapterId: ChapterId;
+  expectedRevision: number;
 }
 
 export interface ChapterRepository {
-  listChapters(projectId: ProjectId, input: PageQuery): Promise<ChapterRecordPage>;
+  listChapters(projectId: ProjectId, input: ChapterListQuery): Promise<ChapterRecordPage>;
   findChapterById(chapterId: ChapterId): Promise<ChapterRecord | null>;
   insertChapter(input: ChapterInsert): Promise<ChapterRecord>;
   updateChapterStatus(input: ChapterStatusTransition): Promise<ChapterRecord | null>;
   saveDraft(input: DraftSaveInput): Promise<DraftSaveResult>;
   publishGitRef(input: ChapterPublishInput): Promise<ChapterRecord | null>;
-  // 无变化发布收口（A.11 §6.3）：清草稿 + 推 draft_revision，不动主行；草稿锁不匹配返 null。
-  clearPublishedDraft(input: ClearPublishedDraftInput): Promise<ChapterRecord | null>;
+  // 无变化发布收口（#74）：三锁原子匹配才清草稿 + 推 draft_revision；任一失配返 null。
+  clearPublishedDraftIfCurrent(input: ClearPublishedDraftIfCurrentInput): Promise<ChapterRecord | null>;
+  // 无变化 revert（#74）：SELECT FOR UPDATE 校验主 revision；匹配返回持锁现状，不匹配返 null。
+  lockChapterRevision(input: LockChapterRevisionInput): Promise<ChapterRecord | null>;
   // 回退（A.11-P5 §6.3）：仅主行 revision 锁，set git_ref + revision+1，不碰草稿列；revision 不匹配返 null。
   revertGitRef(input: ChapterRevertInput): Promise<ChapterRecord | null>;
 }

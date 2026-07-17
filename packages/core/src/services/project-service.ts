@@ -7,16 +7,11 @@
  * 关键约束：所有库访问都在事务回调里完成（RLS 上下文已由 withTenantTransaction 注入）；
  * 外层方法刻意非 async、直接 return 事务 helper 的 promise——业务逻辑在回调内，避免「async 却无 await」。
  */
-import { createUuidV7 } from "@narrative-maestro/shared";
+import { z } from "zod";
 
-import type {
-  CommandContext,
-  Page,
-  PageQuery,
-  ProjectId,
-  RequestContext,
-  TenantContext
-} from "../context.ts";
+import { createUuidV7, UuidSchema } from "@narrative-maestro/shared";
+
+import type { CommandContext, Page, ProjectId, RequestContext, TenantContext } from "../context.ts";
 import type {
   IdempotentOutcome,
   IdempotentUowFn,
@@ -26,6 +21,7 @@ import type {
 import type { CreateProjectCommand, PatchProjectCommand } from "../domain/commands.ts";
 import type { ProjectRecord } from "../domain/records.ts";
 import { DomainError } from "../errors.ts";
+import type { ProjectListQuery } from "../repositories/project-repository.ts";
 import { translateRepositoryConflict } from "./conflict-translation.ts";
 import type { GitRepoProvisioner } from "./git-repo-provisioner.ts";
 import { computeRequestHash } from "./request-hash.ts";
@@ -36,11 +32,37 @@ const DEFAULT_VOLUME_NUMBER = 1;
 const DEFAULT_VOLUME_TITLE = "第一卷";
 const DEFAULT_VOLUME_CHAPTER_RANGE = "[1,100001)";
 
+// #73：project.create 的跨存储恢复身份。严格 shape + v1；git_repo_path 不重复持久化，只从 project_id 推导。
+const ProjectCreateOperationContextV1Schema = z
+  .object({
+    v: z.literal(1),
+    project_id: UuidSchema,
+    default_volume_id: UuidSchema
+  })
+  .strict();
+type ProjectCreateOperationContextV1 = z.infer<typeof ProjectCreateOperationContextV1Schema>;
+
 // 「空 patch」判定（#15）：PatchProjectCommand 全字段可选，任一字段 !== undefined 即有可写内容。
 // 用 Object.values 而非逐字段枚举——command 是纯数据 interface（无方法），新增可选字段时此处无需同步维护；
 // 兼容两种「空」表示：路由层按定义字段条件展开（空 = 无键）与直接调用方传 { title: undefined }（键在值 undefined）。
 function hasWritablePatchField(command: PatchProjectCommand): boolean {
   return Object.values(command).some((value) => value !== undefined);
+}
+
+// EventStore 对外使用稳定 snake_case 字段名；固定顺序避免调用方对象插入顺序影响审计 payload。
+const PROJECT_PATCH_EVENT_FIELDS = [
+  ["title", "title"],
+  ["guidanceLevel", "guidance_level"],
+  ["autoAdvance", "auto_advance"],
+  ["monthlyCostLimitMicrounits", "monthly_cost_limit_microunits"],
+  ["modelPreferences", "model_preferences"],
+  ["styleConfig", "style_config"]
+] as const satisfies readonly (readonly [keyof PatchProjectCommand, string])[];
+
+function projectPatchFieldsChanged(command: Readonly<PatchProjectCommand>): readonly string[] {
+  return PROJECT_PATCH_EVENT_FIELDS.filter(([domainField]) => command[domainField] !== undefined).map(
+    ([, eventField]) => eventField
+  );
 }
 
 export interface ProjectService {
@@ -52,7 +74,7 @@ export interface ProjectService {
     opts: CommandContext
   ): Promise<IdempotentOutcome<ProjectRecord>>;
   // 读：跨租户由 RLS 返空；软删项目按不存在处理。
-  listProjects(ctx: TenantContext, query: PageQuery): Promise<Page<ProjectRecord>>;
+  listProjects(ctx: TenantContext, query: ProjectListQuery): Promise<Page<ProjectRecord>>;
   getProject(ctx: TenantContext, projectId: ProjectId): Promise<ProjectRecord>;
   // 非幂等写（§8.5）：直接事务 + append；命中 null → project.not_found。
   patchProject(
@@ -75,16 +97,21 @@ export interface ProjectServiceDeps {
 export function createProjectService(deps: Readonly<ProjectServiceDeps>): ProjectService {
   return {
     createProject(ctx, requestContext, command, opts) {
-      // project_id 与 git_repo_path 在事务外确定性生成（纯计算）；requestHash 基于规范化 domain command（§1.3b）。
-      const projectId = createUuidV7();
-      const defaultVolumeId = createUuidV7();
-      const gitRepoPath = `repos/${projectId}`;
+      // 本次只生成候选 identity；tx1 新 key 才保存它，reclaim 会忽略候选并返回首次持久化值（#73）。
+      const candidateContext: ProjectCreateOperationContextV1 = {
+        v: 1,
+        project_id: createUuidV7(),
+        default_volume_id: createUuidV7()
+      };
       const requestHash = computeRequestHash(opts.operationType, command);
-      // tx2 业务回调：本地原子写（insert projects + append project.created）。显式标注 IdempotentUowFn<ProjectRecord, void>
-      // 在类型层钉死 E=void（createRepo 副作用产出为 void）——UoW 选项据此走 WithEffect 变体、强制配 externalEffect（#26）。
-      // 为何在 fn 上标注而非调用点给 <ProjectRecord, void> 泛型实参：调用类型实参位的 void 触发 eslint no-invalid-void-type，
-      // 而类型注解位的 void（IdempotentUowFn<…, void>）合法；且 E 由本 fn 的 effect 形参反推，避开 inference-into-conditional 退化。
-      const persistProject: IdempotentUowFn<ProjectRecord, void> = async (tx) => {
+      // externalEffect 成功后把已校验的持久化 identity 作为 effect 传入 tx2；禁止闭包使用本次候选 ID。
+      const persistProject: IdempotentUowFn<ProjectRecord, ProjectCreateOperationContextV1> = async (
+        tx,
+        operationContext
+      ) => {
+        const projectId = operationContext.project_id;
+        const defaultVolumeId = operationContext.default_volume_id;
+        const gitRepoPath = `repos/${projectId}`;
         // tx1(begin) + 建仓(钩子) 均已完成 → tx2 只做本地原子写（insert + append），不含外部 I/O。
         let project: ProjectRecord;
         try {
@@ -156,7 +183,11 @@ export function createProjectService(deps: Readonly<ProjectServiceDeps>): Projec
         });
         return project;
       };
-      return deps.withIdempotentUnitOfWork(
+      return deps.withIdempotentUnitOfWork<
+        ProjectRecord,
+        ProjectCreateOperationContextV1,
+        ProjectCreateOperationContextV1
+      >(
         ctx,
         {
           operationType: opts.operationType,
@@ -164,16 +195,28 @@ export function createProjectService(deps: Readonly<ProjectServiceDeps>): Projec
           requestHash,
           successStatus: 201,
           resourceType: "project",
-          resourceId: projectId,
+          resourceIdOf: (project) => project.id,
           toSnapshot: deps.toProjectSnapshot,
+          operationContext: {
+            initialValue: candidateContext,
+            decode: (value) => ProjectCreateOperationContextV1Schema.parse(value)
+          },
           // 跨存储顺序（§8.1 / chapter-publish-spec §3.4）：建仓从 tx2 回调内上移到 tx1 与 tx2 之间的外部副作用钩子，
           // PG 业务事务不再在 Gitea HTTP 往返期间持有连接。createRepo 仍 create-or-get 幂等（迁移不改其幂等契约）；
           // replay 命中不跑钩子（避免重复建仓）；钩子失败 → markFailedRetryable（同 key 可重试，见 idempotent-uow §3.3）。
-          externalEffect: () => deps.gitRepoProvisioner.createRepo({ gitRepoPath }),
+          externalEffect: async (_effectCtx, operationContext) => {
+            await deps.gitRepoProvisioner.createRepo({
+              gitRepoPath: `repos/${operationContext.project_id}`
+            });
+            return operationContext;
+          },
           // 孤儿仓补偿（#10，chapter-publish-spec §3.2/§3.4）：tx2 命中 title_conflict（final）→ 同 key 重放不再跑钩子
           //（仓永久孤儿）→ UoW 在 final 失败时 best-effort 调本钩子删仓。retryable 失败不调（留给重试 reclaim 复用同仓）。
           // deleteRepo 幂等（仓不存在=已删）；失败由 UoW 吞掉经 onBackgroundError 上报，不影响返回给用户的 409。
-          compensateExternalEffect: () => deps.gitRepoProvisioner.deleteRepo({ gitRepoPath })
+          compensateExternalEffect: (operationContext) =>
+            deps.gitRepoProvisioner.deleteRepo({
+              gitRepoPath: `repos/${operationContext.project_id}`
+            })
         },
         persistProject
       );
@@ -231,8 +274,8 @@ export function createProjectService(deps: Readonly<ProjectServiceDeps>): Projec
           actorType: "user",
           actorId: ctx.userId,
           entityRef: { kind: "project", id: projectId },
-          // 审计不外露字段值（可能含大 JSON 配置）；变更明细的 before/after 留 M2 EventStore 严格 schema。
-          payload: {},
+          // before/after 可选且配置可能很大；M1 至少冻结稳定字段名，供审计与订阅者精确判断变更面。
+          payload: { fields_changed: projectPatchFieldsChanged(command) },
           traceId: requestContext.traceId
         });
         return updated;
@@ -246,6 +289,11 @@ export function createProjectService(deps: Readonly<ProjectServiceDeps>): Projec
         if (deleted === null) {
           throw new DomainError("project.not_found", { params: { project_id: projectId } });
         }
+        if (deleted.deletedAt === null) {
+          throw new DomainError("system.unknown", {
+            message: "softDeleteProject 返回未设置 deleted_at 的记录，违反 Repository 契约"
+          });
+        }
         await tx.eventStore.append({
           tenantId: ctx.tenantId,
           projectId,
@@ -253,7 +301,7 @@ export function createProjectService(deps: Readonly<ProjectServiceDeps>): Projec
           actorType: "user",
           actorId: ctx.userId,
           entityRef: { kind: "project", id: projectId },
-          payload: {},
+          payload: { project_id: projectId, deleted_at: deleted.deletedAt.toISOString() },
           traceId: requestContext.traceId
         });
       });

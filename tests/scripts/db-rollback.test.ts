@@ -6,6 +6,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 const SOURCE_SCRIPT = path.join(process.cwd(), "scripts/db-rollback.sh");
+const SOURCE_ENV_HELPER = path.join(process.cwd(), "scripts/lib/env-file.sh");
 const tempDirs: string[] = [];
 
 afterEach(() => {
@@ -16,11 +17,14 @@ function makeFixture(queryStatus: number) {
   const root = mkdtempSync(path.join(tmpdir(), "nm-db-rollback-"));
   tempDirs.push(root);
   const scriptsDir = path.join(root, "scripts");
+  const scriptsLibDir = path.join(scriptsDir, "lib");
   const binDir = path.join(root, "bin");
   mkdirSync(scriptsDir);
+  mkdirSync(scriptsLibDir);
   mkdirSync(binDir);
   const rollbackPath = path.join(scriptsDir, "db-rollback.sh");
   cpSync(SOURCE_SCRIPT, rollbackPath);
+  cpSync(SOURCE_ENV_HELPER, path.join(scriptsLibDir, "env-file.sh"));
   writeFileSync(path.join(root, ".env.example"), "POSTGRES_USER=narrative\nPOSTGRES_DB=narrative_maestro\n");
 
   const dockerPath = path.join(binDir, "docker");
