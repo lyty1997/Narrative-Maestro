@@ -11,7 +11,8 @@
  * 覆盖：① createProject 首次落库 + 同 key 同 hash 重放（不重复执行、createRepo 不再调）
  *      ② title 唯一冲突 → DomainError(final) 不落库 + 重放原 409 错误体
  *      ③ getProject 跨租户 / 不存在 → project.not_found ④ patchProject 改名 + 软删后 not_found
- *      ⑤ deleteProject 软删幂等（再删 not_found）⑥ listProjects 分页。
+ *      ⑤ deleteProject 软删幂等（再删 not_found）⑥ listProjects 分页
+ *      ⑦ #73 建仓成功后 tx2 失败 / 建仓后响应丢失，重试均复用首次跨存储身份。
  */
 import { Buffer } from "node:buffer";
 
@@ -111,6 +112,21 @@ function mkOpts(operationType: OperationType): CommandContext {
   return { operationType, idempotencyKey: `${operationType}:${createUuidV7()}` };
 }
 
+function createProjectServiceForRecovery(
+  uowTransaction: WithTenantTransaction,
+  gitRepoProvisioner: GitRepoProvisioner
+): ProjectService {
+  const { withIdempotentUnitOfWork } = createIdempotentUnitOfWork({
+    withTenantTransaction: uowTransaction
+  });
+  return createProjectService({
+    withTenantTransaction,
+    withIdempotentUnitOfWork,
+    gitRepoProvisioner,
+    toProjectSnapshot
+  });
+}
+
 describe("A.08 ProjectService 真 PG", () => {
   it("createProject 首次落库 + 同 key 同 hash 重放命中（业务只发生一次，createRepo 不再调）", async () => {
     const ctx = await seedTenant();
@@ -180,26 +196,119 @@ describe("A.08 ProjectService 真 PG", () => {
     });
   });
 
-  // A.11-P1（#20）：建仓已从 tx2 回调内上移到 tx1/tx2 之间的外部副作用钩子。验证「钩子失败 → 业务行不落库
-  // （钩子在 tx2 之前）+ generic error → failed_retryable → 同 key 重试重新建仓并落库」，与迁移前等价。
-  it("建仓失败（钩子抛错）→ 项目不落库；同 key 重试重新建仓并落库", async () => {
+  it("#73 建仓成功后 tx2 失败 → 同 key 重试复用首次 project/default-volume/path，fake 中始终只有一个 repo", async () => {
     const ctx = await seedTenant();
     const opts = mkOpts("project.create");
-    createRepo.mockRejectedValueOnce(new Error("gitea down")); // 仅首次抛错，重试回落基础实现（resolve）
+    const command = mkCmd("tx2 故障恢复");
+    const repos = new Set<string>();
+    const paths: string[] = [];
+    const createRepoAfterSuccess = vi.fn<(input: CreateRepoInput) => Promise<void>>((input) => {
+      paths.push(input.gitRepoPath);
+      repos.add(input.gitRepoPath);
+      return Promise.resolve();
+    });
+    const deleteRepoAfterSuccess = vi.fn<(input: DeleteRepoInput) => Promise<void>>((input) => {
+      repos.delete(input.gitRepoPath);
+      return Promise.resolve();
+    });
+    const fakeProvisioner: GitRepoProvisioner = {
+      createRepo: createRepoAfterSuccess,
+      deleteRepo: deleteRepoAfterSuccess
+    };
 
-    await expect(service.createProject(ctx, mkReq(), mkCmd("建仓失败"), opts)).rejects.toThrow("gitea down");
-    // 钩子在 tx2 之前抛错 → 没有任何 PG 业务行落库
+    let transactionCalls = 0;
+    const failTx2Once: WithTenantTransaction = (transactionCtx, fn) => {
+      transactionCalls += 1;
+      // UoW 调用顺序：1=tx1 begin，2=tx2 业务写，3=tx3 markFailed。只在首次 tx2 开始前注入 PG 抖动。
+      if (transactionCalls === 2) {
+        return Promise.reject(new Error("injected tx2 failure after repo creation"));
+      }
+      return withTenantTransaction(transactionCtx, fn);
+    };
+    const recoveryService = createProjectServiceForRecovery(failTx2Once, fakeProvisioner);
+
+    await expect(recoveryService.createProject(ctx, mkReq(), command, opts)).rejects.toThrow(
+      "injected tx2 failure after repo creation"
+    );
+    expect(paths).toHaveLength(1);
+    expect(repos.size).toBe(1); // createRepo 已成功，tx2 失败不能补偿 retryable 副作用。
+    expect(deleteRepoAfterSuccess).not.toHaveBeenCalled();
+    expect((await recoveryService.listProjects(ctx, { limit: 50 })).items).toHaveLength(0);
+
+    const failedRows = await client.system<
+      {
+        status: string;
+        project_id: string | null;
+        default_volume_id: string | null;
+        resource_id: string | null;
+      }[]
+    >`
+      select
+        status,
+        operation_context ->> 'project_id' as project_id,
+        operation_context ->> 'default_volume_id' as default_volume_id,
+        resource_id
+      from idempotency_keys
+      where tenant_id = ${ctx.tenantId}
+        and user_id = ${ctx.userId}
+        and idempotency_key = ${opts.idempotencyKey}
+    `;
+    expect(failedRows).toHaveLength(1);
+    const failed = failedRows[0];
+    if (failed?.project_id === null || failed?.project_id === undefined) {
+      throw new Error("failed_retryable 须保留首次 project_id");
+    }
+    if (failed.default_volume_id === null) {
+      throw new Error("failed_retryable 须保留首次 default_volume_id");
+    }
+    expect(failed).toMatchObject({ status: "failed_retryable", resource_id: null });
+    expect(paths[0]).toBe(`repos/${failed.project_id}`);
+
+    const recovered = await recoveryService.createProject(ctx, mkReq(), command, opts);
+    if (recovered.replayed) throw new Error("failed_retryable reclaim 应重新执行而非 replay");
+    expect(paths).toEqual([`repos/${failed.project_id}`, `repos/${failed.project_id}`]);
+    expect(repos).toEqual(new Set([`repos/${failed.project_id}`]));
+    expect(recovered.result.id).toBe(failed.project_id);
+    expect(recovered.result.gitRepoPath).toBe(`repos/${failed.project_id}`);
+    const defaultVolume = await withTenantTransaction(ctx, (db) =>
+      db.volumes.findDefaultByProject(recovered.result.id)
+    );
+    expect(defaultVolume?.id).toBe(failed.default_volume_id);
+    expect((await recoveryService.listProjects(ctx, { limit: 50 })).items).toHaveLength(1);
+  });
+
+  // 模拟 Gitea 已落仓，但调用方在收到成功响应前超时/断线：端口先记录真实副作用，再抛错误。
+  it("#73 建仓已发生但响应丢失 → 同 key 重试 create-or-get 同一路径，fake 中不创建第二个 repo", async () => {
+    const ctx = await seedTenant();
+    const opts = mkOpts("project.create");
+    const repos = new Set<string>();
+    let loseFirstResponse = true;
+    createRepo.mockImplementation((input) => {
+      repos.add(input.gitRepoPath); // 外部副作用先发生。
+      if (loseFirstResponse) {
+        loseFirstResponse = false;
+        return Promise.reject(new Error("gitea response lost after create"));
+      }
+      return Promise.resolve(); // retry 的 create-or-get 命中既有仓。
+    });
+
+    await expect(service.createProject(ctx, mkReq(), mkCmd("响应丢失"), opts)).rejects.toThrow(
+      "gitea response lost after create"
+    );
+    // 钩子对调用方抛错 → tx2 尚未开始，但 fake 中仓库已经真实存在。
     expect((await service.listProjects(ctx, { limit: 50 })).items.length).toBe(0);
     expect(createRepo).toHaveBeenCalledOnce();
+    expect(repos.size).toBe(1);
     const firstPath = createRepo.mock.calls[0]?.[0].gitRepoPath;
     if (firstPath === undefined) throw new Error("首次 createRepo 调用缺 path");
+    expect(repos.has(firstPath)).toBe(true);
 
-    // 同 key + 同 command（同 request_hash）重试：generic error → failed_retryable → reclaim → started → 重新建仓 + 落库。
-    const out = await service.createProject(ctx, mkReq(), mkCmd("建仓失败"), opts);
+    // 同 key + 同 command 重试：恢复首次 context；create-or-get 对同一路径幂等成功，不产生第二个仓。
+    const out = await service.createProject(ctx, mkReq(), mkCmd("响应丢失"), opts);
     expect(out.replayed).toBe(false);
     expect(createRepo).toHaveBeenCalledTimes(2);
-    // #73：第二次 service 调用虽会生成新候选 ID，reclaim 必须忽略它并恢复首次 context，故仓路径完全相同。
     expect(createRepo.mock.calls[1]?.[0].gitRepoPath).toBe(firstPath);
+    expect(repos).toEqual(new Set([firstPath]));
     if (out.replayed) throw new Error("期望 retryable reclaim 首次成功");
     expect(out.result.gitRepoPath).toBe(firstPath);
     expect(firstPath).toBe(`repos/${out.result.id}`);

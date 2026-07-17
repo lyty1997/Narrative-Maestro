@@ -13,7 +13,8 @@
  * 有 token 但实例不可达 → beforeAll 抛错（配置了就该可达，诚实暴露而非静默跳过）。
  *
  * 覆盖（#25 + chapter-publish-spec §8）：① 幸福路径全链路 create项目(建仓)→章节→草稿→publish→versions→getVersion→diff→revert
- *   ② 幂等重放 publish 不重复 commit/版本行 ③ 无变化发布 reused 不新 commit + 清草稿 ④ 崩溃自愈复用真 SHA 补登 ⑤ 冲突 commit 前拒无孤儿 + 跨租户 404。
+ *   ② 幂等重放 publish 不重复 commit/版本行 ③ 无变化发布 reused 不新 commit + 清草稿 ④ 崩溃自愈复用真 SHA 补登
+ *   ⑤ 冲突 commit 前拒无孤儿 + 跨租户 404 ⑥ #73 建仓成功后 tx2 失败 / 建仓后响应丢失均复用同一真仓。
  * 每个用例造全新 tenant/project（真仓 nm-platform/{projectId}），afterAll best-effort 删仓清理（dev Gitea 卫生）。
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -35,6 +36,7 @@ import type {
   ChapterId,
   ChapterService,
   CommandContext,
+  CreateProjectCommand,
   DbClient,
   GitContentStore,
   GitHistoryReader,
@@ -153,6 +155,82 @@ describe.skipIf(!giteaConfigured)("A.11-P6 真 Gitea + 真 PG e2e", () => {
     return { operationType, idempotencyKey: `${operationType}:${createUuidV7()}` };
   }
 
+  function mkProjectCommand(title: string): CreateProjectCommand {
+    return { title, templateId: "xuanhuan", guidanceLevel: "balanced", autoAdvance: false };
+  }
+
+  function rememberCreatedRepoPath(gitRepoPath: string): string {
+    const prefix = "repos/";
+    if (!gitRepoPath.startsWith(prefix) || gitRepoPath.length === prefix.length) {
+      throw new Error(`测试收到非法 gitRepoPath：${gitRepoPath}`);
+    }
+    const repoName = gitRepoPath.slice(prefix.length);
+    if (!createdRepos.includes(repoName)) createdRepos.push(repoName);
+    return repoName;
+  }
+
+  function createRecoveryProjectService(
+    uowTransaction: WithTenantTransaction,
+    gitRepoProvisioner: GitRepoProvisioner
+  ): ProjectService {
+    const { withIdempotentUnitOfWork } = createIdempotentUnitOfWork({
+      withTenantTransaction: uowTransaction
+    });
+    return createProjectService({
+      withTenantTransaction,
+      withIdempotentUnitOfWork,
+      gitRepoProvisioner,
+      toProjectSnapshot: (project): unknown => ({ id: project.id, title: project.title })
+    });
+  }
+
+  async function readProjectRecoveryRow(ctx: TenantContext, idempotencyKey: string) {
+    const rows = await client.system<
+      {
+        status: string;
+        project_id: string | null;
+        default_volume_id: string | null;
+        resource_id: string | null;
+      }[]
+    >`
+      select
+        status,
+        operation_context ->> 'project_id' as project_id,
+        operation_context ->> 'default_volume_id' as default_volume_id,
+        resource_id
+      from idempotency_keys
+      where tenant_id = ${ctx.tenantId}
+        and user_id = ${ctx.userId}
+        and idempotency_key = ${idempotencyKey}
+    `;
+    expect(rows).toHaveLength(1);
+    const row = rows[0];
+    if (row?.project_id === null || row?.project_id === undefined) {
+      throw new Error("project.create recovery row 缺 project_id");
+    }
+    if (row.default_volume_id === null) {
+      throw new Error("project.create recovery row 缺 default_volume_id");
+    }
+    return {
+      status: row.status,
+      projectId: row.project_id,
+      defaultVolumeId: row.default_volume_id,
+      resourceId: row.resource_id
+    };
+  }
+
+  async function expectRealRepoExists(repoName: string): Promise<void> {
+    const response = await fetch(
+      `${giteaBaseUrl}/api/v1/repos/${encodeURIComponent(giteaOrg)}/${encodeURIComponent(repoName)}`,
+      {
+        headers: { authorization: `token ${giteaToken}` },
+        signal: AbortSignal.timeout(3000)
+      }
+    );
+    expect(response.status).toBe(200);
+    await response.body?.cancel().catch(() => undefined);
+  }
+
   async function seedTenant(): Promise<TenantContext> {
     const userId = createUuidV7();
     const tenantId = createUuidV7();
@@ -229,6 +307,110 @@ describe.skipIf(!giteaConfigured)("A.11-P6 真 Gitea + 真 PG e2e", () => {
   }
 
   // ── 矩阵 ─────────────────────────────────────────────────────────────────────
+  it("#73 真 Gitea/PG：建仓成功后 tx2 失败，同 key 重试只复用首次 project/default-volume/path", async () => {
+    const ctx = await seedTenant();
+    const opts = mkOpts("project.create");
+    const command = mkProjectCommand(`tx2-recovery-${createUuidV7().slice(0, 8)}`);
+    const paths: string[] = [];
+    const trackingProvisioner: GitRepoProvisioner = {
+      createRepo: async (input) => {
+        paths.push(input.gitRepoPath);
+        await gitea.createRepo(input); // 真 Gitea：首次 201，重试同名仓 409=create-or-get 成功。
+        rememberCreatedRepoPath(input.gitRepoPath);
+      },
+      deleteRepo: (input) => gitea.deleteRepo(input)
+    };
+
+    let transactionCalls = 0;
+    const failTx2Once: WithTenantTransaction = (transactionCtx, fn) => {
+      transactionCalls += 1;
+      if (transactionCalls === 2) {
+        return Promise.reject(new Error("injected real-PG tx2 failure after real repo creation"));
+      }
+      return withTenantTransaction(transactionCtx, fn);
+    };
+    const recoveryService = createRecoveryProjectService(failTx2Once, trackingProvisioner);
+
+    await expect(recoveryService.createProject(ctx, mkReq(), command, opts)).rejects.toThrow(
+      "injected real-PG tx2 failure after real repo creation"
+    );
+    const failed = await readProjectRecoveryRow(ctx, opts.idempotencyKey);
+    expect(failed).toMatchObject({ status: "failed_retryable", resourceId: null });
+    expect(paths).toEqual([`repos/${failed.projectId}`]);
+    await expectRealRepoExists(failed.projectId);
+
+    const recovered = await recoveryService.createProject(ctx, mkReq(), command, opts);
+    if (recovered.replayed) throw new Error("failed_retryable reclaim 应重新执行");
+    expect(paths).toEqual([`repos/${failed.projectId}`, `repos/${failed.projectId}`]);
+    expect(recovered.result.id).toBe(failed.projectId);
+    expect(recovered.result.gitRepoPath).toBe(`repos/${failed.projectId}`);
+    const defaultVolume = await withTenantTransaction(ctx, (db) =>
+      db.volumes.findDefaultByProject(recovered.result.id)
+    );
+    expect(defaultVolume?.id).toBe(failed.defaultVolumeId);
+    expect(await readProjectRecoveryRow(ctx, opts.idempotencyKey)).toEqual({
+      status: "succeeded",
+      projectId: failed.projectId,
+      defaultVolumeId: failed.defaultVolumeId,
+      resourceId: failed.projectId
+    });
+    await expectRealRepoExists(failed.projectId); // 同一 org/name 在 Gitea 唯一；两次调用同 path，故只有这一仓。
+
+    const replay = await recoveryService.createProject(ctx, mkReq(), command, opts);
+    expect(replay.replayed).toBe(true);
+    expect(paths).toHaveLength(2); // 成功 replay 不再触碰真 Gitea。
+  });
+
+  it("#73 真 Gitea/PG：仓已创建但响应丢失，同 key 重试命中同仓而非创建第二仓", async () => {
+    const ctx = await seedTenant();
+    const opts = mkOpts("project.create");
+    const command = mkProjectCommand(`lost-response-${createUuidV7().slice(0, 8)}`);
+    const paths: string[] = [];
+    let loseFirstResponse = true;
+    const responseLossProvisioner: GitRepoProvisioner = {
+      createRepo: async (input) => {
+        paths.push(input.gitRepoPath);
+        await gitea.createRepo(input); // 先让真 Gitea 完成建仓。
+        rememberCreatedRepoPath(input.gitRepoPath);
+        if (loseFirstResponse) {
+          loseFirstResponse = false;
+          throw new Error("injected response loss after real Gitea create");
+        }
+      },
+      deleteRepo: (input) => gitea.deleteRepo(input)
+    };
+    const recoveryService = createRecoveryProjectService(withTenantTransaction, responseLossProvisioner);
+
+    await expect(recoveryService.createProject(ctx, mkReq(), command, opts)).rejects.toThrow(
+      "injected response loss after real Gitea create"
+    );
+    const failed = await readProjectRecoveryRow(ctx, opts.idempotencyKey);
+    expect(failed).toMatchObject({ status: "failed_retryable", resourceId: null });
+    expect(paths).toEqual([`repos/${failed.projectId}`]);
+    await expectRealRepoExists(failed.projectId);
+
+    const recovered = await recoveryService.createProject(ctx, mkReq(), command, opts);
+    if (recovered.replayed) throw new Error("failed_retryable reclaim 应重新执行");
+    expect(paths).toEqual([`repos/${failed.projectId}`, `repos/${failed.projectId}`]);
+    expect(recovered.result.id).toBe(failed.projectId);
+    expect(recovered.result.gitRepoPath).toBe(`repos/${failed.projectId}`);
+    const defaultVolume = await withTenantTransaction(ctx, (db) =>
+      db.volumes.findDefaultByProject(recovered.result.id)
+    );
+    expect(defaultVolume?.id).toBe(failed.defaultVolumeId);
+    expect(await readProjectRecoveryRow(ctx, opts.idempotencyKey)).toEqual({
+      status: "succeeded",
+      projectId: failed.projectId,
+      defaultVolumeId: failed.defaultVolumeId,
+      resourceId: failed.projectId
+    });
+    await expectRealRepoExists(failed.projectId);
+
+    const replay = await recoveryService.createProject(ctx, mkReq(), command, opts);
+    expect(replay.replayed).toBe(true);
+    expect(paths).toHaveLength(2);
+  });
+
   it("幸福路径：create 项目(建仓)→章节→草稿→publish→versions→getVersion→diff→revert（真 Gitea 全链路）", async () => {
     const ctx = await seedTenant();
     const projectId = await createRealProject(ctx);
