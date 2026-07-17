@@ -7,13 +7,14 @@
 /**
  * withIdempotentUnitOfWork 的实现（§7.2）——幂等 + Unit of Work 的统一编排 helper。
  *
- * 三事务结构（见契约 §7.2「三事务结构」）：
+ * 分段事务结构（见契约 §7.2）：
  *   tx1  begin 独立短事务提交 —— 让 processing 标记 / 失败终态在业务回滚后仍存活，并让并发同 key retry
  *        立刻读到 processing（→ in_progress），而非阻塞在长业务事务上。
+ *   recover（可选）在外部副作用前严格核验 operation_context 对应的已提交业务结果；命中后原子补回 succeeded。
  *   tx2  业务写 + eventStore.append + markSucceeded **同一事务原子提交** —— 绝不出现「业务行落库但无成功标记」
  *        或「有成功标记但业务行回滚」的中间态。
- *   tx3  业务回调抛错 → 另起事务记失败终态（tx2 已整体回滚）。DomainError(final) → failed_final（同 key 后续 replay）；
- *        其余未预期错误 → failed_retryable（同 key 可重试，不永久占用 key）。
+ *   failure 业务回调抛错 → 另起事务 CAS 失败终态。若 tx2 实际已提交而客户端只收到 commit 错误，CAS 未命中
+ *        后重读 succeeded / failed_final 并直接 replay，绝不降级终态或误补偿。
  *
  * 职责切分：begin / replay / conflict / in_progress 判定 + markSucceeded/Failed 状态机由本 helper 拥有；
  * 业务回调 fn 只承载业务校验 + Repository 写 + eventStore.append。N 个 service 不再各抄一遍幂等样板。
@@ -28,19 +29,25 @@ import type {
   IdempotentOperationContext,
   IdempotentUowFn,
   IdempotentUowOptionsBase,
+  RecoverCommittedResultFn,
+  TenantDb,
   WithIdempotentUnitOfWork,
   WithTenantTransaction
 } from "../db/transaction.ts";
 import {
   ConflictDomainError,
   DomainError,
+  IdempotencyCommittedResultMismatchError,
   IdempotencyConflictError,
   IdempotencyInProgressError,
   IdempotencyOperationContextError,
   IdempotencyResultProjectionError,
   SnapshotSerializationError
 } from "../errors.ts";
-import type { IdempotencyFailureInput } from "../repositories/idempotency-repository.ts";
+import type {
+  IdempotencyFailureInput,
+  IdempotencyFailureTransitionResult
+} from "../repositories/idempotency-repository.ts";
 import { RepositoryConflictError } from "../repositories/pg/errors.ts";
 
 // §6.6：M1 processing 超时默认 15 分钟（writer.generate 可在 opts 调长，本 helper 通过 deps 统一设）。
@@ -59,6 +66,7 @@ interface IdempotentUowOptionsAny<T, E, C> extends IdempotentUowOptionsBase<T> {
   externalEffect?: ExternalEffectFn<E, C> | undefined;
   compensateExternalEffect?: CompensateEffectFn<E> | undefined;
   operationContext?: IdempotentOperationContext<C> | undefined;
+  recoverCommittedResult?: RecoverCommittedResultFn<T, C> | undefined;
 }
 
 export interface IdempotentUowDeps {
@@ -134,6 +142,10 @@ function classifyFailure(err: unknown): FailureClassification {
   if (err instanceof IdempotencyOperationContextError) {
     return { final: true, errorCode: "system.unknown", httpStatus: 500, params: {} };
   }
+  // 主资源存在却无法精确证明是首次提交结果：继续执行会重插/误碰外部资源，必须冻结并人工对账。
+  if (err instanceof IdempotencyCommittedResultMismatchError) {
+    return { final: true, errorCode: "system.unknown", httpStatus: 500, params: {} };
+  }
   // 未预期错误：可重试、不污染为 final；error_code 落 system.unknown，响应体不泄露内部细节。
   return { final: false, errorCode: "system.unknown", httpStatus: 500, params: {} };
 }
@@ -150,7 +162,7 @@ export function createIdempotentUnitOfWork(deps: Readonly<IdempotentUowDeps>): {
     ctx: TenantContext,
     recordId: string,
     cls: FailureClassification
-  ): Promise<void> {
+  ): Promise<IdempotencyFailureTransitionResult> {
     const responseBody =
       "current" in cls
         ? { error_code: cls.errorCode, params: cls.params, current: cls.current }
@@ -163,7 +175,7 @@ export function createIdempotentUnitOfWork(deps: Readonly<IdempotentUowDeps>): {
       responseBody,
       errorCode: cls.errorCode
     };
-    await withTenantTransaction(ctx, (tx) =>
+    return withTenantTransaction(ctx, (tx) =>
       cls.final ? tx.idempotency.markFailedFinal(input) : tx.idempotency.markFailedRetryable(input)
     );
   }
@@ -221,8 +233,34 @@ export function createIdempotentUnitOfWork(deps: Readonly<IdempotentUowDeps>): {
     let effect: E = undefined as E;
     let operationContext: C = undefined as C;
 
-    // tx1(begin) 已独立提交（processing 行存活）→ 外部副作用钩子（§3.2）→ tx2 业务原子。
-    // 钩子与 tx2 同处一个 try：两者任一失败都走 tx3 markFailure；final 失败且钩子已执行时再 best-effort 补偿（§3.2，#10）。
+    // 成功投影与状态落库被 tx2 / 恢复事务共用；调用方 mapper 的确定性失败必须在事务内回滚并冻结 final。
+    const persistSuccess = async (tx: TenantDb, value: T): Promise<unknown> => {
+      let responseBody: unknown;
+      let resourceId: string;
+      try {
+        resourceId = opts.resourceIdOf(value);
+      } catch (resourceErr) {
+        deps.onBackgroundError?.("idempotency.resourceIdOf", resourceErr);
+        throw new IdempotencyResultProjectionError("resourceIdOf", resourceErr);
+      }
+      try {
+        responseBody = opts.toSnapshot(value);
+      } catch (snapErr) {
+        deps.onBackgroundError?.("idempotency.toSnapshot", snapErr);
+        throw new SnapshotSerializationError(snapErr);
+      }
+      await tx.idempotency.markSucceeded({
+        id: recordId,
+        responseStatus: opts.successStatus,
+        responseBody,
+        resourceType: opts.resourceType,
+        resourceId
+      });
+      return responseBody;
+    };
+
+    // tx1(begin) 已独立提交（processing 行存活）→ 可选恢复 → 外部副作用钩子（§3.2）→ tx2 业务原子。
+    // 恢复、钩子、tx2 同处一个 try：任一失败都走 failure CAS；final 且钩子已执行时才 best-effort 补偿。
     try {
       // 需要恢复身份的 operation 必须只使用 tx1 返回的首次持久化值。新建与 reclaim 统一走严格 decoder；
       // 历史 processing/retryable 行若缺列值或形状损坏，不能生成新 identity 猜测恢复，冻结 final 500 并告警。
@@ -234,6 +272,33 @@ export function createIdempotentUnitOfWork(deps: Readonly<IdempotentUowDeps>): {
           throw new IdempotencyOperationContextError(contextErr);
         }
       }
+
+      // ── 已提交结果恢复（#94）：只在稳定 context 上启用，且必须先于任何外部调用。恢复器仅查询和严格校验；
+      // 命中后由 UoW 在同一短事务投影快照 + CAS succeeded，再按 replay 返回，不重跑外部副作用或业务写。
+      const recoverCommittedResult = opts.recoverCommittedResult;
+      if (recoverCommittedResult !== undefined) {
+        try {
+          const recovered = await withTenantTransaction(ctx, async (tx) => {
+            const found = await recoverCommittedResult(tx, operationContext);
+            if (found.kind === "not_found") return found;
+            const responseBody = await persistSuccess(tx, found.result);
+            return { kind: "recovered" as const, responseBody };
+          });
+          if (recovered.kind === "recovered") {
+            return {
+              replayed: true,
+              responseStatus: opts.successStatus,
+              responseBody: recovered.responseBody
+            };
+          }
+        } catch (recoveryErr) {
+          if (recoveryErr instanceof IdempotencyCommittedResultMismatchError) {
+            deps.onBackgroundError?.("idempotency.recoverCommittedResult", recoveryErr);
+          }
+          throw recoveryErr;
+        }
+      }
+
       // ── 外部副作用钩子：tx1 提交后、tx2 开启前（仅 begin=started 走到这里，replay 已在上面 return，不重复副作用）──
       // 无钩子（createChapter 等纯 PG 写）→ effect 保持 undefined（此时公开签名已保证 E=undefined），与改造前行为一致。
       // 上面 `undefined as E` 是单一泛型实现体内无法回避的局部占位断言，但**已由类型层背书**（#26 已落地）：
@@ -255,35 +320,22 @@ export function createIdempotentUnitOfWork(deps: Readonly<IdempotentUowDeps>): {
         // 「未预期瞬时错误 → failed_retryable」→「本应成功的写被回滚 + 确定性 bug 被判可重试」的重试风暴。
         // 故在此显式捕获：onBackgroundError 响亮上报（不埋雷）+ 转成 SnapshotSerializationError
         // （classifyFailure 归 final）；tx2 照常回滚（拿不到有效快照就不留半成品成功行），但落 failed_final。
-        let responseBody: unknown;
-        let resourceId: string;
-        try {
-          resourceId = opts.resourceIdOf(value);
-        } catch (resourceErr) {
-          deps.onBackgroundError?.("idempotency.resourceIdOf", resourceErr);
-          throw new IdempotencyResultProjectionError("resourceIdOf", resourceErr);
-        }
-        try {
-          responseBody = opts.toSnapshot(value); // 由调用方注入的序列化器产出 JSON-safe 快照
-        } catch (snapErr) {
-          deps.onBackgroundError?.("idempotency.toSnapshot", snapErr);
-          throw new SnapshotSerializationError(snapErr);
-        }
-        await tx.idempotency.markSucceeded({
-          id: recordId,
-          responseStatus: opts.successStatus,
-          responseBody,
-          resourceType: opts.resourceType,
-          resourceId
-        });
+        await persistSuccess(tx, value);
         return value;
       });
       return { replayed: false, result };
     } catch (err) {
-      // ── tx3：记失败终态（best-effort）。先分类——cls.final 同时决定 markFailedFinal/Retryable 与是否补偿。──
+      // ── failure CAS：异常不能证明 tx2 回滚。若 CAS 未命中且重读已有终态，直接 replay，且不得补偿。──
       const cls = classifyFailure(err);
       try {
-        await markFailure(ctx, recordId, cls);
+        const transition = await markFailure(ctx, recordId, cls);
+        if (transition.kind !== "marked") {
+          return {
+            replayed: true,
+            responseStatus: transition.responseStatus,
+            responseBody: transition.responseBody
+          };
+        }
       } catch (markErr) {
         deps.onBackgroundError?.("idempotency.markFailure", markErr);
       }

@@ -17,6 +17,7 @@ import {
   createDbClient,
   createPgTransactions,
   DraftRevisionConflictError,
+  IdempotencyStateTransitionError,
   loadDbPoolConfigFromEnv
 } from "@narrative-maestro/core";
 import type {
@@ -449,6 +450,117 @@ describe("A.05-5 Repository 运行时行为", () => {
     if (r4.kind === "replay_success") {
       expect(r4.responseStatus).toBe(201);
     }
+  });
+
+  it("#94 succeeded 终态不可被迟到失败/成功覆盖，失败 CAS 返回原成功快照", async () => {
+    const { userId, tenantId } = await seedTenant();
+    const ctx = { tenantId, userId };
+    const key = `project.create:${createUuidV7()}`;
+    const begun = await withTenantTransaction(ctx, (db) =>
+      db.idempotency.begin({
+        tenantId,
+        userId,
+        operationType: "project.create",
+        idempotencyKey: key,
+        requestHash: "9".repeat(64),
+        expiresAt: new Date(Date.now() + 60_000)
+      })
+    );
+    if (begun.kind !== "started") throw new Error("fixture 应 started");
+    await withTenantTransaction(ctx, (db) =>
+      db.idempotency.markSucceeded({
+        id: begun.record.id,
+        responseStatus: 201,
+        responseBody: { id: "committed" }
+      })
+    );
+
+    const lateFailure = await withTenantTransaction(ctx, (db) =>
+      db.idempotency.markFailedRetryable({
+        id: begun.record.id,
+        responseStatus: 500,
+        responseBody: { error_code: "system.unknown", params: {} },
+        errorCode: "system.unknown"
+      })
+    );
+    expect(lateFailure).toEqual({
+      kind: "already_succeeded",
+      responseStatus: 201,
+      responseBody: { id: "committed" }
+    });
+    await expect(
+      withTenantTransaction(ctx, (db) =>
+        db.idempotency.markSucceeded({
+          id: begun.record.id,
+          responseStatus: 200,
+          responseBody: { id: "late" }
+        })
+      )
+    ).rejects.toBeInstanceOf(IdempotencyStateTransitionError);
+
+    const replay = await withTenantTransaction(ctx, (db) =>
+      db.idempotency.begin({
+        tenantId,
+        userId,
+        operationType: "project.create",
+        idempotencyKey: key,
+        requestHash: "9".repeat(64),
+        expiresAt: new Date(Date.now() + 60_000)
+      })
+    );
+    expect(replay).toEqual({
+      kind: "replay_success",
+      responseStatus: 201,
+      responseBody: { id: "committed" }
+    });
+  });
+
+  it("#94 failed_final 终态不可被 retryable 回写或迟到成功覆盖", async () => {
+    const { userId, tenantId } = await seedTenant();
+    const ctx = { tenantId, userId };
+    const begun = await withTenantTransaction(ctx, (db) =>
+      db.idempotency.begin({
+        tenantId,
+        userId,
+        operationType: "project.create",
+        idempotencyKey: `project.create:${createUuidV7()}`,
+        requestHash: "8".repeat(64),
+        expiresAt: new Date(Date.now() + 60_000)
+      })
+    );
+    if (begun.kind !== "started") throw new Error("fixture 应 started");
+    const marked = await withTenantTransaction(ctx, (db) =>
+      db.idempotency.markFailedFinal({
+        id: begun.record.id,
+        responseStatus: 409,
+        responseBody: { error_code: "project.title_conflict", params: { title: "重复" } },
+        errorCode: "project.title_conflict"
+      })
+    );
+    expect(marked).toEqual({ kind: "marked" });
+
+    const lateFailure = await withTenantTransaction(ctx, (db) =>
+      db.idempotency.markFailedRetryable({
+        id: begun.record.id,
+        responseStatus: 500,
+        responseBody: { error_code: "system.unknown", params: {} },
+        errorCode: "system.unknown"
+      })
+    );
+    expect(lateFailure).toEqual({
+      kind: "already_failed_final",
+      responseStatus: 409,
+      responseBody: { error_code: "project.title_conflict", params: { title: "重复" } }
+    });
+    await expect(
+      withTenantTransaction(ctx, (db) =>
+        db.idempotency.markSucceeded({
+          id: begun.record.id,
+          responseStatus: 201,
+          responseBody: { id: "late" }
+        })
+      )
+    ).rejects.toBeInstanceOf(IdempotencyStateTransitionError);
   });
 
   it("findOwnerTenantByUser 返回 bootstrap 建的 tenant", async () => {

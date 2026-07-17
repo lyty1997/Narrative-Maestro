@@ -19,17 +19,20 @@ import { createUuidV7, UuidSchema } from "@narrative-maestro/shared";
 
 import type { CommandContext, Page, ProjectId, RequestContext, TenantContext } from "../context.ts";
 import type {
+  IdempotencyCommittedResultRecovery,
   IdempotentOutcome,
   IdempotentUowFn,
+  TenantDb,
   WithIdempotentUnitOfWork,
   WithTenantTransaction
 } from "../db/transaction.ts";
 import type { CreateProjectCommand, PatchProjectCommand } from "../domain/commands.ts";
-import type { ProjectRecord } from "../domain/records.ts";
-import { DomainError } from "../errors.ts";
+import type { EventStoreRecord, ProjectRecord, VolumeRecord } from "../domain/records.ts";
+import { DomainError, IdempotencyCommittedResultMismatchError } from "../errors.ts";
 import type { ProjectListQuery } from "../repositories/project-repository.ts";
 import { translateRepositoryConflict } from "./conflict-translation.ts";
 import type { GitRepoProvisioner } from "./git-repo-provisioner.ts";
+import { jsonValuesEqual } from "./json-semantics.ts";
 import { computeRequestHash } from "./request-hash.ts";
 
 // M1 项目月度成本默认上限：¥30 = 30_000_000 microunits（cross-cutting/quota-billing）；wire 省略该字段时用此默认。
@@ -47,6 +50,185 @@ const ProjectCreateOperationContextV1Schema = z
   })
   .strict();
 type ProjectCreateOperationContextV1 = z.infer<typeof ProjectCreateOperationContextV1Schema>;
+
+function throwProjectRecoveryMismatch(
+  operationContext: ProjectCreateOperationContextV1,
+  reason: string
+): never {
+  throw new IdempotencyCommittedResultMismatchError("project.create", operationContext.project_id, reason);
+}
+
+// CurrencyCode 在 M1 静态上只有 CNY；恢复仍显式检查运行时数据库值，避免未来扩枚举后静默放宽历史证明。
+function isInitialProjectCurrency(currency: string): boolean {
+  return currency === "CNY";
+}
+
+function isOriginalProject(
+  project: ProjectRecord,
+  ctx: TenantContext,
+  command: Readonly<CreateProjectCommand>,
+  operationContext: ProjectCreateOperationContextV1
+): boolean {
+  return (
+    project.id === operationContext.project_id &&
+    project.tenantId === ctx.tenantId &&
+    project.title === command.title &&
+    project.templateId === command.templateId &&
+    project.status === "INSPIRATION" &&
+    project.guidanceLevel === command.guidanceLevel &&
+    project.autoAdvance === command.autoAdvance &&
+    project.monthlyCostLimitMicrounits ===
+      (command.monthlyCostLimitMicrounits ?? DEFAULT_MONTHLY_COST_LIMIT_MICROUNITS) &&
+    isInitialProjectCurrency(project.currency) &&
+    project.gitRepoPath === `repos/${operationContext.project_id}` &&
+    project.deletedAt === null &&
+    project.createdAt.getTime() === project.updatedAt.getTime() &&
+    jsonValuesEqual(project.modelPreferences, {}) &&
+    jsonValuesEqual(project.styleConfig, {})
+  );
+}
+
+function isOriginalDefaultVolume(
+  volume: VolumeRecord,
+  project: ProjectRecord,
+  ctx: TenantContext,
+  operationContext: ProjectCreateOperationContextV1
+): boolean {
+  return (
+    volume.id === operationContext.default_volume_id &&
+    volume.tenantId === ctx.tenantId &&
+    volume.projectId === project.id &&
+    volume.volumeNumber === DEFAULT_VOLUME_NUMBER &&
+    volume.title === DEFAULT_VOLUME_TITLE &&
+    volume.goal === "" &&
+    volume.conflict === "" &&
+    volume.climax === "" &&
+    volume.hook === "" &&
+    volume.chapterRange === DEFAULT_VOLUME_CHAPTER_RANGE &&
+    volume.deletedAt === null &&
+    volume.createdAt.getTime() === volume.updatedAt.getTime() &&
+    volume.createdAt.getTime() === project.createdAt.getTime() &&
+    jsonValuesEqual(volume.relatedPlotlines, []) &&
+    jsonValuesEqual(volume.metadata, {})
+  );
+}
+
+function hasCreationEventIdentity(
+  event: EventStoreRecord,
+  expected: Readonly<{
+    tenantId: string;
+    projectId: string;
+    streamId: string;
+    kind: "project.created" | "volume.created";
+    kindVersion: number;
+    actorId: string;
+    entityKind: "project" | "volume";
+    entityId: string;
+    payload: unknown;
+    createdAt: Date;
+  }>
+): boolean {
+  return (
+    event.tenantId === expected.tenantId &&
+    event.projectId === expected.projectId &&
+    event.streamId === expected.streamId &&
+    event.streamRevision === 1 &&
+    event.kind === expected.kind &&
+    event.kindVersion === expected.kindVersion &&
+    event.actorType === "user" &&
+    event.actorId === expected.actorId &&
+    event.entityRef.kind === expected.entityKind &&
+    event.entityRef.id === expected.entityId &&
+    event.causeEventId === null &&
+    event.gitRef === null &&
+    event.traceId !== null &&
+    event.createdAt.getTime() === expected.createdAt.getTime() &&
+    jsonValuesEqual(event.payload, expected.payload)
+  );
+}
+
+async function recoverCommittedProjectCreate(
+  tx: TenantDb,
+  ctx: TenantContext,
+  command: Readonly<CreateProjectCommand>,
+  operationContext: ProjectCreateOperationContextV1
+): Promise<IdempotencyCommittedResultRecovery<ProjectRecord>> {
+  const project = await tx.projects.findProjectById(operationContext.project_id);
+  if (project === null) return { kind: "not_found" };
+  if (!isOriginalProject(project, ctx, command, operationContext)) {
+    throwProjectRecoveryMismatch(operationContext, "project_fields");
+  }
+
+  const volume = await tx.volumes.findActiveById(operationContext.default_volume_id);
+  if (volume === null || !isOriginalDefaultVolume(volume, project, ctx, operationContext)) {
+    throwProjectRecoveryMismatch(operationContext, "default_volume_fields");
+  }
+
+  const projectEvents = await tx.eventStore.list({
+    entityRef: { kind: "project", id: project.id },
+    kind: "project.created",
+    limit: 2
+  });
+  const volumeEvents = await tx.eventStore.list({
+    entityRef: { kind: "volume", id: volume.id },
+    kind: "volume.created",
+    limit: 2
+  });
+  if (projectEvents.length !== 1 || volumeEvents.length !== 1) {
+    throwProjectRecoveryMismatch(operationContext, "creation_event_count");
+  }
+  const projectEvent = projectEvents[0];
+  const volumeEvent = volumeEvents[0];
+  if (projectEvent === undefined || volumeEvent === undefined) {
+    throwProjectRecoveryMismatch(operationContext, "creation_event_missing");
+  }
+  if (
+    !hasCreationEventIdentity(projectEvent, {
+      tenantId: ctx.tenantId,
+      projectId: project.id,
+      streamId: `project:${project.id}`,
+      kind: "project.created",
+      kindVersion: 2,
+      actorId: ctx.userId,
+      entityKind: "project",
+      entityId: project.id,
+      payload: {
+        project_id: project.id,
+        title: command.title,
+        template_id: command.templateId,
+        git_repo_path: project.gitRepoPath,
+        default_volume_id: volume.id
+      },
+      createdAt: project.createdAt
+    })
+  ) {
+    throwProjectRecoveryMismatch(operationContext, "project_created_event");
+  }
+  if (
+    !hasCreationEventIdentity(volumeEvent, {
+      tenantId: ctx.tenantId,
+      projectId: project.id,
+      streamId: `volume:${volume.id}`,
+      kind: "volume.created",
+      kindVersion: 1,
+      actorId: ctx.userId,
+      entityKind: "volume",
+      entityId: volume.id,
+      payload: {
+        volume_id: volume.id,
+        volume_number: DEFAULT_VOLUME_NUMBER,
+        title: DEFAULT_VOLUME_TITLE,
+        chapter_range: DEFAULT_VOLUME_CHAPTER_RANGE,
+        is_default: true
+      },
+      createdAt: project.createdAt
+    }) ||
+    volumeEvent.traceId !== projectEvent.traceId
+  ) {
+    throwProjectRecoveryMismatch(operationContext, "volume_created_event");
+  }
+  return { kind: "recovered", result: project };
+}
 
 // 「空 patch」判定（#15）：PatchProjectCommand 全字段可选，任一字段 !== undefined 即有可写内容。
 // 用 Object.values 而非逐字段枚举——command 是纯数据 interface（无方法），新增可选字段时此处无需同步维护；
@@ -207,6 +389,10 @@ export function createProjectService(deps: Readonly<ProjectServiceDeps>): Projec
             initialValue: candidateContext,
             decode: (value) => ProjectCreateOperationContextV1Schema.parse(value)
           },
+          // #94：failed_retryable reclaim 先在短事务核验首次 context 对应的项目、默认卷与两条创建事件。
+          // 精确命中说明此前 tx2 已提交、仅成功终态被歧义连接错误覆盖；UoW 原子补回 succeeded 并直接 replay。
+          recoverCommittedResult: (tx, operationContext) =>
+            recoverCommittedProjectCreate(tx, ctx, command, operationContext),
           // 跨存储顺序（§8.1 / chapter-publish-spec §3.4）：建仓从 tx2 回调内上移到 tx1 与 tx2 之间的外部副作用钩子，
           // PG 业务事务不再在 Gitea HTTP 往返期间持有连接。createRepo 仍 create-or-get 幂等（迁移不改其幂等契约）；
           // replay 命中不跑钩子（避免重复建仓）；钩子失败 → markFailedRetryable（同 key 可重试，见 idempotent-uow §3.3）。

@@ -108,21 +108,34 @@ export interface IdempotentOperationContext<C> {
   readonly decode: (value: unknown) => C;
 }
 
-type IdempotentOperationContextOptions<C> = [C] extends [undefined]
-  ? { readonly operationContext?: undefined }
-  : { readonly operationContext: IdempotentOperationContext<C> };
+// 已提交结果恢复（#94）：只读并严格验证 operation_context 对应的业务结果；命中后由 UoW 在同一事务
+// 投影成功快照并 CAS markSucceeded。恢复器自身不得调用外部系统，也不得改幂等状态。
+export type IdempotencyCommittedResultRecovery<T> =
+  { readonly kind: "not_found" } | { readonly kind: "recovered"; readonly result: T };
+export type RecoverCommittedResultFn<T, C> = (
+  tx: TenantDb,
+  operationContext: C
+) => Promise<IdempotencyCommittedResultRecovery<T>>;
+
+type IdempotentOperationContextOptions<T, C> = [C] extends [undefined]
+  ? { readonly operationContext?: undefined; readonly recoverCommittedResult?: undefined }
+  : {
+      readonly operationContext: IdempotentOperationContext<C>;
+      readonly recoverCommittedResult?: RecoverCommittedResultFn<T, C>;
+    };
 
 // 无外部副作用钩子变体（E=undefined）：externalEffect / compensate 只能缺省或显式 undefined——纯 PG 写路径（createChapter）。
 export interface IdempotentUowOptionsNoEffect<T> extends IdempotentUowOptionsBase<T> {
   externalEffect?: undefined;
   compensateExternalEffect?: undefined;
   operationContext?: undefined;
+  recoverCommittedResult?: undefined;
 }
 
 // 有外部副作用钩子变体（E≠undefined）：externalEffect **必填**（E 由其产出类型确定），compensate 可选（opt-in 拆副作用）。
 // 见 ExternalEffectFn / CompensateEffectFn。createProject（建 Gitea 仓）/ chapter publish·revert（commit）走此变体。
 export type IdempotentUowOptionsWithEffect<T, E, C = undefined> = IdempotentUowOptionsBase<T> &
-  IdempotentOperationContextOptions<C> & {
+  IdempotentOperationContextOptions<T, C> & {
     externalEffect: ExternalEffectFn<E, C>;
     compensateExternalEffect?: CompensateEffectFn<E>;
   };

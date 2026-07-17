@@ -131,3 +131,32 @@ export class IdempotencyOperationContextError extends Error {
     this.name = "IdempotencyOperationContextError";
   }
 }
+
+/**
+ * operation_context 指向的主资源已经存在，但其组成、原始命令字段或创建事件无法证明是首次提交的精确结果。
+ *
+ * 这是确定性的持久化不变量冲突：继续执行会重插主键，调用/删除外部资源则可能扩大损坏范围。UoW 必须响亮
+ * 上报并冻结 final system.unknown，交人工依据审计证据对账；不得把它当瞬时失败无限重试。
+ */
+export class IdempotencyCommittedResultMismatchError extends Error {
+  constructor(
+    readonly operationType: string,
+    readonly resourceId: string,
+    readonly reason: string
+  ) {
+    super(`幂等已提交结果与恢复契约不匹配：${operationType}/${resourceId}（${reason}）`);
+    this.name = "IdempotencyCommittedResultMismatchError";
+  }
+}
+
+/** Repository 幂等状态 CAS 未命中后，行缺失或停留在非法非终态。 */
+export class IdempotencyStateTransitionError extends Error {
+  constructor(
+    readonly transition: string,
+    readonly recordId: string,
+    readonly currentStatus: string | null
+  ) {
+    super(`幂等状态转移不变量失败：${transition}，record=${recordId}，current=${currentStatus ?? "missing"}`);
+    this.name = "IdempotencyStateTransitionError";
+  }
+}

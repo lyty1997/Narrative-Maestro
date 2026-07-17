@@ -15,6 +15,7 @@ import { z } from "zod";
 
 import { UuidSchema } from "./common.ts";
 import { createBoundedJsonObjectSchema } from "./json-object.ts";
+import { PostgresTextSchema } from "./postgres.ts";
 
 const RevisionSchema = z.number().int().min(1).max(2_147_483_647);
 const ChapterNumberSchema = z.number().int().min(1).max(100_000);
@@ -26,7 +27,7 @@ export const RuleCreateRequestSchema = z
   .object({
     chapter_number: ChapterNumberSchema,
     volume_id: UuidSchema.nullable().optional(),
-    detailed_outline: z.string().max(20_000),
+    detailed_outline: PostgresTextSchema.max(20_000),
     writing_constraints: WritingConstraintsSchema.optional().default({}),
     hook_design: HookDesignSchema.optional().default({})
   })
@@ -36,7 +37,7 @@ export type RuleCreateRequest = z.infer<typeof RuleCreateRequestSchema>;
 export const RulePatchRequestSchema = z
   .object({
     revision: RevisionSchema,
-    detailed_outline: z.string().max(20_000).optional(),
+    detailed_outline: PostgresTextSchema.max(20_000).optional(),
     writing_constraints: WritingConstraintsSchema.optional(),
     hook_design: HookDesignSchema.optional()
   })

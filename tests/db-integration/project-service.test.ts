@@ -26,9 +26,12 @@ import {
   createPgTransactions,
   createProjectService,
   DomainError,
+  IdempotencyCommittedResultMismatchError,
   loadDbPoolConfigFromEnv
 } from "@narrative-maestro/core";
 import type {
+  AuthService,
+  ChapterService,
   CommandContext,
   CreateProjectCommand,
   CreateRepoInput,
@@ -38,12 +41,18 @@ import type {
   ProjectRecord,
   ProjectService,
   RequestContext,
+  RuleService,
+  TenantRecord,
   TenantContext,
+  UserRecord,
   WithSystemTransaction,
   WithTenantTransaction
 } from "@narrative-maestro/core";
 import type { OperationType } from "@narrative-maestro/shared";
 import { createUuidV7 } from "@narrative-maestro/shared";
+
+import { createApp } from "../../apps/api/src/app.ts";
+import { loadAppConfig } from "../../apps/api/src/config/env.ts";
 
 let client: DbClient;
 let withSystemTransaction: WithSystemTransaction;
@@ -114,10 +123,12 @@ function mkOpts(operationType: OperationType): CommandContext {
 
 function createProjectServiceForRecovery(
   uowTransaction: WithTenantTransaction,
-  gitRepoProvisioner: GitRepoProvisioner
+  gitRepoProvisioner: GitRepoProvisioner,
+  onBackgroundError?: (context: string, err: unknown) => void
 ): ProjectService {
   const { withIdempotentUnitOfWork } = createIdempotentUnitOfWork({
-    withTenantTransaction: uowTransaction
+    withTenantTransaction: uowTransaction,
+    ...(onBackgroundError === undefined ? {} : { onBackgroundError })
   });
   return createProjectService({
     withTenantTransaction,
@@ -127,7 +138,112 @@ function createProjectServiceForRecovery(
   });
 }
 
+function createProjectApi(ctx: TenantContext) {
+  const now = new Date("2026-07-18T00:00:00.000Z");
+  const user: UserRecord = {
+    id: ctx.userId,
+    name: "NUL 边界测试用户",
+    email: `${ctx.userId}@test.local`,
+    emailVerified: null,
+    image: null,
+    timezone: "Asia/Shanghai",
+    createdAt: now,
+    updatedAt: now
+  };
+  const tenant: TenantRecord = {
+    id: ctx.tenantId,
+    name: "NUL 边界测试工作区",
+    ownerUserId: ctx.userId,
+    plan: "free",
+    createdAt: now
+  };
+  const reject = (): Promise<never> => Promise.reject(new Error("本测试不应调用该 service 方法"));
+  const authService: AuthService = {
+    ensureDefaultTenant: () => Promise.resolve(tenant),
+    startSession: reject,
+    resolveSession: (token) => Promise.resolve(token === "good" ? { user, tenant } : null),
+    endSession: () => Promise.resolve()
+  };
+  const chapterService: ChapterService = {
+    createChapter: reject,
+    getChapter: reject,
+    getChapterWithContent: reject,
+    listChapters: reject,
+    publish: reject,
+    revert: reject,
+    listVersions: reject,
+    getVersion: reject,
+    diffVersions: reject
+  };
+  const ruleService: RuleService = {
+    createRule: reject,
+    listRules: reject,
+    patchRule: reject
+  };
+  return createApp({
+    authService,
+    projectService: service,
+    chapterService,
+    ruleService,
+    config: loadAppConfig({ NODE_ENV: "test" })
+  });
+}
+
+async function poisonCommittedIdempotencyAsRetryable(
+  ctx: TenantContext,
+  idempotencyKey: string
+): Promise<void> {
+  // 模拟 #94 修复前：tx2 已提交 succeeded，但客户端收到 commit 错误后，旧 tx3 无条件把同一行覆写成 retryable。
+  await client.system`
+    update idempotency_keys
+    set status = 'failed_retryable',
+        response_status = 500,
+        response_body = ${JSON.stringify({ error_code: "system.unknown", params: {} })}::jsonb,
+        error_code = 'system.unknown',
+        updated_at = now()
+    where tenant_id = ${ctx.tenantId}
+      and user_id = ${ctx.userId}
+      and idempotency_key = ${idempotencyKey}
+  `;
+}
+
 describe("A.08 ProjectService 真 PG", () => {
+  it("#86 API 拒绝 NUL 后不创建幂等记录，也不调用 Gitea 建仓", async () => {
+    const ctx = await seedTenant();
+    const idempotencyKey = `project.create:${createUuidV7()}`;
+    const app = createProjectApi(ctx);
+    const response = await app.request("/api/v1/projects", {
+      method: "POST",
+      headers: {
+        Cookie: "nm.session=good; nm.csrf=csrf1",
+        "X-CSRF-Token": "csrf1",
+        "Content-Type": "application/json",
+        "Idempotency-Key": idempotencyKey
+      },
+      body: JSON.stringify({
+        title: "坏\u0000标题",
+        template_id: "xuanhuan",
+        guidance_level: "balanced",
+        auto_advance: false
+      })
+    });
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error_code: "request.validation_failed" });
+    expect(createRepo).not.toHaveBeenCalled();
+    expect(deleteRepo).not.toHaveBeenCalled();
+    expect((await service.listProjects(ctx, { limit: 50 })).items).toHaveLength(0);
+
+    const idempotencyRows = await client.system<{ status: string }[]>`
+      select status
+      from idempotency_keys
+      where tenant_id = ${ctx.tenantId}
+        and user_id = ${ctx.userId}
+        and idempotency_key = ${idempotencyKey}
+    `;
+    expect(idempotencyRows).toHaveLength(0);
+  });
+
   it("createProject 首次落库 + 同 key 同 hash 重放命中（业务只发生一次，createRepo 不再调）", async () => {
     const ctx = await seedTenant();
     const opts = mkOpts("project.create");
@@ -196,6 +312,167 @@ describe("A.08 ProjectService 真 PG", () => {
     });
   });
 
+  it("#94 tx2 已提交但客户端收到 commit 错误 → 当前请求 replay success，重试不重复仓/项目/卷/事件", async () => {
+    const ctx = await seedTenant();
+    const opts = mkOpts("project.create");
+    const command = mkCmd("歧义提交自愈");
+    const repos = new Set<string>();
+    const ambiguousCreateRepo = vi.fn<(input: CreateRepoInput) => Promise<void>>((input) => {
+      repos.add(input.gitRepoPath);
+      return Promise.resolve();
+    });
+    const ambiguousDeleteRepo = vi.fn<(input: DeleteRepoInput) => Promise<void>>((input) => {
+      repos.delete(input.gitRepoPath);
+      return Promise.resolve();
+    });
+    let transactionCalls = 0;
+    const ambiguousCommitTransaction: WithTenantTransaction = async (transactionCtx, fn) => {
+      transactionCalls += 1;
+      const call = transactionCalls;
+      const result = await withTenantTransaction(transactionCtx, fn);
+      // 1=begin，2=recover(not_found)，3=tx2。真实 tx2 resolve/COMMIT 后再抛，模拟连接在提交确认时断开。
+      if (call === 3) throw new Error("injected project tx2 response loss after commit");
+      return result;
+    };
+    const ambiguousService = createProjectServiceForRecovery(ambiguousCommitTransaction, {
+      createRepo: ambiguousCreateRepo,
+      deleteRepo: ambiguousDeleteRepo
+    });
+
+    const current = await ambiguousService.createProject(ctx, mkReq(), command, opts);
+    expect(current.replayed).toBe(true);
+    if (!current.replayed) throw new Error("歧义提交应由持久化成功终态自愈为 replay");
+    const snapshot = current.responseBody as { id: string; title: string; status: string };
+    expect(current).toEqual({
+      replayed: true,
+      responseStatus: 201,
+      responseBody: { id: snapshot.id, title: command.title, status: "INSPIRATION" }
+    });
+    expect(ambiguousCreateRepo).toHaveBeenCalledOnce();
+    expect(ambiguousDeleteRepo).not.toHaveBeenCalled();
+    expect(repos).toEqual(new Set([`repos/${snapshot.id}`]));
+
+    const retry = await ambiguousService.createProject(ctx, mkReq(), command, opts);
+    expect(retry).toEqual(current);
+    expect(ambiguousCreateRepo).toHaveBeenCalledOnce();
+    expect(ambiguousDeleteRepo).not.toHaveBeenCalled();
+    const projects = await ambiguousService.listProjects(ctx, { limit: 50 });
+    expect(projects.items.map((project) => project.id)).toEqual([snapshot.id]);
+    const defaultVolume = await withTenantTransaction(ctx, (db) =>
+      db.volumes.findDefaultByProject(snapshot.id)
+    );
+    if (defaultVolume === null) throw new Error("歧义提交项目缺默认卷");
+    const [projectEvents, volumeEvents] = await withTenantTransaction(ctx, async (db) =>
+      Promise.all([
+        db.eventStore.list({ entityRef: { kind: "project", id: snapshot.id }, limit: 10 }),
+        db.eventStore.list({ entityRef: { kind: "volume", id: defaultVolume.id }, limit: 10 })
+      ])
+    );
+    expect(projectEvents.map((event) => event.kind)).toEqual(["project.created"]);
+    expect(volumeEvents.map((event) => event.kind)).toEqual(["volume.created"]);
+
+    const rows = await client.system<{ status: string; resource_id: string | null }[]>`
+      select status, resource_id
+      from idempotency_keys
+      where tenant_id = ${ctx.tenantId}
+        and user_id = ${ctx.userId}
+        and idempotency_key = ${opts.idempotencyKey}
+    `;
+    expect(rows).toEqual([{ status: "succeeded", resource_id: snapshot.id }]);
+  });
+
+  it("#94 历史 poisoned retryable 精确匹配 → 补回 succeeded，不再调用 Gitea 或重插业务数据", async () => {
+    const ctx = await seedTenant();
+    const opts = mkOpts("project.create");
+    const command = mkCmd("历史成功恢复");
+    const first = await service.createProject(ctx, mkReq(), command, opts);
+    if (first.replayed) throw new Error("fixture 首次创建应成功");
+    const defaultVolume = await withTenantTransaction(ctx, (db) =>
+      db.volumes.findDefaultByProject(first.result.id)
+    );
+    if (defaultVolume === null) throw new Error("fixture 缺默认卷");
+    await poisonCommittedIdempotencyAsRetryable(ctx, opts.idempotencyKey);
+    createRepo.mockClear();
+    deleteRepo.mockClear();
+
+    const recovered = await service.createProject(ctx, mkReq(), command, opts);
+    expect(recovered).toEqual({
+      replayed: true,
+      responseStatus: 201,
+      responseBody: { id: first.result.id, title: command.title, status: "INSPIRATION" }
+    });
+    expect(createRepo).not.toHaveBeenCalled();
+    expect(deleteRepo).not.toHaveBeenCalled();
+    expect((await service.listProjects(ctx, { limit: 50 })).items).toHaveLength(1);
+    const projectEvents = await withTenantTransaction(ctx, (db) =>
+      db.eventStore.list({ entityRef: { kind: "project", id: first.result.id }, limit: 10 })
+    );
+    const volumeEvents = await withTenantTransaction(ctx, (db) =>
+      db.eventStore.list({ entityRef: { kind: "volume", id: defaultVolume.id }, limit: 10 })
+    );
+    expect(projectEvents.map((event) => event.kind)).toEqual(["project.created"]);
+    expect(volumeEvents.map((event) => event.kind)).toEqual(["volume.created"]);
+
+    const rows = await client.system<
+      { status: string; response_status: number | null; resource_id: string | null }[]
+    >`
+      select status, response_status, resource_id
+      from idempotency_keys
+      where tenant_id = ${ctx.tenantId}
+        and user_id = ${ctx.userId}
+        and idempotency_key = ${opts.idempotencyKey}
+    `;
+    expect(rows).toEqual([{ status: "succeeded", response_status: 201, resource_id: first.result.id }]);
+  });
+
+  it("#94 poisoned 主资源不匹配 → final 500 + 告警，不调用/删除 Gitea、不改业务行", async () => {
+    const ctx = await seedTenant();
+    const opts = mkOpts("project.create");
+    const command = mkCmd("不匹配冻结");
+    const mismatchCreateRepo = vi.fn<(input: CreateRepoInput) => Promise<void>>(() => Promise.resolve());
+    const mismatchDeleteRepo = vi.fn<(input: DeleteRepoInput) => Promise<void>>(() => Promise.resolve());
+    const onBackgroundError = vi.fn<(context: string, err: unknown) => void>();
+    const mismatchService = createProjectServiceForRecovery(
+      withTenantTransaction,
+      { createRepo: mismatchCreateRepo, deleteRepo: mismatchDeleteRepo },
+      onBackgroundError
+    );
+    const first = await mismatchService.createProject(ctx, mkReq(), command, opts);
+    if (first.replayed) throw new Error("fixture 首次创建应成功");
+    await mismatchService.patchProject(ctx, mkReq(), first.result.id, { autoAdvance: true });
+    await poisonCommittedIdempotencyAsRetryable(ctx, opts.idempotencyKey);
+    mismatchCreateRepo.mockClear();
+    mismatchDeleteRepo.mockClear();
+
+    await expect(mismatchService.createProject(ctx, mkReq(), command, opts)).rejects.toBeInstanceOf(
+      IdempotencyCommittedResultMismatchError
+    );
+    expect(onBackgroundError).toHaveBeenCalledOnce();
+    expect(onBackgroundError.mock.calls[0]?.[0]).toBe("idempotency.recoverCommittedResult");
+    expect(mismatchCreateRepo).not.toHaveBeenCalled();
+    expect(mismatchDeleteRepo).not.toHaveBeenCalled();
+    await expect(mismatchService.getProject(ctx, first.result.id)).resolves.toMatchObject({
+      autoAdvance: true
+    });
+
+    const replay = await mismatchService.createProject(ctx, mkReq(), command, opts);
+    expect(replay).toEqual({
+      replayed: true,
+      responseStatus: 500,
+      responseBody: { error_code: "system.unknown", params: {} }
+    });
+    expect(mismatchCreateRepo).not.toHaveBeenCalled();
+    expect(mismatchDeleteRepo).not.toHaveBeenCalled();
+    const rows = await client.system<{ status: string }[]>`
+      select status
+      from idempotency_keys
+      where tenant_id = ${ctx.tenantId}
+        and user_id = ${ctx.userId}
+        and idempotency_key = ${opts.idempotencyKey}
+    `;
+    expect(rows).toEqual([{ status: "failed_final" }]);
+  });
+
   it("#73 建仓成功后 tx2 失败 → 同 key 重试复用首次 project/default-volume/path，fake 中始终只有一个 repo", async () => {
     const ctx = await seedTenant();
     const opts = mkOpts("project.create");
@@ -219,8 +496,8 @@ describe("A.08 ProjectService 真 PG", () => {
     let transactionCalls = 0;
     const failTx2Once: WithTenantTransaction = (transactionCtx, fn) => {
       transactionCalls += 1;
-      // UoW 调用顺序：1=tx1 begin，2=tx2 业务写，3=tx3 markFailed。只在首次 tx2 开始前注入 PG 抖动。
-      if (transactionCalls === 2) {
+      // #94 后顺序：1=tx1 begin，2=恢复短事务(not_found)，3=tx2，4=失败 CAS。只在首次 tx2 前注入 PG 抖动。
+      if (transactionCalls === 3) {
         return Promise.reject(new Error("injected tx2 failure after repo creation"));
       }
       return withTenantTransaction(transactionCtx, fn);

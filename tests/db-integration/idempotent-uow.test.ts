@@ -214,6 +214,91 @@ describe("A.07 withIdempotentUnitOfWork 真 PG", () => {
     expect(await countChapters(ctx, projectId)).toBe(1);
   });
 
+  it("#94 tx2 服务端已提交但事务调用方收到错误 → 失败 CAS 重读 succeeded 并直接 replay", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const key = `chapter.create:${createUuidV7()}`;
+    const chapterId = createUuidV7();
+    const commitResponseError = new Error("injected connection loss after server commit");
+    let transactionCalls = 0;
+    const ambiguousCommitTransaction: WithTenantTransaction = async (transactionCtx, fn) => {
+      transactionCalls += 1;
+      const call = transactionCalls;
+      const result = await withTenantTransaction(transactionCtx, fn);
+      // 真实 transaction 已 resolve（即 COMMIT 完成）后才向 UoW 注入客户端侧错误，精确模拟 ambiguous commit。
+      if (call === 2) throw commitResponseError;
+      return result;
+    };
+    const ambiguousUow = createIdempotentUnitOfWork({
+      withTenantTransaction: ambiguousCommitTransaction
+    }).withIdempotentUnitOfWork;
+    const business = vi.fn(chapterFn(ctx, projectId, chapterId, 1, "已提交但响应断线"));
+
+    const recoveredCurrentCall = await ambiguousUow(ctx, makeOpts(key, HASH_A, chapterId), business);
+    expect(recoveredCurrentCall).toEqual({
+      replayed: true,
+      responseStatus: 201,
+      responseBody: { id: chapterId, chapter_number: 1, title: "已提交但响应断线" }
+    });
+    expect(business).toHaveBeenCalledOnce();
+    expect(await countChapters(ctx, projectId)).toBe(1);
+
+    const retryBusiness = vi.fn(chapterFn(ctx, projectId, createUuidV7(), 2, "不应执行"));
+    const retry = await ambiguousUow(ctx, makeOpts(key, HASH_A, chapterId), retryBusiness);
+    expect(retry).toEqual(recoveredCurrentCall);
+    expect(retryBusiness).not.toHaveBeenCalled();
+
+    const rows = await client.system<{ status: string; response_status: number | null }[]>`
+      select status, response_status
+      from idempotency_keys
+      where tenant_id = ${ctx.tenantId}
+        and user_id = ${ctx.userId}
+        and idempotency_key = ${key}
+    `;
+    expect(rows).toEqual([{ status: "succeeded", response_status: 201 }]);
+  });
+
+  it("#94 tx2 已提交后即使客户端侧错误被分类为 final，也不得补偿已成功的外部副作用", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const key = `chapter.create:${createUuidV7()}`;
+    const chapterId = createUuidV7();
+    let transactionCalls = 0;
+    const ambiguousFinalTransaction: WithTenantTransaction = async (transactionCtx, fn) => {
+      transactionCalls += 1;
+      const call = transactionCalls;
+      const result = await withTenantTransaction(transactionCtx, fn);
+      if (call === 2) {
+        throw new DomainError("chapter.number_conflict", { params: { chapter_number: 1 } });
+      }
+      return result;
+    };
+    const ambiguousUow = createIdempotentUnitOfWork({
+      withTenantTransaction: ambiguousFinalTransaction
+    }).withIdempotentUnitOfWork;
+    const externalEffect = vi.fn((): Promise<{ sha: string }> => Promise.resolve({ sha: "kept" }));
+    const compensate = vi.fn<CompensateEffectFn<{ sha: string }>>(() => Promise.resolve());
+    const opts: IdempotentUowOptions<ChapterRecord, { sha: string }> = {
+      ...makeOpts(key, HASH_A, chapterId),
+      externalEffect,
+      compensateExternalEffect: compensate
+    };
+
+    const outcome = await ambiguousUow(
+      ctx,
+      opts,
+      chapterFn(ctx, projectId, chapterId, 1, "终态成功不可补偿")
+    );
+    expect(outcome).toEqual({
+      replayed: true,
+      responseStatus: 201,
+      responseBody: { id: chapterId, chapter_number: 1, title: "终态成功不可补偿" }
+    });
+    expect(externalEffect).toHaveBeenCalledOnce();
+    expect(compensate).not.toHaveBeenCalled();
+    expect(await countChapters(ctx, projectId)).toBe(1);
+  });
+
   it("同 key 不同 request_hash → IdempotencyConflictError（不执行业务）", async () => {
     const ctx = await seedTenant();
     const projectId = await seedProject(ctx);

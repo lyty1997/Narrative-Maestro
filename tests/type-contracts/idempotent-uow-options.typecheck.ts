@@ -47,6 +47,7 @@ const legalWithContext: IdempotentUowOptions<Snap, Sha, RecoveryContext> = {
     initialValue: { id: "stable" },
     decode: () => ({ id: "stable" })
   },
+  recoverCommittedResult: () => Promise.resolve({ kind: "not_found" }),
   externalEffect: (_ctx, operationContext) => Promise.resolve({ sha: operationContext.id })
 };
 
@@ -74,6 +75,13 @@ const illegalContextWithoutEffect: IdempotentUowOptions<Snap, undefined, Recover
   }
 };
 
+const illegalRecoveryWithoutContext: IdempotentUowOptions<Snap, Sha> = {
+  ...skeleton,
+  externalEffect: () => Promise.resolve({ sha: "x" }),
+  // @ts-expect-error #94：没有稳定 operationContext 时不得注册已提交结果恢复器。
+  recoverCommittedResult: () => Promise.resolve({ kind: "not_found" })
+};
+
 // 防止 lint 将编译期样本判为未使用；这里没有运行时测试或行为断言。
 void [
   legalNoEffect,
@@ -82,5 +90,6 @@ void [
   illegalMissingEffect,
   illegalUnexpectedEffect,
   illegalMissingContext,
-  illegalContextWithoutEffect
+  illegalContextWithoutEffect,
+  illegalRecoveryWithoutContext
 ];

@@ -3137,3 +3137,21 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **验证**：`pnpm verify` 全绿（24 files / 300 tests；docs、Prettier、TypeScript、ESLint、Vitest 均通过）；`pnpm test:db` 真 PostgreSQL + 配置启用的真 Gitea E2E 全绿（10 files / 155 tests）；Gitea 客户端定向 34/34；AST 静态扫描确认唯一条件 skip 仍是显式依赖环境的真 Gitea E2E 门禁，当前环境实际执行而未跳过。
 
 **边界**：本轮只清理测试资产并强化断言，不改变生产代码、接口、数据模型、外部状态或安全边界；未发现需保留为后续任务的已知空转用例。
+
+### 2026-07-18 | #86 PostgreSQL text/jsonb NUL 入站边界
+
+**完成内容**：按已确认设计新增共享 `PostgresTextSchema`，在 API schema 层统一拒绝 PostgreSQL `text` / `jsonb` 无法表示的 U+0000；bounded JSON 递归检查所有层级的 object key、字符串值与数组字符串元素。Project 与 Rule create/patch 全部覆盖，并同步封住审计发现的 Chapter title、L2 草稿、模型名、publish/revert commit message 与 Git ref 入站路径；cursor 改为复用同一共享边界。非法请求稳定返回 `request.validation_failed`，不进入 service、幂等 UoW 或 Gitea。
+
+**验证**：`pnpm verify` 全绿（25 files / 308 tests）；`pnpm test:db` 真 PostgreSQL + 配置启用的真 Gitea E2E 全绿（10 files / 156 tests）；定向共享/API 回归 4 files / 102 tests。真库用例确认 NUL 建项目请求返回 400、`idempotency_keys` 0 行、projects 0 行、fake Gitea create/delete 均 0 次。
+
+**边界**：未触碰真实生产接口、账户、隐私或资金；GitHub issue 在改动提交并推送前保持打开。
+
+### 2026-07-18 | #94 tx2 歧义提交与 poisoned 幂等记录恢复
+
+**完成内容**：幂等成功、可重试失败与终态失败全部收紧为仅允许从 `processing` CAS；失败 CAS 未命中时在同一事务锁定重读，若发现 `succeeded` / `failed_final` 则返回原持久化快照，UoW 直接 replay，不再用迟到失败覆写终态，也不执行外部补偿。新增带稳定 `operation_context` 的 `recoverCommittedResult` 类型边界：恢复器只读并严格核验已提交业务结果，命中后由 UoW 在同一短事务补回成功快照；确定性不匹配冻结 final `system.unknown` 并告警，普通查询故障仍保持 retryable。
+
+**Project 恢复证明**：`project.create` 在任何 Gitea 调用前核验 context 指向的项目、指定默认卷及 `project.created` / `volume.created` 两条事件；项目初始命令字段、空配置、CNY、Git 路径、未删除状态、默认卷全部字段、事件 stream/revision/actor/entity/payload/trace 与同事务时间均须精确一致。历史 poisoned 行完全匹配时原子恢复 `succeeded`，不再建仓、重插项目/卷或追加事件；主资源存在但任一证据不匹配时不调用或删除 Gitea、不改业务行，冻结 500 交人工对账；主资源不存在才继续原 create-or-get 流程。
+
+**验证**：`pnpm verify` 全绿（25 files / 308 tests；文档、Prettier、TypeScript、ESLint、Vitest 全通过）；`pnpm test:db` 真 PostgreSQL + 配置启用的本地真 Gitea E2E 全绿（10 files / 163 tests）。故障注入在真实 PG transaction resolve/COMMIT 后才向调用方抛错，确认当前请求 replay success、后续同 key 直接 replay，Gitea 仓、项目、默认卷及两条事件均只创建一次；另覆盖 final 分类时禁止补偿、历史 poisoned 精确恢复、不匹配冻结、两种终态不可逆与迟到成功拒绝。
+
+**边界**：未批量迁移或猜测修复历史 poisoned 行；只在用户同 key 重试时按完整审计证据恢复。未触碰真实生产接口、账户、隐私或资金；真实外部调用仅限本地开发 Gitea 测试资源并由套件清理。GitHub issue 在改动提交并推送前保持打开。

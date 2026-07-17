@@ -263,6 +263,26 @@ describe("A.08 业务路由", () => {
     expect(body).toMatchObject({ error_code: "request.idempotency_required" });
   });
 
+  it("#86 POST /projects 标题含 NUL → 400，且不进入 service/UoW/Gitea", async () => {
+    const createProject = vi.fn<ProjectService["createProject"]>(() =>
+      Promise.reject(new Error("NUL 应在 API schema 边界被拒绝"))
+    );
+    const app = buildApp({ project: { createProject } });
+    const res = await app.request("/api/v1/projects", {
+      method: "POST",
+      headers: writeHeaders(`project.create:${PROJECT_ID}`),
+      body: JSON.stringify({
+        title: "坏\u0000标题",
+        template_id: "xuanhuan",
+        guidance_level: "balanced",
+        auto_advance: false
+      })
+    });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error_code: "request.validation_failed" });
+    expect(createProject).not.toHaveBeenCalled();
+  });
+
   it("POST /projects 幂等键 scope 与 operation_type 不一致 → 400 request.invalid_idempotency_key", async () => {
     const app = buildApp();
     const res = await app.request("/api/v1/projects", {
@@ -489,6 +509,21 @@ describe("A.08 业务路由", () => {
     expect(res.status).toBe(200);
     const body: unknown = await res.json();
     expect(body).toMatchObject({ data: { title: "新名" } });
+  });
+
+  it("#86 PATCH /projects/{id} JSONB 字符串值含 NUL → 400，且不进入 service", async () => {
+    const patchProject = vi.fn<ProjectService["patchProject"]>(() =>
+      Promise.reject(new Error("NUL 应在 API schema 边界被拒绝"))
+    );
+    const app = buildApp({ project: { patchProject } });
+    const res = await app.request(`/api/v1/projects/${PROJECT_ID}`, {
+      method: "PATCH",
+      headers: writeHeaders(),
+      body: JSON.stringify({ model_preferences: { nested: { value: "坏\u0000值" } } })
+    });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error_code: "request.validation_failed" });
+    expect(patchProject).not.toHaveBeenCalled();
   });
 
   it("PATCH /projects/{id} 改名冲突 → 409 project.title_conflict + title params", async () => {
@@ -1255,6 +1290,25 @@ describe("A.08 业务路由", () => {
     expect(await res.json()).toMatchObject({ error_code: "request.idempotency_required" });
   });
 
+  it("#86 POST /projects/{id}/rules JSONB key 含 NUL → 400，且不进入 service/UoW", async () => {
+    const createRule = vi.fn<RuleService["createRule"]>(() =>
+      Promise.reject(new Error("NUL 应在 API schema 边界被拒绝"))
+    );
+    const app = buildApp({ rule: { createRule } });
+    const res = await app.request(`/api/v1/projects/${PROJECT_ID}/rules`, {
+      method: "POST",
+      headers: writeHeaders(`rule.create:${RULE_ID}`),
+      body: JSON.stringify({
+        chapter_number: 1,
+        detailed_outline: "",
+        writing_constraints: { ["坏\u0000键"]: true }
+      })
+    });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error_code: "request.validation_failed" });
+    expect(createRule).not.toHaveBeenCalled();
+  });
+
   it("POST /projects/{id}/rules 重放命中 → 复用首次 201 快照", async () => {
     const snapshot = {
       id: RULE_ID,
@@ -1356,6 +1410,21 @@ describe("A.08 业务路由", () => {
     expect(await res.json()).toMatchObject({
       data: { id: RULE_ID, detailed_outline: "新细纲", revision: 2 }
     });
+  });
+
+  it("#86 PATCH /rules/{id} detailed_outline 含 NUL → 400，且不进入 service", async () => {
+    const patchRule = vi.fn<RuleService["patchRule"]>(() =>
+      Promise.reject(new Error("NUL 应在 API schema 边界被拒绝"))
+    );
+    const app = buildApp({ rule: { patchRule } });
+    const res = await app.request(`/api/v1/rules/${RULE_ID}`, {
+      method: "PATCH",
+      headers: writeHeaders(),
+      body: JSON.stringify({ revision: 1, detailed_outline: "坏\u0000细纲" })
+    });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error_code: "request.validation_failed" });
+    expect(patchRule).not.toHaveBeenCalled();
   });
 
   it("PATCH /rules/{id} revision 冲突 → 409 + 完整 RuleResource current", async () => {

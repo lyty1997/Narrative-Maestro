@@ -14,10 +14,12 @@ import { createUuidV7 } from "@narrative-maestro/shared";
 
 import { idempotencyKeys } from "../../db/schema.ts";
 import type { DbTransaction } from "../../db/transaction.ts";
+import { IdempotencyStateTransitionError } from "../../errors.ts";
 import type {
   IdempotencyBeginInput,
   IdempotencyBeginResult,
   IdempotencyFailureInput,
+  IdempotencyFailureTransitionResult,
   IdempotencyRepository,
   IdempotencySuccessInput
 } from "../idempotency-repository.ts";
@@ -69,22 +71,32 @@ export class PgIdempotencyRepository implements IdempotencyRepository {
     };
     if (input.resourceType !== undefined) set.resourceType = input.resourceType;
     if (input.resourceId !== undefined) set.resourceId = input.resourceId;
-    await this.tx.update(idempotencyKeys).set(set).where(eq(idempotencyKeys.id, input.id));
+    const rows = await this.tx
+      .update(idempotencyKeys)
+      .set(set)
+      .where(and(eq(idempotencyKeys.id, input.id), eq(idempotencyKeys.status, "processing")))
+      .returning({ id: idempotencyKeys.id });
+    if (rows[0] !== undefined) return;
+
+    // 迟到成功不得覆盖 succeeded / failed_final；也不能把「行缺失 / 非法非终态」静默当成功。
+    // 重读放在同一事务并持锁，给诊断与 UoW 后续失败 CAS 一个确定状态。
+    const current = await this.lockById(input.id);
+    throw new IdempotencyStateTransitionError("processing -> succeeded", input.id, current?.status ?? null);
   }
 
-  async markFailedRetryable(input: IdempotencyFailureInput): Promise<void> {
-    await this.markFailed(input, "failed_retryable");
+  async markFailedRetryable(input: IdempotencyFailureInput): Promise<IdempotencyFailureTransitionResult> {
+    return this.markFailed(input, "failed_retryable");
   }
 
-  async markFailedFinal(input: IdempotencyFailureInput): Promise<void> {
-    await this.markFailed(input, "failed_final");
+  async markFailedFinal(input: IdempotencyFailureInput): Promise<IdempotencyFailureTransitionResult> {
+    return this.markFailed(input, "failed_final");
   }
 
   private async markFailed(
     input: IdempotencyFailureInput,
     status: "failed_retryable" | "failed_final"
-  ): Promise<void> {
-    await this.tx
+  ): Promise<IdempotencyFailureTransitionResult> {
+    const rows = await this.tx
       .update(idempotencyKeys)
       .set({
         status,
@@ -93,7 +105,45 @@ export class PgIdempotencyRepository implements IdempotencyRepository {
         errorCode: input.errorCode,
         updatedAt: new Date()
       })
-      .where(eq(idempotencyKeys.id, input.id));
+      .where(and(eq(idempotencyKeys.id, input.id), eq(idempotencyKeys.status, "processing")))
+      .returning({ id: idempotencyKeys.id });
+    if (rows[0] !== undefined) return { kind: "marked" };
+
+    // commit/连接错误不等于服务端回滚。CAS 未命中时同事务重读：若 tx2 实际已提交 succeeded，或别的
+    // 确定路径已写 failed_final，交给 UoW 直接 replay；任何其它状态都不是合法的迟到失败目标。
+    const current = await this.lockById(input.id);
+    if (current === null) {
+      throw new IdempotencyStateTransitionError(`processing -> ${status}`, input.id, null);
+    }
+    if (current.status === "succeeded") {
+      if (current.responseStatus === null) {
+        throw new IdempotencyStateTransitionError(
+          `processing -> ${status}（既有 succeeded 缺 response_status）`,
+          input.id,
+          current.status
+        );
+      }
+      return {
+        kind: "already_succeeded",
+        responseStatus: current.responseStatus,
+        responseBody: current.responseBody
+      };
+    }
+    if (current.status === "failed_final") {
+      if (current.responseStatus === null) {
+        throw new IdempotencyStateTransitionError(
+          `processing -> ${status}（既有 failed_final 缺 response_status）`,
+          input.id,
+          current.status
+        );
+      }
+      return {
+        kind: "already_failed_final",
+        responseStatus: current.responseStatus,
+        responseBody: current.responseBody
+      };
+    }
+    throw new IdempotencyStateTransitionError(`processing -> ${status}`, input.id, current.status);
   }
 
   // SELECT ... FOR UPDATE：锁住同 key 行，使并发 begin 串行化（第二个阻塞到第一个事务提交）。
@@ -109,6 +159,16 @@ export class PgIdempotencyRepository implements IdempotencyRepository {
           eq(idempotencyKeys.idempotencyKey, input.idempotencyKey)
         )
       )
+      .limit(1)
+      .for("update");
+    return rows[0] ?? null;
+  }
+
+  private async lockById(id: string): Promise<IdempotencyRow | null> {
+    const rows = await this.tx
+      .select()
+      .from(idempotencyKeys)
+      .where(eq(idempotencyKeys.id, id))
       .limit(1)
       .for("update");
     return rows[0] ?? null;

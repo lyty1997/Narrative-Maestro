@@ -22,6 +22,7 @@ import {
   UuidSchema
 } from "./common.ts";
 import { createBoundedJsonObjectSchema } from "./json-object.ts";
+import { PostgresTextSchema } from "./postgres.ts";
 
 // 出站 JSONB 只验证 object 形状；入站另用有字节/深度/JSON 值边界的 schema，避免把越界对象写进 PG。
 const JsonObjectSchema = z.record(z.string(), z.unknown());
@@ -30,7 +31,7 @@ const ProjectConfigSchema = createBoundedJsonObjectSchema(16 * 1024);
 // POST /api/v1/projects 入站。
 export const ProjectCreateRequestSchema = z
   .object({
-    title: z.string().trim().min(1).max(80),
+    title: PostgresTextSchema.trim().min(1).max(80),
     template_id: TemplateIdSchema,
     guidance_level: GuidanceLevelSchema,
     auto_advance: z.boolean(),
@@ -43,7 +44,7 @@ export type ProjectCreateRequest = z.infer<typeof ProjectCreateRequestSchema>;
 // PATCH /api/v1/projects/{id} 入站（字段级 PATCH，全部可选）。
 export const ProjectPatchRequestSchema = z
   .object({
-    title: z.string().trim().min(1).max(80).optional(),
+    title: PostgresTextSchema.trim().min(1).max(80).optional(),
     guidance_level: GuidanceLevelSchema.optional(),
     auto_advance: z.boolean().optional(),
     // 同 create：上限 300_000_000 microunits（¥300，data-model §149）。

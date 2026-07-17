@@ -11,11 +11,12 @@
 import { z } from "zod";
 
 import { ChapterStatusSchema, DraftSubstateSchema, IsoDateSchema, UuidSchema } from "./common.ts";
+import { PostgresTextSchema } from "./postgres.ts";
 
 // revision / draft_revision：PostgreSQL integer 正数范围（§1.5.1）。
 const RevisionSchema = z.number().int().min(1).max(2_147_483_647);
 // git_ref / sha：7-64 字符，hex 前缀或完整 SHA（§1.5.1）。
-const GitRefSchema = z.string().min(7).max(64);
+const GitRefSchema = PostgresTextSchema.min(7).max(64);
 
 // ── 审核 ──────────────────────────────────────────────────────────────────
 export const ReviewReportSummarySchema = z.object({
@@ -74,7 +75,7 @@ export type ChapterSummary = z.infer<typeof ChapterSummarySchema>;
 export const ChapterCreateRequestSchema = z
   .object({
     chapter_number: z.number().int().min(1).max(100_000),
-    title: z.string().trim().min(1).max(120),
+    title: PostgresTextSchema.trim().min(1).max(120),
     volume_id: UuidSchema.nullable().optional(),
     rule_id: UuidSchema.nullable().optional()
   })
@@ -99,7 +100,7 @@ export type ChapterDetailQuery = z.infer<typeof ChapterDetailQuerySchema>;
 // ── L2 草稿保存（draft_revision 乐观锁）──────────────────────────────────────
 export const DraftPatchRequestSchema = z
   .object({
-    draft_content_temp: z.string().max(500_000),
+    draft_content_temp: PostgresTextSchema.max(500_000),
     draft_revision: RevisionSchema,
     draft_session_id: UuidSchema,
     client_updated_at: IsoDateSchema
@@ -120,7 +121,7 @@ export const ChapterGenerateRequestSchema = z
   .object({
     chapter_revision: RevisionSchema,
     rule_id: UuidSchema.nullable().optional(),
-    model_override: z.string().nullable().optional()
+    model_override: PostgresTextSchema.nullable().optional()
   })
   .strict();
 export type ChapterGenerateRequest = z.infer<typeof ChapterGenerateRequestSchema>;
@@ -131,7 +132,7 @@ export const ChapterPublishRequestSchema = z
     chapter_revision: RevisionSchema,
     draft_revision: RevisionSchema,
     base_git_ref: GitRefSchema.nullable(),
-    commit_message: z.string().trim().min(1).max(160),
+    commit_message: PostgresTextSchema.trim().min(1).max(160),
     submit_for_review: z.boolean()
   })
   .strict();
@@ -141,7 +142,7 @@ export const ChapterRevertRequestSchema = z
   .object({
     chapter_revision: RevisionSchema,
     target_sha: GitRefSchema,
-    commit_message: z.string().trim().min(1).max(160),
+    commit_message: PostgresTextSchema.trim().min(1).max(160),
     submit_for_review: z.boolean()
   })
   .strict();

@@ -183,6 +183,8 @@ M1 默认 cursor pagination；禁止 offset pagination 暴露给前端，避免�
 
 本节是 `packages/shared/src/api/*` zod schema 的字段级基线。数据库字段可以更宽，但 API 入站先按这里限制，避免大对象、超长文本或异常 JSON 直接打到 service / DB。
 
+**PostgreSQL 可表示性硬边界**：凡是可能写入 PostgreSQL `text`，或进入 `json` / `jsonb` 的 object key、字符串值，都必须在共享 zod 边界递归拒绝 U+0000（NUL）。实现统一复用 `PostgresTextSchema`，JSON object schema 同时检查所有层级的 key 与字符串值；命中时返回 `request.validation_failed`（400）。该校验必须发生在 service、幂等 UoW 与 Gitea 等外部副作用之前，因此非法请求不得创建 / reclaim 幂等记录，也不得调用外部服务。此规则覆盖当前 Project / Chapter / Rule 写入 DTO，并作为后续所有 PG 文本 / JSONB 入站字段的默认基线；仅出站字段不重复承担入站防线。
+
 #### 1.5.1 通用标量
 
 | 类型 / 字段 | M1 约束 | 说明 |
@@ -225,7 +227,7 @@ M1 默认 cursor pagination；禁止 offset pagination 暴露给前端，避免�
 | `RuleCreateRequest.writing_constraints` / `RulePatchRequest.writing_constraints` | JSON object；序列化后不超过 32KB | 写作约束；create 缺省为 `{}` |
 | `RuleCreateRequest.hook_design` / `RulePatchRequest.hook_design` | JSON object；序列化后不超过 16KB | 章节钩子设计；create 缺省为 `{}` |
 
-JSON object 入站必须拒绝 `null`、array 顶层、循环结构（JSON 本身不支持但测试要覆盖）、超过 20 层嵌套的对象。未知字段默认拒绝；确需透传的配置对象用 zod `.passthrough()`，但只允许在上述 JSONB 字段内使用。
+JSON object 入站必须拒绝 `null`、array 顶层、循环结构（JSON 本身不支持但测试要覆盖）、超过 20 层嵌套的对象，以及任意层级 object key / 字符串值中的 U+0000。未知字段默认拒绝；确需透传的配置对象用 zod `.passthrough()`，但只允许在上述 JSONB 字段内使用。
 
 ### 1.5.4 JSON 请求体解析前硬上限（#77）
 

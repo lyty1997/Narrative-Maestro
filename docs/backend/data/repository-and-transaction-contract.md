@@ -398,11 +398,16 @@ type IdempotencyBeginResult =
   | { kind: "in_progress" }
   | { kind: "conflict" };
 
+type IdempotencyFailureTransitionResult =
+  | { kind: "marked" }
+  | { kind: "already_succeeded"; responseStatus: number; responseBody: unknown }
+  | { kind: "already_failed_final"; responseStatus: number; responseBody: unknown };
+
 interface IdempotencyRepository {
   begin(input: IdempotencyBeginInput): Promise<IdempotencyBeginResult>;
   markSucceeded(input: IdempotencySuccessInput): Promise<void>;
-  markFailedRetryable(input: IdempotencyFailureInput): Promise<void>;
-  markFailedFinal(input: IdempotencyFailureInput): Promise<void>;
+  markFailedRetryable(input: IdempotencyFailureInput): Promise<IdempotencyFailureTransitionResult>;
+  markFailedFinal(input: IdempotencyFailureInput): Promise<IdempotencyFailureTransitionResult>;
 }
 ```
 
@@ -416,6 +421,7 @@ interface IdempotencyRepository {
 - 已存在且 `failed_final`：replay 复现首次冻结的错误 payload + status；`ConflictErrorCode` 的 payload 含 `current`，meta 用当次请求。
 - 新记录可由 `begin` 同步保存服务端生成的 `operation_context`；已存在同 key+hash 的记录无论 processing reclaim 或 failed_retryable reclaim，都必须返回首次值并忽略本次候选值，绝不覆盖。hash 冲突先于 context 使用判定。
 - `operation_context` 只用于恢复外部副作用所需的稳定身份，必须经 operation 专属严格 decoder 校验。需要 context 的 started/reclaim 行若值缺失或损坏，UoW 以确定性内部错误响亮上报并落 final `system.unknown`，不得按普通未知错误归为 retryable 形成重试风暴。
+- 终态不可逆：`markSucceeded` / `markFailedRetryable` / `markFailedFinal` 都只能以 CAS 从 `processing` 转移；`succeeded` / `failed_final` 不得被任何失败回写、迟到成功或 reclaim 覆盖。`failed_retryable → processing` 只允许由持有 `FOR UPDATE` 行锁的 `begin/reclaim` 执行。CAS 未命中时必须在同一事务重读并区分既有终态；行缺失或仍为其它非终态属于持久化不变量错误，必须响亮失败，不能静默当作已写成功。
 
 M1 processing 超时默认 15 分钟；`writer.generate` 可设 60 分钟。超时后同 key + 同 hash 可由 service 把记录重新置为 `processing` 并重试。
 
@@ -460,13 +466,16 @@ const outcome = await withIdempotentUnitOfWork(
 
 **职责切分（UoW vs Service）**：idempotency 的 `begin` / replay / conflict 判定 / `markSucceeded` / `markFailed` 状态机由 `withIdempotentUnitOfWork` 这个**统一 helper** 拥有，不在每个 service 方法里重复实现；Service Facade 的回调**只**承载业务校验 + Repository 写 + `eventStore.append`。这样 N 个 service 不再各抄一遍幂等样板，幂等与事务边界收敛到一处。
 
-**三事务结构 + opts 语义 + replay 一致性（A.07 落地）**：
+**分段事务结构 + opts 语义 + replay 一致性（A.07 落地）**：
 
-- **事务切分**：① `begin` 独立短事务提交（使 `processing` 标记 / 失败终态能在业务回滚后存活）→ ② 业务写 + `append` + `markSucceeded` 同一事务原子（即上文 tx2）→ ③ 业务回调抛错时另起事务 `markFailedFinal`（确定性业务拒绝，携完整错误 payload）/ `markFailedRetryable`（未预期错误）。进程在 ②③ 之间崩溃则 `processing` 行留到 `expiresAt` 超时，由后续重试 reclaim。
+- **事务切分**：① `begin` 独立短事务提交（使 `processing` 标记 / 失败终态能在业务回滚后存活）→ ② 可选的已提交结果恢复短事务（只对带稳定 `operation_context` 且提供 `recoverCommittedResult` 的操作启用）→ ③ 业务写 + `append` + `markSucceeded` 同一事务原子（即 tx2）→ ④ 业务回调抛错时另起事务 CAS `markFailedFinal`（确定性业务拒绝，携完整错误 payload）/ `markFailedRetryable`（未预期错误）。进程在 tx2 与失败记录之间崩溃则 `processing` 行留到 `expiresAt` 超时，由后续重试 reclaim。
 - **opts 字段**：`successStatus`（业务成功语义状态，create=201 / 其余=200）、`resourceType` / `resourceIdOf(result)`（从 tx2 实际结果提取成功主资源 ID，避免 reclaim 或无变化短路把本次未使用的预生成 ID 写入审计列）、`toSnapshot(result)`（domain → 可持久化 JSON 快照的纯函数；A.08 注入 domain→wire 资源映射，使快照 JSON-safe，core 不 import wire DTO）。`resourceIdOf` 与 `toSnapshot` 都是无 IO 的确定性投影；抛错按映射缺陷 fail closed 为 final `system.unknown`。
 - **可恢复 operation context（#73）**：需要在外部副作用前稳定服务端身份的操作可额外提供 `operationContext={ initialValue, decode }`。tx1 新建行时持久化 `initialValue`；reclaim 返回首次值；UoW 只把经 `decode` 验证后的 context 传给 `externalEffect`。无此需求的纯 PG 写和 chapter publish/revert 省略该选项，行为不变。context 不是 request_hash 的一部分——它是同一用户意图的服务端执行身份，而非客户端命令字段。
-- **`toSnapshot` 失败分类（#8）**：`toSnapshot` 在 tx2 内 `markSucceeded` 前调用，落在「决定 tx2 成败」的事务边界内——这是**刻意的**，`markSucceeded` 必须与业务写 + `append` 原子（否则出现「有成功标记但快照无效」或反之的中间态）。契约既约定它是**纯函数**（无 IO、确定性），其抛错必属**确定性映射 bug**（意外 null / 不可序列化字段 / mapper 自身缺陷），**重试必再抛**。故 UoW **不**把它归入上条 ③ 的「未预期错误 → `failed_retryable`」（那会造成「本应成功的写被回滚 + 确定性 bug 被判可重试」的重试风暴），而是：① 抛出前经 `onBackgroundError("idempotency.toSnapshot", err)` **响亮上报**（不埋雷）；② tx2 照常回滚（拿不到有效快照就不留半成品成功行）；③ 落 **`failed_final`**（同 key 后续 replay 原失败，不占 key 重试）；④ 对外仍以 `system.unknown` / 500 呈现，绝不泄露内部映射细节。core 内以独立错误类 `SnapshotSerializationError` 承载（不是 `DomainError` 的「业务拒绝」，而是内部序列化缺陷的确定性子类）。
+- **已提交结果恢复（#94）**：需要处理历史 poisoned retryable 的操作可在稳定 context 上额外提供 `recoverCommittedResult(tx, context)`，返回 `{ kind:"not_found" }` 或 `{ kind:"recovered", result }`。它在 externalEffect 前的短事务运行，只允许读取并严格验证该 context 对应的业务结果，不自行写幂等状态或调用外部系统；命中时由 UoW 在同一事务完成 `resourceIdOf`、`toSnapshot` 与 CAS `markSucceeded`，随后以 replay outcome 返回，不执行 externalEffect / tx2 业务回调。恢复器发现“主资源存在但组成、事件或命令字段不匹配”时必须抛确定性恢复不变量错误，UoW 冻结 final 500；因为此时外部钩子尚未运行，不做补偿。普通查询抖动仍按 retryable 分类。
+- **`toSnapshot` 失败分类（#8）**：`toSnapshot` 在 tx2 内 `markSucceeded` 前调用，落在「决定 tx2 成败」的事务边界内——这是**刻意的**，`markSucceeded` 必须与业务写 + `append` 原子（否则出现「有成功标记但快照无效」或反之的中间态）。契约既约定它是**纯函数**（无 IO、确定性），其抛错必属**确定性映射 bug**（意外 null / 不可序列化字段 / mapper 自身缺陷），**重试必再抛**。故 UoW **不**把它归入普通「未预期错误 → `failed_retryable`」（那会造成「本应成功的写被回滚 + 确定性 bug 被判可重试」的重试风暴），而是：① 抛出前经 `onBackgroundError("idempotency.toSnapshot", err)` **响亮上报**（不埋雷）；② tx2 照常回滚（拿不到有效快照就不留半成品成功行）；③ 落 **`failed_final`**（同 key 后续 replay 原失败，不占 key 重试）；④ 对外仍以 `system.unknown` / 500 呈现，绝不泄露内部映射细节。core 内以独立错误类 `SnapshotSerializationError` 承载（不是 `DomainError` 的「业务拒绝」，而是内部序列化缺陷的确定性子类）。
 - **replay 一致性**：复现的是**业务 payload + status 语义**，`meta.request_id` / `trace_id` 用当次 replay 请求。失败快照通常为 `{ error_code, params }`；`ConflictDomainError` 为 `{ error_code, params, current }`。UoW 须先识别该专用错误；普通 Domain/Repository 冲突码一律 final 500 fail closed。
+
+**tx2 ambiguous commit（#94）**：事务执行器抛出 commit/连接错误并不能证明服务端已回滚。UoW 捕获 tx2 异常后照常尝试失败 CAS：若 `processing → failed_*` 成功，按原失败分类继续；若 CAS 未命中且同事务重读为 `succeeded` / `failed_final`，说明终态已经由另一已提交事务决定，必须直接返回该持久化 replay，且不得执行补偿。这样“服务端已提交、客户端只收到断线”的当前请求可自愈为 replay success；即使响应再次丢失，下一次同 key 也由 `begin` 直接 replay，绝不重跑外部副作用。不得仅凭异常类型猜测 commit 结果，也不得用 tx3 把终态降级。
 
 ### 7.3 跨存储写操作
 
@@ -542,12 +551,17 @@ interface CommandContext {
 
 职责（idempotency 状态机由 `withIdempotentUnitOfWork` 承担，本方法不手动 begin / mark；见 §7.2 / §7.3 职责切分）：
 
+0. HTTP 边界必须先按 `m1-api-contract §1.5` 校验 PostgreSQL 可表示性：Project title 及配置 JSON 的所有 key / 字符串值不得含 U+0000。校验失败直接返回 `request.validation_failed`，不得进入本 service、创建幂等行或调用 Gitea。Rule / Chapter 等其它 PG `text` / `jsonb` 写入口遵循同一顺序。
+
 1. 计算 `requestHash`，并生成本次候选 `ProjectCreateOperationContextV1 = { v:1, project_id:UUIDv7, default_volume_id:UUIDv7 }`；`git_repo_path = repos/{project_id}` 只从 context 推导。
-2. 调 `withIdempotentUnitOfWork(ctx, opts, fn)`；`opts` 固定 `operationContext={ initialValue:candidate, decode:strictV1 }`、`successStatus=201`、`resourceType="project"`、`resourceIdOf=(project)=>project.id`、`toSnapshot`。tx1 对新 key 保存候选 context；failed_retryable / 过期 processing reclaim 则返回首次 context，忽略本次候选。
-3. UoW `externalEffect(ctx, persistedContext)`（tx1 提交后、tx2 前）执行 ① 用持久化 `project_id` 推导 path 并 `gitRepoProvisioner.createRepo`；成功后把同一 identity 作为 effect 交给 tx2。tx2 回调按序 ② `insertProject` → ③ 用持久化 `default_volume_id` 执行 `insertVolume`（`volume_number=1`、`title=第一卷`、`chapter_range=[1,100001)`）→ ④ append `project.created` 与 `volume.created`。`markSucceeded` 在同一 tx2 由 UoW 完成；默认卷失败必须连项目一起回滚。（A.11-P1 把建仓从 tx2 内上移到钩子，见 `chapter-publish-spec §3.4`。）
-4. 返回 `IdempotentOutcome<ProjectRecord>`；apps/api 据 `replayed` 分流（首次 domain→wire 映射剔除内部 `git_repo_path`，重放直接用 snapshot）。
+2. 调 `withIdempotentUnitOfWork(ctx, opts, fn)`；`opts` 固定 `operationContext={ initialValue:candidate, decode:strictV1 }`、`recoverCommittedResult`、`successStatus=201`、`resourceType="project"`、`resourceIdOf=(project)=>project.id`、`toSnapshot`。tx1 对新 key 保存候选 context；failed_retryable / 过期 processing reclaim 则返回首次 context，忽略本次候选。
+3. `recoverCommittedResult` 在任何 Gitea 调用前按 context 查询项目、指定默认卷及两条创建事件。只有项目仍是该命令创建后的原始字段集（含 title/template/guidance/auto/cost/初始 status/空配置/CNY/git path/未删除）、默认卷 ID 与全部默认字段一致、`project.created` / `volume.created` 事件 identity 与 payload 一致时才返回 recovered；这利用“外部建仓成功先于 tx2 原子提交”的顺序证明该仓已由首次执行建立。恢复命中由 UoW 原子补回 `succeeded` 快照并直接 replay，不再调用 Gitea、不重插业务行或事件。
+4. 未发现已提交结果时，UoW `externalEffect(ctx, persistedContext)`（tx1 提交后、tx2 前）执行 ① 用持久化 `project_id` 推导 path 并 `gitRepoProvisioner.createRepo`；成功后把同一 identity 作为 effect 交给 tx2。tx2 回调按序 ② `insertProject` → ③ 用持久化 `default_volume_id` 执行 `insertVolume`（`volume_number=1`、`title=第一卷`、`chapter_range=[1,100001)`）→ ④ append `project.created` 与 `volume.created`。`markSucceeded` 在同一 tx2 由 UoW 完成；默认卷失败必须连项目一起回滚。（A.11-P1 把建仓从 tx2 内上移到钩子，见 `chapter-publish-spec §3.4`。）
+5. 返回 `IdempotentOutcome<ProjectRecord>`；apps/api 据 `replayed` 分流（首次 domain→wire 映射剔除内部 `git_repo_path`，重放直接用 snapshot）。
 
 **跨存储顺序与幂等（§1.3b / §7.3）**：tx1（begin）先原子持久化 `processing + operation_context`，再执行建仓，满足“先保存可恢复意图身份、再做副作用”。钩子建仓成功后若 tx2 失败回滚，**retryable** reclaim 必须恢复同一 `project_id/default_volume_id`，因此 `createRepo` create-or-get 只会命中同一 path；即使 Gitea 已建仓但响应在网络中丢失，下一次仍不会换 path。**final** 失败（如 `title_conflict`）由 `compensateExternalEffect` 使用同一持久化 identity best-effort `deleteRepo`。历史 started/retryable 行没有合法 context 时无法证明旧副作用对应哪个 path，必须 final 500 + 告警，交孤儿仓对账，不能用新身份“猜测恢复”。
+
+**已有 poisoned `failed_retryable`（#94）**：不做全表 migration 猜测成功，因为失败回写可能已覆盖原成功快照，且项目可能在此后被修改或软删。用户以同 key 重试时走上述精确恢复；完全匹配则补回成功终态。主资源存在但字段、默认卷或创建事件任一不匹配时冻结 final `system.unknown` 并告警，不调用 / 删除 Gitea、不改业务行，交人工对账后按审计证据修复幂等记录；主资源不存在则仍按正常 retryable reclaim 继续同 identity 的 create-or-get + tx2。
 
 **唯一冲突**：同租户未删除项目 `title` 唯一由 `projects_tenant_title_active_idx` 强制。`insertProject` 命中 23505 → 抛 `RepositoryConflictError("project.title_conflict")`；service 在 `fn` 内捕获并转 `DomainError("project.title_conflict", { params:{ title } })`（`idempotencyFinal=true`）→ UoW `markFailedFinal`，同 key+hash 重放原 409（语义正确：重试同请求仍冲突；不同 key 是新意图，应另出 409）。`ProjectRepository.insertProject` 不能自己调用 Gitea；建仓是 service facade 的外部依赖。
 

@@ -324,7 +324,8 @@ describe.skipIf(!giteaConfigured)("A.11-P6 真 Gitea + 真 PG e2e", () => {
     let transactionCalls = 0;
     const failTx2Once: WithTenantTransaction = (transactionCtx, fn) => {
       transactionCalls += 1;
-      if (transactionCalls === 2) {
+      // #94 后 createProject 在 tx2 前增加恢复短事务：1=begin，2=recover(not_found)，3=tx2。
+      if (transactionCalls === 3) {
         return Promise.reject(new Error("injected real-PG tx2 failure after real repo creation"));
       }
       return withTenantTransaction(transactionCtx, fn);

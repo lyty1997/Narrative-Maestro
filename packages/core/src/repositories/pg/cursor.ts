@@ -12,6 +12,8 @@ import { Buffer } from "node:buffer";
 
 import { z } from "zod";
 
+import { PostgresTextSchema } from "@narrative-maestro/shared";
+
 import type { Page } from "../../context.ts";
 import { DomainError } from "../../errors.ts";
 
@@ -21,10 +23,8 @@ export const PostgresTimestamptzCursorSchema = z.iso
   .datetime()
   .refine((value) => !value.startsWith("0000-"), { message: "PostgreSQL timestamptz 不接受 year 0000" });
 
-// PostgreSQL text 不接受 NUL（U+0000）；普通 z.string() 会放行，驱动编码参数时抛 22021。
-export const PostgresTextCursorSchema = z.string().refine((value) => !value.includes("\u0000"), {
-  message: "PostgreSQL text 不接受 NUL"
-});
+// 游标与 HTTP 写入共用同一 PostgreSQL text 可表示性边界，避免两套规则漂移。
+export const PostgresTextCursorSchema = PostgresTextSchema;
 
 export function encodeCursor(value: Readonly<Record<string, string | number>>): string {
   return Buffer.from(JSON.stringify(value), "utf8").toString("base64url");

@@ -51,9 +51,16 @@ export interface IdempotencyFailureInput {
   errorCode: string;
 }
 
+// 失败终态使用 processing 条件 CAS。未命中时，Repository 在同一事务重读：若另一事务已经决定终态，
+// 把该终态快照交还 UoW；不得用迟到的失败把 succeeded / failed_final 覆盖掉（#94）。
+export type IdempotencyFailureTransitionResult =
+  | { kind: "marked" }
+  | { kind: "already_succeeded"; responseStatus: number; responseBody: unknown }
+  | { kind: "already_failed_final"; responseStatus: number; responseBody: unknown };
+
 export interface IdempotencyRepository {
   begin(input: IdempotencyBeginInput): Promise<IdempotencyBeginResult>;
   markSucceeded(input: IdempotencySuccessInput): Promise<void>;
-  markFailedRetryable(input: IdempotencyFailureInput): Promise<void>;
-  markFailedFinal(input: IdempotencyFailureInput): Promise<void>;
+  markFailedRetryable(input: IdempotencyFailureInput): Promise<IdempotencyFailureTransitionResult>;
+  markFailedFinal(input: IdempotencyFailureInput): Promise<IdempotencyFailureTransitionResult>;
 }
