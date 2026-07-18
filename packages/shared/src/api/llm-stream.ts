@@ -1,0 +1,140 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：定义 Writer LLM 流式 SSE 的共享 wire schema、稳定错误码与终态载荷。
+ */
+
+import { z } from "zod";
+
+import { CurrencyCodeSchema, IsoDateSchema, UuidSchema } from "./common.ts";
+
+const SafeNonnegativeIntegerSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
+const PositiveSequenceSchema = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
+
+export const LlmCallStatusSchema = z.enum(["succeeded", "failed", "partial_failed"]);
+export type LlmCallStatus = z.infer<typeof LlmCallStatusSchema>;
+
+export const LlmProviderFamilySchema = z.enum(["mock", "deepseek", "kimi", "glm"]);
+export type LlmProviderFamily = z.infer<typeof LlmProviderFamilySchema>;
+
+export const LLM_STREAM_ERROR_CODES = [
+  "llm.network_error",
+  "llm.provider_timeout",
+  "llm.rate_limited",
+  "llm.auth_failed",
+  "llm.provider_error",
+  "llm.provider_protocol_error",
+  "llm.model_mismatch",
+  "llm.prompt_too_long",
+  "llm.content_filtered",
+  "llm.schema_validation_failed",
+  "llm.empty_response",
+  "llm.output_truncated",
+  "llm.provider_unsupported",
+  "llm.budget_exceeded",
+  "llm.cost_threshold_blocked",
+  "llm.metering_write_failed",
+  "llm.cancelled",
+  "llm.gateway_circuit_tripped"
+] as const;
+
+export const LlmStreamErrorCodeSchema = z.enum(LLM_STREAM_ERROR_CODES);
+export type LlmStreamErrorCode = z.infer<typeof LlmStreamErrorCodeSchema>;
+
+export const WriterProgressStageSchema = z.enum([
+  "queued",
+  "assembling_context",
+  "calling_provider",
+  "streaming",
+  "committing_git",
+  "updating_chapter",
+  "completed"
+]);
+export type WriterProgressStage = z.infer<typeof WriterProgressStageSchema>;
+
+export const WriterContentPayloadSchema = z.object({
+  text: z.string().min(1).max(8_000),
+  content_offset: SafeNonnegativeIntegerSchema.optional()
+});
+export type WriterContentPayload = z.infer<typeof WriterContentPayloadSchema>;
+
+export const WriterThinkingPayloadSchema = z.object({
+  text: z.string().min(1).max(8_000),
+  redacted: z.boolean()
+});
+export type WriterThinkingPayload = z.infer<typeof WriterThinkingPayloadSchema>;
+
+export const WriterProgressPayloadSchema = z.object({
+  stage: WriterProgressStageSchema,
+  percent: z.number().int().min(0).max(100).optional(),
+  message_key: z.string().min(1).max(160).optional()
+});
+export type WriterProgressPayload = z.infer<typeof WriterProgressPayloadSchema>;
+
+export const WriterUsagePayloadSchema = z.object({
+  call_id: UuidSchema,
+  usage_event_id: UuidSchema,
+  attempt_no: z.number().int().min(1).max(1_000),
+  attempt_status: LlmCallStatusSchema,
+  provider: LlmProviderFamilySchema,
+  model_used: z.string().min(1).max(160),
+  input_tokens: SafeNonnegativeIntegerSchema,
+  output_tokens: SafeNonnegativeIntegerSchema,
+  cache_hit_tokens: SafeNonnegativeIntegerSchema.optional(),
+  cache_creation_tokens: SafeNonnegativeIntegerSchema.optional(),
+  cost_microunits: SafeNonnegativeIntegerSchema,
+  currency: CurrencyCodeSchema
+});
+export type WriterUsagePayload = z.infer<typeof WriterUsagePayloadSchema>;
+
+const ErrorParamValueSchema = z.union([z.string(), z.number(), z.boolean(), z.null()]);
+export const WriterErrorPayloadSchema = z.object({
+  error_code: LlmStreamErrorCodeSchema,
+  params: z.record(z.string(), ErrorParamValueSchema),
+  retryable: z.boolean()
+});
+export type WriterErrorPayload = z.infer<typeof WriterErrorPayloadSchema>;
+
+const WriterDoneCommonFields = {
+  chapter_id: UuidSchema.optional(),
+  git_ref: z.string().min(1).max(160).optional(),
+  chapter_revision: z.number().int().min(1).max(2_147_483_647).optional(),
+  event_id: UuidSchema.optional()
+} as const;
+const OptionalUsageEventIdsSchema = z.array(UuidSchema).max(16).optional();
+export const WriterDonePayloadSchema = z.discriminatedUnion("completion_status", [
+  z.object({
+    completion_status: z.literal("succeeded"),
+    ...WriterDoneCommonFields,
+    usage_event_ids: z.array(UuidSchema).min(1).max(16)
+  }),
+  z.object({
+    completion_status: z.literal("failed"),
+    ...WriterDoneCommonFields,
+    usage_event_ids: OptionalUsageEventIdsSchema
+  }),
+  z.object({
+    completion_status: z.literal("cancelled"),
+    ...WriterDoneCommonFields,
+    usage_event_ids: OptionalUsageEventIdsSchema
+  })
+]);
+export type WriterDonePayload = z.infer<typeof WriterDonePayloadSchema>;
+
+const WriterSseEnvelopeFields = {
+  sequence: PositiveSequenceSchema,
+  trace_id: UuidSchema,
+  request_id: UuidSchema,
+  task_id: UuidSchema,
+  occurred_at: IsoDateSchema
+} as const;
+
+export const WriterSseChunkSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("content"), ...WriterSseEnvelopeFields, payload: WriterContentPayloadSchema }),
+  z.object({ type: z.literal("thinking"), ...WriterSseEnvelopeFields, payload: WriterThinkingPayloadSchema }),
+  z.object({ type: z.literal("progress"), ...WriterSseEnvelopeFields, payload: WriterProgressPayloadSchema }),
+  z.object({ type: z.literal("usage"), ...WriterSseEnvelopeFields, payload: WriterUsagePayloadSchema }),
+  z.object({ type: z.literal("error"), ...WriterSseEnvelopeFields, payload: WriterErrorPayloadSchema }),
+  z.object({ type: z.literal("done"), ...WriterSseEnvelopeFields, payload: WriterDonePayloadSchema })
+]);
+export type WriterSseChunk = z.infer<typeof WriterSseChunkSchema>;

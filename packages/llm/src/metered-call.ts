@@ -5,7 +5,8 @@
  */
 
 /**
- * meteredLlmCall —— 全系统唯一 LLM 业务入口（llm-gateway-spec §8.1 / quota-billing §1）。
+ * meteredLlmCall / meteredLlmStream —— 全系统同步 / 流式 LLM 计量入口
+ * （llm-gateway-spec §8.1 / quota-billing §1）。
  *
  * 职责（「先用后记账」）：
  *   1) 归因校验（调 provider 之前 fail-fast）：chapterId 非空 ⟹ projectId 非空；并经注入的
@@ -18,20 +19,25 @@
  *
  * 边界：本函数不参与业务的幂等 UoW 事务（那是 chapter.generate 等外层操作的事），
  *       只为「记账」开自己的短事务，符合 contract §7.3 跨存储「外部副作用夹在短事务之间」的形态。
- *       provider.call 若抛传输层异常（无 usage/callId）则直接上抛，由上层（A.12）的重试/兜底处理。
+ *       provider.call / callStream 若抛传输层异常（无 terminal usage）则直接上抛，由上层（A.12）的重试处理。
  */
 import type {
   LlmUsageEventInput,
+  LlmUsageEventRecord,
   ProjectId,
   QuotaScope,
   TenantContext,
   UsageDelta,
   WithTenantTransaction
 } from "@narrative-maestro/core";
-import type { CurrencyCode } from "@narrative-maestro/shared";
+import { UuidSchema, type CurrencyCode } from "@narrative-maestro/shared";
 
 import type {
   LlmProvider,
+  LlmProviderCallOptions,
+  LlmProviderRequest,
+  LlmProviderResult,
+  LlmProviderStreamObserver,
   MeteredLlmCallInput,
   MeteredLlmCallResult,
   MeteringContext,
@@ -39,7 +45,12 @@ import type {
   ResolveChapterProjectId,
   TokenUsage
 } from "./contract.ts";
-import { computeCostMicrounits, resolveModelPricing, type ModelPricingTable } from "./cost.ts";
+import {
+  computeCostMicrounits,
+  resolveModelPricing,
+  type ModelPricing,
+  type ModelPricingTable
+} from "./cost.ts";
 
 // 计量流水写入失败：本次调用视为失败（用了但没记账不允许），用独立类型让上层可识别。
 export class MeteringWriteError extends Error {
@@ -57,7 +68,7 @@ export class AttributionError extends Error {
   }
 }
 
-// Gateway 传入的 attempt 与具体 adapter 不一致或 attempt_no 非法：外呼尚未发生，属于调用契约错误。
+// Gateway attempt 或 provider 终态违反身份、usage、status / content 不变量时使用的调用契约错误。
 export class ProviderAttemptError extends Error {
   constructor(message: string) {
     super(message);
@@ -178,6 +189,9 @@ function assertProviderAttempt(
   provider: Readonly<LlmProvider>,
   attempt: Readonly<MeteredLlmCallInput["attempt"]>
 ): void {
+  if (!UuidSchema.safeParse(attempt.callId).success) {
+    throw new ProviderAttemptError(`provider attempt 非法：callId 必须是 UUID，实际为 ${attempt.callId}`);
+  }
   if (!Number.isSafeInteger(attempt.attemptNo) || attempt.attemptNo < 1) {
     throw new ProviderAttemptError(
       `provider attempt 非法：attemptNo 必须是 >= 1 的安全整数，实际为 ${String(attempt.attemptNo)}`
@@ -188,19 +202,35 @@ function assertProviderAttempt(
       `provider attempt 身份不匹配：计划为 ${attempt.providerId}，实际 adapter 为 ${provider.providerId}`
     );
   }
+  if (attempt.model.trim().length === 0 || attempt.providerId.trim().length === 0) {
+    throw new ProviderAttemptError("provider attempt 非法：model / providerId 不能为空");
+  }
 }
 
-export async function meteredLlmCall(
+interface PreparedMeteredAttempt {
+  readonly tenantCtx: TenantContext;
+  readonly modelPricing: Readonly<ModelPricing>;
+  readonly providerCostMultiplier: number;
+  readonly periodMonth: string;
+  readonly isByok: boolean;
+}
+
+async function prepareMeteredAttempt(
   deps: Readonly<MeteredLlmCallDeps>,
   meterCtx: Readonly<MeteringContext>,
   input: Readonly<MeteredLlmCallInput>
-): Promise<MeteredLlmCallResult> {
+): Promise<PreparedMeteredAttempt> {
   // 1) 归因校验（调 provider 之前 fail-fast：跨项目 / 缺失归因不浪费 LLM 调用）。
   const tenantCtx: TenantContext = { tenantId: meterCtx.tenantId, userId: meterCtx.userId };
   await assertChapterAttribution(deps, tenantCtx, meterCtx);
 
   // Gateway 已钉死本次具体 attempt；所有会导致无法可信记账的配置错误都必须在外呼前暴露。
   assertProviderAttempt(deps.provider, input.attempt);
+  if (!Number.isSafeInteger(input.budgetTokens) || input.budgetTokens < 1) {
+    throw new ProviderAttemptError(
+      `provider attempt 非法：budgetTokens 必须是正安全整数，实际为 ${String(input.budgetTokens)}`
+    );
+  }
   const modelPricing = resolveModelPricing(input.attempt.model, deps.pricing);
   const providerCostMultiplier = deps.providerCostMultiplier(input.attempt.providerId);
   if (!Number.isFinite(providerCostMultiplier) || providerCostMultiplier < 0) {
@@ -213,19 +243,96 @@ export async function meteredLlmCall(
     : PERIOD_FALLBACK_TIMEZONE;
   const periodMonth = resolvePeriodMonth(deps.clock.now(), timeZone);
 
-  const isByok = input.isByok ?? false;
+  return {
+    tenantCtx,
+    modelPricing,
+    providerCostMultiplier,
+    periodMonth,
+    isByok: input.isByok ?? false
+  };
+}
 
-  // 2) 调 provider（事务之外）。
-  const result = await deps.provider.call({
+function toProviderRequest(input: Readonly<MeteredLlmCallInput>): LlmProviderRequest {
+  return {
+    callId: input.attempt.callId,
     taskId: input.taskId,
     taskKind: input.taskKind,
     model: input.attempt.model,
     messages: input.messages,
     budgetTokens: input.budgetTokens
-  });
+  };
+}
 
-  // 3) 算成本：只使用外呼前已经解析/验证并快照的实际 attempt 模型价格与 multiplier。
-  const costMicrounits = computeCostMicrounits(result.usage, modelPricing, providerCostMultiplier);
+function assertProviderResult(
+  input: Readonly<MeteredLlmCallInput>,
+  result: Readonly<LlmProviderResult>
+): void {
+  if (result.callId !== input.attempt.callId) {
+    throw new ProviderAttemptError(
+      `provider 返回的 callId 不匹配：计划为 ${input.attempt.callId}，实际为 ${result.callId}`
+    );
+  }
+  if (result.model !== input.attempt.model) {
+    throw new ProviderAttemptError(
+      `provider 返回的 model 不匹配：计划为 ${input.attempt.model}，实际为 ${result.model}`
+    );
+  }
+  const usageFields = [
+    ["inputTokens", result.usage.inputTokens],
+    ["outputTokens", result.usage.outputTokens],
+    ["cacheHitTokens", result.usage.cacheHitTokens],
+    ["cacheCreationTokens", result.usage.cacheCreationTokens]
+  ] as const;
+  for (const [field, value] of usageFields) {
+    if (!Number.isSafeInteger(value) || value < 0 || value > 2_147_483_647) {
+      throw new ProviderAttemptError(
+        `provider usage 非法：${field} 必须在 PostgreSQL int4 非负范围内，实际为 ${String(value)}`
+      );
+    }
+  }
+  if (result.status === "succeeded" ? result.errorCode !== null : result.errorCode === null) {
+    throw new ProviderAttemptError("provider result 的 status / errorCode 组合不一致");
+  }
+  if (
+    (result.status === "succeeded" && result.content.length === 0) ||
+    (result.status === "partial_failed" && result.content.length === 0) ||
+    (result.status === "failed" && result.content.length > 0)
+  ) {
+    throw new ProviderAttemptError("provider result 的 status / content 组合不一致");
+  }
+  const capacity = result.contextCapacity;
+  if (
+    !Number.isSafeInteger(capacity.used) ||
+    capacity.used < 0 ||
+    !Number.isSafeInteger(capacity.limit) ||
+    capacity.limit < 1 ||
+    !Number.isFinite(capacity.utilization) ||
+    capacity.utilization < 0
+  ) {
+    throw new ProviderAttemptError("provider result 的 contextCapacity 非法");
+  }
+}
+
+async function finalizeMeteredAttempt(
+  deps: Readonly<MeteredLlmCallDeps>,
+  meterCtx: Readonly<MeteringContext>,
+  input: Readonly<MeteredLlmCallInput>,
+  prepared: Readonly<PreparedMeteredAttempt>,
+  result: Readonly<LlmProviderResult>
+): Promise<MeteredLlmCallResult> {
+  assertProviderResult(input, result);
+
+  // 算成本：只使用外呼前已经解析/验证并快照的实际 attempt 模型价格与 multiplier。
+  const costMicrounits = computeCostMicrounits(
+    result.usage,
+    prepared.modelPricing,
+    prepared.providerCostMultiplier
+  );
+  if (!Number.isSafeInteger(costMicrounits) || costMicrounits < 0) {
+    throw new ProviderAttemptError(
+      `provider 成本非法：costMicrounits 必须是非负安全整数，实际为 ${String(costMicrounits)}`
+    );
+  }
   // 4) 短 tenant 事务：usage event + user/project bucket 原子写入。
   const usageEvent: LlmUsageEventInput = {
     tenantId: meterCtx.tenantId,
@@ -239,7 +346,7 @@ export async function meteredLlmCall(
     modelRequested: input.modelRequested,
     modelUsed: input.attempt.model,
     status: result.status,
-    isByok,
+    isByok: prepared.isByok,
     inputTokens: result.usage.inputTokens,
     outputTokens: result.usage.outputTokens,
     cacheHitTokens: result.usage.cacheHitTokens,
@@ -247,16 +354,17 @@ export async function meteredLlmCall(
     costMicrounits,
     currency: deps.currency,
     traceId: input.traceId,
-    errorCode: result.errorCode ?? null,
-    periodMonth
+    errorCode: result.errorCode,
+    periodMonth: prepared.periodMonth
   };
 
+  let usageRecord: LlmUsageEventRecord;
   try {
-    await deps.withTenantTransaction(tenantCtx, async (tx) => {
-      await tx.usage.appendUsageEvent(usageEvent);
+    usageRecord = await deps.withTenantTransaction(prepared.tenantCtx, async (tx) => {
+      const appended = await tx.usage.appendUsageEvent(usageEvent);
       // user 级 bucket：跨项目累计，projectId = null。
       await tx.usage.upsertMonthlyBucket(
-        buildDelta(meterCtx, "user", null, costMicrounits, result.usage, periodMonth, deps.currency)
+        buildDelta(meterCtx, "user", null, costMicrounits, result.usage, prepared.periodMonth, deps.currency)
       );
       // project 级 bucket：仅当本次调用有项目归属。
       if (meterCtx.projectId !== null) {
@@ -267,11 +375,12 @@ export async function meteredLlmCall(
             meterCtx.projectId,
             costMicrounits,
             result.usage,
-            periodMonth,
+            prepared.periodMonth,
             deps.currency
           )
         );
       }
+      return appended;
     });
   } catch (err) {
     // 记账失败 → 阻断业务（即便 provider 已返回也视为失败）。
@@ -280,15 +389,57 @@ export async function meteredLlmCall(
 
   return {
     callId: result.callId,
+    usageEventId: usageRecord.id,
+    attemptNo: input.attempt.attemptNo,
     modelRequested: input.modelRequested,
     modelUsed: input.attempt.model,
     providerUsed: input.attempt.providerId,
     content: result.content,
     usage: result.usage,
     status: result.status,
+    errorCode: result.errorCode,
     costMicrounits,
     currency: deps.currency,
     contextCapacity: result.contextCapacity,
-    periodMonth
+    periodMonth: prepared.periodMonth
   };
+}
+
+export async function meteredLlmCall(
+  deps: Readonly<MeteredLlmCallDeps>,
+  meterCtx: Readonly<MeteringContext>,
+  input: Readonly<MeteredLlmCallInput>,
+  options?: Readonly<LlmProviderCallOptions>
+): Promise<MeteredLlmCallResult> {
+  const prepared = await prepareMeteredAttempt(deps, meterCtx, input);
+  const request = toProviderRequest(input);
+  const result =
+    options === undefined ? await deps.provider.call(request) : await deps.provider.call(request, options);
+  return finalizeMeteredAttempt(deps, meterCtx, input, prepared, result);
+}
+
+export async function meteredLlmStream(
+  deps: Readonly<MeteredLlmCallDeps>,
+  meterCtx: Readonly<MeteringContext>,
+  input: Readonly<MeteredLlmCallInput>,
+  observer: Readonly<LlmProviderStreamObserver>,
+  options?: Readonly<LlmProviderCallOptions>
+): Promise<MeteredLlmCallResult> {
+  const prepared = await prepareMeteredAttempt(deps, meterCtx, input);
+  const request = toProviderRequest(input);
+  let streamedContent = "";
+  const validatingObserver: LlmProviderStreamObserver = {
+    onDelta: async (delta) => {
+      if (delta.type === "content") streamedContent += delta.text;
+      await observer.onDelta(delta);
+    }
+  };
+  const result =
+    options === undefined
+      ? await deps.provider.callStream(request, validatingObserver)
+      : await deps.provider.callStream(request, validatingObserver, options);
+  if (result.content !== streamedContent) {
+    throw new ProviderAttemptError("provider stream delta 与终态 content 不一致");
+  }
+  return finalizeMeteredAttempt(deps, meterCtx, input, prepared, result);
 }

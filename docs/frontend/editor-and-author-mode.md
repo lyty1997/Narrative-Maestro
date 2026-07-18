@@ -22,7 +22,7 @@ GitHub：https://github.com/lyty1997
 | **L2 服务端草稿字段** | 静默 5 秒 OR 60 秒强制 OR 切 tab beforeunload | `chapters.draft_content_temp` + `draft_revision`（PATCH 接口带 revision 校验） | 跨设备 + 多 tab 共享草稿 |
 | **L3 git commit** | 用户主动点"保存版本" / 退出编辑器选择"保存为版本" | 新 git commit，更新 `chapters.git_ref` + `chapters.revision`，清空 `draft_content_temp` | 作者主动的版本快照，git history 干净 |
 
-**Writer 流式生成的写盘时机**（与 L3 同源但路径不同）：流式期间 chunk 由 LLM Gateway 持久化到 EventStore（断线重连重放，详见 `llm-gateway-spec.md §3`），章节本体不落 git；DRAFTING.done 时由系统自动 commit 一次到 git，更新 git_ref + revision，commit message `[writer] draft: <subject>`（详细规约见 ../cross-cutting/git-governance.md §2）。后续作者在 USER_REVIEW / APPROVED 状态下的手动编辑走 L1+L2+L3 三层；commit message `[author] edit: <subject>`。两类 commit 在版本列表中通过 source 前缀可视化区分。
+**Writer 流式生成的写盘时机**（与 L3 同源但路径不同）：M1 流式期间由 Gateway 在内存聚合正文并实时推送，正文 chunk 不写 EventStore；客户端断开后服务端仍继续生成，刷新时读取最终章节状态。DRAFTING.done 时由系统自动 commit 一次到 git，更新 git_ref + revision，commit message `[writer] draft: <subject>`（详细规约见 ../cross-cutting/git-governance.md §2）。后续作者在 USER_REVIEW / APPROVED 状态下的手动编辑走 L1+L2+L3 三层；commit message `[author] edit: <subject>`。两类 commit 在版本列表中通过 source 前缀可视化区分。chunk 持久化与按 sequence 续传留 Phase 2。
 
 **多 tab 编辑同一章节**走 `draft_revision` 独立乐观锁（与 `chapters.revision` 分离，避免高频草稿 PATCH 影响主行 revision）：
 - tab A 编辑 + PATCH `/chapters/{id}/draft` body `{ draft_revision: 12, content: "..." }` → 服务端 → 13

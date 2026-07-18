@@ -284,6 +284,8 @@ Writer generate 是 `POST` 并要求 `Accept: text/event-stream`、CSRF、Idempo
 - 用 `sequence` 去重：`sequence <= lastSequence` 的 chunk 丢弃。
 - 发现 `sequence > lastSequence + 1` 时标记 `desynced`，继续渲染，但提示用户流可能不完整并提供刷新。
 - `error` chunk 只记录错误状态；等待最终 `done.failed` 后结束 UI。
+- `usage` 代表某个物理 attempt 已完成服务端计量事务；按 `usage_event_id` 去重，重试时允许收到多条，
+  不把最后一条误当成整次逻辑请求的总成本。
 - `done.succeeded` 后 invalidate `chapter`、`chapters`、`chapterVersions`。
 
 Writer UI 状态机：
@@ -294,7 +296,8 @@ idle -> connecting -> streaming -> committing_git -> updating_chapter -> complet
                          +---------------> failed <----------+
 ```
 
-用户关闭页面或点击“停止接收”只 abort 本地 HTTP stream；M1 没有真正后端暂停 / 恢复 API。刷新后以前端重新读取章节状态和 EventStore / 章节详情为准。
+用户关闭页面或点击“停止接收”只 abort 本地 HTTP stream；M1 没有真正后端暂停 / 恢复 API。服务端继续
+消费 provider、计量并完成章节落盘；M1 不重放正文 chunk，刷新后以前端重新读取章节状态和章节详情为准。
 
 Director 如果后端返回 `mode: "stream"` 与 `stream_url`，复用同一 SSE parser；如果返回同步消息，则直接追加消息并 invalidate `directorMessages`。
 
@@ -351,7 +354,7 @@ M1.C.* 完成时至少覆盖：
 - API client 单测：成功包裹解析、错误包裹解析、CSRF 重试一次、Idempotency-Key 复用、禁止 body 带 `tenant_id` / `user_id`。
 - 状态映射单测：project / chapter / draft / SSE 状态枚举都有 UI 映射，未知状态走保守 fallback。
 - Query key 单测：所有 key 由工厂生成，包含 project / chapter 维度，不包含 tenant 维度。
-- SSE parser 单测：content / progress / usage / error / done、sequence 去重、gap 标记、abort。
+- SSE parser 单测：content / thinking / progress / usage / error / done、sequence 去重、usage_event_id 去重、多 attempt usage、gap 标记、abort。
 - 组件测试：loading / empty / error / unauthorized / conflict 五种状态。
 - Playwright 冒烟：login -> projects -> create project -> director -> outline -> create chapter -> generate -> review -> approve。
 

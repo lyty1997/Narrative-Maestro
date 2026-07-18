@@ -3181,3 +3181,15 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **验证**：迁移/回滚 runner 定向 2 files / 5 tests 通过；`bash -n` 与 `git diff --check` 通过。`pnpm test:migrations` 在真实 PostgreSQL 中完成 empty/repeat/up/down/safe-empty/query-failure 六段隔离矩阵，`ON_ERROR_STOP=1` 下 0005 缺表仅 NOTICE、畸形账本明确非零且未创建 marker，结束后数据库目录回读 0 个 `nm_mig_runner_%` 残留。完整 `pnpm verify` 全绿（27 files / 322 tests），`pnpm test:db` 真 PostgreSQL + 本地 Gitea E2E 全绿（10 files / 163 tests）。完整 0001–0005 rollback/re-apply 待 dev CI 在一次性环境复验。
 
 **边界**：测试只创建并清理随机临时数据库，不对开发业务库执行全链 rollback，不访问生产库、真实账户、隐私或资金。GitHub issue 在提交、推送且 dev CI 验收通过前保持打开。
+
+### 2026-07-18 | #17 LLM Gateway 流式计量接口落地
+
+**完成内容**：按已确认的流式计量设计完成 transport-neutral `callStream(request, observer)`：Gateway 持有并持续消费 provider 流，客户端断开只分离 observer，不取消上游计量；终态 Promise 在准确 usage 写入不可变 ledger 后才返回 `usage_event_ids`。每个物理 attempt 使用独立 `call_id`、provider/model 与计量流水，M1 只允许在尚未输出 content/thinking 时对网络、超时或短 `Retry-After` 限流重试一次，语义输出后失败不重试。HTTP/Writer mapper 统一生成单调 sequence、稳定错误码与唯一 `done` 终帧，并强制成功终态至少关联一条 succeeded usage。
+
+**Provider 与防御边界**：新增 mock 与 DeepSeek OpenAI-compatible streaming adapter；DeepSeek 请求强制 terminal usage，严格解析 UTF-8/SSE、限制行与事件尺寸，校验响应 model/request id、terminal usage 位置、token 算术及 cache hit/miss 拆分，成功缺 usage 或协议漂移均 fail closed。timeout、reader、AbortSignal 和 response body 资源在所有终态释放；本轮未调用真实 DeepSeek，也未读取或写入真实 API key。
+
+**测试护栏**：新增 adapter、Gateway、SSE wire mapper 与计量集成回归，覆盖流中断、超时清理、错误重试边界、observer detach、ledger 失败、stream/terminal 内容不一致、大 chunk Unicode 安全切片、usage 先落账后发帧及终态不变量。
+
+**验证**：定向 LLM 测试 4 files / 50 tests 通过；`pnpm verify` 全绿（文档链接、裸 NUL、Prettier、TypeScript、ESLint，完整 Vitest 30 files / 370 tests）；`pnpm test:db` 真 PostgreSQL + 本地测试依赖 10 files / 167 tests 全绿；`pnpm build` 完成 API typecheck 与 Next.js production build；未调用真实 LLM provider。
+
+**边界 / 遗留**：Writer / Agent 将 logical aggregate 写入 `llm.stream_completed` / `llm.error_occurred` 的业务接线仍归对应 Track B 任务；M3 五层路由、跨 provider 降级、切片与用户介入不提前进入 M1。当前改动尚未提交、推送或关闭 #17，任务在合并主干并通过远端 CI 前保持 `[→]`。

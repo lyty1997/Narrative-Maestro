@@ -31,7 +31,7 @@ EventStore Service 作为 `Versioning Service` 的子服务（与 `Git Service` 
 | Reviewer | 出报告时写 `review.report_created` |
 | Director | 转译 / 决策时写 `review.director_translated` / `review.user_decided` |
 | Context Orchestrator | Layer B 的 `tool_result_event` 落盘走 EventStore |
-| LLM Gateway | 流式调用结束时写 `llm.stream_completed`；9 类错误写 `llm.error_occurred` |
+| Writer / Agent（消费 LLM Gateway 终态） | 在最终业务事务按逻辑终态写 `llm.stream_completed` 或 `llm.error_occurred` |
 | ContentSafetyService | 内容拦截时写 `content_safety.blocked` |
 | 业务表（projects / conversations / chapters / outlines / rules / plotlines / volumes 等） | 任何写入在同一 PG 事务里写一条对应事件 |
 
@@ -141,8 +141,13 @@ Phase 1 事件 kind 以本节为准；当前约 45 种 kind。
 
 | kind | payload |
 |---|---|
-| `llm.stream_completed` | `{ call_id, total_chunks, total_tokens, cost_microunits, currency, completion_status }` |
-| `llm.error_occurred` | `{ call_id, error_kind: <9 类错误码，详见 llm-gateway-spec §4.2>, retry_count }` |
+| `llm.stream_completed` | `{ task_id, final_call_id, usage_event_ids[], total_chunks, total_tokens, cost_microunits, currency, completion_status }` |
+| `llm.error_occurred` | `{ task_id, call_id?, attempt_no, usage_event_ids[], error_kind, retry_count, usage_available }` |
+
+物理 provider attempt 的 token / 成本明细只写 append-only `llm_usage_events`；EventStore 不复制这份计量
+journal。`llm.stream_completed` 是 Writer / Agent 最终业务事务里的聚合事件，只引用已提交
+`usage_event_ids`；`llm.error_occurred` 同样引用失败前已提交的全部 `usage_event_ids`，并用
+`usage_available` 区分 terminal usage 前断流等无法精确计量的异常。正文 chunk、完整正文与 prompt 均不进入 EventStore。
 
 ### 4.7 extension.* / stylist.* — 可插拔扩展 Agent
 
@@ -322,7 +327,7 @@ async function replayEvents(entityRef: EntityRef, ts: ISODate) {
   - 项目创建、设置更新、阶段推进、删除/恢复
   - Director 对话消息追加
 - Agent 任务生命周期（task_started / progress / completed / failed / abandoned）
-- LLM 调用最终结果聚合（stream_completed + 9 类错误事件）
+- LLM 调用最终结果聚合（stream_completed + 稳定类型化错误事件）
 - 安全 / 合规拦截（content_safety.blocked）
 - 导入分析关键节点
 
@@ -574,5 +579,5 @@ interface EventStoreService {
 - `../../frontend/editor-and-author-mode.md`：章节正文 L1 / L2 / L3 三层保护（与本文档 §8.4 一致）
 - `../agents/graphbuilder-spec.md`：graph.* 事件 payload 详细 schema 来源
 - `../agents/reviewer-spec.md`：review.* 事件 payload 详细 schema 来源
-- `../services/llm-gateway-spec.md`：llm.* 事件与 9 类错误码定义来源
+- `../services/llm-gateway-spec.md`：llm.* 事件与稳定错误码定义来源
 - `../services/context-orchestrator-spec.md`：Layer B `tool_result_event` 落盘走本服务

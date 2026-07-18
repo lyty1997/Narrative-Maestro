@@ -592,6 +592,10 @@ interface ProgressPayload {
 }
 
 interface UsagePayload {
+  call_id: UUIDv7;                 // Gateway 为本物理 attempt 预生成
+  usage_event_id: UUIDv7;          // 对应已提交的 llm_usage_events.id
+  attempt_no: number;              // 同一 task 内从 1 递增
+  attempt_status: "succeeded" | "failed" | "partial_failed";
   provider: "mock" | "deepseek" | "kimi" | "glm";
   model_used: string;
   input_tokens: number;
@@ -603,26 +607,60 @@ interface UsagePayload {
 }
 
 interface ErrorPayload {
-  error_code: string;
+  error_code: LlmStreamErrorCode;
   params: Record<string, string | number | boolean | null>;
   retryable: boolean;
 }
 
-interface DonePayload {
-  completion_status: "succeeded" | "failed" | "cancelled";
+interface DonePayloadBase {
   chapter_id?: UUIDv7;
   git_ref?: string;
   chapter_revision?: number;
-  usage_event_id?: UUIDv7;
   event_id?: UUIDv7;          // 对应 EventStore 聚合事件，如 chapter.generated / llm.stream_completed
 }
+
+type DonePayload =
+  | (DonePayloadBase & {
+      completion_status: "succeeded";
+      usage_event_ids: UUIDv7[]; // 至少一项；与已发送 usage 的 attempt_no 顺序一致
+    })
+  | (DonePayloadBase & {
+      completion_status: "failed" | "cancelled";
+      usage_event_ids?: UUIDv7[]; // 无准确 usage 时可省略；有则必须覆盖全部已提交 attempt
+    });
+
+type LlmStreamErrorCode =
+  | "llm.network_error"
+  | "llm.provider_timeout"
+  | "llm.rate_limited"
+  | "llm.auth_failed"
+  | "llm.provider_error"
+  | "llm.provider_protocol_error"
+  | "llm.model_mismatch"
+  | "llm.prompt_too_long"
+  | "llm.content_filtered"
+  | "llm.schema_validation_failed"
+  | "llm.empty_response"
+  | "llm.output_truncated"
+  | "llm.provider_unsupported"
+  | "llm.budget_exceeded"
+  | "llm.cost_threshold_blocked"
+  | "llm.metering_write_failed"
+  | "llm.cancelled"
+  | "llm.gateway_circuit_tripped";
 ```
 
 SSE 约束：
 - `sequence` 从 1 开始，同一 HTTP request 内严格递增；M1 不支持断点续传，但日志必须能用 sequence 定位丢包位置。
 - `content.payload.text` 单 chunk 最大 8KB；provider 返回更大片段时服务端必须切片。
 - `error` 与 `done` 都是终止型 chunk；发送 `error` 后必须再发送一个 `done`，且 `done.completion_status = "failed"`。
-- 成功流必须至少发送一个 `progress` 和一个 `done`；是否发送 `usage` 取决于 provider 是否能在流末返回 usage，但最终 usage 必须落 `llm_usage_events`。
+- `done.failed` 前必须已有一个类型化 `error`；`done.cancelled` 可由任务执行层主动取消直接产生，不伪装成 provider 失败。
+- `sequence` 由 HTTP SSE emitter 分配，provider/Gateway 内部 delta 不带 wire sequence，禁止把 provider chunk 序号直接透传。
+- 每个带准确 usage 的物理 attempt 在 ledger 提交后发送一条 `usage`；成功流必须至少发送一个
+  `progress`、一个 `usage(attempt_status=succeeded)` 和一个 `done.succeeded`。成功 provider 响应缺 terminal usage
+  视为 `llm.provider_protocol_error`，不得发送成功 `done`。
+- 429 / 网络错误 / provider timeout 只在尚未发送任何 `content / thinking` 时透明 retry 一次；已有语义输出后失败必须以
+  `partial_failed` 结束，禁止把重试生成的第二份开头继续 append。
 - SSE chunk 不得包含完整 prompt、provider key、cookie、CSRF token。
 
 错误 chunk：
@@ -645,7 +683,8 @@ SSE 约束：
 }
 ```
 
-M1 不做精细 sequence 续传。断线后用户可刷新，服务端按任务状态返回当前结果或错误。
+M1 不持久化正文 chunk，也不做 sequence 续传。客户端断开只 detach 下游订阅，不取消 provider 与后台
+业务任务；用户刷新后按章节 / 任务状态读取最终结果或错误。
 
 ---
 
@@ -662,7 +701,8 @@ packages/shared/src/api/
 ├── chapters.ts
 ├── director.ts
 ├── reviews.ts
-└── sse.ts
+├── sse.ts
+└── llm-stream.ts
 ```
 
 约束：

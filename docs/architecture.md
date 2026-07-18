@@ -998,6 +998,10 @@ interface EventEnvelope<K extends EventKind, P = unknown> {
 
 每个项目工作台开一个 SSE 长连接（`project_events`），与 LLM 流式 SSE（`llm_stream`）独立 channel。
 
+LLM provider 的上游 SSE 只由 Gateway 消费；Gateway 用 transport-neutral observer 把实时 delta 交给
+Writer / API，HTTP 层再分配从 1 开始的 wire `sequence`。客户端断开只 detach 下游订阅，后台继续生成、
+计量和落盘。M1 不把正文 chunk 写入 EventStore，也不提供 chunk 重放；刷新读取章节最终状态。
+
 #### 10.8.3 章节正文编辑与版本管理
 
 > **完整规约已拆出**：详见 `docs/frontend/editor-and-author-mode.md`
@@ -1040,7 +1044,7 @@ interface EventEnvelope<K extends EventKind, P = unknown> {
 - **Phase 1 LLM 范围（中文优化优先）**：DeepSeek（V3 / R1）+ Moonshot Kimi（v1-8k / 32k / 128k）+ 智谱 GLM（4 / 4-flash / 4-plus）。**主流目标用户为中文创作者**——这三家在中文叙事质量、价格、合规适配上是最优组合
 - **Anthropic Claude 留 Phase 2**：Phase 1 不接 Claude（成本不可控、对中文创作非必要、合规审批麻烦）；Phase 2 视用户反馈再评估
 - **Gateway 内部使用 TypeScript 原生 OpenAI-compatible ProviderAdapter** 作为多 provider 适配层：DeepSeek / Kimi / GLM / New API 类中转站都支持或基本兼容 OpenAI Chat Completions + stream；Gateway 通过原生 `fetch` 统一 SSE chunk、usage、错误映射、超时和 abort。LiteLLM TS SDK 不作为依赖；LiteLLM Proxy 可作为后续外部 provider adapter 预留
-- **M1 接线先用 `DeepSeek / deepseek-v4-flash` + mock**：Gateway 在外呼前确定单次物理 attempt 的 provider / model 并校验价格；adapter 不在内部重试或降级，每个实际 attempt 独立计量。完整多模型路由仍按后续阶段接入
+- **M1 接线先用 `DeepSeek / deepseek-v4-flash` + mock**：Gateway 在外呼前确定单次物理 attempt 的 call_id / provider / model 并校验价格；adapter 不在内部重试或降级，每个带准确 usage 的实际 attempt 独立计量。流式 usage 先完成 ledger 事务再对外发送；完整多模型路由仍按后续阶段接入
 - **统一走平台 key 池**：所有 LLM 调用经平台维护的 key 池（DeepSeek / Kimi / GLM 官方 + 中转站），通过路由表 + 健康度管理保证稳定；用户层不暴露 BYOK 配置——避免不稳定 key 影响体验 + 调用流量集中便于商业化结算
 - **BYOK 仅运维内部使用**：BYOK 作为平台 admin 配置 key 池中多渠道凭证的内部能力保留，不暴露给最终用户。Phase 2 视产品需要再考虑对高级用户开放
 - **统一走 LLM Gateway**：所有 Agent 的 LLM 调用都经 Gateway；接口契约由本系统定义，provider adapter / fetch / 可选 LiteLLM Proxy 都是内部实现细节

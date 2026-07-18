@@ -35,7 +35,7 @@ LLM Gateway 是**业务无关的 LLM 调用执行层**——它不知道这次�
 - 解析路由配置选定模型与 provider
 - 执行 LLM 调用（同步或流式）
 - 处理重试、熔断与兜底恢复
-- 记录 Token 使用、成本与异常事件
+- 记录每个物理 attempt 的 Token / 成本流水，并返回类型化异常终态
 - 把结果（同步响应或流式 chunk 序列）返回调用方
 
 ### 2.2 非目标
@@ -55,7 +55,7 @@ LLM Gateway **不承担**以下职责：
 |---|---|---|
 | **Context Orchestrator** | 接收 `AssembledContext` 转化为 messages 调用 LLM | 提供已装配的上下文 + 预算 |
 | **Writer / Reviewer / Director / GraphBuilder** | 执行 LLM 调用并返回结果（含流式） | 提供 prompt template + 业务级解析 |
-| **EventStore** | 写入 `llm_call_*` 事件（attempted / succeeded / failed / circuit_tripped 等） | 持久化与 replay |
+| **EventStore / Writer / Agent** | 返回 `attempts / usage_event_ids / 类型化终态`，供业务层组装聚合事件 | Writer / Agent 在最终业务事务 append `llm.stream_completed` 或 `llm.error_occurred`；EventStore 持久化与查询 |
 | **前端** | 通过 SSE 推送流式 chunk + Token 使用面板 | 渲染流式输出 + 用户操作 |
 
 ---
@@ -69,8 +69,13 @@ interface LLMGateway {
   // 同步调用（一次性返回完整响应）
   call(request: LLMRequest): Promise<LLMResponse>;
 
-  // 流式调用（返回 chunk 流）
-  stream(request: LLMRequest): AsyncIterable<LLMStreamChunk>;
+  // Gateway 持有并完整消费 provider 流；observer 只接收实时事件。
+  // Promise 在 terminal usage 已成功落账后才 resolve。
+  callStream(
+    request: LLMRequest,
+    observer: LLMStreamObserver,
+    options?: { execution_signal?: AbortSignal }
+  ): Promise<LLMStreamResult>;
 
   // Token 使用与成本查询
   getUsage(scope: UsageScope): Promise<UsageReport>;
@@ -81,8 +86,6 @@ interface LLMRequest {
   task_kind: TaskKind;              // 路由 hint，决定默认模型选择
   messages: Message[];              // 装配好的对话消息（system / user / assistant / tool）
   response_format?: 'text' | 'json' | { schema: JSONSchema };  // 输出格式约束
-  streaming: boolean;               // 是否流式
-  
   model_override?: ModelId;         // 用户级或调用级显式指定（覆盖路由）
   provider_override?: ProviderId;   // 用户级或调用级显式指定 provider
   budget_tokens: number;            // 由 Orchestrator 下发的预算（Gateway 不二次裁剪，超限直接报错）
@@ -102,38 +105,67 @@ interface LLMResponse {
   fallback_path?: FallbackStep[];   // 如经历了兜底降级，记录降级路径
 }
 
-interface LLMStreamChunk {
-  type: 'content' | 'thinking' | 'tool_use' | 'usage' | 'error' | 'done';
-  call_id: string;
-  sequence: number;                 // chunk 序号，从 0 递增（用于断线重连定位）
-  payload: unknown;
-  timestamp: string;
+type LLMStreamEvent =
+  | { type: 'content'; text: string; content_offset: number }
+  | { type: 'thinking'; text: string; redacted: boolean }
+  | { type: 'progress'; stage: 'calling_provider' | 'streaming'; attempt_no: number }
+  | { type: 'usage'; provider_family: LlmProviderFamily; attempt: MeteredLLMCallResult };
+
+interface LLMStreamObserver {
+  on_event(event: LLMStreamEvent): void | Promise<void>;
+}
+
+interface LLMStreamResult {
+  content: string;
+  final_attempt: MeteredLLMCallResult;
+  attempts: AttemptLog[];
+  usage_event_ids: string[];
 }
 ```
 
+`callStream` 刻意不返回裸 `AsyncIterable`。如果 HTTP 消费者提前结束 `for await`，生成器会执行
+`return()` 并把 provider 读取链一起取消，最后一帧 usage 可能永远到不了计量层。M1 的所有权固定如下：
+
+1. **ProviderAdapter** 只执行一个物理 attempt，消费 provider SSE，向内部 sink 推送
+   `content / thinking` delta，并用 Promise 返回含 terminal usage 的 `LlmProviderResult`。
+2. **`meteredLlmStream`** 独占 provider 流的消费权；收到终态结果后先提交
+   `llm_usage_events + quota_monthly_buckets`，再返回 `MeteredLlmCallResult`。
+3. **Gateway** 驱动 retry；observer 失败或客户端断开只让订阅者 detach，Gateway 继续消费、计量并完成业务调用。
+4. **HTTP / Writer 层**把 Gateway event 映射为 `../api/m1-api-contract.md §4` 的 wire SSE，负责
+   `sequence / request_id / trace_id / task_id / occurred_at / error / done`。Gateway 不提前宣告业务 `done`，因为后面还有 git commit 与 chapter 更新。
+
+标识所有权：`task_id` 来自 Agent Runtime，`trace_id` 来自请求管线；Gateway 在每个物理 attempt
+外呼前生成新的 UUIDv7 `call_id` 与递增 `attempt_no`。provider 响应 request ID 只作诊断，不能替代系统 `call_id`，也不得进入 prompt。
+
 ### 3.2 流式协议（SSE）
 
-**传输方式**：Server-Sent Events over HTTP，前端用 `EventSource` 或 `ReadableStream` 消费。WebSocket 留给前端实时通信（流式 LLM 不必走 WS）。
+ProviderAdapter 用原生 `fetch` 消费上游 SSE；Gateway 与 Agent 之间使用 transport-neutral observer，
+只有 API 层负责序列化下游 SSE。Writer generate 是带 CSRF 与幂等 header 的 POST，前端用
+`fetch + ReadableStream` 消费，不使用 `EventSource`。
 
-**chunk 顺序约定**：
+**成功路径顺序**：
 
 ```
-sequence 0  : { type: 'content', payload: { delta: '...' } }
-sequence 1  : { type: 'content', payload: { delta: '...' } }
-...
-sequence N  : { type: 'usage', payload: { input_tokens, output_tokens, ... } }
-sequence N+1: { type: 'done', payload: { call_id, model_used, ... } }
+progress(calling_provider)
+→ content / thinking ...
+→ usage（本物理 attempt 的 ledger 事务已提交）
+→ progress(committing_git / updating_chapter / completed，由 Writer 层追加)
+→ done（由 Writer 层追加）
 ```
 
 **心跳**：每 30 秒发送 `: keepalive` 注释行，防止中转站和前端代理超时关闭连接。
 
-**断线重连（Phase 1 简化版）**：
+**客户端断开（M1）**：
 
-- 客户端断开 → 服务端继续拉取 LLM 响应直到完成 → 完整响应写入 EventStore（`llm.stream_completed` 事件）
-- 客户端重连时携带 `call_id`，Gateway 从 EventStore 重放剩余 chunk
-- Phase 2 才考虑"边推边落盘 + 客户端按 sequence 续传"的高级机制
+- 客户端断开只终止下游订阅，不把 HTTP request abort signal 传给 provider；服务端继续拉取、计量并完成章节落盘。
+- M1 不把正文 chunk 或完整正文写入 EventStore，也不按 `call_id` 重放 chunk；用户刷新后读取章节状态与最终正文。
+- Gateway 只接受任务执行层持有的 `execution_signal`（进程 shutdown、任务级超时或未来显式取消）。
+- chunk 持久化与按 sequence 断点续传留 Phase 2。
 
-**错误中断**：流式过程中遇错 → 推送 `{ type: 'error', payload: { code, message, retriable } }` → 然后 `{ type: 'done' }` 结束流；调用方按 §4 重试策略决定是否重发整次调用。
+**错误中断**：Gateway 抛出类型化错误，Writer/API 层映射为一个 `error`，随后必须追加
+`done.failed`。失败 attempt 已返回准确 usage 时，必须先完成该 attempt 的 ledger 事务并发送对应
+`usage`；terminal usage 前断流时不得伪造零 token / 零成本流水，由 Writer / Agent 在最终业务事务记录
+`llm.error_occurred { usage_available: false }`。
 
 ---
 
@@ -155,6 +187,12 @@ Gateway 的重试不是盲目"再试一次"——按错误类型走**针对性�
 | **空响应** | 输出为空字符串 | 重试同模型同 provider 一次；仍空则降级模型 | 1 |
 | **token 超出 max_output** | provider 截断 | 提示调用方分段或换更大模型；不自动重试 | 0 |
 
+> **M1.A.12 实施切片**：本表是完整 Gateway 目标策略；M1 简化版只为 429 / 网络错误 / provider timeout 共享一次
+> 自动 retry（同一逻辑请求最多 2 个物理 attempt）。只有首个 attempt 尚未向 observer 发送任何
+> `content` 或 `thinking` 时才允许透明 retry；已有语义输出后必须以 `partial_failed` 结束，禁止拼接第二份开头。
+> 429 的有效 `Retry-After` 超过 5 秒时直接返回可重试错误；缺失时等待 1 秒，网络错误与 provider timeout 也固定等待 1 秒。
+> 完整纠错、切 provider、降级、切片与熔断留 M3。
+
 ### 4.2 主动纠错的重试 prompt 增强
 
 针对 `schema 解析失败`，重试时在原 prompt 末尾追加：
@@ -173,24 +211,25 @@ Gateway 的重试不是盲目"再试一次"——按错误类型走**针对性�
 
 ### 4.3 重试日志
 
-每次尝试都写入 `llm_call_attempted` 事件：
+每次尝试都进入逻辑调用返回的 `attempts`；准确 token / 成本只写对应 `llm_usage_events`，M1 不为物理
+attempt 在 EventStore 复制第二份明细：
 
 ```typescript
 interface AttemptLog {
+  call_id: string;
   attempt_no: number;
+  reason: ProviderAttemptReason;
   model: ModelId;
   provider: ProviderId;
   started_at: string;
   ended_at: string;
-  outcome: 'success' | 'retriable_error' | 'fatal_error' | 'fallback_triggered';
-  error_class?: string;             // 见 §4.1 表格
-  error_message?: string;
-  http_status?: number;
-  tokens_used?: TokenUsage;         // 即使失败也可能产生 token 计费（部分 provider）
+  outcome: 'succeeded' | 'failed' | 'partial_failed' | 'retriable_error';
+  error_code: LLMGatewayErrorCode | null;
+  usage_event_id: string | null;
 }
 ```
 
-总重试次数硬上限：**单次 `LLMRequest` 最多 5 次重试**（跨所有错误类型累计）；超限触发熔断进入 §5 兜底恢复链。
+M1 单次 `LLMRequest` 最多 2 个物理 attempt；M3 完整策略的总重试次数硬上限仍为 5 次（跨所有错误类型累计），超限进入 §5 兜底恢复链。
 
 ---
 
@@ -445,7 +484,9 @@ interface InternalProviderConfig {
 
 ### 8.1 监控对象
 
-M1 起，Gateway 对外只暴露 `meteredLlmCall(input)` 作为业务入口。所有 Agent、脚本和 API handler 禁止绕过它直接调用 provider；这条规则保证 token 消耗像磁盘 journal 一样先落流水，后续才能可靠重算成本。
+M1 起，Gateway 对外只暴露 `meteredLlmCall(input)`（同步）与 `meteredLlmStream(input, observer)`
+（流式）两条同源计量入口。所有 Agent、脚本和 API handler 禁止绕过它们直接调用 provider；两条入口
+共享预检、成本计算与 ledger finalizer，保证 token 消耗最终进入同一份可重算流水。
 
 每次成功、失败、partial 失败的 LLM 调用都写入 `llm_usage_events`：
 
@@ -458,6 +499,7 @@ interface TokenUsage {
 }
 
 interface LlmUsageEvent {
+  id: string;                       // usage_event_id（UUIDv7）
   call_id: string;
   task_id: string;
   task_kind: TaskKind;
@@ -508,6 +550,7 @@ Gateway 在任何 provider 外呼前先生成一次不可变执行计划：
 type ProviderAttemptReason = 'primary' | 'retry' | 'provider_switch' | 'model_downgrade';
 
 interface ProviderAttemptPlan {
+  callId: string;                  // Gateway 外呼前生成的 UUIDv7；一物理 attempt 一个
   providerId: ProviderId;           // 本次物理请求的 canonical provider id
   model: ModelId;                   // 本次实际执行、实际计价的 canonical model id
   attemptNo: number;                // 同一 LLMRequest 内从 1 递增
@@ -518,7 +561,11 @@ interface ProviderAttemptPlan {
 - `model_requested` 始终保留最初路由 / 用户选择；`model_used` 与 `provider_used` 来自本 attempt 的预选计划。
 - concrete adapter 一次只能执行计划中的一个物理请求，且其 canonical `providerId` 必须与计划一致；adapter 内禁止重试、切 provider 或降级。Gateway 驱动这些动作，并让每个可能消耗 token 的 attempt 独立经过 `meteredLlmCall`。
 - 外呼前必须校验 `attemptNo >= 1`、实际模型价格存在且有效、provider `cost_multiplier` 为有限非负数。任何校验失败都不得调用 provider。
-- provider 失败但返回 usage、或流式中断形成 partial usage 时，该 attempt 仍先独立落 usage event；没有 usage / call id 的传输失败按 §4 分类后由 Gateway 决定下一个 attempt。
+- 同步调用走 `meteredLlmCall`，流式调用走对称的 `meteredLlmStream`；二者共享预检与 ledger finalizer，禁止复制两套成本公式或事务逻辑。
+- provider 流式 `usage` 是 adapter Promise 的**唯一终态结果**，不是普通 delta；`meteredLlmStream` 提交 ledger 并取得 `usage_event_id` 后，Gateway 才能向 observer 发 `usage`。
+- provider 失败但返回准确 usage 时仍独立落 usage event；terminal usage 前的传输 / 协议失败不允许估算或写零值流水，由业务层记录 `llm.error_occurred { usage_available: false }` 后，Gateway 按 §4 决定是否 retry。
+- DeepSeek adapter 必须发送 `stream_options.include_usage=true`；缺 terminal usage 的“成功”响应属于协议错误。`inputTokens` 取 `prompt_cache_miss_tokens`，`cacheHitTokens` 取 `prompt_cache_hit_tokens`，并校验 `prompt_tokens = miss + hit`。
+- concrete adapter 必须核验流内 provider request id 一致，并核验响应 `model` 与 plan.model 相同；不一致时 fail closed，禁止按计划模型价格给暗中换模的调用计费。
 - 路由、价格查表和 adapter 选择均为进程内操作，不新增 LLM HTTP 往返，也不改写 prompt，因而不增加 token；每个已消耗 token 的 attempt 结束后会多一次必要的本地记账事务。Gateway 对同一 `LLMRequest` 内不变的归因 / 用户时区查询做 request-scoped memoize，重试时不得重复访问 DB。
 
 #### 8.1.2 成本归因校验（调用前 fail-fast）
@@ -602,53 +649,57 @@ Quota Service（`../../architecture.md §4.2`）按 §11.5 规则消费 `llm_usa
 
 | 事件类型 | 触发时机 | payload 关键字段 |
 |---|---|---|
-| `llm_call_attempted` | 每次重试前 | call_id / attempt_no / model / provider |
-| `llm_call_succeeded` | 调用成功 | call_id / usage / cost_microunits / currency / fallback_path? |
-| `llm_call_failed` | 单次重试失败（非最终） | call_id / attempt_no / error_class / error_message |
-| `provider_switched` | 进入 §5 层 2 | call_id / from_provider / to_provider / reason |
-| `model_downgraded` | 进入 §5 层 3 | call_id / from_model / to_model / reason |
-| `task_sliced` | 进入 §5 层 4 | original_task_id / slice_task_ids[] / strategy |
-| `llm_call_blocked` | 进入 §5 层 5 | call_id / attempts[] / fallback_path[] / pending_user_decision |
-| `provider_health_changed` | provider 健康度状态变化 | provider_id / old_status / new_status |
+| `llm.stream_completed` | 逻辑流及后续业务落盘完成 | task_id / final_call_id / usage_event_ids[] / total_chunks / completion_status / cost_microunits / currency |
+| `llm.error_occurred` | 逻辑流失败，尤其是无准确 usage 的传输 / 协议错误 | task_id / call_id? / attempt_no / usage_event_ids[] / error_kind / retry_count / usage_available |
 | `cost.threshold_reached` | 成本预警 | scope / scope_id / threshold / current |
-| `byok_validation_failed` | BYOK key 验证失败 | provider_id / reason |
-| `llm.stream_completed` | 流式调用完整结束（含错误结束） | call_id / total_chunks / completion_status / cost_microunits / currency |
+
+`llm_usage_events` 已是物理 attempt 的 append-only 计量 journal，M1 不在 EventStore 再复制每次 attempt 的
+token / 成本明细，避免双真相源和两个独立事务的成功窗口。`llm.stream_completed` 是业务聚合事件，由
+Writer / Agent 在最终状态更新事务里写入并引用全部 `usage_event_ids`；正文 chunk 与完整 prompt 不进 EventStore。
+
+M3 五层兜底接入时再增加 `llm.provider_switched / llm.model_downgraded / llm.task_sliced /
+llm.call_blocked / llm.provider_health_changed` 等过程事件；命名统一使用 `llm.*` namespace。
 
 ### 9.2 错误码标准
 
 ```typescript
 type LLMGatewayErrorCode =
-  | 'NETWORK_ERROR'
-  | 'RATE_LIMITED'
-  | 'AUTH_FAILED'
-  | 'PROVIDER_ERROR'
-  | 'PROMPT_TOO_LONG'
-  | 'CONTENT_FILTERED'
-  | 'SCHEMA_VALIDATION_FAILED'
-  | 'EMPTY_RESPONSE'
-  | 'OUTPUT_TRUNCATED'
-  | 'PROVIDER_UNSUPPORTED'        // 模型与 provider 不匹配
-  | 'BUDGET_EXCEEDED'             // 预算超限
-  | 'COST_THRESHOLD_BLOCKED'      // 成本预警阻塞
-  | 'CIRCUIT_TRIPPED'             // §5 层 5 终态
-  | 'BYOK_INVALID';
+  | 'llm.network_error'
+  | 'llm.provider_timeout'
+  | 'llm.rate_limited'
+  | 'llm.auth_failed'
+  | 'llm.provider_error'
+  | 'llm.provider_protocol_error'
+  | 'llm.model_mismatch'
+  | 'llm.prompt_too_long'
+  | 'llm.content_filtered'
+  | 'llm.schema_validation_failed'
+  | 'llm.empty_response'
+  | 'llm.output_truncated'
+  | 'llm.provider_unsupported'
+  | 'llm.budget_exceeded'
+  | 'llm.cost_threshold_blocked'
+  | 'llm.metering_write_failed'
+  | 'llm.cancelled'
+  | 'llm.gateway_circuit_tripped';
 ```
 
-每个错误对应明确的处理建议，调用方可据此决定是否进入 §5 兜底层。
+这是流内稳定错误码集合，与 HTTP 建连前的 `ErrorCode` 分层维护；内部异常类、provider 原始 message 和
+HTTP body 不进入 wire。每个错误对应明确处理建议，调用方据此决定是否 retry 或进入 §5 兜底层。
 
 ---
 
 ## 10. Phase 1 边界与约束
 
-- **三家中文优化模型**：Phase 1 接入 DeepSeek（V3 / R1）+ Moonshot Kimi（v1-8k / 32k / 128k）+ 智谱 GLM（4 / 4-flash / 4-plus）三家族；Anthropic Claude / GPT / Gemini 留 Phase 2
+- **M1 concrete provider**：先接 `mock` 与 DeepSeek 官方 OpenAI-compatible API，canonical model 为 `deepseek-v4-flash`；Kimi / GLM、多渠道中转与完整三家族路由留 M3，Anthropic Claude / GPT / Gemini 留 Phase 2
 - **ProviderAdapter 适配**：Gateway 内部用 TypeScript 原生 OpenAI-compatible ProviderAdapter + fetch 封装多 provider 差异；不依赖 LiteLLM TS SDK。LiteLLM Proxy / New API 仅作为外部 OpenAI-compatible provider adapter 预留，避免与本文档 §5 兜底链 / §6 路由表重复实现冲突
 - **BYOK 不暴露给用户**：Phase 1 所有 LLM 调用走平台 key 池；BYOK 仅作为平台运维侧的内部 key 管理能力
-- **官方 key 池规模**：Phase 1 至少接入 DeepSeek / Moonshot / 智谱 三家官方直连 + 1 个多家族中转站（具体中转站选型留实现阶段）
-- **流式断线重连**：Phase 1 简化版（断线后服务端继续拉取，重连时整段重放），高级 sequence 续传留 Phase 2
+- **官方 key 池规模**：M1 只要求 DeepSeek 官方配置入口；Moonshot / 智谱与多家族中转站随 M3 路由任务接入
+- **流式断线恢复**：M1 断线后服务端继续拉取并完成业务，但不持久化 / 重放 chunk；刷新读取章节最终状态。chunk 持久化与 sequence 续传留 Phase 2
 - **多实例流式路由**：Phase 1 用 sticky session 让 SSE 连接绑定到处理它的实例；消息总线模式留 Phase 2
 - **成本预警**：M1 启用项目月度成本上限（软）+ 用户月度 token 上限（按 input/output/cache_hit 分项 + 总成本 ¥ 双重统计）；日配额和用户级跨项目月度成本上限留后续
-- **健康检查**：Phase 1 实现基础心跳 + 5 分钟窗口失败计数；高级 SLA 监控留 Phase 2
-- **重试与兜底**：完整 5 层兜底链 Phase 1 必须实现；§5 层 4 任务切片 Phase 1 至少支持 Reviewer 与 GraphBuilder 切片，Writer 长章节切片可降级为"分章重试"
+- **健康检查**：provider pool 健康窗口随 M3 完整路由接入；M1 只记录单次调用结果与可观测错误
+- **重试与兜底**：M1 只实现“尚未输出语义 delta 的 429 / 网络错误 / provider timeout retry 1 次”；完整 5 层兜底、provider 切换、模型降级和任务切片留 M3
 - **缓存**：Phase 1 仅自动消费 DeepSeek `prompt_cache_hit_tokens` 折扣；不主动做 provider-specific `cache_control` 优化（Kimi / GLM 当前无公开 prompt cache 接口）。但 Orchestrator 必须按 `context-orchestrator-spec.md §4.4` 做 prompt-cache-friendly 确定性装配，Gateway 必须记录 cache 诊断字段；高级显式缓存策略留 Phase 2
 
 ---
@@ -659,7 +710,7 @@ type LLMGatewayErrorCode =
 |---|---|---|
 | Anthropic Claude 家族接入 | 新增 AnthropicProviderAdapter，或通过 LiteLLM Proxy 作为外部 OpenAI-compatible adapter 接入 | Gateway adapter 边界 + `LLMRequest.family` 字段已支持 |
 | 其他英文家族接入（GPT / Gemini） | GPT 可直接走 OpenAICompatibleProviderAdapter；Gemini 可新增专用 adapter 或通过 LiteLLM Proxy 接入 | 同上 |
-| 高级流式断线续传 | sequence-based 续传协议 | chunk 已带 sequence 字段，EventStore 已记录全程 |
+| 高级流式断线续传 | sequence-based 续传协议 | wire sequence 已保留；M1 不持久化 chunk |
 | 多实例消息总线流式路由 | 替换 sticky session 为 pub/sub 消息总线 | Phase 1 流式协议与事件契约不变 |
 | 智能成本优化 | prompt cache 主动管理 / 动态路由 / batch 调用 | cost monitoring 已记录详细 token 使用 |
 | 用户级跨项目预警 | 用户级 cost aggregation | CostRecord 已含 user 维度 |

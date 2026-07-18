@@ -48,6 +48,8 @@ const PROJECT_B = "00000000-0000-7000-8000-0000000000p2";
 const CHAPTER_A = "00000000-0000-7000-8000-0000000000c1";
 const MOCK_PROVIDER_ID = "mock";
 const FALLBACK_MODEL = "mock-chat-lite";
+const CALL_PRIMARY = "00000000-0000-7000-8000-0000000000d1";
+const CALL_SECONDARY = "00000000-0000-7000-8000-0000000000d2";
 
 // mock 模型单价（微元/token）：取整数让成本可手算核对。input 类 2、output 6。
 const PRICING: ModelPricingTable = {
@@ -150,11 +152,15 @@ function makeUsageStore(): {
 // 成功结果工厂：默认 succeeded + mock 模型/provider，可覆盖局部字段。
 function okResult(over: Partial<LlmProviderResult> = {}): LlmProviderResult {
   return {
-    callId: "call-1",
+    callId: CALL_PRIMARY,
+    providerRequestId: null,
+    model: "mock-chat",
     content: "生成的正文片段",
     usage: { inputTokens: 1000, outputTokens: 500, cacheHitTokens: 200, cacheCreationTokens: 0 },
     status: "succeeded",
     contextCapacity: { used: 1700, limit: 128000, utilization: 1700 / 128000 },
+    finishReason: "stop",
+    errorCode: null,
     ...over
   };
 }
@@ -163,17 +169,25 @@ const baseInput: MeteredLlmCallInput = {
   taskId: "task-1",
   taskKind: "writer_chapter_draft",
   modelRequested: "mock-chat",
-  attempt: { attemptNo: 1, reason: "primary", model: "mock-chat", providerId: MOCK_PROVIDER_ID },
+  attempt: {
+    callId: CALL_PRIMARY,
+    attemptNo: 1,
+    reason: "primary",
+    model: "mock-chat",
+    providerId: MOCK_PROVIDER_ID
+  },
   messages: [{ role: "user", content: "写第一章" }],
   budgetTokens: 8000,
   traceId: "trace-1"
 };
 
+type AttemptInput = Omit<ProviderAttemptPlan, "callId"> & { readonly callId?: string };
+
 function withAttempt(
-  attempt: Readonly<ProviderAttemptPlan>,
+  attempt: Readonly<AttemptInput>,
   over: Partial<Omit<MeteredLlmCallInput, "attempt">> = {}
 ): MeteredLlmCallInput {
-  return { ...baseInput, ...over, attempt };
+  return { ...baseInput, ...over, attempt: { callId: attempt.callId ?? CALL_PRIMARY, ...attempt } };
 }
 
 // 章节→项目归属解析钩子工厂：按固定映射返回 chapter 的 owner project（未登记 → null，模拟不存在/不可见）。
@@ -247,7 +261,7 @@ describe("meteredLlmCall —— 计量契约（mock 自测）", () => {
       okResult({
         status: "partial_failed",
         content: "只写到一半就断流的正文…",
-        errorCode: "provider.stream_truncated",
+        errorCode: "llm.network_error",
         usage: { inputTokens: 1000, outputTokens: 200, cacheHitTokens: 0, cacheCreationTokens: 0 }
       })
     );
@@ -266,7 +280,7 @@ describe("meteredLlmCall —— 计量契约（mock 自测）", () => {
     expect(result.costMicrounits).toBe(3200);
     expect(store.events).toHaveLength(1);
     expect(store.events[0]?.status).toBe("partial_failed");
-    expect(store.events[0]?.errorCode).toBe("provider.stream_truncated");
+    expect(store.events[0]?.errorCode).toBe("llm.network_error");
     expect(store.buckets.get(`user:${USER_A}:-:2026-06-01`)?.inputTokensConsumed).toBe(1000);
   });
 
@@ -361,7 +375,9 @@ describe("meteredLlmCall —— 计量契约（mock 自测）", () => {
     let seq = 0;
     const provider = new MockLlmProvider(MOCK_PROVIDER_ID, () => {
       seq += 1;
-      return okResult({ callId: `call-${seq}` });
+      return okResult({
+        callId: seq === 1 ? CALL_PRIMARY : CALL_SECONDARY
+      });
     });
     let now = new Date("2026-06-15T10:00:00.000Z");
     const deps = makeDeps(provider, {
@@ -377,7 +393,17 @@ describe("meteredLlmCall —— 计量契约（mock 自测）", () => {
 
     const first = await meteredLlmCall(deps, ctx, baseInput);
     now = new Date("2026-07-02T10:00:00.000Z");
-    const second = await meteredLlmCall(deps, ctx, baseInput);
+    const second = await meteredLlmCall(
+      deps,
+      ctx,
+      withAttempt({
+        callId: CALL_SECONDARY,
+        attemptNo: 2,
+        reason: "retry",
+        model: "mock-chat",
+        providerId: MOCK_PROVIDER_ID
+      })
+    );
 
     expect(first.periodMonth).toBe("2026-06-01");
     expect(second.periodMonth).toBe("2026-07-01");
@@ -526,6 +552,40 @@ describe("meteredLlmCall —— 计量契约（mock 自测）", () => {
     expect(store.buckets.size).toBe(0);
   });
 
+  const invalidProviderResults: readonly (readonly [string, Partial<LlmProviderResult>])[] = [
+    ["callId 与计划不一致", { callId: CALL_SECONDARY }],
+    ["model 与计划不一致", { model: FALLBACK_MODEL }],
+    [
+      "usage 出现负数",
+      { usage: { inputTokens: -1, outputTokens: 1, cacheHitTokens: 0, cacheCreationTokens: 0 } }
+    ],
+    ["succeeded 却没有正文", { content: "" }]
+  ];
+
+  it.each(invalidProviderResults)(
+    "provider 终态非法（%s）→ 落账前 ProviderAttemptError",
+    async (_name, over) => {
+      const store = makeUsageStore();
+      let providerCalls = 0;
+      const provider = new MockLlmProvider(MOCK_PROVIDER_ID, () => {
+        providerCalls += 1;
+        return okResult(over);
+      });
+      const deps = makeDeps(provider, { withTenantTransaction: store.withTenantTransaction });
+      const ctx: MeteringContext = {
+        tenantId: TENANT_A,
+        userId: USER_A,
+        projectId: PROJECT_A,
+        chapterId: null
+      };
+
+      await expect(meteredLlmCall(deps, ctx, baseInput)).rejects.toBeInstanceOf(ProviderAttemptError);
+      expect(providerCalls).toBe(1);
+      expect(store.events).toHaveLength(0);
+      expect(store.buckets.size).toBe(0);
+    }
+  );
+
   it("attempt 模型单价含负值 → provider 前 InvalidModelPricingError", async () => {
     const store = makeUsageStore();
     let providerCalls = 0;
@@ -591,7 +651,7 @@ describe("meteredLlmCall —— 计量契约（mock 自测）", () => {
     const store = makeUsageStore();
     const provider = new MockLlmProvider(MOCK_PROVIDER_ID, (request) => {
       expect(request.model).toBe(FALLBACK_MODEL);
-      return okResult({ callId: "call-downgrade" });
+      return okResult({ callId: CALL_SECONDARY, model: FALLBACK_MODEL });
     });
     const deps = makeDeps(provider, { withTenantTransaction: store.withTenantTransaction });
     const ctx: MeteringContext = {
@@ -601,6 +661,7 @@ describe("meteredLlmCall —— 计量契约（mock 自测）", () => {
       chapterId: null
     };
     const input = withAttempt({
+      callId: CALL_SECONDARY,
       attemptNo: 2,
       reason: "model_downgrade",
       model: FALLBACK_MODEL,
@@ -610,7 +671,7 @@ describe("meteredLlmCall —— 计量契约（mock 自测）", () => {
     const result = await meteredLlmCall(deps, ctx, input);
 
     expect(result).toMatchObject({
-      callId: "call-downgrade",
+      callId: CALL_SECONDARY,
       modelRequested: "mock-chat",
       modelUsed: FALLBACK_MODEL,
       providerUsed: MOCK_PROVIDER_ID,
@@ -633,16 +694,17 @@ describe("meteredLlmCall —— 计量契约（mock 自测）", () => {
       if (providerCalls === 1) {
         expect(request.model).toBe("mock-chat");
         return okResult({
-          callId: "call-primary-failed",
+          callId: CALL_PRIMARY,
           content: "",
           status: "failed",
-          errorCode: "provider.timeout_after_usage",
+          errorCode: "llm.provider_timeout",
           usage: { inputTokens: 100, outputTokens: 50, cacheHitTokens: 0, cacheCreationTokens: 0 }
         });
       }
       expect(request.model).toBe(FALLBACK_MODEL);
       return okResult({
-        callId: "call-downgrade-ok",
+        callId: CALL_SECONDARY,
+        model: FALLBACK_MODEL,
         usage: { inputTokens: 80, outputTokens: 40, cacheHitTokens: 0, cacheCreationTokens: 0 }
       });
     });
@@ -658,6 +720,7 @@ describe("meteredLlmCall —— 计量契约（mock 自测）", () => {
       deps,
       ctx,
       withAttempt({
+        callId: CALL_PRIMARY,
         attemptNo: 1,
         reason: "primary",
         model: "mock-chat",
@@ -681,6 +744,7 @@ describe("meteredLlmCall —— 计量契约（mock 自测）", () => {
       deps,
       ctx,
       withAttempt({
+        callId: CALL_SECONDARY,
         attemptNo: 2,
         reason: "model_downgrade",
         model: FALLBACK_MODEL,
@@ -693,17 +757,17 @@ describe("meteredLlmCall —— 计量契约（mock 自测）", () => {
     expect(store.events).toHaveLength(2);
     expect(store.events).toEqual([
       expect.objectContaining({
-        callId: "call-primary-failed",
+        callId: CALL_PRIMARY,
         status: "failed",
         modelRequested: "mock-chat",
         modelUsed: "mock-chat",
         inputTokens: 100,
         outputTokens: 50,
         costMicrounits: 500,
-        errorCode: "provider.timeout_after_usage"
+        errorCode: "llm.provider_timeout"
       }),
       expect.objectContaining({
-        callId: "call-downgrade-ok",
+        callId: CALL_SECONDARY,
         status: "succeeded",
         modelRequested: "mock-chat",
         modelUsed: FALLBACK_MODEL,
