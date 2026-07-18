@@ -54,12 +54,18 @@ bootstrap_ledger
 # bash 5.2 亦然），fresh 库账本为空正好触发——故用计数器统计已应用条数，全程不碰 ${#APPLIED[@]}。
 declare -A APPLIED
 preexisting=0
+if ! ledger_output="$(
+  printf 'SELECT version FROM nm_meta.schema_migrations;\n' | query_sql
+)"; then
+  echo "✗ 读取迁移账本失败，无法安全迁移" >&2
+  exit 1
+fi
 while IFS= read -r version; do
   if [[ -n "$version" ]]; then
     APPLIED["$version"]=1
     preexisting=$((preexisting + 1))
   fi
-done < <(printf 'SELECT version FROM nm_meta.schema_migrations;\n' | query_sql)
+done <<< "$ledger_output"
 
 # 按文件名升序应用 up 迁移（排除 *.down.sql）。命名约定 NNNN_desc.sql 使字典序 == 执行序。
 shopt -s nullglob

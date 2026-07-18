@@ -715,7 +715,7 @@ CREATE POLICY <table_name>_tenant_delete ON <table_name>
 | 事件与快照 | `event_store` / `snapshots` | 启用默认 tenant policy。EventStore append / replay / query 都必须在事务中设置 `app.tenant_id`。 |
 | 灵感与离线同步 | `inspirations` | 启用默认 tenant policy。`project_id nullable` 不影响 tenant 隔离；跨端同步冲突处理仍以 `tenant_id + id + revision` 为边界。 |
 | 扩展 Agent 配置 | `extension_agent_configs` | 启用默认 tenant policy。启停扩展、模型覆盖、优先级调整必须同时走 service 层权限校验。 |
-| 系统字典 / migration 元数据 | enum 类型、内部 schema version 表（**M1 已落地** `schema_migrations`，#36） | 不启用 tenant RLS。只允许 migration / maintenance role（dev 下超级用户 `narrative`）访问。 |
+| 系统字典 / migration 元数据 | enum 类型、内部 schema version 表（**M1 已落地** `nm_meta.schema_migrations`，#36；runner 的 fail-closed 与往返语义见 [`deployment-and-operations.md`](../../cross-cutting/deployment-and-operations.md) §8） | 不启用 tenant RLS。只允许 migration / maintenance role（dev 下超级用户 `narrative`）访问。 |
 
 ### 7.4 角色与绕过边界
 

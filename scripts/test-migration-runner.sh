@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+
+# 作者：lyty1997（Vincent-lu）
+# GitHub：https://github.com/lyty1997
+# 文件摘要：在隔离 PostgreSQL 数据库验证迁移 runner 的幂等往返、safe-empty 与账本查询 fail-closed。
+
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+# shellcheck source=scripts/lib/env-file.sh
+. "$ROOT_DIR/scripts/lib/env-file.sh"
+ensure_private_env_file "$ROOT_DIR/.env" "$ROOT_DIR/.env.example"
+
+set -a
+# shellcheck disable=SC1091
+. ./.env
+set +a
+
+COMPOSE_FILE="deploy/docker-compose.dev.yml"
+POSTGRES_ADMIN="${POSTGRES_USER:-narrative}"
+ROUNDTRIP_DB="nm_mig_runner_rt_${BASHPID}_${RANDOM}"
+BROKEN_DB="nm_mig_runner_bad_${BASHPID}_${RANDOM}"
+FIXTURE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/nm-migration-runner.XXXXXX")"
+ROUNDTRIP_FIXTURE="$FIXTURE_ROOT/roundtrip"
+BROKEN_FIXTURE="$FIXTURE_ROOT/broken"
+
+compose_exec() {
+  docker compose --env-file .env -f "$COMPOSE_FILE" exec -T postgres "$@"
+}
+
+psql_db() {
+  local database="$1"
+  shift
+  compose_exec psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_ADMIN" -d "$database" "$@"
+}
+
+drop_test_db() {
+  local database="$1"
+  compose_exec dropdb --if-exists --force -U "$POSTGRES_ADMIN" "$database"
+}
+
+cleanup() {
+  local status=$?
+  trap - EXIT INT TERM
+  drop_test_db "$ROUNDTRIP_DB" >/dev/null 2>&1 || true
+  drop_test_db "$BROKEN_DB" >/dev/null 2>&1 || true
+  rm -rf -- "$FIXTURE_ROOT"
+  exit "$status"
+}
+trap cleanup EXIT INT TERM
+
+assert_contains() {
+  local haystack="$1"
+  local needle="$2"
+  local context="$3"
+  if [[ "$haystack" != *"$needle"* ]]; then
+    echo "✗ $context：输出缺少「$needle」" >&2
+    echo "$haystack" >&2
+    exit 1
+  fi
+}
+
+assert_equals() {
+  local actual="$1"
+  local expected="$2"
+  local context="$3"
+  if [[ "$actual" != "$expected" ]]; then
+    echo "✗ $context：期望「$expected」，实际「$actual」" >&2
+    exit 1
+  fi
+}
+
+prepare_fixture() {
+  local fixture="$1"
+  local database="$2"
+  mkdir -p \
+    "$fixture/scripts/lib" \
+    "$fixture/deploy" \
+    "$fixture/packages/core/migrations"
+  cp scripts/db-migrate.sh scripts/db-rollback.sh "$fixture/scripts/"
+  cp scripts/lib/env-file.sh "$fixture/scripts/lib/"
+  cp deploy/docker-compose.dev.yml "$fixture/deploy/"
+  printf 'POSTGRES_USER=%s\nPOSTGRES_DB=%s\n' "$POSTGRES_ADMIN" "$database" > "$fixture/.env.example"
+  cp "$fixture/.env.example" "$fixture/.env"
+  chmod 0600 "$fixture/.env"
+
+  cat > "$fixture/packages/core/migrations/0001_fixture.sql" <<'SQL'
+CREATE TABLE fixture_marker (
+  id integer PRIMARY KEY
+);
+SQL
+  cat > "$fixture/packages/core/migrations/0001_fixture.down.sql" <<'SQL'
+DROP TABLE IF EXISTS fixture_marker;
+SQL
+}
+
+echo "▶ 创建隔离 runner 测试库"
+compose_exec createdb -U "$POSTGRES_ADMIN" --template=template0 "$ROUNDTRIP_DB"
+compose_exec createdb -U "$POSTGRES_ADMIN" --template=template0 "$BROKEN_DB"
+prepare_fixture "$ROUNDTRIP_FIXTURE" "$ROUNDTRIP_DB"
+prepare_fixture "$BROKEN_FIXTURE" "$BROKEN_DB"
+
+echo "▶ 验证空账本首次 migrate、重复 migrate 与完整 rollback"
+first_output="$(cd "$ROUNDTRIP_FIXTURE" && bash scripts/db-migrate.sh)"
+assert_contains "$first_output" "新应用 1，跳过 0，账本共 1 条" "首次 migrate"
+state="$(
+  psql_db "$ROUNDTRIP_DB" -tAX -c \
+    "SELECT (to_regclass('public.fixture_marker') IS NOT NULL)::text || '|' || (SELECT count(*)::text FROM nm_meta.schema_migrations);"
+)"
+assert_equals "$state" "true|1" "首次 migrate schema/账本"
+
+repeat_output="$(cd "$ROUNDTRIP_FIXTURE" && bash scripts/db-migrate.sh)"
+assert_contains "$repeat_output" "新应用 0，跳过 1，账本共 1 条" "重复 migrate"
+
+rollback_output="$(cd "$ROUNDTRIP_FIXTURE" && bash scripts/db-rollback.sh)"
+assert_contains "$rollback_output" "已回滚 1 个迁移" "完整 rollback"
+state="$(
+  psql_db "$ROUNDTRIP_DB" -tAX -c \
+    "SELECT (to_regclass('public.fixture_marker') IS NOT NULL)::text || '|' || (SELECT count(*)::text FROM nm_meta.schema_migrations);"
+)"
+assert_equals "$state" "false|0" "rollback schema/账本"
+
+empty_rollback_output="$(cd "$ROUNDTRIP_FIXTURE" && bash scripts/db-rollback.sh)"
+assert_contains "$empty_rollback_output" "账本为空，无已应用迁移可回滚" "空账本 rollback"
+
+echo "▶ 验证 0005 down 在缺少 idempotency_keys 表时可安全空跑"
+psql_db "$ROUNDTRIP_DB" --single-transaction --file=- \
+  < packages/core/migrations/0005_idempotency_operation_context.down.sql
+
+echo "▶ 用真实 PostgreSQL 畸形账本验证查询失败必须阻断"
+psql_db "$BROKEN_DB" --single-transaction <<'SQL'
+CREATE SCHEMA nm_meta;
+CREATE TABLE nm_meta.schema_migrations (
+  broken_column text
+);
+SQL
+
+set +e
+broken_output="$(cd "$BROKEN_FIXTURE" && bash scripts/db-migrate.sh 2>&1)"
+broken_status=$?
+set -e
+if [[ "$broken_status" -eq 0 ]]; then
+  echo "✗ 畸形账本查询失败被误判为成功" >&2
+  echo "$broken_output" >&2
+  exit 1
+fi
+assert_contains "$broken_output" "column \"version\" does not exist" "真实账本 SQL 失败"
+assert_contains "$broken_output" "读取迁移账本失败，无法安全迁移" "runner fail-closed"
+marker_exists="$(
+  psql_db "$BROKEN_DB" -tAX -c "SELECT (to_regclass('public.fixture_marker') IS NOT NULL)::text;"
+)"
+assert_equals "$marker_exists" "false" "账本失败后不得执行 migration"
+
+echo "✓ migration runner 隔离回归通过：empty/repeat/up/down/safe-empty/query-failure"

@@ -146,6 +146,9 @@ jobs:
           pnpm db:roles
           pnpm db:check
 
+      - name: Verify migration runner fail-closed and isolation
+        run: pnpm test:migrations
+
       - name: Verify 0003/0004 legacy-data upgrade and rollback
         run: bash scripts/test-migration-0003.sh
 

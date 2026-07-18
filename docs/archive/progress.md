@@ -3171,3 +3171,13 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **验证**：修改前 request-hash 9/9 基线通过；修改后定向 2 files / 12 tests 通过，同一组 golden/兼容 hash 完全不变，fixture 精确识别裸 NUL offset，真实仓库扫描为 0。`file` 已将目标识别为 UTF-8 JavaScript；`git check-attr` 确认 `text=set` / `diff=set` / `merge=text`，普通 diff 恢复逐行展示。完整 `pnpm verify` 全绿（26 files / 319 tests；文档链接、裸 NUL 门禁、Prettier、TypeScript、ESLint、Vitest 均通过）。
 
 **边界**：不改变 request hash、幂等 key、API、数据库或外部状态；不扫描明确的第三方/二进制资产。GitHub issue 在提交、推送且 dev CI 验收通过前保持打开。
+
+### 2026-07-18 | #88 migration down 与账本读取 fail-closed
+
+**完成内容**：`db-migrate.sh` 不再用 process substitution 承载账本查询；改为先在 `pipefail` 下以受守卫的 command substitution 捕获输出，连接/SQL/schema 任一失败都明确退出，只有查询成功的空输出才解释为 fresh 账本。0005 down 同时使用表级 `ALTER TABLE IF EXISTS` 与列级 `DROP COLUMN IF EXISTS`，缺少 `idempotency_keys` 时可在 `ON_ERROR_STOP=1` 下安全空跑。运维真相源补齐账本失败与 safe-empty 规则，已知问题记录 Bash 子进程退出码和父/子对象两级 IF EXISTS 陷阱。
+
+**测试护栏**：新增 fake-docker runner 单测，覆盖账本失败不下发 migration、合法空账本原子 apply、已有账本重复 migrate 全跳过；新增隔离 PostgreSQL 脚本，用随机临时数据库与合成 migration 实跑 empty → up → repeat → down → empty rollback，并构造缺 `version` 列的真实畸形账本验证 `psql -v ON_ERROR_STOP=1` 非零会阻断，另直接空跑 0005 down。CI database job 接入该隔离脚本，既有完整 0001–0005 rollback/re-apply 链保持不变。
+
+**验证**：迁移/回滚 runner 定向 2 files / 5 tests 通过；`bash -n` 与 `git diff --check` 通过。`pnpm test:migrations` 在真实 PostgreSQL 中完成 empty/repeat/up/down/safe-empty/query-failure 六段隔离矩阵，`ON_ERROR_STOP=1` 下 0005 缺表仅 NOTICE、畸形账本明确非零且未创建 marker，结束后数据库目录回读 0 个 `nm_mig_runner_%` 残留。完整 `pnpm verify` 全绿（27 files / 322 tests），`pnpm test:db` 真 PostgreSQL + 本地 Gitea E2E 全绿（10 files / 163 tests）。完整 0001–0005 rollback/re-apply 待 dev CI 在一次性环境复验。
+
+**边界**：测试只创建并清理随机临时数据库，不对开发业务库执行全链 rollback，不访问生产库、真实账户、隐私或资金。GitHub issue 在提交、推送且 dev CI 验收通过前保持打开。

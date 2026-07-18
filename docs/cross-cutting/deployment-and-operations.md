@@ -324,11 +324,12 @@ find "$BACKUP_ROOT" -name 'nm_*.tar.gpg*' -mtime +14 -delete
 **账本表** `nm_meta.schema_migrations(version text primary key, applied_at timestamptz not null default now())`：`version` = 迁移文件名去扩展名（如 `0001_business_foundation`）。由 runner 用 `CREATE TABLE IF NOT EXISTS` 引导创建（它无法把「自己被创建」记进自己，故不做成编号迁移），以超级用户 `narrative`（dev）建；**无 `tenant_id`**——对 RLS 守护测试（只枚举带 `tenant_id` 的表）与 Drizzle 漂移守护（只比对显式镜像表清单）双双隐形，符合 [`data-model.md`](../backend/data/data-model.md) §7.3「migration 元数据表不启用 tenant RLS」。**刻意放独立 schema `nm_meta` 而非 `public`**：0001 的 `GRANT ... ON ALL TABLES IN SCHEMA public` + `ALTER DEFAULT PRIVILEGES IN SCHEMA public` 会把 public 下所有表授权给 `system_role`，而 0001.down 的 `DROP ROLE system_role` 只 `REVOKE ON SCHEMA public`、不撤表级 ACL——账本表又不随业务表 DROP，残留 ACL 依赖会让 `DROP ROLE` 失败、CI rollback 步骤直接红。放 `nm_meta` 后账本只归超级用户，运行时角色永不触及，彻底躲开这条依赖。
 
 **幂等语义**：
-- `db:migrate`——引导账本 → 读已应用集合 → 升序扫 `migrations/NNNN_*.sql`（排除 `*.down.sql`）：已记录的**跳过**，未记录的在**外层事务** `BEGIN; <迁移 SQL>; INSERT schema_migrations; COMMIT;` 里 apply（应用与记账**原子**，杜绝半应用漂移）。重复跑 = 全跳过的 no-op。
-- `db:rollback`——引导账本 → 按 `version DESC` 逐个跑 `migrations/<version>.down.sql` + `DELETE` 账本行（同事务）。账本空 → 干净 no-op（空库 rollback-first 不再依赖各 down 脚本自身 `IF EXISTS`；但 down 脚本仍保留 `IF EXISTS` 作纵深，容许被直接手动执行）。
+- `db:migrate`——引导账本 → **受守卫地读取**已应用集合 → 升序扫 `migrations/NNNN_*.sql`（排除 `*.down.sql`）：已记录的**跳过**，未记录的在**外层事务** `BEGIN; <迁移 SQL>; INSERT schema_migrations; COMMIT;` 里 apply（应用与记账**原子**，杜绝半应用漂移）。重复跑 = 全跳过的 no-op。
+- `db:rollback`——引导账本 → **受守卫地读取** `version DESC` 集合 → 逐个跑 `migrations/<version>.down.sql` + `DELETE` 账本行（同事务）。账本空 → 干净 no-op（空库 rollback-first 不再依赖各 down 脚本自身 `IF EXISTS`；但 down 脚本仍保留 `IF EXISTS` 作纵深，容许被直接手动执行）。
+- 两个 runner 都必须先以 command substitution 捕获完整查询输出并检查退出码，再解析行；连接失败、SQL/schema 错误与合法空结果严格区分。任何账本查询失败都在执行 migration/down 之前明确退出，禁止把未知状态当 fresh/empty。Bash process substitution 的子进程退出码不受外层 `set -e` 保护，不得用于承载外部账本查询。
 
 **加一个迁移的标准流程**：
-1. 建 `packages/core/migrations/NNNN_desc.sql`（up）与 `NNNN_desc.down.sql`（down，与 up 严格对称、每条 DDL 带 `IF EXISTS` 保证可空跑）。`NNNN` 四位、字典序即执行序。
+1. 建 `packages/core/migrations/NNNN_desc.sql`（up）与 `NNNN_desc.down.sql`（down，与 up 严格对称、每条 DDL 带 `IF EXISTS` 保证可空跑）。子对象的 `DROP ... IF EXISTS` 不保护父表：例如删列必须写 `ALTER TABLE IF EXISTS ... DROP COLUMN IF EXISTS ...`。`NNNN` 四位、字典序即执行序。
 2. 若改表结构：同步 `packages/core/src/db/schema.ts` 的 Drizzle 镜像（列名 / 可空），否则 `schema-guards.test.ts` #11 漂移守护会红。
 3. 若**新增业务表**（带 `tenant_id`）：在 up 里 `ENABLE`+`FORCE ROW LEVEL SECURITY` + 建 policy + 给 `app_user`/`system_role` 显式 `GRANT`（写权限最小化），否则 #12 RLS 守护会红。系统/元数据表（无 `tenant_id`）不需要。
 4. 若引入有限集合字段：三处枚举同步（DB CHECK/enum、`core` 类型、`shared` wire z.enum，见 known-issues 0002 条）。
