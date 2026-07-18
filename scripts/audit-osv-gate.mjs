@@ -20,7 +20,8 @@
 // 忠实迁移沿用标签口径、不擅自把门禁收紧成 CVSS 阈值（那是另一个策略决定）。
 //
 // 入参：osv-scanner `--format=json` 输出文件路径。
-// fail-closed：文件缺失 / 非法 JSON / 有漏洞却全无法分级（schema 漂移）→ exit 1（宁可挂，也不把「没读懂」当「没 high+」）。
+// fail-closed：文件缺失 / 非法 JSON / 任一漏洞无法分级（恶意包通告或 schema 漂移）→ exit 1
+// （宁可挂，也不把「没读懂」当「没 high+」）。
 import { readFileSync } from "node:fs";
 
 /**
@@ -125,14 +126,8 @@ for (const result of results) {
 }
 
 const blocking = [...bucketFor("CRITICAL"), ...bucketFor("HIGH")];
-const passing = [
-  ...bucketFor("MODERATE"),
-  ...bucketFor("LOW"),
-  ...bucketFor("NONE"),
-  ...bucketFor("UNKNOWN")
-];
-const total = seen.size;
-const classified = total - bucketFor("UNKNOWN").length;
+const passing = [...bucketFor("MODERATE"), ...bucketFor("LOW"), ...bucketFor("NONE")];
+const unknown = bucketFor("UNKNOWN");
 
 console.log(
   `osv-scanner 门禁汇总：CRITICAL ${bucketFor("CRITICAL").length} / HIGH ${bucketFor("HIGH").length} / ` +
@@ -140,16 +135,17 @@ console.log(
     `NONE ${bucketFor("NONE").length} / UNKNOWN ${bucketFor("UNKNOWN").length}`
 );
 if (passing.length > 0) {
-  console.log("· 放行（moderate/low/none/unknown，交 Dependabot 周更）：");
+  console.log("· 放行（moderate/low/none，交 Dependabot 周更）：");
   for (const item of passing) console.log(`    ${item}`);
 }
 
-// fail-closed 守卫：有漏洞却一条都分不出级（全 UNKNOWN）——极可能是 osv-scanner 输出 schema 变了、
-// database_specific.severity / max_severity 字段没读到，会把「没读懂严重度」误判成「没 high+」放绿。宁可挂。
-if (total > 0 && classified === 0) {
+// UNKNOWN 既可能是 osv-scanner 输出 schema 漂移，也可能是 MAL-* 等本身未提供 severity/CVSS 的恶意包通告。
+// 无论同一报告里是否还存在可分级 advisory，都不能把「无法裁决」并入低危放行桶。
+if (unknown.length > 0) {
   console.error(
-    `✗ 扫到 ${total} 条漏洞却全部无法分级（schema 可能变动）——fail-closed 阻断，请核对 osv-scanner 输出字段。`
+    `✗ 存在 ${unknown.length} 条无法分级的漏洞（恶意包通告或 schema 可能变动）——fail-closed 阻断，请人工核对：`
   );
+  for (const item of unknown) console.error(`    ${item}`);
   process.exit(1);
 }
 

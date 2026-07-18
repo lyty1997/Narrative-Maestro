@@ -53,5 +53,5 @@ GitHub：https://github.com/lyty1997
 
 | ID | 检索词 / 现象 | 稳定处理 |
 |---|---|---|
-| CI-01 | `pnpm audit`、npmmirror、410、audit endpoint | 当前门禁使用 osv-scanner；不得把 advisory 端点失败解释为“无漏洞”，扫描与 schema 解析必须 fail-closed。 |
+| CI-01 | `pnpm audit`、npmmirror、410、audit endpoint、OSV UNKNOWN | 当前门禁使用 osv-scanner；不得把 advisory 端点失败解释为“无漏洞”，扫描、schema 解析及每一条无法分级 advisory 都必须 fail-closed。 |
 | GH-02 | 本机 `gh 2.45.0`、`gh pr edit --base`、GraphQL projectCards | 优先升级 CLI；旧版复现该错误且暂不能升级时，用 REST `gh api ... -X PATCH` 修改并回读确认。 |

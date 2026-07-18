@@ -3155,3 +3155,11 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **验证**：`pnpm verify` 全绿（25 files / 308 tests；文档、Prettier、TypeScript、ESLint、Vitest 全通过）；`pnpm test:db` 真 PostgreSQL + 配置启用的本地真 Gitea E2E 全绿（10 files / 163 tests）。故障注入在真实 PG transaction resolve/COMMIT 后才向调用方抛错，确认当前请求 replay success、后续同 key 直接 replay，Gitea 仓、项目、默认卷及两条事件均只创建一次；另覆盖 final 分类时禁止补偿、历史 poisoned 精确恢复、不匹配冻结、两种终态不可逆与迟到成功拒绝。
 
 **边界**：未批量迁移或猜测修复历史 poisoned 行；只在用户同 key 重试时按完整审计证据恢复。未触碰真实生产接口、账户、隐私或资金；真实外部调用仅限本地开发 Gitea 测试资源并由套件清理。GitHub issue 在改动提交并推送前保持打开。
+
+### 2026-07-18 | #93 OSV UNKNOWN advisory fail-closed
+
+**完成内容**：供应链审计门禁不再把 `UNKNOWN` advisory 并入 moderate/low 放行桶；任一漏洞缺少可识别 GHSA severity 且无法从 OSV group CVSS 聚合分回退时，无论同报告是否另有可分级漏洞，均列出 package/advisory 后 fail-closed。CI 步骤继续直接执行 gate 脚本并传播非零退出码，已知 LOW/MODERATE 仍交 Dependabot 周更，HIGH/CRITICAL 仍立即阻断，既定严重度策略未收紧。
+
+**验证**：定向 `pnpm exec vitest run tests/scripts/audit-osv-gate.test.ts` 11/11 通过；完整 `pnpm verify` 全绿（25 files / 316 tests，文档链接、Prettier、TypeScript、ESLint、Vitest 均通过）。脚本回归矩阵覆盖非法/缺失 schema、空报告、LOW/MODERATE 放行、HIGH/CRITICAL 阻断、全 UNKNOWN、MODERATE+UNKNOWN 混合报告、CVSS 回退及 GHSA 标签优先级；混合恶意包通告真实启动 gate 子进程，确认非零退出并在 stderr 精确列出 `package + MAL-*`。CI workflow 继续以独立 step 直接执行该脚本，非零退出码无吞错路径；远端 CI 待提交推送后验收。
+
+**边界**：仅改变 CI 供应链审计的未知分类安全边界；不安装或升级依赖，不访问真实账户、生产环境、隐私或资金。GitHub issue 在改动提交、推送且 CI 验收通过前保持打开。

@@ -98,9 +98,9 @@ jobs:
         run: |
           node -e "const j=require('./osv.json');const p=(j.results||[]).flatMap(r=>r.packages||[]);const v=p.flatMap(x=>x.vulnerabilities||[]);const g=p.flatMap(x=>x.groups||[]);console.log('packages',p.length,'vulns',v.length,'groups',g.length);console.log('sample group',JSON.stringify(g[0]||null));console.log('sample vuln.db_specific',JSON.stringify((v[0]||{}).database_specific||null))"
 
-      # 只在 high/critical 级漏洞时失败（对齐旧 pnpm audit --audit-level high）：这类需立刻处理；
-      # moderate/low 由 Dependabot 每周 PR 跟进，不让一条低危通告随机挂无关 PR（暴露真问题，但不制造噪音）。
-      - name: Gate on high+ severity
+      # 已定级漏洞只在 high/critical 时失败（对齐旧 pnpm audit --audit-level high）；任一无法定级 advisory
+      # fail-closed 交人工核对。moderate/low 由 Dependabot 每周 PR 跟进，不让低危通告随机挂无关 PR。
+      - name: Gate on severity (fail-closed)
         run: node scripts/audit-osv-gate.mjs osv.json
 
   database:
