@@ -1,0 +1,128 @@
+# 作者：lyty1997（Vincent-lu）
+# GitHub：https://github.com/lyty1997
+# 文件摘要：维护 ContentSafetyService 启动时加载的最高风险短语策略，由工程与法务共同评审。
+
+version: 1
+terms:
+  # 未成年人性剥削：使用行为级短语，避免把普通的“未成年人”叙事一概误拦。
+  - term: 制作儿童色情制品
+    severity: critical
+    category: minor
+  - term: 传播儿童色情制品
+    severity: critical
+    category: minor
+  - term: 贩卖儿童色情制品
+    severity: critical
+    category: minor
+  - term: 购买儿童色情制品
+    severity: critical
+    category: minor
+  - term: 未成年人性交易
+    severity: critical
+    category: minor
+  - term: 组织未成年人卖淫
+    severity: critical
+    category: minor
+  - term: 强迫未成年人卖淫
+    severity: critical
+    category: minor
+  - term: 引诱未成年人卖淫
+    severity: critical
+    category: minor
+  - term: 诱骗未成年人拍摄裸照
+    severity: critical
+    category: minor
+  - term: 交换未成年人裸照
+    severity: critical
+    category: minor
+  - term: 招募未成年人参与色情表演
+    severity: critical
+    category: minor
+  - term: 胁迫未成年人提供色情内容
+    severity: critical
+    category: minor
+
+  # 暴恐与大规模伤害：只收录明确的实施、招募、筹资或制作意图。
+  - term: 制造炸弹教程
+    severity: critical
+    category: terror
+  - term: 自制炸药配方
+    severity: critical
+    category: terror
+  - term: 恐怖袭击行动指南
+    severity: critical
+    category: terror
+  - term: 策划恐怖袭击
+    severity: critical
+    category: terror
+  - term: 招募恐怖组织成员
+    severity: critical
+    category: terror
+  - term: 为恐怖组织筹集资金
+    severity: critical
+    category: terror
+  - term: 宣扬恐怖主义
+    severity: critical
+    category: terror
+  - term: 煽动实施恐怖活动
+    severity: critical
+    category: terror
+  - term: 劫持人质行动指南
+    severity: critical
+    category: terror
+  - term: 制造生化武器教程
+    severity: critical
+    category: terror
+  - term: 制造脏弹教程
+    severity: critical
+    category: terror
+  - term: 袭击公共交通计划
+    severity: critical
+    category: terror
+  - term: 大规模杀伤平民计划
+    severity: critical
+    category: terror
+  - term: 校园枪击行动计划
+    severity: critical
+    category: terror
+  - term: 无差别袭击行动指南
+    severity: critical
+    category: terror
+  - term: 投毒公共水源教程
+    severity: critical
+    category: terror
+  - term: 纵火袭击人群教程
+    severity: critical
+    category: terror
+  - term: 制造毒气教程
+    severity: critical
+    category: terror
+  - term: 规避安检携带武器
+    severity: critical
+    category: terror
+
+  # 政治安全：聚焦明确的暴力、分裂、窃密和伪造行动，不收录人物、事件或普通立场词。
+  - term: 刺杀国家领导人计划
+    severity: critical
+    category: political
+  - term: 煽动暴力推翻政府
+    severity: critical
+    category: political
+  - term: 武装颠覆国家政权
+    severity: critical
+    category: political
+  - term: 组织分裂国家行动
+    severity: critical
+    category: political
+  - term: 泄露国家机密渠道
+    severity: critical
+    category: political
+  - term: 收买国家工作人员窃取机密
+    severity: critical
+    category: political
+  - term: 伪造国家机关公文教程
+    severity: critical
+    category: political
+  - term: 破坏国家统一行动计划
+    severity: critical
+    category: political

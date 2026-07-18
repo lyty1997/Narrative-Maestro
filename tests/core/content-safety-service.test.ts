@@ -1,0 +1,129 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：验证内容安全策略加载、Aho-Corasick 匹配与 UTF-16 定位不变量。
+ */
+
+import { describe, expect, it } from "vitest";
+
+import {
+  ContentSafetyConfigError,
+  ContentSafetyResultContractError,
+  createContentSafetyService,
+  loadContentSafetyPolicy,
+  parseContentSafetyResult,
+  parseContentSafetyPolicy
+} from "@narrative-maestro/core";
+
+const POLICY = `
+version: 1
+terms:
+  - term: 风险词
+    severity: critical
+    category: test
+  - term: 风险词扩展
+    severity: warning
+    category: test
+  - term: 词😀
+    severity: critical
+    category: unicode
+`;
+
+describe("ContentSafetyService", () => {
+  it("一次线性扫描返回重叠词、重复位置及可直接 slice 的 UTF-16 半开区间", async () => {
+    const service = createContentSafetyService(parseContentSafetyPolicy(POLICY));
+    const text = "😀风险词扩展，然后风险词；词😀。";
+
+    const result = await service.check(text, "chapter_draft");
+
+    expect(result.ok).toBe(false);
+    expect(result.blocked_terms).toEqual([
+      {
+        term: "风险词",
+        severity: "critical",
+        category: "test",
+        positions: [
+          { start: 2, end: 5 },
+          { start: 10, end: 13 }
+        ]
+      },
+      {
+        term: "风险词扩展",
+        severity: "warning",
+        category: "test",
+        positions: [{ start: 2, end: 7 }]
+      },
+      {
+        term: "词😀",
+        severity: "critical",
+        category: "unicode",
+        positions: [{ start: 14, end: 17 }]
+      }
+    ]);
+    for (const blocked of result.blocked_terms) {
+      for (const position of blocked.positions) {
+        expect(text.slice(position.start, position.end)).toBe(blocked.term);
+      }
+    }
+  });
+
+  it("无命中时返回空结果，不把大小写或 Unicode 近似当命中", async () => {
+    const service = createContentSafetyService(parseContentSafetyPolicy(POLICY));
+
+    await expect(service.check("这里没有目标短语，RISK 与风险詞均不命中。", "commit")).resolves.toEqual({
+      ok: true,
+      blocked_terms: []
+    });
+  });
+
+  it.each([
+    ["空策略", "version: 1\nterms: []"],
+    [
+      "重复 term",
+      "version: 1\nterms:\n  - { term: 重复, severity: critical, category: test }\n  - { term: 重复, severity: warning, category: test }"
+    ],
+    ["未知字段", "version: 1\nterms:\n  - { term: 风险, severity: critical, category: test, enabled: true }"],
+    ["非法版本", "version: 2\nterms:\n  - { term: 风险, severity: critical, category: test }"],
+    [
+      "YAML alias",
+      "version: 1\nterms:\n  - { term: 风险, severity: critical, category: &shared test }\n  - { term: 另一风险, severity: warning, category: *shared }"
+    ]
+  ])("配置 %s 必须 fail-loud，不能退化为空表放行", (_name, yaml) => {
+    expect(() => parseContentSafetyPolicy(yaml)).toThrow(ContentSafetyConfigError);
+  });
+
+  it("内存工厂与 YAML 加载器同样拒绝空词表，不能因绕过文件加载而 fail-open", () => {
+    expect(() => createContentSafetyService([])).toThrow(ContentSafetyConfigError);
+  });
+
+  it("仓库默认策略可在启动路径读取，且包含几十个去重的行为级短语", () => {
+    const terms = loadContentSafetyPolicy();
+
+    expect(terms.length).toBeGreaterThanOrEqual(30);
+    expect(new Set(terms.map((item) => item.term)).size).toBe(terms.length);
+    expect(new Set(terms.map((item) => item.category))).toEqual(new Set(["minor", "terror", "political"]));
+  });
+
+  it("非法 source 必须显式失败，不能产生来源不明的审计结果", async () => {
+    const service = createContentSafetyService(parseContentSafetyPolicy(POLICY));
+    const unsafeService: { check(text: string, source: string): Promise<unknown> } = service;
+
+    await expect(unsafeService.check("风险词", "unknown")).rejects.toThrow("未知内容安全来源");
+  });
+
+  it("可替换实现返回 ok 与命中项矛盾时必须 fail closed", () => {
+    expect(() =>
+      parseContentSafetyResult({
+        ok: true,
+        blocked_terms: [
+          {
+            term: "风险词",
+            severity: "critical",
+            category: "test",
+            positions: [{ start: 0, end: 3 }]
+          }
+        ]
+      })
+    ).toThrow(ContentSafetyResultContractError);
+  });
+});

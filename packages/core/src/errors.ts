@@ -12,8 +12,15 @@
  * 这与 `repositories/pg/errors.ts` 的轻量 `RepositoryConflictError` 同源思路（携 code，由边界映射），
  * 但 `DomainError` 多带 params / httpStatus / 幂等终态语义，覆盖 service facade 的业务拒绝场景。
  */
-import { ERROR_HTTP_STATUS } from "@narrative-maestro/shared";
-import type { ConflictErrorCode, ErrorCode, ErrorParams } from "@narrative-maestro/shared";
+import { ContentSafetyBlockedFailureBodySchema, ERROR_HTTP_STATUS } from "@narrative-maestro/shared";
+import type {
+  ConflictErrorCode,
+  ContentSafetyBlockedTerm,
+  ContentSafetySeverity,
+  ContentSafetySource,
+  ErrorCode,
+  ErrorParams
+} from "@narrative-maestro/shared";
 
 // DomainError 构造选项：httpStatus 缺省取 ERROR_HTTP_STATUS[code]（单源，避免与 shared 状态表漂移）。
 export interface DomainErrorOptions {
@@ -60,6 +67,55 @@ export class ConflictDomainError<C extends ConflictErrorCode> extends DomainErro
     this.name = "ConflictDomainError";
     this.code = code;
     this.current = current;
+  }
+}
+
+/** 可替换 ContentSafetyService 返回了不符合共享契约的结果；确定性 adapter 缺陷不得放行或无限重试。 */
+export class ContentSafetyResultContractError extends Error {
+  constructor(cause: unknown) {
+    super("ContentSafetyService 返回结果不符合共享契约", { cause });
+    this.name = "ContentSafetyResultContractError";
+  }
+}
+
+/**
+ * 内容合规确定性拒绝：除普通标量 params 外携带首次扫描的命中快照，供 UoW 冻结及 API 高亮响应。
+ * 正文不进入本错误；调用方只能传已由 ContentSafetyResultSchema 校验的命中项。
+ */
+export class ContentSafetyDomainError extends DomainError {
+  readonly source: ContentSafetySource;
+  readonly severity: ContentSafetySeverity;
+  readonly blockedTerms: readonly ContentSafetyBlockedTerm[];
+
+  constructor(source: ContentSafetySource, blockedTerms: readonly ContentSafetyBlockedTerm[]) {
+    const severity: ContentSafetySeverity = blockedTerms.some((blocked) => blocked.severity === "critical")
+      ? "critical"
+      : "warning";
+    // 构造时再守一次专用 wire schema：未来 L1 / 云安全 adapter 即使绕过当前 publish parser，仍不能
+    // 生成空命中、重复 term、非法位置或 severity/count 漂移的终态快照。
+    const parsedBody = ContentSafetyBlockedFailureBodySchema.safeParse({
+      error_code: "content_safety.blocked",
+      params: { source, severity, blocked_terms_count: blockedTerms.length },
+      blocked_terms: blockedTerms
+    });
+    if (!parsedBody.success) {
+      throw new ContentSafetyResultContractError(parsedBody.error);
+    }
+    const body = parsedBody.data;
+    const frozenTerms = body.blocked_terms.map((blocked) =>
+      Object.freeze({
+        ...blocked,
+        positions: Object.freeze(blocked.positions.map((position) => Object.freeze({ ...position })))
+      })
+    );
+    super("content_safety.blocked", {
+      params: body.params,
+      idempotencyFinal: true
+    });
+    this.name = "ContentSafetyDomainError";
+    this.source = body.params.source;
+    this.severity = body.params.severity;
+    this.blockedTerms = Object.freeze(frozenTerms);
   }
 }
 

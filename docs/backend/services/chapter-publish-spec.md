@@ -18,9 +18,9 @@ GitHub：https://github.com/lyty1997
 
 > ⚠️ Gitea commit 是**非事务的前向副作用**（`PUT /contents` 直接推进 `main`），无法与 PG 事务原子绑定。因此一致性目标按 `eventstore-spec §8.3` 的现实约束定义（**详见 §3.5**），**不是**「绝不产生孤儿 commit」这种做不到的承诺，而是：① 同一 `Idempotency-Key` 重试不产生**重复** commit / 版本行（content_hash 复用）；② 常见乐观锁冲突在 commit **之前**拒绝（无孤儿）；③ 崩溃/并发的残留窗口可能让 Gitea `main` 短暂领先于 PG `git_ref`，靠同 key 重试自愈收敛或对账兜底，**不丢数据、不重复登记**。
 
-**范围内（A.11）**：GiteaClient 的 commit / getFile / listVersions / getVersion / diff / revert；`ChapterService.publish` / `revert`；`ChapterVersionRepository`；UoW 外部副作用钩子；`chapter.reverted` 事件 schema；publish/versions/diff/revert 路由（随 service 切片同片落地）。
+**范围内（A.11）**：GiteaClient 的 commit / getFile / listVersions / getVersion / diff / revert；`ChapterService.publish` / `revert`；`ChapterVersionRepository`；UoW 外部副作用钩子；`chapter.reverted` 事件 schema；publish/versions/diff/revert 路由（随 service 切片同片落地）；publish 在 Gitea 调用前执行 `ContentSafetyService` L3 检查并冻结 422 失败。
 
-**范围外**：① `content_safety.blocked`——ContentSafetyService 未建，错误码先在 ABI 占位，publish 暂不调用；② APPROVED/COMPLETED 打 tag——`git-governance §3` 明示 publish 不打 tag，归审批流（后续）；③ writer/stylist 触发的 `chapter.generated`——属 B.04，不在本链。
+**范围外**：① APPROVED/COMPLETED 打 tag——`git-governance §3` 明示 publish 不打 tag，归审批流（后续）；② writer/stylist 触发的 `chapter.generated`——属 B.04，不在本链。
 
 ---
 
@@ -60,6 +60,7 @@ GitHub：https://github.com/lyty1997
 opts.operationContext?: { initialValue, decode } // 可选；tx1 新建时持久化、reclaim 复用首次值
 opts.externalEffect?: (ctx, operationContext) => Promise<E> // tx1 提交后、tx2 开启前执行；产出 E 透传给 fn
 opts.compensateExternalEffect?: (effect, ctx) => Promise<void>   // tx2 终态(final)失败时 best-effort 拆掉钩子已建的副作用（opt-in，#10）
+opts.onFinalFailure?: (tx, error) => Promise<void> // 本次 CAS 落 failed_final 后、同一 PG 事务内追加失败审计
 fn: (tx, effect: E) => Promise<R>           // effect 为钩子产出（如 { sha }）；无钩子时 E=undefined
 ```
 
@@ -67,6 +68,7 @@ fn: (tx, effect: E) => Promise<R>           // effect 为钩子产出（如 { sh
 - 泛型 `E` 默认 `undefined`：无 `externalEffect` 的调用（createChapter 等纯 PG 写）签名与行为**完全不变**，`fn` 仍可只声明 `(tx)`，`effect` 为 `undefined`。
 - 钩子在 **tx1 已提交之后**执行：保证「先持久化幂等行、再做外部副作用」，崩溃窗口里幂等行已落地（processing），重试可 reclaim。
 - 钩子与 tx2 同处一个 `try`：两者任一抛错都走 tx3 `markFailure`（`classifyFailure` 决定 final/retryable），钩子失败时副作用「可能已发生」→ 不删幂等行。
+- **失败终态钩子 `onFinalFailure`（opt-in）**：只在 tx3 的 CAS 返回 `marked` 后执行，和 `failed_final` 同事务提交；CAS 发现既有 succeeded / failed_final、retryable 或 replay 均不调用。publish 用它追加脱敏 `content_safety.blocked`，保证正常重放不重复审计且 ambiguous success 不被误记失败；钩子不得调用 Gitea 等外部系统。
 - **补偿钩子 `compensateExternalEffect`（opt-in，回应 #10）**：仅当三者同时满足时，UoW 在 `markFailure` 之后 **best-effort** 调一次补偿器拆掉副作用——① 失败被分类为 **final**（同 key 重放不再跑钩子 → 副作用确定成孤儿）；② 钩子**已成功执行过**（`effectRan` 标志，非钩子自身失败；钩子失败时副作用可能没建/建了一半，留给重试 reclaim）；③ 调用方提供了补偿器。补偿吞错经 `onBackgroundError` 上报，**绝不覆盖**要返回用户的原始业务错误。**retryable 不补偿**——留副作用给同 key 重试复用（createRepo create-or-get / commit content_hash）。补偿是 opt-in：`createProject` 提供（删孤儿仓，§3.4），`publish`/`revert` **不提供**——其 commit 残留按 §3.5-④ 走对账，删历史 commit 既危险又无必要。
 
 ### 3.3 失败语义（对齐 §7.3）
@@ -276,7 +278,8 @@ Gitea 1.24.6 端点按运行实例 swagger 校准（review #6）。
 ## 7. 状态前置与错误码
 
 - **状态前置**：publish 默认不改 `status`（只 `submit_for_review=true` 触发迁移）。M1 publish 入口对齐 `m1-api-contract`：草稿编辑入口仅 `USER_REVIEW`/`APPROVED`（编辑器 toggle）；service 校验后再调 repo。
-- **错误码**（均已在 `shared/src/api/errors.ts` ABI）：`chapter.not_found`、`chapter.revision_conflict`/`draft_revision_conflict`/`git_ref_conflict`(409)、`gitea.unavailable`(503)、`gitea.version_not_found`(404)。`content_safety.blocked`(422) 占位不调用（范围外）。
+- **内容安全顺序**：先在只读短事务完成资源可见性、三把乐观锁、`submit_for_review` 状态和草稿存在性校验；随后对权威 `draft_content_temp` 以 source=`commit` 扫描。命中时不调用 Gitea，UoW 在同一失败事务原子写 `failed_final` 快照与脱敏 `content_safety.blocked` 事件；首次响应和 replay 返回同一 `blocked_terms`。只有扫描通过才计算正文 hash 并进入 Gitea commit。
+- **错误码**（均已在 `shared/src/api/errors.ts` ABI）：`chapter.not_found`、`chapter.revision_conflict`/`draft_revision_conflict`/`git_ref_conflict`(409)、`content_safety.blocked`(422)、`gitea.unavailable`(503)、`gitea.version_not_found`(404)。
 - DomainError → AppError 经全局 `onError` 翻译（沿用「Hono 子 app 抛错父中间件 catch 不到」的修法）。
 
 ---

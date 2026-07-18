@@ -3203,3 +3203,13 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **验证**：`pnpm check:docs` 通过（扫描 35 份 Markdown，无悬空引用）；`git diff --check` 通过。
 
 **边界**：仅修改项目工程规则、索引与进度台账，不改变产品设计、生产代码、接口、数据模型或外部状态；未执行 push 或其他远端写操作。
+
+### 2026-07-18 | ContentSafetyService 与发布 L3 合规门禁
+
+**完成内容**：实现由版本化 YAML 驱动、启动时严格校验的 `ContentSafetyService`，文件加载器与内存工厂共享非空、字段、重复项和 PostgreSQL 文本安全边界，禁止空表静默放行；使用 Aho-Corasick 单遍扫描草稿正文，并统一以 UTF-16 半开区间返回命中位置。新增共享结果与专用 422 错误契约；发布链路在任何 Gitea 调用前执行合规检查，命中时冻结 `failed_final` 幂等快照，同 key 重放返回完全相同的 `blocked_terms`，不会创建 commit、revision 或 version。适配器返回畸形结果时 fail closed 为终态 `system.unknown` 500，避免可重试死循环。
+
+**事务与审计边界**：幂等 UoW 新增窄化的 `onFinalFailure` 钩子，仅在当前请求成功把 `processing` CAS 为 `failed_final` 后、同一 PostgreSQL 事务内追加 `content_safety.blocked`；重放、retryable、既有终态和 tx2 歧义成功均不会重复或误写事件。EventStore 只记录来源、最高严重度和 `SHA-256(term) + category + severity + occurrence_count` 汇总，不保存命中明文、草稿正文或位置。
+
+**验证**：Content Safety 与 API 定向回归 2 files / 114 tests 通过；`pnpm verify` 全绿（31 files / 384 tests，含文档链接、裸 NUL、Prettier、TypeScript、ESLint 与完整 Vitest）；`pnpm test:db` 在真 PostgreSQL及配置启用的本地 Gitea 环境全绿（10 files / 169 tests），覆盖 422 首次请求与精确重放、零 Gitea 副作用、业务行不变和单条脱敏审计事件；`pnpm build` 完成 API typecheck 与 Next.js production build。17,500 UTF-16 code units / 38 词本地 warm benchmark 平均 0.903 ms，满足既定 5 ms 门槛。
+
+**边界 / 遗留**：未调用生产接口、真实 LLM 或真实账户，也未接触资金与隐私数据。该实现消除了 #19 验收所依赖的 Content Safety 缺口，但 #19 的草稿 PATCH 主功能仍须按其独立验收项实现；本轮不关闭 #19，改动尚未提交或推送。

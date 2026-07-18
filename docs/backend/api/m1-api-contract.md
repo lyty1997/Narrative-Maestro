@@ -345,6 +345,31 @@ interface GitRefConflictCurrent {
 
 core 以必带 `current` 的专用冲突错误承载本族错误；UoW 将 `{ error_code, params, current }` 冻结入 `failed_final`，首次响应与 replay 共用该快照且 replay 不重查数据库。冲突码若缺 `current`，边界必须 fail closed 为 `system.unknown` 500。
 
+### 2.2b 422 内容合规错误
+
+`content_safety.blocked` 使用专用错误封套。`params` 仍只放稳定标量，顶层 `blocked_terms` 承载前端定位所需的命中快照；位置统一为 JS 字符串的 UTF-16 码元半开区间 `[start,end)`，可直接用于 `text.slice(start, end)`。`blocked_terms_count` 是不同命中 term 的数量，不是 occurrence 总数。
+
+```typescript
+interface ContentSafetyBlockedErrorResponse {
+  error_code: 'content_safety.blocked';
+  params: {
+    source: 'chat_input' | 'chapter_draft' | 'inspiration' | 'commit';
+    severity: 'critical' | 'warning';
+    blocked_terms_count: number;
+  };
+  blocked_terms: Array<{
+    term: string;
+    severity: 'critical' | 'warning';
+    category: string;
+    positions: Array<{ start: number; end: number }>;
+  }>;
+  request_id: UUIDv7;
+  trace_id: UUIDv7;
+}
+```
+
+该错误是确定性业务拒绝：幂等写首次失败时必须把 `{ error_code, params, blocked_terms }` 冻结为 `failed_final`，同 key replay 原样复用该安全结果，只替换本次请求的 request / trace ID。缺少 `blocked_terms`、数组为空、位置非法或 params 与专用 schema 不符的历史 / 损坏快照必须 fail closed 为 `system.unknown` 500。HTTP 响应允许回传命中词以支持同一正文的定位修改；日志和 EventStore 禁止写正文、命中词明文及 positions。
+
 ### 2.3 错误分类
 
 | HTTP | 用途 | 示例 |

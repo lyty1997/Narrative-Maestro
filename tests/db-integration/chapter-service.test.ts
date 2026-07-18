@@ -26,9 +26,11 @@ import {
   buildTenantDb,
   computeRequestHash,
   createChapterService,
+  createContentSafetyService,
   createDbClient,
   createIdempotentUnitOfWork,
   createPgTransactions,
+  ContentSafetyResultContractError,
   DomainError,
   loadDbPoolConfigFromEnv,
   RepositoryConflictError,
@@ -41,6 +43,8 @@ import type {
   ChapterRepository,
   ChapterService,
   CommandContext,
+  ContentSafetyDomainError,
+  ContentSafetyService,
   CreateChapterCommand,
   DbClient,
   GetFileResult,
@@ -67,6 +71,7 @@ import { createUuidV7 } from "@narrative-maestro/shared";
 interface FakeGitStore {
   readonly port: GitContentStore & GitHistoryReader;
   putCount(): number; // 实际发起的「新 commit」次数（复用不计）——验「无变化不新 commit」「冲突 commit 前拒」
+  commitFileCount(): number; // commitFile 端口调用次数——验内容安全拦截时连 Gitea 内部预读都不触发
   listCommitsCount(): number; // listCommits 被调次数——验「空版本页不调 Gitea」
   setDown(down: boolean): void; // 模拟 Gitea 不可用：getFile/listCommits/commitFile 抛错 → service 映射 gitea.unavailable
 }
@@ -79,6 +84,7 @@ function createFakeGitStore(): FakeGitStore {
   const headByFile = new Map<string, string>(); // repo::path -> main HEAD sha
   const orderByFile = new Map<string, string[]>(); // repo::path -> [sha 旧..新]（listCommits 反转成倒序）
   let puts = 0;
+  let commitCalls = 0;
   let listCalls = 0;
   let down = false;
   const fileKey = (repo: string, path: string): string => `${repo}::${path}`;
@@ -104,6 +110,7 @@ function createFakeGitStore(): FakeGitStore {
     },
     commitFile(input) {
       ensureUp();
+      commitCalls += 1;
       if (sha256Hex(input.content) !== input.contentHash) {
         return Promise.reject(new Error("fake: contentHash 与 content 不自洽"));
       }
@@ -151,6 +158,7 @@ function createFakeGitStore(): FakeGitStore {
   return {
     port,
     putCount: () => puts,
+    commitFileCount: () => commitCalls,
     listCommitsCount: () => listCalls,
     setDown: (value) => {
       down = value;
@@ -213,6 +221,9 @@ let withIdempotentUnitOfWork: WithIdempotentUnitOfWork;
 let service: ChapterService;
 let fakeGit: FakeGitStore;
 const defaultVolumeByProject = new Map<ProjectId, VolumeId>();
+const allowAllContentSafetyService = createContentSafetyService([
+  { term: "__content_safety_test_only__", severity: "critical", category: "test" }
+]);
 
 function testConflictCurrent(code: ChapterConflictErrorCode, chapter: Readonly<ChapterRecord>): unknown {
   return {
@@ -232,13 +243,15 @@ function createTestChapterService(
   ) => unknown = testConflictCurrent,
   uow: WithIdempotentUnitOfWork = withIdempotentUnitOfWork,
   transaction: WithTenantTransaction = withTenantTransaction,
-  gitHistoryReader: GitHistoryReader = fakeGit.port
+  gitHistoryReader: GitHistoryReader = fakeGit.port,
+  contentSafetyService: ContentSafetyService = allowAllContentSafetyService
 ): ChapterService {
   return createChapterService({
     withTenantTransaction: transaction,
     withIdempotentUnitOfWork: uow,
     gitContentStore,
     gitHistoryReader,
+    contentSafetyService,
     toChapterSnapshot: (c): unknown => ({ id: c.id, chapter_number: c.chapterNumber, title: c.title }),
     toChapterVersionSnapshot: (r): unknown => ({
       sha: r.version.gitRef,
@@ -981,6 +994,138 @@ describe("A.08 ChapterService 真 PG", () => {
       db.chapterVersions.findByGitRef(chapterId, out.result.version.gitRef)
     );
     expect(v?.source).toBe("author");
+  });
+
+  it("publish 内容安全拦截：冻结 422 + 原子脱敏审计；首次与 replay 均零 Gitea 副作用", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const draft = "开头风险词扩展，结尾风险词";
+    const { chapterId } = await seedChapterWithDraft(ctx, projectId, 1, draft);
+    const safetyService = createContentSafetyService([
+      { term: "风险词", severity: "critical", category: "test_critical" },
+      { term: "风险词扩展", severity: "warning", category: "test_warning" }
+    ]);
+    const blockedService = createTestChapterService(
+      fakeGit.port,
+      testConflictCurrent,
+      withIdempotentUnitOfWork,
+      withTenantTransaction,
+      fakeGit.port,
+      safetyService
+    );
+    const command = pubCmd({ chapterId, commitMessage: "[author] edit: safety" });
+    const opts = mkOpts("chapter.publish");
+    const gitCallsBefore = fakeGit.commitFileCount();
+    const expectedFailure = {
+      error_code: "content_safety.blocked",
+      params: { source: "commit", severity: "critical", blocked_terms_count: 2 },
+      blocked_terms: [
+        {
+          term: "风险词",
+          severity: "critical",
+          category: "test_critical",
+          positions: [
+            { start: 2, end: 5 },
+            { start: 10, end: 13 }
+          ]
+        },
+        {
+          term: "风险词扩展",
+          severity: "warning",
+          category: "test_warning",
+          positions: [{ start: 2, end: 7 }]
+        }
+      ]
+    } as const;
+
+    await expect(blockedService.publish(ctx, mkReq(), command, opts)).rejects.toMatchObject({
+      name: "ContentSafetyDomainError",
+      code: "content_safety.blocked",
+      httpStatus: 422,
+      params: expectedFailure.params,
+      blockedTerms: expectedFailure.blocked_terms
+    } satisfies Partial<ContentSafetyDomainError>);
+    expect(fakeGit.commitFileCount()).toBe(gitCallsBefore);
+
+    const afterFirst = await mustReadChapter(ctx, chapterId);
+    expect(afterFirst).toMatchObject({ revision: 1, draftRevision: 2, gitRef: null });
+    expect(afterFirst.draftContentTemp).toBe(draft);
+    const versions = await withTenantTransaction(ctx, (db) =>
+      db.chapterVersions.listVersions(chapterId, { limit: 10 })
+    );
+    expect(versions.items).toEqual([]);
+    expect(await chapterEventKinds(ctx, chapterId)).not.toContain("chapter.published");
+    expect(await latestEventPayload(ctx, chapterId, "content_safety.blocked")).toEqual({
+      source: "commit",
+      severity: "critical",
+      blocked_terms_summary: [
+        {
+          term_hash: sha256Hex("风险词"),
+          category: "test_critical",
+          severity: "critical",
+          occurrence_count: 2
+        },
+        {
+          term_hash: sha256Hex("风险词扩展"),
+          category: "test_warning",
+          severity: "warning",
+          occurrence_count: 1
+        }
+      ]
+    });
+
+    await expect(blockedService.publish(ctx, mkReq(), command, opts)).resolves.toEqual({
+      replayed: true,
+      responseStatus: 422,
+      responseBody: expectedFailure
+    });
+    expect(fakeGit.commitFileCount()).toBe(gitCallsBefore);
+    const auditKinds = (await chapterEventKinds(ctx, chapterId)).filter(
+      (kind) => kind === "content_safety.blocked"
+    );
+    expect(auditKinds).toHaveLength(1);
+  });
+
+  it("publish 内容安全 adapter 返回矛盾结果：fail closed 为 final 500，且不触发 Gitea", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const { chapterId } = await seedChapterWithDraft(ctx, projectId, 1, "待检查正文");
+    const malformedSafetyService: ContentSafetyService = {
+      check: () =>
+        Promise.resolve({
+          ok: true,
+          blocked_terms: [
+            {
+              term: "风险词",
+              severity: "critical",
+              category: "test",
+              positions: [{ start: 0, end: 3 }]
+            }
+          ]
+        })
+    };
+    const malformedService = createTestChapterService(
+      fakeGit.port,
+      testConflictCurrent,
+      withIdempotentUnitOfWork,
+      withTenantTransaction,
+      fakeGit.port,
+      malformedSafetyService
+    );
+    const command = pubCmd({ chapterId, commitMessage: "[author] edit: malformed safety" });
+    const opts = mkOpts("chapter.publish");
+    const gitCallsBefore = fakeGit.commitFileCount();
+
+    await expect(malformedService.publish(ctx, mkReq(), command, opts)).rejects.toBeInstanceOf(
+      ContentSafetyResultContractError
+    );
+    expect(fakeGit.commitFileCount()).toBe(gitCallsBefore);
+    expect(await chapterEventKinds(ctx, chapterId)).not.toContain("content_safety.blocked");
+    await expect(malformedService.publish(ctx, mkReq(), command, opts)).resolves.toEqual({
+      replayed: true,
+      responseStatus: 500,
+      responseBody: { error_code: "system.unknown", params: {} }
+    });
   });
 
   it("publish 同 key 重放：不跑钩子（无新 commit）/ 不新增版本行，回 201 原快照", async () => {

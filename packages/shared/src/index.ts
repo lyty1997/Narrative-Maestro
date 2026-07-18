@@ -13,6 +13,7 @@
 export * from "./api/common.ts";
 export * from "./api/postgres.ts";
 export * from "./api/errors.ts";
+export * from "./api/content-safety.ts";
 export * from "./id.ts";
 export * from "./api/auth.ts";
 export * from "./api/projects.ts";

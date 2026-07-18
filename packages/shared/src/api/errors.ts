@@ -16,6 +16,7 @@
 import { z } from "zod";
 
 import type { UUIDv7 } from "./common.ts";
+import { ContentSafetyBlockedParamsSchema, ContentSafetyBlockedTermSchema } from "./content-safety.ts";
 
 // ── 错误码全集（§9 矩阵；用 as const 元组做单源，下方 ErrorCode / schema / 状态表都从它派生）──
 export const ERROR_CODES = [
@@ -135,3 +136,44 @@ export interface ConflictErrorResponse<C extends ConflictErrorCode, TCurrent> {
   request_id: UUIDv7;
   trace_id: UUIDv7;
 }
+
+// 内容合规失败持久化体：不含 request/trace（重放时按当次请求注入），但保留前端高亮所需的命中快照。
+export const ContentSafetyBlockedFailureBodySchema = z
+  .object({
+    error_code: z.literal("content_safety.blocked"),
+    params: ContentSafetyBlockedParamsSchema,
+    blocked_terms: z.array(ContentSafetyBlockedTermSchema).min(1).max(10_000)
+  })
+  .strict()
+  .superRefine((body, ctx) => {
+    if (body.params.blocked_terms_count !== body.blocked_terms.length) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["params", "blocked_terms_count"],
+        message: "blocked_terms_count 必须等于不同命中 term 的数量"
+      });
+    }
+    const highestSeverity = body.blocked_terms.some((blocked) => blocked.severity === "critical")
+      ? "critical"
+      : "warning";
+    if (body.params.severity !== highestSeverity) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["params", "severity"],
+        message: "params.severity 必须等于命中项的最高等级"
+      });
+    }
+    if (new Set(body.blocked_terms.map((blocked) => blocked.term)).size !== body.blocked_terms.length) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["blocked_terms"],
+        message: "blocked_terms 不得包含重复 term"
+      });
+    }
+  });
+export type ContentSafetyBlockedFailureBody = Readonly<z.infer<typeof ContentSafetyBlockedFailureBodySchema>>;
+
+export type ContentSafetyBlockedErrorResponse = ContentSafetyBlockedFailureBody & {
+  readonly request_id: UUIDv7;
+  readonly trace_id: UUIDv7;
+};

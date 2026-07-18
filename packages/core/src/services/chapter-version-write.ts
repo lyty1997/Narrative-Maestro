@@ -17,6 +17,7 @@ import { createUuidV7 } from "@narrative-maestro/shared";
 import type { ChapterId, CommandContext, RequestContext, TenantContext } from "../context.ts";
 import type {
   ExternalEffectFn,
+  IdempotentFinalFailureFn,
   IdempotentOutcome,
   IdempotentUowOptionsWithEffect,
   TenantDb,
@@ -39,6 +40,7 @@ import {
   type VersionEffect
 } from "./chapter-service-support.ts";
 import { translateRepositoryConflict } from "./conflict-translation.ts";
+import type { ContentSafetyService } from "./content-safety-service.ts";
 import type { GitContentStore } from "./git-content-store.ts";
 import { computeRequestHash } from "./request-hash.ts";
 
@@ -56,6 +58,8 @@ export interface ChapterWriteDeps {
   readonly withIdempotentUnitOfWork: WithIdempotentUnitOfWork;
   // 章节正文读/幂等提交端口（A.11-P2）：publish/revert 钩子注入真 GiteaClient。
   readonly gitContentStore: GitContentStore;
+  // L1/L3 共用内容安全端口；publish 在任何 Gitea 调用前以 source=commit 扫描权威 L2 草稿。
+  readonly contentSafetyService: ContentSafetyService;
   // domain ChapterRecord → JSON-safe 资源快照（createChapter 用；core 不 import wire DTO）。
   readonly toChapterSnapshot: (chapter: ChapterRecord) => unknown;
   // publish/revert 结果 → ChapterVersionResource 快照（幂等重放与首次响应用同一份映射）。
@@ -130,6 +134,7 @@ export function buildVersionUowOptions<E>(args: {
   readonly requestHash: string;
   readonly toSnapshot: (result: ChapterPublishResult) => unknown;
   readonly externalEffect: ExternalEffectFn<E>;
+  readonly onFinalFailure?: IdempotentFinalFailureFn;
 }): IdempotentUowOptionsWithEffect<ChapterPublishResult, E> {
   return {
     operationType: args.opts.operationType,
@@ -139,7 +144,8 @@ export function buildVersionUowOptions<E>(args: {
     resourceType: "chapter_version",
     resourceIdOf: (result) => result.version.id,
     toSnapshot: args.toSnapshot,
-    externalEffect: args.externalEffect
+    externalEffect: args.externalEffect,
+    ...(args.onFinalFailure === undefined ? {} : { onFinalFailure: args.onFinalFailure })
   };
 }
 

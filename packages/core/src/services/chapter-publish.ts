@@ -13,11 +13,11 @@
  */
 import { createUuidV7 } from "@narrative-maestro/shared";
 
-import type { CommandContext, RequestContext, TenantContext } from "../context.ts";
+import type { CommandContext, ProjectId, RequestContext, TenantContext } from "../context.ts";
 import type { IdempotentOutcome } from "../db/transaction.ts";
 import type { PublishChapterCommand } from "../domain/commands.ts";
 import type { ChapterRecord } from "../domain/records.ts";
-import { DomainError } from "../errors.ts";
+import { ContentSafetyDomainError, DomainError } from "../errors.ts";
 import {
   chapterWriteInvariant,
   makeChapterConflictError,
@@ -40,6 +40,7 @@ import {
   type VersionWritePlan
 } from "./chapter-version-write.ts";
 import { sha256Hex } from "./content-hash.ts";
+import { parseContentSafetyResult } from "./content-safety-service.ts";
 import { computeRequestHash } from "./request-hash.ts";
 
 // 三锁失配 → 对应 409 ConflictDomainError(final)；全中返 null。优先级：主行 revision > base git_ref > draft_revision。
@@ -83,6 +84,8 @@ export function publishChapter(
   // 版本行主键事务外预生成；成功 resource_id 由实际结果提取，无变化短路会记录既有 version.id。
   const versionId = createUuidV7();
   const requestHash = computeRequestHash(opts.operationType, command);
+  // 每次 publish 调用独占的审计上下文；仅扫描命中时赋值，并由 UoW 的 failed_final 事务消费。
+  let blockedProjectId: ProjectId | null = null;
   const plan: VersionWritePlan<PublishEffect> = {
     // ── 外部副作用钩子（P1 §3.2）：tx1 提交后、tx2 前——读草稿 + 预校验三锁 + commitFile ──
     externalEffect: async (effectCtx) => {
@@ -114,7 +117,15 @@ export function publishChapter(
           chapterNumber: chapter.chapterNumber
         };
       });
-      // ② content_hash；③④ commitFile + change_size（commitAndMeasureChange 内部读 HEAD 带出 previousContentLength）。
+      // ② L3 内容安全：严格校验可替换实现的返回契约。命中在任何 Gitea 读/写之前终止。
+      const safetyResult = parseContentSafetyResult(
+        await deps.contentSafetyService.check(read.content, "commit")
+      );
+      if (!safetyResult.ok) {
+        blockedProjectId = read.projectId;
+        throw new ContentSafetyDomainError("commit", safetyResult.blocked_terms);
+      }
+      // ③ content_hash；④⑤ commitFile + change_size（commitAndMeasureChange 内部读 HEAD 带出 previousContentLength）。
       const filePath = buildChapterFilePath(read.chapterNumber);
       const contentHash = sha256Hex(read.content);
       const measure = await commitAndMeasureChange(deps.gitContentStore, {
@@ -197,7 +208,34 @@ export function publishChapter(
       opts,
       requestHash,
       toSnapshot: deps.toChapterVersionSnapshot,
-      externalEffect: plan.externalEffect
+      externalEffect: plan.externalEffect,
+      onFinalFailure: async (tx, error) => {
+        if (!(error instanceof ContentSafetyDomainError)) {
+          return;
+        }
+        if (blockedProjectId === null) {
+          throw chapterWriteInvariant("内容安全失败缺少已预校验的 project_id 审计上下文");
+        }
+        await tx.eventStore.append({
+          tenantId: ctx.tenantId,
+          projectId: blockedProjectId,
+          kind: "content_safety.blocked",
+          actorType: "user",
+          actorId: ctx.userId,
+          entityRef: { kind: "chapter", id: command.chapterId },
+          payload: {
+            source: error.source,
+            severity: error.severity,
+            blocked_terms_summary: error.blockedTerms.map((blocked) => ({
+              term_hash: sha256Hex(blocked.term),
+              category: blocked.category,
+              severity: blocked.severity,
+              occurrence_count: blocked.positions.length
+            }))
+          },
+          traceId: requestContext.traceId
+        });
+      }
     }),
     buildVersionTx2Handler<PublishEffect>(ctx, requestContext, {
       versionId,

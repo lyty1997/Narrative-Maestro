@@ -19,13 +19,19 @@
  * 职责切分：begin / replay / conflict / in_progress 判定 + markSucceeded/Failed 状态机由本 helper 拥有；
  * 业务回调 fn 只承载业务校验 + Repository 写 + eventStore.append。N 个 service 不再各抄一遍幂等样板。
  */
-import { CONFLICT_ERROR_CODES, type ConflictErrorCode, type ErrorParams } from "@narrative-maestro/shared";
+import {
+  CONFLICT_ERROR_CODES,
+  type ConflictErrorCode,
+  type ContentSafetyBlockedTerm,
+  type ErrorParams
+} from "@narrative-maestro/shared";
 
 import type { TenantContext } from "../context.ts";
 import type {
   CompensateEffectFn,
   ExternalEffectFn,
   IdempotentOutcome,
+  IdempotentFinalFailureFn,
   IdempotentOperationContext,
   IdempotentUowFn,
   IdempotentUowOptionsBase,
@@ -36,6 +42,8 @@ import type {
 } from "../db/transaction.ts";
 import {
   ConflictDomainError,
+  ContentSafetyDomainError,
+  ContentSafetyResultContractError,
   DomainError,
   IdempotencyCommittedResultMismatchError,
   IdempotencyConflictError,
@@ -87,11 +95,23 @@ interface FailureClassificationBase {
 }
 
 type FailureClassification =
-  FailureClassificationBase | (FailureClassificationBase & { readonly current: unknown });
+  | FailureClassificationBase
+  | (FailureClassificationBase & { readonly current: unknown })
+  | (FailureClassificationBase & { readonly blockedTerms: readonly ContentSafetyBlockedTerm[] });
 
 const CONFLICT_ERROR_CODE_SET: ReadonlySet<string> = new Set(CONFLICT_ERROR_CODES);
 
 function classifyFailure(err: unknown): FailureClassification {
+  // 内容合规拒绝携前端高亮所需命中快照；必须随 failed_final 一起冻结，replay 不重新扫描正文。
+  if (err instanceof ContentSafetyDomainError) {
+    return {
+      final: true,
+      errorCode: err.code,
+      httpStatus: err.httpStatus,
+      params: err.params,
+      blockedTerms: err.blockedTerms
+    };
+  }
   // ConflictDomainError 必须先于 DomainError：三类章节冲突的 current 是首次失败时的冻结快照，必须随失败体一起落库，
   // replay 不得重新读库。专用类型由构造器钉死 final=true；这里仍显式写 true，避免未来父类字段改动破坏契约。
   if (err instanceof ConflictDomainError) {
@@ -146,6 +166,10 @@ function classifyFailure(err: unknown): FailureClassification {
   if (err instanceof IdempotencyCommittedResultMismatchError) {
     return { final: true, errorCode: "system.unknown", httpStatus: 500, params: {} };
   }
+  // 可替换内容安全 adapter 的结果 schema 漂移是确定性契约缺陷；冻结 500，避免同 key 无限 retryable。
+  if (err instanceof ContentSafetyResultContractError) {
+    return { final: true, errorCode: "system.unknown", httpStatus: 500, params: {} };
+  }
   // 未预期错误：可重试、不污染为 final；error_code 落 system.unknown，响应体不泄露内部细节。
   return { final: false, errorCode: "system.unknown", httpStatus: 500, params: {} };
 }
@@ -161,23 +185,36 @@ export function createIdempotentUnitOfWork(deps: Readonly<IdempotentUowDeps>): {
   async function markFailure(
     ctx: TenantContext,
     recordId: string,
-    cls: FailureClassification
+    cls: FailureClassification,
+    originalError: unknown,
+    onFinalFailure: IdempotentFinalFailureFn | undefined
   ): Promise<IdempotencyFailureTransitionResult> {
     const responseBody =
-      "current" in cls
-        ? { error_code: cls.errorCode, params: cls.params, current: cls.current }
-        : { error_code: cls.errorCode, params: cls.params };
+      "blockedTerms" in cls
+        ? { error_code: cls.errorCode, params: cls.params, blocked_terms: cls.blockedTerms }
+        : "current" in cls
+          ? { error_code: cls.errorCode, params: cls.params, current: cls.current }
+          : { error_code: cls.errorCode, params: cls.params };
     const input: IdempotencyFailureInput = {
       id: recordId,
       responseStatus: cls.httpStatus,
-      // 错误体不含 meta：普通错误为 { error_code, params }；冲突额外冻结 current。replay 时 apps/api
+      // 错误体不含 meta：普通错误为 { error_code, params }；冲突额外冻结 current；内容安全额外冻结
+      // blocked_terms。replay 时 apps/api
       // 直接据此包响应，并补本次请求的 meta；绝不重读业务表覆盖首次冲突快照。
       responseBody,
       errorCode: cls.errorCode
     };
-    return withTenantTransaction(ctx, (tx) =>
-      cls.final ? tx.idempotency.markFailedFinal(input) : tx.idempotency.markFailedRetryable(input)
-    );
+    return withTenantTransaction(ctx, async (tx) => {
+      const transition = cls.final
+        ? await tx.idempotency.markFailedFinal(input)
+        : await tx.idempotency.markFailedRetryable(input);
+      // 必须在 CAS 之后：若 tx2 已实际提交而这里只收到 ambiguous error，transition 会返回已有 succeeded，
+      // 此时绝不能误写失败审计。hook 与本次真正落定的 failed_final 同事务提交。
+      if (transition.kind === "marked" && cls.final && onFinalFailure !== undefined) {
+        await onFinalFailure(tx, originalError);
+      }
+      return transition;
+    });
   }
 
   // 实现显式声明泛型 <T, E, C> 并显式标注参数（钩子产出与恢复上下文得以按名收窄）；
@@ -328,7 +365,7 @@ export function createIdempotentUnitOfWork(deps: Readonly<IdempotentUowDeps>): {
       // ── failure CAS：异常不能证明 tx2 回滚。若 CAS 未命中且重读已有终态，直接 replay，且不得补偿。──
       const cls = classifyFailure(err);
       try {
-        const transition = await markFailure(ctx, recordId, cls);
+        const transition = await markFailure(ctx, recordId, cls, err, opts.onFinalFailure);
         if (transition.kind !== "marked") {
           return {
             replayed: true,

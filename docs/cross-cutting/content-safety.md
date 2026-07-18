@@ -34,7 +34,7 @@ interface ContentSafetyResult {
     term: string;
     severity: 'critical' | 'warning';
     category: string;                      // 'minor' | 'terror' | 'political' | ...
-    positions: Array<{ start: number; end: number }>;  // UTF-16 码元位置（与 JS string 一致）
+    positions: Array<{ start: number; end: number }>;  // UTF-16 码元半开区间 [start,end)，可直接传给 String.slice
   }>;
 }
 
@@ -47,7 +47,9 @@ interface ContentSafetyService {
 - 黑名单维护在 YAML 配置文件（工程 + 法务联合维护），启动时加载到内存
 - 同步执行（Aho-Corasick 多模式匹配，O(n) 文本扫描），单次检查 < 5ms
 - 调用方：API middleware（L1）/ git commit hook（L3）/ LLM Gateway 在 content_filter 错误时辅助判定原因
-- EventStore 记录 `content_safety.blocked` 事件（含 source / blocked_terms 摘要；**不记完整原文**，仅记敏感片段用于审计）
+- 命中后返回专用 `content_safety.blocked` 错误封套：普通标量 `params` 之外，顶层 `blocked_terms` 保留 term / severity / category / positions，供前端高亮；首次失败与同幂等键 replay 必须复用同一冻结结果
+- EventStore 记录 `content_safety.blocked` 事件；只写 source、最高 severity、每个命中项的 SHA-256 term hash / category / severity / occurrence_count，**不写完整原文、命中词明文或 positions**
+- 发布链的检查顺序固定为：资源可见性与 revision / git_ref / draft_revision / 状态前置通过后扫描，扫描通过后才允许调用 Gitea；拦截必须是 422 final，且不得产生 Gitea 读写副作用
 
 ### 2. 合规事件流与敏感词高亮 UX
 
@@ -88,5 +90,5 @@ interface ContentSafetyService {
 
 - `../architecture.md §8.9` — 架构级摘要指针
 - `../backend/services/llm-gateway-spec.md §4.2` — LLM content_filter 错误码与转译
-- `../backend/data/eventstore-spec.md §4.7` — `content_safety.blocked` 事件
+- `../backend/data/eventstore-spec.md §4.8` — `content_safety.blocked` 事件
 - `../archive/progress.md` — 2026-04-27 P0-3 4 层合规决议

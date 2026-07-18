@@ -11,7 +11,7 @@
  */
 import { describe, expect, it, vi } from "vitest";
 
-import { ConflictDomainError, DomainError } from "@narrative-maestro/core";
+import { ConflictDomainError, ContentSafetyDomainError, DomainError } from "@narrative-maestro/core";
 import type {
   AuthService,
   ChapterPublishResult,
@@ -757,6 +757,19 @@ describe("A.08 业务路由", () => {
     commit_message: "[author] edit: 调整结尾",
     submit_for_review: false
   });
+  const SAFETY_BLOCKED_TERMS = [
+    {
+      term: "风险词",
+      severity: "critical" as const,
+      category: "test",
+      positions: [{ start: 2, end: 5 }]
+    }
+  ];
+  const SAFETY_FAILURE_BODY = {
+    error_code: "content_safety.blocked",
+    params: { source: "commit", severity: "critical", blocked_terms_count: 1 },
+    blocked_terms: SAFETY_BLOCKED_TERMS
+  };
 
   it("POST /chapters/{id}/publish 首次 → 201 ChapterVersionResource", async () => {
     const app = buildApp({
@@ -795,6 +808,67 @@ describe("A.08 业务路由", () => {
     expect(res.status).toBe(201);
     const body: unknown = await res.json();
     expect(body).toMatchObject({ data: snapshot });
+  });
+
+  it("POST /chapters/{id}/publish 内容安全首次失败 → 422 专用高亮封套", async () => {
+    const app = buildApp({
+      chapter: {
+        publish: () => Promise.reject(new ContentSafetyDomainError("commit", SAFETY_BLOCKED_TERMS))
+      }
+    });
+    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/publish`, {
+      method: "POST",
+      headers: writeHeaders(`chapter.publish:${CHAPTER_ID}`),
+      body: PUBLISH_BODY
+    });
+    expect(res.status).toBe(422);
+    const body: unknown = await res.json();
+    expect(body).toMatchObject(SAFETY_FAILURE_BODY);
+    expect(body).not.toHaveProperty("data");
+  });
+
+  it("POST /chapters/{id}/publish 内容安全失败重放 → 原样返回冻结命中快照", async () => {
+    const app = buildApp({
+      chapter: {
+        publish: () =>
+          Promise.resolve({
+            replayed: true,
+            responseStatus: 422,
+            responseBody: SAFETY_FAILURE_BODY
+          })
+      }
+    });
+    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/publish`, {
+      method: "POST",
+      headers: writeHeaders(`chapter.publish:${CHAPTER_ID}`),
+      body: PUBLISH_BODY
+    });
+    expect(res.status).toBe(422);
+    expect(await res.json()).toMatchObject(SAFETY_FAILURE_BODY);
+  });
+
+  it("POST /chapters/{id}/publish 损坏的内容安全失败快照 → fail closed 500", async () => {
+    const app = buildApp({
+      chapter: {
+        publish: () =>
+          Promise.resolve({
+            replayed: true,
+            responseStatus: 422,
+            responseBody: {
+              error_code: "content_safety.blocked",
+              params: { source: "commit", severity: "warning", blocked_terms_count: 1 },
+              blocked_terms: SAFETY_BLOCKED_TERMS
+            }
+          })
+      }
+    });
+    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/publish`, {
+      method: "POST",
+      headers: writeHeaders(`chapter.publish:${CHAPTER_ID}`),
+      body: PUBLISH_BODY
+    });
+    expect(res.status).toBe(500);
+    expect(await res.json()).toMatchObject({ error_code: "system.unknown", params: {} });
   });
 
   it.each(chapterConflictCases)(

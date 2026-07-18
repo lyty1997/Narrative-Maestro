@@ -165,7 +165,9 @@ journal。`llm.stream_completed` 是 Writer / Agent 最终业务事务里的聚�
 
 | kind | payload |
 |---|---|
-| `content_safety.blocked` | `{ source: 'chat_input' \| 'chapter_draft' \| 'inspiration' \| 'commit', blocked_terms_summary, severity }`（**不记完整原文**仅记敏感片段哈希） |
+| `content_safety.blocked` | `{ source: 'chat_input' \| 'chapter_draft' \| 'inspiration' \| 'commit', severity: 'critical' \| 'warning', blocked_terms_summary: [{ term_hash: SHA256Hex, category: string, severity: 'critical' \| 'warning', occurrence_count: positive integer }] }` |
+
+`severity` 取本次命中项的最高等级（任一 `critical` 即为 `critical`）；`blocked_terms_summary` 每个不同 term 一项，`occurrence_count` 为该 term 的位置数量。审计事件禁止写完整原文、命中词明文和 positions；`term_hash` 固定为 UTF-8 term 的小写 SHA-256 hex。幂等写仅在失败终态 CAS 确认由本次请求落定时，于同一 PG 事务追加该事件，正常 replay 不得重复追加。
 
 ### 4.9 import.* — 导入流程
 

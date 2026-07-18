@@ -25,6 +25,7 @@ import {
   requireOwningProject,
   requireVisibleChapter
 } from "./chapter-service-support.ts";
+import type { ContentSafetyService } from "./content-safety-service.ts";
 import type { GitContentStore } from "./git-content-store.ts";
 import type { GitHistoryReader } from "./git-history-reader.ts";
 import {
@@ -67,6 +68,8 @@ export interface ChapterServiceDeps {
   readonly withIdempotentUnitOfWork: WithIdempotentUnitOfWork;
   // 章节正文读/幂等提交端口（A.11-P2）：publish/revert 钩子注入真 GiteaClient（同实例亦实现 GitRepoProvisioner）。
   readonly gitContentStore: GitContentStore;
+  // publish L3 内容安全检查；扫描通过后才允许调用 gitContentStore。
+  readonly contentSafetyService: ContentSafetyService;
   // commit 历史读端口（A.11-P4）：listVersions/getVersion 取 commit message 用（同实例 GiteaClient）。
   readonly gitHistoryReader: GitHistoryReader;
   // domain ChapterRecord → JSON-safe 资源快照（A.08 路由注入真实 wire mapper；core 不 import wire DTO）。

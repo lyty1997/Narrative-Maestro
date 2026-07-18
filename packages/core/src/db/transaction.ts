@@ -79,6 +79,10 @@ export type ExternalEffectFn<E, C = undefined> = (ctx: TenantContext, operationC
 // 要返回用户的原始业务错误。opt-in：不提供 = 不补偿（publish/revert 的 commit 残留按 §3.5-④ 对账处理，不删历史 commit）。
 export type CompensateEffectFn<E> = (effect: E, ctx: TenantContext) => Promise<void>;
 
+// 失败终态事务内钩子：仅当本次 CAS 确实把 processing 推进到 failed_final 后执行，并与该终态同事务提交。
+// 只允许本地 PG 写（典型为审计事件）；不得调用外部系统。钩子失败会回滚终态，由 onBackgroundError 响亮上报。
+export type IdempotentFinalFailureFn = (tx: TenantDb, error: unknown) => Promise<void>;
+
 // 幂等 UoW 的业务回调：tx = 绑定本事务的 TenantDb；effect = externalEffect 钩子产出（无钩子时为 undefined）。
 // E 默认 undefined（与 IdempotentUowOptions / WithIdempotentUnitOfWork 的泛型默认一致）。
 // 兼容旧形：仅收 tx 的回调（如 createChapter）在结构上仍可赋给本类型（少一个参数可赋给多一个参数的函数）。
@@ -100,6 +104,8 @@ export interface IdempotentUowOptionsBase<T> extends CommandContext {
   // domain 结果 → 可持久化 JSON 快照的纯函数。A.08 注入 domain→wire 资源映射，使快照 JSON-safe 且 replay 业务一致；
   // 注入而非 core 内写：core 不 import wire DTO（§2 分层），只调用调用方给的序列化器。
   toSnapshot: (result: T) => unknown;
+  // 可选失败审计：与 failed_final CAS 原子提交；retryable、已有终态及 replay 均不调用。
+  onFinalFailure?: IdempotentFinalFailureFn;
 }
 
 // 需要跨存储恢复身份的 operation 提供候选值 + 严格 decoder。候选只在首次 begin 写入；reclaim 使用 DB 首次值。

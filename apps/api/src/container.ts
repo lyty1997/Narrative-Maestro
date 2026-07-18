@@ -23,6 +23,7 @@ import {
   createPgTransactions,
   createProjectService,
   createRuleService,
+  loadContentSafetyService,
   loadDbPoolConfigFromEnv,
   loadGiteaConfigFromEnv
 } from "@narrative-maestro/core";
@@ -57,6 +58,8 @@ export async function buildContainer(
   config: Readonly<AppConfig>,
   envSource: Readonly<Record<string, string | undefined>>
 ): Promise<Container> {
+  // 内容安全策略是发布硬门禁：配置缺失 / schema 非法必须在建立外部连接前 fail-fast，禁止空表放行。
+  const contentSafetyService = loadContentSafetyService();
   // 把 pino rootLogger 适配成 core 的 DbClientLogger 端口（core 不依赖 pino）。两条连接事件经此落结构化日志，
   // 各自可见性边界不同（诚实版，不谎报「强杀必可见」）：
   //   - onnotice(severity≥WARNING) → warn：PG 端警告/错误**通知**可见（修正原 onnotice:()=>{} 静默吞警告）。
@@ -112,6 +115,7 @@ export async function buildContainer(
     withIdempotentUnitOfWork,
     // publish 钩子用同一 GiteaClient 的 GitContentStore 面（读草稿对应文件 + 幂等 commit）。
     gitContentStore: giteaClient,
+    contentSafetyService,
     // 版本读（A.11-P4）用同一 GiteaClient 的 GitHistoryReader 面（取 commit message）。
     gitHistoryReader: giteaClient,
     toChapterSnapshot: chapterRecordToResource,

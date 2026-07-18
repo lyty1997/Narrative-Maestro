@@ -278,10 +278,12 @@ describe("A.07 withIdempotentUnitOfWork 真 PG", () => {
     }).withIdempotentUnitOfWork;
     const externalEffect = vi.fn((): Promise<{ sha: string }> => Promise.resolve({ sha: "kept" }));
     const compensate = vi.fn<CompensateEffectFn<{ sha: string }>>(() => Promise.resolve());
+    const onFinalFailure = vi.fn(() => Promise.resolve());
     const opts: IdempotentUowOptions<ChapterRecord, { sha: string }> = {
       ...makeOpts(key, HASH_A, chapterId),
       externalEffect,
-      compensateExternalEffect: compensate
+      compensateExternalEffect: compensate,
+      onFinalFailure
     };
 
     const outcome = await ambiguousUow(
@@ -296,6 +298,7 @@ describe("A.07 withIdempotentUnitOfWork 真 PG", () => {
     });
     expect(externalEffect).toHaveBeenCalledOnce();
     expect(compensate).not.toHaveBeenCalled();
+    expect(onFinalFailure).not.toHaveBeenCalled();
     expect(await countChapters(ctx, projectId)).toBe(1);
   });
 
