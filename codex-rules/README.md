@@ -25,7 +25,7 @@ GitHub：https://github.com/lyty1997
 | 资源生命周期 | 后台任务、流、连接、子进程、定时器 | [`concurrency-resource-safety.md`](rules/concurrency-resource-safety.md) |
 | Python | Python 工具或迁移辅助脚本 | [`python-coding-rules.md`](rules/python-coding-rules.md) |
 | Git / CI | 分支、commit、push、PR、CI | [`git-workflow.md`](rules/git-workflow.md) |
-| Issue | 新模块 issue 或复杂任务拆解 | [`issue-workflow.md`](rules/issue-workflow.md) |
+| Issue | 新模块、跨层契约、复杂任务拆解或按依赖批量推进 | [`issue-workflow.md`](rules/issue-workflow.md) |
 | 语言与注释 | 技术解释、文档、关键代码注释 | [`language.md`](rules/language.md) |
 | Markdown 图 | 新增、修改或诊断文档图 | [`markdown-diagrams.md`](rules/markdown-diagrams.md) + [`markdown-plantuml`](skills/markdown-plantuml/SKILL.md) |
 | 失败处理 | 命令、工具、权限、网络或测试失败 | [`tool-failure.md`](rules/tool-failure.md) |

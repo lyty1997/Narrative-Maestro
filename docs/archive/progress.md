@@ -3193,3 +3193,13 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **验证**：定向 LLM 测试 4 files / 50 tests 通过；`pnpm verify` 全绿（文档链接、裸 NUL、Prettier、TypeScript、ESLint，完整 Vitest 30 files / 370 tests）；`pnpm test:db` 真 PostgreSQL + 本地测试依赖 10 files / 167 tests 全绿；`pnpm build` 完成 API typecheck 与 Next.js production build；未调用真实 LLM provider。
 
 **边界 / 遗留**：Writer / Agent 将 logical aggregate 写入 `llm.stream_completed` / `llm.error_occurred` 的业务接线仍归对应 Track B 任务；M3 五层路由、跨 provider 降级、切片与用户介入不提前进入 M1。当前改动尚未提交、推送或关闭 #17，任务在合并主干并通过远端 CI 前保持 `[→]`。
+
+### 2026-07-18 | Issue 子任务拆解与批量推进规则
+
+**完成内容**：扩充 `codex-rules/rules/issue-workflow.md`，把复杂任务的标准颗粒度固定为“一个主要不变量 + 一套独立验收证据”，要求每个子任务写明范围 / 非范围、`blocked-by / blocks`、正常与反例证据、实际关闭证据；删除旧的按模块数量机械拆分口径，改为按真相源、状态机、事务边界、fixture、可独立失败 / 回滚能力判断是否继续拆分。
+
+**批量执行与交接**：父任务设计和拆解经确认后，主执行者按真实依赖顺序自主推进，不再要求逐项重复确认；每个子任务完成后记录不变量、稳定失败形态、接口 / 数据 / 事务变化、验收命令、偏差风险与下游禁止重新解释的约束。跨会话时依靠持久化真相源和交接摘要恢复，并在下一项启动时只定向重载直接相关上下文。同步明确 subagent 只承担边界独立的复核或实现，主执行者仍对共享契约、diff、独立验收与父 issue 最短集成链负责。
+
+**验证**：`pnpm check:docs` 通过（扫描 35 份 Markdown，无悬空引用）；`git diff --check` 通过。
+
+**边界**：仅修改项目工程规则、索引与进度台账，不改变产品设计、生产代码、接口、数据模型或外部状态；未执行 push 或其他远端写操作。
