@@ -62,15 +62,21 @@ M1 用 **dev-only 登录** 跑通真实 session cookie、CSRF 与默认 tenant b
 - M1 只支持环境变量配置的开发账号 `DEV_AUTH_EMAIL` / `DEV_AUTH_PASSWORD` / `DEV_AUTH_NAME`；密码为 dev 凭证，登录时与环境变量**明文比对**（不落库、不 hash），不开放公开注册。
 
 **Session 与 cookie**：
-- 登录 `POST /api/auth/dev-login`、登出 `POST /api/auth/logout`、CSRF token `GET /api/auth/csrf` 走 `/api/auth/*`（**不经业务 auth-boundary**，登录前无 session）；后端校验 dev 凭证后在 `sessions` 表写一行（`session_token` 随机、`expires = now + TTL`，M1 默认 30 天）并下发 cookie。
+- 登录 `POST /api/auth/dev-login`、登出 `POST /api/auth/logout`、CSRF token `GET /api/auth/csrf` 走 `/api/auth/*`（**不经业务 auth-boundary**，登录前无 session）；后端校验 dev 凭证后在 `sessions` 表写一行（`session_token` 随机、`expires = now + TTL`，M1 默认 30 天），并在同一响应下发 session cookie 与全新 CSRF cookie。失败登录不得改变已有两枚 cookie。
 - session cookie：名 `nm.session`，值为不透明 `session_token`；`HttpOnly` + `SameSite=Lax`，生产加 `Secure`；`Path=/`。后端每个 `/api/v1/*` 请求读该 cookie → 查 `sessions`（`session_token` 命中且 `expires > now`）→ `user_id`。
+- logout 先结束请求 cookie 对应的服务端 session，再在同一响应同时过期 `nm.session` 与 `nm.csrf`；缺少 session cookie 时仍幂等清理两枚客户端 cookie。删除 cookie 使用相同 `Path=/`，并保持 HttpOnly、`SameSite=Lax` 与生产 Secure 姿态。
 - 业务 API 不读取前端传入的 `tenant_id`；`TenantContext = { tenantId, userId }` 只能由服务端根据 session 推导。
 - 前端只通过 `GET /api/v1/auth/me` 获取当前 user / tenant / feature flags；不解析 session cookie。
 
 **CSRF**（双提交 cookie 模式）：
 - 前端 fetch wrapper 在第一次写操作前调用 `GET /api/auth/csrf` 获取 token（响应体返回 `csrf_token`，缓存在内存中；后端同时下发 `nm.csrf` cookie = 同 token，`HttpOnly` + `SameSite=Lax`）。
+- `GET /api/auth/csrf` 在同一登录 epoch 内保持 read-or-mint：现有非空 `nm.csrf` 原样复用，无/空 cookie 才新建，避免重复 GET、多 tab 或在途写因无关轮换误报 403。
+- 每次成功建立或替换 `nm.session` 都必须无条件轮换 `nm.csrf`，即使请求已带旧 token；登录响应 payload 保持现有 `{ user_id }`，不新增 token 字段。客户端成功登录后清空内存 token，再调用 `GET /api/auth/csrf` 读回轮换后的值。登录/logout 的 session epoch 切换会使其它 tab 的旧内存 token 有意失效；它们须重新获取，不得让旧 token 跨用户/跨 session 复用。
 - 所有非 GET / HEAD 的 `/api/v1/*` 请求必须带 `X-CSRF-Token`；后端校验 `X-CSRF-Token` header 与 `nm.csrf` cookie 相等，缺失或不匹配返回 `auth.csrf_invalid`。跨站攻击者拿不到 `HttpOnly` cookie 的 token、也无法设置匹配 header，故被拦。
 - `Idempotency-Key` 不能替代 CSRF；两者解决的问题不同：前者防重复提交，后者防跨站伪造。
+
+> **#92（2026-07-18 已确认）**：以上登录 epoch 生命周期是正式契约。本项不改变 CORS、cookie
+> `SameSite`/HttpOnly/Secure 属性，不把 CSRF header 校验扩到 `/api/auth/*`，也不新增错误码。
 
 **默认 tenant bootstrap**：
 - bootstrap 在**登录时执行一次**（`startSession` 内调 `ensureDefaultTenant(user)`），保证用户至少有一个 owner tenant；走 `withSystemTransaction`（登录期还没 tenantId，无法靠 RLS 查 membership）。
@@ -677,9 +683,9 @@ M1 认证由**后端自管 session**（方案甲，见 §1.3a）：dev-only 登�
 
 | 模块 | 方法 | 路径 | M1 用途 |
 |---|---|---|---|
-| Auth | `POST` | `/api/auth/dev-login` | dev-only 登录（env-gated）：校验凭证 → 写 session + 下发 cookie |
-| Auth | `POST` | `/api/auth/logout` | 删除 session + 清 cookie |
-| Auth | `GET` | `/api/auth/csrf` | 下发 CSRF token（响应体 + `nm.csrf` cookie，双提交） |
+| Auth | `POST` | `/api/auth/dev-login` | dev-only 登录（env-gated）：校验凭证 → 写 session + 下发 session cookie，并轮换 CSRF cookie |
+| Auth | `POST` | `/api/auth/logout` | 删除 session + 同时清 session/CSRF cookie |
+| Auth | `GET` | `/api/auth/csrf` | 当前登录 epoch 内 read-or-mint CSRF token（响应体 + `nm.csrf` cookie，双提交） |
 | Auth | `GET` | `/api/v1/auth/me` | 当前用户 + 当前 tenant；触发默认 tenant 幂等 bootstrap |
 | Projects | `GET` | `/api/v1/projects` | 项目列表 |
 | Projects | `POST` | `/api/v1/projects` | 创建项目 + Gitea 仓库占位 |

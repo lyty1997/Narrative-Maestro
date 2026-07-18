@@ -53,6 +53,24 @@ function setCsrfCookie(c: Parameters<typeof setCookie>[0], config: Readonly<AppC
   });
 }
 
+function mintCsrfToken(): string {
+  return randomBytes(32).toString("base64url");
+}
+
+// logout 删除 cookie 时复用签发姿态，避免同名 cookie 因 Path / Secure 等属性不一致而残留。
+function deleteAuthCookie(
+  c: Parameters<typeof deleteCookie>[0],
+  config: Readonly<AppConfig>,
+  cookieName: string
+): void {
+  deleteCookie(c, cookieName, {
+    httpOnly: true,
+    sameSite: "Lax",
+    secure: config.session.secure,
+    path: "/"
+  });
+}
+
 export interface AuthRouteDeps {
   readonly authService: AuthService;
   readonly config: Readonly<AppConfig>;
@@ -73,8 +91,12 @@ export function createAuthLifecycleRoutes(deps: Readonly<AuthRouteDeps>): Hono<A
       // 错误码矩阵无「凭证错误」码，dev 误输按未认证处理（401）。
       throw new AppError("auth.session_expired", { logMessage: "dev 凭证不匹配" });
     }
+    // #92：CSRF token 只在同一登录 epoch 内稳定。先生成新 token，再创建 session；只有 startSession
+    // 成功后才在同一响应下发两枚 cookie，保证失败登录不触碰现有 cookie，成功登录绝不继承旧 token。
+    const csrfToken = mintCsrfToken();
     const session = await authService.startSession({ email: creds.email, name: creds.name });
     setSessionCookie(c, config, session);
+    setCsrfCookie(c, config, csrfToken);
     return ok(c, { user_id: session.userId });
   });
 
@@ -83,7 +105,9 @@ export function createAuthLifecycleRoutes(deps: Readonly<AuthRouteDeps>): Hono<A
     if (token !== undefined) {
       await authService.endSession(token);
     }
-    deleteCookie(c, config.session.cookieName, { path: "/" });
+    // 有无 session 都幂等双清：共享终端的下一位用户不得继承前一登录 epoch 的 CSRF token。
+    deleteAuthCookie(c, config, config.session.cookieName);
+    deleteAuthCookie(c, config, config.session.csrfCookieName);
     return ok(c, { ok: true });
   });
 
@@ -94,8 +118,7 @@ export function createAuthLifecycleRoutes(deps: Readonly<AuthRouteDeps>): Hono<A
     // → csrfProtection 判不匹配 → 403 auth.csrf_invalid。幂等后多 tab 收敛到同一 token，双提交仍成立
     // （token 依旧不可被跨站读取 HttpOnly cookie 或设置匹配 header）。空串 cookie 视作缺失（重新签发）。
     const existing = getCookie(c, config.session.csrfCookieName);
-    const token =
-      existing !== undefined && existing.length > 0 ? existing : randomBytes(32).toString("base64url");
+    const token = existing !== undefined && existing.length > 0 ? existing : mintCsrfToken();
     // 无论新建还是复用都重设 cookie：刷新 maxAge（滑动过期），并保证复用时 cookie 属性（HttpOnly/Secure）与当前配置一致。
     setCsrfCookie(c, config, token);
     return ok(c, { csrf_token: token });

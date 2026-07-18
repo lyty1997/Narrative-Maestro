@@ -10,7 +10,7 @@ GitHub：https://github.com/lyty1997
 > 覆盖 GitHub issue #33（真实认证：邀请码/白名单）/#38（HTTP 限流：Valkey 令牌桶）/#42（会话 token 哈希 + GC + users 表 RLS 纵深）/#77（JSON body 解析前内存边界），
 > 并把 #39（依赖扫描，已实现）纳入供应链基线。
 >
-> **决策记录（2026-07-09）**：① Gitea 用 SQLite 后端（见 deployment §5.3）；② session 迁移用**就地回填、不强制重登**（§4.1）；③ 登录端 CSRF 推迟到 M2（§6）；④ 准入用**一次性邀请码**（§3.2）。**2026-07-17 补充确认**：⑤ JSON body 使用解析前动态字节上限 + 稳定 413（§5.4）。
+> **决策记录（2026-07-09）**：① Gitea 用 SQLite 后端（见 deployment §5.3）；② session 迁移用**就地回填、不强制重登**（§4.1）；③ 登录端 CSRF 推迟到 M2（§6）；④ 准入用**一次性邀请码**（§3.2）。**2026-07-17 补充确认**：⑤ JSON body 使用解析前动态字节上限 + 稳定 413（§5.4）。**2026-07-18 补充确认**：⑥ CSRF token 在同一登录 epoch 内稳定、成功登录强制轮换、logout 双清（§6，#92）。
 >
 > **真相源关系**：本文是「安全边界」横切真相源；基础设施/网络/TLS/密钥编排在姊妹文档 [`deployment-and-operations.md`](./deployment-and-operations.md)。
 > 错误码新增须对齐 [`i18n-and-error-codes.md`](./i18n-and-error-codes.md) 的 `{namespace}.{snake_case}` 约定与穷尽类型双表。
@@ -214,9 +214,23 @@ return { allowed, math.floor(tokens), retry }
 
 **token 签发幂等（#9）**：`GET /api/auth/csrf`（`routes/auth.ts`）采 **read-or-mint**——已有 `nm.csrf` cookie 就复用并原样回给前端，无（或空串）则 `randomBytes(32)` 新建。**原实现每次调用都轮换 token 覆盖 cookie**，导致多 tab / React 重挂载再拉一次 `/csrf` 就把 cookie 轮成新值，令另一 tab 在途写请求的 header（旧 token）与 cookie（新 token）不符 → 误判 403。幂等后多 tab 收敛到同一 token；双提交前提不变（token 仍不可被跨站读取 HttpOnly cookie 或设置匹配 header）。
 
+> **#92 生命周期增补（2026-07-18 已确认）**：read-or-mint 只保证**同一登录
+> epoch 内**稳定，不代表 token 可跨 session 永久复用。浏览器可在登录前持有匿名 `nm.csrf`；每条成功建立或替换
+> `nm.session` 的认证路径（当前为 `dev-login`，未来包括 register/OAuth callback）必须在**同一 HTTP 响应**无条件
+> 生成并覆盖一枚全新 `nm.csrf`，不得复用请求携带的旧 cookie。失败登录不改变现有 session/CSRF cookie。登录响应
+> payload 保持现有 ABI，不新增 `csrf_token`；客户端成功登录后必须清空内存中的旧 token，再调用既有
+> `GET /api/auth/csrf`，该端点会 read 已轮换 cookie 并把新值回给前端。显式 logout 在结束服务端 session 后，于同一
+> 响应同时过期 `nm.session` 与 `nm.csrf`（相同 `Path=/`，保留 HttpOnly/SameSite/生产 Secure 姿态），客户端同时
+> 清空内存 token；无 session 的重复 logout 仍可幂等清理两枚 cookie。自然过期不要求 CSRF 与 DB session 做服务端
+> 关联存储，但下次成功登录仍强制轮换，因此旧用户已知 token 不会保护新 session。登录/logout 作为 session epoch
+> 切换会有意使其它 tab 缓存的旧 token 失效；同一 epoch 内重复 GET/多 tab 继续复用，不恢复“每次 GET 都轮换”。
+
 **常数时间比较（#42）**：`csrfProtection` 用 `crypto.timingSafeEqual`（`timingSafeStrEqual` 先判长度再等长比较）替代裸 `!==`，避免按字符短路早退经响应时序泄漏「已匹配前缀长度」——纵深防御，token 为定长 base64url、长度非机密。
 
 **评估点**：`/api/auth/*`（含 `/dev-login` 与新增 `/register`）**未挂 csrfProtection**——这些是 POST 状态改变端点，当前只靠 `SameSite=Lax` 防跨站。M1 决策：登录/注册类端点**依赖 `SameSite=Lax` + §5 认证档限流**兜住（Lax 已阻止跨站表单自动 POST 带 cookie，且注册前本无 session 可劫持）；是否给登录端也加 CSRF 留作 M2 评估项。cookie 保持 `httpOnly`（防 XSS 读取）+ 生产强制 `Secure`。
+
+#92 只收紧 token 生命周期，不把 `csrfProtection` 扩到 `/api/auth/*`，也不启用/放宽 CORS，不改变
+`SameSite=Lax`、HttpOnly、生产 Secure 或 `X-CSRF-Token == nm.csrf` 的常数时间校验。
 
 **NODE_ENV fail-closed（#13）**：cookie `Secure`（本节）与 §3.1 的 dev-login 生产禁令都从 `isProduction = NODE_ENV === "production"` 派生。为杜绝「生产漏设 NODE_ENV → 静默回落 `development` → cookie 非 Secure（明文 HTTP 可截获）+ 硬断言被架空、dev-login 可达」这条 fail-open，`NODE_ENV` 在 `config/env.ts` 改为**必填、无默认值**：缺失即 `z.enum` 校验失败 → `server.ts` `loadConfigOrExit` 打印后 `process.exit(1)`，绝不带病启动。`z.enum(["development","test","production"])` 同时拒绝拼写错值（`prod`/`staging` 等 → 启动失败）——即误配置一律 fail-closed（拒启动），而非 fail-open（不安全态运行）。代价：所有部署与本地开发都必须**显式声明** `NODE_ENV`；本地在 `.env` 写 `NODE_ENV=development`（`.env.example` 已含），CI/测试均已显式传 `NODE_ENV`，故不受影响。
 

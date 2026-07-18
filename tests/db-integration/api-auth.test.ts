@@ -9,8 +9,9 @@
  * dev-login → 下发 cookie → /api/v1/auth/me（auth-boundary 验 session + ensureDefaultTenant）。
  * 需 docker PG + db:migrate + db:roles；用 `pnpm test:db` 跑。
  *
- * 覆盖：① 未登录 → 401 ② 登录→cookie→/auth/me 返回 user/tenant/features ③ 重复登录 tenant 幂等
- *      ④ 凭证错误 → 401 ⑤ 夹带未知字段（伪造 tenant_id）→ 400 ⑥ logout 后旧 cookie 失效 → 401。
+ * 覆盖：① 未登录 → 401 ② 登录→两枚 cookie→/auth/me 返回 user/tenant/features ③ 重复登录 tenant 幂等
+ *      ④ 凭证错误 → 401 且不改 cookie ⑤ 夹带未知字段（伪造 tenant_id）→ 400
+ *      ⑥ logout 后旧 session 失效，并同时过期 session/CSRF cookie（#92）。
  */
 import type { Hono } from "hono";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -59,27 +60,35 @@ afterAll(async () => {
   await container.dbClient.close();
 });
 
-// 从 Set-Cookie 抽 nm.session 值，组成回传用的 Cookie header。
-function extractSessionCookie(res: Response): string {
-  const sc = res.headers.getSetCookie().find((ck) => ck.startsWith("nm.session="));
-  if (sc === undefined) {
-    throw new Error("未在 Set-Cookie 找到 nm.session");
-  }
-  const value = sc.slice("nm.session=".length).split(";")[0];
-  if (value === undefined || value.length === 0) {
-    throw new Error("nm.session 值为空");
-  }
-  return `nm.session=${value}`;
+interface LoginCookies {
+  readonly session: string;
+  readonly csrf: string;
 }
 
-async function devLogin(): Promise<string> {
+// 从 Set-Cookie 抽指定 cookie 值，组成回传用的 Cookie header。
+function extractIssuedCookie(res: Response, name: string): string {
+  const sc = res.headers.getSetCookie().find((cookie) => cookie.startsWith(`${name}=`));
+  if (sc === undefined) {
+    throw new Error(`未在 Set-Cookie 找到 ${name}`);
+  }
+  const value = sc.slice(name.length + 1).split(";")[0];
+  if (value === undefined || value.length === 0) {
+    throw new Error(`${name} 值为空`);
+  }
+  return `${name}=${value}`;
+}
+
+async function devLogin(): Promise<LoginCookies> {
   const res = await app.request("/api/auth/dev-login", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ email: DEV_EMAIL, password: DEV_PASSWORD })
   });
   expect(res.status).toBe(200);
-  return extractSessionCookie(res);
+  return {
+    session: extractIssuedCookie(res, config.session.cookieName),
+    csrf: extractIssuedCookie(res, config.session.csrfCookieName)
+  };
 }
 
 // 从 /auth/me 响应安全取 tenant.id（JSON.stringify + 正则，避开对 unknown 的不安全成员访问；
@@ -104,8 +113,9 @@ describe("A.07甲 auth HTTP 全流程 真 PG", () => {
   });
 
   it("dev-login → cookie → /auth/me 返回 user/tenant/features", async () => {
-    const cookie = await devLogin();
-    const res = await app.request("/api/v1/auth/me", { headers: { Cookie: cookie } });
+    const cookies = await devLogin();
+    expect(cookies.csrf).toMatch(/^nm\.csrf=.+/);
+    const res = await app.request("/api/v1/auth/me", { headers: { Cookie: cookies.session } });
     expect(res.status).toBe(200);
     const body: unknown = await res.json();
     expect(body).toMatchObject({
@@ -118,8 +128,8 @@ describe("A.07甲 auth HTTP 全流程 真 PG", () => {
   });
 
   it("重复 dev-login：默认 tenant 幂等（同 tenant.id）", async () => {
-    const id1 = await meTenantId(await devLogin());
-    const id2 = await meTenantId(await devLogin());
+    const id1 = await meTenantId((await devLogin()).session);
+    const id2 = await meTenantId((await devLogin()).session);
     expect(id1).toBe(id2);
   });
 
@@ -130,6 +140,7 @@ describe("A.07甲 auth HTTP 全流程 真 PG", () => {
       body: JSON.stringify({ email: DEV_EMAIL, password: "wrong" })
     });
     expect(res.status).toBe(401);
+    expect(res.headers.getSetCookie()).toHaveLength(0);
   });
 
   it("dev-login 夹带未知字段（伪造 tenant_id）→ 400 request.validation_failed", async () => {
@@ -143,11 +154,22 @@ describe("A.07甲 auth HTTP 全流程 真 PG", () => {
     expect(body).toMatchObject({ error_code: "request.validation_failed" });
   });
 
-  it("logout 后旧 cookie → /auth/me 401", async () => {
-    const cookie = await devLogin();
-    expect((await app.request("/api/v1/auth/me", { headers: { Cookie: cookie } })).status).toBe(200);
-    const out = await app.request("/api/auth/logout", { method: "POST", headers: { Cookie: cookie } });
+  it("logout 后旧 session → /auth/me 401，并同时过期 session/CSRF cookie", async () => {
+    const cookies = await devLogin();
+    expect((await app.request("/api/v1/auth/me", { headers: { Cookie: cookies.session } })).status).toBe(200);
+    const out = await app.request("/api/auth/logout", {
+      method: "POST",
+      headers: { Cookie: `${cookies.session}; ${cookies.csrf}` }
+    });
     expect(out.status).toBe(200);
-    expect((await app.request("/api/v1/auth/me", { headers: { Cookie: cookie } })).status).toBe(401);
+    for (const name of [config.session.cookieName, config.session.csrfCookieName]) {
+      const deleted = out.headers.getSetCookie().find((cookie) => cookie.startsWith(`${name}=`));
+      expect(deleted).toContain(`${name}=;`);
+      expect(deleted).toContain("Max-Age=0");
+      expect(deleted).toContain("Path=/");
+      expect(deleted).toContain("HttpOnly");
+      expect(deleted).toContain("SameSite=Lax");
+    }
+    expect((await app.request("/api/v1/auth/me", { headers: { Cookie: cookies.session } })).status).toBe(401);
   });
 });
