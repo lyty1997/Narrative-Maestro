@@ -434,10 +434,10 @@ M1 processing 超时默认 15 分钟；`writer.generate` 可设 60 分钟。超�
 `request_hash` 由 service 用 domain 量计算（配料全是业务量，无 HTTP method/route，故在 service 算不算分层泄漏）：
 
 ```text
-sha256(operationType + canonical_json(command_input))
+sha256(operationType + NUL + canonical_json(command_input))
 ```
 
-`command_input` 已含全部资源标识（path 参数已并入强类型 command 字段，如 `chapter.create` 的 `projectId`、`chapter.publish` 的 `chapterId`）与 body，无需单独的 route 字符串。API 声明为同义的输入必须先归一化再 hash：`rule.create.volume_id` 省略/`null` 均归一为 `null`；`chapter.create.volume_id` 与 `rule_id` 同理。不纳入 hash：`X-Trace-Id`、`X-Request-Id`、`X-CSRF-Token`、cookie、`Idempotency-Key`。规范化规则上线前已经持久化的幂等行，由对应 service 仅枚举同一 domain command 的等价旧表示作为兼容 hash；新建或 reclaim 的记录始终写当前规范化主 hash，非等价业务字段仍必须冲突。
+`NUL` 是单个运行时 U+0000 分隔符，用于消除 operation type 与 JSON 直接拼接的前缀歧义；源码必须写成转义 `"\u0000"`，不得嵌入真实 0x00。`command_input` 已含全部资源标识（path 参数已并入强类型 command 字段，如 `chapter.create` 的 `projectId`、`chapter.publish` 的 `chapterId`）与 body，无需单独的 route 字符串。API 声明为同义的输入必须先归一化再 hash：`rule.create.volume_id` 省略/`null` 均归一为 `null`；`chapter.create.volume_id` 与 `rule_id` 同理。不纳入 hash：`X-Trace-Id`、`X-Request-Id`、`X-CSRF-Token`、cookie、`Idempotency-Key`。规范化规则上线前已经持久化的幂等行，由对应 service 仅枚举同一 domain command 的等价旧表示作为兼容 hash；新建或 reclaim 的记录始终写当前规范化主 hash，非等价业务字段仍必须冲突。
 
 ### 7.2 普通 PG 写操作
 

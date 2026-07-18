@@ -102,7 +102,7 @@ M1 用 **dev-only 登录** 跑通真实 session cookie、CSRF 与默认 tenant b
 
 **request_hash**：
 - 同一个 key 重试时，服务端必须比较 `request_hash`，不能只相信客户端 key。
-- `request_hash = sha256(operation_type + canonical_json(command_input))`，其中 `command_input` 已含全部资源标识（path 参数已并入强类型 command 字段）与 body；不含 HTTP method/route 字符串。
+- `request_hash = sha256(operation_type + NUL + canonical_json(command_input))`；`NUL` 是运行时 U+0000 分隔符，源码以 `"\u0000"` 转义表示。`command_input` 已含全部资源标识（path 参数已并入强类型 command 字段）与 body；不含 HTTP method/route 字符串。
 - 不纳入 hash：`X-Trace-Id`、`X-Request-Id`、`X-CSRF-Token`、cookie、`Idempotency-Key` 自身。
 - 同一作用域下 key 已存在但 `request_hash` 不同，返回 `409 request.idempotency_conflict`，不执行业务。
 

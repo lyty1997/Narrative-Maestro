@@ -6,3 +6,6 @@ pnpm exec lint-staged
 
 # 文档跨引用完整性（全语料扫描，零依赖、毫秒级）：防 spec 改名/改章节号后引用悬空
 node scripts/check-doc-links.mjs
+
+# 一方源码/文档裸 NUL 门禁：避免 Git 将文本误判为二进制，导致 diff 与三方合并失效
+node scripts/check-no-nul.mjs

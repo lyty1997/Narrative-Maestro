@@ -3163,3 +3163,11 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **验证**：定向 `pnpm exec vitest run tests/scripts/audit-osv-gate.test.ts` 11/11 通过；完整 `pnpm verify` 全绿（25 files / 316 tests，文档链接、Prettier、TypeScript、ESLint、Vitest 均通过）。脚本回归矩阵覆盖非法/缺失 schema、空报告、LOW/MODERATE 放行、HIGH/CRITICAL 阻断、全 UNKNOWN、MODERATE+UNKNOWN 混合报告、CVSS 回退及 GHSA 标签优先级；混合恶意包通告真实启动 gate 子进程，确认非零退出并在 stderr 精确列出 `package + MAL-*`。CI workflow 继续以独立 step 直接执行该脚本，非零退出码无吞错路径；远端 CI 待提交推送后验收。
 
 **边界**：仅改变 CI 供应链审计的未知分类安全边界；不安装或升级依赖，不访问真实账户、生产环境、隐私或资金。GitHub issue 在改动提交、推送且 CI 验收通过前保持打开。
+
+### 2026-07-18 | #91 request-hash 源码裸 NUL 清理
+
+**完成内容**：将 `request-hash.ts` 中嵌入的真实 0x00 改为源码转义 `"\u0000"`，运行时分隔符及既有 request hash 字节语义不变；Repository 与 API 真相源同步明确 NUL 分隔符，避免后续按无分隔拼接误改。新增 `check-no-nul.mjs`，从 Git 索引与未忽略的新文件中选择一方源码/文档扫描，明确排除二进制扩展、vendor/third_party 与外部 `.claude/skills` 资产；门禁接入 `pnpm verify` 和 pre-commit。
+
+**验证**：修改前 request-hash 9/9 基线通过；修改后定向 2 files / 12 tests 通过，同一组 golden/兼容 hash 完全不变，fixture 精确识别裸 NUL offset，真实仓库扫描为 0。`file` 已将目标识别为 UTF-8 JavaScript；`git check-attr` 确认 `text=set` / `diff=set` / `merge=text`，普通 diff 恢复逐行展示。完整 `pnpm verify` 全绿（26 files / 319 tests；文档链接、裸 NUL 门禁、Prettier、TypeScript、ESLint、Vitest 均通过）。
+
+**边界**：不改变 request hash、幂等 key、API、数据库或外部状态；不扫描明确的第三方/二进制资产。GitHub issue 在提交、推送且 dev CI 验收通过前保持打开。

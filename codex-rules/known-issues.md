@@ -25,6 +25,7 @@ GitHub：https://github.com/lyty1997
 | ENV-06 | `bwrap: loopback`、`RTM_NEWADDR` | 这是沙箱初始化失败，不是项目命令失败；按审批机制以 `require_escalated` 重跑必要命令。 |
 | ENV-07 | 文件级 `tsc`、`packages/*/src/*.js`、format / eslint 突然失败 | 禁止用 `tsc <file>` 产出源码旁 emit；污染物须同时由 git、Prettier、ESLint 三套 ignore 隔离，并检查 `git status`。 |
 | ENV-08 | `.env`、0664、shell source、token、临时文件替换 | source 前经统一 helper 强制 owner-only 普通文件；创建用 `umask 077`，含密钥更新用 0600 临时文件原子替换，拒绝 symlink。 |
+| ENV-09 | 源码、裸 NUL、`file: data`、Git binary diff | 运行时 NUL 必须用 `"\u0000"` 等源码 escape 表示；`pnpm check:nul` 扫描 tracked/untracked 一方源码与文档并 fail-closed。 |
 
 ## PostgreSQL、数据与 API
 

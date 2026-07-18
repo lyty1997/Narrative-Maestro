@@ -1,0 +1,6 @@
+# 作者：lyty1997（Vincent-lu）
+# GitHub：https://github.com/lyty1997
+# 文件摘要：声明需强制按文本审阅与合并的版本库路径属性。
+
+# 历史 blob 曾含裸 NUL；强制文本驱动，确保修复提交本身也能逐行 review，并支持三方合并。
+packages/core/src/services/request-hash.ts text diff merge=text
