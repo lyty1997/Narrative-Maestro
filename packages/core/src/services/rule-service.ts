@@ -196,9 +196,15 @@ export function createRuleService(deps: Readonly<RuleServiceDeps>): RuleService 
         if (current === null) {
           throw new DomainError("rule.not_found", { params: { rule_id: command.ruleId } });
         }
-        const owningProject = await tx.projects.findProjectById(current.projectId);
-        const owningVolume = await tx.volumes.findActiveById(current.volumeId);
-        if (owningProject?.deletedAt !== null || owningVolume?.projectId !== current.projectId) {
+        const [owningProject, owningVolume] = await Promise.all([
+          tx.projects.findProjectById(current.projectId),
+          tx.volumes.findActiveById(current.volumeId)
+        ]);
+        // rules_volume_owner_fk 已保证 Rule 与 Volume 同 tenant/project；这里显式检查的是两级父资源仍 active。
+        if (owningProject === null) {
+          throw new DomainError("rule.not_found", { params: { rule_id: command.ruleId } });
+        }
+        if (owningProject.deletedAt !== null || owningVolume === null) {
           throw new DomainError("rule.not_found", { params: { rule_id: command.ruleId } });
         }
         if (current.revision !== command.revision) {

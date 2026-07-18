@@ -129,6 +129,78 @@ echo "▶ 验证 0005 down 在缺少 idempotency_keys 表时可安全空跑"
 psql_db "$ROUNDTRIP_DB" --single-transaction --file=- \
   < packages/core/migrations/0005_idempotency_operation_context.down.sql
 
+echo "▶ 验证 0006 删除重复 Volume 索引、保留查询路径并可往返"
+psql_db "$ROUNDTRIP_DB" --single-transaction <<'SQL'
+CREATE TABLE volumes (
+  id uuid PRIMARY KEY,
+  tenant_id uuid NOT NULL,
+  project_id uuid NOT NULL,
+  volume_number integer NOT NULL,
+  deleted_at timestamptz
+);
+CREATE UNIQUE INDEX volumes_tenant_project_number_active_idx
+  ON volumes(tenant_id, project_id, volume_number)
+  WHERE deleted_at IS NULL;
+CREATE INDEX volumes_tenant_project_number_idx
+  ON volumes(tenant_id, project_id, volume_number)
+  WHERE deleted_at IS NULL;
+INSERT INTO volumes(id, tenant_id, project_id, volume_number)
+VALUES (
+  '00000000-0000-7000-8000-000000000001',
+  '00000000-0000-7000-8000-000000000002',
+  '00000000-0000-7000-8000-000000000003',
+  1
+);
+ANALYZE volumes;
+SQL
+psql_db "$ROUNDTRIP_DB" --single-transaction --file=- \
+  < packages/core/migrations/0006_drop_redundant_volume_number_index.sql
+index_state="$(
+  psql_db "$ROUNDTRIP_DB" -tAX -c \
+    "SELECT i.indisunique::text || '|' || (to_regclass('public.volumes_tenant_project_number_idx') IS NOT NULL)::text
+       FROM pg_index i
+       JOIN pg_class c ON c.oid = i.indexrelid
+      WHERE c.oid = to_regclass('public.volumes_tenant_project_number_active_idx');"
+)"
+assert_equals "$index_state" "true|false" "0006 up 索引目录"
+default_volume_plan="$(
+  psql_db "$ROUNDTRIP_DB" -c \
+    "SET enable_seqscan = off;
+     EXPLAIN (COSTS OFF)
+     SELECT id FROM volumes
+      WHERE tenant_id = '00000000-0000-7000-8000-000000000002'::uuid
+        AND project_id = '00000000-0000-7000-8000-000000000003'::uuid
+        AND volume_number = 1
+        AND deleted_at IS NULL
+      LIMIT 1;"
+)"
+assert_contains "$default_volume_plan" "Index Scan using volumes_tenant_project_number_active_idx" \
+  "0006 up 默认卷 EXPLAIN"
+
+psql_db "$ROUNDTRIP_DB" --single-transaction --file=- \
+  < packages/core/migrations/0006_drop_redundant_volume_number_index.down.sql
+index_state="$(
+  psql_db "$ROUNDTRIP_DB" -tAX -c \
+    "SELECT i.indisunique::text || '|' || (to_regclass('public.volumes_tenant_project_number_idx') IS NOT NULL)::text
+       FROM pg_index i
+       JOIN pg_class c ON c.oid = i.indexrelid
+      WHERE c.oid = to_regclass('public.volumes_tenant_project_number_active_idx');"
+)"
+assert_equals "$index_state" "true|true" "0006 down 恢复普通索引"
+psql_db "$ROUNDTRIP_DB" --single-transaction --file=- \
+  < packages/core/migrations/0006_drop_redundant_volume_number_index.sql
+index_state="$(
+  psql_db "$ROUNDTRIP_DB" -tAX -c \
+    "SELECT i.indisunique::text || '|' || (to_regclass('public.volumes_tenant_project_number_idx') IS NOT NULL)::text
+       FROM pg_index i
+       JOIN pg_class c ON c.oid = i.indexrelid
+      WHERE c.oid = to_regclass('public.volumes_tenant_project_number_active_idx');"
+)"
+assert_equals "$index_state" "true|false" "0006 二次 up"
+psql_db "$ROUNDTRIP_DB" -c "DROP TABLE volumes;"
+psql_db "$ROUNDTRIP_DB" --single-transaction --file=- \
+  < packages/core/migrations/0006_drop_redundant_volume_number_index.down.sql
+
 echo "▶ 用真实 PostgreSQL 畸形账本验证查询失败必须阻断"
 psql_db "$BROKEN_DB" --single-transaction <<'SQL'
 CREATE SCHEMA nm_meta;
@@ -153,4 +225,4 @@ marker_exists="$(
 )"
 assert_equals "$marker_exists" "false" "账本失败后不得执行 migration"
 
-echo "✓ migration runner 隔离回归通过：empty/repeat/up/down/safe-empty/query-failure"
+echo "✓ migration runner 隔离回归通过：empty/repeat/up/down/index-plan/safe-empty/query-failure"

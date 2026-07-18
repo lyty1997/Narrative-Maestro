@@ -344,7 +344,13 @@ interface RuleRepository {
 }
 ```
 
-两个 Repository 仍只返回 tenant transaction 内可见且未软删的记录。service 负责断言 Volume 与 Project 的归属，以及 Rule 与 Chapter 的 project/chapter/volume 四元组一致性；显式资源不符分别折叠为 `volume.not_found` / `rule.not_found`。Rules 列表按 `(chapter_number ASC, id ASC)` keyset；cursor 解码和值域错误统一翻译成 `request.invalid_cursor`。`updateRule` 只允许改 `detailedOutline` / `writingConstraints` / `hookDesign`，并在同一条 UPDATE 内校验 expected revision、实际变化后 `revision = revision + 1`；无实际变化不更新行。
+两个 Repository 仍只返回 tenant transaction 内可见且未软删的记录。`findDefaultByProject` 的 active
+`volume_number=1` 查询由 partial unique `volumes_tenant_project_number_active_idx` 同时承担唯一性与读取路径，
+不得为相同列、顺序和谓词再建普通索引。service 负责断言 Volume 与 Project 的归属，以及 Rule 与 Chapter 的
+project/chapter/volume 四元组一致性；显式资源不符分别折叠为 `volume.not_found` / `rule.not_found`。Rules 列表按
+`(chapter_number ASC, id ASC)` keyset；cursor 解码和值域错误统一翻译成 `request.invalid_cursor`。`updateRule`
+只允许改 `detailedOutline` / `writingConstraints` / `hookDesign`，并在同一条 UPDATE 内校验 expected revision、
+实际变化后 `revision = revision + 1`；无实际变化不更新行。
 
 #### keyset 游标健壮性约定（列表 repo 统一，#27）
 
@@ -580,7 +586,13 @@ interface CommandContext {
 
 - `createRule` 使用 `operationType="rule.create"`、201 成功语义和 Rule wire snapshot；先校验 active Project，再按与 Chapter 相同规则解析真实 Volume。`insertRule` 的 `(tenant_id, project_id, chapter_number) WHERE deleted_at IS NULL` 唯一冲突翻译为 final `rule.chapter_conflict`；Rule 与 `rules.created`、幂等成功快照同事务。
 - `listRules` 先验证 active Project，再调用 cursor Repository；GET 不产事件。
-- `patchRule` 直接走 `withTenantTransaction`，不经过幂等 UoW。仅三个内容字段可改；revision 不匹配必须抛 `new ConflictDomainError("rule.revision_conflict", currentRuleResource, { params: { rule_id, expected_revision, actual_revision } })`。实际字段无变化时返回当前记录且不加 revision/不 append；有变化时 UPDATE 与 `rules.updated` 同事务。
+- `patchRule` 直接走 `withTenantTransaction`，不经过幂等 UoW。读取 active Rule 后，Project 与 active Volume
+  两次独立父资源读取可并发发起；Project 不存在/已软删，或 Volume 不存在（含软删）时统一返回
+  `rule.not_found`。`rules_volume_owner_fk (tenant_id, project_id, volume_id)` 已在结构上保证 Rule 与 Volume
+  同项目，不再用永远不可能成立的 `owningVolume.projectId !== current.projectId` 伪装父资源存活检查。仅三个
+  内容字段可改；revision 不匹配必须抛
+  `new ConflictDomainError("rule.revision_conflict", currentRuleResource, { params: { rule_id, expected_revision, actual_revision } })`。
+  实际字段无变化时返回当前记录且不加 revision/不 append；有变化时 UPDATE 与 `rules.updated` 同事务。
 
 ### 8.3 ChapterService.publish
 

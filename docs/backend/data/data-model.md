@@ -635,7 +635,7 @@ event_store "1" <-- "*" event_store : cause_event_id
 | `idempotency_keys` | `unique(tenant_id, user_id, operation_type, idempotency_key)`；`index(tenant_id, user_id, status, updated_at desc)`；`index(expires_at)` | 支持写请求 replay、processing 并发检测和 TTL 清理；`request_hash` 用于拒绝同 key 不同 body。 |
 | `projects` | `index(tenant_id, updated_at desc, id desc) where deleted_at is null`；`index(tenant_id, status, updated_at desc, id desc) where deleted_at is null`；`unique(tenant_id, title) where deleted_at is null`；`unique(git_repo_path)`；未来如加 `slug`，加 `unique(tenant_id, slug) where deleted_at is null` | 同一租户下未删除项目标题不允许重复；标题写入前必须 `trim`，软删除项目不继续占用标题。`git_repo_path` 全局唯一，确保一个项目只绑定一个 Gitea 仓库路径。 |
 | `outlines` | `index(tenant_id, project_id, parent_id, order_index) where deleted_at is null`；`unique(tenant_id, project_id, parent_id, order_index) where deleted_at is null` | 同一父节点下排序不能撞车；同级标题允许重复。 |
-| `volumes` | `unique(tenant_id, project_id, volume_number) where deleted_at is null`；`unique(tenant_id, project_id, id)`（供同项目复合 FK）；`index(tenant_id, project_id, volume_number) where deleted_at is null` | 同一项目内卷号唯一；active `volume_number=1` 是项目默认卷。 |
+| `volumes` | `unique(tenant_id, project_id, volume_number) where deleted_at is null`；`unique(tenant_id, project_id, id)`（供同项目复合 FK） | 同一项目内卷号唯一；active `volume_number=1` 是项目默认卷。partial unique 索引同时承载默认卷与按卷号查询，不再维护列、顺序和谓词完全相同的普通索引。 |
 | `rules` | `unique(tenant_id, project_id, chapter_number) where deleted_at is null`；`index(tenant_id, project_id, chapter_number, id) where deleted_at is null`；`index(tenant_id, project_id, volume_id, chapter_number, id) where deleted_at is null` | 一章只有一份当前细纲 / 写作规则；两个索引分别支持全项目与按卷的 keyset 列表。 |
 | `chapters` | `unique(tenant_id, project_id, chapter_number)`（**全量、含软删行**，code review #2：chapter_number 永不复用，使按号拼的 git 文件路径稳定、且 rules↔chapter_number 关联不被软删复用号串台）；`index(tenant_id, project_id, status, chapter_number) where deleted_at is null`；`index(tenant_id, project_id, volume_id, chapter_number) where deleted_at is null`；`index(tenant_id, project_id, draft_updated_at desc, id desc) where draft_content_temp is not null and deleted_at is null` | 支持章节号唯一（永不复用）、按状态筛选、卷内排序、恢复未提交草稿。 |
 | `characters` / `locations` / `items` / `factions` | `unique(tenant_id, project_id, name) where deleted_at is null`；`index(tenant_id, project_id, name) where deleted_at is null` | 强命名实体在同一项目内不允许同名，降低图谱合并歧义。 |
@@ -651,6 +651,11 @@ event_store "1" <-- "*" event_store : cause_event_id
 | `conversations` | `index(tenant_id, project_id, updated_at desc, id desc)` | 支持项目内会话列表。 |
 | `inspirations` | `index(tenant_id, project_id, updated_at desc, id desc)`；`index(tenant_id, updated_at desc, id desc)`；`index(tenant_id, device_id, updated_at desc, id desc)` | 支持项目内灵感、全部灵感、跨端同步排障。 |
 | `extension_agent_configs` | `unique(tenant_id, project_id, extension_id, extension_point) where deleted_at is null`；`index(tenant_id, project_id, extension_point, priority) where deleted_at is null` | 同一项目同一扩展点同一扩展只配置一次，执行时按 priority 排序。 |
+
+`volumes_tenant_project_number_active_idx` 是 active 卷号唯一约束，也是
+`tenant_id + project_id + volume_number + deleted_at IS NULL` 查询的唯一访问路径。前向迁移 `0006` 只删除
+`0003` 曾同时创建、但不增加任何查询能力的 `volumes_tenant_project_number_idx`；不得改写已应用的 `0003`，
+回滚 `0006` 时才恢复该普通索引。
 
 ## 7. M1 RLS policy 应用清单
 

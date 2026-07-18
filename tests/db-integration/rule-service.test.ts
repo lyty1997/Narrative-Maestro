@@ -430,7 +430,7 @@ describe("RuleService 真 PG", () => {
     expect((await ruleEvents(ctx, noOp.id)).map((event) => event.kind)).toEqual(["rules.created"]);
   });
 
-  it("patchRule：不存在与跨租户读取都统一为 rule.not_found", async () => {
+  it("patchRule：不存在、跨租户与软删父项目/父卷都统一为 rule.not_found", async () => {
     const ctxA = await seedTenant();
     const ctxB = await seedTenant();
     const projectId = await seedProject(ctxA);
@@ -455,6 +455,52 @@ describe("RuleService 真 PG", () => {
       code: "rule.not_found",
       httpStatus: 404,
       params: { rule_id: missingId }
+    });
+
+    const deletedProjectId = await seedProject(ctxA);
+    const projectRule = await service.createRule(
+      ctxA,
+      mkReq(),
+      mkCmd(deletedProjectId, 1, "父项目将软删"),
+      mkOpts()
+    );
+    if (projectRule.replayed) throw new Error("应首次执行");
+    await withTenantTransaction(ctxA, (db) => db.projects.softDeleteProject(deletedProjectId));
+    await expect(
+      service.patchRule(ctxA, mkReq(), {
+        ruleId: projectRule.result.id,
+        revision: 1,
+        detailedOutline: "不可修改软删项目下规则"
+      })
+    ).rejects.toMatchObject({
+      code: "rule.not_found",
+      httpStatus: 404,
+      params: { rule_id: projectRule.result.id }
+    });
+
+    const deletedVolumeProjectId = await seedProject(ctxA);
+    const volumeRule = await service.createRule(
+      ctxA,
+      mkReq(),
+      mkCmd(deletedVolumeProjectId, 1, "父卷将软删"),
+      mkOpts()
+    );
+    if (volumeRule.replayed) throw new Error("应首次执行");
+    await client.system`
+      update volumes
+      set deleted_at = now(), updated_at = now()
+      where id = ${volumeRule.result.volumeId}
+    `;
+    await expect(
+      service.patchRule(ctxA, mkReq(), {
+        ruleId: volumeRule.result.id,
+        revision: 1,
+        detailedOutline: "不可修改软删卷下规则"
+      })
+    ).rejects.toMatchObject({
+      code: "rule.not_found",
+      httpStatus: 404,
+      params: { rule_id: volumeRule.result.id }
     });
   });
 });
