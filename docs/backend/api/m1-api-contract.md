@@ -195,7 +195,7 @@ M1 默认 cursor pagination；禁止 offset pagination 暴露给前端，避免�
 | `Idempotency-Key` | `<scope>:<uuidv7>`；scope 2-64 字符，只允许小写字母、数字、`.`、`_`、`-`；总长不超过 128 字符 | scope 须等于服务端 `operation_type`；唯一作用域按 tenant/user/operation_type/key 计算 |
 | `limit` | 完整正十进制 integer；接口默认值与最大值按逐接口声明；最小 1 | 非完整整数返回校验失败；合法值 clamp 到最大值 |
 | `revision` / `draft_revision` | integer；1 至 2_147_483_647 | PostgreSQL integer 正数范围 |
-| `chapter_number` | integer；1 至 100_000 | M1 足够覆盖长篇；防止负数和异常大值 |
+| `chapter_number` | integer；1 至 100_000；URL query 只接受完整正十进制数字串 | M1 足够覆盖长篇；query 禁止符号、前后空白、十六进制、指数、小数与空串，转换后还须为 JS 安全整数 |
 | `order_index` | integer；0 至 1_000_000 | M1 暂不做小数排序键 |
 | `*_microunits` | integer；0 至 9_007_199_254_740_991 (2^53−1) | PG 列是 bigint；M1 成本远低于此，API/JS 用 number 安全；累加值（如 `cost_consumed_microunits`）接近上限前需升级 string/bigint |
 | `content_hash` | SHA-256 hex，64 字符 | 由服务端计算，入站一般不信任客户端 |
@@ -939,11 +939,11 @@ M1 只支持更新节点文本、标题、同级排序与 metadata；复杂拖�
 
 #### GET `/api/v1/projects/{project_id}/rules`
 
-**Query**：`cursor?: string`、`limit?: number`（默认 20，最大 100）、`chapter_number?: number`、`volume_id?: string`。
+**Query**：`cursor?: string`、`limit?: number`（默认 20，最大 100）、`chapter_number?: number`、`volume_id?: string`。`chapter_number` 仅接受完整正十进制数字串，转换后须为安全整数且在 1–100_000；十六进制、指数、小数、符号、前后空白、空串、0、负数及越界值均返回 `request.validation_failed`（400），且不得调用 RuleService。
 
 **Response `200`**：cursor 列表包裹，`data: RuleResource[]`；固定按 `chapter_number asc, id asc` 排序，cursor 形状见 §1.4。
 
-**Errors**：`project.not_found`。
+**Errors**：`project.not_found`、`request.validation_failed`（query 词法、范围或 UUID 非法）。
 
 #### POST `/api/v1/projects/{project_id}/rules`
 

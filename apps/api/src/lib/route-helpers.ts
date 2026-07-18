@@ -22,7 +22,7 @@ import type { AppEnv } from "../types.ts";
 //（如 §7.5 版本列表上限 50）——避免单一全局常量对「上限更小」的端点放宽页大小。
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;
-const DECIMAL_INTEGER_RE = /^[0-9]+$/;
+const POSITIVE_DECIMAL_INTEGER_RE = /^[0-9]+$/;
 // cursor 不透明字符串字符集（§1.5.2：base64url，1-2048 字符）。
 const CURSOR_RE = /^[A-Za-z0-9_-]{1,2048}$/;
 
@@ -59,6 +59,22 @@ export interface PageQueryOptions {
 }
 
 /**
+ * 完整解析 URL query 中的正十进制安全整数。先锁词法再转 number，避免裸 Number() 接受 0x10、1e3、空白；
+ * 字段自身上限仍交给调用方的共享 zod schema，分页 limit 则在解析后按端点契约 clamp。
+ */
+export function parsePositiveDecimalInteger(rawValue: string, field: string): number {
+  // 只有词法完整命中后才做数值转换；invalid lexeme 不借 Number() 的宽松语义产生中间业务值。
+  const parsed = POSITIVE_DECIMAL_INTEGER_RE.test(rawValue) ? Number(rawValue) : null;
+  if (parsed === null || !Number.isSafeInteger(parsed) || parsed < 1) {
+    throw new AppError("request.validation_failed", {
+      params: { field },
+      logMessage: `${field} 必须是完整正十进制安全整数：${rawValue}`
+    });
+  }
+  return parsed;
+}
+
+/**
  * 解析 ?limit= / ?cursor=。limit 缺省 defaultLimit、clamp 到 [1, maxLimit]；cursor 校验 base64url 字符集，
  * 非法 → request.invalid_cursor。各端点按契约覆盖默认值或上限（如章节列表默认 50、项目/版本列表最大 50）。
  */
@@ -72,13 +88,7 @@ export function parsePageQuery(
   let limit = Math.min(Math.max(defaultLimit, 1), maxLimit);
   if (rawLimit !== undefined) {
     // Number.parseInt 会把 20junk/1e2/1.5 静默截成 20/1/1；API integer 必须完整消费输入。
-    const parsed = Number(rawLimit);
-    if (!DECIMAL_INTEGER_RE.test(rawLimit) || !Number.isSafeInteger(parsed) || parsed < 1) {
-      throw new AppError("request.validation_failed", {
-        params: { field: "limit" },
-        logMessage: `limit 必须是正十进制安全整数：${rawLimit}`
-      });
-    }
+    const parsed = parsePositiveDecimalInteger(rawLimit, "limit");
     limit = Math.min(parsed, maxLimit);
   }
 

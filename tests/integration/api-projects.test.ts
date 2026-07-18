@@ -1379,12 +1379,51 @@ describe("A.08 业务路由", () => {
   });
 
   it.each([
-    ["chapter_number=0", "非法章节号"],
-    ["chapter_number=1.5", "小数章节号"],
-    ["volume_id=not-a-uuid", "非法卷 UUID"]
-  ])("GET /projects/{id}/rules %s → 400 request.validation_failed（%s）", async (query) => {
+    ["1", 1],
+    ["100000", 100_000]
+  ])("#89 GET rules chapter_number=%s 合法并调用 RuleService", async (raw, expected) => {
+    const listRules = vi.fn((_ctx, projectId, query) => {
+      expect(projectId).toBe(PROJECT_ID);
+      expect(query).toMatchObject({ limit: 20, chapterNumber: expected });
+      return Promise.resolve({ items: [], nextCursor: null });
+    });
+    const app = buildApp({ rule: { listRules } });
+    const res = await app.request(
+      `/api/v1/projects/${PROJECT_ID}/rules?chapter_number=${encodeURIComponent(raw)}`,
+      { headers: readHeaders }
+    );
+    expect(res.status).toBe(200);
+    expect(listRules).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["0x10", "十六进制"],
+    ["1e3", "指数"],
+    [" 12 ", "前后空白"],
+    ["", "空串"],
+    ["1.5", "小数"],
+    ["0", "零"],
+    ["-1", "负数"],
+    ["+1", "正号"],
+    ["9007199254740992", "超安全整数"],
+    ["100001", "超字段上限"]
+  ])("#89 GET rules chapter_number=%s（%s）→ 400 且不调用 RuleService", async (raw) => {
+    const listRules = vi.fn(() => Promise.resolve({ items: [], nextCursor: null }));
+    const app = buildApp({ rule: { listRules } });
+    const res = await app.request(
+      `/api/v1/projects/${PROJECT_ID}/rules?chapter_number=${encodeURIComponent(raw)}`,
+      {
+        headers: readHeaders
+      }
+    );
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error_code: "request.validation_failed" });
+    expect(listRules).not.toHaveBeenCalled();
+  });
+
+  it("GET /projects/{id}/rules volume_id 非 UUID → 400 request.validation_failed", async () => {
     const app = buildApp();
-    const res = await app.request(`/api/v1/projects/${PROJECT_ID}/rules?${query}`, {
+    const res = await app.request(`/api/v1/projects/${PROJECT_ID}/rules?volume_id=not-a-uuid`, {
       headers: readHeaders
     });
     expect(res.status).toBe(400);

@@ -43,7 +43,12 @@ import { AppError } from "../lib/app-error.ts";
 import { requireCommandContext } from "../lib/idempotency.ts";
 import { parseJsonBody } from "../lib/parse.ts";
 import { ok, okList, replayResponse } from "../lib/response.ts";
-import { parsePageQuery, requireUuidParam, toPageMeta } from "../lib/route-helpers.ts";
+import {
+  parsePageQuery,
+  parsePositiveDecimalInteger,
+  requireUuidParam,
+  toPageMeta
+} from "../lib/route-helpers.ts";
 import { chapterRecordToResource, chapterRecordToSummary } from "../lib/wire/chapter-mapper.ts";
 import { projectRecordToResource, projectRecordToSummary } from "../lib/wire/project-mapper.ts";
 import { ruleRecordToResource } from "../lib/wire/rule-mapper.ts";
@@ -233,7 +238,9 @@ export function createProjectRoutes(deps: Readonly<BusinessRouteDeps>): Hono<App
     const rawChapterNumber = c.req.query("chapter_number");
     const rawVolumeId = c.req.query("volume_id");
     const filters = RuleListFiltersSchema.safeParse({
-      ...(rawChapterNumber !== undefined ? { chapter_number: Number(rawChapterNumber) } : {}),
+      ...(rawChapterNumber !== undefined
+        ? { chapter_number: parsePositiveDecimalInteger(rawChapterNumber, "chapter_number") }
+        : {}),
       ...(rawVolumeId !== undefined ? { volume_id: rawVolumeId } : {})
     });
     if (!filters.success) {
