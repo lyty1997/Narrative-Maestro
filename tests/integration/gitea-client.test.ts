@@ -480,6 +480,41 @@ describe("A.11-P2 GiteaClient 健壮性加固（评审补测）", () => {
   });
 });
 
+describe("#87 GiteaClient.listCommits 逻辑分页", () => {
+  it("服务端单页夹到 50 时，limit=60 固定页宽翻页并返回前 60 条", async () => {
+    const serverCommits = Array.from({ length: 65 }, (_, index) => ({
+      sha: `sha-${String(index + 1).padStart(2, "0")}`,
+      commit: { message: `message-${String(index + 1)}\n` }
+    }));
+    stubFetch((input) => {
+      const url = new URL(input instanceof Request ? input.url : input.toString());
+      const requestedLimit = Number(url.searchParams.get("limit"));
+      const page = Number(url.searchParams.get("page") ?? "1");
+      const effectiveLimit = Math.min(requestedLimit, 50); // 镜像 Gitea MAX_RESPONSE_ITEMS=50。
+      const offset = (page - 1) * effectiveLimit;
+      return Promise.resolve(jsonResponse(serverCommits.slice(offset, offset + effectiveLimit), 200));
+    });
+    const client = createGiteaClient(config);
+
+    const commits = await client.listCommits("repos/p1", "chapters/v01/ch001.md", {
+      ref: "sha-01",
+      limit: 60
+    });
+
+    expect(commits).toHaveLength(60);
+    expect(commits.map((commit) => commit.sha)).toEqual(
+      serverCommits.slice(0, 60).map((commit) => commit.sha)
+    );
+    expect(commits[0]?.message).toBe("message-1"); // 仍在适配器边界 trimEnd。
+    expect(recordedCalls).toHaveLength(2);
+    const urls = recordedCalls.map(
+      (call) => new URL(call.input instanceof Request ? call.input.url : call.input.toString())
+    );
+    expect(urls.map((url) => url.searchParams.get("limit"))).toEqual(["50", "50"]);
+    expect(urls.map((url) => url.searchParams.get("page"))).toEqual(["1", "2"]);
+  });
+});
+
 describe("#69 GiteaClient 响应体端到端超时", () => {
   const timeoutMs = 150;
   const watchdogMs = 1_500;

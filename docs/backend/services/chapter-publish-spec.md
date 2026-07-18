@@ -37,10 +37,10 @@ GitHub：https://github.com/lyty1997
 | D7  | `chapter.reverted` 事件         | **已定 + 已改真相源**（2026-06-14）：对齐 `chapter.published` 形状 + revert 专属 `target_sha`/`from_git_ref`；`eventstore-spec §4.1` catalog + zod registry 已更新（见 §6.2）                                                                                                                                                             | —                                                                                                                      |
 | D8  | 章节文件路径                    | `chapters/v{vol:02d}/ch{num:03d}.md`；volume 为 null → 默认 `v01`。路径键在 `chapter_number`——该号**全局唯一且永不复用**（`chapters_tenant_project_number_idx` 全量唯一索引，**含软删行**，回应 code review #2）：软删后同号不可再建，故按号拼路径不会因「软删+复用号」与旧章节正文串台，也保护 `rules↔chapter_number` 关联不被复用号串台 | `data-model.md §3 / §13`                                                                                               |
 | D9  | 一致性 / 孤儿处理               | commit 前预校验三锁（常见冲突无孤儿）；残留分 (a)崩溃/抖动→retryable 自愈 / (b)真并发→tx2 null 冲突(final)+对账，**不假装并发也能同 key 自愈**（见 §3.5，回应 review #3）                                                                                                                                                                 | `eventstore-spec §8.3`                                                                                                 |
-| D10 | 无变化发布                      | 正文 == 当前文件内容（`reused=true`）且 `findByGitRef` 命中：**不新增版本/事件**，但仍以 revision + base git_ref + draft_revision 三锁原子 `clearPublishedDraftIfCurrent`（清草稿+推 draft_revision），避免「发布成功却留草稿」且不绕过 tx2 最终并发条件；状态统一 **201**；复用本文件 `last_commit_sha` 非 repo HEAD | 本设计 / #74                                                                                                           |
+| D10 | 无变化发布                      | 正文 == 当前文件内容（`reused=true`）且 `findByGitRef` 命中：**不新增版本/事件**，但仍以 revision + base git_ref + draft_revision 三锁原子 `clearPublishedDraftIfCurrent`（清草稿+推 draft_revision），避免「发布成功却留草稿」且不绕过 tx2 最终并发条件；状态统一 **201**；复用本文件 `last_commit_sha` 非 repo HEAD                     | 本设计 / #74                                                                                                           |
 | D12 | 版本 SHA 语义                   | 一仓多文件，复用/登记的 SHA 必须是**本章节文件的 commit**（contents `last_commit_sha` / `PUT` 响应 `commit.sha`），绝不用 repo 分支 HEAD（review #4）                                                                                                                                                                                     | 运行实例 swagger                                                                                                       |
 | D11 | diff 计算                       | Gitea 1.24.6 `/compare` **不返回 diff 文本**（仅 commits）；章节单文件 → diff 在 **TS 端**用两版 raw 正文计算（unified + 增删行 + 1e6 截断）                                                                                                                                                                                              | 运行实例 swagger 校准                                                                                                  |
-| D13 | 无变化 revert 最终校验          | `reused=true` 且既有版本命中时仍在 tx2 用 `SELECT ... FOR UPDATE` 原子锁定并校验主 `revision`；匹配才返回既有版本，不改主行/草稿、不新增事件，失配返回带 current 的 `chapter.revision_conflict`                                                                                                                                                | #74；预校验与 tx2 之间仍存在真实并发窗口                                                                               |
+| D13 | 无变化 revert 最终校验          | `reused=true` 且既有版本命中时仍在 tx2 用 `SELECT ... FOR UPDATE` 原子锁定并校验主 `revision`；匹配才返回既有版本，不改主行/草稿、不新增事件，失配返回带 current 的 `chapter.revision_conflict`                                                                                                                                           | #74；预校验与 tx2 之间仍存在真实并发窗口                                                                               |
 
 ---
 
@@ -71,14 +71,14 @@ fn: (tx, effect: E) => Promise<R>           // effect 为钩子产出（如 { sh
 
 ### 3.3 失败语义（对齐 §7.3）
 
-| 失败点                                                                      | 时机          | 处理                                                                                                                  |
-| --------------------------------------------------------------------------- | ------------- | --------------------------------------------------------------------------------------------------------------------- |
-| 钩子内**预校验**三锁失败（常见：客户端 stale revision/draft/base）          | commit **前** | 抛必带 expected/actual + current 的 `ConflictDomainError(final)`；同 key 重放冻结的 409；**无 Gitea 副作用 → 无孤儿** |
-| 钩子 Gitea 调用抛错（不可用/超时）                                          | commit 中     | `markFailedRetryable`（→ `gitea.unavailable` 503）；**绝不删幂等行**——副作用「可能已发生」                            |
+| 失败点                                                                      | 时机          | 处理                                                                                                                   |
+| --------------------------------------------------------------------------- | ------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| 钩子内**预校验**三锁失败（常见：客户端 stale revision/draft/base）          | commit **前** | 抛必带 expected/actual + current 的 `ConflictDomainError(final)`；同 key 重放冻结的 409；**无 Gitea 副作用 → 无孤儿**  |
+| 钩子 Gitea 调用抛错（不可用/超时）                                          | commit 中     | `markFailedRetryable`（→ `gitea.unavailable` 503）；**绝不删幂等行**——副作用「可能已发生」                             |
 | reused+existing 的 tx2 最终条件失配（#74）                                  | commit **后** | publish 三锁 UPDATE / revert revision 行锁拒绝，返回带 current 的对应 final 409；publish 不清草稿，revert 不返回旧成功 |
-| tx2 `publishGitRef` 返回 **null**（WHERE 未命中＝预校验后被**真并发改写**） | commit **后** | 同事务重读章节后抛带 current 的冲突；若三锁仍匹配则 final 500。commit 残留交对账，**同 key 不承诺自愈**               |
-| tx2 **抛错**（DB 抖动 / 进程崩溃，PG 状态未变）                             | commit 后     | `markFailedRetryable`；同 key 重试时锁仍匹配 → content_hash 复用 SHA 自愈补登（§3.5-③）                               |
-| 重放命中（replay_success/failure）                                          | tx1           | **不执行钩子**，直接回快照（避免重复 commit）                                                                         |
+| tx2 `publishGitRef` 返回 **null**（WHERE 未命中＝预校验后被**真并发改写**） | commit **后** | 同事务重读章节后抛带 current 的冲突；若三锁仍匹配则 final 500。commit 残留交对账，**同 key 不承诺自愈**                |
+| tx2 **抛错**（DB 抖动 / 进程崩溃，PG 状态未变）                             | commit 后     | `markFailedRetryable`；同 key 重试时锁仍匹配 → content_hash 复用 SHA 自愈补登（§3.5-③）                                |
+| 重放命中（replay_success/failure）                                          | tx1           | **不执行钩子**，直接回快照（避免重复 commit）                                                                          |
 
 ### 3.4 createProject 迁移
 
@@ -219,11 +219,11 @@ Gitea 1.24.6 端点按运行实例 swagger 校准（review #6）。
    GiteaClient 同实例实现三端口交集（`createGiteaClient` 返回 `GitRepoProvisioner & GitContentStore & GitHistoryReader`）。版本读消费 `GitContentStore.getFile`（正文）+ `GitHistoryReader.listCommits`（message）。
 
 2. **listVersions 取 message 的分页锚点**：以 PG `listVersions`（keyset：`created_at desc, git_ref desc`）为**分页权威**（决定本页有哪些版本 + nextCursor）；
-   message 用**一次** Gitea 调用拼装——`commits?sha={本页最新版本的 git_ref}&path={filePath}&limit={页大小+孤儿缓冲}`，起点取**本页首个 sha**（非 `sha=main`），使深页也正确（版本行与文件 commit 按 sha 1:1，时间倒序对齐）。
+   message 用**一次逻辑端口调用**拼装——`listCommits(ref={本页最新版本的 git_ref}, limit={页大小+孤儿缓冲})`，起点取**本页首个 sha**（非 `sha=main`），使深页也正确（版本行与文件 commit 按 sha 1:1，时间倒序对齐）。`limit` 是逻辑上限；Gitea 1.24.6 默认 `MAX_RESPONSE_ITEMS=50`，适配器按固定 `limit=50` 翻 `page=1..n` 后裁到逻辑上限，不能把 60 只发成一页，也不能在第二页改 `limit=10` 造成 offset 重叠。
    建 `sha→message` 映射后逐行回填；§3.5-④ 残留孤儿 commit（M1≈0）极少导致某 sha 落映射窗口外 → 该项 `message` 回退空串（权威 message 仍可由 `GET /versions/{sha}` 自纠）。空页（无版本）**不调 Gitea**（无 `gitea.unavailable`）。
 
 3. **getVersion 正文复用 `getFile`；diff 在 core 用 jsdiff**：
-   - getVersion 正文用既有 `getFile(repoPath, filePath, ref=sha)`（contents API，已实现/已测）而非新开 `/raw/`——两者都取 ref 下正文，复用省一套端点解析；元数据（source/author/created_at）取 PG `findByGitRef`，message 用 `listCommits(ref=sha, limit=1)[0]`。PG 无该版本行 **或** Gitea 取不到正文（404=null）→ `gitea.version_not_found`。
+   - getVersion 正文用既有 `getFile(repoPath, filePath, ref=sha)`（contents API，已实现/已测）而非新开 `/raw/`——两者都取 ref 下正文，复用省一套端点解析；元数据（source/author/created_at）取 PG `findByGitRef`，message 用 `listCommits(ref=sha, limit=1)[0]`。正文与 message 在事务外并发读取，并在两路都 settle 后按既有顺序裁决：正文请求失败优先，其次正文 404=`gitea.version_not_found`，最后才是 message 请求失败；因此正文 404 不会被同时发生的 message 503 覆盖。PG 无该版本行 **或** Gitea 取不到正文（404=null）→ `gitea.version_not_found`。
    - diff 计算落 **core**（`services/chapter-diff.ts`，依赖 `diff`/jsdiff，MIT 零运行时依赖）：`getFile(base)`+`getFile(head)` 两版正文 → `structuredPatch` 算增删行 + unified 文本；`diff_unified > 1e6` 截断并置 `diff_truncated=true`（增删行统计取**截断前**全量，更有用）。任一 sha `getFile` 返 null → `gitea.version_not_found`。
    - 读方法均「短租户事务读 PG（校验章节属租户）→ 事务外调 Gitea → 组装」，**不**在 Gitea HTTP 往返期间持有 PG 连接（同 P1 钩子重构的初衷）。
 
@@ -291,11 +291,12 @@ Gitea 1.24.6 端点按运行实例 swagger 校准（review #6）。
 | 首次发布       | 文件不存在 → `getFile` 404 → 创建文件分支（review #5）                                                                                                                                                    |
 | 崩溃自愈 (a)   | commit 成功但 tx2 **抛错**（PG 未变）→ `failed_retryable` → 同 key 重试预校验仍过 → content_hash 复用 SHA 补登版本行 + 事件（§3.5-③），不留重复                                                           |
 | 真并发冲突 (b) | 窗口内另一发布成功 → tx2 `publishGitRef` 返回 null → **409 final**，残留 commit 交对账；同 key 重试在预校验阶段返 409（**不自愈**，review #3）                                                            |
-| 无变化并发窗口 | fake Gitea barrier 卡在 effect 完成、tx2 前：并发推进主线后，publish 三锁拒绝且草稿不清；revert revision 锁拒绝，不组合当前 chapter + 旧 version 返回成功                                                       |
+| 无变化并发窗口 | fake Gitea barrier 卡在 effect 完成、tx2 前：并发推进主线后，publish 三锁拒绝且草稿不清；revert revision 锁拒绝，不组合当前 chapter + 旧 version 返回成功                                                 |
 | 冲突           | publish：revision/draft_revision/git_ref 三类 409（commit 前预校验拒，无孤儿）；revert：仅 revision_conflict；跨租户 404                                                                                  |
 | 边界           | diff 超 1e6 截断；revert 到不存在 SHA → `gitea.version_not_found`                                                                                                                                         |
 | revert 保草稿  | 有未发布草稿时 revert：草稿 `draft_content_temp`/`draft_revision` 不变（review #3）                                                                                                                       |
 | 版本 SHA 语义  | 一仓多文件：另一章节刚 commit 后，本章节无变化发布/登记的 SHA 仍指向**本文件** commit，非他章 HEAD（review #4）                                                                                           |
+| 最大版本页     | 50 个登记版本之间夹至少 1 个孤儿 commit：逻辑 `limit=60` 跨 Gitea 的 50 条物理页补全全部 message；正文 404 与 message 失败并发时仍返回 `gitea.version_not_found`（#87）                                   |
 
 ### 8.1 P6 落地结论（2026-06-18）
 
@@ -305,6 +306,8 @@ Gitea 1.24.6 端点按运行实例 swagger 校准（review #6）。
 
 1. **创建必须 POST，非 PUT**：Gitea 1.24.6 `PUT /contents` 无 `sha` 返 422「[SHA]: Required」（PUT 语义＝改已存在文件、必带 blob sha）。`commitFile` 创建路径改 `current===null ? POST : PUT`；真相源 §2 D3 / §4.1 step3 + 端点清单 / `eventstore-spec` §8.3 已同步校准。
 2. **commit message 尾换行**：git 存储在 message 末尾追加 `\n`，Gitea API 原样返回；`listCommits` 映射加 `trimEnd()` 在适配器边界归一化（与提交时 round-trip 一致，不泄漏 git 存储 artifact 到 wire）。
+
+**#87 最大页回归（2026-07-18）**：补充确定性 HTTP 适配器测试（服务端强制每页 50，逻辑 `limit=60` 必须发 `page=1/2` 且固定页宽）、真 PG 服务测试（50 登记版本 + 1 孤儿）及真 Gitea/PG 等价场景；同时锁定 `getVersion` 两路并发启动与正文 404 的错误优先级。
 
 **对抗复核**（Workflow 3 视角 × 对抗验证，11 agent）：8 finding → 确认 2（P6-1 真相源动词漂移已全量校准 / P6-2 `parseGitea` 标签随 method 动态化）/ 剔除 6（blobSha 乐观锁失配统一塌缩为 `gitea.unavailable` 非冲突、createRepo 409 自 Gitea 1.8.0 文档级稳定 + unit 已覆盖、空正文/深分页/SHA-256/beforeAll 泄漏均 M1 不可达或已注释）。门禁 `pnpm verify` 147 + `pnpm test:db` 95（含 5 e2e）全绿。**A.11 publish 链 P1–P6 全闭环。**
 

@@ -16,45 +16,46 @@ GitHub：https://github.com/lyty1997
 
 ## 环境与工具链
 
-| ID | 检索词 / 现象 | 稳定处理 |
-|---|---|---|
-| ENV-01 | PowerShell、中文乱码、`Get-Content` | 读取中文 Markdown 显式 `-Encoding UTF8`。 |
-| ENV-02 | `rg.exe`、拒绝访问 | 确认是执行权限后，退回 `Get-ChildItem -Recurse -File` + `Select-String`。 |
-| ENV-03 | PowerShell、Markdown 围栏、反引号、`Unexpected token` | 围栏 regex 用单引号字符串；不要把三个反引号直接放进双引号。 |
-| ENV-05 | localhost、Privoxy、502、HMR WebSocket | 本地探针用 `curl --noproxy '*'`；Next dev origin 按项目配置 `allowedDevOrigins`。 |
-| ENV-06 | `bwrap: loopback`、`RTM_NEWADDR` | 这是沙箱初始化失败，不是项目命令失败；按审批机制以 `require_escalated` 重跑必要命令。 |
-| ENV-07 | 文件级 `tsc`、`packages/*/src/*.js`、format / eslint 突然失败 | 禁止用 `tsc <file>` 产出源码旁 emit；污染物须同时由 git、Prettier、ESLint 三套 ignore 隔离，并检查 `git status`。 |
-| ENV-08 | `.env`、0664、shell source、token、临时文件替换 | source 前经统一 helper 强制 owner-only 普通文件；创建用 `umask 077`，含密钥更新用 0600 临时文件原子替换，拒绝 symlink。 |
-| ENV-09 | 源码、裸 NUL、`file: data`、Git binary diff | 运行时 NUL 必须用 `"\u0000"` 等源码 escape 表示；`pnpm check:nul` 扫描 tracked/untracked 一方源码与文档并 fail-closed。 |
+| ID     | 检索词 / 现象                                                          | 稳定处理                                                                                                                           |
+| ------ | ---------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| ENV-01 | PowerShell、中文乱码、`Get-Content`                                    | 读取中文 Markdown 显式 `-Encoding UTF8`。                                                                                          |
+| ENV-02 | `rg.exe`、拒绝访问                                                     | 确认是执行权限后，退回 `Get-ChildItem -Recurse -File` + `Select-String`。                                                          |
+| ENV-03 | PowerShell、Markdown 围栏、反引号、`Unexpected token`                  | 围栏 regex 用单引号字符串；不要把三个反引号直接放进双引号。                                                                        |
+| ENV-05 | localhost、Privoxy、502、HMR WebSocket                                 | 本地探针用 `curl --noproxy '*'`；Next dev origin 按项目配置 `allowedDevOrigins`。                                                  |
+| ENV-06 | `bwrap: loopback`、`RTM_NEWADDR`                                       | 这是沙箱初始化失败，不是项目命令失败；按审批机制以 `require_escalated` 重跑必要命令。                                              |
+| ENV-07 | 文件级 `tsc`、`packages/*/src/*.js`、format / eslint 突然失败          | 禁止用 `tsc <file>` 产出源码旁 emit；污染物须同时由 git、Prettier、ESLint 三套 ignore 隔离，并检查 `git status`。                  |
+| ENV-08 | `.env`、0664、shell source、token、临时文件替换                        | source 前经统一 helper 强制 owner-only 普通文件；创建用 `umask 077`，含密钥更新用 0600 临时文件原子替换，拒绝 symlink。            |
+| ENV-09 | 源码、裸 NUL、`file: data`、Git binary diff                            | 运行时 NUL 必须用 `"\u0000"` 等源码 escape 表示；`pnpm check:nul` 扫描 tracked/untracked 一方源码与文档并 fail-closed。            |
 | ENV-10 | Bash、process substitution、`while read`、`set -e`、查询失败被当空结果 | 外部查询先用受守卫的 command substitution 捕获并检查退出码，再解析输出；process substitution 子进程失败不会可靠触发外层 `set -e`。 |
 
 ## PostgreSQL、数据与 API
 
-| ID | 检索词 / 现象 | 稳定处理 |
-|---|---|---|
-| DB-01 | PostgreSQL 16、`system_user`、保留字、role 语法错 | 裸标识符避开保留字；系统角色使用 `system_role`，新对象名可用 `pg_get_keywords()` 预查。 |
-| DB-02 | EventStore、同事务乱序、`created_at`、UUIDv7 | 因果顺序必须用单调业务序号；list 以 `created_at DESC, stream_revision DESC, event_id DESC` 稳定排序。 |
-| DB-03 | `23505`、`transaction is aborted`、并发 upsert | 同一事务用 `ON CONFLICT` 或 savepoint；不能 catch 唯一冲突后直接在已中止事务重查。 |
-| API-01 | Hono、`app.route()`、父 middleware catch、`system.unknown` | 子 app 错误统一在根 `app.onError` 归一化；不要依赖父 `app.use` 的 `try/await next` 捕获。 |
-| DB-04 | `chapter_versions.source`、越界、读接口 500 | 枚举三处必须同步：DB CHECK、core domain type、shared wire schema；DB 在写入点拒绝脏值。 |
-| DB-05 | `pnpm db:rollback`、只回最新、开发数据消失 | 本仓 rollback runner 会降序回滚**全部**已应用迁移并清业务表；只在可丢数据环境用于全链往返，单迁移验证须建隔离库，执行前不得按“只回最新”理解。 |
-| DB-06 | down.sql、`DROP COLUMN IF EXISTS`、`relation does not exist`、safe-empty | 子对象级 `IF EXISTS` 不保护父表；手工可空跑的 down DDL 同时写父对象级守卫，如 `ALTER TABLE IF EXISTS ... DROP COLUMN IF EXISTS ...`，并用隔离 PG + `ON_ERROR_STOP=1` 实测。 |
+| ID     | 检索词 / 现象                                                            | 稳定处理                                                                                                                                                                    |
+| ------ | ------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| DB-01  | PostgreSQL 16、`system_user`、保留字、role 语法错                        | 裸标识符避开保留字；系统角色使用 `system_role`，新对象名可用 `pg_get_keywords()` 预查。                                                                                     |
+| DB-02  | EventStore、同事务乱序、`created_at`、UUIDv7                             | 因果顺序必须用单调业务序号；list 以 `created_at DESC, stream_revision DESC, event_id DESC` 稳定排序。                                                                       |
+| DB-03  | `23505`、`transaction is aborted`、并发 upsert                           | 同一事务用 `ON CONFLICT` 或 savepoint；不能 catch 唯一冲突后直接在已中止事务重查。                                                                                          |
+| API-01 | Hono、`app.route()`、父 middleware catch、`system.unknown`               | 子 app 错误统一在根 `app.onError` 归一化；不要依赖父 `app.use` 的 `try/await next` 捕获。                                                                                   |
+| DB-04  | `chapter_versions.source`、越界、读接口 500                              | 枚举三处必须同步：DB CHECK、core domain type、shared wire schema；DB 在写入点拒绝脏值。                                                                                     |
+| DB-05  | `pnpm db:rollback`、只回最新、开发数据消失                               | 本仓 rollback runner 会降序回滚**全部**已应用迁移并清业务表；只在可丢数据环境用于全链往返，单迁移验证须建隔离库，执行前不得按“只回最新”理解。                               |
+| DB-06  | down.sql、`DROP COLUMN IF EXISTS`、`relation does not exist`、safe-empty | 子对象级 `IF EXISTS` 不保护父表；手工可空跑的 down DDL 同时写父对象级守卫，如 `ALTER TABLE IF EXISTS ... DROP COLUMN IF EXISTS ...`，并用隔离 PG + `ON_ERROR_STOP=1` 实测。 |
 
 ## 章节、Gitea 与跨存储
 
-| ID | 检索词 / 现象 | 稳定处理 |
-|---|---|---|
-| CH-01 | publish、旧 autosave、草稿诈尸、`draft_revision` | 清空 / 转移草稿必须在同一原子写中推进 `draft_revision`，使旧 CAS 全部失效。 |
-| GIT-01 | Gitea contents、`content:null`、大文件、静默空正文 | `content` 为空且 `size>0` 视为正文被省略并受控失败；不可用 `?? ""` 掩盖。 |
-| CH-02 | `chapter_number`、软删、复用、git 路径串台 | 章节号是稳定身份键：全量唯一，含软删行，永不复用。 |
-| CH-03 | publish / revert、自愈、`reused=true`、`change_size=0` | 幂等复用时真实 delta 不可从已推进 HEAD 还原，`change_size` 记 `null`，不伪装成 0。 |
-| GIT-02 | publish / revert、HEAD 双读、`previousContentLength` | 同一 `(resource, ref)` 快照只读一次；由先读端把长度等副产物带出复用。 |
-| CH-04 | publish / revert、去重、守卫、UoW options | 只抽逐值相同的守卫 / 编排骨架；清草稿、锁、事件等分叉业务体保持显式，避免配置化掩埋差异。 |
-| UOW-01 | `externalEffect`、tx2 final、孤儿 Gitea repo、补偿 | 跨存储 create：仅 `final && effectRan && compensator` 时 best-effort 补偿；retryable 留副作用给重试复用，补偿错误不得覆盖原错。 |
+| ID     | 检索词 / 现象                                                | 稳定处理                                                                                                                        |
+| ------ | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------- |
+| CH-01  | publish、旧 autosave、草稿诈尸、`draft_revision`             | 清空 / 转移草稿必须在同一原子写中推进 `draft_revision`，使旧 CAS 全部失效。                                                     |
+| GIT-01 | Gitea contents、`content:null`、大文件、静默空正文           | `content` 为空且 `size>0` 视为正文被省略并受控失败；不可用 `?? ""` 掩盖。                                                       |
+| CH-02  | `chapter_number`、软删、复用、git 路径串台                   | 章节号是稳定身份键：全量唯一，含软删行，永不复用。                                                                              |
+| CH-03  | publish / revert、自愈、`reused=true`、`change_size=0`       | 幂等复用时真实 delta 不可从已推进 HEAD 还原，`change_size` 记 `null`，不伪装成 0。                                              |
+| GIT-02 | publish / revert、HEAD 双读、`previousContentLength`         | 同一 `(resource, ref)` 快照只读一次；由先读端把长度等副产物带出复用。                                                           |
+| GIT-03 | Gitea commits、`MAX_RESPONSE_ITEMS`、limit > 50、分页 offset | 端口 `limit` 是逻辑上限；适配器用固定物理页宽翻页后裁剪，禁止只发一页或在后续页改变 `limit`。                                   |
+| CH-04  | publish / revert、去重、守卫、UoW options                    | 只抽逐值相同的守卫 / 编排骨架；清草稿、锁、事件等分叉业务体保持显式，避免配置化掩埋差异。                                       |
+| UOW-01 | `externalEffect`、tx2 final、孤儿 Gitea repo、补偿           | 跨存储 create：仅 `final && effectRan && compensator` 时 best-effort 补偿；retryable 留副作用给重试复用，补偿错误不得覆盖原错。 |
 
 ## 依赖审计、GitHub 与 CI
 
-| ID | 检索词 / 现象 | 稳定处理 |
-|---|---|---|
-| CI-01 | `pnpm audit`、npmmirror、410、audit endpoint、OSV UNKNOWN | 当前门禁使用 osv-scanner；不得把 advisory 端点失败解释为“无漏洞”，扫描、schema 解析及每一条无法分级 advisory 都必须 fail-closed。 |
-| GH-02 | 本机 `gh 2.45.0`、`gh pr edit --base`、GraphQL projectCards | 优先升级 CLI；旧版复现该错误且暂不能升级时，用 REST `gh api ... -X PATCH` 修改并回读确认。 |
+| ID    | 检索词 / 现象                                               | 稳定处理                                                                                                                          |
+| ----- | ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| CI-01 | `pnpm audit`、npmmirror、410、audit endpoint、OSV UNKNOWN   | 当前门禁使用 osv-scanner；不得把 advisory 端点失败解释为“无漏洞”，扫描、schema 解析及每一条无法分级 advisory 都必须 fail-closed。 |
+| GH-02 | 本机 `gh 2.45.0`、`gh pr edit --base`、GraphQL projectCards | 优先升级 CLI；旧版复现该错误且暂不能升级时，用 REST `gh api ... -X PATCH` 修改并回读确认。                                        |

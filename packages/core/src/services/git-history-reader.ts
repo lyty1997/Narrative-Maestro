@@ -30,7 +30,7 @@ export interface GitCommitMeta {
 export interface GitCommitQuery {
   // 历史起点：listVersions 传本页最新版本的 sha（深页正确，§5.1-2）；取单 commit message 传该 sha + limit 1。
   readonly ref: string;
-  // 返回上限（Gitea commits API 的 limit；调用方按页大小 + 孤儿缓冲设置）。
+  // 逻辑返回上限；可超过 Gitea 单页上限，适配器负责分页兑现。调用方按页大小 + 孤儿缓冲设置。
   readonly limit: number;
 }
 

@@ -231,13 +231,14 @@ function createTestChapterService(
     chapter: Readonly<ChapterRecord>
   ) => unknown = testConflictCurrent,
   uow: WithIdempotentUnitOfWork = withIdempotentUnitOfWork,
-  transaction: WithTenantTransaction = withTenantTransaction
+  transaction: WithTenantTransaction = withTenantTransaction,
+  gitHistoryReader: GitHistoryReader = fakeGit.port
 ): ChapterService {
   return createChapterService({
     withTenantTransaction: transaction,
     withIdempotentUnitOfWork: uow,
     gitContentStore,
-    gitHistoryReader: fakeGit.port,
+    gitHistoryReader,
     toChapterSnapshot: (c): unknown => ({ id: c.id, chapter_number: c.chapterNumber, title: c.title }),
     toChapterVersionSnapshot: (r): unknown => ({
       sha: r.version.gitRef,
@@ -1643,6 +1644,64 @@ describe("A.08 ChapterService 真 PG", () => {
     expect(page2.items[0]?.commitMessage).toBe("[author] edit: m1");
   });
 
+  it("#87 listVersions：50 个登记版本夹 1 个孤儿时，逻辑 60 窗口仍补全所有 message", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const created = await service.createChapter(
+      ctx,
+      mkReq(),
+      mkCmd(projectId, 1, "第一章"),
+      mkOpts("chapter.create")
+    );
+    if (created.replayed) throw new Error("应首次执行");
+    const chapterId = created.result.id;
+    const repoPath = `repos/${projectId}`;
+    const filePath = "chapters/v01/ch001.md";
+    const expectedMessages = new Map<string, string>();
+
+    const appendCommit = async (index: number, registered: boolean): Promise<string> => {
+      const content = `max-page-version-${String(index)}`;
+      const message = registered ? `[author] edit: max-page-${String(index)}` : "[author] edit: orphan";
+      const commit = await fakeGit.port.commitFile({
+        gitRepoPath: repoPath,
+        filePath,
+        content,
+        contentHash: sha256Hex(content),
+        message,
+        author: { name: "分页测试", email: `${ctx.userId}@nm.local` }
+      });
+      if (registered) {
+        expectedMessages.set(commit.sha, message);
+        await withTenantTransaction(ctx, (db) =>
+          db.chapterVersions.insertVersion({
+            id: createUuidV7(),
+            tenantId: ctx.tenantId,
+            projectId,
+            chapterId,
+            gitRef: commit.sha,
+            source: "author",
+            note: null,
+            createdByUserId: ctx.userId
+          })
+        );
+      }
+      return commit.sha;
+    };
+
+    for (let index = 1; index <= 49; index += 1) {
+      await appendCommit(index, true);
+    }
+    await appendCommit(0, false); // 夹在第 49 与第 50 个登记版本之间，占用一格历史窗口。
+    const newestRegisteredSha = await appendCommit(50, true);
+
+    const page = await service.listVersions(ctx, chapterId, { limit: 50 });
+    expect(page.items).toHaveLength(50);
+    expect(page.items[0]?.version.gitRef).toBe(newestRegisteredSha);
+    for (const item of page.items) {
+      expect(item.commitMessage).toBe(expectedMessages.get(item.version.gitRef));
+    }
+  });
+
   it("listVersions：无版本 → 空列表，且不调 Gitea（listCommits 零调用）", async () => {
     const ctx = await seedTenant();
     const projectId = await seedProject(ctx);
@@ -1711,6 +1770,72 @@ describe("A.08 ChapterService 真 PG", () => {
     } finally {
       fakeGit.setDown(false);
     }
+  });
+
+  it("#87 getVersion：正文与 message 并发启动", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const { chapterId } = await seedChapterWithDraft(ctx, projectId, 1, "正文");
+    const sha = await publishContent(ctx, chapterId, "并发正文", "[author] edit: concurrent");
+    let historyStarted = false;
+    let fileObservedHistoryStarted = false;
+    const contentStore: GitContentStore = {
+      getFile: async () => {
+        await Promise.resolve();
+        fileObservedHistoryStarted = historyStarted;
+        return { content: "并发正文", blobSha: "blob", lastCommitSha: sha };
+      },
+      commitFile: fakeGit.port.commitFile.bind(fakeGit.port)
+    };
+    const historyReader: GitHistoryReader = {
+      listCommits: () => {
+        historyStarted = true;
+        return Promise.resolve([{ sha, message: "[author] edit: concurrent" }]);
+      }
+    };
+    const concurrentService = createTestChapterService(
+      contentStore,
+      testConflictCurrent,
+      withIdempotentUnitOfWork,
+      withTenantTransaction,
+      historyReader
+    );
+
+    await expect(concurrentService.getVersion(ctx, chapterId, sha)).resolves.toMatchObject({
+      content: "并发正文",
+      commitMessage: "[author] edit: concurrent"
+    });
+    expect(fileObservedHistoryStarted).toBe(true);
+  });
+
+  it("#87 getVersion：正文 404 与 message 失败同时发生时，version_not_found 优先", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const { chapterId } = await seedChapterWithDraft(ctx, projectId, 1, "正文");
+    const sha = await publishContent(ctx, chapterId, "待丢失正文", "[author] edit: missing");
+    let historyCalls = 0;
+    const missingContentStore: GitContentStore = {
+      getFile: () => Promise.resolve(null),
+      commitFile: fakeGit.port.commitFile.bind(fakeGit.port)
+    };
+    const failingHistoryReader: GitHistoryReader = {
+      listCommits: () => {
+        historyCalls += 1;
+        return Promise.reject(new Error("message endpoint down"));
+      }
+    };
+    const priorityService = createTestChapterService(
+      missingContentStore,
+      testConflictCurrent,
+      withIdempotentUnitOfWork,
+      withTenantTransaction,
+      failingHistoryReader
+    );
+
+    await expect(priorityService.getVersion(ctx, chapterId, sha)).rejects.toMatchObject({
+      code: "gitea.version_not_found"
+    });
+    expect(historyCalls).toBe(1);
   });
 
   it("diffVersions：两版 unified diff 增删行；sha 不存在 → version_not_found", async () => {

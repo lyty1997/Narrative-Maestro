@@ -14,7 +14,8 @@
  *
  * 覆盖（#25 + chapter-publish-spec §8）：① 幸福路径全链路 create项目(建仓)→章节→草稿→publish→versions→getVersion→diff→revert
  *   ② 幂等重放 publish 不重复 commit/版本行 ③ 无变化发布 reused 不新 commit + 清草稿 ④ 崩溃自愈复用真 SHA 补登
- *   ⑤ 冲突 commit 前拒无孤儿 + 跨租户 404 ⑥ #73 建仓成功后 tx2 失败 / 建仓后响应丢失均复用同一真仓。
+ *   ⑤ 冲突 commit 前拒无孤儿 + 跨租户 404 ⑥ #73 建仓成功后 tx2 失败 / 建仓后响应丢失均复用同一真仓
+ *   ⑦ #87 最大 50 条版本页夹孤儿 commit 时，Gitea 历史跨页补全 message。
  * 每个用例造全新 tenant/project（真仓 nm-platform/{projectId}），afterAll best-effort 删仓清理（dev Gitea 卫生）。
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -507,6 +508,59 @@ describe.skipIf(!giteaConfigured)("A.11-P6 真 Gitea + 真 PG e2e", () => {
     expect(kinds).toContain("chapter.published");
     expect(kinds).toContain("chapter.reverted");
   });
+
+  it("#87 真 Gitea：50 个登记版本夹 1 个孤儿，最大页仍补全全部 commit message", async () => {
+    const ctx = await seedTenant();
+    const projectId = await createRealProject(ctx);
+    const chapterId = await createChapter(ctx, projectId, 1);
+    const repoPath = `repos/${projectId}`;
+    const filePath = "chapters/v01/ch001.md";
+    const expectedMessages = new Map<string, string>();
+
+    const appendCommit = async (index: number, registered: boolean): Promise<string> => {
+      const content = `real-max-page-version-${String(index)}`;
+      const message = registered
+        ? `[author] edit: real-max-page-${String(index)}`
+        : "[author] edit: real-orphan";
+      const commit = await gitea.commitFile({
+        gitRepoPath: repoPath,
+        filePath,
+        content,
+        contentHash: sha256Hex(content),
+        message,
+        author: { name: "分页验收", email: `${ctx.userId}@nm.local` }
+      });
+      if (registered) {
+        expectedMessages.set(commit.sha, message);
+        await withTenantTransaction(ctx, (db) =>
+          db.chapterVersions.insertVersion({
+            id: createUuidV7(),
+            tenantId: ctx.tenantId,
+            projectId,
+            chapterId,
+            gitRef: commit.sha,
+            source: "author",
+            note: null,
+            createdByUserId: ctx.userId
+          })
+        );
+      }
+      return commit.sha;
+    };
+
+    for (let index = 1; index <= 49; index += 1) {
+      await appendCommit(index, true);
+    }
+    await appendCommit(0, false);
+    const newestRegisteredSha = await appendCommit(50, true);
+
+    const versions = await chapterService.listVersions(ctx, chapterId, { limit: 50 });
+    expect(versions.items).toHaveLength(50);
+    expect(versions.items[0]?.version.gitRef).toBe(newestRegisteredSha);
+    for (const item of versions.items) {
+      expect(item.commitMessage).toBe(expectedMessages.get(item.version.gitRef));
+    }
+  }, 60_000);
 
   it("幂等重放：同 Idempotency-Key 重发 publish → 复用真 SHA、不重复 commit/版本行", async () => {
     const ctx = await seedTenant();

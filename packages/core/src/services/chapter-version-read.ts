@@ -130,19 +130,31 @@ export function createChapterVersionReadMethods(
         const project = await requireOwningProject(tx, chapter.projectId, chapterId);
         return { version, gitRepoPath: project.gitRepoPath, chapterNumber: chapter.chapterNumber };
       });
-      // ② 事务外取正文（getFile by sha；null=404 → version_not_found，区别于抛错的 unavailable）。
+      // ② 事务外并发取正文与 message，缩短版本读延迟。用 allSettled 等两路安全收口后显式裁决，保留串行时代
+      // 的错误优先级：正文请求失败 > 正文 404(version_not_found) > message 请求失败；尤其正文 404 与 message
+      // 失败同时发生时，不能被后者覆盖成 gitea.unavailable。
       const filePath = buildChapterFilePath(read.chapterNumber);
-      const file = await callGitea("getVersion getFile", () =>
-        deps.gitContentStore.getFile(read.gitRepoPath, filePath, sha)
-      );
+      const [fileResult, commitsResult] = await Promise.allSettled([
+        callGitea("getVersion getFile", () => deps.gitContentStore.getFile(read.gitRepoPath, filePath, sha)),
+        callGitea("getVersion listCommits", () =>
+          deps.gitHistoryReader.listCommits(read.gitRepoPath, filePath, { ref: sha, limit: 1 })
+        )
+      ]);
+      if (fileResult.status === "rejected") {
+        const error: unknown = fileResult.reason;
+        throw error;
+      }
+      const file = fileResult.value;
       if (file === null) {
         // PG 有版本行但 Gitea 取不到正文（commit GC / ref 失效）→ 版本不存在。
         throw new DomainError("gitea.version_not_found", { params: { chapter_id: chapterId, sha } });
       }
-      // ③ 取该 commit 的 message（ref=sha, limit 1）；取不到回退空串（极罕见，正文已拿到不致命）。
-      const commits = await callGitea("getVersion listCommits", () =>
-        deps.gitHistoryReader.listCommits(read.gitRepoPath, filePath, { ref: sha, limit: 1 })
-      );
+      if (commitsResult.status === "rejected") {
+        const error: unknown = commitsResult.reason;
+        throw error;
+      }
+      // ③ message 查询成功但未命中时回退空串（极罕见，正文已拿到不致命）。
+      const commits = commitsResult.value;
       return { version: read.version, content: file.content, commitMessage: commits[0]?.message ?? "" };
     },
 

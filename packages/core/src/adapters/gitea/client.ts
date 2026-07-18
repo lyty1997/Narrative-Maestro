@@ -47,6 +47,8 @@ export interface GiteaConfig {
 }
 
 const DEFAULT_TIMEOUT_MS = 10_000;
+// Gitea 1.24.6 默认 MAX_RESPONSE_ITEMS=50；commit 历史端口的 limit 是逻辑上限，超过单页时由适配器分页兑现。
+const GITEA_COMMITS_PAGE_SIZE = 50;
 
 // commit committer 固定为平台账号（git-governance §2）；埋在适配器内，调用方只传 author（用户）。
 const COMMITTER = { name: "narrative-maestro", email: "noreply@nm.local" } as const;
@@ -347,40 +349,59 @@ export function createGiteaClient(
     query: Readonly<GitCommitQuery>
   ): Promise<readonly GitCommitMeta[]> => {
     const repoName = extractRepoName(gitRepoPath);
-    // URLSearchParams 构造 query（编码规范：URL 用 URLSearchParams，不手拼）：sha=历史起点 / path=按文件过滤 / limit=上限。
-    const params = new URLSearchParams({
-      sha: query.ref,
-      path: filePath,
-      limit: String(query.limit)
-    });
-    const url = `${base}/api/v1/repos/${encodeURIComponent(config.org)}/${encodeURIComponent(repoName)}/commits?${params.toString()}`;
-    return fetchWithTimeout(
-      url,
-      { method: "GET", headers: authJsonHeaders() },
-      timeoutMs,
-      async (response) => {
-        if (response.status === 404) {
-          // 仓/文件/ref 不存在 → 端口契约返回空数组（service 据 PG 行是否存在决定 not_found 语义）。不读 body，主动丢弃。
-          await discardBody(response);
-          return [];
-        }
-        if (!response.ok) {
-          const detail = await safeReadText(response);
-          throw new Error(
-            `Gitea listCommits 失败：status=${response.status} repo=${repoName} path=${filePath}`,
-            {
-              cause: detail
-            }
+    if (!Number.isSafeInteger(query.limit) || query.limit <= 0) {
+      throw new Error(`Gitea listCommits 非法逻辑 limit：${String(query.limit)}`);
+    }
+
+    // page 的 offset 由同一请求的 limit 决定，故所有页必须保持固定 pageSize：请求 60 时用 50+50 后裁到 60，
+    // 不能第二页改成 limit=10,page=2（那会从 offset=10 起读，与第一页重叠）。ref 固定为本页最新已登记 SHA，
+    // 因此分页期间即使仓库 HEAD 前进，历史锚点也不漂移。
+    const pageSize = Math.min(query.limit, GITEA_COMMITS_PAGE_SIZE);
+    const commits: GitCommitMeta[] = [];
+    for (let page = 1; commits.length < query.limit; page += 1) {
+      // URLSearchParams 构造 query（编码规范：URL 用 URLSearchParams，不手拼）。
+      const params = new URLSearchParams({
+        sha: query.ref,
+        path: filePath,
+        limit: String(pageSize),
+        page: String(page)
+      });
+      const url = `${base}/api/v1/repos/${encodeURIComponent(config.org)}/${encodeURIComponent(repoName)}/commits?${params.toString()}`;
+      const pageCommits = await fetchWithTimeout(
+        url,
+        { method: "GET", headers: authJsonHeaders() },
+        timeoutMs,
+        async (response): Promise<readonly GitCommitMeta[]> => {
+          if (response.status === 404) {
+            // 仓/文件/ref 不存在 → 端口契约返回空数组（service 据 PG 行是否存在决定 not_found 语义）。不读 body，主动丢弃。
+            await discardBody(response);
+            return [];
+          }
+          if (!response.ok) {
+            const detail = await safeReadText(response);
+            throw new Error(
+              `Gitea listCommits 失败：status=${response.status} repo=${repoName} path=${filePath} page=${String(page)}`,
+              {
+                cause: detail
+              }
+            );
+          }
+          const raw: unknown = await response.json();
+          const parsed = parseGitea(
+            GiteaCommitListSchema,
+            raw,
+            `listCommits ${repoName}/${filePath} page=${String(page)}`
           );
+          // 只外露 {sha, message}：commit.message 是 git 权威文案（D5），与 PG 版本行的 source/author 互补。
+          // trimEnd：git 存储会在 commit message 末尾追加换行，Gitea API 原样返回（如 "edit: v1\n"）——在适配器边界归一化
+          // 去掉尾部空白/换行，使返回 message 与提交时一致（round-trip），不把 git 存储 artifact 泄漏到 wire/前端（P6 真 Gitea 暴露）。
+          return parsed.map((item) => ({ sha: item.sha, message: item.commit.message.trimEnd() }));
         }
-        const raw: unknown = await response.json();
-        const parsed = parseGitea(GiteaCommitListSchema, raw, `listCommits ${repoName}/${filePath}`);
-        // 只外露 {sha, message}：commit.message 是 git 权威文案（D5），与 PG 版本行的 source/author 互补。
-        // trimEnd：git 存储会在 commit message 末尾追加换行，Gitea API 原样返回（如 "edit: v1\n"）——在适配器边界归一化
-        // 去掉尾部空白/换行，使返回 message 与提交时一致（round-trip），不把 git 存储 artifact 泄漏到 wire/前端（P6 真 Gitea 暴露）。
-        return parsed.map((item) => ({ sha: item.sha, message: item.commit.message.trimEnd() }));
-      }
-    );
+      );
+      commits.push(...pageCommits);
+      if (pageCommits.length < pageSize) break;
+    }
+    return commits.slice(0, query.limit);
   };
 
   return { createRepo, deleteRepo, getFile, commitFile, listCommits };
