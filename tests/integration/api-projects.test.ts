@@ -24,6 +24,7 @@ import type {
   ProjectService,
   RuleRecord,
   RuleService,
+  SaveDraftCommand,
   TenantRecord,
   UserRecord
 } from "@narrative-maestro/core";
@@ -35,6 +36,7 @@ const TS = new Date("2026-06-14T00:00:00.000Z");
 const PROJECT_ID = "00000000-0000-7000-8000-000000000100";
 const CHAPTER_ID = "00000000-0000-7000-8000-000000000200";
 const VOLUME_ID = "00000000-0000-7000-8000-000000000300";
+const SESSION_ID = "00000000-0000-7000-8000-000000000400";
 const RULE_ID = "00000000-0000-7000-8000-000000000400";
 
 const fakeUser: UserRecord = {
@@ -176,6 +178,7 @@ function buildApp(
   };
   const chapterService: ChapterService = {
     createChapter: reject,
+    saveDraft: reject,
     getChapter: reject,
     getChapterWithContent: reject,
     listChapters: reject,
@@ -582,6 +585,64 @@ describe("A.08 业务路由", () => {
     });
     expect(res.status).toBe(400);
     expect(await res.json()).toMatchObject({ error_code: "request.idempotency_required" });
+  });
+
+  it("PATCH /chapters/{id}/draft 首次 → 200 DraftPatchResponse（sync_status=saved_to_l2）", async () => {
+    let seenCommand: SaveDraftCommand | undefined;
+    const app = buildApp({
+      chapter: {
+        saveDraft: (_ctx, command) => {
+          seenCommand = command;
+          return Promise.resolve({
+            chapterId: CHAPTER_ID,
+            draftRevision: 5,
+            draftUpdatedAt: new Date("2026-05-26T00:00:01.000Z")
+          });
+        }
+      }
+    });
+    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/draft`, {
+      method: "PATCH",
+      headers: writeHeaders(), // 非幂等写：无需 Idempotency-Key，但 CSRF 双提交仍必需
+      body: JSON.stringify({
+        draft_content_temp: "作者编辑中的草稿",
+        draft_revision: 4,
+        draft_session_id: SESSION_ID,
+        client_updated_at: "2026-05-26T00:00:00.000Z"
+      })
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      data: {
+        chapter_id: CHAPTER_ID,
+        draft_revision: 5,
+        draft_updated_at: "2026-05-26T00:00:01.000Z",
+        sync_status: "saved_to_l2"
+      }
+    });
+    // 路由 wire→domain 映射：client_updated_at 已按 schema 校验但不透传进 command（M1 服务端不消费）。
+    expect(seenCommand).toEqual({
+      chapterId: CHAPTER_ID,
+      draftContentTemp: "作者编辑中的草稿",
+      expectedDraftRevision: 4,
+      draftSessionId: SESSION_ID
+    });
+  });
+
+  it("PATCH /chapters/{id}/draft 缺 CSRF → 403 auth.csrf_invalid（非安全方法必过 CSRF）", async () => {
+    const app = buildApp(); // saveDraft 默认 reject：被调到即测试失败
+    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/draft`, {
+      method: "PATCH",
+      headers: { Cookie: "nm.session=good", "content-type": "application/json" }, // 无 X-CSRF-Token
+      body: JSON.stringify({
+        draft_content_temp: "x",
+        draft_revision: 4,
+        draft_session_id: SESSION_ID,
+        client_updated_at: "2026-05-26T00:00:00.000Z"
+      })
+    });
+    expect(res.status).toBe(403);
+    expect(await res.json()).toMatchObject({ error_code: "auth.csrf_invalid" });
   });
 
   it("GET /projects/{id}/chapters 缺省 limit=50，并原样进入 page meta", async () => {

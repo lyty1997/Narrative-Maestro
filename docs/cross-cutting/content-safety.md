@@ -74,6 +74,7 @@ interface ContentSafetyService {
 **TipTap 高亮集成**（../frontend/editor-and-author-mode.md 章节正文编辑器）：
 - **Mark 名**：`content-safety-warning`；样式：红色波浪下划线 + tooltip
 - **应用时机**：编辑过程**不实时检查**（性能权衡）；用户主动点 `[保存版本]` 触发 L3，被拦截后用 positions 给所有命中位置 apply mark + 跳转到第一处
+  - 端点对应：`PATCH /api/v1/chapters/{id}/draft`（L2 草稿高频保存，#19）**不扫描**，其错误面不含 `content_safety.blocked`；只有 `POST .../publish` 与 `POST .../revert` 的 git commit 前置 hook 走 L3。草稿态的违禁内容在作者主动保存版本时由 L3 兜底，符合"编辑过程不实时检查"的性能权衡
 - **删除联动**：用户编辑命中段落字符时 mark 随文本变化自动清除（TipTap 默认行为）
 
 ### 3. 法律 / 政策清单 + Phase 2 演进

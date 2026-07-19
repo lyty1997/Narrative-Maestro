@@ -166,6 +166,7 @@ function createProjectApi(ctx: TenantContext) {
   };
   const chapterService: ChapterService = {
     createChapter: reject,
+    saveDraft: reject,
     getChapter: reject,
     getChapterWithContent: reject,
     listChapters: reject,

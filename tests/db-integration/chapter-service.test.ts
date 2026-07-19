@@ -2726,4 +2726,207 @@ describe("#27 复核补测：chapter / version 列表游标错误路径 → requ
       })
     ).resolves.toEqual({ items: [], nextCursor: null });
   });
+
+  describe("saveDraft L2 草稿保存（#19）", () => {
+    // 建章节并推进到编辑入口状态（USER_REVIEW / APPROVED），返回 chapterId。BACKLOG→DRAFTING→REVIEWING→USER_REVIEW 主 revision 1→4。
+    async function seedEditableChapter(
+      ctx: TenantContext,
+      projectId: ProjectId,
+      chapterNumber: number,
+      target: "USER_REVIEW" | "APPROVED"
+    ): Promise<ChapterId> {
+      const out = await service.createChapter(
+        ctx,
+        mkReq(),
+        mkCmd(projectId, chapterNumber, `第${String(chapterNumber)}章`),
+        mkOpts("chapter.create")
+      );
+      if (out.replayed) throw new Error("应首次执行");
+      const chapterId = out.result.id;
+      await transitionChapter(ctx, chapterId, "BACKLOG", "DRAFTING");
+      await transitionChapter(ctx, chapterId, "DRAFTING", "REVIEWING");
+      await transitionChapter(ctx, chapterId, "REVIEWING", "USER_REVIEW");
+      if (target === "APPROVED") {
+        await transitionChapter(ctx, chapterId, "USER_REVIEW", "APPROVED");
+      }
+      return chapterId;
+    }
+
+    it("幸福路径：写 draft_content_temp + 推进 draft_revision，不动主 revision 与状态", async () => {
+      const ctx = await seedTenant();
+      const projectId = await seedProject(ctx);
+      const chapterId = await seedEditableChapter(ctx, projectId, 1, "USER_REVIEW");
+      const before = await mustReadChapter(ctx, chapterId);
+      expect(before.draftRevision).toBe(1);
+      expect(before.draftContentTemp).toBeNull();
+
+      const sessionId = createUuidV7();
+      const result = await service.saveDraft(ctx, {
+        chapterId,
+        draftContentTemp: "作者编辑中的草稿正文",
+        expectedDraftRevision: 1,
+        draftSessionId: sessionId
+      });
+
+      expect(result.chapterId).toBe(chapterId);
+      expect(result.draftRevision).toBe(2); // 1→2
+      expect(result.draftUpdatedAt).toBeInstanceOf(Date);
+
+      const after = await mustReadChapter(ctx, chapterId);
+      expect(after.draftContentTemp).toBe("作者编辑中的草稿正文");
+      expect(after.draftRevision).toBe(2);
+      expect(after.draftSessionId).toBe(sessionId);
+      expect(after.revision).toBe(before.revision); // 主 revision 不动（独立 draft_revision 锁）
+      expect(after.status).toBe("USER_REVIEW"); // 草稿保存不改状态
+    });
+
+    it("APPROVED 状态同样允许保存草稿", async () => {
+      const ctx = await seedTenant();
+      const projectId = await seedProject(ctx);
+      const chapterId = await seedEditableChapter(ctx, projectId, 1, "APPROVED");
+
+      const result = await service.saveDraft(ctx, {
+        chapterId,
+        draftContentTemp: "APPROVED 后继续微调",
+        expectedDraftRevision: 1,
+        draftSessionId: createUuidV7()
+      });
+      expect(result.draftRevision).toBe(2);
+      expect((await mustReadChapter(ctx, chapterId)).status).toBe("APPROVED");
+    });
+
+    it.each(["BACKLOG", "DRAFTING", "REVIEWING"] as const)(
+      "状态门禁：%s 状态 → chapter.edit_not_allowed(422)，草稿不落库",
+      async (status) => {
+        const ctx = await seedTenant();
+        const projectId = await seedProject(ctx);
+        const out = await service.createChapter(
+          ctx,
+          mkReq(),
+          mkCmd(projectId, 1, "第一章"),
+          mkOpts("chapter.create")
+        );
+        if (out.replayed) throw new Error("应首次执行");
+        const chapterId = out.result.id;
+        // 推进到目标（非编辑入口）状态；BACKLOG 无需迁移。
+        if (status === "DRAFTING") {
+          await transitionChapter(ctx, chapterId, "BACKLOG", "DRAFTING");
+        } else if (status === "REVIEWING") {
+          await transitionChapter(ctx, chapterId, "BACKLOG", "DRAFTING");
+          await transitionChapter(ctx, chapterId, "DRAFTING", "REVIEWING");
+        }
+
+        await expect(
+          service.saveDraft(ctx, {
+            chapterId,
+            draftContentTemp: "不该被保存",
+            expectedDraftRevision: 1,
+            draftSessionId: createUuidV7()
+          })
+        ).rejects.toMatchObject({ code: "chapter.edit_not_allowed", httpStatus: 422 });
+
+        const after = await mustReadChapter(ctx, chapterId);
+        expect(after.draftContentTemp).toBeNull(); // 门禁在写库前拒，草稿零副作用
+        expect(after.draftRevision).toBe(1);
+      }
+    );
+
+    it("草稿锁失配：陈旧 expectedDraftRevision → chapter.draft_revision_conflict(409) 带 current，不覆盖已存草稿", async () => {
+      const ctx = await seedTenant();
+      const projectId = await seedProject(ctx);
+      const chapterId = await seedEditableChapter(ctx, projectId, 1, "USER_REVIEW");
+      const revisionBefore = (await mustReadChapter(ctx, chapterId)).revision;
+
+      const firstSession = createUuidV7();
+      // 首次保存成功：draft_revision 1→2。
+      await service.saveDraft(ctx, {
+        chapterId,
+        draftContentTemp: "第一次保存",
+        expectedDraftRevision: 1,
+        draftSessionId: firstSession
+      });
+
+      // 另一 tab 持陈旧 expectedDraftRevision=1 再保存 → 冲突（多 tab / 多设备）。
+      await expect(
+        service.saveDraft(ctx, {
+          chapterId,
+          draftContentTemp: "第二次（陈旧锁，应被拒）",
+          expectedDraftRevision: 1,
+          draftSessionId: createUuidV7()
+        })
+      ).rejects.toMatchObject({
+        name: "ConflictDomainError",
+        code: "chapter.draft_revision_conflict",
+        httpStatus: 409,
+        params: { chapter_id: chapterId, expected_revision: 1, actual_revision: 2 },
+        current: {
+          kind: "chapter.draft_revision_conflict",
+          chapter_id: chapterId,
+          revision: revisionBefore, // 主 revision 未被草稿保存改动
+          draft_revision: 2,
+          git_ref: null
+        }
+      });
+
+      // 冲突不覆盖已保存的第一次草稿（不是 lost update）。
+      const after = await mustReadChapter(ctx, chapterId);
+      expect(after.draftContentTemp).toBe("第一次保存");
+      expect(after.draftRevision).toBe(2);
+      expect(after.draftSessionId).toBe(firstSession);
+    });
+
+    it("L2 草稿不触发内容安全扫描：含黑名单词的草稿也能保存（违禁内容留给 L3 兜底）", async () => {
+      const ctx = await seedTenant();
+      const projectId = await seedProject(ctx);
+      const chapterId = await seedEditableChapter(ctx, projectId, 1, "USER_REVIEW");
+      // 词表含会命中草稿正文的黑名单词：若 saveDraft 误扫将被 422 拦截。
+      const safetyService = createContentSafetyService([
+        { term: "违禁草稿词", severity: "critical", category: "test_critical" }
+      ]);
+      const draftScanService = createTestChapterService(
+        fakeGit.port,
+        testConflictCurrent,
+        withIdempotentUnitOfWork,
+        withTenantTransaction,
+        fakeGit.port,
+        safetyService
+      );
+
+      const result = await draftScanService.saveDraft(ctx, {
+        chapterId,
+        draftContentTemp: "这段正文含违禁草稿词但仍应保存",
+        expectedDraftRevision: 1,
+        draftSessionId: createUuidV7()
+      });
+      expect(result.draftRevision).toBe(2);
+      expect((await mustReadChapter(ctx, chapterId)).draftContentTemp).toBe("这段正文含违禁草稿词但仍应保存");
+    });
+
+    it("不存在 / 跨租户章节 → chapter.not_found(404)", async () => {
+      const ctxA = await seedTenant();
+      const projectId = await seedProject(ctxA);
+      const chapterId = await seedEditableChapter(ctxA, projectId, 1, "USER_REVIEW");
+
+      // 不存在
+      await expect(
+        service.saveDraft(ctxA, {
+          chapterId: createUuidV7(),
+          draftContentTemp: "x",
+          expectedDraftRevision: 1,
+          draftSessionId: createUuidV7()
+        })
+      ).rejects.toMatchObject({ code: "chapter.not_found", httpStatus: 404 });
+
+      // 跨租户：B 看不到 A 的章节（RLS）
+      const ctxB = await seedTenant();
+      await expect(
+        service.saveDraft(ctxB, {
+          chapterId,
+          draftContentTemp: "x",
+          expectedDraftRevision: 1,
+          draftSessionId: createUuidV7()
+        })
+      ).rejects.toMatchObject({ code: "chapter.not_found", httpStatus: 404 });
+    });
+  });
 });

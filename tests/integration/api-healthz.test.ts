@@ -30,6 +30,7 @@ const stubProjectService: ProjectService = {
 };
 const stubChapterService: ChapterService = {
   createChapter: reject,
+  saveDraft: reject,
   getChapter: reject,
   getChapterWithContent: reject,
   listChapters: reject,

@@ -1125,6 +1125,8 @@ M1 只支持更新节点文本、标题、同级排序与 metadata；复杂拖�
 
 保存作者编辑中的 L2 草稿。这里使用独立 `draft_revision`，不推进章节主 `revision`，避免 5 秒一次的草稿写入把章节元数据版本号冲得很高。
 
+**状态门禁**：仅当章节 `status ∈ {USER_REVIEW, APPROVED}` 时允许保存草稿；其余状态（BACKLOG / DRAFTING / REVIEWING / REVISING / BLOCKED）返回 `chapter.edit_not_allowed`(422)。此门禁由**后端 service 层**强制（不变量守卫落 service 层、不依赖前端只渲染入口按钮，见 `editor-and-author-mode.md` 编辑入口决议），与前端"仅 USER_REVIEW / APPROVED 显示 `[编辑章节正文]`"一致。
+
 **Request**：`DraftPatchRequest`
 
 ```json
@@ -1153,7 +1155,9 @@ M1 只支持更新节点文本、标题、同级排序与 metadata；复杂拖�
 }
 ```
 
-**Errors**：`chapter.not_found`、`chapter.draft_revision_conflict`、`chapter.edit_not_allowed`、`content_safety.blocked`。
+**Errors**：`chapter.not_found`、`chapter.draft_revision_conflict`、`chapter.edit_not_allowed`。
+
+> L2 草稿保存**不触发内容安全扫描**（不调 `ContentSafetyService`）：草稿是编辑过程中的临时态、约 5 秒一次高频写入，实时扫描既有性能开销、又会打断作者输入。违禁内容统一由 L3——publish / revert 的 git commit 前置 hook（见 `../../cross-cutting/content-safety.md` §L3 与"应用时机"）——在用户主动 `[保存版本]` 时兜底拦截；故本端点错误面**不含** `content_safety.blocked`。`draft_content_temp` 上限（500,000 字符）与 `draft_revision` 乐观锁仍在本端点校验。
 
 **409 current**：必须返回当前 `draft_revision`、`draft_content_temp`、`draft_updated_at`、`draft_session_id`。
 
