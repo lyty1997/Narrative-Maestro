@@ -32,7 +32,7 @@ jobs:
           run_install: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: pnpm
@@ -62,7 +62,7 @@ jobs:
       # /-/npm/v1/security/audits/quick 及旧 fallback 端点（返回 410），pnpm audit（含 10.30.2）命中即整体报错退出、
       # CI 全仓变红。osv-scanner 不依赖 npm 退役端点，直接解析 lockfile，无需装 node_modules。（#39 门禁迁移）
       - name: Setup Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version: 22
 
@@ -119,7 +119,7 @@ jobs:
           run_install: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: pnpm
