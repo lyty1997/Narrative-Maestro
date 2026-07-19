@@ -3254,3 +3254,19 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **真相源**：`m1-api-contract.md` §2.2b（positions 上限）+ §7.5（draft 错误面移除 `content_safety.blocked` / L2 不扫理由 / 后端 service 层状态门禁）；`content-safety.md` §1（positions 上限）+ 编辑器应用时机（PATCH /draft 端点不扫）。
 
 **边界 / 遗留**：`draft_autosaved` EventStore 事件顺延；未触及生产接口 / 真实 LLM / 资金隐私。
+
+### 2026-07-19 | #17 LLM Gateway 装配点 + 真 PG 计量证据（DoD 忠实收口，保持 open）
+
+**背景**：承 2026-07-18「#17 LLM Gateway 流式计量接口落地」（网关内核 `63f4098` 已就位）与 2026-07-19 代码审查复核「LlmGateway 生产零实例化」的 latent 结论。本轮按方案 A（DoD 忠实收口）补齐 #17 DoD 剩余缺口——「出输入输出证据」+「生产可实例化」，**不并入**完整 Writer `/generate` 端点（其依赖尚未建成的 Valkey streaming 租约 / 配额执行拦截 #38 / 上下文装配，属独立 Writer 切片）。三档范围（A DoD 忠实 / B +dev 直连端点 / C 全量 Writer）经用户确认选 A。
+
+**完成内容**：
+- **env loader（`63e1df6` feat(llm)）**：`packages/llm/src/env.ts` `loadLlmConfigFromEnv` 在系统边界 zod 校验 `DEEPSEEK_API_KEY`（**可选**，缺则 `deepseek=null` 不 fail-fast，对齐「key 未就绪先用 mock 开工」）/ base URL（`.refine` 校 http(s)，复用 gitea idiom）/ timeout / 默认模型；pricing **不入** loader（官方定价配置数据由组合根注入，`cost.ts` 不内置假价）；canonical 模型 `deepseek-v4-flash`（spec §10 单源）。
+- **装配工厂（`63e1df6`）**：`gateway-factory.ts` `createLlmGateway` 是 Gateway **唯一装配点**——注册 provider、钉死 M1 极简路由、注入计量依赖；DeepSeek 有 key 优先、`mockProvider?` 兜底（dev/test）、两者皆无**装配期 fail-fast**（不静默降级到假流）；**暂不塞 container**（无消费者不建死单例，Writer 接线时再消费）。
+- **真 PG 计量证据（`2050dc9` test(llm)）**：`tests/db-integration/llm-gateway-metering.test.ts` 用 mock provider + 真 `withTenantTransaction` 跑通 `callStream → WriterSseMapper 严格递增 SSE → meteredLlmStream 落 llm_usage_events`，回读校验；①幸福路径成本 322（input100×2 + output20×6 + cacheHit10×0.1×2）+ 事件序列；②retry 首 attempt `llm.rate_limited` 无输出→重试成功，两条 usage 都落库（失败也记账，成本 [200,322]）。
+- **DeepSeek 真 key smoke（`2050dc9`）**：`tests/llm/deepseek-smoke.test.ts` key-gated（`LLM_DEEPSEEK_SMOKE=1` + `DEEPSEEK_API_KEY`）默认跳过、CI 不触网；W1 到 key 手跑贴证据。
+
+**验证**：门禁 `pnpm verify` 全绿（393 passed + 1 skipped，skip = deepseek-smoke）+ `pnpm test:db` 全绿（11 files / 180 tests，178 → +2 计量集成）；分两批入 origin/dev，dev CI `29692127474` 三 job（依赖审计 / typecheck-lint-test / dev-services-migration）success。
+
+**真相源**：`docs/backend/services/llm-gateway-spec.md §10`（M1 配置装配：配置源 `loadLlmConfigFromEnv` / 单一装配点 `createLlmGateway` / pricing 组合根注入）；`.env.example`（`DEEPSEEK_*` 段 + 四个 zod loader 清单）。
+
+**边界 / 遗留**：**#17 保持 open**——唯一遗留是 DeepSeek 真实端点的端到端证据（等运维 W1 key 跑 smoke），本 issue 早已预期「端到端联调等真 key」，key 就绪跑绿贴证据即可 close；`implementation-plan.md` A.12 相应保持未勾。完整 Writer `/generate`（状态机迁移 / Gitea 提交草稿 / 配额执行拦截 / 四类事件）另开 Writer 切片 issue。未调用真实 LLM / 真实账户 / 资金隐私。
