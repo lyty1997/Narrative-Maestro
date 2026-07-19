@@ -17,3 +17,5 @@ export * from "./mock-provider.ts";
 export * from "./provider-error.ts";
 export * from "./deepseek-provider.ts";
 export * from "./gateway.ts";
+export * from "./env.ts";
+export * from "./gateway-factory.ts";

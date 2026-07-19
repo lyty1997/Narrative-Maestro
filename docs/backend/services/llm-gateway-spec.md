@@ -695,6 +695,7 @@ HTTP body 不进入 wire。每个错误对应明确处理建议，调用方据�
 - **ProviderAdapter 适配**：Gateway 内部用 TypeScript 原生 OpenAI-compatible ProviderAdapter + fetch 封装多 provider 差异；不依赖 LiteLLM TS SDK。LiteLLM Proxy / New API 仅作为外部 OpenAI-compatible provider adapter 预留，避免与本文档 §5 兜底链 / §6 路由表重复实现冲突
 - **BYOK 不暴露给用户**：Phase 1 所有 LLM 调用走平台 key 池；BYOK 仅作为平台运维侧的内部 key 管理能力
 - **官方 key 池规模**：M1 只要求 DeepSeek 官方配置入口；Moonshot / 智谱与多家族中转站随 M3 路由任务接入
+- **M1 配置装配**：provider 凭据（`DEEPSEEK_API_KEY` / base URL / 超时）与缺省模型经 `packages/llm/src/env.ts` 的 `loadLlmConfigFromEnv` 在系统边界 zod 校验（key **可选**：缺则无真实 provider，本地可注入 mock 跑通链路）；`createLlmGateway`（`packages/llm/src/gateway-factory.ts`）是 Gateway **唯一装配点**——注册 provider、钉死 M1 极简路由、注入计量依赖，缺 key 且不注入 mock 时**装配期 fail-fast**（不静默降级到假流）。模型**单价表**是官方定价配置数据、不进 env loader，由组合根注入（`cost.ts`「不内置假价」）；完整多渠道路由 / §6.3 `ModelRoutingConfig` 落地留 M3
 - **流式断线恢复**：M1 断线后服务端继续拉取并完成业务，但不持久化 / 重放 chunk；刷新读取章节最终状态。chunk 持久化与 sequence 续传留 Phase 2
 - **多实例流式路由**：Phase 1 用 sticky session 让 SSE 连接绑定到处理它的实例；消息总线模式留 Phase 2
 - **成本预警**：M1 启用项目月度成本上限（软）+ 用户月度 token 上限（按 input/output/cache_hit 分项 + 总成本 ¥ 双重统计）；日配额和用户级跨项目月度成本上限留后续
