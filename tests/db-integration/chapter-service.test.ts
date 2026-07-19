@@ -2143,6 +2143,92 @@ describe("A.08 ChapterService 真 PG", () => {
     expect(v?.source).toBe("revert");
   });
 
+  it("revert 内容安全拦截（#99）：黑名单扩充后回退含违禁词的历史版本 → 冻结 422 content_safety.revert_blocked + 脱敏审计 + 零 Gitea 写；首次与 replay 均零副作用", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const { chapterId } = await seedChapterWithDraft(ctx, projectId, 1, "占位");
+    // 门禁上线/黑名单扩充**前**发布：用默认 allowAll service，含"风险词"的旧版本正常进 Gitea，成为 revert 目标。
+    const targetContent = "开头风险词结尾"; // 风险词 位于 [2,5)
+    const targetSha = await publishContent(ctx, chapterId, targetContent, "[author] edit: 旧版含违禁词");
+    // 推进 HEAD 到干净版本（使 revert 到 targetSha 产生真新前向 commit，而非无变化短路 reused）。
+    await publishContent(ctx, chapterId, "干净的第二版正文", "[author] edit: 干净版");
+    const before = await mustReadChapter(ctx, chapterId);
+
+    // 黑名单**现在**收录"风险词"：同一份 Gitea 里 revert 回旧版本必须被 L3 拦截，不能让违禁内容重回已发布线。
+    const safetyService = createContentSafetyService([
+      { term: "风险词", severity: "critical", category: "test_critical" }
+    ]);
+    const blockedService = createTestChapterService(
+      fakeGit.port,
+      testConflictCurrent,
+      withIdempotentUnitOfWork,
+      withTenantTransaction,
+      fakeGit.port,
+      safetyService
+    );
+    const command = revCmd({
+      chapterId,
+      chapterRevision: before.revision,
+      targetSha,
+      commitMessage: "[author] revert: 回到旧版"
+    });
+    const opts = mkOpts("chapter.revert");
+    const commitsBefore = fakeGit.commitFileCount();
+    const expectedFailure = {
+      error_code: "content_safety.revert_blocked", // 关键：revert 专属码（≠ publish 的 content_safety.blocked），驱动前端差异化引导
+      params: { source: "commit", severity: "critical", blocked_terms_count: 1 },
+      blocked_terms: [
+        {
+          term: "风险词",
+          severity: "critical",
+          category: "test_critical",
+          positions: [{ start: 2, end: 5 }]
+        }
+      ]
+    } as const;
+
+    await expect(blockedService.revert(ctx, mkReq(), command, opts)).rejects.toMatchObject({
+      name: "ContentSafetyDomainError",
+      code: "content_safety.revert_blocked",
+      httpStatus: 422,
+      params: expectedFailure.params,
+      blockedTerms: expectedFailure.blocked_terms
+    } satisfies Partial<ContentSafetyDomainError>);
+    // 命中在任何 Gitea 写之前终止：无新 commit（违禁内容未重回已发布线）。
+    expect(fakeGit.commitFileCount()).toBe(commitsBefore);
+
+    // 主行/发布线原样：revision 不推进、git_ref 仍指向干净 HEAD、无 chapter.reverted 事件。
+    const afterFirst = await mustReadChapter(ctx, chapterId);
+    expect(afterFirst.revision).toBe(before.revision);
+    expect(afterFirst.gitRef).toBe(before.gitRef);
+    expect(await chapterEventKinds(ctx, chapterId)).not.toContain("chapter.reverted");
+    // 脱敏审计事件（term 仅留 SHA-256 hash），与 publish 拦截同形（source=commit）。
+    expect(await latestEventPayload(ctx, chapterId, "content_safety.blocked")).toEqual({
+      source: "commit",
+      severity: "critical",
+      blocked_terms_summary: [
+        {
+          term_hash: sha256Hex("风险词"),
+          category: "test_critical",
+          severity: "critical",
+          occurrence_count: 1
+        }
+      ]
+    });
+
+    // 同 key 重放：冻结 422 + revert 专属码原样回放，且不重跑钩子（零新 commit）、审计不重复。
+    await expect(blockedService.revert(ctx, mkReq(), command, opts)).resolves.toEqual({
+      replayed: true,
+      responseStatus: 422,
+      responseBody: expectedFailure
+    });
+    expect(fakeGit.commitFileCount()).toBe(commitsBefore);
+    const auditKinds = (await chapterEventKinds(ctx, chapterId)).filter(
+      (kind) => kind === "content_safety.blocked"
+    );
+    expect(auditKinds).toHaveLength(1);
+  });
+
   it("revert revision_conflict：精确 params + current，commit 前拒且 replay 冻结快照", async () => {
     const ctx = await seedTenant();
     const projectId = await seedProject(ctx);

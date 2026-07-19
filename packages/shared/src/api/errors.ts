@@ -53,6 +53,7 @@ export const ERROR_CODES = [
   "chapter.edit_not_allowed",
   "review.git_ref_mismatch",
   "content_safety.blocked",
+  "content_safety.revert_blocked",
   "quota.daily_token_limit_reached",
   "quota.project_monthly_cost_limit_reached",
   "llm.gateway_circuit_tripped",
@@ -99,6 +100,7 @@ export const ERROR_HTTP_STATUS: Readonly<Record<ErrorCode, number>> = {
   "chapter.edit_not_allowed": 422,
   "review.git_ref_mismatch": 409,
   "content_safety.blocked": 422,
+  "content_safety.revert_blocked": 422,
   "quota.daily_token_limit_reached": 429,
   "quota.project_monthly_cost_limit_reached": 429,
   "llm.gateway_circuit_tripped": 503,
@@ -116,6 +118,15 @@ export const CONFLICT_ERROR_CODES = [
   "chapter.git_ref_conflict"
 ] as const satisfies readonly ErrorCode[];
 export type ConflictErrorCode = (typeof CONFLICT_ERROR_CODES)[number];
+
+// ── 内容合规拦截错误码子集：共用同一份 blocked_terms 高亮封套，仅 error_code 不同以驱动前端差异化引导文案 ──
+// `content_safety.blocked`（publish/L1：请编辑当前正文再提交）与 `content_safety.revert_blocked`（revert：
+// 违禁内容在目标历史版本里、无法"编辑该版本"，引导改选其他版本 / 从当前正文重编发布）。前端据 error_code 分流 i18n。
+export const CONTENT_SAFETY_ERROR_CODES = [
+  "content_safety.blocked",
+  "content_safety.revert_blocked"
+] as const satisfies readonly ErrorCode[];
+export type ContentSafetyBlockedErrorCode = (typeof CONTENT_SAFETY_ERROR_CODES)[number];
 
 // params 只允许可序列化标量（§2.2a：Record<string, string|number|boolean|null>）。
 export type ErrorParams = Readonly<Record<string, string | number | boolean | null>>;
@@ -140,7 +151,9 @@ export interface ConflictErrorResponse<C extends ConflictErrorCode, TCurrent> {
 // 内容合规失败持久化体：不含 request/trace（重放时按当次请求注入），但保留前端高亮所需的命中快照。
 export const ContentSafetyBlockedFailureBodySchema = z
   .object({
-    error_code: z.literal("content_safety.blocked"),
+    // publish 与 revert 复用同一封套结构，error_code 二选一（见 CONTENT_SAFETY_ERROR_CODES）；
+    // 冻结体在 idempotent-uow 由 err.code 派生，replay 时按此枚举校验回放。
+    error_code: z.enum(CONTENT_SAFETY_ERROR_CODES),
     params: ContentSafetyBlockedParamsSchema,
     blocked_terms: z.array(ContentSafetyBlockedTermSchema).min(1).max(10_000)
   })

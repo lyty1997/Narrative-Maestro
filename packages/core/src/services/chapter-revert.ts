@@ -14,10 +14,10 @@
  */
 import { createUuidV7 } from "@narrative-maestro/shared";
 
-import type { CommandContext, RequestContext, TenantContext } from "../context.ts";
+import type { CommandContext, ProjectId, RequestContext, TenantContext } from "../context.ts";
 import type { IdempotentOutcome } from "../db/transaction.ts";
 import type { RevertChapterCommand } from "../domain/commands.ts";
-import { DomainError } from "../errors.ts";
+import { ContentSafetyDomainError, DomainError } from "../errors.ts";
 import { chapterWriteInvariant, makeChapterConflictError } from "./chapter-conflict.ts";
 import {
   buildChapterFilePath,
@@ -29,6 +29,7 @@ import {
   requireVisibleChapter
 } from "./chapter-service-support.ts";
 import {
+  buildContentSafetyAudit,
   buildVersionTx2Handler,
   buildVersionUowOptions,
   type ChapterWriteDeps,
@@ -36,6 +37,7 @@ import {
   type VersionWritePlan
 } from "./chapter-version-write.ts";
 import { sha256Hex } from "./content-hash.ts";
+import { parseContentSafetyResult } from "./content-safety-service.ts";
 import type { GetFileResult } from "./git-content-store.ts";
 import { computeRequestHash } from "./request-hash.ts";
 
@@ -49,6 +51,8 @@ export function revertChapter(
   // 版本行主键事务外预生成（同 publish）；成功 resource_id 由实际结果提取，短路记录既有 version.id。
   const versionId = createUuidV7();
   const requestHash = computeRequestHash(opts.operationType, command);
+  // 每次 revert 调用独占的审计上下文；仅内容安全命中时赋值，由 UoW 的 failed_final 事务消费（同 publish）。
+  let blockedProjectId: ProjectId | null = null;
   const plan: VersionWritePlan<RevertEffect> = {
     // ── 外部副作用钩子（§6.1）：读 + 预校验主行 revision + 取目标正文 + commitFile ──
     externalEffect: async (effectCtx) => {
@@ -97,7 +101,22 @@ export function revertChapter(
           params: { chapter_id: command.chapterId, sha: command.targetSha }
         });
       }
-      // ③ content_hash(目标正文)；④ commitFile + change_size（把目标正文作为新前向 commit 重提；== 当前 HEAD → reused）。
+      // ③ L3 内容安全（#99，与 publish §3.2 对齐）：把目标历史正文当新前向 commit 前，必须过同一 commit 门禁——
+      // 否则黑名单扩充后 / 门禁上线前发布过（从未扫描）的旧版本，revert 回去会让违禁内容重新进入已发布 git_ref
+      // 且无 content_safety.blocked 审计。命中在任何 Gitea 写（commitFile）之前终止；用 revert 专属 error_code
+      // (content_safety.revert_blocked) 驱动前端"改选其他版本 / 从当前正文重编发布"引导（见 ContentSafetyDomainError）。
+      const safetyResult = parseContentSafetyResult(
+        await deps.contentSafetyService.check(target.content, "commit")
+      );
+      if (!safetyResult.ok) {
+        blockedProjectId = read.projectId;
+        throw new ContentSafetyDomainError(
+          "commit",
+          safetyResult.blocked_terms,
+          "content_safety.revert_blocked"
+        );
+      }
+      // ④ content_hash(目标正文)；⑤ commitFile + change_size（把目标正文作为新前向 commit 重提；== 当前 HEAD → reused）。
       const contentHash = sha256Hex(target.content);
       const measure = await commitAndMeasureChange(deps.gitContentStore, {
         gitRepoPath: read.gitRepoPath,
@@ -186,7 +205,15 @@ export function revertChapter(
       opts,
       requestHash,
       toSnapshot: deps.toChapterVersionSnapshot,
-      externalEffect: plan.externalEffect
+      externalEffect: plan.externalEffect,
+      // failed_final 时脱敏审计 content_safety.blocked（与 publish 共享单源钩子，#99）——revert 命中
+      // content_safety.revert_blocked 同为 ContentSafetyDomainError，审计事件与 publish 拦截同形（source=commit）。
+      onFinalFailure: buildContentSafetyAudit({
+        ctx,
+        requestContext,
+        chapterId: command.chapterId,
+        resolveBlockedProjectId: () => blockedProjectId
+      })
     }),
     buildVersionTx2Handler<RevertEffect>(ctx, requestContext, {
       versionId,

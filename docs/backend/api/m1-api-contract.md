@@ -349,9 +349,11 @@ core 以必带 `current` 的专用冲突错误承载本族错误；UoW 将 `{ er
 
 `content_safety.blocked` 使用专用错误封套。`params` 仍只放稳定标量，顶层 `blocked_terms` 承载前端定位所需的命中快照；位置统一为 JS 字符串的 UTF-16 码元半开区间 `[start,end)`，可直接用于 `text.slice(start, end)`。`blocked_terms_count` 是不同命中 term 的数量，不是 occurrence 总数。
 
+**revert 语境的 `content_safety.revert_blocked`（#99）**：revert 回退到含违禁词的历史版本命中时用此码，**封套结构与 `content_safety.blocked` 完全相同**（同 `params` + `blocked_terms`），仅 `error_code` 不同——违禁内容在目标历史版本、用户无法"编辑该版本"，前端据此码渲染"改选其他版本 / 从当前正文重编发布"引导而非"编辑当前正文"。两码常量单源在 `packages/shared` 的 `CONTENT_SAFETY_ERROR_CODES`，冻结 / replay 语义一致。
+
 ```typescript
 interface ContentSafetyBlockedErrorResponse {
-  error_code: 'content_safety.blocked';
+  error_code: 'content_safety.blocked' | 'content_safety.revert_blocked';
   params: {
     source: 'chat_input' | 'chapter_draft' | 'inspiration' | 'commit';
     severity: 'critical' | 'warning';
@@ -380,7 +382,7 @@ interface ContentSafetyBlockedErrorResponse {
 | 404 | 资源不存在 | `chapter.not_found` |
 | 409 | revision / 幂等冲突 | `chapter.draft_revision_conflict` / `request.idempotency_conflict` |
 | 413 | JSON 请求体超过解析前字节上限 | `request.body_too_large` |
-| 422 | 内容合规或业务规则拒绝 | `content_safety.blocked` |
+| 422 | 内容合规或业务规则拒绝 | `content_safety.blocked` / `content_safety.revert_blocked` |
 | 423 | 资源被短租约锁住 | `chapter.streaming_locked` |
 | 429 | quota / provider 限流 | `quota.daily_token_limit_reached` |
 | 500 | 未预期系统错误 | `system.unknown` |
@@ -1262,7 +1264,7 @@ Writer 切片接线时，非空 `rule_id` 必须再次断言其与 Chapter 同 t
 
 **Response `201`**：`ChapterVersionResource`。
 
-**Errors**：`chapter.not_found`、`chapter.revision_conflict`、`chapter.invalid_transition`（仅 `submit_for_review=true` 且当前状态不可迁 `REVIEWING` 时）、`gitea.version_not_found`、`gitea.unavailable`。冲突族只暴露 `chapter.revision_conflict`（不外露 `draft_revision_conflict` / `git_ref_conflict`——revert 仅主行单锁、不碰草稿）。
+**Errors**：`chapter.not_found`、`chapter.revision_conflict`、`chapter.invalid_transition`（仅 `submit_for_review=true` 且当前状态不可迁 `REVIEWING` 时）、`content_safety.revert_blocked`（目标历史版本含黑名单命中，L3 拦截、commit 前拒，#99）、`gitea.version_not_found`、`gitea.unavailable`。冲突族只暴露 `chapter.revision_conflict`（不外露 `draft_revision_conflict` / `git_ref_conflict`——revert 仅主行单锁、不碰草稿）。
 
 **Side effects**：Gitea commit；更新 `chapters.git_ref`、`revision`；追加 `chapter.reverted` 事件；`submit_for_review` 为 true 时进入 `REVIEWING`。
 
@@ -1641,7 +1643,8 @@ interface ChapterRevertRequest {
 | `chapter.streaming_locked` | 423 | Writer 正在流式生成，同章拒绝重复生成 |
 | `chapter.edit_not_allowed` | 422 | 当前章节状态不允许作者编辑 |
 | `review.git_ref_mismatch` | 409 | 审核请求 git_ref 与当前章节不一致 |
-| `content_safety.blocked` | 422 | 内容合规拦截 |
+| `content_safety.blocked` | 422 | 内容合规拦截（publish / L1 输入；引导编辑当前正文） |
+| `content_safety.revert_blocked` | 422 | 内容合规拦截（revert 回退含违禁词的历史版本；引导改选其他版本，#99） |
 | `quota.daily_token_limit_reached` | 429 | 用户日 token 软上限 100% 阻塞 |
 | `quota.project_monthly_cost_limit_reached` | 429 | 项目月成本上限 100% 阻塞 |
 | `llm.gateway_circuit_tripped` | 503 | provider 熔断或兜底失败 |

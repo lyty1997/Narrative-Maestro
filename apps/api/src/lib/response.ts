@@ -11,7 +11,11 @@
 import type { Context } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 
-import { CONFLICT_ERROR_CODES, ContentSafetyBlockedFailureBodySchema } from "@narrative-maestro/shared";
+import {
+  CONFLICT_ERROR_CODES,
+  CONTENT_SAFETY_ERROR_CODES,
+  ContentSafetyBlockedFailureBodySchema
+} from "@narrative-maestro/shared";
 
 import type { AppEnv } from "../types.ts";
 
@@ -68,7 +72,8 @@ export function replayResponse(c: Context<AppEnv>, responseBody: unknown, status
   const isObject = typeof responseBody === "object" && responseBody !== null;
   const errorCode = isObject && "error_code" in responseBody ? responseBody.error_code : undefined;
   const isConflictCode = CONFLICT_ERROR_CODES.some((code) => code === errorCode);
-  const isContentSafetyCode = errorCode === "content_safety.blocked";
+  // publish 与 revert 的内容安全冻结体共享 ContentSafetyBlockedFailureBodySchema 校验网（#99）。
+  const isContentSafetyCode = CONTENT_SAFETY_ERROR_CODES.some((code) => code === errorCode);
   const contentSafetyBody = isContentSafetyCode
     ? ContentSafetyBlockedFailureBodySchema.safeParse(responseBody)
     : null;

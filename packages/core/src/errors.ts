@@ -15,6 +15,7 @@
 import { ContentSafetyBlockedFailureBodySchema, ERROR_HTTP_STATUS } from "@narrative-maestro/shared";
 import type {
   ConflictErrorCode,
+  ContentSafetyBlockedErrorCode,
   ContentSafetyBlockedTerm,
   ContentSafetySeverity,
   ContentSafetySource,
@@ -81,20 +82,31 @@ export class ContentSafetyResultContractError extends Error {
 /**
  * 内容合规确定性拒绝：除普通标量 params 外携带首次扫描的命中快照，供 UoW 冻结及 API 高亮响应。
  * 正文不进入本错误；调用方只能传已由 ContentSafetyResultSchema 校验的命中项。
+ *
+ * `errorCode` 区分拦截语境（#99）：publish / L1 用默认 `content_safety.blocked`；revert 用
+ * `content_safety.revert_blocked`——命中词在目标历史版本里、用户无法"编辑该版本"，前端据码渲染
+ * "改选其他版本 / 从当前正文重编发布"引导。两者复用同一 blocked_terms 高亮封套，仅 code 不同。
  */
 export class ContentSafetyDomainError extends DomainError {
+  // 收窄 code 到内容安全子集（镜像 ConflictDomainError.code）：边界翻译据此把语境码带给 ContentSafetyError，
+  // 无需 as 断言即可分流前端引导文案。构造器内显式重赋（同 ConflictDomainError 模式）。
+  override readonly code: ContentSafetyBlockedErrorCode;
   readonly source: ContentSafetySource;
   readonly severity: ContentSafetySeverity;
   readonly blockedTerms: readonly ContentSafetyBlockedTerm[];
 
-  constructor(source: ContentSafetySource, blockedTerms: readonly ContentSafetyBlockedTerm[]) {
+  constructor(
+    source: ContentSafetySource,
+    blockedTerms: readonly ContentSafetyBlockedTerm[],
+    errorCode: ContentSafetyBlockedErrorCode = "content_safety.blocked"
+  ) {
     const severity: ContentSafetySeverity = blockedTerms.some((blocked) => blocked.severity === "critical")
       ? "critical"
       : "warning";
     // 构造时再守一次专用 wire schema：未来 L1 / 云安全 adapter 即使绕过当前 publish parser，仍不能
     // 生成空命中、重复 term、非法位置或 severity/count 漂移的终态快照。
     const parsedBody = ContentSafetyBlockedFailureBodySchema.safeParse({
-      error_code: "content_safety.blocked",
+      error_code: errorCode,
       params: { source, severity, blocked_terms_count: blockedTerms.length },
       blocked_terms: blockedTerms
     });
@@ -108,11 +120,13 @@ export class ContentSafetyDomainError extends DomainError {
         positions: Object.freeze(blocked.positions.map((position) => Object.freeze({ ...position })))
       })
     );
-    super("content_safety.blocked", {
+    // super 的 code 取校验后的 body.error_code（与 httpStatus 单源自 ERROR_HTTP_STATUS，两码同为 422）。
+    super(body.error_code, {
       params: body.params,
       idempotencyFinal: true
     });
     this.name = "ContentSafetyDomainError";
+    this.code = body.error_code; // 显式重赋以落定收窄后的 code 类型（super 已按同值赋 base code）。
     this.source = body.params.source;
     this.severity = body.params.severity;
     this.blockedTerms = Object.freeze(frozenTerms);

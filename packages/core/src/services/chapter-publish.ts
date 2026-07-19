@@ -33,6 +33,7 @@ import {
   requireVisibleChapter
 } from "./chapter-service-support.ts";
 import {
+  buildContentSafetyAudit,
   buildVersionTx2Handler,
   buildVersionUowOptions,
   type ChapterWriteDeps,
@@ -209,33 +210,13 @@ export function publishChapter(
       requestHash,
       toSnapshot: deps.toChapterVersionSnapshot,
       externalEffect: plan.externalEffect,
-      onFinalFailure: async (tx, error) => {
-        if (!(error instanceof ContentSafetyDomainError)) {
-          return;
-        }
-        if (blockedProjectId === null) {
-          throw chapterWriteInvariant("内容安全失败缺少已预校验的 project_id 审计上下文");
-        }
-        await tx.eventStore.append({
-          tenantId: ctx.tenantId,
-          projectId: blockedProjectId,
-          kind: "content_safety.blocked",
-          actorType: "user",
-          actorId: ctx.userId,
-          entityRef: { kind: "chapter", id: command.chapterId },
-          payload: {
-            source: error.source,
-            severity: error.severity,
-            blocked_terms_summary: error.blockedTerms.map((blocked) => ({
-              term_hash: sha256Hex(blocked.term),
-              category: blocked.category,
-              severity: blocked.severity,
-              occurrence_count: blocked.positions.length
-            }))
-          },
-          traceId: requestContext.traceId
-        });
-      }
+      // failed_final 时脱敏审计 content_safety.blocked（与 revert 共享单源钩子，#99）。
+      onFinalFailure: buildContentSafetyAudit({
+        ctx,
+        requestContext,
+        chapterId: command.chapterId,
+        resolveBlockedProjectId: () => blockedProjectId
+      })
     }),
     buildVersionTx2Handler<PublishEffect>(ctx, requestContext, {
       versionId,
