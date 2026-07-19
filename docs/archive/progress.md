@@ -3213,3 +3213,44 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **验证**：Content Safety 与 API 定向回归 2 files / 114 tests 通过；`pnpm verify` 全绿（31 files / 384 tests，含文档链接、裸 NUL、Prettier、TypeScript、ESLint 与完整 Vitest）；`pnpm test:db` 在真 PostgreSQL及配置启用的本地 Gitea 环境全绿（10 files / 169 tests），覆盖 422 首次请求与精确重放、零 Gitea 副作用、业务行不变和单条脱敏审计事件；`pnpm build` 完成 API typecheck 与 Next.js production build。17,500 UTF-16 code units / 38 词本地 warm benchmark 平均 0.903 ms，满足既定 5 ms 门槛。
 
 **边界 / 遗留**：未调用生产接口、真实 LLM 或真实账户，也未接触资金与隐私数据。该实现消除了 #19 验收所依赖的 Content Safety 缺口，但 #19 的草稿 PATCH 主功能仍须按其独立验收项实现；本轮不关闭 #19，改动尚未提交或推送。
+
+### 2026-07-19 | Issue 树形拆解与调试记录归档规则
+
+**完成内容**：扩充 `codex-rules/rules/issue-workflow.md`，允许复杂任务递归拆成父 / 子 Issue 树，并要求需要独立验收、跨会话协作或持续调试的子任务创建独立 issue、挂到直接父节点。规则明确父子关系只表达范围归属，执行顺序仍由 `blocks / blocked-by` 单独表达；叶子节点继续遵守“一个主要不变量 + 一套独立验收证据”的颗粒度。
+
+**记录与关闭边界**：要求调试输入、基准环境、排查命令、脱敏日志、已排除假设和根因结论按时间归档到最近的问题节点，跨节点决议归档到共同父节点及相应真相源。节点移动时必须保留关系与历史去向；父 issue 只有在全部后代闭环、最短集成链通过且必要调试 / 关闭证据已归档后才能关闭。
+
+**验证**：`pnpm check:docs` 通过（扫描 35 份 Markdown，无悬空引用）；`git diff --check` 通过。
+
+**边界**：仅修改工程执行规则与进度台账，不改变产品设计、生产代码、接口、数据模型或外部状态。
+
+### 2026-07-19 | 内容安全可达缺陷簇 #98 / #99 / #100 闭环
+
+**背景**：承 2026-07-19 代码审查双视角复核（tracker #72），落地 A 组三条**可达**内容安全缺陷（B 组 7 条仍挂 #17/#19 作接线前置项）。
+
+**完成内容**：
+- **#99**（`c35b1cc` fix(api)）revert 回退历史版本补 L3 内容安全门禁：externalEffect 取到目标正文后、任何 Gitea 写之前 `check(target.content,"commit")`，命中 commit 前终止（零副作用）。决策 (b) 用专属 `content_safety.revert_blocked`（≠ publish `content_safety.blocked`）驱动前端"改选其他版本/从当前正文重编发布"引导；两码单源 `CONTENT_SAFETY_ERROR_CODES`、冻结体 schema 放宽枚举、response 重放按集合识别；publish/revert 脱敏审计收敛单源 `buildContentSafetyAudit`（publish 同步去重）。
+- **#98**（`f4dc2a5` fix(api)）匹配前归一化抗规避：词表/正文统一段级 NFKC（starter+组合记号整体重组 NFD）+ 剥零宽/不可见字符 + 段对齐偏移映射（positions 回指归一化前原文、非规避纯中文退化恒等）；term 归一化空则 fail-loud。
+- **#100**（`f4dc2a5`，随 #98 合并）scan 改 Map 惰性分配 + 只遍历命中项，去除全词表分配与重扫。
+
+**验证**：core 16 用例（含零宽/全角/NFD/空词/精确位置 evasion）+ 门禁 `pnpm verify` 全绿（31 files / 389 tests）+ `pnpm test:db` 全绿（10 files / 170 tests，publish 精确位置与 revert 拦截均回归）；dev CI `29673423236` 三 job（typecheck-lint-test / dev-services-migration / 依赖审计）success。三 issue 贴证据关闭 + #72 tracker 更新。
+
+**真相源**：`content-safety.md` §1/§2/§3、`m1-api-contract.md` §9/§2.2b、`chapter-publish-spec.md` §1/§3.2/§6。
+
+**边界 / 遗留**：前端 i18n `zh-CN.ts` revert 专属引导文案顺延至前端 i18n 落地（后端 `error_code` 契约已就位）；未触及生产接口 / 真实 LLM / 资金隐私。两 commit 分批入 origin/dev。
+
+### 2026-07-19 | #19 章节状态机 + L2 草稿保存端点闭环（M1.A.09）
+
+**背景**：先设计 / API 对齐经用户确认（四决策）→ 改真相源文档 → 编码。#19 依赖的状态机基建（`ALLOWED_CHAPTER_TRANSITIONS` / `chapterTransitionAllowed` / `applySubmitForReview` / `draft_substate`）在 A.05/A.08/A.11 已就位；本轮补齐缺口 `PATCH /api/v1/chapters/{id}/draft` + `draft_revision` 冲突 + 状态门禁 + F4 命中位置上限。
+
+**四决策（用户拍板）**：① L2 草稿**不扫内容安全**（只 L3 publish/revert commit hook 扫）→ draft 端点错误面移除 `content_safety.blocked`；② **F4** positions `.max(100)`（截断正文序前 100，`ok=false` / count / severity 不变）；③ `chapter.draft_autosaved` 事件**延后**（本轮只落持久化）；④ 状态门禁 `{USER_REVIEW, APPROVED}` 落 **service 层**（不变量守卫不依赖前端渲染入口）→ `chapter.edit_not_allowed(422)`；`client_updated_at` schema 校验但不入 command（`draft_revision` 才是并发权威锁）。
+
+**完成内容**：
+- **F4（`1585432` fix(api)）**：`MAX_POSITIONS_PER_TERM=100` 单源 `packages/shared`（`ContentSafetyPositionSchema` 数组 `.max(100)`）+ core `content-safety-service` scan 每 term 满 100 停止收集偏移；`scan` 直接构造 `ContentSafetyResult` 不过 schema，消费方 `parseContentSafetyResult` 才校验 → 截断阈值与 schema 上限必须同源，否则 >100 命中被 fail-closed 拒。
+- **saveDraft（`b7d96fb` feat(api)）**：`SaveDraftCommand` → `ChapterService.saveDraft`（`withTenantTransaction` 非幂等）：可见性 / 归属守卫 → 状态门禁 → `repo.saveDraft` 捕获 `DraftRevisionConflictError` **同一事务内重读**构造带 `current` 的 `chapter.draft_revision_conflict(409)`（`chapterWriteInvariant` 守卫锁值仍匹配的实现损坏）；不能用 `translateRepositoryConflict`（其 `domainCode` 类型层禁传 ConflictErrorCode）。wire `draftSaveResultToResource`（`sync_status:"saved_to_l2"`）+ route `PATCH /:chapterId/draft`。基建（`DraftPatchRequest/Response` schema、CSRF 覆盖非安全方法、body-limit `draft` 档、repo `saveDraft` bump `draft_revision`）早已就位。
+
+**验证**：门禁 `pnpm verify` 全绿（31 files / 393 tests，含 +2 F4 单测）+ `pnpm test:db` 全绿（10 files / 178 tests，+8 saveDraft 集成：幸福路径 / APPROVED / 状态门禁 ×3 / 锁冲突带 current / **L2 不扫回归**含黑名单词草稿仍保存 / not_found）+ 2 HTTP（200 响应映射验 `client_updated_at` 不透传 / CSRF 缺失 403 `auth.csrf_invalid`）。分两批 commit rebase 到 Dependabot（#95/#96/#97）之上入 origin/dev，CI `29683495766` 三 job success。
+
+**真相源**：`m1-api-contract.md` §2.2b（positions 上限）+ §7.5（draft 错误面移除 `content_safety.blocked` / L2 不扫理由 / 后端 service 层状态门禁）；`content-safety.md` §1（positions 上限）+ 编辑器应用时机（PATCH /draft 端点不扫）。
+
+**边界 / 遗留**：`draft_autosaved` EventStore 事件顺延；未触及生产接口 / 真实 LLM / 资金隐私。

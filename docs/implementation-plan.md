@@ -263,7 +263,7 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   DoD：创建项目同步创建 Gitea 仓库并写入 `projects.git_repo_path`；创建项目、列项目、创建章节、读章节、列章节 API 集成测试通过；跨租户 GET 像不存在一样返回 404；所有写入带 `TenantContext`。
   风险：M1 不做完整模板编辑，只保留 5 个默认模板常量。
 
-- [ ] **M1.A.09** 章节状态机 + L2 草稿保存接口（3 PD）
+- [x] **M1.A.09** 章节状态机 + L2 草稿保存接口（3 PD）
   描述：实现 6 态章节状态机、`draft_substate`、`PATCH /api/v1/chapters/{id}/draft`、draft_revision 冲突、5s 静默 / 60s 强制 / beforeunload 三类前端保存入口的服务端契约。
   依赖：M1.A.08 / M1.A.10
   DoD：合法 transition 单测全过；非法 transition 返回 `chapter.invalid_transition`；draft revision 冲突返回 409 + current；状态变化写 EventStore。
