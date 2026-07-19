@@ -22,7 +22,7 @@ Phase 1 是 SaaS 形态，平台承担内容托管者的法律责任。中国境
 |---|---|---|
 | **L1 用户输入端** | 聊天 prompt / 章节正文手动编辑 / 灵感记录 | API 入口中间件调 `ContentSafetyService.check()`；命中**核心黑名单**（YAML 硬编码，几十个最高敏感词：未成年人 X / 暴恐 / 政治敏感）→ 4XX + toast + 高亮回填 |
 | **L2 LLM 调用层** | 各 Agent 的 LLM 输入输出 | LLM provider 内置内容过滤（DeepSeek / Kimi / GLM 三家国内 provider 均有合规要求，过滤通常比 Claude content_filter 更严）；统一由 `llm-gateway-spec.md §4.2` `content_filter / safety_block` 错误码承接 → Director 转译给用户 |
-| **L3 用户主动 commit** | 章节 git commit / publish | commit 前置 hook 调 `ContentSafetyService.check()` → 拒绝 + 弹窗高亮命中段落 + `[定位] / [修改] / [申诉]` |
+| **L3 用户主动 commit** | 章节 git commit / publish / **revert** | commit 前置 hook 调 `ContentSafetyService.check()` → 拒绝 + 弹窗高亮命中段落 + `[定位] / [修改] / [申诉]`；publish 命中回 `content_safety.blocked`，revert 回退含违禁词的历史版本命中回 `content_safety.revert_blocked`（#99，语义见 §1） |
 | **L4 用户举报通道** | 章节阅读区 / 任何内容旁"举报"按钮 → 邮件 + 队列 | 内容暂不下架；运营人工审核 |
 
 **ContentSafetyService**（普通服务，非 Agent）统一接口：
@@ -34,7 +34,7 @@ interface ContentSafetyResult {
     term: string;
     severity: 'critical' | 'warning';
     category: string;                      // 'minor' | 'terror' | 'political' | ...
-    positions: Array<{ start: number; end: number }>;  // UTF-16 码元半开区间 [start,end)，可直接传给 String.slice
+    positions: Array<{ start: number; end: number }>;  // 原文 UTF-16 码元半开区间 [start,end)，可直接传给 String.slice；归一化在匹配内部进行，positions 始终映射回归一化前的原文
   }>;
 }
 
@@ -46,8 +46,17 @@ interface ContentSafetyService {
 **实现要点**：
 - 黑名单维护在 YAML 配置文件（工程 + 法务联合维护），启动时加载到内存
 - 同步执行（Aho-Corasick 多模式匹配，O(n) 文本扫描），单次检查 < 5ms
+- **匹配前归一化**（防对抗性规避，见 #98）：词表构建端与正文扫描端统一套用同一预处理后再进 Aho-Corasick——
+  - **NFKC 归一化**：统一"同字不同编码"（组合字符）并折叠兼容变体（全角→半角、圆圈数字①、合字ﬁ 等），堵全角 / 异编码规避
+  - **剥除零宽 / 不可见字符**：`U+200B`（零宽空格）/ `U+200C` / `U+200D` / `U+FEFF` / `U+2060` 等；仅在**扫描副本**上剥除，不改存储正文（与 §3 Phase 2 隐式水印互不影响，水印在导出端后置添加）
+  - **偏移映射**：归一化会改变字符位置，扫描端须保留 归一化索引→原文索引 的映射，使命中 `positions` 始终指回**归一化前的原文**（供前端高亮与 EventStore occurrence 定位）
+  - **同形异码（homoglyph）** 归一化无法覆盖（如西里尔 `а` 冒充拉丁 `a`），Phase 1 不做，见 §3 Phase 2
 - 调用方：API middleware（L1）/ git commit hook（L3）/ LLM Gateway 在 content_filter 错误时辅助判定原因
-- 命中后返回专用 `content_safety.blocked` 错误封套：普通标量 `params` 之外，顶层 `blocked_terms` 保留 term / severity / category / positions，供前端高亮；首次失败与同幂等键 replay 必须复用同一冻结结果
+- 命中后返回专用错误封套：普通标量 `params` 之外，顶层 `blocked_terms` 保留 term / severity / category / positions，供前端高亮；首次失败与同幂等键 replay 必须复用同一冻结结果
+- **拦截语境错误码（#99）**：L3 命中按操作区分 `error_code`，两者复用同一 `blocked_terms` 封套结构，仅码不同以驱动前端差异化引导——
+  - `content_safety.blocked`（publish / L1 输入）：违禁内容在当前正文，引导"编辑当前正文后重新提交"
+  - `content_safety.revert_blocked`（revert）：违禁内容在**目标历史版本**里、用户无法"编辑该历史版本"消除，引导"改选其他版本 / 从当前正文重新编辑后发布"，**不可照搬** publish 文案；i18n 文案落 `zh-CN.ts` 单源（前端 i18n 落地时补）
+  - 两码 `error_code` 常量单源在 `packages/shared` 的 `CONTENT_SAFETY_ERROR_CODES`；HTTP 均 422
 - EventStore 记录 `content_safety.blocked` 事件；只写 source、最高 severity、每个命中项的 SHA-256 term hash / category / severity / occurrence_count，**不写完整原文、命中词明文或 positions**
 - 发布链的检查顺序固定为：资源可见性与 revision / git_ref / draft_revision / 状态前置通过后扫描，扫描通过后才允许调用 Gitea；拦截必须是 422 final，且不得产生 Gitea 读写副作用
 
@@ -58,7 +67,8 @@ interface ContentSafetyService {
 | 聊天输入被 L1 拦截 | 前端 toast "该输入涉及敏感内容，请调整后重发"；输入框高亮命中位置；不进 EventStore 记录原文 |
 | Writer 流式生成被 L2 拦截 | Director 收到 content_filter 错误 → 通知用户"本段无法生成（涉及敏感内容），建议调整大纲 / 细纲" → 章节回 BACKLOG 或保留 paused |
 | Reviewer / GraphBuilder / Stylist 被 L2 拦截 | Director 转译"系统在审核 / 抽取过程中遇到敏感内容，建议作者审视并修订" |
-| 用户 commit 章节被 L3 拦截 | 弹窗显示 ContentSafetyResult；TipTap 编辑器对命中段落加 `content-safety-warning` mark（红色波浪线 + hover tooltip 显示敏感词 + 分级 + 类目）+ `[定位到第一处]` / `[修改后再提交]` / `[联系客服申诉]` |
+| 用户 publish 章节被 L3 拦截 | 弹窗显示 ContentSafetyResult；TipTap 编辑器对命中段落加 `content-safety-warning` mark（红色波浪线 + hover tooltip 显示敏感词 + 分级 + 类目）+ `[定位到第一处]` / `[修改后再提交]` / `[联系客服申诉]` |
+| 用户 revert 到含违禁词的历史版本被 L3 拦截（`content_safety.revert_blocked`，#99） | 弹窗说明"目标版本含当前黑名单命中的违禁内容，无法回退到该版本"，给替代路径 `[改选其他版本]` / `[从当前正文重新编辑后发布]`；**不提供**"编辑当前正文"（违禁内容在历史版本、非当前正文） |
 
 **TipTap 高亮集成**（../frontend/editor-and-author-mode.md 章节正文编辑器）：
 - **Mark 名**：`content-safety-warning`；样式：红色波浪下划线 + tooltip
@@ -81,6 +91,7 @@ interface ContentSafetyService {
 | GDPR / 跨境数据 | 数据本地化 + 用户数据删除流程 | EventStore 已记录所有事件便于追溯 |
 | 实时编辑期检查（节流） | 节流实时高亮（每 N 秒扫描一次） | mark 机制已就位 |
 | AI 生成内容隐式水印 | zero-width characters + 元数据 | M4 已加显式标识 |
+| 同形异码（homoglyph）归一化 | 维护"形近字→标准字"映射表，接入匹配前归一化链 | NFKC + 零宽剥除链已就位（见 §1），homoglyph 表可增量插入 |
 
 ---
 

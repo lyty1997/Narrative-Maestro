@@ -126,4 +126,64 @@ describe("ContentSafetyService", () => {
       })
     ).toThrow(ContentSafetyResultContractError);
   });
+
+  describe("匹配前归一化对抗规避（#98）", () => {
+    // 用显式转义构造对抗输入，避免源码里的不可见/组合字符被工具链改写造成用例脆弱。
+    const evasionService = createContentSafetyService([
+      { term: "风险词", severity: "critical", category: "test" },
+      { term: "banned", severity: "critical", category: "ascii" },
+      { term: "café".normalize("NFC"), severity: "critical", category: "latin" }
+    ]);
+
+    it("零宽字符插入不再绕过匹配：命中 + positions 回指含零宽字符的原文区间", async () => {
+      const text = "前缀风​险​词后缀"; // 风险词 被零宽空格切开
+      const result = await evasionService.check(text, "commit");
+
+      expect(result.ok).toBe(false);
+      expect(result.blocked_terms).toEqual([
+        { term: "风险词", severity: "critical", category: "test", positions: [{ start: 2, end: 7 }] }
+      ]);
+      // 位置回指归一化前原文：切片覆盖被规避的整段（含零宽字符），供前端高亮定位。
+      expect(text.slice(2, 7)).toBe("风​险​词");
+    });
+
+    it("全角变体经 NFKC 折叠后命中半角黑名单词", async () => {
+      const text = "ｂａｎｎｅｄ"; // 全角 banned
+      const result = await evasionService.check(text, "commit");
+
+      expect(result.ok).toBe(false);
+      expect(result.blocked_terms).toEqual([
+        { term: "banned", severity: "critical", category: "ascii", positions: [{ start: 0, end: 6 }] }
+      ]);
+    });
+
+    it("NFD 分解形式经段级 NFKC 重组后命中预组合黑名单词", async () => {
+      const text = "café"; // café 的 NFD 分解形式（e + 组合尖音符 U+0301）
+      const result = await evasionService.check(text, "commit");
+
+      expect(result.ok).toBe(false);
+      expect(result.blocked_terms).toEqual([
+        {
+          term: "café".normalize("NFC"),
+          severity: "critical",
+          category: "latin",
+          positions: [{ start: 0, end: 5 }]
+        }
+      ]);
+    });
+
+    it("非规避的纯中文输入位置保持精确（段级映射对 1:1 归一化退化为恒等）", async () => {
+      const result = await evasionService.check("开头风险词结尾", "commit");
+
+      expect(result.blocked_terms).toEqual([
+        { term: "风险词", severity: "critical", category: "test", positions: [{ start: 2, end: 5 }] }
+      ]);
+    });
+
+    it("term 归一化后为空（纯零宽字符）必须 fail-loud，不退化为空模式全量命中", () => {
+      expect(() =>
+        createContentSafetyService([{ term: "​​", severity: "critical", category: "test" }])
+      ).toThrow(ContentSafetyConfigError);
+    });
+  });
 });
