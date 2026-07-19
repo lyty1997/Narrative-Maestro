@@ -17,6 +17,7 @@ import type {
   ModelId,
   ProviderId
 } from "./contract.ts";
+import { DEFAULT_DEEPSEEK_CONTEXT_LIMITS } from "./deepseek-models.ts";
 import { LlmProviderError } from "./provider-error.ts";
 import { consumeSseData, SseParseError } from "./sse-parser.ts";
 
@@ -65,10 +66,6 @@ const DeepSeekChunkSchema = z
 
 type DeepSeekUsage = z.infer<typeof DeepSeekUsageSchema>;
 type DeepSeekFinishReason = z.infer<typeof DeepSeekFinishReasonSchema>;
-
-const DEFAULT_CONTEXT_LIMITS: Readonly<Record<string, number>> = {
-  "deepseek-v4-flash": 1_000_000
-};
 
 export interface DeepSeekProviderConfig {
   readonly apiKey: string;
@@ -241,7 +238,7 @@ export class DeepSeekProvider implements LlmProvider {
     this.#apiKey = config.apiKey;
     this.#endpoint = new URL("chat/completions", `${baseUrl.toString().replace(/\/$/, "")}/`).toString();
     this.#timeoutMs = timeoutMs;
-    this.#contextLimits = config.contextLimits ?? DEFAULT_CONTEXT_LIMITS;
+    this.#contextLimits = config.contextLimits ?? DEFAULT_DEEPSEEK_CONTEXT_LIMITS;
     this.#fetch = config.fetchImpl ?? globalThis.fetch;
   }
 

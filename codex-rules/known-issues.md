@@ -27,6 +27,14 @@ GitHub：https://github.com/lyty1997
 | ENV-08 | `.env`、0664、shell source、token、临时文件替换                        | source 前经统一 helper 强制 owner-only 普通文件；创建用 `umask 077`，含密钥更新用 0600 临时文件原子替换，拒绝 symlink。            |
 | ENV-09 | 源码、裸 NUL、`file: data`、Git binary diff                            | 运行时 NUL 必须用 `"\u0000"` 等源码 escape 表示；`pnpm check:nul` 扫描 tracked/untracked 一方源码与文档并 fail-closed。            |
 | ENV-10 | Bash、process substitution、`while read`、`set -e`、查询失败被当空结果 | 外部查询先用受守卫的 command substitution 捕获并检查退出码，再解析输出；process substitution 子进程失败不会可靠触发外层 `set -e`。 |
+| ENV-11 | dotenv、`KEY=`、Zod `.optional()`、空串被拒                           | 仅对约定“留空即未配置”的可选字段，在字段 schema 内先把 trim 后空串归一化为 `undefined`，再做 optional 校验；不得全局吞掉必填空值。  |
+| ENV-12 | `check:nul`、`spawnSync git EPERM`、沙箱                               | 这是验证脚本无法读取 Git 索引，不代表扫描通过；按审批机制在沙箱外重跑完整门禁，禁止跳过 `check:nul`。                               |
+
+## LLM 配置与 Provider
+
+| ID     | 检索词 / 现象                                                          | 稳定处理                                                                                                                                |
+| ------ | ---------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| LLM-01 | `LLM_DEFAULT_MODEL`、`contextLimits`、`llm.provider_unsupported`、未外呼 | 模型 wire id 覆盖必须同时携带该模型的容量元数据，并保持 route、pricing、context-limit 使用同一 id；回归测试须证明请求已进入 provider I/O。 |
 
 ## PostgreSQL、数据与 API
 

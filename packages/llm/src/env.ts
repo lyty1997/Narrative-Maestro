@@ -21,14 +21,13 @@
 import { z } from "zod";
 
 import type { DeepSeekProviderConfig } from "./deepseek-provider.ts";
+import { DEEPSEEK_M1_CONTEXT_LIMIT, DEFAULT_M1_DEEPSEEK_MODEL } from "./deepseek-models.ts";
 import type { ModelId } from "./contract.ts";
 
 // M1 缺省执行模型：请求未带 model_override 时路由用。取 llm-gateway-spec §10 的 canonical model `deepseek-v4-flash`
 // （与 §6.2 默认路由表、计量 pricing 表登记的模型 id 单源对齐）。对应单价须由组合根在 pricing 表登记
 // （缺登记 → meteredLlmStream 在外呼前 UnknownModelPricingError fail-fast，绝不估价糊账）；真 DeepSeek API smoke 时
 // 若 canonical id 与官方模型名不一致，用 `LLM_DEFAULT_MODEL` 覆盖成真实 API 模型名。
-const DEFAULT_M1_MODEL: ModelId = "deepseek-v4-flash";
-
 // DeepSeek base URL 校验：可解析的 http(s):// 串（缺省走 provider 内置 https://api.deepseek.com）。
 // 复用 gitea env.ts 的 refine 口径，不用 z.url()，保证「无法被 URL 解析」显式转成校验失败而非静默吞。
 const HttpUrlSchema = z
@@ -46,9 +45,15 @@ const HttpUrlSchema = z
     { message: "必须是可解析的 http:// 或 https:// URL" }
   );
 
+// dotenv 会把 `KEY=` 解析成空串；可选 key 在校验前归一化为空缺，其他非字符串类型仍 fail closed。
+const OptionalDeepSeekApiKeySchema = z.preprocess(
+  (value) => (typeof value === "string" && value.trim().length === 0 ? undefined : value),
+  z.string().trim().min(1).optional()
+);
+
 export const LlmEnvSchema = z.object({
   // 平台 DeepSeek API key（可选，见文件头）；脱敏由日志层 redact 兜底，绝不进响应体。
-  DEEPSEEK_API_KEY: z.string().trim().min(1).optional(),
+  DEEPSEEK_API_KEY: OptionalDeepSeekApiKeySchema,
   // 可选自定义端点（自建代理/网关）；缺省用 provider 内置官方地址。
   DEEPSEEK_BASE_URL: HttpUrlSchema.optional(),
   // 单次 DeepSeek HTTP 超时（毫秒）；缺省走 provider 内置 120s。coerce 容忍「环境变量天然是字符串」。
@@ -78,12 +83,18 @@ export function loadLlmConfigFromEnv(
     DEEPSEEK_TIMEOUT_MS: source["DEEPSEEK_TIMEOUT_MS"],
     LLM_DEFAULT_MODEL: source["LLM_DEFAULT_MODEL"]
   });
+  const defaultModel = env.LLM_DEFAULT_MODEL ?? DEFAULT_M1_DEEPSEEK_MODEL;
 
   const deepseek: DeepSeekProviderConfig | null =
     env.DEEPSEEK_API_KEY === undefined
       ? null
       : {
           apiKey: env.DEEPSEEK_API_KEY,
+          // LLM_DEFAULT_MODEL 是 canonical M1 模型的 wire 名覆盖；两种 id 共用已确认的 M1 容量。
+          contextLimits: {
+            [DEFAULT_M1_DEEPSEEK_MODEL]: DEEPSEEK_M1_CONTEXT_LIMIT,
+            [defaultModel]: DEEPSEEK_M1_CONTEXT_LIMIT
+          },
           // exactOptionalPropertyTypes：可选属性「要么不存在，要么是确定值」，故条件展开而非赋 undefined。
           ...(env.DEEPSEEK_BASE_URL !== undefined ? { baseUrl: env.DEEPSEEK_BASE_URL } : {}),
           ...(env.DEEPSEEK_TIMEOUT_MS !== undefined ? { timeoutMs: env.DEEPSEEK_TIMEOUT_MS } : {})
@@ -91,6 +102,6 @@ export function loadLlmConfigFromEnv(
 
   return {
     deepseek,
-    defaultModel: env.LLM_DEFAULT_MODEL ?? DEFAULT_M1_MODEL
+    defaultModel
   };
 }

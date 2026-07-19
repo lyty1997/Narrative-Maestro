@@ -3271,6 +3271,16 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 
 **边界 / 遗留**：**#17 保持 open**——唯一遗留是 DeepSeek 真实端点的端到端证据（等运维 W1 key 跑 smoke），本 issue 早已预期「端到端联调等真 key」，key 就绪跑绿贴证据即可 close；`implementation-plan.md` A.12 相应保持未勾。完整 Writer `/generate`（状态机迁移 / Gitea 提交草稿 / 配额执行拦截 / 四类事件）另开 Writer 切片 issue。未调用真实 LLM / 真实账户 / 资金隐私。
 
+### 2026-07-20 | LLM 环境配置审查缺陷修复
+
+**完成内容**：修复 `LLM_DEFAULT_MODEL` 只参与路由、未同步 provider `contextLimits` 的接线遗漏；M1 canonical id 与真实 wire id 现在共享同一集中维护的容量元数据，`deepseek-chat` 等已配置覆盖不会再于外呼前误报 `llm.provider_unsupported`。同时在导出的 Zod 字段 schema 内将 trim 后为空的可选 `DEEPSEEK_API_KEY` 归一化为未配置，使 `.env.example` 的 `DEEPSEEK_API_KEY=` 正确得到 `deepseek=null`；非空 key 仍 trim，其他非法类型继续 fail closed。
+
+**测试护栏**：新增 `tests/llm/env.test.ts`，覆盖 key 缺失、空串、纯空白、非空值 trim，以及真实 wire 模型容量随 loader 进入 provider 并实际到达 mock fetch 边界；测试在修复前精确复现两类失败，修复后定向 LLM 套件 15 passed、真实网络 smoke 1 skipped。
+
+**验证**：`pnpm verify` 全绿（33 files / 398 passed + 1 skipped；文档链接、裸 NUL、Prettier、TypeScript、ESLint、完整 Vitest 均通过）。首次沙箱内验证因 `check:nul` 启动只读 Git 子进程报 `spawnSync git EPERM`，按失败处理规则获批在沙箱外重跑后通过。
+
+**边界**：仅恢复既有 LLM 配置契约，不新增环境变量、provider、模型家族或错误码，不调用真实 DeepSeek，不读取真实 key，不修改范围、架构、状态机、数据模型或公开接口。
+
 ### 2026-07-26 | 合并后新发依赖安全公告修复
 
 **背景**：#104 / #105 的 PR 检查完成后，依赖链对应的 high / critical 公告才发布或进入 OSV，导致合并后的 `dev` 依赖审计变红；两次常规升级没有引入这些公告，#106 的开发工具周更也不能修复生产依赖链。
