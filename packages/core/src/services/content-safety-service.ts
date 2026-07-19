@@ -12,6 +12,7 @@ import { z } from "zod";
 import {
   CONTENT_SAFETY_SOURCES,
   ContentSafetyResultSchema,
+  MAX_POSITIONS_PER_TERM,
   PostgresTextSchema
 } from "@narrative-maestro/shared";
 import type {
@@ -320,7 +321,12 @@ class AhoCorasickMatcher {
           termPositions = [];
           matched.set(termIndex, termPositions);
         }
-        termPositions.push({ start: originalStart, end: originalEnd });
+        // F4（#19）：单 term 命中位置封顶——正文顺序前 MAX_POSITIONS_PER_TERM 处；扫描左→右保证按 end 升序，
+        // 满额即停止收集偏移。term 仍标记为命中（不影响 ok / blocked_terms_count / severity），只截断高亮定位量，
+        // 与 shared 侧 ContentSafetyPositionSchema 数组 .max 阈值严格一致（否则超限会被 parseContentSafetyResult 拒）。
+        if (termPositions.length < MAX_POSITIONS_PER_TERM) {
+          termPositions.push({ start: originalStart, end: originalEnd });
+        }
       }
       utf16Offset = end;
     }

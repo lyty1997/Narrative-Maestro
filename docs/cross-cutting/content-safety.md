@@ -34,7 +34,7 @@ interface ContentSafetyResult {
     term: string;
     severity: 'critical' | 'warning';
     category: string;                      // 'minor' | 'terror' | 'political' | ...
-    positions: Array<{ start: number; end: number }>;  // 原文 UTF-16 码元半开区间 [start,end)，可直接传给 String.slice；归一化在匹配内部进行，positions 始终映射回归一化前的原文
+    positions: Array<{ start: number; end: number }>;  // 原文 UTF-16 码元半开区间 [start,end)，可直接传给 String.slice；归一化在匹配内部进行，positions 始终映射回归一化前的原文；每 term 最多 100 项（超出按正文顺序截断，见"实现要点·positions 上限"）
   }>;
 }
 
@@ -53,6 +53,7 @@ interface ContentSafetyService {
   - **同形异码（homoglyph）** 归一化无法覆盖（如西里尔 `а` 冒充拉丁 `a`），Phase 1 不做，见 §3 Phase 2
 - 调用方：API middleware（L1）/ git commit hook（L3）/ LLM Gateway 在 content_filter 错误时辅助判定原因
 - 命中后返回专用错误封套：普通标量 `params` 之外，顶层 `blocked_terms` 保留 term / severity / category / positions，供前端高亮；首次失败与同幂等键 replay 必须复用同一冻结结果
+- **positions 上限**（F4，#19）：单个 term 的 `positions` 最多保留 100 项——命中超过 100 次时按**正文顺序保留前 100 处**、其余截断；schema 侧 `ContentSafetyPositionSchema` 数组 `.max(100)` 单源约束，扫描端每 term 满 100 即停止收集偏移。上限只截断高亮定位量，**不放宽阻断**：`ok=false`、`blocked_terms_count`（不同命中 term 数）与 severity 汇总均不受影响；目的是防止超大正文里高频短词把命中快照、响应体与 EventStore occurrence 撑爆
 - **拦截语境错误码（#99）**：L3 命中按操作区分 `error_code`，两者复用同一 `blocked_terms` 封套结构，仅码不同以驱动前端差异化引导——
   - `content_safety.blocked`（publish / L1 输入）：违禁内容在当前正文，引导"编辑当前正文后重新提交"
   - `content_safety.revert_blocked`（revert）：违禁内容在**目标历史版本**里、用户无法"编辑该历史版本"消除，引导"改选其他版本 / 从当前正文重新编辑后发布"，**不可照搬** publish 文案；i18n 文案落 `zh-CN.ts` 单源（前端 i18n 落地时补）

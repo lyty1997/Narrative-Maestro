@@ -30,6 +30,14 @@ export interface ContentSafetyPosition {
   readonly end: number;
 }
 
+/**
+ * 单个 term 命中位置的上限（F4，#19）。命中超过此数时扫描端按正文顺序保留前 N 处、其余截断。
+ * 上限只约束高亮定位量，不改变阻断判定（`ok` / `blocked_terms_count` / severity 汇总不受影响）；
+ * 目的是防止超大正文里高频短词把命中快照、响应体与 EventStore occurrence 撑爆。
+ * 扫描端（core 的 content-safety-service）与本 schema 共用此常量，保证截断阈值与校验上限严格一致。
+ */
+export const MAX_POSITIONS_PER_TERM = 100;
+
 export const ContentSafetyBlockedTermSchema = z
   .object({
     term: PostgresTextSchema.min(1).max(200),
@@ -39,7 +47,7 @@ export const ContentSafetyBlockedTermSchema = z
       .min(1)
       .max(64)
       .regex(/^[a-z][a-z0-9_]*$/),
-    positions: z.array(ContentSafetyPositionSchema).min(1)
+    positions: z.array(ContentSafetyPositionSchema).min(1).max(MAX_POSITIONS_PER_TERM)
   })
   .strict();
 export interface ContentSafetyBlockedTerm {

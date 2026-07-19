@@ -349,6 +349,8 @@ core 以必带 `current` 的专用冲突错误承载本族错误；UoW 将 `{ er
 
 `content_safety.blocked` 使用专用错误封套。`params` 仍只放稳定标量，顶层 `blocked_terms` 承载前端定位所需的命中快照；位置统一为 JS 字符串的 UTF-16 码元半开区间 `[start,end)`，可直接用于 `text.slice(start, end)`。`blocked_terms_count` 是不同命中 term 的数量，不是 occurrence 总数。
 
+**positions 上限（F4，#19）**：每个 `blocked_terms[].positions` 数组最多 100 项（schema `.max(100)`，单源 `packages/shared` 的 `ContentSafetyPositionSchema` 数组约束）。单个 term 命中超过 100 次时，扫描端按**正文顺序保留前 100 处**偏移、其余截断。上限只约束高亮定位量，**不改变阻断判定**：`blocked_terms_count`、`severity` 汇总与 `ok=false` 语义均不受影响；目的是防止超大正文里高频短词把响应体与 EventStore 快照撑爆。
+
 **revert 语境的 `content_safety.revert_blocked`（#99）**：revert 回退到含违禁词的历史版本命中时用此码，**封套结构与 `content_safety.blocked` 完全相同**（同 `params` + `blocked_terms`），仅 `error_code` 不同——违禁内容在目标历史版本、用户无法"编辑该版本"，前端据此码渲染"改选其他版本 / 从当前正文重编发布"引导而非"编辑当前正文"。两码常量单源在 `packages/shared` 的 `CONTENT_SAFETY_ERROR_CODES`，冻结 / replay 语义一致。
 
 ```typescript
@@ -363,7 +365,7 @@ interface ContentSafetyBlockedErrorResponse {
     term: string;
     severity: 'critical' | 'warning';
     category: string;
-    positions: Array<{ start: number; end: number }>;
+    positions: Array<{ start: number; end: number }>; // 每 term 最多 100 项，超出按正文顺序截断（F4，#19）
   }>;
   request_id: UUIDv7;
   trace_id: UUIDv7;

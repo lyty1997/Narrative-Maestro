@@ -14,6 +14,7 @@ import {
   parseContentSafetyResult,
   parseContentSafetyPolicy
 } from "@narrative-maestro/core";
+import { MAX_POSITIONS_PER_TERM } from "@narrative-maestro/shared";
 
 const POLICY = `
 version: 1
@@ -184,6 +185,40 @@ describe("ContentSafetyService", () => {
       expect(() =>
         createContentSafetyService([{ term: "​​", severity: "critical", category: "test" }])
       ).toThrow(ContentSafetyConfigError);
+    });
+  });
+
+  describe("单 term 命中位置上限（F4，#19）", () => {
+    const capService = createContentSafetyService([{ term: "ab", severity: "warning", category: "spam" }]);
+
+    it("高频短词命中超上限时按正文顺序截断前 N 处，仍阻断且结果符合 schema", async () => {
+      const repeats = MAX_POSITIONS_PER_TERM + 50;
+      const text = "ab".repeat(repeats); // 命中 (MAX + 50) 次，远超上限
+      const result = await capService.check(text, "commit");
+
+      expect(result.ok).toBe(false);
+      expect(result.blocked_terms).toHaveLength(1);
+      const blocked = result.blocked_terms[0];
+      if (blocked === undefined) throw new Error("期望命中 term");
+      // 命中虽有 (MAX+50) 次，positions 封顶到 MAX：只截断高亮量、不放宽阻断。
+      expect(blocked.positions).toHaveLength(MAX_POSITIONS_PER_TERM);
+      // 保留的是正文顺序前 MAX 处（扫描左→右按 end 升序），首/末元覆盖前 MAX 次命中。
+      expect(blocked.positions[0]).toEqual({ start: 0, end: 2 });
+      expect(blocked.positions[MAX_POSITIONS_PER_TERM - 1]).toEqual({
+        start: (MAX_POSITIONS_PER_TERM - 1) * 2,
+        end: MAX_POSITIONS_PER_TERM * 2
+      });
+      // 截断后的结果必须仍通过共享 schema 校验（positions .max 与扫描端阈值一致，不会被 fail-closed 拒）。
+      expect(() => parseContentSafetyResult(result)).not.toThrow();
+    });
+
+    it("命中恰好等于上限时不截断、全部保留", async () => {
+      const text = "ab".repeat(MAX_POSITIONS_PER_TERM);
+      const result = await capService.check(text, "commit");
+
+      const blocked = result.blocked_terms[0];
+      if (blocked === undefined) throw new Error("期望命中 term");
+      expect(blocked.positions).toHaveLength(MAX_POSITIONS_PER_TERM);
     });
   });
 });
