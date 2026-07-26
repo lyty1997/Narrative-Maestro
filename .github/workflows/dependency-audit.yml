@@ -1,0 +1,82 @@
+# 作者：lyty1997（Vincent-lu）
+# GitHub：https://github.com/lyty1997
+# 文件摘要：每天扫描 main 与 dev 的锁文件，复用分级裁决并让任意漏洞保持专用任务红灯。
+
+name: Scheduled dependency audit
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "15 22 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  # workflow_dispatch 可从任意 ref 发起，但实际目标固定为 main/dev；统一组避免重复审计同一分支集。
+  group: dependency-audit-main-dev
+  cancel-in-progress: true
+
+jobs:
+  dependency-audit:
+    name: Dependency audit (${{ matrix.branch }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        branch:
+          - main
+          - dev
+
+    steps:
+      # schedule 只能从默认分支 main 触发；显式检出矩阵分支，确保超前的 dev 也每天受检。
+      - name: Checkout ${{ matrix.branch }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ matrix.branch }}
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 22
+
+      - name: Install osv-scanner
+        env:
+          OSV_VERSION: "2.4.0"
+          OSV_SHA256: "15314940c10d26af9c6649f150b8a47c1262e8fc7e17b1d1029b0e479e8ed8a0"
+        run: |
+          OSV_PATH="${RUNNER_TEMP}/osv-scanner"
+          curl -sSfL \
+            -o "$OSV_PATH" \
+            "https://github.com/google/osv-scanner/releases/download/v${OSV_VERSION}/osv-scanner_linux_amd64"
+          printf '%s  %s\n' "$OSV_SHA256" "$OSV_PATH" | sha256sum --check --strict
+          chmod +x "$OSV_PATH"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+          "$OSV_PATH" --version
+
+      # osv-scanner：0=无发现、1=有发现；其它退出码表示扫描失败，必须保留原码失败。
+      - name: Scan dependencies
+        id: scan
+        run: |
+          set +e
+          osv-scanner scan source --lockfile=pnpm-lock.yaml --format=json --output=osv.json
+          status=$?
+          set -e
+          if [ "$status" -ne 0 ] && [ "$status" -ne 1 ]; then
+            echo "osv-scanner 执行失败，退出码：$status" >&2
+            exit "$status"
+          fi
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+
+      - name: Gate on severity (fail-closed)
+        run: node scripts/audit-osv-gate.mjs osv.json
+
+      # PR/push CI 只阻断 high/critical；独立定时任务没有“挂住无关 PR”的代价，因此任意已知漏洞都保持红灯。
+      # 这同时补上 Dependabot Alerts 只覆盖默认分支 main、无法为 dev 独有 moderate/low 建持久告警的缺口。
+      - name: Keep every scheduled finding visible
+        if: steps.scan.outputs.status == '1'
+        run: |
+          echo "定时依赖审计发现漏洞；严重度 gate 已完成分类，保持本次专用任务失败直至依赖修复。" >&2
+          exit 1

@@ -12,7 +12,7 @@
 // `pnpm audit`（含 pnpm 10.30.2）整体报错退出、CI audit job 全仓变红。改用 osv-scanner（读 pnpm-lock.yaml、
 // 查 osv.dev，不依赖 npm 退役端点）。osv-scanner 自身「查到任意漏洞即 exit 1」，本脚本承接其 --format=json 输出、
 // 只在 HIGH / CRITICAL 时失败——对齐旧 `pnpm audit --audit-level high` 策略：high+ 立即阻断，moderate/low 放行
-// （由 Dependabot 每周 PR 跟进，不让一条低危通告随机挂无关 PR）。
+// （PR/push 放行，独立定时审计仍保持红灯并交 Dependabot 更新链路跟进，不让低危通告随机挂无关 PR）。
 //
 // 分级口径：**优先 GHSA 严重度标签**（osv.dev `database_specific.severity`）——这正是旧 npm/pnpm audit 用的口径；
 // 仅当某漏洞无 GHSA 标签时，才回退用 osv-scanner 聚合的 CVSS 基础分（`groups[].max_severity`）。

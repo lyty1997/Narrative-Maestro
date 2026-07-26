@@ -9,8 +9,12 @@ on:
   schedule:
     - cron: "30 19 * * *"
 
+permissions:
+  contents: read
+
 concurrency:
-  group: stability-${{ github.ref }}
+  # workflow_dispatch 可从任意 ref 发起，但实际始终检查 main；固定组避免同一目标并发重复跑。
+  group: stability-main
   cancel-in-progress: true
 
 jobs:
@@ -20,17 +24,21 @@ jobs:
     timeout-minutes: 25
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
+      # schedule 与手动触发都只验长期维护分支，避免 workflow_dispatch 选择其它 ref 后改变监控口径。
+      - name: Checkout main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          persist-credentials: false
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v6
+        uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271 # v6
         with:
           version: 10.30.2
           run_install: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 22
           cache: pnpm
