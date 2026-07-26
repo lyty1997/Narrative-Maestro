@@ -3270,3 +3270,13 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **真相源**：`docs/backend/services/llm-gateway-spec.md §10`（M1 配置装配：配置源 `loadLlmConfigFromEnv` / 单一装配点 `createLlmGateway` / pricing 组合根注入）；`.env.example`（`DEEPSEEK_*` 段 + 四个 zod loader 清单）。
 
 **边界 / 遗留**：**#17 保持 open**——唯一遗留是 DeepSeek 真实端点的端到端证据（等运维 W1 key 跑 smoke），本 issue 早已预期「端到端联调等真 key」，key 就绪跑绿贴证据即可 close；`implementation-plan.md` A.12 相应保持未勾。完整 Writer `/generate`（状态机迁移 / Gitea 提交草稿 / 配额执行拦截 / 四类事件）另开 Writer 切片 issue。未调用真实 LLM / 真实账户 / 资金隐私。
+
+### 2026-07-26 | 合并后新发依赖安全公告修复
+
+**背景**：#104 / #105 的 PR 检查完成后，依赖链对应的 high / critical 公告才发布或进入 OSV，导致合并后的 `dev` 依赖审计变红；两次常规升级没有引入这些公告，#106 的开发工具周更也不能修复生产依赖链。
+
+**完成内容**：直接升级 Next.js `16.2.12`、next-auth `4.24.15`、`@auth/drizzle-adapter` `1.11.3`（传递收敛 `@auth/core` `0.41.3`）；使用父依赖限定 override 将 `next>postcss` 固定到 `8.5.23`、`next>sharp` 固定到 `0.35.3`、`minimatch@10>brace-expansion` 固定到 `5.0.8`、`ajv@8>fast-uri` 固定到 `3.1.4`，避免无边界全局替换，并同步刷新 pnpm lockfile。
+
+**验证**：`pnpm install --frozen-lockfile` 完成，随后纯离线 frozen install 复核可重现；经官方 SHA-256 校验的 OSV-Scanner `v2.4.0` 使用官方 npm 离线数据库扫描 lockfile 399 个包，仓库 gate 汇总 `CRITICAL 0 / HIGH 0 / MODERATE 1 / LOW 0 / NONE 0 / UNKNOWN 0`，唯一 moderate 为现行策略放行的 esbuild 公告；`pnpm verify` 全绿（31 files passed + 1 skipped，393 tests passed + 1 skipped）；`pnpm test:integration` 全绿（11 files / 216 tests）；`pnpm build` 完成 API typecheck 与 Next.js `16.2.12` production build；提交标题通过 commitlint，`git diff --check` 通过。
+
+**边界 / 遗留**：不改变产品范围、架构、API、状态机、数据模型或错误码，不含应用源码与 migration，不接触生产账户、真实数据、隐私或资金。`next>sharp` / `next>postcss` 是上游尚未原生声明安全版本时的临时、父级限定安全 override，已由原生模块加载、CSS 编译和 production build 验证；待 Next.js 原生支持相应安全版本后移除。#106 保持独立，不与本次安全修复混合合并。
