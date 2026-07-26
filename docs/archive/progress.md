@@ -3310,3 +3310,13 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **验证**：`main` 的 PR CI 与合并后 push CI 三项 job 全部成功，远端 OSV gate 均通过。`dev` 本地执行离线 lockfile 重建与 frozen install、`pnpm why esbuild --recursive`、`core-utils transformSync` 配置编译 smoke、`pnpm verify`（32 files passed + 1 skipped；398 tests passed + 1 skipped）、`pnpm test:integration`（11 files / 216 tests）、`pnpm test:db`（11 files / 180 tests）、`pnpm build` 与 `git diff --check`；`dev` 远端 CI 待提交推送后复核。
 
 **边界**：仅同步分支历史、依赖 override、lockfile 与进度台账，不改变产品范围、架构、接口、状态机、数据模型、错误码或运行时业务语义；不接触生产数据、真实账户、隐私或资金。
+
+### 2026-07-26 | 代码审查四项安全与并发缺陷修复
+
+**完成内容**：按审查顺序修复四项缺陷。Content Safety 改为先剥离零宽字符、再按 Unicode 组合边界执行 NFKC，覆盖重音字符、半角片假名浊音与现代 / 兼容韩文 Jamo 的组合规避，并以最长策略词长度为上限的固定 `Uint32Array` 环保存原文偏移，移除 500,000 字符请求路径上的全文 JavaScript 映射数组及逐字符 `slice/join/normalize`。草稿保存事务新增无 revision 条件的章节行锁，在同一事务内以最新状态执行 `{USER_REVIEW, APPROVED}` 门禁，消除并发 revert 提交审核时仍返回 200 的 TOCTOU。LLM Gateway 统一通过唯一性注册器装配 provider，真实 DeepSeek 与同 ID mock 同时配置时立即 fail-fast，禁止静默覆盖与错误计量。
+
+**测试护栏**：Content Safety 新增 `cafe\u200B\u0301`、半角片假名、韩文 Jamo、原文位置及 500,000 字符尾部命中回归；真 PostgreSQL 集成测试用受控并发复现“旧状态读取后转入 REVIEWING”，确认保存返回 `chapter.edit_not_allowed(422)` 且不写草稿；Gateway Factory 覆盖 DeepSeek ID 冲突、非冲突 mock、仅 mock 与无 provider 四种装配路径。
+
+**验证**：`pnpm verify` 全绿（33 files passed + 1 skipped，410 tests passed + 1 skipped；含文档链接、裸 NUL、Prettier、TypeScript、ESLint 与完整 Vitest）；`pnpm test:db` 全绿（11 files / 183 tests）。500,000 字符 warm benchmark 的 ASCII / CJK / 全角输入约为 24 / 49 / 139 ms，原实现约 235–274 ms 且额外占用 50 MiB 以上堆内存；本轮采用审查建议的紧凑单遍偏移追踪路径，未引入新的 worker 架构。
+
+**真相源与边界**：同步更新 `content-safety.md`、`repository-and-transaction-contract.md` 与 `llm-gateway-spec.md`。不改变公开 API、章节状态机、数据模型或错误码；不调用真实 LLM，不接触生产数据、账户、隐私或资金。提交前已以 `--ff-only` 正向同步 `origin/dev` 的 Dependabot #106，并按同步后的 frozen lockfile 重跑上述完整门禁。

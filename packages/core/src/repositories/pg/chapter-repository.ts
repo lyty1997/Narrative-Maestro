@@ -121,6 +121,17 @@ export class PgChapterRepository implements ChapterRepository {
     return rows[0] ?? null;
   }
 
+  async lockChapterForDraftSave(chapterId: ChapterId): Promise<ChapterRecord | null> {
+    // 不带主 revision 条件：草稿命令本身没有主 revision 前置，必须一次锁到最新 active 行后再做状态门禁。
+    const rows = await this.tx
+      .select()
+      .from(chapters)
+      .where(and(eq(chapters.id, chapterId), isNull(chapters.deletedAt)))
+      .limit(1)
+      .for("update");
+    return rows[0] ?? null;
+  }
+
   async saveDraft(input: DraftSaveInput): Promise<DraftSaveResult> {
     const now = new Date();
     const rows = await this.tx

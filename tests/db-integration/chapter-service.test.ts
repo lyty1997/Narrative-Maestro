@@ -1499,6 +1499,7 @@ describe("A.08 ChapterService 真 PG", () => {
           findChapterById: db.chapters.findChapterById.bind(db.chapters),
           insertChapter: db.chapters.insertChapter.bind(db.chapters),
           updateChapterStatus: db.chapters.updateChapterStatus.bind(db.chapters),
+          lockChapterForDraftSave: db.chapters.lockChapterForDraftSave.bind(db.chapters),
           saveDraft: db.chapters.saveDraft.bind(db.chapters),
           publishGitRef: () => Promise.resolve(null),
           clearPublishedDraftIfCurrent: db.chapters.clearPublishedDraftIfCurrent.bind(db.chapters),
@@ -2795,7 +2796,80 @@ describe("#27 复核补测：chapter / version 列表游标错误路径 → requ
       expect((await mustReadChapter(ctx, chapterId)).status).toBe("APPROVED");
     });
 
-    it.each(["BACKLOG", "DRAFTING", "REVIEWING"] as const)(
+    it("并发迁入 REVIEWING 后必须按锁内新状态拒绝，不能凭旧快照保存草稿", async () => {
+      const ctx = await seedTenant();
+      const projectId = await seedProject(ctx);
+      const chapterId = await seedEditableChapter(ctx, projectId, 1, "USER_REVIEW");
+      const firstReadCompleted = createDeferredSignal();
+      const releaseFirstRead = createDeferredSignal();
+      let shouldBlockFirstRead = true;
+
+      // 把 service 的首次章节读取卡住，确定性打开「旧 USER_REVIEW 快照 → 并发 REVIEWING → saveDraft」窗口。
+      const gatedTransaction: WithTenantTransaction = (tenantCtx, fn) =>
+        withTenantTransaction(tenantCtx, (db) => {
+          const chapters: ChapterRepository = {
+            listChapters: db.chapters.listChapters.bind(db.chapters),
+            findChapterById: async (id) => {
+              const found = await db.chapters.findChapterById(id);
+              if (shouldBlockFirstRead) {
+                shouldBlockFirstRead = false;
+                firstReadCompleted.resolve();
+                await releaseFirstRead.promise;
+              }
+              return found;
+            },
+            insertChapter: db.chapters.insertChapter.bind(db.chapters),
+            updateChapterStatus: db.chapters.updateChapterStatus.bind(db.chapters),
+            lockChapterForDraftSave: db.chapters.lockChapterForDraftSave.bind(db.chapters),
+            saveDraft: db.chapters.saveDraft.bind(db.chapters),
+            publishGitRef: db.chapters.publishGitRef.bind(db.chapters),
+            clearPublishedDraftIfCurrent: db.chapters.clearPublishedDraftIfCurrent.bind(db.chapters),
+            lockChapterRevision: db.chapters.lockChapterRevision.bind(db.chapters),
+            revertGitRef: db.chapters.revertGitRef.bind(db.chapters)
+          };
+          return fn({ ...db, chapters });
+        });
+      const gatedService = createTestChapterService(
+        fakeGit.port,
+        testConflictCurrent,
+        withIdempotentUnitOfWork,
+        gatedTransaction
+      );
+      const saveOutcome = gatedService
+        .saveDraft(ctx, {
+          chapterId,
+          draftContentTemp: "不应落库的并发草稿",
+          expectedDraftRevision: 1,
+          draftSessionId: createUuidV7()
+        })
+        .then(
+          (value) => ({ kind: "resolved" as const, value }),
+          (error: unknown) => ({ kind: "rejected" as const, error })
+        );
+
+      await firstReadCompleted.promise;
+      try {
+        await transitionChapter(ctx, chapterId, "USER_REVIEW", "REVIEWING");
+      } finally {
+        releaseFirstRead.resolve();
+      }
+
+      const outcome = await saveOutcome;
+      expect(outcome.kind).toBe("rejected");
+      if (outcome.kind !== "rejected") throw new Error("并发迁入 REVIEWING 后 saveDraft 不应成功");
+      expect(outcome.error).toMatchObject({
+        code: "chapter.edit_not_allowed",
+        httpStatus: 422,
+        params: { chapter_id: chapterId, status: "REVIEWING" }
+      });
+      expect(await mustReadChapter(ctx, chapterId)).toMatchObject({
+        status: "REVIEWING",
+        draftContentTemp: null,
+        draftRevision: 1
+      });
+    });
+
+    it.each(["BACKLOG", "DRAFTING", "REVIEWING", "REVISING", "BLOCKED"] as const)(
       "状态门禁：%s 状态 → chapter.edit_not_allowed(422)，草稿不落库",
       async (status) => {
         const ctx = await seedTenant();
@@ -2814,6 +2888,11 @@ describe("#27 复核补测：chapter / version 列表游标错误路径 → requ
         } else if (status === "REVIEWING") {
           await transitionChapter(ctx, chapterId, "BACKLOG", "DRAFTING");
           await transitionChapter(ctx, chapterId, "DRAFTING", "REVIEWING");
+        } else if (status === "REVISING" || status === "BLOCKED") {
+          await transitionChapter(ctx, chapterId, "BACKLOG", "DRAFTING");
+          await transitionChapter(ctx, chapterId, "DRAFTING", "REVIEWING");
+          await transitionChapter(ctx, chapterId, "REVIEWING", "USER_REVIEW");
+          await transitionChapter(ctx, chapterId, "USER_REVIEW", status);
         }
 
         await expect(

@@ -39,6 +39,15 @@ export interface CreateLlmGatewayInput {
   readonly onObserverError?: LlmGatewayDeps["onObserverError"];
 }
 
+function registerProvider(providers: Map<ProviderId, LlmProvider>, provider: LlmProvider): void {
+  if (providers.has(provider.providerId)) {
+    throw new Error(
+      `LLM provider ID 冲突：${provider.providerId} 已注册，禁止后注册 adapter 覆盖既有 provider`
+    );
+  }
+  providers.set(provider.providerId, provider);
+}
+
 /**
  * 按配置装配并返回一个可直接 `callStream` 的 `LlmGateway`。
  * 路由策略（M1）：DeepSeek 有 key 则恒路由到 DeepSeek；否则回落到注入的 mock；两者皆无 → 抛错。
@@ -49,7 +58,7 @@ export function createLlmGateway(input: Readonly<CreateLlmGatewayInput>): LlmGat
 
   if (input.config.deepseek !== null) {
     const deepseek = new DeepSeekProvider(input.config.deepseek);
-    providers.set(deepseek.providerId, deepseek);
+    registerProvider(providers, deepseek);
     route = {
       providerId: deepseek.providerId,
       providerFamily: "deepseek",
@@ -58,7 +67,7 @@ export function createLlmGateway(input: Readonly<CreateLlmGatewayInput>): LlmGat
   }
 
   if (input.mockProvider !== undefined) {
-    providers.set(input.mockProvider.providerId, input.mockProvider);
+    registerProvider(providers, input.mockProvider);
     // 真 provider 优先；仅在无 DeepSeek 时才以 mock 兜底默认路由（?? 保证真 provider 不被覆盖）。
     route ??= {
       providerId: input.mockProvider.providerId,

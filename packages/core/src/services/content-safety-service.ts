@@ -159,76 +159,156 @@ export function loadContentSafetyPolicy(
 //   ① 剥除零宽/不可见字符（仅在匹配副本上，绝不改存储正文）；
 //   ② NFKC 归一化（折叠全角→半角、兼容变体，并对 starter+组合记号整体重组 NFD 分解形式）。
 // 同形异码（homoglyph，如西里尔 а 冒充拉丁 a）归一化无法覆盖，留 Phase 2 映射表（见 §3）。
-const ZERO_WIDTH_CHARS: ReadonlySet<string> = new Set(["​", "‌", "‍", "⁠", "﻿"]);
-// 单码点是否 Unicode 组合记号（Mn/Mc/Me）：用于把 base + 组合记号合成一段整体 NFKC，才能重组 NFD 分解序列。
-const COMBINING_MARK_PATTERN = /^\p{M}$/u;
+const ZERO_WIDTH_CODE_POINTS: ReadonlySet<number> = new Set([0x200b, 0x200c, 0x200d, 0x2060, 0xfeff]);
+const UNICODE_MARK_PATTERN = /^\p{M}$/u;
+const MAX_BOUNDARY_INFO_CACHE_SIZE = 256;
 
-// 扫描端归一化结果：归一化串 + 每个归一化 UTF-16 码元回指的源段原文 [start,end) 区间。
-// 归一化会改变字符位置且非双射（合字展开 / 组合记号收缩），故按**源段**对齐映射——命中区间取首元 start、末元 end，
-// 保证 positions 始终指回**归一化前的原文**、非空（end>start）、且覆盖被规避的对抗字符（供前端高亮，关系 F4/#19）。
-interface NormalizedScan {
-  readonly normalized: string;
-  readonly unitOrigStart: readonly number[];
-  readonly unitOrigEnd: readonly number[];
+type NormalizationBoundaryClass = "mark" | "hangul_l" | "hangul_v" | "hangul_t" | "other";
+
+interface NormalizationBoundaryInfo {
+  readonly first: NormalizationBoundaryClass;
+  readonly penultimate: NormalizationBoundaryClass | null;
+  readonly last: NormalizationBoundaryClass;
+  readonly length: number;
 }
 
-function normalizeTextForScan(text: string): NormalizedScan {
-  // 有意按 Unicode 码点分解（需按码点随机访问 + slice 分段）；码点粒度正是内容安全所需（CJK/emoji 保持整体）。
-  // eslint-disable-next-line @typescript-eslint/no-misused-spread -- 刻意码点分解，供段级归一化与偏移映射
-  const codePoints = [...text];
-  // 预计算各 code point 的原文起始 UTF-16 偏移（surrogate pair 占 2 码元）。
-  const cpStart: number[] = [];
-  let offset = 0;
-  for (const cp of codePoints) {
-    cpStart.push(offset);
-    offset += cp.length;
-  }
+const OTHER_BOUNDARY_INFO: NormalizationBoundaryInfo = {
+  first: "other",
+  penultimate: null,
+  last: "other",
+  length: 1
+};
 
-  let normalized = "";
-  const unitOrigStart: number[] = [];
-  const unitOrigEnd: number[] = [];
-
-  let i = 0;
-  while (i < codePoints.length) {
-    const cp = codePoints[i];
-    if (cp === undefined) break;
-    const segStart = cpStart[i] ?? 0;
-    if (ZERO_WIDTH_CHARS.has(cp)) {
-      i += 1; // 剥除：不进归一化串，其原文跨度由相邻段的映射自然承接。
-      continue;
-    }
-    // starter + 紧随的组合记号合成一段整体归一化（跨码点重组 NFD → 预组合字符）。
-    let j = i + 1;
-    while (j < codePoints.length) {
-      const next = codePoints[j];
-      if (next === undefined || !COMBINING_MARK_PATTERN.test(next)) break;
-      j += 1;
-    }
-    const lastCp = codePoints[j - 1];
-    const segEnd = (cpStart[j - 1] ?? 0) + (lastCp?.length ?? 0);
-    const folded = codePoints.slice(i, j).join("").normalize("NFKC");
-    // 按 UTF-16 码元逐个 push（folded.length 是码元数）：astral 折叠字符占 2 码元，for-of 按码点会少 push 一次。
-    // eslint-disable-next-line @typescript-eslint/prefer-for-of -- 刻意按码元计数重复 push，循环体不索引取值
-    for (let u = 0; u < folded.length; u += 1) {
-      unitOrigStart.push(segStart);
-      unitOrigEnd.push(segEnd);
-    }
-    normalized += folded;
-    i = j;
-  }
-
-  return { normalized, unitOrigStart, unitOrigEnd };
+function isZeroWidthCodePoint(codePoint: number): boolean {
+  return ZERO_WIDTH_CODE_POINTS.has(codePoint);
 }
 
-// 词表侧只需归一化串（term 不报 positions）；复用同一归一化保证词表与正文口径**严格一致**（否则一侧漏归一化即漏匹配）。
+/**
+ * ASCII、常用中日韩统一表意文字与 Hangul 音节在 NFKC 下保持自身不变。
+ * 只对白名单外码点或含组合记号的源段调用 normalize，避免普通长正文逐字符制造临时串。
+ */
+function isKnownNfkcStableCodePoint(codePoint: number): boolean {
+  return (
+    codePoint <= 0x7f ||
+    (codePoint >= 0x3400 && codePoint <= 0x4dbf) ||
+    (codePoint >= 0x4e00 && codePoint <= 0x9fff) ||
+    (codePoint >= 0xac00 && codePoint <= 0xd7a3)
+  );
+}
+
+function classifyNormalizationBoundary(symbol: string, codePoint: number): NormalizationBoundaryClass {
+  if (UNICODE_MARK_PATTERN.test(symbol)) return "mark";
+  if (codePoint >= 0x1100 && codePoint <= 0x1112) return "hangul_l";
+  if (codePoint >= 0x1161 && codePoint <= 0x1175) return "hangul_v";
+  if (codePoint >= 0x11a8 && codePoint <= 0x11c2) return "hangul_t";
+  return "other";
+}
+
+function analyzeDecomposedBoundary(
+  symbol: string,
+  codePoint: number,
+  cache: Map<number, NormalizationBoundaryInfo>
+): NormalizationBoundaryInfo {
+  // ASCII / 统一表意文字不会在 NFKD 后跨边界组合。
+  if (
+    codePoint <= 0x7f ||
+    (codePoint >= 0x3400 && codePoint <= 0x4dbf) ||
+    (codePoint >= 0x4e00 && codePoint <= 0x9fff)
+  ) {
+    return OTHER_BOUNDARY_INFO;
+  }
+
+  // Hangul 预组合音节的 NFKD 尾部决定能否继续吸收 trailing Jamo T；直接计算，避免常见韩文逐字分解。
+  if (codePoint >= 0xac00 && codePoint <= 0xd7a3) {
+    const hasTrailingConsonant = (codePoint - 0xac00) % 28 !== 0;
+    return hasTrailingConsonant
+      ? { first: "hangul_l", penultimate: "hangul_v", last: "hangul_t", length: 3 }
+      : { first: "hangul_l", penultimate: "hangul_l", last: "hangul_v", length: 2 };
+  }
+
+  const cached = cache.get(codePoint);
+  if (cached !== undefined) return cached;
+
+  const decomposed = symbol.normalize("NFKD");
+  let first: NormalizationBoundaryClass | null = null;
+  let penultimate: NormalizationBoundaryClass | null = null;
+  let last: NormalizationBoundaryClass | null = null;
+  let length = 0;
+  for (const decomposedSymbol of decomposed) {
+    const decomposedCodePoint = decomposedSymbol.codePointAt(0);
+    if (decomposedCodePoint === undefined) {
+      throw new Error("ContentSafety NFKD 分解产生空码点");
+    }
+    const current = classifyNormalizationBoundary(decomposedSymbol, decomposedCodePoint);
+    first ??= current;
+    penultimate = last;
+    last = current;
+    length += 1;
+  }
+  if (first === null || last === null || length === 0) {
+    throw new Error(`ContentSafety NFKD 分解为空：U+${codePoint.toString(16)}`);
+  }
+  const info = { first, penultimate, last, length };
+  if (cache.size < MAX_BOUNDARY_INFO_CACHE_SIZE) {
+    cache.set(codePoint, info);
+  }
+  return info;
+}
+
+function normalizationCrossesBoundary(
+  penultimate: NormalizationBoundaryClass | null,
+  last: NormalizationBoundaryClass,
+  next: NormalizationBoundaryInfo
+): boolean {
+  return (
+    next.first === "mark" ||
+    (last === "hangul_l" && next.first === "hangul_v") ||
+    (penultimate === "hangul_l" && last === "hangul_v" && next.first === "hangul_t")
+  );
+}
+
+function appendBoundaryTail(
+  penultimate: NormalizationBoundaryClass | null,
+  last: NormalizationBoundaryClass,
+  next: NormalizationBoundaryInfo
+): readonly [NormalizationBoundaryClass | null, NormalizationBoundaryClass] {
+  return next.length === 1 ? [last, next.last] : [next.penultimate, next.last];
+}
+
+// 词表较短且不需要 positions：参考口径直接执行 strip-zero + whole NFKC。
 function normalizeStringForMatch(text: string): string {
-  return normalizeTextForScan(text).normalized;
+  let stripped = "";
+  for (const symbol of text) {
+    const codePoint = symbol.codePointAt(0);
+    if (codePoint === undefined) {
+      throw new Error("ContentSafety term 码点读取越界");
+    }
+    if (!isZeroWidthCodePoint(codePoint)) {
+      stripped += symbol;
+    }
+  }
+  return stripped.normalize("NFKC");
+}
+
+function countUnicodeSymbols(text: string): number {
+  let count = 0;
+  let offset = 0;
+  while (offset < text.length) {
+    const codePoint = text.codePointAt(offset);
+    if (codePoint === undefined) {
+      throw new Error(`ContentSafety 归一化 term 码点读取越界：${offset}`);
+    }
+    offset += codePoint > 0xffff ? 2 : 1;
+    count += 1;
+  }
+  return count;
 }
 
 class AhoCorasickMatcher {
   readonly #terms: readonly ContentSafetyTermDefinition[];
-  // 每个 term 归一化后的 UTF-16 长度（scan 命中时从归一化 end 反推起点 nStart = end - 长度）。
+  // 每个 term 归一化后的 Unicode symbol 数（scan 命中时从归一化 end 反推起点）。
   readonly #normalizedTermLengths: readonly number[];
+  readonly #maxNormalizedTermLength: number;
   readonly #nodes: readonly AutomatonNode[];
 
   constructor(terms: readonly ContentSafetyTermDefinition[]) {
@@ -242,7 +322,8 @@ class AhoCorasickMatcher {
       }
       return normalized;
     });
-    this.#normalizedTermLengths = normalizedTerms.map((term) => term.length);
+    this.#normalizedTermLengths = normalizedTerms.map((term) => countUnicodeSymbols(term));
+    this.#maxNormalizedTermLength = Math.max(...this.#normalizedTermLengths);
     this.#nodes = this.#buildAutomaton(normalizedTerms);
   }
 
@@ -291,44 +372,102 @@ class AhoCorasickMatcher {
   }
 
   scan(text: string): ContentSafetyResult {
-    // 匹配前归一化（#98）：正文与词表同口径预处理；命中位置经段对齐映射指回归一化前的原文。
-    const { normalized, unitOrigStart, unitOrigEnd } = normalizeTextForScan(text);
+    // 只保留最长 term 覆盖范围内的偏移；空间随策略最大词长而非请求正文长度增长。
+    const recentOrigStart = new Uint32Array(this.#maxNormalizedTermLength);
+    const recentOrigEnd = new Uint32Array(this.#maxNormalizedTermLength);
     // #100：只为真正命中的 term 惰性分配 positions、收尾只遍历命中项——不再按全词表分配空数组 + 全表重扫。
     const matched = new Map<number, ContentSafetyPosition[]>();
+    const boundaryInfoCache = new Map<number, NormalizationBoundaryInfo>();
     let state = 0;
-    let utf16Offset = 0; // 归一化串内的 UTF-16 偏移
+    let normalizedOffset = 0;
+    let sourceOffset = 0;
 
-    for (const symbol of normalized) {
-      while (state !== 0 && !requireNode(this.#nodes, state).transitions.has(symbol)) {
-        state = requireNode(this.#nodes, state).failure;
+    while (sourceOffset < text.length) {
+      const segmentStart = sourceOffset;
+      const firstCodePoint = text.codePointAt(sourceOffset);
+      if (firstCodePoint === undefined) {
+        throw new Error(`ContentSafety 原文码点读取越界：${sourceOffset}`);
       }
-      state = requireNode(this.#nodes, state).transitions.get(symbol) ?? 0;
-      const end = utf16Offset + symbol.length;
-      for (const termIndex of requireNode(this.#nodes, state).outputs) {
-        const normalizedLength = this.#normalizedTermLengths[termIndex];
-        if (normalizedLength === undefined) {
-          throw new Error(`ContentSafety 自动机输出索引越界：${termIndex}`);
-        }
-        // 归一化命中区间 [nStart, end) → 原文区间：取首码元 start + 末码元 end（段对齐），保证非空且覆盖对抗字符。
-        const nStart = end - normalizedLength;
-        const originalStart = unitOrigStart[nStart];
-        const originalEnd = unitOrigEnd[end - 1];
-        if (originalStart === undefined || originalEnd === undefined) {
-          throw new Error(`ContentSafety 归一化偏移映射越界：[${nStart}, ${end})`);
-        }
-        let termPositions = matched.get(termIndex);
-        if (termPositions === undefined) {
-          termPositions = [];
-          matched.set(termIndex, termPositions);
-        }
-        // F4（#19）：单 term 命中位置封顶——正文顺序前 MAX_POSITIONS_PER_TERM 处；扫描左→右保证按 end 升序，
-        // 满额即停止收集偏移。term 仍标记为命中（不影响 ok / blocked_terms_count / severity），只截断高亮定位量，
-        // 与 shared 侧 ContentSafetyPositionSchema 数组 .max 阈值严格一致（否则超限会被 parseContentSafetyResult 拒）。
-        if (termPositions.length < MAX_POSITIONS_PER_TERM) {
-          termPositions.push({ start: originalStart, end: originalEnd });
-        }
+      const firstSymbol = String.fromCodePoint(firstCodePoint);
+      sourceOffset += firstSymbol.length;
+      if (isZeroWidthCodePoint(firstCodePoint)) {
+        continue;
       }
-      utf16Offset = end;
+
+      let segmentEnd = sourceOffset;
+      let segmentText = firstSymbol;
+      let requiresNormalization = !isKnownNfkcStableCodePoint(firstCodePoint);
+      const firstBoundary = analyzeDecomposedBoundary(firstSymbol, firstCodePoint, boundaryInfoCache);
+      let boundaryPenultimate = firstBoundary.penultimate;
+      let boundaryLast = firstBoundary.last;
+
+      // 零宽字符作为 pending gap：只有后面接组合记号时才纳入当前 segment 的原文跨度；若后面是新
+      // starter，则只消费并剥除 gap，当前 symbol 的位置保持最小，跨 symbol 命中仍会自然覆盖中间 gap。
+      let cursor = sourceOffset;
+      while (cursor < text.length) {
+        const nextCodePoint = text.codePointAt(cursor);
+        if (nextCodePoint === undefined) {
+          throw new Error(`ContentSafety 原文码点读取越界：${cursor}`);
+        }
+        const nextSymbol = String.fromCodePoint(nextCodePoint);
+        if (isZeroWidthCodePoint(nextCodePoint)) {
+          cursor += nextSymbol.length;
+          continue;
+        }
+        const nextBoundary = analyzeDecomposedBoundary(nextSymbol, nextCodePoint, boundaryInfoCache);
+        if (!normalizationCrossesBoundary(boundaryPenultimate, boundaryLast, nextBoundary)) {
+          break;
+        }
+        segmentText += nextSymbol;
+        cursor += nextSymbol.length;
+        segmentEnd = cursor;
+        requiresNormalization = true;
+        [boundaryPenultimate, boundaryLast] = appendBoundaryTail(
+          boundaryPenultimate,
+          boundaryLast,
+          nextBoundary
+        );
+      }
+      sourceOffset = cursor;
+
+      const normalizedSegment = requiresNormalization ? segmentText.normalize("NFKC") : segmentText;
+      for (const symbol of normalizedSegment) {
+        const recentSlot = normalizedOffset % this.#maxNormalizedTermLength;
+        recentOrigStart[recentSlot] = segmentStart;
+        recentOrigEnd[recentSlot] = segmentEnd;
+
+        while (state !== 0 && !requireNode(this.#nodes, state).transitions.has(symbol)) {
+          state = requireNode(this.#nodes, state).failure;
+        }
+        state = requireNode(this.#nodes, state).transitions.get(symbol) ?? 0;
+        const normalizedEnd = normalizedOffset + 1;
+        for (const termIndex of requireNode(this.#nodes, state).outputs) {
+          const normalizedLength = this.#normalizedTermLengths[termIndex];
+          if (normalizedLength === undefined) {
+            throw new Error(`ContentSafety 自动机输出索引越界：${termIndex}`);
+          }
+          const normalizedStart = normalizedEnd - normalizedLength;
+          const startSlot = normalizedStart % this.#maxNormalizedTermLength;
+          const endSlot = (normalizedEnd - 1) % this.#maxNormalizedTermLength;
+          const originalStart = recentOrigStart[startSlot];
+          const originalEnd = recentOrigEnd[endSlot];
+          if (originalStart === undefined || originalEnd === undefined) {
+            throw new Error(`ContentSafety 归一化偏移窗口越界：[${normalizedStart}, ${normalizedEnd})`);
+          }
+          let termPositions = matched.get(termIndex);
+          if (termPositions === undefined) {
+            termPositions = [];
+            matched.set(termIndex, termPositions);
+          }
+          // F4（#19）：单 term 命中位置封顶——正文顺序前 MAX_POSITIONS_PER_TERM 处；扫描左→右保证按 end 升序，
+          // 满额即停止收集偏移。term 仍标记为命中（不影响 ok / blocked_terms_count / severity），只截断高亮定位量，
+          // 与 shared 侧 ContentSafetyPositionSchema 数组 .max 阈值严格一致（否则超限会被 parseContentSafetyResult 拒）。
+          if (termPositions.length < MAX_POSITIONS_PER_TERM) {
+            termPositions.push({ start: originalStart, end: originalEnd });
+          }
+        }
+        normalizedOffset = normalizedEnd;
+      }
     }
 
     if (matched.size === 0) {

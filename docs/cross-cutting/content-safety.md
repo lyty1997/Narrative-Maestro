@@ -47,9 +47,10 @@ interface ContentSafetyService {
 - 黑名单维护在 YAML 配置文件（工程 + 法务联合维护），启动时加载到内存
 - 同步执行（Aho-Corasick 多模式匹配，O(n) 文本扫描），单次检查 < 5ms
 - **匹配前归一化**（防对抗性规避，见 #98）：词表构建端与正文扫描端统一套用同一预处理后再进 Aho-Corasick——
+  - **预处理顺序**：先剥除零宽 / 不可见字符，再组合 Unicode 段并做 NFKC；禁止让零宽字符切断 starter 与后续组合记号（如 `e + U+200B + U+0301`）后分别归一化
   - **NFKC 归一化**：统一"同字不同编码"（组合字符）并折叠兼容变体（全角→半角、圆圈数字①、合字ﬁ 等），堵全角 / 异编码规避
   - **剥除零宽 / 不可见字符**：`U+200B`（零宽空格）/ `U+200C` / `U+200D` / `U+FEFF` / `U+2060` 等；仅在**扫描副本**上剥除，不改存储正文（与 §3 Phase 2 隐式水印互不影响，水印在导出端后置添加）
-  - **偏移映射**：归一化会改变字符位置，扫描端须保留 归一化索引→原文索引 的映射，使命中 `positions` 始终指回**归一化前的原文**（供前端高亮与 EventStore occurrence 定位）
+  - **偏移映射**：归一化会改变字符位置，扫描端须保留 归一化索引→原文索引 的映射，使命中 `positions` 始终指回**归一化前的原文**（供前端高亮与 EventStore occurrence 定位）；请求路径用单遍扫描 + “最长归一化 term”大小的定长偏移窗口，禁止按正文长度构造 code point / 起止位置等多套 O(n) JavaScript 数组
   - **同形异码（homoglyph）** 归一化无法覆盖（如西里尔 `а` 冒充拉丁 `a`），Phase 1 不做，见 §3 Phase 2
 - 调用方：API middleware（L1）/ git commit hook（L3）/ LLM Gateway 在 content_filter 错误时辅助判定原因
 - 命中后返回专用错误封套：普通标量 `params` 之外，顶层 `blocked_terms` 保留 term / severity / category / positions，供前端高亮；首次失败与同幂等键 replay 必须复用同一冻结结果

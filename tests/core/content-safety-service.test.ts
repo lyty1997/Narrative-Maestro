@@ -173,6 +173,62 @@ describe("ContentSafetyService", () => {
       ]);
     });
 
+    it("零宽字符不能切断 starter 与组合记号后绕过预组合黑名单词", async () => {
+      const text = "cafe\u200B\u0301";
+      const result = await evasionService.check(text, "commit");
+
+      expect(result.ok).toBe(false);
+      expect(result.blocked_terms).toEqual([
+        {
+          term: "café".normalize("NFC"),
+          severity: "critical",
+          category: "latin",
+          positions: [{ start: 0, end: 6 }]
+        }
+      ]);
+      expect(text.slice(0, 6)).toBe("cafe\u200B\u0301");
+    });
+
+    it("命中后的尾随零宽字符只被剥除，不扩大单字符命中的原文位置", async () => {
+      const service = createContentSafetyService([{ term: "e", severity: "warning", category: "latin" }]);
+      const text = "e\u200Bx";
+
+      await expect(service.check(text, "commit")).resolves.toEqual({
+        ok: false,
+        blocked_terms: [
+          {
+            term: "e",
+            severity: "warning",
+            category: "latin",
+            positions: [{ start: 0, end: 1 }]
+          }
+        ]
+      });
+    });
+
+    it.each([
+      ["半角片假名浊音", "ガ", "\uFF76\uFF9E"],
+      ["半角片假名半浊音", "パ", "\uFF8A\uFF9F"],
+      ["现代 Hangul Jamo", "가", "\u1100\u1161"],
+      ["零宽分隔的 Hangul Jamo", "가", "\u1100\u200B\u1161"],
+      ["兼容 Hangul Jamo", "가", "\u3131\u314F"],
+      ["词表为分解式、正文为预组合式", "\u1100\u1161", "가"]
+    ])("%s 经完整 NFKC 等价折叠后不能绕过", async (_name, term, text) => {
+      const service = createContentSafetyService([{ term, severity: "critical", category: "unicode" }]);
+
+      const result = await service.check(text, "commit");
+
+      expect(result.ok).toBe(false);
+      expect(result.blocked_terms).toEqual([
+        {
+          term,
+          severity: "critical",
+          category: "unicode",
+          positions: [{ start: 0, end: text.length }]
+        }
+      ]);
+    });
+
     it("非规避的纯中文输入位置保持精确（段级映射对 1:1 归一化退化为恒等）", async () => {
       const result = await evasionService.check("开头风险词结尾", "commit");
 
@@ -220,5 +276,22 @@ describe("ContentSafetyService", () => {
       if (blocked === undefined) throw new Error("期望命中 term");
       expect(blocked.positions).toHaveLength(MAX_POSITIONS_PER_TERM);
     });
+  });
+
+  it("500,000 字符上限走定长偏移窗口，仍能定位正文末尾命中", async () => {
+    const term = "风险词";
+    const prefixLength = 500_000 - term.length;
+    const service = createContentSafetyService([{ term, severity: "critical", category: "test" }]);
+
+    const result = await service.check(`${"文".repeat(prefixLength)}${term}`, "chapter_draft");
+
+    expect(result.blocked_terms).toEqual([
+      {
+        term,
+        severity: "critical",
+        category: "test",
+        positions: [{ start: prefixLength, end: 500_000 }]
+      }
+    ]);
   });
 });

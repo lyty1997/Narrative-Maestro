@@ -152,10 +152,21 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
 
     saveDraft(ctx, command) {
       return deps.withTenantTransaction(ctx, async (tx) => {
-        const chapter = await requireVisibleChapter(tx, command.chapterId);
+        let chapter = await requireVisibleChapter(tx, command.chapterId);
         // 归属项目须可见（项目软删 / 不存在 → 章节按 not_found，不外露项目状态，#66）。
         await requireOwningProject(tx, chapter.projectId, command.chapterId);
-        // 状态门禁落 service 层（不变量守卫不依赖前端只渲染入口按钮，#14/#15 教训）：仅 USER_REVIEW / APPROVED 可编辑草稿。
+        // 状态门禁必须与草稿 UPDATE 位于同一行锁临界区：否则并发 submit_for_review 可在本次读后把状态
+        // 改为 REVIEWING、但保持 draft_revision 不变，使旧 saveDraft 仍命中并错误返回 200。
+        const locked = await tx.chapters.lockChapterForDraftSave(command.chapterId);
+        if (locked === null) {
+          // 并发软删按现有可见性语义返回 not_found；仍可见却锁不到则是 Repository 不变量损坏。
+          await requireVisibleChapter(tx, command.chapterId);
+          throw chapterWriteInvariant(
+            `saveDraft 无条件锁行返回 null，但同事务重读章节仍可见：${command.chapterId}`
+          );
+        }
+        chapter = locked;
+        // 状态门禁仍落 service 层（不变量守卫不依赖前端只渲染入口按钮，#14/#15 教训）：仅 USER_REVIEW / APPROVED 可编辑草稿。
         if (chapter.status !== "USER_REVIEW" && chapter.status !== "APPROVED") {
           throw new DomainError("chapter.edit_not_allowed", {
             params: { chapter_id: command.chapterId, status: chapter.status }
