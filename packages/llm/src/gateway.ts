@@ -1,0 +1,508 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：实现 M1 LLM Gateway 的 observer 流、单次重试、attempt 规划与计量闭环。
+ */
+
+import type {
+  ErrorParams,
+  LlmProviderFamily,
+  LlmStreamErrorCode,
+  TaskKind,
+  UUIDv7
+} from "@narrative-maestro/shared";
+import { createUuidV7 } from "@narrative-maestro/shared";
+
+import type {
+  LlmMessage,
+  LlmProvider,
+  LlmProviderStreamDelta,
+  MeteredLlmCallInput,
+  MeteredLlmCallResult,
+  MeteringContext,
+  ModelId,
+  ProviderAttemptReason,
+  ProviderId
+} from "./contract.ts";
+import {
+  AttributionError,
+  MeteringWriteError,
+  ProviderAttemptError,
+  meteredLlmStream,
+  type MeteredLlmCallDeps
+} from "./metered-call.ts";
+import { LlmProviderError } from "./provider-error.ts";
+
+const MAX_WIRE_TEXT_CHARACTERS = 8_000;
+const MAX_M1_ATTEMPTS = 2;
+const MAX_M1_RETRY_AFTER_MS = 5_000;
+const DEFAULT_RETRY_DELAY_MS = 1_000;
+
+export interface LlmGatewayRequest {
+  readonly taskId: UUIDv7;
+  readonly taskKind: TaskKind;
+  readonly messages: readonly LlmMessage[];
+  readonly budgetTokens: number;
+  readonly traceId: UUIDv7;
+  readonly model?: ModelId;
+  readonly isByok?: boolean;
+}
+
+export interface LlmGatewayRoute {
+  readonly providerId: ProviderId;
+  readonly providerFamily: LlmProviderFamily;
+  readonly defaultModel: ModelId;
+}
+
+export type LlmGatewayStreamEvent =
+  | {
+      readonly type: "content";
+      readonly text: string;
+      readonly contentOffset: number;
+    }
+  | {
+      readonly type: "thinking";
+      readonly text: string;
+      readonly redacted: boolean;
+    }
+  | {
+      readonly type: "progress";
+      readonly stage: "calling_provider" | "streaming";
+      readonly attemptNo: number;
+    }
+  | {
+      readonly type: "usage";
+      readonly providerFamily: LlmProviderFamily;
+      readonly attempt: MeteredLlmCallResult;
+    };
+
+export interface LlmGatewayStreamObserver {
+  onEvent(event: Readonly<LlmGatewayStreamEvent>): void | Promise<void>;
+}
+
+export interface LlmGatewayAttemptLog {
+  readonly callId: UUIDv7;
+  readonly attemptNo: number;
+  readonly reason: ProviderAttemptReason;
+  readonly providerId: ProviderId;
+  readonly model: ModelId;
+  readonly startedAt: string;
+  readonly endedAt: string;
+  readonly outcome: "succeeded" | "failed" | "partial_failed" | "retriable_error";
+  readonly errorCode: LlmStreamErrorCode | null;
+  readonly usageEventId: UUIDv7 | null;
+}
+
+export interface LlmGatewayStreamResult {
+  readonly content: string;
+  readonly finalAttempt: MeteredLlmCallResult;
+  readonly attempts: readonly LlmGatewayAttemptLog[];
+  readonly usageEventIds: readonly UUIDv7[];
+}
+
+export interface LlmGatewayCallOptions {
+  readonly executionSignal?: AbortSignal;
+}
+
+export interface LlmGatewayDeps {
+  readonly providers: ReadonlyMap<ProviderId, LlmProvider>;
+  readonly resolveRoute: (request: Readonly<LlmGatewayRequest>) => LlmGatewayRoute;
+  readonly metering: Omit<MeteredLlmCallDeps, "provider">;
+  readonly createCallId?: () => UUIDv7;
+  readonly sleep?: (milliseconds: number, signal?: AbortSignal) => Promise<void>;
+  readonly onObserverError?: (error: unknown) => void | Promise<void>;
+}
+
+export class LlmGatewayError extends Error {
+  readonly code: LlmStreamErrorCode;
+  readonly retryable: boolean;
+  readonly params: ErrorParams;
+  readonly attempts: readonly LlmGatewayAttemptLog[];
+  readonly usageEventIds: readonly UUIDv7[];
+
+  constructor(
+    message: string,
+    options: {
+      readonly code: LlmStreamErrorCode;
+      readonly retryable: boolean;
+      readonly params?: ErrorParams;
+      readonly attempts?: readonly LlmGatewayAttemptLog[];
+      readonly usageEventIds?: readonly UUIDv7[];
+      readonly cause?: unknown;
+    }
+  ) {
+    super(message, options.cause === undefined ? undefined : { cause: options.cause });
+    this.name = "LlmGatewayError";
+    this.code = options.code;
+    this.retryable = options.retryable;
+    this.params = options.params ?? {};
+    this.attempts = options.attempts ?? [];
+    this.usageEventIds = options.usageEventIds ?? [];
+  }
+}
+
+function splitWireText(text: string): readonly string[] {
+  const parts: string[] = [];
+  let offset = 0;
+  while (offset < text.length) {
+    let end = Math.min(text.length, offset + MAX_WIRE_TEXT_CHARACTERS);
+    const lastCodeUnit = text.charCodeAt(end - 1);
+    const nextCodeUnit = end < text.length ? text.charCodeAt(end) : 0;
+    // 不在 UTF-16 surrogate pair 中间切开；否则单个 JSON chunk 会携带孤立代理项。
+    if (
+      end < text.length &&
+      lastCodeUnit >= 0xd800 &&
+      lastCodeUnit <= 0xdbff &&
+      nextCodeUnit >= 0xdc00 &&
+      nextCodeUnit <= 0xdfff
+    ) {
+      end -= 1;
+    }
+    parts.push(text.slice(offset, end));
+    offset = end;
+  }
+  return parts;
+}
+
+function defaultSleep(milliseconds: number, signal?: AbortSignal): Promise<void> {
+  const rejectionFor = (target: AbortSignal): Error =>
+    target.reason instanceof Error
+      ? target.reason
+      : new Error("LLM retry 等待被取消", { cause: target.reason });
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted === true) {
+      reject(rejectionFor(signal));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, milliseconds);
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      reject(signal === undefined ? new Error("LLM retry 等待被取消") : rejectionFor(signal));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function toIso(date: Date): string {
+  return date.toISOString();
+}
+
+function isAborted(signal?: AbortSignal): boolean {
+  return signal?.aborted === true;
+}
+
+function isM1RetryableCode(code: LlmStreamErrorCode): boolean {
+  return code === "llm.network_error" || code === "llm.provider_timeout" || code === "llm.rate_limited";
+}
+
+function retryDelay(error: Readonly<LlmProviderError>): number | null {
+  if (error.code !== "llm.rate_limited") return DEFAULT_RETRY_DELAY_MS;
+  if (error.retryAfterMs === null) return DEFAULT_RETRY_DELAY_MS;
+  if (!Number.isSafeInteger(error.retryAfterMs) || error.retryAfterMs < 0) return null;
+  return error.retryAfterMs <= MAX_M1_RETRY_AFTER_MS ? error.retryAfterMs : null;
+}
+
+function memoizeMeteringResolvers(
+  deps: Omit<MeteredLlmCallDeps, "provider">
+): Omit<MeteredLlmCallDeps, "provider"> {
+  const chapterResolver = deps.resolveChapterProjectId;
+  const timezoneResolver = deps.resolveUserTimezone;
+  let chapterResolution: ReturnType<NonNullable<typeof deps.resolveChapterProjectId>> | undefined;
+  let timezoneResolution: ReturnType<NonNullable<typeof deps.resolveUserTimezone>> | undefined;
+
+  return {
+    ...deps,
+    ...(chapterResolver === undefined
+      ? {}
+      : {
+          resolveChapterProjectId: (ctx, chapterId) => {
+            chapterResolution ??= chapterResolver(ctx, chapterId);
+            return chapterResolution;
+          }
+        }),
+    ...(timezoneResolver === undefined
+      ? {}
+      : {
+          resolveUserTimezone: (ctx) => {
+            timezoneResolution ??= timezoneResolver(ctx);
+            return timezoneResolution;
+          }
+        })
+  };
+}
+
+export class LlmGateway {
+  readonly #deps: LlmGatewayDeps;
+
+  constructor(deps: Readonly<LlmGatewayDeps>) {
+    this.#deps = deps;
+  }
+
+  async callStream(
+    meterCtx: Readonly<MeteringContext>,
+    request: Readonly<LlmGatewayRequest>,
+    observer: Readonly<LlmGatewayStreamObserver>,
+    options?: Readonly<LlmGatewayCallOptions>
+  ): Promise<LlmGatewayStreamResult> {
+    const route = this.#deps.resolveRoute(request);
+    const provider = this.#deps.providers.get(route.providerId);
+    if (provider === undefined) {
+      throw new LlmGatewayError("路由指向未注册 provider", {
+        code: "llm.provider_unsupported",
+        retryable: false,
+        params: { provider_id: route.providerId }
+      });
+    }
+
+    const modelRequested = request.model ?? route.defaultModel;
+    const modelUsed = modelRequested;
+    const attempts: LlmGatewayAttemptLog[] = [];
+    const usageEventIds: UUIDv7[] = [];
+    const metering = memoizeMeteringResolvers(this.#deps.metering);
+    const createCallId = this.#deps.createCallId ?? createUuidV7;
+    const sleep = this.#deps.sleep ?? defaultSleep;
+    let observerAttached = true;
+    let contentOffset = 0;
+
+    const emit = async (event: Readonly<LlmGatewayStreamEvent>): Promise<void> => {
+      if (!observerAttached) return;
+      try {
+        await observer.onEvent(event);
+      } catch (error) {
+        observerAttached = false;
+        if (this.#deps.onObserverError !== undefined) {
+          try {
+            await this.#deps.onObserverError(error);
+          } catch {
+            // 观测回调失败不能反向取消 provider；原 observer 错误已完成 detach。
+          }
+        }
+      }
+    };
+
+    for (let attemptNo = 1; attemptNo <= MAX_M1_ATTEMPTS; attemptNo += 1) {
+      if (isAborted(options?.executionSignal)) {
+        throw new LlmGatewayError("LLM 任务在外呼前被取消", {
+          code: "llm.cancelled",
+          retryable: false,
+          attempts,
+          usageEventIds
+        });
+      }
+
+      const callId = createCallId();
+      const reason: ProviderAttemptReason = attemptNo === 1 ? "primary" : "retry";
+      const startedAt = toIso(this.#deps.metering.clock.now());
+      let hasSemanticOutput = false;
+      const readHasSemanticOutput = (): boolean => hasSemanticOutput;
+      let emittedStreamingProgress = false;
+      await emit({ type: "progress", stage: "calling_provider", attemptNo });
+
+      const input: MeteredLlmCallInput = {
+        taskId: request.taskId,
+        taskKind: request.taskKind,
+        modelRequested,
+        attempt: { callId, attemptNo, reason, model: modelUsed, providerId: route.providerId },
+        messages: request.messages,
+        budgetTokens: request.budgetTokens,
+        traceId: request.traceId,
+        ...(request.isByok === undefined ? {} : { isByok: request.isByok })
+      };
+
+      const providerObserver = {
+        onDelta: async (delta: Readonly<LlmProviderStreamDelta>): Promise<void> => {
+          if (delta.text.length === 0) return;
+          hasSemanticOutput = true;
+          if (!emittedStreamingProgress) {
+            emittedStreamingProgress = true;
+            await emit({ type: "progress", stage: "streaming", attemptNo });
+          }
+          for (const part of splitWireText(delta.text)) {
+            if (delta.type === "content") {
+              contentOffset += part.length;
+              await emit({ type: "content", text: part, contentOffset });
+            } else {
+              await emit({ type: "thinking", text: part, redacted: delta.redacted });
+            }
+          }
+        }
+      } as const;
+
+      try {
+        const deps: MeteredLlmCallDeps = { ...metering, provider };
+        const result =
+          options?.executionSignal === undefined
+            ? await meteredLlmStream(deps, meterCtx, input, providerObserver)
+            : await meteredLlmStream(deps, meterCtx, input, providerObserver, {
+                signal: options.executionSignal
+              });
+        usageEventIds.push(result.usageEventId);
+        await emit({ type: "usage", providerFamily: route.providerFamily, attempt: result });
+
+        const endedAt = toIso(this.#deps.metering.clock.now());
+        if (result.status === "succeeded") {
+          attempts.push({
+            callId,
+            attemptNo,
+            reason,
+            providerId: route.providerId,
+            model: modelUsed,
+            startedAt,
+            endedAt,
+            outcome: "succeeded",
+            errorCode: null,
+            usageEventId: result.usageEventId
+          });
+          return {
+            content: result.content,
+            finalAttempt: result,
+            attempts,
+            usageEventIds
+          };
+        }
+
+        const code = result.errorCode ?? "llm.provider_protocol_error";
+        const canRetry = attemptNo < MAX_M1_ATTEMPTS && !readHasSemanticOutput() && isM1RetryableCode(code);
+        attempts.push({
+          callId,
+          attemptNo,
+          reason,
+          providerId: route.providerId,
+          model: modelUsed,
+          startedAt,
+          endedAt,
+          outcome: canRetry ? "retriable_error" : result.status,
+          errorCode: code,
+          usageEventId: result.usageEventId
+        });
+        if (!canRetry) {
+          throw new LlmGatewayError("provider attempt 以失败终态结束", {
+            code,
+            retryable: isM1RetryableCode(code),
+            params: { provider_id: route.providerId },
+            attempts,
+            usageEventIds
+          });
+        }
+        try {
+          await sleep(DEFAULT_RETRY_DELAY_MS, options?.executionSignal);
+        } catch (sleepError) {
+          throw new LlmGatewayError("LLM retry 等待被取消", {
+            code: "llm.cancelled",
+            retryable: false,
+            attempts,
+            usageEventIds,
+            cause: sleepError
+          });
+        }
+        continue;
+      } catch (error) {
+        if (error instanceof LlmGatewayError) throw error;
+
+        const endedAt = toIso(this.#deps.metering.clock.now());
+        if (isAborted(options?.executionSignal)) {
+          attempts.push({
+            callId,
+            attemptNo,
+            reason,
+            providerId: route.providerId,
+            model: modelUsed,
+            startedAt,
+            endedAt,
+            outcome: readHasSemanticOutput() ? "partial_failed" : "failed",
+            errorCode: "llm.cancelled",
+            usageEventId: null
+          });
+          throw new LlmGatewayError("LLM 任务执行层已取消 provider attempt", {
+            code: "llm.cancelled",
+            retryable: false,
+            attempts,
+            usageEventIds,
+            cause: error
+          });
+        }
+        if (error instanceof LlmProviderError) {
+          const delay = retryDelay(error);
+          const canRetry =
+            attemptNo < MAX_M1_ATTEMPTS &&
+            !readHasSemanticOutput() &&
+            error.retryable &&
+            isM1RetryableCode(error.code) &&
+            delay !== null;
+          attempts.push({
+            callId,
+            attemptNo,
+            reason,
+            providerId: route.providerId,
+            model: modelUsed,
+            startedAt,
+            endedAt,
+            outcome: canRetry ? "retriable_error" : readHasSemanticOutput() ? "partial_failed" : "failed",
+            errorCode: error.code,
+            usageEventId: null
+          });
+          if (canRetry) {
+            try {
+              await sleep(delay, options?.executionSignal);
+            } catch (sleepError) {
+              throw new LlmGatewayError("LLM retry 等待被取消", {
+                code: "llm.cancelled",
+                retryable: false,
+                attempts,
+                usageEventIds,
+                cause: sleepError
+              });
+            }
+            continue;
+          }
+          throw new LlmGatewayError("provider 流式调用失败", {
+            code: error.code,
+            retryable: error.retryable,
+            params: error.params,
+            attempts,
+            usageEventIds,
+            cause: error
+          });
+        }
+
+        const code: LlmStreamErrorCode =
+          error instanceof MeteringWriteError
+            ? "llm.metering_write_failed"
+            : error instanceof AttributionError || error instanceof ProviderAttemptError
+              ? "llm.provider_protocol_error"
+              : "llm.provider_error";
+        attempts.push({
+          callId,
+          attemptNo,
+          reason,
+          providerId: route.providerId,
+          model: modelUsed,
+          startedAt,
+          endedAt,
+          outcome: readHasSemanticOutput() ? "partial_failed" : "failed",
+          errorCode: code,
+          usageEventId: null
+        });
+        throw new LlmGatewayError("LLM Gateway 内部边界失败", {
+          code,
+          retryable: false,
+          params: { provider_id: route.providerId },
+          attempts,
+          usageEventIds,
+          cause: error
+        });
+      }
+    }
+
+    throw new LlmGatewayError("LLM Gateway attempt 上限耗尽", {
+      code: "llm.provider_error",
+      retryable: false,
+      attempts,
+      usageEventIds
+    });
+  }
+}

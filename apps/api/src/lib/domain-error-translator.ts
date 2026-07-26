@@ -18,9 +18,9 @@
  */
 import { CONFLICT_ERROR_CODES } from "@narrative-maestro/shared";
 import type { ConflictErrorCode } from "@narrative-maestro/shared";
-import { ConflictDomainError, DomainError } from "@narrative-maestro/core";
+import { ConflictDomainError, ContentSafetyDomainError, DomainError } from "@narrative-maestro/core";
 
-import { AppError, ConflictError } from "./app-error.ts";
+import { AppError, ConflictError, ContentSafetyError } from "./app-error.ts";
 
 const conflictErrorCodes: ReadonlySet<string> = new Set(CONFLICT_ERROR_CODES);
 
@@ -29,6 +29,15 @@ function isConflictDomainError(err: DomainError): err is ConflictDomainError<Con
 }
 
 export function translateDomainError(err: DomainError): AppError {
+  if (err instanceof ContentSafetyDomainError) {
+    // err.code 已收窄到内容安全子集（blocked / revert_blocked）：透传给 ContentSafetyError 以驱动前端引导分流（#99）。
+    return new ContentSafetyError(err.code, err.blockedTerms, {
+      params: err.params,
+      httpStatus: err.httpStatus,
+      logMessage: err.message,
+      cause: err
+    });
+  }
   if (isConflictDomainError(err)) {
     return new ConflictError(err.code, err.current, {
       params: err.params,

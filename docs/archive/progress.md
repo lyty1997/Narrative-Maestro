@@ -3182,15 +3182,134 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 
 **边界**：测试只创建并清理随机临时数据库，不对开发业务库执行全链 rollback，不访问生产库、真实账户、隐私或资金。GitHub issue 在提交、推送且 dev CI 验收通过前保持打开。
 
-### 2026-07-26 | main Dependabot 告警清零 hotfix
+### 2026-07-18 | #17 LLM Gateway 流式计量接口落地
 
-**完成内容**：针对默认分支 `main` 新启用后发现的 24 条 Dependabot 告警，从发布分支单独重建聚合安全修复，不带入 `dev` 上尚未发布的功能开发。升级 Next.js、Auth.js、Hono Node adapter，并以父级限定的 pnpm override 修复 Next.js 所带 PostCSS / Sharp、minimatch 所带 brace-expansion、Ajv 所带 fast-uri；`next-auth` 更新同时收敛易受影响的 `@auth/core` 与 `uuid` 链。
+**完成内容**：按已确认的流式计量设计完成 transport-neutral `callStream(request, observer)`：Gateway 持有并持续消费 provider 流，客户端断开只分离 observer，不取消上游计量；终态 Promise 在准确 usage 写入不可变 ledger 后才返回 `usage_event_ids`。每个物理 attempt 使用独立 `call_id`、provider/model 与计量流水，M1 只允许在尚未输出 content/thinking 时对网络、超时或短 `Retry-After` 限流重试一次，语义输出后失败不重试。HTTP/Writer mapper 统一生成单调 sequence、稳定错误码与唯一 `done` 终帧，并强制成功终态至少关联一条 succeeded usage。
 
-**esbuild 根因**：最后一条 moderate 告警来自最新版 `drizzle-kit@0.31.10` 仍依赖的废弃链 `@esbuild-kit/esm-loader → @esbuild-kit/core-utils@3.3.2 → esbuild@0.18.20`。项目保留既定 Drizzle 工具边界，并只把这个精确父版本定向覆盖到仓库已在使用的安全版 `esbuild@0.25.12`；不做全局 esbuild 强制覆盖。通过该 `core-utils` 的真实 `transformSync` 路径编译 `drizzle.config.ts`，验证跨版本覆盖仍可执行；待 Drizzle Kit 移除废弃 loader 或升级该父包后删除 override。
+**Provider 与防御边界**：新增 mock 与 DeepSeek OpenAI-compatible streaming adapter；DeepSeek 请求强制 terminal usage，严格解析 UTF-8/SSE、限制行与事件尺寸，校验响应 model/request id、terminal usage 位置、token 算术及 cache hit/miss 拆分，成功缺 usage 或协议漂移均 fail closed。timeout、reader、AbortSignal 和 response body 资源在所有终态释放；本轮未调用真实 DeepSeek，也未读取或写入真实 API key。
 
-**验证**：基于 `main` 独立生成 lockfile，确认 24 条公告涉及的 10 个 package 均不再落入 GitHub 给出的 vulnerable range；本地执行 frozen install、`pnpm verify`、`core-utils transformSync` 配置编译 smoke、集成测试、真实 PostgreSQL / Gitea 测试、生产构建与 `git diff --check`。远端 CI 将执行 OSV 扫描，Dependabot 告警关闭状态待 hotfix PR 合并后复核。
+**测试护栏**：新增 adapter、Gateway、SSE wire mapper 与计量集成回归，覆盖流中断、超时清理、错误重试边界、observer detach、ledger 失败、stream/terminal 内容不一致、大 chunk Unicode 安全切片、usage 先落账后发帧及终态不变量。
 
-**边界**：仅改变依赖版本和锁文件，不改变产品范围、架构、接口、状态机、数据模型或错误码；不读取或写入生产数据、真实账户、隐私或资金。
+**验证**：定向 LLM 测试 4 files / 50 tests 通过；`pnpm verify` 全绿（文档链接、裸 NUL、Prettier、TypeScript、ESLint，完整 Vitest 30 files / 370 tests）；`pnpm test:db` 真 PostgreSQL + 本地测试依赖 10 files / 167 tests 全绿；`pnpm build` 完成 API typecheck 与 Next.js production build；未调用真实 LLM provider。
+
+**边界 / 遗留**：Writer / Agent 将 logical aggregate 写入 `llm.stream_completed` / `llm.error_occurred` 的业务接线仍归对应 Track B 任务；M3 五层路由、跨 provider 降级、切片与用户介入不提前进入 M1。当前改动尚未提交、推送或关闭 #17，任务在合并主干并通过远端 CI 前保持 `[→]`。
+
+### 2026-07-18 | Issue 子任务拆解与批量推进规则
+
+**完成内容**：扩充 `codex-rules/rules/issue-workflow.md`，把复杂任务的标准颗粒度固定为“一个主要不变量 + 一套独立验收证据”，要求每个子任务写明范围 / 非范围、`blocked-by / blocks`、正常与反例证据、实际关闭证据；删除旧的按模块数量机械拆分口径，改为按真相源、状态机、事务边界、fixture、可独立失败 / 回滚能力判断是否继续拆分。
+
+**批量执行与交接**：父任务设计和拆解经确认后，主执行者按真实依赖顺序自主推进，不再要求逐项重复确认；每个子任务完成后记录不变量、稳定失败形态、接口 / 数据 / 事务变化、验收命令、偏差风险与下游禁止重新解释的约束。跨会话时依靠持久化真相源和交接摘要恢复，并在下一项启动时只定向重载直接相关上下文。同步明确 subagent 只承担边界独立的复核或实现，主执行者仍对共享契约、diff、独立验收与父 issue 最短集成链负责。
+
+**验证**：`pnpm check:docs` 通过（扫描 35 份 Markdown，无悬空引用）；`git diff --check` 通过。
+
+**边界**：仅修改项目工程规则、索引与进度台账，不改变产品设计、生产代码、接口、数据模型或外部状态；未执行 push 或其他远端写操作。
+
+### 2026-07-18 | ContentSafetyService 与发布 L3 合规门禁
+
+**完成内容**：实现由版本化 YAML 驱动、启动时严格校验的 `ContentSafetyService`，文件加载器与内存工厂共享非空、字段、重复项和 PostgreSQL 文本安全边界，禁止空表静默放行；使用 Aho-Corasick 单遍扫描草稿正文，并统一以 UTF-16 半开区间返回命中位置。新增共享结果与专用 422 错误契约；发布链路在任何 Gitea 调用前执行合规检查，命中时冻结 `failed_final` 幂等快照，同 key 重放返回完全相同的 `blocked_terms`，不会创建 commit、revision 或 version。适配器返回畸形结果时 fail closed 为终态 `system.unknown` 500，避免可重试死循环。
+
+**事务与审计边界**：幂等 UoW 新增窄化的 `onFinalFailure` 钩子，仅在当前请求成功把 `processing` CAS 为 `failed_final` 后、同一 PostgreSQL 事务内追加 `content_safety.blocked`；重放、retryable、既有终态和 tx2 歧义成功均不会重复或误写事件。EventStore 只记录来源、最高严重度和 `SHA-256(term) + category + severity + occurrence_count` 汇总，不保存命中明文、草稿正文或位置。
+
+**验证**：Content Safety 与 API 定向回归 2 files / 114 tests 通过；`pnpm verify` 全绿（31 files / 384 tests，含文档链接、裸 NUL、Prettier、TypeScript、ESLint 与完整 Vitest）；`pnpm test:db` 在真 PostgreSQL及配置启用的本地 Gitea 环境全绿（10 files / 169 tests），覆盖 422 首次请求与精确重放、零 Gitea 副作用、业务行不变和单条脱敏审计事件；`pnpm build` 完成 API typecheck 与 Next.js production build。17,500 UTF-16 code units / 38 词本地 warm benchmark 平均 0.903 ms，满足既定 5 ms 门槛。
+
+**边界 / 遗留**：未调用生产接口、真实 LLM 或真实账户，也未接触资金与隐私数据。该实现消除了 #19 验收所依赖的 Content Safety 缺口，但 #19 的草稿 PATCH 主功能仍须按其独立验收项实现；本轮不关闭 #19，改动尚未提交或推送。
+
+### 2026-07-19 | Issue 树形拆解与调试记录归档规则
+
+**完成内容**：扩充 `codex-rules/rules/issue-workflow.md`，允许复杂任务递归拆成父 / 子 Issue 树，并要求需要独立验收、跨会话协作或持续调试的子任务创建独立 issue、挂到直接父节点。规则明确父子关系只表达范围归属，执行顺序仍由 `blocks / blocked-by` 单独表达；叶子节点继续遵守“一个主要不变量 + 一套独立验收证据”的颗粒度。
+
+**记录与关闭边界**：要求调试输入、基准环境、排查命令、脱敏日志、已排除假设和根因结论按时间归档到最近的问题节点，跨节点决议归档到共同父节点及相应真相源。节点移动时必须保留关系与历史去向；父 issue 只有在全部后代闭环、最短集成链通过且必要调试 / 关闭证据已归档后才能关闭。
+
+**验证**：`pnpm check:docs` 通过（扫描 35 份 Markdown，无悬空引用）；`git diff --check` 通过。
+
+**边界**：仅修改工程执行规则与进度台账，不改变产品设计、生产代码、接口、数据模型或外部状态。
+
+### 2026-07-19 | 内容安全可达缺陷簇 #98 / #99 / #100 闭环
+
+**背景**：承 2026-07-19 代码审查双视角复核（tracker #72），落地 A 组三条**可达**内容安全缺陷（B 组 7 条仍挂 #17/#19 作接线前置项）。
+
+**完成内容**：
+- **#99**（`c35b1cc` fix(api)）revert 回退历史版本补 L3 内容安全门禁：externalEffect 取到目标正文后、任何 Gitea 写之前 `check(target.content,"commit")`，命中 commit 前终止（零副作用）。决策 (b) 用专属 `content_safety.revert_blocked`（≠ publish `content_safety.blocked`）驱动前端"改选其他版本/从当前正文重编发布"引导；两码单源 `CONTENT_SAFETY_ERROR_CODES`、冻结体 schema 放宽枚举、response 重放按集合识别；publish/revert 脱敏审计收敛单源 `buildContentSafetyAudit`（publish 同步去重）。
+- **#98**（`f4dc2a5` fix(api)）匹配前归一化抗规避：词表/正文统一段级 NFKC（starter+组合记号整体重组 NFD）+ 剥零宽/不可见字符 + 段对齐偏移映射（positions 回指归一化前原文、非规避纯中文退化恒等）；term 归一化空则 fail-loud。
+- **#100**（`f4dc2a5`，随 #98 合并）scan 改 Map 惰性分配 + 只遍历命中项，去除全词表分配与重扫。
+
+**验证**：core 16 用例（含零宽/全角/NFD/空词/精确位置 evasion）+ 门禁 `pnpm verify` 全绿（31 files / 389 tests）+ `pnpm test:db` 全绿（10 files / 170 tests，publish 精确位置与 revert 拦截均回归）；dev CI `29673423236` 三 job（typecheck-lint-test / dev-services-migration / 依赖审计）success。三 issue 贴证据关闭 + #72 tracker 更新。
+
+**真相源**：`content-safety.md` §1/§2/§3、`m1-api-contract.md` §9/§2.2b、`chapter-publish-spec.md` §1/§3.2/§6。
+
+**边界 / 遗留**：前端 i18n `zh-CN.ts` revert 专属引导文案顺延至前端 i18n 落地（后端 `error_code` 契约已就位）；未触及生产接口 / 真实 LLM / 资金隐私。两 commit 分批入 origin/dev。
+
+### 2026-07-19 | #19 章节状态机 + L2 草稿保存端点闭环（M1.A.09）
+
+**背景**：先设计 / API 对齐经用户确认（四决策）→ 改真相源文档 → 编码。#19 依赖的状态机基建（`ALLOWED_CHAPTER_TRANSITIONS` / `chapterTransitionAllowed` / `applySubmitForReview` / `draft_substate`）在 A.05/A.08/A.11 已就位；本轮补齐缺口 `PATCH /api/v1/chapters/{id}/draft` + `draft_revision` 冲突 + 状态门禁 + F4 命中位置上限。
+
+**四决策（用户拍板）**：① L2 草稿**不扫内容安全**（只 L3 publish/revert commit hook 扫）→ draft 端点错误面移除 `content_safety.blocked`；② **F4** positions `.max(100)`（截断正文序前 100，`ok=false` / count / severity 不变）；③ `chapter.draft_autosaved` 事件**延后**（本轮只落持久化）；④ 状态门禁 `{USER_REVIEW, APPROVED}` 落 **service 层**（不变量守卫不依赖前端渲染入口）→ `chapter.edit_not_allowed(422)`；`client_updated_at` schema 校验但不入 command（`draft_revision` 才是并发权威锁）。
+
+**完成内容**：
+- **F4（`1585432` fix(api)）**：`MAX_POSITIONS_PER_TERM=100` 单源 `packages/shared`（`ContentSafetyPositionSchema` 数组 `.max(100)`）+ core `content-safety-service` scan 每 term 满 100 停止收集偏移；`scan` 直接构造 `ContentSafetyResult` 不过 schema，消费方 `parseContentSafetyResult` 才校验 → 截断阈值与 schema 上限必须同源，否则 >100 命中被 fail-closed 拒。
+- **saveDraft（`b7d96fb` feat(api)）**：`SaveDraftCommand` → `ChapterService.saveDraft`（`withTenantTransaction` 非幂等）：可见性 / 归属守卫 → 状态门禁 → `repo.saveDraft` 捕获 `DraftRevisionConflictError` **同一事务内重读**构造带 `current` 的 `chapter.draft_revision_conflict(409)`（`chapterWriteInvariant` 守卫锁值仍匹配的实现损坏）；不能用 `translateRepositoryConflict`（其 `domainCode` 类型层禁传 ConflictErrorCode）。wire `draftSaveResultToResource`（`sync_status:"saved_to_l2"`）+ route `PATCH /:chapterId/draft`。基建（`DraftPatchRequest/Response` schema、CSRF 覆盖非安全方法、body-limit `draft` 档、repo `saveDraft` bump `draft_revision`）早已就位。
+
+**验证**：门禁 `pnpm verify` 全绿（31 files / 393 tests，含 +2 F4 单测）+ `pnpm test:db` 全绿（10 files / 178 tests，+8 saveDraft 集成：幸福路径 / APPROVED / 状态门禁 ×3 / 锁冲突带 current / **L2 不扫回归**含黑名单词草稿仍保存 / not_found）+ 2 HTTP（200 响应映射验 `client_updated_at` 不透传 / CSRF 缺失 403 `auth.csrf_invalid`）。分两批 commit rebase 到 Dependabot（#95/#96/#97）之上入 origin/dev，CI `29683495766` 三 job success。
+
+**真相源**：`m1-api-contract.md` §2.2b（positions 上限）+ §7.5（draft 错误面移除 `content_safety.blocked` / L2 不扫理由 / 后端 service 层状态门禁）；`content-safety.md` §1（positions 上限）+ 编辑器应用时机（PATCH /draft 端点不扫）。
+
+**边界 / 遗留**：`draft_autosaved` EventStore 事件顺延；未触及生产接口 / 真实 LLM / 资金隐私。
+
+### 2026-07-19 | #17 LLM Gateway 装配点 + 真 PG 计量证据（DoD 忠实收口，保持 open）
+
+**背景**：承 2026-07-18「#17 LLM Gateway 流式计量接口落地」（网关内核 `63f4098` 已就位）与 2026-07-19 代码审查复核「LlmGateway 生产零实例化」的 latent 结论。本轮按方案 A（DoD 忠实收口）补齐 #17 DoD 剩余缺口——「出输入输出证据」+「生产可实例化」，**不并入**完整 Writer `/generate` 端点（其依赖尚未建成的 Valkey streaming 租约 / 配额执行拦截 #38 / 上下文装配，属独立 Writer 切片）。三档范围（A DoD 忠实 / B +dev 直连端点 / C 全量 Writer）经用户确认选 A。
+
+**完成内容**：
+- **env loader（`63e1df6` feat(llm)）**：`packages/llm/src/env.ts` `loadLlmConfigFromEnv` 在系统边界 zod 校验 `DEEPSEEK_API_KEY`（**可选**，缺则 `deepseek=null` 不 fail-fast，对齐「key 未就绪先用 mock 开工」）/ base URL（`.refine` 校 http(s)，复用 gitea idiom）/ timeout / 默认模型；pricing **不入** loader（官方定价配置数据由组合根注入，`cost.ts` 不内置假价）；canonical 模型 `deepseek-v4-flash`（spec §10 单源）。
+- **装配工厂（`63e1df6`）**：`gateway-factory.ts` `createLlmGateway` 是 Gateway **唯一装配点**——注册 provider、钉死 M1 极简路由、注入计量依赖；DeepSeek 有 key 优先、`mockProvider?` 兜底（dev/test）、两者皆无**装配期 fail-fast**（不静默降级到假流）；**暂不塞 container**（无消费者不建死单例，Writer 接线时再消费）。
+- **真 PG 计量证据（`2050dc9` test(llm)）**：`tests/db-integration/llm-gateway-metering.test.ts` 用 mock provider + 真 `withTenantTransaction` 跑通 `callStream → WriterSseMapper 严格递增 SSE → meteredLlmStream 落 llm_usage_events`，回读校验；①幸福路径成本 322（input100×2 + output20×6 + cacheHit10×0.1×2）+ 事件序列；②retry 首 attempt `llm.rate_limited` 无输出→重试成功，两条 usage 都落库（失败也记账，成本 [200,322]）。
+- **DeepSeek 真 key smoke（`2050dc9`）**：`tests/llm/deepseek-smoke.test.ts` key-gated（`LLM_DEEPSEEK_SMOKE=1` + `DEEPSEEK_API_KEY`）默认跳过、CI 不触网；W1 到 key 手跑贴证据。
+
+**验证**：门禁 `pnpm verify` 全绿（393 passed + 1 skipped，skip = deepseek-smoke）+ `pnpm test:db` 全绿（11 files / 180 tests，178 → +2 计量集成）；分两批入 origin/dev，dev CI `29692127474` 三 job（依赖审计 / typecheck-lint-test / dev-services-migration）success。
+
+**真相源**：`docs/backend/services/llm-gateway-spec.md §10`（M1 配置装配：配置源 `loadLlmConfigFromEnv` / 单一装配点 `createLlmGateway` / pricing 组合根注入）；`.env.example`（`DEEPSEEK_*` 段 + 四个 zod loader 清单）。
+
+**边界 / 遗留**：**#17 保持 open**——唯一遗留是 DeepSeek 真实端点的端到端证据（等运维 W1 key 跑 smoke），本 issue 早已预期「端到端联调等真 key」，key 就绪跑绿贴证据即可 close；`implementation-plan.md` A.12 相应保持未勾。完整 Writer `/generate`（状态机迁移 / Gitea 提交草稿 / 配额执行拦截 / 四类事件）另开 Writer 切片 issue。未调用真实 LLM / 真实账户 / 资金隐私。
+
+### 2026-07-20 | LLM 环境配置审查缺陷修复
+
+**完成内容**：修复 `LLM_DEFAULT_MODEL` 只参与路由、未同步 provider `contextLimits` 的接线遗漏；M1 canonical id 与真实 wire id 现在共享同一集中维护的容量元数据，`deepseek-chat` 等已配置覆盖不会再于外呼前误报 `llm.provider_unsupported`。同时在导出的 Zod 字段 schema 内将 trim 后为空的可选 `DEEPSEEK_API_KEY` 归一化为未配置，使 `.env.example` 的 `DEEPSEEK_API_KEY=` 正确得到 `deepseek=null`；非空 key 仍 trim，其他非法类型继续 fail closed。
+
+**测试护栏**：新增 `tests/llm/env.test.ts`，覆盖 key 缺失、空串、纯空白、非空值 trim，以及真实 wire 模型容量随 loader 进入 provider 并实际到达 mock fetch 边界；测试在修复前精确复现两类失败，修复后定向 LLM 套件 15 passed、真实网络 smoke 1 skipped。
+
+**验证**：`pnpm verify` 全绿（33 files / 398 passed + 1 skipped；文档链接、裸 NUL、Prettier、TypeScript、ESLint、完整 Vitest 均通过）。首次沙箱内验证因 `check:nul` 启动只读 Git 子进程报 `spawnSync git EPERM`，按失败处理规则获批在沙箱外重跑后通过。
+
+**边界**：仅恢复既有 LLM 配置契约，不新增环境变量、provider、模型家族或错误码，不调用真实 DeepSeek，不读取真实 key，不修改范围、架构、状态机、数据模型或公开接口。
+
+### 2026-07-26 | 合并后新发依赖安全公告修复
+
+**背景**：#104 / #105 的 PR 检查完成后，依赖链对应的 high / critical 公告才发布或进入 OSV，导致合并后的 `dev` 依赖审计变红；两次常规升级没有引入这些公告，#106 的开发工具周更也不能修复生产依赖链。
+
+**完成内容**：直接升级 Next.js `16.2.12`、next-auth `4.24.15`、`@auth/drizzle-adapter` `1.11.3`（传递收敛 `@auth/core` `0.41.3`）；使用父依赖限定 override 将 `next>postcss` 固定到 `8.5.23`、`next>sharp` 固定到 `0.35.3`、`minimatch@10>brace-expansion` 固定到 `5.0.8`、`ajv@8>fast-uri` 固定到 `3.1.4`，避免无边界全局替换，并同步刷新 pnpm lockfile。
+
+**验证**：`pnpm install --frozen-lockfile` 完成，随后纯离线 frozen install 复核可重现；经官方 SHA-256 校验的 OSV-Scanner `v2.4.0` 使用官方 npm 离线数据库扫描 lockfile 399 个包，仓库 gate 汇总 `CRITICAL 0 / HIGH 0 / MODERATE 1 / LOW 0 / NONE 0 / UNKNOWN 0`，唯一 moderate 为现行策略放行的 esbuild 公告；`pnpm verify` 全绿（31 files passed + 1 skipped，393 tests passed + 1 skipped）；`pnpm test:integration` 全绿（11 files / 216 tests）；`pnpm build` 完成 API typecheck 与 Next.js `16.2.12` production build；提交标题通过 commitlint，`git diff --check` 通过。
+
+**边界 / 遗留**：不改变产品范围、架构、API、状态机、数据模型或错误码，不含应用源码与 migration，不接触生产账户、真实数据、隐私或资金。`next>sharp` / `next>postcss` 是上游尚未原生声明安全版本时的临时、父级限定安全 override，已由原生模块加载、CSS 编译和 production build 验证；待 Next.js 原生支持相应安全版本后移除。#106 保持独立，不与本次安全修复混合合并。
+
+### 2026-07-26 | Dependabot / CI 治理复核与供应链加固
+
+**决议**：`main` 保持默认、长期维护与发布分支，`dev` 继续作为 owner 人工维护的开发分支；安全修复若先进入 `main`，须在下一次发布前正向同步到 `dev`。当前私有仓库套餐不支持强制 Branch Protection / Rulesets，本项目不为此升级，合并 `main` 前人工核对三项 CI job。Stability 定时任务保持只监控默认分支 `main`。CD 仍按既有 M5 规划推进，本轮不提前实现。
+
+**完成内容**：GitHub 远端启用 Dependency Graph、Dependabot Alerts 与 Dependabot Security Updates，并通过官方状态端点回读确认。Actions 全部改用官方 tag 解引用后的完整 commit SHA，所有 workflow 显式限制 `contents: read`；osv-scanner 固定 `v2.4.0`，下载后强制校验 GitHub release 资产 SHA-256。新增每日 `main` / `dev` 矩阵依赖审计，任意漏洞均保持专用任务红灯，弥补新漏洞只能等 push/PR 才发现及 `dev` moderate/low 无默认分支告警的窗口；PR/push 仍只阻断 high/critical。Dependabot 增加 `/deploy` Docker Compose 生态。开发 Compose 四个镜像保留 tag 并固定 OCI index digest，避免浮动镜像静默换内容。
+
+**验证**：GitHub API 复核 checkout/setup-node/pnpm action SHA 与 OSV 资产 digest；四个 OCI digest 均通过 registry manifest 解析，`docker compose --env-file .env -f deploy/docker-compose.dev.yml config --quiet` 通过。Prettier、Node 语法检查与 `git diff --check` 通过；完整 `pnpm verify` 在沙箱外通过（32 files passed + 1 skipped，398 passed + 1 skipped；skip 为真 DeepSeek key smoke）。首次沙箱内门禁命中已知 ENV-12 `spawnSync git EPERM`，按规则在沙箱外完整重跑，不跳过裸 NUL 扫描。
+
+**边界 / 遗留**：M1 Playwright 全链路仍依赖未完成的 Track B/C，当前静态首页不足以诚实代表 M1.D.04；核心覆盖率门禁也须合并真实 PG suite，并按工程规则对 Auth/Tenant/EventStore/LLM Gateway/状态机/Context Orchestrator 执行更严格的 80%，不能用缩小统计范围凑数。两项保留在 M1 计划，待生产模块与 UI 链路齐备后落地。本轮不改变应用接口、状态机、数据模型或 CD 范围。
+
+### 2026-07-26 | main Dependabot 告警清零并正向同步 dev
+
+**完成内容**：从 `main` 独立构建并通过 PR #111 合入聚合安全 hotfix，升级 Next.js、Auth.js、Hono Node adapter，并以父级限定 override 修复其余传递依赖；未把 `dev` 的未发布功能反向带入发布分支。`dev` 已人工维护其中 23 条安全升级，本轮以双亲同步提交保留 `main` 历史，并补入唯一缺失的 `@esbuild-kit/core-utils@3.3.2>esbuild=0.25.12` 精确覆盖；按 `dev` 自身 manifests 重建 lockfile，完整保留 LLM、内容安全和草稿接口依赖图。
+
+**结果**：GitHub Dependabot API 在 `main@3a1414a` 返回 0 条 open alerts，原 24 条（2 critical / 11 high / 11 moderate）全部关闭。`dev` lockfile 不再包含 `esbuild@0.18.20` 及其平台包，只保留 `0.25.12` 与 `0.28.1`；待 Drizzle Kit 移除废弃 `@esbuild-kit` loader 或升级该父包后删除临时 override。
+
+**验证**：`main` 的 PR CI 与合并后 push CI 三项 job 全部成功，远端 OSV gate 均通过。`dev` 本地执行离线 lockfile 重建与 frozen install、`pnpm why esbuild --recursive`、`core-utils transformSync` 配置编译 smoke、`pnpm verify`（32 files passed + 1 skipped；398 tests passed + 1 skipped）、`pnpm test:integration`（11 files / 216 tests）、`pnpm test:db`（11 files / 180 tests）、`pnpm build` 与 `git diff --check`；`dev` 远端 CI 待提交推送后复核。
+
+**边界**：仅同步分支历史、依赖 override、lockfile 与进度台账，不改变产品范围、架构、接口、状态机、数据模型、错误码或运行时业务语义；不接触生产数据、真实账户、隐私或资金。
 
 ### 2026-07-26 | main 纯 CI 执行面加固发布
 
@@ -3199,3 +3318,23 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **验证**：离线 frozen install 复用锁文件成功；沙箱外完整 `pnpm verify` 全绿（27 files / 339 tests），包含文档链接、裸 NUL、Prettier YAML 解析、TypeScript、ESLint 与单元测试；`pnpm test:integration` 全绿（10 files / 205 tests），API 与 Web production build 通过。通过 GitHub API 逐一回读 checkout v7、pnpm/action-setup v6 与 setup-node v6.5.0 的官方 tag/annotated tag 目标，确认固定 SHA；setup-node 刻意保留 `main` 既有 v6 major，不夹带 `dev` 的 v7 升级。全仓 workflow 无浮动 `@v*` / `@main` / `@master` / `@latest` action 引用，`git diff --check` 通过。远端 PR/push 三项 CI 与新增定时矩阵在发布流程中继续验收。
 
 **边界 / 遗留**：本批只发布 CI workflow、审计策略说明与治理文档；不修改应用代码、`package.json`、`pnpm-lock.yaml`、开发 Compose 镜像或 Dependabot Docker Compose 生态，也不提前实现 M5 CD。当前套餐仍不能强制 Branch Protection / Rulesets，合并 `main` 前继续人工确认三项 CI job 全绿。
+
+### 2026-07-26 | 代码审查四项安全与并发缺陷修复
+
+**完成内容**：按审查顺序修复四项缺陷。Content Safety 改为先剥离零宽字符、再按 Unicode 组合边界执行 NFKC，覆盖重音字符、半角片假名浊音与现代 / 兼容韩文 Jamo 的组合规避，并以最长策略词长度为上限的固定 `Uint32Array` 环保存原文偏移，移除 500,000 字符请求路径上的全文 JavaScript 映射数组及逐字符 `slice/join/normalize`。草稿保存事务新增无 revision 条件的章节行锁，在同一事务内以最新状态执行 `{USER_REVIEW, APPROVED}` 门禁，消除并发 revert 提交审核时仍返回 200 的 TOCTOU。LLM Gateway 统一通过唯一性注册器装配 provider，真实 DeepSeek 与同 ID mock 同时配置时立即 fail-fast，禁止静默覆盖与错误计量。
+
+**测试护栏**：Content Safety 新增 `cafe\u200B\u0301`、半角片假名、韩文 Jamo、原文位置及 500,000 字符尾部命中回归；真 PostgreSQL 集成测试用受控并发复现“旧状态读取后转入 REVIEWING”，确认保存返回 `chapter.edit_not_allowed(422)` 且不写草稿；Gateway Factory 覆盖 DeepSeek ID 冲突、非冲突 mock、仅 mock 与无 provider 四种装配路径。
+
+**验证**：`pnpm verify` 全绿（33 files passed + 1 skipped，410 tests passed + 1 skipped；含文档链接、裸 NUL、Prettier、TypeScript、ESLint 与完整 Vitest）；`pnpm test:db` 全绿（11 files / 183 tests）。500,000 字符 warm benchmark 的 ASCII / CJK / 全角输入约为 24 / 49 / 139 ms，原实现约 235–274 ms 且额外占用 50 MiB 以上堆内存；本轮采用审查建议的紧凑单遍偏移追踪路径，未引入新的 worker 架构。
+
+**真相源与边界**：同步更新 `content-safety.md`、`repository-and-transaction-contract.md` 与 `llm-gateway-spec.md`。不改变公开 API、章节状态机、数据模型或错误码；不调用真实 LLM，不接触生产数据、账户、隐私或资金。提交前已以 `--ff-only` 正向同步 `origin/dev` 的 Dependabot #106，并按同步后的 frozen lockfile 重跑上述完整门禁。
+
+### 2026-07-26 | dev → main 发布整合与依赖治理纠偏
+
+**完成内容**：发布前先把 `main` 独有的两笔纯 CI 加固历史以双亲合并提交正向同步到 `dev`，保留两侧提交谱系，并逐项解决 CI、Dependency Audit、Stability、安全边界与进度台账冲突。合并结果统一采用 `dev` 已验证的 setup-node v7 固定 SHA，同时保留 `main` 的最小 `contents: read` 权限和所有 checkout `persist-credentials: false`；push 继续覆盖 `main` / `dev`，pull request 继续覆盖所有目标，并保留类型检查 / lint / 单测、真实服务迁移、high / critical / unknown 依赖审计三项门禁。
+
+**治理纠偏**：按既定分支决议，Dependabot 的 npm、GitHub Actions 与 Docker Compose 三种生态全部只以长期维护分支 `main` 为目标；每日 Dependency Audit 与 Stability 也只检查 `main`，不再自动升级或定时扫描人工维护的 `dev`。`dev` 仍在每次 push 与 pull request 执行同一套 CI，并对 high / critical / unknown 公告 fail closed；若安全修复先进入 `main`，owner 在下一次 `dev → main` 发布前人工正向同步。
+
+**验证**：`pnpm verify` 全绿（33 files passed + 1 skipped，410 tests passed + 1 skipped）；沙箱外 `pnpm test:integration` 全绿（11 files / 216 tests），真实 PostgreSQL / 本地服务 `pnpm test:db` 全绿（11 files / 183 tests）；`pnpm build` 完成 API TypeScript 与 Next.js production build。四份 workflow / Dependabot YAML 通过 Prettier，文档链接检查与 `git diff --check` 通过，仓库无未解决冲突标记。
+
+**边界**：本轮只整合既有应用修复、两侧 Git 历史与已确认的 CI / 依赖治理策略，不新增产品范围、公开接口、状态机、数据模型、错误码或 CD；M5 CD 规划保持不变。

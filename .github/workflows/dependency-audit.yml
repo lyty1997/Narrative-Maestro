@@ -1,6 +1,6 @@
 # 作者：lyty1997（Vincent-lu）
 # GitHub：https://github.com/lyty1997
-# 文件摘要：每天扫描 main 与 dev 的锁文件，复用分级裁决并让任意漏洞保持专用任务红灯。
+# 文件摘要：每天扫描 main 的锁文件，复用分级裁决并让任意漏洞保持专用任务红灯。
 
 name: Scheduled dependency audit
 
@@ -13,32 +13,26 @@ permissions:
   contents: read
 
 concurrency:
-  # workflow_dispatch 可从任意 ref 发起，但实际目标固定为 main/dev；统一组避免重复审计同一分支集。
-  group: dependency-audit-main-dev
+  # workflow_dispatch 可从任意 ref 发起，但实际目标固定为 main；统一组避免重复审计同一目标。
+  group: dependency-audit-main
   cancel-in-progress: true
 
 jobs:
   dependency-audit:
-    name: Dependency audit (${{ matrix.branch }})
+    name: Dependency audit (main)
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        branch:
-          - main
-          - dev
 
     steps:
-      # schedule 只能从默认分支 main 触发；显式检出矩阵分支，确保超前的 dev 也每天受检。
-      - name: Checkout ${{ matrix.branch }}
+      # schedule 与手动触发都只审计长期维护分支，避免 dispatch ref 改变监控口径。
+      - name: Checkout main
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ matrix.branch }}
+          ref: main
           persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
           node-version: 22
 
@@ -74,7 +68,7 @@ jobs:
         run: node scripts/audit-osv-gate.mjs osv.json
 
       # PR/push CI 只阻断 high/critical；独立定时任务没有“挂住无关 PR”的代价，因此任意已知漏洞都保持红灯。
-      # 这同时补上 Dependabot Alerts 只覆盖默认分支 main、无法为 dev 独有 moderate/low 建持久告警的缺口。
+      # main 的 moderate/low 由本专用红灯持续提示，并交 Dependabot 更新链路跟进。
       - name: Keep every scheduled finding visible
         if: steps.scan.outputs.status == '1'
         run: |

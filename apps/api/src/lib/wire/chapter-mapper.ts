@@ -18,6 +18,7 @@ import {
   ChapterVersionContentResourceSchema,
   ChapterVersionResourceSchema,
   DraftConflictCurrentSchema,
+  DraftPatchResponseSchema,
   GitRefConflictCurrentSchema
 } from "@narrative-maestro/shared";
 import type {
@@ -25,7 +26,8 @@ import type {
   ChapterResource,
   ChapterSummary,
   ChapterVersionContentResource,
-  ChapterVersionResource
+  ChapterVersionResource,
+  DraftPatchResponse
 } from "@narrative-maestro/shared";
 
 import type {
@@ -35,7 +37,8 @@ import type {
   ChapterVersionContent,
   ChapterVersionDiff,
   ChapterVersionListItem,
-  ChapterVersionRecord
+  ChapterVersionRecord,
+  DraftSaveResult
 } from "@narrative-maestro/core";
 
 // 资源与摘要共用的基础字段（snake_case）。摘要 = 基础字段（已不含 content_markdown / latest_review）。
@@ -52,7 +55,7 @@ function baseChapterFields(chapter: Readonly<ChapterRecord>): Record<string, unk
     revision: chapter.revision,
     draft_revision: chapter.draftRevision,
     draft_updated_at: chapter.draftUpdatedAt === null ? null : chapter.draftUpdatedAt.toISOString(),
-    // 有未发布草稿 ⇔ L2 临时草稿非空（M1 草稿保存留 M2，新建章节恒 null → false）。
+    // 有未发布草稿 ⇔ L2 临时草稿非空（#19 起 PATCH /draft 可写入非空；新建章节 / 发布后清空 → null → false）。
     has_unpublished_draft: chapter.draftContentTemp !== null,
     created_at: chapter.createdAt.toISOString(),
     updated_at: chapter.updatedAt.toISOString()
@@ -71,6 +74,20 @@ export function chapterRecordToResource(
 
 export function chapterRecordToSummary(chapter: Readonly<ChapterRecord>): ChapterSummary {
   return ChapterSummarySchema.parse(baseChapterFields(chapter));
+}
+
+/**
+ * L2 草稿保存结果 → DraftPatchResponse（#19 PATCH /draft）。sync_status 恒为 "saved_to_l2"——本端点只写
+ * 服务端 L2 草稿（draft_content_temp），不触发 Gitea/L3；draft_updated_at 是服务端权威时刻（非客户端提示）。
+ * 经 schema.parse 兜底（与其它 wire 映射一致）。
+ */
+export function draftSaveResultToResource(result: Readonly<DraftSaveResult>): DraftPatchResponse {
+  return DraftPatchResponseSchema.parse({
+    chapter_id: result.chapterId,
+    draft_revision: result.draftRevision,
+    draft_updated_at: result.draftUpdatedAt.toISOString(),
+    sync_status: "saved_to_l2"
+  });
 }
 
 /**

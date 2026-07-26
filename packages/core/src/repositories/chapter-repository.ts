@@ -92,6 +92,8 @@ export interface ChapterRepository {
   findChapterById(chapterId: ChapterId): Promise<ChapterRecord | null>;
   insertChapter(input: ChapterInsert): Promise<ChapterRecord>;
   updateChapterStatus(input: ChapterStatusTransition): Promise<ChapterRecord | null>;
+  // L2 草稿状态门禁线性化点：无 revision 条件锁 active 行，service 在锁内检查可编辑状态后再保存。
+  lockChapterForDraftSave(chapterId: ChapterId): Promise<ChapterRecord | null>;
   saveDraft(input: DraftSaveInput): Promise<DraftSaveResult>;
   publishGitRef(input: ChapterPublishInput): Promise<ChapterRecord | null>;
   // 无变化发布收口（#74）：三锁原子匹配才清草稿 + 推 draft_revision；任一失配返 null。

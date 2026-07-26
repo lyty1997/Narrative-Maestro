@@ -11,7 +11,11 @@
 import type { Context } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 
-import { CONFLICT_ERROR_CODES } from "@narrative-maestro/shared";
+import {
+  CONFLICT_ERROR_CODES,
+  CONTENT_SAFETY_ERROR_CODES,
+  ContentSafetyBlockedFailureBodySchema
+} from "@narrative-maestro/shared";
 
 import type { AppEnv } from "../types.ts";
 
@@ -68,13 +72,25 @@ export function replayResponse(c: Context<AppEnv>, responseBody: unknown, status
   const isObject = typeof responseBody === "object" && responseBody !== null;
   const errorCode = isObject && "error_code" in responseBody ? responseBody.error_code : undefined;
   const isConflictCode = CONFLICT_ERROR_CODES.some((code) => code === errorCode);
+  // publish 与 revert 的内容安全冻结体共享 ContentSafetyBlockedFailureBodySchema 校验网（#99）。
+  const isContentSafetyCode = CONTENT_SAFETY_ERROR_CODES.some((code) => code === errorCode);
+  const contentSafetyBody = isContentSafetyCode
+    ? ContentSafetyBlockedFailureBodySchema.safeParse(responseBody)
+    : null;
   const hasConflictCurrent =
     isObject &&
     "current" in responseBody &&
     typeof responseBody.current === "object" &&
     responseBody.current !== null;
-  const malformed = !isObject || (isConflictCode && !hasConflictCurrent);
-  const errorBody = malformed ? { error_code: "system.unknown", params: {} } : responseBody;
+  const malformed =
+    !isObject ||
+    (isConflictCode && !hasConflictCurrent) ||
+    (contentSafetyBody !== null && !contentSafetyBody.success);
+  const errorBody = malformed
+    ? { error_code: "system.unknown", params: {} }
+    : contentSafetyBody?.success === true
+      ? contentSafetyBody.data
+      : responseBody;
   const responseStatus = malformed ? 500 : status;
   return new Response(JSON.stringify({ ...errorBody, request_id: rc.requestId, trace_id: rc.traceId }), {
     status: responseStatus,

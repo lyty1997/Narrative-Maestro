@@ -12,7 +12,13 @@
  * 个别场景可覆盖（同一 code 在不同上下文用不同状态码，M1 暂不需要但保留入口）。
  */
 import { ERROR_HTTP_STATUS } from "@narrative-maestro/shared";
-import type { ConflictErrorCode, ErrorCode, ErrorParams } from "@narrative-maestro/shared";
+import type {
+  ConflictErrorCode,
+  ContentSafetyBlockedErrorCode,
+  ContentSafetyBlockedTerm,
+  ErrorCode,
+  ErrorParams
+} from "@narrative-maestro/shared";
 
 export interface AppErrorOptions {
   params?: ErrorParams;
@@ -52,5 +58,25 @@ export class ConflictError extends AppError {
     super(code, opts);
     this.name = "ConflictError";
     this.current = current;
+  }
+}
+
+/**
+ * 422 内容合规错误：顶层 blocked_terms 是前端定位用快照，不得写入日志。
+ * code 取内容安全子集（content_safety.blocked / .revert_blocked，#99），驱动前端差异化引导文案。
+ */
+export class ContentSafetyError extends AppError {
+  override readonly code: ContentSafetyBlockedErrorCode;
+  readonly blockedTerms: readonly ContentSafetyBlockedTerm[];
+
+  constructor(
+    code: ContentSafetyBlockedErrorCode,
+    blockedTerms: readonly ContentSafetyBlockedTerm[],
+    opts: Readonly<AppErrorOptions> = {}
+  ) {
+    super(code, opts);
+    this.name = "ContentSafetyError";
+    this.code = code;
+    this.blockedTerms = blockedTerms;
   }
 }

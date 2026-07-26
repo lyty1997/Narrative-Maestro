@@ -263,7 +263,7 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   DoD：创建项目同步创建 Gitea 仓库并写入 `projects.git_repo_path`；创建项目、列项目、创建章节、读章节、列章节 API 集成测试通过；跨租户 GET 像不存在一样返回 404；所有写入带 `TenantContext`。
   风险：M1 不做完整模板编辑，只保留 5 个默认模板常量。
 
-- [ ] **M1.A.09** 章节状态机 + L2 草稿保存接口（3 PD）
+- [x] **M1.A.09** 章节状态机 + L2 草稿保存接口（3 PD）
   描述：实现 6 态章节状态机、`draft_substate`、`PATCH /api/v1/chapters/{id}/draft`、draft_revision 冲突、5s 静默 / 60s 强制 / beforeunload 三类前端保存入口的服务端契约。
   依赖：M1.A.08 / M1.A.10
   DoD：合法 transition 单测全过；非法 transition 返回 `chapter.invalid_transition`；draft revision 冲突返回 409 + current；状态变化写 EventStore。
@@ -281,11 +281,11 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   DoD：创建 project 后 Gitea 自动建仓并写入 `projects.git_repo_path`；发布章节产生 git commit 与 `chapter.published` 事件；版本列表可查询。
   风险：Gitea API 限流和失败重试必须集中在 client 内，不让业务层直接拼 HTTP。
 
-- [ ] **M1.A.12** LLM Gateway 简化版 + DeepSeek/mock streaming（3 PD）
-  描述：`callStream({ task_kind, messages, model? })` 输出 SSE chunk；M1 先支持 mock provider + `DeepSeek / deepseek-v4-flash` OpenAI-compatible adapter；Gateway 为每次物理请求生成 concrete attempt，adapter 内不重试 / 降级；基础 429 / 网络错误 retry 1 次由 Gateway 生成新 attempt，完整五层兜底留 M3。
-  依赖：M1.A.04 / M1.A.06 / M1.A.10；DeepSeek key ready
-  DoD：SSE chunk 协议符合 m1-api-contract.md；每个有 usage 的 attempt 独立写 `llm_usage_events` 和 EventStore；provider 失败返回稳定错误码；mock provider 可用于 e2e。
-  风险：真实 key 未就绪时先用 mock 推进端到端；DeepSeek adapter 的 `input_tokens` 必须取 `prompt_cache_miss_tokens`，`cache_hit_tokens` 取 `prompt_cache_hit_tokens`，不得用总 `prompt_tokens` 造成重复计费。
+- [→] **M1.A.12** LLM Gateway 简化版 + DeepSeek/mock streaming（2026-07-18 起 / 3 PD）
+  描述：`callStream(request, observer)` 由 Gateway 持有 provider 流并实时输出 transport-neutral event，Promise 仅在 terminal usage 落账后 resolve；HTTP/Writer 层映射为 SSE。M1 先支持 mock provider + `DeepSeek / deepseek-v4-flash` OpenAI-compatible adapter；Gateway 为每次物理请求生成 call_id + concrete attempt，adapter 内不重试 / 降级；只有尚未输出 content/thinking 的 429 / 网络错误 / provider timeout 可 retry 1 次，完整五层兜底留 M3。
+  依赖：M1.A.04 / M1.A.06 / M1.A.10；真实 provider 端到端联调另需 DeepSeek key ready，接口与 mock 验收不依赖真实 key
+  DoD：Gateway event → SSE DTO 映射符合 m1-api-contract.md；每个有准确 usage 的 attempt 独立写 `llm_usage_events`；Gateway 返回 `attempts / usage_event_ids / 类型化终态`，供 Writer / Agent 在最终业务事务分别写 `llm.stream_completed` 或 `llm.error_occurred`（实际业务接线归对应 Track B 任务）；observer detach 不取消 provider；provider 失败返回稳定流错误码；mock provider 可用于 e2e。
+  风险：真实 key 未就绪时先用 mock 推进端到端；DeepSeek adapter 必须请求 terminal usage，`input_tokens` 取 `prompt_cache_miss_tokens`、`cache_hit_tokens` 取 `prompt_cache_hit_tokens`，不得用总 `prompt_tokens` 造成重复计费；成功流缺 usage 或响应 model 不符均 fail closed。
 
 ### 4.2 Track B — Agent / 工具 / 编排骨架（10 PD）
 

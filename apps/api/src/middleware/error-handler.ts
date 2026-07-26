@@ -13,7 +13,7 @@ import type { Context } from "hono";
 
 import { ERROR_HTTP_STATUS } from "@narrative-maestro/shared";
 
-import { AppError, ConflictError } from "../lib/app-error.ts";
+import { AppError, ConflictError, ContentSafetyError } from "../lib/app-error.ts";
 import { isDomainError, translateDomainError } from "../lib/domain-error-translator.ts";
 import type { AppEnv } from "../types.ts";
 
@@ -53,6 +53,8 @@ export function onError(err: Error, c: Context<AppEnv>): Response {
         params: normalized.params,
         // 409 冲突额外回带服务端当前值快照（§2.2a）。
         ...(normalized instanceof ConflictError ? { current: normalized.current } : {}),
+        // 内容安全命中词只回给当前客户端作正文定位；logger 上方仅记 code/status，禁止带入此字段。
+        ...(normalized instanceof ContentSafetyError ? { blocked_terms: normalized.blockedTerms } : {}),
         request_id: rc.requestId,
         trace_id: rc.traceId
       },

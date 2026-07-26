@@ -14,10 +14,17 @@
  */
 import type { ChapterId, Page, ProjectId, TenantContext } from "../context.ts";
 import type { WithIdempotentUnitOfWork, WithTenantTransaction } from "../db/transaction.ts";
+import type { SaveDraftCommand } from "../domain/commands.ts";
 import type { ChapterRecord } from "../domain/records.ts";
 import { DomainError } from "../errors.ts";
-import type { ChapterListQuery } from "../repositories/chapter-repository.ts";
-import type { ChapterConflictCurrentMapper, ChapterConflictErrorCode } from "./chapter-conflict.ts";
+import type { ChapterListQuery, DraftSaveResult } from "../repositories/chapter-repository.ts";
+import { DraftRevisionConflictError } from "../repositories/pg/errors.ts";
+import {
+  chapterWriteInvariant,
+  makeChapterConflictError,
+  type ChapterConflictCurrentMapper,
+  type ChapterConflictErrorCode
+} from "./chapter-conflict.ts";
 import {
   buildChapterFilePath,
   callGitea,
@@ -25,6 +32,7 @@ import {
   requireOwningProject,
   requireVisibleChapter
 } from "./chapter-service-support.ts";
+import type { ContentSafetyService } from "./content-safety-service.ts";
 import type { GitContentStore } from "./git-content-store.ts";
 import type { GitHistoryReader } from "./git-history-reader.ts";
 import {
@@ -60,6 +68,10 @@ export interface ChapterService extends ChapterWriteMethods, ChapterVersionReadM
     projectId: ProjectId,
     query: ChapterListQuery
   ): Promise<Page<ChapterRecord>>;
+  // L2 草稿保存（#19）：draft_revision 乐观锁写 draft_content_temp，不推进主 revision；非幂等（无 Idempotency-Key）。
+  // 状态门禁仅 USER_REVIEW / APPROVED，其余 chapter.edit_not_allowed(422)；锁失配 chapter.draft_revision_conflict(409, 带 current)。
+  // 不扫内容安全（L2 高频草稿，违禁内容由 L3 publish/revert 兜底，见 content-safety.md）。
+  saveDraft(ctx: TenantContext, command: SaveDraftCommand): Promise<DraftSaveResult>;
 }
 
 export interface ChapterServiceDeps {
@@ -67,6 +79,8 @@ export interface ChapterServiceDeps {
   readonly withIdempotentUnitOfWork: WithIdempotentUnitOfWork;
   // 章节正文读/幂等提交端口（A.11-P2）：publish/revert 钩子注入真 GiteaClient（同实例亦实现 GitRepoProvisioner）。
   readonly gitContentStore: GitContentStore;
+  // publish L3 内容安全检查；扫描通过后才允许调用 gitContentStore。
+  readonly contentSafetyService: ContentSafetyService;
   // commit 历史读端口（A.11-P4）：listVersions/getVersion 取 commit message 用（同实例 GiteaClient）。
   readonly gitHistoryReader: GitHistoryReader;
   // domain ChapterRecord → JSON-safe 资源快照（A.08 路由注入真实 wire mapper；core 不 import wire DTO）。
@@ -133,6 +147,56 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
           throw new DomainError("project.not_found", { params: { project_id: projectId } });
         }
         return tx.chapters.listChapters(projectId, query);
+      });
+    },
+
+    saveDraft(ctx, command) {
+      return deps.withTenantTransaction(ctx, async (tx) => {
+        let chapter = await requireVisibleChapter(tx, command.chapterId);
+        // 归属项目须可见（项目软删 / 不存在 → 章节按 not_found，不外露项目状态，#66）。
+        await requireOwningProject(tx, chapter.projectId, command.chapterId);
+        // 状态门禁必须与草稿 UPDATE 位于同一行锁临界区：否则并发 submit_for_review 可在本次读后把状态
+        // 改为 REVIEWING、但保持 draft_revision 不变，使旧 saveDraft 仍命中并错误返回 200。
+        const locked = await tx.chapters.lockChapterForDraftSave(command.chapterId);
+        if (locked === null) {
+          // 并发软删按现有可见性语义返回 not_found；仍可见却锁不到则是 Repository 不变量损坏。
+          await requireVisibleChapter(tx, command.chapterId);
+          throw chapterWriteInvariant(
+            `saveDraft 无条件锁行返回 null，但同事务重读章节仍可见：${command.chapterId}`
+          );
+        }
+        chapter = locked;
+        // 状态门禁仍落 service 层（不变量守卫不依赖前端只渲染入口按钮，#14/#15 教训）：仅 USER_REVIEW / APPROVED 可编辑草稿。
+        if (chapter.status !== "USER_REVIEW" && chapter.status !== "APPROVED") {
+          throw new DomainError("chapter.edit_not_allowed", {
+            params: { chapter_id: command.chapterId, status: chapter.status }
+          });
+        }
+        try {
+          // L2 草稿不扫内容安全（高频写入，违禁内容由 L3 publish/revert commit hook 兜底，见 content-safety.md）。
+          return await tx.chapters.saveDraft({
+            chapterId: command.chapterId,
+            draftContentTemp: command.draftContentTemp,
+            expectedDraftRevision: command.expectedDraftRevision,
+            draftSessionId: command.draftSessionId
+          });
+        } catch (err) {
+          if (!(err instanceof DraftRevisionConflictError)) throw err;
+          // 草稿锁失配（多 tab / 多设备并发保存）→ 重读现状构造必带 current 的 chapter.draft_revision_conflict。
+          // 重读若已不可见（并发软删）→ requireVisibleChapter 抛 chapter.not_found，语义正确（章节已消失）。
+          const current = await requireVisibleChapter(tx, command.chapterId);
+          if (current.draftRevision === command.expectedDraftRevision) {
+            // 锁值仍等于 expected 却更新 0 行：实现不变量损坏而非客户端冲突 → fail closed 500，不写畸形 409。
+            throw chapterWriteInvariant(
+              `saveDraft 更新 0 行但重读 draft_revision 仍等于 expected：${command.chapterId}`
+            );
+          }
+          throw makeChapterConflictError(deps.toChapterConflictCurrent, {
+            code: "chapter.draft_revision_conflict",
+            chapter: current,
+            expectedRevision: command.expectedDraftRevision
+          });
+        }
       });
     }
   };

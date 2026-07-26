@@ -5,10 +5,10 @@
  */
 
 /**
- * @narrative-maestro/llm 计量契约类型（A.04）。
+ * @narrative-maestro/llm 计量与流式 Gateway 契约类型（A.04 / A.12）。
  *
- * 本包只负责「LLM 调用计量」这一件事：把底层 provider 调用包一层，产出可信的 token/成本流水。
- * 路由、重试、五层兜底、SSE 流式属 LLM Gateway 后续任务（A.12+），不在此包。
+ * 本文件定义 provider 单 attempt、实时 delta 与可信 token/成本终态；Gateway 在这些契约之上负责
+ * M1 路由和 pre-output retry。HTTP SSE DTO 仍由 API 层负责，不反向渗入 provider / 计量层。
  *
  * 分层：本包依赖 core（事务 helper + UsageRepository 契约 + domain 状态枚举）与 shared（TaskKind/标量），
  * core/shared 都不反向依赖本包（无环）。
@@ -21,10 +21,10 @@ import type {
   TenantId,
   UserId
 } from "@narrative-maestro/core";
-import type { CurrencyCode, TaskKind } from "@narrative-maestro/shared";
+import type { CurrencyCode, LlmStreamErrorCode, TaskKind, UUIDv7 } from "@narrative-maestro/shared";
 
 // ── 标识串 ───────────────────────────────────────────────────────────────────
-// M1 计量只把 model/provider 当字符串标识记账；模型词表与路由属后续任务（A.12）。
+// M1 计量把 model/provider 当字符串标识记账；Gateway 路由先选定具体值，再进入 provider 边界。
 export type ModelId = string;
 export type ProviderId = string;
 
@@ -32,6 +32,7 @@ export type ProviderId = string;
 export type ProviderAttemptReason = "primary" | "retry" | "provider_switch" | "model_downgrade";
 
 export interface ProviderAttemptPlan {
+  callId: UUIDv7;
   attemptNo: number;
   reason: ProviderAttemptReason;
   model: ModelId;
@@ -64,8 +65,9 @@ export interface LlmMessage {
   content: string;
 }
 
-// 传给底层 provider 的最小请求（A.04 计量打桩用；不含路由/重试/流式参数）。
+// 传给底层 provider 的单 attempt 请求；不含路由/重试参数，流式由 callStream + observer 表达。
 export interface LlmProviderRequest {
+  callId: UUIDv7; // Gateway 预生成的系统 attempt ID；provider 响应 ID 不能替代它。
   taskId: string;
   taskKind: TaskKind;
   model: ModelId; // 本次 attempt 已选定的实际调用模型（model_used）
@@ -75,18 +77,45 @@ export interface LlmProviderRequest {
 
 // provider 调用结果：成功/失败/部分失败都带 usage（失败也要尽量带已消耗 token，供「失败也记账」）。
 export interface LlmProviderResult {
-  callId: string;
+  callId: UUIDv7;
+  providerRequestId: string | null;
+  model: ModelId;
   content: string;
   usage: TokenUsage;
   status: LlmCallStatus;
   contextCapacity: ContextCapacity;
-  errorCode?: string | null;
+  finishReason: LlmProviderFinishReason;
+  errorCode: LlmStreamErrorCode | null;
 }
 
-// 底层 provider 抽象：meteredLlmCall 包在它外面做记账。真实实现（DeepSeek/Kimi/GLM adapter）在 A.12。
+export type LlmProviderFinishReason =
+  "stop" | "length" | "content_filter" | "tool_calls" | "insufficient_system_resource" | "error";
+
+export type LlmProviderStreamDelta =
+  | { readonly type: "content"; readonly text: string }
+  | { readonly type: "thinking"; readonly text: string; readonly redacted: boolean };
+
+export interface LlmProviderStreamObserver {
+  onDelta(delta: Readonly<LlmProviderStreamDelta>): void | Promise<void>;
+}
+
+export interface LlmProviderCallOptions {
+  readonly signal?: AbortSignal;
+}
+
+// 底层 provider 抽象：同步 / 流式都只执行一个物理 attempt；计量边界包在它外面。
+// callStream 的 Promise 承载唯一终态 usage，普通 delta 永不夹带 usage。
 export interface LlmProvider {
   readonly providerId: ProviderId; // adapter 的规范渠道身份；必须与 attempt.providerId 一致。
-  call(request: Readonly<LlmProviderRequest>): Promise<LlmProviderResult>;
+  call(
+    request: Readonly<LlmProviderRequest>,
+    options?: Readonly<LlmProviderCallOptions>
+  ): Promise<LlmProviderResult>;
+  callStream(
+    request: Readonly<LlmProviderRequest>,
+    observer: Readonly<LlmProviderStreamObserver>,
+    options?: Readonly<LlmProviderCallOptions>
+  ): Promise<LlmProviderResult>;
 }
 
 // ── meteredLlmCall 入参/出参 ─────────────────────────────────────────────────
@@ -118,13 +147,16 @@ export interface MeteredLlmCallInput {
 }
 
 export interface MeteredLlmCallResult {
-  callId: string;
+  callId: UUIDv7;
+  usageEventId: UUIDv7;
+  attemptNo: number;
   modelRequested: ModelId;
   modelUsed: ModelId;
   providerUsed: ProviderId;
   content: string;
   usage: TokenUsage;
   status: LlmCallStatus;
+  errorCode: LlmStreamErrorCode | null;
   costMicrounits: number; // 整数微货币（¥1 = 1_000_000）
   currency: CurrencyCode;
   contextCapacity: ContextCapacity; // 仅展示，未持久化（G5）

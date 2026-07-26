@@ -14,9 +14,10 @@
  */
 import { createUuidV7 } from "@narrative-maestro/shared";
 
-import type { ChapterId, CommandContext, RequestContext, TenantContext } from "../context.ts";
+import type { ChapterId, CommandContext, ProjectId, RequestContext, TenantContext } from "../context.ts";
 import type {
   ExternalEffectFn,
+  IdempotentFinalFailureFn,
   IdempotentOutcome,
   IdempotentUowOptionsWithEffect,
   TenantDb,
@@ -29,16 +30,18 @@ import type {
   RevertChapterCommand
 } from "../domain/commands.ts";
 import type { ChapterRecord, ChapterVersionRecord } from "../domain/records.ts";
-import { DomainError } from "../errors.ts";
+import { ContentSafetyDomainError, DomainError } from "../errors.ts";
 import type { ChapterVersionSource } from "../repositories/chapter-version-repository.ts";
 import { RepositoryConflictError } from "../repositories/pg/errors.ts";
-import type { ChapterConflictCurrentMapper } from "./chapter-conflict.ts";
+import { chapterWriteInvariant, type ChapterConflictCurrentMapper } from "./chapter-conflict.ts";
 import {
   applySubmitForReview,
   type ChapterPublishResult,
   type VersionEffect
 } from "./chapter-service-support.ts";
 import { translateRepositoryConflict } from "./conflict-translation.ts";
+import { sha256Hex } from "./content-hash.ts";
+import type { ContentSafetyService } from "./content-safety-service.ts";
 import type { GitContentStore } from "./git-content-store.ts";
 import { computeRequestHash } from "./request-hash.ts";
 
@@ -56,6 +59,8 @@ export interface ChapterWriteDeps {
   readonly withIdempotentUnitOfWork: WithIdempotentUnitOfWork;
   // 章节正文读/幂等提交端口（A.11-P2）：publish/revert 钩子注入真 GiteaClient。
   readonly gitContentStore: GitContentStore;
+  // L1/L3 共用内容安全端口；publish 在任何 Gitea 调用前以 source=commit 扫描权威 L2 草稿。
+  readonly contentSafetyService: ContentSafetyService;
   // domain ChapterRecord → JSON-safe 资源快照（createChapter 用；core 不 import wire DTO）。
   readonly toChapterSnapshot: (chapter: ChapterRecord) => unknown;
   // publish/revert 结果 → ChapterVersionResource 快照（幂等重放与首次响应用同一份映射）。
@@ -130,6 +135,7 @@ export function buildVersionUowOptions<E>(args: {
   readonly requestHash: string;
   readonly toSnapshot: (result: ChapterPublishResult) => unknown;
   readonly externalEffect: ExternalEffectFn<E>;
+  readonly onFinalFailure?: IdempotentFinalFailureFn;
 }): IdempotentUowOptionsWithEffect<ChapterPublishResult, E> {
   return {
     operationType: args.opts.operationType,
@@ -139,7 +145,50 @@ export function buildVersionUowOptions<E>(args: {
     resourceType: "chapter_version",
     resourceIdOf: (result) => result.version.id,
     toSnapshot: args.toSnapshot,
-    externalEffect: args.externalEffect
+    externalEffect: args.externalEffect,
+    ...(args.onFinalFailure === undefined ? {} : { onFinalFailure: args.onFinalFailure })
+  };
+}
+
+// publish / revert 共享的内容安全 failed_final 审计钩子（#99）：命中 ContentSafetyDomainError 时 append 脱敏
+// content_safety.blocked 事件（term 仅留 SHA-256 hash，绝不落原文/明文位置，§L4 合规）。由 UoW 的 markFailure
+// 在 CAS 命中 marked 后与 failed_final **同事务原子**提交——正常重放不重复审计、ambiguous success 不被误记失败。
+// projectId 由钩子体在预校验阶段捕获后经 resolve thunk 带出：命中拦截时必已赋值，缺失即内容安全审计上下文不变量
+// 损坏（fail loud，不静默）。publish 与 revert 唯一差异是抛出的 error_code（blocked / revert_blocked），但审计
+// 事件对两者同形（都是 L3 commit 门禁拦截、source=commit），故收敛到本单源钩子，杜绝两处复制的漂移。
+export function buildContentSafetyAudit(args: {
+  readonly ctx: TenantContext;
+  readonly requestContext: RequestContext;
+  readonly chapterId: ChapterId;
+  readonly resolveBlockedProjectId: () => ProjectId | null;
+}): IdempotentFinalFailureFn {
+  return async (tx, error) => {
+    if (!(error instanceof ContentSafetyDomainError)) {
+      return;
+    }
+    const projectId = args.resolveBlockedProjectId();
+    if (projectId === null) {
+      throw chapterWriteInvariant("内容安全失败缺少已预校验的 project_id 审计上下文");
+    }
+    await tx.eventStore.append({
+      tenantId: args.ctx.tenantId,
+      projectId,
+      kind: "content_safety.blocked",
+      actorType: "user",
+      actorId: args.ctx.userId,
+      entityRef: { kind: "chapter", id: args.chapterId },
+      payload: {
+        source: error.source,
+        severity: error.severity,
+        blocked_terms_summary: error.blockedTerms.map((blocked) => ({
+          term_hash: sha256Hex(blocked.term),
+          category: blocked.category,
+          severity: blocked.severity,
+          occurrence_count: blocked.positions.length
+        }))
+      },
+      traceId: args.requestContext.traceId
+    });
   };
 }
 

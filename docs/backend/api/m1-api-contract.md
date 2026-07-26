@@ -345,6 +345,35 @@ interface GitRefConflictCurrent {
 
 core 以必带 `current` 的专用冲突错误承载本族错误；UoW 将 `{ error_code, params, current }` 冻结入 `failed_final`，首次响应与 replay 共用该快照且 replay 不重查数据库。冲突码若缺 `current`，边界必须 fail closed 为 `system.unknown` 500。
 
+### 2.2b 422 内容合规错误
+
+`content_safety.blocked` 使用专用错误封套。`params` 仍只放稳定标量，顶层 `blocked_terms` 承载前端定位所需的命中快照；位置统一为 JS 字符串的 UTF-16 码元半开区间 `[start,end)`，可直接用于 `text.slice(start, end)`。`blocked_terms_count` 是不同命中 term 的数量，不是 occurrence 总数。
+
+**positions 上限（F4，#19）**：每个 `blocked_terms[].positions` 数组最多 100 项（schema `.max(100)`，单源 `packages/shared` 的 `ContentSafetyPositionSchema` 数组约束）。单个 term 命中超过 100 次时，扫描端按**正文顺序保留前 100 处**偏移、其余截断。上限只约束高亮定位量，**不改变阻断判定**：`blocked_terms_count`、`severity` 汇总与 `ok=false` 语义均不受影响；目的是防止超大正文里高频短词把响应体与 EventStore 快照撑爆。
+
+**revert 语境的 `content_safety.revert_blocked`（#99）**：revert 回退到含违禁词的历史版本命中时用此码，**封套结构与 `content_safety.blocked` 完全相同**（同 `params` + `blocked_terms`），仅 `error_code` 不同——违禁内容在目标历史版本、用户无法"编辑该版本"，前端据此码渲染"改选其他版本 / 从当前正文重编发布"引导而非"编辑当前正文"。两码常量单源在 `packages/shared` 的 `CONTENT_SAFETY_ERROR_CODES`，冻结 / replay 语义一致。
+
+```typescript
+interface ContentSafetyBlockedErrorResponse {
+  error_code: 'content_safety.blocked' | 'content_safety.revert_blocked';
+  params: {
+    source: 'chat_input' | 'chapter_draft' | 'inspiration' | 'commit';
+    severity: 'critical' | 'warning';
+    blocked_terms_count: number;
+  };
+  blocked_terms: Array<{
+    term: string;
+    severity: 'critical' | 'warning';
+    category: string;
+    positions: Array<{ start: number; end: number }>; // 每 term 最多 100 项，超出按正文顺序截断（F4，#19）
+  }>;
+  request_id: UUIDv7;
+  trace_id: UUIDv7;
+}
+```
+
+该错误是确定性业务拒绝：幂等写首次失败时必须把 `{ error_code, params, blocked_terms }` 冻结为 `failed_final`，同 key replay 原样复用该安全结果，只替换本次请求的 request / trace ID。缺少 `blocked_terms`、数组为空、位置非法或 params 与专用 schema 不符的历史 / 损坏快照必须 fail closed 为 `system.unknown` 500。HTTP 响应允许回传命中词以支持同一正文的定位修改；日志和 EventStore 禁止写正文、命中词明文及 positions。
+
 ### 2.3 错误分类
 
 | HTTP | 用途 | 示例 |
@@ -355,7 +384,7 @@ core 以必带 `current` 的专用冲突错误承载本族错误；UoW 将 `{ er
 | 404 | 资源不存在 | `chapter.not_found` |
 | 409 | revision / 幂等冲突 | `chapter.draft_revision_conflict` / `request.idempotency_conflict` |
 | 413 | JSON 请求体超过解析前字节上限 | `request.body_too_large` |
-| 422 | 内容合规或业务规则拒绝 | `content_safety.blocked` |
+| 422 | 内容合规或业务规则拒绝 | `content_safety.blocked` / `content_safety.revert_blocked` |
 | 423 | 资源被短租约锁住 | `chapter.streaming_locked` |
 | 429 | quota / provider 限流 | `quota.daily_token_limit_reached` |
 | 500 | 未预期系统错误 | `system.unknown` |
@@ -592,6 +621,10 @@ interface ProgressPayload {
 }
 
 interface UsagePayload {
+  call_id: UUIDv7;                 // Gateway 为本物理 attempt 预生成
+  usage_event_id: UUIDv7;          // 对应已提交的 llm_usage_events.id
+  attempt_no: number;              // 同一 task 内从 1 递增
+  attempt_status: "succeeded" | "failed" | "partial_failed";
   provider: "mock" | "deepseek" | "kimi" | "glm";
   model_used: string;
   input_tokens: number;
@@ -603,26 +636,60 @@ interface UsagePayload {
 }
 
 interface ErrorPayload {
-  error_code: string;
+  error_code: LlmStreamErrorCode;
   params: Record<string, string | number | boolean | null>;
   retryable: boolean;
 }
 
-interface DonePayload {
-  completion_status: "succeeded" | "failed" | "cancelled";
+interface DonePayloadBase {
   chapter_id?: UUIDv7;
   git_ref?: string;
   chapter_revision?: number;
-  usage_event_id?: UUIDv7;
   event_id?: UUIDv7;          // 对应 EventStore 聚合事件，如 chapter.generated / llm.stream_completed
 }
+
+type DonePayload =
+  | (DonePayloadBase & {
+      completion_status: "succeeded";
+      usage_event_ids: UUIDv7[]; // 至少一项；与已发送 usage 的 attempt_no 顺序一致
+    })
+  | (DonePayloadBase & {
+      completion_status: "failed" | "cancelled";
+      usage_event_ids?: UUIDv7[]; // 无准确 usage 时可省略；有则必须覆盖全部已提交 attempt
+    });
+
+type LlmStreamErrorCode =
+  | "llm.network_error"
+  | "llm.provider_timeout"
+  | "llm.rate_limited"
+  | "llm.auth_failed"
+  | "llm.provider_error"
+  | "llm.provider_protocol_error"
+  | "llm.model_mismatch"
+  | "llm.prompt_too_long"
+  | "llm.content_filtered"
+  | "llm.schema_validation_failed"
+  | "llm.empty_response"
+  | "llm.output_truncated"
+  | "llm.provider_unsupported"
+  | "llm.budget_exceeded"
+  | "llm.cost_threshold_blocked"
+  | "llm.metering_write_failed"
+  | "llm.cancelled"
+  | "llm.gateway_circuit_tripped";
 ```
 
 SSE 约束：
 - `sequence` 从 1 开始，同一 HTTP request 内严格递增；M1 不支持断点续传，但日志必须能用 sequence 定位丢包位置。
 - `content.payload.text` 单 chunk 最大 8KB；provider 返回更大片段时服务端必须切片。
 - `error` 与 `done` 都是终止型 chunk；发送 `error` 后必须再发送一个 `done`，且 `done.completion_status = "failed"`。
-- 成功流必须至少发送一个 `progress` 和一个 `done`；是否发送 `usage` 取决于 provider 是否能在流末返回 usage，但最终 usage 必须落 `llm_usage_events`。
+- `done.failed` 前必须已有一个类型化 `error`；`done.cancelled` 可由任务执行层主动取消直接产生，不伪装成 provider 失败。
+- `sequence` 由 HTTP SSE emitter 分配，provider/Gateway 内部 delta 不带 wire sequence，禁止把 provider chunk 序号直接透传。
+- 每个带准确 usage 的物理 attempt 在 ledger 提交后发送一条 `usage`；成功流必须至少发送一个
+  `progress`、一个 `usage(attempt_status=succeeded)` 和一个 `done.succeeded`。成功 provider 响应缺 terminal usage
+  视为 `llm.provider_protocol_error`，不得发送成功 `done`。
+- 429 / 网络错误 / provider timeout 只在尚未发送任何 `content / thinking` 时透明 retry 一次；已有语义输出后失败必须以
+  `partial_failed` 结束，禁止把重试生成的第二份开头继续 append。
 - SSE chunk 不得包含完整 prompt、provider key、cookie、CSRF token。
 
 错误 chunk：
@@ -645,7 +712,8 @@ SSE 约束：
 }
 ```
 
-M1 不做精细 sequence 续传。断线后用户可刷新，服务端按任务状态返回当前结果或错误。
+M1 不持久化正文 chunk，也不做 sequence 续传。客户端断开只 detach 下游订阅，不取消 provider 与后台
+业务任务；用户刷新后按章节 / 任务状态读取最终结果或错误。
 
 ---
 
@@ -662,7 +730,8 @@ packages/shared/src/api/
 ├── chapters.ts
 ├── director.ts
 ├── reviews.ts
-└── sse.ts
+├── sse.ts
+└── llm-stream.ts
 ```
 
 约束：
@@ -1056,6 +1125,8 @@ M1 只支持更新节点文本、标题、同级排序与 metadata；复杂拖�
 
 保存作者编辑中的 L2 草稿。这里使用独立 `draft_revision`，不推进章节主 `revision`，避免 5 秒一次的草稿写入把章节元数据版本号冲得很高。
 
+**状态门禁**：仅当章节 `status ∈ {USER_REVIEW, APPROVED}` 时允许保存草稿；其余状态（BACKLOG / DRAFTING / REVIEWING / REVISING / BLOCKED）返回 `chapter.edit_not_allowed`(422)。此门禁由**后端 service 层**强制（不变量守卫落 service 层、不依赖前端只渲染入口按钮，见 `editor-and-author-mode.md` 编辑入口决议），与前端"仅 USER_REVIEW / APPROVED 显示 `[编辑章节正文]`"一致。
+
 **Request**：`DraftPatchRequest`
 
 ```json
@@ -1084,7 +1155,9 @@ M1 只支持更新节点文本、标题、同级排序与 metadata；复杂拖�
 }
 ```
 
-**Errors**：`chapter.not_found`、`chapter.draft_revision_conflict`、`chapter.edit_not_allowed`、`content_safety.blocked`。
+**Errors**：`chapter.not_found`、`chapter.draft_revision_conflict`、`chapter.edit_not_allowed`。
+
+> L2 草稿保存**不触发内容安全扫描**（不调 `ContentSafetyService`）：草稿是编辑过程中的临时态、约 5 秒一次高频写入，实时扫描既有性能开销、又会打断作者输入。违禁内容统一由 L3——publish / revert 的 git commit 前置 hook（见 `../../cross-cutting/content-safety.md` §L3 与"应用时机"）——在用户主动 `[保存版本]` 时兜底拦截；故本端点错误面**不含** `content_safety.blocked`。`draft_content_temp` 上限（500,000 字符）与 `draft_revision` 乐观锁仍在本端点校验。
 
 **409 current**：必须返回当前 `draft_revision`、`draft_content_temp`、`draft_updated_at`、`draft_session_id`。
 
@@ -1197,7 +1270,7 @@ Writer 切片接线时，非空 `rule_id` 必须再次断言其与 Chapter 同 t
 
 **Response `201`**：`ChapterVersionResource`。
 
-**Errors**：`chapter.not_found`、`chapter.revision_conflict`、`chapter.invalid_transition`（仅 `submit_for_review=true` 且当前状态不可迁 `REVIEWING` 时）、`gitea.version_not_found`、`gitea.unavailable`。冲突族只暴露 `chapter.revision_conflict`（不外露 `draft_revision_conflict` / `git_ref_conflict`——revert 仅主行单锁、不碰草稿）。
+**Errors**：`chapter.not_found`、`chapter.revision_conflict`、`chapter.invalid_transition`（仅 `submit_for_review=true` 且当前状态不可迁 `REVIEWING` 时）、`content_safety.revert_blocked`（目标历史版本含黑名单命中，L3 拦截、commit 前拒，#99）、`gitea.version_not_found`、`gitea.unavailable`。冲突族只暴露 `chapter.revision_conflict`（不外露 `draft_revision_conflict` / `git_ref_conflict`——revert 仅主行单锁、不碰草稿）。
 
 **Side effects**：Gitea commit；更新 `chapters.git_ref`、`revision`；追加 `chapter.reverted` 事件；`submit_for_review` 为 true 时进入 `REVIEWING`。
 
@@ -1576,7 +1649,8 @@ interface ChapterRevertRequest {
 | `chapter.streaming_locked` | 423 | Writer 正在流式生成，同章拒绝重复生成 |
 | `chapter.edit_not_allowed` | 422 | 当前章节状态不允许作者编辑 |
 | `review.git_ref_mismatch` | 409 | 审核请求 git_ref 与当前章节不一致 |
-| `content_safety.blocked` | 422 | 内容合规拦截 |
+| `content_safety.blocked` | 422 | 内容合规拦截（publish / L1 输入；引导编辑当前正文） |
+| `content_safety.revert_blocked` | 422 | 内容合规拦截（revert 回退含违禁词的历史版本；引导改选其他版本，#99） |
 | `quota.daily_token_limit_reached` | 429 | 用户日 token 软上限 100% 阻塞 |
 | `quota.project_monthly_cost_limit_reached` | 429 | 项目月成本上限 100% 阻塞 |
 | `llm.gateway_circuit_tripped` | 503 | provider 熔断或兜底失败 |

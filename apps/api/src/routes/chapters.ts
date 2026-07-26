@@ -16,11 +16,12 @@
 import { Hono } from "hono";
 import type { Context } from "hono";
 
-import type { PublishChapterCommand, RevertChapterCommand } from "@narrative-maestro/core";
+import type { PublishChapterCommand, RevertChapterCommand, SaveDraftCommand } from "@narrative-maestro/core";
 import {
   ChapterDetailQuerySchema,
   ChapterPublishRequestSchema,
-  ChapterRevertRequestSchema
+  ChapterRevertRequestSchema,
+  DraftPatchRequestSchema
 } from "@narrative-maestro/shared";
 
 import { AppError } from "../lib/app-error.ts";
@@ -33,7 +34,8 @@ import {
   chapterRecordToResource,
   chapterVersionContentToResource,
   chapterVersionDiffToResource,
-  chapterVersionListItemToResource
+  chapterVersionListItemToResource,
+  draftSaveResultToResource
 } from "../lib/wire/chapter-mapper.ts";
 import type { BusinessRouteDeps } from "./projects.ts";
 import type { AppEnv } from "../types.ts";
@@ -77,6 +79,25 @@ export function createChapterRoutes(deps: Readonly<BusinessRouteDeps>): Hono<App
     }
     const chapter = await deps.chapterService.getChapter(ctx, chapterId);
     return ok(c, chapterRecordToResource(chapter));
+  });
+
+  // PATCH /api/v1/chapters/{chapterId}/draft：保存作者编辑中的 L2 草稿（draft_revision 乐观锁，不推进主 revision）。
+  // 非幂等写（无 Idempotency-Key）；CSRF 由 boundary 中间件覆盖非安全方法、body-limit 走 draft 档（json-body-limit）。
+  // 不扫内容安全（L2 高频草稿，违禁内容由 L3 publish/revert 兜底，content-safety.md）。成功统一 200 DraftPatchResponse。
+  // 状态门禁（仅 USER_REVIEW/APPROVED）+ 草稿锁冲突翻译在 service 层；DomainError 由全局 onError 映射。
+  routes.patch("/:chapterId/draft", async (c) => {
+    const ctx = c.get("tenantContext");
+    const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found", "chapter_id");
+    const body = await parseJsonBody(c, DraftPatchRequestSchema);
+    // client_updated_at 已由 schema 校验存在，但 M1 服务端不消费（draft_revision 才是并发权威锁）——不入 command。
+    const command: SaveDraftCommand = {
+      chapterId,
+      draftContentTemp: body.draft_content_temp,
+      expectedDraftRevision: body.draft_revision,
+      draftSessionId: body.draft_session_id
+    };
+    const result = await deps.chapterService.saveDraft(ctx, command);
+    return ok(c, draftSaveResultToResource(result));
   });
 
   // POST /api/v1/chapters/{chapterId}/publish：把 L2 草稿提交为正式版本（幂等 + 跨存储 Gitea commit）。

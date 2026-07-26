@@ -298,6 +298,7 @@ interface ChapterRepository {
   findChapterById(chapterId: ChapterId): Promise<ChapterRecord | null>;
   insertChapter(input: ChapterInsert): Promise<ChapterRecord>;
   updateChapterStatus(input: ChapterStatusTransition): Promise<ChapterRecord | null>;
+  lockChapterForDraftSave(chapterId: ChapterId): Promise<ChapterRecord | null>;
   saveDraft(input: DraftSaveInput): Promise<DraftSaveResult>;
   publishGitRef(input: ChapterPublishInput): Promise<ChapterRecord | null>;
   revertGitRef(input: ChapterRevertInput): Promise<ChapterRecord | null>;
@@ -313,6 +314,8 @@ interface ChapterVersionRepository {
 ```
 
 状态迁移合法性不由 Repository 自己猜，必须由 service 调 transition function 校验后再调用 Repository。
+
+`lockChapterForDraftSave` 是 L2 草稿保存的状态门禁线性化点：以 `SELECT ... FOR UPDATE` 按 `chapter_id + deleted_at IS NULL` 一次锁住 active chapter，**不附加主 `revision` 条件**；service 必须在同一 `withTenantTransaction` 内先完成资源 / 归属可见性校验，再取得该行锁，随后以锁内最新 `status` 强制 `{USER_REVIEW, APPROVED}` 门禁，最后调用 `saveDraft`。行锁持有到草稿 UPDATE 与事务提交结束，保证并发 `submit_for_review` 要么先提交、草稿看到 `REVIEWING` 后返回 `chapter.edit_not_allowed(422)`，要么等待草稿先提交后再迁移；禁止退回“普通 SELECT 状态后只按 `draft_revision` UPDATE”的 TOCTOU 写法，也禁止用带 `expectedRevision` 的条件锁循环模拟无条件锁（持续主行写会造成无界饥饿）。
 
 `publishGitRef` 的 `ChapterPublishInput` 必须在**同一条 UPDATE** 内原子校验三把锁——`expectedRevision`（主行）、`expectedDraftRevision`（草稿锁）、`expectedBaseGitRef`（当前 git_ref 须等于 base），任一不匹配分别返回 `chapter.revision_conflict` / `chapter.draft_revision_conflict` / `chapter.git_ref_conflict`；成功时同条 UPDATE 清空 `draft_content_temp`（草稿已发布）+ **内部自增主行 `revision`（`= revision + 1`，与 `updateChapterStatus` 一致、对齐 eventstore-spec 发布流程的 `revision++`；不外露 `newRevision`，避免 caller 传错跳号 / 回写同版本 / 污染 EventStore before-after 证据链）** + **推进 `draft_revision`（`= draft_revision + 1`），使所有在途 `saveDraft` 的草稿锁立即失效**。后者是硬约束：若发布只清空内容而不推进 `draft_revision`，则发布前抢读到旧 `draft_revision` 的在途自动保存仍能命中乐观锁，把发布前的旧草稿写回 `draft_content_temp`（草稿"诈尸"，lost update）。禁止「先 SELECT 后 UPDATE」的非原子写法。
 
@@ -424,7 +427,7 @@ interface IdempotencyRepository {
 - 已存在且 `processing` 未超时：返回 `in_progress`，service 映射为 `request.idempotency_in_progress`。
 - 已存在且 `succeeded`：replay 复现首次成功的**业务 payload + status 语义**（`response_status` + 持久化的资源快照 `response_body`，非完整 HTTP envelope），meta 用当次请求（业务一致，非逐字节相同）。
 - 已存在且 `failed_retryable` 且 hash 相同：允许重新进入 `processing`。
-- 已存在且 `failed_final`：replay 复现首次冻结的错误 payload + status；`ConflictErrorCode` 的 payload 含 `current`，meta 用当次请求。
+- 已存在且 `failed_final`：replay 复现首次冻结的错误 payload + status；`ConflictErrorCode` 的 payload 含 `current`，`content_safety.blocked` 的 payload 含专用 `blocked_terms`，meta 用当次请求。
 - 新记录可由 `begin` 同步保存服务端生成的 `operation_context`；已存在同 key+hash 的记录无论 processing reclaim 或 failed_retryable reclaim，都必须返回首次值并忽略本次候选值，绝不覆盖。hash 冲突先于 context 使用判定。
 - `operation_context` 只用于恢复外部副作用所需的稳定身份，必须经 operation 专属严格 decoder 校验。需要 context 的 started/reclaim 行若值缺失或损坏，UoW 以确定性内部错误响亮上报并落 final `system.unknown`，不得按普通未知错误归为 retryable 形成重试风暴。
 - 终态不可逆：`markSucceeded` / `markFailedRetryable` / `markFailedFinal` 都只能以 CAS 从 `processing` 转移；`succeeded` / `failed_final` 不得被任何失败回写、迟到成功或 reclaim 覆盖。`failed_retryable → processing` 只允许由持有 `FOR UPDATE` 行锁的 `begin/reclaim` 执行。CAS 未命中时必须在同一事务重读并区分既有终态；行缺失或仍为其它非终态属于持久化不变量错误，必须响亮失败，不能静默当作已写成功。
@@ -452,7 +455,7 @@ sha256(operationType + NUL + canonical_json(command_input))
 ```text
 const outcome = await withIdempotentUnitOfWork(
   ctx,
-  { operationType, idempotencyKey, requestHash, successStatus, resourceType, resourceIdOf, toSnapshot },
+  { operationType, idempotencyKey, requestHash, successStatus, resourceType, resourceIdOf, toSnapshot, onFinalFailure? },
   async (tx) => {
     // 回调只写业务逻辑：UoW 外层已处理 begin / replay / conflict / in_progress 判定
     -> business repository writes        // service 组合一个或多个 Repository 单表写
@@ -474,14 +477,14 @@ const outcome = await withIdempotentUnitOfWork(
 
 **分段事务结构 + opts 语义 + replay 一致性（A.07 落地）**：
 
-- **事务切分**：① `begin` 独立短事务提交（使 `processing` 标记 / 失败终态能在业务回滚后存活）→ ② 可选的已提交结果恢复短事务（只对带稳定 `operation_context` 且提供 `recoverCommittedResult` 的操作启用）→ ③ 业务写 + `append` + `markSucceeded` 同一事务原子（即 tx2）→ ④ 业务回调抛错时另起事务 CAS `markFailedFinal`（确定性业务拒绝，携完整错误 payload）/ `markFailedRetryable`（未预期错误）。进程在 tx2 与失败记录之间崩溃则 `processing` 行留到 `expiresAt` 超时，由后续重试 reclaim。
-- **opts 字段**：`successStatus`（业务成功语义状态，create=201 / 其余=200）、`resourceType` / `resourceIdOf(result)`（从 tx2 实际结果提取成功主资源 ID，避免 reclaim 或无变化短路把本次未使用的预生成 ID 写入审计列）、`toSnapshot(result)`（domain → 可持久化 JSON 快照的纯函数；A.08 注入 domain→wire 资源映射，使快照 JSON-safe，core 不 import wire DTO）。`resourceIdOf` 与 `toSnapshot` 都是无 IO 的确定性投影；抛错按映射缺陷 fail closed 为 final `system.unknown`。
+- **事务切分**：① `begin` 独立短事务提交（使 `processing` 标记 / 失败终态能在业务回滚后存活）→ ② 可选的已提交结果恢复短事务（只对带稳定 `operation_context` 且提供 `recoverCommittedResult` 的操作启用）→ ③ 业务写 + `append` + `markSucceeded` 同一事务原子（即 tx2）→ ④ 业务回调抛错时另起事务 CAS `markFailedFinal`（确定性业务拒绝，携完整错误 payload）/ `markFailedRetryable`（未预期错误）；若本次 CAS 确实落下 `failed_final`，可在同一事务继续执行 `onFinalFailure`。进程在 tx2 与失败记录之间崩溃则 `processing` 行留到 `expiresAt` 超时，由后续重试 reclaim。
+- **opts 字段**：`successStatus`（业务成功语义状态，create=201 / 其余=200）、`resourceType` / `resourceIdOf(result)`（从 tx2 实际结果提取成功主资源 ID，避免 reclaim 或无变化短路把本次未使用的预生成 ID 写入审计列）、`toSnapshot(result)`（domain → 可持久化 JSON 快照的纯函数；A.08 注入 domain→wire 资源映射，使快照 JSON-safe，core 不 import wire DTO）、`onFinalFailure(tx,error)`（可选，只允许本地 PG 失败审计）。`resourceIdOf` 与 `toSnapshot` 都是无 IO 的确定性投影；抛错按映射缺陷 fail closed 为 final `system.unknown`。`onFinalFailure` 必须在失败 CAS 返回 `marked` **之后**运行并与该 CAS 原子提交；CAS 返回已有 succeeded / failed_final、retryable 失败或 replay 时不得调用，避免 ambiguous commit 被误记失败或重复审计。
 - **可恢复 operation context（#73）**：需要在外部副作用前稳定服务端身份的操作可额外提供 `operationContext={ initialValue, decode }`。tx1 新建行时持久化 `initialValue`；reclaim 返回首次值；UoW 只把经 `decode` 验证后的 context 传给 `externalEffect`。无此需求的纯 PG 写和 chapter publish/revert 省略该选项，行为不变。context 不是 request_hash 的一部分——它是同一用户意图的服务端执行身份，而非客户端命令字段。
 - **已提交结果恢复（#94）**：需要处理历史 poisoned retryable 的操作可在稳定 context 上额外提供 `recoverCommittedResult(tx, context)`，返回 `{ kind:"not_found" }` 或 `{ kind:"recovered", result }`。它在 externalEffect 前的短事务运行，只允许读取并严格验证该 context 对应的业务结果，不自行写幂等状态或调用外部系统；命中时由 UoW 在同一事务完成 `resourceIdOf`、`toSnapshot` 与 CAS `markSucceeded`，随后以 replay outcome 返回，不执行 externalEffect / tx2 业务回调。恢复器发现“主资源存在但组成、事件或命令字段不匹配”时必须抛确定性恢复不变量错误，UoW 冻结 final 500；因为此时外部钩子尚未运行，不做补偿。普通查询抖动仍按 retryable 分类。
 - **`toSnapshot` 失败分类（#8）**：`toSnapshot` 在 tx2 内 `markSucceeded` 前调用，落在「决定 tx2 成败」的事务边界内——这是**刻意的**，`markSucceeded` 必须与业务写 + `append` 原子（否则出现「有成功标记但快照无效」或反之的中间态）。契约既约定它是**纯函数**（无 IO、确定性），其抛错必属**确定性映射 bug**（意外 null / 不可序列化字段 / mapper 自身缺陷），**重试必再抛**。故 UoW **不**把它归入普通「未预期错误 → `failed_retryable`」（那会造成「本应成功的写被回滚 + 确定性 bug 被判可重试」的重试风暴），而是：① 抛出前经 `onBackgroundError("idempotency.toSnapshot", err)` **响亮上报**（不埋雷）；② tx2 照常回滚（拿不到有效快照就不留半成品成功行）；③ 落 **`failed_final`**（同 key 后续 replay 原失败，不占 key 重试）；④ 对外仍以 `system.unknown` / 500 呈现，绝不泄露内部映射细节。core 内以独立错误类 `SnapshotSerializationError` 承载（不是 `DomainError` 的「业务拒绝」，而是内部序列化缺陷的确定性子类）。
-- **replay 一致性**：复现的是**业务 payload + status 语义**，`meta.request_id` / `trace_id` 用当次 replay 请求。失败快照通常为 `{ error_code, params }`；`ConflictDomainError` 为 `{ error_code, params, current }`。UoW 须先识别该专用错误；普通 Domain/Repository 冲突码一律 final 500 fail closed。
+- **replay 一致性**：复现的是**业务 payload + status 语义**，`meta.request_id` / `trace_id` 用当次 replay 请求。失败快照通常为 `{ error_code, params }`；`ConflictDomainError` 为 `{ error_code, params, current }`；`ContentSafetyDomainError` 为 `{ error_code, params, blocked_terms }`。UoW 须先识别这些专用错误；缺专用字段或 schema 损坏时 final 500 fail closed。
 
-**tx2 ambiguous commit（#94）**：事务执行器抛出 commit/连接错误并不能证明服务端已回滚。UoW 捕获 tx2 异常后照常尝试失败 CAS：若 `processing → failed_*` 成功，按原失败分类继续；若 CAS 未命中且同事务重读为 `succeeded` / `failed_final`，说明终态已经由另一已提交事务决定，必须直接返回该持久化 replay，且不得执行补偿。这样“服务端已提交、客户端只收到断线”的当前请求可自愈为 replay success；即使响应再次丢失，下一次同 key 也由 `begin` 直接 replay，绝不重跑外部副作用。不得仅凭异常类型猜测 commit 结果，也不得用 tx3 把终态降级。
+**tx2 ambiguous commit（#94）**：事务执行器抛出 commit/连接错误并不能证明服务端已回滚。UoW 捕获 tx2 异常后照常尝试失败 CAS：若 `processing → failed_*` 成功，按原失败分类继续；若 CAS 未命中且同事务重读为 `succeeded` / `failed_final`，说明终态已经由另一已提交事务决定，必须直接返回该持久化 replay，且不得执行补偿或 `onFinalFailure`。这样“服务端已提交、客户端只收到断线”的当前请求可自愈为 replay success；即使响应再次丢失，下一次同 key 也由 `begin` 直接 replay，绝不重跑外部副作用。不得仅凭异常类型猜测 commit 结果，也不得用 tx3 把终态降级。
 
 ### 7.3 跨存储写操作
 

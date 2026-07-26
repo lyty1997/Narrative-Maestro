@@ -16,6 +16,7 @@
 import { z } from "zod";
 
 import type { UUIDv7 } from "./common.ts";
+import { ContentSafetyBlockedParamsSchema, ContentSafetyBlockedTermSchema } from "./content-safety.ts";
 
 // ── 错误码全集（§9 矩阵；用 as const 元组做单源，下方 ErrorCode / schema / 状态表都从它派生）──
 export const ERROR_CODES = [
@@ -52,6 +53,7 @@ export const ERROR_CODES = [
   "chapter.edit_not_allowed",
   "review.git_ref_mismatch",
   "content_safety.blocked",
+  "content_safety.revert_blocked",
   "quota.daily_token_limit_reached",
   "quota.project_monthly_cost_limit_reached",
   "llm.gateway_circuit_tripped",
@@ -98,6 +100,7 @@ export const ERROR_HTTP_STATUS: Readonly<Record<ErrorCode, number>> = {
   "chapter.edit_not_allowed": 422,
   "review.git_ref_mismatch": 409,
   "content_safety.blocked": 422,
+  "content_safety.revert_blocked": 422,
   "quota.daily_token_limit_reached": 429,
   "quota.project_monthly_cost_limit_reached": 429,
   "llm.gateway_circuit_tripped": 503,
@@ -115,6 +118,15 @@ export const CONFLICT_ERROR_CODES = [
   "chapter.git_ref_conflict"
 ] as const satisfies readonly ErrorCode[];
 export type ConflictErrorCode = (typeof CONFLICT_ERROR_CODES)[number];
+
+// ── 内容合规拦截错误码子集：共用同一份 blocked_terms 高亮封套，仅 error_code 不同以驱动前端差异化引导文案 ──
+// `content_safety.blocked`（publish/L1：请编辑当前正文再提交）与 `content_safety.revert_blocked`（revert：
+// 违禁内容在目标历史版本里、无法"编辑该版本"，引导改选其他版本 / 从当前正文重编发布）。前端据 error_code 分流 i18n。
+export const CONTENT_SAFETY_ERROR_CODES = [
+  "content_safety.blocked",
+  "content_safety.revert_blocked"
+] as const satisfies readonly ErrorCode[];
+export type ContentSafetyBlockedErrorCode = (typeof CONTENT_SAFETY_ERROR_CODES)[number];
 
 // params 只允许可序列化标量（§2.2a：Record<string, string|number|boolean|null>）。
 export type ErrorParams = Readonly<Record<string, string | number | boolean | null>>;
@@ -135,3 +147,46 @@ export interface ConflictErrorResponse<C extends ConflictErrorCode, TCurrent> {
   request_id: UUIDv7;
   trace_id: UUIDv7;
 }
+
+// 内容合规失败持久化体：不含 request/trace（重放时按当次请求注入），但保留前端高亮所需的命中快照。
+export const ContentSafetyBlockedFailureBodySchema = z
+  .object({
+    // publish 与 revert 复用同一封套结构，error_code 二选一（见 CONTENT_SAFETY_ERROR_CODES）；
+    // 冻结体在 idempotent-uow 由 err.code 派生，replay 时按此枚举校验回放。
+    error_code: z.enum(CONTENT_SAFETY_ERROR_CODES),
+    params: ContentSafetyBlockedParamsSchema,
+    blocked_terms: z.array(ContentSafetyBlockedTermSchema).min(1).max(10_000)
+  })
+  .strict()
+  .superRefine((body, ctx) => {
+    if (body.params.blocked_terms_count !== body.blocked_terms.length) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["params", "blocked_terms_count"],
+        message: "blocked_terms_count 必须等于不同命中 term 的数量"
+      });
+    }
+    const highestSeverity = body.blocked_terms.some((blocked) => blocked.severity === "critical")
+      ? "critical"
+      : "warning";
+    if (body.params.severity !== highestSeverity) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["params", "severity"],
+        message: "params.severity 必须等于命中项的最高等级"
+      });
+    }
+    if (new Set(body.blocked_terms.map((blocked) => blocked.term)).size !== body.blocked_terms.length) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["blocked_terms"],
+        message: "blocked_terms 不得包含重复 term"
+      });
+    }
+  });
+export type ContentSafetyBlockedFailureBody = Readonly<z.infer<typeof ContentSafetyBlockedFailureBodySchema>>;
+
+export type ContentSafetyBlockedErrorResponse = ContentSafetyBlockedFailureBody & {
+  readonly request_id: UUIDv7;
+  readonly trace_id: UUIDv7;
+};

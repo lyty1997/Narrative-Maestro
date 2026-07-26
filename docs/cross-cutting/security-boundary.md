@@ -256,11 +256,11 @@ return { allowed, math.floor(tokens), retry }
 
 ## 10. 供应链（#39，已实现）
 
-依赖漏洞扫描已落地（commit `436d3f3` + `2110f1a`）：`.github/dependabot.yml` 每周检查 npm 与 github-actions，常规版本更新 PR 进入 `dev`；PR/push 的 CI `dependency-audit` job 阻断 high/critical。GitHub 远端同时启用 Dependency Graph、Dependabot Alerts 与 Dependabot Security Updates；安全更新若先进入默认分支 `main`，owner 须在下一次 `dev → main` 发布前把同一修复正向同步到 `dev`，避免开发分支重新带回漏洞。独立定时门禁每天显式扫描 `main` 与 `dev`，任意已知漏洞都保持该专用任务红灯；这不收紧 PR/push 的既定 high+ 合并门槛，moderate/low 由专用红灯持续提示并交 Dependabot 更新链路跟进。**首次接入即挖出并修复 1 critical + 2 high**（vitest UI RCE / hono CORS 反射 / vite 路径绕过）。
+依赖漏洞扫描已落地（commit `436d3f3` + `2110f1a`）：`.github/dependabot.yml` 每周检查 npm、github-actions 与开发 Compose 镜像，所有自动更新 PR 只进入唯一长期维护分支 `main`；`dev` 由 owner 人工维护，不接收 Dependabot 升级 PR。PR/push 的 CI `dependency-audit` job 仍覆盖 `main` 与 `dev`，阻断 high/critical 与无法定级公告。GitHub 远端同时启用 Dependency Graph、Dependabot Alerts 与 Dependabot Security Updates；owner 须在下一次 `dev → main` 发布前把 `main` 的依赖与安全修复正向同步到 `dev`，避免开发分支重新带回已修漏洞。独立定时门禁每天固定扫描 `main`，任意已知漏洞都保持该专用任务红灯；`dev` 则由每次 push/PR 的 high+ fail-closed 门禁保护，不承担长期 all-severity 监控噪音。**首次接入即挖出并修复 1 critical + 2 high**（vitest UI RCE / hono CORS 反射 / vite 路径绕过）。这不收紧 PR/push 的既定 high+ 合并门槛，main 的 moderate/low 由专用红灯持续提示并交 Dependabot 更新链路跟进。
 
 **2026-07-15 工具迁移（`4b4ba86` + `536d191`）**：npm 退役 `/-/npm/v1/security/audits/quick`（及旧 fallback）端点（返回 410），`pnpm audit`（含 pnpm 10.30.2）命中即整体报错退出、audit job 全仓变红（非查出漏洞）。改用 **osv-scanner**（读 `pnpm-lock.yaml`、查 osv.dev，不依赖 npm 退役端点）+ `scripts/audit-osv-gate.mjs` 按严重度裁决。**分级口径**：优先 GHSA 严重度标签（osv.dev `database_specific.severity`，对齐旧 `--audit-level high` 的口径）；CVSS 聚合分（`groups[].max_severity`）仅标签缺失时回退——**不擅自收紧成 CVSS 阈值**（如 uuid `GHSA-w5hq-g745-h8pq` 的 CVSS_V3 为 7.5、按分算 high，但 GHSA 标签 MODERATE，仍放行）。**fail-closed**：报告缺失 / 非法 JSON / 任一 advisory 无法分级（包括无 severity/CVSS 的恶意包通告或 schema 漂移）→ 阻断并列出无法裁决项；即使同一报告另有可分级漏洞，也绝不把「没读懂」当「没 high+」放绿。旧 npmmirror registry 「audit 端点不实现」坑点随 `pnpm audit` 弃用一并作废。
 
-供应链执行面固定为可复核输入：GitHub Actions 使用完整 commit SHA，workflow 显式限制 `contents: read`，checkout 后不把 `GITHUB_TOKEN` 持久化进 Git 配置；osv-scanner 固定版本并校验 GitHub release 资产 SHA-256。这样升级仍可审阅，但单次 CI 不会因浮动 action 标签、扫描器 latest 或资产替换而静默改变执行内容。
+供应链执行面固定为可复核输入：GitHub Actions 使用完整 commit SHA，workflow 显式限制 `contents: read`，checkout 后不把 `GITHUB_TOKEN` 持久化进 Git 配置；osv-scanner 固定版本并校验 GitHub release 资产 SHA-256；开发 Compose 镜像保留可读 tag、同时钉到 OCI index digest，由 Dependabot 跟踪后续 digest 更新。这样版本更新仍可审阅，但单次 CI 与本地服务启动不会因浮动 tag、action 标签、扫描器 latest 或资产替换而静默改变执行内容。
 
 ## 11. 落地路线图
 

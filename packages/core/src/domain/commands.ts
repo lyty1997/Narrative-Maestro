@@ -86,3 +86,15 @@ export interface RevertChapterCommand {
   commitMessage: string;
   submitForReview: boolean;
 }
+
+// L2 草稿保存命令（#19 / m1-api-contract §7.5 PATCH /draft）：把作者编辑中的临时正文写入 draft_content_temp，
+// 用独立 draftRevision 乐观锁（不推进主 revision）。非幂等写（无 Idempotency-Key），走 withTenantTransaction。
+// 状态门禁在 service 层强制：仅 status ∈ {USER_REVIEW, APPROVED} 允许，其余 → chapter.edit_not_allowed。
+// 注：wire 层 client_updated_at 是客户端「本地最后修改时刻」提示，M1 服务端不消费（draft_revision 才是权威并发锁，
+// 且落库 draft_autosaved 事件已延后）——故不进 command，仅在路由处按 schema 校验其存在，不向下透传。
+export interface SaveDraftCommand {
+  chapterId: ChapterId;
+  draftContentTemp: string;
+  expectedDraftRevision: number;
+  draftSessionId: string;
+}
