@@ -5,6 +5,10 @@
   "type": "module",
   "pnpm": {
     "overrides": {
+      "ajv@8>fast-uri": "3.1.4",
+      "minimatch@10>brace-expansion": "5.0.8",
+      "next>postcss": "8.5.23",
+      "next>sharp": "0.35.3",
       "vite": "^7.3.5"
     }
   },
@@ -61,9 +65,9 @@
     "@narrative-maestro/core": "workspace:*",
     "@narrative-maestro/llm": "workspace:*",
     "@narrative-maestro/shared": "workspace:*",
-    "@auth/drizzle-adapter": "^1.11.2",
+    "@auth/drizzle-adapter": "^1.11.3",
     "drizzle-orm": "^0.45.2",
-    "next-auth": "^4.24.14",
+    "next-auth": "^4.24.15",
     "postgres": "^3.4.9"
   }
 }
