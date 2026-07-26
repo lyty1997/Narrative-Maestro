@@ -63,7 +63,7 @@
     "@narrative-maestro/shared": "workspace:*",
     "@auth/drizzle-adapter": "^1.11.2",
     "drizzle-orm": "^0.45.2",
-    "next-auth": "^4.24.14",
+    "next-auth": "^4.24.15",
     "postgres": "^3.4.9"
   }
 }
