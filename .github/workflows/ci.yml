@@ -11,6 +11,9 @@ on:
       - main
       - dev
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -23,16 +26,18 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v6
+        uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271 # v6
         with:
           version: 10.30.2
           run_install: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 22
           cache: pnpm
@@ -56,29 +61,32 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       # 用 osv-scanner（读 pnpm-lock.yaml、查 osv.dev）替代 pnpm audit：npm 于 2026-07 退役了
       # /-/npm/v1/security/audits/quick 及旧 fallback 端点（返回 410），pnpm audit（含 10.30.2）命中即整体报错退出、
       # CI 全仓变红。osv-scanner 不依赖 npm 退役端点，直接解析 lockfile，无需装 node_modules。（#39 门禁迁移）
       - name: Setup Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 22
 
-      # 动态解析最新 release 的 linux-amd64 资产下载（避免硬编码版本/资产名猜错）。schema 变动由 gate 脚本 fail-closed 兜底。
+      # 固定 release 与 GitHub 官方资产 digest，避免 latest/资产替换造成不可复现或供应链漂移。
       - name: Install osv-scanner
+        env:
+          OSV_VERSION: "2.4.0"
+          OSV_SHA256: "15314940c10d26af9c6649f150b8a47c1262e8fc7e17b1d1029b0e479e8ed8a0"
         run: |
-          TAG=$(curl -sSfL https://api.github.com/repos/google/osv-scanner/releases/latest \
-            | node -e "const d=JSON.parse(require('fs').readFileSync(0));console.log(d.tag_name)")
-          echo "osv-scanner 最新 tag: $TAG"
-          ASSET=$(curl -sSfL "https://api.github.com/repos/google/osv-scanner/releases/tags/$TAG" \
-            | node -e "const d=JSON.parse(require('fs').readFileSync(0));const a=(d.assets||[]).find(a=>/osv-scanner/.test(a.name)&&/linux/.test(a.name)&&/amd64/.test(a.name)&&!/\.(sig|pem|deb|rpm|apk|sbom|json|txt)$/.test(a.name));console.log(a?a.browser_download_url:'')")
-          echo "资产: $ASSET"
-          test -n "$ASSET"
-          curl -sSfL -o /usr/local/bin/osv-scanner "$ASSET"
-          chmod +x /usr/local/bin/osv-scanner
-          osv-scanner --version
+          OSV_PATH="${RUNNER_TEMP}/osv-scanner"
+          curl -sSfL \
+            -o "$OSV_PATH" \
+            "https://github.com/google/osv-scanner/releases/download/v${OSV_VERSION}/osv-scanner_linux_amd64"
+          printf '%s  %s\n' "$OSV_SHA256" "$OSV_PATH" | sha256sum --check --strict
+          chmod +x "$OSV_PATH"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+          "$OSV_PATH" --version
 
       # 扫 lockfile → JSON。osv-scanner：0=无发现、1=有发现；仅这两种结果交给下一步按严重度裁决。
       # 其它退出码表示扫描失败或未发现可扫描包，必须原码失败，不能伪装成零漏洞。
@@ -99,7 +107,7 @@ jobs:
           node -e "const j=require('./osv.json');const p=(j.results||[]).flatMap(r=>r.packages||[]);const v=p.flatMap(x=>x.vulnerabilities||[]);const g=p.flatMap(x=>x.groups||[]);console.log('packages',p.length,'vulns',v.length,'groups',g.length);console.log('sample group',JSON.stringify(g[0]||null));console.log('sample vuln.db_specific',JSON.stringify((v[0]||{}).database_specific||null))"
 
       # 已定级漏洞只在 high/critical 时失败（对齐旧 pnpm audit --audit-level high）；任一无法定级 advisory
-      # fail-closed 交人工核对。moderate/low 由 Dependabot 每周 PR 跟进，不让低危通告随机挂无关 PR。
+      # fail-closed 交人工核对。moderate/low 在 PR/push 放行，由独立定时审计保持可见并交 Dependabot 更新链路跟进。
       - name: Gate on severity (fail-closed)
         run: node scripts/audit-osv-gate.mjs osv.json
 
@@ -110,16 +118,18 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v6
+        uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271 # v6
         with:
           version: 10.30.2
           run_install: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 22
           cache: pnpm

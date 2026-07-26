@@ -3191,3 +3191,11 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **验证**：基于 `main` 独立生成 lockfile，确认 24 条公告涉及的 10 个 package 均不再落入 GitHub 给出的 vulnerable range；本地执行 frozen install、`pnpm verify`、`core-utils transformSync` 配置编译 smoke、集成测试、真实 PostgreSQL / Gitea 测试、生产构建与 `git diff --check`。远端 CI 将执行 OSV 扫描，Dependabot 告警关闭状态待 hotfix PR 合并后复核。
 
 **边界**：仅改变依赖版本和锁文件，不改变产品范围、架构、接口、状态机、数据模型或错误码；不读取或写入生产数据、真实账户、隐私或资金。
+
+### 2026-07-26 | main 纯 CI 执行面加固发布
+
+**完成内容**：从最新 `main` 单独移植已在 `dev` 验证的 CI 执行面加固，不合入开发分支的应用功能或依赖树。CI 与 Stability 的第三方 Actions 全部固定到已核实的完整 commit SHA，workflow 显式限制 `contents: read`，所有 checkout 均禁用凭据持久化；osv-scanner 固定 `v2.4.0` 并在执行前校验官方 release 资产 SHA-256。新增每日 `main` / `dev` 矩阵依赖审计，PR/push 继续只阻断 high/critical 与无法定级公告，独立定时任务则让任意已知漏洞保持专用红灯；Stability 的手动与定时入口统一固定检查长期维护分支 `main`，两条定时 workflow 使用与实际目标一致的固定 concurrency group，避免从不同 dispatch ref 重复运行同一检查。分支治理说明同步为当前私有仓库套餐下的真实人工门禁。
+
+**验证**：离线 frozen install 复用锁文件成功；沙箱外完整 `pnpm verify` 全绿（27 files / 339 tests），包含文档链接、裸 NUL、Prettier YAML 解析、TypeScript、ESLint 与单元测试；`pnpm test:integration` 全绿（10 files / 205 tests），API 与 Web production build 通过。通过 GitHub API 逐一回读 checkout v7、pnpm/action-setup v6 与 setup-node v6.5.0 的官方 tag/annotated tag 目标，确认固定 SHA；setup-node 刻意保留 `main` 既有 v6 major，不夹带 `dev` 的 v7 升级。全仓 workflow 无浮动 `@v*` / `@main` / `@master` / `@latest` action 引用，`git diff --check` 通过。远端 PR/push 三项 CI 与新增定时矩阵在发布流程中继续验收。
+
+**边界 / 遗留**：本批只发布 CI workflow、审计策略说明与治理文档；不修改应用代码、`package.json`、`pnpm-lock.yaml`、开发 Compose 镜像或 Dependabot Docker Compose 生态，也不提前实现 M5 CD。当前套餐仍不能强制 Branch Protection / Rulesets，合并 `main` 前继续人工确认三项 CI job 全绿。
