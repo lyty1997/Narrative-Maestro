@@ -9,7 +9,7 @@ name: narrative_maestro
 
 services:
   postgres:
-    image: apache/age:dev_snapshot_PG16
+    image: apache/age:dev_snapshot_PG16@sha256:604aaf55baf4c566ac4bffa10b11dc3e3baeceed35f99d4402609c8924772ea4
     container_name: narrative-maestro-postgres
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-narrative}
@@ -26,7 +26,7 @@ services:
       retries: 20
 
   valkey:
-    image: valkey/valkey:7.2-alpine
+    image: valkey/valkey:7.2-alpine@sha256:211d9cb02395987d3740b11fdbb7be0cb66c5f36a065640ce5753c933700d6cc
     container_name: narrative-maestro-valkey
     ports:
       - "127.0.0.1:${VALKEY_PORT:-6379}:6379"
@@ -39,7 +39,7 @@ services:
       retries: 20
 
   gitea:
-    image: gitea/gitea:1.24.6-rootless
+    image: gitea/gitea:1.24.6-rootless@sha256:91f2b27e080739f0d19dba716c3214f17257c632cf762e545b44ca577e37052c
     container_name: narrative-maestro-gitea
     environment:
       GITEA__database__DB_TYPE: sqlite3
@@ -60,7 +60,7 @@ services:
       retries: 30
 
   maildev:
-    image: maildev/maildev:2.2.1
+    image: maildev/maildev:2.2.1@sha256:180ef51f65eefebb0e7122d8308813c1fd7bff164bc440ce5a3c2feee167a810
     container_name: narrative-maestro-maildev
     ports:
       - "127.0.0.1:${MAILDEV_WEB_PORT:-1080}:1080"

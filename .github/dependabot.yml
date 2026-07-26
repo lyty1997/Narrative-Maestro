@@ -43,3 +43,15 @@ updates:
       timezone: "Asia/Shanghai"
     commit-message:
       prefix: "chore(repo)"
+
+  # 开发环境 Compose 镜像：跟踪 deploy/ 中 image 标签或 digest 的上游更新。
+  - package-ecosystem: "docker-compose"
+    directory: "/deploy"
+    target-branch: "dev"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Asia/Shanghai"
+    commit-message:
+      prefix: "chore(repo)"

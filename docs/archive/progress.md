@@ -3290,3 +3290,13 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **验证**：`pnpm install --frozen-lockfile` 完成，随后纯离线 frozen install 复核可重现；经官方 SHA-256 校验的 OSV-Scanner `v2.4.0` 使用官方 npm 离线数据库扫描 lockfile 399 个包，仓库 gate 汇总 `CRITICAL 0 / HIGH 0 / MODERATE 1 / LOW 0 / NONE 0 / UNKNOWN 0`，唯一 moderate 为现行策略放行的 esbuild 公告；`pnpm verify` 全绿（31 files passed + 1 skipped，393 tests passed + 1 skipped）；`pnpm test:integration` 全绿（11 files / 216 tests）；`pnpm build` 完成 API typecheck 与 Next.js `16.2.12` production build；提交标题通过 commitlint，`git diff --check` 通过。
 
 **边界 / 遗留**：不改变产品范围、架构、API、状态机、数据模型或错误码，不含应用源码与 migration，不接触生产账户、真实数据、隐私或资金。`next>sharp` / `next>postcss` 是上游尚未原生声明安全版本时的临时、父级限定安全 override，已由原生模块加载、CSS 编译和 production build 验证；待 Next.js 原生支持相应安全版本后移除。#106 保持独立，不与本次安全修复混合合并。
+
+### 2026-07-26 | Dependabot / CI 治理复核与供应链加固
+
+**决议**：`main` 保持默认、长期维护与发布分支，`dev` 继续作为 owner 人工维护的开发分支；安全修复若先进入 `main`，须在下一次发布前正向同步到 `dev`。当前私有仓库套餐不支持强制 Branch Protection / Rulesets，本项目不为此升级，合并 `main` 前人工核对三项 CI job。Stability 定时任务保持只监控默认分支 `main`。CD 仍按既有 M5 规划推进，本轮不提前实现。
+
+**完成内容**：GitHub 远端启用 Dependency Graph、Dependabot Alerts 与 Dependabot Security Updates，并通过官方状态端点回读确认。Actions 全部改用官方 tag 解引用后的完整 commit SHA，所有 workflow 显式限制 `contents: read`；osv-scanner 固定 `v2.4.0`，下载后强制校验 GitHub release 资产 SHA-256。新增每日 `main` / `dev` 矩阵依赖审计，任意漏洞均保持专用任务红灯，弥补新漏洞只能等 push/PR 才发现及 `dev` moderate/low 无默认分支告警的窗口；PR/push 仍只阻断 high/critical。Dependabot 增加 `/deploy` Docker Compose 生态。开发 Compose 四个镜像保留 tag 并固定 OCI index digest，避免浮动镜像静默换内容。
+
+**验证**：GitHub API 复核 checkout/setup-node/pnpm action SHA 与 OSV 资产 digest；四个 OCI digest 均通过 registry manifest 解析，`docker compose --env-file .env -f deploy/docker-compose.dev.yml config --quiet` 通过。Prettier、Node 语法检查与 `git diff --check` 通过；完整 `pnpm verify` 在沙箱外通过（32 files passed + 1 skipped，398 passed + 1 skipped；skip 为真 DeepSeek key smoke）。首次沙箱内门禁命中已知 ENV-12 `spawnSync git EPERM`，按规则在沙箱外完整重跑，不跳过裸 NUL 扫描。
+
+**边界 / 遗留**：M1 Playwright 全链路仍依赖未完成的 Track B/C，当前静态首页不足以诚实代表 M1.D.04；核心覆盖率门禁也须合并真实 PG suite，并按工程规则对 Auth/Tenant/EventStore/LLM Gateway/状态机/Context Orchestrator 执行更严格的 80%，不能用缩小统计范围凑数。两项保留在 M1 计划，待生产模块与 UI 链路齐备后落地。本轮不改变应用接口、状态机、数据模型或 CD 范围。
