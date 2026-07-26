@@ -3300,3 +3300,13 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **验证**：GitHub API 复核 checkout/setup-node/pnpm action SHA 与 OSV 资产 digest；四个 OCI digest 均通过 registry manifest 解析，`docker compose --env-file .env -f deploy/docker-compose.dev.yml config --quiet` 通过。Prettier、Node 语法检查与 `git diff --check` 通过；完整 `pnpm verify` 在沙箱外通过（32 files passed + 1 skipped，398 passed + 1 skipped；skip 为真 DeepSeek key smoke）。首次沙箱内门禁命中已知 ENV-12 `spawnSync git EPERM`，按规则在沙箱外完整重跑，不跳过裸 NUL 扫描。
 
 **边界 / 遗留**：M1 Playwright 全链路仍依赖未完成的 Track B/C，当前静态首页不足以诚实代表 M1.D.04；核心覆盖率门禁也须合并真实 PG suite，并按工程规则对 Auth/Tenant/EventStore/LLM Gateway/状态机/Context Orchestrator 执行更严格的 80%，不能用缩小统计范围凑数。两项保留在 M1 计划，待生产模块与 UI 链路齐备后落地。本轮不改变应用接口、状态机、数据模型或 CD 范围。
+
+### 2026-07-26 | main Dependabot 告警清零并正向同步 dev
+
+**完成内容**：从 `main` 独立构建并通过 PR #111 合入聚合安全 hotfix，升级 Next.js、Auth.js、Hono Node adapter，并以父级限定 override 修复其余传递依赖；未把 `dev` 的未发布功能反向带入发布分支。`dev` 已人工维护其中 23 条安全升级，本轮以双亲同步提交保留 `main` 历史，并补入唯一缺失的 `@esbuild-kit/core-utils@3.3.2>esbuild=0.25.12` 精确覆盖；按 `dev` 自身 manifests 重建 lockfile，完整保留 LLM、内容安全和草稿接口依赖图。
+
+**结果**：GitHub Dependabot API 在 `main@3a1414a` 返回 0 条 open alerts，原 24 条（2 critical / 11 high / 11 moderate）全部关闭。`dev` lockfile 不再包含 `esbuild@0.18.20` 及其平台包，只保留 `0.25.12` 与 `0.28.1`；待 Drizzle Kit 移除废弃 `@esbuild-kit` loader 或升级该父包后删除临时 override。
+
+**验证**：`main` 的 PR CI 与合并后 push CI 三项 job 全部成功，远端 OSV gate 均通过。`dev` 本地执行离线 lockfile 重建与 frozen install、`pnpm why esbuild --recursive`、`core-utils transformSync` 配置编译 smoke、`pnpm verify`（32 files passed + 1 skipped；398 tests passed + 1 skipped）、`pnpm test:integration`（11 files / 216 tests）、`pnpm test:db`（11 files / 180 tests）、`pnpm build` 与 `git diff --check`；`dev` 远端 CI 待提交推送后复核。
+
+**边界**：仅同步分支历史、依赖 override、lockfile 与进度台账，不改变产品范围、架构、接口、状态机、数据模型、错误码或运行时业务语义；不接触生产数据、真实账户、隐私或资金。
