@@ -3181,3 +3181,13 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **验证**：迁移/回滚 runner 定向 2 files / 5 tests 通过；`bash -n` 与 `git diff --check` 通过。`pnpm test:migrations` 在真实 PostgreSQL 中完成 empty/repeat/up/down/safe-empty/query-failure 六段隔离矩阵，`ON_ERROR_STOP=1` 下 0005 缺表仅 NOTICE、畸形账本明确非零且未创建 marker，结束后数据库目录回读 0 个 `nm_mig_runner_%` 残留。完整 `pnpm verify` 全绿（27 files / 322 tests），`pnpm test:db` 真 PostgreSQL + 本地 Gitea E2E 全绿（10 files / 163 tests）。完整 0001–0005 rollback/re-apply 待 dev CI 在一次性环境复验。
 
 **边界**：测试只创建并清理随机临时数据库，不对开发业务库执行全链 rollback，不访问生产库、真实账户、隐私或资金。GitHub issue 在提交、推送且 dev CI 验收通过前保持打开。
+
+### 2026-07-26 | main Dependabot 告警清零 hotfix
+
+**完成内容**：针对默认分支 `main` 新启用后发现的 24 条 Dependabot 告警，从发布分支单独重建聚合安全修复，不带入 `dev` 上尚未发布的功能开发。升级 Next.js、Auth.js、Hono Node adapter，并以父级限定的 pnpm override 修复 Next.js 所带 PostCSS / Sharp、minimatch 所带 brace-expansion、Ajv 所带 fast-uri；`next-auth` 更新同时收敛易受影响的 `@auth/core` 与 `uuid` 链。
+
+**esbuild 根因**：最后一条 moderate 告警来自最新版 `drizzle-kit@0.31.10` 仍依赖的废弃链 `@esbuild-kit/esm-loader → @esbuild-kit/core-utils@3.3.2 → esbuild@0.18.20`。项目保留既定 Drizzle 工具边界，并只把这个精确父版本定向覆盖到仓库已在使用的安全版 `esbuild@0.25.12`；不做全局 esbuild 强制覆盖。通过该 `core-utils` 的真实 `transformSync` 路径编译 `drizzle.config.ts`，验证跨版本覆盖仍可执行；待 Drizzle Kit 移除废弃 loader 或升级该父包后删除 override。
+
+**验证**：基于 `main` 独立生成 lockfile，确认 24 条公告涉及的 10 个 package 均不再落入 GitHub 给出的 vulnerable range；本地执行 frozen install、`pnpm verify`、`core-utils transformSync` 配置编译 smoke、集成测试、真实 PostgreSQL / Gitea 测试、生产构建与 `git diff --check`。远端 CI 将执行 OSV 扫描，Dependabot 告警关闭状态待 hotfix PR 合并后复核。
+
+**边界**：仅改变依赖版本和锁文件，不改变产品范围、架构、接口、状态机、数据模型或错误码；不读取或写入生产数据、真实账户、隐私或资金。
