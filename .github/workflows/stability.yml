@@ -13,7 +13,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: stability-${{ github.ref }}
+  # workflow_dispatch 可从任意 ref 发起，但实际始终检查 main；固定组避免同一目标并发重复跑。
+  group: stability-main
   cancel-in-progress: true
 
 jobs:
@@ -28,6 +29,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: main
+          persist-credentials: false
 
       - name: Setup pnpm
         uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271 # v6

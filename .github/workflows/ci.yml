@@ -27,6 +27,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Setup pnpm
         uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271 # v6
@@ -60,6 +62,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       # 用 osv-scanner（读 pnpm-lock.yaml、查 osv.dev）替代 pnpm audit：npm 于 2026-07 退役了
       # /-/npm/v1/security/audits/quick 及旧 fallback 端点（返回 410），pnpm audit（含 10.30.2）命中即整体报错退出、
@@ -103,7 +107,7 @@ jobs:
           node -e "const j=require('./osv.json');const p=(j.results||[]).flatMap(r=>r.packages||[]);const v=p.flatMap(x=>x.vulnerabilities||[]);const g=p.flatMap(x=>x.groups||[]);console.log('packages',p.length,'vulns',v.length,'groups',g.length);console.log('sample group',JSON.stringify(g[0]||null));console.log('sample vuln.db_specific',JSON.stringify((v[0]||{}).database_specific||null))"
 
       # 已定级漏洞只在 high/critical 时失败（对齐旧 pnpm audit --audit-level high）；任一无法定级 advisory
-      # fail-closed 交人工核对。moderate/low 在 PR/push 放行，由独立定时审计保持可见并交 Dependabot 更新链路跟进。
+      # fail-closed 交人工核对。moderate/low 在 PR/push 放行；main 由独立定时审计保持可见并交 Dependabot 更新链路跟进。
       - name: Gate on severity (fail-closed)
         run: node scripts/audit-osv-gate.mjs osv.json
 
@@ -115,6 +119,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Setup pnpm
         uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271 # v6

@@ -3311,6 +3311,14 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 
 **边界**：仅同步分支历史、依赖 override、lockfile 与进度台账，不改变产品范围、架构、接口、状态机、数据模型、错误码或运行时业务语义；不接触生产数据、真实账户、隐私或资金。
 
+### 2026-07-26 | main 纯 CI 执行面加固发布
+
+**完成内容**：从最新 `main` 单独移植已在 `dev` 验证的 CI 执行面加固，不合入开发分支的应用功能或依赖树。CI 与 Stability 的第三方 Actions 全部固定到已核实的完整 commit SHA，workflow 显式限制 `contents: read`，所有 checkout 均禁用凭据持久化；osv-scanner 固定 `v2.4.0` 并在执行前校验官方 release 资产 SHA-256。新增每日 `main` / `dev` 矩阵依赖审计，PR/push 继续只阻断 high/critical 与无法定级公告，独立定时任务则让任意已知漏洞保持专用红灯；Stability 的手动与定时入口统一固定检查长期维护分支 `main`，两条定时 workflow 使用与实际目标一致的固定 concurrency group，避免从不同 dispatch ref 重复运行同一检查。分支治理说明同步为当前私有仓库套餐下的真实人工门禁。
+
+**验证**：离线 frozen install 复用锁文件成功；沙箱外完整 `pnpm verify` 全绿（27 files / 339 tests），包含文档链接、裸 NUL、Prettier YAML 解析、TypeScript、ESLint 与单元测试；`pnpm test:integration` 全绿（10 files / 205 tests），API 与 Web production build 通过。通过 GitHub API 逐一回读 checkout v7、pnpm/action-setup v6 与 setup-node v6.5.0 的官方 tag/annotated tag 目标，确认固定 SHA；setup-node 刻意保留 `main` 既有 v6 major，不夹带 `dev` 的 v7 升级。全仓 workflow 无浮动 `@v*` / `@main` / `@master` / `@latest` action 引用，`git diff --check` 通过。远端 PR/push 三项 CI 与新增定时矩阵在发布流程中继续验收。
+
+**边界 / 遗留**：本批只发布 CI workflow、审计策略说明与治理文档；不修改应用代码、`package.json`、`pnpm-lock.yaml`、开发 Compose 镜像或 Dependabot Docker Compose 生态，也不提前实现 M5 CD。当前套餐仍不能强制 Branch Protection / Rulesets，合并 `main` 前继续人工确认三项 CI job 全绿。
+
 ### 2026-07-26 | 代码审查四项安全与并发缺陷修复
 
 **完成内容**：按审查顺序修复四项缺陷。Content Safety 改为先剥离零宽字符、再按 Unicode 组合边界执行 NFKC，覆盖重音字符、半角片假名浊音与现代 / 兼容韩文 Jamo 的组合规避，并以最长策略词长度为上限的固定 `Uint32Array` 环保存原文偏移，移除 500,000 字符请求路径上的全文 JavaScript 映射数组及逐字符 `slice/join/normalize`。草稿保存事务新增无 revision 条件的章节行锁，在同一事务内以最新状态执行 `{USER_REVIEW, APPROVED}` 门禁，消除并发 revert 提交审核时仍返回 200 的 TOCTOU。LLM Gateway 统一通过唯一性注册器装配 provider，真实 DeepSeek 与同 ID mock 同时配置时立即 fail-fast，禁止静默覆盖与错误计量。
@@ -3320,3 +3328,13 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **验证**：`pnpm verify` 全绿（33 files passed + 1 skipped，410 tests passed + 1 skipped；含文档链接、裸 NUL、Prettier、TypeScript、ESLint 与完整 Vitest）；`pnpm test:db` 全绿（11 files / 183 tests）。500,000 字符 warm benchmark 的 ASCII / CJK / 全角输入约为 24 / 49 / 139 ms，原实现约 235–274 ms 且额外占用 50 MiB 以上堆内存；本轮采用审查建议的紧凑单遍偏移追踪路径，未引入新的 worker 架构。
 
 **真相源与边界**：同步更新 `content-safety.md`、`repository-and-transaction-contract.md` 与 `llm-gateway-spec.md`。不改变公开 API、章节状态机、数据模型或错误码；不调用真实 LLM，不接触生产数据、账户、隐私或资金。提交前已以 `--ff-only` 正向同步 `origin/dev` 的 Dependabot #106，并按同步后的 frozen lockfile 重跑上述完整门禁。
+
+### 2026-07-26 | dev → main 发布整合与依赖治理纠偏
+
+**完成内容**：发布前先把 `main` 独有的两笔纯 CI 加固历史以双亲合并提交正向同步到 `dev`，保留两侧提交谱系，并逐项解决 CI、Dependency Audit、Stability、安全边界与进度台账冲突。合并结果统一采用 `dev` 已验证的 setup-node v7 固定 SHA，同时保留 `main` 的最小 `contents: read` 权限和所有 checkout `persist-credentials: false`；push 继续覆盖 `main` / `dev`，pull request 继续覆盖所有目标，并保留类型检查 / lint / 单测、真实服务迁移、high / critical / unknown 依赖审计三项门禁。
+
+**治理纠偏**：按既定分支决议，Dependabot 的 npm、GitHub Actions 与 Docker Compose 三种生态全部只以长期维护分支 `main` 为目标；每日 Dependency Audit 与 Stability 也只检查 `main`，不再自动升级或定时扫描人工维护的 `dev`。`dev` 仍在每次 push 与 pull request 执行同一套 CI，并对 high / critical / unknown 公告 fail closed；若安全修复先进入 `main`，owner 在下一次 `dev → main` 发布前人工正向同步。
+
+**验证**：`pnpm verify` 全绿（33 files passed + 1 skipped，410 tests passed + 1 skipped）；沙箱外 `pnpm test:integration` 全绿（11 files / 216 tests），真实 PostgreSQL / 本地服务 `pnpm test:db` 全绿（11 files / 183 tests）；`pnpm build` 完成 API TypeScript 与 Next.js production build。四份 workflow / Dependabot YAML 通过 Prettier，文档链接检查与 `git diff --check` 通过，仓库无未解决冲突标记。
+
+**边界**：本轮只整合既有应用修复、两侧 Git 历史与已确认的 CI / 依赖治理策略，不新增产品范围、公开接口、状态机、数据模型、错误码或 CD；M5 CD 规划保持不变。

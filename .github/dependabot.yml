@@ -10,9 +10,8 @@ updates:
   # 应用依赖（npm/pnpm）：每周扫一次，minor/patch 归组减少 PR 噪音，major 单独开 PR 需人工审。
   - package-ecosystem: "npm"
     directory: "/"
-    # 依赖 PR 开到 dev 开发主干（而非默认分支 main），保持 dev→main 单向发布流、避免 main 反超 dev 造成分叉。
-    # 注意：Dependabot 只从默认分支（main）读取本配置文件，故本 target-branch 须先随一次 dev→main 发布合入 main 才生效。
-    target-branch: "dev"
+    # main 是唯一长期维护分支；dev 由 owner 人工维护，不接收自动依赖升级 PR。
+    target-branch: "main"
     schedule:
       interval: "weekly"
       day: "monday"
@@ -35,7 +34,7 @@ updates:
   # CI 用到的 GitHub Actions 也要跟版本（避免用到废弃/有漏洞的 action 版本）。
   - package-ecosystem: "github-actions"
     directory: "/"
-    target-branch: "dev" # 同 npm 生态：actions 依赖 PR 也开到 dev 主干
+    target-branch: "main"
     schedule:
       interval: "weekly"
       day: "monday"
@@ -47,7 +46,7 @@ updates:
   # 开发环境 Compose 镜像：跟踪 deploy/ 中 image 标签或 digest 的上游更新。
   - package-ecosystem: "docker-compose"
     directory: "/deploy"
-    target-branch: "dev"
+    target-branch: "main"
     schedule:
       interval: "weekly"
       day: "monday"
