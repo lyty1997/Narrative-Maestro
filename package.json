@@ -54,7 +54,7 @@
     "@types/node": "^26.1.1",
     "drizzle-kit": "^0.31.10",
     "eslint": "^10.8.0",
-    "hono": "^4.12.32",
+    "hono": "^4.12.34",
     "husky": "^9.1.7",
     "lint-staged": "^17.2.0",
     "prettier": "^3.9.6",
