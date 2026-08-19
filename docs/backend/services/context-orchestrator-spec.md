@@ -38,7 +38,7 @@ Context Orchestrator **不承担**以下职责：
 
 - 不做任何**叙事业务判断**（是否通过审核、是否采纳某个 plotline、是否推进到下一章）——这类判断归 Agent 与用户
 - 不生成文本（那是 Writer）、不审核文本（那是 Reviewer）、不抽取图谱（那是 GraphBuilder）
-- 不决定 token 预算的总额（预算由 LLM Gateway 基于模型类型下发）
+- 不决定 token 预算的总额（编排方先从 LLM Gateway 的纯规划接口取得输入 / 输出双预算，再把其中的输入预算传给 Orchestrator）
 - 不做模型路由（LLM Gateway 负责）
 - 不作为所有 Agent 工具的唯一发放者；工具授权由 Agent Tool Registry / Toolbox 负责，Orchestrator 只提供上下文、证据、指标 facade 与私有底层读取能力
 
@@ -93,8 +93,10 @@ interface AssembleRequest {
   task_kind: TaskKind;                  // Layer C 任务边界标识（一次 Agent 任务 = 一个 task_id 生命周期）
   assembly_template?: AssemblyTemplate; // Layer A 装配模板；缺省时与 task_kind 同形
   chapter_id?: string;
+  rule_id?: string;                     // Writer M1 调用时必填：调用方已断言归属的 active Rule
+  rule_revision?: number;               // Writer M1 与 rule_id 同时必填；最终 streaming CAS 会复核装配快照
   pending_patch_id?: string;            // Reviewer structural 装配时传入，联合 pending 装配
-  budget_tokens: number;                // 由 LLM Gateway 根据模型类型下发
+  input_budget_tokens: number;          // 仅约束输入 prompt；来自 Gateway 的 LlmCallBudgetPlan
   task_id?: string;                     // 跨多次 assemble 复用（如 Reviewer 章节审核任务的两轮装配共享同一 task_id）；缺省表示开启新任务
   extra_hints?: Record<string, unknown>;
 }
@@ -124,13 +126,55 @@ type AssemblyTemplate =
 //      不同章节用了不同字面量，zod 校验拒所有审核请求；拆开后 reviewer-spec 内部两轮共享 task_kind='chapter_review'
 //      + 同一 task_id，仅 assembly_template 切换，对 Director 透明（详见 reviewer-spec §3.2 / §6.1）
 
+type ContextItemKind =
+  | 'volume_goal'
+  | 'chapter_detailed_outline'
+  | 'related_plotlines'
+  | 'character_states'
+  | 'world_rules'
+  | 'recent_chapters'
+  | 'current_arc_summary'
+  | 'foreshadowing_states';
+
+interface ContextItem {
+  kind: ContextItemKind | `extension:${string}`;
+  segment: 'stable_prefix' | 'semi_stable' | 'dynamic_suffix';
+  required: boolean;
+  source_refs: EvidenceRef[];    // 只放稳定业务指针，不放 trace / timestamp / 随机 ID
+  rendered_content: string;      // 已按固定模板和 key 顺序规范化的可见文本
+}
+
+interface BaselineBundle {
+  items: ContextItem[];          // 只含本次真实可用的基线项，顺序由 §4.4 固定
+}
+
+interface ExtensionBundle {
+  items: ContextItem[];          // Agent / task 特有的附加强基线
+}
+
+interface ContextUnavailableItem {
+  kind: ContextItemKind | `extension:${string}`;
+  reason: 'not_applicable' | 'not_persisted' | 'missing_source';
+}
+
 interface AssembledContext {
-  baseline: BaselineBundle;     // 通用基线 8 项
-  extensions: ExtensionBundle;  // 本次任务的附加基线 / 附加强基线
+  // Orchestrator 拥有最终确定性序列化；编排方只能原样交给 Gateway，不得重排或二次拼 prompt。
+  // LlmMessage 是 transport-neutral shared contract，由 Orchestrator 与 packages/llm 共同依赖。
+  messages: LlmMessage[];
+  baseline: BaselineBundle;
+  extensions: ExtensionBundle;
   metadata: {
+    task_id: string;
+    input_budget_tokens: number;
+    source_snapshot: {
+      chapter_revision?: number;
+      rule_revision?: number;
+      base_git_ref?: string | null;
+    }; // 只进 metadata / 审计，不进 prompt；供编排方在调用 provider 前做最终 CAS
     total_tokens_used: number;
     items_included: string[];    // 装配了哪些信号
     items_dropped: string[];     // 因预算裁剪掉的信号
+    items_unavailable: ContextUnavailableItem[]; // 源数据尚未持久化 / 不适用 / 缺失；不得与预算裁剪混记
     degradation_level: 0 | 1 | 2 | 3;  // 降级档位
     assembly_fingerprint: string; // 本次装配结构指纹：用于排查 prompt cache 命中率异常
     stable_prefix_hash: string;   // 稳定前缀内容 hash；源内容不变时必须保持不变
@@ -181,11 +225,11 @@ type AgentStopReason =
 以 Reviewer 审核章节为例，完整时序（两轮装配共享同一 `task_id`）：
 
 1. Director 决定触发审核，开任务：
-   `const ctx1 = await assemble({ agent: 'reviewer', task_kind: 'chapter_review', assembly_template: 'reviewer_textual', chapter_id, budget_tokens })`
+   `const ctx1 = await assemble({ agent: 'reviewer', task_kind: 'chapter_review', assembly_template: 'reviewer_textual', chapter_id, input_budget_tokens })`
    → Orchestrator 分配新 `task_id`，按 textual 模板装配（不带大纲 / 图谱 / pending）
 2. Reviewer 用 ctx1 跑第 1 轮 LLM 调用，产出 textual issues
 3. Reviewer 继续追加装配第 2 轮：
-   `const ctx2 = await assemble({ agent: 'reviewer', task_kind: 'chapter_review', assembly_template: 'reviewer_structural', chapter_id, pending_patch_id, budget_tokens, task_id: ctx1.task_id })`
+   `const ctx2 = await assemble({ agent: 'reviewer', task_kind: 'chapter_review', assembly_template: 'reviewer_structural', chapter_id, pending_patch_id, input_budget_tokens, task_id: ctx1.task_id })`
    → Orchestrator 按 structural 模板装配（带大纲 / 图谱 / pending / metrics），复用 task_id 让 Layer B 跨轮 tool_result 折旧生效
 4. Reviewer 用 ctx2 跑第 2 轮 LLM 调用，产出 structural issues，合并两轮为一份 `ReviewReport`
 5. Reviewer 调 `closeTask(task_id, 'succeeded')` 关闭任务（Layer C 边界 → live context 丢弃）
@@ -202,6 +246,35 @@ type AgentStopReason =
 通用基线 8 项在 `../../architecture.md §8.5` 定义，本节不重复：当前卷目标、当前章节细纲、相关 plotline、角色状态、世界规则、最近几章原文、当前 Arc 摘要、伏笔状态。
 
 Orchestrator 默认装配这 8 项；各 Agent 的差异通过下一节的"裁剪偏好"调整权重与附加强基线。
+
+### 4.1.1 M1 Writer 最小切片的数据诚实边界（#102）
+
+完整八项是 Phase 1 的目标契约，不等于当前 migration / Repository 已全部建成。M1 Writer 首个
+`/generate` 切片只能消费最新 `main` 已有的持久化来源；未建来源必须进入
+`metadata.items_unavailable`，不得用空字符串、假摘要或 ID 列表冒充可用正文。
+
+| 基线信号 | M1 来源 | M1 处理 |
+|---|---|---|
+| 当前卷目标 | `volumes.goal/conflict/climax/hook`；字段与读取已存在，但默认卷当前只会被创建为空值，尚无更新 Repository / API | 非空才装配；空值进入 `items_unavailable:missing_source`，不阻塞 Writer M1；卷目标写入链落地后再提升为必须项 |
+| 当前章节细纲 | 编排方按 `rule_id + rule_revision` 断言并校验后的 `rules.detailed_outline` | 必须；Rule 不存在 / 归属不符 / revision 漂移分别走稳定资源或冲突错误，细纲为空时在装配前返回 `project.minimum_structure_missing` |
+| 最近几章原文 | Gitea 当前 `git_ref` 对应的已发布章节内容；`chapters.summary` 可作辅助 | 可裁剪；按章节号倒序取材、最终按正文顺序渲染，第一章为 `not_applicable` |
+| 写作约束 / 钩子 | `rules.writing_constraints` / `rules.hook_design` | Writer 附加强基线；仅渲染非空对象并固定 key 排序，空对象不伪装成有效提示 |
+| 相关 plotline 正文 | 当前只有 `volumes.related_plotlines` ID，占位表 / Repository 未建 | `not_persisted`；ID 不进入 prompt |
+| 角色状态 | 表 / Repository 未建 | `not_persisted` |
+| 世界规则事实 | 表 / Repository 未建；不得把任意 writing constraints 偷换成世界规则真相 | `not_persisted` |
+| 当前 Arc 摘要 | `story_arcs` 表 / Repository 未建，`chapters.story_arc_id` 仅为空占位列 | `not_persisted` |
+| 伏笔状态 | 表 / Repository 未建 | `not_persisted` |
+
+M1 实现采用注入式 `ContextSourcePort` 读取上述现有来源；纯装配内核不直接 import DB / Gitea client。
+正常路径必须至少包含非空章节细纲；卷目标与 Writer 附加强基线仅在真实非空时追加。必须项本身超过
+`input_budget_tokens` 时抛 `BudgetExceededError`；可裁剪的最近章节按确定性规则丢弃，并只记入
+`items_dropped`。后续数据表建成后逐项把 `not_persisted` 转为真实 `ContextItem`，不改变
+`AssembledContext.messages` 的消费方式。
+
+Writer 调用顺序固定为：取得租约后先 `assemble()`，再在单个 PG 事务中重读 Chapter / Rule 并比较
+`metadata.source_snapshot` 的 `chapter_revision / rule_revision / base_git_ref`，CAS 成功进入 streaming 后才把
+`messages` 原样交给 Gateway。这样 Rule 在装配窗口被 PATCH 会建连前返回 `rule.revision_conflict`，不会出现
+“校验旧细纲、调用新细纲”或相反的混合快照；HTTP 200 后不再重读 / 重渲染 Rule。
 
 ### 4.2 Agent 差异化裁剪规则
 
@@ -229,9 +302,18 @@ Orchestrator 按以下顺序装配并累计 token 占用：
 
 每一步装配前都检查预算是否足够；不够时进入降级流程。
 
+上列是完整 Phase 1 的优先级。#102 的 Writer M1 例外以 §4.1.1 为准：当前唯一必须项是非空章节细纲；
+空卷目标记 `missing_source`，尚未持久化的 plotline 记 `not_persisted`，二者都不能被伪装成必须项已满足。
+
 ### 4.4 Prompt Cache 友好装配
 
 Orchestrator 的目标不只是“把上下文塞进 token 预算”，还必须避免破坏 provider 的 prompt cache / 前缀缓存命中率。否则每次装配都生成语义相同但文本不同的 prompt，会让 DeepSeek 等 provider 看到“全新输入”，导致 `cache_hit_tokens` 下降、输入 token 按全价计费，项目月度成本被放大。
+
+确定性序列化归 Orchestrator 所有：`assemble()` 在同一次调用中产生结构化
+`baseline/extensions` 与最终 `messages`，两者共享同一排序 / 渲染实现。编排方只能把
+`messages` 原样传入 Gateway；不得在 Writer route 再拼一份 prompt。transport-neutral
+`LlmMessage` 类型落在 `@narrative-maestro/shared`，Orchestrator 与 `packages/llm` 同时依赖它，避免
+为了复用类型形成 Orchestrator ↔ Gateway 循环依赖。
 
 #### 4.4.1 分段顺序
 
@@ -284,7 +366,10 @@ Gateway 负责记录 provider 返回的实际 `cache_hit_tokens`。如果 `stabl
 
 #### 5.1.1 预算模型
 
-Orchestrator 不决定预算总额——预算由 LLM Gateway 根据**模型类型 × 任务类型**下发。参考默认（具体数值在技术规范阶段敲定）：
+Orchestrator 不决定预算总额。编排方先调用 LLM Gateway 的**纯规划接口**，按模型类型 × 任务类型取得
+`LlmCallBudgetPlan { input_budget_tokens, max_output_tokens, context_window_tokens }`；随后只把
+`input_budget_tokens` 传给 `assemble()`。`max_output_tokens` 是 provider completion 上限，绝不参与
+Layer A 的输入裁剪；两者之和（含安全余量）不得超过模型 context window。参考默认（具体数值在技术规范阶段敲定）：
 
 | 模型类型 | 任务类型 | 典型基础预算 |
 |---|---|---|
@@ -416,7 +501,7 @@ Layer B 不允许无限循环。Orchestrator 在以下条件触发**熔断**（�
 
 - 首次 `assemble()` 不带 `task_id`，Orchestrator 开启新任务并在返回的 `AssembledContext.metadata` 中包含 `task_id`
 - 后续 `assemble()` 调用传入同一 `task_id` 即视为同任务追加装配，复用任务级缓存（EventStore 中本任务已写事件、已落盘的 tool_result preview 等）
-- 追加装配产生的 token 预算**独立计算**——每次 `assemble()` 仍然按自己的 `budget_tokens` 约束裁剪；Orchestrator 不跨轮合计预算
+- 追加装配产生的 token 预算**独立计算**——每次 `assemble()` 仍然按自己的 `input_budget_tokens` 约束裁剪；Orchestrator 不跨轮合计预算
 - 任务关闭只需一次 `closeTask(task_id, outcome)`，关闭后该 task_id 失效；任何使用已关闭 task_id 的 `assemble()` 调用返回 `TaskClosedError`
 
 #### 5.3.3 无状态原则

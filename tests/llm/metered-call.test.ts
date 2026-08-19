@@ -177,7 +177,7 @@ const baseInput: MeteredLlmCallInput = {
     providerId: MOCK_PROVIDER_ID
   },
   messages: [{ role: "user", content: "写第一章" }],
-  budgetTokens: 8000,
+  maxOutputTokens: 8000,
   traceId: "trace-1"
 };
 

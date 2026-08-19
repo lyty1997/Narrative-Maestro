@@ -280,7 +280,7 @@ export class DeepSeekProvider implements LlmProvider {
           body: JSON.stringify({
             model: request.model,
             messages: request.messages,
-            max_tokens: request.budgetTokens,
+            max_tokens: request.maxOutputTokens,
             stream: true,
             stream_options: { include_usage: true }
           }),

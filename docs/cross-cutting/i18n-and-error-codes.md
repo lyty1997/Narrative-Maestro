@@ -151,7 +151,7 @@ M1 允许每层有自己的错误 namespace，但跨 HTTP 返回给前端的 `er
 | API request | `request.*` / `auth.*` | 是 | 参数、认证、CSRF、幂等、cursor 等入站边界错误。 |
 | Domain service | `project.*` / `chapter.*` / `outline.*` / `rule.*` | 是 | 业务资源不存在、revision 冲突、状态机拒绝。 |
 | Gateway / quota | `llm.*` / `quota.*` | 是 | provider、模型路由、限额和计量错误。 |
-| Infra internal | `db.*` / `gitea.*` / `eventstore.*` | 默认否 | 主要进入结构化日志；必要时映射成 `system.*`、`gitea.unavailable` 或领域错误。 |
+| Infra internal | `db.*` / `gitea.*` / `eventstore.*` / `valkey.*` | 默认否 | 主要进入结构化日志；必要时映射成 `system.*`、`gitea.unavailable` 或领域错误。 |
 | System fallback | `system.*` | 是 | 未预期错误、依赖不可用等兜底。 |
 
 状态码 / 状态枚举与错误码分开：
@@ -182,7 +182,16 @@ M1 新增错误码必须同时更新：`backend/api/m1-api-contract.md §9`、sh
 | `request.idempotency_required` | 400 | 写请求缺少 `Idempotency-Key` |
 | `request.idempotency_conflict` | 409 | 同一幂等 key 被不同 request_hash 复用 |
 | `request.idempotency_in_progress` | 409 | 同一幂等请求仍在执行中 |
+| `system.dependency_unavailable` | 503 | 内部协调依赖暂不可用；HTTP 只返回抽象 dependency 分类，真实 Valkey 错误仅进日志 |
 | `system.unknown` | 500 | 兜底（未识别异常） |
+
+`writer.lease_lost` 是 Writer SSE 内的任务终态错误，不进入普通 HTTP `error_code` 枚举；客户端收到后按
+`done.failed` 与章节 `DRAFTING.paused` 处理。租约在建连前不可用时使用上表
+`system.dependency_unavailable`，避免向外暴露 Valkey 拓扑。
+
+`content_safety.generated_blocked` 同样只出现在 Writer SSE：它与 HTTP 的 `content_safety.blocked` /
+`content_safety.revert_blocked` 复用命中项结构，但文案必须引导用户调整细纲 / 写作约束后发起新任务，不能误导为
+编辑一个尚未落盘的正文版本。
 
 ### 5. Phase 1 范围划线
 

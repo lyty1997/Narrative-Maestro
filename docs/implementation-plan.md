@@ -12,6 +12,9 @@ GitHub：https://github.com/lyty1997
 
 > ⚠️ **进度真相源以 `archive/progress.md` 为准。** 本文档下方任务勾选（`[ ]` / `[x]`）冻结于路线规划期、可能滞后于实际编码进度（§9.1 周五同步流程未严格执行）——判断「某任务是否已完成」请查 `archive/progress.md` 的时间线条目与 GitHub Issues 状态，勿以此处勾选为准。任务的**范围与顺序**仍以本文档为规划真相源。
 
+> ✅ **设计已确认（2026-08-20）**：#72 / #101–#103 的 Writer、Context、Valkey 与依赖纠偏已获用户明确确认；
+> 本批新增 / 修订契约可作为后续实现依据。编码顺序与完成条件仍以各 issue 的依赖关系和 DoD 为准，确认记录与验证证据记入 `archive/progress.md`。
+
 ---
 
 ## 0. 文档定位
@@ -284,16 +287,16 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
 - [→] **M1.A.12** LLM Gateway 简化版 + DeepSeek/mock streaming（2026-07-18 起 / 3 PD）
   描述：`callStream(request, observer)` 由 Gateway 持有 provider 流并实时输出 transport-neutral event，Promise 仅在 terminal usage 落账后 resolve；HTTP/Writer 层映射为 SSE。M1 先支持 mock provider + `DeepSeek / deepseek-v4-flash` OpenAI-compatible adapter；Gateway 为每次物理请求生成 call_id + concrete attempt，adapter 内不重试 / 降级；只有尚未输出 content/thinking 的 429 / 网络错误 / provider timeout 可 retry 1 次，完整五层兜底留 M3。
   依赖：M1.A.04 / M1.A.06 / M1.A.10；真实 provider 端到端联调另需 DeepSeek key ready，接口与 mock 验收不依赖真实 key
-  DoD：Gateway event → SSE DTO 映射符合 m1-api-contract.md；每个有准确 usage 的 attempt 独立写 `llm_usage_events`；Gateway 返回 `attempts / usage_event_ids / 类型化终态`，供 Writer / Agent 在最终业务事务分别写 `llm.stream_completed` 或 `llm.error_occurred`（实际业务接线归对应 Track B 任务）；observer detach 不取消 provider；provider 失败返回稳定流错误码；mock provider 可用于 e2e。
-  风险：真实 key 未就绪时先用 mock 推进端到端；DeepSeek adapter 必须请求 terminal usage，`input_tokens` 取 `prompt_cache_miss_tokens`、`cache_hit_tokens` 取 `prompt_cache_hit_tokens`，不得用总 `prompt_tokens` 造成重复计费；成功流缺 usage 或响应 model 不符均 fail closed。
+  DoD：Gateway event → SSE DTO 映射符合 m1-api-contract.md；纯 `planCall` 按模型 / task 返回 `input_budget_tokens + max_output_tokens + context_window_tokens`，provider 请求只消费 `max_output_tokens`；每个有准确 usage 的 attempt 独立写 `llm_usage_events`；Gateway 返回 `attempts / usage_event_ids / 类型化终态`，供 Writer / Agent 在最终业务事务分别写 `llm.stream_completed` 或 `llm.error_occurred`（实际业务接线归对应 Track B 任务）；observer detach 不取消 provider；provider 失败返回稳定流错误码；mock provider 可用于 e2e。
+  风险：真实 key 未就绪时先用 mock 推进端到端；#102 已把输入预算 / provider 输出上限拆为 `inputBudgetTokens` / `maxOutputTokens`，#101 接线不得重新合并；DeepSeek adapter 必须请求 terminal usage，`input_tokens` 取 `prompt_cache_miss_tokens`、`cache_hit_tokens` 取 `prompt_cache_hit_tokens`，不得用总 `prompt_tokens` 造成重复计费；成功流缺 usage 或响应 model 不符均 fail closed。
 
 ### 4.2 Track B — Agent / 工具 / 编排骨架（10 PD）
 
 - [ ] **M1.B.01** Context Orchestrator 骨架（2 PD）
-  描述：`assemble({ agent, task, project_id, chapter_id?, budget_tokens })` 装配 M1 通用基线；返回 `AssembledContext` 与 token 估算；不做 Layer A/B/C 完整治理。
+  描述：`assemble({ agent, task_kind, project_id, chapter_id?, rule_id?, rule_revision?, input_budget_tokens })` 通过注入式 source port 装配当前可持久化的 Writer 最小基线；Writer M1 调用时 rule_id + rule_revision 必填。返回可直接交给 Gateway 的确定性 `messages`、结构化 bundle、source snapshot 与 token 估算；不把尚无 migration / Repository 的 plotline、角色、世界规则、Arc、伏笔伪装成已建信号。
   依赖：M1.A.08 / M1.A.10
-  DoD：返回 items_included / items_dropped / total_tokens；超预算返回 `BudgetExceededError`；输出顺序遵守 prompt-cache-friendly assembly。
-  风险：M1 先用确定性模板 + 简单 token 估算，复杂压缩留 M2。
+  DoD：返回 `items_included / items_dropped / items_unavailable / total_tokens` 与 Chapter / Rule / base git ref source snapshot；active Rule 细纲与写作约束可从现有 Repository 取到；默认卷目标当前无更新写链，非空时装配、空值准确记为 `missing_source` 且不阻塞 Writer M1；超输入预算返回 `BudgetExceededError`；同输入 messages 字节级一致，输出顺序遵守 prompt-cache-friendly assembly；Writer 在 HTTP 200 前复核 snapshot 后才进入 streaming。
+  风险：M1 先用确定性模板 + 简单 token 估算；完整八项基线、复杂压缩与 Layer B/C 留后续数据地基 / M2，不以空串或假摘要兜底。
 
 - [ ] **M1.B.02** ToolRegistry 静态骨架（1 PD）
   描述：按 `agent-tools-spec.md` 建 L1/L2/L3 静态注册表与 `AgentToolbox` 类型；M1 先验证 L3 私有工具不会进入 Agent 可见 tool list。
@@ -308,10 +311,10 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   风险：Director 不直接写正文、不直接抽图谱，流程变更通过授权工具执行。
 
 - [ ] **M1.B.04** Writer Agent 骨架（2 PD）
-  描述：`POST /chapters/{id}/generate` 触发 DRAFTING.streaming → SSE chunk → 完成后草稿 / git commit；Valkey 短租约 30s 续期。
-  依赖：M1.A.09 / M1.A.11 / M1.A.12 / M1.B.01
-  DoD：单章生成跑通；客户端断开后租约按 TTL 释放；EventStore 记 `chapter.draft_started/completed`。
-  风险：流式 sequence 续传留 Phase 2，M1 用户刷新恢复。
+  描述：`POST /chapters/{id}/generate` 触发 DRAFTING.streaming → SSE chunk → terminal usage → Gitea commit → 章节 / EventStore 最终事务；复用 #102 确定性上下文和 #103 Valkey 短租约。
+  依赖：M1.A.09 / M1.A.11；硬 blocked-by #102 / #103。M1.A.12 的 mock + Gateway 工厂已可消费，#17 剩余真 key smoke 与 #38 quota 执行拦截是生产启用门禁，不阻塞 mock 纵切编码。
+  DoD：mock 单章全链跑通；客户端断开只 detach，后台继续续租 / 计量 / 落盘；正常终态主动 release，进程崩溃才由 TTL 回收；失败 / 取消收敛为 DRAFTING.paused；新 key 仅在租约确已消失且 Gitea file ref 仍等于 PG git_ref 时审计并恢复 orphan streaming，外部已前进则不改状态；Writer 自动 commit 前通过 L3 内容扫描，并以 expected base git ref 防迟到旧持有者覆盖；Gitea 已成功而 PG 结果不明时，只按持久化 task identity + commit trailer + content hash + usage 证据恢复；同 key processing 与不同 key 租约争用分别返回幂等冲突 / 423，成功 replay 只发 terminal 短 SSE；EventStore 记 `chapter.status_changed / llm.stream_completed / chapter.generated` 或阶段化失败事件。
+  风险：M1 不持久化 chunk、不做 sequence 续传或用户主动 pause/resume；刷新后读取 durable 状态，paused 只启动新任务重试。
 
 - [ ] **M1.B.05** Reviewer textual 单轮（2 PD）
   描述：仅 textual 3 维（style / pacing / consistency_textual）；简化 ReviewReport，不做 structural 6 维与完整 evidence refs。
@@ -611,7 +614,7 @@ W3 (业务表 + Gitea/LLM)
 
 W4 (Agent + 业务 UI)
   Track B: B.03 (依赖 A.12+B.01+B.02)
-            B.04 (依赖 A.09+A.11+A.12+B.01)
+            B.04 (依赖 A.09+A.11；硬前置 #102/#103；生产启用再过 #17/#38 gate)
   Track C: C.05 (依赖 B.03) / C.06 (依赖 A.08)
 
 W5 (审核 + 收尾 UI)

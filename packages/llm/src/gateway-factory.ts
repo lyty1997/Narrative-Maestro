@@ -25,6 +25,7 @@ import type { LlmProvidersConfig } from "./env.ts";
 import { LlmGateway } from "./gateway.ts";
 import type { LlmGatewayDeps, LlmGatewayRoute } from "./gateway.ts";
 import type { MeteredLlmCallDeps } from "./metered-call.ts";
+import { DEEPSEEK_M1_CONTEXT_LIMIT } from "./deepseek-models.ts";
 
 export interface CreateLlmGatewayInput {
   // provider 配置（通常来自 loadLlmConfigFromEnv）：deepseek 段决定是否注册真 provider。
@@ -83,10 +84,18 @@ export function createLlmGateway(input: Readonly<CreateLlmGatewayInput>): LlmGat
   }
 
   const resolvedRoute = route;
+  const configuredContextLimits = input.config.deepseek?.contextLimits ?? {};
+  const contextWindowTokensByModel: Readonly<Record<string, number>> = {
+    ...configuredContextLimits,
+    // 无真 key、只注入 mock 时仍使用同一 canonical M1 模型容量，保证 planCall 与真 provider 行为一致。
+    [input.config.defaultModel]:
+      configuredContextLimits[input.config.defaultModel] ?? DEEPSEEK_M1_CONTEXT_LIMIT
+  };
   return new LlmGateway({
     providers,
     // M1 极简路由：所有请求走同一钉死路由；model_override 由 Gateway 用 request.model ?? route.defaultModel 处理。
     resolveRoute: () => resolvedRoute,
+    contextWindowTokensByModel,
     metering: input.metering,
     ...(input.createCallId === undefined ? {} : { createCallId: input.createCallId }),
     ...(input.sleep === undefined ? {} : { sleep: input.sleep }),

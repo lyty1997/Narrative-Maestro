@@ -3348,3 +3348,64 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **本地验证**：使用官方 npm registry 刷新并以 `pnpm install --frozen-lockfile` 复核锁文件可重现；`pnpm list ... --recursive` 确认依赖图只解析五个安全版本。沙箱外 `pnpm verify` 全绿（33 files passed + 1 skipped；410 tests passed + 1 skipped，skip 为真 DeepSeek key smoke），`pnpm test:integration` 全绿（11 files / 216 tests），API TypeScript 与 Next.js production build 通过，`git diff --check` 通过。集成测试首次在沙箱内因回环监听被拒绝报 `listen EPERM 127.0.0.1`，按失败处理规则在沙箱外完整重跑后通过。
 
 **边界 / 后续验收**：仅修改依赖 manifests、lockfile 与进度台账，不改变产品范围、架构、公开接口、状态机、数据模型、错误码或运行时业务语义；不接触生产数据、真实账户、隐私或资金。GitHub OSV 审计、数据库矩阵、合并后默认分支告警清零及 `main → dev` 正向同步由本次 PR 发布流程继续验收。
+
+### 2026-08-20 | #72 / #101–#103 设计与依赖记录纠偏（已确认）
+
+**背景**：远端 `main` / `dev` 已同在 `af5839ca2584`。复核 #72、#101–#103 与最新代码 / migration 后，发现
+tracker 基线陈旧、#101 把生产启用门禁写成 mock 纵切硬 blocker、#102 把尚无表 / Repository 的上下文来源写成
+已建、#103 把随机 UUID owner token 误称 fencing token，且 Valkey 淘汰、Writer 失败收敛、SSE 错误面与
+`budgetTokens` 输入 / 输出双重语义互相冲突。
+
+**已确认设计基线**：
+
+- #102 以 active Rule 非空细纲作为 Writer M1 唯一必须项；默认卷目标字段虽可读，但当前没有更新写链且创建值为空，
+  因此只在真实非空时装配，空值记 `items_unavailable:missing_source` 而不让纵切永久失败。plotline、角色、世界规则、
+  Arc、伏笔缺数据地基时进入 `items_unavailable`，不得造空内容。Orchestrator 通过注入式 source port 取数并拥有
+  最终确定性 `messages` 序列化；metadata 冻结 Chapter / Rule revision 与 base git ref，Writer 在 HTTP 200 前以
+  单个 PG 事务复核该快照后才进入 streaming，避免 Rule 并发 PATCH 造成校验 / prompt 混版。Writer M1 的
+  `rule_id + rule_revision` 同时必填，自动解析留后续，避免同一幂等键重试时绑定到另一版 Rule。
+- Gateway 新增纯 `planCall()`，把 `input_budget_tokens` 与 `max_output_tokens` 分开；现有代码
+  `budgetTokens` 后续统一改名为 `maxOutputTokens`，provider 只消费输出上限。
+- #101 的 M1 不提供用户 pause/resume 或 chunk replay；浏览器断开只 detach，后台继续。成功在 terminal usage、
+  L3 内容扫描、expected-base Gitea commit 与最终 PG/EventStore 收敛后进入 REVIEWING；流内失败 / 取消 / 租约丢失
+  进入 `DRAFTING.paused`。Gitea 已成功但 PG 结果不明时，只能以持久化 task identity、commit trailer、正文 hash 与
+  usage 证据精确恢复，不能重新生成后猜测复用；L3 命中使用 SSE 专用
+  `content_safety.generated_blocked`，避免复用 publish 文案误导用户编辑尚未落盘的正文。
+  新 key 恢复 orphan streaming 前还必须确认 Gitea file ref 未越过 PG git_ref；若旧任务可能已 commit，则保持原状态，
+  交旧同 key 恢复 / #37 对账，不能先推进 revision 破坏恢复证据。
+  同 key processing 与不同 key 租约争用分别返回幂等冲突 / 423；成功 replay 只发 terminal 短 SSE。进程崩溃遗留的
+  orphan streaming 只能在新任务取得已过期租约后审计恢复。
+- #103 key 固定 `nm:v1:lease:chapter-stream:{tenant_id}:{chapter_id}`，UUIDv7 是 owner token；NX/PX 30s、
+  10s 续租、Lua compare-and-PEXPIRE/DEL。租约 fail-closed，HTTP 用抽象
+  `system.dependency_unavailable(503)`；共享 Valkey 采用 `noeviction`，临时 key 仍带 TTL；PG revision 与 Gitea
+  base SHA 才是最终写护栏。
+- 依赖收敛为：#72 → #101 → #102/#103；#101 的编码硬 blocker 只有 #102/#103，#17 真 key smoke 与 #38 quota
+  预检是生产启用门禁。#103 同时向下解锁 #38 与 #32 的共享 Valkey client，三处不得各建连接。
+
+**确认记录**：用户于 2026-08-20 明确回复“确认 #72/#101–#103 设计与依赖纠偏”。上述新增错误码 / SSE union、
+事件载荷、状态收敛与依赖边界的设计门禁已解除，可按 #102 / #103 → #101 的顺序进入后续实现与独立验收。
+
+**边界**：本轮只修改设计真相源与 issue 记录，不修改 TypeScript、migration、依赖或运行时配置；设计确认不代表实现完成，
+#72、#101–#103 在各自代码、测试、证据与合并 DoD 完成前继续保持开放。
+
+### 2026-08-20 | #102 Writer 最小确定性上下文装配实现
+
+**完成内容**：新增纯 core `ContextOrchestrator` 与注入式 `ContextSourcePort`，按已确认的 Layer A 基线装配
+Writer `messages`、结构化 bundle、source snapshot、token 估算和缓存诊断。active Rule 的非空细纲是唯一必需内容；
+卷目标、Rule JSON 扩展与近期章节均只在真实非空时注入，缺源、尚未持久化、不适用和预算丢弃分别记录，禁止以空内容
+伪装可用。消息顺序、换行、JSON 序列化、哈希与 fingerprint 均确定；task id、时间戳和 trace 不进入 prompt。
+Rule 归属 / active / revision、Project / Chapter / Volume 归属及近期章节来源不一致均 fail-loud，Gitea 稳定错误原样传播。
+
+**Gateway 契约纠偏**：共享层新增 transport-neutral `LlmMessage`；Gateway 增加纯 `planCall()`，分别返回模型、
+`inputBudgetTokens`、`maxOutputTokens` 与 context window。旧的双义 `budgetTokens` 已从 provider / metered call 路径移除，
+DeepSeek 只把 `maxOutputTokens` 映射为 `max_tokens`；外呼前校验输入估算与输出上限未越过 context window。
+
+**验证**：Context Orchestrator 定向套件 13 tests 通过，覆盖确定性、stable / dynamic hash 分层、空细纲、预算丢弃、
+首章、Rule 缺失 / 归属 / revision 冲突、Gitea 失败与来源不一致反例；V8 覆盖率为 statements 92.90%、
+branches 90.16%、functions 97.05%、lines 92.59%。`pnpm verify` 全绿（34 files passed + 1 skipped；
+425 tests passed + 1 skipped，skip 为真实 DeepSeek key smoke）；沙箱外连接本机 PostgreSQL / Gitea 的
+`pnpm test:db` 全绿（11 files / 183 tests）；`git diff --check` 通过。
+
+**边界 / 交接**：本切片不新增 migration、公开 HTTP route、章节状态或错误码枚举，不实现尚无表 / Repository 的
+plotline、角色、世界规则、Arc 与伏笔，也不调用真实 LLM。生产 PG / Gitea source adapter、租约，以及 HTTP 200 前的
+单事务 snapshot 复核仍由 #101 在消费该接口时接线；#102 在提交、PR、合并与 issue 关闭证据完成前保持开放。

@@ -92,11 +92,11 @@ Phase 1 事件 kind 以本节为准；当前约 45 种 kind。
 |---|---|---|
 | `chapter.created` | 创建章节元数据 | v2：`{ chapter_id, chapter_number, title, rule_id: uuid|null, volume_id: uuid }`；volume_id 必为解析后的真实卷 ID |
 | `chapter.metadata_updated` | PATCH chapters 元数据（title / summary / story_arc_id 等） | `{ before_revision, after_revision, fields_changed: string[] }` |
-| `chapter.status_changed` | status 切换（如 BACKLOG → DRAFTING） | `{ from_status, to_status, draft_substate? }` |
+| `chapter.status_changed` | status 或 `draft_substate` 切换（如 BACKLOG → DRAFTING、streaming → paused） | `{ from_status, to_status, from_draft_substate?, to_draft_substate?, reason?, task_id? }`；仅子状态变化时 from/to status 均为 DRAFTING；Writer 子状态变化必须带 task_id |
 | `chapter.draft_autosaved` | L2 服务端草稿 PATCH 成功 | `{ draft_revision, char_count_delta, session_id }`（**不记完整内容** §7） |
 | `chapter.draft_discarded` | 用户主动丢弃草稿 | `{ draft_revision, session_id }` |
 | `chapter.reverted` | revert：把目标历史版本内容作为**新前向 commit** 重提（非 git reset） | `{ git_ref, target_sha, from_git_ref, idempotency_key, commit_message, content_hash, change_size }`（2026-06-14 与 `chapter.published` 同构对齐 + revert 专属 `target_sha`/`from_git_ref`；详见 `../services/chapter-publish-spec.md §6.2`） |
-| `chapter.generated` | Writer 生成完成并提交初稿到 Gitea | `{ git_ref, task_id, content_hash, change_size }` |
+| `chapter.generated` | Writer 生成完成并提交初稿到 Gitea | `{ git_ref, task_id, rule_id, rule_revision, base_git_ref, content_hash, change_size }`；记录实际 prompt 使用的 Rule 快照版本与 Gitea 起点 |
 | `chapter.published` | L3 用户主动 commit 到 git | `{ git_ref, idempotency_key, commit_message, content_hash, change_size }` |
 | `chapter.approved` | 用户审核通过 | `{ review_report_id }` |
 

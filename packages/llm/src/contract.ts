@@ -21,7 +21,15 @@ import type {
   TenantId,
   UserId
 } from "@narrative-maestro/core";
-import type { CurrencyCode, LlmStreamErrorCode, TaskKind, UUIDv7 } from "@narrative-maestro/shared";
+import type {
+  CurrencyCode,
+  LlmMessage,
+  LlmStreamErrorCode,
+  TaskKind,
+  UUIDv7
+} from "@narrative-maestro/shared";
+
+export type { LlmMessage, LlmMessageRole } from "@narrative-maestro/shared";
 
 // ── 标识串 ───────────────────────────────────────────────────────────────────
 // M1 计量把 model/provider 当字符串标识记账；Gateway 路由先选定具体值，再进入 provider 边界。
@@ -59,12 +67,6 @@ export interface ContextCapacity {
 }
 
 // ── provider 调用接口（可 mock）──────────────────────────────────────────────
-export type LlmMessageRole = "system" | "user" | "assistant" | "tool";
-export interface LlmMessage {
-  role: LlmMessageRole;
-  content: string;
-}
-
 // 传给底层 provider 的单 attempt 请求；不含路由/重试参数，流式由 callStream + observer 表达。
 export interface LlmProviderRequest {
   callId: UUIDv7; // Gateway 预生成的系统 attempt ID；provider 响应 ID 不能替代它。
@@ -72,7 +74,7 @@ export interface LlmProviderRequest {
   taskKind: TaskKind;
   model: ModelId; // 本次 attempt 已选定的实际调用模型（model_used）
   messages: readonly LlmMessage[];
-  budgetTokens: number;
+  maxOutputTokens: number;
 }
 
 // provider 调用结果：成功/失败/部分失败都带 usage（失败也要尽量带已消耗 token，供「失败也记账」）。
@@ -141,7 +143,7 @@ export interface MeteredLlmCallInput {
   modelRequested: ModelId; // 业务最初请求模型（用于审计；可能与本次 attempt.model 不同）
   attempt: Readonly<ProviderAttemptPlan>; // Gateway 已决定的本次具体尝试；计量以它作为实际模型/渠道权威来源。
   messages: readonly LlmMessage[];
-  budgetTokens: number;
+  maxOutputTokens: number;
   traceId: string;
   isByok?: boolean; // 默认 false（M1 用户走平台 key 池）
 }

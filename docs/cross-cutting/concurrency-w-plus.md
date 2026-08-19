@@ -23,10 +23,48 @@ Phase 1 不做多人协作，但同一作者多设备 / 多浏览器 tab / 多�
 | **章节正文（已发布版本）** | Gitea 仓库 | git fast-forward 拒绝：提交时带 base SHA，与最新不一致即 409 |
 | **章节正文（编辑中草稿）** | `chapters.draft_content_temp` 字段 + 前端 localStorage | 三层保护（L1 localStorage / L2 服务端草稿字段 / L3 用户主动 commit），多 tab 走 `draft_revision` 独立乐观锁；详见 ../frontend/editor-and-author-mode.md |
 | **章节元数据 / 大纲 / 细纲 / 叙事线** | PostgreSQL（`chapters` / `outlines` / `rules` / `plotlines`） | 行级乐观锁：4 张表加 `revision: int`，`UPDATE WHERE revision = ?`，冲突返回 409 |
-| **`DRAFTING.streaming` 期间的章节** | Valkey 短租约 | 进入 streaming 时 `SET lock:chapter:{id} EX 30 NX`，10s 滚动续期；唯一的悲观锁场景，防止多端同时触发 LLM 生成 |
+| **`DRAFTING.streaming` 期间的章节** | Valkey 短租约 | 进入 streaming 前 `SET nm:v1:lease:chapter-stream:{tenant_id}:{chapter_id} <owner_token> NX PX 30000`，10s 滚动续期；唯一的悲观锁场景，防止多端同时触发 LLM 生成 |
 | **图谱实体（characters / plot_events / foreshadowings 等）** | PostgreSQL | **Phase 1 不加 revision**——图谱完全只读，不接受用户手动编辑（§6.0 派生性原则），无用户级并发；GraphBuilder 的 pending 机制（§6.6）覆盖机器抽取层的并发 |
 
-### 2. 字段级 PATCH
+### 2. Streaming 短租约契约（#103）
+
+#### 2.1 Key、所有权与原子操作
+
+- key 固定为 `nm:v1:lease:chapter-stream:{tenant_id}:{chapter_id}`。`chapter_id` 虽全局唯一，仍带
+  `tenant_id` 作为 Valkey 无 RLS 时的命名空间纵深；环境隔离由每个部署独立的 `VALKEY_URL` 保证。
+- value 是每次 acquire 新生成的 UUIDv7 **owner token**。它只用于 `renew/release` 的 compare-and-set
+  所有权校验，不称为 fencing token：随机 UUID 不单调，PG / Gitea 也不消费它，不能阻止已经过期的旧持有者写入。
+- acquire 使用 `SET key token NX PX 30000`；renew / release 分别用单条 Lua 脚本执行
+  `GET == token ? PEXPIRE : false` 与 `GET == token ? DEL : no-op`。禁止 `GET` 后分两条命令操作。
+- TTL 30s、续租周期 10s 是 M1 常量单源，不进入 env。压测若证明需调参，先改本真相源；避免不同实例因
+  环境变量漂移而对同一租约使用不同心跳口径。
+
+#### 2.2 失败、断连与最终一致性
+
+- acquire 争用返回 `chapter.streaming_locked` / 423；Valkey 不可达或命令失败必须 fail-closed，建连阶段返回
+  `system.dependency_unavailable` / 503，`params.dependency='coordination'`，日志记录真实 Valkey 错误。
+- renew 返回“已非持有者”或抛依赖错误时，Writer 任务必须立刻 abort provider、停止 commit / 状态推进，并把
+  已进入的章节收敛到 `DRAFTING.paused`；已连接 SSE 分别发送 `writer.lease_lost` 或
+  `system.dependency_unavailable` error 后以 `done.failed` 结束。续租任务不得重入，timer 在所有终态清理并等待收敛。
+- 浏览器断开只 detach 下游 SSE，不取消后台任务、不释放租约；后台继续续租、计量和落盘。正常成功、失败或任务级
+  取消收敛后主动 release；进程崩溃 / 网络分区时依靠 TTL 自动回收。
+- TTL 只回收 Valkey key，不会自动改 PostgreSQL 的 `DRAFTING.streaming`。新 `chapter.generate` 操作若成功 acquire
+  到同章已不存在的租约，可把残留 streaming 判为 orphan，并在同一 PG 事务审计
+  `streaming → paused(reason=lease_expired) → streaming(new task_id)`；有活租约或无法确认协调依赖时禁止恢复。
+- release 失败不回滚已经提交的成功业务事务：记录 error，由 TTL 回收。成功 `done` 必须在章节事务提交后发送，
+  release 可在其前尽力执行，但不能把“最多再锁 30s”误报成正文生成失败。
+- owner token 不是最终写入护栏。PG `revision` CAS 与 Gitea base SHA / fast-forward 仍是落盘一致性的最后防线；
+  #101 在不可逆写入前必须再次确认租约仍由本任务持有，并让 Gitea 写显式携带任务开始时捕获的 expected base
+  git ref；适配器不得改用提交瞬间刚读到的新 base 偷偷覆盖。这样即使进程暂停超过 TTL，迟到旧持有者也只会
+  留下可识别冲突 / 孤儿，不会把租约当成覆盖保护的唯一依据。
+
+#### 2.3 Valkey 淘汰策略
+
+租约必须带 TTL 才能在崩溃后回收，因此不能靠“锁 key 不设 TTL”躲避 `volatile-*` 淘汰。共享 Valkey 在 M1 使用
+`maxmemory-policy noeviction`：已存在租约不得因内存压力提前消失；达到内存上限时新写显式失败，再由不同调用场景
+分别执行 fail-closed（租约）或有日志的降级（限流）。所有临时 key 自身仍必须设置业务 TTL，防止内存只增不减。
+
+### 3. 字段级 PATCH
 
 结构化字段（4 张表）走 PATCH 接口，行级 revision 仅检查"行有没有被改过"，**不限制并发改同行的不同字段**：
 
@@ -36,7 +74,7 @@ Phase 1 不做多人协作，但同一作者多设备 / 多浏览器 tab / 多�
 
 实际效果：tab A 改 plotline 的 `description` + tab B 改 plotline 的 `type`，先提交者成功；后提交者收到 409，需要弹窗对比合并。**"同行不同字段"也会触发冲突**——这是 W+ 与飞书级 OT/CRDT 的明确差距，留 Phase 2 演进。
 
-### 3. 冲突处理 UI
+### 4. 冲突处理 UI
 
 服务端 409 响应附带：
 - 客户端提交时的 revision
@@ -49,11 +87,11 @@ Phase 1 不做多人协作，但同一作者多设备 / 多浏览器 tab / 多�
 
 章节正文（git）的 fast-forward 失败走相同流程，对比粒度为整章 markdown，前端调 git diff 渲染。
 
-### 4. EventStore 与 revision 的关系
+### 5. EventStore 与 revision 的关系
 
 每次成功 PATCH / 章节 commit 都写 EventStore 事件（按 `eventstore-spec.md §5` 命名规范：`chapter.metadata_updated` / `outline.node_updated` / `plotline.updated` / `rules.updated`），payload 携带 `before_revision` 与 `after_revision`，为冲突追溯提供完整证据链。
 
-### 5. Phase 2 演进
+### 6. Phase 2 演进
 
 | Phase 2 工作 | 落地点 | Phase 1 预留 |
 |---|---|---|
@@ -67,6 +105,6 @@ Phase 1 不做多人协作，但同一作者多设备 / 多浏览器 tab / 多�
 ## 关联文档
 
 - `../architecture.md §8.8` — 架构级摘要指针
-- `../frontend/editor-and-author-mode.md` — 多 tab 冲突 UI（本节 §3 在前端的具体实现）
+- `../frontend/editor-and-author-mode.md` — 多 tab 冲突 UI（本节 §4 在前端的具体实现）
 - `../backend/data/data-model.md` — chapters / outlines / rules / plotlines 4 张表 revision 字段
 - `../archive/progress.md` — 2026-04-27 P0-1 W+ 方案决议

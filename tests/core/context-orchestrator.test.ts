@@ -1,0 +1,463 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：验证 Writer M1 上下文装配的确定性、数据诚实、预算与来源快照不变量。
+ */
+
+import { describe, expect, it } from "vitest";
+
+import {
+  BudgetExceededError,
+  ConflictDomainError,
+  ContextSourceContractError,
+  DomainError,
+  createContextOrchestrator
+} from "@narrative-maestro/core";
+import type {
+  AssembleRequest,
+  ContextOrchestrator,
+  ContextSourcePort,
+  WriterContextSources
+} from "@narrative-maestro/core";
+import { LlmGateway, MockLlmProvider } from "@narrative-maestro/llm";
+import type { LlmProviderRequest, MeteredLlmCallDeps, MeteringContext } from "@narrative-maestro/llm";
+
+import { IDS as LLM_IDS, makeUsageTestStore, meteringDeps, providerResult } from "../llm/test-helpers.ts";
+
+const IDS = {
+  project: "00000000-0000-7000-8000-000000000001",
+  volume: "00000000-0000-7000-8000-000000000002",
+  rule: "00000000-0000-7000-8000-000000000003",
+  chapter: "00000000-0000-7000-8000-000000000004",
+  recent1: "00000000-0000-7000-8000-000000000005",
+  recent2: "00000000-0000-7000-8000-000000000006",
+  task1: "00000000-0000-7000-8000-000000000007",
+  task2: "00000000-0000-7000-8000-000000000008"
+} as const;
+
+const NOW = new Date("2026-08-20T00:00:00.000Z");
+
+function fullSources(): WriterContextSources {
+  return {
+    project: {
+      id: IDS.project,
+      tenantId: "00000000-0000-7000-8000-000000000010",
+      title: "确定性项目",
+      templateId: "xuanhuan",
+      status: "WRITING",
+      guidanceLevel: "balanced",
+      autoAdvance: false,
+      modelPreferences: {},
+      styleConfig: {},
+      monthlyCostLimitMicrounits: 10_000_000,
+      currency: "CNY",
+      gitRepoPath: `repos/${IDS.project}`,
+      deletedAt: null,
+      createdAt: NOW,
+      updatedAt: NOW
+    },
+    volume: {
+      id: IDS.volume,
+      tenantId: "00000000-0000-7000-8000-000000000010",
+      projectId: IDS.project,
+      volumeNumber: 1,
+      title: "第一卷",
+      goal: "主角找到失落的城门。",
+      conflict: "旧盟友阻止调查。",
+      climax: "城门在风暴中开启。",
+      hook: "门后传来主角自己的声音。",
+      chapterRange: "[1,100001)",
+      relatedPlotlines: [],
+      metadata: {},
+      deletedAt: null,
+      createdAt: NOW,
+      updatedAt: NOW
+    },
+    rule: {
+      id: IDS.rule,
+      tenantId: "00000000-0000-7000-8000-000000000010",
+      projectId: IDS.project,
+      volumeId: IDS.volume,
+      chapterNumber: 3,
+      detailedOutline: "主角进入档案室，发现城门记录被人为涂改。",
+      writingConstraints: { tone: "克制", nested: { z: 2, a: 1 } },
+      hookDesign: { ending: "听见自己的声音" },
+      revision: 7,
+      deletedAt: null,
+      createdAt: NOW,
+      updatedAt: NOW
+    },
+    chapter: {
+      id: IDS.chapter,
+      tenantId: "00000000-0000-7000-8000-000000000010",
+      projectId: IDS.project,
+      volumeId: IDS.volume,
+      chapterNumber: 3,
+      title: "被抹去的记录",
+      status: "DRAFTING",
+      draftSubstate: null,
+      gitRef: "c".repeat(40),
+      storyArcId: null,
+      summary: null,
+      draftContentTemp: null,
+      draftRevision: 1,
+      draftSessionId: null,
+      draftUpdatedAt: null,
+      revision: 11,
+      deletedAt: null,
+      createdAt: NOW,
+      updatedAt: NOW
+    },
+    // 故意逆序：装配器应按“近章优先选取、正文顺序渲染”。
+    recentChapters: [
+      {
+        chapterId: IDS.recent2,
+        projectId: IDS.project,
+        volumeId: IDS.volume,
+        chapterNumber: 2,
+        title: "风暴前夜",
+        gitRef: "b".repeat(40),
+        content: "第二章正文。"
+      },
+      {
+        chapterId: IDS.recent1,
+        projectId: IDS.project,
+        volumeId: IDS.volume,
+        chapterNumber: 1,
+        title: "旧城来信",
+        gitRef: "a".repeat(40),
+        content: "第一章正文。"
+      }
+    ]
+  };
+}
+
+function sourceReturning(value: Readonly<WriterContextSources>): ContextSourcePort {
+  return { loadWriterContext: () => Promise.resolve(value) };
+}
+
+function serviceFor(
+  value: Readonly<WriterContextSources>,
+  createTaskId: () => string = () => IDS.task1
+): ContextOrchestrator {
+  return createContextOrchestrator({
+    source: sourceReturning(value),
+    createTaskId,
+    toRuleConflictCurrent: (rule) => ({ id: rule.id, revision: rule.revision })
+  });
+}
+
+function request(overrides: Partial<AssembleRequest> = {}): AssembleRequest {
+  return {
+    projectId: IDS.project,
+    agent: "writer",
+    taskKind: "writer_chapter_draft",
+    chapterId: IDS.chapter,
+    ruleId: IDS.rule,
+    ruleRevision: 7,
+    inputBudgetTokens: 100_000,
+    ...overrides
+  };
+}
+
+function withoutProvider(deps: Readonly<MeteredLlmCallDeps>): Omit<MeteredLlmCallDeps, "provider"> {
+  const { provider: ignoredProvider, ...metering } = deps;
+  void ignoredProvider;
+  return metering;
+}
+
+describe("ContextOrchestrator Writer M1", () => {
+  it("同一来源两次产出字节级相同 messages/cache hashes，随机 task_id 与时间不进 prompt", async () => {
+    const taskIds = [IDS.task1, IDS.task2];
+    let index = 0;
+    const service = serviceFor(fullSources(), () => {
+      const taskId = taskIds[index];
+      index += 1;
+      if (taskId === undefined) throw new Error("unexpected task id request");
+      return taskId;
+    });
+
+    const first = await service.assemble(request());
+    const second = await service.assemble(request());
+
+    expect(JSON.stringify(first.messages)).toBe(JSON.stringify(second.messages));
+    expect(first.metadata.taskId).toBe(IDS.task1);
+    expect(second.metadata.taskId).toBe(IDS.task2);
+    expect(first.metadata.stablePrefixHash).toBe(second.metadata.stablePrefixHash);
+    expect(first.metadata.dynamicSuffixHash).toBe(second.metadata.dynamicSuffixHash);
+    expect(first.metadata.assemblyFingerprint).toBe(second.metadata.assemblyFingerprint);
+    expect(JSON.stringify(first.messages)).not.toContain(IDS.task1);
+    expect(JSON.stringify(first.messages)).not.toContain(IDS.task2);
+    expect(JSON.stringify(first.messages)).not.toContain(NOW.toISOString());
+    expect(first.messages.map((message) => message.role)).toEqual(["system", "user", "user", "user"]);
+    expect(first.metadata.sourceSnapshot).toEqual({
+      chapterRevision: 11,
+      ruleRevision: 7,
+      baseGitRef: "c".repeat(40)
+    });
+    expect(first.metadata.itemsIncluded).toEqual([
+      "volume_goal",
+      "recent_chapters",
+      "chapter_detailed_outline",
+      "extension:writing_constraints",
+      "extension:hook_design"
+    ]);
+    expect(first.metadata.itemsDropped).toEqual([]);
+    expect(first.metadata.itemsUnavailable).toEqual([
+      { kind: "related_plotlines", reason: "not_persisted" },
+      { kind: "character_states", reason: "not_persisted" },
+      { kind: "world_rules", reason: "not_persisted" },
+      { kind: "current_arc_summary", reason: "not_persisted" },
+      { kind: "foreshadowing_states", reason: "not_persisted" }
+    ]);
+    const prompt = first.messages.map((message) => message.content).join("\n");
+    expect(prompt.indexOf("第一章正文。")).toBeLessThan(prompt.indexOf("第二章正文。"));
+    expect(prompt.indexOf('"a": 1')).toBeLessThan(prompt.indexOf('"z": 2'));
+    expect(first.metadata.totalTokensUsed).toBeLessThanOrEqual(first.metadata.inputBudgetTokens);
+  });
+
+  it("只改变动态细纲时 stable prefix hash 保持不变，dynamic suffix hash 随内容变化", async () => {
+    const beforeSources = fullSources();
+    if (beforeSources.rule === null) throw new Error("fixture contract");
+    const afterSources: WriterContextSources = {
+      ...beforeSources,
+      rule: {
+        ...beforeSources.rule,
+        detailedOutline: "主角进入地下档案室，并发现第二份互相矛盾的记录。",
+        revision: 8
+      }
+    };
+
+    const before = await serviceFor(beforeSources).assemble(request());
+    const after = await serviceFor(afterSources).assemble(request({ ruleRevision: 8 }));
+
+    expect(after.metadata.stablePrefixHash).toBe(before.metadata.stablePrefixHash);
+    expect(after.metadata.dynamicSuffixHash).not.toBe(before.metadata.dynamicSuffixHash);
+    expect(after.metadata.assemblyFingerprint).toBe(before.metadata.assemblyFingerprint);
+  });
+
+  it("空默认卷目标与空 extension 诚实记 missing_source；第一章 recent 记 not_applicable 且仍可装配", async () => {
+    const full = fullSources();
+    if (full.chapter === null || full.rule === null || full.volume === null) {
+      throw new Error("fixture contract");
+    }
+    const sources: WriterContextSources = {
+      ...full,
+      chapter: { ...full.chapter, chapterNumber: 1, gitRef: null },
+      rule: {
+        ...full.rule,
+        chapterNumber: 1,
+        writingConstraints: {},
+        hookDesign: {}
+      },
+      volume: { ...full.volume, goal: "", conflict: "  ", climax: "", hook: "" },
+      recentChapters: []
+    };
+
+    const assembled = await serviceFor(sources).assemble(request());
+
+    expect(assembled.metadata.itemsIncluded).toEqual(["chapter_detailed_outline"]);
+    expect(assembled.metadata.itemsDropped).toEqual([]);
+    expect(assembled.metadata.itemsUnavailable).toEqual([
+      { kind: "volume_goal", reason: "missing_source" },
+      { kind: "related_plotlines", reason: "not_persisted" },
+      { kind: "character_states", reason: "not_persisted" },
+      { kind: "world_rules", reason: "not_persisted" },
+      { kind: "recent_chapters", reason: "not_applicable" },
+      { kind: "current_arc_summary", reason: "not_persisted" },
+      { kind: "foreshadowing_states", reason: "not_persisted" },
+      { kind: "extension:writing_constraints", reason: "missing_source" },
+      { kind: "extension:hook_design", reason: "missing_source" }
+    ]);
+    expect(assembled.messages).toHaveLength(2);
+  });
+
+  it("预算只裁剪真实可选项并逐项写 items_dropped，不把它们误记 unavailable", async () => {
+    const full = fullSources();
+    if (full.rule === null || full.volume === null) throw new Error("fixture contract");
+    const requiredOnly: WriterContextSources = {
+      ...full,
+      volume: { ...full.volume, goal: "", conflict: "", climax: "", hook: "" },
+      rule: { ...full.rule, writingConstraints: {}, hookDesign: {} },
+      recentChapters: []
+    };
+    const minimum = await serviceFor(requiredOnly).assemble(request());
+
+    const assembled = await serviceFor(full).assemble(
+      request({ inputBudgetTokens: minimum.metadata.totalTokensUsed })
+    );
+
+    expect(assembled.metadata.itemsIncluded).toEqual(["chapter_detailed_outline"]);
+    expect(assembled.metadata.itemsDropped).toEqual([
+      "volume_goal",
+      "extension:writing_constraints",
+      "extension:hook_design",
+      `recent_chapters:2:${IDS.recent2}`,
+      `recent_chapters:1:${IDS.recent1}`
+    ]);
+    expect(assembled.metadata.itemsUnavailable.map((item) => item.kind)).not.toContain("volume_goal");
+    expect(assembled.metadata.itemsUnavailable.map((item) => item.kind)).not.toContain("recent_chapters");
+    expect(assembled.metadata.totalTokensUsed).toBe(minimum.metadata.totalTokensUsed);
+  });
+
+  it("必需细纲消息超过输入预算时抛 BudgetExceededError，不截断细纲", async () => {
+    await expect(
+      serviceFor(fullSources()).assemble(request({ inputBudgetTokens: 1 }))
+    ).rejects.toBeInstanceOf(BudgetExceededError);
+  });
+
+  it("空细纲返回 project.minimum_structure_missing", async () => {
+    const full = fullSources();
+    if (full.rule === null) throw new Error("fixture contract");
+    const outcome = serviceFor({ ...full, rule: { ...full.rule, detailedOutline: " \r\n " } }).assemble(
+      request()
+    );
+
+    await expect(outcome).rejects.toMatchObject({
+      code: "project.minimum_structure_missing",
+      params: { project_id: IDS.project, chapter_id: IDS.chapter }
+    });
+  });
+
+  it.each([
+    [
+      "缺 rule_id",
+      () => {
+        const { ruleId: omitted, ...missingRuleId } = request();
+        void omitted;
+        return missingRuleId;
+      },
+      "rule_id"
+    ],
+    [
+      "缺 rule_revision",
+      () => {
+        const { ruleRevision: omitted, ...missingRuleRevision } = request();
+        void omitted;
+        return missingRuleRevision;
+      },
+      "rule_revision"
+    ],
+    ["非法 rule_revision", () => request({ ruleRevision: 0 }), "rule_revision"]
+  ] as const)("%s 在调用 source port 前返回稳定输入错误", async (_name, makeRequest, field) => {
+    let sourceCalls = 0;
+    const service = createContextOrchestrator({
+      source: {
+        loadWriterContext: () => {
+          sourceCalls += 1;
+          return Promise.resolve(fullSources());
+        }
+      },
+      toRuleConflictCurrent: () => ({})
+    });
+
+    await expect(service.assemble(makeRequest())).rejects.toMatchObject({
+      code: "request.validation_failed",
+      params: { field }
+    });
+    expect(sourceCalls).toBe(0);
+  });
+
+  it("Rule 归属不匹配返回 rule.not_found；revision 漂移返回带 current 的 rule.revision_conflict", async () => {
+    const full = fullSources();
+    if (full.rule === null) throw new Error("fixture contract");
+    const wrongOwner = {
+      ...full,
+      rule: { ...full.rule, chapterNumber: full.rule.chapterNumber + 1 }
+    };
+    await expect(serviceFor(wrongOwner).assemble(request())).rejects.toMatchObject({
+      code: "rule.not_found",
+      params: { rule_id: IDS.rule }
+    });
+    await expect(serviceFor({ ...full, rule: null }).assemble(request())).rejects.toMatchObject({
+      code: "rule.not_found",
+      params: { rule_id: IDS.rule }
+    });
+
+    const conflict = serviceFor({ ...full, rule: { ...full.rule, revision: 8 } }).assemble(request());
+    await expect(conflict).rejects.toBeInstanceOf(ConflictDomainError);
+    await expect(conflict).rejects.toMatchObject({
+      code: "rule.revision_conflict",
+      current: { id: IDS.rule, revision: 8 },
+      params: { rule_id: IDS.rule, expected_revision: 7, actual_revision: 8 }
+    });
+  });
+
+  it("source port 的 Gitea 稳定失败原样上抛，不降级成空最近章节", async () => {
+    const failure = new DomainError("gitea.unavailable", {
+      idempotencyFinal: false,
+      message: "读取最近章节失败"
+    });
+    const service = createContextOrchestrator({
+      source: { loadWriterContext: () => Promise.reject(failure) },
+      toRuleConflictCurrent: () => ({})
+    });
+
+    await expect(service.assemble(request())).rejects.toBe(failure);
+  });
+
+  it("端口返回当前章之后、跨卷或空正文的 recent source 时 fail-loud", async () => {
+    const full = fullSources();
+    const invalid = full.recentChapters[0];
+    if (invalid === undefined) throw new Error("fixture contract");
+    const sources: WriterContextSources = {
+      ...full,
+      recentChapters: [{ ...invalid, chapterNumber: 3 }]
+    };
+
+    await expect(serviceFor(sources).assemble(request())).rejects.toBeInstanceOf(ContextSourceContractError);
+  });
+
+  it("装配后的 messages 原引用进入 Gateway mock，输入预算不再误作 provider 输出上限", async () => {
+    const assembled = await serviceFor(fullSources()).assemble(request());
+    const providerRequests: Readonly<LlmProviderRequest>[] = [];
+    const provider = new MockLlmProvider("mock", (input) => {
+      providerRequests.push(input);
+      return providerResult(input);
+    });
+    const store = makeUsageTestStore();
+    const gateway = new LlmGateway({
+      providers: new Map([[provider.providerId, provider]]),
+      resolveRoute: () => ({
+        providerId: provider.providerId,
+        providerFamily: "mock",
+        defaultModel: "mock-chat"
+      }),
+      contextWindowTokensByModel: { "mock-chat": 128_000 },
+      metering: withoutProvider(
+        meteringDeps(provider, store, {
+          resolveChapterProjectId: (_ctx, chapterId) =>
+            Promise.resolve(chapterId === IDS.chapter ? IDS.project : null)
+        })
+      ),
+      createCallId: () => LLM_IDS.call1
+    });
+    const plan = gateway.planCall({ taskKind: "writer_chapter_draft" });
+    const meterCtx: MeteringContext = {
+      tenantId: LLM_IDS.tenant,
+      userId: LLM_IDS.user,
+      projectId: IDS.project,
+      chapterId: IDS.chapter
+    };
+
+    await gateway.callStream(
+      meterCtx,
+      {
+        taskId: assembled.metadata.taskId,
+        taskKind: "writer_chapter_draft",
+        messages: assembled.messages,
+        inputTokensEstimate: assembled.metadata.totalTokensUsed,
+        maxOutputTokens: plan.maxOutputTokens,
+        traceId: LLM_IDS.trace
+      },
+      { onEvent: () => undefined }
+    );
+
+    const providerRequest = providerRequests[0];
+    if (providerRequest === undefined) throw new Error("expected provider request");
+    expect(providerRequest.messages).toBe(assembled.messages);
+    expect(providerRequest.maxOutputTokens).toBe(plan.maxOutputTokens);
+    expect(providerRequest.maxOutputTokens).not.toBe(assembled.metadata.inputBudgetTokens);
+    expect(store.events).toHaveLength(1);
+  });
+});

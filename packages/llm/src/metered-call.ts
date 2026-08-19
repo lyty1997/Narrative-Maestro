@@ -226,9 +226,9 @@ async function prepareMeteredAttempt(
 
   // Gateway 已钉死本次具体 attempt；所有会导致无法可信记账的配置错误都必须在外呼前暴露。
   assertProviderAttempt(deps.provider, input.attempt);
-  if (!Number.isSafeInteger(input.budgetTokens) || input.budgetTokens < 1) {
+  if (!Number.isSafeInteger(input.maxOutputTokens) || input.maxOutputTokens < 1) {
     throw new ProviderAttemptError(
-      `provider attempt 非法：budgetTokens 必须是正安全整数，实际为 ${String(input.budgetTokens)}`
+      `provider attempt 非法：maxOutputTokens 必须是正安全整数，实际为 ${String(input.maxOutputTokens)}`
     );
   }
   const modelPricing = resolveModelPricing(input.attempt.model, deps.pricing);
@@ -259,7 +259,7 @@ function toProviderRequest(input: Readonly<MeteredLlmCallInput>): LlmProviderReq
     taskKind: input.taskKind,
     model: input.attempt.model,
     messages: input.messages,
-    budgetTokens: input.budgetTokens
+    maxOutputTokens: input.maxOutputTokens
   };
 }
 
