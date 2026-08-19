@@ -3338,3 +3338,13 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **验证**：`pnpm verify` 全绿（33 files passed + 1 skipped，410 tests passed + 1 skipped）；沙箱外 `pnpm test:integration` 全绿（11 files / 216 tests），真实 PostgreSQL / 本地服务 `pnpm test:db` 全绿（11 files / 183 tests）；`pnpm build` 完成 API TypeScript 与 Next.js production build。四份 workflow / Dependabot YAML 通过 Prettier，文档链接检查与 `git diff --check` 通过，仓库无未解决冲突标记。
 
 **边界**：本轮只整合既有应用修复、两侧 Git 历史与已确认的 CI / 依赖治理策略，不新增产品范围、公开接口、状态机、数据模型、错误码或 CD；M5 CD 规划保持不变。
+
+### 2026-08-19 | main 依赖告警最小聚合安全热修
+
+**背景**：从远端最新 `main@544f139` 建立独立安全分支。GitHub Dependabot 当时有 8 条 open alerts，其中 4 条 high 分别来自 `nanoid`、`js-yaml`、`fast-uri` 与 `brace-expansion`，另有 4 条 medium / low 同源于 Hono；现有常规 Dependabot PR 混有较大范围的生产或开发依赖升级，不适合作为紧急安全修复直接合并。
+
+**完成内容**：两处直接 Hono 约束仅从 `^4.12.32` 提升到首个安全版本 `^4.12.34`，锁文件明确落在 `4.12.34`，不夹带 `4.13.x`；四个传递依赖沿既有父级限定 override 策略分别收敛为 `postcss@8>nanoid=3.3.18`、`cosmiconfig@9>js-yaml=4.3.1`、`ajv@8>fast-uri=3.1.5`、`minimatch@10>brace-expansion=5.0.9`。锁文件除上述五个漏洞包及 Hono peer 引用外未升级其他依赖。
+
+**本地验证**：使用官方 npm registry 刷新并以 `pnpm install --frozen-lockfile` 复核锁文件可重现；`pnpm list ... --recursive` 确认依赖图只解析五个安全版本。沙箱外 `pnpm verify` 全绿（33 files passed + 1 skipped；410 tests passed + 1 skipped，skip 为真 DeepSeek key smoke），`pnpm test:integration` 全绿（11 files / 216 tests），API TypeScript 与 Next.js production build 通过，`git diff --check` 通过。集成测试首次在沙箱内因回环监听被拒绝报 `listen EPERM 127.0.0.1`，按失败处理规则在沙箱外完整重跑后通过。
+
+**边界 / 后续验收**：仅修改依赖 manifests、lockfile 与进度台账，不改变产品范围、架构、公开接口、状态机、数据模型、错误码或运行时业务语义；不接触生产数据、真实账户、隐私或资金。GitHub OSV 审计、数据库矩阵、合并后默认分支告警清零及 `main → dev` 正向同步由本次 PR 发布流程继续验收。
