@@ -293,7 +293,7 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
 ### 4.2 Track B — Agent / 工具 / 编排骨架（10 PD）
 
 - [ ] **M1.B.01** Context Orchestrator 骨架（2 PD）
-  描述：`assemble({ agent, task_kind, project_id, chapter_id?, rule_id?, rule_revision?, input_budget_tokens })` 通过注入式 source port 装配当前可持久化的 Writer 最小基线；Writer M1 调用时 rule_id + rule_revision 必填。返回可直接交给 Gateway 的确定性 `messages`、结构化 bundle、source snapshot 与 token 估算；不把尚无 migration / Repository 的 plotline、角色、世界规则、Arc、伏笔伪装成已建信号。
+  描述：`assemble(tenantContext, { agent, task_kind, project_id, chapter_id?, rule_id?, rule_revision?, input_budget_tokens })` 通过注入式 source port 装配当前可持久化的 Writer 最小基线；`TenantContext` 显式贯穿到 source adapter 以建立 tenant transaction / RLS，Writer M1 调用时 rule_id + rule_revision 必填。返回可直接交给 Gateway 的确定性 `messages`、结构化 bundle、source snapshot 与 token 估算；不把尚无 migration / Repository 的 plotline、角色、世界规则、Arc、伏笔伪装成已建信号。
   依赖：M1.A.08 / M1.A.10
   DoD：返回 `items_included / items_dropped / items_unavailable / total_tokens` 与 Chapter / Rule / base git ref source snapshot；active Rule 细纲与写作约束可从现有 Repository 取到；默认卷目标当前无更新写链，非空时装配、空值准确记为 `missing_source` 且不阻塞 Writer M1；超输入预算返回 `BudgetExceededError`；同输入 messages 字节级一致，输出顺序遵守 prompt-cache-friendly assembly；Writer 在 HTTP 200 前复核 snapshot 后才进入 streaming。
   风险：M1 先用确定性模板 + 简单 token 估算；完整八项基线、复杂压缩与 Layer B/C 留后续数据地基 / M2，不以空串或假摘要兜底。

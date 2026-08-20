@@ -7,7 +7,7 @@
 import { createUuidV7 } from "@narrative-maestro/shared";
 import type { LlmMessage, TaskKind, UUIDv7 } from "@narrative-maestro/shared";
 
-import type { ChapterId, ProjectId, RuleId, VolumeId } from "../context.ts";
+import type { ChapterId, ProjectId, RuleId, TenantContext, VolumeId } from "../context.ts";
 import type { ChapterRecord, ProjectRecord, RuleRecord, VolumeRecord } from "../domain/records.ts";
 import { ConflictDomainError, DomainError } from "../errors.ts";
 import { canonicalJson } from "./json-semantics.ts";
@@ -109,8 +109,9 @@ export interface WriterRecentChapterSource {
 /**
  * 一次 Writer 装配所需的真实来源快照。
  *
- * 生产适配器应在租户作用域内读取 PG，再按每个 recent chapter 的 gitRef 读取 Gitea；任何 Gitea 失败都应
- * 以稳定错误抛出，不能改成空正文。纯装配内核只依赖本端口，不 import DB/Gitea client。
+ * 生产适配器必须把调用参数 ctx 传给 withTenantTransaction 后读取 PG，再按每个 recent chapter 的 gitRef
+ * 读取 Gitea；不得用请求级闭包或全局变量保存租户。任何 Gitea 失败都应以稳定错误抛出，不能改成空正文。
+ * 纯装配内核只依赖本端口，不 import DB/Gitea client。
  */
 export interface WriterContextSources {
   readonly project: ProjectRecord | null;
@@ -121,16 +122,19 @@ export interface WriterContextSources {
 }
 
 export interface ContextSourcePort {
-  loadWriterContext(input: {
-    readonly projectId: ProjectId;
-    readonly chapterId: ChapterId;
-    readonly ruleId: RuleId;
-    readonly ruleRevision: number;
-  }): Promise<WriterContextSources>;
+  loadWriterContext(
+    ctx: TenantContext,
+    input: {
+      readonly projectId: ProjectId;
+      readonly chapterId: ChapterId;
+      readonly ruleId: RuleId;
+      readonly ruleRevision: number;
+    }
+  ): Promise<WriterContextSources>;
 }
 
 export interface ContextOrchestrator {
-  assemble(request: Readonly<AssembleRequest>): Promise<AssembledContext>;
+  assemble(ctx: TenantContext, request: Readonly<AssembleRequest>): Promise<AssembledContext>;
 }
 
 export interface ContextOrchestratorDeps {
@@ -461,7 +465,7 @@ function hashMessages(messages: readonly LlmMessage[]): string {
 
 export function createContextOrchestrator(deps: Readonly<ContextOrchestratorDeps>): ContextOrchestrator {
   return {
-    async assemble(request) {
+    async assemble(ctx, request) {
       if (request.agent !== "writer" || request.taskKind !== "writer_chapter_draft") {
         throw new UnsupportedContextAssemblyError(request.agent, request.taskKind);
       }
@@ -470,7 +474,7 @@ export function createContextOrchestrator(deps: Readonly<ContextOrchestratorDeps
       const ruleId = requireString(request.ruleId, "rule_id");
       const ruleRevision = requireRuleRevision(request.ruleRevision);
 
-      const sources = await deps.source.loadWriterContext({
+      const sources = await deps.source.loadWriterContext(ctx, {
         projectId: request.projectId,
         chapterId,
         ruleId,

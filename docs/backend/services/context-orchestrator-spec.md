@@ -70,7 +70,7 @@ Context Orchestrator 对外暴露统一的 TypeScript 接口（最终实现以�
 interface ContextOrchestrator {
   // 核心装配方法：根据 Agent 类型 + 任务 + 预算装配上下文
   // 隐式开启一次任务（Layer C 的任务边界起点）
-  assemble(request: AssembleRequest): Promise<AssembledContext>;
+  assemble(ctx: TenantContext, request: AssembleRequest): Promise<AssembledContext>;
 
   // 证据指针解析：按单个或批量指针懒加载原件
   // 返回的原件若超过 Layer B B-1 阈值会自动落盘，返回 event_id 而非原文
@@ -100,6 +100,9 @@ interface AssembleRequest {
   task_id?: string;                     // 跨多次 assemble 复用（如 Reviewer 章节审核任务的两轮装配共享同一 task_id）；缺省表示开启新任务
   extra_hints?: Record<string, unknown>;
 }
+
+// TenantContext 由 auth boundary 从服务端 session 推导，不属于 wire DTO。
+// assemble 必须把同一 ctx 原样传给来源端口，用于 tenant transaction / RLS；ctx 不得进入 prompt 或 hash。
 
 // Layer C 任务边界标识：每个值对应一次 Agent 任务（任务结束时调 closeTask）
 // 任务边界与 EventStore 事件、LLM 计费、熔断器作用域、Layer B 运行齿轮的 live context 生命周期均按此粒度划分
@@ -220,20 +223,24 @@ type AgentStopReason =
   | 'blocked_by_policy';          // 权限、内容安全或状态机限制阻止继续
 ```
 
+生产组合根可以复用无状态的单例 Orchestrator / source adapter，但每次调用必须显式接收当前请求的
+`TenantContext`。adapter 只能用该参数调用 `withTenantTransaction(ctx, ...)` 设置
+`app.tenant_id / app.user_id` 并保留 RLS；禁止依赖请求级闭包、进程全局变量或仅凭资源 ID 推断租户。
+
 ### 3.2 调用时序
 
 以 Reviewer 审核章节为例，完整时序（两轮装配共享同一 `task_id`）：
 
 1. Director 决定触发审核，开任务：
-   `const ctx1 = await assemble({ agent: 'reviewer', task_kind: 'chapter_review', assembly_template: 'reviewer_textual', chapter_id, input_budget_tokens })`
+   `const ctx1 = await assemble(tenantContext, { agent: 'reviewer', task_kind: 'chapter_review', assembly_template: 'reviewer_textual', chapter_id, input_budget_tokens })`
    → Orchestrator 分配新 `task_id`，按 textual 模板装配（不带大纲 / 图谱 / pending）
 2. Reviewer 用 ctx1 跑第 1 轮 LLM 调用，产出 textual issues
 3. Reviewer 继续追加装配第 2 轮：
-   `const ctx2 = await assemble({ agent: 'reviewer', task_kind: 'chapter_review', assembly_template: 'reviewer_structural', chapter_id, pending_patch_id, input_budget_tokens, task_id: ctx1.task_id })`
+   `const ctx2 = await assemble(tenantContext, { agent: 'reviewer', task_kind: 'chapter_review', assembly_template: 'reviewer_structural', chapter_id, pending_patch_id, input_budget_tokens, task_id: ctx1.task_id })`
    → Orchestrator 按 structural 模板装配（带大纲 / 图谱 / pending / metrics），复用 task_id 让 Layer B 跨轮 tool_result 折旧生效
 4. Reviewer 用 ctx2 跑第 2 轮 LLM 调用，产出 structural issues，合并两轮为一份 `ReviewReport`
 5. Reviewer 调 `closeTask(task_id, 'succeeded')` 关闭任务（Layer C 边界 → live context 丢弃）
-6. Director 拿到 ReviewReport，若需要独立核验，**另开任务** `assemble({ agent: 'director', task_kind: 'director_verify', ... })`，并按需调 `resolveEvidence(refs)` + `computeMetrics(...)`
+6. Director 拿到 ReviewReport，若需要独立核验，**另开任务** `assemble(tenantContext, { agent: 'director', task_kind: 'director_verify', ... })`，并按需调 `resolveEvidence(refs)` + `computeMetrics(...)`
 
 **两轮装配的 budget 独立计**：第 1 轮 textual 不复用第 2 轮的预算；Reviewer 两轮各自走独立 LLM 调用（详见 §5.3.3）。
 
@@ -266,6 +273,8 @@ Orchestrator 默认装配这 8 项；各 Agent 的差异通过下一节的"裁�
 | 伏笔状态 | 表 / Repository 未建 | `not_persisted` |
 
 M1 实现采用注入式 `ContextSourcePort` 读取上述现有来源；纯装配内核不直接 import DB / Gitea client。
+`ContextSourcePort.loadWriterContext(ctx, input)` 的 `ctx` 必须由 `assemble(ctx, request)` 显式原样贯穿，
+使生产 adapter 能在每次调用内建立 tenant transaction；端口只收资源 ID 而缺少 `TenantContext` 属于不安全契约。
 正常路径必须至少包含非空章节细纲；卷目标与 Writer 附加强基线仅在真实非空时追加。必须项本身超过
 `input_budget_tokens` 时抛 `BudgetExceededError`；可裁剪的最近章节按确定性规则丢弃，并只记入
 `items_dropped`。后续数据表建成后逐项把 `not_persisted` 转为真实 `ContextItem`，不改变
@@ -286,7 +295,7 @@ Writer 调用顺序固定为：取得租约后先 `assemble()`，再在单个 PG
 | **Director** | 审核报告摘要 ↑、跨章节奏信号 ↑、用户历史决策 ↑ | review_reports 指针集 + 跨章节奏聚合窗口 | 独立核验时按需调用 resolveEvidence / computeMetrics 展开 |
 | **GraphBuilder** | 本章原文 ↑↑、已有图谱快照 ↑、plotline 列表 ↑ | 正式图谱实体快照（用于判断"新实体 vs 已有实体"） | 主要做从文本到结构的抽取，不需要远期信息 |
 | **Stylist**（可插拔扩展，post_draft 扩展点） | DRAFT 章节正文 ↑↑、风格配置 ↑、角色声线样本 ↑、最近几章原文 ↑ | 题材模板的风格指南、用户的 StylistConfig | 仅文本表达层 polish；不装配大纲/图谱/pending（防止越权改结构）；模型由用户在项目设置选 |
-| **可插拔扩展（其他实例，Phase 2 启用）** | 由扩展自身声明 | 由扩展自身声明 | Extension Registry 在执行扩展时调 `assemble({ task_kind: 'extension_<id>' })` |
+| **可插拔扩展（其他实例，Phase 2 启用）** | 由扩展自身声明 | 由扩展自身声明 | Extension Registry 在执行扩展时调 `assemble(tenantContext, { task_kind: 'extension_<id>' })` |
 
 权重的含义：在预算有限时优先保留高权重项，低权重项优先让位。
 
@@ -493,7 +502,7 @@ Layer B 不允许无限循环。Orchestrator 在以下条件触发**熔断**（�
 
 单次任务内部可以有多次 `assemble()` 调用，共享同一 `taskId`——这是 Layer B 运行齿轮的前提。典型场景：
 
-- **Reviewer 两轮审核**：一次 `chapter_review` 任务内部先 `assemble({task_kind: 'chapter_review', assembly_template: 'reviewer_textual'})` 开启任务，再 `assemble({task_kind: 'chapter_review', assembly_template: 'reviewer_structural', task_id})` 追加装配；两轮之间 Layer B 管理跨轮 tool_result
+- **Reviewer 两轮审核**：一次 `chapter_review` 任务内部先 `assemble(tenantContext, {task_kind: 'chapter_review', assembly_template: 'reviewer_textual'})` 开启任务，再 `assemble(tenantContext, {task_kind: 'chapter_review', assembly_template: 'reviewer_structural', task_id})` 追加装配；两轮之间 Layer B 管理跨轮 tool_result
 - **Writer 长章节分段**：章节生成过程中按需重新装配最新进度或缺失约束，作为 `writer_chapter_draft` 任务内受控自驱循环的一部分
 - **Director 独立核验多轮**：每次核验步骤可能需要针对不同证据重新装配上下文
 

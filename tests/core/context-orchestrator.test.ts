@@ -17,6 +17,7 @@ import type {
   AssembleRequest,
   ContextOrchestrator,
   ContextSourcePort,
+  TenantContext,
   WriterContextSources
 } from "@narrative-maestro/core";
 import { LlmGateway, MockLlmProvider } from "@narrative-maestro/llm";
@@ -32,16 +33,21 @@ const IDS = {
   recent1: "00000000-0000-7000-8000-000000000005",
   recent2: "00000000-0000-7000-8000-000000000006",
   task1: "00000000-0000-7000-8000-000000000007",
-  task2: "00000000-0000-7000-8000-000000000008"
+  task2: "00000000-0000-7000-8000-000000000008",
+  tenant: "00000000-0000-7000-8000-000000000010",
+  user: "00000000-0000-7000-8000-000000000011",
+  otherTenant: "00000000-0000-7000-8000-000000000012",
+  otherUser: "00000000-0000-7000-8000-000000000013"
 } as const;
 
 const NOW = new Date("2026-08-20T00:00:00.000Z");
+const TENANT_CONTEXT: TenantContext = { tenantId: IDS.tenant, userId: IDS.user };
 
-function fullSources(): WriterContextSources {
+function fullSources(tenantId: string = IDS.tenant): WriterContextSources {
   return {
     project: {
       id: IDS.project,
-      tenantId: "00000000-0000-7000-8000-000000000010",
+      tenantId,
       title: "确定性项目",
       templateId: "xuanhuan",
       status: "WRITING",
@@ -58,7 +64,7 @@ function fullSources(): WriterContextSources {
     },
     volume: {
       id: IDS.volume,
-      tenantId: "00000000-0000-7000-8000-000000000010",
+      tenantId,
       projectId: IDS.project,
       volumeNumber: 1,
       title: "第一卷",
@@ -75,7 +81,7 @@ function fullSources(): WriterContextSources {
     },
     rule: {
       id: IDS.rule,
-      tenantId: "00000000-0000-7000-8000-000000000010",
+      tenantId,
       projectId: IDS.project,
       volumeId: IDS.volume,
       chapterNumber: 3,
@@ -89,7 +95,7 @@ function fullSources(): WriterContextSources {
     },
     chapter: {
       id: IDS.chapter,
-      tenantId: "00000000-0000-7000-8000-000000000010",
+      tenantId,
       projectId: IDS.project,
       volumeId: IDS.volume,
       chapterNumber: 3,
@@ -177,8 +183,8 @@ describe("ContextOrchestrator Writer M1", () => {
       return taskId;
     });
 
-    const first = await service.assemble(request());
-    const second = await service.assemble(request());
+    const first = await service.assemble(TENANT_CONTEXT, request());
+    const second = await service.assemble(TENANT_CONTEXT, request());
 
     expect(JSON.stringify(first.messages)).toBe(JSON.stringify(second.messages));
     expect(first.metadata.taskId).toBe(IDS.task1);
@@ -216,6 +222,40 @@ describe("ContextOrchestrator Writer M1", () => {
     expect(first.metadata.totalTokensUsed).toBeLessThanOrEqual(first.metadata.inputBudgetTokens);
   });
 
+  it("将 TenantContext 原样贯穿到 source port，且租户身份不进入 prompt/cache hashes", async () => {
+    const seenContexts: TenantContext[] = [];
+    const source: ContextSourcePort = {
+      loadWriterContext(ctx) {
+        seenContexts.push(ctx);
+        return Promise.resolve(fullSources(ctx.tenantId));
+      }
+    };
+    const service = createContextOrchestrator({
+      source,
+      createTaskId: () => IDS.task1,
+      toRuleConflictCurrent: (rule) => ({ id: rule.id, revision: rule.revision })
+    });
+    const otherContext: TenantContext = {
+      tenantId: IDS.otherTenant,
+      userId: IDS.otherUser
+    };
+
+    const first = await service.assemble(TENANT_CONTEXT, request());
+    const second = await service.assemble(otherContext, request());
+
+    expect(seenContexts[0]).toBe(TENANT_CONTEXT);
+    expect(seenContexts[1]).toBe(otherContext);
+    expect(second.messages).toEqual(first.messages);
+    expect(second.metadata.stablePrefixHash).toBe(first.metadata.stablePrefixHash);
+    expect(second.metadata.dynamicSuffixHash).toBe(first.metadata.dynamicSuffixHash);
+    expect(second.metadata.assemblyFingerprint).toBe(first.metadata.assemblyFingerprint);
+    const messages = JSON.stringify(first.messages);
+    expect(messages).not.toContain(IDS.tenant);
+    expect(messages).not.toContain(IDS.user);
+    expect(messages).not.toContain(IDS.otherTenant);
+    expect(messages).not.toContain(IDS.otherUser);
+  });
+
   it("只改变动态细纲时 stable prefix hash 保持不变，dynamic suffix hash 随内容变化", async () => {
     const beforeSources = fullSources();
     if (beforeSources.rule === null) throw new Error("fixture contract");
@@ -228,8 +268,8 @@ describe("ContextOrchestrator Writer M1", () => {
       }
     };
 
-    const before = await serviceFor(beforeSources).assemble(request());
-    const after = await serviceFor(afterSources).assemble(request({ ruleRevision: 8 }));
+    const before = await serviceFor(beforeSources).assemble(TENANT_CONTEXT, request());
+    const after = await serviceFor(afterSources).assemble(TENANT_CONTEXT, request({ ruleRevision: 8 }));
 
     expect(after.metadata.stablePrefixHash).toBe(before.metadata.stablePrefixHash);
     expect(after.metadata.dynamicSuffixHash).not.toBe(before.metadata.dynamicSuffixHash);
@@ -254,7 +294,7 @@ describe("ContextOrchestrator Writer M1", () => {
       recentChapters: []
     };
 
-    const assembled = await serviceFor(sources).assemble(request());
+    const assembled = await serviceFor(sources).assemble(TENANT_CONTEXT, request());
 
     expect(assembled.metadata.itemsIncluded).toEqual(["chapter_detailed_outline"]);
     expect(assembled.metadata.itemsDropped).toEqual([]);
@@ -281,9 +321,10 @@ describe("ContextOrchestrator Writer M1", () => {
       rule: { ...full.rule, writingConstraints: {}, hookDesign: {} },
       recentChapters: []
     };
-    const minimum = await serviceFor(requiredOnly).assemble(request());
+    const minimum = await serviceFor(requiredOnly).assemble(TENANT_CONTEXT, request());
 
     const assembled = await serviceFor(full).assemble(
+      TENANT_CONTEXT,
       request({ inputBudgetTokens: minimum.metadata.totalTokensUsed })
     );
 
@@ -302,7 +343,7 @@ describe("ContextOrchestrator Writer M1", () => {
 
   it("必需细纲消息超过输入预算时抛 BudgetExceededError，不截断细纲", async () => {
     await expect(
-      serviceFor(fullSources()).assemble(request({ inputBudgetTokens: 1 }))
+      serviceFor(fullSources()).assemble(TENANT_CONTEXT, request({ inputBudgetTokens: 1 }))
     ).rejects.toBeInstanceOf(BudgetExceededError);
   });
 
@@ -310,6 +351,7 @@ describe("ContextOrchestrator Writer M1", () => {
     const full = fullSources();
     if (full.rule === null) throw new Error("fixture contract");
     const outcome = serviceFor({ ...full, rule: { ...full.rule, detailedOutline: " \r\n " } }).assemble(
+      TENANT_CONTEXT,
       request()
     );
 
@@ -351,7 +393,7 @@ describe("ContextOrchestrator Writer M1", () => {
       toRuleConflictCurrent: () => ({})
     });
 
-    await expect(service.assemble(makeRequest())).rejects.toMatchObject({
+    await expect(service.assemble(TENANT_CONTEXT, makeRequest())).rejects.toMatchObject({
       code: "request.validation_failed",
       params: { field }
     });
@@ -365,16 +407,21 @@ describe("ContextOrchestrator Writer M1", () => {
       ...full,
       rule: { ...full.rule, chapterNumber: full.rule.chapterNumber + 1 }
     };
-    await expect(serviceFor(wrongOwner).assemble(request())).rejects.toMatchObject({
+    await expect(serviceFor(wrongOwner).assemble(TENANT_CONTEXT, request())).rejects.toMatchObject({
       code: "rule.not_found",
       params: { rule_id: IDS.rule }
     });
-    await expect(serviceFor({ ...full, rule: null }).assemble(request())).rejects.toMatchObject({
+    await expect(
+      serviceFor({ ...full, rule: null }).assemble(TENANT_CONTEXT, request())
+    ).rejects.toMatchObject({
       code: "rule.not_found",
       params: { rule_id: IDS.rule }
     });
 
-    const conflict = serviceFor({ ...full, rule: { ...full.rule, revision: 8 } }).assemble(request());
+    const conflict = serviceFor({ ...full, rule: { ...full.rule, revision: 8 } }).assemble(
+      TENANT_CONTEXT,
+      request()
+    );
     await expect(conflict).rejects.toBeInstanceOf(ConflictDomainError);
     await expect(conflict).rejects.toMatchObject({
       code: "rule.revision_conflict",
@@ -393,7 +440,7 @@ describe("ContextOrchestrator Writer M1", () => {
       toRuleConflictCurrent: () => ({})
     });
 
-    await expect(service.assemble(request())).rejects.toBe(failure);
+    await expect(service.assemble(TENANT_CONTEXT, request())).rejects.toBe(failure);
   });
 
   it("端口返回当前章之后、跨卷或空正文的 recent source 时 fail-loud", async () => {
@@ -405,11 +452,13 @@ describe("ContextOrchestrator Writer M1", () => {
       recentChapters: [{ ...invalid, chapterNumber: 3 }]
     };
 
-    await expect(serviceFor(sources).assemble(request())).rejects.toBeInstanceOf(ContextSourceContractError);
+    await expect(serviceFor(sources).assemble(TENANT_CONTEXT, request())).rejects.toBeInstanceOf(
+      ContextSourceContractError
+    );
   });
 
   it("装配后的 messages 原引用进入 Gateway mock，输入预算不再误作 provider 输出上限", async () => {
-    const assembled = await serviceFor(fullSources()).assemble(request());
+    const assembled = await serviceFor(fullSources()).assemble(TENANT_CONTEXT, request());
     const providerRequests: Readonly<LlmProviderRequest>[] = [];
     const provider = new MockLlmProvider("mock", (input) => {
       providerRequests.push(input);

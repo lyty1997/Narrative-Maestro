@@ -3409,3 +3409,18 @@ branches 90.16%、functions 97.05%、lines 92.59%。`pnpm verify` 全绿（34 fi
 **边界 / 交接**：本切片不新增 migration、公开 HTTP route、章节状态或错误码枚举，不实现尚无表 / Repository 的
 plotline、角色、世界规则、Arc 与伏笔，也不调用真实 LLM。生产 PG / Gitea source adapter、租约，以及 HTTP 200 前的
 单事务 snapshot 复核仍由 #101 在消费该接口时接线；#102 在提交、PR、合并与 issue 关闭证据完成前保持开放。
+
+### 2026-08-20 | #102 review P1：补齐 TenantContext / RLS 来源契约
+
+**复核结论**：review 指出的缺陷属实。原 `ContextOrchestrator.assemble(request)` 与
+`ContextSourcePort.loadWriterContext(input)` 均未携带请求级 `TenantContext`；按 API 组合根复用无状态单例
+service / adapter 的既有模式，生产 adapter 无法在类型契约内调用 `withTenantTransaction(ctx, ...)` 设置
+`app.tenant_id / app.user_id`，只能诉诸未声明的请求闭包或绕过 RLS，存在并发租户隔离风险。
+
+**修复**：将 `TenantContext` 作为 `assemble(ctx, request)` 与 `loadWriterContext(ctx, input)` 的显式首参并原样
+贯穿；真相源和关联 Agent / 实施计划示例同步声明 ctx 来自服务端 auth boundary，不进入 wire DTO、prompt、hash 或
+诊断 metadata，单例 adapter 禁止保存请求租户状态。新增回归测试验证两个不同租户调用均把各自 ctx 原引用交给
+source port，且租户 / 用户标识不改变 messages 与 cache hashes。生产 PG / Gitea adapter 仍按 #101 接线。
+
+**验证**：Context Orchestrator 定向套件 14 / 14 通过；沙箱外 `pnpm verify` 全绿（34 files passed + 1 skipped；
+426 tests passed + 1 skipped，skip 为真实 DeepSeek key smoke）。
