@@ -181,7 +181,10 @@ redis.call('EXPIRE', KEYS[1], math.ceil(tonumber(ARGV[1])/tonumber(ARGV[2])) + 1
 return { allowed, math.floor(tokens), retry }
 ```
 
-> **与 §3.3（deployment）的协同**：此处令牌桶键**故意带 `EXPIRE`**（闲置回收），而 deployment 的 `valkey.conf` 用 `volatile-lru`——带 TTL 的键在内存压力下**可能被逐出**。这对**限流是可接受的**（逐出＝重置为满桶＝短暂放宽，fail-open 方向），但 W+ 短租约锁那类「不可误删」的键必须无 TTL。这条纪律务必在实现时对齐两文档。
+> **与 §3.3（deployment）的协同**：令牌桶键与 W+ 租约键都必须带 TTL 做闲置 / 崩溃回收；租约绝不能通过
+> “不设 TTL”规避淘汰，否则持锁进程崩溃会形成死锁。共享 Valkey 采用 `maxmemory-policy noeviction`，保证已存在
+> 的租约不会在 TTL 前被内存压力提前删除。达到 `maxmemory` 时新写显式报错：限流路径按 §5.3 有日志降级，
+> W+ 租约路径按 `concurrency-w-plus.md §2` fail-closed。
 
 ### 5.2 双档配置与中间件位置
 
@@ -196,7 +199,9 @@ return { allowed, math.floor(tokens), retry }
 
 ### 5.3 降级与信任边界
 
-- **Valkey 宕机 = fail-open + `logger.warn` 留痕**（遵守 work-norm「降级必须留痕」），不让缓存故障拖垮整站。但**认证严格档 fail-open 会短暂打开撞库窗口**——属安全权衡，需告警，必要时该档降级到进程内内存令牌桶兜底而非纯放行。
+- **本条只适用于 HTTP 限流**：Valkey 宕机 / 满额导致令牌桶命令失败时 fail-open + `logger.warn` 留痕，
+  不让可降级的频控拖垮整站。但认证严格档 fail-open 会短暂打开撞库窗口——属安全权衡，需告警，必要时
+  降级到进程内内存令牌桶兜底。W+ streaming 租约是写一致性边界，必须 fail-closed，不得复用本条。
 - **`clientIp` 是信任边界坑**：`X-Forwarded-For` 可被客户端伪造，**只能信任受控反代（Caddy）注入的首跳**，否则攻击者伪造 XFF 即可绕过 IP 限流或污染他人桶。实现需显式约定「信任的代理头 + 只信最外层可信跳」。
 - 认证档按 IP 单维度对 NAT/公司出口/移动网络共享 IP 会误伤，且换 IP 池可绕过；定向撞库同一账号更适合 **IP+email 组合键**，或至少只对**登录失败**计数。
 
@@ -270,12 +275,13 @@ return { allowed, math.floor(tokens), retry }
 |---|---|---|---|
 | P0 | 一次性邀请码准入（`invite_codes` 表 + `InviteRepository`）+ 新错误码 | #33 | 堵「生产无登录」P0 |
 | P0 | session token 存 SHA-256 摘要（就地回填、不强制重登） | #42 | 堵「明文入库脱库即劫持」 |
-| P1 | Valkey 令牌桶限流（双档）+ 429 错误码 | #38 | 依赖 Valkey 接线（现起了未用） |
+| P1 | Valkey 令牌桶限流（双档）+ 429 错误码 | #38 | #103 共享 Valkey client |
 | P1 | session 定时 GC + `users` 表 RLS 纵深 | #42 | 与摘要同批 |
 | P2 | JSON body 动态字节上限 + 稳定 413 | #77 | 无外部依赖；先更新 API 错误 ABI |
 | — | 依赖扫描 Dependabot + CI audit | #39 | ✅ 已实现 |
 
-> **依赖前置**：#38 限流需要先把 Valkey 接进 `container.ts`（现 compose 起了但 M1 代码未消费）——这一步与 [`concurrency-w-plus.md`](./concurrency-w-plus.md) 的 W+ 短租约共用 Valkey 客户端，宜一并接线。
+> **依赖前置**：#103 先把共享 Valkey 客户端及其生命周期接进 `container.ts`；#38 复用该客户端实现令牌桶，
+> 不再各自建立第二套连接 / env loader。两条路径共用连接，但故障策略分别是限流 fail-open、租约 fail-closed。
 
 ## 关联文档
 

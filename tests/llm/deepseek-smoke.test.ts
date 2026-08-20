@@ -54,7 +54,8 @@ describe.skipIf(!SMOKE_ENABLED)("DeepSeek 真 key 流式 smoke（手动 opt-in�
       taskId: createUuidV7(),
       taskKind: "writer_chapter_draft",
       messages: [{ role: "user", content: "用一句话介绍你自己。" }],
-      budgetTokens: 200,
+      inputTokensEstimate: 20,
+      maxOutputTokens: 200,
       traceId: createUuidV7()
     };
     const meterCtx: MeteringContext = {

@@ -353,6 +353,11 @@ APPROVED --> [*] : 进入下一章 BACKLOG 选择
 - `paused`：用户主动暂停，或系统识别到严重风险建议暂停（详见 `writer-spec.md §6.1`）
 - `done`：本次生成完成，等待 Reviewer 触发
 
+M1 首个 `/generate` 切片只实现 `streaming → done` 成功链与失败 / 任务级取消后的
+`streaming → paused` 安全收敛；`paused → streaming` 通过同一端点启动新任务，不续传旧 chunk。浏览器“停止接收”
+只 detach SSE，后台继续生成。进程崩溃留下的 orphan streaming 仅能在下一次新任务成功取得已过期租约后收敛并重启；
+用户主动暂停、Director 协商后续写的完整交互仍属于 Phase 1，但不塞进该 M1 最小切片。
+
 章节状态机的并发与一致性约束（多 tab / 多设备同时操作的处理）详见 §8.8。
 
 作者在 USER_REVIEW / APPROVED 状态下手动编辑章节正文（详见 `frontend/editor-and-author-mode.md`）默认**不改 status**（保留原状态 + commit message `[author] edit: <subject>`），仅在编辑器 toolbar 显式开启 `[ ] 保存后重新提交审核` toggle 时回到 REVIEWING 走二次审核（commit message `[author] re-review: <subject>`）。详细 commit 规约见 `cross-cutting/git-governance.md §2`。
@@ -791,7 +796,7 @@ Narrative Maestro 的 Agent 不是"一问一答"式无长度积累的调用—�
 > **完整规约已拆出**：详见 `docs/cross-cutting/content-safety.md`
 >
 > 摘要（3 子节）：
-> - **§1 4 层防御 + ContentSafetyService** — L1 用户输入端 / L2 LLM content_filter / L3 用户主动 commit / L4 用户举报通道；ContentSafetyService 是普通服务（非 Agent，YAML 黑名单 + Aho-Corasick < 5ms）
+> - **§1 4 层防御 + ContentSafetyService** — L1 用户输入端 / L2 LLM content_filter / L3 正文 commit（含 Writer 自动 commit）/ L4 用户举报通道；ContentSafetyService 是普通服务（非 Agent，YAML 黑名单 + Aho-Corasick < 5ms）
 > - **§2 合规事件流与敏感词高亮 UX** — TipTap 编辑器红色波浪线 + tooltip + EventStore `content_safety.blocked`
 > - **§3 法律 / 政策清单** — 用户协议 / 隐私政策 / AI 生成标识 / 举报通道 / **算法备案 P1 阻塞上线**
 

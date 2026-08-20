@@ -53,7 +53,7 @@ LLM Gateway **不承担**以下职责：
 
 | 协作方 | Gateway 承担 | 协作方承担 |
 |---|---|---|
-| **Context Orchestrator** | 接收 `AssembledContext` 转化为 messages 调用 LLM | 提供已装配的上下文 + 预算 |
+| **Context Orchestrator** | 提供模型 / 任务对应的纯预算规划；接收已装配 `messages` 后执行 LLM | 依据 `input_budget_tokens` 装配并返回可直接调用的 `messages` + 输入 token 估算 |
 | **Writer / Reviewer / Director / GraphBuilder** | 执行 LLM 调用并返回结果（含流式） | 提供 prompt template + 业务级解析 |
 | **EventStore / Writer / Agent** | 返回 `attempts / usage_event_ids / 类型化终态`，供业务层组装聚合事件 | Writer / Agent 在最终业务事务 append `llm.stream_completed` 或 `llm.error_occurred`；EventStore 持久化与查询 |
 | **前端** | 通过 SSE 推送流式 chunk + Token 使用面板 | 渲染流式输出 + 用户操作 |
@@ -66,6 +66,12 @@ LLM Gateway **不承担**以下职责：
 
 ```typescript
 interface LLMGateway {
+  // 纯进程内规划：不访问 provider、不消耗 token；编排方先取计划，再驱动 Orchestrator。
+  planCall(input: {
+    task_kind: TaskKind;
+    model_override?: ModelId;
+  }): LlmCallBudgetPlan;
+
   // 同步调用（一次性返回完整响应）
   call(request: LLMRequest): Promise<LLMResponse>;
 
@@ -85,12 +91,20 @@ interface LLMRequest {
   task_id: string;                  // 来自 Orchestrator 的任务 ID（Layer C 任务边界）
   task_kind: TaskKind;              // 路由 hint，决定默认模型选择
   messages: Message[];              // 装配好的对话消息（system / user / assistant / tool）
+  input_tokens_estimate: number;    // Orchestrator 的确定性估算；只用于 context window fail-fast
   response_format?: 'text' | 'json' | { schema: JSONSchema };  // 输出格式约束
   model_override?: ModelId;         // 用户级或调用级显式指定（覆盖路由）
   provider_override?: ProviderId;   // 用户级或调用级显式指定 provider
-  budget_tokens: number;            // 由 Orchestrator 下发的预算（Gateway 不二次裁剪，超限直接报错）
+  max_output_tokens: number;        // provider completion 上限；DeepSeek 映射为 max_tokens
   
   metadata?: Record<string, unknown>;  // 透传字段（项目 ID、章节 ID 等，用于成本归因）
+}
+
+interface LlmCallBudgetPlan {
+  model: ModelId;
+  input_budget_tokens: number;      // 仅供 Orchestrator 裁剪输入 prompt
+  max_output_tokens: number;        // 仅供 provider 限制 completion
+  context_window_tokens: number;
 }
 
 interface LLMResponse {
@@ -122,6 +136,13 @@ interface LLMStreamResult {
   usage_event_ids: string[];
 }
 ```
+
+`input_budget_tokens` 与 `max_output_tokens` 是两个物理量，禁止再用同一个 `budgetTokens` 字段承载。
+`planCall()` 必须保证二者加安全余量不超过 `context_window_tokens`；调用时 Gateway 复核
+`input_tokens_estimate + max_output_tokens`，超限返回 `llm.prompt_too_long`，但不重排、不截断
+Orchestrator 产出的 `messages`。实现统一使用 `LlmGatewayRequest.maxOutputTokens`、
+`LlmProviderRequest.maxOutputTokens`、`MeteredLlmCallInput.maxOutputTokens`；旧的双义
+`budgetTokens` 已在 #102 移除，DeepSeek adapter 只把输出上限映射到 `max_tokens`。
 
 `callStream` 刻意不返回裸 `AsyncIterable`。如果 HTTP 消费者提前结束 `for await`，生成器会执行
 `return()` 并把 provider 读取链一起取消，最后一帧 usage 可能永远到不了计量层。M1 的所有权固定如下：
@@ -725,7 +746,7 @@ HTTP body 不进入 wire。每个错误对应明确处理建议，调用方据�
 
 - `../../architecture.md §11`：模型接入、BYOK、成本策略——本文档展开 Phase 1 的具体实现规约
 - `../../architecture.md §8.7 / §5`：上下文治理三层模型——Gateway 是 Layer A 装配后的执行层，与 Layer B 运行齿轮的"prompt_too_long 触发重型压缩"协作
-- `context-orchestrator-spec.md §3.1 §5`：Gateway 接收 Orchestrator 装配的 messages 与 budget_tokens；不二次裁剪，超限报错由 Orchestrator 处理
+- `context-orchestrator-spec.md §3.1 §5`：Gateway 规划输入 / 输出双预算并接收 Orchestrator 装配的 messages；不二次裁剪，超限返回编排方处理
 - `../agents/writer-spec.md §3.1`：Writer 通过 Gateway 流式调用 LLM；流式 chunk 直接转发前端
 - `../agents/reviewer-spec.md §3.2`：Reviewer 两轮 LLM 调用都走 Gateway；schema 校验失败走 §4.2 主动纠错路径
 - `../agents/director-spec.md §9.4`：Director 独立核验任务的多轮调用都走 Gateway；熔断与 Layer B 熔断器协同

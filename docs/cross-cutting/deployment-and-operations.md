@@ -84,7 +84,7 @@ backup ..> cos : rclone 内网上传
 | PostgreSQL 16 + AGE | 768M | `shared_buffers=192MB` | 896M（+128M swap） | 最重，给一点 swap 余量防 OOM |
 | apps/api（Node/Hono） | 384M | `--max-old-space-size=256` | 448M（+64M） | 堆 256 + 非堆 ~100 |
 | Gitea（SQLite） | 256M | `GOMEMLIMIT=200MiB` | 256M（不给 swap） | git 子进程尖峰记同一 cgroup |
-| Valkey | 160M | `maxmemory 96mb` | 160M（**禁 swap**） | 缓存换出=灾难，宁可逐出 |
+| Valkey | 160M | `maxmemory 96mb` | 160M（**禁 swap**） | 同实例承载 W+ 租约，禁止提前逐出；满额时显式拒绝新写并告警 |
 | OS+journald+sshd+dockerd | ~320M（预留，不装容器） | — | — | 宿主基线 |
 | swap file / zram | 2048M | — | — | 仅突发兜底 |
 
@@ -118,12 +118,17 @@ huge_pages = off
 ### 3.3 Valkey / Node / 宿主 sysctl
 
 ```conf
-# valkey.conf —— 关键：令牌桶 key 不被误逐出（详见 security-boundary.md §5）
+# valkey.conf —— 同实例承载限流 key 与正确性租约；已存在租约绝不能被内存策略提前逐出
 maxmemory 96mb
-maxmemory-policy volatile-lru       # 只逐出「带 TTL」的 key；无 TTL 的令牌 key 对逐出不可见
+maxmemory-policy noeviction         # 满额时新写报错；租约 fail-closed，限流按 security-boundary.md 有日志降级
 appendonly no
 save ""                             # 关 RDB 后台 save，免 fork COW 尖峰
 ```
+
+令牌桶和租约等临时 key 仍各自设置业务 TTL；`noeviction` 只禁止它们在 TTL 到期前被内存压力提前删除，
+不等于允许永久 key 堆积。Valkey 重启会丢失所有非持久化租约，因此 API 必须把连接断开广播给在途 Writer 任务，
+令其 abort；任务在不可逆写入前还要再次校验租约所有权。租约的完整语义见
+[`concurrency-w-plus.md §2`](./concurrency-w-plus.md)。
 
 ```conf
 # /etc/sysctl.d/99-nm.conf
@@ -138,7 +143,7 @@ sudo mkswap /swapfile && sudo swapon /swapfile
 echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
 ```
 
-**OOM 纪律**：不要 `oom_kill_disable`（内存打满会冻死整机）；让容器被杀 + `restart: unless-stopped` 自愈。可选用 `oom_score_adj` 分级——PostgreSQL 调低（更难被杀），无状态的 Node/Gitea/Valkey 调高（先牺牲）。**Valkey 绝不进 swap**：`memswap_limit=mem_limit`，换出会让限流/缓存延迟爆炸，宁可逐出。
+**OOM 纪律**：不要 `oom_kill_disable`（内存打满会冻死整机）；让容器被杀 + `restart: unless-stopped` 自愈。可选用 `oom_score_adj` 分级——PostgreSQL 调低（更难被杀），无状态的 Node/Gitea/Valkey 调高（先牺牲）。**Valkey 绝不进 swap**：`memswap_limit=mem_limit`，换出会让限流/租约延迟爆炸；达到 `maxmemory` 时显式失败和告警，不能以逐出租约换取表面可用。
 
 ## 4. 容器化与生产编排
 
@@ -317,6 +322,10 @@ find "$BACKUP_ROOT" -name 'nm_*.tar.gpg*' -mtime +14 -delete
 
 `/readyz` 探测要**带超时**（复用 #31 的 `connect_timeout`），任一依赖超时/失败即整体 503 并结构化记录哪个依赖挂了（可见性，不静默）。探测结果可短 TTL 缓存（如 2s）避免探针放大 DB 压力。
 
+**实现依赖**：#32 必须复用 #103 在组合根建立的共享 Valkey client 及其 `PING` 能力，不得为探针另建第二套
+连接 / env loader；因此 #32 在 GitHub 原生依赖中标记 blocked-by #103。双池与 Gitea 探针可先写纯端口测试，完整
+DoD 仍以三类依赖全部接线为准，不能静默省略 Valkey。
+
 ## 8. 迁移 runner（#36）
 
 **已落地（自建裸 SQL runner + 账本）**：`scripts/db-migrate.sh` / `db-rollback.sh` 已从「硬编码单文件」升级为**多文件遍历 + 账本感知幂等**。
@@ -367,7 +376,7 @@ find "$BACKUP_ROOT" -name 'nm_*.tar.gpg*' -mtime +14 -delete
 |---|---|---|---|
 | P0 | Dockerfile + `docker-compose.prod.yml` + Caddyfile（A/B 两态） | #34 | — |
 | P0 | 备份脚本 + systemd timer + 首次恢复演练 | #35 | COS 桶就绪 |
-| P0 | `/readyz` 分层探针 | #32 | — |
+| P0 | `/readyz` 分层探针 | #32 | #103 共享 Valkey client |
 | P1 | 迁移 runner + `schema_migrations` 账本 | #36 | — |
 | P1 | `/metrics` + prom-client 首批指标 | #40 | — |
 | — | 连接池加固 | #31 | ✅ 已实现（`a60ccff`） |

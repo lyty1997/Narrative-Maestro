@@ -22,7 +22,7 @@ Phase 1 是 SaaS 形态，平台承担内容托管者的法律责任。中国境
 |---|---|---|
 | **L1 用户输入端** | 聊天 prompt / 章节正文手动编辑 / 灵感记录 | API 入口中间件调 `ContentSafetyService.check()`；命中**核心黑名单**（YAML 硬编码，几十个最高敏感词：未成年人 X / 暴恐 / 政治敏感）→ 4XX + toast + 高亮回填 |
 | **L2 LLM 调用层** | 各 Agent 的 LLM 输入输出 | LLM provider 内置内容过滤（DeepSeek / Kimi / GLM 三家国内 provider 均有合规要求，过滤通常比 Claude content_filter 更严）；统一由 `llm-gateway-spec.md §4.2` `content_filter / safety_block` 错误码承接 → Director 转译给用户 |
-| **L3 用户主动 commit** | 章节 git commit / publish / **revert** | commit 前置 hook 调 `ContentSafetyService.check()` → 拒绝 + 弹窗高亮命中段落 + `[定位] / [修改] / [申诉]`；publish 命中回 `content_safety.blocked`，revert 回退含违禁词的历史版本命中回 `content_safety.revert_blocked`（#99，语义见 §1） |
+| **L3 正文 commit** | Writer 自动初稿 commit、用户 publish / **revert** | commit 前置 hook 调 `ContentSafetyService.check()`；Writer 命中回 SSE 专用 `content_safety.generated_blocked`，publish 命中回 `content_safety.blocked`，revert 回退含违禁词的历史版本命中回 `content_safety.revert_blocked`（#99，语义见 §1）。任何路径命中都不得调用 Gitea |
 | **L4 用户举报通道** | 章节阅读区 / 任何内容旁"举报"按钮 → 邮件 + 队列 | 内容暂不下架；运营人工审核 |
 
 **ContentSafetyService**（普通服务，非 Agent）统一接口：
@@ -52,15 +52,23 @@ interface ContentSafetyService {
   - **剥除零宽 / 不可见字符**：`U+200B`（零宽空格）/ `U+200C` / `U+200D` / `U+FEFF` / `U+2060` 等；仅在**扫描副本**上剥除，不改存储正文（与 §3 Phase 2 隐式水印互不影响，水印在导出端后置添加）
   - **偏移映射**：归一化会改变字符位置，扫描端须保留 归一化索引→原文索引 的映射，使命中 `positions` 始终指回**归一化前的原文**（供前端高亮与 EventStore occurrence 定位）；请求路径用单遍扫描 + “最长归一化 term”大小的定长偏移窗口，禁止按正文长度构造 code point / 起止位置等多套 O(n) JavaScript 数组
   - **同形异码（homoglyph）** 归一化无法覆盖（如西里尔 `а` 冒充拉丁 `a`），Phase 1 不做，见 §3 Phase 2
-- 调用方：API middleware（L1）/ git commit hook（L3）/ LLM Gateway 在 content_filter 错误时辅助判定原因
+- 调用方：API middleware（L1）/ Writer 与 publish / revert 的 git commit hook（L3）/ LLM Gateway 在 content_filter 错误时辅助判定原因
 - 命中后返回专用错误封套：普通标量 `params` 之外，顶层 `blocked_terms` 保留 term / severity / category / positions，供前端高亮；首次失败与同幂等键 replay 必须复用同一冻结结果
 - **positions 上限**（F4，#19）：单个 term 的 `positions` 最多保留 100 项——命中超过 100 次时按**正文顺序保留前 100 处**、其余截断；schema 侧 `ContentSafetyPositionSchema` 数组 `.max(100)` 单源约束，扫描端每 term 满 100 即停止收集偏移。上限只截断高亮定位量，**不放宽阻断**：`ok=false`、`blocked_terms_count`（不同命中 term 数）与 severity 汇总均不受影响；目的是防止超大正文里高频短词把命中快照、响应体与 EventStore occurrence 撑爆
-- **拦截语境错误码（#99）**：L3 命中按操作区分 `error_code`，两者复用同一 `blocked_terms` 封套结构，仅码不同以驱动前端差异化引导——
+- **拦截语境错误码（#99 / #101）**：L3 命中按操作区分 `error_code`，三种语境复用同一 `blocked_terms` 命中项结构，仅码不同以驱动前端差异化引导——
   - `content_safety.blocked`（publish / L1 输入）：违禁内容在当前正文，引导"编辑当前正文后重新提交"
   - `content_safety.revert_blocked`（revert）：违禁内容在**目标历史版本**里、用户无法"编辑该历史版本"消除，引导"改选其他版本 / 从当前正文重新编辑后发布"，**不可照搬** publish 文案；i18n 文案落 `zh-CN.ts` 单源（前端 i18n 落地时补）
-  - 两码 `error_code` 常量单源在 `packages/shared` 的 `CONTENT_SAFETY_ERROR_CODES`；HTTP 均 422
+  - `content_safety.generated_blocked`（Writer 自动 commit）：完整生成内容未落盘，引导"调整细纲 / 约束后重新生成"；
+    它只出现在 Writer SSE，不进入普通 HTTP status 矩阵
+  - HTTP 两码继续单源于 `packages/shared` 的 `CONTENT_SAFETY_ERROR_CODES` 且均为 422；Writer 生成码单源于
+    shared 的 `WRITER_ORCHESTRATION_STREAM_ERROR_CODES`，复用 `ContentSafetyBlockedTermSchema`，不得塞进 HTTP
+    `ERROR_CODES / ERROR_HTTP_STATUS`
 - EventStore 记录 `content_safety.blocked` 事件；只写 source、最高 severity、每个命中项的 SHA-256 term hash / category / severity / occurrence_count，**不写完整原文、命中词明文或 positions**
-- 发布链的检查顺序固定为：资源可见性与 revision / git_ref / draft_revision / 状态前置通过后扫描，扫描通过后才允许调用 Gitea；拦截必须是 422 final，且不得产生 Gitea 读写副作用
+- publish / revert 的检查顺序固定为：资源可见性与 revision / git_ref / draft_revision / 状态前置通过后扫描，
+  扫描通过后才允许调用 Gitea；拦截必须是 422 final，且不得产生 Gitea 读写副作用。
+- Writer 自动 commit 也属于 L3：Gateway 已返回 terminal usage 后，Writer 先重验租约，再对内存聚合的完整输出
+  执行 `check(output, 'commit')`；命中时不写 Gitea，章节按 #101 收敛为 `DRAFTING.paused`，SSE 返回
+  `content_safety.generated_blocked + done.failed`。错误可向同一用户返回命中快照用于调整细纲；EventStore / 日志仍只留 hash。
 
 ### 2. 合规事件流与敏感词高亮 UX
 
@@ -68,6 +76,7 @@ interface ContentSafetyService {
 |---|---|
 | 聊天输入被 L1 拦截 | 前端 toast "该输入涉及敏感内容，请调整后重发"；输入框高亮命中位置；不进 EventStore 记录原文 |
 | Writer 流式生成被 L2 拦截 | Director 收到 content_filter 错误 → 通知用户"本段无法生成（涉及敏感内容），建议调整大纲 / 细纲" → 章节回 BACKLOG 或保留 paused |
+| Writer 完整输出被 L3 拦截 | 不产生 git commit；SSE 返回命中位置并把章节收敛到 paused，用户调整细纲后以新任务重试 |
 | Reviewer / GraphBuilder / Stylist 被 L2 拦截 | Director 转译"系统在审核 / 抽取过程中遇到敏感内容，建议作者审视并修订" |
 | 用户 publish 章节被 L3 拦截 | 弹窗显示 ContentSafetyResult；TipTap 编辑器对命中段落加 `content-safety-warning` mark（红色波浪线 + hover tooltip 显示敏感词 + 分级 + 类目）+ `[定位到第一处]` / `[修改后再提交]` / `[联系客服申诉]` |
 | 用户 revert 到含违禁词的历史版本被 L3 拦截（`content_safety.revert_blocked`，#99） | 弹窗说明"目标版本含当前黑名单命中的违禁内容，无法回退到该版本"，给替代路径 `[改选其他版本]` / `[从当前正文重新编辑后发布]`；**不提供**"编辑当前正文"（违禁内容在历史版本、非当前正文） |
@@ -75,7 +84,10 @@ interface ContentSafetyService {
 **TipTap 高亮集成**（../frontend/editor-and-author-mode.md 章节正文编辑器）：
 - **Mark 名**：`content-safety-warning`；样式：红色波浪下划线 + tooltip
 - **应用时机**：编辑过程**不实时检查**（性能权衡）；用户主动点 `[保存版本]` 触发 L3，被拦截后用 positions 给所有命中位置 apply mark + 跳转到第一处
-  - 端点对应：`PATCH /api/v1/chapters/{id}/draft`（L2 草稿高频保存，#19）**不扫描**，其错误面不含 `content_safety.blocked`；只有 `POST .../publish` 与 `POST .../revert` 的 git commit 前置 hook 走 L3。草稿态的违禁内容在作者主动保存版本时由 L3 兜底，符合"编辑过程不实时检查"的性能权衡
+  - 端点对应：`PATCH /api/v1/chapters/{id}/draft`（L2 草稿高频保存，#19）**不扫描**，其错误面不含
+    `content_safety.blocked`；`POST .../generate` 的 Writer 自动 commit、`POST .../publish` 与
+    `POST .../revert` 都在 git 写前走 L3。手动编辑草稿的违禁内容仍在作者主动保存版本时兜底，符合
+    “编辑过程不实时检查”的性能权衡
 - **删除联动**：用户编辑命中段落字符时 mark 随文本变化自动清除（TipTap 默认行为）
 
 ### 3. 法律 / 政策清单 + Phase 2 演进

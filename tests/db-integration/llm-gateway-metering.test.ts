@@ -106,7 +106,8 @@ function requestFor(): LlmGatewayRequest {
     taskId: createUuidV7(),
     taskKind: "writer_chapter_draft",
     messages: [{ role: "user", content: "写第一章" }],
-    budgetTokens: 2_000,
+    inputTokensEstimate: 100,
+    maxOutputTokens: 2_000,
     traceId: createUuidV7()
   };
 }

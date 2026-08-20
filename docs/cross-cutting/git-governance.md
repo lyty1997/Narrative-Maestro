@@ -35,6 +35,10 @@ Phase 1 章节正文走 Gitea 仓库存储，git 操作对用户**完全不可�
 - **commit author**：用户的显示名 + 内部邮箱 `<user_id@nm.local>`（外部不可见）
 - **commit committer**：平台账号 `narrative-maestro <noreply@nm.local>`
 - **commit body**：可选，作者填写的版本备注（../frontend/editor-and-author-mode.md A4 决议中的"版本备注"输入框）
+- **Writer 恢复 trailer（#101）**：系统自动 `[writer] draft` commit 的 body 末尾固定写
+  `NM-Task-Id: <task_id>` 与 `NM-Content-SHA256: <sha256>`；二者来自 tx1 已持久化的 operation context 与完整正文实算
+  hash，用于 Gitea 成功 / PG 结果未知后的精确归属。用户 publish / author edit 不写这两个 trailer；它们不得进入
+  prompt、UI 版本备注或日志。恢复时 trailer、正文实算 hash、terminal usage 与 Chapter expected base 必须全部匹配。
 
 ### 3. tag 规约（系统自动打，用户不可见）
 
