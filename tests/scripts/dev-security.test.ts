@@ -67,6 +67,14 @@ describe("dev compose 默认暴露面", () => {
     expect(mappings).toHaveLength(6);
     expect(mappings.every((mapping) => mapping.startsWith("127.0.0.1:"))).toBe(true);
   });
+
+  it("Valkey 固定 96mb + noeviction，且容器禁用额外 swap", () => {
+    const compose = readFileSync(COMPOSE_FILE, "utf8");
+    expect(compose).toMatch(/--maxmemory\s*\n\s*- 96mb/);
+    expect(compose).toMatch(/--maxmemory-policy\s*\n\s*- noeviction/);
+    expect(compose).toMatch(/mem_limit: 160m/);
+    expect(compose).toMatch(/memswap_limit: 160m/);
+  });
 });
 
 describe(".env owner-only 生命周期", () => {

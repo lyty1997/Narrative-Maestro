@@ -3424,3 +3424,42 @@ source port，且租户 / 用户标识不改变 messages 与 cache hashes。生�
 
 **验证**：Context Orchestrator 定向套件 14 / 14 通过；沙箱外 `pnpm verify` 全绿（34 files passed + 1 skipped；
 426 tests passed + 1 skipped，skip 为真实 DeepSeek key smoke）。
+
+### 2026-08-20 | #103 共享 Valkey client 与 Writer streaming 短租约实现
+
+**完成内容**：在 core 新增唯一共享 Valkey adapter，以 Zod 强校验 `VALKEY_URL`，组合根只建立一个连接并仅暴露
+`PING`、`SET NX PX` 与 Lua `EVAL`。client 禁用断线命令排队，连接错误响亮记录并广播给在途任务；每次故障递增
+connection epoch，重连只允许新任务继续，旧任务永久 fail-closed。命令与关闭均有 5s 上限；关闭超时强制销毁
+socket，API container 先停止并等待租约续租任务，再完整释放 Valkey / PostgreSQL，启动中途失败也汇总并清理已建连接。
+
+**租约语义**：章节 key 固定为 `nm:v1:lease:chapter-stream:{tenant_id}:{chapter_id}`，owner token 使用 UUIDv7，
+但明确不把它宣称为 fencing token。acquire 使用 `SET NX PX 30000`；renew / owner check / release 分别通过单条 Lua
+完成 compare-and-PEXPIRE / compare / compare-and-DEL，release 可重复且不会删除后继 owner。续租以 10s 单次 timer
+串行调度，上一轮未 settle 时绝不重入；断线、epoch 变化、失去 owner 或 service 关闭都会停止并清理 timer / Promise。
+最终防迟到覆盖仍由 #101 的 PostgreSQL revision CAS 与 Gitea expected-base 承担。
+
+**部署与测试护栏**：开发 Compose 将共享 Valkey 固定为 `maxmemory=96mb`、`maxmemory-policy=noeviction`，容器内存与
+memory+swap 上限同为 160mb；新增配置断言、mock adapter / lease 单测和真实 Valkey 串行矩阵。真实矩阵覆盖 PING、
+租约竞争与租户 / 章节隔离、TTL 续租、非 owner、迟到 release、TTL 回收、幂等关闭，并精确终止新建测试 client，
+验证真实 error event、epoch 递增、旧任务失效和仅新任务可在重连后继续。CI database job 在 PG 矩阵前执行该矩阵。
+
+**本地验证**：`pnpm install --frozen-lockfile`、Compose 配置校验与服务健康等待通过；定向套件 3 files / 21 tests、
+真实 Valkey 1 file / 7 tests、`pnpm verify` 36 files passed + 1 skipped / 443 tests passed + 1 skipped、
+`pnpm test:integration` 11 files / 216 tests、`pnpm test:db` 11 files / 183 tests、API / Web production build 以及
+runtime smoke（API 12 requests、Web 8 requests，均 0 failed）全部通过。生产构建与完整校验首次在沙箱内分别因
+嵌套 TypeScript 输出捕获和已知 `spawnSync git EPERM` 环境限制失败，沙箱外原命令完整重跑后通过。
+
+**边界 / 交接**：本切片不实现 #101 的 Writer route / SSE、PG / Gitea 最终写入，不提前实现 #38 quota 或 #32
+`/readyz`；只提供三者复用的连接与租约地基。不新增 migration、公开 HTTP 接口、状态机或错误码。当前改动直接位于
+`dev`，尚未提交、推送或关闭 issue；远端 CI 与 #103 关闭证据留待发布动作完成后验收。
+
+### 2026-08-20 | #103 review P1：将 Valkey 新文件纳入待提交补丁
+
+**复核结论**：review 指出的缺陷属实。Valkey adapter、章节短租约 service、单元 / 真实服务测试、专用 Vitest 配置与
+测试脚本虽然存在于本地工作区，但仍是 Git 未跟踪文件；因此 tracked diff 引用了无法随补丁进入干净检出的模块和命令。
+
+**修复**：将上述 8 个 #103 新文件显式加入 Git 索引，其中 `scripts/test-valkey.sh` 保留 `100755` 执行位。此修复仅补齐
+待提交补丁边界，不改变已确认的租约设计、运行时语义或既有源码内容；仍未提交、推送或关闭 issue。
+
+**验证**：`git diff HEAD --name-status` 将 8 个文件全部报告为 `A`，`git diff HEAD --check`、`pnpm typecheck` 与
+`pnpm check:docs` 通过；真实 `pnpm test:valkey` 在取得 Docker socket 权限后 1 file / 7 tests 全部通过。

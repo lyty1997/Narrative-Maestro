@@ -57,7 +57,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  await container.dbClient.close();
+  await container.close();
 });
 
 interface LoginCookies {

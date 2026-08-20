@@ -35,6 +35,7 @@
     "test": "vitest run",
     "test:integration": "vitest run tests/integration",
     "test:db": "bash scripts/test-db.sh",
+    "test:valkey": "bash scripts/test-valkey.sh",
     "test:migrations": "bash scripts/test-migration-runner.sh",
     "test:runtime": "bash scripts/runtime-dev-check.sh smoke",
     "test:stability": "bash scripts/runtime-dev-check.sh stability",

@@ -26,6 +26,7 @@
     "tests/**/*.ts",
     "vitest.config.ts",
     "vitest.db.config.ts",
+    "vitest.valkey.config.ts",
     "drizzle.config.ts"
   ]
 }

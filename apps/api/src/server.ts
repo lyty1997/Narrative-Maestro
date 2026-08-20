@@ -42,8 +42,8 @@ async function main(): Promise<void> {
     console.log(`API listening on http://127.0.0.1:${info.port}`);
   });
 
-  // 优雅关闭：收到终止信号 → 先停止接收新 HTTP 连接（server.close）→ 再 drain 双池连接（dbClient.close）→ 退出。
-  // 顺序固定「先 HTTP 后 DB」：避免在途请求拿到已被关闭的连接。guard 防同一进程被重复信号触发多次关闭；
+  // 优雅关闭：收到终止信号 → 先停止接收新 HTTP 连接（server.close）→ container 停续租并释放 Valkey/DB → 退出。
+  // 顺序固定「先 HTTP 后外部连接」：避免在途请求拿到已被关闭的资源。guard 防同一进程被重复信号触发多次关闭；
   // 10s 超时兜底防 close 卡死（如 postgres.js 在途事务迟迟不结束），与编排层 SIGKILL fallback 对齐。
   let shuttingDown = false;
   // reason=关闭原因（信号名或致命错误名）；exitCode=正常关闭退出码——信号触发用 0，
@@ -61,8 +61,8 @@ async function main(): Promise<void> {
     }, 10_000);
     forceExit.unref();
     server.close((httpErr) => {
-      // server.close 回调里再关 DB：此刻已无新连接进来，drain 双池是安全的最后一步。
-      void container.dbClient
+      // server.close 回调里再关 container：此刻已无新连接进来，停止 timer、等待任务并 drain socket。
+      void container
         .close()
         .then(() => {
           const hadError = httpErr !== undefined;
@@ -71,8 +71,8 @@ async function main(): Promise<void> {
           }
           process.exit(hadError ? 1 : exitCode);
         })
-        .catch((dbErr: unknown) => {
-          console.error("关闭 DB 连接出错：", dbErr);
+        .catch((closeErr: unknown) => {
+          console.error("关闭 API 外部资源出错：", closeErr);
           process.exit(1);
         });
     });
