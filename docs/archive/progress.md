@@ -3572,3 +3572,22 @@ Gateway adapter 保留最后一次物理 attempt 的 `call_id / attempt_no / ret
 本地开发库已成功应用到 7 条迁移。沙箱外 `pnpm verify` 全绿（37 files passed + 1 skipped；459 tests passed + 1 skipped），
 真实 PostgreSQL / Gitea `pnpm test:db` 全绿（13 files / 217 tests），`pnpm test:migrations` 与 Gitea client 37 / 37 定向套件
 通过；`git diff --check` 通过。
+
+### 2026-08-21 | #101 Writer `/generate` 验收完成
+
+**验收结论**：#102 Context Orchestrator 与 #103 Valkey 租约两个编码硬前置均已独立验收并关闭。
+`dev` 提交 `7fcf51ef10f70dd835e8b6390696c8cf50c24430` 交付 mock Writer 纵切：HTTP / SSE 入口、Context snapshot、
+Valkey 执行权、terminal usage、L3 内容安全、Gitea expected-base commit、Chapter / EventStore 最终事务与
+same-key 严格恢复全部可回读。成功 SSE sequence、空默认卷目标、Rule / Chapter 并发修改、同 / 异 key
+争用、断连 detach、租约丢失 / Valkey 故障、失败 / 取消暂停、orphan 接管、L3 零 Git 写、迟到 holder
+拒绝覆盖、Gitea 已成功后的精确恢复和终态短重放均有会让错误实现变红的定向用例。
+
+**门禁证据**：本地 `pnpm verify` 为 459 passed + 1 skipped，真实 PostgreSQL / Gitea `pnpm test:db` 为
+217 passed，迁移往返、索引 EXPLAIN、Gitea 客户端 37 / 37 与 `git diff --check` 均通过。对应远程
+CI run `32447023173` 在同一提交上为 `completed / success`：依赖审计、TypeScript / lint / 测试 / 构建，
+以及真实服务、迁移回滚重放、Valkey / PostgreSQL 矩阵与 runtime smoke 全绿。M1.B.04 因此从
+`[→]` 收敛为 `[x]`。
+
+**范围边界**：#17 真实 DeepSeek key smoke 与 #38 quota 调用前执行拦截仍是生产启用门禁，不属于
+#101 mock 纵切的关闭 blocker；关闭 #101 不表示真实 provider 流量已放行。用户主动 pause / resume、
+chunk replay 和 Director 协商式恢复仍保持在本 issue 的 out-of-scope 边界。
