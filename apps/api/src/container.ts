@@ -18,6 +18,7 @@ import {
   createAuthService,
   createChapterService,
   createChapterStreamLeaseService,
+  createContextOrchestrator,
   createDbClient,
   createGiteaClient,
   createIdempotentUnitOfWork,
@@ -25,10 +26,14 @@ import {
   createProjectService,
   createRuleService,
   createValkeyClient,
+  createWriterContextSource,
+  createWriterGenerationService,
+  DomainError,
   loadContentSafetyService,
   loadDbPoolConfigFromEnv,
   loadGiteaConfigFromEnv,
-  loadValkeyConfigFromEnv
+  loadValkeyConfigFromEnv,
+  WriterGatewayError
 } from "@narrative-maestro/core";
 import type {
   AuthService,
@@ -38,9 +43,23 @@ import type {
   DbClientLogger,
   ProjectService,
   RuleService,
+  WriterGenerationService,
+  WriterLlmGatewayPort,
   ValkeyClient,
   ValkeyClientLogger
 } from "@narrative-maestro/core";
+import {
+  createLlmGateway,
+  LlmGatewayError,
+  loadLlmConfigFromEnv,
+  MockLlmProvider
+} from "@narrative-maestro/llm";
+import type {
+  LlmGateway,
+  LlmGatewayStreamEvent,
+  LlmProviderRequest,
+  LlmProviderResult
+} from "@narrative-maestro/llm";
 
 import type { AppConfig } from "./config/env.ts";
 import { rootLogger } from "./lib/logger.ts";
@@ -51,17 +70,124 @@ import {
 } from "./lib/wire/chapter-mapper.ts";
 import { projectRecordToResource } from "./lib/wire/project-mapper.ts";
 import { ruleRecordToResource } from "./lib/wire/rule-mapper.ts";
+import {
+  writerTerminalOutcomeToSnapshot,
+  writerTerminalSnapshotToOutcome
+} from "./lib/wire/writer-terminal-mapper.ts";
 
 export interface Container {
   readonly authService: AuthService;
   readonly projectService: ProjectService;
   readonly chapterService: ChapterService;
   readonly ruleService: RuleService;
+  readonly writerGenerationService: WriterGenerationService;
   readonly chapterStreamLeaseService: ChapterStreamLeaseService;
   readonly valkeyClient: ValkeyClient;
   readonly dbClient: DbClient;
   /** 停止租约 timer 后关闭 Valkey / DB；幂等且完整汇总关闭失败。 */
   readonly close: () => Promise<void>;
+}
+
+function deterministicMockResult(request: Readonly<LlmProviderRequest>): LlmProviderResult {
+  const content = [
+    "夜色沉入城墙，远处的钟声沿着石巷一层层传来。",
+    "",
+    "主人公停在门前，确认手中的线索仍与来路一致，才推门走进下一幕。"
+  ].join("\n");
+  const inputCharacters = request.messages.reduce((total, message) => total + message.content.length, 0);
+  const inputTokens = Math.max(1, Math.ceil(inputCharacters / 2));
+  const outputTokens = Math.max(1, Math.ceil(content.length / 2));
+  const used = inputTokens + outputTokens;
+  const limit = 131_072;
+  return {
+    callId: request.callId,
+    providerRequestId: null,
+    model: request.model,
+    content,
+    usage: { inputTokens, outputTokens, cacheHitTokens: 0, cacheCreationTokens: 0 },
+    status: "succeeded",
+    contextCapacity: { used, limit, utilization: used / limit },
+    finishReason: "stop",
+    errorCode: null
+  };
+}
+
+function toWriterGatewayPort(gateway: LlmGateway): WriterLlmGatewayPort {
+  const translate = (cause: unknown): never => {
+    if (cause instanceof LlmGatewayError) {
+      const lastAttempt = cause.attempts.at(-1);
+      throw new WriterGatewayError(
+        cause.code,
+        cause.retryable,
+        cause.params,
+        cause.usageEventIds,
+        lastAttempt === undefined
+          ? null
+          : {
+              callId: lastAttempt.callId,
+              attemptNo: lastAttempt.attemptNo,
+              retryCount: Math.max(0, cause.attempts.length - 1)
+            },
+        cause
+      );
+    }
+    throw cause;
+  };
+  const mapEvent = (event: Readonly<LlmGatewayStreamEvent>) => {
+    switch (event.type) {
+      case "content":
+        return { type: "content" as const, text: event.text, contentOffset: event.contentOffset };
+      case "thinking":
+        return { type: "thinking" as const, text: event.text, redacted: event.redacted };
+      case "progress":
+        return { type: "progress" as const, stage: event.stage, attemptNo: event.attemptNo };
+      case "usage":
+        return {
+          type: "usage" as const,
+          attempt: {
+            callId: event.attempt.callId,
+            usageEventId: event.attempt.usageEventId,
+            attemptNo: event.attempt.attemptNo,
+            attemptStatus: event.attempt.status,
+            providerFamily: event.providerFamily,
+            modelUsed: event.attempt.modelUsed,
+            inputTokens: event.attempt.usage.inputTokens,
+            outputTokens: event.attempt.usage.outputTokens,
+            cacheHitTokens: event.attempt.usage.cacheHitTokens,
+            cacheCreationTokens: event.attempt.usage.cacheCreationTokens,
+            costMicrounits: event.attempt.costMicrounits,
+            currency: event.attempt.currency
+          }
+        };
+    }
+  };
+
+  return {
+    planCall(input) {
+      try {
+        return gateway.planCall(input);
+      } catch (cause) {
+        return translate(cause);
+      }
+    },
+    async callStream(meterContext, request, observer, options) {
+      try {
+        const result = await gateway.callStream(
+          meterContext,
+          request,
+          { onEvent: (event) => observer.onEvent(mapEvent(event)) },
+          { executionSignal: options.executionSignal }
+        );
+        return {
+          content: result.content,
+          finalCallId: result.finalAttempt.callId,
+          usageEventIds: result.usageEventIds
+        };
+      } catch (cause) {
+        return translate(cause);
+      }
+    }
+  };
 }
 
 function toError(value: unknown): Error {
@@ -179,16 +305,101 @@ export async function buildContainer(
       toRuleSnapshot: ruleRecordToResource
     });
 
+    const writerContextSource = createWriterContextSource({
+      withTenantTransaction: tx.withTenantTransaction,
+      gitContentStore: giteaClient
+    });
+    const contextOrchestrator = createContextOrchestrator({
+      source: writerContextSource,
+      toRuleConflictCurrent: ruleRecordToResource
+    });
+
+    // #101 先交付可验收的 Mock 垂直切片。#17（真实 provider 配置/熔断）与 #38（生产 quota）完成前，
+    // 组合根不注册 DeepSeek，即使环境里误放了 key 也不会产生真实调用；生产请求再由 quota gate 明确拒绝。
+    const configuredLlm = loadLlmConfigFromEnv(envSource);
+    const mockProvider = new MockLlmProvider("mock_writer", deterministicMockResult);
+    const llmGateway = createLlmGateway({
+      config: { deepseek: null, defaultModel: configuredLlm.defaultModel },
+      mockProvider,
+      metering: {
+        withTenantTransaction: tx.withTenantTransaction,
+        pricing: {
+          [configuredLlm.defaultModel]: { inputPerToken: 0, outputPerToken: 0 }
+        },
+        providerCostMultiplier: (providerId) => {
+          if (providerId !== mockProvider.providerId) {
+            throw new Error(`Writer Mock Gateway 收到未配置 provider：${providerId}`);
+          }
+          return 1;
+        },
+        resolveChapterProjectId: (tenantContext, chapterId) =>
+          tx.withTenantTransaction(tenantContext, async (tenantDb) => {
+            const chapter = await tenantDb.chapters.findChapterById(chapterId);
+            return chapter?.deletedAt === null ? chapter.projectId : null;
+          }),
+        clock: { now: () => new Date() },
+        currency: "CNY"
+      },
+      onObserverError: (error) => {
+        rootLogger.warn(
+          { event: "writer.gateway_observer_detached", err_message: toError(error).message },
+          "Writer Gateway 下游观察者已断开"
+        );
+      }
+    });
+    const writerGenerationService = createWriterGenerationService({
+      withTenantTransaction: tx.withTenantTransaction,
+      withIdempotentUnitOfWork,
+      contextOrchestrator,
+      gateway: toWriterGatewayPort(llmGateway),
+      quotaPreflight: {
+        assertAllowed: () => {
+          if (config.isProduction) {
+            return Promise.reject(
+              new DomainError("system.dependency_unavailable", {
+                params: { dependency: "quota" },
+                idempotencyFinal: false,
+                message: "#38 完成前禁止生产 Writer provider 调用"
+              })
+            );
+          }
+          return Promise.resolve();
+        }
+      },
+      leaseService: chapterStreamLeaseService,
+      gitContentStore: giteaClient,
+      gitHistoryReader: giteaClient,
+      contentSafetyService,
+      toChapterConflictCurrent,
+      toRuleConflictCurrent: ruleRecordToResource,
+      toTerminalSnapshot: writerTerminalOutcomeToSnapshot,
+      fromTerminalSnapshot: writerTerminalSnapshotToOutcome,
+      onBackgroundError: (context, error) => {
+        rootLogger.error(
+          {
+            event: context,
+            err_message: toError(error).message,
+            stack: error instanceof Error ? error.stack : undefined
+          },
+          "Writer 后台任务失败"
+        );
+      }
+    });
+
     let closePromise: Promise<void> | undefined;
     const close = (): Promise<void> => {
       closePromise ??= (async () => {
-        // 顺序固定：先停止/等待续租任务，再并行释放两类连接；任何一侧失败都不跳过另一侧。
+        // 顺序固定：先终止/等待 Writer 后台任务，再停 lease service，最后释放连接。
+        const writerErrors = await collectCloseErrors([async () => writerGenerationService.close()]);
         const leaseErrors = await collectCloseErrors([async () => chapterStreamLeaseService.close()]);
         const connectionErrors = await collectCloseErrors([
           async () => connectedValkeyClient.close(),
           async () => dbClient.close()
         ]);
-        throwCloseErrors([...leaseErrors, ...connectionErrors], "API container 多项资源关闭失败");
+        throwCloseErrors(
+          [...writerErrors, ...leaseErrors, ...connectionErrors],
+          "API container 多项资源关闭失败"
+        );
       })();
       return closePromise;
     };
@@ -198,6 +409,7 @@ export async function buildContainer(
       projectService,
       chapterService,
       ruleService,
+      writerGenerationService,
       chapterStreamLeaseService,
       valkeyClient: connectedValkeyClient,
       dbClient,

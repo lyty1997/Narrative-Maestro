@@ -13,7 +13,7 @@ import { describe, expect, it } from "vitest";
 import { PgDialect } from "drizzle-orm/pg-core";
 import type { SQL } from "drizzle-orm";
 
-import { setTenantSession } from "@narrative-maestro/core";
+import { setLocalStatementTimeout, setTenantSession } from "@narrative-maestro/core";
 import type { SqlExecutor } from "@narrative-maestro/core";
 
 const VALID_TENANT = "00000000-0000-0000-0000-0000000000a1";
@@ -61,6 +61,26 @@ describe("setTenantSession", () => {
     await expect(setTenantSession(executor, { tenantId: VALID_TENANT, userId: "bad" })).rejects.toThrow(
       /userId/
     );
+    expect(calls).toHaveLength(0);
+  });
+});
+
+describe("setLocalStatementTimeout", () => {
+  it("把正整数毫秒作为 bind 参数写入当前事务，不拼接动态 SQL", async () => {
+    const { executor, calls } = recordingExecutor();
+    await setLocalStatementTimeout(executor, 2_000);
+    expect(calls).toHaveLength(1);
+    const query = calls[0];
+    if (query === undefined) throw new Error("期望捕获一条 statement_timeout 查询");
+
+    const compiled = new PgDialect().sqlToQuery(query);
+    expect(compiled.sql).toBe("select set_config('statement_timeout', $1, true)");
+    expect(compiled.params).toEqual(["2000ms"]);
+  });
+
+  it.each([0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])("拒绝非法毫秒值 %s，且不发查询", async (value) => {
+    const { executor, calls } = recordingExecutor();
+    await expect(setLocalStatementTimeout(executor, value)).rejects.toThrow(/正安全整数/);
     expect(calls).toHaveLength(0);
   });
 });

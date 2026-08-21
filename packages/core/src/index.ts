@@ -33,6 +33,8 @@ export * from "./services/request-hash.ts";
 export * from "./services/content-hash.ts";
 export * from "./services/content-safety-service.ts";
 export * from "./services/context-orchestrator.ts";
+export * from "./services/writer-context-source.ts";
+export * from "./services/writer-generation-service.ts";
 export * from "./services/chapter-stream-lease.ts";
 export * from "./services/conflict-translation.ts";
 export * from "./services/idempotent-uow.ts";

@@ -443,18 +443,76 @@ describe("ContextOrchestrator Writer M1", () => {
     await expect(service.assemble(TENANT_CONTEXT, request())).rejects.toBe(failure);
   });
 
-  it("端口返回当前章之后、跨卷或空正文的 recent source 时 fail-loud", async () => {
+  it("空白 recent source 可选省略，混合来源仅装配非空正文", async () => {
     const full = fullSources();
-    const invalid = full.recentChapters[0];
-    if (invalid === undefined) throw new Error("fixture contract");
+    const blank = full.recentChapters[0];
+    const nonempty = full.recentChapters[1];
+    if (blank === undefined || nonempty === undefined) throw new Error("fixture contract");
     const sources: WriterContextSources = {
       ...full,
-      recentChapters: [{ ...invalid, chapterNumber: 3 }]
+      recentChapters: [{ ...blank, content: " \r\n\t " }, nonempty]
     };
 
-    await expect(serviceFor(sources).assemble(TENANT_CONTEXT, request())).rejects.toBeInstanceOf(
-      ContextSourceContractError
-    );
+    const assembled = await serviceFor(sources).assemble(TENANT_CONTEXT, request());
+
+    expect(assembled.metadata.itemsIncluded).toContain("recent_chapters");
+    expect(assembled.metadata.itemsUnavailable).not.toContainEqual({
+      kind: "recent_chapters",
+      reason: "missing_source"
+    });
+    const recent = assembled.baseline.items.find((item) => item.kind === "recent_chapters");
+    expect(recent?.sourceRefs).toEqual([
+      { kind: "chapter_git", chapterId: nonempty.chapterId, gitRef: nonempty.gitRef }
+    ]);
+    const prompt = assembled.messages.map((message) => message.content).join("\n");
+    expect(prompt).toContain(nonempty.content);
+    expect(prompt).not.toContain(blank.title);
+  });
+
+  it("全部 recent source 均为空白时记 missing_source，不阻断装配", async () => {
+    const full = fullSources();
+    const sources: WriterContextSources = {
+      ...full,
+      recentChapters: full.recentChapters.map((source, index) => ({
+        ...source,
+        content: index === 0 ? "" : " \r\n\t "
+      }))
+    };
+
+    const assembled = await serviceFor(sources).assemble(TENANT_CONTEXT, request());
+
+    expect(assembled.metadata.itemsIncluded).not.toContain("recent_chapters");
+    expect(assembled.metadata.itemsDropped).toEqual([]);
+    expect(assembled.metadata.itemsUnavailable).toContainEqual({
+      kind: "recent_chapters",
+      reason: "missing_source"
+    });
+    expect(assembled.baseline.items.map((item) => item.kind)).not.toContain("recent_chapters");
+    const prompt = assembled.messages.map((message) => message.content).join("\n");
+    expect(prompt).not.toContain("最近章节正文");
+  });
+
+  it("recent source 的重复、归属、章号与 gitRef 契约仍 fail-loud，空正文不绕过校验", async () => {
+    const full = fullSources();
+    const first = full.recentChapters[0];
+    const second = full.recentChapters[1];
+    if (first === undefined || second === undefined) throw new Error("fixture contract");
+    const blankFirst = { ...first, content: " " };
+    const invalidCases: readonly WriterContextSources["recentChapters"][] = [
+      [blankFirst, { ...second, chapterId: first.chapterId, content: "" }],
+      [blankFirst, { ...second, chapterNumber: first.chapterNumber, content: "" }],
+      [{ ...blankFirst, projectId: IDS.otherTenant }],
+      [{ ...blankFirst, volumeId: IDS.otherTenant }],
+      [{ ...blankFirst, chapterNumber: 3 }],
+      [{ ...blankFirst, chapterNumber: 0 }],
+      [{ ...blankFirst, gitRef: "" }]
+    ];
+
+    for (const recentChapters of invalidCases) {
+      await expect(
+        serviceFor({ ...full, recentChapters }).assemble(TENANT_CONTEXT, request())
+      ).rejects.toBeInstanceOf(ContextSourceContractError);
+    }
   });
 
   it("装配后的 messages 原引用进入 Gateway mock，输入预算不再误作 provider 输出上限", async () => {

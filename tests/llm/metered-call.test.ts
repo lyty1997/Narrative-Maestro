@@ -76,6 +76,8 @@ function makeUsageStore(): {
     `${scope}:${userId}:${projectId ?? "-"}:${periodMonth}`;
 
   const usage: UsageRepository = {
+    listTaskUsage: (taskId, chapterId) =>
+      Promise.resolve(events.filter((event) => event.taskId === taskId && event.chapterId === chapterId)),
     appendUsageEvent: (input) => {
       const record: LlmUsageEventRecord = {
         id: nextId(),

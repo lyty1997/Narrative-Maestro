@@ -1497,6 +1497,7 @@ describe("A.08 ChapterService 真 PG", () => {
         const chapters: ChapterRepository = {
           listChapters: db.chapters.listChapters.bind(db.chapters),
           findChapterById: db.chapters.findChapterById.bind(db.chapters),
+          findRecentPublishedBefore: db.chapters.findRecentPublishedBefore.bind(db.chapters),
           insertChapter: db.chapters.insertChapter.bind(db.chapters),
           updateChapterStatus: db.chapters.updateChapterStatus.bind(db.chapters),
           lockChapterForDraftSave: db.chapters.lockChapterForDraftSave.bind(db.chapters),
@@ -1504,7 +1505,8 @@ describe("A.08 ChapterService 真 PG", () => {
           publishGitRef: () => Promise.resolve(null),
           clearPublishedDraftIfCurrent: db.chapters.clearPublishedDraftIfCurrent.bind(db.chapters),
           lockChapterRevision: db.chapters.lockChapterRevision.bind(db.chapters),
-          revertGitRef: db.chapters.revertGitRef.bind(db.chapters)
+          revertGitRef: db.chapters.revertGitRef.bind(db.chapters),
+          transitionWriterState: db.chapters.transitionWriterState.bind(db.chapters)
         };
         return fn({ ...db, chapters });
       });
@@ -2818,6 +2820,7 @@ describe("#27 复核补测：chapter / version 列表游标错误路径 → requ
               }
               return found;
             },
+            findRecentPublishedBefore: db.chapters.findRecentPublishedBefore.bind(db.chapters),
             insertChapter: db.chapters.insertChapter.bind(db.chapters),
             updateChapterStatus: db.chapters.updateChapterStatus.bind(db.chapters),
             lockChapterForDraftSave: db.chapters.lockChapterForDraftSave.bind(db.chapters),
@@ -2825,7 +2828,8 @@ describe("#27 复核补测：chapter / version 列表游标错误路径 → requ
             publishGitRef: db.chapters.publishGitRef.bind(db.chapters),
             clearPublishedDraftIfCurrent: db.chapters.clearPublishedDraftIfCurrent.bind(db.chapters),
             lockChapterRevision: db.chapters.lockChapterRevision.bind(db.chapters),
-            revertGitRef: db.chapters.revertGitRef.bind(db.chapters)
+            revertGitRef: db.chapters.revertGitRef.bind(db.chapters),
+            transitionWriterState: db.chapters.transitionWriterState.bind(db.chapters)
           };
           return fn({ ...db, chapters });
         });

@@ -623,7 +623,7 @@ interface ProgressPayload {
 interface UsagePayload {
   call_id: UUIDv7;                 // Gateway 为本物理 attempt 预生成
   usage_event_id: UUIDv7;          // 对应已提交的 llm_usage_events.id
-  attempt_no: number;              // 同一 task 内从 1 递增
+  attempt_no: number;              // 单次 Gateway 逻辑调用内从 1 递增；同 task 的 same-key reclaim 可重新从 1 开始
   attempt_status: "succeeded" | "failed" | "partial_failed";
   provider: "mock" | "deepseek" | "kimi" | "glm";
   model_used: string;
@@ -1216,8 +1216,10 @@ Rule 快照。Rule 必须命中 Chapter 的 tenant / project / `chapter_number` 
   `ChapterGenerateOperationContextV1 { v: 1, task_id, chapter_id }`，随后依次完成资源 / revision / Rule
   归属、最小结构与 quota 预检，再 acquire 租约并立即启动不可重入的 10s 续租循环（覆盖建连前 Context 读取）；
   随后调用 Gateway `planCall()` 并完成 Context 装配；
-  `AssembledContext.metadata.source_snapshot` 固定本次 Chapter revision / Rule revision / base git ref。随后在进入
-  streaming 的 PG 事务内重读 Chapter 与 Rule 并同时复核该快照，成功后才提交 HTTP 200 并调用 provider。
+  `AssembledContext.metadata.source_snapshot` 固定本次 Chapter revision / Rule revision / base git ref。随后必须同时
+  复核任务取消信号与 Valkey 当前 owner，再在进入 streaming 的 PG 事务内重读 Chapter 与 Rule 并比较该快照；成功后
+  才提交 HTTP 200 并调用 provider。恢复已有 Git / `writer.output_prepared` 证据的短路径同样必须先通过这次执行权复核，
+  不得在租约丢失后补做最终章节事务。
   建连前任一步失败均不改变章节状态，已取得的租约必须 release；不得让 route 在 200 后重新拼 prompt 或重读一版 Rule。
 - `DRAFTING.paused` 可用同一个 `/generate` 端点启动**新的任务重试**并切回 `streaming`；它不是正文 chunk
   续传。M1 不持久化流式 chunk，重试只从 durable 章节 / Rule / Gitea 基线重新生成。
@@ -1228,9 +1230,15 @@ Rule 快照。Rule 必须命中 Chapter 的 tenant / project / `chapter_number` 
   provider，返回 `chapter.git_ref_conflict`，保留给旧同 key 精确恢复 / #37 对账。仍有活租约时一律返回
   `chapter.streaming_locked`；旧进程恢复后因 owner token 校验失败必须 abort，不能继续写入。
 - 成功时先完成 terminal usage 计量并确认租约所有权，再对聚合后的完整输出执行
-  `ContentSafetyService.check(output, 'commit')`；扫描通过后紧邻 Gitea 写入前必须再次确认所有权，才允许用任务开始时
-  捕获的 expected base git ref 提交 Gitea。
-  Writer commit body 固定携 `NM-Task-Id` 与 `NM-Content-SHA256` trailer。随后在最终章节 / EventStore / 幂等事务内
+  `ContentSafetyService.check(output, 'commit')`；扫描通过后在独立 PG 短事务
+  追加 `writer.output_prepared` 检查点。检查点只保存 `task_id / chapter_id / base_git_ref / content_hash /
+  final_call_id / usage_event_ids`，不保存正文；其语义是该 task 的完整输出已经通过内容安全且 terminal usage 已落账。
+  检查点与任何 observer await 完成后，必须在真正调用 Git 写端口的最后一刻同时复核取消信号与 Valkey 当前 owner，
+  才允许用任务开始时捕获的 expected base git ref 提交 Gitea。Git await 返回后、进入最终 PG 事务前还必须再次执行同一
+  复核；若此时执行权已丢失，Git 结果只作为同 key 恢复证据，幂等行保持 `failed_retryable`，不得推进 Chapter 或报告
+  成功。Writer 新 commit body 固定携 `NM-Task-Id` 与 `NM-Content-SHA256` trailer；若正文与当前文件完全相同，
+  Git 端口可复用旧 SHA，此时不得伪造同正文 commit，当前 task 的持久证据由上述检查点承担。随后在最终章节 /
+  EventStore / 幂等事务内
   `DRAFTING(done) → REVIEWING`，写 `chapter.status_changed`、`llm.stream_completed`、`chapter.generated`，最后才发送
   `done.succeeded`。expected base 不符返回 `chapter.git_ref_conflict`，绝不能用提交时刚读到的新 blob 覆盖对端。
 - L3 扫描命中时不得调用 Gitea；章节收敛为 `DRAFTING.paused`，同一失败事务写
@@ -1240,14 +1248,26 @@ Rule 快照。Rule 必须命中 Chapter 的 tenant / project / `chapter_number` 
   `DRAFTING.paused`，分别写 `llm.error_occurred` 或 `agent.task_failed`。仍连接的客户端收到类型化 error（取消可无
   error）和 `done.failed/cancelled`；刷新后依据章节状态重新发起任务。
 - Gitea 可能已成功而最终 PG commit 结果未知时，幂等行必须保持 `processing/failed_retryable`，不得冻结成失败终态。
-  同 key reclaim 只有在重新取得租约后，才能用持久化 `task_id` 校验本章节最新 file commit 的 task trailer、正文
-  SHA-256 trailer / 实算 hash，以及该 task 的 terminal usage 证据；全部一致才复用 SHA 补做最终事务且不再调用
-  provider。任一证据缺失 / 不一致或 expected base 已被其它任务推进都必须 fail closed，交冲突 / #37 对账，禁止
-  仅凭“当前正文看起来相同”猜测归属。
+  同 key reclaim 重新取得租约后：若 file ref 已从 base 前进，须用持久化 `task_id` 校验最新 commit 的 task trailer、
+  正文 SHA-256 trailer / 实算 hash，以及该 task 的 terminal usage 证据；若 file ref 仍等于 base，则可用该 task 的唯一
+  `writer.output_prepared` 检查点校验 chapter / base / 当前正文实算 hash，并要求检查点的 `final_call_id /
+  usage_event_ids` 与 append-only usage journal 精确一致。证据全部一致才可复用对应 SHA 补做最终事务且不再调用
+  provider。ref 已前进却证据缺失，或检查点多义 / 与 usage 不一致时必须 fail closed，交冲突 / #37 对账；ref 未前进
+  且没有匹配检查点（包括哈希不同）只表示没有可恢复输出，可按同 key 正常重试 provider。任何路径都禁止仅凭“当前正文
+  看起来相同”猜测归属。
+- M1 同一 `task_id` 的计量重试预算固定为最多 6 条已提交 usage 的物理 attempt；当前单次 Gateway 调用最多产生 2 条，
+  因此严格恢复未命中后，Writer 必须在 plan / Context / streaming 状态迁移 / provider 之前按 append-only usage journal
+  预留最坏 2 条容量。已有数量加 2 超过 6 时，不得再次调用 provider，返回
+  `llm.gateway_circuit_tripped` / 503，params 固定含
+  `{ "scope": "task", "metered_attempts_used": n, "metered_attempt_limit": 6 }`，并把同 key 冻结为
+  `failed_final`；调用方 refetch 后以新 key 创建新 task。恢复已有 Git / checkpoint 证据不消耗预算且必须优先执行。
+  wire / snapshot 的 64 项上限只作损坏与兼容性护栏，不是重试策略。
 - 客户端断开只 detach 订阅，后台任务继续续租、计量和落盘，不切 `paused`、不提前 release。M1 本切片不提供
   用户主动 pause/resume API；Phase 1 完整暂停 / 协商 / 恢复能力仍按 `writer-spec.md §7` 后续实现。
 - 幂等 key 的 scope 固定为 `chapter.generate`。同 key + 同 hash 尚在 `processing` 时返回
-  `request.idempotency_in_progress`；不同 key 争用同章活租约才返回 `chapter.streaming_locked`。成功 replay 不重放
+  `request.idempotency_in_progress`；不同 key 争用同章活租约才返回 final `chapter.streaming_locked`。同 key 的
+  `failed_retryable` reclaim 若撞上旧 attempt 尚未释放的租约，必须保持 retryable，不能把该 key 改写为 final 423。
+  成功 replay 不重放
   正文 chunk，而是返回只含 `progress(completed)` + `done(succeeded)` 的短 SSE，并从幂等快照恢复
   `task_id / chapter_id / git_ref / chapter_revision / event_id / usage_event_ids`；前端随后 refetch 章节。
 
@@ -1720,7 +1740,7 @@ interface ChapterRevertRequest {
 | `content_safety.revert_blocked` | 422 | 内容合规拦截（revert 回退含违禁词的历史版本；引导改选其他版本，#99） |
 | `quota.daily_token_limit_reached` | 429 | 用户日 token 软上限 100% 阻塞 |
 | `quota.project_monthly_cost_limit_reached` | 429 | 项目月成本上限 100% 阻塞 |
-| `llm.gateway_circuit_tripped` | 503 | provider 熔断或兜底失败 |
+| `llm.gateway_circuit_tripped` | 503 | provider 熔断、兜底失败，或 Writer task 的计量重试预算耗尽 |
 | `gitea.unavailable` | 503 | Gitea 不可用 |
 | `gitea.version_not_found` | 404 | 指定 commit 不存在 |
 | `system.dependency_unavailable` | 503 | 内部协调依赖暂不可用；对外只给抽象 dependency 分类，真实依赖写日志 |

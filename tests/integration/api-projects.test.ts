@@ -195,7 +195,14 @@ function buildApp(
     patchRule: reject,
     ...over.rule
   };
-  return createApp({ authService: fakeAuthService, projectService, chapterService, ruleService, config });
+  return createApp({
+    authService: fakeAuthService,
+    projectService,
+    chapterService,
+    ruleService,
+    writerGenerationService: { startGeneration: reject, close: () => Promise.resolve() },
+    config
+  });
 }
 
 // 读请求只需 session cookie；写请求加 CSRF 双提交 + Idempotency-Key。

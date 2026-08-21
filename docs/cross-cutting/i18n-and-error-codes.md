@@ -174,7 +174,7 @@ M1 新增错误码必须同时更新：`backend/api/m1-api-contract.md §9`、sh
 | `chapter.streaming_locked` | 423 | DRAFTING.streaming Valkey 短租约被另一端持有 |
 | `quota.daily_token_limit_reached` | 429 | 用户日 token 软上限 100% 阻塞（quota-billing.md §3） |
 | `quota.project_monthly_cost_limit_reached` | 429 | 项目月成本 100% 阻塞 |
-| `llm.gateway_circuit_tripped` | 503 | LLM Gateway 五层兜底耗尽（`llm-gateway-spec §5`） |
+| `llm.gateway_circuit_tripped` | 503 | LLM Gateway 五层兜底耗尽，或 Writer task 的计量重试预算耗尽；后者 params 含 `scope=task` |
 | `extension.disabled_by_circuit_breaker` | 423 | 扩展熔断（`stylist-spec §2.7.4`） |
 | `content_safety.blocked` | 422 | ContentSafetyService L1 / L3 拦截（§8.9） |
 | `auth.session_expired` | 401 | session 过期 |
@@ -188,6 +188,9 @@ M1 新增错误码必须同时更新：`backend/api/m1-api-contract.md §9`、sh
 `writer.lease_lost` 是 Writer SSE 内的任务终态错误，不进入普通 HTTP `error_code` 枚举；客户端收到后按
 `done.failed` 与章节 `DRAFTING.paused` 处理。租约在建连前不可用时使用上表
 `system.dependency_unavailable`，避免向外暴露 Valkey 拓扑。
+
+`llm.gateway_circuit_tripped` 若带 `params.scope='task'`，表示当前 Writer 幂等 task 已达到计量重试预算：该 key 已是
+`failed_final`，不能“稍后用同 key 再试”；客户端应 refetch 章节，并为用户显式重试生成新的幂等 key。
 
 `content_safety.generated_blocked` 同样只出现在 Writer SSE：它与 HTTP 的 `content_safety.blocked` /
 `content_safety.revert_blocked` 复用命中项结构，但文案必须引导用户调整细纲 / 写作约束后发起新任务，不能误导为

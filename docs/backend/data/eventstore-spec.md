@@ -137,6 +137,25 @@ Phase 1 事件 kind 以本节为准；当前约 45 种 kind。
 | `agent.task_failed` | `{ task_id, error_code, retryable, duration_ms }` |
 | `agent.task_abandoned` | `{ task_id, reason }` |
 
+### 4.5a writer.* — Writer 外部副作用检查点
+
+| kind | payload |
+|---|---|
+| `writer.output_prepared` | `{ task_id, chapter_id, base_git_ref, content_hash, final_call_id, usage_event_ids[], total_chunks }` |
+
+`writer.output_prepared` 是 Writer 在完整输出通过 commit 级内容安全之后、调用 Gitea 写端口之前提交的 append-only
+恢复检查点。它只证明该 task 已准备好一份安全输出及其 terminal usage，不表示 Git 或章节最终事务已经成功；因此允许
+在独立 PG 短事务中追加，且不与 `markSucceeded` 同事务。正文与 prompt 不得进入 payload。`usage_event_ids` 必须按
+`llm_usage_events.occurred_at, id` 的稳定顺序覆盖该 task 当时的全部 usage，`final_call_id` 必须等于最后一条 succeeded
+usage 的 `call_id`；`total_chunks` 是本次 Gateway 逻辑流实际交给 Writer 的正文 chunk 总数，用于跨 Gitea/PG 故障恢复后
+无损补写 `llm.stream_completed` 聚合事件。
+
+同 key reclaim 无论命中“file ref 已前进且 trailer 精确归因”还是“file ref 仍等于 `base_git_ref` 且正文无变化”，都必须
+存在该 task 的唯一检查点；当前正文实算 SHA-256 必须等于 `content_hash`，检查点的 task / chapter / base、
+`usage_event_ids`、`final_call_id` 与 `total_chunks` 均须和当前 append-only usage journal / 任务证据精确一致。匹配检查点
+多义或字段不一致必须 fail closed；仅在 file ref 未前进时，检查点缺失或正文哈希不同才表示此前没有可恢复输出，可按
+同 key 正常重试 provider，但不得凭哈希反推正文或假装 Git 已写入。
+
 ### 4.6 llm.* — LLM 调用聚合
 
 | kind | payload |
@@ -148,6 +167,10 @@ Phase 1 事件 kind 以本节为准；当前约 45 种 kind。
 journal。`llm.stream_completed` 是 Writer / Agent 最终业务事务里的聚合事件，只引用已提交
 `usage_event_ids`；`llm.error_occurred` 同样引用失败前已提交的全部 `usage_event_ids`，并用
 `usage_available` 区分 terminal usage 前断流等无法精确计量的异常。正文 chunk、完整正文与 prompt 均不进入 EventStore。
+
+Writer M1 的同一 `task_id` 最多允许累计 6 条已提交 usage 的物理 attempt；重试前按 journal 当前行数为单次 Gateway
+最坏 2 条预留容量。该预算使所有成功、失败、checkpoint 与 replay 事件都能无损引用 task 的完整 usage 集；共享 DTO 的
+64 项数组上限仅是兼容性 / 损坏护栏，不得通过继续抬高它代替 task 重试治理。
 
 ### 4.7 extension.* / stylist.* — 可插拔扩展 Agent
 

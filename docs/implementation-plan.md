@@ -292,7 +292,7 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
 
 ### 4.2 Track B — Agent / 工具 / 编排骨架（10 PD）
 
-- [ ] **M1.B.01** Context Orchestrator 骨架（2 PD）
+- [x] **M1.B.01** Context Orchestrator 骨架（2026-08-20 / 2 PD）
   描述：`assemble(tenantContext, { agent, task_kind, project_id, chapter_id?, rule_id?, rule_revision?, input_budget_tokens })` 通过注入式 source port 装配当前可持久化的 Writer 最小基线；`TenantContext` 显式贯穿到 source adapter 以建立 tenant transaction / RLS，Writer M1 调用时 rule_id + rule_revision 必填。返回可直接交给 Gateway 的确定性 `messages`、结构化 bundle、source snapshot 与 token 估算；不把尚无 migration / Repository 的 plotline、角色、世界规则、Arc、伏笔伪装成已建信号。
   依赖：M1.A.08 / M1.A.10
   DoD：返回 `items_included / items_dropped / items_unavailable / total_tokens` 与 Chapter / Rule / base git ref source snapshot；active Rule 细纲与写作约束可从现有 Repository 取到；默认卷目标当前无更新写链，非空时装配、空值准确记为 `missing_source` 且不阻塞 Writer M1；超输入预算返回 `BudgetExceededError`；同输入 messages 字节级一致，输出顺序遵守 prompt-cache-friendly assembly；Writer 在 HTTP 200 前复核 snapshot 后才进入 streaming。
@@ -310,7 +310,7 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   DoD：用户与 Director 多轮对话；用户主动确认后 project status 跳 OUTLINE；EventStore 记 `agent.task_completed`。
   风险：Director 不直接写正文、不直接抽图谱，流程变更通过授权工具执行。
 
-- [ ] **M1.B.04** Writer Agent 骨架（2 PD）
+- [→] **M1.B.04** Writer Agent 骨架（2026-08-20 起 / 2 PD）
   描述：`POST /chapters/{id}/generate` 触发 DRAFTING.streaming → SSE chunk → terminal usage → Gitea commit → 章节 / EventStore 最终事务；复用 #102 确定性上下文和 #103 Valkey 短租约。
   依赖：M1.A.09 / M1.A.11；硬 blocked-by #102 / #103。M1.A.12 的 mock + Gateway 工厂已可消费，#17 剩余真 key smoke 与 #38 quota 执行拦截是生产启用门禁，不阻塞 mock 纵切编码。
   DoD：mock 单章全链跑通；客户端断开只 detach，后台继续续租 / 计量 / 落盘；正常终态主动 release，进程崩溃才由 TTL 回收；失败 / 取消收敛为 DRAFTING.paused；新 key 仅在租约确已消失且 Gitea file ref 仍等于 PG git_ref 时审计并恢复 orphan streaming，外部已前进则不改状态；Writer 自动 commit 前通过 L3 内容扫描，并以 expected base git ref 防迟到旧持有者覆盖；Gitea 已成功而 PG 结果不明时，只按持久化 task identity + commit trailer + content hash + usage 证据恢复；同 key processing 与不同 key 租约争用分别返回幂等冲突 / 423，成功 replay 只发 terminal 短 SSE；EventStore 记 `chapter.status_changed / llm.stream_completed / chapter.generated` 或阶段化失败事件。

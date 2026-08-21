@@ -98,3 +98,13 @@ export interface SaveDraftCommand {
   expectedDraftRevision: number;
   draftSessionId: string;
 }
+
+/** Writer M1 生成命令；Rule 身份与显式 revision 都进入 request hash。 */
+export interface GenerateChapterCommand {
+  chapterId: ChapterId;
+  chapterRevision: number;
+  ruleId: RuleId;
+  ruleRevision: number;
+  // null 是 wire 缺省的规范化值，避免省略 / null 对同一业务意图算出不同 hash。
+  modelOverride: string | null;
+}

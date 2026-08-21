@@ -16,7 +16,7 @@ import type { Server, ServerResponse } from "node:http";
 
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
-import { createGiteaClient, DomainError, sha256Hex } from "@narrative-maestro/core";
+import { createGiteaClient, DomainError, GitContentConflictError, sha256Hex } from "@narrative-maestro/core";
 import type { GiteaConfig } from "@narrative-maestro/core";
 
 import { commitAndMeasureChange } from "../../packages/core/src/services/chapter-service-support.ts";
@@ -57,6 +57,15 @@ function jsonResponse(payload: unknown, status: number): Response {
 // 把文本编码成 Gitea contents API 返回的 base64 正文（与适配器解码口径一致）。
 function b64(text: string): string {
   return Buffer.from(text, "utf8").toString("base64");
+}
+
+function abortedSignalError(signal: AbortSignal): Error {
+  try {
+    signal.throwIfAborted();
+  } catch (cause) {
+    return cause instanceof Error ? cause : new Error("测试 Gitea signal 已取消", { cause });
+  }
+  return new Error("测试 Gitea signal 尚未取消");
 }
 
 afterEach(() => {
@@ -274,18 +283,49 @@ describe("A.11-P2 GiteaClient.commitFile", () => {
     expect(fetchMock).toHaveBeenCalledOnce(); // 只有 GET，无 PUT
   });
 
-  it("PUT 409（blob 冲突 = 并发改写）→ 抛错（service 据此映射冲突错误码）", async () => {
-    stubFetch((_input, init) =>
-      init?.method === "PUT"
-        ? Promise.resolve(new Response("conflict", { status: 409 }))
-        : Promise.resolve(
-            jsonResponse({ content: b64("旧"), sha: "blob-old", last_commit_sha: "c-old" }, 200)
-          )
-    );
+  it("Writer expected base 在 content_hash 复用前校验，失配时不提交也不错误复用", async () => {
+    const fetchMock = stubFetch((_input, init) => {
+      if (init?.method === "PUT" || init?.method === "POST") {
+        throw new Error("expected base 失配后不得提交");
+      }
+      return Promise.resolve(
+        jsonResponse({ content: b64("同一正文"), sha: "blob-x", last_commit_sha: "commit-new" }, 200)
+      );
+    });
     const client = createGiteaClient(config);
+
     await expect(
-      client.commitFile({ ...baseInput, content: "新", contentHash: sha256Hex("新") })
-    ).rejects.toThrow(/status=409/);
+      client.commitFile({
+        ...baseInput,
+        content: "同一正文",
+        contentHash: sha256Hex("同一正文"),
+        expectedBaseGitRef: "commit-old"
+      })
+    ).rejects.toMatchObject({
+      expectedBaseGitRef: "commit-old",
+      actualBaseGitRef: "commit-new"
+    });
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("PUT 409（blob 冲突 = 并发改写）→ 抛错（service 据此映射冲突错误码）", async () => {
+    let getCalls = 0;
+    const fetchMock = stubFetch((_input, init) => {
+      if (init?.method === "PUT") return Promise.resolve(new Response("conflict", { status: 409 }));
+      getCalls += 1;
+      return Promise.resolve(
+        getCalls === 1
+          ? jsonResponse({ content: b64("旧"), sha: "blob-old", last_commit_sha: "c-old" }, 200)
+          : jsonResponse({ content: b64("他人新正文"), sha: "blob-new", last_commit_sha: "c-new" }, 200)
+      );
+    });
+    const client = createGiteaClient(config);
+    const error = await client
+      .commitFile({ ...baseInput, content: "新", contentHash: sha256Hex("新") })
+      .catch((cause: unknown) => cause);
+    expect(error).toBeInstanceOf(GitContentConflictError);
+    expect(error).toMatchObject({ expectedBaseGitRef: "c-old", actualBaseGitRef: "c-new" });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
   it("超时（计时器 abort 取消请求）→ 抛网络失败错误，且不泄露 token", async () => {
@@ -305,6 +345,43 @@ describe("A.11-P2 GiteaClient.commitFile", () => {
     if (!(err instanceof Error)) throw new Error("期望抛 Error");
     expect(err.message).toMatch(/网络失败/);
     expect(err.message).not.toContain("test-token-secret"); // token 在 header，不进 URL/message
+  });
+
+  it("任务级 AbortSignal 会立即取消在途请求，不等待 Gitea 超时", async () => {
+    let markStarted: () => void = () => undefined;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    const forwardedSignals: AbortSignal[] = [];
+    stubFetch(
+      (_input, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          const forwardedSignal = init?.signal;
+          if (forwardedSignal === null || forwardedSignal === undefined) {
+            reject(new Error("缺少 fetch AbortSignal"));
+            return;
+          }
+          forwardedSignals.push(forwardedSignal);
+          forwardedSignal.addEventListener(
+            "abort",
+            () => {
+              reject(abortedSignalError(forwardedSignal));
+            },
+            { once: true }
+          );
+          markStarted();
+        })
+    );
+    const controller = new AbortController();
+    const client = createGiteaClient({ ...config, timeoutMs: 60_000 });
+    const pending = client.getFile("repos/p1", "chapters/v01/ch001.md", "main", {
+      executionSignal: controller.signal
+    });
+    await started;
+    controller.abort(new Error("shutdown"));
+
+    await expect(pending).rejects.toThrow(/网络失败/);
+    expect(forwardedSignals[0]?.aborted).toBe(true);
   });
 });
 

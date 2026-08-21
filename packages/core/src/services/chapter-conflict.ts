@@ -41,6 +41,8 @@ type ChapterConflictInput =
       readonly code: "chapter.git_ref_conflict";
       readonly chapter: Readonly<ChapterRecord>;
       readonly expectedGitRef: string | null;
+      /** 实际参与比较的 ref 可能来自 Gitea，而不一定等于 PG Chapter 快照中的 gitRef。 */
+      readonly actualGitRef: string | null;
     };
 
 /**
@@ -83,7 +85,7 @@ export function makeChapterConflictError(
         params: {
           chapter_id: input.chapter.id,
           expected_git_ref: input.expectedGitRef,
-          actual_git_ref: input.chapter.gitRef
+          actual_git_ref: input.actualGitRef
         }
       });
   }

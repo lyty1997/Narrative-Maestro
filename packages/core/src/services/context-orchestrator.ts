@@ -121,6 +121,13 @@ export interface WriterContextSources {
   readonly recentChapters: readonly WriterRecentChapterSource[];
 }
 
+export interface ContextAssemblyOptions {
+  /** 任务执行层取消；浏览器 SSE detach 不得传入。 */
+  readonly executionSignal?: AbortSignal;
+  /** Context source 内 tenant transaction 的局部语句上限。 */
+  readonly statementTimeoutMs?: number;
+}
+
 export interface ContextSourcePort {
   loadWriterContext(
     ctx: TenantContext,
@@ -129,12 +136,17 @@ export interface ContextSourcePort {
       readonly chapterId: ChapterId;
       readonly ruleId: RuleId;
       readonly ruleRevision: number;
-    }
+    },
+    options?: Readonly<ContextAssemblyOptions>
   ): Promise<WriterContextSources>;
 }
 
 export interface ContextOrchestrator {
-  assemble(ctx: TenantContext, request: Readonly<AssembleRequest>): Promise<AssembledContext>;
+  assemble(
+    ctx: TenantContext,
+    request: Readonly<AssembleRequest>,
+    options?: Readonly<ContextAssemblyOptions>
+  ): Promise<AssembledContext>;
 }
 
 export interface ContextOrchestratorDeps {
@@ -353,6 +365,7 @@ function validateRecentSources(
 ): readonly WriterRecentChapterSource[] {
   const seenIds = new Set<string>();
   const seenNumbers = new Set<number>();
+  const usableSources: WriterRecentChapterSource[] = [];
   for (const source of sources) {
     if (seenIds.has(source.chapterId) || seenNumbers.has(source.chapterNumber)) {
       throw new ContextSourceContractError("recentChapters 含重复章节");
@@ -364,14 +377,17 @@ function validateRecentSources(
       source.volumeId !== chapter.volumeId ||
       source.chapterNumber < 1 ||
       source.chapterNumber >= chapter.chapterNumber ||
-      source.gitRef.length === 0 ||
-      normalizeText(source.content).length === 0
+      source.gitRef.length === 0
     ) {
       throw new ContextSourceContractError(`recentChapters 来源与当前章节快照不一致：${source.chapterId}`);
     }
+    // 已发布章节可以合法为空；recent originals 是可选上下文，空源不伪造提示也不阻断装配。
+    if (normalizeText(source.content).length > 0) {
+      usableSources.push(source);
+    }
   }
   // 取材优先级：离当前章最近者优先；最终 prompt 由 recentChaptersItem 恢复正文顺序。
-  return sources.toSorted(
+  return usableSources.toSorted(
     (left, right) => right.chapterNumber - left.chapterNumber || left.chapterId.localeCompare(right.chapterId)
   );
 }
@@ -465,7 +481,8 @@ function hashMessages(messages: readonly LlmMessage[]): string {
 
 export function createContextOrchestrator(deps: Readonly<ContextOrchestratorDeps>): ContextOrchestrator {
   return {
-    async assemble(ctx, request) {
+    async assemble(ctx, request, options) {
+      options?.executionSignal?.throwIfAborted();
       if (request.agent !== "writer" || request.taskKind !== "writer_chapter_draft") {
         throw new UnsupportedContextAssemblyError(request.agent, request.taskKind);
       }
@@ -474,12 +491,17 @@ export function createContextOrchestrator(deps: Readonly<ContextOrchestratorDeps
       const ruleId = requireString(request.ruleId, "rule_id");
       const ruleRevision = requireRuleRevision(request.ruleRevision);
 
-      const sources = await deps.source.loadWriterContext(ctx, {
-        projectId: request.projectId,
-        chapterId,
-        ruleId,
-        ruleRevision
-      });
+      const sources = await deps.source.loadWriterContext(
+        ctx,
+        {
+          projectId: request.projectId,
+          chapterId,
+          ruleId,
+          ruleRevision
+        },
+        options
+      );
+      options?.executionSignal?.throwIfAborted();
       const validated = validateWriterSources({
         sources,
         projectId: request.projectId,

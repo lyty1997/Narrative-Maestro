@@ -186,6 +186,7 @@ function createProjectApi(ctx: TenantContext) {
     projectService: service,
     chapterService,
     ruleService,
+    writerGenerationService: { startGeneration: reject, close: () => Promise.resolve() },
     config: loadAppConfig({ NODE_ENV: "test" })
   });
 }

@@ -41,6 +41,7 @@ export interface GitHistoryReader {
   listCommits(
     gitRepoPath: string,
     filePath: string,
-    query: Readonly<GitCommitQuery>
+    query: Readonly<GitCommitQuery>,
+    options?: Readonly<{ readonly executionSignal?: AbortSignal }>
   ): Promise<readonly GitCommitMeta[]>;
 }

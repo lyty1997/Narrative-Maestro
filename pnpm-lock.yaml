@@ -88,6 +88,9 @@ importers:
       '@narrative-maestro/core':
         specifier: workspace:*
         version: link:../../packages/core
+      '@narrative-maestro/llm':
+        specifier: workspace:*
+        version: link:../../packages/llm
       '@narrative-maestro/shared':
         specifier: workspace:*
         version: link:../../packages/shared

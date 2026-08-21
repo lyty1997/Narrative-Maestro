@@ -15,6 +15,10 @@ import { WriterSseMapper, encodeWriterSseChunk } from "../../apps/api/src/lib/wi
 import { IDS } from "../llm/test-helpers.ts";
 
 const USAGE_EVENT_ID = "00000000-0000-7000-8000-000000000101";
+const PRIOR_USAGE_EVENT_IDS = Array.from(
+  { length: 16 },
+  (_, index) => `00000000-0000-7000-8000-${String(index + 200).padStart(12, "0")}`
+);
 
 function meteredResult(): MeteredLlmCallResult {
   return {
@@ -134,7 +138,7 @@ describe("WriterSseMapper", () => {
     });
   });
 
-  it("done.succeeded 必须有成功 usage，且 usage_event_ids 与已发 ledger 顺序完全一致", () => {
+  it("done.succeeded 必须有成功 usage，且 usage_event_ids 以本次已发 ledger 作为有序后缀", () => {
     expect(WriterDonePayloadSchema.safeParse({ completion_status: "succeeded" }).success).toBe(false);
 
     const target = mapper();
@@ -151,14 +155,18 @@ describe("WriterSseMapper", () => {
         completion_status: "succeeded",
         usage_event_ids: [IDS.call2]
       })
-    ).toThrow("必须与已发送 usage 顺序一致");
+    ).toThrow("必须以已发送 usage 作为有序后缀");
 
     expect(
       target.done({
         completion_status: "succeeded",
-        usage_event_ids: [USAGE_EVENT_ID]
+        usage_event_ids: [...PRIOR_USAGE_EVENT_IDS, USAGE_EVENT_ID]
       })
-    ).toMatchObject({ type: "done", sequence: 2 });
+    ).toMatchObject({
+      type: "done",
+      sequence: 2,
+      payload: { usage_event_ids: [...PRIOR_USAGE_EVENT_IDS, USAGE_EVENT_ID] }
+    });
   });
 
   it("编码为 data-only SSE frame，末尾保留双换行", () => {
