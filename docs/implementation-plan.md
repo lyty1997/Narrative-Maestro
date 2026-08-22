@@ -298,7 +298,7 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   DoD：返回 `items_included / items_dropped / items_unavailable / total_tokens` 与 Chapter / Rule / base git ref source snapshot；active Rule 细纲与写作约束可从现有 Repository 取到；默认卷目标当前无更新写链，非空时装配、空值准确记为 `missing_source` 且不阻塞 Writer M1；超输入预算返回 `BudgetExceededError`；同输入 messages 字节级一致，输出顺序遵守 prompt-cache-friendly assembly；Writer 在 HTTP 200 前复核 snapshot 后才进入 streaming。
   风险：M1 先用确定性模板 + 简单 token 估算；完整八项基线、复杂压缩与 Layer B/C 留后续数据地基 / M2，不以空串或假摘要兜底。
 
-- [ ] **M1.B.02** ToolRegistry 静态骨架（1 PD）
+- [→] **M1.B.02** ToolRegistry 静态骨架（2026-08-22 起 / 1 PD）
   描述：按 `agent-tools-spec.md` 建 L1/L2/L3 静态注册表与 `AgentToolbox` 类型；M1 先验证 L3 私有工具不会进入 Agent 可见 tool list。
   依赖：M1.A.10 / M1.B.01
   DoD：Director / Writer / Reviewer 取到各自工具箱；GraphBuilder / Stylist 先占位；单测证明 Orchestrator raw 工具不可见。

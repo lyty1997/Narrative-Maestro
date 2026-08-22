@@ -3591,3 +3591,28 @@ CI run `32447023173` 在同一提交上为 `completed / success`：依赖审计�
 **范围边界**：#17 真实 DeepSeek key smoke 与 #38 quota 调用前执行拦截仍是生产启用门禁，不属于
 #101 mock 纵切的关闭 blocker；关闭 #101 不表示真实 provider 流量已放行。用户主动 pause / resume、
 chunk replay 和 Director 协商式恢复仍保持在本 issue 的 out-of-scope 边界。
+
+### 2026-08-22 | #128 ToolRegistry 静态授权骨架本地实现
+
+**完成内容**：shared 新增单源 `AgentType`、L1/L2/L3 工具名、`ToolDefinition`、
+`AgentToolboxRequest` 与 `AgentToolbox`；Context Orchestrator 改为复用同一 `AgentType`，不再维护平行联合类型。
+core 新增冻结的 `STATIC_TOOL_REGISTRY` 注入端口，以编译期白名单显式登记 Director 的
+`director_translate / director_verify`、Writer 的 `writer_chapter_draft`、Reviewer 的 `chapter_review`、
+GraphBuilder 的 `graphbuilder_extract / import_analysis` 与 Stylist 的 `extension_stylist`。其余合法语法形状的
+`extension_*` 也不会获得通配权限，未知或跨 Agent 组合统一抛 `AgentToolboxNotAuthorizedError`。
+
+**权限与不可变护栏**：所有合法组合按规范顺序返回 7 个 L1 公共工具及对应 Agent 的精确 L2 工具；
+GraphBuilder / Stylist 使用显式、可审计的占位映射，不以空实现回退到全量列表。8 个 L3 Orchestrator 私有定义
+单独注册，不进入公开 `AgentToolbox` 或 `getLlmToolList()`。模块加载时检查各层无重复且 L3 与 Agent 可见集合不相交；
+注册表、toolbox、数组和每个 definition 均运行时冻结，相同授权组合跨 project/task identity 复用同一稳定对象与顺序。
+
+**验证**：定向 `tests/core/tool-registry.test.ts` 为 7 / 7 通过，覆盖 Director / Writer / Reviewer golden、
+GraphBuilder / Stylist 占位、跨 Agent L2 反例、全部 L3/raw 序列化隔离、固定 TaskKind 矩阵与未知 extension
+deny-by-default、深比较确定性、去重及调用方修改失败。沙箱外 `pnpm verify` 全绿（38 files passed + 1 skipped；
+466 tests passed + 1 skipped，skip 为真实 DeepSeek key smoke）。沙箱内首次完整门禁仅因已登记 ENV-12
+`check:nul -> spawnSync git EPERM` 中断，按失败处理规则以同一命令外移后通过。
+
+**边界 / 交接**：本切片不实现 #134 的参数 schema、执行器、自驱 ReAct、预算 / 熔断或 tool-call EventStore 审计，
+不接 PG `project_config`，不新增 HTTP、migration、状态机或错误码。`ToolDefinition` 当前只承载静态可见性所需的
+名称与说明，不伪造尚未确认的可执行参数契约。改动仍在本地 `dev` 工作区，提交、远端 CI、Issue 回贴与关闭证据尚未完成；
+因此路线图暂标 `[→]`，不提前标成已验收。

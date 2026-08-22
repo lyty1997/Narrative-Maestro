@@ -5,7 +5,7 @@
  */
 
 import { createUuidV7 } from "@narrative-maestro/shared";
-import type { LlmMessage, TaskKind, UUIDv7 } from "@narrative-maestro/shared";
+import type { AgentType, LlmMessage, TaskKind, UUIDv7 } from "@narrative-maestro/shared";
 
 import type { ChapterId, ProjectId, RuleId, TenantContext, VolumeId } from "../context.ts";
 import type { ChapterRecord, ProjectRecord, RuleRecord, VolumeRecord } from "../domain/records.ts";
@@ -22,8 +22,6 @@ const WRITER_SYSTEM_PROMPT = [
   "严格依据提供的章节细纲与真实上下文创作，不补造未提供的设定、角色状态或剧情事实。",
   "只输出章节正文，不输出分析过程、上下文复述或运行元数据。"
 ].join("\n");
-
-export type ContextAgent = "writer" | "reviewer" | "director" | "graphbuilder" | "stylist";
 
 export type ContextItemKind =
   | "volume_goal"
@@ -62,7 +60,7 @@ export interface ContextUnavailableItem {
 
 export interface AssembleRequest {
   readonly projectId: ProjectId;
-  readonly agent: ContextAgent;
+  readonly agent: AgentType;
   readonly taskKind: TaskKind;
   readonly chapterId?: ChapterId;
   readonly ruleId?: RuleId;
@@ -179,7 +177,7 @@ export class ContextSourceContractError extends Error {
 
 /** M1 只开放 Writer 模板；其余已确认的 Phase 1 模板由后续叶子逐项接入。 */
 export class UnsupportedContextAssemblyError extends Error {
-  constructor(agent: ContextAgent, taskKind: TaskKind) {
+  constructor(agent: AgentType, taskKind: TaskKind) {
     super(`M1 Context Orchestrator 尚不支持 ${agent}/${taskKind}`);
     this.name = "UnsupportedContextAssemblyError";
   }
