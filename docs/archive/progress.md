@@ -3616,3 +3616,25 @@ deny-by-default、深比较确定性、去重及调用方修改失败。沙箱�
 不接 PG `project_config`，不新增 HTTP、migration、状态机或错误码。`ToolDefinition` 当前只承载静态可见性所需的
 名称与说明，不伪造尚未确认的可执行参数契约。改动仍在本地 `dev` 工作区，提交、远端 CI、Issue 回贴与关闭证据尚未完成；
 因此路线图暂标 `[→]`，不提前标成已验收。
+
+### 2026-08-22 | #128 ToolRegistry 静态授权骨架验收完成
+
+**验收结论**：未发现阻断缺陷。实现提交 `eff6ec49f858922871cf75100b346fe6f9f7472c` 已进入 `dev`，并经
+PR #136 合入 `main`（merge commit `f5f21b4fc50c73d6df1282ea0586f13b96d44a6a`）。共享类型与 core
+公开出口可直接注入后续 Agent Runtime；全部固定 TaskKind 与 Phase 1 唯一扩展实例均由显式白名单授权，未知、跨 Agent
+或未登记 extension 组合统一 fail-loud，不存在空箱或全量箱静默回退。
+
+**DoD 复核**：定向测试以 golden 固定 Director / Writer / Reviewer 的 7 个 L1 公共工具与各自精确 L2 工具；
+GraphBuilder / Stylist 占位映射非空且不扩权；Writer / Director 交叉反例证明 L2 不串权。全部 8 个 L3/raw 工具对
+5 类 Agent 的所有合法组合均不进入 `AgentToolbox` 或 provider 可见列表。相同授权输入复用顺序稳定的深冻结结果，
+工具名无重复，调用方修改失败；未授权组合稳定抛 `AgentToolboxNotAuthorizedError`。
+
+**门禁证据**：本轮定向 `pnpm exec vitest run tests/core/tool-registry.test.ts` 为 1 file / 7 tests passed；沙箱外
+`pnpm verify` 为 38 files passed + 1 skipped、466 tests passed + 1 skipped，唯一 skip 是需要真实 DeepSeek key 的 smoke。
+实现提交 CI run `32553106343` 与 `main` 合并提交 CI run `32555584819` 均为 `completed / success`，覆盖依赖审计、
+TypeScript / lint / 测试 / 构建、真实服务、迁移往返、Valkey / PostgreSQL 集成和 runtime smoke。M1.B.02 因此从
+`[→]` 收敛为 `[x]`。
+
+**范围边界**：#134 的参数 schema、工具执行器、自驱 ReAct、预算 / 信息增益 / 熔断和 tool-call EventStore 审计仍为
+独立后续任务；PG `project_config` 也仍只能在后续接线中收窄静态最大权限集。本次验收不把这些 out-of-scope 能力解释为
+已交付，也不改变 HTTP、数据库、状态机或错误码。
