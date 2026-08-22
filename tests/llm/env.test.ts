@@ -51,7 +51,7 @@ describe("loadLlmConfigFromEnv", () => {
       taskKind: "writer_chapter_draft",
       model: config.defaultModel,
       messages: [{ role: "user", content: "写一段正文" }],
-      budgetTokens: 200
+      maxOutputTokens: 200
     };
 
     await expect(provider.callStream(request, { onDelta: () => undefined })).rejects.toMatchObject({

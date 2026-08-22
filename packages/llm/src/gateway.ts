@@ -6,6 +6,7 @@
 
 import type {
   ErrorParams,
+  LlmMessage,
   LlmProviderFamily,
   LlmStreamErrorCode,
   TaskKind,
@@ -14,7 +15,6 @@ import type {
 import { createUuidV7 } from "@narrative-maestro/shared";
 
 import type {
-  LlmMessage,
   LlmProvider,
   LlmProviderStreamDelta,
   MeteredLlmCallInput,
@@ -37,15 +37,54 @@ const MAX_WIRE_TEXT_CHARACTERS = 8_000;
 const MAX_M1_ATTEMPTS = 2;
 const MAX_M1_RETRY_AFTER_MS = 5_000;
 const DEFAULT_RETRY_DELAY_MS = 1_000;
+const M1_CONTEXT_SAFETY_MARGIN_TOKENS = 4_096;
 
-export interface LlmGatewayRequest {
-  readonly taskId: UUIDv7;
+interface M1TaskBudgetProfile {
+  readonly inputBudgetTokens: number;
+  readonly maxOutputTokens: number;
+}
+
+function m1TaskBudgetProfile(taskKind: TaskKind): M1TaskBudgetProfile {
+  switch (taskKind) {
+    case "writer_chapter_draft":
+      return { inputBudgetTokens: 100_000, maxOutputTokens: 16_000 };
+    case "chapter_review":
+    case "director_verify":
+      return { inputBudgetTokens: 80_000, maxOutputTokens: 8_000 };
+    case "import_analysis":
+      return { inputBudgetTokens: 100_000, maxOutputTokens: 8_000 };
+    case "director_translate":
+    case "graphbuilder_extract":
+      return { inputBudgetTokens: 16_000, maxOutputTokens: 4_000 };
+    default:
+      return { inputBudgetTokens: 16_000, maxOutputTokens: 4_000 };
+  }
+}
+
+export interface LlmGatewayRoutingRequest {
   readonly taskKind: TaskKind;
-  readonly messages: readonly LlmMessage[];
-  readonly budgetTokens: number;
-  readonly traceId: UUIDv7;
   readonly model?: ModelId;
+}
+
+export interface LlmGatewayRequest extends LlmGatewayRoutingRequest {
+  readonly taskId: UUIDv7;
+  readonly messages: readonly LlmMessage[];
+  readonly inputTokensEstimate: number;
+  readonly maxOutputTokens: number;
+  readonly traceId: UUIDv7;
   readonly isByok?: boolean;
+}
+
+export interface LlmGatewayPlanRequest {
+  readonly taskKind: TaskKind;
+  readonly modelOverride?: ModelId;
+}
+
+export interface LlmCallBudgetPlan {
+  readonly model: ModelId;
+  readonly inputBudgetTokens: number;
+  readonly maxOutputTokens: number;
+  readonly contextWindowTokens: number;
 }
 
 export interface LlmGatewayRoute {
@@ -106,7 +145,8 @@ export interface LlmGatewayCallOptions {
 
 export interface LlmGatewayDeps {
   readonly providers: ReadonlyMap<ProviderId, LlmProvider>;
-  readonly resolveRoute: (request: Readonly<LlmGatewayRequest>) => LlmGatewayRoute;
+  readonly resolveRoute: (request: Readonly<LlmGatewayRoutingRequest>) => LlmGatewayRoute;
+  readonly contextWindowTokensByModel: Readonly<Record<ModelId, number>>;
   readonly metering: Omit<MeteredLlmCallDeps, "provider">;
   readonly createCallId?: () => UUIDv7;
   readonly sleep?: (milliseconds: number, signal?: AbortSignal) => Promise<void>;
@@ -242,6 +282,46 @@ export class LlmGateway {
     this.#deps = deps;
   }
 
+  #contextWindowTokens(model: ModelId): number {
+    const value = this.#deps.contextWindowTokensByModel[model];
+    if (value === undefined || !Number.isSafeInteger(value) || value < 1) {
+      throw new LlmGatewayError("模型缺少有效 context window 配置", {
+        code: "llm.provider_unsupported",
+        retryable: false,
+        params: { model }
+      });
+    }
+    return value;
+  }
+
+  /** 纯进程内预算规划：不访问 provider，也不产生 usage。 */
+  planCall(request: Readonly<LlmGatewayPlanRequest>): LlmCallBudgetPlan {
+    const routingRequest: LlmGatewayRoutingRequest = {
+      taskKind: request.taskKind,
+      ...(request.modelOverride === undefined ? {} : { model: request.modelOverride })
+    };
+    const route = this.#deps.resolveRoute(routingRequest);
+    const model = request.modelOverride ?? route.defaultModel;
+    const contextWindowTokens = this.#contextWindowTokens(model);
+    const profile = m1TaskBudgetProfile(request.taskKind);
+    if (
+      profile.inputBudgetTokens + profile.maxOutputTokens + M1_CONTEXT_SAFETY_MARGIN_TOKENS >
+      contextWindowTokens
+    ) {
+      throw new LlmGatewayError("模型 context window 无法容纳 M1 任务预算", {
+        code: "llm.budget_exceeded",
+        retryable: false,
+        params: {
+          model,
+          context_window_tokens: contextWindowTokens,
+          input_budget_tokens: profile.inputBudgetTokens,
+          max_output_tokens: profile.maxOutputTokens
+        }
+      });
+    }
+    return { model, ...profile, contextWindowTokens };
+  }
+
   async callStream(
     meterCtx: Readonly<MeteringContext>,
     request: Readonly<LlmGatewayRequest>,
@@ -259,6 +339,34 @@ export class LlmGateway {
     }
 
     const modelRequested = request.model ?? route.defaultModel;
+    const contextWindowTokens = this.#contextWindowTokens(modelRequested);
+    if (
+      !Number.isSafeInteger(request.inputTokensEstimate) ||
+      request.inputTokensEstimate < 0 ||
+      !Number.isSafeInteger(request.maxOutputTokens) ||
+      request.maxOutputTokens < 1
+    ) {
+      throw new LlmGatewayError("LLM 调用预算字段非法", {
+        code: "llm.budget_exceeded",
+        retryable: false,
+        params: {
+          input_tokens_estimate: request.inputTokensEstimate,
+          max_output_tokens: request.maxOutputTokens
+        }
+      });
+    }
+    if (request.inputTokensEstimate + request.maxOutputTokens > contextWindowTokens) {
+      throw new LlmGatewayError("LLM 输入估算与输出上限超过 context window", {
+        code: "llm.prompt_too_long",
+        retryable: false,
+        params: {
+          model: modelRequested,
+          input_tokens_estimate: request.inputTokensEstimate,
+          max_output_tokens: request.maxOutputTokens,
+          context_window_tokens: contextWindowTokens
+        }
+      });
+    }
     const modelUsed = modelRequested;
     const attempts: LlmGatewayAttemptLog[] = [];
     const usageEventIds: UUIDv7[] = [];
@@ -308,7 +416,7 @@ export class LlmGateway {
         modelRequested,
         attempt: { callId, attemptNo, reason, model: modelUsed, providerId: route.providerId },
         messages: request.messages,
-        budgetTokens: request.budgetTokens,
+        maxOutputTokens: request.maxOutputTokens,
         traceId: request.traceId,
         ...(request.isByok === undefined ? {} : { isByok: request.isByok })
       };

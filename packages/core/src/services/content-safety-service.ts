@@ -36,7 +36,11 @@ export type {
 
 export interface ContentSafetyService {
   /** 扫描在 Promise 创建前同步完成；Promise 只保持既定 service 端口形状。 */
-  check(text: string, source: ContentSafetySource): Promise<ContentSafetyResult>;
+  check(
+    text: string,
+    source: ContentSafetySource,
+    options?: Readonly<{ readonly executionSignal?: AbortSignal }>
+  ): Promise<ContentSafetyResult>;
 }
 
 export interface ContentSafetyTermDefinition {
@@ -493,12 +497,14 @@ export function createContentSafetyService(
 ): ContentSafetyService {
   const matcher = new AhoCorasickMatcher(terms);
   return {
-    check(text, source) {
+    check(text, source, options) {
+      options?.executionSignal?.throwIfAborted();
       // source 当前只用于调用方审计；这里显式穷尽合法值，防 JS 调用绕过 TS 后写入未知事件来源。
       if (!CONTENT_SAFETY_SOURCES.includes(source)) {
         return Promise.reject(new TypeError(`未知内容安全来源：${source}`));
       }
       const result = matcher.scan(text);
+      options?.executionSignal?.throwIfAborted();
       return Promise.resolve(result);
     }
   };

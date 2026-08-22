@@ -49,6 +49,7 @@ import {
   IdempotencyConflictError,
   IdempotencyInProgressError,
   IdempotencyOperationContextError,
+  IdempotencyFailureSnapshotError,
   IdempotencyResultProjectionError,
   SnapshotSerializationError
 } from "../errors.ts";
@@ -96,12 +97,22 @@ interface FailureClassificationBase {
 
 type FailureClassification =
   | FailureClassificationBase
+  | (FailureClassificationBase & { readonly responseBody: unknown })
   | (FailureClassificationBase & { readonly current: unknown })
   | (FailureClassificationBase & { readonly blockedTerms: readonly ContentSafetyBlockedTerm[] });
 
 const CONFLICT_ERROR_CODE_SET: ReadonlySet<string> = new Set(CONFLICT_ERROR_CODES);
 
 function classifyFailure(err: unknown): FailureClassification {
+  if (err instanceof IdempotencyFailureSnapshotError) {
+    return {
+      final: err.final,
+      errorCode: err.errorCode,
+      httpStatus: err.responseStatus,
+      params: {},
+      responseBody: err.responseBody
+    };
+  }
   // 内容合规拒绝携前端高亮所需命中快照；必须随 failed_final 一起冻结，replay 不重新扫描正文。
   if (err instanceof ContentSafetyDomainError) {
     return {
@@ -187,14 +198,17 @@ export function createIdempotentUnitOfWork(deps: Readonly<IdempotentUowDeps>): {
     recordId: string,
     cls: FailureClassification,
     originalError: unknown,
-    onFinalFailure: IdempotentFinalFailureFn | undefined
+    onFinalFailure: IdempotentFinalFailureFn | undefined,
+    transactionOptions: IdempotentUowOptionsBase<unknown>["transactionOptions"]
   ): Promise<IdempotencyFailureTransitionResult> {
     const responseBody =
-      "blockedTerms" in cls
-        ? { error_code: cls.errorCode, params: cls.params, blocked_terms: cls.blockedTerms }
-        : "current" in cls
-          ? { error_code: cls.errorCode, params: cls.params, current: cls.current }
-          : { error_code: cls.errorCode, params: cls.params };
+      "responseBody" in cls
+        ? cls.responseBody
+        : "blockedTerms" in cls
+          ? { error_code: cls.errorCode, params: cls.params, blocked_terms: cls.blockedTerms }
+          : "current" in cls
+            ? { error_code: cls.errorCode, params: cls.params, current: cls.current }
+            : { error_code: cls.errorCode, params: cls.params };
     const input: IdempotencyFailureInput = {
       id: recordId,
       responseStatus: cls.httpStatus,
@@ -204,17 +218,21 @@ export function createIdempotentUnitOfWork(deps: Readonly<IdempotentUowDeps>): {
       responseBody,
       errorCode: cls.errorCode
     };
-    return withTenantTransaction(ctx, async (tx) => {
-      const transition = cls.final
-        ? await tx.idempotency.markFailedFinal(input)
-        : await tx.idempotency.markFailedRetryable(input);
-      // 必须在 CAS 之后：若 tx2 已实际提交而这里只收到 ambiguous error，transition 会返回已有 succeeded，
-      // 此时绝不能误写失败审计。hook 与本次真正落定的 failed_final 同事务提交。
-      if (transition.kind === "marked" && cls.final && onFinalFailure !== undefined) {
-        await onFinalFailure(tx, originalError);
-      }
-      return transition;
-    });
+    return withTenantTransaction(
+      ctx,
+      async (tx) => {
+        const transition = cls.final
+          ? await tx.idempotency.markFailedFinal(input)
+          : await tx.idempotency.markFailedRetryable(input);
+        // 必须在 CAS 之后：若 tx2 已实际提交而这里只收到 ambiguous error，transition 会返回已有 succeeded，
+        // 此时绝不能误写失败审计。hook 与本次真正落定的 failed_final 同事务提交。
+        if (transition.kind === "marked" && cls.final && onFinalFailure !== undefined) {
+          await onFinalFailure(tx, originalError);
+        }
+        return transition;
+      },
+      transactionOptions
+    );
   }
 
   // 实现显式声明泛型 <T, E, C> 并显式标注参数（钩子产出与恢复上下文得以按名收窄）；
@@ -225,21 +243,24 @@ export function createIdempotentUnitOfWork(deps: Readonly<IdempotentUowDeps>): {
     fn: IdempotentUowFn<T, E>
   ): Promise<IdempotentOutcome<T>> => {
     // ── tx1：begin（独立提交）─────────────────────────────────────────────────
-    const begun = await withTenantTransaction(ctx, (tx) =>
-      tx.idempotency.begin({
-        tenantId: ctx.tenantId,
-        userId: ctx.userId,
-        operationType: opts.operationType,
-        idempotencyKey: opts.idempotencyKey,
-        requestHash: opts.requestHash,
-        ...(opts.compatibleRequestHashes === undefined
-          ? {}
-          : { compatibleRequestHashes: opts.compatibleRequestHashes }),
-        ...(opts.operationContext === undefined
-          ? {}
-          : { operationContext: opts.operationContext.initialValue }),
-        expiresAt: new Date(Date.now() + ttlMs)
-      })
+    const begun = await withTenantTransaction(
+      ctx,
+      (tx) =>
+        tx.idempotency.begin({
+          tenantId: ctx.tenantId,
+          userId: ctx.userId,
+          operationType: opts.operationType,
+          idempotencyKey: opts.idempotencyKey,
+          requestHash: opts.requestHash,
+          ...(opts.compatibleRequestHashes === undefined
+            ? {}
+            : { compatibleRequestHashes: opts.compatibleRequestHashes }),
+          ...(opts.operationContext === undefined
+            ? {}
+            : { operationContext: opts.operationContext.initialValue }),
+          expiresAt: new Date(Date.now() + (opts.processingTtlMs ?? ttlMs))
+        }),
+      opts.transactionOptions
     );
 
     switch (begun.kind) {
@@ -315,12 +336,16 @@ export function createIdempotentUnitOfWork(deps: Readonly<IdempotentUowDeps>): {
       const recoverCommittedResult = opts.recoverCommittedResult;
       if (recoverCommittedResult !== undefined) {
         try {
-          const recovered = await withTenantTransaction(ctx, async (tx) => {
-            const found = await recoverCommittedResult(tx, operationContext);
-            if (found.kind === "not_found") return found;
-            const responseBody = await persistSuccess(tx, found.result);
-            return { kind: "recovered" as const, responseBody };
-          });
+          const recovered = await withTenantTransaction(
+            ctx,
+            async (tx) => {
+              const found = await recoverCommittedResult(tx, operationContext);
+              if (found.kind === "not_found") return found;
+              const responseBody = await persistSuccess(tx, found.result);
+              return { kind: "recovered" as const, responseBody };
+            },
+            opts.transactionOptions
+          );
           if (recovered.kind === "recovered") {
             return {
               replayed: true,
@@ -349,23 +374,34 @@ export function createIdempotentUnitOfWork(deps: Readonly<IdempotentUowDeps>): {
       }
 
       // ── tx2：业务写 + append + markSucceeded 同一事务原子 ─────────────────────────
-      const result = await withTenantTransaction(ctx, async (tx) => {
-        const value = await fn(tx, effect);
-        // resourceIdOf / toSnapshot 是纯投影契约（§7.2）：无 IO、确定性。它们落在 tx2「决定成败」边界内是刻意的——
-        // markSucceeded 必须与业务写 + append 原子（不留「有成功标记但快照无效」或反之的中间态）。
-        // 但若 mapper 违反纯函数契约抛错（#8：意外 null / 不可序列化字段），裸抛会被外层 catch 误归为
-        // 「未预期瞬时错误 → failed_retryable」→「本应成功的写被回滚 + 确定性 bug 被判可重试」的重试风暴。
-        // 故在此显式捕获：onBackgroundError 响亮上报（不埋雷）+ 转成 SnapshotSerializationError
-        // （classifyFailure 归 final）；tx2 照常回滚（拿不到有效快照就不留半成品成功行），但落 failed_final。
-        await persistSuccess(tx, value);
-        return value;
-      });
+      const result = await withTenantTransaction(
+        ctx,
+        async (tx) => {
+          const value = await fn(tx, effect);
+          // resourceIdOf / toSnapshot 是纯投影契约（§7.2）：无 IO、确定性。它们落在 tx2「决定成败」边界内是刻意的——
+          // markSucceeded 必须与业务写 + append 原子（不留「有成功标记但快照无效」或反之的中间态）。
+          // 但若 mapper 违反纯函数契约抛错（#8：意外 null / 不可序列化字段），裸抛会被外层 catch 误归为
+          // 「未预期瞬时错误 → failed_retryable」→「本应成功的写被回滚 + 确定性 bug 被判可重试」的重试风暴。
+          // 故在此显式捕获：onBackgroundError 响亮上报（不埋雷）+ 转成 SnapshotSerializationError
+          // （classifyFailure 归 final）；tx2 照常回滚（拿不到有效快照就不留半成品成功行），但落 failed_final。
+          await persistSuccess(tx, value);
+          return value;
+        },
+        opts.transactionOptions
+      );
       return { replayed: false, result };
     } catch (err) {
       // ── failure CAS：异常不能证明 tx2 回滚。若 CAS 未命中且重读已有终态，直接 replay，且不得补偿。──
       const cls = classifyFailure(err);
       try {
-        const transition = await markFailure(ctx, recordId, cls, err, opts.onFinalFailure);
+        const transition = await markFailure(
+          ctx,
+          recordId,
+          cls,
+          err,
+          opts.onFinalFailure,
+          opts.transactionOptions
+        );
         if (transition.kind !== "marked") {
           return {
             replayed: true,

@@ -35,7 +35,8 @@ const REQUEST: LlmGatewayRequest = {
   taskId: IDS.task,
   taskKind: "writer_chapter_draft",
   messages: [{ role: "user", content: "写第一章" }],
-  budgetTokens: 2_000,
+  inputTokensEstimate: 100,
+  maxOutputTokens: 2_000,
   traceId: IDS.trace
 };
 
@@ -60,6 +61,7 @@ function makeGateway(
       providerFamily: "mock",
       defaultModel: "mock-chat"
     }),
+    contextWindowTokensByModel: { "mock-chat": 128_000 },
     metering,
     ...(overrides.createCallId === undefined ? {} : { createCallId: overrides.createCallId }),
     ...(overrides.sleep === undefined ? {} : { sleep: overrides.sleep }),
@@ -67,7 +69,56 @@ function makeGateway(
   });
 }
 
+describe("LlmGateway.planCall", () => {
+  it("按 task/model 返回分离的输入预算、输出上限与 context window，且不触发 provider", () => {
+    const store = makeUsageTestStore();
+    let providerCalls = 0;
+    const provider = new MockLlmProvider("mock", (request) => {
+      providerCalls += 1;
+      return providerResult(request);
+    });
+    const gateway = makeGateway(provider, store);
+
+    expect(gateway.planCall({ taskKind: "writer_chapter_draft" })).toEqual({
+      model: "mock-chat",
+      inputBudgetTokens: 100_000,
+      maxOutputTokens: 16_000,
+      contextWindowTokens: 128_000
+    });
+    expect(providerCalls).toBe(0);
+    expect(store.events).toHaveLength(0);
+  });
+});
+
 describe("LlmGateway.callStream", () => {
+  it("输入估算 + 输出上限超过 context window 时在 provider 前返回 prompt_too_long", async () => {
+    const store = makeUsageTestStore();
+    let providerCalls = 0;
+    const provider = new MockLlmProvider("mock", (request) => {
+      providerCalls += 1;
+      return providerResult(request);
+    });
+    const gateway = makeGateway(provider, store);
+
+    await expect(
+      gateway.callStream(
+        METER_CTX,
+        { ...REQUEST, inputTokensEstimate: 127_000, maxOutputTokens: 2_000 },
+        { onEvent: () => undefined }
+      )
+    ).rejects.toMatchObject({
+      code: "llm.prompt_too_long",
+      retryable: false,
+      params: {
+        input_tokens_estimate: 127_000,
+        max_output_tokens: 2_000,
+        context_window_tokens: 128_000
+      }
+    });
+    expect(providerCalls).toBe(0);
+    expect(store.events).toHaveLength(0);
+  });
+
   it("实时输出 delta，terminal usage 落账后才发 usage，并返回 usageEventId", async () => {
     const store = makeUsageTestStore();
     const provider = new MockLlmProvider(

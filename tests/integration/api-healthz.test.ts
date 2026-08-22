@@ -56,6 +56,7 @@ test("GET /healthz returns the API health contract", async () => {
     projectService: stubProjectService,
     chapterService: stubChapterService,
     ruleService: stubRuleService,
+    writerGenerationService: { startGeneration: reject, close: () => Promise.resolve() },
     config
   });
   const response = await app.request("/healthz");

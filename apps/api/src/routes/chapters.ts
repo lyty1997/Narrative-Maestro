@@ -16,9 +16,16 @@
 import { Hono } from "hono";
 import type { Context } from "hono";
 
-import type { PublishChapterCommand, RevertChapterCommand, SaveDraftCommand } from "@narrative-maestro/core";
+import type {
+  GenerateChapterCommand,
+  PublishChapterCommand,
+  RevertChapterCommand,
+  SaveDraftCommand,
+  WriterGenerationService
+} from "@narrative-maestro/core";
 import {
   ChapterDetailQuerySchema,
+  ChapterGenerateRequestSchema,
   ChapterPublishRequestSchema,
   ChapterRevertRequestSchema,
   DraftPatchRequestSchema
@@ -28,6 +35,7 @@ import { AppError } from "../lib/app-error.ts";
 import { requireCommandContext } from "../lib/idempotency.ts";
 import { parseJsonBody } from "../lib/parse.ts";
 import { ok, okList, replayResponse } from "../lib/response.ts";
+import { createWriterSseChannel } from "../lib/writer-sse-channel.ts";
 import { parsePageQuery, requireUuidParam, toPageMeta } from "../lib/route-helpers.ts";
 import {
   chapterPublishResultToVersionResource,
@@ -37,6 +45,7 @@ import {
   chapterVersionListItemToResource,
   draftSaveResultToResource
 } from "../lib/wire/chapter-mapper.ts";
+import { WriterSseMapper, encodeWriterSseChunk } from "../lib/wire/llm-stream-mapper.ts";
 import type { BusinessRouteDeps } from "./projects.ts";
 import type { AppEnv } from "../types.ts";
 
@@ -46,6 +55,35 @@ const VERSIONS_MAX_LIMIT = 50;
 // 版本 sha / diff base·head 的轻量校验（git ref：7-64 位字母数字，对齐 shared GitRefSchema 长度口径）。
 // 格式不合法 → request.validation_failed(400)，避免把空串 / 垃圾透传给 Gitea 拿到错位的 503。
 const GIT_REF_RE = /^[A-Za-z0-9]{7,64}$/;
+const HTTP_QVALUE_RE = /^(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/;
+
+interface ChapterRouteDeps extends BusinessRouteDeps {
+  readonly writerGenerationService: WriterGenerationService;
+}
+
+function acceptsWriterSse(accept: string | undefined): boolean {
+  if (accept === undefined) return false;
+  return accept.split(",").some((entry) => {
+    const [mediaRange, ...parameters] = entry.split(";");
+    if (mediaRange?.trim().toLowerCase() !== "text/event-stream") return false;
+
+    let quality = 1;
+    let sawQuality = false;
+    for (const parameter of parameters) {
+      const separator = parameter.indexOf("=");
+      if (separator < 0) continue;
+      const name = parameter.slice(0, separator).trim().toLowerCase();
+      if (name !== "q") continue;
+      if (sawQuality) return false;
+      sawQuality = true;
+      const value = parameter.slice(separator + 1).trim();
+      if (!HTTP_QVALUE_RE.test(value)) return false;
+      quality = Number(value);
+    }
+    return quality > 0;
+  });
+}
+
 function requireGitRef(c: Context<AppEnv>, value: string | undefined, field: string): string {
   if (value === undefined || !GIT_REF_RE.test(value)) {
     throw new AppError("request.validation_failed", {
@@ -56,7 +94,7 @@ function requireGitRef(c: Context<AppEnv>, value: string | undefined, field: str
   return value;
 }
 
-export function createChapterRoutes(deps: Readonly<BusinessRouteDeps>): Hono<AppEnv> {
+export function createChapterRoutes(deps: Readonly<ChapterRouteDeps>): Hono<AppEnv> {
   const routes = new Hono<AppEnv>();
 
   // GET /api/v1/chapters/{chapterId}：单个章节（不存在 / 软删 / 跨租户 → chapter.not_found）。
@@ -98,6 +136,85 @@ export function createChapterRoutes(deps: Readonly<BusinessRouteDeps>): Hono<App
     };
     const result = await deps.chapterService.saveDraft(ctx, command);
     return ok(c, draftSaveResultToResource(result));
+  });
+
+  // POST /api/v1/chapters/{chapterId}/generate：建连前完成全部快照/CAS 门禁，200 后才启动 provider。
+  // Response body cancel 只 detach SSE channel；不得把浏览器断线传播成后台任务取消。
+  routes.post("/:chapterId/generate", async (c) => {
+    if (!acceptsWriterSse(c.req.header("Accept"))) {
+      throw new AppError("request.accept_header_required", {
+        params: { accept: "text/event-stream" },
+        logMessage: "Writer generate 请求未显式接受 text/event-stream"
+      });
+    }
+
+    const ctx = c.get("tenantContext");
+    const requestContext = c.get("requestContext");
+    const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found", "chapter_id");
+    const body = await parseJsonBody(c, ChapterGenerateRequestSchema);
+    const command: GenerateChapterCommand = {
+      chapterId,
+      chapterRevision: body.chapter_revision,
+      ruleId: body.rule_id,
+      ruleRevision: body.rule_revision,
+      modelOverride: body.model_override ?? null
+    };
+    const commandContext = requireCommandContext(c, "chapter.generate");
+    const channel = createWriterSseChannel({
+      requestId: requestContext.requestId,
+      traceId: requestContext.traceId
+    });
+    let mapper: WriterSseMapper | undefined;
+
+    try {
+      const start = await deps.writerGenerationService.startGeneration(
+        ctx,
+        requestContext,
+        command,
+        commandContext,
+        {
+          onEvent: (event) => {
+            try {
+              if (mapper === undefined) throw new Error("Writer SSE mapper 尚未绑定 task_id");
+              for (const chunk of mapper.fromWriterEvent(event)) {
+                channel.send(encodeWriterSseChunk(chunk));
+              }
+              if (event.type === "terminal") channel.close();
+            } catch (error) {
+              channel.close();
+              throw error;
+            }
+          }
+        }
+      );
+
+      if (start.kind === "http_replay") {
+        channel.close();
+        return replayResponse(c, start.responseBody, start.responseStatus);
+      }
+
+      mapper = new WriterSseMapper({
+        traceId: requestContext.traceId,
+        requestId: requestContext.requestId,
+        taskId: start.taskId,
+        clock: { now: () => new Date() }
+      });
+
+      if (start.kind === "terminal_replay") {
+        for (const chunk of mapper.replayTerminal(start.terminal)) {
+          channel.send(encodeWriterSseChunk(chunk));
+        }
+        channel.close();
+        return channel.response;
+      }
+
+      // startGeneration 在章节状态已提交为 streaming 后才返回；Response 已构造，再明确放行 provider。
+      start.acknowledge();
+      return channel.response;
+    } catch (error) {
+      channel.close();
+      throw error;
+    }
   });
 
   // POST /api/v1/chapters/{chapterId}/publish：把 L2 草稿提交为正式版本（幂等 + 跨存储 Gitea commit）。

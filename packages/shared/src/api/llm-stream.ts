@@ -7,6 +7,7 @@
 import { z } from "zod";
 
 import { CurrencyCodeSchema, IsoDateSchema, UuidSchema } from "./common.ts";
+import { ContentSafetyBlockedTermSchema } from "./content-safety.ts";
 
 const SafeNonnegativeIntegerSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const PositiveSequenceSchema = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
@@ -40,6 +41,26 @@ export const LLM_STREAM_ERROR_CODES = [
 
 export const LlmStreamErrorCodeSchema = z.enum(LLM_STREAM_ERROR_CODES);
 export type LlmStreamErrorCode = z.infer<typeof LlmStreamErrorCodeSchema>;
+
+export const WRITER_ORCHESTRATION_STREAM_ERROR_CODES = [
+  "writer.lease_lost",
+  "chapter.revision_conflict",
+  "chapter.git_ref_conflict",
+  "content_safety.generated_blocked",
+  "gitea.unavailable",
+  "system.dependency_unavailable",
+  "system.unknown"
+] as const;
+
+export const WriterOrchestrationStreamErrorCodeSchema = z.enum(WRITER_ORCHESTRATION_STREAM_ERROR_CODES);
+export type WriterOrchestrationStreamErrorCode = z.infer<typeof WriterOrchestrationStreamErrorCodeSchema>;
+
+export const WRITER_STREAM_ERROR_CODES = [
+  ...LLM_STREAM_ERROR_CODES,
+  ...WRITER_ORCHESTRATION_STREAM_ERROR_CODES
+] as const;
+export const WriterStreamErrorCodeSchema = z.enum(WRITER_STREAM_ERROR_CODES);
+export type WriterStreamErrorCode = z.infer<typeof WriterStreamErrorCodeSchema>;
 
 export const WriterProgressStageSchema = z.enum([
   "queued",
@@ -88,11 +109,24 @@ export const WriterUsagePayloadSchema = z.object({
 export type WriterUsagePayload = z.infer<typeof WriterUsagePayloadSchema>;
 
 const ErrorParamValueSchema = z.union([z.string(), z.number(), z.boolean(), z.null()]);
-export const WriterErrorPayloadSchema = z.object({
-  error_code: LlmStreamErrorCodeSchema,
-  params: z.record(z.string(), ErrorParamValueSchema),
-  retryable: z.boolean()
-});
+export const WriterErrorPayloadSchema = z
+  .object({
+    error_code: WriterStreamErrorCodeSchema,
+    params: z.record(z.string(), ErrorParamValueSchema),
+    retryable: z.boolean(),
+    blocked_terms: z.array(ContentSafetyBlockedTermSchema).min(1).max(10_000).optional()
+  })
+  .strict()
+  .superRefine((payload, ctx) => {
+    const requiresTerms = payload.error_code === "content_safety.generated_blocked";
+    if (requiresTerms !== (payload.blocked_terms !== undefined)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["blocked_terms"],
+        message: "blocked_terms 仅 content_safety.generated_blocked 必填，其它 Writer stream error 必须省略"
+      });
+    }
+  });
 export type WriterErrorPayload = z.infer<typeof WriterErrorPayloadSchema>;
 
 const WriterDoneCommonFields = {
@@ -101,12 +135,14 @@ const WriterDoneCommonFields = {
   chapter_revision: z.number().int().min(1).max(2_147_483_647).optional(),
   event_id: UuidSchema.optional()
 } as const;
-const OptionalUsageEventIdsSchema = z.array(UuidSchema).max(16).optional();
+// 同一 task 可跨 failed_retryable reclaim 累积多次 Gateway 调用；done 必须覆盖全部已提交 usage。
+// 与持久化 terminal snapshot 使用同一上限，避免第 17 条证据在 wire 映射阶段被截断或拒绝。
+const OptionalUsageEventIdsSchema = z.array(UuidSchema).max(64).optional();
 export const WriterDonePayloadSchema = z.discriminatedUnion("completion_status", [
   z.object({
     completion_status: z.literal("succeeded"),
     ...WriterDoneCommonFields,
-    usage_event_ids: z.array(UuidSchema).min(1).max(16)
+    usage_event_ids: z.array(UuidSchema).min(1).max(64)
   }),
   z.object({
     completion_status: z.literal("failed"),
@@ -138,3 +174,40 @@ export const WriterSseChunkSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("done"), ...WriterSseEnvelopeFields, payload: WriterDonePayloadSchema })
 ]);
 export type WriterSseChunk = z.infer<typeof WriterSseChunkSchema>;
+
+/** 幂等成功 / 流内终态失败的持久化快照；正文 chunk 不进入该结构。 */
+export const WriterSseTerminalSnapshotSchema = z.discriminatedUnion("completion_status", [
+  z
+    .object({
+      response_mode: z.literal("writer_sse_terminal"),
+      completion_status: z.literal("succeeded"),
+      task_id: UuidSchema,
+      chapter_id: UuidSchema,
+      git_ref: z.string().min(1).max(160),
+      chapter_revision: z.number().int().min(1).max(2_147_483_647),
+      event_id: UuidSchema,
+      usage_event_ids: z.array(UuidSchema).min(1).max(64)
+    })
+    .strict(),
+  z
+    .object({
+      response_mode: z.literal("writer_sse_terminal"),
+      completion_status: z.literal("failed"),
+      task_id: UuidSchema,
+      chapter_id: UuidSchema,
+      usage_event_ids: z.array(UuidSchema).max(64),
+      error: WriterErrorPayloadSchema
+    })
+    .strict(),
+  z
+    .object({
+      response_mode: z.literal("writer_sse_terminal"),
+      completion_status: z.literal("cancelled"),
+      task_id: UuidSchema,
+      chapter_id: UuidSchema,
+      usage_event_ids: z.array(UuidSchema).max(64),
+      error: WriterErrorPayloadSchema.optional()
+    })
+    .strict()
+]);
+export type WriterSseTerminalSnapshot = z.infer<typeof WriterSseTerminalSnapshotSchema>;

@@ -11,6 +11,7 @@
   "dependencies": {
     "@hono/node-server": "^2.1.1",
     "@narrative-maestro/core": "workspace:*",
+    "@narrative-maestro/llm": "workspace:*",
     "@narrative-maestro/shared": "workspace:*",
     "hono": "^4.13.2",
     "pino": "^10.3.1",

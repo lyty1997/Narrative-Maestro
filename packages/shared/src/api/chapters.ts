@@ -120,7 +120,9 @@ export type DraftPatchResponse = z.infer<typeof DraftPatchResponseSchema>;
 export const ChapterGenerateRequestSchema = z
   .object({
     chapter_revision: RevisionSchema,
-    rule_id: UuidSchema.nullable().optional(),
+    // Writer M1 必须把实际 prompt 使用的 Rule 身份与 revision 一起绑定进 request hash。
+    rule_id: UuidSchema,
+    rule_revision: RevisionSchema,
     model_override: PostgresTextSchema.nullable().optional()
   })
   .strict();

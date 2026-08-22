@@ -16,6 +16,8 @@ import { loadAppConfig } from "./config/env.ts";
 import { buildContainer } from "./container.ts";
 import { rootLogger } from "./lib/logger.ts";
 
+const GRACEFUL_SHUTDOWN_TIMEOUT_MS = 45_000;
+
 // 配置校验失败（含「生产启用 dev 登录」硬断言）→ 打印后退出，绝不降级继续。
 function loadConfigOrExit(): AppConfig {
   try {
@@ -35,6 +37,7 @@ async function main(): Promise<void> {
     projectService: container.projectService,
     chapterService: container.chapterService,
     ruleService: container.ruleService,
+    writerGenerationService: container.writerGenerationService,
     config
   });
   // 端口由 loadAppConfig 经 zod 校验后给出（#46：不再自读 process.env['PORT']，越界/非法在配置校验阶段已 fail-fast）。
@@ -42,9 +45,10 @@ async function main(): Promise<void> {
     console.log(`API listening on http://127.0.0.1:${info.port}`);
   });
 
-  // 优雅关闭：收到终止信号 → 先停止接收新 HTTP 连接（server.close）→ 再 drain 双池连接（dbClient.close）→ 退出。
-  // 顺序固定「先 HTTP 后 DB」：避免在途请求拿到已被关闭的连接。guard 防同一进程被重复信号触发多次关闭；
-  // 10s 超时兜底防 close 卡死（如 postgres.js 在途事务迟迟不结束），与编排层 SIGKILL fallback 对齐。
+  // 优雅关闭：收到终止信号 → 停止接收新 HTTP 连接并立即取消 Writer 执行 → HTTP drain 后关闭 Valkey/DB → 退出。
+  // Writer 必须在 server.close 等待长 SSE 前先收到 shutdown signal，否则活跃生成可能让 HTTP close 卡到强退；
+  // 其它外部连接仍等 HTTP drain 后再关，避免普通在途请求拿到已被关闭的资源。guard 防重复信号触发多次关闭；
+  // 45s 超时兜底覆盖 app pool 的 30s 全局 statement_timeout、Writer 暂停事务及租约释放；若仍未收敛才强退。
   let shuttingDown = false;
   // reason=关闭原因（信号名或致命错误名）；exitCode=正常关闭退出码——信号触发用 0，
   // 致命错误（未捕获异常/未处理 rejection）用 1，让编排层的 restart 策略把进程重新拉起。
@@ -56,13 +60,13 @@ async function main(): Promise<void> {
     console.log(`收到 ${reason}，开始优雅关闭…`);
     // unref：兜底 timer 不应自己拖住事件循环阻止进程正常退出。
     const forceExit = setTimeout(() => {
-      console.error("优雅关闭超时（10s），强制退出。");
+      console.error("优雅关闭超时（45s），强制退出。");
       process.exit(1);
-    }, 10_000);
+    }, GRACEFUL_SHUTDOWN_TIMEOUT_MS);
     forceExit.unref();
     server.close((httpErr) => {
-      // server.close 回调里再关 DB：此刻已无新连接进来，drain 双池是安全的最后一步。
-      void container.dbClient
+      // server.close 回调里再关 container：此刻已无新连接进来，停止 timer、等待任务并 drain socket。
+      void container
         .close()
         .then(() => {
           const hadError = httpErr !== undefined;
@@ -71,10 +75,21 @@ async function main(): Promise<void> {
           }
           process.exit(hadError ? 1 : exitCode);
         })
-        .catch((dbErr: unknown) => {
-          console.error("关闭 DB 连接出错：", dbErr);
+        .catch((closeErr: unknown) => {
+          console.error("关闭 API 外部资源出错：", closeErr);
           process.exit(1);
         });
+    });
+    // `close()` 幂等；这里只提前触发任务级 abort，让 SSE 主动收敛，完整资源关闭仍由上方回调统一验错。
+    void container.writerGenerationService.close().catch((writerCloseErr: unknown) => {
+      rootLogger.error(
+        {
+          event: "writer.shutdown_failed",
+          err_message: writerCloseErr instanceof Error ? writerCloseErr.message : String(writerCloseErr),
+          stack: writerCloseErr instanceof Error ? writerCloseErr.stack : undefined
+        },
+        "Writer 关闭失败，等待 container 关闭流程汇总错误"
+      );
     });
   };
   for (const signal of ["SIGTERM", "SIGINT"] as const) {

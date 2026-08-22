@@ -19,7 +19,7 @@ const REQUEST: LlmProviderRequest = {
   taskKind: "writer_chapter_draft",
   model: "deepseek-v4-flash",
   messages: [{ role: "user", content: "写一段正文" }],
-  budgetTokens: 2_000
+  maxOutputTokens: 2_000
 };
 
 function sseResponse(frames: readonly string[], fragmentSize = Number.MAX_SAFE_INTEGER): Response {
@@ -133,6 +133,7 @@ describe("DeepSeekProvider streaming", () => {
     const requestBody = JSON.parse(capturedBody) as Record<string, unknown>;
     expect(requestBody).toMatchObject({
       model: "deepseek-v4-flash",
+      max_tokens: 2_000,
       stream: true,
       stream_options: { include_usage: true }
     });

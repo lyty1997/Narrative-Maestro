@@ -52,12 +52,13 @@ beforeAll(async () => {
     projectService: container.projectService,
     chapterService: container.chapterService,
     ruleService: container.ruleService,
+    writerGenerationService: container.writerGenerationService,
     config
   });
 });
 
 afterAll(async () => {
-  await container.dbClient.close();
+  await container.close();
 });
 
 interface LoginCookies {

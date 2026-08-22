@@ -151,7 +151,7 @@ M1 允许每层有自己的错误 namespace，但跨 HTTP 返回给前端的 `er
 | API request | `request.*` / `auth.*` | 是 | 参数、认证、CSRF、幂等、cursor 等入站边界错误。 |
 | Domain service | `project.*` / `chapter.*` / `outline.*` / `rule.*` | 是 | 业务资源不存在、revision 冲突、状态机拒绝。 |
 | Gateway / quota | `llm.*` / `quota.*` | 是 | provider、模型路由、限额和计量错误。 |
-| Infra internal | `db.*` / `gitea.*` / `eventstore.*` | 默认否 | 主要进入结构化日志；必要时映射成 `system.*`、`gitea.unavailable` 或领域错误。 |
+| Infra internal | `db.*` / `gitea.*` / `eventstore.*` / `valkey.*` | 默认否 | 主要进入结构化日志；必要时映射成 `system.*`、`gitea.unavailable` 或领域错误。 |
 | System fallback | `system.*` | 是 | 未预期错误、依赖不可用等兜底。 |
 
 状态码 / 状态枚举与错误码分开：
@@ -174,7 +174,7 @@ M1 新增错误码必须同时更新：`backend/api/m1-api-contract.md §9`、sh
 | `chapter.streaming_locked` | 423 | DRAFTING.streaming Valkey 短租约被另一端持有 |
 | `quota.daily_token_limit_reached` | 429 | 用户日 token 软上限 100% 阻塞（quota-billing.md §3） |
 | `quota.project_monthly_cost_limit_reached` | 429 | 项目月成本 100% 阻塞 |
-| `llm.gateway_circuit_tripped` | 503 | LLM Gateway 五层兜底耗尽（`llm-gateway-spec §5`） |
+| `llm.gateway_circuit_tripped` | 503 | LLM Gateway 五层兜底耗尽，或 Writer task 的计量重试预算耗尽；后者 params 含 `scope=task` |
 | `extension.disabled_by_circuit_breaker` | 423 | 扩展熔断（`stylist-spec §2.7.4`） |
 | `content_safety.blocked` | 422 | ContentSafetyService L1 / L3 拦截（§8.9） |
 | `auth.session_expired` | 401 | session 过期 |
@@ -182,7 +182,19 @@ M1 新增错误码必须同时更新：`backend/api/m1-api-contract.md §9`、sh
 | `request.idempotency_required` | 400 | 写请求缺少 `Idempotency-Key` |
 | `request.idempotency_conflict` | 409 | 同一幂等 key 被不同 request_hash 复用 |
 | `request.idempotency_in_progress` | 409 | 同一幂等请求仍在执行中 |
+| `system.dependency_unavailable` | 503 | 内部协调依赖暂不可用；HTTP 只返回抽象 dependency 分类，真实 Valkey 错误仅进日志 |
 | `system.unknown` | 500 | 兜底（未识别异常） |
+
+`writer.lease_lost` 是 Writer SSE 内的任务终态错误，不进入普通 HTTP `error_code` 枚举；客户端收到后按
+`done.failed` 与章节 `DRAFTING.paused` 处理。租约在建连前不可用时使用上表
+`system.dependency_unavailable`，避免向外暴露 Valkey 拓扑。
+
+`llm.gateway_circuit_tripped` 若带 `params.scope='task'`，表示当前 Writer 幂等 task 已达到计量重试预算：该 key 已是
+`failed_final`，不能“稍后用同 key 再试”；客户端应 refetch 章节，并为用户显式重试生成新的幂等 key。
+
+`content_safety.generated_blocked` 同样只出现在 Writer SSE：它与 HTTP 的 `content_safety.blocked` /
+`content_safety.revert_blocked` 复用命中项结构，但文案必须引导用户调整细纲 / 写作约束后发起新任务，不能误导为
+编辑一个尚未落盘的正文版本。
 
 ### 5. Phase 1 范围划线
 

@@ -62,7 +62,8 @@ function classifyPublishConflict(
     return makeChapterConflictError(toCurrent, {
       code: "chapter.git_ref_conflict",
       chapter,
-      expectedGitRef: command.baseGitRef
+      expectedGitRef: command.baseGitRef,
+      actualGitRef: chapter.gitRef
     });
   }
   if (chapter.draftRevision !== command.draftRevision) {

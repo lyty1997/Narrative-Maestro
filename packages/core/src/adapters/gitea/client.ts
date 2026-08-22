@@ -25,12 +25,14 @@
  */
 import { z } from "zod";
 
+import { GitContentConflictError } from "../../services/git-content-store.ts";
 import { sha256Hex } from "../../services/content-hash.ts";
 import type {
   CommitFileInput,
   CommitFileResult,
   GetFileResult,
-  GitContentStore
+  GitContentStore,
+  GitRequestOptions
 } from "../../services/git-content-store.ts";
 import type { GitCommitMeta, GitCommitQuery, GitHistoryReader } from "../../services/git-history-reader.ts";
 import type {
@@ -147,9 +149,15 @@ async function fetchWithTimeout<T>(
   url: string,
   init: Readonly<RequestInit>,
   timeoutMs: number,
-  handleResponse: (response: Response) => Promise<T>
+  handleResponse: (response: Response) => Promise<T>,
+  executionSignal?: AbortSignal
 ): Promise<T> {
   const controller = new AbortController();
+  const forwardAbort = (): void => {
+    controller.abort(executionSignal?.reason);
+  };
+  if (executionSignal?.aborted === true) forwardAbort();
+  else executionSignal?.addEventListener("abort", forwardAbort, { once: true });
   const timer = setTimeout(() => {
     controller.abort();
   }, timeoutMs);
@@ -164,6 +172,7 @@ async function fetchWithTimeout<T>(
   } finally {
     // 响应体正常消费、读取失败或 abort 后都清理定时器（资源安全：setTimeout 必须在作用域结束时清理）。
     clearTimeout(timer);
+    executionSignal?.removeEventListener("abort", forwardAbort);
   }
 }
 
@@ -236,7 +245,8 @@ export function createGiteaClient(
   const getFile = async (
     gitRepoPath: string,
     filePath: string,
-    ref: string
+    ref: string,
+    options?: Readonly<GitRequestOptions>
   ): Promise<GetFileResult | null> => {
     const repoName = extractRepoName(gitRepoPath);
     const url = `${buildContentsUrl(base, config.org, repoName, filePath)}?ref=${encodeURIComponent(ref)}`;
@@ -275,11 +285,15 @@ export function createGiteaClient(
           blobSha: parsed.sha,
           lastCommitSha: parsed.last_commit_sha
         };
-      }
+      },
+      options?.executionSignal
     );
   };
 
-  const commitFile = async (input: Readonly<CommitFileInput>): Promise<CommitFileResult> => {
+  const commitFile = async (
+    input: Readonly<CommitFileInput>,
+    options?: Readonly<GitRequestOptions>
+  ): Promise<CommitFileResult> => {
     const repoName = extractRepoName(input.gitRepoPath);
     const branch = input.branch ?? "main";
     // 自洽守护：contentHash 必须 == sha256(content)。两者由调用方各自计算（content-hash.ts 要求字节级一致），
@@ -291,7 +305,13 @@ export function createGiteaClient(
       );
     }
     // 提交前读当前文件，判 content_hash 是否命中（§4.1 D3 幂等）。
-    const current = await getFile(input.gitRepoPath, input.filePath, branch);
+    const current = await getFile(input.gitRepoPath, input.filePath, branch, options);
+    if (
+      input.expectedBaseGitRef !== undefined &&
+      (current?.lastCommitSha ?? null) !== input.expectedBaseGitRef
+    ) {
+      throw new GitContentConflictError(input.expectedBaseGitRef, current?.lastCommitSha ?? null);
+    }
     if (current !== null && sha256Hex(current.content) === input.contentHash) {
       // 内容未变 → 复用本文件 last_commit_sha，不发起 PUT、不产生重复 commit。
       // previousContentLength = 当前正文长度（reused 下 == 新正文长度，调用方会据此弃为 null，见端口注释）。
@@ -319,6 +339,17 @@ export function createGiteaClient(
         if (!response.ok) {
           // 含 409/422（blob 冲突=并发改写）与 5xx——一律抛错，由 service 映射 gitea.unavailable / 冲突错误码。
           const detail = await safeReadText(response);
+          if (response.status === 409 || response.status === 422) {
+            // 初始 current 只是 GET→write 窗口之前的快照；冲突本身证明它已经不再可信。
+            // 再读一次章节文件，把真正参与冲突处理的最新 file ref 交给上层；重读失败则保持依赖失败，
+            // 不能用旧 SHA 伪造一个 expected===actual 的 409。
+            const refreshed = await getFile(input.gitRepoPath, input.filePath, branch, options);
+            throw new GitContentConflictError(
+              input.expectedBaseGitRef ?? current?.lastCommitSha ?? null,
+              refreshed?.lastCommitSha ?? null,
+              detail
+            );
+          }
           throw new Error(
             `Gitea commitFile 失败：status=${response.status} repo=${repoName} path=${input.filePath}`,
             {
@@ -339,14 +370,16 @@ export function createGiteaClient(
           reused: false,
           previousContentLength: current === null ? null : current.content.length
         };
-      }
+      },
+      options?.executionSignal
     );
   };
 
   const listCommits = async (
     gitRepoPath: string,
     filePath: string,
-    query: Readonly<GitCommitQuery>
+    query: Readonly<GitCommitQuery>,
+    options?: Readonly<GitRequestOptions>
   ): Promise<readonly GitCommitMeta[]> => {
     const repoName = extractRepoName(gitRepoPath);
     if (!Number.isSafeInteger(query.limit) || query.limit <= 0) {
@@ -396,7 +429,8 @@ export function createGiteaClient(
           // trimEnd：git 存储会在 commit message 末尾追加换行，Gitea API 原样返回（如 "edit: v1\n"）——在适配器边界归一化
           // 去掉尾部空白/换行，使返回 message 与提交时一致（round-trip），不把 git 存储 artifact 泄漏到 wire/前端（P6 真 Gitea 暴露）。
           return parsed.map((item) => ({ sha: item.sha, message: item.commit.message.trimEnd() }));
-        }
+        },
+        options?.executionSignal
       );
       commits.push(...pageCommits);
       if (pageCommits.length < pageSize) break;

@@ -432,7 +432,7 @@ interface IdempotencyRepository {
 - `operation_context` 只用于恢复外部副作用所需的稳定身份，必须经 operation 专属严格 decoder 校验。需要 context 的 started/reclaim 行若值缺失或损坏，UoW 以确定性内部错误响亮上报并落 final `system.unknown`，不得按普通未知错误归为 retryable 形成重试风暴。
 - 终态不可逆：`markSucceeded` / `markFailedRetryable` / `markFailedFinal` 都只能以 CAS 从 `processing` 转移；`succeeded` / `failed_final` 不得被任何失败回写、迟到成功或 reclaim 覆盖。`failed_retryable → processing` 只允许由持有 `FOR UPDATE` 行锁的 `begin/reclaim` 执行。CAS 未命中时必须在同一事务重读并区分既有终态；行缺失或仍为其它非终态属于持久化不变量错误，必须响亮失败，不能静默当作已写成功。
 
-M1 processing 超时默认 15 分钟；`writer.generate` 可设 60 分钟。超时后同 key + 同 hash 可由 service 把记录重新置为 `processing` 并重试。
+M1 processing 超时默认 15 分钟；`chapter.generate` 可设 60 分钟。超时后同 key + 同 hash 可由 service 把记录重新置为 `processing` 并重试。
 
 ---
 
@@ -511,14 +511,50 @@ final PG tx:
 
 ### 7.4 SSE 写操作
 
-`writer.generate` 是 `POST` + SSE，不能用普通 JSON replay 原始响应。
+`chapter.generate` 是 `POST` + SSE，不能用普通 JSON replay 原始响应。
 
 M1 规则：
 
-- `processing`：同 key retry 返回 `request.idempotency_in_progress` 或 `chapter.streaming_locked`。
-- `succeeded`：返回一个短 SSE stream，只发送 `progress(completed)` + `done(succeeded)`，payload 带 `chapter_id` / `git_ref` / `chapter_revision`；前端随后 refetch 章节详情。
-- `failed_final`：返回 SSE `error` + `done(failed)` 或普通错误响应，二者必须在接口实现前固定在对应 handler 测试中。
+- tx1 为首次 `chapter.generate` 持久化不可变
+  `ChapterGenerateOperationContextV1 { v:1, task_id, chapter_id }`。Writer Gitea commit body 写入同一 `task_id` 与
+  `content_hash` trailer；它们是崩溃恢复身份，不进入 prompt，也不替代租约、PG revision 或 Gitea expected-base guard。
+- Writer 正常提交必须把任务开始时捕获的 `expectedBaseGitRef` 显式传给 Git 内容端口。端口须在 content-hash
+  “相同即复用”短路**之前**校验当前章节文件的 `lastCommitSha`（首发为 null）仍等于 expected base，并把读后到
+  PUT 间的 blob 竞争翻译为 `chapter.git_ref_conflict`；不得因提交瞬间重新读到了新 blob 就覆盖。崩溃恢复不再次
+  调此写端口，而走下述 trailer 读证据路径。
+- Writer 在 terminal usage 已提交、commit 级内容安全通过并再次确认租约所有权后，须先用独立 PG 短事务追加
+  `writer.output_prepared { task_id, chapter_id, base_git_ref, content_hash, final_call_id, usage_event_ids[], total_chunks }`，随后在真正
+  调 Git 写端口前同时重检任务取消信号与 Valkey 当前 owner。Git 返回后、最终 PG 事务前再次执行相同复核；失去执行权
+  时保留 Git 恢复证据并落 `failed_retryable`，不得推进 Chapter。该事件是不含正文的外部副作用前检查点，不是业务成功事件，也不允许推进 Chapter
+  或幂等状态；这是 §7.2“业务写 + 成功事件 + markSucceeded 同事务”之外的显式 intent-checkpoint 事务。
+- `processing`：同 key + 同 hash retry 固定返回 `request.idempotency_in_progress`；只有不同 key 的新操作争用同章活租约时才返回 final `chapter.streaming_locked`。`failed_retryable` 的同 key reclaim 若在旧 attempt 失败已公开、租约清理尚未完成的窗口撞锁，必须继续落 retryable，不得把同一行改写为 `failed_final` 423。
+- `succeeded`：`response_status=200`，幂等快照保存 `response_mode='writer_sse_terminal'` 及
+  `task_id / chapter_id / git_ref / chapter_revision / event_id / usage_event_ids`。replay 返回短 SSE，只发送
+  `progress(completed)` + `done(succeeded)`；前端随后 refetch 章节详情。
+- 建连前 `failed_final` 继续冻结普通 HTTP error snapshot 与原 status；HTTP 200 已提交后的流内终态失败则冻结
+  `response_mode='writer_sse_terminal'`，replay 返回短 SSE `error` + `done(failed)`，不把同一失败改写成 HTTP 500。
+- 若 Gitea commit 可能已发生而最终 PG 事务结果不明，必须保留 `processing/failed_retryable`，不能冻结上述
+  `failed_final`。同 key reclaim 在重新取得章节租约后分两条严格证据路径：① file ref 已前进时，最新 commit trailer
+  的 `task_id` 必须匹配 operation context，trailer hash 必须等于正文实算 hash，且该 task 的唯一
+  `writer.output_prepared` / terminal usage 必须完整一致；
+  ② file ref 仍等于 PG base 时，可命中该 task 的唯一 `writer.output_prepared`，其 chapter / base / 当前正文实算 hash /
+  `final_call_id / usage_event_ids / total_chunks` 必须和 append-only usage journal 及任务检查点精确一致。两条路径都还须证明 Chapter revision /
+  git base 符合原命令，才可复用对应 SHA 并补做最终业务 / EventStore / `markSucceeded` 事务，不得再次调用 provider。
+  ref 已前进却证据不全，或检查点多义 / 字段不一致时 fail closed，并把残留状态留给 #37 对账；ref 未前进且检查点
+  缺失 / 哈希不同只表示没有可恢复输出，可按同 key 正常重试 provider。
+- 严格恢复未命中后，同一 Writer `task_id` 最多累计 6 条已提交 usage 的物理 attempt。M1 单次 Gateway 最多产生 2 条，
+  Writer 在任何 plan / Context / streaming 状态迁移 / provider 之前以 `listTaskUsage` 的稳定 journal 数量预留最坏 2 条；
+  `used + 2 > 6` 时以 final `llm.gateway_circuit_tripped` / 503 冻结当前 key，不调用 provider，调用方须以新 key 建立新
+  task。此上限从 append-only journal 推导，不新增可漂移计数列；Git / checkpoint 严格恢复先于预算裁决且不消耗预算。
+- 不同 key 对 stale `DRAFTING.streaming` 做 orphan recovery 前，必须先比较 Gitea 当前章节文件
+  `lastCommitSha` 与 PG `git_ref`。不一致表示旧任务可能已有未登记 commit：新 key 返回
+  `chapter.git_ref_conflict` 且不推进 revision / substate，不得先改 paused 再让旧同 key 永久失去恢复前置。
 - M1 不做 chunk 级 replay；断线恢复按 API 契约刷新章节状态。
+- 进程 shutdown 必须把同一任务级 `AbortSignal` 贯穿 Context source、内容安全与 Gitea 读写端口；Gateway 继续消费同一
+  signal。PostgreSQL 驱动当前不能从 Repository 端直接取消已经发出的语句，故 Writer 的 tenant transaction 必须用
+  `SET LOCAL statement_timeout` 收紧为 2 秒，并在每个不可逆阶段前后复核 signal / lease。关闭流程须等待任务暂停、
+  租约 release 与后台 Promise settle 后才释放连接；进程级 45 秒上限覆盖 app pool 的 30 秒全局 SQL 上限及后续清理，
+  不能只发 abort 后依赖短窗口强退。
 
 ---
 

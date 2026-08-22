@@ -9,7 +9,7 @@
  * chapters.volume_id 是真实卷 UUID（NOT NULL + 同 tenant/project 复合 FK）；rule_id 非 chapters 列
  * （rule↔chapter 经 rules.chapter_number 关联，不是 FK），故不在 Insert。
  */
-import type { ChapterStatus } from "@narrative-maestro/shared";
+import type { ChapterStatus, DraftSubstate } from "@narrative-maestro/shared";
 
 import type { ChapterId, Page, PageQuery, ProjectId, TenantId, VolumeId } from "../context.ts";
 import type { ChapterRecord } from "../domain/records.ts";
@@ -87,9 +87,27 @@ export interface LockChapterRevisionInput {
   expectedRevision: number;
 }
 
+/** Writer 对主状态 + DRAFTING 子状态的单行 CAS；expectedGitRef 是迟到 holder 的 PG 侧第二道护栏。 */
+export interface ChapterWriterStateTransition {
+  chapterId: ChapterId;
+  fromStatus: ChapterStatus;
+  fromDraftSubstate: DraftSubstate;
+  toStatus: ChapterStatus;
+  toDraftSubstate: DraftSubstate;
+  expectedRevision: number;
+  expectedGitRef: string | null;
+  gitRef?: string;
+}
+
 export interface ChapterRepository {
   listChapters(projectId: ProjectId, input: ChapterListQuery): Promise<ChapterRecordPage>;
   findChapterById(chapterId: ChapterId): Promise<ChapterRecord | null>;
+  findRecentPublishedBefore(input: {
+    projectId: ProjectId;
+    volumeId: VolumeId;
+    chapterNumber: number;
+    limit: number;
+  }): Promise<readonly ChapterRecord[]>;
   insertChapter(input: ChapterInsert): Promise<ChapterRecord>;
   updateChapterStatus(input: ChapterStatusTransition): Promise<ChapterRecord | null>;
   // L2 草稿状态门禁线性化点：无 revision 条件锁 active 行，service 在锁内检查可编辑状态后再保存。
@@ -102,4 +120,5 @@ export interface ChapterRepository {
   lockChapterRevision(input: LockChapterRevisionInput): Promise<ChapterRecord | null>;
   // 回退（A.11-P5 §6.3）：仅主行 revision 锁，set git_ref + revision+1，不碰草稿列；revision 不匹配返 null。
   revertGitRef(input: ChapterRevertInput): Promise<ChapterRecord | null>;
+  transitionWriterState(input: ChapterWriterStateTransition): Promise<ChapterRecord | null>;
 }

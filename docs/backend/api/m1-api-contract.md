@@ -388,7 +388,7 @@ interface ContentSafetyBlockedErrorResponse {
 | 423 | 资源被短租约锁住 | `chapter.streaming_locked` |
 | 429 | quota / provider 限流 | `quota.daily_token_limit_reached` |
 | 500 | 未预期系统错误 | `system.unknown` |
-| 503 | 外部依赖不可用 | `llm.gateway_circuit_tripped` |
+| 503 | 外部 / 协调依赖不可用 | `llm.gateway_circuit_tripped` / `gitea.unavailable` / `system.dependency_unavailable` |
 
 ### 2.4 状态码 / 状态枚举分层
 
@@ -623,7 +623,7 @@ interface ProgressPayload {
 interface UsagePayload {
   call_id: UUIDv7;                 // Gateway 为本物理 attempt 预生成
   usage_event_id: UUIDv7;          // 对应已提交的 llm_usage_events.id
-  attempt_no: number;              // 同一 task 内从 1 递增
+  attempt_no: number;              // 单次 Gateway 逻辑调用内从 1 递增；同 task 的 same-key reclaim 可重新从 1 开始
   attempt_status: "succeeded" | "failed" | "partial_failed";
   provider: "mock" | "deepseek" | "kimi" | "glm";
   model_used: string;
@@ -636,9 +636,11 @@ interface UsagePayload {
 }
 
 interface ErrorPayload {
-  error_code: LlmStreamErrorCode;
+  error_code: WriterStreamErrorCode;
   params: Record<string, string | number | boolean | null>;
   retryable: boolean;
+  // 仅 content_safety.generated_blocked 必填；形状与 §2.2b 相同，其它错误必须省略。
+  blocked_terms?: ContentSafetyBlockedErrorResponse['blocked_terms'];
 }
 
 interface DonePayloadBase {
@@ -677,6 +679,17 @@ type LlmStreamErrorCode =
   | "llm.metering_write_failed"
   | "llm.cancelled"
   | "llm.gateway_circuit_tripped";
+
+type WriterOrchestrationStreamErrorCode =
+  | "writer.lease_lost"             // owner token 已失效；停止一切不可逆写入
+  | "chapter.revision_conflict"     // 流结束后的章节 CAS 失败
+  | "chapter.git_ref_conflict"      // Gitea 文件已偏离任务开始时的 expected base
+  | "content_safety.generated_blocked" // Writer 完整输出未通过 commit 前 L3 扫描（SSE 专用）
+  | "gitea.unavailable"             // 正文 commit 阶段失败
+  | "system.dependency_unavailable" // streaming 期间协调依赖断开
+  | "system.unknown";               // 未预期编排错误，不泄露内部细节
+
+type WriterStreamErrorCode = LlmStreamErrorCode | WriterOrchestrationStreamErrorCode;
 ```
 
 SSE 约束：
@@ -684,6 +697,10 @@ SSE 约束：
 - `content.payload.text` 单 chunk 最大 8KB；provider 返回更大片段时服务端必须切片。
 - `error` 与 `done` 都是终止型 chunk；发送 `error` 后必须再发送一个 `done`，且 `done.completion_status = "failed"`。
 - `done.failed` 前必须已有一个类型化 `error`；`done.cancelled` 可由任务执行层主动取消直接产生，不伪装成 provider 失败。
+- `LlmStreamErrorCode` 只描述 Gateway/provider；租约、Gitea、章节 CAS 等 Writer 编排失败必须使用
+  `WriterOrchestrationStreamErrorCode`，不能伪装成 `llm.*`。`writer.lease_lost` 是 SSE 专用终态，不进入 HTTP 错误码矩阵。
+- `content_safety.generated_blocked` 的 SSE error 必须携带非空 `blocked_terms`，位置相对本次聚合后的完整 Writer 输出；
+  日志 / EventStore 仍只写 term hash 与计数。其它 stream error 不得携带该字段。
 - `sequence` 由 HTTP SSE emitter 分配，provider/Gateway 内部 delta 不带 wire sequence，禁止把 provider chunk 序号直接透传。
 - 每个带准确 usage 的物理 attempt 在 ledger 提交后发送一条 `usage`；成功流必须至少发送一个
   `progress`、一个 `usage(attempt_status=succeeded)` 和一个 `done.succeeded`。成功 provider 响应缺 terminal usage
@@ -1157,7 +1174,7 @@ M1 只支持更新节点文本、标题、同级排序与 metadata；复杂拖�
 
 **Errors**：`chapter.not_found`、`chapter.draft_revision_conflict`、`chapter.edit_not_allowed`。
 
-> L2 草稿保存**不触发内容安全扫描**（不调 `ContentSafetyService`）：草稿是编辑过程中的临时态、约 5 秒一次高频写入，实时扫描既有性能开销、又会打断作者输入。违禁内容统一由 L3——publish / revert 的 git commit 前置 hook（见 `../../cross-cutting/content-safety.md` §L3 与"应用时机"）——在用户主动 `[保存版本]` 时兜底拦截；故本端点错误面**不含** `content_safety.blocked`。`draft_content_temp` 上限（500,000 字符）与 `draft_revision` 乐观锁仍在本端点校验。
+> L2 草稿保存**不触发内容安全扫描**（不调 `ContentSafetyService`）：草稿是编辑过程中的临时态、约 5 秒一次高频写入，实时扫描既有性能开销、又会打断作者输入。违禁内容由 L3 正文 commit 前置 hook 兜底：Writer 自动 commit 走 generate 流内扫描，用户 publish / revert 在主动 `[保存版本]` / 回退时扫描（见 `../../cross-cutting/content-safety.md` §L3 与"应用时机"）；故本草稿端点错误面**不含** `content_safety.blocked`。`draft_content_temp` 上限（500,000 字符）与 `draft_revision` 乐观锁仍在本端点校验。
 
 **409 current**：必须返回当前 `draft_revision`、`draft_content_temp`、`draft_updated_at`、`draft_session_id`。
 
@@ -1173,17 +1190,86 @@ M1 只支持更新节点文本、标题、同级排序与 metadata；复杂拖�
 {
   "chapter_revision": 1,
   "rule_id": "018f0000-0000-7000-8000-000000000301",
+  "rule_revision": 3,
   "model_override": null
 }
 ```
 
+Writer M1 要求 `rule_id` 与正整数 `rule_revision` **同时必填且非 null**，使 request hash 绑定实际 prompt 使用的
+Rule 快照。Rule 必须命中 Chapter 的 tenant / project / `chapter_number` / `volume_id` 四元组、未软删且 revision
+一致，否则分别返回 `rule.not_found` / `rule.revision_conflict`；`detailed_outline` 为空返回
+`project.minimum_structure_missing`。不得悄悄改用别的 Rule，也不在本切片做“省略后自动解析”——否则同 key reclaim
+可能在 Rule 被 PATCH 后解析到另一版本，使同一幂等请求生成不同正文。
+
 **Response `200`**：SSE chunks，遵守 §4。完成后服务端自动 commit Writer draft 到 Gitea，并更新 `chapters.git_ref`、`status`、`draft_substate`。
 
-**Errors**：`chapter.not_found`、`chapter.invalid_transition`、`chapter.streaming_locked`、`quota.daily_token_limit_reached`、`quota.project_monthly_cost_limit_reached`、`llm.gateway_circuit_tripped`。
+**建连前 Errors**：`chapter.not_found`、`chapter.invalid_transition`、`chapter.streaming_locked`、
+`chapter.revision_conflict`、`rule.not_found`、`rule.revision_conflict`、`project.minimum_structure_missing`、
+`gitea.unavailable`、`quota.daily_token_limit_reached`、
+`quota.project_monthly_cost_limit_reached`、`llm.gateway_circuit_tripped`、
+`system.dependency_unavailable`。最后一项表示协调依赖不可用，返回 503，params 固定为
+`{ "dependency": "coordination" }`；不得向前端泄露 Valkey URL、拓扑或原始错误。
 
-Writer 切片接线时，非空 `rule_id` 必须再次断言其与 Chapter 同 tenant/project/chapter_number/volume 且未软删；不匹配返回 `rule.not_found`。Rules 后端纵切本身不实现 Writer 消费。
+**Side effects 与收敛语义**：
 
-**Side effects**：`BACKLOG/REVISING → DRAFTING(streaming)`；流结束后 `DRAFTING(done) → REVIEWING`；写 `chapter.status_changed`、`llm.stream_completed`、`chapter.generated` 事件。失败时按具体阶段写 `llm.error_occurred` 或 `agent.task_failed`。
+- 首次生成只允许 `BACKLOG/REVISING → DRAFTING(streaming)`；幂等 claim 同时持久化不可变
+  `ChapterGenerateOperationContextV1 { v: 1, task_id, chapter_id }`，随后依次完成资源 / revision / Rule
+  归属、最小结构与 quota 预检，再 acquire 租约并立即启动不可重入的 10s 续租循环（覆盖建连前 Context 读取）；
+  随后调用 Gateway `planCall()` 并完成 Context 装配；
+  `AssembledContext.metadata.source_snapshot` 固定本次 Chapter revision / Rule revision / base git ref。随后必须同时
+  复核任务取消信号与 Valkey 当前 owner，再在进入 streaming 的 PG 事务内重读 Chapter 与 Rule 并比较该快照；成功后
+  才提交 HTTP 200 并调用 provider。恢复已有 Git / `writer.output_prepared` 证据的短路径同样必须先通过这次执行权复核，
+  不得在租约丢失后补做最终章节事务。
+  建连前任一步失败均不改变章节状态，已取得的租约必须 release；不得让 route 在 200 后重新拼 prompt 或重读一版 Rule。
+- `DRAFTING.paused` 可用同一个 `/generate` 端点启动**新的任务重试**并切回 `streaming`；它不是正文 chunk
+  续传。M1 不持久化流式 chunk，重试只从 durable 章节 / Rule / Gitea 基线重新生成。
+- 进程崩溃可能来不及把 `DRAFTING.streaming` 收敛为 `paused`。新操作只有在成功 acquire 到同章已过期 / 不存在的
+  租约后，才可把该状态识别为 orphan；并且必须先确认 Gitea 当前章节文件的 `lastCommitSha` 仍等于 PG
+  `git_ref`（含 null 首发语义）。一致时才在同一事务审计 `streaming → paused(reason=lease_expired)`，再以新
+  `task_id` 进入 `paused → streaming`。若 Gitea 已前进，说明旧任务可能已产生外部副作用：不得改变章节或启动新
+  provider，返回 `chapter.git_ref_conflict`，保留给旧同 key 精确恢复 / #37 对账。仍有活租约时一律返回
+  `chapter.streaming_locked`；旧进程恢复后因 owner token 校验失败必须 abort，不能继续写入。
+- 成功时先完成 terminal usage 计量并确认租约所有权，再对聚合后的完整输出执行
+  `ContentSafetyService.check(output, 'commit')`；扫描通过后在独立 PG 短事务
+  追加 `writer.output_prepared` 检查点。检查点只保存 `task_id / chapter_id / base_git_ref / content_hash /
+  final_call_id / usage_event_ids`，不保存正文；其语义是该 task 的完整输出已经通过内容安全且 terminal usage 已落账。
+  检查点与任何 observer await 完成后，必须在真正调用 Git 写端口的最后一刻同时复核取消信号与 Valkey 当前 owner，
+  才允许用任务开始时捕获的 expected base git ref 提交 Gitea。Git await 返回后、进入最终 PG 事务前还必须再次执行同一
+  复核；若此时执行权已丢失，Git 结果只作为同 key 恢复证据，幂等行保持 `failed_retryable`，不得推进 Chapter 或报告
+  成功。Writer 新 commit body 固定携 `NM-Task-Id` 与 `NM-Content-SHA256` trailer；若正文与当前文件完全相同，
+  Git 端口可复用旧 SHA，此时不得伪造同正文 commit，当前 task 的持久证据由上述检查点承担。随后在最终章节 /
+  EventStore / 幂等事务内
+  `DRAFTING(done) → REVIEWING`，写 `chapter.status_changed`、`llm.stream_completed`、`chapter.generated`，最后才发送
+  `done.succeeded`。expected base 不符返回 `chapter.git_ref_conflict`，绝不能用提交时刚读到的新 blob 覆盖对端。
+- L3 扫描命中时不得调用 Gitea；章节收敛为 `DRAFTING.paused`，同一失败事务写
+  `llm.stream_completed(completion_status=succeeded)`、脱敏 `content_safety.blocked` 与 `agent.task_failed`，SSE 返回
+  `content_safety.generated_blocked + done.failed`。该结果对同 key 是 `failed_final`；用户调整结构后以新 key 发起新任务。
+- 已进入 streaming 后若 provider / 编排失败、任务级取消或租约丢失，禁止 commit 未完成正文；章节收敛为
+  `DRAFTING.paused`，分别写 `llm.error_occurred` 或 `agent.task_failed`。仍连接的客户端收到类型化 error（取消可无
+  error）和 `done.failed/cancelled`；刷新后依据章节状态重新发起任务。
+- Gitea 可能已成功而最终 PG commit 结果未知时，幂等行必须保持 `processing/failed_retryable`，不得冻结成失败终态。
+  同 key reclaim 重新取得租约后：若 file ref 已从 base 前进，须用持久化 `task_id` 校验最新 commit 的 task trailer、
+  正文 SHA-256 trailer / 实算 hash，以及该 task 的 terminal usage 证据；若 file ref 仍等于 base，则可用该 task 的唯一
+  `writer.output_prepared` 检查点校验 chapter / base / 当前正文实算 hash，并要求检查点的 `final_call_id /
+  usage_event_ids` 与 append-only usage journal 精确一致。证据全部一致才可复用对应 SHA 补做最终事务且不再调用
+  provider。ref 已前进却证据缺失，或检查点多义 / 与 usage 不一致时必须 fail closed，交冲突 / #37 对账；ref 未前进
+  且没有匹配检查点（包括哈希不同）只表示没有可恢复输出，可按同 key 正常重试 provider。任何路径都禁止仅凭“当前正文
+  看起来相同”猜测归属。
+- M1 同一 `task_id` 的计量重试预算固定为最多 6 条已提交 usage 的物理 attempt；当前单次 Gateway 调用最多产生 2 条，
+  因此严格恢复未命中后，Writer 必须在 plan / Context / streaming 状态迁移 / provider 之前按 append-only usage journal
+  预留最坏 2 条容量。已有数量加 2 超过 6 时，不得再次调用 provider，返回
+  `llm.gateway_circuit_tripped` / 503，params 固定含
+  `{ "scope": "task", "metered_attempts_used": n, "metered_attempt_limit": 6 }`，并把同 key 冻结为
+  `failed_final`；调用方 refetch 后以新 key 创建新 task。恢复已有 Git / checkpoint 证据不消耗预算且必须优先执行。
+  wire / snapshot 的 64 项上限只作损坏与兼容性护栏，不是重试策略。
+- 客户端断开只 detach 订阅，后台任务继续续租、计量和落盘，不切 `paused`、不提前 release。M1 本切片不提供
+  用户主动 pause/resume API；Phase 1 完整暂停 / 协商 / 恢复能力仍按 `writer-spec.md §7` 后续实现。
+- 幂等 key 的 scope 固定为 `chapter.generate`。同 key + 同 hash 尚在 `processing` 时返回
+  `request.idempotency_in_progress`；不同 key 争用同章活租约才返回 final `chapter.streaming_locked`。同 key 的
+  `failed_retryable` reclaim 若撞上旧 attempt 尚未释放的租约，必须保持 retryable，不能把该 key 改写为 final 423。
+  成功 replay 不重放
+  正文 chunk，而是返回只含 `progress(completed)` + `done(succeeded)` 的短 SSE，并从幂等快照恢复
+  `task_id / chapter_id / git_ref / chapter_revision / event_id / usage_event_ids`；前端随后 refetch 章节。
 
 #### POST `/api/v1/chapters/{chapter_id}/review`
 
@@ -1330,6 +1416,7 @@ const PROJECT_INITIAL_STATES: ReadonlyArray<ProjectStatus> = ['INSPIRATION', 'ON
  * - USER_REVIEW / APPROVED → REVIEWING 仅在编辑器 toggle "保存后重新提交审核" 开启时允许（见 ../../frontend/editor-and-author-mode.md）。
  * - BLOCKED → BACKLOG 由上游结构修复后系统将本章重新放入 backlog（架构 §5.4 文字约定）。
  * - DRAFTING 内部 `draft_substate`（streaming / paused / done）变化不算 status 转移，不在本表。
+ * - M1 `/generate` 失败 / 取消收敛到 DRAFTING.paused；同端点可启动新任务并切回 streaming，但不续传旧 chunk。
  */
 const ALLOWED_CHAPTER_TRANSITIONS: Readonly<Record<ChapterStatus, ReadonlyArray<ChapterStatus>>> = {
   BACKLOG: ['DRAFTING'],
@@ -1653,9 +1740,10 @@ interface ChapterRevertRequest {
 | `content_safety.revert_blocked` | 422 | 内容合规拦截（revert 回退含违禁词的历史版本；引导改选其他版本，#99） |
 | `quota.daily_token_limit_reached` | 429 | 用户日 token 软上限 100% 阻塞 |
 | `quota.project_monthly_cost_limit_reached` | 429 | 项目月成本上限 100% 阻塞 |
-| `llm.gateway_circuit_tripped` | 503 | provider 熔断或兜底失败 |
+| `llm.gateway_circuit_tripped` | 503 | provider 熔断、兜底失败，或 Writer task 的计量重试预算耗尽 |
 | `gitea.unavailable` | 503 | Gitea 不可用 |
 | `gitea.version_not_found` | 404 | 指定 commit 不存在 |
+| `system.dependency_unavailable` | 503 | 内部协调依赖暂不可用；对外只给抽象 dependency 分类，真实依赖写日志 |
 | `system.unknown` | 500 | 未预期异常 |
 
 ---

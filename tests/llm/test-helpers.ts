@@ -54,6 +54,8 @@ export function makeUsageTestStore(options?: { readonly failAppend?: boolean }):
     `${scope}:${userId}:${projectId ?? "-"}:${periodMonth}`;
 
   const usage: UsageRepository = {
+    listTaskUsage: (taskId, chapterId) =>
+      Promise.resolve(events.filter((event) => event.taskId === taskId && event.chapterId === chapterId)),
     appendUsageEvent: (input) => {
       if (options?.failAppend === true) return Promise.reject(new Error("ledger unavailable"));
       const record: LlmUsageEventRecord = {

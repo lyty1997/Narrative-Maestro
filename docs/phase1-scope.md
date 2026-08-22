@@ -347,7 +347,7 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 - [x] 字段级 PATCH 接口（结构化数据，行级乐观锁，`UPDATE WHERE revision = ?`，冲突返回 409 + 当前行）
 - [x] 章节正文走 git fast-forward + base SHA 校验（提交时带 base SHA，与最新不一致即 409）
 - [x] 章节作者编辑三层保护：L1 前端 localStorage（每 5 秒节流）+ L2 服务端 `draft_content_temp` 字段（静默 5 秒或 60 秒强制）+ L3 用户主动点"保存版本"才 git commit；详见 `frontend/editor-and-author-mode.md`
-- [x] `DRAFTING.streaming` 期间 Valkey 章节级短租约（`lock:chapter:{id}` EX 30 + 10s 滚动续期，唯一悲观锁场景）
+- [x] `DRAFTING.streaming` 期间 Valkey 章节级短租约（`nm:v1:lease:chapter-stream:{tenant_id}:{chapter_id}`，PX 30s + 10s 滚动续期，唯一悲观锁场景）
 - [x] 冲突 UI（弹窗对比对端最新状态，用户选保留哪份 / 接受对端 / 手动合并）
 - [x] EventStore 记录 `before_revision` / `after_revision`（事件示例：`chapter.metadata_updated` / `outline.node_updated` / `plotline.updated` / `rules.updated`）
 
@@ -371,7 +371,7 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 - [x] `ContentSafetyService`（普通服务，非 Agent）：核心黑名单 YAML（几十个最高敏感词：未成年人 X / 暴恐 / 政治敏感）+ 同步 `check()` 接口（Aho-Corasick，< 5ms）+ 命中位置返回
 - [x] L1 用户输入端：API middleware 调 check，4XX 拒绝 + toast + 输入框高亮回填
 - [x] L2 LLM 调用层：依赖各 provider 内置内容过滤（DeepSeek / Kimi / GLM 均有合规要求，国内模型过滤更严），由 `llm-gateway-spec §4.2` 统一错误码承接 + Director 转译
-- [x] L3 用户主动 commit：commit 前置 hook 调 check，拒绝 + 弹窗高亮命中段落 + `[定位] / [修改] / [申诉]`
+- [x] L3 正文 commit：Writer 自动 commit、用户 publish / revert 均在 Gitea 写前调 check；命中零 git 副作用，并按生成 / 编辑 / 历史回退语境返回不同稳定错误码
 - [x] L4 用户举报通道：章节阅读区"举报"按钮 → 邮件 + 运营审核队列
 - [x] TipTap 编辑器集成 `content-safety-warning` mark（红色波浪线 + tooltip 显示敏感词分级与类目）
 - [x] EventStore 记录 `content_safety.blocked` 事件（含 source / blocked_terms 摘要，不记完整原文）

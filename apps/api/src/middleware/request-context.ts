@@ -11,7 +11,7 @@
  */
 import { createMiddleware } from "hono/factory";
 
-import { createUuidV7 } from "@narrative-maestro/shared";
+import { createUuidV7, UuidSchema } from "@narrative-maestro/shared";
 
 import { rootLogger } from "../lib/logger.ts";
 import type { AppEnv, RequestContext } from "../types.ts";
@@ -22,7 +22,9 @@ const TRACE_HEADER = "X-Trace-Id";
 export const requestContext = createMiddleware<AppEnv>(async (c, next) => {
   const requestId = createUuidV7();
   const incomingTrace = c.req.header(TRACE_HEADER);
-  const traceId = incomingTrace !== undefined && incomingTrace.length > 0 ? incomingTrace : createUuidV7();
+  // SSE wire schema 要求 UUIDv7；不把任意外部 header 直接带入事件与 EventStore。
+  const parsedTrace = UuidSchema.safeParse(incomingTrace);
+  const traceId = parsedTrace.success ? parsedTrace.data : createUuidV7();
   // startedAt 用 Date（与 core RequestContext §3.1 一致）；算 duration_ms 时再取 getTime()。
   const ctx: RequestContext = { requestId, traceId, startedAt: new Date() };
   const logger = rootLogger.child({ request_id: requestId, trace_id: traceId });

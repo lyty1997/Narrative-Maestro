@@ -59,6 +59,7 @@ export const ERROR_CODES = [
   "llm.gateway_circuit_tripped",
   "gitea.unavailable",
   "gitea.version_not_found",
+  "system.dependency_unavailable",
   "system.unknown"
 ] as const;
 
@@ -106,6 +107,7 @@ export const ERROR_HTTP_STATUS: Readonly<Record<ErrorCode, number>> = {
   "llm.gateway_circuit_tripped": 503,
   "gitea.unavailable": 503,
   "gitea.version_not_found": 404,
+  "system.dependency_unavailable": 503,
   "system.unknown": 500
 };
 

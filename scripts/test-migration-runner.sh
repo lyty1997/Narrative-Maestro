@@ -201,6 +201,68 @@ psql_db "$ROUNDTRIP_DB" -c "DROP TABLE volumes;"
 psql_db "$ROUNDTRIP_DB" --single-transaction --file=- \
   < packages/core/migrations/0006_drop_redundant_volume_number_index.down.sql
 
+echo "▶ 验证 0007 Writer usage task/chapter 索引及回滚往返"
+psql_db "$ROUNDTRIP_DB" --single-transaction <<'SQL'
+CREATE TABLE llm_usage_events (
+  id uuid PRIMARY KEY,
+  tenant_id uuid NOT NULL,
+  task_id uuid NOT NULL,
+  chapter_id uuid NOT NULL,
+  occurred_at timestamptz NOT NULL
+);
+INSERT INTO llm_usage_events(id, tenant_id, task_id, chapter_id, occurred_at)
+VALUES (
+  '00000000-0000-7000-8000-000000000001',
+  '00000000-0000-7000-8000-000000000002',
+  '00000000-0000-7000-8000-000000000003',
+  '00000000-0000-7000-8000-000000000004',
+  '2026-01-01T00:00:00Z'
+);
+ANALYZE llm_usage_events;
+SQL
+psql_db "$ROUNDTRIP_DB" --single-transaction --file=- \
+  < packages/core/migrations/0007_llm_usage_task_chapter_index.sql
+index_state="$(
+  psql_db "$ROUNDTRIP_DB" -tAX -c \
+    "SELECT i.indisunique::text || '|' || string_agg(a.attname, ',' ORDER BY key.ordinality)
+       FROM pg_index i
+       JOIN pg_class c ON c.oid = i.indexrelid
+       CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS key(attnum, ordinality)
+       JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = key.attnum
+      WHERE c.oid = to_regclass('public.llm_usage_task_chapter_idx')
+      GROUP BY i.indisunique;"
+)"
+assert_equals "$index_state" "false|tenant_id,task_id,chapter_id,occurred_at,id" "0007 up 索引目录"
+usage_plan="$(
+  psql_db "$ROUNDTRIP_DB" -c \
+    "SET enable_seqscan = off;
+     EXPLAIN (COSTS OFF)
+     SELECT id FROM llm_usage_events
+      WHERE tenant_id = '00000000-0000-7000-8000-000000000002'::uuid
+        AND task_id = '00000000-0000-7000-8000-000000000003'::uuid
+        AND chapter_id = '00000000-0000-7000-8000-000000000004'::uuid
+      ORDER BY occurred_at, id;"
+)"
+assert_contains "$usage_plan" "llm_usage_task_chapter_idx" "0007 Writer usage EXPLAIN"
+
+psql_db "$ROUNDTRIP_DB" --single-transaction --file=- \
+  < packages/core/migrations/0007_llm_usage_task_chapter_index.down.sql
+index_state="$(
+  psql_db "$ROUNDTRIP_DB" -tAX -c \
+    "SELECT (to_regclass('public.llm_usage_task_chapter_idx') IS NOT NULL)::text;"
+)"
+assert_equals "$index_state" "false" "0007 down 删除索引"
+psql_db "$ROUNDTRIP_DB" --single-transaction --file=- \
+  < packages/core/migrations/0007_llm_usage_task_chapter_index.sql
+index_state="$(
+  psql_db "$ROUNDTRIP_DB" -tAX -c \
+    "SELECT (to_regclass('public.llm_usage_task_chapter_idx') IS NOT NULL)::text;"
+)"
+assert_equals "$index_state" "true" "0007 二次 up"
+psql_db "$ROUNDTRIP_DB" -c "DROP TABLE llm_usage_events;"
+psql_db "$ROUNDTRIP_DB" --single-transaction --file=- \
+  < packages/core/migrations/0007_llm_usage_task_chapter_index.down.sql
+
 echo "▶ 用真实 PostgreSQL 畸形账本验证查询失败必须阻断"
 psql_db "$BROKEN_DB" --single-transaction <<'SQL'
 CREATE SCHEMA nm_meta;
@@ -225,4 +287,4 @@ marker_exists="$(
 )"
 assert_equals "$marker_exists" "false" "账本失败后不得执行 migration"
 
-echo "✓ migration runner 隔离回归通过：empty/repeat/up/down/index-plan/safe-empty/query-failure"
+echo "✓ migration runner 隔离回归通过：empty/repeat/up/down/index-plan/writer-usage-index/safe-empty/query-failure"

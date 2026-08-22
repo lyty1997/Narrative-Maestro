@@ -59,4 +59,6 @@ export interface UsageDelta {
 export interface UsageRepository {
   appendUsageEvent(input: LlmUsageEventInput): Promise<LlmUsageEventRecord>;
   upsertMonthlyBucket(delta: UsageDelta): Promise<QuotaMonthlyBucketRecord>;
+  /** Writer 崩溃恢复按稳定 task identity 读取已提交的 append-only terminal usage 证据。 */
+  listTaskUsage(taskId: string, chapterId: ChapterId): Promise<readonly LlmUsageEventRecord[]>;
 }

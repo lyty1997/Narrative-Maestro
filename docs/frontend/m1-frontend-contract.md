@@ -261,7 +261,7 @@ Zustand 只存 UI 状态：当前侧栏折叠、当前打开的弹窗、当前�
 | `chapter.draft_revision_conflict` | 走编辑器多 tab 冲突弹窗，详见 `editor-and-author-mode.md`。 |
 | `chapter.git_ref_conflict` | 提示先查看最新版本 / diff，再重新发布。 |
 | `quota.*` | 阻塞新 LLM 操作，显示配额已达上限（日 token / 项目月成本）；M1 不跳 billing 页。 |
-| `llm.gateway_circuit_tripped` | 显示稍后重试；不自动循环调用。 |
+| `llm.gateway_circuit_tripped` | 普通熔断显示稍后重试且不自动循环；`params.scope='task'` 时先 refetch 章节，用户再次生成必须使用新幂等 key。 |
 
 ### 8.3 状态枚举处理
 

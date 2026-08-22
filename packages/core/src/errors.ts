@@ -230,3 +230,22 @@ export class IdempotencyStateTransitionError extends Error {
     this.name = "IdempotencyStateTransitionError";
   }
 }
+
+/**
+ * 允许长任务把“HTTP 已经是 200 后才确定的终态失败”冻结为专用业务快照。
+ *
+ * 普通 DomainError 仍由 UoW 投影成 HTTP error body；只有 Writer SSE 这类响应模式需要携带完整的
+ * terminal snapshot。responseBody 必须由调用方的确定性 wire mapper 产出，正文不得进入其中。
+ */
+export class IdempotencyFailureSnapshotError extends Error {
+  constructor(
+    readonly final: boolean,
+    readonly responseStatus: number,
+    readonly responseBody: unknown,
+    readonly errorCode: string,
+    cause?: unknown
+  ) {
+    super(`幂等操作以专用终态快照失败：${errorCode}`, cause === undefined ? undefined : { cause });
+    this.name = "IdempotencyFailureSnapshotError";
+  }
+}

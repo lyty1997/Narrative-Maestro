@@ -47,6 +47,9 @@ export interface CommitFileInput {
   readonly message: string;
   // commit author（committer 由实现固定为 narrative-maestro <noreply@nm.local>）。
   readonly author: CommitAuthor;
+  // Writer 自动提交必须显式携带任务开始时捕获的 file lastCommitSha（首发为 null）。属性缺省仅供既有
+  // publish/revert 路径沿用旧语义；一旦提供，adapter 必须在 content-hash 复用短路前先校验。
+  readonly expectedBaseGitRef?: string | null;
   // 目标分支，缺省 "main"。
   readonly branch?: string;
 }
@@ -64,10 +67,38 @@ export interface CommitFileResult {
   readonly previousContentLength: number | null;
 }
 
+export interface GitRequestOptions {
+  /** 仅任务执行层传入；浏览器断开不得传播到这里。 */
+  readonly executionSignal?: AbortSignal;
+}
+
 export interface GitContentStore {
   // 读单文件。命中返回 {content, blobSha, lastCommitSha}；文件不存在（404）返回 null（首次发布场景）；
   // 其余非 2xx / 网络失败抛错。ref = 分支名或 commit sha（如 "main"）。
-  getFile(gitRepoPath: string, filePath: string, ref: string): Promise<GetFileResult | null>;
+  getFile(
+    gitRepoPath: string,
+    filePath: string,
+    ref: string,
+    options?: Readonly<GitRequestOptions>
+  ): Promise<GetFileResult | null>;
   // 幂等提交单文件：内容未变则复用既有 commit（reused=true），否则新建/更新文件产生新 commit。
-  commitFile(input: Readonly<CommitFileInput>): Promise<CommitFileResult>;
+  commitFile(
+    input: Readonly<CommitFileInput>,
+    options?: Readonly<GitRequestOptions>
+  ): Promise<CommitFileResult>;
+}
+
+/** expected-base 不符或 GET→PUT/POST 窗口发生 blob/file 竞争；调用方映射为 chapter.git_ref_conflict。 */
+export class GitContentConflictError extends Error {
+  constructor(
+    readonly expectedBaseGitRef: string | null,
+    readonly actualBaseGitRef: string | null,
+    cause?: unknown
+  ) {
+    super(
+      `Gitea 章节文件基线冲突：expected=${expectedBaseGitRef ?? "<null>"}, actual=${actualBaseGitRef ?? "<null>"}`,
+      cause === undefined ? undefined : { cause }
+    );
+    this.name = "GitContentConflictError";
+  }
 }

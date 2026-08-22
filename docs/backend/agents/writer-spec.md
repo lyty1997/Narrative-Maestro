@@ -250,6 +250,21 @@ Writer 在流式生成过程中，应尽量避免：
 
 ## 7. 暂停、恢复与协商边界
 
+> **交付分层**：本章描述 Phase 1 完整能力。M1 首个 `/generate` 切片不提供用户主动 pause/resume
+> 端点：浏览器停止接收只 detach SSE；后台失败、任务级取消或租约丢失时收敛到
+> `DRAFTING.paused`，同一 `/generate` 端点只能启动新的 Writer 任务，不续传旧 chunk。用户主动暂停、
+> Director 协商与基于已生成片段的真正恢复留后续 Phase 1 切片，不能把 M1 的失败重试冒充为本章完整能力。
+
+M1 Writer 仍须遵守所有正文 commit 的 L3 内容安全门禁：terminal usage 落账后，先重验 streaming 租约并扫描
+完整聚合输出，扫描通过后在 Gitea 写入前再次验 owner，才按任务开始时的 expected base 提交。随机 owner token 不是 fencing token；迟到任务还必须
+由 Gitea base guard 与 PG revision CAS 拒绝。若 Gitea 已写而 PG 结果不明，只能用持久化 task identity、commit
+trailer、正文 hash 与 usage 证据恢复，不得重新调用模型后按“文本相似”猜测复用。
+
+进程 shutdown 属于任务级取消：同一 `AbortSignal` 必须贯穿 Context / 内容安全 / Gitea / Gateway，数据库阶段则以
+Writer 专用短语句上限保证有界返回。取消后仍须等待章节收敛到 `DRAFTING.paused`、租约 compare-and-release 完成及
+后台任务 settle；不得只停止 SSE 或只发信号后立即释放连接。若取消发生在 Git 请求已经发出、结果尚不确定的窗口，
+必须保留 same-key reclaim 所需的 checkpoint / trailer 证据并记为可恢复失败，不能假定 commit 未发生。
+
 ### 7.1 用户可随时暂停
 
 在流式写作过程中，用户应可随时暂停 Writer 的生成。暂停后，系统切回以 Director 为主的协商模式，用于处理：

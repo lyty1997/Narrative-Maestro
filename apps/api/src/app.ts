@@ -10,7 +10,13 @@
  */
 import { Hono } from "hono";
 
-import type { AuthService, ChapterService, ProjectService, RuleService } from "@narrative-maestro/core";
+import type {
+  AuthService,
+  ChapterService,
+  ProjectService,
+  RuleService,
+  WriterGenerationService
+} from "@narrative-maestro/core";
 
 import type { AppConfig } from "./config/env.ts";
 import { authBoundary } from "./middleware/auth-boundary.ts";
@@ -29,6 +35,7 @@ export interface AppDeps {
   readonly projectService: ProjectService;
   readonly chapterService: ChapterService;
   readonly ruleService: RuleService;
+  readonly writerGenerationService: WriterGenerationService;
   readonly config: Readonly<AppConfig>;
 }
 

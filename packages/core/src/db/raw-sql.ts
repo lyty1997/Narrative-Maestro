@@ -42,3 +42,14 @@ export async function setTenantSession(executor: SqlExecutor, ctx: Readonly<Tena
     sql`select set_config('app.tenant_id', ${ctx.tenantId}, true), set_config('app.user_id', ${ctx.userId}, true)`
   );
 }
+
+/**
+ * 为当前事务收紧单条 PostgreSQL 语句的执行上限。仅用 bind 参数调用 set_config，避免动态 SET 拼接。
+ * Writer shutdown 依赖该局部上限让无法由 Repository 直接 cancel 的在途语句有界返回。
+ */
+export async function setLocalStatementTimeout(executor: SqlExecutor, timeoutMs: number): Promise<void> {
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) {
+    throw new RangeError("transaction statementTimeoutMs 必须是正安全整数");
+  }
+  await executor.execute(sql`select set_config('statement_timeout', ${`${String(timeoutMs)}ms`}, true)`);
+}

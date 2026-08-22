@@ -151,13 +151,18 @@ describe("A.06 请求管线", () => {
     expect(body).toMatchObject({ error_code: "system.unknown", params: {} });
   });
 
-  it("trace_id：X-Trace-Id header 优先复用，缺失则后端兜底生成 UUIDv7", async () => {
+  it("trace_id：合法 X-Trace-Id 原样复用，缺失或非法时兜底生成 UUIDv7", async () => {
     const app = buildTestApp();
-    const withHeader = await app.request("/ok", { headers: { "X-Trace-Id": "client-trace-123" } });
+    const clientTrace = "00000000-0000-7000-8000-000000000123";
+    const withHeader = await app.request("/ok", { headers: { "X-Trace-Id": clientTrace } });
     const b1: unknown = await withHeader.json();
-    expect(b1).toMatchObject({ meta: { trace_id: "client-trace-123" } });
+    expect(b1).toMatchObject({ meta: { trace_id: clientTrace } });
     const without = await app.request("/ok");
     const b2: unknown = await without.json();
     expectUuidField(b2, "trace_id");
+    const invalid = await app.request("/ok", { headers: { "X-Trace-Id": "client-trace-123" } });
+    const b3: unknown = await invalid.json();
+    expectUuidField(b3, "trace_id");
+    expect(JSON.stringify(b3)).not.toContain("client-trace-123");
   });
 });

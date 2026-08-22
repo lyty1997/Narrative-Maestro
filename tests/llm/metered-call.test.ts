@@ -76,6 +76,8 @@ function makeUsageStore(): {
     `${scope}:${userId}:${projectId ?? "-"}:${periodMonth}`;
 
   const usage: UsageRepository = {
+    listTaskUsage: (taskId, chapterId) =>
+      Promise.resolve(events.filter((event) => event.taskId === taskId && event.chapterId === chapterId)),
     appendUsageEvent: (input) => {
       const record: LlmUsageEventRecord = {
         id: nextId(),
@@ -177,7 +179,7 @@ const baseInput: MeteredLlmCallInput = {
     providerId: MOCK_PROVIDER_ID
   },
   messages: [{ role: "user", content: "写第一章" }],
-  budgetTokens: 8000,
+  maxOutputTokens: 8000,
   traceId: "trace-1"
 };
 

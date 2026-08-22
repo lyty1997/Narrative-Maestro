@@ -12,7 +12,10 @@ import {
   type WriterSseChunk
 } from "@narrative-maestro/shared";
 
+import type { WriterGenerationEvent, WriterTerminalOutcome } from "@narrative-maestro/core";
 import type { LlmGatewayError, LlmGatewayStreamEvent } from "@narrative-maestro/llm";
+
+import { writerTerminalErrorPayload } from "./writer-terminal-mapper.ts";
 
 export interface WriterSseMapperContext {
   readonly traceId: UUIDv7;
@@ -68,6 +71,53 @@ export class WriterSseMapper {
     }
   }
 
+  fromWriterEvent(event: Readonly<WriterGenerationEvent>): readonly WriterSseChunk[] {
+    this.#assertTaskId(event.taskId);
+    switch (event.type) {
+      case "content":
+        return [this.#next("content", { text: event.text, content_offset: event.contentOffset })];
+      case "thinking":
+        return [this.#next("thinking", { text: event.text, redacted: event.redacted })];
+      case "progress":
+        return [
+          this.#next("progress", {
+            stage: event.stage,
+            ...(event.percent === undefined ? {} : { percent: event.percent }),
+            ...(event.messageKey === undefined ? {} : { message_key: event.messageKey })
+          })
+        ];
+      case "usage": {
+        const chunk = this.#next("usage", {
+          call_id: event.attempt.callId,
+          usage_event_id: event.attempt.usageEventId,
+          attempt_no: event.attempt.attemptNo,
+          attempt_status: event.attempt.attemptStatus,
+          provider: event.attempt.providerFamily,
+          model_used: event.attempt.modelUsed,
+          input_tokens: event.attempt.inputTokens,
+          output_tokens: event.attempt.outputTokens,
+          cache_hit_tokens: event.attempt.cacheHitTokens,
+          cache_creation_tokens: event.attempt.cacheCreationTokens,
+          cost_microunits: event.attempt.costMicrounits,
+          currency: event.attempt.currency
+        });
+        this.#usageEventIds.push(event.attempt.usageEventId);
+        if (event.attempt.attemptStatus === "succeeded") this.#hasSucceededUsage = true;
+        return [chunk];
+      }
+      case "terminal":
+        return this.#terminal(event.outcome, false);
+    }
+  }
+
+  /** 幂等终态重放不重放正文 / usage；只发 completed + error? + done。 */
+  replayTerminal(outcome: Readonly<WriterTerminalOutcome>): readonly WriterSseChunk[] {
+    this.#assertTaskId(outcome.taskId);
+    if (this.#state !== "open") throw new Error("Writer SSE 终态只能重放一次");
+    const completed = this.#next("progress", { stage: "completed" });
+    return [completed, ...this.#terminal(outcome, true)];
+  }
+
   error(payload: Readonly<WriterErrorPayload>): WriterSseChunk {
     if (this.#state !== "open") throw new Error("Writer SSE error 必须且只能发送一次");
     const chunk = this.#next("error", payload);
@@ -84,6 +134,52 @@ export class WriterSseMapper {
   }
 
   done(payload: Readonly<WriterDonePayload>): WriterSseChunk {
+    return this.#done(payload, false);
+  }
+
+  #terminal(outcome: Readonly<WriterTerminalOutcome>, isReplay: boolean): readonly WriterSseChunk[] {
+    switch (outcome.completionStatus) {
+      case "succeeded":
+        return [
+          this.#done(
+            {
+              completion_status: "succeeded",
+              chapter_id: outcome.chapterId,
+              git_ref: outcome.gitRef,
+              chapter_revision: outcome.chapterRevision,
+              event_id: outcome.eventId,
+              usage_event_ids: [...outcome.usageEventIds]
+            },
+            isReplay
+          )
+        ];
+      case "failed":
+        return [
+          this.error(writerTerminalErrorPayload(outcome)),
+          this.#done(
+            {
+              completion_status: "failed",
+              chapter_id: outcome.chapterId,
+              usage_event_ids: [...outcome.usageEventIds]
+            },
+            isReplay
+          )
+        ];
+      case "cancelled":
+        return [
+          this.#done(
+            {
+              completion_status: "cancelled",
+              chapter_id: outcome.chapterId,
+              usage_event_ids: [...outcome.usageEventIds]
+            },
+            isReplay
+          )
+        ];
+    }
+  }
+
+  #done(payload: Readonly<WriterDonePayload>, allowUnseenUsage: boolean): WriterSseChunk {
     if (this.#state === "done_sent") throw new Error("Writer SSE done 必须且只能发送一次");
     if (payload.completion_status === "failed" && this.#state !== "error_sent") {
       throw new Error("Writer SSE done.failed 前必须发送 error");
@@ -91,19 +187,25 @@ export class WriterSseMapper {
     if (this.#state === "error_sent" && payload.completion_status !== "failed") {
       throw new Error("Writer SSE error 后的 done 必须标记 failed");
     }
-    if (payload.completion_status === "succeeded" && !this.#hasSucceededUsage) {
+    if (payload.completion_status === "succeeded" && !allowUnseenUsage && !this.#hasSucceededUsage) {
       throw new Error("Writer SSE done.succeeded 前必须发送 succeeded usage");
     }
     const payloadUsageEventIds = payload.usage_event_ids ?? [];
+    const unseenPrefixLength = payloadUsageEventIds.length - this.#usageEventIds.length;
     if (
-      payloadUsageEventIds.length !== this.#usageEventIds.length ||
-      payloadUsageEventIds.some((id, index) => id !== this.#usageEventIds[index])
+      !allowUnseenUsage &&
+      (unseenPrefixLength < 0 ||
+        this.#usageEventIds.some((id, index) => id !== payloadUsageEventIds[unseenPrefixLength + index]))
     ) {
-      throw new Error("Writer SSE done.usage_event_ids 必须与已发送 usage 顺序一致");
+      throw new Error("Writer SSE done.usage_event_ids 必须以已发送 usage 作为有序后缀");
     }
     const chunk = this.#next("done", payload);
     this.#state = "done_sent";
     return chunk;
+  }
+
+  #assertTaskId(taskId: UUIDv7): void {
+    if (taskId !== this.#ctx.taskId) throw new Error("Writer event.task_id 与 SSE request task_id 不一致");
   }
 
   #next(type: WriterSseChunk["type"], payload: unknown): WriterSseChunk {

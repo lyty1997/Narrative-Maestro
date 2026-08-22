@@ -80,7 +80,12 @@ describe("PostgreSQL text/jsonb wire 边界（#86）", () => {
       }).success
     ).toBe(false);
     expect(
-      ChapterGenerateRequestSchema.safeParse({ chapter_revision: 1, model_override: "坏\u0000模型" }).success
+      ChapterGenerateRequestSchema.safeParse({
+        chapter_revision: 1,
+        rule_id: UUID,
+        rule_revision: 1,
+        model_override: "坏\u0000模型"
+      }).success
     ).toBe(false);
     expect(
       ChapterPublishRequestSchema.safeParse({

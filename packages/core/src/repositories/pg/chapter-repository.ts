@@ -8,7 +8,7 @@
  * ChapterRepository 的 PG 实现（§6.3）。状态迁移合法性由 service 先校验，本层只做带乐观锁的原子写。
  * 三类乐观锁：updateChapterStatus 用主行 revision；saveDraft 用 draft_revision；publishGitRef 同条 UPDATE 校验三把锁。
  */
-import { and, asc, eq, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, isNotNull, isNull, lt, sql } from "drizzle-orm";
 import { z } from "zod";
 
 import type { ChapterId, ProjectId } from "../../context.ts";
@@ -23,6 +23,7 @@ import type {
   ChapterRepository,
   ChapterRevertInput,
   ChapterStatusTransition,
+  ChapterWriterStateTransition,
   ClearPublishedDraftIfCurrentInput,
   DraftSaveInput,
   DraftSaveResult,
@@ -75,6 +76,31 @@ export class PgChapterRepository implements ChapterRepository {
   async findChapterById(chapterId: ChapterId): Promise<ChapterRecord | null> {
     const rows = await this.tx.select().from(chapters).where(eq(chapters.id, chapterId)).limit(1);
     return rows[0] ?? null;
+  }
+
+  async findRecentPublishedBefore(input: {
+    projectId: ProjectId;
+    volumeId: string;
+    chapterNumber: number;
+    limit: number;
+  }): Promise<readonly ChapterRecord[]> {
+    if (!Number.isSafeInteger(input.limit) || input.limit < 1) {
+      throw new Error(`findRecentPublishedBefore limit 非法：${String(input.limit)}`);
+    }
+    return this.tx
+      .select()
+      .from(chapters)
+      .where(
+        and(
+          eq(chapters.projectId, input.projectId),
+          eq(chapters.volumeId, input.volumeId),
+          lt(chapters.chapterNumber, input.chapterNumber),
+          isNotNull(chapters.gitRef),
+          isNull(chapters.deletedAt)
+        )
+      )
+      .orderBy(desc(chapters.chapterNumber), asc(chapters.id))
+      .limit(input.limit);
   }
 
   async insertChapter(input: ChapterInsert): Promise<ChapterRecord> {
@@ -263,6 +289,36 @@ export class PgChapterRepository implements ChapterRepository {
         and(
           eq(chapters.id, input.chapterId),
           eq(chapters.revision, input.expectedRevision),
+          isNull(chapters.deletedAt)
+        )
+      )
+      .returning();
+    return rows[0] ?? null;
+  }
+
+  async transitionWriterState(input: ChapterWriterStateTransition): Promise<ChapterRecord | null> {
+    const fromSubstate =
+      input.fromDraftSubstate === null
+        ? isNull(chapters.draftSubstate)
+        : eq(chapters.draftSubstate, input.fromDraftSubstate);
+    const expectedGitRef =
+      input.expectedGitRef === null ? isNull(chapters.gitRef) : eq(chapters.gitRef, input.expectedGitRef);
+    const rows = await this.tx
+      .update(chapters)
+      .set({
+        status: input.toStatus,
+        draftSubstate: input.toDraftSubstate,
+        ...(input.gitRef === undefined ? {} : { gitRef: input.gitRef }),
+        revision: sql`${chapters.revision} + 1`,
+        updatedAt: new Date()
+      })
+      .where(
+        and(
+          eq(chapters.id, input.chapterId),
+          eq(chapters.status, input.fromStatus),
+          fromSubstate,
+          eq(chapters.revision, input.expectedRevision),
+          expectedGitRef,
           isNull(chapters.deletedAt)
         )
       )

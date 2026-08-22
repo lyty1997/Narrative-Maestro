@@ -29,7 +29,7 @@ import type { TenantRepository } from "../repositories/tenant-repository.ts";
 import type { UsageRepository } from "../repositories/usage-repository.ts";
 import type { VolumeRepository } from "../repositories/volume-repository.ts";
 import type { DbClient } from "./client.ts";
-import { setTenantSession } from "./raw-sql.ts";
+import { setLocalStatementTimeout, setTenantSession } from "./raw-sql.ts";
 import * as schema from "./schema.ts";
 
 // 绑定到单一事务 + RLS ctx 的 Repository 工厂（§5.2）。
@@ -59,8 +59,17 @@ export interface SystemDb {
 export type TenantTransactionFn<T> = (tx: TenantDb) => Promise<T>;
 export type SystemTransactionFn<T> = (tx: SystemDb) => Promise<T>;
 
-// withTenantTransaction（§5.1）：开事务 → SET LOCAL RLS → 建 TenantDb → commit/rollback。
-export type WithTenantTransaction = <T>(ctx: TenantContext, fn: TenantTransactionFn<T>) => Promise<T>;
+export interface TenantTransactionOptions {
+  /** 当前 tenant transaction 的单条 SQL 上限；省略时沿用 app pool 的全局 statement_timeout。 */
+  readonly statementTimeoutMs?: number;
+}
+
+// withTenantTransaction（§5.1）：开事务 → 可选收紧 statement_timeout → SET LOCAL RLS → 建 TenantDb → commit/rollback。
+export type WithTenantTransaction = <T>(
+  ctx: TenantContext,
+  fn: TenantTransactionFn<T>,
+  options?: Readonly<TenantTransactionOptions>
+) => Promise<T>;
 
 // withSystemTransaction（§5.3）。
 export type WithSystemTransaction = <T>(fn: SystemTransactionFn<T>) => Promise<T>;
@@ -93,6 +102,10 @@ export type IdempotentUowFn<T, E = undefined> = (tx: TenantDb, effect: E) => Pro
 // （status 语义 / 资源标识 / 快照序列化器）。T = 业务回调返回的 domain 结果。
 export interface IdempotentUowOptionsBase<T> extends CommandContext {
   requestHash: string;
+  /** 当前 operation 的所有 tenant transaction 局部选项；Writer 用它保证 shutdown 有界收敛。 */
+  transactionOptions?: Readonly<TenantTransactionOptions>;
+  // 覆盖单次 operation 的 processing TTL；Writer 流式任务按契约使用 60 分钟，其余沿用 helper 缺省值。
+  processingTtlMs?: number;
   // 历史规范化兼容值；只能由 service 从同一 domain command 的等价旧表示计算，不能用来放宽业务差异。
   compatibleRequestHashes?: readonly string[];
   // 业务成功语义状态：资源新建=201 / 其余=200。写入幂等表 response_status；apps/api replay 时复用（meta 仍用当次请求）。
@@ -207,8 +220,11 @@ export function createPgTransactions(deps: Readonly<PgTransactionDeps>): PgTrans
   const appDb = drizzle(deps.client.app, { schema });
   const systemDb = drizzle(deps.client.system, { schema });
 
-  const withTenantTransaction: WithTenantTransaction = (ctx, fn) =>
+  const withTenantTransaction: WithTenantTransaction = (ctx, fn, options) =>
     appDb.transaction(async (tx) => {
+      if (options?.statementTimeoutMs !== undefined) {
+        await setLocalStatementTimeout(tx, options.statementTimeoutMs);
+      }
       await setTenantSession(tx, ctx);
       return fn(deps.buildTenantDb(tx));
     });

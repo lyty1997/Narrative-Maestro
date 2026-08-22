@@ -3348,3 +3348,271 @@ code review（max-effort 四视角并行 Workflow：契约一致性 / 幂等并�
 **本地验证**：使用官方 npm registry 刷新并以 `pnpm install --frozen-lockfile` 复核锁文件可重现；`pnpm list ... --recursive` 确认依赖图只解析五个安全版本。沙箱外 `pnpm verify` 全绿（33 files passed + 1 skipped；410 tests passed + 1 skipped，skip 为真 DeepSeek key smoke），`pnpm test:integration` 全绿（11 files / 216 tests），API TypeScript 与 Next.js production build 通过，`git diff --check` 通过。集成测试首次在沙箱内因回环监听被拒绝报 `listen EPERM 127.0.0.1`，按失败处理规则在沙箱外完整重跑后通过。
 
 **边界 / 后续验收**：仅修改依赖 manifests、lockfile 与进度台账，不改变产品范围、架构、公开接口、状态机、数据模型、错误码或运行时业务语义；不接触生产数据、真实账户、隐私或资金。GitHub OSV 审计、数据库矩阵、合并后默认分支告警清零及 `main → dev` 正向同步由本次 PR 发布流程继续验收。
+
+### 2026-08-20 | #72 / #101–#103 设计与依赖记录纠偏（已确认）
+
+**背景**：远端 `main` / `dev` 已同在 `af5839ca2584`。复核 #72、#101–#103 与最新代码 / migration 后，发现
+tracker 基线陈旧、#101 把生产启用门禁写成 mock 纵切硬 blocker、#102 把尚无表 / Repository 的上下文来源写成
+已建、#103 把随机 UUID owner token 误称 fencing token，且 Valkey 淘汰、Writer 失败收敛、SSE 错误面与
+`budgetTokens` 输入 / 输出双重语义互相冲突。
+
+**已确认设计基线**：
+
+- #102 以 active Rule 非空细纲作为 Writer M1 唯一必须项；默认卷目标字段虽可读，但当前没有更新写链且创建值为空，
+  因此只在真实非空时装配，空值记 `items_unavailable:missing_source` 而不让纵切永久失败。plotline、角色、世界规则、
+  Arc、伏笔缺数据地基时进入 `items_unavailable`，不得造空内容。Orchestrator 通过注入式 source port 取数并拥有
+  最终确定性 `messages` 序列化；metadata 冻结 Chapter / Rule revision 与 base git ref，Writer 在 HTTP 200 前以
+  单个 PG 事务复核该快照后才进入 streaming，避免 Rule 并发 PATCH 造成校验 / prompt 混版。Writer M1 的
+  `rule_id + rule_revision` 同时必填，自动解析留后续，避免同一幂等键重试时绑定到另一版 Rule。
+- Gateway 新增纯 `planCall()`，把 `input_budget_tokens` 与 `max_output_tokens` 分开；现有代码
+  `budgetTokens` 后续统一改名为 `maxOutputTokens`，provider 只消费输出上限。
+- #101 的 M1 不提供用户 pause/resume 或 chunk replay；浏览器断开只 detach，后台继续。成功在 terminal usage、
+  L3 内容扫描、expected-base Gitea commit 与最终 PG/EventStore 收敛后进入 REVIEWING；流内失败 / 取消 / 租约丢失
+  进入 `DRAFTING.paused`。Gitea 已成功但 PG 结果不明时，只能以持久化 task identity、commit trailer、正文 hash 与
+  usage 证据精确恢复，不能重新生成后猜测复用；L3 命中使用 SSE 专用
+  `content_safety.generated_blocked`，避免复用 publish 文案误导用户编辑尚未落盘的正文。
+  新 key 恢复 orphan streaming 前还必须确认 Gitea file ref 未越过 PG git_ref；若旧任务可能已 commit，则保持原状态，
+  交旧同 key 恢复 / #37 对账，不能先推进 revision 破坏恢复证据。
+  同 key processing 与不同 key 租约争用分别返回幂等冲突 / 423；成功 replay 只发 terminal 短 SSE。进程崩溃遗留的
+  orphan streaming 只能在新任务取得已过期租约后审计恢复。
+- #103 key 固定 `nm:v1:lease:chapter-stream:{tenant_id}:{chapter_id}`，UUIDv7 是 owner token；NX/PX 30s、
+  10s 续租、Lua compare-and-PEXPIRE/DEL。租约 fail-closed，HTTP 用抽象
+  `system.dependency_unavailable(503)`；共享 Valkey 采用 `noeviction`，临时 key 仍带 TTL；PG revision 与 Gitea
+  base SHA 才是最终写护栏。
+- 依赖收敛为：#72 → #101 → #102/#103；#101 的编码硬 blocker 只有 #102/#103，#17 真 key smoke 与 #38 quota
+  预检是生产启用门禁。#103 同时向下解锁 #38 与 #32 的共享 Valkey client，三处不得各建连接。
+
+**确认记录**：用户于 2026-08-20 明确回复“确认 #72/#101–#103 设计与依赖纠偏”。上述新增错误码 / SSE union、
+事件载荷、状态收敛与依赖边界的设计门禁已解除，可按 #102 / #103 → #101 的顺序进入后续实现与独立验收。
+
+**边界**：本轮只修改设计真相源与 issue 记录，不修改 TypeScript、migration、依赖或运行时配置；设计确认不代表实现完成，
+#72、#101–#103 在各自代码、测试、证据与合并 DoD 完成前继续保持开放。
+
+### 2026-08-20 | #102 Writer 最小确定性上下文装配实现
+
+**完成内容**：新增纯 core `ContextOrchestrator` 与注入式 `ContextSourcePort`，按已确认的 Layer A 基线装配
+Writer `messages`、结构化 bundle、source snapshot、token 估算和缓存诊断。active Rule 的非空细纲是唯一必需内容；
+卷目标、Rule JSON 扩展与近期章节均只在真实非空时注入，缺源、尚未持久化、不适用和预算丢弃分别记录，禁止以空内容
+伪装可用。消息顺序、换行、JSON 序列化、哈希与 fingerprint 均确定；task id、时间戳和 trace 不进入 prompt。
+Rule 归属 / active / revision、Project / Chapter / Volume 归属及近期章节来源不一致均 fail-loud，Gitea 稳定错误原样传播。
+
+**Gateway 契约纠偏**：共享层新增 transport-neutral `LlmMessage`；Gateway 增加纯 `planCall()`，分别返回模型、
+`inputBudgetTokens`、`maxOutputTokens` 与 context window。旧的双义 `budgetTokens` 已从 provider / metered call 路径移除，
+DeepSeek 只把 `maxOutputTokens` 映射为 `max_tokens`；外呼前校验输入估算与输出上限未越过 context window。
+
+**验证**：Context Orchestrator 定向套件 13 tests 通过，覆盖确定性、stable / dynamic hash 分层、空细纲、预算丢弃、
+首章、Rule 缺失 / 归属 / revision 冲突、Gitea 失败与来源不一致反例；V8 覆盖率为 statements 92.90%、
+branches 90.16%、functions 97.05%、lines 92.59%。`pnpm verify` 全绿（34 files passed + 1 skipped；
+425 tests passed + 1 skipped，skip 为真实 DeepSeek key smoke）；沙箱外连接本机 PostgreSQL / Gitea 的
+`pnpm test:db` 全绿（11 files / 183 tests）；`git diff --check` 通过。
+
+**边界 / 交接**：本切片不新增 migration、公开 HTTP route、章节状态或错误码枚举，不实现尚无表 / Repository 的
+plotline、角色、世界规则、Arc 与伏笔，也不调用真实 LLM。生产 PG / Gitea source adapter、租约，以及 HTTP 200 前的
+单事务 snapshot 复核仍由 #101 在消费该接口时接线；#102 在提交、PR、合并与 issue 关闭证据完成前保持开放。
+
+### 2026-08-20 | #102 review P1：补齐 TenantContext / RLS 来源契约
+
+**复核结论**：review 指出的缺陷属实。原 `ContextOrchestrator.assemble(request)` 与
+`ContextSourcePort.loadWriterContext(input)` 均未携带请求级 `TenantContext`；按 API 组合根复用无状态单例
+service / adapter 的既有模式，生产 adapter 无法在类型契约内调用 `withTenantTransaction(ctx, ...)` 设置
+`app.tenant_id / app.user_id`，只能诉诸未声明的请求闭包或绕过 RLS，存在并发租户隔离风险。
+
+**修复**：将 `TenantContext` 作为 `assemble(ctx, request)` 与 `loadWriterContext(ctx, input)` 的显式首参并原样
+贯穿；真相源和关联 Agent / 实施计划示例同步声明 ctx 来自服务端 auth boundary，不进入 wire DTO、prompt、hash 或
+诊断 metadata，单例 adapter 禁止保存请求租户状态。新增回归测试验证两个不同租户调用均把各自 ctx 原引用交给
+source port，且租户 / 用户标识不改变 messages 与 cache hashes。生产 PG / Gitea adapter 仍按 #101 接线。
+
+**验证**：Context Orchestrator 定向套件 14 / 14 通过；沙箱外 `pnpm verify` 全绿（34 files passed + 1 skipped；
+426 tests passed + 1 skipped，skip 为真实 DeepSeek key smoke）。
+
+### 2026-08-20 | #103 共享 Valkey client 与 Writer streaming 短租约实现
+
+**完成内容**：在 core 新增唯一共享 Valkey adapter，以 Zod 强校验 `VALKEY_URL`，组合根只建立一个连接并仅暴露
+`PING`、`SET NX PX` 与 Lua `EVAL`。client 禁用断线命令排队，连接错误响亮记录并广播给在途任务；每次故障递增
+connection epoch，重连只允许新任务继续，旧任务永久 fail-closed。命令与关闭均有 5s 上限；关闭超时强制销毁
+socket，API container 先停止并等待租约续租任务，再完整释放 Valkey / PostgreSQL，启动中途失败也汇总并清理已建连接。
+
+**租约语义**：章节 key 固定为 `nm:v1:lease:chapter-stream:{tenant_id}:{chapter_id}`，owner token 使用 UUIDv7，
+但明确不把它宣称为 fencing token。acquire 使用 `SET NX PX 30000`；renew / owner check / release 分别通过单条 Lua
+完成 compare-and-PEXPIRE / compare / compare-and-DEL，release 可重复且不会删除后继 owner。续租以 10s 单次 timer
+串行调度，上一轮未 settle 时绝不重入；断线、epoch 变化、失去 owner 或 service 关闭都会停止并清理 timer / Promise。
+最终防迟到覆盖仍由 #101 的 PostgreSQL revision CAS 与 Gitea expected-base 承担。
+
+**部署与测试护栏**：开发 Compose 将共享 Valkey 固定为 `maxmemory=96mb`、`maxmemory-policy=noeviction`，容器内存与
+memory+swap 上限同为 160mb；新增配置断言、mock adapter / lease 单测和真实 Valkey 串行矩阵。真实矩阵覆盖 PING、
+租约竞争与租户 / 章节隔离、TTL 续租、非 owner、迟到 release、TTL 回收、幂等关闭，并精确终止新建测试 client，
+验证真实 error event、epoch 递增、旧任务失效和仅新任务可在重连后继续。CI database job 在 PG 矩阵前执行该矩阵。
+
+**本地验证**：`pnpm install --frozen-lockfile`、Compose 配置校验与服务健康等待通过；定向套件 3 files / 21 tests、
+真实 Valkey 1 file / 7 tests、`pnpm verify` 36 files passed + 1 skipped / 443 tests passed + 1 skipped、
+`pnpm test:integration` 11 files / 216 tests、`pnpm test:db` 11 files / 183 tests、API / Web production build 以及
+runtime smoke（API 12 requests、Web 8 requests，均 0 failed）全部通过。生产构建与完整校验首次在沙箱内分别因
+嵌套 TypeScript 输出捕获和已知 `spawnSync git EPERM` 环境限制失败，沙箱外原命令完整重跑后通过。
+
+**边界 / 交接**：本切片不实现 #101 的 Writer route / SSE、PG / Gitea 最终写入，不提前实现 #38 quota 或 #32
+`/readyz`；只提供三者复用的连接与租约地基。不新增 migration、公开 HTTP 接口、状态机或错误码。当前改动直接位于
+`dev`，尚未提交、推送或关闭 issue；远端 CI 与 #103 关闭证据留待发布动作完成后验收。
+
+### 2026-08-20 | #103 review P1：将 Valkey 新文件纳入待提交补丁
+
+**复核结论**：review 指出的缺陷属实。Valkey adapter、章节短租约 service、单元 / 真实服务测试、专用 Vitest 配置与
+测试脚本虽然存在于本地工作区，但仍是 Git 未跟踪文件；因此 tracked diff 引用了无法随补丁进入干净检出的模块和命令。
+
+**修复**：将上述 8 个 #103 新文件显式加入 Git 索引，其中 `scripts/test-valkey.sh` 保留 `100755` 执行位。此修复仅补齐
+待提交补丁边界，不改变已确认的租约设计、运行时语义或既有源码内容；仍未提交、推送或关闭 issue。
+
+**验证**：`git diff HEAD --name-status` 将 8 个文件全部报告为 `A`，`git diff HEAD --check`、`pnpm typecheck` 与
+`pnpm check:docs` 通过；真实 `pnpm test:valkey` 在取得 Docker socket 权限后 1 file / 7 tests 全部通过。
+
+### 2026-08-20 | #101 Writer `/generate` 最小纵切实现
+
+**完成内容**：新增 `POST /api/v1/chapters/{chapter_id}/generate` 与 Writer SSE 映射，显式校验 session、CSRF、
+`Accept: text/event-stream`、幂等键及固定 `rule_id + rule_revision`。生产组合根以请求级 `TenantContext` 装配
+Context Orchestrator、PostgreSQL Repository、共享 Valkey 章节租约、LLM Gateway、L3 内容安全与 Gitea；mock provider
+仅允许非生产环境使用，生产真实 provider 仍受 #17 / #38 门禁约束。服务关闭会先停止 Writer、撤销在途生成并释放租约，
+再等待 HTTP 与容器资源排空，避免长连接阻塞优雅停机。
+
+**并发与恢复护栏**：任务 identity 与幂等终态快照保留 60 分钟；同 key processing 返回幂等冲突，不同 key 租约争用
+返回 423。Writer 在返回 HTTP 200 前以单个租户事务复核 Chapter / Rule / Gitea base snapshot，生成成功后依次校验
+terminal usage、执行 L3 扫描、以 expected-base 提交 Gitea，再用 PostgreSQL revision CAS 收敛到 REVIEWING 并追加事件。
+新 key 只在取得过期租约后审计 orphan streaming；若 Gitea 已前进则保持原状态。Gitea 已提交但最终 PG CAS 失败会保留
+`failed_retryable` 终态及正文 hash、commit trailer、usage 证据，只有原同 key / task 的精确恢复可以完成收敛，禁止重生成
+猜测复用或迟到 holder 覆盖后继提交。provider、内容安全、续租 owner 丢失和服务关闭分别按既定错误面收敛到
+`DRAFTING.paused`。
+
+**测试证据**：`pnpm verify` 全绿（37 files passed + 1 skipped；449 tests passed + 1 skipped，skip 为真实
+DeepSeek key smoke）；真实 PostgreSQL / Gitea 的 `pnpm test:db` 全绿（13 files / 199 tests），覆盖完整 mock 纵切、
+上下文与 Rule race、同 / 异 key 竞争、Valkey 故障、provider 失败、续租丢失、停机取消、orphan 审计、Gitea
+expected-base 冲突及 Gitea 后 PG 冲突精确恢复；真实 `pnpm test:valkey` 全绿（1 file / 7 tests）。API / Web
+production build 通过，`pnpm typecheck`、ESLint、Prettier、文档链接与裸 NUL 检查均包含在完整门禁中。
+
+**边界 / 交接**：M1 不提供用户 pause / resume、chunk replay 或真实模型调用；浏览器断开只 detach，后台任务继续。
+本轮不新增 migration。改动当前直接位于 `dev` 工作区，尚未提交、推送或关闭 #101；远端 CI 与 issue 关闭证据留待
+后续发布动作完成后验收。
+
+### 2026-08-20 | #101 review：Writer 恢复、计量、取消与 Git 冲突加固
+
+**复核结论**：8 条 review finding 均属实且现已全部修复。其中 7 条不改变既有范围或数据模型，直接按现行契约修复：Writer runtime
+持续保留已落账 usage id，任何 post-stream fallback 都不再丢失计量引用；同 task / 同 key reclaim 会加载并校验全部
+usage journal，成功终态、幂等快照与 `llm.stream_completed` 统一聚合全部 id / 成本 / 币种。live SSE mapper 允许终态携带
+前一连接已发送的有序 usage 前缀，同时仍要求本连接已发送 ledger 是精确有序后缀；wire 上限与 terminal snapshot 对齐为
+64。服务在不可逆 Git write 的最后一刻重查 abort signal，避免 provider 已返回后才发生的 shutdown 继续提交。显式
+`model_override` 不受支持时在建连前稳定返回 400 `request.validation_failed`。
+
+**冲突修复**：章节 Git 冲突构造器改为显式接收真正参与比较的 expected / actual ref，orphan recovery、恢复校验与最终
+PG CAS 不再从同一 Chapter 快照伪造相等值；流内 Gitea race 的错误参数补齐 `chapter_id`。Gitea contents 写入收到
+409 / 422 后重新读取文件，把竞争后的最新 `lastCommitSha` 交给 Writer，重读失败则保留依赖失败而不报告陈旧 SHA。
+
+**无变化正文恢复**：用户确认采用 EventStore 检查点方案后，API、EventStore 与事务真相源新增
+`writer.output_prepared`：Writer 在 terminal usage 落账、commit 级内容安全通过并再次确认租约所有权后，以独立短事务
+只持久化 task / chapter / base ref、正文 SHA-256、final call 与有序 usage ids，不保存正文。若 Git 因正文未变化复用旧
+SHA，而最终 PG 事务失败，同 key reclaim 只有在 task start、当前 file ref / 正文 hash 与完整 usage journal 全部精确匹配
+且证据唯一时才复用旧 SHA 完成最终事务，不再调用 provider；缺失检查点或 hash 不同仍按正常重试执行，歧义 / 损坏证据
+fail closed。检查点提交后到 Git 调用前仍重检取消信号。
+
+**回归证据**：新增或强化 final snapshot 失败仍保留 usage、同 key 两次计费完整聚合、provider 已完成后的 shutdown
+竞态、unsupported override、orphan / stream Git 冲突参数、Gitea race 二次读取、17 条 usage 的 wire 映射，以及正文
+无变化、最终 PG CAS 失败后凭检查点恢复且 provider / Git 均只调用一次的真实 PG 用例。定向非 DB 套件 2 files / 42 tests
+全绿；真实 PostgreSQL / Gitea `pnpm test:db` 13 files / 204 tests 全绿；沙箱外
+`pnpm verify` 全绿（37 files passed + 1 skipped；449 tests passed + 1 skipped）。沙箱内第一次完整门禁仅因已知的
+`spawnSync git EPERM` 中断，按工具故障规则原命令外移后通过。
+
+### 2026-08-20 | #101 review：Writer 执行权、重试预算与空 Context 闭环
+
+**复核结论**：新增 6 条 finding 均属实，但只有计量证据基数是未闭合的新取舍。建连前、Git in-flight / 返回后与
+same-key reclaim 清理窗口属于既有租约生命周期遗漏；`writer.output_prepared` 短事务又放大了 owner check 到 Git 之间的
+陈旧窗口。空已发布章节则是旧 Context 校验与“最近原文可选”契约冲突。用户确认采用 task 级 provider 重跑硬上限，
+不再继续抬高 usage 数组常数。
+
+**执行权与幂等修复**：Writer 以统一 guard 同时检查本地 abort 与 Valkey 当前 owner，覆盖进入 streaming 前、严格恢复
+最终化前、provider 真正外呼前、Git 真正调用前，以及 Git 返回后 / 最终 PG 前。Git 已可能成功后失权只保留 task
+trailer / checkpoint 恢复证据并落 `failed_retryable`，不再推进 Chapter 或误报成功；恢复路径即使已短暂切回 streaming，
+也会在最终化前失权时收敛回 paused。acquire 后启动续租监督器若同步失败会立即 compare-and-release，HTTP 200 已准备但
+尚未 acknowledge 时的 shutdown 则稳定收敛 `done.cancelled`。不同 key 的活租约争用仍冻结 final 423；同 key 的
+`failed_retryable` reclaim 若撞上旧 attempt 尚未 release 的短窗口，则保持 retryable，避免永久毒化原 key。
+
+**计量重试预算**：M1 同一 `task_id` 最多累计 6 条已提交 usage 的物理 attempt；当前单次 Gateway 最多产生 2 条，严格
+恢复未命中后按 append-only journal 预留最坏容量，已有 5 条时在 plan / Context / streaming / provider 前返回 final
+`llm.gateway_circuit_tripped` 503，params 标记 `scope=task` 与 used / limit。同 key 随后精确 replay，用户 refetch 后以新
+key 创建新 task。该方案不新增数据库字段或错误码；64 项 wire / snapshot / checkpoint 上限只保留为兼容性与损坏护栏。
+同时澄清 `attempt_no` 只在单次 Gateway 逻辑调用内递增，same-key reclaim 的跨连接去重以 `usage_event_id` 为准。
+
+**Context 修复**：已发布的空 / 纯空白 recent chapter 在完成重复、tenant/project/volume、章号与 git ref 校验后作为可选
+来源省略；混合来源只装配非空正文，全部为空时稳定记录 `recent_chapters:missing_source`，不再把合法零字节文件升级为
+建连前 500。
+
+**验证**：相对上一轮新增 11 个 DB 回归 case，覆盖各阶段 owner / coordination 丢失、续租启动与释放次级失败、ack 前及
+严格恢复状态迁移后的 shutdown、same-key 清理窗口，以及 task 预算真实重跑；后者连续制造 5 次同 key Gitea 失败，确认第 6 次不再调用
+provider / Git、旧 key 冻结并可重放，refetch + 新 key 后正常完成，同时证明 6 条 usage 已耗尽时合法 Git 证据仍优先
+恢复。Context 定向 1 file / 16 tests、沙箱外真实 PostgreSQL / Gitea `pnpm test:db` 13 files / 215 tests 全绿；沙箱外
+`pnpm verify` 全绿（37 files passed + 1 skipped；
+451 tests passed + 1 skipped）。沙箱内 DB 回环连接与裸 NUL 的 `spawnSync git` 分别因 EPERM 中断，均按失败处理规则以
+相同命令外移重跑通过；`git diff --check` 通过。
+
+### 2026-08-21 | #101 review：Writer 事件 ABI、shutdown、usage 索引与 SSE 协商修复
+
+**复核结论**：本轮 7 条 finding 均属实。shutdown 全链路取消是既有资源生命周期门槛的再次遗漏；LLM completion
+聚合不完整是前轮 usage 聚合修复的残余；task/chapter usage 查询无索引由恢复查询新增后未同步补 migration 引入。内容安全
+审计字段、Gateway attempt 元数据、task failure 字段和 `q=0` 协商此前均未正确覆盖。
+
+**事件与恢复 ABI**：`content_safety.blocked` 统一只写脱敏的 `blocked_terms_summary`；安全拦截与成功路径的
+`llm.stream_completed` 均携带 `final_call_id / usage_event_ids / total_chunks / total_tokens / cost_microunits / currency`。
+Gateway adapter 保留最后一次物理 attempt 的 `call_id / attempt_no / retry_count` 并写入 `llm.error_occurred`；
+`agent.task_failed` 补齐 `retryable / duration_ms`。`writer.output_prepared` 新增 `total_chunks`，严格恢复的 trailer、checkpoint
+与完整 usage journal 必须唯一且精确一致，恢复后不再产生畸形 completion 聚合事件。
+
+**有界关停与协议边界**：任务级 `AbortSignal` 贯穿 Context source、内容安全和 Gitea 读写，Writer tenant transaction
+使用 2 秒局部 `statement_timeout`；服务关闭等待暂停、租约 compare-and-release 与后台 Promise settle，API 强退上限扩为
+45 秒以覆盖 app pool 的 30 秒全局 SQL 上限及清理窗口。恢复建连期间丢租约也统一映射为既有
+`chapter.streaming_locked`，不泄露内部异常。`Accept` 解析现在拒绝 `text/event-stream;q=0` / `q=0.000`，并在任何章节或
+幂等状态变更前返回 400。
+
+**数据库与验证**：新增可回滚的 `0007_llm_usage_task_chapter_index`，列序固定为
+`(tenant_id, task_id, chapter_id, occurred_at, id)`；隔离 migration runner 覆盖目录、EXPLAIN、down / 二次 up 与 safe-empty，
+本地开发库已成功应用到 7 条迁移。沙箱外 `pnpm verify` 全绿（37 files passed + 1 skipped；459 tests passed + 1 skipped），
+真实 PostgreSQL / Gitea `pnpm test:db` 全绿（13 files / 217 tests），`pnpm test:migrations` 与 Gitea client 37 / 37 定向套件
+通过；`git diff --check` 通过。
+
+### 2026-08-21 | #101 Writer `/generate` 验收完成
+
+**验收结论**：#102 Context Orchestrator 与 #103 Valkey 租约两个编码硬前置均已独立验收并关闭。
+`dev` 提交 `7fcf51ef10f70dd835e8b6390696c8cf50c24430` 交付 mock Writer 纵切：HTTP / SSE 入口、Context snapshot、
+Valkey 执行权、terminal usage、L3 内容安全、Gitea expected-base commit、Chapter / EventStore 最终事务与
+same-key 严格恢复全部可回读。成功 SSE sequence、空默认卷目标、Rule / Chapter 并发修改、同 / 异 key
+争用、断连 detach、租约丢失 / Valkey 故障、失败 / 取消暂停、orphan 接管、L3 零 Git 写、迟到 holder
+拒绝覆盖、Gitea 已成功后的精确恢复和终态短重放均有会让错误实现变红的定向用例。
+
+**门禁证据**：本地 `pnpm verify` 为 459 passed + 1 skipped，真实 PostgreSQL / Gitea `pnpm test:db` 为
+217 passed，迁移往返、索引 EXPLAIN、Gitea 客户端 37 / 37 与 `git diff --check` 均通过。对应远程
+CI run `32447023173` 在同一提交上为 `completed / success`：依赖审计、TypeScript / lint / 测试 / 构建，
+以及真实服务、迁移回滚重放、Valkey / PostgreSQL 矩阵与 runtime smoke 全绿。M1.B.04 因此从
+`[→]` 收敛为 `[x]`。
+
+**范围边界**：#17 真实 DeepSeek key smoke 与 #38 quota 调用前执行拦截仍是生产启用门禁，不属于
+#101 mock 纵切的关闭 blocker；关闭 #101 不表示真实 provider 流量已放行。用户主动 pause / resume、
+chunk replay 和 Director 协商式恢复仍保持在本 issue 的 out-of-scope 边界。
+
+### 2026-08-22 | #128 ToolRegistry 静态授权骨架本地实现
+
+**完成内容**：shared 新增单源 `AgentType`、L1/L2/L3 工具名、`ToolDefinition`、
+`AgentToolboxRequest` 与 `AgentToolbox`；Context Orchestrator 改为复用同一 `AgentType`，不再维护平行联合类型。
+core 新增冻结的 `STATIC_TOOL_REGISTRY` 注入端口，以编译期白名单显式登记 Director 的
+`director_translate / director_verify`、Writer 的 `writer_chapter_draft`、Reviewer 的 `chapter_review`、
+GraphBuilder 的 `graphbuilder_extract / import_analysis` 与 Stylist 的 `extension_stylist`。其余合法语法形状的
+`extension_*` 也不会获得通配权限，未知或跨 Agent 组合统一抛 `AgentToolboxNotAuthorizedError`。
+
+**权限与不可变护栏**：所有合法组合按规范顺序返回 7 个 L1 公共工具及对应 Agent 的精确 L2 工具；
+GraphBuilder / Stylist 使用显式、可审计的占位映射，不以空实现回退到全量列表。8 个 L3 Orchestrator 私有定义
+单独注册，不进入公开 `AgentToolbox` 或 `getLlmToolList()`。模块加载时检查各层无重复且 L3 与 Agent 可见集合不相交；
+注册表、toolbox、数组和每个 definition 均运行时冻结，相同授权组合跨 project/task identity 复用同一稳定对象与顺序。
+
+**验证**：定向 `tests/core/tool-registry.test.ts` 为 7 / 7 通过，覆盖 Director / Writer / Reviewer golden、
+GraphBuilder / Stylist 占位、跨 Agent L2 反例、全部 L3/raw 序列化隔离、固定 TaskKind 矩阵与未知 extension
+deny-by-default、深比较确定性、去重及调用方修改失败。沙箱外 `pnpm verify` 全绿（38 files passed + 1 skipped；
+466 tests passed + 1 skipped，skip 为真实 DeepSeek key smoke）。沙箱内首次完整门禁仅因已登记 ENV-12
+`check:nul -> spawnSync git EPERM` 中断，按失败处理规则以同一命令外移后通过。
+
+**边界 / 交接**：本切片不实现 #134 的参数 schema、执行器、自驱 ReAct、预算 / 熔断或 tool-call EventStore 审计，
+不接 PG `project_config`，不新增 HTTP、migration、状态机或错误码。`ToolDefinition` 当前只承载静态可见性所需的
+名称与说明，不伪造尚未确认的可执行参数契约。改动仍在本地 `dev` 工作区，提交、远端 CI、Issue 回贴与关闭证据尚未完成；
+因此路线图暂标 `[→]`，不提前标成已验收。
