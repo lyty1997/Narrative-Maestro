@@ -60,6 +60,11 @@ interface ContentSafetyService {
   `blocked_terms`）以 `failed_final` 冻结，并在同一失败事务追加脱敏安全事件。这样同 key replay 不重新扫描一份可能已
   更新的词表，也不会把首次 blocked 结果变成另一个响应。Director 的固定管线见
   `../backend/data/repository-and-transaction-contract.md §7.5`。
+- **#137 ephemeral side 例外**：side message 不带持久 `Idempotency-Key`，否则 PG success snapshot 会永久保存临时问答。
+  它先从 Valkey operation ledger 恢复既有结果；仅对全新 `client_message_id` 做上述同步、有界 L1 扫描，再由一条 Lua
+  原子冻结 blocked snapshot 或 claim 安全 attempt。并发扫描本身无外部副作用，begin 时必须重新验证 active turn/limit；
+  blocked snapshot 只存到 side TTL，不写 message、PG 幂等表或 provider。完整顺序见
+  `../backend/api/m1-api-contract.md §7.3`。
 - **positions 上限**（F4，#19）：单个 term 的 `positions` 最多保留 100 项——命中超过 100 次时按**正文顺序保留前 100 处**、其余截断；schema 侧 `ContentSafetyPositionSchema` 数组 `.max(100)` 单源约束，扫描端每 term 满 100 即停止收集偏移。上限只截断高亮定位量，**不放宽阻断**：`ok=false`、`blocked_terms_count`（不同命中 term 数）与 severity 汇总均不受影响；目的是防止超大正文里高频短词把命中快照、响应体与 EventStore occurrence 撑爆
 - **拦截语境错误码（#99 / #101）**：L3 命中按操作区分 `error_code`，三种语境复用同一 `blocked_terms` 命中项结构，仅码不同以驱动前端差异化引导——
   - `content_safety.blocked`（publish / L1 输入）：违禁内容在当前正文，引导"编辑当前正文后重新提交"

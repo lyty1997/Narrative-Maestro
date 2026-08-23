@@ -136,6 +136,11 @@ L2 表描述的是每个 Agent 的**最大能力命名空间**，不是该 Agent
 上下文请求、证据解析、任务日志与 tool result 审计；禁止业务写入、Agent 调度、用户决策应用和 side-of-side。继承自
 主线程的历史 tool call / result 只是 reference context，不能被 Runtime 当作待执行动作恢复。
 
+#137 的 M1 后端切片只接“Context 固定快照 → 单次 Gateway 问答”，不把上述 L1 名称直接转换成 provider function tools；
+因此 provider 即使输出 `workflow.transition` 等 tool-call 形状也只会成为待安全检查的文本。后续接入
+`resolveEvidence()` 时必须另行提供 typed read-only facade，并继续证明其执行器没有 conversation/project/Brief/L2 写
+capability；不得为了“检索”把 L3 raw DB/Git/AGE 工具发给模型。
+
 ### 4.1 Agent Runtime 自驱循环授权
 
 所有核心 Agent 都可以在单次 `task_id` 内运行受控自驱 ReAct loop，但循环中的每个 `next_action` 都必须由 Agent Runtime 做权限与预算检查。Tool Registry 只回答"这个工具在这个任务中能不能调"，Runtime 还要回答"现在这一轮还能不能继续调"。

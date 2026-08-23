@@ -91,16 +91,16 @@ GitHub：https://github.com/lyty1997
 
 ### 1.2 里程碑工期估算
 
-> M1 估算口径已按 §4 任务清单**逐 task 求和重核**：Track A 28.5 PD + Track B 10 PD + Track C 14 PD + Track D 8 PD = **60.5 PD 裸工日**；W6 留 1 周（10 PD）作为缓冲位吸收延迟与 bug 修复，因此 M1 计划工日 = 60.5 + 10 ≈ **70 PD**，历时按 2 人团队约 7 周。M2-M5 仍为 PoR 粒度估算（数字含 20% 缓冲）。
+> M1 估算口径已按 §4 任务清单**逐 task 求和重核**：Track A 28.5 PD + Track B 13 PD + Track C 14 PD + Track D 8 PD = **63.5 PD 裸工日**；#137 作为新增的 M1.B.03b 占 3 PD，W6 仍留 1 周（10 PD）作为缓冲位，因此 M1 计划工日 = 63.5 + 10 = **73.5 PD**，历时按 2 人团队约 7.5 周。M2-M5 仍为 PoR 粒度估算（数字含 20% 缓冲）。
 
 | 里程碑 | 主要交付 | 估算工日（人·日） | 历时（2 人团队） | 历时（单人） | 累计周数（2 人 / 单人） |
 |---|---|---|---|---|---|
-| **M1** | 单用户单项目最小闭环 | 60.5 PD（裸）+ 10 PD（缓冲）= 70 PD | 7 周 | 14 周 | 7 / 14 |
-| **M2** | 完整审核 + 图谱 | 50 PD | 5.0 周 | 10 周 | 12 / 24 |
-| **M3** | 扩展 Agent + Stylist + 五层兜底完整 | 35 PD | 3.5 周 | 7 周 | 15.5 / 31 |
-| **M4** | 导入路径 + 移动端 review | 40 PD | 4.0 周 | 8 周 | 19.5 / 39 |
-| **M5** | 计量 + 监控 + 备份 + 打包导出 + CI/CD | 35 PD | 3.5 周 | 7 周 | **23 / 46** |
-| **总计** | Phase 1 内测就绪 | **230 PD** | **23 周（≈ 5.5 个月）** | **46 周（≈ 11 个月）** | — |
+| **M1** | 单用户单项目最小闭环 | 63.5 PD（裸）+ 10 PD（缓冲）= 73.5 PD | 7.5 周 | 15 周 | 7.5 / 15 |
+| **M2** | 完整审核 + 图谱 | 50 PD | 5.0 周 | 10 周 | 12.5 / 25 |
+| **M3** | 扩展 Agent + Stylist + 五层兜底完整 | 35 PD | 3.5 周 | 7 周 | 16 / 32 |
+| **M4** | 导入路径 + 移动端 review | 40 PD | 4.0 周 | 8 周 | 20 / 40 |
+| **M5** | 计量 + 监控 + 备份 + 打包导出 + CI/CD | 35 PD | 3.5 周 | 7 周 | **23.5 / 47** |
+| **总计** | Phase 1 内测就绪 | **233.5 PD** | **23.5 周（≈ 5.5 个月）** | **47 周（≈ 11 个月）** | — |
 
 > **估算口径**：本表是技术实现工期，**不含**等待用户内测反馈、PMF 校准、定价迭代、备案审批等业务 / 外部环节。备案审批可能将"内测开放时间"再后推 1-3 个月。
 >
@@ -199,7 +199,7 @@ Track 标识：
 >
 > **不做项**（已在 `phase1-scope.md §2 M1`）：自研注册 / 密码 / 邮件验证、Reviewer structural、GraphBuilder pending、Stylist、导入、图谱可视化、完整用户中心、完整 i18n 运行时。
 >
-> **总工日**：60.5 PD 裸工日（Track A 28.5 / Track B 10 / Track C 14 / Track D 8，2026-05-28 review 重核后求和精确）+ 10 PD 缓冲位（§附录 A 末尾 W6）= **70 PD**；2 人团队历时约 7 周，单人换算约 14 周。已完成项按 2026-05-20 工作区状态标记。
+> **总工日**：63.5 PD 裸工日（Track A 28.5 / Track B 13 / Track C 14 / Track D 8；#137 新增 3 PD）+ 10 PD 缓冲位（§附录 A 末尾 W6）= **73.5 PD**；2 人团队历时约 7.5 周，单人换算约 15 周。已完成项按 2026-05-20 工作区状态标记。
 
 ### 4.0 当前 Codex 编码入口
 
@@ -290,7 +290,7 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   DoD：Gateway event → SSE DTO 映射符合 m1-api-contract.md；纯 `planCall` 按模型 / task 返回 `input_budget_tokens + max_output_tokens + context_window_tokens`，provider 请求只消费 `max_output_tokens`；每个有准确 usage 的 attempt 独立写 `llm_usage_events`；Gateway 返回 `attempts / usage_event_ids / 类型化终态`，供 Writer / Agent 在最终业务事务分别写 `llm.stream_completed` 或 `llm.error_occurred`（实际业务接线归对应 Track B 任务）；observer detach 不取消 provider；provider 失败返回稳定流错误码；mock provider 可用于 e2e。
   风险：真实 key 未就绪时先用 mock 推进端到端；#102 已把输入预算 / provider 输出上限拆为 `inputBudgetTokens` / `maxOutputTokens`，#101 接线不得重新合并；DeepSeek adapter 必须请求 terminal usage，`input_tokens` 取 `prompt_cache_miss_tokens`、`cache_hit_tokens` 取 `prompt_cache_hit_tokens`，不得用总 `prompt_tokens` 造成重复计费；成功流缺 usage 或响应 model 不符均 fail closed。
 
-### 4.2 Track B — Agent / 工具 / 编排骨架（10 PD）
+### 4.2 Track B — Agent / 工具 / 编排骨架（13 PD）
 
 - [x] **M1.B.01** Context Orchestrator 骨架（2026-08-20 / 2 PD）
   描述：`assemble(tenantContext, { agent, task_kind, project_id, chapter_id?, rule_id?, rule_revision?, input_budget_tokens })` 通过注入式 source port 装配当前可持久化的 Writer 最小基线；`TenantContext` 显式贯穿到 source adapter 以建立 tenant transaction / RLS，Writer M1 调用时 rule_id + rule_revision 必填。返回可直接交给 Gateway 的确定性 `messages`、结构化 bundle、source snapshot 与 token 估算；不把尚无 migration / Repository 的 plotline、角色、世界规则、Arc、伏笔伪装成已建信号。
@@ -309,7 +309,20 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   依赖：M1.A.12 / M1.B.01 / M1.B.02 / #132 conversations 持久化地基
   DoD：用户与 Director 多轮对话；`client_message_id=user.id`、`task_id` 与 `reply_to_message_id` 使 GET/retry 可精确对账且每 turn 最多一对消息；`conversation_id + anchor_message_id/sequence` 保证每轮快照确定；不同 key 并发主 turn 在消息落库前稳定返回 `director.turn_in_progress`；租约过期旧 holder、后到 turn 与 stage 先推进均被最终 CAS 拒绝迟到回复；客户端断开后受管任务继续到计量/消息/事件终态；用户主动确认后 project status 只跳一次 OUTLINE；EventStore 新写 `conversation.created/message_added`、`project.stage_advanced` 使用已定义版本且不复制正文。
   风险：`director_inspiration` 只发 L1 工具，不能拿 `workflow.transition` / `user_decision.apply`；流程变更只走 `project.stage.advance` application service，并与主 turn 争用同一 lease。M1 普通路径忽略 `auto_advance`，一组成功消息对只按 task/reply 关联判定且只是操作性门槛，不能冒充结构化创意完整度。
-  后续独立任务：`director_side_query` 参考隔离 ephemeral fork，在主 turn 运行时提供只读检索问答；主历史仅作 reference context，旁路不回写主 transcript / Brief / 状态机，单独定义 API、TTL、关闭收敛与 UI。另建 InspirationBrief 设计 issue，落用户确认 revision、source refs 与真正的 OUTLINE 结构门槛。
+  后续独立任务：`director_side_query` 已拆为下方 M1.B.03b / #137，独立定义 API、TTL 与关闭收敛，前端切换 UI 仍留
+  Track C 后续 issue；InspirationBrief 由 #138 独立设计用户确认 revision、source refs 与真正的 OUTLINE 结构门槛。
+
+- [→] **M1.B.03b** Director 隔离旁路线程（#137 / 3 PD）
+  描述：从项目唯一主 conversation 的已提交 user/director anchor 创建 tenant/user-scoped ephemeral fork；主历史按服务端
+  sequence/hash 固定为 reference-only，boundary 后 side query 才是当前指令。问答正文只在 Valkey 保存，主 turn 运行时
+  可以并发；旁路内串行、一个主会话最多一个 open side、禁止嵌套与任何业务写入。
+  依赖：M1.B.03（含 #132 anchor / #129 TaskKind、Context、ToolRegistry、Gateway 与主线 fencing）。
+  DoD：共享 DTO 与 PUT/GET/POST/DELETE route；30m idle / 2h hard TTL、关闭/abort/shutdown/orphan 收敛；
+  `client_message_id + request hash` 生命周期内幂等；独立 side lease 与 Valkey revision/owner CAS；固定 anchor snapshot 在主线
+  后续追加时字节级不变；task/LLM/usage 持久审计不含正文。真并发测试证明 side 不取消、插队或改序主 turn，权限/伪造
+  tool call/跨租户锚点/第二 side/side 内并发/TTL 与 Valkey 重启反例全部 fail loud，`pnpm verify` 与真实 Valkey/PG 集成全绿。
+  风险：#137 不实现前端主/旁路切换，不接 provider function tools 或通用 evidence 检索，不把 ephemeral response 放入
+  PG idempotency；Valkey 明确无持久化，重启丢失后只返回 not found，不伪造恢复。
 
 - [x] **M1.B.04** Writer Agent 骨架（2026-08-21 / 2 PD）
   描述：`POST /chapters/{id}/generate` 触发 DRAFTING.streaming → SSE chunk → terminal usage → Gitea commit → 章节 / EventStore 最终事务；复用 #102 确定性上下文和 #103 Valkey 短租约。
@@ -619,7 +632,7 @@ W4 (Agent + 业务 UI)
   Track C: C.05 (依赖 B.03) / C.06 (依赖 A.08)
 
 W5 (审核 + 收尾 UI)
-  Track B: B.05
+  Track B: B.03b (依赖 B.03) / B.05
   Track C: C.07 (依赖 B.04+B.05)
 
 W6 (联调 + 冒烟)

@@ -133,6 +133,13 @@ failed_retryable -> processing | failed_final
 - 进入业务执行后，必须写 `processing` 行；如果外部副作用可能已经发生，失败时更新为 `failed_retryable` 或 `failed_final`，不能直接删除行。
 - 跨存储写入（PG + Gitea + EventStore）必须先持久化幂等行，再执行副作用；恢复逻辑以 PG 中的 `idempotency_keys` 为真相源，Valkey 只能做短期加速缓存。
 
+**#137 ephemeral 旁路线程例外**：`PUT/POST/DELETE .../director/side-threads` 不使用本节的持久
+`Idempotency-Key`。若把 side query 成功快照冻结进 PostgreSQL，会把本应随 TTL 删除的问答正文永久保存，直接破坏
+ephemeral 边界。创建由 client-generated path `side_thread_id` 幂等，消息由 `client_message_id + canonical request_hash`
+在 Valkey operation ledger 内幂等，DELETE 按资源身份幂等；该保证只覆盖旁路线程仍存在的生命周期。线程关闭、过期或
+Valkey 数据丢失后，客户端必须把旧 ID 视为终态失效并生成新 ID，不得自动 PUT 重建。旁路仍执行 CSRF、L1 安全、quota、
+真实 usage 与脱敏 task/EventStore 审计；“不进 PG 幂等表”不等于绕过这些门禁。
+
 ### 1.4 成功响应包裹
 
 普通 JSON API 成功响应统一：
@@ -146,6 +153,9 @@ failed_retryable -> processing | failed_final
   }
 }
 ```
+
+`204 No Content`（当前仅 #137 side thread DELETE）是明确例外：不得带 JSON body，也不伪造空 `data/meta`；request/trace
+仍写响应 header 与服务端结构化日志。
 
 列表响应统一：
 
@@ -780,6 +790,10 @@ M1 认证由**后端自管 session**（方案甲，见 §1.3a）：dev-only 登�
 | Projects | `DELETE` | `/api/v1/projects/{project_id}` | 软删除项目 |
 | Director | `GET` | `/api/v1/projects/{project_id}/director/messages` | Director 对话历史 |
 | Director | `POST` | `/api/v1/projects/{project_id}/director/messages` | 用户发送消息；M1 仅同步返回，provider stream 只在服务端内部消费 |
+| Director side | `PUT` | `/api/v1/projects/{project_id}/director/side-threads/{side_thread_id}` | 从已提交主消息 anchor 幂等创建 ephemeral 只读旁路 |
+| Director side | `GET` | `/api/v1/projects/{project_id}/director/side-threads/{side_thread_id}` | 回读当前用户拥有的临时旁路与在途 turn |
+| Director side | `POST` | `/api/v1/projects/{project_id}/director/side-threads/{side_thread_id}/messages` | 串行提交 side query；M1 仅同步返回 |
+| Director side | `DELETE` | `/api/v1/projects/{project_id}/director/side-threads/{side_thread_id}` | 幂等关闭并立即清除问答正文 |
 | Workflow | `POST` | `/api/v1/projects/{project_id}/stages/advance` | 用户确认推进项目阶段 |
 | Outline | `GET` | `/api/v1/projects/{project_id}/outline` | 大纲树 |
 | Outline | `PATCH` | `/api/v1/outlines/{outline_id}` | 更新大纲节点，revision 乐观锁 |
@@ -1027,6 +1041,182 @@ message。该争用结果记为 `failed_retryable`；用户 refetch 后显式重
 **Side effects**：写 `conversations` / `conversation_messages`；追加 `conversation.message_added` v2、
 `agent.task_started/completed/failed`、`llm.*` 聚合事件；Director 的内部 provider stream 必须通过
 `Gateway.callStream` → `meteredLlmStream` 完整消费并计量，HTTP 仅在终态一次性返回。
+
+#### PUT `/api/v1/projects/{project_id}/director/side-threads/{side_thread_id}`
+
+从主 conversation 已提交消息创建隔离旁路。`side_thread_id` 由客户端生成 UUIDv7 并放在 path；同 ID、同 owner、同
+project 与同 anchor 的 PUT 在旁路仍存在时返回同一资源，不创建第二条。客户端不提交 `conversation_id`、anchor
+sequence 或 revision：服务端经 tenant RLS 解析项目唯一主 conversation 与 anchor 行，允许本项目内已提交的 user 或
+Director 消息，并计算截至该 sequence 的 `anchor_snapshot_hash`。随机、未提交、跨 project/tenant 或旁路 message ID
+统一按 anchor 不存在处理，禁止 side-of-side。
+
+创建只允许项目当前处于 `INSPIRATION`。创建成功后旁路不争用主 turn lease；主 turn 可以继续完成、主线可以追加消息或
+显式推进阶段，旁路仍只读取创建时冻结的 anchor 快照。每条主 conversation 同时最多一条 open 旁路；该限制跨用户共享，
+但旁路正文只对创建它的 user 可见。
+
+**Headers**：`X-CSRF-Token`。不得要求或写入 `Idempotency-Key` / `idempotency_keys`。
+
+**Request**：`DirectorSideThreadCreateRequest`
+
+```json
+{
+  "anchor_message_id": "018f0000-0000-7000-8000-000000000101"
+}
+```
+
+**Response `200`**：`DirectorSideThreadResource`
+
+```json
+{
+  "data": {
+    "id": "018f0000-0000-7000-8000-000000000301",
+    "project_id": "018f0000-0000-7000-8000-000000000001",
+    "anchor": {
+      "message_id": "018f0000-0000-7000-8000-000000000101",
+      "sequence": 3
+    },
+    "revision": 0,
+    "status": "open",
+    "messages": [],
+    "active_turn": null,
+    "created_at": "2026-08-23T08:00:00.000Z",
+    "expires_at": "2026-08-23T08:30:00.000Z"
+  },
+  "meta": {
+    "request_id": "018f...",
+    "trace_id": "018f..."
+  }
+}
+```
+
+`conversation_id` 与 `anchor_snapshot_hash` 是内部 Store/Context/audit 字段，不进入 wire response。PUT 不刷新已存在资源的
+anchor；当前 owner 用同 `side_thread_id` 绑定不同 anchor/project 返回 ID conflict，不能把旧旁路改绑；owner 不同或同
+meta 的 state 已关闭/过期均返回 side-thread not-found，禁止泄漏或复活。
+
+**Errors**：`project.not_found`、`project.invalid_transition`、`director.side_thread_anchor_not_found`、
+`director.side_thread_not_found`、`director.side_thread_already_open`、`director.side_thread_id_conflict`、
+`system.dependency_unavailable`。
+
+**Side effects**：只写 Valkey 的 immutable metadata、open pointer 与 ephemeral state；不写主 conversation、project、
+EventStore lifecycle 或 PostgreSQL 幂等快照。
+
+#### GET `/api/v1/projects/{project_id}/director/side-threads/{side_thread_id}`
+
+回读当前用户拥有的旁路，返回 `DirectorSideThreadResource`。`messages` 只含已成功发布的 pair，按 `sequence ASC`；
+`active_turn` 在 provider 运行时回传安全通过的 user input、`client_message_id / task_id / attempt_no / started_at`，供 HTTP
+abort 后 refetch 对账。GET 不续 idle TTL；`expires_at` 始终是 `min(last_activity + 30m, created_at + 2h)`。
+
+服务端每次先复核项目与唯一主 conversation 可见，再读取 tenant/user-scoped Store。关闭、idle/hard TTL 到期、Valkey
+数据丢失、跨 tenant/project/user 均返回相同的 `director.side_thread_not_found`，不从持久审计重建正文。
+
+**Response `200`**：`DirectorSideThreadResource`。
+
+**Errors**：`project.not_found`、`director.side_thread_not_found`、`system.dependency_unavailable`。
+
+#### POST `/api/v1/projects/{project_id}/director/side-threads/{side_thread_id}/messages`
+
+提交一个只读 `director_side_query`。HTTP 固定 `response_mode:'sync'`；服务端内部仍以
+`Gateway.callStream → meteredLlmStream` 完整消费、输出安全检查并一次性发布 pair。旁路最多 8 个不同 logical message，
+同一 logical message 最多 3 个真实 attempt；达到上限 fail loud，不裁历史、不自动新开线程。
+
+Valkey ledger 的内部 scope 固定为 `director.side_message.create`（不是 shared `OperationType`，不进入 PG）。
+`request_hash = sha256(scope + NUL + canonical_json({ project_id, side_thread_id, client_message_id, content,
+response_mode }))`；字段名与值取共享 schema parse 后的 command，trace/request/CSRF/cookie/header 均不参与。任何实现不得只按
+`client_message_id` 信任重放，也不得把这个临时 scope 注册成会触发 `IdempotencyRepository` 的持久 operation。
+
+执行顺序固定为：
+
+1. 认证、CSRF、共享 schema、项目/主 conversation 与 side owner 可见性；客户端不能提交 conversation/anchor/revision。
+2. Valkey 先只读 inspect `client_message_id + sha256(canonical command)`：同 ID+hash processing 返回
+   `request.idempotency_in_progress`，success 恢复同一 pair，failed-final 恢复冻结错误；同 ID 不同 hash 返回
+   `director.side_thread_message_id_conflict`。既有 operation 不重复跑 L1。
+3. 对全新 logical ID 执行无副作用 L1 `chat_input`，随后单条 begin Lua 重新验证 thread/owner/active turn/limit：命中时
+   原子冻结 TTL 内 blocked response，不保存 side message、不启动 task、不调用 provider；安全时才 claim active turn。
+   两个不同 ID 并发扫描后只能有一个 begin 成功，另一个返回 `director.side_thread_turn_in_progress`，不产生半成品。
+4. 安全 begin 为本 attempt 冻结 `task_id`、Director message ID、owner token、expected revision 与安全 user input，再追加
+   无正文的 `agent.task_started` v2。retryable failure 的同 logical message 重试使用新 task/message ID 与递增
+   `attempt_no`，每个 attempt 独立计量审计。
+5. Context Orchestrator 读取冻结的主 anchor snapshot 与当前 Valkey side revision，插入 side boundary，再按预算确定性装配
+   已完成 side pair 和当前 query；不得读取 anchor 后主线消息或继承历史 tool plan。
+6. quota 通过后调用 Gateway；L1 `inspiration` 输出检查通过，再持久追加无正文的
+   `llm.stream_completed + agent.task_completed` 与真实 usage 关联。
+7. 仅当 thread 仍 open、owner token/active task/expected side revision 均匹配时，Valkey CAS 才发布 user/director pair，
+   `revision + 1` 并刷新 idle TTL。关闭、TTL、断线代次变化或 owner 丢失后迟到结果不得发布，也绝不能写主线。
+
+HTTP client abort 只 detach waiter；受管 task 继续到 Store/audit 终态，客户端以 GET 或相同 `client_message_id` replay
+对账。显式 DELETE、Valkey 不可用与 service shutdown 才是 execution cancel 信号。模型输出中的 tool-call 形状一律只是
+文本：side service 不注入任何业务写 port，ToolRegistry 也不得给 `director_side_query` 发放 L2 工具。
+
+**Headers**：`X-CSRF-Token`。不得要求或持久化 `Idempotency-Key`。
+
+**Request**：`DirectorSideMessageCreateRequest`
+
+```json
+{
+  "client_message_id": "018f0000-0000-7000-8000-000000000401",
+  "content": "刚才提到的‘第一阶段目标’具体指什么？",
+  "response_mode": "sync"
+}
+```
+
+**Response `200`**：`DirectorSideMessageCreateResponse`
+
+```json
+{
+  "data": {
+    "mode": "sync",
+    "side_thread_id": "018f0000-0000-7000-8000-000000000301",
+    "side_thread_revision": 1,
+    "user_message": {
+      "id": "018f0000-0000-7000-8000-000000000401",
+      "sequence": 1,
+      "role": "user",
+      "content": "刚才提到的‘第一阶段目标’具体指什么？",
+      "client_message_id": "018f0000-0000-7000-8000-000000000401",
+      "task_id": "018f...",
+      "reply_to_message_id": null,
+      "created_at": "2026-08-23T08:01:00.000Z"
+    },
+    "assistant_message": {
+      "id": "018f...",
+      "sequence": 2,
+      "role": "director",
+      "content": "这里指第一卷前段可验证的行动目标，而不是最终夺回天下。",
+      "client_message_id": null,
+      "task_id": "018f...",
+      "reply_to_message_id": "018f0000-0000-7000-8000-000000000401",
+      "created_at": "2026-08-23T08:01:01.000Z"
+    },
+    "task_id": "018f..."
+  },
+  "meta": {
+    "request_id": "018f...",
+    "trace_id": "018f..."
+  }
+}
+```
+
+**Errors**：`project.not_found`、`director.side_thread_not_found`、
+`director.side_thread_turn_in_progress`、`director.side_thread_message_id_conflict`、
+`director.side_thread_limit_reached`、`request.idempotency_in_progress`、`content_safety.blocked`、
+`quota.daily_token_limit_reached`、`quota.project_monthly_cost_limit_reached`、
+`llm.gateway_circuit_tripped`、`system.dependency_unavailable`。
+
+**Side effects**：问答正文只写 Valkey；PostgreSQL 只追加无正文的 task/LLM audit 与
+`llm_usage_events(task_kind='director_side_query')`。不得调用 conversation/project/Brief/outline/graph 写 Repository。
+
+#### DELETE `/api/v1/projects/{project_id}/director/side-threads/{side_thread_id}`
+
+幂等关闭旁路。服务端原子清除 transcript、operation snapshot、active input 与 open pointer；仅保留无正文 tombstone 到
+hard TTL，阻止相同 client-generated ID 在关闭后被 PUT 复活。当前实例持有的 provider 立即 abort；其它实例最迟在下一次
+10 秒 owner/state 续租检查时 abort。迟到结果只允许补齐真实 usage/task audit，最终 Store CAS 必须失败。
+
+**Headers**：`X-CSRF-Token`。不使用 `Idempotency-Key`。
+
+**Response `204`**：无 body。资源不存在、已关闭或已过期也返回 204；这只保证 DELETE 幂等，不允许随后恢复旧 ID。
+
+**Errors**：`project.not_found`、`system.dependency_unavailable`。关闭不能因 audit 暂时不可用而保留正文；audit 收敛失败进入
+结构化错误日志并由在途 task 的受管 finalizer 重试，不能把正文恢复回来换取表面审计完整。
 
 #### POST `/api/v1/projects/{project_id}/stages/advance`
 
@@ -1596,6 +1786,74 @@ interface DirectorMessageCreateResponse {
   task_id: UUIDv7;
 }
 
+interface DirectorSideThreadCreateRequest {
+  anchor_message_id: UUIDv7;
+}
+
+interface DirectorSideUserMessageResource {
+  id: UUIDv7;                       // === client_message_id
+  sequence: number;                 // 旁路内从 1 单调递增
+  role: 'user';
+  content: string;
+  client_message_id: UUIDv7;
+  task_id: UUIDv7;
+  reply_to_message_id: null;
+  created_at: ISODate;
+}
+
+interface DirectorSideAssistantMessageResource {
+  id: UUIDv7;
+  sequence: number;
+  role: 'director';
+  content: string;
+  client_message_id: null;
+  task_id: UUIDv7;
+  reply_to_message_id: UUIDv7;
+  created_at: ISODate;
+}
+
+type DirectorSideMessageResource =
+  | DirectorSideUserMessageResource
+  | DirectorSideAssistantMessageResource;
+
+interface DirectorSideActiveTurnResource {
+  client_message_id: UUIDv7;
+  content: string;                  // 已通过 L1；仍只存在 Valkey
+  task_id: UUIDv7;
+  attempt_no: number;               // 1..3
+  started_at: ISODate;
+}
+
+interface DirectorSideThreadResource {
+  id: UUIDv7;
+  project_id: UUIDv7;
+  anchor: {
+    message_id: UUIDv7;
+    sequence: number;
+  };
+  revision: number;                 // 从 0 起；每成功发布一组 pair +1
+  status: 'open' | 'running';
+  messages: DirectorSideMessageResource[]; // ASC，最多 16 条 / 8 pair
+  active_turn: DirectorSideActiveTurnResource | null;
+  created_at: ISODate;
+  expires_at: ISODate;
+}
+
+interface DirectorSideMessageCreateRequest {
+  client_message_id: UUIDv7;
+  content: string;                  // trim 后 1..4000 字符
+  response_mode: 'sync';
+}
+
+interface DirectorSideMessageCreateResponse {
+  mode: 'sync';
+  side_thread_id: UUIDv7;
+  side_thread_revision: number;
+  user_message: DirectorSideUserMessageResource;
+  assistant_message: DirectorSideAssistantMessageResource;
+  task_id: UUIDv7;
+}
+
 interface StageAdvanceRequest {
   from_status: 'INSPIRATION';
   to_status: 'OUTLINE';
@@ -1607,6 +1865,10 @@ interface StageAdvanceRequest {
 // director => client_message_id === null && reply_to_message_id 为 UUIDv7。
 // DirectorMessageCreateResponse 还须 refine：顶层 task_id === 两条 message.task_id，且
 // assistant_message.reply_to_message_id === user_message.id；同 conversation 归属由 Repository 继续校验。
+// Side DTO 使用独立 schema，不能复用持久主消息类型后忘记生命周期边界：
+// ① status === 'running' 当且仅当 active_turn !== null；② messages 必须是完整 pair，sequence 连续且
+//    pair task_id 相同 / assistant.reply_to=user.id；③ revision * 2 === messages.length；
+// ④ active_turn.client_message_id 不得与已成功 messages 重复；⑤ expires_at > created_at。
 
 interface OutlineTreeResponse {
   project_id: UUIDv7;
@@ -1788,7 +2050,7 @@ interface ChapterRevertRequest {
 | `request.invalid_cursor` | 400 | cursor 解析失败、版本不支持或排序模式不匹配 |
 | `request.idempotency_required` | 400 | 写请求缺少必填 `Idempotency-Key` |
 | `request.invalid_idempotency_key` | 400 | `Idempotency-Key` 前缀、长度或字符集不合法 |
-| `request.idempotency_in_progress` | 409 | 相同作用域、key 与 request_hash 的请求仍在执行中 |
+| `request.idempotency_in_progress` | 409 | 相同持久作用域/key/hash，或 #137 同 side `client_message_id/hash` 的请求仍在执行中 |
 | `request.idempotency_conflict` | 409 | 相同作用域与 key 被不同 request_hash 复用 |
 | `auth.session_expired` | 401 | 未登录或 session 过期 |
 | `auth.csrf_invalid` | 403 | 写操作缺 CSRF 或 token 错 |
@@ -1797,6 +2059,13 @@ interface ChapterRevertRequest {
 | `director.turn_in_progress` | 409 | 同一主 conversation 已有不同幂等键的 Director turn 正在执行；本条消息未落库 |
 | `director.turn_superseded` | 409 | Director 最终持久化 fence 未命中：anchor 已后移或项目已离开 INSPIRATION；迟到回复未落库 |
 | `director.message_id_conflict` | 409 | `client_message_id` 已被另一消息/任务占用且 envelope 不完全相同；不得覆盖或另生成 user ID |
+| `director.side_thread_anchor_not_found` | 404 | anchor 未提交、不属于该项目唯一主 conversation、跨租户/项目或使用旁路 message ID；统一不泄漏存在性 |
+| `director.side_thread_not_found` | 404 | 旁路不存在、已关闭/过期、Valkey 数据丢失或不属于当前 tenant/project/user |
+| `director.side_thread_already_open` | 409 | 该主 conversation 已有另一条 open 旁路；不返回其 ID 或正文 |
+| `director.side_thread_id_conflict` | 409 | 当前 owner 把同一 client-generated `side_thread_id` 复用于不同 project/anchor；跨 owner 统一 not-found |
+| `director.side_thread_turn_in_progress` | 409 | 旁路已有另一 `client_message_id` 正在执行；新 logical message 未 claim |
+| `director.side_thread_message_id_conflict` | 409 | 同一旁路 `client_message_id` 被不同 request hash 复用 |
+| `director.side_thread_limit_reached` | 422 | 已达到 8 个 logical message、单 message 3 attempts 或 8 组成功 pair 的任一固定上限 |
 | `project.title_conflict` | 409 | 同 tenant 下项目标题冲突 |
 | `project.invalid_transition` | 409 | 项目阶段非法跳转 |
 | `project.minimum_structure_missing` | 422 | 进入下一阶段前缺必要结构 |

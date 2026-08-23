@@ -233,19 +233,77 @@ Director 对话采用两条并发车道，而不是允许同一 transcript 乱�
   `InspirationBrief`、用户确认和阶段推进的来源。
 - **旁路线程**由用户显式从一个已提交的主线程 anchor fork，使用独立
   `task_kind: 'director_side_query'`。它可以在主线程任务运行时独立提供项目资料检索、术语解释和只读问答，不争用主线程
-  turn lease，也不阻塞主线程完成。
+  turn lease，也不阻塞主线程、阶段推进或其它业务命令完成。同项目 Director reply 或仍在运行主 turn 已提交的 user
+  message 都可以作为 anchor；服务端只接受属于该项目唯一主 conversation 的持久消息，并从消息行解析权威 sequence。
 - fork 继承的主线程历史只作 reference context；系统必须在上下文中插入不可绕过的 side boundary，明确只有 boundary
   之后的旁路问题是当前指令。旁路不得续做继承历史里的任务、确认、tool call 或待执行计划。
 - 旁路线程只获得 L1 与只读 Context facade，不获得任何 Director L2 工具；不得修改项目、消息主 transcript、
   `InspirationBrief`、大纲、图谱或状态机，也不得调度其它 Agent。旁路答案不会自动回灌主线程；M1 仅允许用户手工复制，
   后续若增加“采纳到主线”，必须作为新的显式、可审计用户命令设计。
-- 旁路线程是 ephemeral：运行期可在主/旁路间切换，但关闭或 TTL 到期后丢弃旁路 transcript，不支持 rename / resume。
-  LLM usage 与脱敏 task/安全审计仍按法规和计量要求持久化，正文与问答原文不复制进 EventStore。
-- M1 每个主 conversation 最多打开一个旁路线程，旁路线程内部同样逐 turn 串行，禁止 side-of-side 嵌套。
+- 旁路线程是 ephemeral：运行期可在主/旁路间切换，但关闭、idle TTL 或 hard TTL 到期后丢弃旁路 transcript，不支持
+  rename / resume。LLM usage 与脱敏 task/安全审计仍按法规和计量要求持久化，正文与问答原文不复制进 EventStore、
+  `idempotency_keys` 或任何 PostgreSQL 业务表。
+- M1 每个主 conversation 最多打开一个旁路线程，旁路线程内部同样逐 turn 串行，禁止 side-of-side 嵌套。旁路只能从
+  PostgreSQL 主消息 ID 创建；旁路 message ID 永远不能成为另一个旁路的 anchor。
+
+##### 6.1.2.1 公开身份、快照与所有权
+
+- 客户端生成 UUIDv7 `side_thread_id`，以幂等 `PUT` 从 `anchor_message_id` 创建旁路。公开 API 继续只按
+  `project_id` 寻址主会话，不接受或返回 `conversation_id`；service 在 RLS 读取中解析唯一主 conversation、anchor
+  sequence，并把二者作为内部冻结身份贯穿 Store、Context、Gateway task 与审计。
+- 创建时服务端对 `sequence <= anchor.sequence` 的规范化主消息 envelope 计算 `anchor_snapshot_hash`。后续每个 turn
+  都按同一 anchor 从 PostgreSQL 重装并复核该 hash；anchor 后主线继续追加消息、完成正在运行的主 turn 或推进阶段，都不
+  能改变旁路继承的 reference context。创建只允许项目当时处于 `INSPIRATION`；创建后项目阶段变化不取消只读旁路，
+  因为旁路不拥有任何状态写能力。
+- 旁路归创建它的 `tenant_id + user_id` 私有所有；所有 route 先复核当前项目与唯一主 conversation 可见，再校验 Store
+  owner。PUT/GET/message 对跨 tenant/project/user、已关闭或过期统一返回 `director.side_thread_not_found`，不得泄漏资源
+  是否曾存在；幂等 DELETE 对同样情形统一返回 204。
+  “每条主 conversation 一个打开旁路”是全 conversation 约束，不因同 tenant 内更换用户而另开第二条。
+
+##### 6.1.2.2 Ephemeral Store 与有界生命周期
+
+- 正文唯一 Store 是共享 Valkey，不使用进程内 `Map`，使正常 API 进程重启不会丢失已完成旁路。key schema、TTL 与原子
+  脚本以 `data-model.md §1.4.1` 为真相源；正文 state 的 idle TTL 固定 30 分钟、hard TTL 固定为创建后 2 小时，取两者
+  较早者为 `expires_at`。创建、turn claim/reclaim 与成功发布刷新 idle TTL；GET 不刷新，避免轮询把临时线程永久保活。
+- 旁路最多接纳 8 个不同 `client_message_id`，同一 logical message 最多 3 个 provider attempt；只保留最多 8 组成功
+  user/director pair。达到任一上限返回 `director.side_thread_limit_reached`，不静默裁掉 transcript，也不自动新开线程。
+- 显式关闭先原子清除全部问答正文、operation snapshot 与主 conversation 的 open pointer，再把无正文 closing/tombstone
+  元数据保留到 hard TTL。DELETE 幂等返回 204；本机在途 task 立即 abort，跨实例 holder 最迟在下一次 10 秒续租检查时
+  发现 owner/state 丢失并停止。关闭后迟到 provider 结果只能形成真实 usage/task 审计，Store owner-token CAS 必须拒绝
+  发布答案。
+- API 进程 graceful shutdown 必须停止接单、abort 全部在途旁路 task、等待 terminal audit 与 Store 收敛，再释放 timer；
+  HTTP client abort 只 detach waiter，受管 task 继续到可由 GET/同 ID replay 对账的终态。Valkey 断线或重启会让在途 holder
+  立即失效；由于 Valkey 明确关闭 AOF/RDB，数据丢失后 route 必须返回 `director.side_thread_not_found`，不得凭 EventStore
+  或主 transcript 重建、猜测恢复旁路正文。
+
+##### 6.1.2.3 旁路 turn 串行、幂等与任务审计
+
+- 旁路接口故意不使用持久 `Idempotency-Key`：把成功响应冻结进 PostgreSQL 会永久保存旁路问答，破坏 ephemeral
+  边界。创建由 path 中的 client-generated `side_thread_id` 幂等；每个消息由 `client_message_id + canonical request_hash`
+  在 Valkey operation ledger 内幂等。该保证只覆盖旁路尚存的生命周期，线程消失后客户端必须生成新的 thread/message ID。
+- 同 `client_message_id + hash` 正在执行时返回 `request.idempotency_in_progress`，已成功则恢复同一消息 pair，
+  failed-final 则恢复冻结错误；同 ID 不同 hash 返回 `director.side_thread_message_id_conflict`。不同 message 争用活跃 turn
+  返回 `director.side_thread_turn_in_progress`。retryable 失败允许同 logical message 显式重试，但每个真实 attempt 新建
+  `task_id` 与 Director message ID、最多 3 次；这样每次 provider 成本与 `agent.task_*` 生命周期保持真实，不把多次计算
+  冒充一次任务。
+- 固定顺序为：schema/可见性 → Valkey existing-operation inspect → 新 operation 的 L1 `chat_input` → 原子
+  begin/freeze blocked 或 claim 安全 attempt/task identity → `agent.task_started` → Context 固定快照 →
+  `Gateway.callStream`/`meteredLlmStream` → L1 `inspiration` 输出检查 →
+  `llm.stream_completed + agent.task_completed` terminal audit → Store owner/revision CAS 发布 pair。L1 输入命中只在临时
+  operation snapshot 冻结 blocked response，不保存消息、不启动 task、不调用 provider。inspect 先恢复既有 operation；
+  对全新 ID，L1 是无副作用的 4,000 字符有界扫描，随后 begin Lua 必须重新验证 active turn/limit，因此不需要在安全扫描前
+  留一个可能因进程崩溃永久卡住的半成品 claim。
+- 每个成功 pair 使用旁路内单调 `sequence`、共同 `task_id` 与 `reply_to_message_id`；`side_thread.revision` 每发布一组 pair
+  加 1。Gateway 结果、模型文本或伪造 tool call 都没有业务 Repository capability；service 只注入只读 anchor source、
+  ephemeral Store、Gateway、内容安全、quota 与受限 audit port，绝不注入 conversation/project/Brief 写端口。
+- `agent.task_started` 对 side query 使用 v2 payload，持久记录 `side_thread_id / anchor_message_id / anchor_sequence /
+  client_message_id / attempt_no`，不记录 question、answer、prompt 或 blocked term 明文；成功/失败、`llm.*` 与
+  `llm_usage_events` 继续以 `task_id` 串联。终态 audit 在公开答案前完成；若 audit 或最终 Store CAS 失败，答案不得返回或
+  回写主线，已发生的 provider usage 仍逐 attempt 真实记账。
 
 旁路线程拥有“隔离只读 fork”这一独立主要不变量，必须建立独立 issue 与验收证据；它不与 #129 主线程消息闭环混入
-同一原子实现提交。其 API、ephemeral store/TTL、关闭收敛和 UI 切换在该 issue 中定稿，#129 先提供已确认的 TaskKind、
-权限和主线程快照语义。
+同一原子实现提交。后端 API、ephemeral store/TTL 与关闭收敛由 #137 交付；UI 切换仍属于后续 Track C issue，不在
+#137 偷跑。#129 已提供的 TaskKind、静态权限和主线程快照语义继续作为前置地基。
 
 #### 6.1.3 后续结构化产出：InspirationBrief
 

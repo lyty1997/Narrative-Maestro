@@ -728,9 +728,17 @@ Narrative Maestro 的 Agent 不是"一问一答"式无长度积累的调用—�
 
 Director 主线程是持久、线性的项目对话；M1 每项目由服务端创建且只存在一个主 conversation，公开 API 只按 `project_id` 寻址。同一会话同一时刻只允许一个活跃 turn，消息以规范化 envelope 保存 `sequence / task_id / reply_to_message_id`，user message ID 直接使用客户端 UUIDv7 供重连对账。可续租 lease 只负责协调；Director 回复最终必须以 conversation revision + last-message anchor 与项目仍在 `INSPIRATION` 的 PG CAS 做持久化 fencing，stage advance 也争用同一 lease，因而租约过期后的迟到 holder 不能乱序双写或在推进后补写回复。
 
-旁路线程参考 `/btw`，由用户显式从主线已提交锚点创建临时隔离 fork：锚点前历史仅作为只读参考，硬边界后的旁路问题才是当前任务。旁路可以在主线运行时并发提供检索、解释和问答，但只能使用 L1 / Context Orchestrator 的只读能力，不得写入主线 transcript、`InspirationBrief`、项目状态或其他业务对象，也不得自动合并回主线。
+旁路线程参考 `/btw`，由用户显式从主线已提交锚点创建临时隔离 fork：服务端解析唯一主 conversation 与 anchor sequence，
+并冻结截至 anchor 的规范化 snapshot hash；锚点前历史仅作为只读参考，硬边界后的旁路问题才是当前任务。旁路可以在主线
+运行时并发提供检索、解释和问答，但只能使用 L1 / Context Orchestrator 的只读能力，不得写入主线 transcript、
+`InspirationBrief`、项目状态或其他业务对象，也不得自动合并回主线。
 
-每个旁路 turn 使用独立 `TaskKind = director_side_query` 计费和审计；旁路正文不持久化，关闭即丢弃。M1 只允许每条主线同时存在一个旁路、旁路内串行且禁止嵌套。它与主线消息是不同的关键不变量，须以独立 issue、接口与验收证据交付；完整规约见 `docs/backend/agents/director-spec.md §6.1.2`。
+每个旁路 turn 使用独立 `TaskKind = director_side_query` 计费和审计。问答正文只进入 tenant/user-scoped Valkey Store，
+idle TTL 30 分钟、hard TTL 2 小时；持久层仅保留无正文 task/LLM/usage 关联。创建由 client-generated `side_thread_id`
+幂等，消息以 Valkey 内 `client_message_id + request hash` 幂等，避免把 ephemeral response 冻结进 PG。M1 只允许每条主线
+同时存在一个旁路、旁路内串行且禁止嵌套；HTTP abort 只 detach，显式关闭会先清正文并取消独立 side lease，绝不触碰
+main lease。完整规约见 `docs/backend/agents/director-spec.md §6.1.2`、
+`docs/backend/api/m1-api-contract.md §7.3` 与 `docs/backend/data/data-model.md §1.4.1`。
 
 #### 8.7.2 三层治理模型
 

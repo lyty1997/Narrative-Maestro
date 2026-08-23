@@ -649,6 +649,31 @@ project 与 main conversation，复核当前状态和 `hasSuccessfulPair`，再�
 已过期，advance 可取得 lease 并先提交，但旧 holder 随后仍会被上面的 `project.status == INSPIRATION` CAS fence 拒绝，
 不会在 OUTLINE 后追加迟到回复。
 
+### 7.6 Director side JSON 操作：ephemeral idempotency 与审计边界
+
+`director_side_query` 不能复用 §7.5 的 PG IdempotencyRepository：其 success response 含临时 question/answer，冻结后会
+突破 TTL。side route 因此不产生 `OperationType`，也不调用 `IdempotencyRepository`；创建、消息与关闭分别依赖 path
+`side_thread_id`、Valkey `client_message_id + request_hash` operation ledger 与幂等 DELETE。完整 wire/错误语义见
+`../api/m1-api-contract.md §7.3`，key/state 原子性见 `data-model.md §1.4.1`。
+
+Side application service 不注入 `ConversationRepository` / `ProjectRepository` 的写能力。生产组合必须拆成：
+
+- `DirectorSideAnchorReader`：只读 project、唯一 main conversation 与 `sequence <= anchor` 消息；
+- `DirectorSideThreadStore`：只通过受限 Lua 端口操作 Valkey meta/state/open/lease；
+- `DirectorSideAuditPort`：只允许追加内容安全摘要、`agent.task_* / llm.*`，并查询当前 task usage 以核对 Gateway evidence；
+- Context/Gateway/quota/content-safety/ToolRegistry：沿既有只读或计量端口接入。
+
+固定跨存储顺序为 Valkey claim → task-start audit → provider/usage → terminal audit → Valkey publish。没有跨 PG/Valkey 的
+伪事务：terminal audit 未成功前不得公开 answer；terminal audit 已成功但 thread 随后关闭/过期时，task completed 仍真实
+表示计算已完成，result 只因 ephemeral lifecycle 被丢弃。任何 Store CAS 失败都不能反向删除 usage/audit，更不能把答案
+写进主 conversation“补偿”。close 永远先清正文；若 terminal audit 暂不可用，只保留无正文 closing metadata 与结构化
+错误，受管 task finalizer 在 hard TTL 内收敛，不能恢复正文来重试业务发布。
+
+HTTP abort 与主 Director 一样只 detach；retryable side attempt 已 terminal 后，同 logical message 才能以新 `task_id` 显式
+重试。非正常 API 崩溃留下的 active attempt 由 30s lease 标识；下一次访问发现 state.active_turn 存在而 owner lease 不存在
+时，先以原 task ID追加 `agent.task_abandoned`，再把 operation 原子转为 retryable。不得后台自动调用 provider，也不得在
+缺少明确 client replay 时生成新 task。
+
 ---
 
 ## 8. Service Facade

@@ -221,6 +221,7 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 ### 5.3 创作前期阶段
 
 - [x] INSPIRATION 阶段：用户与 Director 对话组织灵感
+- [x] Director 主线保持持久串行；M1 后端支持从已提交主消息开启一个 ephemeral 只读旁路做检索问答，旁路不回写业务事实；主/旁路切换 UI 留 Track C 后续 issue
 - [x] OUTLINE 阶段：用户与 Director 共同确认大纲
 - [x] RULES 阶段：世界规则与力量体系定义
 - [x] KNOWLEDGE_GRAPH 阶段：图谱搭建（卷结构、plotline、人物、势力）

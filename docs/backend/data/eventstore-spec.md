@@ -131,11 +131,38 @@ Phase 1 事件 kind 以本节为准；当前约 45 种 kind。
 
 | kind | payload |
 |---|---|
-| `agent.task_started` | `{ task_id, agent_type, task_kind }` |
+| `agent.task_started` | v1 `{ task_id, agent_type, task_kind }`；v2 在 side query 增加脱敏 invocation ref，见下文 |
 | `agent.task_progress` | `{ task_id, percent, stage }` |
 | `agent.task_completed` | `{ task_id, duration_ms }` |
 | `agent.task_failed` | `{ task_id, error_code, retryable, duration_ms }` |
 | `agent.task_abandoned` | `{ task_id, reason }` |
+
+`director_side_query` 的 `agent.task_started` 必须写 `kind_version=2`：
+
+```typescript
+interface DirectorSideTaskStartedV2 {
+  task_id: UUIDv7;
+  agent_type: 'director';
+  task_kind: 'director_side_query';
+  invocation: {
+    side_thread_id: UUIDv7;
+    anchor_message_id: UUIDv7;
+    anchor_sequence: number;
+    client_message_id: UUIDv7;
+    attempt_no: number; // 同 logical message 从 1 起，最多 3
+  };
+}
+```
+
+event envelope 的 `project_id / actor_id / trace_id` 继续提供 tenant/user/request 关联；payload 不重复这些字段。旁路 question、
+answer、active input、完整 prompt、blocked term 明文与 Valkey owner token 一律禁止进入 EventStore。后续
+`llm.stream_completed / llm.error_occurred / agent.task_completed|failed|abandoned` 仍写同一
+`agent_task:{task_id}` stream，并通过 task ID 与 `llm_usage_events(task_kind='director_side_query')` 串联。retryable 的同一
+`client_message_id` 每次真实 attempt 使用新 task stream，`attempt_no` 保存 logical 关联；不能覆盖前一次 usage 或把多个
+provider attempt 冒充同一 Agent task。
+
+Side thread create/GET/close 不追加 lifecycle event：它们不产生长期业务事实，强行写事件会让“临时旁路”变成可回放业务
+对象。Valkey 丢失后也不得以 v2 task event 恢复 transcript；这些字段只服务脱敏计量、排障与安全审计。
 
 ### 4.5a writer.* — Writer 外部副作用检查点
 

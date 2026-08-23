@@ -417,6 +417,50 @@ inspirations            # 灵感记录（append-only 数据流，详见 ../../fr
 `revision == anchor.sequence AND last_message_id == anchor.id` 做 CAS，并在同一事务复核项目仍为 `INSPIRATION`；CAS
 失败不得插入回复。这样 Valkey lease 过期后的旧 holder 即使迟到，也不能越过持久化 fence 形成乱序双写。
 
+#### 1.4.1 #137 Director ephemeral 旁路线程（Valkey，不建 PG 表）
+
+旁路线程不是第二条 `conversations`：PostgreSQL、EventStore 与 `idempotency_keys` 均不得保存 question/answer、active
+input 或完整 prompt。共享 Valkey 是正文唯一 owner，M1 使用以下带版本前缀 key；所有 key 都含 `tenant_id`，因为 Valkey
+没有 RLS：
+
+```text
+nm:v1:director-side:meta:{tenant_id}:{side_thread_id}
+  immutable owner/project/conversation/anchor identity + anchor_snapshot_hash
+  created_at / hard_expires_at / tombstone status；绝不含问答正文
+
+nm:v1:director-side:state:{tenant_id}:{side_thread_id}
+  revision / messages[] / operations[] / active_turn / last_activity_at / expires_at
+  问答正文唯一副本；idle TTL 30m，且不得超过 meta hard TTL 2h
+
+nm:v1:director-side:open:{tenant_id}:{conversation_id}
+  side_thread_id + owner_user_id；与 state 同 TTL，保证每条主 conversation 最多一个 open side
+
+nm:v1:lease:director-side:{tenant_id}:{side_thread_id}
+  当前 attempt owner_token；TTL 30s / 10s renew，只协调 side 内串行与关闭取消
+```
+
+`meta` 固定包含 `tenant_id / owner_user_id / project_id / conversation_id / anchor_message_id / anchor_sequence`，以及
+`anchor_snapshot_hash / created_at / hard_expires_at / status`；`state` 固定包含：
+
+- `revision`：从 0 起，每发布一组成功 pair 加 1；`messages` 必须恰有 `revision * 2` 条、sequence 从 1 连续递增，最多
+  8 pair；
+- `operations`：最多 8 个不同 `client_message_id`，每项保存 canonical request hash、attempt count、状态、冻结错误或
+  成功 message IDs；blocked snapshot 可按内容安全幂等契约短期保存，不能复制进 PG；
+- `active_turn`：至多一个，安全扫描通过后才可含 user content；同时保存
+  `client_message_id / task_id / director_message_id`，以及 `attempt_no / owner_token / expected_revision / started_at`；
+- `expires_at = min(last_activity_at + 30m, hard_expires_at)`。GET 不改变 last_activity；PUT create、logical operation
+  claim/reclaim 和成功 pair publish 才刷新。
+
+创建/重放、claim、freeze failure、publish、close 与 stale-pointer cleanup 必须各由单条 Lua `EVAL` 同时校验/修改相关 key，
+不能用多条 GET/SET 在 API 进程里拼原子性。创建脚本先清理 `open` 指向但 `state` 已不存在的 stale pointer；若另一个有效
+state 仍 open，返回 `director.side_thread_already_open`。同 owner 的 path ID 被不同 project/anchor envelope 复用返回 ID
+conflict；owner 不同或 meta 相同但 state 已消失统一返回 side-thread not-found，禁止泄漏或 PUT 复活。
+
+close 脚本先删除 state 正文与 open pointer、使 active lease 失权，再把 meta 改为不含正文的 tombstone 并保留到 hard
+TTL。Valkey 配置为 `noeviction + appendonly no + save ""`：API 进程重启通常可继续读外部 Store，但 Valkey 重启/数据丢失
+必然使旁路不可恢复；服务端只能返回 `director.side_thread_not_found`，不得从主消息、usage 或 audit 猜测重建。持久层只
+保留 `agent.task_* / llm.* / llm_usage_events` 的脱敏关联字段，详见 `eventstore-spec.md §4.5`。
+
 ## 2. Apache AGE 图 schema
 
 在同一 PostgreSQL 实例内开启 AGE 扩展，建立单张项目级图（或按 project_id 分图）。节点与边定义：

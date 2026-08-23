@@ -3734,3 +3734,25 @@ same-key 恢复和显式阶段推进已形成完整可运行闭环。设计 revi
 
 **后续边界**：隔离旁路线程只读检索问答继续由 #137 独立交付；`InspirationBrief` 结构化确认对象与 OUTLINE 门槛替换继续
 由 #138 独立设计。两项均未混入本次验收，也不影响主线程闭环判定。
+
+### 2026-08-23 | #137 Director 隔离旁路线程编码前契约确认
+
+**参考与范围**：对照 `/home/lyty/work/personal_projects/ref/codex` 的 `/side` 实现，保留“ephemeral fork、继承历史只作
+reference、hidden boundary、主/旁路线程可切换、关闭取消”的产品价值；Narrative Maestro 进一步收紧为项目内只读能力，
+不允许参考实现中的显式 mutation。本切片只设计 #137 后端，前端切换 UI、provider function tools、通用 evidence 检索与
+InspirationBrief 仍不在范围。
+
+**公开契约**：新增 project-scoped side thread PUT/GET/message POST/DELETE。客户端 UUIDv7 side/message identity
+分别承担创建与消息的生命周期内幂等，不把问答快照写入 PG `idempotency_keys`；服务端解析唯一主 conversation 与已提交
+user/director anchor sequence，冻结规范化 snapshot hash。每个主 conversation 最多一个 open side、owner 限
+tenant/project/user、side 内串行且禁止 side-of-side；同 logical message 可在 retryable failure 后最多 3 个真实 task
+attempt，每次独立计量审计。
+
+**Store、取消与审计**：问答正文唯一副本放共享 Valkey，30 分钟 idle / 2 小时 hard TTL、最多 8 个 logical message
+与 8 组成功 pair；PUT/claim/publish/close 全部以 Lua 原子维护 meta/state/open/lease。side lease 与 main lease 完全分离，
+最终发布以 Valkey owner + expected revision CAS；HTTP abort 只 detach，DELETE 先清正文并使在途 holder 失权。持久层仅写
+无正文 `agent.task_started` v2、terminal `agent/llm` 与真实 usage；Valkey 重启丢失后稳定 not-found，不从审计重建。
+
+**计划与门禁**：Phase 1/implementation plan 已加入 M1.B.03b（3 PD），Track B 与总工日相应重算。当前仅修改设计文档，
+未改 shared schema、生产代码或 migration；上述公开契约已获用户确认，编码门禁解除。下一步进入
+service/store/API/测试实现，未完成前不得把 #137 判为功能验收通过。

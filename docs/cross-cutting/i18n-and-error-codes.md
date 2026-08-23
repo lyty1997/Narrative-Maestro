@@ -175,6 +175,10 @@ M1 新增错误码必须同时更新：`backend/api/m1-api-contract.md §9`、sh
 | `director.turn_in_progress` | 409 | 同一项目唯一主 conversation 已有另一幂等 turn 持有协调 lease；本条 user 未落库 |
 | `director.turn_superseded` | 409 | 持久化 anchor/project fence 未命中，迟到 Director 回复被拒绝落库 |
 | `director.message_id_conflict` | 409 | client message ID 已被不相同的 envelope / task 占用，拒绝覆盖 |
+| `director.side_thread_not_found` | 404 | ephemeral 旁路不存在、关闭/过期/丢失或不属于当前 tenant/project/user；统一不泄漏存在性 |
+| `director.side_thread_already_open` | 409 | 项目唯一主 conversation 已有另一条 open 旁路 |
+| `director.side_thread_turn_in_progress` | 409 | 旁路已有另一 logical message 在执行，保持 side 内串行 |
+| `director.side_thread_limit_reached` | 422 | 旁路达到固定 logical message / attempt / pair 上限，需关闭后用新 ID 创建 |
 | `quota.daily_token_limit_reached` | 429 | 用户日 token 软上限 100% 阻塞（quota-billing.md §3） |
 | `quota.project_monthly_cost_limit_reached` | 429 | 项目月成本 100% 阻塞 |
 | `llm.gateway_circuit_tripped` | 503 | LLM Gateway 五层兜底耗尽，或 Writer task 的计量重试预算耗尽；后者 params 含 `scope=task` |

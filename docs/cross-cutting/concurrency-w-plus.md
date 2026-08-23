@@ -87,6 +87,26 @@ Phase 1 不做多人协作，但同一作者多设备 / 多浏览器 tab / 多�
 - 浏览器 abort 只 detach HTTP waiter，不触发上述任务取消或 release；后台继续续租到成功/失败终态。正常终态由原
   holder compare-and-release，release 失败只记录并交 TTL 回收，不能回滚已提交消息或阶段推进。
 
+#### 2.5 Director ephemeral side turn（#137）
+
+- side turn 使用独立 key `nm:v1:lease:director-side:{tenant_id}:{side_thread_id}`，绝不获取
+  `nm:v1:lease:director-main:*`。因此主 turn、stage advance 与 side query 可以真实并行；任何一条车道的 acquire、renew、
+  abort 或 release 都不得操作另一条车道的 key/AbortController/task registry。
+- M1 继续使用 TTL 30s / renew 10s 的 owner-token CAS 原语，但 renew Lua 还必须同时验证 side state 仍 open、
+  `active_turn.owner_token/task_id/expected_revision` 完全匹配。显式 close 删除正文并使 lease 失权；同实例由 task registry
+  立即 abort，跨实例最迟下一轮 renew abort。Valkey connection epoch 变化与主 lease 一样使旧 handle 永久失效。
+- side 内串行由“open pointer + state.active_turn + attempt lease”三层原子检查建立：第二条 side create 返回
+  `director.side_thread_already_open`；不同 message 争用 active turn 返回 `director.side_thread_turn_in_progress`；相同
+  logical operation processing 返回 `request.idempotency_in_progress`。它们都不得写半条 side message、启动第二个 task
+  或触发 provider。
+- side 的最终 fence 在 Valkey，不在 PG：只有 owner token、active task、expected `side_thread.revision` 与 state open
+  同时匹配，Lua 才能一次发布完整 user/director pair 并 `revision + 1`。owner token 在这里可以 fence 唯一的 ephemeral
+  result store，但不能授权任何 PostgreSQL 业务写；conversation/project/Brief 仍完全不可写。
+- HTTP abort 只 detach waiter；DELETE、TTL/owner 丢失、Valkey unavailable 与 service shutdown 才取消 execution。
+  Service close 必须停止接单，向所有 side task 发 cancel，等待 provider/usage/task audit 收敛与 renewal Promise settle，
+  再关闭共享 Valkey client。API 非正常崩溃留下的 active operation 在 lease 到期后的下一次访问中被原子识别为 orphan，
+  旧 task 先补 `agent.task_abandoned`/failed audit，再允许同 logical message 以新 task ID 显式 retry；不得自动重发 provider。
+
 ### 3. 字段级 PATCH
 
 结构化字段（4 张表）走 PATCH 接口，行级 revision 仅检查"行有没有被改过"，**不限制并发改同行的不同字段**：
