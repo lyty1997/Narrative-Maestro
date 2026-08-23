@@ -28,6 +28,7 @@ export function createDirectorContextSource(
             return { project, conversation, messages: [] };
           }
           const messages = await tx.conversations.listMessagesThroughAnchor({
+            projectId: input.projectId,
             conversationId: input.conversationId,
             anchorMessageId: input.anchorMessageId
           });

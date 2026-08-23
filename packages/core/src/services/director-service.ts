@@ -9,6 +9,7 @@ import { z } from "zod";
 import {
   createUuidV7,
   ERROR_HTTP_STATUS,
+  PostgresTextSchema,
   UuidSchema,
   type ContentSafetyBlockedTerm,
   type CurrencyCode,
@@ -300,7 +301,14 @@ interface FrozenFailure {
   readonly final: boolean;
   readonly errorCode: ErrorCode;
   readonly httpStatus: number;
+  readonly params: ErrorParams;
   readonly responseBody: unknown;
+}
+
+interface DirectorGatewayCompletionEvidence {
+  readonly finalCallId: UUIDv7;
+  readonly usageEventIds: readonly UUIDv7[];
+  readonly totalChunks: number;
 }
 
 interface FailureSettlementContext {
@@ -310,6 +318,7 @@ interface FailureSettlementContext {
   readonly conversationId: ConversationId;
   readonly recordId: string;
   readonly taskId?: UUIDv7;
+  readonly gatewayCompletion?: DirectorGatewayCompletionEvidence;
   readonly taskStartedAt: Date;
 }
 
@@ -448,6 +457,7 @@ function classifyFailure(error: unknown): FrozenFailure {
       final: true,
       errorCode: error.code,
       httpStatus: error.httpStatus,
+      params: error.params,
       responseBody: {
         error_code: error.code,
         params: error.params,
@@ -460,6 +470,7 @@ function classifyFailure(error: unknown): FrozenFailure {
       final: error.idempotencyFinal,
       errorCode: error.code,
       httpStatus: error.httpStatus,
+      params: error.params,
       responseBody: { error_code: error.code, params: error.params }
     };
   }
@@ -476,6 +487,7 @@ function classifyFailure(error: unknown): FrozenFailure {
       final: !retryable,
       errorCode: "llm.gateway_circuit_tripped",
       httpStatus: ERROR_HTTP_STATUS["llm.gateway_circuit_tripped"],
+      params,
       responseBody: { error_code: "llm.gateway_circuit_tripped", params }
     };
   }
@@ -490,6 +502,7 @@ function classifyFailure(error: unknown): FrozenFailure {
       final: true,
       errorCode: "system.unknown",
       httpStatus: ERROR_HTTP_STATUS["system.unknown"],
+      params: {},
       responseBody: { error_code: "system.unknown", params: {} }
     };
   }
@@ -502,9 +515,10 @@ function classifyFailure(error: unknown): FrozenFailure {
       final: false,
       errorCode: "system.dependency_unavailable",
       httpStatus: ERROR_HTTP_STATUS["system.dependency_unavailable"],
+      params: { dependency: "coordination" },
       responseBody: {
         error_code: "system.dependency_unavailable",
-        params: { dependency: "valkey" }
+        params: { dependency: "coordination" }
       }
     };
   }
@@ -512,8 +526,21 @@ function classifyFailure(error: unknown): FrozenFailure {
     final: false,
     errorCode: "system.unknown",
     httpStatus: ERROR_HTTP_STATUS["system.unknown"],
+    params: {},
     responseBody: { error_code: "system.unknown", params: {} }
   };
+}
+
+function surfaceClassifiedFailure(error: unknown): DomainError {
+  if (error instanceof DomainError) return error;
+  const failure = classifyFailure(error);
+  return new DomainError(failure.errorCode, {
+    httpStatus: failure.httpStatus,
+    params: failure.params,
+    idempotencyFinal: failure.final,
+    message: error instanceof Error ? error.message : failure.errorCode,
+    cause: error
+  });
 }
 
 function validateUsageRows(
@@ -631,8 +658,12 @@ async function recoverTurnState(
   }
 
   const [userMessage, assistantMessage, conversationEvents, taskEvents, usageRows] = await Promise.all([
-    tx.conversations.findMessageById(operation.conversation_id, operation.user_message_id),
-    tx.conversations.findMessageById(operation.conversation_id, operation.director_message_id),
+    tx.conversations.findMessageById(command.projectId, operation.conversation_id, operation.user_message_id),
+    tx.conversations.findMessageById(
+      command.projectId,
+      operation.conversation_id,
+      operation.director_message_id
+    ),
     tx.eventStore.list({
       streamId: `conversation:${operation.conversation_id}`,
       kind: "conversation.message_added",
@@ -780,6 +811,51 @@ async function appendTaskStarted(
   });
 }
 
+async function appendGatewayCompletion(
+  tx: TenantDb,
+  ctx: Readonly<TenantContext>,
+  requestContext: Readonly<RequestContext>,
+  projectId: ProjectId,
+  taskId: UUIDv7,
+  evidence: Readonly<DirectorGatewayCompletionEvidence>
+): Promise<void> {
+  const usageRows = await tx.usage.listProjectTaskUsage(taskId, projectId);
+  validateUsageRows(usageRows, ctx, projectId, taskId);
+  const usageEventIds = usageRows.map((row) => row.id);
+  const finalUsage = usageRows.at(-1);
+  if (
+    finalUsage?.status !== "succeeded" ||
+    finalUsage.callId !== evidence.finalCallId ||
+    evidence.usageEventIds.length === 0 ||
+    evidence.usageEventIds.some((id) => !usageEventIds.includes(id)) ||
+    new Set(usageRows.map((row) => row.currency)).size !== 1 ||
+    usageEventIds.length > MAX_USAGE_EVENT_IDS
+  ) {
+    throw new ContextSourceContractError("Director Gateway 终态与 usage journal 不一致");
+  }
+
+  await tx.eventStore.append({
+    tenantId: ctx.tenantId,
+    projectId,
+    streamId: taskStreamId(taskId),
+    kind: "llm.stream_completed",
+    actorType: "director",
+    actorId: ctx.userId,
+    entityRef: { kind: "agent_task", id: taskId },
+    payload: {
+      task_id: taskId,
+      final_call_id: evidence.finalCallId,
+      usage_event_ids: usageEventIds,
+      total_chunks: evidence.totalChunks,
+      total_tokens: usageRows.reduce((total, row) => total + row.inputTokens + row.outputTokens, 0),
+      cost_microunits: usageRows.reduce((total, row) => total + row.costMicrounits, 0),
+      currency: finalUsage.currency,
+      completion_status: "succeeded"
+    },
+    traceId: requestContext.traceId
+  });
+}
+
 async function appendFailureEvidence(
   tx: TenantDb,
   deps: Readonly<DirectorServiceDeps>,
@@ -787,6 +863,17 @@ async function appendFailureEvidence(
   failure: Readonly<FrozenFailure>,
   originalError: unknown
 ): Promise<void> {
+  if (failure.final && settlement.taskId !== undefined && settlement.gatewayCompletion !== undefined) {
+    await appendGatewayCompletion(
+      tx,
+      settlement.ctx,
+      settlement.requestContext,
+      settlement.projectId,
+      settlement.taskId,
+      settlement.gatewayCompletion
+    );
+  }
+
   if (originalError instanceof ContentSafetyDomainError) {
     await tx.eventStore.append({
       tenantId: settlement.ctx.tenantId,
@@ -803,7 +890,11 @@ async function appendFailureEvidence(
     });
   }
 
-  if (originalError instanceof DirectorGatewayError && settlement.taskId !== undefined) {
+  if (
+    originalError instanceof DirectorGatewayError &&
+    settlement.taskId !== undefined &&
+    settlement.gatewayCompletion === undefined
+  ) {
     const usageRows = await tx.usage.listProjectTaskUsage(settlement.taskId, settlement.projectId);
     validateUsageRows(usageRows, settlement.ctx, settlement.projectId, settlement.taskId);
     const usageEventIds = usageRows.map((row) => row.id);
@@ -1085,6 +1176,7 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
     const recordId = begun.record.id;
     let operation: DirectorMessageOperationContextV1 | undefined;
     let failureTaskId: UUIDv7 | undefined;
+    let gatewayCompletion: DirectorGatewayCompletionEvidence | undefined;
     const taskStartedAt = begun.record.createdAt;
     try {
       const decodedOperation = decodeOperationContext(begun.record.operationContext);
@@ -1286,6 +1378,7 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
           if (
             aggregatedContent.length === 0 ||
             aggregatedContent !== gatewayResult.content ||
+            gatewayResult.usageEventIds.length === 0 ||
             !sameIds(
               usageAttempts.map((attempt) => attempt.usageEventId),
               gatewayResult.usageEventIds
@@ -1297,6 +1390,23 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
               {},
               gatewayResult.usageEventIds,
               null
+            );
+          }
+          const completionEvidence: DirectorGatewayCompletionEvidence = {
+            finalCallId: gatewayResult.finalCallId,
+            usageEventIds: gatewayResult.usageEventIds,
+            totalChunks: contentChunks.length
+          };
+          gatewayCompletion = completionEvidence;
+          const postgresContent = PostgresTextSchema.safeParse(aggregatedContent);
+          if (!postgresContent.success) {
+            throw new DirectorGatewayError(
+              "llm.provider_protocol_error",
+              false,
+              {},
+              gatewayResult.usageEventIds,
+              null,
+              postgresContent.error
             );
           }
 
@@ -1351,42 +1461,15 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
               );
             }
 
-            const usageRows = await tx.usage.listProjectTaskUsage(operation.task_id, command.projectId);
-            validateUsageRows(usageRows, ctx, command.projectId, operation.task_id);
-            const usageEventIds = usageRows.map((row) => row.id);
-            const finalUsage = usageRows.at(-1);
-            if (
-              finalUsage?.status !== "succeeded" ||
-              finalUsage.callId !== gatewayResult.finalCallId ||
-              gatewayResult.usageEventIds.length === 0 ||
-              gatewayResult.usageEventIds.some((id) => !usageEventIds.includes(id)) ||
-              new Set(usageRows.map((row) => row.currency)).size !== 1 ||
-              usageEventIds.length > MAX_USAGE_EVENT_IDS
-            ) {
-              throw new ContextSourceContractError("Director Gateway 终态与 usage journal 不一致");
-            }
-
             await appendMessageEvent(tx, ctx, requestContext, appended.message);
-            await tx.eventStore.append({
-              tenantId: ctx.tenantId,
-              projectId: command.projectId,
-              streamId: taskStreamId(operation.task_id),
-              kind: "llm.stream_completed",
-              actorType: "director",
-              actorId: ctx.userId,
-              entityRef: { kind: "agent_task", id: operation.task_id },
-              payload: {
-                task_id: operation.task_id,
-                final_call_id: gatewayResult.finalCallId,
-                usage_event_ids: usageEventIds,
-                total_chunks: contentChunks.length,
-                total_tokens: usageRows.reduce((total, row) => total + row.inputTokens + row.outputTokens, 0),
-                cost_microunits: usageRows.reduce((total, row) => total + row.costMicrounits, 0),
-                currency: finalUsage.currency,
-                completion_status: "succeeded"
-              },
-              traceId: requestContext.traceId
-            });
+            await appendGatewayCompletion(
+              tx,
+              ctx,
+              requestContext,
+              command.projectId,
+              operation.task_id,
+              completionEvidence
+            );
             await tx.eventStore.append({
               tenantId: ctx.tenantId,
               projectId: command.projectId,
@@ -1448,12 +1531,13 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
           conversationId: operation?.conversation_id ?? main.conversation.id,
           recordId,
           ...(failureTaskId === undefined ? {} : { taskId: failureTaskId }),
+          ...(gatewayCompletion === undefined ? {} : { gatewayCompletion }),
           taskStartedAt
         },
         failure
       );
       if (replay !== null) return replay;
-      throw failure;
+      throw surfaceClassifiedFailure(failure);
     }
   };
 
@@ -1559,7 +1643,7 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
         failure
       );
       if (replay !== null) return replay;
-      throw failure;
+      throw surfaceClassifiedFailure(failure);
     }
   };
 
@@ -1572,7 +1656,7 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
           await tx.conversations.findMainByProject(projectId),
           projectId
         );
-        return tx.conversations.listMessages(main.conversation.id, query);
+        return tx.conversations.listMessages(projectId, main.conversation.id, query);
       });
     },
     createMessage(ctx, requestContext, command, commandContext) {

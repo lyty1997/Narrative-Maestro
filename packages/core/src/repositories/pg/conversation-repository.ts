@@ -29,7 +29,7 @@ const PgPositiveIntegerSchema = z.number().int().positive().max(2_147_483_647);
 const ConversationCursorSchema = z
   .object({
     v: z.literal(1),
-    sort: z.literal("sequence_desc"),
+    sort: z.literal("message_sequence_desc"),
     sequence: PgPositiveIntegerSchema,
     id: z.guid()
   })
@@ -95,6 +95,7 @@ export class PgConversationRepository implements ConversationRepository {
   }
 
   async findMessageById(
+    projectId: ProjectId,
     conversationId: ConversationId,
     messageId: ConversationMessageId
   ): Promise<ConversationMessageRecord | null> {
@@ -102,17 +103,25 @@ export class PgConversationRepository implements ConversationRepository {
       .select()
       .from(conversationMessages)
       .where(
-        and(eq(conversationMessages.conversationId, conversationId), eq(conversationMessages.id, messageId))
+        and(
+          eq(conversationMessages.projectId, projectId),
+          eq(conversationMessages.conversationId, conversationId),
+          eq(conversationMessages.id, messageId)
+        )
       )
       .limit(1);
     return rows[0] ?? null;
   }
 
   async listMessages(
+    projectId: ProjectId,
     conversationId: ConversationId,
     input: Readonly<{ cursor?: string; limit: number }>
   ): Promise<ConversationMessageRecordPage> {
-    const conditions = [eq(conversationMessages.conversationId, conversationId)];
+    const conditions = [
+      eq(conversationMessages.projectId, projectId),
+      eq(conversationMessages.conversationId, conversationId)
+    ];
     if (input.cursor !== undefined) {
       const cursor = decodeAndParseCursor(input.cursor, ConversationCursorSchema);
       conditions.push(
@@ -128,7 +137,7 @@ export class PgConversationRepository implements ConversationRepository {
     return toPage(rows, input.limit, (row): string =>
       encodeCursor({
         v: 1,
-        sort: "sequence_desc",
+        sort: "message_sequence_desc",
         sequence: row.sequence,
         id: row.id
       })
@@ -137,11 +146,12 @@ export class PgConversationRepository implements ConversationRepository {
 
   async listMessagesThroughAnchor(
     input: Readonly<{
+      projectId: ProjectId;
       conversationId: ConversationId;
       anchorMessageId: ConversationMessageId;
     }>
   ): Promise<readonly ConversationMessageRecord[]> {
-    const anchor = await this.findMessageById(input.conversationId, input.anchorMessageId);
+    const anchor = await this.findMessageById(input.projectId, input.conversationId, input.anchorMessageId);
     if (anchor === null) {
       throw new Error(
         `conversation anchor 不属于指定主会话：${input.conversationId}/${input.anchorMessageId}`
@@ -152,6 +162,7 @@ export class PgConversationRepository implements ConversationRepository {
       .from(conversationMessages)
       .where(
         and(
+          eq(conversationMessages.projectId, input.projectId),
           eq(conversationMessages.conversationId, input.conversationId),
           sql`${conversationMessages.sequence} <= ${anchor.sequence}`
         )

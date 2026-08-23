@@ -175,12 +175,24 @@ export function createDirectorMainTurnLeaseService(
       const connectionEpoch = deps.client.connectionEpoch;
       const acquired = await deps.client.setNxPx(key, ownerToken, DIRECTOR_MAIN_TURN_LEASE_TTL_MS);
       if (!acquired) return { acquired: false };
+      const lease: DirectorMainTurnLease = {
+        tenantId,
+        conversationId,
+        key,
+        ownerToken,
+        connectionEpoch
+      };
       if (!isValkeyReady(deps.client) || deps.client.connectionEpoch !== connectionEpoch) {
+        try {
+          await evalOwnerScript("release", RELEASE_SCRIPT, lease);
+        } catch {
+          // 连接仍不可用时只能依赖 TTL；若已恢复，owner-token CAS 会立即清掉本次刚取得的孤儿租约。
+        }
         throw new DirectorMainTurnLeaseUnavailableError("acquire 完成期间 Valkey 连接代次发生变化");
       }
       return {
         acquired: true,
-        lease: { tenantId, conversationId, key, ownerToken, connectionEpoch }
+        lease
       };
     },
     renew: async (lease) => {

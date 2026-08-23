@@ -70,15 +70,18 @@ export interface ConversationRepository {
   findMainByProject(projectId: ProjectId): Promise<ConversationRecord | null>;
   insertMain(input: ConversationInsert): Promise<ConversationRecord>;
   findMessageById(
+    projectId: ProjectId,
     conversationId: ConversationId,
     messageId: ConversationMessageId
   ): Promise<ConversationMessageRecord | null>;
   listMessages(
+    projectId: ProjectId,
     conversationId: ConversationId,
     input: Readonly<{ cursor?: ConversationCursor; limit: number }>
   ): Promise<ConversationMessageRecordPage>;
   listMessagesThroughAnchor(
     input: Readonly<{
+      projectId: ProjectId;
       conversationId: ConversationId;
       anchorMessageId: ConversationMessageId;
     }>

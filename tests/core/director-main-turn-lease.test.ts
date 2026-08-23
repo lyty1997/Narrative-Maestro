@@ -117,6 +117,23 @@ describe("Director main turn lease", () => {
     await service.close();
   });
 
+  it("SET NX 成功后连接 epoch 改变时，以 owner token 尽力释放刚取得的孤儿租约", async () => {
+    const client = new FakeValkeyClient();
+    client.setNxPx.mockImplementationOnce(() => {
+      client.emitUnavailable(new Error("socket reset after SET"));
+      client.recover();
+      return Promise.resolve(true);
+    });
+    const service = createDirectorMainTurnLeaseService({ client, createOwnerToken: () => OWNER });
+
+    await expect(service.acquire(TENANT, CONVERSATION)).rejects.toThrow(/连接代次发生变化/);
+    expect(client.eval).toHaveBeenCalledTimes(1);
+    expect(client.eval.mock.calls[0]?.[0]).toContain("DEL");
+    expect(client.eval.mock.calls[0]?.[1]).toEqual([`nm:v1:lease:director-main:${TENANT}:${CONVERSATION}`]);
+    expect(client.eval.mock.calls[0]?.[2]).toEqual([OWNER]);
+    await service.close();
+  });
+
   it("renew/isOwner/release 都以 owner token 单条 Lua CAS，owner token 不充当 fencing revision", async () => {
     const client = new FakeValkeyClient();
     const { service, lease } = await acquired(client);

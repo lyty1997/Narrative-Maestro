@@ -363,9 +363,9 @@ M1 只存在“项目唯一主 conversation”，API 不允许调用方选择会
 interface ConversationRepository {
   findMainByProject(projectId: ProjectId): Promise<ConversationRecord | null>;
   insertMain(input: ConversationInsert): Promise<ConversationRecord>;
-  findMessageById(conversationId: ConversationId, messageId: ConversationMessageId): Promise<ConversationMessageRecord | null>;
-  listMessages(conversationId: ConversationId, input: { cursor?: ConversationCursor; limit: number }): Promise<ConversationMessageRecordPage>;
-  listMessagesThroughAnchor(input: { conversationId: ConversationId; anchorMessageId: ConversationMessageId }): Promise<ConversationMessageRecord[]>;
+  findMessageById(projectId: ProjectId, conversationId: ConversationId, messageId: ConversationMessageId): Promise<ConversationMessageRecord | null>;
+  listMessages(projectId: ProjectId, conversationId: ConversationId, input: { cursor?: ConversationCursor; limit: number }): Promise<ConversationMessageRecordPage>;
+  listMessagesThroughAnchor(input: { projectId: ProjectId; conversationId: ConversationId; anchorMessageId: ConversationMessageId }): Promise<ConversationMessageRecord[]>;
   appendUserMessage(input: ConversationUserMessageAppend): Promise<ConversationUserAppendResult>;
   appendDirectorMessageIfCurrent(input: ConversationDirectorMessageAppend): Promise<ConversationDirectorAppendResult>;
   hasSuccessfulPair(conversationId: ConversationId): Promise<boolean>;
@@ -390,8 +390,10 @@ interface ConversationRepository {
   `revision == anchor.sequence`、`last_message_id == anchor.id`、anchor 是同 task 的 user 行，并且当前 task 尚无 Director
   行；命中后才把 revision 推进一位并插入 `reply_to_message_id=anchor.id` 的回复。条件未命中返回明确
   `fence_miss`，不插入消息；调用方映射 `director.turn_superseded` 并收敛 task / idempotency 终态。
-- `listMessages` 按 `(sequence DESC, id DESC)` keyset；`listMessagesThroughAnchor` 先验证 anchor 属于同 tenant/project/
-  conversation，再读取 `sequence <= anchor.sequence`。后到消息不会改变同一 anchor 快照。`hasSuccessfulPair` 必须按
+- 所有消息读取都必须显式带 `projectId + conversationId` 谓词；tenant RLS 不能替代缺失的 project 前缀，否则无法利用
+  `(tenant_id, project_id, conversation_id, sequence DESC, id DESC)` 复合索引定位单会话。`listMessages` 按
+  `(sequence DESC, id DESC)` keyset；`listMessagesThroughAnchor` 先验证 anchor 属于同 tenant/project/conversation，再读取
+  `sequence <= anchor.sequence`。后到消息不会改变同一 anchor 快照。`hasSuccessfulPair` 必须按
   `director.reply_to_message_id = user.id AND director.task_id = user.task_id` 判定，不能用相邻位置、时间或消息数量猜配对。
 - `advanceProjectStage` 与主 turn 复用同一外层 lease；Repository 在一条 tenant transaction 内依次锁定 project 与
   唯一主 conversation，复核当前状态及至少一组成功 task/reply 消息对后，只允许 `INSPIRATION → OUTLINE`。更新未命中

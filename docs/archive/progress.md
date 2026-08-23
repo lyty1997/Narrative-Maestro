@@ -3756,3 +3756,21 @@ attempt，每次独立计量审计。
 **计划与门禁**：Phase 1/implementation plan 已加入 M1.B.03b（3 PD），Track B 与总工日相应重算。当前仅修改设计文档，
 未改 shared schema、生产代码或 migration；上述公开契约已获用户确认，编码门禁解除。下一步进入
 service/store/API/测试实现，未完成前不得把 #137 判为功能验收通过。
+
+### 2026-08-24 | Director 主会话 review 缺陷修复
+
+**核实结论**：review 的 6 条评论均可由当前控制流或 SQL 契约复现，不属于误报。Director 首次 live 请求确实会把已分类的
+Gateway / budget / coordination 错误重新抛成普通 Error；provider 成功后的输出安全拒绝与 PG fence miss 缺
+`llm.stream_completed`；provider NUL 可越过输出边界；acquire 的 epoch 后检查会遗留已取得的 owner token；消息列表 SQL
+缺 project 索引前缀；cursor discriminator 与公开契约不一致。
+
+**修复与回归**：失败收敛现在向 live caller 抛出与冻结结果同码同 params 的 `DomainError`，租约依赖统一抽象为
+`coordination`；provider 已完成且操作进入 final failure 时，先按 usage journal 追加唯一 `llm.stream_completed`，再写安全
+证据和 `agent.task_failed`。provider 输出在 conversation PG 写入前经 `PostgresTextSchema` 拒绝 NUL，并冻结为不可重试
+protocol failure；epoch 后检查失败会以 owner-token Lua CAS 尽力释放。ConversationRepository 的读取端口与 SQL 现同时携
+`project_id + conversation_id`，匹配既有复合索引；cursor 固定为 `message_sequence_desc`，旧错误值按 invalid cursor 拒绝。
+
+**验收证据**：TypeScript typecheck 通过；Director/lease/API 定向单元测试 3 files / 13 tests 通过；真实 PostgreSQL/Gitea
+全矩阵 15 files / 238 tests 通过；真实 Valkey 2 files / 10 tests 通过。新增回归覆盖 live/frozen provider 错误等价、输出
+安全与 fence 后 terminal audit、NUL 只计量一次、epoch orphan cleanup、project 复合谓词及 cursor ABI。`pnpm verify`
+全绿（41 files passed + 1 skipped；485 tests passed + 1 skipped，skip 为真实 DeepSeek key smoke）。

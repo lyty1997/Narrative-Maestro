@@ -9,6 +9,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   ContentSafetyDomainError,
   DirectorGatewayError,
+  DirectorMainTurnLeaseUnavailableError,
   STATIC_TOOL_REGISTRY,
   buildSystemDb,
   buildTenantDb,
@@ -83,7 +84,7 @@ interface FakeLease extends DirectorMainTurnLeaseService {
   readonly releaseCalls: number;
 }
 
-function createFakeLease(): FakeLease {
+function createFakeLease(acquireFailure?: Error): FakeLease {
   let acquireCalls = 0;
   let releaseCalls = 0;
   let locked = false;
@@ -98,6 +99,7 @@ function createFakeLease(): FakeLease {
     },
     acquire: (tenantId, conversationId) => {
       acquireCalls += 1;
+      if (acquireFailure !== undefined) return Promise.reject(acquireFailure);
       if (locked) return Promise.resolve({ acquired: false });
       locked = true;
       const ownerToken = createUuidV7();
@@ -144,7 +146,7 @@ function createFakeLease(): FakeLease {
   };
 }
 
-type GatewayOutcome = "success" | "retryable_failure";
+type GatewayOutcome = "success" | "retryable_failure" | "final_failure";
 
 interface FakeGateway extends DirectorLlmGatewayPort {
   readonly calls: number;
@@ -178,9 +180,9 @@ function createFakeGateway(
       callOptions.executionSignal.throwIfAborted();
       await options.barrier?.wait();
       const outcome = options.outcomes?.[calls - 1] ?? options.outcomes?.at(-1) ?? "success";
-      if (outcome === "retryable_failure") {
+      if (outcome === "retryable_failure" || outcome === "final_failure") {
         const callId = createUuidV7();
-        throw new DirectorGatewayError("llm.provider_timeout", true, {}, [], {
+        throw new DirectorGatewayError("llm.provider_timeout", outcome === "retryable_failure", {}, [], {
           callId,
           attemptNo: 1,
           retryCount: 0
@@ -286,6 +288,7 @@ async function seedDirector(): Promise<DirectorSeed> {
 
 interface HarnessOptions extends FakeGatewayOptions {
   readonly safety?: ContentSafetyService;
+  readonly leaseAcquireFailure?: Error;
 }
 
 function createHarness(
@@ -297,7 +300,7 @@ function createHarness(
   readonly gateway: FakeGateway;
   readonly safety: ContentSafetyService;
 } {
-  const lease = createFakeLease();
+  const lease = createFakeLease(options.leaseAcquireFailure);
   const gateway = createFakeGateway(seed, options);
   const safety: ContentSafetyService =
     options.safety ?? ({ check: () => Promise.resolve({ ok: true, blocked_terms: [] }) } as const);
@@ -344,7 +347,7 @@ function commandContext(operation: "director.message.create" | "project.stage.ad
 
 function readMessages(seed: Readonly<DirectorSeed>): Promise<readonly ConversationMessageRecord[]> {
   return withTenantTransaction(seed.ctx, async (db) => {
-    const page = await db.conversations.listMessages(seed.conversationId, { limit: 100 });
+    const page = await db.conversations.listMessages(seed.projectId, seed.conversationId, { limit: 100 });
     return page.items;
   });
 }
@@ -475,6 +478,13 @@ describe("DirectorService（真 PG）", () => {
     expect(messages.map((message) => message.role)).toEqual(["user", "user"]);
     expect(messages.map((message) => message.id)).toContain(laterMessageId);
     expect(messages.some((message) => message.role === "director")).toBe(false);
+    const originalAnchor = messages.find((message) => message.id === command.clientMessageId);
+    if (originalAnchor === undefined) throw new Error("原始 anchor 应保留");
+    expect(await readTaskEventKinds(seed, originalAnchor.taskId)).toEqual([
+      "agent.task_failed",
+      "llm.stream_completed",
+      "agent.task_started"
+    ]);
 
     const replay = await harness.service.createMessage(seed.ctx, requestContext(), command, key);
     expect(replay).toMatchObject({
@@ -494,7 +504,12 @@ describe("DirectorService（真 PG）", () => {
 
     await expect(
       harness.service.createMessage(seed.ctx, requestContext(), command, key)
-    ).rejects.toBeInstanceOf(DirectorGatewayError);
+    ).rejects.toMatchObject({
+      code: "llm.gateway_circuit_tripped",
+      httpStatus: 503,
+      params: { gateway_error_code: "llm.provider_timeout" },
+      idempotencyFinal: false
+    });
     const afterFailure = await readMessages(seed);
     expect(afterFailure).toHaveLength(1);
     expect(afterFailure[0]).toMatchObject({ id: command.clientMessageId, role: "user" });
@@ -508,6 +523,132 @@ describe("DirectorService（真 PG）", () => {
     expect(taskKinds.filter((kind) => kind === "agent.task_started")).toHaveLength(1);
     expect(taskKinds).toContain("llm.error_occurred");
     expect(taskKinds.filter((kind) => kind === "agent.task_completed")).toHaveLength(1);
+    await harness.service.close();
+  });
+
+  it("nonretryable provider 失败向首次请求返回冻结后的公开错误，并由同 key 原样重放", async () => {
+    const seed = await seedDirector();
+    const harness = createHarness(seed, { outcomes: ["final_failure"] });
+    const command = messageCommand(seed);
+    const key = commandContext("director.message.create");
+
+    await expect(
+      harness.service.createMessage(seed.ctx, requestContext(), command, key)
+    ).rejects.toMatchObject({
+      code: "llm.gateway_circuit_tripped",
+      httpStatus: 503,
+      params: { gateway_error_code: "llm.provider_timeout" },
+      idempotencyFinal: true
+    });
+    const replay = await harness.service.createMessage(seed.ctx, requestContext(), command, key);
+    expect(replay).toMatchObject({
+      replayed: true,
+      responseStatus: 503,
+      responseBody: {
+        error_code: "llm.gateway_circuit_tripped",
+        params: { gateway_error_code: "llm.provider_timeout" }
+      }
+    });
+    expect(harness.gateway.calls).toBe(1);
+    await harness.service.close();
+  });
+
+  it("协调租约不可用向首次请求返回抽象 coordination 依赖错误", async () => {
+    const seed = await seedDirector();
+    const harness = createHarness(seed, {
+      leaseAcquireFailure: new DirectorMainTurnLeaseUnavailableError("valkey socket reset")
+    });
+
+    await expect(
+      harness.service.createMessage(
+        seed.ctx,
+        requestContext(),
+        messageCommand(seed),
+        commandContext("director.message.create")
+      )
+    ).rejects.toMatchObject({
+      code: "system.dependency_unavailable",
+      httpStatus: 503,
+      params: { dependency: "coordination" },
+      idempotencyFinal: false
+    });
+    expect(await readMessages(seed)).toEqual([]);
+    expect(harness.gateway.calls).toBe(0);
+    await harness.service.close();
+  });
+
+  it("provider 成功后输出安全拒绝仍先记录 stream completion，再以 task failure 收敛", async () => {
+    const seed = await seedDirector();
+    const blockedTerms = [
+      {
+        term: "禁词",
+        category: "test_policy",
+        severity: "critical" as const,
+        positions: [{ start: 0, end: 2 }]
+      }
+    ];
+    const check = vi
+      .fn<ContentSafetyService["check"]>()
+      .mockResolvedValueOnce({ ok: true, blocked_terms: [] })
+      .mockResolvedValueOnce({ ok: false, blocked_terms: blockedTerms });
+    const harness = createHarness(seed, { safety: { check } });
+    const command = messageCommand(seed);
+
+    await expect(
+      harness.service.createMessage(
+        seed.ctx,
+        requestContext(),
+        command,
+        commandContext("director.message.create")
+      )
+    ).rejects.toBeInstanceOf(ContentSafetyDomainError);
+    const messages = await readMessages(seed);
+    expect(messages).toHaveLength(1);
+    const anchor = messages[0];
+    if (anchor === undefined) throw new Error("安全拒绝后 user anchor 应保留");
+    expect(await readTaskEventKinds(seed, anchor.taskId)).toEqual([
+      "agent.task_failed",
+      "llm.stream_completed",
+      "agent.task_started"
+    ]);
+    expect(harness.gateway.calls).toBe(1);
+    await harness.service.close();
+  });
+
+  it("provider 输出含 NUL 时在 PG 边界前 final 拒绝，保留一次计量且同 key 不再调用 provider", async () => {
+    const seed = await seedDirector();
+    const harness = createHarness(seed, { content: "不可写入 PostgreSQL\u0000的输出" });
+    const command = messageCommand(seed);
+    const key = commandContext("director.message.create");
+
+    await expect(
+      harness.service.createMessage(seed.ctx, requestContext(), command, key)
+    ).rejects.toMatchObject({
+      code: "llm.gateway_circuit_tripped",
+      params: { gateway_error_code: "llm.provider_protocol_error" },
+      idempotencyFinal: true
+    });
+    const messages = await readMessages(seed);
+    expect(messages).toHaveLength(1);
+    const anchor = messages[0];
+    if (anchor === undefined) throw new Error("provider 边界拒绝后 user anchor 应保留");
+    expect(await readTaskEventKinds(seed, anchor.taskId)).toEqual([
+      "agent.task_failed",
+      "llm.stream_completed",
+      "agent.task_started"
+    ]);
+
+    await expect(
+      harness.service.createMessage(seed.ctx, requestContext(), command, key)
+    ).resolves.toMatchObject({
+      replayed: true,
+      responseStatus: 503,
+      responseBody: {
+        error_code: "llm.gateway_circuit_tripped",
+        params: { gateway_error_code: "llm.provider_protocol_error" }
+      }
+    });
+    expect(harness.gateway.calls).toBe(1);
     await harness.service.close();
   });
 

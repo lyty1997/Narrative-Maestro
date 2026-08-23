@@ -249,7 +249,7 @@ describe("#132 ConversationRepository 真 PG", () => {
     expect(late).toEqual({ kind: "fence_miss" });
 
     const messages = await withTenantTransaction(ctx, (db) =>
-      db.conversations.listMessages(fixture.conversation.id, { limit: 10 })
+      db.conversations.listMessages(fixture.projectId, fixture.conversation.id, { limit: 10 })
     );
     expect(messages.items.map((message) => message.id)).toEqual([newUserId, oldUserId]);
   });
@@ -291,7 +291,7 @@ describe("#132 ConversationRepository 真 PG", () => {
     expect(results.map((result) => result.kind).sort()).toEqual(["appended", "fence_miss"]);
 
     const messages = await withTenantTransaction(ctx, (db) =>
-      db.conversations.listMessages(fixture.conversation.id, { limit: 10 })
+      db.conversations.listMessages(fixture.projectId, fixture.conversation.id, { limit: 10 })
     );
     expect(messages.items).toHaveLength(2);
     expect(messages.items.filter((message) => message.role === "director")).toHaveLength(1);
@@ -359,6 +359,7 @@ describe("#132 ConversationRepository 真 PG", () => {
     );
     const beforeReply = await withTenantTransaction(ctx, (db) =>
       db.conversations.listMessagesThroughAnchor({
+        projectId: fixture.projectId,
         conversationId: fixture.conversation.id,
         anchorMessageId: userMessageId
       })
@@ -379,6 +380,7 @@ describe("#132 ConversationRepository 真 PG", () => {
     );
     const afterReply = await withTenantTransaction(ctx, (db) =>
       db.conversations.listMessagesThroughAnchor({
+        projectId: fixture.projectId,
         conversationId: fixture.conversation.id,
         anchorMessageId: userMessageId
       })
@@ -386,24 +388,42 @@ describe("#132 ConversationRepository 真 PG", () => {
     expect(afterReply.map((message) => message.id)).toEqual([userMessageId]);
 
     const page1 = await withTenantTransaction(ctx, (db) =>
-      db.conversations.listMessages(fixture.conversation.id, { limit: 1 })
+      db.conversations.listMessages(fixture.projectId, fixture.conversation.id, { limit: 1 })
     );
     expect(page1.items.map((message) => message.id)).toEqual([directorMessageId]);
     const cursor = page1.nextCursor;
     if (cursor === null) throw new Error("两条消息的第一页应返回 cursor");
     expect(JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"))).toEqual({
       v: 1,
-      sort: "sequence_desc",
+      sort: "message_sequence_desc",
       sequence: 2,
       id: directorMessageId
     });
+    const legacyCursor = Buffer.from(
+      JSON.stringify({ v: 1, sort: "sequence_desc", sequence: 2, id: directorMessageId }),
+      "utf8"
+    ).toString("base64url");
+    await expect(
+      withTenantTransaction(ctx, (db) =>
+        db.conversations.listMessages(fixture.projectId, fixture.conversation.id, {
+          limit: 1,
+          cursor: legacyCursor
+        })
+      )
+    ).rejects.toMatchObject({ code: "request.invalid_cursor" });
     const page2 = await withTenantTransaction(ctx, (db) =>
-      db.conversations.listMessages(fixture.conversation.id, {
+      db.conversations.listMessages(fixture.projectId, fixture.conversation.id, {
         limit: 1,
         cursor
       })
     );
     expect(page2.items.map((message) => message.id)).toEqual([userMessageId]);
+
+    const otherProject = await seedProjectWithMain(ctx);
+    const crossProjectRead = await withTenantTransaction(ctx, (db) =>
+      db.conversations.listMessages(otherProject.projectId, fixture.conversation.id, { limit: 10 })
+    );
+    expect(crossProjectRead.items).toEqual([]);
   });
 
   it("跨租户占用同一 client message ID 时返回冲突且不泄漏/破坏另一会话", async () => {
@@ -434,7 +454,7 @@ describe("#132 ConversationRepository 真 PG", () => {
     expect(conflict).toEqual({ kind: "message_id_conflict" });
     await expect(
       withTenantTransaction(b, (db) =>
-        db.conversations.findMessageById(projectB.conversation.id, sharedMessageId)
+        db.conversations.findMessageById(projectB.projectId, projectB.conversation.id, sharedMessageId)
       )
     ).resolves.toBeNull();
   });
