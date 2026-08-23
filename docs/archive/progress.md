@@ -3719,3 +3719,18 @@ provider cancel signal；DirectorService 跟踪受管 Promise，shutdown 停止�
 passed + 1 skipped；484 tests passed + 1 skipped，skip 为真实 DeepSeek key smoke）；migration runner 隔离回归与 0008
 历史回填/UUIDv7/唯一主会话/不伪造事件/up-down-up 确定性回归均通过，`git diff --check` 与新增 shell `bash -n` 通过。
 当前仍是本地未提交实现，尚无远程 commit / CI 证据，因此不提前关闭 #129/#132，M1.B.03 继续标 `[→]`。
+
+### 2026-08-23 | #129 / #132 Director 主会话远程验收完成
+
+**提交与 CI 证据**：实现提交 `e91664df75af8dbd7316b51697d53010a9f6bfef` 已推送 `dev`；GitHub Actions
+[CI #136](https://github.com/lyty1997/Narrative-Maestro/actions/runs/32646799538) 三项 job 全绿。远程重新通过
+TypeScript / ESLint / unit / integration / build，migration up/down/runner、0003/0004 与新增 0008 专项回归，Valkey / PG
+真实服务矩阵、runtime smoke 和 dependency vulnerability audit。
+
+**验收结论**：#132 的唯一主 conversation、规范化消息 envelope 与持久化 anchor fencing 已成为 #129 的稳定地基；
+#129 的 sync-only Director API、`director_inspiration` TaskKind、Context / ToolRegistry、共享可续租 lease、PG 最终 CAS、
+same-key 恢复和显式阶段推进已形成完整可运行闭环。设计 review 的 3 个 P1 阻塞与 5 个 P2 一致性问题均有实现和反例测试
+证据，M1.B.03 由 `[→]` 更新为 `[x]`，#129/#132 可按本条远程证据关闭。
+
+**后续边界**：隔离旁路线程只读检索问答继续由 #137 独立交付；`InspirationBrief` 结构化确认对象与 OUTLINE 门槛替换继续
+由 #138 独立设计。两项均未混入本次验收，也不影响主线程闭环判定。

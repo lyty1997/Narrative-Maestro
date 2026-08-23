@@ -304,7 +304,7 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   DoD：Director / Writer / Reviewer 取到各自工具箱；GraphBuilder / Stylist 先占位；单测证明 Orchestrator raw 工具不可见。
   风险：只做静态授权，不做 marketplace / 插件动态注册。
 
-- [→] **M1.B.03** Director Agent 骨架（2026-08-23 起 / 3 PD）
+- [x] **M1.B.03** Director Agent 骨架（2026-08-23 / 3 PD）
   描述：INSPIRATION 阶段 Director 主线程引导对话；M1 每项目由服务端创建唯一主 conversation，每个新安全 user intent 以 `director_inspiration` 开独立 task，同 key reclaim 复用原 task/消息身份；HTTP 只交付 sync，服务端以 `Gateway.callStream → meteredLlmStream` 聚合 provider stream。同一 conversation 的 turn 以可续租 lease 协调、以 PG anchor/project CAS fencing；进入 OUTLINE 只接受独立、显式、幂等的用户确认，不做独立核验 / 反质询 / 节奏聚合。
   依赖：M1.A.12 / M1.B.01 / M1.B.02 / #132 conversations 持久化地基
   DoD：用户与 Director 多轮对话；`client_message_id=user.id`、`task_id` 与 `reply_to_message_id` 使 GET/retry 可精确对账且每 turn 最多一对消息；`conversation_id + anchor_message_id/sequence` 保证每轮快照确定；不同 key 并发主 turn 在消息落库前稳定返回 `director.turn_in_progress`；租约过期旧 holder、后到 turn 与 stage 先推进均被最终 CAS 拒绝迟到回复；客户端断开后受管任务继续到计量/消息/事件终态；用户主动确认后 project status 只跳一次 OUTLINE；EventStore 新写 `conversation.created/message_added`、`project.stage_advanced` 使用已定义版本且不复制正文。
