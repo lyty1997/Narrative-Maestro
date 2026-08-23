@@ -200,6 +200,12 @@ function buildApp(
     projectService,
     chapterService,
     ruleService,
+    directorService: {
+      listMessages: reject,
+      createMessage: reject,
+      advanceStage: reject,
+      close: () => Promise.resolve()
+    },
     writerGenerationService: { startGeneration: reject, close: () => Promise.resolve() },
     config
   });

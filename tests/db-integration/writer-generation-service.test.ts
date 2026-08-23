@@ -290,7 +290,7 @@ function assembledContext(
     metadata: {
       taskId,
       inputBudgetTokens: 100_000,
-      sourceSnapshot: { chapterRevision, ruleRevision, baseGitRef },
+      sourceSnapshot: { kind: "writer", chapterRevision, ruleRevision, baseGitRef },
       totalTokensUsed: 20,
       itemsIncluded: ["chapter_detailed_outline"],
       itemsDropped: [],

@@ -14,6 +14,7 @@ import type { DbTransaction, SystemDb, TenantDb } from "../../db/transaction.ts"
 import { PgAuthRepository } from "./auth-repository.ts";
 import { PgChapterRepository } from "./chapter-repository.ts";
 import { PgChapterVersionRepository } from "./chapter-version-repository.ts";
+import { PgConversationRepository } from "./conversation-repository.ts";
 import { PgEventStoreRepository } from "./eventstore-repository.ts";
 import { PgIdempotencyRepository } from "./idempotency-repository.ts";
 import { PgProjectRepository } from "./project-repository.ts";
@@ -25,6 +26,7 @@ import { PgVolumeRepository } from "./volume-repository.ts";
 export function buildTenantDb(tx: DbTransaction): TenantDb {
   return {
     projects: new PgProjectRepository(tx),
+    conversations: new PgConversationRepository(tx),
     volumes: new PgVolumeRepository(tx),
     rules: new PgRuleRepository(tx),
     chapters: new PgChapterRepository(tx),
@@ -47,6 +49,7 @@ export function buildSystemDb(tx: DbTransaction): SystemDb {
 export { PgAuthRepository } from "./auth-repository.ts";
 export { PgChapterRepository } from "./chapter-repository.ts";
 export { PgChapterVersionRepository } from "./chapter-version-repository.ts";
+export { PgConversationRepository } from "./conversation-repository.ts";
 export { PgEventStoreRepository } from "./eventstore-repository.ts";
 export { PgIdempotencyRepository } from "./idempotency-repository.ts";
 export { PgProjectRepository } from "./project-repository.ts";

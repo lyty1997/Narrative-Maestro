@@ -314,6 +314,8 @@ COMPLETED --> [*]
 | `WRITING` | 章节生产、审核、修改与连续推进 |
 | `COMPLETED` | 完成主要创作流程并进入收尾导出 |
 
+`INSPIRATION` 的后续结构化交付物预留为经用户确认的 `InspirationBrief`：Director 只生成草案或增量建议，确认后的稳定 revision 才能成为后续阶段输入。M1 在该对象完成独立设计与迁移前，暂以“一次成功的用户消息 / Director 回复对”作为允许显式推进到 `OUTLINE` 的操作门槛；两套门槛不得长期并存。详细边界见 `docs/backend/agents/director-spec.md §6.1.3`。
+
 ### 5.3 项目级约束
 
 - 常规新项目不经过显式 `ONBOARDING`，直接从 `INSPIRATION` 开始。
@@ -722,6 +724,14 @@ Narrative Maestro 的 Agent 不是"一问一答"式无长度积累的调用—�
 
 三者独立演化：transcript 和 UI 可以无限增长，live context 必须始终控制在 token 预算内。三分离的意义在于：**Agent 的推理工作集不是对话历史的残留，而是每次被主动装配出来的**——这是后续三层模型能成立的前提。
 
+##### 8.7.1.1 Director 主线 / 旁路隔离
+
+Director 主线程是持久、线性的项目对话；M1 每项目由服务端创建且只存在一个主 conversation，公开 API 只按 `project_id` 寻址。同一会话同一时刻只允许一个活跃 turn，消息以规范化 envelope 保存 `sequence / task_id / reply_to_message_id`，user message ID 直接使用客户端 UUIDv7 供重连对账。可续租 lease 只负责协调；Director 回复最终必须以 conversation revision + last-message anchor 与项目仍在 `INSPIRATION` 的 PG CAS 做持久化 fencing，stage advance 也争用同一 lease，因而租约过期后的迟到 holder 不能乱序双写或在推进后补写回复。
+
+旁路线程参考 `/btw`，由用户显式从主线已提交锚点创建临时隔离 fork：锚点前历史仅作为只读参考，硬边界后的旁路问题才是当前任务。旁路可以在主线运行时并发提供检索、解释和问答，但只能使用 L1 / Context Orchestrator 的只读能力，不得写入主线 transcript、`InspirationBrief`、项目状态或其他业务对象，也不得自动合并回主线。
+
+每个旁路 turn 使用独立 `TaskKind = director_side_query` 计费和审计；旁路正文不持久化，关闭即丢弃。M1 只允许每条主线同时存在一个旁路、旁路内串行且禁止嵌套。它与主线消息是不同的关键不变量，须以独立 issue、接口与验收证据交付；完整规约见 `docs/backend/agents/director-spec.md §6.1.2`。
+
 #### 8.7.2 三层治理模型
 
 | 层 | 对象 | 触发点 | 主要机制 |
@@ -855,6 +865,9 @@ Phase 1 坚持**高价值核心结构优先**原则：优先重建人物/势力/
 ### 9.4 auto_advance 开关与最小可写门槛
 
 Phase 1 把"导入后是否跳过阶段确认直接推进"从 `guidance_level` 中独立出来，作为一个**正交的项目级开关** `auto_advance: boolean`（默认 `false`）。这样做的原因：`guidance_level`（guided / balanced / autonomous）只调节 Director 的话术密度与主动性，而"是否自动推进"是流程控制问题——把两种性质绑在同一字段上会让 autonomous 既像风格又像流程模式，边界含糊。
+
+M1 普通创建路径不消费该开关：无论 `auto_advance` 为何，`INSPIRATION → OUTLINE` 都只能由用户显式调用
+`project.stage.advance`。M1 中保留字段是为了未来导入路径兼容，不能被普通 Director 回复或工具调用解释为自动推进授权。
 
 完整交互流程：
 
@@ -1125,10 +1138,10 @@ Phase 1 的数据落在三类存储上：**PostgreSQL**（事实 / 半结构化 
 > 摘要：
 > - **§1 PostgreSQL 表结构**（认证表 + 业务表 + RLS policy + tenant_id 全局约束）
 >   - 1.0 身份与多租户表：users / accounts / sessions / verification_tokens / tenants / tenant_members / llm_usage_events / quota_monthly_buckets / extension_agent_configs
->   - 1.1 项目与结构性实体：projects / outlines / volumes / rules / chapters / plotlines / story_arcs / conversations / inspirations
+>   - 1.1 项目与结构性实体：projects / outlines / volumes / rules / chapters / plotlines / story_arcs / conversations / conversation_messages / inspirations
 >   - 1.2 知识图谱节点事实表（10 类实体一一独立表）
 >   - 1.3 证据链 / pending / 事件溯源 / 快照：graph_pending_patches / event_store / snapshots / review_reports
->   - 1.4 其它支撑表：story_arcs / conversations / inspirations
+>   - 1.4 其它支撑表：story_arcs / conversations / conversation_messages / inspirations
 > - **§2 Apache AGE 图 schema** — 节点标签 + 边定义 + 与 PG 事实表 ID 互引
 > - **§3 Git 仓库布局** — 每项目一仓库（gitea-internal/<tenant_uuid>/<project_uuid>.git）
 > - **§4 实体关系 ERD** — PlantUML 图

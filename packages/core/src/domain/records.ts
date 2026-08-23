@@ -22,7 +22,17 @@ import type {
   UUIDv7
 } from "@narrative-maestro/shared";
 
-import type { ChapterId, ProjectId, RuleId, StoryArcId, TenantId, UserId, VolumeId } from "../context.ts";
+import type {
+  ChapterId,
+  ConversationId,
+  ConversationMessageId,
+  ProjectId,
+  RuleId,
+  StoryArcId,
+  TenantId,
+  UserId,
+  VolumeId
+} from "../context.ts";
 
 // projects 表
 export interface ProjectRecord {
@@ -41,6 +51,35 @@ export interface ProjectRecord {
   deletedAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
+}
+
+// conversations：M1 每项目恰好一条服务端主会话；revision/lastMessageId 是持久化 fencing 尾指针。
+export interface ConversationRecord {
+  id: ConversationId;
+  tenantId: TenantId;
+  projectId: ProjectId;
+  revision: number;
+  lastMessageId: ConversationMessageId | null;
+  contextSnapshot: Readonly<Record<string, unknown>>;
+  deletedAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export type ConversationMessageRole = "user" | "director";
+
+// conversation_messages：正文逐行保存；同 task 的 user/director 通过 replyToMessageId 精确配对。
+export interface ConversationMessageRecord {
+  id: ConversationMessageId;
+  tenantId: TenantId;
+  projectId: ProjectId;
+  conversationId: ConversationId;
+  sequence: number;
+  role: ConversationMessageRole;
+  content: string;
+  taskId: UUIDv7;
+  replyToMessageId: ConversationMessageId | null;
+  createdAt: Date;
 }
 
 // volumes 表（M1 每个项目至少有一条 active volume_number=1 的真实默认卷）

@@ -152,8 +152,13 @@ Orchestrator 产出的 `messages`。实现统一使用 `LlmGatewayRequest.maxOut
 2. **`meteredLlmStream`** 独占 provider 流的消费权；收到终态结果后先提交
    `llm_usage_events + quota_monthly_buckets`，再返回 `MeteredLlmCallResult`。
 3. **Gateway** 驱动 retry；observer 失败或客户端断开只让订阅者 detach，Gateway 继续消费、计量并完成业务调用。
-4. **HTTP / Writer 层**把 Gateway event 映射为 `../api/m1-api-contract.md §4` 的 wire SSE，负责
+4. **HTTP / Writer 层**把 Writer 的 Gateway event 映射为 `../api/m1-api-contract.md §4` 的 wire SSE，负责
    `sequence / request_id / trace_id / task_id / occurred_at / error / done`。Gateway 不提前宣告业务 `done`，因为后面还有 git commit 与 chapter 更新。
+
+`director_inspiration` 是同一流式计量入口的非 SSE 消费者：Director service 必须调用 `callStream`，向其传入只在
+服务端内存聚合 content 的 observer，并等待 Promise 的 terminal usage / ledger commit 后才持久化完整回复、一次性返回
+HTTP JSON。它不能为了“HTTP 是 sync”改走 `call()` / `meteredLlmCall`，也不能把内部 delta 或 `stream_url` 暴露给 M1
+客户端；HTTP waiter 断开只 detach，Gateway 仍由受管任务完整消费 provider stream。
 
 标识所有权：`task_id` 来自 Agent Runtime，`trace_id` 来自请求管线；Gateway 在每个物理 attempt
 外呼前生成新的 UUIDv7 `call_id` 与递增 `attempt_no`。provider 响应 request ID 只作诊断，不能替代系统 `call_id`，也不得进入 prompt。
@@ -394,6 +399,8 @@ Phase 1 采用**默认 + 覆盖（混合方案）**：
 | `reviewer_structural` | **deepseek-reasoner** | 重 | 结构层 6 维判断 + 跨章节奏 + pending 增量审核，需复杂推理 |
 | `graphbuilder_extract`（节点段） | deepseek-chat | 中 | 多类型结构化输出，schema 严格，V3 JSON 模式稳 |
 | `graphbuilder_extract`（关系段） | glm-4-flash | 轻 | 关系层规模小、模式清晰，单价低 |
+| `director_inspiration` | deepseek-chat | 中 | INSPIRATION 多轮引导；与审核转译分账、分路由 |
+| `director_side_query` | deepseek-chat | 中 | 隔离旁路的项目内检索问答；单独计量且不污染主线程 |
 | `director_translate` | deepseek-chat | 中 | 归纳 + 用户对话风格 |
 | `director_verify` | **deepseek-reasoner** | 重 | 独立核验需复杂推理 + 反质询 |
 | `import_analysis` | **kimi-v1-128k** | 重 | 多文档语义解析 + 跨章关联，需长 context |
@@ -580,7 +587,7 @@ interface ProviderAttemptPlan {
 ```
 
 - `model_requested` 始终保留最初路由 / 用户选择；`model_used` 与 `provider_used` 来自本 attempt 的预选计划。
-- concrete adapter 一次只能执行计划中的一个物理请求，且其 canonical `providerId` 必须与计划一致；adapter 内禁止重试、切 provider 或降级。Gateway 驱动这些动作，并让每个可能消耗 token 的 attempt 独立经过 `meteredLlmCall`。
+- concrete adapter 一次只能执行计划中的一个物理请求，且其 canonical `providerId` 必须与计划一致；adapter 内禁止重试、切 provider 或降级。Gateway 驱动这些动作，并让每个可能消耗 token 的 attempt 按实际 transport 独立经过 `meteredLlmCall` 或 `meteredLlmStream`。
 - 外呼前必须校验 `attemptNo >= 1`、实际模型价格存在且有效、provider `cost_multiplier` 为有限非负数。任何校验失败都不得调用 provider。
 - 同步调用走 `meteredLlmCall`，流式调用走对称的 `meteredLlmStream`；二者共享预检与 ledger finalizer，禁止复制两套成本公式或事务逻辑。
 - provider 流式 `usage` 是 adapter Promise 的**唯一终态结果**，不是普通 delta；`meteredLlmStream` 提交 ledger 并取得 `usage_event_id` 后，Gateway 才能向 observer 发 `usage`。
@@ -591,16 +598,16 @@ interface ProviderAttemptPlan {
 
 #### 8.1.2 成本归因校验（调用前 fail-fast）
 
-`meteredLlmCall` 在**调用 provider 之前**先校验成本归因，避免把钱花在归错账的请求上（A.04 落地）：
+`meteredLlmCall` 与 `meteredLlmStream` 在**调用 provider 之前**共享同一成本归因校验，避免把钱花在归错账的请求上（A.04 落地）：
 
 1. **结构性**：`chapter_id` 非空 ⟹ `project_id` 必须非空（章节成本必须能归属到某项目）。
 2. **`chapter ∈ project` 强校验**：经注入的 `resolveChapterProjectId(ctx, chapterId)` 钩子解析章节**实际所属** `project_id`，与归因 `project_id` 比对——**跨项目**（章节实属 B 却归因 A）、章节不存在 / 跨租户不可见（解析返回 null）、带 `chapter_id` 却未注入解析钩子，一律抛 `AttributionError` 拒绝，**不发起 provider 调用、不写流水**。
 
-> 分层：计量层**拥有不变量**（解析出的 project 必须等于归因 project），但把章节归属的 **DB 查询委托给注入钩子**（通常由已持 chapter repo 的 `chapter-service` 实现），`meteredLlmCall` 自身保持 DB 无关。
+> 分层：计量层**拥有不变量**（解析出的 project 必须等于归因 project），但把章节归属的 **DB 查询委托给注入钩子**（通常由已持 chapter repo 的 `chapter-service` 实现），两个 metered 入口自身保持 DB 无关。
 
 #### 8.1.3 账期 period_month 按用户时区对齐
 
-`period_month`（`YYYY-MM-01`，记账归属月）必须按**用户时区**对齐，而非 UTC——否则 UTC+8 用户在月初前 8 小时内的调用会被错配进上月桶，月度限额在每个月界失准。`meteredLlmCall` 用注入的 `resolveUserTimezone(ctx)` 钩子取 `users.timezone`（IANA 名；DB 查询同样委托调用方，与 `resolveChapterProjectId` 对称），再用 `Intl` 把调用时刻投影到该时区取年月。时区查询在 provider 外呼前完成，查询失败直接 fail-fast；钩子未注入或时区非法（DB 脏数据）时回退默认时区 `Asia/Shanghai`（与 `users.timezone` DB 默认一致），绝不让账期计算抛错阻断计费。
+`period_month`（`YYYY-MM-01`，记账归属月）必须按**用户时区**对齐，而非 UTC——否则 UTC+8 用户在月初前 8 小时内的调用会被错配进上月桶，月度限额在每个月界失准。两个 metered 入口用注入的 `resolveUserTimezone(ctx)` 钩子取 `users.timezone`（IANA 名；DB 查询同样委托调用方，与 `resolveChapterProjectId` 对称），再用 `Intl` 把调用时刻投影到该时区取年月。时区查询在 provider 外呼前完成，查询失败直接 fail-fast；钩子未注入或时区非法（DB 脏数据）时回退默认时区 `Asia/Shanghai`（与 `users.timezone` DB 默认一致），绝不让账期计算抛错阻断计费。
 
 ### 8.2 聚合维度
 

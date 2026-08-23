@@ -186,6 +186,12 @@ function createProjectApi(ctx: TenantContext) {
     projectService: service,
     chapterService,
     ruleService,
+    directorService: {
+      listMessages: reject,
+      createMessage: reject,
+      advanceStage: reject,
+      close: () => Promise.resolve()
+    },
     writerGenerationService: { startGeneration: reject, close: () => Promise.resolve() },
     config: loadAppConfig({ NODE_ENV: "test" })
   });
@@ -269,6 +275,18 @@ describe("A.08 ProjectService 真 PG", () => {
       deletedAt: null
     });
     if (defaultVolume === null) throw new Error("创建项目必须同事务创建真实默认卷");
+    const mainConversation = await withTenantTransaction(ctx, (db) =>
+      db.conversations.findMainByProject(out1.result.id)
+    );
+    expect(mainConversation).toMatchObject({
+      tenantId: ctx.tenantId,
+      projectId: out1.result.id,
+      revision: 0,
+      lastMessageId: null,
+      contextSnapshot: {},
+      deletedAt: null
+    });
+    if (mainConversation === null) throw new Error("创建项目必须同事务创建唯一主 conversation");
 
     // 重放：同 opts（同 key）+ 同 command（同 hash）→ 命中首次快照，fn 不再跑。
     const out2 = await service.createProject(ctx, mkReq(), mkCmd("我的书"), opts);
@@ -281,20 +299,21 @@ describe("A.08 ProjectService 真 PG", () => {
     const page = await service.listProjects(ctx, { limit: 50 });
     expect(page.items.length).toBe(1);
 
-    // replay 不得重复造默认卷或重复 append 事件；两条创建事件分属 project / volume 流。
+    // replay 不得重复造默认卷/主会话或重复 append；三条创建事件分属 project / volume / conversation 流。
     const projectEvents = await withTenantTransaction(ctx, (db) =>
       db.eventStore.list({ entityRef: { kind: "project", id: out1.result.id }, limit: 10 })
     );
     expect(projectEvents).toHaveLength(1);
     expect(projectEvents[0]).toMatchObject({
       kind: "project.created",
-      kindVersion: 2,
+      kindVersion: 3,
       payload: {
         project_id: out1.result.id,
         title: "我的书",
         template_id: "xuanhuan",
         git_repo_path: `repos/${out1.result.id}`,
-        default_volume_id: defaultVolume.id
+        default_volume_id: defaultVolume.id,
+        main_conversation_id: mainConversation.id
       }
     });
     const volumeEvents = await withTenantTransaction(ctx, (db) =>
@@ -310,6 +329,18 @@ describe("A.08 ProjectService 真 PG", () => {
         title: "第一卷",
         chapter_range: "[1,100001)",
         is_default: true
+      }
+    });
+    const conversationEvents = await withTenantTransaction(ctx, (db) =>
+      db.eventStore.list({ entityRef: { kind: "conversation", id: mainConversation.id }, limit: 10 })
+    );
+    expect(conversationEvents).toHaveLength(1);
+    expect(conversationEvents[0]).toMatchObject({
+      kind: "conversation.created",
+      kindVersion: 1,
+      payload: {
+        conversation_id: mainConversation.id,
+        project_id: out1.result.id
       }
     });
   });
@@ -364,14 +395,20 @@ describe("A.08 ProjectService 真 PG", () => {
       db.volumes.findDefaultByProject(snapshot.id)
     );
     if (defaultVolume === null) throw new Error("歧义提交项目缺默认卷");
-    const [projectEvents, volumeEvents] = await withTenantTransaction(ctx, async (db) =>
+    const mainConversation = await withTenantTransaction(ctx, (db) =>
+      db.conversations.findMainByProject(snapshot.id)
+    );
+    if (mainConversation === null) throw new Error("歧义提交项目缺主 conversation");
+    const [projectEvents, volumeEvents, conversationEvents] = await withTenantTransaction(ctx, async (db) =>
       Promise.all([
         db.eventStore.list({ entityRef: { kind: "project", id: snapshot.id }, limit: 10 }),
-        db.eventStore.list({ entityRef: { kind: "volume", id: defaultVolume.id }, limit: 10 })
+        db.eventStore.list({ entityRef: { kind: "volume", id: defaultVolume.id }, limit: 10 }),
+        db.eventStore.list({ entityRef: { kind: "conversation", id: mainConversation.id }, limit: 10 })
       ])
     );
     expect(projectEvents.map((event) => event.kind)).toEqual(["project.created"]);
     expect(volumeEvents.map((event) => event.kind)).toEqual(["volume.created"]);
+    expect(conversationEvents.map((event) => event.kind)).toEqual(["conversation.created"]);
 
     const rows = await client.system<{ status: string; resource_id: string | null }[]>`
       select status, resource_id
@@ -393,6 +430,10 @@ describe("A.08 ProjectService 真 PG", () => {
       db.volumes.findDefaultByProject(first.result.id)
     );
     if (defaultVolume === null) throw new Error("fixture 缺默认卷");
+    const mainConversation = await withTenantTransaction(ctx, (db) =>
+      db.conversations.findMainByProject(first.result.id)
+    );
+    if (mainConversation === null) throw new Error("fixture 缺主 conversation");
     await poisonCommittedIdempotencyAsRetryable(ctx, opts.idempotencyKey);
     createRepo.mockClear();
     deleteRepo.mockClear();
@@ -412,8 +453,12 @@ describe("A.08 ProjectService 真 PG", () => {
     const volumeEvents = await withTenantTransaction(ctx, (db) =>
       db.eventStore.list({ entityRef: { kind: "volume", id: defaultVolume.id }, limit: 10 })
     );
+    const conversationEvents = await withTenantTransaction(ctx, (db) =>
+      db.eventStore.list({ entityRef: { kind: "conversation", id: mainConversation.id }, limit: 10 })
+    );
     expect(projectEvents.map((event) => event.kind)).toEqual(["project.created"]);
     expect(volumeEvents.map((event) => event.kind)).toEqual(["volume.created"]);
+    expect(conversationEvents.map((event) => event.kind)).toEqual(["conversation.created"]);
 
     const rows = await client.system<
       { status: string; response_status: number | null; resource_id: string | null }[]

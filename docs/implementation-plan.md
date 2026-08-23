@@ -304,11 +304,12 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   DoD：Director / Writer / Reviewer 取到各自工具箱；GraphBuilder / Stylist 先占位；单测证明 Orchestrator raw 工具不可见。
   风险：只做静态授权，不做 marketplace / 插件动态注册。
 
-- [ ] **M1.B.03** Director Agent 骨架（3 PD）
-  描述：INSPIRATION 阶段 Director 引导对话；M1 只做进入 OUTLINE 的用户确认，不做独立核验 / 反质询 / 节奏聚合。
-  依赖：M1.A.12 / M1.B.01 / M1.B.02
-  DoD：用户与 Director 多轮对话；用户主动确认后 project status 跳 OUTLINE；EventStore 记 `agent.task_completed`。
-  风险：Director 不直接写正文、不直接抽图谱，流程变更通过授权工具执行。
+- [→] **M1.B.03** Director Agent 骨架（2026-08-23 起 / 3 PD）
+  描述：INSPIRATION 阶段 Director 主线程引导对话；M1 每项目由服务端创建唯一主 conversation，每个新安全 user intent 以 `director_inspiration` 开独立 task，同 key reclaim 复用原 task/消息身份；HTTP 只交付 sync，服务端以 `Gateway.callStream → meteredLlmStream` 聚合 provider stream。同一 conversation 的 turn 以可续租 lease 协调、以 PG anchor/project CAS fencing；进入 OUTLINE 只接受独立、显式、幂等的用户确认，不做独立核验 / 反质询 / 节奏聚合。
+  依赖：M1.A.12 / M1.B.01 / M1.B.02 / #132 conversations 持久化地基
+  DoD：用户与 Director 多轮对话；`client_message_id=user.id`、`task_id` 与 `reply_to_message_id` 使 GET/retry 可精确对账且每 turn 最多一对消息；`conversation_id + anchor_message_id/sequence` 保证每轮快照确定；不同 key 并发主 turn 在消息落库前稳定返回 `director.turn_in_progress`；租约过期旧 holder、后到 turn 与 stage 先推进均被最终 CAS 拒绝迟到回复；客户端断开后受管任务继续到计量/消息/事件终态；用户主动确认后 project status 只跳一次 OUTLINE；EventStore 新写 `conversation.created/message_added`、`project.stage_advanced` 使用已定义版本且不复制正文。
+  风险：`director_inspiration` 只发 L1 工具，不能拿 `workflow.transition` / `user_decision.apply`；流程变更只走 `project.stage.advance` application service，并与主 turn 争用同一 lease。M1 普通路径忽略 `auto_advance`，一组成功消息对只按 task/reply 关联判定且只是操作性门槛，不能冒充结构化创意完整度。
+  后续独立任务：`director_side_query` 参考隔离 ephemeral fork，在主 turn 运行时提供只读检索问答；主历史仅作 reference context，旁路不回写主 transcript / Brief / 状态机，单独定义 API、TTL、关闭收敛与 UI。另建 InspirationBrief 设计 issue，落用户确认 revision、source refs 与真正的 OUTLINE 结构门槛。
 
 - [x] **M1.B.04** Writer Agent 骨架（2026-08-21 / 2 PD）
   描述：`POST /chapters/{id}/generate` 触发 DRAFTING.streaming → SSE chunk → terminal usage → Gitea commit → 章节 / EventStore 最终事务；复用 #102 确定性上下文和 #103 Valkey 短租约。
@@ -352,10 +353,10 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   风险：不做 landing page，第一屏就是可用工作台。
 
 - [ ] **M1.C.05** Director 对话 UI（2 PD）
-  描述：消息流、输入框、SSE chunk 渲染、typing indicator、用户主动“进入大纲阶段”按钮。
+  描述：sync-only 消息流、输入框、typing indicator、按 `client_message_id/task_id/reply_to_message_id` optimistic 对账、HTTP abort 后 refetch/reconcile，以及用户主动“进入大纲阶段”按钮。
   依赖：M1.B.03 / M1.C.04
-  DoD：用户输入后看到 Director 流式回复；确认后 project status 跳 OUTLINE。
-  风险：SSE 断线续传留 Phase 2，M1 手动刷新。
+  DoD：用户输入只出现一条服务端 user 消息与一条配对 Director 回复；断连/未知结果 refetch 不重复追加 optimistic 消息；确认后 project status 跳 OUTLINE。
+  风险：公开 Director SSE / 流式 UI 留 #134，M1 仅完整同步回复与有界 refetch 对账。
 
 - [ ] **M1.C.06** OUTLINE 简化工作台（2 PD）
   描述：大纲节点增删改 + 字段级 PATCH；409 冲突 M1 只提供重新加载。
@@ -448,7 +449,7 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
 | M3.A.03 | Stylist Agent 实例（注册 post_draft + 4 项结构校验 + 模型选择） | 4 PD | M3.A.01 |
 | M3.A.04 | Stylist F1/F2 失败兜底（F2 收紧重试 1 次 + 项目级熔断器连续 3 次禁用） | 3 PD | M3.A.03 |
 | M3.A.05 | LLM Gateway 五层兜底完整（重试 / 切 provider 同家族 / **家族内**降级 / 切片 / 用户介入） | 5 PD | M1 Gateway 简化版 |
-| M3.A.06 | 完整路由表 12 项 task_kind（DeepSeek + Kimi + GLM 三家族）+ user_overrides + provider 健康度路由 + 接入 Kimi/GLM 官方 | 3 PD | M3.A.05 + Kimi/GLM key ready |
+| M3.A.06 | 完整路由表 14 项路由条目（TaskKind + Reviewer 模板 / GraphBuilder 子段 / Orchestrator 内部任务；DeepSeek + Kimi + GLM 三家族）+ user_overrides + provider 健康度路由 + 接入 Kimi/GLM 官方 | 3 PD | M3.A.05 + Kimi/GLM key ready |
 | M3.A.07 | BYOK 内部 admin 接口（仅运维，不暴露用户） | 2 PD | M3.A.05 |
 | M3.A.08 | 9 类 LLM 错误针对性纠错重试（含 schema 校验失败的主动纠错） | 3 PD | M3.A.05 |
 | M3.C.01 | 项目设置面板：Stylist 启用 + 模型选择 + 风格参数 + 路由覆盖 + 降级开关 | 3 PD | M3.A.02 / M3.A.06 |

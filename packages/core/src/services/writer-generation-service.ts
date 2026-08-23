@@ -1151,6 +1151,9 @@ export function createWriterGenerationService(
 
         if (assembled !== null) {
           const snapshot = assembled.metadata.sourceSnapshot;
+          if (snapshot.kind !== "writer") {
+            throw new Error("Writer 收到非 writer Context source snapshot");
+          }
           if (current.revision !== snapshot.chapterRevision) {
             throw makeChapterConflictError(deps.toChapterConflictCurrent, {
               code: "chapter.revision_conflict",
@@ -1177,7 +1180,11 @@ export function createWriterGenerationService(
           }
         }
 
-        const baseGitRef = assembled?.metadata.sourceSnapshot.baseGitRef ?? resources.chapter.gitRef;
+        const assembledSnapshot = assembled?.metadata.sourceSnapshot;
+        if (assembledSnapshot !== undefined && assembledSnapshot.kind !== "writer") {
+          throw new Error("Writer 收到非 writer Context source snapshot");
+        }
+        const baseGitRef = assembledSnapshot?.baseGitRef ?? resources.chapter.gitRef;
         if (
           recoveredCommit !== null &&
           current.status === "DRAFTING" &&

@@ -1,0 +1,577 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：以真实 PostgreSQL 验证 Director 主 turn 的 exactly-once、恢复、fencing 与显式推进。
+ */
+
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+
+import {
+  ContentSafetyDomainError,
+  DirectorGatewayError,
+  STATIC_TOOL_REGISTRY,
+  buildSystemDb,
+  buildTenantDb,
+  createContextOrchestrator,
+  createDbClient,
+  createDirectorContextSource,
+  createDirectorService,
+  createPgTransactions,
+  loadDbPoolConfigFromEnv
+} from "@narrative-maestro/core";
+import type {
+  ContentSafetyService,
+  ConversationMessageRecord,
+  DirectorGatewayStreamEvent,
+  DirectorLeaseRenewalOutcome,
+  DirectorLeaseRenewalSupervisor,
+  DirectorLlmGatewayPort,
+  DirectorMainTurnLeaseService,
+  DirectorService,
+  ProjectId,
+  RequestContext,
+  TenantContext,
+  WithSystemTransaction,
+  WithTenantTransaction
+} from "@narrative-maestro/core";
+import { createUuidV7 } from "@narrative-maestro/shared";
+import type { UUIDv7 } from "@narrative-maestro/shared";
+
+import { directorTurnResultToResponse } from "../../apps/api/src/lib/wire/director-mapper.ts";
+import { projectRecordToResource } from "../../apps/api/src/lib/wire/project-mapper.ts";
+
+const MODEL = "mock-director";
+
+interface DirectorSeed {
+  readonly ctx: TenantContext;
+  readonly projectId: ProjectId;
+  readonly conversationId: string;
+}
+
+interface TestBarrier {
+  readonly entered: Promise<void>;
+  wait(): Promise<void>;
+  release(): void;
+}
+
+function createBarrier(): TestBarrier {
+  let signalEntered: () => void = () => undefined;
+  let signalReleased: () => void = () => undefined;
+  let released = false;
+  const entered = new Promise<void>((resolve) => {
+    signalEntered = resolve;
+  });
+  const release = new Promise<void>((resolve) => {
+    signalReleased = resolve;
+  });
+  return {
+    entered,
+    wait: () => {
+      signalEntered();
+      return release;
+    },
+    release: () => {
+      if (released) return;
+      released = true;
+      signalReleased();
+    }
+  };
+}
+
+interface FakeLease extends DirectorMainTurnLeaseService {
+  readonly acquireCalls: number;
+  readonly releaseCalls: number;
+}
+
+function createFakeLease(): FakeLease {
+  let acquireCalls = 0;
+  let releaseCalls = 0;
+  let locked = false;
+  let currentOwner: string | null = null;
+
+  return {
+    get acquireCalls() {
+      return acquireCalls;
+    },
+    get releaseCalls() {
+      return releaseCalls;
+    },
+    acquire: (tenantId, conversationId) => {
+      acquireCalls += 1;
+      if (locked) return Promise.resolve({ acquired: false });
+      locked = true;
+      const ownerToken = createUuidV7();
+      currentOwner = ownerToken;
+      return Promise.resolve({
+        acquired: true,
+        lease: {
+          tenantId,
+          conversationId,
+          key: `test:director:${tenantId}:${conversationId}`,
+          ownerToken,
+          connectionEpoch: 1
+        }
+      });
+    },
+    renew: (lease) => Promise.resolve(locked && currentOwner === lease.ownerToken),
+    isOwner: (lease) => Promise.resolve(locked && currentOwner === lease.ownerToken),
+    release: (lease) => {
+      releaseCalls += 1;
+      if (currentOwner !== lease.ownerToken) return Promise.resolve(false);
+      locked = false;
+      currentOwner = null;
+      return Promise.resolve(true);
+    },
+    startRenewal: () => {
+      let settled = false;
+      let settle: (outcome: DirectorLeaseRenewalOutcome) => void = () => undefined;
+      const outcome = new Promise<DirectorLeaseRenewalOutcome>((resolve) => {
+        settle = resolve;
+      });
+      const supervisor: DirectorLeaseRenewalSupervisor = {
+        outcome,
+        stop: () => {
+          if (!settled) {
+            settled = true;
+            settle({ kind: "stopped" });
+          }
+          return Promise.resolve();
+        }
+      };
+      return supervisor;
+    },
+    close: () => Promise.resolve()
+  };
+}
+
+type GatewayOutcome = "success" | "retryable_failure";
+
+interface FakeGateway extends DirectorLlmGatewayPort {
+  readonly calls: number;
+}
+
+interface FakeGatewayOptions {
+  readonly outcomes?: readonly GatewayOutcome[];
+  readonly barrier?: TestBarrier;
+  readonly afterUsage?: (taskId: UUIDv7) => Promise<void>;
+  readonly content?: string;
+}
+
+function createFakeGateway(
+  seed: Readonly<DirectorSeed>,
+  options: Readonly<FakeGatewayOptions> = {}
+): FakeGateway {
+  let calls = 0;
+  const content = options.content ?? "先确定他真正想夺回的是什么，再让第一重冲突逼他为此付出代价。";
+  return {
+    get calls() {
+      return calls;
+    },
+    planCall: () => ({
+      model: MODEL,
+      inputBudgetTokens: 16_000,
+      maxOutputTokens: 4_000,
+      contextWindowTokens: 32_000
+    }),
+    async callStream(meterContext, request, observer, callOptions) {
+      calls += 1;
+      callOptions.executionSignal.throwIfAborted();
+      await options.barrier?.wait();
+      const outcome = options.outcomes?.[calls - 1] ?? options.outcomes?.at(-1) ?? "success";
+      if (outcome === "retryable_failure") {
+        const callId = createUuidV7();
+        throw new DirectorGatewayError("llm.provider_timeout", true, {}, [], {
+          callId,
+          attemptNo: 1,
+          retryCount: 0
+        });
+      }
+
+      await observer.onEvent({ type: "progress", stage: "streaming", attemptNo: 1 });
+      await observer.onEvent({ type: "content", text: content, contentOffset: content.length });
+      const callId = createUuidV7();
+      const usage = await withTenantTransaction(seed.ctx, (db) =>
+        db.usage.appendUsageEvent({
+          tenantId: meterContext.tenantId,
+          userId: meterContext.userId,
+          projectId: meterContext.projectId,
+          chapterId: null,
+          callId,
+          taskId: request.taskId,
+          taskKind: request.taskKind,
+          provider: "mock_director",
+          modelRequested: request.model ?? MODEL,
+          modelUsed: request.model ?? MODEL,
+          status: "succeeded",
+          isByok: false,
+          inputTokens: 20,
+          outputTokens: 12,
+          cacheHitTokens: 0,
+          cacheCreationTokens: 0,
+          costMicrounits: 0,
+          currency: "CNY",
+          traceId: request.traceId,
+          errorCode: null,
+          periodMonth: "2026-08-01"
+        })
+      );
+      const usageEvent: DirectorGatewayStreamEvent = {
+        type: "usage",
+        attempt: {
+          callId,
+          usageEventId: usage.id,
+          attemptNo: 1,
+          attemptStatus: "succeeded",
+          providerFamily: "mock",
+          modelUsed: request.model ?? MODEL,
+          inputTokens: 20,
+          outputTokens: 12,
+          cacheHitTokens: 0,
+          cacheCreationTokens: 0,
+          costMicrounits: 0,
+          currency: "CNY"
+        }
+      };
+      await observer.onEvent(usageEvent);
+      await options.afterUsage?.(request.taskId);
+      return { content, finalCallId: callId, usageEventIds: [usage.id] };
+    }
+  };
+}
+
+let client: Awaited<ReturnType<typeof createDbClient>>;
+let withTenantTransaction: WithTenantTransaction;
+let withSystemTransaction: WithSystemTransaction;
+
+beforeAll(async () => {
+  client = await createDbClient(loadDbPoolConfigFromEnv(process.env));
+  const transactions = createPgTransactions({ client, buildTenantDb, buildSystemDb });
+  withTenantTransaction = transactions.withTenantTransaction;
+  withSystemTransaction = transactions.withSystemTransaction;
+});
+
+afterAll(async () => {
+  await client.close();
+});
+
+async function seedDirector(): Promise<DirectorSeed> {
+  const userId = createUuidV7();
+  const tenantId = createUuidV7();
+  const projectId = createUuidV7();
+  const conversationId = createUuidV7();
+  await client.system`insert into users (id, email) values (${userId}, ${`${userId}@director.test`})`;
+  await withSystemTransaction((system) =>
+    system.tenants.insertTenantWithOwner({
+      id: tenantId,
+      name: `director-${tenantId.slice(0, 8)}`,
+      ownerUserId: userId
+    })
+  );
+  const ctx: TenantContext = { tenantId, userId, userName: "Director Tester" };
+  await withTenantTransaction(ctx, async (db) => {
+    await db.projects.insertProject({
+      id: projectId,
+      tenantId,
+      title: `director-project-${projectId}`,
+      templateId: "xuanhuan",
+      guidanceLevel: "balanced",
+      autoAdvance: false,
+      monthlyCostLimitMicrounits: 30_000_000,
+      gitRepoPath: `repos/${projectId}`
+    });
+    await db.conversations.insertMain({ id: conversationId, tenantId, projectId });
+  });
+  return { ctx, projectId, conversationId };
+}
+
+interface HarnessOptions extends FakeGatewayOptions {
+  readonly safety?: ContentSafetyService;
+}
+
+function createHarness(
+  seed: Readonly<DirectorSeed>,
+  options: Readonly<HarnessOptions> = {}
+): {
+  readonly service: DirectorService;
+  readonly lease: FakeLease;
+  readonly gateway: FakeGateway;
+  readonly safety: ContentSafetyService;
+} {
+  const lease = createFakeLease();
+  const gateway = createFakeGateway(seed, options);
+  const safety: ContentSafetyService =
+    options.safety ?? ({ check: () => Promise.resolve({ ok: true, blocked_terms: [] }) } as const);
+  const directorSource = createDirectorContextSource({ withTenantTransaction });
+  const contextOrchestrator = createContextOrchestrator({
+    source: { loadWriterContext: () => Promise.reject(new Error("Director 测试不应装配 Writer")) },
+    directorSource,
+    toRuleConflictCurrent: () => ({})
+  });
+  const service = createDirectorService({
+    withTenantTransaction,
+    contextOrchestrator,
+    gateway,
+    quotaPreflight: { assertAllowed: () => Promise.resolve() },
+    leaseService: lease,
+    contentSafetyService: safety,
+    toolRegistry: STATIC_TOOL_REGISTRY,
+    toDirectorSnapshot: directorTurnResultToResponse,
+    toProjectSnapshot: projectRecordToResource
+  });
+  return { service, lease, gateway, safety };
+}
+
+function requestContext(): RequestContext {
+  return { requestId: createUuidV7(), traceId: createUuidV7(), startedAt: new Date() };
+}
+
+function messageCommand(
+  seed: Readonly<DirectorSeed>,
+  clientMessageId = createUuidV7(),
+  content = "我想写一个失去王位的人。"
+) {
+  return {
+    projectId: seed.projectId,
+    clientMessageId,
+    content,
+    responseMode: "sync" as const
+  };
+}
+
+function commandContext(operation: "director.message.create" | "project.stage.advance") {
+  return { operationType: operation, idempotencyKey: `${operation}:${createUuidV7()}` };
+}
+
+function readMessages(seed: Readonly<DirectorSeed>): Promise<readonly ConversationMessageRecord[]> {
+  return withTenantTransaction(seed.ctx, async (db) => {
+    const page = await db.conversations.listMessages(seed.conversationId, { limit: 100 });
+    return page.items;
+  });
+}
+
+async function readTaskEventKinds(seed: Readonly<DirectorSeed>, taskId: UUIDv7): Promise<readonly string[]> {
+  const events = await withTenantTransaction(seed.ctx, (db) =>
+    db.eventStore.list({ streamId: `agent_task:${taskId}`, limit: 100 })
+  );
+  return events.map((event) => event.kind);
+}
+
+describe("DirectorService（真 PG）", () => {
+  it("成功 turn 只写一对消息与一份计量；显式推进后旧成功 key 仍按首次快照重放", async () => {
+    const seed = await seedDirector();
+    const harness = createHarness(seed);
+    const command = messageCommand(seed);
+    const messageKey = commandContext("director.message.create");
+
+    const first = await harness.service.createMessage(seed.ctx, requestContext(), command, messageKey);
+    if (first.replayed) throw new Error("首次 Director turn 不应 replay");
+    expect(first.result.userMessage).toMatchObject({
+      id: command.clientMessageId,
+      sequence: 1,
+      role: "user",
+      taskId: first.result.taskId
+    });
+    expect(first.result.assistantMessage).toMatchObject({
+      sequence: 2,
+      role: "director",
+      taskId: first.result.taskId,
+      replyToMessageId: command.clientMessageId
+    });
+    expect(harness.gateway.calls).toBe(1);
+    expect(await readTaskEventKinds(seed, first.result.taskId)).toEqual(
+      expect.arrayContaining(["agent.task_started", "llm.stream_completed", "agent.task_completed"])
+    );
+
+    const decisionId = createUuidV7();
+    const advanced = await harness.service.advanceStage(
+      seed.ctx,
+      requestContext(),
+      {
+        projectId: seed.projectId,
+        fromStatus: "INSPIRATION",
+        toStatus: "OUTLINE",
+        userDecisionId: decisionId
+      },
+      commandContext("project.stage.advance")
+    );
+    if (advanced.replayed) throw new Error("首次阶段推进不应 replay");
+    expect(advanced.result.status).toBe("OUTLINE");
+    const stageEvents = await withTenantTransaction(seed.ctx, (db) =>
+      db.eventStore.list({ entityRef: { kind: "project", id: seed.projectId }, limit: 20 })
+    );
+    expect(stageEvents.find((event) => event.kind === "project.stage_advanced")).toMatchObject({
+      kindVersion: 2,
+      payload: { user_decision_id: decisionId }
+    });
+
+    const replay = await harness.service.createMessage(seed.ctx, requestContext(), command, messageKey);
+    expect(replay).toMatchObject({ replayed: true, responseStatus: 200 });
+    expect(harness.gateway.calls).toBe(1);
+    expect(await readMessages(seed)).toHaveLength(2);
+    await harness.service.close();
+  });
+
+  it("不同 key 争用活租约返回 turn_in_progress，且竞争消息完全不落库", async () => {
+    const seed = await seedDirector();
+    const barrier = createBarrier();
+    const harness = createHarness(seed, { barrier });
+    const firstCommand = messageCommand(seed);
+    const first = harness.service.createMessage(
+      seed.ctx,
+      requestContext(),
+      firstCommand,
+      commandContext("director.message.create")
+    );
+    await barrier.entered;
+
+    const competing = messageCommand(seed, createUuidV7(), "并发的第二条意图");
+    const competingKey = commandContext("director.message.create");
+    await expect(
+      harness.service.createMessage(seed.ctx, requestContext(), competing, competingKey)
+    ).rejects.toMatchObject({ code: "director.turn_in_progress" });
+    expect((await readMessages(seed)).map((message) => message.id)).toEqual([firstCommand.clientMessageId]);
+
+    barrier.release();
+    await expect(first).resolves.toMatchObject({ replayed: false });
+    expect((await readMessages(seed)).map((message) => message.id)).not.toContain(competing.clientMessageId);
+    expect(await readMessages(seed)).toHaveLength(2);
+
+    const explicitRetry = await harness.service.createMessage(
+      seed.ctx,
+      requestContext(),
+      competing,
+      competingKey
+    );
+    expect(explicitRetry).toMatchObject({ replayed: false });
+    expect(await readMessages(seed)).toHaveLength(4);
+    expect(harness.gateway.calls).toBe(2);
+    await harness.service.close();
+  });
+
+  it("anchor 后移使迟到 Director 回复被 PG CAS fence，失败终态重放且不产生双写", async () => {
+    const seed = await seedDirector();
+    const laterMessageId = createUuidV7();
+    const harness = createHarness(seed, {
+      afterUsage: async () => {
+        const appended = await withTenantTransaction(seed.ctx, (db) =>
+          db.conversations.appendUserMessage({
+            projectId: seed.projectId,
+            conversationId: seed.conversationId,
+            clientMessageId: laterMessageId,
+            content: "新 holder 已接收的后到消息",
+            taskId: createUuidV7()
+          })
+        );
+        if (appended.kind !== "appended") throw new Error(`后到消息写入失败：${appended.kind}`);
+      }
+    });
+    const command = messageCommand(seed);
+    const key = commandContext("director.message.create");
+
+    await expect(
+      harness.service.createMessage(seed.ctx, requestContext(), command, key)
+    ).rejects.toMatchObject({ code: "director.turn_superseded" });
+    const messages = await readMessages(seed);
+    expect(messages.map((message) => message.role)).toEqual(["user", "user"]);
+    expect(messages.map((message) => message.id)).toContain(laterMessageId);
+    expect(messages.some((message) => message.role === "director")).toBe(false);
+
+    const replay = await harness.service.createMessage(seed.ctx, requestContext(), command, key);
+    expect(replay).toMatchObject({
+      replayed: true,
+      responseStatus: 409,
+      responseBody: { error_code: "director.turn_superseded" }
+    });
+    expect(harness.gateway.calls).toBe(1);
+    await harness.service.close();
+  });
+
+  it("retryable provider 失败复用同一 task/anchor，user 与 task_started 保持 exactly-once", async () => {
+    const seed = await seedDirector();
+    const harness = createHarness(seed, { outcomes: ["retryable_failure", "success"] });
+    const command = messageCommand(seed);
+    const key = commandContext("director.message.create");
+
+    await expect(
+      harness.service.createMessage(seed.ctx, requestContext(), command, key)
+    ).rejects.toBeInstanceOf(DirectorGatewayError);
+    const afterFailure = await readMessages(seed);
+    expect(afterFailure).toHaveLength(1);
+    expect(afterFailure[0]).toMatchObject({ id: command.clientMessageId, role: "user" });
+
+    const retry = await harness.service.createMessage(seed.ctx, requestContext(), command, key);
+    if (retry.replayed) throw new Error("retryable reclaim 应执行原 task，而不是快照 replay");
+    expect(retry.result.userMessage.id).toBe(command.clientMessageId);
+    expect(await readMessages(seed)).toHaveLength(2);
+    expect(harness.gateway.calls).toBe(2);
+    const taskKinds = await readTaskEventKinds(seed, retry.result.taskId);
+    expect(taskKinds.filter((kind) => kind === "agent.task_started")).toHaveLength(1);
+    expect(taskKinds).toContain("llm.error_occurred");
+    expect(taskKinds.filter((kind) => kind === "agent.task_completed")).toHaveLength(1);
+    await harness.service.close();
+  });
+
+  it("L1 input 命中在租约与消息前冻结 failed-final；同 key 重放不重复扫描", async () => {
+    const seed = await seedDirector();
+    const check = vi.fn<ContentSafetyService["check"]>(() =>
+      Promise.resolve({
+        ok: false,
+        blocked_terms: [
+          {
+            term: "禁词",
+            category: "test_policy",
+            severity: "critical",
+            positions: [{ start: 0, end: 2 }]
+          }
+        ]
+      })
+    );
+    const harness = createHarness(seed, { safety: { check } });
+    const command = messageCommand(seed, createUuidV7(), "包含禁词的请求");
+    const key = commandContext("director.message.create");
+
+    await expect(
+      harness.service.createMessage(seed.ctx, requestContext(), command, key)
+    ).rejects.toBeInstanceOf(ContentSafetyDomainError);
+    expect(await readMessages(seed)).toEqual([]);
+    expect(harness.lease.acquireCalls).toBe(0);
+    expect(harness.gateway.calls).toBe(0);
+
+    const replay = await harness.service.createMessage(seed.ctx, requestContext(), command, key);
+    expect(replay).toMatchObject({
+      replayed: true,
+      responseStatus: 422,
+      responseBody: { error_code: "content_safety.blocked" }
+    });
+    expect(check).toHaveBeenCalledTimes(1);
+    await harness.service.close();
+  });
+
+  it("已占用 client_message_id 的不同 envelope 返回公开冲突，不覆盖原消息或降级为 500", async () => {
+    const seed = await seedDirector();
+    const harness = createHarness(seed);
+    const clientMessageId = createUuidV7();
+    const first = messageCommand(seed, clientMessageId, "原始意图");
+    await harness.service.createMessage(
+      seed.ctx,
+      requestContext(),
+      first,
+      commandContext("director.message.create")
+    );
+
+    await expect(
+      harness.service.createMessage(
+        seed.ctx,
+        requestContext(),
+        messageCommand(seed, clientMessageId, "试图复用 ID 的另一条意图"),
+        commandContext("director.message.create")
+      )
+    ).rejects.toMatchObject({
+      code: "director.message_id_conflict",
+      params: { client_message_id: clientMessageId }
+    });
+    expect(await readMessages(seed)).toHaveLength(2);
+    expect(harness.gateway.calls).toBe(1);
+    await harness.service.close();
+  });
+});

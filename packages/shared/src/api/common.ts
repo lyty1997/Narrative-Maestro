@@ -97,6 +97,8 @@ export type OperationType = z.infer<typeof OperationTypeSchema>;
 export const FIXED_TASK_KINDS = [
   "writer_chapter_draft", // Writer 章节生成
   "chapter_review", // Reviewer 章节审核（内部含 textual + structural 两轮装配，对外是一个任务）
+  "director_inspiration", // Director 主线程 INSPIRATION 引导（每个安全用户意图一个任务）
+  "director_side_query", // Director 隔离旁路线程的只读检索问答（执行由 #137 交付）
   "director_translate", // Director 审核报告归纳转译
   "director_verify", // Director 独立核验
   "graphbuilder_extract", // GraphBuilder 抽取 pending 增量

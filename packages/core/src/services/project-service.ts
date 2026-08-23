@@ -27,7 +27,7 @@ import type {
   WithTenantTransaction
 } from "../db/transaction.ts";
 import type { CreateProjectCommand, PatchProjectCommand } from "../domain/commands.ts";
-import type { EventStoreRecord, ProjectRecord, VolumeRecord } from "../domain/records.ts";
+import type { ConversationRecord, EventStoreRecord, ProjectRecord, VolumeRecord } from "../domain/records.ts";
 import { DomainError, IdempotencyCommittedResultMismatchError } from "../errors.ts";
 import type { ProjectListQuery } from "../repositories/project-repository.ts";
 import { translateRepositoryConflict } from "./conflict-translation.ts";
@@ -113,16 +113,29 @@ function isOriginalDefaultVolume(
   );
 }
 
+function isCreationMainConversation(
+  conversation: ConversationRecord,
+  project: ProjectRecord,
+  ctx: TenantContext
+): boolean {
+  return (
+    conversation.tenantId === ctx.tenantId &&
+    conversation.projectId === project.id &&
+    conversation.deletedAt === null &&
+    conversation.createdAt.getTime() === project.createdAt.getTime()
+  );
+}
+
 function hasCreationEventIdentity(
   event: EventStoreRecord,
   expected: Readonly<{
     tenantId: string;
     projectId: string;
     streamId: string;
-    kind: "project.created" | "volume.created";
+    kind: "project.created" | "volume.created" | "conversation.created";
     kindVersion: number;
     actorId: string;
-    entityKind: "project" | "volume";
+    entityKind: "project" | "volume" | "conversation";
     entityId: string;
     payload: unknown;
     createdAt: Date;
@@ -164,6 +177,11 @@ async function recoverCommittedProjectCreate(
     throwProjectRecoveryMismatch(operationContext, "default_volume_fields");
   }
 
+  const conversation = await tx.conversations.findMainByProject(project.id);
+  if (conversation === null || !isCreationMainConversation(conversation, project, ctx)) {
+    throwProjectRecoveryMismatch(operationContext, "main_conversation_fields");
+  }
+
   const projectEvents = await tx.eventStore.list({
     entityRef: { kind: "project", id: project.id },
     kind: "project.created",
@@ -174,35 +192,79 @@ async function recoverCommittedProjectCreate(
     kind: "volume.created",
     limit: 2
   });
-  if (projectEvents.length !== 1 || volumeEvents.length !== 1) {
+  const conversationEvents = await tx.eventStore.list({
+    entityRef: { kind: "conversation", id: conversation.id },
+    kind: "conversation.created",
+    limit: 2
+  });
+  if (projectEvents.length !== 1) {
     throwProjectRecoveryMismatch(operationContext, "creation_event_count");
   }
   const projectEvent = projectEvents[0];
-  const volumeEvent = volumeEvents[0];
-  if (projectEvent === undefined || volumeEvent === undefined) {
+  if (projectEvent === undefined) {
     throwProjectRecoveryMismatch(operationContext, "creation_event_missing");
   }
-  if (
-    !hasCreationEventIdentity(projectEvent, {
-      tenantId: ctx.tenantId,
-      projectId: project.id,
-      streamId: `project:${project.id}`,
-      kind: "project.created",
-      kindVersion: 2,
-      actorId: ctx.userId,
-      entityKind: "project",
-      entityId: project.id,
-      payload: {
-        project_id: project.id,
-        title: command.title,
-        template_id: command.templateId,
-        git_repo_path: project.gitRepoPath,
-        default_volume_id: volume.id
-      },
-      createdAt: project.createdAt
-    })
-  ) {
+
+  const baseProjectEventIdentity = {
+    tenantId: ctx.tenantId,
+    projectId: project.id,
+    streamId: `project:${project.id}`,
+    kind: "project.created" as const,
+    actorId: ctx.userId,
+    entityKind: "project" as const,
+    entityId: project.id,
+    createdAt: project.createdAt
+  };
+  const projectEventMatches =
+    (projectEvent.kindVersion === 1 &&
+      hasCreationEventIdentity(projectEvent, {
+        ...baseProjectEventIdentity,
+        kindVersion: 1,
+        payload: {
+          title: command.title,
+          template_id: command.templateId
+        }
+      })) ||
+    (projectEvent.kindVersion === 2 &&
+      hasCreationEventIdentity(projectEvent, {
+        ...baseProjectEventIdentity,
+        kindVersion: 2,
+        payload: {
+          project_id: project.id,
+          title: command.title,
+          template_id: command.templateId,
+          git_repo_path: project.gitRepoPath,
+          default_volume_id: volume.id
+        }
+      })) ||
+    (projectEvent.kindVersion === 3 &&
+      hasCreationEventIdentity(projectEvent, {
+        ...baseProjectEventIdentity,
+        kindVersion: 3,
+        payload: {
+          project_id: project.id,
+          title: command.title,
+          template_id: command.templateId,
+          git_repo_path: project.gitRepoPath,
+          default_volume_id: volume.id,
+          main_conversation_id: conversation.id
+        }
+      }));
+  if (!projectEventMatches) {
     throwProjectRecoveryMismatch(operationContext, "project_created_event");
+  }
+
+  if (projectEvent.kindVersion === 1) {
+    // v1 项目的默认卷和主会话都由后续 migration 回填；不得要求或伪造创建事件。
+    if (volumeEvents.length !== 0 || conversationEvents.length !== 0) {
+      throwProjectRecoveryMismatch(operationContext, "legacy_creation_events");
+    }
+    return { kind: "recovered", result: project };
+  }
+
+  const volumeEvent = volumeEvents[0];
+  if (volumeEvents.length !== 1 || volumeEvent === undefined) {
+    throwProjectRecoveryMismatch(operationContext, "volume_created_event_count");
   }
   if (
     !hasCreationEventIdentity(volumeEvent, {
@@ -226,6 +288,38 @@ async function recoverCommittedProjectCreate(
     volumeEvent.traceId !== projectEvent.traceId
   ) {
     throwProjectRecoveryMismatch(operationContext, "volume_created_event");
+  }
+
+  if (projectEvent.kindVersion === 2) {
+    if (conversationEvents.length !== 0) {
+      throwProjectRecoveryMismatch(operationContext, "legacy_conversation_created_event");
+    }
+    return { kind: "recovered", result: project };
+  }
+
+  const conversationEvent = conversationEvents[0];
+  if (conversationEvents.length !== 1 || conversationEvent === undefined) {
+    throwProjectRecoveryMismatch(operationContext, "conversation_created_event_count");
+  }
+  if (
+    !hasCreationEventIdentity(conversationEvent, {
+      tenantId: ctx.tenantId,
+      projectId: project.id,
+      streamId: `conversation:${conversation.id}`,
+      kind: "conversation.created",
+      kindVersion: 1,
+      actorId: ctx.userId,
+      entityKind: "conversation",
+      entityId: conversation.id,
+      payload: {
+        conversation_id: conversation.id,
+        project_id: project.id
+      },
+      createdAt: project.createdAt
+    }) ||
+    conversationEvent.traceId !== projectEvent.traceId
+  ) {
+    throwProjectRecoveryMismatch(operationContext, "conversation_created_event");
   }
   return { kind: "recovered", result: project };
 }
@@ -254,7 +348,7 @@ function projectPatchFieldsChanged(command: Readonly<PatchProjectCommand>): read
 }
 
 export interface ProjectService {
-  // 创建项目：UoW 回调内先建仓（端口）→ 写 projects → append project.created；返回 IdempotentOutcome（首次=record，重放=snapshot）。
+  // 创建项目：建仓后同一 PG 事务写 project/default volume/main conversation 与三条创建事件。
   createProject(
     ctx: TenantContext,
     requestContext: RequestContext,
@@ -299,6 +393,7 @@ export function createProjectService(deps: Readonly<ProjectServiceDeps>): Projec
       ) => {
         const projectId = operationContext.project_id;
         const defaultVolumeId = operationContext.default_volume_id;
+        const mainConversationId = createUuidV7();
         const gitRepoPath = `repos/${projectId}`;
         // tx1(begin) + 建仓(钩子) 均已完成 → tx2 只做本地原子写（insert + append），不含外部 I/O。
         let project: ProjectRecord;
@@ -336,11 +431,16 @@ export function createProjectService(deps: Readonly<ProjectServiceDeps>): Projec
           relatedPlotlines: [],
           metadata: {}
         });
+        await tx.conversations.insertMain({
+          id: mainConversationId,
+          tenantId: ctx.tenantId,
+          projectId
+        });
         await tx.eventStore.append({
           tenantId: ctx.tenantId,
           projectId,
           kind: "project.created",
-          kindVersion: 2,
+          kindVersion: 3,
           actorType: "user",
           actorId: ctx.userId,
           entityRef: { kind: "project", id: projectId },
@@ -349,7 +449,8 @@ export function createProjectService(deps: Readonly<ProjectServiceDeps>): Projec
             title: command.title,
             template_id: command.templateId,
             git_repo_path: gitRepoPath,
-            default_volume_id: defaultVolumeId
+            default_volume_id: defaultVolumeId,
+            main_conversation_id: mainConversationId
           },
           traceId: requestContext.traceId
         });
@@ -366,6 +467,19 @@ export function createProjectService(deps: Readonly<ProjectServiceDeps>): Projec
             title: DEFAULT_VOLUME_TITLE,
             chapter_range: DEFAULT_VOLUME_CHAPTER_RANGE,
             is_default: true
+          },
+          traceId: requestContext.traceId
+        });
+        await tx.eventStore.append({
+          tenantId: ctx.tenantId,
+          projectId,
+          kind: "conversation.created",
+          actorType: "user",
+          actorId: ctx.userId,
+          entityRef: { kind: "conversation", id: mainConversationId },
+          payload: {
+            conversation_id: mainConversationId,
+            project_id: projectId
           },
           traceId: requestContext.traceId
         });

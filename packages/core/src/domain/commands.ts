@@ -14,7 +14,7 @@
  */
 import type { GuidanceLevel, TemplateId } from "@narrative-maestro/shared";
 
-import type { ChapterId, ProjectId, RuleId, VolumeId } from "../context.ts";
+import type { ChapterId, ConversationMessageId, ProjectId, RuleId, VolumeId } from "../context.ts";
 
 export interface CreateProjectCommand {
   title: string;
@@ -107,4 +107,20 @@ export interface GenerateChapterCommand {
   ruleRevision: number;
   // null 是 wire 缺省的规范化值，避免省略 / null 对同一业务意图算出不同 hash。
   modelOverride: string | null;
+}
+
+/** Director 主线程的一次安全用户意图；responseMode 保留字面量以进入 request hash。 */
+export interface CreateDirectorMessageCommand {
+  projectId: ProjectId;
+  clientMessageId: ConversationMessageId;
+  content: string;
+  responseMode: "sync";
+}
+
+/** M1 唯一开放的显式项目阶段推进命令。 */
+export interface AdvanceProjectStageCommand {
+  projectId: ProjectId;
+  fromStatus: "INSPIRATION";
+  toStatus: "OUTLINE";
+  userDecisionId: string;
 }

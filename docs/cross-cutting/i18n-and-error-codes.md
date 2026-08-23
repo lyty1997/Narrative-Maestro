@@ -149,7 +149,7 @@ M1 允许每层有自己的错误 namespace，但跨 HTTP 返回给前端的 `er
 |---|---|---|---|
 | Frontend local | `ui.*` / local state | 否 | 只表示本地 UI 状态，如 loading / empty / conflict；不写后端。 |
 | API request | `request.*` / `auth.*` | 是 | 参数、认证、CSRF、幂等、cursor 等入站边界错误。 |
-| Domain service | `project.*` / `chapter.*` / `outline.*` / `rule.*` | 是 | 业务资源不存在、revision 冲突、状态机拒绝。 |
+| Domain service | `project.*` / `chapter.*` / `director.*` / `outline.*` / `rule.*` | 是 | 业务资源不存在、revision / turn fence 冲突、状态机拒绝。 |
 | Gateway / quota | `llm.*` / `quota.*` | 是 | provider、模型路由、限额和计量错误。 |
 | Infra internal | `db.*` / `gitea.*` / `eventstore.*` / `valkey.*` | 默认否 | 主要进入结构化日志；必要时映射成 `system.*`、`gitea.unavailable` 或领域错误。 |
 | System fallback | `system.*` | 是 | 未预期错误、依赖不可用等兜底。 |
@@ -172,6 +172,9 @@ M1 新增错误码必须同时更新：`backend/api/m1-api-contract.md §9`、sh
 | `chapter.not_found` | 404 | 访问不存在的章节 |
 | `chapter.draft_revision_conflict` | 409 | 多 tab 编辑 draft_revision 不一致（W+ §8.8） |
 | `chapter.streaming_locked` | 423 | DRAFTING.streaming Valkey 短租约被另一端持有 |
+| `director.turn_in_progress` | 409 | 同一项目唯一主 conversation 已有另一幂等 turn 持有协调 lease；本条 user 未落库 |
+| `director.turn_superseded` | 409 | 持久化 anchor/project fence 未命中，迟到 Director 回复被拒绝落库 |
+| `director.message_id_conflict` | 409 | client message ID 已被不相同的 envelope / task 占用，拒绝覆盖 |
 | `quota.daily_token_limit_reached` | 429 | 用户日 token 软上限 100% 阻塞（quota-billing.md §3） |
 | `quota.project_monthly_cost_limit_reached` | 429 | 项目月成本 100% 阻塞 |
 | `llm.gateway_circuit_tripped` | 503 | LLM Gateway 五层兜底耗尽，或 Writer task 的计量重试预算耗尽；后者 params 含 `scope=task` |

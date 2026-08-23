@@ -96,6 +96,8 @@ interface AssembleRequest {
   rule_id?: string;                     // Writer M1 调用时必填：调用方已断言归属的 active Rule
   rule_revision?: number;               // Writer M1 与 rule_id 同时必填；最终 streaming CAS 会复核装配快照
   pending_patch_id?: string;            // Reviewer structural 装配时传入，联合 pending 装配
+  conversation_id?: string;             // Director inspiration M1 必填：当前 tenant/project 唯一持久主会话
+  anchor_message_id?: string;           // Director inspiration M1 必填：已提交 user anchor；其 sequence 是快照上界（含）
   input_budget_tokens: number;          // 仅约束输入 prompt；来自 Gateway 的 LlmCallBudgetPlan
   task_id?: string;                     // 跨多次 assemble 复用（如 Reviewer 章节审核任务的两轮装配共享同一 task_id）；缺省表示开启新任务
   extra_hints?: Record<string, unknown>;
@@ -109,6 +111,8 @@ interface AssembleRequest {
 type TaskKind =
   | 'writer_chapter_draft'          // Writer 章节生成
   | 'chapter_review'                // Reviewer 章节审核（内部含 textual + structural 两轮装配，对外是一个任务）
+  | 'director_inspiration'          // Director INSPIRATION 引导；每条 user message 独立一个任务
+  | 'director_side_query'           // Director 隔离旁路的只读检索问答；不回写主线程
   | 'director_translate'            // Director 审核报告归纳转译
   | 'director_verify'               // Director 独立核验
   | 'graphbuilder_extract'          // GraphBuilder 抽取 pending 增量
@@ -128,8 +132,15 @@ type AssemblyTemplate =
 //   ③ 旧设计把"chapter_review"和"reviewer_textual / reviewer_structural"塞进同一字段，导致 reviewer-spec
 //      不同章节用了不同字面量，zod 校验拒所有审核请求；拆开后 reviewer-spec 内部两轮共享 task_kind='chapter_review'
 //      + 同一 task_id，仅 assembly_template 切换，对 Director 透明（详见 reviewer-spec §3.2 / §6.1）
+// Director inspiration 的多轮对话同样不能把 conversation 当 task：每个新用户意图以
+// task_kind='director_inspiration' 开新 task_id；同幂等 key reclaim 复用原 task。历史只从唯一主 conversation 的
+// conversation_id + anchor_message_id 重装，并按 anchor.sequence 限定上界。
+// director_side_query 从已提交主线程 anchor fork reference-only 快照；旁路 transcript 与产出均不得进入主线程
+// live context、InspirationBrief 或状态机。ephemeral store 的接口与 TTL 由独立旁路线程 issue 定义。
 
 type ContextItemKind =
+  | 'conversation_history'
+  | 'project_guidance'
   | 'volume_goal'
   | 'chapter_detailed_outline'
   | 'related_plotlines'
@@ -169,11 +180,19 @@ interface AssembledContext {
   metadata: {
     task_id: string;
     input_budget_tokens: number;
-    source_snapshot: {
-      chapter_revision?: number;
-      rule_revision?: number;
-      base_git_ref?: string | null;
-    }; // 只进 metadata / 审计，不进 prompt；供编排方在调用 provider 前做最终 CAS
+    source_snapshot:
+      | {
+          kind: 'writer';
+          chapter_revision: number;
+          rule_revision: number;
+          base_git_ref: string | null;
+        }
+      | {
+          kind: 'director_inspiration';
+          conversation_id: string;
+          anchor_message_id: string;
+          anchor_sequence: number;
+        }; // 只进 metadata / 审计，不进 prompt；供编排方在最终写入前复核稳定来源
     total_tokens_used: number;
     items_included: string[];    // 装配了哪些信号
     items_dropped: string[];     // 因预算裁剪掉的信号
@@ -292,7 +311,9 @@ Writer 调用顺序固定为：取得租约后先 `assemble()`，再在单个 PG
 | **Writer** | 最近几章原文 ↑↑、当前场景语境 ↑↑、在场角色状态 ↑ | 当前章节细纲（强约束） | 紧扣文本惯性与人物声线；远期伏笔、非在场人物优先压缩 |
 | **Reviewer（textual 轮）** | 本章原文 ↑↑、最近几章原文 ↑↑、在场角色声线 ↑ | 当前 Arc 摘要 + 最近章节 continuity 片段 | 第 1 轮：仅关注文本表达层（style / character_behavior / consistency_textual），不装配大纲 / 图谱 / pending |
 | **Reviewer（structural 轮）** | 当前章节细纲 ↑↑、图谱快照 ↑↑、历史章节事实 ↑ | 已确认大纲 + 已确认细纲 + 正式图谱快照 + pending 增量 + 规则化 metrics 预计算结果 | 第 2 轮：关注结构层（structure / pacing / foreshadowing / world_rules / plotline_progress / consistency_structural + 跨章节奏），需要联合正式图谱与 pending |
-| **Director** | 审核报告摘要 ↑、跨章节奏信号 ↑、用户历史决策 ↑ | review_reports 指针集 + 跨章节奏聚合窗口 | 独立核验时按需调用 resolveEvidence / computeMetrics 展开 |
+| **Director（inspiration）** | 截至 anchor.sequence 的主会话历史 ↑↑、项目当前状态 ↑、用户历史决策 ↑ | `guidance_level` + 当前 user message | `conversation_id + anchor_message_id` 固定快照；验证 anchor 属于该项目唯一主 conversation，不装配后到消息，不赋予阶段推进权限 |
+| **Director（side query）** | fork anchor 前的主线程历史（reference-only）↑、显式证据指针 ↑↑ | side boundary + boundary 后的旁路问题 | 只读检索问答；不继承主任务，不回写主 transcript / Brief / 状态机 |
+| **Director（translate / verify）** | 审核报告摘要 ↑、跨章节奏信号 ↑、用户历史决策 ↑ | review_reports 指针集 + 跨章节奏聚合窗口 | 独立核验时按需调用 resolveEvidence / computeMetrics 展开 |
 | **GraphBuilder** | 本章原文 ↑↑、已有图谱快照 ↑、plotline 列表 ↑ | 正式图谱实体快照（用于判断"新实体 vs 已有实体"） | 主要做从文本到结构的抽取，不需要远期信息 |
 | **Stylist**（可插拔扩展，post_draft 扩展点） | DRAFT 章节正文 ↑↑、风格配置 ↑、角色声线样本 ↑、最近几章原文 ↑ | 题材模板的风格指南、用户的 StylistConfig | 仅文本表达层 polish；不装配大纲/图谱/pending（防止越权改结构）；模型由用户在项目设置选 |
 | **可插拔扩展（其他实例，Phase 2 启用）** | 由扩展自身声明 | 由扩展自身声明 | Extension Registry 在执行扩展时调 `assemble(tenantContext, { task_kind: 'extension_<id>' })` |

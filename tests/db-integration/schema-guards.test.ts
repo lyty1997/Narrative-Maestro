@@ -24,6 +24,8 @@ import type { DbClient } from "@narrative-maestro/core";
 import {
   chapters,
   chapterVersions,
+  conversationMessages,
+  conversations,
   eventStore,
   idempotencyKeys,
   llmUsageEvents,
@@ -42,6 +44,8 @@ const TABLES: readonly Table[] = [
   tenants,
   tenantMembers,
   projects,
+  conversations,
+  conversationMessages,
   volumes,
   rules,
   chapters,

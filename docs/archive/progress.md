@@ -3638,3 +3638,84 @@ TypeScript / lint / 测试 / 构建、真实服务、迁移往返、Valkey / Pos
 **范围边界**：#134 的参数 schema、工具执行器、自驱 ReAct、预算 / 信息增益 / 熔断和 tool-call EventStore 审计仍为
 独立后续任务；PG `project_config` 也仍只能在后续接线中收窄静态最大权限集。本次验收不把这些 out-of-scope 能力解释为
 已交付，也不改变 HTTP、数据库、状态机或错误码。
+
+### 2026-08-23 | #129 review：主会话、持久化 fencing 与消息 exactly-once 设计整改
+
+**复核结论**：验收前审查指出的 3 个 P1 阻塞与 5 个跨文档 P2 不一致均成立，当前只整改设计、不进入编码或提交。
+主问题是旧 `conversations.messages jsonb` 无法用数据库约束证明主会话身份、消息唯一性、回复配对和迟到 holder 拒写；
+单靠可续租 owner token 也不是 fencing。相关真相源已按以下合同收敛，等待用户确认后再推进 #132 / #129 实现。
+
+**主会话与消息 envelope**：M1 改为每项目恰好一条服务端主 conversation，API 保持 project-scoped；新项目与默认卷
+同事务创建，migration 为既有项目补齐并对多会话脏数据 fail loud。消息从 JSONB 数组规范化为
+`conversation_messages` 行：`client_message_id == user.id`，user/director 共享 `task_id`，Director 以
+`reply_to_message_id` 配对；conversation `revision / last_message_id` 与 message `sequence` 提供稳定 cursor、anchor 与
+CAS。EventStore 新写使用 `project.created` v3、`conversation.message_added` v2、`project.stage_advanced` v2，旧版本只读
+兼容且不回写历史事件。
+
+**串行、重试与安全顺序**：Director 主 turn 与 `project.stage.advance` 争用同一 Valkey lease；lease 只协调，最终回复
+必须以 anchor revision/last pointer + 项目仍为 `INSPIRATION` 的 PG CAS fencing，失败稳定收敛
+`director.turn_superseded`。`director.message.create` 的 idempotency begin 先于 L1，首次冻结
+conversation/user/director/task IDs；blocked 结果 frozen failed-final 且无消息/provider。same-key retry/reclaim 复用原
+task 与消息身份，严格恢复完整成功证据或只在 anchor 仍当前时重试 provider，不重复消息/事件；物理 provider attempt
+不承诺 exactly-once，真实 usage 逐次记账。
+
+**跨端与流程一致性**：M1 Director HTTP 全链统一为 sync-only，内部固定
+`Gateway.callStream → meteredLlmStream` 聚合后一次性返回；前端用 client/task/reply IDs 对账，HTTP abort 后 refetch，
+不盲目追加 optimistic 消息。普通创建路径的 `auto_advance` 明确不作用于 `INSPIRATION → OUTLINE`。阶段推进必须显式、
+与活跃 turn 串行，并以 task/reply 关联判定临时成功消息对；`user_decision_id` 在 `project.stage_advanced` v2 中必填。
+
+**验证边界**：本条只记录待确认设计；未修改生产代码、migration 或 shared schema，未宣称 #129/#132 可验收。文档门禁
+与 GitHub issue 同步证据在本轮完成后另行回填。
+
+### 2026-08-23 | #132 唯一主会话与持久化 fencing 地基本地实现完成
+
+**设计确认与范围**：用户已确认上一条设计组合，依赖顺序固定为先 #132、后 #129。本切片只交付主 conversation、规范化
+消息、Repository append/CAS 与项目创建接线，不抢跑 Director HTTP、LLM 编排、Valkey 主 turn lease 或阶段推进；这些继续
+归 #129。
+
+**迁移与兼容**：新增可回滚 `0008_main_conversations_and_messages`，为每个既有项目（含 soft-deleted）确定性派生独立
+UUIDv7 形态主会话，回填前后显式断言 1:1，且不伪造 `conversation.*` 历史事件。`conversations` 以
+`revision / last_message_id` 固化尾指针，`conversation_messages` 以 client message 主键、sequence、task、role 与
+reply 复合关系建立 exactly-once envelope；复合 FK、partial unique、RLS、最小授权和 append-only trigger 阻止跨项目挂接、
+重复配对与 transcript 篡改。隔离库 up/down/up 证明派生 ID 稳定，第二条主会话由
+`conversations_tenant_project_main_idx` fail loud。
+
+**仓储与项目创建**：新增 `ConversationRepository` 及 PG 实现。user append 在锁定 project/conversation 后复核
+`INSPIRATION`，exact envelope retry 复用，ID 被不同 envelope/tenant 占用时无副作用返回冲突；Director append 同时验证
+project 状态、anchor sequence、last pointer、同 task user 与未配对状态，竞争或迟到 holder 返回 `fence_miss`，不落回复。
+消息列表采用 `(sequence DESC, id DESC)` cursor，anchor 快照按 `sequence <= anchor.sequence` 重装，成功消息对只按
+`task_id + reply_to_message_id` 判定。新项目现与默认卷、主会话和 `project.created` v3 / `volume.created` /
+`conversation.created` 三条事件同事务提交；歧义提交恢复严格兼容历史 v1/v2 迁移行和新 v3 事件证据。
+
+**验收证据与边界**：隔离 migration 回归通过；本地开发库原子应用 0008 并回填 6742 个既有项目；真 PostgreSQL 全矩阵
+14 files / 228 tests passed，含双 holder 并发竞争只允许一条 Director 回复；`pnpm verify` 全绿（38 files passed +
+1 skipped；467 tests passed + 1 skipped，skip 为真实 DeepSeek key smoke）；`git diff --check` 与新增 shell `bash -n`
+通过。当前仍是本地未提交实现，尚无远程 commit / CI 证据，因此只判定 #132 代码与本地验收完成，不提前关闭 issue；
+交接给 #129 的稳定输出是 `ConversationRepository`、0008 schema 和项目创建 v3 事件链。
+
+### 2026-08-23 | #129 Director TaskKind / 同步接口与主 turn 编排本地实现
+
+**接口与权限**：shared 已加入 `director_inspiration / director_side_query` 固定 TaskKind、sync-only 消息 DTO、按 role
+判别的 message envelope、显式阶段推进请求及 3 个 Director 并发错误码。M1 HTTP 现提供项目作用域的消息 GET/POST 与
+`stages/advance`；`stream` 在 schema claim 幂等前拒绝。`director_inspiration` 和预留旁路 TaskKind 只获得冻结的 L1
+公共工具箱，不继承 `workflow.transition / user_decision.apply` 等 Director L2 写能力。
+
+**主 turn 与恢复**：新增 Director Context source/模板，以唯一 conversation + user anchor 装配截至 sequence 上界的完整
+task 消息组，预算不足只按整组裁剪，`guidance_level` 仅改变提示策略。DirectorService 在首次 idempotency begin 冻结
+conversation/user/director/task IDs；L1 后取得共享可续租 lease，user/event/task-start 同事务落库，再经
+`Gateway.callStream` 内部聚合并逐 attempt 计量。最终回复、completion 事件、task completed 与幂等 success 在 PG
+anchor/status CAS transaction 内提交。same-key retry 严格恢复 success 或当前 user anchor；暂时 lease 争用为
+failed-retryable，用户显式重试复用首次身份。client ID 被不同 envelope 占用返回公开 409，不降级为内部错误。
+
+**显式推进与资源生命周期**：`project.stage.advance` 与消息 turn 争用完全相同的
+`nm:v1:lease:director-main:{tenant}:{conversation}`，事务内锁 project/main conversation 并按 task/reply 复核至少一组
+成功消息对后才允许 `INSPIRATION → OUTLINE`，同时写必填 `user_decision_id` 的 v2 事件与幂等快照。HTTP 断开不作为
+provider cancel signal；DirectorService 跟踪受管 Promise，shutdown 停止接收新任务并等待在途任务持久化终态，随后才停
+续租监督器并关闭共享 Valkey/PG。
+
+**验收证据与边界**：共享 DTO、ToolRegistry、Context、API 与 lease 定向测试全绿；真实 Valkey 2 files / 10 tests 通过；
+真实 PostgreSQL/Gitea 全矩阵 15 files / 234 tests 通过，其中新增 6 例覆盖推进后成功重放、活租约争用后同 key reclaim、
+迟到回复 PG fencing、retryable provider 同 task 恢复、L1 failed-final 与 client ID 冲突。`pnpm verify` 全绿（41 files
+passed + 1 skipped；484 tests passed + 1 skipped，skip 为真实 DeepSeek key smoke）；migration runner 隔离回归与 0008
+历史回填/UUIDv7/唯一主会话/不伪造事件/up-down-up 确定性回归均通过，`git diff --check` 与新增 shell `bash -n` 通过。
+当前仍是本地未提交实现，尚无远程 commit / CI 证据，因此不提前关闭 #129/#132，M1.B.03 继续标 `[→]`。

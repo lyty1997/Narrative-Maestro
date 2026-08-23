@@ -61,4 +61,6 @@ export interface UsageRepository {
   upsertMonthlyBucket(delta: UsageDelta): Promise<QuotaMonthlyBucketRecord>;
   /** Writer 崩溃恢复按稳定 task identity 读取已提交的 append-only terminal usage 证据。 */
   listTaskUsage(taskId: string, chapterId: ChapterId): Promise<readonly LlmUsageEventRecord[]>;
+  /** Director 崩溃恢复按 task/project 读取 chapter_id IS NULL 的 append-only usage 证据。 */
+  listProjectTaskUsage(taskId: string, projectId: ProjectId): Promise<readonly LlmUsageEventRecord[]>;
 }

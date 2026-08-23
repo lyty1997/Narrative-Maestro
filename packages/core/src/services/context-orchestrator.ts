@@ -1,19 +1,35 @@
 /**
  * 作者：lyty1997（Vincent-lu）
  * GitHub：https://github.com/lyty1997
- * 文件摘要：实现 Writer M1 的确定性上下文装配、预算裁剪与来源快照契约。
+ * 文件摘要：实现 Writer 与 Director M1 的确定性上下文装配、预算裁剪与来源快照契约。
  */
 
 import { createUuidV7 } from "@narrative-maestro/shared";
 import type { AgentType, LlmMessage, TaskKind, UUIDv7 } from "@narrative-maestro/shared";
 
-import type { ChapterId, ProjectId, RuleId, TenantContext, VolumeId } from "../context.ts";
-import type { ChapterRecord, ProjectRecord, RuleRecord, VolumeRecord } from "../domain/records.ts";
+import type {
+  ChapterId,
+  ConversationId,
+  ConversationMessageId,
+  ProjectId,
+  RuleId,
+  TenantContext,
+  VolumeId
+} from "../context.ts";
+import type {
+  ChapterRecord,
+  ConversationMessageRecord,
+  ConversationRecord,
+  ProjectRecord,
+  RuleRecord,
+  VolumeRecord
+} from "../domain/records.ts";
 import { ConflictDomainError, DomainError } from "../errors.ts";
 import { canonicalJson } from "./json-semantics.ts";
 import { sha256Hex } from "./content-hash.ts";
 
 const WRITER_TEMPLATE_VERSION = "writer-m1-v1";
+const DIRECTOR_INSPIRATION_TEMPLATE_VERSION = "director-inspiration-m1-v1";
 const MESSAGE_OVERHEAD_TOKENS = 4;
 const CONVERSATION_OVERHEAD_TOKENS = 2;
 
@@ -23,7 +39,16 @@ const WRITER_SYSTEM_PROMPT = [
   "只输出章节正文，不输出分析过程、上下文复述或运行元数据。"
 ].join("\n");
 
+const DIRECTOR_INSPIRATION_SYSTEM_PROMPT = [
+  "你是 Narrative Maestro 的 Director，当前只负责 INSPIRATION 阶段的灵感引导。",
+  "围绕用户已经表达的内容主动澄清核心兴奋点、主角目标、冲突与第一阶段方向；信息不足时提供 2-3 个可选方向。",
+  "不得宣称项目已推进阶段，不得执行或模拟 workflow.transition、user_decision.apply 或任何业务写入。",
+  "只输出面向用户的引导回复，不输出分析过程、工具调用、运行元数据或虚构的已确认事实。"
+].join("\n");
+
 export type ContextItemKind =
+  | "conversation_history"
+  | "project_guidance"
   | "volume_goal"
   | "chapter_detailed_outline"
   | "related_plotlines"
@@ -37,6 +62,12 @@ export type ContextItemKind =
 export type ContextSegment = "stable_prefix" | "semi_stable" | "dynamic_suffix";
 
 export type ContextSourceRef =
+  | {
+      readonly kind: "conversation";
+      readonly conversationId: ConversationId;
+      readonly anchorMessageId: ConversationMessageId;
+      readonly anchorSequence: number;
+    }
   | { readonly kind: "volume"; readonly volumeId: VolumeId }
   | { readonly kind: "rule"; readonly ruleId: RuleId; readonly revision: number }
   | {
@@ -65,6 +96,8 @@ export interface AssembleRequest {
   readonly chapterId?: ChapterId;
   readonly ruleId?: RuleId;
   readonly ruleRevision?: number;
+  readonly conversationId?: ConversationId;
+  readonly anchorMessageId?: ConversationMessageId;
   readonly inputBudgetTokens: number;
   readonly taskId?: UUIDv7;
 }
@@ -76,11 +109,19 @@ export interface AssembledContext {
   readonly metadata: {
     readonly taskId: UUIDv7;
     readonly inputBudgetTokens: number;
-    readonly sourceSnapshot: {
-      readonly chapterRevision: number;
-      readonly ruleRevision: number;
-      readonly baseGitRef: string | null;
-    };
+    readonly sourceSnapshot:
+      | {
+          readonly kind: "writer";
+          readonly chapterRevision: number;
+          readonly ruleRevision: number;
+          readonly baseGitRef: string | null;
+        }
+      | {
+          readonly kind: "director_inspiration";
+          readonly conversationId: ConversationId;
+          readonly anchorMessageId: ConversationMessageId;
+          readonly anchorSequence: number;
+        };
     readonly totalTokensUsed: number;
     readonly itemsIncluded: readonly string[];
     readonly itemsDropped: readonly string[];
@@ -139,6 +180,24 @@ export interface ContextSourcePort {
   ): Promise<WriterContextSources>;
 }
 
+export interface DirectorContextSources {
+  readonly project: ProjectRecord | null;
+  readonly conversation: ConversationRecord | null;
+  readonly messages: readonly ConversationMessageRecord[];
+}
+
+export interface DirectorContextSourcePort {
+  loadDirectorContext(
+    ctx: TenantContext,
+    input: {
+      readonly projectId: ProjectId;
+      readonly conversationId: ConversationId;
+      readonly anchorMessageId: ConversationMessageId;
+    },
+    options?: Readonly<ContextAssemblyOptions>
+  ): Promise<DirectorContextSources>;
+}
+
 export interface ContextOrchestrator {
   assemble(
     ctx: TenantContext,
@@ -149,6 +208,7 @@ export interface ContextOrchestrator {
 
 export interface ContextOrchestratorDeps {
   readonly source: ContextSourcePort;
+  readonly directorSource?: DirectorContextSourcePort;
   readonly toRuleConflictCurrent: (rule: Readonly<RuleRecord>) => unknown;
   readonly createTaskId?: () => UUIDv7;
 }
@@ -161,7 +221,7 @@ export class BudgetExceededError extends Error {
     readonly requiredTokens: number
   ) {
     super(
-      `Writer 必须上下文超过输入预算：required=${String(requiredTokens)}, budget=${String(inputBudgetTokens)}`
+      `任务必须上下文超过输入预算：required=${String(requiredTokens)}, budget=${String(inputBudgetTokens)}`
     );
     this.name = "BudgetExceededError";
   }
@@ -175,7 +235,7 @@ export class ContextSourceContractError extends Error {
   }
 }
 
-/** M1 只开放 Writer 模板；其余已确认的 Phase 1 模板由后续叶子逐项接入。 */
+/** M1 只开放已接线的 Writer 与 Director inspiration 模板；其余模板逐项接入。 */
 export class UnsupportedContextAssemblyError extends Error {
   constructor(agent: AgentType, taskKind: TaskKind) {
     super(`M1 Context Orchestrator 尚不支持 ${agent}/${taskKind}`);
@@ -477,14 +537,274 @@ function hashMessages(messages: readonly LlmMessage[]): string {
   return sha256Hex(canonicalJson(messages));
 }
 
+function requireDirectorId(
+  value: string | undefined,
+  field: "conversation_id" | "anchor_message_id"
+): string {
+  if (value === undefined || value.length === 0) {
+    throw new DomainError("request.validation_failed", { params: { field } });
+  }
+  return value;
+}
+
+function directorGuidanceInstruction(project: Readonly<ProjectRecord>): string {
+  switch (project.guidanceLevel) {
+    case "guided":
+      return "guidance_level=guided：主动拆解问题，给出清晰选项，并解释每个选择会固定什么。";
+    case "balanced":
+      return "guidance_level=balanced：先回应用户已有想法，再用少量关键问题推动收敛。";
+    case "autonomous":
+      return "guidance_level=autonomous：减少教学式解释，优先补全用户尚未明确的关键决策。";
+    default: {
+      const exhaustive: never = project.guidanceLevel;
+      throw new ContextSourceContractError(`未知 guidance_level：${String(exhaustive)}`);
+    }
+  }
+}
+
+interface ValidatedDirectorSources {
+  readonly project: ProjectRecord;
+  readonly conversation: ConversationRecord;
+  readonly messages: readonly ConversationMessageRecord[];
+  readonly anchor: ConversationMessageRecord;
+}
+
+function validateDirectorSources(input: {
+  readonly sources: Readonly<DirectorContextSources>;
+  readonly projectId: ProjectId;
+  readonly conversationId: ConversationId;
+  readonly anchorMessageId: ConversationMessageId;
+  readonly taskId: UUIDv7 | undefined;
+}): ValidatedDirectorSources {
+  const project = input.sources.project;
+  if (project?.id !== input.projectId || project.deletedAt !== null) {
+    throw new DomainError("project.not_found", { params: { project_id: input.projectId } });
+  }
+  if (project.status !== "INSPIRATION") {
+    throw new DomainError("project.invalid_transition", {
+      params: { from_status: project.status, to_status: "OUTLINE" }
+    });
+  }
+
+  const conversation = input.sources.conversation;
+  if (
+    conversation?.id !== input.conversationId ||
+    conversation.projectId !== input.projectId ||
+    conversation.tenantId !== project.tenantId ||
+    conversation.deletedAt !== null
+  ) {
+    throw new ContextSourceContractError("Director 主 conversation 与项目唯一会话不一致");
+  }
+
+  const messages = input.sources.messages;
+  const anchor = messages.at(-1);
+  if (
+    anchor?.id !== input.anchorMessageId ||
+    anchor.projectId !== input.projectId ||
+    anchor.conversationId !== input.conversationId ||
+    anchor.role !== "user" ||
+    anchor.replyToMessageId !== null ||
+    (input.taskId !== undefined && anchor.taskId !== input.taskId)
+  ) {
+    throw new ContextSourceContractError("Director anchor 不是指定 task 的末尾 user message");
+  }
+
+  let previousSequence = 0;
+  for (const message of messages) {
+    if (
+      message.tenantId !== project.tenantId ||
+      message.projectId !== input.projectId ||
+      message.conversationId !== input.conversationId ||
+      message.sequence !== previousSequence + 1 ||
+      message.sequence > anchor.sequence
+    ) {
+      throw new ContextSourceContractError("Director 历史快照包含越界、乱序或跨会话消息");
+    }
+    previousSequence = message.sequence;
+  }
+  return { project, conversation, messages, anchor };
+}
+
+interface DirectorMessageGroup {
+  readonly taskId: string;
+  readonly records: readonly ConversationMessageRecord[];
+  readonly messages: readonly LlmMessage[];
+}
+
+function groupDirectorMessages(
+  records: readonly ConversationMessageRecord[]
+): readonly DirectorMessageGroup[] {
+  const grouped = new Map<string, ConversationMessageRecord[]>();
+  for (const record of records) {
+    const existing = grouped.get(record.taskId);
+    if (existing === undefined) grouped.set(record.taskId, [record]);
+    else existing.push(record);
+  }
+  return [...grouped.entries()].map(([taskId, taskRecords]) => ({
+    taskId,
+    records: taskRecords,
+    messages: taskRecords.map((record): LlmMessage => ({
+      role: record.role === "user" ? "user" : "assistant",
+      content: record.content
+    }))
+  }));
+}
+
+function assembleDirectorContext(input: {
+  readonly request: Readonly<AssembleRequest>;
+  readonly validated: Readonly<ValidatedDirectorSources>;
+}): AssembledContext {
+  const { request, validated } = input;
+  const systemMessage: LlmMessage = {
+    role: "system",
+    content: `${DIRECTOR_INSPIRATION_SYSTEM_PROMPT}\n\n${directorGuidanceInstruction(validated.project)}`
+  };
+  const groups = groupDirectorMessages(validated.messages);
+  const anchorGroup = groups.at(-1);
+  if (
+    anchorGroup === undefined ||
+    anchorGroup.records.at(-1)?.id !== validated.anchor.id ||
+    anchorGroup.messages.length !== 1
+  ) {
+    throw new ContextSourceContractError("Director 当前 task 必须只含本次 user anchor");
+  }
+  for (const group of groups.slice(0, -1)) {
+    const user = group.records[0];
+    const director = group.records[1];
+    const validUser = user?.role === "user" && user.replyToMessageId === null;
+    const validUserOnly = group.records.length === 1 && validUser;
+    const validPair =
+      group.records.length === 2 &&
+      validUser &&
+      director?.role === "director" &&
+      director.replyToMessageId === user.id &&
+      director.sequence === user.sequence + 1;
+    if (!validUserOnly && !validPair) {
+      throw new ContextSourceContractError("Director 历史 task 不是 user-only 失败意图或精确配对消息组");
+    }
+  }
+
+  const requiredMessages = [systemMessage, ...anchorGroup.messages];
+  const requiredTokens = estimateLlmMessagesTokens(requiredMessages);
+  if (requiredTokens > request.inputBudgetTokens) {
+    throw new BudgetExceededError(request.inputBudgetTokens, requiredTokens);
+  }
+
+  const selectedPrior: DirectorMessageGroup[] = [];
+  const dropped: string[] = [];
+  for (const group of groups.slice(0, -1).toReversed()) {
+    const candidate = [
+      systemMessage,
+      ...group.messages,
+      ...selectedPrior.toReversed().flatMap((selected) => selected.messages),
+      ...anchorGroup.messages
+    ];
+    if (estimateLlmMessagesTokens(candidate) <= request.inputBudgetTokens) {
+      selectedPrior.push(group);
+    } else {
+      dropped.push(`conversation_task:${group.taskId}`);
+    }
+  }
+  const selectedGroups = [...selectedPrior.toReversed(), anchorGroup];
+  const historyMessages = selectedGroups.flatMap((group) => group.messages);
+  const messages = [systemMessage, ...historyMessages];
+  const sourceRef: ContextSourceRef = {
+    kind: "conversation",
+    conversationId: validated.conversation.id,
+    anchorMessageId: validated.anchor.id,
+    anchorSequence: validated.anchor.sequence
+  };
+  const baseline: readonly ContextItem[] = [
+    {
+      kind: "project_guidance",
+      segment: "stable_prefix",
+      required: true,
+      sourceRefs: [],
+      renderedContent: directorGuidanceInstruction(validated.project)
+    },
+    {
+      kind: "conversation_history",
+      segment: "dynamic_suffix",
+      required: true,
+      sourceRefs: [sourceRef],
+      renderedContent: historyMessages
+        .map((message) => `${message.role === "user" ? "user" : "director"}: ${message.content}`)
+        .join("\n")
+    }
+  ];
+  const itemsIncluded = baseline.map((item) => item.kind);
+  const stablePrefixMessages = [systemMessage];
+  const dynamicSuffixMessages = historyMessages;
+  const stablePrefixHash = hashMessages(stablePrefixMessages);
+  const dynamicSuffixHash = hashMessages(dynamicSuffixMessages);
+  const assemblyFingerprint = sha256Hex(
+    canonicalJson({
+      templateVersion: DIRECTOR_INSPIRATION_TEMPLATE_VERSION,
+      agent: request.agent,
+      taskKind: request.taskKind,
+      itemsIncluded,
+      itemsDropped: dropped,
+      messageRoles: messages.map((message) => message.role)
+    })
+  );
+
+  return {
+    messages,
+    baseline: { items: baseline },
+    extensions: { items: [] },
+    metadata: {
+      taskId: request.taskId ?? validated.anchor.taskId,
+      inputBudgetTokens: request.inputBudgetTokens,
+      sourceSnapshot: {
+        kind: "director_inspiration",
+        conversationId: validated.conversation.id,
+        anchorMessageId: validated.anchor.id,
+        anchorSequence: validated.anchor.sequence
+      },
+      totalTokensUsed: estimateLlmMessagesTokens(messages),
+      itemsIncluded,
+      itemsDropped: dropped,
+      itemsUnavailable: [],
+      degradationLevel: 0,
+      assemblyFingerprint,
+      stablePrefixHash,
+      dynamicSuffixHash,
+      cacheEligibleTokensEstimate: estimateLlmMessagesTokens(stablePrefixMessages)
+    }
+  };
+}
+
 export function createContextOrchestrator(deps: Readonly<ContextOrchestratorDeps>): ContextOrchestrator {
   return {
     async assemble(ctx, request, options) {
       options?.executionSignal?.throwIfAborted();
+      requireInputBudget(request.inputBudgetTokens);
+      if (request.agent === "director" && request.taskKind === "director_inspiration") {
+        if (deps.directorSource === undefined) {
+          throw new UnsupportedContextAssemblyError(request.agent, request.taskKind);
+        }
+        const conversationId = requireDirectorId(request.conversationId, "conversation_id");
+        const anchorMessageId = requireDirectorId(request.anchorMessageId, "anchor_message_id");
+        const sources = await deps.directorSource.loadDirectorContext(
+          ctx,
+          { projectId: request.projectId, conversationId, anchorMessageId },
+          options
+        );
+        options?.executionSignal?.throwIfAborted();
+        return assembleDirectorContext({
+          request,
+          validated: validateDirectorSources({
+            sources,
+            projectId: request.projectId,
+            conversationId,
+            anchorMessageId,
+            taskId: request.taskId
+          })
+        });
+      }
       if (request.agent !== "writer" || request.taskKind !== "writer_chapter_draft") {
         throw new UnsupportedContextAssemblyError(request.agent, request.taskKind);
       }
-      requireInputBudget(request.inputBudgetTokens);
       const chapterId = requireString(request.chapterId, "chapter_id");
       const ruleId = requireString(request.ruleId, "rule_id");
       const ruleRevision = requireRuleRevision(request.ruleRevision);
@@ -603,6 +923,7 @@ export function createContextOrchestrator(deps: Readonly<ContextOrchestratorDeps
           taskId: request.taskId ?? (deps.createTaskId ?? createUuidV7)(),
           inputBudgetTokens: request.inputBudgetTokens,
           sourceSnapshot: {
+            kind: "writer",
             chapterRevision: validated.chapter.revision,
             ruleRevision: validated.rule.revision,
             baseGitRef: validated.chapter.gitRef

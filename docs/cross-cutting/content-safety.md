@@ -54,6 +54,12 @@ interface ContentSafetyService {
   - **同形异码（homoglyph）** 归一化无法覆盖（如西里尔 `а` 冒充拉丁 `a`），Phase 1 不做，见 §3 Phase 2
 - 调用方：API middleware（L1）/ Writer 与 publish / revert 的 git commit hook（L3）/ LLM Gateway 在 content_filter 错误时辅助判定原因
 - 命中后返回专用错误封套：普通标量 `params` 之外，顶层 `blocked_terms` 保留 term / severity / category / positions，供前端高亮；首次失败与同幂等键 replay 必须复用同一冻结结果
+- **L1 与幂等顺序**：带 `Idempotency-Key` 的入口先完成认证、CSRF、body/shared-schema 与资源可见性校验，再执行
+  `idempotency.begin`，之后才扫描 L1，最后才允许取得业务 lease 和持久化正文。schema / auth 拒绝仍在幂等保护区外；
+  L1 命中则不取 lease、不写业务正文、不调用 provider，但必须把首次 `content_safety.blocked` status/body（含
+  `blocked_terms`）以 `failed_final` 冻结，并在同一失败事务追加脱敏安全事件。这样同 key replay 不重新扫描一份可能已
+  更新的词表，也不会把首次 blocked 结果变成另一个响应。Director 的固定管线见
+  `../backend/data/repository-and-transaction-contract.md §7.5`。
 - **positions 上限**（F4，#19）：单个 term 的 `positions` 最多保留 100 项——命中超过 100 次时按**正文顺序保留前 100 处**、其余截断；schema 侧 `ContentSafetyPositionSchema` 数组 `.max(100)` 单源约束，扫描端每 term 满 100 即停止收集偏移。上限只截断高亮定位量，**不放宽阻断**：`ok=false`、`blocked_terms_count`（不同命中 term 数）与 severity 汇总均不受影响；目的是防止超大正文里高频短词把命中快照、响应体与 EventStore occurrence 撑爆
 - **拦截语境错误码（#99 / #101）**：L3 命中按操作区分 `error_code`，三种语境复用同一 `blocked_terms` 命中项结构，仅码不同以驱动前端差异化引导——
   - `content_safety.blocked`（publish / L1 输入）：违禁内容在当前正文，引导"编辑当前正文后重新提交"

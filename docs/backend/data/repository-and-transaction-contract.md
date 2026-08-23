@@ -355,6 +355,50 @@ project/chapter/volume 四元组一致性；显式资源不符分别折叠为 `v
 只允许改 `detailedOutline` / `writingConstraints` / `hookDesign`，并在同一条 UPDATE 内校验 expected revision、
 实际变化后 `revision = revision + 1`；无实际变化不更新行。
 
+### 6.3b ConversationRepository
+
+M1 只存在“项目唯一主 conversation”，API 不允许调用方选择会话：
+
+```typescript
+interface ConversationRepository {
+  findMainByProject(projectId: ProjectId): Promise<ConversationRecord | null>;
+  insertMain(input: ConversationInsert): Promise<ConversationRecord>;
+  findMessageById(conversationId: ConversationId, messageId: ConversationMessageId): Promise<ConversationMessageRecord | null>;
+  listMessages(conversationId: ConversationId, input: { cursor?: ConversationCursor; limit: number }): Promise<ConversationMessageRecordPage>;
+  listMessagesThroughAnchor(input: { conversationId: ConversationId; anchorMessageId: ConversationMessageId }): Promise<ConversationMessageRecord[]>;
+  appendUserMessage(input: ConversationUserMessageAppend): Promise<ConversationUserAppendResult>;
+  appendDirectorMessageIfCurrent(input: ConversationDirectorMessageAppend): Promise<ConversationDirectorAppendResult>;
+  hasSuccessfulPair(conversationId: ConversationId): Promise<boolean>;
+  advanceProjectStage(input: {
+    projectId: ProjectId;
+    conversationId: ConversationId;
+    fromStatus: 'INSPIRATION';
+    toStatus: 'OUTLINE';
+  }): Promise<ConversationStageAdvanceResult>;
+}
+```
+
+- `insertMain` 只用于项目创建事务与 migration；数据库 `unique(tenant_id, project_id)` 是最终兜底。正常运行期若项目
+  可见但主 conversation 缺失，必须作为持久化不变量错误响亮失败，Director route 不临时创建另一条来掩盖 migration / 创建
+  事务缺口。
+- `appendUserMessage` 在同一事务锁定 project/conversation 并再次确认项目仍为 `INSPIRATION` 后，才把 conversation
+  `revision` 从 `n` 推进为 `n+1`，写
+  `message.id = client_message_id`、`sequence=n+1`、冻结的 `task_id`，并更新 `last_message_id`。同 ID 已存在时，只有
+  tenant/project/conversation/role/content/task 全部与 `director.message.create` operation context 一致才返回 exact reuse；
+  任一不符返回领域冲突 `director.message_id_conflict`，不能覆盖或另生成 ID。
+- `appendDirectorMessageIfCurrent` 必须在一条 tenant transaction 内同时断言：项目仍为 `INSPIRATION`、conversation
+  `revision == anchor.sequence`、`last_message_id == anchor.id`、anchor 是同 task 的 user 行，并且当前 task 尚无 Director
+  行；命中后才把 revision 推进一位并插入 `reply_to_message_id=anchor.id` 的回复。条件未命中返回明确
+  `fence_miss`，不插入消息；调用方映射 `director.turn_superseded` 并收敛 task / idempotency 终态。
+- `listMessages` 按 `(sequence DESC, id DESC)` keyset；`listMessagesThroughAnchor` 先验证 anchor 属于同 tenant/project/
+  conversation，再读取 `sequence <= anchor.sequence`。后到消息不会改变同一 anchor 快照。`hasSuccessfulPair` 必须按
+  `director.reply_to_message_id = user.id AND director.task_id = user.task_id` 判定，不能用相邻位置、时间或消息数量猜配对。
+- `advanceProjectStage` 与主 turn 复用同一外层 lease；Repository 在一条 tenant transaction 内依次锁定 project 与
+  唯一主 conversation，复核当前状态及至少一组成功 task/reply 消息对后，只允许 `INSPIRATION → OUTLINE`。更新未命中
+  必须返回判别结果，不得由 service 先读后写绕开锁；事件与幂等 success 由调用 service 在同一 transaction 追加。
+- user/director 消息、`conversation.message_added` 与 conversation revision/last pointer 必须同事务提交；Repository 不写
+  EventStore，但 service 必须在调用它的同一 UoW transaction 追加事件。旁路 transcript 不得调用本 Repository。
+
 #### keyset 游标健壮性约定（列表 repo 统一，#27）
 
 - **解码翻译**：project / chapter / rule / chapter-version 列表 repo 统一经 `decodeAndParseCursor(cursor, schema)` 解码，把三类「非法游标」翻成 `DomainError('request.invalid_cursor')`（400）而非裸抛：① 字符集合法但内容非 JSON 的串（`JSON.parse` 抛 `SyntaxError`）；② 把 A 列表游标回传 B 列表（跨列表 / 缺字段，zod 校验失败）；③ 形状正确但字段值不满足排序键数据库值域——章节号须是 PG `integer` 范围内正整数；时间戳除 ISO 校验外须排除 PG `timestamptz` 不接受的 year 0000；text 次级键须排除 PG text 不接受的 NUL。若不翻译，前两类及值级校验缺口都可能越过 DomainError/AppError 边界 → 全局 `onError` 吞成 `system.unknown`(500)，把「客户端传坏游标」误报成服务器错误（对齐 `m1-api-contract §1.4/§1.5.1`）。`route-helpers.parsePageQuery` 仅校验 base64url 字符集，不做 JSON / schema 校验，故翻译落在 repo 解码点。
@@ -369,10 +413,15 @@ M1 必需：
 interface UsageRepository {
   appendUsageEvent(input: LlmUsageEventInput): Promise<LlmUsageEventRecord>;
   upsertMonthlyBucket(delta: UsageDelta): Promise<QuotaMonthlyBucketRecord>;
+  listTaskUsage(taskId: string, chapterId: ChapterId): Promise<LlmUsageEventRecord[]>;
+  listProjectTaskUsage(taskId: string, projectId: ProjectId): Promise<LlmUsageEventRecord[]>;
 }
 ```
 
 `llm_usage_events` append 失败必须让上层 LLM 调用失败。禁止 UPDATE / DELETE usage event。
+Writer 严格恢复只读取同 `task_id + chapter_id` 的 journal；Director 主 turn 只读取同
+`task_id + project_id AND chapter_id IS NULL` 的 journal。两者都按 `(occurred_at ASC, id ASC)` 返回物理 attempt，调用方
+必须逐行复核 tenant/user/task_kind/归因与终态聚合证据，不能仅相信 Gateway 返回的内存数组。
 
 ### 6.5 EventStoreRepository
 
@@ -556,6 +605,50 @@ M1 规则：
   租约 release 与后台 Promise settle 后才释放连接；进程级 45 秒上限覆盖 app pool 的 30 秒全局 SQL 上限及后续清理，
   不能只发 abort 后依赖短窗口强退。
 
+### 7.5 Director JSON 写操作：消息 exactly-once 与持久化 fencing
+
+`director.message.create` 固定同步 HTTP，但 provider 内部走 stream。它不能套用“一个 PG 回调完成全部工作”的普通 UoW，
+因为安全 user message 必须先提交，provider 可能随后失败；因此复用同一 IdempotencyRepository 状态机并采用以下分段事务：
+
+1. HTTP 边界完成认证、CSRF、共享 schema 与 project/main-conversation 可见性校验后，先执行 idempotency `begin`。
+   首次 begin 原子冻结
+   `DirectorMessageOperationContextV1 { v:1, conversation_id, user_message_id, director_message_id, task_id }`；
+   `user_message_id` 必须等于已进入 request hash 的 `client_message_id`。processing/retryable reclaim 解码并复用首次值，
+   绝不能创建新 task 或新 message ID。
+2. `begin` 成功后才运行 L1 `chat_input`。命中时不取 turn lease、不写 conversation message、不调用 provider；在独立
+   失败事务把同一幂等行冻结为 `failed_final(content_safety.blocked)`，并只追加脱敏安全审计。同 key replay 返回首次
+   `blocked_terms` 快照。
+3. L1 通过后获取 `tenant_id + conversation_id` 的可续租 main-turn lease。不同 key 争用活 lease 返回并冻结
+   `director.turn_in_progress`，且不写 user message；相同 key 尚在 processing 早已由 `begin` 返回
+   `request.idempotency_in_progress`。Valkey owner token 不是 fencing token。
+4. 首次执行在 tenant transaction 内经 `appendUserMessage` 重新锁定并校验项目仍为 `INSPIRATION`，再写 user 行、
+   推进 conversation revision，并追加
+   `conversation.message_added` v2 + 唯一 `agent.task_started`。reclaim 若发现完全匹配的 user 行与 started 事件则复用；
+   部分存在、字段不符或多义证据属于确定性不变量错误，final 500 fail loud，不能再插一条“兜底”消息。
+5. Context 只装配该 user 行的 `conversation_id + anchor_message_id` 快照；Director 调
+   `Gateway.callStream`，由服务端 observer 完整聚合内容，计量由 `meteredLlmStream` 提交。临时 provider/事务失败可把
+   幂等行标为 `failed_retryable` 并写 `llm.error_occurred`；同 key reclaim 仍复用原 `task_id` 与 user anchor，不重复
+   `agent.task_started`。只有 operation 进入不可重试终态时才追加一次 `agent.task_failed`；成功只追加一次
+   `agent.task_completed`，同一 task 不允许两个 terminal task 事件。
+6. 成功输出在最终 tenant transaction 内调用 `appendDirectorMessageIfCurrent`，以 anchor sequence/last pointer 与项目
+   `INSPIRATION` 状态做持久化 CAS；命中后原子插入冻结 ID 的 Director 行、追加
+   `conversation.message_added / llm.stream_completed / agent.task_completed`，并 `markSucceeded` 保存完整同步响应快照。
+   CAS 未命中则事务不写回复，以 `director.turn_superseded` + `agent.task_failed(retryable=false)` 收敛为
+   `failed_final`；已经提交的真实 usage 保留。客户端必须 refetch，不得用同 key 把迟到回复插回旧位置。
+
+严格恢复先于再次调用 provider：若冻结的 Director message、配对 user message、两条 message event、terminal usage 与
+task-completed 证据唯一且完全一致，而 idempotency 仍非 success，则在短事务补 `markSucceeded` 并 replay；任一证据缺损或
+多义必须 fail closed。若只有 user message 且 anchor 仍是当前末尾，可在同 task 下重试 provider；若 anchor 已被后续消息
+替代或项目已推进，则直接 final `director.turn_superseded`。这里的 exactly-once 指**一个逻辑 turn 最多一条 user 与一条
+Director 消息、一个稳定 task 和一份成功响应**；物理 provider attempt 仍可能因明确回滚后重试而多次发生，每次实际 usage
+都必须如实记账，不能声称 provider exactly-once。
+
+`project.stage.advance` 也必须先走幂等 begin，再争用同一个 main-turn lease。持有 lease 后在 tenant transaction 内锁定
+project 与 main conversation，复核当前状态和 `hasSuccessfulPair`，再原子更新状态、追加
+`project.stage_advanced` v2 并 `markSucceeded`。活跃主 turn 存在时返回 `director.turn_in_progress`；若旧 holder 的 lease
+已过期，advance 可取得 lease 并先提交，但旧 holder 随后仍会被上面的 `project.status == INSPIRATION` CAS fence 拒绝，
+不会在 OUTLINE 后追加迟到回复。
+
 ---
 
 ## 8. Service Facade
@@ -600,8 +693,8 @@ interface CommandContext {
 
 1. 计算 `requestHash`，并生成本次候选 `ProjectCreateOperationContextV1 = { v:1, project_id:UUIDv7, default_volume_id:UUIDv7 }`；`git_repo_path = repos/{project_id}` 只从 context 推导。
 2. 调 `withIdempotentUnitOfWork(ctx, opts, fn)`；`opts` 固定 `operationContext={ initialValue:candidate, decode:strictV1 }`、`recoverCommittedResult`、`successStatus=201`、`resourceType="project"`、`resourceIdOf=(project)=>project.id`、`toSnapshot`。tx1 对新 key 保存候选 context；failed_retryable / 过期 processing reclaim 则返回首次 context，忽略本次候选。
-3. `recoverCommittedResult` 在任何 Gitea 调用前按 context 查询项目、指定默认卷及两条创建事件。只有项目仍是该命令创建后的原始字段集（含 title/template/guidance/auto/cost/初始 status/空配置/CNY/git path/未删除）、默认卷 ID 与全部默认字段一致、`project.created` / `volume.created` 事件 identity 与 payload 一致时才返回 recovered；这利用“外部建仓成功先于 tx2 原子提交”的顺序证明该仓已由首次执行建立。恢复命中由 UoW 原子补回 `succeeded` 快照并直接 replay，不再调用 Gitea、不重插业务行或事件。
-4. 未发现已提交结果时，UoW `externalEffect(ctx, persistedContext)`（tx1 提交后、tx2 前）执行 ① 用持久化 `project_id` 推导 path 并 `gitRepoProvisioner.createRepo`；成功后把同一 identity 作为 effect 交给 tx2。tx2 回调按序 ② `insertProject` → ③ 用持久化 `default_volume_id` 执行 `insertVolume`（`volume_number=1`、`title=第一卷`、`chapter_range=[1,100001)`）→ ④ append `project.created` 与 `volume.created`。`markSucceeded` 在同一 tx2 由 UoW 完成；默认卷失败必须连项目一起回滚。（A.11-P1 把建仓从 tx2 内上移到钩子，见 `chapter-publish-spec §3.4`。）
+3. `recoverCommittedResult` 在任何 Gitea 调用前按 context 查询项目、指定默认卷、项目唯一主 conversation 与创建事件。只有项目仍是该命令创建后的原始字段集（含 title/template/guidance/auto/cost/初始 status/空配置/CNY/git path/未删除）、默认卷与主 conversation 唯一且字段一致时才继续。`project.created` v3 必须以 `main_conversation_id` 精确指向该行，并存在同事务、同 identity 的 `volume.created` / `conversation.created`；v1/v2 历史项目允许由 #132 migration 回填 conversation 且没有伪造的 `conversation.created`，但仍须按旧版本规则严格校验 project/default-volume 事件。这样既不把新写漏事件当成功，也不毒化迁移前已提交结果。恢复命中由 UoW 原子补回 `succeeded` 快照并直接 replay，不再调用 Gitea、不重插业务行或事件。
+4. 未发现已提交结果时，UoW `externalEffect(ctx, persistedContext)`（tx1 提交后、tx2 前）执行 ① 用持久化 `project_id` 推导 path 并 `gitRepoProvisioner.createRepo`；成功后把同一 identity 作为 effect 交给 tx2。tx2 回调按序 ② `insertProject` → ③ 用持久化 `default_volume_id` 执行 `insertVolume`（`volume_number=1`、`title=第一卷`、`chapter_range=[1,100001)`）→ ④ 生成服务端 UUIDv7 并 `insertMain`；数据库 project 唯一约束令 retry / race 最多得到一条主 conversation → ⑤ append 含 `main_conversation_id` 的 `project.created` v3、`volume.created` 与 `conversation.created`。`markSucceeded` 在同一 tx2 由 UoW 完成；默认卷、主 conversation 或任一事件失败必须连项目一起回滚。（A.11-P1 把建仓从 tx2 内上移到钩子，见 `chapter-publish-spec §3.4`。）
 5. 返回 `IdempotentOutcome<ProjectRecord>`；apps/api 据 `replayed` 分流（首次 domain→wire 映射剔除内部 `git_repo_path`，重放直接用 snapshot）。
 
 **跨存储顺序与幂等（§1.3b / §7.3）**：tx1（begin）先原子持久化 `processing + operation_context`，再执行建仓，满足“先保存可恢复意图身份、再做副作用”。钩子建仓成功后若 tx2 失败回滚，**retryable** reclaim 必须恢复同一 `project_id/default_volume_id`，因此 `createRepo` create-or-get 只会命中同一 path；即使 Gitea 已建仓但响应在网络中丢失，下一次仍不会换 path。**final** 失败（如 `title_conflict`）由 `compensateExternalEffect` 使用同一持久化 identity best-effort `deleteRepo`。历史 started/retryable 行没有合法 context 时无法证明旧副作用对应哪个 path，必须 final 500 + 告警，交孤儿仓对账，不能用新身份“猜测恢复”。
@@ -727,6 +820,8 @@ M1.A.05 / M1.A.06 完成前至少覆盖：
 | `failed_retryable` 可重试                | 同 key + 同 hash 可以再次进入 processing。                |
 | 创建项目跨存储失败恢复                   | Gitea 成功 PG 失败或建仓响应丢失后，同 key reclaim 复用同一 project/default-volume/path，只存在一个 repo；旧行缺 context fail closed。 |
 | 项目默认卷原子创建 / 旧数据回填          | 每项目恰有 active volume 1；项目与默认卷同成败；Chapter volume_id 非空且有 FK。 |
+| 项目主 conversation 原子创建 / 回填      | 每项目恰有一条主 conversation；新项目与主会话同成败，既有项目 migration 补齐，发现多会话脏数据时 fail loud。 |
+| Director 消息 exactly-once / fencing     | 同 key reclaim 复用 user/director/task 身份；重复 client ID 冲突不覆盖；迟到 holder、后到 turn 或阶段先推进时最终 CAS 不追加回复。 |
 | Rule 创建 / 列表 / revision PATCH        | 真 PG 覆盖 create replay、chapter 冲突、keyset、无变化不增 revision、PATCH 409 current。 |
 | Chapter 的 Volume / Rule 断言            | 默认卷解析成功；显式跨 tenant/project/deleted 卷与错 chapter/volume Rule 均按稳定 404 拒绝。 |
 | handler 不直接访问 DB                    | lint 或结构测试约束 apps/api routes 不 import db client。 |

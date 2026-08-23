@@ -17,6 +17,8 @@ import type { OperationType, UUIDv7 } from "@narrative-maestro/shared";
 export type TenantId = UUIDv7;
 export type UserId = UUIDv7;
 export type ProjectId = UUIDv7;
+export type ConversationId = UUIDv7;
+export type ConversationMessageId = UUIDv7;
 export type ChapterId = UUIDv7;
 export type VolumeId = UUIDv7;
 export type RuleId = UUIDv7;

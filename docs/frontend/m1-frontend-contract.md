@@ -205,7 +205,7 @@ tenant 不进入 query key。tenant 是服务端 session 推导出的命名空�
 | `authMe` | stale 60s；401 不 retry | 登录 / 登出后 invalidate |
 | 项目列表 | stale 30s；分页用 infinite query pageParam | create / patch / delete 后 invalidate list + detail |
 | 项目详情 | stale 15s | stage advance / patch 后 invalidate detail |
-| Director messages | stale 10s；发送后追加乐观消息 | send 成功后 invalidate messages |
+| Director messages | stale 10s；以 `client_message_id` 追加/对账 optimistic user message | send 成功、HTTP abort 或未知网络结果后 invalidate messages |
 | 大纲 / 规则 | stale 15s | PATCH 成功后更新对应 item 或 invalidate whole tree/list |
 | 章节列表 / 详情 | stale 15s | create / generate done / review / publish / revert 后 invalidate |
 | version content by sha | immutable；`staleTime: Infinity` | sha 内容不可变，不主动失效 |
@@ -260,6 +260,9 @@ Zustand 只存 UI 状态：当前侧栏折叠、当前打开的弹窗、当前�
 | `*.revision_conflict` | 打开 conflict dialog；M1 大纲 / 规则默认提供“重新加载服务端版本”。 |
 | `chapter.draft_revision_conflict` | 走编辑器多 tab 冲突弹窗，详见 `editor-and-author-mode.md`。 |
 | `chapter.git_ref_conflict` | 提示先查看最新版本 / diff，再重新发布。 |
+| `director.turn_in_progress` | 当前主 turn 尚未完成；移除未落库 optimistic 项，refetch 后由用户显式重试，不能自动循环。 |
+| `director.turn_superseded` | 当前回复已被后到消息或阶段推进 fence 掉；refetch 主会话/项目，不用原 key 自动重试。 |
+| `director.message_id_conflict` | 本地消息身份与服务端冲突；refetch 对账并上报，不覆盖既有消息。 |
 | `quota.*` | 阻塞新 LLM 操作，显示配额已达上限（日 token / 项目月成本）；M1 不跳 billing 页。 |
 | `llm.gateway_circuit_tripped` | 普通熔断显示稍后重试且不自动循环；`params.scope='task'` 时先 refetch 章节，用户再次生成必须使用新幂等 key。 |
 
@@ -299,7 +302,9 @@ idle -> connecting -> streaming -> committing_git -> updating_chapter -> complet
 用户关闭页面或点击“停止接收”只 abort 本地 HTTP stream；M1 没有真正后端暂停 / 恢复 API。服务端继续
 消费 provider、计量并完成章节落盘；M1 不重放正文 chunk，刷新后以前端重新读取章节状态和章节详情为准。
 
-Director 如果后端返回 `mode: "stream"` 与 `stream_url`，复用同一 SSE parser；如果返回同步消息，则直接追加消息并 invalidate `directorMessages`。
+Director M1 不进入本节 SSE parser：请求固定 `response_mode:'sync'`，成功后以返回的完整 user/director 消息按 ID
+upsert，并 invalidate `directorMessages`。provider stream 只在服务端内部消费，前端 schema 不含 `stream_url`；收到
+`mode:'stream'` 必须视为响应契约损坏，不能尝试兼容。
 
 ---
 
@@ -326,9 +331,19 @@ Director 如果后端返回 `mode: "stream"` 与 `stream_url`，复用同一 SSE
 
 ### 10.4 Director
 
-- 消息列表按服务端时间倒序分页，但 UI 展示为从旧到新；翻页加载更早消息。
-- 用户发送时先渲染 optimistic user message；失败则标红并允许重试同一内容。
-- “进入大纲阶段”必须是用户显式按钮，不由 Director 回复文本自动推进。
+- 消息列表按服务端 `sequence` 倒序分页，但 UI 展示为从旧到新；翻页加载更早消息。权威顺序不是客户端时间。
+- 用户发送时生成一次 `client_message_id` 与 `Idempotency-Key`；optimistic user message 的 `id` 就是该
+  `client_message_id`。成功响应或 GET refetch 必须按 `client_message_id` upsert/替换，不能 append 第二条；Director 回复
+  按 `reply_to_message_id` 关联该 user，不能按数组相邻位置猜配对。
+- 普通 API error 或浏览器 abort 后先 refetch：若同 `client_message_id` 不存在，说明正文未落库，可按错误语义移除或保留
+  在输入框；若 user 已存在，optimistic 状态立即收敛为服务端行，不再创建另一条 user。配对 reply 已存在则完成；尚无
+  reply 且原 key 仍是 retryable/processing 时，显式重试必须复用原 key、client ID 与 task，不生成新操作。
+- `request.idempotency_in_progress` 与未知 abort 采用有界 refetch/poll 对账；HTTP 断开不等于后端取消。只有服务端已返回
+  failed-final，或用户明确发起一个新的 turn，才生成新的 key/client ID。终态错误可标红原 user，但“重试同一内容”不能
+  在不辨认已落库消息的情况下盲目追加。
+- “进入大纲阶段”必须是用户显式按钮，不由 Director 回复文本或 `auto_advance` 自动推进。前端在本地 main turn pending
+  时禁用按钮，但仍以服务端共享 lease 的 `director.turn_in_progress` 为权威竞态保护；一次点击生成并复用同一
+  `user_decision_id + Idempotency-Key`，HTTP 未知结果先 refetch project，不重复推进。
 
 ### 10.5 Outline / Rules
 

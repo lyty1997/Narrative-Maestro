@@ -134,6 +134,7 @@ describe.skipIf(!giteaConfigured)("#101 Writer mock API 真依赖 e2e", () => {
       projectService: container.projectService,
       chapterService: container.chapterService,
       ruleService: container.ruleService,
+      directorService: container.directorService,
       writerGenerationService: container.writerGenerationService,
       config
     });

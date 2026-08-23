@@ -22,6 +22,8 @@ const PROJECT_ID = "00000000-0000-7000-8000-000000000001";
 const TASK_ID = "00000000-0000-7000-8000-000000000002";
 
 const LEGAL_COMBINATIONS = [
+  ["director", "director_inspiration"],
+  ["director", "director_side_query"],
   ["director", "director_translate"],
   ["director", "director_verify"],
   ["writer", "writer_chapter_draft"],
@@ -130,6 +132,18 @@ describe("STATIC_TOOL_REGISTRY（#128）", () => {
         },
       }
     `);
+  });
+
+  it("Director 主线程与预留旁路线程只获得 L1 公共工具，不继承 Director L2 写能力", () => {
+    for (const taskKind of ["director_inspiration", "director_side_query"] as const) {
+      const toolbox = STATIC_TOOL_REGISTRY.getToolbox(request("director", taskKind));
+      expect(toolbox.agent_tools).toEqual([]);
+      expect(STATIC_TOOL_REGISTRY.getLlmToolList(request("director", taskKind))).toEqual(
+        toolbox.public_tools
+      );
+      expect(JSON.stringify(toolbox)).not.toContain("workflow.transition");
+      expect(JSON.stringify(toolbox)).not.toContain("user_decision.apply");
+    }
   });
 
   it("GraphBuilder / Stylist 使用显式占位映射，既非空也不回退成全部 L2 工具", () => {

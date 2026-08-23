@@ -214,6 +214,7 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 - [x] 项目状态机（INSPIRATION / OUTLINE / RULES / KNOWLEDGE_GRAPH / WRITING / COMPLETED / ONBOARDING / IMPORT_ANALYSIS）
 - [x] 章节状态机 6 态 + draft_substate
 - [x] guidance_level（话术档位 guided/balanced/autonomous）+ auto_advance（流程开关）正交
+- [x] M1 普通项目的 INSPIRATION → OUTLINE 不受 auto_advance 影响，只接受显式用户推进；auto_advance 仅为后续导入路径保留
 - [x] 项目模板系统：硬编码 5 个默认模板（玄幻 / 仙侠 / 都市 / 历史穿越 / 现代言情甜宠），不开放编辑
 - [x] 项目设置面板：guidance_level / auto_advance / 路由覆盖 / 降级开关 / 成本预警 / 风格偏好 / Stylist 启用 + 模型选择 + 扩展 Agent 注册
 
@@ -304,7 +305,7 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 ### 5.11 LLM 调用基础设施
 
 - [x] LLM Gateway（同步 + 流式 SSE + sticky session 多实例 + TypeScript 原生 OpenAI-compatible adapter + fetch 适配多 provider）
-- [x] 12 项 task_kind 默认路由表（DeepSeek / Kimi / GLM 三家族 + extension_stylist）
+- [x] 14 项默认模型路由条目（TaskKind + Reviewer 模板 / GraphBuilder 子段 / Orchestrator 内部任务；DeepSeek / Kimi / GLM 三家族 + extension_stylist）
 - [x] 9 类错误针对性纠错重试（含 schema 校验失败的主动纠错）
 - [x] 五层兜底恢复链（家族内降级，不跨家族）
 - [x] 平台官方 key 池（DeepSeek / Kimi / GLM 官方 + 中转站健康度路由）

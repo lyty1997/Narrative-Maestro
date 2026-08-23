@@ -37,6 +37,7 @@ async function main(): Promise<void> {
     projectService: container.projectService,
     chapterService: container.chapterService,
     ruleService: container.ruleService,
+    directorService: container.directorService,
     writerGenerationService: container.writerGenerationService,
     config
   });
@@ -89,6 +90,18 @@ async function main(): Promise<void> {
           stack: writerCloseErr instanceof Error ? writerCloseErr.stack : undefined
         },
         "Writer 关闭失败，等待 container 关闭流程汇总错误"
+      );
+    });
+    // Director 的 HTTP 断开不是 provider cancel；close 只停止接收新 turn，并等待已受管任务持久化终态。
+    void container.directorService.close().catch((directorCloseErr: unknown) => {
+      rootLogger.error(
+        {
+          event: "director.shutdown_failed",
+          err_message:
+            directorCloseErr instanceof Error ? directorCloseErr.message : String(directorCloseErr),
+          stack: directorCloseErr instanceof Error ? directorCloseErr.stack : undefined
+        },
+        "Director 关闭失败，等待 container 关闭流程汇总错误"
       );
     });
   };

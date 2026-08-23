@@ -162,6 +162,9 @@ jobs:
       - name: Verify 0003/0004 legacy-data upgrade and rollback
         run: bash scripts/test-migration-0003.sh
 
+      - name: Verify 0008 main-conversation backfill and rollback
+        run: bash scripts/test-migration-0008.sh
+
       - name: Run Valkey lease integration matrix
         run: pnpm test:valkey
 

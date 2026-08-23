@@ -178,7 +178,7 @@ M1 默认 cursor pagination；禁止 offset pagination 暴露给前端，避免�
 | 列表接口 | 排序 | cursor payload |
 |---|---|---|
 | `GET /api/v1/projects` | `updated_at desc, id desc` | `{ v, sort: "updated_at_desc", updated_at, id }` |
-| `GET /api/v1/projects/{project_id}/director/messages` | `created_at desc, id desc` | `{ v, sort: "created_at_desc", created_at, id }` |
+| `GET /api/v1/projects/{project_id}/director/messages` | `sequence desc, id desc` | `{ v, sort: "message_sequence_desc", sequence, id }` |
 | `GET /api/v1/projects/{project_id}/rules` | `chapter_number asc, id asc` | `{ v, sort: "chapter_number_asc", chapter_number, id }` |
 | `GET /api/v1/projects/{project_id}/chapters` | `chapter_number asc, id asc` | `{ v, sort: "chapter_number_asc", chapter_number, id }` |
 | `GET /api/v1/chapters/{chapter_id}/versions` | `created_at desc, sha desc` | `{ v, sort: "created_at_desc", created_at, sha }` |
@@ -779,7 +779,7 @@ M1 认证由**后端自管 session**（方案甲，见 §1.3a）：dev-only 登�
 | Projects | `PATCH` | `/api/v1/projects/{project_id}` | 更新标题 / 设置 |
 | Projects | `DELETE` | `/api/v1/projects/{project_id}` | 软删除项目 |
 | Director | `GET` | `/api/v1/projects/{project_id}/director/messages` | Director 对话历史 |
-| Director | `POST` | `/api/v1/projects/{project_id}/director/messages` | 用户发送消息，M1 可同步返回或返回 SSE 入口 |
+| Director | `POST` | `/api/v1/projects/{project_id}/director/messages` | 用户发送消息；M1 仅同步返回，provider stream 只在服务端内部消费 |
 | Workflow | `POST` | `/api/v1/projects/{project_id}/stages/advance` | 用户确认推进项目阶段 |
 | Outline | `GET` | `/api/v1/projects/{project_id}/outline` | 大纲树 |
 | Outline | `PATCH` | `/api/v1/outlines/{outline_id}` | 更新大纲节点，revision 乐观锁 |
@@ -879,7 +879,7 @@ M1 认证由**后端自管 session**（方案甲，见 §1.3a）：dev-only 登�
 
 **Errors**：`project.title_conflict`、`template.not_found`、`auth.csrf_invalid`、`gitea.unavailable`。
 
-**Side effects**：同步创建 Gitea 仓库；随后在同一 PG 事务内写 `projects.git_repo_path`，并创建项目专属的真实默认卷（`volume_number=1`、`title="第一卷"`、初始 `chapter_range=[1,100001)`）；追加 `project.created` 与 `volume.created` EventStore 事件。任一 PG 写入失败则项目与默认卷一起回滚，Gitea 按既有幂等 / 补偿契约处理。`git_repo_path` 是服务端内部字段，API 只返回 `git_repo_ready`。
+**Side effects**：同步创建 Gitea 仓库；随后在同一 PG 事务内写 `projects.git_repo_path`，创建项目专属的真实默认卷（`volume_number=1`、`title="第一卷"`、初始 `chapter_range=[1,100001)`）与服务端生成的唯一主 conversation；追加含 `main_conversation_id` 的 `project.created` v3、`volume.created` 与 `conversation.created` EventStore 事件。任一 PG 写入失败则项目、默认卷与主 conversation 一起回滚，Gitea 按既有幂等 / 补偿契约处理。API 仍只按 `project_id` 寻址 Director，不接受客户端选择 `conversation_id`；`git_repo_path` 是服务端内部字段，API 只返回 `git_repo_ready`。
 
 #### GET `/api/v1/projects/{project_id}`
 
@@ -928,11 +928,49 @@ M1 只做软删除，不删除 Gitea repo、不删除 EventStore。
 
 **Response `200`**：列表包裹，`data: DirectorMessageResource[]`。
 
+服务端只读取该项目由 `unique(tenant_id, project_id)` 确定的唯一持久主 conversation；客户端不传也不选择
+`conversation_id`。结果按 `sequence DESC, id DESC` 分页，并回传 `client_message_id / task_id /
+reply_to_message_id`，使前端能以 optimistic user message 的 `client_message_id` 精确对账，再按
+`reply_to_message_id` 找到配对 Director 回复。
+
 **Errors**：`project.not_found`。
 
 #### POST `/api/v1/projects/{project_id}/director/messages`
 
-M1 支持同步返回；当实现方选择流式 Director 回复时，返回 `mode: "stream"` 与 `stream_url`，前端再用 SSE 消费。无论同步还是流式，用户消息必须先落库，再触发 Director。
+M1 固定同步返回，`response_mode` 只接受字面量 `"sync"`。`"stream"` 在共享 schema 边界返回
+`request.validation_failed`，且不得创建幂等记录、写消息或触发 Agent；#134 只有在 stream transport 与 UI
+完整落地时才能原子扩展请求 / 响应联合，禁止静默降级为 sync 或返回半实现。
+
+执行顺序固定为：
+
+1. 认证、CSRF、共享 schema、project 与唯一主 conversation 可见性校验；schema 拒绝发生在幂等保护区外。这里不以
+   “当前已离开 INSPIRATION”抢先拒绝同 key 终态 replay，否则成功 turn 在项目推进后将无法复现首次响应。
+2. `idempotency.begin(operation_type='director.message.create')`，首次冻结
+   `{ conversation_id, user_message_id=client_message_id, director_message_id, task_id }`；同 key reclaim 必须复用。
+3. L1 `chat_input` 内容安全。命中时不取 lease、不写消息、不调用 provider，但幂等行以冻结的
+   `content_safety.blocked` 结果收敛为 `failed_final`，同 key replay 复现首次 `blocked_terms`。
+4. 获取唯一主 conversation 的可续租 turn lease；随后在 tenant transaction 中锁定 project/conversation、确认
+   项目仍为 `INSPIRATION`，再以
+   `id=client_message_id` 持久化 user message、推进 conversation revision，并追加
+   `conversation.message_added` v2 与唯一 `agent.task_started`。
+5. 以 `conversation_id + anchor_message_id` 装配稳定 Context；调用 `Gateway.callStream`，由服务端内部 observer 汇总
+   content，计量只走 `meteredLlmStream`。HTTP 不接收 chunk，也不自行调用 `meteredLlmCall`。
+6. 输出安全通过后，在 tenant transaction 中以 `conversation.revision == anchor.sequence`、
+   `last_message_id == anchor.id` 且项目仍为 `INSPIRATION` 做 CAS；命中才持久化冻结 ID 的 Director reply、完成事件和
+   幂等成功快照。CAS 失败不追加回复，并以 `director.turn_superseded` 收敛 task failure。
+
+输入被阻断时不写消息、不调用 provider；provider、计量或输出安全失败时已持久化的安全 user message 保留，且不得
+伪装成整次操作未发生。同 key 的 `failed_retryable` reclaim 复用原 `task_id`、user anchor 与 Director message ID，
+不创建新任务、不重复 user/event；若完整 reply 与成功证据已提交，则严格恢复 success；若只有 user 且 anchor 仍为当前
+末尾，才允许同 task 重试 provider。anchor 已后移或项目已推进时，同 key 也必须 final
+`director.turn_superseded`。物理 provider attempt 可能多次，usage 必须逐次记账；消息对保持 exactly-once。
+
+同一 `tenant_id + conversation_id` 的主线程一次只允许一个 Director turn。相同 key + hash 的执行中 replay 返回
+`request.idempotency_in_progress`；不同 key 争用活 turn lease 返回 `director.turn_in_progress`，且不得写入该条 user
+message。该争用结果记为 `failed_retryable`；用户 refetch 后显式重试复用原 key/client/task，服务端不得自动循环，也不得
+另造消息身份。Valkey owner token 只负责协调，不是 fencing token；最终 PG CAS 才阻断 TTL 过期后迟到 holder。user message
+已持久化且 `agent.task_started` 已追加后，客户端断开只 detach HTTP 等待者，后台受管任务继续消费 Gateway、计量并
+持久化成功或失败终态；不得以 socket close 取消 provider 或提前 release lease。
 
 **Headers**：`Idempotency-Key`、`X-CSRF-Token`。
 
@@ -953,15 +991,23 @@ M1 支持同步返回；当实现方选择流式 Director 回复时，返回 `mo
   "data": {
     "mode": "sync",
     "user_message": {
-      "id": "018f...",
+      "id": "018f0000-0000-7000-8000-000000000101",
+      "sequence": 1,
       "role": "user",
       "content": "我想写一个被流放的皇子重新夺回天下的故事。",
+      "client_message_id": "018f0000-0000-7000-8000-000000000101",
+      "task_id": "018f...",
+      "reply_to_message_id": null,
       "created_at": "2026-05-26T00:00:00.000Z"
     },
     "assistant_message": {
       "id": "018f...",
+      "sequence": 2,
       "role": "director",
       "content": "我们先固定主角的流放原因、敌对势力和第一卷目标。",
+      "client_message_id": null,
+      "task_id": "018f...",
+      "reply_to_message_id": "018f0000-0000-7000-8000-000000000101",
       "created_at": "2026-05-26T00:00:01.000Z"
     },
     "task_id": "018f..."
@@ -973,13 +1019,20 @@ M1 支持同步返回；当实现方选择流式 Director 回复时，返回 `mo
 }
 ```
 
-**Errors**：`project.not_found`、`content_safety.blocked`、`quota.daily_token_limit_reached`、`quota.project_monthly_cost_limit_reached`、`llm.gateway_circuit_tripped`。
+**Errors**：`project.not_found`、`project.invalid_transition`、`director.turn_in_progress`、
+`director.turn_superseded`、`director.message_id_conflict`、`content_safety.blocked`、
+`quota.daily_token_limit_reached`、`quota.project_monthly_cost_limit_reached`、`llm.gateway_circuit_tripped`、
+`system.dependency_unavailable`。
 
-**Side effects**：写 `conversations`；追加 `conversation.message_added`、`agent.task_started/completed`、`llm.*` 聚合事件；LLM 调用必须通过 `meteredLlmCall`。
+**Side effects**：写 `conversations` / `conversation_messages`；追加 `conversation.message_added` v2、
+`agent.task_started/completed/failed`、`llm.*` 聚合事件；Director 的内部 provider stream 必须通过
+`Gateway.callStream` → `meteredLlmStream` 完整消费并计量，HTTP 仅在终态一次性返回。
 
 #### POST `/api/v1/projects/{project_id}/stages/advance`
 
-用户确认推进阶段。M1 允许的主路径是 `INSPIRATION → OUTLINE → RULES → WRITING → COMPLETED`；`KNOWLEDGE_GRAPH` 与 `IMPORT_ANALYSIS` 在 M1 UI 隐藏，不能通过该接口进入。合法转移以 §8.1 末尾的 `ALLOWED_PROJECT_TRANSITIONS` 为唯一真相源。
+用户确认推进阶段。#129 的 M1 接口只接受 `INSPIRATION → OUTLINE`；后续阶段各自在对应 task 扩展 endpoint
+schema，但合法转移始终以 §8.1 末尾的 `ALLOWED_PROJECT_TRANSITIONS` 为唯一真相源。Director 回复、tool call
+或 provider 输出都不能调用本接口或直接写 `projects.status`。
 
 **Request**：`StageAdvanceRequest`
 
@@ -993,9 +1046,25 @@ M1 支持同步返回；当实现方选择流式 Director 回复时，返回 `mo
 
 **Response `200`**：`ProjectResource`。
 
-**Errors**：`project.not_found`、`project.invalid_transition`、`project.minimum_structure_missing`。
+**Errors**：`project.not_found`、`project.invalid_transition`、`project.minimum_structure_missing`、
+`director.turn_in_progress`、`system.dependency_unavailable`。
 
-**Side effects**：更新 `projects.status`；追加 `project.stage_advanced` 事件。
+**Side effects**：更新 `projects.status`；追加 `project.stage_advanced` v2 事件（`user_decision_id` 必填）。
+
+`user_decision_id` 由前端在用户点击确认时生成并纳入 `project.stage.advance` 的 request hash；它是审计关联 ID，
+不是模型生成或服务端签发的授权 token。阶段推进的授权边界是当前认证 session + CSRF + 独立写请求。进入 OUTLINE
+前，当前项目必须至少存在一组已成功持久化的 user/director 消息对，否则返回
+`project.minimum_structure_missing`。这是 InspirationBrief 落地前的操作性门槛，不代表模型已判断核心设定完整；
+后续改为“存在用户已确认的 InspirationBrief revision”时必须在独立设计中一次性替换，不保留双判定。
+同一 `Idempotency-Key` + 同一 hash replay 返回首次 Project 快照，不追加第二条 `project.stage_advanced`；不同 hash
+仍返回幂等冲突。
+
+阶段推进与 Director 主 turn 争用同一个 `tenant_id + conversation_id` lease。活跃 turn 尚未收敛时本请求返回
+`director.turn_in_progress`，不得先推进；该幂等记录同样保持 `failed_retryable`，用户显式重试复用原
+`user_decision_id + Idempotency-Key`。取得 lease 后在同一 tenant transaction 内锁定 project 与主 conversation，
+按 `director.reply_to_message_id = user.id AND director.task_id = user.task_id` 复核成功消息对，再更新状态、追加
+`project.stage_advanced` v2 并提交幂等 success。若旧 turn 因 TTL 过期已失去 lease，本请求可先推进，但旧 turn 的最终
+`project.status == INSPIRATION` CAS 必须失败，因此不会在 OUTLINE 后补写迟到回复。
 
 ### 7.4 Outline / Rules
 
@@ -1506,29 +1575,38 @@ type ProjectSummary = Pick<ProjectResource, 'id' | 'title' | 'status' | 'updated
 interface DirectorMessageCreateRequest {
   client_message_id: UUIDv7;
   content: string;
-  response_mode: 'sync' | 'stream';
+  response_mode: 'sync';
 }
 
 interface DirectorMessageResource {
   id: UUIDv7;
-  role: 'user' | 'director' | 'system';
+  sequence: number;
+  role: 'user' | 'director';
   content: string;
+  client_message_id: UUIDv7 | null; // user 必须等于 id；director 必须为 null
+  task_id: UUIDv7;                  // 配对 user/director 共享
+  reply_to_message_id: UUIDv7 | null; // user=null；director 指向同 task 的 user.id
   created_at: ISODate;
 }
 
 interface DirectorMessageCreateResponse {
-  mode: 'sync' | 'stream';
+  mode: 'sync';
   user_message: DirectorMessageResource;
-  assistant_message?: DirectorMessageResource;
-  task_id?: UUIDv7;
-  stream_url?: string;
+  assistant_message: DirectorMessageResource;
+  task_id: UUIDv7;
 }
 
 interface StageAdvanceRequest {
-  from_status: ProjectStatus;
-  to_status: ProjectStatus;
+  from_status: 'INSPIRATION';
+  to_status: 'OUTLINE';
   user_decision_id: UUIDv7;
 }
+
+// 实现必须把 DirectorMessageResource 写成按 role 判别的 zod union：
+// user => client_message_id === id && reply_to_message_id === null；
+// director => client_message_id === null && reply_to_message_id 为 UUIDv7。
+// DirectorMessageCreateResponse 还须 refine：顶层 task_id === 两条 message.task_id，且
+// assistant_message.reply_to_message_id === user_message.id；同 conversation 归属由 Repository 继续校验。
 
 interface OutlineTreeResponse {
   project_id: UUIDv7;
@@ -1716,6 +1794,9 @@ interface ChapterRevertRequest {
 | `auth.csrf_invalid` | 403 | 写操作缺 CSRF 或 token 错 |
 | `auth.dev_provider_disabled` | 403 | dev-only credentials provider 在当前环境不可用 |
 | `project.not_found` | 404 | 项目不存在、已删除或跨租户 |
+| `director.turn_in_progress` | 409 | 同一主 conversation 已有不同幂等键的 Director turn 正在执行；本条消息未落库 |
+| `director.turn_superseded` | 409 | Director 最终持久化 fence 未命中：anchor 已后移或项目已离开 INSPIRATION；迟到回复未落库 |
+| `director.message_id_conflict` | 409 | `client_message_id` 已被另一消息/任务占用且 envelope 不完全相同；不得覆盖或另生成 user ID |
 | `project.title_conflict` | 409 | 同 tenant 下项目标题冲突 |
 | `project.invalid_transition` | 409 | 项目阶段非法跳转 |
 | `project.minimum_structure_missing` | 422 | 进入下一阶段前缺必要结构 |
@@ -1759,7 +1840,7 @@ M1 API 相关任务完成时必须满足：
 - 所有跨 tenant 读取都像不存在一样返回 404，不返回 403 暴露资源存在性。
 - 所有 `ConflictErrorCode` 乐观锁 / git ref 冲突返回 409 且带 `current`；其它 409 走普通错误封套。
 - Project / Chapter / Outline / Rule 写操作必须追加对应 EventStore 事件。
-- 所有 LLM 调用必须通过 `meteredLlmCall`，usage 写入失败时业务调用失败。
+- 所有 LLM 调用必须按 provider transport 通过 `meteredLlmCall`（同步）或 `meteredLlmStream`（流式），usage 写入失败时业务调用失败；Director M1 虽是同步 HTTP，内部 provider stream 仍走后者。
 - Writer generate SSE chunk 带 `sequence` / `request_id` / `trace_id` / `task_id`。
 - `publish` / `revert` 不使用 git reset，必须通过新 commit 表达版本变化。
 - 后端结构化日志覆盖 request start / completed / failed，且不包含正文全文、完整 prompt、cookie、CSRF token、provider key。

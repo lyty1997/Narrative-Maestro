@@ -53,6 +53,8 @@ function m1TaskBudgetProfile(taskKind: TaskKind): M1TaskBudgetProfile {
       return { inputBudgetTokens: 80_000, maxOutputTokens: 8_000 };
     case "import_analysis":
       return { inputBudgetTokens: 100_000, maxOutputTokens: 8_000 };
+    case "director_inspiration":
+    case "director_side_query":
     case "director_translate":
     case "graphbuilder_extract":
       return { inputBudgetTokens: 16_000, maxOutputTokens: 4_000 };

@@ -90,6 +90,12 @@ function buildApp(writerGenerationService: WriterGenerationService) {
     projectService,
     chapterService,
     ruleService,
+    directorService: {
+      listMessages: reject,
+      createMessage: reject,
+      advanceStage: reject,
+      close: () => Promise.resolve()
+    },
     writerGenerationService,
     config
   });

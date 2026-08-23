@@ -21,6 +21,7 @@ import type { CommandContext, TenantContext } from "../context.ts";
 import type { AuthRepository } from "../repositories/auth-repository.ts";
 import type { ChapterRepository } from "../repositories/chapter-repository.ts";
 import type { ChapterVersionRepository } from "../repositories/chapter-version-repository.ts";
+import type { ConversationRepository } from "../repositories/conversation-repository.ts";
 import type { EventStoreRepository } from "../repositories/eventstore-repository.ts";
 import type { IdempotencyRepository } from "../repositories/idempotency-repository.ts";
 import type { ProjectRepository } from "../repositories/project-repository.ts";
@@ -35,6 +36,7 @@ import * as schema from "./schema.ts";
 // 绑定到单一事务 + RLS ctx 的 Repository 工厂（§5.2）。
 export interface TenantDb {
   projects: ProjectRepository;
+  conversations: ConversationRepository;
   volumes: VolumeRepository;
   rules: RuleRepository;
   chapters: ChapterRepository;
