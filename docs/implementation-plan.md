@@ -312,7 +312,7 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   后续独立任务：`director_side_query` 已拆为下方 M1.B.03b / #137，独立定义 API、TTL 与关闭收敛，前端切换 UI 仍留
   Track C 后续 issue；InspirationBrief 由 #138 独立设计用户确认 revision、source refs 与真正的 OUTLINE 结构门槛。
 
-- [→] **M1.B.03b** Director 隔离旁路线程（#137 / 3 PD）
+- [x] **M1.B.03b** Director 隔离旁路线程（2026-08-24 / #137 / 3 PD）
   描述：从项目唯一主 conversation 的已提交 user/director anchor 创建 tenant/user-scoped ephemeral fork；主历史按服务端
   sequence/hash 固定为 reference-only，boundary 后 side query 才是当前指令。问答正文只在 Valkey 保存，主 turn 运行时
   可以并发；旁路内串行、一个主会话最多一个 open side、禁止嵌套与任何业务写入。

@@ -3799,3 +3799,19 @@ skipped，skip 为真实 DeepSeek key smoke）。`git diff --check` 与最终工
 本地 `.env` 未显式设置 `NODE_ENV` 时 runtime 首跑按 #13 正确 fail-fast，测试进程补充既有必填值后通过，未修改用户私有
 配置。当前实现仍未提交/推送，尚无包含本 diff 的目标分支 CI 证据；因此 M1.B.03b 继续标 `[→]`，#137 保持 open，不能把
 本地通过冒充远程关闭条件。
+
+### 2026-08-24 | #137 Director 隔离旁路线程远程验收完成
+
+**提交与 CI 证据**：实现提交 `645e0b02f29f22ff1654bfd67293a4d63922cd76` 已推送 `dev`；GitHub Actions
+[CI run 32677537242](https://github.com/lyty1997/Narrative-Maestro/actions/runs/32677537242) 三项 job 全绿。远程重新通过
+dependency vulnerability audit、migration up/down/runner 与历史迁移回归、真实 Valkey/PG 集成矩阵、runtime smoke、
+TypeScript / ESLint / unit / integration tests 和生产构建。
+
+**验收结论**：#137 的严格 sync API、唯一已提交主线 anchor、冻结 reference snapshot、Valkey-only 正文、独立 side lease、
+revision/owner/message-envelope fencing、生命周期内幂等与最多三次真实 attempt 已形成完整闭环。主 turn provider 悬挂时 side
+可独立完成；关闭、TTL、Valkey 丢失、跨 tenant/project/user、嵌套旁路、第二 open side、side 内并发、输入/输出安全与迟到
+provider 均有成功路径和反例测试。持久 EventStore 只保留无正文 task/LLM/usage 证据，主 conversation、项目阶段与
+InspirationBrief 均不受旁路写入。
+
+**状态与边界**：M1.B.03b 由 `[→]` 更新为 `[x]`，#137 已满足关闭门槛。前端主/旁路切换、provider function tools、通用
+evidence 检索与 InspirationBrief 仍按既有独立任务推进，未混入本次验收。
