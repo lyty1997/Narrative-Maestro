@@ -81,6 +81,7 @@ export const OperationTypeSchema = z.enum([
   "chapter.revert",
   "chapter.generate",
   "chapter.review",
+  "chapter.review.decision.create",
   "director.message.create",
   "project.stage.advance",
   "outline.update",

@@ -331,10 +331,10 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   风险：M1 不持久化 chunk、不做 sequence 续传或用户主动 pause/resume；刷新后读取 durable 状态，paused 只启动新任务重试。
 
 - [ ] **M1.B.05** Reviewer textual 单轮（2 PD）
-  描述：仅 textual 3 维（style / pacing / consistency_textual）；简化 ReviewReport，不做 structural 6 维与完整 evidence refs。
-  依赖：M1.A.12 / M1.B.01
-  DoD：审核完写 `review_reports`；返回 report summary；EventStore 记 `review.completed`。
-  风险：M1 不让 Reviewer 直接推进章节，通过 Director / 用户确认进入 APPROVED。
+  描述：仅 textual 3 维（style / character_behavior / consistency_textual）；内部报告保留 paragraph evidence refs 与被审核的 chapter revision / git ref，HTTP 只返回确定性映射后的 summary，不跑 structural 6 维。
+  依赖：M1.A.12 / M1.B.01；#131 已于 2026-08-24 确认并收口，下一步按 #130 Reviewer 编码推进；#133 提供 review_reports 数据地基，#135（用户审核决策 API）仍依赖 #133。
+  DoD：审核成功同事务写 `review_reports`、`review.report_created`、`llm.stream_completed`、`agent.task_completed` 与 `chapter.status_changed(REVIEWING→USER_REVIEW)`；任何 conclusion 都不直达终态。用户另通过显式、幂等、校验当前 revision + report 身份的决策入口进入 `APPROVED / REVISING / BLOCKED`，并写 `review.user_decided` / `chapter.status_changed`，APPROVED 专属写 `chapter.approved`。
+  风险：Reviewer conclusion / severity 仅是报告建议；unknown internal 枚举 fail closed，禁止默认映射。Director 文本、`auto_advance` 与 replay 均不能替代用户授权。
 
 ### 4.3 Track C — 前端最小闭环（14 PD）
 

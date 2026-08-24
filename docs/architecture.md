@@ -364,6 +364,8 @@ M1 首个 `/generate` 切片只实现 `streaming → done` 成功链与失败 / 
 
 作者在 USER_REVIEW / APPROVED 状态下手动编辑章节正文（详见 `frontend/editor-and-author-mode.md`）默认**不改 status**（保留原状态 + commit message `[author] edit: <subject>`），仅在编辑器 toolbar 显式开启 `[ ] 保存后重新提交审核` toggle 时回到 REVIEWING 走二次审核（commit message `[author] re-review: <subject>`）。详细 commit 规约见 `cross-cutting/git-governance.md §2`。
 
+**状态所有权硬约束**：Reviewer 审核成功后，无论报告的 `conclusion` / `severity` 是什么，章节都只允许从 `REVIEWING` 进入 `USER_REVIEW`。报告结论是质量判断与处理建议，不是状态迁移授权；只有用户通过独立、显式、幂等并校验当前章节 revision 与报告身份的决策操作，才能再从 `USER_REVIEW` 进入 `APPROVED / REVISING / BLOCKED`。Director 转译文本、`auto_advance`、Reviewer 结论与请求重放均不得代替该用户授权；具体 wire 契约见 `backend/api/m1-api-contract.md §7.5`。
+
 ### 5.5 WRITING 阶段交互约束
 
 在 `WRITING` 阶段：
@@ -623,19 +625,23 @@ Reviewer 的正式审核基线包括：
 
 ### 7.4 审核结果的系统作用
 
-Reviewer 输出结构化审核报告，供 Director 进行归纳、分级与转译。审核结果将影响：
+Reviewer 输出结构化审核报告，供 Director 进行归纳、分级与转译。报告只形成建议，帮助用户判断：
 - 当前章节是否继续推进
 - 是否需要局部修改或整章重写
 - 是否需要回退大纲 / 细纲
 - 是否允许下一章进入生成
 
+报告本身不写 `APPROVED / REVISING / BLOCKED`。一次审核成功固定写入报告并把章节迁到 `USER_REVIEW`；上述三个终态只接受用户显式决策，状态所有权以 §5.4 与 `backend/api/m1-api-contract.md §7.5` 为准。
+
 ### 7.5 阻塞性问题
 
-当 Reviewer 发现以下问题时，应将其视为阻塞性问题，暂停下一章推进：
+当 Reviewer 发现以下问题时，应在报告中将其标为阻塞性问题并建议暂停下一章推进：
 - 吃书剧情
 - 违反设定
 - 角色崩坏
 - 创建了未规划的支线
+
+`blocking` / `blocks_next_chapter` 是报告级风险标签，不等于章节已经进入 `BLOCKED`；用户仍可在 `USER_REVIEW` 明确选择最终处理路径，系统不得根据标签自动迁移终态。
 
 Reviewer 的详细审核框架、报告结构与阻塞规则见 `docs/backend/agents/reviewer-spec.md`。
 

@@ -19,15 +19,62 @@ const RevisionSchema = z.number().int().min(1).max(2_147_483_647);
 const GitRefSchema = PostgresTextSchema.min(7).max(64);
 
 // ── 审核 ──────────────────────────────────────────────────────────────────
+export const InternalReviewConclusionSchema = z.enum([
+  "pass",
+  "proceed_with_issues",
+  "must_revise",
+  "must_rollback"
+]);
+export type InternalReviewConclusion = z.infer<typeof InternalReviewConclusionSchema>;
+
+export const WireReviewConclusionSchema = z.enum(["pass", "needs_revision", "blocked"]);
+export type WireReviewConclusion = z.infer<typeof WireReviewConclusionSchema>;
+
+export const InternalReviewSeveritySchema = z.enum(["normal", "important", "blocking"]);
+export type InternalReviewSeverity = z.infer<typeof InternalReviewSeveritySchema>;
+
+export const WireReviewSeveritySchema = z.enum(["minor", "major", "blocking"]);
+export type WireReviewSeverity = z.infer<typeof WireReviewSeveritySchema>;
+
+export const TextualReviewDimensionSchema = z.enum(["style", "character_behavior", "consistency_textual"]);
+export type TextualReviewDimension = z.infer<typeof TextualReviewDimensionSchema>;
+
+export const INTERNAL_TO_WIRE_REVIEW_CONCLUSION = {
+  pass: "pass",
+  proceed_with_issues: "pass",
+  must_revise: "needs_revision",
+  must_rollback: "blocked"
+} as const satisfies Readonly<Record<InternalReviewConclusion, WireReviewConclusion>>;
+
+export const INTERNAL_TO_WIRE_REVIEW_SEVERITY = {
+  normal: "minor",
+  important: "major",
+  blocking: "blocking"
+} as const satisfies Readonly<Record<InternalReviewSeverity, WireReviewSeverity>>;
+
+/** 未通过内部枚举校验的 provider / 持久化值直接抛错，禁止默认降级。 */
+export function mapInternalReviewConclusionToWire(value: unknown): WireReviewConclusion {
+  const conclusion = InternalReviewConclusionSchema.parse(value);
+  return INTERNAL_TO_WIRE_REVIEW_CONCLUSION[conclusion];
+}
+
+/** 未通过内部枚举校验的 provider / 持久化值直接抛错，禁止默认降级。 */
+export function mapInternalReviewSeverityToWire(value: unknown): WireReviewSeverity {
+  const severity = InternalReviewSeveritySchema.parse(value);
+  return INTERNAL_TO_WIRE_REVIEW_SEVERITY[severity];
+}
+
 export const ReviewReportSummarySchema = z.object({
   id: UuidSchema,
   chapter_id: UuidSchema,
+  reviewed_chapter_revision: RevisionSchema,
+  reviewed_git_ref: GitRefSchema,
   round: z.literal("textual"),
-  conclusion: z.enum(["pass", "needs_revision", "blocked"]),
+  conclusion: WireReviewConclusionSchema,
   issues: z.array(
     z.object({
-      dimension: z.enum(["style", "character_behavior", "consistency_textual"]),
-      severity: z.enum(["info", "minor", "major", "blocking"]),
+      dimension: TextualReviewDimensionSchema,
+      severity: WireReviewSeveritySchema,
       summary: z.string().min(1).max(1_000)
     })
   ),
@@ -43,6 +90,19 @@ export const ReviewCreateRequestSchema = z
   })
   .strict();
 export type ReviewCreateRequest = z.infer<typeof ReviewCreateRequestSchema>;
+
+export const ReviewDecisionSchema = z.enum(["APPROVED", "REVISING", "BLOCKED"]);
+export type ReviewDecision = z.infer<typeof ReviewDecisionSchema>;
+
+export const ReviewDecisionCreateRequestSchema = z
+  .object({
+    chapter_revision: RevisionSchema,
+    review_report_id: UuidSchema,
+    decision: ReviewDecisionSchema,
+    reason: PostgresTextSchema.trim().min(1).max(2_000).optional()
+  })
+  .strict();
+export type ReviewDecisionCreateRequest = z.infer<typeof ReviewDecisionCreateRequestSchema>;
 
 // ── 章节资源 ──────────────────────────────────────────────────────────────
 export const ChapterResourceSchema = z.object({

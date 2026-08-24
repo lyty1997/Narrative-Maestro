@@ -3815,3 +3815,23 @@ InspirationBrief 均不受旁路写入。
 
 **状态与边界**：M1.B.03b 由 `[→]` 更新为 `[x]`，#137 已满足关闭门槛。前端主/旁路切换、provider function tools、通用
 evidence 检索与 InspirationBrief 仍按既有独立任务推进，未混入本次验收。
+
+### 2026-08-24 | #131 Reviewer 报告与用户决策状态机契约收口
+
+**状态与映射收口**：Reviewer 审核成功固定 `REVIEWING → USER_REVIEW`，内部 conclusion / severity 只形成报告建议，
+不授权三个用户终态。M1 textual 维度统一为 `style / character_behavior / consistency_textual`；internal→wire 采用
+穷尽表：`pass / proceed_with_issues → pass`、`must_revise → needs_revision`、`must_rollback → blocked`，以及
+`normal → minor`、`important → major`、`blocking → blocking`，未知值禁止默认降级并 fail closed。
+
+**已确认公开接口**：新增 `POST /api/v1/chapters/{chapter_id}/review-decisions`，幂等 scope 为
+`chapter.review.decision.create`；请求携当前 `chapter_revision`、精确 `review_report_id`、三态 `decision` 与可选 `reason`，
+响应为迁移后的 `ChapterResource`。完整报告新增 `reviewed_chapter_revision + reviewed_git_ref`，决策 Service 以当前
+revision、最新报告身份和服务端读取的 git ref 共同防止旧报告推进新正文；随机 / 跨域报告 404，过期报告稳定 409。
+
+**事件与门禁**：审核成功链统一写 `review.report_created`、LLM / task 终态与
+`chapter.status_changed(REVIEWING→USER_REVIEW)`；用户决策另写 `review.user_decided`、`chapter.status_changed`，仅
+APPROVED 追加 `chapter.approved`，same-key replay 不重复事件。用户已于 2026-08-24 确认 endpoint / DTO、映射与错误 ABI；
+shared 已落地报告 / 决策 schema、两张穷尽映射、fail-closed mapper、`chapter.review.decision.create` 与
+`review.report_not_found / review.report_stale`，并新增 25 条契约断言。Repository、Service 与 HTTP route 仍留给
+#133 / #130 / #135，不在 #131 越界实现。仓库级 `pnpm verify` 全绿：35 份 Markdown 引用完整、NUL / format / typecheck /
+lint 通过，Vitest 45 个文件 / 524 条测试通过，另有 1 个文件 / 1 条测试按既有配置跳过。

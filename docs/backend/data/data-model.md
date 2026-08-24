@@ -285,6 +285,8 @@ review_reports          # 审核报告落盘
 ├── id (PK)
 ├── project_id (FK)
 ├── chapter_id (FK)
+├── reviewed_chapter_revision  # Reviewer 实际读取的 chapters.revision；positive integer
+├── reviewed_git_ref    # Reviewer 实际读取的正文 git ref；用户决策时校验报告未过期
 ├── conclusion          # pass | proceed_with_issues | must_revise | must_rollback
 ├── overall_recommendation
 ├── issues              # jsonb (ReviewIssue[] - 见 reviewer-spec.md §9.1)
@@ -610,6 +612,8 @@ class plot_events {
 class review_reports {
   id PK
   chapter_id FK
+  reviewed_chapter_revision
+  reviewed_git_ref
   conclusion
   issues : jsonb
 }

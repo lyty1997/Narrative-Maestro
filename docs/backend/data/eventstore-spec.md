@@ -29,7 +29,8 @@ EventStore Service 作为 `Versioning Service` 的子服务（与 `Git Service` 
 | Git Service | 通过 `git_ref` 字段对齐两套存储；章节 commit 时同时写 EventStore 事件 |
 | Knowledge Graph Service | merge / reject pending 时由 KG Service 写 `graph.patch_*` 事件 |
 | Reviewer | 出报告时写 `review.report_created` |
-| Director | 转译 / 决策时写 `review.director_translated` / `review.user_decided` |
+| Director | 转译报告时写 `review.director_translated`；不得代替用户写最终决策 |
+| 章节审核决策 Service | 用户显式决策时以 `actor_type='user'` 写 `review.user_decided`，并在同一事务推进章节状态 |
 | Context Orchestrator | Layer B 的 `tool_result_event` 落盘走 EventStore |
 | Writer / Agent（消费 LLM Gateway 终态） | 在最终业务事务按逻辑终态写 `llm.stream_completed` 或 `llm.error_occurred` |
 | ContentSafetyService | 内容拦截时写 `content_safety.blocked` |
@@ -98,7 +99,7 @@ Phase 1 事件 kind 以本节为准；当前约 45 种 kind。
 | `chapter.reverted` | revert：把目标历史版本内容作为**新前向 commit** 重提（非 git reset） | `{ git_ref, target_sha, from_git_ref, idempotency_key, commit_message, content_hash, change_size }`（2026-06-14 与 `chapter.published` 同构对齐 + revert 专属 `target_sha`/`from_git_ref`；详见 `../services/chapter-publish-spec.md §6.2`） |
 | `chapter.generated` | Writer 生成完成并提交初稿到 Gitea | `{ git_ref, task_id, rule_id, rule_revision, base_git_ref, content_hash, change_size }`；记录实际 prompt 使用的 Rule 快照版本与 Gitea 起点 |
 | `chapter.published` | L3 用户主动 commit 到 git | `{ git_ref, idempotency_key, commit_message, content_hash, change_size }` |
-| `chapter.approved` | 用户审核通过 | `{ review_report_id }` |
+| `chapter.approved` | 用户通过独立决策接口明确选择 APPROVED | `{ review_report_id }`；`cause_event_id` 指向同事务的 `review.user_decided` |
 
 ### 4.2 outline.* / volume.* / rules.* / plotline.* — 结构化字段
 
@@ -123,9 +124,13 @@ Phase 1 事件 kind 以本节为准；当前约 45 种 kind。
 
 | kind | payload 概览 |
 |---|---|
-| `review.report_created` | `{ report_id, chapter_id, layer_textual_issues, layer_structural_issues, conclusion }`（详见 reviewer-spec §9） |
+| `review.report_created` | v1 `{ report_id, chapter_id, reviewed_chapter_revision, reviewed_git_ref, round: 'textual', textual_issue_count, structural_issue_count: 0, blocking_issue_count, conclusion }`；`conclusion` 使用 Reviewer 内部枚举（详见 reviewer-spec §9） |
 | `review.director_translated` | `{ report_id, processing_paths, recommended_action }` |
-| `review.user_decided` | `{ chapter_id, decision: 'APPROVED' \| 'REVISING' \| 'BLOCKED', reason? }` |
+| `review.user_decided` | `{ chapter_id, review_report_id, decision: 'APPROVED' \| 'REVISING' \| 'BLOCKED', before_chapter_revision, after_chapter_revision, reason? }` |
+
+**审核成功事件链**：`agent.task_started` 在调用 LLM 前按任务事实先行落盘；成功终态把 `llm.stream_completed`、`review.report_created`、`chapter.status_changed(REVIEWING→USER_REVIEW)` 与 `agent.task_completed` 连同 `review_reports` 业务行放入同一 PostgreSQL 最终事务。四种内部 conclusion 与所有 severity 都走同一状态边，禁止出现按报告建议直接写 `REVISING / BLOCKED / APPROVED` 的分支，也禁止另造合并式“审核完成”事件绕过报告事实。
+
+**用户决策事件链**：决策 Service 在同一 tenant transaction 内锁定章节、校验当前 revision、`USER_REVIEW` 状态、报告归属 / 最新身份及 `reviewed_git_ref` 后，先形成 `review.user_decided`，再写 `chapter.status_changed(USER_REVIEW→decision)`；后者的 `cause_event_id` 指向前者。仅 `decision='APPROVED'` 时追加 `chapter.approved`，其 `cause_event_id` 同样指向该 `review.user_decided`；`REVISING / BLOCKED` 禁止伪造 `chapter.approved`。三个业务写与幂等成功快照原子提交，same-key replay 不重复追加任何事件。
 
 ### 4.5 agent.* — Agent 任务
 

@@ -269,6 +269,7 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 - [x] 报告持久化到 review_reports 表
 - [x] 一次审核 = 一次任务（Layer C 任务边界），两轮共享 task_id
 - [x] 两轮对 Director 透明（合并为一份 ReviewReport）
+- [x] 审核成功统一 `REVIEWING → USER_REVIEW`；Reviewer conclusion / severity 只形成报告建议，不直接写三个用户终态
 
 ### 5.8 Director 转译与决策
 
@@ -277,6 +278,7 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 - [x] 熔断器（连续 N 次矛盾 → 用户介入）
 - [x] 节奏聚合转译（含规则化独立度量）
 - [x] 阻塞性问题用户介入路径
+- [x] 用户通过独立、显式、幂等且校验章节 revision + report 身份的决策进入 `APPROVED / REVISING / BLOCKED`
 
 ### 5.9 上下文管理（Context Orchestrator）
 

@@ -230,6 +230,7 @@ M1 默认 cursor pagination；禁止 offset pagination 暴露给前端，避免�
 | `DraftPatchRequest.draft_content_temp` | 0-500_000 字符 | L2 临时草稿；正式版本仍走 Gitea |
 | `ChapterPublishRequest.commit_message` / `ChapterRevertRequest.commit_message` | trim 后 1-160 字符 | 走 Gitea commit message；前缀规约见 git-governance |
 | `ReviewReportSummary.issues[].summary` | 1-1_000 字符 | 前端折叠面板摘要 |
+| `ReviewDecisionCreateRequest.reason` | 可选；trim 后 1-2_000 字符 | 用户补充决策理由；省略表示未提供，空白字符串拒绝 |
 | `ChapterVersionContentResource.content_markdown` | 出站最大 1_000_000 字符 | 单章正文读取；超限后续走下载/stream，不在 M1 普通 JSON 返回 |
 | `ChapterDiffResource.diff_unified` | 出站最大 1_000_000 字符 | 超限返回 `diff_truncated: true`（实现 DTO 时补字段） |
 
@@ -806,6 +807,7 @@ M1 认证由**后端自管 session**（方案甲，见 §1.3a）：dev-only 登�
 | Draft | `PATCH` | `/api/v1/chapters/{chapter_id}/draft` | L2 草稿保存，draft_revision 乐观锁 |
 | Writer | `POST` | `/api/v1/chapters/{chapter_id}/generate` | 触发 Writer 流式生成 |
 | Reviewer | `POST` | `/api/v1/chapters/{chapter_id}/review` | 触发 Reviewer textual |
+| Review decision | `POST` | `/api/v1/chapters/{chapter_id}/review-decisions` | 用户基于当前报告显式选择章节终态 |
 | Versions | `POST` | `/api/v1/chapters/{chapter_id}/publish` | 保存版本到 Gitea |
 | Versions | `GET` | `/api/v1/chapters/{chapter_id}/versions` | 版本列表 |
 | Versions | `GET` | `/api/v1/chapters/{chapter_id}/versions/{sha}` | 读取指定版本正文 |
@@ -1550,7 +1552,34 @@ Rule 快照。Rule 必须命中 Chapter 的 tenant / project / `chapter_number` 
 
 **Errors**：`chapter.not_found`、`chapter.invalid_transition`、`review.git_ref_mismatch`、`quota.daily_token_limit_reached`、`quota.project_monthly_cost_limit_reached`、`llm.gateway_circuit_tripped`。
 
-**Side effects**：写 `review_reports`；追加 `review.report_created`、`agent.task_completed`、`llm.*` 事件；结论为 `pass` 时章节进入 `USER_REVIEW`，`needs_revision` 时进入 `REVISING`，`blocked` 时进入 `BLOCKED`。
+**Side effects 与状态所有权**：完整内部报告连同 `reviewed_chapter_revision + reviewed_git_ref` 写入 `review_reports`；成功最终事务追加 `llm.stream_completed`、`review.report_created`、`agent.task_completed` 与 `chapter.status_changed(REVIEWING→USER_REVIEW)`。wire `conclusion` 只是 §8.4 的确定性摘要，不参与状态选择；`pass / needs_revision / blocked` 三种 wire 值以及全部内部 conclusion 都只能进入 `USER_REVIEW`。provider 输出在内部 schema 校验或 internal→wire 映射时出现未知值必须以 `llm.schema_validation_failed` 在任务内 fail closed，不能写报告、成功事件或状态；Gateway 兜底耗尽后 HTTP 仍按公开错误 `llm.gateway_circuit_tripped` 返回。
+
+#### POST `/api/v1/chapters/{chapter_id}/review-decisions`
+
+创建一条独立、显式的用户审核决策，并据此把章节从 `USER_REVIEW` 迁到一个用户终态。该入口与 Reviewer `/review` 分离：Reviewer / Director / `auto_advance` 均无权调用内部状态写端口代替用户授权。
+
+**Headers**：`Idempotency-Key`、`X-CSRF-Token`。幂等 operation type 固定为 `chapter.review.decision.create`，key scope 必须与之相同。
+
+**Request**：`ReviewDecisionCreateRequest`
+
+```json
+{
+  "chapter_revision": 3,
+  "review_report_id": "018f0000-0000-7000-8000-000000000501",
+  "decision": "APPROVED",
+  "reason": "本轮问题已核对，确认采用当前版本。"
+}
+```
+
+`chapter_revision` 是当前 `USER_REVIEW` 章节的主 revision（不是报告生成前的 `reviewed_chapter_revision`）；`review_report_id` 必须精确指向该章节最新且未软删的审核报告。客户端不重复提交 `git_ref`：Service 从报告读取不可改写的 `reviewed_git_ref` 并与当前 `chapters.git_ref` 比对，避免客户端用自报版本绕过过期报告检查。
+
+**Response `200`**：迁移后的 `ChapterResource`，包含新 `status / revision` 与 `latest_review`。首次成功响应被冻结为幂等快照；same-key + same-hash replay 返回该快照，不重查当前终态，也不重复写状态或事件。
+
+**前置与并发顺序**：同一 tenant transaction 内先锁定可见章节；`chapter_revision` 不等于锁内当前值时优先返回 `chapter.revision_conflict`（带 §2.2a `current`），随后校验状态必须为 `USER_REVIEW`。报告必须属于同 tenant / project / chapter、是该章按 `created_at desc, id desc` 确定的最新报告，且 `reviewed_git_ref === chapters.git_ref`。不同幂等 key 的并发决策至多一个成功；败方在行锁后看到 revision 已推进，稳定返回 revision conflict 且无业务事件残留。
+
+**Errors**：`chapter.not_found`、`chapter.revision_conflict`、`chapter.invalid_transition`、`review.report_not_found`、`review.report_stale`。随机、跨 tenant / project / chapter 或已软删 report 统一 `review.report_not_found`(404)；可见但不是当前最新报告，或其 `reviewed_git_ref` 已不等于当前正文时返回 `review.report_stale`(409) 并由客户端 refetch，不把未知报告降级为最新报告。
+
+**Side effects**：同一 PostgreSQL 事务内更新章节 `status / revision`，追加 `review.user_decided` 与 `chapter.status_changed`；仅 `decision='APPROVED'` 时再追加 `chapter.approved`。`chapter.status_changed` / `chapter.approved` 的 `cause_event_id` 指向同次 `review.user_decided`，完整 payload 见 `../data/eventstore-spec.md §4.1 / §4.4`。`REVISING / BLOCKED` 不写 `chapter.approved`，任一步失败则状态、事件与幂等成功终态整体回滚。
 
 #### POST `/api/v1/chapters/{chapter_id}/publish`
 
@@ -1980,18 +2009,50 @@ interface ReviewCreateRequest {
   round: 'textual';
 }
 
+type InternalReviewConclusion = 'pass' | 'proceed_with_issues' | 'must_revise' | 'must_rollback';
+type WireReviewConclusion = 'pass' | 'needs_revision' | 'blocked';
+type InternalReviewSeverity = 'normal' | 'important' | 'blocking';
+type WireReviewSeverity = 'minor' | 'major' | 'blocking';
+
+const INTERNAL_TO_WIRE_REVIEW_CONCLUSION = {
+  pass: 'pass',
+  proceed_with_issues: 'pass',
+  must_revise: 'needs_revision',
+  must_rollback: 'blocked',
+} as const satisfies Readonly<Record<InternalReviewConclusion, WireReviewConclusion>>;
+
+const INTERNAL_TO_WIRE_REVIEW_SEVERITY = {
+  normal: 'minor',
+  important: 'major',
+  blocking: 'blocking',
+} as const satisfies Readonly<Record<InternalReviewSeverity, WireReviewSeverity>>;
+
 interface ReviewReportSummary {
   id: UUIDv7;
   chapter_id: UUIDv7;
+  reviewed_chapter_revision: number;
+  reviewed_git_ref: string;
   round: 'textual';
-  conclusion: 'pass' | 'needs_revision' | 'blocked';
+  conclusion: WireReviewConclusion;
   issues: Array<{
     dimension: 'style' | 'character_behavior' | 'consistency_textual';
-    severity: 'info' | 'minor' | 'major' | 'blocking';
+    severity: WireReviewSeverity;
     summary: string;
   }>;
   created_at: ISODate;
 }
+
+interface ReviewDecisionCreateRequest {
+  chapter_revision: number;
+  review_report_id: UUIDv7;
+  decision: 'APPROVED' | 'REVISING' | 'BLOCKED';
+  reason?: string;
+}
+
+// mapper 前必须先以 reviewer-spec §9 的内部 schema 校验完整报告。
+// 两张映射表用 Record + satisfies 穷尽源码枚举；实现禁止 default / ?? fallback。
+// 新鲜 provider 输出含未知值时记 llm.schema_validation_failed 且不落成功事实；
+// 已持久化报告无法通过内部 schema 时视为完整性损坏，fail closed 为 system.unknown。
 
 interface ChapterPublishRequest {
   chapter_revision: number;
@@ -2086,6 +2147,8 @@ interface ChapterRevertRequest {
 | `chapter.streaming_locked` | 423 | Writer 正在流式生成，同章拒绝重复生成 |
 | `chapter.edit_not_allowed` | 422 | 当前章节状态不允许作者编辑 |
 | `review.git_ref_mismatch` | 409 | 审核请求 git_ref 与当前章节不一致 |
+| `review.report_not_found` | 404 | 决策所指报告不存在、已删除、跨 tenant / project / chapter；统一不泄漏存在性 |
+| `review.report_stale` | 409 | 报告不是该章最新报告，或其 reviewed_git_ref 已不对应当前正文 |
 | `content_safety.blocked` | 422 | 内容合规拦截（publish / L1 输入；引导编辑当前正文） |
 | `content_safety.revert_blocked` | 422 | 内容合规拦截（revert 回退含违禁词的历史版本；引导改选其他版本，#99） |
 | `quota.daily_token_limit_reached` | 429 | 用户日 token 软上限 100% 阻塞 |
@@ -2107,6 +2170,8 @@ M1 API 相关任务完成时必须满足：
 - 所有写接口先校验 CSRF，再 parse body，再进入 service。
 - 所有 JSON 写接口在 CSRF 后、parse body 前执行 §1.5.4 动态字节上限；`Content-Length` 与 chunked 都必须覆盖，超限不调用 service/DB。
 - 所有跨 tenant 读取都像不存在一样返回 404，不返回 403 暴露资源存在性。
+- Reviewer 审核成功只允许 `REVIEWING → USER_REVIEW`；用户决策必须经独立 `/review-decisions` 写入口，报告 conclusion / severity、Director 文本与 `auto_advance` 都不能直接推进三个终态。
+- review mapper 必须穷尽内部 conclusion / severity；未知值 fail closed，不允许 default 或降级到 `pass / minor`。
 - 所有 `ConflictErrorCode` 乐观锁 / git ref 冲突返回 409 且带 `current`；其它 409 走普通错误封套。
 - Project / Chapter / Outline / Rule 写操作必须追加对应 EventStore 事件。
 - 所有 LLM 调用必须按 provider transport 通过 `meteredLlmCall`（同步）或 `meteredLlmStream`（流式），usage 写入失败时业务调用失败；Director M1 虽是同步 HTTP，内部 provider stream 仍走后者。

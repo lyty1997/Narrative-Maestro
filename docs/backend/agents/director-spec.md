@@ -423,7 +423,7 @@ Director 至少应能基于 Reviewer 报告，向用户组织以下处理路径�
 
 ### 9.3 阻塞性问题的处理
 
-当 Reviewer 标记阻塞性问题时，Director 必须：明确告知用户该问题为何阻塞下一章推进、暂停后续章节推进、组织用户理解当前风险与可选修复路径。Director 的职责不是淡化 Reviewer 的风险，而是把风险转化为清晰、可决策的下一步。即使 `auto_advance = true`，阻塞性问题也必须用户确认——`auto_advance` 从不跳过风险阀门。
+当 Reviewer 标记阻塞性问题时，Director 必须：明确告知用户该问题为何建议阻塞下一章推进、在 `USER_REVIEW` 暂停后续自动推进、组织用户理解当前风险与可选修复路径。Director 的职责不是淡化 Reviewer 的风险，而是把风险转化为清晰、可决策的下一步。报告标签与 Director 文本都不直接写 `BLOCKED`；即使 `auto_advance = true`，也必须由用户通过独立决策接口明确选择最终状态——`auto_advance` 从不跳过风险阀门。
 
 ### 9.4 独立核验职责（架构级权责）
 

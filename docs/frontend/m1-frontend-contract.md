@@ -16,7 +16,7 @@ GitHub：https://github.com/lyty1997
 
 后端 API 契约像系统调用表，规定了每个 syscall 的参数和返回值；本文档是前端侧的 libc + shell 规约：页面怎么组织、请求怎么封装、错误怎么转成用户可理解的状态、哪些数据允许缓存。
 
-M1 前端只服务单用户单项目最小闭环：登录态 -> 默认 tenant -> 项目列表 / 创建项目 -> 项目工作台 -> Director 灵感对话 -> 简化大纲 / 规则 -> 章节生成 -> Reviewer textual -> 用户确认保存版本。
+M1 前端只服务单用户单项目最小闭环：登录态 -> 默认 tenant -> 项目列表 / 创建项目 -> 项目工作台 -> Director 灵感对话 -> 简化大纲 / 规则 -> 章节生成 -> Reviewer textual -> `USER_REVIEW` -> 用户显式审核决策 / 保存版本。
 
 M1 不做：营销 landing page、完整设计系统、完整 i18n runtime、KNOWLEDGE_GRAPH 阶段图谱页、IMPORT_ANALYSIS 阶段导入页、Stylist、billing、admin、多人协作、WebSocket、完整 PWA 离线闭环。编辑器与 PWA 的专项规则继续分别以 `editor-and-author-mode.md`、`pwa-offline.md` 为真相源。
 
@@ -87,7 +87,7 @@ apps/web/
 | `/projects/[projectId]/outline` | 简化大纲 | Outline API | 支持基础字段编辑；复杂拖拽后移。 |
 | `/projects/[projectId]/rules` | 章节规则 / 细纲 | Rules API | M1 为列表 + 详情表单，不做高级规则编辑器。 |
 | `/projects/[projectId]/chapters` | 章节列表 | Chapters list / create | 支持创建章节与进入章节详情。 |
-| `/projects/[projectId]/chapters/[chapterId]` | 章节生成 / 审阅 / 版本 | Chapter detail / generate / review / publish / versions | Writer SSE 与 Reviewer textual 的主 UI。 |
+| `/projects/[projectId]/chapters/[chapterId]` | 章节生成 / 审阅 / 版本 | Chapter detail / generate / review / review-decisions / publish / versions | Writer SSE、Reviewer textual 与用户最终决策的主 UI。 |
 | `/projects/[projectId]/settings` | 项目设置 | Project patch API | 只放 M1 已有字段：标题、模型偏好、风格配置、流程开关。 |
 
 M1 必须隐藏或不注册的入口：KNOWLEDGE_GRAPH、IMPORT_ANALYSIS、Stylist、billing、admin、用户中心、完整移动端工作台。用户不能通过 URL 进入未实现阶段；如果直接访问，返回 404 或跳回项目工作台。
@@ -207,7 +207,7 @@ tenant 不进入 query key。tenant 是服务端 session 推导出的命名空�
 | 项目详情 | stale 15s | stage advance / patch 后 invalidate detail |
 | Director messages | stale 10s；以 `client_message_id` 追加/对账 optimistic user message | send 成功、HTTP abort 或未知网络结果后 invalidate messages |
 | 大纲 / 规则 | stale 15s | PATCH 成功后更新对应 item 或 invalidate whole tree/list |
-| 章节列表 / 详情 | stale 15s | create / generate done / review / publish / revert 后 invalidate |
+| 章节列表 / 详情 | stale 15s | create / generate done / review / review decision / publish / revert 后 invalidate |
 | version content by sha | immutable；`staleTime: Infinity` | sha 内容不可变，不主动失效 |
 
 Retry 规则：网络错误最多重试 1 次；`400/401/403/404/409` 不自动重试。LLM / quota 错误不由 React Query 自动重试，用户显式点击后才重新触发。
@@ -260,6 +260,8 @@ Zustand 只存 UI 状态：当前侧栏折叠、当前打开的弹窗、当前�
 | `*.revision_conflict` | 打开 conflict dialog；M1 大纲 / 规则默认提供“重新加载服务端版本”。 |
 | `chapter.draft_revision_conflict` | 走编辑器多 tab 冲突弹窗，详见 `editor-and-author-mode.md`。 |
 | `chapter.git_ref_conflict` | 提示先查看最新版本 / diff，再重新发布。 |
+| `review.report_not_found` | 不猜测或替换报告；refetch 章节详情，若仍不存在则隐藏决策按钮并显示报告已不可用。 |
+| `review.report_stale` | 当前正文或最新报告已变化；立即 refetch 章节详情，禁止用旧报告自动重试决策。 |
 | `director.turn_in_progress` | 当前主 turn 尚未完成；移除未落库 optimistic 项，refetch 后由用户显式重试，不能自动循环。 |
 | `director.turn_superseded` | 当前回复已被后到消息或阶段推进 fence 掉；refetch 主会话/项目，不用原 key 自动重试。 |
 | `director.message_id_conflict` | 本地消息身份与服务端冲突；refetch 对账并上报，不覆盖既有消息。 |
@@ -355,8 +357,10 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
 
 - 章节列表展示 `chapter_number`、title、status、draft_substate、git_ref 是否存在。
 - `generate` 按 §9 SSE 状态机渲染；完成后进入 REVIEWING 并刷新章节详情。
-- `review` 返回 textual summary 后展示折叠面板；M1 不展示 structural 维度。
-- 用户确认 APPROVED 必须通过明确按钮，不由 Reviewer 自动批准。
+- `review` 返回 textual summary 后展示折叠面板；M1 不展示 structural 维度。summary 的 `conclusion / severity` 是 Reviewer 建议，只控制标签与排序，不触发 mutation。
+- 任意合法 summary 成功后章节都只进入 `USER_REVIEW`。前端必须 invalidate 并 refetch `chapter / chapters`，取得服务端当前 `revision + latest_review.id` 后才启用决策按钮；不能把 review 请求使用的旧 revision 当成决策 revision。
+- 仅在当前 `ChapterResource.status === 'USER_REVIEW'` 且 `latest_review` 存在时显示三个独立按钮：`[确认通过]`、`[修改章节]`、`[阻塞并修复上游]`，分别向 `POST /api/v1/chapters/{chapter_id}/review-decisions` 发送 `APPROVED / REVISING / BLOCKED`。每次点击生成一次 `chapter.review.decision.create:<uuidv7>` 幂等 key；未知网络结果复用原 key，不能根据 Reviewer conclusion 代点或生成新 key 猜测重试。
+- 决策请求必须带 refetch 后的当前 `chapter_revision` 与精确 `review_report_id`；客户端不提交 `git_ref`。`chapter.revision_conflict`、`review.report_not_found` 或 `review.report_stale` 后只 refetch / 提示用户重新判断，不自动改用最新报告重放原决定。
 - 版本历史提供 list / read / diff / revert 的轻量 UI；diff 超限时按 `diff_truncated` 显示提示。
 - 作者编辑入口和 TipTap 规则全部引用 `editor-and-author-mode.md`，本手册不重复定义。
 
