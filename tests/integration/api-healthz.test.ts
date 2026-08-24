@@ -11,6 +11,7 @@ import { test } from "vitest";
 import type { AuthService, ChapterService, ProjectService, RuleService } from "@narrative-maestro/core";
 
 import { createApp } from "../../apps/api/src/app.ts";
+import { createUnexpectedDirectorSideService } from "../helpers/director-side-service.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
 
 // /healthz 不碰任何 service：用永不被调用的占位（被调到即 reject，反证 healthz 不依赖 auth/业务/DB）。
@@ -62,6 +63,7 @@ test("GET /healthz returns the API health contract", async () => {
       advanceStage: reject,
       close: () => Promise.resolve()
     },
+    directorSideService: createUnexpectedDirectorSideService(),
     writerGenerationService: { startGeneration: reject, close: () => Promise.resolve() },
     config
   });

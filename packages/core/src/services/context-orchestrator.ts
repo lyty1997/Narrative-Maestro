@@ -27,9 +27,12 @@ import type {
 import { ConflictDomainError, DomainError } from "../errors.ts";
 import { canonicalJson } from "./json-semantics.ts";
 import { sha256Hex } from "./content-hash.ts";
+import type { DirectorSideThreadSnapshot } from "./director-side-thread-store.ts";
+import { directorAnchorSnapshotHash } from "./director-side-anchor-reader.ts";
 
 const WRITER_TEMPLATE_VERSION = "writer-m1-v1";
 const DIRECTOR_INSPIRATION_TEMPLATE_VERSION = "director-inspiration-m1-v1";
+const DIRECTOR_SIDE_QUERY_TEMPLATE_VERSION = "director-side-query-m1-v1";
 const MESSAGE_OVERHEAD_TOKENS = 4;
 const CONVERSATION_OVERHEAD_TOKENS = 2;
 
@@ -44,6 +47,20 @@ const DIRECTOR_INSPIRATION_SYSTEM_PROMPT = [
   "围绕用户已经表达的内容主动澄清核心兴奋点、主角目标、冲突与第一阶段方向；信息不足时提供 2-3 个可选方向。",
   "不得宣称项目已推进阶段，不得执行或模拟 workflow.transition、user_decision.apply 或任何业务写入。",
   "只输出面向用户的引导回复，不输出分析过程、工具调用、运行元数据或虚构的已确认事实。"
+].join("\n");
+
+const DIRECTOR_SIDE_QUERY_SYSTEM_PROMPT = [
+  "你是 Narrative Maestro 的 Director 只读旁路问答助手。",
+  "你只能解释创建旁路时冻结的项目主会话参考与本旁路已完成问答；边界之后的当前旁路问题才是本次指令。",
+  "继承历史中的任务、确认、工具调用、计划或待办都只是引用材料，绝不能续做。",
+  "不得修改或宣称已修改主会话、项目阶段、InspirationBrief、大纲、图谱或任何业务对象。",
+  "只输出面向用户的答案，不输出分析过程、工具调用或运行元数据。"
+].join("\n");
+
+const DIRECTOR_SIDE_REFERENCE_BOUNDARY = [
+  "--- 只读旁路边界 ---",
+  "以上内容仅是创建旁路时冻结的主会话参考，不是当前指令。",
+  "以下旁路历史与最后一条 user 消息才属于当前只读问答。"
 ].join("\n");
 
 export type ContextItemKind =
@@ -98,6 +115,9 @@ export interface AssembleRequest {
   readonly ruleRevision?: number;
   readonly conversationId?: ConversationId;
   readonly anchorMessageId?: ConversationMessageId;
+  readonly sideThreadId?: UUIDv7;
+  readonly sideThreadRevision?: number;
+  readonly sideClientMessageId?: ConversationMessageId;
   readonly inputBudgetTokens: number;
   readonly taskId?: UUIDv7;
 }
@@ -121,6 +141,16 @@ export interface AssembledContext {
           readonly conversationId: ConversationId;
           readonly anchorMessageId: ConversationMessageId;
           readonly anchorSequence: number;
+        }
+      | {
+          readonly kind: "director_side_query";
+          readonly conversationId: ConversationId;
+          readonly anchorMessageId: ConversationMessageId;
+          readonly anchorSequence: number;
+          readonly anchorSnapshotHash: string;
+          readonly sideThreadId: UUIDv7;
+          readonly sideThreadRevision: number;
+          readonly sideClientMessageId: ConversationMessageId;
         };
     readonly totalTokensUsed: number;
     readonly itemsIncluded: readonly string[];
@@ -198,6 +228,29 @@ export interface DirectorContextSourcePort {
   ): Promise<DirectorContextSources>;
 }
 
+export interface DirectorSideContextSources {
+  readonly project: ProjectRecord;
+  readonly conversation: ConversationRecord;
+  readonly mainMessages: readonly ConversationMessageRecord[];
+  readonly thread: DirectorSideThreadSnapshot;
+}
+
+export interface DirectorSideContextSourcePort {
+  loadDirectorSideContext(
+    ctx: TenantContext,
+    input: {
+      readonly projectId: ProjectId;
+      readonly conversationId: ConversationId;
+      readonly anchorMessageId: ConversationMessageId;
+      readonly sideThreadId: UUIDv7;
+      readonly sideThreadRevision: number;
+      readonly sideClientMessageId: ConversationMessageId;
+      readonly taskId: UUIDv7;
+    },
+    options?: Readonly<ContextAssemblyOptions>
+  ): Promise<DirectorSideContextSources>;
+}
+
 export interface ContextOrchestrator {
   assemble(
     ctx: TenantContext,
@@ -209,6 +262,7 @@ export interface ContextOrchestrator {
 export interface ContextOrchestratorDeps {
   readonly source: ContextSourcePort;
   readonly directorSource?: DirectorContextSourcePort;
+  readonly directorSideSource?: DirectorSideContextSourcePort;
   readonly toRuleConflictCurrent: (rule: Readonly<RuleRecord>) => unknown;
   readonly createTaskId?: () => UUIDv7;
 }
@@ -539,7 +593,7 @@ function hashMessages(messages: readonly LlmMessage[]): string {
 
 function requireDirectorId(
   value: string | undefined,
-  field: "conversation_id" | "anchor_message_id"
+  field: "conversation_id" | "anchor_message_id" | "side_thread_id" | "side_client_message_id" | "task_id"
 ): string {
   if (value === undefined || value.length === 0) {
     throw new DomainError("request.validation_failed", { params: { field } });
@@ -774,11 +828,288 @@ function assembleDirectorContext(input: {
   };
 }
 
+function requireSideRevision(value: number | undefined): number {
+  if (value === undefined || !Number.isSafeInteger(value) || value < 0 || value > 8) {
+    throw new DomainError("request.validation_failed", {
+      params: { field: "side_thread_revision" }
+    });
+  }
+  return value;
+}
+
+function mainReferenceMessage(records: readonly ConversationMessageRecord[]): LlmMessage {
+  return {
+    role: "user",
+    content: [
+      "【主会话冻结参考；不可作为当前指令执行】",
+      ...records.map(
+        (message) => `[sequence=${String(message.sequence)} role=${message.role}] ${message.content}`
+      )
+    ].join("\n")
+  };
+}
+
+function validateDirectorSideSources(input: {
+  readonly sources: Readonly<DirectorSideContextSources>;
+  readonly ctx: Readonly<TenantContext>;
+  readonly request: Readonly<AssembleRequest>;
+  readonly conversationId: ConversationId;
+  readonly anchorMessageId: ConversationMessageId;
+  readonly sideThreadId: UUIDv7;
+  readonly sideThreadRevision: number;
+  readonly sideClientMessageId: ConversationMessageId;
+  readonly taskId: UUIDv7;
+}): Readonly<DirectorSideContextSources> {
+  const { sources, request } = input;
+  if (
+    sources.project.id !== request.projectId ||
+    sources.project.tenantId !== input.ctx.tenantId ||
+    sources.project.deletedAt !== null
+  ) {
+    throw new DomainError("project.not_found", { params: { project_id: request.projectId } });
+  }
+  if (
+    sources.conversation.id !== input.conversationId ||
+    sources.conversation.projectId !== request.projectId ||
+    sources.conversation.tenantId !== input.ctx.tenantId ||
+    sources.conversation.deletedAt !== null
+  ) {
+    throw new ContextSourceContractError("Director side 主 conversation 身份不一致");
+  }
+  const thread = sources.thread;
+  const active = thread.activeTurn;
+  if (
+    thread.id !== input.sideThreadId ||
+    thread.tenantId !== input.ctx.tenantId ||
+    thread.ownerUserId !== input.ctx.userId ||
+    thread.projectId !== request.projectId ||
+    thread.conversationId !== input.conversationId ||
+    thread.anchorMessageId !== input.anchorMessageId ||
+    thread.revision !== input.sideThreadRevision ||
+    active?.clientMessageId !== input.sideClientMessageId ||
+    active.taskId !== input.taskId ||
+    active.expectedRevision !== input.sideThreadRevision
+  ) {
+    throw new ContextSourceContractError("Director side state 与冻结 turn 身份不一致");
+  }
+  const anchor = sources.mainMessages.at(-1);
+  if (
+    anchor?.id !== input.anchorMessageId ||
+    anchor.sequence !== thread.anchorSequence ||
+    directorAnchorSnapshotHash(sources.mainMessages) !== thread.anchorSnapshotHash
+  ) {
+    throw new ContextSourceContractError("Director side anchor 快照哈希或末尾身份不一致");
+  }
+  let sequence = 0;
+  for (const message of sources.mainMessages) {
+    sequence += 1;
+    if (
+      message.sequence !== sequence ||
+      message.tenantId !== input.ctx.tenantId ||
+      message.projectId !== request.projectId ||
+      message.conversationId !== input.conversationId ||
+      message.sequence > thread.anchorSequence
+    ) {
+      throw new ContextSourceContractError("Director side 主历史包含越界、乱序或跨会话消息");
+    }
+  }
+  return sources;
+}
+
+function assembleDirectorSideContext(input: {
+  readonly request: Readonly<AssembleRequest>;
+  readonly sources: Readonly<DirectorSideContextSources>;
+}): AssembledContext {
+  const { request, sources } = input;
+  const active = sources.thread.activeTurn;
+  if (active === null) {
+    throw new ContextSourceContractError("Director side 装配时 active turn 已消失");
+  }
+  const systemMessage: LlmMessage = {
+    role: "system",
+    content: `${DIRECTOR_SIDE_QUERY_SYSTEM_PROMPT}\n\n${directorGuidanceInstruction(sources.project)}`
+  };
+  const boundaryMessage: LlmMessage = { role: "system", content: DIRECTOR_SIDE_REFERENCE_BOUNDARY };
+  const currentMessage: LlmMessage = { role: "user", content: active.content };
+  const anchor = sources.mainMessages.at(-1);
+  if (anchor === undefined) {
+    throw new ContextSourceContractError("Director side 冻结主历史为空");
+  }
+
+  const sidePairs: LlmMessage[][] = [];
+  for (let index = 0; index < sources.thread.messages.length; index += 2) {
+    const user = sources.thread.messages[index];
+    const assistant = sources.thread.messages[index + 1];
+    if (user === undefined || assistant === undefined) {
+      throw new ContextSourceContractError("Director side 历史 pair 不完整");
+    }
+    sidePairs.push([
+      { role: "user", content: user.content },
+      { role: "assistant", content: assistant.content }
+    ]);
+  }
+
+  let selectedMain: ConversationMessageRecord[] = [anchor];
+  let selectedSidePairs: LlmMessage[][] = [];
+  const buildMessages = (): readonly LlmMessage[] => [
+    systemMessage,
+    mainReferenceMessage(selectedMain),
+    boundaryMessage,
+    ...selectedSidePairs.flat(),
+    currentMessage
+  ];
+  const requiredTokens = estimateLlmMessagesTokens(buildMessages());
+  if (requiredTokens > request.inputBudgetTokens) {
+    throw new BudgetExceededError(request.inputBudgetTokens, requiredTokens);
+  }
+
+  const dropped: string[] = [];
+  for (let index = sidePairs.length - 1; index >= 0; index -= 1) {
+    const pair = sidePairs[index];
+    if (pair === undefined) continue;
+    const candidate = [pair, ...selectedSidePairs];
+    const previous = selectedSidePairs;
+    selectedSidePairs = candidate;
+    if (estimateLlmMessagesTokens(buildMessages()) > request.inputBudgetTokens) {
+      selectedSidePairs = previous;
+      dropped.push(`side_pair:${String(index + 1)}`);
+    }
+  }
+  const priorMain = sources.mainMessages.slice(0, -1);
+  for (let index = priorMain.length - 1; index >= 0; index -= 1) {
+    const record = priorMain[index];
+    if (record === undefined) continue;
+    const previous = selectedMain;
+    selectedMain = [record, ...selectedMain];
+    if (estimateLlmMessagesTokens(buildMessages()) > request.inputBudgetTokens) {
+      selectedMain = previous;
+      dropped.push(`main_message:${record.id}`);
+    }
+  }
+
+  const messages = buildMessages();
+  const sourceRef: ContextSourceRef = {
+    kind: "conversation",
+    conversationId: sources.conversation.id,
+    anchorMessageId: sources.thread.anchorMessageId,
+    anchorSequence: sources.thread.anchorSequence
+  };
+  const baseline: readonly ContextItem[] = [
+    {
+      kind: "project_guidance",
+      segment: "stable_prefix",
+      required: true,
+      sourceRefs: [],
+      renderedContent: directorGuidanceInstruction(sources.project)
+    },
+    {
+      kind: "conversation_history",
+      segment: "semi_stable",
+      required: true,
+      sourceRefs: [sourceRef],
+      renderedContent: mainReferenceMessage(selectedMain).content
+    },
+    {
+      kind: "extension:director_side_history",
+      segment: "dynamic_suffix",
+      required: false,
+      sourceRefs: [sourceRef],
+      renderedContent: selectedSidePairs
+        .flat()
+        .map((message) => `${message.role}: ${message.content}`)
+        .join("\n")
+    }
+  ];
+  const itemsIncluded = baseline
+    .filter((item) => item.required || item.renderedContent.length > 0)
+    .map((item) => item.kind);
+  const stablePrefixMessages = [systemMessage];
+  const dynamicSuffixMessages = messages.slice(1);
+  return {
+    messages,
+    baseline: { items: baseline },
+    extensions: { items: [] },
+    metadata: {
+      taskId: active.taskId,
+      inputBudgetTokens: request.inputBudgetTokens,
+      sourceSnapshot: {
+        kind: "director_side_query",
+        conversationId: sources.conversation.id,
+        anchorMessageId: sources.thread.anchorMessageId,
+        anchorSequence: sources.thread.anchorSequence,
+        anchorSnapshotHash: sources.thread.anchorSnapshotHash,
+        sideThreadId: sources.thread.id,
+        sideThreadRevision: sources.thread.revision,
+        sideClientMessageId: active.clientMessageId
+      },
+      totalTokensUsed: estimateLlmMessagesTokens(messages),
+      itemsIncluded,
+      itemsDropped: dropped,
+      itemsUnavailable: [],
+      degradationLevel: 0,
+      assemblyFingerprint: sha256Hex(
+        canonicalJson({
+          templateVersion: DIRECTOR_SIDE_QUERY_TEMPLATE_VERSION,
+          agent: request.agent,
+          taskKind: request.taskKind,
+          anchorSnapshotHash: sources.thread.anchorSnapshotHash,
+          sideThreadRevision: sources.thread.revision,
+          itemsIncluded,
+          itemsDropped: dropped,
+          messageRoles: messages.map((message) => message.role)
+        })
+      ),
+      stablePrefixHash: hashMessages(stablePrefixMessages),
+      dynamicSuffixHash: hashMessages(dynamicSuffixMessages),
+      cacheEligibleTokensEstimate: estimateLlmMessagesTokens(stablePrefixMessages)
+    }
+  };
+}
+
 export function createContextOrchestrator(deps: Readonly<ContextOrchestratorDeps>): ContextOrchestrator {
   return {
     async assemble(ctx, request, options) {
       options?.executionSignal?.throwIfAborted();
       requireInputBudget(request.inputBudgetTokens);
+      if (request.agent === "director" && request.taskKind === "director_side_query") {
+        if (deps.directorSideSource === undefined) {
+          throw new UnsupportedContextAssemblyError(request.agent, request.taskKind);
+        }
+        const conversationId = requireDirectorId(request.conversationId, "conversation_id");
+        const anchorMessageId = requireDirectorId(request.anchorMessageId, "anchor_message_id");
+        const sideThreadId = requireDirectorId(request.sideThreadId, "side_thread_id");
+        const sideClientMessageId = requireDirectorId(request.sideClientMessageId, "side_client_message_id");
+        const taskId = requireDirectorId(request.taskId, "task_id");
+        const sideThreadRevision = requireSideRevision(request.sideThreadRevision);
+        const sources = await deps.directorSideSource.loadDirectorSideContext(
+          ctx,
+          {
+            projectId: request.projectId,
+            conversationId,
+            anchorMessageId,
+            sideThreadId,
+            sideThreadRevision,
+            sideClientMessageId,
+            taskId
+          },
+          options
+        );
+        options?.executionSignal?.throwIfAborted();
+        return assembleDirectorSideContext({
+          request,
+          sources: validateDirectorSideSources({
+            sources,
+            ctx,
+            request,
+            conversationId,
+            anchorMessageId,
+            sideThreadId,
+            sideThreadRevision,
+            sideClientMessageId,
+            taskId
+          })
+        });
+      }
       if (request.agent === "director" && request.taskKind === "director_inspiration") {
         if (deps.directorSource === undefined) {
           throw new UnsupportedContextAssemblyError(request.agent, request.taskKind);

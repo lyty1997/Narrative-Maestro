@@ -26,8 +26,14 @@ import { canonicalJson } from "./json-semantics.ts";
  * 杜绝前缀歧义（如 op="ab"+json="c" 与 op="a"+json="bc" 串接后相同）。服务端单点计算，无需与他方对齐字节。
  */
 export function computeRequestHash(operationType: OperationType, commandInput: unknown): string {
+  return computeScopedRequestHash(operationType, commandInput);
+}
+
+/** Ephemeral 业务可使用不进入持久 OperationType 的内部 scope，但沿用相同 canonical 字节口径。 */
+export function computeScopedRequestHash(scope: string, commandInput: unknown): string {
+  if (scope.length === 0) throw new RangeError("request hash scope 不得为空");
   return createHash("sha256")
-    .update(operationType)
+    .update(scope)
     .update("\u0000")
     .update(canonicalJson(commandInput))
     .digest("hex");

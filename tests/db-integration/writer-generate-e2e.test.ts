@@ -25,6 +25,7 @@ import {
 import type { WriterSseChunk } from "@narrative-maestro/shared";
 
 import { createApp } from "../../apps/api/src/app.ts";
+import { createUnexpectedDirectorSideService } from "../helpers/director-side-service.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
 import { buildContainer } from "../../apps/api/src/container.ts";
 import type { Container } from "../../apps/api/src/container.ts";
@@ -135,6 +136,7 @@ describe.skipIf(!giteaConfigured)("#101 Writer mock API 真依赖 e2e", () => {
       chapterService: container.chapterService,
       ruleService: container.ruleService,
       directorService: container.directorService,
+      directorSideService: createUnexpectedDirectorSideService(),
       writerGenerationService: container.writerGenerationService,
       config
     });

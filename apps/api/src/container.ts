@@ -22,6 +22,12 @@ import {
   createDbClient,
   createDirectorContextSource,
   createDirectorMainTurnLeaseService,
+  createDirectorSideAnchorReader,
+  createDirectorSideAuditPort,
+  createDirectorSideContextSource,
+  createDirectorSideService,
+  createDirectorSideThreadStore,
+  createDirectorSideTurnLeaseService,
   createDirectorService,
   createGiteaClient,
   createIdempotentUnitOfWork,
@@ -48,6 +54,8 @@ import type {
   DbClientLogger,
   DirectorLlmGatewayPort,
   DirectorMainTurnLeaseService,
+  DirectorSideService,
+  DirectorSideTurnLeaseService,
   DirectorService,
   ProjectService,
   RuleService,
@@ -90,9 +98,11 @@ export interface Container {
   readonly chapterService: ChapterService;
   readonly ruleService: RuleService;
   readonly directorService: DirectorService;
+  readonly directorSideService: DirectorSideService;
   readonly writerGenerationService: WriterGenerationService;
   readonly chapterStreamLeaseService: ChapterStreamLeaseService;
   readonly directorMainTurnLeaseService: DirectorMainTurnLeaseService;
+  readonly directorSideTurnLeaseService: DirectorSideTurnLeaseService;
   readonly valkeyClient: ValkeyClient;
   readonly dbClient: DbClient;
   /** 停止租约 timer 后关闭 Valkey / DB；幂等且完整汇总关闭失败。 */
@@ -103,11 +113,13 @@ function deterministicMockResult(request: Readonly<LlmProviderRequest>): LlmProv
   const content =
     request.taskKind === "director_inspiration"
       ? "这个核心愿望很清楚。接下来可以先确认：主角最想夺回的是权力、尊严，还是某个具体的人？不同答案会决定故事的第一重冲突。"
-      : [
-          "夜色沉入城墙，远处的钟声沿着石巷一层层传来。",
-          "",
-          "主人公停在门前，确认手中的线索仍与来路一致，才推门走进下一幕。"
-        ].join("\n");
+      : request.taskKind === "director_side_query"
+        ? "这里的“第一阶段目标”指当前故事前段可验证的行动结果；它只用于解释既有主线信息，不会修改项目设定或推进阶段。"
+        : [
+            "夜色沉入城墙，远处的钟声沿着石巷一层层传来。",
+            "",
+            "主人公停在门前，确认手中的线索仍与来路一致，才推门走进下一幕。"
+          ].join("\n");
   const inputCharacters = request.messages.reduce((total, message) => total + message.content.length, 0);
   const inputTokens = Math.max(1, Math.ceil(inputCharacters / 2));
   const outputTokens = Math.max(1, Math.ceil(content.length / 2));
@@ -343,6 +355,12 @@ export async function buildContainer(
     const directorMainTurnLeaseService = createDirectorMainTurnLeaseService({
       client: connectedValkeyClient
     });
+    const directorSideThreadStore = createDirectorSideThreadStore({
+      client: connectedValkeyClient
+    });
+    const directorSideTurnLeaseService = createDirectorSideTurnLeaseService({
+      client: connectedValkeyClient
+    });
     const tx = createPgTransactions({ client: dbClient, buildTenantDb, buildSystemDb });
     const { withIdempotentUnitOfWork } = createIdempotentUnitOfWork({
       withTenantTransaction: tx.withTenantTransaction,
@@ -407,9 +425,17 @@ export async function buildContainer(
     const directorContextSource = createDirectorContextSource({
       withTenantTransaction: tx.withTenantTransaction
     });
+    const directorSideAnchorReader = createDirectorSideAnchorReader({
+      withTenantTransaction: tx.withTenantTransaction
+    });
+    const directorSideContextSource = createDirectorSideContextSource({
+      anchorReader: directorSideAnchorReader,
+      store: directorSideThreadStore
+    });
     const contextOrchestrator = createContextOrchestrator({
       source: writerContextSource,
       directorSource: directorContextSource,
+      directorSideSource: directorSideContextSource,
       toRuleConflictCurrent: ruleRecordToResource
     });
 
@@ -518,6 +544,40 @@ export async function buildContainer(
         );
       }
     });
+    const directorSideService = createDirectorSideService({
+      anchorReader: directorSideAnchorReader,
+      store: directorSideThreadStore,
+      leaseService: directorSideTurnLeaseService,
+      contextOrchestrator,
+      gateway: toDirectorGatewayPort(llmGateway),
+      quotaPreflight: {
+        assertAllowed: () => {
+          if (config.isProduction) {
+            return Promise.reject(
+              new DomainError("system.dependency_unavailable", {
+                params: { dependency: "quota" },
+                idempotencyFinal: false,
+                message: "#38 完成前禁止生产 Director side provider 调用"
+              })
+            );
+          }
+          return Promise.resolve();
+        }
+      },
+      contentSafetyService,
+      toolRegistry: STATIC_TOOL_REGISTRY,
+      audit: createDirectorSideAuditPort({ withTenantTransaction: tx.withTenantTransaction }),
+      onBackgroundError: (context, error) => {
+        rootLogger.error(
+          {
+            event: context,
+            err_message: toError(error).message,
+            stack: error instanceof Error ? error.stack : undefined
+          },
+          "Director side 后台任务失败"
+        );
+      }
+    });
 
     let closePromise: Promise<void> | undefined;
     const close = (): Promise<void> => {
@@ -525,11 +585,13 @@ export async function buildContainer(
         // 顺序固定：先等待 Agent 任务收敛，再停 lease service，最后释放共享连接。
         const agentErrors = await collectCloseErrors([
           async () => writerGenerationService.close(),
-          async () => directorService.close()
+          async () => directorService.close(),
+          async () => directorSideService.close()
         ]);
         const leaseErrors = await collectCloseErrors([
           async () => chapterStreamLeaseService.close(),
-          async () => directorMainTurnLeaseService.close()
+          async () => directorMainTurnLeaseService.close(),
+          async () => directorSideTurnLeaseService.close()
         ]);
         const connectionErrors = await collectCloseErrors([
           async () => connectedValkeyClient.close(),
@@ -549,9 +611,11 @@ export async function buildContainer(
       chapterService,
       ruleService,
       directorService,
+      directorSideService,
       writerGenerationService,
       chapterStreamLeaseService,
       directorMainTurnLeaseService,
+      directorSideTurnLeaseService,
       valkeyClient: connectedValkeyClient,
       dbClient,
       close

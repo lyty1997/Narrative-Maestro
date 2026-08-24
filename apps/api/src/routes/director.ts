@@ -9,9 +9,15 @@ import { Hono } from "hono";
 import type {
   AdvanceProjectStageCommand,
   CreateDirectorMessageCommand,
+  DirectorSideService,
   DirectorService
 } from "@narrative-maestro/core";
-import { DirectorMessageCreateRequestSchema, StageAdvanceRequestSchema } from "@narrative-maestro/shared";
+import {
+  DirectorMessageCreateRequestSchema,
+  DirectorSideMessageCreateRequestSchema,
+  DirectorSideThreadCreateRequestSchema,
+  StageAdvanceRequestSchema
+} from "@narrative-maestro/shared";
 
 import { requireCommandContext } from "../lib/idempotency.ts";
 import { parseJsonBody } from "../lib/parse.ts";
@@ -19,6 +25,8 @@ import { ok, okList, replayResponse } from "../lib/response.ts";
 import { parsePageQuery, requireUuidParam, toPageMeta } from "../lib/route-helpers.ts";
 import {
   conversationMessageRecordToResource,
+  directorSideMessageResultToResponse,
+  directorSideThreadToResource,
   directorTurnResultToResponse
 } from "../lib/wire/director-mapper.ts";
 import { projectRecordToResource } from "../lib/wire/project-mapper.ts";
@@ -29,10 +37,76 @@ const DIRECTOR_MESSAGES_MAX_LIMIT = 100;
 
 export interface DirectorRouteDeps {
   readonly directorService: DirectorService;
+  readonly directorSideService: DirectorSideService;
 }
 
 export function createDirectorRoutes(deps: Readonly<DirectorRouteDeps>): Hono<AppEnv> {
   const routes = new Hono<AppEnv>();
+
+  routes.put("/:projectId/director/side-threads/:sideThreadId", async (c) => {
+    const ctx = c.get("tenantContext");
+    const projectId = requireUuidParam(c, "projectId", "project.not_found", "project_id");
+    const sideThreadId = requireUuidParam(
+      c,
+      "sideThreadId",
+      "director.side_thread_not_found",
+      "side_thread_id"
+    );
+    const body = await parseJsonBody(c, DirectorSideThreadCreateRequestSchema);
+    const thread = await deps.directorSideService.createThread(ctx, {
+      projectId,
+      sideThreadId,
+      anchorMessageId: body.anchor_message_id
+    });
+    return ok(c, directorSideThreadToResource(thread));
+  });
+
+  routes.get("/:projectId/director/side-threads/:sideThreadId", async (c) => {
+    const ctx = c.get("tenantContext");
+    const projectId = requireUuidParam(c, "projectId", "project.not_found", "project_id");
+    const sideThreadId = requireUuidParam(
+      c,
+      "sideThreadId",
+      "director.side_thread_not_found",
+      "side_thread_id"
+    );
+    const thread = await deps.directorSideService.getThread(ctx, projectId, sideThreadId);
+    return ok(c, directorSideThreadToResource(thread));
+  });
+
+  routes.post("/:projectId/director/side-threads/:sideThreadId/messages", async (c) => {
+    const ctx = c.get("tenantContext");
+    const requestContext = c.get("requestContext");
+    const projectId = requireUuidParam(c, "projectId", "project.not_found", "project_id");
+    const sideThreadId = requireUuidParam(
+      c,
+      "sideThreadId",
+      "director.side_thread_not_found",
+      "side_thread_id"
+    );
+    const body = await parseJsonBody(c, DirectorSideMessageCreateRequestSchema);
+    const result = await deps.directorSideService.createMessage(ctx, requestContext, {
+      projectId,
+      sideThreadId,
+      clientMessageId: body.client_message_id,
+      content: body.content,
+      responseMode: body.response_mode
+    });
+    return ok(c, directorSideMessageResultToResponse(result));
+  });
+
+  routes.delete("/:projectId/director/side-threads/:sideThreadId", async (c) => {
+    const ctx = c.get("tenantContext");
+    const projectId = requireUuidParam(c, "projectId", "project.not_found", "project_id");
+    const sideThreadId = requireUuidParam(
+      c,
+      "sideThreadId",
+      "director.side_thread_not_found",
+      "side_thread_id"
+    );
+    await deps.directorSideService.closeThread(ctx, projectId, sideThreadId);
+    return c.body(null, 204);
+  });
 
   routes.get("/:projectId/director/messages", async (c) => {
     const ctx = c.get("tenantContext");

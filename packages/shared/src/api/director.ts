@@ -98,3 +98,164 @@ export const StageAdvanceRequestSchema = z
   })
   .strict();
 export type StageAdvanceRequest = z.infer<typeof StageAdvanceRequestSchema>;
+
+const SideMessageSequenceSchema = z.number().int().positive().max(16);
+const SideThreadRevisionSchema = z.number().int().nonnegative().max(8);
+
+export const DirectorSideThreadCreateRequestSchema = z
+  .object({
+    anchor_message_id: UuidSchema
+  })
+  .strict();
+export type DirectorSideThreadCreateRequest = z.infer<typeof DirectorSideThreadCreateRequestSchema>;
+
+export const DirectorSideMessageCreateRequestSchema = z
+  .object({
+    client_message_id: UuidSchema,
+    content: PostgresTextSchema.trim().min(1).max(4_000),
+    response_mode: z.literal("sync")
+  })
+  .strict();
+export type DirectorSideMessageCreateRequest = z.infer<typeof DirectorSideMessageCreateRequestSchema>;
+
+export const DirectorSideUserMessageResourceSchema = z
+  .object({
+    id: UuidSchema,
+    sequence: SideMessageSequenceSchema,
+    role: z.literal("user"),
+    content: z.string(),
+    client_message_id: UuidSchema,
+    task_id: UuidSchema,
+    reply_to_message_id: z.null(),
+    created_at: IsoDateSchema
+  })
+  .strict()
+  .superRefine((message, ctx) => {
+    if (message.id !== message.client_message_id) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["client_message_id"],
+        message: "旁路 user message id 必须等于 client_message_id"
+      });
+    }
+  });
+
+export const DirectorSideAssistantMessageResourceSchema = z
+  .object({
+    id: UuidSchema,
+    sequence: SideMessageSequenceSchema,
+    role: z.literal("director"),
+    content: z.string(),
+    client_message_id: z.null(),
+    task_id: UuidSchema,
+    reply_to_message_id: UuidSchema,
+    created_at: IsoDateSchema
+  })
+  .strict();
+
+export const DirectorSideMessageResourceSchema = z.discriminatedUnion("role", [
+  DirectorSideUserMessageResourceSchema,
+  DirectorSideAssistantMessageResourceSchema
+]);
+export type DirectorSideMessageResource = z.infer<typeof DirectorSideMessageResourceSchema>;
+
+export const DirectorSideActiveTurnResourceSchema = z
+  .object({
+    client_message_id: UuidSchema,
+    content: z.string(),
+    task_id: UuidSchema,
+    attempt_no: z.number().int().min(1).max(3),
+    started_at: IsoDateSchema
+  })
+  .strict();
+export type DirectorSideActiveTurnResource = z.infer<typeof DirectorSideActiveTurnResourceSchema>;
+
+export const DirectorSideThreadResourceSchema = z
+  .object({
+    id: UuidSchema,
+    project_id: UuidSchema,
+    anchor: z
+      .object({
+        message_id: UuidSchema,
+        sequence: MessageSequenceSchema
+      })
+      .strict(),
+    revision: SideThreadRevisionSchema,
+    status: z.literal("open"),
+    messages: z.array(DirectorSideMessageResourceSchema).max(16),
+    active_turn: DirectorSideActiveTurnResourceSchema.nullable(),
+    created_at: IsoDateSchema,
+    expires_at: IsoDateSchema
+  })
+  .strict()
+  .superRefine((thread, ctx) => {
+    if (thread.messages.length !== thread.revision * 2) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["messages"],
+        message: "旁路消息数必须等于 revision * 2"
+      });
+      return;
+    }
+    for (let index = 0; index < thread.messages.length; index += 2) {
+      const user = thread.messages[index];
+      const director = thread.messages[index + 1];
+      const expectedUserSequence = index + 1;
+      if (
+        user?.role !== "user" ||
+        user.sequence !== expectedUserSequence ||
+        director?.role !== "director" ||
+        director.sequence !== expectedUserSequence + 1 ||
+        director.task_id !== user.task_id ||
+        director.reply_to_message_id !== user.id
+      ) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["messages", index],
+          message: "旁路消息必须按连续 sequence 形成精确 user/director pair"
+        });
+      }
+    }
+  });
+export type DirectorSideThreadResource = z.infer<typeof DirectorSideThreadResourceSchema>;
+
+export const DirectorSideMessageCreateResponseSchema = z
+  .object({
+    mode: z.literal("sync"),
+    side_thread_id: UuidSchema,
+    side_thread_revision: SideThreadRevisionSchema,
+    user_message: DirectorSideUserMessageResourceSchema,
+    assistant_message: DirectorSideAssistantMessageResourceSchema,
+    task_id: UuidSchema
+  })
+  .strict()
+  .superRefine((response, ctx) => {
+    if (
+      response.task_id !== response.user_message.task_id ||
+      response.task_id !== response.assistant_message.task_id
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["task_id"],
+        message: "旁路响应 task_id 必须与消息 task_id 一致"
+      });
+    }
+    if (response.assistant_message.reply_to_message_id !== response.user_message.id) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["assistant_message", "reply_to_message_id"],
+        message: "旁路 Director 回复必须指向本次 user message"
+      });
+    }
+    if (
+      response.assistant_message.sequence !== response.user_message.sequence + 1 ||
+      response.assistant_message.sequence !== response.side_thread_revision * 2
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["side_thread_revision"],
+        message: "旁路响应 sequence 必须对应发布后的 side_thread_revision"
+      });
+    }
+  });
+export type DirectorSideMessageCreateResponse = z.infer<typeof DirectorSideMessageCreateResponseSchema>;

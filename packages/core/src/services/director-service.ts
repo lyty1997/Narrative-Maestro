@@ -71,6 +71,7 @@ import { computeRequestHash } from "./request-hash.ts";
 import type { ToolRegistry } from "./tool-registry.ts";
 
 const DIRECTOR_TASK_KIND = "director_inspiration" as const;
+export type DirectorGatewayTaskKind = "director_inspiration" | "director_side_query";
 const DIRECTOR_IDEMPOTENCY_TTL_MS = 15 * 60 * 1_000;
 const DIRECTOR_EVENT_READ_LIMIT = 10_000;
 const DIRECTOR_TASK_EVENT_READ_LIMIT = 256;
@@ -199,7 +200,7 @@ export interface DirectorGatewayFailureAttempt {
 }
 
 export interface DirectorLlmGatewayPort {
-  planCall(input: { readonly taskKind: typeof DIRECTOR_TASK_KIND }): DirectorGatewayBudgetPlan;
+  planCall(input: { readonly taskKind: DirectorGatewayTaskKind }): DirectorGatewayBudgetPlan;
   callStream(
     meterContext: {
       readonly tenantId: string;
@@ -209,7 +210,7 @@ export interface DirectorLlmGatewayPort {
     },
     request: {
       readonly taskId: UUIDv7;
-      readonly taskKind: typeof DIRECTOR_TASK_KIND;
+      readonly taskKind: DirectorGatewayTaskKind;
       readonly model?: string;
       readonly messages: AssembledContext["messages"];
       readonly inputTokensEstimate: number;

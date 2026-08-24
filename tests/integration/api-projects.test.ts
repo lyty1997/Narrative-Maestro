@@ -30,6 +30,7 @@ import type {
 } from "@narrative-maestro/core";
 
 import { createApp } from "../../apps/api/src/app.ts";
+import { createUnexpectedDirectorSideService } from "../helpers/director-side-service.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
 
 const TS = new Date("2026-06-14T00:00:00.000Z");
@@ -206,6 +207,7 @@ function buildApp(
       advanceStage: reject,
       close: () => Promise.resolve()
     },
+    directorSideService: createUnexpectedDirectorSideService(),
     writerGenerationService: { startGeneration: reject, close: () => Promise.resolve() },
     config
   });

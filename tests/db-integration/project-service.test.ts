@@ -52,6 +52,7 @@ import type { OperationType } from "@narrative-maestro/shared";
 import { createUuidV7 } from "@narrative-maestro/shared";
 
 import { createApp } from "../../apps/api/src/app.ts";
+import { createUnexpectedDirectorSideService } from "../helpers/director-side-service.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
 
 let client: DbClient;
@@ -192,6 +193,7 @@ function createProjectApi(ctx: TenantContext) {
       advanceStage: reject,
       close: () => Promise.resolve()
     },
+    directorSideService: createUnexpectedDirectorSideService(),
     writerGenerationService: { startGeneration: reject, close: () => Promise.resolve() },
     config: loadAppConfig({ NODE_ENV: "test" })
   });

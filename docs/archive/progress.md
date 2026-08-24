@@ -3774,3 +3774,28 @@ protocol failure；epoch 后检查失败会以 owner-token Lua CAS 尽力释放�
 全矩阵 15 files / 238 tests 通过；真实 Valkey 2 files / 10 tests 通过。新增回归覆盖 live/frozen provider 错误等价、输出
 安全与 fence 后 terminal audit、NUL 只计量一次、epoch orphan cleanup、project 复合谓词及 cursor ABI。`pnpm verify`
 全绿（41 files passed + 1 skipped；485 tests passed + 1 skipped，skip 为真实 DeepSeek key smoke）。
+
+### 2026-08-24 | #137 Director 隔离旁路线程本地实现与完整补测
+
+**后端闭环**：shared 已落地严格 sync 的 side thread / message DTO 与稳定错误 ABI；API 提供 project-scoped
+PUT/GET/POST/DELETE，继续执行认证、CSRF 与 L1，但不要求或写入 PG `Idempotency-Key`。Core 新增唯一主会话 anchor
+只读解析、冻结快照 Context、Valkey meta/state/open/lease Store、独立可续租 side lease、脱敏 task/LLM audit 与
+DirectorSideService。问答正文和 active input 只存在 Valkey；30 分钟 idle / 2 小时 hard TTL、8 logical messages、每条 3
+attempt、8 组 pair 均由 Lua 原子维护。最终发布同时复核 owner token、task、expected revision 和完整 message envelope；关闭
+先清正文与 lease，迟到 provider 只能补齐真实 usage/audit，不能发布或写主 conversation。
+
+**并发、隔离与补测**：真实 PG + Valkey barrier 证明主 turn provider 悬挂时旁路可独立完成，既不取消、插队或写入主线；
+主线随后追加及显式推进到 OUTLINE 后，同一 side 仍只装配创建时冻结的 anchor，reference bytes/hash 不漂移。伪造
+`workflow.transition` 形状只作为文本，显式推进前项目保持 INSPIRATION。随机、未提交、跨 project/tenant、别项目 Director
+reply 与 side message anchor 均统一 fail-loud；第二 side、side-of-side、side 内并发和篡改 pair envelope 均无半成品。
+本轮额外补齐 success replay / same-ID conflict、输入安全 failed-final 冻结、输出安全 terminal audit、retryable attempt 新 task
+与 attempt_no、L1 不重扫、idle 强制到期、Valkey 全量丢失及固定上限反例；同时移除会在固定绝对时间到点后随机失败的 TTL
+测试写法，全部改为相对时间。
+
+**本地验收证据**：Director side DTO/Context/lease/API 定向 4 files / 16 tests 通过；真实 Valkey 全矩阵 3 files / 15 tests
+通过；真实 PostgreSQL/Gitea 全矩阵 16 files / 245 tests 通过；`pnpm build` 通过；`NODE_ENV=development pnpm test:runtime`
+smoke 通过（API 12/12、Web 8/8，零失败）；`pnpm verify` 全绿（44 files passed + 1 skipped；498 tests passed + 1
+skipped，skip 为真实 DeepSeek key smoke）。`git diff --check` 与最终工作区复核继续作为提交前门禁。
+本地 `.env` 未显式设置 `NODE_ENV` 时 runtime 首跑按 #13 正确 fail-fast，测试进程补充既有必填值后通过，未修改用户私有
+配置。当前实现仍未提交/推送，尚无包含本 diff 的目标分支 CI 证据；因此 M1.B.03b 继续标 `[→]`，#137 保持 open，不能把
+本地通过冒充远程关闭条件。

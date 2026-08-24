@@ -14,6 +14,7 @@ import type {
   AuthService,
   ChapterService,
   DirectorService,
+  DirectorSideService,
   ProjectService,
   RuleService,
   WriterGenerationService
@@ -38,6 +39,7 @@ export interface AppDeps {
   readonly chapterService: ChapterService;
   readonly ruleService: RuleService;
   readonly directorService: DirectorService;
+  readonly directorSideService: DirectorSideService;
   readonly writerGenerationService: WriterGenerationService;
   readonly config: Readonly<AppConfig>;
 }

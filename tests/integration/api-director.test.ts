@@ -20,6 +20,7 @@ import type {
 } from "@narrative-maestro/core";
 
 import { createApp } from "../../apps/api/src/app.ts";
+import { createUnexpectedDirectorSideService } from "../helpers/director-side-service.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
 
 const IDS = {
@@ -143,6 +144,7 @@ function buildApp(overrides: Partial<DirectorService> = {}) {
     chapterService,
     ruleService,
     directorService,
+    directorSideService: createUnexpectedDirectorSideService(),
     writerGenerationService: { startGeneration: reject, close: () => Promise.resolve() },
     config: loadAppConfig({ NODE_ENV: "test" })
   });

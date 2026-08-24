@@ -10,6 +10,10 @@ import {
   DirectorMessageCreateRequestSchema,
   DirectorMessageCreateResponseSchema,
   DirectorMessageResourceSchema,
+  DirectorSideMessageCreateRequestSchema,
+  DirectorSideMessageCreateResponseSchema,
+  DirectorSideThreadCreateRequestSchema,
+  DirectorSideThreadResourceSchema,
   StageAdvanceRequestSchema
 } from "@narrative-maestro/shared";
 
@@ -102,5 +106,61 @@ describe("Director wire schemas", () => {
     expect(StageAdvanceRequestSchema.safeParse({ ...valid, user_decision_id: undefined }).success).toBe(
       false
     );
+  });
+
+  it("旁路创建/消息请求严格限制公开字段并固定 sync", () => {
+    expect(DirectorSideThreadCreateRequestSchema.parse({ anchor_message_id: IDS.userMessage })).toEqual({
+      anchor_message_id: IDS.userMessage
+    });
+    expect(
+      DirectorSideThreadCreateRequestSchema.safeParse({
+        anchor_message_id: IDS.userMessage,
+        conversation_id: IDS.task
+      }).success
+    ).toBe(false);
+    const message = {
+      client_message_id: IDS.userMessage,
+      content: "  解释这个目标  ",
+      response_mode: "sync"
+    } as const;
+    expect(DirectorSideMessageCreateRequestSchema.parse(message).content).toBe("解释这个目标");
+    expect(
+      DirectorSideMessageCreateRequestSchema.safeParse({ ...message, response_mode: "stream" }).success
+    ).toBe(false);
+  });
+
+  it("旁路资源只接受连续完整 pair，并强制 revision 与消息数一致", () => {
+    const pair = responseFixture();
+    const resource = {
+      id: IDS.decision,
+      project_id: IDS.task,
+      anchor: { message_id: IDS.directorMessage, sequence: 2 },
+      revision: 1,
+      status: "open",
+      messages: [pair.user_message, pair.assistant_message],
+      active_turn: null,
+      created_at: "2026-08-23T00:00:00.000Z",
+      expires_at: "2026-08-23T00:30:00.000Z"
+    } as const;
+    expect(DirectorSideThreadResourceSchema.parse(resource)).toEqual(resource);
+    expect(DirectorSideThreadResourceSchema.safeParse({ ...resource, revision: 0 }).success).toBe(false);
+    expect(
+      DirectorSideThreadResourceSchema.safeParse({
+        ...resource,
+        messages: [pair.assistant_message, pair.user_message]
+      }).success
+    ).toBe(false);
+    const response = {
+      mode: "sync",
+      side_thread_id: IDS.decision,
+      side_thread_revision: 1,
+      user_message: pair.user_message,
+      assistant_message: pair.assistant_message,
+      task_id: IDS.task
+    } as const;
+    expect(DirectorSideMessageCreateResponseSchema.parse(response)).toBeDefined();
+    expect(
+      DirectorSideMessageCreateResponseSchema.safeParse({ ...response, side_thread_revision: 2 }).success
+    ).toBe(false);
   });
 });
