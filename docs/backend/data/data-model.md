@@ -283,16 +283,17 @@ power_systems           # 力量体系
 ```text
 review_reports          # 审核报告落盘
 ├── id (PK)
+├── tenant_id (FK)
 ├── project_id (FK)
 ├── chapter_id (FK)
 ├── reviewed_chapter_revision  # Reviewer 实际读取的 chapters.revision；positive integer
 ├── reviewed_git_ref    # Reviewer 实际读取的正文 git ref；用户决策时校验报告未过期
 ├── conclusion          # pass | proceed_with_issues | must_revise | must_rollback
-├── overall_recommendation
+├── overall_recommendation  # continue | local_revise | rewrite_chapter | rollback_outline
 ├── issues              # jsonb (ReviewIssue[] - 见 reviewer-spec.md §9.1)
-├── cross_chapter_signals  # jsonb
+├── cross_chapter_signals  # jsonb array；M1 textual 可为 []，不伪造 structural 信号
 ├── deleted_at          # timestamptz NULL；soft delete 标记（详见 §5 删除策略）
-├── created_at
+├── created_at          # timestamptz；同章历史与 id 共同稳定排序
 
 graph_pending_patches   # GraphBuilder 的 pending 增量
 ├── id (PK)
@@ -358,6 +359,11 @@ snapshots               # EventStore 按需快照（就近快照 + 后续事件�
 ├── snapshot_version    # int，快照 schema 版本（独立于事件版本演进）
 ├── created_at
 ```
+
+`review_reports` 是审核事实历史，不是可被 wire mapper 或用户决策回写的状态行。数据库只允许
+插入新报告与改变 `deleted_at`；`reviewed_chapter_revision` / `reviewed_git_ref` / conclusion /
+recommendation / issues / signals / `created_at` 一旦插入不可改写。`tenant_id + project_id + chapter_id`
+通过复合外键同时证明归属，不得仅依赖调用方过滤或单列 `chapter_id` 外键阻止同租户串项目。
 
 ### 1.4. 其它支撑表
 
@@ -660,7 +666,7 @@ projects "1" --> "*" story_arcs
 volumes "1" --> "*" rules
 volumes "1" --> "*" chapters
 chapters "1" --> "*" plot_events
-chapters "1" --> "0..1" review_reports
+chapters "1" --> "*" review_reports
 chapters "1" --> "0..1" graph_pending_patches
 story_arcs "1" --> "*" chapters
 event_store "1" <-- "*" snapshots : at_event_id
@@ -716,7 +722,7 @@ event_store "1" <-- "*" event_store : cause_event_id
 | `outlines` | `index(tenant_id, project_id, parent_id, order_index) where deleted_at is null`；`unique(tenant_id, project_id, parent_id, order_index) where deleted_at is null` | 同一父节点下排序不能撞车；同级标题允许重复。 |
 | `volumes` | `unique(tenant_id, project_id, volume_number) where deleted_at is null`；`unique(tenant_id, project_id, id)`（供同项目复合 FK） | 同一项目内卷号唯一；active `volume_number=1` 是项目默认卷。partial unique 索引同时承载默认卷与按卷号查询，不再维护列、顺序和谓词完全相同的普通索引。 |
 | `rules` | `unique(tenant_id, project_id, chapter_number) where deleted_at is null`；`index(tenant_id, project_id, chapter_number, id) where deleted_at is null`；`index(tenant_id, project_id, volume_id, chapter_number, id) where deleted_at is null` | 一章只有一份当前细纲 / 写作规则；两个索引分别支持全项目与按卷的 keyset 列表。 |
-| `chapters` | `unique(tenant_id, project_id, chapter_number)`（**全量、含软删行**，code review #2：chapter_number 永不复用，使按号拼的 git 文件路径稳定、且 rules↔chapter_number 关联不被软删复用号串台）；`index(tenant_id, project_id, status, chapter_number) where deleted_at is null`；`index(tenant_id, project_id, volume_id, chapter_number) where deleted_at is null`；`index(tenant_id, project_id, draft_updated_at desc, id desc) where draft_content_temp is not null and deleted_at is null` | 支持章节号唯一（永不复用）、按状态筛选、卷内排序、恢复未提交草稿。 |
+| `chapters` | `unique(tenant_id, project_id, chapter_number)`（**全量、含软删行**，code review #2：chapter_number 永不复用，使按号拼的 git 文件路径稳定、且 rules↔chapter_number 关联不被软删复用号串台）；`unique(tenant_id, project_id, id)`（供 review report 同项目复合 FK）；`index(tenant_id, project_id, status, chapter_number) where deleted_at is null`；`index(tenant_id, project_id, volume_id, chapter_number) where deleted_at is null`；`index(tenant_id, project_id, draft_updated_at desc, id desc) where draft_content_temp is not null and deleted_at is null` | 支持章节号唯一（永不复用）、按状态筛选、卷内排序、恢复未提交草稿，并从结构上阻止审核报告串接同租户另一项目的章节。 |
 | `characters` / `locations` / `items` / `factions` | `unique(tenant_id, project_id, name) where deleted_at is null`；`index(tenant_id, project_id, name) where deleted_at is null` | 强命名实体在同一项目内不允许同名，降低图谱合并歧义。 |
 | `plotlines` | `index(tenant_id, project_id, type) where deleted_at is null` | 叙事线按类型筛选，不按名称唯一。 |
 | `world_rules` / `power_systems` | `index(tenant_id, project_id, name) where deleted_at is null`；是否唯一由具体字段语义决定 | 世界规则和力量体系可能需要人工合并或改名，M1 先不强行统一为唯一。 |

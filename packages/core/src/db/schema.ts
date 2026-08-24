@@ -81,6 +81,18 @@ export const idempotencyStatusEnum = pgEnum("idempotency_status", [
   "failed_final"
 ]);
 export const conversationMessageRoleEnum = pgEnum("conversation_message_role", ["user", "director"]);
+export const reviewConclusionEnum = pgEnum("review_conclusion", [
+  "pass",
+  "proceed_with_issues",
+  "must_revise",
+  "must_rollback"
+]);
+export const reviewOverallRecommendationEnum = pgEnum("review_overall_recommendation", [
+  "continue",
+  "local_revise",
+  "rewrite_chapter",
+  "rollback_outline"
+]);
 
 // ── 表（仅 core Repository 触及的认证 + 业务表）──
 
@@ -282,6 +294,30 @@ export const chapterVersions = pgTable("chapter_versions", {
     .notNull()
     .references(() => users.id),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+});
+
+export const reviewReports = pgTable("review_reports", {
+  id: uuid("id").primaryKey(),
+  tenantId: uuid("tenant_id")
+    .notNull()
+    .references(() => tenants.id, { onDelete: "restrict" }),
+  projectId: uuid("project_id")
+    .notNull()
+    .references(() => projects.id, { onDelete: "restrict" }),
+  chapterId: uuid("chapter_id")
+    .notNull()
+    .references(() => chapters.id, { onDelete: "restrict" }),
+  reviewedChapterRevision: integer("reviewed_chapter_revision").notNull(),
+  reviewedGitRef: text("reviewed_git_ref").notNull(),
+  conclusion: reviewConclusionEnum("conclusion").notNull(),
+  overallRecommendation: reviewOverallRecommendationEnum("overall_recommendation").notNull(),
+  // JSONB 列故意保持 unknown：Repository 读写都必须经 ReviewReportRecordSchema 收窄，
+  // 不把 Drizzle 的编译期 $type 误当成运行时持久化边界。
+  issues: jsonb("issues").$type<unknown>().notNull().default([]),
+  crossChapterSignals: jsonb("cross_chapter_signals").$type<unknown>().notNull().default([]),
+  deletedAt: timestamp("deleted_at", { withTimezone: true }),
+  // 新表直接限定毫秒精度，与 JS Date cursor 完全对齐，避免微秒被截断导致 keyset 跳页。
+  createdAt: timestamp("created_at", { withTimezone: true, precision: 3 }).notNull().defaultNow()
 });
 
 export const eventStore = pgTable("event_store", {

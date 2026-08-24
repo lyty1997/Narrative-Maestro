@@ -20,6 +20,7 @@ export type ProjectId = UUIDv7;
 export type ConversationId = UUIDv7;
 export type ConversationMessageId = UUIDv7;
 export type ChapterId = UUIDv7;
+export type ReviewReportId = UUIDv7;
 export type VolumeId = UUIDv7;
 export type RuleId = UUIDv7;
 export type OutlineId = UUIDv7;

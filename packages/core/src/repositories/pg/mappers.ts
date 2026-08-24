@@ -6,17 +6,20 @@
 
 /**
  * 行 → domain record 映射。多数表 Drizzle `$inferSelect` 与 domain record 结构相容，Repository 直接返回行；
- * 仅以下三处「DB 列宽于 domain」需窄化：
+ * 仅以下四类「DB 列宽于 domain」需窄化：
  *   - event_store.actor_type（可空 text） / entity_ref（可空 jsonb）→ domain 要求非空 ActorType / EntityRef
  *   - idempotency_keys.operation_type（text）→ domain OperationType（联合）
  *   - llm_usage_events.task_kind（text）→ domain TaskKind（联合 + 模板字面量）
+ *   - review_reports.issues / cross_chapter_signals（jsonb unknown）→ 严格 internal Reviewer schema
  * 窄化用 zod parse / 类型守卫，不用 `as`。
  */
 import { z } from "zod";
 
 import { OperationTypeSchema, TaskKindSchema } from "@narrative-maestro/shared";
 
-import type { eventStore, idempotencyKeys, llmUsageEvents } from "../../db/schema.ts";
+import type { eventStore, idempotencyKeys, llmUsageEvents, reviewReports } from "../../db/schema.ts";
+import { ReviewReportRecordSchema } from "../../domain/review-report.ts";
+import type { ReviewReportRecord } from "../../domain/review-report.ts";
 import type {
   ActorType,
   EventStoreRecord,
@@ -71,4 +74,9 @@ export function toIdempotencyRecord(row: typeof idempotencyKeys.$inferSelect): I
 
 export function toLlmUsageEventRecord(row: typeof llmUsageEvents.$inferSelect): LlmUsageEventRecord {
   return { ...row, taskKind: TaskKindSchema.parse(row.taskKind) };
+}
+
+/** 读取端与写入端共用同一严格 schema；畸形历史 JSON 响亮失败，不向上层伪装有效报告。 */
+export function toReviewReportRecord(row: typeof reviewReports.$inferSelect): ReviewReportRecord {
+  return ReviewReportRecordSchema.parse(row);
 }

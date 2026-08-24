@@ -25,6 +25,7 @@ import type { ConversationRepository } from "../repositories/conversation-reposi
 import type { EventStoreRepository } from "../repositories/eventstore-repository.ts";
 import type { IdempotencyRepository } from "../repositories/idempotency-repository.ts";
 import type { ProjectRepository } from "../repositories/project-repository.ts";
+import type { ReviewReportRepository } from "../repositories/review-report-repository.ts";
 import type { RuleRepository } from "../repositories/rule-repository.ts";
 import type { TenantRepository } from "../repositories/tenant-repository.ts";
 import type { UsageRepository } from "../repositories/usage-repository.ts";
@@ -42,6 +43,8 @@ export interface TenantDb {
   chapters: ChapterRepository;
   // chapter_versions 台账（A.11）：与 chapters 同租户事务内写，append chapter.published 同事务原子（§7.2）。
   chapterVersions: ChapterVersionRepository;
+  // Reviewer 完整内部报告历史；#130 与事件/章节状态在本 tenant transaction 内原子组合。
+  reviewReports: ReviewReportRepository;
   usage: UsageRepository;
   idempotency: IdempotencyRepository;
   eventStore: EventStoreRepository;

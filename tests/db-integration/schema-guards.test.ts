@@ -31,6 +31,7 @@ import {
   llmUsageEvents,
   projects,
   quotaMonthlyBuckets,
+  reviewReports,
   rules,
   tenantMembers,
   tenants,
@@ -53,6 +54,7 @@ const TABLES: readonly Table[] = [
   eventStore,
   llmUsageEvents,
   quotaMonthlyBuckets,
+  reviewReports,
   idempotencyKeys
 ];
 

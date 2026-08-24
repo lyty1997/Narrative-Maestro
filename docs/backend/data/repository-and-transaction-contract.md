@@ -222,6 +222,7 @@ async function withTenantTransaction<T>(ctx: TenantContext, fn: (tx: TenantDb) =
 interface TenantDb {
   projects: ProjectRepository;
   chapters: ChapterRepository;
+  reviewReports: ReviewReportRepository;
   usage: UsageRepository;
   idempotency: IdempotencyRepository;
   eventStore: EventStoreRepository;
@@ -401,11 +402,41 @@ interface ConversationRepository {
 - user/director 消息、`conversation.message_added` 与 conversation revision/last pointer 必须同事务提交；Repository 不写
   EventStore，但 service 必须在调用它的同一 UoW transaction 追加事件。旁路 transcript 不得调用本 Repository。
 
+### 6.3c ReviewReportRepository
+
+```typescript
+interface ReviewReportRepository {
+  insertReport(input: ReviewReportInsert): Promise<ReviewReportRecord>;
+  findReportById(reportId: ReviewReportId): Promise<ReviewReportRecord | null>;
+  findLatestByChapter(projectId: ProjectId, chapterId: ChapterId): Promise<ReviewReportRecord | null>;
+  listReportsByChapter(
+    projectId: ProjectId,
+    chapterId: ChapterId,
+    input: PageQuery,
+  ): Promise<Page<ReviewReportRecord>>;
+}
+```
+
+- `insertReport` 只接收 `reviewer-spec.md §9.1` 的完整 internal report；关系列在 domain 记录中为 camelCase，
+  `issues` JSONB 内部成员仍原样保留 Reviewer schema 的 snake_case，禁止为了写库重命名或投影丢字段。
+  `crossChapterSignals` 省略时规范化为空数组。写入前必须严格校验 conclusion / recommendation /
+  issue / evidence 形状、dimension 与 layer/round 归属、有限数值与 PostgreSQL 可表示文本；未知字段不得
+  被静默丢弃后落库。读取边界再用同一 schema 校验 JSONB，滚动版本或绕过 Repository 写入的畸形行
+  必须 fail loud，不得伪装成有效报告。
+- 数据库以 review conclusion / recommendation enum、JSONB CHECK、
+  `(tenant_id, project_id)` 与 `(tenant_id, project_id, chapter_id)` 复合外键及 FORCE RLS 做第二层守护。
+  Repository 没有修改报告事实的方法；表级不可变触发器仅放行 `deleted_at` 变化。
+- 所有读取默认排除软删除行。章节历史按 `(created_at DESC, id DESC)` keyset 分页；
+  `findLatestByChapter` 与列表共用 `(tenant_id, project_id, chapter_id, created_at DESC, id DESC)`
+  索引和完全相同的顺序，即使同一事务中多行 `created_at` 相同也不跳页。
+- #133 只提供持久化地基。#130 的 Reviewer application service 必须在同一 tenant transaction 内把
+  `insertReport` 与 `review.report_created` / 任务终态 / 章节状态事件组合提交；Repository 本身不追加事件。
+
 #### keyset 游标健壮性约定（列表 repo 统一，#27）
 
-- **解码翻译**：project / chapter / rule / chapter-version 列表 repo 统一经 `decodeAndParseCursor(cursor, schema)` 解码，把三类「非法游标」翻成 `DomainError('request.invalid_cursor')`（400）而非裸抛：① 字符集合法但内容非 JSON 的串（`JSON.parse` 抛 `SyntaxError`）；② 把 A 列表游标回传 B 列表（跨列表 / 缺字段，zod 校验失败）；③ 形状正确但字段值不满足排序键数据库值域——章节号须是 PG `integer` 范围内正整数；时间戳除 ISO 校验外须排除 PG `timestamptz` 不接受的 year 0000；text 次级键须排除 PG text 不接受的 NUL。若不翻译，前两类及值级校验缺口都可能越过 DomainError/AppError 边界 → 全局 `onError` 吞成 `system.unknown`(500)，把「客户端传坏游标」误报成服务器错误（对齐 `m1-api-contract §1.4/§1.5.1`）。`route-helpers.parsePageQuery` 仅校验 base64url 字符集，不做 JSON / schema 校验，故翻译落在 repo 解码点。
-- **固定 payload 与旧值失效**：四类 repo 都严格校验 `v=1`、对应 `sort` 和完整字段名；project / chapter / version 的历史 shorthand `{u,i}` / `{n}` / `{c,g}` 不兼容双读，统一按缺字段返回 `request.invalid_cursor`。章节 keyset 使用 `(chapter_number ASC, id ASC)`，不能只比较章号而漏掉契约次级键。
-- **时间戳游标毫秒精度**：以 `(updated_at|created_at, 次级键)` 为 keyset 的列表（`listProjects` / `listVersions`），游标时间戳来自 JS `Date.toISOString()`（毫秒精度），而 PG 列存微秒——keyset 行值比较与 ORDER BY **两侧都用 `date_trunc('milliseconds', …)`** 对齐到毫秒，否则同毫秒不同微秒的行（µs > 游标 ms）会被整组判「不小于游标」漏翻（跳页）。`listChapters` 以整数 `chapter_number` 为游标，无此问题。
+- **解码翻译**：project / chapter / rule / chapter-version / review-report 列表 repo 统一经 `decodeAndParseCursor(cursor, schema)` 解码，把三类「非法游标」翻成 `DomainError('request.invalid_cursor')`（400）而非裸抛：① 字符集合法但内容非 JSON 的串（`JSON.parse` 抛 `SyntaxError`）；② 把 A 列表游标回传 B 列表（跨列表 / 缺字段，zod 校验失败）；③ 形状正确但字段值不满足排序键数据库值域——章节号须是 PG `integer` 范围内正整数；时间戳除 ISO 校验外须排除 PG `timestamptz` 不接受的 year 0000；text 次级键须排除 PG text 不接受的 NUL。若不翻译，前两类及值级校验缺口都可能越过 DomainError/AppError 边界 → 全局 `onError` 吞成 `system.unknown`(500)，把「客户端传坏游标」误报成服务器错误（对齐 `m1-api-contract §1.4/§1.5.1`）。`route-helpers.parsePageQuery` 仅校验 base64url 字符集，不做 JSON / schema 校验，故翻译落在 repo 解码点。
+- **固定 payload 与旧值失效**：五类 repo 都严格校验 `v=1`、对应 `sort` 和完整字段名；project / chapter / version 的历史 shorthand `{u,i}` / `{n}` / `{c,g}` 不兼容双读，统一按缺字段返回 `request.invalid_cursor`。章节 keyset 使用 `(chapter_number ASC, id ASC)`，不能只比较章号而漏掉契约次级键。
+- **时间戳游标毫秒精度**：既有 `(updated_at|created_at, 次级键)` 列表（`listProjects` / `listVersions`）的 PG 列存微秒，而游标来自 JS `Date.toISOString()`（毫秒精度），故 keyset 行值比较与 ORDER BY **两侧都用 `date_trunc('milliseconds', …)`** 对齐，避免同毫秒不同微秒的行跳页。`review_reports.created_at` 从建表起固定为 `timestamptz(3)`，可以直接按原列比较并完整利用 `(tenant_id, project_id, chapter_id, created_at DESC, id DESC)` 索引；`listChapters` 以整数 `chapter_number` 为游标，无时间精度问题。
 
 ### 6.4 UsageRepository
 

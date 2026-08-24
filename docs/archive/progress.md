@@ -3870,3 +3870,23 @@ lease 边界把真实 Valkey 命令失败统一包装为 coordination unavailabl
 **本地证据**：定向 unit 4 files / 29 tests、真实 Valkey 3 files / 16 tests、真实 PostgreSQL/Gitea 16 files / 246 tests 通过。
 `pnpm verify` 全绿：35 份 Markdown 引用完整，NUL / format / typecheck / lint 通过，Vitest 46 files / 541 tests 通过，另有
 1 file / 1 test 按既有配置跳过。本轮未改变公开接口、状态机或错误码真相源，改动尚未提交或推送。
+
+### 2026-08-25 | #133 review_reports 持久化地基本地闭环
+
+**数据与不可变边界**：新增 `0009_review_reports` forward/down migration，以 review conclusion /
+recommendation PG enum、完整 ReviewIssue/EvidenceRef JSONB CHECK、project/chapter 复合归属 FK、FORCE RLS 与
+`(tenant_id, project_id, chapter_id, created_at DESC, id DESC)` 索引建立数据库双重守护。报告事实
+插入后不可改写，触发器仅放行 `deleted_at` 变化；`issues` 内部 snake_case 保持 Reviewer schema
+原样，textual 未生成的 `cross_chapter_signals` 明确规范化为空数组。
+
+**Repository 与稳定读取**：Core 新增严格运行时 ReviewReport schema、Drizzle typed mirror 及
+`ReviewReportRepository`，支持创建完整 internal report、按 ID 读取、按章 latest 和
+`(created_at DESC, id DESC)` keyset 历史分页。写入前与读取后共用同一 strict schema；未知字段、
+dimension/layer/round 错位、空/畸形 evidence、NUL 或非 JSON 值均 fail loud，不做 wire 投影或状态回写。
+
+**本地验收证据**：Reviewer schema / enum 定向 2 files / 42 tests 通过；`test-migration-0009.sh`
+在隔离真 PG 完成 up/down/up、FK/CHECK、不可变、RLS 与 EXPLAIN 索引命中；全量
+`pnpm test:db` 17 files / 252 tests 通过，其中新增 5 项覆盖无损往返、同时间戳分页、跨租户/串项目
+反例、非法 conclusion/evidence 和软删除。migration runner、`db:check`、生产 build 与 `pnpm verify`
+均通过（verify：47 files passed + 1 skipped；553 tests passed + 1 skipped）。上述结果是提交前本地证据；本条随
+#133 实现进入 `dev`，远程 CI 成功后才具备关闭证据，不把本地绿冒充远程门禁结果。

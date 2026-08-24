@@ -22,6 +22,7 @@ import {
   CurrencyCodeSchema,
   DraftSubstateSchema,
   GuidanceLevelSchema,
+  InternalReviewConclusionSchema,
   OperationTypeSchema,
   ProjectStatusSchema
 } from "@narrative-maestro/shared";
@@ -37,8 +38,11 @@ import {
   llmCallStatusEnum,
   projectStatusEnum,
   quotaScopeEnum,
+  reviewConclusionEnum,
+  reviewOverallRecommendationEnum,
   tenantRoleEnum
 } from "../../../packages/core/src/db/schema.ts";
+import { ReviewOverallRecommendationSchema } from "../../../packages/core/src/domain/review-report.ts";
 
 // 从 migration SQL 解析 CREATE TYPE <name> AS ENUM ('a','b',...) → name -> 有序取值。
 function parseMigrationEnums(sql: string): Map<string, readonly string[]> {
@@ -101,6 +105,16 @@ const ENUM_CASES = [
     name: "conversation_message_role",
     drizzleValues: conversationMessageRoleEnum.enumValues,
     contractOptions: null
+  },
+  {
+    name: "review_conclusion",
+    drizzleValues: reviewConclusionEnum.enumValues,
+    contractOptions: InternalReviewConclusionSchema.options
+  },
+  {
+    name: "review_overall_recommendation",
+    drizzleValues: reviewOverallRecommendationEnum.enumValues,
+    contractOptions: ReviewOverallRecommendationSchema.options
   }
 ] as const;
 
