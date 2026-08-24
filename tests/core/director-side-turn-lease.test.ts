@@ -9,6 +9,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DIRECTOR_SIDE_TURN_LEASE_RENEW_INTERVAL_MS,
   DIRECTOR_SIDE_TURN_LEASE_TTL_MS,
+  DirectorSideTurnLeaseContractError,
+  DirectorSideTurnLeaseUnavailableError,
   createDirectorSideTurnLeaseService,
   type DirectorSideTurnLease,
   type ValkeyClient,
@@ -79,6 +81,23 @@ describe("Director side turn lease", () => {
       String(DIRECTOR_SIDE_TURN_LEASE_TTL_MS)
     ]);
     expect(client.eval.mock.calls[2]?.[1]).toEqual([lease.leaseKey]);
+    await service.close();
+  });
+
+  it("把 owner-check 命令失败翻译为协调依赖不可用，并保留 Lua 契约错误", async () => {
+    const client = new FakeValkey();
+    const service = createDirectorSideTurnLeaseService({ client });
+    const commandError = new Error("EVAL socket timeout");
+    client.eval.mockRejectedValueOnce(commandError);
+
+    await expect(service.isOwner(lease)).rejects.toMatchObject({
+      name: "DirectorSideTurnLeaseUnavailableError",
+      cause: commandError
+    });
+    client.eval.mockResolvedValueOnce("invalid-reply");
+    await expect(service.isOwner(lease)).rejects.toBeInstanceOf(DirectorSideTurnLeaseContractError);
+    client.eval.mockRejectedValueOnce(commandError);
+    await expect(service.release(lease)).rejects.toBeInstanceOf(DirectorSideTurnLeaseUnavailableError);
     await service.close();
   });
 

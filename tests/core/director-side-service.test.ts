@@ -593,6 +593,29 @@ describe("DirectorSideService 收敛边界", () => {
     await service.close();
   });
 
+  it("线程继续推进后重放较早的成功 operation，revision 仍来自原始消息对", async () => {
+    const f = fixture();
+    const state = memoryStore(f);
+    const leases = leaseHarness();
+    const service = createDirectorSideService(dependencies(f, state.store, leases.service));
+    const firstCommand = messageCommand(f);
+
+    const first = await service.createMessage(f.ctx, requestContext(), firstCommand);
+    await expect(service.createMessage(f.ctx, requestContext(), messageCommand(f))).resolves.toMatchObject({
+      sideThreadRevision: 2
+    });
+    const replayed = await service.createMessage(f.ctx, requestContext(), firstCommand);
+
+    expect(replayed).toMatchObject({
+      sideThreadRevision: 1,
+      taskId: first.taskId,
+      userMessage: { sequence: 1 },
+      assistantMessage: { sequence: 2 }
+    });
+    expect(state.publishCalls()).toBe(2);
+    await service.close();
+  });
+
   it("在 terminal audit 与 Store settlement 完成前保持旁路租约", async () => {
     const f = fixture();
     const state = memoryStore(f);
@@ -652,7 +675,7 @@ describe("DirectorSideService 收敛边界", () => {
     await service.close();
   });
 
-  it("对账已提交但响应丢失的 Store 发布，不降级为失败或重复调用 provider", async () => {
+  it("对账已提交但响应丢失且线程已推进的 Store 发布，以原始 pair 恢复 revision", async () => {
     const f = fixture();
     const state = memoryStore(f);
     const leases = leaseHarness();
@@ -662,7 +685,58 @@ describe("DirectorSideService 收敛边界", () => {
       async publish(input) {
         publishResponses += 1;
         const result = await state.store.publish(input);
-        if (publishResponses === 1) throw new DirectorSideStoreUnavailableError("发布已提交但响应丢失");
+        if (publishResponses === 1) {
+          const nextClientMessageId = createUuidV7();
+          const nextTaskId = createUuidV7();
+          const nextDirectorMessageId = createUuidV7();
+          const advanced = await state.store.beginAttempt({
+            tenantId: f.ctx.tenantId,
+            ownerUserId: f.ctx.userId,
+            projectId: f.project.id,
+            conversationId: f.conversation.id,
+            sideThreadId: f.thread.id,
+            clientMessageId: nextClientMessageId,
+            requestHash: "f".repeat(64),
+            content: "并发推进的后一条旁路问题",
+            taskId: nextTaskId,
+            directorMessageId: nextDirectorMessageId,
+            ownerToken: createUuidV7(),
+            expectedRevision: 1,
+            now: new Date(),
+            hardExpiresAt: f.thread.hardExpiresAt
+          });
+          if (advanced.kind !== "started") throw new Error("测试后一 turn 应 claim 成功");
+          await state.store.publish({
+            tenantId: f.ctx.tenantId,
+            ownerUserId: f.ctx.userId,
+            projectId: f.project.id,
+            conversationId: f.conversation.id,
+            sideThreadId: f.thread.id,
+            lease: advanced.lease,
+            userMessage: {
+              id: nextClientMessageId,
+              sequence: 3,
+              role: "user",
+              content: "并发推进的后一条旁路问题",
+              clientMessageId: nextClientMessageId,
+              taskId: nextTaskId,
+              replyToMessageId: null,
+              createdAt: new Date()
+            },
+            assistantMessage: {
+              id: nextDirectorMessageId,
+              sequence: 4,
+              role: "director",
+              content: "后一条旁路回答",
+              clientMessageId: null,
+              taskId: nextTaskId,
+              replyToMessageId: nextClientMessageId,
+              createdAt: new Date()
+            },
+            now: new Date()
+          });
+          throw new DirectorSideStoreUnavailableError("发布已提交但响应丢失");
+        }
         return result;
       }
     };
@@ -676,10 +750,63 @@ describe("DirectorSideService 收敛边界", () => {
     await expect(service.createMessage(f.ctx, requestContext(), messageCommand(f))).resolves.toMatchObject({
       sideThreadRevision: 1
     });
-    expect(publishResponses).toBe(2);
+    expect(publishResponses).toBe(1);
+    expect(state.snapshot().revision).toBe(2);
     expect(gatewayCall).toHaveBeenCalledTimes(1);
     expect(taskFailed).not.toHaveBeenCalled();
     expect(state.settleCalls()).toBe(0);
+    await service.close();
+  });
+
+  it("发布重试前重新检查 close 取消与 owner，不再发起第二次 EVAL", async () => {
+    const f = fixture();
+    const state = memoryStore(f);
+    const leases = leaseHarness();
+    let signalFirstPublish: () => void = () => undefined;
+    const firstPublish = new Promise<void>((resolve) => {
+      signalFirstPublish = resolve;
+    });
+    const publish = vi.fn<DirectorSideThreadStore["publish"]>(() => {
+      signalFirstPublish();
+      return Promise.reject(new DirectorSideStoreUnavailableError("publish EVAL 响应未知"));
+    });
+    const service = createDirectorSideService(
+      dependencies(f, { ...state.store, publish }, leases.service, {
+        onBackgroundError: () => undefined
+      })
+    );
+    const pending = service.createMessage(f.ctx, requestContext(), messageCommand(f));
+    await firstPublish;
+    await service.closeThread(f.ctx, f.project.id, f.thread.id);
+
+    await expect(pending).rejects.toMatchObject({ code: "director.side_thread_not_found" });
+    expect(publish).toHaveBeenCalledTimes(1);
+    await service.close();
+  });
+
+  it("owner-check 在途期间发生 close 时，返回后再次检查取消状态且不发布", async () => {
+    const f = fixture();
+    const state = memoryStore(f);
+    const leases = leaseHarness();
+    const ownerCheckBarrier = barrier();
+    let ownerChecks = 0;
+    const leaseService: DirectorSideTurnLeaseService = {
+      ...leases.service,
+      isOwner: async () => {
+        ownerChecks += 1;
+        if (ownerChecks === 4) await ownerCheckBarrier.wait();
+        return true;
+      }
+    };
+    const publish = vi.fn<DirectorSideThreadStore["publish"]>((input) => state.store.publish(input));
+    const service = createDirectorSideService(dependencies(f, { ...state.store, publish }, leaseService));
+    const pending = service.createMessage(f.ctx, requestContext(), messageCommand(f));
+    await ownerCheckBarrier.entered;
+    await service.closeThread(f.ctx, f.project.id, f.thread.id);
+    ownerCheckBarrier.release();
+
+    await expect(pending).rejects.toMatchObject({ code: "director.side_thread_not_found" });
+    expect(publish).not.toHaveBeenCalled();
     await service.close();
   });
 

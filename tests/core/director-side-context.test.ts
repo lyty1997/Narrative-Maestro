@@ -153,6 +153,24 @@ const request = {
 };
 
 describe("Director side Context", () => {
+  it("anchor snapshot hash 只包含固定六字段，不受 identity 与 created_at 影响", () => {
+    const changedEnvelopeMetadata = mainMessages.map((message) => ({
+      ...message,
+      tenantId: IDS.user,
+      projectId: IDS.side,
+      conversationId: IDS.owner,
+      createdAt: new Date(message.createdAt.getTime() + 86_400_000)
+    }));
+    const changedContent = mainMessages.map((message, index) =>
+      index === 0 ? { ...message, content: `${message.content}（变化）` } : message
+    );
+
+    expect(directorAnchorSnapshotHash(changedEnvelopeMetadata)).toBe(
+      directorAnchorSnapshotHash(mainMessages)
+    );
+    expect(directorAnchorSnapshotHash(changedContent)).not.toBe(directorAnchorSnapshotHash(mainMessages));
+  });
+
   it("把主历史标成 reference，在硬边界后只执行当前旁路问题", async () => {
     const assembled = await orchestrator().assemble(ctx, request);
     expect(assembled.metadata.sourceSnapshot).toEqual({

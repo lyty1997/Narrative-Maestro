@@ -80,8 +80,8 @@ export class DirectorMainTurnLeaseServiceClosedError extends Error {
 }
 
 export class DirectorMainTurnLeaseUnavailableError extends Error {
-  constructor(message: string) {
-    super(message);
+  constructor(message: string, cause?: unknown) {
+    super(message, cause === undefined ? undefined : { cause });
     this.name = "DirectorMainTurnLeaseUnavailableError";
   }
 }
@@ -159,7 +159,15 @@ export function createDirectorMainTurnLeaseService(
     lease: Readonly<DirectorMainTurnLease>,
     args: readonly string[] = []
   ): Promise<boolean> => {
-    const reply = await deps.client.eval(script, [lease.key], [lease.ownerToken, ...args]);
+    let reply: unknown;
+    try {
+      reply = await deps.client.eval(script, [lease.key], [lease.ownerToken, ...args]);
+    } catch (cause) {
+      throw new DirectorMainTurnLeaseUnavailableError(
+        `Director main turn Valkey ${operation} 命令失败`,
+        cause
+      );
+    }
     return scriptBoolean(reply, operation);
   };
 
@@ -173,7 +181,12 @@ export function createDirectorMainTurnLeaseService(
       const ownerToken = createOwnerToken();
       requireOwnerToken(ownerToken);
       const connectionEpoch = deps.client.connectionEpoch;
-      const acquired = await deps.client.setNxPx(key, ownerToken, DIRECTOR_MAIN_TURN_LEASE_TTL_MS);
+      let acquired: boolean;
+      try {
+        acquired = await deps.client.setNxPx(key, ownerToken, DIRECTOR_MAIN_TURN_LEASE_TTL_MS);
+      } catch (cause) {
+        throw new DirectorMainTurnLeaseUnavailableError("Director main turn Valkey acquire 命令失败", cause);
+      }
       if (!acquired) return { acquired: false };
       const lease: DirectorMainTurnLease = {
         tenantId,

@@ -149,11 +149,19 @@ export function createDirectorSideTurnLeaseService(
     lease: Readonly<DirectorSideTurnLease>,
     args: readonly string[] = []
   ): Promise<boolean> => {
-    const reply = await deps.client.eval(
-      script,
-      [lease.metaKey, lease.stateKey, lease.leaseKey],
-      [lease.ownerToken, lease.taskId, String(lease.expectedRevision), ...args]
-    );
+    let reply: unknown;
+    try {
+      reply = await deps.client.eval(
+        script,
+        [lease.metaKey, lease.stateKey, lease.leaseKey],
+        [lease.ownerToken, lease.taskId, String(lease.expectedRevision), ...args]
+      );
+    } catch (cause) {
+      throw new DirectorSideTurnLeaseUnavailableError(
+        `Director side turn Valkey ${operation} 命令失败`,
+        cause
+      );
+    }
     return scriptBoolean(reply, operation);
   };
 
@@ -169,7 +177,12 @@ export function createDirectorSideTurnLeaseService(
       return evalOwner("isOwner", IS_OWNER_SCRIPT, lease);
     },
     release: async (lease) => {
-      const reply = await deps.client.eval(RELEASE_SCRIPT, [lease.leaseKey], [lease.ownerToken]);
+      let reply: unknown;
+      try {
+        reply = await deps.client.eval(RELEASE_SCRIPT, [lease.leaseKey], [lease.ownerToken]);
+      } catch (cause) {
+        throw new DirectorSideTurnLeaseUnavailableError("Director side turn Valkey release 命令失败", cause);
+      }
       return scriptBoolean(reply, "release");
     },
     startRenewal: (lease) => {

@@ -3854,3 +3854,19 @@ Gateway 返回后立即冻结 usage evidence。Side Context 改为 hidden user b
 阶段后创建 replay、Store 错误映射、blocked-freeze race、Gateway evidence 与 anchor 完整 task group。最终仓库级门禁见本次
 `pnpm verify` 全绿：35 份 Markdown 引用完整，NUL / format / typecheck / lint 通过，Vitest 46 files / 535 tests 通过，另有
 1 file / 1 test 按既有配置跳过。当前改动尚未提交或推送。
+
+### 2026-08-24 | Director 旁路 replay、publish fencing 与固定 ABI 再收口
+
+**复核结论**：后续 review 的 6 条均属实，无误报。较早 successful operation 会错误借用线程最新 revision；完成审计后的
+publish 重试没有在每次新 EVAL 前复核取消与 owner；主/旁路 lease 命令异常会泄漏为 `system.unknown`。anchor hash 还纳入了
+契约明确排除的 identity / `created_at`，L1 blocked freeze 则错误续期 idle deadline。
+
+**修复与取舍**：成功响应统一从持久消息对的 sequence 还原发布时 revision，允许线程后续推进而不破坏旧请求 replay。上一轮
+为避免“Valkey 已提交但回包丢失”而加入 publish 重试，本轮保留该收敛目标，但改为每轮先查 operation ledger：已提交直接恢复，
+未提交才在取消状态与 owner 双重 re-fence 后发起新 EVAL；`isOwner` 的 await 前后都检查本机取消，避免检查期间 close 的窗口。
+lease 边界把真实 Valkey 命令失败统一包装为 coordination unavailable，同时保留 Lua reply contract error。anchor hash 严格只含
+六个固定字段；blocked freeze 使用 `SET ... KEEPTTL`，只记录冻结错误，不改活动时间或 state/open 绝对到期。
+
+**本地证据**：定向 unit 4 files / 29 tests、真实 Valkey 3 files / 16 tests、真实 PostgreSQL/Gitea 16 files / 246 tests 通过。
+`pnpm verify` 全绿：35 份 Markdown 引用完整，NUL / format / typecheck / lint 通过，Vitest 46 files / 541 tests 通过，另有
+1 file / 1 test 按既有配置跳过。本轮未改变公开接口、状态机或错误码真相源，改动尚未提交或推送。

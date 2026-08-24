@@ -10,6 +10,8 @@ import {
   DIRECTOR_MAIN_TURN_LEASE_RENEW_INTERVAL_MS,
   DIRECTOR_MAIN_TURN_LEASE_TTL_MS,
   DirectorLeaseRenewalAlreadyStartedError,
+  DirectorMainTurnLeaseContractError,
+  DirectorMainTurnLeaseUnavailableError,
   createDirectorMainTurnLeaseService
 } from "@narrative-maestro/core";
 import type { DirectorMainTurnLease, ValkeyClient, ValkeyUnavailableListener } from "@narrative-maestro/core";
@@ -131,6 +133,30 @@ describe("Director main turn lease", () => {
     expect(client.eval.mock.calls[0]?.[0]).toContain("DEL");
     expect(client.eval.mock.calls[0]?.[1]).toEqual([`nm:v1:lease:director-main:${TENANT}:${CONVERSATION}`]);
     expect(client.eval.mock.calls[0]?.[2]).toEqual([OWNER]);
+    await service.close();
+  });
+
+  it("把 readiness 检查后的 Valkey 命令失败统一翻译为协调依赖不可用", async () => {
+    const client = new FakeValkeyClient();
+    const commandError = new Error("SET NX socket timeout");
+    client.setNxPx.mockRejectedValueOnce(commandError);
+    const service = createDirectorMainTurnLeaseService({ client, createOwnerToken: () => OWNER });
+
+    await expect(service.acquire(TENANT, CONVERSATION)).rejects.toMatchObject({
+      name: "DirectorMainTurnLeaseUnavailableError",
+      cause: commandError
+    });
+    await expect(service.acquire(TENANT, CONVERSATION)).resolves.toMatchObject({ acquired: true });
+    client.eval.mockRejectedValueOnce(commandError);
+    const acquiredLease = await service.acquire(TENANT, OTHER_CONVERSATION);
+    if (!acquiredLease.acquired) throw new Error("测试租约应成功");
+    await expect(service.isOwner(acquiredLease.lease)).rejects.toBeInstanceOf(
+      DirectorMainTurnLeaseUnavailableError
+    );
+    client.eval.mockResolvedValueOnce("invalid-reply");
+    await expect(service.isOwner(acquiredLease.lease)).rejects.toBeInstanceOf(
+      DirectorMainTurnLeaseContractError
+    );
     await service.close();
   });
 

@@ -45,15 +45,11 @@ export function directorAnchorSnapshotHash(messages: readonly ConversationMessag
     canonicalJson(
       messages.map((message) => ({
         id: message.id,
-        tenant_id: message.tenantId,
-        project_id: message.projectId,
-        conversation_id: message.conversationId,
         sequence: message.sequence,
         role: message.role,
-        content: message.content,
         task_id: message.taskId,
         reply_to_message_id: message.replyToMessageId,
-        created_at: message.createdAt.toISOString()
+        content: message.content
       }))
     )
   );

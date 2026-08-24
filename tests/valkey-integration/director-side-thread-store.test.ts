@@ -282,6 +282,48 @@ describe("真实 Valkey：Director side thread store", () => {
     await expect(store.get(lost.identity)).resolves.toEqual({ kind: "not_found" });
   });
 
+  it("L1 blocked operation 只冻结失败，不刷新既有 idle deadline", async () => {
+    const f = fixture();
+    const created = await store.create(f.create);
+    if (created.kind !== "created") throw new Error("fixture create 应成功");
+    const stateKey = `nm:v1:director-side:state:${f.identity.tenantId}:${f.identity.sideThreadId}`;
+    const openKey = `nm:v1:director-side:open:${f.identity.tenantId}:${f.identity.conversationId}`;
+    const stateTtlBefore = integerReply(
+      await client.eval('return redis.call("PTTL", KEYS[1])', [stateKey], [])
+    );
+    const openTtlBefore = integerReply(
+      await client.eval('return redis.call("PTTL", KEYS[1])', [openKey], [])
+    );
+
+    await expect(
+      store.freezeBlocked({
+        ...f.identity,
+        clientMessageId: createUuidV7(),
+        requestHash: "8".repeat(64),
+        failure: {
+          errorCode: "content_safety.blocked",
+          params: { source: "chat_input" }
+        },
+        now: minutesAfter(f.create.now, 29),
+        hardExpiresAt: created.thread.hardExpiresAt
+      })
+    ).resolves.toEqual({ kind: "frozen" });
+
+    const frozen = await store.get(f.identity);
+    if (frozen.kind !== "found") throw new Error("freeze 后线程应仍在原 idle 窗口内");
+    expect(frozen.thread.lastActivityAt).toEqual(created.thread.lastActivityAt);
+    expect(frozen.thread.expiresAt).toEqual(created.thread.expiresAt);
+    const stateTtlAfter = integerReply(
+      await client.eval('return redis.call("PTTL", KEYS[1])', [stateKey], [])
+    );
+    const openTtlAfter = integerReply(await client.eval('return redis.call("PTTL", KEYS[1])', [openKey], []));
+    expect(stateTtlAfter).toBeLessThanOrEqual(stateTtlBefore);
+    expect(stateTtlAfter).toBeGreaterThan(stateTtlBefore - 2_000);
+    expect(openTtlAfter).toBeLessThanOrEqual(openTtlBefore);
+    expect(openTtlAfter).toBeGreaterThan(openTtlBefore - 2_000);
+    await store.closeThread({ ...f.identity, now: minutesAfter(f.create.now, 29, 1) });
+  });
+
   it("固定限制对第 9 个 logical message 与同 message 第 4 次 attempt fail loud", async () => {
     const logical = fixture();
     const logicalCreated = await store.create(logical.create);

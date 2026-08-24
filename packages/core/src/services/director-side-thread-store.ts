@@ -594,12 +594,8 @@ table.insert(state.operations, {
   client_message_id = ARGV[4], request_hash = ARGV[5], attempt_count = 0,
   status = "failed_final", failure = cjson.decode(ARGV[6])
 })
-state.last_activity_at = ARGV[7]
-state.expires_at = ARGV[8]
 local encoded = encode_state(state)
-redis.call("SET", KEYS[2], encoded)
-redis.call("PEXPIREAT", KEYS[2], ARGV[9])
-redis.call("PEXPIREAT", KEYS[3], ARGV[9])
+redis.call("SET", KEYS[2], encoded, "KEEPTTL")
 return {"FROZEN"}
 `.trim();
 
@@ -969,17 +965,13 @@ export function createDirectorSideThreadStore(
     },
 
     async freezeBlocked(input) {
-      const window = refreshWindow(input.now, input.hardExpiresAt);
       const parts = await evaluate(FREEZE_BLOCKED_SCRIPT, sideKeys(input), [
         input.ownerUserId,
         input.projectId,
         input.conversationId,
         input.clientMessageId,
         input.requestHash,
-        JSON.stringify(storedFailure(input.failure)),
-        window.nowIso,
-        window.expiresAt.toISOString(),
-        String(window.expiresAtMs)
+        JSON.stringify(storedFailure(input.failure))
       ]);
       switch (replyCode(parts)) {
         case "FROZEN":

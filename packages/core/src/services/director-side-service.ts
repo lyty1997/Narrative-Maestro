@@ -166,6 +166,22 @@ function sameIds(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((id, index) => id === right[index]);
 }
 
+function sideRevisionForPair(
+  userMessage: Readonly<DirectorSideMessageRecord>,
+  assistantMessage: Readonly<DirectorSideMessageRecord>
+): number {
+  const revision = assistantMessage.sequence / 2;
+  if (
+    userMessage.sequence < 1 ||
+    userMessage.sequence % 2 !== 1 ||
+    assistantMessage.sequence !== userMessage.sequence + 1 ||
+    !Number.isSafeInteger(revision)
+  ) {
+    throw new DirectorSideStoreContractError("Director side succeeded pair 的 sequence 无法还原 revision");
+  }
+  return revision;
+}
+
 function classifyFailure(error: unknown): ClassifiedFailure {
   if (error instanceof ContentSafetyDomainError) {
     return {
@@ -287,7 +303,7 @@ function inspectionReplay(
     case "succeeded":
       return {
         sideThreadId: inspected.thread.id,
-        sideThreadRevision: inspected.thread.revision,
+        sideThreadRevision: sideRevisionForPair(inspected.userMessage, inspected.assistantMessage),
         userMessage: inspected.userMessage,
         assistantMessage: inspected.assistantMessage,
         taskId: inspected.userMessage.taskId
@@ -364,16 +380,21 @@ async function withSideLease<T>(
   let supervisor: DirectorSideLeaseRenewalSupervisor | undefined;
   let watcher: Promise<void> | undefined;
   let loss: Error | null = null;
+  const assertNotCancelled = (): void => {
+    if (loss !== null) throw new DirectorSideLeaseLostError(loss);
+    if (controller.signal.aborted) {
+      const reason: unknown = controller.signal.reason;
+      throw reason instanceof Error ? reason : new DirectorSideLeaseLostError();
+    }
+  };
   const execution: SideExecution = {
     signal: controller.signal,
     loss: () => loss,
     assertActive: async () => {
-      if (loss !== null) throw new DirectorSideLeaseLostError(loss);
-      if (controller.signal.aborted) {
-        const reason: unknown = controller.signal.reason;
-        throw reason instanceof Error ? reason : new DirectorSideLeaseLostError();
-      }
+      assertNotCancelled();
       const owned = await deps.leaseService.isOwner(lease);
+      // isOwner 本身有 await；关闭或续租失权可能在命令期间发生，返回后必须再查本机取消代次。
+      assertNotCancelled();
       if (!owned) {
         loss = new DirectorSideLeaseLostError();
         controller.abort(loss);
@@ -830,11 +851,45 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
           replyToMessageId: command.clientMessageId,
           createdAt: publishTime
         };
+        let publicationAttempted = false;
+        const recoverPublished = async () => {
+          const reconciled = await deps.store.inspectOperation(operationIdentity);
+          if (reconciled.kind === "not_found") throw new DirectorSideClosedDuringTurnError();
+          if (reconciled.kind !== "succeeded") return null;
+          const recoveredRevision = sideRevisionForPair(reconciled.userMessage, reconciled.assistantMessage);
+          if (
+            recoveredRevision !== begun.thread.revision + 1 ||
+            reconciled.thread.revision < recoveredRevision ||
+            reconciled.userMessage.id !== userMessage.id ||
+            reconciled.userMessage.taskId !== taskId ||
+            reconciled.userMessage.content !== userMessage.content ||
+            reconciled.assistantMessage.id !== assistantMessage.id ||
+            reconciled.assistantMessage.taskId !== taskId ||
+            reconciled.assistantMessage.content !== assistantMessage.content
+          ) {
+            throw new DirectorSideStoreContractError(
+              "Director side publish 歧义提交恢复结果与当前 task 不一致"
+            );
+          }
+          return {
+            kind: "published" as const,
+            thread: reconciled.thread,
+            userMessage: reconciled.userMessage,
+            assistantMessage: reconciled.assistantMessage
+          };
+        };
         const published = await retryConvergence(
           deps,
           begun.thread.hardExpiresAt,
           "director_side.store.success_publication_retry",
           async () => {
+            // 上一次 EVAL 可能已提交但丢失响应；先对账，只有确认尚未发布才重新 fencing。
+            if (publicationAttempted) {
+              const recovered = await recoverPublished();
+              if (recovered !== null) return recovered;
+            }
+            await execution.assertActive();
+            publicationAttempted = true;
             const result = await deps.store.publish({
               ...baseIdentity,
               lease: begun.lease,
@@ -846,40 +901,17 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
             if (result.kind === "not_found") throw new DirectorSideClosedDuringTurnError();
 
             // Lua 可能已经提交发布、但连接在返回前中断；fence_miss 后按 operation ledger 对账。
-            const reconciled = await deps.store.inspectOperation(operationIdentity);
-            if (reconciled.kind === "not_found") throw new DirectorSideClosedDuringTurnError();
-            if (reconciled.kind === "succeeded") {
-              if (
-                reconciled.thread.revision !== begun.thread.revision + 1 ||
-                reconciled.userMessage.id !== userMessage.id ||
-                reconciled.userMessage.taskId !== taskId ||
-                reconciled.userMessage.content !== userMessage.content ||
-                reconciled.assistantMessage.id !== assistantMessage.id ||
-                reconciled.assistantMessage.taskId !== taskId ||
-                reconciled.assistantMessage.content !== assistantMessage.content
-              ) {
-                throw new DirectorSideStoreContractError(
-                  "Director side publish 歧义提交恢复结果与当前 task 不一致"
-                );
-              }
-              return {
-                kind: "published" as const,
-                thread: reconciled.thread,
-                userMessage: reconciled.userMessage,
-                assistantMessage: reconciled.assistantMessage
-              };
-            }
+            const recovered = await recoverPublished();
+            if (recovered !== null) return recovered;
             if (execution.loss() !== null) {
               throw new DirectorSideLeaseLostError(execution.loss());
             }
-            throw new DirectorSideStoreContractError(
-              `Director side publish fence_miss 后无法恢复：${reconciled.kind}`
-            );
+            throw new DirectorSideStoreContractError("Director side publish fence_miss 后无法恢复");
           }
         );
         return {
           sideThreadId: command.sideThreadId,
-          sideThreadRevision: published.thread.revision,
+          sideThreadRevision: sideRevisionForPair(published.userMessage, published.assistantMessage),
           userMessage: published.userMessage,
           assistantMessage: published.assistantMessage,
           taskId
