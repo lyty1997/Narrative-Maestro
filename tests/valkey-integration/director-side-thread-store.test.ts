@@ -57,6 +57,7 @@ function fixture() {
       anchorMessageId,
       anchorSequence: 3,
       anchorSnapshotHash: "a".repeat(64),
+      allowCreate: true,
       now
     }
   };
@@ -83,6 +84,13 @@ describe("真实 Valkey：Director side thread store", () => {
     const created = await store.create(f.create);
     expect(created).toMatchObject({ kind: "created", thread: { revision: 0, messages: [] } });
     await expect(store.create(f.create)).resolves.toMatchObject({ kind: "replayed" });
+    await expect(store.create({ ...f.create, allowCreate: false })).resolves.toMatchObject({
+      kind: "replayed"
+    });
+    const blocked = fixture();
+    await expect(store.create({ ...blocked.create, allowCreate: false })).resolves.toEqual({
+      kind: "creation_blocked"
+    });
     await expect(store.create({ ...f.create, anchorMessageId: createUuidV7() })).resolves.toEqual({
       kind: "id_conflict"
     });

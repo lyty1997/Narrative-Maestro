@@ -3835,3 +3835,22 @@ shared 已落地报告 / 决策 schema、两张穷尽映射、fail-closed mapper
 `review.report_not_found / review.report_stale`，并新增 25 条契约断言。Repository、Service 与 HTTP route 仍留给
 #133 / #130 / #135，不在 #131 越界实现。仓库级 `pnpm verify` 全绿：35 份 Markdown 引用完整、NUL / format / typecheck /
 lint 通过，Vitest 45 个文件 / 524 条测试通过，另有 1 个文件 / 1 条测试按既有配置跳过。
+
+### 2026-08-24 | Director 主/旁路 review 并发与幂等缺陷修复
+
+**复核结论**：review 提出的 11 项均可由既有控制流、Valkey 状态机或 EventStore 事务边界触发，未发现误报。主 turn
+会在失败幂等终态落库前释放 owner；旁路存在本机旧执行阻断新 claim、孤儿 terminal check/append 竞态、歧义 audit
+commit 被改写为失败、失败 settlement 提前停续租及关闭后 audit 只尝试一次等窗口。阶段变化后的 PUT replay、pre-claim
+Store 错误翻译、blocked-freeze 重读、post-call Gateway evidence 与 side context 原生角色/完整 task group 也均不符合既定契约。
+
+**修复收敛**：主 turn 现在把失败 CAS、task/LLM 证据与重试保持在续租 owner 内，确认持久终态后才释放。旁路以 Valkey
+claim 为共享真相替换过期本机条目；terminal audit 通过同事务“候选 append 取 stream advisory lock + 对账 + 必要时整体回滚”
+实现并发/歧义 exactly-once；audit、成功发布与失败 Store settlement 均在 hard TTL 内由受管执行重试，显式关闭和 shutdown
+等待 finalizer。创建 Lua 先恢复同 ID 资源再执行新建阶段门禁；错误边界覆盖 claim 前 Store 操作，竞态重读按真实结果分流，
+Gateway 返回后立即冻结 usage evidence。Side Context 改为 hidden user boundary、主历史原生角色和不可拆分的 task/pair 预算选择。
+
+**本地证据**：定向 unit 2 files / 14 tests、真实 PostgreSQL/Gitea 16 files / 246 tests、真实 Valkey 3 files / 15 tests
+均通过；新增回归覆盖租约释放顺序、本机 stale execution、并发 orphan terminal、歧义 completed/publish、关闭 audit finalizer、
+阶段后创建 replay、Store 错误映射、blocked-freeze race、Gateway evidence 与 anchor 完整 task group。最终仓库级门禁见本次
+`pnpm verify` 全绿：35 份 Markdown 引用完整，NUL / format / typecheck / lint 通过，Vitest 46 files / 535 tests 通过，另有
+1 file / 1 test 按既有配置跳过。当前改动尚未提交或推送。

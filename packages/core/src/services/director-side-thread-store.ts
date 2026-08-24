@@ -163,7 +163,7 @@ export interface DirectorSideThreadSnapshot {
 
 export type DirectorSideCreateStoreResult =
   | { readonly kind: "created" | "replayed"; readonly thread: DirectorSideThreadSnapshot }
-  | { readonly kind: "not_found" | "already_open" | "id_conflict" };
+  | { readonly kind: "not_found" | "already_open" | "id_conflict" | "creation_blocked" };
 
 export type DirectorSideGetStoreResult =
   { readonly kind: "found"; readonly thread: DirectorSideThreadSnapshot } | { readonly kind: "not_found" };
@@ -248,6 +248,8 @@ export interface DirectorSideCreateStoreInput extends DirectorSideIdentityInput 
   readonly anchorMessageId: ConversationMessageId;
   readonly anchorSequence: number;
   readonly anchorSnapshotHash: string;
+  /** 为 false 时 Lua 只允许恢复同一已存在资源，禁止新建。 */
+  readonly allowCreate: boolean;
   readonly now: Date;
 }
 
@@ -508,6 +510,8 @@ if meta_raw then
   if meta.status ~= "open" or not state_raw then return {"NOT_FOUND"} end
   return {"REPLAY", meta_raw, state_raw}
 end
+
+if ARGV[12] ~= "1" then return {"CREATION_BLOCKED"} end
 
 local open_raw = redis.call("GET", KEYS[3])
 if open_raw then
@@ -879,7 +883,8 @@ export function createDirectorSideThreadStore(
         String(hardExpiresAt.getTime()),
         JSON.stringify(state),
         String(window.expiresAtMs),
-        pointer
+        pointer,
+        input.allowCreate ? "1" : "0"
       ]);
       switch (replyCode(parts)) {
         case "CREATED":
@@ -892,6 +897,8 @@ export function createDirectorSideThreadStore(
           return { kind: "already_open" };
         case "ID_CONFLICT":
           return { kind: "id_conflict" };
+        case "CREATION_BLOCKED":
+          return { kind: "creation_blocked" };
         default:
           throw new DirectorSideStoreContractError(`create Lua 未知结果：${replyCode(parts)}`);
       }

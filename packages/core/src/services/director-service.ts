@@ -49,6 +49,7 @@ import {
   IdempotencyInProgressError,
   IdempotencyOperationContextError,
   IdempotencyResultProjectionError,
+  IdempotencyStateTransitionError,
   SnapshotSerializationError
 } from "../errors.ts";
 import type { IdempotencyBeginResult } from "../repositories/idempotency-repository.ts";
@@ -76,6 +77,8 @@ const DIRECTOR_IDEMPOTENCY_TTL_MS = 15 * 60 * 1_000;
 const DIRECTOR_EVENT_READ_LIMIT = 10_000;
 const DIRECTOR_TASK_EVENT_READ_LIMIT = 256;
 const MAX_USAGE_EVENT_IDS = 64;
+const DIRECTOR_SETTLEMENT_RETRY_INITIAL_MS = 25;
+const DIRECTOR_SETTLEMENT_RETRY_MAX_MS = 1_000;
 
 const DirectorMessageOperationContextV1Schema = z
   .object({
@@ -986,33 +989,75 @@ async function settleFailure(
   readonly responseBody: unknown;
 } | null> {
   const failure = classifyFailure(originalError);
-  try {
-    const transition = await deps.withTenantTransaction(settlement.ctx, async (tx) => {
-      const input = {
-        id: settlement.recordId,
-        responseStatus: failure.httpStatus,
-        responseBody: failure.responseBody,
-        errorCode: failure.errorCode
-      };
-      const result = failure.final
-        ? await tx.idempotency.markFailedFinal(input)
-        : await tx.idempotency.markFailedRetryable(input);
-      if (result.kind === "marked") {
-        await appendFailureEvidence(tx, deps, settlement, failure, originalError);
-      }
-      return result;
-    });
-    if (transition.kind === "already_succeeded" || transition.kind === "already_failed_final") {
-      return {
-        replayed: true,
-        responseStatus: transition.responseStatus,
-        responseBody: transition.responseBody
-      };
+  const transition = await deps.withTenantTransaction(settlement.ctx, async (tx) => {
+    const input = {
+      id: settlement.recordId,
+      responseStatus: failure.httpStatus,
+      responseBody: failure.responseBody,
+      errorCode: failure.errorCode
+    };
+    const result = failure.final
+      ? await tx.idempotency.markFailedFinal(input)
+      : await tx.idempotency.markFailedRetryable(input);
+    if (result.kind === "marked") {
+      await appendFailureEvidence(tx, deps, settlement, failure, originalError);
     }
-  } catch (markError) {
-    deps.onBackgroundError?.("director.idempotency.mark_failure", markError);
+    return result;
+  });
+  if (transition.kind === "already_succeeded" || transition.kind === "already_failed_final") {
+    return {
+      replayed: true,
+      responseStatus: transition.responseStatus,
+      responseBody: transition.responseBody
+    };
   }
   return null;
+}
+
+async function settleFailureUntilDurable(
+  deps: Readonly<DirectorServiceDeps>,
+  settlement: Readonly<FailureSettlementContext>,
+  originalError: unknown,
+  expiresAt: Date
+): ReturnType<typeof settleFailure> {
+  const maximumElapsedMs = Math.max(0, expiresAt.getTime() - (deps.clock?.now() ?? new Date()).getTime());
+  const startedAt = Date.now();
+  let retryDelayMs = DIRECTOR_SETTLEMENT_RETRY_INITIAL_MS;
+  for (;;) {
+    try {
+      return await settleFailure(deps, settlement, originalError);
+    } catch (markError) {
+      // tx 已提交 failed_retryable 但连接在返回前中断时，重试 CAS 会看到该状态；它已经是本次
+      // processing 之后的持久终态，且失败审计与 CAS 位于同一事务，无需继续占有租约等待过期。
+      if (
+        markError instanceof IdempotencyStateTransitionError &&
+        markError.currentStatus === "failed_retryable"
+      ) {
+        return null;
+      }
+      if (
+        markError instanceof IdempotencyStateTransitionError ||
+        markError instanceof IdempotencyCommittedResultMismatchError ||
+        markError instanceof ContextSourceContractError
+      ) {
+        throw markError;
+      }
+      deps.onBackgroundError?.("director.idempotency.mark_failure", markError);
+      const remainingMs = maximumElapsedMs - (Date.now() - startedAt);
+      if (remainingMs <= 0) {
+        throw new DomainError("system.dependency_unavailable", {
+          params: { dependency: "postgresql" },
+          idempotencyFinal: false,
+          message: "Director 失败终态在幂等窗口内未能持久化",
+          cause: markError
+        });
+      }
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, Math.min(retryDelayMs, remainingMs));
+      });
+      retryDelayMs = Math.min(retryDelayMs * 2, DIRECTOR_SETTLEMENT_RETRY_MAX_MS);
+    }
+  }
 }
 
 interface LeaseExecution {
@@ -1026,34 +1071,37 @@ async function withMainTurnLease<T>(
   deps: Readonly<DirectorServiceDeps>,
   ctx: Readonly<TenantContext>,
   conversationId: ConversationId,
-  fn: (execution: Readonly<LeaseExecution>) => Promise<T>
+  fn: (execution: Readonly<LeaseExecution>) => Promise<T>,
+  onFailure: (failure: unknown) => Promise<T>
 ): Promise<T> {
-  const acquired = await deps.leaseService.acquire(ctx.tenantId, conversationId);
-  if (!acquired.acquired) {
-    throw new DomainError("director.turn_in_progress", {
-      params: { conversation_id: conversationId },
-      idempotencyFinal: false
-    });
-  }
-  const lease = acquired.lease;
+  let lease: DirectorMainTurnLease | undefined;
   let supervisor: DirectorLeaseRenewalSupervisor | undefined;
   let loss: Error | null = null;
   const controller = new AbortController();
   let watcher: Promise<void> | undefined;
   try {
-    supervisor = deps.leaseService.startRenewal(lease);
+    const acquired = await deps.leaseService.acquire(ctx.tenantId, conversationId);
+    if (!acquired.acquired) {
+      throw new DomainError("director.turn_in_progress", {
+        params: { conversation_id: conversationId },
+        idempotencyFinal: false
+      });
+    }
+    const acquiredLease = acquired.lease;
+    lease = acquiredLease;
+    supervisor = deps.leaseService.startRenewal(acquiredLease);
     watcher = supervisor.outcome.then((outcome) => {
       if (outcome.kind === "stopped") return;
       loss = outcome.kind === "dependency_unavailable" ? outcome.error : new DirectorLeaseLostError();
       controller.abort(loss);
     });
     return await fn({
-      lease,
+      lease: acquiredLease,
       signal: controller.signal,
       loss: () => loss,
       assertActive: async () => {
         if (loss !== null) throw new DirectorLeaseLostError(loss);
-        const owned = await deps.leaseService.isOwner(lease);
+        const owned = await deps.leaseService.isOwner(acquiredLease);
         if (!owned) {
           loss = new DirectorLeaseLostError();
           controller.abort(loss);
@@ -1061,13 +1109,18 @@ async function withMainTurnLease<T>(
         }
       }
     });
+  } catch (failure) {
+    // 失败处理仍位于 finally 之前，因此续租与 owner token 会持有到幂等终态持久化。
+    return await onFailure(failure);
   } finally {
     if (supervisor !== undefined) await supervisor.stop();
     if (watcher !== undefined) await watcher;
-    try {
-      await deps.leaseService.release(lease);
-    } catch (releaseError) {
-      deps.onBackgroundError?.("director.lease.release", releaseError);
+    if (lease !== undefined) {
+      try {
+        await deps.leaseService.release(lease);
+      } catch (releaseError) {
+        deps.onBackgroundError?.("director.lease.release", releaseError);
+      }
     }
   }
 }
@@ -1179,6 +1232,45 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
     let failureTaskId: UUIDv7 | undefined;
     let gatewayCompletion: DirectorGatewayCompletionEvidence | undefined;
     const taskStartedAt = begun.record.createdAt;
+    const handleFailure = async (caught: unknown): Promise<IdempotentOutcome<DirectorTurnResult>> => {
+      let failure: unknown = caught;
+      const failedOperation = operation;
+      if (caught instanceof DirectorLeaseLostError && failedOperation !== undefined) {
+        try {
+          const state = await deps.withTenantTransaction(ctx, (tx) =>
+            recoverTurnState(tx, ctx, command, failedOperation)
+          );
+          if (state.kind === "superseded" || state.kind === "success") {
+            failure = new DomainError("director.turn_superseded", {
+              params: {
+                conversation_id: failedOperation.conversation_id,
+                anchor_message_id: failedOperation.user_message_id
+              }
+            });
+          }
+        } catch (recoveryError) {
+          deps.onBackgroundError?.("director.lease_loss.recovery", recoveryError);
+        }
+      }
+      const replay = await settleFailureUntilDurable(
+        deps,
+        {
+          ctx,
+          requestContext,
+          projectId: command.projectId,
+          conversationId: operation?.conversation_id ?? main.conversation.id,
+          recordId,
+          ...(failureTaskId === undefined ? {} : { taskId: failureTaskId }),
+          ...(gatewayCompletion === undefined ? {} : { gatewayCompletion }),
+          taskStartedAt
+        },
+        failure,
+        begun.record.expiresAt
+      );
+      if (replay !== null) return replay;
+      throw surfaceClassifiedFailure(failure);
+    };
+    let leasedOperation: Promise<IdempotentOutcome<DirectorTurnResult>>;
     try {
       const decodedOperation = decodeOperationContext(begun.record.operationContext);
       operation = decodedOperation;
@@ -1228,7 +1320,11 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
           if (!safety.ok) throw new ContentSafetyDomainError("chat_input", safety.blocked_terms);
         }
 
-        return await withMainTurnLease(deps, ctx, operation.conversation_id, async (execution) => {
+        const executeLeasedTurn = (
+          fn: (execution: Readonly<LeaseExecution>) => Promise<IdempotentOutcome<DirectorTurnResult>>
+        ): Promise<IdempotentOutcome<DirectorTurnResult>> =>
+          withMainTurnLease(deps, ctx, operation.conversation_id, fn, handleFailure);
+        leasedOperation = executeLeasedTurn(async (execution) => {
           await execution.assertActive();
           const prepared = await deps.withTenantTransaction(ctx, async (tx) => {
             const currentState = await recoverTurnState(tx, ctx, command, operation);
@@ -1504,42 +1600,10 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
         });
       }
     } catch (caught) {
-      let failure: unknown = caught;
-      const failedOperation = operation;
-      if (caught instanceof DirectorLeaseLostError && failedOperation !== undefined) {
-        try {
-          const state = await deps.withTenantTransaction(ctx, (tx) =>
-            recoverTurnState(tx, ctx, command, failedOperation)
-          );
-          if (state.kind === "superseded" || state.kind === "success") {
-            failure = new DomainError("director.turn_superseded", {
-              params: {
-                conversation_id: failedOperation.conversation_id,
-                anchor_message_id: failedOperation.user_message_id
-              }
-            });
-          }
-        } catch (recoveryError) {
-          deps.onBackgroundError?.("director.lease_loss.recovery", recoveryError);
-        }
-      }
-      const replay = await settleFailure(
-        deps,
-        {
-          ctx,
-          requestContext,
-          projectId: command.projectId,
-          conversationId: operation?.conversation_id ?? main.conversation.id,
-          recordId,
-          ...(failureTaskId === undefined ? {} : { taskId: failureTaskId }),
-          ...(gatewayCompletion === undefined ? {} : { gatewayCompletion }),
-          taskStartedAt
-        },
-        failure
-      );
-      if (replay !== null) return replay;
-      throw surfaceClassifiedFailure(failure);
+      return handleFailure(caught);
     }
+    // 租约内异常已由 withMainTurnLease 在 release 前收敛；此处位于租约前 catch 之外。
+    return leasedOperation;
   };
 
   const executeAdvanceStage = async (
@@ -1569,8 +1633,30 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
     if (immediateReplay !== null) return immediateReplay;
     if (begun.kind !== "started") throw new Error("Stage begin started 收窄失败");
     const recordId = begun.record.id;
+    const handleFailure = async (failure: unknown): Promise<IdempotentOutcome<ProjectRecord>> => {
+      const replay = await settleFailureUntilDurable(
+        deps,
+        {
+          ctx,
+          requestContext,
+          projectId: command.projectId,
+          conversationId: main.conversation.id,
+          recordId,
+          taskStartedAt: begun.record.createdAt
+        },
+        failure,
+        begun.record.expiresAt
+      );
+      if (replay !== null) return replay;
+      throw surfaceClassifiedFailure(failure);
+    };
+    const executeLeasedAdvance = (
+      fn: (execution: Readonly<LeaseExecution>) => Promise<IdempotentOutcome<ProjectRecord>>
+    ): Promise<IdempotentOutcome<ProjectRecord>> =>
+      withMainTurnLease(deps, ctx, main.conversation.id, fn, handleFailure);
+    let leasedOperation: Promise<IdempotentOutcome<ProjectRecord>>;
     try {
-      return await withMainTurnLease(deps, ctx, main.conversation.id, async (execution) => {
+      leasedOperation = executeLeasedAdvance(async (execution) => {
         await execution.assertActive();
         const project = await deps.withTenantTransaction(ctx, async (tx) => {
           const advanced = await tx.conversations.advanceProjectStage({
@@ -1631,21 +1717,10 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
         return { replayed: false, result: project };
       });
     } catch (failure) {
-      const replay = await settleFailure(
-        deps,
-        {
-          ctx,
-          requestContext,
-          projectId: command.projectId,
-          conversationId: main.conversation.id,
-          recordId,
-          taskStartedAt: begun.record.createdAt
-        },
-        failure
-      );
-      if (replay !== null) return replay;
-      throw surfaceClassifiedFailure(failure);
+      return handleFailure(failure);
     }
+    // 与 createMessage 相同：租约内失败由 withMainTurnLease 在 release 前完成 settlement。
+    return leasedOperation;
   };
 
   return {

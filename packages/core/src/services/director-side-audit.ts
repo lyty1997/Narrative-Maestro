@@ -13,12 +13,19 @@ import type {
 
 import type { ProjectId, RequestContext, TenantContext } from "../context.ts";
 import type { TenantDb, WithTenantTransaction } from "../db/transaction.ts";
-import type { LlmUsageEventRecord } from "../domain/records.ts";
+import type { EventStoreRecord, LlmUsageEventRecord } from "../domain/records.ts";
 import { ContextSourceContractError } from "./context-orchestrator.ts";
 import { sha256Hex } from "./content-hash.ts";
 
 const TASK_EVENT_LIMIT = 256;
 const MAX_USAGE_EVENT_IDS = 64;
+
+class DirectorSideAuditReplayRollback extends Error {
+  constructor(readonly result = false) {
+    super("Director side audit 已由先行事务收敛");
+    this.name = "DirectorSideAuditReplayRollback";
+  }
+}
 
 export interface DirectorSideTaskIdentity {
   readonly projectId: ProjectId;
@@ -120,7 +127,7 @@ async function appendCompletion(
   requestContext: Readonly<RequestContext>,
   task: Readonly<DirectorSideTaskIdentity>,
   evidence: Readonly<DirectorSideGatewayCompletionEvidence>
-): Promise<void> {
+): Promise<EventStoreRecord> {
   const usage = await tx.usage.listProjectTaskUsage(task.taskId, task.projectId);
   validateUsage(usage, ctx, task.projectId, task.taskId);
   const usageIds = usage.map((row) => row.id);
@@ -134,7 +141,7 @@ async function appendCompletion(
   ) {
     throw new ContextSourceContractError("Director side Gateway completion 与 usage journal 不一致");
   }
-  await tx.eventStore.append({
+  return tx.eventStore.append({
     tenantId: ctx.tenantId,
     projectId: task.projectId,
     streamId: streamId(task.taskId),
@@ -178,14 +185,14 @@ async function appendGatewayFailure(
   requestContext: Readonly<RequestContext>,
   task: Readonly<DirectorSideTaskIdentity>,
   failure: Readonly<DirectorSideGatewayFailureEvidence>
-): Promise<void> {
+): Promise<EventStoreRecord> {
   const usage = await tx.usage.listProjectTaskUsage(task.taskId, task.projectId);
   validateUsage(usage, ctx, task.projectId, task.taskId);
   const usageIds = usage.map((row) => row.id);
   if (!failure.usageEventIds.every((id) => usageIds.includes(id))) {
     throw new ContextSourceContractError("Director side Gateway failure usage IDs 不一致");
   }
-  await tx.eventStore.append({
+  return tx.eventStore.append({
     tenantId: ctx.tenantId,
     projectId: task.projectId,
     streamId: streamId(task.taskId),
@@ -206,119 +213,303 @@ async function appendGatewayFailure(
   });
 }
 
+function payloadRecord(event: Readonly<EventStoreRecord>): Readonly<Record<string, unknown>> {
+  if (typeof event.payload !== "object" || event.payload === null || Array.isArray(event.payload)) {
+    throw new ContextSourceContractError("Director side task event payload 不是对象");
+  }
+  return Object.fromEntries(Object.entries(event.payload));
+}
+
+function assertTaskEventIdentity(event: Readonly<EventStoreRecord>, taskId: UUIDv7): void {
+  if (event.entityRef.kind !== "agent_task" || event.entityRef.id !== taskId) {
+    throw new ContextSourceContractError("Director side task stream 包含错误 task_id");
+  }
+  if (
+    (event.kind.startsWith("agent.task_") || event.kind.startsWith("llm.")) &&
+    payloadRecord(event)["task_id"] !== taskId
+  ) {
+    throw new ContextSourceContractError("Director side task event payload 包含错误 task_id");
+  }
+}
+
+async function listTaskEvents(tx: TenantDb, taskId: UUIDv7): Promise<readonly EventStoreRecord[]> {
+  const events = await tx.eventStore.list({ streamId: streamId(taskId), limit: TASK_EVENT_LIMIT });
+  if (events.length >= TASK_EVENT_LIMIT) {
+    throw new ContextSourceContractError("Director side task stream 超过审计基数上限");
+  }
+  for (const event of events) assertTaskEventIdentity(event, taskId);
+  return events;
+}
+
+function terminalEvents(events: readonly EventStoreRecord[]): readonly EventStoreRecord[] {
+  return events.filter((event) =>
+    ["agent.task_completed", "agent.task_failed", "agent.task_abandoned"].includes(event.kind)
+  );
+}
+
+function assertSingleStarted(events: readonly EventStoreRecord[]): EventStoreRecord {
+  const started = events.filter((event) => event.kind === "agent.task_started");
+  if (started.length !== 1) {
+    throw new ContextSourceContractError("Director side task_started 事件基数损坏");
+  }
+  const event = started[0];
+  if (event === undefined) throw new ContextSourceContractError("Director side task_started 缺失");
+  return event;
+}
+
+function assertMatchingStarted(
+  event: Readonly<EventStoreRecord>,
+  task: Readonly<DirectorSideTaskIdentity>
+): void {
+  const payload = payloadRecord(event);
+  const invocationValue = payload["invocation"];
+  const invocation =
+    typeof invocationValue === "object" && invocationValue !== null && !Array.isArray(invocationValue)
+      ? Object.fromEntries(Object.entries(invocationValue))
+      : null;
+  if (
+    payload["agent_type"] !== "director" ||
+    payload["task_kind"] !== "director_side_query" ||
+    invocation?.["side_thread_id"] !== task.sideThreadId ||
+    invocation["anchor_message_id"] !== task.anchorMessageId ||
+    invocation["anchor_sequence"] !== task.anchorSequence ||
+    invocation["client_message_id"] !== task.clientMessageId ||
+    invocation["attempt_no"] !== task.attemptNo
+  ) {
+    throw new ContextSourceContractError("Director side task_started 重放身份不一致");
+  }
+}
+
+function assertMatchingFailed(
+  event: Readonly<EventStoreRecord>,
+  input: Readonly<{ readonly errorCode: ErrorCode; readonly retryable: boolean }>
+): void {
+  const payload = payloadRecord(event);
+  if (payload["error_code"] !== input.errorCode || payload["retryable"] !== input.retryable) {
+    throw new ContextSourceContractError("Director side task_failed 重放结果不一致");
+  }
+}
+
+async function swallowReplayRollback(operation: Promise<void>): Promise<void> {
+  try {
+    await operation;
+  } catch (cause) {
+    if (cause instanceof DirectorSideAuditReplayRollback) return;
+    throw cause;
+  }
+}
+
 export function createDirectorSideAuditPort(deps: Readonly<DirectorSideAuditDeps>): DirectorSideAuditPort {
   return {
     taskStarted(ctx, requestContext, task) {
-      return deps.withTenantTransaction(ctx, async (tx) => {
-        await tx.eventStore.append({
-          tenantId: ctx.tenantId,
-          projectId: task.projectId,
-          streamId: streamId(task.taskId),
-          kind: "agent.task_started",
-          kindVersion: 2,
-          actorType: "director",
-          actorId: ctx.userId,
-          entityRef: { kind: "agent_task", id: task.taskId },
-          payload: {
-            task_id: task.taskId,
-            agent_type: "director",
-            task_kind: "director_side_query",
-            invocation: {
-              side_thread_id: task.sideThreadId,
-              anchor_message_id: task.anchorMessageId,
-              anchor_sequence: task.anchorSequence,
-              client_message_id: task.clientMessageId,
-              attempt_no: task.attemptNo
-            }
-          },
-          traceId: requestContext.traceId
-        });
-      });
+      return swallowReplayRollback(
+        deps.withTenantTransaction(ctx, async (tx) => {
+          // append 先拿到 task stream advisory lock；后续检查与本次候选事件在同一事务内串行。
+          const candidate = await tx.eventStore.append({
+            tenantId: ctx.tenantId,
+            projectId: task.projectId,
+            streamId: streamId(task.taskId),
+            kind: "agent.task_started",
+            kindVersion: 2,
+            actorType: "director",
+            actorId: ctx.userId,
+            entityRef: { kind: "agent_task", id: task.taskId },
+            payload: {
+              task_id: task.taskId,
+              agent_type: "director",
+              task_kind: "director_side_query",
+              invocation: {
+                side_thread_id: task.sideThreadId,
+                anchor_message_id: task.anchorMessageId,
+                anchor_sequence: task.anchorSequence,
+                client_message_id: task.clientMessageId,
+                attempt_no: task.attemptNo
+              }
+            },
+            traceId: requestContext.traceId
+          });
+          const events = await listTaskEvents(tx, task.taskId);
+          const priorStarted = events.filter(
+            (event) => event.kind === "agent.task_started" && event.eventId !== candidate.eventId
+          );
+          const terminal = terminalEvents(events);
+          if (priorStarted.length > 1 || terminal.length > 1) {
+            throw new ContextSourceContractError("Director side task_started 事件基数损坏");
+          }
+          const existing = priorStarted[0];
+          if (existing !== undefined) {
+            assertMatchingStarted(existing, task);
+            // 通过回滚撤销本次候选 append，把歧义提交重试收敛为 exactly-once。
+            throw new DirectorSideAuditReplayRollback();
+          }
+          if (terminal.length !== 0) {
+            throw new ContextSourceContractError("Director side task 终态早于 task_started");
+          }
+        })
+      );
     },
 
     taskCompleted(ctx, requestContext, task, evidence, durationMs) {
-      return deps.withTenantTransaction(ctx, async (tx) => {
-        await appendCompletion(tx, ctx, requestContext, task, evidence);
-        await tx.eventStore.append({
-          tenantId: ctx.tenantId,
-          projectId: task.projectId,
-          streamId: streamId(task.taskId),
-          kind: "agent.task_completed",
-          actorType: "director",
-          actorId: ctx.userId,
-          entityRef: { kind: "agent_task", id: task.taskId },
-          payload: { task_id: task.taskId, duration_ms: durationMs },
-          traceId: requestContext.traceId
-        });
-      });
-    },
-
-    taskFailed(ctx, requestContext, task, input) {
-      return deps.withTenantTransaction(ctx, async (tx) => {
-        if (input.gatewayCompletion !== undefined) {
-          await appendCompletion(tx, ctx, requestContext, task, input.gatewayCompletion);
-        }
-        if (input.gatewayFailure !== undefined) {
-          await appendGatewayFailure(tx, ctx, requestContext, task, input.gatewayFailure);
-        }
-        if (input.safetySource !== undefined && input.blockedTerms !== undefined) {
+      return swallowReplayRollback(
+        deps.withTenantTransaction(ctx, async (tx) => {
+          // completion evidence 的 append 先锁住流；若先前事务已提交，本事务整体回滚。
+          await appendCompletion(tx, ctx, requestContext, task, evidence);
+          const events = await listTaskEvents(tx, task.taskId);
+          assertSingleStarted(events);
+          const terminal = terminalEvents(events);
+          if (terminal.length > 1) {
+            throw new ContextSourceContractError("Director side task terminal 事件基数损坏");
+          }
+          const existing = terminal[0];
+          if (existing?.kind === "agent.task_completed") {
+            throw new DirectorSideAuditReplayRollback();
+          }
+          if (existing !== undefined) {
+            throw new ContextSourceContractError("Director side completed 与已有终态冲突");
+          }
           await tx.eventStore.append({
             tenantId: ctx.tenantId,
             projectId: task.projectId,
-            kind: "content_safety.blocked",
-            actorType: input.safetySource === "chat_input" ? "user" : "director",
+            streamId: streamId(task.taskId),
+            kind: "agent.task_completed",
+            actorType: "director",
             actorId: ctx.userId,
             entityRef: { kind: "agent_task", id: task.taskId },
-            payload: safetyPayload(input.safetySource, input.blockedTerms),
+            payload: { task_id: task.taskId, duration_ms: durationMs },
             traceId: requestContext.traceId
           });
-        }
-        await tx.eventStore.append({
-          tenantId: ctx.tenantId,
-          projectId: task.projectId,
-          streamId: streamId(task.taskId),
-          kind: "agent.task_failed",
-          actorType: "director",
-          actorId: ctx.userId,
-          entityRef: { kind: "agent_task", id: task.taskId },
-          payload: {
-            task_id: task.taskId,
-            error_code: input.errorCode,
-            retryable: input.retryable,
-            duration_ms: input.durationMs
-          },
-          traceId: requestContext.traceId
-        });
-      });
+        })
+      );
     },
 
-    abandonIfUnfinished(ctx, requestContext, task) {
-      return deps.withTenantTransaction(ctx, async (tx) => {
-        const events = await tx.eventStore.list({
-          streamId: streamId(task.taskId),
-          limit: TASK_EVENT_LIMIT
-        });
-        const started = events.filter((event) => event.kind === "agent.task_started");
-        const terminal = events.filter((event) =>
-          ["agent.task_completed", "agent.task_failed", "agent.task_abandoned"].includes(event.kind)
+    taskFailed(ctx, requestContext, task, input) {
+      if (input.gatewayCompletion !== undefined && input.gatewayFailure !== undefined) {
+        return Promise.reject(
+          new ContextSourceContractError("Director side failed audit 不能同时携带 Gateway 成功与失败证据")
         );
-        if (terminal.length > 1 || started.length > 1) {
-          throw new ContextSourceContractError("Director side orphan task 事件基数损坏");
-        }
-        if (terminal.length === 1 || started.length === 0) return false;
-        await tx.eventStore.append({
-          tenantId: ctx.tenantId,
-          projectId: task.projectId,
-          streamId: streamId(task.taskId),
-          kind: "agent.task_abandoned",
-          actorType: "director",
-          actorId: ctx.userId,
-          entityRef: { kind: "agent_task", id: task.taskId },
-          payload: { task_id: task.taskId, reason: "side_lease_expired" },
-          traceId: requestContext.traceId
+      }
+      return swallowReplayRollback(
+        deps.withTenantTransaction(ctx, async (tx) => {
+          let candidateTerminal: EventStoreRecord | undefined;
+          let safetyAppended = false;
+          if (input.gatewayCompletion !== undefined) {
+            await appendCompletion(tx, ctx, requestContext, task, input.gatewayCompletion);
+          } else if (input.gatewayFailure !== undefined) {
+            await appendGatewayFailure(tx, ctx, requestContext, task, input.gatewayFailure);
+          } else if (input.safetySource !== undefined && input.blockedTerms !== undefined) {
+            await tx.eventStore.append({
+              tenantId: ctx.tenantId,
+              projectId: task.projectId,
+              streamId: streamId(task.taskId),
+              kind: "content_safety.blocked",
+              actorType: input.safetySource === "chat_input" ? "user" : "director",
+              actorId: ctx.userId,
+              entityRef: { kind: "agent_task", id: task.taskId },
+              payload: safetyPayload(input.safetySource, input.blockedTerms),
+              traceId: requestContext.traceId
+            });
+            safetyAppended = true;
+          } else {
+            candidateTerminal = await tx.eventStore.append({
+              tenantId: ctx.tenantId,
+              projectId: task.projectId,
+              streamId: streamId(task.taskId),
+              kind: "agent.task_failed",
+              actorType: "director",
+              actorId: ctx.userId,
+              entityRef: { kind: "agent_task", id: task.taskId },
+              payload: {
+                task_id: task.taskId,
+                error_code: input.errorCode,
+                retryable: input.retryable,
+                duration_ms: input.durationMs
+              },
+              traceId: requestContext.traceId
+            });
+          }
+
+          const events = await listTaskEvents(tx, task.taskId);
+          assertSingleStarted(events);
+          const terminal = terminalEvents(events).filter(
+            (event) => event.eventId !== candidateTerminal?.eventId
+          );
+          if (terminal.length > 1) {
+            throw new ContextSourceContractError("Director side task terminal 事件基数损坏");
+          }
+          const existing = terminal[0];
+          if (existing?.kind === "agent.task_failed") {
+            assertMatchingFailed(existing, input);
+            throw new DirectorSideAuditReplayRollback();
+          }
+          if (existing !== undefined) {
+            throw new ContextSourceContractError("Director side failed 与已有终态冲突");
+          }
+
+          if (!safetyAppended && input.safetySource !== undefined && input.blockedTerms !== undefined) {
+            await tx.eventStore.append({
+              tenantId: ctx.tenantId,
+              projectId: task.projectId,
+              streamId: streamId(task.taskId),
+              kind: "content_safety.blocked",
+              actorType: input.safetySource === "chat_input" ? "user" : "director",
+              actorId: ctx.userId,
+              entityRef: { kind: "agent_task", id: task.taskId },
+              payload: safetyPayload(input.safetySource, input.blockedTerms),
+              traceId: requestContext.traceId
+            });
+          }
+          if (candidateTerminal === undefined) {
+            await tx.eventStore.append({
+              tenantId: ctx.tenantId,
+              projectId: task.projectId,
+              streamId: streamId(task.taskId),
+              kind: "agent.task_failed",
+              actorType: "director",
+              actorId: ctx.userId,
+              entityRef: { kind: "agent_task", id: task.taskId },
+              payload: {
+                task_id: task.taskId,
+                error_code: input.errorCode,
+                retryable: input.retryable,
+                duration_ms: input.durationMs
+              },
+              traceId: requestContext.traceId
+            });
+          }
+        })
+      );
+    },
+
+    async abandonIfUnfinished(ctx, requestContext, task) {
+      try {
+        return await deps.withTenantTransaction(ctx, async (tx) => {
+          // 候选 terminal append 先串行化同 task 的所有孤儿恢复者；无需转移时整个事务回滚。
+          const candidate = await tx.eventStore.append({
+            tenantId: ctx.tenantId,
+            projectId: task.projectId,
+            streamId: streamId(task.taskId),
+            kind: "agent.task_abandoned",
+            actorType: "director",
+            actorId: ctx.userId,
+            entityRef: { kind: "agent_task", id: task.taskId },
+            payload: { task_id: task.taskId, reason: "side_lease_expired" },
+            traceId: requestContext.traceId
+          });
+          const events = await listTaskEvents(tx, task.taskId);
+          const started = events.filter((event) => event.kind === "agent.task_started");
+          const priorTerminal = terminalEvents(events).filter((event) => event.eventId !== candidate.eventId);
+          if (priorTerminal.length > 1 || started.length > 1) {
+            throw new ContextSourceContractError("Director side orphan task 事件基数损坏");
+          }
+          if (priorTerminal.length === 1 || started.length === 0) {
+            throw new DirectorSideAuditReplayRollback(false);
+          }
+          return true;
         });
-        return true;
-      });
+      } catch (cause) {
+        if (cause instanceof DirectorSideAuditReplayRollback) return cause.result;
+        throw cause;
+      }
     }
   };
 }

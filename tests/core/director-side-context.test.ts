@@ -123,14 +123,17 @@ function thread(overrides: Partial<DirectorSideThreadSnapshot> = {}): DirectorSi
   };
 }
 
-function orchestrator(sideThread = thread()) {
+function orchestrator(
+  sideThread = thread(),
+  frozenMainMessages: readonly ConversationMessageRecord[] = mainMessages
+) {
   return createContextOrchestrator({
     source: {
       loadWriterContext: () => Promise.reject(new Error("本测试不应装配 Writer"))
     },
     directorSideSource: {
       loadDirectorSideContext: () =>
-        Promise.resolve({ project, conversation, mainMessages, thread: sideThread })
+        Promise.resolve({ project, conversation, mainMessages: frozenMainMessages, thread: sideThread })
     },
     toRuleConflictCurrent: () => ({})
   });
@@ -162,11 +165,65 @@ describe("Director side Context", () => {
       sideThreadRevision: 0,
       sideClientMessageId: IDS.sideUser
     });
-    expect(assembled.messages.map((message) => message.role)).toEqual(["system", "user", "system", "user"]);
-    expect(assembled.messages[1]?.content).toContain("主会话冻结参考");
-    expect(assembled.messages[2]?.content).toContain("只读旁路边界");
+    expect(assembled.messages.map((message) => message.role)).toEqual([
+      "system",
+      "user",
+      "assistant",
+      "user",
+      "user"
+    ]);
+    expect(assembled.messages[1]?.content).toBe("第一阶段目标是潜入王都。");
+    expect(assembled.messages[2]?.content).toBe("这个目标已作为讨论方向，但没有推进项目阶段。");
+    expect(assembled.messages[3]?.content).toContain("只读旁路边界");
     expect(assembled.messages.at(-1)?.content).toBe("这里的第一阶段目标具体是什么意思？");
     expect(assembled.messages[0]?.content).toContain("不得修改");
+  });
+
+  it("预算裁剪主参考时保留 anchor 的原生角色完整 task group", async () => {
+    const priorTask = "018f0000-0000-7000-8000-000000000020";
+    const mainUser = mainMessages[0];
+    const mainDirector = mainMessages[1];
+    if (mainUser === undefined || mainDirector === undefined) {
+      throw new Error("测试主历史 fixture 缺少完整 task pair");
+    }
+    const frozenMainMessages: readonly ConversationMessageRecord[] = [
+      {
+        ...mainUser,
+        id: "018f0000-0000-7000-8000-000000000021",
+        sequence: 1,
+        taskId: priorTask,
+        content: "早期用户参考".repeat(1_000)
+      },
+      {
+        ...mainDirector,
+        id: "018f0000-0000-7000-8000-000000000022",
+        sequence: 2,
+        taskId: priorTask,
+        replyToMessageId: "018f0000-0000-7000-8000-000000000021",
+        content: "早期 Director 参考".repeat(1_000)
+      },
+      { ...mainUser, sequence: 3 },
+      { ...mainDirector, sequence: 4 }
+    ];
+    const sideThread = thread({
+      anchorSequence: 4,
+      anchorSnapshotHash: directorAnchorSnapshotHash(frozenMainMessages)
+    });
+    const assembled = await orchestrator(sideThread, frozenMainMessages).assemble(ctx, {
+      ...request,
+      inputBudgetTokens: 1_000
+    });
+
+    expect(assembled.messages.map((message) => message.role)).toEqual([
+      "system",
+      "user",
+      "assistant",
+      "user",
+      "user"
+    ]);
+    expect(assembled.messages[1]?.content).toBe(mainMessages[0]?.content);
+    expect(assembled.messages[2]?.content).toBe(mainMessages[1]?.content);
+    expect(assembled.metadata.itemsDropped).toContain(`main_task:${priorTask}`);
   });
 
   it("主线在 anchor 后继续追加时，同一冻结来源装配结果字节级不变", async () => {

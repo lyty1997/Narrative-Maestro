@@ -32,6 +32,7 @@ import {
   type DirectorLeaseRenewalSupervisor,
   type DirectorLlmGatewayPort,
   type DirectorMainTurnLeaseService,
+  type DirectorSideTaskIdentity,
   type DirectorService,
   type DirectorSideService,
   type ProjectId,
@@ -374,6 +375,65 @@ async function taskEvents(seed: Readonly<Seed>, taskId: UUIDv7) {
 }
 
 describe("DirectorSideService（真 PG + Valkey）", () => {
+  it("task terminal 并发重试与孤儿恢复在同 stream 内 exactly-once", async () => {
+    const seed = await seedProject();
+    const auditPort = createDirectorSideAuditPort({ withTenantTransaction });
+    const completedTask: DirectorSideTaskIdentity = {
+      projectId: seed.projectId,
+      sideThreadId: createUuidV7(),
+      anchorMessageId: createUuidV7(),
+      anchorSequence: 1,
+      clientMessageId: createUuidV7(),
+      taskId: createUuidV7(),
+      attemptNo: 1,
+      startedAt: new Date()
+    };
+    const completedRequest = requestContext();
+    await auditPort.taskStarted(seed.ctx, completedRequest, completedTask);
+    const { callId, usage } = await appendUsage(
+      seed,
+      {
+        tenantId: seed.ctx.tenantId,
+        userId: seed.ctx.userId,
+        projectId: seed.projectId
+      },
+      {
+        taskId: completedTask.taskId,
+        taskKind: "director_side_query",
+        traceId: completedRequest.traceId
+      }
+    );
+    const completion = {
+      finalCallId: callId,
+      usageEventIds: [usage.id],
+      totalChunks: 1
+    } as const;
+
+    await Promise.all([
+      auditPort.taskCompleted(seed.ctx, completedRequest, completedTask, completion, 1),
+      auditPort.taskCompleted(seed.ctx, completedRequest, completedTask, completion, 1)
+    ]);
+    const completedKinds = (await taskEvents(seed, completedTask.taskId)).map((event) => event.kind);
+    expect(completedKinds.filter((kind) => kind === "llm.stream_completed")).toHaveLength(1);
+    expect(completedKinds.filter((kind) => kind === "agent.task_completed")).toHaveLength(1);
+    expect(completedKinds).not.toContain("agent.task_failed");
+
+    const orphanTask: DirectorSideTaskIdentity = {
+      ...completedTask,
+      clientMessageId: createUuidV7(),
+      taskId: createUuidV7()
+    };
+    const orphanRequest = requestContext();
+    await auditPort.taskStarted(seed.ctx, orphanRequest, orphanTask);
+    const abandoned = await Promise.all([
+      auditPort.abandonIfUnfinished(seed.ctx, orphanRequest, orphanTask),
+      auditPort.abandonIfUnfinished(seed.ctx, orphanRequest, orphanTask)
+    ]);
+    expect(abandoned.toSorted()).toEqual([false, true]);
+    const orphanKinds = (await taskEvents(seed, orphanTask.taskId)).map((event) => event.kind);
+    expect(orphanKinds.filter((kind) => kind === "agent.task_abandoned")).toHaveLength(1);
+  });
+
   it("主 turn 未完成时旁路独立完成，主线不取消/插队，anchor 后追加不改变冻结参考", async () => {
     const seed = await seedProject();
     const mainBarrier = barrier();

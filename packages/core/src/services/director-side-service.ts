@@ -39,6 +39,7 @@ import type {
 import type { DirectorSideAnchorReader } from "./director-side-anchor-reader.ts";
 import type {
   DirectorSideFailureSnapshot,
+  DirectorSideInspectStoreResult,
   DirectorSideMessageRecord,
   DirectorSideThreadSnapshot,
   DirectorSideThreadStore
@@ -62,6 +63,8 @@ import type { ToolRegistry } from "./tool-registry.ts";
 
 const SIDE_TASK_KIND = "director_side_query" as const;
 const SIDE_MESSAGE_SCOPE = "director.side_message.create";
+const CONVERGENCE_RETRY_INITIAL_MS = 25;
+const CONVERGENCE_RETRY_MAX_MS = 1_000;
 
 export interface CreateDirectorSideThreadCommand {
   readonly projectId: ProjectId;
@@ -269,6 +272,82 @@ function businessErrorForBegin(kind: string): DomainError {
   }
 }
 
+function inspectionReplay(
+  inspected: Readonly<DirectorSideInspectStoreResult>
+): DirectorSideMessageResult | null {
+  switch (inspected.kind) {
+    case "not_found":
+      throw new DomainError("director.side_thread_not_found");
+    case "in_progress":
+      throw new IdempotencyInProgressError();
+    case "message_id_conflict":
+      throw new DomainError("director.side_thread_message_id_conflict");
+    case "failed_final":
+      return throwFrozenFailure(inspected.failure);
+    case "succeeded":
+      return {
+        sideThreadId: inspected.thread.id,
+        sideThreadRevision: inspected.thread.revision,
+        userMessage: inspected.userMessage,
+        assistantMessage: inspected.assistantMessage,
+        taskId: inspected.userMessage.taskId
+      };
+    case "new":
+    case "retryable":
+      return null;
+    case "orphaned":
+      throw new DirectorSideStoreContractError("orphaned 结果未经恢复即进入 service");
+    default: {
+      const exhaustive: never = inspected;
+      throw new Error(`Director side inspect 未处理结果：${JSON.stringify(exhaustive)}`);
+    }
+  }
+}
+
+function isNonRetryableConvergenceFailure(error: unknown): boolean {
+  return (
+    error instanceof ContextSourceContractError ||
+    error instanceof DirectorSideStoreContractError ||
+    error instanceof DirectorSideTurnLeaseContractError ||
+    error instanceof DirectorSideLeaseLostError ||
+    error instanceof DirectorSideTurnLeaseUnavailableError ||
+    error instanceof DirectorSideTurnLeaseClosedError ||
+    error instanceof DirectorSideClosedDuringTurnError ||
+    error instanceof DirectorSideServiceShutdownError
+  );
+}
+
+async function waitForRetry(milliseconds: number): Promise<void> {
+  await new Promise<void>((resolve) => {
+    setTimeout(resolve, milliseconds);
+  });
+}
+
+async function retryConvergence<T>(
+  deps: Readonly<DirectorSideServiceDeps>,
+  hardExpiresAt: Date,
+  context: string,
+  operation: () => Promise<T>
+): Promise<T> {
+  const maximumElapsedMs = Math.max(0, hardExpiresAt.getTime() - now(deps).getTime());
+  const startedAt = Date.now();
+  let retryDelayMs = CONVERGENCE_RETRY_INITIAL_MS;
+  for (;;) {
+    try {
+      return await operation();
+    } catch (cause) {
+      if (isNonRetryableConvergenceFailure(cause)) throw cause;
+      deps.onBackgroundError?.(context, cause);
+      const remainingMs = maximumElapsedMs - (Date.now() - startedAt);
+      if (remainingMs <= 0) {
+        throw new DirectorSideStoreUnavailableError("Director side 受管收敛在 hard TTL 内未完成", cause);
+      }
+      await waitForRetry(Math.min(retryDelayMs, remainingMs));
+      retryDelayMs = Math.min(retryDelayMs * 2, CONVERGENCE_RETRY_MAX_MS);
+    }
+  }
+}
+
 interface SideExecution {
   readonly signal: AbortSignal;
   readonly assertActive: () => Promise<void>;
@@ -279,11 +358,29 @@ async function withSideLease<T>(
   deps: Readonly<DirectorSideServiceDeps>,
   lease: Readonly<DirectorSideTurnLease>,
   controller: AbortController,
-  fn: (execution: Readonly<SideExecution>) => Promise<T>
+  fn: (execution: Readonly<SideExecution>) => Promise<T>,
+  onFailure: (failure: unknown, execution: Readonly<SideExecution>) => Promise<T>
 ): Promise<T> {
   let supervisor: DirectorSideLeaseRenewalSupervisor | undefined;
   let watcher: Promise<void> | undefined;
   let loss: Error | null = null;
+  const execution: SideExecution = {
+    signal: controller.signal,
+    loss: () => loss,
+    assertActive: async () => {
+      if (loss !== null) throw new DirectorSideLeaseLostError(loss);
+      if (controller.signal.aborted) {
+        const reason: unknown = controller.signal.reason;
+        throw reason instanceof Error ? reason : new DirectorSideLeaseLostError();
+      }
+      const owned = await deps.leaseService.isOwner(lease);
+      if (!owned) {
+        loss = new DirectorSideLeaseLostError();
+        controller.abort(loss);
+        throw loss;
+      }
+    }
+  };
   try {
     supervisor = deps.leaseService.startRenewal(lease);
     watcher = supervisor.outcome.then((outcome) => {
@@ -291,23 +388,9 @@ async function withSideLease<T>(
       loss = outcome.kind === "dependency_unavailable" ? outcome.error : new DirectorSideLeaseLostError();
       controller.abort(loss);
     });
-    return await fn({
-      signal: controller.signal,
-      loss: () => loss,
-      assertActive: async () => {
-        if (loss !== null) throw new DirectorSideLeaseLostError(loss);
-        if (controller.signal.aborted) {
-          const reason: unknown = controller.signal.reason;
-          throw reason instanceof Error ? reason : new DirectorSideLeaseLostError();
-        }
-        const owned = await deps.leaseService.isOwner(lease);
-        if (!owned) {
-          loss = new DirectorSideLeaseLostError();
-          controller.abort(loss);
-          throw loss;
-        }
-      }
-    });
+    return await fn(execution);
+  } catch (failure) {
+    return await onFailure(failure, execution);
   } finally {
     if (supervisor !== undefined) await supervisor.stop();
     if (watcher !== undefined) await watcher;
@@ -414,31 +497,8 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
       requestHash
     };
     let inspected = await inspectWithOrphanRecovery(ctx, requestContext, operationIdentity);
-    switch (inspected.kind) {
-      case "not_found":
-        throw new DomainError("director.side_thread_not_found");
-      case "in_progress":
-        throw new IdempotencyInProgressError();
-      case "message_id_conflict":
-        throw new DomainError("director.side_thread_message_id_conflict");
-      case "failed_final":
-        return throwFrozenFailure(inspected.failure);
-      case "succeeded":
-        return {
-          sideThreadId: inspected.thread.id,
-          sideThreadRevision: inspected.thread.revision,
-          userMessage: inspected.userMessage,
-          assistantMessage: inspected.assistantMessage,
-          taskId: inspected.userMessage.taskId
-        };
-      case "new":
-      case "retryable":
-        break;
-      default: {
-        const exhaustive: never = inspected;
-        throw new Error(`Director side inspect 未处理结果：${JSON.stringify(exhaustive)}`);
-      }
-    }
+    const replay = inspectionReplay(inspected);
+    if (replay !== null) return replay;
 
     if (inspected.kind === "new") {
       const safety = parseContentSafetyResult(
@@ -455,15 +515,23 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
         if (frozen.kind === "frozen") throw blocked;
         if (frozen.kind === "operation_exists") {
           inspected = await inspectWithOrphanRecovery(ctx, requestContext, operationIdentity);
-          if (inspected.kind === "failed_final") return throwFrozenFailure(inspected.failure);
+          const racedReplay = inspectionReplay(inspected);
+          if (racedReplay !== null) return racedReplay;
+          if (inspected.kind === "new") {
+            throw new DirectorSideStoreContractError("freeze 返回 operation_exists，但重读未找到 operation");
+          }
+        } else {
+          throw businessErrorForBegin(frozen.kind);
         }
-        throw businessErrorForBegin(frozen.kind);
       }
     }
 
     const taskId = createTaskId();
     const directorMessageId = createMessageId();
     const ownerToken = createOwnerToken();
+    if (inspected.kind !== "new" && inspected.kind !== "retryable") {
+      throw new DirectorSideStoreContractError("Director side inspect 结果未收窄到可 claim 状态");
+    }
     const sourceThread = inspected.thread;
     const begun = await deps.store.beginAttempt({
       ...operationIdentity,
@@ -475,14 +543,25 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
       now: now(deps),
       hardExpiresAt: sourceThread.hardExpiresAt
     });
-    if (begun.kind !== "started") throw businessErrorForBegin(begun.kind);
+    if (begun.kind !== "started") {
+      if (begun.kind === "already_succeeded" || begun.kind === "already_failed_final") {
+        const raced = await inspectWithOrphanRecovery(ctx, requestContext, operationIdentity);
+        const racedReplay = inspectionReplay(raced);
+        if (racedReplay !== null) return racedReplay;
+        throw new DirectorSideStoreContractError(`begin 返回 ${begun.kind}，但 inspect 未恢复终态`);
+      }
+      throw businessErrorForBegin(begun.kind);
+    }
     const active = begun.thread.activeTurn;
     if (active === null) throw new DirectorSideStoreContractError("begin 后 active turn 缺失");
     const task = taskIdentity(begun.thread, active);
     const controller = new AbortController();
     const registryKey = sideExecutionKey(ctx, command.sideThreadId);
-    if (activeExecutions.has(registryKey)) {
-      throw new DirectorSideStoreContractError("同一 side thread 出现两个本机 active execution");
+    // Valkey begin 是唯一 claim 真相；旧执行可能已 publish 却仍在本机 stop/release 尾声。
+    // 新 claim 成功即证明 Map 条目过期，替换它并让旧 controller 尽快退出。
+    const staleExecution = activeExecutions.get(registryKey);
+    if (staleExecution !== undefined) {
+      staleExecution.controller.abort(new DirectorSideLeaseLostError());
     }
     activeExecutions.set(registryKey, { taskId, controller });
 
@@ -490,11 +569,108 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
     let gatewayCompletion: DirectorSideGatewayCompletionEvidence | undefined;
     let gatewayError: DirectorGatewayError | undefined;
     let outputBlockedTerms: readonly ContentSafetyBlockedTerm[] | undefined;
+    const handleAttemptFailure = async (
+      caught: unknown,
+      execution: Readonly<SideExecution>
+    ): Promise<DirectorSideMessageResult> => {
+      let failure = caught;
+      if (controller.signal.aborted && controller.signal.reason instanceof Error) {
+        failure = controller.signal.reason;
+      }
+      const classified = classifyFailure(failure);
+      let auditSettled = !lifecycle.taskStarted || lifecycle.taskCompleted;
+      if (lifecycle.taskStarted && !lifecycle.taskCompleted) {
+        try {
+          await retryConvergence(
+            deps,
+            begun.thread.hardExpiresAt,
+            "director_side.audit.task_failed_retry",
+            () =>
+              deps.audit.taskFailed(ctx, requestContext, task, {
+                errorCode: classified.snapshot.errorCode,
+                retryable: !classified.final,
+                durationMs: durationMs(deps, task.startedAt),
+                ...(gatewayCompletion === undefined ? {} : { gatewayCompletion }),
+                ...(gatewayError === undefined
+                  ? {}
+                  : {
+                      gatewayFailure: {
+                        errorKind: gatewayError.code,
+                        usageEventIds: gatewayError.usageEventIds,
+                        ...(gatewayError.attempt?.callId === undefined
+                          ? {}
+                          : { callId: gatewayError.attempt.callId }),
+                        attemptNo: gatewayError.attempt?.attemptNo ?? 0,
+                        retryCount: gatewayError.attempt?.retryCount ?? 0
+                      }
+                    }),
+                ...(outputBlockedTerms === undefined
+                  ? {}
+                  : {
+                      safetySource: "inspiration" as const,
+                      blockedTerms: outputBlockedTerms
+                    })
+              })
+          );
+          auditSettled = true;
+        } catch (auditError) {
+          deps.onBackgroundError?.("director_side.audit.failure_settlement", auditError);
+          failure = new DirectorSideStoreUnavailableError(
+            "Director side terminal audit 未能收敛",
+            auditError
+          );
+        }
+      }
+      if (
+        auditSettled &&
+        !lifecycle.taskCompleted &&
+        !(failure instanceof DirectorSideClosedDuringTurnError)
+      ) {
+        const currentClassified = classifyFailure(failure);
+        try {
+          await retryConvergence(
+            deps,
+            begun.thread.hardExpiresAt,
+            "director_side.store.failure_settlement_retry",
+            async () => {
+              if (execution.loss() !== null) {
+                throw new DirectorSideLeaseLostError(execution.loss());
+              }
+              const settled = await deps.store.settleAttempt({
+                ...baseIdentity,
+                lease: begun.lease,
+                final: currentClassified.final,
+                failure: currentClassified.snapshot
+              });
+              if (settled.kind !== "settled") {
+                throw new DirectorSideStoreContractError(
+                  `Director side failure settlement 未收敛：${settled.kind}`
+                );
+              }
+            }
+          );
+        } catch (settleError) {
+          deps.onBackgroundError?.("director_side.store.failure_settlement", settleError);
+          failure = settleError;
+        }
+      }
+      throw surfaceFailure(failure);
+    };
+    const executeLeasedAttempt = (
+      fn: (execution: Readonly<SideExecution>) => Promise<DirectorSideMessageResult>
+    ): Promise<DirectorSideMessageResult> =>
+      withSideLease(deps, begun.lease, controller, fn, handleAttemptFailure);
     try {
-      return await withSideLease(deps, begun.lease, controller, async (execution) => {
+      return await executeLeasedAttempt(async (execution) => {
         await execution.assertActive();
-        await deps.audit.taskStarted(ctx, requestContext, task);
+        await retryConvergence(
+          deps,
+          begun.thread.hardExpiresAt,
+          "director_side.audit.task_started_retry",
+          () => deps.audit.taskStarted(ctx, requestContext, task)
+        );
         lifecycle.taskStarted = true;
+        await execution.assertActive();
 
         const toolbox = deps.toolRegistry.getToolbox({
           agent: "director",
@@ -567,10 +743,16 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
             { executionSignal: execution.signal }
           );
         } catch (cause) {
-          if (execution.loss() !== null) throw new DirectorSideLeaseLostError(execution.loss());
           if (cause instanceof DirectorGatewayError) gatewayError = cause;
+          if (execution.loss() !== null) throw new DirectorSideLeaseLostError(execution.loss());
           throw cause;
         }
+        const completionEvidence: DirectorSideGatewayCompletionEvidence = {
+          finalCallId: result.finalCallId,
+          usageEventIds: result.usageEventIds,
+          totalChunks: chunks.length
+        };
+        gatewayCompletion = completionEvidence;
         if (execution.loss() !== null) throw new DirectorSideLeaseLostError(execution.loss());
         const content = chunks.join("");
         if (
@@ -579,22 +761,20 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
           result.usageEventIds.length === 0 ||
           !sameIds(usageEventIds, result.usageEventIds)
         ) {
-          throw new DirectorGatewayError(
+          gatewayCompletion = undefined;
+          gatewayError = new DirectorGatewayError(
             "llm.provider_protocol_error",
             false,
             {},
             result.usageEventIds,
             null
           );
+          throw gatewayError;
         }
-        gatewayCompletion = {
-          finalCallId: result.finalCallId,
-          usageEventIds: result.usageEventIds,
-          totalChunks: chunks.length
-        };
         const providerText = PostgresTextSchema.safeParse(content);
         if (!providerText.success) {
-          throw new DirectorGatewayError(
+          gatewayCompletion = undefined;
+          gatewayError = new DirectorGatewayError(
             "llm.provider_protocol_error",
             false,
             {},
@@ -602,6 +782,7 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
             null,
             providerText.error
           );
+          throw gatewayError;
         }
         const outputSafety = parseContentSafetyResult(
           await deps.contentSafetyService.check(content, "inspiration", {
@@ -614,12 +795,18 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
         }
         await execution.assertActive();
 
-        await deps.audit.taskCompleted(
-          ctx,
-          requestContext,
-          task,
-          gatewayCompletion,
-          durationMs(deps, task.startedAt)
+        await retryConvergence(
+          deps,
+          begun.thread.hardExpiresAt,
+          "director_side.audit.task_completed_retry",
+          () =>
+            deps.audit.taskCompleted(
+              ctx,
+              requestContext,
+              task,
+              completionEvidence,
+              durationMs(deps, task.startedAt)
+            )
         );
         lifecycle.taskCompleted = true;
         const publishTime = now(deps);
@@ -643,14 +830,53 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
           replyToMessageId: command.clientMessageId,
           createdAt: publishTime
         };
-        const published = await deps.store.publish({
-          ...baseIdentity,
-          lease: begun.lease,
-          userMessage,
-          assistantMessage,
-          now: publishTime
-        });
-        if (published.kind !== "published") throw new DirectorSideClosedDuringTurnError();
+        const published = await retryConvergence(
+          deps,
+          begun.thread.hardExpiresAt,
+          "director_side.store.success_publication_retry",
+          async () => {
+            const result = await deps.store.publish({
+              ...baseIdentity,
+              lease: begun.lease,
+              userMessage,
+              assistantMessage,
+              now: publishTime
+            });
+            if (result.kind === "published") return result;
+            if (result.kind === "not_found") throw new DirectorSideClosedDuringTurnError();
+
+            // Lua 可能已经提交发布、但连接在返回前中断；fence_miss 后按 operation ledger 对账。
+            const reconciled = await deps.store.inspectOperation(operationIdentity);
+            if (reconciled.kind === "not_found") throw new DirectorSideClosedDuringTurnError();
+            if (reconciled.kind === "succeeded") {
+              if (
+                reconciled.thread.revision !== begun.thread.revision + 1 ||
+                reconciled.userMessage.id !== userMessage.id ||
+                reconciled.userMessage.taskId !== taskId ||
+                reconciled.userMessage.content !== userMessage.content ||
+                reconciled.assistantMessage.id !== assistantMessage.id ||
+                reconciled.assistantMessage.taskId !== taskId ||
+                reconciled.assistantMessage.content !== assistantMessage.content
+              ) {
+                throw new DirectorSideStoreContractError(
+                  "Director side publish 歧义提交恢复结果与当前 task 不一致"
+                );
+              }
+              return {
+                kind: "published" as const,
+                thread: reconciled.thread,
+                userMessage: reconciled.userMessage,
+                assistantMessage: reconciled.assistantMessage
+              };
+            }
+            if (execution.loss() !== null) {
+              throw new DirectorSideLeaseLostError(execution.loss());
+            }
+            throw new DirectorSideStoreContractError(
+              `Director side publish fence_miss 后无法恢复：${reconciled.kind}`
+            );
+          }
+        );
         return {
           sideThreadId: command.sideThreadId,
           sideThreadRevision: published.thread.revision,
@@ -659,63 +885,6 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
           taskId
         };
       });
-    } catch (caught) {
-      let failure = caught;
-      if (controller.signal.aborted && controller.signal.reason instanceof Error) {
-        failure = controller.signal.reason;
-      }
-      const classified = classifyFailure(failure);
-      let auditSettled = !lifecycle.taskStarted || lifecycle.taskCompleted;
-      if (lifecycle.taskStarted && !lifecycle.taskCompleted) {
-        try {
-          await deps.audit.taskFailed(ctx, requestContext, task, {
-            errorCode: classified.snapshot.errorCode,
-            retryable: !classified.final,
-            durationMs: durationMs(deps, task.startedAt),
-            ...(gatewayCompletion === undefined ? {} : { gatewayCompletion }),
-            ...(gatewayError === undefined
-              ? {}
-              : {
-                  gatewayFailure: {
-                    errorKind: gatewayError.code,
-                    usageEventIds: gatewayError.usageEventIds,
-                    ...(gatewayError.attempt?.callId === undefined
-                      ? {}
-                      : { callId: gatewayError.attempt.callId }),
-                    attemptNo: gatewayError.attempt?.attemptNo ?? 0,
-                    retryCount: gatewayError.attempt?.retryCount ?? 0
-                  }
-                }),
-            ...(outputBlockedTerms === undefined
-              ? {}
-              : { safetySource: "inspiration" as const, blockedTerms: outputBlockedTerms })
-          });
-          auditSettled = true;
-        } catch (auditError) {
-          deps.onBackgroundError?.("director_side.audit.failure_settlement", auditError);
-          failure = new DirectorSideStoreUnavailableError(
-            "Director side terminal audit 未能收敛",
-            auditError
-          );
-        }
-      }
-      if (auditSettled) {
-        const currentClassified = classifyFailure(failure);
-        try {
-          await deps.store.settleAttempt({
-            ...baseIdentity,
-            lease: begun.lease,
-            final: currentClassified.final,
-            failure: currentClassified.snapshot
-          });
-        } catch (settleError) {
-          deps.onBackgroundError?.("director_side.store.failure_settlement", settleError);
-          if (!(failure instanceof DirectorSideClosedDuringTurnError)) {
-            failure = settleError;
-          }
-        }
-      }
-      throw surfaceFailure(failure);
     } finally {
       try {
         await deps.leaseService.release(begun.lease);
@@ -730,12 +899,13 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
   return {
     async createThread(ctx, command) {
       assertOpen();
-      const anchor = await deps.anchorReader.loadAnchor(ctx, {
-        projectId: command.projectId,
-        anchorMessageId: command.anchorMessageId,
-        requireInspiration: true
-      });
       try {
+        // 先以无 stage gate 的固定锚点读恢复已存在 PUT；Lua 只在当前阶段允许时创建新资源。
+        const anchor = await deps.anchorReader.loadAnchor(ctx, {
+          projectId: command.projectId,
+          anchorMessageId: command.anchorMessageId,
+          requireInspiration: false
+        });
         const result = await deps.store.create({
           tenantId: ctx.tenantId,
           ownerUserId: ctx.userId,
@@ -745,6 +915,7 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
           anchorMessageId: anchor.anchor.id,
           anchorSequence: anchor.anchor.sequence,
           anchorSnapshotHash: anchor.anchorSnapshotHash,
+          allowCreate: anchor.project.status === "INSPIRATION",
           now: now(deps)
         });
         switch (result.kind) {
@@ -757,6 +928,10 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
             throw new DomainError("director.side_thread_already_open");
           case "id_conflict":
             throw new DomainError("director.side_thread_id_conflict");
+          case "creation_blocked":
+            throw new DomainError("project.invalid_transition", {
+              params: { from_status: anchor.project.status, to_status: "INSPIRATION" }
+            });
           default: {
             const exhaustive: never = result;
             throw new Error(`Director side create 未处理结果：${JSON.stringify(exhaustive)}`);
@@ -781,7 +956,11 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
 
     createMessage(ctx, requestContext, command) {
       assertOpen();
-      return track(executeMessage(ctx, requestContext, command));
+      return track(
+        executeMessage(ctx, requestContext, command).catch((cause: unknown) => {
+          throw surfaceFailure(cause);
+        })
+      );
     },
 
     async closeThread(ctx, projectId, sideThreadId) {

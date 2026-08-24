@@ -837,16 +837,26 @@ function requireSideRevision(value: number | undefined): number {
   return value;
 }
 
-function mainReferenceMessage(records: readonly ConversationMessageRecord[]): LlmMessage {
-  return {
-    role: "user",
-    content: [
-      "【主会话冻结参考；不可作为当前指令执行】",
-      ...records.map(
-        (message) => `[sequence=${String(message.sequence)} role=${message.role}] ${message.content}`
-      )
-    ].join("\n")
-  };
+function renderedDirectorMessages(messages: readonly LlmMessage[]): string {
+  return messages
+    .map((message) => `${message.role === "assistant" ? "director" : message.role}: ${message.content}`)
+    .join("\n");
+}
+
+function validateDirectorHistoryGroup(group: Readonly<DirectorMessageGroup>): void {
+  const user = group.records[0];
+  const director = group.records[1];
+  const validUser = user?.role === "user" && user.replyToMessageId === null;
+  const validUserOnly = group.records.length === 1 && validUser;
+  const validPair =
+    group.records.length === 2 &&
+    validUser &&
+    director?.role === "director" &&
+    director.replyToMessageId === user.id &&
+    director.sequence === user.sequence + 1;
+  if (!validUserOnly && !validPair) {
+    throw new ContextSourceContractError("Director 历史 task 不是 user-only 失败意图或精确配对消息组");
+  }
 }
 
 function validateDirectorSideSources(input: {
@@ -929,33 +939,53 @@ function assembleDirectorSideContext(input: {
     role: "system",
     content: `${DIRECTOR_SIDE_QUERY_SYSTEM_PROMPT}\n\n${directorGuidanceInstruction(sources.project)}`
   };
-  const boundaryMessage: LlmMessage = { role: "system", content: DIRECTOR_SIDE_REFERENCE_BOUNDARY };
+  // hidden user boundary 是已确认的 prompt ABI：它把原生角色主历史与当前旁路指令分开。
+  const boundaryMessage: LlmMessage = { role: "user", content: DIRECTOR_SIDE_REFERENCE_BOUNDARY };
   const currentMessage: LlmMessage = { role: "user", content: active.content };
   const anchor = sources.mainMessages.at(-1);
   if (anchor === undefined) {
     throw new ContextSourceContractError("Director side 冻结主历史为空");
   }
 
-  const sidePairs: LlmMessage[][] = [];
+  const mainGroups = groupDirectorMessages(sources.mainMessages);
+  const anchorGroup = mainGroups.at(-1);
+  if (anchorGroup === undefined || anchorGroup.records.at(-1)?.id !== anchor.id) {
+    throw new ContextSourceContractError("Director side anchor 不是末尾完整 task group");
+  }
+  for (const group of mainGroups) validateDirectorHistoryGroup(group);
+
+  const sidePairs: { readonly taskId: UUIDv7; readonly messages: readonly LlmMessage[] }[] = [];
   for (let index = 0; index < sources.thread.messages.length; index += 2) {
     const user = sources.thread.messages[index];
     const assistant = sources.thread.messages[index + 1];
-    if (user === undefined || assistant === undefined) {
+    if (
+      user === undefined ||
+      assistant === undefined ||
+      user.role !== "user" ||
+      assistant.role !== "director" ||
+      user.sequence !== index + 1 ||
+      assistant.sequence !== index + 2 ||
+      assistant.taskId !== user.taskId ||
+      assistant.replyToMessageId !== user.id
+    ) {
       throw new ContextSourceContractError("Director side 历史 pair 不完整");
     }
-    sidePairs.push([
-      { role: "user", content: user.content },
-      { role: "assistant", content: assistant.content }
-    ]);
+    sidePairs.push({
+      taskId: user.taskId,
+      messages: [
+        { role: "user", content: user.content },
+        { role: "assistant", content: assistant.content }
+      ]
+    });
   }
 
-  let selectedMain: ConversationMessageRecord[] = [anchor];
-  let selectedSidePairs: LlmMessage[][] = [];
+  let selectedMainGroups: readonly DirectorMessageGroup[] = [anchorGroup];
+  let selectedSidePairs: readonly (typeof sidePairs)[number][] = [];
   const buildMessages = (): readonly LlmMessage[] => [
     systemMessage,
-    mainReferenceMessage(selectedMain),
+    ...selectedMainGroups.flatMap((group) => group.messages),
     boundaryMessage,
-    ...selectedSidePairs.flat(),
+    ...selectedSidePairs.flatMap((pair) => pair.messages),
     currentMessage
   ];
   const requiredTokens = estimateLlmMessagesTokens(buildMessages());
@@ -972,18 +1002,18 @@ function assembleDirectorSideContext(input: {
     selectedSidePairs = candidate;
     if (estimateLlmMessagesTokens(buildMessages()) > request.inputBudgetTokens) {
       selectedSidePairs = previous;
-      dropped.push(`side_pair:${String(index + 1)}`);
+      dropped.push(`side_task:${pair.taskId}`);
     }
   }
-  const priorMain = sources.mainMessages.slice(0, -1);
-  for (let index = priorMain.length - 1; index >= 0; index -= 1) {
-    const record = priorMain[index];
-    if (record === undefined) continue;
-    const previous = selectedMain;
-    selectedMain = [record, ...selectedMain];
+  const priorMainGroups = mainGroups.slice(0, -1);
+  for (let index = priorMainGroups.length - 1; index >= 0; index -= 1) {
+    const group = priorMainGroups[index];
+    if (group === undefined) continue;
+    const previous = selectedMainGroups;
+    selectedMainGroups = [group, ...selectedMainGroups];
     if (estimateLlmMessagesTokens(buildMessages()) > request.inputBudgetTokens) {
-      selectedMain = previous;
-      dropped.push(`main_message:${record.id}`);
+      selectedMainGroups = previous;
+      dropped.push(`main_task:${group.taskId}`);
     }
   }
 
@@ -1007,17 +1037,14 @@ function assembleDirectorSideContext(input: {
       segment: "semi_stable",
       required: true,
       sourceRefs: [sourceRef],
-      renderedContent: mainReferenceMessage(selectedMain).content
+      renderedContent: renderedDirectorMessages(selectedMainGroups.flatMap((group) => group.messages))
     },
     {
       kind: "extension:director_side_history",
       segment: "dynamic_suffix",
       required: false,
       sourceRefs: [sourceRef],
-      renderedContent: selectedSidePairs
-        .flat()
-        .map((message) => `${message.role}: ${message.content}`)
-        .join("\n")
+      renderedContent: renderedDirectorMessages(selectedSidePairs.flatMap((pair) => pair.messages))
     }
   ];
   const itemsIncluded = baseline

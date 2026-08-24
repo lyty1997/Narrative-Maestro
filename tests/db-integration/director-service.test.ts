@@ -84,7 +84,12 @@ interface FakeLease extends DirectorMainTurnLeaseService {
   readonly releaseCalls: number;
 }
 
-function createFakeLease(acquireFailure?: Error): FakeLease {
+interface FakeLeaseOptions {
+  readonly acquireFailure?: Error;
+  readonly beforeRelease?: () => Promise<void>;
+}
+
+function createFakeLease(options: Readonly<FakeLeaseOptions> = {}): FakeLease {
   let acquireCalls = 0;
   let releaseCalls = 0;
   let locked = false;
@@ -99,7 +104,7 @@ function createFakeLease(acquireFailure?: Error): FakeLease {
     },
     acquire: (tenantId, conversationId) => {
       acquireCalls += 1;
-      if (acquireFailure !== undefined) return Promise.reject(acquireFailure);
+      if (options.acquireFailure !== undefined) return Promise.reject(options.acquireFailure);
       if (locked) return Promise.resolve({ acquired: false });
       locked = true;
       const ownerToken = createUuidV7();
@@ -117,12 +122,13 @@ function createFakeLease(acquireFailure?: Error): FakeLease {
     },
     renew: (lease) => Promise.resolve(locked && currentOwner === lease.ownerToken),
     isOwner: (lease) => Promise.resolve(locked && currentOwner === lease.ownerToken),
-    release: (lease) => {
+    release: async (lease) => {
       releaseCalls += 1;
-      if (currentOwner !== lease.ownerToken) return Promise.resolve(false);
+      if (currentOwner !== lease.ownerToken) return false;
+      await options.beforeRelease?.();
       locked = false;
       currentOwner = null;
-      return Promise.resolve(true);
+      return true;
     },
     startRenewal: () => {
       let settled = false;
@@ -289,6 +295,7 @@ async function seedDirector(): Promise<DirectorSeed> {
 interface HarnessOptions extends FakeGatewayOptions {
   readonly safety?: ContentSafetyService;
   readonly leaseAcquireFailure?: Error;
+  readonly beforeLeaseRelease?: () => Promise<void>;
 }
 
 function createHarness(
@@ -300,7 +307,10 @@ function createHarness(
   readonly gateway: FakeGateway;
   readonly safety: ContentSafetyService;
 } {
-  const lease = createFakeLease(options.leaseAcquireFailure);
+  const lease = createFakeLease({
+    ...(options.leaseAcquireFailure === undefined ? {} : { acquireFailure: options.leaseAcquireFailure }),
+    ...(options.beforeLeaseRelease === undefined ? {} : { beforeRelease: options.beforeLeaseRelease })
+  });
   const gateway = createFakeGateway(seed, options);
   const safety: ContentSafetyService =
     options.safety ?? ({ check: () => Promise.resolve({ ok: true, blocked_terms: [] }) } as const);
@@ -528,7 +538,17 @@ describe("DirectorService（真 PG）", () => {
 
   it("nonretryable provider 失败向首次请求返回冻结后的公开错误，并由同 key 原样重放", async () => {
     const seed = await seedDirector();
-    const harness = createHarness(seed, { outcomes: ["final_failure"] });
+    let failureDurableAtRelease = false;
+    const harness = createHarness(seed, {
+      outcomes: ["final_failure"],
+      beforeLeaseRelease: async () => {
+        const messages = await readMessages(seed);
+        const anchor = messages.find((message) => message.role === "user");
+        if (anchor === undefined) throw new Error("释放租约前应已持久化 user anchor");
+        const kinds = await readTaskEventKinds(seed, anchor.taskId);
+        failureDurableAtRelease = kinds.includes("agent.task_failed");
+      }
+    });
     const command = messageCommand(seed);
     const key = commandContext("director.message.create");
 
@@ -550,6 +570,8 @@ describe("DirectorService（真 PG）", () => {
       }
     });
     expect(harness.gateway.calls).toBe(1);
+    expect(failureDurableAtRelease).toBe(true);
+    expect(harness.lease.releaseCalls).toBe(1);
     await harness.service.close();
   });
 
