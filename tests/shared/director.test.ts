@@ -143,6 +143,34 @@ describe("Director wire schemas", () => {
       expires_at: "2026-08-23T00:30:00.000Z"
     } as const;
     expect(DirectorSideThreadResourceSchema.parse(resource)).toEqual(resource);
+    expect(
+      DirectorSideThreadResourceSchema.parse({
+        ...resource,
+        status: "running",
+        active_turn: {
+          client_message_id: IDS.decision,
+          content: "正在处理的问题",
+          task_id: IDS.task,
+          attempt_no: 1,
+          started_at: "2026-08-23T00:01:00.000Z"
+        }
+      }).status
+    ).toBe("running");
+    expect(DirectorSideThreadResourceSchema.safeParse({ ...resource, status: "running" }).success).toBe(
+      false
+    );
+    expect(
+      DirectorSideThreadResourceSchema.safeParse({
+        ...resource,
+        active_turn: {
+          client_message_id: IDS.decision,
+          content: "正在处理的问题",
+          task_id: IDS.task,
+          attempt_no: 1,
+          started_at: "2026-08-23T00:01:00.000Z"
+        }
+      }).success
+    ).toBe(false);
     expect(DirectorSideThreadResourceSchema.safeParse({ ...resource, revision: 0 }).success).toBe(false);
     expect(
       DirectorSideThreadResourceSchema.safeParse({

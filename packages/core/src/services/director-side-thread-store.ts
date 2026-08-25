@@ -166,7 +166,13 @@ export type DirectorSideCreateStoreResult =
   | { readonly kind: "not_found" | "already_open" | "id_conflict" | "creation_blocked" };
 
 export type DirectorSideGetStoreResult =
-  { readonly kind: "found"; readonly thread: DirectorSideThreadSnapshot } | { readonly kind: "not_found" };
+  | { readonly kind: "found"; readonly thread: DirectorSideThreadSnapshot }
+  | {
+      readonly kind: "orphaned";
+      readonly thread: DirectorSideThreadSnapshot;
+      readonly activeTurn: DirectorSideActiveTurn;
+    }
+  | { readonly kind: "not_found" };
 
 export type DirectorSideInspectStoreResult =
   | { readonly kind: "not_found" }
@@ -212,6 +218,10 @@ export type DirectorSidePublishStoreResult =
     }
   | { readonly kind: "fence_miss" | "not_found" };
 
+export type DirectorSideReconcilePublicationStoreResult =
+  | Extract<DirectorSidePublishStoreResult, { readonly kind: "published" }>
+  | { readonly kind: "not_published" | "not_found" };
+
 export interface DirectorSideThreadStore {
   create(input: Readonly<DirectorSideCreateStoreInput>): Promise<DirectorSideCreateStoreResult>;
   get(input: Readonly<DirectorSideIdentityInput>): Promise<DirectorSideGetStoreResult>;
@@ -226,6 +236,11 @@ export interface DirectorSideThreadStore {
       }
   >;
   beginAttempt(input: Readonly<DirectorSideBeginAttemptInput>): Promise<DirectorSideBeginStoreResult>;
+  /** 只读核对同 task 的完整 pair；不要求仍持 lease，也不刷新 idle TTL。 */
+  reconcilePublication(
+    input: Readonly<DirectorSidePublicationInput>
+  ): Promise<DirectorSideReconcilePublicationStoreResult>;
+  /** owner/revision CAS 首次发布；完全相同的已提交 pair 以只读成功重放。 */
   publish(input: Readonly<DirectorSidePublishInput>): Promise<DirectorSidePublishStoreResult>;
   settleAttempt(
     input: Readonly<DirectorSideSettleAttemptInput>
@@ -274,10 +289,13 @@ export interface DirectorSideBeginAttemptInput extends DirectorSideOperationIden
   readonly hardExpiresAt: Date;
 }
 
-export interface DirectorSidePublishInput extends DirectorSideIdentityInput {
+export interface DirectorSidePublicationInput extends DirectorSideIdentityInput {
   readonly lease: DirectorSideTurnLease;
   readonly userMessage: DirectorSideMessageRecord;
   readonly assistantMessage: DirectorSideMessageRecord;
+}
+
+export interface DirectorSidePublishInput extends DirectorSidePublicationInput {
   readonly now: Date;
 }
 
@@ -341,12 +359,13 @@ function refreshWindow(
   readonly nowIso: string;
   readonly expiresAt: Date;
   readonly expiresAtMs: number;
-} {
+} | null {
   const nowMs = now.getTime();
   const hardMs = hardExpiresAt.getTime();
-  if (!Number.isFinite(nowMs) || !Number.isFinite(hardMs) || hardMs <= nowMs) {
-    throw new DirectorSideStoreContractError("旁路线程时间窗口无效或已达到 hard TTL");
+  if (!Number.isFinite(nowMs) || !Number.isFinite(hardMs)) {
+    throw new DirectorSideStoreContractError("旁路线程时间参数无效");
   }
+  if (hardMs <= nowMs) return null;
   const expiresAtMs = Math.min(nowMs + DIRECTOR_SIDE_IDLE_TTL_MS, hardMs);
   return { nowIso: now.toISOString(), expiresAt: new Date(expiresAtMs), expiresAtMs };
 }
@@ -540,7 +559,8 @@ if meta.status ~= "open" or meta.owner_user_id ~= ARGV[1]
   or meta.project_id ~= ARGV[2] or meta.conversation_id ~= ARGV[3] then
   return {"NOT_FOUND"}
 end
-return {"OK", meta_raw, state_raw}
+local lease_owner = redis.call("GET", KEYS[4]) or ""
+return {"OK", meta_raw, state_raw, lease_owner}
 `.trim();
 
 const INSPECT_SCRIPT = `
@@ -607,7 +627,6 @@ local meta = cjson.decode(meta_raw)
 local state = cjson.decode(state_raw)
 if meta.status ~= "open" or meta.owner_user_id ~= ARGV[1]
   or meta.project_id ~= ARGV[2] or meta.conversation_id ~= ARGV[3] then return {"NOT_FOUND"} end
-if tostring(state.revision) ~= ARGV[10] then return {"TURN_IN_PROGRESS"} end
 local found = nil
 for _, operation in ipairs(state.operations) do
   if operation.client_message_id == ARGV[4] then found = operation break end
@@ -617,6 +636,9 @@ if found then
   if found.status == "processing" then return {"IDEMPOTENCY_IN_PROGRESS"} end
   if found.status == "succeeded" then return {"ALREADY_SUCCEEDED"} end
   if found.status == "failed_final" then return {"ALREADY_FAILED_FINAL"} end
+end
+if tostring(state.revision) ~= ARGV[10] then return {"TURN_IN_PROGRESS"} end
+if found then
   if found.attempt_count >= ${String(DIRECTOR_SIDE_MAX_ATTEMPTS)} then return {"LIMIT_REACHED"} end
 else
   if #state.operations >= ${String(DIRECTOR_SIDE_MAX_LOGICAL_MESSAGES)} then return {"LIMIT_REACHED"} end
@@ -648,6 +670,21 @@ return {"STARTED", meta_raw, encoded}
 `.trim();
 
 const PUBLISH_SCRIPT = `${ENCODE_STATE_LUA}
+local function same_nullable(left, right)
+  if left == cjson.null then return right == cjson.null end
+  if right == cjson.null then return false end
+  return left == right
+end
+local function same_message(left, right)
+  return left.id == right.id
+    and tostring(left.sequence) == tostring(right.sequence)
+    and left.role == right.role
+    and left.content == right.content
+    and same_nullable(left.client_message_id, right.client_message_id)
+    and left.task_id == right.task_id
+    and same_nullable(left.reply_to_message_id, right.reply_to_message_id)
+    and left.created_at == right.created_at
+end
 local meta_raw = redis.call("GET", KEYS[1])
 local state_raw = redis.call("GET", KEYS[2])
 if not meta_raw or not state_raw then return {"NOT_FOUND"} end
@@ -655,19 +692,39 @@ local meta = cjson.decode(meta_raw)
 local state = cjson.decode(state_raw)
 if meta.status ~= "open" or meta.owner_user_id ~= ARGV[1]
   or meta.project_id ~= ARGV[2] or meta.conversation_id ~= ARGV[3] then return {"NOT_FOUND"} end
+local user_message = cjson.decode(ARGV[7])
+local assistant_message = cjson.decode(ARGV[8])
+local operation = nil
+for _, candidate in ipairs(state.operations) do
+  if candidate.task_id == ARGV[5] then operation = candidate break end
+end
+if operation and operation.status == "succeeded" then
+  local replay_user_sequence = tonumber(ARGV[6]) * 2 + 1
+  if tonumber(user_message.sequence) ~= replay_user_sequence
+    or tonumber(assistant_message.sequence) ~= replay_user_sequence + 1
+    or operation.user_message_id ~= user_message.id
+    or operation.director_message_id ~= assistant_message.id then return {"PUBLICATION_MISMATCH"} end
+  local stored_user = nil
+  local stored_assistant = nil
+  for _, message in ipairs(state.messages) do
+    if message.id == operation.user_message_id then stored_user = message end
+    if message.id == operation.director_message_id then stored_assistant = message end
+  end
+  if not stored_user or not stored_assistant
+    or not same_message(stored_user, user_message)
+    or not same_message(stored_assistant, assistant_message) then return {"PUBLICATION_MISMATCH"} end
+  return {"REPLAYED", meta_raw, state_raw}
+end
+if ARGV[12] == "RECONCILE" then return {"NOT_PUBLISHED"} end
+if ARGV[12] ~= "COMMIT" then return {"INVALID_MODE"} end
 local active = state.active_turn
 if active == cjson.null or active.owner_token ~= ARGV[4] or active.task_id ~= ARGV[5]
   or tostring(active.expected_revision) ~= ARGV[6] or tostring(state.revision) ~= ARGV[6]
   or redis.call("GET", KEYS[4]) ~= ARGV[4] then return {"FENCE_MISS"} end
-local operation = nil
-for _, candidate in ipairs(state.operations) do
-  if candidate.client_message_id == active.client_message_id then operation = candidate break end
-end
-if not operation or operation.status ~= "processing" or operation.task_id ~= ARGV[5] then
+if user_message.id ~= active.client_message_id
+  or not operation or operation.status ~= "processing" or operation.task_id ~= ARGV[5] then
   return {"FENCE_MISS"}
 end
-local user_message = cjson.decode(ARGV[7])
-local assistant_message = cjson.decode(ARGV[8])
 local expected_user_sequence = state.revision * 2 + 1
 if user_message.id ~= active.client_message_id
   or user_message.client_message_id ~= active.client_message_id
@@ -809,6 +866,33 @@ function messagesForSuccess(
   return [user, assistant];
 }
 
+function samePublicationMessage(
+  left: Readonly<DirectorSideMessageRecord>,
+  right: Readonly<DirectorSideMessageRecord>
+): boolean {
+  return JSON.stringify(toStoredMessage(left)) === JSON.stringify(toStoredMessage(right));
+}
+
+function publicationResult(
+  parts: readonly string[],
+  input: Readonly<DirectorSidePublicationInput>
+): Extract<DirectorSidePublishStoreResult, { readonly kind: "published" }> {
+  const thread = replySnapshot(parts);
+  const parsedState = StoredStateSchema.parse(parseJson(parts[2] ?? "", "state"));
+  const operation = operationFor(parsedState, input.userMessage.id);
+  if (operation?.status !== "succeeded" || operation.task_id !== input.lease.taskId) {
+    throw new DirectorSideStoreContractError("publish 成功结果缺少当前 task 的 succeeded operation");
+  }
+  const [userMessage, assistantMessage] = messagesForSuccess(thread, operation);
+  if (
+    !samePublicationMessage(userMessage, input.userMessage) ||
+    !samePublicationMessage(assistantMessage, input.assistantMessage)
+  ) {
+    throw new DirectorSideStoreContractError("publish 成功结果与提交 pair 不一致");
+  }
+  return { kind: "published", thread, userMessage, assistantMessage };
+}
+
 export function createDirectorSideThreadStore(
   deps: Readonly<DirectorSideThreadStoreDeps>
 ): DirectorSideThreadStore {
@@ -839,6 +923,9 @@ export function createDirectorSideThreadStore(
       }
       const hardExpiresAt = new Date(input.now.getTime() + DIRECTOR_SIDE_HARD_TTL_MS);
       const window = refreshWindow(input.now, hardExpiresAt);
+      if (window === null) {
+        throw new DirectorSideStoreContractError("新旁路线程 hard TTL 计算结果无效");
+      }
       const meta = StoredMetaSchema.parse({
         v: 1,
         tenant_id: input.tenantId,
@@ -910,7 +997,17 @@ export function createDirectorSideThreadStore(
       if (parts[0] !== "OK") {
         throw new DirectorSideStoreContractError(`get Lua 未知结果：${String(parts[0])}`);
       }
-      return { kind: "found", thread: replySnapshot(parts) };
+      const thread = replySnapshot(parts);
+      if (thread.activeTurn !== null) {
+        const leaseOwner = parts[3] ?? "";
+        if (leaseOwner === "") {
+          return { kind: "orphaned", thread, activeTurn: thread.activeTurn };
+        }
+        if (leaseOwner !== thread.activeTurn.ownerToken) {
+          throw new DirectorSideStoreContractError("active turn 与 lease owner 不一致");
+        }
+      }
+      return { kind: "found", thread };
     },
 
     async inspectOperation(input) {
@@ -993,6 +1090,7 @@ export function createDirectorSideThreadStore(
 
     async beginAttempt(input) {
       const window = refreshWindow(input.now, input.hardExpiresAt);
+      if (window === null) return { kind: "not_found" };
       const keys = sideKeys(input);
       const connectionEpoch = deps.client.connectionEpoch;
       const parts = await evaluate(BEGIN_ATTEMPT_SCRIPT, keys, [
@@ -1061,8 +1159,38 @@ export function createDirectorSideThreadStore(
       }
     },
 
+    async reconcilePublication(input) {
+      const parts = await evaluate(PUBLISH_SCRIPT, sideKeys(input), [
+        input.ownerUserId,
+        input.projectId,
+        input.conversationId,
+        input.lease.ownerToken,
+        input.lease.taskId,
+        String(input.lease.expectedRevision),
+        JSON.stringify(toStoredMessage(input.userMessage)),
+        JSON.stringify(toStoredMessage(input.assistantMessage)),
+        "",
+        "",
+        "",
+        "RECONCILE"
+      ]);
+      switch (replyCode(parts)) {
+        case "REPLAYED":
+          return publicationResult(parts, input);
+        case "NOT_PUBLISHED":
+          return { kind: "not_published" };
+        case "NOT_FOUND":
+          return { kind: "not_found" };
+        case "PUBLICATION_MISMATCH":
+          throw new DirectorSideStoreContractError("publish 对账命中当前 task，但冻结 pair 不一致");
+        default:
+          throw new DirectorSideStoreContractError(`publish 对账 Lua 未知结果：${replyCode(parts)}`);
+      }
+    },
+
     async publish(input) {
       const window = refreshWindow(input.now, input.lease.hardExpiresAt);
+      if (window === null) return { kind: "not_found" };
       const parts = await evaluate(PUBLISH_SCRIPT, sideKeys(input), [
         input.ownerUserId,
         input.projectId,
@@ -1074,20 +1202,18 @@ export function createDirectorSideThreadStore(
         JSON.stringify(toStoredMessage(input.assistantMessage)),
         window.nowIso,
         window.expiresAt.toISOString(),
-        String(window.expiresAtMs)
+        String(window.expiresAtMs),
+        "COMMIT"
       ]);
       if (parts[0] === "NOT_FOUND") return { kind: "not_found" };
       if (parts[0] === "FENCE_MISS") return { kind: "fence_miss" };
-      if (parts[0] !== "PUBLISHED") {
+      if (parts[0] === "PUBLICATION_MISMATCH") {
+        throw new DirectorSideStoreContractError("publish 重放命中当前 task，但冻结 pair 不一致");
+      }
+      if (parts[0] !== "PUBLISHED" && parts[0] !== "REPLAYED") {
         throw new DirectorSideStoreContractError(`publish Lua 未知结果：${String(parts[0])}`);
       }
-      const thread = replySnapshot(parts);
-      const userMessage = thread.messages.at(-2);
-      const assistantMessage = thread.messages.at(-1);
-      if (userMessage?.id !== input.userMessage.id || assistantMessage?.id !== input.assistantMessage.id) {
-        throw new DirectorSideStoreContractError("publish 返回消息与提交 pair 不一致");
-      }
-      return { kind: "published", thread, userMessage, assistantMessage };
+      return publicationResult(parts, input);
     },
 
     async settleAttempt(input) {

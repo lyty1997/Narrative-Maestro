@@ -10,6 +10,7 @@ import {
   createDirectorSideThreadStore,
   createDirectorSideTurnLeaseService,
   createValkeyClient,
+  DirectorSideStoreContractError,
   loadValkeyConfigFromEnv,
   type DirectorSideMessageRecord,
   type DirectorSideThreadStore,
@@ -107,7 +108,7 @@ describe("真实 Valkey：Director side thread store", () => {
     await store.closeThread({ ...f.identity, now: minutesAfter(f.create.now, 1) });
   });
 
-  it("同一 logical message 只执行一次，owner/revision CAS 原子发布完整 pair", async () => {
+  it("同一 logical message 只执行一次，publish 原子提交并精确幂等重放旧 pair", async () => {
     const f = fixture();
     const created = await store.create(f.create);
     if (created.kind !== "created") throw new Error("fixture create 应成功");
@@ -167,6 +168,13 @@ describe("真实 Valkey：Director side thread store", () => {
       replyToMessageId: clientMessageId,
       createdAt: minutesAfter(f.create.now, 1, 2)
     };
+    const publication = {
+      ...f.identity,
+      lease: begun.lease,
+      userMessage,
+      assistantMessage
+    };
+    await expect(store.reconcilePublication(publication)).resolves.toEqual({ kind: "not_published" });
     const foreignLease = { ...begun.lease, ownerToken: createUuidV7() };
     await expect(
       store.publish({
@@ -186,25 +194,271 @@ describe("真实 Valkey：Director side thread store", () => {
         now: assistantMessage.createdAt
       })
     ).resolves.toEqual({ kind: "fence_miss" });
-    const published = await store.publish({
-      ...f.identity,
-      lease: begun.lease,
-      userMessage,
-      assistantMessage,
-      now: assistantMessage.createdAt
-    });
+    const published = await store.publish({ ...publication, now: assistantMessage.createdAt });
     expect(published).toMatchObject({
       kind: "published",
       thread: { revision: 1 },
       userMessage: { id: clientMessageId, sequence: 1 },
       assistantMessage: { id: directorMessageId, sequence: 2 }
     });
+
+    const nextClientMessageId = createUuidV7();
+    const nextTaskId = createUuidV7();
+    const nextDirectorMessageId = createUuidV7();
+    const nextBegun = await store.beginAttempt({
+      ...f.identity,
+      clientMessageId: nextClientMessageId,
+      requestHash: "e".repeat(64),
+      content: "继续推进旁路线程。",
+      taskId: nextTaskId,
+      directorMessageId: nextDirectorMessageId,
+      ownerToken: createUuidV7(),
+      expectedRevision: 1,
+      now: minutesAfter(f.create.now, 2),
+      hardExpiresAt: created.thread.hardExpiresAt
+    });
+    if (nextBegun.kind !== "started") throw new Error(`第二次 begin 应成功：${nextBegun.kind}`);
+    const nextPublished = await store.publish({
+      ...f.identity,
+      lease: nextBegun.lease,
+      userMessage: {
+        id: nextClientMessageId,
+        sequence: 3,
+        role: "user",
+        content: "继续推进旁路线程。",
+        clientMessageId: nextClientMessageId,
+        taskId: nextTaskId,
+        replyToMessageId: null,
+        createdAt: minutesAfter(f.create.now, 2)
+      },
+      assistantMessage: {
+        id: nextDirectorMessageId,
+        sequence: 4,
+        role: "director",
+        content: "第二组回答。",
+        clientMessageId: null,
+        taskId: nextTaskId,
+        replyToMessageId: nextClientMessageId,
+        createdAt: minutesAfter(f.create.now, 2, 2)
+      },
+      now: minutesAfter(f.create.now, 2, 2)
+    });
+    if (nextPublished.kind !== "published") throw new Error("第二次 publish 应成功");
+    const expiryAfterSecondPublish = nextPublished.thread.expiresAt;
+
+    await expect(store.reconcilePublication(publication)).resolves.toMatchObject({
+      kind: "published",
+      thread: { revision: 2, expiresAt: expiryAfterSecondPublish },
+      userMessage: { id: clientMessageId, sequence: 1 },
+      assistantMessage: { id: directorMessageId, sequence: 2 }
+    });
+    await expect(
+      store.publish({ ...publication, now: minutesAfter(f.create.now, 10) })
+    ).resolves.toMatchObject({
+      kind: "published",
+      thread: { revision: 2, expiresAt: expiryAfterSecondPublish },
+      userMessage: { id: clientMessageId, sequence: 1 },
+      assistantMessage: { id: directorMessageId, sequence: 2 }
+    });
+    const afterReplay = await store.get(f.identity);
+    expect(afterReplay).toMatchObject({
+      kind: "found",
+      thread: { revision: 2, expiresAt: expiryAfterSecondPublish, messages: [{}, {}, {}, {}] }
+    });
+
+    const mismatchedPublication = {
+      ...publication,
+      // 旧 service 补偿只比较 ID/task/content，created_at 漂移会被静默接受；Store 必须比较完整冻结 pair。
+      assistantMessage: { ...assistantMessage, createdAt: minutesAfter(f.create.now, 1, 3) }
+    };
+    await expect(store.reconcilePublication(mismatchedPublication)).rejects.toBeInstanceOf(
+      DirectorSideStoreContractError
+    );
+    await expect(
+      store.publish({ ...mismatchedPublication, now: minutesAfter(f.create.now, 10) })
+    ).rejects.toBeInstanceOf(DirectorSideStoreContractError);
     await expect(
       store.inspectOperation({ ...f.identity, clientMessageId, requestHash })
     ).resolves.toMatchObject({ kind: "succeeded", userMessage: { id: clientMessageId } });
     await expect(
       store.inspectOperation({ ...f.identity, clientMessageId, requestHash: "d".repeat(64) })
     ).resolves.toEqual({ kind: "message_id_conflict" });
+    await store.closeThread({ ...f.identity, now: minutesAfter(f.create.now, 11) });
+  });
+
+  it("GET 在同一 Lua 快照识别已失租 active turn，并允许审计后原子转为 retryable", async () => {
+    const f = fixture();
+    const created = await store.create(f.create);
+    if (created.kind !== "created") throw new Error("fixture create 应成功");
+    const begun = await store.beginAttempt({
+      ...f.identity,
+      clientMessageId: createUuidV7(),
+      requestHash: "9".repeat(64),
+      content: "进程崩溃前已 claim 的问题",
+      taskId: createUuidV7(),
+      directorMessageId: createUuidV7(),
+      ownerToken: createUuidV7(),
+      expectedRevision: 0,
+      now: minutesAfter(f.create.now, 1),
+      hardExpiresAt: created.thread.hardExpiresAt
+    });
+    if (begun.kind !== "started") throw new Error("begin 应成功");
+
+    await client.eval('return redis.call("DEL", KEYS[1])', [begun.lease.leaseKey], []);
+    const orphaned = await store.get(f.identity);
+    expect(orphaned).toMatchObject({
+      kind: "orphaned",
+      activeTurn: { taskId: begun.lease.taskId, ownerToken: begun.lease.ownerToken }
+    });
+    if (orphaned.kind !== "orphaned") throw new Error("失租 active turn 应被 GET 识别为 orphan");
+
+    await expect(
+      store.abandonAttempt({
+        ...f.identity,
+        activeTurn: orphaned.activeTurn,
+        expiresAt: orphaned.thread.expiresAt
+      })
+    ).resolves.toEqual({ kind: "abandoned" });
+    await expect(store.get(f.identity)).resolves.toMatchObject({
+      kind: "found",
+      thread: { activeTurn: null }
+    });
+    await expect(
+      store.inspectOperation({
+        ...f.identity,
+        clientMessageId: orphaned.activeTurn.clientMessageId,
+        requestHash: "9".repeat(64)
+      })
+    ).resolves.toMatchObject({ kind: "retryable" });
+    await store.closeThread({ ...f.identity, now: minutesAfter(f.create.now, 2) });
+  });
+
+  it("同 ID operation 的成功重放与 hash conflict 优先于过期 revision fence", async () => {
+    const f = fixture();
+    const created = await store.create(f.create);
+    if (created.kind !== "created") throw new Error("fixture create 应成功");
+    const clientMessageId = createUuidV7();
+    const directorMessageId = createUuidV7();
+    const taskId = createUuidV7();
+    const requestHash = "1".repeat(64);
+    const content = "并发相同 ID 的旁路问题";
+    const begun = await store.beginAttempt({
+      ...f.identity,
+      clientMessageId,
+      requestHash,
+      content,
+      taskId,
+      directorMessageId,
+      ownerToken: createUuidV7(),
+      expectedRevision: 0,
+      now: minutesAfter(f.create.now, 1),
+      hardExpiresAt: created.thread.hardExpiresAt
+    });
+    if (begun.kind !== "started") throw new Error("fixture begin 应成功");
+    await expect(
+      store.publish({
+        ...f.identity,
+        lease: begun.lease,
+        userMessage: {
+          id: clientMessageId,
+          sequence: 1,
+          role: "user",
+          content,
+          clientMessageId,
+          taskId,
+          replyToMessageId: null,
+          createdAt: minutesAfter(f.create.now, 1)
+        },
+        assistantMessage: {
+          id: directorMessageId,
+          sequence: 2,
+          role: "director",
+          content: "并发回复已经发布。",
+          clientMessageId: null,
+          taskId,
+          replyToMessageId: clientMessageId,
+          createdAt: minutesAfter(f.create.now, 1, 1)
+        },
+        now: minutesAfter(f.create.now, 1, 1)
+      })
+    ).resolves.toMatchObject({ kind: "published", thread: { revision: 1 } });
+
+    const staleBegin = {
+      ...f.identity,
+      clientMessageId,
+      requestHash,
+      content,
+      taskId: createUuidV7(),
+      directorMessageId: createUuidV7(),
+      ownerToken: createUuidV7(),
+      expectedRevision: 0,
+      now: minutesAfter(f.create.now, 2),
+      hardExpiresAt: created.thread.hardExpiresAt
+    };
+    await expect(store.beginAttempt(staleBegin)).resolves.toEqual({ kind: "already_succeeded" });
+    await expect(store.beginAttempt({ ...staleBegin, requestHash: "2".repeat(64) })).resolves.toEqual({
+      kind: "message_id_conflict"
+    });
+    await store.closeThread({ ...f.identity, now: minutesAfter(f.create.now, 3) });
+  });
+
+  it("begin/publish 跨越 hard TTL 返回 not-found，非法日期仍 fail loud", async () => {
+    const f = fixture();
+    const created = await store.create(f.create);
+    if (created.kind !== "created") throw new Error("fixture create 应成功");
+    const clientMessageId = createUuidV7();
+    const taskId = createUuidV7();
+    const directorMessageId = createUuidV7();
+    const beginInput = {
+      ...f.identity,
+      clientMessageId,
+      requestHash: "3".repeat(64),
+      content: "跨越 hard TTL 的问题",
+      taskId,
+      directorMessageId,
+      ownerToken: createUuidV7(),
+      expectedRevision: 0,
+      hardExpiresAt: created.thread.hardExpiresAt
+    };
+    await expect(store.beginAttempt({ ...beginInput, now: created.thread.hardExpiresAt })).resolves.toEqual({
+      kind: "not_found"
+    });
+    await expect(store.beginAttempt({ ...beginInput, now: new Date(Number.NaN) })).rejects.toBeInstanceOf(
+      DirectorSideStoreContractError
+    );
+
+    const begun = await store.beginAttempt({ ...beginInput, now: minutesAfter(f.create.now, 1) });
+    if (begun.kind !== "started") throw new Error("未到 hard TTL 时 begin 应成功");
+    const publishInput = {
+      ...f.identity,
+      lease: begun.lease,
+      userMessage: {
+        id: clientMessageId,
+        sequence: 1,
+        role: "user" as const,
+        content: beginInput.content,
+        clientMessageId,
+        taskId,
+        replyToMessageId: null,
+        createdAt: minutesAfter(f.create.now, 1)
+      },
+      assistantMessage: {
+        id: directorMessageId,
+        sequence: 2,
+        role: "director" as const,
+        content: "迟到答案不得发布。",
+        clientMessageId: null,
+        taskId,
+        replyToMessageId: clientMessageId,
+        createdAt: created.thread.hardExpiresAt
+      }
+    };
+    await expect(store.publish({ ...publishInput, now: created.thread.hardExpiresAt })).resolves.toEqual({
+      kind: "not_found"
+    });
+    await expect(store.publish({ ...publishInput, now: new Date(Number.NaN) })).rejects.toBeInstanceOf(
+      DirectorSideStoreContractError
+    );
     await store.closeThread({ ...f.identity, now: minutesAfter(f.create.now, 2) });
   });
 

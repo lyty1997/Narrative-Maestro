@@ -133,11 +133,46 @@ export const CrossChapterSignalSchema = z.record(PostgresTextSchema, ReviewJsonV
 export const CrossChapterSignalsSchema = z.array(CrossChapterSignalSchema);
 export type CrossChapterSignal = z.infer<typeof CrossChapterSignalSchema>;
 
+interface ReviewReportSemanticInput {
+  readonly conclusion: z.infer<typeof InternalReviewConclusionSchema>;
+  readonly issues: readonly {
+    readonly severity: z.infer<typeof InternalReviewSeveritySchema>;
+    readonly blocks_next_chapter: boolean;
+  }[];
+}
+
+/** Reviewer spec 明确的报告级一致性；provider 输出与持久化边界复用同一组约束。 */
+export function refineReviewReportSemantics(
+  report: Readonly<ReviewReportSemanticInput>,
+  ctx: z.RefinementCtx
+): void {
+  if (
+    report.issues.some((issue) => issue.severity === "blocking") &&
+    report.conclusion !== "must_revise" &&
+    report.conclusion !== "must_rollback"
+  ) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["conclusion"],
+      message: "包含 blocking issue 时 conclusion 必须为 must_revise 或 must_rollback"
+    });
+  }
+  report.issues.forEach((issue, index) => {
+    if (issue.severity === "blocking" && !issue.blocks_next_chapter) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["issues", index, "blocks_next_chapter"],
+        message: "blocking issue 必须显式阻塞下一章"
+      });
+    }
+  });
+}
+
 /**
  * Repository 写入的完整领域事实。严格 object 是为了防止滚动版本间把未知字段静默剥离后落库。
  * crossChapterSignals 可省略；M1 textual 路径会明确规范化为 []。
  */
-export const ReviewReportFactSchema = z
+const ReviewReportFactObjectSchema = z
   .object({
     id: UuidSchema,
     tenantId: UuidSchema,
@@ -152,10 +187,14 @@ export const ReviewReportFactSchema = z
   })
   .strict();
 
-export const ReviewReportRecordSchema = ReviewReportFactSchema.extend({
+export const ReviewReportFactSchema = ReviewReportFactObjectSchema.superRefine(refineReviewReportSemantics);
+
+export const ReviewReportRecordSchema = ReviewReportFactObjectSchema.extend({
   deletedAt: z.date().nullable(),
   createdAt: z.date()
-}).strict();
+})
+  .strict()
+  .superRefine(refineReviewReportSemantics);
 
 export type ReviewReportFactInput = z.input<typeof ReviewReportFactSchema>;
 export type ReviewReportFact = z.output<typeof ReviewReportFactSchema>;

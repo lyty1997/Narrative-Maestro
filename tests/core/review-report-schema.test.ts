@@ -113,6 +113,23 @@ describe("ReviewReport internal schema", () => {
     {
       name: "报告混入未知顶层字段",
       value: { ...VALID_REPORT, wire_conclusion: "pass" }
+    },
+    {
+      name: "pass 结论包含阻塞问题",
+      value: {
+        ...VALID_REPORT,
+        conclusion: "pass",
+        overallRecommendation: "continue",
+        issues: [{ ...VALID_REPORT.issues[0], severity: "blocking", blocks_next_chapter: true }]
+      }
+    },
+    {
+      name: "阻塞问题未显式阻塞下一章",
+      value: {
+        ...VALID_REPORT,
+        conclusion: "must_revise",
+        issues: [{ ...VALID_REPORT.issues[0], severity: "blocking", blocks_next_chapter: false }]
+      }
     }
   ])("拒绝 $name", ({ value }) => {
     expect(ReviewReportFactSchema.safeParse(value).success).toBe(false);

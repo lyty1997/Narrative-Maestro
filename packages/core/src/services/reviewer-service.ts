@@ -24,6 +24,7 @@ import type { ChapterId, CommandContext, ProjectId, RequestContext, TenantContex
 import type { IdempotentOutcome, TenantDb, WithTenantTransaction } from "../db/transaction.ts";
 import type { ReviewChapterCommand } from "../domain/commands.ts";
 import {
+  refineReviewReportSemantics,
   ReviewOverallRecommendationSchema,
   ReviewReportFactSchema,
   type ReviewReportRecord
@@ -103,7 +104,8 @@ export const ReviewerTextualOutputSchema = z
     overall_recommendation: ReviewOverallRecommendationSchema,
     issues: z.array(ReviewerTextualIssueOutputSchema)
   })
-  .strict();
+  .strict()
+  .superRefine(refineReviewReportSemantics);
 
 export type ReviewerTextualOutput = z.infer<typeof ReviewerTextualOutputSchema>;
 

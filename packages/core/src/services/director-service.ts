@@ -1090,6 +1090,9 @@ async function withMainTurnLease<T>(
   let loss: Error | null = null;
   const controller = new AbortController();
   let watcher: Promise<void> | undefined;
+  const assertNotLost = (): void => {
+    if (loss !== null) throw new DirectorLeaseLostError(loss);
+  };
   try {
     const acquired = await deps.leaseService.acquire(ctx.tenantId, conversationId);
     if (!acquired.acquired) {
@@ -1111,8 +1114,10 @@ async function withMainTurnLease<T>(
       signal: controller.signal,
       loss: () => loss,
       assertActive: async () => {
-        if (loss !== null) throw new DirectorLeaseLostError(loss);
+        assertNotLost();
         const owned = await deps.leaseService.isOwner(acquiredLease);
+        // renewal watcher 可能在 owner probe await 期间已判定失权；旧 probe 的 true 不能重新放行业务写。
+        assertNotLost();
         if (!owned) {
           loss = new DirectorLeaseLostError();
           controller.abort(loss);

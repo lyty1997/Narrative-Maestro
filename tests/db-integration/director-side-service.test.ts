@@ -606,7 +606,7 @@ describe("DirectorSideService（真 PG + Valkey）", () => {
         responseMode: "sync"
       })
     ).rejects.toMatchObject({ code: "director.side_thread_turn_in_progress" });
-    const active = await h.side.getThread(seed.ctx, seed.projectId, sideThreadId);
+    const active = await h.side.getThread(seed.ctx, requestContext(), seed.projectId, sideThreadId);
     expect(active.revision).toBe(0);
     expect(active.messages).toEqual([]);
     expect(active.activeTurn?.content).toBe("在途问题");
@@ -785,7 +785,7 @@ describe("DirectorSideService（真 PG + Valkey）", () => {
     ).rejects.toMatchObject({ code: "director.side_thread_message_id_conflict" });
     expect(safetyCalls).toBe(1);
     expect(gatewayCalls).toBe(0);
-    expect(await h.side.getThread(seed.ctx, seed.projectId, sideThreadId)).toMatchObject({
+    expect(await h.side.getThread(seed.ctx, requestContext(), seed.projectId, sideThreadId)).toMatchObject({
       revision: 0,
       messages: [],
       activeTurn: null
@@ -851,7 +851,7 @@ describe("DirectorSideService（真 PG + Valkey）", () => {
       code: "llm.gateway_circuit_tripped",
       params: { gateway_error_code: "llm.provider_timeout" }
     });
-    expect(await h.side.getThread(seed.ctx, seed.projectId, sideThreadId)).toMatchObject({
+    expect(await h.side.getThread(seed.ctx, requestContext(), seed.projectId, sideThreadId)).toMatchObject({
       revision: 0,
       messages: [],
       activeTurn: null
@@ -959,7 +959,7 @@ describe("DirectorSideService（真 PG + Valkey）", () => {
     });
     expect(gatewayCalls).toBe(1);
     expect(safetyCalls).toBe(2);
-    expect(await h.side.getThread(seed.ctx, seed.projectId, sideThreadId)).toMatchObject({
+    expect(await h.side.getThread(seed.ctx, requestContext(), seed.projectId, sideThreadId)).toMatchObject({
       revision: 0,
       messages: [],
       activeTurn: null
@@ -1016,12 +1016,14 @@ describe("DirectorSideService（真 PG + Valkey）", () => {
       responseMode: "sync"
     });
     await afterUsage.entered;
-    const active = await h.side.getThread(seed.ctx, seed.projectId, sideThreadId);
+    const active = await h.side.getThread(seed.ctx, requestContext(), seed.projectId, sideThreadId);
     const taskId = active.activeTurn?.taskId;
     if (taskId === undefined) throw new Error("活跃 task 应可对账");
     await h.side.closeThread(seed.ctx, seed.projectId, sideThreadId);
     await expect(pending).rejects.toMatchObject({ code: "director.side_thread_not_found" });
-    await expect(h.side.getThread(seed.ctx, seed.projectId, sideThreadId)).rejects.toMatchObject({
+    await expect(
+      h.side.getThread(seed.ctx, requestContext(), seed.projectId, sideThreadId)
+    ).rejects.toMatchObject({
       code: "director.side_thread_not_found"
     });
     const usage = await withTenantTransaction(seed.ctx, (db) =>

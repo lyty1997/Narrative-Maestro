@@ -216,13 +216,18 @@ describe("Director side API", () => {
     );
     const body: unknown = await response.json();
     expect(response.status).toBe(200);
-    expect(getThread).toHaveBeenCalledWith(
-      { tenantId: IDS.tenant, userId: IDS.user, userName: user.name },
-      IDS.project,
-      IDS.side
-    );
+    expect(getThread).toHaveBeenCalledOnce();
+    const call = getThread.mock.calls[0];
+    if (call === undefined) throw new Error("GET 应调用 DirectorSideService.getThread");
+    expect(call[0]).toEqual({ tenantId: IDS.tenant, userId: IDS.user, userName: user.name });
+    expect(typeof call[1].requestId).toBe("string");
+    expect(typeof call[1].traceId).toBe("string");
+    expect(call[1].startedAt).toBeInstanceOf(Date);
+    expect(call[2]).toBe(IDS.project);
+    expect(call[3]).toBe(IDS.side);
     expect(body).toMatchObject({
       data: {
+        status: "running",
         active_turn: {
           client_message_id: IDS.sideUser,
           task_id: IDS.task,

@@ -5,6 +5,7 @@
  */
 
 import {
+  ContentSafetyBlockedFailureBodySchema,
   ERROR_HTTP_STATUS,
   PostgresTextSchema,
   createUuidV7,
@@ -59,6 +60,7 @@ import {
   DirectorSideTurnLeaseUnavailableError
 } from "./director-side-turn-lease.ts";
 import { computeScopedRequestHash } from "./request-hash.ts";
+import { jsonValuesEqual } from "./json-semantics.ts";
 import type { ToolRegistry } from "./tool-registry.ts";
 
 const SIDE_TASK_KIND = "director_side_query" as const;
@@ -95,6 +97,7 @@ export interface DirectorSideService {
   ): Promise<DirectorSideThreadSnapshot>;
   getThread(
     ctx: TenantContext,
+    requestContext: RequestContext,
     projectId: ProjectId,
     sideThreadId: UUIDv7
   ): Promise<DirectorSideThreadSnapshot>;
@@ -249,8 +252,34 @@ function classifyFailure(error: unknown): ClassifiedFailure {
 }
 
 function throwFrozenFailure(failure: Readonly<DirectorSideFailureSnapshot>): never {
-  if (failure.errorCode === "content_safety.blocked" && failure.blockedTerms !== undefined) {
-    throw new ContentSafetyDomainError(failure.safetySource ?? "chat_input", failure.blockedTerms);
+  if (failure.errorCode === "content_safety.blocked") {
+    const parsed = ContentSafetyBlockedFailureBodySchema.safeParse({
+      error_code: failure.errorCode,
+      params: failure.params,
+      blocked_terms: failure.blockedTerms
+    });
+    if (
+      !parsed.success ||
+      (parsed.data.params.source !== "chat_input" && parsed.data.params.source !== "inspiration") ||
+      failure.safetySource !== parsed.data.params.source
+    ) {
+      throw new DirectorSideStoreContractError(
+        "Director side content_safety.blocked 冻结错误体不完整或字段不一致",
+        parsed.success ? undefined : parsed.error
+      );
+    }
+    throw new ContentSafetyDomainError(
+      parsed.data.params.source,
+      parsed.data.blocked_terms,
+      parsed.data.error_code
+    );
+  }
+  if (
+    failure.errorCode === "content_safety.revert_blocked" ||
+    failure.safetySource !== undefined ||
+    failure.blockedTerms !== undefined
+  ) {
+    throw new DirectorSideStoreContractError("Director side 冻结错误体的内容安全判别字段不一致");
   }
   throw new DomainError(failure.errorCode, { params: failure.params });
 }
@@ -493,15 +522,13 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
       const inspected = await deps.store.inspectOperation(operationIdentity);
       executionSignal?.throwIfAborted();
       if (inspected.kind !== "orphaned") return inspected;
-      const task = taskIdentity(inspected.thread, inspected.activeTurn);
-      await deps.audit.abandonIfUnfinished(ctx, requestContext, task);
-      // 一旦 durable abandon audit 已开始收敛，即使 shutdown 同时到达也必须完成 Store CAS，
-      // 不能把 task terminal 与 Valkey active_turn 再次拆开。
-      const abandoned = await deps.store.abandonAttempt({
-        ...operationIdentity,
-        activeTurn: inspected.activeTurn,
-        expiresAt: inspected.thread.expiresAt
-      });
+      const abandoned = await abandonOrphanedAttempt(
+        ctx,
+        requestContext,
+        operationIdentity,
+        inspected.thread,
+        inspected.activeTurn
+      );
       executionSignal?.throwIfAborted();
       if (abandoned.kind === "not_found") {
         return { kind: "not_found" as const };
@@ -510,6 +537,24 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
     }
     throw new DomainError("director.side_thread_turn_in_progress", {
       idempotencyFinal: false
+    });
+  };
+
+  const abandonOrphanedAttempt = async (
+    ctx: TenantContext,
+    requestContext: RequestContext,
+    input: Awaited<ReturnType<typeof identity>>,
+    thread: Readonly<DirectorSideThreadSnapshot>,
+    activeTurn: Readonly<NonNullable<DirectorSideThreadSnapshot["activeTurn"]>>
+  ) => {
+    const task = taskIdentity(thread, activeTurn);
+    await deps.audit.abandonIfUnfinished(ctx, requestContext, task);
+    // 一旦 durable abandon audit 已开始收敛，即使 shutdown 同时到达也必须完成 Store CAS，
+    // 不能把 task terminal 与 Valkey active_turn 再次拆开。
+    return deps.store.abandonAttempt({
+      ...input,
+      activeTurn,
+      expiresAt: thread.expiresAt
     });
   };
 
@@ -678,26 +723,45 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
         !(failure instanceof DirectorSideClosedDuringTurnError)
       ) {
         const currentClassified = classifyFailure(failure);
+        let settlementAttempted = false;
+        const recoverSettledFailure = async (): Promise<boolean> => {
+          const reconciled = await deps.store.inspectOperation(operationIdentity);
+          if (currentClassified.final && reconciled.kind === "failed_final") {
+            if (!jsonValuesEqual(reconciled.failure, currentClassified.snapshot)) {
+              throw new DirectorSideStoreContractError(
+                "Director side failure settlement 对账到不匹配的 failed_final"
+              );
+            }
+            return true;
+          }
+          return !currentClassified.final && reconciled.kind === "retryable";
+        };
         try {
           await retryConvergence(
             deps,
             begun.thread.hardExpiresAt,
             "director_side.store.failure_settlement_retry",
             async () => {
+              // 上一次 EVAL 可能已提交但丢失响应；先按 logical operation 对账，再决定是否仍需持租约重试。
+              if (settlementAttempted && (await recoverSettledFailure())) return;
               if (execution.loss() !== null) {
                 throw new DirectorSideLeaseLostError(execution.loss());
               }
+              settlementAttempted = true;
               const settled = await deps.store.settleAttempt({
                 ...baseIdentity,
                 lease: begun.lease,
                 final: currentClassified.final,
                 failure: currentClassified.snapshot
               });
-              if (settled.kind !== "settled") {
-                throw new DirectorSideStoreContractError(
-                  `Director side failure settlement 未收敛：${settled.kind}`
-                );
+              if (settled.kind === "settled") return;
+              if (await recoverSettledFailure()) return;
+              if (execution.loss() !== null) {
+                throw new DirectorSideLeaseLostError(execution.loss());
               }
+              throw new DirectorSideStoreContractError(
+                `Director side failure settlement 未收敛：${settled.kind}`
+              );
             }
           );
         } catch (settleError) {
@@ -860,7 +924,7 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
             )
         );
         lifecycle.taskCompleted = true;
-        const publishTime = now(deps);
+        const assistantCreatedAt = now(deps);
         const userMessage: DirectorSideMessageRecord = {
           id: command.clientMessageId,
           sequence: begun.thread.revision * 2 + 1,
@@ -879,41 +943,26 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
           clientMessageId: null,
           taskId,
           replyToMessageId: command.clientMessageId,
-          createdAt: publishTime
+          createdAt: assistantCreatedAt
+        };
+        const publication = {
+          ...baseIdentity,
+          lease: begun.lease,
+          userMessage,
+          assistantMessage
         };
         let publicationAttempted = false;
         const recoverPublished = async () => {
-          const reconciled = await deps.store.inspectOperation(operationIdentity);
+          const reconciled = await deps.store.reconcilePublication(publication);
           if (reconciled.kind === "not_found") throw new DirectorSideClosedDuringTurnError();
-          if (reconciled.kind !== "succeeded") return null;
-          const recoveredRevision = sideRevisionForPair(reconciled.userMessage, reconciled.assistantMessage);
-          if (
-            recoveredRevision !== begun.thread.revision + 1 ||
-            reconciled.thread.revision < recoveredRevision ||
-            reconciled.userMessage.id !== userMessage.id ||
-            reconciled.userMessage.taskId !== taskId ||
-            reconciled.userMessage.content !== userMessage.content ||
-            reconciled.assistantMessage.id !== assistantMessage.id ||
-            reconciled.assistantMessage.taskId !== taskId ||
-            reconciled.assistantMessage.content !== assistantMessage.content
-          ) {
-            throw new DirectorSideStoreContractError(
-              "Director side publish 歧义提交恢复结果与当前 task 不一致"
-            );
-          }
-          return {
-            kind: "published" as const,
-            thread: reconciled.thread,
-            userMessage: reconciled.userMessage,
-            assistantMessage: reconciled.assistantMessage
-          };
+          return reconciled.kind === "published" ? reconciled : null;
         };
         const published = await retryConvergence(
           deps,
           begun.thread.hardExpiresAt,
           "director_side.store.success_publication_retry",
           async () => {
-            // 上一次 EVAL 可能已提交但丢失响应；先对账，只有确认尚未发布才重新 fencing。
+            // 上一次 EVAL 可能已提交但丢失响应；Store 以精确 pair 做只读对账，只有确认尚未发布才重新 fencing。
             if (publicationAttempted) {
               const recovered = await recoverPublished();
               if (recovered !== null) return recovered;
@@ -921,16 +970,14 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
             await execution.assertActive();
             publicationAttempted = true;
             const result = await deps.store.publish({
-              ...baseIdentity,
-              lease: begun.lease,
-              userMessage,
-              assistantMessage,
-              now: publishTime
+              ...publication,
+              // 只有真实的新发布才刷新 idle window；歧义重放由 Lua 只读返回，不使用该时间。
+              now: now(deps)
             });
             if (result.kind === "published") return result;
             if (result.kind === "not_found") throw new DirectorSideClosedDuringTurnError();
 
-            // Lua 可能已经提交发布、但连接在返回前中断；fence_miss 后按 operation ledger 对账。
+            // publish 本身支持精确幂等重放；额外 probe 覆盖更早一条在途歧义命令刚刚提交的跨连接竞态。
             const recovered = await recoverPublished();
             if (recovered !== null) return recovered;
             if (execution.loss() !== null) {
@@ -1004,16 +1051,39 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
       }
     },
 
-    async getThread(ctx, projectId, sideThreadId) {
+    getThread(ctx, requestContext, projectId, sideThreadId) {
       assertOpen();
-      const input = await identity(ctx, projectId, sideThreadId);
-      try {
-        const result = await deps.store.get(input);
-        if (result.kind === "not_found") throw new DomainError("director.side_thread_not_found");
-        return result.thread;
-      } catch (cause) {
-        throw surfaceFailure(cause);
-      }
+      const executionSignal = shutdownController.signal;
+      return track(
+        (async () => {
+          const input = await identity(ctx, projectId, sideThreadId, executionSignal);
+          for (let pass = 0; pass < 2; pass += 1) {
+            executionSignal.throwIfAborted();
+            const result = await deps.store.get(input);
+            executionSignal.throwIfAborted();
+            if (result.kind === "not_found") {
+              throw new DomainError("director.side_thread_not_found");
+            }
+            if (result.kind === "found") return result.thread;
+            const abandoned = await abandonOrphanedAttempt(
+              ctx,
+              requestContext,
+              input,
+              result.thread,
+              result.activeTurn
+            );
+            executionSignal.throwIfAborted();
+            if (abandoned.kind === "not_found") {
+              throw new DomainError("director.side_thread_not_found");
+            }
+          }
+          throw new DomainError("director.side_thread_turn_in_progress", {
+            idempotencyFinal: false
+          });
+        })().catch((cause: unknown) => {
+          throw surfaceFailure(cause);
+        })
+      );
     },
 
     createMessage(ctx, requestContext, command) {

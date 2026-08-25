@@ -598,6 +598,23 @@ describe("ReviewerService textual 真 PG 纵切", () => {
       })
     },
     {
+      label: "pass 结论包含 blocking issue",
+      mutate: (output: ReturnType<typeof validOutput>) => ({
+        ...output,
+        conclusion: "pass",
+        overall_recommendation: "continue",
+        issues: [{ ...firstOutputIssue(output), severity: "blocking", blocks_next_chapter: true }]
+      })
+    },
+    {
+      label: "blocking issue 未标记 blocks_next_chapter",
+      mutate: (output: ReturnType<typeof validOutput>) => ({
+        ...output,
+        conclusion: "must_revise",
+        issues: [{ ...firstOutputIssue(output), severity: "blocking", blocks_next_chapter: false }]
+      })
+    },
+    {
       label: "越权伪造规则化 metrics",
       mutate: (output: ReturnType<typeof validOutput>) => ({
         ...output,

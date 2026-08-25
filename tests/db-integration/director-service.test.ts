@@ -82,11 +82,13 @@ function createBarrier(): TestBarrier {
 interface FakeLease extends DirectorMainTurnLeaseService {
   readonly acquireCalls: number;
   readonly releaseCalls: number;
+  reportOwnerLost(): void;
 }
 
 interface FakeLeaseOptions {
   readonly acquireFailure?: Error;
   readonly beforeRelease?: () => Promise<void>;
+  readonly ownerProbeBarrier?: TestBarrier;
 }
 
 function createFakeLease(options: Readonly<FakeLeaseOptions> = {}): FakeLease {
@@ -94,6 +96,7 @@ function createFakeLease(options: Readonly<FakeLeaseOptions> = {}): FakeLease {
   let releaseCalls = 0;
   let locked = false;
   let currentOwner: string | null = null;
+  let reportRenewalOutcome: ((outcome: DirectorLeaseRenewalOutcome) => void) | undefined;
 
   return {
     get acquireCalls() {
@@ -121,7 +124,12 @@ function createFakeLease(options: Readonly<FakeLeaseOptions> = {}): FakeLease {
       });
     },
     renew: (lease) => Promise.resolve(locked && currentOwner === lease.ownerToken),
-    isOwner: (lease) => Promise.resolve(locked && currentOwner === lease.ownerToken),
+    isOwner: async (lease) => {
+      // 先冻结 probe 观察值，精确模拟 EVAL 已读到 owner、响应尚未回到调用方时 renewal 判定失权。
+      const owned = locked && currentOwner === lease.ownerToken;
+      await options.ownerProbeBarrier?.wait();
+      return owned;
+    },
     release: async (lease) => {
       releaseCalls += 1;
       if (currentOwner !== lease.ownerToken) return false;
@@ -136,17 +144,25 @@ function createFakeLease(options: Readonly<FakeLeaseOptions> = {}): FakeLease {
       const outcome = new Promise<DirectorLeaseRenewalOutcome>((resolve) => {
         settle = resolve;
       });
+      reportRenewalOutcome = (renewalOutcome) => {
+        if (settled) return;
+        settled = true;
+        settle(renewalOutcome);
+      };
       const supervisor: DirectorLeaseRenewalSupervisor = {
         outcome,
         stop: () => {
-          if (!settled) {
-            settled = true;
-            settle({ kind: "stopped" });
-          }
+          reportRenewalOutcome?.({ kind: "stopped" });
           return Promise.resolve();
         }
       };
       return supervisor;
+    },
+    reportOwnerLost: () => {
+      if (reportRenewalOutcome === undefined) {
+        throw new Error("续租监督器尚未启动");
+      }
+      reportRenewalOutcome({ kind: "owner_lost" });
     },
     close: () => Promise.resolve()
   };
@@ -296,6 +312,7 @@ interface HarnessOptions extends FakeGatewayOptions {
   readonly safety?: ContentSafetyService;
   readonly leaseAcquireFailure?: Error;
   readonly beforeLeaseRelease?: () => Promise<void>;
+  readonly ownerProbeBarrier?: TestBarrier;
 }
 
 function createHarness(
@@ -309,7 +326,8 @@ function createHarness(
 } {
   const lease = createFakeLease({
     ...(options.leaseAcquireFailure === undefined ? {} : { acquireFailure: options.leaseAcquireFailure }),
-    ...(options.beforeLeaseRelease === undefined ? {} : { beforeRelease: options.beforeLeaseRelease })
+    ...(options.beforeLeaseRelease === undefined ? {} : { beforeRelease: options.beforeLeaseRelease }),
+    ...(options.ownerProbeBarrier === undefined ? {} : { ownerProbeBarrier: options.ownerProbeBarrier })
   });
   const gateway = createFakeGateway(seed, options);
   const safety: ContentSafetyService =
@@ -657,6 +675,32 @@ describe("DirectorService（真 PG）", () => {
         commandContext("director.message.create")
       )
     ).rejects.toMatchObject({
+      code: "system.dependency_unavailable",
+      httpStatus: 503,
+      params: { dependency: "coordination" },
+      idempotencyFinal: false
+    });
+    expect(await readMessages(seed)).toEqual([]);
+    expect(harness.gateway.calls).toBe(0);
+    await harness.service.close();
+  });
+
+  it("owner probe 等待期间 renewal 失权时，旧 probe 的 true 不能放行任何业务写", async () => {
+    const seed = await seedDirector();
+    const ownerProbeBarrier = createBarrier();
+    const harness = createHarness(seed, { ownerProbeBarrier });
+    const pending = harness.service.createMessage(
+      seed.ctx,
+      requestContext(),
+      messageCommand(seed),
+      commandContext("director.message.create")
+    );
+    await ownerProbeBarrier.entered;
+
+    harness.lease.reportOwnerLost();
+    ownerProbeBarrier.release();
+
+    await expect(pending).rejects.toMatchObject({
       code: "system.dependency_unavailable",
       httpStatus: 503,
       params: { dependency: "coordination" },

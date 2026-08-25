@@ -63,6 +63,7 @@ export function createDirectorRoutes(deps: Readonly<DirectorRouteDeps>): Hono<Ap
 
   routes.get("/:projectId/director/side-threads/:sideThreadId", async (c) => {
     const ctx = c.get("tenantContext");
+    const requestContext = c.get("requestContext");
     const projectId = requireUuidParam(c, "projectId", "project.not_found", "project_id");
     const sideThreadId = requireUuidParam(
       c,
@@ -70,7 +71,7 @@ export function createDirectorRoutes(deps: Readonly<DirectorRouteDeps>): Hono<Ap
       "director.side_thread_not_found",
       "side_thread_id"
     );
-    const thread = await deps.directorSideService.getThread(ctx, projectId, sideThreadId);
+    const thread = await deps.directorSideService.getThread(ctx, requestContext, projectId, sideThreadId);
     return ok(c, directorSideThreadToResource(thread));
   });
 

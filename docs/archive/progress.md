@@ -3938,3 +3938,73 @@ report/task/issue identity。成功事务以 CAS 将 `REVIEWING → USER_REVIEW`
 通过，Vitest 49 files / 566 tests 通过，另有既有 1 file / 1 test skipped；API/Web 生产构建通过。M1.B.05 当前保持 `[→]`：本地
 改动尚未提交、推送并取得远程 CI 证据，且 #135 用户审核决策入口仍是 #130 的关闭门禁，不把本地 Reviewer 纵切完成等同于父
 issue 已关闭。
+
+### 2026-08-25 | Reviewer 报告语义与 Director 旁路竞态再收口
+
+**复核结论**：后续 review 的 5 条评论均属实，无误报。Reviewer textual 输出只校验字段形状，允许
+`pass + blocking` 与 blocking issue 未标记 `blocks_next_chapter` 的矛盾报告进入成功事务。Director side 的 begin Lua
+又在 existing operation 前执行 revision fence，使同 ID 请求的成功重放或 hash conflict 被竞态误报为 turn in progress；
+合法 hard TTL 跨越与非法日期共用 Store contract error，导致迟到 begin/publish 暴露 `system.unknown`。failure settlement
+提交后丢回包时没有先对账，可能以 lease loss/fence miss 覆盖原冻结错误；损坏的内容安全冻结体也可能形成缺少
+`blocked_terms` 的 422，或被构造器静默重算字段。
+
+**修复与反复变更取舍**：provider 输出和持久 ReviewReport 现在共用报告级语义 refinement，只固化 spec 明示的
+`blocking → must_revise/must_rollback + blocks_next_chapter=true`，不额外禁止 pass 携带 normal/important issue。begin Lua
+先解析同 ID 的 hash 与 terminal/processing 状态，再只对全新或 retryable claim 执行 revision fence；revision 仍保护所有新写，
+没有为重放放宽 CAS。hard TTL 到期在 begin/publish 边界稳定返回 not-found，非有限日期继续 fail loud。
+
+`1733f2a` 已正确建立“publish 歧义提交先对账、未提交才重新 fencing”，本轮把同一原则补到 failure settlement：只接受
+logical operation 上与当前 snapshot 完全匹配的 failed-final（或对应 retryable）终态，不持失效 owner 发起新写。
+`cb2af42` 对 completed terminal audit 与临时 Store settlement 的解耦继续保留，本轮不会追加第二个 task terminal。
+冻结内容安全错误按共享专用 schema 完整核验 code/params/source/severity/count/terms；缺失或漂移统一 fail closed 500，
+有效快照才原样恢复 422。
+
+**本地验收证据**：`pnpm verify` 全绿，49 files / 570 tests 通过，另有既有 1 file / 1 test skipped；完整
+PostgreSQL/Gitea 集成矩阵 18 files / 273 tests、真实 Valkey 3 files / 18 tests 均通过，文档引用、NUL、Prettier、TypeScript、
+ESLint 与 `git diff --check` 同样通过。本轮尚未提交或推送。
+
+### 2026-08-25 | Director side publish 歧义提交根因收口
+
+**根因与不变量**：此前 `publish` Lua 只支持一次 owner/revision CAS；首次提交会清除 `active_turn` 与 lease，因此同一发布在
+回包丢失后重试必然得到 `fence_miss`。`1733f2a` 在 service 层增加“先 inspect、再重新 fencing”是必要止血，但通用
+operation 读取只能由 service 手工比较部分字段，并且“inspect 未提交 → 再次 publish”之间仍可能恰好落入上一条在途命令。
+本轮把主要不变量下沉为 Store 原子协议：同一 `task_id + expected_revision + 完整 user/director pair` 无论首次提交还是精确
+重放，都必须返回同一成功 pair；任何字段漂移都 fail loud，且重放不得修改后来 turn、revision、消息或 idle deadline。
+
+**实现与反复变更取舍**：同一 Lua 现在提供只读 `RECONCILE` 与可写 `COMMIT` 两种模式，并在 owner fence 前先按 task 定位
+succeeded operation，逐字段核对 ID、sequence、role、content、关联 ID、task 与 `created_at`。完全匹配直接返回现存快照，
+不要求已被首次提交删除的 lease，也不执行 SET/PEXPIRE；同 task 但 pair 不一致作为 Store contract error。`COMMIT` 在尚未
+发布时仍完整执行 open/owner token/active task/expected revision/lease CAS，故没有为歧义恢复放宽新写权限。Service 只在确实
+发起过 publish 后调用专用只读对账；未发布才重新 `assertActive`，而可写 publish 自身也支持精确幂等重放，封闭 probe 与第二次
+EVAL 之间的竞态。若远端提交先于 shutdown，已存在的成功终态获胜；若 shutdown 先于提交，既有路径仍禁止新 EVAL 并把
+operation 收敛为 retryable，不把两种时序混成同一失败补偿。
+
+**本地验收证据**：Director side 定向 unit 1 file / 20 tests、真实 Valkey 3 files / 18 tests 通过；故障注入覆盖提交后丢回包且
+线程已推进、提交后才 shutdown、未提交后 close，以及完整 pair 的时间戳漂移反例。真 Valkey 还验证精确旧 pair 重放保持
+revision=2、四条消息与第二次发布后的 `expires_at` 不变。`pnpm verify` 全绿：文档、NUL、Prettier、TypeScript、ESLint 与
+49 files / 571 tests 通过，另有既有 1 file / 1 test skipped；完整 PostgreSQL/Gitea 18 files / 273 tests 通过。当前改动尚未
+提交或推送。
+
+### 2026-08-25 | Director side GET 恢复、wire 运行态与主租约 fence 收口
+
+**复核结论**：后续 review 的 3 条评论均属实，无误报。旁路孤儿恢复虽然已存在于 POST 的 operation inspect 路径，但 GET
+只读取 thread state，worker 崩溃且 30 秒 lease 到期后会继续返回残留 `active_turn`，既不追加 abandonment terminal，也不把
+logical operation 转为 retryable。领域快照的 `status: open` 表示临时线程生命周期仍开放，API mapper 却直接把它当成 wire
+运行态，违反 `active_turn != null <=> status == running`。主 Director 的 owner probe 又只在 `isOwner()` 前检查 renewal loss；
+若 probe 已读到 true、回包期间 watcher 先报失权，旧 true 仍可放行后续 PG 事务。
+
+**根因修复与反复变更取舍**：GET Store Lua 现在于同一线性化快照读取 meta/state/lease owner，原子区分正常 running 与
+lease 已消失的 orphan；service GET 接收真实 RequestContext，并与 POST 共用 `abandonOrphanedAttempt`，固定执行 task stream
+durable audit 后再做 Valkey owner/task/revision CAS，GET 本身不刷新 idle TTL。wire schema 接受 `open | running` 并校验双向
+不变量，mapper 只按 `activeTurn` 派生公开状态；领域 `open` 继续保留“资源未关闭”的单一含义，不新增第二份 Store 状态。
+主租约在 owner probe await 返回后再次检查 watcher loss，与旁路已有的 post-await cancellation fence 对齐。
+
+这三项不推翻前一轮 publish 根因修复：publish 处理的是“COMMIT 已成功但响应丢失”的跨存储歧义，本轮 GET 处理的是“进程在
+terminal/publish 前死亡、lease 到期”的访问路径覆盖，二者是不同 crash window。此前 service 层通用 inspect 补偿确属止血，
+上一轮已将 publish 幂等不变量下沉到单个 Store Lua；本轮没有再叠加 publish 猜测分支，而是复用专用原子协议和既有 orphan
+terminal 顺序。状态与主租约问题则是原实现遗漏，并非前几轮修改互相反复。
+
+**本地验收证据**：定向 unit/shared/API 3 files / 31 tests、完整 PostgreSQL/Gitea 18 files / 274 tests、真实 Valkey
+3 files / 19 tests 全绿。新增故障注入覆盖 GET 原子识别失租 active turn、audit-before-abandon、operation retryable，以及
+renewal 在 owner probe await 中途失权而旧 probe 仍返回 true 的竞态。全量 `pnpm verify` 同样全绿：文档引用、NUL、Prettier、
+TypeScript、ESLint 与 49 files / 572 tests 通过，另有既有 1 file / 1 test skipped；当前改动尚未提交或推送。

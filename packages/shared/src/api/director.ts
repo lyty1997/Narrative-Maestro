@@ -181,7 +181,7 @@ export const DirectorSideThreadResourceSchema = z
       })
       .strict(),
     revision: SideThreadRevisionSchema,
-    status: z.literal("open"),
+    status: z.enum(["open", "running"]),
     messages: z.array(DirectorSideMessageResourceSchema).max(16),
     active_turn: DirectorSideActiveTurnResourceSchema.nullable(),
     created_at: IsoDateSchema,
@@ -189,6 +189,13 @@ export const DirectorSideThreadResourceSchema = z
   })
   .strict()
   .superRefine((thread, ctx) => {
+    if ((thread.active_turn === null) !== (thread.status === "open")) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["status"],
+        message: "旁路线程 status 必须在且仅在 active_turn 存在时为 running"
+      });
+    }
     if (thread.messages.length !== thread.revision * 2) {
       ctx.addIssue({
         code: "custom",

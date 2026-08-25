@@ -91,7 +91,7 @@ export function directorSideThreadToResource(
       sequence: thread.anchorSequence
     },
     revision: thread.revision,
-    status: thread.status,
+    status: thread.activeTurn === null ? "open" : "running",
     messages: thread.messages.map(directorSideMessageToResource),
     active_turn:
       thread.activeTurn === null

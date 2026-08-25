@@ -18,6 +18,7 @@ import {
   type DirectorLlmGatewayPort,
   type DirectorSideAuditPort,
   type DirectorSideFailureSnapshot,
+  type DirectorSideMessageRecord,
   type DirectorSideServiceDeps,
   type DirectorSideThreadSnapshot,
   type DirectorSideThreadStore,
@@ -27,7 +28,7 @@ import {
   type RequestContext,
   type TenantContext
 } from "@narrative-maestro/core";
-import { createUuidV7, type UUIDv7 } from "@narrative-maestro/shared";
+import { createUuidV7, type ContentSafetyBlockedTerm, type UUIDv7 } from "@narrative-maestro/shared";
 
 interface Barrier {
   readonly entered: Promise<void>;
@@ -182,6 +183,22 @@ interface MemoryStore {
   readonly settleCalls: () => number;
 }
 
+function sameSideMessage(
+  left: Readonly<DirectorSideMessageRecord>,
+  right: Readonly<DirectorSideMessageRecord>
+): boolean {
+  return (
+    left.id === right.id &&
+    left.sequence === right.sequence &&
+    left.role === right.role &&
+    left.content === right.content &&
+    left.clientMessageId === right.clientMessageId &&
+    left.taskId === right.taskId &&
+    left.replyToMessageId === right.replyToMessageId &&
+    left.createdAt.getTime() === right.createdAt.getTime()
+  );
+}
+
 function memoryStore(f: Readonly<Fixture>): MemoryStore {
   let current = f.thread;
   let closed = false;
@@ -194,6 +211,10 @@ function memoryStore(f: Readonly<Fixture>): MemoryStore {
       readonly taskId: UUIDv7;
       status: "processing" | "succeeded" | "failed_final" | "failed_retryable";
       failure?: DirectorSideFailureSnapshot;
+      publication?: {
+        readonly userMessage: DirectorSideMessageRecord;
+        readonly assistantMessage: DirectorSideMessageRecord;
+      };
     }
   >();
   const store: DirectorSideThreadStore = {
@@ -245,14 +266,46 @@ function memoryStore(f: Readonly<Fixture>): MemoryStore {
       });
       return Promise.resolve({ kind: "started", thread: current, lease: leaseFor(current, input.taskId) });
     },
+    reconcilePublication: (input) => {
+      if (closed) return Promise.resolve({ kind: "not_found" });
+      const operation = operations.get(input.userMessage.id);
+      if (operation?.status !== "succeeded" || operation.taskId !== input.lease.taskId) {
+        return Promise.resolve({ kind: "not_published" });
+      }
+      const publication = operation.publication;
+      if (
+        publication === undefined ||
+        !sameSideMessage(publication.userMessage, input.userMessage) ||
+        !sameSideMessage(publication.assistantMessage, input.assistantMessage)
+      ) {
+        throw new Error("测试 Store 命中 succeeded task，但 publication pair 不一致");
+      }
+      return Promise.resolve({ kind: "published", thread: current, ...publication });
+    },
     publish: (input) => {
       publishCalls += 1;
       if (closed) return Promise.resolve({ kind: "not_found" });
+      const prior = operations.get(input.userMessage.id);
+      if (prior?.status === "succeeded" && prior.taskId === input.lease.taskId) {
+        const publication = prior.publication;
+        if (
+          publication === undefined ||
+          !sameSideMessage(publication.userMessage, input.userMessage) ||
+          !sameSideMessage(publication.assistantMessage, input.assistantMessage)
+        ) {
+          throw new Error("测试 Store publish 重放 pair 不一致");
+        }
+        return Promise.resolve({ kind: "published", thread: current, ...publication });
+      }
       const active = current.activeTurn;
       if (active?.taskId !== input.lease.taskId) return Promise.resolve({ kind: "fence_miss" });
       const operation = operations.get(active.clientMessageId);
       if (operation === undefined) throw new Error("测试 publish 缺少 operation");
       operation.status = "succeeded";
+      operation.publication = {
+        userMessage: input.userMessage,
+        assistantMessage: input.assistantMessage
+      };
       current = {
         ...current,
         revision: current.revision + 1,
@@ -471,6 +524,17 @@ function messageCommand(f: Readonly<Fixture>, clientMessageId = createUuidV7()) 
   };
 }
 
+function safetyTerms(): readonly ContentSafetyBlockedTerm[] {
+  return [
+    {
+      term: "blocked",
+      category: "test",
+      severity: "warning",
+      positions: [{ start: 0, end: 7 }]
+    }
+  ];
+}
+
 describe("DirectorSideService 收敛边界", () => {
   it("把 claim 前 Store 断线翻译为可重试 503", async () => {
     const f = fixture();
@@ -531,6 +595,61 @@ describe("DirectorSideService 收敛边界", () => {
     });
     expect(inspectCalls).toBe(2);
     await service.close();
+  });
+
+  it("损坏或不一致的 frozen content-safety body 一律 fail closed 为 500", async () => {
+    const terms = safetyTerms();
+    const corruptFailures: readonly DirectorSideFailureSnapshot[] = [
+      {
+        errorCode: "content_safety.blocked",
+        params: { source: "inspiration", severity: "warning", blocked_terms_count: 1 },
+        safetySource: "inspiration"
+      },
+      {
+        errorCode: "content_safety.blocked",
+        params: { source: "inspiration", severity: "critical", blocked_terms_count: 2 },
+        safetySource: "inspiration",
+        blockedTerms: terms
+      },
+      {
+        errorCode: "content_safety.blocked",
+        params: { source: "inspiration", severity: "warning", blocked_terms_count: 1 },
+        safetySource: "chat_input",
+        blockedTerms: terms
+      }
+    ];
+
+    for (const failure of corruptFailures) {
+      const f = fixture();
+      const state = memoryStore(f);
+      const leases = leaseHarness();
+      const beginAttempt = vi.fn<DirectorSideThreadStore["beginAttempt"]>((input) =>
+        state.store.beginAttempt(input)
+      );
+      const gateway = successfulGateway();
+      const gatewayCall = vi.spyOn(gateway, "callStream");
+      const service = createDirectorSideService(
+        dependencies(
+          f,
+          {
+            ...state.store,
+            inspectOperation: () => Promise.resolve({ kind: "failed_final", failure }),
+            beginAttempt
+          },
+          leases.service,
+          { gateway }
+        )
+      );
+
+      await expect(service.createMessage(f.ctx, requestContext(), messageCommand(f))).rejects.toMatchObject({
+        code: "system.unknown",
+        httpStatus: 500,
+        params: {}
+      });
+      expect(beginAttempt).not.toHaveBeenCalled();
+      expect(gatewayCall).not.toHaveBeenCalled();
+      await service.close();
+    }
   });
 
   it("项目推进后仍恢复同一 PUT，但拒绝新建旁路", async () => {
@@ -686,6 +805,67 @@ describe("DirectorSideService 收敛边界", () => {
     expect(beginAttempt).not.toHaveBeenCalled();
   });
 
+  it("GET 发现失租 active turn 时先落 durable abandon audit，再清理 Store 并返回可重试线程", async () => {
+    const f = fixture();
+    const state = memoryStore(f);
+    const leases = leaseHarness();
+    const activeTurn = {
+      clientMessageId: createUuidV7(),
+      content: "崩溃前已 claim 的旁路问题",
+      taskId: createUuidV7(),
+      directorMessageId: createUuidV7(),
+      attemptNo: 1,
+      ownerToken: createUuidV7(),
+      expectedRevision: 0,
+      startedAt: new Date()
+    } as const;
+    const orphanedThread = { ...f.thread, activeTurn };
+    const recoveredThread = { ...f.thread, activeTurn: null };
+    const get = vi
+      .fn<DirectorSideThreadStore["get"]>()
+      .mockResolvedValueOnce({ kind: "orphaned", thread: orphanedThread, activeTurn })
+      .mockResolvedValueOnce({ kind: "found", thread: recoveredThread });
+    const abandonIfUnfinished = vi.fn<DirectorSideAuditPort["abandonIfUnfinished"]>(() =>
+      Promise.resolve(true)
+    );
+    const abandonAttempt = vi.fn<DirectorSideThreadStore["abandonAttempt"]>(() =>
+      Promise.resolve({ kind: "abandoned" })
+    );
+    const service = createDirectorSideService(
+      dependencies(f, { ...state.store, get, abandonAttempt }, leases.service, {
+        audit: audit({ abandonIfUnfinished })
+      })
+    );
+    const context = requestContext();
+
+    await expect(service.getThread(f.ctx, context, f.project.id, f.thread.id)).resolves.toEqual(
+      recoveredThread
+    );
+    expect(abandonIfUnfinished).toHaveBeenCalledWith(
+      f.ctx,
+      context,
+      expect.objectContaining({
+        projectId: f.project.id,
+        sideThreadId: f.thread.id,
+        clientMessageId: activeTurn.clientMessageId,
+        taskId: activeTurn.taskId
+      })
+    );
+    expect(abandonAttempt).toHaveBeenCalledWith({
+      tenantId: f.ctx.tenantId,
+      ownerUserId: f.ctx.userId,
+      projectId: f.project.id,
+      conversationId: f.conversation.id,
+      sideThreadId: f.thread.id,
+      activeTurn,
+      expiresAt: orphanedThread.expiresAt
+    });
+    expect(abandonIfUnfinished.mock.invocationCallOrder[0]).toBeLessThan(
+      abandonAttempt.mock.invocationCallOrder[0] ?? 0
+    );
+    await service.close();
+  });
+
   it("shutdown 与 beginAttempt 返回竞态时，收敛已赢得的 claim 且不调用 provider", async () => {
     const f = fixture();
     const state = memoryStore(f);
@@ -772,6 +952,66 @@ describe("DirectorSideService 收敛边界", () => {
     await service.close();
   });
 
+  it("failure settlement 已提交但响应丢失时先对账，并原样重放 frozen safety error", async () => {
+    const f = fixture();
+    const state = memoryStore(f);
+    const leases = leaseHarness();
+    const terms = safetyTerms();
+    let safetyCalls = 0;
+    const outputBlockedSafety: ContentSafetyService = {
+      check: () => {
+        safetyCalls += 1;
+        return Promise.resolve(
+          safetyCalls === 1 ? { ok: true, blocked_terms: [] } : { ok: false, blocked_terms: terms }
+        );
+      }
+    };
+    let settlementCalls = 0;
+    const settleAttempt = vi.fn<DirectorSideThreadStore["settleAttempt"]>(async (input) => {
+      settlementCalls += 1;
+      const settled = await state.store.settleAttempt(input);
+      if (settlementCalls === 1) {
+        if (settled.kind !== "settled") throw new Error("测试首次 failure settlement 应已提交");
+        throw new DirectorSideStoreUnavailableError("settle EVAL 已提交但响应丢失");
+      }
+      return settled;
+    });
+    const taskFailed = vi.fn<DirectorSideAuditPort["taskFailed"]>(() => Promise.resolve());
+    const gateway = successfulGateway();
+    const gatewayCall = vi.spyOn(gateway, "callStream");
+    const service = createDirectorSideService(
+      dependencies(f, { ...state.store, settleAttempt }, leases.service, {
+        contentSafetyService: outputBlockedSafety,
+        gateway,
+        audit: audit({ taskFailed }),
+        onBackgroundError: () => undefined
+      })
+    );
+    const command = messageCommand(f);
+    const expectedFailure = {
+      code: "content_safety.blocked",
+      httpStatus: 422,
+      params: { source: "inspiration", severity: "warning", blocked_terms_count: 1 },
+      source: "inspiration",
+      severity: "warning",
+      blockedTerms: terms
+    };
+
+    await expect(service.createMessage(f.ctx, requestContext(), command)).rejects.toMatchObject(
+      expectedFailure
+    );
+    await expect(service.createMessage(f.ctx, requestContext(), command)).rejects.toMatchObject(
+      expectedFailure
+    );
+    expect(settleAttempt).toHaveBeenCalledTimes(1);
+    expect(state.settleCalls()).toBe(1);
+    expect(state.snapshot().activeTurn).toBeNull();
+    expect(taskFailed).toHaveBeenCalledTimes(1);
+    expect(gatewayCall).toHaveBeenCalledTimes(1);
+    expect(safetyCalls).toBe(2);
+    await service.close();
+  });
+
   it("重试歧义 taskCompleted，不改写 taskFailed 或重复调用 provider", async () => {
     const f = fixture();
     const state = memoryStore(f);
@@ -806,8 +1046,12 @@ describe("DirectorSideService 收敛边界", () => {
     const state = memoryStore(f);
     const leases = leaseHarness();
     let publishResponses = 0;
+    const reconcilePublication = vi.fn<DirectorSideThreadStore["reconcilePublication"]>((input) =>
+      state.store.reconcilePublication(input)
+    );
     const store: DirectorSideThreadStore = {
       ...state.store,
+      reconcilePublication,
       async publish(input) {
         publishResponses += 1;
         const result = await state.store.publish(input);
@@ -877,11 +1121,50 @@ describe("DirectorSideService 收敛边界", () => {
       sideThreadRevision: 1
     });
     expect(publishResponses).toBe(1);
+    expect(reconcilePublication).toHaveBeenCalledTimes(1);
     expect(state.snapshot().revision).toBe(2);
     expect(gatewayCall).toHaveBeenCalledTimes(1);
     expect(taskFailed).not.toHaveBeenCalled();
     expect(state.settleCalls()).toBe(0);
     await service.close();
+  });
+
+  it("publish 已提交后才收到 shutdown 时，以精确 Store 终态收敛成功而不倒写 retryable", async () => {
+    const f = fixture();
+    const state = memoryStore(f);
+    const leases = leaseHarness();
+    let signalCommitted: () => void = () => undefined;
+    const committed = new Promise<void>((resolve) => {
+      signalCommitted = resolve;
+    });
+    const reconcilePublication = vi.fn<DirectorSideThreadStore["reconcilePublication"]>((input) =>
+      state.store.reconcilePublication(input)
+    );
+    const publish = vi.fn<DirectorSideThreadStore["publish"]>(async (input) => {
+      const result = await state.store.publish(input);
+      if (result.kind !== "published") throw new Error("测试 publish 应先提交成功");
+      signalCommitted();
+      throw new DirectorSideStoreUnavailableError("publish 已提交但响应丢失");
+    });
+    const taskFailed = vi.fn<DirectorSideAuditPort["taskFailed"]>(() => Promise.resolve());
+    const service = createDirectorSideService(
+      dependencies(f, { ...state.store, reconcilePublication, publish }, leases.service, {
+        audit: audit({ taskFailed }),
+        onBackgroundError: () => undefined
+      })
+    );
+
+    const pending = service.createMessage(f.ctx, requestContext(), messageCommand(f));
+    await committed;
+    const closing = service.close();
+
+    await expect(pending).resolves.toMatchObject({ sideThreadRevision: 1 });
+    await closing;
+    expect(publish).toHaveBeenCalledTimes(1);
+    expect(reconcilePublication).toHaveBeenCalledTimes(1);
+    expect(taskFailed).not.toHaveBeenCalled();
+    expect(state.settleCalls()).toBe(0);
+    expect(state.snapshot()).toMatchObject({ revision: 1, activeTurn: null });
   });
 
   it("发布重试前重新检查 close 取消与 owner，不再发起第二次 EVAL", async () => {
