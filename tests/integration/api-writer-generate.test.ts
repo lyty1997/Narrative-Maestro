@@ -69,8 +69,10 @@ const projectService: ProjectService = {
 };
 const chapterService: ChapterService = {
   createChapter: reject,
+  createReviewDecision: reject,
   saveDraft: reject,
   getChapter: reject,
+  getChapterDetail: reject,
   getChapterWithContent: reject,
   listChapters: reject,
   publish: reject,

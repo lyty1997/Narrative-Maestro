@@ -332,7 +332,7 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
 
 - [→] **M1.B.05** Reviewer textual 单轮（Codex / 2026-08-25 起 / 2 PD）
   描述：仅 textual 3 维（style / character_behavior / consistency_textual）；内部报告保留 paragraph evidence refs 与被审核的 chapter revision / git ref，HTTP 只返回确定性映射后的 summary，不跑 structural 6 维。
-  依赖：M1.A.12 / M1.B.01；#131 契约与 #133 `review_reports` 数据地基均已关闭。#130 Reviewer textual 纵切已于 2026-08-25 完成本地实现与验收，提交、远程 CI 及依赖同一报告地基的 #135（用户审核决策 API）仍是关闭门禁。
+  依赖：M1.A.12 / M1.B.01；#131 契约与 #133 `review_reports` 数据地基均已关闭，#130 Reviewer textual 纵切已提交。#135 用户审核决策 API 已于 2026-08-25 完成本地实现与定向验收，提交、远程 CI 与 issue 验收仍是 M1.B.05 的关闭门禁。
   DoD：审核成功同事务写 `review_reports`、`review.report_created`、`llm.stream_completed`、`agent.task_completed` 与 `chapter.status_changed(REVIEWING→USER_REVIEW)`；任何 conclusion 都不直达终态。用户另通过显式、幂等、校验当前 revision + report 身份的决策入口进入 `APPROVED / REVISING / BLOCKED`，并写 `review.user_decided` / `chapter.status_changed`，APPROVED 专属写 `chapter.approved`。
   风险：Reviewer conclusion / severity 仅是报告建议；unknown internal 枚举 fail closed，禁止默认映射。Director 文本、`auto_advance` 与 replay 均不能替代用户授权。
 

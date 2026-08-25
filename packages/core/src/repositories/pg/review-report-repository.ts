@@ -64,6 +64,17 @@ export class PgReviewReportRepository implements ReviewReportRepository {
     return row === undefined ? null : toReviewReportRecord(row);
   }
 
+  async lockReportForReviewDecision(reportId: ReviewReportId): Promise<ReviewReportRecord | null> {
+    const rows = await this.tx
+      .select()
+      .from(reviewReports)
+      .where(and(eq(reviewReports.id, reportId), isNull(reviewReports.deletedAt)))
+      .limit(1)
+      .for("share");
+    const row = rows[0];
+    return row === undefined ? null : toReviewReportRecord(row);
+  }
+
   async findLatestByChapter(projectId: ProjectId, chapterId: ChapterId): Promise<ReviewReportRecord | null> {
     const rows = await this.tx
       .select()

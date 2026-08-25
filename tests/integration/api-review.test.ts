@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 
 import type {
   AuthService,
+  ChapterRecord,
   ChapterService,
   ProjectService,
   ReviewReportRecord,
@@ -16,6 +17,7 @@ import type {
   TenantRecord,
   UserRecord
 } from "@narrative-maestro/core";
+import { DomainError } from "@narrative-maestro/core";
 
 import { createApp } from "../../apps/api/src/app.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
@@ -26,6 +28,7 @@ const IDS = {
   tenant: "00000000-0000-7000-8000-000000000002",
   project: "00000000-0000-7000-8000-000000000003",
   chapter: "00000000-0000-7000-8000-000000000004",
+  volume: "00000000-0000-7000-8000-00000000000b",
   report: "00000000-0000-7000-8000-000000000005",
   issue1: "00000000-0000-7000-8000-000000000006",
   issue2: "00000000-0000-7000-8000-000000000007",
@@ -106,6 +109,28 @@ const REPORT: ReviewReportRecord = {
   createdAt: NOW
 };
 
+const DECIDED_CHAPTER: ChapterRecord = {
+  id: IDS.chapter,
+  tenantId: IDS.tenant,
+  projectId: IDS.project,
+  volumeId: IDS.volume,
+  chapterNumber: 1,
+  title: "旧宅钟声",
+  status: "APPROVED",
+  draftSubstate: null,
+  gitRef: GIT_REF,
+  storyArcId: null,
+  summary: null,
+  draftContentTemp: null,
+  draftRevision: 1,
+  draftSessionId: null,
+  draftUpdatedAt: null,
+  revision: 9,
+  deletedAt: null,
+  createdAt: NOW,
+  updatedAt: NOW
+};
+
 const reject = (): Promise<never> => Promise.reject(new Error("测试不应调用该 service"));
 const authService: AuthService = {
   ensureDefaultTenant: reject,
@@ -122,8 +147,10 @@ const projectService: ProjectService = {
 };
 const chapterService: ChapterService = {
   createChapter: reject,
+  createReviewDecision: reject,
   saveDraft: reject,
   getChapter: reject,
+  getChapterDetail: reject,
   getChapterWithContent: reject,
   listChapters: reject,
   publish: reject,
@@ -138,11 +165,14 @@ const ruleService: RuleService = {
   patchRule: reject
 };
 
-function buildApp(reviewerService: ReviewerService) {
+function buildApp(
+  reviewerService: ReviewerService,
+  chapterOverrides: Readonly<Partial<ChapterService>> = {}
+) {
   return createApp({
     authService,
     projectService,
-    chapterService,
+    chapterService: { ...chapterService, ...chapterOverrides },
     ruleService,
     directorService: {
       listMessages: reject,
@@ -173,6 +203,11 @@ const VALID_BODY = JSON.stringify({
   git_ref: GIT_REF,
   round: "textual"
 });
+
+const unexpectedReviewerService: ReviewerService = {
+  review: reject,
+  close: () => Promise.resolve()
+};
 
 describe("POST /api/v1/chapters/:chapterId/review", () => {
   it("传递冻结命令与 chapter.review key，并穷尽映射 conclusion/severity 到 textual 摘要", async () => {
@@ -309,5 +344,205 @@ describe("POST /api/v1/chapters/:chapterId/review", () => {
     expect(response.status).toBeGreaterThanOrEqual(400);
     expect(await response.json()).toMatchObject({ error_code: errorCode });
     expect(calls).toBe(0);
+  });
+});
+
+describe("章节最新报告读取与 POST /api/v1/chapters/:chapterId/review-decisions", () => {
+  function decisionHeaders(overrides: Record<string, string> = {}): Record<string, string> {
+    return headers({
+      "idempotency-key": `chapter.review.decision.create:${IDS.requestKey}`,
+      ...overrides
+    });
+  }
+
+  const validDecisionBody = JSON.stringify({
+    chapter_revision: 8,
+    review_report_id: IDS.report,
+    decision: "APPROVED",
+    reason: "  已核对报告，仍确认当前正文。  "
+  });
+
+  it("GET 章节详情返回最近审核摘要，供客户端取得当前 report identity", async () => {
+    const app = buildApp(unexpectedReviewerService, {
+      getChapterDetail: () =>
+        Promise.resolve({
+          chapter: { ...DECIDED_CHAPTER, status: "USER_REVIEW", revision: 8 },
+          latestReview: REPORT
+        })
+    });
+
+    const response = await app.request(`/api/v1/chapters/${IDS.chapter}`, {
+      headers: { cookie: "nm.session=good" }
+    });
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      data: {
+        id: IDS.chapter,
+        status: "USER_REVIEW",
+        revision: 8,
+        latest_review: { id: IDS.report, conclusion: "blocked" }
+      }
+    });
+  });
+
+  it("传递显式用户决策与固定幂等 scope，并返回含原报告事实的迁移后 ChapterResource", async () => {
+    let received: unknown;
+    const app = buildApp(unexpectedReviewerService, {
+      createReviewDecision(ctx, requestContext, command, commandContext) {
+        received = { ctx, requestContext, command, commandContext };
+        return Promise.resolve({
+          replayed: false,
+          result: { chapter: DECIDED_CHAPTER, latestReview: REPORT }
+        });
+      }
+    });
+
+    const response = await app.request(`/api/v1/chapters/${IDS.chapter}/review-decisions`, {
+      method: "POST",
+      headers: decisionHeaders(),
+      body: validDecisionBody
+    });
+
+    expect(response.status).toBe(200);
+    expect(received).toMatchObject({
+      ctx: { tenantId: IDS.tenant, userId: IDS.user },
+      requestContext: { traceId: IDS.trace },
+      command: {
+        chapterId: IDS.chapter,
+        chapterRevision: 8,
+        reviewReportId: IDS.report,
+        decision: "APPROVED",
+        reason: "已核对报告，仍确认当前正文。"
+      },
+      commandContext: {
+        operationType: "chapter.review.decision.create",
+        idempotencyKey: `chapter.review.decision.create:${IDS.requestKey}`
+      }
+    });
+    expect(await response.json()).toMatchObject({
+      data: {
+        id: IDS.chapter,
+        status: "APPROVED",
+        revision: 9,
+        // 报告建议仍是 blocked；用户显式 APPROVED 不得回写或伪造报告结论。
+        latest_review: { id: IDS.report, conclusion: "blocked" }
+      }
+    });
+  });
+
+  it("成功重放直接返回首次冻结 ChapterResource，不重新读取当前章节或报告", async () => {
+    const snapshot = {
+      id: IDS.chapter,
+      project_id: IDS.project,
+      volume_id: IDS.volume,
+      chapter_number: 1,
+      title: "首次快照",
+      status: "REVISING",
+      draft_substate: null,
+      git_ref: GIT_REF,
+      revision: 9,
+      draft_revision: 1,
+      draft_updated_at: null,
+      has_unpublished_draft: false,
+      latest_review: {
+        id: IDS.report,
+        chapter_id: IDS.chapter,
+        reviewed_chapter_revision: 7,
+        reviewed_git_ref: GIT_REF,
+        round: "textual",
+        conclusion: "blocked",
+        issues: [],
+        created_at: NOW.toISOString()
+      },
+      created_at: NOW.toISOString(),
+      updated_at: NOW.toISOString()
+    };
+    const app = buildApp(unexpectedReviewerService, {
+      createReviewDecision: () =>
+        Promise.resolve({ replayed: true, responseStatus: 200, responseBody: snapshot })
+    });
+
+    const response = await app.request(`/api/v1/chapters/${IDS.chapter}/review-decisions`, {
+      method: "POST",
+      headers: decisionHeaders(),
+      body: validDecisionBody
+    });
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ data: snapshot });
+  });
+
+  it.each([
+    {
+      label: "Reviewer conclusion 不是用户决策枚举",
+      body: { chapter_revision: 8, review_report_id: IDS.report, decision: "pass" }
+    },
+    {
+      label: "缺少精确报告身份",
+      body: { chapter_revision: 8, decision: "APPROVED" }
+    },
+    {
+      label: "空白 reason",
+      body: { chapter_revision: 8, review_report_id: IDS.report, decision: "BLOCKED", reason: "   " }
+    },
+    {
+      label: "未知自动推进字段",
+      body: {
+        chapter_revision: 8,
+        review_report_id: IDS.report,
+        decision: "APPROVED",
+        auto_advance: true
+      }
+    }
+  ])("$label 在 service 前被严格 schema 拒绝", async ({ body }) => {
+    let calls = 0;
+    const app = buildApp(unexpectedReviewerService, {
+      createReviewDecision: () => {
+        calls += 1;
+        return reject();
+      }
+    });
+    const response = await app.request(`/api/v1/chapters/${IDS.chapter}/review-decisions`, {
+      method: "POST",
+      headers: decisionHeaders(),
+      body: JSON.stringify(body)
+    });
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error_code: "request.validation_failed" });
+    expect(calls).toBe(0);
+  });
+
+  it("错误幂等 scope 在 service 前稳定拒绝", async () => {
+    const response = await buildApp(unexpectedReviewerService).request(
+      `/api/v1/chapters/${IDS.chapter}/review-decisions`,
+      {
+        method: "POST",
+        headers: decisionHeaders({ "idempotency-key": `chapter.review:${IDS.requestKey}` }),
+        body: validDecisionBody
+      }
+    );
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error_code: "request.invalid_idempotency_key" });
+  });
+
+  it.each([
+    ["review.report_not_found", 404],
+    ["review.report_stale", 409],
+    ["chapter.invalid_transition", 409]
+  ] as const)("service 的 %s 由统一边界映射为 %s", async (errorCode, status) => {
+    const app = buildApp(unexpectedReviewerService, {
+      createReviewDecision: () => Promise.reject(new DomainError(errorCode))
+    });
+    const response = await app.request(`/api/v1/chapters/${IDS.chapter}/review-decisions`, {
+      method: "POST",
+      headers: decisionHeaders(),
+      body: validDecisionBody
+    });
+
+    expect(response.status).toBe(status);
+    expect(await response.json()).toMatchObject({ error_code: errorCode });
   });
 });

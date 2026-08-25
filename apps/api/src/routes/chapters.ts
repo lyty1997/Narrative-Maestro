@@ -19,6 +19,7 @@ import type { Context } from "hono";
 import type {
   GenerateChapterCommand,
   PublishChapterCommand,
+  CreateChapterReviewDecisionCommand,
   ReviewChapterCommand,
   RevertChapterCommand,
   SaveDraftCommand,
@@ -31,7 +32,8 @@ import {
   ChapterPublishRequestSchema,
   ChapterRevertRequestSchema,
   DraftPatchRequestSchema,
-  ReviewCreateRequestSchema
+  ReviewCreateRequestSchema,
+  ReviewDecisionCreateRequestSchema
 } from "@narrative-maestro/shared";
 
 import { AppError } from "../lib/app-error.ts";
@@ -42,7 +44,7 @@ import { createWriterSseChannel } from "../lib/writer-sse-channel.ts";
 import { parsePageQuery, requireUuidParam, toPageMeta } from "../lib/route-helpers.ts";
 import {
   chapterPublishResultToVersionResource,
-  chapterRecordToResource,
+  chapterDetailToResource,
   chapterVersionContentToResource,
   chapterVersionDiffToResource,
   chapterVersionListItemToResource,
@@ -118,10 +120,10 @@ export function createChapterRoutes(deps: Readonly<ChapterRouteDeps>): Hono<AppE
     }
     if (parsedQuery.data.include_content === "true") {
       const detail = await deps.chapterService.getChapterWithContent(ctx, chapterId);
-      return ok(c, chapterRecordToResource(detail.chapter, detail.content));
+      return ok(c, chapterDetailToResource(detail, detail.content));
     }
-    const chapter = await deps.chapterService.getChapter(ctx, chapterId);
-    return ok(c, chapterRecordToResource(chapter));
+    const detail = await deps.chapterService.getChapterDetail(ctx, chapterId);
+    return ok(c, chapterDetailToResource(detail));
   });
 
   // PATCH /api/v1/chapters/{chapterId}/draft：保存作者编辑中的 L2 草稿（draft_revision 乐观锁，不推进主 revision）。
@@ -240,6 +242,32 @@ export function createChapterRoutes(deps: Readonly<ChapterRouteDeps>): Hono<AppE
       return replayResponse(c, outcome.responseBody, outcome.responseStatus);
     }
     return ok(c, reviewReportRecordToSummary(outcome.result));
+  });
+
+  // POST /api/v1/chapters/{chapterId}/review-decisions：用户基于当前最新报告独立授权章节终态。
+  routes.post("/:chapterId/review-decisions", async (c) => {
+    const ctx = c.get("tenantContext");
+    const requestContext = c.get("requestContext");
+    const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found", "chapter_id");
+    const body = await parseJsonBody(c, ReviewDecisionCreateRequestSchema);
+    const command: CreateChapterReviewDecisionCommand = {
+      chapterId,
+      chapterRevision: body.chapter_revision,
+      reviewReportId: body.review_report_id,
+      decision: body.decision,
+      ...(body.reason === undefined ? {} : { reason: body.reason })
+    };
+    const commandContext = requireCommandContext(c, "chapter.review.decision.create");
+    const outcome = await deps.chapterService.createReviewDecision(
+      ctx,
+      requestContext,
+      command,
+      commandContext
+    );
+    if (outcome.replayed) {
+      return replayResponse(c, outcome.responseBody, outcome.responseStatus);
+    }
+    return ok(c, chapterDetailToResource(outcome.result));
   });
 
   // POST /api/v1/chapters/{chapterId}/publish：把 L2 草稿提交为正式版本（幂等 + 跨存储 Gitea commit）。

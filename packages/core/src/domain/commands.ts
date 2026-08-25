@@ -12,9 +12,16 @@
  * ruleId 是 service 入参（校验同 tenant/project/chapter/volume，对应 rule.not_found），故进 command，但不存入
  * chapters 行（rule↔chapter 经 rules.chapter_number 关联，非 chapters 列）。
  */
-import type { GuidanceLevel, TemplateId } from "@narrative-maestro/shared";
+import type { GuidanceLevel, ReviewDecision, TemplateId } from "@narrative-maestro/shared";
 
-import type { ChapterId, ConversationMessageId, ProjectId, RuleId, VolumeId } from "../context.ts";
+import type {
+  ChapterId,
+  ConversationMessageId,
+  ProjectId,
+  ReviewReportId,
+  RuleId,
+  VolumeId
+} from "../context.ts";
 
 export interface CreateProjectCommand {
   title: string;
@@ -115,6 +122,15 @@ export interface ReviewChapterCommand {
   chapterRevision: number;
   gitRef: string;
   round: "textual";
+}
+
+/** 用户基于当前最新审核报告作出的独立章节终态决策。 */
+export interface CreateChapterReviewDecisionCommand {
+  chapterId: ChapterId;
+  chapterRevision: number;
+  reviewReportId: ReviewReportId;
+  decision: ReviewDecision;
+  reason?: string;
 }
 
 /** Director 主线程的一次安全用户意图；responseMode 保留字面量以进入 request hash。 */

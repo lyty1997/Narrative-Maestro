@@ -701,6 +701,9 @@ describe("ReviewerService textual 真 PG 纵切", () => {
                       findRecentPublishedBefore: db.chapters.findRecentPublishedBefore.bind(db.chapters),
                       insertChapter: db.chapters.insertChapter.bind(db.chapters),
                       updateChapterStatus: () => Promise.reject(new Error("injected chapter status failure")),
+                      lockChapterForReviewDecision: db.chapters.lockChapterForReviewDecision.bind(
+                        db.chapters
+                      ),
                       lockChapterForDraftSave: db.chapters.lockChapterForDraftSave.bind(db.chapters),
                       saveDraft: db.chapters.saveDraft.bind(db.chapters),
                       publishGitRef: db.chapters.publishGitRef.bind(db.chapters),
@@ -718,6 +721,9 @@ describe("ReviewerService textual 真 PG 纵切", () => {
                     reviewReports: {
                       insertReport: () => Promise.reject(new Error("injected review report failure")),
                       findReportById: db.reviewReports.findReportById.bind(db.reviewReports),
+                      lockReportForReviewDecision: db.reviewReports.lockReportForReviewDecision.bind(
+                        db.reviewReports
+                      ),
                       findLatestByChapter: db.reviewReports.findLatestByChapter.bind(db.reviewReports),
                       listReportsByChapter: db.reviewReports.listReportsByChapter.bind(db.reviewReports)
                     }

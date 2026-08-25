@@ -298,6 +298,7 @@ interface ChapterRepository {
   listChapters(projectId: ProjectId, input: { cursor?: Cursor; limit: number; status?: ChapterStatus; volumeId?: VolumeId }): Promise<ChapterRecordPage>;
   findChapterById(chapterId: ChapterId): Promise<ChapterRecord | null>;
   insertChapter(input: ChapterInsert): Promise<ChapterRecord>;
+  lockChapterForReviewDecision(chapterId: ChapterId): Promise<ChapterRecord | null>;
   updateChapterStatus(input: ChapterStatusTransition): Promise<ChapterRecord | null>;
   lockChapterForDraftSave(chapterId: ChapterId): Promise<ChapterRecord | null>;
   saveDraft(input: DraftSaveInput): Promise<DraftSaveResult>;
@@ -315,6 +316,11 @@ interface ChapterVersionRepository {
 ```
 
 状态迁移合法性不由 Repository 自己猜，必须由 service 调 transition function 校验后再调用 Repository。
+
+`lockChapterForReviewDecision` 是用户审核决策的主线性化点：按 `chapter_id + deleted_at IS NULL` 执行
+`SELECT ... FOR UPDATE`，不附加客户端 `revision` 条件，并持锁到章节状态、审核事件与幂等成功快照一并提交。Service 在锁内
+按固定公开优先级校验归属项目可见性、`revision`、`USER_REVIEW` 状态，再校验用户提交的报告身份；不同幂等 key 的并发决策
+因此至多一个成功，等待方必须用锁内新 revision 返回 `chapter.revision_conflict`，不得先凭锁外报告或状态快照做决定。
 
 `lockChapterForDraftSave` 是 L2 草稿保存的状态门禁线性化点：以 `SELECT ... FOR UPDATE` 按 `chapter_id + deleted_at IS NULL` 一次锁住 active chapter，**不附加主 `revision` 条件**；service 必须在同一 `withTenantTransaction` 内先完成资源 / 归属可见性校验，再取得该行锁，随后以锁内最新 `status` 强制 `{USER_REVIEW, APPROVED}` 门禁，最后调用 `saveDraft`。行锁持有到草稿 UPDATE 与事务提交结束，保证并发 `submit_for_review` 要么先提交、草稿看到 `REVIEWING` 后返回 `chapter.edit_not_allowed(422)`，要么等待草稿先提交后再迁移；禁止退回“普通 SELECT 状态后只按 `draft_revision` UPDATE”的 TOCTOU 写法，也禁止用带 `expectedRevision` 的条件锁循环模拟无条件锁（持续主行写会造成无界饥饿）。
 
@@ -408,6 +414,7 @@ interface ConversationRepository {
 interface ReviewReportRepository {
   insertReport(input: ReviewReportInsert): Promise<ReviewReportRecord>;
   findReportById(reportId: ReviewReportId): Promise<ReviewReportRecord | null>;
+  lockReportForReviewDecision(reportId: ReviewReportId): Promise<ReviewReportRecord | null>;
   findLatestByChapter(projectId: ProjectId, chapterId: ChapterId): Promise<ReviewReportRecord | null>;
   listReportsByChapter(
     projectId: ProjectId,
@@ -429,6 +436,9 @@ interface ReviewReportRepository {
 - 所有读取默认排除软删除行。章节历史按 `(created_at DESC, id DESC)` keyset 分页；
   `findLatestByChapter` 与列表共用 `(tenant_id, project_id, chapter_id, created_at DESC, id DESC)`
   索引和完全相同的顺序，即使同一事务中多行 `created_at` 相同也不跳页。
+- `lockReportForReviewDecision` 按 active report ID 执行 `SELECT ... FOR SHARE` 并持锁到用户决策事务结束；Service 随后仍须按
+  tenant / project / chapter 归属、`findLatestByChapter` 精确 ID 与 `reviewed_git_ref` 逐项验证。共享锁禁止维护侧在报告通过校验后、
+  章节与事件提交前软删该行；新的 Reviewer 报告则与用户决策共用章节行锁串行化，不能穿过“当前最新报告”判断窗口。
 - #133 只提供持久化地基。#130 的 Reviewer application service 必须在同一 tenant transaction 内把
   `insertReport` 与 `review.report_created` / 任务终态 / 章节状态事件组合提交；Repository 本身不追加事件。
 

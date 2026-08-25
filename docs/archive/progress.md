@@ -4008,3 +4008,22 @@ terminal 顺序。状态与主租约问题则是原实现遗漏，并非前几�
 3 files / 19 tests 全绿。新增故障注入覆盖 GET 原子识别失租 active turn、audit-before-abandon、operation retryable，以及
 renewal 在 owner probe await 中途失权而旧 probe 仍返回 true 的竞态。全量 `pnpm verify` 同样全绿：文档引用、NUL、Prettier、
 TypeScript、ESLint 与 49 files / 572 tests 通过，另有既有 1 file / 1 test skipped；当前改动尚未提交或推送。
+
+### 2026-08-25 | #135 用户审核决策 API 本地闭环
+
+**公开入口与读取闭环**：实现 `POST /api/v1/chapters/{chapter_id}/review-decisions`，固定
+`chapter.review.decision.create` 幂等 scope，严格接收当前 `chapter_revision`、精确 `review_report_id`、三个用户终态与可选
+reason。首次 `200 ChapterResource` 连同 `latest_review` 冻结为幂等快照，same-key same-hash 只读回放；same-key different-hash
+稳定冲突。章节 GET 同步返回当前最新审核摘要，使客户端能够从同一资源取得下一次决策所需的 revision 与 report identity。
+
+**事务、权限与并发不变量**：最终 tenant transaction 先按 active chapter 无条件 `FOR UPDATE`，在锁内依次执行归属项目、
+revision、`USER_REVIEW` 状态、报告 tenant/project/chapter、`created_at desc,id desc` 最新身份与 `reviewed_git_ref` 校验；不同 key
+并发决策至多一个成功。报告行另持 `FOR SHARE` 到事务结束，维护软删不能穿过校验与提交窗口。成功原子更新章节 status/revision，
+按序追加用户 actor 的 `review.user_decided` 与带 cause 的 `chapter.status_changed`，仅 APPROVED 再写 `chapter.approved`，并在同一
+事务落 succeeded 快照。Reviewer conclusion/severity 保持不可变建议事实，不替用户选择终态；跨租户/项目/章节及软删报告统一
+not-found，非最新或 Git 漂移统一 stale，任一事件或幂等终态写失败则全部回滚并允许 same-key reclaim。
+
+**本地验收证据**：#135 真 PostgreSQL 定向 1 file / 11 tests 通过，覆盖三终态事件链、冻结重放/哈希冲突、不同 key 并发、
+报告归属与 stale、固定错误优先级、报告共享锁、事件及 idempotency success 故障回滚。完整 PostgreSQL/Gitea 矩阵
+19 files / 285 tests 全绿；`pnpm verify` 通过文档引用、NUL、Prettier、TypeScript、ESLint 与 49 files / 583 tests，另有既有
+1 file / 1 test skipped，API/Web 生产构建通过。提交、推送与远程 CI 仍待后续指令。
