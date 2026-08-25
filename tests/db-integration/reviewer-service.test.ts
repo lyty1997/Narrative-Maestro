@@ -1,0 +1,774 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：使用真实 PostgreSQL 验证 Reviewer textual 的幂等、计量、审核报告与章节状态原子链。
+ */
+
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+import {
+  buildSystemDb,
+  buildTenantDb,
+  createContextOrchestrator,
+  createDbClient,
+  createPgTransactions,
+  createReviewerContextSource,
+  createReviewerService,
+  DomainError,
+  loadDbPoolConfigFromEnv,
+  ReviewerGatewayError
+} from "@narrative-maestro/core";
+import type {
+  DbClient,
+  GitContentStore,
+  ReviewerGatewayStreamEvent,
+  ReviewerLlmGatewayPort,
+  ReviewerService,
+  TenantContext,
+  TenantDb,
+  WithSystemTransaction,
+  WithTenantTransaction
+} from "@narrative-maestro/core";
+import { ReviewReportSummarySchema, createUuidV7 } from "@narrative-maestro/shared";
+import type { InternalReviewConclusion, UUIDv7 } from "@narrative-maestro/shared";
+
+import { toChapterConflictCurrent } from "../../apps/api/src/lib/wire/chapter-mapper.ts";
+import { reviewReportRecordToSummary } from "../../apps/api/src/lib/wire/reviewer-mapper.ts";
+
+const MODEL = "mock-reviewer";
+const GIT_REF = "abcdef1234567890abcdef1234567890abcdef12";
+const CURRENT_BODY = "雨停了。\n\n她推开旧宅的门。\n\n钟声从地下传来。";
+
+interface ReviewerSeed {
+  readonly ctx: TenantContext;
+  readonly projectId: string;
+  readonly volumeId: string;
+  readonly chapterId: string;
+  readonly chapterRevision: number;
+  readonly gitRef: string;
+}
+
+interface FakeGatewayOptions {
+  readonly output?: (chapterId: string) => unknown;
+  readonly rawContent?: string;
+  readonly failWithContentFilter?: boolean;
+}
+
+interface FakeGateway extends ReviewerLlmGatewayPort {
+  readonly calls: number;
+}
+
+interface ReviewerHarness {
+  readonly service: ReviewerService;
+  readonly gateway: FakeGateway;
+  readonly taskId: UUIDv7;
+  readonly reportId: UUIDv7;
+}
+
+let client: DbClient;
+let withTenantTransaction: WithTenantTransaction;
+let withSystemTransaction: WithSystemTransaction;
+
+beforeAll(async () => {
+  client = await createDbClient(loadDbPoolConfigFromEnv(process.env));
+  const transactions = createPgTransactions({ client, buildTenantDb, buildSystemDb });
+  withTenantTransaction = transactions.withTenantTransaction;
+  withSystemTransaction = transactions.withSystemTransaction;
+});
+
+afterAll(async () => {
+  await client.close();
+});
+
+async function seedReviewer(): Promise<ReviewerSeed> {
+  const userId = createUuidV7();
+  const tenantId = createUuidV7();
+  const projectId = createUuidV7();
+  const volumeId = createUuidV7();
+  const chapterId = createUuidV7();
+  await client.system`insert into users (id, email) values (${userId}, ${`${userId}@reviewer.test`})`;
+  await withSystemTransaction((system) =>
+    system.tenants.insertTenantWithOwner({
+      id: tenantId,
+      name: `reviewer-${tenantId.slice(0, 8)}`,
+      ownerUserId: userId
+    })
+  );
+  const ctx: TenantContext = { tenantId, userId, userName: "Reviewer Tester" };
+  await withTenantTransaction(ctx, async (db) => {
+    await db.projects.insertProject({
+      id: projectId,
+      tenantId,
+      title: `reviewer-project-${projectId}`,
+      templateId: "xuanhuan",
+      guidanceLevel: "balanced",
+      autoAdvance: false,
+      monthlyCostLimitMicrounits: 30_000_000,
+      gitRepoPath: `repos/${projectId}`
+    });
+    await db.volumes.insertVolume({
+      id: volumeId,
+      tenantId,
+      projectId,
+      volumeNumber: 1,
+      title: "第一卷",
+      goal: "找到旧宅中的线索",
+      conflict: "时间正在耗尽",
+      climax: "地下室的门被打开",
+      hook: "钟声来自未来",
+      chapterRange: "[1,100001)",
+      relatedPlotlines: [],
+      metadata: {}
+    });
+    await db.chapters.insertChapter({
+      id: chapterId,
+      tenantId,
+      projectId,
+      volumeId,
+      chapterNumber: 1,
+      title: "旧宅钟声"
+    });
+  });
+  const chapterRevision = 7;
+  await client.system`
+    update chapters
+    set status = 'REVIEWING', git_ref = ${GIT_REF}, revision = ${chapterRevision}, updated_at = now()
+    where id = ${chapterId}
+  `;
+  return { ctx, projectId, volumeId, chapterId, chapterRevision, gitRef: GIT_REF };
+}
+
+function validOutput(chapterId: string, conclusion: InternalReviewConclusion = "proceed_with_issues") {
+  return {
+    conclusion,
+    overall_recommendation:
+      conclusion === "pass"
+        ? "continue"
+        : conclusion === "must_rollback"
+          ? "rollback_outline"
+          : "local_revise",
+    issues: [
+      {
+        dimension: "style",
+        severity: "important",
+        summary: "连续短句削弱了紧张感。",
+        evidence_refs: [{ kind: "chapter_paragraph", chapter_id: chapterId, paragraph_range: [1, 2] }],
+        reasoning_summary: "两个相邻段落使用了相同节奏。",
+        suggestion: "在第二段加入动作细节以改变节奏。",
+        blocks_next_chapter: false
+      },
+      {
+        dimension: "character_behavior",
+        severity: "normal",
+        summary: "主角进入旧宅的动机呈现较晚。",
+        evidence_refs: [{ kind: "chapter_paragraph", chapter_id: chapterId, paragraph_range: [2, 2] }],
+        reasoning_summary: "行动先于明确动机出现。",
+        suggestion: "在推门前补一处目标提示。",
+        blocks_next_chapter: false
+      },
+      {
+        dimension: "consistency_textual",
+        severity: "important",
+        summary: "钟声方位需要更明确的衔接。",
+        evidence_refs: [{ kind: "chapter_paragraph", chapter_id: chapterId, paragraph_range: [2, 3] }],
+        reasoning_summary: "旧宅入口与地下声源之间缺少空间过渡。",
+        suggestion: "增加一处声音由近及远的定位描写。",
+        blocks_next_chapter: false
+      }
+    ]
+  };
+}
+
+function firstOutputIssue(output: ReturnType<typeof validOutput>) {
+  const issue = output.issues[0];
+  if (issue === undefined) throw new Error("Reviewer 测试输出缺少 issue");
+  return issue;
+}
+
+function firstOutputEvidence(output: ReturnType<typeof validOutput>) {
+  const evidenceRef = firstOutputIssue(output).evidence_refs[0];
+  if (evidenceRef === undefined) throw new Error("Reviewer 测试输出缺少 evidence");
+  return evidenceRef;
+}
+
+function createFakeGateway(options: Readonly<FakeGatewayOptions> = {}): FakeGateway {
+  let calls = 0;
+  return {
+    get calls() {
+      return calls;
+    },
+    planCall: () => ({
+      model: MODEL,
+      inputBudgetTokens: 16_000,
+      maxOutputTokens: 4_000,
+      contextWindowTokens: 32_000
+    }),
+    async callStream(meterContext, request, observer, callOptions) {
+      calls += 1;
+      callOptions.executionSignal.throwIfAborted();
+      const callId = createUuidV7();
+      if (options.failWithContentFilter === true) {
+        const usage = await withTenantTransaction(
+          { tenantId: meterContext.tenantId, userId: meterContext.userId },
+          (db) =>
+            db.usage.appendUsageEvent({
+              tenantId: meterContext.tenantId,
+              userId: meterContext.userId,
+              projectId: meterContext.projectId,
+              chapterId: meterContext.chapterId,
+              callId,
+              taskId: request.taskId,
+              taskKind: request.taskKind,
+              provider: "mock_reviewer",
+              modelRequested: request.model ?? MODEL,
+              modelUsed: request.model ?? MODEL,
+              status: "failed",
+              isByok: false,
+              inputTokens: 30,
+              outputTokens: 0,
+              cacheHitTokens: 0,
+              cacheCreationTokens: 0,
+              costMicrounits: 0,
+              currency: "CNY",
+              traceId: request.traceId,
+              errorCode: "llm.content_filtered",
+              periodMonth: "2026-08-01"
+            })
+        );
+        throw new ReviewerGatewayError("llm.content_filtered", false, {}, [usage.id], {
+          callId,
+          attemptNo: 1,
+          retryCount: 0
+        });
+      }
+      const selected = options.output?.(meterContext.chapterId) ?? validOutput(meterContext.chapterId);
+      const content = options.rawContent ?? JSON.stringify(selected);
+      await observer.onEvent({ type: "content", text: content, contentOffset: content.length });
+      const usage = await withTenantTransaction(
+        { tenantId: meterContext.tenantId, userId: meterContext.userId },
+        (db) =>
+          db.usage.appendUsageEvent({
+            tenantId: meterContext.tenantId,
+            userId: meterContext.userId,
+            projectId: meterContext.projectId,
+            chapterId: meterContext.chapterId,
+            callId,
+            taskId: request.taskId,
+            taskKind: request.taskKind,
+            provider: "mock_reviewer",
+            modelRequested: request.model ?? MODEL,
+            modelUsed: request.model ?? MODEL,
+            status: "succeeded",
+            isByok: false,
+            inputTokens: 30,
+            outputTokens: 20,
+            cacheHitTokens: 0,
+            cacheCreationTokens: 0,
+            costMicrounits: 0,
+            currency: "CNY",
+            traceId: request.traceId,
+            errorCode: null,
+            periodMonth: "2026-08-01"
+          })
+      );
+      const usageEvent: ReviewerGatewayStreamEvent = {
+        type: "usage",
+        attempt: { callId, usageEventId: usage.id }
+      };
+      await observer.onEvent(usageEvent);
+      return { content, finalCallId: callId, usageEventIds: [usage.id] };
+    }
+  };
+}
+
+function createGitStore(): GitContentStore {
+  return {
+    getFile: (_repo, _path, ref) =>
+      Promise.resolve({ content: CURRENT_BODY, blobSha: `blob-${ref}`, lastCommitSha: ref }),
+    commitFile: () => Promise.reject(new Error("Reviewer 不应提交 Git 文件"))
+  };
+}
+
+function createHarness(
+  options: Readonly<
+    FakeGatewayOptions & {
+      withTransaction?: WithTenantTransaction;
+      quotaError?: DomainError;
+    }
+  > = {}
+): ReviewerHarness {
+  const taskId = createUuidV7();
+  const reportId = createUuidV7();
+  const gateway = createFakeGateway(options);
+  const reviewerSource = createReviewerContextSource({
+    withTenantTransaction,
+    gitContentStore: createGitStore(),
+    toChapterConflictCurrent
+  });
+  const contextOrchestrator = createContextOrchestrator({
+    source: {
+      loadWriterContext: () => Promise.reject(new Error("Reviewer 测试不应读取 Writer 来源"))
+    },
+    reviewerSource,
+    toRuleConflictCurrent: () => ({})
+  });
+  const service = createReviewerService({
+    withTenantTransaction: options.withTransaction ?? withTenantTransaction,
+    contextOrchestrator,
+    gateway,
+    quotaPreflight: {
+      assertAllowed: () =>
+        options.quotaError === undefined ? Promise.resolve() : Promise.reject(options.quotaError)
+    },
+    toChapterConflictCurrent,
+    toReviewSnapshot: reviewReportRecordToSummary,
+    createTaskId: () => taskId,
+    createReportId: () => reportId,
+    createIssueId: createUuidV7
+  });
+  return { service, gateway, taskId, reportId };
+}
+
+function command(seed: Readonly<ReviewerSeed>, overrides: Record<string, unknown> = {}) {
+  return {
+    chapterId: seed.chapterId,
+    chapterRevision: seed.chapterRevision,
+    gitRef: seed.gitRef,
+    round: "textual" as const,
+    ...overrides
+  };
+}
+
+function requestContext() {
+  return { requestId: createUuidV7(), traceId: createUuidV7(), startedAt: new Date() };
+}
+
+function commandContext(key = createUuidV7()) {
+  return { operationType: "chapter.review" as const, idempotencyKey: `chapter.review:${key}` };
+}
+
+async function evidence(seed: Readonly<ReviewerSeed>, taskId: UUIDv7, traceId?: string) {
+  return withTenantTransaction(seed.ctx, async (db) => ({
+    chapter: await db.chapters.findChapterById(seed.chapterId),
+    report: await db.reviewReports.findLatestByChapter(seed.projectId, seed.chapterId),
+    usage: await db.usage.listTaskUsage(taskId, seed.chapterId),
+    taskEvents: await db.eventStore.list({ streamId: `agent_task:${taskId}`, limit: 20 }),
+    chapterEvents: await db.eventStore.list({
+      entityRef: { kind: "chapter", id: seed.chapterId },
+      limit: 20
+    }),
+    traceEvents: traceId === undefined ? [] : await db.eventStore.list({ traceId, limit: 20 })
+  }));
+}
+
+describe("ReviewerService textual 真 PG 纵切", () => {
+  it.each([
+    ["pass", "pass"],
+    ["proceed_with_issues", "pass"],
+    ["must_revise", "needs_revision"],
+    ["must_rollback", "blocked"]
+  ] as const)("合法结论 %s 只推进到 USER_REVIEW，wire 映射为 %s", async (conclusion, wire) => {
+    const seed = await seedReviewer();
+    const harness = createHarness({ output: (chapterId) => validOutput(chapterId, conclusion) });
+    try {
+      const rc = requestContext();
+      const outcome = await harness.service.review(seed.ctx, rc, command(seed), commandContext());
+      expect(outcome.replayed).toBe(false);
+      if (outcome.replayed) throw new Error("首次审核不应返回 replay");
+      expect(outcome.result.conclusion).toBe(conclusion);
+      expect(ReviewReportSummarySchema.parse(reviewReportRecordToSummary(outcome.result)).conclusion).toBe(
+        wire
+      );
+
+      const stored = await evidence(seed, harness.taskId, rc.traceId);
+      expect(stored.chapter).toMatchObject({ status: "USER_REVIEW", revision: 8, gitRef: GIT_REF });
+      expect(stored.report).toMatchObject({
+        id: harness.reportId,
+        conclusion,
+        reviewedChapterRevision: 7,
+        reviewedGitRef: GIT_REF,
+        crossChapterSignals: []
+      });
+      expect(stored.report?.issues).toHaveLength(3);
+      expect(stored.report?.issues.map((issue) => issue.dimension)).toEqual([
+        "style",
+        "character_behavior",
+        "consistency_textual"
+      ]);
+      expect(
+        stored.report?.issues.every((issue) => issue.layer === "textual" && issue.round === "textual")
+      ).toBe(true);
+      expect(stored.usage).toHaveLength(1);
+      expect(
+        stored.taskEvents.toSorted((a, b) => a.streamRevision - b.streamRevision).map((e) => e.kind)
+      ).toEqual(["agent.task_started", "llm.stream_completed", "agent.task_completed"]);
+      expect(
+        stored.chapterEvents
+          .filter((event) => ["review.report_created", "chapter.status_changed"].includes(event.kind))
+          .toSorted((a, b) => a.streamRevision - b.streamRevision)
+          .map((event) => event.kind)
+      ).toEqual(["review.report_created", "chapter.status_changed"]);
+      expect(stored.traceEvents).toHaveLength(5);
+      expect(stored.traceEvents.every((event) => event.actorType === "reviewer")).toBe(true);
+      expect(stored.traceEvents.every((event) => event.actorId === seed.ctx.userId)).toBe(true);
+      expect(stored.traceEvents.some((event) => event.kind === "review.completed")).toBe(false);
+      const started = stored.traceEvents.find((event) => event.kind === "agent.task_started");
+      const completed = stored.traceEvents.find((event) => event.kind === "agent.task_completed");
+      const llm = stored.traceEvents.find((event) => event.kind === "llm.stream_completed");
+      const reportCreated = stored.traceEvents.find((event) => event.kind === "review.report_created");
+      const statusChanged = stored.traceEvents.find((event) => event.kind === "chapter.status_changed");
+      expect(started?.payload).toEqual({
+        task_id: harness.taskId,
+        agent_type: "reviewer",
+        task_kind: "chapter_review"
+      });
+      expect(completed?.payload).toMatchObject({ task_id: harness.taskId });
+      expect(llm?.payload).toMatchObject({
+        task_id: harness.taskId,
+        final_call_id: stored.usage[0]?.callId,
+        usage_event_ids: [stored.usage[0]?.id],
+        completion_status: "succeeded"
+      });
+      expect(reportCreated?.payload).toEqual({
+        report_id: harness.reportId,
+        chapter_id: seed.chapterId,
+        reviewed_chapter_revision: 7,
+        reviewed_git_ref: GIT_REF,
+        round: "textual",
+        textual_issue_count: 3,
+        structural_issue_count: 0,
+        blocking_issue_count: 0,
+        conclusion
+      });
+      expect(statusChanged?.payload).toEqual({
+        from_status: "REVIEWING",
+        to_status: "USER_REVIEW",
+        task_id: harness.taskId,
+        before_revision: 7,
+        after_revision: 8
+      });
+      expect(harness.gateway.calls).toBe(1);
+    } finally {
+      await harness.service.close();
+    }
+  });
+
+  it("同 key 成功重放冻结摘要且 provider/报告/用量只发生一次；异参复用冲突", async () => {
+    const seed = await seedReviewer();
+    const harness = createHarness();
+    const key = commandContext();
+    try {
+      const first = await harness.service.review(seed.ctx, requestContext(), command(seed), key);
+      if (first.replayed) throw new Error("首次审核不应 replay");
+      const replay = await harness.service.review(seed.ctx, requestContext(), command(seed), key);
+      expect(replay).toEqual({
+        replayed: true,
+        responseStatus: 200,
+        responseBody: reviewReportRecordToSummary(first.result)
+      });
+      await expect(
+        harness.service.review(seed.ctx, requestContext(), command(seed, { gitRef: "f".repeat(40) }), key)
+      ).rejects.toMatchObject({ code: "request.idempotency_conflict" });
+
+      const stored = await evidence(seed, harness.taskId);
+      expect(harness.gateway.calls).toBe(1);
+      expect(stored.usage).toHaveLength(1);
+      expect(stored.report?.id).toBe(harness.reportId);
+      expect(stored.chapterEvents.filter((event) => event.kind === "review.report_created")).toHaveLength(1);
+    } finally {
+      await harness.service.close();
+    }
+  });
+
+  it("revision/ref/status/tenant 快照不符均在 provider 前拒绝且不写报告或用量", async () => {
+    const seed = await seedReviewer();
+    const outsider = await seedReviewer();
+    const harness = createHarness();
+    try {
+      await expect(
+        harness.service.review(
+          seed.ctx,
+          requestContext(),
+          command(seed, { chapterRevision: 6 }),
+          commandContext()
+        )
+      ).rejects.toMatchObject({ code: "chapter.revision_conflict" });
+      await expect(
+        harness.service.review(
+          seed.ctx,
+          requestContext(),
+          command(seed, { gitRef: "e".repeat(40) }),
+          commandContext()
+        )
+      ).rejects.toMatchObject({ code: "review.git_ref_mismatch" });
+      await expect(
+        harness.service.review(outsider.ctx, requestContext(), command(seed), commandContext())
+      ).rejects.toMatchObject({ code: "chapter.not_found" });
+      await client.system`update chapters set status = 'USER_REVIEW' where id = ${seed.chapterId}`;
+      await expect(
+        harness.service.review(seed.ctx, requestContext(), command(seed), commandContext())
+      ).rejects.toMatchObject({ code: "chapter.invalid_transition" });
+
+      const stored = await evidence(seed, harness.taskId);
+      expect(harness.gateway.calls).toBe(0);
+      expect(stored.report).toBeNull();
+      expect(stored.usage).toEqual([]);
+      expect(stored.taskEvents).toEqual([]);
+    } finally {
+      await harness.service.close();
+    }
+  });
+
+  it("quota preflight 拒绝时不调用 provider，并以确定性失败收口 task 而不伪造 LLM 事件", async () => {
+    const seed = await seedReviewer();
+    const harness = createHarness({
+      quotaError: new DomainError("quota.daily_token_limit_reached", {
+        params: { scope: "user_daily" }
+      })
+    });
+    try {
+      await expect(
+        harness.service.review(seed.ctx, requestContext(), command(seed), commandContext())
+      ).rejects.toMatchObject({ code: "quota.daily_token_limit_reached", httpStatus: 429 });
+      const stored = await evidence(seed, harness.taskId);
+      expect(harness.gateway.calls).toBe(0);
+      expect(stored.chapter).toMatchObject({ status: "REVIEWING", revision: 7 });
+      expect(stored.report).toBeNull();
+      expect(stored.usage).toEqual([]);
+      expect(
+        stored.taskEvents.toSorted((a, b) => a.streamRevision - b.streamRevision).map((e) => e.kind)
+      ).toEqual(["agent.task_started", "agent.task_failed"]);
+    } finally {
+      await harness.service.close();
+    }
+  });
+
+  it("Gateway L2 content filter 以公开兜底码失败，并保留 call/usage 与 terminal task 审计", async () => {
+    const seed = await seedReviewer();
+    const harness = createHarness({ failWithContentFilter: true });
+    try {
+      await expect(
+        harness.service.review(seed.ctx, requestContext(), command(seed), commandContext())
+      ).rejects.toMatchObject({
+        code: "llm.gateway_circuit_tripped",
+        params: { gateway_error_code: "llm.content_filtered" }
+      });
+      const stored = await evidence(seed, harness.taskId);
+      expect(stored.chapter).toMatchObject({ status: "REVIEWING", revision: 7 });
+      expect(stored.report).toBeNull();
+      expect(stored.usage).toHaveLength(1);
+      expect(
+        stored.taskEvents.toSorted((a, b) => a.streamRevision - b.streamRevision).map((e) => e.kind)
+      ).toEqual(["agent.task_started", "llm.error_occurred", "agent.task_failed"]);
+      expect(stored.taskEvents.find((event) => event.kind === "llm.error_occurred")?.payload).toEqual({
+        task_id: harness.taskId,
+        call_id: stored.usage[0]?.callId,
+        attempt_no: 1,
+        usage_event_ids: [stored.usage[0]?.id],
+        error_kind: "llm.content_filtered",
+        retry_count: 0,
+        usage_available: true
+      });
+      expect(harness.gateway.calls).toBe(1);
+    } finally {
+      await harness.service.close();
+    }
+  });
+
+  it.each([
+    {
+      label: "未知 dimension",
+      mutate: (output: ReturnType<typeof validOutput>) => ({
+        ...output,
+        issues: [{ ...firstOutputIssue(output), dimension: "pacing" }]
+      })
+    },
+    {
+      label: "wire severity 混入内部 schema",
+      mutate: (output: ReturnType<typeof validOutput>) => ({
+        ...output,
+        issues: [{ ...firstOutputIssue(output), severity: "major" }]
+      })
+    },
+    {
+      label: "非法 conclusion",
+      mutate: (output: ReturnType<typeof validOutput>) => ({
+        ...output,
+        conclusion: "blocked"
+      })
+    },
+    {
+      label: "越权伪造规则化 metrics",
+      mutate: (output: ReturnType<typeof validOutput>) => ({
+        ...output,
+        issues: [{ ...firstOutputIssue(output), metrics: { repeated_short_sentence_ratio: 0.5 } }]
+      })
+    },
+    {
+      label: "空 paragraph evidence",
+      mutate: (output: ReturnType<typeof validOutput>) => ({
+        ...output,
+        issues: [{ ...firstOutputIssue(output), evidence_refs: [] }]
+      })
+    },
+    {
+      label: "越界 paragraph evidence",
+      mutate: (output: ReturnType<typeof validOutput>) => ({
+        ...output,
+        issues: [
+          {
+            ...firstOutputIssue(output),
+            evidence_refs: [
+              {
+                kind: "chapter_paragraph",
+                chapter_id: firstOutputEvidence(output).chapter_id,
+                paragraph_range: [1, 99]
+              }
+            ]
+          }
+        ]
+      })
+    }
+  ])("非法 provider 输出：$label → failed_final 且无审核成功副作用", async ({ mutate }) => {
+    const seed = await seedReviewer();
+    const harness = createHarness({ output: (chapterId) => mutate(validOutput(chapterId)) });
+    try {
+      const key = commandContext();
+      await expect(
+        harness.service.review(seed.ctx, requestContext(), command(seed), key)
+      ).rejects.toMatchObject({
+        code: "llm.gateway_circuit_tripped",
+        params: { gateway_error_code: "llm.schema_validation_failed" }
+      });
+      const replay = await harness.service.review(seed.ctx, requestContext(), command(seed), key);
+      expect(replay).toMatchObject({
+        replayed: true,
+        responseStatus: 503,
+        responseBody: {
+          error_code: "llm.gateway_circuit_tripped",
+          params: { gateway_error_code: "llm.schema_validation_failed" }
+        }
+      });
+
+      const stored = await evidence(seed, harness.taskId);
+      expect(stored.chapter).toMatchObject({ status: "REVIEWING", revision: 7 });
+      expect(stored.report).toBeNull();
+      expect(stored.usage).toHaveLength(1);
+      expect(
+        stored.taskEvents.toSorted((a, b) => a.streamRevision - b.streamRevision).map((e) => e.kind)
+      ).toEqual(["agent.task_started", "llm.error_occurred", "agent.task_failed"]);
+      expect(harness.gateway.calls).toBe(1);
+    } finally {
+      await harness.service.close();
+    }
+  });
+
+  it.each(["chapter", "report", "event"] as const)(
+    "%s 最终事务步骤异常会整体回滚，保留已计量证据并把同 key 置为 retryable",
+    async (failureTarget) => {
+      const seed = await seedReviewer();
+      let serviceTransactions = 0;
+      const injected: WithTenantTransaction = (ctx, fn, options) => {
+        serviceTransactions += 1;
+        if (serviceTransactions !== 3) return withTenantTransaction(ctx, fn, options);
+        return withTenantTransaction(
+          ctx,
+          (db) => {
+            const failingDb: TenantDb = {
+              ...db,
+              ...(failureTarget === "chapter"
+                ? {
+                    chapters: {
+                      listChapters: db.chapters.listChapters.bind(db.chapters),
+                      findChapterById: db.chapters.findChapterById.bind(db.chapters),
+                      findRecentPublishedBefore: db.chapters.findRecentPublishedBefore.bind(db.chapters),
+                      insertChapter: db.chapters.insertChapter.bind(db.chapters),
+                      updateChapterStatus: () => Promise.reject(new Error("injected chapter status failure")),
+                      lockChapterForDraftSave: db.chapters.lockChapterForDraftSave.bind(db.chapters),
+                      saveDraft: db.chapters.saveDraft.bind(db.chapters),
+                      publishGitRef: db.chapters.publishGitRef.bind(db.chapters),
+                      clearPublishedDraftIfCurrent: db.chapters.clearPublishedDraftIfCurrent.bind(
+                        db.chapters
+                      ),
+                      lockChapterRevision: db.chapters.lockChapterRevision.bind(db.chapters),
+                      revertGitRef: db.chapters.revertGitRef.bind(db.chapters),
+                      transitionWriterState: db.chapters.transitionWriterState.bind(db.chapters)
+                    }
+                  }
+                : {}),
+              ...(failureTarget === "report"
+                ? {
+                    reviewReports: {
+                      insertReport: () => Promise.reject(new Error("injected review report failure")),
+                      findReportById: db.reviewReports.findReportById.bind(db.reviewReports),
+                      findLatestByChapter: db.reviewReports.findLatestByChapter.bind(db.reviewReports),
+                      listReportsByChapter: db.reviewReports.listReportsByChapter.bind(db.reviewReports)
+                    }
+                  }
+                : {}),
+              ...(failureTarget === "event"
+                ? {
+                    eventStore: {
+                      append: (input) =>
+                        input.kind === "review.report_created"
+                          ? Promise.reject(new Error("injected review event failure"))
+                          : db.eventStore.append(input),
+                      list: db.eventStore.list.bind(db.eventStore)
+                    } satisfies TenantDb["eventStore"]
+                  }
+                : {})
+            };
+            return fn(failingDb);
+          },
+          options
+        );
+      };
+      const harness = createHarness({ withTransaction: injected });
+      const key = commandContext();
+      try {
+        await expect(
+          harness.service.review(seed.ctx, requestContext(), command(seed), key)
+        ).rejects.toMatchObject({ code: "system.unknown", idempotencyFinal: false });
+
+        const stored = await evidence(seed, harness.taskId);
+        expect(stored.chapter).toMatchObject({ status: "REVIEWING", revision: 7 });
+        expect(stored.report).toBeNull();
+        expect(stored.usage).toHaveLength(1);
+        expect(stored.chapterEvents.filter((event) => event.kind === "review.report_created")).toEqual([]);
+        expect(
+          stored.taskEvents.toSorted((a, b) => a.streamRevision - b.streamRevision).map((e) => e.kind)
+        ).toEqual(["agent.task_started", "llm.error_occurred"]);
+        const rows = await client.system<{ status: string; error_code: string | null }[]>`
+        select status, error_code
+        from idempotency_keys
+        where tenant_id = ${seed.ctx.tenantId} and idempotency_key = ${key.idempotencyKey}
+      `;
+        expect(rows).toEqual([{ status: "failed_retryable", error_code: "system.unknown" }]);
+      } finally {
+        await harness.service.close();
+      }
+    }
+  );
+
+  it("畸形 JSON 与合法 JSON 的 schema 失败使用同一稳定错误与 terminal audit", async () => {
+    const seed = await seedReviewer();
+    const harness = createHarness({ rawContent: "{not-json" });
+    try {
+      await expect(
+        harness.service.review(seed.ctx, requestContext(), command(seed), commandContext())
+      ).rejects.toMatchObject({
+        code: "llm.gateway_circuit_tripped",
+        params: { gateway_error_code: "llm.schema_validation_failed" }
+      });
+      const stored = await evidence(seed, harness.taskId);
+      expect(stored.report).toBeNull();
+      expect(stored.taskEvents.map((event) => event.kind)).toEqual([
+        "agent.task_failed",
+        "llm.error_occurred",
+        "agent.task_started"
+      ]);
+    } finally {
+      await harness.service.close();
+    }
+  });
+});

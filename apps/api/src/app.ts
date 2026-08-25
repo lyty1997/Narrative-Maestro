@@ -16,6 +16,7 @@ import type {
   DirectorService,
   DirectorSideService,
   ProjectService,
+  ReviewerService,
   RuleService,
   WriterGenerationService
 } from "@narrative-maestro/core";
@@ -41,6 +42,7 @@ export interface AppDeps {
   readonly directorService: DirectorService;
   readonly directorSideService: DirectorSideService;
   readonly writerGenerationService: WriterGenerationService;
+  readonly reviewerService: ReviewerService;
   readonly config: Readonly<AppConfig>;
 }
 

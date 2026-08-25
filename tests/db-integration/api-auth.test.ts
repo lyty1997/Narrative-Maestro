@@ -56,6 +56,7 @@ beforeAll(async () => {
     directorService: container.directorService,
     directorSideService: createUnexpectedDirectorSideService(),
     writerGenerationService: container.writerGenerationService,
+    reviewerService: container.reviewerService,
     config
   });
 });

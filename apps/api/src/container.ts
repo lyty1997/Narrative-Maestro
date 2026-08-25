@@ -33,6 +33,8 @@ import {
   createIdempotentUnitOfWork,
   createPgTransactions,
   createProjectService,
+  createReviewerContextSource,
+  createReviewerService,
   createRuleService,
   createValkeyClient,
   createWriterContextSource,
@@ -44,6 +46,7 @@ import {
   loadGiteaConfigFromEnv,
   loadValkeyConfigFromEnv,
   STATIC_TOOL_REGISTRY,
+  ReviewerGatewayError,
   WriterGatewayError
 } from "@narrative-maestro/core";
 import type {
@@ -58,6 +61,8 @@ import type {
   DirectorSideTurnLeaseService,
   DirectorService,
   ProjectService,
+  ReviewerLlmGatewayPort,
+  ReviewerService,
   RuleService,
   WriterGenerationService,
   WriterLlmGatewayPort,
@@ -86,6 +91,7 @@ import {
 } from "./lib/wire/chapter-mapper.ts";
 import { directorTurnResultToResponse } from "./lib/wire/director-mapper.ts";
 import { projectRecordToResource } from "./lib/wire/project-mapper.ts";
+import { reviewReportRecordToSummary } from "./lib/wire/reviewer-mapper.ts";
 import { ruleRecordToResource } from "./lib/wire/rule-mapper.ts";
 import {
   writerTerminalOutcomeToSnapshot,
@@ -100,6 +106,7 @@ export interface Container {
   readonly directorService: DirectorService;
   readonly directorSideService: DirectorSideService;
   readonly writerGenerationService: WriterGenerationService;
+  readonly reviewerService: ReviewerService;
   readonly chapterStreamLeaseService: ChapterStreamLeaseService;
   readonly directorMainTurnLeaseService: DirectorMainTurnLeaseService;
   readonly directorSideTurnLeaseService: DirectorSideTurnLeaseService;
@@ -115,11 +122,59 @@ function deterministicMockResult(request: Readonly<LlmProviderRequest>): LlmProv
       ? "这个核心愿望很清楚。接下来可以先确认：主角最想夺回的是权力、尊严，还是某个具体的人？不同答案会决定故事的第一重冲突。"
       : request.taskKind === "director_side_query"
         ? "这里的“第一阶段目标”指当前故事前段可验证的行动结果；它只用于解释既有主线信息，不会修改项目设定或推进阶段。"
-        : [
-            "夜色沉入城墙，远处的钟声沿着石巷一层层传来。",
-            "",
-            "主人公停在门前，确认手中的线索仍与来路一致，才推门走进下一幕。"
-          ].join("\n");
+        : request.taskKind === "chapter_review"
+          ? (() => {
+              const chapterId = request.messages
+                .at(-1)
+                ?.content.match(/^## 当前审核章节[^\n]*\nchapter_id=([0-9a-f-]{36})(?:\n|$)/u)?.[1];
+              if (chapterId === undefined) {
+                throw new Error("Reviewer mock prompt 缺少当前 chapter_id 标记");
+              }
+              return JSON.stringify({
+                conclusion: "must_revise",
+                overall_recommendation: "local_revise",
+                issues: [
+                  {
+                    dimension: "style",
+                    severity: "normal",
+                    summary: "个别句式节奏略显重复。",
+                    evidence_refs: [
+                      { kind: "chapter_paragraph", chapter_id: chapterId, paragraph_range: [1, 1] }
+                    ],
+                    reasoning_summary: "相邻句采用了相似的停顿结构。",
+                    suggestion: "调整其中一句的长短与落点。",
+                    blocks_next_chapter: false
+                  },
+                  {
+                    dimension: "character_behavior",
+                    severity: "important",
+                    summary: "人物行动动机需要更明确的文本铺垫。",
+                    evidence_refs: [
+                      { kind: "chapter_paragraph", chapter_id: chapterId, paragraph_range: [1, 1] }
+                    ],
+                    reasoning_summary: "当前动作转折快于读者可见的动机变化。",
+                    suggestion: "补充一个可观察的犹豫或触发细节。",
+                    blocks_next_chapter: false
+                  },
+                  {
+                    dimension: "consistency_textual",
+                    severity: "blocking",
+                    summary: "关键线索的前后表述需要统一。",
+                    evidence_refs: [
+                      { kind: "chapter_paragraph", chapter_id: chapterId, paragraph_range: [1, 1] }
+                    ],
+                    reasoning_summary: "同一线索在当前段落中的确定程度不一致。",
+                    suggestion: "统一线索已确认与待验证的措辞。",
+                    blocks_next_chapter: true
+                  }
+                ]
+              });
+            })()
+          : [
+              "夜色沉入城墙，远处的钟声沿着石巷一层层传来。",
+              "",
+              "主人公停在门前，确认手中的线索仍与来路一致，才推门走进下一幕。"
+            ].join("\n");
   const inputCharacters = request.messages.reduce((total, message) => total + message.content.length, 0);
   const inputTokens = Math.max(1, Math.ceil(inputCharacters / 2));
   const outputTokens = Math.max(1, Math.ceil(content.length / 2));
@@ -294,6 +349,87 @@ function toDirectorGatewayPort(gateway: LlmGateway): DirectorLlmGatewayPort {
   };
 }
 
+function toReviewerGatewayPort(gateway: LlmGateway): ReviewerLlmGatewayPort {
+  const translate = (cause: unknown): never => {
+    if (cause instanceof LlmGatewayError) {
+      const lastAttempt = cause.attempts.at(-1);
+      throw new ReviewerGatewayError(
+        cause.code,
+        cause.retryable,
+        cause.params,
+        cause.usageEventIds,
+        lastAttempt === undefined
+          ? null
+          : {
+              callId: lastAttempt.callId,
+              attemptNo: lastAttempt.attemptNo,
+              retryCount: Math.max(0, cause.attempts.length - 1)
+            },
+        cause
+      );
+    }
+    throw cause;
+  };
+
+  return {
+    planCall(input) {
+      try {
+        return gateway.planCall(input);
+      } catch (cause) {
+        return translate(cause);
+      }
+    },
+    async callStream(meterContext, request, observer, options) {
+      try {
+        const result = await gateway.callStream(
+          meterContext,
+          request,
+          {
+            onEvent: (event) => {
+              switch (event.type) {
+                case "content":
+                  return observer.onEvent({
+                    type: "content",
+                    text: event.text,
+                    contentOffset: event.contentOffset
+                  });
+                case "thinking":
+                  return observer.onEvent({
+                    type: "thinking",
+                    text: event.text,
+                    redacted: event.redacted
+                  });
+                case "progress":
+                  return observer.onEvent({
+                    type: "progress",
+                    stage: event.stage,
+                    attemptNo: event.attemptNo
+                  });
+                case "usage":
+                  return observer.onEvent({
+                    type: "usage",
+                    attempt: {
+                      callId: event.attempt.callId,
+                      usageEventId: event.attempt.usageEventId
+                    }
+                  });
+              }
+            }
+          },
+          { executionSignal: options.executionSignal }
+        );
+        return {
+          content: result.content,
+          finalCallId: result.finalAttempt.callId,
+          usageEventIds: result.usageEventIds
+        };
+      } catch (cause) {
+        return translate(cause);
+      }
+    }
+  };
+}
+
 function toError(value: unknown): Error {
   return value instanceof Error ? value : new Error(String(value));
 }
@@ -422,6 +558,11 @@ export async function buildContainer(
       withTenantTransaction: tx.withTenantTransaction,
       gitContentStore: giteaClient
     });
+    const reviewerContextSource = createReviewerContextSource({
+      withTenantTransaction: tx.withTenantTransaction,
+      gitContentStore: giteaClient,
+      toChapterConflictCurrent
+    });
     const directorContextSource = createDirectorContextSource({
       withTenantTransaction: tx.withTenantTransaction
     });
@@ -434,6 +575,7 @@ export async function buildContainer(
     });
     const contextOrchestrator = createContextOrchestrator({
       source: writerContextSource,
+      reviewerSource: reviewerContextSource,
       directorSource: directorContextSource,
       directorSideSource: directorSideContextSource,
       toRuleConflictCurrent: ruleRecordToResource
@@ -507,6 +649,37 @@ export async function buildContainer(
             stack: error instanceof Error ? error.stack : undefined
           },
           "Writer 后台任务失败"
+        );
+      }
+    });
+    const reviewerService = createReviewerService({
+      withTenantTransaction: tx.withTenantTransaction,
+      contextOrchestrator,
+      gateway: toReviewerGatewayPort(llmGateway),
+      quotaPreflight: {
+        assertAllowed: () => {
+          if (config.isProduction) {
+            return Promise.reject(
+              new DomainError("system.dependency_unavailable", {
+                params: { dependency: "quota" },
+                idempotencyFinal: false,
+                message: "#38 完成前禁止生产 Reviewer provider 调用"
+              })
+            );
+          }
+          return Promise.resolve();
+        }
+      },
+      toChapterConflictCurrent,
+      toReviewSnapshot: reviewReportRecordToSummary,
+      onBackgroundError: (context, error) => {
+        rootLogger.error(
+          {
+            event: context,
+            err_message: toError(error).message,
+            stack: error instanceof Error ? error.stack : undefined
+          },
+          "Reviewer 后台任务失败"
         );
       }
     });
@@ -585,6 +758,7 @@ export async function buildContainer(
         // 顺序固定：先等待 Agent 任务收敛，再停 lease service，最后释放共享连接。
         const agentErrors = await collectCloseErrors([
           async () => writerGenerationService.close(),
+          async () => reviewerService.close(),
           async () => directorService.close(),
           async () => directorSideService.close()
         ]);
@@ -613,6 +787,7 @@ export async function buildContainer(
       directorService,
       directorSideService,
       writerGenerationService,
+      reviewerService,
       chapterStreamLeaseService,
       directorMainTurnLeaseService,
       directorSideTurnLeaseService,

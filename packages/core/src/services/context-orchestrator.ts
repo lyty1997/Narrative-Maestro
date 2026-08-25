@@ -1,7 +1,7 @@
 /**
  * 作者：lyty1997（Vincent-lu）
  * GitHub：https://github.com/lyty1997
- * 文件摘要：实现 Writer 与 Director M1 的确定性上下文装配、预算裁剪与来源快照契约。
+ * 文件摘要：实现 Writer、Reviewer 与 Director M1 的确定性上下文装配、预算裁剪与来源快照契约。
  */
 
 import { createUuidV7 } from "@narrative-maestro/shared";
@@ -31,6 +31,7 @@ import type { DirectorSideThreadSnapshot } from "./director-side-thread-store.ts
 import { directorAnchorSnapshotHash } from "./director-side-anchor-reader.ts";
 
 const WRITER_TEMPLATE_VERSION = "writer-m1-v1";
+const REVIEWER_TEXTUAL_TEMPLATE_VERSION = "reviewer-textual-m1-v1";
 const DIRECTOR_INSPIRATION_TEMPLATE_VERSION = "director-inspiration-m1-v1";
 const DIRECTOR_SIDE_QUERY_TEMPLATE_VERSION = "director-side-query-m1-v1";
 const MESSAGE_OVERHEAD_TOKENS = 4;
@@ -40,6 +41,18 @@ const WRITER_SYSTEM_PROMPT = [
   "你是 Narrative Maestro 的 Writer。",
   "严格依据提供的章节细纲与真实上下文创作，不补造未提供的设定、角色状态或剧情事实。",
   "只输出章节正文，不输出分析过程、上下文复述或运行元数据。"
+].join("\n");
+
+const REVIEWER_TEXTUAL_SYSTEM_PROMPT = [
+  "你是 Narrative Maestro 的 Reviewer，当前只执行 textual 单轮审核。",
+  "只检查 style、character_behavior、consistency_textual；不得检查结构、大纲、图谱、节奏或伏笔。",
+  "角色声线/状态与 Arc 摘要若被标为 unavailable，必须明确视为证据不足，禁止补造。",
+  "只输出一个严格 JSON object，不要输出 Markdown code fence、解释或额外字段。",
+  "顶层字段固定为 conclusion、overall_recommendation、issues；conclusion 只能是 pass/proceed_with_issues/must_revise/must_rollback。",
+  "overall_recommendation 只能是 continue/local_revise/rewrite_chapter/rollback_outline。",
+  "每条 issue 必须包含 dimension、severity、summary、evidence_refs、reasoning_summary、suggestion、blocks_next_chapter；M1 textual 不得输出 metrics。",
+  "dimension 只能取本轮三个值；severity 只能取 normal/important/blocking。",
+  'evidence_refs 只能使用 {"kind":"chapter_paragraph","chapter_id":"...","paragraph_range":[起点,终点]}，段落号必须引用输入中真实存在的 [P<n>]。'
 ].join("\n");
 
 const DIRECTOR_INSPIRATION_SYSTEM_PROMPT = [
@@ -74,7 +87,10 @@ export type ContextItemKind =
   | "recent_chapters"
   | "current_arc_summary"
   | "foreshadowing_states"
+  | "current_chapter"
   | `extension:${string}`;
+
+export type AssemblyTemplate = TaskKind | "reviewer_textual" | "reviewer_structural";
 
 export type ContextSegment = "stable_prefix" | "semi_stable" | "dynamic_suffix";
 
@@ -110,7 +126,10 @@ export interface AssembleRequest {
   readonly projectId: ProjectId;
   readonly agent: AgentType;
   readonly taskKind: TaskKind;
+  readonly assemblyTemplate?: AssemblyTemplate;
   readonly chapterId?: ChapterId;
+  readonly chapterRevision?: number;
+  readonly gitRef?: string;
   readonly ruleId?: RuleId;
   readonly ruleRevision?: number;
   readonly conversationId?: ConversationId;
@@ -135,6 +154,12 @@ export interface AssembledContext {
           readonly chapterRevision: number;
           readonly ruleRevision: number;
           readonly baseGitRef: string | null;
+        }
+      | {
+          readonly kind: "reviewer_textual";
+          readonly chapterRevision: number;
+          readonly gitRef: string;
+          readonly evidenceParagraphCounts: Readonly<Record<string, number>>;
         }
       | {
           readonly kind: "director_inspiration";
@@ -210,6 +235,36 @@ export interface ContextSourcePort {
   ): Promise<WriterContextSources>;
 }
 
+export interface ReviewerChapterSource {
+  readonly chapterId: ChapterId;
+  readonly projectId: ProjectId;
+  readonly volumeId: VolumeId;
+  readonly chapterNumber: number;
+  readonly title: string;
+  readonly gitRef: string;
+  readonly content: string;
+}
+
+export interface ReviewerTextualContextSources {
+  readonly project: ProjectRecord | null;
+  readonly chapter: ChapterRecord | null;
+  readonly currentChapter: ReviewerChapterSource | null;
+  readonly recentChapters: readonly ReviewerChapterSource[];
+}
+
+export interface ReviewerContextSourcePort {
+  loadReviewerTextualContext(
+    ctx: TenantContext,
+    input: {
+      readonly projectId: ProjectId;
+      readonly chapterId: ChapterId;
+      readonly chapterRevision: number;
+      readonly gitRef: string;
+    },
+    options?: Readonly<ContextAssemblyOptions>
+  ): Promise<ReviewerTextualContextSources>;
+}
+
 export interface DirectorContextSources {
   readonly project: ProjectRecord | null;
   readonly conversation: ConversationRecord | null;
@@ -261,6 +316,7 @@ export interface ContextOrchestrator {
 
 export interface ContextOrchestratorDeps {
   readonly source: ContextSourcePort;
+  readonly reviewerSource?: ReviewerContextSourcePort;
   readonly directorSource?: DirectorContextSourcePort;
   readonly directorSideSource?: DirectorSideContextSourcePort;
   readonly toRuleConflictCurrent: (rule: Readonly<RuleRecord>) => unknown;
@@ -289,7 +345,7 @@ export class ContextSourceContractError extends Error {
   }
 }
 
-/** M1 只开放已接线的 Writer 与 Director inspiration 模板；其余模板逐项接入。 */
+/** M1 只开放已接线的 Writer、Reviewer textual 与 Director 模板；其余模板逐项接入。 */
 export class UnsupportedContextAssemblyError extends Error {
   constructor(agent: AgentType, taskKind: TaskKind) {
     super(`M1 Context Orchestrator 尚不支持 ${agent}/${taskKind}`);
@@ -334,6 +390,22 @@ function requireString(value: string | undefined, field: "chapter_id" | "rule_id
 function requireRuleRevision(value: number | undefined): number {
   if (value === undefined || !Number.isSafeInteger(value) || value < 1) {
     throw new DomainError("request.validation_failed", { params: { field: "rule_revision" } });
+  }
+  return value;
+}
+
+function requireChapterRevision(value: number | undefined): number {
+  if (value === undefined || !Number.isSafeInteger(value) || value < 1) {
+    throw new DomainError("request.validation_failed", {
+      params: { field: "chapter_revision" }
+    });
+  }
+  return value;
+}
+
+function requireGitRef(value: string | undefined): string {
+  if (value === undefined || value.length < 7 || value.length > 64) {
+    throw new DomainError("request.validation_failed", { params: { field: "git_ref" } });
   }
   return value;
 }
@@ -584,6 +656,246 @@ function validateWriterSources(input: {
     volume,
     detailedOutline,
     recentChapters: validateRecentSources(sources.recentChapters, chapter)
+  };
+}
+
+function reviewerParagraphs(content: string): readonly string[] {
+  const normalized = normalizeText(content);
+  if (normalized.length === 0) return [];
+  return normalized
+    .split(/\n[\t ]*\n/u)
+    .map((paragraph) => paragraph.trim())
+    .filter((paragraph) => paragraph.length > 0);
+}
+
+function reviewerChapterItem(
+  source: Readonly<ReviewerChapterSource>,
+  kind: "current_chapter" | "recent_chapters",
+  label: string
+): { readonly item: ContextItem; readonly paragraphCount: number } {
+  const paragraphs = reviewerParagraphs(source.content);
+  if (paragraphs.length === 0) {
+    throw new ContextSourceContractError(`Reviewer 章节正文为空：${source.chapterId}`);
+  }
+  const renderedParagraphs = paragraphs.map((paragraph, index) => `[P${String(index + 1)}] ${paragraph}`);
+  const title = normalizeText(source.title);
+  const heading = title.length === 0 ? label : `${label}：${title}`;
+  return {
+    item: {
+      kind,
+      segment: kind === "current_chapter" ? "dynamic_suffix" : "semi_stable",
+      required: kind === "current_chapter",
+      sourceRefs: [{ kind: "chapter_git", chapterId: source.chapterId, gitRef: source.gitRef }],
+      renderedContent: [
+        `## ${heading}`,
+        `chapter_id=${source.chapterId}`,
+        `git_ref=${source.gitRef}`,
+        ...renderedParagraphs
+      ].join("\n")
+    },
+    paragraphCount: paragraphs.length
+  };
+}
+
+function validateReviewerTextualSources(input: {
+  readonly sources: Readonly<ReviewerTextualContextSources>;
+  readonly projectId: ProjectId;
+  readonly chapterId: ChapterId;
+  readonly chapterRevision: number;
+  readonly gitRef: string;
+}): {
+  readonly chapter: ChapterRecord;
+  readonly currentChapter: ReviewerChapterSource;
+  readonly recentChapters: readonly ReviewerChapterSource[];
+} {
+  const { sources, projectId, chapterId, chapterRevision, gitRef } = input;
+  const project = sources.project;
+  const chapter = sources.chapter;
+  const current = sources.currentChapter;
+  if (
+    project === null ||
+    chapter === null ||
+    current === null ||
+    project.deletedAt !== null ||
+    chapter.deletedAt !== null ||
+    project.id !== projectId ||
+    chapter.id !== chapterId ||
+    chapter.projectId !== projectId ||
+    current.chapterId !== chapterId ||
+    current.projectId !== projectId ||
+    current.volumeId !== chapter.volumeId ||
+    current.chapterNumber !== chapter.chapterNumber ||
+    chapter.status !== "REVIEWING" ||
+    chapter.revision !== chapterRevision ||
+    chapter.gitRef !== gitRef ||
+    current.gitRef !== gitRef
+  ) {
+    throw new ContextSourceContractError("Reviewer textual 来源没有兑现请求冻结的章节快照");
+  }
+
+  const seenIds = new Set<string>();
+  const seenNumbers = new Set<number>();
+  const recent: ReviewerChapterSource[] = [];
+  for (const source of sources.recentChapters) {
+    if (seenIds.has(source.chapterId) || seenNumbers.has(source.chapterNumber)) {
+      throw new ContextSourceContractError("Reviewer recentChapters 含重复章节");
+    }
+    seenIds.add(source.chapterId);
+    seenNumbers.add(source.chapterNumber);
+    if (
+      source.projectId !== projectId ||
+      source.volumeId !== chapter.volumeId ||
+      source.chapterNumber < 1 ||
+      source.chapterNumber >= chapter.chapterNumber ||
+      source.gitRef.length === 0
+    ) {
+      throw new ContextSourceContractError(`Reviewer 最近章节来源不一致：${source.chapterId}`);
+    }
+    if (normalizeText(source.content).length > 0) recent.push(source);
+  }
+  return {
+    chapter,
+    currentChapter: current,
+    recentChapters: recent.toSorted(
+      (left, right) =>
+        right.chapterNumber - left.chapterNumber || left.chapterId.localeCompare(right.chapterId)
+    )
+  };
+}
+
+function assembleReviewerTextualContext(input: {
+  readonly request: Readonly<AssembleRequest>;
+  readonly validated: ReturnType<typeof validateReviewerTextualSources>;
+  readonly createTaskId: () => UUIDv7;
+}): AssembledContext {
+  const { request, validated } = input;
+  const systemMessage: LlmMessage = { role: "system", content: REVIEWER_TEXTUAL_SYSTEM_PROMPT };
+  const current = reviewerChapterItem(
+    validated.currentChapter,
+    "current_chapter",
+    `当前审核章节（第 ${String(validated.currentChapter.chapterNumber)} 章）`
+  );
+  const currentMessage: LlmMessage = { role: "user", content: current.item.renderedContent };
+  const requiredMessages = [systemMessage, currentMessage];
+  const requiredTokens = estimateLlmMessagesTokens(requiredMessages);
+  if (requiredTokens > request.inputBudgetTokens) {
+    throw new BudgetExceededError(request.inputBudgetTokens, requiredTokens);
+  }
+
+  const selectedRecent: {
+    readonly source: ReviewerChapterSource;
+    readonly item: ContextItem;
+    readonly paragraphCount: number;
+  }[] = [];
+  const dropped: string[] = [];
+  for (const source of validated.recentChapters) {
+    const rendered = reviewerChapterItem(
+      source,
+      "recent_chapters",
+      `最近章节（第 ${String(source.chapterNumber)} 章）`
+    );
+    const candidateRecent = [...selectedRecent, { source, ...rendered }];
+    const inStoryOrder = candidateRecent.toSorted(
+      (left, right) => left.source.chapterNumber - right.source.chapterNumber
+    );
+    const recentMessage: LlmMessage = {
+      role: "user",
+      content: [
+        "## 最近章节 continuity 参考",
+        ...inStoryOrder.map((entry) => entry.item.renderedContent)
+      ].join("\n\n")
+    };
+    if (
+      estimateLlmMessagesTokens([systemMessage, recentMessage, currentMessage]) <= request.inputBudgetTokens
+    ) {
+      selectedRecent.push({ source, ...rendered });
+    } else {
+      dropped.push(`recent_chapters:${String(source.chapterNumber)}:${source.chapterId}`);
+    }
+  }
+
+  const recentInStoryOrder = selectedRecent.toSorted(
+    (left, right) => left.source.chapterNumber - right.source.chapterNumber
+  );
+  const recentMessage: LlmMessage | null =
+    recentInStoryOrder.length === 0
+      ? null
+      : {
+          role: "user",
+          content: [
+            "## 最近章节 continuity 参考",
+            ...recentInStoryOrder.map((entry) => entry.item.renderedContent)
+          ].join("\n\n")
+        };
+  const messages = [systemMessage, ...(recentMessage === null ? [] : [recentMessage]), currentMessage];
+  const recentItem: ContextItem | null =
+    recentInStoryOrder.length === 0
+      ? null
+      : {
+          kind: "recent_chapters",
+          segment: "semi_stable",
+          required: false,
+          sourceRefs: recentInStoryOrder.flatMap((entry) => entry.item.sourceRefs),
+          renderedContent: recentMessage?.content ?? ""
+        };
+  const baseline = [...(recentItem === null ? [] : [recentItem]), current.item];
+  const unavailable: ContextUnavailableItem[] = [
+    { kind: "character_states", reason: "not_persisted" },
+    { kind: "current_arc_summary", reason: "not_persisted" },
+    ...(validated.recentChapters.length === 0
+      ? [
+          {
+            kind: "recent_chapters",
+            reason: validated.chapter.chapterNumber === 1 ? "not_applicable" : "missing_source"
+          } as const
+        ]
+      : [])
+  ];
+  const evidenceParagraphCounts = Object.fromEntries([
+    [validated.currentChapter.chapterId, current.paragraphCount],
+    ...recentInStoryOrder.map((entry): readonly [string, number] => [
+      entry.source.chapterId,
+      entry.paragraphCount
+    ])
+  ]);
+  const itemsIncluded = baseline.map((item) => item.kind);
+  const stablePrefixMessages = [systemMessage];
+  const dynamicSuffixMessages = [...(recentMessage === null ? [] : [recentMessage]), currentMessage];
+
+  return {
+    messages,
+    baseline: { items: baseline },
+    extensions: { items: [] },
+    metadata: {
+      taskId: request.taskId ?? input.createTaskId(),
+      inputBudgetTokens: request.inputBudgetTokens,
+      sourceSnapshot: {
+        kind: "reviewer_textual",
+        chapterRevision: validated.chapter.revision,
+        gitRef: validated.currentChapter.gitRef,
+        evidenceParagraphCounts
+      },
+      totalTokensUsed: estimateLlmMessagesTokens(messages),
+      itemsIncluded,
+      itemsDropped: dropped,
+      itemsUnavailable: unavailable,
+      degradationLevel: 0,
+      assemblyFingerprint: sha256Hex(
+        canonicalJson({
+          templateVersion: REVIEWER_TEXTUAL_TEMPLATE_VERSION,
+          agent: request.agent,
+          taskKind: request.taskKind,
+          assemblyTemplate: request.assemblyTemplate,
+          itemsIncluded,
+          itemsDropped: dropped,
+          itemsUnavailable: unavailable,
+          messageRoles: messages.map((message) => message.role)
+        })
+      ),
+      stablePrefixHash: hashMessages(stablePrefixMessages),
+      dynamicSuffixHash: hashMessages(dynamicSuffixMessages),
+      cacheEligibleTokensEstimate: estimateLlmMessagesTokens(stablePrefixMessages)
+    }
   };
 }
 
@@ -1098,6 +1410,36 @@ export function createContextOrchestrator(deps: Readonly<ContextOrchestratorDeps
     async assemble(ctx, request, options) {
       options?.executionSignal?.throwIfAborted();
       requireInputBudget(request.inputBudgetTokens);
+      if (request.agent === "reviewer" && request.taskKind === "chapter_review") {
+        if (request.assemblyTemplate !== "reviewer_textual" || deps.reviewerSource === undefined) {
+          throw new UnsupportedContextAssemblyError(request.agent, request.taskKind);
+        }
+        const chapterId = requireString(request.chapterId, "chapter_id");
+        const chapterRevision = requireChapterRevision(request.chapterRevision);
+        const gitRef = requireGitRef(request.gitRef);
+        const sources = await deps.reviewerSource.loadReviewerTextualContext(
+          ctx,
+          {
+            projectId: request.projectId,
+            chapterId,
+            chapterRevision,
+            gitRef
+          },
+          options
+        );
+        options?.executionSignal?.throwIfAborted();
+        return assembleReviewerTextualContext({
+          request,
+          validated: validateReviewerTextualSources({
+            sources,
+            projectId: request.projectId,
+            chapterId,
+            chapterRevision,
+            gitRef
+          }),
+          createTaskId: deps.createTaskId ?? createUuidV7
+        });
+      }
       if (request.agent === "director" && request.taskKind === "director_side_query") {
         if (deps.directorSideSource === undefined) {
           throw new UnsupportedContextAssemblyError(request.agent, request.taskKind);

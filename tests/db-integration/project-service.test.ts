@@ -53,6 +53,7 @@ import { createUuidV7 } from "@narrative-maestro/shared";
 
 import { createApp } from "../../apps/api/src/app.ts";
 import { createUnexpectedDirectorSideService } from "../helpers/director-side-service.ts";
+import { createUnexpectedReviewerService } from "../helpers/reviewer-service.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
 
 let client: DbClient;
@@ -195,6 +196,7 @@ function createProjectApi(ctx: TenantContext) {
     },
     directorSideService: createUnexpectedDirectorSideService(),
     writerGenerationService: { startGeneration: reject, close: () => Promise.resolve() },
+    reviewerService: createUnexpectedReviewerService(),
     config: loadAppConfig({ NODE_ENV: "test" })
   });
 }

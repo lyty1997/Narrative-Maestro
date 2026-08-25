@@ -3916,3 +3916,25 @@ shutdown 与 `beginAttempt` 回包竞态，已赢得的 claim 仍进入持租约
 up/down/up、system_role 硬删拒绝、软删、FK/CHECK、RLS 与索引计划；当前已记录 0009 的开发库成功只应用 0010，`db:check`
 通过。`pnpm test:db` 17 files / 253 tests、`pnpm verify` 47 files / 557 tests 均通过，另有既有 1 file / 1 test skipped；
 migration runner、生产 build、Shell 语法与 `git diff --check` 同样通过。本条与修复一并进入本地提交；推送及远程 CI 证据仍待后续用户指令。
+
+### 2026-08-25 | #130 Reviewer textual 单轮本地闭环
+
+**上下文与公开入口**：Context Orchestrator 新增 `reviewer_textual` 模板，以精确
+`chapter_revision + git_ref` 从 PG/RLS 与 Gitea 读取当前正文，并按完整章节裁剪最多 3 章近期已发布正文；当前章按空行确定性编号
+`[P<n>]`，source snapshot 冻结正文身份与证据段落数，未提供的角色状态和当前弧摘要显式标为 unavailable。新增
+`POST /api/v1/chapters/{chapter_id}/review`，固定 `chapter.review` 幂等 scope、CSRF、strict request 与 fail-closed
+internal→wire 映射；M1 仅接受 textual round。
+
+**服务事务与失败收敛**：Reviewer 严格校验 provider JSON、三种 textual dimension、内部 conclusion / severity 和非空且不越界的
+paragraph evidence；M1 指标必须由后续 Context metric engine 计算，provider 自报 metrics 会按 strict schema 拒绝。服务端生成
+report/task/issue identity。成功事务以 CAS 将 `REVIEWING → USER_REVIEW`，同时写完整
+`review_reports`、`llm.stream_completed`、`review.report_created`、`chapter.status_changed`、`agent.task_completed` 与冻结的幂等响应；
+所有 Reviewer conclusion 均不越权选择用户终态。same-key replay 不重复计费或事件，revision/ref/status/租户、quota、Gateway、schema
+及事务歧义分别按既定 retryable/final 语义收敛；Gateway L2 内容过滤失败保留 call/usage/`llm.error_occurred` 证据。调用 Gateway
+前为最多 2 次物理 attempt 预留共享 64 项 usage ABI 容量。
+
+**本地验收证据与剩余门禁**：Reviewer context/API 定向 2 files / 9 tests，Reviewer 真 PG 与事务故障注入 1 file / 18 tests，
+全量 `pnpm test:db` 18 files / 271 tests 均通过。`pnpm verify` 全绿：35 份 Markdown 引用、NUL / format / typecheck / lint
+通过，Vitest 49 files / 566 tests 通过，另有既有 1 file / 1 test skipped；API/Web 生产构建通过。M1.B.05 当前保持 `[→]`：本地
+改动尚未提交、推送并取得远程 CI 证据，且 #135 用户审核决策入口仍是 #130 的关闭门禁，不把本地 Reviewer 纵切完成等同于父
+issue 已关闭。

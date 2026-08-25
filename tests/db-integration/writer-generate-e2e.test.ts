@@ -138,6 +138,7 @@ describe.skipIf(!giteaConfigured)("#101 Writer mock API 真依赖 e2e", () => {
       directorService: container.directorService,
       directorSideService: createUnexpectedDirectorSideService(),
       writerGenerationService: container.writerGenerationService,
+      reviewerService: container.reviewerService,
       config
     });
     ready = true;

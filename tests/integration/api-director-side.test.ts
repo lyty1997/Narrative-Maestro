@@ -20,6 +20,7 @@ import type {
 } from "@narrative-maestro/core";
 
 import { createApp } from "../../apps/api/src/app.ts";
+import { createUnexpectedReviewerService } from "../helpers/reviewer-service.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
 
 const IDS = {
@@ -166,6 +167,7 @@ function app(service: DirectorSideService) {
     },
     directorSideService: service,
     writerGenerationService: { startGeneration: reject, close: () => Promise.resolve() },
+    reviewerService: createUnexpectedReviewerService(),
     config: loadAppConfig({ NODE_ENV: "test" })
   });
 }

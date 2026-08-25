@@ -46,6 +46,8 @@ export * from "./services/director-side-service.ts";
 export * from "./services/tool-registry.ts";
 export * from "./services/writer-context-source.ts";
 export * from "./services/writer-generation-service.ts";
+export * from "./services/reviewer-context-source.ts";
+export * from "./services/reviewer-service.ts";
 export * from "./services/chapter-stream-lease.ts";
 export * from "./services/director-main-turn-lease.ts";
 export * from "./services/director-service.ts";

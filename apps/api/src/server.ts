@@ -40,6 +40,7 @@ async function main(): Promise<void> {
     directorService: container.directorService,
     directorSideService: container.directorSideService,
     writerGenerationService: container.writerGenerationService,
+    reviewerService: container.reviewerService,
     config
   });
   // 端口由 loadAppConfig 经 zod 校验后给出（#46：不再自读 process.env['PORT']，越界/非法在配置校验阶段已 fail-fast）。
@@ -91,6 +92,17 @@ async function main(): Promise<void> {
           stack: writerCloseErr instanceof Error ? writerCloseErr.stack : undefined
         },
         "Writer 关闭失败，等待 container 关闭流程汇总错误"
+      );
+    });
+    void container.reviewerService.close().catch((reviewerCloseErr: unknown) => {
+      rootLogger.error(
+        {
+          event: "reviewer.shutdown_failed",
+          err_message:
+            reviewerCloseErr instanceof Error ? reviewerCloseErr.message : String(reviewerCloseErr),
+          stack: reviewerCloseErr instanceof Error ? reviewerCloseErr.stack : undefined
+        },
+        "Reviewer 关闭失败，等待 container 关闭流程汇总错误"
       );
     });
     void container.directorSideService.close().catch((sideCloseErr: unknown) => {

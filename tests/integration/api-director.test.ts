@@ -21,6 +21,7 @@ import type {
 
 import { createApp } from "../../apps/api/src/app.ts";
 import { createUnexpectedDirectorSideService } from "../helpers/director-side-service.ts";
+import { createUnexpectedReviewerService } from "../helpers/reviewer-service.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
 
 const IDS = {
@@ -146,6 +147,7 @@ function buildApp(overrides: Partial<DirectorService> = {}) {
     directorService,
     directorSideService: createUnexpectedDirectorSideService(),
     writerGenerationService: { startGeneration: reject, close: () => Promise.resolve() },
+    reviewerService: createUnexpectedReviewerService(),
     config: loadAppConfig({ NODE_ENV: "test" })
   });
 }

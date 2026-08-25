@@ -20,6 +20,7 @@ import { WriterSseChunkSchema, type WriterSseChunk } from "@narrative-maestro/sh
 
 import { createApp } from "../../apps/api/src/app.ts";
 import { createUnexpectedDirectorSideService } from "../helpers/director-side-service.ts";
+import { createUnexpectedReviewerService } from "../helpers/reviewer-service.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
 
 const USER_ID = "00000000-0000-7000-8000-000000000001";
@@ -99,6 +100,7 @@ function buildApp(writerGenerationService: WriterGenerationService) {
     },
     directorSideService: createUnexpectedDirectorSideService(),
     writerGenerationService,
+    reviewerService: createUnexpectedReviewerService(),
     config
   });
 }

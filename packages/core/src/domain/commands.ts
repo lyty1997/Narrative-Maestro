@@ -109,6 +109,14 @@ export interface GenerateChapterCommand {
   modelOverride: string | null;
 }
 
+/** Reviewer M1 textual 审核命令；revision 与 gitRef 共同冻结实际被审核的正文快照。 */
+export interface ReviewChapterCommand {
+  chapterId: ChapterId;
+  chapterRevision: number;
+  gitRef: string;
+  round: "textual";
+}
+
 /** Director 主线程的一次安全用户意图；responseMode 保留字面量以进入 request hash。 */
 export interface CreateDirectorMessageCommand {
   projectId: ProjectId;
