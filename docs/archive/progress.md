@@ -3890,3 +3890,29 @@ dimension/layer/round 错位、空/畸形 evidence、NUL 或非 JSON 值均 fail
 反例、非法 conclusion/evidence 和软删除。migration runner、`db:check`、生产 build 与 `pnpm verify`
 均通过（verify：47 files passed + 1 skipped；553 tests passed + 1 skipped）。上述结果是提交前本地证据；本条随
 #133 实现进入 `dev`，远程 CI 成功后才具备关闭证据，不把本地绿冒充远程门禁结果。
+
+### 2026-08-25 | #133 后续 review 的计量、shutdown 与审计删除缺陷修复
+
+**复核结论**：review 的 4 条评论均属实，无误报。Director 同 key retryable reclaim 会复用原 task，已有 usage 可累积到
+共享事件 64 项上限；旧实现只在 provider 已计量后检查，越界时成功事务和 final failure 事务都会因同一证据数组失败。
+Director side 的 `close()` 只取消已进入 `activeExecutions` 的 claim，identity / inspect / L1 / begin 中的受管消息仍可能在
+shutdown 后取得执行权；成功 task audit 与 Valkey operation terminal 又被同一个 `taskCompleted` 条件误绑，导致发布前取消时
+遗留 `processing + active_turn`。`review_reports` 虽声明只允许软删，但 0009 仅拦 UPDATE，而拥有全量 DML 的
+`system_role` 可直接硬 DELETE。
+
+**修复与反复变更取舍**：主 turn 现在于 plan / Context / provider 前按 M1 Gateway 最坏 2 条物理 attempt 回读并预留 usage
+容量；超过共享 64 项护栏时以 Director 已公开的 `llm.gateway_circuit_tripped` failed-final 收敛，不把 Writer 专属 6 条策略或
+`scope / metered_*` params 扩展成新公开契约。Side service 从 pre-claim 首个 await 起传播 service-wide shutdown signal；若
+shutdown 与 `beginAttempt` 回包竞态，已赢得的 claim 仍进入持租约失败路径并先收敛 Store。此前 `42b515b` 正确阻止了
+`taskCompleted → taskFailed` 双 terminal audit，却把“不可再写失败审计”误等同于“不再收敛临时 Store”；本轮将二者解耦，
+保留 completed audit，同时仅把 shutdown 前未发布 operation 冻结为 retryable。`1733f2a` 的“每次新 publish 前重新 fencing、
+歧义 EVAL 先对账”继续保留；orphan abandon 一旦开始 durable audit，即使 shutdown 到达也先完成 Valkey CAS，避免新分裂。
+
+报告硬删守护没有回写已经进入迁移账本的 0009，而是新增可前向升级及回滚的
+`0010_review_reports_delete_guard`；它把触发器扩为 `BEFORE UPDATE OR DELETE`。保留 `system_role` 的默认 DELETE grant，
+与既有 append-only 表采用相同双防线：ACL 不是唯一保障，表级触发器还能抵御未来默认授权或误授权。
+
+**本地验收证据**：Director side 定向并发测试 1 file / 17 tests 通过；隔离真 PG 的 0009/0010 完成旧库升级、
+up/down/up、system_role 硬删拒绝、软删、FK/CHECK、RLS 与索引计划；当前已记录 0009 的开发库成功只应用 0010，`db:check`
+通过。`pnpm test:db` 17 files / 253 tests、`pnpm verify` 47 files / 557 tests 均通过，另有既有 1 file / 1 test skipped；
+migration runner、生产 build、Shell 语法与 `git diff --check` 同样通过。本条与修复一并进入本地提交；推送及远程 CI 证据仍待后续用户指令。

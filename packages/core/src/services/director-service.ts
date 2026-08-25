@@ -77,6 +77,8 @@ const DIRECTOR_IDEMPOTENCY_TTL_MS = 15 * 60 * 1_000;
 const DIRECTOR_EVENT_READ_LIMIT = 10_000;
 const DIRECTOR_TASK_EVENT_READ_LIMIT = 256;
 const MAX_USAGE_EVENT_IDS = 64;
+// M1 Gateway 单次最多产生 2 条物理 attempt；在共享 64 项证据护栏内预留最坏容量。
+const DIRECTOR_GATEWAY_METERED_ATTEMPT_RESERVATION = 2;
 const DIRECTOR_SETTLEMENT_RETRY_INITIAL_MS = 25;
 const DIRECTOR_SETTLEMENT_RETRY_MAX_MS = 1_000;
 
@@ -570,6 +572,15 @@ function validateUsageRows(
       "usage_journal_identity"
     );
   }
+}
+
+function assertDirectorGatewayUsageCapacity(meteredAttemptsUsed: number): void {
+  if (meteredAttemptsUsed + DIRECTOR_GATEWAY_METERED_ATTEMPT_RESERVATION <= MAX_USAGE_EVENT_IDS) {
+    return;
+  }
+  throw new DomainError("llm.gateway_circuit_tripped", {
+    message: "Director task usage journal 无法为下一次 Gateway 调用预留容量"
+  });
 }
 
 function validateCompletionEvidence(
@@ -1410,6 +1421,12 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
           if (toolbox.agent_tools.length !== 0) {
             throw new ContextSourceContractError("director_inspiration 被错误授予 Director L2 工具");
           }
+
+          const existingUsageRows = await deps.withTenantTransaction(ctx, (tx) =>
+            tx.usage.listProjectTaskUsage(operation.task_id, command.projectId)
+          );
+          validateUsageRows(existingUsageRows, ctx, command.projectId, operation.task_id);
+          assertDirectorGatewayUsageCapacity(existingUsageRows.length);
 
           const plan = deps.gateway.planCall({ taskKind: DIRECTOR_TASK_KIND });
           const assembled = await deps.contextOrchestrator.assemble(

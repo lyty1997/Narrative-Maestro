@@ -593,6 +593,132 @@ describe("DirectorSideService 收敛边界", () => {
     await service.close();
   });
 
+  it("shutdown 取消仍在 identity lookup 的消息，且不再 claim 或调用 provider", async () => {
+    const f = fixture();
+    const state = memoryStore(f);
+    const leases = leaseHarness();
+    const identityBarrier = barrier();
+    const beginAttempt = vi.fn<DirectorSideThreadStore["beginAttempt"]>((input) =>
+      state.store.beginAttempt(input)
+    );
+    const gateway = successfulGateway();
+    const gatewayCall = vi.spyOn(gateway, "callStream");
+    const baseDeps = dependencies(f, { ...state.store, beginAttempt }, leases.service, { gateway });
+    const service = createDirectorSideService({
+      ...baseDeps,
+      anchorReader: {
+        ...baseDeps.anchorReader,
+        loadMain: async () => {
+          await identityBarrier.wait();
+          return { project: f.project, conversation: f.conversation };
+        }
+      }
+    });
+    const pending = service.createMessage(f.ctx, requestContext(), messageCommand(f));
+    await identityBarrier.entered;
+
+    const closing = service.close();
+    identityBarrier.release();
+
+    await expect(pending).rejects.toMatchObject({
+      code: "system.dependency_unavailable",
+      params: { dependency: "director_side_service" }
+    });
+    await closing;
+    expect(beginAttempt).not.toHaveBeenCalled();
+    expect(gatewayCall).not.toHaveBeenCalled();
+    expect(state.snapshot().activeTurn).toBeNull();
+  });
+
+  it("shutdown 到达 orphan terminal audit 后仍先完成 Store abandon", async () => {
+    const f = fixture();
+    const state = memoryStore(f);
+    const leases = leaseHarness();
+    const auditBarrier = barrier();
+    const activeTurn = {
+      clientMessageId: createUuidV7(),
+      content: "孤儿旁路问题",
+      taskId: createUuidV7(),
+      directorMessageId: createUuidV7(),
+      attemptNo: 1,
+      ownerToken: createUuidV7(),
+      expectedRevision: 0,
+      startedAt: new Date()
+    } as const;
+    const orphanedThread = { ...f.thread, activeTurn };
+    const abandonAttempt = vi.fn<DirectorSideThreadStore["abandonAttempt"]>(() =>
+      Promise.resolve({ kind: "abandoned" })
+    );
+    const beginAttempt = vi.fn<DirectorSideThreadStore["beginAttempt"]>((input) =>
+      state.store.beginAttempt(input)
+    );
+    const service = createDirectorSideService(
+      dependencies(
+        f,
+        {
+          ...state.store,
+          inspectOperation: () => Promise.resolve({ kind: "orphaned", thread: orphanedThread, activeTurn }),
+          abandonAttempt,
+          beginAttempt
+        },
+        leases.service,
+        {
+          audit: audit({ abandonIfUnfinished: () => auditBarrier.wait().then(() => true) })
+        }
+      )
+    );
+    const pending = service.createMessage(
+      f.ctx,
+      requestContext(),
+      messageCommand(f, activeTurn.clientMessageId)
+    );
+    await auditBarrier.entered;
+
+    const closing = service.close();
+    auditBarrier.release();
+
+    await expect(pending).rejects.toMatchObject({
+      code: "system.dependency_unavailable",
+      params: { dependency: "director_side_service" }
+    });
+    await closing;
+    expect(abandonAttempt).toHaveBeenCalledTimes(1);
+    expect(beginAttempt).not.toHaveBeenCalled();
+  });
+
+  it("shutdown 与 beginAttempt 返回竞态时，收敛已赢得的 claim 且不调用 provider", async () => {
+    const f = fixture();
+    const state = memoryStore(f);
+    const leases = leaseHarness();
+    const beginBarrier = barrier();
+    const beginAttempt = vi.fn<DirectorSideThreadStore["beginAttempt"]>(async (input) => {
+      const begun = await state.store.beginAttempt(input);
+      await beginBarrier.wait();
+      return begun;
+    });
+    const gateway = successfulGateway();
+    const gatewayCall = vi.spyOn(gateway, "callStream");
+    const service = createDirectorSideService(
+      dependencies(f, { ...state.store, beginAttempt }, leases.service, { gateway })
+    );
+    const pending = service.createMessage(f.ctx, requestContext(), messageCommand(f));
+    await beginBarrier.entered;
+    expect(state.snapshot().activeTurn).not.toBeNull();
+
+    const closing = service.close();
+    beginBarrier.release();
+
+    await expect(pending).rejects.toMatchObject({
+      code: "system.dependency_unavailable",
+      params: { dependency: "director_side_service" }
+    });
+    await closing;
+    expect(gatewayCall).not.toHaveBeenCalled();
+    expect(state.settleCalls()).toBe(1);
+    expect(state.snapshot().activeTurn).toBeNull();
+    expect(leases.releaseCalls()).toBe(1);
+  });
+
   it("线程继续推进后重放较早的成功 operation，revision 仍来自原始消息对", async () => {
     const f = fixture();
     const state = memoryStore(f);
@@ -808,6 +934,47 @@ describe("DirectorSideService 收敛边界", () => {
     await expect(pending).rejects.toMatchObject({ code: "director.side_thread_not_found" });
     expect(publish).not.toHaveBeenCalled();
     await service.close();
+  });
+
+  it("taskCompleted 后 shutdown 取消发布时，保留完成审计并把 Store 收敛为 retryable", async () => {
+    const f = fixture();
+    const state = memoryStore(f);
+    const leases = leaseHarness();
+    const ownerCheckBarrier = barrier();
+    let ownerChecks = 0;
+    const leaseService: DirectorSideTurnLeaseService = {
+      ...leases.service,
+      isOwner: async () => {
+        ownerChecks += 1;
+        if (ownerChecks === 4) await ownerCheckBarrier.wait();
+        return true;
+      }
+    };
+    const publish = vi.fn<DirectorSideThreadStore["publish"]>((input) => state.store.publish(input));
+    const taskCompleted = vi.fn<DirectorSideAuditPort["taskCompleted"]>(() => Promise.resolve());
+    const taskFailed = vi.fn<DirectorSideAuditPort["taskFailed"]>(() => Promise.resolve());
+    const service = createDirectorSideService(
+      dependencies(f, { ...state.store, publish }, leaseService, {
+        audit: audit({ taskCompleted, taskFailed })
+      })
+    );
+    const pending = service.createMessage(f.ctx, requestContext(), messageCommand(f));
+    await ownerCheckBarrier.entered;
+    expect(taskCompleted).toHaveBeenCalledTimes(1);
+
+    const closing = service.close();
+    ownerCheckBarrier.release();
+
+    await expect(pending).rejects.toMatchObject({
+      code: "system.dependency_unavailable",
+      params: { dependency: "director_side_service" }
+    });
+    await closing;
+    expect(taskFailed).not.toHaveBeenCalled();
+    expect(publish).not.toHaveBeenCalled();
+    expect(state.settleCalls()).toBe(1);
+    expect(state.snapshot().activeTurn).toBeNull();
+    expect(leases.releaseCalls()).toBe(1);
   });
 
   it("显式关闭清除正文后，受管 finalizer 重试 terminal audit 至收敛", async () => {

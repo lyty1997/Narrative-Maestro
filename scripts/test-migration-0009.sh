@@ -2,7 +2,7 @@
 
 # 作者：lyty1997（Vincent-lu）
 # GitHub：https://github.com/lyty1997
-# 文件摘要：在隔离 PostgreSQL 验证 0009 报告迁移的往返、JSON 反例与索引计划。
+# 文件摘要：在隔离 PostgreSQL 验证 0009/0010 报告迁移的往返、不可变与索引。
 
 set -euo pipefail
 
@@ -147,9 +147,11 @@ VALUES
   );
 SQL
 
-echo "▶ 应用 0009 并验证约束、不可变与 RLS"
+echo "▶ 应用 0009/0010 并验证约束、不可变与 RLS"
 apply_sql_file packages/core/migrations/0009_review_reports.sql
+apply_sql_file packages/core/migrations/0010_review_reports_delete_guard.sql
 psql_db "$TEST_DB" --single-transaction <<'SQL'
+SET LOCAL ROLE system_role;
 DO $migration_0009_up$
 DECLARE
   violated_constraint text;
@@ -288,6 +290,16 @@ BEGIN
     END IF;
   END;
 
+  BEGIN
+    DELETE FROM review_reports
+    WHERE id = '00000000-0000-7000-8000-000000000301';
+    RAISE EXCEPTION '报告被硬删除';
+  EXCEPTION WHEN raise_exception THEN
+    IF SQLERRM <> 'review_reports facts are immutable' THEN
+      RAISE;
+    END IF;
+  END;
+
   UPDATE review_reports
   SET deleted_at = now()
   WHERE id = '00000000-0000-7000-8000-000000000301';
@@ -321,7 +333,8 @@ if [[ "$plan" != *"review_reports_tenant_project_chapter_created_idx"* ]]; then
   exit 1
 fi
 
-echo "▶ 回滚 0009 并验证新对象已干净移除"
+echo "▶ 回滚 0010/0009 并验证新对象已干净移除"
+apply_sql_file packages/core/migrations/0010_review_reports_delete_guard.down.sql
 apply_sql_file packages/core/migrations/0009_review_reports.down.sql
 state="$(
   psql_db "$TEST_DB" -tAX -c \
@@ -337,8 +350,9 @@ if [[ "$state" != "true|true|true|true|true|2" ]]; then
   exit 1
 fi
 
-echo "▶ 重放 0009"
+echo "▶ 重放 0009/0010"
 apply_sql_file packages/core/migrations/0009_review_reports.sql
+apply_sql_file packages/core/migrations/0010_review_reports_delete_guard.sql
 replayed="$(
   psql_db "$TEST_DB" -tAX -c \
     "SELECT (to_regclass('public.review_reports') IS NOT NULL)::text || '|' ||
@@ -350,4 +364,4 @@ if [[ "$replayed" != "true|true|0" ]]; then
   exit 1
 fi
 
-echo "✓ 0009 migration 回归通过：up/down/up、FK/CHECK、不可变、RLS 与查询计划"
+echo "✓ 0009/0010 migration 回归通过：up/down/up、FK/CHECK、不可变/禁硬删、RLS 与查询计划"

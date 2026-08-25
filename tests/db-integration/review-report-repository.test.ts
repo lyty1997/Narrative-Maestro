@@ -315,7 +315,7 @@ describe("review_reports 数据库级 schema 与不可变守护", () => {
     expect(persisted[0]?.n).toBe(0);
   });
 
-  it("报告事实不可改写，但 deleted_at 软删除后 Repository 不再返回", async () => {
+  it("system_role 不可改写或硬删除报告，但 deleted_at 软删除后 Repository 不再返回", async () => {
     const ctx = await seedTenant();
     const owner = await seedChapter(ctx, "不可变报告");
     const report = makeReport(ctx, owner);
@@ -328,6 +328,13 @@ describe("review_reports 数据库级 schema 与不可变守护", () => {
         where id = ${report.id}
       `
     ).rejects.toThrow("review_reports facts are immutable");
+
+    await expect(client.system`delete from review_reports where id = ${report.id}`).rejects.toThrow(
+      "review_reports facts are immutable"
+    );
+    await expect(
+      withTenantTransaction(ctx, (db) => db.reviewReports.findReportById(report.id))
+    ).resolves.toMatchObject({ id: report.id, deletedAt: null });
 
     await client.system`update review_reports set deleted_at = now() where id = ${report.id}`;
     const hidden = await withTenantTransaction(ctx, (db) => db.reviewReports.findReportById(report.id));

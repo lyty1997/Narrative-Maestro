@@ -536,6 +536,74 @@ describe("DirectorService（真 PG）", () => {
     await harness.service.close();
   });
 
+  it("same-key reclaim 在 63 条 usage 时为 Gateway 最坏两次 attempt 预留容量", async () => {
+    const seed = await seedDirector();
+    const harness = createHarness(seed, { outcomes: ["retryable_failure"] });
+    const command = messageCommand(seed);
+    const key = commandContext("director.message.create");
+
+    await expect(
+      harness.service.createMessage(seed.ctx, requestContext(), command, key)
+    ).rejects.toMatchObject({
+      code: "llm.gateway_circuit_tripped",
+      idempotencyFinal: false
+    });
+    const anchor = (await readMessages(seed))[0];
+    if (anchor === undefined) throw new Error("retryable failure 后应保留 user anchor");
+
+    await withTenantTransaction(seed.ctx, async (db) => {
+      for (let attempt = 1; attempt <= 63; attempt += 1) {
+        await db.usage.appendUsageEvent({
+          tenantId: seed.ctx.tenantId,
+          userId: seed.ctx.userId,
+          projectId: seed.projectId,
+          chapterId: null,
+          callId: createUuidV7(),
+          taskId: anchor.taskId,
+          taskKind: "director_inspiration",
+          provider: "mock_director",
+          modelRequested: MODEL,
+          modelUsed: MODEL,
+          status: "failed",
+          isByok: false,
+          inputTokens: 1,
+          outputTokens: 0,
+          cacheHitTokens: 0,
+          cacheCreationTokens: 0,
+          costMicrounits: 0,
+          currency: "CNY",
+          traceId: createUuidV7(),
+          errorCode: "llm.provider_timeout",
+          periodMonth: "2026-08-01"
+        });
+      }
+    });
+
+    await expect(
+      harness.service.createMessage(seed.ctx, requestContext(), command, key)
+    ).rejects.toMatchObject({
+      code: "llm.gateway_circuit_tripped",
+      httpStatus: 503,
+      idempotencyFinal: true,
+      params: {}
+    });
+    expect(harness.gateway.calls).toBe(1);
+    expect(await readTaskEventKinds(seed, anchor.taskId)).toContain("agent.task_failed");
+
+    await expect(
+      harness.service.createMessage(seed.ctx, requestContext(), command, key)
+    ).resolves.toMatchObject({
+      replayed: true,
+      responseStatus: 503,
+      responseBody: {
+        error_code: "llm.gateway_circuit_tripped",
+        params: {}
+      }
+    });
+    expect(harness.gateway.calls).toBe(1);
+    await harness.service.close();
+  });
+
   it("nonretryable provider 失败向首次请求返回冻结后的公开错误，并由同 key 原样重放", async () => {
     const seed = await seedDirector();
     let failureDurableAtRelease = false;

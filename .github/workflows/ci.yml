@@ -165,7 +165,7 @@ jobs:
       - name: Verify 0008 main-conversation backfill and rollback
         run: bash scripts/test-migration-0008.sh
 
-      - name: Verify 0009 review-report constraints and rollback
+      - name: Verify 0009/0010 review-report constraints and rollback
         run: bash scripts/test-migration-0009.sh
 
       - name: Run Valkey lease integration matrix

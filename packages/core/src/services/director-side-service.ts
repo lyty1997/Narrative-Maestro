@@ -443,6 +443,7 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
     { readonly taskId: UUIDv7; readonly controller: AbortController }
   >();
   const activeOperations = new Set<Promise<void>>();
+  const shutdownController = new AbortController();
   let closed = false;
   let closePromise: Promise<void> | undefined;
 
@@ -460,8 +461,15 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
     return operation;
   };
 
-  const identity = async (ctx: TenantContext, projectId: ProjectId, sideThreadId: UUIDv7) => {
+  const identity = async (
+    ctx: TenantContext,
+    projectId: ProjectId,
+    sideThreadId: UUIDv7,
+    executionSignal?: AbortSignal
+  ) => {
+    executionSignal?.throwIfAborted();
     const main = await deps.anchorReader.loadMain(ctx, projectId);
+    executionSignal?.throwIfAborted();
     return {
       tenantId: ctx.tenantId,
       ownerUserId: ctx.userId,
@@ -477,18 +485,24 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
     operationIdentity: Awaited<ReturnType<typeof identity>> & {
       readonly clientMessageId: ConversationMessageId;
       readonly requestHash: string;
-    }
+    },
+    executionSignal?: AbortSignal
   ) => {
     for (let pass = 0; pass < 2; pass += 1) {
+      executionSignal?.throwIfAborted();
       const inspected = await deps.store.inspectOperation(operationIdentity);
+      executionSignal?.throwIfAborted();
       if (inspected.kind !== "orphaned") return inspected;
       const task = taskIdentity(inspected.thread, inspected.activeTurn);
       await deps.audit.abandonIfUnfinished(ctx, requestContext, task);
+      // 一旦 durable abandon audit 已开始收敛，即使 shutdown 同时到达也必须完成 Store CAS，
+      // 不能把 task terminal 与 Valkey active_turn 再次拆开。
       const abandoned = await deps.store.abandonAttempt({
         ...operationIdentity,
         activeTurn: inspected.activeTurn,
         expiresAt: inspected.thread.expiresAt
       });
+      executionSignal?.throwIfAborted();
       if (abandoned.kind === "not_found") {
         return { kind: "not_found" as const };
       }
@@ -504,7 +518,9 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
     requestContext: RequestContext,
     command: Readonly<CreateDirectorSideMessageCommand>
   ): Promise<DirectorSideMessageResult> => {
-    const baseIdentity = await identity(ctx, command.projectId, command.sideThreadId);
+    const shutdownSignal = shutdownController.signal;
+    shutdownSignal.throwIfAborted();
+    const baseIdentity = await identity(ctx, command.projectId, command.sideThreadId, shutdownSignal);
     const requestHash = computeScopedRequestHash(SIDE_MESSAGE_SCOPE, {
       project_id: command.projectId,
       side_thread_id: command.sideThreadId,
@@ -517,14 +533,17 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
       clientMessageId: command.clientMessageId,
       requestHash
     };
-    let inspected = await inspectWithOrphanRecovery(ctx, requestContext, operationIdentity);
+    let inspected = await inspectWithOrphanRecovery(ctx, requestContext, operationIdentity, shutdownSignal);
     const replay = inspectionReplay(inspected);
     if (replay !== null) return replay;
 
     if (inspected.kind === "new") {
       const safety = parseContentSafetyResult(
-        await deps.contentSafetyService.check(command.content, "chat_input")
+        await deps.contentSafetyService.check(command.content, "chat_input", {
+          executionSignal: shutdownSignal
+        })
       );
+      shutdownSignal.throwIfAborted();
       if (!safety.ok) {
         const blocked = new ContentSafetyDomainError("chat_input", safety.blocked_terms);
         const frozen = await deps.store.freezeBlocked({
@@ -533,9 +552,10 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
           now: now(deps),
           hardExpiresAt: inspected.thread.hardExpiresAt
         });
+        shutdownSignal.throwIfAborted();
         if (frozen.kind === "frozen") throw blocked;
         if (frozen.kind === "operation_exists") {
-          inspected = await inspectWithOrphanRecovery(ctx, requestContext, operationIdentity);
+          inspected = await inspectWithOrphanRecovery(ctx, requestContext, operationIdentity, shutdownSignal);
           const racedReplay = inspectionReplay(inspected);
           if (racedReplay !== null) return racedReplay;
           if (inspected.kind === "new") {
@@ -553,6 +573,7 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
     if (inspected.kind !== "new" && inspected.kind !== "retryable") {
       throw new DirectorSideStoreContractError("Director side inspect 结果未收窄到可 claim 状态");
     }
+    shutdownSignal.throwIfAborted();
     const sourceThread = inspected.thread;
     const begun = await deps.store.beginAttempt({
       ...operationIdentity,
@@ -565,8 +586,9 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
       hardExpiresAt: sourceThread.hardExpiresAt
     });
     if (begun.kind !== "started") {
+      shutdownSignal.throwIfAborted();
       if (begun.kind === "already_succeeded" || begun.kind === "already_failed_final") {
-        const raced = await inspectWithOrphanRecovery(ctx, requestContext, operationIdentity);
+        const raced = await inspectWithOrphanRecovery(ctx, requestContext, operationIdentity, shutdownSignal);
         const racedReplay = inspectionReplay(raced);
         if (racedReplay !== null) return racedReplay;
         throw new DirectorSideStoreContractError(`begin 返回 ${begun.kind}，但 inspect 未恢复终态`);
@@ -577,6 +599,10 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
     if (active === null) throw new DirectorSideStoreContractError("begin 后 active turn 缺失");
     const task = taskIdentity(begun.thread, active);
     const controller = new AbortController();
+    if (shutdownSignal.aborted) {
+      const reason: unknown = shutdownSignal.reason;
+      controller.abort(reason instanceof Error ? reason : new DirectorSideServiceShutdownError());
+    }
     const registryKey = sideExecutionKey(ctx, command.sideThreadId);
     // Valkey begin 是唯一 claim 真相；旧执行可能已 publish 却仍在本机 stop/release 尾声。
     // 新 claim 成功即证明 Map 条目过期，替换它并让旧 controller 尽快退出。
@@ -642,9 +668,13 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
           );
         }
       }
+      // taskCompleted 只表示 provider/task 审计完成，不表示临时 operation 已发布。通常成功审计后继续
+      // publication/reconciliation；但 shutdown 在发布前取消时仍须把 operation 收敛为 retryable。
+      const requiresStoreSettlement =
+        !lifecycle.taskCompleted || failure instanceof DirectorSideServiceShutdownError;
       if (
         auditSettled &&
-        !lifecycle.taskCompleted &&
+        requiresStoreSettlement &&
         !(failure instanceof DirectorSideClosedDuringTurnError)
       ) {
         const currentClassified = classifyFailure(failure);
@@ -1013,8 +1043,10 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
     close() {
       closePromise ??= (async () => {
         closed = true;
+        const shutdownError = new DirectorSideServiceShutdownError();
+        shutdownController.abort(shutdownError);
         for (const execution of activeExecutions.values()) {
-          execution.controller.abort(new DirectorSideServiceShutdownError());
+          execution.controller.abort(shutdownError);
         }
         await Promise.all([...activeOperations]);
       })();
