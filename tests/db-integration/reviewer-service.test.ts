@@ -1,7 +1,7 @@
 /**
  * 作者：lyty1997（Vincent-lu）
  * GitHub：https://github.com/lyty1997
- * 文件摘要：使用真实 PostgreSQL 验证 Reviewer textual 的幂等、计量、审核报告与章节状态原子链。
+ * 文件摘要：使用真实 PostgreSQL 验证 Reviewer textual 及其向显式用户决策交接的状态与审计链。
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -9,8 +9,11 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   buildSystemDb,
   buildTenantDb,
+  createChapterService,
+  createContentSafetyService,
   createContextOrchestrator,
   createDbClient,
+  createIdempotentUnitOfWork,
   createPgTransactions,
   createReviewerContextSource,
   createReviewerService,
@@ -19,8 +22,11 @@ import {
   ReviewerGatewayError
 } from "@narrative-maestro/core";
 import type {
+  ChapterService,
+  CommandContext,
   DbClient,
   GitContentStore,
+  GitHistoryReader,
   ReviewerGatewayStreamEvent,
   ReviewerLlmGatewayPort,
   ReviewerService,
@@ -32,7 +38,10 @@ import type {
 import { ReviewReportSummarySchema, createUuidV7 } from "@narrative-maestro/shared";
 import type { InternalReviewConclusion, UUIDv7 } from "@narrative-maestro/shared";
 
-import { toChapterConflictCurrent } from "../../apps/api/src/lib/wire/chapter-mapper.ts";
+import {
+  chapterDetailToResource,
+  toChapterConflictCurrent
+} from "../../apps/api/src/lib/wire/chapter-mapper.ts";
 import { reviewReportRecordToSummary } from "../../apps/api/src/lib/wire/reviewer-mapper.ts";
 
 const MODEL = "mock-reviewer";
@@ -338,6 +347,29 @@ function createGitStore(): GitContentStore {
   };
 }
 
+const unusedDecisionGit: GitContentStore & GitHistoryReader = {
+  getFile: () => Promise.reject(new Error("用户审核决策不应读取 Gitea")),
+  commitFile: () => Promise.reject(new Error("用户审核决策不应写 Gitea")),
+  listCommits: () => Promise.reject(new Error("用户审核决策不应读取 Gitea 历史"))
+};
+
+function createDecisionService(): ChapterService {
+  const { withIdempotentUnitOfWork } = createIdempotentUnitOfWork({ withTenantTransaction });
+  return createChapterService({
+    withTenantTransaction,
+    withIdempotentUnitOfWork,
+    gitContentStore: unusedDecisionGit,
+    gitHistoryReader: unusedDecisionGit,
+    contentSafetyService: createContentSafetyService([
+      { term: "__reviewer_decision_flow_test_only__", severity: "critical", category: "test" }
+    ]),
+    toChapterSnapshot: (chapter): unknown => ({ id: chapter.id }),
+    toChapterReviewDecisionSnapshot: chapterDetailToResource,
+    toChapterVersionSnapshot: (result): unknown => ({ sha: result.version.gitRef }),
+    toChapterConflictCurrent
+  });
+}
+
 function createHarness(
   options: Readonly<
     FakeGatewayOptions & {
@@ -394,6 +426,13 @@ function requestContext() {
 
 function commandContext(key = createUuidV7()) {
   return { operationType: "chapter.review" as const, idempotencyKey: `chapter.review:${key}` };
+}
+
+function decisionCommandContext(key = createUuidV7()): CommandContext {
+  return {
+    operationType: "chapter.review.decision.create",
+    idempotencyKey: `chapter.review.decision.create:${key}`
+  };
 }
 
 async function evidence(seed: Readonly<ReviewerSeed>, taskId: UUIDv7, traceId?: string) {
@@ -497,6 +536,192 @@ describe("ReviewerService textual 真 PG 纵切", () => {
         after_revision: 8
       });
       expect(harness.gateway.calls).toBe(1);
+    } finally {
+      await harness.service.close();
+    }
+  });
+
+  it("真实 Reviewer 报告经显式用户决策进入终态，旧审核 revision 不得跨阶段复用", async () => {
+    const seed = await seedReviewer();
+    const harness = createHarness({
+      output: (chapterId) => validOutput(chapterId, "must_rollback")
+    });
+    const decisionService = createDecisionService();
+    const reviewContext = commandContext();
+    const decisionContext = decisionCommandContext();
+    const staleDecisionRequest = requestContext();
+    const decisionRequest = requestContext();
+
+    try {
+      const reviewed = await harness.service.review(seed.ctx, requestContext(), command(seed), reviewContext);
+      expect(reviewed.replayed).toBe(false);
+      if (reviewed.replayed) throw new Error("首次审核不应 replay");
+
+      const afterReview = await evidence(seed, harness.taskId);
+      expect(afterReview.chapter).toMatchObject({
+        status: "USER_REVIEW",
+        revision: seed.chapterRevision + 1,
+        gitRef: seed.gitRef
+      });
+      expect(afterReview.report).toMatchObject({
+        id: reviewed.result.id,
+        conclusion: "must_rollback",
+        reviewedChapterRevision: seed.chapterRevision,
+        reviewedGitRef: seed.gitRef
+      });
+
+      const staleDecision = {
+        chapterId: seed.chapterId,
+        chapterRevision: reviewed.result.reviewedChapterRevision,
+        reviewReportId: reviewed.result.id,
+        decision: "APPROVED" as const,
+        reason: "用户核对后确认通过"
+      };
+      await expect(
+        decisionService.createReviewDecision(
+          seed.ctx,
+          staleDecisionRequest,
+          staleDecision,
+          decisionCommandContext()
+        )
+      ).rejects.toMatchObject({ code: "chapter.revision_conflict" });
+
+      const afterRejectedDecision = await evidence(seed, harness.taskId, staleDecisionRequest.traceId);
+      expect(afterRejectedDecision.chapter).toMatchObject({
+        status: "USER_REVIEW",
+        revision: seed.chapterRevision + 1
+      });
+      expect(afterRejectedDecision.report).toEqual(afterReview.report);
+      expect(afterRejectedDecision.traceEvents).toEqual([]);
+
+      const decisionCommand = {
+        ...staleDecision,
+        chapterRevision: seed.chapterRevision + 1
+      };
+      const decided = await decisionService.createReviewDecision(
+        seed.ctx,
+        decisionRequest,
+        decisionCommand,
+        decisionContext
+      );
+      expect(decided.replayed).toBe(false);
+      if (decided.replayed) throw new Error("首次用户决策不应 replay");
+      expect(decided.result.chapter).toMatchObject({
+        status: "APPROVED",
+        revision: seed.chapterRevision + 2
+      });
+      expect(decided.result.latestReview).toMatchObject({
+        id: reviewed.result.id,
+        conclusion: "must_rollback"
+      });
+
+      const reviewReplay = await harness.service.review(
+        seed.ctx,
+        requestContext(),
+        command(seed),
+        reviewContext
+      );
+      expect(reviewReplay).toEqual({
+        replayed: true,
+        responseStatus: 200,
+        responseBody: reviewReportRecordToSummary(reviewed.result)
+      });
+      const decisionReplay = await decisionService.createReviewDecision(
+        seed.ctx,
+        requestContext(),
+        decisionCommand,
+        decisionContext
+      );
+      expect(decisionReplay).toEqual({
+        replayed: true,
+        responseStatus: 200,
+        responseBody: chapterDetailToResource(decided.result)
+      });
+
+      const stored = await evidence(seed, harness.taskId, decisionRequest.traceId);
+      expect(stored.chapter).toMatchObject({
+        status: "APPROVED",
+        revision: seed.chapterRevision + 2,
+        gitRef: seed.gitRef
+      });
+      expect(stored.report).toEqual(afterReview.report);
+      expect(stored.usage).toHaveLength(1);
+      expect(harness.gateway.calls).toBe(1);
+      const reports = await withTenantTransaction(seed.ctx, (db) =>
+        db.reviewReports.listReportsByChapter(seed.projectId, seed.chapterId, { limit: 10 })
+      );
+      expect(reports.items).toHaveLength(1);
+      expect(reports.items[0]?.id).toBe(reviewed.result.id);
+      expect(
+        stored.taskEvents
+          .toSorted((left, right) => left.streamRevision - right.streamRevision)
+          .map((event) => event.kind)
+      ).toEqual(["agent.task_started", "llm.stream_completed", "agent.task_completed"]);
+
+      const chapterEvents = stored.chapterEvents.toSorted(
+        (left, right) => left.streamRevision - right.streamRevision
+      );
+      expect(chapterEvents.map((event) => event.kind)).toEqual([
+        "review.report_created",
+        "chapter.status_changed",
+        "review.user_decided",
+        "chapter.status_changed",
+        "chapter.approved"
+      ]);
+      expect(chapterEvents.slice(0, 2).every((event) => event.actorType === "reviewer")).toBe(true);
+      expect(
+        chapterEvents
+          .slice(2)
+          .every((event) => event.actorType === "user" && event.actorId === seed.ctx.userId)
+      ).toBe(true);
+
+      const reportCreated = chapterEvents[0];
+      const reviewStatusChanged = chapterEvents[1];
+      const userDecision = chapterEvents[2];
+      const decisionStatusChanged = chapterEvents[3];
+      const approved = chapterEvents[4];
+      if (
+        reportCreated === undefined ||
+        reviewStatusChanged === undefined ||
+        userDecision === undefined ||
+        decisionStatusChanged === undefined ||
+        approved === undefined
+      ) {
+        throw new Error("审核到用户决策的最短事件链缺失");
+      }
+      expect(reportCreated.payload).toMatchObject({ report_id: reviewed.result.id });
+      expect(reviewStatusChanged.payload).toEqual({
+        from_status: "REVIEWING",
+        to_status: "USER_REVIEW",
+        task_id: harness.taskId,
+        before_revision: seed.chapterRevision,
+        after_revision: seed.chapterRevision + 1
+      });
+      expect(userDecision.payload).toMatchObject({
+        chapter_id: seed.chapterId,
+        review_report_id: reviewed.result.id,
+        decision: "APPROVED",
+        before_chapter_revision: seed.chapterRevision + 1,
+        after_chapter_revision: seed.chapterRevision + 2
+      });
+      expect(decisionStatusChanged).toMatchObject({
+        causeEventId: userDecision.eventId,
+        payload: {
+          from_status: "USER_REVIEW",
+          to_status: "APPROVED",
+          before_revision: seed.chapterRevision + 1,
+          after_revision: seed.chapterRevision + 2
+        }
+      });
+      expect(approved).toMatchObject({
+        causeEventId: userDecision.eventId,
+        payload: { review_report_id: reviewed.result.id }
+      });
+      expect(stored.traceEvents.map((event) => event.kind)).toEqual([
+        "chapter.approved",
+        "chapter.status_changed",
+        "review.user_decided"
+      ]);
     } finally {
       await harness.service.close();
     }

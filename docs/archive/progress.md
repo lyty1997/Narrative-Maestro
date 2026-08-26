@@ -4078,3 +4078,22 @@ freeze/begin 两个原子写入口，拒绝后同时核验 transcript、revision
 288 tests 通过；`pnpm verify` 全绿，包含 35 份文档引用、裸 NUL、Prettier、TypeScript、ESLint 与 49 files / 587 tests，
 另有既有 1 file / 1 test skipped。沙箱内首次 `check:nul` 因已知 `spawnSync git EPERM` 无法读取 Git 索引，按失败处理规则在
 获准环境重跑全量门禁后通过。当前修复尚未提交或推送。
+
+### 2026-08-26 | #135 用户审核决策跨层链与关闭验收
+
+**缺口与最短链**：分层验收此前分别证明了 Reviewer 与用户决策，但决策测试通过 fixture 手工插入报告，尚未证明两个真实 Service
+对同一份持久事实的 revision / report identity 解释一致。本轮在同一 tenant 与真实 PostgreSQL 上串接
+`ReviewerService.review()` → `ChapterService.createReviewDecision()`；只替换尚未生产放量的 LLM Gateway、只读 Gitea 与 quota
+外部边界，不 mock Repository、EventStore、幂等工作单元或事务。Reviewer 产出 `must_rollback` 报告后固定推进
+`REVIEWING rev7 → USER_REVIEW rev8`，用户仍可显式选择 `APPROVED` 进入 rev9，且原报告结论不被改写。
+
+**跨阶段反例与审计**：若客户端把报告记录的 `reviewed_chapter_revision=7` 错当成当前章节 revision 提交决策，服务稳定返回
+`chapter.revision_conflict`，已提交报告、usage、`USER_REVIEW` 状态和 Reviewer 事件保持不变，也不产生用户决策事件。改用当前
+rev8 与同一真实 report ID 后，章节流严格为 `review.report_created → chapter.status_changed → review.user_decided →
+chapter.status_changed → chapter.approved`；Reviewer / user actor 分界、decision cause 与 report ID 全部可回读。两个 operation scope
+各自 same-key replay 均返回冻结快照，Gateway、usage、报告、状态与事件不重复。
+
+**验收证据**：`tests/db-integration/reviewer-service.test.ts` 定向 1 file / 24 tests、完整 `pnpm test:db` 19 files / 289 tests
+通过；`pnpm verify` 通过文档引用、裸 NUL、Prettier、TypeScript、ESLint 与 49 files / 587 tests，另有既有 1 file / 1 test
+skipped。#135 的三终态、报告事实不改写、幂等/并发/隔离/stale/共享锁与事务回滚证据保持全绿；目标分支提交与 CI 链接归档到
+Issue 关闭评论。关闭 #135 不自动关闭父 #130，后者仍须按父节点口径独立验收与归档。
