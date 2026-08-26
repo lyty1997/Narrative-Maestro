@@ -442,6 +442,163 @@ describe("DirectorService（真 PG）", () => {
     await harness.service.close();
   });
 
+  it("provider 悬挂时阶段推进争用同一租约；turn 收敛后显式推进且迟到重放不双写", async () => {
+    const seed = await seedDirector();
+    const providerBarrier = createBarrier();
+    const harness = createHarness(seed, { barrier: providerBarrier });
+    const turnCommand = messageCommand(seed);
+    const turnContext = commandContext("director.message.create");
+    const pendingTurn = harness.service.createMessage(seed.ctx, requestContext(), turnCommand, turnContext);
+
+    try {
+      await providerBarrier.entered;
+
+      await expect(
+        harness.service.createMessage(seed.ctx, requestContext(), turnCommand, turnContext)
+      ).rejects.toMatchObject({ code: "request.idempotency_in_progress", httpStatus: 409 });
+      expect(harness.lease.acquireCalls).toBe(1);
+      expect(harness.gateway.calls).toBe(1);
+      expect((await readMessages(seed)).map((message) => message.id)).toEqual([turnCommand.clientMessageId]);
+
+      const userDecisionId = createUuidV7();
+      const stageCommand = {
+        projectId: seed.projectId,
+        fromStatus: "INSPIRATION" as const,
+        toStatus: "OUTLINE" as const,
+        userDecisionId
+      };
+      const stageContext = commandContext("project.stage.advance");
+
+      await expect(
+        harness.service.advanceStage(seed.ctx, requestContext(), stageCommand, stageContext)
+      ).rejects.toMatchObject({ code: "director.turn_in_progress" });
+      expect(harness.lease.acquireCalls).toBe(2);
+      expect(harness.lease.releaseCalls).toBe(0);
+
+      const whileProviderHangs = await withTenantTransaction(seed.ctx, async (db) => ({
+        project: await db.projects.findProjectById(seed.projectId),
+        messages: (await db.conversations.listMessages(seed.projectId, seed.conversationId, { limit: 10 }))
+          .items,
+        stageEvents: await db.eventStore.list({
+          entityRef: { kind: "project", id: seed.projectId },
+          kind: "project.stage_advanced",
+          limit: 10
+        })
+      }));
+      expect(whileProviderHangs.project?.status).toBe("INSPIRATION");
+      expect(whileProviderHangs.messages).toMatchObject([{ id: turnCommand.clientMessageId, role: "user" }]);
+      expect(whileProviderHangs.stageEvents).toEqual([]);
+
+      providerBarrier.release();
+      const completedTurn = await pendingTurn;
+      if (completedTurn.replayed) throw new Error("悬挂 provider 释放后的首次 turn 不应 replay");
+      expect(completedTurn.result.userMessage.id).toBe(turnCommand.clientMessageId);
+      expect(completedTurn.result.assistantMessage).toMatchObject({
+        role: "director",
+        taskId: completedTurn.result.taskId,
+        replyToMessageId: turnCommand.clientMessageId
+      });
+
+      const afterTurn = await withTenantTransaction(seed.ctx, async (db) => ({
+        project: await db.projects.findProjectById(seed.projectId),
+        messages: (await db.conversations.listMessages(seed.projectId, seed.conversationId, { limit: 10 }))
+          .items,
+        stageEvents: await db.eventStore.list({
+          entityRef: { kind: "project", id: seed.projectId },
+          kind: "project.stage_advanced",
+          limit: 10
+        })
+      }));
+      expect(afterTurn.project?.status).toBe("INSPIRATION");
+      expect(
+        afterTurn.messages
+          .toSorted((left, right) => left.sequence - right.sequence)
+          .map((message) => message.role)
+      ).toEqual(["user", "director"]);
+      expect(afterTurn.stageEvents).toEqual([]);
+
+      const advanced = await harness.service.advanceStage(
+        seed.ctx,
+        requestContext(),
+        stageCommand,
+        stageContext
+      );
+      if (advanced.replayed) throw new Error("turn 收敛后的首次显式推进不应 replay");
+      expect(advanced.result.status).toBe("OUTLINE");
+
+      const lateTurnReplay = await harness.service.createMessage(
+        seed.ctx,
+        requestContext(),
+        turnCommand,
+        turnContext
+      );
+      expect(lateTurnReplay).toMatchObject({ replayed: true, responseStatus: 200 });
+
+      const stageReplay = await harness.service.advanceStage(
+        seed.ctx,
+        requestContext(),
+        stageCommand,
+        stageContext
+      );
+      expect(stageReplay).toMatchObject({
+        replayed: true,
+        responseStatus: 200,
+        responseBody: { status: "OUTLINE" }
+      });
+
+      await expect(
+        harness.service.advanceStage(
+          seed.ctx,
+          requestContext(),
+          stageCommand,
+          commandContext("project.stage.advance")
+        )
+      ).rejects.toMatchObject({ code: "project.invalid_transition" });
+
+      const finalEvidence = await withTenantTransaction(seed.ctx, async (db) => ({
+        project: await db.projects.findProjectById(seed.projectId),
+        messages: (await db.conversations.listMessages(seed.projectId, seed.conversationId, { limit: 10 }))
+          .items,
+        stageEvents: await db.eventStore.list({
+          entityRef: { kind: "project", id: seed.projectId },
+          kind: "project.stage_advanced",
+          limit: 10
+        }),
+        usage: await db.usage.listProjectTaskUsage(completedTurn.result.taskId, seed.projectId)
+      }));
+      expect(finalEvidence.project?.status).toBe("OUTLINE");
+      expect(finalEvidence.messages).toHaveLength(2);
+      expect(finalEvidence.stageEvents).toHaveLength(1);
+      expect(finalEvidence.stageEvents[0]).toMatchObject({
+        kindVersion: 2,
+        actorType: "user",
+        actorId: seed.ctx.userId,
+        payload: {
+          from_status: "INSPIRATION",
+          to_status: "OUTLINE",
+          user_decision_id: userDecisionId
+        }
+      });
+      expect(finalEvidence.usage).toHaveLength(1);
+      expect(finalEvidence.usage[0]).toMatchObject({
+        taskId: completedTurn.result.taskId,
+        taskKind: "director_inspiration",
+        status: "succeeded",
+        projectId: seed.projectId,
+        chapterId: null
+      });
+      const taskEvents = await readTaskEventKinds(seed, completedTurn.result.taskId);
+      expect(taskEvents.filter((kind) => kind === "agent.task_started")).toHaveLength(1);
+      expect(taskEvents.filter((kind) => kind === "llm.stream_completed")).toHaveLength(1);
+      expect(taskEvents.filter((kind) => kind === "agent.task_completed")).toHaveLength(1);
+      expect(harness.gateway.calls).toBe(1);
+    } finally {
+      providerBarrier.release();
+      await pendingTurn.catch(() => undefined);
+      await harness.service.close();
+    }
+  });
+
   it("不同 key 争用活租约返回 turn_in_progress，且竞争消息完全不落库", async () => {
     const seed = await seedDirector();
     const barrier = createBarrier();

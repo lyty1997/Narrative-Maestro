@@ -4127,3 +4127,43 @@ PostgreSQL 状态上直接把 Reviewer 生成的 report 交给用户决策：`RE
 CI run `32944945551` 均为三个必需 job `completed / success`，包含 app build、迁移往返、Valkey、PG integration 与 runtime
 smoke；最近章节补证的最终提交及目标分支 CI 链接归档于 #130 关闭评论。M1.B.05 据此标为 `[x]`，但不会连带关闭仍有其他未完成
 分支的上级 #127 tracker。
+
+### 2026-08-26 | #127 M1.B Track tracker 完整闭环
+
+**父树与历史事实**：#127 的六个直接子 Issue #102 / #128 / #129 / #101 / #130 / #137 及嵌套支撑
+#132 / #103 / #131 / #133 / #135 均已独立关闭，原生父子与 blocked-by 关系经机器回读与规划 DAG
+一致。原验收文案曾写「#132 先独立关闭，再编码 #129」；实际是 #132 先完成本地实现并通过 228 / 228
+验收，随后编码 #129，两者由同一提交 `e91664d` 交付，GitHub 上 #132 反而比 #129 晚约 30 秒
+关闭。本次依真实时序改写勾选项，不伪造原生关闭顺序。
+
+**tracker 级最短组合链**：在同一 tenant / project 下使用生产 Hono 路由与 `buildContainer`，Repository、
+EventStore、幂等工作单、PostgreSQL、Valkey 与 Gitea 均为真实实现，仅将尚未放量的 LLM provider
+替换为确定性 mock。链路依次完成两轮 Director、same-key 冻结重放、GET 乐观重取，证明
+`auto_advance=true` 仍保持 INSPIRATION；再由用户显式推进 OUTLINE，Writer SSE 生成并将 revision / git ref /
+Gitea SHA 落盘，Reviewer 精确消费该 revision / ref 生成报告并进入 USER_REVIEW，旧 revision 决策稳定
+409 且零事件，当前 revision 上的显式 APPROVED 才进入终态。最终以真 PostgreSQL 回读四份 usage、
+task / trace 因果、报告唯一性、章节迁移顺序及 `review.*` 事件全集；这是连续的真应用命令链，不声称
+Director 已自动编排 Writer / Reviewer。
+
+**并发、断开与隔离边界**：真 PostgreSQL 用例证明 provider 悬挂时 same-key 只返回
+`request.idempotency_in_progress` 且无第二次 lease / provider / message，different-key 与 stage 争用同一主租约，
+turn 收敛后显式推进与迟到重放不双写；旧 holder / anchor 前进由 PG CAS fence，TTL owner 由真 Valkey
+CAS 用例证明。新增 abort 链在 Hono `Request` 中断开初始 waiter，provider execution signal 不被连带取消，
+独立 GET 有界轮询最终取得唯一消息对且 same-key replay 一致；该证据边界是 Hono Request abort，不冒充
+真实 TCP socket 断连。#137 已独立证明 side 与 main 在 PG / Valkey 并发下隔离。
+
+**根因与身份边界**：本次没有发现新的生产状态机或实现缺陷，反复补的是 tracker 证据口径，不是在生产
+代码上缝缝补补。叶子 Issue 分层关闭后，父节点没有恢复整体组合视角，且早期关闭证据对 stage /
+abort 存在过度宣称；#127 保持开启使这些缺口在伪闭环前被捕获。本轮用一条生产组合链加对变异敏感
+的并发、身份和事件全集断言一次收口。M1 当前没有 `agent_run_id`，实际验证的稳定运行身份是
+`task_id + trace_id + usage / EventStore`；`agent_run_id` 对 M1 不适用，由 Execution Platform #134 承接。
+
+**本地验收与范围**：新增三链定向真依赖 3 files / 15 tests，完整 `pnpm test:db` 20 files /
+293 tests，真 Valkey 3 files / 19 tests，`pnpm test:integration` 15 files / 251 tests 通过；`pnpm verify` 通过
+文档引用、NUL、Prettier、TypeScript、ESLint 与 49 files / 587 tests，另有既有 1 file / 1 test skipped；API / Web
+production build 与 `NODE_ENV=development pnpm test:runtime` smoke（API 12 / 0 fail，Web 8 / 0 fail）均通过。
+首次沙箱内 `check:nul` / integration 因 `spawnSync git` / localhost listen EPERM 无法执行，runtime 未显式传
+`NODE_ENV` 时按 #13 正确 fail closed，均在获准且显式的配置下原样重跑全绿。本节只闭环 M1.B 的
+确定性 mock tracker；#72 仍保持开启，M1.A / C / D 未完成项、#17 / #38 真 provider / quota 门禁以及
+#134 / #138 后续范围均未被本次验收提前宣称完成。目标分支提交与 CI 证据将回填 #127 关闭评论并同步
+#72。

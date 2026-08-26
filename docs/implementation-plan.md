@@ -332,7 +332,7 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
 
 - [x] **M1.B.05** Reviewer textual 单轮（2026-08-26 / 2 PD）
   描述：仅 textual 3 维（style / character_behavior / consistency_textual）；内部报告保留 paragraph evidence refs 与被审核的 chapter revision / git ref，HTTP 只返回确定性映射后的 summary，不跑 structural 6 维。
-  依赖：M1.A.12 / M1.B.01；#131 契约、#133 `review_reports` 数据地基与 #135 用户审核决策 API 均已关闭，#130 已完成 Reviewer → 当前报告 → 显式用户决策的最短真实 PostgreSQL 链并通过目标分支 CI。M1.B.05 子树据此闭环；#127 Track B tracker 仍须独立验收跨 Agent 最短链与最终跨节点证据。
+  依赖：M1.A.12 / M1.B.01；#131 契约、#133 `review_reports` 数据地基与 #135 用户审核决策 API 均已关闭，#130 已完成 Reviewer → 当前报告 → 显式用户决策的最短真实 PostgreSQL 链并通过目标分支 CI。#127 又以生产组合根在同项目上闭合 Director 多轮→显式阶段推进→Writer→Reviewer→USER_REVIEW→显式 APPROVED 的最短 mock 链，并补齐 stage race、Hono Request abort / GET 对账与跨节点 task / trace / usage / EventStore 证据；M1.B Track 据此闭环。
   DoD：审核成功同事务写 `review_reports`、`review.report_created`、`llm.stream_completed`、`agent.task_completed` 与 `chapter.status_changed(REVIEWING→USER_REVIEW)`；任何 conclusion 都不直达终态。用户另通过显式、幂等、校验当前 revision + report 身份的决策入口进入 `APPROVED / REVISING / BLOCKED`，并写 `review.user_decided` / `chapter.status_changed`，APPROVED 专属写 `chapter.approved`。
   风险：Reviewer conclusion / severity 仅是报告建议；unknown internal 枚举 fail closed，禁止默认映射。Director 文本、`auto_advance` 与 replay 均不能替代用户授权。
 
