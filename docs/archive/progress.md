@@ -4107,7 +4107,11 @@ Reviewer 基线 `87e0ddc`、语义/审计收口 `69b5e7d` / `d3dec69`、用户�
 本节点完成。
 
 **Reviewer 纵切证据**：真实 Context Source 按请求的 `chapter_revision + git_ref` 读取同一正文快照，确定性装配当前章段落、最近章节
-与 unavailable 信号；Provider 输出经 strict schema、textual dimension、paragraph evidence 与报告级语义规则 fail closed。四种内部
+与 unavailable 信号。真实 PostgreSQL 补证以当前第 5 章、同卷第 1–3 章及跨卷/跨项目干扰章驱动来源查询，并用严格 Git fixture
+证明 current 与倒序选中的最近三章都只按各自 repo/path/ref 精确读取且无额外读取，Gateway 实际收到的最近章完整正文恢复为
+`1 → 2 → 3`，报告 evidence 可指向最近章段落并从 PG 回读；独立越界反例证明 recent evidence 仍受已装配段落范围约束，且失败时
+不写报告或成功状态。遗漏 project/volume 过滤、路径/ref 错配、prompt 顺序漂移或跳过 recent evidence 校验都会使测试失败。
+Provider 输出经 strict schema、textual dimension、paragraph evidence 与报告级语义规则 fail closed。四种内部
 conclusion 均只执行 `REVIEWING → USER_REVIEW`，成功事务原子写报告、usage 聚合、`review.report_created`、
 `llm.stream_completed`、`agent.task_completed` 与章节状态事件；HTTP 仅返回共享 schema 校验后的摘要。
 
@@ -4117,8 +4121,9 @@ PostgreSQL 状态上直接把 Reviewer 生成的 report 交给用户决策：`RE
 内旧 revision 时 conflict trace 零事件，改用当前 revision 后五事件链、actor、cause 与 report identity 完整可回读，且报告建议不被
 用户终态改写。
 
-**最终验收**：Reviewer Context / domain / API 定向 3 files / 32 tests、Reviewer 真 PostgreSQL 1 file / 24 tests、完整
-`pnpm test:db` 19 files / 289 tests 通过；`pnpm verify` 通过文档引用、裸 NUL、Prettier、TypeScript、ESLint 与 49 files /
-587 tests，另有既有 1 file / 1 test skipped。代码基线 `0007ca4` 的 CI run `32943613674` 三个必需 job 全部
-`completed / success`，包含 app build、迁移往返、Valkey、PG integration 与 runtime smoke；父级文档提交对应 CI 与 Issue 链接归档
-于 #130 关闭评论。M1.B.05 据此标为 `[x]`，但不会连带关闭仍有其他未完成分支的上级 #127 tracker。
+**最终验收**：Reviewer Context / domain / API 定向 3 files / 32 tests、Reviewer 真 PostgreSQL 1 file / 26 tests、完整
+`pnpm test:db` 19 files / 291 tests 通过；`pnpm verify` 通过文档引用、裸 NUL、Prettier、TypeScript、ESLint 与 49 files /
+587 tests，另有既有 1 file / 1 test skipped。代码基线 `0007ca4` 的 CI run `32943613674` 与路线图/父级归档提交 `27c7617` 的
+CI run `32944945551` 均为三个必需 job `completed / success`，包含 app build、迁移往返、Valkey、PG integration 与 runtime
+smoke；最近章节补证的最终提交及目标分支 CI 链接归档于 #130 关闭评论。M1.B.05 据此标为 `[x]`，但不会连带关闭仍有其他未完成
+分支的上级 #127 tracker。

@@ -36,7 +36,7 @@ import type {
   WithTenantTransaction
 } from "@narrative-maestro/core";
 import { ReviewReportSummarySchema, createUuidV7 } from "@narrative-maestro/shared";
-import type { InternalReviewConclusion, UUIDv7 } from "@narrative-maestro/shared";
+import type { InternalReviewConclusion, LlmMessage, UUIDv7 } from "@narrative-maestro/shared";
 
 import {
   chapterDetailToResource,
@@ -66,13 +66,40 @@ interface FakeGatewayOptions {
 
 interface FakeGateway extends ReviewerLlmGatewayPort {
   readonly calls: number;
+  readonly messages: readonly LlmMessage[];
+}
+
+interface GitFileFixture {
+  readonly repoPath: string;
+  readonly path: string;
+  readonly ref: string;
+  readonly content: string;
+}
+
+interface GitRead {
+  readonly repoPath: string;
+  readonly path: string;
+  readonly ref: string;
 }
 
 interface ReviewerHarness {
   readonly service: ReviewerService;
   readonly gateway: FakeGateway;
+  readonly gitReads: readonly GitRead[];
   readonly taskId: UUIDv7;
   readonly reportId: UUIDv7;
+}
+
+interface RecentChapterFixture {
+  readonly id: UUIDv7;
+  readonly chapterNumber: number;
+  readonly gitRef: string;
+  readonly body: string;
+}
+
+interface ReviewerRecentSeed extends ReviewerSeed {
+  readonly recentChapters: readonly RecentChapterFixture[];
+  readonly gitFiles: readonly GitFileFixture[];
 }
 
 let client: DbClient;
@@ -148,6 +175,146 @@ async function seedReviewer(): Promise<ReviewerSeed> {
   return { ctx, projectId, volumeId, chapterId, chapterRevision, gitRef: GIT_REF };
 }
 
+async function seedReviewerWithRecentChapters(): Promise<ReviewerRecentSeed> {
+  const seed = await seedReviewer();
+  const recentChapters: readonly RecentChapterFixture[] = [
+    {
+      id: createUuidV7(),
+      chapterNumber: 1,
+      gitRef: "1111111111111111111111111111111111111111",
+      body: "第一章唯一正文。\n\n第一章的第二段。"
+    },
+    {
+      id: createUuidV7(),
+      chapterNumber: 2,
+      gitRef: "2222222222222222222222222222222222222222",
+      body: "第二章唯一正文。\n\n第二章的第二段。"
+    },
+    {
+      id: createUuidV7(),
+      chapterNumber: 3,
+      gitRef: "3333333333333333333333333333333333333333",
+      body: "第三章唯一正文。\n\n第三章的第二段。"
+    }
+  ];
+  const otherVolumeId = createUuidV7();
+  const otherVolumeChapterId = createUuidV7();
+  const otherProjectId = createUuidV7();
+  const otherProjectVolumeId = createUuidV7();
+  const otherProjectChapterId = createUuidV7();
+
+  await client.system`
+    update chapters
+    set chapter_number = 5
+    where id = ${seed.chapterId}
+  `;
+  await withTenantTransaction(seed.ctx, async (db) => {
+    for (const recent of recentChapters) {
+      await db.chapters.insertChapter({
+        id: recent.id,
+        tenantId: seed.ctx.tenantId,
+        projectId: seed.projectId,
+        volumeId: seed.volumeId,
+        chapterNumber: recent.chapterNumber,
+        title: `最近第 ${String(recent.chapterNumber)} 章`
+      });
+    }
+    await db.volumes.insertVolume({
+      id: otherVolumeId,
+      tenantId: seed.ctx.tenantId,
+      projectId: seed.projectId,
+      volumeNumber: 2,
+      title: "同项目干扰卷",
+      goal: "",
+      conflict: "",
+      climax: "",
+      hook: "",
+      chapterRange: "[4,5)",
+      relatedPlotlines: [],
+      metadata: {}
+    });
+    await db.chapters.insertChapter({
+      id: otherVolumeChapterId,
+      tenantId: seed.ctx.tenantId,
+      projectId: seed.projectId,
+      volumeId: otherVolumeId,
+      chapterNumber: 4,
+      title: "同项目其他卷干扰章"
+    });
+    await db.projects.insertProject({
+      id: otherProjectId,
+      tenantId: seed.ctx.tenantId,
+      title: `reviewer-distractor-${otherProjectId}`,
+      templateId: "xuanhuan",
+      guidanceLevel: "balanced",
+      autoAdvance: false,
+      monthlyCostLimitMicrounits: 30_000_000,
+      gitRepoPath: `repos/${otherProjectId}`
+    });
+    await db.volumes.insertVolume({
+      id: otherProjectVolumeId,
+      tenantId: seed.ctx.tenantId,
+      projectId: otherProjectId,
+      volumeNumber: 1,
+      title: "干扰卷",
+      goal: "",
+      conflict: "",
+      climax: "",
+      hook: "",
+      chapterRange: "[1,100001)",
+      relatedPlotlines: [],
+      metadata: {}
+    });
+    await db.chapters.insertChapter({
+      id: otherProjectChapterId,
+      tenantId: seed.ctx.tenantId,
+      projectId: otherProjectId,
+      volumeId: otherProjectVolumeId,
+      chapterNumber: 3,
+      title: "其他项目干扰章"
+    });
+  });
+  for (const recent of recentChapters) {
+    await client.system`
+      update chapters
+      set status = 'APPROVED', git_ref = ${recent.gitRef}, revision = 3, updated_at = now()
+      where id = ${recent.id}
+    `;
+  }
+  await client.system`
+    update chapters
+    set status = 'APPROVED', git_ref = ${"4444444444444444444444444444444444444444"}, revision = 3,
+        updated_at = now()
+    where id = ${otherVolumeChapterId}
+  `;
+  await client.system`
+    update chapters
+    set status = 'APPROVED', git_ref = ${"9999999999999999999999999999999999999999"}, revision = 3,
+        updated_at = now()
+    where id = ${otherProjectChapterId}
+  `;
+
+  const repoPath = `repos/${seed.projectId}`;
+  return {
+    ...seed,
+    recentChapters,
+    gitFiles: [
+      {
+        repoPath,
+        path: "chapters/v01/ch005.md",
+        ref: seed.gitRef,
+        content: CURRENT_BODY
+      },
+      ...recentChapters.map((chapter): GitFileFixture => ({
+        repoPath,
+        path: `chapters/v01/ch${String(chapter.chapterNumber).padStart(3, "0")}.md`,
+        ref: chapter.gitRef,
+        content: chapter.body
+      }))
+    ]
+  };
+}
+
 function validOutput(chapterId: string, conclusion: InternalReviewConclusion = "proceed_with_issues") {
   const nonBlockingSeverity = conclusion === "pass" ? ("normal" as const) : ("important" as const);
   const requiresBlocking = conclusion === "must_revise" || conclusion === "must_rollback";
@@ -205,9 +372,13 @@ function firstOutputEvidence(output: ReturnType<typeof validOutput>) {
 
 function createFakeGateway(options: Readonly<FakeGatewayOptions> = {}): FakeGateway {
   let calls = 0;
+  let messages: readonly LlmMessage[] = [];
   return {
     get calls() {
       return calls;
+    },
+    get messages() {
+      return messages;
     },
     planCall: () => ({
       model: MODEL,
@@ -217,6 +388,7 @@ function createFakeGateway(options: Readonly<FakeGatewayOptions> = {}): FakeGate
     }),
     async callStream(meterContext, request, observer, callOptions) {
       calls += 1;
+      messages = request.messages;
       callOptions.executionSignal.throwIfAborted();
       const callId = createUuidV7();
       if (options.failWithContentFilter === true) {
@@ -339,11 +511,25 @@ function createFakeGateway(options: Readonly<FakeGatewayOptions> = {}): FakeGate
   };
 }
 
-function createGitStore(): GitContentStore {
+function createGitStore(fixtures?: readonly GitFileFixture[]): {
+  readonly store: GitContentStore;
+  readonly reads: readonly GitRead[];
+} {
+  const reads: GitRead[] = [];
   return {
-    getFile: (_repo, _path, ref) =>
-      Promise.resolve({ content: CURRENT_BODY, blobSha: `blob-${ref}`, lastCommitSha: ref }),
-    commitFile: () => Promise.reject(new Error("Reviewer 不应提交 Git 文件"))
+    reads,
+    store: {
+      getFile: (repoPath, path, ref) => {
+        reads.push({ repoPath, path, ref });
+        const fixture = fixtures?.find(
+          (candidate) => candidate.repoPath === repoPath && candidate.path === path && candidate.ref === ref
+        );
+        if (fixtures !== undefined && fixture === undefined) return Promise.resolve(null);
+        const content = fixture?.content ?? CURRENT_BODY;
+        return Promise.resolve({ content, blobSha: `blob-${ref}`, lastCommitSha: ref });
+      },
+      commitFile: () => Promise.reject(new Error("Reviewer 不应提交 Git 文件"))
+    }
   };
 }
 
@@ -375,15 +561,17 @@ function createHarness(
     FakeGatewayOptions & {
       withTransaction?: WithTenantTransaction;
       quotaError?: DomainError;
+      gitFiles?: readonly GitFileFixture[];
     }
   > = {}
 ): ReviewerHarness {
   const taskId = createUuidV7();
   const reportId = createUuidV7();
   const gateway = createFakeGateway(options);
+  const git = createGitStore(options.gitFiles);
   const reviewerSource = createReviewerContextSource({
     withTenantTransaction,
-    gitContentStore: createGitStore(),
+    gitContentStore: git.store,
     toChapterConflictCurrent
   });
   const contextOrchestrator = createContextOrchestrator({
@@ -407,7 +595,7 @@ function createHarness(
     createReportId: () => reportId,
     createIssueId: createUuidV7
   });
-  return { service, gateway, taskId, reportId };
+  return { service, gateway, gitReads: git.reads, taskId, reportId };
 }
 
 function command(seed: Readonly<ReviewerSeed>, overrides: Record<string, unknown> = {}) {
@@ -535,6 +723,156 @@ describe("ReviewerService textual 真 PG 纵切", () => {
         before_revision: 7,
         after_revision: 8
       });
+      expect(harness.gateway.calls).toBe(1);
+    } finally {
+      await harness.service.close();
+    }
+  });
+
+  it("真实 Context Source 按各自 git ref 读取最近三章，并按正文顺序交给 Gateway", async () => {
+    const seed = await seedReviewerWithRecentChapters();
+    const evidenceChapter = seed.recentChapters[1];
+    if (evidenceChapter === undefined) throw new Error("最近章节 fixture 缺少第二章");
+    const harness = createHarness({
+      gitFiles: seed.gitFiles,
+      output: (chapterId) => {
+        const output = validOutput(chapterId);
+        return {
+          ...output,
+          issues: output.issues.map((issue, index) =>
+            index === 0
+              ? {
+                  ...issue,
+                  evidence_refs: [
+                    {
+                      kind: "chapter_paragraph",
+                      chapter_id: evidenceChapter.id,
+                      paragraph_range: [1, 2]
+                    }
+                  ]
+                }
+              : issue
+          )
+        };
+      }
+    });
+
+    try {
+      const outcome = await harness.service.review(
+        seed.ctx,
+        requestContext(),
+        command(seed),
+        commandContext()
+      );
+      expect(outcome.replayed).toBe(false);
+      const expectedGitReads: readonly GitRead[] = [
+        {
+          repoPath: `repos/${seed.projectId}`,
+          path: "chapters/v01/ch005.md",
+          ref: seed.gitRef
+        },
+        ...seed.recentChapters
+          .toSorted((left, right) => right.chapterNumber - left.chapterNumber)
+          .map((chapter): GitRead => ({
+            repoPath: `repos/${seed.projectId}`,
+            path: `chapters/v01/ch${String(chapter.chapterNumber).padStart(3, "0")}.md`,
+            ref: chapter.gitRef
+          }))
+      ];
+      expect(harness.gitReads).toHaveLength(expectedGitReads.length);
+      expect(harness.gitReads).toEqual(expect.arrayContaining([...expectedGitReads]));
+
+      expect(harness.gateway.messages.map((message) => message.role)).toEqual(["system", "user", "user"]);
+      const recentMessage = harness.gateway.messages[1];
+      const currentMessage = harness.gateway.messages[2];
+      if (recentMessage === undefined || currentMessage === undefined) {
+        throw new Error("Reviewer Gateway 缺少最近章节或当前章消息");
+      }
+      const recentOffsets = seed.recentChapters.map((chapter) => {
+        const paragraphs = chapter.body.split("\n\n");
+        const first = paragraphs[0];
+        const second = paragraphs[1];
+        if (first === undefined || second === undefined) {
+          throw new Error(`最近第 ${String(chapter.chapterNumber)} 章 fixture 段落不完整`);
+        }
+        const firstOffset = recentMessage.content.indexOf(`[P1] ${first}`);
+        const secondOffset = recentMessage.content.indexOf(`[P2] ${second}`);
+        expect(firstOffset).toBeGreaterThanOrEqual(0);
+        expect(secondOffset).toBeGreaterThan(firstOffset);
+        return firstOffset;
+      });
+      expect(recentOffsets.every((offset) => offset >= 0)).toBe(true);
+      expect(recentOffsets).toEqual(recentOffsets.toSorted((left, right) => left - right));
+      expect(recentMessage.content).not.toContain("雨停了。");
+      const currentOffsets = ["雨停了。", "她推开旧宅的门。", "钟声从地下传来。"].map((paragraph) =>
+        currentMessage.content.indexOf(paragraph)
+      );
+      expect(currentOffsets.every((offset) => offset >= 0)).toBe(true);
+      expect(currentOffsets).toEqual(currentOffsets.toSorted((left, right) => left - right));
+      expect(
+        seed.recentChapters.every(
+          (chapter) => !currentMessage.content.includes(chapter.body.split("\n")[0] ?? "")
+        )
+      ).toBe(true);
+
+      const stored = await evidence(seed, harness.taskId);
+      expect(stored.chapter).toMatchObject({ status: "USER_REVIEW", revision: 8 });
+      expect(stored.report?.issues[0]?.evidence_refs).toEqual([
+        {
+          kind: "chapter_paragraph",
+          chapter_id: evidenceChapter.id,
+          paragraph_range: [1, 2]
+        }
+      ]);
+    } finally {
+      await harness.service.close();
+    }
+  });
+
+  it("最近章 paragraph evidence 越界时 fail closed，且不写报告或成功状态", async () => {
+    const seed = await seedReviewerWithRecentChapters();
+    const evidenceChapter = seed.recentChapters[1];
+    if (evidenceChapter === undefined) throw new Error("最近章节 fixture 缺少第二章");
+    const harness = createHarness({
+      gitFiles: seed.gitFiles,
+      output: (chapterId) => {
+        const output = validOutput(chapterId);
+        return {
+          ...output,
+          issues: output.issues.map((issue, index) =>
+            index === 0
+              ? {
+                  ...issue,
+                  evidence_refs: [
+                    {
+                      kind: "chapter_paragraph",
+                      chapter_id: evidenceChapter.id,
+                      paragraph_range: [1, 3]
+                    }
+                  ]
+                }
+              : issue
+          )
+        };
+      }
+    });
+
+    try {
+      await expect(
+        harness.service.review(seed.ctx, requestContext(), command(seed), commandContext())
+      ).rejects.toMatchObject({
+        code: "llm.gateway_circuit_tripped",
+        params: { gateway_error_code: "llm.schema_validation_failed" }
+      });
+
+      const stored = await evidence(seed, harness.taskId);
+      expect(stored.chapter).toMatchObject({ status: "REVIEWING", revision: 7 });
+      expect(stored.report).toBeNull();
+      expect(stored.usage).toHaveLength(1);
+      expect(stored.chapterEvents).toEqual([]);
+      expect(
+        stored.taskEvents.toSorted((a, b) => a.streamRevision - b.streamRevision).map((event) => event.kind)
+      ).toEqual(["agent.task_started", "llm.error_occurred", "agent.task_failed"]);
       expect(harness.gateway.calls).toBe(1);
     } finally {
       await harness.service.close();
