@@ -179,6 +179,8 @@ interface FakeGatewayOptions {
   readonly barrier?: TestBarrier;
   readonly afterUsage?: (taskId: UUIDv7) => Promise<void>;
   readonly content?: string;
+  readonly successfulAttemptNo?: number;
+  readonly successfulRetryCount?: number;
 }
 
 function createFakeGateway(
@@ -211,7 +213,13 @@ function createFakeGateway(
         });
       }
 
-      await observer.onEvent({ type: "progress", stage: "streaming", attemptNo: 1 });
+      const successfulAttemptNo = options.successfulAttemptNo ?? 1;
+      const successfulRetryCount = options.successfulRetryCount ?? 0;
+      await observer.onEvent({
+        type: "progress",
+        stage: "streaming",
+        attemptNo: successfulAttemptNo
+      });
       await observer.onEvent({ type: "content", text: content, contentOffset: content.length });
       const callId = createUuidV7();
       const usage = await withTenantTransaction(seed.ctx, (db) =>
@@ -244,7 +252,7 @@ function createFakeGateway(
         attempt: {
           callId,
           usageEventId: usage.id,
-          attemptNo: 1,
+          attemptNo: successfulAttemptNo,
           attemptStatus: "succeeded",
           providerFamily: "mock",
           modelUsed: request.model ?? MODEL,
@@ -258,7 +266,11 @@ function createFakeGateway(
       };
       await observer.onEvent(usageEvent);
       await options.afterUsage?.(request.taskId);
-      return { content, finalCallId: callId, usageEventIds: [usage.id] };
+      return {
+        content,
+        finalAttempt: { callId, attemptNo: successfulAttemptNo, retryCount: successfulRetryCount },
+        usageEventIds: [usage.id]
+      };
     }
   };
 }
@@ -908,7 +920,11 @@ describe("DirectorService（真 PG）", () => {
 
   it("provider 输出含 NUL 时在 PG 边界前 final 拒绝，保留一次计量且同 key 不再调用 provider", async () => {
     const seed = await seedDirector();
-    const harness = createHarness(seed, { content: "不可写入 PostgreSQL\u0000的输出" });
+    const harness = createHarness(seed, {
+      content: "不可写入 PostgreSQL\u0000的输出",
+      successfulAttemptNo: 2,
+      successfulRetryCount: 1
+    });
     const command = messageCommand(seed);
     const key = commandContext("director.message.create");
 
@@ -928,6 +944,15 @@ describe("DirectorService（真 PG）", () => {
       "llm.error_occurred",
       "agent.task_started"
     ]);
+    const taskEvents = await withTenantTransaction(seed.ctx, (db) =>
+      db.eventStore.list({ streamId: `agent_task:${anchor.taskId}`, limit: 20 })
+    );
+    const llmError = taskEvents.find((event) => event.kind === "llm.error_occurred");
+    expect(llmError?.payload).toMatchObject({
+      attempt_no: 2,
+      retry_count: 1
+    });
+    expect(llmError?.payload).toHaveProperty("call_id");
 
     await expect(
       harness.service.createMessage(seed.ctx, requestContext(), command, key)

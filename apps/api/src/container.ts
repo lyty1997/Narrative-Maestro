@@ -340,7 +340,11 @@ function toDirectorGatewayPort(gateway: LlmGateway): DirectorLlmGatewayPort {
         );
         return {
           content: result.content,
-          finalCallId: result.finalAttempt.callId,
+          finalAttempt: {
+            callId: result.finalAttempt.callId,
+            attemptNo: result.finalAttempt.attemptNo,
+            retryCount: Math.max(0, result.attempts.length - 1)
+          },
           usageEventIds: result.usageEventIds
         };
       } catch (cause) {

@@ -106,7 +106,12 @@ export interface DirectorSideService {
     requestContext: RequestContext,
     command: Readonly<CreateDirectorSideMessageCommand>
   ): Promise<DirectorSideMessageResult>;
-  closeThread(ctx: TenantContext, projectId: ProjectId, sideThreadId: UUIDv7): Promise<void>;
+  closeThread(
+    ctx: TenantContext,
+    requestContext: RequestContext,
+    projectId: ProjectId,
+    sideThreadId: UUIDv7
+  ): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -572,6 +577,34 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
     });
   };
 
+  // 所有会消费或删除 thread state 的入口共用同一套 orphan 收敛，避免 POST/GET 修复后 DELETE 再漏掉终态。
+  const loadThreadWithOrphanRecovery = async (
+    ctx: TenantContext,
+    requestContext: RequestContext,
+    input: Awaited<ReturnType<typeof identity>>,
+    executionSignal?: AbortSignal
+  ) => {
+    for (let pass = 0; pass < 2; pass += 1) {
+      executionSignal?.throwIfAborted();
+      const result = await deps.store.get(input);
+      executionSignal?.throwIfAborted();
+      if (result.kind !== "orphaned") return result;
+      const abandoned = await abandonOrphanedAttempt(
+        ctx,
+        requestContext,
+        input,
+        result.thread,
+        result.activeTurn
+      );
+      executionSignal?.throwIfAborted();
+      if (abandoned.kind === "not_found") return { kind: "not_found" as const };
+      if (abandoned.kind === "fence_miss") continue;
+    }
+    throw new DomainError("director.side_thread_turn_in_progress", {
+      idempotencyFinal: false
+    });
+  };
+
   const executeMessage = async (
     ctx: TenantContext,
     requestContext: RequestContext,
@@ -927,7 +960,7 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
           throw cause;
         }
         const completionEvidence: DirectorSideGatewayCompletionEvidence = {
-          finalCallId: result.finalCallId,
+          finalCallId: result.finalAttempt.callId,
           usageEventIds: result.usageEventIds,
           totalChunks: chunks.length
         };
@@ -946,7 +979,7 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
             false,
             {},
             result.usageEventIds,
-            null
+            result.finalAttempt
           );
           throw gatewayError;
         }
@@ -958,7 +991,7 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
             false,
             {},
             result.usageEventIds,
-            null,
+            result.finalAttempt,
             providerText.error
           );
           throw gatewayError;
@@ -1121,29 +1154,11 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
       return track(
         (async () => {
           const input = await identity(ctx, projectId, sideThreadId, executionSignal);
-          for (let pass = 0; pass < 2; pass += 1) {
-            executionSignal.throwIfAborted();
-            const result = await deps.store.get(input);
-            executionSignal.throwIfAborted();
-            if (result.kind === "not_found") {
-              throw new DomainError("director.side_thread_not_found");
-            }
-            if (result.kind === "found") return result.thread;
-            const abandoned = await abandonOrphanedAttempt(
-              ctx,
-              requestContext,
-              input,
-              result.thread,
-              result.activeTurn
-            );
-            executionSignal.throwIfAborted();
-            if (abandoned.kind === "not_found") {
-              throw new DomainError("director.side_thread_not_found");
-            }
+          const result = await loadThreadWithOrphanRecovery(ctx, requestContext, input, executionSignal);
+          if (result.kind === "not_found") {
+            throw new DomainError("director.side_thread_not_found");
           }
-          throw new DomainError("director.side_thread_turn_in_progress", {
-            idempotencyFinal: false
-          });
+          return result.thread;
         })().catch((cause: unknown) => {
           throw surfaceFailure(cause);
         })
@@ -1159,19 +1174,23 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
       );
     },
 
-    async closeThread(ctx, projectId, sideThreadId) {
+    closeThread(ctx, requestContext, projectId, sideThreadId) {
       assertOpen();
-      const input = await identity(ctx, projectId, sideThreadId);
-      try {
-        const result = await deps.store.closeThread({ ...input, now: now(deps) });
-        if (result.closedOwnedThread) {
-          activeExecutions
-            .get(sideExecutionKey(ctx, sideThreadId))
-            ?.controller.abort(new DirectorSideClosedDuringTurnError());
-        }
-      } catch (cause) {
-        throw surfaceFailure(cause);
-      }
+      return track(
+        (async () => {
+          const input = await identity(ctx, projectId, sideThreadId);
+          // DELETE 是 thread state 的最后访问机会；先让已失租 task 获得 durable terminal，再清理 Valkey。
+          await loadThreadWithOrphanRecovery(ctx, requestContext, input);
+          const result = await deps.store.closeThread({ ...input, now: now(deps) });
+          if (result.closedOwnedThread) {
+            activeExecutions
+              .get(sideExecutionKey(ctx, sideThreadId))
+              ?.controller.abort(new DirectorSideClosedDuringTurnError());
+          }
+        })().catch((cause: unknown) => {
+          throw surfaceFailure(cause);
+        })
+      );
     },
 
     close() {

@@ -483,7 +483,11 @@ function successfulGateway(content = "旁路回答"): DirectorLlmGatewayPort {
           currency: "CNY"
         }
       });
-      return { content, finalCallId: callId, usageEventIds: [usageEventId] };
+      return {
+        content,
+        finalAttempt: { callId, attemptNo: 1, retryCount: 0 },
+        usageEventIds: [usageEventId]
+      };
     }
   };
 }
@@ -978,6 +982,57 @@ describe("DirectorSideService 收敛边界", () => {
     await service.close();
   });
 
+  it("DELETE 发现失租 active turn 时复用 orphan 收敛，并在 durable terminal 之后才删除 state", async () => {
+    const f = fixture();
+    const state = memoryStore(f);
+    const leases = leaseHarness();
+    const activeTurn = {
+      clientMessageId: createUuidV7(),
+      content: "DELETE 前遗留的孤儿问题",
+      taskId: createUuidV7(),
+      directorMessageId: createUuidV7(),
+      attemptNo: 1,
+      ownerToken: createUuidV7(),
+      expectedRevision: 0,
+      startedAt: new Date()
+    } as const;
+    const orphanedThread = { ...f.thread, activeTurn };
+    const get = vi
+      .fn<DirectorSideThreadStore["get"]>()
+      .mockResolvedValueOnce({ kind: "orphaned", thread: orphanedThread, activeTurn })
+      .mockResolvedValueOnce({ kind: "found", thread: { ...f.thread, activeTurn: null } });
+    const abandonIfUnfinished = vi.fn<DirectorSideAuditPort["abandonIfUnfinished"]>(() =>
+      Promise.resolve(true)
+    );
+    const abandonAttempt = vi.fn<DirectorSideThreadStore["abandonAttempt"]>(() =>
+      Promise.resolve({ kind: "abandoned" })
+    );
+    const closeThread = vi.fn<DirectorSideThreadStore["closeThread"]>(() =>
+      Promise.resolve({ closedOwnedThread: true })
+    );
+    const service = createDirectorSideService(
+      dependencies(f, { ...state.store, get, abandonAttempt, closeThread }, leases.service, {
+        audit: audit({ abandonIfUnfinished })
+      })
+    );
+    const context = requestContext();
+
+    await service.closeThread(f.ctx, context, f.project.id, f.thread.id);
+
+    expect(abandonIfUnfinished).toHaveBeenCalledWith(
+      f.ctx,
+      context,
+      expect.objectContaining({ taskId: activeTurn.taskId })
+    );
+    expect(abandonIfUnfinished.mock.invocationCallOrder[0]).toBeLessThan(
+      abandonAttempt.mock.invocationCallOrder[0] ?? 0
+    );
+    expect(abandonAttempt.mock.invocationCallOrder[0]).toBeLessThan(
+      closeThread.mock.invocationCallOrder[0] ?? 0
+    );
+    await service.close();
+  });
+
   it("shutdown 与 beginAttempt 返回竞态时，收敛已赢得的 claim 且不调用 provider", async () => {
     const f = fixture();
     const state = memoryStore(f);
@@ -1298,7 +1353,7 @@ describe("DirectorSideService 收敛边界", () => {
     );
     const pending = service.createMessage(f.ctx, requestContext(), messageCommand(f));
     await firstPublish;
-    await service.closeThread(f.ctx, f.project.id, f.thread.id);
+    await service.closeThread(f.ctx, requestContext(), f.project.id, f.thread.id);
 
     await expect(pending).rejects.toMatchObject({ code: "director.side_thread_not_found" });
     expect(publish).toHaveBeenCalledTimes(1);
@@ -1323,7 +1378,7 @@ describe("DirectorSideService 收敛边界", () => {
     const service = createDirectorSideService(dependencies(f, { ...state.store, publish }, leaseService));
     const pending = service.createMessage(f.ctx, requestContext(), messageCommand(f));
     await ownerCheckBarrier.entered;
-    await service.closeThread(f.ctx, f.project.id, f.thread.id);
+    await service.closeThread(f.ctx, requestContext(), f.project.id, f.thread.id);
     ownerCheckBarrier.release();
 
     await expect(pending).rejects.toMatchObject({ code: "director.side_thread_not_found" });
@@ -1398,7 +1453,7 @@ describe("DirectorSideService 收敛边界", () => {
     );
     const pending = service.createMessage(f.ctx, requestContext(), messageCommand(f));
     await providerBarrier.entered;
-    await service.closeThread(f.ctx, f.project.id, f.thread.id);
+    await service.closeThread(f.ctx, requestContext(), f.project.id, f.thread.id);
 
     await expect(pending).rejects.toMatchObject({ code: "director.side_thread_not_found" });
     expect(taskFailed).toHaveBeenCalledTimes(2);
@@ -1421,7 +1476,7 @@ describe("DirectorSideService 收敛边界", () => {
           attempt: {
             callId,
             usageEventId,
-            attemptNo: 1,
+            attemptNo: 2,
             attemptStatus: "succeeded",
             providerFamily: "mock",
             modelUsed: "mock-side",
@@ -1433,7 +1488,11 @@ describe("DirectorSideService 收敛边界", () => {
             currency: "CNY"
           }
         });
-        return { content: "different", finalCallId: callId, usageEventIds: [usageEventId] };
+        return {
+          content: "different",
+          finalAttempt: { callId, attemptNo: 2, retryCount: 1 },
+          usageEventIds: [usageEventId]
+        };
       }
     };
     let capturedFailure: Parameters<DirectorSideAuditPort["taskFailed"]>[3] | undefined;
@@ -1455,7 +1514,10 @@ describe("DirectorSideService 收敛边界", () => {
     expect(capturedFailure?.gatewayCompletion).toBeUndefined();
     expect(capturedFailure?.gatewayFailure).toMatchObject({
       errorKind: "llm.provider_protocol_error",
-      usageEventIds: [usageEventId]
+      usageEventIds: [usageEventId],
+      callId,
+      attemptNo: 2,
+      retryCount: 1
     });
     await service.close();
   });

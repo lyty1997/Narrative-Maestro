@@ -163,7 +163,11 @@ function createControlledGateway(seed: Readonly<DirectorSeed>): ControlledGatewa
           currency: "CNY"
         }
       });
-      return { content: DIRECTOR_CONTENT, finalCallId: callId, usageEventIds: [usage.id] };
+      return {
+        content: DIRECTOR_CONTENT,
+        finalAttempt: { callId, attemptNo: 1, retryCount: 0 },
+        usageEventIds: [usage.id]
+      };
     }
   };
   return {

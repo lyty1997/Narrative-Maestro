@@ -191,11 +191,17 @@ export function createChapterReviewDecision(
       }
 
       const report = await requireDecisionReport(tx, ctx, before, command);
-      const after = await tx.chapters.updateChapterStatus({
+      // REVISING 是下一次 Writer claim 的待命态，必须与 null 子状态一起原子落库；
+      // 不能只改主状态后留下 REVIEWING/USER_REVIEW 继承来的 done。
+      const targetDraftSubstate = command.decision === "REVISING" ? null : before.draftSubstate;
+      const after = await tx.chapters.transitionChapterState({
         chapterId: before.id,
         fromStatus: "USER_REVIEW",
+        fromDraftSubstate: before.draftSubstate,
         toStatus: command.decision,
-        expectedRevision: before.revision
+        toDraftSubstate: targetDraftSubstate,
+        expectedRevision: before.revision,
+        expectedGitRef: before.gitRef
       });
       if (after === null) {
         throw chapterWriteInvariant(

@@ -52,7 +52,9 @@ const REVIEWER_TEXTUAL_SYSTEM_PROMPT = [
   "overall_recommendation 只能是 continue/local_revise/rewrite_chapter/rollback_outline。",
   "每条 issue 必须包含 dimension、severity、summary、evidence_refs、reasoning_summary、suggestion、blocks_next_chapter；M1 textual 不得输出 metrics。",
   "dimension 只能取本轮三个值；severity 只能取 normal/important/blocking。",
-  'evidence_refs 只能使用 {"kind":"chapter_paragraph","chapter_id":"...","paragraph_range":[起点,终点]}，段落号必须引用输入中真实存在的 [P<n>]。'
+  'evidence_refs 只能使用 {"kind":"chapter_paragraph","chapter_id":"...","paragraph_range":[起点,终点]}，段落号必须引用本次输入中真实存在的 [P<n>]。',
+  "当前章可能被拆成多个完整覆盖的输入切片；只审核本次可见正文，不得引用未出现在本次输入里的段落。",
+  "若当前章标记 body_status=empty，issues 必须为空，并返回 conclusion=must_revise、overall_recommendation=rewrite_chapter。"
 ].join("\n");
 
 const DIRECTOR_INSPIRATION_SYSTEM_PROMPT = [
@@ -122,6 +124,12 @@ export interface ContextUnavailableItem {
   readonly reason: "not_applicable" | "not_persisted" | "missing_source";
 }
 
+/** Reviewer 在同一冻结 git ref 上继续装配下一段正文的位置；段落号为 1-based。 */
+export interface ReviewerTextualCursor {
+  readonly paragraphNo: number;
+  readonly charOffset: number;
+}
+
 export interface AssembleRequest {
   readonly projectId: ProjectId;
   readonly agent: AgentType;
@@ -137,6 +145,7 @@ export interface AssembleRequest {
   readonly sideThreadId?: UUIDv7;
   readonly sideThreadRevision?: number;
   readonly sideClientMessageId?: ConversationMessageId;
+  readonly reviewerTextualCursor?: ReviewerTextualCursor;
   readonly inputBudgetTokens: number;
   readonly taskId?: UUIDv7;
 }
@@ -160,6 +169,13 @@ export interface AssembledContext {
           readonly chapterRevision: number;
           readonly gitRef: string;
           readonly evidenceParagraphCounts: Readonly<Record<string, number>>;
+          readonly evidenceParagraphRanges: Readonly<Record<string, readonly (readonly [number, number])[]>>;
+          readonly currentChapterSlice: {
+            readonly totalParagraphs: number;
+            readonly firstParagraph: number | null;
+            readonly lastParagraph: number | null;
+            readonly nextCursor: ReviewerTextualCursor | null;
+          };
         }
       | {
           readonly kind: "director_inspiration";
@@ -668,32 +684,162 @@ function reviewerParagraphs(content: string): readonly string[] {
     .filter((paragraph) => paragraph.length > 0);
 }
 
-function reviewerChapterItem(
-  source: Readonly<ReviewerChapterSource>,
-  kind: "current_chapter" | "recent_chapters",
-  label: string
-): { readonly item: ContextItem; readonly paragraphCount: number } {
-  const paragraphs = reviewerParagraphs(source.content);
-  if (paragraphs.length === 0) {
-    throw new ContextSourceContractError(`Reviewer 章节正文为空：${source.chapterId}`);
-  }
-  const renderedParagraphs = paragraphs.map((paragraph, index) => `[P${String(index + 1)}] ${paragraph}`);
+interface RenderedReviewerChapterItem {
+  readonly item: ContextItem;
+  readonly paragraphCount: number;
+  readonly evidenceRange: readonly [number, number] | null;
+}
+
+interface RenderedReviewerCurrentChapterItem extends RenderedReviewerChapterItem {
+  readonly nextCursor: ReviewerTextualCursor | null;
+}
+
+function reviewerChapterHeader(source: Readonly<ReviewerChapterSource>, label: string): readonly string[] {
   const title = normalizeText(source.title);
   const heading = title.length === 0 ? label : `${label}：${title}`;
+  return [`## ${heading}`, `chapter_id=${source.chapterId}`, `git_ref=${source.gitRef}`];
+}
+
+function reviewerFullChapterItem(
+  source: Readonly<ReviewerChapterSource>,
+  kind: "recent_chapters",
+  label: string
+): RenderedReviewerChapterItem {
+  const paragraphs = reviewerParagraphs(source.content);
+  if (paragraphs.length === 0) {
+    throw new ContextSourceContractError(`Reviewer recent 章节正文为空：${source.chapterId}`);
+  }
+  const renderedParagraphs = paragraphs.map((paragraph, index) => `[P${String(index + 1)}] ${paragraph}`);
   return {
     item: {
       kind,
-      segment: kind === "current_chapter" ? "dynamic_suffix" : "semi_stable",
-      required: kind === "current_chapter",
+      segment: "semi_stable",
+      required: false,
       sourceRefs: [{ kind: "chapter_git", chapterId: source.chapterId, gitRef: source.gitRef }],
-      renderedContent: [
-        `## ${heading}`,
-        `chapter_id=${source.chapterId}`,
-        `git_ref=${source.gitRef}`,
-        ...renderedParagraphs
-      ].join("\n")
+      renderedContent: [...reviewerChapterHeader(source, label), ...renderedParagraphs].join("\n")
     },
-    paragraphCount: paragraphs.length
+    paragraphCount: paragraphs.length,
+    evidenceRange: [1, paragraphs.length]
+  };
+}
+
+function reviewerCurrentChapterItem(input: {
+  readonly source: Readonly<ReviewerChapterSource>;
+  readonly label: string;
+  readonly systemMessage: LlmMessage;
+  readonly inputBudgetTokens: number;
+  readonly cursor?: Readonly<ReviewerTextualCursor>;
+}): RenderedReviewerCurrentChapterItem {
+  const { source, label, systemMessage, inputBudgetTokens } = input;
+  const paragraphs = reviewerParagraphs(source.content);
+  const header = reviewerChapterHeader(source, label);
+  const makeItem = (renderedContent: string): ContextItem => ({
+    kind: "current_chapter",
+    segment: "dynamic_suffix",
+    required: true,
+    sourceRefs: [{ kind: "chapter_git", chapterId: source.chapterId, gitRef: source.gitRef }],
+    renderedContent
+  });
+  const fits = (lines: readonly string[]): boolean =>
+    estimateLlmMessagesTokens([systemMessage, { role: "user", content: lines.join("\n") }]) <=
+    inputBudgetTokens;
+
+  if (paragraphs.length === 0) {
+    if (input.cursor !== undefined) {
+      throw new ContextSourceContractError("Reviewer 空正文不能携带 continuation cursor");
+    }
+    const lines = [...header, "body_status=empty", "正文为空，无可引用段落。"];
+    const requiredTokens = estimateLlmMessagesTokens([
+      systemMessage,
+      { role: "user", content: lines.join("\n") }
+    ]);
+    if (requiredTokens > inputBudgetTokens) {
+      throw new BudgetExceededError(inputBudgetTokens, requiredTokens);
+    }
+    return {
+      item: makeItem(lines.join("\n")),
+      paragraphCount: 0,
+      evidenceRange: null,
+      nextCursor: null
+    };
+  }
+
+  const cursor = input.cursor ?? { paragraphNo: 1, charOffset: 0 };
+  const cursorParagraph = paragraphs[cursor.paragraphNo - 1];
+  if (
+    !Number.isSafeInteger(cursor.paragraphNo) ||
+    cursor.paragraphNo < 1 ||
+    cursorParagraph === undefined ||
+    !Number.isSafeInteger(cursor.charOffset) ||
+    cursor.charOffset < 0 ||
+    cursor.charOffset >= cursorParagraph.length
+  ) {
+    throw new ContextSourceContractError("Reviewer textual continuation cursor 越界");
+  }
+
+  const baseLines = [...header, "body_status=content"];
+  const selected: { readonly paragraphNo: number; readonly line: string }[] = [];
+  let paragraphNo = cursor.paragraphNo;
+  let charOffset = cursor.charOffset;
+  while (paragraphNo <= paragraphs.length) {
+    const paragraph = paragraphs[paragraphNo - 1];
+    if (paragraph === undefined) break;
+    const remaining = paragraph.slice(charOffset);
+    const lineFor = (length: number): string => {
+      const fragment = remaining.slice(0, length);
+      const fragmentScope =
+        charOffset === 0 && length === paragraph.length
+          ? ""
+          : ` [chars ${String(charOffset + 1)}-${String(charOffset + length)}]`;
+      return `[P${String(paragraphNo)}]${fragmentScope} ${fragment}`;
+    };
+    const wholeLine = lineFor(remaining.length);
+    if (fits([...baseLines, ...selected.map((entry) => entry.line), wholeLine])) {
+      selected.push({ paragraphNo, line: wholeLine });
+      paragraphNo += 1;
+      charOffset = 0;
+      continue;
+    }
+
+    let low = 0;
+    let high = remaining.length;
+    while (low < high) {
+      const middle = Math.ceil((low + high) / 2);
+      if (fits([...baseLines, ...selected.map((entry) => entry.line), lineFor(middle)])) {
+        low = middle;
+      } else {
+        high = middle - 1;
+      }
+    }
+    if (low === 0) {
+      if (selected.length > 0) break;
+      const requiredTokens = estimateLlmMessagesTokens([
+        systemMessage,
+        { role: "user", content: [...baseLines, lineFor(1)].join("\n") }
+      ]);
+      throw new BudgetExceededError(inputBudgetTokens, requiredTokens);
+    }
+    selected.push({ paragraphNo, line: lineFor(low) });
+    charOffset += low;
+    if (charOffset >= paragraph.length) {
+      paragraphNo += 1;
+      charOffset = 0;
+    }
+    break;
+  }
+
+  const first = selected[0];
+  const last = selected.at(-1);
+  if (first === undefined || last === undefined) {
+    throw new ContextSourceContractError("Reviewer textual 切片没有取得任何正文字符");
+  }
+  const nextCursor =
+    paragraphNo > paragraphs.length ? null : ({ paragraphNo, charOffset } satisfies ReviewerTextualCursor);
+  return {
+    item: makeItem([...baseLines, ...selected.map((entry) => entry.line)].join("\n")),
+    paragraphCount: paragraphs.length,
+    evidenceRange: [first.paragraphNo, last.paragraphNo],
+    nextCursor
   };
 }
 
@@ -770,26 +916,31 @@ function assembleReviewerTextualContext(input: {
 }): AssembledContext {
   const { request, validated } = input;
   const systemMessage: LlmMessage = { role: "system", content: REVIEWER_TEXTUAL_SYSTEM_PROMPT };
-  const current = reviewerChapterItem(
-    validated.currentChapter,
-    "current_chapter",
-    `当前审核章节（第 ${String(validated.currentChapter.chapterNumber)} 章）`
-  );
+  const current = reviewerCurrentChapterItem({
+    source: validated.currentChapter,
+    label: `当前审核章节（第 ${String(validated.currentChapter.chapterNumber)} 章）`,
+    systemMessage,
+    inputBudgetTokens: request.inputBudgetTokens,
+    ...(request.reviewerTextualCursor === undefined ? {} : { cursor: request.reviewerTextualCursor })
+  });
   const currentMessage: LlmMessage = { role: "user", content: current.item.renderedContent };
-  const requiredMessages = [systemMessage, currentMessage];
-  const requiredTokens = estimateLlmMessagesTokens(requiredMessages);
-  if (requiredTokens > request.inputBudgetTokens) {
-    throw new BudgetExceededError(request.inputBudgetTokens, requiredTokens);
-  }
 
   const selectedRecent: {
     readonly source: ReviewerChapterSource;
     readonly item: ContextItem;
     readonly paragraphCount: number;
+    readonly evidenceRange: readonly [number, number] | null;
   }[] = [];
-  const dropped: string[] = [];
+  const dropped: string[] =
+    current.nextCursor === null
+      ? []
+      : [
+          `current_chapter:remaining:P${String(current.nextCursor.paragraphNo)}:C${String(
+            current.nextCursor.charOffset
+          )}`
+        ];
   for (const source of validated.recentChapters) {
-    const rendered = reviewerChapterItem(
+    const rendered = reviewerFullChapterItem(
       source,
       "recent_chapters",
       `最近章节（第 ${String(source.chapterNumber)} 章）`
@@ -858,6 +1009,20 @@ function assembleReviewerTextualContext(input: {
       entry.paragraphCount
     ])
   ]);
+  const evidenceParagraphRanges: Readonly<Record<string, readonly (readonly [number, number])[]>> =
+    Object.fromEntries([
+      [validated.currentChapter.chapterId, current.evidenceRange === null ? [] : [current.evidenceRange]],
+      ...recentInStoryOrder.map((entry): readonly [string, readonly (readonly [number, number])[]] => [
+        entry.source.chapterId,
+        entry.evidenceRange === null ? [] : [entry.evidenceRange]
+      ])
+    ]);
+  const currentChapterSlice = {
+    totalParagraphs: current.paragraphCount,
+    firstParagraph: current.evidenceRange?.[0] ?? null,
+    lastParagraph: current.evidenceRange?.[1] ?? null,
+    nextCursor: current.nextCursor
+  } as const;
   const itemsIncluded = baseline.map((item) => item.kind);
   const stablePrefixMessages = [systemMessage];
   const dynamicSuffixMessages = [...(recentMessage === null ? [] : [recentMessage]), currentMessage];
@@ -873,7 +1038,9 @@ function assembleReviewerTextualContext(input: {
         kind: "reviewer_textual",
         chapterRevision: validated.chapter.revision,
         gitRef: validated.currentChapter.gitRef,
-        evidenceParagraphCounts
+        evidenceParagraphCounts,
+        evidenceParagraphRanges,
+        currentChapterSlice
       },
       totalTokensUsed: estimateLlmMessagesTokens(messages),
       itemsIncluded,
@@ -889,6 +1056,7 @@ function assembleReviewerTextualContext(input: {
           itemsIncluded,
           itemsDropped: dropped,
           itemsUnavailable: unavailable,
+          currentChapterSlice,
           messageRoles: messages.map((message) => message.role)
         })
       ),

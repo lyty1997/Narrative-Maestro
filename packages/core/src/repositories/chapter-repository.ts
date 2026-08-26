@@ -87,8 +87,8 @@ export interface LockChapterRevisionInput {
   expectedRevision: number;
 }
 
-/** Writer 对主状态 + DRAFTING 子状态的单行 CAS；expectedGitRef 是迟到 holder 的 PG 侧第二道护栏。 */
-export interface ChapterWriterStateTransition {
+/** 章节主状态 + draft 子状态的单行 CAS；expectedGitRef 同时阻止基于旧正文快照的迟到迁移。 */
+export interface ChapterStateTransition {
   chapterId: ChapterId;
   fromStatus: ChapterStatus;
   fromDraftSubstate: DraftSubstate;
@@ -122,5 +122,5 @@ export interface ChapterRepository {
   lockChapterRevision(input: LockChapterRevisionInput): Promise<ChapterRecord | null>;
   // 回退（A.11-P5 §6.3）：仅主行 revision 锁，set git_ref + revision+1，不碰草稿列；revision 不匹配返 null。
   revertGitRef(input: ChapterRevertInput): Promise<ChapterRecord | null>;
-  transitionWriterState(input: ChapterWriterStateTransition): Promise<ChapterRecord | null>;
+  transitionChapterState(input: ChapterStateTransition): Promise<ChapterRecord | null>;
 }

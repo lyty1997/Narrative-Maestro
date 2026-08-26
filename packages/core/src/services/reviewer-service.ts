@@ -45,9 +45,10 @@ import {
 import type { IdempotencyBeginResult } from "../repositories/idempotency-repository.ts";
 import { makeChapterConflictError } from "./chapter-conflict.ts";
 import type { ChapterConflictCurrentMapper } from "./chapter-conflict.ts";
-import type { AssembledContext, ContextOrchestrator } from "./context-orchestrator.ts";
+import type { AssembledContext, ContextOrchestrator, ReviewerTextualCursor } from "./context-orchestrator.ts";
 import { BudgetExceededError, ContextSourceContractError } from "./context-orchestrator.ts";
 import { computeRequestHash } from "./request-hash.ts";
+import type { GatewayAttemptEvidence } from "./llm-gateway-evidence.ts";
 
 const REVIEWER_TASK_KIND = "chapter_review" as const;
 const REVIEWER_IDEMPOTENCY_TTL_MS = 15 * 60 * 1_000;
@@ -159,11 +160,7 @@ export interface ReviewerGatewayStreamResult {
   readonly usageEventIds: readonly UUIDv7[];
 }
 
-export interface ReviewerGatewayAttemptEvidence {
-  readonly callId: UUIDv7;
-  readonly attemptNo: number;
-  readonly retryCount: number;
-}
+export type ReviewerGatewayAttemptEvidence = GatewayAttemptEvidence;
 
 export interface ReviewerLlmGatewayPort {
   planCall(input: { readonly taskKind: typeof REVIEWER_TASK_KIND }): ReviewerGatewayBudgetPlan;
@@ -577,7 +574,7 @@ async function ensureTaskStarted(input: {
 
 function parseTextualOutput(
   content: string,
-  paragraphCounts: Readonly<Record<string, number>>
+  paragraphRanges: Readonly<Record<string, readonly (readonly [number, number])[]>>
 ): ReviewerTextualOutput {
   let raw: unknown;
   try {
@@ -589,10 +586,15 @@ function parseTextualOutput(
   if (!parsed.success) throw new ReviewerOutputValidationError(parsed.error);
   for (const issue of parsed.data.issues) {
     for (const evidence of issue.evidence_refs) {
-      const paragraphCount = paragraphCounts[evidence.chapter_id];
-      if (paragraphCount === undefined || evidence.paragraph_range[1] > paragraphCount) {
+      const visibleRanges = paragraphRanges[evidence.chapter_id];
+      const [evidenceStart, evidenceEnd] = evidence.paragraph_range;
+      if (
+        !visibleRanges?.some(([visibleStart, visibleEnd]) => {
+          return evidenceStart >= visibleStart && evidenceEnd <= visibleEnd;
+        })
+      ) {
         throw new ReviewerOutputValidationError(
-          new Error(`不可寻址 paragraph evidence：${evidence.chapter_id}`)
+          new Error(`本次切片不可寻址 paragraph evidence：${evidence.chapter_id}`)
         );
       }
     }
@@ -630,6 +632,49 @@ function buildReport(input: {
       blocks_next_chapter: issue.blocks_next_chapter
     })),
     crossChapterSignals: []
+  });
+}
+
+function mergeTextualSliceOutputs(
+  outputs: readonly Readonly<ReviewerTextualOutput>[]
+): ReviewerTextualOutput {
+  const first = outputs[0];
+  if (first === undefined) {
+    throw new ContextSourceContractError("Reviewer textual 任务没有任何切片输出");
+  }
+  if (outputs.length === 1) return first;
+
+  const conclusionOrder: readonly ReviewerTextualOutput["conclusion"][] = [
+    "pass",
+    "proceed_with_issues",
+    "must_revise",
+    "must_rollback"
+  ];
+  const recommendationOrder: readonly ReviewerTextualOutput["overall_recommendation"][] = [
+    "continue",
+    "local_revise",
+    "rewrite_chapter",
+    "rollback_outline"
+  ];
+  const strongest = <T extends string>(values: readonly T[], order: readonly T[]): T =>
+    values.reduce((selected, value) => (order.indexOf(value) > order.indexOf(selected) ? value : selected));
+  const issues = outputs.flatMap((output) => output.issues);
+  const hasBlocking = issues.some((issue) => issue.severity === "blocking");
+  const importantCount = issues.filter((issue) => issue.severity === "important").length;
+  const providerConclusion = strongest(
+    outputs.map((output) => output.conclusion),
+    conclusionOrder
+  );
+  const conclusion =
+    !hasBlocking && importantCount >= 2 ? ("proceed_with_issues" as const) : providerConclusion;
+
+  return ReviewerTextualOutputSchema.parse({
+    conclusion,
+    overall_recommendation: strongest(
+      outputs.map((output) => output.overall_recommendation),
+      recommendationOrder
+    ),
+    issues
   });
 }
 
@@ -952,7 +997,7 @@ export function createReviewerService(deps: Readonly<ReviewerServiceDeps>): Revi
           projectId: project.id,
           taskId: operation.task_id
         });
-        return { projectId: project.id };
+        return { projectId: project.id, meteredAttemptsUsed: usageRows.length };
       });
       projectId = prepared.projectId;
       const reviewProjectId = prepared.projectId;
@@ -966,91 +1011,126 @@ export function createReviewerService(deps: Readonly<ReviewerServiceDeps>): Revi
       shutdown.signal.throwIfAborted();
 
       const plan = deps.gateway.planCall({ taskKind: REVIEWER_TASK_KIND });
-      let assembled: AssembledContext;
-      try {
-        assembled = await deps.contextOrchestrator.assemble(
-          ctx,
-          {
-            projectId: reviewProjectId,
-            agent: "reviewer",
-            taskKind: REVIEWER_TASK_KIND,
-            assemblyTemplate: "reviewer_textual",
-            chapterId: command.chapterId,
-            chapterRevision: command.chapterRevision,
-            gitRef: command.gitRef,
-            inputBudgetTokens: plan.inputBudgetTokens,
-            taskId: operation.task_id
-          },
-          { executionSignal: shutdown.signal }
-        );
-      } catch (error) {
-        if (isExecutionAborted(shutdown.signal)) throw new ReviewerServiceClosedError(error);
-        throw error;
-      }
-      const sourceSnapshot = assembled.metadata.sourceSnapshot;
-      if (
-        sourceSnapshot.kind !== "reviewer_textual" ||
-        sourceSnapshot.chapterRevision !== command.chapterRevision ||
-        sourceSnapshot.gitRef !== command.gitRef ||
-        assembled.metadata.taskId !== operation.task_id
-      ) {
-        throw new ContextSourceContractError("Reviewer Context snapshot 与审核命令不一致");
-      }
+      const sliceOutputs: ReviewerTextualOutput[] = [];
+      const allGatewayUsageEventIds: UUIDv7[] = [];
+      let reviewerCursor: ReviewerTextualCursor | undefined;
+      let gatewayResult: ReviewerGatewayStreamResult | undefined;
+      let totalChunks = 0;
+      let meteredAttemptsUsed = prepared.meteredAttemptsUsed;
+      for (;;) {
+        assertGatewayUsageCapacity(meteredAttemptsUsed);
+        if (sliceOutputs.length > 0) {
+          await deps.quotaPreflight.assertAllowed(
+            ctx,
+            { projectId: reviewProjectId, chapterId: command.chapterId },
+            { executionSignal: shutdown.signal }
+          );
+          shutdown.signal.throwIfAborted();
+        }
+        let assembled: AssembledContext;
+        try {
+          assembled = await deps.contextOrchestrator.assemble(
+            ctx,
+            {
+              projectId: reviewProjectId,
+              agent: "reviewer",
+              taskKind: REVIEWER_TASK_KIND,
+              assemblyTemplate: "reviewer_textual",
+              chapterId: command.chapterId,
+              chapterRevision: command.chapterRevision,
+              gitRef: command.gitRef,
+              inputBudgetTokens: plan.inputBudgetTokens,
+              taskId: operation.task_id,
+              ...(reviewerCursor === undefined ? {} : { reviewerTextualCursor: reviewerCursor })
+            },
+            { executionSignal: shutdown.signal }
+          );
+        } catch (error) {
+          if (isExecutionAborted(shutdown.signal)) throw new ReviewerServiceClosedError(error);
+          throw error;
+        }
+        const sourceSnapshot = assembled.metadata.sourceSnapshot;
+        if (
+          sourceSnapshot.kind !== "reviewer_textual" ||
+          sourceSnapshot.chapterRevision !== command.chapterRevision ||
+          sourceSnapshot.gitRef !== command.gitRef ||
+          assembled.metadata.taskId !== operation.task_id
+        ) {
+          throw new ContextSourceContractError("Reviewer Context snapshot 与审核命令不一致");
+        }
 
-      const contentChunks: string[] = [];
-      const observedUsageIds: UUIDv7[] = [];
-      let gatewayResult: ReviewerGatewayStreamResult;
-      try {
-        gatewayResult = await deps.gateway.callStream(
-          {
-            tenantId: ctx.tenantId,
-            userId: ctx.userId,
-            projectId: reviewProjectId,
-            chapterId: command.chapterId
-          },
-          {
-            taskId: operation.task_id,
-            taskKind: REVIEWER_TASK_KIND,
-            model: plan.model,
-            messages: assembled.messages,
-            inputTokensEstimate: assembled.metadata.totalTokensUsed,
-            maxOutputTokens: plan.maxOutputTokens,
-            traceId: requestContext.traceId
-          },
-          {
-            onEvent: (event) => {
-              if (event.type === "content") contentChunks.push(event.text);
-              if (event.type === "usage") observedUsageIds.push(event.attempt.usageEventId);
-            }
-          },
-          { executionSignal: shutdown.signal }
-        );
-      } catch (error) {
-        if (isExecutionAborted(shutdown.signal)) throw new ReviewerServiceClosedError(error);
-        throw error;
+        const contentChunks: string[] = [];
+        const observedUsageIds: UUIDv7[] = [];
+        let sliceGatewayResult: ReviewerGatewayStreamResult;
+        try {
+          sliceGatewayResult = await deps.gateway.callStream(
+            {
+              tenantId: ctx.tenantId,
+              userId: ctx.userId,
+              projectId: reviewProjectId,
+              chapterId: command.chapterId
+            },
+            {
+              taskId: operation.task_id,
+              taskKind: REVIEWER_TASK_KIND,
+              model: plan.model,
+              messages: assembled.messages,
+              inputTokensEstimate: assembled.metadata.totalTokensUsed,
+              maxOutputTokens: plan.maxOutputTokens,
+              traceId: requestContext.traceId
+            },
+            {
+              onEvent: (event) => {
+                if (event.type === "content") contentChunks.push(event.text);
+                if (event.type === "usage") observedUsageIds.push(event.attempt.usageEventId);
+              }
+            },
+            { executionSignal: shutdown.signal }
+          );
+        } catch (error) {
+          if (isExecutionAborted(shutdown.signal)) throw new ReviewerServiceClosedError(error);
+          throw error;
+        }
+        const aggregate = contentChunks.join("");
+        totalChunks += contentChunks.length;
+        allGatewayUsageEventIds.push(...sliceGatewayResult.usageEventIds);
+        // Gateway 已返回即先冻结全部已发生的物理调用证据；后续切片协议/schema 失败仍可精确审计。
+        gatewayCompletion = {
+          finalAttempt: sliceGatewayResult.finalAttempt,
+          usageEventIds: [...allGatewayUsageEventIds],
+          totalChunks
+        };
+        if (
+          aggregate.length === 0 ||
+          aggregate !== sliceGatewayResult.content ||
+          sliceGatewayResult.usageEventIds.length === 0 ||
+          new Set(allGatewayUsageEventIds).size !== allGatewayUsageEventIds.length ||
+          !sameIds(observedUsageIds, sliceGatewayResult.usageEventIds)
+        ) {
+          throw new ReviewerGatewayError(
+            "llm.provider_protocol_error",
+            false,
+            {},
+            sliceGatewayResult.usageEventIds,
+            sliceGatewayResult.finalAttempt
+          );
+        }
+        sliceOutputs.push(parseTextualOutput(aggregate, sourceSnapshot.evidenceParagraphRanges));
+        meteredAttemptsUsed += sliceGatewayResult.usageEventIds.length;
+        gatewayResult = sliceGatewayResult;
+        const nextCursor = sourceSnapshot.currentChapterSlice.nextCursor;
+        if (
+          nextCursor !== null &&
+          reviewerCursor?.paragraphNo === nextCursor.paragraphNo &&
+          reviewerCursor.charOffset === nextCursor.charOffset
+        ) {
+          throw new ContextSourceContractError("Reviewer textual 切片 cursor 未向前推进");
+        }
+        reviewerCursor = nextCursor ?? undefined;
+        if (nextCursor === null) break;
       }
-      const aggregate = contentChunks.join("");
-      // Gateway 已返回即先冻结物理调用证据；后续协议/schema 失败仍须关联已提交 usage 与 final call。
-      gatewayCompletion = {
-        finalAttempt: gatewayResult.finalAttempt,
-        usageEventIds: gatewayResult.usageEventIds,
-        totalChunks: contentChunks.length
-      };
-      if (
-        aggregate.length === 0 ||
-        aggregate !== gatewayResult.content ||
-        gatewayResult.usageEventIds.length === 0 ||
-        !sameIds(observedUsageIds, gatewayResult.usageEventIds)
-      ) {
-        throw new ReviewerGatewayError(
-          "llm.provider_protocol_error",
-          false,
-          {},
-          gatewayResult.usageEventIds,
-          null
-        );
-      }
-      const output = parseTextualOutput(aggregate, sourceSnapshot.evidenceParagraphCounts);
+      const finalGatewayResult = gatewayResult;
+      const output = mergeTextualSliceOutputs(sliceOutputs);
       const reportFact = buildReport({
         ctx,
         projectId: reviewProjectId,
@@ -1090,8 +1170,8 @@ export function createReviewerService(deps: Readonly<ReviewerServiceDeps>): Revi
           usageRows.length === 0 ||
           usageRows.length > MAX_USAGE_EVENT_IDS ||
           finalUsage?.status !== "succeeded" ||
-          finalUsage.callId !== gatewayResult.finalAttempt.callId ||
-          gatewayResult.usageEventIds.some((id) => !usageEventIds.includes(id)) ||
+          finalUsage.callId !== finalGatewayResult.finalAttempt.callId ||
+          allGatewayUsageEventIds.some((id) => !usageEventIds.includes(id)) ||
           new Set(usageRows.map((row) => row.currency)).size !== 1
         ) {
           throw new IdempotencyCommittedResultMismatchError(
@@ -1110,9 +1190,9 @@ export function createReviewerService(deps: Readonly<ReviewerServiceDeps>): Revi
           entityRef: { kind: "agent_task", id: operation.task_id },
           payload: {
             task_id: operation.task_id,
-            final_call_id: gatewayResult.finalAttempt.callId,
+            final_call_id: finalGatewayResult.finalAttempt.callId,
             usage_event_ids: usageEventIds,
-            total_chunks: contentChunks.length,
+            total_chunks: totalChunks,
             total_tokens: usageRows.reduce((total, row) => total + row.inputTokens + row.outputTokens, 0),
             cost_microunits: usageRows.reduce((total, row) => total + row.costMicrounits, 0),
             currency: finalUsage.currency,

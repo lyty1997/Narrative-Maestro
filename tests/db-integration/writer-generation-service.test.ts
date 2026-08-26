@@ -637,7 +637,7 @@ async function seedStreamingEvidence(seed: Readonly<WriterSeed>, taskId: UUIDv7)
   return withTenantTransaction(seed.ctx, async (db) => {
     const before = await db.chapters.findChapterById(seed.chapterId);
     if (before === null) throw new Error("Writer fixture chapter 丢失");
-    const streaming = await db.chapters.transitionWriterState({
+    const streaming = await db.chapters.transitionChapterState({
       chapterId: seed.chapterId,
       fromStatus: "BACKLOG",
       fromDraftSubstate: null,
@@ -684,7 +684,7 @@ async function seedPausedRecoveryEvidence(seed: Readonly<WriterSeed>): Promise<P
   const taskId = createUuidV7();
   const streaming = await seedStreamingEvidence(seed, taskId);
   await withTenantTransaction(seed.ctx, async (db) => {
-    const paused = await db.chapters.transitionWriterState({
+    const paused = await db.chapters.transitionChapterState({
       chapterId: seed.chapterId,
       fromStatus: "DRAFTING",
       fromDraftSubstate: "streaming",
@@ -939,7 +939,7 @@ describe("WriterGenerationService（真 PG）", () => {
     const harness = createHarness(seed, {
       afterContextSnapshot: () =>
         withTenantTransaction(seed.ctx, async (db) => {
-          const changed = await db.chapters.transitionWriterState({
+          const changed = await db.chapters.transitionChapterState({
             chapterId: seed.chapterId,
             fromStatus: "BACKLOG",
             fromDraftSubstate: null,

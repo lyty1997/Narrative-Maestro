@@ -69,6 +69,7 @@ import {
   DirectorMainTurnLeaseUnavailableError
 } from "./director-main-turn-lease.ts";
 import { computeRequestHash } from "./request-hash.ts";
+import type { GatewayAttemptEvidence } from "./llm-gateway-evidence.ts";
 import type { ToolRegistry } from "./tool-registry.ts";
 
 const DIRECTOR_TASK_KIND = "director_inspiration" as const;
@@ -194,15 +195,11 @@ export type DirectorGatewayStreamEvent =
 
 export interface DirectorGatewayStreamResult {
   readonly content: string;
-  readonly finalCallId: UUIDv7;
+  readonly finalAttempt: GatewayAttemptEvidence;
   readonly usageEventIds: readonly UUIDv7[];
 }
 
-export interface DirectorGatewayFailureAttempt {
-  readonly callId: UUIDv7;
-  readonly attemptNo: number;
-  readonly retryCount: number;
-}
+export type DirectorGatewayFailureAttempt = GatewayAttemptEvidence;
 
 export interface DirectorLlmGatewayPort {
   planCall(input: { readonly taskKind: DirectorGatewayTaskKind }): DirectorGatewayBudgetPlan;
@@ -1508,7 +1505,7 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
               false,
               {},
               gatewayResult.usageEventIds,
-              null
+              gatewayResult.finalAttempt
             );
           }
           const postgresContent = PostgresTextSchema.safeParse(aggregatedContent);
@@ -1518,12 +1515,12 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
               false,
               {},
               gatewayResult.usageEventIds,
-              null,
+              gatewayResult.finalAttempt,
               postgresContent.error
             );
           }
           const completionEvidence: DirectorGatewayCompletionEvidence = {
-            finalCallId: gatewayResult.finalCallId,
+            finalCallId: gatewayResult.finalAttempt.callId,
             usageEventIds: gatewayResult.usageEventIds,
             totalChunks: contentChunks.length
           };

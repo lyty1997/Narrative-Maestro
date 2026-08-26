@@ -58,15 +58,17 @@ interface ReviewerSeed {
 }
 
 interface FakeGatewayOptions {
-  readonly output?: (chapterId: string) => unknown;
+  readonly output?: (chapterId: string, callNo: number, messages: readonly LlmMessage[]) => unknown;
   readonly rawContent?: string;
   readonly failWithContentFilter?: boolean;
   readonly successfulAttemptNo?: 1 | 2;
+  readonly inputBudgetTokens?: number;
 }
 
 interface FakeGateway extends ReviewerLlmGatewayPort {
   readonly calls: number;
   readonly messages: readonly LlmMessage[];
+  readonly messageBatches: readonly (readonly LlmMessage[])[];
 }
 
 interface GitFileFixture {
@@ -373,6 +375,7 @@ function firstOutputEvidence(output: ReturnType<typeof validOutput>) {
 function createFakeGateway(options: Readonly<FakeGatewayOptions> = {}): FakeGateway {
   let calls = 0;
   let messages: readonly LlmMessage[] = [];
+  const messageBatches: (readonly LlmMessage[])[] = [];
   return {
     get calls() {
       return calls;
@@ -380,15 +383,19 @@ function createFakeGateway(options: Readonly<FakeGatewayOptions> = {}): FakeGate
     get messages() {
       return messages;
     },
+    get messageBatches() {
+      return messageBatches;
+    },
     planCall: () => ({
       model: MODEL,
-      inputBudgetTokens: 16_000,
+      inputBudgetTokens: options.inputBudgetTokens ?? 16_000,
       maxOutputTokens: 4_000,
       contextWindowTokens: 32_000
     }),
     async callStream(meterContext, request, observer, callOptions) {
       calls += 1;
       messages = request.messages;
+      messageBatches.push(request.messages);
       callOptions.executionSignal.throwIfAborted();
       const callId = createUuidV7();
       if (options.failWithContentFilter === true) {
@@ -425,7 +432,9 @@ function createFakeGateway(options: Readonly<FakeGatewayOptions> = {}): FakeGate
           retryCount: 0
         });
       }
-      const selected = options.output?.(meterContext.chapterId) ?? validOutput(meterContext.chapterId);
+      const selected =
+        options.output?.(meterContext.chapterId, calls, request.messages) ??
+        validOutput(meterContext.chapterId);
       const content = options.rawContent ?? JSON.stringify(selected);
       const usageEventIds: UUIDv7[] = [];
       const successfulAttemptNo = options.successfulAttemptNo ?? 1;
@@ -638,6 +647,119 @@ async function evidence(seed: Readonly<ReviewerSeed>, taskId: UUIDv7, traceId?: 
 }
 
 describe("ReviewerService textual 真 PG 纵切", () => {
+  it("空正文走显式可审核输入并生成可决策报告，不冻结 system.unknown", async () => {
+    const seed = await seedReviewer();
+    const harness = createHarness({
+      gitFiles: [
+        {
+          repoPath: `repos/${seed.projectId}`,
+          path: "chapters/v01/ch001.md",
+          ref: seed.gitRef,
+          content: " \r\n\t "
+        }
+      ],
+      output: () => ({
+        conclusion: "must_revise",
+        overall_recommendation: "rewrite_chapter",
+        issues: []
+      })
+    });
+
+    try {
+      const outcome = await harness.service.review(
+        seed.ctx,
+        requestContext(),
+        command(seed),
+        commandContext()
+      );
+
+      expect(outcome.replayed).toBe(false);
+      if (outcome.replayed) throw new Error("空正文首次审核不应 replay");
+      expect(outcome.result).toMatchObject({ conclusion: "must_revise", issues: [] });
+      expect(harness.gateway.messages.at(-1)?.content).toContain("body_status=empty");
+      const stored = await evidence(seed, harness.taskId);
+      expect(stored.chapter).toMatchObject({ status: "USER_REVIEW", revision: 8 });
+      expect(stored.report).toMatchObject({ conclusion: "must_revise", issues: [] });
+      expect(stored.taskEvents.map((event) => event.kind)).toEqual(
+        expect.arrayContaining(["agent.task_started", "llm.stream_completed", "agent.task_completed"])
+      );
+    } finally {
+      await harness.service.close();
+    }
+  });
+
+  it("500k 合法正文跨多次预算切片完整覆盖后合并报告与 usage", async () => {
+    const seed = await seedReviewer();
+    const body = "长".repeat(500_000);
+    const harness = createHarness({
+      inputBudgetTokens: 16_000,
+      gitFiles: [
+        {
+          repoPath: `repos/${seed.projectId}`,
+          path: "chapters/v01/ch001.md",
+          ref: seed.gitRef,
+          content: body
+        }
+      ],
+      output: (chapterId, callNo) => ({
+        conclusion: "pass",
+        overall_recommendation: "continue",
+        issues: [
+          {
+            dimension: "style",
+            severity: "normal",
+            summary: `切片 ${String(callNo)} 的局部风格记录。`,
+            evidence_refs: [{ kind: "chapter_paragraph", chapter_id: chapterId, paragraph_range: [1, 1] }],
+            reasoning_summary: "仅依据本次可见的同一长段落片段。",
+            suggestion: "保持当前处理。",
+            blocks_next_chapter: false
+          }
+        ]
+      })
+    });
+
+    try {
+      const outcome = await harness.service.review(
+        seed.ctx,
+        requestContext(),
+        command(seed),
+        commandContext()
+      );
+
+      expect(outcome.replayed).toBe(false);
+      if (outcome.replayed) throw new Error("超预算正文首次审核不应 replay");
+      expect(harness.gateway.calls).toBeGreaterThan(1);
+      const scopes = harness.gateway.messageBatches.map((messages) => {
+        const current = messages.find((message) => message.content.includes(`chapter_id=${seed.chapterId}`));
+        const match = current?.content.match(/\[chars (\d+)-(\d+)\]/u);
+        if (match?.[1] === undefined || match[2] === undefined) {
+          throw new Error("Reviewer 长段落切片缺少字符范围");
+        }
+        return { start: Number(match[1]), end: Number(match[2]) };
+      });
+      expect(scopes[0]?.start).toBe(1);
+      for (let index = 1; index < scopes.length; index += 1) {
+        expect(scopes[index]?.start).toBe((scopes[index - 1]?.end ?? 0) + 1);
+      }
+      expect(scopes.at(-1)?.end).toBe(body.length);
+      expect(harness.gitReads).toHaveLength(harness.gateway.calls);
+      expect(harness.gitReads.every((read) => read.ref === seed.gitRef)).toBe(true);
+
+      const stored = await evidence(seed, harness.taskId);
+      expect(stored.chapter).toMatchObject({ status: "USER_REVIEW", revision: 8 });
+      expect(stored.report?.issues).toHaveLength(harness.gateway.calls);
+      expect(stored.usage).toHaveLength(harness.gateway.calls);
+      expect(stored.taskEvents.find((event) => event.kind === "llm.stream_completed")?.payload).toMatchObject(
+        {
+          total_chunks: harness.gateway.calls,
+          usage_event_ids: stored.usage.map((row) => row.id)
+        }
+      );
+    } finally {
+      await harness.service.close();
+    }
+  });
+
   it.each([
     ["pass", "pass"],
     ["proceed_with_issues", "pass"],
@@ -1360,7 +1482,7 @@ describe("ReviewerService textual 真 PG 纵切", () => {
                       ),
                       lockChapterRevision: db.chapters.lockChapterRevision.bind(db.chapters),
                       revertGitRef: db.chapters.revertGitRef.bind(db.chapters),
-                      transitionWriterState: db.chapters.transitionWriterState.bind(db.chapters)
+                      transitionChapterState: db.chapters.transitionChapterState.bind(db.chapters)
                     }
                   }
                 : {}),

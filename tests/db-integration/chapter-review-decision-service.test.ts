@@ -33,7 +33,12 @@ import type {
   WithTenantTransaction
 } from "@narrative-maestro/core";
 import { createUuidV7 } from "@narrative-maestro/shared";
-import type { ChapterStatus, InternalReviewConclusion, ReviewDecision } from "@narrative-maestro/shared";
+import type {
+  ChapterStatus,
+  DraftSubstate,
+  InternalReviewConclusion,
+  ReviewDecision
+} from "@narrative-maestro/shared";
 
 import {
   chapterDetailToResource,
@@ -55,6 +60,7 @@ interface DecisionSeed {
 interface DecisionSeedOptions {
   readonly ctx?: TenantContext;
   readonly status?: ChapterStatus;
+  readonly draftSubstate?: DraftSubstate;
   readonly chapterRevision?: number;
   readonly gitRef?: string;
   readonly conclusion?: InternalReviewConclusion;
@@ -234,6 +240,7 @@ async function seedDecision(options: Readonly<DecisionSeedOptions> = {}): Promis
   await client.system`
     update chapters
     set status = ${options.status ?? "USER_REVIEW"},
+        draft_substate = ${options.draftSubstate === undefined ? "done" : options.draftSubstate},
         git_ref = ${gitRef},
         revision = ${chapterRevision},
         updated_at = now()
@@ -311,14 +318,23 @@ describe("ChapterService 用户审核决策真 PG 纵切", () => {
       const rc = requestContext();
       const cc = commandContext();
       const outcome = await service.createReviewDecision(seed.ctx, rc, decisionCommand(seed, decision), cc);
+      const expectedDraftSubstate = decision === "REVISING" ? null : "done";
 
       expect(outcome.replayed).toBe(false);
       if (outcome.replayed) throw new Error("首次用户决策不应 replay");
-      expect(outcome.result.chapter).toMatchObject({ status: decision, revision: seed.chapterRevision + 1 });
+      expect(outcome.result.chapter).toMatchObject({
+        status: decision,
+        draftSubstate: expectedDraftSubstate,
+        revision: seed.chapterRevision + 1
+      });
       expect(outcome.result.latestReview.id).toBe(seed.report.id);
 
       const stored = await readEvidence(seed);
-      expect(stored.chapter).toMatchObject({ status: decision, revision: seed.chapterRevision + 1 });
+      expect(stored.chapter).toMatchObject({
+        status: decision,
+        draftSubstate: expectedDraftSubstate,
+        revision: seed.chapterRevision + 1
+      });
       expect(stored.report).toMatchObject({ id: seed.report.id, conclusion: "must_rollback" });
       const expectedKinds =
         decision === "APPROVED"

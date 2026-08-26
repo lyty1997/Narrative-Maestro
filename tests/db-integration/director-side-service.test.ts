@@ -303,7 +303,11 @@ function gateway(seed: Readonly<Seed>, options: Readonly<GatewayOptions> = {}): 
           cause
         );
       }
-      return { content, finalCallId: callId, usageEventIds: [usage.id] };
+      return {
+        content,
+        finalAttempt: { callId, attemptNo: 1, retryCount: 0 },
+        usageEventIds: [usage.id]
+      };
     }
   };
 }
@@ -554,7 +558,7 @@ describe("DirectorSideService（真 PG + Valkey）", () => {
     expect(JSON.stringify(events.map((event) => event.payload))).not.toContain("第一阶段目标具体是什么意思");
     expect(JSON.stringify(events.map((event) => event.payload))).not.toContain("workflow.transition");
 
-    await h.side.closeThread(seed.ctx, seed.projectId, sideThreadId);
+    await h.side.closeThread(seed.ctx, requestContext(), seed.projectId, sideThreadId);
     await h.side.close();
     await h.main.close();
     await h.sideLease.close();
@@ -615,7 +619,7 @@ describe("DirectorSideService（真 PG + Valkey）", () => {
     const completed = await first;
     expect(completed.sideThreadRevision).toBe(1);
 
-    await h.side.closeThread(seed.ctx, seed.projectId, sideThreadId);
+    await h.side.closeThread(seed.ctx, requestContext(), seed.projectId, sideThreadId);
     await expect(
       h.side.createThread(seed.ctx, {
         projectId: seed.projectId,
@@ -820,7 +824,7 @@ describe("DirectorSideService（真 PG + Valkey）", () => {
     });
     expect(JSON.stringify(safetyEvents)).not.toContain("禁用词");
     expect(JSON.stringify(safetyEvents)).not.toContain("positions");
-    await h.side.closeThread(seed.ctx, seed.projectId, sideThreadId);
+    await h.side.closeThread(seed.ctx, requestContext(), seed.projectId, sideThreadId);
     await expect(
       withTenantTransaction(seed.ctx, (db) => db.eventStore.list({ streamId: safetyStreamId, limit: 10 }))
     ).resolves.toHaveLength(1);
@@ -912,7 +916,7 @@ describe("DirectorSideService（真 PG + Valkey）", () => {
     expect(secondEvents.find((event) => event.kind === "agent.task_started")?.payload).toMatchObject({
       invocation: { attempt_no: 2 }
     });
-    await h.side.closeThread(seed.ctx, seed.projectId, sideThreadId);
+    await h.side.closeThread(seed.ctx, requestContext(), seed.projectId, sideThreadId);
     await h.side.close();
     await h.main.close();
     await h.sideLease.close();
@@ -1010,7 +1014,7 @@ describe("DirectorSideService（真 PG + Valkey）", () => {
     );
     expect(events.map((event) => event.kind)).not.toContain("agent.task_completed");
     expect(JSON.stringify(events.map((event) => event.payload))).not.toContain("敏感输出");
-    await h.side.closeThread(seed.ctx, seed.projectId, sideThreadId);
+    await h.side.closeThread(seed.ctx, requestContext(), seed.projectId, sideThreadId);
     await h.side.close();
     await h.main.close();
     await h.sideLease.close();
@@ -1048,7 +1052,7 @@ describe("DirectorSideService（真 PG + Valkey）", () => {
     const active = await h.side.getThread(seed.ctx, requestContext(), seed.projectId, sideThreadId);
     const taskId = active.activeTurn?.taskId;
     if (taskId === undefined) throw new Error("活跃 task 应可对账");
-    await h.side.closeThread(seed.ctx, seed.projectId, sideThreadId);
+    await h.side.closeThread(seed.ctx, requestContext(), seed.projectId, sideThreadId);
     await expect(pending).rejects.toMatchObject({ code: "director.side_thread_not_found" });
     await expect(
       h.side.getThread(seed.ctx, requestContext(), seed.projectId, sideThreadId)

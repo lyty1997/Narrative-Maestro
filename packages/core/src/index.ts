@@ -35,6 +35,7 @@ export * from "./errors.ts";
 export * from "./services/request-hash.ts";
 export * from "./services/content-hash.ts";
 export * from "./services/content-safety-service.ts";
+export * from "./services/llm-gateway-evidence.ts";
 export * from "./services/context-orchestrator.ts";
 export * from "./services/director-context-source.ts";
 export * from "./services/director-side-anchor-reader.ts";

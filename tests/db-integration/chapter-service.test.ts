@@ -1508,7 +1508,7 @@ describe("A.08 ChapterService 真 PG", () => {
           clearPublishedDraftIfCurrent: db.chapters.clearPublishedDraftIfCurrent.bind(db.chapters),
           lockChapterRevision: db.chapters.lockChapterRevision.bind(db.chapters),
           revertGitRef: db.chapters.revertGitRef.bind(db.chapters),
-          transitionWriterState: db.chapters.transitionWriterState.bind(db.chapters)
+          transitionChapterState: db.chapters.transitionChapterState.bind(db.chapters)
         };
         return fn({ ...db, chapters });
       });
@@ -2832,7 +2832,7 @@ describe("#27 复核补测：chapter / version 列表游标错误路径 → requ
             clearPublishedDraftIfCurrent: db.chapters.clearPublishedDraftIfCurrent.bind(db.chapters),
             lockChapterRevision: db.chapters.lockChapterRevision.bind(db.chapters),
             revertGitRef: db.chapters.revertGitRef.bind(db.chapters),
-            transitionWriterState: db.chapters.transitionWriterState.bind(db.chapters)
+            transitionChapterState: db.chapters.transitionChapterState.bind(db.chapters)
           };
           return fn({ ...db, chapters });
         });

@@ -1,7 +1,7 @@
 /**
  * 作者：lyty1997（Vincent-lu）
  * GitHub：https://github.com/lyty1997
- * 文件摘要：验证 Reviewer textual 上下文的冻结快照、段落证据与整章预算裁剪。
+ * 文件摘要：验证 Reviewer textual 上下文的冻结快照、空正文、段落证据与预算内连续切片。
  */
 
 import { describe, expect, it } from "vitest";
@@ -156,6 +156,17 @@ describe("ContextOrchestrator Reviewer textual", () => {
         [IDS.current]: 2,
         [IDS.recent1]: 1,
         [IDS.recent2]: 2
+      },
+      evidenceParagraphRanges: {
+        [IDS.current]: [[1, 2]],
+        [IDS.recent1]: [[1, 1]],
+        [IDS.recent2]: [[1, 2]]
+      },
+      currentChapterSlice: {
+        totalParagraphs: 2,
+        firstParagraph: 1,
+        lastParagraph: 2,
+        nextCursor: null
       }
     });
     expect(assembled.metadata.itemsUnavailable).toEqual([
@@ -169,7 +180,7 @@ describe("ContextOrchestrator Reviewer textual", () => {
     expect(assembled.metadata.totalTokensUsed).toBeLessThanOrEqual(100_000);
   });
 
-  it("预算不足时整章丢弃最近章，但当前审核章不可截断或丢弃", async () => {
+  it("预算不足时整章丢弃最近章，当前章完整可容纳时不切片", async () => {
     const requiredOnly = await orchestrator(sources({ recentChapters: [] })).assemble(CTX, request());
     const assembled = await orchestrator(sources()).assemble(
       CTX,
@@ -181,7 +192,62 @@ describe("ContextOrchestrator Reviewer textual", () => {
     expect(assembled.metadata.itemsDropped).toHaveLength(2);
     expect(assembled.metadata.itemsDropped.every((item) => item.startsWith("recent_chapters:"))).toBe(true);
     expect(assembled.metadata.sourceSnapshot).toMatchObject({
-      evidenceParagraphCounts: { [IDS.current]: 2 }
+      evidenceParagraphCounts: { [IDS.current]: 2 },
+      currentChapterSlice: { nextCursor: null }
+    });
+  });
+
+  it("空白当前正文以显式 empty 输入参与审核，不伪装成来源契约损坏", async () => {
+    const complete = sources({ recentChapters: [] });
+    const current = complete.currentChapter;
+    if (current === null) throw new Error("Reviewer 测试来源不完整");
+
+    const assembled = await orchestrator(
+      sources({ currentChapter: { ...current, content: " \r\n\t " }, recentChapters: [] })
+    ).assemble(CTX, request());
+
+    expect(assembled.messages.at(-1)?.content).toContain("body_status=empty");
+    expect(assembled.metadata.sourceSnapshot).toMatchObject({
+      evidenceParagraphCounts: { [IDS.current]: 0 },
+      evidenceParagraphRanges: { [IDS.current]: [] },
+      currentChapterSlice: {
+        totalParagraphs: 0,
+        firstParagraph: null,
+        lastParagraph: null,
+        nextCursor: null
+      }
+    });
+  });
+
+  it("超预算当前章按字符连续切片，每片都不超预算且 cursor 严格前进", async () => {
+    const complete = sources({ recentChapters: [] });
+    const current = complete.currentChapter;
+    if (current === null) throw new Error("Reviewer 测试来源不完整");
+    const largeSources = sources({
+      currentChapter: { ...current, content: "长".repeat(100_000) },
+      recentChapters: []
+    });
+    const first = await orchestrator(largeSources).assemble(CTX, request({ inputBudgetTokens: 1_000 }));
+    if (first.metadata.sourceSnapshot.kind !== "reviewer_textual") {
+      throw new Error("Reviewer source snapshot 判别错误");
+    }
+    const firstCursor = first.metadata.sourceSnapshot.currentChapterSlice.nextCursor;
+    expect(first.metadata.totalTokensUsed).toBeLessThanOrEqual(1_000);
+    expect(firstCursor).not.toBeNull();
+    if (firstCursor === null) throw new Error("超预算正文应产生 continuation cursor");
+
+    const second = await orchestrator(largeSources).assemble(
+      CTX,
+      request({ inputBudgetTokens: 1_000, reviewerTextualCursor: firstCursor })
+    );
+    if (second.metadata.sourceSnapshot.kind !== "reviewer_textual") {
+      throw new Error("Reviewer source snapshot 判别错误");
+    }
+    const secondCursor = second.metadata.sourceSnapshot.currentChapterSlice.nextCursor;
+    expect(second.metadata.totalTokensUsed).toBeLessThanOrEqual(1_000);
+    expect(secondCursor?.charOffset ?? Number.MAX_SAFE_INTEGER).toBeGreaterThan(firstCursor.charOffset);
+    expect(second.metadata.sourceSnapshot.evidenceParagraphRanges).toEqual({
+      [IDS.current]: [[1, 1]]
     });
   });
 

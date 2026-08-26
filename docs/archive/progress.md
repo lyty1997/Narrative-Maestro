@@ -4167,3 +4167,26 @@ production build 与 `NODE_ENV=development pnpm test:runtime` smoke（API 12 / 0
 确定性 mock tracker；#72 仍保持开启，M1.A / C / D 未完成项、#17 / #38 真 provider / quota 门禁以及
 #134 / #138 后续范围均未被本次验收提前宣称完成。目标分支提交与 CI 证据将回填 #127 关闭评论并同步
 #72。
+
+### 2026-08-26 | Reviewer 恢复性、REVISING 复合状态与 Director 终态证据复核
+
+**复核与复发判断**：review 的 5 条评论均属实。`USER_REVIEW → REVISING` 只更新 status，确实会把正常 Writer 链留下的
+`draft_substate=done` 带入 REVISING，使下一次 Writer claim 固定失败；Reviewer 又把公开契约允许的空正文当成 adapter 损坏，
+并把最长 500k 的当前章作为单次 16k/80k 预算内不可切 required item。Director side DELETE 会绕过 POST/GET 已有的 orphan
+abandon，主/旁路 Director 的 success DTO 则只保留 call ID，使第 2 次物理 attempt 成功后的 post-call 协议错误退回 attempt 0。
+其中三类是已出现模式的复发：Writer recent 空正文已在 2026-08-20 修过，Writer/Reviewer 完整 attempt 身份分别在
+2026-08-21 与 2026-08-26 修过，side orphan 恢复也已在 POST/GET 收口；新增 Agent/访问路径复制了局部实现，却没有继承完整不变量。
+
+**根因修复**：章节 Repository 的复合 CAS 从 Writer 专名提升为通用 `transitionChapterState`，审核决策进入 REVISING 时在同一
+revision/git-ref fence 内把子状态归一化为 null。Reviewer Context 对空正文输出无伪段落的 `body_status=empty`，并以段落号 +
+字符 offset cursor 将超预算正文切成连续、无重叠、完整覆盖的多次 Gateway 调用；每片只允许引用本片可见 evidence range，服务
+合并全部输出、usage 与最终 completion 后才推进 USER_REVIEW。各 Agent 的 attempt 身份抽成共用类型，Director success 端口改为
+携带完整 `finalAttempt`，主/旁路 post-call 错误直接沿用。Side GET 与 DELETE 共用 `loadThreadWithOrphanRecovery`，统一执行 durable
+terminal → Valkey abandon CAS → 最终删除的顺序。可复用护栏同步写入 `known-issues.md`，避免以后按 Agent 或 HTTP method 再次漏接。
+
+**验证**：TypeScript typecheck 通过；Reviewer Context + Director side 定向 unit 2 files / 29 tests、Reviewer/章节决策/
+Director 与全套真 PostgreSQL/Gitea 20 files / 295 tests、Review/Director side API 定向 2 files / 22 tests 通过。500k 单段正文
+回归真实执行多次预算内调用，逐片字符范围首尾相接到第 500000 字，最终报告、全部 usage 与单一 task completion 一致；空正文成功
+生成可决策报告；第 2 attempt 的 NUL/protocol error 均回读到 call_id/attempt_no=2/retry_count=1。完整 `pnpm verify` 全绿，
+包含 35 份文档引用、裸 NUL、Prettier、TypeScript、ESLint 与 49 files / 590 tests，另有既有 1 file / 1 test skipped；
+`git diff --check` 通过。

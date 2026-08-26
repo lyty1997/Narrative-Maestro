@@ -23,7 +23,7 @@ import type {
   ChapterRepository,
   ChapterRevertInput,
   ChapterStatusTransition,
-  ChapterWriterStateTransition,
+  ChapterStateTransition,
   ClearPublishedDraftIfCurrentInput,
   DraftSaveInput,
   DraftSaveResult,
@@ -307,7 +307,7 @@ export class PgChapterRepository implements ChapterRepository {
     return rows[0] ?? null;
   }
 
-  async transitionWriterState(input: ChapterWriterStateTransition): Promise<ChapterRecord | null> {
+  async transitionChapterState(input: ChapterStateTransition): Promise<ChapterRecord | null> {
     const fromSubstate =
       input.fromDraftSubstate === null
         ? isNull(chapters.draftSubstate)

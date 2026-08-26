@@ -55,6 +55,7 @@ import type { GetFileResult, GitContentStore } from "./git-content-store.ts";
 import { GitContentConflictError } from "./git-content-store.ts";
 import type { GitHistoryReader } from "./git-history-reader.ts";
 import { computeRequestHash } from "./request-hash.ts";
+import type { GatewayAttemptEvidence } from "./llm-gateway-evidence.ts";
 
 const WRITER_IDEMPOTENCY_TTL_MS = 60 * 60 * 1_000;
 const WRITER_BRANCH = "main";
@@ -144,11 +145,7 @@ export interface WriterGatewayStreamResult {
   readonly usageEventIds: readonly UUIDv7[];
 }
 
-export interface WriterGatewayFailureAttempt {
-  readonly callId: UUIDv7;
-  readonly attemptNo: number;
-  readonly retryCount: number;
-}
+export type WriterGatewayFailureAttempt = GatewayAttemptEvidence;
 
 /** core 只依赖这条窄端口；apps/api 组合根负责把 packages/llm 的具体 Gateway 适配进来。 */
 export interface WriterLlmGatewayPort {
@@ -1201,7 +1198,7 @@ export function createWriterGenerationService(
                 message: "DRAFTING.streaming 缺少可审计 task_id，禁止猜测 orphan 所有权"
               });
             }
-            const paused = await tx.chapters.transitionWriterState({
+            const paused = await tx.chapters.transitionChapterState({
               chapterId: current.id,
               fromStatus: "DRAFTING",
               fromDraftSubstate: "streaming",
@@ -1247,7 +1244,7 @@ export function createWriterGenerationService(
               }
             });
           }
-          const streaming = await tx.chapters.transitionWriterState({
+          const streaming = await tx.chapters.transitionChapterState({
             chapterId: current.id,
             fromStatus: current.status,
             fromDraftSubstate: current.draftSubstate,
@@ -1302,7 +1299,7 @@ export function createWriterGenerationService(
     const current = await tx.chapters.findChapterById(state.chapterId);
     if (current === null) throw new DomainError("chapter.not_found");
     if (current.status === "DRAFTING" && current.draftSubstate === "paused") return;
-    const paused = await tx.chapters.transitionWriterState({
+    const paused = await tx.chapters.transitionChapterState({
       chapterId: state.chapterId,
       fromStatus: "DRAFTING",
       fromDraftSubstate: "streaming",
@@ -1432,7 +1429,7 @@ export function createWriterGenerationService(
   ): Promise<Extract<WriterTerminalOutcome, { completionStatus: "succeeded" }>> => {
     const current = await tx.chapters.findChapterById(command.chapterId);
     if (current === null) throw new DomainError("chapter.not_found");
-    const done = await tx.chapters.transitionWriterState({
+    const done = await tx.chapters.transitionChapterState({
       chapterId: command.chapterId,
       fromStatus: "DRAFTING",
       fromDraftSubstate: "streaming",
@@ -1538,7 +1535,7 @@ export function createWriterGenerationService(
       traceId: requestContext.traceId
     });
 
-    const reviewing = await tx.chapters.transitionWriterState({
+    const reviewing = await tx.chapters.transitionChapterState({
       chapterId: command.chapterId,
       fromStatus: "DRAFTING",
       fromDraftSubstate: "done",
