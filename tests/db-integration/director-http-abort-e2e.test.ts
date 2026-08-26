@@ -1,7 +1,7 @@
 /**
  * 作者：lyty1997（Vincent-lu）
  * GitHub：https://github.com/lyty1997
- * 文件摘要：以真实 DirectorService + PostgreSQL 验证 HTTP 客户端断开不会取消主会话 turn。
+ * 文件摘要：以真实 DirectorService + PostgreSQL 验证 Hono Request abort 不会取消主会话 turn。
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -389,7 +389,7 @@ async function waitForItemCount<T>(
 }
 
 describe("Director HTTP abort（真 PG）", () => {
-  it("客户端断开只脱离 waiter；后台完成后 GET/replay 消息、usage 与事件精确一次", async () => {
+  it("Request abort 不传播到 provider；后台完成后 GET/replay 消息、usage 与事件精确一次", async () => {
     const seed = await seedDirector();
     const controlledGateway = createControlledGateway(seed);
     const service = createService(seed, controlledGateway.port);

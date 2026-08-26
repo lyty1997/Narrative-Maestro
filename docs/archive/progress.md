@@ -4148,9 +4148,9 @@ Director 已自动编排 Writer / Reviewer。
 **并发、断开与隔离边界**：真 PostgreSQL 用例证明 provider 悬挂时 same-key 只返回
 `request.idempotency_in_progress` 且无第二次 lease / provider / message，different-key 与 stage 争用同一主租约，
 turn 收敛后显式推进与迟到重放不双写；旧 holder / anchor 前进由 PG CAS fence，TTL owner 由真 Valkey
-CAS 用例证明。新增 abort 链在 Hono `Request` 中断开初始 waiter，provider execution signal 不被连带取消，
+CAS 用例证明。新增 abort 链在 Hono `Request` 上模拟 abort，证明 provider execution signal 不被传播取消，
 独立 GET 有界轮询最终取得唯一消息对且 same-key replay 一致；该证据边界是 Hono Request abort，不冒充
-真实 TCP socket 断连。#137 已独立证明 side 与 main 在 PG / Valkey 并发下隔离。
+真实 waiter detach 或 TCP socket 断连。#137 已独立证明 side 与 main 在 PG / Valkey 并发下隔离。
 
 **根因与身份边界**：本次没有发现新的生产状态机或实现缺陷，反复补的是 tracker 证据口径，不是在生产
 代码上缝缝补补。叶子 Issue 分层关闭后，父节点没有恢复整体组合视角，且早期关闭证据对 stage /
