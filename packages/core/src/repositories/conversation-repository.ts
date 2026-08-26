@@ -90,7 +90,7 @@ export interface ConversationRepository {
   appendDirectorMessageIfCurrent(
     input: ConversationDirectorMessageAppend
   ): Promise<ConversationDirectorAppendResult>;
-  hasSuccessfulPair(conversationId: ConversationId): Promise<boolean>;
+  hasSuccessfulPair(projectId: ProjectId, conversationId: ConversationId): Promise<boolean>;
   /** 锁定 project/main conversation，复核成功消息对后只执行 INSPIRATION → OUTLINE。 */
   advanceProjectStage(input: {
     readonly projectId: ProjectId;

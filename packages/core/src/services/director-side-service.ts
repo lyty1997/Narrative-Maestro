@@ -251,7 +251,7 @@ function classifyFailure(error: unknown): ClassifiedFailure {
   return { final: false, snapshot: { errorCode: "system.unknown", params: {} } };
 }
 
-function throwFrozenFailure(failure: Readonly<DirectorSideFailureSnapshot>): never {
+function parseFrozenContentSafetyFailure(failure: Readonly<DirectorSideFailureSnapshot>) {
   if (failure.errorCode === "content_safety.blocked") {
     const parsed = ContentSafetyBlockedFailureBodySchema.safeParse({
       error_code: failure.errorCode,
@@ -268,11 +268,7 @@ function throwFrozenFailure(failure: Readonly<DirectorSideFailureSnapshot>): nev
         parsed.success ? undefined : parsed.error
       );
     }
-    throw new ContentSafetyDomainError(
-      parsed.data.params.source,
-      parsed.data.blocked_terms,
-      parsed.data.error_code
-    );
+    return parsed.data;
   }
   if (
     failure.errorCode === "content_safety.revert_blocked" ||
@@ -281,7 +277,22 @@ function throwFrozenFailure(failure: Readonly<DirectorSideFailureSnapshot>): nev
   ) {
     throw new DirectorSideStoreContractError("Director side 冻结错误体的内容安全判别字段不一致");
   }
+  return null;
+}
+
+function throwFrozenFailure(failure: Readonly<DirectorSideFailureSnapshot>): never {
+  const blocked = parseFrozenContentSafetyFailure(failure);
+  if (blocked !== null) {
+    throw new ContentSafetyDomainError(blocked.params.source, blocked.blocked_terms, blocked.error_code);
+  }
   throw new DomainError(failure.errorCode, { params: failure.params });
+}
+
+function frozenInputBlockedTerms(
+  failure: Readonly<DirectorSideFailureSnapshot>
+): readonly ContentSafetyBlockedTerm[] | null {
+  const blocked = parseFrozenContentSafetyFailure(failure);
+  return blocked?.params.source === "chat_input" ? blocked.blocked_terms : null;
 }
 
 function surfaceFailure(error: unknown): DomainError {
@@ -520,6 +531,9 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
     for (let pass = 0; pass < 2; pass += 1) {
       executionSignal?.throwIfAborted();
       const inspected = await deps.store.inspectOperation(operationIdentity);
+      // Store terminal 是已经生效的 logical result。读到终态后必须先完成其持久证据并原样 replay，
+      // 不能让恰在命令期间到达的 shutdown 把已冻结结果改写为 retryable 503。
+      if (inspected.kind === "failed_final" || inspected.kind === "succeeded") return inspected;
       executionSignal?.throwIfAborted();
       if (inspected.kind !== "orphaned") return inspected;
       const abandoned = await abandonOrphanedAttempt(
@@ -578,8 +592,35 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
       clientMessageId: command.clientMessageId,
       requestHash
     };
+    const replayInspection = async (
+      candidate: Readonly<DirectorSideInspectStoreResult>
+    ): Promise<DirectorSideMessageResult | null> => {
+      if (candidate.kind === "failed_final") {
+        const blockedTerms = frozenInputBlockedTerms(candidate.failure);
+        if (blockedTerms !== null) {
+          await retryConvergence(
+            deps,
+            candidate.thread.hardExpiresAt,
+            "director_side.audit.input_blocked_retry",
+            () =>
+              deps.audit.inputBlocked(
+                ctx,
+                requestContext,
+                {
+                  projectId: command.projectId,
+                  conversationId: baseIdentity.conversationId,
+                  sideThreadId: command.sideThreadId,
+                  clientMessageId: command.clientMessageId
+                },
+                blockedTerms
+              )
+          );
+        }
+      }
+      return inspectionReplay(candidate);
+    };
     let inspected = await inspectWithOrphanRecovery(ctx, requestContext, operationIdentity, shutdownSignal);
-    const replay = inspectionReplay(inspected);
+    const replay = await replayInspection(inspected);
     if (replay !== null) return replay;
 
     if (inspected.kind === "new") {
@@ -590,18 +631,41 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
       );
       shutdownSignal.throwIfAborted();
       if (!safety.ok) {
+        const blockedThread = inspected.thread;
         const blocked = new ContentSafetyDomainError("chat_input", safety.blocked_terms);
-        const frozen = await deps.store.freezeBlocked({
-          ...operationIdentity,
-          failure: classifyFailure(blocked).snapshot,
-          now: now(deps),
-          hardExpiresAt: inspected.thread.hardExpiresAt
-        });
-        shutdownSignal.throwIfAborted();
-        if (frozen.kind === "frozen") throw blocked;
+        const failure = classifyFailure(blocked).snapshot;
+        // 从第一次 EVAL 发出起进入不可取消的收敛段。同一 freeze 本身幂等：若提交后只丢失响应，
+        // 重发会得到 operation_exists；比“失败后只 inspect 一次”更稳健，避免 probe 暂时失败或抢在提交可见前。
+        const frozen = await retryConvergence(
+          deps,
+          blockedThread.hardExpiresAt,
+          "director_side.store.blocked_freeze_retry",
+          () =>
+            deps.store.freezeBlocked({
+              ...operationIdentity,
+              failure,
+              now: now(deps),
+              hardExpiresAt: blockedThread.hardExpiresAt
+            })
+        );
+        if (frozen.kind === "frozen") {
+          // freeze 是 Valkey 终态提交点；从这里开始忽略 shutdown，先把脱敏审计持久化再返回冻结的 422。
+          const frozenReplay = await replayInspection({
+            kind: "failed_final",
+            thread: blockedThread,
+            failure
+          });
+          if (frozenReplay !== null) return frozenReplay;
+          throw new DirectorSideStoreContractError("freeze 已提交，但合成终态未能恢复 frozen failure");
+        }
         if (frozen.kind === "operation_exists") {
-          inspected = await inspectWithOrphanRecovery(ctx, requestContext, operationIdentity, shutdownSignal);
-          const racedReplay = inspectionReplay(inspected);
+          inspected = await retryConvergence(
+            deps,
+            blockedThread.hardExpiresAt,
+            "director_side.store.blocked_freeze_reconciliation",
+            () => inspectWithOrphanRecovery(ctx, requestContext, operationIdentity)
+          );
+          const racedReplay = await replayInspection(inspected);
           if (racedReplay !== null) return racedReplay;
           if (inspected.kind === "new") {
             throw new DirectorSideStoreContractError("freeze 返回 operation_exists，但重读未找到 operation");
@@ -634,7 +698,7 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
       shutdownSignal.throwIfAborted();
       if (begun.kind === "already_succeeded" || begun.kind === "already_failed_final") {
         const raced = await inspectWithOrphanRecovery(ctx, requestContext, operationIdentity, shutdownSignal);
-        const racedReplay = inspectionReplay(raced);
+        const racedReplay = await replayInspection(raced);
         if (racedReplay !== null) return racedReplay;
         throw new DirectorSideStoreContractError(`begin 返回 ${begun.kind}，但 inspect 未恢复终态`);
       }

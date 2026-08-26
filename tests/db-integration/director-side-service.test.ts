@@ -25,6 +25,7 @@ import {
   createValkeyClient,
   loadDbPoolConfigFromEnv,
   loadValkeyConfigFromEnv,
+  sha256Hex,
   type ContentSafetyService,
   type ConversationMessageRecord,
   type DirectorGatewayStreamEvent,
@@ -794,7 +795,35 @@ describe("DirectorSideService（真 PG + Valkey）", () => {
       db.eventStore.list({ kind: "agent.task_started", actorId: seed.ctx.userId, limit: 10 })
     );
     expect(started).toEqual([]);
+    const safetyStreamId = `director_side_blocked:${sideThreadId}:${command.clientMessageId}`;
+    const safetyEvents = await withTenantTransaction(seed.ctx, (db) =>
+      db.eventStore.list({ streamId: safetyStreamId, limit: 10 })
+    );
+    expect(safetyEvents).toHaveLength(1);
+    expect(safetyEvents[0]).toMatchObject({
+      kind: "content_safety.blocked",
+      actorType: "user",
+      actorId: seed.ctx.userId,
+      entityRef: { kind: "conversation", id: seed.conversationId },
+      payload: {
+        source: "chat_input",
+        severity: "warning",
+        blocked_terms_summary: [
+          {
+            term_hash: sha256Hex("禁用词"),
+            category: "test",
+            severity: "warning",
+            occurrence_count: 1
+          }
+        ]
+      }
+    });
+    expect(JSON.stringify(safetyEvents)).not.toContain("禁用词");
+    expect(JSON.stringify(safetyEvents)).not.toContain("positions");
     await h.side.closeThread(seed.ctx, seed.projectId, sideThreadId);
+    await expect(
+      withTenantTransaction(seed.ctx, (db) => db.eventStore.list({ streamId: safetyStreamId, limit: 10 }))
+    ).resolves.toHaveLength(1);
     await h.side.close();
     await h.main.close();
     await h.sideLease.close();

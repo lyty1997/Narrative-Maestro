@@ -52,6 +52,7 @@ interface FakeGatewayOptions {
   readonly output?: (chapterId: string) => unknown;
   readonly rawContent?: string;
   readonly failWithContentFilter?: boolean;
+  readonly successfulAttemptNo?: 1 | 2;
 }
 
 interface FakeGateway extends ReviewerLlmGatewayPort {
@@ -139,6 +140,8 @@ async function seedReviewer(): Promise<ReviewerSeed> {
 }
 
 function validOutput(chapterId: string, conclusion: InternalReviewConclusion = "proceed_with_issues") {
+  const nonBlockingSeverity = conclusion === "pass" ? ("normal" as const) : ("important" as const);
+  const requiresBlocking = conclusion === "must_revise" || conclusion === "must_rollback";
   return {
     conclusion,
     overall_recommendation:
@@ -150,12 +153,12 @@ function validOutput(chapterId: string, conclusion: InternalReviewConclusion = "
     issues: [
       {
         dimension: "style",
-        severity: "important",
+        severity: requiresBlocking ? ("blocking" as const) : nonBlockingSeverity,
         summary: "连续短句削弱了紧张感。",
         evidence_refs: [{ kind: "chapter_paragraph", chapter_id: chapterId, paragraph_range: [1, 2] }],
         reasoning_summary: "两个相邻段落使用了相同节奏。",
         suggestion: "在第二段加入动作细节以改变节奏。",
-        blocks_next_chapter: false
+        blocks_next_chapter: requiresBlocking
       },
       {
         dimension: "character_behavior",
@@ -168,7 +171,7 @@ function validOutput(chapterId: string, conclusion: InternalReviewConclusion = "
       },
       {
         dimension: "consistency_textual",
-        severity: "important",
+        severity: nonBlockingSeverity,
         summary: "钟声方位需要更明确的衔接。",
         evidence_refs: [{ kind: "chapter_paragraph", chapter_id: chapterId, paragraph_range: [2, 3] }],
         reasoning_summary: "旧宅入口与地下声源之间缺少空间过渡。",
@@ -243,6 +246,43 @@ function createFakeGateway(options: Readonly<FakeGatewayOptions> = {}): FakeGate
       }
       const selected = options.output?.(meterContext.chapterId) ?? validOutput(meterContext.chapterId);
       const content = options.rawContent ?? JSON.stringify(selected);
+      const usageEventIds: UUIDv7[] = [];
+      const successfulAttemptNo = options.successfulAttemptNo ?? 1;
+      if (successfulAttemptNo === 2) {
+        const failedUsage = await withTenantTransaction(
+          { tenantId: meterContext.tenantId, userId: meterContext.userId },
+          (db) =>
+            db.usage.appendUsageEvent({
+              tenantId: meterContext.tenantId,
+              userId: meterContext.userId,
+              projectId: meterContext.projectId,
+              chapterId: meterContext.chapterId,
+              callId,
+              taskId: request.taskId,
+              taskKind: request.taskKind,
+              provider: "mock_reviewer",
+              modelRequested: request.model ?? MODEL,
+              modelUsed: request.model ?? MODEL,
+              status: "failed",
+              isByok: false,
+              inputTokens: 30,
+              outputTokens: 0,
+              cacheHitTokens: 0,
+              cacheCreationTokens: 0,
+              costMicrounits: 0,
+              currency: "CNY",
+              traceId: request.traceId,
+              errorCode: "llm.provider_unavailable",
+              periodMonth: "2026-08-01"
+            })
+        );
+        usageEventIds.push(failedUsage.id);
+        await observer.onEvent({
+          type: "usage",
+          attempt: { callId, usageEventId: failedUsage.id }
+        });
+      }
+      const finalCallId = successfulAttemptNo === 1 ? callId : createUuidV7();
       await observer.onEvent({ type: "content", text: content, contentOffset: content.length });
       const usage = await withTenantTransaction(
         { tenantId: meterContext.tenantId, userId: meterContext.userId },
@@ -252,7 +292,7 @@ function createFakeGateway(options: Readonly<FakeGatewayOptions> = {}): FakeGate
             userId: meterContext.userId,
             projectId: meterContext.projectId,
             chapterId: meterContext.chapterId,
-            callId,
+            callId: finalCallId,
             taskId: request.taskId,
             taskKind: request.taskKind,
             provider: "mock_reviewer",
@@ -273,10 +313,19 @@ function createFakeGateway(options: Readonly<FakeGatewayOptions> = {}): FakeGate
       );
       const usageEvent: ReviewerGatewayStreamEvent = {
         type: "usage",
-        attempt: { callId, usageEventId: usage.id }
+        attempt: { callId: finalCallId, usageEventId: usage.id }
       };
       await observer.onEvent(usageEvent);
-      return { content, finalCallId: callId, usageEventIds: [usage.id] };
+      usageEventIds.push(usage.id);
+      return {
+        content,
+        finalAttempt: {
+          callId: finalCallId,
+          attemptNo: successfulAttemptNo,
+          retryCount: successfulAttemptNo - 1
+        },
+        usageEventIds
+      };
     }
   };
 }
@@ -437,7 +486,7 @@ describe("ReviewerService textual 真 PG 纵切", () => {
         round: "textual",
         textual_issue_count: 3,
         structural_issue_count: 0,
-        blocking_issue_count: 0,
+        blocking_issue_count: conclusion === "must_revise" || conclusion === "must_rollback" ? 1 : 0,
         conclusion
       });
       expect(statusChanged?.payload).toEqual({
@@ -607,6 +656,14 @@ describe("ReviewerService textual 真 PG 纵切", () => {
       })
     },
     {
+      label: "pass 结论包含多条 important issue",
+      mutate: (output: ReturnType<typeof validOutput>) => ({
+        ...output,
+        conclusion: "pass",
+        overall_recommendation: "continue"
+      })
+    },
+    {
       label: "blocking issue 未标记 blocks_next_chapter",
       mutate: (output: ReturnType<typeof validOutput>) => ({
         ...output,
@@ -675,6 +732,34 @@ describe("ReviewerService textual 真 PG 纵切", () => {
         stored.taskEvents.toSorted((a, b) => a.streamRevision - b.streamRevision).map((e) => e.kind)
       ).toEqual(["agent.task_started", "llm.error_occurred", "agent.task_failed"]);
       expect(harness.gateway.calls).toBe(1);
+    } finally {
+      await harness.service.close();
+    }
+  });
+
+  it("Gateway 第二次物理 attempt 成功但 schema 失败时保留最终 attempt 身份", async () => {
+    const seed = await seedReviewer();
+    const harness = createHarness({ rawContent: "{not-json", successfulAttemptNo: 2 });
+    try {
+      await expect(
+        harness.service.review(seed.ctx, requestContext(), command(seed), commandContext())
+      ).rejects.toMatchObject({
+        code: "llm.gateway_circuit_tripped",
+        params: { gateway_error_code: "llm.schema_validation_failed" }
+      });
+      const stored = await evidence(seed, harness.taskId);
+      expect(stored.usage).toHaveLength(2);
+      const finalUsage = stored.usage.at(-1);
+      expect(finalUsage?.status).toBe("succeeded");
+      expect(stored.taskEvents.find((event) => event.kind === "llm.error_occurred")?.payload).toEqual({
+        task_id: harness.taskId,
+        call_id: finalUsage?.callId,
+        attempt_no: 2,
+        usage_event_ids: stored.usage.map((row) => row.id),
+        error_kind: "llm.schema_validation_failed",
+        retry_count: 1,
+        usage_available: true
+      });
     } finally {
       await harness.service.close();
     }
@@ -772,6 +857,75 @@ describe("ReviewerService textual 真 PG 纵切", () => {
       }
     }
   );
+
+  it("大量 retry audit 不会挤掉唯一 task_started 并在重试时重复追加", async () => {
+    const seed = await seedReviewer();
+    let serviceTransactions = 0;
+    const injected: WithTenantTransaction = (ctx, fn, options) => {
+      serviceTransactions += 1;
+      if (serviceTransactions !== 3) return withTenantTransaction(ctx, fn, options);
+      return withTenantTransaction(
+        ctx,
+        (db) =>
+          fn({
+            ...db,
+            reviewReports: {
+              insertReport: () => Promise.reject(new Error("injected first final transaction failure")),
+              findReportById: db.reviewReports.findReportById.bind(db.reviewReports),
+              lockReportForReviewDecision: db.reviewReports.lockReportForReviewDecision.bind(
+                db.reviewReports
+              ),
+              findLatestByChapter: db.reviewReports.findLatestByChapter.bind(db.reviewReports),
+              listReportsByChapter: db.reviewReports.listReportsByChapter.bind(db.reviewReports)
+            }
+          }),
+        options
+      );
+    };
+    const harness = createHarness({ withTransaction: injected });
+    const key = commandContext();
+    try {
+      await expect(
+        harness.service.review(seed.ctx, requestContext(), command(seed), key)
+      ).rejects.toMatchObject({ code: "system.unknown", idempotencyFinal: false });
+
+      await withTenantTransaction(seed.ctx, async (db) => {
+        for (let index = 0; index < 256; index += 1) {
+          await db.eventStore.append({
+            tenantId: seed.ctx.tenantId,
+            projectId: seed.projectId,
+            streamId: `agent_task:${harness.taskId}`,
+            kind: "llm.error_occurred",
+            actorType: "reviewer",
+            actorId: seed.ctx.userId,
+            entityRef: { kind: "agent_task", id: harness.taskId },
+            payload: {
+              task_id: harness.taskId,
+              attempt_no: 1,
+              usage_event_ids: [],
+              error_kind: `retry_fixture_${String(index)}`,
+              retry_count: index,
+              usage_available: false
+            }
+          });
+        }
+      });
+
+      const retry = await harness.service.review(seed.ctx, requestContext(), command(seed), key);
+      expect(retry.replayed).toBe(false);
+      const started = await withTenantTransaction(seed.ctx, (db) =>
+        db.eventStore.list({
+          streamId: `agent_task:${harness.taskId}`,
+          kind: "agent.task_started",
+          limit: 10
+        })
+      );
+      expect(started).toHaveLength(1);
+      expect(harness.gateway.calls).toBe(2);
+    } finally {
+      await harness.service.close();
+    }
+  });
 
   it("畸形 JSON 与合法 JSON 的 schema 失败使用同一稳定错误与 terminal audit", async () => {
     const seed = await seedReviewer();

@@ -4027,3 +4027,32 @@ not-found，非最新或 Git 漂移统一 stale，任一事件或幂等终态写
 报告归属与 stale、固定错误优先级、报告共享锁、事件及 idempotency success 故障回滚。完整 PostgreSQL/Gitea 矩阵
 19 files / 285 tests 全绿；`pnpm verify` 通过文档引用、NUL、Prettier、TypeScript、ESLint 与 49 files / 583 tests，另有既有
 1 file / 1 test skipped，API/Web 生产构建通过。提交、推送与远程 CI 仍待后续指令。
+
+### 2026-08-26 | Director side 安全终态、Reviewer 证据与消息查询契约收口
+
+**复核结论**：后续 review 的 6 条评论均属实，无误报。Side L1 blocked 分支只把 422 冻结在 Valkey，既没有持久脱敏
+`content_safety.blocked`，又会在 freeze 已提交后被通用 shutdown checkpoint 改写为 503。Reviewer 成功 Gateway 适配只保留
+`finalCallId`，使第二次物理 attempt 成功后的 schema failure 错记为 attempt 1 / retry 0；报告 refinement 只实现了 blocking
+规则，漏掉相邻的“无 blocking 且多条 important 必须 `proceed_with_issues`”；task lifecycle 与可持续增长的 `llm.*` 过程事件
+共用 newest-256 窗口，唯一 start 可被挤出。Conversation Repository 的接口片段又漏掉 `projectId`，使实现无法满足正文已
+明确的复合索引前缀与 project/conversation 双身份约束。
+
+**根因修复与反复变更取舍**：blocked 输入现在作为完整终态协议处理：第一次 freeze 发出后进入不可取消的幂等收敛段，
+回包丢失时重发同一 Lua，`operation_exists` 后无取消对账；首次与 replay 都按
+`side_thread_id + client_message_id` 独立审计流，以候选 append、stream advisory lock 和事务回滚实现 exactly-once，只留 term
+hash/category/severity/count，且不启动 task/provider。failed-final inspect 带回 thread deadline，使 freeze 与审计之间崩溃可由
+replay 补齐。这里没有撤销此前 operation race、publish 歧义、orphan 或 pre-claim shutdown 修复；那些窗口真实存在，但
+`cb2af42` 把“await 后检查取消”机械延伸过 freeze 提交点，且初版 #137 没把“不启动 task 的 blocked 分支”纳入 durable evidence
+模型。本轮统一为“任何 Store 写一经发出先解歧义；终态先补持久证据，再响应或取消”，不是再删除一行检查。
+
+Reviewer Gateway success result 与失败证据现在共同携带完整 `finalAttempt(callId/attemptNo/retryCount)`；报告 provider 边界和持久
+事实继续复用同一领域 refinement，并补齐 important 计数规则。生命周期读取改为单条查询只取三种 `agent.task_*` kind，以
+`limit=3` 探测超过合法 `start + terminal` 的基数；重复、畸形 payload、task 身份漂移及无 start 的 terminal 全部 fail closed，
+不通过扩大 256 窗口延后故障。`69b5e7d` 的 blocking 修复本身正确，但当时按单条 review 局部实现，漏读同一 merge-rule 段落，
+确属不完整修复；本轮收回领域单一不变量。Conversation 查询则把 `projectId` 从规范接口、TypeScript port、SQL 到 stage caller
+全链补齐，并以跨项目错配反例验证；该处是一次性契约漂移，不是此前补丁反复失效。
+
+**本地验收证据**：定向 unit 2 files / 35 tests、完整 PostgreSQL/Gitea 19 files / 288 tests、真实 Valkey 3 files / 19 tests
+通过；`pnpm verify` 全绿，含 35 份文档引用、NUL、Prettier、TypeScript、ESLint 与 49 files / 587 tests，另有既有
+1 file / 1 test skipped；API production typecheck build 与 `git diff --check` 通过。首次沙箱内 DB/Gitea 连接及 `check:nul`
+分别因 localhost / `spawnSync git` EPERM 无法执行，按失败处理规则在获准环境完整复跑后取得上述绿色结果。当前修复尚未提交。

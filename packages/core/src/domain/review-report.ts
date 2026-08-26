@@ -146,15 +146,20 @@ export function refineReviewReportSemantics(
   report: Readonly<ReviewReportSemanticInput>,
   ctx: z.RefinementCtx
 ): void {
-  if (
-    report.issues.some((issue) => issue.severity === "blocking") &&
-    report.conclusion !== "must_revise" &&
-    report.conclusion !== "must_rollback"
-  ) {
+  const hasBlockingIssue = report.issues.some((issue) => issue.severity === "blocking");
+  if (hasBlockingIssue && report.conclusion !== "must_revise" && report.conclusion !== "must_rollback") {
     ctx.addIssue({
       code: "custom",
       path: ["conclusion"],
       message: "包含 blocking issue 时 conclusion 必须为 must_revise 或 must_rollback"
+    });
+  }
+  const importantIssueCount = report.issues.filter((issue) => issue.severity === "important").length;
+  if (!hasBlockingIssue && importantIssueCount >= 2 && report.conclusion !== "proceed_with_issues") {
+    ctx.addIssue({
+      code: "custom",
+      path: ["conclusion"],
+      message: "无 blocking 且包含多条 important issue 时 conclusion 必须为 proceed_with_issues"
     });
   }
   report.issues.forEach((issue, index) => {

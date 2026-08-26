@@ -324,7 +324,7 @@ export class PgConversationRepository implements ConversationRepository {
     };
   }
 
-  async hasSuccessfulPair(conversationId: ConversationId): Promise<boolean> {
+  async hasSuccessfulPair(projectId: ProjectId, conversationId: ConversationId): Promise<boolean> {
     const userMessages = alias(conversationMessages, "paired_user_messages");
     const rows = await this.tx
       .select({ id: conversationMessages.id })
@@ -342,6 +342,7 @@ export class PgConversationRepository implements ConversationRepository {
       )
       .where(
         and(
+          eq(conversationMessages.projectId, projectId),
           eq(conversationMessages.conversationId, conversationId),
           eq(conversationMessages.role, "director")
         )
@@ -363,7 +364,7 @@ export class PgConversationRepository implements ConversationRepository {
     if (project.status !== input.fromStatus) {
       return { kind: "invalid_transition", status: project.status };
     }
-    if (!(await this.hasSuccessfulPair(input.conversationId))) {
+    if (!(await this.hasSuccessfulPair(input.projectId, input.conversationId))) {
       return { kind: "minimum_structure_missing" };
     }
     const rows = await this.tx

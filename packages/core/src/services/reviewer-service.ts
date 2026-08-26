@@ -51,7 +51,12 @@ import { computeRequestHash } from "./request-hash.ts";
 
 const REVIEWER_TASK_KIND = "chapter_review" as const;
 const REVIEWER_IDEMPOTENCY_TTL_MS = 15 * 60 * 1_000;
-const REVIEWER_TASK_EVENT_READ_LIMIT = 256;
+const REVIEWER_TASK_LIFECYCLE_KINDS = [
+  "agent.task_started",
+  "agent.task_completed",
+  "agent.task_failed"
+] as const;
+const REVIEWER_TASK_LIFECYCLE_CARDINALITY_PROBE_LIMIT = 3;
 const MAX_USAGE_EVENT_IDS = 64;
 const REVIEWER_GATEWAY_METERED_ATTEMPT_RESERVATION = 2;
 const REVIEWER_SETTLEMENT_RETRY_INITIAL_MS = 25;
@@ -150,11 +155,11 @@ export type ReviewerGatewayStreamEvent =
 
 export interface ReviewerGatewayStreamResult {
   readonly content: string;
-  readonly finalCallId: UUIDv7;
+  readonly finalAttempt: ReviewerGatewayAttemptEvidence;
   readonly usageEventIds: readonly UUIDv7[];
 }
 
-export interface ReviewerGatewayFailureAttempt {
+export interface ReviewerGatewayAttemptEvidence {
   readonly callId: UUIDv7;
   readonly attemptNo: number;
   readonly retryCount: number;
@@ -189,7 +194,7 @@ export class ReviewerGatewayError extends Error {
     readonly retryable: boolean,
     readonly params: ErrorParams,
     readonly usageEventIds: readonly UUIDv7[],
-    readonly attempt: ReviewerGatewayFailureAttempt | null,
+    readonly attempt: ReviewerGatewayAttemptEvidence | null,
     cause?: unknown
   ) {
     super(`Reviewer Gateway 调用失败：${code}`, cause === undefined ? undefined : { cause });
@@ -230,7 +235,7 @@ export interface ReviewerServiceDeps {
 }
 
 interface GatewayCompletionEvidence {
-  readonly finalCallId: UUIDv7;
+  readonly finalAttempt: ReviewerGatewayAttemptEvidence;
   readonly usageEventIds: readonly UUIDv7[];
   readonly totalChunks: number;
 }
@@ -296,17 +301,59 @@ function isExecutionAborted(signal: AbortSignal): boolean {
   return signal.aborted;
 }
 
-function matchingEvents<T extends { readonly task_id: string }>(
-  events: readonly EventStoreRecord[],
+function validateLifecycleEvent<T extends { readonly task_id: string }>(
+  event: Readonly<EventStoreRecord>,
   kind: string,
   schema: z.ZodType<T>,
   taskId: UUIDv7
-): readonly EventStoreRecord[] {
-  return events.filter((event) => {
-    if (event.kind !== kind) return false;
-    const parsed = schema.safeParse(event.payload);
-    return parsed.success && parsed.data.task_id === taskId;
+): void {
+  const parsed = schema.safeParse(event.payload);
+  if (event.kind !== kind || !parsed.success || parsed.data.task_id !== taskId) {
+    throw new IdempotencyCommittedResultMismatchError("chapter.review", taskId, "task_lifecycle_payload");
+  }
+}
+
+async function readTaskLifecycle(
+  tx: TenantDb,
+  taskId: UUIDv7
+): Promise<{
+  readonly started: readonly EventStoreRecord[];
+  readonly completed: readonly EventStoreRecord[];
+  readonly failed: readonly EventStoreRecord[];
+}> {
+  const streamId = taskStreamId(taskId);
+  // LLM attempt 事件可随 retry 无界增长；只读取 lifecycle kinds，避免固定窗口把唯一 start 挤出。
+  // 合法流最多是 start + 一个 terminal；limit=3 既能一次性取得一致视图，也能探测额外事件。
+  const events = await tx.eventStore.list({
+    streamId,
+    kind: REVIEWER_TASK_LIFECYCLE_KINDS,
+    limit: REVIEWER_TASK_LIFECYCLE_CARDINALITY_PROBE_LIMIT
   });
+  if (events.length >= REVIEWER_TASK_LIFECYCLE_CARDINALITY_PROBE_LIMIT) {
+    throw new IdempotencyCommittedResultMismatchError("chapter.review", taskId, "task_lifecycle_cardinality");
+  }
+  const started: EventStoreRecord[] = [];
+  const completed: EventStoreRecord[] = [];
+  const failed: EventStoreRecord[] = [];
+  for (const event of events) {
+    switch (event.kind) {
+      case "agent.task_started":
+        validateLifecycleEvent(event, "agent.task_started", AgentTaskStartedPayloadSchema, taskId);
+        started.push(event);
+        break;
+      case "agent.task_completed":
+        validateLifecycleEvent(event, "agent.task_completed", AgentTaskCompletedPayloadSchema, taskId);
+        completed.push(event);
+        break;
+      case "agent.task_failed":
+        validateLifecycleEvent(event, "agent.task_failed", AgentTaskFailedPayloadSchema, taskId);
+        failed.push(event);
+        break;
+      default:
+        throw new IdempotencyCommittedResultMismatchError("chapter.review", taskId, "task_lifecycle_kind");
+    }
+  }
+  return { started, completed, failed };
 }
 
 function validateChapterSnapshot(
@@ -506,18 +553,7 @@ async function ensureTaskStarted(input: {
   readonly projectId: ProjectId;
   readonly taskId: UUIDv7;
 }): Promise<void> {
-  const events = await input.tx.eventStore.list({
-    streamId: taskStreamId(input.taskId),
-    limit: REVIEWER_TASK_EVENT_READ_LIMIT
-  });
-  const started = matchingEvents(events, "agent.task_started", AgentTaskStartedPayloadSchema, input.taskId);
-  const completed = matchingEvents(
-    events,
-    "agent.task_completed",
-    AgentTaskCompletedPayloadSchema,
-    input.taskId
-  );
-  const failed = matchingEvents(events, "agent.task_failed", AgentTaskFailedPayloadSchema, input.taskId);
+  const { started, completed, failed } = await readTaskLifecycle(input.tx, input.taskId);
   if (started.length > 1 || completed.length !== 0 || failed.length !== 0) {
     throw new IdempotencyCommittedResultMismatchError(
       "chapter.review",
@@ -625,12 +661,12 @@ async function appendLlmFailureEvidence(
       "gateway_failure_usage_ids"
     );
   }
-  const finalCallId = gatewayError?.attempt?.callId ?? settlement.gatewayCompletion?.finalCallId;
+  const finalAttempt = gatewayError?.attempt ?? settlement.gatewayCompletion?.finalAttempt;
   if (gatewayError === null && !schemaError && failure.final && settlement.gatewayCompletion !== undefined) {
     const finalUsage = usageRows.at(-1);
     if (
       finalUsage?.status !== "succeeded" ||
-      finalUsage.callId !== settlement.gatewayCompletion.finalCallId ||
+      finalUsage.callId !== settlement.gatewayCompletion.finalAttempt.callId ||
       new Set(usageRows.map((row) => row.currency)).size !== 1
     ) {
       throw new IdempotencyCommittedResultMismatchError(
@@ -649,7 +685,7 @@ async function appendLlmFailureEvidence(
       entityRef: { kind: "agent_task", id: settlement.taskId },
       payload: {
         task_id: settlement.taskId,
-        final_call_id: settlement.gatewayCompletion.finalCallId,
+        final_call_id: settlement.gatewayCompletion.finalAttempt.callId,
         usage_event_ids: usageEventIds,
         total_chunks: settlement.gatewayCompletion.totalChunks,
         total_tokens: usageRows.reduce((total, row) => total + row.inputTokens + row.outputTokens, 0),
@@ -671,13 +707,13 @@ async function appendLlmFailureEvidence(
     entityRef: { kind: "agent_task", id: settlement.taskId },
     payload: {
       task_id: settlement.taskId,
-      ...(finalCallId === undefined ? {} : { call_id: finalCallId }),
-      attempt_no: gatewayError?.attempt?.attemptNo ?? (finalCallId === undefined ? 0 : 1),
+      ...(finalAttempt === undefined ? {} : { call_id: finalAttempt.callId }),
+      attempt_no: finalAttempt?.attemptNo ?? 0,
       usage_event_ids: usageEventIds,
       error_kind: schemaError
         ? "llm.schema_validation_failed"
         : (gatewayError?.code ?? failure.taskErrorCode),
-      retry_count: gatewayError?.attempt?.retryCount ?? 0,
+      retry_count: finalAttempt?.retryCount ?? 0,
       usage_available: usageEventIds.length > 0
     },
     traceId: settlement.requestContext.traceId
@@ -697,29 +733,17 @@ async function appendFailureEvidence(
     ...settlement,
     ...(recoveredProjectId === undefined ? {} : { projectId: recoveredProjectId })
   };
-  const events = await tx.eventStore.list({
-    streamId: taskStreamId(effectiveSettlement.taskId),
-    limit: REVIEWER_TASK_EVENT_READ_LIMIT
-  });
-  const started = matchingEvents(
-    events,
-    "agent.task_started",
-    AgentTaskStartedPayloadSchema,
-    effectiveSettlement.taskId
-  );
-  const completed = matchingEvents(
-    events,
-    "agent.task_completed",
-    AgentTaskCompletedPayloadSchema,
-    effectiveSettlement.taskId
-  );
-  const failed = matchingEvents(
-    events,
-    "agent.task_failed",
-    AgentTaskFailedPayloadSchema,
-    effectiveSettlement.taskId
-  );
-  if (started.length === 0) return;
+  const { started, completed, failed } = await readTaskLifecycle(tx, effectiveSettlement.taskId);
+  if (started.length === 0) {
+    if (completed.length !== 0 || failed.length !== 0) {
+      throw new IdempotencyCommittedResultMismatchError(
+        "chapter.review",
+        effectiveSettlement.taskId,
+        "task_terminal_without_start"
+      );
+    }
+    return;
+  }
   if (started.length !== 1 || completed.length !== 0 || failed.length !== 0) {
     throw new IdempotencyCommittedResultMismatchError(
       "chapter.review",
@@ -1008,7 +1032,7 @@ export function createReviewerService(deps: Readonly<ReviewerServiceDeps>): Revi
       const aggregate = contentChunks.join("");
       // Gateway 已返回即先冻结物理调用证据；后续协议/schema 失败仍须关联已提交 usage 与 final call。
       gatewayCompletion = {
-        finalCallId: gatewayResult.finalCallId,
+        finalAttempt: gatewayResult.finalAttempt,
         usageEventIds: gatewayResult.usageEventIds,
         totalChunks: contentChunks.length
       };
@@ -1066,7 +1090,7 @@ export function createReviewerService(deps: Readonly<ReviewerServiceDeps>): Revi
           usageRows.length === 0 ||
           usageRows.length > MAX_USAGE_EVENT_IDS ||
           finalUsage?.status !== "succeeded" ||
-          finalUsage.callId !== gatewayResult.finalCallId ||
+          finalUsage.callId !== gatewayResult.finalAttempt.callId ||
           gatewayResult.usageEventIds.some((id) => !usageEventIds.includes(id)) ||
           new Set(usageRows.map((row) => row.currency)).size !== 1
         ) {
@@ -1086,7 +1110,7 @@ export function createReviewerService(deps: Readonly<ReviewerServiceDeps>): Revi
           entityRef: { kind: "agent_task", id: operation.task_id },
           payload: {
             task_id: operation.task_id,
-            final_call_id: gatewayResult.finalCallId,
+            final_call_id: gatewayResult.finalAttempt.callId,
             usage_event_ids: usageEventIds,
             total_chunks: contentChunks.length,
             total_tokens: usageRows.reduce((total, row) => total + row.inputTokens + row.outputTokens, 0),

@@ -208,7 +208,7 @@ function memoryStore(f: Readonly<Fixture>): MemoryStore {
     UUIDv7,
     {
       readonly requestHash: string;
-      readonly taskId: UUIDv7;
+      readonly taskId?: UUIDv7;
       status: "processing" | "succeeded" | "failed_final" | "failed_retryable";
       failure?: DirectorSideFailureSnapshot;
       publication?: {
@@ -230,7 +230,7 @@ function memoryStore(f: Readonly<Fixture>): MemoryStore {
       if (operation.status === "processing") return Promise.resolve({ kind: "in_progress" });
       if (operation.status === "failed_final") {
         if (operation.failure === undefined) throw new Error("测试 failed_final 缺少 failure");
-        return Promise.resolve({ kind: "failed_final", failure: operation.failure });
+        return Promise.resolve({ kind: "failed_final", thread: current, failure: operation.failure });
       }
       if (operation.status === "failed_retryable") {
         return Promise.resolve({ kind: "retryable", thread: current });
@@ -244,7 +244,24 @@ function memoryStore(f: Readonly<Fixture>): MemoryStore {
       }
       return Promise.resolve({ kind: "succeeded", thread: current, userMessage, assistantMessage });
     },
-    freezeBlocked: () => Promise.resolve({ kind: "frozen" }),
+    freezeBlocked: (input) => {
+      if (closed) return Promise.resolve({ kind: "not_found" });
+      if (current.activeTurn !== null) return Promise.resolve({ kind: "turn_in_progress" });
+      const operation = operations.get(input.clientMessageId);
+      if (operation !== undefined) {
+        return Promise.resolve(
+          operation.requestHash === input.requestHash
+            ? { kind: "operation_exists" }
+            : { kind: "message_id_conflict" }
+        );
+      }
+      operations.set(input.clientMessageId, {
+        requestHash: input.requestHash,
+        status: "failed_final",
+        failure: input.failure
+      });
+      return Promise.resolve({ kind: "frozen" });
+    },
     beginAttempt: (input) => {
       if (closed) return Promise.resolve({ kind: "not_found" });
       if (current.activeTurn !== null) return Promise.resolve({ kind: "turn_in_progress" });
@@ -473,6 +490,7 @@ function successfulGateway(content = "旁路回答"): DirectorLlmGatewayPort {
 
 function audit(overrides: Partial<DirectorSideAuditPort> = {}): DirectorSideAuditPort {
   return {
+    inputBlocked: () => Promise.resolve(),
     taskStarted: () => Promise.resolve(),
     taskCompleted: () => Promise.resolve(),
     taskFailed: () => Promise.resolve(),
@@ -597,6 +615,100 @@ describe("DirectorSideService 收敛边界", () => {
     await service.close();
   });
 
+  it("freeze-blocked 已提交但响应丢失时对账终态、补齐审计并返回同一 422", async () => {
+    const f = fixture();
+    const state = memoryStore(f);
+    const leases = leaseHarness();
+    const terms = safetyTerms();
+    const blockedSafety: ContentSafetyService = {
+      check: () => Promise.resolve({ ok: false, blocked_terms: terms })
+    };
+    let freezeCalls = 0;
+    const freezeBlocked = vi.fn<DirectorSideThreadStore["freezeBlocked"]>(async (input) => {
+      freezeCalls += 1;
+      const result = await state.store.freezeBlocked(input);
+      if (freezeCalls === 1) {
+        expect(result).toEqual({ kind: "frozen" });
+        throw new DirectorSideStoreUnavailableError("freeze EVAL 已提交但响应丢失");
+      }
+      return result;
+    });
+    const inputBlocked = vi.fn<DirectorSideAuditPort["inputBlocked"]>(() => Promise.resolve());
+    const taskStarted = vi.fn<DirectorSideAuditPort["taskStarted"]>(() => Promise.resolve());
+    const gateway = successfulGateway();
+    const gatewayCall = vi.spyOn(gateway, "callStream");
+    const service = createDirectorSideService(
+      dependencies(f, { ...state.store, freezeBlocked }, leases.service, {
+        contentSafetyService: blockedSafety,
+        gateway,
+        audit: audit({ inputBlocked, taskStarted }),
+        onBackgroundError: () => undefined
+      })
+    );
+    const command = messageCommand(f);
+    const expectedFailure = {
+      code: "content_safety.blocked",
+      httpStatus: 422,
+      source: "chat_input",
+      blockedTerms: terms
+    };
+
+    await expect(service.createMessage(f.ctx, requestContext(), command)).rejects.toMatchObject(
+      expectedFailure
+    );
+    await expect(service.createMessage(f.ctx, requestContext(), command)).rejects.toMatchObject(
+      expectedFailure
+    );
+    expect(freezeBlocked).toHaveBeenCalledTimes(2);
+    expect(inputBlocked).toHaveBeenCalledTimes(2);
+    expect(taskStarted).not.toHaveBeenCalled();
+    expect(gatewayCall).not.toHaveBeenCalled();
+    await service.close();
+  });
+
+  it("freeze-blocked 提交后的 shutdown 不覆盖终态，等待审计后仍返回冻结 422", async () => {
+    const f = fixture();
+    const state = memoryStore(f);
+    const leases = leaseHarness();
+    const freezeBarrier = barrier();
+    const terms = safetyTerms();
+    const blockedSafety: ContentSafetyService = {
+      check: () => Promise.resolve({ ok: false, blocked_terms: terms })
+    };
+    const freezeBlocked = vi.fn<DirectorSideThreadStore["freezeBlocked"]>(async (input) => {
+      const result = await state.store.freezeBlocked(input);
+      await freezeBarrier.wait();
+      return result;
+    });
+    const inputBlocked = vi.fn<DirectorSideAuditPort["inputBlocked"]>(() => Promise.resolve());
+    const taskStarted = vi.fn<DirectorSideAuditPort["taskStarted"]>(() => Promise.resolve());
+    const gateway = successfulGateway();
+    const gatewayCall = vi.spyOn(gateway, "callStream");
+    const service = createDirectorSideService(
+      dependencies(f, { ...state.store, freezeBlocked }, leases.service, {
+        contentSafetyService: blockedSafety,
+        gateway,
+        audit: audit({ inputBlocked, taskStarted })
+      })
+    );
+    const pending = service.createMessage(f.ctx, requestContext(), messageCommand(f));
+    await freezeBarrier.entered;
+
+    const closing = service.close();
+    freezeBarrier.release();
+
+    await expect(pending).rejects.toMatchObject({
+      code: "content_safety.blocked",
+      httpStatus: 422,
+      source: "chat_input",
+      blockedTerms: terms
+    });
+    await closing;
+    expect(inputBlocked).toHaveBeenCalledTimes(1);
+    expect(taskStarted).not.toHaveBeenCalled();
+    expect(gatewayCall).not.toHaveBeenCalled();
+  });
+
   it("损坏或不一致的 frozen content-safety body 一律 fail closed 为 500", async () => {
     const terms = safetyTerms();
     const corruptFailures: readonly DirectorSideFailureSnapshot[] = [
@@ -633,7 +745,7 @@ describe("DirectorSideService 收敛边界", () => {
           f,
           {
             ...state.store,
-            inspectOperation: () => Promise.resolve({ kind: "failed_final", failure }),
+            inspectOperation: () => Promise.resolve({ kind: "failed_final", thread: f.thread, failure }),
             beginAttempt
           },
           leases.service,

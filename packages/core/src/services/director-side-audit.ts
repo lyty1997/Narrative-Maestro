@@ -11,11 +11,12 @@ import type {
   UUIDv7
 } from "@narrative-maestro/shared";
 
-import type { ProjectId, RequestContext, TenantContext } from "../context.ts";
+import type { ConversationId, ProjectId, RequestContext, TenantContext } from "../context.ts";
 import type { TenantDb, WithTenantTransaction } from "../db/transaction.ts";
 import type { EventStoreRecord, LlmUsageEventRecord } from "../domain/records.ts";
 import { ContextSourceContractError } from "./context-orchestrator.ts";
 import { sha256Hex } from "./content-hash.ts";
+import { jsonValuesEqual } from "./json-semantics.ts";
 
 const TASK_EVENT_LIMIT = 256;
 const MAX_USAGE_EVENT_IDS = 64;
@@ -52,7 +53,20 @@ export interface DirectorSideGatewayFailureEvidence {
   readonly retryCount: number;
 }
 
+export interface DirectorSideBlockedInputIdentity {
+  readonly projectId: ProjectId;
+  readonly conversationId: ConversationId;
+  readonly sideThreadId: UUIDv7;
+  readonly clientMessageId: UUIDv7;
+}
+
 export interface DirectorSideAuditPort {
+  inputBlocked(
+    ctx: TenantContext,
+    requestContext: RequestContext,
+    identity: Readonly<DirectorSideBlockedInputIdentity>,
+    blockedTerms: readonly ContentSafetyBlockedTerm[]
+  ): Promise<void>;
   taskStarted(
     ctx: TenantContext,
     requestContext: RequestContext,
@@ -92,6 +106,10 @@ export interface DirectorSideAuditDeps {
 
 function streamId(taskId: UUIDv7): string {
   return `agent_task:${taskId}`;
+}
+
+function blockedInputStreamId(identity: Readonly<DirectorSideBlockedInputIdentity>): string {
+  return `director_side_blocked:${identity.sideThreadId}:${identity.clientMessageId}`;
 }
 
 function validateUsage(
@@ -301,6 +319,50 @@ async function swallowReplayRollback(operation: Promise<void>): Promise<void> {
 
 export function createDirectorSideAuditPort(deps: Readonly<DirectorSideAuditDeps>): DirectorSideAuditPort {
   return {
+    inputBlocked(ctx, requestContext, identity, blockedTerms) {
+      return swallowReplayRollback(
+        deps.withTenantTransaction(ctx, async (tx) => {
+          const expectedPayload = safetyPayload("chat_input", blockedTerms);
+          const candidate = await tx.eventStore.append({
+            tenantId: ctx.tenantId,
+            projectId: identity.projectId,
+            streamId: blockedInputStreamId(identity),
+            kind: "content_safety.blocked",
+            actorType: "user",
+            actorId: ctx.userId,
+            entityRef: { kind: "conversation", id: identity.conversationId },
+            payload: expectedPayload,
+            traceId: requestContext.traceId
+          });
+          // 候选 append 先持有 logical side input 的独立 stream lock；若先前事务已提交，
+          // 回滚候选事件并接受完全相同的脱敏证据，覆盖连接断开后的歧义重试与并发 replay。
+          const events = await tx.eventStore.list({
+            streamId: blockedInputStreamId(identity),
+            limit: 3
+          });
+          const prior = events.filter((event) => event.eventId !== candidate.eventId);
+          if (prior.length > 1) {
+            throw new ContextSourceContractError("Director side input safety 审计事件基数损坏");
+          }
+          const existing = prior[0];
+          if (existing === undefined) return;
+          if (
+            existing.kind !== "content_safety.blocked" ||
+            existing.tenantId !== ctx.tenantId ||
+            existing.projectId !== identity.projectId ||
+            existing.actorType !== "user" ||
+            existing.actorId !== ctx.userId ||
+            existing.entityRef.kind !== "conversation" ||
+            existing.entityRef.id !== identity.conversationId ||
+            !jsonValuesEqual(existing.payload, expectedPayload)
+          ) {
+            throw new ContextSourceContractError("Director side input safety 审计重放身份或结果不一致");
+          }
+          throw new DirectorSideAuditReplayRollback();
+        })
+      );
+    },
+
     taskStarted(ctx, requestContext, task) {
       return swallowReplayRollback(
         deps.withTenantTransaction(ctx, async (tx) => {

@@ -375,7 +375,7 @@ interface ConversationRepository {
   listMessagesThroughAnchor(input: { projectId: ProjectId; conversationId: ConversationId; anchorMessageId: ConversationMessageId }): Promise<ConversationMessageRecord[]>;
   appendUserMessage(input: ConversationUserMessageAppend): Promise<ConversationUserAppendResult>;
   appendDirectorMessageIfCurrent(input: ConversationDirectorMessageAppend): Promise<ConversationDirectorAppendResult>;
-  hasSuccessfulPair(conversationId: ConversationId): Promise<boolean>;
+  hasSuccessfulPair(projectId: ProjectId, conversationId: ConversationId): Promise<boolean>;
   advanceProjectStage(input: {
     projectId: ProjectId;
     conversationId: ConversationId;

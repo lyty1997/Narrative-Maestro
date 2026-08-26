@@ -290,7 +290,10 @@ Director 对话采用两条并发车道，而不是允许同一 transcript 乱�
   begin/freeze blocked 或 claim 安全 attempt/task identity → `agent.task_started` → Context 固定快照 →
   `Gateway.callStream`/`meteredLlmStream` → L1 `inspiration` 输出检查 →
   `llm.stream_completed + agent.task_completed` terminal audit → Store owner/revision CAS 发布 pair。L1 输入命中只在临时
-  operation snapshot 冻结 blocked response，不保存消息、不启动 task、不调用 provider。inspect 先恢复既有 operation；
+  operation snapshot 冻结 blocked response，不保存消息、不启动 task、不调用 provider；冻结后仍须按
+  `side_thread_id + client_message_id` 幂等收敛一条持久脱敏 `content_safety.blocked` 审计。Valkey freeze 回包歧义、进程在
+  freeze 与审计之间退出或 shutdown 竞态，都由同一 operation replay 先补齐该审计再恢复冻结的 422，不能改写为 503。
+  inspect 先恢复既有 operation；
   对全新 ID，L1 是无副作用的 4,000 字符有界扫描，随后 begin Lua 必须重新验证 active turn/limit，因此不需要在安全扫描前
   留一个可能因进程崩溃永久卡住的半成品 claim。
 - 每个成功 pair 使用旁路内单调 `sequence`、共同 `task_id` 与 `reply_to_message_id`；`side_thread.revision` 每发布一组 pair

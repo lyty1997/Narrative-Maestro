@@ -14,6 +14,7 @@ const CHAPTER_ID = "00000000-0000-7000-8000-000000000003";
 const REPORT_ID = "00000000-0000-7000-8000-000000000004";
 const ISSUE_ID = "00000000-0000-7000-8000-000000000005";
 const ENTITY_ID = "00000000-0000-7000-8000-000000000006";
+const SECOND_ISSUE_ID = "00000000-0000-7000-8000-000000000007";
 
 const VALID_REPORT = {
   id: REPORT_ID,
@@ -70,6 +71,16 @@ describe("ReviewReport internal schema", () => {
     expect(ReviewReportFactSchema.parse(textual).crossChapterSignals).toEqual([]);
   });
 
+  it("只有一条 important issue 时不强制 proceed_with_issues", () => {
+    expect(
+      ReviewReportFactSchema.parse({
+        ...VALID_REPORT,
+        conclusion: "pass",
+        overallRecommendation: "continue"
+      }).conclusion
+    ).toBe("pass");
+  });
+
   it.each([
     {
       name: "dimension 与 layer 错位",
@@ -121,6 +132,15 @@ describe("ReviewReport internal schema", () => {
         conclusion: "pass",
         overallRecommendation: "continue",
         issues: [{ ...VALID_REPORT.issues[0], severity: "blocking", blocks_next_chapter: true }]
+      }
+    },
+    {
+      name: "pass 结论包含多条重要问题",
+      value: {
+        ...VALID_REPORT,
+        conclusion: "pass",
+        overallRecommendation: "continue",
+        issues: [VALID_REPORT.issues[0], { ...VALID_REPORT.issues[0], issue_id: SECOND_ISSUE_ID }]
       }
     },
     {

@@ -189,7 +189,11 @@ export type DirectorSideInspectStoreResult =
       readonly userMessage: DirectorSideMessageRecord;
       readonly assistantMessage: DirectorSideMessageRecord;
     }
-  | { readonly kind: "failed_final"; readonly failure: DirectorSideFailureSnapshot }
+  | {
+      readonly kind: "failed_final";
+      readonly thread: DirectorSideThreadSnapshot;
+      readonly failure: DirectorSideFailureSnapshot;
+    }
   | { readonly kind: "message_id_conflict" };
 
 export type DirectorSideBeginStoreResult =
@@ -1051,7 +1055,7 @@ export function createDirectorSideThreadStore(
           if (operation.failure === undefined) {
             throw new DirectorSideStoreContractError("failed_final operation 缺少冻结错误");
           }
-          return { kind: "failed_final", failure: failureSnapshot(operation.failure) };
+          return { kind: "failed_final", thread, failure: failureSnapshot(operation.failure) };
         case "failed_retryable":
           return { kind: "retryable", thread };
         default: {

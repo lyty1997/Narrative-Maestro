@@ -201,8 +201,17 @@ describe("#132 ConversationRepository 真 PG", () => {
       }
     });
     await expect(
-      withTenantTransaction(ctx, (db) => db.conversations.hasSuccessfulPair(fixture.conversation.id))
+      withTenantTransaction(ctx, (db) =>
+        db.conversations.hasSuccessfulPair(fixture.projectId, fixture.conversation.id)
+      )
     ).resolves.toBe(true);
+
+    const otherProject = await seedProjectWithMain(ctx);
+    await expect(
+      withTenantTransaction(ctx, (db) =>
+        db.conversations.hasSuccessfulPair(otherProject.projectId, fixture.conversation.id)
+      )
+    ).resolves.toBe(false);
 
     const replay = await withTenantTransaction(ctx, (db) =>
       db.conversations.appendDirectorMessageIfCurrent(input)
