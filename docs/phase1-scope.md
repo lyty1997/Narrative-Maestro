@@ -214,12 +214,14 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 - [x] 项目状态机（INSPIRATION / OUTLINE / RULES / KNOWLEDGE_GRAPH / WRITING / COMPLETED / ONBOARDING / IMPORT_ANALYSIS）
 - [x] 章节状态机 6 态 + draft_substate
 - [x] guidance_level（话术档位 guided/balanced/autonomous）+ auto_advance（流程开关）正交
+- [x] M1 普通项目的 INSPIRATION → OUTLINE 不受 auto_advance 影响，只接受显式用户推进；auto_advance 仅为后续导入路径保留
 - [x] 项目模板系统：硬编码 5 个默认模板（玄幻 / 仙侠 / 都市 / 历史穿越 / 现代言情甜宠），不开放编辑
 - [x] 项目设置面板：guidance_level / auto_advance / 路由覆盖 / 降级开关 / 成本预警 / 风格偏好 / Stylist 启用 + 模型选择 + 扩展 Agent 注册
 
 ### 5.3 创作前期阶段
 
 - [x] INSPIRATION 阶段：用户与 Director 对话组织灵感
+- [x] Director 主线保持持久串行；M1 后端支持从已提交主消息开启一个 ephemeral 只读旁路做检索问答，旁路不回写业务事实；主/旁路切换 UI 留 Track C 后续 issue
 - [x] OUTLINE 阶段：用户与 Director 共同确认大纲
 - [x] RULES 阶段：世界规则与力量体系定义
 - [x] KNOWLEDGE_GRAPH 阶段：图谱搭建（卷结构、plotline、人物、势力）
@@ -267,6 +269,7 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 - [x] 报告持久化到 review_reports 表
 - [x] 一次审核 = 一次任务（Layer C 任务边界），两轮共享 task_id
 - [x] 两轮对 Director 透明（合并为一份 ReviewReport）
+- [x] 审核成功统一 `REVIEWING → USER_REVIEW`；Reviewer conclusion / severity 只形成报告建议，不直接写三个用户终态
 
 ### 5.8 Director 转译与决策
 
@@ -275,6 +278,7 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 - [x] 熔断器（连续 N 次矛盾 → 用户介入）
 - [x] 节奏聚合转译（含规则化独立度量）
 - [x] 阻塞性问题用户介入路径
+- [x] 用户通过独立、显式、幂等且校验章节 revision + report 身份的决策进入 `APPROVED / REVISING / BLOCKED`
 
 ### 5.9 上下文管理（Context Orchestrator）
 
@@ -304,7 +308,7 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 ### 5.11 LLM 调用基础设施
 
 - [x] LLM Gateway（同步 + 流式 SSE + sticky session 多实例 + TypeScript 原生 OpenAI-compatible adapter + fetch 适配多 provider）
-- [x] 12 项 task_kind 默认路由表（DeepSeek / Kimi / GLM 三家族 + extension_stylist）
+- [x] 14 项默认模型路由条目（TaskKind + Reviewer 模板 / GraphBuilder 子段 / Orchestrator 内部任务；DeepSeek / Kimi / GLM 三家族 + extension_stylist）
 - [x] 9 类错误针对性纠错重试（含 schema 校验失败的主动纠错）
 - [x] 五层兜底恢复链（家族内降级，不跨家族）
 - [x] 平台官方 key 池（DeepSeek / Kimi / GLM 官方 + 中转站健康度路由）

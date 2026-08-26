@@ -87,8 +87,8 @@ export interface LockChapterRevisionInput {
   expectedRevision: number;
 }
 
-/** Writer 对主状态 + DRAFTING 子状态的单行 CAS；expectedGitRef 是迟到 holder 的 PG 侧第二道护栏。 */
-export interface ChapterWriterStateTransition {
+/** 章节主状态 + draft 子状态的单行 CAS；expectedGitRef 同时阻止基于旧正文快照的迟到迁移。 */
+export interface ChapterStateTransition {
   chapterId: ChapterId;
   fromStatus: ChapterStatus;
   fromDraftSubstate: DraftSubstate;
@@ -110,6 +110,8 @@ export interface ChapterRepository {
   }): Promise<readonly ChapterRecord[]>;
   insertChapter(input: ChapterInsert): Promise<ChapterRecord>;
   updateChapterStatus(input: ChapterStatusTransition): Promise<ChapterRecord | null>;
+  // 用户审核决策的线性化点：无 revision 条件锁住 active 行，service 在锁内按固定优先级校验 revision / status / report。
+  lockChapterForReviewDecision(chapterId: ChapterId): Promise<ChapterRecord | null>;
   // L2 草稿状态门禁线性化点：无 revision 条件锁 active 行，service 在锁内检查可编辑状态后再保存。
   lockChapterForDraftSave(chapterId: ChapterId): Promise<ChapterRecord | null>;
   saveDraft(input: DraftSaveInput): Promise<DraftSaveResult>;
@@ -120,5 +122,5 @@ export interface ChapterRepository {
   lockChapterRevision(input: LockChapterRevisionInput): Promise<ChapterRecord | null>;
   // 回退（A.11-P5 §6.3）：仅主行 revision 锁，set git_ref + revision+1，不碰草稿列；revision 不匹配返 null。
   revertGitRef(input: ChapterRevertInput): Promise<ChapterRecord | null>;
-  transitionWriterState(input: ChapterWriterStateTransition): Promise<ChapterRecord | null>;
+  transitionChapterState(input: ChapterStateTransition): Promise<ChapterRecord | null>;
 }

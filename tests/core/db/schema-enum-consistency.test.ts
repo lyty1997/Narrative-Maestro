@@ -5,14 +5,14 @@
  */
 
 /**
- * A.05-2 三方枚举一致性：Drizzle pgEnum == migration 0001 CREATE TYPE == 契约 zod 枚举。
+ * A.05-2 三方枚举一致性：Drizzle pgEnum == forward migration CREATE TYPE == 契约 zod 枚举。
  *
  * migration 0001 第 9 行注释点名要补的「防跨层漂移」测试——任一处枚举增删/改序，本测试即红。
  * 做法：运行时读 migration .sql 正则抽出每个 CREATE TYPE 的取值，与 Drizzle pgEnum.enumValues、
  * shared 契约的 z.enum.options 逐一比对（顺序敏感，因 PG enum 有序、降级/迁移可能依赖序）。
  * 纯文件读取，不连 PG，跑在 CI quality job。
  */
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 
 import { describe, expect, it } from "vitest";
@@ -22,6 +22,7 @@ import {
   CurrencyCodeSchema,
   DraftSubstateSchema,
   GuidanceLevelSchema,
+  InternalReviewConclusionSchema,
   OperationTypeSchema,
   ProjectStatusSchema
 } from "@narrative-maestro/shared";
@@ -29,6 +30,7 @@ import {
 // 白盒：直接 reach 进 core 内部 schema（schema.ts 不进 core 公共 index，是查询层内部件）。
 import {
   chapterStatusEnum,
+  conversationMessageRoleEnum,
   currencyCodeEnum,
   draftSubstateEnum,
   guidanceLevelEnum,
@@ -36,8 +38,11 @@ import {
   llmCallStatusEnum,
   projectStatusEnum,
   quotaScopeEnum,
+  reviewConclusionEnum,
+  reviewOverallRecommendationEnum,
   tenantRoleEnum
 } from "../../../packages/core/src/db/schema.ts";
+import { ReviewOverallRecommendationSchema } from "../../../packages/core/src/domain/review-report.ts";
 
 // 从 migration SQL 解析 CREATE TYPE <name> AS ENUM ('a','b',...) → name -> 有序取值。
 function parseMigrationEnums(sql: string): Map<string, readonly string[]> {
@@ -56,11 +61,12 @@ function parseMigrationEnums(sql: string): Map<string, readonly string[]> {
   return result;
 }
 
-const MIGRATION_SQL = readFileSync(
-  // vitest 从仓库根运行，process.cwd() 即根目录。
-  path.join(process.cwd(), "packages/core/migrations/0001_business_foundation.sql"),
-  "utf8"
-);
+const migrationsDir = path.join(process.cwd(), "packages/core/migrations");
+const MIGRATION_SQL = readdirSync(migrationsDir)
+  .filter((file) => file.endsWith(".sql") && !file.endsWith(".down.sql"))
+  .sort()
+  .map((file) => readFileSync(path.join(migrationsDir, file), "utf8"))
+  .join("\n");
 const migrationEnums = parseMigrationEnums(MIGRATION_SQL);
 
 // 每个 DB 枚举：migration 类型名 + Drizzle pgEnum 取值 + 契约 zod 枚举取值（无契约对应方的内部枚举为 null）。
@@ -94,11 +100,26 @@ const ENUM_CASES = [
     drizzleValues: currencyCodeEnum.enumValues,
     contractOptions: CurrencyCodeSchema.options
   },
-  { name: "idempotency_status", drizzleValues: idempotencyStatusEnum.enumValues, contractOptions: null }
+  { name: "idempotency_status", drizzleValues: idempotencyStatusEnum.enumValues, contractOptions: null },
+  {
+    name: "conversation_message_role",
+    drizzleValues: conversationMessageRoleEnum.enumValues,
+    contractOptions: null
+  },
+  {
+    name: "review_conclusion",
+    drizzleValues: reviewConclusionEnum.enumValues,
+    contractOptions: InternalReviewConclusionSchema.options
+  },
+  {
+    name: "review_overall_recommendation",
+    drizzleValues: reviewOverallRecommendationEnum.enumValues,
+    contractOptions: ReviewOverallRecommendationSchema.options
+  }
 ] as const;
 
 describe("schema 枚举三方一致性（Drizzle == migration == 契约）", () => {
-  it("migration 0001 解析出全部 9 个业务枚举", () => {
+  it("全部 forward migrations 解析出所有 Drizzle 业务枚举", () => {
     for (const c of ENUM_CASES) {
       expect(migrationEnums.has(c.name), `migration 缺枚举 ${c.name}`).toBe(true);
     }

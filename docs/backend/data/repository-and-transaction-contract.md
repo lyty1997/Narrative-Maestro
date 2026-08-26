@@ -222,6 +222,7 @@ async function withTenantTransaction<T>(ctx: TenantContext, fn: (tx: TenantDb) =
 interface TenantDb {
   projects: ProjectRepository;
   chapters: ChapterRepository;
+  reviewReports: ReviewReportRepository;
   usage: UsageRepository;
   idempotency: IdempotencyRepository;
   eventStore: EventStoreRepository;
@@ -297,6 +298,7 @@ interface ChapterRepository {
   listChapters(projectId: ProjectId, input: { cursor?: Cursor; limit: number; status?: ChapterStatus; volumeId?: VolumeId }): Promise<ChapterRecordPage>;
   findChapterById(chapterId: ChapterId): Promise<ChapterRecord | null>;
   insertChapter(input: ChapterInsert): Promise<ChapterRecord>;
+  lockChapterForReviewDecision(chapterId: ChapterId): Promise<ChapterRecord | null>;
   updateChapterStatus(input: ChapterStatusTransition): Promise<ChapterRecord | null>;
   lockChapterForDraftSave(chapterId: ChapterId): Promise<ChapterRecord | null>;
   saveDraft(input: DraftSaveInput): Promise<DraftSaveResult>;
@@ -314,6 +316,11 @@ interface ChapterVersionRepository {
 ```
 
 状态迁移合法性不由 Repository 自己猜，必须由 service 调 transition function 校验后再调用 Repository。
+
+`lockChapterForReviewDecision` 是用户审核决策的主线性化点：按 `chapter_id + deleted_at IS NULL` 执行
+`SELECT ... FOR UPDATE`，不附加客户端 `revision` 条件，并持锁到章节状态、审核事件与幂等成功快照一并提交。Service 在锁内
+按固定公开优先级校验归属项目可见性、`revision`、`USER_REVIEW` 状态，再校验用户提交的报告身份；不同幂等 key 的并发决策
+因此至多一个成功，等待方必须用锁内新 revision 返回 `chapter.revision_conflict`，不得先凭锁外报告或状态快照做决定。
 
 `lockChapterForDraftSave` 是 L2 草稿保存的状态门禁线性化点：以 `SELECT ... FOR UPDATE` 按 `chapter_id + deleted_at IS NULL` 一次锁住 active chapter，**不附加主 `revision` 条件**；service 必须在同一 `withTenantTransaction` 内先完成资源 / 归属可见性校验，再取得该行锁，随后以锁内最新 `status` 强制 `{USER_REVIEW, APPROVED}` 门禁，最后调用 `saveDraft`。行锁持有到草稿 UPDATE 与事务提交结束，保证并发 `submit_for_review` 要么先提交、草稿看到 `REVIEWING` 后返回 `chapter.edit_not_allowed(422)`，要么等待草稿先提交后再迁移；禁止退回“普通 SELECT 状态后只按 `draft_revision` UPDATE”的 TOCTOU 写法，也禁止用带 `expectedRevision` 的条件锁循环模拟无条件锁（持续主行写会造成无界饥饿）。
 
@@ -355,11 +362,91 @@ project/chapter/volume 四元组一致性；显式资源不符分别折叠为 `v
 只允许改 `detailedOutline` / `writingConstraints` / `hookDesign`，并在同一条 UPDATE 内校验 expected revision、
 实际变化后 `revision = revision + 1`；无实际变化不更新行。
 
+### 6.3b ConversationRepository
+
+M1 只存在“项目唯一主 conversation”，API 不允许调用方选择会话：
+
+```typescript
+interface ConversationRepository {
+  findMainByProject(projectId: ProjectId): Promise<ConversationRecord | null>;
+  insertMain(input: ConversationInsert): Promise<ConversationRecord>;
+  findMessageById(projectId: ProjectId, conversationId: ConversationId, messageId: ConversationMessageId): Promise<ConversationMessageRecord | null>;
+  listMessages(projectId: ProjectId, conversationId: ConversationId, input: { cursor?: ConversationCursor; limit: number }): Promise<ConversationMessageRecordPage>;
+  listMessagesThroughAnchor(input: { projectId: ProjectId; conversationId: ConversationId; anchorMessageId: ConversationMessageId }): Promise<ConversationMessageRecord[]>;
+  appendUserMessage(input: ConversationUserMessageAppend): Promise<ConversationUserAppendResult>;
+  appendDirectorMessageIfCurrent(input: ConversationDirectorMessageAppend): Promise<ConversationDirectorAppendResult>;
+  hasSuccessfulPair(projectId: ProjectId, conversationId: ConversationId): Promise<boolean>;
+  advanceProjectStage(input: {
+    projectId: ProjectId;
+    conversationId: ConversationId;
+    fromStatus: 'INSPIRATION';
+    toStatus: 'OUTLINE';
+  }): Promise<ConversationStageAdvanceResult>;
+}
+```
+
+- `insertMain` 只用于项目创建事务与 migration；数据库 `unique(tenant_id, project_id)` 是最终兜底。正常运行期若项目
+  可见但主 conversation 缺失，必须作为持久化不变量错误响亮失败，Director route 不临时创建另一条来掩盖 migration / 创建
+  事务缺口。
+- `appendUserMessage` 在同一事务锁定 project/conversation 并再次确认项目仍为 `INSPIRATION` 后，才把 conversation
+  `revision` 从 `n` 推进为 `n+1`，写
+  `message.id = client_message_id`、`sequence=n+1`、冻结的 `task_id`，并更新 `last_message_id`。同 ID 已存在时，只有
+  tenant/project/conversation/role/content/task 全部与 `director.message.create` operation context 一致才返回 exact reuse；
+  任一不符返回领域冲突 `director.message_id_conflict`，不能覆盖或另生成 ID。
+- `appendDirectorMessageIfCurrent` 必须在一条 tenant transaction 内同时断言：项目仍为 `INSPIRATION`、conversation
+  `revision == anchor.sequence`、`last_message_id == anchor.id`、anchor 是同 task 的 user 行，并且当前 task 尚无 Director
+  行；命中后才把 revision 推进一位并插入 `reply_to_message_id=anchor.id` 的回复。条件未命中返回明确
+  `fence_miss`，不插入消息；调用方映射 `director.turn_superseded` 并收敛 task / idempotency 终态。
+- 所有消息读取都必须显式带 `projectId + conversationId` 谓词；tenant RLS 不能替代缺失的 project 前缀，否则无法利用
+  `(tenant_id, project_id, conversation_id, sequence DESC, id DESC)` 复合索引定位单会话。`listMessages` 按
+  `(sequence DESC, id DESC)` keyset；`listMessagesThroughAnchor` 先验证 anchor 属于同 tenant/project/conversation，再读取
+  `sequence <= anchor.sequence`。后到消息不会改变同一 anchor 快照。`hasSuccessfulPair` 必须按
+  `director.reply_to_message_id = user.id AND director.task_id = user.task_id` 判定，不能用相邻位置、时间或消息数量猜配对。
+- `advanceProjectStage` 与主 turn 复用同一外层 lease；Repository 在一条 tenant transaction 内依次锁定 project 与
+  唯一主 conversation，复核当前状态及至少一组成功 task/reply 消息对后，只允许 `INSPIRATION → OUTLINE`。更新未命中
+  必须返回判别结果，不得由 service 先读后写绕开锁；事件与幂等 success 由调用 service 在同一 transaction 追加。
+- user/director 消息、`conversation.message_added` 与 conversation revision/last pointer 必须同事务提交；Repository 不写
+  EventStore，但 service 必须在调用它的同一 UoW transaction 追加事件。旁路 transcript 不得调用本 Repository。
+
+### 6.3c ReviewReportRepository
+
+```typescript
+interface ReviewReportRepository {
+  insertReport(input: ReviewReportInsert): Promise<ReviewReportRecord>;
+  findReportById(reportId: ReviewReportId): Promise<ReviewReportRecord | null>;
+  lockReportForReviewDecision(reportId: ReviewReportId): Promise<ReviewReportRecord | null>;
+  findLatestByChapter(projectId: ProjectId, chapterId: ChapterId): Promise<ReviewReportRecord | null>;
+  listReportsByChapter(
+    projectId: ProjectId,
+    chapterId: ChapterId,
+    input: PageQuery,
+  ): Promise<Page<ReviewReportRecord>>;
+}
+```
+
+- `insertReport` 只接收 `reviewer-spec.md §9.1` 的完整 internal report；关系列在 domain 记录中为 camelCase，
+  `issues` JSONB 内部成员仍原样保留 Reviewer schema 的 snake_case，禁止为了写库重命名或投影丢字段。
+  `crossChapterSignals` 省略时规范化为空数组。写入前必须严格校验 conclusion / recommendation /
+  issue / evidence 形状、dimension 与 layer/round 归属、有限数值与 PostgreSQL 可表示文本；未知字段不得
+  被静默丢弃后落库。读取边界再用同一 schema 校验 JSONB，滚动版本或绕过 Repository 写入的畸形行
+  必须 fail loud，不得伪装成有效报告。
+- 数据库以 review conclusion / recommendation enum、JSONB CHECK、
+  `(tenant_id, project_id)` 与 `(tenant_id, project_id, chapter_id)` 复合外键及 FORCE RLS 做第二层守护。
+  Repository 没有修改报告事实的方法；表级不可变触发器仅放行 `deleted_at` 变化。
+- 所有读取默认排除软删除行。章节历史按 `(created_at DESC, id DESC)` keyset 分页；
+  `findLatestByChapter` 与列表共用 `(tenant_id, project_id, chapter_id, created_at DESC, id DESC)`
+  索引和完全相同的顺序，即使同一事务中多行 `created_at` 相同也不跳页。
+- `lockReportForReviewDecision` 按 active report ID 执行 `SELECT ... FOR SHARE` 并持锁到用户决策事务结束；Service 随后仍须按
+  tenant / project / chapter 归属、`findLatestByChapter` 精确 ID 与 `reviewed_git_ref` 逐项验证。共享锁禁止维护侧在报告通过校验后、
+  章节与事件提交前软删该行；新的 Reviewer 报告则与用户决策共用章节行锁串行化，不能穿过“当前最新报告”判断窗口。
+- #133 只提供持久化地基。#130 的 Reviewer application service 必须在同一 tenant transaction 内把
+  `insertReport` 与 `review.report_created` / 任务终态 / 章节状态事件组合提交；Repository 本身不追加事件。
+
 #### keyset 游标健壮性约定（列表 repo 统一，#27）
 
-- **解码翻译**：project / chapter / rule / chapter-version 列表 repo 统一经 `decodeAndParseCursor(cursor, schema)` 解码，把三类「非法游标」翻成 `DomainError('request.invalid_cursor')`（400）而非裸抛：① 字符集合法但内容非 JSON 的串（`JSON.parse` 抛 `SyntaxError`）；② 把 A 列表游标回传 B 列表（跨列表 / 缺字段，zod 校验失败）；③ 形状正确但字段值不满足排序键数据库值域——章节号须是 PG `integer` 范围内正整数；时间戳除 ISO 校验外须排除 PG `timestamptz` 不接受的 year 0000；text 次级键须排除 PG text 不接受的 NUL。若不翻译，前两类及值级校验缺口都可能越过 DomainError/AppError 边界 → 全局 `onError` 吞成 `system.unknown`(500)，把「客户端传坏游标」误报成服务器错误（对齐 `m1-api-contract §1.4/§1.5.1`）。`route-helpers.parsePageQuery` 仅校验 base64url 字符集，不做 JSON / schema 校验，故翻译落在 repo 解码点。
-- **固定 payload 与旧值失效**：四类 repo 都严格校验 `v=1`、对应 `sort` 和完整字段名；project / chapter / version 的历史 shorthand `{u,i}` / `{n}` / `{c,g}` 不兼容双读，统一按缺字段返回 `request.invalid_cursor`。章节 keyset 使用 `(chapter_number ASC, id ASC)`，不能只比较章号而漏掉契约次级键。
-- **时间戳游标毫秒精度**：以 `(updated_at|created_at, 次级键)` 为 keyset 的列表（`listProjects` / `listVersions`），游标时间戳来自 JS `Date.toISOString()`（毫秒精度），而 PG 列存微秒——keyset 行值比较与 ORDER BY **两侧都用 `date_trunc('milliseconds', …)`** 对齐到毫秒，否则同毫秒不同微秒的行（µs > 游标 ms）会被整组判「不小于游标」漏翻（跳页）。`listChapters` 以整数 `chapter_number` 为游标，无此问题。
+- **解码翻译**：project / chapter / rule / chapter-version / review-report 列表 repo 统一经 `decodeAndParseCursor(cursor, schema)` 解码，把三类「非法游标」翻成 `DomainError('request.invalid_cursor')`（400）而非裸抛：① 字符集合法但内容非 JSON 的串（`JSON.parse` 抛 `SyntaxError`）；② 把 A 列表游标回传 B 列表（跨列表 / 缺字段，zod 校验失败）；③ 形状正确但字段值不满足排序键数据库值域——章节号须是 PG `integer` 范围内正整数；时间戳除 ISO 校验外须排除 PG `timestamptz` 不接受的 year 0000；text 次级键须排除 PG text 不接受的 NUL。若不翻译，前两类及值级校验缺口都可能越过 DomainError/AppError 边界 → 全局 `onError` 吞成 `system.unknown`(500)，把「客户端传坏游标」误报成服务器错误（对齐 `m1-api-contract §1.4/§1.5.1`）。`route-helpers.parsePageQuery` 仅校验 base64url 字符集，不做 JSON / schema 校验，故翻译落在 repo 解码点。
+- **固定 payload 与旧值失效**：五类 repo 都严格校验 `v=1`、对应 `sort` 和完整字段名；project / chapter / version 的历史 shorthand `{u,i}` / `{n}` / `{c,g}` 不兼容双读，统一按缺字段返回 `request.invalid_cursor`。章节 keyset 使用 `(chapter_number ASC, id ASC)`，不能只比较章号而漏掉契约次级键。
+- **时间戳游标毫秒精度**：既有 `(updated_at|created_at, 次级键)` 列表（`listProjects` / `listVersions`）的 PG 列存微秒，而游标来自 JS `Date.toISOString()`（毫秒精度），故 keyset 行值比较与 ORDER BY **两侧都用 `date_trunc('milliseconds', …)`** 对齐，避免同毫秒不同微秒的行跳页。`review_reports.created_at` 从建表起固定为 `timestamptz(3)`，可以直接按原列比较并完整利用 `(tenant_id, project_id, chapter_id, created_at DESC, id DESC)` 索引；`listChapters` 以整数 `chapter_number` 为游标，无时间精度问题。
 
 ### 6.4 UsageRepository
 
@@ -369,10 +456,15 @@ M1 必需：
 interface UsageRepository {
   appendUsageEvent(input: LlmUsageEventInput): Promise<LlmUsageEventRecord>;
   upsertMonthlyBucket(delta: UsageDelta): Promise<QuotaMonthlyBucketRecord>;
+  listTaskUsage(taskId: string, chapterId: ChapterId): Promise<LlmUsageEventRecord[]>;
+  listProjectTaskUsage(taskId: string, projectId: ProjectId): Promise<LlmUsageEventRecord[]>;
 }
 ```
 
 `llm_usage_events` append 失败必须让上层 LLM 调用失败。禁止 UPDATE / DELETE usage event。
+Writer 严格恢复只读取同 `task_id + chapter_id` 的 journal；Director 主 turn 只读取同
+`task_id + project_id AND chapter_id IS NULL` 的 journal。两者都按 `(occurred_at ASC, id ASC)` 返回物理 attempt，调用方
+必须逐行复核 tenant/user/task_kind/归因与终态聚合证据，不能仅相信 Gateway 返回的内存数组。
 
 ### 6.5 EventStoreRepository
 
@@ -432,7 +524,9 @@ interface IdempotencyRepository {
 - `operation_context` 只用于恢复外部副作用所需的稳定身份，必须经 operation 专属严格 decoder 校验。需要 context 的 started/reclaim 行若值缺失或损坏，UoW 以确定性内部错误响亮上报并落 final `system.unknown`，不得按普通未知错误归为 retryable 形成重试风暴。
 - 终态不可逆：`markSucceeded` / `markFailedRetryable` / `markFailedFinal` 都只能以 CAS 从 `processing` 转移；`succeeded` / `failed_final` 不得被任何失败回写、迟到成功或 reclaim 覆盖。`failed_retryable → processing` 只允许由持有 `FOR UPDATE` 行锁的 `begin/reclaim` 执行。CAS 未命中时必须在同一事务重读并区分既有终态；行缺失或仍为其它非终态属于持久化不变量错误，必须响亮失败，不能静默当作已写成功。
 
-M1 processing 超时默认 15 分钟；`chapter.generate` 可设 60 分钟。超时后同 key + 同 hash 可由 service 把记录重新置为 `processing` 并重试。
+M1 processing 超时默认 15 分钟；`chapter.generate` 与 `chapter.review` 设为 60 分钟。Reviewer 的公开 500k 正文会串行切片，
+单次 Gateway 最坏含两次 120 秒 attempt，15 分钟不足以覆盖合法任务；60 分钟覆盖该有界最坏调用链及 PG/Gitea/配额开销。
+超时后同 key + 同 hash 可由 service 把记录重新置为 `processing` 并重试。
 
 ---
 
@@ -556,6 +650,75 @@ M1 规则：
   租约 release 与后台 Promise settle 后才释放连接；进程级 45 秒上限覆盖 app pool 的 30 秒全局 SQL 上限及后续清理，
   不能只发 abort 后依赖短窗口强退。
 
+### 7.5 Director JSON 写操作：消息 exactly-once 与持久化 fencing
+
+`director.message.create` 固定同步 HTTP，但 provider 内部走 stream。它不能套用“一个 PG 回调完成全部工作”的普通 UoW，
+因为安全 user message 必须先提交，provider 可能随后失败；因此复用同一 IdempotencyRepository 状态机并采用以下分段事务：
+
+1. HTTP 边界完成认证、CSRF、共享 schema 与 project/main-conversation 可见性校验后，先执行 idempotency `begin`。
+   首次 begin 原子冻结
+   `DirectorMessageOperationContextV1 { v:1, conversation_id, user_message_id, director_message_id, task_id }`；
+   `user_message_id` 必须等于已进入 request hash 的 `client_message_id`。processing/retryable reclaim 解码并复用首次值，
+   绝不能创建新 task 或新 message ID。
+2. `begin` 成功后才运行 L1 `chat_input`。命中时不取 turn lease、不写 conversation message、不调用 provider；在独立
+   失败事务把同一幂等行冻结为 `failed_final(content_safety.blocked)`，并只追加脱敏安全审计。同 key replay 返回首次
+   `blocked_terms` 快照。
+3. L1 通过后获取 `tenant_id + conversation_id` 的可续租 main-turn lease。不同 key 争用活 lease 返回并冻结
+   `director.turn_in_progress`，且不写 user message；相同 key 尚在 processing 早已由 `begin` 返回
+   `request.idempotency_in_progress`。Valkey owner token 不是 fencing token。
+4. 首次执行在 tenant transaction 内经 `appendUserMessage` 重新锁定并校验项目仍为 `INSPIRATION`，再写 user 行、
+   推进 conversation revision，并追加
+   `conversation.message_added` v2 + 唯一 `agent.task_started`。reclaim 若发现完全匹配的 user 行与 started 事件则复用；
+   部分存在、字段不符或多义证据属于确定性不变量错误，final 500 fail loud，不能再插一条“兜底”消息。
+5. Context 只装配该 user 行的 `conversation_id + anchor_message_id` 快照；Director 调
+   `Gateway.callStream`，由服务端 observer 完整聚合内容，计量由 `meteredLlmStream` 提交。临时 provider/事务失败可把
+   幂等行标为 `failed_retryable` 并写 `llm.error_occurred`；同 key reclaim 仍复用原 `task_id` 与 user anchor，不重复
+   `agent.task_started`。只有 operation 进入不可重试终态时才追加一次 `agent.task_failed`；成功只追加一次
+   `agent.task_completed`，同一 task 不允许两个 terminal task 事件。
+6. 成功输出在最终 tenant transaction 内调用 `appendDirectorMessageIfCurrent`，以 anchor sequence/last pointer 与项目
+   `INSPIRATION` 状态做持久化 CAS；命中后原子插入冻结 ID 的 Director 行、追加
+   `conversation.message_added / llm.stream_completed / agent.task_completed`，并 `markSucceeded` 保存完整同步响应快照。
+   CAS 未命中则事务不写回复，以 `director.turn_superseded` + `agent.task_failed(retryable=false)` 收敛为
+   `failed_final`；已经提交的真实 usage 保留。客户端必须 refetch，不得用同 key 把迟到回复插回旧位置。
+
+严格恢复先于再次调用 provider：若冻结的 Director message、配对 user message、两条 message event、terminal usage 与
+task-completed 证据唯一且完全一致，而 idempotency 仍非 success，则在短事务补 `markSucceeded` 并 replay；任一证据缺损或
+多义必须 fail closed。若只有 user message 且 anchor 仍是当前末尾，可在同 task 下重试 provider；若 anchor 已被后续消息
+替代或项目已推进，则直接 final `director.turn_superseded`。这里的 exactly-once 指**一个逻辑 turn 最多一条 user 与一条
+Director 消息、一个稳定 task 和一份成功响应**；物理 provider attempt 仍可能因明确回滚后重试而多次发生，每次实际 usage
+都必须如实记账，不能声称 provider exactly-once。
+
+`project.stage.advance` 也必须先走幂等 begin，再争用同一个 main-turn lease。持有 lease 后在 tenant transaction 内锁定
+project 与 main conversation，复核当前状态和 `hasSuccessfulPair`，再原子更新状态、追加
+`project.stage_advanced` v2 并 `markSucceeded`。活跃主 turn 存在时返回 `director.turn_in_progress`；若旧 holder 的 lease
+已过期，advance 可取得 lease 并先提交，但旧 holder 随后仍会被上面的 `project.status == INSPIRATION` CAS fence 拒绝，
+不会在 OUTLINE 后追加迟到回复。
+
+### 7.6 Director side JSON 操作：ephemeral idempotency 与审计边界
+
+`director_side_query` 不能复用 §7.5 的 PG IdempotencyRepository：其 success response 含临时 question/answer，冻结后会
+突破 TTL。side route 因此不产生 `OperationType`，也不调用 `IdempotencyRepository`；创建、消息与关闭分别依赖 path
+`side_thread_id`、Valkey `client_message_id + request_hash` operation ledger 与幂等 DELETE。完整 wire/错误语义见
+`../api/m1-api-contract.md §7.3`，key/state 原子性见 `data-model.md §1.4.1`。
+
+Side application service 不注入 `ConversationRepository` / `ProjectRepository` 的写能力。生产组合必须拆成：
+
+- `DirectorSideAnchorReader`：只读 project、唯一 main conversation 与 `sequence <= anchor` 消息；
+- `DirectorSideThreadStore`：只通过受限 Lua 端口操作 Valkey meta/state/open/lease；
+- `DirectorSideAuditPort`：只允许追加内容安全摘要、`agent.task_* / llm.*`，并查询当前 task usage 以核对 Gateway evidence；
+- Context/Gateway/quota/content-safety/ToolRegistry：沿既有只读或计量端口接入。
+
+固定跨存储顺序为 Valkey claim → task-start audit → provider/usage → terminal audit → Valkey publish。没有跨 PG/Valkey 的
+伪事务：terminal audit 未成功前不得公开 answer；terminal audit 已成功但 thread 随后关闭/过期时，task completed 仍真实
+表示计算已完成，result 只因 ephemeral lifecycle 被丢弃。任何 Store CAS 失败都不能反向删除 usage/audit，更不能把答案
+写进主 conversation“补偿”。close 永远先清正文；若 terminal audit 暂不可用，只保留无正文 closing metadata 与结构化
+错误，受管 task finalizer 在 hard TTL 内收敛，不能恢复正文来重试业务发布。
+
+HTTP abort 与主 Director 一样只 detach；retryable side attempt 已 terminal 后，同 logical message 才能以新 `task_id` 显式
+重试。非正常 API 崩溃留下的 active attempt 由 30s lease 标识；下一次访问发现 state.active_turn 存在而 owner lease 不存在
+时，先以原 task ID追加 `agent.task_abandoned`，再把 operation 原子转为 retryable。不得后台自动调用 provider，也不得在
+缺少明确 client replay 时生成新 task。
+
 ---
 
 ## 8. Service Facade
@@ -573,6 +736,7 @@ type OperationType =
   | "chapter.revert"
   | "chapter.generate"
   | "chapter.review"
+  | "chapter.review.decision.create"
   | "director.message.create"
   | "project.stage.advance"
   | "outline.update"
@@ -600,8 +764,8 @@ interface CommandContext {
 
 1. 计算 `requestHash`，并生成本次候选 `ProjectCreateOperationContextV1 = { v:1, project_id:UUIDv7, default_volume_id:UUIDv7 }`；`git_repo_path = repos/{project_id}` 只从 context 推导。
 2. 调 `withIdempotentUnitOfWork(ctx, opts, fn)`；`opts` 固定 `operationContext={ initialValue:candidate, decode:strictV1 }`、`recoverCommittedResult`、`successStatus=201`、`resourceType="project"`、`resourceIdOf=(project)=>project.id`、`toSnapshot`。tx1 对新 key 保存候选 context；failed_retryable / 过期 processing reclaim 则返回首次 context，忽略本次候选。
-3. `recoverCommittedResult` 在任何 Gitea 调用前按 context 查询项目、指定默认卷及两条创建事件。只有项目仍是该命令创建后的原始字段集（含 title/template/guidance/auto/cost/初始 status/空配置/CNY/git path/未删除）、默认卷 ID 与全部默认字段一致、`project.created` / `volume.created` 事件 identity 与 payload 一致时才返回 recovered；这利用“外部建仓成功先于 tx2 原子提交”的顺序证明该仓已由首次执行建立。恢复命中由 UoW 原子补回 `succeeded` 快照并直接 replay，不再调用 Gitea、不重插业务行或事件。
-4. 未发现已提交结果时，UoW `externalEffect(ctx, persistedContext)`（tx1 提交后、tx2 前）执行 ① 用持久化 `project_id` 推导 path 并 `gitRepoProvisioner.createRepo`；成功后把同一 identity 作为 effect 交给 tx2。tx2 回调按序 ② `insertProject` → ③ 用持久化 `default_volume_id` 执行 `insertVolume`（`volume_number=1`、`title=第一卷`、`chapter_range=[1,100001)`）→ ④ append `project.created` 与 `volume.created`。`markSucceeded` 在同一 tx2 由 UoW 完成；默认卷失败必须连项目一起回滚。（A.11-P1 把建仓从 tx2 内上移到钩子，见 `chapter-publish-spec §3.4`。）
+3. `recoverCommittedResult` 在任何 Gitea 调用前按 context 查询项目、指定默认卷、项目唯一主 conversation 与创建事件。只有项目仍是该命令创建后的原始字段集（含 title/template/guidance/auto/cost/初始 status/空配置/CNY/git path/未删除）、默认卷与主 conversation 唯一且字段一致时才继续。`project.created` v3 必须以 `main_conversation_id` 精确指向该行，并存在同事务、同 identity 的 `volume.created` / `conversation.created`；v1/v2 历史项目允许由 #132 migration 回填 conversation 且没有伪造的 `conversation.created`，但仍须按旧版本规则严格校验 project/default-volume 事件。这样既不把新写漏事件当成功，也不毒化迁移前已提交结果。恢复命中由 UoW 原子补回 `succeeded` 快照并直接 replay，不再调用 Gitea、不重插业务行或事件。
+4. 未发现已提交结果时，UoW `externalEffect(ctx, persistedContext)`（tx1 提交后、tx2 前）执行 ① 用持久化 `project_id` 推导 path 并 `gitRepoProvisioner.createRepo`；成功后把同一 identity 作为 effect 交给 tx2。tx2 回调按序 ② `insertProject` → ③ 用持久化 `default_volume_id` 执行 `insertVolume`（`volume_number=1`、`title=第一卷`、`chapter_range=[1,100001)`）→ ④ 生成服务端 UUIDv7 并 `insertMain`；数据库 project 唯一约束令 retry / race 最多得到一条主 conversation → ⑤ append 含 `main_conversation_id` 的 `project.created` v3、`volume.created` 与 `conversation.created`。`markSucceeded` 在同一 tx2 由 UoW 完成；默认卷、主 conversation 或任一事件失败必须连项目一起回滚。（A.11-P1 把建仓从 tx2 内上移到钩子，见 `chapter-publish-spec §3.4`。）
 5. 返回 `IdempotentOutcome<ProjectRecord>`；apps/api 据 `replayed` 分流（首次 domain→wire 映射剔除内部 `git_repo_path`，重放直接用 snapshot）。
 
 **跨存储顺序与幂等（§1.3b / §7.3）**：tx1（begin）先原子持久化 `processing + operation_context`，再执行建仓，满足“先保存可恢复意图身份、再做副作用”。钩子建仓成功后若 tx2 失败回滚，**retryable** reclaim 必须恢复同一 `project_id/default_volume_id`，因此 `createRepo` create-or-get 只会命中同一 path；即使 Gitea 已建仓但响应在网络中丢失，下一次仍不会换 path。**final** 失败（如 `title_conflict`）由 `compensateExternalEffect` 使用同一持久化 identity best-effort `deleteRepo`。历史 started/retryable 行没有合法 context 时无法证明旧副作用对应哪个 path，必须 final 500 + 告警，交孤儿仓对账，不能用新身份“猜测恢复”。
@@ -727,6 +891,8 @@ M1.A.05 / M1.A.06 完成前至少覆盖：
 | `failed_retryable` 可重试                | 同 key + 同 hash 可以再次进入 processing。                |
 | 创建项目跨存储失败恢复                   | Gitea 成功 PG 失败或建仓响应丢失后，同 key reclaim 复用同一 project/default-volume/path，只存在一个 repo；旧行缺 context fail closed。 |
 | 项目默认卷原子创建 / 旧数据回填          | 每项目恰有 active volume 1；项目与默认卷同成败；Chapter volume_id 非空且有 FK。 |
+| 项目主 conversation 原子创建 / 回填      | 每项目恰有一条主 conversation；新项目与主会话同成败，既有项目 migration 补齐，发现多会话脏数据时 fail loud。 |
+| Director 消息 exactly-once / fencing     | 同 key reclaim 复用 user/director/task 身份；重复 client ID 冲突不覆盖；迟到 holder、后到 turn 或阶段先推进时最终 CAS 不追加回复。 |
 | Rule 创建 / 列表 / revision PATCH        | 真 PG 覆盖 create replay、chapter 冲突、keyset、无变化不增 revision、PATCH 409 current。 |
 | Chapter 的 Volume / Rule 断言            | 默认卷解析成功；显式跨 tenant/project/deleted 卷与错 chapter/volume Rule 均按稳定 404 拒绝。 |
 | handler 不直接访问 DB                    | lint 或结构测试约束 apps/api routes 不 import db client。 |

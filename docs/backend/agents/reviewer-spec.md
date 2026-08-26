@@ -40,7 +40,7 @@ Reviewer 的核心目标是：
 - 检查长期一致性是否被破坏
 - 发现会影响后续创作推进的关键风险
 - 输出结构化报告，供 Director 归纳与转译
-- 在必要时阻塞下一章推进，防止错误继续扩散
+- 在必要时标记阻塞风险并建议暂停下一章推进，防止错误继续扩散
 
 ### 2.2 非目标
 
@@ -54,9 +54,11 @@ Reviewer 在 Phase 1 中**不承担**以下职责：
 
 ### 2.3 与其他 Agent 的边界
 
-系统级 Agent 分工由 `../../architecture.md §4.1.1 Agent 协作矩阵` 统一定义，本节不再重复列举。Reviewer 特有的定位可以用一句话概括：**Reviewer 是系统中唯一的"质量裁定者"**——它不生成、不协调、不转译，只负责在结构化基线之上独立判断章节能否通过，并在必要时阻塞下一章推进。
+系统级 Agent 分工由 `../../architecture.md §4.1.1 Agent 协作矩阵` 统一定义，本节不再重复列举。Reviewer 特有的定位可以用一句话概括：**Reviewer 是系统中唯一的"质量裁定者"**——它不生成、不协调、不转译，只负责在结构化基线之上独立判断章节质量、给出处理建议并标记阻塞风险，但不拥有章节终态决策权。
 
 这条定位引出两条红线：第一，Reviewer 不直接面向用户展开长篇解释，所有对用户的表达都经由 Director 转译；第二，Reviewer 只消费图谱作为审核基线，不承担图谱构建本身——避免"审核者同时维护自己的判断依据"造成的闭环污染。
+
+第三条状态红线是：Reviewer 的 `conclusion`、问题 `severity` 与 `blocks_next_chapter` 都只属于报告事实。一次审核成功固定触发 `REVIEWING → USER_REVIEW`，Reviewer 不得直接选择或写入 `APPROVED / REVISING / BLOCKED`；三个终态只能由用户通过独立决策接口授权。
 
 ---
 
@@ -145,12 +147,15 @@ end
 
 **两轮内部允许自驱查证**：textual / structural 是装配模板与审核层次，不是固定死的工具轮次。Reviewer 在同一个 `chapter_review` 任务内可以根据当前证据自主决定是否继续调用 `resolveEvidence`、`computeMetrics`、pending patch 对照或补充上下文，直到足以产出报告、达到预算 / tool round 上限，或触发 `uncertain_needs_user` / `circuit_breaker`。这一自驱循环必须遵循 `../../architecture.md §8.7.2.1` 与 `../services/context-orchestrator-spec.md §5.2`，每轮继续查证都要有结构化 `rationale`。
 
+**审核成功的唯一状态收敛**：报告通过 schema 校验并与对应章节快照一起持久化后，章节无条件从 `REVIEWING` 进入 `USER_REVIEW`，与内部 `conclusion` 及 wire summary 的映射结果无关。随后由 Director 转译报告、用户明确决策；Director 文本或 Reviewer 建议不能替代用户决策 API。
+
 ### 3.3 工作流约束
 
 - Reviewer 不跳过审核直接放行章节。
 - Reviewer 不绕过 Director 直接主导后续创作决策。
 - Reviewer 的报告应服务于后续流程推进，而不是停留在抽象评论层。
 - 对于阻塞性问题，Reviewer 必须明确标记风险等级与建议处理路径。
+- Reviewer 审核成功只允许 `REVIEWING → USER_REVIEW`；禁止按 conclusion 直接写 `APPROVED / REVISING / BLOCKED`。
 
 ---
 
@@ -387,6 +392,8 @@ Reviewer 的审核结论至少应包含明确等级，用于支撑后续流程�
 - **必须修改**：章节存在明显问题，需要先修复再继续推进。
 - **必须回退**：章节问题已超出局部修补范围，需要回退到大纲或细纲层重新调整。
 
+这四个内部结论都是**报告建议**，不对应章节状态的自动写入。M1 wire summary 的三值 conclusion 只做确定性压缩展示，映射真相源见 `../api/m1-api-contract.md §8.4`；无论映射结果为何，审核成功状态都固定为 `USER_REVIEW`。
+
 ### 7.2 问题分级
 
 为便于 Director 归纳与排序，Reviewer 应对问题进行分级：
@@ -420,6 +427,8 @@ Reviewer 的审核结论至少应包含明确等级，用于支撑后续流程�
 - 回退细纲
 - 回退大纲 / 细纲并重新对齐图谱
 
+这里的“阻塞”是报告级建议：`severity: 'blocking'` 与 `blocks_next_chapter: true` 负责让 UI / Director 在 `USER_REVIEW` 强提示风险，不授权 Reviewer 把章节写成 `BLOCKED`。是否进入 `BLOCKED` 仍由用户显式决策。
+
 ---
 
 ## 9. 审核报告输出结构
@@ -432,6 +441,8 @@ Reviewer 的输出是**证据链驱动的结构化报告**——不是"自由文
 interface ReviewReport {
   report_id: string;
   chapter_id: string;
+  reviewed_chapter_revision: number;  // Reviewer 实际读取的章节主 revision
+  reviewed_git_ref: string;           // Reviewer 实际读取的正文版本；用户决策时与当前正文比对
   conclusion: 'pass' | 'proceed_with_issues' | 'must_revise' | 'must_rollback';
   issues: ReviewIssue[];
   overall_recommendation: 'continue' | 'local_revise' | 'rewrite_chapter' | 'rollback_outline';
@@ -469,6 +480,10 @@ type EvidenceRef =
   | { kind: 'pending_patch'; pending_patch_id: string };
 ```
 
+合法空正文仍是一次审核输入，而不是来源损坏：Orchestrator 以 `body_status=empty` 明示且不生成伪段落。此时 provider 输出必须
+固定为 `conclusion='must_revise' + overall_recommendation='rewrite_chapter' + issues=[]`。该组合由 Reviewer service 在解析
+JSON 后依据冻结的 `current_chapter_slice.total_paragraphs=0` 强制校验；prompt 只负责引导，不能充当可信校验边界。
+
 ### 9.2 规则化指标示例
 
 不同维度的 `metrics` 字段应尽量包含可计算指标，供 Director 做代码侧独立对照：
@@ -482,7 +497,7 @@ type EvidenceRef =
 
 ### 9.3 报告持久化
 
-完整报告写入独立 PG 表 `review_reports`；Director 主上下文只持有 `report_id` 与结论级摘要（conclusion / overall_recommendation / 问题数量 / 阻塞问题数量）。Director 需要具体问题细节时通过 `report_id` 向 Context Orchestrator 懒加载。这是"**会议纪要 vs 会议录音**"模式的典型实践。
+完整报告连同 `reviewed_chapter_revision + reviewed_git_ref` 写入独立 PG 表 `review_reports`；二者共同证明 Reviewer 实际审核的正文快照，不能由 wire mapper 或后续用户决策改写。`review.report_created.task_id` 指向该任务唯一的 `agent.task_started` v2，从而可追到冻结的最近章 ID/ref，不靠 trace 或时间猜测证据基线。Director 主上下文只持有 `report_id` 与结论级摘要（conclusion / overall_recommendation / 问题数量 / 阻塞问题数量）。Director 需要具体问题细节时通过 `report_id` 向 Context Orchestrator 懒加载。这是"**会议纪要 vs 会议录音**"模式的典型实践。
 
 ### 9.4 任务的无状态性（Layer C）
 
@@ -491,6 +506,7 @@ Reviewer 每次审核是一次**独立、无状态**的调用，严格遵循 `..
 - **任务起止清晰**：每次审核由 Director 通过 `orchestrator.assemble(tenantContext, { agent: 'reviewer', task_kind: 'chapter_review', assembly_template: 'reviewer_textual', chapter_id, ... })` 显式开启第 1 轮；Reviewer 内部再调一次 `assemble(tenantContext, { assembly_template: 'reviewer_structural', task_id, pending_patch_id, ... })` 完成第 2 轮；产出合并的 `ReviewReport` 后由 Director 调用 `orchestrator.closeTask(taskId, outcome)` 关闭（详见 `../services/context-orchestrator-spec.md §3.2`）
 - **跨任务零残留**：审核章 N 的 live context（对话历史、tool_result 缓存、推理片段）在任务关闭时完全丢弃，不会影响章 N+1 的审核基线——下一次审核的所有上下文由 Orchestrator 从长期事实层 + EventStore 重新装配
 - **事实只走持久化渠道**：跨越任务边界需要保留的信息全部走结构化渠道——`ReviewReport` 进 `review_reports` 表、证据指针写入 `evidence_refs` 字段、规则化指标写入 `metrics` 字段、整份报告作为 `review.report_created` 事件进 EventStore
+- **任务内来源只冻结一次**：`agent.task_started(kind_version=2)` 持久化当前章 revision/ref 与最近章 ID/ref；textual continuation 和 retryable reclaim 都只按该 snapshot 重装，禁止每片重新选择“最近三章”后把不同基线合入同一报告
 - **与多轮工具调用的关系**：Reviewer 若在单次审核内调用 `computeMetrics` 填充 `metrics`、或调用 `resolveEvidence` 对 pending 增量做交叉核验，这些多轮过程的 live context 治理由 `../services/context-orchestrator-spec.md §5.2 Layer B` 承担
 - **自驱停止条件**：Reviewer 结束审核时必须给出 `stop_reason`。证据足够时使用 `enough_evidence` 或 `task_complete`；证据不足但继续查证已无新增信息时使用 `no_new_information`；预算或熔断触发时使用 `budget_near_limit` / `circuit_breaker` 并交由 Director 转译。
 
@@ -527,6 +543,10 @@ Reviewer 不直接向用户转发原始审核报告，而是将结构化审核�
   - 向用户给出清晰的处理路径
   - 推动继续推进、局部修改、整章重写或回退大纲/细纲的实际流程
 
+- **用户** 负责：
+  - 在章节进入 `USER_REVIEW` 后，基于当前报告显式选择 `APPROVED / REVISING / BLOCKED`
+  - 通过幂等、带章节 revision 与报告身份校验的独立接口授权最终状态迁移
+
 ### 10.3 至少覆盖的处理路径
 
 Director 基于 Reviewer 报告，至少应向用户组织以下处理路径：
@@ -544,6 +564,7 @@ Director 基于 Reviewer 报告，至少应向用户组织以下处理路径：
 - 不将模板作为正式强审核基线
 - 风格审核纳入范围，但权重较低
 - 不承担直接自动改稿职责
+- 不根据报告 conclusion / severity 直接推进章节终态；审核成功统一进入 `USER_REVIEW`
 - 不发展为重型网文专项独立审核系统，而是在统一审核框架中吸收必要的节奏、规则与 plotline 推进检查
 
 ---

@@ -12,13 +12,26 @@
  * 的 listVersions/getVersion/diffVersions）；③ re-export 结果类型，保持包根 `export *` 的公开面与拆分前一致。
  * 具体实现与设计抉择分见各子模块；跨存储一致性模型见 chapter-publish-spec §3.5。
  */
-import type { ChapterId, Page, ProjectId, TenantContext } from "../context.ts";
-import type { WithIdempotentUnitOfWork, WithTenantTransaction } from "../db/transaction.ts";
-import type { SaveDraftCommand } from "../domain/commands.ts";
+import type {
+  ChapterId,
+  CommandContext,
+  Page,
+  ProjectId,
+  RequestContext,
+  TenantContext
+} from "../context.ts";
+import type {
+  IdempotentOutcome,
+  WithIdempotentUnitOfWork,
+  WithTenantTransaction
+} from "../db/transaction.ts";
+import type { CreateChapterReviewDecisionCommand, SaveDraftCommand } from "../domain/commands.ts";
 import type { ChapterRecord } from "../domain/records.ts";
+import type { ReviewReportRecord } from "../domain/review-report.ts";
 import { DomainError } from "../errors.ts";
 import type { ChapterListQuery, DraftSaveResult } from "../repositories/chapter-repository.ts";
 import { DraftRevisionConflictError } from "../repositories/pg/errors.ts";
+import { type ChapterReviewDecisionResult, createChapterReviewDecision } from "./chapter-review-decision.ts";
 import {
   chapterWriteInvariant,
   makeChapterConflictError,
@@ -50,9 +63,14 @@ import { revertChapter } from "./chapter-revert.ts";
 // 据此把它们暴露给 apps/api 的 wire mapper。拆分后类型迁到子模块，此处 re-export 保公开面不变（不改 index.ts）。
 export type { ChapterPublishResult, ChapterVersionContent, ChapterVersionDiff, ChapterVersionListItem };
 export type { ChapterConflictErrorCode };
+export type { ChapterReviewDecisionResult };
 
-export interface ChapterWithContent {
+export interface ChapterDetail {
   readonly chapter: ChapterRecord;
+  readonly latestReview: ReviewReportRecord | null;
+}
+
+export interface ChapterWithContent extends ChapterDetail {
   readonly content: string;
 }
 
@@ -61,6 +79,8 @@ export interface ChapterWithContent {
 export interface ChapterService extends ChapterWriteMethods, ChapterVersionReadMethods {
   // 读：不存在 / 软删 / 跨租户 → chapter.not_found；列章节先校验 project 属租户（跨租户 404 而非空列表）。
   getChapter(ctx: TenantContext, chapterId: ChapterId): Promise<ChapterRecord>;
+  // API 详情读取：在同一 tenant transaction 返回章节与最近未删除审核报告。
+  getChapterDetail(ctx: TenantContext, chapterId: ChapterId): Promise<ChapterDetail>;
   // include_content=true 专用：短 PG 事务取权威 git_ref/repo/path，事务外读 Gitea；无当前版本按 version_not_found。
   getChapterWithContent(ctx: TenantContext, chapterId: ChapterId): Promise<ChapterWithContent>;
   listChapters(
@@ -72,6 +92,13 @@ export interface ChapterService extends ChapterWriteMethods, ChapterVersionReadM
   // 状态门禁仅 USER_REVIEW / APPROVED，其余 chapter.edit_not_allowed(422)；锁失配 chapter.draft_revision_conflict(409, 带 current)。
   // 不扫内容安全（L2 高频草稿，违禁内容由 L3 publish/revert 兜底，见 content-safety.md）。
   saveDraft(ctx: TenantContext, command: SaveDraftCommand): Promise<DraftSaveResult>;
+  // 独立用户授权：仅 USER_REVIEW + 当前 revision + 最新报告可推进三个用户终态。
+  createReviewDecision(
+    ctx: TenantContext,
+    requestContext: RequestContext,
+    command: CreateChapterReviewDecisionCommand,
+    opts: CommandContext
+  ): Promise<IdempotentOutcome<ChapterReviewDecisionResult>>;
 }
 
 export interface ChapterServiceDeps {
@@ -85,6 +112,8 @@ export interface ChapterServiceDeps {
   readonly gitHistoryReader: GitHistoryReader;
   // domain ChapterRecord → JSON-safe 资源快照（A.08 路由注入真实 wire mapper；core 不 import wire DTO）。
   readonly toChapterSnapshot: (chapter: ChapterRecord) => unknown;
+  // 用户决策结果（章节 + 最新报告）→ ChapterResource；成功快照必须包含 latest_review。
+  readonly toChapterReviewDecisionSnapshot: (result: ChapterReviewDecisionResult) => unknown;
   // publish 结果 → ChapterVersionResource 快照（边界注入；幂等重放与首次响应用同一份映射，core 不 import wire DTO）。
   readonly toChapterVersionSnapshot: (result: ChapterPublishResult) => unknown;
   // 三类章节乐观锁冲突 → JSON-safe current（API 边界注入经 Zod 校验的 wire mapper）。
@@ -101,6 +130,8 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
       createChapterOp(deps, ctx, requestContext, command, opts),
     publish: (ctx, requestContext, command, opts) => publishChapter(deps, ctx, requestContext, command, opts),
     revert: (ctx, requestContext, command, opts) => revertChapter(deps, ctx, requestContext, command, opts),
+    createReviewDecision: (ctx, requestContext, command, opts) =>
+      createChapterReviewDecision(deps, ctx, requestContext, command, opts),
     ...versionRead,
 
     getChapter(ctx, chapterId) {
@@ -112,10 +143,20 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
       });
     },
 
+    getChapterDetail(ctx, chapterId) {
+      return deps.withTenantTransaction(ctx, async (tx) => {
+        const chapter = await requireVisibleChapter(tx, chapterId);
+        await requireOwningProject(tx, chapter.projectId, chapterId);
+        const latestReview = await tx.reviewReports.findLatestByChapter(chapter.projectId, chapter.id);
+        return { chapter, latestReview };
+      });
+    },
+
     async getChapterWithContent(ctx, chapterId) {
       const read = await deps.withTenantTransaction(ctx, async (tx) => {
         const chapter = await requireVisibleChapter(tx, chapterId);
         const project = await requireOwningProject(tx, chapter.projectId, chapterId);
+        const latestReview = await tx.reviewReports.findLatestByChapter(chapter.projectId, chapter.id);
         if (chapter.gitRef === null) {
           throw new DomainError("gitea.version_not_found", {
             params: { chapter_id: chapterId, sha: null }
@@ -123,6 +164,7 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
         }
         return {
           chapter,
+          latestReview,
           gitRepoPath: project.gitRepoPath,
           filePath: buildChapterFilePath(chapter.chapterNumber),
           gitRef: chapter.gitRef
@@ -136,7 +178,7 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
           params: { chapter_id: chapterId, sha: read.gitRef }
         });
       }
-      return { chapter: read.chapter, content: file.content };
+      return { chapter: read.chapter, latestReview: read.latestReview, content: file.content };
     },
 
     listChapters(ctx, projectId, query) {

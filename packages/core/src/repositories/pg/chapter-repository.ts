@@ -23,7 +23,7 @@ import type {
   ChapterRepository,
   ChapterRevertInput,
   ChapterStatusTransition,
-  ChapterWriterStateTransition,
+  ChapterStateTransition,
   ClearPublishedDraftIfCurrentInput,
   DraftSaveInput,
   DraftSaveResult,
@@ -144,6 +144,17 @@ export class PgChapterRepository implements ChapterRepository {
         )
       )
       .returning();
+    return rows[0] ?? null;
+  }
+
+  async lockChapterForReviewDecision(chapterId: ChapterId): Promise<ChapterRecord | null> {
+    // 不把 expected revision 放进 SELECT：service 必须先锁住当前行，再稳定地按 revision → status → report 顺序拒绝。
+    const rows = await this.tx
+      .select()
+      .from(chapters)
+      .where(and(eq(chapters.id, chapterId), isNull(chapters.deletedAt)))
+      .limit(1)
+      .for("update");
     return rows[0] ?? null;
   }
 
@@ -296,7 +307,7 @@ export class PgChapterRepository implements ChapterRepository {
     return rows[0] ?? null;
   }
 
-  async transitionWriterState(input: ChapterWriterStateTransition): Promise<ChapterRecord | null> {
+  async transitionChapterState(input: ChapterStateTransition): Promise<ChapterRecord | null> {
     const fromSubstate =
       input.fromDraftSubstate === null
         ? isNull(chapters.draftSubstate)

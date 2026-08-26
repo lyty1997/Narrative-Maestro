@@ -5,12 +5,12 @@
  */
 
 /**
- * 业务路由：单章节读取 + publish / revert + 版本读（挂 /api/v1/chapters，已过 auth-boundary + CSRF + domain-error-boundary）。
+ * 业务路由：单章节读取 + generate / review / publish / revert + 版本读（挂 /api/v1/chapters，已过 auth-boundary + CSRF + domain-error-boundary）。
  *
- * 章节 create/list 是项目下子资源（在 routes/projects.ts）；本路由承载顶层 by-id 读取、publish（P3）、版本读 versions/diff（P4）、revert（P5）。
+ * 章节 create/list 是项目下子资源（在 routes/projects.ts）；本路由承载顶层 by-id 读取、generate、review、publish（P3）、版本读 versions/diff（P4）、revert（P5）。
  *
  * 分层同 projects 路由：handler 只做 wire↔domain 映射 + 调 service + 按 outcome 分流；
- * publish / revert 是幂等写——requireCommandContext 取 Idempotency-Key（scope=chapter.publish / chapter.revert），service 走 UoW；
+ * generate / review / publish / revert 是幂等写——requireCommandContext 按 endpoint 取固定 scope，service 走 UoW；
  * DomainError（not_found / *_conflict / gitea.unavailable / gitea.version_not_found）由全局 onError 翻译（沿用「子 app 抛错父中间件 catch 不到」修法）。
  */
 import { Hono } from "hono";
@@ -19,8 +19,11 @@ import type { Context } from "hono";
 import type {
   GenerateChapterCommand,
   PublishChapterCommand,
+  CreateChapterReviewDecisionCommand,
+  ReviewChapterCommand,
   RevertChapterCommand,
   SaveDraftCommand,
+  ReviewerService,
   WriterGenerationService
 } from "@narrative-maestro/core";
 import {
@@ -28,7 +31,9 @@ import {
   ChapterGenerateRequestSchema,
   ChapterPublishRequestSchema,
   ChapterRevertRequestSchema,
-  DraftPatchRequestSchema
+  DraftPatchRequestSchema,
+  ReviewCreateRequestSchema,
+  ReviewDecisionCreateRequestSchema
 } from "@narrative-maestro/shared";
 
 import { AppError } from "../lib/app-error.ts";
@@ -39,13 +44,14 @@ import { createWriterSseChannel } from "../lib/writer-sse-channel.ts";
 import { parsePageQuery, requireUuidParam, toPageMeta } from "../lib/route-helpers.ts";
 import {
   chapterPublishResultToVersionResource,
-  chapterRecordToResource,
+  chapterDetailToResource,
   chapterVersionContentToResource,
   chapterVersionDiffToResource,
   chapterVersionListItemToResource,
   draftSaveResultToResource
 } from "../lib/wire/chapter-mapper.ts";
 import { WriterSseMapper, encodeWriterSseChunk } from "../lib/wire/llm-stream-mapper.ts";
+import { reviewReportRecordToSummary } from "../lib/wire/reviewer-mapper.ts";
 import type { BusinessRouteDeps } from "./projects.ts";
 import type { AppEnv } from "../types.ts";
 
@@ -59,6 +65,7 @@ const HTTP_QVALUE_RE = /^(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/;
 
 interface ChapterRouteDeps extends BusinessRouteDeps {
   readonly writerGenerationService: WriterGenerationService;
+  readonly reviewerService: ReviewerService;
 }
 
 function acceptsWriterSse(accept: string | undefined): boolean {
@@ -113,10 +120,10 @@ export function createChapterRoutes(deps: Readonly<ChapterRouteDeps>): Hono<AppE
     }
     if (parsedQuery.data.include_content === "true") {
       const detail = await deps.chapterService.getChapterWithContent(ctx, chapterId);
-      return ok(c, chapterRecordToResource(detail.chapter, detail.content));
+      return ok(c, chapterDetailToResource(detail, detail.content));
     }
-    const chapter = await deps.chapterService.getChapter(ctx, chapterId);
-    return ok(c, chapterRecordToResource(chapter));
+    const detail = await deps.chapterService.getChapterDetail(ctx, chapterId);
+    return ok(c, chapterDetailToResource(detail));
   });
 
   // PATCH /api/v1/chapters/{chapterId}/draft：保存作者编辑中的 L2 草稿（draft_revision 乐观锁，不推进主 revision）。
@@ -215,6 +222,52 @@ export function createChapterRoutes(deps: Readonly<ChapterRouteDeps>): Hono<AppE
       channel.close();
       throw error;
     }
+  });
+
+  // POST /api/v1/chapters/{chapterId}/review：同步执行 M1 textual 审核；完整报告留 PG，wire 只返回摘要。
+  routes.post("/:chapterId/review", async (c) => {
+    const ctx = c.get("tenantContext");
+    const requestContext = c.get("requestContext");
+    const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found", "chapter_id");
+    const body = await parseJsonBody(c, ReviewCreateRequestSchema);
+    const command: ReviewChapterCommand = {
+      chapterId,
+      chapterRevision: body.chapter_revision,
+      gitRef: body.git_ref,
+      round: body.round
+    };
+    const commandContext = requireCommandContext(c, "chapter.review");
+    const outcome = await deps.reviewerService.review(ctx, requestContext, command, commandContext);
+    if (outcome.replayed) {
+      return replayResponse(c, outcome.responseBody, outcome.responseStatus);
+    }
+    return ok(c, reviewReportRecordToSummary(outcome.result));
+  });
+
+  // POST /api/v1/chapters/{chapterId}/review-decisions：用户基于当前最新报告独立授权章节终态。
+  routes.post("/:chapterId/review-decisions", async (c) => {
+    const ctx = c.get("tenantContext");
+    const requestContext = c.get("requestContext");
+    const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found", "chapter_id");
+    const body = await parseJsonBody(c, ReviewDecisionCreateRequestSchema);
+    const command: CreateChapterReviewDecisionCommand = {
+      chapterId,
+      chapterRevision: body.chapter_revision,
+      reviewReportId: body.review_report_id,
+      decision: body.decision,
+      ...(body.reason === undefined ? {} : { reason: body.reason })
+    };
+    const commandContext = requireCommandContext(c, "chapter.review.decision.create");
+    const outcome = await deps.chapterService.createReviewDecision(
+      ctx,
+      requestContext,
+      command,
+      commandContext
+    );
+    if (outcome.replayed) {
+      return replayResponse(c, outcome.responseBody, outcome.responseStatus);
+    }
+    return ok(c, chapterDetailToResource(outcome.result));
   });
 
   // POST /api/v1/chapters/{chapterId}/publish：把 L2 草稿提交为正式版本（幂等 + 跨存储 Gitea commit）。

@@ -8,8 +8,8 @@
  * Chapter domain↔wire 映射（边界 F6/F7）：ChapterRecord（camelCase，含内部字段）→ ChapterResource / ChapterSummary。
  *
  * 同 project-mapper：映射在 apps/api 边界做，并注入给 ChapterService 作幂等 toSnapshot。经 schema.parse 兜底
- * （review #8）。M1 章节创建/读取不带正文与审核：content_markdown（走 Gitea，留 A.11）、latest_review（留 Reviewer）
- * 均不填——二者在 ChapterResource 是可选字段，省略即可；ChapterSummary 本就 omit 掉它们。
+ * （review #8）。章节创建快照不带正文与审核；详情读取和用户审核决策则通过 ChapterDetail 显式映射 latest_review。
+ * ChapterSummary 始终 omit content_markdown / latest_review。
  */
 import {
   ChapterDiffResourceSchema,
@@ -32,6 +32,7 @@ import type {
 
 import type {
   ChapterConflictErrorCode,
+  ChapterDetail,
   ChapterPublishResult,
   ChapterRecord,
   ChapterVersionContent,
@@ -40,6 +41,8 @@ import type {
   ChapterVersionRecord,
   DraftSaveResult
 } from "@narrative-maestro/core";
+
+import { reviewReportRecordToSummary } from "./reviewer-mapper.ts";
 
 // 资源与摘要共用的基础字段（snake_case）。摘要 = 基础字段（已不含 content_markdown / latest_review）。
 function baseChapterFields(chapter: Readonly<ChapterRecord>): Record<string, unknown> {
@@ -70,6 +73,20 @@ export function chapterRecordToResource(
   return ChapterResourceSchema.parse(
     contentMarkdown === undefined ? fields : { ...fields, content_markdown: contentMarkdown }
   );
+}
+
+/** 章节详情 / 用户决策结果 → 含最近审核摘要的 ChapterResource。 */
+export function chapterDetailToResource(
+  detail: Readonly<ChapterDetail>,
+  contentMarkdown?: string
+): ChapterResource {
+  return ChapterResourceSchema.parse({
+    ...baseChapterFields(detail.chapter),
+    ...(detail.latestReview === null
+      ? {}
+      : { latest_review: reviewReportRecordToSummary(detail.latestReview) }),
+    ...(contentMarkdown === undefined ? {} : { content_markdown: contentMarkdown })
+  });
 }
 
 export function chapterRecordToSummary(chapter: Readonly<ChapterRecord>): ChapterSummary {

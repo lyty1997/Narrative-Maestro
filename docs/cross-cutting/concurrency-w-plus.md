@@ -23,7 +23,8 @@ Phase 1 不做多人协作，但同一作者多设备 / 多浏览器 tab / 多�
 | **章节正文（已发布版本）** | Gitea 仓库 | git fast-forward 拒绝：提交时带 base SHA，与最新不一致即 409 |
 | **章节正文（编辑中草稿）** | `chapters.draft_content_temp` 字段 + 前端 localStorage | 三层保护（L1 localStorage / L2 服务端草稿字段 / L3 用户主动 commit），多 tab 走 `draft_revision` 独立乐观锁；详见 ../frontend/editor-and-author-mode.md |
 | **章节元数据 / 大纲 / 细纲 / 叙事线** | PostgreSQL（`chapters` / `outlines` / `rules` / `plotlines`） | 行级乐观锁：4 张表加 `revision: int`，`UPDATE WHERE revision = ?`，冲突返回 409 |
-| **`DRAFTING.streaming` 期间的章节** | Valkey 短租约 | 进入 streaming 前 `SET nm:v1:lease:chapter-stream:{tenant_id}:{chapter_id} <owner_token> NX PX 30000`，10s 滚动续期；唯一的悲观锁场景，防止多端同时触发 LLM 生成 |
+| **`DRAFTING.streaming` 期间的章节** | Valkey 短租约 + PG/Git fence | 进入 streaming 前 `SET nm:v1:lease:chapter-stream:{tenant_id}:{chapter_id} <owner_token> NX PX 30000`，10s 滚动续期；防止多端同时触发 LLM 生成，最终写仍由 PG revision + Git expected base 保护 |
+| **Director 主 conversation / 阶段推进** | Valkey 可续租协调 + PG conversation CAS | `director.message.create` 与 `project.stage.advance` 争用同一 conversation lease；消息 `revision + last_message_id` 与 project status 是迟到 holder 的持久化 fence |
 | **图谱实体（characters / plot_events / foreshadowings 等）** | PostgreSQL | **Phase 1 不加 revision**——图谱完全只读，不接受用户手动编辑（§6.0 派生性原则），无用户级并发；GraphBuilder 的 pending 机制（§6.6）覆盖机器抽取层的并发 |
 
 ### 2. Streaming 短租约契约（#103）
@@ -63,6 +64,48 @@ Phase 1 不做多人协作，但同一作者多设备 / 多浏览器 tab / 多�
 租约必须带 TTL 才能在崩溃后回收，因此不能靠“锁 key 不设 TTL”躲避 `volatile-*` 淘汰。共享 Valkey 在 M1 使用
 `maxmemory-policy noeviction`：已存在租约不得因内存压力提前消失；达到内存上限时新写显式失败，再由不同调用场景
 分别执行 fail-closed（租约）或有日志的降级（限流）。所有临时 key 自身仍必须设置业务 TTL，防止内存只增不减。
+
+#### 2.4 Director 主 turn 与 stage advance（#129）
+
+- key 固定为 `nm:v1:lease:director-main:{tenant_id}:{conversation_id}`；M1 每项目只有一条持久主 conversation，
+  `director.message.create` 与 `project.stage.advance` 必须使用同一个 key，不能各建一把锁后互相穿透。租约继续复用
+  TTL 30s / 续租 10s 与 owner-token compare-and-renew/release 原语。
+- 相同幂等 key 尚在 processing 时由 PG idempotency 先返回 `request.idempotency_in_progress`；不同 key 争用活 lease
+  返回 `director.turn_in_progress`。Director 消息入口冲突时 user message 未落库；stage advance 冲突时项目未推进。
+  两种 `turn_in_progress` 都写 `failed_retryable`，允许用户在 refetch 后以同 key 和首次冻结身份显式 reclaim；不得自动
+  重试，也不得另造 client message / task / user decision ID。
+  Valkey 不可达统一 fail-closed 为 `system.dependency_unavailable(params.dependency='coordination')`。
+- owner token 仍不是 fencing token。user message 提交时推进 `conversations.revision` 并成为
+  `last_message_id`；但在推进前必须于持有 lease 的事务内重新锁定 project/conversation 并确认项目仍为
+  `INSPIRATION`，防止早期校验后 stage 已先提交却留下孤立 user。Director reply 最终事务必须 CAS
+  `revision == anchor.sequence AND last_message_id == anchor.id`，并复核 `projects.status == INSPIRATION`。任一不符返回
+  `director.turn_superseded`，不插入回复。stage advance 在持有同一 lease 后锁 project/conversation，再复核至少一组以
+  `task_id + reply_to_message_id` 关联的成功消息对。
+- renew 判定失权时，受管 Director task 触发内部取消并停止任何业务写；若 provider 已产生费用，能取得的 terminal
+  usage 仍须真实记账。即使 provider 不响应取消而迟到返回，上述 PG CAS 仍会拒绝它。协调依赖错误与 owner 丢失必须
+  收敛 task/idempotency、清理 timer 并 await 后台 Promise，不允许裸 fire-and-forget。
+- 浏览器 abort 只 detach HTTP waiter，不触发上述任务取消或 release；后台继续续租到成功/失败终态。正常终态由原
+  holder compare-and-release，release 失败只记录并交 TTL 回收，不能回滚已提交消息或阶段推进。
+
+#### 2.5 Director ephemeral side turn（#137）
+
+- side turn 使用独立 key `nm:v1:lease:director-side:{tenant_id}:{side_thread_id}`，绝不获取
+  `nm:v1:lease:director-main:*`。因此主 turn、stage advance 与 side query 可以真实并行；任何一条车道的 acquire、renew、
+  abort 或 release 都不得操作另一条车道的 key/AbortController/task registry。
+- M1 继续使用 TTL 30s / renew 10s 的 owner-token CAS 原语，但 renew Lua 还必须同时验证 side state 仍 open、
+  `active_turn.owner_token/task_id/expected_revision` 完全匹配。显式 close 删除正文并使 lease 失权；同实例由 task registry
+  立即 abort，跨实例最迟下一轮 renew abort。Valkey connection epoch 变化与主 lease 一样使旧 handle 永久失效。
+- side 内串行由“open pointer + state.active_turn + attempt lease”三层原子检查建立：第二条 side create 返回
+  `director.side_thread_already_open`；不同 message 争用 active turn 返回 `director.side_thread_turn_in_progress`；相同
+  logical operation processing 返回 `request.idempotency_in_progress`。它们都不得写半条 side message、启动第二个 task
+  或触发 provider。
+- side 的最终 fence 在 Valkey，不在 PG：只有 owner token、active task、expected `side_thread.revision` 与 state open
+  同时匹配，Lua 才能一次发布完整 user/director pair 并 `revision + 1`。owner token 在这里可以 fence 唯一的 ephemeral
+  result store，但不能授权任何 PostgreSQL 业务写；conversation/project/Brief 仍完全不可写。
+- HTTP abort 只 detach waiter；DELETE、TTL/owner 丢失、Valkey unavailable 与 service shutdown 才取消 execution。
+  Service close 必须停止接单，向所有 side task 发 cancel，等待 provider/usage/task audit 收敛与 renewal Promise settle，
+  再关闭共享 Valkey client。API 非正常崩溃留下的 active operation 在 lease 到期后的下一次访问中被原子识别为 orphan，
+  旧 task 先补 `agent.task_abandoned`/failed audit，再允许同 logical message 以新 task ID 显式 retry；不得自动重发 provider。
 
 ### 3. 字段级 PATCH
 

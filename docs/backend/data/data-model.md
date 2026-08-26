@@ -83,7 +83,8 @@ llm_usage_events        # LLM 用量不可变流水（计量真相源，详见 .
 ├── chapter_id (FK → chapters, nullable)
 ├── call_id             # 本次 provider 调用唯一 ID（追溯具体 LLM 调用）
 ├── task_id             # Orchestrator 任务边界 ID（Layer C，追溯到发起任务）
-├── task_kind           # writer_chapter_draft / chapter_review / director_translate / director_verify / graphbuilder_extract / import_analysis / extension_*
+├── task_kind           # writer_chapter_draft / chapter_review / director_inspiration / director_side_query /
+│                         director_translate / director_verify / graphbuilder_extract / import_analysis / extension_*
 ├── provider            # deepseek / kimi / glm / mock
 ├── model_requested
 ├── model_used
@@ -282,14 +283,17 @@ power_systems           # 力量体系
 ```text
 review_reports          # 审核报告落盘
 ├── id (PK)
+├── tenant_id (FK)
 ├── project_id (FK)
 ├── chapter_id (FK)
+├── reviewed_chapter_revision  # Reviewer 实际读取的 chapters.revision；positive integer
+├── reviewed_git_ref    # Reviewer 实际读取的正文 git ref；用户决策时校验报告未过期
 ├── conclusion          # pass | proceed_with_issues | must_revise | must_rollback
-├── overall_recommendation
+├── overall_recommendation  # continue | local_revise | rewrite_chapter | rollback_outline
 ├── issues              # jsonb (ReviewIssue[] - 见 reviewer-spec.md §9.1)
-├── cross_chapter_signals  # jsonb
+├── cross_chapter_signals  # jsonb array；M1 textual 可为 []，不伪造 structural 信号
 ├── deleted_at          # timestamptz NULL；soft delete 标记（详见 §5 删除策略）
-├── created_at
+├── created_at          # timestamptz；同章历史与 id 共同稳定排序
 
 graph_pending_patches   # GraphBuilder 的 pending 增量
 ├── id (PK)
@@ -323,7 +327,7 @@ event_store             # 不可变事件流（版本底座；详见 eventstore-
 ├── stream_revision     # 同一 stream 内单调递增版本，用于 replay 与并发保护
 ├── kind                # 命名空间形式（{namespace}.{verb}_{past_tense}）：
 │                         project.created | project.metadata_updated | project.stage_advanced |
-│                         conversation.message_added |
+│                         conversation.created | conversation.message_added |
 │                         chapter.created | chapter.generated | chapter.published | chapter.metadata_updated | chapter.status_changed |
 │                         outline.node_updated | rules.created | rules.updated | volume.created | volume.updated | plotline.updated |
 │                         graph.patch_created | graph.patch_merged | graph.patch_discarded |
@@ -356,6 +360,11 @@ snapshots               # EventStore 按需快照（就近快照 + 后续事件�
 ├── created_at
 ```
 
+`review_reports` 是审核事实历史，不是可被 wire mapper 或用户决策回写的状态行。数据库只允许
+插入新报告与改变 `deleted_at`；`reviewed_chapter_revision` / `reviewed_git_ref` / conclusion /
+recommendation / issues / signals / `created_at` 一旦插入不可改写。`tenant_id + project_id + chapter_id`
+通过复合外键同时证明归属，不得仅依赖调用方过滤或单列 `chapter_id` 外键阻止同租户串项目。
+
 ### 1.4. 其它支撑表
 
 ```text
@@ -368,12 +377,26 @@ story_arcs              # Story Arc 摘要
 ├── status              # ongoing | completed
 ├── updated_at
 
-conversations           # 对话会话
-├── id (PK)
-├── project_id (FK)
-├── messages            # jsonb
-├── context_snapshot    # jsonb (最近一次装配结果摘要)
+conversations           # Director 持久主会话；M1 每项目恰好一条
+├── id (PK，服务端 UUIDv7)
+├── tenant_id (FK)
+├── project_id (FK → projects)
+├── revision            # integer，从 0 起；每成功追加一条消息原子 +1，是持久化 fencing 版本
+├── last_message_id     # FK → conversation_messages.id，空会话为 null
+├── context_snapshot    # jsonb (最近一次装配结果摘要；不能替代按 anchor 重装)
 ├── created_at / updated_at
+
+conversation_messages   # 主会话消息行；不用 JSONB 数组承载唯一性、配对和 cursor
+├── id (PK，UUIDv7)      # user 行必须等于请求 client_message_id；Director 行由服务端生成
+├── tenant_id (FK)
+├── project_id (FK → projects)
+├── conversation_id     # 与 tenant_id/project_id 组成复合 FK → conversations，禁止跨项目挂消息
+├── sequence            # integer；等于该消息提交后的 conversations.revision
+├── role                # conversation_message_role enum：user | director
+├── content             # text；对话正文只在业务表保存
+├── task_id             # UUIDv7；同一 user/director 配对共享同一 Director task
+├── reply_to_message_id # 与 tenant/project/conversation 组成复合 FK → conversation_messages；user 必须 null，director 必须指向同 task user
+├── created_at
 
 inspirations            # 灵感记录（append-only 数据流，详见 ../../frontend/pwa-offline.md §6）
 ├── id (PK)              # UUIDv7（客户端生成，全局唯一）
@@ -385,6 +408,66 @@ inspirations            # 灵感记录（append-only 数据流，详见 ../../fr
 ├── revision             # int，行级乐观锁（W+ 方案，§8.8）
 ├── created_at / updated_at  # timestamptz，服务端权威时间戳
 ```
+
+**M1 主会话与消息不变量**：API 始终按 `project_id` 寻址，不接受客户端选择 `conversation_id`。新项目必须在创建
+`projects` / 默认卷的同一 PG 事务内创建一条服务端生成的主 `conversations` 行；#132 的 forward migration 为既有项目
+补齐缺失行，并在加唯一约束前对多行脏数据 fail loud，禁止猜测合并 transcript。数据库
+`unique(tenant_id, project_id)` 保证一个项目不能出现第二条持久主会话；#137 的 ephemeral 旁路线程不写这两张表。
+
+`DirectorMessageCreateRequest.client_message_id` 是 user message 的权威 `id`，因此由主键全局去重；GET 仍显式回传
+`client_message_id=id` 供 optimistic UI 对账。Director reply 使用幂等 `operation_context` 首次冻结的服务端 ID，并以
+`task_id + reply_to_message_id` 与 user 行配对。角色 CHECK、同 conversation 内 `(task_id, role)` 唯一约束和 Director
+`reply_to_message_id` partial unique 共同保证“一条 user 最多一条 Director 回复”；Repository 还必须验证 reply 目标为
+同 tenant/project/conversation、同 task 的 user 行，不能只相信 FK 存在。
+
+每次消息追加都在同一事务内推进 `conversations.revision`、更新 `last_message_id`、插入
+`conversation_messages(sequence=新 revision)` 并追加 `conversation.message_added`。Director 最终回复额外以
+`revision == anchor.sequence AND last_message_id == anchor.id` 做 CAS，并在同一事务复核项目仍为 `INSPIRATION`；CAS
+失败不得插入回复。这样 Valkey lease 过期后的旧 holder 即使迟到，也不能越过持久化 fence 形成乱序双写。
+
+#### 1.4.1 #137 Director ephemeral 旁路线程（Valkey，不建 PG 表）
+
+旁路线程不是第二条 `conversations`：PostgreSQL、EventStore 与 `idempotency_keys` 均不得保存 question/answer、active
+input 或完整 prompt。共享 Valkey 是正文唯一 owner，M1 使用以下带版本前缀 key；所有 key 都含 `tenant_id`，因为 Valkey
+没有 RLS：
+
+```text
+nm:v1:director-side:meta:{tenant_id}:{side_thread_id}
+  immutable owner/project/conversation/anchor identity + anchor_snapshot_hash
+  created_at / hard_expires_at / tombstone status；绝不含问答正文
+
+nm:v1:director-side:state:{tenant_id}:{side_thread_id}
+  revision / messages[] / operations[] / active_turn / last_activity_at / expires_at
+  问答正文唯一副本；idle TTL 30m，且不得超过 meta hard TTL 2h
+
+nm:v1:director-side:open:{tenant_id}:{conversation_id}
+  side_thread_id + owner_user_id；与 state 同 TTL，保证每条主 conversation 最多一个 open side
+
+nm:v1:lease:director-side:{tenant_id}:{side_thread_id}
+  当前 attempt owner_token；TTL 30s / 10s renew，只协调 side 内串行与关闭取消
+```
+
+`meta` 固定包含 `tenant_id / owner_user_id / project_id / conversation_id / anchor_message_id / anchor_sequence`，以及
+`anchor_snapshot_hash / created_at / hard_expires_at / status`；`state` 固定包含：
+
+- `revision`：从 0 起，每发布一组成功 pair 加 1；`messages` 必须恰有 `revision * 2` 条、sequence 从 1 连续递增，最多
+  8 pair；
+- `operations`：最多 8 个不同 `client_message_id`，每项保存 canonical request hash、attempt count、状态、冻结错误或
+  成功 message IDs；blocked snapshot 可按内容安全幂等契约短期保存，不能复制进 PG；
+- `active_turn`：至多一个，安全扫描通过后才可含 user content；同时保存
+  `client_message_id / task_id / director_message_id`，以及 `attempt_no / owner_token / expected_revision / started_at`；
+- `expires_at = min(last_activity_at + 30m, hard_expires_at)`。GET 不改变 last_activity；PUT create、logical operation
+  claim/reclaim 和成功 pair publish 才刷新。
+
+创建/重放、claim、freeze failure、publish、close 与 stale-pointer cleanup 必须各由单条 Lua `EVAL` 同时校验/修改相关 key，
+不能用多条 GET/SET 在 API 进程里拼原子性。创建脚本先清理 `open` 指向但 `state` 已不存在的 stale pointer；若另一个有效
+state 仍 open，返回 `director.side_thread_already_open`。同 owner 的 path ID 被不同 project/anchor envelope 复用返回 ID
+conflict；owner 不同或 meta 相同但 state 已消失统一返回 side-thread not-found，禁止泄漏或 PUT 复活。
+
+close 脚本先删除 state 正文与 open pointer、使 active lease 失权，再把 meta 改为不含正文的 tombstone 并保留到 hard
+TTL。Valkey 配置为 `noeviction + appendonly no + save ""`：API 进程重启通常可继续读外部 Store，但 Valkey 重启/数据丢失
+必然使旁路不可恢复；服务端只能返回 `director.side_thread_not_found`，不得从主消息、usage 或 audit 猜测重建。持久层只
+保留 `agent.task_* / llm.* / llm_usage_events` 的脱敏关联字段，详见 `eventstore-spec.md §4.5`。
 
 ## 2. Apache AGE 图 schema
 
@@ -535,6 +618,8 @@ class plot_events {
 class review_reports {
   id PK
   chapter_id FK
+  reviewed_chapter_revision
+  reviewed_git_ref
   conclusion
   issues : jsonb
 }
@@ -581,7 +666,7 @@ projects "1" --> "*" story_arcs
 volumes "1" --> "*" rules
 volumes "1" --> "*" chapters
 chapters "1" --> "*" plot_events
-chapters "1" --> "0..1" review_reports
+chapters "1" --> "*" review_reports
 chapters "1" --> "0..1" graph_pending_patches
 story_arcs "1" --> "*" chapters
 event_store "1" <-- "*" snapshots : at_event_id
@@ -594,13 +679,13 @@ event_store "1" <-- "*" event_store : cause_event_id
 ## 5. 建模原则
 
 - **实体独立可寻址**：一对多关系优先独立表；任何需要被证据指针引用的实体必须有稳定主键
-- **UUIDv7 应用层生成**：所有主键默认使用 UUIDv7，PostgreSQL 字段类型统一为标准 `uuid`，不依赖数据库 UUIDv7 扩展。后端通过统一 `createUuidV7()` 生成服务端 ID；前端仅在离线 / 幂等场景生成 UUIDv7（如 `inspirations.id`、`draft_session_id`、`Idempotency-Key`）。TypeScript 中所有业务 ID 使用 branded type，避免 `project_id` / `chapter_id` / `tenant_id` 等跨域混用。
+- **UUIDv7 应用层生成**：所有主键默认使用 UUIDv7，PostgreSQL 字段类型统一为标准 `uuid`，不依赖数据库 UUIDv7 扩展。后端通过统一 `createUuidV7()` 生成服务端 ID；前端仅在离线 / 幂等场景生成 UUIDv7（如 `inspirations.id`、`draft_session_id`、`DirectorMessageCreateRequest.client_message_id`、`Idempotency-Key`）。TypeScript 中所有业务 ID 使用 branded type，避免 `project_id` / `chapter_id` / `tenant_id` 等跨域混用。
 - **幂等真相源落 PG**：所有带 `Idempotency-Key` 的写请求在进入业务副作用前写入 `idempotency_keys`，唯一作用域为 `(tenant_id, user_id, operation_type, idempotency_key)`。key 是客户端重放保护号，`request_hash` 是服务端按 `operation_type + command_input` 计算的参数 checksum；同 key 不同 hash 必须拒绝。Valkey 只能做短期加速缓存，不能作为幂等真相源。
-- **跨存储恢复上下文不可变（#73）**：仅当一次操作需要在外部副作用前生成、且 retryable reclaim 必须复用的服务端身份时，才写 `operation_context`。该列只收严格版本化 JSON object、最大 4 KiB，不得放用户 body、cookie、token 或 provider key；首次 `begin` 插入后，reclaim / markSucceeded / markFailed 均不得改写或清空。`project.create` v1 固定为 `{ v:1, project_id, default_volume_id }`，`git_repo_path` 始终由其中的 `project_id` 推导，避免重复字段漂移。历史 succeeded/final 行可在 context 为空时照常 replay；历史 processing/failed_retryable 行若缺少或损坏所需 context，必须 fail closed 为可观测的 final `system.unknown`，不得重新生成身份后继续外部副作用。
+- **跨副作用恢复上下文不可变（#73）**：仅当一次操作需要在副作用前生成、且 retryable reclaim 必须复用的执行身份时，才写 `operation_context`。该列只收严格版本化 JSON object、最大 4 KiB，不得放用户 body、cookie、token 或 provider key；首次 `begin` 插入后，reclaim / markSucceeded / markFailed 均不得改写或清空。`project.create` v1 固定为 `{ v:1, project_id, default_volume_id }`，`git_repo_path` 始终由其中的 `project_id` 推导；`director.message.create` v1 固定为 `{ v:1, conversation_id, user_message_id, director_message_id, task_id }`，其中 `user_message_id` 必须等于已进入 request hash 的 `client_message_id`。历史 succeeded/final 行可在 context 为空时照常 replay；processing/failed_retryable 行若缺少或损坏本 operation 所需 context，必须 fail closed 为可观测的 final `system.unknown`，不得重新生成身份后继续副作用。
 - **幂等终态不可逆（#94）**：Repository 的成功 / 失败落点只能以 CAS 从 `processing` 转移到 `succeeded` / `failed_retryable` / `failed_final`；`succeeded` 与 `failed_final` 一旦提交不可被迟到的 tx2、tx3 或 reclaim 覆盖。tx2 commit 结果不明确时，失败 CAS 未命中必须在同一事务重读终态并 replay，不能把连接异常等同于回滚。历史上已被降级成 `failed_retryable`、但 `operation_context` 对应业务结果实际存在的记录不做批量猜测迁移；仅在同 key retry 时严格验证项目、默认卷和创建事件后补回成功，任何不匹配均 fail closed 并交人工对账。
 - **有限集合字段使用 PostgreSQL enum**：状态、角色、阶段、任务类型等有限集合字段统一使用 PostgreSQL enum，而不是裸 `text`。这让数据库像 C/C++ enum 一样在持久化层直接拒绝非法值。TypeScript / zod enum 与 PostgreSQL enum 必须双向对齐；migration 中新增 enum value 必须显式写 `ALTER TYPE ... ADD VALUE`，不得直接改旧值或删除旧值。注意：enum 只保证“值合法”，不保证“状态迁移合法”；章节 / 项目等状态流转仍必须在 service 层用显式 transition function 校验。
-- **字段类型规范**：服务端权威时间统一 `timestamptz` 且由服务端生成；客户端时间字段必须带 `client_` 前缀，只能作为同设备排序、UI 提示和排障弱信号，不参与安全、审计、计费、quota reset、EventStore 顺序或跨设备强判定。金额 / 成本禁止 float，统一用 `*_microunits bigint` + `currency_code` enum（Phase 1 默认 `CNY`）；token / bytes / count 用 `bigint`；revision 用 `integer not null default 1`；配置类 JSONB 默认 `{}`，列表类 JSONB 默认 `[]`；创作文本默认 `text`，只有 username / email / git_ref 等硬边界字段使用 `varchar(n)`；boolean 必须 `not null` 并给默认值。
-- **删除策略默认 soft delete**：凡与 Gitea 正文版本、项目结构、审核报告、图谱事实、EventStore 因果链有关的数据，Phase 1 一律不 cascade 物理删除；删除只写 `deleted_at timestamptz` 或 status 标记，并追加 EventStore 事件。`projects` / `chapters` / `outlines` / `rules` / `volumes` / 图谱事实表 / `review_reports` / `graph_pending_patches` / `extension_agent_configs` 默认保留。`event_store` 永不删除。Gitea repo Phase 1 不删除。恢复项目 / 回撤章节正文必须事件化：更新 `deleted_at` 或 `chapters.git_ref` 的同时写 `project.restored` / `chapter.reverted` 等事件。
+- **字段类型规范**：服务端权威时间统一 `timestamptz` 且由服务端生成；客户端时间字段必须带 `client_` 前缀，只能作为同设备排序、UI 提示和排障弱信号，不参与安全、审计、计费、quota reset、EventStore 顺序或跨设备强判定。金额 / 成本禁止 float，统一用 `*_microunits bigint` + `currency_code` enum（Phase 1 默认 `CNY`）；token / bytes / count 用 `bigint`；revision 通常用 `integer not null default 1`，唯一例外是空主 conversation 的消息计数 revision 从 0 起；配置类 JSONB 默认 `{}`，列表类 JSONB 默认 `[]`；创作文本默认 `text`，只有 username / email / git_ref 等硬边界字段使用 `varchar(n)`；boolean 必须 `not null` 并给默认值。
+- **删除策略默认 soft delete**：凡与 Gitea 正文版本、项目结构、审核报告、图谱事实、EventStore 因果链有关的数据，Phase 1 一律不 cascade 物理删除；删除只写 `deleted_at timestamptz` 或 status 标记，并追加 EventStore 事件。`projects` / `chapters` / `outlines` / `rules` / `volumes` / `conversations` / `conversation_messages` / 图谱事实表 / `review_reports` / `graph_pending_patches` / `extension_agent_configs` 默认保留。`event_store` 永不删除。Gitea repo Phase 1 不删除。恢复项目 / 回撤章节正文必须事件化：更新 `deleted_at` 或 `chapters.git_ref` 的同时写 `project.restored` / `chapter.reverted` 等事件。
 - **外键删除语义**：soft delete 不会制造野指针，被删除行的主键和外键关系仍然存在，只是普通业务查询默认过滤 `deleted_at is null`。核心业务外键默认 `ON DELETE RESTRICT` / `NO ACTION`，禁止用户请求直接触发 `ON DELETE CASCADE`。未来如需 hard purge，必须先设计独立后台清理任务：确认无运行中任务、无恢复窗口、无审计 / 计费 / 法务保留要求后，按“附属数据 → 主体数据 → Gitea repo / 附件 / 缓存”的顺序物理清理；EventStore 至少保留元数据或脱敏审计记录。
 - **JSONB 承载半结构化**：大纲节点的自由文本、风格配置、置信度/证据指针等用 JSONB 灵活承载；但**强约束字段**（外键、状态枚举、时间戳）仍用原生列以利索引与查询优化
 - **ORM + SQL 边界**：Phase 1 选用 Drizzle ORM + drizzle-kit 作为默认数据访问与 migration 工具；常规关系表 CRUD、schema 定义、migration、类型派生统一走 Drizzle。AGE Cypher、多租户 RLS session setup（如 `SET LOCAL app.tenant_id`）和少量 Drizzle 无法清晰表达的 PostgreSQL 特性，允许使用受控 raw SQL，但只能封装在 `infra/db`、Repository 或 `KnowledgeGraphService` 等白名单模块中；业务 handler、Agent 和普通 service 不得直接拼写 raw SQL。业务层统一调用 typed Repository / Service 方法，不感知底层是 Drizzle 还是 raw SQL。
@@ -617,7 +702,7 @@ event_store "1" <-- "*" event_store : cause_event_id
 
 - 多租户业务表索引默认以 `tenant_id` 开头，配合 RLS 先缩小扫描范围。
 - soft delete 表的唯一约束使用 partial unique index：`unique (...) where deleted_at is null`，只约束未删除数据。
-- cursor pagination 默认使用 `(tenant_id, updated_at desc, id desc)`；append-only 表默认使用 `(tenant_id, created_at desc, id desc)`。
+- cursor pagination 默认使用 `(tenant_id, updated_at desc, id desc)`；append-only 表默认使用 `(tenant_id, created_at desc, id desc)`。`conversation_messages` 的业务顺序由 conversation revision 决定，明确例外为 `(tenant_id, project_id, conversation_id, sequence desc, id desc)`。
 - `revision` 不单独建索引；乐观锁更新走 `where id = ? and revision = ?`，主键先定位单行，`revision` 只负责单行内版本校验。
 - M1 以 B-tree 索引为主。JSONB GIN / 全文索引暂缓，等搜索、报表或图谱查询有真实压力后按查询计划补充。
 
@@ -637,7 +722,7 @@ event_store "1" <-- "*" event_store : cause_event_id
 | `outlines` | `index(tenant_id, project_id, parent_id, order_index) where deleted_at is null`；`unique(tenant_id, project_id, parent_id, order_index) where deleted_at is null` | 同一父节点下排序不能撞车；同级标题允许重复。 |
 | `volumes` | `unique(tenant_id, project_id, volume_number) where deleted_at is null`；`unique(tenant_id, project_id, id)`（供同项目复合 FK） | 同一项目内卷号唯一；active `volume_number=1` 是项目默认卷。partial unique 索引同时承载默认卷与按卷号查询，不再维护列、顺序和谓词完全相同的普通索引。 |
 | `rules` | `unique(tenant_id, project_id, chapter_number) where deleted_at is null`；`index(tenant_id, project_id, chapter_number, id) where deleted_at is null`；`index(tenant_id, project_id, volume_id, chapter_number, id) where deleted_at is null` | 一章只有一份当前细纲 / 写作规则；两个索引分别支持全项目与按卷的 keyset 列表。 |
-| `chapters` | `unique(tenant_id, project_id, chapter_number)`（**全量、含软删行**，code review #2：chapter_number 永不复用，使按号拼的 git 文件路径稳定、且 rules↔chapter_number 关联不被软删复用号串台）；`index(tenant_id, project_id, status, chapter_number) where deleted_at is null`；`index(tenant_id, project_id, volume_id, chapter_number) where deleted_at is null`；`index(tenant_id, project_id, draft_updated_at desc, id desc) where draft_content_temp is not null and deleted_at is null` | 支持章节号唯一（永不复用）、按状态筛选、卷内排序、恢复未提交草稿。 |
+| `chapters` | `unique(tenant_id, project_id, chapter_number)`（**全量、含软删行**，code review #2：chapter_number 永不复用，使按号拼的 git 文件路径稳定、且 rules↔chapter_number 关联不被软删复用号串台）；`unique(tenant_id, project_id, id)`（供 review report 同项目复合 FK）；`index(tenant_id, project_id, status, chapter_number) where deleted_at is null`；`index(tenant_id, project_id, volume_id, chapter_number) where deleted_at is null`；`index(tenant_id, project_id, draft_updated_at desc, id desc) where draft_content_temp is not null and deleted_at is null` | 支持章节号唯一（永不复用）、按状态筛选、卷内排序、恢复未提交草稿，并从结构上阻止审核报告串接同租户另一项目的章节。 |
 | `characters` / `locations` / `items` / `factions` | `unique(tenant_id, project_id, name) where deleted_at is null`；`index(tenant_id, project_id, name) where deleted_at is null` | 强命名实体在同一项目内不允许同名，降低图谱合并歧义。 |
 | `plotlines` | `index(tenant_id, project_id, type) where deleted_at is null` | 叙事线按类型筛选，不按名称唯一。 |
 | `world_rules` / `power_systems` | `index(tenant_id, project_id, name) where deleted_at is null`；是否唯一由具体字段语义决定 | 世界规则和力量体系可能需要人工合并或改名，M1 先不强行统一为唯一。 |
@@ -648,7 +733,8 @@ event_store "1" <-- "*" event_store : cause_event_id
 | `event_store` | `primary key(event_id)`；`unique(tenant_id, project_id, stream_id, stream_revision)`；`index(tenant_id, project_id, created_at desc, event_id desc)`；`index(tenant_id, project_id, kind, created_at desc, event_id desc)`；`index(tenant_id, cause_event_id)`；`index(tenant_id, trace_id, created_at desc)` | EventStore 是审计和 replay 底座；同一 stream 的 revision 不能重复。 |
 | `snapshots` | `unique(tenant_id, project_id, entity_ref_hash, snapshot_version, at_event_id)`；`index(tenant_id, project_id, entity_ref_hash, created_at desc)` | `entity_ref` 是 JSONB，唯一约束使用规范化 JSON 后的稳定 hash。 |
 | `story_arcs` | `index(tenant_id, project_id)`；如范围查询成为热点，再加 `gist(chapter_range)` 或启用 `btree_gist` 后建组合 GiST | 支持按章节范围查 story arc；M1 先不为低频范围查询引入额外扩展。 |
-| `conversations` | `index(tenant_id, project_id, updated_at desc, id desc)` | 支持项目内会话列表。 |
+| `conversations` | `unique(tenant_id, project_id)`；`unique(tenant_id, project_id, id)`（供消息复合 FK） | M1 每项目恰好一个服务端主会话；API 不接受客户端选择 conversation。`revision` 从 0 起按消息单调递增，CAS 先由主键定位单行，无需为 revision 另建索引。 |
+| `conversation_messages` | `unique(tenant_id, project_id, conversation_id, id)`（供同会话 reply 复合 FK）；`unique(tenant_id, project_id, conversation_id, sequence)`；`unique(tenant_id, project_id, conversation_id, task_id, role)`；`unique(tenant_id, project_id, conversation_id, reply_to_message_id) where role='director'`；`index(tenant_id, project_id, conversation_id, sequence desc, id desc)` | 主键去重 client message；复合 FK 阻止跨 tenant/project/conversation reply；每个 task 最多一条 user 与一条 Director 消息，每条 user 最多被回复一次；sequence 支持稳定 anchor 与 keyset。 |
 | `inspirations` | `index(tenant_id, project_id, updated_at desc, id desc)`；`index(tenant_id, updated_at desc, id desc)`；`index(tenant_id, device_id, updated_at desc, id desc)` | 支持项目内灵感、全部灵感、跨端同步排障。 |
 | `extension_agent_configs` | `unique(tenant_id, project_id, extension_id, extension_point) where deleted_at is null`；`index(tenant_id, project_id, extension_point, priority) where deleted_at is null` | 同一项目同一扩展点同一扩展只配置一次，执行时按 priority 排序。 |
 
@@ -713,7 +799,7 @@ CREATE POLICY <table_name>_tenant_delete ON <table_name>
 | 计费 / 配额 | `llm_usage_events` / `quota_monthly_buckets` | 启用 tenant RLS，并在 service 层校验 `user_id = app.user_id` 或后台计费 role。`llm_usage_events` 只追加不更新，`quota_monthly_buckets` 是可重算缓存。 |
 | 幂等保护 | `idempotency_keys` | 启用默认 tenant policy，并在 Repository 层额外校验 `user_id = app.user_id`。同租户不同用户不能互相 replay。 |
 | 项目主体 | `projects` | 启用默认 tenant policy。Phase 1 不做项目级成员 ACL；Phase 2 增加 project membership policy。 |
-| 结构化写作对象 | `outlines` / `volumes` / `rules` / `chapters` / `story_arcs` / `conversations` | 启用默认 tenant policy。项目归属、章节状态流转、revision 乐观锁仍由 Repository / Service 校验。 |
+| 结构化写作对象 | `outlines` / `volumes` / `rules` / `chapters` / `story_arcs` / `conversations` / `conversation_messages` | 启用默认 tenant policy。项目归属、章节状态流转、revision 乐观锁与 conversation append CAS 仍由 Repository / Service 校验。 |
 | 知识图谱事实表 | `characters` / `plot_events` / `plotlines` / `foreshadowings` / `conflicts` / `factions` / `locations` / `items` / `world_rules` / `power_systems` | 启用默认 tenant policy。AGE 图查询必须通过 Knowledge Graph Service，不能绕过 PG 侧 tenant 过滤。 |
 | AGE 内部表 | `ag_catalog.*`（AGE 节点 / 边持久化） | **不在 RLS 范围**——AGE 把图数据存在 PG 系统表里，RLS policy 不生效。租户隔离全靠 `KnowledgeGraphService` 应用层兜底：节点 properties 冗余 `tenant_id` + 所有 Cypher 强制 `WHERE n.tenant_id = $tenant_id` filter（详见 §2 多租户安全硬约束）。`ag_catalog` 仅 `KnowledgeGraphService` 内部可访问，业务层禁止 import 底层 `ageDriver`。 |
 | 审核与图谱 pending | `review_reports` / `graph_pending_patches` | 启用默认 tenant policy。后台 GraphBuilder / Reviewer 写入时也必须设置 `app.tenant_id`。 |

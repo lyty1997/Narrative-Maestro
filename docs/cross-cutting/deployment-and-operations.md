@@ -64,7 +64,7 @@ caddy --> api : "handle /api/* -> :3002"
 caddy ..> web : "（未来）/ -> :3000"
 api --> pg : 双物理池 app_user/system_role
 api --> gitea : "http://gitea:3000 (容器内网)"
-api --> valkey : 限流令牌桶 / W+ 短租约
+api --> valkey : 限流令牌桶 / W+ 短租约 / ephemeral side transcript
 backup --> pg : pg_dump (custom)
 backup --> gitea : gitea dump
 backup ..> cos : rclone 内网上传
@@ -125,7 +125,8 @@ appendonly no
 save ""                             # 关 RDB 后台 save，免 fork COW 尖峰
 ```
 
-令牌桶和租约等临时 key 仍各自设置业务 TTL；`noeviction` 只禁止它们在 TTL 到期前被内存压力提前删除，
+令牌桶、租约与 #137 ephemeral side state 等临时 key 仍各自设置业务 TTL；side state 另受 8 pair、30 分钟 idle、2 小时
+hard lifetime 限制。`noeviction` 只禁止它们在 TTL 到期前被内存压力提前删除，
 不等于允许永久 key 堆积。Valkey 重启会丢失所有非持久化租约，因此 API 必须把连接断开广播给在途 Writer 任务，
 令其 abort；任务在不可逆写入前还要再次校验租约所有权。租约的完整语义见
 [`concurrency-w-plus.md §2`](./concurrency-w-plus.md)。

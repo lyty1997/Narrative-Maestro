@@ -93,9 +93,19 @@ interface AssembleRequest {
   task_kind: TaskKind;                  // Layer C 任务边界标识（一次 Agent 任务 = 一个 task_id 生命周期）
   assembly_template?: AssemblyTemplate; // Layer A 装配模板；缺省时与 task_kind 同形
   chapter_id?: string;
+  chapter_revision?: number;            // Writer/Reviewer 当前章节主 revision 快照
+  git_ref?: string;                     // Reviewer 当前审核正文 ref
+  reviewer_textual_cursor?: { paragraph_no: number; char_offset: number };
+  reviewer_recent_chapter_refs?: Array<{ chapter_id: string; git_ref: string }>;
+                                        // 仅 Reviewer service 从 task_started v2 恢复后传入；不得由 wire 指定
   rule_id?: string;                     // Writer M1 调用时必填：调用方已断言归属的 active Rule
   rule_revision?: number;               // Writer M1 与 rule_id 同时必填；最终 streaming CAS 会复核装配快照
   pending_patch_id?: string;            // Reviewer structural 装配时传入，联合 pending 装配
+  conversation_id?: string;             // Director M1 内部必填：当前 tenant/project 唯一持久主会话，不来自 wire
+  anchor_message_id?: string;           // inspiration 为当前 user；side query 可为已提交 user/director anchor
+  side_thread_id?: string;              // director_side_query 必填；tenant/project/user-scoped ephemeral identity
+  side_thread_revision?: number;        // director_side_query 必填；本 turn claim 时冻结的已完成 pair revision
+  side_client_message_id?: string;       // director_side_query 必填；当前 Valkey active_turn 的 logical message identity
   input_budget_tokens: number;          // 仅约束输入 prompt；来自 Gateway 的 LlmCallBudgetPlan
   task_id?: string;                     // 跨多次 assemble 复用（如 Reviewer 章节审核任务的两轮装配共享同一 task_id）；缺省表示开启新任务
   extra_hints?: Record<string, unknown>;
@@ -109,6 +119,8 @@ interface AssembleRequest {
 type TaskKind =
   | 'writer_chapter_draft'          // Writer 章节生成
   | 'chapter_review'                // Reviewer 章节审核（内部含 textual + structural 两轮装配，对外是一个任务）
+  | 'director_inspiration'          // Director INSPIRATION 引导；每条 user message 独立一个任务
+  | 'director_side_query'           // Director 隔离旁路的只读检索问答；不回写主线程
   | 'director_translate'            // Director 审核报告归纳转译
   | 'director_verify'               // Director 独立核验
   | 'graphbuilder_extract'          // GraphBuilder 抽取 pending 增量
@@ -128,8 +140,17 @@ type AssemblyTemplate =
 //   ③ 旧设计把"chapter_review"和"reviewer_textual / reviewer_structural"塞进同一字段，导致 reviewer-spec
 //      不同章节用了不同字面量，zod 校验拒所有审核请求；拆开后 reviewer-spec 内部两轮共享 task_kind='chapter_review'
 //      + 同一 task_id，仅 assembly_template 切换，对 Director 透明（详见 reviewer-spec §3.2 / §6.1）
+// Director inspiration 的多轮对话同样不能把 conversation 当 task：每个新用户意图以
+// task_kind='director_inspiration' 开新 task_id；同幂等 key reclaim 复用原 task。历史只从唯一主 conversation 的
+// conversation_id + anchor_message_id 重装，并按 anchor.sequence 限定上界。
+// director_side_query 从已提交主线程 anchor fork reference-only 快照；调用方传入的 conversation/anchor/side IDs
+// 都是 service 从权威来源解析后形成的内部 command，不是客户端可选字段。SideContextSource 必须同时验证：
+// ① anchor snapshot hash；② Store owner；③ expected side revision；④ active_turn.client_message_id/task_id。
+// 旁路 transcript 与产出均不得进入主线程 live context、InspirationBrief 或状态机。
 
 type ContextItemKind =
+  | 'conversation_history'
+  | 'project_guidance'
   | 'volume_goal'
   | 'chapter_detailed_outline'
   | 'related_plotlines'
@@ -169,11 +190,43 @@ interface AssembledContext {
   metadata: {
     task_id: string;
     input_budget_tokens: number;
-    source_snapshot: {
-      chapter_revision?: number;
-      rule_revision?: number;
-      base_git_ref?: string | null;
-    }; // 只进 metadata / 审计，不进 prompt；供编排方在调用 provider 前做最终 CAS
+    source_snapshot:
+      | {
+          kind: 'writer';
+          chapter_revision: number;
+          rule_revision: number;
+          base_git_ref: string | null;
+        }
+      | {
+          kind: 'reviewer_textual';
+          chapter_revision: number;
+          git_ref: string;
+          recent_chapter_refs: Array<{ chapter_id: string; git_ref: string }>;
+          evidence_paragraph_counts: Record<string, number>;
+          evidence_paragraph_ranges: Record<string, Array<[number, number]>>;
+          current_chapter_slice: {
+            total_paragraphs: number;
+            first_paragraph: number | null;
+            last_paragraph: number | null;
+            next_cursor: { paragraph_no: number; char_offset: number } | null;
+          };
+        }
+      | {
+          kind: 'director_inspiration';
+          conversation_id: string;
+          anchor_message_id: string;
+          anchor_sequence: number;
+        }
+      | {
+          kind: 'director_side_query';
+          conversation_id: string;
+          anchor_message_id: string;
+          anchor_sequence: number;
+          anchor_snapshot_hash: string;
+          side_thread_id: string;
+          side_thread_revision: number;
+          side_client_message_id: string;
+        }; // 只进 metadata / 审计，不进 prompt；供编排方在最终写入前复核稳定来源
     total_tokens_used: number;
     items_included: string[];    // 装配了哪些信号
     items_dropped: string[];     // 因预算裁剪掉的信号
@@ -244,6 +297,12 @@ type AgentStopReason =
 
 **两轮装配的 budget 独立计**：第 1 轮 textual 不复用第 2 轮的预算；Reviewer 两轮各自走独立 LLM 调用（详见 §5.3.3）。
 
+**Reviewer 任务级来源冻结**：服务端在首次 provider 调用前选定最近三章，并把当前章 revision/ref 与最近章
+`chapter_id/git_ref` 写入 `agent.task_started(kind_version=2)`。当前章超预算产生的所有 continuation 以及
+`failed_retryable` reclaim 都必须从该 durable snapshot 恢复 `reviewer_recent_chapter_refs`，按冻结 ref 读取 Gitea；不得重新
+执行“最近章节”选择查询。`metadata.source_snapshot` 必须原样回传并由 Reviewer service 逐项校验。这样最近章在任务期间重新发布
+只影响下一任务，不会让同一报告混合多个证据基线。
+
 ---
 
 ## 4. 装配策略
@@ -285,6 +344,38 @@ Writer 调用顺序固定为：取得租约后先 `assemble()`，再在单个 PG
 `messages` 原样交给 Gateway。这样 Rule 在装配窗口被 PATCH 会建连前返回 `rule.revision_conflict`，不会出现
 “校验旧细纲、调用新细纲”或相反的混合快照；HTTP 200 后不再重读 / 重渲染 Rule。
 
+### 4.1.2 M1 Director side query 固定 fork 装配（#137）
+
+`director_side_query` 使用独立 `DirectorSideContextSourcePort`。该 port 只组合两个只读来源：按
+`conversation_id + anchor_message_id` 读取 PostgreSQL 主消息，以及按 `side_thread_id` 读取 Valkey 的已完成 pair 与当前
+active turn；它没有 project/conversation/Brief 写端口。每次读取必须验证 tenant/project/user owner、服务端冻结的
+`anchor_sequence + anchor_snapshot_hash`、`side_thread_revision`、当前 `side_client_message_id + task_id`。任一不符
+fail loud，禁止选择“最新主线”或“最新旁路”继续。
+
+主 reference snapshot 的 hash 输入固定为按 sequence ASC 的规范化 message envelope：
+`id / sequence / role / task_id / reply_to_message_id / content`。created_at、trace、当前 conversation revision 与 anchor 后
+消息不进入 hash。创建时与每次 turn 重装的 hash 必须一致；因此主 turn 在 fork 后完成或主线继续追加，不会改变同 anchor
+reference bytes。
+
+Provider message 顺序固定为：
+
+1. `director-side-query-m1-v1` system prompt：声明只读问答、不得延续继承任务、不得执行工具计划或业务写入；
+2. anchor 以内的主消息组，角色映射为 user/assistant，仅作 reference；
+3. 一条固定 hidden user side boundary，明确 boundary 前不是当前指令；
+4. 已成功发布的 side pair，按 side sequence ASC；
+5. 当前 active turn 的安全 user query。
+
+预算下必须首先保留 system + boundary + 当前 query + anchor 所属完整 task group；再按“最近 side pair 优先、较早 side pair
+其次、anchor 之前主 task group 最后”从近到远整组选择，禁止裁出半个 user/director pair。`items_dropped` 分别使用
+`side_task:<task_id>` / `main_task:<task_id>`，不能把预算裁剪误记为来源缺失。相同 source snapshot、side revision、query、
+task ID 与预算必须产出字节级相同的 `messages` 和 hash；anchor 后主线变化必须保持
+`anchor_snapshot_hash` 与 reference segment 不变。
+
+`metadata.source_snapshot.kind='director_side_query'` 必须完整返回上面的冻结身份。Side service 在 Gateway 前后及最终
+Valkey publish 前复核 expected revision/owner；Orchestrator 自身不写 Store。M1 只做单次 Gateway 问答，不把 L1 tool
+metadata 转成 provider function tools；未来若接 `resolveEvidence()`，只能加入显式只读 evidence refs，仍不得暴露 L3 raw
+查询或改变本快照边界。
+
 ### 4.2 Agent 差异化裁剪规则
 
 | Agent | 取材权重 | 附加强基线 | 说明 |
@@ -292,7 +383,9 @@ Writer 调用顺序固定为：取得租约后先 `assemble()`，再在单个 PG
 | **Writer** | 最近几章原文 ↑↑、当前场景语境 ↑↑、在场角色状态 ↑ | 当前章节细纲（强约束） | 紧扣文本惯性与人物声线；远期伏笔、非在场人物优先压缩 |
 | **Reviewer（textual 轮）** | 本章原文 ↑↑、最近几章原文 ↑↑、在场角色声线 ↑ | 当前 Arc 摘要 + 最近章节 continuity 片段 | 第 1 轮：仅关注文本表达层（style / character_behavior / consistency_textual），不装配大纲 / 图谱 / pending |
 | **Reviewer（structural 轮）** | 当前章节细纲 ↑↑、图谱快照 ↑↑、历史章节事实 ↑ | 已确认大纲 + 已确认细纲 + 正式图谱快照 + pending 增量 + 规则化 metrics 预计算结果 | 第 2 轮：关注结构层（structure / pacing / foreshadowing / world_rules / plotline_progress / consistency_structural + 跨章节奏），需要联合正式图谱与 pending |
-| **Director** | 审核报告摘要 ↑、跨章节奏信号 ↑、用户历史决策 ↑ | review_reports 指针集 + 跨章节奏聚合窗口 | 独立核验时按需调用 resolveEvidence / computeMetrics 展开 |
+| **Director（inspiration）** | 截至 anchor.sequence 的主会话历史 ↑↑、项目当前状态 ↑、用户历史决策 ↑ | `guidance_level` + 当前 user message | `conversation_id + anchor_message_id` 固定快照；验证 anchor 属于该项目唯一主 conversation，不装配后到消息，不赋予阶段推进权限 |
+| **Director（side query）** | fork anchor 前的主线程历史（reference-only）↑、显式证据指针 ↑↑ | side boundary + boundary 后的旁路问题 | 只读检索问答；不继承主任务，不回写主 transcript / Brief / 状态机 |
+| **Director（translate / verify）** | 审核报告摘要 ↑、跨章节奏信号 ↑、用户历史决策 ↑ | review_reports 指针集 + 跨章节奏聚合窗口 | 独立核验时按需调用 resolveEvidence / computeMetrics 展开 |
 | **GraphBuilder** | 本章原文 ↑↑、已有图谱快照 ↑、plotline 列表 ↑ | 正式图谱实体快照（用于判断"新实体 vs 已有实体"） | 主要做从文本到结构的抽取，不需要远期信息 |
 | **Stylist**（可插拔扩展，post_draft 扩展点） | DRAFT 章节正文 ↑↑、风格配置 ↑、角色声线样本 ↑、最近几章原文 ↑ | 题材模板的风格指南、用户的 StylistConfig | 仅文本表达层 polish；不装配大纲/图谱/pending（防止越权改结构）；模型由用户在项目设置选 |
 | **可插拔扩展（其他实例，Phase 2 启用）** | 由扩展自身声明 | 由扩展自身声明 | Extension Registry 在执行扩展时调 `assemble(tenantContext, { task_kind: 'extension_<id>' })` |

@@ -91,16 +91,16 @@ GitHub：https://github.com/lyty1997
 
 ### 1.2 里程碑工期估算
 
-> M1 估算口径已按 §4 任务清单**逐 task 求和重核**：Track A 28.5 PD + Track B 10 PD + Track C 14 PD + Track D 8 PD = **60.5 PD 裸工日**；W6 留 1 周（10 PD）作为缓冲位吸收延迟与 bug 修复，因此 M1 计划工日 = 60.5 + 10 ≈ **70 PD**，历时按 2 人团队约 7 周。M2-M5 仍为 PoR 粒度估算（数字含 20% 缓冲）。
+> M1 估算口径已按 §4 任务清单**逐 task 求和重核**：Track A 28.5 PD + Track B 13 PD + Track C 14 PD + Track D 8 PD = **63.5 PD 裸工日**；#137 作为新增的 M1.B.03b 占 3 PD，W6 仍留 1 周（10 PD）作为缓冲位，因此 M1 计划工日 = 63.5 + 10 = **73.5 PD**，历时按 2 人团队约 7.5 周。M2-M5 仍为 PoR 粒度估算（数字含 20% 缓冲）。
 
 | 里程碑 | 主要交付 | 估算工日（人·日） | 历时（2 人团队） | 历时（单人） | 累计周数（2 人 / 单人） |
 |---|---|---|---|---|---|
-| **M1** | 单用户单项目最小闭环 | 60.5 PD（裸）+ 10 PD（缓冲）= 70 PD | 7 周 | 14 周 | 7 / 14 |
-| **M2** | 完整审核 + 图谱 | 50 PD | 5.0 周 | 10 周 | 12 / 24 |
-| **M3** | 扩展 Agent + Stylist + 五层兜底完整 | 35 PD | 3.5 周 | 7 周 | 15.5 / 31 |
-| **M4** | 导入路径 + 移动端 review | 40 PD | 4.0 周 | 8 周 | 19.5 / 39 |
-| **M5** | 计量 + 监控 + 备份 + 打包导出 + CI/CD | 35 PD | 3.5 周 | 7 周 | **23 / 46** |
-| **总计** | Phase 1 内测就绪 | **230 PD** | **23 周（≈ 5.5 个月）** | **46 周（≈ 11 个月）** | — |
+| **M1** | 单用户单项目最小闭环 | 63.5 PD（裸）+ 10 PD（缓冲）= 73.5 PD | 7.5 周 | 15 周 | 7.5 / 15 |
+| **M2** | 完整审核 + 图谱 | 50 PD | 5.0 周 | 10 周 | 12.5 / 25 |
+| **M3** | 扩展 Agent + Stylist + 五层兜底完整 | 35 PD | 3.5 周 | 7 周 | 16 / 32 |
+| **M4** | 导入路径 + 移动端 review | 40 PD | 4.0 周 | 8 周 | 20 / 40 |
+| **M5** | 计量 + 监控 + 备份 + 打包导出 + CI/CD | 35 PD | 3.5 周 | 7 周 | **23.5 / 47** |
+| **总计** | Phase 1 内测就绪 | **233.5 PD** | **23.5 周（≈ 5.5 个月）** | **47 周（≈ 11 个月）** | — |
 
 > **估算口径**：本表是技术实现工期，**不含**等待用户内测反馈、PMF 校准、定价迭代、备案审批等业务 / 外部环节。备案审批可能将"内测开放时间"再后推 1-3 个月。
 >
@@ -199,7 +199,7 @@ Track 标识：
 >
 > **不做项**（已在 `phase1-scope.md §2 M1`）：自研注册 / 密码 / 邮件验证、Reviewer structural、GraphBuilder pending、Stylist、导入、图谱可视化、完整用户中心、完整 i18n 运行时。
 >
-> **总工日**：60.5 PD 裸工日（Track A 28.5 / Track B 10 / Track C 14 / Track D 8，2026-05-28 review 重核后求和精确）+ 10 PD 缓冲位（§附录 A 末尾 W6）= **70 PD**；2 人团队历时约 7 周，单人换算约 14 周。已完成项按 2026-05-20 工作区状态标记。
+> **总工日**：63.5 PD 裸工日（Track A 28.5 / Track B 13 / Track C 14 / Track D 8；#137 新增 3 PD）+ 10 PD 缓冲位（§附录 A 末尾 W6）= **73.5 PD**；2 人团队历时约 7.5 周，单人换算约 15 周。已完成项按 2026-05-20 工作区状态标记。
 
 ### 4.0 当前 Codex 编码入口
 
@@ -290,7 +290,7 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   DoD：Gateway event → SSE DTO 映射符合 m1-api-contract.md；纯 `planCall` 按模型 / task 返回 `input_budget_tokens + max_output_tokens + context_window_tokens`，provider 请求只消费 `max_output_tokens`；每个有准确 usage 的 attempt 独立写 `llm_usage_events`；Gateway 返回 `attempts / usage_event_ids / 类型化终态`，供 Writer / Agent 在最终业务事务分别写 `llm.stream_completed` 或 `llm.error_occurred`（实际业务接线归对应 Track B 任务）；observer detach 不取消 provider；provider 失败返回稳定流错误码；mock provider 可用于 e2e。
   风险：真实 key 未就绪时先用 mock 推进端到端；#102 已把输入预算 / provider 输出上限拆为 `inputBudgetTokens` / `maxOutputTokens`，#101 接线不得重新合并；DeepSeek adapter 必须请求 terminal usage，`input_tokens` 取 `prompt_cache_miss_tokens`、`cache_hit_tokens` 取 `prompt_cache_hit_tokens`，不得用总 `prompt_tokens` 造成重复计费；成功流缺 usage 或响应 model 不符均 fail closed。
 
-### 4.2 Track B — Agent / 工具 / 编排骨架（10 PD）
+### 4.2 Track B — Agent / 工具 / 编排骨架（13 PD）
 
 - [x] **M1.B.01** Context Orchestrator 骨架（2026-08-20 / 2 PD）
   描述：`assemble(tenantContext, { agent, task_kind, project_id, chapter_id?, rule_id?, rule_revision?, input_budget_tokens })` 通过注入式 source port 装配当前可持久化的 Writer 最小基线；`TenantContext` 显式贯穿到 source adapter 以建立 tenant transaction / RLS，Writer M1 调用时 rule_id + rule_revision 必填。返回可直接交给 Gateway 的确定性 `messages`、结构化 bundle、source snapshot 与 token 估算；不把尚无 migration / Repository 的 plotline、角色、世界规则、Arc、伏笔伪装成已建信号。
@@ -298,17 +298,31 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   DoD：返回 `items_included / items_dropped / items_unavailable / total_tokens` 与 Chapter / Rule / base git ref source snapshot；active Rule 细纲与写作约束可从现有 Repository 取到；默认卷目标当前无更新写链，非空时装配、空值准确记为 `missing_source` 且不阻塞 Writer M1；超输入预算返回 `BudgetExceededError`；同输入 messages 字节级一致，输出顺序遵守 prompt-cache-friendly assembly；Writer 在 HTTP 200 前复核 snapshot 后才进入 streaming。
   风险：M1 先用确定性模板 + 简单 token 估算；完整八项基线、复杂压缩与 Layer B/C 留后续数据地基 / M2，不以空串或假摘要兜底。
 
-- [→] **M1.B.02** ToolRegistry 静态骨架（2026-08-22 起 / 1 PD）
+- [x] **M1.B.02** ToolRegistry 静态骨架（2026-08-22 / 1 PD）
   描述：按 `agent-tools-spec.md` 建 L1/L2/L3 静态注册表与 `AgentToolbox` 类型；M1 先验证 L3 私有工具不会进入 Agent 可见 tool list。
   依赖：M1.A.10 / M1.B.01
   DoD：Director / Writer / Reviewer 取到各自工具箱；GraphBuilder / Stylist 先占位；单测证明 Orchestrator raw 工具不可见。
   风险：只做静态授权，不做 marketplace / 插件动态注册。
 
-- [ ] **M1.B.03** Director Agent 骨架（3 PD）
-  描述：INSPIRATION 阶段 Director 引导对话；M1 只做进入 OUTLINE 的用户确认，不做独立核验 / 反质询 / 节奏聚合。
-  依赖：M1.A.12 / M1.B.01 / M1.B.02
-  DoD：用户与 Director 多轮对话；用户主动确认后 project status 跳 OUTLINE；EventStore 记 `agent.task_completed`。
-  风险：Director 不直接写正文、不直接抽图谱，流程变更通过授权工具执行。
+- [x] **M1.B.03** Director Agent 骨架（2026-08-23 / 3 PD）
+  描述：INSPIRATION 阶段 Director 主线程引导对话；M1 每项目由服务端创建唯一主 conversation，每个新安全 user intent 以 `director_inspiration` 开独立 task，同 key reclaim 复用原 task/消息身份；HTTP 只交付 sync，服务端以 `Gateway.callStream → meteredLlmStream` 聚合 provider stream。同一 conversation 的 turn 以可续租 lease 协调、以 PG anchor/project CAS fencing；进入 OUTLINE 只接受独立、显式、幂等的用户确认，不做独立核验 / 反质询 / 节奏聚合。
+  依赖：M1.A.12 / M1.B.01 / M1.B.02 / #132 conversations 持久化地基
+  DoD：用户与 Director 多轮对话；`client_message_id=user.id`、`task_id` 与 `reply_to_message_id` 使 GET/retry 可精确对账且每 turn 最多一对消息；`conversation_id + anchor_message_id/sequence` 保证每轮快照确定；不同 key 并发主 turn 在消息落库前稳定返回 `director.turn_in_progress`；租约过期旧 holder、后到 turn 与 stage 先推进均被最终 CAS 拒绝迟到回复；客户端断开后受管任务继续到计量/消息/事件终态；用户主动确认后 project status 只跳一次 OUTLINE；EventStore 新写 `conversation.created/message_added`、`project.stage_advanced` 使用已定义版本且不复制正文。
+  风险：`director_inspiration` 只发 L1 工具，不能拿 `workflow.transition` / `user_decision.apply`；流程变更只走 `project.stage.advance` application service，并与主 turn 争用同一 lease。M1 普通路径忽略 `auto_advance`，一组成功消息对只按 task/reply 关联判定且只是操作性门槛，不能冒充结构化创意完整度。
+  后续独立任务：`director_side_query` 已拆为下方 M1.B.03b / #137，独立定义 API、TTL 与关闭收敛，前端切换 UI 仍留
+  Track C 后续 issue；InspirationBrief 由 #138 独立设计用户确认 revision、source refs 与真正的 OUTLINE 结构门槛。
+
+- [x] **M1.B.03b** Director 隔离旁路线程（2026-08-24 / #137 / 3 PD）
+  描述：从项目唯一主 conversation 的已提交 user/director anchor 创建 tenant/user-scoped ephemeral fork；主历史按服务端
+  sequence/hash 固定为 reference-only，boundary 后 side query 才是当前指令。问答正文只在 Valkey 保存，主 turn 运行时
+  可以并发；旁路内串行、一个主会话最多一个 open side、禁止嵌套与任何业务写入。
+  依赖：M1.B.03（含 #132 anchor / #129 TaskKind、Context、ToolRegistry、Gateway 与主线 fencing）。
+  DoD：共享 DTO 与 PUT/GET/POST/DELETE route；30m idle / 2h hard TTL、关闭/abort/shutdown/orphan 收敛；
+  `client_message_id + request hash` 生命周期内幂等；独立 side lease 与 Valkey revision/owner CAS；固定 anchor snapshot 在主线
+  后续追加时字节级不变；task/LLM/usage 持久审计不含正文。真并发测试证明 side 不取消、插队或改序主 turn，权限/伪造
+  tool call/跨租户锚点/第二 side/side 内并发/TTL 与 Valkey 重启反例全部 fail loud，`pnpm verify` 与真实 Valkey/PG 集成全绿。
+  风险：#137 不实现前端主/旁路切换，不接 provider function tools 或通用 evidence 检索，不把 ephemeral response 放入
+  PG idempotency；Valkey 明确无持久化，重启丢失后只返回 not found，不伪造恢复。
 
 - [x] **M1.B.04** Writer Agent 骨架（2026-08-21 / 2 PD）
   描述：`POST /chapters/{id}/generate` 触发 DRAFTING.streaming → SSE chunk → terminal usage → Gitea commit → 章节 / EventStore 最终事务；复用 #102 确定性上下文和 #103 Valkey 短租约。
@@ -316,11 +330,11 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   DoD：mock 单章全链跑通；客户端断开只 detach，后台继续续租 / 计量 / 落盘；正常终态主动 release，进程崩溃才由 TTL 回收；失败 / 取消收敛为 DRAFTING.paused；新 key 仅在租约确已消失且 Gitea file ref 仍等于 PG git_ref 时审计并恢复 orphan streaming，外部已前进则不改状态；Writer 自动 commit 前通过 L3 内容扫描，并以 expected base git ref 防迟到旧持有者覆盖；Gitea 已成功而 PG 结果不明时，只按持久化 task identity + commit trailer + content hash + usage 证据恢复；同 key processing 与不同 key 租约争用分别返回幂等冲突 / 423，成功 replay 只发 terminal 短 SSE；EventStore 记 `chapter.status_changed / llm.stream_completed / chapter.generated` 或阶段化失败事件。
   风险：M1 不持久化 chunk、不做 sequence 续传或用户主动 pause/resume；刷新后读取 durable 状态，paused 只启动新任务重试。
 
-- [ ] **M1.B.05** Reviewer textual 单轮（2 PD）
-  描述：仅 textual 3 维（style / pacing / consistency_textual）；简化 ReviewReport，不做 structural 6 维与完整 evidence refs。
-  依赖：M1.A.12 / M1.B.01
-  DoD：审核完写 `review_reports`；返回 report summary；EventStore 记 `review.completed`。
-  风险：M1 不让 Reviewer 直接推进章节，通过 Director / 用户确认进入 APPROVED。
+- [x] **M1.B.05** Reviewer textual 单轮（2026-08-26 / 2 PD）
+  描述：仅 textual 3 维（style / character_behavior / consistency_textual）；内部报告保留 paragraph evidence refs 与被审核的 chapter revision / git ref，HTTP 只返回确定性映射后的 summary，不跑 structural 6 维。
+  依赖：M1.A.12 / M1.B.01；#131 契约、#133 `review_reports` 数据地基与 #135 用户审核决策 API 均已关闭，#130 已完成 Reviewer → 当前报告 → 显式用户决策的最短真实 PostgreSQL 链并通过目标分支 CI。#127 又以生产组合根在同项目上闭合 Director 多轮→显式阶段推进→Writer→Reviewer→USER_REVIEW→显式 APPROVED 的最短 mock 链，并补齐 stage race、Hono Request abort / GET 对账与跨节点 task / trace / usage / EventStore 证据；M1.B Track 据此闭环。
+  DoD：审核成功同事务写 `review_reports`、`review.report_created`、`llm.stream_completed`、`agent.task_completed` 与 `chapter.status_changed(REVIEWING→USER_REVIEW)`；任何 conclusion 都不直达终态。用户另通过显式、幂等、校验当前 revision + report 身份的决策入口进入 `APPROVED / REVISING / BLOCKED`，并写 `review.user_decided` / `chapter.status_changed`，APPROVED 专属写 `chapter.approved`。
+  风险：Reviewer conclusion / severity 仅是报告建议；unknown internal 枚举 fail closed，禁止默认映射。Director 文本、`auto_advance` 与 replay 均不能替代用户授权。
 
 ### 4.3 Track C — 前端最小闭环（14 PD）
 
@@ -352,10 +366,10 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   风险：不做 landing page，第一屏就是可用工作台。
 
 - [ ] **M1.C.05** Director 对话 UI（2 PD）
-  描述：消息流、输入框、SSE chunk 渲染、typing indicator、用户主动“进入大纲阶段”按钮。
+  描述：sync-only 消息流、输入框、typing indicator、按 `client_message_id/task_id/reply_to_message_id` optimistic 对账、HTTP abort 后 refetch/reconcile，以及用户主动“进入大纲阶段”按钮。
   依赖：M1.B.03 / M1.C.04
-  DoD：用户输入后看到 Director 流式回复；确认后 project status 跳 OUTLINE。
-  风险：SSE 断线续传留 Phase 2，M1 手动刷新。
+  DoD：用户输入只出现一条服务端 user 消息与一条配对 Director 回复；断连/未知结果 refetch 不重复追加 optimistic 消息；确认后 project status 跳 OUTLINE。
+  风险：公开 Director SSE / 流式 UI 留 #134，M1 仅完整同步回复与有界 refetch 对账。
 
 - [ ] **M1.C.06** OUTLINE 简化工作台（2 PD）
   描述：大纲节点增删改 + 字段级 PATCH；409 冲突 M1 只提供重新加载。
@@ -448,7 +462,7 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
 | M3.A.03 | Stylist Agent 实例（注册 post_draft + 4 项结构校验 + 模型选择） | 4 PD | M3.A.01 |
 | M3.A.04 | Stylist F1/F2 失败兜底（F2 收紧重试 1 次 + 项目级熔断器连续 3 次禁用） | 3 PD | M3.A.03 |
 | M3.A.05 | LLM Gateway 五层兜底完整（重试 / 切 provider 同家族 / **家族内**降级 / 切片 / 用户介入） | 5 PD | M1 Gateway 简化版 |
-| M3.A.06 | 完整路由表 12 项 task_kind（DeepSeek + Kimi + GLM 三家族）+ user_overrides + provider 健康度路由 + 接入 Kimi/GLM 官方 | 3 PD | M3.A.05 + Kimi/GLM key ready |
+| M3.A.06 | 完整路由表 14 项路由条目（TaskKind + Reviewer 模板 / GraphBuilder 子段 / Orchestrator 内部任务；DeepSeek + Kimi + GLM 三家族）+ user_overrides + provider 健康度路由 + 接入 Kimi/GLM 官方 | 3 PD | M3.A.05 + Kimi/GLM key ready |
 | M3.A.07 | BYOK 内部 admin 接口（仅运维，不暴露用户） | 2 PD | M3.A.05 |
 | M3.A.08 | 9 类 LLM 错误针对性纠错重试（含 schema 校验失败的主动纠错） | 3 PD | M3.A.05 |
 | M3.C.01 | 项目设置面板：Stylist 启用 + 模型选择 + 风格参数 + 路由覆盖 + 降级开关 | 3 PD | M3.A.02 / M3.A.06 |
@@ -618,7 +632,7 @@ W4 (Agent + 业务 UI)
   Track C: C.05 (依赖 B.03) / C.06 (依赖 A.08)
 
 W5 (审核 + 收尾 UI)
-  Track B: B.05
+  Track B: B.03b (依赖 B.03) / B.05
   Track C: C.07 (依赖 B.04+B.05)
 
 W6 (联调 + 冒烟)

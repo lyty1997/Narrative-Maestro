@@ -1,7 +1,7 @@
 /**
  * 作者：lyty1997（Vincent-lu）
  * GitHub：https://github.com/lyty1997
- * 文件摘要：验证 Writer M1 上下文装配的确定性、数据诚实、预算与来源快照不变量。
+ * 文件摘要：验证 Writer 与 Director M1 上下文装配的确定性、锚点、预算与来源快照不变量。
  */
 
 import { describe, expect, it } from "vitest";
@@ -17,6 +17,8 @@ import type {
   AssembleRequest,
   ContextOrchestrator,
   ContextSourcePort,
+  DirectorContextSourcePort,
+  DirectorContextSources,
   TenantContext,
   WriterContextSources
 } from "@narrative-maestro/core";
@@ -37,7 +39,16 @@ const IDS = {
   tenant: "00000000-0000-7000-8000-000000000010",
   user: "00000000-0000-7000-8000-000000000011",
   otherTenant: "00000000-0000-7000-8000-000000000012",
-  otherUser: "00000000-0000-7000-8000-000000000013"
+  otherUser: "00000000-0000-7000-8000-000000000013",
+  conversation: "00000000-0000-7000-8000-000000000014",
+  message1: "00000000-0000-7000-8000-000000000015",
+  message2: "00000000-0000-7000-8000-000000000016",
+  message3: "00000000-0000-7000-8000-000000000017",
+  message4: "00000000-0000-7000-8000-000000000018",
+  anchor: "00000000-0000-7000-8000-000000000019",
+  directorTask1: "00000000-0000-7000-8000-000000000020",
+  directorTask2: "00000000-0000-7000-8000-000000000021",
+  directorTask3: "00000000-0000-7000-8000-000000000022"
 } as const;
 
 const NOW = new Date("2026-08-20T00:00:00.000Z");
@@ -197,6 +208,7 @@ describe("ContextOrchestrator Writer M1", () => {
     expect(JSON.stringify(first.messages)).not.toContain(NOW.toISOString());
     expect(first.messages.map((message) => message.role)).toEqual(["system", "user", "user", "user"]);
     expect(first.metadata.sourceSnapshot).toEqual({
+      kind: "writer",
       chapterRevision: 11,
       ruleRevision: 7,
       baseGitRef: "c".repeat(40)
@@ -566,5 +578,216 @@ describe("ContextOrchestrator Writer M1", () => {
     expect(providerRequest.maxOutputTokens).toBe(plan.maxOutputTokens);
     expect(providerRequest.maxOutputTokens).not.toBe(assembled.metadata.inputBudgetTokens);
     expect(store.events).toHaveLength(1);
+  });
+});
+
+function directorSources(overrides: Partial<DirectorContextSources> = {}): DirectorContextSources {
+  const project = fullSources().project;
+  if (project === null) throw new Error("fixture contract");
+  const messages = [
+    {
+      id: IDS.message1,
+      tenantId: IDS.tenant,
+      projectId: IDS.project,
+      conversationId: IDS.conversation,
+      sequence: 1,
+      role: "user" as const,
+      content: "我想写一个失去王位的人。",
+      taskId: IDS.directorTask1,
+      replyToMessageId: null,
+      createdAt: NOW
+    },
+    {
+      id: IDS.message2,
+      tenantId: IDS.tenant,
+      projectId: IDS.project,
+      conversationId: IDS.conversation,
+      sequence: 2,
+      role: "director" as const,
+      content: "他失去王位时，也失去了什么更私人的东西？",
+      taskId: IDS.directorTask1,
+      replyToMessageId: IDS.message1,
+      createdAt: NOW
+    },
+    {
+      id: IDS.message3,
+      tenantId: IDS.tenant,
+      projectId: IDS.project,
+      conversationId: IDS.conversation,
+      sequence: 3,
+      role: "user" as const,
+      content: "他失去了唯一相信他的妹妹。",
+      taskId: IDS.directorTask2,
+      replyToMessageId: null,
+      createdAt: NOW
+    },
+    {
+      id: IDS.message4,
+      tenantId: IDS.tenant,
+      projectId: IDS.project,
+      conversationId: IDS.conversation,
+      sequence: 4,
+      role: "director" as const,
+      content: "那夺位可以只是外部目标，寻找妹妹才是情感主线。",
+      taskId: IDS.directorTask2,
+      replyToMessageId: IDS.message3,
+      createdAt: NOW
+    },
+    {
+      id: IDS.anchor,
+      tenantId: IDS.tenant,
+      projectId: IDS.project,
+      conversationId: IDS.conversation,
+      sequence: 5,
+      role: "user" as const,
+      content: "我希望妹妹其实已经站到了敌方。",
+      taskId: IDS.directorTask3,
+      replyToMessageId: null,
+      createdAt: NOW
+    }
+  ];
+  return {
+    project: {
+      ...project,
+      status: "INSPIRATION",
+      guidanceLevel: "balanced"
+    },
+    conversation: {
+      id: IDS.conversation,
+      tenantId: IDS.tenant,
+      projectId: IDS.project,
+      revision: 5,
+      lastMessageId: IDS.anchor,
+      contextSnapshot: {},
+      deletedAt: null,
+      createdAt: NOW,
+      updatedAt: NOW
+    },
+    messages,
+    ...overrides
+  };
+}
+
+function directorServiceFor(sources: Readonly<DirectorContextSources>): ContextOrchestrator {
+  const directorSource: DirectorContextSourcePort = {
+    loadDirectorContext: () => Promise.resolve(sources)
+  };
+  return createContextOrchestrator({
+    source: sourceReturning(fullSources()),
+    directorSource,
+    toRuleConflictCurrent: () => ({})
+  });
+}
+
+function directorRequest(overrides: Partial<AssembleRequest> = {}): AssembleRequest {
+  return {
+    projectId: IDS.project,
+    agent: "director",
+    taskKind: "director_inspiration",
+    conversationId: IDS.conversation,
+    anchorMessageId: IDS.anchor,
+    inputBudgetTokens: 16_000,
+    taskId: IDS.directorTask3,
+    ...overrides
+  };
+}
+
+describe("ContextOrchestrator Director Inspiration M1", () => {
+  it("只装配截至指定 user anchor 的稳定历史，并把 guidance 作为提示策略而非工具授权", async () => {
+    const assembled = await directorServiceFor(directorSources()).assemble(TENANT_CONTEXT, directorRequest());
+
+    expect(assembled.messages.map((message) => message.role)).toEqual([
+      "system",
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+      "user"
+    ]);
+    expect(assembled.messages.at(-1)?.content).toBe("我希望妹妹其实已经站到了敌方。");
+    expect(assembled.messages[0]?.content).toContain("guidance_level=balanced");
+    expect(assembled.messages[0]?.content).toContain("不得执行或模拟 workflow.transition");
+    expect(assembled.metadata.sourceSnapshot).toEqual({
+      kind: "director_inspiration",
+      conversationId: IDS.conversation,
+      anchorMessageId: IDS.anchor,
+      anchorSequence: 5
+    });
+    expect(assembled.baseline.items[1]?.sourceRefs).toEqual([
+      {
+        kind: "conversation",
+        conversationId: IDS.conversation,
+        anchorMessageId: IDS.anchor,
+        anchorSequence: 5
+      }
+    ]);
+  });
+
+  it("预算裁剪以完整历史 task 为单位，永不拆开 user/director 配对或裁掉当前 anchor", async () => {
+    const full = directorSources();
+    const anchor = full.messages.at(-1);
+    if (anchor === undefined || full.conversation === null) throw new Error("fixture contract");
+    const onlyAnchor = directorSources({
+      messages: [{ ...anchor, sequence: 1 }],
+      conversation: { ...full.conversation, revision: 1 }
+    });
+    const minimum = await directorServiceFor(onlyAnchor).assemble(TENANT_CONTEXT, directorRequest());
+    const assembled = await directorServiceFor(directorSources()).assemble(
+      TENANT_CONTEXT,
+      directorRequest({ inputBudgetTokens: minimum.metadata.totalTokensUsed })
+    );
+
+    expect(assembled.messages.map((message) => message.role)).toEqual(["system", "user"]);
+    expect(assembled.messages.at(-1)?.content).toBe("我希望妹妹其实已经站到了敌方。");
+    expect(new Set(assembled.metadata.itemsDropped)).toEqual(
+      new Set([`conversation_task:${IDS.directorTask1}`, `conversation_task:${IDS.directorTask2}`])
+    );
+  });
+
+  it("保留已失败 turn 的 user-only 历史组，不伪造 Director 回复或拒绝后续新意图", async () => {
+    const full = directorSources();
+    const failedUser = full.messages[0];
+    const anchor = full.messages.at(-1);
+    if (failedUser === undefined || anchor === undefined || full.conversation === null) {
+      throw new Error("fixture contract");
+    }
+    const sources = directorSources({
+      messages: [failedUser, { ...anchor, sequence: 2 }],
+      conversation: { ...full.conversation, revision: 2 }
+    });
+    const assembled = await directorServiceFor(sources).assemble(TENANT_CONTEXT, directorRequest());
+
+    expect(assembled.messages.map((message) => message.role)).toEqual(["system", "user", "user"]);
+    expect(assembled.messages[1]?.content).toBe(failedUser.content);
+    expect(assembled.messages.at(-1)?.content).toBe(anchor.content);
+  });
+
+  it("拒绝越过 anchor 的消息、错误 task anchor 与已离开 INSPIRATION 的项目", async () => {
+    const full = directorSources();
+    const first = full.messages[0];
+    if (first === undefined) throw new Error("fixture contract");
+    const later = {
+      ...first,
+      id: "00000000-0000-7000-8000-000000000023",
+      sequence: 6,
+      content: "anchor 之后的消息",
+      taskId: "00000000-0000-7000-8000-000000000024"
+    };
+    await expect(
+      directorServiceFor({ ...full, messages: [...full.messages, later] }).assemble(
+        TENANT_CONTEXT,
+        directorRequest()
+      )
+    ).rejects.toBeInstanceOf(ContextSourceContractError);
+    await expect(
+      directorServiceFor(full).assemble(TENANT_CONTEXT, directorRequest({ taskId: IDS.directorTask1 }))
+    ).rejects.toBeInstanceOf(ContextSourceContractError);
+    if (full.project === null) throw new Error("fixture contract");
+    await expect(
+      directorServiceFor({ ...full, project: { ...full.project, status: "OUTLINE" } }).assemble(
+        TENANT_CONTEXT,
+        directorRequest()
+      )
+    ).rejects.toMatchObject({ code: "project.invalid_transition" });
   });
 });

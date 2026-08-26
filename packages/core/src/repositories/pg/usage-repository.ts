@@ -9,7 +9,7 @@
  * quota_monthly_buckets 用 INSERT ... ON CONFLICT DO UPDATE 累加（唯一索引含 coalesce 表达式，故 target 用 sql 表达）。
  * event/bucket 的行 id 由本层用 createUuidV7 生成（接口入参不带 id）。
  */
-import { and, asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq, isNull, sql } from "drizzle-orm";
 
 import { createUuidV7 } from "@narrative-maestro/shared";
 
@@ -99,6 +99,21 @@ export class PgUsageRepository implements UsageRepository {
       .select()
       .from(llmUsageEvents)
       .where(and(eq(llmUsageEvents.taskId, taskId), eq(llmUsageEvents.chapterId, chapterId)))
+      .orderBy(asc(llmUsageEvents.occurredAt), asc(llmUsageEvents.id));
+    return rows.map(toLlmUsageEventRecord);
+  }
+
+  async listProjectTaskUsage(taskId: string, projectId: string): Promise<readonly LlmUsageEventRecord[]> {
+    const rows = await this.tx
+      .select()
+      .from(llmUsageEvents)
+      .where(
+        and(
+          eq(llmUsageEvents.taskId, taskId),
+          eq(llmUsageEvents.projectId, projectId),
+          isNull(llmUsageEvents.chapterId)
+        )
+      )
       .orderBy(asc(llmUsageEvents.occurredAt), asc(llmUsageEvents.id));
     return rows.map(toLlmUsageEventRecord);
   }

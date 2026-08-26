@@ -253,6 +253,7 @@ function createTestChapterService(
     gitHistoryReader,
     contentSafetyService,
     toChapterSnapshot: (c): unknown => ({ id: c.id, chapter_number: c.chapterNumber, title: c.title }),
+    toChapterReviewDecisionSnapshot: (result): unknown => ({ id: result.chapter.id }),
     toChapterVersionSnapshot: (r): unknown => ({
       sha: r.version.gitRef,
       source: r.version.source,
@@ -1500,13 +1501,14 @@ describe("A.08 ChapterService 真 PG", () => {
           findRecentPublishedBefore: db.chapters.findRecentPublishedBefore.bind(db.chapters),
           insertChapter: db.chapters.insertChapter.bind(db.chapters),
           updateChapterStatus: db.chapters.updateChapterStatus.bind(db.chapters),
+          lockChapterForReviewDecision: db.chapters.lockChapterForReviewDecision.bind(db.chapters),
           lockChapterForDraftSave: db.chapters.lockChapterForDraftSave.bind(db.chapters),
           saveDraft: db.chapters.saveDraft.bind(db.chapters),
           publishGitRef: () => Promise.resolve(null),
           clearPublishedDraftIfCurrent: db.chapters.clearPublishedDraftIfCurrent.bind(db.chapters),
           lockChapterRevision: db.chapters.lockChapterRevision.bind(db.chapters),
           revertGitRef: db.chapters.revertGitRef.bind(db.chapters),
-          transitionWriterState: db.chapters.transitionWriterState.bind(db.chapters)
+          transitionChapterState: db.chapters.transitionChapterState.bind(db.chapters)
         };
         return fn({ ...db, chapters });
       });
@@ -2823,13 +2825,14 @@ describe("#27 复核补测：chapter / version 列表游标错误路径 → requ
             findRecentPublishedBefore: db.chapters.findRecentPublishedBefore.bind(db.chapters),
             insertChapter: db.chapters.insertChapter.bind(db.chapters),
             updateChapterStatus: db.chapters.updateChapterStatus.bind(db.chapters),
+            lockChapterForReviewDecision: db.chapters.lockChapterForReviewDecision.bind(db.chapters),
             lockChapterForDraftSave: db.chapters.lockChapterForDraftSave.bind(db.chapters),
             saveDraft: db.chapters.saveDraft.bind(db.chapters),
             publishGitRef: db.chapters.publishGitRef.bind(db.chapters),
             clearPublishedDraftIfCurrent: db.chapters.clearPublishedDraftIfCurrent.bind(db.chapters),
             lockChapterRevision: db.chapters.lockChapterRevision.bind(db.chapters),
             revertGitRef: db.chapters.revertGitRef.bind(db.chapters),
-            transitionWriterState: db.chapters.transitionWriterState.bind(db.chapters)
+            transitionChapterState: db.chapters.transitionChapterState.bind(db.chapters)
           };
           return fn({ ...db, chapters });
         });

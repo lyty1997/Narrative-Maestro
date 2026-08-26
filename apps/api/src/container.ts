@@ -20,19 +20,33 @@ import {
   createChapterStreamLeaseService,
   createContextOrchestrator,
   createDbClient,
+  createDirectorContextSource,
+  createDirectorMainTurnLeaseService,
+  createDirectorSideAnchorReader,
+  createDirectorSideAuditPort,
+  createDirectorSideContextSource,
+  createDirectorSideService,
+  createDirectorSideThreadStore,
+  createDirectorSideTurnLeaseService,
+  createDirectorService,
   createGiteaClient,
   createIdempotentUnitOfWork,
   createPgTransactions,
   createProjectService,
+  createReviewerContextSource,
+  createReviewerService,
   createRuleService,
   createValkeyClient,
   createWriterContextSource,
   createWriterGenerationService,
+  DirectorGatewayError,
   DomainError,
   loadContentSafetyService,
   loadDbPoolConfigFromEnv,
   loadGiteaConfigFromEnv,
   loadValkeyConfigFromEnv,
+  STATIC_TOOL_REGISTRY,
+  ReviewerGatewayError,
   WriterGatewayError
 } from "@narrative-maestro/core";
 import type {
@@ -41,7 +55,14 @@ import type {
   ChapterService,
   DbClient,
   DbClientLogger,
+  DirectorLlmGatewayPort,
+  DirectorMainTurnLeaseService,
+  DirectorSideService,
+  DirectorSideTurnLeaseService,
+  DirectorService,
   ProjectService,
+  ReviewerLlmGatewayPort,
+  ReviewerService,
   RuleService,
   WriterGenerationService,
   WriterLlmGatewayPort,
@@ -63,12 +84,16 @@ import type {
 
 import type { AppConfig } from "./config/env.ts";
 import { rootLogger } from "./lib/logger.ts";
+import { deterministicReviewerMockContent } from "./lib/reviewer-mock.ts";
 import {
   chapterPublishResultToVersionResource,
+  chapterDetailToResource,
   chapterRecordToResource,
   toChapterConflictCurrent
 } from "./lib/wire/chapter-mapper.ts";
+import { directorTurnResultToResponse } from "./lib/wire/director-mapper.ts";
 import { projectRecordToResource } from "./lib/wire/project-mapper.ts";
+import { reviewReportRecordToSummary } from "./lib/wire/reviewer-mapper.ts";
 import { ruleRecordToResource } from "./lib/wire/rule-mapper.ts";
 import {
   writerTerminalOutcomeToSnapshot,
@@ -80,8 +105,13 @@ export interface Container {
   readonly projectService: ProjectService;
   readonly chapterService: ChapterService;
   readonly ruleService: RuleService;
+  readonly directorService: DirectorService;
+  readonly directorSideService: DirectorSideService;
   readonly writerGenerationService: WriterGenerationService;
+  readonly reviewerService: ReviewerService;
   readonly chapterStreamLeaseService: ChapterStreamLeaseService;
+  readonly directorMainTurnLeaseService: DirectorMainTurnLeaseService;
+  readonly directorSideTurnLeaseService: DirectorSideTurnLeaseService;
   readonly valkeyClient: ValkeyClient;
   readonly dbClient: DbClient;
   /** 停止租约 timer 后关闭 Valkey / DB；幂等且完整汇总关闭失败。 */
@@ -89,11 +119,18 @@ export interface Container {
 }
 
 function deterministicMockResult(request: Readonly<LlmProviderRequest>): LlmProviderResult {
-  const content = [
-    "夜色沉入城墙，远处的钟声沿着石巷一层层传来。",
-    "",
-    "主人公停在门前，确认手中的线索仍与来路一致，才推门走进下一幕。"
-  ].join("\n");
+  const content =
+    request.taskKind === "director_inspiration"
+      ? "这个核心愿望很清楚。接下来可以先确认：主角最想夺回的是权力、尊严，还是某个具体的人？不同答案会决定故事的第一重冲突。"
+      : request.taskKind === "director_side_query"
+        ? "这里的“第一阶段目标”指当前故事前段可验证的行动结果；它只用于解释既有主线信息，不会修改项目设定或推进阶段。"
+        : request.taskKind === "chapter_review"
+          ? deterministicReviewerMockContent(request.messages)
+          : [
+              "夜色沉入城墙，远处的钟声沿着石巷一层层传来。",
+              "",
+              "主人公停在门前，确认手中的线索仍与来路一致，才推门走进下一幕。"
+            ].join("\n");
   const inputCharacters = request.messages.reduce((total, message) => total + message.content.length, 0);
   const inputTokens = Math.max(1, Math.ceil(inputCharacters / 2));
   const outputTokens = Math.max(1, Math.ceil(content.length / 2));
@@ -190,6 +227,173 @@ function toWriterGatewayPort(gateway: LlmGateway): WriterLlmGatewayPort {
   };
 }
 
+function toDirectorGatewayPort(gateway: LlmGateway): DirectorLlmGatewayPort {
+  const translate = (cause: unknown): never => {
+    if (cause instanceof LlmGatewayError) {
+      const lastAttempt = cause.attempts.at(-1);
+      throw new DirectorGatewayError(
+        cause.code,
+        cause.retryable,
+        cause.params,
+        cause.usageEventIds,
+        lastAttempt === undefined
+          ? null
+          : {
+              callId: lastAttempt.callId,
+              attemptNo: lastAttempt.attemptNo,
+              retryCount: Math.max(0, cause.attempts.length - 1)
+            },
+        cause
+      );
+    }
+    throw cause;
+  };
+  const mapEvent = (event: Readonly<LlmGatewayStreamEvent>) => {
+    switch (event.type) {
+      case "content":
+        return { type: "content" as const, text: event.text, contentOffset: event.contentOffset };
+      case "thinking":
+        return { type: "thinking" as const, text: event.text, redacted: event.redacted };
+      case "progress":
+        return { type: "progress" as const, stage: event.stage, attemptNo: event.attemptNo };
+      case "usage":
+        return {
+          type: "usage" as const,
+          attempt: {
+            callId: event.attempt.callId,
+            usageEventId: event.attempt.usageEventId,
+            attemptNo: event.attempt.attemptNo,
+            attemptStatus: event.attempt.status,
+            providerFamily: event.providerFamily,
+            modelUsed: event.attempt.modelUsed,
+            inputTokens: event.attempt.usage.inputTokens,
+            outputTokens: event.attempt.usage.outputTokens,
+            cacheHitTokens: event.attempt.usage.cacheHitTokens,
+            cacheCreationTokens: event.attempt.usage.cacheCreationTokens,
+            costMicrounits: event.attempt.costMicrounits,
+            currency: event.attempt.currency
+          }
+        };
+    }
+  };
+
+  return {
+    planCall(input) {
+      try {
+        return gateway.planCall(input);
+      } catch (cause) {
+        return translate(cause);
+      }
+    },
+    async callStream(meterContext, request, observer, options) {
+      try {
+        const result = await gateway.callStream(
+          meterContext,
+          request,
+          { onEvent: (event) => observer.onEvent(mapEvent(event)) },
+          { executionSignal: options.executionSignal }
+        );
+        return {
+          content: result.content,
+          finalAttempt: {
+            callId: result.finalAttempt.callId,
+            attemptNo: result.finalAttempt.attemptNo,
+            retryCount: Math.max(0, result.attempts.length - 1)
+          },
+          usageEventIds: result.usageEventIds
+        };
+      } catch (cause) {
+        return translate(cause);
+      }
+    }
+  };
+}
+
+function toReviewerGatewayPort(gateway: LlmGateway): ReviewerLlmGatewayPort {
+  const translate = (cause: unknown): never => {
+    if (cause instanceof LlmGatewayError) {
+      const lastAttempt = cause.attempts.at(-1);
+      throw new ReviewerGatewayError(
+        cause.code,
+        cause.retryable,
+        cause.params,
+        cause.usageEventIds,
+        lastAttempt === undefined
+          ? null
+          : {
+              callId: lastAttempt.callId,
+              attemptNo: lastAttempt.attemptNo,
+              retryCount: Math.max(0, cause.attempts.length - 1)
+            },
+        cause
+      );
+    }
+    throw cause;
+  };
+
+  return {
+    planCall(input) {
+      try {
+        return gateway.planCall(input);
+      } catch (cause) {
+        return translate(cause);
+      }
+    },
+    async callStream(meterContext, request, observer, options) {
+      try {
+        const result = await gateway.callStream(
+          meterContext,
+          request,
+          {
+            onEvent: (event) => {
+              switch (event.type) {
+                case "content":
+                  return observer.onEvent({
+                    type: "content",
+                    text: event.text,
+                    contentOffset: event.contentOffset
+                  });
+                case "thinking":
+                  return observer.onEvent({
+                    type: "thinking",
+                    text: event.text,
+                    redacted: event.redacted
+                  });
+                case "progress":
+                  return observer.onEvent({
+                    type: "progress",
+                    stage: event.stage,
+                    attemptNo: event.attemptNo
+                  });
+                case "usage":
+                  return observer.onEvent({
+                    type: "usage",
+                    attempt: {
+                      callId: event.attempt.callId,
+                      usageEventId: event.attempt.usageEventId
+                    }
+                  });
+              }
+            }
+          },
+          { executionSignal: options.executionSignal }
+        );
+        return {
+          content: result.content,
+          finalAttempt: {
+            callId: result.finalAttempt.callId,
+            attemptNo: result.finalAttempt.attemptNo,
+            retryCount: Math.max(0, result.attempts.length - 1)
+          },
+          usageEventIds: result.usageEventIds
+        };
+      } catch (cause) {
+        return translate(cause);
+      }
+    }
+  };
+}
+
 function toError(value: unknown): Error {
   return value instanceof Error ? value : new Error(String(value));
 }
@@ -248,6 +452,15 @@ export async function buildContainer(
     });
     valkeyClient = connectedValkeyClient;
     const chapterStreamLeaseService = createChapterStreamLeaseService({ client: connectedValkeyClient });
+    const directorMainTurnLeaseService = createDirectorMainTurnLeaseService({
+      client: connectedValkeyClient
+    });
+    const directorSideThreadStore = createDirectorSideThreadStore({
+      client: connectedValkeyClient
+    });
+    const directorSideTurnLeaseService = createDirectorSideTurnLeaseService({
+      client: connectedValkeyClient
+    });
     const tx = createPgTransactions({ client: dbClient, buildTenantDb, buildSystemDb });
     const { withIdempotentUnitOfWork } = createIdempotentUnitOfWork({
       withTenantTransaction: tx.withTenantTransaction,
@@ -292,6 +505,7 @@ export async function buildContainer(
       // 版本读（A.11-P4）用同一 GiteaClient 的 GitHistoryReader 面（取 commit message）。
       gitHistoryReader: giteaClient,
       toChapterSnapshot: chapterRecordToResource,
+      toChapterReviewDecisionSnapshot: chapterDetailToResource,
       // 三类乐观锁冲突的 current 由 wire 边界构造；core 只依赖注入的纯 mapper，不反向依赖 API DTO。
       toChapterConflictCurrent,
       // publish 结果 → ChapterVersionResource（幂等快照 + 首次响应同一份映射）。
@@ -309,8 +523,26 @@ export async function buildContainer(
       withTenantTransaction: tx.withTenantTransaction,
       gitContentStore: giteaClient
     });
+    const reviewerContextSource = createReviewerContextSource({
+      withTenantTransaction: tx.withTenantTransaction,
+      gitContentStore: giteaClient,
+      toChapterConflictCurrent
+    });
+    const directorContextSource = createDirectorContextSource({
+      withTenantTransaction: tx.withTenantTransaction
+    });
+    const directorSideAnchorReader = createDirectorSideAnchorReader({
+      withTenantTransaction: tx.withTenantTransaction
+    });
+    const directorSideContextSource = createDirectorSideContextSource({
+      anchorReader: directorSideAnchorReader,
+      store: directorSideThreadStore
+    });
     const contextOrchestrator = createContextOrchestrator({
       source: writerContextSource,
+      reviewerSource: reviewerContextSource,
+      directorSource: directorContextSource,
+      directorSideSource: directorSideContextSource,
       toRuleConflictCurrent: ruleRecordToResource
     });
 
@@ -342,8 +574,8 @@ export async function buildContainer(
       },
       onObserverError: (error) => {
         rootLogger.warn(
-          { event: "writer.gateway_observer_detached", err_message: toError(error).message },
-          "Writer Gateway 下游观察者已断开"
+          { event: "llm.gateway_observer_detached", err_message: toError(error).message },
+          "LLM Gateway 下游观察者已断开"
         );
       }
     });
@@ -385,19 +617,127 @@ export async function buildContainer(
         );
       }
     });
+    const reviewerService = createReviewerService({
+      withTenantTransaction: tx.withTenantTransaction,
+      contextOrchestrator,
+      gateway: toReviewerGatewayPort(llmGateway),
+      quotaPreflight: {
+        assertAllowed: () => {
+          if (config.isProduction) {
+            return Promise.reject(
+              new DomainError("system.dependency_unavailable", {
+                params: { dependency: "quota" },
+                idempotencyFinal: false,
+                message: "#38 完成前禁止生产 Reviewer provider 调用"
+              })
+            );
+          }
+          return Promise.resolve();
+        }
+      },
+      toChapterConflictCurrent,
+      toReviewSnapshot: reviewReportRecordToSummary,
+      onBackgroundError: (context, error) => {
+        rootLogger.error(
+          {
+            event: context,
+            err_message: toError(error).message,
+            stack: error instanceof Error ? error.stack : undefined
+          },
+          "Reviewer 后台任务失败"
+        );
+      }
+    });
+    const directorService = createDirectorService({
+      withTenantTransaction: tx.withTenantTransaction,
+      contextOrchestrator,
+      gateway: toDirectorGatewayPort(llmGateway),
+      quotaPreflight: {
+        assertAllowed: () => {
+          if (config.isProduction) {
+            return Promise.reject(
+              new DomainError("system.dependency_unavailable", {
+                params: { dependency: "quota" },
+                idempotencyFinal: false,
+                message: "#38 完成前禁止生产 Director provider 调用"
+              })
+            );
+          }
+          return Promise.resolve();
+        }
+      },
+      leaseService: directorMainTurnLeaseService,
+      contentSafetyService,
+      toolRegistry: STATIC_TOOL_REGISTRY,
+      toDirectorSnapshot: directorTurnResultToResponse,
+      toProjectSnapshot: projectRecordToResource,
+      onBackgroundError: (context, error) => {
+        rootLogger.error(
+          {
+            event: context,
+            err_message: toError(error).message,
+            stack: error instanceof Error ? error.stack : undefined
+          },
+          "Director 后台任务失败"
+        );
+      }
+    });
+    const directorSideService = createDirectorSideService({
+      anchorReader: directorSideAnchorReader,
+      store: directorSideThreadStore,
+      leaseService: directorSideTurnLeaseService,
+      contextOrchestrator,
+      gateway: toDirectorGatewayPort(llmGateway),
+      quotaPreflight: {
+        assertAllowed: () => {
+          if (config.isProduction) {
+            return Promise.reject(
+              new DomainError("system.dependency_unavailable", {
+                params: { dependency: "quota" },
+                idempotencyFinal: false,
+                message: "#38 完成前禁止生产 Director side provider 调用"
+              })
+            );
+          }
+          return Promise.resolve();
+        }
+      },
+      contentSafetyService,
+      toolRegistry: STATIC_TOOL_REGISTRY,
+      audit: createDirectorSideAuditPort({ withTenantTransaction: tx.withTenantTransaction }),
+      onBackgroundError: (context, error) => {
+        rootLogger.error(
+          {
+            event: context,
+            err_message: toError(error).message,
+            stack: error instanceof Error ? error.stack : undefined
+          },
+          "Director side 后台任务失败"
+        );
+      }
+    });
 
     let closePromise: Promise<void> | undefined;
     const close = (): Promise<void> => {
       closePromise ??= (async () => {
-        // 顺序固定：先终止/等待 Writer 后台任务，再停 lease service，最后释放连接。
-        const writerErrors = await collectCloseErrors([async () => writerGenerationService.close()]);
-        const leaseErrors = await collectCloseErrors([async () => chapterStreamLeaseService.close()]);
+        // 顺序固定：先等待 Agent 任务收敛，再停 lease service，最后释放共享连接。
+        const agentErrors = await collectCloseErrors([
+          async () => writerGenerationService.close(),
+          async () => reviewerService.close(),
+          async () => directorService.close(),
+          async () => directorSideService.close()
+        ]);
+        const leaseErrors = await collectCloseErrors([
+          async () => chapterStreamLeaseService.close(),
+          async () => directorMainTurnLeaseService.close(),
+          async () => directorSideTurnLeaseService.close()
+        ]);
         const connectionErrors = await collectCloseErrors([
           async () => connectedValkeyClient.close(),
           async () => dbClient.close()
         ]);
         throwCloseErrors(
-          [...writerErrors, ...leaseErrors, ...connectionErrors],
+          [...agentErrors, ...leaseErrors, ...connectionErrors],
           "API container 多项资源关闭失败"
         );
       })();
@@ -409,8 +749,13 @@ export async function buildContainer(
       projectService,
       chapterService,
       ruleService,
+      directorService,
+      directorSideService,
       writerGenerationService,
+      reviewerService,
       chapterStreamLeaseService,
+      directorMainTurnLeaseService,
+      directorSideTurnLeaseService,
       valkeyClient: connectedValkeyClient,
       dbClient,
       close

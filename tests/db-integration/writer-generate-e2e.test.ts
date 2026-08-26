@@ -1,7 +1,7 @@
 /**
  * 作者：lyty1997（Vincent-lu）
  * GitHub：https://github.com/lyty1997
- * 文件摘要：以生产组合根和真实 PostgreSQL、Valkey、Gitea 验证 Writer mock 单章生成纵切。
+ * 文件摘要：以生产组合根和真实 PostgreSQL、Valkey、Gitea 验证 M1 Agent 最短 mock 集成链。
  */
 
 import type { Hono } from "hono";
@@ -18,13 +18,16 @@ import {
   AuthMeResponseSchema,
   ChapterResourceSchema,
   createUuidV7,
+  DirectorMessageCreateResponseSchema,
   ProjectResourceSchema,
+  ReviewReportSummarySchema,
   RuleResourceSchema,
   WriterSseChunkSchema
 } from "@narrative-maestro/shared";
 import type { WriterSseChunk } from "@narrative-maestro/shared";
 
 import { createApp } from "../../apps/api/src/app.ts";
+import { createUnexpectedDirectorSideService } from "../helpers/director-side-service.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
 import { buildContainer } from "../../apps/api/src/container.ts";
 import type { Container } from "../../apps/api/src/container.ts";
@@ -73,11 +76,15 @@ async function login(): Promise<LoginSession> {
   return { cookie: `${session.pair}; ${csrf.pair}`, csrfToken: csrf.value };
 }
 
-function writeHeaders(session: Readonly<LoginSession>, operationType: string): Record<string, string> {
+function writeHeaders(
+  session: Readonly<LoginSession>,
+  operationType: string,
+  operationId = createUuidV7()
+): Record<string, string> {
   return {
     cookie: session.cookie,
     "content-type": "application/json",
-    "idempotency-key": `${operationType}:${createUuidV7()}`,
+    "idempotency-key": `${operationType}:${operationId}`,
     "x-csrf-token": session.csrfToken
   };
 }
@@ -104,6 +111,24 @@ function readSseChunks(text: string): readonly WriterSseChunk[] {
     });
 }
 
+function payloadString(payload: unknown, key: string): string {
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+    throw new Error(`事件 payload 非对象：${JSON.stringify(payload)}`);
+  }
+  const value: unknown = (payload as Record<string, unknown>)[key];
+  if (typeof value !== "string") {
+    throw new Error(`事件 payload 缺少字符串 ${key}：${JSON.stringify(payload)}`);
+  }
+  return value;
+}
+
+function statusTransition(payload: unknown): { readonly from: string; readonly to: string } {
+  return {
+    from: payloadString(payload, "from_status"),
+    to: payloadString(payload, "to_status")
+  };
+}
+
 async function deleteRepoBestEffort(repo: string): Promise<void> {
   try {
     await fetch(`${giteaBaseUrl}/api/v1/repos/${encodeURIComponent(giteaOrg)}/${encodeURIComponent(repo)}`, {
@@ -116,7 +141,7 @@ async function deleteRepoBestEffort(repo: string): Promise<void> {
   }
 }
 
-describe.skipIf(!giteaConfigured)("#101 Writer mock API 真依赖 e2e", () => {
+describe.skipIf(!giteaConfigured)("#127 Track B mock API 真依赖 e2e", () => {
   beforeAll(async () => {
     const probe = await fetch(`${giteaBaseUrl}/api/v1/version`, {
       headers: { authorization: `token ${giteaToken}` },
@@ -134,7 +159,10 @@ describe.skipIf(!giteaConfigured)("#101 Writer mock API 真依赖 e2e", () => {
       projectService: container.projectService,
       chapterService: container.chapterService,
       ruleService: container.ruleService,
+      directorService: container.directorService,
+      directorSideService: createUnexpectedDirectorSideService(),
       writerGenerationService: container.writerGenerationService,
+      reviewerService: container.reviewerService,
       config
     });
     ready = true;
@@ -145,7 +173,7 @@ describe.skipIf(!giteaConfigured)("#101 Writer mock API 真依赖 e2e", () => {
     if (ready) await container.close();
   });
 
-  it("登录 → 建项目/章节/Rule → SSE 生成 → 计量/事件/Gitea/章节终态闭环", async () => {
+  it("Director 多轮与显式推进 → Writer → Reviewer → USER_REVIEW → 显式 APPROVED", async () => {
     const session = await login();
     const meResponse = await app.request("/api/v1/auth/me", { headers: { cookie: session.cookie } });
     expect(meResponse.status).toBe(200);
@@ -155,15 +183,160 @@ describe.skipIf(!giteaConfigured)("#101 Writer mock API 真依赖 e2e", () => {
       method: "POST",
       headers: writeHeaders(session, "project.create"),
       body: JSON.stringify({
-        title: `Writer E2E ${createUuidV7()}`,
+        title: `Track B E2E ${createUuidV7()}`,
         template_id: "xuanhuan",
         guidance_level: "balanced",
-        auto_advance: false
+        auto_advance: true
       })
     });
     expect(projectResponse.status).toBe(201);
     const project = await readData(projectResponse, ProjectResourceSchema);
     createdRepos.push(project.id);
+
+    const ctx: TenantContext = { tenantId: me.tenant.id, userId: me.user.id, userName: me.user.name };
+    const tx = createPgTransactions({ client: container.dbClient, buildTenantDb, buildSystemDb });
+    const firstClientMessageId = createUuidV7();
+    const firstTurnOperationId = createUuidV7();
+    const firstTurnTraceId = createUuidV7();
+    const firstTurnBody = JSON.stringify({
+      client_message_id: firstClientMessageId,
+      content: "我想写一个被流放后仍坚持查清真相的继承人。",
+      response_mode: "sync"
+    });
+    const firstTurnHeaders = {
+      ...writeHeaders(session, "director.message.create", firstTurnOperationId),
+      "x-trace-id": firstTurnTraceId
+    };
+    const firstTurnResponse = await app.request(`/api/v1/projects/${project.id}/director/messages`, {
+      method: "POST",
+      headers: firstTurnHeaders,
+      body: firstTurnBody
+    });
+    expect(firstTurnResponse.status).toBe(200);
+    const firstTurn = await readData(firstTurnResponse, DirectorMessageCreateResponseSchema);
+    expect(firstTurn).toMatchObject({
+      mode: "sync",
+      user_message: { id: firstClientMessageId, sequence: 1, task_id: firstTurn.task_id },
+      assistant_message: {
+        sequence: 2,
+        task_id: firstTurn.task_id,
+        reply_to_message_id: firstClientMessageId
+      }
+    });
+
+    const firstTurnReplayResponse = await app.request(`/api/v1/projects/${project.id}/director/messages`, {
+      method: "POST",
+      headers: firstTurnHeaders,
+      body: firstTurnBody
+    });
+    expect(firstTurnReplayResponse.status).toBe(200);
+    expect(await readData(firstTurnReplayResponse, DirectorMessageCreateResponseSchema)).toEqual(firstTurn);
+
+    const secondClientMessageId = createUuidV7();
+    const secondTurnTraceId = createUuidV7();
+    const secondTurnResponse = await app.request(`/api/v1/projects/${project.id}/director/messages`, {
+      method: "POST",
+      headers: {
+        ...writeHeaders(session, "director.message.create"),
+        "x-trace-id": secondTurnTraceId
+      },
+      body: JSON.stringify({
+        client_message_id: secondClientMessageId,
+        content: "他最想夺回的不是王位，而是让被抹去的证词重新被看见。",
+        response_mode: "sync"
+      })
+    });
+    expect(secondTurnResponse.status).toBe(200);
+    const secondTurn = await readData(secondTurnResponse, DirectorMessageCreateResponseSchema);
+    expect(secondTurn).toMatchObject({
+      user_message: { id: secondClientMessageId, sequence: 3, task_id: secondTurn.task_id },
+      assistant_message: {
+        sequence: 4,
+        task_id: secondTurn.task_id,
+        reply_to_message_id: secondClientMessageId
+      }
+    });
+    expect(secondTurn.task_id).not.toBe(firstTurn.task_id);
+
+    const beforeAdvance = await tx.withTenantTransaction(ctx, async (db) => {
+      const currentProject = await db.projects.findProjectById(project.id);
+      const conversation = await db.conversations.findMainByProject(project.id);
+      if (conversation === null) throw new Error("Track B e2e 缺少主 conversation");
+      const messages = await db.conversations.listMessages(project.id, conversation.id, { limit: 10 });
+      return {
+        currentProject,
+        conversation,
+        messages: messages.items.toSorted((a, b) => a.sequence - b.sequence)
+      };
+    });
+    expect(beforeAdvance.currentProject).toMatchObject({ status: "INSPIRATION", autoAdvance: true });
+    expect(beforeAdvance.messages).toHaveLength(4);
+    expect(beforeAdvance.messages.map((message) => message.id)).toEqual([
+      firstTurn.user_message.id,
+      firstTurn.assistant_message.id,
+      secondTurn.user_message.id,
+      secondTurn.assistant_message.id
+    ]);
+    expect(beforeAdvance.messages.map((message) => message.taskId)).toEqual([
+      firstTurn.task_id,
+      firstTurn.task_id,
+      secondTurn.task_id,
+      secondTurn.task_id
+    ]);
+
+    const refetchResponse = await app.request(`/api/v1/projects/${project.id}/director/messages?limit=100`, {
+      headers: { cookie: session.cookie }
+    });
+    expect(refetchResponse.status).toBe(200);
+    expect(await refetchResponse.json()).toMatchObject({
+      data: [
+        {
+          id: secondTurn.assistant_message.id,
+          role: "director",
+          task_id: secondTurn.task_id,
+          reply_to_message_id: secondClientMessageId
+        },
+        {
+          id: secondClientMessageId,
+          role: "user",
+          client_message_id: secondClientMessageId,
+          task_id: secondTurn.task_id
+        },
+        {
+          id: firstTurn.assistant_message.id,
+          role: "director",
+          task_id: firstTurn.task_id,
+          reply_to_message_id: firstClientMessageId
+        },
+        {
+          id: firstClientMessageId,
+          role: "user",
+          client_message_id: firstClientMessageId,
+          task_id: firstTurn.task_id
+        }
+      ],
+      page: { limit: 100, has_more: false }
+    });
+
+    const stageDecisionId = createUuidV7();
+    const advanceTraceId = createUuidV7();
+    const advanceResponse = await app.request(`/api/v1/projects/${project.id}/stages/advance`, {
+      method: "POST",
+      headers: {
+        ...writeHeaders(session, "project.stage.advance"),
+        "x-trace-id": advanceTraceId
+      },
+      body: JSON.stringify({
+        from_status: "INSPIRATION",
+        to_status: "OUTLINE",
+        user_decision_id: stageDecisionId
+      })
+    });
+    expect(advanceResponse.status).toBe(200);
+    expect(await readData(advanceResponse, ProjectResourceSchema)).toMatchObject({
+      id: project.id,
+      status: "OUTLINE"
+    });
 
     const chapterResponse = await app.request(`/api/v1/projects/${project.id}/chapters`, {
       method: "POST",
@@ -187,12 +360,13 @@ describe.skipIf(!giteaConfigured)("#101 Writer mock API 真依赖 e2e", () => {
     const rule = await readData(ruleResponse, RuleResourceSchema);
     expect(rule.volume_id).toBe(chapter.volume_id);
 
+    const writerTraceId = createUuidV7();
     const generateResponse = await app.request(`/api/v1/chapters/${chapter.id}/generate`, {
       method: "POST",
       headers: {
         ...writeHeaders(session, "chapter.generate"),
         accept: "text/event-stream",
-        "x-trace-id": createUuidV7()
+        "x-trace-id": writerTraceId
       },
       body: JSON.stringify({
         chapter_revision: chapter.revision,
@@ -216,6 +390,11 @@ describe.skipIf(!giteaConfigured)("#101 Writer mock API 真依赖 e2e", () => {
     if (done?.type !== "done" || done.payload.completion_status !== "succeeded") {
       throw new Error(`Writer e2e 缺少成功 done：${JSON.stringify(done)}`);
     }
+    const writerChapterRevision = done.payload.chapter_revision;
+    const writerGitRef = done.payload.git_ref;
+    if (writerChapterRevision === undefined || writerGitRef === undefined) {
+      throw new Error(`Writer 成功 done 缺少 revision/git_ref：${JSON.stringify(done)}`);
+    }
 
     const currentResponse = await app.request(`/api/v1/chapters/${chapter.id}?include_content=true`, {
       headers: { cookie: session.cookie }
@@ -225,28 +404,428 @@ describe.skipIf(!giteaConfigured)("#101 Writer mock API 真依赖 e2e", () => {
     expect(current).toMatchObject({
       status: "REVIEWING",
       draft_substate: "done",
-      git_ref: done.payload.git_ref,
-      revision: done.payload.chapter_revision
+      git_ref: writerGitRef,
+      revision: writerChapterRevision
     });
     expect(current.content_markdown).toContain("主人公停在门前");
 
-    const ctx: TenantContext = { tenantId: me.tenant.id, userId: me.user.id, userName: me.user.name };
-    const tx = createPgTransactions({ client: container.dbClient, buildTenantDb, buildSystemDb });
-    const evidence = await tx.withTenantTransaction(ctx, async (db) => ({
-      events: await db.eventStore.list({
-        entityRef: { kind: "chapter", id: chapter.id },
+    if (current.git_ref === null) throw new Error("Writer 成功后缺少 git_ref");
+    const reviewTraceId = createUuidV7();
+    const reviewOperationId = createUuidV7();
+    const reviewHeaders = {
+      ...writeHeaders(session, "chapter.review", reviewOperationId),
+      "x-trace-id": reviewTraceId
+    };
+    const reviewBody = JSON.stringify({
+      chapter_revision: current.revision,
+      git_ref: current.git_ref,
+      round: "textual"
+    });
+    const reviewResponse = await app.request(`/api/v1/chapters/${chapter.id}/review`, {
+      method: "POST",
+      headers: reviewHeaders,
+      body: reviewBody
+    });
+    expect(reviewResponse.status).toBe(200);
+    const review = await readData(reviewResponse, ReviewReportSummarySchema);
+    expect(review).toMatchObject({
+      chapter_id: chapter.id,
+      reviewed_chapter_revision: writerChapterRevision,
+      reviewed_git_ref: writerGitRef,
+      round: "textual",
+      conclusion: "needs_revision"
+    });
+    expect(review.issues.map((issue) => issue.dimension)).toEqual([
+      "style",
+      "character_behavior",
+      "consistency_textual"
+    ]);
+
+    const reviewReplayResponse = await app.request(`/api/v1/chapters/${chapter.id}/review`, {
+      method: "POST",
+      headers: reviewHeaders,
+      body: reviewBody
+    });
+    expect(reviewReplayResponse.status).toBe(200);
+    expect(await readData(reviewReplayResponse, ReviewReportSummarySchema)).toEqual(review);
+
+    const afterReviewResponse = await app.request(`/api/v1/chapters/${chapter.id}`, {
+      headers: { cookie: session.cookie }
+    });
+    expect(afterReviewResponse.status).toBe(200);
+    const afterReview = await readData(afterReviewResponse, ChapterResourceSchema);
+    expect(afterReview).toMatchObject({
+      status: "USER_REVIEW",
+      revision: writerChapterRevision + 1,
+      git_ref: writerGitRef,
+      latest_review: { id: review.id, conclusion: "needs_revision" }
+    });
+
+    const staleDecisionTraceId = createUuidV7();
+    const staleDecisionResponse = await app.request(`/api/v1/chapters/${chapter.id}/review-decisions`, {
+      method: "POST",
+      headers: {
+        ...writeHeaders(session, "chapter.review.decision.create"),
+        "x-trace-id": staleDecisionTraceId
+      },
+      body: JSON.stringify({
+        chapter_revision: review.reviewed_chapter_revision,
+        review_report_id: review.id,
+        decision: "APPROVED",
+        reason: "故意使用报告生成前的旧 revision"
+      })
+    });
+    expect(staleDecisionResponse.status).toBe(409);
+    expect(await staleDecisionResponse.json()).toMatchObject({
+      error_code: "chapter.revision_conflict"
+    });
+
+    const afterStaleResponse = await app.request(`/api/v1/chapters/${chapter.id}`, {
+      headers: { cookie: session.cookie }
+    });
+    expect(afterStaleResponse.status).toBe(200);
+    expect(await readData(afterStaleResponse, ChapterResourceSchema)).toMatchObject({
+      status: "USER_REVIEW",
+      revision: afterReview.revision,
+      git_ref: afterReview.git_ref,
+      latest_review: { id: review.id }
+    });
+
+    const decisionTraceId = createUuidV7();
+    const decisionOperationId = createUuidV7();
+    const decisionHeaders = {
+      ...writeHeaders(session, "chapter.review.decision.create", decisionOperationId),
+      "x-trace-id": decisionTraceId
+    };
+    const decisionBody = JSON.stringify({
+      chapter_revision: afterReview.revision,
+      review_report_id: review.id,
+      decision: "APPROVED",
+      reason: "用户已核对报告并明确接受当前正文"
+    });
+    const decisionResponse = await app.request(`/api/v1/chapters/${chapter.id}/review-decisions`, {
+      method: "POST",
+      headers: decisionHeaders,
+      body: decisionBody
+    });
+    expect(decisionResponse.status).toBe(200);
+    const decided = await readData(decisionResponse, ChapterResourceSchema);
+    expect(decided).toMatchObject({
+      status: "APPROVED",
+      revision: writerChapterRevision + 2,
+      git_ref: writerGitRef,
+      latest_review: { id: review.id, conclusion: "needs_revision" }
+    });
+
+    const decisionReplayResponse = await app.request(`/api/v1/chapters/${chapter.id}/review-decisions`, {
+      method: "POST",
+      headers: decisionHeaders,
+      body: decisionBody
+    });
+    expect(decisionReplayResponse.status).toBe(200);
+    expect(await readData(decisionReplayResponse, ChapterResourceSchema)).toEqual(decided);
+
+    const evidence = await tx.withTenantTransaction(ctx, async (db) => {
+      const projectEvents = await db.eventStore.list({
+        entityRef: { kind: "project", id: project.id },
         limit: 50
-      }),
-      usage: await db.usage.listTaskUsage(done.task_id, chapter.id)
-    }));
-    expect(evidence.events.map((event) => event.kind)).toEqual(
-      expect.arrayContaining(["chapter.status_changed", "llm.stream_completed", "chapter.generated"])
+      });
+      const chapterEvents = await db.eventStore.list({
+        entityRef: { kind: "chapter", id: chapter.id },
+        limit: 100
+      });
+      const firstDirectorTraceEvents = await db.eventStore.list({
+        traceId: firstTurnTraceId,
+        limit: 20
+      });
+      const secondDirectorTraceEvents = await db.eventStore.list({
+        traceId: secondTurnTraceId,
+        limit: 20
+      });
+      const writerTraceEvents = await db.eventStore.list({ traceId: writerTraceId, limit: 20 });
+      const reviewTraceEvents = await db.eventStore.list({ traceId: reviewTraceId, limit: 20 });
+      const decisionTraceEvents = await db.eventStore.list({ traceId: decisionTraceId, limit: 20 });
+      const staleDecisionTraceEvents = await db.eventStore.list({
+        traceId: staleDecisionTraceId,
+        limit: 20
+      });
+      const reviewerStatusEvent = chapterEvents.find(
+        (event) =>
+          event.kind === "chapter.status_changed" && statusTransition(event.payload).from === "REVIEWING"
+      );
+      if (reviewerStatusEvent === undefined) throw new Error("缺少 Reviewer 状态事件");
+      const reviewerTaskId = payloadString(reviewerStatusEvent.payload, "task_id");
+      const reports = await db.reviewReports.listReportsByChapter(project.id, chapter.id, { limit: 10 });
+      return {
+        projectEvents,
+        chapterEvents,
+        firstDirectorTraceEvents,
+        secondDirectorTraceEvents,
+        writerTraceEvents,
+        reviewTraceEvents,
+        decisionTraceEvents,
+        staleDecisionTraceEvents,
+        reports: reports.items,
+        currentChapter: await db.chapters.findChapterById(chapter.id),
+        firstDirectorUsage: await db.usage.listProjectTaskUsage(firstTurn.task_id, project.id),
+        secondDirectorUsage: await db.usage.listProjectTaskUsage(secondTurn.task_id, project.id),
+        writerUsage: await db.usage.listTaskUsage(done.task_id, chapter.id),
+        reviewerTaskId,
+        reviewerUsage: await db.usage.listTaskUsage(reviewerTaskId, chapter.id),
+        firstDirectorEvents: await db.eventStore.list({
+          streamId: `agent_task:${firstTurn.task_id}`,
+          limit: 20
+        }),
+        secondDirectorEvents: await db.eventStore.list({
+          streamId: `agent_task:${secondTurn.task_id}`,
+          limit: 20
+        })
+      };
+    });
+
+    const stageEvents = evidence.projectEvents.filter((event) => event.kind === "project.stage_advanced");
+    expect(stageEvents).toHaveLength(1);
+    expect(stageEvents[0]).toMatchObject({
+      actorType: "user",
+      actorId: me.user.id,
+      traceId: advanceTraceId,
+      payload: { user_decision_id: stageDecisionId, from_status: "INSPIRATION", to_status: "OUTLINE" }
+    });
+
+    expect(evidence.firstDirectorUsage).toHaveLength(1);
+    expect(evidence.secondDirectorUsage).toHaveLength(1);
+    expect(evidence.writerUsage).toHaveLength(1);
+    expect(evidence.reviewerUsage).toHaveLength(1);
+    expect(evidence.firstDirectorUsage[0]).toMatchObject({
+      status: "succeeded",
+      taskId: firstTurn.task_id,
+      taskKind: "director_inspiration",
+      projectId: project.id,
+      chapterId: null,
+      traceId: firstTurnTraceId
+    });
+    expect(evidence.secondDirectorUsage[0]).toMatchObject({
+      status: "succeeded",
+      taskId: secondTurn.task_id,
+      taskKind: "director_inspiration",
+      projectId: project.id,
+      chapterId: null,
+      traceId: secondTurnTraceId
+    });
+    expect(evidence.writerUsage[0]).toMatchObject({
+      status: "succeeded",
+      taskId: done.task_id,
+      taskKind: "writer_chapter_draft",
+      projectId: project.id,
+      chapterId: chapter.id,
+      traceId: writerTraceId
+    });
+    expect(evidence.reviewerUsage[0]).toMatchObject({
+      status: "succeeded",
+      taskId: evidence.reviewerTaskId,
+      taskKind: "chapter_review",
+      projectId: project.id,
+      chapterId: chapter.id,
+      traceId: reviewTraceId
+    });
+
+    for (const directorEvents of [evidence.firstDirectorEvents, evidence.secondDirectorEvents]) {
+      expect(directorEvents.map((event) => event.kind).toSorted()).toEqual(
+        ["agent.task_completed", "agent.task_started", "llm.stream_completed"].toSorted()
+      );
+    }
+    for (const turn of [
+      { traceEvents: evidence.firstDirectorTraceEvents, result: firstTurn },
+      { traceEvents: evidence.secondDirectorTraceEvents, result: secondTurn }
+    ]) {
+      const { traceEvents, result } = turn;
+      expect(traceEvents.map((event) => event.kind).toSorted()).toEqual(
+        [
+          "agent.task_completed",
+          "agent.task_started",
+          "conversation.message_added",
+          "conversation.message_added",
+          "llm.stream_completed"
+        ].toSorted()
+      );
+      for (const kind of ["agent.task_started", "llm.stream_completed", "agent.task_completed"] as const) {
+        const event = traceEvents.find((candidate) => candidate.kind === kind);
+        expect(event).toMatchObject({ actorType: "director", actorId: me.user.id });
+        if (event === undefined) throw new Error(`Director trace 缺少 ${kind}`);
+        expect(payloadString(event.payload, "task_id")).toBe(result.task_id);
+      }
+      const messageEvents = traceEvents.filter((event) => event.kind === "conversation.message_added");
+      expect(messageEvents).toHaveLength(2);
+      const userEvent = messageEvents.find((event) => event.actorType === "user");
+      const directorEvent = messageEvents.find((event) => event.actorType === "director");
+      expect(userEvent).toMatchObject({
+        actorId: me.user.id,
+        payload: {
+          message_id: result.user_message.id,
+          client_message_id: result.user_message.id,
+          task_id: result.task_id
+        }
+      });
+      expect(directorEvent).toMatchObject({
+        actorId: me.user.id,
+        payload: {
+          message_id: result.assistant_message.id,
+          reply_to_message_id: result.user_message.id,
+          task_id: result.task_id
+        }
+      });
+    }
+
+    const writerGeneratedEvents = evidence.writerTraceEvents.filter(
+      (event) => event.kind === "chapter.generated"
     );
-    expect(evidence.usage).toHaveLength(1);
-    expect(evidence.usage[0]).toMatchObject({ status: "succeeded", taskId: done.task_id });
+    const writerCompletedEvents = evidence.writerTraceEvents.filter(
+      (event) => event.kind === "llm.stream_completed"
+    );
+    expect(writerGeneratedEvents).toHaveLength(1);
+    expect(writerCompletedEvents).toHaveLength(1);
+    expect(writerGeneratedEvents[0]).toMatchObject({
+      actorType: "writer",
+      gitRef: writerGitRef,
+      payload: {
+        task_id: done.task_id,
+        git_ref: writerGitRef,
+        rule_id: rule.id,
+        rule_revision: rule.revision
+      }
+    });
+    expect(writerCompletedEvents[0]).toMatchObject({
+      actorType: "writer",
+      gitRef: writerGitRef,
+      payload: {
+        task_id: done.task_id,
+        usage_event_ids: [evidence.writerUsage[0]?.id],
+        completion_status: "succeeded"
+      }
+    });
+
+    expect(evidence.reviewTraceEvents.map((event) => event.kind).toSorted()).toEqual(
+      [
+        "agent.task_completed",
+        "agent.task_started",
+        "chapter.status_changed",
+        "llm.stream_completed",
+        "review.report_created"
+      ].toSorted()
+    );
+    for (const kind of ["agent.task_started", "llm.stream_completed", "agent.task_completed"] as const) {
+      const event = evidence.reviewTraceEvents.find((candidate) => candidate.kind === kind);
+      expect(event).toBeDefined();
+      if (event === undefined) throw new Error(`Reviewer trace 缺少 ${kind}`);
+      expect(payloadString(event.payload, "task_id")).toBe(evidence.reviewerTaskId);
+    }
+    const reviewerCompletedEvent = evidence.reviewTraceEvents.find(
+      (event) => event.kind === "llm.stream_completed"
+    );
+    expect(reviewerCompletedEvent?.payload).toMatchObject({
+      usage_event_ids: [evidence.reviewerUsage[0]?.id],
+      completion_status: "succeeded"
+    });
+    expect(evidence.decisionTraceEvents.map((event) => event.kind).toSorted()).toEqual(
+      ["chapter.approved", "chapter.status_changed", "review.user_decided"].toSorted()
+    );
+    expect(evidence.staleDecisionTraceEvents).toEqual([]);
+
+    expect(evidence.reports).toHaveLength(1);
+    expect(evidence.reports[0]).toMatchObject({
+      id: review.id,
+      chapterId: chapter.id,
+      reviewedChapterRevision: writerChapterRevision,
+      reviewedGitRef: writerGitRef,
+      conclusion: "must_revise"
+    });
+    expect(evidence.currentChapter).toMatchObject({
+      id: chapter.id,
+      status: "APPROVED",
+      revision: writerChapterRevision + 2,
+      gitRef: writerGitRef
+    });
+
+    const orderedChapterEvents = evidence.chapterEvents.toSorted(
+      (left, right) => left.streamRevision - right.streamRevision
+    );
+    expect(
+      orderedChapterEvents.filter((event) => event.kind.startsWith("review.")).map((event) => event.kind)
+    ).toEqual(["review.report_created", "review.user_decided"]);
+    const transitions = orderedChapterEvents
+      .filter((event) => event.kind === "chapter.status_changed")
+      .map((event) => statusTransition(event.payload));
+    expect(transitions).toEqual([
+      { from: "BACKLOG", to: "DRAFTING" },
+      { from: "DRAFTING", to: "DRAFTING" },
+      { from: "DRAFTING", to: "REVIEWING" },
+      { from: "REVIEWING", to: "USER_REVIEW" },
+      { from: "USER_REVIEW", to: "APPROVED" }
+    ]);
+
+    const generatedIndex = orderedChapterEvents.findIndex((event) => event.kind === "chapter.generated");
+    const reportCreatedIndex = orderedChapterEvents.findIndex(
+      (event) => event.kind === "review.report_created"
+    );
+    const userDecidedIndex = orderedChapterEvents.findIndex((event) => event.kind === "review.user_decided");
+    const approvedIndex = orderedChapterEvents.findIndex((event) => event.kind === "chapter.approved");
+    expect(generatedIndex).toBeGreaterThanOrEqual(0);
+    expect(reportCreatedIndex).toBeGreaterThan(generatedIndex);
+    expect(userDecidedIndex).toBeGreaterThan(reportCreatedIndex);
+    expect(approvedIndex).toBeGreaterThan(userDecidedIndex);
+
+    const reportCreated = orderedChapterEvents[reportCreatedIndex];
+    const userDecided = orderedChapterEvents[userDecidedIndex];
+    const approved = orderedChapterEvents[approvedIndex];
+    if (reportCreated === undefined || userDecided === undefined || approved === undefined) {
+      throw new Error("Track B e2e 关键审核事件缺失");
+    }
+    expect(reportCreated).toMatchObject({
+      actorType: "reviewer",
+      payload: {
+        report_id: review.id,
+        chapter_id: chapter.id,
+        reviewed_chapter_revision: writerChapterRevision,
+        reviewed_git_ref: writerGitRef
+      }
+    });
+    expect(userDecided).toMatchObject({
+      actorType: "user",
+      actorId: me.user.id,
+      payload: {
+        review_report_id: review.id,
+        decision: "APPROVED",
+        before_chapter_revision: writerChapterRevision + 1,
+        after_chapter_revision: writerChapterRevision + 2
+      }
+    });
+    expect(approved).toMatchObject({
+      actorType: "user",
+      actorId: me.user.id,
+      causeEventId: userDecided.eventId,
+      payload: { review_report_id: review.id }
+    });
+    const decidedStatusEvent = orderedChapterEvents.find(
+      (event) =>
+        event.kind === "chapter.status_changed" && statusTransition(event.payload).from === "USER_REVIEW"
+    );
+    expect(decidedStatusEvent).toMatchObject({
+      actorType: "user",
+      actorId: me.user.id,
+      causeEventId: userDecided.eventId
+    });
 
     const released = await container.chapterStreamLeaseService.acquire(me.tenant.id, chapter.id);
     expect(released.acquired).toBe(true);
     if (released.acquired) await container.chapterStreamLeaseService.release(released.lease);
+
+    const directorReleased = await container.directorMainTurnLeaseService.acquire(
+      me.tenant.id,
+      beforeAdvance.conversation.id
+    );
+    expect(directorReleased.acquired).toBe(true);
+    if (directorReleased.acquired) {
+      await container.directorMainTurnLeaseService.release(directorReleased.lease);
+    }
   });
 });

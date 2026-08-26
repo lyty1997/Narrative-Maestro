@@ -129,6 +129,7 @@ describe.skipIf(!giteaConfigured)("A.11-P6 真 Gitea + 真 PG e2e", () => {
         { term: "__content_safety_test_only__", severity: "critical", category: "test" }
       ]),
       toChapterSnapshot: (c): unknown => ({ id: c.id, chapter_number: c.chapterNumber, title: c.title }),
+      toChapterReviewDecisionSnapshot: (result): unknown => ({ id: result.chapter.id }),
       toChapterVersionSnapshot: (r): unknown => ({
         sha: r.version.gitRef,
         source: r.version.source,

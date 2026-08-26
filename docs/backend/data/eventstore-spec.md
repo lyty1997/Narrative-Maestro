@@ -29,7 +29,8 @@ EventStore Service 作为 `Versioning Service` 的子服务（与 `Git Service` 
 | Git Service | 通过 `git_ref` 字段对齐两套存储；章节 commit 时同时写 EventStore 事件 |
 | Knowledge Graph Service | merge / reject pending 时由 KG Service 写 `graph.patch_*` 事件 |
 | Reviewer | 出报告时写 `review.report_created` |
-| Director | 转译 / 决策时写 `review.director_translated` / `review.user_decided` |
+| Director | 转译报告时写 `review.director_translated`；不得代替用户写最终决策 |
+| 章节审核决策 Service | 用户显式决策时以 `actor_type='user'` 写 `review.user_decided`，并在同一事务推进章节状态 |
 | Context Orchestrator | Layer B 的 `tool_result_event` 落盘走 EventStore |
 | Writer / Agent（消费 LLM Gateway 终态） | 在最终业务事务按逻辑终态写 `llm.stream_completed` 或 `llm.error_occurred` |
 | ContentSafetyService | 内容拦截时写 `content_safety.blocked` |
@@ -98,7 +99,7 @@ Phase 1 事件 kind 以本节为准；当前约 45 种 kind。
 | `chapter.reverted` | revert：把目标历史版本内容作为**新前向 commit** 重提（非 git reset） | `{ git_ref, target_sha, from_git_ref, idempotency_key, commit_message, content_hash, change_size }`（2026-06-14 与 `chapter.published` 同构对齐 + revert 专属 `target_sha`/`from_git_ref`；详见 `../services/chapter-publish-spec.md §6.2`） |
 | `chapter.generated` | Writer 生成完成并提交初稿到 Gitea | `{ git_ref, task_id, rule_id, rule_revision, base_git_ref, content_hash, change_size }`；记录实际 prompt 使用的 Rule 快照版本与 Gitea 起点 |
 | `chapter.published` | L3 用户主动 commit 到 git | `{ git_ref, idempotency_key, commit_message, content_hash, change_size }` |
-| `chapter.approved` | 用户审核通过 | `{ review_report_id }` |
+| `chapter.approved` | 用户通过独立决策接口明确选择 APPROVED | `{ review_report_id }`；`cause_event_id` 指向同事务的 `review.user_decided` |
 
 ### 4.2 outline.* / volume.* / rules.* / plotline.* — 结构化字段
 
@@ -123,19 +124,70 @@ Phase 1 事件 kind 以本节为准；当前约 45 种 kind。
 
 | kind | payload 概览 |
 |---|---|
-| `review.report_created` | `{ report_id, chapter_id, layer_textual_issues, layer_structural_issues, conclusion }`（详见 reviewer-spec §9） |
+| `review.report_created` | v1 历史 payload 不含 task identity；v2 `{ task_id, report_id, chapter_id, reviewed_chapter_revision, reviewed_git_ref, round: 'textual', textual_issue_count, structural_issue_count: 0, blocking_issue_count, conclusion }`，其中 `task_id` 指向同任务 `agent.task_started` v2 的来源快照；`conclusion` 使用 Reviewer 内部枚举（详见 reviewer-spec §9） |
 | `review.director_translated` | `{ report_id, processing_paths, recommended_action }` |
-| `review.user_decided` | `{ chapter_id, decision: 'APPROVED' \| 'REVISING' \| 'BLOCKED', reason? }` |
+| `review.user_decided` | `{ chapter_id, review_report_id, decision: 'APPROVED' \| 'REVISING' \| 'BLOCKED', before_chapter_revision, after_chapter_revision, reason? }` |
+
+**审核成功事件链**：`agent.task_started` 在调用 LLM 前按任务事实先行落盘；成功终态把 `llm.stream_completed`、`review.report_created`、`chapter.status_changed(REVIEWING→USER_REVIEW)` 与 `agent.task_completed` 连同 `review_reports` 业务行放入同一 PostgreSQL 最终事务。四种内部 conclusion 与所有 severity 都走同一状态边，禁止出现按报告建议直接写 `REVISING / BLOCKED / APPROVED` 的分支，也禁止另造合并式“审核完成”事件绕过报告事实。
+
+**用户决策事件链**：决策 Service 在同一 tenant transaction 内锁定章节、校验当前 revision、`USER_REVIEW` 状态、报告归属 / 最新身份及 `reviewed_git_ref` 后，先形成 `review.user_decided`，再写 `chapter.status_changed(USER_REVIEW→decision)`；后者的 `cause_event_id` 指向前者。仅 `decision='APPROVED'` 时追加 `chapter.approved`，其 `cause_event_id` 同样指向该 `review.user_decided`；`REVISING / BLOCKED` 禁止伪造 `chapter.approved`。三个业务写与幂等成功快照原子提交，same-key replay 不重复追加任何事件。
 
 ### 4.5 agent.* — Agent 任务
 
 | kind | payload |
 |---|---|
-| `agent.task_started` | `{ task_id, agent_type, task_kind }` |
+| `agent.task_started` | v1 `{ task_id, agent_type, task_kind }`；v2 按 task kind 增加 Reviewer source snapshot 或 side query 脱敏 invocation ref，见下文 |
 | `agent.task_progress` | `{ task_id, percent, stage }` |
 | `agent.task_completed` | `{ task_id, duration_ms }` |
 | `agent.task_failed` | `{ task_id, error_code, retryable, duration_ms }` |
 | `agent.task_abandoned` | `{ task_id, reason }` |
+
+`chapter_review` 的 `agent.task_started` 必须写 `kind_version=2`：
+
+```typescript
+interface ReviewerTaskStartedV2 {
+  task_id: UUIDv7;
+  agent_type: 'reviewer';
+  task_kind: 'chapter_review';
+  source_snapshot: {
+    chapter_id: UUIDv7;
+    chapter_revision: number;
+    git_ref: string;
+    recent_chapters: Array<{ chapter_id: UUIDv7; git_ref: string }>; // 最多 3 章，按取材优先级冻结
+  };
+}
+```
+
+该 payload 只保存稳定身份/ref，不保存标题、正文或完整 prompt。首次调用在 provider 前写入；同 task 的正文 continuation 与
+`failed_retryable` reclaim 必须复用它。若历史 v1 started 已产生 usage，却没有可证明的来源 snapshot，新代码必须 fail closed，
+不能用当前“最近章节”猜回旧 prompt。成功报告通过 `review.report_created.task_id` 反向关联本 snapshot，禁止依赖时间或 trace 猜测。
+
+`director_side_query` 的 `agent.task_started` 必须写 `kind_version=2`：
+
+```typescript
+interface DirectorSideTaskStartedV2 {
+  task_id: UUIDv7;
+  agent_type: 'director';
+  task_kind: 'director_side_query';
+  invocation: {
+    side_thread_id: UUIDv7;
+    anchor_message_id: UUIDv7;
+    anchor_sequence: number;
+    client_message_id: UUIDv7;
+    attempt_no: number; // 同 logical message 从 1 起，最多 3
+  };
+}
+```
+
+event envelope 的 `project_id / actor_id / trace_id` 继续提供 tenant/user/request 关联；payload 不重复这些字段。旁路 question、
+answer、active input、完整 prompt、blocked term 明文与 Valkey owner token 一律禁止进入 EventStore。后续
+`llm.stream_completed / llm.error_occurred / agent.task_completed|failed|abandoned` 仍写同一
+`agent_task:{task_id}` stream，并通过 task ID 与 `llm_usage_events(task_kind='director_side_query')` 串联。retryable 的同一
+`client_message_id` 每次真实 attempt 使用新 task stream，`attempt_no` 保存 logical 关联；不能覆盖前一次 usage 或把多个
+provider attempt 冒充同一 Agent task。
+
+Side thread create/GET/close 不追加 lifecycle event：它们不产生长期业务事实，强行写事件会让“临时旁路”变成可回放业务
+对象。Valkey 丢失后也不得以 v2 task event 恢复 transcript；这些字段只服务脱敏计量、排障与安全审计。
 
 ### 4.5a writer.* — Writer 外部副作用检查点
 
@@ -214,19 +266,20 @@ Writer M1 的同一 `task_id` 最多允许累计 6 条已提交 usage 的物理 
 
 | kind | 触发场景 | payload |
 |---|---|---|
-| `project.created` | 创建项目且 Gitea 仓库创建成功 | v2：`{ project_id, template_id, git_repo_path, title, default_volume_id }` |
+| `project.created` | 创建项目且 Gitea 仓库创建成功 | v3：`{ project_id, template_id, git_repo_path, title, default_volume_id, main_conversation_id }` |
 | `project.metadata_updated` | PATCH 项目标题、引导档位、流程开关或项目设置 | `{ before?, after?, fields_changed: string[] }` |
-| `project.stage_advanced` | 用户确认推进项目阶段 | `{ from_status, to_status, user_decision_id? }` |
+| `project.stage_advanced` | 用户确认推进项目阶段 | v2：`{ from_status, to_status, user_decision_id }`；M1 新写入必填 UUIDv7 |
 | `project.deleted` | 用户删除项目（soft delete） | `{ project_id, deleted_at, reason? }` |
 | `project.restored` | 用户或管理员恢复 soft-deleted 项目 | `{ project_id, restored_at }` |
 
 ### 4.12 conversation.* — Director 对话
 
-对话消息正文已经落在 `conversations.messages`，EventStore 只记录消息元数据与内容 hash，不重复保存完整原文。
+对话消息正文已经逐行落在 `conversation_messages`，EventStore 只记录消息元数据与内容 hash，不重复保存完整原文。
 
 | kind | 触发场景 | payload |
 |---|---|---|
-| `conversation.message_added` | 用户或 Director 追加一条对话消息 | `{ conversation_id, message_id, role, content_hash, char_count }` |
+| `conversation.created` | 新项目创建其唯一持久主会话 | `{ conversation_id, project_id }` |
+| `conversation.message_added` | 用户或 Director 追加一条对话消息 | v2：`{ conversation_id, message_id, sequence, role, client_message_id?, task_id, reply_to_message_id?, content_hash, char_count }` |
 
 ## 5. 事件命名规约
 
@@ -320,6 +373,23 @@ Rules / 默认卷纵切把 `project.created` 与 `chapter.created` 的新写入�
 - `project.created` v1 可能只有 title/template 等旧字段；读取时从 `entity_ref` 取得 project ID，并从当前 `volumes(volume_number=1)` 解析默认卷。v2 必须显式带完整 `project_id/template_id/git_repo_path/title/default_volume_id`。
 - `chapter.created` v1 可能缺 `chapter_id`、`volume_id`、`rule_id`；chapter ID 可由 `entity_ref` 补出，缺 `volume_id` 按该项目迁移后真实默认卷解释，缺 `rule_id` 只表示历史上没有可验证断言。v2 必须显式带非空真实 `volume_id` 与 `rule_id`（无断言时为 null）。
 - migration 不回写 append-only 旧事件，也不为回填状态伪造 `volume.created` / 旧 Rule；历史 replay 按项目默认卷解释缺失字段。只有新项目创建才在同一事务追加 `project.created` v2 + `volume.created` v1，新 Rule 创建 / 更新分别追加 `rules.created` / `rules.updated`。
+
+#132 再把**新项目**的 `project.created` 提升为 v3，新增必填 `main_conversation_id`。v1/v2 历史项目由 migration
+按当前 project ID 解析唯一主 conversation，不回写旧事件；v3 必须同时存在同事务的 `conversation.created`，其 ID 与
+`main_conversation_id` 完全一致。新项目创建写 `project.created` v3 + `volume.created` v1 +
+`conversation.created` v1；上段所述 v2 仅保留为默认卷纵切时期的历史兼容规则。
+
+#129 / #132 同理把 `project.stage_advanced` 与 `conversation.message_added` 的新写入提升为
+`kind_version=2`：
+
+- `project.stage_advanced` v1 的历史 payload 允许缺 `user_decision_id`；v2 只由显式用户命令写入，
+  `user_decision_id` 必须是 UUIDv7，缺失即拒绝 append。不得为了兼容 v1 把新 schema 继续定义成 optional。
+- `conversation.message_added` v1 只有 message 基础元数据；v2 必须携 `sequence / task_id`，user 行必须携
+  `client_message_id == message_id` 且 `reply_to_message_id` 缺省，Director 行必须携指向同 task user message 的
+  `reply_to_message_id` 且不携 `client_message_id`。新事件以业务表行的同一 envelope 生成，不能从请求临时拼另一套关联。
+- 为既有项目补唯一主 conversation、或把历史 JSONB transcript 迁移为消息行时，不伪造
+  `conversation.created / conversation.message_added`；历史事实按业务表 migration 的可验证结果读取。新项目才在项目创建
+  事务写 `conversation.created`，新消息才写 v2 `conversation.message_added`。
 
 历史事件 deserialize 失败必须降级处理（不能让一条坏事件阻塞整个 replay）：
 

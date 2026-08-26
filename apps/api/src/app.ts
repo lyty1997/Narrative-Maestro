@@ -13,7 +13,10 @@ import { Hono } from "hono";
 import type {
   AuthService,
   ChapterService,
+  DirectorService,
+  DirectorSideService,
   ProjectService,
+  ReviewerService,
   RuleService,
   WriterGenerationService
 } from "@narrative-maestro/core";
@@ -26,6 +29,7 @@ import { dynamicJsonBodyLimit } from "./middleware/json-body-limit.ts";
 import { requestContext } from "./middleware/request-context.ts";
 import { createAuthLifecycleRoutes, createAuthMeRoutes } from "./routes/auth.ts";
 import { createChapterRoutes } from "./routes/chapters.ts";
+import { createDirectorRoutes } from "./routes/director.ts";
 import { createProjectRoutes } from "./routes/projects.ts";
 import { createRuleRoutes } from "./routes/rules.ts";
 import type { AppEnv } from "./types.ts";
@@ -35,7 +39,10 @@ export interface AppDeps {
   readonly projectService: ProjectService;
   readonly chapterService: ChapterService;
   readonly ruleService: RuleService;
+  readonly directorService: DirectorService;
+  readonly directorSideService: DirectorSideService;
   readonly writerGenerationService: WriterGenerationService;
+  readonly reviewerService: ReviewerService;
   readonly config: Readonly<AppConfig>;
 }
 
@@ -56,6 +63,7 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
   app.use("/api/v1/*", csrfProtection(deps.config));
   app.use("/api/v1/*", dynamicJsonBodyLimit);
   app.route("/api/v1/auth", createAuthMeRoutes());
+  app.route("/api/v1/projects", createDirectorRoutes(deps));
   app.route("/api/v1/projects", createProjectRoutes(deps));
   app.route("/api/v1/chapters", createChapterRoutes(deps));
   app.route("/api/v1/rules", createRuleRoutes(deps));

@@ -35,6 +35,14 @@ GitHub：https://github.com/lyty1997
 | ID     | 检索词 / 现象                                                          | 稳定处理                                                                                                                                |
 | ------ | ---------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
 | LLM-01 | `LLM_DEFAULT_MODEL`、`contextLimits`、`llm.provider_unsupported`、未外呼 | 模型 wire id 覆盖必须同时携带该模型的容量元数据，并保持 route、pricing、context-limit 使用同一 id；回归测试须证明请求已进入 provider I/O。 |
+| LLM-02 | Gateway success、post-call protocol/schema/NUL、空白回复、`attempt_no=0`             | Agent 窄端口的成功结果必须保留共用 `finalAttempt(callId/attemptNo/retryCount)`；provider 返回后的任何校验失败都用该身份写 error audit，不得从 progress 猜测或退回 0；自由文本成功还须在 service 边界校验 trim 后非空。 |
+
+## Agent 编排与临时资源
+
+| ID       | 检索词 / 现象                                                    | 稳定处理                                                                                                                                                 |
+| -------- | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| AGENT-01 | Context、合法空正文、`BudgetExceededError`、大章节、Reviewer、surrogate pair、recent ref     | 先区分“来源缺失/损坏”与“合法空值”；合法空 required source 用显式 marker 表达。公开输入可能大于单次模型预算时，由编排方用不拆 UTF-16 代理对的冻结 cursor 完整切片；同 task 的 continuation/reclaim 必须复用 durable source refs，不静默截断、重选基线或冻结不可恢复失败。 |
+| AGENT-02 | orphan、GET/POST/DELETE、`active_turn`、只有 task_started        | 临时资源所有会消费或删除 state 的访问路径必须复用 orphan terminal 收敛入口；DELETE 在 durable abandon audit 与 Store CAS 完成前不得清除最后恢复证据。                  |
 
 ## PostgreSQL、数据与 API
 
@@ -61,6 +69,7 @@ GitHub：https://github.com/lyty1997
 | GIT-02 | publish / revert、HEAD 双读、`previousContentLength`         | 同一 `(resource, ref)` 快照只读一次；由先读端把长度等副产物带出复用。                                                           |
 | GIT-03 | Gitea commits、`MAX_RESPONSE_ITEMS`、limit > 50、分页 offset | 端口 `limit` 是逻辑上限；适配器用固定物理页宽翻页后裁剪，禁止只发一页或在后续页改变 `limit`。                                   |
 | CH-04  | publish / revert、去重、守卫、UoW options                    | 只抽逐值相同的守卫 / 编排骨架；清草稿、锁、事件等分叉业务体保持显式，避免配置化掩埋差异。                                       |
+| CH-05  | `REVISING/done`、`draft_substate`、Writer invalid_transition | 章节状态机以 `(status, draft_substate, git_ref)` 复合状态做单行 CAS；进入 Writer 待命态时原子归一化子状态，禁止用 status-only 更新遗留旧子状态。                 |
 | UOW-01 | `externalEffect`、tx2 final、孤儿 Gitea repo、补偿           | 跨存储 create：仅 `final && effectRan && compensator` 时 best-effort 补偿；retryable 留副作用给重试复用，补偿错误不得覆盖原错。 |
 
 ## 依赖审计、GitHub 与 CI

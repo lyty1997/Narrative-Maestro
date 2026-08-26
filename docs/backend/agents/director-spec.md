@@ -116,6 +116,10 @@ Phase 1 把原本打包在 `autonomous` 里的两种性质拆开：**话术偏�
 - `auto_advance = true`：Director 在**可跳过的阶段**（如导入场景下素材完整时的 INSPIRATION → WRITING 直达路径）跳过阶段确认；但**关键风险节点**（阻塞性审核问题、吃书、角色崩坏、违反设定）**仍必须用户确认**——`auto_advance` 不是"全部放手"，而是"跳过常规确认"。
 - 打开 `auto_advance` 的唯一入口是 Director 基于系统评估**主动建议** + 用户显式确认打开；Director 不得在用户未同意时擅自打开此开关。
 
+**M1 普通创建路径例外**：`auto_advance` 无论当前值为何，都不作用于普通项目的
+`INSPIRATION → OUTLINE`。#129 只允许用户点击独立的 `project.stage.advance` 命令推进；本开关在 M1 中仅保留配置与
+未来导入路径语义，不能被 Director service、模型文本或 tool call 当作跳过本次确认的条件。
+
 ### 4.3 动态调整
 
 `guidance_level` 可通过两种方式调整：
@@ -170,6 +174,154 @@ Director 在该阶段应保持较高主动性，承担：
 - 初步设定收敛
 
 当用户灵感模糊时，可提供 2-3 个方向性选项帮助聚焦；当用户已有清晰想法时，应减少不必要的教学式引导。
+
+#### 6.1.1 M1 对话任务边界与确认推进（#129）
+
+M1 的 INSPIRATION 对话使用专用 `task_kind: 'director_inspiration'`。不复用
+`director_translate`：前者归属用户灵感引导，后者只归属 Reviewer 报告转译；混用会让 Gateway 路由、
+`llm_usage_events.task_kind` 与 `agent.task_*` 审计失去真实语义。
+
+- M1 每项目恰好一条由服务端在项目创建事务中生成的持久主 conversation，数据库以
+  `unique(tenant_id, project_id)` 兜底；API 只按 `project_id` 寻址，不接受客户端选择 `conversation_id`。既有项目由
+  #132 migration 补齐，发现多会话脏数据时 fail loud，不能猜测合并。
+- 认证 / CSRF / schema 与资源可见性通过后，`idempotency.begin` 必须先于 L1 安全扫描。首次 begin 冻结
+  `conversation_id / user_message_id=client_message_id / director_message_id / task_id`；L1 命中不启动 Agent、不写消息、
+  不调用 provider，但把 blocked 快照冻结为 `failed_final`。每个新的安全用户意图开启一个 `task_id`；同 key
+  retry/reclaim 复用原 task 与全部消息身份，绝不能新建 task 来掩盖重复执行。
+- `client_message_id` 就是 user message 的 UUIDv7 主键。持久消息 envelope 必须含 `task_id`；Director reply 还必须含
+  `reply_to_message_id=user.id`。同 conversation 的 `(task_id, role)` 与 Director `reply_to_message_id` 唯一，GET 显式
+  回传这些字段供前端按 client ID 对账。成功消息对只按 reply/task 关联判定，不能按相邻位置或时间猜测。
+- Context Orchestrator 必须以 `conversation_id + anchor_message_id` 装配截至本次 user message 的稳定历史快照；anchor
+  行携带提交时的 `sequence == conversation.revision`。同 key reclaim 可复用该 anchor；后到消息不能改变既有快照。
+  `guidance_level` 只进入提示策略，不改变工具权限、状态机或确认门槛。
+- M1 HTTP 入口只接受 `response_mode: 'sync'`，完整返回已持久化的 user/director 消息和必填 `task_id`。
+  Director 固定调用 `Gateway.callStream`，由服务端 observer 完整消费 provider stream 并聚合文本，计量走
+  `meteredLlmStream`；HTTP 不暴露 SSE。`stream` 请求在共享 schema 边界拒绝；
+  Gateway 成功返回的聚合文本还必须在 service 边界通过 PostgreSQL text 且 `trim()` 后非空；纯空白与空串都按
+  `llm.provider_protocol_error` 失败，不得持久化为 Director 消息或计入成功 pair。
+  流式 Director transport 与 UI 由 #134 一次性扩展请求/响应联合，避免半实现。user message 已落库且 Agent task 已启动后，
+  客户端断开只 detach HTTP 等待者，不能取消 provider、提前释放租约或制造重复计量；后台受管任务继续到持久化终态。
+- 主线程以 `tenant_id + conversation_id` 获取可续租 turn lease。相同幂等键的执行中 replay 仍走
+  `request.idempotency_in_progress`；不同幂等键争用活租约返回 `director.turn_in_progress`，且该条消息不落库。该协调冲突
+  在幂等表收敛为 `failed_retryable`：refetch 后用户显式重试必须复用原 key/client/task 身份；禁止自动循环，也不能把
+  一次暂时争用冻结成永久 failed-final。
+  取得 lease 后，user message 事务必须锁定 project/conversation 并重新确认项目仍为 `INSPIRATION`；早期校验后若
+  stage 已先推进，则返回 `project.invalid_transition` 且不写 user，不能等最终 reply CAS 才发现。
+  owner token 只用于 renew/release，不是 fencing token。Director 最终回复必须在 PG transaction 内以
+  `conversation.revision == anchor.sequence AND last_message_id == anchor.id` 做 CAS，并复核项目仍为 `INSPIRATION`；
+  CAS 未命中不得追加回复，task 以 `director.turn_superseded` failed-final 收敛。成功、失败、取消与 shutdown 都必须等待
+  任务收敛后释放自己的 owner token；进程崩溃才由 TTL 回收。
+- 同 key 的 retryable reclaim 若只发现完全匹配的 user anchor，可在同一 task 下重试 provider，不重复
+  `conversation.message_added / agent.task_started`；若完整 reply 与成功事件已提交则严格恢复 success。任何部分证据、身份
+  不符或多义状态 fail closed。一个 task 只允许一个 `agent.task_started` 和一个 terminal
+  `agent.task_completed | agent.task_failed`；每个真实 provider attempt 的 usage 仍分别记账。
+- `director_inspiration` 的 Agent 可见工具只有 L1 公共工具，不授予任何 Director L2 工具，尤其不暴露
+  `workflow.transition` / `user_decision.apply`。模型文本、tool call 与 Director service 都不能写 `projects.status`。
+- `INSPIRATION → OUTLINE` 只能由独立的 `project.stage.advance` 用户命令触发。M1 的**操作性最小门槛**固定为：
+  当前项目已存在至少一组已成功持久化的 user/director 消息对；它只防止空项目直接跳阶段，不声称已判断创意质量。
+  只有 user 输入但尚无按 `task_id + reply_to_message_id` 配对的安全 Director 回复时返回
+  `project.minimum_structure_missing`。`project.stage.advance` 与主 turn 争用同一个 conversation lease；活跃 turn 时拒绝
+  推进，取得 lease 后仍在 PG transaction 内锁 project/conversation 并复核门槛。旧 turn 即使租约过期，也会被上述
+  project-status CAS fence 拒绝迟到写入。
+- `user_decision_id` 是前端在用户点击确认时生成的 UUIDv7 审计关联 ID，不是模型产出的 capability token；真正授权来自
+  已认证 session + CSRF + 独立 HTTP 请求。它进入幂等 request hash 与 `project.stage_advanced` 事件；相同
+  `Idempotency-Key` 重放不得再次推进或追加第二条事件。
+
+#### 6.1.2 主线程与旁路线程（参考 `/btw` 的隔离 fork）
+
+Director 对话采用两条并发车道，而不是允许同一 transcript 乱序追加：
+
+- **主线程**是 durable、线性的创作决策流；同一时间只运行一个 `director_inspiration` turn，只有主线程消息可以作为
+  `InspirationBrief`、用户确认和阶段推进的来源。
+- **旁路线程**由用户显式从一个已提交的主线程 anchor fork，使用独立
+  `task_kind: 'director_side_query'`。它可以在主线程任务运行时独立提供项目资料检索、术语解释和只读问答，不争用主线程
+  turn lease，也不阻塞主线程、阶段推进或其它业务命令完成。同项目 Director reply 或仍在运行主 turn 已提交的 user
+  message 都可以作为 anchor；服务端只接受属于该项目唯一主 conversation 的持久消息，并从消息行解析权威 sequence。
+- fork 继承的主线程历史只作 reference context；系统必须在上下文中插入不可绕过的 side boundary，明确只有 boundary
+  之后的旁路问题是当前指令。旁路不得续做继承历史里的任务、确认、tool call 或待执行计划。
+- 旁路线程只获得 L1 与只读 Context facade，不获得任何 Director L2 工具；不得修改项目、消息主 transcript、
+  `InspirationBrief`、大纲、图谱或状态机，也不得调度其它 Agent。旁路答案不会自动回灌主线程；M1 仅允许用户手工复制，
+  后续若增加“采纳到主线”，必须作为新的显式、可审计用户命令设计。
+- 旁路线程是 ephemeral：运行期可在主/旁路间切换，但关闭、idle TTL 或 hard TTL 到期后丢弃旁路 transcript，不支持
+  rename / resume。LLM usage 与脱敏 task/安全审计仍按法规和计量要求持久化，正文与问答原文不复制进 EventStore、
+  `idempotency_keys` 或任何 PostgreSQL 业务表。
+- M1 每个主 conversation 最多打开一个旁路线程，旁路线程内部同样逐 turn 串行，禁止 side-of-side 嵌套。旁路只能从
+  PostgreSQL 主消息 ID 创建；旁路 message ID 永远不能成为另一个旁路的 anchor。
+
+##### 6.1.2.1 公开身份、快照与所有权
+
+- 客户端生成 UUIDv7 `side_thread_id`，以幂等 `PUT` 从 `anchor_message_id` 创建旁路。公开 API 继续只按
+  `project_id` 寻址主会话，不接受或返回 `conversation_id`；service 在 RLS 读取中解析唯一主 conversation、anchor
+  sequence，并把二者作为内部冻结身份贯穿 Store、Context、Gateway task 与审计。
+- 创建时服务端对 `sequence <= anchor.sequence` 的规范化主消息 envelope 计算 `anchor_snapshot_hash`。后续每个 turn
+  都按同一 anchor 从 PostgreSQL 重装并复核该 hash；anchor 后主线继续追加消息、完成正在运行的主 turn 或推进阶段，都不
+  能改变旁路继承的 reference context。创建只允许项目当时处于 `INSPIRATION`；创建后项目阶段变化不取消只读旁路，
+  因为旁路不拥有任何状态写能力。
+- 旁路归创建它的 `tenant_id + user_id` 私有所有；所有 route 先复核当前项目与唯一主 conversation 可见，再校验 Store
+  owner。PUT/GET/message 对跨 tenant/project/user、已关闭或过期统一返回 `director.side_thread_not_found`，不得泄漏资源
+  是否曾存在；幂等 DELETE 对同样情形统一返回 204。
+  “每条主 conversation 一个打开旁路”是全 conversation 约束，不因同 tenant 内更换用户而另开第二条。
+
+##### 6.1.2.2 Ephemeral Store 与有界生命周期
+
+- 正文唯一 Store 是共享 Valkey，不使用进程内 `Map`，使正常 API 进程重启不会丢失已完成旁路。key schema、TTL 与原子
+  脚本以 `data-model.md §1.4.1` 为真相源；正文 state 的 idle TTL 固定 30 分钟、hard TTL 固定为创建后 2 小时，取两者
+  较早者为 `expires_at`。创建、turn claim/reclaim 与成功发布刷新 idle TTL；GET 不刷新，避免轮询把临时线程永久保活。
+- 旁路最多接纳 8 个不同 `client_message_id`，同一 logical message 最多 3 个 provider attempt；只保留最多 8 组成功
+  user/director pair。达到任一上限返回 `director.side_thread_limit_reached`，不静默裁掉 transcript，也不自动新开线程。
+- 显式关闭先原子清除全部问答正文、operation snapshot 与主 conversation 的 open pointer，再把无正文 closing/tombstone
+  元数据保留到 hard TTL。DELETE 幂等返回 204；本机在途 task 立即 abort，跨实例 holder 最迟在下一次 10 秒续租检查时
+  发现 owner/state 丢失并停止。关闭后迟到 provider 结果只能形成真实 usage/task 审计，Store owner-token CAS 必须拒绝
+  发布答案。
+- API 进程 graceful shutdown 必须停止接单、abort 全部在途旁路 task、等待 terminal audit 与 Store 收敛，再释放 timer；
+  HTTP client abort 只 detach waiter，受管 task 继续到可由 GET/同 ID replay 对账的终态。Valkey 断线或重启会让在途 holder
+  立即失效；由于 Valkey 明确关闭 AOF/RDB，数据丢失后 route 必须返回 `director.side_thread_not_found`，不得凭 EventStore
+  或主 transcript 重建、猜测恢复旁路正文。
+
+##### 6.1.2.3 旁路 turn 串行、幂等与任务审计
+
+- 旁路接口故意不使用持久 `Idempotency-Key`：把成功响应冻结进 PostgreSQL 会永久保存旁路问答，破坏 ephemeral
+  边界。创建由 path 中的 client-generated `side_thread_id` 幂等；每个消息由 `client_message_id + canonical request_hash`
+  在 Valkey operation ledger 内幂等。该保证只覆盖旁路尚存的生命周期，线程消失后客户端必须生成新的 thread/message ID。
+- 同 `client_message_id + hash` 正在执行时返回 `request.idempotency_in_progress`，已成功则恢复同一消息 pair，
+  failed-final 则恢复冻结错误；同 ID 不同 hash 返回 `director.side_thread_message_id_conflict`。不同 message 争用活跃 turn
+  返回 `director.side_thread_turn_in_progress`。retryable 失败允许同 logical message 显式重试，但每个真实 attempt 新建
+  `task_id` 与 Director message ID、最多 3 次；这样每次 provider 成本与 `agent.task_*` 生命周期保持真实，不把多次计算
+  冒充一次任务。
+- 固定顺序为：schema/可见性 → Valkey existing-operation inspect → 新 operation 的 L1 `chat_input` → 原子
+  begin/freeze blocked 或 claim 安全 attempt/task identity → `agent.task_started` → Context 固定快照 →
+  `Gateway.callStream`/`meteredLlmStream` → L1 `inspiration` 输出检查 →
+  `llm.stream_completed + agent.task_completed` terminal audit → Store owner/revision CAS 发布 pair。L1 输入命中只在临时
+  operation snapshot 冻结 blocked response，不保存消息、不启动 task、不调用 provider；冻结后仍须按
+  `side_thread_id + client_message_id` 幂等收敛一条持久脱敏 `content_safety.blocked` 审计。Valkey freeze 回包歧义、进程在
+  freeze 与审计之间退出或 shutdown 竞态，都由同一 operation replay 先补齐该审计再恢复冻结的 422，不能改写为 503。
+  inspect 先恢复既有 operation；
+  对全新 ID，L1 是无副作用的 4,000 字符有界扫描，随后 begin Lua 必须重新验证 active turn/limit，因此不需要在安全扫描前
+  留一个可能因进程崩溃永久卡住的半成品 claim。
+  Gateway 聚合答案必须通过 PostgreSQL text 且 `trim()` 后非空；纯空白按 post-call protocol failure 收敛，不能发布消息 pair。
+- 每个成功 pair 使用旁路内单调 `sequence`、共同 `task_id` 与 `reply_to_message_id`；`side_thread.revision` 每发布一组 pair
+  加 1。Gateway 结果、模型文本或伪造 tool call 都没有业务 Repository capability；service 只注入只读 anchor source、
+  ephemeral Store、Gateway、内容安全、quota 与受限 audit port，绝不注入 conversation/project/Brief 写端口。
+- `agent.task_started` 对 side query 使用 v2 payload，持久记录 `side_thread_id / anchor_message_id / anchor_sequence /
+  client_message_id / attempt_no`，不记录 question、answer、prompt 或 blocked term 明文；成功/失败、`llm.*` 与
+  `llm_usage_events` 继续以 `task_id` 串联。终态 audit 在公开答案前完成；若 audit 或最终 Store CAS 失败，答案不得返回或
+  回写主线，已发生的 provider usage 仍逐 attempt 真实记账。
+
+旁路线程拥有“隔离只读 fork”这一独立主要不变量，必须建立独立 issue 与验收证据；它不与 #129 主线程消息闭环混入
+同一原子实现提交。后端 API、ephemeral store/TTL 与关闭收敛由 #137 交付；UI 切换仍属于后续 Track C issue，不在
+#137 偷跑。#129 已提供的 TaskKind、静态权限和主线程快照语义继续作为前置地基。
+
+#### 6.1.3 后续结构化产出：InspirationBrief
+
+`InspirationBrief` 有必要成为后续一等业务对象，用来承载用户确认后的核心设定，而不是从聊天长度、关键词或 LLM
+`ready=true` 推测“结构已完成”。后续设计必须满足：
+
+- Director 只能提出 draft / patch；只有用户显式确认的 revision 才能成为 OUTLINE 的结构化输入与阶段门槛。
+- 保存稳定 revision、确认人/时间与 source message refs；不把整段 transcript 复制进对象或 EventStore。
+- 旁路线程结果默认不能成为 source ref；必须先经用户显式采纳进入主线程，避免旁路事实污染主线。
+- 表结构、字段集、revision 状态机、API 与既有项目的迁移/回填需在独立设计 issue 中确认；在其落地前，#129 继续使用
+  “至少一组成功主线程消息对”的诚实操作性门槛。落地后再把 `project.minimum_structure_missing` 升级为
+  “缺少已确认 InspirationBrief”，不得保留两套并行判定。
 
 ### 6.2 OUTLINE 阶段
 
@@ -277,7 +429,7 @@ Director 至少应能基于 Reviewer 报告，向用户组织以下处理路径�
 
 ### 9.3 阻塞性问题的处理
 
-当 Reviewer 标记阻塞性问题时，Director 必须：明确告知用户该问题为何阻塞下一章推进、暂停后续章节推进、组织用户理解当前风险与可选修复路径。Director 的职责不是淡化 Reviewer 的风险，而是把风险转化为清晰、可决策的下一步。即使 `auto_advance = true`，阻塞性问题也必须用户确认——`auto_advance` 从不跳过风险阀门。
+当 Reviewer 标记阻塞性问题时，Director 必须：明确告知用户该问题为何建议阻塞下一章推进、在 `USER_REVIEW` 暂停后续自动推进、组织用户理解当前风险与可选修复路径。Director 的职责不是淡化 Reviewer 的风险，而是把风险转化为清晰、可决策的下一步。报告标签与 Director 文本都不直接写 `BLOCKED`；即使 `auto_advance = true`，也必须由用户通过独立决策接口明确选择最终状态——`auto_advance` 从不跳过风险阀门。
 
 ### 9.4 独立核验职责（架构级权责）
 

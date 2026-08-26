@@ -37,7 +37,10 @@ async function main(): Promise<void> {
     projectService: container.projectService,
     chapterService: container.chapterService,
     ruleService: container.ruleService,
+    directorService: container.directorService,
+    directorSideService: container.directorSideService,
     writerGenerationService: container.writerGenerationService,
+    reviewerService: container.reviewerService,
     config
   });
   // 端口由 loadAppConfig 经 zod 校验后给出（#46：不再自读 process.env['PORT']，越界/非法在配置校验阶段已 fail-fast）。
@@ -89,6 +92,39 @@ async function main(): Promise<void> {
           stack: writerCloseErr instanceof Error ? writerCloseErr.stack : undefined
         },
         "Writer 关闭失败，等待 container 关闭流程汇总错误"
+      );
+    });
+    void container.reviewerService.close().catch((reviewerCloseErr: unknown) => {
+      rootLogger.error(
+        {
+          event: "reviewer.shutdown_failed",
+          err_message:
+            reviewerCloseErr instanceof Error ? reviewerCloseErr.message : String(reviewerCloseErr),
+          stack: reviewerCloseErr instanceof Error ? reviewerCloseErr.stack : undefined
+        },
+        "Reviewer 关闭失败，等待 container 关闭流程汇总错误"
+      );
+    });
+    void container.directorSideService.close().catch((sideCloseErr: unknown) => {
+      rootLogger.error(
+        {
+          event: "director_side.shutdown_failed",
+          err_message: sideCloseErr instanceof Error ? sideCloseErr.message : String(sideCloseErr),
+          stack: sideCloseErr instanceof Error ? sideCloseErr.stack : undefined
+        },
+        "Director side 提前关闭失败"
+      );
+    });
+    // Director 的 HTTP 断开不是 provider cancel；close 只停止接收新 turn，并等待已受管任务持久化终态。
+    void container.directorService.close().catch((directorCloseErr: unknown) => {
+      rootLogger.error(
+        {
+          event: "director.shutdown_failed",
+          err_message:
+            directorCloseErr instanceof Error ? directorCloseErr.message : String(directorCloseErr),
+          stack: directorCloseErr instanceof Error ? directorCloseErr.stack : undefined
+        },
+        "Director 关闭失败，等待 container 关闭流程汇总错误"
       );
     });
   };

@@ -30,6 +30,8 @@ import type {
 } from "@narrative-maestro/core";
 
 import { createApp } from "../../apps/api/src/app.ts";
+import { createUnexpectedDirectorSideService } from "../helpers/director-side-service.ts";
+import { createUnexpectedReviewerService } from "../helpers/reviewer-service.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
 
 const TS = new Date("2026-06-14T00:00:00.000Z");
@@ -178,8 +180,10 @@ function buildApp(
   };
   const chapterService: ChapterService = {
     createChapter: reject,
+    createReviewDecision: reject,
     saveDraft: reject,
     getChapter: reject,
+    getChapterDetail: reject,
     getChapterWithContent: reject,
     listChapters: reject,
     publish: reject,
@@ -200,7 +204,15 @@ function buildApp(
     projectService,
     chapterService,
     ruleService,
+    directorService: {
+      listMessages: reject,
+      createMessage: reject,
+      advanceStage: reject,
+      close: () => Promise.resolve()
+    },
+    directorSideService: createUnexpectedDirectorSideService(),
     writerGenerationService: { startGeneration: reject, close: () => Promise.resolve() },
+    reviewerService: createUnexpectedReviewerService(),
     config
   });
 }
@@ -711,7 +723,9 @@ describe("A.08 业务路由", () => {
   });
 
   it("GET /chapters/{id} → 200 章节资源", async () => {
-    const app = buildApp({ chapter: { getChapter: () => Promise.resolve(fakeChapter) } });
+    const app = buildApp({
+      chapter: { getChapterDetail: () => Promise.resolve({ chapter: fakeChapter, latestReview: null }) }
+    });
     const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}`, { headers: readHeaders });
     expect(res.status).toBe(200);
     const body: unknown = await res.json();
@@ -719,7 +733,9 @@ describe("A.08 业务路由", () => {
   });
 
   it("GET /chapters/{id}?include_content=false → 只走元数据读，不调用正文方法", async () => {
-    const app = buildApp({ chapter: { getChapter: () => Promise.resolve(fakeChapter) } });
+    const app = buildApp({
+      chapter: { getChapterDetail: () => Promise.resolve({ chapter: fakeChapter, latestReview: null }) }
+    });
     const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}?include_content=false`, {
       headers: readHeaders
     });
@@ -732,7 +748,11 @@ describe("A.08 业务路由", () => {
     const app = buildApp({
       chapter: {
         getChapterWithContent: () =>
-          Promise.resolve({ chapter: { ...fakeChapter, gitRef }, content: "当前章节正文" })
+          Promise.resolve({
+            chapter: { ...fakeChapter, gitRef },
+            latestReview: null,
+            content: "当前章节正文"
+          })
       }
     });
     const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}?include_content=true`, {
@@ -789,7 +809,7 @@ describe("A.08 业务路由", () => {
   it("GET /chapters/{id} service 抛同一 chapter.not_found → 保持相同 snake_case params shape", async () => {
     const app = buildApp({
       chapter: {
-        getChapter: () =>
+        getChapterDetail: () =>
           Promise.reject(new DomainError("chapter.not_found", { params: { chapter_id: CHAPTER_ID } }))
       }
     });

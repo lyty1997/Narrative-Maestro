@@ -12,7 +12,7 @@ import type {
   TaskKind,
   UUIDv7
 } from "@narrative-maestro/shared";
-import { createUuidV7 } from "@narrative-maestro/shared";
+import { adjustUtf16SliceEnd, createUuidV7 } from "@narrative-maestro/shared";
 
 import type {
   LlmProvider,
@@ -53,6 +53,8 @@ function m1TaskBudgetProfile(taskKind: TaskKind): M1TaskBudgetProfile {
       return { inputBudgetTokens: 80_000, maxOutputTokens: 8_000 };
     case "import_analysis":
       return { inputBudgetTokens: 100_000, maxOutputTokens: 8_000 };
+    case "director_inspiration":
+    case "director_side_query":
     case "director_translate":
     case "graphbuilder_extract":
       return { inputBudgetTokens: 16_000, maxOutputTokens: 4_000 };
@@ -186,18 +188,8 @@ function splitWireText(text: string): readonly string[] {
   let offset = 0;
   while (offset < text.length) {
     let end = Math.min(text.length, offset + MAX_WIRE_TEXT_CHARACTERS);
-    const lastCodeUnit = text.charCodeAt(end - 1);
-    const nextCodeUnit = end < text.length ? text.charCodeAt(end) : 0;
     // 不在 UTF-16 surrogate pair 中间切开；否则单个 JSON chunk 会携带孤立代理项。
-    if (
-      end < text.length &&
-      lastCodeUnit >= 0xd800 &&
-      lastCodeUnit <= 0xdbff &&
-      nextCodeUnit >= 0xdc00 &&
-      nextCodeUnit <= 0xdfff
-    ) {
-      end -= 1;
-    }
+    end = adjustUtf16SliceEnd(text, end);
     parts.push(text.slice(offset, end));
     offset = end;
   }

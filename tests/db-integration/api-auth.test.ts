@@ -17,6 +17,7 @@ import type { Hono } from "hono";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { createApp } from "../../apps/api/src/app.ts";
+import { createUnexpectedDirectorSideService } from "../helpers/director-side-service.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
 import { buildContainer } from "../../apps/api/src/container.ts";
 import type { Container } from "../../apps/api/src/container.ts";
@@ -52,7 +53,10 @@ beforeAll(async () => {
     projectService: container.projectService,
     chapterService: container.chapterService,
     ruleService: container.ruleService,
+    directorService: container.directorService,
+    directorSideService: createUnexpectedDirectorSideService(),
     writerGenerationService: container.writerGenerationService,
+    reviewerService: container.reviewerService,
     config
   });
 });

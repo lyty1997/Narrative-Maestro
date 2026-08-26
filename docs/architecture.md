@@ -314,6 +314,8 @@ COMPLETED --> [*]
 | `WRITING` | 章节生产、审核、修改与连续推进 |
 | `COMPLETED` | 完成主要创作流程并进入收尾导出 |
 
+`INSPIRATION` 的后续结构化交付物预留为经用户确认的 `InspirationBrief`：Director 只生成草案或增量建议，确认后的稳定 revision 才能成为后续阶段输入。M1 在该对象完成独立设计与迁移前，暂以“一次成功的用户消息 / Director 回复对”作为允许显式推进到 `OUTLINE` 的操作门槛；两套门槛不得长期并存。详细边界见 `docs/backend/agents/director-spec.md §6.1.3`。
+
 ### 5.3 项目级约束
 
 - 常规新项目不经过显式 `ONBOARDING`，直接从 `INSPIRATION` 开始。
@@ -361,6 +363,8 @@ M1 首个 `/generate` 切片只实现 `streaming → done` 成功链与失败 / 
 章节状态机的并发与一致性约束（多 tab / 多设备同时操作的处理）详见 §8.8。
 
 作者在 USER_REVIEW / APPROVED 状态下手动编辑章节正文（详见 `frontend/editor-and-author-mode.md`）默认**不改 status**（保留原状态 + commit message `[author] edit: <subject>`），仅在编辑器 toolbar 显式开启 `[ ] 保存后重新提交审核` toggle 时回到 REVIEWING 走二次审核（commit message `[author] re-review: <subject>`）。详细 commit 规约见 `cross-cutting/git-governance.md §2`。
+
+**状态所有权硬约束**：Reviewer 审核成功后，无论报告的 `conclusion` / `severity` 是什么，章节都只允许从 `REVIEWING` 进入 `USER_REVIEW`。报告结论是质量判断与处理建议，不是状态迁移授权；只有用户通过独立、显式、幂等并校验当前章节 revision 与报告身份的决策操作，才能再从 `USER_REVIEW` 进入 `APPROVED / REVISING / BLOCKED`。Director 转译文本、`auto_advance`、Reviewer 结论与请求重放均不得代替该用户授权；具体 wire 契约见 `backend/api/m1-api-contract.md §7.5`。
 
 ### 5.5 WRITING 阶段交互约束
 
@@ -621,19 +625,23 @@ Reviewer 的正式审核基线包括：
 
 ### 7.4 审核结果的系统作用
 
-Reviewer 输出结构化审核报告，供 Director 进行归纳、分级与转译。审核结果将影响：
+Reviewer 输出结构化审核报告，供 Director 进行归纳、分级与转译。报告只形成建议，帮助用户判断：
 - 当前章节是否继续推进
 - 是否需要局部修改或整章重写
 - 是否需要回退大纲 / 细纲
 - 是否允许下一章进入生成
 
+报告本身不写 `APPROVED / REVISING / BLOCKED`。一次审核成功固定写入报告并把章节迁到 `USER_REVIEW`；上述三个终态只接受用户显式决策，状态所有权以 §5.4 与 `backend/api/m1-api-contract.md §7.5` 为准。
+
 ### 7.5 阻塞性问题
 
-当 Reviewer 发现以下问题时，应将其视为阻塞性问题，暂停下一章推进：
+当 Reviewer 发现以下问题时，应在报告中将其标为阻塞性问题并建议暂停下一章推进：
 - 吃书剧情
 - 违反设定
 - 角色崩坏
 - 创建了未规划的支线
+
+`blocking` / `blocks_next_chapter` 是报告级风险标签，不等于章节已经进入 `BLOCKED`；用户仍可在 `USER_REVIEW` 明确选择最终处理路径，系统不得根据标签自动迁移终态。
 
 Reviewer 的详细审核框架、报告结构与阻塞规则见 `docs/backend/agents/reviewer-spec.md`。
 
@@ -721,6 +729,22 @@ Narrative Maestro 的 Agent 不是"一问一答"式无长度积累的调用—�
 - **live context（工作集）**：本次 LLM 调用真正送进模型的工作集——由 Context Orchestrator 每次重装产出 `AssembledContext`
 
 三者独立演化：transcript 和 UI 可以无限增长，live context 必须始终控制在 token 预算内。三分离的意义在于：**Agent 的推理工作集不是对话历史的残留，而是每次被主动装配出来的**——这是后续三层模型能成立的前提。
+
+##### 8.7.1.1 Director 主线 / 旁路隔离
+
+Director 主线程是持久、线性的项目对话；M1 每项目由服务端创建且只存在一个主 conversation，公开 API 只按 `project_id` 寻址。同一会话同一时刻只允许一个活跃 turn，消息以规范化 envelope 保存 `sequence / task_id / reply_to_message_id`，user message ID 直接使用客户端 UUIDv7 供重连对账。可续租 lease 只负责协调；Director 回复最终必须以 conversation revision + last-message anchor 与项目仍在 `INSPIRATION` 的 PG CAS 做持久化 fencing，stage advance 也争用同一 lease，因而租约过期后的迟到 holder 不能乱序双写或在推进后补写回复。
+
+旁路线程参考 `/btw`，由用户显式从主线已提交锚点创建临时隔离 fork：服务端解析唯一主 conversation 与 anchor sequence，
+并冻结截至 anchor 的规范化 snapshot hash；锚点前历史仅作为只读参考，硬边界后的旁路问题才是当前任务。旁路可以在主线
+运行时并发提供检索、解释和问答，但只能使用 L1 / Context Orchestrator 的只读能力，不得写入主线 transcript、
+`InspirationBrief`、项目状态或其他业务对象，也不得自动合并回主线。
+
+每个旁路 turn 使用独立 `TaskKind = director_side_query` 计费和审计。问答正文只进入 tenant/user-scoped Valkey Store，
+idle TTL 30 分钟、hard TTL 2 小时；持久层仅保留无正文 task/LLM/usage 关联。创建由 client-generated `side_thread_id`
+幂等，消息以 Valkey 内 `client_message_id + request hash` 幂等，避免把 ephemeral response 冻结进 PG。M1 只允许每条主线
+同时存在一个旁路、旁路内串行且禁止嵌套；HTTP abort 只 detach，显式关闭会先清正文并取消独立 side lease，绝不触碰
+main lease。完整规约见 `docs/backend/agents/director-spec.md §6.1.2`、
+`docs/backend/api/m1-api-contract.md §7.3` 与 `docs/backend/data/data-model.md §1.4.1`。
 
 #### 8.7.2 三层治理模型
 
@@ -855,6 +879,9 @@ Phase 1 坚持**高价值核心结构优先**原则：优先重建人物/势力/
 ### 9.4 auto_advance 开关与最小可写门槛
 
 Phase 1 把"导入后是否跳过阶段确认直接推进"从 `guidance_level` 中独立出来，作为一个**正交的项目级开关** `auto_advance: boolean`（默认 `false`）。这样做的原因：`guidance_level`（guided / balanced / autonomous）只调节 Director 的话术密度与主动性，而"是否自动推进"是流程控制问题——把两种性质绑在同一字段上会让 autonomous 既像风格又像流程模式，边界含糊。
+
+M1 普通创建路径不消费该开关：无论 `auto_advance` 为何，`INSPIRATION → OUTLINE` 都只能由用户显式调用
+`project.stage.advance`。M1 中保留字段是为了未来导入路径兼容，不能被普通 Director 回复或工具调用解释为自动推进授权。
 
 完整交互流程：
 
@@ -1125,10 +1152,10 @@ Phase 1 的数据落在三类存储上：**PostgreSQL**（事实 / 半结构化 
 > 摘要：
 > - **§1 PostgreSQL 表结构**（认证表 + 业务表 + RLS policy + tenant_id 全局约束）
 >   - 1.0 身份与多租户表：users / accounts / sessions / verification_tokens / tenants / tenant_members / llm_usage_events / quota_monthly_buckets / extension_agent_configs
->   - 1.1 项目与结构性实体：projects / outlines / volumes / rules / chapters / plotlines / story_arcs / conversations / inspirations
+>   - 1.1 项目与结构性实体：projects / outlines / volumes / rules / chapters / plotlines / story_arcs / conversations / conversation_messages / inspirations
 >   - 1.2 知识图谱节点事实表（10 类实体一一独立表）
 >   - 1.3 证据链 / pending / 事件溯源 / 快照：graph_pending_patches / event_store / snapshots / review_reports
->   - 1.4 其它支撑表：story_arcs / conversations / inspirations
+>   - 1.4 其它支撑表：story_arcs / conversations / conversation_messages / inspirations
 > - **§2 Apache AGE 图 schema** — 节点标签 + 边定义 + 与 PG 事实表 ID 互引
 > - **§3 Git 仓库布局** — 每项目一仓库（gitea-internal/<tenant_uuid>/<project_uuid>.git）
 > - **§4 实体关系 ERD** — PlantUML 图

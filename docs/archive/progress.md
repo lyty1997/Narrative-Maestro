@@ -3616,3 +3616,600 @@ deny-by-default、深比较确定性、去重及调用方修改失败。沙箱�
 不接 PG `project_config`，不新增 HTTP、migration、状态机或错误码。`ToolDefinition` 当前只承载静态可见性所需的
 名称与说明，不伪造尚未确认的可执行参数契约。改动仍在本地 `dev` 工作区，提交、远端 CI、Issue 回贴与关闭证据尚未完成；
 因此路线图暂标 `[→]`，不提前标成已验收。
+
+### 2026-08-22 | #128 ToolRegistry 静态授权骨架验收完成
+
+**验收结论**：未发现阻断缺陷。实现提交 `eff6ec49f858922871cf75100b346fe6f9f7472c` 已进入 `dev`，并经
+PR #136 合入 `main`（merge commit `f5f21b4fc50c73d6df1282ea0586f13b96d44a6a`）。共享类型与 core
+公开出口可直接注入后续 Agent Runtime；全部固定 TaskKind 与 Phase 1 唯一扩展实例均由显式白名单授权，未知、跨 Agent
+或未登记 extension 组合统一 fail-loud，不存在空箱或全量箱静默回退。
+
+**DoD 复核**：定向测试以 golden 固定 Director / Writer / Reviewer 的 7 个 L1 公共工具与各自精确 L2 工具；
+GraphBuilder / Stylist 占位映射非空且不扩权；Writer / Director 交叉反例证明 L2 不串权。全部 8 个 L3/raw 工具对
+5 类 Agent 的所有合法组合均不进入 `AgentToolbox` 或 provider 可见列表。相同授权输入复用顺序稳定的深冻结结果，
+工具名无重复，调用方修改失败；未授权组合稳定抛 `AgentToolboxNotAuthorizedError`。
+
+**门禁证据**：本轮定向 `pnpm exec vitest run tests/core/tool-registry.test.ts` 为 1 file / 7 tests passed；沙箱外
+`pnpm verify` 为 38 files passed + 1 skipped、466 tests passed + 1 skipped，唯一 skip 是需要真实 DeepSeek key 的 smoke。
+实现提交 CI run `32553106343` 与 `main` 合并提交 CI run `32555584819` 均为 `completed / success`，覆盖依赖审计、
+TypeScript / lint / 测试 / 构建、真实服务、迁移往返、Valkey / PostgreSQL 集成和 runtime smoke。M1.B.02 因此从
+`[→]` 收敛为 `[x]`。
+
+**范围边界**：#134 的参数 schema、工具执行器、自驱 ReAct、预算 / 信息增益 / 熔断和 tool-call EventStore 审计仍为
+独立后续任务；PG `project_config` 也仍只能在后续接线中收窄静态最大权限集。本次验收不把这些 out-of-scope 能力解释为
+已交付，也不改变 HTTP、数据库、状态机或错误码。
+
+### 2026-08-23 | #129 review：主会话、持久化 fencing 与消息 exactly-once 设计整改
+
+**复核结论**：验收前审查指出的 3 个 P1 阻塞与 5 个跨文档 P2 不一致均成立，当前只整改设计、不进入编码或提交。
+主问题是旧 `conversations.messages jsonb` 无法用数据库约束证明主会话身份、消息唯一性、回复配对和迟到 holder 拒写；
+单靠可续租 owner token 也不是 fencing。相关真相源已按以下合同收敛，等待用户确认后再推进 #132 / #129 实现。
+
+**主会话与消息 envelope**：M1 改为每项目恰好一条服务端主 conversation，API 保持 project-scoped；新项目与默认卷
+同事务创建，migration 为既有项目补齐并对多会话脏数据 fail loud。消息从 JSONB 数组规范化为
+`conversation_messages` 行：`client_message_id == user.id`，user/director 共享 `task_id`，Director 以
+`reply_to_message_id` 配对；conversation `revision / last_message_id` 与 message `sequence` 提供稳定 cursor、anchor 与
+CAS。EventStore 新写使用 `project.created` v3、`conversation.message_added` v2、`project.stage_advanced` v2，旧版本只读
+兼容且不回写历史事件。
+
+**串行、重试与安全顺序**：Director 主 turn 与 `project.stage.advance` 争用同一 Valkey lease；lease 只协调，最终回复
+必须以 anchor revision/last pointer + 项目仍为 `INSPIRATION` 的 PG CAS fencing，失败稳定收敛
+`director.turn_superseded`。`director.message.create` 的 idempotency begin 先于 L1，首次冻结
+conversation/user/director/task IDs；blocked 结果 frozen failed-final 且无消息/provider。same-key retry/reclaim 复用原
+task 与消息身份，严格恢复完整成功证据或只在 anchor 仍当前时重试 provider，不重复消息/事件；物理 provider attempt
+不承诺 exactly-once，真实 usage 逐次记账。
+
+**跨端与流程一致性**：M1 Director HTTP 全链统一为 sync-only，内部固定
+`Gateway.callStream → meteredLlmStream` 聚合后一次性返回；前端用 client/task/reply IDs 对账，HTTP abort 后 refetch，
+不盲目追加 optimistic 消息。普通创建路径的 `auto_advance` 明确不作用于 `INSPIRATION → OUTLINE`。阶段推进必须显式、
+与活跃 turn 串行，并以 task/reply 关联判定临时成功消息对；`user_decision_id` 在 `project.stage_advanced` v2 中必填。
+
+**验证边界**：本条只记录待确认设计；未修改生产代码、migration 或 shared schema，未宣称 #129/#132 可验收。文档门禁
+与 GitHub issue 同步证据在本轮完成后另行回填。
+
+### 2026-08-23 | #132 唯一主会话与持久化 fencing 地基本地实现完成
+
+**设计确认与范围**：用户已确认上一条设计组合，依赖顺序固定为先 #132、后 #129。本切片只交付主 conversation、规范化
+消息、Repository append/CAS 与项目创建接线，不抢跑 Director HTTP、LLM 编排、Valkey 主 turn lease 或阶段推进；这些继续
+归 #129。
+
+**迁移与兼容**：新增可回滚 `0008_main_conversations_and_messages`，为每个既有项目（含 soft-deleted）确定性派生独立
+UUIDv7 形态主会话，回填前后显式断言 1:1，且不伪造 `conversation.*` 历史事件。`conversations` 以
+`revision / last_message_id` 固化尾指针，`conversation_messages` 以 client message 主键、sequence、task、role 与
+reply 复合关系建立 exactly-once envelope；复合 FK、partial unique、RLS、最小授权和 append-only trigger 阻止跨项目挂接、
+重复配对与 transcript 篡改。隔离库 up/down/up 证明派生 ID 稳定，第二条主会话由
+`conversations_tenant_project_main_idx` fail loud。
+
+**仓储与项目创建**：新增 `ConversationRepository` 及 PG 实现。user append 在锁定 project/conversation 后复核
+`INSPIRATION`，exact envelope retry 复用，ID 被不同 envelope/tenant 占用时无副作用返回冲突；Director append 同时验证
+project 状态、anchor sequence、last pointer、同 task user 与未配对状态，竞争或迟到 holder 返回 `fence_miss`，不落回复。
+消息列表采用 `(sequence DESC, id DESC)` cursor，anchor 快照按 `sequence <= anchor.sequence` 重装，成功消息对只按
+`task_id + reply_to_message_id` 判定。新项目现与默认卷、主会话和 `project.created` v3 / `volume.created` /
+`conversation.created` 三条事件同事务提交；歧义提交恢复严格兼容历史 v1/v2 迁移行和新 v3 事件证据。
+
+**验收证据与边界**：隔离 migration 回归通过；本地开发库原子应用 0008 并回填 6742 个既有项目；真 PostgreSQL 全矩阵
+14 files / 228 tests passed，含双 holder 并发竞争只允许一条 Director 回复；`pnpm verify` 全绿（38 files passed +
+1 skipped；467 tests passed + 1 skipped，skip 为真实 DeepSeek key smoke）；`git diff --check` 与新增 shell `bash -n`
+通过。当前仍是本地未提交实现，尚无远程 commit / CI 证据，因此只判定 #132 代码与本地验收完成，不提前关闭 issue；
+交接给 #129 的稳定输出是 `ConversationRepository`、0008 schema 和项目创建 v3 事件链。
+
+### 2026-08-23 | #129 Director TaskKind / 同步接口与主 turn 编排本地实现
+
+**接口与权限**：shared 已加入 `director_inspiration / director_side_query` 固定 TaskKind、sync-only 消息 DTO、按 role
+判别的 message envelope、显式阶段推进请求及 3 个 Director 并发错误码。M1 HTTP 现提供项目作用域的消息 GET/POST 与
+`stages/advance`；`stream` 在 schema claim 幂等前拒绝。`director_inspiration` 和预留旁路 TaskKind 只获得冻结的 L1
+公共工具箱，不继承 `workflow.transition / user_decision.apply` 等 Director L2 写能力。
+
+**主 turn 与恢复**：新增 Director Context source/模板，以唯一 conversation + user anchor 装配截至 sequence 上界的完整
+task 消息组，预算不足只按整组裁剪，`guidance_level` 仅改变提示策略。DirectorService 在首次 idempotency begin 冻结
+conversation/user/director/task IDs；L1 后取得共享可续租 lease，user/event/task-start 同事务落库，再经
+`Gateway.callStream` 内部聚合并逐 attempt 计量。最终回复、completion 事件、task completed 与幂等 success 在 PG
+anchor/status CAS transaction 内提交。same-key retry 严格恢复 success 或当前 user anchor；暂时 lease 争用为
+failed-retryable，用户显式重试复用首次身份。client ID 被不同 envelope 占用返回公开 409，不降级为内部错误。
+
+**显式推进与资源生命周期**：`project.stage.advance` 与消息 turn 争用完全相同的
+`nm:v1:lease:director-main:{tenant}:{conversation}`，事务内锁 project/main conversation 并按 task/reply 复核至少一组
+成功消息对后才允许 `INSPIRATION → OUTLINE`，同时写必填 `user_decision_id` 的 v2 事件与幂等快照。HTTP 断开不作为
+provider cancel signal；DirectorService 跟踪受管 Promise，shutdown 停止接收新任务并等待在途任务持久化终态，随后才停
+续租监督器并关闭共享 Valkey/PG。
+
+**验收证据与边界**：共享 DTO、ToolRegistry、Context、API 与 lease 定向测试全绿；真实 Valkey 2 files / 10 tests 通过；
+真实 PostgreSQL/Gitea 全矩阵 15 files / 234 tests 通过，其中新增 6 例覆盖推进后成功重放、活租约争用后同 key reclaim、
+迟到回复 PG fencing、retryable provider 同 task 恢复、L1 failed-final 与 client ID 冲突。`pnpm verify` 全绿（41 files
+passed + 1 skipped；484 tests passed + 1 skipped，skip 为真实 DeepSeek key smoke）；migration runner 隔离回归与 0008
+历史回填/UUIDv7/唯一主会话/不伪造事件/up-down-up 确定性回归均通过，`git diff --check` 与新增 shell `bash -n` 通过。
+当前仍是本地未提交实现，尚无远程 commit / CI 证据，因此不提前关闭 #129/#132，M1.B.03 继续标 `[→]`。
+
+### 2026-08-23 | #129 / #132 Director 主会话远程验收完成
+
+**提交与 CI 证据**：实现提交 `e91664df75af8dbd7316b51697d53010a9f6bfef` 已推送 `dev`；GitHub Actions
+[CI #136](https://github.com/lyty1997/Narrative-Maestro/actions/runs/32646799538) 三项 job 全绿。远程重新通过
+TypeScript / ESLint / unit / integration / build，migration up/down/runner、0003/0004 与新增 0008 专项回归，Valkey / PG
+真实服务矩阵、runtime smoke 和 dependency vulnerability audit。
+
+**验收结论**：#132 的唯一主 conversation、规范化消息 envelope 与持久化 anchor fencing 已成为 #129 的稳定地基；
+#129 的 sync-only Director API、`director_inspiration` TaskKind、Context / ToolRegistry、共享可续租 lease、PG 最终 CAS、
+same-key 恢复和显式阶段推进已形成完整可运行闭环。设计 review 的 3 个 P1 阻塞与 5 个 P2 一致性问题均有实现和反例测试
+证据，M1.B.03 由 `[→]` 更新为 `[x]`，#129/#132 可按本条远程证据关闭。
+
+**后续边界**：隔离旁路线程只读检索问答继续由 #137 独立交付；`InspirationBrief` 结构化确认对象与 OUTLINE 门槛替换继续
+由 #138 独立设计。两项均未混入本次验收，也不影响主线程闭环判定。
+
+### 2026-08-23 | #137 Director 隔离旁路线程编码前契约确认
+
+**参考与范围**：对照 `/home/lyty/work/personal_projects/ref/codex` 的 `/side` 实现，保留“ephemeral fork、继承历史只作
+reference、hidden boundary、主/旁路线程可切换、关闭取消”的产品价值；Narrative Maestro 进一步收紧为项目内只读能力，
+不允许参考实现中的显式 mutation。本切片只设计 #137 后端，前端切换 UI、provider function tools、通用 evidence 检索与
+InspirationBrief 仍不在范围。
+
+**公开契约**：新增 project-scoped side thread PUT/GET/message POST/DELETE。客户端 UUIDv7 side/message identity
+分别承担创建与消息的生命周期内幂等，不把问答快照写入 PG `idempotency_keys`；服务端解析唯一主 conversation 与已提交
+user/director anchor sequence，冻结规范化 snapshot hash。每个主 conversation 最多一个 open side、owner 限
+tenant/project/user、side 内串行且禁止 side-of-side；同 logical message 可在 retryable failure 后最多 3 个真实 task
+attempt，每次独立计量审计。
+
+**Store、取消与审计**：问答正文唯一副本放共享 Valkey，30 分钟 idle / 2 小时 hard TTL、最多 8 个 logical message
+与 8 组成功 pair；PUT/claim/publish/close 全部以 Lua 原子维护 meta/state/open/lease。side lease 与 main lease 完全分离，
+最终发布以 Valkey owner + expected revision CAS；HTTP abort 只 detach，DELETE 先清正文并使在途 holder 失权。持久层仅写
+无正文 `agent.task_started` v2、terminal `agent/llm` 与真实 usage；Valkey 重启丢失后稳定 not-found，不从审计重建。
+
+**计划与门禁**：Phase 1/implementation plan 已加入 M1.B.03b（3 PD），Track B 与总工日相应重算。当前仅修改设计文档，
+未改 shared schema、生产代码或 migration；上述公开契约已获用户确认，编码门禁解除。下一步进入
+service/store/API/测试实现，未完成前不得把 #137 判为功能验收通过。
+
+### 2026-08-24 | Director 主会话 review 缺陷修复
+
+**核实结论**：review 的 6 条评论均可由当前控制流或 SQL 契约复现，不属于误报。Director 首次 live 请求确实会把已分类的
+Gateway / budget / coordination 错误重新抛成普通 Error；provider 成功后的输出安全拒绝与 PG fence miss 缺
+`llm.stream_completed`；provider NUL 可越过输出边界；acquire 的 epoch 后检查会遗留已取得的 owner token；消息列表 SQL
+缺 project 索引前缀；cursor discriminator 与公开契约不一致。
+
+**修复与回归**：失败收敛现在向 live caller 抛出与冻结结果同码同 params 的 `DomainError`，租约依赖统一抽象为
+`coordination`；provider 已完成且操作进入 final failure 时，先按 usage journal 追加唯一 `llm.stream_completed`，再写安全
+证据和 `agent.task_failed`。provider 输出在 conversation PG 写入前经 `PostgresTextSchema` 拒绝 NUL，并冻结为不可重试
+protocol failure；epoch 后检查失败会以 owner-token Lua CAS 尽力释放。ConversationRepository 的读取端口与 SQL 现同时携
+`project_id + conversation_id`，匹配既有复合索引；cursor 固定为 `message_sequence_desc`，旧错误值按 invalid cursor 拒绝。
+
+**验收证据**：TypeScript typecheck 通过；Director/lease/API 定向单元测试 3 files / 13 tests 通过；真实 PostgreSQL/Gitea
+全矩阵 15 files / 238 tests 通过；真实 Valkey 2 files / 10 tests 通过。新增回归覆盖 live/frozen provider 错误等价、输出
+安全与 fence 后 terminal audit、NUL 只计量一次、epoch orphan cleanup、project 复合谓词及 cursor ABI。`pnpm verify`
+全绿（41 files passed + 1 skipped；485 tests passed + 1 skipped，skip 为真实 DeepSeek key smoke）。
+
+### 2026-08-24 | #137 Director 隔离旁路线程本地实现与完整补测
+
+**后端闭环**：shared 已落地严格 sync 的 side thread / message DTO 与稳定错误 ABI；API 提供 project-scoped
+PUT/GET/POST/DELETE，继续执行认证、CSRF 与 L1，但不要求或写入 PG `Idempotency-Key`。Core 新增唯一主会话 anchor
+只读解析、冻结快照 Context、Valkey meta/state/open/lease Store、独立可续租 side lease、脱敏 task/LLM audit 与
+DirectorSideService。问答正文和 active input 只存在 Valkey；30 分钟 idle / 2 小时 hard TTL、8 logical messages、每条 3
+attempt、8 组 pair 均由 Lua 原子维护。最终发布同时复核 owner token、task、expected revision 和完整 message envelope；关闭
+先清正文与 lease，迟到 provider 只能补齐真实 usage/audit，不能发布或写主 conversation。
+
+**并发、隔离与补测**：真实 PG + Valkey barrier 证明主 turn provider 悬挂时旁路可独立完成，既不取消、插队或写入主线；
+主线随后追加及显式推进到 OUTLINE 后，同一 side 仍只装配创建时冻结的 anchor，reference bytes/hash 不漂移。伪造
+`workflow.transition` 形状只作为文本，显式推进前项目保持 INSPIRATION。随机、未提交、跨 project/tenant、别项目 Director
+reply 与 side message anchor 均统一 fail-loud；第二 side、side-of-side、side 内并发和篡改 pair envelope 均无半成品。
+本轮额外补齐 success replay / same-ID conflict、输入安全 failed-final 冻结、输出安全 terminal audit、retryable attempt 新 task
+与 attempt_no、L1 不重扫、idle 强制到期、Valkey 全量丢失及固定上限反例；同时移除会在固定绝对时间到点后随机失败的 TTL
+测试写法，全部改为相对时间。
+
+**本地验收证据**：Director side DTO/Context/lease/API 定向 4 files / 16 tests 通过；真实 Valkey 全矩阵 3 files / 15 tests
+通过；真实 PostgreSQL/Gitea 全矩阵 16 files / 245 tests 通过；`pnpm build` 通过；`NODE_ENV=development pnpm test:runtime`
+smoke 通过（API 12/12、Web 8/8，零失败）；`pnpm verify` 全绿（44 files passed + 1 skipped；498 tests passed + 1
+skipped，skip 为真实 DeepSeek key smoke）。`git diff --check` 与最终工作区复核继续作为提交前门禁。
+本地 `.env` 未显式设置 `NODE_ENV` 时 runtime 首跑按 #13 正确 fail-fast，测试进程补充既有必填值后通过，未修改用户私有
+配置。当前实现仍未提交/推送，尚无包含本 diff 的目标分支 CI 证据；因此 M1.B.03b 继续标 `[→]`，#137 保持 open，不能把
+本地通过冒充远程关闭条件。
+
+### 2026-08-24 | #137 Director 隔离旁路线程远程验收完成
+
+**提交与 CI 证据**：实现提交 `645e0b02f29f22ff1654bfd67293a4d63922cd76` 已推送 `dev`；GitHub Actions
+[CI run 32677537242](https://github.com/lyty1997/Narrative-Maestro/actions/runs/32677537242) 三项 job 全绿。远程重新通过
+dependency vulnerability audit、migration up/down/runner 与历史迁移回归、真实 Valkey/PG 集成矩阵、runtime smoke、
+TypeScript / ESLint / unit / integration tests 和生产构建。
+
+**验收结论**：#137 的严格 sync API、唯一已提交主线 anchor、冻结 reference snapshot、Valkey-only 正文、独立 side lease、
+revision/owner/message-envelope fencing、生命周期内幂等与最多三次真实 attempt 已形成完整闭环。主 turn provider 悬挂时 side
+可独立完成；关闭、TTL、Valkey 丢失、跨 tenant/project/user、嵌套旁路、第二 open side、side 内并发、输入/输出安全与迟到
+provider 均有成功路径和反例测试。持久 EventStore 只保留无正文 task/LLM/usage 证据，主 conversation、项目阶段与
+InspirationBrief 均不受旁路写入。
+
+**状态与边界**：M1.B.03b 由 `[→]` 更新为 `[x]`，#137 已满足关闭门槛。前端主/旁路切换、provider function tools、通用
+evidence 检索与 InspirationBrief 仍按既有独立任务推进，未混入本次验收。
+
+### 2026-08-24 | #131 Reviewer 报告与用户决策状态机契约收口
+
+**状态与映射收口**：Reviewer 审核成功固定 `REVIEWING → USER_REVIEW`，内部 conclusion / severity 只形成报告建议，
+不授权三个用户终态。M1 textual 维度统一为 `style / character_behavior / consistency_textual`；internal→wire 采用
+穷尽表：`pass / proceed_with_issues → pass`、`must_revise → needs_revision`、`must_rollback → blocked`，以及
+`normal → minor`、`important → major`、`blocking → blocking`，未知值禁止默认降级并 fail closed。
+
+**已确认公开接口**：新增 `POST /api/v1/chapters/{chapter_id}/review-decisions`，幂等 scope 为
+`chapter.review.decision.create`；请求携当前 `chapter_revision`、精确 `review_report_id`、三态 `decision` 与可选 `reason`，
+响应为迁移后的 `ChapterResource`。完整报告新增 `reviewed_chapter_revision + reviewed_git_ref`，决策 Service 以当前
+revision、最新报告身份和服务端读取的 git ref 共同防止旧报告推进新正文；随机 / 跨域报告 404，过期报告稳定 409。
+
+**事件与门禁**：审核成功链统一写 `review.report_created`、LLM / task 终态与
+`chapter.status_changed(REVIEWING→USER_REVIEW)`；用户决策另写 `review.user_decided`、`chapter.status_changed`，仅
+APPROVED 追加 `chapter.approved`，same-key replay 不重复事件。用户已于 2026-08-24 确认 endpoint / DTO、映射与错误 ABI；
+shared 已落地报告 / 决策 schema、两张穷尽映射、fail-closed mapper、`chapter.review.decision.create` 与
+`review.report_not_found / review.report_stale`，并新增 25 条契约断言。Repository、Service 与 HTTP route 仍留给
+#133 / #130 / #135，不在 #131 越界实现。仓库级 `pnpm verify` 全绿：35 份 Markdown 引用完整、NUL / format / typecheck /
+lint 通过，Vitest 45 个文件 / 524 条测试通过，另有 1 个文件 / 1 条测试按既有配置跳过。
+
+### 2026-08-24 | Director 主/旁路 review 并发与幂等缺陷修复
+
+**复核结论**：review 提出的 11 项均可由既有控制流、Valkey 状态机或 EventStore 事务边界触发，未发现误报。主 turn
+会在失败幂等终态落库前释放 owner；旁路存在本机旧执行阻断新 claim、孤儿 terminal check/append 竞态、歧义 audit
+commit 被改写为失败、失败 settlement 提前停续租及关闭后 audit 只尝试一次等窗口。阶段变化后的 PUT replay、pre-claim
+Store 错误翻译、blocked-freeze 重读、post-call Gateway evidence 与 side context 原生角色/完整 task group 也均不符合既定契约。
+
+**修复收敛**：主 turn 现在把失败 CAS、task/LLM 证据与重试保持在续租 owner 内，确认持久终态后才释放。旁路以 Valkey
+claim 为共享真相替换过期本机条目；terminal audit 通过同事务“候选 append 取 stream advisory lock + 对账 + 必要时整体回滚”
+实现并发/歧义 exactly-once；audit、成功发布与失败 Store settlement 均在 hard TTL 内由受管执行重试，显式关闭和 shutdown
+等待 finalizer。创建 Lua 先恢复同 ID 资源再执行新建阶段门禁；错误边界覆盖 claim 前 Store 操作，竞态重读按真实结果分流，
+Gateway 返回后立即冻结 usage evidence。Side Context 改为 hidden user boundary、主历史原生角色和不可拆分的 task/pair 预算选择。
+
+**本地证据**：定向 unit 2 files / 14 tests、真实 PostgreSQL/Gitea 16 files / 246 tests、真实 Valkey 3 files / 15 tests
+均通过；新增回归覆盖租约释放顺序、本机 stale execution、并发 orphan terminal、歧义 completed/publish、关闭 audit finalizer、
+阶段后创建 replay、Store 错误映射、blocked-freeze race、Gateway evidence 与 anchor 完整 task group。最终仓库级门禁见本次
+`pnpm verify` 全绿：35 份 Markdown 引用完整，NUL / format / typecheck / lint 通过，Vitest 46 files / 535 tests 通过，另有
+1 file / 1 test 按既有配置跳过。当前改动尚未提交或推送。
+
+### 2026-08-24 | Director 旁路 replay、publish fencing 与固定 ABI 再收口
+
+**复核结论**：后续 review 的 6 条均属实，无误报。较早 successful operation 会错误借用线程最新 revision；完成审计后的
+publish 重试没有在每次新 EVAL 前复核取消与 owner；主/旁路 lease 命令异常会泄漏为 `system.unknown`。anchor hash 还纳入了
+契约明确排除的 identity / `created_at`，L1 blocked freeze 则错误续期 idle deadline。
+
+**修复与取舍**：成功响应统一从持久消息对的 sequence 还原发布时 revision，允许线程后续推进而不破坏旧请求 replay。上一轮
+为避免“Valkey 已提交但回包丢失”而加入 publish 重试，本轮保留该收敛目标，但改为每轮先查 operation ledger：已提交直接恢复，
+未提交才在取消状态与 owner 双重 re-fence 后发起新 EVAL；`isOwner` 的 await 前后都检查本机取消，避免检查期间 close 的窗口。
+lease 边界把真实 Valkey 命令失败统一包装为 coordination unavailable，同时保留 Lua reply contract error。anchor hash 严格只含
+六个固定字段；blocked freeze 使用 `SET ... KEEPTTL`，只记录冻结错误，不改活动时间或 state/open 绝对到期。
+
+**本地证据**：定向 unit 4 files / 29 tests、真实 Valkey 3 files / 16 tests、真实 PostgreSQL/Gitea 16 files / 246 tests 通过。
+`pnpm verify` 全绿：35 份 Markdown 引用完整，NUL / format / typecheck / lint 通过，Vitest 46 files / 541 tests 通过，另有
+1 file / 1 test 按既有配置跳过。本轮未改变公开接口、状态机或错误码真相源，改动尚未提交或推送。
+
+### 2026-08-25 | #133 review_reports 持久化地基本地闭环
+
+**数据与不可变边界**：新增 `0009_review_reports` forward/down migration，以 review conclusion /
+recommendation PG enum、完整 ReviewIssue/EvidenceRef JSONB CHECK、project/chapter 复合归属 FK、FORCE RLS 与
+`(tenant_id, project_id, chapter_id, created_at DESC, id DESC)` 索引建立数据库双重守护。报告事实
+插入后不可改写，触发器仅放行 `deleted_at` 变化；`issues` 内部 snake_case 保持 Reviewer schema
+原样，textual 未生成的 `cross_chapter_signals` 明确规范化为空数组。
+
+**Repository 与稳定读取**：Core 新增严格运行时 ReviewReport schema、Drizzle typed mirror 及
+`ReviewReportRepository`，支持创建完整 internal report、按 ID 读取、按章 latest 和
+`(created_at DESC, id DESC)` keyset 历史分页。写入前与读取后共用同一 strict schema；未知字段、
+dimension/layer/round 错位、空/畸形 evidence、NUL 或非 JSON 值均 fail loud，不做 wire 投影或状态回写。
+
+**本地验收证据**：Reviewer schema / enum 定向 2 files / 42 tests 通过；`test-migration-0009.sh`
+在隔离真 PG 完成 up/down/up、FK/CHECK、不可变、RLS 与 EXPLAIN 索引命中；全量
+`pnpm test:db` 17 files / 252 tests 通过，其中新增 5 项覆盖无损往返、同时间戳分页、跨租户/串项目
+反例、非法 conclusion/evidence 和软删除。migration runner、`db:check`、生产 build 与 `pnpm verify`
+均通过（verify：47 files passed + 1 skipped；553 tests passed + 1 skipped）。上述结果是提交前本地证据；本条随
+#133 实现进入 `dev`，远程 CI 成功后才具备关闭证据，不把本地绿冒充远程门禁结果。
+
+### 2026-08-25 | #133 后续 review 的计量、shutdown 与审计删除缺陷修复
+
+**复核结论**：review 的 4 条评论均属实，无误报。Director 同 key retryable reclaim 会复用原 task，已有 usage 可累积到
+共享事件 64 项上限；旧实现只在 provider 已计量后检查，越界时成功事务和 final failure 事务都会因同一证据数组失败。
+Director side 的 `close()` 只取消已进入 `activeExecutions` 的 claim，identity / inspect / L1 / begin 中的受管消息仍可能在
+shutdown 后取得执行权；成功 task audit 与 Valkey operation terminal 又被同一个 `taskCompleted` 条件误绑，导致发布前取消时
+遗留 `processing + active_turn`。`review_reports` 虽声明只允许软删，但 0009 仅拦 UPDATE，而拥有全量 DML 的
+`system_role` 可直接硬 DELETE。
+
+**修复与反复变更取舍**：主 turn 现在于 plan / Context / provider 前按 M1 Gateway 最坏 2 条物理 attempt 回读并预留 usage
+容量；超过共享 64 项护栏时以 Director 已公开的 `llm.gateway_circuit_tripped` failed-final 收敛，不把 Writer 专属 6 条策略或
+`scope / metered_*` params 扩展成新公开契约。Side service 从 pre-claim 首个 await 起传播 service-wide shutdown signal；若
+shutdown 与 `beginAttempt` 回包竞态，已赢得的 claim 仍进入持租约失败路径并先收敛 Store。此前 `42b515b` 正确阻止了
+`taskCompleted → taskFailed` 双 terminal audit，却把“不可再写失败审计”误等同于“不再收敛临时 Store”；本轮将二者解耦，
+保留 completed audit，同时仅把 shutdown 前未发布 operation 冻结为 retryable。`1733f2a` 的“每次新 publish 前重新 fencing、
+歧义 EVAL 先对账”继续保留；orphan abandon 一旦开始 durable audit，即使 shutdown 到达也先完成 Valkey CAS，避免新分裂。
+
+报告硬删守护没有回写已经进入迁移账本的 0009，而是新增可前向升级及回滚的
+`0010_review_reports_delete_guard`；它把触发器扩为 `BEFORE UPDATE OR DELETE`。保留 `system_role` 的默认 DELETE grant，
+与既有 append-only 表采用相同双防线：ACL 不是唯一保障，表级触发器还能抵御未来默认授权或误授权。
+
+**本地验收证据**：Director side 定向并发测试 1 file / 17 tests 通过；隔离真 PG 的 0009/0010 完成旧库升级、
+up/down/up、system_role 硬删拒绝、软删、FK/CHECK、RLS 与索引计划；当前已记录 0009 的开发库成功只应用 0010，`db:check`
+通过。`pnpm test:db` 17 files / 253 tests、`pnpm verify` 47 files / 557 tests 均通过，另有既有 1 file / 1 test skipped；
+migration runner、生产 build、Shell 语法与 `git diff --check` 同样通过。本条与修复一并进入本地提交；推送及远程 CI 证据仍待后续用户指令。
+
+### 2026-08-25 | #130 Reviewer textual 单轮本地闭环
+
+**上下文与公开入口**：Context Orchestrator 新增 `reviewer_textual` 模板，以精确
+`chapter_revision + git_ref` 从 PG/RLS 与 Gitea 读取当前正文，并按完整章节裁剪最多 3 章近期已发布正文；当前章按空行确定性编号
+`[P<n>]`，source snapshot 冻结正文身份与证据段落数，未提供的角色状态和当前弧摘要显式标为 unavailable。新增
+`POST /api/v1/chapters/{chapter_id}/review`，固定 `chapter.review` 幂等 scope、CSRF、strict request 与 fail-closed
+internal→wire 映射；M1 仅接受 textual round。
+
+**服务事务与失败收敛**：Reviewer 严格校验 provider JSON、三种 textual dimension、内部 conclusion / severity 和非空且不越界的
+paragraph evidence；M1 指标必须由后续 Context metric engine 计算，provider 自报 metrics 会按 strict schema 拒绝。服务端生成
+report/task/issue identity。成功事务以 CAS 将 `REVIEWING → USER_REVIEW`，同时写完整
+`review_reports`、`llm.stream_completed`、`review.report_created`、`chapter.status_changed`、`agent.task_completed` 与冻结的幂等响应；
+所有 Reviewer conclusion 均不越权选择用户终态。same-key replay 不重复计费或事件，revision/ref/status/租户、quota、Gateway、schema
+及事务歧义分别按既定 retryable/final 语义收敛；Gateway L2 内容过滤失败保留 call/usage/`llm.error_occurred` 证据。调用 Gateway
+前为最多 2 次物理 attempt 预留共享 64 项 usage ABI 容量。
+
+**本地验收证据与剩余门禁**：Reviewer context/API 定向 2 files / 9 tests，Reviewer 真 PG 与事务故障注入 1 file / 18 tests，
+全量 `pnpm test:db` 18 files / 271 tests 均通过。`pnpm verify` 全绿：35 份 Markdown 引用、NUL / format / typecheck / lint
+通过，Vitest 49 files / 566 tests 通过，另有既有 1 file / 1 test skipped；API/Web 生产构建通过。M1.B.05 当前保持 `[→]`：本地
+改动尚未提交、推送并取得远程 CI 证据，且 #135 用户审核决策入口仍是 #130 的关闭门禁，不把本地 Reviewer 纵切完成等同于父
+issue 已关闭。
+
+### 2026-08-25 | Reviewer 报告语义与 Director 旁路竞态再收口
+
+**复核结论**：后续 review 的 5 条评论均属实，无误报。Reviewer textual 输出只校验字段形状，允许
+`pass + blocking` 与 blocking issue 未标记 `blocks_next_chapter` 的矛盾报告进入成功事务。Director side 的 begin Lua
+又在 existing operation 前执行 revision fence，使同 ID 请求的成功重放或 hash conflict 被竞态误报为 turn in progress；
+合法 hard TTL 跨越与非法日期共用 Store contract error，导致迟到 begin/publish 暴露 `system.unknown`。failure settlement
+提交后丢回包时没有先对账，可能以 lease loss/fence miss 覆盖原冻结错误；损坏的内容安全冻结体也可能形成缺少
+`blocked_terms` 的 422，或被构造器静默重算字段。
+
+**修复与反复变更取舍**：provider 输出和持久 ReviewReport 现在共用报告级语义 refinement，只固化 spec 明示的
+`blocking → must_revise/must_rollback + blocks_next_chapter=true`，不额外禁止 pass 携带 normal/important issue。begin Lua
+先解析同 ID 的 hash 与 terminal/processing 状态，再只对全新或 retryable claim 执行 revision fence；revision 仍保护所有新写，
+没有为重放放宽 CAS。hard TTL 到期在 begin/publish 边界稳定返回 not-found，非有限日期继续 fail loud。
+
+`1733f2a` 已正确建立“publish 歧义提交先对账、未提交才重新 fencing”，本轮把同一原则补到 failure settlement：只接受
+logical operation 上与当前 snapshot 完全匹配的 failed-final（或对应 retryable）终态，不持失效 owner 发起新写。
+`cb2af42` 对 completed terminal audit 与临时 Store settlement 的解耦继续保留，本轮不会追加第二个 task terminal。
+冻结内容安全错误按共享专用 schema 完整核验 code/params/source/severity/count/terms；缺失或漂移统一 fail closed 500，
+有效快照才原样恢复 422。
+
+**本地验收证据**：`pnpm verify` 全绿，49 files / 570 tests 通过，另有既有 1 file / 1 test skipped；完整
+PostgreSQL/Gitea 集成矩阵 18 files / 273 tests、真实 Valkey 3 files / 18 tests 均通过，文档引用、NUL、Prettier、TypeScript、
+ESLint 与 `git diff --check` 同样通过。本轮尚未提交或推送。
+
+### 2026-08-25 | Director side publish 歧义提交根因收口
+
+**根因与不变量**：此前 `publish` Lua 只支持一次 owner/revision CAS；首次提交会清除 `active_turn` 与 lease，因此同一发布在
+回包丢失后重试必然得到 `fence_miss`。`1733f2a` 在 service 层增加“先 inspect、再重新 fencing”是必要止血，但通用
+operation 读取只能由 service 手工比较部分字段，并且“inspect 未提交 → 再次 publish”之间仍可能恰好落入上一条在途命令。
+本轮把主要不变量下沉为 Store 原子协议：同一 `task_id + expected_revision + 完整 user/director pair` 无论首次提交还是精确
+重放，都必须返回同一成功 pair；任何字段漂移都 fail loud，且重放不得修改后来 turn、revision、消息或 idle deadline。
+
+**实现与反复变更取舍**：同一 Lua 现在提供只读 `RECONCILE` 与可写 `COMMIT` 两种模式，并在 owner fence 前先按 task 定位
+succeeded operation，逐字段核对 ID、sequence、role、content、关联 ID、task 与 `created_at`。完全匹配直接返回现存快照，
+不要求已被首次提交删除的 lease，也不执行 SET/PEXPIRE；同 task 但 pair 不一致作为 Store contract error。`COMMIT` 在尚未
+发布时仍完整执行 open/owner token/active task/expected revision/lease CAS，故没有为歧义恢复放宽新写权限。Service 只在确实
+发起过 publish 后调用专用只读对账；未发布才重新 `assertActive`，而可写 publish 自身也支持精确幂等重放，封闭 probe 与第二次
+EVAL 之间的竞态。若远端提交先于 shutdown，已存在的成功终态获胜；若 shutdown 先于提交，既有路径仍禁止新 EVAL 并把
+operation 收敛为 retryable，不把两种时序混成同一失败补偿。
+
+**本地验收证据**：Director side 定向 unit 1 file / 20 tests、真实 Valkey 3 files / 18 tests 通过；故障注入覆盖提交后丢回包且
+线程已推进、提交后才 shutdown、未提交后 close，以及完整 pair 的时间戳漂移反例。真 Valkey 还验证精确旧 pair 重放保持
+revision=2、四条消息与第二次发布后的 `expires_at` 不变。`pnpm verify` 全绿：文档、NUL、Prettier、TypeScript、ESLint 与
+49 files / 571 tests 通过，另有既有 1 file / 1 test skipped；完整 PostgreSQL/Gitea 18 files / 273 tests 通过。当前改动尚未
+提交或推送。
+
+### 2026-08-25 | Director side GET 恢复、wire 运行态与主租约 fence 收口
+
+**复核结论**：后续 review 的 3 条评论均属实，无误报。旁路孤儿恢复虽然已存在于 POST 的 operation inspect 路径，但 GET
+只读取 thread state，worker 崩溃且 30 秒 lease 到期后会继续返回残留 `active_turn`，既不追加 abandonment terminal，也不把
+logical operation 转为 retryable。领域快照的 `status: open` 表示临时线程生命周期仍开放，API mapper 却直接把它当成 wire
+运行态，违反 `active_turn != null <=> status == running`。主 Director 的 owner probe 又只在 `isOwner()` 前检查 renewal loss；
+若 probe 已读到 true、回包期间 watcher 先报失权，旧 true 仍可放行后续 PG 事务。
+
+**根因修复与反复变更取舍**：GET Store Lua 现在于同一线性化快照读取 meta/state/lease owner，原子区分正常 running 与
+lease 已消失的 orphan；service GET 接收真实 RequestContext，并与 POST 共用 `abandonOrphanedAttempt`，固定执行 task stream
+durable audit 后再做 Valkey owner/task/revision CAS，GET 本身不刷新 idle TTL。wire schema 接受 `open | running` 并校验双向
+不变量，mapper 只按 `activeTurn` 派生公开状态；领域 `open` 继续保留“资源未关闭”的单一含义，不新增第二份 Store 状态。
+主租约在 owner probe await 返回后再次检查 watcher loss，与旁路已有的 post-await cancellation fence 对齐。
+
+这三项不推翻前一轮 publish 根因修复：publish 处理的是“COMMIT 已成功但响应丢失”的跨存储歧义，本轮 GET 处理的是“进程在
+terminal/publish 前死亡、lease 到期”的访问路径覆盖，二者是不同 crash window。此前 service 层通用 inspect 补偿确属止血，
+上一轮已将 publish 幂等不变量下沉到单个 Store Lua；本轮没有再叠加 publish 猜测分支，而是复用专用原子协议和既有 orphan
+terminal 顺序。状态与主租约问题则是原实现遗漏，并非前几轮修改互相反复。
+
+**本地验收证据**：定向 unit/shared/API 3 files / 31 tests、完整 PostgreSQL/Gitea 18 files / 274 tests、真实 Valkey
+3 files / 19 tests 全绿。新增故障注入覆盖 GET 原子识别失租 active turn、audit-before-abandon、operation retryable，以及
+renewal 在 owner probe await 中途失权而旧 probe 仍返回 true 的竞态。全量 `pnpm verify` 同样全绿：文档引用、NUL、Prettier、
+TypeScript、ESLint 与 49 files / 572 tests 通过，另有既有 1 file / 1 test skipped；当前改动尚未提交或推送。
+
+### 2026-08-25 | #135 用户审核决策 API 本地闭环
+
+**公开入口与读取闭环**：实现 `POST /api/v1/chapters/{chapter_id}/review-decisions`，固定
+`chapter.review.decision.create` 幂等 scope，严格接收当前 `chapter_revision`、精确 `review_report_id`、三个用户终态与可选
+reason。首次 `200 ChapterResource` 连同 `latest_review` 冻结为幂等快照，same-key same-hash 只读回放；same-key different-hash
+稳定冲突。章节 GET 同步返回当前最新审核摘要，使客户端能够从同一资源取得下一次决策所需的 revision 与 report identity。
+
+**事务、权限与并发不变量**：最终 tenant transaction 先按 active chapter 无条件 `FOR UPDATE`，在锁内依次执行归属项目、
+revision、`USER_REVIEW` 状态、报告 tenant/project/chapter、`created_at desc,id desc` 最新身份与 `reviewed_git_ref` 校验；不同 key
+并发决策至多一个成功。报告行另持 `FOR SHARE` 到事务结束，维护软删不能穿过校验与提交窗口。成功原子更新章节 status/revision，
+按序追加用户 actor 的 `review.user_decided` 与带 cause 的 `chapter.status_changed`，仅 APPROVED 再写 `chapter.approved`，并在同一
+事务落 succeeded 快照。Reviewer conclusion/severity 保持不可变建议事实，不替用户选择终态；跨租户/项目/章节及软删报告统一
+not-found，非最新或 Git 漂移统一 stale，任一事件或幂等终态写失败则全部回滚并允许 same-key reclaim。
+
+**本地验收证据**：#135 真 PostgreSQL 定向 1 file / 11 tests 通过，覆盖三终态事件链、冻结重放/哈希冲突、不同 key 并发、
+报告归属与 stale、固定错误优先级、报告共享锁、事件及 idempotency success 故障回滚。完整 PostgreSQL/Gitea 矩阵
+19 files / 285 tests 全绿；`pnpm verify` 通过文档引用、NUL、Prettier、TypeScript、ESLint 与 49 files / 583 tests，另有既有
+1 file / 1 test skipped，API/Web 生产构建通过。提交、推送与远程 CI 仍待后续指令。
+
+### 2026-08-26 | Director side 安全终态、Reviewer 证据与消息查询契约收口
+
+**复核结论**：后续 review 的 6 条评论均属实，无误报。Side L1 blocked 分支只把 422 冻结在 Valkey，既没有持久脱敏
+`content_safety.blocked`，又会在 freeze 已提交后被通用 shutdown checkpoint 改写为 503。Reviewer 成功 Gateway 适配只保留
+`finalCallId`，使第二次物理 attempt 成功后的 schema failure 错记为 attempt 1 / retry 0；报告 refinement 只实现了 blocking
+规则，漏掉相邻的“无 blocking 且多条 important 必须 `proceed_with_issues`”；task lifecycle 与可持续增长的 `llm.*` 过程事件
+共用 newest-256 窗口，唯一 start 可被挤出。Conversation Repository 的接口片段又漏掉 `projectId`，使实现无法满足正文已
+明确的复合索引前缀与 project/conversation 双身份约束。
+
+**根因修复与反复变更取舍**：blocked 输入现在作为完整终态协议处理：第一次 freeze 发出后进入不可取消的幂等收敛段，
+回包丢失时重发同一 Lua，`operation_exists` 后无取消对账；首次与 replay 都按
+`side_thread_id + client_message_id` 独立审计流，以候选 append、stream advisory lock 和事务回滚实现 exactly-once，只留 term
+hash/category/severity/count，且不启动 task/provider。failed-final inspect 带回 thread deadline，使 freeze 与审计之间崩溃可由
+replay 补齐。这里没有撤销此前 operation race、publish 歧义、orphan 或 pre-claim shutdown 修复；那些窗口真实存在，但
+`cb2af42` 把“await 后检查取消”机械延伸过 freeze 提交点，且初版 #137 没把“不启动 task 的 blocked 分支”纳入 durable evidence
+模型。本轮统一为“任何 Store 写一经发出先解歧义；终态先补持久证据，再响应或取消”，不是再删除一行检查。
+
+Reviewer Gateway success result 与失败证据现在共同携带完整 `finalAttempt(callId/attemptNo/retryCount)`；报告 provider 边界和持久
+事实继续复用同一领域 refinement，并补齐 important 计数规则。生命周期读取改为单条查询只取三种 `agent.task_*` kind，以
+`limit=3` 探测超过合法 `start + terminal` 的基数；重复、畸形 payload、task 身份漂移及无 start 的 terminal 全部 fail closed，
+不通过扩大 256 窗口延后故障。`69b5e7d` 的 blocking 修复本身正确，但当时按单条 review 局部实现，漏读同一 merge-rule 段落，
+确属不完整修复；本轮收回领域单一不变量。Conversation 查询则把 `projectId` 从规范接口、TypeScript port、SQL 到 stage caller
+全链补齐，并以跨项目错配反例验证；该处是一次性契约漂移，不是此前补丁反复失效。
+
+**本地验收证据**：定向 unit 2 files / 35 tests、完整 PostgreSQL/Gitea 19 files / 288 tests、真实 Valkey 3 files / 19 tests
+通过；`pnpm verify` 全绿，含 35 份文档引用、NUL、Prettier、TypeScript、ESLint 与 49 files / 587 tests，另有既有
+1 file / 1 test skipped；API production typecheck build 与 `git diff --check` 通过。首次沙箱内 DB/Gitea 连接及 `check:nul`
+分别因 localhost / `spawnSync git` EPERM 无法执行，按失败处理规则在获准环境完整复跑后取得上述绿色结果。当前修复尚未提交。
+
+### 2026-08-26 | Director side 身份、DTO 与主 Director LLM 终态复核
+
+**复核结论**：review 的 3 条评论均属实，无误报。旁路 Store 只在 operation ledger 查
+`client_message_id`，客户端复用既有 Director message ID 时会被当成全新 operation；publish Lua 随后先提交重复 ID，再由
+`messagesForSuccess` 读到旧 Director 消息并在提交后抛错。共享 `DirectorSideThreadResourceSchema` 又只实现了已记录五项不变量
+中的 status/pair/revision 三项，仍接受 active client ID 与成功消息重叠及非正生命周期。主 Director 在
+`PostgresTextSchema` 前设置 completion evidence，使含 NUL 的 `llm.provider_protocol_error` 被失败收敛器写成
+`llm.stream_completed` 而不是 `llm.error_occurred`。
+
+**根因与反复变更判断**：历史上的 publish 回包歧义、孤儿租约、freeze 审计分别覆盖不同 crash window，并非同一补丁反复失效；
+但本轮两项旁路缺陷确属不变量落实不完整。初版只围绕 operation 幂等场景测试 ID，未把 operation 与成功 message 视为同一 ID
+命名空间；后续 wire 修复又只补了 review 当时命中的 status，不曾按真相源的五项清单逐项验收。NUL 问题则源于把“provider
+Promise 已 resolve”混同为“逻辑流成功”，此前测试也把这一错误分类固化为预期。修复把消息 ID 冲突检查下沉到只读 inspect 及
+freeze/begin 两个原子写入口，拒绝后同时核验 transcript、revision 与 active turn 未变；共享 schema 一次补齐剩余两项不变量并
+用带时区的等价时刻防止字符串比较。主 Director 只在 PostgreSQL text 边界通过后构造 completion evidence，provider 协议错误
+因此稳定选择 error terminal，输出安全等合法 provider 完成后的业务拒绝语义保持不变。
+
+**本地验收证据**：共享 DTO 定向 1 file / 5 tests、真实 Valkey 3 files / 19 tests、完整 PostgreSQL/Gitea 19 files /
+288 tests 通过；`pnpm verify` 全绿，包含 35 份文档引用、裸 NUL、Prettier、TypeScript、ESLint 与 49 files / 587 tests，
+另有既有 1 file / 1 test skipped。沙箱内首次 `check:nul` 因已知 `spawnSync git EPERM` 无法读取 Git 索引，按失败处理规则在
+获准环境重跑全量门禁后通过。当前修复尚未提交或推送。
+
+### 2026-08-26 | #135 用户审核决策跨层链与关闭验收
+
+**缺口与最短链**：分层验收此前分别证明了 Reviewer 与用户决策，但决策测试通过 fixture 手工插入报告，尚未证明两个真实 Service
+对同一份持久事实的 revision / report identity 解释一致。本轮在同一 tenant 与真实 PostgreSQL 上串接
+`ReviewerService.review()` → `ChapterService.createReviewDecision()`；只替换尚未生产放量的 LLM Gateway、只读 Gitea 与 quota
+外部边界，不 mock Repository、EventStore、幂等工作单元或事务。Reviewer 产出 `must_rollback` 报告后固定推进
+`REVIEWING rev7 → USER_REVIEW rev8`，用户仍可显式选择 `APPROVED` 进入 rev9，且原报告结论不被改写。
+
+**跨阶段反例与审计**：若客户端把报告记录的 `reviewed_chapter_revision=7` 错当成当前章节 revision 提交决策，服务稳定返回
+`chapter.revision_conflict`，已提交报告、usage、`USER_REVIEW` 状态和 Reviewer 事件保持不变，也不产生用户决策事件。改用当前
+rev8 与同一真实 report ID 后，章节流严格为 `review.report_created → chapter.status_changed → review.user_decided →
+chapter.status_changed → chapter.approved`；Reviewer / user actor 分界、decision cause 与 report ID 全部可回读。两个 operation scope
+各自 same-key replay 均返回冻结快照，Gateway、usage、报告、状态与事件不重复。
+
+**验收证据**：`tests/db-integration/reviewer-service.test.ts` 定向 1 file / 24 tests、完整 `pnpm test:db` 19 files / 289 tests
+通过；`pnpm verify` 通过文档引用、裸 NUL、Prettier、TypeScript、ESLint 与 49 files / 587 tests，另有既有 1 file / 1 test
+skipped。#135 的三终态、报告事实不改写、幂等/并发/隔离/stale/共享锁与事务回滚证据保持全绿；目标分支提交与 CI 链接归档到
+Issue 关闭评论。关闭 #135 不自动关闭父 #130，后者仍须按父节点口径独立验收与归档。
+
+### 2026-08-26 | #130 Reviewer textual 父节点完整闭环
+
+**父子树与范围结论**：#131 已完成 Reviewer / 用户决策状态所有权、internal→wire 映射与事件 ABI 收口，#133 已完成
+`review_reports` migration、Repository、RLS、索引与删除守护，#135 已完成显式用户决策三终态；三个原生子 Issue 均已独立关闭。
+Reviewer 基线 `87e0ddc`、语义/审计收口 `69b5e7d` / `d3dec69`、用户决策 `2924288` 与跨服务证据 `0007ca4` 均已进入
+`dev`。#130 只交付 M1 textual 三维，不把 structural 六维、图谱/pending、Director 转译、前端 UI 或真实 provider 放量伪装成
+本节点完成。
+
+**Reviewer 纵切证据**：真实 Context Source 按请求的 `chapter_revision + git_ref` 读取同一正文快照，确定性装配当前章段落、最近章节
+与 unavailable 信号。真实 PostgreSQL 补证以当前第 5 章、同卷第 1–3 章及跨卷/跨项目干扰章驱动来源查询，并用严格 Git fixture
+证明 current 与倒序选中的最近三章都只按各自 repo/path/ref 精确读取且无额外读取，Gateway 实际收到的最近章完整正文恢复为
+`1 → 2 → 3`，报告 evidence 可指向最近章段落并从 PG 回读；独立越界反例证明 recent evidence 仍受已装配段落范围约束，且失败时
+不写报告或成功状态。遗漏 project/volume 过滤、路径/ref 错配、prompt 顺序漂移或跳过 recent evidence 校验都会使测试失败。
+Provider 输出经 strict schema、textual dimension、paragraph evidence 与报告级语义规则 fail closed。四种内部
+conclusion 均只执行 `REVIEWING → USER_REVIEW`，成功事务原子写报告、usage 聚合、`review.report_created`、
+`llm.stream_completed`、`agent.task_completed` 与章节状态事件；HTTP 仅返回共享 schema 校验后的摘要。
+
+**失败与跨子任务证据**：revision/ref/status/tenant 漂移、quota、Gateway、内容过滤、畸形 JSON、未知枚举、证据越界、报告语义矛盾
+及最终事务故障均有稳定错误与无伪成功审计；same-key replay 不重复 provider、usage、报告、事件或迁移。父级最短链在同一真实
+PostgreSQL 状态上直接把 Reviewer 生成的 report 交给用户决策：`REVIEWING rev7 → USER_REVIEW rev8 → APPROVED rev9`；误用报告
+内旧 revision 时 conflict trace 零事件，改用当前 revision 后五事件链、actor、cause 与 report identity 完整可回读，且报告建议不被
+用户终态改写。
+
+**最终验收**：Reviewer Context / domain / API 定向 3 files / 32 tests、Reviewer 真 PostgreSQL 1 file / 26 tests、完整
+`pnpm test:db` 19 files / 291 tests 通过；`pnpm verify` 通过文档引用、裸 NUL、Prettier、TypeScript、ESLint 与 49 files /
+587 tests，另有既有 1 file / 1 test skipped。代码基线 `0007ca4` 的 CI run `32943613674` 与路线图/父级归档提交 `27c7617` 的
+CI run `32944945551` 均为三个必需 job `completed / success`，包含 app build、迁移往返、Valkey、PG integration 与 runtime
+smoke；最近章节补证的最终提交及目标分支 CI 链接归档于 #130 关闭评论。M1.B.05 据此标为 `[x]`，但不会连带关闭仍有其他未完成
+分支的上级 #127 tracker。
+
+### 2026-08-26 | #127 M1.B Track tracker 完整闭环
+
+**父树与历史事实**：#127 的六个直接子 Issue #102 / #128 / #129 / #101 / #130 / #137 及嵌套支撑
+#132 / #103 / #131 / #133 / #135 均已独立关闭，原生父子与 blocked-by 关系经机器回读与规划 DAG
+一致。原验收文案曾写「#132 先独立关闭，再编码 #129」；实际是 #132 先完成本地实现并通过 228 / 228
+验收，随后编码 #129，两者由同一提交 `e91664d` 交付，GitHub 上 #132 反而比 #129 晚约 30 秒
+关闭。本次依真实时序改写勾选项，不伪造原生关闭顺序。
+
+**tracker 级最短组合链**：在同一 tenant / project 下使用生产 Hono 路由与 `buildContainer`，Repository、
+EventStore、幂等工作单、PostgreSQL、Valkey 与 Gitea 均为真实实现，仅将尚未放量的 LLM provider
+替换为确定性 mock。链路依次完成两轮 Director、same-key 冻结重放、GET 乐观重取，证明
+`auto_advance=true` 仍保持 INSPIRATION；再由用户显式推进 OUTLINE，Writer SSE 生成并将 revision / git ref /
+Gitea SHA 落盘，Reviewer 精确消费该 revision / ref 生成报告并进入 USER_REVIEW，旧 revision 决策稳定
+409 且零事件，当前 revision 上的显式 APPROVED 才进入终态。最终以真 PostgreSQL 回读四份 usage、
+task / trace 因果、报告唯一性、章节迁移顺序及 `review.*` 事件全集；这是连续的真应用命令链，不声称
+Director 已自动编排 Writer / Reviewer。
+
+**并发、断开与隔离边界**：真 PostgreSQL 用例证明 provider 悬挂时 same-key 只返回
+`request.idempotency_in_progress` 且无第二次 lease / provider / message，different-key 与 stage 争用同一主租约，
+turn 收敛后显式推进与迟到重放不双写；旧 holder / anchor 前进由 PG CAS fence，TTL owner 由真 Valkey
+CAS 用例证明。新增 abort 链在 Hono `Request` 上模拟 abort，证明 provider execution signal 不被传播取消，
+独立 GET 有界轮询最终取得唯一消息对且 same-key replay 一致；该证据边界是 Hono Request abort，不冒充
+真实 waiter detach 或 TCP socket 断连。#137 已独立证明 side 与 main 在 PG / Valkey 并发下隔离。
+
+**根因与身份边界**：本次没有发现新的生产状态机或实现缺陷，反复补的是 tracker 证据口径，不是在生产
+代码上缝缝补补。叶子 Issue 分层关闭后，父节点没有恢复整体组合视角，且早期关闭证据对 stage /
+abort 存在过度宣称；#127 保持开启使这些缺口在伪闭环前被捕获。本轮用一条生产组合链加对变异敏感
+的并发、身份和事件全集断言一次收口。M1 当前没有 `agent_run_id`，实际验证的稳定运行身份是
+`task_id + trace_id + usage / EventStore`；`agent_run_id` 对 M1 不适用，由 Execution Platform #134 承接。
+
+**本地验收与范围**：新增三链定向真依赖 3 files / 15 tests，完整 `pnpm test:db` 20 files /
+293 tests，真 Valkey 3 files / 19 tests，`pnpm test:integration` 15 files / 251 tests 通过；`pnpm verify` 通过
+文档引用、NUL、Prettier、TypeScript、ESLint 与 49 files / 587 tests，另有既有 1 file / 1 test skipped；API / Web
+production build 与 `NODE_ENV=development pnpm test:runtime` smoke（API 12 / 0 fail，Web 8 / 0 fail）均通过。
+首次沙箱内 `check:nul` / integration 因 `spawnSync git` / localhost listen EPERM 无法执行，runtime 未显式传
+`NODE_ENV` 时按 #13 正确 fail closed，均在获准且显式的配置下原样重跑全绿。本节只闭环 M1.B 的
+确定性 mock tracker；#72 仍保持开启，M1.A / C / D 未完成项、#17 / #38 真 provider / quota 门禁以及
+#134 / #138 后续范围均未被本次验收提前宣称完成。目标分支提交与 CI 证据将回填 #127 关闭评论并同步
+#72。
+
+### 2026-08-26 | Reviewer 恢复性、REVISING 复合状态与 Director 终态证据复核
+
+**复核与复发判断**：review 的 5 条评论均属实。`USER_REVIEW → REVISING` 只更新 status，确实会把正常 Writer 链留下的
+`draft_substate=done` 带入 REVISING，使下一次 Writer claim 固定失败；Reviewer 又把公开契约允许的空正文当成 adapter 损坏，
+并把最长 500k 的当前章作为单次 16k/80k 预算内不可切 required item。Director side DELETE 会绕过 POST/GET 已有的 orphan
+abandon，主/旁路 Director 的 success DTO 则只保留 call ID，使第 2 次物理 attempt 成功后的 post-call 协议错误退回 attempt 0。
+其中三类是已出现模式的复发：Writer recent 空正文已在 2026-08-20 修过，Writer/Reviewer 完整 attempt 身份分别在
+2026-08-21 与 2026-08-26 修过，side orphan 恢复也已在 POST/GET 收口；新增 Agent/访问路径复制了局部实现，却没有继承完整不变量。
+
+**根因修复**：章节 Repository 的复合 CAS 从 Writer 专名提升为通用 `transitionChapterState`，审核决策进入 REVISING 时在同一
+revision/git-ref fence 内把子状态归一化为 null。Reviewer Context 对空正文输出无伪段落的 `body_status=empty`，并以段落号 +
+字符 offset cursor 将超预算正文切成连续、无重叠、完整覆盖的多次 Gateway 调用；每片只允许引用本片可见 evidence range，服务
+合并全部输出、usage 与最终 completion 后才推进 USER_REVIEW。各 Agent 的 attempt 身份抽成共用类型，Director success 端口改为
+携带完整 `finalAttempt`，主/旁路 post-call 错误直接沿用。Side GET 与 DELETE 共用 `loadThreadWithOrphanRecovery`，统一执行 durable
+terminal → Valkey abandon CAS → 最终删除的顺序。可复用护栏同步写入 `known-issues.md`，避免以后按 Agent 或 HTTP method 再次漏接。
+
+**验证**：TypeScript typecheck 通过；Reviewer Context + Director side 定向 unit 2 files / 29 tests、Reviewer/章节决策/
+Director 与全套真 PostgreSQL/Gitea 20 files / 295 tests、Review/Director side API 定向 2 files / 22 tests 通过。500k 单段正文
+回归真实执行多次预算内调用，逐片字符范围首尾相接到第 500000 字，最终报告、全部 usage 与单一 task completion 一致；空正文成功
+生成可决策报告；第 2 attempt 的 NUL/protocol error 均回读到 call_id/attempt_no=2/retry_count=1。完整 `pnpm verify` 全绿，
+包含 35 份文档引用、裸 NUL、Prettier、TypeScript、ESLint 与 49 files / 590 tests，另有既有 1 file / 1 test skipped；
+`git diff --check` 通过。
+
+### 2026-08-27 | Reviewer 任务快照、合法输入与 down migration 复发缺陷收口
+
+**复核结论与复发根因**：本轮 review 的 7 条评论全部属实。500k 正文的串行 Gateway 最坏时长会越过 Reviewer 固定 15 分钟
+processing 窗口；空章结论只写在 prompt；每片重新选择 recent；非生产 mock 固定引用 P1；UTF-16 code unit 切片会拆代理对；
+Director 主/旁路都把纯空白当成功；0008/0009/0010 down 的子对象 `IF EXISTS` 都未保护缺失父表。其中合法空正文/完整切片再次命中
+AGENT-01，down DDL 再次命中 DB-06；Gateway 已有代理对保护、Director 两条 flow 已有相同 post-call 边界，却因调用方复制局部条件而
+没有复用完整不变量。根因不是七个独立 if 遗漏，而是任务级来源、语义输出与字符/DDL 边界分别只存在于 prompt 或单一实现点。
+
+**根因修复**：Reviewer processing 窗口提升到覆盖 500k 公共上限与两次 120s attempt 的 60 分钟。首次 provider 前把当前章
+revision/ref 与最近三章 ID/ref 写入 `agent.task_started(kind_version=2)`；所有 continuation 与 `failed_retryable` reclaim 只按该
+durable snapshot 读取旧 ref 并逐项校验，`review.report_created(kind_version=2).task_id` 提供 report→task→source snapshot 的确定
+关联。空章的 `must_revise/rewrite_chapter/[]` 改由 service 结合 slice metadata 强制验证。UTF-16 边界工具提升到 shared，Gateway 与
+Context 共用；预算连一个完整 code point 都容不下时明确报 budget exceeded。Reviewer mock 从当前消息的 `body_status` 与真实可见
+`[P<n>]` 生成输出。Director 主/旁路统一用 trim 后非空判定 protocol success。迁移侧不仅修评论点，还审计并守卫 0001/0005/
+0008/0009/0010 所有 `DROP/CREATE TRIGGER ... ON parent`；0010 在父表缺失时不再遗留恢复函数，runner 对四份增量 down 真空跑。
+
+**验证证据**：Reviewer Context/Reviewer mock/Director side/Gateway 定向 4 files / 46 tests 通过；完整真 PostgreSQL/Gitea/Valkey
+20 files / 299 tests 通过，覆盖 recent 在 continuation 中重新发布、最终事务失败后的 same-key reclaim、空章错误结论和主线程
+空白回复；migration runner safe-empty、0008 up/down/up 与 0009/0010 up/down/up 均在隔离 PostgreSQL 通过。TypeScript typecheck
+通过，变更文件 ESLint 定向通过；完整 `pnpm verify` 的首次沙箱内运行按 ENV-12 在 `spawnSync git EPERM` fail closed，沙箱外首轮
+lint 捕获 4 个实现风格问题、次轮 typecheck 捕获 2 处 unchecked index 表达，均修正根因后最终全绿：35 份文档引用、裸 NUL、
+Prettier、TypeScript、ESLint 与 50 files / 594 tests 通过，另有既有 1 file / 1 test skipped；`git diff --check` 通过。

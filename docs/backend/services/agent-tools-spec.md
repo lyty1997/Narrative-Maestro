@@ -103,7 +103,7 @@ type AgentType = 'director' | 'writer' | 'reviewer' | 'graphbuilder' | 'stylist'
 
 interface AgentToolboxRequest {
   readonly agent: AgentType;
-  readonly task_kind: string;
+  readonly task_kind: TaskKind;
   readonly project_id: string;
   readonly task_id: string;
 }
@@ -126,6 +126,20 @@ interface AgentToolbox {
 
 - **`(agent, task_kind) → {L1, L2}` 基础映射**：是**编译期静态注册表**（代码内常量，随 spec 演进，不可运行时改写），保证默认权限可审计、可 diff。
 - **`project_config`（项目级启停 / 模型覆盖 / 优先级）**：从 PG 表 `extension_agent_configs` 读取（见 `../data/data-model.md`），它只能**收窄**静态表授予的权限（启用 / 禁用某扩展、限定其扩展点与模型），**不能扩权**——项目配置打不开静态表里没注册的工具。两者关系是"静态表定义可能的最大集，项目配置在其内做减法"。
+
+L2 表描述的是每个 Agent 的**最大能力命名空间**，不是该 Agent 每个 task 都自动拿到全集；静态注册表可以按
+`task_kind` 继续收窄。M1 的 `director_inspiration` 固定只发放 L1，`agent_tools` 为空，尤其不得出现
+`workflow.transition` / `user_decision.apply`。用户确认推进由独立的 `project.stage.advance` application service
+处理，不是 Agent tool call；模型即使输出同名工具请求也必须被 Tool Registry 拒绝。
+
+`director_side_query` 同样 `agent_tools` 为空，并在 L1 / Context facade 内继续收窄为只读能力：允许统一 LLM 调用、
+上下文请求、证据解析、任务日志与 tool result 审计；禁止业务写入、Agent 调度、用户决策应用和 side-of-side。继承自
+主线程的历史 tool call / result 只是 reference context，不能被 Runtime 当作待执行动作恢复。
+
+#137 的 M1 后端切片只接“Context 固定快照 → 单次 Gateway 问答”，不把上述 L1 名称直接转换成 provider function tools；
+因此 provider 即使输出 `workflow.transition` 等 tool-call 形状也只会成为待安全检查的文本。后续接入
+`resolveEvidence()` 时必须另行提供 typed read-only facade，并继续证明其执行器没有 conversation/project/Brief/L2 写
+capability；不得为了“检索”把 L3 raw DB/Git/AGE 工具发给模型。
 
 ### 4.1 Agent Runtime 自驱循环授权
 
