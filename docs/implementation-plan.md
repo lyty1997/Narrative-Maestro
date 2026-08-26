@@ -330,9 +330,9 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   DoD：mock 单章全链跑通；客户端断开只 detach，后台继续续租 / 计量 / 落盘；正常终态主动 release，进程崩溃才由 TTL 回收；失败 / 取消收敛为 DRAFTING.paused；新 key 仅在租约确已消失且 Gitea file ref 仍等于 PG git_ref 时审计并恢复 orphan streaming，外部已前进则不改状态；Writer 自动 commit 前通过 L3 内容扫描，并以 expected base git ref 防迟到旧持有者覆盖；Gitea 已成功而 PG 结果不明时，只按持久化 task identity + commit trailer + content hash + usage 证据恢复；同 key processing 与不同 key 租约争用分别返回幂等冲突 / 423，成功 replay 只发 terminal 短 SSE；EventStore 记 `chapter.status_changed / llm.stream_completed / chapter.generated` 或阶段化失败事件。
   风险：M1 不持久化 chunk、不做 sequence 续传或用户主动 pause/resume；刷新后读取 durable 状态，paused 只启动新任务重试。
 
-- [→] **M1.B.05** Reviewer textual 单轮（Codex / 2026-08-25 起 / 2 PD）
+- [x] **M1.B.05** Reviewer textual 单轮（2026-08-26 / 2 PD）
   描述：仅 textual 3 维（style / character_behavior / consistency_textual）；内部报告保留 paragraph evidence refs 与被审核的 chapter revision / git ref，HTTP 只返回确定性映射后的 summary，不跑 structural 6 维。
-  依赖：M1.A.12 / M1.B.01；#131 契约、#133 `review_reports` 数据地基、#130 Reviewer textual 与 #135 用户审核决策 API 均已进入 `dev`，Reviewer → 当前报告 → 显式用户决策的最短真实 PostgreSQL 链已纳入回归。M1.B.05 父节点仍按全部后代状态与父级关闭证据单独验收。
+  依赖：M1.A.12 / M1.B.01；#131 契约、#133 `review_reports` 数据地基与 #135 用户审核决策 API 均已关闭，#130 已完成 Reviewer → 当前报告 → 显式用户决策的最短真实 PostgreSQL 链并通过目标分支 CI。M1.B.05 子树据此闭环；#127 Track B tracker 仍须独立验收跨 Agent 最短链与最终跨节点证据。
   DoD：审核成功同事务写 `review_reports`、`review.report_created`、`llm.stream_completed`、`agent.task_completed` 与 `chapter.status_changed(REVIEWING→USER_REVIEW)`；任何 conclusion 都不直达终态。用户另通过显式、幂等、校验当前 revision + report 身份的决策入口进入 `APPROVED / REVISING / BLOCKED`，并写 `review.user_decided` / `chapter.status_changed`，APPROVED 专属写 `chapter.approved`。
   风险：Reviewer conclusion / severity 仅是报告建议；unknown internal 枚举 fail closed，禁止默认映射。Director 文本、`auto_advance` 与 replay 均不能替代用户授权。
 

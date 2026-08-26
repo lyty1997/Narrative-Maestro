@@ -4097,3 +4097,28 @@ chapter.status_changed → chapter.approved`；Reviewer / user actor 分界、de
 通过；`pnpm verify` 通过文档引用、裸 NUL、Prettier、TypeScript、ESLint 与 49 files / 587 tests，另有既有 1 file / 1 test
 skipped。#135 的三终态、报告事实不改写、幂等/并发/隔离/stale/共享锁与事务回滚证据保持全绿；目标分支提交与 CI 链接归档到
 Issue 关闭评论。关闭 #135 不自动关闭父 #130，后者仍须按父节点口径独立验收与归档。
+
+### 2026-08-26 | #130 Reviewer textual 父节点完整闭环
+
+**父子树与范围结论**：#131 已完成 Reviewer / 用户决策状态所有权、internal→wire 映射与事件 ABI 收口，#133 已完成
+`review_reports` migration、Repository、RLS、索引与删除守护，#135 已完成显式用户决策三终态；三个原生子 Issue 均已独立关闭。
+Reviewer 基线 `87e0ddc`、语义/审计收口 `69b5e7d` / `d3dec69`、用户决策 `2924288` 与跨服务证据 `0007ca4` 均已进入
+`dev`。#130 只交付 M1 textual 三维，不把 structural 六维、图谱/pending、Director 转译、前端 UI 或真实 provider 放量伪装成
+本节点完成。
+
+**Reviewer 纵切证据**：真实 Context Source 按请求的 `chapter_revision + git_ref` 读取同一正文快照，确定性装配当前章段落、最近章节
+与 unavailable 信号；Provider 输出经 strict schema、textual dimension、paragraph evidence 与报告级语义规则 fail closed。四种内部
+conclusion 均只执行 `REVIEWING → USER_REVIEW`，成功事务原子写报告、usage 聚合、`review.report_created`、
+`llm.stream_completed`、`agent.task_completed` 与章节状态事件；HTTP 仅返回共享 schema 校验后的摘要。
+
+**失败与跨子任务证据**：revision/ref/status/tenant 漂移、quota、Gateway、内容过滤、畸形 JSON、未知枚举、证据越界、报告语义矛盾
+及最终事务故障均有稳定错误与无伪成功审计；same-key replay 不重复 provider、usage、报告、事件或迁移。父级最短链在同一真实
+PostgreSQL 状态上直接把 Reviewer 生成的 report 交给用户决策：`REVIEWING rev7 → USER_REVIEW rev8 → APPROVED rev9`；误用报告
+内旧 revision 时 conflict trace 零事件，改用当前 revision 后五事件链、actor、cause 与 report identity 完整可回读，且报告建议不被
+用户终态改写。
+
+**最终验收**：Reviewer Context / domain / API 定向 3 files / 32 tests、Reviewer 真 PostgreSQL 1 file / 24 tests、完整
+`pnpm test:db` 19 files / 289 tests 通过；`pnpm verify` 通过文档引用、裸 NUL、Prettier、TypeScript、ESLint 与 49 files /
+587 tests，另有既有 1 file / 1 test skipped。代码基线 `0007ca4` 的 CI run `32943613674` 三个必需 job 全部
+`completed / success`，包含 app build、迁移往返、Valkey、PG integration 与 runtime smoke；父级文档提交对应 CI 与 Issue 链接归档
+于 #130 关闭评论。M1.B.05 据此标为 `[x]`，但不会连带关闭仍有其他未完成分支的上级 #127 tracker。
