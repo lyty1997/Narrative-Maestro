@@ -196,6 +196,24 @@ export const DirectorSideThreadResourceSchema = z
         message: "旁路线程 status 必须在且仅在 active_turn 存在时为 running"
       });
     }
+    const activeClientMessageId = thread.active_turn?.client_message_id;
+    if (
+      activeClientMessageId !== undefined &&
+      thread.messages.some((message) => message.id === activeClientMessageId)
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["active_turn", "client_message_id"],
+        message: "旁路 active turn 的 client_message_id 不得与已成功消息重复"
+      });
+    }
+    if (!(Date.parse(thread.expires_at) > Date.parse(thread.created_at))) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["expires_at"],
+        message: "旁路线程 expires_at 必须晚于 created_at"
+      });
+    }
     if (thread.messages.length !== thread.revision * 2) {
       ctx.addIssue({
         code: "custom",

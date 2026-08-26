@@ -4056,3 +4056,25 @@ Reviewer Gateway success result 与失败证据现在共同携带完整 `finalAt
 通过；`pnpm verify` 全绿，含 35 份文档引用、NUL、Prettier、TypeScript、ESLint 与 49 files / 587 tests，另有既有
 1 file / 1 test skipped；API production typecheck build 与 `git diff --check` 通过。首次沙箱内 DB/Gitea 连接及 `check:nul`
 分别因 localhost / `spawnSync git` EPERM 无法执行，按失败处理规则在获准环境完整复跑后取得上述绿色结果。当前修复尚未提交。
+
+### 2026-08-26 | Director side 身份、DTO 与主 Director LLM 终态复核
+
+**复核结论**：review 的 3 条评论均属实，无误报。旁路 Store 只在 operation ledger 查
+`client_message_id`，客户端复用既有 Director message ID 时会被当成全新 operation；publish Lua 随后先提交重复 ID，再由
+`messagesForSuccess` 读到旧 Director 消息并在提交后抛错。共享 `DirectorSideThreadResourceSchema` 又只实现了已记录五项不变量
+中的 status/pair/revision 三项，仍接受 active client ID 与成功消息重叠及非正生命周期。主 Director 在
+`PostgresTextSchema` 前设置 completion evidence，使含 NUL 的 `llm.provider_protocol_error` 被失败收敛器写成
+`llm.stream_completed` 而不是 `llm.error_occurred`。
+
+**根因与反复变更判断**：历史上的 publish 回包歧义、孤儿租约、freeze 审计分别覆盖不同 crash window，并非同一补丁反复失效；
+但本轮两项旁路缺陷确属不变量落实不完整。初版只围绕 operation 幂等场景测试 ID，未把 operation 与成功 message 视为同一 ID
+命名空间；后续 wire 修复又只补了 review 当时命中的 status，不曾按真相源的五项清单逐项验收。NUL 问题则源于把“provider
+Promise 已 resolve”混同为“逻辑流成功”，此前测试也把这一错误分类固化为预期。修复把消息 ID 冲突检查下沉到只读 inspect 及
+freeze/begin 两个原子写入口，拒绝后同时核验 transcript、revision 与 active turn 未变；共享 schema 一次补齐剩余两项不变量并
+用带时区的等价时刻防止字符串比较。主 Director 只在 PostgreSQL text 边界通过后构造 completion evidence，provider 协议错误
+因此稳定选择 error terminal，输出安全等合法 provider 完成后的业务拒绝语义保持不变。
+
+**本地验收证据**：共享 DTO 定向 1 file / 5 tests、真实 Valkey 3 files / 19 tests、完整 PostgreSQL/Gitea 19 files /
+288 tests 通过；`pnpm verify` 全绿，包含 35 份文档引用、裸 NUL、Prettier、TypeScript、ESLint 与 49 files / 587 tests，
+另有既有 1 file / 1 test skipped。沙箱内首次 `check:nul` 因已知 `spawnSync git EPERM` 无法读取 Git 索引，按失败处理规则在
+获准环境重跑全量门禁后通过。当前修复尚未提交或推送。

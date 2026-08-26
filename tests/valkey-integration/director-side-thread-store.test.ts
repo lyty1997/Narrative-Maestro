@@ -108,7 +108,7 @@ describe("真实 Valkey：Director side thread store", () => {
     await store.closeThread({ ...f.identity, now: minutesAfter(f.create.now, 1) });
   });
 
-  it("同一 logical message 只执行一次，publish 原子提交并精确幂等重放旧 pair", async () => {
+  it("同一 logical message 只执行一次，精确重放旧 pair 且拒绝复用成功消息 ID", async () => {
     const f = fixture();
     const created = await store.create(f.create);
     if (created.kind !== "created") throw new Error("fixture create 应成功");
@@ -200,6 +200,46 @@ describe("真实 Valkey：Director side thread store", () => {
       thread: { revision: 1 },
       userMessage: { id: clientMessageId, sequence: 1 },
       assistantMessage: { id: directorMessageId, sequence: 2 }
+    });
+    const collidingRequestHash = "f".repeat(64);
+    await expect(
+      store.inspectOperation({
+        ...f.identity,
+        clientMessageId: directorMessageId,
+        requestHash: collidingRequestHash
+      })
+    ).resolves.toEqual({ kind: "message_id_conflict" });
+    await expect(
+      store.freezeBlocked({
+        ...f.identity,
+        clientMessageId: directorMessageId,
+        requestHash: collidingRequestHash,
+        failure: { errorCode: "content_safety.blocked", params: { source: "chat_input" } },
+        now: minutesAfter(f.create.now, 1, 3),
+        hardExpiresAt: created.thread.hardExpiresAt
+      })
+    ).resolves.toEqual({ kind: "message_id_conflict" });
+    await expect(
+      store.beginAttempt({
+        ...f.identity,
+        clientMessageId: directorMessageId,
+        requestHash: collidingRequestHash,
+        content: "不得把旧 Director message ID 复用为 client ID。",
+        taskId: createUuidV7(),
+        directorMessageId: createUuidV7(),
+        ownerToken: createUuidV7(),
+        expectedRevision: 1,
+        now: minutesAfter(f.create.now, 1, 4),
+        hardExpiresAt: created.thread.hardExpiresAt
+      })
+    ).resolves.toEqual({ kind: "message_id_conflict" });
+    await expect(store.get(f.identity)).resolves.toMatchObject({
+      kind: "found",
+      thread: {
+        revision: 1,
+        activeTurn: null,
+        messages: [{ id: clientMessageId }, { id: directorMessageId }]
+      }
     });
 
     const nextClientMessageId = createUuidV7();

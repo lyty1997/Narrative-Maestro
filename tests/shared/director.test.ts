@@ -129,7 +129,7 @@ describe("Director wire schemas", () => {
     ).toBe(false);
   });
 
-  it("旁路资源只接受连续完整 pair，并强制 revision 与消息数一致", () => {
+  it("旁路资源强制运行态、完整 pair、revision、ID 隔离与正生命周期", () => {
     const pair = responseFixture();
     const resource = {
       id: IDS.decision,
@@ -156,6 +156,34 @@ describe("Director wire schemas", () => {
         }
       }).status
     ).toBe("running");
+    expect(
+      DirectorSideThreadResourceSchema.safeParse({
+        ...resource,
+        status: "running",
+        active_turn: {
+          client_message_id: IDS.directorMessage,
+          content: "复用已成功的 Director message ID",
+          task_id: IDS.task,
+          attempt_no: 1,
+          started_at: "2026-08-23T00:01:00.000Z"
+        }
+      }).success
+    ).toBe(false);
+    expect(
+      DirectorSideThreadResourceSchema.safeParse({
+        ...resource,
+        created_at: "2026-08-23T08:00:00.000+08:00"
+      }).success
+    ).toBe(true);
+    expect(
+      DirectorSideThreadResourceSchema.safeParse({ ...resource, expires_at: resource.created_at }).success
+    ).toBe(false);
+    expect(
+      DirectorSideThreadResourceSchema.safeParse({
+        ...resource,
+        expires_at: "2026-08-22T23:59:59.999Z"
+      }).success
+    ).toBe(false);
     expect(DirectorSideThreadResourceSchema.safeParse({ ...resource, status: "running" }).success).toBe(
       false
     );

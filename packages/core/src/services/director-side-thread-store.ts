@@ -597,7 +597,17 @@ local function encode_state(value)
 end
 `.trim();
 
+const MESSAGE_ID_EXISTS_LUA = `
+local function message_id_exists(messages, message_id)
+  for _, message in ipairs(messages) do
+    if message.id == message_id then return true end
+  end
+  return false
+end
+`.trim();
+
 const FREEZE_BLOCKED_SCRIPT = `${ENCODE_STATE_LUA}
+${MESSAGE_ID_EXISTS_LUA}
 local meta_raw = redis.call("GET", KEYS[1])
 local state_raw = redis.call("GET", KEYS[2])
 if not meta_raw or not state_raw then return {"NOT_FOUND"} end
@@ -611,6 +621,7 @@ for _, operation in ipairs(state.operations) do
     return {"OPERATION_EXISTS"}
   end
 end
+if message_id_exists(state.messages, ARGV[4]) then return {"MESSAGE_ID_CONFLICT"} end
 if state.active_turn ~= cjson.null then return {"TURN_IN_PROGRESS"} end
 if #state.operations >= ${String(DIRECTOR_SIDE_MAX_LOGICAL_MESSAGES)}
   or state.revision >= ${String(DIRECTOR_SIDE_MAX_PAIRS)} then return {"LIMIT_REACHED"} end
@@ -624,6 +635,7 @@ return {"FROZEN"}
 `.trim();
 
 const BEGIN_ATTEMPT_SCRIPT = `${ENCODE_STATE_LUA}
+${MESSAGE_ID_EXISTS_LUA}
 local meta_raw = redis.call("GET", KEYS[1])
 local state_raw = redis.call("GET", KEYS[2])
 if not meta_raw or not state_raw then return {"NOT_FOUND"} end
@@ -640,6 +652,9 @@ if found then
   if found.status == "processing" then return {"IDEMPOTENCY_IN_PROGRESS"} end
   if found.status == "succeeded" then return {"ALREADY_SUCCEEDED"} end
   if found.status == "failed_final" then return {"ALREADY_FAILED_FINAL"} end
+end
+if not found and message_id_exists(state.messages, ARGV[4]) then
+  return {"MESSAGE_ID_CONFLICT"}
 end
 if tostring(state.revision) ~= ARGV[10] then return {"TURN_IN_PROGRESS"} end
 if found then
@@ -1031,6 +1046,9 @@ export function createDirectorSideThreadStore(
       const parsedState = StoredStateSchema.parse(parseJson(parts[2] ?? "", "state"));
       const operation = operationFor(parsedState, input.clientMessageId);
       if (operation === undefined) {
+        if (thread.messages.some((message) => message.id === input.clientMessageId)) {
+          return { kind: "message_id_conflict" };
+        }
         if (thread.activeTurn !== null && (parts[3] ?? "") === "") {
           return { kind: "orphaned", thread, activeTurn: thread.activeTurn };
         }

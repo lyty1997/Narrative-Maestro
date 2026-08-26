@@ -1511,12 +1511,6 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
               null
             );
           }
-          const completionEvidence: DirectorGatewayCompletionEvidence = {
-            finalCallId: gatewayResult.finalCallId,
-            usageEventIds: gatewayResult.usageEventIds,
-            totalChunks: contentChunks.length
-          };
-          gatewayCompletion = completionEvidence;
           const postgresContent = PostgresTextSchema.safeParse(aggregatedContent);
           if (!postgresContent.success) {
             throw new DirectorGatewayError(
@@ -1528,6 +1522,12 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
               postgresContent.error
             );
           }
+          const completionEvidence: DirectorGatewayCompletionEvidence = {
+            finalCallId: gatewayResult.finalCallId,
+            usageEventIds: gatewayResult.usageEventIds,
+            totalChunks: contentChunks.length
+          };
+          gatewayCompletion = completionEvidence;
 
           const outputSafety = parseContentSafetyResult(
             await deps.contentSafetyService.check(aggregatedContent, "inspiration", {

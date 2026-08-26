@@ -768,7 +768,7 @@ describe("DirectorService（真 PG）", () => {
     if (anchor === undefined) throw new Error("provider 边界拒绝后 user anchor 应保留");
     expect(await readTaskEventKinds(seed, anchor.taskId)).toEqual([
       "agent.task_failed",
-      "llm.stream_completed",
+      "llm.error_occurred",
       "agent.task_started"
     ]);
 
