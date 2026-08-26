@@ -93,6 +93,11 @@ interface AssembleRequest {
   task_kind: TaskKind;                  // Layer C 任务边界标识（一次 Agent 任务 = 一个 task_id 生命周期）
   assembly_template?: AssemblyTemplate; // Layer A 装配模板；缺省时与 task_kind 同形
   chapter_id?: string;
+  chapter_revision?: number;            // Writer/Reviewer 当前章节主 revision 快照
+  git_ref?: string;                     // Reviewer 当前审核正文 ref
+  reviewer_textual_cursor?: { paragraph_no: number; char_offset: number };
+  reviewer_recent_chapter_refs?: Array<{ chapter_id: string; git_ref: string }>;
+                                        // 仅 Reviewer service 从 task_started v2 恢复后传入；不得由 wire 指定
   rule_id?: string;                     // Writer M1 调用时必填：调用方已断言归属的 active Rule
   rule_revision?: number;               // Writer M1 与 rule_id 同时必填；最终 streaming CAS 会复核装配快照
   pending_patch_id?: string;            // Reviewer structural 装配时传入，联合 pending 装配
@@ -193,6 +198,20 @@ interface AssembledContext {
           base_git_ref: string | null;
         }
       | {
+          kind: 'reviewer_textual';
+          chapter_revision: number;
+          git_ref: string;
+          recent_chapter_refs: Array<{ chapter_id: string; git_ref: string }>;
+          evidence_paragraph_counts: Record<string, number>;
+          evidence_paragraph_ranges: Record<string, Array<[number, number]>>;
+          current_chapter_slice: {
+            total_paragraphs: number;
+            first_paragraph: number | null;
+            last_paragraph: number | null;
+            next_cursor: { paragraph_no: number; char_offset: number } | null;
+          };
+        }
+      | {
           kind: 'director_inspiration';
           conversation_id: string;
           anchor_message_id: string;
@@ -277,6 +296,12 @@ type AgentStopReason =
 6. Director 拿到 ReviewReport，若需要独立核验，**另开任务** `assemble(tenantContext, { agent: 'director', task_kind: 'director_verify', ... })`，并按需调 `resolveEvidence(refs)` + `computeMetrics(...)`
 
 **两轮装配的 budget 独立计**：第 1 轮 textual 不复用第 2 轮的预算；Reviewer 两轮各自走独立 LLM 调用（详见 §5.3.3）。
+
+**Reviewer 任务级来源冻结**：服务端在首次 provider 调用前选定最近三章，并把当前章 revision/ref 与最近章
+`chapter_id/git_ref` 写入 `agent.task_started(kind_version=2)`。当前章超预算产生的所有 continuation 以及
+`failed_retryable` reclaim 都必须从该 durable snapshot 恢复 `reviewer_recent_chapter_refs`，按冻结 ref 读取 Gitea；不得重新
+执行“最近章节”选择查询。`metadata.source_snapshot` 必须原样回传并由 Reviewer service 逐项校验。这样最近章在任务期间重新发布
+只影响下一任务，不会让同一报告混合多个证据基线。
 
 ---
 

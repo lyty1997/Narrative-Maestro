@@ -45,13 +45,21 @@ import {
 import type { IdempotencyBeginResult } from "../repositories/idempotency-repository.ts";
 import { makeChapterConflictError } from "./chapter-conflict.ts";
 import type { ChapterConflictCurrentMapper } from "./chapter-conflict.ts";
-import type { AssembledContext, ContextOrchestrator, ReviewerTextualCursor } from "./context-orchestrator.ts";
+import type {
+  AssembledContext,
+  ContextOrchestrator,
+  ReviewerRecentChapterRef,
+  ReviewerTextualCursor
+} from "./context-orchestrator.ts";
 import { BudgetExceededError, ContextSourceContractError } from "./context-orchestrator.ts";
 import { computeRequestHash } from "./request-hash.ts";
 import type { GatewayAttemptEvidence } from "./llm-gateway-evidence.ts";
 
 const REVIEWER_TASK_KIND = "chapter_review" as const;
-const REVIEWER_IDEMPOTENCY_TTL_MS = 15 * 60 * 1_000;
+// 公开正文上限 500k 字符约需 5 个串行切片；每个 Gateway 调用最坏含两次 120s attempt。
+// 60 分钟同时覆盖 Gitea/PG/配额开销，避免仍在执行的任务被 processing 超时错误 reclaim。
+const REVIEWER_IDEMPOTENCY_TTL_MS = 60 * 60 * 1_000;
+const REVIEWER_RECENT_CHAPTER_LIMIT = 3;
 const REVIEWER_TASK_LIFECYCLE_KINDS = [
   "agent.task_started",
   "agent.task_completed",
@@ -115,13 +123,30 @@ export const ReviewerTextualOutputSchema = z
 
 export type ReviewerTextualOutput = z.infer<typeof ReviewerTextualOutputSchema>;
 
-const AgentTaskStartedPayloadSchema = z
+const ReviewerRecentChapterRefSchema = z
+  .object({
+    chapter_id: UuidSchema,
+    git_ref: PostgresTextSchema.min(7).max(64)
+  })
+  .strict();
+const ReviewerTaskSourceSnapshotSchema = z
+  .object({
+    chapter_id: UuidSchema,
+    chapter_revision: PositivePgIntegerSchema,
+    git_ref: PostgresTextSchema.min(7).max(64),
+    recent_chapters: z.array(ReviewerRecentChapterRefSchema).max(REVIEWER_RECENT_CHAPTER_LIMIT)
+  })
+  .strict();
+const AgentTaskStartedV1PayloadSchema = z
   .object({
     task_id: UuidSchema,
     agent_type: z.literal("reviewer"),
     task_kind: z.literal(REVIEWER_TASK_KIND)
   })
   .strict();
+const AgentTaskStartedV2PayloadSchema = AgentTaskStartedV1PayloadSchema.extend({
+  source_snapshot: ReviewerTaskSourceSnapshotSchema
+}).strict();
 const AgentTaskCompletedPayloadSchema = z
   .object({ task_id: UuidSchema, duration_ms: z.number().int().nonnegative() })
   .strict();
@@ -293,6 +318,19 @@ function sameIds(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((id, index) => id === right[index]);
 }
 
+function sameRecentChapterRefs(
+  left: readonly Readonly<ReviewerRecentChapterRef>[],
+  right: readonly Readonly<ReviewerRecentChapterRef>[]
+): boolean {
+  return (
+    left.length === right.length &&
+    left.every((recent, index) => {
+      const compared = right.at(index);
+      return recent.chapterId === compared?.chapterId && recent.gitRef === compared.gitRef;
+    })
+  );
+}
+
 // AbortSignal 可在任意 await 窗口异步翻转；函数读取避免较早的 false 被控制流错误沿用。
 function isExecutionAborted(signal: AbortSignal): boolean {
   return signal.aborted;
@@ -306,6 +344,23 @@ function validateLifecycleEvent<T extends { readonly task_id: string }>(
 ): void {
   const parsed = schema.safeParse(event.payload);
   if (event.kind !== kind || !parsed.success || parsed.data.task_id !== taskId) {
+    throw new IdempotencyCommittedResultMismatchError("chapter.review", taskId, "task_lifecycle_payload");
+  }
+}
+
+function validateTaskStartedEvent(event: Readonly<EventStoreRecord>, taskId: UUIDv7): void {
+  const parsed =
+    event.kindVersion === 1
+      ? AgentTaskStartedV1PayloadSchema.safeParse(event.payload)
+      : event.kindVersion === 2
+        ? AgentTaskStartedV2PayloadSchema.safeParse(event.payload)
+        : null;
+  if (
+    event.kind !== "agent.task_started" ||
+    parsed === null ||
+    !parsed.success ||
+    parsed.data.task_id !== taskId
+  ) {
     throw new IdempotencyCommittedResultMismatchError("chapter.review", taskId, "task_lifecycle_payload");
   }
 }
@@ -335,7 +390,7 @@ async function readTaskLifecycle(
   for (const event of events) {
     switch (event.kind) {
       case "agent.task_started":
-        validateLifecycleEvent(event, "agent.task_started", AgentTaskStartedPayloadSchema, taskId);
+        validateTaskStartedEvent(event, taskId);
         started.push(event);
         break;
       case "agent.task_completed":
@@ -549,7 +604,9 @@ async function ensureTaskStarted(input: {
   readonly requestContext: Readonly<RequestContext>;
   readonly projectId: ProjectId;
   readonly taskId: UUIDv7;
-}): Promise<void> {
+  readonly chapter: Readonly<ChapterRecord>;
+  readonly command: Readonly<ReviewChapterCommand>;
+}): Promise<readonly ReviewerRecentChapterRef[]> {
   const { started, completed, failed } = await readTaskLifecycle(input.tx, input.taskId);
   if (started.length > 1 || completed.length !== 0 || failed.length !== 0) {
     throw new IdempotencyCommittedResultMismatchError(
@@ -558,23 +615,78 @@ async function ensureTaskStarted(input: {
       "task_lifecycle_cardinality"
     );
   }
-  if (started.length === 1) return;
+  if (started.length === 1) {
+    const event = started[0];
+    const parsed = AgentTaskStartedV2PayloadSchema.safeParse(event?.payload);
+    if (
+      event?.kindVersion !== 2 ||
+      !parsed.success ||
+      event.tenantId !== input.ctx.tenantId ||
+      event.projectId !== input.projectId ||
+      event.actorType !== "reviewer" ||
+      event.actorId !== input.ctx.userId ||
+      event.entityRef.kind !== "agent_task" ||
+      event.entityRef.id !== input.taskId ||
+      parsed.data.source_snapshot.chapter_id !== input.command.chapterId ||
+      parsed.data.source_snapshot.chapter_revision !== input.command.chapterRevision ||
+      parsed.data.source_snapshot.git_ref !== input.command.gitRef
+    ) {
+      throw new IdempotencyCommittedResultMismatchError(
+        "chapter.review",
+        input.taskId,
+        "reviewer_source_snapshot"
+      );
+    }
+    return parsed.data.source_snapshot.recent_chapters.map((recent) => ({
+      chapterId: recent.chapter_id,
+      gitRef: recent.git_ref
+    }));
+  }
+
+  const recentChapters = await input.tx.chapters.findRecentPublishedBefore({
+    projectId: input.chapter.projectId,
+    volumeId: input.chapter.volumeId,
+    chapterNumber: input.chapter.chapterNumber,
+    limit: REVIEWER_RECENT_CHAPTER_LIMIT
+  });
+  const recentChapterRefs = recentChapters.map((recent): ReviewerRecentChapterRef => {
+    if (recent.gitRef === null) {
+      throw new ContextSourceContractError("Reviewer 最近章节查询返回 git_ref=null");
+    }
+    return { chapterId: recent.id, gitRef: recent.gitRef };
+  });
   await input.tx.eventStore.append({
     tenantId: input.ctx.tenantId,
     projectId: input.projectId,
     streamId: taskStreamId(input.taskId),
     kind: "agent.task_started",
+    kindVersion: 2,
     actorType: "reviewer",
     actorId: input.ctx.userId,
     entityRef: { kind: "agent_task", id: input.taskId },
-    payload: { task_id: input.taskId, agent_type: "reviewer", task_kind: REVIEWER_TASK_KIND },
+    payload: {
+      task_id: input.taskId,
+      agent_type: "reviewer",
+      task_kind: REVIEWER_TASK_KIND,
+      source_snapshot: {
+        chapter_id: input.command.chapterId,
+        chapter_revision: input.command.chapterRevision,
+        git_ref: input.command.gitRef,
+        recent_chapters: recentChapterRefs.map((recent) => ({
+          chapter_id: recent.chapterId,
+          git_ref: recent.gitRef
+        }))
+      }
+    },
     traceId: input.requestContext.traceId
   });
+  return recentChapterRefs;
 }
 
 function parseTextualOutput(
   content: string,
-  paragraphRanges: Readonly<Record<string, readonly (readonly [number, number])[]>>
+  paragraphRanges: Readonly<Record<string, readonly (readonly [number, number])[]>>,
+  emptyCurrentChapter: boolean
 ): ReviewerTextualOutput {
   let raw: unknown;
   try {
@@ -584,6 +696,16 @@ function parseTextualOutput(
   }
   const parsed = ReviewerTextualOutputSchema.safeParse(raw);
   if (!parsed.success) throw new ReviewerOutputValidationError(parsed.error);
+  if (
+    emptyCurrentChapter &&
+    (parsed.data.conclusion !== "must_revise" ||
+      parsed.data.overall_recommendation !== "rewrite_chapter" ||
+      parsed.data.issues.length !== 0)
+  ) {
+    throw new ReviewerOutputValidationError(
+      new Error("Reviewer 空正文结论必须为 must_revise/rewrite_chapter 且 issues 为空")
+    );
+  }
   for (const issue of parsed.data.issues) {
     for (const evidence of issue.evidence_refs) {
       const visibleRanges = paragraphRanges[evidence.chapter_id];
@@ -990,14 +1112,16 @@ export function createReviewerService(deps: Readonly<ReviewerServiceDeps>): Revi
         const usageRows = await tx.usage.listTaskUsage(operation.task_id, command.chapterId);
         validateUsageRows(usageRows, ctx, project.id, command.chapterId, operation.task_id);
         assertGatewayUsageCapacity(usageRows.length);
-        await ensureTaskStarted({
+        const recentChapterRefs = await ensureTaskStarted({
           tx,
           ctx,
           requestContext,
           projectId: project.id,
-          taskId: operation.task_id
+          taskId: operation.task_id,
+          chapter,
+          command
         });
-        return { projectId: project.id, meteredAttemptsUsed: usageRows.length };
+        return { projectId: project.id, meteredAttemptsUsed: usageRows.length, recentChapterRefs };
       });
       projectId = prepared.projectId;
       const reviewProjectId = prepared.projectId;
@@ -1039,6 +1163,7 @@ export function createReviewerService(deps: Readonly<ReviewerServiceDeps>): Revi
               chapterId: command.chapterId,
               chapterRevision: command.chapterRevision,
               gitRef: command.gitRef,
+              reviewerRecentChapterRefs: prepared.recentChapterRefs,
               inputBudgetTokens: plan.inputBudgetTokens,
               taskId: operation.task_id,
               ...(reviewerCursor === undefined ? {} : { reviewerTextualCursor: reviewerCursor })
@@ -1054,6 +1179,7 @@ export function createReviewerService(deps: Readonly<ReviewerServiceDeps>): Revi
           sourceSnapshot.kind !== "reviewer_textual" ||
           sourceSnapshot.chapterRevision !== command.chapterRevision ||
           sourceSnapshot.gitRef !== command.gitRef ||
+          !sameRecentChapterRefs(sourceSnapshot.recentChapterRefs, prepared.recentChapterRefs) ||
           assembled.metadata.taskId !== operation.task_id
         ) {
           throw new ContextSourceContractError("Reviewer Context snapshot 与审核命令不一致");
@@ -1115,7 +1241,13 @@ export function createReviewerService(deps: Readonly<ReviewerServiceDeps>): Revi
             sliceGatewayResult.finalAttempt
           );
         }
-        sliceOutputs.push(parseTextualOutput(aggregate, sourceSnapshot.evidenceParagraphRanges));
+        sliceOutputs.push(
+          parseTextualOutput(
+            aggregate,
+            sourceSnapshot.evidenceParagraphRanges,
+            sourceSnapshot.currentChapterSlice.totalParagraphs === 0
+          )
+        );
         meteredAttemptsUsed += sliceGatewayResult.usageEventIds.length;
         gatewayResult = sliceGatewayResult;
         const nextCursor = sourceSnapshot.currentChapterSlice.nextCursor;
@@ -1205,10 +1337,12 @@ export function createReviewerService(deps: Readonly<ReviewerServiceDeps>): Revi
           tenantId: ctx.tenantId,
           projectId: reviewProjectId,
           kind: "review.report_created",
+          kindVersion: 2,
           actorType: "reviewer",
           actorId: ctx.userId,
           entityRef: { kind: "chapter", id: command.chapterId },
           payload: {
+            task_id: operation.task_id,
             report_id: report.id,
             chapter_id: command.chapterId,
             reviewed_chapter_revision: command.chapterRevision,

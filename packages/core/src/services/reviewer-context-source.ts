@@ -5,14 +5,17 @@
  */
 
 import type { WithTenantTransaction } from "../db/transaction.ts";
+import type { ChapterRecord } from "../domain/records.ts";
 import { DomainError } from "../errors.ts";
 import { makeChapterConflictError } from "./chapter-conflict.ts";
 import type { ChapterConflictCurrentMapper } from "./chapter-conflict.ts";
 import { buildChapterFilePath } from "./chapter-service-support.ts";
-import type { ReviewerChapterSource, ReviewerContextSourcePort } from "./context-orchestrator.ts";
+import {
+  ContextSourceContractError,
+  type ReviewerChapterSource,
+  type ReviewerContextSourcePort
+} from "./context-orchestrator.ts";
 import type { GitContentStore } from "./git-content-store.ts";
-
-const RECENT_CHAPTER_LIMIT = 3;
 
 export interface ReviewerContextSourceDeps {
   readonly withTenantTransaction: WithTenantTransaction;
@@ -21,8 +24,8 @@ export interface ReviewerContextSourceDeps {
 }
 
 /**
- * PG 事务只冻结可见资源与 ref；Gitea 读取在事务提交后执行，避免外部网络占用数据库连接。
- * expected revision/ref 在读取正文前校验，因此快照漂移不会产生 provider 调用或 usage。
+ * Reviewer service 已把最近章 ID/ref 冻结进 task_started；本端口只在 PG 中复核身份，再按冻结 ref 读 Gitea。
+ * Gitea 读取在事务提交后执行，避免外部网络占用数据库连接；当前章 revision/ref 漂移会在 provider 前失败。
  */
 export function createReviewerContextSource(
   deps: Readonly<ReviewerContextSourceDeps>
@@ -66,12 +69,26 @@ export function createReviewerContextSource(
               }
             });
           }
-          const recent = await tx.chapters.findRecentPublishedBefore({
-            projectId: chapter.projectId,
-            volumeId: chapter.volumeId,
-            chapterNumber: chapter.chapterNumber,
-            limit: RECENT_CHAPTER_LIMIT
-          });
+          const seenRecentIds = new Set<string>();
+          const recent: ChapterRecord[] = [];
+          for (const frozen of input.recentChapterRefs) {
+            if (seenRecentIds.has(frozen.chapterId)) {
+              throw new ContextSourceContractError("Reviewer 冻结的最近章节集合含重复 ID");
+            }
+            seenRecentIds.add(frozen.chapterId);
+            const selected = await tx.chapters.findChapterById(frozen.chapterId);
+            if (
+              selected === null ||
+              selected.id === chapter.id ||
+              selected.projectId !== chapter.projectId ||
+              selected.volumeId !== chapter.volumeId ||
+              selected.chapterNumber < 1 ||
+              selected.chapterNumber >= chapter.chapterNumber
+            ) {
+              throw new ContextSourceContractError("Reviewer 冻结的最近章节身份已损坏");
+            }
+            recent.push({ ...selected, gitRef: frozen.gitRef });
+          }
           return { project, chapter, recent };
         },
         options?.statementTimeoutMs === undefined

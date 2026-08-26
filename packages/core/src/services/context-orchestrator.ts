@@ -4,7 +4,7 @@
  * 文件摘要：实现 Writer、Reviewer 与 Director M1 的确定性上下文装配、预算裁剪与来源快照契约。
  */
 
-import { createUuidV7 } from "@narrative-maestro/shared";
+import { adjustUtf16SliceEnd, createUuidV7 } from "@narrative-maestro/shared";
 import type { AgentType, LlmMessage, TaskKind, UUIDv7 } from "@narrative-maestro/shared";
 
 import type {
@@ -130,6 +130,11 @@ export interface ReviewerTextualCursor {
   readonly charOffset: number;
 }
 
+export interface ReviewerRecentChapterRef {
+  readonly chapterId: ChapterId;
+  readonly gitRef: string;
+}
+
 export interface AssembleRequest {
   readonly projectId: ProjectId;
   readonly agent: AgentType;
@@ -146,6 +151,7 @@ export interface AssembleRequest {
   readonly sideThreadRevision?: number;
   readonly sideClientMessageId?: ConversationMessageId;
   readonly reviewerTextualCursor?: ReviewerTextualCursor;
+  readonly reviewerRecentChapterRefs?: readonly ReviewerRecentChapterRef[];
   readonly inputBudgetTokens: number;
   readonly taskId?: UUIDv7;
 }
@@ -168,6 +174,7 @@ export interface AssembledContext {
           readonly kind: "reviewer_textual";
           readonly chapterRevision: number;
           readonly gitRef: string;
+          readonly recentChapterRefs: readonly ReviewerRecentChapterRef[];
           readonly evidenceParagraphCounts: Readonly<Record<string, number>>;
           readonly evidenceParagraphRanges: Readonly<Record<string, readonly (readonly [number, number])[]>>;
           readonly currentChapterSlice: {
@@ -276,6 +283,7 @@ export interface ReviewerContextSourcePort {
       readonly chapterId: ChapterId;
       readonly chapterRevision: number;
       readonly gitRef: string;
+      readonly recentChapterRefs: readonly ReviewerRecentChapterRef[];
     },
     options?: Readonly<ContextAssemblyOptions>
   ): Promise<ReviewerTextualContextSources>;
@@ -819,8 +827,18 @@ function reviewerCurrentChapterItem(input: {
       ]);
       throw new BudgetExceededError(inputBudgetTokens, requiredTokens);
     }
-    selected.push({ paragraphNo, line: lineFor(low) });
-    charOffset += low;
+    const safeLength = adjustUtf16SliceEnd(remaining, low);
+    if (safeLength === 0) {
+      if (selected.length > 0) break;
+      const firstCodePointLength = (remaining.codePointAt(0) ?? 0) > 0xffff ? 2 : 1;
+      const requiredTokens = estimateLlmMessagesTokens([
+        systemMessage,
+        { role: "user", content: [...baseLines, lineFor(firstCodePointLength)].join("\n") }
+      ]);
+      throw new BudgetExceededError(inputBudgetTokens, requiredTokens);
+    }
+    selected.push({ paragraphNo, line: lineFor(safeLength) });
+    charOffset += safeLength;
     if (charOffset >= paragraph.length) {
       paragraphNo += 1;
       charOffset = 0;
@@ -849,12 +867,13 @@ function validateReviewerTextualSources(input: {
   readonly chapterId: ChapterId;
   readonly chapterRevision: number;
   readonly gitRef: string;
+  readonly recentChapterRefs: readonly ReviewerRecentChapterRef[];
 }): {
   readonly chapter: ChapterRecord;
   readonly currentChapter: ReviewerChapterSource;
   readonly recentChapters: readonly ReviewerChapterSource[];
 } {
-  const { sources, projectId, chapterId, chapterRevision, gitRef } = input;
+  const { sources, projectId, chapterId, chapterRevision, gitRef, recentChapterRefs } = input;
   const project = sources.project;
   const chapter = sources.chapter;
   const current = sources.currentChapter;
@@ -882,7 +901,14 @@ function validateReviewerTextualSources(input: {
   const seenIds = new Set<string>();
   const seenNumbers = new Set<number>();
   const recent: ReviewerChapterSource[] = [];
-  for (const source of sources.recentChapters) {
+  if (sources.recentChapters.length !== recentChapterRefs.length) {
+    throw new ContextSourceContractError("Reviewer 最近章节来源没有兑现任务冻结集合");
+  }
+  for (const [index, source] of sources.recentChapters.entries()) {
+    const frozen = recentChapterRefs.at(index);
+    if (source.chapterId !== frozen?.chapterId || source.gitRef !== frozen.gitRef) {
+      throw new ContextSourceContractError("Reviewer 最近章节来源没有兑现任务冻结 ref");
+    }
     if (seenIds.has(source.chapterId) || seenNumbers.has(source.chapterNumber)) {
       throw new ContextSourceContractError("Reviewer recentChapters 含重复章节");
     }
@@ -912,6 +938,7 @@ function validateReviewerTextualSources(input: {
 function assembleReviewerTextualContext(input: {
   readonly request: Readonly<AssembleRequest>;
   readonly validated: ReturnType<typeof validateReviewerTextualSources>;
+  readonly recentChapterRefs: readonly ReviewerRecentChapterRef[];
   readonly createTaskId: () => UUIDv7;
 }): AssembledContext {
   const { request, validated } = input;
@@ -1038,6 +1065,7 @@ function assembleReviewerTextualContext(input: {
         kind: "reviewer_textual",
         chapterRevision: validated.chapter.revision,
         gitRef: validated.currentChapter.gitRef,
+        recentChapterRefs: input.recentChapterRefs,
         evidenceParagraphCounts,
         evidenceParagraphRanges,
         currentChapterSlice
@@ -1056,6 +1084,7 @@ function assembleReviewerTextualContext(input: {
           itemsIncluded,
           itemsDropped: dropped,
           itemsUnavailable: unavailable,
+          recentChapterRefs: input.recentChapterRefs,
           currentChapterSlice,
           messageRoles: messages.map((message) => message.role)
         })
@@ -1585,13 +1614,20 @@ export function createContextOrchestrator(deps: Readonly<ContextOrchestratorDeps
         const chapterId = requireString(request.chapterId, "chapter_id");
         const chapterRevision = requireChapterRevision(request.chapterRevision);
         const gitRef = requireGitRef(request.gitRef);
+        const recentChapterRefs = request.reviewerRecentChapterRefs;
+        if (recentChapterRefs === undefined) {
+          throw new DomainError("request.validation_failed", {
+            params: { field: "reviewer_recent_chapter_refs" }
+          });
+        }
         const sources = await deps.reviewerSource.loadReviewerTextualContext(
           ctx,
           {
             projectId: request.projectId,
             chapterId,
             chapterRevision,
-            gitRef
+            gitRef,
+            recentChapterRefs
           },
           options
         );
@@ -1603,8 +1639,10 @@ export function createContextOrchestrator(deps: Readonly<ContextOrchestratorDeps
             projectId: request.projectId,
             chapterId,
             chapterRevision,
-            gitRef
+            gitRef,
+            recentChapterRefs
           }),
+          recentChapterRefs,
           createTaskId: deps.createTaskId ?? createUuidV7
         });
       }

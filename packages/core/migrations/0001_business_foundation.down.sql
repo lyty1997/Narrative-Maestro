@@ -2,9 +2,19 @@
 -- GitHub：https://github.com/lyty1997
 -- 文件摘要：回滚 M1 业务基础数据库对象与相关函数。
 
-DROP TRIGGER IF EXISTS chapter_versions_no_update ON chapter_versions;
-DROP TRIGGER IF EXISTS event_store_no_update ON event_store;
-DROP TRIGGER IF EXISTS llm_usage_events_no_update ON llm_usage_events;
+DO $migration_0001_triggers$
+BEGIN
+  IF to_regclass('public.chapter_versions') IS NOT NULL THEN
+    DROP TRIGGER IF EXISTS chapter_versions_no_update ON chapter_versions;
+  END IF;
+  IF to_regclass('public.event_store') IS NOT NULL THEN
+    DROP TRIGGER IF EXISTS event_store_no_update ON event_store;
+  END IF;
+  IF to_regclass('public.llm_usage_events') IS NOT NULL THEN
+    DROP TRIGGER IF EXISTS llm_usage_events_no_update ON llm_usage_events;
+  END IF;
+END
+$migration_0001_triggers$;
 DROP FUNCTION IF EXISTS prevent_append_only_mutation();
 
 DROP TABLE IF EXISTS idempotency_keys;

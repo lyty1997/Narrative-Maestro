@@ -23,3 +23,4 @@ export * from "./api/rules.ts";
 export * from "./api/llm-stream.ts";
 export * from "./llm.ts";
 export * from "./agent-tools.ts";
+export * from "./unicode.ts";

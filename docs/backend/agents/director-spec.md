@@ -197,6 +197,8 @@ M1 的 INSPIRATION 对话使用专用 `task_kind: 'director_inspiration'`。不�
 - M1 HTTP 入口只接受 `response_mode: 'sync'`，完整返回已持久化的 user/director 消息和必填 `task_id`。
   Director 固定调用 `Gateway.callStream`，由服务端 observer 完整消费 provider stream 并聚合文本，计量走
   `meteredLlmStream`；HTTP 不暴露 SSE。`stream` 请求在共享 schema 边界拒绝；
+  Gateway 成功返回的聚合文本还必须在 service 边界通过 PostgreSQL text 且 `trim()` 后非空；纯空白与空串都按
+  `llm.provider_protocol_error` 失败，不得持久化为 Director 消息或计入成功 pair。
   流式 Director transport 与 UI 由 #134 一次性扩展请求/响应联合，避免半实现。user message 已落库且 Agent task 已启动后，
   客户端断开只 detach HTTP 等待者，不能取消 provider、提前释放租约或制造重复计量；后台受管任务继续到持久化终态。
 - 主线程以 `tenant_id + conversation_id` 获取可续租 turn lease。相同幂等键的执行中 replay 仍走
@@ -296,6 +298,7 @@ Director 对话采用两条并发车道，而不是允许同一 transcript 乱�
   inspect 先恢复既有 operation；
   对全新 ID，L1 是无副作用的 4,000 字符有界扫描，随后 begin Lua 必须重新验证 active turn/limit，因此不需要在安全扫描前
   留一个可能因进程崩溃永久卡住的半成品 claim。
+  Gateway 聚合答案必须通过 PostgreSQL text 且 `trim()` 后非空；纯空白按 post-call protocol failure 收敛，不能发布消息 pair。
 - 每个成功 pair 使用旁路内单调 `sequence`、共同 `task_id` 与 `reply_to_message_id`；`side_thread.revision` 每发布一组 pair
   加 1。Gateway 结果、模型文本或伪造 tool call 都没有业务 Repository capability；service 只注入只读 anchor source、
   ephemeral Store、Gateway、内容安全、quota 与受限 audit port，绝不注入 conversation/project/Brief 写端口。

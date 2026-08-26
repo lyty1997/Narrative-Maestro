@@ -84,6 +84,7 @@ import type {
 
 import type { AppConfig } from "./config/env.ts";
 import { rootLogger } from "./lib/logger.ts";
+import { deterministicReviewerMockContent } from "./lib/reviewer-mock.ts";
 import {
   chapterPublishResultToVersionResource,
   chapterDetailToResource,
@@ -124,53 +125,7 @@ function deterministicMockResult(request: Readonly<LlmProviderRequest>): LlmProv
       : request.taskKind === "director_side_query"
         ? "这里的“第一阶段目标”指当前故事前段可验证的行动结果；它只用于解释既有主线信息，不会修改项目设定或推进阶段。"
         : request.taskKind === "chapter_review"
-          ? (() => {
-              const chapterId = request.messages
-                .at(-1)
-                ?.content.match(/^## 当前审核章节[^\n]*\nchapter_id=([0-9a-f-]{36})(?:\n|$)/u)?.[1];
-              if (chapterId === undefined) {
-                throw new Error("Reviewer mock prompt 缺少当前 chapter_id 标记");
-              }
-              return JSON.stringify({
-                conclusion: "must_revise",
-                overall_recommendation: "local_revise",
-                issues: [
-                  {
-                    dimension: "style",
-                    severity: "normal",
-                    summary: "个别句式节奏略显重复。",
-                    evidence_refs: [
-                      { kind: "chapter_paragraph", chapter_id: chapterId, paragraph_range: [1, 1] }
-                    ],
-                    reasoning_summary: "相邻句采用了相似的停顿结构。",
-                    suggestion: "调整其中一句的长短与落点。",
-                    blocks_next_chapter: false
-                  },
-                  {
-                    dimension: "character_behavior",
-                    severity: "important",
-                    summary: "人物行动动机需要更明确的文本铺垫。",
-                    evidence_refs: [
-                      { kind: "chapter_paragraph", chapter_id: chapterId, paragraph_range: [1, 1] }
-                    ],
-                    reasoning_summary: "当前动作转折快于读者可见的动机变化。",
-                    suggestion: "补充一个可观察的犹豫或触发细节。",
-                    blocks_next_chapter: false
-                  },
-                  {
-                    dimension: "consistency_textual",
-                    severity: "blocking",
-                    summary: "关键线索的前后表述需要统一。",
-                    evidence_refs: [
-                      { kind: "chapter_paragraph", chapter_id: chapterId, paragraph_range: [1, 1] }
-                    ],
-                    reasoning_summary: "同一线索在当前段落中的确定程度不一致。",
-                    suggestion: "统一线索已确认与待验证的措辞。",
-                    blocks_next_chapter: true
-                  }
-                ]
-              });
-            })()
+          ? deterministicReviewerMockContent(request.messages)
           : [
               "夜色沉入城墙，远处的钟声沿着石巷一层层传来。",
               "",

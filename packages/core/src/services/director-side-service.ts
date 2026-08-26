@@ -968,7 +968,7 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
         if (execution.loss() !== null) throw new DirectorSideLeaseLostError(execution.loss());
         const content = chunks.join("");
         if (
-          content.length === 0 ||
+          content.trim().length === 0 ||
           content !== result.content ||
           result.usageEventIds.length === 0 ||
           !sameIds(usageEventIds, result.usageEventIds)

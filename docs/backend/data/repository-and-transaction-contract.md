@@ -524,7 +524,9 @@ interface IdempotencyRepository {
 - `operation_context` 只用于恢复外部副作用所需的稳定身份，必须经 operation 专属严格 decoder 校验。需要 context 的 started/reclaim 行若值缺失或损坏，UoW 以确定性内部错误响亮上报并落 final `system.unknown`，不得按普通未知错误归为 retryable 形成重试风暴。
 - 终态不可逆：`markSucceeded` / `markFailedRetryable` / `markFailedFinal` 都只能以 CAS 从 `processing` 转移；`succeeded` / `failed_final` 不得被任何失败回写、迟到成功或 reclaim 覆盖。`failed_retryable → processing` 只允许由持有 `FOR UPDATE` 行锁的 `begin/reclaim` 执行。CAS 未命中时必须在同一事务重读并区分既有终态；行缺失或仍为其它非终态属于持久化不变量错误，必须响亮失败，不能静默当作已写成功。
 
-M1 processing 超时默认 15 分钟；`chapter.generate` 可设 60 分钟。超时后同 key + 同 hash 可由 service 把记录重新置为 `processing` 并重试。
+M1 processing 超时默认 15 分钟；`chapter.generate` 与 `chapter.review` 设为 60 分钟。Reviewer 的公开 500k 正文会串行切片，
+单次 Gateway 最坏含两次 120 秒 attempt，15 分钟不足以覆盖合法任务；60 分钟覆盖该有界最坏调用链及 PG/Gitea/配额开销。
+超时后同 key + 同 hash 可由 service 把记录重新置为 `processing` 并重试。
 
 ---
 

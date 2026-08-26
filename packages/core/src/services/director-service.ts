@@ -1492,7 +1492,7 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
           if (execution.loss() !== null) throw new DirectorLeaseLostError(execution.loss());
           const aggregatedContent = contentChunks.join("");
           if (
-            aggregatedContent.length === 0 ||
+            aggregatedContent.trim().length === 0 ||
             aggregatedContent !== gatewayResult.content ||
             gatewayResult.usageEventIds.length === 0 ||
             !sameIds(

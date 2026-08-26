@@ -918,6 +918,36 @@ describe("DirectorService（真 PG）", () => {
     await harness.service.close();
   });
 
+  it("provider 只返回空白时按协议失败冻结，不持久化空白 Director 回复", async () => {
+    const seed = await seedDirector();
+    const harness = createHarness(seed, { content: " \n\t " });
+    const command = messageCommand(seed);
+    const key = commandContext("director.message.create");
+
+    await expect(
+      harness.service.createMessage(seed.ctx, requestContext(), command, key)
+    ).rejects.toMatchObject({
+      code: "llm.gateway_circuit_tripped",
+      params: { gateway_error_code: "llm.provider_protocol_error" },
+      idempotencyFinal: true
+    });
+    const messages = await readMessages(seed);
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toMatchObject({ role: "user", id: command.clientMessageId });
+    if (messages[0] === undefined) throw new Error("空白输出失败后 user anchor 应保留");
+    expect(await readTaskEventKinds(seed, messages[0].taskId)).toEqual([
+      "agent.task_failed",
+      "llm.error_occurred",
+      "agent.task_started"
+    ]);
+
+    await expect(
+      harness.service.createMessage(seed.ctx, requestContext(), command, key)
+    ).resolves.toMatchObject({ replayed: true, responseStatus: 503 });
+    expect(harness.gateway.calls).toBe(1);
+    await harness.service.close();
+  });
+
   it("provider 输出含 NUL 时在 PG 边界前 final 拒绝，保留一次计量且同 key 不再调用 provider", async () => {
     const seed = await seedDirector();
     const harness = createHarness(seed, {

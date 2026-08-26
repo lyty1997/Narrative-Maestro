@@ -124,7 +124,7 @@ Phase 1 事件 kind 以本节为准；当前约 45 种 kind。
 
 | kind | payload 概览 |
 |---|---|
-| `review.report_created` | v1 `{ report_id, chapter_id, reviewed_chapter_revision, reviewed_git_ref, round: 'textual', textual_issue_count, structural_issue_count: 0, blocking_issue_count, conclusion }`；`conclusion` 使用 Reviewer 内部枚举（详见 reviewer-spec §9） |
+| `review.report_created` | v1 历史 payload 不含 task identity；v2 `{ task_id, report_id, chapter_id, reviewed_chapter_revision, reviewed_git_ref, round: 'textual', textual_issue_count, structural_issue_count: 0, blocking_issue_count, conclusion }`，其中 `task_id` 指向同任务 `agent.task_started` v2 的来源快照；`conclusion` 使用 Reviewer 内部枚举（详见 reviewer-spec §9） |
 | `review.director_translated` | `{ report_id, processing_paths, recommended_action }` |
 | `review.user_decided` | `{ chapter_id, review_report_id, decision: 'APPROVED' \| 'REVISING' \| 'BLOCKED', before_chapter_revision, after_chapter_revision, reason? }` |
 
@@ -136,11 +136,31 @@ Phase 1 事件 kind 以本节为准；当前约 45 种 kind。
 
 | kind | payload |
 |---|---|
-| `agent.task_started` | v1 `{ task_id, agent_type, task_kind }`；v2 在 side query 增加脱敏 invocation ref，见下文 |
+| `agent.task_started` | v1 `{ task_id, agent_type, task_kind }`；v2 按 task kind 增加 Reviewer source snapshot 或 side query 脱敏 invocation ref，见下文 |
 | `agent.task_progress` | `{ task_id, percent, stage }` |
 | `agent.task_completed` | `{ task_id, duration_ms }` |
 | `agent.task_failed` | `{ task_id, error_code, retryable, duration_ms }` |
 | `agent.task_abandoned` | `{ task_id, reason }` |
+
+`chapter_review` 的 `agent.task_started` 必须写 `kind_version=2`：
+
+```typescript
+interface ReviewerTaskStartedV2 {
+  task_id: UUIDv7;
+  agent_type: 'reviewer';
+  task_kind: 'chapter_review';
+  source_snapshot: {
+    chapter_id: UUIDv7;
+    chapter_revision: number;
+    git_ref: string;
+    recent_chapters: Array<{ chapter_id: UUIDv7; git_ref: string }>; // 最多 3 章，按取材优先级冻结
+  };
+}
+```
+
+该 payload 只保存稳定身份/ref，不保存标题、正文或完整 prompt。首次调用在 provider 前写入；同 task 的正文 continuation 与
+`failed_retryable` reclaim 必须复用它。若历史 v1 started 已产生 usage，却没有可证明的来源 snapshot，新代码必须 fail closed，
+不能用当前“最近章节”猜回旧 prompt。成功报告通过 `review.report_created.task_id` 反向关联本 snapshot，禁止依赖时间或 trace 猜测。
 
 `director_side_query` 的 `agent.task_started` 必须写 `kind_version=2`：
 

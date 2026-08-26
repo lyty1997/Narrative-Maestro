@@ -125,9 +125,19 @@ assert_equals "$state" "false|0" "rollback schema/账本"
 empty_rollback_output="$(cd "$ROUNDTRIP_FIXTURE" && bash scripts/db-rollback.sh)"
 assert_contains "$empty_rollback_output" "账本为空，无已应用迁移可回滚" "空账本 rollback"
 
-echo "▶ 验证 0005 down 在缺少 idempotency_keys 表时可安全空跑"
-psql_db "$ROUNDTRIP_DB" --single-transaction --file=- \
-  < packages/core/migrations/0005_idempotency_operation_context.down.sql
+echo "▶ 验证含父表 trigger DDL 的 down 在缺少父表时可安全空跑"
+for down in \
+  packages/core/migrations/0005_idempotency_operation_context.down.sql \
+  packages/core/migrations/0008_main_conversations_and_messages.down.sql \
+  packages/core/migrations/0009_review_reports.down.sql \
+  packages/core/migrations/0010_review_reports_delete_guard.down.sql; do
+  psql_db "$ROUNDTRIP_DB" --single-transaction --file=- < "$down"
+done
+restored_review_function="$(
+  psql_db "$ROUNDTRIP_DB" -tAX -c \
+    "SELECT (to_regprocedure('public.prevent_review_report_fact_mutation()') IS NOT NULL)::text;"
+)"
+assert_equals "$restored_review_function" "false" "0010 empty down 不遗留恢复函数"
 
 echo "▶ 验证 0006 删除重复 Volume 索引、保留查询路径并可往返"
 psql_db "$ROUNDTRIP_DB" --single-transaction <<'SQL'

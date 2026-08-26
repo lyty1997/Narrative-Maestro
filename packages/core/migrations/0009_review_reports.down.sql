@@ -2,7 +2,13 @@
 -- GitHub：https://github.com/lyty1997
 -- 文件摘要：回滚 Reviewer 报告表、严格 JSON 校验函数与相关枚举。
 
-DROP TRIGGER IF EXISTS review_reports_facts_immutable ON review_reports;
+DO $migration_0009_trigger$
+BEGIN
+  IF to_regclass('public.review_reports') IS NOT NULL THEN
+    DROP TRIGGER IF EXISTS review_reports_facts_immutable ON review_reports;
+  END IF;
+END
+$migration_0009_trigger$;
 DROP TABLE IF EXISTS review_reports;
 DROP FUNCTION IF EXISTS prevent_review_report_fact_mutation();
 DROP FUNCTION IF EXISTS review_jsonb_array_of_objects_is_valid(jsonb);

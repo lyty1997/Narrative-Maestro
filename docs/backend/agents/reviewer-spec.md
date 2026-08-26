@@ -480,6 +480,10 @@ type EvidenceRef =
   | { kind: 'pending_patch'; pending_patch_id: string };
 ```
 
+合法空正文仍是一次审核输入，而不是来源损坏：Orchestrator 以 `body_status=empty` 明示且不生成伪段落。此时 provider 输出必须
+固定为 `conclusion='must_revise' + overall_recommendation='rewrite_chapter' + issues=[]`。该组合由 Reviewer service 在解析
+JSON 后依据冻结的 `current_chapter_slice.total_paragraphs=0` 强制校验；prompt 只负责引导，不能充当可信校验边界。
+
 ### 9.2 规则化指标示例
 
 不同维度的 `metrics` 字段应尽量包含可计算指标，供 Director 做代码侧独立对照：
@@ -493,7 +497,7 @@ type EvidenceRef =
 
 ### 9.3 报告持久化
 
-完整报告连同 `reviewed_chapter_revision + reviewed_git_ref` 写入独立 PG 表 `review_reports`；二者共同证明 Reviewer 实际审核的正文快照，不能由 wire mapper 或后续用户决策改写。Director 主上下文只持有 `report_id` 与结论级摘要（conclusion / overall_recommendation / 问题数量 / 阻塞问题数量）。Director 需要具体问题细节时通过 `report_id` 向 Context Orchestrator 懒加载。这是"**会议纪要 vs 会议录音**"模式的典型实践。
+完整报告连同 `reviewed_chapter_revision + reviewed_git_ref` 写入独立 PG 表 `review_reports`；二者共同证明 Reviewer 实际审核的正文快照，不能由 wire mapper 或后续用户决策改写。`review.report_created.task_id` 指向该任务唯一的 `agent.task_started` v2，从而可追到冻结的最近章 ID/ref，不靠 trace 或时间猜测证据基线。Director 主上下文只持有 `report_id` 与结论级摘要（conclusion / overall_recommendation / 问题数量 / 阻塞问题数量）。Director 需要具体问题细节时通过 `report_id` 向 Context Orchestrator 懒加载。这是"**会议纪要 vs 会议录音**"模式的典型实践。
 
 ### 9.4 任务的无状态性（Layer C）
 
@@ -502,6 +506,7 @@ Reviewer 每次审核是一次**独立、无状态**的调用，严格遵循 `..
 - **任务起止清晰**：每次审核由 Director 通过 `orchestrator.assemble(tenantContext, { agent: 'reviewer', task_kind: 'chapter_review', assembly_template: 'reviewer_textual', chapter_id, ... })` 显式开启第 1 轮；Reviewer 内部再调一次 `assemble(tenantContext, { assembly_template: 'reviewer_structural', task_id, pending_patch_id, ... })` 完成第 2 轮；产出合并的 `ReviewReport` 后由 Director 调用 `orchestrator.closeTask(taskId, outcome)` 关闭（详见 `../services/context-orchestrator-spec.md §3.2`）
 - **跨任务零残留**：审核章 N 的 live context（对话历史、tool_result 缓存、推理片段）在任务关闭时完全丢弃，不会影响章 N+1 的审核基线——下一次审核的所有上下文由 Orchestrator 从长期事实层 + EventStore 重新装配
 - **事实只走持久化渠道**：跨越任务边界需要保留的信息全部走结构化渠道——`ReviewReport` 进 `review_reports` 表、证据指针写入 `evidence_refs` 字段、规则化指标写入 `metrics` 字段、整份报告作为 `review.report_created` 事件进 EventStore
+- **任务内来源只冻结一次**：`agent.task_started(kind_version=2)` 持久化当前章 revision/ref 与最近章 ID/ref；textual continuation 和 retryable reclaim 都只按该 snapshot 重装，禁止每片重新选择“最近三章”后把不同基线合入同一报告
 - **与多轮工具调用的关系**：Reviewer 若在单次审核内调用 `computeMetrics` 填充 `metrics`、或调用 `resolveEvidence` 对 pending 增量做交叉核验，这些多轮过程的 live context 治理由 `../services/context-orchestrator-spec.md §5.2 Layer B` 承担
 - **自驱停止条件**：Reviewer 结束审核时必须给出 `stop_reason`。证据足够时使用 `enough_evidence` 或 `task_complete`；证据不足但继续查证已无新增信息时使用 `no_new_information`；预算或熔断触发时使用 `budget_near_limit` / `circuit_breaker` 并交由 Director 转译。
 

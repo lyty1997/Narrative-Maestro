@@ -4190,3 +4190,26 @@ Director 与全套真 PostgreSQL/Gitea 20 files / 295 tests、Review/Director si
 生成可决策报告；第 2 attempt 的 NUL/protocol error 均回读到 call_id/attempt_no=2/retry_count=1。完整 `pnpm verify` 全绿，
 包含 35 份文档引用、裸 NUL、Prettier、TypeScript、ESLint 与 49 files / 590 tests，另有既有 1 file / 1 test skipped；
 `git diff --check` 通过。
+
+### 2026-08-27 | Reviewer 任务快照、合法输入与 down migration 复发缺陷收口
+
+**复核结论与复发根因**：本轮 review 的 7 条评论全部属实。500k 正文的串行 Gateway 最坏时长会越过 Reviewer 固定 15 分钟
+processing 窗口；空章结论只写在 prompt；每片重新选择 recent；非生产 mock 固定引用 P1；UTF-16 code unit 切片会拆代理对；
+Director 主/旁路都把纯空白当成功；0008/0009/0010 down 的子对象 `IF EXISTS` 都未保护缺失父表。其中合法空正文/完整切片再次命中
+AGENT-01，down DDL 再次命中 DB-06；Gateway 已有代理对保护、Director 两条 flow 已有相同 post-call 边界，却因调用方复制局部条件而
+没有复用完整不变量。根因不是七个独立 if 遗漏，而是任务级来源、语义输出与字符/DDL 边界分别只存在于 prompt 或单一实现点。
+
+**根因修复**：Reviewer processing 窗口提升到覆盖 500k 公共上限与两次 120s attempt 的 60 分钟。首次 provider 前把当前章
+revision/ref 与最近三章 ID/ref 写入 `agent.task_started(kind_version=2)`；所有 continuation 与 `failed_retryable` reclaim 只按该
+durable snapshot 读取旧 ref 并逐项校验，`review.report_created(kind_version=2).task_id` 提供 report→task→source snapshot 的确定
+关联。空章的 `must_revise/rewrite_chapter/[]` 改由 service 结合 slice metadata 强制验证。UTF-16 边界工具提升到 shared，Gateway 与
+Context 共用；预算连一个完整 code point 都容不下时明确报 budget exceeded。Reviewer mock 从当前消息的 `body_status` 与真实可见
+`[P<n>]` 生成输出。Director 主/旁路统一用 trim 后非空判定 protocol success。迁移侧不仅修评论点，还审计并守卫 0001/0005/
+0008/0009/0010 所有 `DROP/CREATE TRIGGER ... ON parent`；0010 在父表缺失时不再遗留恢复函数，runner 对四份增量 down 真空跑。
+
+**验证证据**：Reviewer Context/Reviewer mock/Director side/Gateway 定向 4 files / 46 tests 通过；完整真 PostgreSQL/Gitea/Valkey
+20 files / 299 tests 通过，覆盖 recent 在 continuation 中重新发布、最终事务失败后的 same-key reclaim、空章错误结论和主线程
+空白回复；migration runner safe-empty、0008 up/down/up 与 0009/0010 up/down/up 均在隔离 PostgreSQL 通过。TypeScript typecheck
+通过，变更文件 ESLint 定向通过；完整 `pnpm verify` 的首次沙箱内运行按 ENV-12 在 `spawnSync git EPERM` fail closed，沙箱外首轮
+lint 捕获 4 个实现风格问题、次轮 typecheck 捕获 2 处 unchecked index 表达，均修正根因后最终全绿：35 份文档引用、裸 NUL、
+Prettier、TypeScript、ESLint 与 50 files / 594 tests 通过，另有既有 1 file / 1 test skipped；`git diff --check` 通过。

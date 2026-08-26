@@ -1461,6 +1461,34 @@ describe("DirectorSideService 收敛边界", () => {
     await service.close();
   });
 
+  it("旁路 provider 只返回空白时按协议失败且不发布消息对", async () => {
+    const f = fixture();
+    const state = memoryStore(f);
+    const leases = leaseHarness();
+    let capturedFailure: Parameters<DirectorSideAuditPort["taskFailed"]>[3] | undefined;
+    const taskFailed = vi.fn<DirectorSideAuditPort["taskFailed"]>((_ctx, _request, _task, input) => {
+      capturedFailure = input;
+      return Promise.resolve();
+    });
+    const service = createDirectorSideService(
+      dependencies(f, state.store, leases.service, {
+        gateway: successfulGateway(" \n\t "),
+        audit: audit({ taskFailed })
+      })
+    );
+
+    await expect(service.createMessage(f.ctx, requestContext(), messageCommand(f))).rejects.toMatchObject({
+      code: "llm.gateway_circuit_tripped",
+      params: { gateway_error_code: "llm.provider_protocol_error" }
+    });
+    expect(state.publishCalls()).toBe(0);
+    expect(capturedFailure?.gatewayCompletion).toBeUndefined();
+    expect(capturedFailure?.gatewayFailure).toMatchObject({
+      errorKind: "llm.provider_protocol_error"
+    });
+    await service.close();
+  });
+
   it("对 post-call provider protocol 失败保留 llm.error_occurred 所需 Gateway 证据", async () => {
     const f = fixture();
     const state = memoryStore(f);

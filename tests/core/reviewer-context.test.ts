@@ -6,7 +6,11 @@
 
 import { describe, expect, it } from "vitest";
 
-import { ContextSourceContractError, createContextOrchestrator } from "@narrative-maestro/core";
+import {
+  ContextSourceContractError,
+  createContextOrchestrator,
+  estimateLlmMessagesTokens
+} from "@narrative-maestro/core";
 import type {
   AssembleRequest,
   ChapterRecord,
@@ -125,6 +129,10 @@ function request(overrides: Partial<AssembleRequest> = {}): AssembleRequest {
     gitRef: GIT_REF,
     inputBudgetTokens: 100_000,
     taskId: IDS.task,
+    reviewerRecentChapterRefs: [
+      { chapterId: IDS.recent2, gitRef: "b".repeat(40) },
+      { chapterId: IDS.recent1, gitRef: "c".repeat(40) }
+    ],
     ...overrides
   };
 }
@@ -152,6 +160,10 @@ describe("ContextOrchestrator Reviewer textual", () => {
       kind: "reviewer_textual",
       chapterRevision: 7,
       gitRef: GIT_REF,
+      recentChapterRefs: [
+        { chapterId: IDS.recent2, gitRef: "b".repeat(40) },
+        { chapterId: IDS.recent1, gitRef: "c".repeat(40) }
+      ],
       evidenceParagraphCounts: {
         [IDS.current]: 2,
         [IDS.recent1]: 1,
@@ -181,7 +193,10 @@ describe("ContextOrchestrator Reviewer textual", () => {
   });
 
   it("预算不足时整章丢弃最近章，当前章完整可容纳时不切片", async () => {
-    const requiredOnly = await orchestrator(sources({ recentChapters: [] })).assemble(CTX, request());
+    const requiredOnly = await orchestrator(sources({ recentChapters: [] })).assemble(
+      CTX,
+      request({ reviewerRecentChapterRefs: [] })
+    );
     const assembled = await orchestrator(sources()).assemble(
       CTX,
       request({ inputBudgetTokens: requiredOnly.metadata.totalTokensUsed })
@@ -204,7 +219,7 @@ describe("ContextOrchestrator Reviewer textual", () => {
 
     const assembled = await orchestrator(
       sources({ currentChapter: { ...current, content: " \r\n\t " }, recentChapters: [] })
-    ).assemble(CTX, request());
+    ).assemble(CTX, request({ reviewerRecentChapterRefs: [] }));
 
     expect(assembled.messages.at(-1)?.content).toContain("body_status=empty");
     expect(assembled.metadata.sourceSnapshot).toMatchObject({
@@ -227,7 +242,10 @@ describe("ContextOrchestrator Reviewer textual", () => {
       currentChapter: { ...current, content: "长".repeat(100_000) },
       recentChapters: []
     });
-    const first = await orchestrator(largeSources).assemble(CTX, request({ inputBudgetTokens: 1_000 }));
+    const first = await orchestrator(largeSources).assemble(
+      CTX,
+      request({ inputBudgetTokens: 1_000, reviewerRecentChapterRefs: [] })
+    );
     if (first.metadata.sourceSnapshot.kind !== "reviewer_textual") {
       throw new Error("Reviewer source snapshot 判别错误");
     }
@@ -238,7 +256,11 @@ describe("ContextOrchestrator Reviewer textual", () => {
 
     const second = await orchestrator(largeSources).assemble(
       CTX,
-      request({ inputBudgetTokens: 1_000, reviewerTextualCursor: firstCursor })
+      request({
+        inputBudgetTokens: 1_000,
+        reviewerTextualCursor: firstCursor,
+        reviewerRecentChapterRefs: []
+      })
     );
     if (second.metadata.sourceSnapshot.kind !== "reviewer_textual") {
       throw new Error("Reviewer source snapshot 判别错误");
@@ -249,6 +271,53 @@ describe("ContextOrchestrator Reviewer textual", () => {
     expect(second.metadata.sourceSnapshot.evidenceParagraphRanges).toEqual({
       [IDS.current]: [[1, 1]]
     });
+  });
+
+  it("预算边界落在非 BMP 字符中间时回退 cursor，prompt 不产生孤立代理项", async () => {
+    const complete = sources({ recentChapters: [] });
+    const current = complete.currentChapter;
+    if (current === null) throw new Error("Reviewer 测试来源不完整");
+    const content = "😀".repeat(400);
+    const emojiSources = sources({
+      currentChapter: { ...current, content },
+      recentChapters: []
+    });
+    const reviewer = orchestrator(emojiSources);
+    const full = await reviewer.assemble(
+      CTX,
+      request({ inputBudgetTokens: 100_000, reviewerRecentChapterRefs: [] })
+    );
+    const system = full.messages[0];
+    const currentMessage = full.messages.at(-1);
+    if (system === undefined || currentMessage === undefined) throw new Error("Reviewer prompt 不完整");
+    const header = currentMessage.content.split("\n").slice(0, 4);
+    const tokensFor = (length: number): number =>
+      estimateLlmMessagesTokens([
+        system,
+        {
+          role: "user",
+          content: [...header, `[P1] [chars 1-${String(length)}] ${content.slice(0, length)}`].join("\n")
+        }
+      ]);
+    let splitLength: number | undefined;
+    for (let length = 1; length < content.length; length += 2) {
+      if (tokensFor(length + 1) > tokensFor(length)) {
+        splitLength = length;
+        break;
+      }
+    }
+    if (splitLength === undefined) throw new Error("未构造出 surrogate pair 预算边界");
+
+    const sliced = await reviewer.assemble(
+      CTX,
+      request({ inputBudgetTokens: tokensFor(splitLength), reviewerRecentChapterRefs: [] })
+    );
+    if (sliced.metadata.sourceSnapshot.kind !== "reviewer_textual") {
+      throw new Error("Reviewer source snapshot 判别错误");
+    }
+    expect(sliced.metadata.sourceSnapshot.currentChapterSlice.nextCursor?.charOffset).toBe(splitLength - 1);
+    expect(sliced.messages.at(-1)?.content).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/u);
+    expect(sliced.messages.at(-1)?.content).not.toMatch(/(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u);
   });
 
   it("来源没有兑现 revision/git_ref/身份或 recent 唯一性时 fail-loud", async () => {

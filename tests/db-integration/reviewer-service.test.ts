@@ -59,6 +59,7 @@ interface ReviewerSeed {
 
 interface FakeGatewayOptions {
   readonly output?: (chapterId: string, callNo: number, messages: readonly LlmMessage[]) => unknown;
+  readonly afterCall?: (callNo: number) => Promise<void>;
   readonly rawContent?: string;
   readonly failWithContentFilter?: boolean;
   readonly successfulAttemptNo?: 1 | 2;
@@ -507,6 +508,7 @@ function createFakeGateway(options: Readonly<FakeGatewayOptions> = {}): FakeGate
       };
       await observer.onEvent(usageEvent);
       usageEventIds.push(usage.id);
+      await options.afterCall?.(calls);
       return {
         content,
         finalAttempt: {
@@ -666,12 +668,8 @@ describe("ReviewerService textual 真 PG 纵切", () => {
     });
 
     try {
-      const outcome = await harness.service.review(
-        seed.ctx,
-        requestContext(),
-        command(seed),
-        commandContext()
-      );
+      const key = commandContext();
+      const outcome = await harness.service.review(seed.ctx, requestContext(), command(seed), key);
 
       expect(outcome.replayed).toBe(false);
       if (outcome.replayed) throw new Error("空正文首次审核不应 replay");
@@ -683,6 +681,37 @@ describe("ReviewerService textual 真 PG 纵切", () => {
       expect(stored.taskEvents.map((event) => event.kind)).toEqual(
         expect.arrayContaining(["agent.task_started", "llm.stream_completed", "agent.task_completed"])
       );
+    } finally {
+      await harness.service.close();
+    }
+  });
+
+  it("空正文的 pass/continue provider 输出由服务端拒绝，不信任 prompt 自律", async () => {
+    const seed = await seedReviewer();
+    const harness = createHarness({
+      gitFiles: [
+        {
+          repoPath: `repos/${seed.projectId}`,
+          path: "chapters/v01/ch001.md",
+          ref: seed.gitRef,
+          content: " \r\n\t "
+        }
+      ],
+      output: () => ({ conclusion: "pass", overall_recommendation: "continue", issues: [] })
+    });
+
+    try {
+      await expect(
+        harness.service.review(seed.ctx, requestContext(), command(seed), commandContext())
+      ).rejects.toMatchObject({
+        code: "llm.gateway_circuit_tripped",
+        params: { gateway_error_code: "llm.schema_validation_failed" },
+        idempotencyFinal: true
+      });
+      const stored = await evidence(seed, harness.taskId);
+      expect(stored.chapter).toMatchObject({ status: "REVIEWING", revision: 7 });
+      expect(stored.report).toBeNull();
+      expect(harness.gateway.calls).toBe(1);
     } finally {
       await harness.service.close();
     }
@@ -719,12 +748,8 @@ describe("ReviewerService textual 真 PG 纵切", () => {
     });
 
     try {
-      const outcome = await harness.service.review(
-        seed.ctx,
-        requestContext(),
-        command(seed),
-        commandContext()
-      );
+      const key = commandContext();
+      const outcome = await harness.service.review(seed.ctx, requestContext(), command(seed), key);
 
       expect(outcome.replayed).toBe(false);
       if (outcome.replayed) throw new Error("超预算正文首次审核不应 replay");
@@ -755,6 +780,12 @@ describe("ReviewerService textual 真 PG 纵切", () => {
           usage_event_ids: stored.usage.map((row) => row.id)
         }
       );
+      const ttl = await client.system<{ ttl_seconds: number }[]>`
+        select extract(epoch from (expires_at - created_at))::double precision as ttl_seconds
+        from idempotency_keys
+        where tenant_id = ${seed.ctx.tenantId} and idempotency_key = ${key.idempotencyKey}
+      `;
+      expect(ttl[0]?.ttl_seconds).toBeGreaterThanOrEqual(3_599);
     } finally {
       await harness.service.close();
     }
@@ -818,8 +849,15 @@ describe("ReviewerService textual 真 PG 纵切", () => {
       expect(started?.payload).toEqual({
         task_id: harness.taskId,
         agent_type: "reviewer",
-        task_kind: "chapter_review"
+        task_kind: "chapter_review",
+        source_snapshot: {
+          chapter_id: seed.chapterId,
+          chapter_revision: 7,
+          git_ref: GIT_REF,
+          recent_chapters: []
+        }
       });
+      expect(started?.kindVersion).toBe(2);
       expect(completed?.payload).toMatchObject({ task_id: harness.taskId });
       expect(llm?.payload).toMatchObject({
         task_id: harness.taskId,
@@ -828,6 +866,7 @@ describe("ReviewerService textual 真 PG 纵切", () => {
         completion_status: "succeeded"
       });
       expect(reportCreated?.payload).toEqual({
+        task_id: harness.taskId,
         report_id: harness.reportId,
         chapter_id: seed.chapterId,
         reviewed_chapter_revision: 7,
@@ -838,6 +877,7 @@ describe("ReviewerService textual 真 PG 纵切", () => {
         blocking_issue_count: conclusion === "must_revise" || conclusion === "must_rollback" ? 1 : 0,
         conclusion
       });
+      expect(reportCreated?.kindVersion).toBe(2);
       expect(statusChanged?.payload).toEqual({
         from_status: "REVIEWING",
         to_status: "USER_REVIEW",
@@ -946,6 +986,110 @@ describe("ReviewerService textual 真 PG 纵切", () => {
           paragraph_range: [1, 2]
         }
       ]);
+    } finally {
+      await harness.service.close();
+    }
+  });
+
+  it("continuation 期间最近章重新发布仍复用 task_started 冻结的旧 refs", async () => {
+    const seed = await seedReviewerWithRecentChapters();
+    const changed = seed.recentChapters.at(-1);
+    if (changed === undefined) throw new Error("最近章节 fixture 为空");
+    const replacementRef = "d".repeat(40);
+    const longBody = "长".repeat(200_000);
+    const harness = createHarness({
+      inputBudgetTokens: 16_000,
+      gitFiles: seed.gitFiles.map((file) =>
+        file.ref === seed.gitRef ? { ...file, content: longBody } : file
+      ),
+      output: (chapterId, callNo) => ({
+        conclusion: "pass",
+        overall_recommendation: "continue",
+        issues: [
+          {
+            dimension: "style",
+            severity: "normal",
+            summary: `冻结切片 ${String(callNo)}。`,
+            evidence_refs: [{ kind: "chapter_paragraph", chapter_id: chapterId, paragraph_range: [1, 1] }],
+            reasoning_summary: "只引用当前可见长段落。",
+            suggestion: "保持当前处理。",
+            blocks_next_chapter: false
+          }
+        ]
+      }),
+      afterCall: async (callNo) => {
+        if (callNo !== 1) return;
+        await client.system`
+          update chapters
+          set git_ref = ${replacementRef}, revision = revision + 1, updated_at = now()
+          where id = ${changed.id}
+        `;
+      }
+    });
+
+    try {
+      await expect(
+        harness.service.review(seed.ctx, requestContext(), command(seed), commandContext())
+      ).resolves.toMatchObject({ replayed: false });
+      expect(harness.gateway.calls).toBeGreaterThan(1);
+      const changedPath = `chapters/v01/ch${String(changed.chapterNumber).padStart(3, "0")}.md`;
+      const changedReads = harness.gitReads.filter((read) => read.path === changedPath);
+      expect(changedReads).toHaveLength(harness.gateway.calls);
+      expect(changedReads.every((read) => read.ref === changed.gitRef)).toBe(true);
+      expect(changedReads.some((read) => read.ref === replacementRef)).toBe(false);
+
+      const stored = await evidence(seed, harness.taskId);
+      const started = stored.taskEvents.find((event) => event.kind === "agent.task_started");
+      expect(started).toMatchObject({
+        kindVersion: 2,
+        payload: {
+          source_snapshot: {
+            chapter_id: seed.chapterId,
+            chapter_revision: seed.chapterRevision,
+            git_ref: seed.gitRef,
+            recent_chapters: seed.recentChapters
+              .toSorted((left, right) => right.chapterNumber - left.chapterNumber)
+              .map((chapter) => ({ chapter_id: chapter.id, git_ref: chapter.gitRef }))
+          }
+        }
+      });
+    } finally {
+      await harness.service.close();
+    }
+  });
+
+  it("failed_retryable reclaim 在最近章更新后仍复用首次 durable source snapshot", async () => {
+    const seed = await seedReviewerWithRecentChapters();
+    const changed = seed.recentChapters.at(-1);
+    if (changed === undefined) throw new Error("最近章节 fixture 为空");
+    const replacementRef = "e".repeat(40);
+    let serviceTransactions = 0;
+    const injected: WithTenantTransaction = (ctx, fn, options) => {
+      serviceTransactions += 1;
+      if (serviceTransactions === 3) return Promise.reject(new Error("injected first final failure"));
+      return withTenantTransaction(ctx, fn, options);
+    };
+    const harness = createHarness({ withTransaction: injected, gitFiles: seed.gitFiles });
+    const key = commandContext();
+
+    try {
+      await expect(
+        harness.service.review(seed.ctx, requestContext(), command(seed), key)
+      ).rejects.toMatchObject({ code: "system.unknown", idempotencyFinal: false });
+      await client.system`
+        update chapters
+        set git_ref = ${replacementRef}, revision = revision + 1, updated_at = now()
+        where id = ${changed.id}
+      `;
+
+      await expect(
+        harness.service.review(seed.ctx, requestContext(), command(seed), key)
+      ).resolves.toMatchObject({ replayed: false });
+      const changedPath = `chapters/v01/ch${String(changed.chapterNumber).padStart(3, "0")}.md`;
+      const changedReads = harness.gitReads.filter((read) => read.path === changedPath);
+      expect(changedReads).toHaveLength(2);
+      expect(changedReads.every((read) => read.ref === changed.gitRef)).toBe(true);
+      expect(harness.gateway.calls).toBe(2);
     } finally {
       await harness.service.close();
     }

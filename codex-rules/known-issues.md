@@ -35,13 +35,13 @@ GitHub：https://github.com/lyty1997
 | ID     | 检索词 / 现象                                                          | 稳定处理                                                                                                                                |
 | ------ | ---------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
 | LLM-01 | `LLM_DEFAULT_MODEL`、`contextLimits`、`llm.provider_unsupported`、未外呼 | 模型 wire id 覆盖必须同时携带该模型的容量元数据，并保持 route、pricing、context-limit 使用同一 id；回归测试须证明请求已进入 provider I/O。 |
-| LLM-02 | Gateway success、post-call protocol/schema/NUL、`attempt_no=0`             | Agent 窄端口的成功结果必须保留共用 `finalAttempt(callId/attemptNo/retryCount)`；provider 返回后的任何校验失败都用该身份写 error audit，不得从 progress 猜测或退回 0。 |
+| LLM-02 | Gateway success、post-call protocol/schema/NUL、空白回复、`attempt_no=0`             | Agent 窄端口的成功结果必须保留共用 `finalAttempt(callId/attemptNo/retryCount)`；provider 返回后的任何校验失败都用该身份写 error audit，不得从 progress 猜测或退回 0；自由文本成功还须在 service 边界校验 trim 后非空。 |
 
 ## Agent 编排与临时资源
 
 | ID       | 检索词 / 现象                                                    | 稳定处理                                                                                                                                                 |
 | -------- | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| AGENT-01 | Context、合法空正文、`BudgetExceededError`、大章节、Reviewer     | 先区分“来源缺失/损坏”与“合法空值”；合法空 required source 用显式 marker 表达。公开输入可能大于单次模型预算时，由编排方用冻结 cursor 完整切片，不静默截断或冻结不可恢复失败。 |
+| AGENT-01 | Context、合法空正文、`BudgetExceededError`、大章节、Reviewer、surrogate pair、recent ref     | 先区分“来源缺失/损坏”与“合法空值”；合法空 required source 用显式 marker 表达。公开输入可能大于单次模型预算时，由编排方用不拆 UTF-16 代理对的冻结 cursor 完整切片；同 task 的 continuation/reclaim 必须复用 durable source refs，不静默截断、重选基线或冻结不可恢复失败。 |
 | AGENT-02 | orphan、GET/POST/DELETE、`active_turn`、只有 task_started        | 临时资源所有会消费或删除 state 的访问路径必须复用 orphan terminal 收敛入口；DELETE 在 durable abandon audit 与 Store CAS 完成前不得清除最后恢复证据。                  |
 
 ## PostgreSQL、数据与 API
