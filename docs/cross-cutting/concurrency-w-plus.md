@@ -117,6 +117,16 @@ Phase 1 不做多人协作，但同一作者多设备 / 多浏览器 tab / 多�
 
 实际效果：tab A 改 plotline 的 `description` + tab B 改 plotline 的 `type`，先提交者成功；后提交者收到 409，需要弹窗对比合并。**"同行不同字段"也会触发冲突**——这是 W+ 与飞书级 OT/CRDT 的明确差距，留 Phase 2 演进。
 
+**Outline M1 特化（#178）**：create/delete 是带持久 Idempotency-Key 的显式命令，PATCH 只靠行 revision。根层 create
+锁 Project，子层 create 与 leaf delete 锁同一 parent/target 行，使“检查无 child 后删除”和“并发新增 child”串行；
+数据库再用复合 parent FK 与包含 NULL 根层的 sibling order unique 兜底。M1 不允许 reparent，`order_index` 只是可重编号
+排序键；未来 move/reorder 新增原子命令与必要的 structure revision，不改写现有 PATCH 语义。
+
+**L2 discard 特化（#175）**：save/discard 共用 active chapter 行锁并在锁内执行状态门禁；discard 再校验 expected
+`draft_revision`，命中时清 content/session/time + revision+1。旧 tab 因 publish/discard 的 revision fence 必须 409，不能把
+“当前已无草稿”猜成本请求已成功；只有同 Idempotency-Key replay 能确认未知响应后的首次 discard。前端在确认服务端成功前
+永久保留 L1，避免网络错误把最后一份正文也删掉。
+
 ### 4. 冲突处理 UI
 
 服务端 409 响应附带：
@@ -140,6 +150,7 @@ Phase 1 不做多人协作，但同一作者多设备 / 多浏览器 tab / 多�
 |---|---|---|
 | 字段级 OT/CRDT（同字段并发不冲突） | Yjs / ShareDB 重写编辑器 | revision 字段保留作 fallback；EventStore 已记录字段级事件 |
 | 多人实时协作（Presence + 协同光标） | WebSocket 双向通道 + Y.Awareness | sticky session 已支持单实例稳定连接 |
+| Outline 跨 parent 拖拽 / 批量重排 | 专用 move/reorder 命令 + source/target sibling 锁；多人高频时可加 structure_revision | 规范化 parent/order 行、稳定 UUID、soft delete 与 `outline.node_moved` 已预留；M1 PATCH 语义不变 |
 | 图谱实体并发控制 | 高频字段加 revision | 数据模型已就位 |
 | 离线编辑同步 | CRDT 天然支持 | 字段级 PATCH 接口已存在 |
 

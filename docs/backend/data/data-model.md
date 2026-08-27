@@ -165,6 +165,7 @@ projects
 
 outlines                # 大纲节点，支持嵌套树
 ├── id (PK)
+├── tenant_id (FK → tenants)
 ├── project_id (FK → projects)
 ├── parent_id (FK → outlines)    # null = 根节点
 ├── order_index         # 同级排序
@@ -174,6 +175,7 @@ outlines                # 大纲节点，支持嵌套树
 ├── metadata            # jsonb (自由字段: 主题 / 风格倾向 / 注记)
 ├── revision            # int，行级乐观锁版本号（W+ 方案，§8.8）；UPDATE 必须 WHERE revision = ?
 ├── deleted_at          # timestamptz NULL；soft delete 标记（同上）
+├── created_at / updated_at
 
 volumes                 # 卷结构（一等结构对象）
 ├── id (PK)
@@ -216,6 +218,24 @@ chapters                # 章节元数据（正文走 git，不落这张表）
 ├── deleted_at          # timestamptz NULL；soft delete 标记（详见 §5 删除策略 + §6.2 partial unique index）
 ├── created_at / updated_at
 ```
+
+**M1 Outline 建模与演进不变量（#178）**：底层从第一版就使用上述规范化邻接表，不把整棵树塞进 JSONB；节点 UUID
+是稳定身份，`order_index` 只是可重编号的排序键，不能进入业务引用或充当路径。项目创建不预生成模板节点，空树合法。
+`parent_id / node_type` 在 M1 公开 PATCH 中不可改、删除只允许 active 叶子，是**当前命令面限制**而非永久数据不变量；
+后续跨 parent move、批量 reorder、subtree delete / restore、模板批量初始化及结构级 revision 均以新增命令/字段演进，
+不重写既有节点。`node_type` 使用受格式约束的开放 text key，不建 PostgreSQL enum。
+
+`outlines` 必须用 `(tenant_id, project_id, id)` 唯一键承接 `(tenant_id, project_id, parent_id)` 复合自外键，
+从数据库层阻止跨 tenant/project 挂父节点；根节点 `parent_id IS NULL` 也必须参与同级 order 唯一性，不能直接依赖 PostgreSQL
+默认把多个 NULL 视为不同值。实现使用 `NULLS NOT DISTINCT`（或语义等价的受控表达式索引），确保 active 根层与子层都满足
+`(tenant_id, project_id, parent_id, order_index)` 唯一。
+
+**L2 草稿规范空状态（#175）**：`draft_content_temp IS NULL` 当且仅当没有未发布草稿；此时
+`draft_session_id / draft_updated_at` 也必须为 NULL。保存草稿（空字符串也算存在）写入 content/session/server timestamp 并推进
+`draft_revision`；publish、无变化 publish 与显式 discard 均在最终 CAS 命中时清空三列并推进 `draft_revision`，使所有在途旧
+save 失效；只有真正产生新版本的 publish 才按既有契约推进章节主 `revision/git_ref`，无变化 publish 与 discard 不推进。
+落地 migration 必须先把历史
+`draft_content_temp IS NULL` 行的残留 session/time 归一为 NULL，再增加三列一致性 CHECK；`draft_revision` 永不置空或归零。
 
 **M1 默认卷不变量**：`ProjectService.createProject` 必须在创建 `projects` 行的同一 PG 事务内创建一条真实 `volumes` 行：`volume_number=1`、`title='第一卷'`、`chapter_range='[1,100001)'::int4range`，其余文本为空字符串、`related_plotlines=[]`、`metadata={}`。它不是全局占位 UUID，也不在 `volume_id` 中保存 `default` / 全零 UUID 等哨兵值；每个项目拥有自己的默认卷 ID。M1 不提供删除或改号默认卷的接口；后续正式分卷切片可调整 `chapter_range`。
 
@@ -719,7 +739,7 @@ event_store "1" <-- "*" event_store : cause_event_id
 | `quota_monthly_buckets` | `unique index on (tenant_id, user_id, scope, period_month, coalesce(project_id, '00000000-0000-0000-0000-000000000000'))` | 同一用户或项目同一月只有一条聚合缓存；可由 `llm_usage_events` 重算。 |
 | `idempotency_keys` | `unique(tenant_id, user_id, operation_type, idempotency_key)`；`index(tenant_id, user_id, status, updated_at desc)`；`index(expires_at)` | 支持写请求 replay、processing 并发检测和 TTL 清理；`request_hash` 用于拒绝同 key 不同 body。 |
 | `projects` | `index(tenant_id, updated_at desc, id desc) where deleted_at is null`；`index(tenant_id, status, updated_at desc, id desc) where deleted_at is null`；`unique(tenant_id, title) where deleted_at is null`；`unique(git_repo_path)`；未来如加 `slug`，加 `unique(tenant_id, slug) where deleted_at is null` | 同一租户下未删除项目标题不允许重复；标题写入前必须 `trim`，软删除项目不继续占用标题。`git_repo_path` 全局唯一，确保一个项目只绑定一个 Gitea 仓库路径。 |
-| `outlines` | `index(tenant_id, project_id, parent_id, order_index) where deleted_at is null`；`unique(tenant_id, project_id, parent_id, order_index) where deleted_at is null` | 同一父节点下排序不能撞车；同级标题允许重复。 |
+| `outlines` | `unique(tenant_id, project_id, id)`；`index(tenant_id, project_id, parent_id, order_index, id) where deleted_at is null`；`unique nulls not distinct(tenant_id, project_id, parent_id, order_index) where deleted_at is null`；复合自 FK `(tenant_id, project_id, parent_id) → outlines(tenant_id, project_id, id)` | 同一父节点下排序不能撞车，根层 NULL 同样唯一；复合 FK 从结构上禁止跨项目挂父节点；同级标题允许重复。 |
 | `volumes` | `unique(tenant_id, project_id, volume_number) where deleted_at is null`；`unique(tenant_id, project_id, id)`（供同项目复合 FK） | 同一项目内卷号唯一；active `volume_number=1` 是项目默认卷。partial unique 索引同时承载默认卷与按卷号查询，不再维护列、顺序和谓词完全相同的普通索引。 |
 | `rules` | `unique(tenant_id, project_id, chapter_number) where deleted_at is null`；`index(tenant_id, project_id, chapter_number, id) where deleted_at is null`；`index(tenant_id, project_id, volume_id, chapter_number, id) where deleted_at is null` | 一章只有一份当前细纲 / 写作规则；两个索引分别支持全项目与按卷的 keyset 列表。 |
 | `chapters` | `unique(tenant_id, project_id, chapter_number)`（**全量、含软删行**，code review #2：chapter_number 永不复用，使按号拼的 git 文件路径稳定、且 rules↔chapter_number 关联不被软删复用号串台）；`unique(tenant_id, project_id, id)`（供 review report 同项目复合 FK）；`index(tenant_id, project_id, status, chapter_number) where deleted_at is null`；`index(tenant_id, project_id, volume_id, chapter_number) where deleted_at is null`；`index(tenant_id, project_id, draft_updated_at desc, id desc) where draft_content_temp is not null and deleted_at is null` | 支持章节号唯一（永不复用）、按状态筛选、卷内排序、恢复未提交草稿，并从结构上阻止审核报告串接同租户另一项目的章节。 |

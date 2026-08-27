@@ -94,8 +94,8 @@ Phase 1 事件 kind 以本节为准；当前约 45 种 kind。
 | `chapter.created` | 创建章节元数据 | v2：`{ chapter_id, chapter_number, title, rule_id: uuid|null, volume_id: uuid }`；volume_id 必为解析后的真实卷 ID |
 | `chapter.metadata_updated` | PATCH chapters 元数据（title / summary / story_arc_id 等） | `{ before_revision, after_revision, fields_changed: string[] }` |
 | `chapter.status_changed` | status 或 `draft_substate` 切换（如 BACKLOG → DRAFTING、streaming → paused） | `{ from_status, to_status, from_draft_substate?, to_draft_substate?, reason?, task_id? }`；仅子状态变化时 from/to status 均为 DRAFTING；Writer 子状态变化必须带 task_id |
-| `chapter.draft_autosaved` | L2 服务端草稿 PATCH 成功 | `{ draft_revision, char_count_delta, session_id }`（**不记完整内容** §7） |
-| `chapter.draft_discarded` | 用户主动丢弃草稿 | `{ draft_revision, session_id }` |
+| `chapter.draft_autosaved` | L2 服务端草稿 PATCH 成功 | `{ draft_revision, char_count_delta, session_id }`（**不记完整内容** §7）；#19 已确认 M1 首个 save 纵切暂不写，保留为独立 follow-up，不由 #175 偷带实现 |
+| `chapter.draft_discarded` | 用户主动丢弃草稿 | v1：`{ chapter_id, before_draft_revision, after_draft_revision, draft_session_id }`；不记正文，且只在真实清理时写 |
 | `chapter.reverted` | revert：把目标历史版本内容作为**新前向 commit** 重提（非 git reset） | `{ git_ref, target_sha, from_git_ref, idempotency_key, commit_message, content_hash, change_size }`（2026-06-14 与 `chapter.published` 同构对齐 + revert 专属 `target_sha`/`from_git_ref`；详见 `../services/chapter-publish-spec.md §6.2`） |
 | `chapter.generated` | Writer 生成完成并提交初稿到 Gitea | `{ git_ref, task_id, rule_id, rule_revision, base_git_ref, content_hash, change_size }`；记录实际 prompt 使用的 Rule 快照版本与 Gitea 起点 |
 | `chapter.published` | L3 用户主动 commit 到 git | `{ git_ref, idempotency_key, commit_message, content_hash, change_size }` |
@@ -105,12 +105,25 @@ Phase 1 事件 kind 以本节为准；当前约 45 种 kind。
 
 | kind | payload 概览 |
 |---|---|
-| `outline.node_created` / `outline.node_updated` / `outline.node_deleted` / `outline.node_moved` | `{ before_revision, after_revision, fields_changed?, parent_id?, order_index? }` |
+| `outline.node_created` | v1：`{ outline_id, parent_id, node_type, order_index, revision }`；不复制 title/body/metadata 正文 |
+| `outline.node_updated` | v1：`{ outline_id, before_revision, after_revision, fields_changed }`；M1 同 parent 的 `order_index` 修改归本事件 |
+| `outline.node_deleted` | v1：`{ outline_id, before_revision, after_revision, parent_id, order_index }`；M1 只允许 active 叶子 soft delete |
+| `outline.node_moved` | 后续跨 parent / 批量移动预留：`{ outline_id, before_revision, after_revision, from_parent_id, to_parent_id, from_order_index, to_order_index }`；M1 不写 |
 | `volume.created` | `{ volume_id, volume_number, title, chapter_range, is_default }`；项目创建时默认卷 `is_default=true` |
 | `volume.updated` / `volume.completed` | `{ volume_id, fields_changed }` |
 | `rules.created` | `{ rule_id, volume_id, chapter_number, detailed_outline, writing_constraints, hook_design, revision }` |
 | `rules.updated` | `{ rule_id, before_revision, after_revision, fields_changed }` |
 | `plotline.created` / `plotline.updated` / `plotline.deleted` | `{ plotline_id, before_revision, after_revision, fields_changed? }` |
+
+**Outline M1 事件边界（#178）**：create / delete 通过持久幂等 UoW 与业务行同事务提交，same-key replay 不重复事件；
+PATCH 依 expected revision 直接走 tenant transaction，字段 no-op 不推进 revision、不写事件。`order_index` 是可重编号排序键，
+不是身份；未来 move 可在一次事务内重排多行，但只为被显式移动的目标节点写 `outline.node_moved`，不能为服务端机械
+renumber 的每个 sibling 制造虚假用户动作。
+
+**L2 discard 事件边界（#175）**：service 锁定 active chapter 并校验可编辑状态与 expected `draft_revision`；真实清理把
+三列草稿状态归一为 NULL、推进 `draft_revision` 并追加一条 `chapter.draft_discarded`，三者与幂等成功快照原子提交。
+revision 匹配但本来就没有草稿时返回成功 no-op，不推进 revision、不写事件；stale revision 即使当前已无草稿也必须 409，
+不得猜测是本次命令造成的结果。
 
 ### 4.3 graph.* — 图谱抽取
 

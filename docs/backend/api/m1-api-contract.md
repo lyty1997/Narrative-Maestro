@@ -97,7 +97,7 @@ M1 用 **dev-only 登录** 跑通真实 session cookie、CSRF 与默认 tenant b
 `Idempotency-Key` 用来保护写请求重试，避免用户双击、浏览器 retry、网络断开重发时重复创建项目、重复触发 Writer 或重复 git commit。它像一次写 syscall 的“重放保护号”：key 标识用户意图，`request_hash` 校验这次 syscall 参数是否一致。
 
 **客户端 key 格式**：
-- 前端生成 key 时必须带业务前缀，格式为 `<scope>:<uuidv7>`，例如 `project.create:018f...`、`chapter.publish:018f...`、`chapter.generate:018f...`。
+- 前端生成 key 时必须带业务前缀，格式为 `<scope>:<uuidv7>`，例如 `project.create:018f...`、`outline.create:018f...`、`outline.delete:018f...`、`chapter.draft.discard:018f...`、`chapter.publish:018f...`、`chapter.generate:018f...`。
 - `scope` 前缀用于排障与可读性；服务端以路由推导的 `operation_type` 为权威操作身份，并断言 `key.scope === operation_type`，不一致即 `request.invalid_idempotency_key`。前端不得把 `tenant_id` / `user_id` 拼进 key。
 - key 只在同一次用户写操作及其 retry 中复用；用户重新点击一次新的写操作必须生成新 key。
 
@@ -224,8 +224,9 @@ M1 默认 cursor pagination；禁止 offset pagination 暴露给前端，避免�
 | `ProjectCreateRequest.title` / `ProjectPatchRequest.title` | trim 后 1-80 字符 | 同 tenant 未删除项目唯一；空白折叠由 service 处理 |
 | `ChapterCreateRequest.title` / chapter title patch | trim 后 1-120 字符 | 章节标题展示用，不存正文 |
 | `DirectorMessageCreateRequest.content` | trim 后 1-4_000 字符 | Director 对话输入；超过应让用户拆分 |
-| `OutlinePatchRequest.title` | trim 后 1-120 字符 | 大纲节点标题 |
-| `OutlinePatchRequest.body` | 0-20_000 字符 | 大纲正文块，M1 不接超大设定集 |
+| `OutlineCreateRequest.node_type` | 1-64 字符；`^[a-z][a-z0-9_]*$` | 开放但受格式约束的稳定类型 key；不建数据库 enum，前端未知值按通用节点渲染 |
+| `OutlineCreateRequest.title` / `OutlinePatchRequest.title` | trim 后 1-120 字符 | 大纲节点标题 |
+| `OutlineCreateRequest.body` / `OutlinePatchRequest.body` | 0-20_000 字符 | 大纲正文块，M1 不接超大设定集；create 缺省为空字符串 |
 | `RuleCreateRequest.detailed_outline` / `RulePatchRequest.detailed_outline` | 0-20_000 字符 | 单章细纲；create 必须显式提供（允许空字符串），patch 可选 |
 | `DraftPatchRequest.draft_content_temp` | 0-500_000 字符 | L2 临时草稿；正式版本仍走 Gitea |
 | `ChapterPublishRequest.commit_message` / `ChapterRevertRequest.commit_message` | trim 后 1-160 字符 | 走 Gitea commit message；前缀规约见 git-governance |
@@ -240,7 +241,7 @@ M1 默认 cursor pagination；禁止 offset pagination 暴露给前端，避免�
 |---|---|---|
 | `model_preferences` | JSON object；序列化后不超过 16KB | 项目级模型偏好，M1 只透传受控 key |
 | `style_config` | JSON object；序列化后不超过 16KB | 风格偏好，Stylist 完整使用在 M3 |
-| `OutlinePatchRequest.metadata` | JSON object；序列化后不超过 32KB | 大纲节点自由 metadata |
+| `OutlineCreateRequest.metadata` / `OutlinePatchRequest.metadata` | JSON object；序列化后不超过 32KB | 大纲节点自由 metadata；create 缺省为 `{}` |
 | `RuleCreateRequest.writing_constraints` / `RulePatchRequest.writing_constraints` | JSON object；序列化后不超过 32KB | 写作约束；create 缺省为 `{}` |
 | `RuleCreateRequest.hook_design` / `RulePatchRequest.hook_design` | JSON object；序列化后不超过 16KB | 章节钩子设计；create 缺省为 `{}` |
 
@@ -755,6 +756,8 @@ packages/shared/src/api/
 ├── errors.ts
 ├── auth.ts
 ├── projects.ts
+├── outlines.ts
+├── rules.ts
 ├── chapters.ts
 ├── director.ts
 ├── reviews.ts
@@ -797,14 +800,18 @@ M1 认证由**后端自管 session**（方案甲，见 §1.3a）：dev-only 登�
 | Director side | `DELETE` | `/api/v1/projects/{project_id}/director/side-threads/{side_thread_id}` | 幂等关闭并立即清除问答正文 |
 | Workflow | `POST` | `/api/v1/projects/{project_id}/stages/advance` | 用户确认推进项目阶段 |
 | Outline | `GET` | `/api/v1/projects/{project_id}/outline` | 大纲树 |
+| Outline | `POST` | `/api/v1/projects/{project_id}/outlines` | 创建根节点 / 子节点；缺省追加到同级末尾 |
 | Outline | `PATCH` | `/api/v1/outlines/{outline_id}` | 更新大纲节点，revision 乐观锁 |
+| Outline | `POST` | `/api/v1/outlines/{outline_id}/delete` | 显式、幂等地软删除叶子节点 |
 | Rules | `GET` | `/api/v1/projects/{project_id}/rules` | 章节细纲 / 写作规则列表 |
 | Rules | `POST` | `/api/v1/projects/{project_id}/rules` | 人工与未来 Director 共用的规则创建入口 |
 | Rules | `PATCH` | `/api/v1/rules/{rule_id}` | 更新规则，revision 乐观锁 |
 | Chapters | `GET` | `/api/v1/projects/{project_id}/chapters` | 章节列表 |
 | Chapters | `POST` | `/api/v1/projects/{project_id}/chapters` | 创建章节 |
 | Chapters | `GET` | `/api/v1/chapters/{chapter_id}` | 章节元数据 + 当前正文引用 |
+| Draft | `GET` | `/api/v1/chapters/{chapter_id}/draft` | 读取完整 L2 草稿；跨设备 / 刷新恢复入口 |
 | Draft | `PATCH` | `/api/v1/chapters/{chapter_id}/draft` | L2 草稿保存，draft_revision 乐观锁 |
+| Draft | `POST` | `/api/v1/chapters/{chapter_id}/draft/discard` | 显式、幂等地丢弃当前 L2 草稿 |
 | Writer | `POST` | `/api/v1/chapters/{chapter_id}/generate` | 触发 Writer 流式生成 |
 | Reviewer | `POST` | `/api/v1/chapters/{chapter_id}/review` | 触发 Reviewer textual |
 | Review decision | `POST` | `/api/v1/chapters/{chapter_id}/review-decisions` | 用户基于当前报告显式选择章节终态 |
@@ -1262,13 +1269,52 @@ schema，但合法转移始终以 §8.1 末尾的 `ALLOWED_PROJECT_TRANSITIONS` 
 
 #### GET `/api/v1/projects/{project_id}/outline`
 
+返回当前项目的完整 active 大纲树。项目创建时**不**预生成模板节点；空树是合法状态，固定返回
+`{ project_id, nodes: [] }`。`nodes` 只放根节点，每个节点的 `children` 必填并递归展开；根节点与每层 children
+均按 `order_index ASC, id ASC` 稳定排序。`order_index` 只是可被服务端重新编号的排序键，不是节点身份或业务序号。
+
 **Response `200`**：`OutlineTreeResponse`。
 
 **Errors**：`project.not_found`。
 
+#### POST `/api/v1/projects/{project_id}/outlines`
+
+创建一个根节点或 active 父节点下的子节点。本接口不推进项目阶段；M1 对所有 active 项目开放人工结构维护。
+
+**Headers**：`Idempotency-Key: outline.create:<uuidv7>`、`X-CSRF-Token`。
+
+**Request**：`OutlineCreateRequest`
+
+```json
+{
+  "parent_id": null,
+  "node_type": "act",
+  "title": "第一幕：边境流放",
+  "body": "主角被迫离京，在边境建立第一批班底。",
+  "metadata": {
+    "tone": "压抑后转燃"
+  }
+}
+```
+
+`parent_id` 省略或为 `null` 均表示根节点；非空时必须命中同 tenant、同 project、未软删父节点，否则统一返回
+`outline.not_found`。`order_index` 省略时，service 锁定 project（根层）或 parent（子层）后追加到同级末尾；显式提供时
+必须为当前同级未占用值，竞争或碰撞返回 `outline.order_conflict`。服务端生成稳定 UUIDv7；same-key replay 返回同一节点，
+不创建第二行或第二条事件。
+
+**Response `201`**：`OutlineNodeResource`。
+
+**Errors**：`project.not_found`、`outline.not_found`、`outline.order_conflict`。
+
+**Side effects**：大纲行、`outline.node_created` 与幂等成功快照在同一 PostgreSQL 事务提交。
+
 #### PATCH `/api/v1/outlines/{outline_id}`
 
-M1 只支持更新节点文本、标题、同级排序与 metadata；复杂拖拽重排可在 M2 扩展。
+M1 只支持更新节点文本、标题、同级数字排序与 metadata。`parent_id` / `node_type` 在 **M1 命令面**不可修改，
+不是永久数据不变量；后续跨 parent 拖拽以独立 move 命令增量加入，不能把 reparent 偷塞进本 PATCH。
+
+**Headers**：`X-CSRF-Token`。本 PATCH 与 Rule PATCH 一样只依赖 revision 乐观锁，不使用 `Idempotency-Key`；
+响应丢失后客户端 refetch，以服务端 current 判断是否已应用。
 
 **Request**：`OutlinePatchRequest`
 
@@ -1288,7 +1334,37 @@ M1 只支持更新节点文本、标题、同级排序与 metadata；复杂拖�
 
 **Errors**：`outline.not_found`、`outline.revision_conflict`、`outline.order_conflict`。
 
-**Side effects**：追加 `outline.node_updated` 事件。
+service 必须先校验 expected revision。可写字段与当前值完全相同时返回当前节点，不推进 revision、不写事件；
+实际变化时单条 CAS UPDATE 推进 revision，并在同一事务追加 `outline.node_updated`。M1 的同 parent
+`order_index` 变化仍属于 updated；`outline.node_moved` 专用于后续跨 parent / 批量移动契约。
+
+#### POST `/api/v1/outlines/{outline_id}/delete`
+
+M1 只允许显式软删除**叶子节点**，不级联删除后代，也不物理删除历史结构。这样未来可以增量增加 subtree delete / restore，
+而不会改变当前请求的默认安全语义。
+
+**Headers**：`Idempotency-Key: outline.delete:<uuidv7>`、`X-CSRF-Token`。
+
+**Request**：`OutlineDeleteRequest`
+
+```json
+{
+  "revision": 3
+}
+```
+
+**Response `200`**：`OutlineDeleteResponse`，包含 `{ deleted:true, outline_id, revision }`；`revision` 是软删除后推进的版本。
+
+**Errors**：`outline.not_found`、`outline.revision_conflict`、`outline.has_children`。存在 active 直接子节点时，
+service 在持锁事务内返回普通 409 `outline.has_children`，不修改任何行；用户必须自底向上删除。same-key replay
+返回首次成功快照；换新 key 访问已删除节点按 `outline.not_found` 处理。
+
+**Side effects**：单条 CAS 把目标行 `deleted_at` 置为服务端时间并推进 revision，与 `outline.node_deleted`
+及幂等成功快照同事务提交。
+
+**后续演进兼容性**：完整拖拽可新增 `POST /outlines/{id}/move`，传目标 parent 与 before/after 节点并原子重排；
+subtree delete 可在显式命令上增加非默认 mode；restore、模板批量初始化和项目/父节点级 structure revision 都是加法。
+稳定节点 ID、规范化 parent/order 列、soft delete 与预留的 `outline.node_moved` 事件使这些能力不需要重写现有树。
 
 #### GET `/api/v1/projects/{project_id}/rules`
 
@@ -1399,6 +1475,17 @@ M1 只支持更新节点文本、标题、同级排序与 metadata；复杂拖�
 
 **Errors**：`chapter.not_found`、`gitea.version_not_found`。
 
+#### GET `/api/v1/chapters/{chapter_id}/draft`
+
+读取完整 L2 服务端草稿，供刷新、崩溃恢复和跨设备继续编辑。普通 `ChapterResource` 仍只暴露草稿摘要，避免列表或详情
+默认携带最多 500,000 字符正文；编辑器必须显式调用本端点，不能从 409 `current` 反向充当正常读取通道。
+
+**Response `200`**：`DraftResource`，并设置 `Cache-Control: no-store`。active chapter 无论当前状态是否可编辑都允许读取，
+避免工作流并发变化后让用户草稿不可见；写入/丢弃仍按各自状态门禁执行。没有 L2 草稿时返回 200，
+`draft_content_temp / draft_session_id / draft_updated_at` 全为 `null`，`has_unpublished_draft=false`。
+
+**Errors**：`chapter.not_found`。跨 tenant、项目已软删或章节已软删统一按不存在处理。
+
 #### PATCH `/api/v1/chapters/{chapter_id}/draft`
 
 保存作者编辑中的 L2 草稿。这里使用独立 `draft_revision`，不推进章节主 `revision`，避免 5 秒一次的草稿写入把章节元数据版本号冲得很高。
@@ -1438,6 +1525,41 @@ M1 只支持更新节点文本、标题、同级排序与 metadata；复杂拖�
 > L2 草稿保存**不触发内容安全扫描**（不调 `ContentSafetyService`）：草稿是编辑过程中的临时态、约 5 秒一次高频写入，实时扫描既有性能开销、又会打断作者输入。违禁内容由 L3 正文 commit 前置 hook 兜底：Writer 自动 commit 走 generate 流内扫描，用户 publish / revert 在主动 `[保存版本]` / 回退时扫描（见 `../../cross-cutting/content-safety.md` §L3 与"应用时机"）；故本草稿端点错误面**不含** `content_safety.blocked`。`draft_content_temp` 上限（500,000 字符）与 `draft_revision` 乐观锁仍在本端点校验。
 
 **409 current**：必须返回当前 `draft_revision`、`draft_content_temp`、`draft_updated_at`、`draft_session_id`。
+
+#### POST `/api/v1/chapters/{chapter_id}/draft/discard`
+
+用户显式丢弃当前 L2 草稿。它是低频破坏性命令，不复用高频 PATCH save：一次点击冻结
+`chapter.draft.discard:<uuidv7>`，网络未知结果必须用同一 key 重试，不生成新的丢弃意图。
+
+**Headers**：`Idempotency-Key: chapter.draft.discard:<uuidv7>`、`X-CSRF-Token`。
+
+**状态门禁**：与保存草稿一致，只允许 `USER_REVIEW / APPROVED`。service 必须先锁 active chapter，再在锁内校验状态和
+`draft_revision`；状态已变化时返回 `chapter.edit_not_allowed` 并保留 L1/L2，防止迟到 tab 删除工作流已前进后的草稿。
+
+**Request**：`DraftDiscardRequest`
+
+```json
+{
+  "draft_revision": 5
+}
+```
+
+`draft_session_id` 不由客户端提交：它是服务端当前草稿的审计来源，不是授权或第二把锁；并发权威仍是单调
+`draft_revision`。revision 匹配且存在草稿时，单条 UPDATE 清空 `draft_content_temp` / `draft_session_id` /
+`draft_updated_at`、推进 `draft_revision`，不修改章节主 `revision / status / git_ref`。revision 匹配但本来就无草稿时，
+返回成功 no-op，不推进 revision、不写事件。
+
+**Response `200`**：`DraftDiscardResponse`。首次真实清理 `discarded=true`；匹配 revision 的无草稿 no-op 为
+`discarded=false`。same-key replay 返回首次冻结结果。
+
+**Errors**：`chapter.not_found`、`chapter.draft_revision_conflict`、`chapter.edit_not_allowed`、通用幂等错误。
+stale revision 即使当前已无草稿也返回 409 + `DraftConflictCurrent`，不能把另一 publish/discard 的结果猜成本操作成功。
+
+**Side effects**：真实清理与 `chapter.draft_discarded`、幂等成功快照同一 PostgreSQL 事务提交；EventStore 失败时清理
+一并回滚。无草稿 no-op 不写事件。丢弃不做内容安全扫描，因为内容不会进入已发布正文线。
+
+**L1 顺序**：前端只有收到首次成功或 same-key success replay，并确认响应 `has_unpublished_draft=false` 后才删除对应
+localStorage；409、422、5xx 或未知结果一律保留 L1 并先对账。
 
 #### POST `/api/v1/chapters/{chapter_id}/generate`
 
@@ -1603,7 +1725,7 @@ Rule 快照。Rule 必须命中 Chapter 的 tenant / project / `chapter_number` 
 
 **Errors**：`chapter.not_found`、`chapter.revision_conflict`、`chapter.draft_revision_conflict`、`chapter.git_ref_conflict`、`chapter.invalid_transition`（仅 `submit_for_review=true` 且当前状态不可迁 `REVIEWING` 时）、`content_safety.blocked`、`gitea.unavailable`。
 
-**Side effects**：Gitea commit；更新 `chapters.git_ref`、`revision`；清空 `draft_content_temp`；追加 `chapter.published` 事件。
+**Side effects**：Gitea commit；更新 `chapters.git_ref`、`revision`；清空 `draft_content_temp / draft_session_id / draft_updated_at` 并推进 `draft_revision`；追加 `chapter.published` 事件。
 
 #### GET `/api/v1/chapters/{chapter_id}/versions`
 
@@ -1901,7 +2023,16 @@ interface StageAdvanceRequest {
 
 interface OutlineTreeResponse {
   project_id: UUIDv7;
-  nodes: OutlineNodeResource[];
+  nodes: OutlineTreeNodeResource[];
+}
+
+interface OutlineCreateRequest {
+  parent_id?: UUIDv7 | null;
+  node_type: string;
+  title: string;
+  body?: string;
+  order_index?: number;
+  metadata?: Record<string, unknown>;
 }
 
 interface OutlinePatchRequest {
@@ -1910,6 +2041,16 @@ interface OutlinePatchRequest {
   body?: string;
   order_index?: number;
   metadata?: Record<string, unknown>;
+}
+
+interface OutlineDeleteRequest {
+  revision: number;
+}
+
+interface OutlineDeleteResponse {
+  deleted: true;
+  outline_id: UUIDv7;
+  revision: number;
 }
 
 interface OutlineNodeResource {
@@ -1922,8 +2063,15 @@ interface OutlineNodeResource {
   body: string;
   metadata: Record<string, unknown>;
   revision: number;
-  children?: OutlineNodeResource[];
 }
+
+interface OutlineTreeNodeResource extends OutlineNodeResource {
+  children: OutlineTreeNodeResource[];
+}
+
+// shared zod 实现必须用 z.lazy 定义递归树节点；响应树只把根节点放在 nodes，children 永远存在。
+// create/PATCH 与 revision conflict 的 current 使用不含 subtree 的 OutlineNodeResource，避免一次单行写返回整棵后代树。
+// parent_id / node_type 不进入 M1 PATCH 只是命令面限制；字段继续保留，供后续 move/type-change 增量命令复用。
 
 interface RulePatchRequest {
   revision: number;
@@ -1996,6 +2144,29 @@ interface DraftPatchResponse {
   draft_updated_at: ISODate;
   sync_status: 'saved_to_l2';
 }
+
+interface DraftResource {
+  chapter_id: UUIDv7;
+  draft_content_temp: string | null;
+  draft_revision: number;
+  draft_session_id: UUIDv7 | null;
+  draft_updated_at: ISODate | null;
+  has_unpublished_draft: boolean;
+}
+
+interface DraftDiscardRequest {
+  draft_revision: number;
+}
+
+interface DraftDiscardResponse {
+  chapter_id: UUIDv7;
+  draft_revision: number;
+  discarded: boolean;
+  has_unpublished_draft: false;
+}
+
+// DraftResource 必须 refine：has_unpublished_draft === (draft_content_temp !== null)；无草稿时
+// content/session/updated_at 三者全部为 null。空字符串是合法、明确存在的草稿，不能用 truthiness 判无草稿。
 
 interface ChapterGenerateRequest {
   chapter_revision: number;
@@ -2134,6 +2305,7 @@ interface ChapterRevertRequest {
 | `outline.not_found` | 404 | 大纲节点不存在或跨租户 |
 | `outline.revision_conflict` | 409 | 大纲节点 revision 不一致 |
 | `outline.order_conflict` | 409 | 同级 order_index 冲突 |
+| `outline.has_children` | 409 | M1 叶子删除命令命中仍有 active 子节点的节点；不级联删除 |
 | `rule.not_found` | 404 | 规则不存在或跨租户 |
 | `rule.chapter_conflict` | 409 | 同一项目同一章节号已有未删除 Rule |
 | `rule.revision_conflict` | 409 | 规则 revision 不一致 |
@@ -2173,7 +2345,11 @@ M1 API 相关任务完成时必须满足：
 - Reviewer 审核成功只允许 `REVIEWING → USER_REVIEW`；用户决策必须经独立 `/review-decisions` 写入口，报告 conclusion / severity、Director 文本与 `auto_advance` 都不能直接推进三个终态。
 - review mapper 必须穷尽内部 conclusion / severity；未知值 fail closed，不允许 default 或降级到 `pass / minor`。
 - 所有 `ConflictErrorCode` 乐观锁 / git ref 冲突返回 409 且带 `current`；其它 409 走普通错误封套。
-- Project / Chapter / Outline / Rule 写操作必须追加对应 EventStore 事件。
+- Project / Chapter / Outline / Rule 的真实业务变化必须追加对应 EventStore 事件；明确声明的 no-op 不制造事件。
+- Outline 验收覆盖空树、根/子 create replay、根层 NULL order 唯一、PATCH no-op/stale、并发 child create vs leaf delete、
+  `outline.has_children` 零级联副作用与确定性递归排序。
+- L2 draft 验收覆盖完整 GET/no-store、空字符串草稿、discard success/replay/no-op/stale/status race、事件失败回滚；
+  discard 与 publish 后三列规范 NULL、draft revision 推进，失败/未知结果不得诱导前端清 L1。
 - 所有 LLM 调用必须按 provider transport 通过 `meteredLlmCall`（同步）或 `meteredLlmStream`（流式），usage 写入失败时业务调用失败；Director M1 虽是同步 HTTP，内部 provider stream 仍走后者。
 - Writer generate SSE chunk 带 `sequence` / `request_id` / `trace_id` / `task_id`。
 - `publish` / `revert` 不使用 git reset，必须通过新 commit 表达版本变化。

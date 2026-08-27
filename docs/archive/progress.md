@@ -4213,3 +4213,24 @@ Context 共用；预算连一个完整 code point 都容不下时明确报 budge
 通过，变更文件 ESLint 定向通过；完整 `pnpm verify` 的首次沙箱内运行按 ENV-12 在 `spawnSync git EPERM` fail closed，沙箱外首轮
 lint 捕获 4 个实现风格问题、次轮 typecheck 捕获 2 处 unchecked index 表达，均修正根因后最终全绿：35 份文档引用、裸 NUL、
 Prettier、TypeScript、ESLint 与 50 files / 594 tests 通过，另有既有 1 file / 1 test skipped；`git diff --check` 通过。
+
+### 2026-08-27 | #178 Outline 演进契约与 #175 L2 草稿生命周期确认
+
+**用户确认与范围**：用户确认 #178 采用“完整规范化树模型 + M1 受限命令面”，并确认 #175 的 L2 草稿读取、幂等丢弃与
+统一清理方案。本轮只更新设计真相源和 Issue 契约，不写 production code、migration 或前端；实现分别由 #176/#172 与
+#179/#166 承接。
+
+**#178 决议**：项目大纲允许空树，不随模板 bootstrap；新增幂等 create 与 leaf-only soft-delete，字段/数字 order PATCH
+继续只靠 row revision。M1 不允许 reparent/type-change、拖拽、批量 reorder、subtree delete/restore；这些限制只属于当前
+命令面。底层从第一版保留稳定 UUID、开放 node type、parent/order/revision/soft-delete、复合 parent FK 与根层 NULL sibling
+唯一；`order_index` 明确为可重编号排序键。未来 move/reorder/structure revision 以新增命令/字段演进，不重写现有树；
+`outline.node_moved` 保留为后续独立事件，M1 同 parent 数字排序仍写 node_updated。
+
+**#175 决议**：新增专用 `GET /chapters/{id}/draft` 返回完整 L2 且 no-store；显式
+`POST /chapters/{id}/draft/discard` 以 draft revision + `chapter.draft.discard` Idempotency-Key 收敛未知结果。真实清理、
+正常 publish 与无变化 publish 都把 content/session/server timestamp 三列归一为 NULL并推进 draft revision；discard 不动
+主 revision/status/git ref，无草稿匹配请求是无事件 no-op，stale 始终 409。前端只有 success/replay 后才清 L1。
+`chapter.draft_autosaved` 继续遵守 #19 已确认的后移边界，本轮只要求低频显式 `chapter.draft_discarded` 审计。
+
+**同步与验证**：API、data model、EventStore、Repository/事务、publish、并发、前端模块/编辑器、i18n、architecture 与
+implementation plan 已同步；`pnpm check:docs` 扫描 35 份 Markdown 全部引用完整，`git diff --check` 通过。

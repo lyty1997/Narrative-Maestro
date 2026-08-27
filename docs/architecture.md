@@ -967,6 +967,11 @@ Phase 1 不将大纲工作台与细纲工作台拆成两个独立一级区，而
 
 补充：时间线视图在 Phase 1 中应支持**只读的多轨时间线表达**，用于展示不同 plotline 在章节或关键结构节点上的分布与推进，而不在第一阶段引入复杂拖拽编辑。
 
+M1 的大纲树采用“完整模型、受限命令面”：底层从第一版保留稳定节点 ID、parent、order、开放 node type、revision 与
+soft delete；UI/API 只开放空树起步、根/子节点创建、字段/数字排序 PATCH 和叶子删除。parent/type 修改、跨层拖拽、批量
+reorder、subtree delete/restore 与结构级 revision 后续以新增命令/字段演进，不能为赶 M1 把树降成 JSONB 或把 order/path
+当节点身份。直接编码契约见 `backend/api/m1-api-contract.md §7.4`。
+
 ### 10.5 时间线与图谱的定位
 
 时间线工作台与知识图谱区都应作为一级工作台存在。二者都属于系统核心结构能力，不应被降级为附属视图。
@@ -1041,6 +1046,8 @@ Writer / API，HTTP 层再分配从 1 开始的 wire `sequence`。客户端断�
 > 摘要：
 > - 编辑器：**TipTap** WYSIWYG markdown（基于 ProseMirror，类 Word 体验）
 > - 三层草稿保护：L1 localStorage（5s 节流）+ L2 服务端 `draft_content_temp` 字段（5s 静默 / 60s 强制 / beforeunload）+ L3 用户主动 git commit
+> - L2 完整正文走专用 `GET /chapters/{id}/draft` 且 no-store；显式 discard 以 draft revision + Idempotency-Key 防止 stale tab/未知结果误删，成功后前端才清 L1
+> - publish / 无变化 publish / discard 统一把 L2 content/session/server timestamp 清为 NULL并推进 draft revision；revert 保留草稿
 > - A1 编辑入口：USER_REVIEW + APPROVED 状态显示 `[编辑章节正文]` 按钮
 > - A3 实时指示器（Google Docs 风格）/ A4 三按钮工具栏 / A5 多 tab 冲突弹窗 / A6 状态机过渡
 > - 4 个版本 API：`GET versions` / `GET versions/{sha}` / `GET diff` / `POST revert`

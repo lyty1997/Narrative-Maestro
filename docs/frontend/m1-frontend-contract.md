@@ -84,10 +84,10 @@ apps/web/
 | `/projects` | 项目列表 + 创建项目 | `GET/POST /api/v1/projects` | 空状态直接给创建入口；创建成功跳项目工作台。 |
 | `/projects/[projectId]` | 项目默认入口 | `GET /api/v1/projects/{id}` | 默认跳 `/inspiration`。跨租户 / 删除项目按 404 显示。 |
 | `/projects/[projectId]/inspiration` | Director 对话 | Director messages / send API | M1 主入口；阶段推进按钮在这里出现。 |
-| `/projects/[projectId]/outline` | 简化大纲 | Outline API | 支持基础字段编辑；复杂拖拽后移。 |
+| `/projects/[projectId]/outline` | 简化大纲 | Outline GET/create/PATCH/delete commands | 空树、根/子节点创建、字段编辑、数字排序与叶子 soft-delete；复杂拖拽后移。 |
 | `/projects/[projectId]/rules` | 章节规则 / 细纲 | Rules API | M1 为列表 + 详情表单，不做高级规则编辑器。 |
 | `/projects/[projectId]/chapters` | 章节列表 | Chapters list / create | 支持创建章节与进入章节详情。 |
-| `/projects/[projectId]/chapters/[chapterId]` | 章节生成 / 审阅 / 版本 | Chapter detail / generate / review / review-decisions / publish / versions | Writer SSE、Reviewer textual 与用户最终决策的主 UI。 |
+| `/projects/[projectId]/chapters/[chapterId]` | 章节生成 / 审阅 / 版本 | Chapter detail / draft read-save-discard / generate / review / review-decisions / publish / versions | Writer SSE、Reviewer textual、用户最终决策与作者三层草稿的主 UI。 |
 | `/projects/[projectId]/settings` | 项目设置 | Project patch API | 只放 M1 已有字段：标题、模型偏好、风格配置、流程开关。 |
 
 M1 必须隐藏或不注册的入口：KNOWLEDGE_GRAPH、IMPORT_ANALYSIS、Stylist、billing、admin、用户中心、完整移动端工作台。用户不能通过 URL 进入未实现阶段；如果直接访问，返回 404 或跳回项目工作台。
@@ -142,7 +142,9 @@ interface ApiFetchOptions<TRequest, TResponse> {
 - `credentials: "include"` 固定开启，让浏览器带 Auth.js session cookie。
 - `X-Trace-Id` 每次用户操作生成一次，并传给该操作产生的 API / SSE；没有传入时 client 兜底生成。
 - 所有非 GET / HEAD 的 `/api/v1/*` 写请求先取 CSRF，再带 `X-CSRF-Token`。
-- 写请求必须由 mutation hook 生成 `Idempotency-Key`；同一次用户操作重试复用同一个 key，不在每次 retry 重新生成。
+- 只有逐接口契约明确要求持久幂等的命令由 mutation hook 生成 `Idempotency-Key`；同一次用户操作重试复用同一个 key，
+  不在每次 retry 重新生成。revision-guarded `outline/rule PATCH` 与高频 draft PATCH 不带 key，未知结果先 refetch/current
+  对账；API client 不得凭 HTTP method 猜测幂等策略。
 - 请求 body 禁止包含 `tenant_id` / `user_id`；这两个字段只来自服务端 session。
 - cursor 是不透明字符串，前端只保存和原样传回，不解析。
 
@@ -190,6 +192,7 @@ export const qk = {
   rules: (projectId: string) => ["rules", "list", projectId] as const,
   chapters: (projectId: string) => ["chapters", "list", projectId] as const,
   chapter: (chapterId: string) => ["chapters", "detail", chapterId] as const,
+  chapterDraft: (chapterId: string) => ["chapters", "draft", chapterId] as const,
   chapterVersions: (chapterId: string) => ["chapters", "versions", chapterId] as const,
   chapterVersionContent: (chapterId: string, sha: string) => ["chapters", "versions", chapterId, sha] as const,
   chapterDiff: (chapterId: string, baseSha: string, headSha: string) => ["chapters", "diff", chapterId, baseSha, headSha] as const
@@ -208,6 +211,7 @@ tenant 不进入 query key。tenant 是服务端 session 推导出的命名空�
 | Director messages | stale 10s；以 `client_message_id` 追加/对账 optimistic user message | send 成功、HTTP abort 或未知网络结果后 invalidate messages |
 | 大纲 / 规则 | stale 15s | PATCH 成功后更新对应 item 或 invalidate whole tree/list |
 | 章节列表 / 详情 | stale 15s | create / generate done / review / review decision / publish / revert 后 invalidate |
+| L2 chapter draft | 仅编辑器打开期间内存缓存；`gcTime` 有界，不持久化 | save 后写回 revision；discard/publish/logout 后 remove，409 时以 current 对账 |
 | version content by sha | immutable；`staleTime: Infinity` | sha 内容不可变，不主动失效 |
 
 Retry 规则：网络错误最多重试 1 次；`400/401/403/404/409` 不自动重试。LLM / quota 错误不由 React Query 自动重试，用户显式点击后才重新触发。
@@ -258,6 +262,7 @@ Zustand 只存 UI 状态：当前侧栏折叠、当前打开的弹窗、当前�
 | `request.invalid_cursor` | 停止自动翻页，显示“列表状态已失效，请刷新”。 |
 | `*.not_found` | 对路由资源显示 404；对嵌套资源显示局部空态。 |
 | `*.revision_conflict` | 打开 conflict dialog；M1 大纲 / 规则默认提供“重新加载服务端版本”。 |
+| `outline.has_children` | 保留节点与本地表单，refetch tree 并提示先自底向上删除；不得改成级联确认。 |
 | `chapter.draft_revision_conflict` | 走编辑器多 tab 冲突弹窗，详见 `editor-and-author-mode.md`。 |
 | `chapter.git_ref_conflict` | 提示先查看最新版本 / diff，再重新发布。 |
 | `review.report_not_found` | 不猜测或替换报告；refetch 章节详情，若仍不存在则隐藏决策按钮并显示报告已不可用。 |
@@ -349,9 +354,16 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
 
 ### 10.5 Outline / Rules
 
-- M1 表单按字段保存，PATCH 必须带 revision。
-- 409 时展示服务端 current；M1 默认动作是“加载服务端版本”，不做自动 merge。
-- 排序只支持简单上移 / 下移或数字 order_index；复杂拖拽后移。
+- Outline 空树显示显式“创建首个节点”，项目创建不预填模板节点。create 可选 parent，`order_index` 缺省时让服务端追加；
+  一次点击生成并复用 `outline.create:<uuidv7>`。
+- Outline 表单按字段 PATCH，必须带 revision；M1 不允许改 `parent_id / node_type`。字段 no-op 保持当前 revision。
+- M1 排序只提供数字 `order_index`，该值是可重编号排序键，不是节点编号；上移/下移、拖拽、跨 parent move 与自动重排后移。
+- 删除按钮仅对 UI 当前所见叶子开放，但服务端 `outline.has_children` 才是最终守卫；一次点击复用
+  `outline.delete:<uuidv7>`。成功只移除该 soft-deleted 叶子；失败不从 cache 乐观抹掉整棵子树。
+- Outline/Rule 的 revision 409 展示服务端 current；M1 默认动作是“加载服务端版本”，不做自动 merge。
+- Rule 继续按字段保存；create 使用 `rule.create` key，PATCH 只带 revision、不带幂等 key。
+- 完整 Outline 数据模型已保留 parent/order/type/revision/soft-delete；未来 move/subtree/restore 使用新增命令，前端不得把
+  当前 PATCH 或 delete 解释成永久能力上限。
 
 ### 10.6 Chapters / Writer / Reviewer
 
@@ -362,7 +374,10 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
 - 仅在当前 `ChapterResource.status === 'USER_REVIEW'` 且 `latest_review` 存在时显示三个独立按钮：`[确认通过]`、`[修改章节]`、`[阻塞并修复上游]`，分别向 `POST /api/v1/chapters/{chapter_id}/review-decisions` 发送 `APPROVED / REVISING / BLOCKED`。每次点击生成一次 `chapter.review.decision.create:<uuidv7>` 幂等 key；未知网络结果复用原 key，不能根据 Reviewer conclusion 代点或生成新 key 猜测重试。
 - 决策请求必须带 refetch 后的当前 `chapter_revision` 与精确 `review_report_id`；客户端不提交 `git_ref`。`chapter.revision_conflict`、`review.report_not_found` 或 `review.report_stale` 后只 refetch / 提示用户重新判断，不自动改用最新报告重放原决定。
 - 版本历史提供 list / read / diff / revert 的轻量 UI；diff 超限时按 `diff_truncated` 显示提示。
-- 作者编辑入口和 TipTap 规则全部引用 `editor-and-author-mode.md`，本手册不重复定义。
+- 作者编辑器打开时显式 `GET /chapters/{id}/draft` 读取完整 L2，不从 ChapterResource 摘要或 409 current 猜正文；draft query
+  只在内存存在，logout 时清理。丢弃操作冻结 `chapter.draft.discard:<uuidv7>`，只有首次成功或 same-key success replay
+  确认服务端无草稿后才删除 L1；409/422/未知结果保留本地正文。
+- 作者编辑入口、TipTap、三层保存与冲突细节全部引用 `editor-and-author-mode.md`，本手册不重复定义。
 
 ---
 
@@ -372,9 +387,10 @@ M1.C.* 完成时至少覆盖：
 
 - API client 单测：成功包裹解析、错误包裹解析、CSRF 重试一次、Idempotency-Key 复用、禁止 body 带 `tenant_id` / `user_id`。
 - 状态映射单测：project / chapter / draft / SSE 状态枚举都有 UI 映射，未知状态走保守 fallback。
-- Query key 单测：所有 key 由工厂生成，包含 project / chapter 维度，不包含 tenant 维度。
+- Query key 单测：所有 key 由工厂生成，包含 project / chapter / chapterDraft 维度，不包含 tenant 维度；draft 不持久化。
 - SSE parser 单测：content / thinking / progress / usage / error / done、sequence 去重、usage_event_id 去重、多 attempt usage、gap 标记、abort。
-- 组件测试：loading / empty / error / unauthorized / conflict 五种状态。
+- 组件测试：loading / empty / error / unauthorized / conflict 五种状态；Outline 额外覆盖空树、leaf-only delete 与
+  has_children，编辑器覆盖 draft read/discard replay/stale 且失败不删 L1。
 - Playwright 冒烟：login -> projects -> create project -> director -> outline -> create chapter -> generate -> review -> approve。
 
 UI 任务完成前必须做实际渲染验证；涉及响应式布局时至少检查桌面宽度和 390px 移动宽度，确保文字和控件不重叠。

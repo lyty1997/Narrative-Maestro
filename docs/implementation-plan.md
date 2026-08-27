@@ -340,6 +340,7 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
 
 > 与 Track A 并行，但只做服务业务地基的 UI。完整 i18n、复杂设计系统、图谱视图和移动端 review 后移。
 > Track C 编码前统一对照 `docs/frontend/m1-frontend-contract.md`；前端不得绕过该手册直接手写 fetch、query key、SSE parser 或错误码渲染逻辑。
+> GitHub 原生任务树以 #157 为 tracker；6 个路线图主任务、终端验收节点与 blocked-by DAG 均从该 Issue 导航。
 
 - [x] **M1.C.01** Next.js App Router smoke shell（1 PD）
   描述：apps/web Next.js App Router、基础 layout / page / styles、生产 build 可通过。
@@ -372,16 +373,16 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   风险：公开 Director SSE / 流式 UI 留 #134，M1 仅完整同步回复与有界 refetch 对账。
 
 - [ ] **M1.C.06** OUTLINE 简化工作台（2 PD）
-  描述：大纲节点增删改 + 字段级 PATCH；409 冲突 M1 只提供重新加载。
-  依赖：M1.A.08 / M1.C.04
-  DoD：基础大纲编辑可保存；多 tab 同改触发 409 并展示当前服务端值。
-  风险：拖拽排序和复杂树编辑可后移，先保证结构数据可写。
+  描述：#178 已确认“完整规范化树模型 + M1 受限命令面”：空树起步、根/子节点幂等创建、title/body/metadata/数字 order PATCH、active 叶子幂等 soft-delete；parent/type 修改、跨层 move、批量 reorder、subtree delete/restore 后移。后端 migration/Repository/Service/API 由 #176，Outline UI 由 #172，Rules UI 由 #174 跟踪。
+  依赖：M1.A.08 / M1.C.04 / #178 设计落盘；实现 DAG 为 #178 → #176 → #172，#174 可在工作台/API client 后独立推进。
+  DoD：空树与非空递归树稳定读取；基础增删改可保存；create/delete replay 不重复行/事件；多 tab PATCH 触发 409 + current；有子节点删除返回 `outline.has_children` 且零级联副作用。
+  风险：`order_index` 只是可重编号排序键，不得变成节点身份；根层 NULL sibling 唯一和复合 parent FK 必须在数据库真实约束，不能只靠 service 检查。
 
 - [ ] **M1.C.07** 章节生成 / 审阅 UI（3 PD）
-  描述：触发 Writer、fetch-based SSE 流式渲染、本地停止接收 / 刷新恢复、Reviewer textual 报告折叠面板、USER_REVIEW → APPROVED 一键确认；M1 不做真正后端暂停 / 恢复。
+  描述：触发 Writer、fetch-based SSE 流式渲染、本地停止接收 / 刷新恢复、Reviewer textual 报告折叠面板、USER_REVIEW → APPROVED 一键确认，并按 `editor-and-author-mode.md` 接章节列表/版本与作者编辑。#175 已确认把 L2 补齐为专用 GET + 幂等 discard + publish/discard 规范清理；后端由 #179、TipTap 三层编辑由 #166 跟踪。
   依赖：M1.B.04 / M1.B.05 / M1.C.04
-  DoD：单章从 BACKLOG 到 APPROVED 可在 UI 跑通；关键状态和错误码可见。
-  风险：局部改写、整章重写、复杂 diff 交互后移。
+  DoD：单章从 BACKLOG 到 APPROVED 可在 UI 跑通；刷新/跨设备可读完整 L2；discard success/replay 后才清 L1，stale/status/未知结果保留；publish/discard 后 L2 content/session/time 规范为空且旧 save 被 draft revision fence；关键状态和错误码可见。
+  风险：`chapter.draft_autosaved` 仍按 #19 的既有决定留独立 follow-up；局部改写、整章重写、复杂 diff 交互与完整 PWA 后移。
 
 ### 4.4 Track D — DevOps + 验证（8 PD）
 

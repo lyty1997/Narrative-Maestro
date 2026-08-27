@@ -171,6 +171,7 @@ M1 新增错误码必须同时更新：`backend/api/m1-api-contract.md §9`、sh
 |---|---|---|
 | `chapter.not_found` | 404 | 访问不存在的章节 |
 | `chapter.draft_revision_conflict` | 409 | 多 tab 编辑 draft_revision 不一致（W+ §8.8） |
+| `outline.has_children` | 409 | M1 叶子删除命中仍有 active 子节点；提示先自底向上删除，不提供级联兜底 |
 | `chapter.streaming_locked` | 423 | DRAFTING.streaming Valkey 短租约被另一端持有 |
 | `director.turn_in_progress` | 409 | 同一项目唯一主 conversation 已有另一幂等 turn 持有协调 lease；本条 user 未落库 |
 | `director.turn_superseded` | 409 | 持久化 anchor/project fence 未命中，迟到 Director 回复被拒绝落库 |
