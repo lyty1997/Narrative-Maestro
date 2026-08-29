@@ -785,15 +785,29 @@ type OperationType =
 
 interface CommandContext {
   operationType: OperationType; // 业务操作标识；唯一约束与 request_hash 的权威来源
-  idempotencyKey: string; // 客户端 <scope>:<uuidv7>；服务端断言 scope === operationType
+  idempotencyKey: string; // 通常由客户端生成；chapter.review 例外由 auto request event ID 确定性派生
 }
 ```
 
 只有公开契约明确要求持久 `Idempotency-Key` 的 service 方法接收 `CommandContext`，并统一返回
 `IdempotentOutcome<DomainRecord>`（§7.2）。revision-guarded draft save、Outline/Rule update 与
 Project PATCH/DELETE 不属于 `OperationType`，直接走 tenant transaction；响应未知时由客户端 refetch/current 对账，不能伪造
-幂等 replay。#176 / #179 中先触碰 shared `OperationTypeSchema` 的实现必须一次性对齐本清单（含移除遗留的
-`project.update / project.delete / chapter.draft.save / outline.update`）；后合入者只消费/复核，不能各留半套枚举。
+幂等 replay。
+
+`OperationType` 的**唯一物理 ABI owner** 是 `packages/shared/src/idempotency.ts`：`OPERATION_TYPES` 是精确常量元组，
+`OperationTypeSchema` 与 TypeScript `OperationType` 只能从它派生，并继续由 `@narrative-maestro/shared` 根出口导出。该文件必须精确
+等于上方 13 项，不允许保留 `project.update / project.delete / chapter.draft.save / outline.update` 等无持久 key 的“兼容成员”。
+数据库列刻意保持 `text + 长度/文法 CHECK`：PG 只拒绝结构非法值，当前应用可执行的语义闭集由 shared ABI 拒绝；二者不是两份
+重复枚举，也不为每次新增 operation 改成 PG enum migration。
+
+M1.C 由独立 shared ABI 叶子一次性收口该文件、根 export、exact-set golden 与遗留测试；#164 / #196 / #198 / #204 都只能消费，不能
+顺手增删枚举。#194 独占 Outline DTO 与 `outline.has_children` 等 Outline 专属 ABI，#202 独占 DraftResource / Discard DTO，
+#181 独占 AuthorIntent / ReviewBasis。未来若新增持久幂等操作，必须先建立或明确指定 shared ABI owner 并让业务纵切 blocked-by，
+禁止恢复“先触碰者负责”。
+
+`chapter.review` 的 M1 例外：key 固定 `chapter.review:<review.auto_requested.event_id>`，不是浏览器新建的用户操作 ID；受控 HTTP
+wake 也必须携同一 key/request ID。该例外只改变身份来源，不改变 `(tenant,user,operation,key)` 唯一作用域、request hash、
+processing/retryable/final/replay 语义。
 
 幂等方法入参均为 domain 形状，service 内部用 command 算 `requestHash` + 组装 UoW opts 调
 `withIdempotentUnitOfWork`；replay 命中时只有持久化 snapshot、无 domain result，故必须透出 outcome 由 handler 据
@@ -845,6 +859,9 @@ Project PATCH/DELETE 不属于 `OperationType`，直接走 tenant transaction；
   内容字段可改；revision 不匹配必须抛
   `new ConflictDomainError("rule.revision_conflict", currentRuleResource, { params: { rule_id, expected_revision, actual_revision } })`。
   实际字段无变化时返回当前记录且不加 revision/不 append；有变化时 UPDATE 与 `rules.updated` 同事务。
+- `hookDesign.author_intents` 使用 `auto-review-spec §3` 的 strict inner schema；提供 related outline 时在同 tenant transaction
+  校验 active 同项目节点。Intent ID 重复、kind/summary/payoff 越界在共享 zod 前置拒绝，跨项目 outline 按 not-found；任何 intent
+  变化仍只是 Rule 行 CAS，不创建旁路“当前意图”缓存。
 
 ### 8.2b OutlineService（#178）
 
@@ -885,6 +902,29 @@ revert 继续与草稿正交，三列和 draft revision 原样保留。
 1. 校验 `draft_revision` / `chapter_revision` / `git_ref`。
 2. 调 Gitea commit 或复用 content_hash 对应 commit。
 3. PG transaction 内更新 `chapters.git_ref` / `revision`，写 `chapter_versions`，append EventStore，mark idempotency success。
+
+### 8.3a AutoReviewCoordinator 与冻结审核基线
+
+- Writer/publish/revert 真正进入 REVIEWING 的最终 tenant transaction，必须在对应版本事件后追加
+  `review.auto_requested`；`cause_event_id` 指向该版本事件。Chapter 状态、版本业务事实、request 任一失败整体回滚。
+- request payload 保存 `auto-review-spec §4` 的完整、经 shared schema 校验的 Rule snapshot。Writer 使用任务起点实际消费的
+  snapshot；publish/revert true 使用 expected rule revision 预读的 snapshot。不得在 coordinator 执行时调用 `findRuleById`
+  重解释旧 request。
+- EventStoreRepository 增加 system-only `listUnsettledAutoReviewRequests(cursor,limit)`：用 `(kind,created_at,event_id)` 索引枚举
+  `review.auto_requested`，排除已有 cause-linked `review.report_created | review.auto_failed`。system 查询只返回重建 tenant context
+  所需最小 envelope + frozen payload，不返回章节正文。
+- Coordinator 以 `chapter.review:<request.event_id>` 调 Reviewer。多实例不另建 PG queue lock；现有 idempotency begin 是唯一
+  provider claim，in-progress/replay 是正常竞争结果。进程内 cursor/timer 不是权威，启动与周期扫描必须可从 PG 恢复。
+- ReviewOperationContext 提升版本并冻结 `auto_review_request_id/task_id/report_id/chapter_id`；同 key reclaim 复用。Reviewer
+  task start/report success/final auto failure均以 request 为 cause，partial/mismatched evidence fail closed。
+- ReviewReportRepository insert/read 映射新增 reviewed rule ID/revision/intent IDs；列表与 latest 不能丢字段。用户决策继续校验
+  latest report + reviewed git；Rule basis 字段服务审核可追溯与后续 L3 强制重审，不授权报告自动决定章节终态。
+- publish/revert false 在 Gitea 前读取 latest report 与 current bound Rule；revision 不同或无可证明同基线报告时抛
+  `review.intent_requires_review`。true 则要求 expected rule ID/revision 并冻结 snapshot；不能只靠前端 toggle。
+- retryable 失败不 settlement request；failed-final 的 idempotency CAS 与 `review.auto_failed` 同事务。ChapterResource 的
+  auto-review summary 是 events + idempotency 的只读投影，GET 不启动 provider。
+- 既有 REVIEWING 行若没有 request snapshot，migration 必须 fail loud 并要求显式修复/清理测试 fixture；禁止拿 current Rule
+  猜旧审核基线后批量伪造 request。
 
 ### 8.4 AuthService.ensureDefaultTenant
 

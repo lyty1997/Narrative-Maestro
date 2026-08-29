@@ -4249,3 +4249,536 @@ Prettier、TypeScript、ESLint 与 50 files / 594 tests 通过，另有既有 1 
 
 **同步与验证**：API、data model、EventStore、Repository/事务、publish、并发、前端模块/编辑器、i18n、architecture 与
 implementation plan 已同步；`pnpm check:docs` 扫描 35 份 Markdown 全部引用完整，`git diff --check` 通过。
+
+### 2026-08-27 | M1 项目阶段闭环收窄为 INSPIRATION → OUTLINE
+
+**用户确认与范围**：M1 普通创建路径只实现用户显式确认的 `INSPIRATION → OUTLINE`。进入 OUTLINE 后允许继续使用
+Outline、Rules、Chapters 模块完成大纲、细纲、章节生成、审核与用户决策最短链，但模块导航不拥有项目状态；M1 不新增
+`OUTLINE → RULES → KNOWLEDGE_GRAPH → WRITING` 阶段命令、门槛、错误码或事件。
+
+**契约收口**：工作台顶部始终展示服务端 `ProjectResource.status`，Rules / WRITING 导航只切 URL，其中 WRITING 是 Chapters
+模块标签；前端不得按当前页面或章节状态推导项目已进入 RULES / WRITING。M1 Playwright 路径改为“显式进入 OUTLINE → 维护
+Outline / Rule → 创建并生成章节 → Reviewer textual → APPROVED”，并验证后续项目状态仍为 OUTLINE，避免测试倒逼出未设计的
+阶段接口。完整项目阶段链继续保留为 Phase 1 后续增量，不改写架构状态机的长期目标。
+
+### 2026-08-27 | M1 Web/API 同源代理与部署边界确认
+
+**用户确认与范围**：M1 浏览器统一请求当前 origin 的 `/api/*`；本地开发与 Playwright 由 Next.js server-side rewrite 代理到
+API，正式部署预留 Caddy 同源分流。Hono API 继续关闭 CORS，前端不暴露或拼接绝对 API URL。M1.C 负责本地/CI 浏览器闭环与
+代理契约，不新增 Web 生产容器、资源预算或 Caddy 根路径上线工作。
+
+**传输与安全契约**：server-only `WEB_API_PROXY_TARGET` 不进入 `NEXT_PUBLIC_*` 或浏览器 bundle，非法配置 fail loud，不能回退
+跨 origin 直连。代理透明保留 cookie/Set-Cookie、CSRF、trace、idempotency、JSON/SSE content negotiation；非 2xx JSON 仍由
+typed client 转 `ApiError`，成功 Writer 流逐步透传。浏览器 abort 只收敛本地 reader/订阅，不能冒充取消后台 Writer；开发
+Next 代理也不扩大受信 forwarded-header / client-IP 边界。
+
+**验收落点**：M1.C.02 / #164 增加真实代理链测试，覆盖 dev login cookie、CSRF、JSON success/error、延迟 SSE 首个非终态
+事件与 abort 后 durable refetch；部署实现仍由后续运维任务承接。
+
+### 2026-08-27 | 作者草稿启动恢复采用三项版本围栏
+
+**用户确认与裁决原则**：L1/L2/L3 恢复不按客户端或服务端时间戳猜“最新”，统一比较
+`chapter_revision + base_git_ref + draft_revision`。时间字段只服务相对时间 UI、排障与 `committed_to_git` 7 天 GC；任一围栏
+不一致、同 draft revision 正文不同、本地 revision 超前或 L1 schema 损坏都 fail loud，保留两侧内容并进入显式冲突流程。
+
+**L1 schema 与恢复矩阵**：`LocalDraft` 新增 `schema_version=1 / chapter_revision / base_git_ref`，并明确 `draft_revision` 是本地
+正文所基于的 L2 revision。围栏一致的 pending/sync_failed L1 可作为未同步正文恢复；synced L1 还必须与 L2 字节级相同；
+`committed_to_git` 只作备份，不自动重新载入。用户明确选择本端覆盖后才把基线更新为当前服务端围栏；接受服务端才删本端，
+稍后处理期间不自动保存。空字符串仍是草稿，损坏/未知 schema 原始值不得被同 key 覆盖。
+
+**保存与清理边界**：onChange 到最近 L1 checkpoint 的窗口最多 5s；每个 checkpoint 先尝试 L1 再调度 L2。L1 quota/写入失败
+显示本地保护失效但不阻断在线 L2，beforeunload 仅 best effort。publish 首次成功/replay 并 refetch 新围栏后把 L1 标为
+committed、保留 7 天；只有 discard 首次成功/replay 才立即删除 L1，未知结果与失败均保留。
+
+### 2026-08-27 | Outline / Rule 409 收窄为 reload-only
+
+**用户确认与范围**：M1 Outline / Rule revision conflict 不提供“一键用本地覆盖”、自动 retry/rebase/merge、三方 diff 或
+持久化冲突草稿。章节 L2 正文的数据安全与版本围栏要求更高，继续保留已确认的三选项冲突流程，不被本项改写。
+
+**交互契约**：收到带 `current` 的 409 后冻结本次本地表单快照，展示本地值与服务端当前资源；旧 revision 保存入口禁用，
+客户端不得把旧 payload 偷换成 current revision 自动重放。用户可以查看/复制本地修改；明确点击“加载服务端版本”后才以
+current 替换表单并恢复编辑，随后手工重做、发起新的 PATCH。取消/稍后处理只保留当前内存快照，不恢复 stale 写入口。
+
+**同步落点**：API `current` 语义、W+ 冲突分流、架构/Phase 1/前端手册与 M1.C.06 DoD 已统一；实现 issue #172 / #174
+必须分别证明 stale 请求无第二次自动 PATCH、服务端内容零改动、本地快照未被 409 清空，以及明确 reload 后新 revision 才可保存。
+
+### 2026-08-27 | M1 隐藏 Settings 并建立 Phase 1 后续 #180
+
+**用户确认与 M1 边界**：M1 工作台移除 Settings 导航，不注册 `/projects/{project_id}/settings`；直接访问固定 404，不提供
+空白页、“敬请期待”或临时字段表单。既有 Project PATCH API 不删除，项目创建字段与最短创作链不受影响。
+
+**后续记录**：创建独立 Phase 1 Issue #180，原生 blocked-by #160，但不挂入 #72 / #157、不阻塞 M1 关闭。#180 在编码前
+重新确认基础字段、model/style shape、成本/Stylist/路由降级的 milestone 所有权、无 project revision 下的未知结果与并发提示，
+避免和 M3.C.01 重复或让延期能力只留在聊天记录。
+
+**同步与验收**：M1 前端目录、路由表、模块职责、工作台导航、架构/Phase 1 摘要和 C.04 DoD 均改为 Settings hidden + direct
+404；#160 / #157 同步引用 #180。M1 验收必须证明无导航、直达 404 和无占位内容，不能用保留后端 PATCH 冒充设置页已交付。
+
+### 2026-08-27 | M1 Writer UI 补齐 REVISING / paused 新任务出口
+
+**用户确认与动作矩阵**：BACKLOG 显示首次“生成章节”；REVISING 显示“按当前 Rule 重新生成”；`DRAFTING.paused` 显示
+“重新生成”，两者都是完整新 task，不是作者编辑、局部改写或旧 chunk 续传。streaming 只显示进度与“停止接收”，其余审核、
+用户决策、终态和 BLOCKED 不开放 generate。
+
+**身份与收敛**：新生成点击冻结新的 `chapter.generate` key、trace 与 chapter/rule revisions。HTTP 断开、processing 或结果
+未知时只沿原 key 做有界 refetch / same-key replay，未确认终态不得另造 key；客户端收到明确 failed/cancelled 后，下一次用户
+点击才创建新 key/task。success replay 只消费 terminal 短流并 refetch `include_content=true`。
+
+**正文边界与验收**：content/thinking 只属于当前 attempt 临时 preview；失败/cancelled 不写章节 cache、作者 L1/L2 或 git，
+刷新继续展示旧 durable 版本。成功正文也必须从服务端重新读取，不能把内存拼接冒充 commit。前端/Writer/API/架构/Phase 1 与
+C.07 DoD 已同步；#168 / #170 / #173 需以状态矩阵、unknown same-key、terminal new-key、partial 丢弃与 replay refetch 证明。
+
+### 2026-08-27 | M1 Revert UI 冻结重审默认与 L2 保留
+
+**用户确认与入口**：版本 list/read/diff 对所有可读章节开放，revert 按钮只在 USER_REVIEW / APPROVED 显示，避免 M1 UI 与
+Writer streaming / Reviewer 执行并发。确认弹窗展示 target SHA、commit message 与当前 chapter revision；“恢复后重新提交审核”
+默认开启，用户明确关闭才保持原状态。
+
+**命令与失败边界**：一次点击冻结 `chapter.revert` key、target、revision、message 与 toggle；未知结果复用原 key，对账前禁用
+第二次 revert，明确失败后的新操作才换 key。revert 始终创建前向 commit，不 reset/delete 历史；公开冲突仅
+`chapter.revision_conflict`，不能伪造 git-ref conflict。`content_safety.revert_blocked` 与其它失败保持 current chapter/version/L2
+零改动并引导选择其它版本。
+
+**草稿与验收**：存在 L2 时弹窗明确说明 revert 不删除未发布草稿。成功后 invalidate/refetch chapter、versions、diff、draft；
+L2 content/session/time/revision 原样保留，新 chapter revision/git ref 使旧 L1/L2 基线按已确认三项围栏进入冲突。前端、编辑器、
+API、publish、架构/Phase 1 与 C.07 DoD 已同步；#167 / #162 / #173 负责入口矩阵、默认 toggle、same-key、前向 commit 与草稿保留证据。
+
+### 2026-08-27 | 自动 Reviewer 与本章创作意图设计确认及 Issue 子树
+
+**用户确认与问题来源**：Reviewer 在 Writer 初稿完成后必须自动执行，不要求人工点击；同理 author publish/revert 选择重审后
+也不能停在 REVIEWING。作者临时加入悬念、伏笔或结构变化时，需要在当前编辑器及时更新审核基线，否则 Reviewer 会拿 stale
+Rule/Outline 制造无效偏离建议。Reviewer 仍无权自动写 APPROVED/REVISING/BLOCKED，创作意图也不是质量豁免。
+
+**自动审核决议**：任何真实 REVIEWING transition 同事务追加 `review.auto_requested`，event ID 派生唯一
+`chapter.review` key。post-commit wake 只降延迟；startup + 30s periodic scan 恢复通知丢失/进程崩溃，多实例由 PG idempotency
+claim。retryable 同 key，failed-final 原子写 `review.auto_failed` 并停止外呼；UI 只显示 queued/running/retrying/failed，
+USER_REVIEW 后才显示报告与用户决策。M1 专用 Coordinator 不提前实现 #153。
+
+**创作意图与冻结 basis**：Rule `hook_design.author_intents` 收纳六类稳定 UUID intent，最多 20 条，Rule PATCH revision +
+reload-only。进入审核时事件冻结完整 bounded Rule snapshot；Writer 使用任务起点 snapshot，publish/revert true 携 expected Rule
+revision。ReviewReport 新写冻结 reviewed Rule ID/revision/intent IDs；legacy NULL 不能证明 basis，后续 L3 false 强制 422 重审。
+Reviewer 不因旧 Outline 未出现单独判错，但仍检查世界规则、人物、因果和伏笔执行。GraphBuilder 正式提升后移 #185。
+
+**Issue 树**：#183 原生挂 #162；直接子项为 #182 自动审核设计、#184 创作意图设计、#181 shared/data frozen basis、#186
+Coordinator、#188 intent side panel、#187 auto status UI。原生 DAG：#181 blocked-by #182/#184；#186 blocked-by
+#182/#181/#179；#188 blocked-by #184/#181/#166/#174/#173；#187 blocked-by #182/#186/#169/#173。#185 独立、
+blocked-by #181，不阻塞 M1。
+
+**真相源与验证**：新增 `backend/services/auto-review-spec.md`，同步 architecture、API/DTO/error、data model/migration、EventStore
+v3、Repository/UoW、Writer/Reviewer/Context、publish/revert、并发/安全/运维/quota、前端/编辑器、Phase 1 与 implementation plan。
+本轮仅设计与 Issue，不写 production/migration/UI；文档检查与最终 DAG 回读作为关闭前证据。
+原 Track C 14 PD / C.07 3 PD 已明确标为历史失效口径，待现有复合叶子继续拆分后逐叶重估，不用旧总数掩盖新增后端恢复链。
+
+### 2026-08-27 | M1.C.02 工程所有权冻结与安全专题分流
+
+**用户确认与分流**：本轮只冻结工程职责和 Issue 边界，不把 SaaS security 设计混入 M1.C。此前关于用户/服务 token、HTTP
+redirect、XSS/session riding 与 Prompt Injection containment 的讨论已保存到独立 tracker #189；其中用户确认的风险排序与待专题
+确认的候选不变量分开记录。#189 无 parent / blocked-by，不阻塞 #157/#158，后续须在自身专题逐项确认后再拆实现。
+
+**工程所有权**：feature `api.ts` 显式声明 endpoint policy，typed client 只做 JSON/SSE transport、CSRF、ApiError 与上层 key/trace
+传递；唯一透明 replay 是 CSRF 失败后的同 body/key/trace 一次重放。React Query 只对未收到 response 的 query 网络错误最多 retry
+一次，mutation 全局不自动 retry。SSE parser 只做 bytes→typed chunks；Writer reducer 只做 sequence/usage/terminal/partial/durable
+effects；feature hook 最后持有 operation identity、unknown 对账与 cache invalidation。通用 presentation 只提供 error/基础 status 的
+保守 UI，Writer/AutoReview/Revert 与各 conflict 动作矩阵继续归消费 feature。
+
+**Issue 树与依赖**：#158 从 3 个复合叶子拆为 5 个直接子项：#164 transport、#173 query/cache、#170 parser、新建 #190 reducer、
+新建 #191 presentation。基础 DAG 固定为 `#164 → #173/#170/#191`、`#170 → #190 → #168`；页面分别 blocked-by #173/#191，
+移除 #164 的冗余直连；#173 不再错误 blocked-by #181，AutoReview 专属映射仍归 #187。#72/#157 的树索引和终端节点数已同步为
+26。GitHub 回读 62 个 open Issue，#158 原生 children 精确为 #164/#170/#173/#190/#191，#189 独立，受影响依赖集合与正文一致，
+DAG 无环。本条后续决议覆盖同日上文把 Writer reducer/state matrix 一并归给 #170/#173 的旧验收落点：#170 现在只验 parser，
+sequence/usage/terminal/partial effects 归 #190，操作身份与实际 refetch 归 #168。
+
+**真相源与估算**：`frontend/m1-frontend-contract.md` 已写入 endpoint definition、两条 transport、四类 retry ownership 与
+parser/reducer/effect 边界；architecture 只保留摘要指针，implementation plan 把 C.02 2 PD 标为历史失效并引用 #190/#191。
+本轮不写 production/UI code；Rule list filter identity 仍留下一项独立工程决议，全部剩余边界确认后再逐叶重估。
+
+**验证**：所有 17 份新建/更新 Issue 正文均以 body file 回读对比一致；GitHub 全部 62 个 open Issue 的原生关系回读无环；
+`pnpm check:docs` 扫描 36 份 Markdown 全部引用完整，`git diff --check` 通过。
+
+### 2026-08-27 | OperationType shared ABI 唯一归属冻结
+
+**问题与用户确认**：shared `OperationTypeSchema` 比已确认服务契约少 `outline.create / outline.delete /
+chapter.draft.discard`，却多出从未使用持久 Idempotency-Key 的 `project.update / project.delete / chapter.draft.save /
+outline.update`；request-hash 测试仍把 `project.update` 当合法样例。#176/#179 原文都采用“先触碰者负责”，导致并行实现时谁先合入
+谁修改全局 ABI、后合入者被迫猜版本。本轮确认不把 owner 偏挂任一业务纵切，而是在最近共同父 #157 下建立独立 leaf。
+
+**物理与语义 owner**：新 #192 独占 transport-neutral `packages/shared/src/idempotency.ts`，由单一 `OPERATION_TYPES` 派生 schema /
+type，并保持 `@narrative-maestro/shared` 根 import 不变。精确闭集为 13 个真实 PG 幂等 operation；DB 继续用 `text + shape CHECK`，
+shared 才是应用 semantic allowlist，不为每个新增值改 PG enum。#164 只消费 Web key scope；#176 独占 Outline DTO 与
+`outline.has_children` 等专属 error；#179 独占 DraftResource/Discard DTO且本轮不新增 error；#181 的 AuthorIntent/ReviewBasis 不变。
+
+**Issue 树与依赖**：#192 原生 parent 为 #157，blocked-by #175/#178，blocks #164/#176/#179；#176/#179 已删除“先触碰者”文字，
+#175/#178 补充 blocks，#164 明确不重建 union/不收任意 string。#157 现在有 7 个直接子节点（6 个路线图主任务 + #192），#72
+同步把 M1.C 终端验收节点从 26 更新为 27。#192 的独立证据固定为 exact-set、新增/移除反例、root export、mapper fail-loud、
+request-hash 合法样例与 production writer repo scan；不实现 migration/endpoint，也不猜清历史幂等行。
+
+**真相源与范围**：Repository/事务手册是精确闭集与 owner 真相源；API/data model/frontend/architecture 只同步跨层消费摘要，
+implementation plan 新增 #192 且继续等待全树重估。本轮仍只做设计和 Issue，不修改 production/shared 源码。
+
+**验证**：#192 与 7 个关联 Issue 正文均通过 body-file/REST 回读一致；全量 63 个 open Issue 的 GraphQL 回读无分页、DAG 无环，
+#157 直接 children 精确为 #158/#159/#160/#161/#162/#163/#192，终端叶子精确为 27。`pnpm check:docs` 扫描 36 份
+Markdown 全部引用完整，`git diff --check` 通过。
+
+### 2026-08-27 | Rule list query cache identity 冻结
+
+**用户确认与根因**：API 已支持 `chapter_number / volume_id` 两个会改变返回集合的 Rule 业务 filter，但前端原设计只有
+`qk.rules(projectId)`，会让全量、按章、按卷和章+卷四类请求共用同一 infinite cache。cursor/limit 又与业务 filter 混在未决状态，
+可能把旧筛选的 pageParam 带入新筛选，或因不同 queryFn closure 共 key 而串读。
+
+**规范化身份**：#173 唯一拥有 Rule key。`qk.rulesRoot(projectId)=[rules,list,projectId]` 只作 prefix invalidation；完整 fetch key
+再追加 canonical `{chapter_number:number|null, volume_id:UUID|null}`。省略/undefined 归一 null；key null 只表示不筛选，HTTP 省略，
+且缺 volume 是所有卷而非默认卷。filter 先经 shared schema，queryFn 只能从 key + pageParam 重建请求，不闭包捕获另一份 filters。
+
+**分页与失效**：M1 固定 20 条/页且无 page-size 控件，limit 不进 key；未来开放可变 limit 时必须同时加入。cursor 不进 key，
+`initialPageParam=null`，后续原样使用 next_cursor；filter change 产生新 key 并回第一页，不搬旧 cursor、不用 keepPreviousData 冒充。
+Rule create/PATCH/author-intent PATCH 统一 prefix-invalidate 同项目全部 filter 变体，不影响其它项目。
+
+**Issue 落点**：不新增叶子，终端数保持 27。#173 持有 canonical key/pageParam/invalidation；#174 Rules 页、#168 Writer Rule 选择、
+#188 AuthorIntent 侧栏只消费，均禁止 project-only/self-built key。四份正文已通过 body-file + REST 回读一致；原生依赖图不改变。
+
+**验证**：全量 63 个 open Issue 回读无分页、DAG 无环、M1.C 叶子仍为 27；#168/#173/#174/#188 parent 与 blocked-by 未漂移。
+`pnpm check:docs` 扫描 36 份 Markdown 全部引用完整，`git diff --check` 通过。
+
+### 2026-08-28 | #176 Outline 后端按业务不变量拆为七叶子
+
+**用户确认与拆分原则**：原 #176 同时承诺 migration/RLS/树约束、shared DTO/error、完整 tree GET、create/PATCH/delete 三类命令和
+child-create vs parent-delete 竞态，无法以一套独立证据关闭。本轮确认把 #176 转为父 tracker，不按 Repository/Service/Route
+机械分层；每个业务命令仍保留完整纵切，共享 ABI、数据库存储模型和跨命令并发因使用不同判定中心/证据环境而独立成叶。
+
+**新原生子树**：#193 数据库邻接树约束、#194 Outline shared wire ABI/error、#195 确定性 active tree GET、#196 幂等 root/child
+create、#197 revision-guarded PATCH、#198 幂等 active leaf delete、#199 child-create 与 parent-delete 串行化均直接挂 #176。
+#176 继续原生挂 #159，但自身不再保留设计/ABI 宽 blocked-by；全部七叶闭环后才允许关闭父 tracker。
+
+**叶级 DAG 与消费者**：#178 → #193/#194；#193/#194 → #195/#197；#193/#194/#192 → #196/#198；#196/#198 → #199。
+#172 保留 #160/#173/#191，把原 #176 宽依赖替换为直接 #194–#198；#199 不阻塞 UI，却以真实 PostgreSQL 两种锁顺序证明不会出现
+deleted parent + active child。#192 的 Outline 消费边从 #176 收窄到 #196/#198，Outline DTO/error owner 明确为 #194。
+
+**范围与估算**：本轮不改变 #178 已确认的 Outline API、状态、数据模型或错误码，只冻结工程边界和独立验收落点；不写 production、
+migration 或 UI。M1.C 终端叶从 27 增至 33；原 C.06 2 PD 与 Track C 14 PD 明确成为历史基线，待其余复合叶全部拆完后统一逐叶重估。
+
+**同步与验证**：#176/#172/#178/#192/#159/#157/#72 与 #193–#199 正文、原生 parent/sub-issue 和 blocked-by 均按新图同步；
+`implementation-plan.md`、architecture 与 Repository/事务手册更新工程 owner 指针。最终以全量 GitHub DAG 回读、body 对比、
+`pnpm check:docs` 和 `git diff --check` 为本轮关闭证据。
+
+### 2026-08-28 | #179 L2 草稿后端按生命周期不变量拆为六叶子
+
+**用户确认与拆分原则**：原 #179 同时承诺既有 publish 两分支修正、历史数据迁移/三列 CHECK、Draft shared ABI、完整 GET、幂等
+discard 与 save-cleanup 竞态，既使用纯 schema、真实 PG migration、Gitea publish 和跨命令 barrier 等不同证据环境，也可分别失败。
+本轮确认把 #179 转为父 tracker；不重开 #19 已关闭的 PATCH save，不按 Repository/Service/Route 机械拆层。
+
+**新原生子树**：#200 normal/no-change publish 规范清理、#201 L2 规范空状态 DB 约束、#202 Draft read/discard wire ABI、#203
+完整 L2 GET + no-store、#204 revision-fenced 幂等 discard、#205 save 与 cleanup 并发围栏均直接挂 #179。normal/no-change publish
+保留在同一叶，因为二者是同一公开 publish 成功后置条件的两个分支；draft-write 行锁 helper 留 #204 纵切，不制造无独立证据的空叶。
+
+**部署顺序与 DAG**：必须先 #200 再 #201：当前 publish 已清 content 却残留 session/time，若先启用 CHECK 会让已交付路径在中间版本
+直接失败。原生 DAG 固定为 #175 → #200/#202；#200 → #201；#201/#202 → #203；#201/#202/#192 → #204；#200/#204 →
+#205。#205 以真实 PG 六种强制时序证明 save 先提交时 cleanup 不误删、cleanup 先提交时旧 save 不诈尸。
+
+**消费者与所有权**：#166 保留其它既有依赖，把 #179 宽边替换为 #200/#202/#203/#204；#186 只依赖 #200 后再接 publish
+auto-review 事务；#192 的 Draft 消费边收窄到 #204。DraftResource/Discard DTO owner 为 #202，OperationType owner 仍仅 #192。
+#205 不阻塞 UI/Coordinator，但未闭环时 #179/#162 不得关闭。
+
+**范围与估算**：本轮不改变 #175 已确认的 API、状态门禁、数据模型语义或错误码，只冻结工程边界、部署顺序和独立证据落点；
+不写 production、migration 或 UI。M1.C 终端叶从 33 增至 38；原 C.07 3 PD 与 Track C 14 PD 继续仅作历史基线，待其余复合叶拆完
+后统一逐叶重估。
+
+**同步与验证**：#179/#166/#186/#175/#192/#162/#157/#72 与 #200–#205 正文、原生 parent/sub-issue、blocked-by 均按新图同步；
+`implementation-plan.md`、architecture、Repository/事务手册与 publish spec 更新工程 owner/顺序指针。最终以全量 GitHub DAG 回读、
+body-file 精确比对、`pnpm check:docs` 和 `git diff --check` 为本轮关闭证据。
+
+### 2026-08-28 | #166 作者编辑拆为八叶并提升共享 L3 re-review Policy
+
+**用户确认与隐藏缺口**：原 #166 同时承诺 TipTap codec、LocalDraft 持久化/GC、启动恢复纯算法、L1/L2 timer controller、冲突三选项、
+discard/publish settlement、入口/退出页面集成，且把 Rule/report basis 判定与 #167 revert、#188 intent 重复持有。拆分时确认两个此前
+未闭合行为：超出 M1 Markdown 子集的输入必须原文 source-only fail-closed；publish 前必须强制完成最新 L1 checkpoint + L2 flush，
+L2 conflict/failure/unknown 不得提交旧正文。
+
+**新原生子树与 owner**：#166 转父 tracker，下挂 #207 editor codec、#208 LocalDraft store/7-day GC、#209 三围栏 resolver、#210
+single-in-flight/coalescing sync controller、#211 conflict freeze/三选项、#212 discard settlement、#213 forced-flush publish/committed
+retention、#214 entry/exit/page shell。新 #206 直接挂 #162，唯一拥有 publish/revert/intent 共用的 basis/default/conditional request
+policy；blocked-by #181，blocks #213/#167/#188。
+
+**DAG 与消费者**：#208/#202 → #209；#208/#209/#203/#173/#191/#19 → #210；#209/#210 → #211；#208/#204/#173/#191 →
+#212；#208/#210/#206/#200/#186/#16 → #213；#207/#209–#213/#169/#167 → #214；#206/#214 → #188。#166 原 12 条宽
+blocked-by 全部删除并分配到具体叶；#167 的 #181 由 #206 传递满足；#188 不再依赖 #166 父 tracker。
+
+**范围与估算**：AuthorIntent 表单仍归 #188，version/revert 归 #167，backend L2/publish/auto-review 不回收进前端；PWA/IndexedDB、
+CRDT、自动 merge 和复杂 HTML/table 富文本后移。本轮只更新真相源与 Issue，不写 production/UI。M1.C 终端叶从 38 增至 46；原
+C.07 3 PD 与 Track C 14 PD 继续仅作历史基线，待全部复合叶拆完后统一逐叶重估。
+
+**同步与验证**：#166/#167/#188/#162/#157/#72、#200/#202–#204/#169/#173/#191 与 #206–#214 的正文、原生 parent/sub-issue、
+blocked-by 同步；editor/frontend/architecture/implementation plan 写入 source-only、forced flush、single-in-flight 与 policy owner。
+最终以 body-file 精确比对、全量 GitHub DAG/叶计数、`pnpm check:docs` 与 `git diff --check` 为关闭证据。
+
+### 2026-08-28 | #167 Versions 收敛为 immutable explorer 与 forward revert 两叶
+
+**用户确认与拆分判断**：共享 re-review policy 已由 #206 独立后，#167 仍同时承诺只读 immutable 版本证据与会产生新 commit 的
+破坏性 revert。list/read/diff 共享“chapter + SHA/pair 身份不可串、truncated 不冒充完整”的同一判定中心，因此保留为一个纵切，
+不按三个 endpoint 机械造 Issue；revert 的 visibility、operation identity、unknown settlement、L2 保留和 auto request 可独立失败，
+单独成叶。
+
+**新子树与 DAG**：#167 转父 tracker，#215 负责 cursor list、immutable content、base/head diff、truncated UI；#216 负责前向
+revert 与 unknown settlement。原生依赖固定为 #169/#173/#191/#16 → #215，#215/#206/#186 → #216；#214 的“对比当前版本”从
+#167 宽依赖收窄到 #215，不等待 revert。#206 的 revert consumer 也从父 tracker 收窄到 #216。
+
+**范围与估算**：#215 不执行任何写操作，#216 不重写 list/read/diff；backend API、#206 policy、作者 editor 与 L2 契约均不改变。
+本轮只更新 Issue/工程导航，不写 production/UI。M1.C 终端叶从 46 增至 47；旧 C.07/Track C 估算继续仅作历史基线。
+
+**同步与验证**：#167/#214/#206/#169/#173/#191/#162/#157/#72 与 #215/#216 正文、原生 parent/sub-issue、blocked-by 同步；
+implementation plan 更新 tracker/DAG。最终以 body-file 精确比对、全量 GitHub DAG/叶计数、`pnpm check:docs` 与
+`git diff --check` 为关闭证据。
+
+### 2026-08-28 | #177 Director Chat 拆为 History/Reconcile/Turn/Shell 四叶
+
+**用户确认与拆分判断**：原 #177 同时承诺 DESC cursor 分页→ASC 展示、optimistic exactly-once 算法、HTTP abort/processing/unknown
+生命周期和实际页面，分别需要 query/page fixture、纯 reducer permutation、fake timer/abort 与 actual render 证据。本轮确认 #177
+转父 tracker，不按 React 文件拆；#217 History、#218 Reconcile、#219 Turn、#220 Chat 分别持有单一判定中心。
+
+**新增边界**：reply target 可位于尚未加载的旧页，当前页 unresolved 合法；只有全历史耗尽仍 orphan 或 role/task 不一致才
+fail loud。unknown 对账固定 immediate + 1/2/4/8/15 秒、最多 30 秒，每轮 GET-first，POST 只 same-key/body；超时稳定
+`outcome_unknown` 并停 timer，“继续对账”仍复用原 identity。
+
+**DAG 与消费者**：原生依赖为 #129/#173 → #217 → #218 → #219；#219/#160/#191 → #220 → #171。#177 删除原四条宽依赖；
+#171 删除 #177/#129 宽边，只消费 #220 的 successful-pair/main-turn-pending selector。#160/#173/#191 的 blocks 导航同步到具体叶。
+
+**范围与估算**：公开 Director SSE、旁路线程、InspirationBrief、阶段 mutation 与持久客户端 operation ledger均不进入 #177；#171
+继续独占用户授权。M1.C 终端叶从 47 增至 50；原 C.05 2 PD 与 Track C 14 PD 仅作历史基线。本轮不写 production/UI。
+
+**同步与验证**：#177/#171/#160/#173/#191/#163/#157/#72 与 #217–#220 正文、原生 parent/sub-issue、blocked-by 同步；frontend
+contract/implementation plan 写入跨页与 bounded schedule。最终以 body-file 精确比对、全量 DAG/叶计数、`pnpm check:docs` 与
+`git diff --check` 为关闭证据。
+
+### 2026-08-28 | #172 Outline UI 拆为 Tree/Create/Patch/Delete/Conflict/Workbench 六叶
+
+**用户确认与拆分判断**：原 #172 同时承诺权威递归树读取、幂等 create、无 key revision PATCH、幂等 leaf delete、reload-only
+冲突状态机和实际 route/page，六项分别需要 query/tree fixture、operation identity、unknown refetch、has-children、纯状态转换与
+actual render 证据，且可独立失败。本轮确认 #172 转父 tracker，不按 hook/component 文件机械拆；#221–#226 各持一个判定中心。
+
+**新增缓存与 unknown 边界**：Outline 三种 mutation 均不 optimistic 改 tree，只在 success 或对账确认目标达成后
+invalidate/refetch 当前项目 `qk.outlineTree(projectId)`。create unknown 只 same-key/body；PATCH unknown 按“revision 前进且目标字段
+匹配 / revision 前进但分叉 / revision 未推进”收敛，绝不自动重发；delete unknown 先以 active tree 是否仍含目标对账，仍存在时只
+same-key/body。409 同时冻结 local attempt 与该响应 current；load current 零写请求，delete 后续重做使用 current revision 与新 key。
+M1 仅数字 `order_index`，上移/下移与拖拽后移；metadata 仅 JSON object 文本输入。
+
+**DAG 与消费者**：#194/#195/#173 → #221；#194/#196/#173 → #222；#194/#197/#173 → #223；
+#194/#198/#173 → #224；#194/#191 → #225；#221–#225/#160 → #226。#172 删除原 #194–#198/#160/#173/#191 宽
+blocked-by；#199 不阻塞 UI，但继续作为 #176/#159 关闭门禁。#174 保留自己的 Rule reload-only owner，不与 #225 合并。
+
+**范围与估算**：create/PATCH/delete 的 endpoint wrapper、表单/controller 与独立证据留在各自纵切；selection、五态页面与响应式集成
+归 #226。parent/type 修改、move/reorder/subtree/restore、自动 merge、冲突持久化、离线树和复杂 metadata editor 不进入本轮。
+本轮只更新真相源与 Issue，不写 production/UI。M1.C 终端叶从 50 增至 55；原 C.06 2 PD 与 Track C 14 PD 继续仅作历史基线。
+
+**同步与验证**：#172/#159/#176/#160/#173/#191/#194–#198/#157/#72 与 #221–#226 正文、原生 parent/sub-issue、
+blocked-by 同步；frontend contract/implementation plan 写入权威 tree、零 optimistic write、unknown 与 reload-only 边界。最终以
+body-file 精确比对、全量 DAG/叶计数、`pnpm check:docs` 与 `git diff --check` 为关闭证据。
+
+### 2026-08-28 | #174 Rules UI 拆为 List/Create/Patch/Conflict/Workbench 五叶
+
+**用户确认与拆分判断**：原 #174 同时承诺 canonical filter/cursor list、幂等 create、无 key revision PATCH、reload-only conflict 与
+实际 Rules page，分别需要 query/pageParam、operation identity、unknown refetch、纯状态转换和 actual render 证据，且可独立失败。
+本轮确认 #174 转父 tracker；#227–#231 各持一个判定中心，不按 hook/component 文件拆，也不为 JSON helper 单独造叶。
+
+**新增缓存与字段边界**：Rule create/PATCH 均零 optimistic page write，只在 success 或对账确认目标达成后 prefix-invalidate 当前
+project 的全部 `qk.rulesRoot` filter 变体。create null volume 是服务端默认卷，list null filter 是不过滤；unknown 只
+same-key/body。`rule.chapter_conflict` 无 current，不进入 revision dialog。PATCH unknown 按“revision 前进且目标匹配 / revision
+前进但分叉 / revision 未推进”收敛，绝不自动重发。writing_constraints/hook_design 是完整 object 替换，必须保留未编辑 key。
+
+**AuthorIntent 所有权**：#181 唯一拥有 HookDesign/AuthorIntent ABI 与严格校验；Rules 页仅通用 JSON object 编辑，不实现六类 kind、
+Outline picker、payoff 条件或 review-basis 提示。结构化意图交互继续只归 #188；其 query/PATCH/conflict 消费边从 #174/#173 收窄到
+#227/#229/#230，仍直接保留 #181/#184/#206/#214。
+
+**DAG 与消费者**：#18/#173/#181 → #227/#228/#229；#181/#191 → #230；#227–#230/#160 → #231；#227 → #168；
+#227/#229/#230 → #188。#174 删除原 #18/#160/#173/#191 宽 blocked-by；#168/#188 删除 #174 父依赖，#188 另删除重复 #173。
+
+**范围与估算**：list hook 可独立供 Writer/intent sidebar 消费，Create/Patch 各自持有不同 identity/error/unknown 语义，Conflict
+作为 #188 共用的唯一 Rule reload-only controller，Workbench 只做 route/page 集成。Writer generate、结构化 intent UI、复杂 JSON
+visual editor、自动 merge、离线 Rule 与 Settings 不进入本轮。本轮不写 production/UI。M1.C 终端叶从 55 增至 59；旧 C.06 2 PD
+与 Track C 14 PD 继续仅作历史基线。
+
+**同步与验证**：#174/#159/#160/#168/#173/#181/#188/#191/#157/#72 与 #227–#231 正文、原生 parent/sub-issue、
+blocked-by 同步；frontend contract/implementation plan 写入 filter/null、zero optimistic、full-object、unknown 与 intent owner
+边界。最终以分页全量 DAG、body-file 精确比对、叶计数、`pnpm check:docs` 与 `git diff --check` 为关闭证据。
+
+### 2026-08-28 | #161 Auth/Projects 拆为 Session/List/Create/Hub 四叶
+
+**用户确认与拆分判断**：原 #161 同时承诺 session/auth 路由、Project cursor list、幂等 create 与实际 Projects 页面，分别需要
+真实 cookie/CSRF/session epoch、query/pageParam、operation identity/Gitea unknown 与 actual render 证据，且可独立失败。本轮确认
+#161 转父 tracker；login/logout 保留在 #232 同一叶，因为二者共同维护“当前页面数据只属于一个已验证 session epoch”的判定中心，
+不按 endpoint 机械分裂。
+
+**Session 与 create unknown**：login 2xx/unknown 均先 auth/me 对账，不能自动重复 credential POST；logout unknown 保持
+logout_pending并只幂等继续，不能重新展示 cached app。login replacement/logout/expiry 在下一页面前清全部 Query/Zustand/L2
+内存状态；L1 仍按编辑器围栏保留。next 只允许单 slash 开头的站内 path。Project create 冻结 key/trace/四字段 body；
+unknown/processing/retryable Gitea 只 same-key/body，title/template known failure 编辑后生成新 key，结果确认前零 optimistic row。
+
+**范围漂移修正**：`ProjectCreateRequest` 不接受 model_preferences/style_config，M1 也不显示 monthly cost；原 frontend contract
+高级 create 字段被移除。路线图/#161 一直只要求 list+create，§10.2 孤立的 Project delete UI 条目被收敛：M1 不暴露
+PATCH/delete/restore，既有 soft-delete API 保留；#180 新增 Settings Danger Zone、delete unknown/提示与“无 restore 命令”设计门禁。
+
+**DAG 与消费者**：#173/#191 → #232；#18/#173 → #233/#234；#232–#234/#191 → #235 → #160。#161 删除原
+#18/#173/#191 宽 blocked-by，#160 删除 #161 父依赖并只消费 #235。
+
+**范围与估算**：#232 负责 root/login/AuthGate/logout 与 epoch isolation，#233 只负责固定 20 条 cursor list，#234 负责四字段
+create identity/settlement，#235 只做 Projects page 与精确 workspace navigation。生产 OAuth、status filter、虚拟列表、Settings、
+delete/restore、advanced create 与安全专题实现不进入本轮。本轮不写 production/UI。M1.C 终端叶从 59 增至 62；旧 C.03 2 PD 与
+Track C 14 PD 继续仅作历史基线。
+
+**同步与验证**：#161/#160/#173/#191/#180/#157/#72 与 #232–#235 正文、原生 parent/sub-issue、blocked-by 同步；
+frontend contract/implementation plan 写入 epoch/unknown/cache/redirect/Create DTO/后续 delete 边界。最终以分页全量 DAG、
+body-file 精确比对、叶计数、`pnpm check:docs` 与 `git diff --check` 为关闭证据。
+
+### 2026-08-28 | #169 Chapter 基座拆为 List/Create/Index/Detail 四叶
+
+**用户确认与拆分判断**：原 #169 同时承诺 project-scoped cursor list、幂等 metadata create、列表/创建页面和供
+Writer/AutoReview/Versions/Editor 共用的详情状态，分别需要 query/pageParam、operation identity/Rule assertion、actual render 与
+cache/status/slot ownership 证据，且可独立失败。本轮确认 #169 转父 tracker；Index 与 Detail 不强制串行，详情路由可独立挂载下游。
+
+**缓存身份修正**：`GET chapter?include_content=false/true` 返回字段、Gitea访问和错误集合不同，不能继续共用旧
+`qk.chapter(chapterId)`。#173 新增 prefix-only `chapterRoot(chapterId)` 与显式
+`chapter(chapterId,includeContent)`；base Detail固定false/零Gitea，Writer/Editor正文固定true，metadata refetch不得清正文，
+详情变化按契约 prefix-invalidate两种模式。
+
+**Create 与详情边界**：M1无独立volume selector。未选Rule发送null/default volume；选Rule只消费#227精确chapter selector并同时
+发送真实volume_id+rule_id。Rule只是create assertion，不是ChapterResource长期绑定；无Rule/空细纲允许创建BACKLOG但Writer禁用。
+create unknown/processing只same-key/body，number conflict无current，rule/volume stale不自动替换重放，确认前零optimistic row。
+URL project必须等于response project_id；跨项目或unknown status/substate关闭所有feature slots。
+
+**DAG 与消费者**：#18/#173 → #236；#18/#173/#227 → #237；#236/#237/#160/#191 → #238；
+#18/#19/#160/#173/#191 → #239；#239 → #168/#187/#214/#215。#169删除原#18/#19/#160/#173/#191宽blocked-by，
+四个消费者删除#169父依赖。#227新增#237消费者；#238无外部消费者，只完成Index闭环。
+
+**范围与估算**：#236只负责固定50条cursor list，#237只负责metadata create identity，#238只做列表/创建route，#239只做
+authoritative detail与slots。Writer/Reviewer/Versions/Editor业务动作、filters、独立volume picker、delete/reorder、正文编辑均不
+进入本轮。本轮不写production/UI。M1.C终端叶从62增至65；旧C.07 3 PD与Track C 14 PD继续仅作历史基线。
+
+**同步与验证**：#169/#160/#162/#168/#173/#187/#191/#214/#215/#227/#157/#72 与#236–#239正文、原生
+parent/sub-issue、blocked-by同步；frontend contract/implementation plan写入list/create/detail/cache mode/slot边界。最终以分页全量
+DAG、body-file精确比对、叶计数、`pnpm check:docs` 与 `git diff --check` 为关闭证据。
+
+### 2026-08-28 | #168 Writer UI拆为Action/Attempt/Reconcile/Settlement/Panel五叶
+
+**用户确认与拆分判断**：原#168同时承诺状态/Rule eligibility与请求冻结、SSE controller资源生命周期、unknown same-key对账、
+partial/durable cache收敛和实际面板，分别需要纯matrix/builder、fake stream、fake timer、query/revision race与actual render证据，
+且可独立失败。本轮确认#168转父tracker；#170 parser与#190 reducer保持既有owner，不在feature叶重复实现。
+
+**Attempt与对账边界**：同operation最多一个reader，首chunk冻结task identity，后续task/chapter/trace错流fail loud。local stop只
+abort reader，不取消后台或写paused；unmount/new operation清资源并fence迟到effect，成功stream零reconnect。unknown窗口固定
+immediate、1/2/4/8/15秒，随后每15秒、最多5分钟；每轮metadata GET-first，DRAFTING.streaming不POST，其它状态才same-key/body
+reclaim。耗尽稳定outcome_unknown，continue仍原identity。hard refresh不持久key/preview，只读durable状态，不声称续流。
+
+**Durable与Review竞态**：partial/failed/cancelled/safety blocked永不写Chapter cache/L1/L2。success/replay校验done identity，
+prefix-invalidate chapterRoot false/true、list与versions，再GET true正文。refetch时AutoReviewer可能已到USER_REVIEW，或其它tab已
+推进更高revision；同revision要求git匹配，低revision继续读，高revision只展示current，不能强制仍为REVIEWING或让旧Writer回写。
+普通Panel不渲染raw thinking.text，只显示progress，避免暴露内部推理/prompt内容。
+
+**DAG与消费者**：#239/#227/#101 → #240；#240/#164/#190 → #241；#241/#239/#173 → #242；
+#241/#242/#239/#173/#186 → #243；#240–#243/#191 → #244 → #165。#168删除原七条宽blocked-by，#165删除#168父依赖。
+#239消费者下沉到#240/#242/#243，#227到#240，#190到#241，#173到#242/#243，#186到#243，#191到#244。
+
+**范围与估算**：浏览器持久operation ledger、真正pause/resume、chunk replay、thinking调试UI、AutoReview/Reviewer、版本/编辑器和
+backend Writer不进入本轮。本轮不写production/UI。M1.C终端叶从65增至69；旧C.07 3 PD与Track C 14 PD继续仅作历史基线。
+
+**同步与验证**：#168/#165/#162/#164/#173/#186/#190/#191/#227/#239/#157/#72与#240–#244正文、原生
+parent/sub-issue、blocked-by同步；frontend contract/implementation plan写入identity/reader/reconcile/durable/review-race/thinking
+边界。最终以分页全量DAG、body-file精确比对、叶计数、`pnpm check:docs`与`git diff --check`为关闭证据。
+
+### 2026-08-28 | #165 Reviewer UI拆为Report/Decision/Panel三叶
+
+**用户确认与拆分判断**：原#165同时承诺只读textual报告/basis披露、用户终态授权与same-key网络收敛、以及与AutoReview/Writer
+状态互斥的实际面板，三者分别需要纯projection、typed mutation/controller/cache race与actual render证据，且可独立失败。本轮确认
+#165转父tracker，下挂#245 Report、#246 Decision、#247 Panel。Decision的action与settlement保留同一叶：二者共享同一冻结
+operation identity、controller与网络计数证据，拆开只会制造不能独立交付的半个mutation。
+
+**报告与授权边界**：#245固定只读展示style/character_behavior/consistency_textual、conclusion/severity与reviewed
+chapter/git/Rule/intent basis；legacy all-absent只提示不可验证，绝不读取current Rule伪造历史事实。只有current USER_REVIEW、
+same-chapter latest report且reviewed git匹配才开放三决定；Reviewer建议不预选、不代点。M1省略可选reason，一次点击冻结
+chapter.review.decision.create key、trace、current revision、精确report id与decision。
+
+**Unknown与权威收敛**：double-click/in-flight零第二operation；普通network unknown/processing不自动POST，“继续确认”只
+same-key/trace/body，普通GET或相同status不能猜原操作成功，hard refresh不建持久ledger。success/replay冻结response不直接写
+current cache，只prefix-invalidate chapterRoot false/true与list并refetch；更高revision current不得被旧snapshot覆盖。
+revision/transition/report missing/stale结束旧operation，新报告必须由用户重读并以新key授权，禁止自动换报告重放旧决定。
+
+**AutoReview所有权修正**：#187收窄为REVIEWING queued/running/retrying/failed、有界refetch/timer cleanup与USER_REVIEW
+handoff；它不再解析报告、生成decision key或调用decision endpoint。#183与auto-review spec同步这一交接，#187/#244只阻塞最终
+#247，不再宽阻塞#165父tracker。
+
+**DAG与范围**：#181/#239 → #245；#164/#173/#239/#135 → #246；#245/#246/#187/#244/#191 → #247。
+#165无宽blocked-by；#244旧blocks #165改为#247。structural/evidence explorer、reason输入、自动决策、Reviewer stream与持久
+operation ledger不进入本轮。本轮不写production/UI。M1.C终端叶从69增至71；旧C.07 3 PD与Track C 14 PD继续仅作历史基线。
+
+**同步与验证**：#72/#135/#157/#162/#164/#165/#168/#173/#181/#183/#187/#191/#239/#244与#245–#247正文、原生
+parent/sub-issue、blocked-by同步；frontend/auto-review/implementation-plan真相源写入report/authorization/unknown/handoff边界。
+最终以分页全量DAG、body-file精确比对、叶计数、`pnpm check:docs`与`git diff --check`为关闭证据。
+
+### 2026-08-28 | #187 AutoReview UI拆为State/Polling/Panel三叶
+
+**用户确认与拆分判断**：原#187同时承诺strict AutoReview DTO/status映射、GET轮询与request生命周期、以及failed/handoff实际面板，
+分别需要table-driven projection、fake clock/in-flight/visibility与actual render证据，且可独立失败。本轮确认#187转父tracker，下挂
+#248 State、#249 Polling、#250 Panel；父节点删除#182/#186/#239/#173/#191宽blocked-by，#247消费者从#187下沉到最终#250。
+
+**Strict State边界**：#248唯一把ChapterResource映射为hidden/queued/running/retrying/failed/invalid。REVIEWING必须带
+auto_review，其它状态必须省略；queued无task/error，running/retrying带task，failed带task/error/params。unknown enum、缺/多余字段
+和跨状态残留全部fail closed。DTO无trace_id，failed模型不得生成或猜测trace；状态模型零fetch/timer/key/report/decision。
+
+**GET-only观察协议**：#249 epoch固定`chapter_id + request_id`，schedule为immediate、1/2/4/8/15秒，随后每15秒、绝对deadline
+5分钟且单GET in-flight。request变化建立新epoch并fence旧response；hidden/unmount清timer，deadline前visible先GET再续剩余窗口，
+deadline后只一次GET并进入refresh_paused，手工刷新也只单GET。USER_REVIEW+latest_review失效chapterRoot false/true与list后交付#247；
+若其它tab已推进更高revision后续状态则直接接受current，不强制观察中间态。全程零/review POST、review key与持久browser ledger。
+
+**Panel与所有权**：#250只渲染#248/#249 child model，failed仅展示#191安全error及request/task短ID，不伪造百分比、trace、取消或
+“修改/重新生成/重新审核”假入口；USER_REVIEW卸载AutoReview Panel并交#247。#165继续独占#245报告投影、#246决策授权/settlement和
+#247最终Reviewer Panel，#187子树零报告字段/decision action matrix/mutation，修复两者重复范围。
+
+**failed-final设计缺口**：当前failed-final稳定写review.auto_failed且章节留REVIEWING，而现有状态机、Writer和Editor都没有合法
+自助恢复入口。本轮不把前端假按钮当修复；新建独立非阻塞#251，后续比较“基于原frozen basis的新durable retry request”和
+“显式退出REVIEWING”两案，并收口event/idempotency/revision/cost/quota/security。#251不挂M1.C树、不阻塞#183/#187/#250/#247。
+
+**DAG与范围**：#181→#248；#248/#173/#239/#186→#249；#248/#249/#191→#250→#247。M1.C终端叶从71增至73，
+#251不计入；通用Jobs、Reviewer stream/cancel、failed恢复实现、报告/decision与持久browser task不进入本轮。本轮不写production/UI。
+
+**同步与验证**：#72/#157/#162/#165/#173/#181/#183/#186/#187/#191/#239/#247与#248–#251正文、原生
+parent/sub-issue、blocked-by同步；architecture/frontend/auto-review/phase1/implementation-plan写入strict state、5分钟GET epoch、
+handoff和failed无假恢复边界。最终以分页全量DAG、body-file精确比对、叶计数、`pnpm check:docs`与`git diff --check`为关闭证据。
+
+### 2026-08-28 | #186 后端自动审核拆为 Trigger/Dispatch/Settlement/Coordinator 四叶
+
+**拆分判断与边界控制**：用户确认 #186 同时横跨三源最终事务、system workset/受控入口、Reviewer 因果结算以及进程级调度关闭，
+四者分别有独立事务/鉴权/状态机/运行时证据，原复合叶无法以一套证据关闭。本轮只拆四项：#252 Trigger、#253 Dispatch、
+#254 Reviewer settlement/projection、#255 Coordinator runtime；#186 转父 tracker，净增三个终端叶，不扩散到其它复合候选。
+
+**所有权冻结**：#252 独占 Writer/publish/revert 的 version fact + REVIEWING + cause-linked request 同事务和 post-commit wake sink；
+#253 独占 unsettled scan、最小 envelope、request resolver、deterministic key/hash/operation identity 与受控 `/review`；#254 独占
+FrozenReviewBasis 执行、retryable same-key、success/failed-final first-wins settlement 及同一 lifecycle 的 ChapterResource 投影；#255
+独占 wake/startup/30s periodic scan、进程内并发 1、container stop-admit/drain/close、日志与既有 health/readiness 诊断。
+三 source 不各拆 issue，projection 不另建第五项，运维证据不脱离 lifecycle。
+
+**DAG与消费者**：固定 `#181/#200 → #252`、`#181 → #253 → #254`、`#252/#254 → #255`；#182 只经 #181
+传递。原 `#186 → #213/#216/#243/#249` 宽边下沉为 `#252/#254 → #213/#216/#243` 与 `#254 → #249`；#255 只阻塞
+#186/#183/#162 tracker 闭环，不给前端叶增加宽依赖。除实现证据出现可独立 blocker、关闭或回滚边界外，本子树不再预防性拆分。
+
+**范围与验证**：本轮只同步真相源、Issue 正文、原生 parent/sub-issue 与 blocked-by，不写 production/migration/UI。关闭前以四项
+body-file 精确回读、GitHub open graph 显式分页、父子/依赖/无环/终端叶计数、`pnpm check:docs` 与 `git diff --check`作为证据。
+
+**最终验收**：#72/#157/#162/#181/#183/#186/#200/#213/#216/#243/#249/#252–#255 共 15 份远端正文与本地
+body-file 精确一致；open issue graph 显式分页为 100 + 26，共 126 项，无重复、parent/sub-issue 错位、父链或 blocked-by 环。
+#157 当前有 94 个 open 后代、76 个终端叶，#186 直接 children 精确为 #252–#255。`pnpm check:docs` 扫描 36 份 Markdown
+全部引用完整，`git diff --check` 通过。
+
+### 2026-08-29 | M1.C 任务拆解冻结
+
+**用户确认与冻结基线**：用户明确确认仅冻结 M1.C，不把 M1.D 或其余 Phase 1 后续任务纳入本轮。#157 冻结时保持 7 个直接
+子节点、94 个 open 后代，其中 18 个 tracker、76 个终端叶；现有叶子主要不变量、owner、原生 parent / sub-issue 与
+`blocks / blocked-by` 共同构成执行基线。冻结不改变任何已确认的 API、状态机、数据模型、错误码或业务范围。
+
+**变更门禁**：后续不再为预防性完美主义继续拆分、合并、移动节点或调整依赖。只有实现证据表明出现可独立阻塞、验收、关闭或
+回滚的边界时，才可提出调整；调整前必须先同步相应真相源并取得用户确认。逐叶工期估算、具体实现方案、关闭证据补强和不改变
+边界的正文事实修正不属于冻结对象。
+
+**执行与收敛**：主执行者只按叶级 `blocked-by` 推进，父 tracker 不作为生产实现任务；高扇出 shared/data 节点先闭环再释放
+消费者。#171/#188/#199/#205/#216/#226/#231/#238/#247/#255 十个叶级汇点及全部后代证据完成后，#157 恢复父视角执行最短
+浏览器链与全量回归并归档关闭证据。
+
+**验证**：#157 正文已回读命中冻结横幅且不再含“继续拆分”旧表述，冻结确认评论已归档；全量 126 个 open Issue 回读后，
+#157 仍为 94 个后代、18 个 tracker、76 个终端叶，parent / sub-issue 与依赖反向错位均为 0，父链与 blocked-by 均无环。
+`pnpm check:docs` 扫描 36 份 Markdown 全部引用完整，`git diff --check` 通过。

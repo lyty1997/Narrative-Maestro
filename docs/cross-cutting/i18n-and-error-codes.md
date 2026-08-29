@@ -173,6 +173,8 @@ M1 新增错误码必须同时更新：`backend/api/m1-api-contract.md §9`、sh
 | `chapter.draft_revision_conflict` | 409 | 多 tab 编辑 draft_revision 不一致（W+ §8.8） |
 | `outline.has_children` | 409 | M1 叶子删除命中仍有 active 子节点；提示先自底向上删除，不提供级联兜底 |
 | `chapter.streaming_locked` | 423 | DRAFTING.streaming Valkey 短租约被另一端持有 |
+| `review.auto_request_not_found` | 404 | 自动审核 durable request 不存在、跨作用域、损坏或与受控 wake 不匹配；合法终态 same-key 仍 replay |
+| `review.intent_requires_review` | 422 | Rule/author intent basis 有未审核 revision，L3 操作必须开启重新审核 |
 | `director.turn_in_progress` | 409 | 同一项目唯一主 conversation 已有另一幂等 turn 持有协调 lease；本条 user 未落库 |
 | `director.turn_superseded` | 409 | 持久化 anchor/project fence 未命中，迟到 Director 回复被拒绝落库 |
 | `director.message_id_conflict` | 409 | client message ID 已被不相同的 envelope / task 占用，拒绝覆盖 |

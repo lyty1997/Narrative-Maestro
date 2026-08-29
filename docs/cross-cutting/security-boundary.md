@@ -237,6 +237,11 @@ return { allowed, math.floor(tokens), retry }
 #92 只收紧 token 生命周期，不把 `csrfProtection` 扩到 `/api/auth/*`，也不启用/放宽 CORS，不改变
 `SameSite=Lax`、HttpOnly、生产 Secure 或 `X-CSRF-Token == nm.csrf` 的常数时间校验。
 
+**M1 浏览器同源约束**：浏览器只调用当前 origin 的 `/api/*`；本地/Playwright 经 Next.js server-side rewrite，正式部署经
+Caddy 分流。两条路径都不构成启用 CORS 的理由，也不得把 API target 暴露为 `NEXT_PUBLIC_*` 后让 feature 代码直连。开发期
+Next 代理只解决同源传输，不自动获得生产可信代理身份；涉及限流/审计的客户端 IP 仍按 §5.3 的受控代理规则解析，不能因收到
+任意 forwarded header 就扩张信任边界。
+
 **NODE_ENV fail-closed（#13）**：cookie `Secure`（本节）与 §3.1 的 dev-login 生产禁令都从 `isProduction = NODE_ENV === "production"` 派生。为杜绝「生产漏设 NODE_ENV → 静默回落 `development` → cookie 非 Secure（明文 HTTP 可截获）+ 硬断言被架空、dev-login 可达」这条 fail-open，`NODE_ENV` 在 `config/env.ts` 改为**必填、无默认值**：缺失即 `z.enum` 校验失败 → `server.ts` `loadConfigOrExit` 打印后 `process.exit(1)`，绝不带病启动。`z.enum(["development","test","production"])` 同时拒绝拼写错值（`prod`/`staging` 等 → 启动失败）——即误配置一律 fail-closed（拒启动），而非 fail-open（不安全态运行）。代价：所有部署与本地开发都必须**显式声明** `NODE_ENV`；本地在 `.env` 写 `NODE_ENV=development`（`.env.example` 已含），CI/测试均已显式传 `NODE_ENV`，故不受影响。
 
 ## 7. 网络暴露面
@@ -252,6 +257,10 @@ return { allowed, math.floor(tokens), retry }
 ## 8. 数据层纵深回顾（含 #42 补缺）
 
 **已具备（回顾）**：多租户 `FORCE ROW LEVEL SECURITY` on 9 表 + 双物理角色（`app_user` NOBYPASSRLS 承业务 / `system_role` BYPASSRLS 仅登录期 bootstrap），启动期角色硬断言（配错角色即拒启动）。这是**纵深防御的最后一层**——即便应用层漏过滤，DB 也按 `tenant_id` 拒绝跨租户读写。
+
+**AutoReview system scan 例外**：Coordinator 可用 system role 只读枚举未 settlement 的 `review.auto_requested` 最小 envelope，
+但 provider 调用、idempotency、报告/事件/状态写入必须按事件中已校验的 tenant/user/project 重建 TenantContext，再回普通 tenant
+transaction。system scan 不返回章节正文，不能直接写业务表，也不能把随机/跨租户 auto request 的存在性暴露给 HTTP。
 
 **补缺（#42）**：`users` 表补 RLS 纵深——登录期查用户走 `system_role`（无 tenantId，合理），但应给 `users` 也加行级策略作纵深，避免 `app_user` 路径意外读到跨租户用户行。此项与 §4 的 session 哈希、GC 同属 #42，一并落地。
 

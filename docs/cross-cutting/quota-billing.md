@@ -20,6 +20,9 @@ GitHub：https://github.com/lyty1997
 - **bucket 是缓存**：`quota_monthly_buckets` 只是月度聚合缓存，可从流水重算；修 bug 时允许清空重算，不允许把它当财务真相源。
 - **计量失败即调用失败**：如果 LLM 已返回但 usage ledger 写入失败，本次调用对上层视为失败，避免“资源被消耗但没有审计记录”。
 - **按物理 attempt 计量**：Gateway 每次先确定唯一的 `(provider, model)`，再通过 `meteredLlmCall` 执行一次可能消耗 token 的 provider 请求。adapter 内禁止自行重试、切 provider 或降级；Gateway 的每次重试 / 切换 / 降级都生成新的 attempt，成功、失败或 partial usage 分别写独立流水。
+- **自动审核仍按触发用户归属**：`review.auto_requested.requested_by_user_id + tenant/project/chapter` 冻结 Reviewer 的 quota/
+  ledger 归属；后台 Coordinator 不能改记 system user 或漏过预检。quota 拒绝写稳定 `review.auto_failed` 并在 UI 可见，不能把
+  “自动”解释成免费、无限重试或静默跳过审核。
 - **价格先决条件**：每个 attempt 外呼前必须确认实际模型单价已登记、provider `cost_multiplier` 合法；配置缺失时 fail-fast，不得先消耗 token 再估价、记 0 或套用请求模型价格。
 - **流式终态先于对外 usage**：provider 的 terminal usage 先交给 `meteredLlmStream`，成功提交
   `llm_usage_events + quota_monthly_buckets` 后才允许向 observer 发送 `usage`。成功流缺 terminal usage

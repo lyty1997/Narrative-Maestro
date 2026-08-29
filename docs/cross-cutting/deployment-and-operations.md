@@ -18,7 +18,9 @@ GitHub：https://github.com/lyty1997
 
 ## 1. 目的与范围
 
-M1 内测阶段要让整套系统能在**一台资源受限的服务器**上稳定跑起来、可备份可恢复、失败可观测。范围**只含后端 API + 数据/版本存储**——前端 `apps/web` 目前仅骨架，M1 不部署（省 ~200MB 常驻内存，见 §3）。
+M1 内测阶段要让后端系统能在**一台资源受限的服务器**上稳定跑起来、可备份可恢复、失败可观测。本运维切片的部署范围
+**只含后端 API + 数据/版本存储**；M1.C 仍在本地/CI 交付并验收完整浏览器闭环，但不把 `apps/web` 生产容器、Caddy 根路径
+启用或约 200MB 前端常驻预算塞入 Track C。Web 正式部署由后续部署任务承接，预留的同源路由见 §5。
 
 **为什么单机 docker-compose 而不是 K8s**：M1 是内测，用户只有一台轻量云服务器，单机 compose 用最小运维成本换「一份声明式清单管起全部服务」。类比：compose 之于一组容器，约等于 `systemd` 之于一组服务——一个文件描述「起哪些、谁依赖谁、崩了怎么重启」。多机高可用是 Phase 2 的事，本文不展开。
 
@@ -33,7 +35,7 @@ M1 内测阶段要让整套系统能在**一台资源受限的服务器**上稳�
 
 ## 2. 部署拓扑
 
-下图是**生产阶段（B）**拓扑；内网阶段（A）差异仅在 Caddy 证书来源与对外主机名（见 §5.1）。前端为 M1 未部署项，以虚线标注。
+下图是**生产阶段（B）**拓扑；内网阶段（A）差异仅在 Caddy 证书来源与对外主机名（见 §5.1）。前端为 M1 运维切片未部署项，以虚线标注。
 
 ```plantuml
 @startuml
@@ -53,7 +55,7 @@ node "轻量云服务器 2C2G / 50GB SSD / +2G swap" as host {
     component "PostgreSQL 16 + AGE\n:5432  mem_limit 768M" as pg
     component "Gitea (SQLite 后端)\n:3000  mem_limit 256M" as gitea
     component "Valkey\n:6379  mem_limit 160M" as valkey
-    component "apps/web (Next.js)\nM1 未部署" as web
+    component "apps/web (Next.js)\nM1 运维切片未部署" as web
   }
 
   component "备份脚本\nsystemd timer 每日" as backup
@@ -72,6 +74,10 @@ backup ..> cos : rclone 内网上传
 ```
 
 **要点**：① 只有 Caddy 对公网开 443，PostgreSQL/Gitea/Valkey 全在 compose 内网，宿主不映射它们的端口到公网（安全边界详见 [`security-boundary.md`](./security-boundary.md) §7）。② 后端调 Gitea 走容器内网 `http://gitea:3000`，与对外 `ROOT_URL` 解耦。③ 备份到 COS 走同地域内网，不吃公网流量包。
+
+M1 AutoReviewCoordinator 与 API 同进程，不新增 queue 容器、端口或 Valkey 权威状态。API 启动完成 DB/event schema 校验后立即
+恢复扫描，运行期周期扫描；shutdown 先 stop-admit/停 timer，再交 ReviewerService drain 当前任务。进程重启只丢低延迟通知，
+`review.auto_requested` 与 PG idempotency 仍可恢复；完整生命周期见 `../backend/services/auto-review-spec.md`。
 
 ## 3. 资源预算与调优（2C2G 硬约束）
 
@@ -200,6 +206,17 @@ volumes: { pgdata: {}, gitea: {}, caddy_data: {}, caddy_config: {} }
 ## 5. 反向代理与 TLS（Caddy）
 
 **为什么选 Caddy**：它把「申请 + 续期 TLS 证书」全自动化——生产写一个域名它就自动跟 Let's Encrypt 签好、到期自动续，你不碰证书细节。对无运维经验的场景，这一条省掉最多坑。
+
+### 5.0 浏览器同源路由边界
+
+- 浏览器始终请求当前 origin 的 `/api/*`，不直接访问 `:3002`，Hono API 继续不启用 CORS。
+- 本地开发与 Playwright 不要求启动 Caddy；Next.js rewrite 将 `/api/:path*` 代理到 server-only
+  `WEB_API_PROXY_TARGET`（dev/test 缺省 `http://127.0.0.1:3002`）。该配置不进入浏览器 bundle，也不能成为业务代码的 API base URL。
+- 正式部署时 Caddy 在同一应用域名下把 `/api/*` 转给 API、其余路径转给 Web。M1.C 只冻结并验证这条路由契约；实际增加
+  Web 容器、资源限额和启用根路径反代仍属于部署任务。
+- 两种代理都必须保留 cookie/`Set-Cookie`、CSRF、trace、idempotency 与 content negotiation headers，并对 Writer SSE
+  逐步转发而非 terminal 后缓冲。浏览器 abort 只关闭下游订阅；Writer 是否继续与最终 durable 状态仍由后端任务契约决定。
+- 代理不可用或 target 非法时启动/请求 fail loud；禁止退回浏览器跨 origin 直连、通配 CORS 或带 credentials 的临时白名单。
 
 ### 5.1 阶段 A：内网测试 Caddyfile（`tls internal` 自签）
 

@@ -1,0 +1,282 @@
+<!--
+作者：lyty1997（Vincent-lu）
+GitHub：https://github.com/lyty1997
+文件摘要：定义 M1 自动审核协调、作者创作意图、冻结审核基线与故障恢复边界。
+-->
+
+# M1 自动审核与作者创作意图
+
+> 后端服务层 | 真相源 | 与 `../api/m1-api-contract.md §7.5`、`../agents/reviewer-spec.md`、
+> `../data/eventstore-spec.md §4.4`、`../../frontend/editor-and-author-mode.md` 联动
+>
+> 实现树：#183 tracker；#182/#184 设计，#181 frozen basis；#186 后端 tracker 下挂 #252 trigger、#253 dispatch、
+> #254 settlement/projection、#255 coordinator runtime；#188/#187 前端；GraphBuilder 后续 #185
+
+## 1. 定位
+
+M1 的正常章节链不要求用户点击“开始审核”。Writer 初稿落盘，或作者 publish / revert 并选择重新审核后，系统必须在浏览器
+断开、页面关闭、进程重启和重复唤醒下，自动把**精确的正文 + Rule + 作者创作意图快照**交给 Reviewer，并至多形成一份当前
+审核报告。
+
+本设计同时解决作者临时加入悬念、伏笔或情节调整的问题：作者在章节编辑器内先更新“本章创作意图”，Reviewer 将其视为
+用户明确授权的当前章计划，而不是拿一份陈旧细纲机械判偏离。创作意图不是质量豁免，Reviewer 仍检查硬冲突与执行质量。
+
+M1 使用 EventStore durable intent + 现有 PostgreSQL idempotency 实现专用 `AutoReviewCoordinator`，不提前实现 #153 的通用
+Managed Agent Jobs、queue API、取消状态机或多业务 Artifact 平台。
+
+## 2. 主要不变量
+
+1. **自动触发**：每次真实、成功地进入 `REVIEWING`，同一事务必须产生一个 `review.auto_requested`；没有 durable request 就
+   不能宣称已安排审核。
+2. **冻结基线**：一次 request 完整冻结 chapter revision/git ref、Rule snapshot 与 author intent IDs；Coordinator / Reviewer
+   不得执行时重读一版当前 Rule 后冒充原审核输入。
+3. **至多一个结果**：`review.auto_requested.event_id` 唯一派生 `chapter.review:<event_id>`；重复 wake、多 tab、多实例和进程恢复
+   只能 reclaim/replay 同一 Reviewer task/report。
+4. **浏览器非所有者**：React 不触发正常审核，也不生成 review key；关页、停止 Writer SSE 或没有任何在线浏览器都不影响审核。
+5. **失败可见且有界**：retryable 失败沿原 key 自动恢复；failed-final 不无限调用模型，写稳定失败事实并在章节详情可见。
+6. **状态所有权不变**：Reviewer 成功仍只迁 `REVIEWING → USER_REVIEW`；conclusion 仍不能代替用户选择
+   `APPROVED / REVISING / BLOCKED`。
+
+## 3. 作者创作意图
+
+### 3.1 Rule 内保留字段
+
+M1 不新增通用“变更申请”表；在 `RuleResource.hook_design` 中保留强类型 `author_intents`：
+
+```typescript
+type AuthorIntentKind =
+  | 'suspense'
+  | 'foreshadowing_setup'
+  | 'foreshadowing_reinforce'
+  | 'foreshadowing_payoff'
+  | 'plot_adjustment'
+  | 'character_change';
+
+interface AuthorIntent {
+  id: UUIDv7;
+  kind: AuthorIntentKind;
+  summary: string;                    // trim 后 1..500 字符
+  related_outline_id?: UUIDv7;
+  expected_payoff_chapter?: number;   // 1..100000；仅 suspense / foreshadowing_* 可带
+}
+
+interface HookDesign {
+  // 既有受控 hook 字段继续保留
+  author_intents?: AuthorIntent[];     // 最多 20 条；id 不重复
+  [otherControlledKey: string]: unknown;
+}
+```
+
+`author_intents` 内部对象严格拒绝未知字段、NUL、重复 ID 与越界值；`hook_design` 其它既有受控 key 保持兼容。提供
+`related_outline_id` 时，RuleService 必须校验同 tenant/project 且 active，否则按 `outline.not_found` 拒绝。新增、修改、删除
+任一 intent 都是普通 Rule PATCH：受当前 Rule revision 保护，写 `rules.updated`，409 继续走 reload-only。
+
+### 3.2 编辑器快捷入口
+
+章节编辑器提供“本章创作意图”侧栏，直接读取/更新章节绑定的 Rule，不要求作者离开当前正文页面。保存意图与 L1/L2 正文保存
+是两个独立事务：Rule PATCH 成功才显示“意图已更新”；失败不得把本地 intent 当成服务端审核基线。
+
+作者可以先写正文再补意图，也可以先补意图再写正文。publish / revert 发起重新审核前必须 refetch Rule；如果当前 Rule revision
+已不同于最新 ReviewReport 的 `reviewed_rule_revision`，`submit_for_review=false` 返回
+`review.intent_requires_review`(422)，前端强制开启重审。Rule 未变化时，普通文字微调仍可由用户明确关闭重审。
+
+### 3.3 Reviewer 解释规则
+
+冻结的 author intent 是“用户声明本章有意发生的变化”，不是放弃约束：
+
+- Reviewer 不得仅以“旧 Outline / 旧细纲未出现”为由把声明过的悬念、伏笔或调整判为错误；
+- 仍检查世界规则、人物动机、因果连续性、伏笔 setup/payoff 关系与正文是否真正执行该 intent；
+- 需要同步上游时可以在报告中建议更新 Outline / Rule / 图谱，但不能自动把章节写成 BLOCKED；
+- M1 审核通过后 intent 留在 Rule 与审计事实中。将已批准 intent 提升为正式 foreshadowing / plotline 图谱事实属于
+  GraphBuilder 后续任务，不在 M1 偷跑。
+
+## 4. 冻结审核基线
+
+```typescript
+interface FrozenReviewBasisV1 {
+  v: 1;
+  rule_id: UUIDv7;
+  rule_revision: number;
+  detailed_outline: string;
+  writing_constraints: JsonObject;
+  hook_design: JsonObject;             // 含 author_intents
+  author_intent_ids: UUIDv7[];         // 按 hook_design 中出现顺序，必须全集一致
+}
+```
+
+`review.auto_requested` 保存完整、受既有 20k/32KiB/16KiB 上限约束的 Rule snapshot，但绝不保存章节正文、prompt、cookie 或 key。
+之所以允许这份结构化快照进入 EventStore，是因为 Rule 行只有 current revision、历史正文不可回读；只存 `rule_revision` 会让重启后
+Reviewer 无法重建原输入。ReviewReport 持久化 `reviewed_rule_id / reviewed_rule_revision / reviewed_author_intent_ids`，正文仍由
+`reviewed_git_ref` 定位 Gitea。
+
+Migration 为历史 `review_reports` 新增的三项 basis 列允许 NULL；新 Reviewer 写入必须 all-present，intent IDs 无内容时写 `[]`。
+legacy all-null 表示无法证明审核过任何 Rule revision，后续 L3 若关闭重审必须以 `review.intent_requires_review` 拒绝，不能用
+current Rule 回填猜测。已有 REVIEWING 行若缺 auto request 同样 fail loud，不批量伪造 snapshot。
+
+- Writer source 使用生成任务开始时实际消费的 Rule snapshot，不能在生成结束后重读当前 Rule；
+- author publish / revert 且 `submit_for_review=true` 时，请求必须携 `review_rule_id + review_rule_revision`，服务端先校验章节绑定
+  Rule 与 expected revision，再冻结当时读取到的 snapshot；
+- 同一 auto request 后续无论 Rule 如何修改，Reviewer 只消费已冻结 snapshot；新的 Rule revision 只能随下一次 L3 变更产生新 request。
+
+## 5. Durable request 与触发源
+
+### 5.1 事件
+
+`review.auto_requested` v1：
+
+```typescript
+interface ReviewAutoRequestedV1 {
+  chapter_id: UUIDv7;
+  chapter_revision: number;
+  git_ref: string;
+  round: 'textual';
+  source: 'writer_generated' | 'author_publish' | 'chapter_revert';
+  requested_by_user_id: UUIDv7;
+  review_basis: FrozenReviewBasisV1;
+}
+```
+
+事件使用 `actor_type='system'`、`actor_id=null`、chapter entity stream；用户/quota 归属只取 payload 中经触发事务冻结的
+`requested_by_user_id`，不能把 user ID 塞进 system actor 字段；`cause_event_id` 分别指向同事务的
+`chapter.generated / chapter.published / chapter.reverted`。事件自身 `event_id` 是 auto request ID。
+
+写入点：
+
+- Writer 最终事务：chapter/generated/status REVIEWING 与 auto request 原子提交；
+- publish/revert：仅 `submit_for_review=true` 时，版本事件、REVIEWING 状态与 auto request 原子提交；
+- `submit_for_review=false` 不创建 request，也不得伪造 queued UI。
+
+任一事务回滚时 request 与 REVIEWING 必须一起回滚。禁止“先提交正文，随后 best-effort 发内存回调”作为唯一触发证据。
+
+### 5.2 稳定身份
+
+Coordinator 固定使用：
+
+```text
+operation_type = chapter.review
+idempotency_key = chapter.review:<review_auto_requested.event_id>
+request_hash = hash(auto_request_id + chapter_revision + git_ref + round + frozen basis)
+```
+
+Reviewer operation context 继续冻结 task/report ID，并新增 `auto_review_request_id`。同 key reclaim 复用全部身份；不同 auto request
+不能复用旧 task/report。
+
+## 6. AutoReviewCoordinator
+
+### 6.1 唤醒与恢复
+
+Coordinator 是 API 进程内受管服务，但 PG/EventStore 才是权威：
+
+- Writer/publish/revert commit 后通知 coordinator 立即扫描对应 request，只降低延迟；通知丢失不丢任务；
+- 进程启动时扫描全部未 settlement 的 `review.auto_requested`；
+- 运行期每 30 秒增量扫描，M1 每进程最大并发 1；
+- 使用 system 只读边界枚举 request，再按事件的 tenant/user/project 重建 TenantContext 调 Reviewer；业务写仍走 tenant transaction；
+- 多实例同时扫描时直接调用同一 deterministic key；idempotency begin 只允许一个进入 provider，其他得到 in-progress/replay。
+
+EventStore 增加 `(kind, created_at, event_id)` 系统扫描索引。未 settlement 定义为：不存在以 request event 为
+`cause_event_id` 的 `review.report_created` 或 `review.auto_failed`。扫描 cursor 持久化优化留实现判断，不能把进程内 cursor 当唯一真相源。
+
+### 6.2 成功与失败
+
+- `agent.task_started` 与成功 `review.report_created` 的 `cause_event_id` 均指向 auto request；报告、usage、task completion、
+  `REVIEWING → USER_REVIEW` 继续保持原最终事务原子性；
+- retryable 失败不写 settlement，idempotency 维持 failed_retryable，由后续扫描沿原 key恢复；既有单 task usage 上限最终会
+  以 `llm.gateway_circuit_tripped` 收敛，禁止无限成本；
+- failed-final 与 `review.auto_failed` 在同一失败事务提交，payload 为
+  `{ auto_review_request_id, task_id, chapter_id, error_code, params }`，不含 prompt/正文；随后扫描不再调用 provider；
+- failed-final 时章节保持 REVIEWING，ChapterResource 暴露失败摘要。用户修订 Rule/正文并通过新的 publish/revert/generate
+  进入 REVIEWING 时产生新 request；M1 不提供普通“开始审核”按钮，也不对确定性失败无限换 key重试。
+
+### 6.3 关闭
+
+`close()` 先停止新扫描和 post-commit wake，再等待当前 dispatch 交给 ReviewerService 的任务进入已有 shutdown 收敛；timer、
+listener 与 in-flight promise 必须有界回收。不能因 HTTP server 关闭直接把已提交 auto request 标为失败；重启扫描会恢复。
+
+## 7. API 与前端状态
+
+### 7.1 Reviewer 入口
+
+现有 `POST /chapters/{id}/review` 不再表示“用户开始审核”，而是 auto request 的受控 wake/replay 入口。请求新增必填
+`auto_review_request_id`，且 `Idempotency-Key` 必须等于 `chapter.review:<auto_review_request_id>`；服务端校验可见 request 的
+chapter/revision/git/basis 全匹配。same-key succeeded/failed-final settlement 继续按 idempotency snapshot replay；随机、跨租户、
+跨章、不存在或损坏 request 统一 `review.auto_request_not_found`(404)。
+M1 浏览器不调用该 route；Coordinator 可直接调 service，HTTP 入口只保留恢复/测试与未来受控 worker 传输兼容。
+
+### 7.2 ChapterResource 投影
+
+`ChapterResource` 新增可选：
+
+```typescript
+interface AutoReviewSummary {
+  request_id: UUIDv7;
+  source: 'writer_generated' | 'author_publish' | 'chapter_revert';
+  status: 'queued' | 'running' | 'retrying' | 'failed';
+  task_id?: UUIDv7;
+  error_code?: ErrorCode;
+  params?: ErrorParams;
+}
+```
+
+仅当前章节处于 REVIEWING 且存在最新 auto request 时返回；status 与可选字段组合由 shared zod 判别联合严格校验。审核成功后
+章节进入 USER_REVIEW，以 `latest_review` 为权威，`auto_review` 省略。GET 投影可读取 request/cause events 与 idempotency 状态，
+但不得修改任务或用 GET 隐式触发 provider。
+
+### 7.3 M1 UI
+
+- 不渲染“开始审核”按钮；
+- REVIEWING 根据严格 `auto_review` 判别联合显示“等待自动审核 / 自动审核中 / 正在重试 / 自动审核失败”；缺失、跨状态残留、
+  unknown enum 或字段组合非法都停止轮询并 fail closed；
+- 轮询只发 metadata GET，identity 为 `(chapter_id, request_id)`；固定 immediate、1/2/4/8/15 秒，随后每 15 秒，单窗口最长
+  5 分钟且单 in-flight。request identity 变化建立新 epoch并 fence 旧响应；hidden/unmount 清 timer，deadline 后进入只允许手工单次
+  GET 的 `refresh_paused`，不启动 provider；
+- failed 立即停止 timer，只显示安全 error 与 request/task 短编号；`AutoReviewSummary` 无 trace 字段，UI 不得伪造。M1 没有合法的
+  failed REVIEWING 自助恢复 transition/endpoint，因此不展示“修改/重新生成/重新审核”假入口；恢复通道设计独立留 #251；
+- AutoReview UI 的所有权止于 REVIEWING 状态投影、GET 轮询和 handoff：进入 USER_REVIEW 后 invalidate/refetch Chapter root/list，
+  把 `USER_REVIEW + latest_review` 权威资源交给独立 Reviewer UI；若其它 tab 已推进到更高 revision 的后续状态，接受 current而不
+  强求观察中间态。本 feature 不解析报告内部字段，也不拥有 decision endpoint/key；
+- Reviewer UI 只在 USER_REVIEW + latest_review 下显示报告与三个用户 decision，报告 conclusion 仍不自动代点。具体冻结请求、
+  unknown settlement、stale/missing 处理与实际渲染以 `../../frontend/m1-frontend-contract.md §10.6` 为准。
+
+## 8. 错误码
+
+| error_code | HTTP | 语义 |
+|---|---:|---|
+| `review.auto_request_not_found` | 404 | auto request 不存在、跨 tenant/project/chapter、已损坏或不匹配当前受控入口；合法 settlement same-key 仍 replay |
+| `review.intent_requires_review` | 422 | 当前 Rule revision 与最新报告审核基线不同，L3 操作不得关闭 submit_for_review |
+
+其余 Reviewer、quota、LLM、chapter/rule 冲突码沿用既有清单。Coordinator failed summary 只暴露已有公开 ErrorCode，不把 DB、
+Valkey、provider 原始异常或堆栈放进 HTTP。
+
+## 9. 范围与非范围
+
+M1 范围：textual Reviewer、三类 REVIEWING 触发源、专用 coordinator、author intent 侧栏、冻结 Rule snapshot、状态摘要与恢复矩阵。
+
+M1 非范围：通用 Managed Jobs、用户取消审核、Reviewer 流式进度、GraphBuilder 正式图谱提升、intent 自动改 Outline、多人协作、
+模型自主创建 intent、自动替用户做 APPROVED/REVISING/BLOCKED。
+
+### 9.1 #186 后端工程所有权冻结
+
+| Issue | 唯一主要不变量 | 明确不拥有 |
+|---|---|---|
+| #252 Trigger | 三种真实 REVIEWING transition 的版本事实、状态与 cause-linked durable request 同最终事务，false/失败零 request | scan、Reviewer 执行、投影、timer/container |
+| #253 Dispatch | scan/wake/受控 HTTP 对同一 request 解析出同一最小 envelope、key/hash 与 operation identity，损坏/跨域输入零 provider | provider、settlement、调度循环、UI |
+| #254 Reviewer settlement | frozen basis 下 retryable 保持同 key；success/failed-final 原子且 first-wins，final 后零第二 provider 业务结果 | trigger、Coordinator timer/container、用户 decision |
+| #255 Coordinator runtime | wake/startup/30s scan 最终投递 unsettled request且进程内并发 1；close 后零新接单并有界回收资源 | request schema/resolver、provider/settlement、前端轮询 |
+
+依赖固定为 `#181/#200 → #252`、`#181 → #253 → #254`、`#252/#254 → #255`。三种 trigger 不按 source 再拆；
+`ChapterResource.auto_review` 是 #254 同一 lifecycle truth table 的公开只读投影，不另建第五项；日志与既有 health/readiness
+诊断作为 #255 生命周期证据。除实现中出现可独立阻塞、关闭或回滚的真实证据外，不再预防性向下拆分。
+
+## 10. 验收证据
+
+- Writer/publish/revert 三源各证明“业务事实 + REVIEWING + auto request”同事务，注入任一事件失败整体回滚；
+- 浏览器断开、无浏览器、post-commit 通知丢失、进程在 commit 后崩溃，startup/periodic scan 仍最终得到一份报告；
+- 双 coordinator / 多实例 barrier 只产生一个 task/report 与一份 usage 逻辑链；processing、retryable、success replay、failed-final
+  各有反例，failed-final 不再外呼；
+- request snapshot 在 Rule 后续 PATCH 后字节级不变，Reviewer/ReviewReport 使用冻结 rule revision 与 intent IDs；
+- intent schema 正常与 NUL/重复 ID/越界/跨项目 outline 反例；Rule 409 不覆盖；
+- Rule basis 改变后 `submit_for_review=false` 在 Gitea 前被拒，true 成功自动审核；普通未改 Rule 的文字微调仍可明确不重审；
+- AutoReview UI 无开始按钮，四态严格 projection、immediate/1/2/4/8/15 秒后每 15 秒至 5 分钟、单 GET、request epoch、
+  hidden/unmount cleanup、refresh_paused 与 USER_REVIEW/更高 revision handoff 全覆盖；failed 零假 trace/恢复动作；报告投影与
+  decision controller 由独立 Reviewer UI 验收，AutoReview 不复制其 endpoint/key/settlement；
+- `pnpm verify`、真 PG/并发/恢复集成、Web build、actual render 与目标分支 CI 全绿。

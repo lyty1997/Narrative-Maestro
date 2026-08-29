@@ -195,7 +195,7 @@ rules                   # 章节级细纲与写作规则
 ├── chapter_number
 ├── detailed_outline    # text
 ├── writing_constraints # jsonb
-├── hook_design         # jsonb
+├── hook_design         # jsonb；保留强类型 author_intents（悬念/伏笔/情节/角色变化），其它受控 hook key 兼容
 ├── revision            # int，行级乐观锁版本号（W+ 方案，§8.8）；UPDATE 必须 WHERE revision = ?
 ├── deleted_at          # timestamptz NULL；soft delete 标记（同上）
 
@@ -219,6 +219,11 @@ chapters                # 章节元数据（正文走 git，不落这张表）
 ├── created_at / updated_at
 ```
 
+**M1 Rule author intent**：`hook_design.author_intents` 最多 20 条，每条使用 UUIDv7 稳定身份、受限 kind、1..500 字符 summary，
+可选关联同项目 active Outline 与预计回收章节；完整 schema 见 `../services/auto-review-spec.md §3`。增删改 intent 都推进 Rule
+revision，不另建时间戳胜负或隐式 merge。ReviewReport 冻结的 `reviewed_rule_revision / intent_ids` 用于判断后续 L3 操作是否必须
+重审；正式 foreshadowing / plotline 图谱事实仍由后续 GraphBuilder 提升，不能把 Rule JSONB 冒充知识图谱。
+
 **M1 Outline 建模与演进不变量（#178）**：底层从第一版就使用上述规范化邻接表，不把整棵树塞进 JSONB；节点 UUID
 是稳定身份，`order_index` 只是可重编号的排序键，不能进入业务引用或充当路径。项目创建不预生成模板节点，空树合法。
 `parent_id / node_type` 在 M1 公开 PATCH 中不可改、删除只允许 active 叶子，是**当前命令面限制**而非永久数据不变量；
@@ -234,6 +239,8 @@ chapters                # 章节元数据（正文走 git，不落这张表）
 `draft_session_id / draft_updated_at` 也必须为 NULL。保存草稿（空字符串也算存在）写入 content/session/server timestamp 并推进
 `draft_revision`；publish、无变化 publish 与显式 discard 均在最终 CAS 命中时清空三列并推进 `draft_revision`，使所有在途旧
 save 失效；只有真正产生新版本的 publish 才按既有契约推进章节主 `revision/git_ref`，无变化 publish 与 discard 不推进。
+`draft_updated_at` 是服务端展示/排障时间，不是内容版本；跨设备恢复和冲突必须按章节 revision + git ref + draft revision
+围栏裁决，禁止时间戳 last-write-wins。
 落地 migration 必须先把历史
 `draft_content_temp IS NULL` 行的残留 session/time 归一为 NULL，再增加三列一致性 CHECK；`draft_revision` 永不置空或归零。
 
@@ -308,12 +315,19 @@ review_reports          # 审核报告落盘
 ├── chapter_id (FK)
 ├── reviewed_chapter_revision  # Reviewer 实际读取的 chapters.revision；positive integer
 ├── reviewed_git_ref    # Reviewer 实际读取的正文 git ref；用户决策时校验报告未过期
+├── reviewed_rule_id    # uuid NULL only for legacy；新 Reviewer 必填冻结 Rule ID
+├── reviewed_rule_revision # int NULL only for legacy；新 Reviewer 必填实际消费的 Rule revision
+├── reviewed_author_intent_ids # uuid[] NULL only for legacy；新 Reviewer 必填完整 ID 集（可为空数组）
 ├── conclusion          # pass | proceed_with_issues | must_revise | must_rollback
 ├── overall_recommendation  # continue | local_revise | rewrite_chapter | rollback_outline
 ├── issues              # jsonb (ReviewIssue[] - 见 reviewer-spec.md §9.1)
 ├── cross_chapter_signals  # jsonb array；M1 textual 可为 []，不伪造 structural 信号
 ├── deleted_at          # timestamptz NULL；soft delete 标记（详见 §5 删除策略）
 ├── created_at          # timestamptz；同章历史与 id 共同稳定排序
+
+-- reviewed_rule_* 三列只为 migration 前历史报告允许 NULL；新写入三项必须 all-present，intent_ids 可为 []。
+-- legacy NULL 表示无法证明审核过当前 Rule basis，后续 L3 submit_for_review=false 必须按 review.intent_requires_review 拒绝，
+-- 不能用 current Rule 猜回历史审核输入。
 
 graph_pending_patches   # GraphBuilder 的 pending 增量
 ├── id (PK)
@@ -351,7 +365,7 @@ event_store             # 不可变事件流（版本底座；详见 eventstore-
 │                         chapter.created | chapter.generated | chapter.published | chapter.metadata_updated | chapter.status_changed |
 │                         outline.node_updated | rules.created | rules.updated | volume.created | volume.updated | plotline.updated |
 │                         graph.patch_created | graph.patch_merged | graph.patch_discarded |
-│                         review.report_created | review.director_translated | review.user_decided |
+│                         review.auto_requested | review.auto_failed | review.report_created | review.director_translated | review.user_decided |
 │                         agent.task_started | agent.task_completed | agent.task_failed |
 │                         llm.stream_completed | llm.error_occurred |
 │                         content_safety.blocked | import.analysis_confirmed | ...
@@ -700,7 +714,7 @@ event_store "1" <-- "*" event_store : cause_event_id
 
 - **实体独立可寻址**：一对多关系优先独立表；任何需要被证据指针引用的实体必须有稳定主键
 - **UUIDv7 应用层生成**：所有主键默认使用 UUIDv7，PostgreSQL 字段类型统一为标准 `uuid`，不依赖数据库 UUIDv7 扩展。后端通过统一 `createUuidV7()` 生成服务端 ID；前端仅在离线 / 幂等场景生成 UUIDv7（如 `inspirations.id`、`draft_session_id`、`DirectorMessageCreateRequest.client_message_id`、`Idempotency-Key`）。TypeScript 中所有业务 ID 使用 branded type，避免 `project_id` / `chapter_id` / `tenant_id` 等跨域混用。
-- **幂等真相源落 PG**：所有带 `Idempotency-Key` 的写请求在进入业务副作用前写入 `idempotency_keys`，唯一作用域为 `(tenant_id, user_id, operation_type, idempotency_key)`。key 是客户端重放保护号，`request_hash` 是服务端按 `operation_type + command_input` 计算的参数 checksum；同 key 不同 hash 必须拒绝。Valkey 只能做短期加速缓存，不能作为幂等真相源。
+- **幂等真相源落 PG**：所有带 `Idempotency-Key` 的写请求在进入业务副作用前写入 `idempotency_keys`，唯一作用域为 `(tenant_id, user_id, operation_type, idempotency_key)`。key 是客户端重放保护号，`request_hash` 是服务端按 `operation_type + command_input` 计算的参数 checksum；同 key 不同 hash 必须拒绝。Valkey 只能做短期加速缓存，不能作为幂等真相源。`operation_type` 列刻意是 `text + shape CHECK` 而非 PG enum，便于向前演进；当前应用允许的精确语义闭集唯一由 `repository-and-transaction-contract.md §8` 指向的 `packages/shared/src/idempotency.ts` 定义，业务 migration/feature 不复制枚举。
 - **跨副作用恢复上下文不可变（#73）**：仅当一次操作需要在副作用前生成、且 retryable reclaim 必须复用的执行身份时，才写 `operation_context`。该列只收严格版本化 JSON object、最大 4 KiB，不得放用户 body、cookie、token 或 provider key；首次 `begin` 插入后，reclaim / markSucceeded / markFailed 均不得改写或清空。`project.create` v1 固定为 `{ v:1, project_id, default_volume_id }`，`git_repo_path` 始终由其中的 `project_id` 推导；`director.message.create` v1 固定为 `{ v:1, conversation_id, user_message_id, director_message_id, task_id }`，其中 `user_message_id` 必须等于已进入 request hash 的 `client_message_id`。历史 succeeded/final 行可在 context 为空时照常 replay；processing/failed_retryable 行若缺少或损坏本 operation 所需 context，必须 fail closed 为可观测的 final `system.unknown`，不得重新生成身份后继续副作用。
 - **幂等终态不可逆（#94）**：Repository 的成功 / 失败落点只能以 CAS 从 `processing` 转移到 `succeeded` / `failed_retryable` / `failed_final`；`succeeded` 与 `failed_final` 一旦提交不可被迟到的 tx2、tx3 或 reclaim 覆盖。tx2 commit 结果不明确时，失败 CAS 未命中必须在同一事务重读终态并 replay，不能把连接异常等同于回滚。历史上已被降级成 `failed_retryable`、但 `operation_context` 对应业务结果实际存在的记录不做批量猜测迁移；仅在同 key retry 时严格验证项目、默认卷和创建事件后补回成功，任何不匹配均 fail closed 并交人工对账。
 - **有限集合字段使用 PostgreSQL enum**：状态、角色、阶段、任务类型等有限集合字段统一使用 PostgreSQL enum，而不是裸 `text`。这让数据库像 C/C++ enum 一样在持久化层直接拒绝非法值。TypeScript / zod enum 与 PostgreSQL enum 必须双向对齐；migration 中新增 enum value 必须显式写 `ALTER TYPE ... ADD VALUE`，不得直接改旧值或删除旧值。注意：enum 只保证“值合法”，不保证“状态迁移合法”；章节 / 项目等状态流转仍必须在 service 层用显式 transition function 校验。
@@ -748,9 +762,9 @@ event_store "1" <-- "*" event_store : cause_event_id
 | `world_rules` / `power_systems` | `index(tenant_id, project_id, name) where deleted_at is null`；是否唯一由具体字段语义决定 | 世界规则和力量体系可能需要人工合并或改名，M1 先不强行统一为唯一。 |
 | `plot_events` | `index(tenant_id, project_id, chapter_id) where deleted_at is null`；`index(tenant_id, project_id, primary_plotline_id) where deleted_at is null` | 支持章节事件列表和按叙事线查事件。 |
 | `foreshadowings` | `index(tenant_id, project_id, status) where deleted_at is null`；`index(tenant_id, setup_event_id) where deleted_at is null`；`index(tenant_id, payoff_event_id) where deleted_at is null` | 伏笔常按状态、埋设事件、兑现事件追踪，不按标题唯一。 |
-| `review_reports` | `index(tenant_id, project_id, chapter_id, created_at desc, id desc)` | 每章可保留多份审核历史；如未来只允许一个“当前报告”，再增加 `is_current` partial unique。 |
+| `review_reports` | `index(tenant_id, project_id, chapter_id, created_at desc, id desc)`；`index(tenant_id, project_id, reviewed_rule_id, reviewed_rule_revision)` | 每章可保留多份审核历史；Rule/intent 基线与 reviewed git ref 一起冻结。 |
 | `graph_pending_patches` | `index(tenant_id, project_id, status, created_at desc, id desc)`；`index(tenant_id, project_id, chapter_id, status)` | 支持后台扫描 pending patch 和章节页展示待处理图谱增量。 |
-| `event_store` | `primary key(event_id)`；`unique(tenant_id, project_id, stream_id, stream_revision)`；`index(tenant_id, project_id, created_at desc, event_id desc)`；`index(tenant_id, project_id, kind, created_at desc, event_id desc)`；`index(tenant_id, cause_event_id)`；`index(tenant_id, trace_id, created_at desc)` | EventStore 是审计和 replay 底座；同一 stream 的 revision 不能重复。 |
+| `event_store` | `primary key(event_id)`；`unique(tenant_id, project_id, stream_id, stream_revision)`；`index(tenant_id, project_id, created_at desc, event_id desc)`；`index(tenant_id, project_id, kind, created_at desc, event_id desc)`；`index(kind, created_at, event_id)`（system auto-review scan）；`index(tenant_id, cause_event_id)`；`index(tenant_id, trace_id, created_at desc)` | EventStore 是审计和 replay 底座；同一 stream 的 revision 不能重复，system scan 只枚举 durable intent 后再回 tenant transaction。 |
 | `snapshots` | `unique(tenant_id, project_id, entity_ref_hash, snapshot_version, at_event_id)`；`index(tenant_id, project_id, entity_ref_hash, created_at desc)` | `entity_ref` 是 JSONB，唯一约束使用规范化 JSON 后的稳定 hash。 |
 | `story_arcs` | `index(tenant_id, project_id)`；如范围查询成为热点，再加 `gist(chapter_range)` 或启用 `btree_gist` 后建组合 GiST | 支持按章节范围查 story arc；M1 先不为低频范围查询引入额外扩展。 |
 | `conversations` | `unique(tenant_id, project_id)`；`unique(tenant_id, project_id, id)`（供消息复合 FK） | M1 每项目恰好一个服务端主会话；API 不接受客户端选择 conversation。`revision` 从 0 起按消息单调递增，CAS 先由主键定位单行，无需为 revision 另建索引。 |

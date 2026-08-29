@@ -100,11 +100,16 @@ M1 用 **dev-only 登录** 跑通真实 session cookie、CSRF 与默认 tenant b
 - 前端生成 key 时必须带业务前缀，格式为 `<scope>:<uuidv7>`，例如 `project.create:018f...`、`outline.create:018f...`、`outline.delete:018f...`、`chapter.draft.discard:018f...`、`chapter.publish:018f...`、`chapter.generate:018f...`。
 - `scope` 前缀用于排障与可读性；服务端以路由推导的 `operation_type` 为权威操作身份，并断言 `key.scope === operation_type`，不一致即 `request.invalid_idempotency_key`。前端不得把 `tenant_id` / `user_id` 拼进 key。
 - key 只在同一次用户写操作及其 retry 中复用；用户重新点击一次新的写操作必须生成新 key。
+- `chapter.review` 是唯一 M1 server-derived 例外：系统用已提交 `review.auto_requested.event_id` 派生
+  `chapter.review:<event_id>`；浏览器不创建正常审核 key。受控 wake/replay 仍必须携该精确 key，并遵守相同 scope/hash 规则。
 
 **服务端唯一作用域**：
 - PG 真相源唯一约束固定为 `(tenant_id, user_id, operation_type, idempotency_key)`。
 - `tenant_id` / `user_id` 只能来自服务端 session 推导出的 `TenantContext`。
 - `operation_type` 是传输无关的业务操作标识（如 `project.create` / `chapter.publish`），由 HTTP 边界按路由静态推导，**替代旧的 `method` + `route_scope`**：业务层不被 HTTP 概念绑架，同一操作经不同传输入口仍是同一幂等作用域。
+- 当前允许的精确闭集及物理 owner 以 `../data/repository-and-transaction-contract.md §8` 与
+  `packages/shared/src/idempotency.ts::OPERATION_TYPES` 为准。逐接口 DTO/route 只能消费已登记字面量；新增 endpoint 不得顺手在
+  feature 文件或 `api/common.ts` 私建 scope union，必须先让 shared ABI owner 收口并建立依赖。
 
 **request_hash**：
 - 同一个 key 重试时，服务端必须比较 `request_hash`，不能只相信客户端 key。
@@ -228,6 +233,7 @@ M1 默认 cursor pagination；禁止 offset pagination 暴露给前端，避免�
 | `OutlineCreateRequest.title` / `OutlinePatchRequest.title` | trim 后 1-120 字符 | 大纲节点标题 |
 | `OutlineCreateRequest.body` / `OutlinePatchRequest.body` | 0-20_000 字符 | 大纲正文块，M1 不接超大设定集；create 缺省为空字符串 |
 | `RuleCreateRequest.detailed_outline` / `RulePatchRequest.detailed_outline` | 0-20_000 字符 | 单章细纲；create 必须显式提供（允许空字符串），patch 可选 |
+| `AuthorIntent.summary` | trim 后 1-500 字符；最多 20 条 intent | 本章明确创作意图；正文与完整 prompt 不进入该字段 |
 | `DraftPatchRequest.draft_content_temp` | 0-500_000 字符 | L2 临时草稿；正式版本仍走 Gitea |
 | `ChapterPublishRequest.commit_message` / `ChapterRevertRequest.commit_message` | trim 后 1-160 字符 | 走 Gitea commit message；前缀规约见 git-governance |
 | `ReviewReportSummary.issues[].summary` | 1-1_000 字符 | 前端折叠面板摘要 |
@@ -243,7 +249,7 @@ M1 默认 cursor pagination；禁止 offset pagination 暴露给前端，避免�
 | `style_config` | JSON object；序列化后不超过 16KB | 风格偏好，Stylist 完整使用在 M3 |
 | `OutlineCreateRequest.metadata` / `OutlinePatchRequest.metadata` | JSON object；序列化后不超过 32KB | 大纲节点自由 metadata；create 缺省为 `{}` |
 | `RuleCreateRequest.writing_constraints` / `RulePatchRequest.writing_constraints` | JSON object；序列化后不超过 32KB | 写作约束；create 缺省为 `{}` |
-| `RuleCreateRequest.hook_design` / `RulePatchRequest.hook_design` | JSON object；序列化后不超过 16KB | 章节钩子设计；create 缺省为 `{}` |
+| `RuleCreateRequest.hook_design` / `RulePatchRequest.hook_design` | JSON object；序列化后不超过 16KB | 章节钩子设计；保留 strict `author_intents`，create 缺省为 `{}` |
 
 JSON object 入站必须拒绝 `null`、array 顶层、循环结构（JSON 本身不支持但测试要覆盖）、超过 20 层嵌套的对象，以及任意层级 object key / 字符串值中的 U+0000。未知字段默认拒绝；确需透传的配置对象用 zod `.passthrough()`，但只允许在上述 JSONB 字段内使用。
 
@@ -328,13 +334,17 @@ interface ConflictErrorResponse<C extends ConflictErrorCode, TCurrent> {
 
 | 错误码 | `current` schema | 用途 |
 |---|---|---|
-| `outline.revision_conflict` | `OutlineNodeResource` | 前端展示服务端当前节点，用户选择覆盖 / 放弃 / 手动合并 |
-| `rule.revision_conflict` | `RuleResource` | 前端展示当前细纲 / 约束 / hook 设计 |
+| `outline.revision_conflict` | `OutlineNodeResource` | 前端冻结本地表单并展示当前节点；用户明确加载 current 后手工重做，不提供一键覆盖 / 自动 merge |
+| `rule.revision_conflict` | `RuleResource` | 前端冻结本地表单并展示当前细纲 / 约束 / hook；用户明确加载 current 后手工重做 |
 | `chapter.revision_conflict` | `ChapterResource`（不含 `content_markdown`） | 章节元数据或 publish/revert 基于旧主 revision |
 | `chapter.draft_revision_conflict` | `DraftConflictCurrent` | L2 草稿多 tab / 多设备冲突 |
 | `chapter.git_ref_conflict` | `GitRefConflictCurrent` | L3 publish 基于旧正文版本，需用户先对比最新 git_ref |
 
 章节冲突参数固定为：revision / draft 冲突携 `chapter_id`、`expected_revision`、`actual_revision`；git ref 冲突携 `chapter_id`、`expected_git_ref`、`actual_git_ref`。
+
+Outline / Rule 的 `current` 只提供重新建立编辑基线所需的权威资源，不授权客户端把旧 payload 换成 current revision 自动重放。
+M1 前端必须保留本次本地快照供查看/复制，同时禁用旧 revision 保存；用户明确加载 current 并手工重做后才产生新的 PATCH。
+章节 L2 draft 仍按 `editor-and-author-mode.md` 的三选项冲突流程，不能把 Outline / Rule 的 reload-only 策略泛化到正文草稿。
 
 ```typescript
 interface DraftConflictCurrent {
@@ -813,7 +823,7 @@ M1 认证由**后端自管 session**（方案甲，见 §1.3a）：dev-only 登�
 | Draft | `PATCH` | `/api/v1/chapters/{chapter_id}/draft` | L2 草稿保存，draft_revision 乐观锁 |
 | Draft | `POST` | `/api/v1/chapters/{chapter_id}/draft/discard` | 显式、幂等地丢弃当前 L2 草稿 |
 | Writer | `POST` | `/api/v1/chapters/{chapter_id}/generate` | 触发 Writer 流式生成 |
-| Reviewer | `POST` | `/api/v1/chapters/{chapter_id}/review` | 触发 Reviewer textual |
+| Reviewer | `POST` | `/api/v1/chapters/{chapter_id}/review` | 受控 wake/replay 已存在的 auto-review request；M1 浏览器不手动触发 |
 | Review decision | `POST` | `/api/v1/chapters/{chapter_id}/review-decisions` | 用户基于当前报告显式选择章节终态 |
 | Versions | `POST` | `/api/v1/chapters/{chapter_id}/publish` | 保存版本到 Gitea |
 | Versions | `GET` | `/api/v1/chapters/{chapter_id}/versions` | 版本列表 |
@@ -1484,6 +1494,10 @@ subtree delete 可在显式命令上增加非默认 mode；restore、模板批�
 避免工作流并发变化后让用户草稿不可见；写入/丢弃仍按各自状态门禁执行。没有 L2 草稿时返回 200，
 `draft_content_temp / draft_session_id / draft_updated_at` 全为 `null`，`has_unpublished_draft=false`。
 
+`draft_updated_at` 只供“最后修改于”展示和排障，不是跨 tab / 跨设备的覆盖顺序。编辑器恢复必须同时使用
+`ChapterResource.revision + git_ref + DraftResource.draft_revision` 与 L1 基线做版本围栏比较；禁止用客户端或服务端时间戳做
+last-write-wins。
+
 **Errors**：`chapter.not_found`。跨 tenant、项目已软删或章节已软删统一按不存在处理。
 
 #### PATCH `/api/v1/chapters/{chapter_id}/draft`
@@ -1502,6 +1516,9 @@ subtree delete 可在显式命令上增加非默认 mode；restore、模板批�
   "client_updated_at": "2026-05-26T00:00:00.000Z"
 }
 ```
+
+`client_updated_at` 是客户端 UI / 同设备排障弱信号，不参与 service 的 revision 校验、跨设备顺序或覆盖选择；服务端不得因
+它晚于 `draft_updated_at` 就接受 stale `draft_revision`。
 
 **Response `200`**：`DraftPatchResponse`
 
@@ -1623,7 +1640,9 @@ Rule 快照。Rule 必须命中 Chapter 的 tenant / project / `chapter_number` 
   Git 端口可复用旧 SHA，此时不得伪造同正文 commit，当前 task 的持久证据由上述检查点承担。随后在最终章节 /
   EventStore / 幂等事务内
   `DRAFTING(done) → REVIEWING`，写 `chapter.status_changed`、`llm.stream_completed`、`chapter.generated`，最后才发送
-  `done.succeeded`。expected base 不符返回 `chapter.git_ref_conflict`，绝不能用提交时刚读到的新 blob 覆盖对端。
+  冻结本 Writer task 起点 Rule/author-intent snapshot 的 `review.auto_requested(cause=chapter.generated)`，最后才发送
+  `done.succeeded`。request 写失败整体回滚最终 PG 事务，不能出现 REVIEWING 却无 durable 审核意图；expected base 不符返回
+  `chapter.git_ref_conflict`，绝不能用提交时刚读到的新 blob 覆盖对端。
 - L3 扫描命中时不得调用 Gitea；章节收敛为 `DRAFTING.paused`，同一失败事务写
   `llm.stream_completed(completion_status=succeeded)`、脱敏 `content_safety.blocked` 与 `agent.task_failed`，SSE 返回
   `content_safety.generated_blocked + done.failed`。该结果对同 key 是 `failed_final`；用户调整结构后以新 key 发起新任务。
@@ -1654,27 +1673,42 @@ Rule 快照。Rule 必须命中 Chapter 的 tenant / project / `chapter_number` 
   正文 chunk，而是返回只含 `progress(completed)` + `done(succeeded)` 的短 SSE，并从幂等快照恢复
   `task_id / chapter_id / git_ref / chapter_revision / event_id / usage_event_ids`；前端随后 refetch 章节。
 
+**M1 客户端操作身份**：BACKLOG 首次生成、REVISING 完整重生成与已知 `DRAFTING.paused` 后的用户再次生成，都是明确的新
+logical operation，分别创建新的 `chapter.generate:<uuidv7>` 与 task；paused 不表示续传旧 chunk。只有 HTTP 断开、processing
+或提交结果未知时才保留原 key 做 same-key reclaim/replay，未确认原操作终态前不得另造 key。客户端收到明确
+`done.failed / done.cancelled` 后，下一次用户点击才是新 operation；success replay 只消费 terminal 短流并 refetch
+`GET /chapters/{id}?include_content=true`。失败 attempt 的 partial chunks 不是 durable 正文，禁止写入作者 L1/L2 或章节 cache。
+
 #### POST `/api/v1/chapters/{chapter_id}/review`
 
-触发 Reviewer textual。M1 只跑 textual 轮，structural 留 M2。
+唤醒或重放**服务端已持久化**的 Reviewer textual request。正常审核由 Writer/publish/revert 进入 REVIEWING 的同一事务写
+`review.auto_requested` 后由 AutoReviewCoordinator 自动触发；M1 浏览器不显示“开始审核”按钮，也不生成 review key。
+M1 只跑 textual 轮，structural 留 M2。
 
 **Headers**：`Idempotency-Key`、`X-CSRF-Token`。
+
+`Idempotency-Key` 必须精确等于 `chapter.review:<auto_review_request_id>`，不是调用方自由生成的逻辑操作 ID。
 
 **Request**：`ReviewCreateRequest`
 
 ```json
 {
+  "auto_review_request_id": "018f0000-0000-7000-8000-000000000550",
   "chapter_revision": 2,
   "git_ref": "9fceb02...",
   "round": "textual"
 }
 ```
 
+服务端按 request event 校验 tenant/user/project/chapter、revision/git ref/round 与完整冻结 `review_basis`；Coordinator 直接调
+ReviewerService 时执行同一校验。合法 settled request 的 same-key 调用先按 idempotency snapshot replay；随机、跨域、payload
+损坏或与当前 route chapter 不匹配统一 `review.auto_request_not_found`，不得退回“按当前 Rule 临时创建审核”。
+
 **Response `200`**：`ReviewReportSummary`。
 
-**Errors**：`chapter.not_found`、`chapter.invalid_transition`、`review.git_ref_mismatch`、`quota.daily_token_limit_reached`、`quota.project_monthly_cost_limit_reached`、`llm.gateway_circuit_tripped`。
+**Errors**：`chapter.not_found`、`chapter.invalid_transition`、`review.auto_request_not_found`、`review.git_ref_mismatch`、`quota.daily_token_limit_reached`、`quota.project_monthly_cost_limit_reached`、`llm.gateway_circuit_tripped`。
 
-**Side effects 与状态所有权**：完整内部报告连同 `reviewed_chapter_revision + reviewed_git_ref` 写入 `review_reports`；成功最终事务追加 `llm.stream_completed`、`review.report_created`、`agent.task_completed` 与 `chapter.status_changed(REVIEWING→USER_REVIEW)`。wire `conclusion` 只是 §8.4 的确定性摘要，不参与状态选择；`pass / needs_revision / blocked` 三种 wire 值以及全部内部 conclusion 都只能进入 `USER_REVIEW`。provider 输出在内部 schema 校验或 internal→wire 映射时出现未知值必须以 `llm.schema_validation_failed` 在任务内 fail closed，不能写报告、成功事件或状态；Gateway 兜底耗尽后 HTTP 仍按公开错误 `llm.gateway_circuit_tripped` 返回。
+**Side effects 与状态所有权**：完整内部报告连同 `reviewed_chapter_revision + reviewed_git_ref + reviewed_rule_id + reviewed_rule_revision + reviewed_author_intent_ids` 写入 `review_reports`；成功最终事务追加 `llm.stream_completed`、`review.report_created(cause=auto request)`、`agent.task_completed` 与 `chapter.status_changed(REVIEWING→USER_REVIEW)`。wire `conclusion` 只是 §8.4 的确定性摘要，不参与状态选择；`pass / needs_revision / blocked` 三种 wire 值以及全部内部 conclusion 都只能进入 `USER_REVIEW`。provider 输出在内部 schema 校验或 internal→wire 映射时出现未知值必须以 `llm.schema_validation_failed` 在任务内 fail closed，不能写报告、成功事件或状态；Gateway 兜底耗尽后 HTTP 仍按公开错误 `llm.gateway_circuit_tripped` 返回。retryable 失败由 coordinator 同 key 恢复；failed-final 原子写 `review.auto_failed`，章节保持 REVIEWING。
 
 #### POST `/api/v1/chapters/{chapter_id}/review-decisions`
 
@@ -1721,11 +1755,16 @@ Rule 快照。Rule 必须命中 Chapter 的 tenant / project / `chapter_number` 
 }
 ```
 
+`submit_for_review=true` 时额外必填同章绑定的 `review_rule_id + review_rule_revision`，服务端在 Gitea 前读取并冻结该精确 Rule
+snapshot 到 `review.auto_requested`；false 时两字段必须省略。如果当前 Rule revision 已不同于最新 ReviewReport 的
+`reviewed_rule_revision`，false 请求以 `review.intent_requires_review` 拒绝，防作者更新创作意图后绕过重审。
+
 **Response `201`**：`ChapterVersionResource`。
 
-**Errors**：`chapter.not_found`、`chapter.revision_conflict`、`chapter.draft_revision_conflict`、`chapter.git_ref_conflict`、`chapter.invalid_transition`（仅 `submit_for_review=true` 且当前状态不可迁 `REVIEWING` 时）、`content_safety.blocked`、`gitea.unavailable`。
+**Errors**：`chapter.not_found`、`chapter.revision_conflict`、`chapter.draft_revision_conflict`、`chapter.git_ref_conflict`、`chapter.invalid_transition`（仅 `submit_for_review=true` 且当前状态不可迁 `REVIEWING` 时）、`rule.not_found`、`rule.revision_conflict`、`review.intent_requires_review`、`content_safety.blocked`、`gitea.unavailable`。
 
-**Side effects**：Gitea commit；更新 `chapters.git_ref`、`revision`；清空 `draft_content_temp / draft_session_id / draft_updated_at` 并推进 `draft_revision`；追加 `chapter.published` 事件。
+**Side effects**：Gitea commit；更新 `chapters.git_ref`、`revision`；清空 `draft_content_temp / draft_session_id / draft_updated_at` 并推进 `draft_revision`；追加 `chapter.published` 事件。true 时同一最终事务再迁 REVIEWING 并追加 cause-linked
+`review.auto_requested`；request 写入失败则版本最终事务与幂等成功一起回滚，不能只留“待审核”状态。
 
 #### GET `/api/v1/chapters/{chapter_id}/versions`
 
@@ -1760,15 +1799,25 @@ Rule 快照。Rule 必须命中 Chapter 的 tenant / project / `chapter_number` 
   "chapter_revision": 4,
   "target_sha": "2b8a1e0...",
   "commit_message": "[author] revert: 恢复到初稿版本",
-  "submit_for_review": true
+  "submit_for_review": true,
+  "review_rule_id": "018f0000-0000-7000-8000-000000000301",
+  "review_rule_revision": 4
 }
 ```
 
 **Response `201`**：`ChapterVersionResource`。
 
-**Errors**：`chapter.not_found`、`chapter.revision_conflict`、`chapter.invalid_transition`（仅 `submit_for_review=true` 且当前状态不可迁 `REVIEWING` 时）、`content_safety.revert_blocked`（目标历史版本含黑名单命中，L3 拦截、commit 前拒，#99）、`gitea.version_not_found`、`gitea.unavailable`。冲突族只暴露 `chapter.revision_conflict`（不外露 `draft_revision_conflict` / `git_ref_conflict`——revert 仅主行单锁、不碰草稿）。
+**Errors**：`chapter.not_found`、`chapter.revision_conflict`、`chapter.invalid_transition`（仅 `submit_for_review=true` 且当前状态不可迁 `REVIEWING` 时）、`rule.not_found`、`rule.revision_conflict`、`review.intent_requires_review`、`content_safety.revert_blocked`（目标历史版本含黑名单命中，L3 拦截、commit 前拒，#99）、`gitea.version_not_found`、`gitea.unavailable`。冲突族只暴露 `chapter.revision_conflict`（不外露 `draft_revision_conflict` / `git_ref_conflict`——revert 仅主行单锁、不碰草稿）。
 
-**Side effects**：Gitea commit；更新 `chapters.git_ref`、`revision`；追加 `chapter.reverted` 事件；`submit_for_review` 为 true 时进入 `REVIEWING`。
+**Side effects**：Gitea commit；更新 `chapters.git_ref`、`revision`；追加 `chapter.reverted` 事件；`submit_for_review` 为 true 时
+同一最终事务进入 `REVIEWING` 并追加冻结 Rule/intent snapshot 的 `review.auto_requested`。false 同样受最新报告 Rule basis
+检查；revert 始终完整保留 L2。
+
+**M1 UI 消费约束**：版本 list/read/diff 对任意可读章节开放，但前端 revert 按钮只在 USER_REVIEW / APPROVED 显示；这只是
+M1 产品入口收敛，不改变服务端资源/状态校验。确认弹窗的 `submit_for_review` 默认 true，用户明确关闭才发送 false。一次点击
+冻结 `chapter.revert:<uuidv7>` 与完整 request；HTTP 未知结果只 same-key replay，未对账前不得发第二次 revert。成功后客户端
+invalidate/refetch chapter/versions/diff/draft；服务端继续完整保留 L2，新的主 revision/git ref 会让旧 L1 基线进入前端围栏冲突。
+`content_safety.revert_blocked` 与任何失败都不得改变当前版本或草稿。
 
 ---
 
@@ -2073,11 +2122,31 @@ interface OutlineTreeNodeResource extends OutlineNodeResource {
 // create/PATCH 与 revision conflict 的 current 使用不含 subtree 的 OutlineNodeResource，避免一次单行写返回整棵后代树。
 // parent_id / node_type 不进入 M1 PATCH 只是命令面限制；字段继续保留，供后续 move/type-change 增量命令复用。
 
+type AuthorIntentKind =
+  | 'suspense'
+  | 'foreshadowing_setup'
+  | 'foreshadowing_reinforce'
+  | 'foreshadowing_payoff'
+  | 'plot_adjustment'
+  | 'character_change';
+
+interface AuthorIntent {
+  id: UUIDv7;
+  kind: AuthorIntentKind;
+  summary: string;
+  related_outline_id?: UUIDv7;
+  expected_payoff_chapter?: number;
+}
+
+interface HookDesign extends Record<string, unknown> {
+  author_intents?: AuthorIntent[];
+}
+
 interface RulePatchRequest {
   revision: number;
   detailed_outline?: string;
   writing_constraints?: Record<string, unknown>;
-  hook_design?: Record<string, unknown>;
+  hook_design?: HookDesign;
 }
 
 interface RuleCreateRequest {
@@ -2085,7 +2154,7 @@ interface RuleCreateRequest {
   volume_id?: UUIDv7 | null; // 缺省/null = 项目真实默认卷；只在命令边界可空
   detailed_outline: string;
   writing_constraints?: Record<string, unknown>;
-  hook_design?: Record<string, unknown>;
+  hook_design?: HookDesign;
 }
 
 interface RuleResource {
@@ -2095,10 +2164,14 @@ interface RuleResource {
   chapter_number: number;
   detailed_outline: string;
   writing_constraints: Record<string, unknown>;
-  hook_design: Record<string, unknown>;
+  hook_design: HookDesign;
   revision: number;
 }
 ```
+
+`hook_design.author_intents` 最多 20 条，ID 不重复；summary trim 后 1..500 字符。`expected_payoff_chapter` 只允许
+`suspense / foreshadowing_*`，范围 1..100000；related outline 必须属于同 project active tree。内部对象 strict，顶层其它既有
+受控 hook key 兼容；完整语义以 `../services/auto-review-spec.md §3` 为准。
 
 ### 8.4 Chapter / Draft / Review / Version DTO
 
@@ -2123,13 +2196,29 @@ interface ChapterResource {
   draft_revision: number;
   draft_updated_at: ISODate | null;
   has_unpublished_draft: boolean;
+  auto_review?: AutoReviewSummary;
   latest_review?: ReviewReportSummary;
   content_markdown?: string;
   created_at: ISODate;
   updated_at: ISODate;
 }
 
-type ChapterSummary = Omit<ChapterResource, 'content_markdown' | 'latest_review'>;
+type ChapterSummary = Omit<ChapterResource, 'content_markdown' | 'latest_review' | 'auto_review'>;
+
+type AutoReviewSummary =
+  | { request_id: UUIDv7; source: AutoReviewSource; status: 'queued' }
+  | { request_id: UUIDv7; source: AutoReviewSource; status: 'running'; task_id: UUIDv7 }
+  | { request_id: UUIDv7; source: AutoReviewSource; status: 'retrying'; task_id: UUIDv7 }
+  | {
+      request_id: UUIDv7;
+      source: AutoReviewSource;
+      status: 'failed';
+      task_id: UUIDv7;
+      error_code: ErrorCode;
+      params: ErrorParams;
+    };
+
+type AutoReviewSource = 'writer_generated' | 'author_publish' | 'chapter_revert';
 
 interface DraftPatchRequest {
   draft_content_temp: string;
@@ -2175,6 +2264,7 @@ interface ChapterGenerateRequest {
 }
 
 interface ReviewCreateRequest {
+  auto_review_request_id: UUIDv7;
   chapter_revision: number;
   git_ref: string;
   round: 'textual';
@@ -2203,6 +2293,9 @@ interface ReviewReportSummary {
   chapter_id: UUIDv7;
   reviewed_chapter_revision: number;
   reviewed_git_ref: string;
+  reviewed_rule_id?: UUIDv7;                 // 三项仅 legacy report 可同时省略；新报告必填
+  reviewed_rule_revision?: number;
+  reviewed_author_intent_ids?: UUIDv7[];
   round: 'textual';
   conclusion: WireReviewConclusion;
   issues: Array<{
@@ -2220,6 +2313,12 @@ interface ReviewDecisionCreateRequest {
   reason?: string;
 }
 
+// ChapterResource 必须 refine：status === 'REVIEWING' 当且仅当 auto_review 存在；其它状态必须省略。
+// AutoReviewSummary 各 status 的 task/error 字段严格按判别联合出现，未知 status fail closed。
+// ReviewReportSummary 三个 reviewed_rule_* 字段必须 all-present 或 all-absent；新报告只允许 all-present。
+// reviewed_author_intent_ids 最多 20 个且不得重复；legacy all-absent 不能证明 Rule basis，后续 L3 强制重审。
+// publish/revert：submit_for_review=true 当且仅当 review_rule_id/review_rule_revision 两项都存在；false 时两项必须省略。
+
 // mapper 前必须先以 reviewer-spec §9 的内部 schema 校验完整报告。
 // 两张映射表用 Record + satisfies 穷尽源码枚举；实现禁止 default / ?? fallback。
 // 新鲜 provider 输出含未知值时记 llm.schema_validation_failed 且不落成功事实；
@@ -2231,6 +2330,8 @@ interface ChapterPublishRequest {
   base_git_ref: string | null;
   commit_message: string;
   submit_for_review: boolean;
+  review_rule_id?: UUIDv7;
+  review_rule_revision?: number;
 }
 
 interface ChapterVersionResource {
@@ -2263,6 +2364,8 @@ interface ChapterRevertRequest {
   target_sha: string;
   commit_message: string;
   submit_for_review: boolean;
+  review_rule_id?: UUIDv7;
+  review_rule_revision?: number;
 }
 ```
 
@@ -2319,6 +2422,8 @@ interface ChapterRevertRequest {
 | `chapter.streaming_locked` | 423 | Writer 正在流式生成，同章拒绝重复生成 |
 | `chapter.edit_not_allowed` | 422 | 当前章节状态不允许作者编辑 |
 | `review.git_ref_mismatch` | 409 | 审核请求 git_ref 与当前章节不一致 |
+| `review.auto_request_not_found` | 404 | 自动审核 request 不存在、跨作用域、损坏或与 route/body 不一致；合法 settlement same-key 仍 replay |
+| `review.intent_requires_review` | 422 | 当前 Rule/author intent revision 未被最新报告审核，L3 操作不得关闭 submit_for_review |
 | `review.report_not_found` | 404 | 决策所指报告不存在、已删除、跨 tenant / project / chapter；统一不泄漏存在性 |
 | `review.report_stale` | 409 | 报告不是该章最新报告，或其 reviewed_git_ref 已不对应当前正文 |
 | `content_safety.blocked` | 422 | 内容合规拦截（publish / L1 输入；引导编辑当前正文） |
@@ -2343,6 +2448,8 @@ M1 API 相关任务完成时必须满足：
 - 所有 JSON 写接口在 CSRF 后、parse body 前执行 §1.5.4 动态字节上限；`Content-Length` 与 chunked 都必须覆盖，超限不调用 service/DB。
 - 所有跨 tenant 读取都像不存在一样返回 404，不返回 403 暴露资源存在性。
 - Reviewer 审核成功只允许 `REVIEWING → USER_REVIEW`；用户决策必须经独立 `/review-decisions` 写入口，报告 conclusion / severity、Director 文本与 `auto_advance` 都不能直接推进三个终态。
+- M1 正常 Reviewer 不由浏览器创建：任何 REVIEWING 必须同事务带 `review.auto_requested`，Coordinator 以 request event ID 派生
+  唯一 review key；报告冻结 chapter/git + 完整 Rule/author-intent basis，Rule 后续修改不能漂移旧审核输入。
 - review mapper 必须穷尽内部 conclusion / severity；未知值 fail closed，不允许 default 或降级到 `pass / minor`。
 - 所有 `ConflictErrorCode` 乐观锁 / git ref 冲突返回 409 且带 `current`；其它 409 走普通错误封套。
 - Project / Chapter / Outline / Rule 的真实业务变化必须追加对应 EventStore 事件；明确声明的 no-op 不制造事件。

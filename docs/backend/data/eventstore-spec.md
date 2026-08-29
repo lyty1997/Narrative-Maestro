@@ -28,7 +28,7 @@ EventStore Service 作为 `Versioning Service` 的子服务（与 `Git Service` 
 |---|---|
 | Git Service | 通过 `git_ref` 字段对齐两套存储；章节 commit 时同时写 EventStore 事件 |
 | Knowledge Graph Service | merge / reject pending 时由 KG Service 写 `graph.patch_*` 事件 |
-| Reviewer | 出报告时写 `review.report_created` |
+| AutoReviewCoordinator / Reviewer | 进入 REVIEWING 时先有 `review.auto_requested`；Reviewer 成功写 `review.report_created`，确定性失败写 `review.auto_failed` |
 | Director | 转译报告时写 `review.director_translated`；不得代替用户写最终决策 |
 | 章节审核决策 Service | 用户显式决策时以 `actor_type='user'` 写 `review.user_decided`，并在同一事务推进章节状态 |
 | Context Orchestrator | Layer B 的 `tool_result_event` 落盘走 EventStore |
@@ -120,6 +120,10 @@ PATCH 依 expected revision 直接走 tenant transaction，字段 no-op 不推�
 不是身份；未来 move 可在一次事务内重排多行，但只为被显式移动的目标节点写 `outline.node_moved`，不能为服务端机械
 renumber 的每个 sibling 制造虚假用户动作。
 
+**Rule author intent 事件边界**：`hook_design.author_intents` 增删改仍写普通 `rules.updated(fields_changed=['hook_design'])`，不在
+该事件复制 JSONB；审核所需的精确内容由随后进入 REVIEWING 时的 `review.auto_requested.review_basis` 冻结。这样普通 Rule 历史
+保持轻量，而每份 Reviewer 输入仍可在 current Rule 改变后确定恢复。
+
 **L2 discard 事件边界（#175）**：service 锁定 active chapter 并校验可编辑状态与 expected `draft_revision`；真实清理把
 三列草稿状态归一为 NULL、推进 `draft_revision` 并追加一条 `chapter.draft_discarded`，三者与幂等成功快照原子提交。
 revision 匹配但本来就没有草稿时返回成功 no-op，不推进 revision、不写事件；stale revision 即使当前已无草稿也必须 409，
@@ -137,11 +141,25 @@ revision 匹配但本来就没有草稿时返回成功 no-op，不推进 revisio
 
 | kind | payload 概览 |
 |---|---|
-| `review.report_created` | v1 历史 payload 不含 task identity；v2 `{ task_id, report_id, chapter_id, reviewed_chapter_revision, reviewed_git_ref, round: 'textual', textual_issue_count, structural_issue_count: 0, blocking_issue_count, conclusion }`，其中 `task_id` 指向同任务 `agent.task_started` v2 的来源快照；`conclusion` 使用 Reviewer 内部枚举（详见 reviewer-spec §9） |
+| `review.auto_requested` | v1 `{ chapter_id, chapter_revision, git_ref, round:'textual', source, requested_by_user_id, review_basis }`；`review_basis` 是 `auto-review-spec §4` 的完整冻结 Rule/intent snapshot；event_id 即 request ID，cause 指向 generated/published/reverted |
+| `review.auto_failed` | v1 `{ auto_review_request_id, task_id, chapter_id, error_code, params }`；只在 Reviewer failed-final 时写，cause 指向 request，不含正文/prompt |
+| `review.report_created` | v1 历史 payload 不含 task identity；v2 增 task/source snapshot；M1 auto-review 新写 v3 `{ auto_review_request_id, task_id, report_id, chapter_id, reviewed_chapter_revision, reviewed_git_ref, reviewed_rule_id, reviewed_rule_revision, reviewed_author_intent_ids, round:'textual', textual_issue_count, structural_issue_count:0, blocking_issue_count, conclusion }`，cause 指向 auto request；`conclusion` 使用 Reviewer 内部枚举（详见 reviewer-spec §9） |
 | `review.director_translated` | `{ report_id, processing_paths, recommended_action }` |
 | `review.user_decided` | `{ chapter_id, review_report_id, decision: 'APPROVED' \| 'REVISING' \| 'BLOCKED', before_chapter_revision, after_chapter_revision, reason? }` |
 
-**审核成功事件链**：`agent.task_started` 在调用 LLM 前按任务事实先行落盘；成功终态把 `llm.stream_completed`、`review.report_created`、`chapter.status_changed(REVIEWING→USER_REVIEW)` 与 `agent.task_completed` 连同 `review_reports` 业务行放入同一 PostgreSQL 最终事务。四种内部 conclusion 与所有 severity 都走同一状态边，禁止出现按报告建议直接写 `REVISING / BLOCKED / APPROVED` 的分支，也禁止另造合并式“审核完成”事件绕过报告事实。
+**自动请求事件链**：Writer generated、author publish 或 revert 真实进入 REVIEWING 的同一事务，必须先有对应正文版本事件，再追加
+`review.auto_requested(actor_type=system, actor_id=null, payload.requested_by_user_id=触发用户, cause_event_id=版本事件)`；请求
+snapshot 与状态迁移任一失败
+则整个事务回滚。事件自己就是 durable intent，post-commit 内存通知只降低延迟，不能替代它。
+
+**审核成功事件链**：`agent.task_started` 在调用 LLM 前按任务事实先行落盘，cause 指向 `review.auto_requested`；成功终态把
+`llm.stream_completed`、`review.report_created(cause=request)`、`chapter.status_changed(REVIEWING→USER_REVIEW)` 与
+`agent.task_completed` 连同 `review_reports` 业务行放入同一 PostgreSQL 最终事务。四种内部 conclusion 与所有 severity 都走
+同一状态边，禁止出现按报告建议直接写 `REVISING / BLOCKED / APPROVED` 的分支，也禁止另造合并式“审核完成”事件绕过报告事实。
+
+**审核失败事件链**：retryable 失败不 settlement auto request，由 coordinator 同 key 恢复；failed-final 把幂等失败终态与
+`review.auto_failed(cause=request)` 同事务提交，章节保持 REVIEWING。一个 request 最多存在一条 cause-linked
+`review.report_created | review.auto_failed` settlement；二者并存或重复都属于不变量错误。
 
 **用户决策事件链**：决策 Service 在同一 tenant transaction 内锁定章节、校验当前 revision、`USER_REVIEW` 状态、报告归属 / 最新身份及 `reviewed_git_ref` 后，先形成 `review.user_decided`，再写 `chapter.status_changed(USER_REVIEW→decision)`；后者的 `cause_event_id` 指向前者。仅 `decision='APPROVED'` 时追加 `chapter.approved`，其 `cause_event_id` 同样指向该 `review.user_decided`；`REVISING / BLOCKED` 禁止伪造 `chapter.approved`。三个业务写与幂等成功快照原子提交，same-key replay 不重复追加任何事件。
 
@@ -149,29 +167,34 @@ revision 匹配但本来就没有草稿时返回成功 no-op，不推进 revisio
 
 | kind | payload |
 |---|---|
-| `agent.task_started` | v1 `{ task_id, agent_type, task_kind }`；v2 按 task kind 增加 Reviewer source snapshot 或 side query 脱敏 invocation ref，见下文 |
+| `agent.task_started` | v1 `{ task_id, agent_type, task_kind }`；v2 按 task kind 增 Reviewer/side snapshot；M1 auto-review 的 chapter_review 新写 v3，见下文 |
 | `agent.task_progress` | `{ task_id, percent, stage }` |
 | `agent.task_completed` | `{ task_id, duration_ms }` |
 | `agent.task_failed` | `{ task_id, error_code, retryable, duration_ms }` |
 | `agent.task_abandoned` | `{ task_id, reason }` |
 
-`chapter_review` 的 `agent.task_started` 必须写 `kind_version=2`：
+`chapter_review` 历史 v2 冻结 chapter/recent refs；M1 auto-review 新写 `kind_version=3`：
 
 ```typescript
-interface ReviewerTaskStartedV2 {
+interface ReviewerTaskStartedV3 {
   task_id: UUIDv7;
   agent_type: 'reviewer';
   task_kind: 'chapter_review';
   source_snapshot: {
+    auto_review_request_id: UUIDv7;
     chapter_id: UUIDv7;
     chapter_revision: number;
     git_ref: string;
+    rule_id: UUIDv7;
+    rule_revision: number;
+    author_intent_ids: UUIDv7[];
     recent_chapters: Array<{ chapter_id: UUIDv7; git_ref: string }>; // 最多 3 章，按取材优先级冻结
   };
 }
 ```
 
-该 payload 只保存稳定身份/ref，不保存标题、正文或完整 prompt。首次调用在 provider 前写入；同 task 的正文 continuation 与
+该 payload 只保存稳定身份/ref，不重复 auto request 中的 Rule snapshot、标题、正文或完整 prompt。首次调用在 provider 前写入，
+cause 指向 `review.auto_requested`；同 task 的正文 continuation 与
 `failed_retryable` reclaim 必须复用它。若历史 v1 started 已产生 usage，却没有可证明的来源 snapshot，新代码必须 fail closed，
 不能用当前“最近章节”猜回旧 prompt。成功报告通过 `review.report_created.task_id` 反向关联本 snapshot，禁止依赖时间或 trace 猜测。
 
@@ -363,6 +386,26 @@ const eventSchemas = {
       change_size: z.number().nullable(), // 同 chapter.published：reused 自愈复用 → null（code review #3）
     }),
   },
+  'review.auto_requested': {
+    1: z.object({
+      chapter_id: UuidSchema,
+      chapter_revision: z.number().int().positive(),
+      git_ref: z.string().min(1),
+      round: z.literal('textual'),
+      source: z.enum(['writer_generated', 'author_publish', 'chapter_revert']),
+      requested_by_user_id: UuidSchema,
+      review_basis: FrozenReviewBasisV1Schema,
+    }).strict(),
+  },
+  'review.auto_failed': {
+    1: z.object({
+      auto_review_request_id: UuidSchema,
+      task_id: UuidSchema,
+      chapter_id: UuidSchema,
+      error_code: ErrorCodeSchema,
+      params: ErrorParamsSchema,
+    }).strict(),
+  },
   // ... 所有 kind
 } as const;
 
@@ -514,7 +557,7 @@ async function replayEvents(entityRef: EntityRef, ts: ISODate) {
 
 | 层 | 保护 |
 |---|---|
-| **L1 localStorage**（增强） | 编辑器 onChange 节流 5s + 同步状态变化触发；保留所有未同步草稿 + **同步失败永久保留**；已 commit 到 git 的草稿 7 天后自动清理（每次进入项目工作台时扫描 `nm:drafts:*`）；同步失败的草稿永久保留直到用户手动丢弃；**用户主动导出的 .md 文件不在缓存范围**（用户文件系统） |
+| **L1 localStorage**（增强） | 编辑器 onChange 节流 5s + 同步状态变化触发；最近成功 checkpoint 前最多 5s 内存窗口；保留所有未同步草稿 + **同步失败永久保留**；已 commit 到 git 的草稿 7 天后自动清理（每次进入项目工作台时扫描 `nm:drafts:*`）；同步失败的草稿永久保留直到用户手动丢弃；**用户主动导出的 .md 文件不在缓存范围**（用户文件系统） |
 | L2 服务端 draft_content_temp | 跨设备 + 多 tab 共享 |
 | L3 git commit | 正式版本 |
 
@@ -522,9 +565,12 @@ L1 缓存数据结构：
 
 ```typescript
 interface LocalDraft {
+  schema_version: 1;
   chapter_id: string;
   content: string;
-  draft_revision: number;
+  chapter_revision: number; // 本地编辑起点的章节主 revision
+  base_git_ref: string | null; // 本地编辑起点的已发布正文 ref
+  draft_revision: number; // 本地正文所基于的服务端 L2 revision
   last_local_save_at: number;
   last_synced_at?: number;
   sync_status: 'pending_save' | 'synced_to_l2' | 'committed_to_git' | 'sync_failed';
@@ -537,6 +583,12 @@ interface LocalDraft {
 //   - sync_status === 'sync_failed' → 永久保留（直到用户手动丢弃或同步成功）
 //   - 其他状态 → 保留
 ```
+
+L1 启动恢复以 `(chapter_revision, base_git_ref, draft_revision)` 对比当前 Chapter + Draft 形成的服务端围栏；时间字段只服务
+UI、排障与上述 GC，不参与内容新旧裁决。围栏完全一致的 `pending_save / sync_failed` 可恢复为本地未同步正文；围栏或同 revision
+正文不一致时必须进入显式冲突流程。`committed_to_git` 不自动恢复为未发布正文；publish 成功/refetch 后只更新为该状态并保留
+7 天，显式 discard 成功/replay 才立即删除。损坏或未知 `schema_version` 的原始值不得被自动覆盖，完整行为以
+`../../frontend/editor-and-author-mode.md` 的启动矩阵为准。
 
 ### 8.5 Reconciler（后台兜底，零用户感知）
 

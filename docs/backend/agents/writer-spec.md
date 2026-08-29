@@ -112,6 +112,8 @@ Director -> 用户 : 呈现处理路径
 
 - Writer 不跳过 Director 直接与用户形成主导式协商关系。
 - Writer 不跳过 Reviewer 直接声明章节“已通过”。
+- M1 Writer 初稿 commit 与 `REVIEWING` 状态必须同事务追加 `review.auto_requested`；post-commit 内存调用不能代替 durable
+  request。request 使用本 Writer task 起点实际消费的完整 Rule/author-intent snapshot，不能结束时重读 current Rule。
 - Writer 的输出应服务于持续创作生产，而不是一次性封闭生成。
 - Writer 必须支持“生成—暂停—协商—恢复—审核”的交互式回路。
 
@@ -255,6 +257,10 @@ Writer 在流式生成过程中，应尽量避免：
 > `DRAFTING.paused`，同一 `/generate` 端点只能启动新的 Writer 任务，不续传旧 chunk。用户主动暂停、
 > Director 协商与基于已生成片段的真正恢复留后续 Phase 1 切片，不能把 M1 的失败重试冒充为本章完整能力。
 
+M1 前端据此把 BACKLOG、REVISING 与已知 paused 的用户点击建模为三个“新任务”入口；REVISING 仍是完整重生成，不是局部改写。
+processing / HTTP 未知结果只能沿原 key 恢复，不能并发另建任务；收到明确 failed/cancelled 后下一次点击才生成新 key/task。
+失败流的 partial preview 不进入 git、章节 cache 或作者 L1/L2，成功/replay 后由前端重新读取 durable 正文。
+
 M1 Writer 仍须遵守所有正文 commit 的 L3 内容安全门禁：terminal usage 落账后，先重验 streaming 租约并扫描
 完整聚合输出，扫描通过后在 Gitea 写入前再次验 owner，才按任务开始时的 expected base 提交。随机 owner token 不是 fencing token；迟到任务还必须
 由 Gitea base guard 与 PG revision CAS 拒绝。若 Gitea 已写而 PG 结果不明，只能用持久化 task identity、commit
@@ -345,6 +351,10 @@ Writer 负责把这些任务落实为可读、连续、可审核的正文。
 Writer 与 Reviewer 保持“写审分离”关系：
 - Writer 负责生产
 - Reviewer 负责审查
+
+M1 的交接不是前端按钮或 Director 临时调用：Writer 最终事务写 cause-linked auto request，AutoReviewCoordinator 以 request
+event ID 派生唯一 Reviewer key。Writer `done.succeeded` 只证明初稿 durable + 审核已可靠排队，不等待 Reviewer 报告；Reviewer
+随后独立迁到 USER_REVIEW。完整恢复与失败语义见 `../services/auto-review-spec.md`。
 
 Writer 不直接裁定是否允许进入下一章，但应根据 Reviewer 触发的问题类型配合进行局部修订或整章重写。
 
