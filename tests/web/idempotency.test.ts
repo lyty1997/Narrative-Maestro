@@ -14,14 +14,30 @@ import {
   parseIdempotencyKey
 } from "../../apps/web/src/api/idempotency.ts";
 
+const BROWSER_GENERATED_OPERATION_TYPES = OPERATION_TYPES.filter((scope) => scope !== "chapter.review");
+const SERVER_DERIVED_REVIEW_KEY = "chapter.review:00000000-0000-7000-8000-000000000001";
+
 describe("Web idempotency helper", () => {
-  it("shared ABI 中每个 scope 都生成 <scope>:<uuidv7>", () => {
-    for (const scope of OPERATION_TYPES) {
+  it("shared ABI 派生的浏览器 scope 都生成 <scope>:<uuidv7>", () => {
+    for (const scope of BROWSER_GENERATED_OPERATION_TYPES) {
       const key = createIdempotencyKey(scope);
       expect(key.startsWith(`${scope}:`)).toBe(true);
       expect(IdempotencyKeySchema.safeParse(key).success).toBe(true);
       expect(parseIdempotencyKey(key)).toBe(key);
     }
+  });
+
+  it("允许浏览器生成用户审核决定 key", () => {
+    const key = createIdempotencyKey("chapter.review.decision.create");
+    expect(key.startsWith("chapter.review.decision.create:")).toBe(true);
+  });
+
+  it("类型绕过后仍拒绝由后端事件身份派生的 chapter.review key", () => {
+    expect(() => {
+      Reflect.apply(createIdempotencyKey, undefined, ["chapter.review"]);
+    }).toThrow();
+    expect(IdempotencyKeySchema.safeParse(SERVER_DERIVED_REVIEW_KEY).success).toBe(false);
+    expect(() => parseIdempotencyKey(SERVER_DERIVED_REVIEW_KEY)).toThrow();
   });
 
   it.each([

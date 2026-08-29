@@ -10,13 +10,19 @@ import { z } from "zod";
 import {
   ApiClientContractError,
   ApiError,
+  CsrfSessionEpochChangedError,
   defineEndpoint,
   openSse,
+  requestAuthLifecycleJson,
+  requestAuthReconcileJson,
   requestJson,
-  resetCsrfTokenForSessionEpoch,
   type JsonEndpointDefinition,
   type SseEndpointDefinition
 } from "../../apps/web/src/api/client.ts";
+import {
+  disposeDefaultAuthEpochCoordinator,
+  getDefaultAuthEpochCoordinator
+} from "../../apps/web/src/api/browser-auth-epoch-platform.ts";
 import { createIdempotencyKey } from "../../apps/web/src/api/idempotency.ts";
 
 const TRACE_ID = "018f0000-0000-7000-8000-000000000001";
@@ -29,6 +35,22 @@ const EVENT_SCHEMA = z.object({ type: z.literal("progress") }).strict();
 interface FetchCall {
   readonly input: string | URL | Request;
   readonly init: RequestInit | undefined;
+}
+
+interface Deferred<T> {
+  readonly promise: Promise<T>;
+  readonly resolve: (value: T) => void;
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolve: ((value: T) => void) | undefined;
+  const promise = new Promise<T>((settle) => {
+    resolve = settle;
+  });
+  if (resolve === undefined) {
+    throw new Error("deferred 未初始化");
+  }
+  return { promise, resolve };
 }
 
 function successEnvelope(data: unknown, status = 200): Response {
@@ -55,6 +77,33 @@ function errorEnvelope(errorCode: string, status: number): Response {
 
 function csrfEnvelope(token: string): Response {
   return successEnvelope({ csrf_token: token });
+}
+
+const BLOCKED_TERMS = [
+  {
+    term: "违禁词",
+    severity: "warning",
+    category: "policy",
+    positions: [
+      { start: 2, end: 5 },
+      { start: 9, end: 12 }
+    ]
+  }
+] as const;
+
+function contentSafetyErrorEnvelope(
+  errorCode: "content_safety.blocked" | "content_safety.revert_blocked"
+): Response {
+  return new Response(
+    JSON.stringify({
+      error_code: errorCode,
+      params: { source: "commit", severity: "warning", blocked_terms_count: 1 },
+      blocked_terms: BLOCKED_TERMS,
+      request_id: REQUEST_ID,
+      trace_id: TRACE_ID
+    }),
+    { status: 422, headers: { "content-type": "application/json; charset=utf-8" } }
+  );
 }
 
 function stubFetch(responder: (call: FetchCall, index: number) => Response | Promise<Response>) {
@@ -111,8 +160,49 @@ function createForbiddenPatchEndpoint() {
   });
 }
 
-afterEach(() => {
-  resetCsrfTokenForSessionEpoch();
+function createDevLoginEndpoint() {
+  const requestSchema = z.object({ email: z.email(), password: z.string().min(1) }).strict();
+  return defineEndpoint({
+    method: "POST",
+    path: () => "/api/auth/dev-login",
+    requestSchema,
+    body: (request) => request,
+    responseSchema: z.object({ user_id: z.string() }).strict(),
+    policy: { csrf: "none", idempotency: "forbidden", response: "json" }
+  });
+}
+
+function createAuthMeProbeEndpoint() {
+  return defineEndpoint({
+    method: "GET",
+    path: () => "/api/v1/auth/me",
+    requestSchema: EMPTY_REQUEST_SCHEMA,
+    responseSchema: VALUE_SCHEMA,
+    policy: { csrf: "none", idempotency: "forbidden", response: "json" }
+  });
+}
+
+function createLogoutEndpoint() {
+  return defineEndpoint({
+    method: "POST",
+    path: () => "/api/auth/logout",
+    requestSchema: EMPTY_REQUEST_SCHEMA,
+    responseSchema: z.object({ ok: z.literal(true) }).strict(),
+    policy: { csrf: "none", idempotency: "forbidden", response: "json" }
+  });
+}
+
+async function advanceAuthEpoch(): Promise<void> {
+  const coordinator = getDefaultAuthEpochCoordinator();
+  await coordinator.start();
+  await coordinator.runTransition("logout", (capability) => {
+    capability.commitSettled();
+    return Promise.resolve();
+  });
+}
+
+afterEach(async () => {
+  await advanceAuthEpoch();
   vi.unstubAllGlobals();
 });
 
@@ -168,7 +258,7 @@ describe("requestJson", () => {
     expect(headersOf(writeCall).get("x-csrf-token")).toBe("csrf-one");
     expect(headersOf(writeCall).get("idempotency-key")).toBe(key);
 
-    resetCsrfTokenForSessionEpoch();
+    await advanceAuthEpoch();
     const forbiddenCalls = stubFetch((_call, index) =>
       index === 0 ? csrfEnvelope("csrf-two") : successEnvelope({ value: "patched" })
     ).calls;
@@ -258,10 +348,105 @@ describe("requestJson", () => {
     expect(csrfReads).toBe(1);
     expect(calls).toHaveLength(3);
 
-    resetCsrfTokenForSessionEpoch();
+    await advanceAuthEpoch();
     await requestJson(endpoint, options);
     expect(csrfReads).toBe(2);
     expect(calls).toHaveLength(5);
+  });
+
+  it("CSRF load pending 时切换 epoch，旧 mutation 拒绝且不发业务请求", async () => {
+    const csrfResponse = deferred<Response>();
+    const { calls } = stubFetch((_call, index) => {
+      if (index === 0) return csrfResponse.promise;
+      return successEnvelope({ value: "must-not-run" });
+    });
+    const request = requestJson(createForbiddenPatchEndpoint(), {
+      input: { body: { title: "old epoch" } },
+      context: { traceId: TRACE_ID }
+    });
+    await vi.waitFor(() => {
+      expect(calls).toHaveLength(1);
+    });
+
+    const rejection = expect(request).rejects.toBeInstanceOf(CsrfSessionEpochChangedError);
+    const epochChange = advanceAuthEpoch();
+    await rejection;
+    csrfResponse.resolve(csrfEnvelope("csrf-old"));
+    await epochChange;
+    await Promise.resolve();
+
+    expect(calls.map((call) => call.input)).toEqual(["/api/auth/csrf"]);
+  });
+
+  it("业务请求 pending 时切换 epoch，迟到 csrf_invalid 不得刷新或 replay", async () => {
+    const writeResponse = deferred<Response>();
+    const { calls } = stubFetch((_call, index) => {
+      if (index === 0) return csrfEnvelope("csrf-old");
+      if (index === 1) return writeResponse.promise;
+      throw new Error("旧 epoch 不得继续 fetch");
+    });
+    const request = requestJson(createForbiddenPatchEndpoint(), {
+      input: { body: { title: "old epoch" } },
+      context: { traceId: TRACE_ID }
+    });
+    await vi.waitFor(() => {
+      expect(calls).toHaveLength(2);
+    });
+
+    await advanceAuthEpoch();
+    const rejection = expect(request).rejects.toBeInstanceOf(CsrfSessionEpochChangedError);
+    writeResponse.resolve(errorEnvelope("auth.csrf_invalid", 403));
+    await rejection;
+
+    expect(calls).toHaveLength(2);
+  });
+
+  it("成功响应 body pending 时切换 epoch，旧结果不得交付给新页面状态", async () => {
+    let responseBody: ReadableStreamDefaultController<Uint8Array> | undefined;
+    const delayedResponse = new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          responseBody = controller;
+        }
+      }),
+      { headers: { "content-type": "application/json" } }
+    );
+    const { calls } = stubFetch((_call, index) => (index === 0 ? csrfEnvelope("csrf-old") : delayedResponse));
+    const request = requestJson(createForbiddenPatchEndpoint(), {
+      input: { body: { title: "old epoch" } },
+      context: { traceId: TRACE_ID }
+    });
+    await vi.waitFor(() => {
+      expect(calls).toHaveLength(2);
+    });
+
+    await advanceAuthEpoch();
+    const rejection = expect(request).rejects.toBeInstanceOf(CsrfSessionEpochChangedError);
+    responseBody?.enqueue(
+      new TextEncoder().encode(
+        JSON.stringify({ data: { value: "stale" }, meta: { request_id: REQUEST_ID, trace_id: TRACE_ID } })
+      )
+    );
+    responseBody?.close();
+    await rejection;
+  });
+
+  it("csrf:none GET pending 时切换 epoch，旧用户响应不得交付", async () => {
+    const getResponse = deferred<Response>();
+    const { calls } = stubFetch(() => getResponse.promise);
+    const request = requestJson(createGetEndpoint(), {
+      input: {},
+      context: { traceId: TRACE_ID }
+    });
+    await vi.waitFor(() => {
+      expect(calls).toHaveLength(1);
+    });
+
+    const rejection = expect(request).rejects.toBeInstanceOf(CsrfSessionEpochChangedError);
+    await advanceAuthEpoch();
+    await rejection;
+    getResponse.resolve(successEnvelope({ value: "old-user-data" }));
+    await Promise.resolve();
   });
 
   it("普通网络失败不自动 retry", async () => {
@@ -287,6 +472,10 @@ describe("requestJson", () => {
       requestId: REQUEST_ID,
       traceId: TRACE_ID
     });
+    if (!(apiError instanceof ApiError)) {
+      throw new Error("预期 ApiError");
+    }
+    expect(apiError.blockedTerms).toBeUndefined();
 
     vi.unstubAllGlobals();
     stubFetch(() => new Response(JSON.stringify({ data: { value: "x" } }), { status: 200 }));
@@ -305,6 +494,115 @@ describe("requestJson", () => {
     await expect(
       requestJson(createGetEndpoint(), { input: {}, context: { traceId: TRACE_ID } })
     ).rejects.toMatchObject({ reason: "malformed_success_envelope" });
+  });
+
+  it("content_safety.blocked 在 ApiError 保留已验证的高亮位置", async () => {
+    stubFetch(() => contentSafetyErrorEnvelope("content_safety.blocked"));
+
+    const error = await requestJson(createGetEndpoint(), {
+      input: {},
+      context: { traceId: TRACE_ID }
+    }).catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error).toMatchObject({
+      errorCode: "content_safety.blocked",
+      params: { source: "commit", severity: "warning", blocked_terms_count: 1 },
+      blockedTerms: BLOCKED_TERMS
+    });
+  });
+
+  it.each([
+    {
+      name: "安全错误缺 blocked_terms",
+      body: {
+        error_code: "content_safety.blocked",
+        params: { source: "commit", severity: "warning", blocked_terms_count: 1 },
+        request_id: REQUEST_ID,
+        trace_id: TRACE_ID
+      }
+    },
+    {
+      name: "安全错误位置非法",
+      body: {
+        error_code: "content_safety.blocked",
+        params: { source: "commit", severity: "warning", blocked_terms_count: 1 },
+        blocked_terms: [
+          { term: "违禁词", severity: "warning", category: "policy", positions: [{ start: 5, end: 5 }] }
+        ],
+        request_id: REQUEST_ID,
+        trace_id: TRACE_ID
+      }
+    },
+    {
+      name: "普通错误夹带 blocked_terms",
+      body: {
+        error_code: "project.not_found",
+        params: {},
+        blocked_terms: BLOCKED_TERMS,
+        request_id: REQUEST_ID,
+        trace_id: TRACE_ID
+      }
+    }
+  ])("专用错误封套 fail closed：$name", async ({ body }) => {
+    stubFetch(
+      () =>
+        new Response(JSON.stringify(body), {
+          status: 422,
+          headers: { "content-type": "application/json" }
+        })
+    );
+
+    await expect(
+      requestJson(createGetEndpoint(), { input: {}, context: { traceId: TRACE_ID } })
+    ).rejects.toMatchObject({ reason: "malformed_error_envelope" });
+  });
+});
+
+describe("auth transition control plane", () => {
+  it("通用 requestJson 拒绝 auth lifecycle，exclusive capability 内 409 后只 auth/me 对账", async () => {
+    const { calls, fetchMock } = stubFetch((_call, index) =>
+      index === 0
+        ? errorEnvelope("auth.session_already_active", 409)
+        : successEnvelope({ value: "existing-session" })
+    );
+    const loginEndpoint = createDevLoginEndpoint();
+    const loginOptions = {
+      input: { email: "dev@test.local", password: "dev-password" },
+      context: { traceId: TRACE_ID }
+    } as const;
+
+    await expect(requestJson(loginEndpoint, loginOptions)).rejects.toMatchObject({
+      reason: "auth_transition_required"
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    const coordinator = getDefaultAuthEpochCoordinator();
+    await coordinator.start();
+    await coordinator.runTransition("login", async (capability) => {
+      await expect(
+        requestAuthLifecycleJson(
+          createLogoutEndpoint(),
+          { input: {}, context: { traceId: TRACE_ID } },
+          capability
+        )
+      ).rejects.toMatchObject({ reason: "auth_transition_required" });
+      expect(fetchMock).not.toHaveBeenCalled();
+      await expect(requestAuthLifecycleJson(loginEndpoint, loginOptions, capability)).rejects.toMatchObject({
+        name: "ApiError",
+        errorCode: "auth.session_already_active",
+        httpStatus: 409
+      });
+      const reconciled = await requestAuthReconcileJson(
+        createAuthMeProbeEndpoint(),
+        { input: {}, context: { traceId: TRACE_ID } },
+        capability
+      );
+      expect(reconciled.data).toEqual({ value: "existing-session" });
+      capability.commitSettled();
+    });
+
+    expect(calls.map((call) => call.input)).toEqual(["/api/auth/dev-login", "/api/v1/auth/me"]);
   });
 });
 
@@ -347,6 +645,99 @@ describe("openSse", () => {
     expect(streamCall).toBeDefined();
     if (streamCall === undefined) return;
     expect(headersOf(streamCall).get("accept")).toBe("text/event-stream");
+  });
+
+  it("SSE 非 2xx 的 content_safety.revert_blocked 同样保留 blockedTerms", async () => {
+    stubFetch(() => contentSafetyErrorEnvelope("content_safety.revert_blocked"));
+    const endpoint = defineEndpoint({
+      method: "GET",
+      path: () => "/api/test-stream",
+      requestSchema: EMPTY_REQUEST_SCHEMA,
+      eventSchema: EVENT_SCHEMA,
+      policy: { csrf: "none", idempotency: "forbidden", response: "sse" }
+    });
+
+    const error = await openSse(endpoint, { input: {}, context: { traceId: TRACE_ID } }).catch(
+      (caught: unknown) => caught
+    );
+
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error).toMatchObject({
+      errorCode: "content_safety.revert_blocked",
+      blockedTerms: BLOCKED_TERMS
+    });
+  });
+
+  it("csrf:none SSE 握手 pending 时切换 epoch，旧 stream 不得交付", async () => {
+    const sseResponse = deferred<Response>();
+    const { calls } = stubFetch(() => sseResponse.promise);
+    const endpoint = defineEndpoint({
+      method: "GET",
+      path: () => "/api/test-stream",
+      requestSchema: EMPTY_REQUEST_SCHEMA,
+      eventSchema: EVENT_SCHEMA,
+      policy: { csrf: "none", idempotency: "forbidden", response: "sse" }
+    });
+    const request = openSse(endpoint, { input: {}, context: { traceId: TRACE_ID } });
+    await vi.waitFor(() => {
+      expect(calls).toHaveLength(1);
+    });
+
+    const rejection = expect(request).rejects.toBeInstanceOf(CsrfSessionEpochChangedError);
+    await advanceAuthEpoch();
+    await rejection;
+    sseResponse.resolve(new Response("", { headers: { "content-type": "text/event-stream" } }));
+    await Promise.resolve();
+  });
+
+  it("SSE 已握手后切换 epoch，fenced stream 立即报错并只 cancel source 一次", async () => {
+    const cancelSource = vi.fn(() => Promise.resolve());
+    const source = new ReadableStream<Uint8Array>({ cancel: cancelSource });
+    stubFetch(() => new Response(source, { headers: { "content-type": "text/event-stream" } }));
+    const endpoint = defineEndpoint({
+      method: "GET",
+      path: () => "/api/test-stream",
+      requestSchema: EMPTY_REQUEST_SCHEMA,
+      eventSchema: EVENT_SCHEMA,
+      policy: { csrf: "none", idempotency: "forbidden", response: "sse" }
+    });
+    const result = await openSse(endpoint, { input: {}, context: { traceId: TRACE_ID } });
+    const reader = result.stream.getReader();
+    const pendingRead = reader.read();
+
+    await advanceAuthEpoch();
+    await expect(pendingRead).rejects.toBeInstanceOf(CsrfSessionEpochChangedError);
+    await reader.cancel().catch(() => undefined);
+    expect(cancelSource).toHaveBeenCalledOnce();
+  });
+
+  it("coordinator dispose 等已建立 SSE source cancel 真正 settle 后才完成", async () => {
+    const cancelGate = deferred<undefined>();
+    const cancelSource = vi.fn(() => cancelGate.promise);
+    const source = new ReadableStream<Uint8Array>({ cancel: cancelSource });
+    stubFetch(() => new Response(source, { headers: { "content-type": "text/event-stream" } }));
+    const endpoint = defineEndpoint({
+      method: "GET",
+      path: () => "/api/test-stream",
+      requestSchema: EMPTY_REQUEST_SCHEMA,
+      eventSchema: EVENT_SCHEMA,
+      policy: { csrf: "none", idempotency: "forbidden", response: "sse" }
+    });
+    const result = await openSse(endpoint, { input: {}, context: { traceId: TRACE_ID } });
+    const pendingRead = result.stream.getReader().read();
+    let disposeCompleted = false;
+
+    const disposal = disposeDefaultAuthEpochCoordinator().then(() => {
+      disposeCompleted = true;
+    });
+    await vi.waitFor(() => {
+      expect(cancelSource).toHaveBeenCalledOnce();
+    });
+    expect(disposeCompleted).toBe(false);
+    cancelGate.resolve(undefined);
+    await disposal;
+    await expect(pendingRead).rejects.toBeInstanceOf(CsrfSessionEpochChangedError);
+    expect(disposeCompleted).toBe(true);
   });
 
   it("成功 SSE 断流不自动 reconnect/replay", async () => {
@@ -426,6 +817,8 @@ describe("endpoint policy fail loud", () => {
     "//api.example.test/api/v1/probe",
     "/other/probe",
     "/api/%2e%2e/escape",
+    "/api/auth/%2e%2e/v1/probe",
+    "/api/auth/../v1/probe",
     "/api/v1/probe#fragment"
   ])("非法或跨 origin path 在 fetch 前拒绝：%s", async (path) => {
     const { fetchMock } = stubFetch(() => successEnvelope({ value: "never" }));

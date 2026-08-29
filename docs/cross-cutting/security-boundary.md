@@ -110,6 +110,8 @@ routes.post("/register", async (c) => {              // 落 /api/auth/*：注册
 ```
 
 > `dev-login` 保留作本地开发唯一入口（生产两层断言禁用不变）。真实密码注册/邮箱验证/找回是 M2（#33 的 follow-up），M1 邀请码足够。`upsertUserByEmail` 只认 email、不覆盖 name——二次注册同 email 会保留旧 name，注册逻辑需显式处理。
+> 上述 register 伪码只是未来入口草图；正式实现必须沿用“有效 session 不得被认证入口原地替换”的 admission guard，或先形成新的
+> 账号切换设计。OAuth callback 同理，不能绕过全局 logout-first / `auth_epoch` 边界。
 
 ## 4. 会话安全（#42）
 
@@ -217,24 +219,32 @@ return { allowed, math.floor(tokens), retry }
 
 **现状**：`csrfProtection`（`middleware/csrf.ts`）双提交——非安全方法校验 `X-CSRF-Token` header == `nm.csrf` cookie，仅挂 `/api/v1/*`。session cookie `nm.session`：`httpOnly + SameSite=Lax + 生产 Secure + maxAge=ttl`。
 
-**token 签发幂等（#9）**：`GET /api/auth/csrf`（`routes/auth.ts`）采 **read-or-mint**——已有 `nm.csrf` cookie 就复用并原样回给前端，无（或空串）则 `randomBytes(32)` 新建。**原实现每次调用都轮换 token 覆盖 cookie**，导致多 tab / React 重挂载再拉一次 `/csrf` 就把 cookie 轮成新值，令另一 tab 在途写请求的 header（旧 token）与 cookie（新 token）不符 → 误判 403。幂等后多 tab 收敛到同一 token；双提交前提不变（token 仍不可被跨站读取 HttpOnly cookie 或设置匹配 header）。
+**token 签发幂等（#9 + 跨 epoch 迟到响应收口）**：`GET /api/auth/csrf`（`routes/auth.ts`）采 **read-or-mint**——已有 `nm.csrf` cookie 就复用并只在 body 原样返回，**不发 Set-Cookie、不刷新 maxAge**；无（或空串）才 `randomBytes(32)` 新建并下发 cookie。原实现每次调用都轮换 token 会令另一 tab 在途写误判 403；复用分支若仍重发 Set-Cookie，则旧 epoch 响应迟到时还能覆盖 login 刚轮换的新 cookie。现在两类问题同时消除，多 tab 继续收敛同一 token；双提交前提不变（token 仍不可被跨站读取 HttpOnly cookie 或设置匹配 header）。
 
-> **#92 生命周期增补（2026-07-18 已确认）**：read-or-mint 只保证**同一登录
-> epoch 内**稳定，不代表 token 可跨 session 永久复用。浏览器可在登录前持有匿名 `nm.csrf`；每条成功建立或替换
-> `nm.session` 的认证路径（当前为 `dev-login`，未来包括 register/OAuth callback）必须在**同一 HTTP 响应**无条件
+> **#92 生命周期增补（2026-07-18）+ 跨 tab 收窄（2026-08-29 用户确认）**：read-or-mint 只保证**同一登录
+> epoch 内**稳定，不代表 token 可跨 session 永久复用。M1 不支持登录态账号热切换：`dev-login` 若解析出有效 `nm.session`，
+> 固定 `409 auth.session_already_active` 且不改 cookie；账号切换必须全局 logout 后再 login。浏览器可在登录前持有匿名
+> `nm.csrf`；每条成功建立 `nm.session` 的认证路径（当前为 `dev-login`，未来包括 register/OAuth callback）必须在**同一 HTTP 响应**无条件
 > 生成并覆盖一枚全新 `nm.csrf`，不得复用请求携带的旧 cookie。失败登录不改变现有 session/CSRF cookie。登录响应
 > payload 保持现有 ABI，不新增 `csrf_token`；客户端成功登录后必须清空内存中的旧 token，再调用既有
 > `GET /api/auth/csrf`，该端点会 read 已轮换 cookie 并把新值回给前端。显式 logout 在结束服务端 session 后，于同一
 > 响应同时过期 `nm.session` 与 `nm.csrf`（相同 `Path=/`，保留 HttpOnly/SameSite/生产 Secure 姿态），客户端同时
 > 清空内存 token；无 session 的重复 logout 仍可幂等清理两枚 cookie。自然过期不要求 CSRF 与 DB session 做服务端
-> 关联存储，但下次成功登录仍强制轮换，因此旧用户已知 token 不会保护新 session。登录/logout 作为 session epoch
-> 切换会有意使其它 tab 缓存的旧 token 失效；同一 epoch 内重复 GET/多 tab 继续复用，不恢复“每次 GET 都轮换”。
+> 关联存储，但下次成功登录仍强制轮换，因此旧用户已知 token 不会保护新 session。login/logout 发请求前先推进同源
+> `localStorage` 的不透明 `auth_epoch` transitioning marker；其他 tab 由 `storage` 事件、休眠恢复检查和 transport continuation
+> 检查发现变化后，立即禁止业务、abort 旧请求/流、checkpoint L1、清内存敏感状态，但必须等同一 transition 经 auth/me 条件提交
+> settled 后才 reload，不能在 cookie 尚未切换时重新建立旧页面。旧 epoch 永不 refresh/replay；同一稳定 epoch 内重复
+> GET/多 tab 继续复用，不恢复“每次 GET 都轮换”。`auth_epoch` 不含 session/CSRF、用户、tenant 或正文，不是认证凭据。
+> 两把同源 Web Lock 共同构成 cookie 所有权围栏：`nm.auth_epoch.transition.v1` exclusive 串行 login/logout owner；owner 先写
+> transitioning marker/abort，再对 `nm.auth_epoch.cookie.v1` 取 exclusive，而 CSRF load 只持后者 shared。该顺序保证 transition
+> 发 auth HTTP 前等待旧 cookie load 真实收敛，且不会形成“先等 loader、后 abort”的死锁。Storage 或 Web Locks 不可用时认证 transition
+> 必须 fail closed；BroadcastChannel 只加速通知，不替代持久 marker 每边界回读。
 
 **常数时间比较（#42）**：`csrfProtection` 用 `crypto.timingSafeEqual`（`timingSafeStrEqual` 先判长度再等长比较）替代裸 `!==`，避免按字符短路早退经响应时序泄漏「已匹配前缀长度」——纵深防御，token 为定长 base64url、长度非机密。
 
-**评估点**：`/api/auth/*`（含 `/dev-login` 与新增 `/register`）**未挂 csrfProtection**——这些是 POST 状态改变端点，当前只靠 `SameSite=Lax` 防跨站。M1 决策：登录/注册类端点**依赖 `SameSite=Lax` + §5 认证档限流**兜住（Lax 已阻止跨站表单自动 POST 带 cookie，且注册前本无 session 可劫持）；是否给登录端也加 CSRF 留作 M2 评估项。cookie 保持 `httpOnly`（防 XSS 读取）+ 生产强制 `Secure`。
+**评估点**：`/api/auth/*`（含 `/dev-login` 与未来 `/register`）**未挂 csrfProtection**——这些是 POST 状态改变端点，当前只靠 `SameSite=Lax` 防跨站。M1 决策：登录/注册类端点依赖 `SameSite=Lax` + §5 认证档限流，并在服务端先拒绝有效 session 原地替换；Lax 阻止跨站表单自动 POST 携带可用 cookie。是否给登录端也加 CSRF 留作 M2 评估项。cookie 保持 `httpOnly`（防 XSS 读取）+ 生产强制 `Secure`。
 
-#92 只收紧 token 生命周期，不把 `csrfProtection` 扩到 `/api/auth/*`，也不启用/放宽 CORS，不改变
+#92 与跨 tab 收窄只调整 token/session 生命周期，不把 `csrfProtection` 扩到 `/api/auth/*`，也不启用/放宽 CORS，不改变
 `SameSite=Lax`、HttpOnly、生产 Secure 或 `X-CSRF-Token == nm.csrf` 的常数时间校验。
 
 **M1 浏览器同源约束**：浏览器只调用当前 origin 的 `/api/*`；本地/Playwright 经 Next.js server-side rewrite，正式部署经

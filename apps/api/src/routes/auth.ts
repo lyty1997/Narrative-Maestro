@@ -85,6 +85,17 @@ export function createAuthLifecycleRoutes(deps: Readonly<AuthRouteDeps>): Hono<A
     if (!config.devCredentials.enabled) {
       throw new AppError("auth.dev_provider_disabled", { logMessage: "dev 登录未启用（生产或未配开关）" });
     }
+    const existingSessionToken = getCookie(c, config.session.cookieName);
+    if (
+      existingSessionToken !== undefined &&
+      existingSessionToken.length > 0 &&
+      (await authService.resolveSession(existingSessionToken)) !== null
+    ) {
+      // M1 不做账号热切换：必须先全局 logout，不能让旧 tab 的 operation 跨身份继承。
+      throw new AppError("auth.session_already_active", {
+        logMessage: "有效 session 存在，dev-login 拒绝原地替换账号"
+      });
+    }
     const creds = config.devCredentials; // 收窄为 enabled 分支：email/password/name 必有
     const body = await parseJsonBody(c, DevLoginSchema);
     if (body.email !== creds.email || body.password !== creds.password) {
@@ -119,8 +130,10 @@ export function createAuthLifecycleRoutes(deps: Readonly<AuthRouteDeps>): Hono<A
     // （token 依旧不可被跨站读取 HttpOnly cookie 或设置匹配 header）。空串 cookie 视作缺失（重新签发）。
     const existing = getCookie(c, config.session.csrfCookieName);
     const token = existing !== undefined && existing.length > 0 ? existing : mintCsrfToken();
-    // 无论新建还是复用都重设 cookie：刷新 maxAge（滑动过期），并保证复用时 cookie 属性（HttpOnly/Secure）与当前配置一致。
-    setCsrfCookie(c, config, token);
+    // 复用分支不重发 Set-Cookie：旧 epoch 响应即使迟到，也不能覆盖 login 刚轮换的新 token。
+    if (existing === undefined || existing.length === 0) {
+      setCsrfCookie(c, config, token);
+    }
     return ok(c, { csrf_token: token });
   });
 

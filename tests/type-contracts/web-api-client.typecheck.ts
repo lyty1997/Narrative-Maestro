@@ -40,6 +40,8 @@ const sse = defineEndpoint({
 });
 
 const key = createIdempotencyKey("project.create");
+const reviewDecisionKey = createIdempotencyKey("chapter.review.decision.create");
+void reviewDecisionKey;
 void requestJson(requiredJson, {
   input: { value: "ok" },
   context: { traceId: "00000000-0000-7000-8000-000000000001", idempotencyKey: key }
@@ -80,5 +82,8 @@ void openSse(requiredJson, {
   context: { traceId: "00000000-0000-7000-8000-000000000001", idempotencyKey: key }
 });
 
-// @ts-expect-error scope 只允许 shared OperationType ABI，不接受任意 string。
+// @ts-expect-error scope 只允许 shared ABI 派生的浏览器闭集，不接受任意 string。
 createIdempotencyKey("project.update");
+
+// @ts-expect-error chapter.review 的 key 由后端 review.auto_requested.event_id 派生。
+createIdempotencyKey("chapter.review");

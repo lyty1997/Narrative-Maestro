@@ -54,6 +54,11 @@ L1 quota / 序列化 / storage 写入失败必须保留旧记录并显示“本�
 synced，或在 conflict/unknown 状态继续自动 PATCH。controller 关闭按 stop-admit → 清 timer/listener → 收敛在途结果执行；
 beforeunload 仍只是 best effort，不把异步请求完成包装成保证。
 
+跨 tab `auth_epoch` 进入 transitioning 时，编辑器先停止新的 L2 admission，并尝试把当前 dirty 正文同步 checkpoint 到既有 L1；
+成功后才清编辑器内存并等待 epoch settled/reload。L1 写失败必须 fail loud 且保留上一次成功记录，不能为完成切换伪称最新内容已保存。
+logout 不无条件删除 L1，但新账号或新 epoch 不得自动恢复旧账号留下的记录；重新进入编辑器仍必须经过本节
+`chapter_revision + base_git_ref + draft_revision` 三项围栏和显式冲突选择。
+
 **本章创作意图侧栏**：作者在不离开编辑器的情况下读取当前章节绑定 Rule，并编辑
 `hook_design.author_intents`。M1 支持悬念、伏笔埋设/强化/回收、情节调整与角色变化；每条有稳定 UUID、简述，可选关联 Outline
 和预计回收章节，完整 schema 见 `../backend/services/auto-review-spec.md §3`。保存走现有 Rule PATCH + revision，只有服务端成功

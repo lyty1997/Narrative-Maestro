@@ -62,7 +62,7 @@ M1 用 **dev-only 登录** 跑通真实 session cookie、CSRF 与默认 tenant b
 - M1 只支持环境变量配置的开发账号 `DEV_AUTH_EMAIL` / `DEV_AUTH_PASSWORD` / `DEV_AUTH_NAME`；密码为 dev 凭证，登录时与环境变量**明文比对**（不落库、不 hash），不开放公开注册。
 
 **Session 与 cookie**：
-- 登录 `POST /api/auth/dev-login`、登出 `POST /api/auth/logout`、CSRF token `GET /api/auth/csrf` 走 `/api/auth/*`（**不经业务 auth-boundary**，登录前无 session）；后端校验 dev 凭证后在 `sessions` 表写一行（`session_token` 随机、`expires = now + TTL`，M1 默认 30 天），并在同一响应下发 session cookie 与全新 CSRF cookie。失败登录不得改变已有两枚 cookie。
+- 登录 `POST /api/auth/dev-login`、登出 `POST /api/auth/logout`、CSRF token `GET /api/auth/csrf` 走 `/api/auth/*`（**不经业务 auth-boundary**，登录前无 session）。dev-login 先解析请求携带的 `nm.session`：无 cookie 或 cookie 对应 session 无效 / 过期才允许校验 dev 凭证、写新 session，并在同一响应下发 session cookie 与全新 CSRF cookie；已有有效 session 时固定返回 `409 auth.session_already_active`，不解析成账号热切换、不新建 session，也不改两枚 cookie。失败登录同样不得改变已有 cookie。
 - session cookie：名 `nm.session`，值为不透明 `session_token`；`HttpOnly` + `SameSite=Lax`，生产加 `Secure`；`Path=/`。后端每个 `/api/v1/*` 请求读该 cookie → 查 `sessions`（`session_token` 命中且 `expires > now`）→ `user_id`。
 - logout 先结束请求 cookie 对应的服务端 session，再在同一响应同时过期 `nm.session` 与 `nm.csrf`；缺少 session cookie 时仍幂等清理两枚客户端 cookie。删除 cookie 使用相同 `Path=/`，并保持 HttpOnly、`SameSite=Lax` 与生产 Secure 姿态。
 - 业务 API 不读取前端传入的 `tenant_id`；`TenantContext = { tenantId, userId }` 只能由服务端根据 session 推导。
@@ -70,13 +70,15 @@ M1 用 **dev-only 登录** 跑通真实 session cookie、CSRF 与默认 tenant b
 
 **CSRF**（双提交 cookie 模式）：
 - 前端 fetch wrapper 在第一次写操作前调用 `GET /api/auth/csrf` 获取 token（响应体返回 `csrf_token`，缓存在内存中；后端同时下发 `nm.csrf` cookie = 同 token，`HttpOnly` + `SameSite=Lax`）。
-- `GET /api/auth/csrf` 在同一登录 epoch 内保持 read-or-mint：现有非空 `nm.csrf` 原样复用，无/空 cookie 才新建，避免重复 GET、多 tab 或在途写因无关轮换误报 403。
-- 每次成功建立或替换 `nm.session` 都必须无条件轮换 `nm.csrf`，即使请求已带旧 token；登录响应 payload 保持现有 `{ user_id }`，不新增 token 字段。客户端成功登录后清空内存 token，再调用 `GET /api/auth/csrf` 读回轮换后的值。登录/logout 的 session epoch 切换会使其它 tab 的旧内存 token 有意失效；它们须重新获取，不得让旧 token 跨用户/跨 session 复用。
+- `GET /api/auth/csrf` 在同一登录 epoch 内保持 read-or-mint：现有非空 `nm.csrf` 原样复用并只回响应体，**不再重复 Set-Cookie / 刷新 maxAge**；无/空 cookie 才新建并下发 cookie。这样旧 epoch 的 reuse 响应即使迟到，也不能用响应头覆盖 login 已轮换的新 cookie；同时避免重复 GET、多 tab 或在途写因无关轮换误报 403。
+- 每次成功建立 `nm.session` 都必须无条件轮换 `nm.csrf`，即使请求已带无效 / 过期 session 对应的旧 token；登录响应 payload 保持现有 `{ user_id }`，不新增 token 字段。M1 不允许有效 session 被另一场 login 原地替换，账号切换必须先全局 logout、让所有 tab 收敛 anonymous，再发新 login。
+- 浏览器在每次 login/logout **发请求前**先把同源 `localStorage` 的 `auth_epoch` 写为 strict transitioning marker（只存 version、UUIDv7 epoch_id、phase/kind，不存 token、用户、tenant 或正文），本 tab 同步切换，其他 tab 由 `storage` 事件立即关闭业务 admission、abort 旧请求 / SSE / CSRF load、checkpoint L1、清 React Query/Zustand/内存 L2 与 token；非 owner tab 在同一 epoch 经 auth/me 条件提交 settled 后才 reload。休眠 tab 在 `focus/pageshow` 和任一 transport continuation 前比较持久 marker。旧 epoch 不得刷新 CSRF、透明 replay 或交付迟到结果；logout unknown 期间保持 transitioning 全局阻塞，不能先恢复旧工作台。
 - 所有非 GET / HEAD 的 `/api/v1/*` 请求必须带 `X-CSRF-Token`；后端校验 `X-CSRF-Token` header 与 `nm.csrf` cookie 相等，缺失或不匹配返回 `auth.csrf_invalid`。跨站攻击者拿不到 `HttpOnly` cookie 的 token、也无法设置匹配 header，故被拦。
 - `Idempotency-Key` 不能替代 CSRF；两者解决的问题不同：前者防重复提交，后者防跨站伪造。
 
-> **#92（2026-07-18 已确认）**：以上登录 epoch 生命周期是正式契约。本项不改变 CORS、cookie
-> `SameSite`/HttpOnly/Secure 属性，不把 CSRF header 校验扩到 `/api/auth/*`，也不新增错误码。
+> **#92（2026-07-18）及跨 tab 收窄（2026-08-29 用户确认）**：登录 epoch 生命周期不改变 CORS、cookie
+> `SameSite`/HttpOnly/Secure 属性，也不把 CSRF header 校验扩到 `/api/auth/*`。后续收窄明确禁止登录态账号热切换，并新增
+> `auth.session_already_active`；它覆盖 #92 当时“不新增错误码”的局部结论，其余安全边界不变。
 
 **默认 tenant bootstrap**：
 - bootstrap 在**登录时执行一次**（`startSession` 内调 `ensureDefaultTenant(user)`），保证用户至少有一个 owner tenant；走 `withSystemTransaction`（登录期还没 tenantId，无法靠 RLS 查 membership）。
@@ -88,6 +90,7 @@ M1 用 **dev-only 登录** 跑通真实 session cookie、CSRF 与默认 tenant b
 
 **错误边界**：
 - 未登录、session 过期或 session user 不存在：`auth.session_expired`（401）。
+- dev-login 请求携带有效 session：`auth.session_already_active`（409），不创建 / 替换 session 或 CSRF cookie；前端只做 `auth/me` 对账。
 - CSRF 缺失或不匹配：`auth.csrf_invalid`（403）。
 - dev 登录在生产被禁用时按 `auth.dev_provider_disabled`（403）拒绝。
 - 客户端伪造 `tenant_id` / `user_id` 字段：业务 DTO zod `.strict()` 拒绝未知字段（`request.validation_failed`）；路径资源跨租户访问一律按资源不存在返回 404。
@@ -793,7 +796,7 @@ M1 认证由**后端自管 session**（方案甲，见 §1.3a）：dev-only 登�
 
 | 模块 | 方法 | 路径 | M1 用途 |
 |---|---|---|---|
-| Auth | `POST` | `/api/auth/dev-login` | dev-only 登录（env-gated）：校验凭证 → 写 session + 下发 session cookie，并轮换 CSRF cookie |
+| Auth | `POST` | `/api/auth/dev-login` | dev-only 登录（env-gated）：仅无有效 session 时校验凭证 → 写 session + 下发 session cookie，并轮换 CSRF cookie；有效 session 拒绝热切换 |
 | Auth | `POST` | `/api/auth/logout` | 删除 session + 同时清 session/CSRF cookie |
 | Auth | `GET` | `/api/auth/csrf` | 当前登录 epoch 内 read-or-mint CSRF token（响应体 + `nm.csrf` cookie，双提交） |
 | Auth | `GET` | `/api/v1/auth/me` | 当前用户 + 当前 tenant；触发默认 tenant 幂等 bootstrap |
@@ -838,6 +841,22 @@ M1 认证由**后端自管 session**（方案甲，见 §1.3a）：dev-only 登�
 本章是实现 Hono handler 的直接依据。每个 handler 的结构固定为：认证与 CSRF → zod parse → 解析 `TenantContext` → Repository / Service → 包装响应。业务 handler 不直接拼 SQL、不直接调用 Gitea、不直接调用 provider；这些能力必须通过 Repository 或 Service facade。
 
 ### 7.1 Auth
+
+#### POST `/api/auth/dev-login`
+
+M1 只允许从 anonymous 建立 dev session，不提供登录态账号热切换。处理顺序固定为：环境开关 fail-closed → 若请求带
+`nm.session` 则调用 `AuthService.resolveSession` → 有效 session 立即拒绝 → 解析/校验 credentials → `startSession` → 同一响应写入
+全新 session/CSRF cookie。无 cookie、无效 / 过期 cookie 都可继续正常登录；session 解析故障必须 fail loud，不能假定无登录后覆盖。
+
+**Request**：`{ email: string; password: string }`，strict，禁止额外身份字段。
+
+**Response `200`**：`{ data: { user_id }, meta }`，并下发两枚 cookie。
+
+**Errors**：`auth.session_already_active`、`auth.session_expired`（凭证错误）、`auth.dev_provider_disabled`、
+`request.validation_failed` / `request.body_too_large`。
+
+`auth.session_already_active` 的 `params` 为空且不得带 `current`；它不表示 login 结果未知。前端收到后只调用 `auth/me` 恢复已存在的
+session，不再 POST credentials，也不把当前账号替换为表单账号。
 
 #### GET `/api/v1/auth/me`
 
@@ -2388,6 +2407,7 @@ interface ChapterRevertRequest {
 | `request.idempotency_in_progress` | 409 | 相同持久作用域/key/hash，或 #137 同 side `client_message_id/hash` 的请求仍在执行中 |
 | `request.idempotency_conflict` | 409 | 相同作用域与 key 被不同 request_hash 复用 |
 | `auth.session_expired` | 401 | 未登录或 session 过期 |
+| `auth.session_already_active` | 409 | dev-login 携带仍有效 session；拒绝原地覆盖账号且不改 cookie |
 | `auth.csrf_invalid` | 403 | 写操作缺 CSRF 或 token 错 |
 | `auth.dev_provider_disabled` | 403 | dev-only credentials provider 在当前环境不可用 |
 | `project.not_found` | 404 | 项目不存在、已删除或跨租户 |
@@ -2444,6 +2464,8 @@ M1 API 相关任务完成时必须满足：
 
 - 所有 API 响应都带 `request_id` 和 `trace_id`。
 - 所有错误响应符合 §2，错误码只能取 §9 或对应专项 spec 已登记的稳定错误码。
+- dev-login 携带有效 session 时返回普通 409 `auth.session_already_active`（不属于 `ConflictErrorCode`），不得调用 startSession、
+  改写 cookie 或返回当前身份；无效/过期 cookie 仍可登录。`GET /api/auth/csrf` reuse 分支零 Set-Cookie，覆盖旧响应晚到反例。
 - 所有写接口先校验 CSRF，再 parse body，再进入 service。
 - 所有 JSON 写接口在 CSRF 后、parse body 前执行 §1.5.4 动态字节上限；`Content-Length` 与 chunked 都必须覆盖，超限不调用 service/DB。
 - 所有跨 tenant 读取都像不存在一样返回 404，不返回 403 暴露资源存在性。
