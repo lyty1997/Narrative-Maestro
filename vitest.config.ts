@@ -10,6 +10,7 @@ export default defineConfig({
   test: {
     environment: "node",
     include: ["tests/**/*.test.ts"],
+    setupFiles: ["tests/setup.ts"],
     // 真 PG / Valkey suite 由各自专用 config + script 运行；默认 test（CI quality job 无外部服务）排除之。
     exclude: ["**/node_modules/**", "**/dist/**", "tests/db-integration/**", "tests/valkey-integration/**"],
     restoreMocks: true

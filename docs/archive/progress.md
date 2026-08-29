@@ -4798,3 +4798,28 @@ literal 扫描；PG mapper 对 stale/unknown 持久值直接抛错。migration �
 结果为 52 个文件通过、1 个既有文件跳过，605 项通过、1 项既有跳过。首次 sandbox 运行因已知 ENV-12
 `spawnSync git EPERM` 停在 `check:nul`，按规则在授权环境重跑后全绿。目标分支 CI 尚未产生，因此 #192 保持 open，待提交、PR
 与 CI 成功后补充关闭证据。
+
+### 2026-08-29 | #164 Web runtime 与 typed JSON/SSE transport 本地闭环
+
+**实现边界**：新增 `apps/web/src/api/client.ts` 的 `defineEndpoint()`、`requestJson()`、`openSse()` 与 `ApiError`，每个 feature
+endpoint 显式冻结 method、同源 `/api/*` path builder、request/response 或 event zod schema，以及 CSRF、幂等和 JSON/SSE
+policy。transport 在 fetch 前拒绝 schema/policy/response kind、绝对 URL、非法 trace/key、`tenant_id/user_id` body；成功 JSON 与
+HTTP error envelope 均在入站边界校验。SSE 只交付 byte stream + event schema，不解析 framing、sequence、Writer 状态或 cache。
+
+**身份与重放边界**：`csrf.ts` 仅维护登录 epoch 内存 token，成功登录/logout 的 feature wrapper 可显式 reset；
+`auth.csrf_invalid` 最多刷新并原样 replay 一次，body 在首次出站前只序列化一次，trace 与已有 key 不替换。普通 network error、
+timeout 与成功 SSE 断流均零自动 retry/reconnect。`idempotency.ts` 直接消费 shared 根出口的 `OperationType` 闭集，只生成/校验
+`<scope>:<uuidv7>`，不保存 operation lifecycle；React Query、Zustand 与共享 Web 测试依赖已安装，但运行策略仍归 #173/#191。
+
+**同源代理与工具链根因**：Next rewrite 的 target 只从 server-only `WEB_API_PROXY_TARGET` 读取，dev/test 缺省 loopback，显式非法
+配置拒启动，production 缺省不注册 rewrite、由 Caddy 分流。真实测试证明 Next 内建 gzip 会把小 progress chunk 留到 terminal，
+故关闭 Next compression，由既定 Caddy `encode zstd gzip` 承担静态压缩；之后首个非终态 SSE 在 durable terminal 前到达，浏览器
+abort 后后台终态仍可 GET 对账。Next 16.3 CLI checker 在当前 Node/TS6 组合下捕获 `tsc --showConfig` 空 stdout，改用 TS6 compiler
+API checker 后 build 继续执行严格类型检查并通过；两项可复用坑点记录为 ENV-13/ENV-14。
+
+**本地证据与剩余门禁**：Web 定向 5 files / 40 tests 全绿；真实 Next dev rewrite 覆盖 login `Set-Cookie`、CSRF read/write、
+JSON success/error、method/body/cookie/trace/key/content negotiation、渐进 SSE 与 abort 后 durable refetch。带 sentinel target 的
+`pnpm --filter @narrative-maestro/web build` 通过，target 只存在 server route manifest，`.next/static` 零命中。完整默认 Vitest 为
+57 files passed、1 file skipped，645 tests passed、1 test skipped；第一次全量发现 Web inline type import 触发 #192 单源扫描，改为
+shared 根包 type-only alias 后 23 项交叉回归与全量均绿。目标分支 CI 尚未产生，因此 #164 保持 open，待提交、PR 与 CI 成功后补充
+关闭证据。

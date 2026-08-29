@@ -360,7 +360,7 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   DoD：`pnpm --filter @narrative-maestro/web build` 通过；首页能作为后续工作台挂载点。
   风险：Tailwind / React Query / Zustand 尚未接入，留给后续 UI task。
 
-- [ ] **M1.C.Shared** OperationType 持久幂等 ABI 收口（#192；待逐叶重估）
+- [x] **M1.C.Shared** OperationType 持久幂等 ABI 收口（#192；待逐叶重估）
   描述：把 transport-neutral `OPERATION_TYPES / OperationTypeSchema / OperationType` 从 `api/common.ts` 收敛到 `packages/shared/src/idempotency.ts`，精确保留 13 个真实持久幂等操作，新增 outline create/delete 与 draft discard，移除 4 个无 key 遗留成员。业务纵切只消费，不能以“先触碰者”身份修改全局闭集。
   依赖：#175 / #178 已确认设计；原生 blocks #164 / #196 / #198 / #204。
   DoD：exact-set golden、新增/移除反例、PG shape-vs-app semantic boundary、mapper fail-loud 与 request-hash 合法样例通过；根包 import 路径不变；不新增 migration 或业务 endpoint。
