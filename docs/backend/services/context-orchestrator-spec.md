@@ -95,6 +95,9 @@ interface AssembleRequest {
   chapter_id?: string;
   chapter_revision?: number;            // Writer/Reviewer 当前章节主 revision 快照
   git_ref?: string;                     // Reviewer 当前审核正文 ref
+  auto_review_request_id?: string;      // Reviewer M1 必填；服务端 durable request event ID，不来自浏览器自由输入
+  frozen_review_basis?: FrozenReviewBasisV1;
+                                        // Reviewer M1 必填；直接来自 auto request，禁止 adapter 重读 current Rule
   reviewer_textual_cursor?: { paragraph_no: number; char_offset: number };
   reviewer_recent_chapter_refs?: Array<{ chapter_id: string; git_ref: string }>;
                                         // 仅 Reviewer service 从 task_started v2 恢复后传入；不得由 wire 指定
@@ -113,6 +116,7 @@ interface AssembleRequest {
 
 // TenantContext 由 auth boundary 从服务端 session 推导，不属于 wire DTO。
 // assemble 必须把同一 ctx 原样传给来源端口，用于 tenant transaction / RLS；ctx 不得进入 prompt 或 hash。
+// FrozenReviewBasisV1 的唯一 schema 在 auto-review-spec §4；Orchestrator 只校验并消费，不定义第二份可漂移形状。
 
 // Layer C 任务边界标识：每个值对应一次 Agent 任务（任务结束时调 closeTask）
 // 任务边界与 EventStore 事件、LLM 计费、熔断器作用域、Layer B 运行齿轮的 live context 生命周期均按此粒度划分
@@ -199,8 +203,12 @@ interface AssembledContext {
         }
       | {
           kind: 'reviewer_textual';
+          auto_review_request_id: string;
           chapter_revision: number;
           git_ref: string;
+          rule_id: string;
+          rule_revision: number;
+          author_intent_ids: string[];
           recent_chapter_refs: Array<{ chapter_id: string; git_ref: string }>;
           evidence_paragraph_counts: Record<string, number>;
           evidence_paragraph_ranges: Record<string, Array<[number, number]>>;
@@ -284,24 +292,25 @@ type AgentStopReason =
 
 以 Reviewer 审核章节为例，完整时序（两轮装配共享同一 `task_id`）：
 
-1. Director 决定触发审核，开任务：
-   `const ctx1 = await assemble(tenantContext, { agent: 'reviewer', task_kind: 'chapter_review', assembly_template: 'reviewer_textual', chapter_id, input_budget_tokens })`
-   → Orchestrator 分配新 `task_id`，按 textual 模板装配（不带大纲 / 图谱 / pending）
+1. AutoReviewCoordinator 消费 durable request，Reviewer 开任务：
+   `const ctx1 = await assemble(tenantContext, { agent: 'reviewer', task_kind: 'chapter_review', assembly_template: 'reviewer_textual', chapter_id, chapter_revision, git_ref, auto_review_request_id, frozen_review_basis, input_budget_tokens })`
+   → Orchestrator 分配新 `task_id`，按 textual 模板装配（带当前章 frozen Rule/intent basis，不带其它大纲 / 图谱 / pending）
 2. Reviewer 用 ctx1 跑第 1 轮 LLM 调用，产出 textual issues
 3. Reviewer 继续追加装配第 2 轮：
    `const ctx2 = await assemble(tenantContext, { agent: 'reviewer', task_kind: 'chapter_review', assembly_template: 'reviewer_structural', chapter_id, pending_patch_id, input_budget_tokens, task_id: ctx1.task_id })`
    → Orchestrator 按 structural 模板装配（带大纲 / 图谱 / pending / metrics），复用 task_id 让 Layer B 跨轮 tool_result 折旧生效
 4. Reviewer 用 ctx2 跑第 2 轮 LLM 调用，产出 structural issues，合并两轮为一份 `ReviewReport`
 5. Reviewer 调 `closeTask(task_id, 'succeeded')` 关闭任务（Layer C 边界 → live context 丢弃）
-6. Director 拿到 ReviewReport，若需要独立核验，**另开任务** `assemble(tenantContext, { agent: 'director', task_kind: 'director_verify', ... })`，并按需调 `resolveEvidence(refs)` + `computeMetrics(...)`
+6. 成功事务进入 USER_REVIEW；Director 若需要独立核验，**另开任务** `assemble(tenantContext, { agent: 'director', task_kind: 'director_verify', ... })`，并按需调 `resolveEvidence(refs)` + `computeMetrics(...)`
 
 **两轮装配的 budget 独立计**：第 1 轮 textual 不复用第 2 轮的预算；Reviewer 两轮各自走独立 LLM 调用（详见 §5.3.3）。
 
-**Reviewer 任务级来源冻结**：服务端在首次 provider 调用前选定最近三章，并把当前章 revision/ref 与最近章
+**Reviewer 任务级来源冻结**：`review.auto_requested` 已先冻结当前章 revision/ref + 完整 Rule/intent basis；服务端在首次
+provider 调用前再选定最近三章，并把 auto request ID、当前章/Rule refs、intent IDs 与最近章
 `chapter_id/git_ref` 写入 `agent.task_started(kind_version=2)`。当前章超预算产生的所有 continuation 以及
 `failed_retryable` reclaim 都必须从该 durable snapshot 恢复 `reviewer_recent_chapter_refs`，按冻结 ref 读取 Gitea；不得重新
-执行“最近章节”选择查询。`metadata.source_snapshot` 必须原样回传并由 Reviewer service 逐项校验。这样最近章在任务期间重新发布
-只影响下一任务，不会让同一报告混合多个证据基线。
+执行“最近章节”选择查询或重读 current Rule。`metadata.source_snapshot` 必须原样回传并由 Reviewer service 逐项校验。这样
+最近章或 Rule 在任务期间重新发布/更新只影响下一 request，不会让同一报告混合多个证据基线。
 
 ---
 
@@ -381,7 +390,7 @@ metadata 转成 provider function tools；未来若接 `resolveEvidence()`，只
 | Agent | 取材权重 | 附加强基线 | 说明 |
 |---|---|---|---|
 | **Writer** | 最近几章原文 ↑↑、当前场景语境 ↑↑、在场角色状态 ↑ | 当前章节细纲（强约束） | 紧扣文本惯性与人物声线；远期伏笔、非在场人物优先压缩 |
-| **Reviewer（textual 轮）** | 本章原文 ↑↑、最近几章原文 ↑↑、在场角色声线 ↑ | 当前 Arc 摘要 + 最近章节 continuity 片段 | 第 1 轮：仅关注文本表达层（style / character_behavior / consistency_textual），不装配大纲 / 图谱 / pending |
+| **Reviewer（textual 轮）** | 本章原文 ↑↑、最近几章原文 ↑↑、在场角色声线 ↑ | 当前 Arc 摘要 + 最近章节 continuity 片段 + frozen Rule/author intents | 第 1 轮：关注文本层；当前章 intent 用于区分有意变化与随机偏离，不装配其它大纲 / 图谱 / pending |
 | **Reviewer（structural 轮）** | 当前章节细纲 ↑↑、图谱快照 ↑↑、历史章节事实 ↑ | 已确认大纲 + 已确认细纲 + 正式图谱快照 + pending 增量 + 规则化 metrics 预计算结果 | 第 2 轮：关注结构层（structure / pacing / foreshadowing / world_rules / plotline_progress / consistency_structural + 跨章节奏），需要联合正式图谱与 pending |
 | **Director（inspiration）** | 截至 anchor.sequence 的主会话历史 ↑↑、项目当前状态 ↑、用户历史决策 ↑ | `guidance_level` + 当前 user message | `conversation_id + anchor_message_id` 固定快照；验证 anchor 属于该项目唯一主 conversation，不装配后到消息，不赋予阶段推进权限 |
 | **Director（side query）** | fork anchor 前的主线程历史（reference-only）↑、显式证据指针 ↑↑ | side boundary + boundary 后的旁路问题 | 只读检索问答；不继承主任务，不回写主 transcript / Brief / 状态机 |

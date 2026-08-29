@@ -216,7 +216,7 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 - [x] guidance_level（话术档位 guided/balanced/autonomous）+ auto_advance（流程开关）正交
 - [x] M1 普通项目的 INSPIRATION → OUTLINE 不受 auto_advance 影响，只接受显式用户推进；auto_advance 仅为后续导入路径保留
 - [x] 项目模板系统：硬编码 5 个默认模板（玄幻 / 仙侠 / 都市 / 历史穿越 / 现代言情甜宠），不开放编辑
-- [x] 项目设置面板：guidance_level / auto_advance / 路由覆盖 / 降级开关 / 成本预警 / 风格偏好 / Stylist 启用 + 模型选择 + 扩展 Agent 注册
+- [x] 项目设置面板：guidance_level / auto_advance / 路由覆盖 / 降级开关 / 成本预警 / 风格偏好 / Stylist 启用 + 模型选择 + 扩展 Agent 注册；M1 不注册入口，完整 Phase 1 由 #180 分批恢复并避免与 M3.C.01 重复
 
 ### 5.3 创作前期阶段
 
@@ -230,6 +230,10 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 ### 5.4 章节生成（WRITING 阶段）
 
 - [x] Writer 流式 SSE 输出
+- [x] M1 状态入口：BACKLOG 首次生成；REVISING / DRAFTING.paused 以新 key/task 完整重生成；streaming 只停止本地接收；
+  未知结果沿原 key 对账，失败 partial 不覆盖 durable 正文
+- [x] M1 Writer 初稿、author publish/revert 重审都在进入 REVIEWING 的同事务写 durable auto-review request；Reviewer 无人工
+  “开始”按钮，重启/重复唤醒同 key恢复，failed-final 可见且不无限外呼；M1 无假恢复按钮，显式恢复状态/API 留 #251
 - [x] Writer 暂停 / 恢复
 - [x] Writer 局部改写 / 整章重写
 - [x] 章节细纲消费
@@ -332,14 +336,17 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 ### 5.13 前端展示
 
 - [x] 项目工作台
-- [x] 故事结构工作台
+- [x] 故事结构工作台；M1 Outline / Rule revision 409 保留本地快照但禁用 stale 保存，仅在用户明确加载服务端 current 后
+  恢复编辑并手工重做，不提供一键覆盖、自动 retry/rebase/merge
+- [x] 章节编辑器“本章创作意图”侧栏：版本化保存悬念/伏笔/情节/角色意图到 Rule；basis 改变强制自动重审，Reviewer 消费
+  冻结 snapshot 而非 current Rule；正式图谱提升后移 GraphBuilder #185
 - [x] 章节审阅区（含作者编辑模式入口；详见 §5.15）
 - [x] 知识图谱区（静态可视化，**完全只读**——修改入口在大纲 / 细纲 / 章节正文，详见 `architecture.md §6.0 派生性原则`）
 - [x] 审核报告区（折叠面板）
 - [x] 时间线工作台
 - [x] 导入分析确认页
-- [x] 版本历史区
-- [x] 项目设置面板
+- [x] 版本历史区；M1 全状态可读 list/read/diff，revert 仅 USER_REVIEW / APPROVED，重审默认开启、创建前向 commit 且保留 L2
+- [x] 项目设置面板（M1 后移且直接 URL 404；Phase 1 后续 #180）
 - [x] 项目操作日志页（基于 EventStore 渲染时间线）
 - [x] 用户中心页
 - [x] 成本浮窗（右上角）
@@ -366,6 +373,8 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 - [x] **三按钮**：工具栏右侧 `[保存版本]`（主） / `[丢弃]`（次，二次确认） / `[退出编辑]`（有未保存改动弹三选项弹窗：保存为版本 / 保留草稿稍后再编 / 丢弃改动）
 - [x] **保存版本弹窗**：版本备注输入框 + 永久 toggle `[ ] 保存后重新提交审核`（默认 off + 启发式自动勾选 + commit 后重置）
 - [x] **多 tab 冲突弹窗**：左右对比 + 3 按钮 `[用本端覆盖] [接受对端] [稍后处理]`（手动合并 = 编辑器内复制粘贴后覆盖）
+- [x] **启动恢复围栏**：L1 保存 chapter revision + base git ref + draft revision；恢复只比较版本围栏，不按客户端/服务端时间戳
+  猜最新。围栏不一致、同 revision 正文不同或本地记录损坏均 fail loud，publish 后 L1 保留 7 天，discard 成功才立即删除
 - [x] **状态机过渡**：默认 commit 不改 status；toggle 开启时 USER_REVIEW / APPROVED → REVIEWING
 
 详见 `frontend/editor-and-author-mode.md`。

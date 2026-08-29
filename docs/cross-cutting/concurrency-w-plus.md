@@ -117,18 +117,40 @@ Phase 1 不做多人协作，但同一作者多设备 / 多浏览器 tab / 多�
 
 实际效果：tab A 改 plotline 的 `description` + tab B 改 plotline 的 `type`，先提交者成功；后提交者收到 409，需要弹窗对比合并。**"同行不同字段"也会触发冲突**——这是 W+ 与飞书级 OT/CRDT 的明确差距，留 Phase 2 演进。
 
+**Outline M1 特化（#178）**：create/delete 是带持久 Idempotency-Key 的显式命令，PATCH 只靠行 revision。根层 create
+锁 Project，子层 create 与 leaf delete 锁同一 parent/target 行，使“检查无 child 后删除”和“并发新增 child”串行；
+数据库再用复合 parent FK 与包含 NULL 根层的 sibling order unique 兜底。M1 不允许 reparent，`order_index` 只是可重编号
+排序键；未来 move/reorder 新增原子命令与必要的 structure revision，不改写现有 PATCH 语义。
+
+**Rule author intent / auto-review 特化**：编辑器侧栏更新 `hook_design.author_intents` 仍走整行 Rule revision CAS，409
+reload-only；保存成功前不能进入审核基线。进入 REVIEWING 的最终事务冻结完整 Rule snapshot 到 `review.auto_requested`，后续
+Rule PATCH 不改旧 request。多个 coordinator / wake 使用 `chapter.review:<request_event_id>` 同一 PG idempotency identity，只有
+一个进入 provider；成功 report 或 final auto failure 以 cause_event_id 对 request first-wins settlement，不能双终态。
+
+**L2 discard 特化（#175）**：save/discard 共用 active chapter 行锁并在锁内执行状态门禁；discard 再校验 expected
+`draft_revision`，命中时清 content/session/time + revision+1。旧 tab 因 publish/discard 的 revision fence 必须 409，不能把
+“当前已无草稿”猜成本请求已成功；只有同 Idempotency-Key replay 能确认未知响应后的首次 discard。前端在确认服务端成功前
+永久保留 L1，避免网络错误把最后一份正文也删掉。
+
+**L1 启动恢复特化**：本地记录以 `(chapter_revision, base_git_ref, draft_revision)` 固定其 L3/L2 基线，启动时与当前
+Chapter + Draft 围栏比较。时间戳只用于 UI、排障与 `committed_to_git` 7 天 GC，不参与覆盖排序；任一围栏不一致或同 revision
+正文不同都必须进入显式冲突流程。publish success/replay 后 L1 标记 committed 并保留 7 天，discard success/replay 才立即删除；
+完整矩阵见 `../frontend/editor-and-author-mode.md`。
+
 ### 4. 冲突处理 UI
 
 服务端 409 响应附带：
 - 客户端提交时的 revision
 - 服务端当前的 revision + 当前完整行内容
 
-前端弹窗（参见 §10.4 故事结构工作台规约）：
-- 左：本端未保存改动（基于 revision X）
-- 右：服务端最新内容（revision Y）
-- 操作：保留本端覆盖 / 接受服务端丢弃本端 / 手动合并后重新提交
+不同资源不能复用一套“通用覆盖”动作：
 
-章节正文（git）的 fast-forward 失败走相同流程，对比粒度为整章 markdown，前端调 git diff 渲染。
+- **Outline / Rule（M1 reload-only）**：左侧保留本次本地表单快照，右侧显示 `current`；旧 revision 的保存入口立即禁用，
+  不自动 retry，也不把旧 payload 换成 current revision。用户可以查看/复制本地值；明确加载 current 后才恢复编辑，再手工重做
+  并提交新 PATCH。M1 不提供一键覆盖、自动 rebase/merge、三方 diff 或持久化冲突草稿。
+- **章节 L2 草稿**：继续使用 `editor-and-author-mode.md` 的本端覆盖 / 接受对端 / 稍后处理三选项，并受 chapter/git/draft
+  三项围栏约束；正文数据安全要求高于结构字段，不能被 reload-only 静默丢弃。
+- **章节 L3 git ref**：提示先读取最新版本 / diff 后重新发布，不把 fast-forward 失败降级为通用覆盖按钮。
 
 ### 5. EventStore 与 revision 的关系
 
@@ -140,6 +162,7 @@ Phase 1 不做多人协作，但同一作者多设备 / 多浏览器 tab / 多�
 |---|---|---|
 | 字段级 OT/CRDT（同字段并发不冲突） | Yjs / ShareDB 重写编辑器 | revision 字段保留作 fallback；EventStore 已记录字段级事件 |
 | 多人实时协作（Presence + 协同光标） | WebSocket 双向通道 + Y.Awareness | sticky session 已支持单实例稳定连接 |
+| Outline 跨 parent 拖拽 / 批量重排 | 专用 move/reorder 命令 + source/target sibling 锁；多人高频时可加 structure_revision | 规范化 parent/order 行、稳定 UUID、soft delete 与 `outline.node_moved` 已预留；M1 PATCH 语义不变 |
 | 图谱实体并发控制 | 高频字段加 revision | 数据模型已就位 |
 | 离线编辑同步 | CRDT 天然支持 | 字段级 PATCH 接口已存在 |
 

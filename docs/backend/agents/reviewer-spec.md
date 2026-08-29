@@ -67,13 +67,22 @@ Reviewer 在 Phase 1 中**不承担**以下职责：
 ### 3.1 基本触发时机
 
 在 Phase 1 中，Reviewer 的默认触发时机包括：
-- 每章初稿生成完成后
-- 章节根据用户意见重写后
-- 用户明确要求对既有章节重新审核时
+- 每章初稿生成完成并进入 REVIEWING 后自动触发；
+- 作者 publish / revert 且 `submit_for_review=true` 后自动触发；
+- Rule / author intent basis 已改变时，下一次 L3 变更必须重审，不能关闭 toggle 绕过。
+
+M1 不要求用户点击“开始审核”。进入 REVIEWING 与 `review.auto_requested` 同事务，AutoReviewCoordinator 用 request event ID
+派生唯一幂等 key，浏览器断开/多 tab/进程重启都不能漏审或重复 provider。完整协调契约见
+`../services/auto-review-spec.md`。确定性 failed-final 不无限重试，保持 REVIEWING 并向 UI 暴露失败摘要；新正文/Rule revision
+进入 REVIEWING 后才形成新的 request。
 
 ### 3.2 在章节工作流中的位置
 
 Reviewer 坐落在章节生成与用户确认之间，是整条生产链上**唯一的质量关卡**。一次章节审核对外是**一个任务**（Layer C 任务边界），但任务内部由 Reviewer 自行编排两轮 LLM 调用——textual 轮与 structural 轮（见 §6.1）。两轮对 Director 透明，Director 只看到一份合并后的 `ReviewReport`。完整时序如下：
+
+下图描述完整 Phase 1 目标链；M1 的 dispatch 例外是：Writer/publish/revert 先原子写 durable auto request，由
+AutoReviewCoordinator 直接调 ReviewerService，不经 Director 或前端按钮。M1 当前只执行 textual 轮，GraphBuilder/pending 与
+structural 轮仍后续接入同一 request/basis。
 
 ```plantuml
 @startuml
@@ -141,7 +150,7 @@ end
 @enduml
 ```
 
-这张图同时揭示了 Reviewer 在系统里的几条硬约束：它不会被跳过（生成完直接进审核）、不会直接对用户发声（必须经 Director 转译）、也不会基于孤立章节下判断（每次都由 Context Orchestrator 从结构化基线里装配上下文）。**关键约束**：structural 轮消费的永远是"**正式图谱 + pending**"联合视图——正式图谱保证判断基于已审核事实，pending 保证本章新引入实体也能纳入审核；任何未经 APPROVED 的抽取结论都不会污染正式图谱。
+这张图同时揭示了 Reviewer 在系统里的几条硬约束：它不会被跳过（生成完由 durable request 自动进审核）、不会直接对用户发声（报告展示/解释仍经 UI/Director）、也不会基于孤立章节下判断（每次都由 Context Orchestrator 从冻结基线装配上下文）。**关键约束**：structural 轮消费的永远是"**正式图谱 + pending**"联合视图——正式图谱保证判断基于已审核事实，pending 保证本章新引入实体也能纳入审核；任何未经 APPROVED 的抽取结论都不会污染正式图谱。
 
 **两轮的独立性与合并**：textual 轮的 LLM 调用完全不依赖大纲 / 图谱 / pending，可以在 structural 基线还在装配时并行发起（实现时的常见优化，不是必须）；两轮之间通过 `task_id` 共享任务上下文（Layer B 运行齿轮管理跨轮 tool_result 的预算与折旧）；Reviewer 合并两轮 issues 时保持各自的 `dimension` 不变，仅在 `ReviewReport` 顶层对 `conclusion` 与 `overall_recommendation` 做综合评估。
 
@@ -175,7 +184,10 @@ Reviewer 的两轮审核（见 §6.1）各自有**不同的附加强基线**—�
 - 最近几章原文（用于识别前后文矛盾、代词指代、对话连贯性）
 - 在场角色的声线样本（对话语气、用词偏好）
 - 当前 Arc 摘要
-- **不装配大纲 / 细纲 / 正式图谱 / pending 增量**——textual 轮只关心文本表达层，去除结构性基线可显著压缩 prompt、提升结构化输出稳定性
+- auto request 冻结的当前章 `review_basis`：Rule detailed outline、writing constraints、hook design 与 author intents；它只用于解释
+  用户明确意图和 textual consistency，不提前执行 structural 六维
+- **不装配其它大纲节点 / 正式图谱 / pending 增量**——textual 轮仍只关心文本表达层；当前章冻结 basis 是防止把用户有意
+  新增悬念/伏笔误判为随机偏离的 M1 必需例外
 
 **structural 轮的附加强基线**（`assembly_template: 'reviewer_structural'`，同一 `chapter_review` 任务的第 2 轮）：
 - 已确认大纲 + 已确认细纲（提供结构真相）
@@ -201,6 +213,10 @@ Reviewer 在 Phase 1 中的正式审核基线包括：
 - plotline 结构
 
 这四类基线共同构成 Reviewer 的正式判断依据。
+
+M1 只有 textual 轮时，至少还必须消费 auto request 内冻结的当前章 Rule + author intents。Intent 表示用户授权的变化，不等于
+通过：Reviewer 不得只因旧 Outline 未出现就判错，但仍应检查人物/世界规则/因果冲突、正文是否真正执行 intent，并可建议同步
+上游。Rule 在 request 后修改不能改写本次基线。
 
 ### 5.1 审核基线的意义
 
@@ -443,6 +459,9 @@ interface ReviewReport {
   chapter_id: string;
   reviewed_chapter_revision: number;  // Reviewer 实际读取的章节主 revision
   reviewed_git_ref: string;           // Reviewer 实际读取的正文版本；用户决策时与当前正文比对
+  reviewed_rule_id: string;
+  reviewed_rule_revision: number;
+  reviewed_author_intent_ids: string[];
   conclusion: 'pass' | 'proceed_with_issues' | 'must_revise' | 'must_rollback';
   issues: ReviewIssue[];
   overall_recommendation: 'continue' | 'local_revise' | 'rewrite_chapter' | 'rollback_outline';
@@ -497,7 +516,12 @@ JSON 后依据冻结的 `current_chapter_slice.total_paragraphs=0` 强制校验�
 
 ### 9.3 报告持久化
 
-完整报告连同 `reviewed_chapter_revision + reviewed_git_ref` 写入独立 PG 表 `review_reports`；二者共同证明 Reviewer 实际审核的正文快照，不能由 wire mapper 或后续用户决策改写。`review.report_created.task_id` 指向该任务唯一的 `agent.task_started` v2，从而可追到冻结的最近章 ID/ref，不靠 trace 或时间猜测证据基线。Director 主上下文只持有 `report_id` 与结论级摘要（conclusion / overall_recommendation / 问题数量 / 阻塞问题数量）。Director 需要具体问题细节时通过 `report_id` 向 Context Orchestrator 懒加载。这是"**会议纪要 vs 会议录音**"模式的典型实践。
+完整报告连同 `reviewed_chapter_revision + reviewed_git_ref + reviewed_rule_id + reviewed_rule_revision +
+reviewed_author_intent_ids` 写入独立 PG 表 `review_reports`；它们共同证明 Reviewer 实际审核的正文与用户意图快照，不能由 wire
+mapper 或后续用户决策改写。`review.report_created.task_id` 指向该任务唯一的 `agent.task_started` v2，事件 cause 再指向
+`review.auto_requested`，从而可追到冻结的最近章 ID/ref 与完整 Rule snapshot，不靠 trace、时间或 current Rule 猜测。Director
+主上下文只持有 `report_id` 与结论级摘要（conclusion / overall_recommendation / 问题数量 / 阻塞问题数量）。Director 需要具体
+问题细节时通过 `report_id` 向 Context Orchestrator 懒加载。这是"**会议纪要 vs 会议录音**"模式的典型实践。
 
 ### 9.4 任务的无状态性（Layer C）
 
@@ -506,7 +530,9 @@ Reviewer 每次审核是一次**独立、无状态**的调用，严格遵循 `..
 - **任务起止清晰**：每次审核由 Director 通过 `orchestrator.assemble(tenantContext, { agent: 'reviewer', task_kind: 'chapter_review', assembly_template: 'reviewer_textual', chapter_id, ... })` 显式开启第 1 轮；Reviewer 内部再调一次 `assemble(tenantContext, { assembly_template: 'reviewer_structural', task_id, pending_patch_id, ... })` 完成第 2 轮；产出合并的 `ReviewReport` 后由 Director 调用 `orchestrator.closeTask(taskId, outcome)` 关闭（详见 `../services/context-orchestrator-spec.md §3.2`）
 - **跨任务零残留**：审核章 N 的 live context（对话历史、tool_result 缓存、推理片段）在任务关闭时完全丢弃，不会影响章 N+1 的审核基线——下一次审核的所有上下文由 Orchestrator 从长期事实层 + EventStore 重新装配
 - **事实只走持久化渠道**：跨越任务边界需要保留的信息全部走结构化渠道——`ReviewReport` 进 `review_reports` 表、证据指针写入 `evidence_refs` 字段、规则化指标写入 `metrics` 字段、整份报告作为 `review.report_created` 事件进 EventStore
-- **任务内来源只冻结一次**：`agent.task_started(kind_version=2)` 持久化当前章 revision/ref 与最近章 ID/ref；textual continuation 和 retryable reclaim 都只按该 snapshot 重装，禁止每片重新选择“最近三章”后把不同基线合入同一报告
+- **任务内来源只冻结一次**：`review.auto_requested` 先冻结 chapter/git + Rule/intent snapshot，`agent.task_started(kind_version=3)`
+  再固定 auto request ID、当前章 revision/ref 与最近章 ID/ref；textual continuation 和 retryable reclaim 都只按该 snapshot 重装，
+  禁止每片重新选择“最近三章”或重读 current Rule 后把不同基线合入同一报告
 - **与多轮工具调用的关系**：Reviewer 若在单次审核内调用 `computeMetrics` 填充 `metrics`、或调用 `resolveEvidence` 对 pending 增量做交叉核验，这些多轮过程的 live context 治理由 `../services/context-orchestrator-spec.md §5.2 Layer B` 承担
 - **自驱停止条件**：Reviewer 结束审核时必须给出 `stop_reason`。证据足够时使用 `enough_evidence` 或 `task_complete`；证据不足但继续查证已无新增信息时使用 `no_new_information`；预算或熔断触发时使用 `budget_near_limit` / `circuit_breaker` 并交由 Director 转译。
 

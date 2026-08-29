@@ -32,6 +32,7 @@ docs/
 │   │   ├── context-orchestrator-spec.md
 │   │   ├── agent-tools-spec.md
 │   │   ├── llm-gateway-spec.md
+│   │   ├── auto-review-spec.md             M1 自动审核 + 作者创作意图 + 冻结审核基线
 │   │   └── chapter-publish-spec.md         章节 publish/revert/版本读链设计（A.11）
 │   └── data/                              数据层
 │       ├── eventstore-spec.md
@@ -79,6 +80,7 @@ docs/
 | 上下文装配 / token 预算 / Layer A/B/C 治理 | `backend/services/context-orchestrator-spec.md` |
 | Agent 公共工具箱 / 独有工具箱 / Orchestrator 私有工具 | `backend/services/agent-tools-spec.md` |
 | LLM 调用 / 流式 SSE / 五层兜底 / 路由表 | `backend/services/llm-gateway-spec.md` |
+| M1 自动 Reviewer / 创作意图 / 审核基线冻结与恢复 | `backend/services/auto-review-spec.md` |
 | 章节 publish / revert / 版本读 / 跨存储一致性（A.11） | `backend/services/chapter-publish-spec.md` |
 | 事件溯源 / 事件命名规范 / Schema 演进 | `backend/data/eventstore-spec.md` |
 | PG 表结构 / AGE 图 schema / Git 布局 / ERD | `backend/data/data-model.md` |

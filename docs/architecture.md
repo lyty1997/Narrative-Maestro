@@ -258,6 +258,7 @@ Phase 1 不引入不成熟的 TypeScript LLM SDK，也不把 LiteLLM Proxy 作�
 | **Tenant Service** | 多租户隔离的核心载体：每 request 注入 `app.tenant_id` PG session 变量，配合 PostgreSQL Row-Level Security policy 实现行级隔离；ORM Repository 层强制注入 tenant_id 作为业务层防御 |
 | **Extension Registry** | 可插拔扩展 Agent 的注册中心：定义 `pre_draft` / `post_draft` / `pre_review` / `post_approval` / `pre_export` 等扩展点；用户在项目设置里注册 / 启用 / 配置扩展 Agent；Phase 1 仅 Stylist 注册到 `post_draft`。失败兜底分两层（F1 走 Gateway 五层兜底 / F2 收紧重试 1 次后降级原始输入）+ 项目级熔断器（连续 3 次失败禁用），详见 `docs/backend/agents/stylist-spec.md §2.7` |
 | **Project Service** | 管理项目状态、阶段推进、项目配置与基础元数据 |
+| **AutoReviewCoordinator** | 以 `review.auto_requested` + PG idempotency 可靠触发 Reviewer；post-commit 通知只降延迟，startup/周期扫描恢复漏唤醒。M1 专用，不替代 #153 通用 Managed Jobs；详见 `docs/backend/services/auto-review-spec.md` |
 | **Context Orchestrator / Memory Service** | 管理长期事实、Arc 摘要、上下文装配、结构化裁剪、证据指针解析。详细行为规范见 `docs/backend/services/context-orchestrator-spec.md` |
 | **Agent Tool Registry / Toolbox** | 按 `agent_type + task_kind` 授权工具箱：L1 公共 Agent 工具、L2 Agent 独有工具、L3 Context Orchestrator 私有工具。上下文装配不等于工具发放；工具权限真相源见 `docs/backend/services/agent-tools-spec.md` |
 | **Knowledge Graph Service** | 封装图谱的统一查询接口：一跳 / 属性查询走 SQL，多跳关系查询走 Apache AGE 的 Cypher。业务层只看 service 方法，不直接写底层查询。同时承担 pending 增量的 merge / reject 流转 |
@@ -321,6 +322,10 @@ COMPLETED --> [*]
 - 常规新项目不经过显式 `ONBOARDING`，直接从 `INSPIRATION` 开始。
 - `IMPORT_ANALYSIS` 是独立状态，用户确认前不得跳过。
 - 第一阶段暂不引入 `SERIAL_PLANNING`、`RELEASE_PLANNING`、`VOLUME_REVIEW` 等额外主状态。
+- **M1 普通创建路径只交付 `INSPIRATION → OUTLINE`**：进入 `OUTLINE` 后，用户可以在同一工作台维护 Outline / Rules、
+  创建章节并跑 Writer / Reviewer 最短链，但这些模块入口不等于项目阶段命令，服务端 `projects.status` 在 M1 仍保持
+  `OUTLINE`。完整 `OUTLINE → RULES → KNOWLEDGE_GRAPH → WRITING` 推进由后续 Phase 1 任务按各阶段门槛扩展；M1 UI、测试
+  和文案不得因用户进入 Rules / Chapters 页面就伪造 `RULES / WRITING` 状态或 `project.stage_advanced` 事件。
 
 ### 5.4 章节级状态机
 
@@ -360,9 +365,24 @@ M1 首个 `/generate` 切片只实现 `streaming → done` 成功链与失败 / 
 只 detach SSE，后台继续生成。进程崩溃留下的 orphan streaming 仅能在下一次新任务成功取得已过期租约后收敛并重启；
 用户主动暂停、Director 协商后续写的完整交互仍属于 Phase 1，但不塞进该 M1 最小切片。
 
+M1 UI 在 BACKLOG 显示首次生成，在 REVISING / `DRAFTING.paused` 显示完整“重新生成”；streaming 只允许停止本地接收，
+REVIEWING / USER_REVIEW / APPROVED / BLOCKED 不开放 generate。未知结果沿原幂等 key 对账，明确 failed/cancelled 后的新点击才
+创建新 task。失败 partial 只作临时 preview，durable 版本不变；成功/replay 后以 include_content 重新读取正文。
+
+M1 进入 REVIEWING 不等待用户点“开始审核”：Writer generated，以及 submit_for_review=true 的 publish/revert，都在同一最终
+事务追加冻结 chapter/git + Rule/author-intent snapshot 的 `review.auto_requested`。AutoReviewCoordinator 以 request event ID
+派生唯一 Reviewer key，页面只显示 queued/running/retrying/failed。正常/重启/重复唤醒最终至多一份报告；failed-final 不无限
+调用模型，章节保持 REVIEWING 并显示稳定失败。M1 UI 只做最长 5 分钟的 GET-only 观察与错误/request/task 披露，不伪造 trace或
+当前状态机不存在的修改/重试入口；显式 failed-final 恢复通道留非阻塞设计 #251。完整恢复见
+`backend/services/auto-review-spec.md`。
+
 章节状态机的并发与一致性约束（多 tab / 多设备同时操作的处理）详见 §8.8。
 
 作者在 USER_REVIEW / APPROVED 状态下手动编辑章节正文（详见 `frontend/editor-and-author-mode.md`）默认**不改 status**（保留原状态 + commit message `[author] edit: <subject>`），仅在编辑器 toolbar 显式开启 `[ ] 保存后重新提交审核` toggle 时回到 REVIEWING 走二次审核（commit message `[author] re-review: <subject>`）。详细 commit 规约见 `cross-cutting/git-governance.md §2`。
+
+作者临时加入悬念、伏笔或结构调整时，通过编辑器“本章创作意图”侧栏修改当前 Rule 的版本化 `author_intents`。Reviewer 对冻结
+intent 不以“旧 Outline 未出现”单因子判错，但仍审查硬冲突与执行质量；Rule basis 新于 latest report 时 L3 重审 toggle 强制
+开启。M1 审核后只保留 Rule/事件事实，正式图谱提升由后续 GraphBuilder #185 承接，不挂 M1 tracker。
 
 **状态所有权硬约束**：Reviewer 审核成功后，无论报告的 `conclusion` / `severity` 是什么，章节都只允许从 `REVIEWING` 进入 `USER_REVIEW`。报告结论是质量判断与处理建议，不是状态迁移授权；只有用户通过独立、显式、幂等并校验当前章节 revision 与报告身份的决策操作，才能再从 `USER_REVIEW` 进入 `APPROVED / REVISING / BLOCKED`。Director 转译文本、`auto_advance`、Reviewer 结论与请求重放均不得代替该用户授权；具体 wire 契约见 `backend/api/m1-api-contract.md §7.5`。
 
@@ -941,6 +961,10 @@ Phase 1 的产品理念是：**聊天是主入口，但不是唯一入口**。
 
 系统仍以 Director 对话为主要交互入口，但复杂结构查看、结构编辑、章节审阅、审核处理与版本恢复等能力应落在结构化工作台中完成。
 
+**M1 Settings 例外**：M1 最短闭环不注册项目 Settings 导航与 `/projects/{id}/settings`，直接访问固定 404，不放占位页；
+Project PATCH API 保留。完整 Phase 1 设置面板没有取消，由 #180 在 #160 工作台外壳完成后单独确认字段分组、并发/未知结果与
+M3 设置所有权，再增量恢复 route/navigation。
+
 ### 10.2 常驻一级工作台
 
 Phase 1 采用中等收敛的信息架构，常驻一级工作台至少包括：
@@ -966,6 +990,15 @@ Phase 1 不将大纲工作台与细纲工作台拆成两个独立一级区，而
 - 让用户可从结构层与时序层双向理解同一故事
 
 补充：时间线视图在 Phase 1 中应支持**只读的多轨时间线表达**，用于展示不同 plotline 在章节或关键结构节点上的分布与推进，而不在第一阶段引入复杂拖拽编辑。
+
+M1 的大纲树采用“完整模型、受限命令面”：底层从第一版保留稳定节点 ID、parent、order、开放 node type、revision 与
+soft delete；UI/API 只开放空树起步、根/子节点创建、字段/数字排序 PATCH 和叶子删除。parent/type 修改、跨层拖拽、批量
+reorder、subtree delete/restore 与结构级 revision 后续以新增命令/字段演进，不能为赶 M1 把树降成 JSONB 或把 order/path
+当节点身份。直接编码契约见 `backend/api/m1-api-contract.md §7.4`。
+
+M1 Outline / Rule PATCH 的 revision 409 采用 reload-only：保留本地快照供查看/复制，旧 revision 保存失效；用户明确加载
+服务端 `current` 后手工重做修改，不提供一键覆盖、自动 retry/rebase/merge 或持久化冲突草稿。章节 L2 正文继续使用独立的
+三选项围栏流程，不能套用结构字段的收窄策略。
 
 ### 10.5 时间线与图谱的定位
 
@@ -994,6 +1027,11 @@ Phase 1 必须有版本历史能力，并提供轻量 UI。最低要求包括：
 
 Phase 1 锁定一组前后端状态同步约定，覆盖（1）状态分层与缓存、（2）事件传输层、（3）章节正文编辑与版本管理。所有前端工作台代码沿用同一套规约。
 
+**M1 同源边界**：浏览器只访问当前页面 origin 下的 `/api/*`，不直接寻址 Hono 端口。开发/Playwright 由 Next.js rewrite
+代理，生产部署由 Caddy 分流；两者都必须透明传递 cookie、CSRF、JSON 与 Writer SSE。API 保持 CORS 关闭，前端不得用绝对
+API URL 作为代理失败兜底。直接编码契约见 `frontend/m1-frontend-contract.md §5 / §9`，部署边界见
+`cross-cutting/deployment-and-operations.md §5`。
+
 #### 10.8.1 状态分层
 
 前端状态分两类，分别用专门工具：
@@ -1004,6 +1042,16 @@ Phase 1 锁定一组前后端状态同步约定，覆盖（1）状态分层与�
 | **UI 状态**（Client State）：真相源在前端 | 当前选中章节 ID、弹窗开关、表单未保存内容、过滤器、tab 切换 | **Zustand**（轻量）——不存服务端实体，避免缓存失效复杂度 |
 
 每个服务端实体一个 query key（如 `['chapter', id]` / `['outlines', projectId]`）；写操作走 React Query 的 `useMutation` 内置乐观更新 / 回滚；revision 字段随 cache item 一起存储，PATCH 时带上。**禁止**把服务端实体存到 Zustand store——会重复造缓存失效轮子。
+
+列表 key 必须包含所有会改变返回集合的业务 filter。M1 Rule list 规范为
+`[rules,list,projectId,{chapter_number:number|null,volume_id:UUID|null}]`；cursor 只属于 infinite-query pageParam，固定 page size 20
+不进 key。任意 Rule/author-intent mutation 按 project prefix 失效全部 filter 变体，不能让不同筛选共享或残留错误 revision。完整
+规范化、null/省略与 filter-change 行为见 `frontend/m1-frontend-contract.md §6.1`。
+
+M1 工程所有权进一步收窄为：typed API client 只负责 transport，并且只对 CSRF 失效原样重放一次；React Query 只对 query
+的纯网络错误最多 retry 一次，mutation 不自动 retry；幂等 key / trace 的生成时机、未知结果对账与 cache invalidation 由对应
+feature hook 持有。endpoint policy 在 feature `api.ts` 显式声明，不能由 client 按 HTTP method 猜测。完整签名和验收以
+`frontend/m1-frontend-contract.md §5-§6` 为准。
 
 #### 10.8.2 事件传输层
 
@@ -1034,16 +1082,28 @@ LLM provider 的上游 SSE 只由 Gateway 消费；Gateway 用 transport-neutral
 Writer / API，HTTP 层再分配从 1 开始的 wire `sequence`。客户端断开只 detach 下游订阅，后台继续生成、
 计量和落盘。M1 不把正文 chunk 写入 EventStore，也不提供 chunk 重放；刷新读取章节最终状态。
 
+浏览器侧同样分层：typed client 完成 POST SSE 握手与非 2xx `ApiError`；纯 parser 只把 byte stream 变成 typed chunk；纯 Writer
+reducer 才处理 sequence / usage / terminal / partial preview；feature hook 最后消费 reducer effect 做 refetch 与页面收敛。parser
+不得写 query cache，reducer 不拥有网络重试，transport 也不得解释 Writer 业务终态。直接契约见
+`frontend/m1-frontend-contract.md §9`。
+
 #### 10.8.3 章节正文编辑与版本管理
 
 > **完整规约已拆出**：详见 `docs/frontend/editor-and-author-mode.md`
 >
 > 摘要：
 > - 编辑器：**TipTap** WYSIWYG markdown（基于 ProseMirror，类 Word 体验）
+> - 超出 M1 Markdown 子集的正文保留原文并进入 source-only fail-closed，不允许富文本 round-trip 静默丢结构
 > - 三层草稿保护：L1 localStorage（5s 节流）+ L2 服务端 `draft_content_temp` 字段（5s 静默 / 60s 强制 / beforeunload）+ L3 用户主动 git commit
+> - 启动恢复按 `chapter revision + base git ref + draft revision` 三项围栏裁决；时间戳只展示/排障/GC，不做 last-write-wins
+> - 同 session L2 save 单 in-flight + dirty coalesce；publish 前必须成功 flush 最新 L2 后才冻结请求
+> - L2 完整正文走专用 `GET /chapters/{id}/draft` 且 no-store；显式 discard 以 draft revision + Idempotency-Key 防止 stale tab/未知结果误删，成功后前端才清 L1
+> - publish / 无变化 publish / discard 统一把 L2 content/session/server timestamp 清为 NULL并推进 draft revision；revert 保留草稿
 > - A1 编辑入口：USER_REVIEW + APPROVED 状态显示 `[编辑章节正文]` 按钮
 > - A3 实时指示器（Google Docs 风格）/ A4 三按钮工具栏 / A5 多 tab 冲突弹窗 / A6 状态机过渡
 > - 4 个版本 API：`GET versions` / `GET versions/{sha}` / `GET diff` / `POST revert`
+> - M1 revert 只在 USER_REVIEW / APPROVED 开放；以新前向 commit 恢复，重审 toggle 默认开启且 L2 完整保留，成功后旧 L1/L2
+>   基线按新 git ref 进入围栏冲突
 
 #### 10.8.4 Phase 2 演进
 
@@ -1163,6 +1223,11 @@ Phase 1 的数据落在三类存储上：**PostgreSQL**（事实 / 半结构化 
 >
 > **M1 Repository / 事务 / 请求管线手册**：详见 `docs/backend/data/repository-and-transaction-contract.md`。该文档定义 M1.A.05 / M1.A.06 编码边界，包括 `withTenantTransaction`、RLS session、Repository interface、Hono middleware 顺序、幂等 Unit of Work、service facade 与集成测试矩阵。
 
+M1 持久幂等的 `OperationType` 闭集不再由某个业务纵切“先触碰者”维护：唯一物理 owner 是
+`packages/shared/src/idempotency.ts::OPERATION_TYPES`，#192 独立验收后由 #164/#196/#198/#204 消费。PG `operation_type` 继续用
+`text + shape CHECK` 支持向前演进，shared schema 才是当前应用语义 allowlist；Outline/Draft/Review 等 feature 只拥有自身 DTO/error，
+不得复制或顺手扩全局 operation union。精确 13 项清单见 `backend/data/repository-and-transaction-contract.md §8`。
+
 ### 12.6 Git 仓库治理
 
 > **完整规约已拆出**：详见 `docs/cross-cutting/git-governance.md`
@@ -1198,6 +1263,7 @@ Phase 1 的数据落在三类存储上：**PostgreSQL**（事实 / 半结构化 
 
 **平台服务层**（`docs/backend/services/`）：
 - `context-orchestrator-spec.md` — 装配 / 证据指针解析 / token 预算 / Layer A/B/C 治理
+- `auto-review-spec.md` — M1 自动审核 durable intent / Coordinator 恢复 / 作者创作意图 / 冻结 Rule basis
 - `llm-gateway-spec.md` — 流式 SSE / 五层兜底 / 路由表 / Provider 池 / Token 监控
 
 **数据层**（`docs/backend/data/`）：
