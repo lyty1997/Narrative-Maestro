@@ -4879,3 +4879,23 @@ capability，cookie-changing fetch 即使收到 abort 也等待真实 promise se
 **验证**：PlantUML 技能闭环编译 architecture 全部 5 图（0 failure）；Web/auth/CSRF 定向与后端生命周期矩阵全绿。真实 Next 16.3.2
 production build 通过；完整 `pnpm verify` 为 59 files passed、1 skipped，681 tests passed、1 skipped。`pnpm test:db` 首次因 sandbox
 禁止连接 127.0.0.1 PostgreSQL/Gitea（EPERM）失败，在允许本地服务访问的环境原命令重跑后 20 files / 300 tests 全绿。
+
+### 2026-08-29 | #232 前期准备、范围校准与交付门禁
+
+**基线交付**：将四条 transport review 修复与已确认的 auth epoch substrate 固化为 commit `95a13fe`，建立独立分支
+`codex/issue-232-auth-epoch-prep` 并提交 PR #259 到 `dev`，没有直接推写目标分支。PR 正文明确只交付 server 登录守卫、CSRF
+read-or-mint、跨 tab coordinator/browser adapter、双锁/lease/transport fence 与 content-safety/idempotency/Next 生命周期修复；
+AuthGate、页面、Query/Zustand/L2 清理、L1 checkpoint、遮罩/reload 仍不伪报完成。
+
+**Issue 校准**：#232 正文改为一个可证伪的 session-epoch isolation 不变量、十行状态收敛表、明确范围/非范围、normal +
+counterexample 与关闭证据。旧“跨 tab BroadcastChannel 非范围”和“login replacement”表述被已确认的单账号设计替换；#161 父
+tracker 同步更新边界与 DAG，跨 tab transport 基座归 PR #259、实际 Auth consumer 归 #232，不再留父子范围冲突。#232 评论归档
+四条 review 根因、PR、依赖核对与开工门槛；准备阶段不实现 UI、不改变 issue 的 OPEN/blocked 状态。
+
+**依赖与开工门槛**：GitHub GraphQL 回读确认 #232 `parent=#161`、`blocked-by=#173/#191`、`blocks=#235`，#161 的四个原生
+子 issue 完整；#173/#191 的唯一前置 #164 已 CLOSED。正式顺序冻结为：PR #259 合入 → #173/#191 完成 → #232 Auth feature
+consumer → #235。#232 不复制临时 QueryClient/cache policy 或 presentation，也不能用前置 substrate 测试替代页面/cache/L1 验收。
+
+**远端证据**：#232/#161 写回后已重新读取，正文与评论完整；PR #259 为 OPEN、MERGEABLE、merge state CLEAN，首个远端 head 的
+`Typecheck, lint, and tests`、`Dependency vulnerability audit`、`Dev services and migration` 三项 CI 均成功。后续仅追加本进度记录，
+仍需以最新 head CI 作为合入证据。
