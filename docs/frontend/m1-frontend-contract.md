@@ -29,7 +29,8 @@ M1 不做：营销 landing page、项目 Settings 页面、完整设计系统、
 
 ## 2. 代码落点
 
-M1.C.02 起补齐前端基础依赖与目录。React Query / Zustand 已在 Phase 1 技术栈中确认，但当前 `apps/web` 尚未安装，编码时由 M1.C.02 引入。
+M1.C.02 补齐前端基础依赖与目录。React Query / Zustand 已由 transport 基座安装；query key、cursor 输入重建、QueryClient policy
+与 UI-only store 统一由本节定义的数据边界实现，业务 feature 不再各建一套。
 
 目标结构：
 
@@ -57,6 +58,9 @@ apps/web/
     │   ├── statuses.ts                  # 通用 status / stage 的保守展示基元
     │   ├── idempotency.ts               # 纯 idempotency key 生成，不持有操作生命周期
     │   ├── query-keys.ts                # React Query key 工厂
+    │   ├── query-options.ts             # cursor queryKey + pageParam → typed request
+    │   ├── query-policy.ts              # QueryClient stale/gc/retry defaults
+    │   ├── query-cache.ts               # 精确 invalidation/remove 基元
     │   └── sse.ts                       # transport-neutral SSE framing + typed event parser
     ├── features/
     │   ├── auth/

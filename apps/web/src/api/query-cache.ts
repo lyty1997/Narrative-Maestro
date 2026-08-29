@@ -1,0 +1,38 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：提供由 query-key 工厂驱动的精确 cache invalidation、draft remove 与 session 清理基元。
+ */
+
+import type { QueryClient } from "@tanstack/react-query";
+
+import { qk } from "./query-keys.ts";
+
+export async function invalidateRuleLists(queryClient: QueryClient, projectId: string): Promise<void> {
+  await queryClient.invalidateQueries({ queryKey: qk.rulesRoot(projectId) });
+}
+
+export async function invalidateChapterDetails(queryClient: QueryClient, chapterId: string): Promise<void> {
+  await queryClient.invalidateQueries({ queryKey: qk.chapterRoot(chapterId) });
+}
+
+export async function invalidateChapterVersionList(
+  queryClient: QueryClient,
+  chapterId: string
+): Promise<void> {
+  // exact 防止 list refresh 把 immutable sha content 一并标 stale。
+  await queryClient.invalidateQueries({ queryKey: qk.chapterVersions(chapterId), exact: true });
+}
+
+export function removeChapterDraft(queryClient: QueryClient, chapterId: string): void {
+  queryClient.removeQueries({ queryKey: qk.chapterDraft(chapterId), exact: true });
+}
+
+export async function invalidateChapterDraft(queryClient: QueryClient, chapterId: string): Promise<void> {
+  // revert 只标 stale/refetch，不能像 discard/publish 一样提前清掉 L2 正文。
+  await queryClient.invalidateQueries({ queryKey: qk.chapterDraft(chapterId), exact: true });
+}
+
+export function clearSessionQueryCache(queryClient: QueryClient): void {
+  queryClient.clear();
+}

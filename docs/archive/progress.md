@@ -4899,3 +4899,25 @@ consumer → #235。#232 不复制临时 QueryClient/cache policy 或 presentati
 **远端证据**：#232/#161 写回后已重新读取，正文与评论完整；PR #259 为 OPEN、MERGEABLE、merge state CLEAN，首个远端 head 的
 `Typecheck, lint, and tests`、`Dependency vulnerability audit`、`Dev services and migration` 三项 CI 均成功。后续仅追加本进度记录，
 仍需以最新 head CI 作为合入证据。
+
+### 2026-08-29 | #173 Query identity、cache policy 与 Zustand 边界本地闭环
+
+**主要不变量与实现落点**：新增 `query-keys.ts`，以唯一 `qk` 工厂覆盖 auth/project/director/outline/rule/chapter/draft/version；
+Rule filter 先过 shared `RuleListFiltersSchema`，省略/undefined 规范为显式 null，Chapter detail 强制显式 boolean mode。新增
+`query-options.ts`，让 Project/Rule/Chapter infinite query 只从 `queryKey + pageParam` 重建请求：三类 page size 固定 20/20/50，
+null filter/cursor 在 HTTP 输入中省略，cursor 不进入 key，filter change 使用新 key 与 null 初始 pageParam。
+
+**policy 与 ownership**：根布局通过 client boundary 挂载每个 browser realm 独立的 `QueryClientProvider`；统一 policy 按资源族设置
+staleTime、所有 cache 使用 5 分钟有界 gc、sha version content 为 immutable，只有 raw fetch `TypeError` 最多 retry 1 次，任意
+`ApiError`/contract/abort 与所有 mutation 均零自动 retry。Rule project-prefix、Chapter detail prefix、version-list exact、draft
+invalidate/remove 与 session clear 均由 `query-cache.ts` 使用 qk 生成；feature 仍拥有业务动作矩阵，不存在 transport 或全局 mutation
+自动 invalidation。`workspace-ui-store.ts` 的 exact shape 只有选择、侧栏、弹窗与 tab UI 数据及 actions，未复制服务端实体。
+
+**反例与本地证据**：新增编译期反例守住缺失 `includeContent`、tenant filter、可变 key 与 Zustand Chapter 镜像；production source
+guard 拒绝 `queryKey: [...]` 旁路。定向 4 files / 20 tests 验证全部 key golden、Rule 四组合/跨项目隔离、非法 filter 零 fetch、真实
+infinite pageParams、filter change 零旧 rows、Rule/Chapter prefix、metadata refetch 不清正文、version content 不随 list 失效、draft
+revert 保留字节、remove/logout clear、query/mutation 调用计数与 UI store reset。根测试首次直接引用 Web 的 React Query 依赖时被 pnpm
+strict resolution 拒绝，改为在根 devDependencies 显式登记同版本无 React `@tanstack/query-core`，未依赖幽灵 hoist。当前已通过
+`pnpm typecheck`、上述定向 Vitest 与全仓 ESLint；完整 `pnpm verify` 首次按已知 ENV-12 在 sandbox 的 `check:nul` 遇到
+`spawnSync git EPERM`，随后在授权环境原命令全绿：63 files passed、1 skipped，701 tests passed、1 skipped，docs/NUL/Prettier/
+TypeScript/ESLint 均通过。Next 16.3.2 production build 完成静态 prerender。提交、PR 与 CI 仍待用户明确授权。

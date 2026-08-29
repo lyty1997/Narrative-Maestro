@@ -1047,7 +1047,10 @@ generation、保存可恢复 L1、清敏感内存；auth/me 条件提交 settled
 | **服务端状态**（Server State）：真相源在服务端 | 章节内容、大纲树、图谱节点、审核报告、用户配置 | **React Query / TanStack Query**——自动缓存 + stale-while-revalidate + 错误重试 + 乐观更新 + 失败回滚 |
 | **UI 状态**（Client State）：真相源在前端 | 当前选中章节 ID、弹窗开关、表单未保存内容、过滤器、tab 切换 | **Zustand**（轻量）——不存服务端实体，避免缓存失效复杂度 |
 
-每个服务端实体一个 query key（如 `['chapter', id]` / `['outlines', projectId]`）；写操作走 React Query 的 `useMutation` 内置乐观更新 / 回滚；revision 字段随 cache item 一起存储，PATCH 时带上。**禁止**把服务端实体存到 Zustand store——会重复造缓存失效轮子。
+所有服务端查询只能使用统一 query-key 工厂；完整 key 必须包含每个会改变返回集合或响应形状的输入（例如 Chapter detail 的
+`include_content`），cursor 只进入 infinite-query `pageParam`。写操作使用 `useMutation`，但是否 optimistic、未知结果如何对账及命中
+哪个 invalidation prefix 均由对应 feature 契约显式决定，不存在全局乐观更新。revision 随 query cache item 读取并在对应 PATCH
+发送，**禁止**把服务端实体存到 Zustand store——否则会形成第二份无法可靠失效的缓存。
 
 列表 key 必须包含所有会改变返回集合的业务 filter。M1 Rule list 规范为
 `[rules,list,projectId,{chapter_number:number|null,volume_id:UUID|null}]`；cursor 只属于 infinite-query pageParam，固定 page size 20
