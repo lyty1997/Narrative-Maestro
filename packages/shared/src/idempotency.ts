@@ -1,0 +1,30 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：定义 PostgreSQL 持久幂等操作的传输无关共享 ABI。
+ */
+
+import { z } from "zod";
+
+/**
+ * 当前应用允许写入 idempotency_keys.operation_type 的精确语义闭集。
+ * PostgreSQL 只约束 text 的长度与 key scope 文法；新增持久幂等操作必须先在这里登记。
+ */
+export const OPERATION_TYPES = [
+  "project.create",
+  "chapter.create",
+  "chapter.draft.discard",
+  "chapter.publish",
+  "chapter.revert",
+  "chapter.generate",
+  "chapter.review",
+  "chapter.review.decision.create",
+  "director.message.create",
+  "project.stage.advance",
+  "outline.create",
+  "outline.delete",
+  "rule.create"
+] as const;
+
+export const OperationTypeSchema = z.enum(OPERATION_TYPES);
+export type OperationType = z.infer<typeof OperationTypeSchema>;
