@@ -257,7 +257,7 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   描述：接 Auth.js/NextAuth Drizzle Adapter 与 dev-only Credentials Provider；本项目不接第三方 OAuth，不自研注册、密码 hash、邮箱验证、找回密码或 session 生命周期。Auth boundary 在每次解析 session 后调用 `ensureDefaultTenant(user)`，并把 session user 映射为 `TenantContext`。
   📌 方案甲调整（2026-06-09）：动手前发现「NextAuth Credentials + 数据库 session」不成立（Credentials 强制 JWT、写不了 `sessions` 表）+ `next-auth@4` 与 `@auth/drizzle-adapter@1`(v5) 版本错配 + 与 Next16 不搭。决议 **M1 不跑 NextAuth 运行时，改后端自管 session**（读 cookie→查 `sessions` 表→`ensureDefaultTenant`→`TenantContext`；dev-login 写 session 行）。用上 migration 已建的 `sessions` 表，真相源见 `backend/api/m1-api-contract.md §1.3a`；NextAuth/OAuth 留 Phase 2（表+cookie 保持兼容可平滑替换）。
   依赖：M1.A.05 / M1.A.06
-  DoD：dev credentials 只在非生产环境可用，生产检测到开启必须启动失败；真实 session cookie 登录 / 登出可用；`GET /api/v1/auth/me` 返回 user / tenant / features，重复首次登录不会创建重复 tenant；未登录或过期 session 返回 `auth.session_expired`；非 GET / HEAD 写请求缺失或错误 CSRF 返回 `auth.csrf_invalid`；业务 DTO 不接受前端伪造的 `tenant_id` / `user_id`，跨租户资源按 404 处理；集成测试覆盖未登录、session 过期、重复登录幂等、CSRF 失败和伪造 tenant。
+  DoD：dev credentials 只在非生产环境可用，生产检测到开启必须启动失败；真实 session cookie 登录 / 登出可用；`GET /api/v1/auth/me` 返回 user / tenant / features；无效/过期 session 可重新登录，已有有效 session 的 dev-login 固定 409 且不新建 session/改 cookie，默认 tenant 仍幂等；未登录或过期 session 返回 `auth.session_expired`；非 GET / HEAD 写请求缺失或错误 CSRF 返回 `auth.csrf_invalid`；业务 DTO 不接受前端伪造的 `tenant_id` / `user_id`，跨租户资源按 404 处理；集成测试覆盖未登录、session 过期、登录态热切换拒绝、CSRF 失败和伪造 tenant。
   风险：正式生产登录 provider 后移；M1 只用 dev-only credentials 打通真实 cookie / CSRF / tenant 边界。
 
 - [ ] **M1.A.08** Project / Chapter HTTP API（3 PD）
@@ -373,9 +373,9 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   风险：Rule list key 已冻结为 project + canonical chapter/volume filters，cursor 只走 pageParam、固定 limit=20；未来开放可变 limit 时必须同步进入 key。完整 `TranslationKey` / locale UI 与安全专题 #189 后移且不阻塞 #158；Web 生产部署仍不在本任务，代理失败不得用直连/CORS 兜底。
 
 - [ ] **M1.C.03** Auth / Projects（原 2 PD，待 #161 子树逐叶重估）
-  描述：#161 已转父 tracker：#232 dev auth session epoch/route guard/cache isolation、#233 Project cursor list、#234 same-key create/unknown settlement、#235 Projects Hub。M1 create UI 只有 title/template/guidance/auto_advance；model/style 不是 Create DTO，monthly cost 省略用服务端默认；Project PATCH/delete/restore 不在 M1 Hub，Settings/Danger Zone 后续归 #180。
+  描述：#161 已转父 tracker：#232 dev auth 单账号 session epoch/route guard/跨 tab `auth_epoch` + Web Locks/cache isolation、#233 Project cursor list、#234 same-key create/unknown settlement、#235 Projects Hub。M1 create UI 只有 title/template/guidance/auto_advance；model/style 不是 Create DTO，monthly cost 省略用服务端默认；Project PATCH/delete/restore 不在 M1 Hub，Settings/Danger Zone 后续归 #180。
   依赖：`#173/#191 → #232`、`#18/#173 → #233/#234`、`#232–#234/#191 → #235 → #160`；#161 不保留宽 blocked-by。
-  DoD：anonymous/login/authenticated/logout/expired 与 login/logout unknown 状态机成立；auth/me 后才建立 epoch，切 epoch 清全部内存 Query/Zustand/L2，next 只接受站内 path。Project 空态/20 条 cursor pages、五模板四字段 create、same-key unknown/processing/Gitea 与 title/template known failure 成立；零 optimistic row，只有精确 success/replay ID 跳 inspiration；无 status filter、advanced create 字段或 delete UI。
+  DoD：anonymous/login/authenticated/logout/expired 与 login/logout unknown 状态机成立；不支持登录态热切换，有效 session 的 409 只 auth/me；login/logout fetch 前推进 transitioning `auth_epoch`，transition-owner exclusive → 写 marker/abort → cookie-barrier exclusive 的双锁顺序保证旧 CSRF load 收敛、无死锁且跨 tab 单 owner，双 tab 旧 generation 即时遮罩/abort/checkpoint L1/清 Query/Zustand/L2、settled 后才 reload，休眠恢复补检且旧请求零 replay/交付；marker/Storage/Locks 故障 fail closed，auth/me 后才开放新 epoch，next 只接受站内 path。Project 空态/20 条 cursor pages、五模板四字段 create、same-key unknown/processing/Gitea 与 title/template known failure 成立；零 optimistic row，只有精确 success/replay ID 跳 inspiration；无 status filter、advanced create 字段或 delete UI。
   风险：dev login 不是幂等 create，unknown 必须先 auth/me 而非盲重发；logout unknown 不得重新显示缓存应用。L1 草稿不在 logout 无条件删除，仍由版本围栏保护；生产认证与 session/token 安全专题继续由 #189 设计。
 
 - [ ] **M1.C.04** 项目工作台外壳（2 PD）

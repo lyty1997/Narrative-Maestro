@@ -189,12 +189,32 @@ interface OperationIdentity extends RequestContext {
 
 1. 第一次写操作前调用 `GET /api/auth/csrf`。
 2. token 只存在内存，不写 localStorage / IndexedDB。
-3. 收到 `auth.csrf_invalid` 时清空缓存，自动重新取一次 token 并重试一次同一写请求。
+3. 收到 `auth.csrf_invalid` 时先确认调用捕获的内存 generation 与持久 `auth_epoch` 都未变化；只有稳定同 epoch 才清缓存、重新取
+   一次 token 并重试同一写请求。epoch 已变化则直接本地取消，绝不 refresh/replay。
 4. 第二次仍失败则把 `ApiError` 抛给页面层显示。
-5. 成功登录和 logout 都清空旧内存 token；新登录 epoch 再按第 1 步读取服务端已经轮换的 token。
+5. login/logout **发请求前**把 `localStorage` 的 `nm.auth_epoch` 写为新的 `transitioning` marker，与当前内存 generation 一起推进，清空旧 token，并 abort 旧
+   generation 的 CSRF load 与除 `/api/auth/*` lifecycle 外的在途请求；新登录 epoch 再按第 1 步读取服务端已经轮换的 token。
 
 第 3 步是 client 唯一透明 replay：重放必须复用相同 body、trace 与已有 Idempotency-Key。后端在 CSRF 失败时尚未进入 parse /
 service / 幂等保护区，因此这不是通用 mutation retry 的例外入口；网络错误、timeout 或结果未知不能借此分支自动重放。
+CSRF cache、共享中的 loader 与所有非 auth-lifecycle transport continuation 都必须持有同一 generation lease，并在每个异步
+边界后同时校验内存 generation 与持久 `nm.auth_epoch`；marker 是 strict union：
+`{ version:1, epoch_id:UUIDv7, phase:'settled' } | { version:1, epoch_id:UUIDv7, phase:'transitioning', kind:'login'|'logout' }`，
+settled 禁止 kind、transitioning 必带 kind，且不保存 session/CSRF、用户、tenant 或正文。只有 auth/me 对账完成且 storage 中仍是同一 `epoch_id`，发起方
+才可把 phase 从 transitioning 改为 settled，旧 transition 的迟到完成不得覆盖新 marker。同源其他 tab 写入后由 `storage` 事件即时
+失效当前页；非 owner tab 在 transitioning 期间持续遮罩且不 reload/auth-me，owner 只能持动态 capability 走精确 lifecycle/auth-me
+控制面，settled 后其他 tab 才 reload；休眠页在 `focus/pageshow` 与 continuation 回来时
+补检。generation 变化或 phase 非 settled 时，旧
+load 不得回写 cache，旧请求不得刷新 / replay，GET/SSE 也不得把迟到数据交付给新页面状态。
+该路径以本地
+`CsrfSessionEpochChangedError` 收敛，不伪装成后端 `ApiError`。
+
+`src/api/auth-epoch.ts` 是 marker、generation、AbortSignal、admission 与 transition ownership 的唯一 owner；`csrf.ts` 只消费 lease。
+同源两把 Web Lock 固定顺序：`nm.auth_epoch.transition.v1` 由 login/logout 全程 exclusive 持有以保证跨 tab 单 owner；owner 先写
+transitioning marker/abort 旧 lease，再对 `nm.auth_epoch.cookie.v1` 取 exclusive barrier，等待持该锁 shared 模式的 CSRF cookie load
+真实 settle 后，才执行 lifecycle + auth/me reconcile。不能先等 cookie lock 再写 marker，否则旧 loader 无法收到 abort 而死锁。普通 GET/SSE 不持长锁，只受 marker/signal
+fence，避免 logout 被长流卡死。Storage/Web Locks 不可用、marker 缺失（非首次初始化）或损坏时 fail closed；BroadcastChannel 可选，
+只作低延迟唤醒，正确性来自 storage 回读。外部 settled marker 也不能被旧页面静默采纳为新 lease，必须走 stale/reload。
 
 ### 5.3 错误对象
 
@@ -208,10 +228,13 @@ interface ApiError extends Error {
   requestId: string;
   traceId: string;
   current?: unknown;
+  blockedTerms?: readonly ContentSafetyBlockedTerm[];
 }
 ```
 
 页面层只按 `errorCode` 查 `src/api/errors.ts` 的 zh-CN 常量；API 层、data hook 和 service hook 不拼用户可见中文。
+`blockedTerms` 只在 `content_safety.blocked / content_safety.revert_blocked` 存在，必须取专用 shared schema 校验后的
+`blocked_terms`，供编辑器高亮与定位；不得塞回只允许标量的 `params`，也不得在校验后丢弃。
 
 ---
 
@@ -339,7 +362,8 @@ Zustand 只存 UI 状态：当前侧栏折叠、当前打开的弹窗、当前�
 | 错误码 | 前端处理 |
 |---|---|
 | `auth.session_expired` | 清 query cache 中的 auth 状态，跳登录页；保留 `next`。 |
-| `auth.csrf_invalid` | API client 自动刷新 CSRF 并重试一次；仍失败则显示错误。 |
+| `auth.session_already_active` | 只交 Auth feature 调一次 `auth/me` 恢复已有 session；不进通用 409 conflict UI，不重复 POST credentials。 |
+| `auth.csrf_invalid` | 仅持久 `auth_epoch` settled 且与请求 lease 相同时自动刷新 CSRF 并重试一次；epoch 变化则本地取消。 |
 | `request.validation_failed` | 表单字段能定位则 inline；不能定位则页面顶部错误。 |
 | `request.invalid_cursor` | 停止自动翻页，显示“列表状态已失效，请刷新”。 |
 | `*.not_found` | 对路由资源显示 404；对嵌套资源显示局部空态。 |
@@ -465,7 +489,19 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
 
 - `/login` 只显示 dev credentials 登录表单。
 - Auth feature 把 `/`、`/login`、AuthGate、dev login、logout 与 `auth.session_expired` 统一为 session epoch 状态机；
-  同一时刻最多一个 login/logout transition。页面和业务 query 只能在 `auth/me` 已确认当前 user + tenant 后渲染，不解析 cookie。
+  同一 origin 同时只允许一个账号，同一时刻最多一个跨 tab login/logout transition。页面和业务 query 只能在 `auth/me` 已确认当前
+  user + tenant 后渲染，不解析 cookie。
+- M1 不支持登录态账号热切换：已认证访问 `/login` 直接回当前应用；过期表单或直接调用 dev-login 若携带有效 session，服务端返回
+  `auth.session_already_active` 且不改 cookie，前端只做一次 `auth/me` 对账。切换账号必须严格执行全局 logout → 所有 tab
+  anonymous/stale_session → 再 login，新账号不得继承旧操作或页面内存。
+- Auth feature 用 `nm.auth_epoch` 持久 marker 协调 tab。每次 login/logout 在 fetch 前写新的 transitioning epoch；本 tab同步失效，其他 tab 的
+  `storage` handler 立即遮住旧 UI、关闭业务 admission、abort 请求/SSE/CSRF、先 checkpoint 可恢复 L1，再清 Query/Zustand/内存 L2
+  与 token，但在 marker settled 前不 reload 成旧 cookie 对应页面。发起方完成 auth/me 后以 epoch_id 条件提交 settled，其他 tab 才
+  reload；login owner/结果 unknown 可用 auth/me 收敛实际登录态，logout unknown 保持 transitioning/logout_pending，仅允许继续退出。
+  `storage` 事件不承担唯一正确性：所有 transport continuation、`focus`、`pageshow` 都回读 marker。
+- transition 在同源 transition lock 的 exclusive ownership 内覆盖 cookie barrier、lifecycle fetch 与 auth/me；login unknown 可在同 transition 内对账后 settled，
+  logout unknown 保留 kind=logout 的 transitioning marker，只能持相同 epoch ownership 继续退出。owner 崩溃后的页面不得自行改写
+  settled：login 可显式 auth/me 恢复，logout 只提供“继续退出”。并发 transition 的败方必须在任何 auth HTTP 前 fail closed。
 - 登录 POST 成功或网络结果未知时都不能直接把表单响应当成应用登录态：先清旧内存 CSRF token，再调用
   `GET /api/v1/auth/me` 对账。读到有效 user/tenant 才建立新 epoch并跳 `next` 或 `/projects`；401 则回到可重试表单，
   不盲目再次 POST credentials 生成额外 session。明确凭证/provider 失败不得清除另一个仍有效 epoch 的缓存或伪造跳转。
@@ -673,7 +709,9 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
 M1.C.* 完成时至少覆盖：
 
 - API client 单测：endpoint policy 的 JSON/SSE、CSRF 与 required/forbidden idempotency 组合；成功/错误 envelope；CSRF 原样重放
-  恰一次；普通网络失败只发一次；key/trace 复用；禁止 body 带 `tenant_id` / `user_id`。
+  恰一次；session generation 切换会取消 pending load、阻断旧请求 refresh/replay/迟到交付；普通网络失败只发一次；key/trace
+  复用；禁止 body 带 `tenant_id` / `user_id`；两种 content-safety 错误保留已验证 `blockedTerms`，缺失 / 非法 / 非安全码夹带
+  均 fail loud；浏览器 helper 的类型与运行时都拒绝 server-derived `chapter.review` key。
 - 通用状态映射单测：project / chapter / draft 基础枚举与错误文案都有保守 fallback；Writer / AutoReview / Revert 的业务动作矩阵
   分别由消费 feature 验收，不让通用基元抢其状态所有权。
 - Query key / policy 单测：所有 key 由工厂生成，包含 project / chapter / chapterDraft 维度，不包含 tenant；Rule 四种 filter 组合
@@ -705,7 +743,10 @@ M1.C.* 完成时至少覆盖：
 - Author-intent 测试：六类 kind、Rule revision/reload-only、跨项目 outline/重复 ID/越界反例、basis 改变强制重审、冻结 snapshot
   在后续 Rule PATCH 后不漂移；Reviewer 不以“旧 Outline 未出现”单因子判错，但硬冲突仍可报告。
 - Auth/session 测试：root/login/AuthGate 的 anonymous/authenticated/expired；login unknown 先 auth/me、不重复 POST；logout unknown
-  保持阻塞且可幂等继续；epoch 切换清全部内存 query/Zustand/L2；非法 external/protocol-relative `next` 只回退 `/projects`。
+  保持阻塞且可幂等继续；有效 session 的 dev-login 409 且零 cookie/session 变化；双 realm 的 transition-start、`storage` 即时失效、
+  错过事件后 focus/pageshow 补检、旧 CSRF/write/GET/SSE 零 replay/交付；epoch 切换先 checkpoint L1 再清全部内存
+  query/Zustand/L2；shared/exclusive Web Lock 顺序、并发 transition 单 owner、marker 损坏/Storage/Locks 不可用 fail closed、dispose
+  零 listener/channel/lock 残留；非法 external/protocol-relative `next` 只回退 `/projects`。
 - Projects 测试：20 条 cursor pages、空态/load-more、五模板与四字段 create；double-click/unknown/Gitea same-key，
   title/template known failure 后新操作；零 optimistic row、成功精确 ID 跳转；无 status filter、advanced create 字段或 delete UI。
 - Chapters 基座测试：50 条 cursor pages、无 status/volume filter；默认卷/可选 Rule assertion、same-key create/number conflict、

@@ -5,10 +5,12 @@
  */
 
 import { createUuidV7, OperationTypeSchema } from "@narrative-maestro/shared";
-import type { OperationType as SharedOperationType } from "@narrative-maestro/shared";
 import { z } from "zod";
 
 const UUID_V7_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
+const BrowserGeneratedOperationTypeSchema = OperationTypeSchema.exclude(["chapter.review"]);
+
+export type BrowserGeneratedOperationType = z.infer<typeof BrowserGeneratedOperationTypeSchema>;
 
 export const IdempotencyKeySchema = z
   .string()
@@ -17,7 +19,7 @@ export const IdempotencyKeySchema = z
     const separatorIndex = key.indexOf(":");
     const scope = separatorIndex < 0 ? "" : key.slice(0, separatorIndex);
     const operationId = separatorIndex < 0 ? "" : key.slice(separatorIndex + 1);
-    if (!OperationTypeSchema.safeParse(scope).success || !UUID_V7_PATTERN.test(operationId)) {
+    if (!BrowserGeneratedOperationTypeSchema.safeParse(scope).success || !UUID_V7_PATTERN.test(operationId)) {
       context.addIssue({
         code: "custom",
         message: "Idempotency-Key 必须形如 <OperationType>:<uuidv7>"
@@ -28,9 +30,9 @@ export const IdempotencyKeySchema = z
 
 export type IdempotencyKey = z.infer<typeof IdempotencyKeySchema>;
 
-/** scope 类型直接消费 shared ABI；运行时仍校验，防止非 TypeScript 调用绕过闭集。 */
-export function createIdempotencyKey(scope: SharedOperationType): IdempotencyKey {
-  const operationType = OperationTypeSchema.parse(scope);
+/** scope 从 shared ABI 派生，并排除只能由后端事件身份生成的 chapter.review。 */
+export function createIdempotencyKey(scope: BrowserGeneratedOperationType): IdempotencyKey {
+  const operationType = BrowserGeneratedOperationTypeSchema.parse(scope);
   return IdempotencyKeySchema.parse(`${operationType}:${createUuidV7()}`);
 }
 

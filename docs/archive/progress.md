@@ -4823,3 +4823,79 @@ JSON success/error、method/body/cookie/trace/key/content negotiation、渐进 S
 57 files passed、1 file skipped，645 tests passed、1 test skipped；第一次全量发现 Web inline type import 触发 #192 单源扫描，改为
 shared 根包 type-only alias 后 23 项交叉回归与全量均绿。目标分支 CI 尚未产生，因此 #164 保持 open，待提交、PR 与 CI 成功后补充
 关闭证据。
+
+### 2026-08-29 | Web transport review 复核、同 realm 修复与跨 tab 门禁
+
+**真实性与历史判断**：四条 review 均为真实缺陷，精确 Web 代码都由 `96fcec8` 首次引入，尚不存在“同一行反复修补后回归”。
+但 CSRF 属于概念复发：服务端曾以 `b7cd7e2` 收口并发 token 签发、以 `9ecdee3` 绑定 login/logout epoch，浏览器仍把异步共享资源
+建模成无版本标量；内容安全则是跨真相源漂移，后端/shared 已增加顶层 `blocked_terms` 专用封套，旧 frontend `ApiError` 与验收
+矩阵未同步，transport 最终形成“专用 schema 校验后丢字段”。`chapter.review` 是把服务端完整持久 ABI 误当浏览器可生成集合；
+`next-env.d.ts` 曾随脚手架删除/恢复，本次按 Next 指南取消跟踪时只完成一半，漏掉 ignore。
+
+**已实现修复**：CSRF cache 改为 generation-scoped coordinator，同代 loader single-flight；waiter 同时监听调用方与 epoch signal，
+最后一个 waiter 离开会 abort 独立 load controller，已 abandoned 的迟到 loader 不能再写 cache。login epoch reset 会递增 generation、
+清 cache 并立即收敛旧 load；除 `/api/auth/*` lifecycle 外的 JSON/SSE 读写、错误解析、唯一 replay 与成功 body 交付均检查同一 lease，
+auth 豁免只按 canonical pathname 分类，raw pathname 依赖 dot-segment 规范化的别名直接 fail loud。旧 continuation 统一以本地
+`CsrfSessionEpochChangedError` 收敛。`ApiError.blockedTerms` 只接收 shared 专用 schema 的已验证 data；浏览器
+幂等 schema/type 从 shared ABI 派生并排除 server-derived `chapter.review`，同时保留 `chapter.review.decision.create`；根 ignore 精确覆盖
+`/apps/web/next-env.d.ts`。
+
+**尚待确认的跨 tab 根因**：当前 generation 仍是 browser realm 本地状态，而同 origin 多 tab 共享 HttpOnly session/CSRF cookie。
+若另一 tab 完成 login/logout 但本 tab 未同步 epoch，旧 mutation 仍可能先收到 `auth.csrf_invalid`、再取得新用户 token 并按既有契约
+透明 replay；迟到 `/api/auth/csrf` 响应还涉及 `Set-Cookie` 顺序。彻底关闭需要 #232 Auth 状态机新增“cookie-changing transition 前
+禁写并广播/持久化跨 tab generation”以及“replay 前对账 captured user/tenant”中的明确组合；这会改变跨 tab 状态机与认证接口所有权，
+本轮不擅自选案，列为 Auth feature 接入前的安全设计门禁。
+
+**回归与门禁**：新增 CSRF stale loader/cache、同代 single-flight、单/全部 waiter 取消、loader 失败重试、pending load/write/body、
+csrf-none GET/SSE epoch race，以及 content-safety 两码 JSON/SSE 保真与 malformed fail-closed、review key 编译期/运行时反例。定向
+3 files / 44 tests 全绿；完整
+`pnpm verify` 首次按已知 ENV-12 在 sandbox 的 `check:nul` 遇到 `spawnSync git EPERM`，随后在允许读取 Git 索引的环境原命令全绿：
+58 files passed、1 skipped，664 tests passed、1 skipped，文档引用、裸 NUL、Prettier、TypeScript、ESLint 均通过。
+
+### 2026-08-29 | Auth 单账号跨 tab epoch 方案确认与 transport 基座闭环
+
+**用户确认与历史覆盖**：用户确认 M1 不支持登录态账号热切换，同一 browser origin 同时只允许一个账号；切换必须全局
+logout → 全部 tab anonymous/stale → 再 login。该决议覆盖上一条“尚待确认”的 replay 前 user/tenant 对账重方案，但不回写历史。
+后端根因可追溯到 `2ce24be` 的无条件 startSession 与 `9ecdee3/#92` 的“允许替换、只轮换 CSRF”局部修复：此前已经识别跨 session
+token 风险，却没有禁止有效 session 原地覆盖；本轮改 admission 规则，并同时处理旧 `/csrf` reuse 响应迟到 Set-Cookie 的根因。
+
+**后端与 ABI**：shared 新增普通 409 `auth.session_already_active`（不属于需 `current` 的 ConflictErrorCode）。dev-login 在 provider
+硬门后用既有 `resolveSession` 判定请求 cookie：有效 session 立即 409，零 startSession、零身份泄露、零 cookie 改写；无效/过期
+cookie 仍可登录，多设备独立 session 与 tenant bootstrap 幂等不变。`GET /api/auth/csrf` 仅 mint 分支 Set-Cookie，reuse 只回 body，
+旧 epoch reuse 响应不再能覆盖 login 新 token。
+
+**跨 tab coordinator**：新增 `auth-epoch.ts` strict marker/factory 与 browser platform adapter。marker 固定 settled/transitioning
+discriminated union；Storage 是正确性源，Broadcast 只唤醒，focus/pageshow/每个 continuation 回读，外部 settled 也必须 stale/reload。
+两把 Web Lock 顺序固定为 transition-owner exclusive → 写 marker/abort → cookie-barrier exclusive；CSRF load 只持后者 shared，既等待
+旧 Set-Cookie load 真实收敛，又避免“先等 loader、后 abort”死锁。capability 绑定 login/logout 精确 path、只在持锁 callback 动态有效，
+返回即 revoke；unknown 只能 resume 同 epoch。marker/Storage/Locks 损坏 fail closed，listener 异常隔离，dispose 按 stop-admit → abort /
+notify → await tracked fetch/read/cancel → 关 listener/channel/platform 收敛。
+
+**transport 与范围边界**：CSRF cache 改为消费 Auth lease，不再拥有第二套 generation；普通 JSON/GET、错误 body 与已握手 SSE 都由
+同 lease fencing，epoch abort 会 cancel source。通用 requestJson 禁止 auth lifecycle；专用 lifecycle/reconcile 入口只接受 coordinator
+capability，cookie-changing fetch 即使收到 abort 也等待真实 promise settle 后才释放 locks。实际 AuthGate、Query/Zustand/L2 清理、
+编辑器 L1 checkpoint/遮罩/reload consumer 仍由待实现 #232 接线；本轮只交付可验证 substrate，不伪造 UI 已完成。
+
+**验证**：PlantUML 技能闭环编译 architecture 全部 5 图（0 failure）；Web/auth/CSRF 定向与后端生命周期矩阵全绿。真实 Next 16.3.2
+production build 通过；完整 `pnpm verify` 为 59 files passed、1 skipped，681 tests passed、1 skipped。`pnpm test:db` 首次因 sandbox
+禁止连接 127.0.0.1 PostgreSQL/Gitea（EPERM）失败，在允许本地服务访问的环境原命令重跑后 20 files / 300 tests 全绿。
+
+### 2026-08-29 | #232 前期准备、范围校准与交付门禁
+
+**基线交付**：将四条 transport review 修复与已确认的 auth epoch substrate 固化为 commit `95a13fe`，建立独立分支
+`codex/issue-232-auth-epoch-prep` 并提交 PR #259 到 `dev`，没有直接推写目标分支。PR 正文明确只交付 server 登录守卫、CSRF
+read-or-mint、跨 tab coordinator/browser adapter、双锁/lease/transport fence 与 content-safety/idempotency/Next 生命周期修复；
+AuthGate、页面、Query/Zustand/L2 清理、L1 checkpoint、遮罩/reload 仍不伪报完成。
+
+**Issue 校准**：#232 正文改为一个可证伪的 session-epoch isolation 不变量、十行状态收敛表、明确范围/非范围、normal +
+counterexample 与关闭证据。旧“跨 tab BroadcastChannel 非范围”和“login replacement”表述被已确认的单账号设计替换；#161 父
+tracker 同步更新边界与 DAG，跨 tab transport 基座归 PR #259、实际 Auth consumer 归 #232，不再留父子范围冲突。#232 评论归档
+四条 review 根因、PR、依赖核对与开工门槛；准备阶段不实现 UI、不改变 issue 的 OPEN/blocked 状态。
+
+**依赖与开工门槛**：GitHub GraphQL 回读确认 #232 `parent=#161`、`blocked-by=#173/#191`、`blocks=#235`，#161 的四个原生
+子 issue 完整；#173/#191 的唯一前置 #164 已 CLOSED。正式顺序冻结为：PR #259 合入 → #173/#191 完成 → #232 Auth feature
+consumer → #235。#232 不复制临时 QueryClient/cache policy 或 presentation，也不能用前置 substrate 测试替代页面/cache/L1 验收。
+
+**远端证据**：#232/#161 写回后已重新读取，正文与评论完整；PR #259 为 OPEN、MERGEABLE、merge state CLEAN，首个远端 head 的
+`Typecheck, lint, and tests`、`Dependency vulnerability audit`、`Dev services and migration` 三项 CI 均成功。后续仅追加本进度记录，
+仍需以最新 head CI 作为合入证据。

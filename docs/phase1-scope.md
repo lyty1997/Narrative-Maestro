@@ -49,7 +49,7 @@ GitHub：https://github.com/lyty1997
 - ❌ 移动端 native app（PWA 离线已 Phase 1，详见 §5.17）
 - ❌ M1 预埋完整 i18n 框架（先用 zh-CN 常量与稳定错误码；多语言与类型驱动 i18n 验证后再补，详见 §5.19）
 - ❌ Anthropic Claude 接入（Phase 1 仅中文优化模型 DeepSeek / Kimi / GLM；Claude 留 Phase 2 评估）
-- ❌ M1 自研认证 / 支付 / 订阅框架（认证直接接 NextAuth / Auth.js；支付与订阅计费等收费验证后再接）
+- ❌ M1 自研公开注册 / OAuth / 支付 / 订阅框架（M1 只用后端自管 dev session 打通真实 cookie/CSRF；NextAuth/Auth.js OAuth 与收费能力后移）
 
 ### 1.4 业务优先实施原则（2026-05-11 修订）
 
@@ -61,7 +61,7 @@ Phase 1 编码顺序调整为：先把**改动代价最高的业务地基**固�
 - 多租户基础隔离：所有业务表从第一版带 `tenant_id`；业务代码必须显式传 `TenantContext = { tenantId, userId }`。
 
 **第二层：成熟方案直接接**
-- 认证登录用 NextAuth / Auth.js；本项目只维护用户与租户的业务归属，不自研密码、邮箱验证和 session 生命周期。
+- M1 登录只用 Hono `AuthService` + PostgreSQL session 接受环境变量 dev credentials，不自研公开密码、邮箱验证或找回；NextAuth/Auth.js OAuth 留 Phase 2。
 - 支付后续如需接入，微信支付 / 支付宝直接用官方 SDK，不做通用 Payment Gateway 抽象。
 - 订阅计费 Phase 1 不接 Stripe；先用数据库月度 period + reset 逻辑记录配额与成本。
 
@@ -164,7 +164,7 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 - **章节正文**：Gitea（Apache 2.0）每项目一仓库
 - **事件溯源**：EventStore（PG 表 + 按需快照）
 - **多租户隔离**：行级 RLS + ORM Repository 双重防御
-- **鉴权**：NextAuth / Auth.js 负责登录态与 session；项目内租户隔离、作品权限和计量归属由业务表控制
+- **鉴权**：M1 后端自管 dev-only PostgreSQL session；Phase 2 才接 NextAuth/Auth.js OAuth。项目内租户隔离、作品权限和计量归属由业务表控制
 
 ### 4.2 前端
 
@@ -204,7 +204,7 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 
 ### 5.1 用户与租户
 
-- [x] 用户注册 / 登录 / Session：直接接 NextAuth / Auth.js；不自研密码 hash、邮箱验证、session 生命周期
+- [x] M1 dev 登录 / Session：Hono 后端自管 PostgreSQL session，不开放注册或账号热切换；有效 session 不能被 login 覆盖，切换必须全局 logout。NextAuth/Auth.js OAuth 留 Phase 2
 - [x] 多租户行级隔离（tenant_id + RLS + ORM 双重防御）
 - [x] 用量埋点与月度配额桶（`llm_usage_events` 不可变流水 + `quota_monthly_buckets` 可重算聚合，详见 §5.18）
 - [x] 用户中心后移；M1 只保留当前用户 / 当前租户的最小上下文

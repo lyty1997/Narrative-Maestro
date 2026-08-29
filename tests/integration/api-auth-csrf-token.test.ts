@@ -19,7 +19,8 @@
 import { Hono } from "hono";
 import { describe, expect, it } from "vitest";
 
-import type { AuthService, AuthSession } from "@narrative-maestro/core";
+import type { AuthService, AuthSession, TenantRecord, UserRecord } from "@narrative-maestro/core";
+import { CONFLICT_ERROR_CODES, ERROR_HTTP_STATUS } from "@narrative-maestro/shared";
 
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
 import { csrfProtection } from "../../apps/api/src/middleware/csrf.ts";
@@ -42,7 +43,27 @@ const productionConfig = loadAppConfig({ NODE_ENV: "production" });
 interface FakeAuthOptions {
   readonly sessions?: readonly AuthSession[];
   readonly endedTokens?: string[];
+  readonly activeSessionTokens?: readonly string[];
+  readonly startedSessions?: string[];
 }
+
+const ACTIVE_USER: UserRecord = {
+  id: "00000000-0000-7000-8000-000000000001",
+  name: "已登录用户",
+  email: DEV_EMAIL,
+  emailVerified: null,
+  image: null,
+  timezone: "Asia/Shanghai",
+  createdAt: new Date(0),
+  updatedAt: new Date(0)
+};
+const ACTIVE_TENANT: TenantRecord = {
+  id: "00000000-0000-7000-8000-000000000010",
+  name: "已登录工作区",
+  ownerUserId: ACTIVE_USER.id,
+  plan: "free",
+  createdAt: new Date(0)
+};
 
 function createFakeAuthService(options: Readonly<FakeAuthOptions> = {}): AuthService {
   let nextSession = 0;
@@ -51,11 +72,19 @@ function createFakeAuthService(options: Readonly<FakeAuthOptions> = {}): AuthSer
     startSession: () => {
       const session = options.sessions?.[nextSession];
       nextSession += 1;
+      if (session !== undefined) {
+        options.startedSessions?.push(session.sessionToken);
+      }
       return session === undefined
         ? Promise.reject(new Error("stub: unexpected startSession"))
         : Promise.resolve(session);
     },
-    resolveSession: () => Promise.reject(new Error("stub: not used")),
+    resolveSession: (token) =>
+      Promise.resolve(
+        options.activeSessionTokens?.includes(token) === true
+          ? { user: ACTIVE_USER, tenant: ACTIVE_TENANT }
+          : null
+      ),
     endSession: (token) => {
       options.endedTokens?.push(token);
       return Promise.resolve();
@@ -121,7 +150,7 @@ describe("#9 GET /api/auth/csrf 幂等签发", () => {
     expect(body).toMatchObject({ data: { csrf_token: cookieToken } });
   });
 
-  it("携带已有 cookie → 复用同一 token（幂等，不轮换）", async () => {
+  it("携带已有 cookie → 只在 body 复用 token，不重发迟到 Set-Cookie", async () => {
     const app = buildApp();
     const first = await app.request("/api/auth/csrf");
     const token1 = readCsrfCookie(first);
@@ -129,7 +158,7 @@ describe("#9 GET /api/auth/csrf 幂等签发", () => {
     // 第二次带上第一次的 cookie：应原样复用，不生成新 token（模拟第二个 tab / 重复拉取）。
     const second = await app.request("/api/auth/csrf", { headers: { Cookie: `nm.csrf=${token1}` } });
     expect(second.status).toBe(200);
-    expect(readCsrfCookie(second)).toBe(token1);
+    expect(second.headers.getSetCookie()).toHaveLength(0);
     const body: unknown = await second.json();
     expect(body).toMatchObject({ data: { csrf_token: token1 } });
   });
@@ -143,7 +172,7 @@ describe("#9 GET /api/auth/csrf 幂等签发", () => {
 });
 
 describe("#92 CSRF token 绑定登录生命周期", () => {
-  it("成功登录无条件轮换旧 token，并在同一响应下发 session/CSRF cookie", async () => {
+  it("无效旧 session 允许成功登录，并无条件轮换旧 token", async () => {
     const service = createFakeAuthService({ sessions: [authSession("session-a", "user-a")] });
     const res = await loginRequest(buildApp(service), "nm.session=old-session; nm.csrf=csrf-known-by-a");
 
@@ -161,6 +190,25 @@ describe("#92 CSRF token 绑定登录生命周期", () => {
     const body: unknown = await res.json();
     expect(body).toMatchObject({ data: { user_id: "user-a" } });
     expect(JSON.stringify(body)).not.toContain("csrf_token");
+  });
+
+  it("有效 session 存在时拒绝 dev-login 热切换，零 startSession / Set-Cookie", async () => {
+    const startedSessions: string[] = [];
+    const service = createFakeAuthService({
+      sessions: [authSession("must-not-start", "user-b")],
+      activeSessionTokens: ["session-a"],
+      startedSessions
+    });
+    const res = await loginRequest(buildApp(service), "nm.session=session-a; nm.csrf=csrf-known-by-a");
+
+    expect(res.status).toBe(409);
+    const body: unknown = await res.json();
+    expect(body).toMatchObject({ error_code: "auth.session_already_active", params: {} });
+    expect(JSON.stringify(body)).not.toContain("current");
+    expect(startedSessions).toEqual([]);
+    expect(res.headers.getSetCookie()).toHaveLength(0);
+    expect(ERROR_HTTP_STATUS["auth.session_already_active"]).toBe(409);
+    expect(CONFLICT_ERROR_CODES).not.toContain("auth.session_already_active");
   });
 
   it("失败登录不改变已有 session/CSRF cookie", async () => {
@@ -248,7 +296,8 @@ describe("#92 CSRF token 绑定登录生命周期", () => {
 
     const readBack = await app.request("/api/auth/csrf", { headers: { Cookie: `nm.csrf=${csrfB}` } });
     expect(readBack.status).toBe(200);
-    expect(readCsrfCookie(readBack)).toBe(csrfB);
+    expect(readBack.headers.getSetCookie()).toHaveLength(0);
+    expect(await readBack.json()).toMatchObject({ data: { csrf_token: csrfB } });
 
     const oldTokenWrite = await app.request("/api/v1/write-probe", {
       method: "POST",

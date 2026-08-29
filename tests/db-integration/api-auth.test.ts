@@ -9,9 +9,9 @@
  * dev-login → 下发 cookie → /api/v1/auth/me（auth-boundary 验 session + ensureDefaultTenant）。
  * 需 docker PG + db:migrate + db:roles；用 `pnpm test:db` 跑。
  *
- * 覆盖：① 未登录 → 401 ② 登录→两枚 cookie→/auth/me 返回 user/tenant/features ③ 重复登录 tenant 幂等
- *      ④ 凭证错误 → 401 且不改 cookie ⑤ 夹带未知字段（伪造 tenant_id）→ 400
- *      ⑥ logout 后旧 session 失效，并同时过期 session/CSRF cookie（#92）。
+ * 覆盖：① 未登录 → 401 ② 登录→两枚 cookie→/auth/me 返回 user/tenant/features ③ 独立客户端 tenant 幂等
+ *      ④ 有效 session 拒绝热切换且不改 cookie ⑤ 凭证错误 → 401 且不改 cookie
+ *      ⑥ 夹带未知字段（伪造 tenant_id）→ 400 ⑦ logout 后旧 session 失效并双清 cookie（#92）。
  */
 import type { Hono } from "hono";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -132,10 +132,27 @@ describe("A.07甲 auth HTTP 全流程 真 PG", () => {
     });
   });
 
-  it("重复 dev-login：默认 tenant 幂等（同 tenant.id）", async () => {
+  it("独立客户端登录同一 dev 账号：默认 tenant 幂等（同 tenant.id）", async () => {
     const id1 = await meTenantId((await devLogin()).session);
     const id2 = await meTenantId((await devLogin()).session);
     expect(id1).toBe(id2);
+  });
+
+  it("有效 session 携回 dev-login → 409 且不改 cookie，原 session 继续有效", async () => {
+    const cookies = await devLogin();
+    const res = await app.request("/api/auth/dev-login", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        Cookie: `${cookies.session}; ${cookies.csrf}`
+      },
+      body: JSON.stringify({ email: DEV_EMAIL, password: DEV_PASSWORD })
+    });
+
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ error_code: "auth.session_already_active", params: {} });
+    expect(res.headers.getSetCookie()).toHaveLength(0);
+    expect((await app.request("/api/v1/auth/me", { headers: { Cookie: cookies.session } })).status).toBe(200);
   });
 
   it("dev-login 凭证错误 → 401", async () => {

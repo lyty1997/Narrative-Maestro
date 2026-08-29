@@ -96,7 +96,7 @@ Phase 1 的核心目标是：
 
 系统自上而下分为四层：前端交互层、API 网关层、Agent 编排与核心服务层、数据层。前端只通过 REST 与 WebSocket 与后端对话；API 网关是所有入站请求的单一入口，承担鉴权、限流与会话、多租户上下文注入；Agent 编排层只包含业务角色，不直接落盘；所有持久化、模型接入、图谱访问、上下文装配、版本与事件溯源都收敛到核心服务层，由它统一与数据层交互。这样的分层让"业务角色"与"基础设施"解耦，Agent 侧换模型、换实现不影响数据一致性与版本能力。
 
-**SaaS 形态的多租户隔离**：所有业务表带 `tenant_id UUID NOT NULL` 字段，启用 PostgreSQL Row-Level Security (RLS)；每个 request 先由 NextAuth / Auth.js 确认登录态，再由业务层解析 `TenantContext = { tenantId, userId }` 并在 Repository 事务边界设置 `app.tenant_id` / `app.user_id`。**双重防御**：数据库层 RLS（硬约束）+ Repository 层强制注入 tenant_id（业务层显式约束）。即使代码 bug 漏写 filter，PG 也会兜底。
+**SaaS 形态的多租户隔离**：所有业务表带 `tenant_id UUID NOT NULL` 字段，启用 PostgreSQL Row-Level Security (RLS)；M1 每个 request 先由 Hono `auth-boundary` 调后端 `AuthService` 校验 PostgreSQL session，Phase 2 再替换为 NextAuth/Auth.js OAuth，随后统一解析 `TenantContext = { tenantId, userId }` 并在 Repository 事务边界设置 `app.tenant_id` / `app.user_id`。**双重防御**：数据库层 RLS（硬约束）+ Repository 层强制注入 tenant_id（业务层显式约束）。即使代码 bug 漏写 filter，PG 也会兜底。
 
 数据层采用 **PostgreSQL + Apache AGE + Valkey + Git 仓库（Gitea）**的组合：PostgreSQL 承担关系、文档（JSONB）与图（AGE 扩展）三种形态的持久化，是唯一的单主数据库；Valkey 作为缓存；每个项目的章节正文则落在 Gitea 服务的独立 git 仓库里，与 PostgreSQL 通过 `git_ref`（commit SHA）对齐。该组合的许可全部商业友好（PostgreSQL License / Apache 2.0 / BSD-3 / Gitea Apache 2.0），SaaS 与自托管两条路径都打开，同时单主库显著简化了运维与跨实体事务。
 
@@ -115,7 +115,7 @@ package "用户浏览器" as Browser {
 }
 
 package "Hono 后端 (TypeScript)" as Backend {
-  [API Gateway\nNextAuth Session / Rate Limit\n+ tenant_id 注入] as Gateway
+  [API Gateway\n后端自管 Session / Rate Limit\n+ tenant_id 注入] as Gateway
 
   package "核心 Agent (4)" as CoreAgents {
     [Director]
@@ -135,7 +135,7 @@ package "Hono 后端 (TypeScript)" as Backend {
   }
 
   package "核心服务层" as CoreServices {
-    [Auth Adapter\n(NextAuth / Auth.js)] as Auth
+    [Auth Service\n(Hono + PostgreSQL session)] as Auth
     [Tenant Service\n(多租户 + RLS 上下文)] as Tenant
     [Extension Registry\n(可插拔 Agent 注册)] as ExtReg
     [Project Service]
@@ -254,7 +254,7 @@ Phase 1 不引入不成熟的 TypeScript LLM SDK，也不把 LiteLLM Proxy 作�
 
 | 服务 | 职责 |
 |------|------|
-| **Auth Adapter** | 接入 NextAuth / Auth.js，负责登录态与 session 生命周期；本项目不自研密码、邮箱验证和 session 管理，只维护用户与租户的业务归属 |
+| **Auth Service** | M1 由 Hono + PostgreSQL 自管 dev-only session、cookie/CSRF 与 tenant bootstrap；不自研公开密码注册/邮箱验证，Phase 2 接 NextAuth/Auth.js OAuth |
 | **Tenant Service** | 多租户隔离的核心载体：每 request 注入 `app.tenant_id` PG session 变量，配合 PostgreSQL Row-Level Security policy 实现行级隔离；ORM Repository 层强制注入 tenant_id 作为业务层防御 |
 | **Extension Registry** | 可插拔扩展 Agent 的注册中心：定义 `pre_draft` / `post_draft` / `pre_review` / `post_approval` / `pre_export` 等扩展点；用户在项目设置里注册 / 启用 / 配置扩展 Agent；Phase 1 仅 Stylist 注册到 `post_draft`。失败兜底分两层（F1 走 Gateway 五层兜底 / F2 收紧重试 1 次后降级原始输入）+ 项目级熔断器（连续 3 次失败禁用），详见 `docs/backend/agents/stylist-spec.md §2.7` |
 | **Project Service** | 管理项目状态、阶段推进、项目配置与基础元数据 |
@@ -1032,6 +1032,12 @@ Phase 1 锁定一组前后端状态同步约定，覆盖（1）状态分层与�
 API URL 作为代理失败兜底。直接编码契约见 `frontend/m1-frontend-contract.md §5 / §9`，部署边界见
 `cross-cutting/deployment-and-operations.md §5`。
 
+**M1 单账号 / 跨 tab 会话边界**：同一 browser origin 可开多 tab，但同时只允许一个登录账号；有效 session 不能被 dev-login
+原地覆盖，切换账号必须先全局 logout。login/logout 发请求前把不透明 `auth_epoch` 置 transitioning，所有 tab 立即停止旧
+generation、保存可恢复 L1、清敏感内存；auth/me 条件提交 settled 后其它 tab 才 reload，旧请求不得 refresh/replay 或交付迟到
+结果。后端 409 守卫与前端 marker/state machine 的直接契约分别见
+`backend/api/m1-api-contract.md §1.3a / §7.1`、`frontend/m1-frontend-contract.md §5.2 / §10.1`。
+
 #### 10.8.1 状态分层
 
 前端状态分两类，分别用专门工具：
@@ -1286,6 +1292,7 @@ M1 持久幂等的 `OperationType` 闭集不再由某个业务纵切“先触碰
 - `concurrency-w-plus.md` — W+ 并发方案（4 张表 revision 行级乐观锁 + git fast-forward）
 - `content-safety.md` — 4 层内容合规防御（L1-L4）+ ContentSafetyService（Aho-Corasick）
 - `quota-billing.md` — 计量与限额（4 类 token 系数 / 4 类配额 / 内测期占位）
+- `security-boundary.md` — 认证/session/CSRF/cookie、单账号跨 tab epoch 与网络信任边界
 - `git-governance.md` — Gitea 治理（lifecycle / commit / tag / 备份 RPO 24h / RTO 4h）
 - `i18n-and-error-codes.md` — i18n 类型驱动 + 全栈错误码契约（堵住业务/API 层 + 后端 detail 两个架构裂缝）
 

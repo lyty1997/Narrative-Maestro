@@ -10,13 +10,21 @@ import {
   ContentSafetyBlockedFailureBodySchema,
   ErrorCodeSchema,
   UuidSchema,
+  type ContentSafetyBlockedTerm,
   type ErrorCode,
   type ErrorParams,
   type UUIDv7
 } from "@narrative-maestro/shared";
 import { z } from "zod";
 
-import { getOrLoadCsrfToken, invalidateCsrfToken, resetCsrfTokenForSessionEpoch } from "./csrf.ts";
+import {
+  AuthEpochChangedError,
+  type AuthEpochCoordinator,
+  type AuthEpochLease,
+  type AuthTransitionCapability
+} from "./auth-epoch.ts";
+import { getDefaultAuthEpochCoordinator } from "./browser-auth-epoch-platform.ts";
+import { getOrLoadCsrfToken, invalidateCsrfToken } from "./csrf.ts";
 import { IdempotencyKeySchema, type IdempotencyKey } from "./idempotency.ts";
 
 export type HttpMethod = "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE";
@@ -36,6 +44,11 @@ export interface JsonEndpointPolicy extends EndpointPolicy {
 
 export interface SseEndpointPolicy extends EndpointPolicy {
   readonly response: "sse";
+}
+
+export interface AuthControlEndpointPolicy extends JsonEndpointPolicy {
+  readonly csrf: "none";
+  readonly idempotency: "forbidden";
 }
 
 export interface RequestContext {
@@ -111,6 +124,7 @@ export type ApiClientContractFailure =
   | "invalid_request"
   | "invalid_request_context"
   | "invalid_api_path"
+  | "auth_transition_required"
   | "policy_conflict"
   | "forbidden_identity_field"
   | "non_json_body"
@@ -138,6 +152,7 @@ export class ApiError extends Error {
   readonly requestId: UUIDv7;
   readonly traceId: UUIDv7;
   readonly current?: unknown;
+  readonly blockedTerms?: readonly ContentSafetyBlockedTerm[];
 
   constructor(
     response: Readonly<{
@@ -147,6 +162,7 @@ export class ApiError extends Error {
       requestId: UUIDv7;
       traceId: UUIDv7;
       current?: unknown;
+      blockedTerms?: readonly ContentSafetyBlockedTerm[];
     }>
   ) {
     super(`API request failed (${response.errorCode})`);
@@ -157,6 +173,9 @@ export class ApiError extends Error {
     this.traceId = response.traceId;
     if (response.current !== undefined) {
       this.current = response.current;
+    }
+    if (response.blockedTerms !== undefined) {
+      this.blockedTerms = response.blockedTerms;
     }
   }
 }
@@ -286,6 +305,7 @@ interface PreparedContext {
 interface PreparedRequest {
   readonly method: HttpMethod;
   readonly path: string;
+  readonly pathname: string;
   readonly bodyText: string | undefined;
   readonly context: PreparedContext;
   readonly policy: EndpointPolicy;
@@ -329,7 +349,7 @@ function prepareContext(rawContext: unknown, policy: IdempotencyPolicy): Prepare
   };
 }
 
-function assertSameOriginApiPath(path: string): void {
+function canonicalApiPathname(path: string): string {
   if (
     !path.startsWith("/api/") ||
     path.trim() !== path ||
@@ -348,6 +368,12 @@ function assertSameOriginApiPath(path: string): void {
   if (normalized.origin !== SAME_ORIGIN_SENTINEL || !normalized.pathname.startsWith("/api/")) {
     throw contractError("invalid_api_path", "API path 不能逃逸 /api/* 同源边界");
   }
+  const queryIndex = path.indexOf("?");
+  const rawPathname = queryIndex < 0 ? path : path.slice(0, queryIndex);
+  if (rawPathname !== normalized.pathname) {
+    throw contractError("invalid_api_path", "API path 禁止依赖 dot-segment 等 URL 规范化别名");
+  }
+  return normalized.pathname;
 }
 
 function assertPathPolicy(method: HttpMethod, path: string, policy: EndpointPolicy): void {
@@ -417,13 +443,14 @@ function prepareRequest<TRequestSchema extends z.ZodType, TPolicy extends Endpoi
   } catch {
     throw contractError("invalid_request", "endpoint path/body builder 执行失败");
   }
-  assertSameOriginApiPath(path);
-  assertPathPolicy(endpoint.method, path, endpoint.policy);
+  const pathname = canonicalApiPathname(path);
+  assertPathPolicy(endpoint.method, pathname, endpoint.policy);
 
   const rawContext: unknown = options.context;
   return {
     method: endpoint.method,
     path,
+    pathname,
     bodyText: serializeBody(body),
     context: prepareContext(rawContext, endpoint.policy.idempotency),
     policy: endpoint.policy
@@ -446,14 +473,18 @@ function buildHeaders(prepared: PreparedRequest, csrfToken: string | undefined):
   return headers;
 }
 
-async function fetchOnce(prepared: PreparedRequest, csrfToken?: string): Promise<Response> {
+async function fetchOnce(
+  prepared: PreparedRequest,
+  csrfToken?: string,
+  signal: AbortSignal | undefined = prepared.context.signal
+): Promise<Response> {
   const init: RequestInit = {
     method: prepared.method,
     credentials: "include",
     headers: buildHeaders(prepared, csrfToken)
   };
-  if (prepared.context.signal !== undefined) {
-    init.signal = prepared.context.signal;
+  if (signal !== undefined) {
+    init.signal = signal;
   }
   if (prepared.bodyText !== undefined) {
     init.body = prepared.bodyText;
@@ -501,6 +532,7 @@ async function apiErrorFromResponse(response: Response): Promise<ApiError> {
   const body = parsed.data;
   const hasCurrent = hasOwn(body, "current");
   const hasBlockedTerms = hasOwn(body, "blocked_terms");
+  let blockedTerms: readonly ContentSafetyBlockedTerm[] | undefined;
   if (isConflictErrorCode(body.error_code)) {
     if (typeof body.current !== "object" || body.current === null) {
       throw contractError("malformed_error_envelope", "conflict error 必须携带 current 对象");
@@ -518,6 +550,7 @@ async function apiErrorFromResponse(response: Response): Promise<ApiError> {
     if (!contentSafetyResult.success) {
       throw contractError("malformed_error_envelope", "content safety error 未通过专用 schema 校验");
     }
+    blockedTerms = contentSafetyResult.data.blocked_terms;
   } else if (hasBlockedTerms) {
     throw contractError("malformed_error_envelope", "非 content safety error 禁止携带 blocked_terms");
   }
@@ -528,7 +561,8 @@ async function apiErrorFromResponse(response: Response): Promise<ApiError> {
     httpStatus: response.status,
     requestId: body.request_id,
     traceId: body.trace_id,
-    ...(hasCurrent ? { current: body.current } : {})
+    ...(hasCurrent ? { current: body.current } : {}),
+    ...(blockedTerms === undefined ? {} : { blockedTerms })
   });
 }
 
@@ -550,19 +584,17 @@ async function parseSuccessEnvelope<TResponseSchema extends z.ZodType>(
   return page === undefined ? { data: dataResult.data, meta } : { data: dataResult.data, meta, page };
 }
 
-async function loadCsrfToken(context: PreparedContext): Promise<string> {
+async function loadCsrfToken(traceId: UUIDv7, signal: AbortSignal): Promise<string> {
   const headers = new Headers({
     Accept: "application/json",
-    "X-Trace-Id": context.traceId
+    "X-Trace-Id": traceId
   });
   const init: RequestInit = {
     method: "GET",
     credentials: "include",
-    headers
+    headers,
+    signal
   };
-  if (context.signal !== undefined) {
-    init.signal = context.signal;
-  }
   const response = await globalThis.fetch("/api/auth/csrf", init);
   if (!response.ok) {
     throw await apiErrorFromResponse(response);
@@ -571,33 +603,198 @@ async function loadCsrfToken(context: PreparedContext): Promise<string> {
   return envelope.data.csrf_token;
 }
 
-async function requestWithPolicy(prepared: PreparedRequest): Promise<Response> {
-  if (prepared.policy.csrf === "none") {
-    const response = await fetchOnce(prepared);
-    if (!response.ok) {
-      throw await apiErrorFromResponse(response);
-    }
-    return response;
+interface PolicyResponse {
+  readonly response: Response;
+  readonly sessionEpoch: AuthEpochLease;
+  readonly epochCoordinator: AuthEpochCoordinator;
+}
+
+function sessionAbortError(signal: AbortSignal): Error {
+  return signal.reason instanceof Error
+    ? signal.reason
+    : new DOMException("The operation was aborted", "AbortError");
+}
+
+async function waitForSessionOperation<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    throw sessionAbortError(signal);
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(sessionAbortError(signal));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    void operation.then(
+      (result) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(result);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error instanceof Error ? error : new Error("session operation 以非 Error 原因失败"));
+      }
+    );
+  });
+}
+
+async function runWithinSessionEpoch<T>(
+  coordinator: AuthEpochCoordinator,
+  epoch: AuthEpochLease,
+  operation: () => Promise<T>
+): Promise<T> {
+  coordinator.assertCurrent(epoch);
+  try {
+    const result = await waitForSessionOperation(coordinator.trackOperation(operation()), epoch.signal);
+    coordinator.assertCurrent(epoch);
+    return result;
+  } catch (error: unknown) {
+    coordinator.assertCurrent(epoch);
+    throw error;
+  }
+}
+
+function signalForSessionEpoch(context: PreparedContext, epoch: AuthEpochLease): AbortSignal {
+  return context.signal === undefined ? epoch.signal : AbortSignal.any([context.signal, epoch.signal]);
+}
+
+async function requestWithPolicy(prepared: PreparedRequest): Promise<PolicyResponse> {
+  if (prepared.pathname.startsWith("/api/auth/")) {
+    throw contractError(
+      "auth_transition_required",
+      "auth lifecycle 只能在 AuthEpochCoordinator exclusive transition capability 内调用"
+    );
   }
 
-  const firstToken = await getOrLoadCsrfToken(() => loadCsrfToken(prepared.context));
-  const firstResponse = await fetchOnce(prepared, firstToken);
-  if (firstResponse.ok) {
-    return firstResponse;
+  const epochCoordinator = getDefaultAuthEpochCoordinator();
+  await epochCoordinator.start();
+  const epoch = epochCoordinator.captureLease();
+
+  if (prepared.policy.csrf === "none") {
+    const requestSignal = signalForSessionEpoch(prepared.context, epoch);
+    const response = await runWithinSessionEpoch(epochCoordinator, epoch, () =>
+      fetchOnce(prepared, undefined, requestSignal)
+    );
+    if (!response.ok) {
+      throw await runWithinSessionEpoch(epochCoordinator, epoch, () => apiErrorFromResponse(response));
+    }
+    return { response, sessionEpoch: epoch, epochCoordinator };
   }
-  const firstError = await apiErrorFromResponse(firstResponse);
+
+  const requestSignal = signalForSessionEpoch(prepared.context, epoch);
+  const firstToken = await getOrLoadCsrfToken(
+    epoch,
+    (epochSignal) => loadCsrfToken(prepared.context.traceId, epochSignal),
+    prepared.context.signal
+  );
+  const firstResponse = await runWithinSessionEpoch(epochCoordinator, epoch, () =>
+    fetchOnce(prepared, firstToken, requestSignal)
+  );
+  if (firstResponse.ok) {
+    return { response: firstResponse, sessionEpoch: epoch, epochCoordinator };
+  }
+  const firstError = await runWithinSessionEpoch(epochCoordinator, epoch, () =>
+    apiErrorFromResponse(firstResponse)
+  );
   if (firstError.errorCode !== "auth.csrf_invalid") {
     throw firstError;
   }
 
   // 唯一透明 replay：只换 CSRF token；prepared 中的 path/body/trace/key 已在首次 fetch 前冻结。
-  invalidateCsrfToken(firstToken);
-  const secondToken = await getOrLoadCsrfToken(() => loadCsrfToken(prepared.context));
-  const secondResponse = await fetchOnce(prepared, secondToken);
+  invalidateCsrfToken(epoch, firstToken);
+  const secondToken = await getOrLoadCsrfToken(
+    epoch,
+    (epochSignal) => loadCsrfToken(prepared.context.traceId, epochSignal),
+    prepared.context.signal
+  );
+  const secondResponse = await runWithinSessionEpoch(epochCoordinator, epoch, () =>
+    fetchOnce(prepared, secondToken, requestSignal)
+  );
   if (!secondResponse.ok) {
-    throw await apiErrorFromResponse(secondResponse);
+    throw await runWithinSessionEpoch(epochCoordinator, epoch, () => apiErrorFromResponse(secondResponse));
   }
-  return secondResponse;
+  return { response: secondResponse, sessionEpoch: epoch, epochCoordinator };
+}
+
+function fenceReadableStream(
+  source: ReadableStream<Uint8Array>,
+  coordinator: AuthEpochCoordinator,
+  epoch: AuthEpochLease
+): ReadableStream<Uint8Array> {
+  const reader = source.getReader();
+  let finished = false;
+  let released = false;
+  let cancelPromise: Promise<void> | undefined;
+  let removeAbortListener = (): void => undefined;
+
+  const releaseReader = (): void => {
+    if (released) return;
+    released = true;
+    reader.releaseLock();
+  };
+  const cancelReader = (reason: unknown): Promise<void> => {
+    cancelPromise ??= coordinator.trackOperation(
+      reader.cancel(reason).then(
+        () => {
+          releaseReader();
+        },
+        () => {
+          releaseReader();
+        }
+      )
+    );
+    return cancelPromise;
+  };
+
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      const onAbort = (): void => {
+        if (finished) return;
+        finished = true;
+        removeAbortListener();
+        const error = new AuthEpochChangedError();
+        controller.error(error);
+        cancelPromise = cancelReader(error);
+      };
+      epoch.signal.addEventListener("abort", onAbort, { once: true });
+      removeAbortListener = () => {
+        epoch.signal.removeEventListener("abort", onAbort);
+      };
+    },
+
+    async pull(controller) {
+      if (finished) return;
+      try {
+        coordinator.assertCurrent(epoch);
+        const result = await waitForSessionOperation(coordinator.trackOperation(reader.read()), epoch.signal);
+        coordinator.assertCurrent(epoch);
+        if (result.done) {
+          finished = true;
+          removeAbortListener();
+          releaseReader();
+          controller.close();
+          return;
+        }
+        controller.enqueue(result.value);
+      } catch (cause: unknown) {
+        if (finished) return;
+        finished = true;
+        removeAbortListener();
+        const error = cause instanceof Error ? cause : new Error("SSE stream 以非 Error 原因失败");
+        await cancelReader(error);
+        controller.error(error);
+      }
+    },
+
+    async cancel(reason) {
+      if (finished) {
+        await cancelPromise;
+        return;
+      }
+      finished = true;
+      removeAbortListener();
+      await cancelReader(reason);
+    }
+  });
 }
 
 function assertResponseKind(endpoint: RuntimeEndpointDefinition, expected: ResponseKind): void {
@@ -606,6 +803,22 @@ function assertResponseKind(endpoint: RuntimeEndpointDefinition, expected: Respo
       "response_kind_mismatch",
       `transport 只接受 response:${expected} 的 endpoint definition`
     );
+  }
+}
+
+async function runWithinAuthTransition<T>(
+  capability: AuthTransitionCapability,
+  operation: () => Promise<T>
+): Promise<T> {
+  capability.assertOwned();
+  try {
+    // Cookie-changing 控制面必须等真实 promise settle 后才能释放 exclusive locks；signal 只负责驱动 fetch 取消。
+    const result = await operation();
+    capability.assertOwned();
+    return result;
+  } catch (error: unknown) {
+    capability.assertOwned();
+    throw error;
   }
 }
 
@@ -619,8 +832,66 @@ export async function requestJson<
 ): Promise<JsonSuccessResponse<z.output<TResponseSchema>>> {
   assertResponseKind(endpoint, "json");
   const prepared = prepareRequest(endpoint, options);
-  const response = await requestWithPolicy(prepared);
-  return parseSuccessEnvelope(response, endpoint.responseSchema);
+  const { response, sessionEpoch, epochCoordinator } = await requestWithPolicy(prepared);
+  return runWithinSessionEpoch(epochCoordinator, sessionEpoch, () =>
+    parseSuccessEnvelope(response, endpoint.responseSchema)
+  );
+}
+
+export async function requestAuthLifecycleJson<
+  TRequestSchema extends z.ZodType,
+  TResponseSchema extends z.ZodType,
+  const TPolicy extends AuthControlEndpointPolicy
+>(
+  endpoint: JsonEndpointDefinition<TRequestSchema, TResponseSchema, TPolicy>,
+  options: EndpointRequestOptions<TRequestSchema, "forbidden">,
+  capability: AuthTransitionCapability
+): Promise<JsonSuccessResponse<z.output<TResponseSchema>>> {
+  assertResponseKind(endpoint, "json");
+  const prepared = prepareRequest(endpoint, options);
+  if (
+    prepared.method !== "POST" ||
+    (capability.kind === "login"
+      ? prepared.pathname !== "/api/auth/dev-login"
+      : prepared.pathname !== "/api/auth/logout")
+  ) {
+    throw contractError(
+      "auth_transition_required",
+      "auth lifecycle capability kind 必须与 dev-login/logout path 精确匹配"
+    );
+  }
+  const signal = AbortSignal.any(
+    prepared.context.signal === undefined ? [capability.signal] : [capability.signal, prepared.context.signal]
+  );
+  const response = await runWithinAuthTransition(capability, () => fetchOnce(prepared, undefined, signal));
+  if (!response.ok) {
+    throw await runWithinAuthTransition(capability, () => apiErrorFromResponse(response));
+  }
+  return runWithinAuthTransition(capability, () => parseSuccessEnvelope(response, endpoint.responseSchema));
+}
+
+export async function requestAuthReconcileJson<
+  TRequestSchema extends z.ZodType,
+  TResponseSchema extends z.ZodType,
+  const TPolicy extends AuthControlEndpointPolicy
+>(
+  endpoint: JsonEndpointDefinition<TRequestSchema, TResponseSchema, TPolicy>,
+  options: EndpointRequestOptions<TRequestSchema, "forbidden">,
+  capability: AuthTransitionCapability
+): Promise<JsonSuccessResponse<z.output<TResponseSchema>>> {
+  assertResponseKind(endpoint, "json");
+  const prepared = prepareRequest(endpoint, options);
+  if (prepared.method !== "GET" || prepared.pathname !== "/api/v1/auth/me") {
+    throw contractError("auth_transition_required", "auth reconcile capability 只允许 GET /api/v1/auth/me");
+  }
+  const signal = AbortSignal.any(
+    prepared.context.signal === undefined ? [capability.signal] : [capability.signal, prepared.context.signal]
+  );
+  const response = await runWithinAuthTransition(capability, () => fetchOnce(prepared, undefined, signal));
+  if (!response.ok) {
+    throw await runWithinAuthTransition(capability, () => apiErrorFromResponse(response));
+  }
+  return runWithinAuthTransition(capability, () => parseSuccessEnvelope(response, endpoint.responseSchema));
 }
 
 export async function openSse<
@@ -633,7 +904,8 @@ export async function openSse<
 ): Promise<OpenSseResult<TEventSchema>> {
   assertResponseKind(endpoint, "sse");
   const prepared = prepareRequest(endpoint, options);
-  const response = await requestWithPolicy(prepared);
+  const { response, sessionEpoch, epochCoordinator } = await requestWithPolicy(prepared);
+  epochCoordinator.assertCurrent(sessionEpoch);
   if (responseMediaType(response) !== "text/event-stream") {
     throw contractError(
       "unexpected_content_type",
@@ -643,7 +915,10 @@ export async function openSse<
   if (response.body === null) {
     throw contractError("missing_sse_body", "SSE success response 缺少 byte stream");
   }
-  return { stream: response.body, eventSchema: endpoint.eventSchema };
+  return {
+    stream: fenceReadableStream(response.body, epochCoordinator, sessionEpoch),
+    eventSchema: endpoint.eventSchema
+  };
 }
 
-export { resetCsrfTokenForSessionEpoch };
+export { AuthEpochChangedError as CsrfSessionEpochChangedError };
