@@ -5,9 +5,40 @@
  */
 
 import type { NextConfig } from "next";
+import { PHASE_DEVELOPMENT_SERVER } from "next/constants.js";
 
-const nextConfig: NextConfig = {
-  allowedDevOrigins: ["127.0.0.1"]
+import { resolveWebApiProxyTarget } from "./src/server/web-api-proxy.ts";
+
+const baseConfig: NextConfig = {
+  allowedDevOrigins: ["127.0.0.1"],
+  // Next 内建 gzip 会等待压缩窗口，令小 SSE chunk 看起来像 terminal 后才返回；外层 Caddy 负责静态压缩。
+  compress: false,
+  experimental: {
+    // TS 6 有完整 compiler API；该 checker 仍严格报错，同时避开 CLI --showConfig 捕获空 stdout 的构建器故障。
+    useTypeScriptCli: false
+  }
 };
 
-export default nextConfig;
+export default function createNextConfig(phase: string): NextConfig {
+  const proxyTarget = resolveWebApiProxyTarget({
+    explicitTarget: process.env["WEB_API_PROXY_TARGET"],
+    allowDevelopmentDefault: phase === PHASE_DEVELOPMENT_SERVER || process.env.NODE_ENV === "test"
+  });
+
+  // 正式部署由 Caddy 在 Next 之前分流 /api/*；没有显式 target 时不烘焙浏览器直连兜底。
+  if (proxyTarget === null) {
+    return baseConfig;
+  }
+
+  return {
+    ...baseConfig,
+    rewrites() {
+      return Promise.resolve([
+        {
+          source: "/api/:path*",
+          destination: `${proxyTarget}/api/:path*`
+        }
+      ]);
+    }
+  };
+}

@@ -29,6 +29,8 @@ GitHub：https://github.com/lyty1997
 | ENV-10 | Bash、process substitution、`while read`、`set -e`、查询失败被当空结果 | 外部查询先用受守卫的 command substitution 捕获并检查退出码，再解析输出；process substitution 子进程失败不会可靠触发外层 `set -e`。 |
 | ENV-11 | dotenv、`KEY=`、Zod `.optional()`、空串被拒                           | 仅对约定“留空即未配置”的可选字段，在字段 schema 内先把 trim 后空串归一化为 `undefined`，再做 optional 校验；不得全局吞掉必填空值。  |
 | ENV-12 | `check:nul`、`spawnSync git EPERM`、沙箱                               | 这是验证脚本无法读取 Git 索引，不代表扫描通过；按审批机制在沙箱外重跑完整门禁，禁止跳过 `check:nul`。                               |
+| ENV-13 | Next 16、TypeScript 6、`--showConfig`、`E1417`、stdout 为空             | 先用同一路径独立确认 `tsc --showConfig` 是合法 JSON；若 Next CLI 捕获仍为空，TS 6 可设 `experimental.useTypeScriptCli=false` 改用 compiler API checker，禁止以 `ignoreBuildErrors` 跳过类型检查。 |
+| ENV-14 | Next rewrite、SSE、gzip、首 chunk 到 terminal 后才到                    | 小 SSE chunk 会被 Next 内建 gzip 压缩窗口缓冲；仅在前置 Caddy/代理已有压缩时设 `compress=false`，并以“首个非终态事件先于 durable terminal”真实代理测试验收。 |
 
 ## LLM 配置与 Provider
 
