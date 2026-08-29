@@ -2428,12 +2428,10 @@ describe("WriterGenerationService（真 PG）", () => {
     ].join("\n");
     const git = createFakeGit();
     git.setCommitted(content, sha, message);
-    const usageEventIds: UUIDv7[] = [];
-    let finalCallId: UUIDv7 | null = null;
-    await withTenantTransaction(seed.ctx, async (db) => {
+    const usageEventIds = await withTenantTransaction(seed.ctx, async (db) => {
       for (let attempt = 1; attempt <= 6; attempt += 1) {
         const callId = createUuidV7();
-        const usage = await db.usage.appendUsageEvent({
+        await db.usage.appendUsageEvent({
           tenantId: seed.ctx.tenantId,
           userId: seed.ctx.userId,
           projectId: seed.projectId,
@@ -2456,10 +2454,15 @@ describe("WriterGenerationService（真 PG）", () => {
           errorCode: null,
           periodMonth: "2026-08-01"
         });
-        usageEventIds.push(usage.id);
-        finalCallId = callId;
       }
-      if (finalCallId === null) throw new Error("Writer recovery fixture 缺 finalCallId");
+      // PostgreSQL now() 在同一事务内固定，六条流水可能拥有相同 occurred_at；恢复契约以
+      // occurred_at + id 为唯一稳定顺序，fixture 必须从 Repository 回读，不能把插入顺序冒充 journal 顺序。
+      const usageJournal = await db.usage.listTaskUsage(taskId, seed.chapterId);
+      const finalUsage = usageJournal.at(-1);
+      if (usageJournal.length !== 6 || finalUsage === undefined) {
+        throw new Error("Writer recovery fixture 缺少完整 usage journal");
+      }
+      const orderedUsageEventIds = usageJournal.map((usage) => usage.id);
       await db.eventStore.append({
         tenantId: seed.ctx.tenantId,
         projectId: seed.projectId,
@@ -2472,12 +2475,13 @@ describe("WriterGenerationService（真 PG）", () => {
           chapter_id: seed.chapterId,
           base_git_ref: null,
           content_hash: contentHash,
-          final_call_id: finalCallId,
-          usage_event_ids: usageEventIds,
+          final_call_id: finalUsage.callId,
+          usage_event_ids: orderedUsageEventIds,
           total_chunks: 1
         },
         traceId: createUuidV7()
       });
+      return orderedUsageEventIds;
     });
     const cmd = command(seed);
     const cmdCtx = commandContext();

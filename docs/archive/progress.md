@@ -4214,6 +4214,21 @@ Context 共用；预算连一个完整 code point 都容不下时明确报 budge
 lint 捕获 4 个实现风格问题、次轮 typecheck 捕获 2 处 unchecked index 表达，均修正根因后最终全绿：35 份文档引用、裸 NUL、
 Prettier、TypeScript、ESLint 与 50 files / 594 tests 通过，另有既有 1 file / 1 test skipped；`git diff --check` 通过。
 
+### 2026-08-27 | Writer usage 恢复测试随机排序假红收口
+
+**根因**：`同 key 已耗尽 6 条 usage 预算` 的真 PostgreSQL fixture 在一个事务内追加六条 `llm_usage_events`，又按调用时的
+插入顺序构造 `writer.output_prepared.usage_event_ids / final_call_id`。PostgreSQL `now()` 在事务内固定，因此六条流水可共享
+同一 `occurred_at`；UUIDv7 只保证毫秒前缀有序，同毫秒随机尾部不单调。生产恢复契约按 `occurred_at, id` 回读稳定 journal，
+两种顺序偶发不一致时严格证据校验正确地 fail closed，却被测试外层呈现为 `chapter.git_ref_conflict`，造成与依赖变更无关的 CI 假红。
+
+**修复与边界**：fixture 追加完成后在同一事务内调用 `listTaskUsage()` 回读 Repository 定义的稳定顺序，检查恰有六条记录，
+再以该 journal 生成 checkpoint 的全部 usage ID，并以最后一条记录的 call ID 作为 `final_call_id`。生产 Writer、Repository、
+恢复校验、公开 API、数据模型与错误码均未改变；可复用护栏记录为 `known-issues.md` DB-08。
+
+**验证证据**：目标真 PG 用例单次通过，随后连续 10 次通过；完整 `pnpm test:db` 为 20 files / 299 tests 全绿。
+`pnpm verify` 首次在沙箱内按 ENV-12 于 `check:nul` 的 `spawnSync git EPERM` fail closed，获准环境完整重跑后通过 35 份文档引用、
+裸 NUL、Prettier、TypeScript、ESLint 与 50 files / 594 tests，另有既有 1 file / 1 test skipped。
+
 ### 2026-08-27 | #178 Outline 演进契约与 #175 L2 草稿生命周期确认
 
 **用户确认与范围**：用户确认 #178 采用“完整规范化树模型 + M1 受限命令面”，并确认 #175 的 L2 草稿读取、幂等丢弃与
