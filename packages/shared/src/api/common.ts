@@ -68,27 +68,6 @@ export type TemplateId = z.infer<typeof TemplateIdSchema>;
 export const CurrencyCodeSchema = z.enum(["CNY"]);
 export type CurrencyCode = z.infer<typeof CurrencyCodeSchema>;
 
-// ── OperationType：传输无关业务操作标识（F9）──────────────────────────────────
-// 替代旧 method + route_scope，是幂等唯一作用域与 request_hash 的权威来源。
-// 详见 `repository-and-transaction-contract.md §7.1 / §8` + `m1-api-contract.md §1.3b`。
-export const OperationTypeSchema = z.enum([
-  "project.create",
-  "project.update",
-  "project.delete",
-  "chapter.create",
-  "chapter.draft.save",
-  "chapter.publish",
-  "chapter.revert",
-  "chapter.generate",
-  "chapter.review",
-  "chapter.review.decision.create",
-  "director.message.create",
-  "project.stage.advance",
-  "outline.update",
-  "rule.create"
-]);
-export type OperationType = z.infer<typeof OperationTypeSchema>;
-
 // ── TaskKind：Layer C 任务边界标识（LLM 计费 / EventStore actor / 熔断器作用域同此粒度）──────
 // 真相源 `docs/backend/services/context-orchestrator-spec.md §3.1`。
 // 形状是「6 个固定值 + extension_<slug> 模板字面量」的联合——后者无法用 z.enum 穷举，

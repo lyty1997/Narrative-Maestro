@@ -47,7 +47,7 @@ describe("computeRequestHash（§7.1）", () => {
 
   it("operationType 参与 hash → 同输入不同操作产出不同 hash", () => {
     const input = { id: "1" };
-    expect(computeRequestHash("project.create", input)).not.toBe(computeRequestHash("project.update", input));
+    expect(computeRequestHash("project.create", input)).not.toBe(computeRequestHash("outline.create", input));
   });
 
   it("undefined 属性不参与（与缺省该属性等价）", () => {

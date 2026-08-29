@@ -4782,3 +4782,19 @@ body-file 精确一致；open issue graph 显式分页为 100 + 26，共 126 项
 **验证**：#157 正文已回读命中冻结横幅且不再含“继续拆分”旧表述，冻结确认评论已归档；全量 126 个 open Issue 回读后，
 #157 仍为 94 个后代、18 个 tracker、76 个终端叶，parent / sub-issue 与依赖反向错位均为 0，父链与 blocked-by 均无环。
 `pnpm check:docs` 扫描 36 份 Markdown 全部引用完整，`git diff --check` 通过。
+
+### 2026-08-29 | #192 OperationType 单一 ABI 本地闭环
+
+**实现落点**：新增 `packages/shared/src/idempotency.ts`，以唯一 `OPERATION_TYPES as const` 固定 13 项持久幂等操作，
+`OperationTypeSchema` 与 `OperationType` 仅从该元组派生并继续由 shared 根出口提供。旧定义已从 `api/common.ts` 移除；
+`project.update`、`project.delete`、`chapter.draft.save`、`outline.update` 不再是生产类型成员，request hash 回归样例改用合法的
+`project.create` 与 `outline.create`。
+
+**独立验收**：新增 exact-set/order golden、三个新增值正例、四个遗留值及 unknown/非法 grammar 反例、生产源码唯一 owner 与遗留
+literal 扫描；PG mapper 对 stale/unknown 持久值直接抛错。migration 测试从真实 SQL 提取 key scope 正则，证明 13 项均满足
+数据库 shape，同时以 `future.operation` 证明 shape 通过不等于 shared semantic allowlist 通过。
+
+**本地证据与剩余门禁**：定向 Vitest 4 文件 54 项通过；`pnpm verify` 完成 docs、裸 NUL、格式、typecheck、lint 与默认测试，
+结果为 52 个文件通过、1 个既有文件跳过，605 项通过、1 项既有跳过。首次 sandbox 运行因已知 ENV-12
+`spawnSync git EPERM` 停在 `check:nul`，按规则在授权环境重跑后全绿。目标分支 CI 尚未产生，因此 #192 保持 open，待提交、PR
+与 CI 成功后补充关闭证据。

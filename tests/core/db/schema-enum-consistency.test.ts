@@ -23,6 +23,7 @@ import {
   DraftSubstateSchema,
   GuidanceLevelSchema,
   InternalReviewConclusionSchema,
+  OPERATION_TYPES,
   OperationTypeSchema,
   ProjectStatusSchema
 } from "@narrative-maestro/shared";
@@ -141,16 +142,25 @@ describe("schema 枚举三方一致性（Drizzle == migration == 契约）", () 
   }
 });
 
-describe("operation_type 取值 ⊆ migration 允许集（text + 长度 1..64 + idempotency scope 文法）", () => {
-  // migration：operation_type CHECK char_length 1..64；idempotency_key 的 scope 段须等于 operation_type，
-  // 文法 ^[a-z][a-z0-9_.]*$。两条合起来就是 operation_type 的「允许集」。
-  const OP_GRAMMAR = /^[a-z][a-z0-9_.]*$/;
-
-  for (const op of OperationTypeSchema.options) {
-    it(`${op}: 长度合规且匹配 scope 文法`, () => {
-      expect(op.length).toBeGreaterThanOrEqual(1);
-      expect(op.length).toBeLessThanOrEqual(64);
-      expect(op).toMatch(OP_GRAMMAR);
-    });
+describe("operation_type shared 语义闭集 ⊂ migration shape 允许集", () => {
+  const keyGrammarSource = /idempotency_key\s+~\s+'([^']+)'/.exec(MIGRATION_SQL)?.[1];
+  if (keyGrammarSource === undefined) {
+    throw new Error("migration 未声明 idempotency_key scope 文法");
   }
+  const IDEMPOTENCY_KEY_GRAMMAR = new RegExp(keyGrammarSource);
+  const UUID = "00000000-0000-7000-8000-000000000001";
+
+  it("migration 的 text 长度与 key scope 文法放行全部 13 项", () => {
+    expect(OPERATION_TYPES).toHaveLength(13);
+    for (const operationType of OPERATION_TYPES) {
+      expect(operationType.length).toBeGreaterThanOrEqual(1);
+      expect(operationType.length).toBeLessThanOrEqual(64);
+      expect(`${operationType}:${UUID}`).toMatch(IDEMPOTENCY_KEY_GRAMMAR);
+    }
+  });
+
+  it("PG shape 可放行未来合法文法，shared semantic allowlist 仍会 fail loud", () => {
+    expect(`future.operation:${UUID}`).toMatch(IDEMPOTENCY_KEY_GRAMMAR);
+    expect(OperationTypeSchema.safeParse("future.operation").success).toBe(false);
+  });
 });
