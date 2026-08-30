@@ -26,6 +26,7 @@ import {
 import { getDefaultAuthEpochCoordinator } from "./browser-auth-epoch-platform.ts";
 import { getOrLoadCsrfToken, invalidateCsrfToken } from "./csrf.ts";
 import { IdempotencyKeySchema, type IdempotencyKey } from "./idempotency.ts";
+import { ApiPreResponseNetworkError } from "./transport-errors.ts";
 
 export type HttpMethod = "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE";
 export type CsrfPolicy = "required" | "none";
@@ -489,7 +490,22 @@ async function fetchOnce(
   if (prepared.bodyText !== undefined) {
     init.body = prepared.bodyText;
   }
-  return globalThis.fetch(prepared.path, init);
+  return fetchBeforeResponse(prepared.path, init);
+}
+
+async function fetchBeforeResponse(input: string, init: RequestInit): Promise<Response> {
+  try {
+    return await globalThis.fetch(input, init);
+  } catch (cause: unknown) {
+    const signal = init.signal;
+    if (signal?.aborted === true) {
+      throw signal.reason instanceof Error ? signal.reason : cause;
+    }
+    if (cause instanceof TypeError) {
+      throw new ApiPreResponseNetworkError(cause);
+    }
+    throw cause;
+  }
 }
 
 function responseMediaType(response: Response): string {
@@ -595,7 +611,7 @@ async function loadCsrfToken(traceId: UUIDv7, signal: AbortSignal): Promise<stri
     headers,
     signal
   };
-  const response = await globalThis.fetch("/api/auth/csrf", init);
+  const response = await fetchBeforeResponse("/api/auth/csrf", init);
   if (!response.ok) {
     throw await apiErrorFromResponse(response);
   }

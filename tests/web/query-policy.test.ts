@@ -1,27 +1,25 @@
 /**
  * 作者：lyty1997（Vincent-lu）
  * GitHub：https://github.com/lyty1997
- * 文件摘要：验证 QueryClient stale/gc/retry defaults、mutation 零重试与 session cache 清理。
+ * 文件摘要：验证 QueryClient stale/gc/retry defaults、SSR timer 边界与 mutation 零重试。
  */
 
 import { MutationObserver } from "@tanstack/query-core";
 import { describe, expect, it, vi } from "vitest";
 
 import { ApiError } from "../../apps/web/src/api/client.ts";
-import {
-  clearSessionQueryCache,
-  invalidateChapterDraft,
-  removeChapterDraft
-} from "../../apps/web/src/api/query-cache.ts";
+import { invalidateChapterDraft, removeChapterDraft } from "../../apps/web/src/api/query-cache.ts";
 import { qk } from "../../apps/web/src/api/query-keys.ts";
 import {
   QUERY_GC_TIME_MS,
   QUERY_STALE_TIME_MS,
   QueryPolicyContractError,
   createAppQueryClient,
+  queryGcTimeForRuntime,
   shouldRetryQuery,
   staleTimeForQueryKey
 } from "../../apps/web/src/api/query-policy.ts";
+import { ApiPreResponseNetworkError } from "../../apps/web/src/api/transport-errors.ts";
 
 const PROJECT_ID = "018f0000-0000-7000-8000-000000000011";
 const CHAPTER_ID = "018f0000-0000-7000-8000-000000000012";
@@ -53,8 +51,8 @@ describe("QueryClient cache policy", () => {
     expect(() => staleTimeForQueryKey(["tenant", "data"])).toThrow(QueryPolicyContractError);
   });
 
-  it("L2 draft 使用有界内存 gc，remove/logout 不留下 cache", () => {
-    const client = createAppQueryClient();
+  it("browser L2 draft 使用有界内存 gc，精确 remove 不影响其它 cache", () => {
+    const client = createAppQueryClient("browser");
     const draftKey = qk.chapterDraft(CHAPTER_ID);
     const projectKey = qk.project(PROJECT_ID);
     const draftDefaults = client.defaultQueryOptions({ queryKey: draftKey });
@@ -67,9 +65,30 @@ describe("QueryClient cache policy", () => {
     expect(client.getQueryData(draftKey)).toBeUndefined();
     expect(client.getQueryData(projectKey)).toEqual({ title: "项目" });
 
-    client.setQueryData(draftKey, { draft_content_temp: "新草稿" });
-    clearSessionQueryCache(client);
-    expect(client.getQueryCache().getAll()).toHaveLength(0);
+    client.clear();
+  });
+
+  it("SSR request-local QueryClient 保持 Infinity 且不注册 GC timer", () => {
+    vi.useFakeTimers();
+    try {
+      const client = createAppQueryClient("server");
+      const detectedServerClient = createAppQueryClient();
+      const key = qk.project(PROJECT_ID);
+      const defaults = client.defaultQueryOptions({ queryKey: key });
+
+      expect(queryGcTimeForRuntime("server")).toBe(Number.POSITIVE_INFINITY);
+      expect(defaults.gcTime).toBe(Number.POSITIVE_INFINITY);
+      expect(detectedServerClient.defaultQueryOptions({ queryKey: key }).gcTime).toBe(
+        Number.POSITIVE_INFINITY
+      );
+      client.setQueryData(key, { title: "SSR 项目" });
+      expect(client.getQueryCache().find({ queryKey: key })?.gcTime).toBe(Number.POSITIVE_INFINITY);
+      expect(vi.getTimerCount()).toBe(0);
+      client.clear();
+      detectedServerClient.clear();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("revert-style draft invalidation 保留 L2 字节，等待权威 refetch", async () => {
@@ -87,21 +106,23 @@ describe("QueryClient cache policy", () => {
 });
 
 describe("retry ownership", () => {
-  it("纯 fetch TypeError 最多自动 retry 1 次", async () => {
-    const client = createAppQueryClient();
+  it("transport 标记的 pre-response 网络错误最多自动 retry 1 次", async () => {
+    const client = createAppQueryClient("browser");
     const key = qk.project(PROJECT_ID);
     client.setQueryDefaults(key, { retryDelay: 0 });
     const queryFn = vi
       .fn<() => Promise<string>>()
-      .mockRejectedValueOnce(new TypeError("fetch failed"))
+      .mockRejectedValueOnce(new ApiPreResponseNetworkError(new TypeError("fetch failed")))
       .mockResolvedValueOnce("ok");
 
     await expect(client.query({ queryKey: key, queryFn })).resolves.toBe("ok");
     expect(queryFn).toHaveBeenCalledTimes(2);
+    expect(shouldRetryQuery(1, new ApiPreResponseNetworkError(new TypeError("still down")))).toBe(false);
     client.clear();
   });
 
-  it("任意 ApiError、普通 Error 与 AbortError 均零自动 retry", async () => {
+  it("裸 TypeError、ApiError、普通 Error 与 AbortError 均零自动 retry", async () => {
+    expect(shouldRetryQuery(0, new TypeError("response body failed"))).toBe(false);
     expect(shouldRetryQuery(0, new Error("contract failed"))).toBe(false);
     expect(shouldRetryQuery(0, new DOMException("aborted", "AbortError"))).toBe(false);
 
@@ -121,11 +142,13 @@ describe("retry ownership", () => {
   });
 
   it("mutation 全局 retry:false，失败只调用一次", async () => {
-    const client = createAppQueryClient();
-    const mutationFn = vi.fn(async (): Promise<never> => Promise.reject(new TypeError("network")));
+    const client = createAppQueryClient("browser");
+    const mutationFn = vi.fn(async (): Promise<never> =>
+      Promise.reject(new ApiPreResponseNetworkError(new TypeError("network")))
+    );
     const observer = new MutationObserver(client, { mutationFn });
 
-    await expect(observer.mutate(undefined)).rejects.toThrow("network");
+    await expect(observer.mutate(undefined)).rejects.toBeInstanceOf(ApiPreResponseNetworkError);
     expect(mutationFn).toHaveBeenCalledTimes(1);
     client.clear();
   });

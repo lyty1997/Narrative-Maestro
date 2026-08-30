@@ -3,16 +3,46 @@
 /**
  * 作者：lyty1997（Vincent-lu）
  * GitHub：https://github.com/lyty1997
- * 文件摘要：在浏览器边界为 App Router 子树挂载每个 realm 独立的 QueryClientProvider。
+ * 文件摘要：为 App Router 子树挂载可按 session generation 轮换并强制 remount 的 QueryClientProvider。
  */
 
 import { QueryClientProvider } from "@tanstack/react-query";
-import { useState } from "react";
+import * as React from "react";
+import { createContext, useContext, useState, useSyncExternalStore } from "react";
 
-import { createAppQueryClient } from "../src/api/query-policy.ts";
+import {
+  createSessionQueryClientOwner,
+  type SessionQueryClientOwner
+} from "../src/api/session-query-client.ts";
+
+const SessionQueryClientOwnerContext = createContext<SessionQueryClientOwner | undefined>(undefined);
+
+export function useSessionQueryClientOwner(): SessionQueryClientOwner {
+  const owner = useContext(SessionQueryClientOwnerContext);
+  if (owner === undefined) {
+    throw new Error("useSessionQueryClientOwner 必须在 AppProviders 内调用");
+  }
+  return owner;
+}
+
+export function SessionQueryClientProvider({
+  children,
+  owner
+}: Readonly<{ children: React.ReactNode; owner: SessionQueryClientOwner }>): React.ReactElement {
+  const snapshot = useSyncExternalStore(owner.subscribe, owner.getSnapshot, owner.getSnapshot);
+  return (
+    <QueryClientProvider key={snapshot.generation} client={snapshot.client}>
+      {children}
+    </QueryClientProvider>
+  );
+}
 
 export function AppProviders({ children }: Readonly<{ children: React.ReactNode }>): React.ReactElement {
-  // lazy initializer 避免 render 时反复创建 cache，也不把模块级 singleton 泄漏到不同 SSR 请求。
-  const [queryClient] = useState(createAppQueryClient);
-  return <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>;
+  // owner 随本次 App tree 创建；SSR request 与 browser realm 都不会共享模块级 QueryClient singleton。
+  const [owner] = useState(createSessionQueryClientOwner);
+  return (
+    <SessionQueryClientOwnerContext.Provider value={owner}>
+      <SessionQueryClientProvider owner={owner}>{children}</SessionQueryClientProvider>
+    </SessionQueryClientOwnerContext.Provider>
+  );
 }

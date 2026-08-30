@@ -6,6 +6,8 @@
 
 import { QueryClient, type QueryKey } from "@tanstack/react-query";
 
+import { ApiPreResponseNetworkError } from "./transport-errors.ts";
+
 export const QUERY_STALE_TIME_MS = {
   authMe: 60_000,
   projectList: 30_000,
@@ -23,6 +25,8 @@ export const QUERY_STALE_TIME_MS = {
 
 export const QUERY_GC_TIME_MS = 5 * 60_000;
 export const QUERY_NETWORK_RETRY_LIMIT = 1;
+
+export type QueryClientRuntime = "browser" | "server";
 
 export type QueryPolicyContractFailure = "prefix_only_query_key" | "unknown_query_key";
 
@@ -92,16 +96,25 @@ export function staleTimeForQueryKey(queryKey: QueryKey): number {
 }
 
 export function shouldRetryQuery(failureCount: number, error: unknown): boolean {
-  // 浏览器 fetch 在尚未取得 Response 的网络失败上抛 TypeError；ApiError、schema/contract 错误与 AbortError 均不属于该类型。
-  return failureCount < QUERY_NETWORK_RETRY_LIMIT && error instanceof TypeError;
+  // 只消费 transport 在 fetch 边界生成的名义标记；裸 TypeError 无法证明 HTTP Response 尚未到达。
+  return failureCount < QUERY_NETWORK_RETRY_LIMIT && error instanceof ApiPreResponseNetworkError;
 }
 
-export function createAppQueryClient(): QueryClient {
+export function queryGcTimeForRuntime(runtime: QueryClientRuntime): number {
+  return runtime === "browser" ? QUERY_GC_TIME_MS : Number.POSITIVE_INFINITY;
+}
+
+function currentQueryClientRuntime(): QueryClientRuntime {
+  return typeof window === "undefined" ? "server" : "browser";
+}
+
+export function createAppQueryClient(runtime = currentQueryClientRuntime()): QueryClient {
   return new QueryClient({
     defaultOptions: {
       queries: {
         staleTime: (query) => staleTimeForQueryKey(query.queryKey),
-        gcTime: QUERY_GC_TIME_MS,
+        // Client Component 也参与 SSR；服务端必须保留 Infinity，避免 request-local cache 注册五分钟 timer。
+        gcTime: queryGcTimeForRuntime(runtime),
         retry: shouldRetryQuery
       },
       mutations: {

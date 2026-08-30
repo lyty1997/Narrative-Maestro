@@ -39,6 +39,14 @@ GitHub：https://github.com/lyty1997
 | LLM-01 | `LLM_DEFAULT_MODEL`、`contextLimits`、`llm.provider_unsupported`、未外呼 | 模型 wire id 覆盖必须同时携带该模型的容量元数据，并保持 route、pricing、context-limit 使用同一 id；回归测试须证明请求已进入 provider I/O。 |
 | LLM-02 | Gateway success、post-call protocol/schema/NUL、空白回复、`attempt_no=0`             | Agent 窄端口的成功结果必须保留共用 `finalAttempt(callId/attemptNo/retryCount)`；provider 返回后的任何校验失败都用该身份写 error audit，不得从 progress 猜测或退回 0；自由文本成功还须在 service 边界校验 trim 后非空。 |
 
+## Web 状态与传输
+
+| ID     | 检索词 / 现象                                                        | 稳定处理                                                                                                                                                  |
+| ------ | -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| WEB-01 | TanStack Query、`QueryClient.clear()`、observer 仍有旧数据、mutation 回填 | `clear()` 只清 cache entry，不终止 active observer 或 pending mutation callback；先 checkpoint L1，再轮换全新 QueryClient identity 并 keyed-remount provider；transition owner 留在 keyed 子树外，旧 client 只作退休清理。 |
+| WEB-02 | Next Client Component、SSR、`gcTime`、五分钟 timer                   | Client Component 也参与服务端预渲染；QueryClient factory 按 runtime 分流，browser 使用有限 GC，SSR 保持 `Infinity`，不要依赖服务端 effect cleanup。          |
+| WEB-03 | query retry、裸 `TypeError`、Response body 重发                      | 裸异常类型不能证明失败阶段；只重试 transport 在 fetch 尚未返回 Response 时生成的名义错误，body/schema/程序 `TypeError` 一律不得自动重发。                    |
+
 ## Agent 编排与临时资源
 
 | ID       | 检索词 / 现象                                                    | 稳定处理                                                                                                                                                 |

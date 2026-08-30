@@ -1034,8 +1034,9 @@ API URL 作为代理失败兜底。直接编码契约见 `frontend/m1-frontend-c
 
 **M1 单账号 / 跨 tab 会话边界**：同一 browser origin 可开多 tab，但同时只允许一个登录账号；有效 session 不能被 dev-login
 原地覆盖，切换账号必须先全局 logout。login/logout 发请求前把不透明 `auth_epoch` 置 transitioning，所有 tab 立即停止旧
-generation、保存可恢复 L1、清敏感内存；auth/me 条件提交 settled 后其它 tab 才 reload，旧请求不得 refresh/replay 或交付迟到
-结果。后端 409 守卫与前端 marker/state machine 的直接契约分别见
+generation、保存可恢复 L1，再轮换 session-scoped QueryClient identity 并清其它敏感内存；auth/me 条件提交 settled 后其它 tab
+才 reload，旧 observer/mutation/request 不得写入新 client、refresh/replay 或交付迟到结果。后端 409 守卫与前端
+marker/state machine 的直接契约分别见
 `backend/api/m1-api-contract.md §1.3a / §7.1`、`frontend/m1-frontend-contract.md §5.2 / §10.1`。
 
 #### 10.8.1 状态分层
@@ -1057,9 +1058,10 @@ generation、保存可恢复 L1、清敏感内存；auth/me 条件提交 settled
 不进 key。任意 Rule/author-intent mutation 按 project prefix 失效全部 filter 变体，不能让不同筛选共享或残留错误 revision。完整
 规范化、null/省略与 filter-change 行为见 `frontend/m1-frontend-contract.md §6.1`。
 
-M1 工程所有权进一步收窄为：typed API client 只负责 transport，并且只对 CSRF 失效原样重放一次；React Query 只对 query
-的纯网络错误最多 retry 一次，mutation 不自动 retry；幂等 key / trace 的生成时机、未知结果对账与 cache invalidation 由对应
-feature hook 持有。endpoint policy 在 feature `api.ts` 显式声明，不能由 client 按 HTTP method 猜测。完整签名和验收以
+M1 工程所有权进一步收窄为：typed API client 只负责 transport，并且只对 CSRF 失效原样重放一次；transport 只在 fetch 尚未
+返回 Response 时输出名义 pre-response 网络错误，React Query 只对该 query 错误最多 retry 一次，mutation 不自动 retry；幂等
+key / trace 的生成时机、未知结果对账与 cache invalidation 由对应 feature hook 持有。endpoint policy 在 feature `api.ts` 显式
+声明，不能由 client 按 HTTP method 猜测。完整签名和验收以
 `frontend/m1-frontend-contract.md §5-§6` 为准。
 
 #### 10.8.2 事件传输层
