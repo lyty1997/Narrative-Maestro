@@ -29,14 +29,15 @@ M1 不做：营销 landing page、项目 Settings 页面、完整设计系统、
 
 ## 2. 代码落点
 
-M1.C.02 起补齐前端基础依赖与目录。React Query / Zustand 已在 Phase 1 技术栈中确认，但当前 `apps/web` 尚未安装，编码时由 M1.C.02 引入。
+M1.C.02 补齐前端基础依赖与目录。React Query / Zustand 已由 transport 基座安装；query key、cursor 输入重建、QueryClient policy
+与 UI-only store 统一由本节定义的数据边界实现，业务 feature 不再各建一套。
 
 目标结构：
 
 ```text
 apps/web/
 ├── app/
-│   ├── providers.tsx                    # QueryClientProvider / 全局错误边界挂载
+│   ├── providers.tsx                    # session-generation QueryClientProvider / 全局错误边界挂载
 │   ├── page.tsx                         # 根入口：已登录跳 projects，未登录跳 login
 │   ├── login/page.tsx                   # dev-only credentials 登录页
 │   └── projects/
@@ -57,6 +58,11 @@ apps/web/
     │   ├── statuses.ts                  # 通用 status / stage 的保守展示基元
     │   ├── idempotency.ts               # 纯 idempotency key 生成，不持有操作生命周期
     │   ├── query-keys.ts                # React Query key 工厂
+    │   ├── query-options.ts             # cursor queryKey + pageParam → typed request
+    │   ├── query-policy.ts              # QueryClient stale/gc/retry defaults
+    │   ├── query-cache.ts               # 精确 invalidation/remove 基元
+    │   ├── session-query-client.ts      # session generation client identity 轮换 owner
+    │   ├── transport-errors.ts          # pre-response network nominal error
     │   └── sse.ts                       # transport-neutral SSE framing + typed event parser
     ├── features/
     │   ├── auth/
@@ -103,7 +109,8 @@ M1 必须隐藏或不注册的入口：Settings、KNOWLEDGE_GRAPH、IMPORT_ANALY
 
 ### 4.1 全局壳
 
-- `providers.tsx` 初始化 QueryClient、全局错误边界、开发环境 React Query Devtools（可选）。
+- `providers.tsx` 初始化 session-scoped QueryClient owner 与 keyed provider、全局错误边界、开发环境 React Query
+  Devtools（可选）。QueryClient 不是跨账号复用的 browser-realm singleton。
 - `AuthGate` 只消费 `GET /api/v1/auth/me` 结果，不解析 cookie。
 - `WorkspaceShell` 负责左侧导航、顶部项目状态、阶段提示、主内容插槽。
 - 页面第一屏必须是可操作工作台，不做 hero、宣传卡片或说明页。
@@ -133,14 +140,21 @@ definition 并封装 typed wrapper；组件 / page 不能直接调用通用 clie
 组件和 feature hook 不直接调用 `fetch`。`src/api/client.ts` 提供 `defineEndpoint()`、`requestJson()` 与 `openSse()`；endpoint
 definition 与对应 typed wrapper 放在消费它的 feature `api.ts`，不建立一个由 M1.C.02 预先枚举所有业务接口的中央注册表。
 
-每个 endpoint definition 同时固定 method、path builder、请求 schema、JSON response / SSE event schema 与下列策略；策略不能从
-HTTP method 推断：
+每个 endpoint definition 同时固定 method、path builder、请求 schema、JSON response / SSE event schema 与下列策略；SSE endpoint
+还必须固定 `sseFramingLimits { maxLineBytes, maxEventDataBytes, maxDataLines }`，由 `openSse()` 连同 stream/schema 原样交给 parser。
+策略和 limits 都不能从 HTTP method、schema 或调用现场猜测：
 
 ```typescript
 interface EndpointPolicy {
   csrf: "required" | "none";
   idempotency: "required" | "forbidden";
   response: "json" | "sse";
+}
+
+interface SseFramingLimits {
+  maxLineBytes: number;
+  maxEventDataBytes: number;
+  maxDataLines: number;
 }
 
 interface RequestContext {
@@ -189,12 +203,32 @@ interface OperationIdentity extends RequestContext {
 
 1. 第一次写操作前调用 `GET /api/auth/csrf`。
 2. token 只存在内存，不写 localStorage / IndexedDB。
-3. 收到 `auth.csrf_invalid` 时清空缓存，自动重新取一次 token 并重试一次同一写请求。
+3. 收到 `auth.csrf_invalid` 时先确认调用捕获的内存 generation 与持久 `auth_epoch` 都未变化；只有稳定同 epoch 才清缓存、重新取
+   一次 token 并重试同一写请求。epoch 已变化则直接本地取消，绝不 refresh/replay。
 4. 第二次仍失败则把 `ApiError` 抛给页面层显示。
-5. 成功登录和 logout 都清空旧内存 token；新登录 epoch 再按第 1 步读取服务端已经轮换的 token。
+5. login/logout **发请求前**把 `localStorage` 的 `nm.auth_epoch` 写为新的 `transitioning` marker，与当前内存 generation 一起推进，清空旧 token，并 abort 旧
+   generation 的 CSRF load 与除 `/api/auth/*` lifecycle 外的在途请求；新登录 epoch 再按第 1 步读取服务端已经轮换的 token。
 
 第 3 步是 client 唯一透明 replay：重放必须复用相同 body、trace 与已有 Idempotency-Key。后端在 CSRF 失败时尚未进入 parse /
 service / 幂等保护区，因此这不是通用 mutation retry 的例外入口；网络错误、timeout 或结果未知不能借此分支自动重放。
+CSRF cache、共享中的 loader 与所有非 auth-lifecycle transport continuation 都必须持有同一 generation lease，并在每个异步
+边界后同时校验内存 generation 与持久 `nm.auth_epoch`；marker 是 strict union：
+`{ version:1, epoch_id:UUIDv7, phase:'settled' } | { version:1, epoch_id:UUIDv7, phase:'transitioning', kind:'login'|'logout' }`，
+settled 禁止 kind、transitioning 必带 kind，且不保存 session/CSRF、用户、tenant 或正文。只有 auth/me 对账完成且 storage 中仍是同一 `epoch_id`，发起方
+才可把 phase 从 transitioning 改为 settled，旧 transition 的迟到完成不得覆盖新 marker。同源其他 tab 写入后由 `storage` 事件即时
+失效当前页；非 owner tab 在 transitioning 期间持续遮罩且不 reload/auth-me，owner 只能持动态 capability 走精确 lifecycle/auth-me
+控制面，settled 后其他 tab 才 reload；休眠页在 `focus/pageshow` 与 continuation 回来时
+补检。generation 变化或 phase 非 settled 时，旧
+load 不得回写 cache，旧请求不得刷新 / replay，GET/SSE 也不得把迟到数据交付给新页面状态。
+该路径以本地
+`CsrfSessionEpochChangedError` 收敛，不伪装成后端 `ApiError`。
+
+`src/api/auth-epoch.ts` 是 marker、generation、AbortSignal、admission 与 transition ownership 的唯一 owner；`csrf.ts` 只消费 lease。
+同源两把 Web Lock 固定顺序：`nm.auth_epoch.transition.v1` 由 login/logout 全程 exclusive 持有以保证跨 tab 单 owner；owner 先写
+transitioning marker/abort 旧 lease，再对 `nm.auth_epoch.cookie.v1` 取 exclusive barrier，等待持该锁 shared 模式的 CSRF cookie load
+真实 settle 后，才执行 lifecycle + auth/me reconcile。不能先等 cookie lock 再写 marker，否则旧 loader 无法收到 abort 而死锁。普通 GET/SSE 不持长锁，只受 marker/signal
+fence，避免 logout 被长流卡死。Storage/Web Locks 不可用、marker 缺失（非首次初始化）或损坏时 fail closed；BroadcastChannel 可选，
+只作低延迟唤醒，正确性来自 storage 回读。外部 settled marker 也不能被旧页面静默采纳为新 lease，必须走 stale/reload。
 
 ### 5.3 错误对象
 
@@ -208,10 +242,15 @@ interface ApiError extends Error {
   requestId: string;
   traceId: string;
   current?: unknown;
+  blockedTerms?: readonly ContentSafetyBlockedTerm[];
+  blockedTermsTruncated?: boolean;
 }
 ```
 
 页面层只按 `errorCode` 查 `src/api/errors.ts` 的 zh-CN 常量；API 层、data hook 和 service hook 不拼用户可见中文。
+`blockedTerms / blockedTermsTruncated` 只在 `content_safety.blocked / content_safety.revert_blocked` 成对存在，必须取专用 shared schema
+校验后的 `blocked_terms / blocked_terms_truncated`，供编辑器高亮、定位并提示“仅展示首批结果”；不得塞回只允许标量的 `params`，
+也不得在校验后丢弃。真实 `blocked_terms_count / severity` 继续从已校验 params 读取。
 
 ---
 
@@ -282,7 +321,7 @@ Chapter detail 的 `include_content` 会改变响应字段、Gitea 访问与错�
 
 | 数据 | 默认策略 | Mutation 成功后 |
 |---|---|---|
-| `authMe` | stale 60s；401 不 retry | 登录成功、logout、session 过期都切换 session epoch并清全部内存 query/UI 状态；新 epoch 重新读取 |
+| `authMe` | stale 60s；401 不 retry | 登录成功、logout、session 过期都切换 session epoch并轮换整个 QueryClient identity、清 UI 状态；新 epoch 重新读取 |
 | 项目列表 | stale 30s；固定 20 条、cursor 只进 infinite pageParam | create 不 optimistic 插行；success/same-key replay 后 invalidate list |
 | 项目详情 | stale 15s | stage advance / patch 后 invalidate detail |
 | Director messages | stale 10s；以 `client_message_id` 追加/对账 optimistic user message | send 成功、HTTP abort 或未知网络结果后 invalidate messages |
@@ -290,13 +329,17 @@ Chapter detail 的 `include_content` 会改变响应字段、Gitea 访问与错�
 | 规则 | stale 15s；cursor 只进 infinite `pageParams` | create/PATCH 不乐观改写任一分页 cache；成功或对账确认目标已达成后失效 `qk.rulesRoot(projectId)` 下全部 filter 变体 |
 | 章节列表 | stale 15s；M1 固定 50 条、cursor 只进 infinite pageParam | create / generate done / review / decision / publish / revert 后按契约 invalidate 当前项目 list |
 | 章节详情 | stale 15s；`include_content` 显式进入 key | 详情变化时 prefix-invalidate `qk.chapterRoot(chapterId)` 下 false/true 两种模式；不得互相覆盖 |
-| L2 chapter draft | 仅编辑器打开期间内存缓存；`gcTime` 有界，不持久化 | save 后写回 revision；discard/publish/logout 后 remove；revert 后 invalidate/refetch 但不清内容，409 时以 current 对账 |
+| L2 chapter draft | 仅编辑器打开期间内存缓存；browser `gcTime` 有界，不持久化；SSR request-local client 为 `Infinity` | save 后写回 revision；discard/publish/logout 后 remove；revert 后 invalidate/refetch 但不清内容，409 时以 current 对账 |
 | version content by sha | immutable；`staleTime: Infinity` | sha 内容不可变，不主动失效 |
 
-Retry 规则只作用于 query：只有尚未收到 HTTP response 的网络错误最多重试 1 次；任何已经转换成 `ApiError` 的 HTTP / 业务
-错误都不自动重试。mutation 全局
+Retry 规则只作用于 query：只有 transport 在 `fetch` 自身尚未返回 HTTP `Response` 时包装的
+`ApiPreResponseNetworkError` 最多重试 1 次；裸 `TypeError` 不能证明失败阶段，response body/schema/程序错误与任何已经转换成
+`ApiError` 的 HTTP / 业务错误都不自动重试。mutation 全局
 `retry: false`；feature 可按已确认业务契约做 refetch、same-key replay 或由用户显式发起新操作，但不能把它伪装成 React Query /
 API client 的通用自动 retry。
+
+有限 `gcTime` 只属于 browser cache policy。Next Client Component 也会参与首屏服务端预渲染，因此 SSR request-local
+QueryClient 必须使用 `gcTime: Infinity`，不得为每个请求创建捕获 cache 的五分钟 timer；不能依赖服务端不存在的 effect cleanup。
 
 ---
 
@@ -339,7 +382,8 @@ Zustand 只存 UI 状态：当前侧栏折叠、当前打开的弹窗、当前�
 | 错误码 | 前端处理 |
 |---|---|
 | `auth.session_expired` | 清 query cache 中的 auth 状态，跳登录页；保留 `next`。 |
-| `auth.csrf_invalid` | API client 自动刷新 CSRF 并重试一次；仍失败则显示错误。 |
+| `auth.session_already_active` | 只交 Auth feature 调一次 `auth/me` 恢复已有 session；不进通用 409 conflict UI，不重复 POST credentials。 |
+| `auth.csrf_invalid` | 仅持久 `auth_epoch` settled 且与请求 lease 相同时自动刷新 CSRF 并重试一次；epoch 变化则本地取消。 |
 | `request.validation_failed` | 表单字段能定位则 inline；不能定位则页面顶部错误。 |
 | `request.invalid_cursor` | 停止自动翻页，显示“列表状态已失效，请刷新”。 |
 | `*.not_found` | 对路由资源显示 404；对嵌套资源显示局部空态。 |
@@ -381,7 +425,10 @@ Writer generate 是 `POST` 并要求 `Accept: text/event-stream`、CSRF、Idempo
 - 从 `openSse()` 的成功 byte stream 做增量 UTF-8 decode，正确拼接跨 buffer 的行和 event。
 - 逐行解析 `data: {...}`，忽略 comment / heartbeat，并用 endpoint event schema（M1 Writer 使用 shared SSE schema）把 JSON 收窄成
   typed chunk。
-- malformed framing、JSON、unknown event type 或不完整的尾部 event fail loud；abort / reader close 时移除 listener 并释放 reader。
+- 用 shared byte-level line framer 单遍处理输入，按 endpoint limits 在复制 / decode 前限制 line bytes，并在聚合 data 前限制 event bytes
+  与 data line 数；超限归 `malformed_framing`。不得先完整 decode 巨型 source chunk、反复扫描已接受前缀或累积百万碎片对象。
+- malformed framing、JSON、unknown event type 或不完整的尾部 event fail loud；async generator 即使停在 `yield` 且 consumer 不再
+  `next()/return()`，abort owner 也必须独立完成 listener removal 与 `cancel → await settle → release reader`。
 
 它不理解 Writer UI state，不做 `sequence` / `usage_event_id` 去重，不更新 React Query，也不决定 retry / reconnect。
 
@@ -465,13 +512,29 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
 
 - `/login` 只显示 dev credentials 登录表单。
 - Auth feature 把 `/`、`/login`、AuthGate、dev login、logout 与 `auth.session_expired` 统一为 session epoch 状态机；
-  同一时刻最多一个 login/logout transition。页面和业务 query 只能在 `auth/me` 已确认当前 user + tenant 后渲染，不解析 cookie。
+  同一 origin 同时只允许一个账号，同一时刻最多一个跨 tab login/logout transition。页面和业务 query 只能在 `auth/me` 已确认当前
+  user + tenant 后渲染，不解析 cookie。
+- M1 不支持登录态账号热切换：已认证访问 `/login` 直接回当前应用；过期表单或直接调用 dev-login 若携带有效 session，服务端返回
+  `auth.session_already_active` 且不改 cookie，前端只做一次 `auth/me` 对账。切换账号必须严格执行全局 logout → 所有 tab
+  anonymous/stale_session → 再 login，新账号不得继承旧操作或页面内存。
+- Auth feature 用 `nm.auth_epoch` 持久 marker 协调 tab。每次 login/logout 在 fetch 前写新的 transitioning epoch；本 tab同步失效，其他 tab 的
+  `storage` handler 立即遮住旧 UI、关闭业务 admission、abort 请求/SSE/CSRF、先 checkpoint 可恢复 L1，再清 Query/Zustand/内存 L2
+  与 token，但在 marker settled 前不 reload 成旧 cookie 对应页面。发起方完成 auth/me 后以 epoch_id 条件提交 settled，其他 tab 才
+  reload；login owner/结果 unknown 可用 auth/me 收敛实际登录态，logout unknown 保持 transitioning/logout_pending，仅允许继续退出。
+  `storage` 事件不承担唯一正确性：所有 transport continuation、`focus`、`pageshow` 都回读 marker。
+- transition 在同源 transition lock 的 exclusive ownership 内覆盖 cookie barrier、lifecycle fetch 与 auth/me；login unknown 可在同 transition 内对账后 settled，
+  logout unknown 保留 kind=logout 的 transitioning marker，只能持相同 epoch ownership 继续退出。owner 崩溃后的页面不得自行改写
+  settled：login 可显式 auth/me 恢复，logout 只提供“继续退出”。并发 transition 的败方必须在任何 auth HTTP 前 fail closed。
 - 登录 POST 成功或网络结果未知时都不能直接把表单响应当成应用登录态：先清旧内存 CSRF token，再调用
   `GET /api/v1/auth/me` 对账。读到有效 user/tenant 才建立新 epoch并跳 `next` 或 `/projects`；401 则回到可重试表单，
   不盲目再次 POST credentials 生成额外 session。明确凭证/provider 失败不得清除另一个仍有效 epoch 的缓存或伪造跳转。
-- 每次成功 login/logout/session-expired 都在显示下一页面前清除上一 epoch 的全部 React Query cache、Zustand 敏感 UI 与内存 L2
-  draft；不得只 invalidate `authMe` 后让 project/chapter/rule 正文短暂暴露给下一用户。L1 作者草稿继续按编辑器版本围栏保留，
-  不在本项无条件删除或跨账号自动恢复。
+- 每次成功 login/logout/session-expired 都在显示下一页面前轮换上一 epoch 的整个 QueryClient identity，并以 generation key
+  remount provider 子树，同时清 Zustand 敏感 UI 与内存 L2 draft；`QueryClient.clear()` 只用于释放退休 client 的 cache/timer，
+  不能充当 session isolation。旧 observer 或迟到 mutation callback 即使继续运行也只能访问永久退休的 client，绝不能回填新
+  epoch。该轮换仍必须排在可恢复 L1 checkpoint 之后，不得为提前清 L2 丢失 dirty 正文；不得只 invalidate `authMe` 后让
+  project/chapter/rule 正文短暂暴露给下一用户。L1 作者草稿继续按编辑器版本围栏保留，不在本项无条件删除或跨账号自动恢复。
+  持有 auth transition capability 的 controller 必须位于 keyed QueryClientProvider 子树之外、session owner context 之内，不能在
+  轮换时把负责完成 auth/me/settled 的自身一起卸载；普通 page/feature 不得直接推进 QueryClient generation。
 - logout 请求期间先关闭业务写入口；明确 2xx 或 session-expired 后清内存并跳登录。网络结果未知时保持阻塞
   `logout_pending`，不重新展示缓存工作台；“继续退出”可重放无 body 的幂等 logout，不能把断线当作已结束服务端 session。
 - `next` 只接受站内绝对 path：必须以单个 `/` 开头，拒绝 `//`、scheme、host、反斜线与控制字符；非法值回退
@@ -673,15 +736,18 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
 M1.C.* 完成时至少覆盖：
 
 - API client 单测：endpoint policy 的 JSON/SSE、CSRF 与 required/forbidden idempotency 组合；成功/错误 envelope；CSRF 原样重放
-  恰一次；普通网络失败只发一次；key/trace 复用；禁止 body 带 `tenant_id` / `user_id`。
+  恰一次；session generation 切换会取消 pending load、阻断旧请求 refresh/replay/迟到交付；普通网络失败只发一次；key/trace
+  复用；禁止 body 带 `tenant_id` / `user_id`；两种 content-safety 错误保留已验证 `blockedTerms`，缺失 / 非法 / 非安全码夹带
+  均 fail loud；浏览器 helper 的类型与运行时都拒绝 server-derived `chapter.review` key。
 - 通用状态映射单测：project / chapter / draft 基础枚举与错误文案都有保守 fallback；Writer / AutoReview / Revert 的业务动作矩阵
   分别由消费 feature 验收，不让通用基元抢其状态所有权。
 - Query key / policy 单测：所有 key 由工厂生成，包含 project / chapter / chapterDraft 维度，不包含 tenant；Rule 四种 filter 组合
   不碰撞，省略/undefined 规范等价，cursor 只在 pageParams，filter change 重置 null，prefix invalidation 命中同项目全部变体且不
   命中其它项目；Chapter detail false/true 两种 key 不碰撞，chapterRoot 同时命中二者且 metadata refetch 不清正文；
   query 网络错误最多 retry 1 次，mutation retry 关闭，draft 不持久化。
-- SSE parser 单测：跨 byte framing、comment/heartbeat、所有 typed chunk、malformed JSON/schema、truncated event、abort 与 reader/listener
-  收敛；不得断言任何 Writer 状态或 query invalidation。
+- SSE parser 单测：跨 byte framing、comment/heartbeat、所有 typed chunk、malformed JSON/schema、truncated event、byte limits exact/`+1`、
+  单个巨型 source chunk、合法截断 content-safety payload、abort 后 abandon/cancel failure 与 reader/listener 收敛；不得断言任何 Writer
+  状态或 query invalidation。
 - Writer reducer 单测：sequence 去重、gap/desynced、usage_event_id 去重、多 attempt usage、error + done、terminal 后迟到 chunk、
   terminal-only success replay、本地 abort 与 partial/durable effect 边界。
 - Writer 动作/身份测试：BACKLOG、REVISING、paused、streaming 与四个非生成状态的按钮矩阵；未知结果只复用原 key，明确
@@ -705,7 +771,13 @@ M1.C.* 完成时至少覆盖：
 - Author-intent 测试：六类 kind、Rule revision/reload-only、跨项目 outline/重复 ID/越界反例、basis 改变强制重审、冻结 snapshot
   在后续 Rule PATCH 后不漂移；Reviewer 不以“旧 Outline 未出现”单因子判错，但硬冲突仍可报告。
 - Auth/session 测试：root/login/AuthGate 的 anonymous/authenticated/expired；login unknown 先 auth/me、不重复 POST；logout unknown
-  保持阻塞且可幂等继续；epoch 切换清全部内存 query/Zustand/L2；非法 external/protocol-relative `next` 只回退 `/projects`。
+  保持阻塞且可幂等继续；有效 session 的 dev-login 409 且零 cookie/session 变化；双 realm 的 transition-start、`storage` 即时失效、
+  错过事件后 focus/pageshow 补检、旧 CSRF/write/GET/SSE 零 replay/交付；epoch 切换先 checkpoint L1 再清全部内存
+  query/Zustand/L2；QueryClient identity 轮换须以 active observer 与迟到 mutation callback 证明新 provider 零旧数据；shared/exclusive
+  Web Lock 顺序、并发 transition 单 owner、marker 损坏/Storage/Locks 不可用 fail closed、dispose
+  零 listener/channel/lock 残留；非法 external/protocol-relative `next` 只回退 `/projects`。
+- Query policy 测试：SSR request-local query 使用 `gcTime: Infinity` 且零 GC timer，browser 仍为五分钟有界；只有真实 transport
+  pre-response marker 可 retry 一次，fetch 已返回后 response body 抛裸 `TypeError` 必须零 retry。
 - Projects 测试：20 条 cursor pages、空态/load-more、五模板与四字段 create；double-click/unknown/Gitea same-key，
   title/template known failure 后新操作；零 optimistic row、成功精确 ID 跳转；无 status filter、advanced create 字段或 delete UI。
 - Chapters 基座测试：50 条 cursor pages、无 status/volume filter；默认卷/可选 Rule assertion、same-key create/number conflict、

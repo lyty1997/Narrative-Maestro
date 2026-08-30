@@ -31,7 +31,7 @@ function isConflictDomainError(err: DomainError): err is ConflictDomainError<Con
 export function translateDomainError(err: DomainError): AppError {
   if (err instanceof ContentSafetyDomainError) {
     // err.code 已收窄到内容安全子集（blocked / revert_blocked）：透传给 ContentSafetyError 以驱动前端引导分流（#99）。
-    return new ContentSafetyError(err.code, err.blockedTerms, {
+    return new ContentSafetyError(err.code, err.blockedTerms, err.blockedTermsTruncated, {
       params: err.params,
       httpStatus: err.httpStatus,
       logMessage: err.message,

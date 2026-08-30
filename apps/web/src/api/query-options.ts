@@ -1,0 +1,265 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：把 M1 cursor 查询的完整 key 与 pageParam 重建为 typed feature API 请求。
+ */
+
+import type { RuleListFilters } from "@narrative-maestro/shared";
+import {
+  infiniteQueryOptions,
+  type InfiniteData,
+  type QueryKey,
+  type UseInfiniteQueryOptions
+} from "@tanstack/react-query";
+
+import {
+  canonicalizeRuleListFilters,
+  qk,
+  type ChapterListQueryKey,
+  type ProjectListQueryKey,
+  type RuleListQueryKey
+} from "./query-keys.ts";
+
+export const PROJECT_LIST_PAGE_SIZE = 20 as const;
+export const RULE_LIST_PAGE_SIZE = 20 as const;
+export const CHAPTER_LIST_PAGE_SIZE = 50 as const;
+
+export type QueryInputContractFailure = "malformed_query_key" | "invalid_page_param";
+
+export class QueryInputContractError extends Error {
+  override readonly name = "QueryInputContractError";
+  readonly reason: QueryInputContractFailure;
+
+  constructor(reason: QueryInputContractFailure, message: string) {
+    super(message);
+    this.reason = reason;
+  }
+}
+
+export interface CursorPage {
+  readonly next_cursor: string | null;
+}
+
+export interface ProjectListPageRequest {
+  readonly limit: typeof PROJECT_LIST_PAGE_SIZE;
+  readonly cursor?: string;
+}
+
+export interface RuleListPageRequest {
+  readonly project_id: string;
+  readonly chapter_number?: number;
+  readonly volume_id?: string;
+  readonly limit: typeof RULE_LIST_PAGE_SIZE;
+  readonly cursor?: string;
+}
+
+export interface ChapterListPageRequest {
+  readonly project_id: string;
+  readonly limit: typeof CHAPTER_LIST_PAGE_SIZE;
+  readonly cursor?: string;
+}
+
+export interface ChapterDetailRequest {
+  readonly chapter_id: string;
+  readonly include_content: "true" | "false";
+}
+
+interface CursorQueryContext<TQueryKey extends QueryKey> {
+  readonly queryKey: TQueryKey;
+  readonly pageParam: string | null;
+}
+
+type CursorInfiniteQueryOptions<
+  TPage extends CursorPage,
+  TQueryKey extends QueryKey
+> = UseInfiniteQueryOptions<TPage, Error, InfiniteData<TPage, string | null>, TQueryKey, string | null>;
+
+export type CursorPageFetcher<TRequest, TPage extends CursorPage> = (
+  request: TRequest,
+  signal: AbortSignal
+) => Promise<TPage>;
+
+function malformedQueryKey(message: string): QueryInputContractError {
+  return new QueryInputContractError("malformed_query_key", message);
+}
+
+function assertStringDimension(value: unknown, label: string): asserts value is string {
+  if (typeof value !== "string" || value.length === 0) {
+    throw malformedQueryKey(`${label} 必须是非空字符串`);
+  }
+}
+
+function cursorField(pageParam: unknown): Readonly<{ cursor?: string }> {
+  if (pageParam === null) {
+    return {};
+  }
+  if (typeof pageParam !== "string") {
+    throw new QueryInputContractError("invalid_page_param", "cursor pageParam 必须是 string 或 null");
+  }
+  return { cursor: pageParam };
+}
+
+function parseProjectListKey(queryKey: readonly unknown[]): void {
+  if (queryKey.length !== 2 || queryKey[0] !== "projects" || queryKey[1] !== "list") {
+    throw malformedQueryKey("Project list query key 必须来自 qk.projects() ");
+  }
+}
+
+function parseChapterListKey(queryKey: readonly unknown[]): string {
+  if (queryKey.length !== 3 || queryKey[0] !== "chapters" || queryKey[1] !== "list") {
+    throw malformedQueryKey("Chapter list query key 必须来自 qk.chapters(projectId)");
+  }
+  const projectId = queryKey[2];
+  assertStringDimension(projectId, "Chapter list projectId");
+  return projectId;
+}
+
+function parseRuleListKey(queryKey: readonly unknown[]): Readonly<{
+  projectId: string;
+  filters: ReturnType<typeof canonicalizeRuleListFilters>;
+}> {
+  if (queryKey.length !== 4 || queryKey[0] !== "rules" || queryKey[1] !== "list") {
+    throw malformedQueryKey("Rule list query key 必须来自 qk.rules(projectId, filters)");
+  }
+  const projectId = queryKey[2];
+  assertStringDimension(projectId, "Rule list projectId");
+
+  const rawFilters = queryKey[3];
+  if (typeof rawFilters !== "object" || rawFilters === null || Array.isArray(rawFilters)) {
+    throw malformedQueryKey("Rule list query key 缺少 canonical filters");
+  }
+  const filterKeys = Object.keys(rawFilters).sort();
+  if (filterKeys.length !== 2 || filterKeys[0] !== "chapter_number" || filterKeys[1] !== "volume_id") {
+    throw malformedQueryKey("Rule list canonical filters 必须显式包含 chapter_number/volume_id");
+  }
+
+  const chapterNumber: unknown = Reflect.get(rawFilters, "chapter_number");
+  const volumeId: unknown = Reflect.get(rawFilters, "volume_id");
+  if (chapterNumber !== null && typeof chapterNumber !== "number") {
+    throw malformedQueryKey("Rule list canonical chapter_number 必须是 number 或 null");
+  }
+  if (volumeId !== null && typeof volumeId !== "string") {
+    throw malformedQueryKey("Rule list canonical volume_id 必须是 string 或 null");
+  }
+
+  const canonical = canonicalizeRuleListFilters({
+    ...(chapterNumber === null ? {} : { chapter_number: chapterNumber }),
+    ...(volumeId === null ? {} : { volume_id: volumeId })
+  });
+  if (canonical.chapter_number !== chapterNumber || canonical.volume_id !== volumeId) {
+    throw malformedQueryKey("Rule list query key filters 尚未规范化");
+  }
+  return { projectId, filters: canonical };
+}
+
+export function projectListPageRequestFromContext(
+  context: CursorQueryContext<ProjectListQueryKey>
+): ProjectListPageRequest {
+  parseProjectListKey(context.queryKey);
+  return {
+    limit: PROJECT_LIST_PAGE_SIZE,
+    ...cursorField(context.pageParam)
+  };
+}
+
+export function ruleListPageRequestFromContext(
+  context: CursorQueryContext<RuleListQueryKey>
+): RuleListPageRequest {
+  const { projectId, filters } = parseRuleListKey(context.queryKey);
+  return {
+    project_id: projectId,
+    ...(filters.chapter_number === null ? {} : { chapter_number: filters.chapter_number }),
+    ...(filters.volume_id === null ? {} : { volume_id: filters.volume_id }),
+    limit: RULE_LIST_PAGE_SIZE,
+    ...cursorField(context.pageParam)
+  };
+}
+
+export function chapterListPageRequestFromContext(
+  context: CursorQueryContext<ChapterListQueryKey>
+): ChapterListPageRequest {
+  return {
+    project_id: parseChapterListKey(context.queryKey),
+    limit: CHAPTER_LIST_PAGE_SIZE,
+    ...cursorField(context.pageParam)
+  };
+}
+
+export function chapterDetailRequestFromQueryKey(queryKey: QueryKey): ChapterDetailRequest {
+  if (queryKey.length !== 4 || queryKey[0] !== "chapters" || queryKey[1] !== "detail") {
+    throw malformedQueryKey("Chapter detail query key 必须来自 qk.chapter(chapterId, includeContent)");
+  }
+  const chapterId = queryKey[2];
+  assertStringDimension(chapterId, "Chapter detail chapterId");
+  const mode = queryKey[3];
+  const includeContent: unknown =
+    typeof mode === "object" && mode !== null ? Reflect.get(mode, "include_content") : undefined;
+  if (
+    typeof mode !== "object" ||
+    mode === null ||
+    Array.isArray(mode) ||
+    Object.keys(mode).length !== 1 ||
+    typeof includeContent !== "boolean"
+  ) {
+    throw malformedQueryKey("Chapter detail query key 缺少显式 include_content boolean");
+  }
+  return {
+    chapter_id: chapterId,
+    include_content: includeContent ? "true" : "false"
+  };
+}
+
+export function createProjectListInfiniteQueryOptions<TPage extends CursorPage>(
+  fetchPage: CursorPageFetcher<ProjectListPageRequest, TPage>
+): CursorInfiniteQueryOptions<TPage, ProjectListQueryKey> {
+  return infiniteQueryOptions<
+    TPage,
+    Error,
+    InfiniteData<TPage, string | null>,
+    ProjectListQueryKey,
+    string | null
+  >({
+    queryKey: qk.projects(),
+    initialPageParam: null as string | null,
+    queryFn: (context) => fetchPage(projectListPageRequestFromContext(context), context.signal),
+    getNextPageParam: (lastPage) => lastPage.next_cursor
+  });
+}
+
+export function createRuleListInfiniteQueryOptions<TPage extends CursorPage>(
+  projectId: string,
+  filters: RuleListFilters,
+  fetchPage: CursorPageFetcher<RuleListPageRequest, TPage>
+): CursorInfiniteQueryOptions<TPage, RuleListQueryKey> {
+  return infiniteQueryOptions<
+    TPage,
+    Error,
+    InfiniteData<TPage, string | null>,
+    RuleListQueryKey,
+    string | null
+  >({
+    queryKey: qk.rules(projectId, filters),
+    initialPageParam: null as string | null,
+    // filters 只能来自 context.queryKey；fetcher 不会再收到一份可能漂移的闭包输入。
+    queryFn: (context) => fetchPage(ruleListPageRequestFromContext(context), context.signal),
+    getNextPageParam: (lastPage) => lastPage.next_cursor
+  });
+}
+
+export function createChapterListInfiniteQueryOptions<TPage extends CursorPage>(
+  projectId: string,
+  fetchPage: CursorPageFetcher<ChapterListPageRequest, TPage>
+): CursorInfiniteQueryOptions<TPage, ChapterListQueryKey> {
+  return infiniteQueryOptions<
+    TPage,
+    Error,
+    InfiniteData<TPage, string | null>,
+    ChapterListQueryKey,
+    string | null
+  >({
+    queryKey: qk.chapters(projectId),
+    initialPageParam: null as string | null,
+    queryFn: (context) => fetchPage(chapterListPageRequestFromContext(context), context.signal),
+    getNextPageParam: (lastPage) => lastPage.next_cursor
+  });
+}

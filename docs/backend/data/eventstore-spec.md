@@ -276,9 +276,12 @@ Writer M1 的同一 `task_id` 最多允许累计 6 条已提交 usage 的物理 
 
 | kind | payload |
 |---|---|
-| `content_safety.blocked` | `{ source: 'chat_input' \| 'chapter_draft' \| 'inspiration' \| 'commit', severity: 'critical' \| 'warning', blocked_terms_summary: [{ term_hash: SHA256Hex, category: string, severity: 'critical' \| 'warning', occurrence_count: positive integer }] }` |
+| `content_safety.blocked` | `{ source: 'chat_input' \| 'chapter_draft' \| 'inspiration' \| 'commit', severity: 'critical' \| 'warning', blocked_terms_count: positive integer, blocked_terms_truncated: boolean, blocked_terms_summary: [{ term_hash: SHA256Hex, category: string, severity: 'critical' \| 'warning', retained_occurrence_count: positive integer }] }` |
 
-`severity` 取本次命中项的最高等级（任一 `critical` 即为 `critical`）；`blocked_terms_summary` 每个不同 term 一项，`occurrence_count` 为该 term 的位置数量。审计事件禁止写完整原文、命中词明文和 positions；`term_hash` 固定为 UTF-8 term 的小写 SHA-256 hex。幂等写仅在失败终态 CAS 确认由本次请求落定时，于同一 PG 事务追加该事件，正常 replay 不得重复追加。
+`severity / blocked_terms_count` 基于全部真实命中；`blocked_terms_summary` 只覆盖 remediation 快照内 term，
+`retained_occurrence_count` 是实际保留的位置数。`blocked_terms_truncated=true` 时 summary 不得冒充完整集合。审计事件禁止写完整原文、
+命中词明文和 positions；`term_hash` 固定为 UTF-8 term 的小写 SHA-256 hex。幂等写仅在失败终态 CAS 确认由本次请求落定时，
+于同一 PG 事务追加该事件，正常 replay 不得重复追加。
 
 ### 4.9 import.* — 导入流程
 

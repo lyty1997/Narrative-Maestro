@@ -28,15 +28,24 @@ Phase 1 是 SaaS 形态，平台承担内容托管者的法律责任。中国境
 **ContentSafetyService**（普通服务，非 Agent）统一接口：
 
 ```typescript
-interface ContentSafetyResult {
-  ok: boolean;
-  blocked_terms: Array<{
-    term: string;
-    severity: 'critical' | 'warning';
-    category: string;                      // 'minor' | 'terror' | 'political' | ...
-    positions: Array<{ start: number; end: number }>;  // 原文 UTF-16 码元半开区间 [start,end)，可直接传给 String.slice；归一化在匹配内部进行，positions 始终映射回归一化前的原文；每 term 最多 100 项（超出按正文顺序截断，见"实现要点·positions 上限"）
-  }>;
-}
+const MAX_BLOCKED_TERMS_SNAPSHOT = 256;
+const MAX_BLOCKED_POSITIONS_SNAPSHOT = 4_096;
+
+type ContentSafetyResult =
+  | { ok: true; blocked_terms: [] }
+  | {
+      ok: false;
+      severity: 'critical' | 'warning'; // 全部真实命中项的最高等级，不从截断快照反推
+      blocked_terms_count: number; // 全部真实命中的不同 term 数
+      blocked_terms_truncated: boolean; // 任一 term / position 未进入 remediation 快照即为 true
+      blocked_terms: Array<{
+        term: string;
+        severity: 'critical' | 'warning';
+        category: string; // 'minor' | 'terror' | 'political' | ...
+        // 原文 UTF-16 码元半开区间；可直接传给 String.slice。
+        positions: Array<{ start: number; end: number }>;
+      }>;
+    };
 
 interface ContentSafetyService {
   check(text: string, source: 'chat_input' | 'chapter_draft' | 'inspiration' | 'commit'): Promise<ContentSafetyResult>;
@@ -53,7 +62,9 @@ interface ContentSafetyService {
   - **偏移映射**：归一化会改变字符位置，扫描端须保留 归一化索引→原文索引 的映射，使命中 `positions` 始终指回**归一化前的原文**（供前端高亮与 EventStore occurrence 定位）；请求路径用单遍扫描 + “最长归一化 term”大小的定长偏移窗口，禁止按正文长度构造 code point / 起止位置等多套 O(n) JavaScript 数组
   - **同形异码（homoglyph）** 归一化无法覆盖（如西里尔 `а` 冒充拉丁 `a`），Phase 1 不做，见 §3 Phase 2
 - 调用方：API middleware（L1）/ Writer 与 publish / revert 的 git commit hook（L3）/ LLM Gateway 在 content_filter 错误时辅助判定原因
-- 命中后返回专用错误封套：普通标量 `params` 之外，顶层 `blocked_terms` 保留 term / severity / category / positions，供前端高亮；首次失败与同幂等键 replay 必须复用同一冻结结果
+- 命中后返回专用错误封套：普通标量 `params` 之外，顶层 `blocked_terms` 保留 term / severity / category / positions，
+  `blocked_terms_truncated` 明示这只是有界 remediation 快照；供前端高亮的同时保留真实 `blocked_terms_count / severity`。
+  首次失败与同幂等键 replay 必须复用同一冻结结果。
 - **L1 与幂等顺序**：带 `Idempotency-Key` 的入口先完成认证、CSRF、body/shared-schema 与资源可见性校验，再执行
   `idempotency.begin`，之后才扫描 L1，最后才允许取得业务 lease 和持久化正文。schema / auth 拒绝仍在幂等保护区外；
   L1 命中则不取 lease、不写业务正文、不调用 provider，但必须把首次 `content_safety.blocked` status/body（含
@@ -67,7 +78,10 @@ interface ContentSafetyService {
   审计。freeze 是临时 ledger 的终态提交点，service 按 `side_thread_id + client_message_id` 幂等追加审计后才恢复该 422；
   回包歧义、freeze 后崩溃与 shutdown 竞态必须由 replay 补齐审计，不能让同一冻结结果先返回 503、后返回 422。完整顺序见
   `../backend/api/m1-api-contract.md §7.3`。
-- **positions 上限**（F4，#19）：单个 term 的 `positions` 最多保留 100 项——命中超过 100 次时按**正文顺序保留前 100 处**、其余截断；schema 侧 `ContentSafetyPositionSchema` 数组 `.max(100)` 单源约束，扫描端每 term 满 100 即停止收集偏移。上限只截断高亮定位量，**不放宽阻断**：`ok=false`、`blocked_terms_count`（不同命中 term 数）与 severity 汇总均不受影响；目的是防止超大正文里高频短词把命中快照、响应体与 EventStore occurrence 撑爆
+- **remediation 快照上限**：共享常量固定最多返回 256 个不同 term、全部 term 合计最多 4,096 个 positions，且单个 term
+  仍最多 100 项。扫描端按正文扫描命中顺序保留快照（end 升序，同一 end 按词表序），任一 term 或 position 被省略时
+  `blocked_terms_truncated=true`；`blocked_terms_count` 与 `severity` 始终基于**全部真实命中**，不能从快照长度或快照最高等级反推。
+  该上限只裁剪定位证据，不放宽 `ok=false` 阻断；同时约束扫描期内存、幂等快照、HTTP/SSE 响应与编辑器 mark 数量。
 - **拦截语境错误码（#99 / #101）**：L3 命中按操作区分 `error_code`，三种语境复用同一 `blocked_terms` 命中项结构，仅码不同以驱动前端差异化引导——
   - `content_safety.blocked`（publish / L1 输入）：违禁内容在当前正文，引导"编辑当前正文后重新提交"
   - `content_safety.revert_blocked`（revert）：违禁内容在**目标历史版本**里、用户无法"编辑该历史版本"消除，引导"改选其他版本 / 从当前正文重新编辑后发布"，**不可照搬** publish 文案；i18n 文案落 `zh-CN.ts` 单源（前端 i18n 落地时补）
@@ -76,7 +90,9 @@ interface ContentSafetyService {
   - HTTP 两码继续单源于 `packages/shared` 的 `CONTENT_SAFETY_ERROR_CODES` 且均为 422；Writer 生成码单源于
     shared 的 `WRITER_ORCHESTRATION_STREAM_ERROR_CODES`，复用 `ContentSafetyBlockedTermSchema`，不得塞进 HTTP
     `ERROR_CODES / ERROR_HTTP_STATUS`
-- EventStore 记录 `content_safety.blocked` 事件；只写 source、最高 severity、每个命中项的 SHA-256 term hash / category / severity / occurrence_count，**不写完整原文、命中词明文或 positions**
+- EventStore 记录 `content_safety.blocked` 事件；写真实 `blocked_terms_count / severity`、`blocked_terms_truncated` 与快照内各 term 的
+  SHA-256 hash / category / severity / retained occurrence count，**不写完整原文、命中词明文或 positions**。截断时不得把 retained
+  summary 数量伪装成真实命中总数。
 - publish / revert 的检查顺序固定为：资源可见性与 revision / git_ref / draft_revision / 状态前置通过后扫描，
   扫描通过后才允许调用 Gitea；拦截必须是 422 final，且不得产生 Gitea 读写副作用。
 - Writer 自动 commit 也属于 L3：Gateway 已返回 terminal usage 后，Writer 先重验租约，再对内存聚合的完整输出
@@ -93,6 +109,9 @@ interface ContentSafetyService {
 | Reviewer / GraphBuilder / Stylist 被 L2 拦截 | Director 转译"系统在审核 / 抽取过程中遇到敏感内容，建议作者审视并修订" |
 | 用户 publish 章节被 L3 拦截 | 弹窗显示 ContentSafetyResult；TipTap 编辑器对命中段落加 `content-safety-warning` mark（红色波浪线 + hover tooltip 显示敏感词 + 分级 + 类目）+ `[定位到第一处]` / `[修改后再提交]` / `[联系客服申诉]` |
 | 用户 revert 到含违禁词的历史版本被 L3 拦截（`content_safety.revert_blocked`，#99） | 弹窗说明"目标版本含当前黑名单命中的违禁内容，无法回退到该版本"，给替代路径 `[改选其他版本]` / `[从当前正文重新编辑后发布]`；**不提供**"编辑当前正文"（违禁内容在历史版本、非当前正文） |
+
+`blocked_terms_truncated=true` 时，所有入口都须提示“仅展示首批定位结果，修改后需重新检查”；不得声称已展示全部命中，
+也不得因为快照未包含某个 term 就降低阻断等级。
 
 **TipTap 高亮集成**（../frontend/editor-and-author-mode.md 章节正文编辑器）：
 - **Mark 名**：`content-safety-warning`；样式：红色波浪下划线 + tooltip

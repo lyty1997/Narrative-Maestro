@@ -4,7 +4,10 @@
  * 文件摘要：把 Gateway transport-neutral event 映射为严格递增的 Writer SSE wire chunk。
  */
 
+import { Buffer } from "node:buffer";
+
 import {
+  MAX_WRITER_SSE_EVENT_DATA_BYTES,
   WriterSseChunkSchema,
   type UUIDv7,
   type WriterDonePayload,
@@ -225,5 +228,9 @@ export class WriterSseMapper {
 }
 
 export function encodeWriterSseChunk(chunk: Readonly<WriterSseChunk>): string {
-  return `data: ${JSON.stringify(WriterSseChunkSchema.parse(chunk))}\n\n`;
+  const data = JSON.stringify(WriterSseChunkSchema.parse(chunk));
+  if (Buffer.byteLength(data, "utf8") > MAX_WRITER_SSE_EVENT_DATA_BYTES) {
+    throw new Error("Writer SSE event data 超过 1 MiB wire 上限");
+  }
+  return `data: ${data}\n\n`;
 }

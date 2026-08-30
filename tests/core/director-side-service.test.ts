@@ -28,7 +28,12 @@ import {
   type RequestContext,
   type TenantContext
 } from "@narrative-maestro/core";
-import { createUuidV7, type ContentSafetyBlockedTerm, type UUIDv7 } from "@narrative-maestro/shared";
+import {
+  createUuidV7,
+  type ContentSafetyBlockedTerm,
+  type ContentSafetyResult,
+  type UUIDv7
+} from "@narrative-maestro/shared";
 
 interface Barrier {
   readonly entered: Promise<void>;
@@ -557,6 +562,16 @@ function safetyTerms(): readonly ContentSafetyBlockedTerm[] {
   ];
 }
 
+function blockedSafetyResult(terms: readonly ContentSafetyBlockedTerm[]): ContentSafetyResult {
+  return {
+    ok: false,
+    severity: terms.some((term) => term.severity === "critical") ? "critical" : "warning",
+    blocked_terms_count: terms.length,
+    blocked_terms_truncated: false,
+    blocked_terms: terms
+  };
+}
+
 describe("DirectorSideService 收敛边界", () => {
   it("把 claim 前 Store 断线翻译为可重试 503", async () => {
     const f = fixture();
@@ -596,17 +611,16 @@ describe("DirectorSideService 收敛边界", () => {
     };
     const blockedSafety: ContentSafetyService = {
       check: () =>
-        Promise.resolve({
-          ok: false,
-          blocked_terms: [
+        Promise.resolve(
+          blockedSafetyResult([
             {
               term: "blocked",
               category: "test",
               severity: "warning",
               positions: [{ start: 0, end: 7 }]
             }
-          ]
-        })
+          ])
+        )
     };
     const service = createDirectorSideService(
       dependencies(f, store, leases.service, { contentSafetyService: blockedSafety })
@@ -625,7 +639,7 @@ describe("DirectorSideService 收敛边界", () => {
     const leases = leaseHarness();
     const terms = safetyTerms();
     const blockedSafety: ContentSafetyService = {
-      check: () => Promise.resolve({ ok: false, blocked_terms: terms })
+      check: () => Promise.resolve(blockedSafetyResult(terms))
     };
     let freezeCalls = 0;
     const freezeBlocked = vi.fn<DirectorSideThreadStore["freezeBlocked"]>(async (input) => {
@@ -677,7 +691,7 @@ describe("DirectorSideService 收敛边界", () => {
     const freezeBarrier = barrier();
     const terms = safetyTerms();
     const blockedSafety: ContentSafetyService = {
-      check: () => Promise.resolve({ ok: false, blocked_terms: terms })
+      check: () => Promise.resolve(blockedSafetyResult(terms))
     };
     const freezeBlocked = vi.fn<DirectorSideThreadStore["freezeBlocked"]>(async (input) => {
       const result = await state.store.freezeBlocked(input);
@@ -1129,7 +1143,7 @@ describe("DirectorSideService 收敛边界", () => {
       check: () => {
         safetyCalls += 1;
         return Promise.resolve(
-          safetyCalls === 1 ? { ok: true, blocked_terms: [] } : { ok: false, blocked_terms: terms }
+          safetyCalls === 1 ? { ok: true, blocked_terms: [] } : blockedSafetyResult(terms)
         );
       }
     };

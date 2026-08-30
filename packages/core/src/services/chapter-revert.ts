@@ -110,11 +110,7 @@ export function revertChapter(
       );
       if (!safetyResult.ok) {
         blockedProjectId = read.projectId;
-        throw new ContentSafetyDomainError(
-          "commit",
-          safetyResult.blocked_terms,
-          "content_safety.revert_blocked"
-        );
+        throw new ContentSafetyDomainError("commit", safetyResult, "content_safety.revert_blocked");
       }
       // ④ content_hash(目标正文)；⑤ commitFile + change_size（把目标正文作为新前向 commit 重提；== 当前 HEAD → reused）。
       const contentHash = sha256Hex(target.content);

@@ -29,6 +29,8 @@ GitHub：https://github.com/lyty1997
 | ENV-10 | Bash、process substitution、`while read`、`set -e`、查询失败被当空结果 | 外部查询先用受守卫的 command substitution 捕获并检查退出码，再解析输出；process substitution 子进程失败不会可靠触发外层 `set -e`。 |
 | ENV-11 | dotenv、`KEY=`、Zod `.optional()`、空串被拒                           | 仅对约定“留空即未配置”的可选字段，在字段 schema 内先把 trim 后空串归一化为 `undefined`，再做 optional 校验；不得全局吞掉必填空值。  |
 | ENV-12 | `check:nul`、`spawnSync git EPERM`、沙箱                               | 这是验证脚本无法读取 Git 索引，不代表扫描通过；按审批机制在沙箱外重跑完整门禁，禁止跳过 `check:nul`。                               |
+| ENV-13 | Next 16、TypeScript 6、`--showConfig`、`E1417`、stdout 为空             | 先用同一路径独立确认 `tsc --showConfig` 是合法 JSON；若 Next CLI 捕获仍为空，TS 6 可设 `experimental.useTypeScriptCli=false` 改用 compiler API checker，禁止以 `ignoreBuildErrors` 跳过类型检查。 |
+| ENV-14 | Next rewrite、SSE、gzip、首 chunk 到 terminal 后才到                    | 小 SSE chunk 会被 Next 内建 gzip 压缩窗口缓冲；仅在前置 Caddy/代理已有压缩时设 `compress=false`，并以“首个非终态事件先于 durable terminal”真实代理测试验收。 |
 
 ## LLM 配置与 Provider
 
@@ -36,6 +38,16 @@ GitHub：https://github.com/lyty1997
 | ------ | ---------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
 | LLM-01 | `LLM_DEFAULT_MODEL`、`contextLimits`、`llm.provider_unsupported`、未外呼 | 模型 wire id 覆盖必须同时携带该模型的容量元数据，并保持 route、pricing、context-limit 使用同一 id；回归测试须证明请求已进入 provider I/O。 |
 | LLM-02 | Gateway success、post-call protocol/schema/NUL、空白回复、`attempt_no=0`             | Agent 窄端口的成功结果必须保留共用 `finalAttempt(callId/attemptNo/retryCount)`；provider 返回后的任何校验失败都用该身份写 error audit，不得从 progress 猜测或退回 0；自由文本成功还须在 service 边界校验 trim 后非空。 |
+
+## Web 状态与传输
+
+| ID     | 检索词 / 现象                                                        | 稳定处理                                                                                                                                                  |
+| ------ | -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| WEB-01 | TanStack Query、`QueryClient.clear()`、observer 仍有旧数据、mutation 回填 | `clear()` 只清 cache entry，不终止 active observer 或 pending mutation callback；先 checkpoint L1，再轮换全新 QueryClient identity 并 keyed-remount provider；transition owner 留在 keyed 子树外，旧 client 只作退休清理。 |
+| WEB-02 | Next Client Component、SSR、`gcTime`、五分钟 timer                   | Client Component 也参与服务端预渲染；QueryClient factory 按 runtime 分流，browser 使用有限 GC，SSR 保持 `Infinity`，不要依赖服务端 effect cleanup。          |
+| WEB-03 | query retry、裸 `TypeError`、Response body 重发                      | 裸异常类型不能证明失败阶段；只重试 transport 在 fetch 尚未返回 Response 时生成的名义错误，body/schema/程序 `TypeError` 一律不得自动重发。                    |
+| WEB-04 | zod `z.object()`、unknown field、silent strip、closed wire schema    | zod object 默认会剥掉未知字段；闭集 wire 的 envelope 与每层嵌套 object 都须显式 `.strict()`，并以未知顶层/嵌套字段反例验收；注入 schema 不会把 permissive schema 自动变 strict。 |
+| WEB-05 | SSE、Response handoff、async generator `yield`、abort、reader lock、unterminated frame、O(n²) | 产生 Response 的 operation 须在启动 I/O 前登记 settlement 与迟到结果清理；headers 到达即取得 body 所有权，handoff 前任何拒绝都须 cancel → await settle，且先登记 retirement 再调用可同步重入的 cancel。handoff 后 abort owner 须在 consumer 不再推进时仍独立完成 cancel-settle-release。增量 framing 须单遍且限制 line / event / item 数，并以 pending body、同步重入、abandon 与 exact / `+1` 反例验收。 |
 
 ## Agent 编排与临时资源
 
@@ -53,6 +65,7 @@ GitHub：https://github.com/lyty1997
 | DB-03  | `23505`、`transaction is aborted`、并发 upsert                           | 同一事务用 `ON CONFLICT` 或 savepoint；不能 catch 唯一冲突后直接在已中止事务重查。                                                                                          |
 | API-01 | Hono、`app.route()`、父 middleware catch、`system.unknown`               | 子 app 错误统一在根 `app.onError` 归一化；不要依赖父 `app.use` 的 `try/await next` 捕获。                                                                                   |
 | API-02 | URL query integer、裸 `Number()`、十六进制、指数、空白                 | 先用完整正十进制词法 parser 校验并完整消费，再检查安全整数与字段范围；非法输入必须在 service 前拒绝。                                                                      |
+| API-03 | content safety、`blocked_terms`、per-term cap、聚合爆量、SSE frame | 单项上限不等于聚合有界；扫描期同时限制 snapshot term 数与 positions 总数，真实 count/severity 与 truncated 标记贯穿 HTTP/SSE/replay/audit，producer/consumer 共用 UTF-8 byte limits。`truncated` 是 term/position 省略的并集：`blocked_terms_count === blocked_terms.length` 时 severity 必须精确等于快照最高级；count 更大时聚合等级可相等或因遗漏 term 更高，但不得更低。 |
 | DB-04  | `chapter_versions.source`、越界、读接口 500                              | 枚举三处必须同步：DB CHECK、core domain type、shared wire schema；DB 在写入点拒绝脏值。                                                                                     |
 | DB-05  | `pnpm db:rollback`、只回最新、开发数据消失                               | 本仓 rollback runner 会降序回滚**全部**已应用迁移并清业务表；只在可丢数据环境用于全链往返，单迁移验证须建隔离库，执行前不得按“只回最新”理解。                               |
 | DB-06  | down.sql、`DROP COLUMN IF EXISTS`、`relation does not exist`、safe-empty | 子对象级 `IF EXISTS` 不保护父表；手工可空跑的 down DDL 同时写父对象级守卫，如 `ALTER TABLE IF EXISTS ... DROP COLUMN IF EXISTS ...`，并用隔离 PG + `ON_ERROR_STOP=1` 实测。 |

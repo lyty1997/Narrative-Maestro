@@ -68,15 +68,18 @@ export class ConflictError extends AppError {
 export class ContentSafetyError extends AppError {
   override readonly code: ContentSafetyBlockedErrorCode;
   readonly blockedTerms: readonly ContentSafetyBlockedTerm[];
+  readonly blockedTermsTruncated: boolean;
 
   constructor(
     code: ContentSafetyBlockedErrorCode,
     blockedTerms: readonly ContentSafetyBlockedTerm[],
+    blockedTermsTruncated: boolean,
     opts: Readonly<AppErrorOptions> = {}
   ) {
     super(code, opts);
     this.name = "ContentSafetyError";
     this.code = code;
     this.blockedTerms = blockedTerms;
+    this.blockedTermsTruncated = blockedTermsTruncated;
   }
 }

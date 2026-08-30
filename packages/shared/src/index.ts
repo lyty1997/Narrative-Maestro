@@ -11,6 +11,7 @@
  * `packages/core` 只 import 这里的词表（枚举/标量/错误码），不 import wire DTO（F6/F7 分层）。
  */
 export * from "./api/common.ts";
+export * from "./idempotency.ts";
 export * from "./api/postgres.ts";
 export * from "./api/errors.ts";
 export * from "./api/content-safety.ts";
@@ -24,3 +25,4 @@ export * from "./api/llm-stream.ts";
 export * from "./llm.ts";
 export * from "./agent-tools.ts";
 export * from "./unicode.ts";
+export * from "./sse-framing.ts";

@@ -14,7 +14,11 @@ import {
   parseContentSafetyResult,
   parseContentSafetyPolicy
 } from "@narrative-maestro/core";
-import { MAX_POSITIONS_PER_TERM } from "@narrative-maestro/shared";
+import {
+  MAX_BLOCKED_POSITIONS_SNAPSHOT,
+  MAX_BLOCKED_TERMS_SNAPSHOT,
+  MAX_POSITIONS_PER_TERM
+} from "@narrative-maestro/shared";
 
 const POLICY = `
 version: 1
@@ -128,6 +132,63 @@ describe("ContentSafetyService", () => {
     ).toThrow(ContentSafetyResultContractError);
   });
 
+  it("可替换实现把不完整快照伪装成未截断时必须 fail closed", () => {
+    expect(() =>
+      parseContentSafetyResult({
+        ok: false,
+        severity: "critical",
+        blocked_terms_count: 2,
+        blocked_terms_truncated: false,
+        blocked_terms: [
+          {
+            term: "风险词",
+            severity: "critical",
+            category: "test",
+            positions: [{ start: 0, end: 3 }]
+          }
+        ]
+      })
+    ).toThrow(ContentSafetyResultContractError);
+  });
+
+  it("可替换实现仅截断 positions 时仍不得夸大聚合 severity", () => {
+    expect(() =>
+      parseContentSafetyResult({
+        ok: false,
+        severity: "critical",
+        blocked_terms_count: 1,
+        blocked_terms_truncated: true,
+        blocked_terms: [
+          {
+            term: "风险词",
+            severity: "warning",
+            category: "test",
+            positions: [{ start: 0, end: 3 }]
+          }
+        ]
+      })
+    ).toThrow(ContentSafetyResultContractError);
+  });
+
+  it("可替换实现省略 term 时聚合 severity 仍不得低于已保留快照", () => {
+    expect(() =>
+      parseContentSafetyResult({
+        ok: false,
+        severity: "warning",
+        blocked_terms_count: 2,
+        blocked_terms_truncated: true,
+        blocked_terms: [
+          {
+            term: "风险词",
+            severity: "critical",
+            category: "test",
+            positions: [{ start: 0, end: 3 }]
+          }
+        ]
+      })
+    ).toThrow(ContentSafetyResultContractError);
+  });
+
   describe("匹配前归一化对抗规避（#98）", () => {
     // 用显式转义构造对抗输入，避免源码里的不可见/组合字符被工具链改写造成用例脆弱。
     const evasionService = createContentSafetyService([
@@ -195,6 +256,9 @@ describe("ContentSafetyService", () => {
 
       await expect(service.check(text, "commit")).resolves.toEqual({
         ok: false,
+        severity: "warning",
+        blocked_terms_count: 1,
+        blocked_terms_truncated: false,
         blocked_terms: [
           {
             term: "e",
@@ -253,6 +317,11 @@ describe("ContentSafetyService", () => {
       const result = await capService.check(text, "commit");
 
       expect(result.ok).toBe(false);
+      expect(result).toMatchObject({
+        blocked_terms_count: 1,
+        blocked_terms_truncated: true,
+        severity: "warning"
+      });
       expect(result.blocked_terms).toHaveLength(1);
       const blocked = result.blocked_terms[0];
       if (blocked === undefined) throw new Error("期望命中 term");
@@ -275,6 +344,61 @@ describe("ContentSafetyService", () => {
       const blocked = result.blocked_terms[0];
       if (blocked === undefined) throw new Error("期望命中 term");
       expect(blocked.positions).toHaveLength(MAX_POSITIONS_PER_TERM);
+      expect(result).toMatchObject({ blocked_terms_count: 1, blocked_terms_truncated: false });
+    });
+  });
+
+  describe("全局 remediation 快照上限", () => {
+    it("term 超限只保留正文顺序首批，真实 count 与遗漏 critical severity 不被快照降级", async () => {
+      const termCount = MAX_BLOCKED_TERMS_SNAPSHOT + 44;
+      const terms = Array.from({ length: termCount }, (_, index) => ({
+        term: `risk_${String(index).padStart(3, "0")}`,
+        severity: index === termCount - 1 ? ("critical" as const) : ("warning" as const),
+        category: "test"
+      }));
+      const service = createContentSafetyService(terms);
+      const result = await service.check(terms.map((term) => term.term).join("|"), "commit");
+
+      expect(result).toMatchObject({
+        ok: false,
+        severity: "critical",
+        blocked_terms_count: termCount,
+        blocked_terms_truncated: true
+      });
+      expect(result.blocked_terms).toHaveLength(MAX_BLOCKED_TERMS_SNAPSHOT);
+      expect(result.blocked_terms[0]?.term).toBe("risk_000");
+      expect(result.blocked_terms.at(-1)?.term).toBe(
+        `risk_${String(MAX_BLOCKED_TERMS_SNAPSHOT - 1).padStart(3, "0")}`
+      );
+      expect(result.blocked_terms.some((term) => term.severity === "critical")).toBe(false);
+      expect(() => parseContentSafetyResult(result)).not.toThrow();
+    });
+
+    it("positions 全局上限在扫描期截断并保留真实 term count", async () => {
+      const termCount = 50;
+      const terms = Array.from({ length: termCount }, (_, index) => ({
+        term: `hit_${String(index).padStart(2, "0")}`,
+        severity: "warning" as const,
+        category: "test"
+      }));
+      const service = createContentSafetyService(terms);
+      const text = terms.map((term) => Array.from({ length: 100 }, () => term.term).join("|")).join("|");
+      const result = await service.check(text, "commit");
+      const retainedPositions = result.blocked_terms.reduce(
+        (total, blocked) => total + blocked.positions.length,
+        0
+      );
+
+      expect(result).toMatchObject({
+        ok: false,
+        severity: "warning",
+        blocked_terms_count: termCount,
+        blocked_terms_truncated: true
+      });
+      expect(retainedPositions).toBe(MAX_BLOCKED_POSITIONS_SNAPSHOT);
+      expect(result.blocked_terms).toHaveLength(41);
+      expect(result.blocked_terms.at(-1)?.positions).toHaveLength(96);
+      expect(() => parseContentSafetyResult(result)).not.toThrow();
     });
   });
 

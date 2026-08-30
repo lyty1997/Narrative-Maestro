@@ -257,7 +257,7 @@ cause-linked auto request；false 但 current Rule basis 尚未被 latest report
 
 `operationType = "chapter.revert"`，同样走 UoW + 钩子 + IdempotentOutcome。
 
-**revert 的 L3 内容安全（#99）**：取到 `target_sha` 目标正文后、任何 Gitea 写（`commitFile`）之前，用 `ContentSafetyService.check(targetContent, "commit")` 过与 publish 同一条 L3 门禁——防黑名单扩充后、或门禁上线前发布过（从未扫描）的旧版本被 revert 重新带回已发布线且无审计。命中抛 `content_safety.revert_blocked`（422 final，≠ publish 的 `content_safety.blocked`：违禁内容在目标历史版本、用户无法"编辑该版本"，前端据此码渲染"改选其他版本 / 从当前正文重编发布"引导）。冻结体结构、脱敏审计（`content_safety.blocked` 事件，`source=commit`、term 仅留 SHA-256 hash）与 publish 共用单源 `buildContentSafetyAudit`，仅对外 `error_code` 不同。检查落在 `getFile(target)` 之后（需目标正文才能扫描）、`commitFile` 之前，命中零 Gitea 写副作用。
+**revert 的 L3 内容安全（#99）**：取到 `target_sha` 目标正文后、任何 Gitea 写（`commitFile`）之前，用 `ContentSafetyService.check(targetContent, "commit")` 过与 publish 同一条 L3 门禁——防黑名单扩充后、或门禁上线前发布过（从未扫描）的旧版本被 revert 重新带回已发布线且无审计。命中抛 `content_safety.revert_blocked`（422 final，≠ publish 的 `content_safety.blocked`：违禁内容在目标历史版本、用户无法"编辑该版本"，前端据此码渲染"改选其他版本 / 从当前正文重编发布"引导）。冻结体结构（含有界快照及其 truncated 标记）、脱敏审计（`content_safety.blocked` 事件，`source=commit`、term 仅留 SHA-256 hash）与 publish 共用单源 `buildContentSafetyAudit`，仅对外 `error_code` 不同。检查落在 `getFile(target)` 之后（需目标正文才能扫描）、`commitFile` 之前，命中零 Gitea 写副作用。
 
 ### 6.2 `chapter.reverted` 事件 schema（已定，已改真相源）
 
@@ -294,7 +294,7 @@ cause-linked auto request；false 但 current Rule basis 尚未被 latest report
 ## 7. 状态前置与错误码
 
 - **状态前置**：publish 默认不改 `status`（只 `submit_for_review=true` 触发迁移）。M1 publish 入口对齐 `m1-api-contract`：草稿编辑入口仅 `USER_REVIEW`/`APPROVED`（编辑器 toggle）；service 校验后再调 repo。
-- **内容安全顺序**：先在只读短事务完成资源可见性、三把乐观锁、`submit_for_review` 状态和草稿存在性校验；随后对权威 `draft_content_temp` 以 source=`commit` 扫描。命中时不调用 Gitea，UoW 在同一失败事务原子写 `failed_final` 快照与脱敏 `content_safety.blocked` 事件；首次响应和 replay 返回同一 `blocked_terms`。只有扫描通过才计算正文 hash 并进入 Gitea commit。
+- **内容安全顺序**：先在只读短事务完成资源可见性、三把乐观锁、`submit_for_review` 状态和草稿存在性校验；随后对权威 `draft_content_temp` 以 source=`commit` 扫描。命中时不调用 Gitea，UoW 在同一失败事务原子写 `failed_final` 快照与脱敏 `content_safety.blocked` 事件；首次响应和 replay 返回同一 `blocked_terms_truncated + blocked_terms`。只有扫描通过才计算正文 hash 并进入 Gitea commit。
 - **错误码**（均已在 `shared/src/api/errors.ts` ABI）：`chapter.not_found`、`chapter.revision_conflict`/`draft_revision_conflict`/`git_ref_conflict`(409)、`content_safety.blocked`(422)、`gitea.unavailable`(503)、`gitea.version_not_found`(404)。
 - DomainError → AppError 经全局 `onError` 翻译（沿用「Hono 子 app 抛错父中间件 catch 不到」的修法）。
 

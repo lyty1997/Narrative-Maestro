@@ -125,7 +125,7 @@ export function publishChapter(
       );
       if (!safetyResult.ok) {
         blockedProjectId = read.projectId;
-        throw new ContentSafetyDomainError("commit", safetyResult.blocked_terms);
+        throw new ContentSafetyDomainError("commit", safetyResult);
       }
       // ③ content_hash；④⑤ commitFile + change_size（commitAndMeasureChange 内部读 HEAD 带出 previousContentLength）。
       const filePath = buildChapterFilePath(read.chapterNumber);

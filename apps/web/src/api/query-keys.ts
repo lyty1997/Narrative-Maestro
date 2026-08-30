@@ -1,0 +1,81 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：集中生成 M1 React Query key，并规范化会改变服务端返回集合的查询输入。
+ */
+
+import { RuleListFiltersSchema, type RuleListFilters } from "@narrative-maestro/shared";
+
+export interface CanonicalRuleListFilters {
+  readonly chapter_number: number | null;
+  readonly volume_id: string | null;
+}
+
+export type QueryKeyContractFailure = "invalid_rule_filters" | "missing_chapter_content_mode";
+
+export class QueryKeyContractError extends Error {
+  override readonly name = "QueryKeyContractError";
+  readonly reason: QueryKeyContractFailure;
+
+  constructor(reason: QueryKeyContractFailure, message: string) {
+    super(message);
+    this.reason = reason;
+  }
+}
+
+export function canonicalizeRuleListFilters(filters: RuleListFilters = {}): CanonicalRuleListFilters {
+  const parsed = RuleListFiltersSchema.safeParse(filters);
+  if (!parsed.success) {
+    throw new QueryKeyContractError(
+      "invalid_rule_filters",
+      "Rule list filters 必须先通过 shared RuleListFiltersSchema"
+    );
+  }
+  return {
+    chapter_number: parsed.data.chapter_number ?? null,
+    volume_id: parsed.data.volume_id ?? null
+  };
+}
+
+const ruleListRootKey = (projectId: string) => ["rules", "list", projectId] as const;
+const chapterDetailRootKey = (chapterId: string) => ["chapters", "detail", chapterId] as const;
+
+function chapterDetailKey(
+  chapterId: string,
+  includeContent: boolean
+): readonly ["chapters", "detail", string, { readonly include_content: boolean }] {
+  if (typeof includeContent !== "boolean") {
+    throw new QueryKeyContractError(
+      "missing_chapter_content_mode",
+      "Chapter detail query key 必须显式声明 includeContent boolean"
+    );
+  }
+  return [...chapterDetailRootKey(chapterId), { include_content: includeContent }] as const;
+}
+
+export const qk = {
+  authMe: ["auth", "me"] as const,
+  projects: () => ["projects", "list"] as const,
+  project: (projectId: string) => ["projects", "detail", projectId] as const,
+  directorMessages: (projectId: string) => ["director", "messages", projectId] as const,
+  outlineTree: (projectId: string) => ["outline", "tree", projectId] as const,
+  // prefix only：用于失效同项目全部 Rule filter 变体，禁止拿它直接发 query。
+  rulesRoot: ruleListRootKey,
+  rules: (projectId: string, filters: RuleListFilters = {}) =>
+    [...ruleListRootKey(projectId), canonicalizeRuleListFilters(filters)] as const,
+  chapters: (projectId: string) => ["chapters", "list", projectId] as const,
+  // prefix only：用于同时失效 metadata-only / include-content 两种详情，禁止拿它直接发 query。
+  chapterRoot: chapterDetailRootKey,
+  chapter: chapterDetailKey,
+  chapterDraft: (chapterId: string) => ["chapters", "draft", chapterId] as const,
+  chapterVersions: (chapterId: string) => ["chapters", "versions", chapterId] as const,
+  chapterVersionContent: (chapterId: string, sha: string) =>
+    ["chapters", "versions", chapterId, sha] as const,
+  chapterDiff: (chapterId: string, baseSha: string, headSha: string) =>
+    ["chapters", "diff", chapterId, baseSha, headSha] as const
+} as const;
+
+export type ProjectListQueryKey = ReturnType<typeof qk.projects>;
+export type RuleListQueryKey = ReturnType<typeof qk.rules>;
+export type ChapterListQueryKey = ReturnType<typeof qk.chapters>;
+export type ChapterDetailQueryKey = ReturnType<typeof qk.chapter>;

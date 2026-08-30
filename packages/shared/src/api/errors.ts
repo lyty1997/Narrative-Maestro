@@ -16,7 +16,12 @@
 import { z } from "zod";
 
 import type { UUIDv7 } from "./common.ts";
-import { ContentSafetyBlockedParamsSchema, ContentSafetyBlockedTermSchema } from "./content-safety.ts";
+import {
+  ContentSafetyBlockedParamsSchema,
+  ContentSafetyBlockedSnapshotSchema,
+  ContentSafetyBlockedTermSchema,
+  MAX_BLOCKED_TERMS_SNAPSHOT
+} from "./content-safety.ts";
 
 // ── 错误码全集（§9 矩阵；用 as const 元组做单源，下方 ErrorCode / schema / 状态表都从它派生）──
 export const ERROR_CODES = [
@@ -29,6 +34,7 @@ export const ERROR_CODES = [
   "request.idempotency_in_progress",
   "request.idempotency_conflict",
   "auth.session_expired",
+  "auth.session_already_active",
   "auth.csrf_invalid",
   "auth.dev_provider_disabled",
   "project.not_found",
@@ -89,6 +95,7 @@ export const ERROR_HTTP_STATUS: Readonly<Record<ErrorCode, number>> = {
   "request.idempotency_in_progress": 409,
   "request.idempotency_conflict": 409,
   "auth.session_expired": 401,
+  "auth.session_already_active": 409,
   "auth.csrf_invalid": 403,
   "auth.dev_provider_disabled": 403,
   "project.not_found": 404,
@@ -181,32 +188,22 @@ export const ContentSafetyBlockedFailureBodySchema = z
     // 冻结体在 idempotent-uow 由 err.code 派生，replay 时按此枚举校验回放。
     error_code: z.enum(CONTENT_SAFETY_ERROR_CODES),
     params: ContentSafetyBlockedParamsSchema,
-    blocked_terms: z.array(ContentSafetyBlockedTermSchema).min(1).max(10_000)
+    blocked_terms_truncated: z.boolean(),
+    blocked_terms: z.array(ContentSafetyBlockedTermSchema).min(1).max(MAX_BLOCKED_TERMS_SNAPSHOT)
   })
   .strict()
   .superRefine((body, ctx) => {
-    if (body.params.blocked_terms_count !== body.blocked_terms.length) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["params", "blocked_terms_count"],
-        message: "blocked_terms_count 必须等于不同命中 term 的数量"
-      });
-    }
-    const highestSeverity = body.blocked_terms.some((blocked) => blocked.severity === "critical")
-      ? "critical"
-      : "warning";
-    if (body.params.severity !== highestSeverity) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["params", "severity"],
-        message: "params.severity 必须等于命中项的最高等级"
-      });
-    }
-    if (new Set(body.blocked_terms.map((blocked) => blocked.term)).size !== body.blocked_terms.length) {
+    const snapshot = ContentSafetyBlockedSnapshotSchema.safeParse({
+      severity: body.params.severity,
+      blocked_terms_count: body.params.blocked_terms_count,
+      blocked_terms_truncated: body.blocked_terms_truncated,
+      blocked_terms: body.blocked_terms
+    });
+    if (!snapshot.success) {
       ctx.addIssue({
         code: "custom",
         path: ["blocked_terms"],
-        message: "blocked_terms 不得包含重复 term"
+        message: "内容安全 remediation 快照的 count/severity/truncated 或上限不自洽"
       });
     }
   });

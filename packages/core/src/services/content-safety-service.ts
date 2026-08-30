@@ -12,6 +12,8 @@ import { z } from "zod";
 import {
   CONTENT_SAFETY_SOURCES,
   ContentSafetyResultSchema,
+  MAX_BLOCKED_POSITIONS_SNAPSHOT,
+  MAX_BLOCKED_TERMS_SNAPSHOT,
   MAX_POSITIONS_PER_TERM,
   PostgresTextSchema
 } from "@narrative-maestro/shared";
@@ -372,6 +374,10 @@ class AhoCorasickMatcher {
       }
     }
 
+    for (const node of nodes) {
+      node.outputs.sort((left, right) => left - right);
+    }
+
     return nodes;
   }
 
@@ -379,12 +385,16 @@ class AhoCorasickMatcher {
     // 只保留最长 term 覆盖范围内的偏移；空间随策略最大词长而非请求正文长度增长。
     const recentOrigStart = new Uint32Array(this.#maxNormalizedTermLength);
     const recentOrigEnd = new Uint32Array(this.#maxNormalizedTermLength);
-    // #100：只为真正命中的 term 惰性分配 positions、收尾只遍历命中项——不再按全词表分配空数组 + 全表重扫。
-    const matched = new Map<number, ContentSafetyPosition[]>();
+    // 真实命中集合只保存 term index；remediation positions 另受 term/global 双上限，避免扫描期先构造巨型对象再截断。
+    const matchedTermIndexes = new Set<number>();
+    const snapshotPositions = new Map<number, ContentSafetyPosition[]>();
     const boundaryInfoCache = new Map<number, NormalizationBoundaryInfo>();
     let state = 0;
     let normalizedOffset = 0;
     let sourceOffset = 0;
+    let retainedPositions = 0;
+    let blockedTermsTruncated = false;
+    let severity: ContentSafetySeverity = "warning";
 
     while (sourceOffset < text.length) {
       const segmentStart = sourceOffset;
@@ -446,8 +456,9 @@ class AhoCorasickMatcher {
         state = requireNode(this.#nodes, state).transitions.get(symbol) ?? 0;
         const normalizedEnd = normalizedOffset + 1;
         for (const termIndex of requireNode(this.#nodes, state).outputs) {
+          const definition = this.#terms[termIndex];
           const normalizedLength = this.#normalizedTermLengths[termIndex];
-          if (normalizedLength === undefined) {
+          if (definition === undefined || normalizedLength === undefined) {
             throw new Error(`ContentSafety 自动机输出索引越界：${termIndex}`);
           }
           const normalizedStart = normalizedEnd - normalizedLength;
@@ -458,37 +469,55 @@ class AhoCorasickMatcher {
           if (originalStart === undefined || originalEnd === undefined) {
             throw new Error(`ContentSafety 归一化偏移窗口越界：[${normalizedStart}, ${normalizedEnd})`);
           }
-          let termPositions = matched.get(termIndex);
+          matchedTermIndexes.add(termIndex);
+          if (definition.severity === "critical") severity = "critical";
+
+          let termPositions = snapshotPositions.get(termIndex);
           if (termPositions === undefined) {
+            if (
+              snapshotPositions.size >= MAX_BLOCKED_TERMS_SNAPSHOT ||
+              retainedPositions >= MAX_BLOCKED_POSITIONS_SNAPSHOT
+            ) {
+              blockedTermsTruncated = true;
+              continue;
+            }
             termPositions = [];
-            matched.set(termIndex, termPositions);
+            snapshotPositions.set(termIndex, termPositions);
           }
-          // F4（#19）：单 term 命中位置封顶——正文顺序前 MAX_POSITIONS_PER_TERM 处；扫描左→右保证按 end 升序，
-          // 满额即停止收集偏移。term 仍标记为命中（不影响 ok / blocked_terms_count / severity），只截断高亮定位量，
-          // 与 shared 侧 ContentSafetyPositionSchema 数组 .max 阈值严格一致（否则超限会被 parseContentSafetyResult 拒）。
-          if (termPositions.length < MAX_POSITIONS_PER_TERM) {
-            termPositions.push({ start: originalStart, end: originalEnd });
+          if (
+            termPositions.length >= MAX_POSITIONS_PER_TERM ||
+            retainedPositions >= MAX_BLOCKED_POSITIONS_SNAPSHOT
+          ) {
+            blockedTermsTruncated = true;
+            continue;
           }
+          termPositions.push({ start: originalStart, end: originalEnd });
+          retainedPositions += 1;
         }
         normalizedOffset = normalizedEnd;
       }
     }
 
-    if (matched.size === 0) {
+    if (matchedTermIndexes.size === 0) {
       return { ok: true, blocked_terms: [] };
     }
-    // 命中项按 termIndex（= 词表声明序）升序输出，稳定且不泄露扫描/Map 插入顺序。
+    // Map 插入序就是首次正文命中序（end 升序，同一 automaton output 按词表序），保持稳定导航。
     const blockedTerms: ContentSafetyBlockedTerm[] = [];
-    for (const termIndex of [...matched.keys()].toSorted((left, right) => left - right)) {
+    for (const [termIndex, termPositions] of snapshotPositions) {
       const definition = this.#terms[termIndex];
-      const termPositions = matched.get(termIndex);
-      if (definition === undefined || termPositions === undefined) {
+      if (definition === undefined) {
         throw new Error(`ContentSafety 命中索引越界：${termIndex}`);
       }
       blockedTerms.push({ ...definition, positions: termPositions });
     }
 
-    return { ok: false, blocked_terms: blockedTerms };
+    return {
+      ok: false,
+      severity,
+      blocked_terms_count: matchedTermIndexes.size,
+      blocked_terms_truncated: blockedTermsTruncated,
+      blocked_terms: blockedTerms
+    };
   }
 }
 

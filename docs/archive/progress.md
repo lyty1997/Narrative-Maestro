@@ -4782,3 +4782,249 @@ body-file 精确一致；open issue graph 显式分页为 100 + 26，共 126 项
 **验证**：#157 正文已回读命中冻结横幅且不再含“继续拆分”旧表述，冻结确认评论已归档；全量 126 个 open Issue 回读后，
 #157 仍为 94 个后代、18 个 tracker、76 个终端叶，parent / sub-issue 与依赖反向错位均为 0，父链与 blocked-by 均无环。
 `pnpm check:docs` 扫描 36 份 Markdown 全部引用完整，`git diff --check` 通过。
+
+### 2026-08-29 | #192 OperationType 单一 ABI 本地闭环
+
+**实现落点**：新增 `packages/shared/src/idempotency.ts`，以唯一 `OPERATION_TYPES as const` 固定 13 项持久幂等操作，
+`OperationTypeSchema` 与 `OperationType` 仅从该元组派生并继续由 shared 根出口提供。旧定义已从 `api/common.ts` 移除；
+`project.update`、`project.delete`、`chapter.draft.save`、`outline.update` 不再是生产类型成员，request hash 回归样例改用合法的
+`project.create` 与 `outline.create`。
+
+**独立验收**：新增 exact-set/order golden、三个新增值正例、四个遗留值及 unknown/非法 grammar 反例、生产源码唯一 owner 与遗留
+literal 扫描；PG mapper 对 stale/unknown 持久值直接抛错。migration 测试从真实 SQL 提取 key scope 正则，证明 13 项均满足
+数据库 shape，同时以 `future.operation` 证明 shape 通过不等于 shared semantic allowlist 通过。
+
+**本地证据与剩余门禁**：定向 Vitest 4 文件 54 项通过；`pnpm verify` 完成 docs、裸 NUL、格式、typecheck、lint 与默认测试，
+结果为 52 个文件通过、1 个既有文件跳过，605 项通过、1 项既有跳过。首次 sandbox 运行因已知 ENV-12
+`spawnSync git EPERM` 停在 `check:nul`，按规则在授权环境重跑后全绿。目标分支 CI 尚未产生，因此 #192 保持 open，待提交、PR
+与 CI 成功后补充关闭证据。
+
+### 2026-08-29 | #164 Web runtime 与 typed JSON/SSE transport 本地闭环
+
+**实现边界**：新增 `apps/web/src/api/client.ts` 的 `defineEndpoint()`、`requestJson()`、`openSse()` 与 `ApiError`，每个 feature
+endpoint 显式冻结 method、同源 `/api/*` path builder、request/response 或 event zod schema，以及 CSRF、幂等和 JSON/SSE
+policy。transport 在 fetch 前拒绝 schema/policy/response kind、绝对 URL、非法 trace/key、`tenant_id/user_id` body；成功 JSON 与
+HTTP error envelope 均在入站边界校验。SSE 只交付 byte stream + event schema，不解析 framing、sequence、Writer 状态或 cache。
+
+**身份与重放边界**：`csrf.ts` 仅维护登录 epoch 内存 token，成功登录/logout 的 feature wrapper 可显式 reset；
+`auth.csrf_invalid` 最多刷新并原样 replay 一次，body 在首次出站前只序列化一次，trace 与已有 key 不替换。普通 network error、
+timeout 与成功 SSE 断流均零自动 retry/reconnect。`idempotency.ts` 直接消费 shared 根出口的 `OperationType` 闭集，只生成/校验
+`<scope>:<uuidv7>`，不保存 operation lifecycle；React Query、Zustand 与共享 Web 测试依赖已安装，但运行策略仍归 #173/#191。
+
+**同源代理与工具链根因**：Next rewrite 的 target 只从 server-only `WEB_API_PROXY_TARGET` 读取，dev/test 缺省 loopback，显式非法
+配置拒启动，production 缺省不注册 rewrite、由 Caddy 分流。真实测试证明 Next 内建 gzip 会把小 progress chunk 留到 terminal，
+故关闭 Next compression，由既定 Caddy `encode zstd gzip` 承担静态压缩；之后首个非终态 SSE 在 durable terminal 前到达，浏览器
+abort 后后台终态仍可 GET 对账。Next 16.3 CLI checker 在当前 Node/TS6 组合下捕获 `tsc --showConfig` 空 stdout，改用 TS6 compiler
+API checker 后 build 继续执行严格类型检查并通过；两项可复用坑点记录为 ENV-13/ENV-14。
+
+**本地证据与剩余门禁**：Web 定向 5 files / 40 tests 全绿；真实 Next dev rewrite 覆盖 login `Set-Cookie`、CSRF read/write、
+JSON success/error、method/body/cookie/trace/key/content negotiation、渐进 SSE 与 abort 后 durable refetch。带 sentinel target 的
+`pnpm --filter @narrative-maestro/web build` 通过，target 只存在 server route manifest，`.next/static` 零命中。完整默认 Vitest 为
+57 files passed、1 file skipped，645 tests passed、1 test skipped；第一次全量发现 Web inline type import 触发 #192 单源扫描，改为
+shared 根包 type-only alias 后 23 项交叉回归与全量均绿。目标分支 CI 尚未产生，因此 #164 保持 open，待提交、PR 与 CI 成功后补充
+关闭证据。
+
+### 2026-08-29 | Web transport review 复核、同 realm 修复与跨 tab 门禁
+
+**真实性与历史判断**：四条 review 均为真实缺陷，精确 Web 代码都由 `96fcec8` 首次引入，尚不存在“同一行反复修补后回归”。
+但 CSRF 属于概念复发：服务端曾以 `b7cd7e2` 收口并发 token 签发、以 `9ecdee3` 绑定 login/logout epoch，浏览器仍把异步共享资源
+建模成无版本标量；内容安全则是跨真相源漂移，后端/shared 已增加顶层 `blocked_terms` 专用封套，旧 frontend `ApiError` 与验收
+矩阵未同步，transport 最终形成“专用 schema 校验后丢字段”。`chapter.review` 是把服务端完整持久 ABI 误当浏览器可生成集合；
+`next-env.d.ts` 曾随脚手架删除/恢复，本次按 Next 指南取消跟踪时只完成一半，漏掉 ignore。
+
+**已实现修复**：CSRF cache 改为 generation-scoped coordinator，同代 loader single-flight；waiter 同时监听调用方与 epoch signal，
+最后一个 waiter 离开会 abort 独立 load controller，已 abandoned 的迟到 loader 不能再写 cache。login epoch reset 会递增 generation、
+清 cache 并立即收敛旧 load；除 `/api/auth/*` lifecycle 外的 JSON/SSE 读写、错误解析、唯一 replay 与成功 body 交付均检查同一 lease，
+auth 豁免只按 canonical pathname 分类，raw pathname 依赖 dot-segment 规范化的别名直接 fail loud。旧 continuation 统一以本地
+`CsrfSessionEpochChangedError` 收敛。`ApiError.blockedTerms` 只接收 shared 专用 schema 的已验证 data；浏览器
+幂等 schema/type 从 shared ABI 派生并排除 server-derived `chapter.review`，同时保留 `chapter.review.decision.create`；根 ignore 精确覆盖
+`/apps/web/next-env.d.ts`。
+
+**尚待确认的跨 tab 根因**：当前 generation 仍是 browser realm 本地状态，而同 origin 多 tab 共享 HttpOnly session/CSRF cookie。
+若另一 tab 完成 login/logout 但本 tab 未同步 epoch，旧 mutation 仍可能先收到 `auth.csrf_invalid`、再取得新用户 token 并按既有契约
+透明 replay；迟到 `/api/auth/csrf` 响应还涉及 `Set-Cookie` 顺序。彻底关闭需要 #232 Auth 状态机新增“cookie-changing transition 前
+禁写并广播/持久化跨 tab generation”以及“replay 前对账 captured user/tenant”中的明确组合；这会改变跨 tab 状态机与认证接口所有权，
+本轮不擅自选案，列为 Auth feature 接入前的安全设计门禁。
+
+**回归与门禁**：新增 CSRF stale loader/cache、同代 single-flight、单/全部 waiter 取消、loader 失败重试、pending load/write/body、
+csrf-none GET/SSE epoch race，以及 content-safety 两码 JSON/SSE 保真与 malformed fail-closed、review key 编译期/运行时反例。定向
+3 files / 44 tests 全绿；完整
+`pnpm verify` 首次按已知 ENV-12 在 sandbox 的 `check:nul` 遇到 `spawnSync git EPERM`，随后在允许读取 Git 索引的环境原命令全绿：
+58 files passed、1 skipped，664 tests passed、1 skipped，文档引用、裸 NUL、Prettier、TypeScript、ESLint 均通过。
+
+### 2026-08-29 | Auth 单账号跨 tab epoch 方案确认与 transport 基座闭环
+
+**用户确认与历史覆盖**：用户确认 M1 不支持登录态账号热切换，同一 browser origin 同时只允许一个账号；切换必须全局
+logout → 全部 tab anonymous/stale → 再 login。该决议覆盖上一条“尚待确认”的 replay 前 user/tenant 对账重方案，但不回写历史。
+后端根因可追溯到 `2ce24be` 的无条件 startSession 与 `9ecdee3/#92` 的“允许替换、只轮换 CSRF”局部修复：此前已经识别跨 session
+token 风险，却没有禁止有效 session 原地覆盖；本轮改 admission 规则，并同时处理旧 `/csrf` reuse 响应迟到 Set-Cookie 的根因。
+
+**后端与 ABI**：shared 新增普通 409 `auth.session_already_active`（不属于需 `current` 的 ConflictErrorCode）。dev-login 在 provider
+硬门后用既有 `resolveSession` 判定请求 cookie：有效 session 立即 409，零 startSession、零身份泄露、零 cookie 改写；无效/过期
+cookie 仍可登录，多设备独立 session 与 tenant bootstrap 幂等不变。`GET /api/auth/csrf` 仅 mint 分支 Set-Cookie，reuse 只回 body，
+旧 epoch reuse 响应不再能覆盖 login 新 token。
+
+**跨 tab coordinator**：新增 `auth-epoch.ts` strict marker/factory 与 browser platform adapter。marker 固定 settled/transitioning
+discriminated union；Storage 是正确性源，Broadcast 只唤醒，focus/pageshow/每个 continuation 回读，外部 settled 也必须 stale/reload。
+两把 Web Lock 顺序固定为 transition-owner exclusive → 写 marker/abort → cookie-barrier exclusive；CSRF load 只持后者 shared，既等待
+旧 Set-Cookie load 真实收敛，又避免“先等 loader、后 abort”死锁。capability 绑定 login/logout 精确 path、只在持锁 callback 动态有效，
+返回即 revoke；unknown 只能 resume 同 epoch。marker/Storage/Locks 损坏 fail closed，listener 异常隔离，dispose 按 stop-admit → abort /
+notify → await tracked fetch/read/cancel → 关 listener/channel/platform 收敛。
+
+**transport 与范围边界**：CSRF cache 改为消费 Auth lease，不再拥有第二套 generation；普通 JSON/GET、错误 body 与已握手 SSE 都由
+同 lease fencing，epoch abort 会 cancel source。通用 requestJson 禁止 auth lifecycle；专用 lifecycle/reconcile 入口只接受 coordinator
+capability，cookie-changing fetch 即使收到 abort 也等待真实 promise settle 后才释放 locks。实际 AuthGate、Query/Zustand/L2 清理、
+编辑器 L1 checkpoint/遮罩/reload consumer 仍由待实现 #232 接线；本轮只交付可验证 substrate，不伪造 UI 已完成。
+
+**验证**：PlantUML 技能闭环编译 architecture 全部 5 图（0 failure）；Web/auth/CSRF 定向与后端生命周期矩阵全绿。真实 Next 16.3.2
+production build 通过；完整 `pnpm verify` 为 59 files passed、1 skipped，681 tests passed、1 skipped。`pnpm test:db` 首次因 sandbox
+禁止连接 127.0.0.1 PostgreSQL/Gitea（EPERM）失败，在允许本地服务访问的环境原命令重跑后 20 files / 300 tests 全绿。
+
+### 2026-08-29 | #232 前期准备、范围校准与交付门禁
+
+**基线交付**：将四条 transport review 修复与已确认的 auth epoch substrate 固化为 commit `95a13fe`，建立独立分支
+`codex/issue-232-auth-epoch-prep` 并提交 PR #259 到 `dev`，没有直接推写目标分支。PR 正文明确只交付 server 登录守卫、CSRF
+read-or-mint、跨 tab coordinator/browser adapter、双锁/lease/transport fence 与 content-safety/idempotency/Next 生命周期修复；
+AuthGate、页面、Query/Zustand/L2 清理、L1 checkpoint、遮罩/reload 仍不伪报完成。
+
+**Issue 校准**：#232 正文改为一个可证伪的 session-epoch isolation 不变量、十行状态收敛表、明确范围/非范围、normal +
+counterexample 与关闭证据。旧“跨 tab BroadcastChannel 非范围”和“login replacement”表述被已确认的单账号设计替换；#161 父
+tracker 同步更新边界与 DAG，跨 tab transport 基座归 PR #259、实际 Auth consumer 归 #232，不再留父子范围冲突。#232 评论归档
+四条 review 根因、PR、依赖核对与开工门槛；准备阶段不实现 UI、不改变 issue 的 OPEN/blocked 状态。
+
+**依赖与开工门槛**：GitHub GraphQL 回读确认 #232 `parent=#161`、`blocked-by=#173/#191`、`blocks=#235`，#161 的四个原生
+子 issue 完整；#173/#191 的唯一前置 #164 已 CLOSED。正式顺序冻结为：PR #259 合入 → #173/#191 完成 → #232 Auth feature
+consumer → #235。#232 不复制临时 QueryClient/cache policy 或 presentation，也不能用前置 substrate 测试替代页面/cache/L1 验收。
+
+**远端证据**：#232/#161 写回后已重新读取，正文与评论完整；PR #259 为 OPEN、MERGEABLE、merge state CLEAN，首个远端 head 的
+`Typecheck, lint, and tests`、`Dependency vulnerability audit`、`Dev services and migration` 三项 CI 均成功。后续仅追加本进度记录，
+仍需以最新 head CI 作为合入证据。
+
+### 2026-08-29 | #173 Query identity、cache policy 与 Zustand 边界本地闭环
+
+**主要不变量与实现落点**：新增 `query-keys.ts`，以唯一 `qk` 工厂覆盖 auth/project/director/outline/rule/chapter/draft/version；
+Rule filter 先过 shared `RuleListFiltersSchema`，省略/undefined 规范为显式 null，Chapter detail 强制显式 boolean mode。新增
+`query-options.ts`，让 Project/Rule/Chapter infinite query 只从 `queryKey + pageParam` 重建请求：三类 page size 固定 20/20/50，
+null filter/cursor 在 HTTP 输入中省略，cursor 不进入 key，filter change 使用新 key 与 null 初始 pageParam。
+
+**policy 与 ownership**：根布局通过 client boundary 挂载每个 browser realm 独立的 `QueryClientProvider`；统一 policy 按资源族设置
+staleTime、所有 cache 使用 5 分钟有界 gc、sha version content 为 immutable，只有 raw fetch `TypeError` 最多 retry 1 次，任意
+`ApiError`/contract/abort 与所有 mutation 均零自动 retry。Rule project-prefix、Chapter detail prefix、version-list exact、draft
+invalidate/remove 与 session clear 均由 `query-cache.ts` 使用 qk 生成；feature 仍拥有业务动作矩阵，不存在 transport 或全局 mutation
+自动 invalidation。`workspace-ui-store.ts` 的 exact shape 只有选择、侧栏、弹窗与 tab UI 数据及 actions，未复制服务端实体。
+
+**反例与本地证据**：新增编译期反例守住缺失 `includeContent`、tenant filter、可变 key 与 Zustand Chapter 镜像；production source
+guard 拒绝 `queryKey: [...]` 旁路。定向 4 files / 20 tests 验证全部 key golden、Rule 四组合/跨项目隔离、非法 filter 零 fetch、真实
+infinite pageParams、filter change 零旧 rows、Rule/Chapter prefix、metadata refetch 不清正文、version content 不随 list 失效、draft
+revert 保留字节、remove/logout clear、query/mutation 调用计数与 UI store reset。根测试首次直接引用 Web 的 React Query 依赖时被 pnpm
+strict resolution 拒绝，改为在根 devDependencies 显式登记同版本无 React `@tanstack/query-core`，未依赖幽灵 hoist。当前已通过
+`pnpm typecheck`、上述定向 Vitest 与全仓 ESLint；完整 `pnpm verify` 首次按已知 ENV-12 在 sandbox 的 `check:nul` 遇到
+`spawnSync git EPERM`，随后在授权环境原命令全绿：63 files passed、1 skipped，701 tests passed、1 skipped，docs/NUL/Prettier/
+TypeScript/ESLint 均通过。Next 16.3.2 production build 完成静态 prerender。提交、PR 与 CI 仍待用户明确授权。
+
+### 2026-08-30 | #173 review 复核与 QueryClient 生命周期根因修复
+
+**真实性与触发边界**：复核三条 review 后均判定为真实缺陷。`QueryClient.clear()` 只删除 query/mutation cache entry，active
+`QueryObserver.currentResult` 仍保留旧数据，pending mutation 也会继续执行 option callback 并可回填原 client；现阶段尚无 Auth
+consumer 调用旧 helper，但 #232 一接线就会破坏跨 session epoch 隔离。Next Client Component 会参与首屏服务端预渲染，显式五分钟
+`gcTime` 覆盖 TanStack 的 SSR `Infinity` 默认值，未来任一 server render query 都会按 request 注册 timer。query retry 接收整个
+queryFn 的错误，裸 `TypeError` 无法区分 pre-response fetch 失败、Response body 读取失败或程序错误，确会错误重发已取得响应的 GET。
+
+**历史与共同根因**：三处具体代码均由 `b6cd433` 首次引入，不是同一行反复回归；但其中两类属于概念复发。CSRF 曾在
+`96fcec8` 用“稳定容器 + reset”允许迟到 loader 回填，直到 `95a13fe` 才改为 epoch lease/abort/fence；幂等 UoW 的 #8 也曾因按宽泛
+异常 fallback 推断 retryable 造成确定性错误重试风暴，`08b2745` 才增加名义错误分类。本次直接根因仍是把“清空容器”等同于终止
+存活 continuation、把异常结构等同于失败阶段；同时误把 Client Component 边界当成纯 browser runtime。可复用守卫已登记为
+`known-issues` WEB-01/02/03，避免再由只检查容器为空或手造裸 TypeError 的测试固化错误模型。
+
+**根因级修复**：新增 `session-query-client.ts`，把 QueryClient 定义为 session-generation resource；轮换先创建全新 identity，
+`providers.tsx` 通过 `useSyncExternalStore + generation key` 强制卸载旧 observer 子树，旧 client 的 `clear()` 仅负责退休清理，迟到
+mutation callback 最多污染不可达旧 client。#232 仍负责按既定“遮罩/关 admission → checkpoint L1 → rotate QueryClient/清其它内存
+→ auth/me → settled”顺序调用；transition controller 必须留在 keyed provider 外，未在 #173 抢跑 AuthGate。QueryClient factory 按
+runtime 固定 browser 五分钟、SSR `Infinity`。新增 `transport-errors.ts` 的 `ApiPreResponseNetworkError`，两个 fetch 入口只在 fetch
+本身尚未返回 Response 且非 abort 时包装；query policy 只重试该名义错误，裸 TypeError、body/schema/业务错误均不重试。
+
+**反例与验证**：新增真实 React provider 测试，证明 active observer 在轮换后 remount 且旧正文变 EMPTY；deferred mutation 在
+轮换后 `onSuccess` 回填只命中退休 client；复用 client factory fail loud。SSR fake-timer 反例证明默认 factory 产生
+`gcTime: Infinity` 且零 timer。transport→QueryClient 跨边界分别证明首次 pre-response 失败后恰好两次 fetch，以及 Response 已返回、
+body stream 抛 TypeError 时只有一次 fetch；abort 的 TypeError reason 原样传播。定向 3 files / 47 tests 全绿。完整 `pnpm verify`
+首次按已知 ENV-12 在 sandbox 的 `check:nul` 遇到 `spawnSync git EPERM`，随后在授权环境原命令全绿：64 files passed、1 skipped，
+708 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint 均通过。Next 16.3.2 production build 成功静态 prerender；本轮修复
+尚未提交或推送。
+
+### 2026-08-30 | #170 SSE byte framing 与 typed event parser 本地闭环
+
+**实现边界**：新增 `apps/web/src/api/sse.ts` 的纯 `parseSse(byteStream, endpointSchema, { signal })` 异步迭代器；以 fatal
+`TextDecoder` 增量拼接跨 byte 的 UTF-8、LF/CRLF/CR 行与多行 `data:` event，忽略 comment/heartbeat，只在空行后把完整 JSON
+交给 endpoint zod schema 并逐个产出 typed event。非法 UTF-8、data-only 契约外 field、损坏 JSON、schema 不匹配与缺少尾部空行
+分别以稳定 `SseParserError.reason` fail loud；正常 EOF 只结束迭代，不推导 Writer success/failure，也不解释 sequence、usage、
+terminal、preview、retry 或 cache。
+
+**schema 漂移收口**：既有 `WriterSseChunkSchema` 的 event envelope 与 content/thinking/progress/usage/done payload 使用了 zod
+默认 strip，和已冻结的“unknown type/field 拒绝”契约不一致。现将这些 object 分支统一改为 `.strict()`；error payload 原本已 strict，
+服务端 mapper/emitter 继续只生成已声明字段。该变更只落实既有 wire 闭集，不新增 event、字段或错误码。这是早期入站 DTO
+“裸 `z.object()` 静默 strip”问题的概念复发：旧结论只留在历史进度，未进入检索索引，后建 SSE schema 因而再次遗漏；现新增
+`known-issues` WEB-04，要求闭集 wire 的 envelope 与每层嵌套 object 都 strict，并固定未知顶层/嵌套字段反例。
+
+**资源生命周期与独立证据**：parser 独占 reader；正常 done、source error、schema/framing error、consumer 提前结束及 AbortSignal
+均移除 listener、等待 source cancel settle 后释放 lock，cancel 次生失败不覆盖既有主错误。17 项定向测试以逐 byte fixture 覆盖六类
+Writer chunk、中文多字节拆分、三种换行、连续 event、heartbeat、未知 type/envelope/payload、malformed/truncated 输入，以及 pending
+read abort 与同 buffer 迟到 event 竞态；源码负断言证明 parser 只注入 schema，不 import Writer reducer、QueryClient、router 或 store。
+连同 Web transport、服务端 mapper 与 Writer generate SSE 回归共 4 files / 67 tests 全绿。完整 `pnpm verify` 首次按已知 ENV-12
+在 sandbox 的 `check:nul` 遇到 `spawnSync git EPERM`，随后在授权环境原命令全绿：65 files passed、1 skipped，725 tests passed、
+1 skipped，docs/NUL/Prettier/TypeScript/ESLint 均通过；Next 16.3.2 production build 成功静态 prerender。提交、PR 与目标分支 CI
+仍待用户明确授权。
+
+### 2026-08-30 | #170 review：SSE owner、byte framing 与 remediation 聚合上限根因修复
+
+**真实性与历史复发**：复核确认两条 review 都是真缺陷。async generator 停在 `yield` 后若 consumer 永不再调用 `next/return`，
+原实现只发 `reader.cancel()`、把唯一 `releaseLock()` 留在不会再执行的 `finally`，因此 cancel settle 后仍永久持锁；未终止 line 与
+缺空行 event 则分别让 `pending / dataLines` 无界增长，且每个 chunk 从索引 0 重扫形成 O(n²)。两处具体 Web 代码都由
+`81c08c6` 首次引入，不是同一行反复回归，但都是已知不变量的概念复发：`95a13fe` 的 transport stream 已正确采用 cancel-settle 后
+幂等 release，`63f4098` 的 provider parser 已有 line/event/count 上限，`1585432` 也曾为 content-safety 单 term positions 加 cap；
+这些结论没有形成跨 parser/聚合 payload 的统一 primitive 与反例矩阵。现新增工程规则及 `WEB-05 / API-03` 检索项。
+
+**用户确认后的设计纠偏**：最初照搬 provider 的 1 MiB Web 上限会拒绝 schema-valid 的大 `blocked_terms`，而把 Writer 单帧放宽到
+64 MiB 又会把过宽 DTO 固化成浏览器/server 数百 MiB 峰值。用户确认改为先约束 remediation 聚合：最多 256 个 term、全局 4,096
+个 positions、单 term 100；扫描仍统计全部真实 term count 与最高 severity，任一 term/position 未进入快照即冻结
+`blocked_terms_truncated=true`。HTTP、Writer SSE、PG/Valkey 幂等 replay、Domain/App/ApiError 与脱敏 EventStore 审计共同保留该标记；
+审计 summary 明确只写 retained occurrence count，不能冒充真实总数。Writer error params 同步限制为 16 项、key 64 字符、string value
+512 字符，由此服务端 emitter 与浏览器 endpoint 可同源采用 1 MiB UTF-8 event data、`+6 bytes` 单行和 4,096 data lines 上限。
+真相源已同步 content-safety、M1 API、前端 transport、EventStore、UoW replay 与 publish/revert 设计。
+
+**根因级实现**：新增 shared `BoundedSseLineFramer`，直接扫描 CR/LF bytes，以几何增长且硬封顶的 buffer 跨 chunk 拼行，只在完整
+line 后 fatal UTF-8 decode；Web/provider 不再完整 decode 巨型 source chunk、不重复扫描前缀或积累百万 string fragments。两端分别
+拥有 event/EOF 语义但复用同一 line primitive；真实单行 `data: JSON` 的 prefix 不再挤占 event data 预算。Web SSE endpoint definition
+必须冻结 limits，`openSse()` 连同 stream/schema 交付 parser；Writer emitter 在发送前用同一 shared 上限复核 UTF-8 bytes。reader
+retirement 以 memoized promise + idempotent listener/release owner 收口，abort 即使发生在 yield 后且 consumer abandon，也会自主执行
+cancel → await settle → release；cancel failure、随后 resume/return 与同 buffer malformed tail 均不覆盖既有主错误或重复关闭。
+
+**证据与边界**：定向 10 files / 262 tests 覆盖每 byte CR/LF/CRLF、BOM/非法 UTF-8、巨型单 chunk、line/event/data-lines exact/`+1`、
+最大有界安全快照、真实 count/severity 截断、HTTP/SSE marker、yield abandon、cancel reject、abort→return 与 malformed tail 优先级。
+完整 `pnpm verify` 在授权环境全绿：67 files passed、1 skipped，754 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint
+全部通过；`pnpm test:db` 的真实 PostgreSQL/Gitea/Valkey 20 files / 300 tests 全绿；API typecheck 与 Next 16.3.2 production build 成功。
+沙箱内首次 `pnpm test` 只命中已知 spawnSync/listen EPERM，随后未跳项重跑完整门禁。parser 仍不理解 Writer reducer/cache/UI；
+截断提示的实际页面渲染归后续消费 feature。本轮尚未 commit/push。
+
+### 2026-08-30 | review 复核：content-safety severity 与 Response owner 根因收口
+
+**真实性与历史判断**：两条 review 均为真实缺陷。内容安全旧边界从 `81c8ec1` 起要求顶层 severity 与完整命中项最高等级一致，
+`1585432` 又明确 position-only 截断不改变真实 count/severity；`2bd12d4` 为允许遗漏 term 的快照扩展校验时，却把同时代表
+term/position 省略的 `blocked_terms_truncated` 误当“term 集合不完整”，因此回归了旧保护。SSE Content-Type 直抛分支由
+`96fcec8` 首次引入且未曾局部修补，但资源 owner 属概念反复：`95a13fe` 已收口 transport fence、`2bd12d4` 已收口 parser
+abandon，仍共同遗漏 fetch Response 到 fence handoff 前的 acquisition window。现行 API/前端/content-safety 真相源原本已正确，
+本轮不改接口、状态机或错误码；可复发判据补入既有 `API-03 / WEB-05`。
+
+**根因级实现**：共享 `validateBlockedSnapshot` 改用
+`blocked_terms_count === blocked_terms.length` 判断是否保留全部 term：完整时 severity 必须精确等于快照最高等级；确有遗漏时
+允许遗漏的 critical 抬高聚合等级，但绝不允许低于已保留快照。该单一 validator 同时约束 core adapter、HTTP 专用错误封套与
+Writer SSE。Web transport 则把 session operation 包进先登记、后一 microtask 启动 I/O 的 tracked settlement；waiter 先 abort、
+Response 已交付后 epoch fence 再失败、非 2xx/JSON 解析前失败及 auth capability 消费路径都显式退休尚未 handoff 的 body。
+Content-Type 拒绝与 fenced reader cancel 共用“先 memoize/track retirement，再调用可同步重入的 underlying cancel，等待 settle，
+清理次错不覆盖首错”的顺序；coordinator 已 dispose 时由当前 owner 继续等待同一 Promise，不重复 cancel。
+
+**反例与验证**：新增 position-only 截断夸大 severity、遗漏 term 却降低 severity 的 core/HTTP/Writer SSE 反例；资源测试使用
+never-closing body、pending/rejected cancel、waiter abort 后迟到 Response、post-delivery epoch fence、fetch/cancel 同步重入
+dispose 以及已交付 stream consumer cancel，逐项证明 cancel exactly once、调用方与 coordinator 都等待收敛。定向 3 files / 107
+tests 与 Web 全套 13 files / 140 tests 通过。完整 `pnpm verify` 首次按既有 ENV-12 在沙箱内因 `spawnSync git EPERM` 停于
+`check:nul`，随后在授权环境原命令全绿：67 files passed、1 skipped，764 tests passed、1 skipped；文档引用、裸 NUL、Prettier、
+TypeScript 与 ESLint 全部通过。本轮尚未 commit/push。

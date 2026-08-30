@@ -1171,7 +1171,13 @@ describe("WriterGenerationService（真 PG）", () => {
       positions: [{ start: 0, end: 2 }]
     };
     const harness = createHarness(seed, {
-      safetyResult: { ok: false, blocked_terms: [blocked] }
+      safetyResult: {
+        ok: false,
+        severity: "critical",
+        blocked_terms_count: 1,
+        blocked_terms_truncated: false,
+        blocked_terms: [blocked]
+      }
     });
     const events: WriterGenerationEvent[] = [];
     const cmd = command(seed);
@@ -1199,6 +1205,9 @@ describe("WriterGenerationService（真 PG）", () => {
         error: {
           errorCode: "content_safety.generated_blocked",
           retryable: false,
+          blockedTermsCount: 1,
+          blockedTermsSeverity: "critical",
+          blockedTermsTruncated: false,
           blockedTerms: [blocked]
         }
       }
@@ -1221,12 +1230,14 @@ describe("WriterGenerationService（真 PG）", () => {
     expect((await readEventPayloads(seed, "content_safety.blocked"))[0]).toEqual({
       source: "commit",
       severity: "critical",
+      blocked_terms_count: 1,
+      blocked_terms_truncated: false,
       blocked_terms_summary: [
         {
           term_hash: sha256Hex(blocked.term),
           category: blocked.category,
           severity: blocked.severity,
-          occurrence_count: 1
+          retained_occurrence_count: 1
         }
       ]
     });
@@ -1246,7 +1257,13 @@ describe("WriterGenerationService（真 PG）", () => {
       kind: "terminal_replay",
       terminal: {
         completionStatus: "failed",
-        error: { errorCode: "content_safety.generated_blocked" }
+        error: {
+          errorCode: "content_safety.generated_blocked",
+          blockedTermsCount: 1,
+          blockedTermsSeverity: "critical",
+          blockedTermsTruncated: false,
+          blockedTerms: [blocked]
+        }
       }
     });
     expect(harness.gateway.calls).toBe(1);
