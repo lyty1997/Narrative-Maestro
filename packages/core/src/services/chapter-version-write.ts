@@ -180,11 +180,13 @@ export function buildContentSafetyAudit(args: {
       payload: {
         source: error.source,
         severity: error.severity,
+        blocked_terms_count: error.blockedTermsCount,
+        blocked_terms_truncated: error.blockedTermsTruncated,
         blocked_terms_summary: error.blockedTerms.map((blocked) => ({
           term_hash: sha256Hex(blocked.term),
           category: blocked.category,
           severity: blocked.severity,
-          occurrence_count: blocked.positions.length
+          retained_occurrence_count: blocked.positions.length
         }))
       },
       traceId: args.requestContext.traceId

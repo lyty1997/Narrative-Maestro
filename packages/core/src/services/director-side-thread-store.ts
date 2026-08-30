@@ -36,6 +36,7 @@ const StoredFailureSchema = z
     error_code: ErrorCodeSchema,
     params: ErrorParamsSchema,
     safety_source: z.enum(["chat_input", "inspiration"]).optional(),
+    blocked_terms_truncated: z.boolean().optional(),
     blocked_terms: z.array(ContentSafetyBlockedTermSchema).optional()
   })
   .strict();
@@ -117,6 +118,7 @@ export interface DirectorSideFailureSnapshot {
   readonly errorCode: ErrorCode;
   readonly params: ErrorParams;
   readonly safetySource?: "chat_input" | "inspiration";
+  readonly blockedTermsTruncated?: boolean;
   readonly blockedTerms?: readonly ContentSafetyBlockedTerm[];
 }
 
@@ -379,6 +381,9 @@ function storedFailure(failure: Readonly<DirectorSideFailureSnapshot>): z.infer<
     error_code: failure.errorCode,
     params: failure.params,
     ...(failure.safetySource === undefined ? {} : { safety_source: failure.safetySource }),
+    ...(failure.blockedTermsTruncated === undefined
+      ? {}
+      : { blocked_terms_truncated: failure.blockedTermsTruncated }),
     ...(failure.blockedTerms === undefined ? {} : { blocked_terms: failure.blockedTerms })
   });
 }
@@ -388,6 +393,9 @@ function failureSnapshot(failure: z.infer<typeof StoredFailureSchema>): Director
     errorCode: failure.error_code,
     params: failure.params,
     ...(failure.safety_source === undefined ? {} : { safetySource: failure.safety_source }),
+    ...(failure.blocked_terms_truncated === undefined
+      ? {}
+      : { blockedTermsTruncated: failure.blocked_terms_truncated }),
     ...(failure.blocked_terms === undefined ? {} : { blockedTerms: failure.blocked_terms })
   };
 }

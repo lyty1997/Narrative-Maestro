@@ -36,12 +36,22 @@ import type {
   WithTenantTransaction
 } from "@narrative-maestro/core";
 import { createUuidV7 } from "@narrative-maestro/shared";
-import type { UUIDv7 } from "@narrative-maestro/shared";
+import type { ContentSafetyBlockedTerm, ContentSafetyResult, UUIDv7 } from "@narrative-maestro/shared";
 
 import { directorTurnResultToResponse } from "../../apps/api/src/lib/wire/director-mapper.ts";
 import { projectRecordToResource } from "../../apps/api/src/lib/wire/project-mapper.ts";
 
 const MODEL = "mock-director";
+
+function blockedSafetyResult(terms: readonly ContentSafetyBlockedTerm[]): ContentSafetyResult {
+  return {
+    ok: false,
+    severity: terms.some((term) => term.severity === "critical") ? "critical" : "warning",
+    blocked_terms_count: terms.length,
+    blocked_terms_truncated: false,
+    blocked_terms: terms
+  };
+}
 
 interface DirectorSeed {
   readonly ctx: TenantContext;
@@ -893,7 +903,7 @@ describe("DirectorService（真 PG）", () => {
     const check = vi
       .fn<ContentSafetyService["check"]>()
       .mockResolvedValueOnce({ ok: true, blocked_terms: [] })
-      .mockResolvedValueOnce({ ok: false, blocked_terms: blockedTerms });
+      .mockResolvedValueOnce(blockedSafetyResult(blockedTerms));
     const harness = createHarness(seed, { safety: { check } });
     const command = messageCommand(seed);
 
@@ -1001,17 +1011,16 @@ describe("DirectorService（真 PG）", () => {
   it("L1 input 命中在租约与消息前冻结 failed-final；同 key 重放不重复扫描", async () => {
     const seed = await seedDirector();
     const check = vi.fn<ContentSafetyService["check"]>(() =>
-      Promise.resolve({
-        ok: false,
-        blocked_terms: [
+      Promise.resolve(
+        blockedSafetyResult([
           {
             term: "禁词",
             category: "test_policy",
             severity: "critical",
             positions: [{ start: 0, end: 2 }]
           }
-        ]
-      })
+        ])
+      )
     );
     const harness = createHarness(seed, { safety: { check } });
     const command = messageCommand(seed, createUuidV7(), "包含禁词的请求");

@@ -5,7 +5,7 @@
  */
 
 import type {
-  ContentSafetyBlockedTerm,
+  ContentSafetyBlockedSnapshot,
   ErrorCode,
   LlmStreamErrorCode,
   UUIDv7
@@ -65,7 +65,7 @@ export interface DirectorSideAuditPort {
     ctx: TenantContext,
     requestContext: RequestContext,
     identity: Readonly<DirectorSideBlockedInputIdentity>,
-    blockedTerms: readonly ContentSafetyBlockedTerm[]
+    blockedSnapshot: Readonly<ContentSafetyBlockedSnapshot>
   ): Promise<void>;
   taskStarted(
     ctx: TenantContext,
@@ -90,7 +90,7 @@ export interface DirectorSideAuditPort {
       gatewayCompletion?: DirectorSideGatewayCompletionEvidence;
       gatewayFailure?: DirectorSideGatewayFailureEvidence;
       safetySource?: "chat_input" | "inspiration";
-      blockedTerms?: readonly ContentSafetyBlockedTerm[];
+      blockedSnapshot?: Readonly<ContentSafetyBlockedSnapshot>;
     }>
   ): Promise<void>;
   abandonIfUnfinished(
@@ -183,16 +183,18 @@ async function appendCompletion(
 
 function safetyPayload(
   source: "chat_input" | "inspiration",
-  blockedTerms: readonly ContentSafetyBlockedTerm[]
+  snapshot: Readonly<ContentSafetyBlockedSnapshot>
 ): unknown {
   return {
     source,
-    severity: blockedTerms.some((term) => term.severity === "critical") ? "critical" : "warning",
-    blocked_terms_summary: blockedTerms.map((term) => ({
+    severity: snapshot.severity,
+    blocked_terms_count: snapshot.blocked_terms_count,
+    blocked_terms_truncated: snapshot.blocked_terms_truncated,
+    blocked_terms_summary: snapshot.blocked_terms.map((term) => ({
       term_hash: sha256Hex(term.term),
       category: term.category,
       severity: term.severity,
-      occurrence_count: term.positions.length
+      retained_occurrence_count: term.positions.length
     }))
   };
 }
@@ -319,10 +321,10 @@ async function swallowReplayRollback(operation: Promise<void>): Promise<void> {
 
 export function createDirectorSideAuditPort(deps: Readonly<DirectorSideAuditDeps>): DirectorSideAuditPort {
   return {
-    inputBlocked(ctx, requestContext, identity, blockedTerms) {
+    inputBlocked(ctx, requestContext, identity, blockedSnapshot) {
       return swallowReplayRollback(
         deps.withTenantTransaction(ctx, async (tx) => {
-          const expectedPayload = safetyPayload("chat_input", blockedTerms);
+          const expectedPayload = safetyPayload("chat_input", blockedSnapshot);
           const candidate = await tx.eventStore.append({
             tenantId: ctx.tenantId,
             projectId: identity.projectId,
@@ -450,6 +452,13 @@ export function createDirectorSideAuditPort(deps: Readonly<DirectorSideAuditDeps
           new ContextSourceContractError("Director side failed audit 不能同时携带 Gateway 成功与失败证据")
         );
       }
+      if ((input.safetySource === undefined) !== (input.blockedSnapshot === undefined)) {
+        return Promise.reject(
+          new ContextSourceContractError(
+            "Director side content safety audit 的 source 与 remediation snapshot 必须成对存在"
+          )
+        );
+      }
       return swallowReplayRollback(
         deps.withTenantTransaction(ctx, async (tx) => {
           let candidateTerminal: EventStoreRecord | undefined;
@@ -458,7 +467,7 @@ export function createDirectorSideAuditPort(deps: Readonly<DirectorSideAuditDeps
             await appendCompletion(tx, ctx, requestContext, task, input.gatewayCompletion);
           } else if (input.gatewayFailure !== undefined) {
             await appendGatewayFailure(tx, ctx, requestContext, task, input.gatewayFailure);
-          } else if (input.safetySource !== undefined && input.blockedTerms !== undefined) {
+          } else if (input.safetySource !== undefined && input.blockedSnapshot !== undefined) {
             await tx.eventStore.append({
               tenantId: ctx.tenantId,
               projectId: task.projectId,
@@ -467,7 +476,7 @@ export function createDirectorSideAuditPort(deps: Readonly<DirectorSideAuditDeps
               actorType: input.safetySource === "chat_input" ? "user" : "director",
               actorId: ctx.userId,
               entityRef: { kind: "agent_task", id: task.taskId },
-              payload: safetyPayload(input.safetySource, input.blockedTerms),
+              payload: safetyPayload(input.safetySource, input.blockedSnapshot),
               traceId: requestContext.traceId
             });
             safetyAppended = true;
@@ -507,7 +516,7 @@ export function createDirectorSideAuditPort(deps: Readonly<DirectorSideAuditDeps
             throw new ContextSourceContractError("Director side failed 与已有终态冲突");
           }
 
-          if (!safetyAppended && input.safetySource !== undefined && input.blockedTerms !== undefined) {
+          if (!safetyAppended && input.safetySource !== undefined && input.blockedSnapshot !== undefined) {
             await tx.eventStore.append({
               tenantId: ctx.tenantId,
               projectId: task.projectId,
@@ -516,7 +525,7 @@ export function createDirectorSideAuditPort(deps: Readonly<DirectorSideAuditDeps
               actorType: input.safetySource === "chat_input" ? "user" : "director",
               actorId: ctx.userId,
               entityRef: { kind: "agent_task", id: task.taskId },
-              payload: safetyPayload(input.safetySource, input.blockedTerms),
+              payload: safetyPayload(input.safetySource, input.blockedSnapshot),
               traceId: requestContext.traceId
             });
           }

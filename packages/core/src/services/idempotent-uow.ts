@@ -99,7 +99,10 @@ type FailureClassification =
   | FailureClassificationBase
   | (FailureClassificationBase & { readonly responseBody: unknown })
   | (FailureClassificationBase & { readonly current: unknown })
-  | (FailureClassificationBase & { readonly blockedTerms: readonly ContentSafetyBlockedTerm[] });
+  | (FailureClassificationBase & {
+      readonly blockedTerms: readonly ContentSafetyBlockedTerm[];
+      readonly blockedTermsTruncated: boolean;
+    });
 
 const CONFLICT_ERROR_CODE_SET: ReadonlySet<string> = new Set(CONFLICT_ERROR_CODES);
 
@@ -120,7 +123,8 @@ function classifyFailure(err: unknown): FailureClassification {
       errorCode: err.code,
       httpStatus: err.httpStatus,
       params: err.params,
-      blockedTerms: err.blockedTerms
+      blockedTerms: err.blockedTerms,
+      blockedTermsTruncated: err.blockedTermsTruncated
     };
   }
   // ConflictDomainError 必须先于 DomainError：三类章节冲突的 current 是首次失败时的冻结快照，必须随失败体一起落库，
@@ -205,7 +209,12 @@ export function createIdempotentUnitOfWork(deps: Readonly<IdempotentUowDeps>): {
       "responseBody" in cls
         ? cls.responseBody
         : "blockedTerms" in cls
-          ? { error_code: cls.errorCode, params: cls.params, blocked_terms: cls.blockedTerms }
+          ? {
+              error_code: cls.errorCode,
+              params: cls.params,
+              blocked_terms_truncated: cls.blockedTermsTruncated,
+              blocked_terms: cls.blockedTerms
+            }
           : "current" in cls
             ? { error_code: cls.errorCode, params: cls.params, current: cls.current }
             : { error_code: cls.errorCode, params: cls.params };

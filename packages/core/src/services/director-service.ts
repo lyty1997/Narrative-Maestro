@@ -11,7 +11,6 @@ import {
   ERROR_HTTP_STATUS,
   PostgresTextSchema,
   UuidSchema,
-  type ContentSafetyBlockedTerm,
   type CurrencyCode,
   type ErrorCode,
   type ErrorParams,
@@ -357,17 +356,18 @@ function messageEventPayload(message: Readonly<ConversationMessageRecord>): unkn
 
 function contentSafetyAuditPayload(
   source: "chat_input" | "inspiration",
-  blockedTerms: readonly ContentSafetyBlockedTerm[]
+  error: Readonly<ContentSafetyDomainError>
 ): unknown {
-  const severity = blockedTerms.some((term) => term.severity === "critical") ? "critical" : "warning";
   return {
     source,
-    severity,
-    blocked_terms_summary: blockedTerms.map((term) => ({
+    severity: error.severity,
+    blocked_terms_count: error.blockedTermsCount,
+    blocked_terms_truncated: error.blockedTermsTruncated,
+    blocked_terms_summary: error.blockedTerms.map((term) => ({
       term_hash: sha256Hex(term.term),
       category: term.category,
       severity: term.severity,
-      occurrence_count: term.positions.length
+      retained_occurrence_count: term.positions.length
     }))
   };
 }
@@ -464,6 +464,7 @@ function classifyFailure(error: unknown): FrozenFailure {
       responseBody: {
         error_code: error.code,
         params: error.params,
+        blocked_terms_truncated: error.blockedTermsTruncated,
         blocked_terms: error.blockedTerms
       }
     };
@@ -896,7 +897,7 @@ async function appendFailureEvidence(
       entityRef: { kind: "conversation", id: settlement.conversationId },
       payload: contentSafetyAuditPayload(
         originalError.source === "chat_input" ? "chat_input" : "inspiration",
-        originalError.blockedTerms
+        originalError
       ),
       traceId: settlement.requestContext.traceId
     });
@@ -1330,7 +1331,7 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
           const safety = parseContentSafetyResult(
             await deps.contentSafetyService.check(command.content, "chat_input")
           );
-          if (!safety.ok) throw new ContentSafetyDomainError("chat_input", safety.blocked_terms);
+          if (!safety.ok) throw new ContentSafetyDomainError("chat_input", safety);
         }
 
         const executeLeasedTurn = (
@@ -1532,7 +1533,7 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
             })
           );
           if (!outputSafety.ok) {
-            throw new ContentSafetyDomainError("inspiration", outputSafety.blocked_terms);
+            throw new ContentSafetyDomainError("inspiration", outputSafety);
           }
           await execution.assertActive();
 

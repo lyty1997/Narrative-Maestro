@@ -37,6 +37,8 @@ export interface ContentSafetyPosition {
  * 扫描端（core 的 content-safety-service）与本 schema 共用此常量，保证截断阈值与校验上限严格一致。
  */
 export const MAX_POSITIONS_PER_TERM = 100;
+export const MAX_BLOCKED_TERMS_SNAPSHOT = 256;
+export const MAX_BLOCKED_POSITIONS_SNAPSHOT = 4_096;
 
 export const ContentSafetyBlockedTermSchema = z
   .object({
@@ -57,32 +59,110 @@ export interface ContentSafetyBlockedTerm {
   readonly positions: readonly ContentSafetyPosition[];
 }
 
-export const ContentSafetyResultSchema = z
-  .object({
-    ok: z.boolean(),
-    blocked_terms: z.array(ContentSafetyBlockedTermSchema).max(10_000)
-  })
-  .strict()
-  .superRefine((result, ctx) => {
-    if (result.ok !== (result.blocked_terms.length === 0)) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["ok"],
-        message: "ok 必须与 blocked_terms 是否为空保持一致"
-      });
-    }
-    if (new Set(result.blocked_terms.map((blocked) => blocked.term)).size !== result.blocked_terms.length) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["blocked_terms"],
-        message: "blocked_terms 不得包含重复 term"
-      });
-    }
-  });
-export interface ContentSafetyResult {
-  readonly ok: boolean;
+const ContentSafetyBlockedSnapshotFields = {
+  severity: ContentSafetySeveritySchema,
+  blocked_terms_count: z.number().int().min(1).max(10_000),
+  blocked_terms_truncated: z.boolean(),
+  blocked_terms: z.array(ContentSafetyBlockedTermSchema).min(1).max(MAX_BLOCKED_TERMS_SNAPSHOT)
+} as const;
+
+interface ContentSafetyBlockedSnapshotCandidate {
+  readonly severity: ContentSafetySeverity;
+  readonly blocked_terms_count: number;
+  readonly blocked_terms_truncated: boolean;
   readonly blocked_terms: readonly ContentSafetyBlockedTerm[];
 }
+
+function validateBlockedSnapshot(
+  snapshot: ContentSafetyBlockedSnapshotCandidate,
+  ctx: z.RefinementCtx
+): void {
+  if (new Set(snapshot.blocked_terms.map((blocked) => blocked.term)).size !== snapshot.blocked_terms.length) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["blocked_terms"],
+      message: "blocked_terms 不得包含重复 term"
+    });
+  }
+  const retainedPositions = snapshot.blocked_terms.reduce(
+    (total, blocked) => total + blocked.positions.length,
+    0
+  );
+  if (retainedPositions > MAX_BLOCKED_POSITIONS_SNAPSHOT) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["blocked_terms"],
+      message: "blocked_terms 的 positions 总数超过 remediation 快照上限"
+    });
+  }
+  if (snapshot.blocked_terms_count < snapshot.blocked_terms.length) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["blocked_terms_count"],
+      message: "blocked_terms_count 不得小于快照 term 数"
+    });
+  }
+  if (!snapshot.blocked_terms_truncated && snapshot.blocked_terms_count !== snapshot.blocked_terms.length) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["blocked_terms_truncated"],
+      message: "未截断快照的 blocked_terms_count 必须等于快照 term 数"
+    });
+  }
+  const retainedHasCritical = snapshot.blocked_terms.some((blocked) => blocked.severity === "critical");
+  if (retainedHasCritical && snapshot.severity !== "critical") {
+    ctx.addIssue({
+      code: "custom",
+      path: ["severity"],
+      message: "真实最高 severity 不得低于 remediation 快照"
+    });
+  }
+  if (!snapshot.blocked_terms_truncated) {
+    const retainedSeverity: ContentSafetySeverity = retainedHasCritical ? "critical" : "warning";
+    if (snapshot.severity !== retainedSeverity) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["severity"],
+        message: "未截断快照的 severity 必须等于快照最高等级"
+      });
+    }
+  }
+}
+
+export const ContentSafetyBlockedSnapshotSchema = z
+  .object({
+    ...ContentSafetyBlockedSnapshotFields
+  })
+  .strict()
+  .superRefine(validateBlockedSnapshot);
+export interface ContentSafetyBlockedSnapshot {
+  readonly severity: ContentSafetySeverity;
+  readonly blocked_terms_count: number;
+  readonly blocked_terms_truncated: boolean;
+  readonly blocked_terms: readonly ContentSafetyBlockedTerm[];
+}
+
+export const ContentSafetyResultSchema = z.discriminatedUnion("ok", [
+  z
+    .object({
+      ok: z.literal(true),
+      blocked_terms: z.array(ContentSafetyBlockedTermSchema).max(0)
+    })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      ...ContentSafetyBlockedSnapshotFields
+    })
+    .strict()
+    .superRefine(validateBlockedSnapshot)
+]);
+export type ContentSafetyResult =
+  | {
+      readonly ok: true;
+      readonly blocked_terms: readonly ContentSafetyBlockedTerm[];
+    }
+  | ({ readonly ok: false } & ContentSafetyBlockedSnapshot);
 
 export const ContentSafetyBlockedParamsSchema = z
   .object({

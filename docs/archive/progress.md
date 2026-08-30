@@ -4973,3 +4973,34 @@ read abort 与同 buffer 迟到 event 竞态；源码负断言证明 parser 只�
 在 sandbox 的 `check:nul` 遇到 `spawnSync git EPERM`，随后在授权环境原命令全绿：65 files passed、1 skipped，725 tests passed、
 1 skipped，docs/NUL/Prettier/TypeScript/ESLint 均通过；Next 16.3.2 production build 成功静态 prerender。提交、PR 与目标分支 CI
 仍待用户明确授权。
+
+### 2026-08-30 | #170 review：SSE owner、byte framing 与 remediation 聚合上限根因修复
+
+**真实性与历史复发**：复核确认两条 review 都是真缺陷。async generator 停在 `yield` 后若 consumer 永不再调用 `next/return`，
+原实现只发 `reader.cancel()`、把唯一 `releaseLock()` 留在不会再执行的 `finally`，因此 cancel settle 后仍永久持锁；未终止 line 与
+缺空行 event 则分别让 `pending / dataLines` 无界增长，且每个 chunk 从索引 0 重扫形成 O(n²)。两处具体 Web 代码都由
+`81c08c6` 首次引入，不是同一行反复回归，但都是已知不变量的概念复发：`95a13fe` 的 transport stream 已正确采用 cancel-settle 后
+幂等 release，`63f4098` 的 provider parser 已有 line/event/count 上限，`1585432` 也曾为 content-safety 单 term positions 加 cap；
+这些结论没有形成跨 parser/聚合 payload 的统一 primitive 与反例矩阵。现新增工程规则及 `WEB-05 / API-03` 检索项。
+
+**用户确认后的设计纠偏**：最初照搬 provider 的 1 MiB Web 上限会拒绝 schema-valid 的大 `blocked_terms`，而把 Writer 单帧放宽到
+64 MiB 又会把过宽 DTO 固化成浏览器/server 数百 MiB 峰值。用户确认改为先约束 remediation 聚合：最多 256 个 term、全局 4,096
+个 positions、单 term 100；扫描仍统计全部真实 term count 与最高 severity，任一 term/position 未进入快照即冻结
+`blocked_terms_truncated=true`。HTTP、Writer SSE、PG/Valkey 幂等 replay、Domain/App/ApiError 与脱敏 EventStore 审计共同保留该标记；
+审计 summary 明确只写 retained occurrence count，不能冒充真实总数。Writer error params 同步限制为 16 项、key 64 字符、string value
+512 字符，由此服务端 emitter 与浏览器 endpoint 可同源采用 1 MiB UTF-8 event data、`+6 bytes` 单行和 4,096 data lines 上限。
+真相源已同步 content-safety、M1 API、前端 transport、EventStore、UoW replay 与 publish/revert 设计。
+
+**根因级实现**：新增 shared `BoundedSseLineFramer`，直接扫描 CR/LF bytes，以几何增长且硬封顶的 buffer 跨 chunk 拼行，只在完整
+line 后 fatal UTF-8 decode；Web/provider 不再完整 decode 巨型 source chunk、不重复扫描前缀或积累百万 string fragments。两端分别
+拥有 event/EOF 语义但复用同一 line primitive；真实单行 `data: JSON` 的 prefix 不再挤占 event data 预算。Web SSE endpoint definition
+必须冻结 limits，`openSse()` 连同 stream/schema 交付 parser；Writer emitter 在发送前用同一 shared 上限复核 UTF-8 bytes。reader
+retirement 以 memoized promise + idempotent listener/release owner 收口，abort 即使发生在 yield 后且 consumer abandon，也会自主执行
+cancel → await settle → release；cancel failure、随后 resume/return 与同 buffer malformed tail 均不覆盖既有主错误或重复关闭。
+
+**证据与边界**：定向 10 files / 262 tests 覆盖每 byte CR/LF/CRLF、BOM/非法 UTF-8、巨型单 chunk、line/event/data-lines exact/`+1`、
+最大有界安全快照、真实 count/severity 截断、HTTP/SSE marker、yield abandon、cancel reject、abort→return 与 malformed tail 优先级。
+完整 `pnpm verify` 在授权环境全绿：67 files passed、1 skipped，754 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint
+全部通过；`pnpm test:db` 的真实 PostgreSQL/Gitea/Valkey 20 files / 300 tests 全绿；API typecheck 与 Next 16.3.2 production build 成功。
+沙箱内首次 `pnpm test` 只命中已知 spawnSync/listen EPERM，随后未跳项重跑完整门禁。parser 仍不理解 Writer reducer/cache/UI；
+截断提示的实际页面渲染归后续消费 feature。本轮尚未 commit/push。

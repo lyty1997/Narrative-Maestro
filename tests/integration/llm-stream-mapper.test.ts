@@ -181,4 +181,36 @@ describe("WriterSseMapper", () => {
     expect(encoded.endsWith("\n\n")).toBe(true);
     expect(JSON.parse(encoded.slice(6).trim())).toEqual(chunk);
   });
+
+  it("content-safety error 把 truncated 与有界高亮快照一起编码", () => {
+    const target = mapper();
+    const chunk = target.error({
+      error_code: "content_safety.generated_blocked",
+      params: {
+        source: "commit",
+        severity: "critical",
+        blocked_terms_count: 2
+      },
+      retryable: false,
+      blocked_terms_truncated: true,
+      blocked_terms: [
+        {
+          term: "风险词",
+          category: "test",
+          severity: "warning",
+          positions: [{ start: 1, end: 4 }]
+        }
+      ]
+    });
+
+    const encoded = encodeWriterSseChunk(chunk);
+    expect(JSON.parse(encoded.slice(6).trim())).toMatchObject({
+      type: "error",
+      payload: {
+        params: { severity: "critical", blocked_terms_count: 2 },
+        blocked_terms_truncated: true,
+        blocked_terms: [{ term: "风险词" }]
+      }
+    });
+  });
 });

@@ -11,6 +11,7 @@ import {
   ERROR_HTTP_STATUS,
   UuidSchema,
   type ContentSafetyBlockedTerm,
+  type ContentSafetySeverity,
   type CurrencyCode,
   type ErrorParams,
   type LlmCallStatus,
@@ -216,6 +217,9 @@ export type WriterTerminalOutcome =
         readonly errorCode: WriterStreamErrorCode;
         readonly params: ErrorParams;
         readonly retryable: boolean;
+        readonly blockedTermsCount?: number;
+        readonly blockedTermsSeverity?: ContentSafetySeverity;
+        readonly blockedTermsTruncated?: boolean;
         readonly blockedTerms?: readonly ContentSafetyBlockedTerm[];
       };
     }
@@ -582,16 +586,27 @@ function buildWriterCommitMessage(chapterNumber: number, taskId: UUIDv7, content
   ].join("\n");
 }
 
-function contentSafetyAuditPayload(blockedTerms: readonly ContentSafetyBlockedTerm[]): unknown {
-  const severity = blockedTerms.some((term) => term.severity === "critical") ? "critical" : "warning";
+function contentSafetyAuditPayload(
+  error: Extract<WriterTerminalOutcome, { completionStatus: "failed" }>["error"]
+): unknown {
+  if (
+    error.blockedTermsCount === undefined ||
+    error.blockedTermsSeverity === undefined ||
+    error.blockedTermsTruncated === undefined ||
+    error.blockedTerms === undefined
+  ) {
+    throw new Error("Writer 内容安全终态缺少 remediation 快照元数据");
+  }
   return {
     source: "commit",
-    severity,
-    blocked_terms_summary: blockedTerms.map((term) => ({
+    severity: error.blockedTermsSeverity,
+    blocked_terms_count: error.blockedTermsCount,
+    blocked_terms_truncated: error.blockedTermsTruncated,
+    blocked_terms_summary: error.blockedTerms.map((term) => ({
       term_hash: sha256Hex(term.term),
       category: term.category,
       severity: term.severity,
-      occurrence_count: term.positions.length
+      retained_occurrence_count: term.positions.length
     }))
   };
 }
@@ -603,6 +618,9 @@ function terminalFailure(input: {
   errorCode: WriterStreamErrorCode;
   params?: ErrorParams;
   retryable: boolean;
+  blockedTermsCount?: number;
+  blockedTermsSeverity?: ContentSafetySeverity;
+  blockedTermsTruncated?: boolean;
   blockedTerms?: readonly ContentSafetyBlockedTerm[];
 }): Extract<WriterTerminalOutcome, { completionStatus: "failed" }> {
   return {
@@ -614,6 +632,13 @@ function terminalFailure(input: {
       errorCode: input.errorCode,
       params: input.params ?? {},
       retryable: input.retryable,
+      ...(input.blockedTermsCount === undefined ? {} : { blockedTermsCount: input.blockedTermsCount }),
+      ...(input.blockedTermsSeverity === undefined
+        ? {}
+        : { blockedTermsSeverity: input.blockedTermsSeverity }),
+      ...(input.blockedTermsTruncated === undefined
+        ? {}
+        : { blockedTermsTruncated: input.blockedTermsTruncated }),
       ...(input.blockedTerms === undefined ? {} : { blockedTerms: input.blockedTerms })
     }
   };
@@ -1378,7 +1403,7 @@ export function createWriterGenerationService(
         actorType: "writer",
         actorId: ctx.userId,
         entityRef: { kind: "chapter", id: state.chapterId },
-        payload: contentSafetyAuditPayload(terminal.error.blockedTerms ?? []),
+        payload: contentSafetyAuditPayload(terminal.error),
         traceId: requestContext.traceId
       });
     } else if (terminal.completionStatus === "failed" && terminal.error.errorCode.startsWith("llm.")) {
@@ -2178,12 +2203,13 @@ export function createWriterGenerationService(
                       errorCode: "content_safety.generated_blocked",
                       params: {
                         source: "commit",
-                        severity: safety.blocked_terms.some((term) => term.severity === "critical")
-                          ? "critical"
-                          : "warning",
-                        blocked_terms_count: safety.blocked_terms.length
+                        severity: safety.severity,
+                        blocked_terms_count: safety.blocked_terms_count
                       },
                       retryable: false,
+                      blockedTermsCount: safety.blocked_terms_count,
+                      blockedTermsSeverity: safety.severity,
+                      blockedTermsTruncated: safety.blocked_terms_truncated,
                       blockedTerms: safety.blocked_terms
                     })
                   );

@@ -4,6 +4,13 @@
  * 文件摘要：把成功 SSE 的增量 UTF-8 byte stream 严格解析为 endpoint schema 验证后的 typed event。
  */
 
+import {
+  BoundedSseLineFramer,
+  SseFramingLimitsSchema,
+  SseLineFramingError,
+  type SseDecodedLine,
+  type SseFramingLimits
+} from "@narrative-maestro/shared";
 import type { z } from "zod";
 
 export type SseParserFailure =
@@ -20,6 +27,7 @@ export class SseParserError extends Error {
 }
 
 export interface ParseSseOptions {
+  readonly limits: Readonly<SseFramingLimits>;
   readonly signal?: AbortSignal;
 }
 
@@ -68,91 +76,108 @@ function parseEvent<TEventSchema extends z.ZodType>(
 export async function* parseSse<TEventSchema extends z.ZodType>(
   stream: ReadableStream<Uint8Array>,
   eventSchema: TEventSchema,
-  options: Readonly<ParseSseOptions> = {}
+  options: Readonly<ParseSseOptions>
 ): AsyncGenerator<z.output<TEventSchema>, void, undefined> {
+  const limits = SseFramingLimitsSchema.parse(options.limits);
   const reader = stream.getReader();
-  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const framer = new BoundedSseLineFramer(limits.maxLineBytes);
   const signal = options.signal;
-  let pending = "";
   let dataLines: string[] = [];
+  let dataBytes = 0;
   let sourceDone = false;
   let listenerInstalled = false;
+  let listenerRemoved = false;
+  let readerReleased = false;
   const abortState: { requested: boolean; cause: unknown } = { requested: false, cause: undefined };
   let hasPrimaryError = false;
   let primaryError: unknown;
-  let cancelPromise: Promise<CancelSettlement> | undefined;
+  let retirementPromise: Promise<CancelSettlement> | undefined;
 
-  const startCancel = (reason: unknown): Promise<CancelSettlement> => {
-    cancelPromise ??= reader.cancel(reason).then(
-      () => ({ failed: false }),
-      (error: unknown) => ({ failed: true, error })
-    );
-    return cancelPromise;
+  const removeAbortListener = (): void => {
+    if (listenerRemoved || !listenerInstalled || signal === undefined) return;
+    listenerRemoved = true;
+    signal.removeEventListener("abort", onAbort);
+  };
+
+  const releaseReader = (): CancelSettlement => {
+    if (readerReleased) return { failed: false };
+    try {
+      reader.releaseLock();
+      readerReleased = true;
+      return { failed: false };
+    } catch (error) {
+      return { failed: true, error };
+    }
+  };
+
+  const retireReader = (reason: unknown): Promise<CancelSettlement> => {
+    // 先 memoize 再进入 cancel，防止 underlying source 的同步回调重入并启动第二次清理。
+    retirementPromise ??= Promise.resolve()
+      .then(async (): Promise<CancelSettlement> => {
+        removeAbortListener();
+        let cancellation: CancelSettlement = { failed: false };
+        if (!sourceDone) {
+          try {
+            await reader.cancel(reason);
+          } catch (error) {
+            cancellation = { failed: true, error };
+          }
+        }
+        const release = releaseReader();
+        return cancellation.failed ? cancellation : release;
+      })
+      .catch((error: unknown) => {
+        const release = releaseReader();
+        return release.failed ? release : { failed: true, error };
+      });
+    return retirementPromise;
   };
 
   const onAbort = (): void => {
     if (signal === undefined) return;
     abortState.requested = true;
     abortState.cause = signalAbortReason(signal);
-    if (!sourceDone) void startCancel(abortState.cause);
+    // async generator 可能永远停在 yield；abort 必须自行推进收敛，不能依赖 consumer 再次 next/return。
+    void retireReader(abortState.cause);
   };
 
   const throwIfAbortRequested = (): void => {
     if (abortState.requested) throw abortState.cause;
   };
 
-  const completeLine = (line: string): string | undefined => {
-    if (line.length === 0) {
+  const framingLimitExceeded = (message: string): never => {
+    throw new SseParserError("malformed_framing", message);
+  };
+
+  const completeLine = (line: Readonly<SseDecodedLine>): string | undefined => {
+    if (line.text.length === 0) {
       if (dataLines.length === 0) return undefined;
       const data = dataLines.join("\n");
       dataLines = [];
+      dataBytes = 0;
       return data;
     }
-    if (line.startsWith(":")) return undefined;
+    if (line.text.startsWith(":")) return undefined;
 
-    const separator = line.indexOf(":");
-    if (separator === -1 || line.slice(0, separator) !== "data") {
+    const separator = line.text.indexOf(":");
+    if (separator === -1 || line.text.slice(0, separator) !== "data") {
       throw new SseParserError("malformed_framing", "SSE event 只允许 data: field、comment 与空行分隔符");
     }
-    let value = line.slice(separator + 1);
-    if (value.startsWith(" ")) value = value.slice(1);
+    let valueOffset = separator + 1;
+    if (line.text.startsWith(" ", valueOffset)) valueOffset += 1;
+    const value = line.text.slice(valueOffset);
+    if (dataLines.length >= limits.maxDataLines) {
+      framingLimitExceeded("SSE event 的 data 行数超过 endpoint 安全上限");
+    }
+    // data field 名、冒号与可选单个空格均为 ASCII，故 text offset 与 wire byte offset 在此前缀内相同。
+    const valueBytes = line.byteLength - valueOffset;
+    const separatorBytes = dataLines.length === 0 ? 0 : 1;
+    if (valueBytes + separatorBytes > limits.maxEventDataBytes - dataBytes) {
+      framingLimitExceeded("SSE event data 超过 endpoint byte 安全上限");
+    }
+    dataBytes += valueBytes + separatorBytes;
     dataLines.push(value);
     return undefined;
-  };
-
-  const drainLines = function* (atEof: boolean): Generator<string, void, undefined> {
-    while (pending.length > 0) {
-      let delimiterIndex = -1;
-      let delimiterLength = 0;
-      for (let index = 0; index < pending.length; index += 1) {
-        const character = pending[index];
-        if (character === "\n") {
-          delimiterIndex = index;
-          delimiterLength = 1;
-          break;
-        }
-        if (character === "\r") {
-          if (!atEof && index === pending.length - 1) return;
-          delimiterIndex = index;
-          delimiterLength = pending[index + 1] === "\n" ? 2 : 1;
-          break;
-        }
-      }
-
-      if (delimiterIndex === -1) {
-        if (!atEof) return;
-        const finalLine = pending;
-        pending = "";
-        const completed = completeLine(finalLine);
-        if (completed !== undefined) yield completed;
-        return;
-      }
-
-      const line = pending.slice(0, delimiterIndex);
-      pending = pending.slice(delimiterIndex + delimiterLength);
-      const completed = completeLine(line);
-      if (completed !== undefined) yield completed;
-    }
   };
 
   try {
@@ -168,6 +193,7 @@ export async function* parseSse<TEventSchema extends z.ZodType>(
     throwIfAbortRequested();
 
     for (;;) {
+      throwIfAbortRequested();
       let read: ReadableStreamReadResult<Uint8Array>;
       try {
         read = await reader.read();
@@ -179,14 +205,13 @@ export async function* parseSse<TEventSchema extends z.ZodType>(
 
       if (read.done) {
         sourceDone = true;
-        try {
-          pending += decoder.decode();
-        } catch (error) {
-          throw new SseParserError("invalid_utf8", "SSE stream 以不完整 UTF-8 结尾", { cause: error });
-        }
-        for (const data of drainLines(true)) {
-          throwIfAbortRequested();
-          yield parseEvent(data, eventSchema);
+        const finalLine = framer.finish();
+        if (finalLine !== undefined) {
+          const completed = completeLine(finalLine);
+          if (completed !== undefined) {
+            throwIfAbortRequested();
+            yield parseEvent(completed, eventSchema);
+          }
         }
         if (dataLines.length > 0) {
           throw new SseParserError("truncated_event", "SSE stream 在 event 空行分隔符之前结束");
@@ -194,35 +219,31 @@ export async function* parseSse<TEventSchema extends z.ZodType>(
         return;
       }
 
-      try {
-        pending += decoder.decode(read.value, { stream: true });
-      } catch (error) {
-        throw new SseParserError("invalid_utf8", "SSE stream 包含非法 UTF-8", { cause: error });
-      }
-      for (const data of drainLines(false)) {
-        throwIfAbortRequested();
-        yield parseEvent(data, eventSchema);
+      for (const line of framer.push(read.value)) {
+        const completed = completeLine(line);
+        if (completed !== undefined) {
+          throwIfAbortRequested();
+          yield parseEvent(completed, eventSchema);
+          // framer 的 generator 仍持有当前 source chunk；abort 必须在请求下一行前取得优先级。
+          throwIfAbortRequested();
+        }
       }
     }
   } catch (error) {
     hasPrimaryError = true;
-    primaryError = error;
-    throw error;
+    primaryError =
+      error instanceof SseLineFramingError
+        ? new SseParserError(
+            error.reason === "invalid_utf8" ? "invalid_utf8" : "malformed_framing",
+            error.message,
+            { cause: error }
+          )
+        : error;
+    throw primaryError;
   } finally {
-    if (listenerInstalled && signal !== undefined) {
-      signal.removeEventListener("abort", onAbort);
-    }
-
-    let cancellation: CancelSettlement | undefined;
-    try {
-      if (!sourceDone) {
-        cancellation = await startCancel(hasPrimaryError ? primaryError : consumerStoppedReason());
-      }
-    } finally {
-      reader.releaseLock();
-    }
-    if (!hasPrimaryError && cancellation?.failed === true) {
-      throw cancellation.error;
+    const retirement = await retireReader(hasPrimaryError ? primaryError : consumerStoppedReason());
+    if (!hasPrimaryError && retirement.failed) {
+      throw retirement.error;
     }
   }
 }

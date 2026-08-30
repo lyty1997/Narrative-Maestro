@@ -7,10 +7,27 @@
 import { z } from "zod";
 
 import { CurrencyCodeSchema, IsoDateSchema, UuidSchema } from "./common.ts";
-import { ContentSafetyBlockedTermSchema } from "./content-safety.ts";
+import {
+  ContentSafetyBlockedParamsSchema,
+  ContentSafetyBlockedSnapshotSchema,
+  ContentSafetyBlockedTermSchema,
+  MAX_BLOCKED_TERMS_SNAPSHOT
+} from "./content-safety.ts";
+import { PostgresTextSchema } from "./postgres.ts";
+import { SseFramingLimitsSchema, type SseFramingLimits } from "../sse-framing.ts";
 
 const SafeNonnegativeIntegerSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const PositiveSequenceSchema = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
+
+export const MAX_WRITER_SSE_EVENT_DATA_BYTES = 1_048_576;
+export const MAX_WRITER_SSE_DATA_LINES = 4_096;
+export const WRITER_SSE_FRAMING_LIMITS: Readonly<SseFramingLimits> = Object.freeze(
+  SseFramingLimitsSchema.parse({
+    maxLineBytes: MAX_WRITER_SSE_EVENT_DATA_BYTES + 6,
+    maxEventDataBytes: MAX_WRITER_SSE_EVENT_DATA_BYTES,
+    maxDataLines: MAX_WRITER_SSE_DATA_LINES
+  })
+);
 
 export const LlmCallStatusSchema = z.enum(["succeeded", "failed", "partial_failed"]);
 export type LlmCallStatus = z.infer<typeof LlmCallStatusSchema>;
@@ -116,23 +133,70 @@ export const WriterUsagePayloadSchema = z
   .strict();
 export type WriterUsagePayload = z.infer<typeof WriterUsagePayloadSchema>;
 
-const ErrorParamValueSchema = z.union([z.string(), z.number(), z.boolean(), z.null()]);
+export const MAX_WRITER_ERROR_PARAM_ENTRIES = 16;
+export const MAX_WRITER_ERROR_PARAM_KEY_CHARACTERS = 64;
+export const MAX_WRITER_ERROR_PARAM_STRING_CHARACTERS = 512;
+
+const WriterErrorParamValueSchema = z.union([
+  PostgresTextSchema.max(MAX_WRITER_ERROR_PARAM_STRING_CHARACTERS),
+  z.number(),
+  z.boolean(),
+  z.null()
+]);
+const WriterErrorParamsSchema = z
+  .record(PostgresTextSchema.min(1).max(MAX_WRITER_ERROR_PARAM_KEY_CHARACTERS), WriterErrorParamValueSchema)
+  .superRefine((params, ctx) => {
+    if (Object.keys(params).length > MAX_WRITER_ERROR_PARAM_ENTRIES) {
+      ctx.addIssue({
+        code: "custom",
+        message: `Writer SSE error params 最多 ${String(MAX_WRITER_ERROR_PARAM_ENTRIES)} 项`
+      });
+    }
+  });
 export const WriterErrorPayloadSchema = z
   .object({
     error_code: WriterStreamErrorCodeSchema,
-    params: z.record(z.string(), ErrorParamValueSchema),
+    params: WriterErrorParamsSchema,
     retryable: z.boolean(),
-    blocked_terms: z.array(ContentSafetyBlockedTermSchema).min(1).max(10_000).optional()
+    blocked_terms_truncated: z.boolean().optional(),
+    blocked_terms: z.array(ContentSafetyBlockedTermSchema).min(1).max(MAX_BLOCKED_TERMS_SNAPSHOT).optional()
   })
   .strict()
   .superRefine((payload, ctx) => {
     const requiresTerms = payload.error_code === "content_safety.generated_blocked";
-    if (requiresTerms !== (payload.blocked_terms !== undefined)) {
+    const hasTerms = payload.blocked_terms !== undefined;
+    const hasTruncated = payload.blocked_terms_truncated !== undefined;
+    if (requiresTerms !== hasTerms || requiresTerms !== hasTruncated) {
       ctx.addIssue({
         code: "custom",
         path: ["blocked_terms"],
-        message: "blocked_terms 仅 content_safety.generated_blocked 必填，其它 Writer stream error 必须省略"
+        message:
+          "blocked_terms_truncated / blocked_terms 仅 content_safety.generated_blocked 成对必填，其它 Writer stream error 必须省略"
       });
+    }
+    if (requiresTerms && hasTerms && hasTruncated) {
+      const params = ContentSafetyBlockedParamsSchema.safeParse(payload.params);
+      if (!params.success) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["params"],
+          message: "content_safety.generated_blocked params 不符合内容安全专用 schema"
+        });
+        return;
+      }
+      const snapshot = ContentSafetyBlockedSnapshotSchema.safeParse({
+        severity: params.data.severity,
+        blocked_terms_count: params.data.blocked_terms_count,
+        blocked_terms_truncated: payload.blocked_terms_truncated,
+        blocked_terms: payload.blocked_terms
+      });
+      if (!snapshot.success) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["blocked_terms"],
+          message: "Writer 内容安全 remediation 快照的 count/severity/truncated 或上限不自洽"
+        });
+      }
     }
   });
 export type WriterErrorPayload = z.infer<typeof WriterErrorPayloadSchema>;

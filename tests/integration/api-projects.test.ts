@@ -856,6 +856,7 @@ describe("A.08 业务路由", () => {
   const SAFETY_FAILURE_BODY = {
     error_code: "content_safety.blocked",
     params: { source: "commit", severity: "critical", blocked_terms_count: 1 },
+    blocked_terms_truncated: false,
     blocked_terms: SAFETY_BLOCKED_TERMS
   };
 
@@ -901,7 +902,15 @@ describe("A.08 业务路由", () => {
   it("POST /chapters/{id}/publish 内容安全首次失败 → 422 专用高亮封套", async () => {
     const app = buildApp({
       chapter: {
-        publish: () => Promise.reject(new ContentSafetyDomainError("commit", SAFETY_BLOCKED_TERMS))
+        publish: () =>
+          Promise.reject(
+            new ContentSafetyDomainError("commit", {
+              severity: "critical",
+              blocked_terms_count: SAFETY_BLOCKED_TERMS.length,
+              blocked_terms_truncated: false,
+              blocked_terms: SAFETY_BLOCKED_TERMS
+            })
+          )
       }
     });
     const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/publish`, {

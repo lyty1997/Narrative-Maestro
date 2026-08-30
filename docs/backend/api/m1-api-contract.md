@@ -372,9 +372,12 @@ core 以必带 `current` 的专用冲突错误承载本族错误；UoW 将 `{ er
 
 ### 2.2b 422 内容合规错误
 
-`content_safety.blocked` 使用专用错误封套。`params` 仍只放稳定标量，顶层 `blocked_terms` 承载前端定位所需的命中快照；位置统一为 JS 字符串的 UTF-16 码元半开区间 `[start,end)`，可直接用于 `text.slice(start, end)`。`blocked_terms_count` 是不同命中 term 的数量，不是 occurrence 总数。
+`content_safety.blocked` 使用专用错误封套。`params` 仍只放稳定标量，顶层 `blocked_terms` 承载前端定位所需的有界命中快照；位置统一为 JS 字符串的 UTF-16 码元半开区间 `[start,end)`，可直接用于 `text.slice(start, end)`。`blocked_terms_count` 是全部真实命中的不同 term 数，不是 occurrence 总数，也不要求等于截断后的 `blocked_terms.length`。
 
-**positions 上限（F4，#19）**：每个 `blocked_terms[].positions` 数组最多 100 项（schema `.max(100)`，单源 `packages/shared` 的 `ContentSafetyPositionSchema` 数组约束）。单个 term 命中超过 100 次时，扫描端按**正文顺序保留前 100 处**偏移、其余截断。上限只约束高亮定位量，**不改变阻断判定**：`blocked_terms_count`、`severity` 汇总与 `ok=false` 语义均不受影响；目的是防止超大正文里高频短词把响应体与 EventStore 快照撑爆。
+**remediation 快照上限**：`packages/shared` 单源固定 `blocked_terms` 最多 256 项、所有 term 的 positions 合计最多 4,096 项、
+单个 term 最多 100 项。扫描端按正文扫描命中顺序保留；任一 term / position 被省略时
+`blocked_terms_truncated=true`。该标记为 false 时 `blocked_terms_count === blocked_terms.length`；为 true 时真实 count 可以更大，
+也可能只因 positions 被截断而仍等于快照 term 数。`params.severity` 始终汇总全部真实命中，不从快照反推。
 
 **revert 语境的 `content_safety.revert_blocked`（#99）**：revert 回退到含违禁词的历史版本命中时用此码，**封套结构与 `content_safety.blocked` 完全相同**（同 `params` + `blocked_terms`），仅 `error_code` 不同——违禁内容在目标历史版本、用户无法"编辑该版本"，前端据此码渲染"改选其他版本 / 从当前正文重编发布"引导而非"编辑当前正文"。两码常量单源在 `packages/shared` 的 `CONTENT_SAFETY_ERROR_CODES`，冻结 / replay 语义一致。
 
@@ -386,18 +389,23 @@ interface ContentSafetyBlockedErrorResponse {
     severity: 'critical' | 'warning';
     blocked_terms_count: number;
   };
+  blocked_terms_truncated: boolean;
   blocked_terms: Array<{
     term: string;
     severity: 'critical' | 'warning';
     category: string;
-    positions: Array<{ start: number; end: number }>; // 每 term 最多 100 项，超出按正文顺序截断（F4，#19）
+    positions: Array<{ start: number; end: number }>;
   }>;
   request_id: UUIDv7;
   trace_id: UUIDv7;
 }
 ```
 
-该错误是确定性业务拒绝：幂等写首次失败时必须把 `{ error_code, params, blocked_terms }` 冻结为 `failed_final`，同 key replay 原样复用该安全结果，只替换本次请求的 request / trace ID。缺少 `blocked_terms`、数组为空、位置非法或 params 与专用 schema 不符的历史 / 损坏快照必须 fail closed 为 `system.unknown` 500。HTTP 响应允许回传命中词以支持同一正文的定位修改；日志和 EventStore 禁止写正文、命中词明文及 positions。
+该错误是确定性业务拒绝：幂等写首次失败时必须把
+`{ error_code, params, blocked_terms_truncated, blocked_terms }` 冻结为 `failed_final`，同 key replay 原样复用该安全结果，只替换本次
+请求的 request / trace ID。缺少专用字段、数组为空、位置非法、快照越界或 count/severity/truncated 不自洽的历史 / 损坏快照
+必须 fail closed 为 `system.unknown` 500。HTTP 响应允许回传有界命中快照以支持同一正文的定位修改；日志和 EventStore 禁止写正文、
+命中词明文及 positions。
 
 ### 2.3 错误分类
 
@@ -662,9 +670,10 @@ interface UsagePayload {
 
 interface ErrorPayload {
   error_code: WriterStreamErrorCode;
-  params: Record<string, string | number | boolean | null>;
+  params: Record<string, string | number | boolean | null>; // 最多 16 项；key≤64 字符；string value≤512 字符
   retryable: boolean;
   // 仅 content_safety.generated_blocked 必填；形状与 §2.2b 相同，其它错误必须省略。
+  blocked_terms_truncated?: boolean;
   blocked_terms?: ContentSafetyBlockedErrorResponse['blocked_terms'];
 }
 
@@ -720,12 +729,16 @@ type WriterStreamErrorCode = LlmStreamErrorCode | WriterOrchestrationStreamError
 SSE 约束：
 - `sequence` 从 1 开始，同一 HTTP request 内严格递增；M1 不支持断点续传，但日志必须能用 sequence 定位丢包位置。
 - `content.payload.text` 单 chunk 最大 8KB；provider 返回更大片段时服务端必须切片。
+- Writer `data` JSON 最大 1 MiB（1,048,576 bytes），真实单行 emitter 的 line 上限为该值加 `data: ` 六个 ASCII bytes；
+  data line 最多 4,096。服务端 emitter 与浏览器 endpoint definition 必须消费 shared 同一 limits，恰好等于上限允许，`+1 byte`
+  fail loud。计数基于 wire UTF-8 bytes，不得用 UTF-16 `string.length` 冒充。
 - `error` 与 `done` 都是终止型 chunk；发送 `error` 后必须再发送一个 `done`，且 `done.completion_status = "failed"`。
 - `done.failed` 前必须已有一个类型化 `error`；`done.cancelled` 可由任务执行层主动取消直接产生，不伪装成 provider 失败。
 - `LlmStreamErrorCode` 只描述 Gateway/provider；租约、Gitea、章节 CAS 等 Writer 编排失败必须使用
   `WriterOrchestrationStreamErrorCode`，不能伪装成 `llm.*`。`writer.lease_lost` 是 SSE 专用终态，不进入 HTTP 错误码矩阵。
-- `content_safety.generated_blocked` 的 SSE error 必须携带非空 `blocked_terms`，位置相对本次聚合后的完整 Writer 输出；
-  日志 / EventStore 仍只写 term hash 与计数。其它 stream error 不得携带该字段。
+- `content_safety.generated_blocked` 的 SSE error 必须同时携带非空 `blocked_terms` 与 `blocked_terms_truncated`，位置相对本次聚合后的
+  完整 Writer 输出；真实 count/severity 仍在 params。日志 / EventStore 只写真实 count/severity、截断标记及快照 term hash / retained
+  occurrence count。其它 stream error 不得携带这两个字段。
 - `sequence` 由 HTTP SSE emitter 分配，provider/Gateway 内部 delta 不带 wire sequence，禁止把 provider chunk 序号直接透传。
 - 每个带准确 usage 的物理 attempt 在 ledger 提交后发送一条 `usage`；成功流必须至少发送一个
   `progress`、一个 `usage(attempt_status=succeeded)` 和一个 `done.succeeded`。成功 provider 响应缺 terminal usage
