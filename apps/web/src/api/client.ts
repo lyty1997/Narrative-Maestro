@@ -531,9 +531,41 @@ function responseMediaType(response: Response): string {
   return (contentType.split(";", 1)[0] ?? "").trim().toLowerCase();
 }
 
+type ResponseRetirementTracker = (operation: Promise<void>) => Promise<void>;
+
+async function cancelRejectedResponseBody(response: Response, reason: unknown): Promise<void> {
+  // 先把 retirement Promise 交给 owner 登记，避免 underlying cancel 同步重入 dispose 后才开始 track。
+  await Promise.resolve();
+  if (response.body === null || response.bodyUsed) return;
+  try {
+    await response.body.cancel(reason);
+  } catch {
+    // 响应已被拒绝；cancel 次生错误不能覆盖权威 protocol/epoch failure，但必须等待其 settle。
+  }
+}
+
+async function retireRejectedResponse(
+  response: Response,
+  reason: unknown,
+  track: ResponseRetirementTracker
+): Promise<void> {
+  const retirement = cancelRejectedResponseBody(response, reason);
+  try {
+    await track(retirement);
+  } catch {
+    // coordinator 可能已先 dispose；当前 Response owner 仍须亲自等待已启动的清理收敛。
+    await retirement;
+  }
+}
+
 async function readJsonBody(response: Response): Promise<unknown> {
   if (responseMediaType(response) !== "application/json") {
-    throw contractError("unexpected_content_type", "JSON response 缺少 application/json Content-Type");
+    const error = contractError(
+      "unexpected_content_type",
+      "JSON response 缺少 application/json Content-Type"
+    );
+    await cancelRejectedResponseBody(response, error);
+    throw error;
   }
   const bodyText = await response.text();
   try {
@@ -657,46 +689,145 @@ function sessionAbortError(signal: AbortSignal): Error {
     : new DOMException("The operation was aborted", "AbortError");
 }
 
-async function waitForSessionOperation<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) {
-    throw sessionAbortError(signal);
+function sessionOperationError(error: unknown): Error {
+  return error instanceof Error ? error : new Error("session operation 以非 Error 原因失败");
+}
+
+type AbandonedResultRetirer<T> = (result: T, reason: Error) => Promise<void>;
+
+async function retireAbandonedSessionResult<T>(
+  coordinator: AuthEpochCoordinator,
+  result: T,
+  reason: Error,
+  retire: AbandonedResultRetirer<T>
+): Promise<void> {
+  const retirement = Promise.resolve()
+    .then(() => retire(result, reason))
+    .then(
+      () => undefined,
+      () => undefined
+    );
+  try {
+    await coordinator.trackOperation(retirement);
+  } catch {
+    await retirement;
   }
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = (): void => {
-      reject(sessionAbortError(signal));
-    };
+}
+
+async function waitForSessionOperation<T>(
+  coordinator: AuthEpochCoordinator,
+  operation: () => Promise<T>,
+  signal: AbortSignal,
+  retireAbandonedResult?: AbandonedResultRetirer<T>
+): Promise<T> {
+  let deliveryControls:
+    | Readonly<{
+        resolve(result: T): void;
+        reject(error: Error): void;
+      }>
+    | undefined;
+  let deliverySettled = false;
+  let abandonedReason: Error | undefined;
+  const delivery = new Promise<T>((resolve, reject) => {
+    deliveryControls = { resolve, reject };
+  });
+  const controls = deliveryControls;
+  if (controls === undefined) {
+    throw new Error("session operation delivery 未初始化");
+  }
+
+  const onAbort = (): void => {
+    if (deliverySettled) return;
+    deliverySettled = true;
+    abandonedReason = sessionAbortError(signal);
+    controls.reject(abandonedReason);
+  };
+  if (signal.aborted) {
+    onAbort();
+  } else {
     signal.addEventListener("abort", onAbort, { once: true });
-    void operation.then(
-      (result) => {
+  }
+
+  // 先构造可追踪 settlement，再在下一 microtask 启动实际 I/O，封住同步重入 dispose 的登记空窗。
+  const operationResult = Promise.resolve().then(() => {
+    if (signal.aborted) throw sessionAbortError(signal);
+    return operation();
+  });
+  const settlement = operationResult
+    .then(
+      async (result) => {
         signal.removeEventListener("abort", onAbort);
-        resolve(result);
+        if (abandonedReason !== undefined) {
+          await retireAbandonedResult?.(result, abandonedReason);
+          return;
+        }
+        if (deliverySettled) return;
+        deliverySettled = true;
+        controls.resolve(result);
       },
       (error: unknown) => {
         signal.removeEventListener("abort", onAbort);
-        reject(error instanceof Error ? error : new Error("session operation 以非 Error 原因失败"));
+        if (deliverySettled) return;
+        deliverySettled = true;
+        controls.reject(sessionOperationError(error));
+      }
+    )
+    .then(
+      () => undefined,
+      (error: unknown) => {
+        if (deliverySettled) return;
+        deliverySettled = true;
+        controls.reject(sessionOperationError(error));
       }
     );
-  });
+  const trackedSettlement = coordinator.trackOperation(settlement);
+  const result = await delivery;
+  await trackedSettlement;
+  return result;
 }
 
 async function runWithinSessionEpoch<T>(
   coordinator: AuthEpochCoordinator,
   epoch: AuthEpochLease,
-  operation: () => Promise<T>
+  operation: () => Promise<T>,
+  retireAbandonedResult?: AbandonedResultRetirer<T>
 ): Promise<T> {
   coordinator.assertCurrent(epoch);
+  let result: T;
   try {
-    const result = await waitForSessionOperation(coordinator.trackOperation(operation()), epoch.signal);
-    coordinator.assertCurrent(epoch);
-    return result;
+    result = await waitForSessionOperation(coordinator, operation, epoch.signal, retireAbandonedResult);
   } catch (error: unknown) {
     coordinator.assertCurrent(epoch);
     throw error;
   }
+  try {
+    coordinator.assertCurrent(epoch);
+  } catch (cause: unknown) {
+    const error = sessionOperationError(cause);
+    if (retireAbandonedResult !== undefined) {
+      await retireAbandonedSessionResult(coordinator, result, error, retireAbandonedResult);
+    }
+    throw cause;
+  }
+  return result;
 }
 
 function signalForSessionEpoch(context: PreparedContext, epoch: AuthEpochLease): AbortSignal {
   return context.signal === undefined ? epoch.signal : AbortSignal.any([context.signal, epoch.signal]);
+}
+
+async function consumeResponseWithinSessionEpoch<T>(
+  response: Response,
+  coordinator: AuthEpochCoordinator,
+  epoch: AuthEpochLease,
+  operation: () => Promise<T>
+): Promise<T> {
+  try {
+    return await runWithinSessionEpoch(coordinator, epoch, operation);
+  } catch (cause: unknown) {
+    await retireRejectedResponse(response, cause, (retirement) => coordinator.trackOperation(retirement));
+    throw cause;
+  }
 }
 
 async function requestWithPolicy(prepared: PreparedRequest): Promise<PolicyResponse> {
@@ -713,11 +844,16 @@ async function requestWithPolicy(prepared: PreparedRequest): Promise<PolicyRespo
 
   if (prepared.policy.csrf === "none") {
     const requestSignal = signalForSessionEpoch(prepared.context, epoch);
-    const response = await runWithinSessionEpoch(epochCoordinator, epoch, () =>
-      fetchOnce(prepared, undefined, requestSignal)
+    const response = await runWithinSessionEpoch(
+      epochCoordinator,
+      epoch,
+      () => fetchOnce(prepared, undefined, requestSignal),
+      cancelRejectedResponseBody
     );
     if (!response.ok) {
-      throw await runWithinSessionEpoch(epochCoordinator, epoch, () => apiErrorFromResponse(response));
+      throw await consumeResponseWithinSessionEpoch(response, epochCoordinator, epoch, () =>
+        apiErrorFromResponse(response)
+      );
     }
     return { response, sessionEpoch: epoch, epochCoordinator };
   }
@@ -728,13 +864,16 @@ async function requestWithPolicy(prepared: PreparedRequest): Promise<PolicyRespo
     (epochSignal) => loadCsrfToken(prepared.context.traceId, epochSignal),
     prepared.context.signal
   );
-  const firstResponse = await runWithinSessionEpoch(epochCoordinator, epoch, () =>
-    fetchOnce(prepared, firstToken, requestSignal)
+  const firstResponse = await runWithinSessionEpoch(
+    epochCoordinator,
+    epoch,
+    () => fetchOnce(prepared, firstToken, requestSignal),
+    cancelRejectedResponseBody
   );
   if (firstResponse.ok) {
     return { response: firstResponse, sessionEpoch: epoch, epochCoordinator };
   }
-  const firstError = await runWithinSessionEpoch(epochCoordinator, epoch, () =>
+  const firstError = await consumeResponseWithinSessionEpoch(firstResponse, epochCoordinator, epoch, () =>
     apiErrorFromResponse(firstResponse)
   );
   if (firstError.errorCode !== "auth.csrf_invalid") {
@@ -748,11 +887,16 @@ async function requestWithPolicy(prepared: PreparedRequest): Promise<PolicyRespo
     (epochSignal) => loadCsrfToken(prepared.context.traceId, epochSignal),
     prepared.context.signal
   );
-  const secondResponse = await runWithinSessionEpoch(epochCoordinator, epoch, () =>
-    fetchOnce(prepared, secondToken, requestSignal)
+  const secondResponse = await runWithinSessionEpoch(
+    epochCoordinator,
+    epoch,
+    () => fetchOnce(prepared, secondToken, requestSignal),
+    cancelRejectedResponseBody
   );
   if (!secondResponse.ok) {
-    throw await runWithinSessionEpoch(epochCoordinator, epoch, () => apiErrorFromResponse(secondResponse));
+    throw await consumeResponseWithinSessionEpoch(secondResponse, epochCoordinator, epoch, () =>
+      apiErrorFromResponse(secondResponse)
+    );
   }
   return { response: secondResponse, sessionEpoch: epoch, epochCoordinator };
 }
@@ -774,16 +918,24 @@ function fenceReadableStream(
     reader.releaseLock();
   };
   const cancelReader = (reason: unknown): Promise<void> => {
-    cancelPromise ??= coordinator.trackOperation(
-      reader.cancel(reason).then(
+    if (cancelPromise !== undefined) return cancelPromise;
+    // 先 memoize/track 一个 deferred shell，underlying cancel 即使同步重入 dispose 也已在快照中。
+    const cancellation = Promise.resolve()
+      .then(() => reader.cancel(reason))
+      .then(
         () => {
           releaseReader();
         },
         () => {
           releaseReader();
         }
-      )
-    );
+      );
+    try {
+      cancelPromise = coordinator.trackOperation(cancellation);
+    } catch {
+      // coordinator 已不可登记时，现有 stream owner 仍持有并等待同一个 cancellation。
+      cancelPromise = cancellation;
+    }
     return cancelPromise;
   };
 
@@ -797,6 +949,10 @@ function fenceReadableStream(
         controller.error(error);
         cancelPromise = cancelReader(error);
       };
+      if (epoch.signal.aborted) {
+        onAbort();
+        return;
+      }
       epoch.signal.addEventListener("abort", onAbort, { once: true });
       removeAbortListener = () => {
         epoch.signal.removeEventListener("abort", onAbort);
@@ -807,7 +963,7 @@ function fenceReadableStream(
       if (finished) return;
       try {
         coordinator.assertCurrent(epoch);
-        const result = await waitForSessionOperation(coordinator.trackOperation(reader.read()), epoch.signal);
+        const result = await waitForSessionOperation(coordinator, () => reader.read(), epoch.signal);
         coordinator.assertCurrent(epoch);
         if (result.done) {
           finished = true;
@@ -875,7 +1031,7 @@ export async function requestJson<
   assertResponseKind(endpoint, "json");
   const prepared = prepareRequest(endpoint, options);
   const { response, sessionEpoch, epochCoordinator } = await requestWithPolicy(prepared);
-  return runWithinSessionEpoch(epochCoordinator, sessionEpoch, () =>
+  return consumeResponseWithinSessionEpoch(response, epochCoordinator, sessionEpoch, () =>
     parseSuccessEnvelope(response, endpoint.responseSchema)
   );
 }
@@ -905,11 +1061,18 @@ export async function requestAuthLifecycleJson<
   const signal = AbortSignal.any(
     prepared.context.signal === undefined ? [capability.signal] : [capability.signal, prepared.context.signal]
   );
-  const response = await runWithinAuthTransition(capability, () => fetchOnce(prepared, undefined, signal));
-  if (!response.ok) {
-    throw await runWithinAuthTransition(capability, () => apiErrorFromResponse(response));
-  }
-  return runWithinAuthTransition(capability, () => parseSuccessEnvelope(response, endpoint.responseSchema));
+  return runWithinAuthTransition(capability, async () => {
+    const response = await fetchOnce(prepared, undefined, signal);
+    try {
+      if (!response.ok) {
+        throw await apiErrorFromResponse(response);
+      }
+      return await parseSuccessEnvelope(response, endpoint.responseSchema);
+    } catch (cause: unknown) {
+      await cancelRejectedResponseBody(response, cause);
+      throw cause;
+    }
+  });
 }
 
 export async function requestAuthReconcileJson<
@@ -929,11 +1092,18 @@ export async function requestAuthReconcileJson<
   const signal = AbortSignal.any(
     prepared.context.signal === undefined ? [capability.signal] : [capability.signal, prepared.context.signal]
   );
-  const response = await runWithinAuthTransition(capability, () => fetchOnce(prepared, undefined, signal));
-  if (!response.ok) {
-    throw await runWithinAuthTransition(capability, () => apiErrorFromResponse(response));
-  }
-  return runWithinAuthTransition(capability, () => parseSuccessEnvelope(response, endpoint.responseSchema));
+  return runWithinAuthTransition(capability, async () => {
+    const response = await fetchOnce(prepared, undefined, signal);
+    try {
+      if (!response.ok) {
+        throw await apiErrorFromResponse(response);
+      }
+      return await parseSuccessEnvelope(response, endpoint.responseSchema);
+    } catch (cause: unknown) {
+      await cancelRejectedResponseBody(response, cause);
+      throw cause;
+    }
+  });
 }
 
 export async function openSse<
@@ -947,21 +1117,32 @@ export async function openSse<
   assertResponseKind(endpoint, "sse");
   const prepared = prepareRequest(endpoint, options);
   const { response, sessionEpoch, epochCoordinator } = await requestWithPolicy(prepared);
-  epochCoordinator.assertCurrent(sessionEpoch);
-  if (responseMediaType(response) !== "text/event-stream") {
-    throw contractError(
-      "unexpected_content_type",
-      "SSE success response 缺少 text/event-stream Content-Type"
-    );
+  let handedOff = false;
+  try {
+    epochCoordinator.assertCurrent(sessionEpoch);
+    if (responseMediaType(response) !== "text/event-stream") {
+      throw contractError(
+        "unexpected_content_type",
+        "SSE success response 缺少 text/event-stream Content-Type"
+      );
+    }
+    if (response.body === null) {
+      throw contractError("missing_sse_body", "SSE success response 缺少 byte stream");
+    }
+    const eventSchema = endpoint.eventSchema;
+    const sseFramingLimits = endpoint.sseFramingLimits;
+    epochCoordinator.assertCurrent(sessionEpoch);
+    const stream = fenceReadableStream(response.body, epochCoordinator, sessionEpoch);
+    handedOff = true;
+    return { stream, eventSchema, sseFramingLimits };
+  } catch (cause: unknown) {
+    if (!handedOff) {
+      await retireRejectedResponse(response, cause, (operation) =>
+        epochCoordinator.trackOperation(operation)
+      );
+    }
+    throw cause;
   }
-  if (response.body === null) {
-    throw contractError("missing_sse_body", "SSE success response 缺少 byte stream");
-  }
-  return {
-    stream: fenceReadableStream(response.body, epochCoordinator, sessionEpoch),
-    eventSchema: endpoint.eventSchema,
-    sseFramingLimits: endpoint.sseFramingLimits
-  };
 }
 
 export { AuthEpochChangedError as CsrfSessionEpochChangedError };

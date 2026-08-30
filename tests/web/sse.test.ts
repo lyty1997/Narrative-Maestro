@@ -245,6 +245,27 @@ describe("parseSse typed framing", () => {
       singleFrame({ ...WRITER_EVENTS[2], payload: { ...WRITER_EVENTS[2].payload, future: true } }),
       "invalid_event"
     ],
+    [
+      "仅截断 positions 的内容安全事件夸大 severity",
+      singleFrame({
+        ...WRITER_EVENTS[4],
+        payload: {
+          error_code: "content_safety.generated_blocked",
+          params: { source: "commit", severity: "critical", blocked_terms_count: 1 },
+          retryable: false,
+          blocked_terms_truncated: true,
+          blocked_terms: [
+            {
+              term: "风险词",
+              severity: "warning",
+              category: "test",
+              positions: [{ start: 0, end: 3 }]
+            }
+          ]
+        }
+      }),
+      "invalid_event"
+    ],
     ["缺少 event 尾空行", `data: ${JSON.stringify(WRITER_EVENTS[2])}\n`, "truncated_event"]
   ] as const)("%s fail loud", async (_label, wire, reason) => {
     const stream = streamFromChunks(chunkEveryByte(bytes(wire)));

@@ -578,6 +578,35 @@ describe("requestJson", () => {
     ).rejects.toMatchObject({ reason: "malformed_success_envelope" });
   });
 
+  it("JSON Content-Type 拒绝路径会等待 pending body cancel 收敛", async () => {
+    const cancelGate = deferred<undefined>();
+    const cancelSource = vi.fn(() => cancelGate.promise);
+    const source = new ReadableStream<Uint8Array>({ cancel: cancelSource });
+    stubFetch(() => new Response(source));
+    const outcome = requestJson(createGetEndpoint(), {
+      input: {},
+      context: { traceId: TRACE_ID }
+    }).then(
+      () => ({ status: "fulfilled" as const }),
+      (error: unknown) => ({ status: "rejected" as const, error })
+    );
+    let settled = false;
+    void outcome.then(() => {
+      settled = true;
+    });
+
+    await vi.waitFor(() => {
+      expect(cancelSource).toHaveBeenCalledOnce();
+    });
+    expect(settled).toBe(false);
+    cancelGate.resolve(undefined);
+
+    await expect(outcome).resolves.toMatchObject({
+      status: "rejected",
+      error: { reason: "unexpected_content_type" }
+    });
+  });
+
   it("content_safety.blocked 在 ApiError 保留已验证的高亮位置", async () => {
     stubFetch(() => contentSafetyErrorEnvelope("content_safety.blocked"));
 
@@ -652,6 +681,17 @@ describe("requestJson", () => {
       body: {
         error_code: "content_safety.blocked",
         params: { source: "commit", severity: "warning", blocked_terms_count: 1 },
+        blocked_terms: BLOCKED_TERMS,
+        request_id: REQUEST_ID,
+        trace_id: TRACE_ID
+      }
+    },
+    {
+      name: "仅截断 positions 的安全错误夸大 severity",
+      body: {
+        error_code: "content_safety.blocked",
+        params: { source: "commit", severity: "critical", blocked_terms_count: 1 },
+        blocked_terms_truncated: true,
         blocked_terms: BLOCKED_TERMS,
         request_id: REQUEST_ID,
         trace_id: TRACE_ID
@@ -796,7 +836,7 @@ describe("openSse", () => {
     });
   });
 
-  it("csrf:none SSE 握手 pending 时切换 epoch，旧 stream 不得交付", async () => {
+  it("csrf:none SSE 握手取消后迟到 Response 会退休 body 并纳入 coordinator 收敛", async () => {
     const sseResponse = deferred<Response>();
     const { calls } = stubFetch(() => sseResponse.promise);
     const endpoint = defineEndpoint({
@@ -815,8 +855,110 @@ describe("openSse", () => {
     const rejection = expect(request).rejects.toBeInstanceOf(CsrfSessionEpochChangedError);
     await advanceAuthEpoch();
     await rejection;
-    sseResponse.resolve(new Response("", { headers: { "content-type": "text/event-stream" } }));
+
+    const cancelGate = deferred<undefined>();
+    const cancelSource = vi.fn(() => cancelGate.promise);
+    const lateSource = new ReadableStream<Uint8Array>({ cancel: cancelSource });
+    sseResponse.resolve(new Response(lateSource, { headers: { "content-type": "text/event-stream" } }));
+    await vi.waitFor(() => {
+      expect(cancelSource).toHaveBeenCalledOnce();
+    });
+
+    let disposalSettled = false;
+    const disposal = disposeDefaultAuthEpochCoordinator().then(() => {
+      disposalSettled = true;
+    });
     await Promise.resolve();
+    expect(disposalSettled).toBe(false);
+    cancelGate.resolve(undefined);
+    await disposal;
+  });
+
+  it("SSE Response 已交付给 session waiter 后，post-delivery epoch fence 失败仍退休 body", async () => {
+    const cancelGate = deferred<undefined>();
+    const cancelSource = vi.fn(() => cancelGate.promise);
+    const source = new ReadableStream<Uint8Array>({ cancel: cancelSource });
+    stubFetch(() => new Response(source, { headers: { "content-type": "text/event-stream" } }));
+    const coordinator = getDefaultAuthEpochCoordinator();
+    await coordinator.start();
+    const assertCurrent = coordinator.assertCurrent.bind(coordinator);
+    let checks = 0;
+    const assertSpy = vi.spyOn(coordinator, "assertCurrent").mockImplementation((lease) => {
+      checks += 1;
+      if (checks === 2) {
+        throw new CsrfSessionEpochChangedError("post-delivery epoch changed");
+      }
+      assertCurrent(lease);
+    });
+    const endpoint = defineEndpoint({
+      method: "GET",
+      path: () => "/api/test-stream",
+      requestSchema: EMPTY_REQUEST_SCHEMA,
+      eventSchema: EVENT_SCHEMA,
+      sseFramingLimits: WRITER_SSE_FRAMING_LIMITS,
+      policy: { csrf: "none", idempotency: "forbidden", response: "sse" }
+    });
+
+    try {
+      const outcome = openSse(endpoint, { input: {}, context: { traceId: TRACE_ID } }).then(
+        () => ({ status: "fulfilled" as const }),
+        (error: unknown) => ({ status: "rejected" as const, error })
+      );
+      let openingSettled = false;
+      void outcome.then(() => {
+        openingSettled = true;
+      });
+
+      await vi.waitFor(() => {
+        expect(cancelSource).toHaveBeenCalledOnce();
+      });
+      expect(openingSettled).toBe(false);
+      cancelGate.resolve(undefined);
+      await expect(outcome).resolves.toMatchObject({
+        status: "rejected",
+        error: { name: "AuthEpochChangedError" }
+      });
+    } finally {
+      assertSpy.mockRestore();
+    }
+  });
+
+  it("SSE fetch 同步重入 dispose 前已登记迟到 Response retirement", async () => {
+    const cancelGate = deferred<undefined>();
+    const cancelSource = vi.fn(() => cancelGate.promise);
+    const lateSource = new ReadableStream<Uint8Array>({ cancel: cancelSource });
+    let disposal: Promise<void> | undefined;
+    let disposalSettled = false;
+    stubFetch(() => {
+      disposal = disposeDefaultAuthEpochCoordinator().then(() => {
+        disposalSettled = true;
+      });
+      return new Response(lateSource, { headers: { "content-type": "text/event-stream" } });
+    });
+    const endpoint = defineEndpoint({
+      method: "GET",
+      path: () => "/api/test-stream",
+      requestSchema: EMPTY_REQUEST_SCHEMA,
+      eventSchema: EVENT_SCHEMA,
+      sseFramingLimits: WRITER_SSE_FRAMING_LIMITS,
+      policy: { csrf: "none", idempotency: "forbidden", response: "sse" }
+    });
+    const outcome = openSse(endpoint, { input: {}, context: { traceId: TRACE_ID } }).then(
+      () => ({ status: "fulfilled" as const }),
+      (error: unknown) => ({ status: "rejected" as const, error })
+    );
+
+    await vi.waitFor(() => {
+      expect(cancelSource).toHaveBeenCalledOnce();
+    });
+    expect(disposalSettled).toBe(false);
+    cancelGate.resolve(undefined);
+    const pendingDisposal = disposal;
+    if (pendingDisposal === undefined) {
+      throw new Error("fetch 未同步触发 coordinator dispose");
+    }
+    await pendingDisposal;
+    await expect(outcome).resolves.toMatchObject({ status: "rejected" });
   });
 
   it("SSE 已握手后切换 epoch，fenced stream 立即报错并只 cancel source 一次", async () => {
@@ -856,6 +998,7 @@ describe("openSse", () => {
     });
     const result = await openSse(endpoint, { input: {}, context: { traceId: TRACE_ID } });
     const pendingRead = result.stream.getReader().read();
+    const pendingReadRejection = expect(pendingRead).rejects.toBeInstanceOf(CsrfSessionEpochChangedError);
     let disposeCompleted = false;
 
     const disposal = disposeDefaultAuthEpochCoordinator().then(() => {
@@ -867,8 +1010,52 @@ describe("openSse", () => {
     expect(disposeCompleted).toBe(false);
     cancelGate.resolve(undefined);
     await disposal;
-    await expect(pendingRead).rejects.toBeInstanceOf(CsrfSessionEpochChangedError);
+    await pendingReadRejection;
     expect(disposeCompleted).toBe(true);
+  });
+
+  it("已交付 SSE 的 consumer cancel 先登记，source 同步重入 dispose 也会共同收敛", async () => {
+    const cancelGate = deferred<undefined>();
+    let disposal: Promise<void> | undefined;
+    let disposalSettled = false;
+    const cancelSource = vi.fn(() => {
+      disposal = disposeDefaultAuthEpochCoordinator().then(() => {
+        disposalSettled = true;
+      });
+      return cancelGate.promise;
+    });
+    const source = new ReadableStream<Uint8Array>({ cancel: cancelSource });
+    stubFetch(() => new Response(source, { headers: { "content-type": "text/event-stream" } }));
+    const endpoint = defineEndpoint({
+      method: "GET",
+      path: () => "/api/test-stream",
+      requestSchema: EMPTY_REQUEST_SCHEMA,
+      eventSchema: EVENT_SCHEMA,
+      sseFramingLimits: WRITER_SSE_FRAMING_LIMITS,
+      policy: { csrf: "none", idempotency: "forbidden", response: "sse" }
+    });
+    const result = await openSse(endpoint, { input: {}, context: { traceId: TRACE_ID } });
+    let cancellationSettled = false;
+    const cancellation = result.stream
+      .getReader()
+      .cancel(new DOMException("consumer stopped", "AbortError"))
+      .then(() => {
+        cancellationSettled = true;
+      });
+
+    await vi.waitFor(() => {
+      expect(cancelSource).toHaveBeenCalledOnce();
+    });
+    expect(cancellationSettled).toBe(false);
+    expect(disposalSettled).toBe(false);
+    cancelGate.resolve(undefined);
+    const pendingDisposal = disposal;
+    if (pendingDisposal === undefined) {
+      throw new Error("source cancel 未同步触发 coordinator dispose");
+    }
+    await Promise.all([cancellation, pendingDisposal]);
+    expect(cancellationSettled).toBe(true);
+    expect(disposalSettled).toBe(true);
   });
 
   it("成功 SSE 断流不自动 reconnect/replay", async () => {
@@ -895,7 +1082,18 @@ describe("openSse", () => {
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
-  it("SSE success 必须是 event-stream 且必须有 body", async () => {
+  it("SSE Content-Type 拒绝先登记 retirement，cancel 同步重入 dispose 也会等待收敛", async () => {
+    const cancelGate = deferred<undefined>();
+    let disposal: Promise<void> | undefined;
+    let disposalSettled = false;
+    const cancelSource = vi.fn(() => {
+      disposal = disposeDefaultAuthEpochCoordinator().then(() => {
+        disposalSettled = true;
+      });
+      return cancelGate.promise;
+    });
+    const source = new ReadableStream<Uint8Array>({ cancel: cancelSource });
+    stubFetch(() => new Response(source, { headers: { "content-type": "application/json" } }));
     const endpoint = defineEndpoint({
       method: "GET",
       path: () => "/api/test-stream",
@@ -904,12 +1102,63 @@ describe("openSse", () => {
       sseFramingLimits: WRITER_SSE_FRAMING_LIMITS,
       policy: { csrf: "none", idempotency: "forbidden", response: "sse" }
     });
-    stubFetch(() => successEnvelope({ value: "not-stream" }));
+    const outcome = openSse(endpoint, { input: {}, context: { traceId: TRACE_ID } }).then(
+      () => ({ status: "fulfilled" as const }),
+      (error: unknown) => ({ status: "rejected" as const, error })
+    );
+    let openingSettled = false;
+    void outcome.then(() => {
+      openingSettled = true;
+    });
+    await vi.waitFor(() => {
+      expect(cancelSource).toHaveBeenCalledOnce();
+    });
+    await Promise.resolve();
+    expect(openingSettled).toBe(false);
+    expect(disposalSettled).toBe(false);
+
+    cancelGate.resolve(undefined);
+    const pendingDisposal = disposal;
+    if (pendingDisposal === undefined) {
+      throw new Error("underlying cancel 未同步触发 coordinator dispose");
+    }
+    await pendingDisposal;
+    await expect(outcome).resolves.toMatchObject({
+      status: "rejected",
+      error: { reason: "unexpected_content_type" }
+    });
+    expect(cancelSource).toHaveBeenCalledOnce();
+  });
+
+  it("SSE Content-Type 拒绝时 cancel 次生失败不覆盖主错误", async () => {
+    const cancelSource = vi.fn(() => Promise.reject(new Error("cancel failed")));
+    const source = new ReadableStream<Uint8Array>({ cancel: cancelSource });
+    stubFetch(() => new Response(source, { headers: { "content-type": "application/json" } }));
+    const endpoint = defineEndpoint({
+      method: "GET",
+      path: () => "/api/test-stream",
+      requestSchema: EMPTY_REQUEST_SCHEMA,
+      eventSchema: EVENT_SCHEMA,
+      sseFramingLimits: WRITER_SSE_FRAMING_LIMITS,
+      policy: { csrf: "none", idempotency: "forbidden", response: "sse" }
+    });
+
     await expect(openSse(endpoint, { input: {}, context: { traceId: TRACE_ID } })).rejects.toMatchObject({
       reason: "unexpected_content_type"
     });
+    expect(cancelSource).toHaveBeenCalledOnce();
+  });
 
-    vi.unstubAllGlobals();
+  it("SSE success 必须有 byte stream body", async () => {
+    const endpoint = defineEndpoint({
+      method: "GET",
+      path: () => "/api/test-stream",
+      requestSchema: EMPTY_REQUEST_SCHEMA,
+      eventSchema: EVENT_SCHEMA,
+      sseFramingLimits: WRITER_SSE_FRAMING_LIMITS,
+      policy: { csrf: "none", idempotency: "forbidden", response: "sse" }
+    });
+
     stubFetch(() => new Response(null, { headers: { "content-type": "text/event-stream" } }));
     await expect(openSse(endpoint, { input: {}, context: { traceId: TRACE_ID } })).rejects.toMatchObject({
       reason: "missing_sse_body"

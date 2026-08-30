@@ -151,6 +151,44 @@ describe("ContentSafetyService", () => {
     ).toThrow(ContentSafetyResultContractError);
   });
 
+  it("可替换实现仅截断 positions 时仍不得夸大聚合 severity", () => {
+    expect(() =>
+      parseContentSafetyResult({
+        ok: false,
+        severity: "critical",
+        blocked_terms_count: 1,
+        blocked_terms_truncated: true,
+        blocked_terms: [
+          {
+            term: "风险词",
+            severity: "warning",
+            category: "test",
+            positions: [{ start: 0, end: 3 }]
+          }
+        ]
+      })
+    ).toThrow(ContentSafetyResultContractError);
+  });
+
+  it("可替换实现省略 term 时聚合 severity 仍不得低于已保留快照", () => {
+    expect(() =>
+      parseContentSafetyResult({
+        ok: false,
+        severity: "warning",
+        blocked_terms_count: 2,
+        blocked_terms_truncated: true,
+        blocked_terms: [
+          {
+            term: "风险词",
+            severity: "critical",
+            category: "test",
+            positions: [{ start: 0, end: 3 }]
+          }
+        ]
+      })
+    ).toThrow(ContentSafetyResultContractError);
+  });
+
   describe("匹配前归一化对抗规避（#98）", () => {
     // 用显式转义构造对抗输入，避免源码里的不可见/组合字符被工具链改写造成用例脆弱。
     const evasionService = createContentSafetyService([

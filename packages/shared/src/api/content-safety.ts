@@ -110,22 +110,22 @@ function validateBlockedSnapshot(
     });
   }
   const retainedHasCritical = snapshot.blocked_terms.some((blocked) => blocked.severity === "critical");
-  if (retainedHasCritical && snapshot.severity !== "critical") {
+  const retainedSeverity: ContentSafetySeverity = retainedHasCritical ? "critical" : "warning";
+  const allTermsRetained = snapshot.blocked_terms_count === snapshot.blocked_terms.length;
+  if (allTermsRetained) {
+    if (snapshot.severity !== retainedSeverity) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["severity"],
+        message: "所有 term 均保留时 severity 必须等于快照最高等级"
+      });
+    }
+  } else if (retainedHasCritical && snapshot.severity !== "critical") {
     ctx.addIssue({
       code: "custom",
       path: ["severity"],
       message: "真实最高 severity 不得低于 remediation 快照"
     });
-  }
-  if (!snapshot.blocked_terms_truncated) {
-    const retainedSeverity: ContentSafetySeverity = retainedHasCritical ? "critical" : "warning";
-    if (snapshot.severity !== retainedSeverity) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["severity"],
-        message: "未截断快照的 severity 必须等于快照最高等级"
-      });
-    }
   }
 }
 

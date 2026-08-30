@@ -5004,3 +5004,27 @@ cancel → await settle → release；cancel failure、随后 resume/return 与�
 全部通过；`pnpm test:db` 的真实 PostgreSQL/Gitea/Valkey 20 files / 300 tests 全绿；API typecheck 与 Next 16.3.2 production build 成功。
 沙箱内首次 `pnpm test` 只命中已知 spawnSync/listen EPERM，随后未跳项重跑完整门禁。parser 仍不理解 Writer reducer/cache/UI；
 截断提示的实际页面渲染归后续消费 feature。本轮尚未 commit/push。
+
+### 2026-08-30 | review 复核：content-safety severity 与 Response owner 根因收口
+
+**真实性与历史判断**：两条 review 均为真实缺陷。内容安全旧边界从 `81c8ec1` 起要求顶层 severity 与完整命中项最高等级一致，
+`1585432` 又明确 position-only 截断不改变真实 count/severity；`2bd12d4` 为允许遗漏 term 的快照扩展校验时，却把同时代表
+term/position 省略的 `blocked_terms_truncated` 误当“term 集合不完整”，因此回归了旧保护。SSE Content-Type 直抛分支由
+`96fcec8` 首次引入且未曾局部修补，但资源 owner 属概念反复：`95a13fe` 已收口 transport fence、`2bd12d4` 已收口 parser
+abandon，仍共同遗漏 fetch Response 到 fence handoff 前的 acquisition window。现行 API/前端/content-safety 真相源原本已正确，
+本轮不改接口、状态机或错误码；可复发判据补入既有 `API-03 / WEB-05`。
+
+**根因级实现**：共享 `validateBlockedSnapshot` 改用
+`blocked_terms_count === blocked_terms.length` 判断是否保留全部 term：完整时 severity 必须精确等于快照最高等级；确有遗漏时
+允许遗漏的 critical 抬高聚合等级，但绝不允许低于已保留快照。该单一 validator 同时约束 core adapter、HTTP 专用错误封套与
+Writer SSE。Web transport 则把 session operation 包进先登记、后一 microtask 启动 I/O 的 tracked settlement；waiter 先 abort、
+Response 已交付后 epoch fence 再失败、非 2xx/JSON 解析前失败及 auth capability 消费路径都显式退休尚未 handoff 的 body。
+Content-Type 拒绝与 fenced reader cancel 共用“先 memoize/track retirement，再调用可同步重入的 underlying cancel，等待 settle，
+清理次错不覆盖首错”的顺序；coordinator 已 dispose 时由当前 owner 继续等待同一 Promise，不重复 cancel。
+
+**反例与验证**：新增 position-only 截断夸大 severity、遗漏 term 却降低 severity 的 core/HTTP/Writer SSE 反例；资源测试使用
+never-closing body、pending/rejected cancel、waiter abort 后迟到 Response、post-delivery epoch fence、fetch/cancel 同步重入
+dispose 以及已交付 stream consumer cancel，逐项证明 cancel exactly once、调用方与 coordinator 都等待收敛。定向 3 files / 107
+tests 与 Web 全套 13 files / 140 tests 通过。完整 `pnpm verify` 首次按既有 ENV-12 在沙箱内因 `spawnSync git EPERM` 停于
+`check:nul`，随后在授权环境原命令全绿：67 files passed、1 skipped，764 tests passed、1 skipped；文档引用、裸 NUL、Prettier、
+TypeScript 与 ESLint 全部通过。本轮尚未 commit/push。
