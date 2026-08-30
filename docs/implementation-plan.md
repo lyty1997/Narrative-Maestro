@@ -367,7 +367,7 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   风险：未来新增 operation 必须先指定 shared ABI owner；不能为兼容从未落地的 writer 保留假成员。
 
 - [ ] **M1.C.02** API client 与前端数据边界（原 2 PD，待 #158 子树重估）
-  描述：#158 按独立判定中心拆为 typed JSON/SSE transport（#164）、query/cache policy（#173）、纯 SSE framing/parser（#170）、纯 Writer stream reducer（#190）与通用错误/状态展示基元（#191）。feature `api.ts` 显式声明 endpoint policy，feature hook 持有 operation key/trace、mutation 对账与 invalidation；transport 只允许 CSRF 一次原样重放，query 只对网络错误最多 retry 一次，mutation 与成功 SSE 均无通用自动 retry。
+  描述：#158 按独立判定中心拆为 typed JSON/SSE transport（#164）、query/cache policy（#173）、纯 SSE framing/parser（#170）、纯 Writer stream reducer（#190）与通用错误/状态展示基元（#191）。feature `api.ts` 显式声明 endpoint policy，feature hook 持有 operation key/trace、mutation 对账与 invalidation；transport 只允许 CSRF 一次原样重放，query 只对 transport 标记的 pre-response 网络错误最多 retry 一次，mutation 与成功 SSE 均无通用自动 retry。
   依赖：M1.A.06；#164 额外 blocked-by #192。
   DoD：真实代理下 login cookie、CSRF、JSON success/error 与 Writer SSE 首个非终态事件可达；endpoint response/idempotency/CSRF 组合矛盾在出站前 fail loud；parser、reducer、query policy 与通用 presentation 各有独立 normal/counterexample 证据；Writer feature 能消费 reducer effect 做 durable refetch，而 parser/reducer 不越权修改 cache 或发起 retry。
   风险：Rule list key 已冻结为 project + canonical chapter/volume filters，cursor 只走 pageParam、固定 limit=20；未来开放可变 limit 时必须同步进入 key。完整 `TranslationKey` / locale UI 与安全专题 #189 后移且不阻塞 #158；Web 生产部署仍不在本任务，代理失败不得用直连/CORS 兜底。
@@ -375,7 +375,7 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
 - [ ] **M1.C.03** Auth / Projects（原 2 PD，待 #161 子树逐叶重估）
   描述：#161 已转父 tracker：#232 dev auth 单账号 session epoch/route guard/跨 tab `auth_epoch` + Web Locks/cache isolation、#233 Project cursor list、#234 same-key create/unknown settlement、#235 Projects Hub。M1 create UI 只有 title/template/guidance/auto_advance；model/style 不是 Create DTO，monthly cost 省略用服务端默认；Project PATCH/delete/restore 不在 M1 Hub，Settings/Danger Zone 后续归 #180。
   依赖：`#173/#191 → #232`、`#18/#173 → #233/#234`、`#232–#234/#191 → #235 → #160`；#161 不保留宽 blocked-by。
-  DoD：anonymous/login/authenticated/logout/expired 与 login/logout unknown 状态机成立；不支持登录态热切换，有效 session 的 409 只 auth/me；login/logout fetch 前推进 transitioning `auth_epoch`，transition-owner exclusive → 写 marker/abort → cookie-barrier exclusive 的双锁顺序保证旧 CSRF load 收敛、无死锁且跨 tab 单 owner，双 tab 旧 generation 即时遮罩/abort/checkpoint L1/清 Query/Zustand/L2、settled 后才 reload，休眠恢复补检且旧请求零 replay/交付；marker/Storage/Locks 故障 fail closed，auth/me 后才开放新 epoch，next 只接受站内 path。Project 空态/20 条 cursor pages、五模板四字段 create、same-key unknown/processing/Gitea 与 title/template known failure 成立；零 optimistic row，只有精确 success/replay ID 跳 inspiration；无 status filter、advanced create 字段或 delete UI。
+  DoD：anonymous/login/authenticated/logout/expired 与 login/logout unknown 状态机成立；不支持登录态热切换，有效 session 的 409 只 auth/me；login/logout fetch 前推进 transitioning `auth_epoch`，transition-owner exclusive → 写 marker/abort → cookie-barrier exclusive 的双锁顺序保证旧 CSRF load 收敛、无死锁且跨 tab 单 owner，双 tab 旧 generation 即时遮罩/abort/checkpoint L1/轮换 QueryClient identity/清 Zustand/L2、settled 后才 reload，休眠恢复补检且旧 observer/mutation/request 零回填/replay/交付；marker/Storage/Locks 故障 fail closed，auth/me 后才开放新 epoch，next 只接受站内 path。Project 空态/20 条 cursor pages、五模板四字段 create、same-key unknown/processing/Gitea 与 title/template known failure 成立；零 optimistic row，只有精确 success/replay ID 跳 inspiration；无 status filter、advanced create 字段或 delete UI。
   风险：dev login 不是幂等 create，unknown 必须先 auth/me 而非盲重发；logout unknown 不得重新显示缓存应用。L1 草稿不在 logout 无条件删除，仍由版本围栏保护；生产认证与 session/token 安全专题继续由 #189 设计。
 
 - [ ] **M1.C.04** 项目工作台外壳（2 PD）

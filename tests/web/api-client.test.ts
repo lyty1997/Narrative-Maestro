@@ -24,10 +24,14 @@ import {
   getDefaultAuthEpochCoordinator
 } from "../../apps/web/src/api/browser-auth-epoch-platform.ts";
 import { createIdempotencyKey } from "../../apps/web/src/api/idempotency.ts";
+import { qk } from "../../apps/web/src/api/query-keys.ts";
+import { createAppQueryClient } from "../../apps/web/src/api/query-policy.ts";
+import { ApiPreResponseNetworkError } from "../../apps/web/src/api/transport-errors.ts";
 
 const TRACE_ID = "018f0000-0000-7000-8000-000000000001";
 const REQUEST_ID = "018f0000-0000-7000-8000-000000000002";
 const CHAPTER_ID = "018f0000-0000-7000-8000-000000000003";
+const PROJECT_ID = "018f0000-0000-7000-8000-000000000004";
 const EMPTY_REQUEST_SCHEMA = z.object({}).strict();
 const VALUE_SCHEMA = z.object({ value: z.string() }).strict();
 const EVENT_SCHEMA = z.object({ type: z.literal("progress") }).strict();
@@ -449,13 +453,88 @@ describe("requestJson", () => {
     await Promise.resolve();
   });
 
-  it("普通网络失败不自动 retry", async () => {
+  it("transport 对 pre-response fetch TypeError 只调用一次并输出名义网络错误", async () => {
     const { fetchMock } = stubFetch(() => Promise.reject(new TypeError("network down")));
 
-    await expect(
-      requestJson(createGetEndpoint(), { input: {}, context: { traceId: TRACE_ID } })
-    ).rejects.toThrow("network down");
+    const error = await requestJson(createGetEndpoint(), {
+      input: {},
+      context: { traceId: TRACE_ID }
+    }).catch((cause: unknown) => cause);
+
+    expect(error).toBeInstanceOf(ApiPreResponseNetworkError);
+    if (!(error instanceof ApiPreResponseNetworkError) || !(error.cause instanceof TypeError)) {
+      throw new Error("预期带 TypeError cause 的 ApiPreResponseNetworkError");
+    }
+    expect(error.cause.message).toBe("network down");
     expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("调用方 abort 的 TypeError reason 原样传播，不伪装成可 retry 网络错误", async () => {
+    const controller = new AbortController();
+    const abortReason = new TypeError("caller cancelled");
+    controller.abort(abortReason);
+    const { fetchMock } = stubFetch(() => Promise.reject(new TypeError("fetch observed abort")));
+
+    const error = await requestJson(createGetEndpoint(), {
+      input: {},
+      context: { traceId: TRACE_ID, signal: controller.signal }
+    }).catch((cause: unknown) => cause);
+
+    expect(error).toBe(abortReason);
+    expect(error).not.toBeInstanceOf(ApiPreResponseNetworkError);
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("QueryClient 只重试 transport 标记的 pre-response 失败", async () => {
+    const { fetchMock } = stubFetch((_call, index) =>
+      index === 0 ? Promise.reject(new TypeError("network down")) : successEnvelope({ value: "ok" })
+    );
+    const client = createAppQueryClient("browser");
+    const key = qk.project(PROJECT_ID);
+    client.setQueryDefaults(key, { retryDelay: 0 });
+
+    const result = await client.query({
+      queryKey: key,
+      queryFn: async () =>
+        (
+          await requestJson(createGetEndpoint(), {
+            input: {},
+            context: { traceId: TRACE_ID }
+          })
+        ).data.value
+    });
+
+    expect(result).toBe("ok");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    client.clear();
+  });
+
+  it("HTTP Response 已返回后的 body TypeError 不触发 query retry", async () => {
+    const response = new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.error(new TypeError("response body failed"));
+        }
+      }),
+      { headers: { "content-type": "application/json" } }
+    );
+    const { fetchMock } = stubFetch(() => response);
+    const client = createAppQueryClient("browser");
+    const key = qk.project(PROJECT_ID);
+    client.setQueryDefaults(key, { retryDelay: 0 });
+
+    await expect(
+      client.query({
+        queryKey: key,
+        queryFn: () =>
+          requestJson(createGetEndpoint(), {
+            input: {},
+            context: { traceId: TRACE_ID }
+          })
+      })
+    ).rejects.toThrow("response body failed");
+    expect(fetchMock).toHaveBeenCalledOnce();
+    client.clear();
   });
 
   it("非 2xx 合法 envelope 转为 ApiError，malformed Content-Type/envelope fail loud", async () => {

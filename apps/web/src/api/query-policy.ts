@@ -1,0 +1,125 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：集中配置 M1 QueryClient 的 stale/gc/retry policy，拒绝未登记或 prefix-only 查询 key。
+ */
+
+import { QueryClient, type QueryKey } from "@tanstack/react-query";
+
+import { ApiPreResponseNetworkError } from "./transport-errors.ts";
+
+export const QUERY_STALE_TIME_MS = {
+  authMe: 60_000,
+  projectList: 30_000,
+  projectDetail: 15_000,
+  directorMessages: 10_000,
+  outlineTree: 15_000,
+  ruleList: 15_000,
+  chapterList: 15_000,
+  chapterDetail: 15_000,
+  chapterDraft: 0,
+  chapterVersions: 15_000,
+  chapterDiff: 15_000,
+  immutableVersionContent: Number.POSITIVE_INFINITY
+} as const;
+
+export const QUERY_GC_TIME_MS = 5 * 60_000;
+export const QUERY_NETWORK_RETRY_LIMIT = 1;
+
+export type QueryClientRuntime = "browser" | "server";
+
+export type QueryPolicyContractFailure = "prefix_only_query_key" | "unknown_query_key";
+
+export class QueryPolicyContractError extends Error {
+  override readonly name = "QueryPolicyContractError";
+  readonly reason: QueryPolicyContractFailure;
+
+  constructor(reason: QueryPolicyContractFailure, message: string) {
+    super(message);
+    this.reason = reason;
+  }
+}
+
+function isKey(queryKey: QueryKey, ...segments: readonly unknown[]): boolean {
+  return (
+    queryKey.length === segments.length && segments.every((segment, index) => queryKey[index] === segment)
+  );
+}
+
+export function staleTimeForQueryKey(queryKey: QueryKey): number {
+  if (isKey(queryKey, "auth", "me")) return QUERY_STALE_TIME_MS.authMe;
+  if (isKey(queryKey, "projects", "list")) return QUERY_STALE_TIME_MS.projectList;
+  if (queryKey.length === 3 && queryKey[0] === "projects" && queryKey[1] === "detail") {
+    return QUERY_STALE_TIME_MS.projectDetail;
+  }
+  if (queryKey.length === 3 && queryKey[0] === "director" && queryKey[1] === "messages") {
+    return QUERY_STALE_TIME_MS.directorMessages;
+  }
+  if (queryKey.length === 3 && queryKey[0] === "outline" && queryKey[1] === "tree") {
+    return QUERY_STALE_TIME_MS.outlineTree;
+  }
+  if (queryKey[0] === "rules" && queryKey[1] === "list") {
+    if (queryKey.length === 3) {
+      throw new QueryPolicyContractError(
+        "prefix_only_query_key",
+        "qk.rulesRoot(projectId) 只允许 prefix invalidation"
+      );
+    }
+    if (queryKey.length === 4) return QUERY_STALE_TIME_MS.ruleList;
+  }
+  if (queryKey[0] === "chapters" && queryKey[1] === "detail") {
+    if (queryKey.length === 3) {
+      throw new QueryPolicyContractError(
+        "prefix_only_query_key",
+        "qk.chapterRoot(chapterId) 只允许 prefix invalidation"
+      );
+    }
+    if (queryKey.length === 4) return QUERY_STALE_TIME_MS.chapterDetail;
+  }
+  if (queryKey.length === 3 && queryKey[0] === "chapters" && queryKey[1] === "list") {
+    return QUERY_STALE_TIME_MS.chapterList;
+  }
+  if (queryKey.length === 3 && queryKey[0] === "chapters" && queryKey[1] === "draft") {
+    return QUERY_STALE_TIME_MS.chapterDraft;
+  }
+  if (queryKey[0] === "chapters" && queryKey[1] === "versions") {
+    if (queryKey.length === 3) return QUERY_STALE_TIME_MS.chapterVersions;
+    if (queryKey.length === 4) return QUERY_STALE_TIME_MS.immutableVersionContent;
+  }
+  if (queryKey.length === 5 && queryKey[0] === "chapters" && queryKey[1] === "diff") {
+    return QUERY_STALE_TIME_MS.chapterDiff;
+  }
+  throw new QueryPolicyContractError(
+    "unknown_query_key",
+    "查询 key 未在 M1 QueryClient policy 中登记；必须先更新 query-key 工厂与 policy"
+  );
+}
+
+export function shouldRetryQuery(failureCount: number, error: unknown): boolean {
+  // 只消费 transport 在 fetch 边界生成的名义标记；裸 TypeError 无法证明 HTTP Response 尚未到达。
+  return failureCount < QUERY_NETWORK_RETRY_LIMIT && error instanceof ApiPreResponseNetworkError;
+}
+
+export function queryGcTimeForRuntime(runtime: QueryClientRuntime): number {
+  return runtime === "browser" ? QUERY_GC_TIME_MS : Number.POSITIVE_INFINITY;
+}
+
+function currentQueryClientRuntime(): QueryClientRuntime {
+  return typeof window === "undefined" ? "server" : "browser";
+}
+
+export function createAppQueryClient(runtime = currentQueryClientRuntime()): QueryClient {
+  return new QueryClient({
+    defaultOptions: {
+      queries: {
+        staleTime: (query) => staleTimeForQueryKey(query.queryKey),
+        // Client Component 也参与 SSR；服务端必须保留 Infinity，避免 request-local cache 注册五分钟 timer。
+        gcTime: queryGcTimeForRuntime(runtime),
+        retry: shouldRetryQuery
+      },
+      mutations: {
+        retry: false
+      }
+    }
+  });
+}

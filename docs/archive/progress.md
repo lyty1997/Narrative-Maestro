@@ -4899,3 +4899,54 @@ consumer → #235。#232 不复制临时 QueryClient/cache policy 或 presentati
 **远端证据**：#232/#161 写回后已重新读取，正文与评论完整；PR #259 为 OPEN、MERGEABLE、merge state CLEAN，首个远端 head 的
 `Typecheck, lint, and tests`、`Dependency vulnerability audit`、`Dev services and migration` 三项 CI 均成功。后续仅追加本进度记录，
 仍需以最新 head CI 作为合入证据。
+
+### 2026-08-29 | #173 Query identity、cache policy 与 Zustand 边界本地闭环
+
+**主要不变量与实现落点**：新增 `query-keys.ts`，以唯一 `qk` 工厂覆盖 auth/project/director/outline/rule/chapter/draft/version；
+Rule filter 先过 shared `RuleListFiltersSchema`，省略/undefined 规范为显式 null，Chapter detail 强制显式 boolean mode。新增
+`query-options.ts`，让 Project/Rule/Chapter infinite query 只从 `queryKey + pageParam` 重建请求：三类 page size 固定 20/20/50，
+null filter/cursor 在 HTTP 输入中省略，cursor 不进入 key，filter change 使用新 key 与 null 初始 pageParam。
+
+**policy 与 ownership**：根布局通过 client boundary 挂载每个 browser realm 独立的 `QueryClientProvider`；统一 policy 按资源族设置
+staleTime、所有 cache 使用 5 分钟有界 gc、sha version content 为 immutable，只有 raw fetch `TypeError` 最多 retry 1 次，任意
+`ApiError`/contract/abort 与所有 mutation 均零自动 retry。Rule project-prefix、Chapter detail prefix、version-list exact、draft
+invalidate/remove 与 session clear 均由 `query-cache.ts` 使用 qk 生成；feature 仍拥有业务动作矩阵，不存在 transport 或全局 mutation
+自动 invalidation。`workspace-ui-store.ts` 的 exact shape 只有选择、侧栏、弹窗与 tab UI 数据及 actions，未复制服务端实体。
+
+**反例与本地证据**：新增编译期反例守住缺失 `includeContent`、tenant filter、可变 key 与 Zustand Chapter 镜像；production source
+guard 拒绝 `queryKey: [...]` 旁路。定向 4 files / 20 tests 验证全部 key golden、Rule 四组合/跨项目隔离、非法 filter 零 fetch、真实
+infinite pageParams、filter change 零旧 rows、Rule/Chapter prefix、metadata refetch 不清正文、version content 不随 list 失效、draft
+revert 保留字节、remove/logout clear、query/mutation 调用计数与 UI store reset。根测试首次直接引用 Web 的 React Query 依赖时被 pnpm
+strict resolution 拒绝，改为在根 devDependencies 显式登记同版本无 React `@tanstack/query-core`，未依赖幽灵 hoist。当前已通过
+`pnpm typecheck`、上述定向 Vitest 与全仓 ESLint；完整 `pnpm verify` 首次按已知 ENV-12 在 sandbox 的 `check:nul` 遇到
+`spawnSync git EPERM`，随后在授权环境原命令全绿：63 files passed、1 skipped，701 tests passed、1 skipped，docs/NUL/Prettier/
+TypeScript/ESLint 均通过。Next 16.3.2 production build 完成静态 prerender。提交、PR 与 CI 仍待用户明确授权。
+
+### 2026-08-30 | #173 review 复核与 QueryClient 生命周期根因修复
+
+**真实性与触发边界**：复核三条 review 后均判定为真实缺陷。`QueryClient.clear()` 只删除 query/mutation cache entry，active
+`QueryObserver.currentResult` 仍保留旧数据，pending mutation 也会继续执行 option callback 并可回填原 client；现阶段尚无 Auth
+consumer 调用旧 helper，但 #232 一接线就会破坏跨 session epoch 隔离。Next Client Component 会参与首屏服务端预渲染，显式五分钟
+`gcTime` 覆盖 TanStack 的 SSR `Infinity` 默认值，未来任一 server render query 都会按 request 注册 timer。query retry 接收整个
+queryFn 的错误，裸 `TypeError` 无法区分 pre-response fetch 失败、Response body 读取失败或程序错误，确会错误重发已取得响应的 GET。
+
+**历史与共同根因**：三处具体代码均由 `b6cd433` 首次引入，不是同一行反复回归；但其中两类属于概念复发。CSRF 曾在
+`96fcec8` 用“稳定容器 + reset”允许迟到 loader 回填，直到 `95a13fe` 才改为 epoch lease/abort/fence；幂等 UoW 的 #8 也曾因按宽泛
+异常 fallback 推断 retryable 造成确定性错误重试风暴，`08b2745` 才增加名义错误分类。本次直接根因仍是把“清空容器”等同于终止
+存活 continuation、把异常结构等同于失败阶段；同时误把 Client Component 边界当成纯 browser runtime。可复用守卫已登记为
+`known-issues` WEB-01/02/03，避免再由只检查容器为空或手造裸 TypeError 的测试固化错误模型。
+
+**根因级修复**：新增 `session-query-client.ts`，把 QueryClient 定义为 session-generation resource；轮换先创建全新 identity，
+`providers.tsx` 通过 `useSyncExternalStore + generation key` 强制卸载旧 observer 子树，旧 client 的 `clear()` 仅负责退休清理，迟到
+mutation callback 最多污染不可达旧 client。#232 仍负责按既定“遮罩/关 admission → checkpoint L1 → rotate QueryClient/清其它内存
+→ auth/me → settled”顺序调用；transition controller 必须留在 keyed provider 外，未在 #173 抢跑 AuthGate。QueryClient factory 按
+runtime 固定 browser 五分钟、SSR `Infinity`。新增 `transport-errors.ts` 的 `ApiPreResponseNetworkError`，两个 fetch 入口只在 fetch
+本身尚未返回 Response 且非 abort 时包装；query policy 只重试该名义错误，裸 TypeError、body/schema/业务错误均不重试。
+
+**反例与验证**：新增真实 React provider 测试，证明 active observer 在轮换后 remount 且旧正文变 EMPTY；deferred mutation 在
+轮换后 `onSuccess` 回填只命中退休 client；复用 client factory fail loud。SSR fake-timer 反例证明默认 factory 产生
+`gcTime: Infinity` 且零 timer。transport→QueryClient 跨边界分别证明首次 pre-response 失败后恰好两次 fetch，以及 Response 已返回、
+body stream 抛 TypeError 时只有一次 fetch；abort 的 TypeError reason 原样传播。定向 3 files / 47 tests 全绿。完整 `pnpm verify`
+首次按已知 ENV-12 在 sandbox 的 `check:nul` 遇到 `spawnSync git EPERM`，随后在授权环境原命令全绿：64 files passed、1 skipped，
+708 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint 均通过。Next 16.3.2 production build 成功静态 prerender；本轮修复
+尚未提交或推送。
