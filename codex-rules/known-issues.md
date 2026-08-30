@@ -46,6 +46,7 @@ GitHub：https://github.com/lyty1997
 | WEB-01 | TanStack Query、`QueryClient.clear()`、observer 仍有旧数据、mutation 回填 | `clear()` 只清 cache entry，不终止 active observer 或 pending mutation callback；先 checkpoint L1，再轮换全新 QueryClient identity 并 keyed-remount provider；transition owner 留在 keyed 子树外，旧 client 只作退休清理。 |
 | WEB-02 | Next Client Component、SSR、`gcTime`、五分钟 timer                   | Client Component 也参与服务端预渲染；QueryClient factory 按 runtime 分流，browser 使用有限 GC，SSR 保持 `Infinity`，不要依赖服务端 effect cleanup。          |
 | WEB-03 | query retry、裸 `TypeError`、Response body 重发                      | 裸异常类型不能证明失败阶段；只重试 transport 在 fetch 尚未返回 Response 时生成的名义错误，body/schema/程序 `TypeError` 一律不得自动重发。                    |
+| WEB-04 | zod `z.object()`、unknown field、silent strip、closed wire schema    | zod object 默认会剥掉未知字段；闭集 wire 的 envelope 与每层嵌套 object 都须显式 `.strict()`，并以未知顶层/嵌套字段反例验收；注入 schema 不会把 permissive schema 自动变 strict。 |
 
 ## Agent 编排与临时资源
 

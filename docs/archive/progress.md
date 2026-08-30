@@ -4950,3 +4950,26 @@ body stream 抛 TypeError 时只有一次 fetch；abort 的 TypeError reason 原
 首次按已知 ENV-12 在 sandbox 的 `check:nul` 遇到 `spawnSync git EPERM`，随后在授权环境原命令全绿：64 files passed、1 skipped，
 708 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint 均通过。Next 16.3.2 production build 成功静态 prerender；本轮修复
 尚未提交或推送。
+
+### 2026-08-30 | #170 SSE byte framing 与 typed event parser 本地闭环
+
+**实现边界**：新增 `apps/web/src/api/sse.ts` 的纯 `parseSse(byteStream, endpointSchema, { signal })` 异步迭代器；以 fatal
+`TextDecoder` 增量拼接跨 byte 的 UTF-8、LF/CRLF/CR 行与多行 `data:` event，忽略 comment/heartbeat，只在空行后把完整 JSON
+交给 endpoint zod schema 并逐个产出 typed event。非法 UTF-8、data-only 契约外 field、损坏 JSON、schema 不匹配与缺少尾部空行
+分别以稳定 `SseParserError.reason` fail loud；正常 EOF 只结束迭代，不推导 Writer success/failure，也不解释 sequence、usage、
+terminal、preview、retry 或 cache。
+
+**schema 漂移收口**：既有 `WriterSseChunkSchema` 的 event envelope 与 content/thinking/progress/usage/done payload 使用了 zod
+默认 strip，和已冻结的“unknown type/field 拒绝”契约不一致。现将这些 object 分支统一改为 `.strict()`；error payload 原本已 strict，
+服务端 mapper/emitter 继续只生成已声明字段。该变更只落实既有 wire 闭集，不新增 event、字段或错误码。这是早期入站 DTO
+“裸 `z.object()` 静默 strip”问题的概念复发：旧结论只留在历史进度，未进入检索索引，后建 SSE schema 因而再次遗漏；现新增
+`known-issues` WEB-04，要求闭集 wire 的 envelope 与每层嵌套 object 都 strict，并固定未知顶层/嵌套字段反例。
+
+**资源生命周期与独立证据**：parser 独占 reader；正常 done、source error、schema/framing error、consumer 提前结束及 AbortSignal
+均移除 listener、等待 source cancel settle 后释放 lock，cancel 次生失败不覆盖既有主错误。17 项定向测试以逐 byte fixture 覆盖六类
+Writer chunk、中文多字节拆分、三种换行、连续 event、heartbeat、未知 type/envelope/payload、malformed/truncated 输入，以及 pending
+read abort 与同 buffer 迟到 event 竞态；源码负断言证明 parser 只注入 schema，不 import Writer reducer、QueryClient、router 或 store。
+连同 Web transport、服务端 mapper 与 Writer generate SSE 回归共 4 files / 67 tests 全绿。完整 `pnpm verify` 首次按已知 ENV-12
+在 sandbox 的 `check:nul` 遇到 `spawnSync git EPERM`，随后在授权环境原命令全绿：65 files passed、1 skipped，725 tests passed、
+1 skipped，docs/NUL/Prettier/TypeScript/ESLint 均通过；Next 16.3.2 production build 成功静态 prerender。提交、PR 与目标分支 CI
+仍待用户明确授权。

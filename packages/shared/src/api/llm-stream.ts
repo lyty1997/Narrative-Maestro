@@ -73,39 +73,47 @@ export const WriterProgressStageSchema = z.enum([
 ]);
 export type WriterProgressStage = z.infer<typeof WriterProgressStageSchema>;
 
-export const WriterContentPayloadSchema = z.object({
-  text: z.string().min(1).max(8_000),
-  content_offset: SafeNonnegativeIntegerSchema.optional()
-});
+export const WriterContentPayloadSchema = z
+  .object({
+    text: z.string().min(1).max(8_000),
+    content_offset: SafeNonnegativeIntegerSchema.optional()
+  })
+  .strict();
 export type WriterContentPayload = z.infer<typeof WriterContentPayloadSchema>;
 
-export const WriterThinkingPayloadSchema = z.object({
-  text: z.string().min(1).max(8_000),
-  redacted: z.boolean()
-});
+export const WriterThinkingPayloadSchema = z
+  .object({
+    text: z.string().min(1).max(8_000),
+    redacted: z.boolean()
+  })
+  .strict();
 export type WriterThinkingPayload = z.infer<typeof WriterThinkingPayloadSchema>;
 
-export const WriterProgressPayloadSchema = z.object({
-  stage: WriterProgressStageSchema,
-  percent: z.number().int().min(0).max(100).optional(),
-  message_key: z.string().min(1).max(160).optional()
-});
+export const WriterProgressPayloadSchema = z
+  .object({
+    stage: WriterProgressStageSchema,
+    percent: z.number().int().min(0).max(100).optional(),
+    message_key: z.string().min(1).max(160).optional()
+  })
+  .strict();
 export type WriterProgressPayload = z.infer<typeof WriterProgressPayloadSchema>;
 
-export const WriterUsagePayloadSchema = z.object({
-  call_id: UuidSchema,
-  usage_event_id: UuidSchema,
-  attempt_no: z.number().int().min(1).max(1_000),
-  attempt_status: LlmCallStatusSchema,
-  provider: LlmProviderFamilySchema,
-  model_used: z.string().min(1).max(160),
-  input_tokens: SafeNonnegativeIntegerSchema,
-  output_tokens: SafeNonnegativeIntegerSchema,
-  cache_hit_tokens: SafeNonnegativeIntegerSchema.optional(),
-  cache_creation_tokens: SafeNonnegativeIntegerSchema.optional(),
-  cost_microunits: SafeNonnegativeIntegerSchema,
-  currency: CurrencyCodeSchema
-});
+export const WriterUsagePayloadSchema = z
+  .object({
+    call_id: UuidSchema,
+    usage_event_id: UuidSchema,
+    attempt_no: z.number().int().min(1).max(1_000),
+    attempt_status: LlmCallStatusSchema,
+    provider: LlmProviderFamilySchema,
+    model_used: z.string().min(1).max(160),
+    input_tokens: SafeNonnegativeIntegerSchema,
+    output_tokens: SafeNonnegativeIntegerSchema,
+    cache_hit_tokens: SafeNonnegativeIntegerSchema.optional(),
+    cache_creation_tokens: SafeNonnegativeIntegerSchema.optional(),
+    cost_microunits: SafeNonnegativeIntegerSchema,
+    currency: CurrencyCodeSchema
+  })
+  .strict();
 export type WriterUsagePayload = z.infer<typeof WriterUsagePayloadSchema>;
 
 const ErrorParamValueSchema = z.union([z.string(), z.number(), z.boolean(), z.null()]);
@@ -139,21 +147,27 @@ const WriterDoneCommonFields = {
 // 与持久化 terminal snapshot 使用同一上限，避免第 17 条证据在 wire 映射阶段被截断或拒绝。
 const OptionalUsageEventIdsSchema = z.array(UuidSchema).max(64).optional();
 export const WriterDonePayloadSchema = z.discriminatedUnion("completion_status", [
-  z.object({
-    completion_status: z.literal("succeeded"),
-    ...WriterDoneCommonFields,
-    usage_event_ids: z.array(UuidSchema).min(1).max(64)
-  }),
-  z.object({
-    completion_status: z.literal("failed"),
-    ...WriterDoneCommonFields,
-    usage_event_ids: OptionalUsageEventIdsSchema
-  }),
-  z.object({
-    completion_status: z.literal("cancelled"),
-    ...WriterDoneCommonFields,
-    usage_event_ids: OptionalUsageEventIdsSchema
-  })
+  z
+    .object({
+      completion_status: z.literal("succeeded"),
+      ...WriterDoneCommonFields,
+      usage_event_ids: z.array(UuidSchema).min(1).max(64)
+    })
+    .strict(),
+  z
+    .object({
+      completion_status: z.literal("failed"),
+      ...WriterDoneCommonFields,
+      usage_event_ids: OptionalUsageEventIdsSchema
+    })
+    .strict(),
+  z
+    .object({
+      completion_status: z.literal("cancelled"),
+      ...WriterDoneCommonFields,
+      usage_event_ids: OptionalUsageEventIdsSchema
+    })
+    .strict()
 ]);
 export type WriterDonePayload = z.infer<typeof WriterDonePayloadSchema>;
 
@@ -166,12 +180,22 @@ const WriterSseEnvelopeFields = {
 } as const;
 
 export const WriterSseChunkSchema = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("content"), ...WriterSseEnvelopeFields, payload: WriterContentPayloadSchema }),
-  z.object({ type: z.literal("thinking"), ...WriterSseEnvelopeFields, payload: WriterThinkingPayloadSchema }),
-  z.object({ type: z.literal("progress"), ...WriterSseEnvelopeFields, payload: WriterProgressPayloadSchema }),
-  z.object({ type: z.literal("usage"), ...WriterSseEnvelopeFields, payload: WriterUsagePayloadSchema }),
-  z.object({ type: z.literal("error"), ...WriterSseEnvelopeFields, payload: WriterErrorPayloadSchema }),
-  z.object({ type: z.literal("done"), ...WriterSseEnvelopeFields, payload: WriterDonePayloadSchema })
+  z
+    .object({ type: z.literal("content"), ...WriterSseEnvelopeFields, payload: WriterContentPayloadSchema })
+    .strict(),
+  z
+    .object({ type: z.literal("thinking"), ...WriterSseEnvelopeFields, payload: WriterThinkingPayloadSchema })
+    .strict(),
+  z
+    .object({ type: z.literal("progress"), ...WriterSseEnvelopeFields, payload: WriterProgressPayloadSchema })
+    .strict(),
+  z
+    .object({ type: z.literal("usage"), ...WriterSseEnvelopeFields, payload: WriterUsagePayloadSchema })
+    .strict(),
+  z
+    .object({ type: z.literal("error"), ...WriterSseEnvelopeFields, payload: WriterErrorPayloadSchema })
+    .strict(),
+  z.object({ type: z.literal("done"), ...WriterSseEnvelopeFields, payload: WriterDonePayloadSchema }).strict()
 ]);
 export type WriterSseChunk = z.infer<typeof WriterSseChunkSchema>;
 

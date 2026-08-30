@@ -1,0 +1,348 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：验证 Web SSE parser 的增量 framing、typed event 反例与 reader/AbortSignal 资源收敛。
+ */
+
+import { readFileSync } from "node:fs";
+
+import { WriterSseChunkSchema, type WriterSseChunk } from "@narrative-maestro/shared";
+import { describe, expect, expectTypeOf, it, vi } from "vitest";
+
+import { parseSse, SseParserError } from "../../apps/web/src/api/sse.ts";
+
+const TRACE_ID = "00000000-0000-7000-8000-000000000001";
+const REQUEST_ID = "00000000-0000-7000-8000-000000000002";
+const TASK_ID = "00000000-0000-7000-8000-000000000003";
+const CHAPTER_ID = "00000000-0000-7000-8000-000000000004";
+const CALL_ID = "00000000-0000-7000-8000-000000000005";
+const USAGE_EVENT_ID = "00000000-0000-7000-8000-000000000006";
+const OCCURRED_AT = "2026-08-30T00:00:00.000Z";
+
+const WRITER_EVENTS = [
+  {
+    type: "content",
+    sequence: 1,
+    trace_id: TRACE_ID,
+    request_id: REQUEST_ID,
+    task_id: TASK_ID,
+    occurred_at: OCCURRED_AT,
+    payload: { text: "跨 UTF-8 buffer 的正文", content_offset: 18 }
+  },
+  {
+    type: "thinking",
+    sequence: 2,
+    trace_id: TRACE_ID,
+    request_id: REQUEST_ID,
+    task_id: TASK_ID,
+    occurred_at: OCCURRED_AT,
+    payload: { text: "内部思考片段", redacted: false }
+  },
+  {
+    type: "progress",
+    sequence: 3,
+    trace_id: TRACE_ID,
+    request_id: REQUEST_ID,
+    task_id: TASK_ID,
+    occurred_at: OCCURRED_AT,
+    payload: { stage: "streaming", percent: 50, message_key: "writer.streaming" }
+  },
+  {
+    type: "usage",
+    sequence: 4,
+    trace_id: TRACE_ID,
+    request_id: REQUEST_ID,
+    task_id: TASK_ID,
+    occurred_at: OCCURRED_AT,
+    payload: {
+      call_id: CALL_ID,
+      usage_event_id: USAGE_EVENT_ID,
+      attempt_no: 1,
+      attempt_status: "succeeded",
+      provider: "deepseek",
+      model_used: "deepseek-v4-flash",
+      input_tokens: 100,
+      output_tokens: 50,
+      cache_hit_tokens: 20,
+      cache_creation_tokens: 0,
+      cost_microunits: 300,
+      currency: "CNY"
+    }
+  },
+  {
+    type: "error",
+    sequence: 5,
+    trace_id: TRACE_ID,
+    request_id: REQUEST_ID,
+    task_id: TASK_ID,
+    occurred_at: OCCURRED_AT,
+    payload: {
+      error_code: "gitea.unavailable",
+      params: { dependency: "gitea" },
+      retryable: false
+    }
+  },
+  {
+    type: "done",
+    sequence: 6,
+    trace_id: TRACE_ID,
+    request_id: REQUEST_ID,
+    task_id: TASK_ID,
+    occurred_at: OCCURRED_AT,
+    payload: {
+      completion_status: "failed",
+      chapter_id: CHAPTER_ID,
+      usage_event_ids: [USAGE_EVENT_ID]
+    }
+  }
+] as const satisfies readonly WriterSseChunk[];
+
+interface Deferred<T> {
+  readonly promise: Promise<T>;
+  readonly resolve: (value: T) => void;
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((settle) => {
+    resolve = settle;
+  });
+  return { promise, resolve };
+}
+
+async function collect<T>(events: AsyncIterable<T>): Promise<T[]> {
+  const collected: T[] = [];
+  for await (const event of events) collected.push(event);
+  return collected;
+}
+
+function bytes(text: string): Uint8Array {
+  return new TextEncoder().encode(text);
+}
+
+function chunkEveryByte(input: Uint8Array): Uint8Array[] {
+  return Array.from(input, (byte) => Uint8Array.of(byte));
+}
+
+function streamFromChunks(
+  chunks: readonly Uint8Array[],
+  options: Readonly<{
+    close?: boolean;
+    cancel?: (reason: unknown) => void | Promise<void>;
+  }> = {}
+): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(chunk);
+      if (options.close !== false) controller.close();
+    },
+    cancel(reason) {
+      return options.cancel?.(reason);
+    }
+  });
+}
+
+function writerFrame(event: WriterSseChunk, lineEnding: "\n" | "\r\n" | "\r"): string {
+  return `${JSON.stringify(event, null, 2)
+    .split("\n")
+    .map((line) => `data: ${line}`)
+    .join(lineEnding)}${lineEnding}${lineEnding}`;
+}
+
+function singleFrame(candidate: unknown): string {
+  return `data: ${JSON.stringify(candidate)}\n\n`;
+}
+
+describe("parseSse typed framing", () => {
+  it("跨 byte/UTF-8/CRLF/event 边界解析全部 Writer chunk，并忽略 comment heartbeat", async () => {
+    const wire = [
+      ": keep-alive\r\n\r\n",
+      writerFrame(WRITER_EVENTS[0], "\r\n"),
+      writerFrame(WRITER_EVENTS[1], "\n"),
+      ": heartbeat\r\r",
+      writerFrame(WRITER_EVENTS[2], "\r"),
+      ...WRITER_EVENTS.slice(3).map((event) => writerFrame(event, "\r\n"))
+    ].join("");
+    const cancel = vi.fn();
+    const stream = streamFromChunks(chunkEveryByte(bytes(wire)), { cancel });
+    const controller = new AbortController();
+    const addListener = vi.spyOn(controller.signal, "addEventListener");
+    const removeListener = vi.spyOn(controller.signal, "removeEventListener");
+
+    expectTypeOf(parseSse(stream, WriterSseChunkSchema)).toEqualTypeOf<
+      AsyncGenerator<WriterSseChunk, void, undefined>
+    >();
+    await expect(
+      collect(parseSse(stream, WriterSseChunkSchema, { signal: controller.signal }))
+    ).resolves.toEqual(WRITER_EVENTS);
+    expect(cancel).not.toHaveBeenCalled();
+    expect(addListener).toHaveBeenCalledOnce();
+    expect(removeListener).toHaveBeenCalledOnce();
+    expect(stream.locked).toBe(false);
+  });
+
+  it.each([
+    ["没有冒号的 field", "data {}\n\n", "malformed_framing"],
+    ["data-only 契约外 field", "event: progress\n\n", "malformed_framing"],
+    ["损坏 JSON", "data: {not-json}\n\n", "malformed_json"],
+    ["未知 event type", singleFrame({ ...WRITER_EVENTS[2], type: "future" }), "invalid_event"],
+    ["未知 envelope field", singleFrame({ ...WRITER_EVENTS[2], future: true }), "invalid_event"],
+    [
+      "未知 payload field",
+      singleFrame({ ...WRITER_EVENTS[2], payload: { ...WRITER_EVENTS[2].payload, future: true } }),
+      "invalid_event"
+    ],
+    ["缺少 event 尾空行", `data: ${JSON.stringify(WRITER_EVENTS[2])}\n`, "truncated_event"]
+  ] as const)("%s fail loud", async (_label, wire, reason) => {
+    const stream = streamFromChunks(chunkEveryByte(bytes(wire)));
+
+    await expect(collect(parseSse(stream, WriterSseChunkSchema))).rejects.toMatchObject({
+      name: "SseParserError",
+      reason
+    });
+    expect(stream.locked).toBe(false);
+  });
+
+  it.each([
+    ["非法序列", new Uint8Array([0x64, 0x61, 0x74, 0x61, 0x3a, 0x20, 0xc3, 0x28])],
+    ["尾部不完整序列", new Uint8Array([...bytes('data: {"text":"'), 0xe4, 0xb8])]
+  ] as const)("%s UTF-8 fail loud", async (_label, input) => {
+    const stream = streamFromChunks([input]);
+
+    await expect(collect(parseSse(stream, WriterSseChunkSchema))).rejects.toMatchObject({
+      name: "SseParserError",
+      reason: "invalid_utf8"
+    });
+    expect(stream.locked).toBe(false);
+  });
+
+  it("schema 失败先等待 source cancel 收敛，再保留 parser 主错误", async () => {
+    const cancelGate = deferred<undefined>();
+    const cancel = vi.fn(() => cancelGate.promise);
+    const stream = streamFromChunks([bytes(singleFrame({ type: "future" }))], {
+      close: false,
+      cancel
+    });
+    const outcome = collect(parseSse(stream, WriterSseChunkSchema)).then(
+      () => ({ status: "fulfilled" as const }),
+      (error: unknown) => ({ status: "rejected" as const, error })
+    );
+    let settled = false;
+    void outcome.then(() => {
+      settled = true;
+    });
+
+    await vi.waitFor(() => {
+      expect(cancel).toHaveBeenCalledOnce();
+    });
+    expect(settled).toBe(false);
+    cancelGate.resolve(undefined);
+    const result = await outcome;
+
+    expect(result).toMatchObject({
+      status: "rejected",
+      error: { name: "SseParserError", reason: "invalid_event" }
+    });
+    expect(stream.locked).toBe(false);
+  });
+});
+
+describe("parseSse reader 与 AbortSignal 生命周期", () => {
+  it("pending read 的 abort 等待 cancel，传播原 reason 并移除 listener", async () => {
+    const cancelGate = deferred<undefined>();
+    const cancel = vi.fn(() => cancelGate.promise);
+    const stream = streamFromChunks([], { close: false, cancel });
+    const controller = new AbortController();
+    const addListener = vi.spyOn(controller.signal, "addEventListener");
+    const removeListener = vi.spyOn(controller.signal, "removeEventListener");
+    const abortReason = new DOMException("页面离开", "AbortError");
+    const iterator = parseSse(stream, WriterSseChunkSchema, { signal: controller.signal });
+    const outcome = iterator.next().then(
+      (value) => ({ status: "fulfilled" as const, value }),
+      (error: unknown) => ({ status: "rejected" as const, error })
+    );
+    let settled = false;
+    void outcome.then(() => {
+      settled = true;
+    });
+
+    controller.abort(abortReason);
+    await vi.waitFor(() => {
+      expect(cancel).toHaveBeenCalledOnce();
+    });
+    expect(settled).toBe(false);
+    cancelGate.resolve(undefined);
+    const result = await outcome;
+
+    expect(result).toEqual({ status: "rejected", error: abortReason });
+    expect(addListener).toHaveBeenCalledOnce();
+    expect(removeListener).toHaveBeenCalledOnce();
+    expect(stream.locked).toBe(false);
+  });
+
+  it("已交付一个 event 后 abort，不再泄露同 buffer 的后续 event", async () => {
+    const cancel = vi.fn();
+    const stream = streamFromChunks(
+      [bytes(`${singleFrame(WRITER_EVENTS[0])}${singleFrame(WRITER_EVENTS[1])}`)],
+      { close: false, cancel }
+    );
+    const controller = new AbortController();
+    const abortReason = new DOMException("停止消费", "AbortError");
+    const iterator = parseSse(stream, WriterSseChunkSchema, { signal: controller.signal });
+
+    await expect(iterator.next()).resolves.toEqual({ done: false, value: WRITER_EVENTS[0] });
+    controller.abort(abortReason);
+    await expect(iterator.next()).rejects.toBe(abortReason);
+
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(stream.locked).toBe(false);
+  });
+
+  it("consumer 提前结束迭代会 cancel source 并释放 reader", async () => {
+    const cancel = vi.fn();
+    const stream = streamFromChunks([bytes(singleFrame(WRITER_EVENTS[0]))], {
+      close: false,
+      cancel
+    });
+    const collected: WriterSseChunk[] = [];
+
+    for await (const event of parseSse(stream, WriterSseChunkSchema)) {
+      collected.push(event);
+      break;
+    }
+
+    expect(collected).toEqual([WRITER_EVENTS[0]]);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(stream.locked).toBe(false);
+  });
+
+  it("reader error 原样传播且仍释放 lock", async () => {
+    const sourceError = new Error("source disconnected");
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.error(sourceError);
+      }
+    });
+
+    await expect(collect(parseSse(stream, WriterSseChunkSchema))).rejects.toBe(sourceError);
+    expect(stream.locked).toBe(false);
+  });
+});
+
+describe("parseSse ownership boundary", () => {
+  it("只依赖 schema，不持有 Writer/reducer/cache/router/store 语义", () => {
+    const source = readFileSync("apps/web/src/api/sse.ts", "utf8");
+    const imports = [...source.matchAll(/\bfrom\s+["']([^"']+)["']/gu)].map((match) => match[1]);
+
+    expect(imports).toEqual(["zod"]);
+    expect(source).not.toMatch(/\b(?:lastSequence|usage_event_id|completion_status|preview|QueryClient)\b/u);
+    expect(source).not.toMatch(/(?:next\/navigation|zustand|query-cache|query-client|writer)/u);
+  });
+
+  it("暴露稳定 parser failure 类型，而不是把 framing 错误伪装成 EOF", () => {
+    const error = new SseParserError("truncated_event", "truncated");
+
+    expect(error).toBeInstanceOf(Error);
+    expect(error).toMatchObject({ name: "SseParserError", reason: "truncated_event" });
+  });
+});
