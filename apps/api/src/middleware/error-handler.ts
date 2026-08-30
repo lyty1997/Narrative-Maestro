@@ -54,7 +54,12 @@ export function onError(err: Error, c: Context<AppEnv>): Response {
         // 409 冲突额外回带服务端当前值快照（§2.2a）。
         ...(normalized instanceof ConflictError ? { current: normalized.current } : {}),
         // 内容安全命中词只回给当前客户端作正文定位；logger 上方仅记 code/status，禁止带入此字段。
-        ...(normalized instanceof ContentSafetyError ? { blocked_terms: normalized.blockedTerms } : {}),
+        ...(normalized instanceof ContentSafetyError
+          ? {
+              blocked_terms_truncated: normalized.blockedTermsTruncated,
+              blocked_terms: normalized.blockedTerms
+            }
+          : {}),
         request_id: rc.requestId,
         trace_id: rc.traceId
       },

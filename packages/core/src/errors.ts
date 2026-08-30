@@ -16,6 +16,7 @@ import { ContentSafetyBlockedFailureBodySchema, ERROR_HTTP_STATUS } from "@narra
 import type {
   ConflictErrorCode,
   ContentSafetyBlockedErrorCode,
+  ContentSafetyBlockedSnapshot,
   ContentSafetyBlockedTerm,
   ContentSafetySeverity,
   ContentSafetySource,
@@ -81,7 +82,7 @@ export class ContentSafetyResultContractError extends Error {
 
 /**
  * 内容合规确定性拒绝：除普通标量 params 外携带首次扫描的命中快照，供 UoW 冻结及 API 高亮响应。
- * 正文不进入本错误；调用方只能传已由 ContentSafetyResultSchema 校验的命中项。
+ * 正文不进入本错误；调用方只能传已由 ContentSafetyResultSchema 校验的有界快照与真实 count/severity。
  *
  * `errorCode` 区分拦截语境（#99）：publish / L1 用默认 `content_safety.blocked`；revert 用
  * `content_safety.revert_blocked`——命中词在目标历史版本里、用户无法"编辑该版本"，前端据码渲染
@@ -93,22 +94,26 @@ export class ContentSafetyDomainError extends DomainError {
   override readonly code: ContentSafetyBlockedErrorCode;
   readonly source: ContentSafetySource;
   readonly severity: ContentSafetySeverity;
+  readonly blockedTermsCount: number;
+  readonly blockedTermsTruncated: boolean;
   readonly blockedTerms: readonly ContentSafetyBlockedTerm[];
 
   constructor(
     source: ContentSafetySource,
-    blockedTerms: readonly ContentSafetyBlockedTerm[],
+    snapshot: Readonly<ContentSafetyBlockedSnapshot>,
     errorCode: ContentSafetyBlockedErrorCode = "content_safety.blocked"
   ) {
-    const severity: ContentSafetySeverity = blockedTerms.some((blocked) => blocked.severity === "critical")
-      ? "critical"
-      : "warning";
     // 构造时再守一次专用 wire schema：未来 L1 / 云安全 adapter 即使绕过当前 publish parser，仍不能
-    // 生成空命中、重复 term、非法位置或 severity/count 漂移的终态快照。
+    // 生成空命中、重复 term、非法位置或 count/severity/truncated 漂移的终态快照。
     const parsedBody = ContentSafetyBlockedFailureBodySchema.safeParse({
       error_code: errorCode,
-      params: { source, severity, blocked_terms_count: blockedTerms.length },
-      blocked_terms: blockedTerms
+      params: {
+        source,
+        severity: snapshot.severity,
+        blocked_terms_count: snapshot.blocked_terms_count
+      },
+      blocked_terms_truncated: snapshot.blocked_terms_truncated,
+      blocked_terms: snapshot.blocked_terms
     });
     if (!parsedBody.success) {
       throw new ContentSafetyResultContractError(parsedBody.error);
@@ -129,6 +134,8 @@ export class ContentSafetyDomainError extends DomainError {
     this.code = body.error_code; // 显式重赋以落定收窄后的 code 类型（super 已按同值赋 base code）。
     this.source = body.params.source;
     this.severity = body.params.severity;
+    this.blockedTermsCount = body.params.blocked_terms_count;
+    this.blockedTermsTruncated = body.blocked_terms_truncated;
     this.blockedTerms = Object.freeze(frozenTerms);
   }
 }

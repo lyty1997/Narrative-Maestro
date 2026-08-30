@@ -46,6 +46,8 @@ GitHub：https://github.com/lyty1997
 | WEB-01 | TanStack Query、`QueryClient.clear()`、observer 仍有旧数据、mutation 回填 | `clear()` 只清 cache entry，不终止 active observer 或 pending mutation callback；先 checkpoint L1，再轮换全新 QueryClient identity 并 keyed-remount provider；transition owner 留在 keyed 子树外，旧 client 只作退休清理。 |
 | WEB-02 | Next Client Component、SSR、`gcTime`、五分钟 timer                   | Client Component 也参与服务端预渲染；QueryClient factory 按 runtime 分流，browser 使用有限 GC，SSR 保持 `Infinity`，不要依赖服务端 effect cleanup。          |
 | WEB-03 | query retry、裸 `TypeError`、Response body 重发                      | 裸异常类型不能证明失败阶段；只重试 transport 在 fetch 尚未返回 Response 时生成的名义错误，body/schema/程序 `TypeError` 一律不得自动重发。                    |
+| WEB-04 | zod `z.object()`、unknown field、silent strip、closed wire schema    | zod object 默认会剥掉未知字段；闭集 wire 的 envelope 与每层嵌套 object 都须显式 `.strict()`，并以未知顶层/嵌套字段反例验收；注入 schema 不会把 permissive schema 自动变 strict。 |
+| WEB-05 | SSE parser、async generator `yield`、abort、reader lock、unterminated frame、O(n²) | abort owner 须在 consumer 不再推进时仍独立完成 cancel-settle-release；增量 framing 须单遍且限制 line / event / item 数，并以 abandon 与 exact / `+1` 反例验收。 |
 
 ## Agent 编排与临时资源
 
@@ -63,6 +65,7 @@ GitHub：https://github.com/lyty1997
 | DB-03  | `23505`、`transaction is aborted`、并发 upsert                           | 同一事务用 `ON CONFLICT` 或 savepoint；不能 catch 唯一冲突后直接在已中止事务重查。                                                                                          |
 | API-01 | Hono、`app.route()`、父 middleware catch、`system.unknown`               | 子 app 错误统一在根 `app.onError` 归一化；不要依赖父 `app.use` 的 `try/await next` 捕获。                                                                                   |
 | API-02 | URL query integer、裸 `Number()`、十六进制、指数、空白                 | 先用完整正十进制词法 parser 校验并完整消费，再检查安全整数与字段范围；非法输入必须在 service 前拒绝。                                                                      |
+| API-03 | content safety、`blocked_terms`、per-term cap、聚合爆量、SSE frame | 单项上限不等于聚合有界；扫描期同时限制 snapshot term 数与 positions 总数，真实 count/severity 与 truncated 标记贯穿 HTTP/SSE/replay/audit，producer/consumer 共用 UTF-8 byte limits。 |
 | DB-04  | `chapter_versions.source`、越界、读接口 500                              | 枚举三处必须同步：DB CHECK、core domain type、shared wire schema；DB 在写入点拒绝脏值。                                                                                     |
 | DB-05  | `pnpm db:rollback`、只回最新、开发数据消失                               | 本仓 rollback runner 会降序回滚**全部**已应用迁移并清业务表；只在可丢数据环境用于全链往返，单迁移验证须建隔离库，执行前不得按“只回最新”理解。                               |
 | DB-06  | down.sql、`DROP COLUMN IF EXISTS`、`relation does not exist`、safe-empty | 子对象级 `IF EXISTS` 不保护父表；手工可空跑的 down DDL 同时写父对象级守卫，如 `ALTER TABLE IF EXISTS ... DROP COLUMN IF EXISTS ...`，并用隔离 PG + `ON_ERROR_STOP=1` 实测。 |

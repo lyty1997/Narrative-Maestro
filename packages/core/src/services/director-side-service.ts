@@ -9,7 +9,7 @@ import {
   ERROR_HTTP_STATUS,
   PostgresTextSchema,
   createUuidV7,
-  type ContentSafetyBlockedTerm,
+  type ContentSafetyBlockedSnapshot,
   type ErrorParams,
   type UUIDv7
 } from "@narrative-maestro/shared";
@@ -198,6 +198,7 @@ function classifyFailure(error: unknown): ClassifiedFailure {
         errorCode: error.code,
         params: error.params,
         safetySource: error.source === "chat_input" ? "chat_input" : "inspiration",
+        blockedTermsTruncated: error.blockedTermsTruncated,
         blockedTerms: error.blockedTerms
       }
     };
@@ -261,6 +262,7 @@ function parseFrozenContentSafetyFailure(failure: Readonly<DirectorSideFailureSn
     const parsed = ContentSafetyBlockedFailureBodySchema.safeParse({
       error_code: failure.errorCode,
       params: failure.params,
+      blocked_terms_truncated: failure.blockedTermsTruncated,
       blocked_terms: failure.blockedTerms
     });
     if (
@@ -278,6 +280,7 @@ function parseFrozenContentSafetyFailure(failure: Readonly<DirectorSideFailureSn
   if (
     failure.errorCode === "content_safety.revert_blocked" ||
     failure.safetySource !== undefined ||
+    failure.blockedTermsTruncated !== undefined ||
     failure.blockedTerms !== undefined
   ) {
     throw new DirectorSideStoreContractError("Director side 冻结错误体的内容安全判别字段不一致");
@@ -288,16 +291,32 @@ function parseFrozenContentSafetyFailure(failure: Readonly<DirectorSideFailureSn
 function throwFrozenFailure(failure: Readonly<DirectorSideFailureSnapshot>): never {
   const blocked = parseFrozenContentSafetyFailure(failure);
   if (blocked !== null) {
-    throw new ContentSafetyDomainError(blocked.params.source, blocked.blocked_terms, blocked.error_code);
+    throw new ContentSafetyDomainError(
+      blocked.params.source,
+      {
+        severity: blocked.params.severity,
+        blocked_terms_count: blocked.params.blocked_terms_count,
+        blocked_terms_truncated: blocked.blocked_terms_truncated,
+        blocked_terms: blocked.blocked_terms
+      },
+      blocked.error_code
+    );
   }
   throw new DomainError(failure.errorCode, { params: failure.params });
 }
 
-function frozenInputBlockedTerms(
+function frozenInputBlockedSnapshot(
   failure: Readonly<DirectorSideFailureSnapshot>
-): readonly ContentSafetyBlockedTerm[] | null {
+): ContentSafetyBlockedSnapshot | null {
   const blocked = parseFrozenContentSafetyFailure(failure);
-  return blocked?.params.source === "chat_input" ? blocked.blocked_terms : null;
+  return blocked?.params.source === "chat_input"
+    ? {
+        severity: blocked.params.severity,
+        blocked_terms_count: blocked.params.blocked_terms_count,
+        blocked_terms_truncated: blocked.blocked_terms_truncated,
+        blocked_terms: blocked.blocked_terms
+      }
+    : null;
 }
 
 function surfaceFailure(error: unknown): DomainError {
@@ -629,8 +648,8 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
       candidate: Readonly<DirectorSideInspectStoreResult>
     ): Promise<DirectorSideMessageResult | null> => {
       if (candidate.kind === "failed_final") {
-        const blockedTerms = frozenInputBlockedTerms(candidate.failure);
-        if (blockedTerms !== null) {
+        const blockedSnapshot = frozenInputBlockedSnapshot(candidate.failure);
+        if (blockedSnapshot !== null) {
           await retryConvergence(
             deps,
             candidate.thread.hardExpiresAt,
@@ -645,7 +664,7 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
                   sideThreadId: command.sideThreadId,
                   clientMessageId: command.clientMessageId
                 },
-                blockedTerms
+                blockedSnapshot
               )
           );
         }
@@ -665,7 +684,7 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
       shutdownSignal.throwIfAborted();
       if (!safety.ok) {
         const blockedThread = inspected.thread;
-        const blocked = new ContentSafetyDomainError("chat_input", safety.blocked_terms);
+        const blocked = new ContentSafetyDomainError("chat_input", safety);
         const failure = classifyFailure(blocked).snapshot;
         // 从第一次 EVAL 发出起进入不可取消的收敛段。同一 freeze 本身幂等：若提交后只丢失响应，
         // 重发会得到 operation_exists；比“失败后只 inspect 一次”更稳健，避免 probe 暂时失败或抢在提交可见前。
@@ -757,7 +776,7 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
     const lifecycle = { taskStarted: false, taskCompleted: false };
     let gatewayCompletion: DirectorSideGatewayCompletionEvidence | undefined;
     let gatewayError: DirectorGatewayError | undefined;
-    let outputBlockedTerms: readonly ContentSafetyBlockedTerm[] | undefined;
+    let outputBlockedSnapshot: ContentSafetyBlockedSnapshot | undefined;
     const handleAttemptFailure = async (
       caught: unknown,
       execution: Readonly<SideExecution>
@@ -793,11 +812,11 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
                         retryCount: gatewayError.attempt?.retryCount ?? 0
                       }
                     }),
-                ...(outputBlockedTerms === undefined
+                ...(outputBlockedSnapshot === undefined
                   ? {}
                   : {
                       safetySource: "inspiration" as const,
-                      blockedTerms: outputBlockedTerms
+                      blockedSnapshot: outputBlockedSnapshot
                     })
               })
           );
@@ -1002,8 +1021,8 @@ export function createDirectorSideService(deps: Readonly<DirectorSideServiceDeps
           })
         );
         if (!outputSafety.ok) {
-          outputBlockedTerms = outputSafety.blocked_terms;
-          throw new ContentSafetyDomainError("inspiration", outputSafety.blocked_terms);
+          outputBlockedSnapshot = outputSafety;
+          throw new ContentSafetyDomainError("inspiration", outputSafety);
         }
         await execution.assertActive();
 

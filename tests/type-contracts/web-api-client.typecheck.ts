@@ -6,6 +6,8 @@
 
 import { z } from "zod";
 
+import { WRITER_SSE_FRAMING_LIMITS } from "@narrative-maestro/shared";
+
 import { defineEndpoint, openSse, requestJson } from "../../apps/web/src/api/client.ts";
 import { createIdempotencyKey } from "../../apps/web/src/api/idempotency.ts";
 
@@ -36,7 +38,17 @@ const sse = defineEndpoint({
   requestSchema,
   body: (request) => request,
   eventSchema,
+  sseFramingLimits: WRITER_SSE_FRAMING_LIMITS,
   policy: { csrf: "required", idempotency: "required", response: "sse" }
+});
+
+// @ts-expect-error SSE endpoint 必须把 framing limits 与 event schema 一起冻结。
+defineEndpoint({
+  method: "GET",
+  path: () => "/api/v1/missing-sse-limits",
+  requestSchema,
+  eventSchema,
+  policy: { csrf: "none", idempotency: "forbidden", response: "sse" }
 });
 
 const key = createIdempotencyKey("project.create");

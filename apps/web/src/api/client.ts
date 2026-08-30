@@ -9,10 +9,12 @@ import {
   CONTENT_SAFETY_ERROR_CODES,
   ContentSafetyBlockedFailureBodySchema,
   ErrorCodeSchema,
+  SseFramingLimitsSchema,
   UuidSchema,
   type ContentSafetyBlockedTerm,
   type ErrorCode,
   type ErrorParams,
+  type SseFramingLimits,
   type UUIDv7
 } from "@narrative-maestro/shared";
 import { z } from "zod";
@@ -76,6 +78,7 @@ export type JsonEndpointDefinition<
 > = EndpointBase<TRequestSchema, TPolicy> & {
   readonly responseSchema: TResponseSchema;
   readonly eventSchema?: never;
+  readonly sseFramingLimits?: never;
 };
 
 export type SseEndpointDefinition<
@@ -84,6 +87,7 @@ export type SseEndpointDefinition<
   TPolicy extends SseEndpointPolicy = SseEndpointPolicy
 > = EndpointBase<TRequestSchema, TPolicy> & {
   readonly eventSchema: TEventSchema;
+  readonly sseFramingLimits: Readonly<SseFramingLimits>;
   readonly responseSchema?: never;
 };
 
@@ -117,6 +121,7 @@ export interface JsonSuccessResponse<TData> {
 export interface OpenSseResult<TEventSchema extends z.ZodType> {
   readonly stream: ReadableStream<Uint8Array>;
   readonly eventSchema: TEventSchema;
+  readonly sseFramingLimits: Readonly<SseFramingLimits>;
 }
 
 export type ApiClientContractFailure =
@@ -154,6 +159,7 @@ export class ApiError extends Error {
   readonly traceId: UUIDv7;
   readonly current?: unknown;
   readonly blockedTerms?: readonly ContentSafetyBlockedTerm[];
+  readonly blockedTermsTruncated?: boolean;
 
   constructor(
     response: Readonly<{
@@ -164,6 +170,7 @@ export class ApiError extends Error {
       traceId: UUIDv7;
       current?: unknown;
       blockedTerms?: readonly ContentSafetyBlockedTerm[];
+      blockedTermsTruncated?: boolean;
     }>
   ) {
     super(`API request failed (${response.errorCode})`);
@@ -178,6 +185,9 @@ export class ApiError extends Error {
     if (response.blockedTerms !== undefined) {
       this.blockedTerms = response.blockedTerms;
     }
+    if (response.blockedTermsTruncated !== undefined) {
+      this.blockedTermsTruncated = response.blockedTermsTruncated;
+    }
   }
 }
 
@@ -189,6 +199,7 @@ interface RuntimeEndpointDefinition {
   readonly policy: EndpointPolicy;
   readonly responseSchema?: z.ZodType;
   readonly eventSchema?: z.ZodType;
+  readonly sseFramingLimits?: Readonly<SseFramingLimits>;
 }
 
 const RESPONSE_META_SCHEMA = z
@@ -223,6 +234,7 @@ const ERROR_ENVELOPE_SCHEMA = z
     request_id: UuidSchema,
     trace_id: UuidSchema,
     current: z.unknown().optional(),
+    blocked_terms_truncated: z.unknown().optional(),
     blocked_terms: z.unknown().optional()
   })
   .strict();
@@ -263,14 +275,19 @@ function assertEndpointDefinition(definition: RuntimeEndpointDefinition): void {
 
   const hasResponseSchema = definition.responseSchema !== undefined;
   const hasEventSchema = definition.eventSchema !== undefined;
+  const hasSseFramingLimits = definition.sseFramingLimits !== undefined;
   if (
-    (definition.policy.response === "json" && (!hasResponseSchema || hasEventSchema)) ||
-    (definition.policy.response === "sse" && (!hasEventSchema || hasResponseSchema))
+    (definition.policy.response === "json" &&
+      (!hasResponseSchema || hasEventSchema || hasSseFramingLimits)) ||
+    (definition.policy.response === "sse" && (!hasEventSchema || hasResponseSchema || !hasSseFramingLimits))
   ) {
     throw contractError(
       "invalid_endpoint_definition",
-      "JSON endpoint 只能声明 response schema，SSE endpoint 只能声明 event schema"
+      "JSON endpoint 只能声明 response schema；SSE endpoint 必须声明 event schema 与 framing limits"
     );
+  }
+  if (hasSseFramingLimits && !SseFramingLimitsSchema.safeParse(definition.sseFramingLimits).success) {
+    throw contractError("invalid_endpoint_definition", "SSE endpoint framing limits 非法");
   }
   if (safeMethod && definition.body !== undefined) {
     throw contractError("invalid_endpoint_definition", "GET/HEAD endpoint 不允许声明 JSON body");
@@ -294,6 +311,7 @@ export function defineEndpoint<
 export function defineEndpoint(definition: RuntimeEndpointDefinition): RuntimeEndpointDefinition {
   assertEndpointDefinition(definition);
   Object.freeze(definition.policy);
+  if (definition.sseFramingLimits !== undefined) Object.freeze(definition.sseFramingLimits);
   return Object.freeze(definition);
 }
 
@@ -547,8 +565,10 @@ async function apiErrorFromResponse(response: Response): Promise<ApiError> {
 
   const body = parsed.data;
   const hasCurrent = hasOwn(body, "current");
+  const hasBlockedTermsTruncated = hasOwn(body, "blocked_terms_truncated");
   const hasBlockedTerms = hasOwn(body, "blocked_terms");
   let blockedTerms: readonly ContentSafetyBlockedTerm[] | undefined;
+  let blockedTermsTruncated: boolean | undefined;
   if (isConflictErrorCode(body.error_code)) {
     if (typeof body.current !== "object" || body.current === null) {
       throw contractError("malformed_error_envelope", "conflict error 必须携带 current 对象");
@@ -561,14 +581,19 @@ async function apiErrorFromResponse(response: Response): Promise<ApiError> {
     const contentSafetyResult = ContentSafetyBlockedFailureBodySchema.safeParse({
       error_code: body.error_code,
       params: body.params,
+      blocked_terms_truncated: body.blocked_terms_truncated,
       blocked_terms: body.blocked_terms
     });
     if (!contentSafetyResult.success) {
       throw contractError("malformed_error_envelope", "content safety error 未通过专用 schema 校验");
     }
     blockedTerms = contentSafetyResult.data.blocked_terms;
-  } else if (hasBlockedTerms) {
-    throw contractError("malformed_error_envelope", "非 content safety error 禁止携带 blocked_terms");
+    blockedTermsTruncated = contentSafetyResult.data.blocked_terms_truncated;
+  } else if (hasBlockedTerms || hasBlockedTermsTruncated) {
+    throw contractError(
+      "malformed_error_envelope",
+      "非 content safety error 禁止携带 blocked_terms_truncated / blocked_terms"
+    );
   }
 
   return new ApiError({
@@ -578,7 +603,8 @@ async function apiErrorFromResponse(response: Response): Promise<ApiError> {
     requestId: body.request_id,
     traceId: body.trace_id,
     ...(hasCurrent ? { current: body.current } : {}),
-    ...(blockedTerms === undefined ? {} : { blockedTerms })
+    ...(blockedTerms === undefined ? {} : { blockedTerms }),
+    ...(blockedTermsTruncated === undefined ? {} : { blockedTermsTruncated })
   });
 }
 
@@ -933,7 +959,8 @@ export async function openSse<
   }
   return {
     stream: fenceReadableStream(response.body, epochCoordinator, sessionEpoch),
-    eventSchema: endpoint.eventSchema
+    eventSchema: endpoint.eventSchema,
+    sseFramingLimits: endpoint.sseFramingLimits
   };
 }
 

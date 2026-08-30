@@ -44,10 +44,26 @@ import {
   type WithSystemTransaction,
   type WithTenantTransaction
 } from "@narrative-maestro/core";
-import { createUuidV7, type LlmMessage, type UUIDv7 } from "@narrative-maestro/shared";
+import {
+  createUuidV7,
+  type ContentSafetyBlockedTerm,
+  type ContentSafetyResult,
+  type LlmMessage,
+  type UUIDv7
+} from "@narrative-maestro/shared";
 
 import { directorTurnResultToResponse } from "../../apps/api/src/lib/wire/director-mapper.ts";
 import { projectRecordToResource } from "../../apps/api/src/lib/wire/project-mapper.ts";
+
+function blockedSafetyResult(terms: readonly ContentSafetyBlockedTerm[]): ContentSafetyResult {
+  return {
+    ok: false,
+    severity: terms.some((term) => term.severity === "critical") ? "critical" : "warning",
+    blocked_terms_count: terms.length,
+    blocked_terms_truncated: false,
+    blocked_terms: terms
+  };
+}
 
 interface Seed {
   readonly ctx: TenantContext;
@@ -734,17 +750,14 @@ describe("DirectorSideService（真 PG + Valkey）", () => {
         safetyCalls += 1;
         return Promise.resolve(
           source === "chat_input"
-            ? {
-                ok: false as const,
-                blocked_terms: [
-                  {
-                    term: "禁用词",
-                    category: "test",
-                    severity: "warning" as const,
-                    positions: [{ start: 0, end: 3 }]
-                  }
-                ]
-              }
+            ? blockedSafetyResult([
+                {
+                  term: "禁用词",
+                  category: "test",
+                  severity: "warning" as const,
+                  positions: [{ start: 0, end: 3 }]
+                }
+              ])
             : { ok: true as const, blocked_terms: [] }
         );
       }
@@ -812,12 +825,14 @@ describe("DirectorSideService（真 PG + Valkey）", () => {
       payload: {
         source: "chat_input",
         severity: "warning",
+        blocked_terms_count: 1,
+        blocked_terms_truncated: false,
         blocked_terms_summary: [
           {
             term_hash: sha256Hex("禁用词"),
             category: "test",
             severity: "warning",
-            occurrence_count: 1
+            retained_occurrence_count: 1
           }
         ]
       }
@@ -940,17 +955,14 @@ describe("DirectorSideService（真 PG + Valkey）", () => {
         safetyCalls += 1;
         return Promise.resolve(
           source === "inspiration"
-            ? {
-                ok: false as const,
-                blocked_terms: [
-                  {
-                    term: "敏感输出",
-                    category: "test",
-                    severity: "critical" as const,
-                    positions: [{ start: 0, end: 4 }]
-                  }
-                ]
-              }
+            ? blockedSafetyResult([
+                {
+                  term: "敏感输出",
+                  category: "test",
+                  severity: "critical" as const,
+                  positions: [{ start: 0, end: 4 }]
+                }
+              ])
             : { ok: true as const, blocked_terms: [] }
         );
       }

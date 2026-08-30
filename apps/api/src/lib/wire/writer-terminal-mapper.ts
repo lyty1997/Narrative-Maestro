@@ -6,6 +6,7 @@
 
 import type { WriterTerminalOutcome } from "@narrative-maestro/core";
 import {
+  ContentSafetyBlockedParamsSchema,
   WriterSseTerminalSnapshotSchema,
   type WriterErrorPayload,
   type WriterSseTerminalSnapshot
@@ -21,6 +22,7 @@ export function writerTerminalErrorPayload(
     ...(outcome.error.blockedTerms === undefined
       ? {}
       : {
+          blocked_terms_truncated: outcome.error.blockedTermsTruncated,
           blocked_terms: outcome.error.blockedTerms.map((term) => ({
             term: term.term,
             category: term.category,
@@ -92,6 +94,30 @@ export function writerTerminalSnapshotToOutcome(value: unknown): WriterTerminalO
         usageEventIds: snapshot.usage_event_ids
       };
     case "failed":
+      if (snapshot.error.error_code === "content_safety.generated_blocked") {
+        const params = ContentSafetyBlockedParamsSchema.parse(snapshot.error.params);
+        if (
+          snapshot.error.blocked_terms_truncated === undefined ||
+          snapshot.error.blocked_terms === undefined
+        ) {
+          throw new Error("Writer 内容安全终态快照缺少 remediation 字段");
+        }
+        return {
+          completionStatus: "failed",
+          taskId: snapshot.task_id,
+          chapterId: snapshot.chapter_id,
+          usageEventIds: snapshot.usage_event_ids,
+          error: {
+            errorCode: snapshot.error.error_code,
+            params: snapshot.error.params,
+            retryable: snapshot.error.retryable,
+            blockedTermsCount: params.blocked_terms_count,
+            blockedTermsSeverity: params.severity,
+            blockedTermsTruncated: snapshot.error.blocked_terms_truncated,
+            blockedTerms: snapshot.error.blocked_terms
+          }
+        };
+      }
       return {
         completionStatus: "failed",
         taskId: snapshot.task_id,

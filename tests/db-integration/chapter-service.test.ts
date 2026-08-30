@@ -1020,6 +1020,7 @@ describe("A.08 ChapterService 真 PG", () => {
     const expectedFailure = {
       error_code: "content_safety.blocked",
       params: { source: "commit", severity: "critical", blocked_terms_count: 2 },
+      blocked_terms_truncated: false,
       blocked_terms: [
         {
           term: "风险词",
@@ -1059,18 +1060,20 @@ describe("A.08 ChapterService 真 PG", () => {
     expect(await latestEventPayload(ctx, chapterId, "content_safety.blocked")).toEqual({
       source: "commit",
       severity: "critical",
+      blocked_terms_count: 2,
+      blocked_terms_truncated: false,
       blocked_terms_summary: [
         {
           term_hash: sha256Hex("风险词"),
           category: "test_critical",
           severity: "critical",
-          occurrence_count: 2
+          retained_occurrence_count: 2
         },
         {
           term_hash: sha256Hex("风险词扩展"),
           category: "test_warning",
           severity: "warning",
-          occurrence_count: 1
+          retained_occurrence_count: 1
         }
       ]
     });
@@ -2182,6 +2185,7 @@ describe("A.08 ChapterService 真 PG", () => {
     const expectedFailure = {
       error_code: "content_safety.revert_blocked", // 关键：revert 专属码（≠ publish 的 content_safety.blocked），驱动前端差异化引导
       params: { source: "commit", severity: "critical", blocked_terms_count: 1 },
+      blocked_terms_truncated: false,
       blocked_terms: [
         {
           term: "风险词",
@@ -2211,12 +2215,14 @@ describe("A.08 ChapterService 真 PG", () => {
     expect(await latestEventPayload(ctx, chapterId, "content_safety.blocked")).toEqual({
       source: "commit",
       severity: "critical",
+      blocked_terms_count: 1,
+      blocked_terms_truncated: false,
       blocked_terms_summary: [
         {
           term_hash: sha256Hex("风险词"),
           category: "test_critical",
           severity: "critical",
-          occurrence_count: 1
+          retained_occurrence_count: 1
         }
       ]
     });

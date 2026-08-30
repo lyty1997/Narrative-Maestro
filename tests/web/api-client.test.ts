@@ -7,6 +7,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
+import { WRITER_SSE_FRAMING_LIMITS } from "@narrative-maestro/shared";
+
 import {
   ApiClientContractError,
   ApiError,
@@ -102,6 +104,7 @@ function contentSafetyErrorEnvelope(
     JSON.stringify({
       error_code: errorCode,
       params: { source: "commit", severity: "warning", blocked_terms_count: 1 },
+      blocked_terms_truncated: false,
       blocked_terms: BLOCKED_TERMS,
       request_id: REQUEST_ID,
       trace_id: TRACE_ID
@@ -587,7 +590,37 @@ describe("requestJson", () => {
     expect(error).toMatchObject({
       errorCode: "content_safety.blocked",
       params: { source: "commit", severity: "warning", blocked_terms_count: 1 },
-      blockedTerms: BLOCKED_TERMS
+      blockedTerms: BLOCKED_TERMS,
+      blockedTermsTruncated: false
+    });
+  });
+
+  it("截断 content-safety 快照保留真实 count/severity 与 truncated 标记", async () => {
+    stubFetch(
+      () =>
+        new Response(
+          JSON.stringify({
+            error_code: "content_safety.blocked",
+            params: { source: "commit", severity: "critical", blocked_terms_count: 2 },
+            blocked_terms_truncated: true,
+            blocked_terms: BLOCKED_TERMS,
+            request_id: REQUEST_ID,
+            trace_id: TRACE_ID
+          }),
+          { status: 422, headers: { "content-type": "application/json" } }
+        )
+    );
+
+    const error = await requestJson(createGetEndpoint(), {
+      input: {},
+      context: { traceId: TRACE_ID }
+    }).catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error).toMatchObject({
+      params: { severity: "critical", blocked_terms_count: 2 },
+      blockedTerms: BLOCKED_TERMS,
+      blockedTermsTruncated: true
     });
   });
 
@@ -606,9 +639,20 @@ describe("requestJson", () => {
       body: {
         error_code: "content_safety.blocked",
         params: { source: "commit", severity: "warning", blocked_terms_count: 1 },
+        blocked_terms_truncated: false,
         blocked_terms: [
           { term: "违禁词", severity: "warning", category: "policy", positions: [{ start: 5, end: 5 }] }
         ],
+        request_id: REQUEST_ID,
+        trace_id: TRACE_ID
+      }
+    },
+    {
+      name: "安全错误缺 blocked_terms_truncated",
+      body: {
+        error_code: "content_safety.blocked",
+        params: { source: "commit", severity: "warning", blocked_terms_count: 1 },
+        blocked_terms: BLOCKED_TERMS,
         request_id: REQUEST_ID,
         trace_id: TRACE_ID
       }
@@ -618,6 +662,7 @@ describe("requestJson", () => {
       body: {
         error_code: "project.not_found",
         params: {},
+        blocked_terms_truncated: false,
         blocked_terms: BLOCKED_TERMS,
         request_id: REQUEST_ID,
         trace_id: TRACE_ID
@@ -706,6 +751,7 @@ describe("openSse", () => {
       requestSchema,
       body: (request) => request.body,
       eventSchema: EVENT_SCHEMA,
+      sseFramingLimits: WRITER_SSE_FRAMING_LIMITS,
       policy: { csrf: "required", idempotency: "required", response: "sse" }
     });
 
@@ -718,6 +764,7 @@ describe("openSse", () => {
     });
 
     expect(result.eventSchema).toBe(EVENT_SCHEMA);
+    expect(result.sseFramingLimits).toBe(WRITER_SSE_FRAMING_LIMITS);
     expect(await new Response(result.stream).text()).toBe('data: {"type":"progress"}\n\n');
     expect(calls).toHaveLength(2);
     const streamCall = calls[1];
@@ -733,6 +780,7 @@ describe("openSse", () => {
       path: () => "/api/test-stream",
       requestSchema: EMPTY_REQUEST_SCHEMA,
       eventSchema: EVENT_SCHEMA,
+      sseFramingLimits: WRITER_SSE_FRAMING_LIMITS,
       policy: { csrf: "none", idempotency: "forbidden", response: "sse" }
     });
 
@@ -743,7 +791,8 @@ describe("openSse", () => {
     expect(error).toBeInstanceOf(ApiError);
     expect(error).toMatchObject({
       errorCode: "content_safety.revert_blocked",
-      blockedTerms: BLOCKED_TERMS
+      blockedTerms: BLOCKED_TERMS,
+      blockedTermsTruncated: false
     });
   });
 
@@ -755,6 +804,7 @@ describe("openSse", () => {
       path: () => "/api/test-stream",
       requestSchema: EMPTY_REQUEST_SCHEMA,
       eventSchema: EVENT_SCHEMA,
+      sseFramingLimits: WRITER_SSE_FRAMING_LIMITS,
       policy: { csrf: "none", idempotency: "forbidden", response: "sse" }
     });
     const request = openSse(endpoint, { input: {}, context: { traceId: TRACE_ID } });
@@ -778,6 +828,7 @@ describe("openSse", () => {
       path: () => "/api/test-stream",
       requestSchema: EMPTY_REQUEST_SCHEMA,
       eventSchema: EVENT_SCHEMA,
+      sseFramingLimits: WRITER_SSE_FRAMING_LIMITS,
       policy: { csrf: "none", idempotency: "forbidden", response: "sse" }
     });
     const result = await openSse(endpoint, { input: {}, context: { traceId: TRACE_ID } });
@@ -800,6 +851,7 @@ describe("openSse", () => {
       path: () => "/api/test-stream",
       requestSchema: EMPTY_REQUEST_SCHEMA,
       eventSchema: EVENT_SCHEMA,
+      sseFramingLimits: WRITER_SSE_FRAMING_LIMITS,
       policy: { csrf: "none", idempotency: "forbidden", response: "sse" }
     });
     const result = await openSse(endpoint, { input: {}, context: { traceId: TRACE_ID } });
@@ -834,6 +886,7 @@ describe("openSse", () => {
       path: () => "/api/test-stream",
       requestSchema: EMPTY_REQUEST_SCHEMA,
       eventSchema: EVENT_SCHEMA,
+      sseFramingLimits: WRITER_SSE_FRAMING_LIMITS,
       policy: { csrf: "none", idempotency: "forbidden", response: "sse" }
     });
 
@@ -848,6 +901,7 @@ describe("openSse", () => {
       path: () => "/api/test-stream",
       requestSchema: EMPTY_REQUEST_SCHEMA,
       eventSchema: EVENT_SCHEMA,
+      sseFramingLimits: WRITER_SSE_FRAMING_LIMITS,
       policy: { csrf: "none", idempotency: "forbidden", response: "sse" }
     });
     stubFetch(() => successEnvelope({ value: "not-stream" }));
@@ -882,6 +936,7 @@ describe("endpoint policy fail loud", () => {
       requestSchema: EMPTY_REQUEST_SCHEMA,
       responseSchema: VALUE_SCHEMA,
       eventSchema: EVENT_SCHEMA,
+      sseFramingLimits: WRITER_SSE_FRAMING_LIMITS,
       policy: { csrf: "required", idempotency: "forbidden", response: "json" }
     } as unknown as JsonEndpointDefinition<
       typeof EMPTY_REQUEST_SCHEMA,
@@ -889,6 +944,16 @@ describe("endpoint policy fail loud", () => {
       { csrf: "required"; idempotency: "forbidden"; response: "json" }
     >;
     expect(() => defineEndpoint(invalid)).toThrow(ApiClientContractError);
+
+    const invalidLimits = {
+      method: "GET",
+      path: () => "/api/v1/probe-stream",
+      requestSchema: EMPTY_REQUEST_SCHEMA,
+      eventSchema: EVENT_SCHEMA,
+      sseFramingLimits: { maxLineBytes: 0, maxEventDataBytes: 1, maxDataLines: 1 },
+      policy: { csrf: "none", idempotency: "forbidden", response: "sse" }
+    } as unknown as SseEndpointDefinition<typeof EMPTY_REQUEST_SCHEMA, typeof EVENT_SCHEMA>;
+    expect(() => defineEndpoint(invalidLimits)).toThrow(ApiClientContractError);
   });
 
   it.each([
@@ -986,6 +1051,7 @@ describe("endpoint policy fail loud", () => {
       path: () => "/api/test-stream",
       requestSchema: EMPTY_REQUEST_SCHEMA,
       eventSchema: EVENT_SCHEMA,
+      sseFramingLimits: WRITER_SSE_FRAMING_LIMITS,
       policy: { csrf: "none", idempotency: "forbidden", response: "sse" }
     });
     const forgedJsonEndpoint = sseEndpoint as unknown as JsonEndpointDefinition<

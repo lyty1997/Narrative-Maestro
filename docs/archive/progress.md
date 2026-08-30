@@ -4950,3 +4950,57 @@ body stream 抛 TypeError 时只有一次 fetch；abort 的 TypeError reason 原
 首次按已知 ENV-12 在 sandbox 的 `check:nul` 遇到 `spawnSync git EPERM`，随后在授权环境原命令全绿：64 files passed、1 skipped，
 708 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint 均通过。Next 16.3.2 production build 成功静态 prerender；本轮修复
 尚未提交或推送。
+
+### 2026-08-30 | #170 SSE byte framing 与 typed event parser 本地闭环
+
+**实现边界**：新增 `apps/web/src/api/sse.ts` 的纯 `parseSse(byteStream, endpointSchema, { signal })` 异步迭代器；以 fatal
+`TextDecoder` 增量拼接跨 byte 的 UTF-8、LF/CRLF/CR 行与多行 `data:` event，忽略 comment/heartbeat，只在空行后把完整 JSON
+交给 endpoint zod schema 并逐个产出 typed event。非法 UTF-8、data-only 契约外 field、损坏 JSON、schema 不匹配与缺少尾部空行
+分别以稳定 `SseParserError.reason` fail loud；正常 EOF 只结束迭代，不推导 Writer success/failure，也不解释 sequence、usage、
+terminal、preview、retry 或 cache。
+
+**schema 漂移收口**：既有 `WriterSseChunkSchema` 的 event envelope 与 content/thinking/progress/usage/done payload 使用了 zod
+默认 strip，和已冻结的“unknown type/field 拒绝”契约不一致。现将这些 object 分支统一改为 `.strict()`；error payload 原本已 strict，
+服务端 mapper/emitter 继续只生成已声明字段。该变更只落实既有 wire 闭集，不新增 event、字段或错误码。这是早期入站 DTO
+“裸 `z.object()` 静默 strip”问题的概念复发：旧结论只留在历史进度，未进入检索索引，后建 SSE schema 因而再次遗漏；现新增
+`known-issues` WEB-04，要求闭集 wire 的 envelope 与每层嵌套 object 都 strict，并固定未知顶层/嵌套字段反例。
+
+**资源生命周期与独立证据**：parser 独占 reader；正常 done、source error、schema/framing error、consumer 提前结束及 AbortSignal
+均移除 listener、等待 source cancel settle 后释放 lock，cancel 次生失败不覆盖既有主错误。17 项定向测试以逐 byte fixture 覆盖六类
+Writer chunk、中文多字节拆分、三种换行、连续 event、heartbeat、未知 type/envelope/payload、malformed/truncated 输入，以及 pending
+read abort 与同 buffer 迟到 event 竞态；源码负断言证明 parser 只注入 schema，不 import Writer reducer、QueryClient、router 或 store。
+连同 Web transport、服务端 mapper 与 Writer generate SSE 回归共 4 files / 67 tests 全绿。完整 `pnpm verify` 首次按已知 ENV-12
+在 sandbox 的 `check:nul` 遇到 `spawnSync git EPERM`，随后在授权环境原命令全绿：65 files passed、1 skipped，725 tests passed、
+1 skipped，docs/NUL/Prettier/TypeScript/ESLint 均通过；Next 16.3.2 production build 成功静态 prerender。提交、PR 与目标分支 CI
+仍待用户明确授权。
+
+### 2026-08-30 | #170 review：SSE owner、byte framing 与 remediation 聚合上限根因修复
+
+**真实性与历史复发**：复核确认两条 review 都是真缺陷。async generator 停在 `yield` 后若 consumer 永不再调用 `next/return`，
+原实现只发 `reader.cancel()`、把唯一 `releaseLock()` 留在不会再执行的 `finally`，因此 cancel settle 后仍永久持锁；未终止 line 与
+缺空行 event 则分别让 `pending / dataLines` 无界增长，且每个 chunk 从索引 0 重扫形成 O(n²)。两处具体 Web 代码都由
+`81c08c6` 首次引入，不是同一行反复回归，但都是已知不变量的概念复发：`95a13fe` 的 transport stream 已正确采用 cancel-settle 后
+幂等 release，`63f4098` 的 provider parser 已有 line/event/count 上限，`1585432` 也曾为 content-safety 单 term positions 加 cap；
+这些结论没有形成跨 parser/聚合 payload 的统一 primitive 与反例矩阵。现新增工程规则及 `WEB-05 / API-03` 检索项。
+
+**用户确认后的设计纠偏**：最初照搬 provider 的 1 MiB Web 上限会拒绝 schema-valid 的大 `blocked_terms`，而把 Writer 单帧放宽到
+64 MiB 又会把过宽 DTO 固化成浏览器/server 数百 MiB 峰值。用户确认改为先约束 remediation 聚合：最多 256 个 term、全局 4,096
+个 positions、单 term 100；扫描仍统计全部真实 term count 与最高 severity，任一 term/position 未进入快照即冻结
+`blocked_terms_truncated=true`。HTTP、Writer SSE、PG/Valkey 幂等 replay、Domain/App/ApiError 与脱敏 EventStore 审计共同保留该标记；
+审计 summary 明确只写 retained occurrence count，不能冒充真实总数。Writer error params 同步限制为 16 项、key 64 字符、string value
+512 字符，由此服务端 emitter 与浏览器 endpoint 可同源采用 1 MiB UTF-8 event data、`+6 bytes` 单行和 4,096 data lines 上限。
+真相源已同步 content-safety、M1 API、前端 transport、EventStore、UoW replay 与 publish/revert 设计。
+
+**根因级实现**：新增 shared `BoundedSseLineFramer`，直接扫描 CR/LF bytes，以几何增长且硬封顶的 buffer 跨 chunk 拼行，只在完整
+line 后 fatal UTF-8 decode；Web/provider 不再完整 decode 巨型 source chunk、不重复扫描前缀或积累百万 string fragments。两端分别
+拥有 event/EOF 语义但复用同一 line primitive；真实单行 `data: JSON` 的 prefix 不再挤占 event data 预算。Web SSE endpoint definition
+必须冻结 limits，`openSse()` 连同 stream/schema 交付 parser；Writer emitter 在发送前用同一 shared 上限复核 UTF-8 bytes。reader
+retirement 以 memoized promise + idempotent listener/release owner 收口，abort 即使发生在 yield 后且 consumer abandon，也会自主执行
+cancel → await settle → release；cancel failure、随后 resume/return 与同 buffer malformed tail 均不覆盖既有主错误或重复关闭。
+
+**证据与边界**：定向 10 files / 262 tests 覆盖每 byte CR/LF/CRLF、BOM/非法 UTF-8、巨型单 chunk、line/event/data-lines exact/`+1`、
+最大有界安全快照、真实 count/severity 截断、HTTP/SSE marker、yield abandon、cancel reject、abort→return 与 malformed tail 优先级。
+完整 `pnpm verify` 在授权环境全绿：67 files passed、1 skipped，754 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint
+全部通过；`pnpm test:db` 的真实 PostgreSQL/Gitea/Valkey 20 files / 300 tests 全绿；API typecheck 与 Next 16.3.2 production build 成功。
+沙箱内首次 `pnpm test` 只命中已知 spawnSync/listen EPERM，随后未跳项重跑完整门禁。parser 仍不理解 Writer reducer/cache/UI；
+截断提示的实际页面渲染归后续消费 feature。本轮尚未 commit/push。

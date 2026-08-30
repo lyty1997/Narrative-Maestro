@@ -140,14 +140,21 @@ definition 并封装 typed wrapper；组件 / page 不能直接调用通用 clie
 组件和 feature hook 不直接调用 `fetch`。`src/api/client.ts` 提供 `defineEndpoint()`、`requestJson()` 与 `openSse()`；endpoint
 definition 与对应 typed wrapper 放在消费它的 feature `api.ts`，不建立一个由 M1.C.02 预先枚举所有业务接口的中央注册表。
 
-每个 endpoint definition 同时固定 method、path builder、请求 schema、JSON response / SSE event schema 与下列策略；策略不能从
-HTTP method 推断：
+每个 endpoint definition 同时固定 method、path builder、请求 schema、JSON response / SSE event schema 与下列策略；SSE endpoint
+还必须固定 `sseFramingLimits { maxLineBytes, maxEventDataBytes, maxDataLines }`，由 `openSse()` 连同 stream/schema 原样交给 parser。
+策略和 limits 都不能从 HTTP method、schema 或调用现场猜测：
 
 ```typescript
 interface EndpointPolicy {
   csrf: "required" | "none";
   idempotency: "required" | "forbidden";
   response: "json" | "sse";
+}
+
+interface SseFramingLimits {
+  maxLineBytes: number;
+  maxEventDataBytes: number;
+  maxDataLines: number;
 }
 
 interface RequestContext {
@@ -236,12 +243,14 @@ interface ApiError extends Error {
   traceId: string;
   current?: unknown;
   blockedTerms?: readonly ContentSafetyBlockedTerm[];
+  blockedTermsTruncated?: boolean;
 }
 ```
 
 页面层只按 `errorCode` 查 `src/api/errors.ts` 的 zh-CN 常量；API 层、data hook 和 service hook 不拼用户可见中文。
-`blockedTerms` 只在 `content_safety.blocked / content_safety.revert_blocked` 存在，必须取专用 shared schema 校验后的
-`blocked_terms`，供编辑器高亮与定位；不得塞回只允许标量的 `params`，也不得在校验后丢弃。
+`blockedTerms / blockedTermsTruncated` 只在 `content_safety.blocked / content_safety.revert_blocked` 成对存在，必须取专用 shared schema
+校验后的 `blocked_terms / blocked_terms_truncated`，供编辑器高亮、定位并提示“仅展示首批结果”；不得塞回只允许标量的 `params`，
+也不得在校验后丢弃。真实 `blocked_terms_count / severity` 继续从已校验 params 读取。
 
 ---
 
@@ -416,7 +425,10 @@ Writer generate 是 `POST` 并要求 `Accept: text/event-stream`、CSRF、Idempo
 - 从 `openSse()` 的成功 byte stream 做增量 UTF-8 decode，正确拼接跨 buffer 的行和 event。
 - 逐行解析 `data: {...}`，忽略 comment / heartbeat，并用 endpoint event schema（M1 Writer 使用 shared SSE schema）把 JSON 收窄成
   typed chunk。
-- malformed framing、JSON、unknown event type 或不完整的尾部 event fail loud；abort / reader close 时移除 listener 并释放 reader。
+- 用 shared byte-level line framer 单遍处理输入，按 endpoint limits 在复制 / decode 前限制 line bytes，并在聚合 data 前限制 event bytes
+  与 data line 数；超限归 `malformed_framing`。不得先完整 decode 巨型 source chunk、反复扫描已接受前缀或累积百万碎片对象。
+- malformed framing、JSON、unknown event type 或不完整的尾部 event fail loud；async generator 即使停在 `yield` 且 consumer 不再
+  `next()/return()`，abort owner 也必须独立完成 listener removal 与 `cancel → await settle → release reader`。
 
 它不理解 Writer UI state，不做 `sequence` / `usage_event_id` 去重，不更新 React Query，也不决定 retry / reconnect。
 
@@ -733,8 +745,9 @@ M1.C.* 完成时至少覆盖：
   不碰撞，省略/undefined 规范等价，cursor 只在 pageParams，filter change 重置 null，prefix invalidation 命中同项目全部变体且不
   命中其它项目；Chapter detail false/true 两种 key 不碰撞，chapterRoot 同时命中二者且 metadata refetch 不清正文；
   query 网络错误最多 retry 1 次，mutation retry 关闭，draft 不持久化。
-- SSE parser 单测：跨 byte framing、comment/heartbeat、所有 typed chunk、malformed JSON/schema、truncated event、abort 与 reader/listener
-  收敛；不得断言任何 Writer 状态或 query invalidation。
+- SSE parser 单测：跨 byte framing、comment/heartbeat、所有 typed chunk、malformed JSON/schema、truncated event、byte limits exact/`+1`、
+  单个巨型 source chunk、合法截断 content-safety payload、abort 后 abandon/cancel failure 与 reader/listener 收敛；不得断言任何 Writer
+  状态或 query invalidation。
 - Writer reducer 单测：sequence 去重、gap/desynced、usage_event_id 去重、多 attempt usage、error + done、terminal 后迟到 chunk、
   terminal-only success replay、本地 abort 与 partial/durable effect 边界。
 - Writer 动作/身份测试：BACKLOG、REVISING、paused、streaming 与四个非生成状态的按钮矩阵；未知结果只复用原 key，明确
