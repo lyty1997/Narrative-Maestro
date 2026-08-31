@@ -27,7 +27,7 @@ GitHub：https://github.com/lyty1997
 | Git / CI | 分支、commit、push、PR、CI | [`git-workflow.md`](rules/git-workflow.md) |
 | Issue | 新模块、跨层契约、复杂任务拆解或按依赖批量推进 | [`issue-workflow.md`](rules/issue-workflow.md) |
 | 语言与注释 | 技术解释、文档、关键代码注释 | [`language.md`](rules/language.md) |
-| Markdown 图 | 新增、修改或诊断文档图 | [`markdown-diagrams.md`](rules/markdown-diagrams.md) + [`markdown-plantuml`](skills/markdown-plantuml/SKILL.md) |
+| Markdown 图 | 新增、修改或诊断文档图 | [`markdown-diagrams.md`](rules/markdown-diagrams.md) + 按选型加载 [`markdown-plantuml`](skills/markdown-plantuml/SKILL.md) 或 [Archify](../.claude/skills/archify/SKILL.md) |
 | 失败处理 | 命令、工具、权限、网络或测试失败 | [`tool-failure.md`](rules/tool-failure.md) |
 | 已知问题 | 错误现象命中既有坑点 | 按关键词检索 [`known-issues.md`](known-issues.md) |
 

@@ -1,0 +1,188 @@
+{
+  "schema_version": 2,
+  "diagram_type": "workflow",
+  "meta": {
+    "title": "导入与语义重建流程",
+    "locale": "zh-CN",
+    "quality_profile": "showcase",
+    "views": [
+      {
+        "id": "external-import",
+        "label": "外部素材迁移",
+        "focus": ["onboarding", "source", "manual_mark", "parse", "rebuild", "report_gate"],
+        "note": "外部 Word、Markdown 与纯文本先由用户标注类型，再进入语义重建。"
+      },
+      {
+        "id": "platform-package",
+        "label": "平台数据包",
+        "focus": ["onboarding", "source", "package_restore", "rebuild", "report_gate"],
+        "note": "平台数据包用 meta head 识别并按既有结构恢复。"
+      }
+    ]
+  },
+  "lanes": [
+    {
+      "id": "user",
+      "label": "用户"
+    },
+    {
+      "id": "import_service",
+      "label": "Import Service"
+    },
+    {
+      "id": "director",
+      "label": "Director / 语义分析"
+    }
+  ],
+  "phases": [
+    {
+      "id": "intake",
+      "label": "来源识别",
+      "fromCol": 0,
+      "toCol": 2
+    },
+    {
+      "id": "reconstruction",
+      "label": "解析与重建",
+      "fromCol": 3,
+      "toCol": 4,
+      "variant": "emphasis"
+    },
+    {
+      "id": "decision",
+      "label": "确认与推进",
+      "fromCol": 5,
+      "toCol": 5,
+      "variant": "security"
+    }
+  ],
+  "mainPath": ["onboarding", "source", "manual_mark", "parse", "rebuild", "report_gate"],
+  "nodes": [
+    {
+      "id": "onboarding",
+      "lane": "user",
+      "col": 0,
+      "type": "frontend",
+      "label": "进入 ONBOARDING",
+      "sublabel": "选择并提交素材",
+      "width": 150
+    },
+    {
+      "id": "source",
+      "lane": "import_service",
+      "col": 1,
+      "type": "backend",
+      "label": "识别素材来源",
+      "sublabel": "平台数据包或外部素材",
+      "width": 150
+    },
+    {
+      "id": "manual_mark",
+      "lane": "user",
+      "col": 2,
+      "type": "frontend",
+      "label": "手动标注类型",
+      "sublabel": "大纲、正文、设定、草稿",
+      "width": 160
+    },
+    {
+      "id": "package_restore",
+      "lane": "import_service",
+      "col": 2,
+      "type": "backend",
+      "label": "读取 meta head",
+      "sublabel": "按结构自动恢复",
+      "width": 150
+    },
+    {
+      "id": "parse",
+      "lane": "import_service",
+      "col": 3,
+      "type": "backend",
+      "label": "解析与预处理",
+      "sublabel": "规范化可分析输入",
+      "width": 150
+    },
+    {
+      "id": "rebuild",
+      "lane": "director",
+      "col": 4,
+      "type": "backend",
+      "label": "高强度语义重建",
+      "sublabel": "实体、情节、卷纲与世界规则",
+      "width": 176
+    },
+    {
+      "id": "report_gate",
+      "lane": "user",
+      "col": 5,
+      "type": "security",
+      "label": "分析报告 + 用户确认",
+      "sublabel": "门槛评估后决定推进方式",
+      "width": 184
+    }
+  ],
+  "edges": [
+    {
+      "id": "start_source",
+      "from": "onboarding",
+      "to": "source",
+      "variant": "emphasis"
+    },
+    {
+      "id": "external_path",
+      "from": "source",
+      "to": "manual_mark",
+      "label": "外部迁移素材"
+    },
+    {
+      "id": "package_path",
+      "from": "source",
+      "to": "package_restore",
+      "label": "平台数据包",
+      "variant": "dashed",
+      "role": "branch"
+    },
+    {
+      "id": "manual_parse",
+      "from": "manual_mark",
+      "to": "parse"
+    },
+    {
+      "id": "parse_rebuild",
+      "from": "parse",
+      "to": "rebuild",
+      "variant": "emphasis"
+    },
+    {
+      "id": "restore_rebuild",
+      "from": "package_restore",
+      "to": "rebuild",
+      "label": "恢复结构后重建语义",
+      "variant": "dashed"
+    },
+    {
+      "id": "rebuild_report",
+      "from": "rebuild",
+      "to": "report_gate",
+      "label": "识别、缺失、风险与建议阶段",
+      "variant": "emphasis"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "violet",
+      "title": "重建范围",
+      "items": ["人物、势力、地点、物品；plotline、plot_event 与伏笔", "大纲骨架、卷结构、世界规则与力量体系"]
+    },
+    {
+      "dot": "amber",
+      "title": "门槛后的三种结果",
+      "items": [
+        "达到且 auto_advance=true：跳过阶段确认，进入建议阶段",
+        "达到但开关关闭：进入建议阶段的常规引导路径",
+        "未达到：只进入分析 / 建议模式，不进入生产流"
+      ]
+    }
+  ]
+}

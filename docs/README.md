@@ -50,8 +50,14 @@ docs/
 │   ├── quota-billing.md                   计量与限额
 │   ├── git-governance.md                  Gitea 治理
 │   ├── i18n-and-error-codes.md            i18n + 全栈错误码契约
+│   ├── document-diagram-system.md          Archify + PlantUML 文档插图系统
 │   ├── deployment-and-operations.md       运维与部署（拓扑/2G 调优/备份/健康探针）
 │   └── security-boundary.md               安全边界（认证/限流/会话/威胁模型）
+│
+├── contracts/                             文档工程机器契约
+│   └── archify.json                       Archify 固定版本、入口与目录摘要
+├── diagrams/                              Archify Typed JSON + HTML + PNG 三联产物
+│   └── README.md                          图表目录落位说明
 │
 ├── archive/                               历史归档（不主动维护，只追加）
 │   ├── design-discussions.md
@@ -93,6 +99,8 @@ docs/
 | Token 计费粒度 / 4 类配额 / 内测期占位 | `cross-cutting/quota-billing.md` |
 | Gitea lifecycle / commit 规约 / 备份 | `cross-cutting/git-governance.md` |
 | i18n 类型驱动 / 错误码契约 | `cross-cutting/i18n-and-error-codes.md` |
+| Archify / PlantUML 选型 / 文档插图产物与验收 | `cross-cutting/document-diagram-system.md` |
+| Archify 图表源与生成物放在哪里 | `diagrams/README.md` |
 | 部署拓扑 / 2G 调优 / Caddy TLS / COS 备份 / 健康探针 | `cross-cutting/deployment-and-operations.md` |
 | 认证准入 / HTTP 限流 / 会话安全 / 威胁模型 / 网络暴露 | `cross-cutting/security-boundary.md` |
 | 历史讨论 / 已发生进度 | `archive/` |

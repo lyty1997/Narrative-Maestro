@@ -5072,3 +5072,19 @@ access-bomb、旧 tail identity 与 content/thinking 各 16k 交错长流保序/
 完整 `pnpm verify` 首次按已知 `ENV-12` 在 sandbox 的 `check:nul` 命中 `spawnSync git EPERM`，随后在授权环境原命令未跳项全绿：
 69 files passed、1 skipped，792 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint 全部通过；Next 16.3.2 Web production
 build 成功完成静态 prerender。本轮未 commit/push。
+
+### 2026-08-31 | Archify + PlantUML 文档图表双轨集成
+
+**设计与边界**：参考 `project-scaffold` 引入 Archify，但不照搬其“替换 PlantUML”决策。新增文档图表真相源，固定两者按交付形态分工：PlantUML 继续承担 Markdown 内联、文本 diff 友好的组件/时序/活动/状态/ERD/泳道图；Archify 承担需要 GitHub canonical PNG、浏览器交互和演示级视觉的 architecture/workflow/sequence/dataflow/lifecycle 图。同一插图只允许一种可编辑源码，现有 15 张 PlantUML 不迁移；本次不改变产品范围、运行时架构、接口、状态机、数据模型或错误码。
+
+**集成实现**：将 MIT 许可 Archify `v2.16.0`（commit `c826e6c3a7abad19c0f3cd1ca57207d54b1ad8de`）以审核后的运行时子集固定到 `.claude/skills/archify/`，保留无 Google Fonts、禁自动更新检查、PlantUML coexistence、Viewer-native 文档 PNG 与 runtime-only package metadata 五项本地边界；`docs/contracts/archify.json` 固定上游身份、Claude/Codex 双入口和 vendored tree SHA-256，`.gitattributes` 防跨平台换行改写。新增 `archify:doctor`、`check:diagrams`、`gen:diagrams`、`review:diagrams`，其中联合门禁校验 Skill 入口/离线摘要、Archify 三联产物与 HTML 新鲜度，并逐张编译 PlantUML；CI 独立 job 固定 PlantUML 1.2026.1、jar SHA-256 与 setup-java commit。
+
+**根因修正与证据**：PlantUML 1.2026.1 已用 `--stop-on-error --svg` 取代旧 `-failfast2 -tsvg`；Node `spawnSync` stdin pipe 在本机出现“已产出 SVG 但进程不退出”的 ETIMEDOUT，因此门禁改为每图抽取到独立临时 `.puml`、文件编译、验证非空 SVG，并在 `finally` 清理。Skill Creator 的 canonical/bridge `quick_validate` 均通过；`archify:doctor` 全项通过。临时 workflow smoke 为 showcase 9/9、0 error、0 warning，四档包含性 `status=pass`（自动回执仍诚实保留 `visualReview=pending`），Viewer-native PNG 为 4384×2736、×4、`canonical=true`。联合门禁为 0 个仓库 Archify 源（当前只完成工具集成）+ 15 个 PlantUML block 全部通过；非法 Archify type 与损坏 PlantUML 反例均被拒绝。完整 `pnpm verify` 在授权环境全绿：69 files passed、1 skipped，792 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint 全部通过。本机无 PowerShell，未直接执行 Windows 专用 `.ps1`，但同一新 CLI 参数已由 Node/Java 全量链验证。本轮未 commit/push，未新增运行时第三方服务、用户数据收集或遥测。
+
+### 2026-08-31 | 首批 Archify 文档插图迁移
+
+**选型与范围**：按“高层架构/跨组件流程用 Archify，精确状态机/ERD/局部时序保留 PlantUML”盘点 15 张既有图。最终把 `architecture.md` 导入语义重建、Stylist 扩展执行管线、LLM Gateway 五层兜底、生产单机部署拓扑 4 张图迁为 Archify 三联产物；项目/章节状态机、知识结构与数据 ERD、GraphBuilder/Reviewer/Writer/publish 时序继续保留 PlantUML。系统总览与安全信任边界也做了候选，但两轮修复后仍各剩 1 个 showcase 布局错误，按 Skill 上限撤回候选并保留原图，没有用手工坐标或删语义标签硬过门禁。
+
+**交付物与视觉证据**：4 份 Typed JSON 均为单一可编辑真相源，生成同名自包含 HTML 与 Viewer-native canonical PNG；Markdown 已改为 PNG 主图 + 交互 HTML + JSON 源三联引用。最终 PNG 分别为扩展管线 3812×2112、导入流程 3892×2112、五层兜底 4520×2608、部署拓扑 5200×2088，全部使用安全倍率 ×4 且 `canonical=true`。真实 Chrome 在 1440×900、1600×1000、1920×1080、2048×1320 四档无横纵溢出；人工逐张检查最小/最大视口的浅色与深色截图及 canonical PNG，确认无裁切、Viewer chrome 污染、文字溢出、错误连线或明显留白失衡，故最终 `visual_review: passed`。扩展管线初版四泳道 + 重复说明卡导致真实视口溢出，收敛为三责任泳道并删除正文已完整解释的重复卡后通过，没有缩字体或隐藏 overflow。
+
+**验证**：最终 4 张 `deliver` 均为 showcase 9/9、0 error、0 warning，specification/artifact SHA 与对应 visual-check 回执逐张一致；`pnpm check:diagrams` 为 4 个 Archify source + 11 个剩余 PlantUML block 全部通过。完整 `pnpm verify` 全绿：69 files passed、1 skipped，792 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint 全部通过。格式化后重新执行了受影响图的 validate/deliver/visual/native-export 闭环，视觉证据与格式化前逐字节相同。本轮未改变产品范围、接口、状态机、数据模型或错误码，未 commit/push。

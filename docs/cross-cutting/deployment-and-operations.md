@@ -37,41 +37,9 @@ M1 内测阶段要让后端系统能在**一台资源受限的服务器**上稳�
 
 下图是**生产阶段（B）**拓扑；内网阶段（A）差异仅在 Caddy 证书来源与对外主机名（见 §5.1）。前端为 M1 运维切片未部署项，以虚线标注。
 
-```plantuml
-@startuml
-title Narrative Maestro 单机部署拓扑（M1·生产阶段）
-skinparam componentStyle rectangle
-skinparam defaultTextAlignment center
-skinparam shadowing false
+[![Narrative Maestro 单机部署拓扑静态预览](../diagrams/m1-single-host-deployment.archify.png)](../diagrams/m1-single-host-deployment.archify.html)
 
-actor "用户浏览器" as user
-cloud "腾讯云 COS\n同地域·内网上传\nSSE-COS 加密" as cos
-
-node "轻量云服务器 2C2G / 50GB SSD / +2G swap" as host {
-  component "Caddy\n:443 唯一公网入口\n自动 TLS + 安全响应头" as caddy
-
-  package "docker-compose 内网 bridge（服务仅容器内互通）" as net {
-    component "apps/api\nHono :3002\nmem_limit 384M" as api
-    component "PostgreSQL 16 + AGE\n:5432  mem_limit 768M" as pg
-    component "Gitea (SQLite 后端)\n:3000  mem_limit 256M" as gitea
-    component "Valkey\n:6379  mem_limit 160M" as valkey
-    component "apps/web (Next.js)\nM1 运维切片未部署" as web
-  }
-
-  component "备份脚本\nsystemd timer 每日" as backup
-}
-
-user --> caddy : HTTPS 443
-caddy --> api : "handle /api/* -> :3002"
-caddy ..> web : "（未来）/ -> :3000"
-api --> pg : 双物理池 app_user/system_role
-api --> gitea : "http://gitea:3000 (容器内网)"
-api --> valkey : 限流令牌桶 / W+ 短租约 / ephemeral side transcript
-backup --> pg : pg_dump (custom)
-backup --> gitea : gitea dump
-backup ..> cos : rclone 内网上传
-@enduml
-```
+[打开交互架构图](../diagrams/m1-single-host-deployment.archify.html) · [查看 Typed JSON 图表源](../diagrams/m1-single-host-deployment.architecture.json)
 
 **要点**：① 只有 Caddy 对公网开 443，PostgreSQL/Gitea/Valkey 全在 compose 内网，宿主不映射它们的端口到公网（安全边界详见 [`security-boundary.md`](./security-boundary.md) §7）。② 后端调 Gitea 走容器内网 `http://gitea:3000`，与对外 `ROOT_URL` 解耦。③ 备份到 COS 走同地域内网，不吃公网流量包。
 

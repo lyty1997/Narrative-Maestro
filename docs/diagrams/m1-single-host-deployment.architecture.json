@@ -1,0 +1,196 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "Narrative Maestro 单机部署拓扑（M1·生产阶段）",
+    "locale": "zh-CN",
+    "quality_profile": "showcase",
+    "views": [
+      {
+        "id": "request-path",
+        "label": "公网请求路径",
+        "focus": ["user", "caddy", "api", "postgres"],
+        "note": "只有 Caddy 暴露 443，应用与数据服务留在主机内部。"
+      },
+      {
+        "id": "backup-path",
+        "label": "每日备份",
+        "focus": ["backup", "postgres", "gitea", "cos"],
+        "note": "systemd timer 导出 PostgreSQL 与 Gitea，再经同地域内网上传 COS。"
+      }
+    ]
+  },
+  "components": [
+    {
+      "id": "user",
+      "type": "external",
+      "label": "用户浏览器",
+      "sublabel": "公网客户端",
+      "pos": [30, 220],
+      "size": [140, 64]
+    },
+    {
+      "id": "caddy",
+      "type": "security",
+      "label": "Caddy",
+      "sublabel": ":443、自动 TLS、安全响应头",
+      "pos": [220, 220],
+      "size": [160, 64]
+    },
+    {
+      "id": "web",
+      "type": "frontend",
+      "label": "apps/web",
+      "sublabel": "M1 运维切片未部署",
+      "tag": "未来根路径",
+      "pos": [430, 70],
+      "size": [160, 76]
+    },
+    {
+      "id": "api",
+      "type": "backend",
+      "label": "apps/api",
+      "sublabel": "Hono :3002 · mem_limit 384M",
+      "pos": [430, 220],
+      "size": [170, 64]
+    },
+    {
+      "id": "postgres",
+      "type": "database",
+      "label": "PostgreSQL 16 + AGE",
+      "sublabel": ":5432 · mem_limit 768M",
+      "pos": [660, 70],
+      "size": [178, 64]
+    },
+    {
+      "id": "gitea",
+      "type": "database",
+      "label": "Gitea",
+      "sublabel": "SQLite · :3000 · mem_limit 256M",
+      "pos": [660, 220],
+      "size": [170, 64]
+    },
+    {
+      "id": "valkey",
+      "type": "database",
+      "label": "Valkey",
+      "sublabel": ":6379 · mem_limit 160M",
+      "pos": [660, 370],
+      "size": [160, 64]
+    },
+    {
+      "id": "backup",
+      "type": "backend",
+      "label": "备份脚本",
+      "sublabel": "systemd timer · 每日",
+      "pos": [890, 220],
+      "size": [150, 64]
+    },
+    {
+      "id": "cos",
+      "type": "cloud",
+      "label": "腾讯云 COS",
+      "sublabel": "同地域内网 · SSE-COS",
+      "pos": [1100, 220],
+      "size": [160, 64]
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "轻量云服务器 2C2G / 50GB SSD / +2G swap",
+      "wraps": ["caddy", "web", "api", "postgres", "gitea", "valkey", "backup"],
+      "pad": 30
+    },
+    {
+      "kind": "security-group",
+      "label": "docker-compose 内网 bridge",
+      "wraps": ["web", "api", "postgres", "gitea", "valkey"],
+      "pad": 18
+    }
+  ],
+  "connections": [
+    {
+      "id": "user_caddy",
+      "from": "user",
+      "to": "caddy",
+      "label": "HTTPS 443",
+      "variant": "emphasis"
+    },
+    {
+      "id": "caddy_api",
+      "from": "caddy",
+      "to": "api",
+      "label": "handle /api/* → :3002",
+      "labelDy": 49
+    },
+    {
+      "id": "caddy_web",
+      "from": "caddy",
+      "to": "web",
+      "label": "未来 / → Web",
+      "variant": "dashed"
+    },
+    {
+      "id": "api_postgres",
+      "from": "api",
+      "to": "postgres",
+      "label": "app_user / system_role"
+    },
+    {
+      "id": "api_gitea",
+      "from": "api",
+      "to": "gitea",
+      "label": "http://gitea:3000",
+      "labelDy": 56
+    },
+    {
+      "id": "api_valkey",
+      "from": "api",
+      "to": "valkey",
+      "label": "限流 / 租约 / side transcript",
+      "fromSide": "bottom",
+      "toSide": "top",
+      "route": "orthogonal-v"
+    },
+    {
+      "id": "backup_postgres",
+      "from": "backup",
+      "to": "postgres",
+      "label": "pg_dump"
+    },
+    {
+      "id": "backup_gitea",
+      "from": "backup",
+      "to": "gitea",
+      "label": "gitea dump",
+      "labelDy": 40
+    },
+    {
+      "id": "backup_cos",
+      "from": "backup",
+      "to": "cos",
+      "label": "rclone 内网上传",
+      "variant": "dashed",
+      "labelDy": 56
+    }
+  ],
+  "cards": [
+    {
+      "dot": "rose",
+      "title": "网络暴露",
+      "items": [
+        "只有 Caddy 映射公网 443；PostgreSQL、Gitea、Valkey 不映射宿主公网端口",
+        "API 调 Gitea 使用 compose 内网地址，与对外 ROOT_URL 解耦"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "2GB 内存预算",
+      "items": [
+        "容器 mem_limit 合计 1568M，宿主预留约 320M",
+        "Valkey 禁 swap；2G swap 只承接其他服务短时尖峰"
+      ]
+    }
+  ]
+}

@@ -120,31 +120,9 @@ Stylist 的能力是 `{ kind: 'modifies_text', scope: ['chapter_body'] }`——�
 
 Director 在每个扩展点处统一询问 Extension Registry："这个项目在这个扩展点启用了哪些扩展？"，按 `priority` 顺序逐个执行：
 
-```plantuml
-@startuml
-skinparam backgroundColor transparent
-start
-:进入扩展点 (如 post_draft);
-:Director 查询 ExtensionRegistry\n获取启用的扩展列表 (按 priority);
-if (列表为空?) then (是)
-  :跳过该扩展点;
-else (否)
-  while (还有扩展未执行?)
-    :取下一个扩展;
-    :Director 装配该扩展的上下文\n(含用户配置参数);
-    :执行扩展 Agent\n(独立 LLM 调用 + 用户指定模型);
-    if (执行成功且能力校验通过?) then (是)
-      :将输出作为下一个扩展的输入;
-    else (否)
-      :熔断该扩展\n写入 EventStore extension_failed 事件;
-      :走兜底——跳过本扩展继续后续;
-    endif
-  endwhile
-endif
-:扩展点结束，把最终输出送入下一个核心阶段;
-stop
-@enduml
-```
+[![扩展 Agent 执行管线静态预览](../../diagrams/extension-agent-pipeline.archify.png)](../../diagrams/extension-agent-pipeline.archify.html)
+
+[打开交互流程](../../diagrams/extension-agent-pipeline.archify.html) · [查看 Typed JSON 图表源](../../diagrams/extension-agent-pipeline.workflow.json)
 
 ### 2.7 失败处置
 

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Archify"
+  short_description: "生成并验证架构、流程/泳道、时序、数据流与生命周期交互图"
+  default_prompt: "Use $archify to create and validate an interactive diagram from the repository facts."

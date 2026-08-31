@@ -11,7 +11,7 @@ GitHub：https://github.com/lyty1997
 
 # Markdown PlantUML
 
-Use this skill for Markdown documents that need PlantUML extraction, PlantUML compilation, or rendering error checks.
+Use this skill when the user explicitly chooses PlantUML, an existing Markdown document contains fenced PlantUML, or the selected illustration needs an inline, text-diff-friendly PlantUML source. Polished standalone interactive illustrations use the project Archify workflow instead; never maintain equivalent sources in both tools.
 
 ## Core Workflow
 
@@ -51,7 +51,7 @@ If Java or PlantUML jar is missing, say that local PlantUML compilation was not 
 ## Diagram Rules
 
 - Use fenced `plantuml` blocks.
-- Prefer PlantUML for architecture, flow, sequence, state, and relationship diagrams.
+- Use PlantUML for inline architecture, flow, sequence, state, relationship, ERD, and swimlane diagrams selected by the project routing rule.
 - Do not default to swimlane diagrams. Pick the diagram type based on what the image must explain.
 - Keep directory trees as plain text when they are just directory trees.
 - After editing diagrams, compile all diagrams in the file before calling the work done.

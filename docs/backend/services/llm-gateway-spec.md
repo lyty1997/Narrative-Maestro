@@ -265,59 +265,9 @@ M1 单次 `LLMRequest` 最多 2 个物理 attempt；M3 完整策略的总重试�
 
 ### 5.1 五层兜底（按代价升序）
 
-```plantuml
-@startuml
-skinparam backgroundColor transparent
-start
+[![LLM Gateway 五层兜底链静态预览](../../diagrams/llm-five-layer-fallback.archify.png)](../../diagrams/llm-five-layer-fallback.archify.html)
 
-:LLM Request 进入 Gateway;
-
-partition "层 1：同模型同 provider 重试" {
-  :按 §4 错误分类纠错重试\n上限 5 次;
-  if (成功?) then (是)
-    :返回响应;
-    stop
-  endif
-}
-
-partition "层 2：同模型切 provider" {
-  :从备用 provider 池选下一个\n（官方 → 中转 A → 中转 B）;
-  if (成功?) then (是)
-    :返回响应;
-    stop
-  endif
-}
-
-partition "层 3：家族内降级模型" {
-  if (用户允许降级?) then (是)
-    :家族内降级阶梯\nDeepSeek reasoner→chat\nKimi 128k→32k→8k\nGLM plus→4→flash\n（不跨家族）;
-    if (成功?) then (是)
-      :返回响应\n(标注 fallback_path);
-      stop
-    endif
-  endif
-}
-
-partition "层 4：任务切片" {
-  if (任务可切片?) then (是)
-    :Orchestrator 介入：\n长章节分段 / 多维拆单维 / 大 patch 拆小;
-    if (切片调用全部成功?) then (是)
-      :合并结果返回;
-      stop
-    endif
-  endif
-}
-
-partition "层 5：持久化失败 + 用户介入" {
-  :任务进入 BLOCKED 状态;
-  :EventStore 写 llm_call_blocked 事件;
-  :前端弹用户介入对话框\n切 BYOK / 换模型 / 跳过本次 / 离线模式;
-  :等待用户决策;
-}
-
-stop
-@enduml
-```
+[打开交互流程](../../diagrams/llm-five-layer-fallback.archify.html) · [查看 Typed JSON 图表源](../../diagrams/llm-five-layer-fallback.workflow.json)
 
 ### 5.2 各层细节
 

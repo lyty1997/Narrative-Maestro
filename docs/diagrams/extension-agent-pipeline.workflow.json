@@ -1,0 +1,206 @@
+{
+  "schema_version": 2,
+  "diagram_type": "workflow",
+  "meta": {
+    "title": "扩展 Agent 执行管线",
+    "locale": "zh-CN",
+    "quality_profile": "showcase",
+    "views": [
+      {
+        "id": "enabled-path",
+        "label": "启用扩展",
+        "focus": ["enter", "query", "list", "assemble", "execute", "finish"],
+        "note": "Director 按 priority 串行装配并执行项目启用的扩展。"
+      },
+      {
+        "id": "failure-path",
+        "label": "失败降级",
+        "focus": ["execute", "failed", "finish"],
+        "note": "失败扩展被熔断并留审计事件，主流程继续。"
+      }
+    ]
+  },
+  "lanes": [
+    {
+      "id": "director",
+      "label": "Director"
+    },
+    {
+      "id": "registry",
+      "label": "Extension Registry / EventStore"
+    },
+    {
+      "id": "extension",
+      "label": "扩展 Agent"
+    }
+  ],
+  "phases": [
+    {
+      "id": "discover",
+      "label": "发现",
+      "fromCol": 0,
+      "toCol": 2
+    },
+    {
+      "id": "invoke",
+      "label": "装配与执行",
+      "fromCol": 3,
+      "toCol": 4,
+      "variant": "emphasis"
+    },
+    {
+      "id": "handoff",
+      "label": "继续主流程",
+      "fromCol": 5,
+      "toCol": 5
+    }
+  ],
+  "mainPath": ["enter", "query", "list", "assemble", "execute", "finish"],
+  "semanticChecks": {
+    "allowedRoots": ["enter"],
+    "allowedTerminals": ["finish"],
+    "requiredPaths": [
+      {
+        "from": "enter",
+        "to": "finish"
+      }
+    ]
+  },
+  "nodes": [
+    {
+      "id": "enter",
+      "lane": "director",
+      "col": 0,
+      "type": "backend",
+      "label": "进入扩展点",
+      "sublabel": "例如 post_draft",
+      "width": 140
+    },
+    {
+      "id": "query",
+      "lane": "director",
+      "col": 1,
+      "type": "backend",
+      "label": "查询项目配置",
+      "sublabel": "按扩展点取启用列表",
+      "width": 150
+    },
+    {
+      "id": "list",
+      "lane": "registry",
+      "col": 2,
+      "type": "messagebus",
+      "label": "返回扩展列表",
+      "sublabel": "按 priority 排序",
+      "width": 150
+    },
+    {
+      "id": "skip",
+      "lane": "director",
+      "col": 3,
+      "type": "backend",
+      "label": "跳过扩展点",
+      "sublabel": "列表为空",
+      "width": 132
+    },
+    {
+      "id": "assemble",
+      "lane": "director",
+      "col": 4,
+      "type": "backend",
+      "label": "装配扩展上下文",
+      "sublabel": "含用户配置参数",
+      "width": 150
+    },
+    {
+      "id": "execute",
+      "lane": "extension",
+      "col": 4,
+      "type": "cloud",
+      "label": "执行扩展 Agent",
+      "sublabel": "独立 LLM + 用户指定模型",
+      "width": 164
+    },
+    {
+      "id": "failed",
+      "lane": "registry",
+      "col": 5,
+      "type": "security",
+      "label": "熔断并写事件",
+      "sublabel": "extension_failed",
+      "width": 150
+    },
+    {
+      "id": "finish",
+      "lane": "director",
+      "col": 5,
+      "type": "backend",
+      "label": "输出到核心阶段",
+      "sublabel": "串接下一扩展或结束",
+      "width": 158
+    }
+  ],
+  "edges": [
+    {
+      "id": "enter_query",
+      "from": "enter",
+      "to": "query"
+    },
+    {
+      "id": "query_list",
+      "from": "query",
+      "to": "list",
+      "label": "extension point"
+    },
+    {
+      "id": "list_assemble",
+      "from": "list",
+      "to": "assemble",
+      "label": "有启用项",
+      "variant": "emphasis"
+    },
+    {
+      "id": "list_skip",
+      "from": "list",
+      "to": "skip",
+      "label": "列表为空",
+      "variant": "dashed",
+      "role": "branch"
+    },
+    {
+      "id": "assemble_execute",
+      "from": "assemble",
+      "to": "execute",
+      "label": "调用"
+    },
+    {
+      "id": "execute_finish",
+      "from": "execute",
+      "to": "finish",
+      "label": "成功且能力校验通过",
+      "variant": "emphasis"
+    },
+    {
+      "id": "execute_failed",
+      "from": "execute",
+      "to": "failed",
+      "label": "调用或能力校验失败",
+      "variant": "security",
+      "role": "error"
+    },
+    {
+      "id": "failed_finish",
+      "from": "failed",
+      "to": "finish",
+      "label": "跳过本扩展继续",
+      "variant": "dashed",
+      "role": "return"
+    },
+    {
+      "id": "skip_finish",
+      "from": "skip",
+      "to": "finish",
+      "label": "无扩展"
+    }
+  ]
+}
