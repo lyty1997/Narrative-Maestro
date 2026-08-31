@@ -1,0 +1,178 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：把结构化 API 错误保守映射为 zh-CN 展示模型，并提供无副作用的文案格式化。
+ */
+
+import { ErrorCodeSchema, UuidSchema, type ErrorCode, type ErrorParams } from "@narrative-maestro/shared";
+
+export const ERROR_MESSAGES = {
+  "request.validation_failed": "请求内容有误，请检查后重试。",
+  "request.body_too_large": "提交内容过大，最大允许 {max_bytes} 字节。",
+  "request.accept_header_required": "当前请求未声明所需的流式响应格式。",
+  "request.invalid_cursor": "列表状态已失效，请刷新后重试。",
+  "request.idempotency_required": "无法确认本次操作身份，请重新发起。",
+  "request.invalid_idempotency_key": "本次操作身份无效，请重新发起。",
+  "request.idempotency_in_progress": "相同操作仍在处理中，请先等待结果。",
+  "request.idempotency_conflict": "本次操作身份已被用于不同内容，请重新发起。",
+  "auth.session_expired": "登录状态已失效，请重新登录。",
+  "auth.session_already_active": "当前浏览器已有登录会话，如需切换请先退出。",
+  "auth.csrf_invalid": "安全校验已失效，请刷新后重试。",
+  "auth.dev_provider_disabled": "当前环境未启用开发登录。",
+  "project.not_found": "项目不存在或已不可访问。",
+  "project.title_conflict": "已有同名项目，请修改标题。",
+  "project.invalid_transition": "项目当前阶段不允许执行此操作。",
+  "project.minimum_structure_missing": "项目尚缺少进入下一阶段所需的内容。",
+  "director.turn_in_progress": "当前对话仍有回复正在生成，请稍候。",
+  "director.turn_superseded": "本次回复已被更新的对话状态取代，请刷新查看。",
+  "director.message_id_conflict": "消息身份发生冲突，请刷新后重新发起。",
+  "director.side_thread_anchor_not_found": "无法找到这条旁路对话的起点。",
+  "director.side_thread_not_found": "旁路对话已失效或不可访问。",
+  "director.side_thread_already_open": "当前已有一条旁路对话，请先处理它。",
+  "director.side_thread_id_conflict": "旁路对话身份发生冲突，请重新创建。",
+  "director.side_thread_turn_in_progress": "旁路对话仍有回复正在生成，请稍候。",
+  "director.side_thread_message_id_conflict": "旁路消息身份发生冲突，请刷新后重试。",
+  "director.side_thread_limit_reached": "旁路对话已达到使用上限，请关闭后新建。",
+  "template.not_found": "所选模板不存在或已不可用。",
+  "outline.not_found": "大纲节点不存在或已不可访问。",
+  "outline.revision_conflict": "大纲节点已被更新，请先查看服务端版本。",
+  "outline.order_conflict": "大纲节点顺序发生冲突，请刷新后重试。",
+  "rule.not_found": "创作规则不存在或已不可访问。",
+  "rule.chapter_conflict": "该章节号已经存在创作规则。",
+  "rule.revision_conflict": "创作规则已被更新，请先查看服务端版本。",
+  "volume.not_found": "所选分卷不存在或已不可访问。",
+  "chapter.not_found": "章节不存在或已不可访问。",
+  "chapter.number_conflict": "该项目中已经存在相同章节号。",
+  "chapter.revision_conflict": "章节已被更新，请先查看最新版本。",
+  "chapter.draft_revision_conflict": "草稿已在其他位置更新，请先比较两个版本。",
+  "chapter.git_ref_conflict": "章节版本基线已变化，请先查看最新版本与差异。",
+  "chapter.invalid_transition": "章节当前状态不允许执行此操作。",
+  "chapter.streaming_locked": "章节正在生成中，暂时不能重复开始。",
+  "chapter.edit_not_allowed": "章节当前状态不允许编辑正文。",
+  "review.git_ref_mismatch": "审核所依据的章节版本已变化，请刷新后重试。",
+  "review.report_not_found": "审核报告不存在或已不可用。",
+  "review.report_stale": "审核报告已过期，请刷新章节与最新报告。",
+  "content_safety.blocked": "内容未通过安全检查，请修改当前正文后再提交。",
+  "content_safety.revert_blocked": "目标历史版本未通过安全检查，请改选版本或重新编辑正文。",
+  "quota.daily_token_limit_reached": "今日可用额度已达上限，暂时不能开始新的生成任务。",
+  "quota.project_monthly_cost_limit_reached": "项目本月可用额度已达上限，暂时不能开始新的生成任务。",
+  "llm.gateway_circuit_tripped": "生成服务暂时不可用，请稍后再试。",
+  "gitea.unavailable": "版本存储服务暂时不可用，请稍后再试。",
+  "gitea.version_not_found": "指定的历史版本不存在或已不可访问。",
+  "system.dependency_unavailable": "依赖服务暂时不可用，请稍后再试。",
+  "system.unknown": "发生未预期错误，请稍后重试或联系维护者。"
+} as const satisfies Readonly<Record<ErrorCode, string>>;
+
+export type ErrorReferenceKind = "request" | "trace";
+
+export interface ErrorReferencePresentation {
+  readonly kind: ErrorReferenceKind;
+  readonly label: string;
+  readonly shortId: string;
+}
+
+export interface KnownApiErrorPresentation {
+  readonly kind: "api_error";
+  readonly errorCode: ErrorCode;
+  readonly message: string;
+  readonly httpStatus: number;
+  readonly references: readonly [ErrorReferencePresentation, ErrorReferencePresentation];
+}
+
+export interface UnknownErrorPresentation {
+  readonly kind: "unknown_error";
+  readonly errorCode: "system.unknown";
+  readonly message: string;
+  readonly references: readonly [];
+}
+
+export type ErrorPresentation = KnownApiErrorPresentation | UnknownErrorPresentation;
+
+export const UNKNOWN_ERROR_PRESENTATION: UnknownErrorPresentation = Object.freeze<UnknownErrorPresentation>({
+  kind: "unknown_error",
+  errorCode: "system.unknown",
+  message: ERROR_MESSAGES["system.unknown"],
+  references: []
+});
+
+function formatParameter(value: ErrorParams[string] | undefined): string {
+  if (value === undefined) return "未知";
+  if (value === null) return "无";
+  if (typeof value === "boolean") return value ? "是" : "否";
+  const formatted = String(value);
+  return formatted.length <= 80 ? formatted : `${formatted.slice(0, 77)}…`;
+}
+
+/** 只替换常量模板中的命名占位符；不会解释 HTML，也不会读取环境状态。 */
+export function formatErrorMessage(errorCode: ErrorCode, params: ErrorParams = {}): string {
+  const template = ERROR_MESSAGES[errorCode];
+  return template.replaceAll(/\{([a-z][a-z0-9_]*)\}/gu, (_placeholder, name: string) =>
+    formatParameter(params[name])
+  );
+}
+
+/** UUID 的头部便于按时间定位，尾部用于区分同一时段请求；中段不占用界面宽度。 */
+export function shortenErrorReference(reference: string): string {
+  return `${reference.slice(0, 8)}…${reference.slice(-4)}`;
+}
+
+function isErrorParams(value: unknown): value is ErrorParams {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  return Object.values(value).every(
+    (item) =>
+      item === null || typeof item === "string" || typeof item === "number" || typeof item === "boolean"
+  );
+}
+
+/**
+ * 接收 catch 边界的 unknown，结构不完整时不展示原始 message、params 或伪造的关联编号。
+ * 这里刻意采用结构校验而不依赖 ApiError 的模块实例身份，以兼容跨 realm 错误对象。
+ */
+export function presentApiError(error: unknown): ErrorPresentation {
+  if (typeof error !== "object" || error === null) return UNKNOWN_ERROR_PRESENTATION;
+
+  try {
+    const rawErrorCode: unknown = Reflect.get(error, "errorCode");
+    const rawRequestId: unknown = Reflect.get(error, "requestId");
+    const rawTraceId: unknown = Reflect.get(error, "traceId");
+    const httpStatus: unknown = Reflect.get(error, "httpStatus");
+    const params: unknown = Reflect.get(error, "params");
+    const errorCodeResult = ErrorCodeSchema.safeParse(rawErrorCode);
+    const requestIdResult = UuidSchema.safeParse(rawRequestId);
+    const traceIdResult = UuidSchema.safeParse(rawTraceId);
+
+    if (
+      !errorCodeResult.success ||
+      !requestIdResult.success ||
+      !traceIdResult.success ||
+      !Number.isInteger(httpStatus) ||
+      typeof httpStatus !== "number" ||
+      httpStatus < 100 ||
+      httpStatus > 599 ||
+      !isErrorParams(params)
+    ) {
+      return UNKNOWN_ERROR_PRESENTATION;
+    }
+
+    return {
+      kind: "api_error",
+      errorCode: errorCodeResult.data,
+      message: formatErrorMessage(errorCodeResult.data, params),
+      httpStatus,
+      references: [
+        {
+          kind: "request",
+          label: "请求编号",
+          shortId: shortenErrorReference(requestIdResult.data)
+        },
+        {
+          kind: "trace",
+          label: "追踪编号",
+          shortId: shortenErrorReference(traceIdResult.data)
+        }
+      ]
+    };
+  } catch {
+    return UNKNOWN_ERROR_PRESENTATION;
+  }
+}

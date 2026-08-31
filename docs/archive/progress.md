@@ -5088,3 +5088,25 @@ build 成功完成静态 prerender。本轮未 commit/push。
 **交付物与视觉证据**：4 份 Typed JSON 均为单一可编辑真相源，生成同名自包含 HTML 与 Viewer-native canonical PNG；Markdown 已改为 PNG 主图 + 交互 HTML + JSON 源三联引用。最终 PNG 分别为扩展管线 3812×2112、导入流程 3892×2112、五层兜底 4520×2608、部署拓扑 5200×2088，全部使用安全倍率 ×4 且 `canonical=true`。真实 Chrome 在 1440×900、1600×1000、1920×1080、2048×1320 四档无横纵溢出；人工逐张检查最小/最大视口的浅色与深色截图及 canonical PNG，确认无裁切、Viewer chrome 污染、文字溢出、错误连线或明显留白失衡，故最终 `visual_review: passed`。扩展管线初版四泳道 + 重复说明卡导致真实视口溢出，收敛为三责任泳道并删除正文已完整解释的重复卡后通过，没有缩字体或隐藏 overflow。
 
 **验证**：最终 4 张 `deliver` 均为 showcase 9/9、0 error、0 warning，specification/artifact SHA 与对应 visual-check 回执逐张一致；`pnpm check:diagrams` 为 4 个 Archify source + 11 个剩余 PlantUML block 全部通过。完整 `pnpm verify` 全绿：69 files passed、1 skipped，792 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint 全部通过。格式化后重新执行了受影响图的 validate/deliver/visual/native-export 闭环，视觉证据与格式化前逐字节相同。本轮未改变产品范围、接口、状态机、数据模型或错误码，未 commit/push。
+
+### 2026-08-31 | #191 通用错误/状态映射与保守 UI 基元本地闭环
+
+**主要不变量与映射边界**：新增 `apps/web/src/api/errors.ts`，以 shared `ErrorCode` 穷尽约束 54 个 zh-CN 文案常量，纯 formatter
+只替换有界标量参数；catch 边界对 error code、HTTP status、params 与 request/trace UUID 做跨 realm 结构校验，未知、畸形或 getter
+异常统一收敛到不含原始 message/params/伪编号的 `system.unknown` 展示。新增 `statuses.ts`，完整映射 8 个 Project、7 个 Chapter 与
+`null/streaming/paused/done` Draft 基础标签；已知态仅声明 `actionAuthority=feature`，未知态固定 `actionAuthority=none`，共享层不拥有
+Writer、AutoReview、Revert 或其它 feature 动作矩阵。
+
+**组件与 fail-closed**：新增 loading/empty/error/unauthorized/not-found 状态组件、统一运行时判别联合、响应式 CSS Module 与
+`conflict-dialog`。动作必须由调用方显式传入 `kind/id/label/intent/onSelect`，缺动作即零按钮；unknown kind、重复/畸形 action、损坏
+snapshot、超界文本与抛异常 Proxy 均关闭全部动作并进入安全 fallback。错误态只显示常量文案、稳定错误码和已验证 UUID 的
+`8 字符头部…4 字符尾部`短编号；conflict 只并排/移动端串列展示 server/local snapshot，不内建覆盖、retry、merge、fetch、
+QueryClient 或 mutation。该实现严格落实既有前端与 i18n spec，未改变范围、接口、状态机、数据模型或错误码。
+
+**证据与验证**：新增 4 个 Web 测试文件，38 项 golden/反例覆盖 ErrorCode 全集、参数格式化、结构合法/畸形错误、全部基础状态、
+unknown 零授权、五类页面状态、显式动作、conflict 缺动作及 malformed props，并以源码守卫拒绝 presentation import transport/cache/
+feature 或直接 fetch。真实 Next 16.3.2 临时验收页在 Chromium 1440×1800 与 390×3000 完整渲染，人工检查无文字/控件重叠、横向
+溢出或按钮误开放，截图检查后已删除临时路由。Web production build 完成 compiler-API 类型检查、静态 prerender；完整
+`pnpm verify` 首次按已知 ENV-12 在 sandbox 的 `check:nul` 命中 `spawnSync git EPERM`，随后在授权环境原命令未跳项全绿：73 files
+passed、1 skipped，830 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint 全部通过。本地实现证据已闭环；Issue 评论、
+目标分支 CI 与关闭动作不在本提交内，推送后按远端真实状态回读。
