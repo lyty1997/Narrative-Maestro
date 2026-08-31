@@ -47,7 +47,8 @@ GitHub：https://github.com/lyty1997
 | WEB-02 | Next Client Component、SSR、`gcTime`、五分钟 timer                   | Client Component 也参与服务端预渲染；QueryClient factory 按 runtime 分流，browser 使用有限 GC，SSR 保持 `Infinity`，不要依赖服务端 effect cleanup。          |
 | WEB-03 | query retry、裸 `TypeError`、Response body 重发                      | 裸异常类型不能证明失败阶段；只重试 transport 在 fetch 尚未返回 Response 时生成的名义错误，body/schema/程序 `TypeError` 一律不得自动重发。                    |
 | WEB-04 | zod `z.object()`、unknown field、silent strip、closed wire schema    | zod object 默认会剥掉未知字段；闭集 wire 的 envelope 与每层嵌套 object 都须显式 `.strict()`，并以未知顶层/嵌套字段反例验收；注入 schema 不会把 permissive schema 自动变 strict。 |
-| WEB-05 | SSE、Response handoff、async generator `yield`、abort、reader lock、unterminated frame、O(n²) | 产生 Response 的 operation 须在启动 I/O 前登记 settlement 与迟到结果清理；headers 到达即取得 body 所有权，handoff 前任何拒绝都须 cancel → await settle，且先登记 retirement 再调用可同步重入的 cancel。handoff 后 abort owner 须在 consumer 不再推进时仍独立完成 cancel-settle-release。增量 framing 须单遍且限制 line / event / item 数，并以 pending body、同步重入、abandon 与 exact / `+1` 反例验收。 |
+| WEB-05 | SSE、Response handoff、async generator `yield`、abort、reader lock、unterminated frame、preview delta、O(n²) | 产生 Response 的 operation 须在启动 I/O 前登记 settlement 与迟到结果清理；headers 到达即取得 body 所有权，handoff 前任何拒绝都须 cancel → await settle，且先登记 retirement 再调用可同步重入的 cancel。handoff 后 abort owner 须在 consumer 不再推进时仍独立完成 cancel-settle-release。增量 framing 须单遍且限制 line / event / item 数；已解析 delta 的 append-only accumulator 使用结构共享的持久分段或有界 batching，禁止每次复制完整前缀，并以 pending body、同步重入、abandon、长流结构共享与 exact / `+1` 反例验收。 |
+| WEB-06 | Writer `done.succeeded`、usage journal、`attempt_status`、terminal replay | 跨 chunk 成功证据由 shared 纯 validator 单源校验：live success 必须观察到至少一个 succeeded attempt，terminal IDs 覆盖 journal 且保持有序后缀；只有 virgin mapper 产生、consumer 识别为规范 `progress(completed) + done.succeeded` 的 terminal replay 可放宽成功 attempt，两端必须复用同一校验、穷尽 violation 并共用反例。 |
 
 ## Agent 编排与临时资源
 

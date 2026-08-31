@@ -435,9 +435,13 @@ Writer generate 是 `POST` 并要求 `Accept: text/event-stream`、CSRF、Idempo
 Writer stream reducer 消费 typed chunk，负责：
 
 - 用 `sequence` 至多应用一次；`sequence <= lastSequence` 丢弃，gap 标记 `desynced` 并产生刷新提示 effect。
-- 按 `usage_event_id` 去重多 attempt usage；`error` 只记录错误，业务终态仍只由 `done` 决定。
+- 按 `usage_event_id` 去重多 attempt usage；本连接只要观察到 `usage`，`done.succeeded` 前就必须至少观察到一个
+  `usage(attempt_status=succeeded)`。零 usage 只保留给不重放 usage 的 terminal success replay；`error` 只记录错误，业务终态仍只由
+  `done` 决定。
 - 驱动下方 UI state；terminal 后拒绝迟到语义 chunk，success replay 无 content 仍可收敛。
-- 聚合 attempt-local content/thinking preview；failed/cancelled 时标记不可持久化，成功时只产生 durable refetch effect。
+- 聚合 attempt-local content/thinking preview；逐 delta append 必须使用结构共享的持久分段或有界 batching，不得每次复制已接收的完整
+  preview 前缀；presentation consumer 只能在 animation frame 等有界批次消费新 tail 或 materialize，禁止逐 delta 重新展开完整
+  preview。failed/cancelled 时标记不可持久化，成功时只产生 durable refetch effect。
 - 区分服务端 `done.cancelled` 与本地 abort；本地 abort 只产生 reconcile/refetch effect，不伪造服务端 cancelled/completed。
 - stream 在没有 `done` 时结束属于结果未知，只产生 reconcile effect，绝不能由 parser close 推导成功或失败终态。
 
@@ -748,8 +752,9 @@ M1.C.* 完成时至少覆盖：
 - SSE parser 单测：跨 byte framing、comment/heartbeat、所有 typed chunk、malformed JSON/schema、truncated event、byte limits exact/`+1`、
   单个巨型 source chunk、合法截断 content-safety payload、abort 后 abandon/cancel failure 与 reader/listener 收敛；不得断言任何 Writer
   状态或 query invalidation。
-- Writer reducer 单测：sequence 去重、gap/desynced、usage_event_id 去重、多 attempt usage、error + done、terminal 后迟到 chunk、
-  terminal-only success replay、本地 abort 与 partial/durable effect 边界。
+- Writer reducer 单测：sequence 去重、gap/desynced、usage_event_id 去重、多 attempt usage、全 failed/partial_failed usage 不得接受
+  `done.succeeded`、error + done、terminal 后迟到 chunk、terminal-only success replay、本地 abort 与 partial/durable effect 边界；按
+  Writer 输出上限构造长 delta 流，以旧快照不变、tail 结构共享和单次迭代 materialize 验收 append 不复制历史前缀且不递归爆栈。
 - Writer 动作/身份测试：BACKLOG、REVISING、paused、streaming 与四个非生成状态的按钮矩阵；未知结果只复用原 key，明确
   failed/cancelled 后新点击才生成新 key；success replay 短流后 refetch，失败 partial 不进入 durable cache/L1/L2。
 - Writer controller测试：同operation单reader、chunk task/chapter/trace错流、local abort/unmount/迟到effect、零reconnect；

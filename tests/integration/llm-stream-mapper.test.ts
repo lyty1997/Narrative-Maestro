@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 
 import { WriterDonePayloadSchema, WriterSseChunkSchema } from "@narrative-maestro/shared";
 import type { WriterDonePayload } from "@narrative-maestro/shared";
+import type { WriterTerminalOutcome } from "@narrative-maestro/core";
 import { LlmGatewayError } from "@narrative-maestro/llm";
 import type { LlmGatewayStreamEvent, MeteredLlmCallResult } from "@narrative-maestro/llm";
 
@@ -46,6 +47,18 @@ function mapper(): WriterSseMapper {
     taskId: IDS.task,
     clock: { now: () => new Date("2026-07-18T12:00:00.000Z") }
   });
+}
+
+function succeededTerminal(): WriterTerminalOutcome {
+  return {
+    completionStatus: "succeeded",
+    taskId: IDS.task,
+    chapterId: IDS.chapter,
+    gitRef: "abcdef1234567",
+    chapterRevision: 4,
+    eventId: IDS.call2,
+    usageEventIds: [USAGE_EVENT_ID]
+  };
 }
 
 describe("WriterSseMapper", () => {
@@ -167,6 +180,48 @@ describe("WriterSseMapper", () => {
       sequence: 2,
       payload: { usage_event_ids: [...PRIOR_USAGE_EVENT_IDS, USAGE_EVENT_ID] }
     });
+  });
+
+  it.each(["failed", "partial_failed"] as const)(
+    "只有 %s usage 的 live 流不得用 done.succeeded 收敛",
+    (status) => {
+      const target = mapper();
+      target.fromGatewayEvent({
+        type: "usage",
+        providerFamily: "deepseek",
+        attempt: {
+          ...meteredResult(),
+          status,
+          errorCode: "llm.network_error"
+        }
+      });
+
+      expect(() =>
+        target.done({ completion_status: "succeeded", usage_event_ids: [USAGE_EVENT_ID] })
+      ).toThrow("必须发送 succeeded usage");
+    }
+  );
+
+  it("terminal replay 只能从 virgin mapper 开始，不能给 live content/failed usage 加 replay 标签", () => {
+    const afterContent = mapper();
+    afterContent.fromGatewayEvent({ type: "content", text: "live prefix", contentOffset: 11 });
+    expect(() => afterContent.replayTerminal(succeededTerminal())).toThrow("未发送任何 chunk");
+
+    const afterFailedUsage = mapper();
+    afterFailedUsage.fromGatewayEvent({
+      type: "usage",
+      providerFamily: "deepseek",
+      attempt: {
+        ...meteredResult(),
+        status: "failed",
+        errorCode: "llm.network_error"
+      }
+    });
+    expect(() => afterFailedUsage.replayTerminal(succeededTerminal())).toThrow("未发送任何 chunk");
+
+    const replay = mapper().replayTerminal(succeededTerminal());
+    expect(replay.map((entry) => entry.type)).toEqual(["progress", "done"]);
+    expect(replay.map((entry) => entry.sequence)).toEqual([1, 2]);
   });
 
   it("编码为 data-only SSE frame，末尾保留双换行", () => {
