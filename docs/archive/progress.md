@@ -5028,3 +5028,25 @@ dispose 以及已交付 stream consumer cancel，逐项证明 cancel exactly onc
 tests 与 Web 全套 13 files / 140 tests 通过。完整 `pnpm verify` 首次按既有 ENV-12 在沙箱内因 `spawnSync git EPERM` 停于
 `check:nul`，随后在授权环境原命令全绿：67 files passed、1 skipped，764 tests passed、1 skipped；文档引用、裸 NUL、Prettier、
 TypeScript 与 ESLint 全部通过。本轮尚未 commit/push。
+
+### 2026-08-31 | #190 Writer stream reducer 本地闭环
+
+**主要不变量与边界**：新增 `apps/web/src/features/writer/stream-reducer.ts`，以纯
+`WriterStreamState + WriterStreamInput → { state, effects }` 消费 #170 已校验的 typed chunk。`sequence <= lastSequence` 原样去重，
+gap 继续应用已收到 chunk 但冻结 `desynced` 并发出刷新提示；`usage_event_id` 独立去重为有序多 attempt journal，终态携带的
+`usage_event_ids` 必须包含该 journal 作为有序后缀，避免把最后一条 usage 冒充逻辑请求总成本。`error` 只记录流错误，只有服务端
+`done.succeeded/failed/cancelled` 能建立业务终态；`progress.completed` 仍停在 awaiting-done 的 `updating_chapter`，terminal 后更高
+sequence 语义 chunk 以稳定 `WriterStreamReducerError.reason` fail loud。
+
+**partial / durable effects**：content 与 thinking 只保留当前 stream attempt preview，thinking 字段显式标为诊断用途。failed、
+cancelled、无 done EOF 与 local abort 均把 preview 标成 `discarded`，effect 只携原因和是否存在片段，不携正文；EOF/abort 另发
+metadata-only reconcile，绝不伪造服务端 failed/cancelled。success 与 terminal-only replay 即使无 content/usage 也只发
+`refetch_durable_chapter(includeContent=true, terminal)`，preview 不进入 durable payload。reducer 不 import 或调用 fetch、
+QueryClient、query cache、router、toast、L1/L2/Zustand；operation/task/chapter/trace owner、effect 执行与 settlement 仍归 #241。
+
+**独立证据与验证**：新增 `tests/web/writer-stream-reducer.test.ts` 的 14 项 golden/反例，覆盖连续阶段、两次物理 attempt usage、
+error + done、三类 terminal、terminal-only success replay、sequence duplicate/out-of-order/gap、重复 usage identity、terminal
+迟到 chunk、usage/done 矛盾、partial failure/cancel、无 done EOF、local abort、cleanup 幂等与依赖负断言。定向测试为 1 file /
+14 tests passed。完整 `pnpm verify` 首次按已知 ENV-12 在 sandbox 的 `check:nul` 命中 `spawnSync git EPERM`，随后在授权环境原命令
+全绿：68 files passed、1 skipped，778 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint 全部通过；Next 16.3.2 Web
+production build 完成静态 prerender。本轮尚未 commit/push，GitHub Issue 完成证据与目标分支 CI 待后续归档。
