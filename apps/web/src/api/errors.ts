@@ -103,25 +103,50 @@ function formatParameter(value: ErrorParams[string] | undefined): string {
   return formatted.length <= 80 ? formatted : `${formatted.slice(0, 77)}…`;
 }
 
-/** 只替换常量模板中的命名占位符；不会解释 HTML，也不会读取环境状态。 */
-export function formatErrorMessage(errorCode: ErrorCode, params: ErrorParams = {}): string {
+function isErrorParameterValue(value: unknown): value is ErrorParams[string] {
+  return (
+    value === null ||
+    typeof value === "string" ||
+    typeof value === "boolean" ||
+    (typeof value === "number" && Number.isFinite(value))
+  );
+}
+
+/** unknown 边界只读取一次 own enumerable 参数，后续校验与格式化共用不可变数据快照。 */
+function snapshotErrorParams(value: unknown): ErrorParams | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+
+  try {
+    const snapshot: Record<string, ErrorParams[string]> = {};
+    for (const key of Object.keys(value)) {
+      const item: unknown = Reflect.get(value, key);
+      if (!isErrorParameterValue(item)) return null;
+      Object.defineProperty(snapshot, key, {
+        enumerable: true,
+        value: item
+      });
+    }
+    return Object.freeze(snapshot);
+  } catch {
+    return null;
+  }
+}
+
+function formatErrorMessageFromSnapshot(errorCode: ErrorCode, params: ErrorParams): string {
   const template = ERROR_MESSAGES[errorCode];
   return template.replaceAll(/\{([a-z][a-z0-9_]*)\}/gu, (_placeholder, name: string) =>
-    formatParameter(params[name])
+    formatParameter(Object.hasOwn(params, name) ? params[name] : undefined)
   );
+}
+
+/** 只替换常量模板中的命名占位符；不会解释 HTML，也不会读取环境状态。 */
+export function formatErrorMessage(errorCode: ErrorCode, params: ErrorParams = {}): string {
+  return formatErrorMessageFromSnapshot(errorCode, snapshotErrorParams(params) ?? {});
 }
 
 /** UUID 的头部便于按时间定位，尾部用于区分同一时段请求；中段不占用界面宽度。 */
 export function shortenErrorReference(reference: string): string {
   return `${reference.slice(0, 8)}…${reference.slice(-4)}`;
-}
-
-function isErrorParams(value: unknown): value is ErrorParams {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  return Object.values(value).every(
-    (item) =>
-      item === null || typeof item === "string" || typeof item === "number" || typeof item === "boolean"
-  );
 }
 
 /**
@@ -136,10 +161,11 @@ export function presentApiError(error: unknown): ErrorPresentation {
     const rawRequestId: unknown = Reflect.get(error, "requestId");
     const rawTraceId: unknown = Reflect.get(error, "traceId");
     const httpStatus: unknown = Reflect.get(error, "httpStatus");
-    const params: unknown = Reflect.get(error, "params");
+    const rawParams: unknown = Reflect.get(error, "params");
     const errorCodeResult = ErrorCodeSchema.safeParse(rawErrorCode);
     const requestIdResult = UuidSchema.safeParse(rawRequestId);
     const traceIdResult = UuidSchema.safeParse(rawTraceId);
+    const params = snapshotErrorParams(rawParams);
 
     if (
       !errorCodeResult.success ||
@@ -149,7 +175,7 @@ export function presentApiError(error: unknown): ErrorPresentation {
       typeof httpStatus !== "number" ||
       httpStatus < 100 ||
       httpStatus > 599 ||
-      !isErrorParams(params)
+      params === null
     ) {
       return UNKNOWN_ERROR_PRESENTATION;
     }
@@ -157,7 +183,7 @@ export function presentApiError(error: unknown): ErrorPresentation {
     return {
       kind: "api_error",
       errorCode: errorCodeResult.data,
-      message: formatErrorMessage(errorCodeResult.data, params),
+      message: formatErrorMessageFromSnapshot(errorCodeResult.data, params),
       httpStatus,
       references: [
         {

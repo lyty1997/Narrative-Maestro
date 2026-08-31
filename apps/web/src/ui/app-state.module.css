@@ -199,11 +199,49 @@
 }
 
 .dialog {
+  box-sizing: border-box;
+  inset: 0;
+  margin: auto;
+  max-height: calc(100dvh - 48px);
+  overflow: auto;
   padding: 30px;
+  position: fixed;
+  width: min(760px, calc(100% - 32px));
+}
+
+.dialog::backdrop {
+  background: rgb(15 23 42 / 48%);
+}
+
+.dialogDismiss {
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 9px;
+  color: #39465c;
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 650;
+  min-height: 36px;
+  padding: 7px 12px;
+  position: absolute;
+  right: 24px;
+  top: 24px;
+}
+
+.dialogDismiss:hover {
+  background: #f8fafc;
+  border-color: #94a3b8;
+}
+
+.dialogDismiss:focus-visible {
+  outline: 3px solid rgb(37 99 235 / 28%);
+  outline-offset: 2px;
 }
 
 .dialogHeader {
   max-width: 640px;
+  padding-right: 72px;
 }
 
 .snapshotGrid {
@@ -283,7 +321,14 @@
 
   .dialog {
     border-radius: 14px;
+    max-height: calc(100dvh - 24px);
     padding: 24px 20px;
+    width: calc(100% - 24px);
+  }
+
+  .dialogDismiss {
+    right: 18px;
+    top: 18px;
   }
 
   .snapshotGrid {

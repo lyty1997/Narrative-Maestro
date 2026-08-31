@@ -7,8 +7,8 @@
  */
 
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { createElement } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { createElement, useState, type ReactNode } from "react";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { ApiError } from "../../apps/web/src/api/client.ts";
 import { AppEmptyState } from "../../apps/web/src/ui/app-empty-state.tsx";
@@ -23,6 +23,37 @@ import { ConflictDialog, type ConflictDialogModel } from "../../apps/web/src/ui/
 
 const REQUEST_ID = "018f0000-0000-7000-8000-000000000191";
 const TRACE_ID = "018f0000-0000-7000-8000-000000000192";
+
+const originalShowModalDescriptor = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, "showModal");
+const originalCloseDescriptor = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, "close");
+
+beforeAll(() => {
+  Object.defineProperty(HTMLDialogElement.prototype, "showModal", {
+    configurable: true,
+    value(this: HTMLDialogElement): void {
+      this.setAttribute("open", "");
+    }
+  });
+  Object.defineProperty(HTMLDialogElement.prototype, "close", {
+    configurable: true,
+    value(this: HTMLDialogElement): void {
+      this.removeAttribute("open");
+    }
+  });
+});
+
+afterAll(() => {
+  if (originalShowModalDescriptor === undefined) {
+    Reflect.deleteProperty(HTMLDialogElement.prototype, "showModal");
+  } else {
+    Object.defineProperty(HTMLDialogElement.prototype, "showModal", originalShowModalDescriptor);
+  }
+  if (originalCloseDescriptor === undefined) {
+    Reflect.deleteProperty(HTMLDialogElement.prototype, "close");
+  } else {
+    Object.defineProperty(HTMLDialogElement.prototype, "close", originalCloseDescriptor);
+  }
+});
 
 afterEach(() => {
   cleanup();
@@ -195,7 +226,52 @@ describe("AppState", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("暂时无法显示当前状态");
     expect(screen.queryAllByRole("button")).toHaveLength(0);
   });
+
+  it("对 getter-backed 公共字段只读取一次并渲染已验证快照", () => {
+    let titleReads = 0;
+    const getterBackedModel = {
+      kind: "empty",
+      get title(): string {
+        titleReads += 1;
+        return titleReads === 1 ? "已验证标题" : "未验证的第二次读取";
+      },
+      description: "标题不能在校验后漂移。",
+      actions: []
+    };
+
+    render(createElement(AppState, { model: getterBackedModel as AppStateModel }));
+
+    expect(screen.getByRole("status")).toHaveTextContent("已验证标题");
+    expect(screen.getByRole("status")).not.toHaveTextContent("未验证的第二次读取");
+    expect(titleReads).toBe(1);
+  });
 });
+
+function ConflictDialogHarness({ model }: Readonly<{ model: ConflictDialogModel }>): ReactNode {
+  const [isOpen, setIsOpen] = useState(false);
+  return createElement(
+    "div",
+    null,
+    createElement(
+      "button",
+      {
+        onClick: () => {
+          setIsOpen(true);
+        },
+        type: "button"
+      },
+      "打开冲突对话框"
+    ),
+    isOpen
+      ? createElement(ConflictDialog, {
+          model,
+          onDismiss: () => {
+            setIsOpen(false);
+          }
+        })
+      : null
+  );
+}
 
 describe("ConflictDialog", () => {
   const baseModel: ConflictDialogModel = {
@@ -214,14 +290,24 @@ describe("ConflictDialog", () => {
     }
   };
 
-  it("缺少 actions 时只读展示两份快照，不默认生成覆盖、重试或合并", () => {
+  it("缺少 actions 时只读展示本地/服务端快照，仅保留安全关闭控制", () => {
     render(createElement(ConflictDialog, { model: baseModel }));
 
     const dialog = screen.getByRole("dialog");
     expect(dialog).toHaveTextContent("服务端第二版");
     expect(dialog).toHaveTextContent("本地尚未保存的内容");
     expect(dialog).toHaveTextContent("当前为只读视图");
-    expect(screen.queryAllByRole("button")).toHaveLength(0);
+    expect(screen.getAllByRole("heading", { level: 3 }).map((heading) => heading.textContent)).toEqual([
+      "本地版本",
+      "服务端版本"
+    ]);
+    expect(screen.getAllByRole("button")).toHaveLength(1);
+    const dismissButton = screen.getByRole("button", { name: "关闭冲突对话框" });
+    expect(dismissButton).toBeEnabled();
+
+    fireEvent.click(dismissButton);
+
+    expect(dialog).not.toHaveAttribute("open");
   });
 
   it("只渲染并执行调用方显式传入的动作", () => {
@@ -243,9 +329,60 @@ describe("ConflictDialog", () => {
       })
     );
 
-    expect(screen.getAllByRole("button")).toHaveLength(1);
+    expect(screen.getAllByRole("button")).toHaveLength(2);
     fireEvent.click(screen.getByRole("button", { name: "加载服务端版本" }));
     expect(onLoadServer).toHaveBeenCalledTimes(1);
+  });
+
+  it("完整保留契约允许的 Rule 组合快照与 500,000 字符 L2 草稿", () => {
+    const ruleSnapshot = `${"纲".repeat(20_000)}${"约".repeat(32 * 1024)}${"钩".repeat(16 * 1024)}`;
+    const draftSnapshot = "稿".repeat(500_000);
+    const onLoadServer = vi.fn();
+    render(
+      createElement(ConflictDialog, {
+        model: {
+          ...baseModel,
+          serverSnapshot: { kind: "text", label: "服务端规则", content: ruleSnapshot },
+          localSnapshot: { kind: "text", label: "本地草稿", content: draftSnapshot },
+          actions: [
+            {
+              kind: "action",
+              id: "load-server",
+              label: "加载服务端版本",
+              intent: "secondary",
+              onSelect: onLoadServer
+            }
+          ]
+        }
+      })
+    );
+
+    const dialog = screen.getByRole("dialog");
+    const snapshots = dialog.querySelectorAll("pre");
+    expect(dialog).toHaveAttribute("data-integrity", "verified");
+    expect(snapshots).toHaveLength(2);
+    expect(snapshots[0]?.textContent).toHaveLength(draftSnapshot.length);
+    expect(snapshots[1]?.textContent).toHaveLength(ruleSnapshot.length);
+    expect(screen.getByRole("button", { name: "加载服务端版本" })).toBeEnabled();
+  });
+
+  it("用 native modal 打开，移动焦点，并在 Escape 关闭后恢复触发点", () => {
+    const showModal = vi.spyOn(HTMLDialogElement.prototype, "showModal");
+    render(createElement(ConflictDialogHarness, { model: baseModel }));
+    const opener = screen.getByRole("button", { name: "打开冲突对话框" });
+    opener.focus();
+
+    fireEvent.click(opener);
+
+    const dialog = screen.getByRole("dialog");
+    expect(showModal).toHaveBeenCalledTimes(1);
+    expect(dialog).toHaveAttribute("open");
+    expect(screen.getByRole("button", { name: "关闭冲突对话框" })).toHaveFocus();
+
+    fireEvent(dialog, new Event("cancel", { bubbles: true, cancelable: true }));
+
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(opener).toHaveFocus();
   });
 
   it("畸形 action 或 snapshot 均关闭全部动作", () => {
@@ -277,11 +414,13 @@ describe("ConflictDialog", () => {
 
     const first = render(createElement(ConflictDialog, { model: malformedAction as ConflictDialogModel }));
     expect(screen.getByRole("dialog")).toHaveAttribute("data-integrity", "fallback");
-    expect(screen.queryAllByRole("button")).toHaveLength(0);
+    expect(screen.queryByRole("button", { name: "覆盖" })).not.toBeInTheDocument();
+    expect(screen.getAllByRole("button")).toHaveLength(1);
     first.unmount();
 
     render(createElement(ConflictDialog, { model: malformedSnapshot as ConflictDialogModel }));
     expect(screen.getByRole("dialog")).toHaveTextContent("无法安全读取冲突详情");
-    expect(screen.queryAllByRole("button")).toHaveLength(0);
+    expect(screen.queryByRole("button", { name: "覆盖" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "关闭冲突对话框" })).toBeEnabled();
   });
 });

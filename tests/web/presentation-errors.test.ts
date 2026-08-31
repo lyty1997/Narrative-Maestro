@@ -59,6 +59,40 @@ describe("API error presentation", () => {
     ).toBe(`提交内容过大，最大允许 ${"x".repeat(77)}… 字节。`);
   });
 
+  it("只格式化一次读取并校验过的 own params 快照", () => {
+    let getterReads = 0;
+    const getterParams = {};
+    Object.defineProperty(getterParams, "max_bytes", {
+      enumerable: true,
+      get(): number | string {
+        getterReads += 1;
+        return getterReads === 1 ? 4096 : "未验证的第二次读取";
+      }
+    });
+    const inheritedParams = {};
+    Reflect.setPrototypeOf(inheritedParams, { max_bytes: "不得展示的原型属性" });
+
+    const getterPresentation = presentApiError({
+      errorCode: "request.body_too_large",
+      params: getterParams,
+      httpStatus: 413,
+      requestId: REQUEST_ID,
+      traceId: TRACE_ID
+    });
+    const inheritedPresentation = presentApiError({
+      errorCode: "request.body_too_large",
+      params: inheritedParams,
+      httpStatus: 413,
+      requestId: REQUEST_ID,
+      traceId: TRACE_ID
+    });
+
+    expect(getterPresentation.message).toBe("提交内容过大，最大允许 4096 字节。");
+    expect(getterReads).toBe(1);
+    expect(inheritedPresentation.message).toBe("提交内容过大，最大允许 未知 字节。");
+    expect(inheritedPresentation.message).not.toContain("原型属性");
+  });
+
   it("未知与畸形错误不泄漏原始 message、params 或伪造编号", () => {
     const malformed = {
       errorCode: "chapter.not_found",

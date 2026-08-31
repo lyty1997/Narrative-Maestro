@@ -45,4 +45,14 @@ describe("presentation source ownership", () => {
     const source = readFileSync("apps/web/src/ui/conflict-dialog.tsx", "utf8");
     expect(source).not.toMatch(/覆盖|重试|合并/u);
   });
+
+  it("conflict 快照用滚动视口约束展示高度，不截断完整文本", () => {
+    const source = readFileSync("apps/web/src/ui/conflict-dialog.tsx", "utf8");
+    const styles = readFileSync("apps/web/src/ui/app-state.module.css", "utf8");
+    const snapshotViewport = /\.snapshot pre,[\s\S]*?\.snapshot p\s*\{([\s\S]*?)\}/u.exec(styles)?.[1];
+
+    expect(source).not.toMatch(/content\.length\s*(?:<=|<)\s*\d{2,}/u);
+    expect(snapshotViewport).toContain("max-height: 210px");
+    expect(snapshotViewport).toContain("overflow: auto");
+  });
 });

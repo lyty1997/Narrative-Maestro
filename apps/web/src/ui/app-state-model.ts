@@ -125,20 +125,14 @@ export function normalizeExplicitActions(value: unknown): readonly AppStateActio
   return normalized;
 }
 
-function hasValidCommonText(model: object): boolean {
-  const title: unknown = Reflect.get(model, "title");
-  return isBoundedText(title, 120);
-}
-
 /** 任何未知 kind、缺字段或畸形 action 都丢弃为无按钮 fallback，禁止组件默认猜动作。 */
 export function normalizeAppStateModel(model: unknown): NormalizedAppStateModel {
   if (typeof model !== "object" || model === null) return SAFE_FALLBACK_STATE;
 
   try {
-    if (!hasValidCommonText(model)) return SAFE_FALLBACK_STATE;
     const kind: unknown = Reflect.get(model, "kind");
     const title: unknown = Reflect.get(model, "title");
-    if (typeof title !== "string") return SAFE_FALLBACK_STATE;
+    if (!isBoundedText(title, 120)) return SAFE_FALLBACK_STATE;
 
     if (kind === "loading") {
       const description: unknown = Reflect.get(model, "description");

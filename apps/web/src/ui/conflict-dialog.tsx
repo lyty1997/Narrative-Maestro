@@ -3,7 +3,7 @@
 /**
  * 作者：lyty1997（Vincent-lu）
  * GitHub：https://github.com/lyty1997
- * 文件摘要：渲染服务端与本地冲突快照，且仅呈现调用方显式传入并通过校验的动作。
+ * 文件摘要：以原生 modal 渲染本地与服务端冲突快照，且仅呈现调用方显式传入并通过校验的解决动作。
  */
 
 import * as React from "react";
@@ -33,6 +33,11 @@ export interface ConflictDialogModel {
   readonly serverSnapshot: ConflictSnapshot;
   readonly localSnapshot: ConflictSnapshot;
   readonly actions?: readonly AppStateAction[];
+}
+
+export interface ConflictDialogProps {
+  readonly model: ConflictDialogModel;
+  readonly onDismiss?: () => void;
 }
 
 interface NormalizedConflictDialogModel {
@@ -75,7 +80,7 @@ function normalizeSnapshot(value: unknown): ConflictSnapshot | null {
     if (!isBoundedText(label, 80)) return null;
     if (kind === "text") {
       const content: unknown = Reflect.get(value, "content");
-      return typeof content === "string" && content.length <= 20_000 ? { kind, label, content } : null;
+      return typeof content === "string" ? { kind, label, content } : null;
     }
     if (kind === "unavailable") {
       const description: unknown = Reflect.get(value, "description");
@@ -135,19 +140,65 @@ function ConflictSnapshotPanel({ snapshot }: Readonly<{ snapshot: ConflictSnapsh
   );
 }
 
-export function ConflictDialog({ model }: Readonly<{ model: ConflictDialogModel }>): React.ReactNode {
+export function ConflictDialog({ model, onDismiss }: Readonly<ConflictDialogProps>): React.ReactNode {
   const normalized = normalizeConflictDialogModel(model);
   const titleId = React.useId();
   const descriptionId = React.useId();
+  const dialogRef = React.useRef<HTMLDialogElement>(null);
+  const dismissButtonRef = React.useRef<HTMLButtonElement>(null);
+  const previouslyFocusedElementRef = React.useRef<HTMLElement | null>(null);
+
+  const restorePreviousFocus = React.useCallback((): void => {
+    const previouslyFocusedElement = previouslyFocusedElementRef.current;
+    previouslyFocusedElementRef.current = null;
+    if (previouslyFocusedElement?.isConnected === true) previouslyFocusedElement.focus();
+  }, []);
+
+  const dismiss = React.useCallback((): void => {
+    const dialog = dialogRef.current;
+    if (dialog?.open === true) dialog.close();
+    restorePreviousFocus();
+    if (typeof onDismiss === "function") onDismiss();
+  }, [onDismiss, restorePreviousFocus]);
+
+  React.useEffect(() => {
+    const dialog = dialogRef.current;
+    if (dialog === null) return;
+
+    const activeElement = document.activeElement;
+    previouslyFocusedElementRef.current = activeElement instanceof HTMLElement ? activeElement : null;
+    if (!dialog.open) dialog.showModal();
+    dismissButtonRef.current?.focus();
+
+    return () => {
+      if (dialog.open) dialog.close();
+      restorePreviousFocus();
+    };
+  }, [restorePreviousFocus]);
+
   return (
-    <section
+    <dialog
       aria-describedby={descriptionId}
       aria-labelledby={titleId}
       aria-modal="true"
       className={styles["dialog"]}
       data-integrity={normalized.integrity}
+      onCancel={(event) => {
+        event.preventDefault();
+        dismiss();
+      }}
+      ref={dialogRef}
       role="dialog"
     >
+      <button
+        aria-label="关闭冲突对话框"
+        className={styles["dialogDismiss"]}
+        onClick={dismiss}
+        ref={dismissButtonRef}
+        type="button"
+      >
+        关闭
+      </button>
       <div className={styles["dialogHeader"]}>
         <p className={styles["eyebrow"]}>检测到版本冲突</p>
         <h2 className={styles["title"]} id={titleId}>
@@ -158,14 +209,14 @@ export function ConflictDialog({ model }: Readonly<{ model: ConflictDialogModel 
         </p>
       </div>
       <div className={styles["snapshotGrid"]}>
-        <ConflictSnapshotPanel snapshot={normalized.serverSnapshot} />
         <ConflictSnapshotPanel snapshot={normalized.localSnapshot} />
+        <ConflictSnapshotPanel snapshot={normalized.serverSnapshot} />
       </div>
       {normalized.actions.length === 0 ? (
         <p className={styles["readOnlyNote"]}>当前为只读视图，未提供可执行动作。</p>
       ) : (
         <AppStateActions actions={normalized.actions} />
       )}
-    </section>
+    </dialog>
   );
 }

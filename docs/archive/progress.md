@@ -5110,3 +5110,25 @@ feature 或直接 fetch。真实 Next 16.3.2 临时验收页在 Chromium 1440×1
 `pnpm verify` 首次按已知 ENV-12 在 sandbox 的 `check:nul` 命中 `spawnSync git EPERM`，随后在授权环境原命令未跳项全绿：73 files
 passed、1 skipped，830 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint 全部通过。本地实现证据已闭环；Issue 评论、
 目标分支 CI 与关闭动作不在本提交内，推送后按远端真实状态回读。
+
+### 2026-08-31 | #191 review：冲突快照、错误参数与 modal 根因收口
+
+**真实性、历史与根因**：复核确认四条 review 均为真实缺陷。`git log/blame/-S` 显示相关实现都由 `6c29129` 首次引入，期间没有
+同一缺陷被反复局部修补；但 getter 安全属于同一提交内测试门槛不足：原测试只覆盖“读取即抛异常”，遗漏“首次合法、再次漂移”与
+inherited property。进一步审计同批 presentation normalizer 后发现 `AppState.title` 也先校验、后再次读取。其余三项分别源于把
+单字段 20,000 字符上限误当通用序列化快照上限、实现顺序未对照 local-left 真相源，以及只声明 ARIA modal 而没有建立真正的
+浏览器 modal 生命周期。本轮依既有 API/frontend/concurrency spec 纠偏，不改变范围、接口、状态机、数据模型或错误码。
+
+**根因级修复**：冲突文本不再用展示层任意长度判损坏，完整保留 Rule 的细纲/32 KiB 约束/16 KiB hook 组合视图及 500,000 字符
+L2 草稿，布局继续由 210px 滚动视口约束；DOM 固定本地快照在前、服务端 current 在后。组件改用原生 `<dialog>.showModal()`，
+由浏览器提供 top-layer、background inert 与 focus trap；组件显式把焦点移入安全“关闭”按钮，关闭按钮/Escape 均关闭并恢复
+原焦点，unmount cleanup 幂等收尾，fallback/零解决动作仍始终可退出。错误 params 在 unknown 边界只枚举并读取一次 own
+enumerable 标量，复制成冻结快照后再格式化，缺失/inherited key 只显示“未知”；`AppState.title` 同步改为单次局部快照。
+可复发判据登记为 `WEB-07/WEB-08`。
+
+**反例与验证**：新增 getter 两次返回不同值、inherited params、AppState getter 漂移、Rule 组合大快照、500,000 字符草稿、
+local/server DOM 顺序、native `showModal`、初始焦点、Escape/关闭与焦点恢复、滚动视口源码守卫。反例在旧实现上先稳定得到 7 项
+失败，修复后定向 3 files / 21 tests 全绿。完整 `pnpm verify` 首次按已知 ENV-12 在 sandbox 停于 `spawnSync git EPERM`，随后在
+授权环境原命令未跳项全绿：73 files passed、1 skipped，835 tests passed、1 skipped；docs/NUL/Prettier/TypeScript/ESLint
+全部通过。Next 16.3.2 Web production build 通过；真实 Chromium 1440×1000 与 500×844 窄屏断点确认 backdrop、初始焦点、
+本地优先布局、滚动边界及无横向溢出，临时验收路由与 dev server 已删除/关闭。本轮未 commit/push。
