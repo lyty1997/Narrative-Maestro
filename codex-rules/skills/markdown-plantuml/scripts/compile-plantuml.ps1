@@ -182,7 +182,7 @@ foreach ($diagramPath in $diagramFiles) {
     Write-Host "Compiling: $diagramName"
     Push-Location $resolvedOutDir
     try {
-        $output = & java -jar $resolvedJar -failfast2 "-t$Format" $diagramName 2>&1
+        $output = & java -jar $resolvedJar --stop-on-error "--$Format" $diagramName 2>&1
         $exitCode = $LASTEXITCODE
     }
     finally {

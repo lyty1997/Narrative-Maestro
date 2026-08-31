@@ -848,35 +848,9 @@ main lease。完整规约见 `docs/backend/agents/director-spec.md §6.1.2`、
 
 导入能力在 Phase 1 被定位为"让用户无缝迁入既有素材"的核心能力——不是简单的文件上传，而是要把散落的 Word、Markdown、自有设定文档，转化为可以立刻继续创作的结构化项目状态。整个导入流程可以用下图概括：
 
-```plantuml
-@startuml
-skinparam backgroundColor transparent
-start
-:用户进入 ONBOARDING;
-if (素材来源?) then (平台数据包)
-  :读取 meta head 识别头;
-  :按结构自动恢复;
-else (外部迁移素材)
-  :用户手动标注类型\n(大纲、正文、设定、草稿);
-  :解析与预处理;
-endif
-:进入 IMPORT_ANALYSIS;
-:高强度语义重建\n- 人物、势力、地点、物品\n- plotline、plot_event、伏笔\n- 大纲骨架、卷结构\n- 世界规则、力量体系;
-:生成分析报告\n(识别结果、重建结构、缺失项、风险、建议阶段);
-:用户逐项确认;
-if (素材是否达到最小可写门槛?) then (达到)
-  :Director 建议用户\n打开 auto_advance 开关;
-  if (用户打开 auto_advance?) then (是)
-    :跳过阶段确认\n直接进入建议阶段;
-  else (否)
-    :进入建议阶段的\n常规引导路径;
-  endif
-else (未达到)
-  :仅进入分析 / 建议模式\n不直接进生产流;
-endif
-stop
-@enduml
-```
+[![导入与语义重建流程静态预览](diagrams/import-semantic-rebuild.archify.png)](diagrams/import-semantic-rebuild.archify.html)
+
+[打开交互流程](diagrams/import-semantic-rebuild.archify.html) · [查看 Typed JSON 图表源](diagrams/import-semantic-rebuild.workflow.json)
 
 ### 9.1 导入识别策略
 

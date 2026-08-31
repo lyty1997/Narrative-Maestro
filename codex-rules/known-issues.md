@@ -31,6 +31,9 @@ GitHub：https://github.com/lyty1997
 | ENV-12 | `check:nul`、`spawnSync git EPERM`、沙箱                               | 这是验证脚本无法读取 Git 索引，不代表扫描通过；按审批机制在沙箱外重跑完整门禁，禁止跳过 `check:nul`。                               |
 | ENV-13 | Next 16、TypeScript 6、`--showConfig`、`E1417`、stdout 为空             | 先用同一路径独立确认 `tsc --showConfig` 是合法 JSON；若 Next CLI 捕获仍为空，TS 6 可设 `experimental.useTypeScriptCli=false` 改用 compiler API checker，禁止以 `ignoreBuildErrors` 跳过类型检查。 |
 | ENV-14 | Next rewrite、SSE、gzip、首 chunk 到 terminal 后才到                    | 小 SSE chunk 会被 Next 内建 gzip 压缩窗口缓冲；仅在前置 Caddy/代理已有压缩时设 `compress=false`，并以“首个非终态事件先于 durable terminal”真实代理测试验收。 |
+| ENV-15 | Archify、Google Fonts、禁网、`loadEventFired`、自动更新检查              | vendored 模板必须移除远程字体并禁用自动更新检查；升级时重放 `.claude/skills/archify/LOCAL_CHANGES.md`，不得在普通绘图任务中联网更新。 |
+| ENV-16 | Archify、canonical PNG、整页截图、tree hash、CRLF                       | Typed JSON/固定 HTML 可做新鲜度检查；文档 PNG 只走 Viewer-native 导出并校验 viewBox×倍率，视觉截图只作临时证据；vendored 路径禁止换行转换，避免固定摘要跨平台漂移。 |
+| ENV-17 | PlantUML 1.2026、`-failfast2`、`-tsvg`、Node `spawnSync --pipe`、ETIMEDOUT | 1.2026 CLI 使用 `--stop-on-error --svg`；Node 同步 stdin pipe 可能已产出却不退出，门禁须把每图抽到临时 `.puml` 走文件编译；沙箱阻止 Node 启动 Java 时按权限规则在沙箱外重跑。 |
 
 ## LLM 配置与 Provider
 

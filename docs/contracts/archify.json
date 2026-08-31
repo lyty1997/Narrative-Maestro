@@ -1,0 +1,33 @@
+{
+  "schema_version": 2,
+  "upstream": {
+    "repository": "https://github.com/tt-a1i/archify",
+    "release": "v2.16.0",
+    "commit": "c826e6c3a7abad19c0f3cd1ca57207d54b1ad8de",
+    "package_version": "2.16.0"
+  },
+  "vendored_path": ".claude/skills/archify",
+  "skill_entrypoints": {
+    "claude": {
+      "path": ".claude/skills/archify/SKILL.md",
+      "mode": "canonical"
+    },
+    "codex": {
+      "path": ".agents/skills/archify/SKILL.md",
+      "metadata_path": ".agents/skills/archify/agents/openai.yaml",
+      "mode": "bridge",
+      "target": ".claude/skills/archify/SKILL.md"
+    }
+  },
+  "vendored_tree_sha256": "56c5c8bc004fe0d9bebd8a6fc61fd5240d8a99bd50e1026a188e1db393f96a17",
+  "network_policy": "disabled",
+  "diagram_source_policy": "one-editable-source-per-illustration",
+  "plantuml_coexistence": true,
+  "local_changes": [
+    "remove-remote-google-fonts",
+    "disable-automatic-update-check",
+    "define-plantuml-coexistence",
+    "enforce-native-document-png",
+    "runtime-only-package-metadata"
+  ]
+}

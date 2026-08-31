@@ -13,6 +13,7 @@ export default tseslint.config(
       "dist/**",
       "coverage/**",
       ".vitest/**",
+      ".claude/skills/archify/**",
       "apps/**/.next/**",
       "commitlint.config.cjs",
       "eslint.config.js",

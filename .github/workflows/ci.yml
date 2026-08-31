@@ -54,6 +54,45 @@ jobs:
       - name: Verify app builds
         run: pnpm build
 
+  diagrams:
+    name: Archify and PlantUML diagrams
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      ARCHIFY_UPDATE_CHECK_DISABLED: "1"
+      PUML_VERSION: "1.2026.1"
+      PUML_SHA256: "89c116168a2a0f7cf5292e11617ba22abd743f891914f1fec5bc9c7d257b3092"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 22
+
+      - name: Setup Java
+        uses: actions/setup-java@03ad4de0992f5dab5e18fcb136590ce7c4a0ac95 # v5.6.0
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Download pinned PlantUML
+        shell: bash
+        run: |
+          curl --fail --silent --show-error --location \
+            --output "${RUNNER_TEMP}/plantuml.jar" \
+            "https://github.com/plantuml/plantuml/releases/download/v${PUML_VERSION}/plantuml-${PUML_VERSION}.jar"
+          printf '%s  %s\n' "${PUML_SHA256}" "${RUNNER_TEMP}/plantuml.jar" | sha256sum --check --strict
+
+      - name: Check Archify and PlantUML diagrams
+        env:
+          PUML_JAR: ${{ runner.temp }}/plantuml.jar
+        run: node scripts/quality/check-diagrams.mjs
+
   dependency-audit:
     name: Dependency vulnerability audit
     runs-on: ubuntu-latest

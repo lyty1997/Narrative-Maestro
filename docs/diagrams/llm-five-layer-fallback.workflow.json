@@ -1,0 +1,252 @@
+{
+  "schema_version": 2,
+  "diagram_type": "workflow",
+  "meta": {
+    "title": "LLM Gateway 五层兜底链",
+    "locale": "zh-CN",
+    "quality_profile": "showcase",
+    "views": [
+      {
+        "id": "failure-escalation",
+        "label": "失败升级路径",
+        "focus": ["request", "retry", "provider_switch", "model_downgrade", "task_slice", "blocked"],
+        "note": "只有当前层耗尽或不适用时，才进入代价更高的下一层。"
+      },
+      {
+        "id": "success-exits",
+        "label": "成功出口",
+        "focus": [
+          "retry",
+          "success_retry",
+          "provider_switch",
+          "success_provider",
+          "model_downgrade",
+          "success_model",
+          "task_slice",
+          "success_slice"
+        ],
+        "note": "任一层成功都立即返回，不继续执行后续兜底。"
+      }
+    ]
+  },
+  "lanes": [
+    {
+      "id": "gateway",
+      "label": "LLM Gateway"
+    },
+    {
+      "id": "orchestrator",
+      "label": "调用方 / Orchestrator"
+    },
+    {
+      "id": "caller",
+      "label": "成功返回"
+    },
+    {
+      "id": "recovery",
+      "label": "持久失败与用户介入",
+      "variant": "exception"
+    }
+  ],
+  "phases": [
+    {
+      "id": "retry_route",
+      "label": "层 1–2：重试与路由",
+      "fromCol": 0,
+      "toCol": 2
+    },
+    {
+      "id": "degrade_slice",
+      "label": "层 3–4：降级与切片",
+      "fromCol": 3,
+      "toCol": 4,
+      "variant": "emphasis"
+    },
+    {
+      "id": "human",
+      "label": "层 5：用户介入",
+      "fromCol": 5,
+      "toCol": 5,
+      "variant": "security"
+    }
+  ],
+  "mainPath": ["request", "retry", "provider_switch", "model_downgrade", "task_slice", "blocked"],
+  "semanticChecks": {
+    "allowedRoots": ["request"],
+    "allowedTerminals": ["success_retry", "success_provider", "success_model", "success_slice", "blocked"]
+  },
+  "nodes": [
+    {
+      "id": "request",
+      "lane": "gateway",
+      "col": 0,
+      "type": "cloud",
+      "label": "LLM Request",
+      "sublabel": "进入 Gateway",
+      "width": 132
+    },
+    {
+      "id": "retry",
+      "lane": "gateway",
+      "col": 1,
+      "type": "backend",
+      "label": "层 1：同路由重试",
+      "sublabel": "按错误分类纠错，最多 5 次",
+      "width": 168
+    },
+    {
+      "id": "provider_switch",
+      "lane": "gateway",
+      "col": 2,
+      "type": "messagebus",
+      "label": "层 2：切 provider",
+      "sublabel": "同模型，最多 3 个渠道",
+      "width": 164
+    },
+    {
+      "id": "model_downgrade",
+      "lane": "gateway",
+      "col": 3,
+      "type": "cloud",
+      "label": "层 3：家族内降级",
+      "sublabel": "需用户允许；不跨模型家族",
+      "width": 172
+    },
+    {
+      "id": "task_slice",
+      "lane": "orchestrator",
+      "col": 4,
+      "type": "backend",
+      "label": "层 4：任务切片",
+      "sublabel": "分段、拆维度或拆 patch",
+      "width": 164
+    },
+    {
+      "id": "blocked",
+      "lane": "recovery",
+      "col": 5,
+      "type": "security",
+      "label": "层 5：进入 BLOCKED",
+      "sublabel": "持久化事件并等待用户决策",
+      "width": 178
+    },
+    {
+      "id": "success_retry",
+      "lane": "caller",
+      "col": 1,
+      "type": "frontend",
+      "label": "返回响应",
+      "sublabel": "层 1 成功",
+      "width": 128
+    },
+    {
+      "id": "success_provider",
+      "lane": "caller",
+      "col": 2,
+      "type": "frontend",
+      "label": "返回响应",
+      "sublabel": "层 2 成功",
+      "width": 128
+    },
+    {
+      "id": "success_model",
+      "lane": "caller",
+      "col": 3,
+      "type": "frontend",
+      "label": "返回响应",
+      "sublabel": "携带 fallback_path",
+      "width": 142
+    },
+    {
+      "id": "success_slice",
+      "lane": "caller",
+      "col": 4,
+      "type": "frontend",
+      "label": "合并后返回",
+      "sublabel": "全部切片成功",
+      "width": 138
+    }
+  ],
+  "edges": [
+    {
+      "id": "request_retry",
+      "from": "request",
+      "to": "retry"
+    },
+    {
+      "id": "retry_provider",
+      "from": "retry",
+      "to": "provider_switch",
+      "label": "5 次耗尽"
+    },
+    {
+      "id": "provider_model",
+      "from": "provider_switch",
+      "to": "model_downgrade",
+      "label": "渠道均失败"
+    },
+    {
+      "id": "model_slice",
+      "from": "model_downgrade",
+      "to": "task_slice",
+      "label": "不允许或降级失败"
+    },
+    {
+      "id": "slice_blocked",
+      "from": "task_slice",
+      "to": "blocked",
+      "label": "不可切片或合并失败",
+      "variant": "security"
+    },
+    {
+      "id": "retry_success",
+      "from": "retry",
+      "to": "success_retry",
+      "label": "成功",
+      "variant": "emphasis",
+      "role": "return"
+    },
+    {
+      "id": "provider_success",
+      "from": "provider_switch",
+      "to": "success_provider",
+      "label": "成功",
+      "variant": "emphasis",
+      "role": "return"
+    },
+    {
+      "id": "model_success",
+      "from": "model_downgrade",
+      "to": "success_model",
+      "label": "成功",
+      "variant": "emphasis",
+      "role": "return"
+    },
+    {
+      "id": "slice_success",
+      "from": "task_slice",
+      "to": "success_slice",
+      "label": "全部成功",
+      "variant": "emphasis",
+      "role": "return"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "violet",
+      "title": "有界升级",
+      "items": [
+        "层 2 只切 provider，不改变模型；层 3 只在同一家族内降级",
+        "Writer 章节草稿默认不允许模型降级"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "层 5 用户选项",
+      "items": [
+        "EventStore 写 llm_call_blocked，任务状态持久化为 BLOCKED",
+        "用户可切 BYOK、换模型、跳过本次或进入离线模式"
+      ]
+    }
+  ]
+}
