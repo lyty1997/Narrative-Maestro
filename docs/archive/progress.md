@@ -5050,3 +5050,25 @@ error + done、三类 terminal、terminal-only success replay、sequence duplica
 14 tests passed。完整 `pnpm verify` 首次按已知 ENV-12 在 sandbox 的 `check:nul` 命中 `spawnSync git EPERM`，随后在授权环境原命令
 全绿：68 files passed、1 skipped，778 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint 全部通过；Next 16.3.2 Web
 production build 完成静态 prerender。本轮尚未 commit/push，GitHub Issue 完成证据与目标分支 CI 待后续归档。
+
+### 2026-08-31 | #190 review：成功终态证据与长流 preview 根因收口
+
+**真实性与历史判断**：两条 review 均为真实缺陷，具体代码都由 `ec76cdf` 首次引入，并非 reducer 内反复局部修补；但都属于已知
+不变量跨层复发。live `done.succeeded` 必须观察到 succeeded usage 的规则早在 `63f4098` 的 API mapper 落实，`7fcf51e` 又只为
+terminal replay 开放不重放 usage 的例外，新 Web reducer 重写 ID 后缀校验时漏了 attempt status。preview 每 delta 展开数组则在正常
+16k Writer token 流上形成 O(n²)，而前一日 `2bd12d4` 才修过 SSE parser 同类前缀重复处理并登记 `WEB-05`；原规则与测试只覆盖
+framing/短流，没有覆盖所有 stream accumulator。
+
+**根因级实现**：shared 新增纯跨 chunk terminal usage validator，以显式 `live | terminal_replay` 模式单源校验 succeeded attempt、
+terminal ID 唯一性与 observed journal 有序后缀；API mapper 与 Web reducer 共同调用。reducer 只把无 gap 的
+`sequence 1 progress(completed) → sequence 2 done.succeeded` 识别为成功重放，裸 done、已有 live 阶段/content 却零 usage、以及全
+failed/partial_failed journal 均 fail loud；API mapper 也只允许 virgin 实例进入 replay，shared/两端 switch 以 `never` 穷尽新增
+violation，避免模式标签或未来枚举扩展再次静默放行。content/thinking preview 改用 Writer feature-local 的反向持久分段链；append 每次只分配
+一个节点并引用旧 tail，保持纯 reducer 与旧快照不变，presentation 边界通过非递归 helper 单次 materialize。前端真相源、并发规则及
+`WEB-05/WEB-06` 同步固定跨层 validator 与所有流 accumulator 的复杂度反例。
+
+**验证**：定向 shared/mapper/reducer 3 files / 35 tests 全绿，覆盖 all-failed、partial_failed、replay-after-live-prefix、规范 replay、零 usage 非 replay、Proxy
+access-bomb、旧 tail identity 与 content/thinking 各 16k 交错长流保序/不爆栈；TypeScript、相关 ESLint、docs 与 diff check 通过。
+完整 `pnpm verify` 首次按已知 `ENV-12` 在 sandbox 的 `check:nul` 命中 `spawnSync git EPERM`，随后在授权环境原命令未跳项全绿：
+69 files passed、1 skipped，792 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint 全部通过；Next 16.3.2 Web production
+build 成功完成静态 prerender。本轮未 commit/push。

@@ -4,7 +4,18 @@
  * 文件摘要：将 Writer typed SSE chunk 归约为 attempt-local 预览、usage journal 与显式 durable/reconcile effects。
  */
 
-import type { WriterDonePayload, WriterProgressStage, WriterSseChunk } from "@narrative-maestro/shared";
+import {
+  findWriterTerminalUsageViolation,
+  type WriterDonePayload,
+  type WriterProgressStage,
+  type WriterSseChunk
+} from "@narrative-maestro/shared";
+
+import {
+  appendWriterPreviewSegment,
+  createWriterPreviewSegments,
+  type WriterPreviewSegments
+} from "./preview-segments.ts";
 
 type WriterContentChunk = Extract<WriterSseChunk, { readonly type: "content" }>;
 type WriterThinkingChunk = Extract<WriterSseChunk, { readonly type: "thinking" }>;
@@ -29,9 +40,10 @@ export type WriterStreamReception =
 export type WriterPreviewDisposition = "attempt_only" | "discarded" | "durable_refetch_required";
 
 export interface WriterStreamPreview {
-  readonly contentChunks: readonly WriterContentChunk[];
+  /** 持久分段使每个 content delta 保持 O(1) append；consumer 只能按有界批次 materialize，禁止逐 delta 展开。 */
+  readonly contentChunks: WriterPreviewSegments<WriterContentChunk>;
   /** 原始 thinking 只供诊断/阶段判断，普通用户界面不得直接渲染。 */
-  readonly diagnosticThinkingChunks: readonly WriterThinkingChunk[];
+  readonly diagnosticThinkingChunks: WriterPreviewSegments<WriterThinkingChunk>;
   /** preview 永远不是 durable 正文；成功也只能等待权威 refetch。 */
   readonly disposition: WriterPreviewDisposition;
 }
@@ -120,8 +132,8 @@ export function createWriterStreamState(): WriterStreamState {
     streamError: null,
     terminal: null,
     preview: {
-      contentChunks: [],
-      diagnosticThinkingChunks: [],
+      contentChunks: createWriterPreviewSegments(),
+      diagnosticThinkingChunks: createWriterPreviewSegments(),
       disposition: "attempt_only"
     }
   };
@@ -136,7 +148,7 @@ function assertNever(value: never): never {
 }
 
 function hasPartialPreview(preview: Readonly<WriterStreamPreview>): boolean {
-  return preview.contentChunks.length > 0 || preview.diagnosticThinkingChunks.length > 0;
+  return preview.contentChunks.count > 0 || preview.diagnosticThinkingChunks.count > 0;
 }
 
 function discardPartialPreviewEffect(
@@ -147,8 +159,8 @@ function discardPartialPreviewEffect(
   return {
     type: "discard_partial_preview",
     reason,
-    hadContent: preview.contentChunks.length > 0,
-    hadThinking: preview.diagnosticThinkingChunks.length > 0
+    hadContent: preview.contentChunks.count > 0,
+    hadThinking: preview.diagnosticThinkingChunks.count > 0
   };
 }
 
@@ -209,28 +221,62 @@ function usageId(entry: Readonly<WriterUsageChunk>): string {
 
 function assertTerminalUsageMatchesJournal(
   usageJournal: readonly WriterUsageChunk[],
-  payload: Readonly<WriterDonePayload>
+  payload: Readonly<WriterDonePayload>,
+  deliveryMode: "live" | "terminal_replay"
 ): void {
-  const terminalIds = payload.usage_event_ids ?? [];
-  if (new Set(terminalIds).size !== terminalIds.length) {
-    throw new WriterStreamReducerError(
-      "terminal_usage_mismatch",
-      "Writer done.usage_event_ids 不能包含重复 identity"
-    );
+  const violation = findWriterTerminalUsageViolation({
+    terminal: payload,
+    observedUsage: usageJournal.map((entry) => entry.payload),
+    deliveryMode
+  });
+  switch (violation) {
+    case null:
+      return;
+    case "successful_attempt_missing":
+      throw new WriterStreamReducerError(
+        "terminal_protocol_violation",
+        "Writer done.succeeded 前必须收到 attempt_status=succeeded 的 usage"
+      );
+    case "terminal_replay_contains_observed_usage":
+      throw new WriterStreamReducerError(
+        "terminal_protocol_violation",
+        "Writer terminal replay 不能包含当前 stream usage journal"
+      );
+    case "duplicate_terminal_usage_identity":
+      throw new WriterStreamReducerError(
+        "terminal_usage_mismatch",
+        "Writer done.usage_event_ids 不能包含重复 identity"
+      );
+    case "observed_usage_not_covered":
+      throw new WriterStreamReducerError(
+        "terminal_usage_mismatch",
+        "Writer done.usage_event_ids 未覆盖当前 stream 已接收的 usage journal"
+      );
+    case "observed_usage_not_ordered_suffix":
+      throw new WriterStreamReducerError(
+        "terminal_usage_mismatch",
+        "Writer done.usage_event_ids 必须以当前 stream usage journal 作为有序后缀"
+      );
+    default:
+      return assertNever(violation);
   }
-  if (usageJournal.length > terminalIds.length) {
-    throw new WriterStreamReducerError(
-      "terminal_usage_mismatch",
-      "Writer done.usage_event_ids 未覆盖当前 stream 已接收的 usage journal"
-    );
-  }
-  const suffixOffset = terminalIds.length - usageJournal.length;
-  if (usageJournal.some((entry, index) => usageId(entry) !== terminalIds[suffixOffset + index])) {
-    throw new WriterStreamReducerError(
-      "terminal_usage_mismatch",
-      "Writer done.usage_event_ids 必须以当前 stream usage journal 作为有序后缀"
-    );
-  }
+}
+
+function isCanonicalSuccessReplay(
+  state: Readonly<WriterStreamState>,
+  chunk: Readonly<WriterDoneChunk>
+): boolean {
+  return (
+    chunk.payload.completion_status === "succeeded" &&
+    !state.desynced &&
+    state.lastSequence === 2 &&
+    chunk.sequence === 2 &&
+    state.progress?.sequence === 1 &&
+    state.progress.payload.stage === "completed" &&
+    state.usageJournal.length === 0 &&
+    state.preview.contentChunks.count === 0 &&
+    state.preview.diagnosticThinkingChunks.count === 0
+  );
 }
 
 function assertTerminalProtocol(state: Readonly<WriterStreamState>, chunk: Readonly<WriterDoneChunk>): void {
@@ -247,7 +293,11 @@ function assertTerminalProtocol(state: Readonly<WriterStreamState>, chunk: Reado
       "Writer SSE error 后的 done 必须是 failed"
     );
   }
-  assertTerminalUsageMatchesJournal(state.usageJournal, chunk.payload);
+  assertTerminalUsageMatchesJournal(
+    state.usageJournal,
+    chunk.payload,
+    isCanonicalSuccessReplay(state, chunk) ? "terminal_replay" : "live"
+  );
 }
 
 function withGap(
@@ -336,7 +386,7 @@ function reduceChunk(state: WriterStreamState, chunk: Readonly<WriterSseChunk>):
           status: activeStreamingStatus(next.status),
           preview: {
             ...next.preview,
-            contentChunks: [...next.preview.contentChunks, chunk]
+            contentChunks: appendWriterPreviewSegment(next.preview.contentChunks, chunk)
           }
         },
         effects: sequenced.effects
@@ -348,7 +398,7 @@ function reduceChunk(state: WriterStreamState, chunk: Readonly<WriterSseChunk>):
           status: activeStreamingStatus(next.status),
           preview: {
             ...next.preview,
-            diagnosticThinkingChunks: [...next.preview.diagnosticThinkingChunks, chunk]
+            diagnosticThinkingChunks: appendWriterPreviewSegment(next.preview.diagnosticThinkingChunks, chunk)
           }
         },
         effects: sequenced.effects

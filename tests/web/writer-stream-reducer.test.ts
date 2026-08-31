@@ -18,6 +18,11 @@ import {
   type WriterStreamReduction,
   type WriterStreamState
 } from "../../apps/web/src/features/writer/stream-reducer.ts";
+import {
+  appendWriterPreviewSegment,
+  createWriterPreviewSegments,
+  materializeWriterPreviewSegments
+} from "../../apps/web/src/features/writer/preview-segments.ts";
 
 const TRACE_ID = "00000000-0000-7000-8000-000000000101";
 const REQUEST_ID = "00000000-0000-7000-8000-000000000102";
@@ -247,12 +252,14 @@ describe("reduceWriterStream normal 与 terminal golden", () => {
         cost_microunits: 240
       }
     ]);
-    expect(result.state.preview.contentChunks.map((entry) => entry.payload.text)).toEqual([
-      "权威 refetch 前的临时正文"
-    ]);
-    expect(result.state.preview.diagnosticThinkingChunks.map((entry) => entry.payload.text)).toEqual([
-      "仅诊断的推理片段"
-    ]);
+    expect(
+      materializeWriterPreviewSegments(result.state.preview.contentChunks).map((entry) => entry.payload.text)
+    ).toEqual(["权威 refetch 前的临时正文"]);
+    expect(
+      materializeWriterPreviewSegments(result.state.preview.diagnosticThinkingChunks).map(
+        (entry) => entry.payload.text
+      )
+    ).toEqual(["仅诊断的推理片段"]);
     expect(result.effects).toHaveLength(1);
     expect(result.effects[0]).toMatchObject({
       type: "refetch_durable_chapter",
@@ -333,12 +340,32 @@ describe("reduceWriterStream normal 与 terminal golden", () => {
     expect(result.statuses).toEqual(["connecting", "updating_chapter", "completed"]);
     expect(result.state.usageJournal).toEqual([]);
     expect(result.state.preview).toEqual({
-      contentChunks: [],
-      diagnosticThinkingChunks: [],
+      contentChunks: createWriterPreviewSegments(),
+      diagnosticThinkingChunks: createWriterPreviewSegments(),
       disposition: "durable_refetch_required"
     });
     expect(result.effects).toHaveLength(1);
     expect(result.effects[0]?.type).toBe("refetch_durable_chapter");
+  });
+
+  it("零 usage 只允许规范 terminal replay，live 或裸 done.succeeded 都 fail loud", () => {
+    expectReducerFailure(
+      () => applyChunk(connectedState(), doneSucceeded(1, [PRIOR_USAGE_ID])),
+      "terminal_protocol_violation"
+    );
+
+    const liveState = applyChunk(connectedState(), content(1, "缺少 usage 的 live content")).state;
+    expectReducerFailure(
+      () => applyChunk(liveState, doneSucceeded(2, [PRIOR_USAGE_ID])),
+      "terminal_protocol_violation"
+    );
+
+    let stagedLiveState = applyChunk(connectedState(), progress(1, "queued")).state;
+    stagedLiveState = applyChunk(stagedLiveState, progress(2, "completed")).state;
+    expectReducerFailure(
+      () => applyChunk(stagedLiveState, doneSucceeded(3, [PRIOR_USAGE_ID])),
+      "terminal_protocol_violation"
+    );
   });
 });
 
@@ -353,7 +380,9 @@ describe("reduceWriterStream identity、gap 与 fail-loud", () => {
 
     const gap = applyChunk(state, content(3, "C"));
     expect(gap.state).toMatchObject({ lastSequence: 3, desynced: true });
-    expect(gap.state.preview.contentChunks.map((entry) => entry.payload.text)).toEqual(["A", "C"]);
+    expect(
+      materializeWriterPreviewSegments(gap.state.preview.contentChunks).map((entry) => entry.payload.text)
+    ).toEqual(["A", "C"]);
     expect(gap.effects).toEqual([
       { type: "prompt_stream_refresh", expectedSequence: 2, receivedSequence: 3 }
     ]);
@@ -405,6 +434,35 @@ describe("reduceWriterStream identity、gap 与 fail-loud", () => {
     expect(terminal.state.status).toBe("completed");
   });
 
+  it("全 failed/partial_failed journal 即使 terminal IDs 完全匹配也拒绝 succeeded", () => {
+    const cases = [["failed"], ["partial_failed"], ["failed", "partial_failed"]] as const;
+
+    for (const attemptStatuses of cases) {
+      let state = connectedState();
+      const usageEventIds: string[] = [];
+      for (const [index, attemptStatus] of attemptStatuses.entries()) {
+        const usageEventId = index === 0 ? USAGE_ID_1 : USAGE_ID_2;
+        usageEventIds.push(usageEventId);
+        state = applyChunk(
+          state,
+          usage(index + 1, {
+            usageEventId,
+            callId: index === 0 ? CALL_ID_1 : CALL_ID_2,
+            attemptNo: index + 1,
+            attemptStatus,
+            costMicrounits: 100 + index
+          })
+        ).state;
+      }
+
+      expectReducerFailure(
+        () =>
+          applyChunk(state, doneSucceeded(attemptStatuses.length + 1, [PRIOR_USAGE_ID, ...usageEventIds])),
+        "terminal_protocol_violation"
+      );
+    }
+  });
+
   it("terminal 后忽略旧 sequence 精确重放，但拒绝更高 sequence 的迟到语义 chunk", () => {
     const terminal = applyChunk(connectedState(), doneCancelled(1));
     const duplicate = applyChunk(terminal.state, doneCancelled(1));
@@ -438,9 +496,67 @@ describe("reduceWriterStream identity、gap 与 fail-loud", () => {
       "terminal_usage_mismatch"
     );
     expectReducerFailure(
-      () => applyChunk(connectedState(), doneSucceeded(1, [USAGE_ID_1, USAGE_ID_1])),
+      () => applyChunk(usageState, doneSucceeded(2, [USAGE_ID_1, USAGE_ID_1])),
       "terminal_usage_mismatch"
     );
+  });
+});
+
+describe("Writer preview 持久分段", () => {
+  it("append 只读取旧 tail count，并保持旧快照与 previous identity", () => {
+    const first = appendWriterPreviewSegment(createWriterPreviewSegments<WriterSseChunk>(), content(1, "A"));
+    const accessed: PropertyKey[] = [];
+    const guarded = new Proxy(first, {
+      get(target, property, receiver) {
+        accessed.push(property);
+        if (property !== "count") throw new Error(`append 意外读取旧前缀属性 ${String(property)}`);
+        return Reflect.get(target, property, receiver);
+      }
+    });
+
+    const second = appendWriterPreviewSegment(guarded, content(2, "B"));
+    expect(accessed).toEqual(["count"]);
+    if (second.kind !== "segment") throw new Error("append 后必须得到非空 segment");
+    expect(second.previous).toBe(guarded);
+    expect(materializeWriterPreviewSegments(first)).toMatchObject([{ payload: { text: "A" } }]);
+  });
+
+  it("content/thinking 各 16k delta 均 O(1) 结构共享，单次迭代 materialize 保序", () => {
+    const initial = connectedState();
+    const emptyContent = initial.preview.contentChunks;
+    const emptyThinking = initial.preview.diagnosticThinkingChunks;
+    let state = initial;
+
+    for (let sequence = 1; sequence <= 32_000; sequence += 1) {
+      if (sequence % 2 === 1) {
+        const previous = state.preview.contentChunks;
+        const reduction = applyChunk(state, content(sequence, `C${String(sequence)}`));
+        const current = reduction.state.preview.contentChunks;
+        if (current.kind !== "segment" || current.previous !== previous) {
+          throw new Error("content append 未直接结构共享旧 tail");
+        }
+        state = reduction.state;
+      } else {
+        const previous = state.preview.diagnosticThinkingChunks;
+        const reduction = applyChunk(state, thinking(sequence, `T${String(sequence)}`));
+        const current = reduction.state.preview.diagnosticThinkingChunks;
+        if (current.kind !== "segment" || current.previous !== previous) {
+          throw new Error("thinking append 未直接结构共享旧 tail");
+        }
+        state = reduction.state;
+      }
+    }
+
+    expect(emptyContent).toBe(createWriterPreviewSegments());
+    expect(emptyThinking).toBe(createWriterPreviewSegments());
+    const contentChunks = materializeWriterPreviewSegments(state.preview.contentChunks);
+    const thinkingChunks = materializeWriterPreviewSegments(state.preview.diagnosticThinkingChunks);
+    expect(contentChunks).toHaveLength(16_000);
+    expect(thinkingChunks).toHaveLength(16_000);
+    expect(contentChunks[0]?.sequence).toBe(1);
+    expect(contentChunks.at(-1)?.sequence).toBe(31_999);
+    expect(thinkingChunks[0]?.sequence).toBe(2);
+    expect(thinkingChunks.at(-1)?.sequence).toBe(32_000);
   });
 });
 
@@ -514,7 +630,7 @@ describe("reduceWriterStream transport 与 durability 边界", () => {
   });
 
   it("done 后正常 EOF/cleanup abort 幂等无 effect，关闭后更高 sequence chunk fail loud", () => {
-    const completed = applyChunk(connectedState(), doneSucceeded(1, [PRIOR_USAGE_ID])).state;
+    const completed = reduceChunks([progress(1, "completed"), doneSucceeded(2, [PRIOR_USAGE_ID])]).state;
     const ended = reduceWriterStream(completed, { type: "stream_ended" });
     expect(ended.state).toBe(completed);
     expect(ended.effects).toEqual([]);

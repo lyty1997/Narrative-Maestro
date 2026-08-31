@@ -6,7 +6,7 @@
 
 import { z } from "zod";
 
-import { CurrencyCodeSchema, IsoDateSchema, UuidSchema } from "./common.ts";
+import { CurrencyCodeSchema, IsoDateSchema, UuidSchema, type UUIDv7 } from "./common.ts";
 import {
   ContentSafetyBlockedParamsSchema,
   ContentSafetyBlockedSnapshotSchema,
@@ -234,6 +234,69 @@ export const WriterDonePayloadSchema = z.discriminatedUnion("completion_status",
     .strict()
 ]);
 export type WriterDonePayload = z.infer<typeof WriterDonePayloadSchema>;
+
+export interface WriterObservedUsageEvidence {
+  readonly usage_event_id: UUIDv7;
+  readonly attempt_status: WriterUsagePayload["attempt_status"];
+}
+
+export type WriterTerminalUsageViolation =
+  | "successful_attempt_missing"
+  | "terminal_replay_contains_observed_usage"
+  | "duplicate_terminal_usage_identity"
+  | "observed_usage_not_covered"
+  | "observed_usage_not_ordered_suffix";
+
+export type WriterTerminalDeliveryMode = "live" | "terminal_replay";
+
+export interface WriterTerminalUsageValidationInput {
+  readonly terminal: Readonly<WriterDonePayload>;
+  readonly observedUsage: readonly Readonly<WriterObservedUsageEvidence>[];
+  /** terminal replay 不重放 usage；live success 即使 journal 为空也必须 fail closed。 */
+  readonly deliveryMode: WriterTerminalDeliveryMode;
+}
+
+/**
+ * 校验跨 chunk 的 Writer usage/terminal 语义；单个 zod payload 无法表达这组时序不变量。
+ */
+export function findWriterTerminalUsageViolation(
+  input: Readonly<WriterTerminalUsageValidationInput>
+): WriterTerminalUsageViolation | null {
+  switch (input.deliveryMode) {
+    case "live":
+      if (
+        input.terminal.completion_status === "succeeded" &&
+        !input.observedUsage.some((usage) => usage.attempt_status === "succeeded")
+      ) {
+        return "successful_attempt_missing";
+      }
+      break;
+    case "terminal_replay":
+      if (input.observedUsage.length > 0) return "terminal_replay_contains_observed_usage";
+      break;
+    default:
+      return assertNeverTerminalDeliveryMode(input.deliveryMode);
+  }
+
+  const terminalIds = input.terminal.usage_event_ids ?? [];
+  if (new Set(terminalIds).size !== terminalIds.length) {
+    return "duplicate_terminal_usage_identity";
+  }
+  if (input.observedUsage.length > terminalIds.length) {
+    return "observed_usage_not_covered";
+  }
+  const suffixOffset = terminalIds.length - input.observedUsage.length;
+  if (
+    input.observedUsage.some((usage, index) => usage.usage_event_id !== terminalIds[suffixOffset + index])
+  ) {
+    return "observed_usage_not_ordered_suffix";
+  }
+  return null;
+}
+
+function assertNeverTerminalDeliveryMode(value: never): never {
+  throw new Error(`未处理的 Writer terminal delivery mode: ${String(value)}`);
+}
 
 const WriterSseEnvelopeFields = {
   sequence: PositiveSequenceSchema,
