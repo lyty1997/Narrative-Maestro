@@ -88,11 +88,13 @@ export interface UnknownErrorPresentation {
 
 export type ErrorPresentation = KnownApiErrorPresentation | UnknownErrorPresentation;
 
+const UNKNOWN_ERROR_REFERENCES: readonly [] = Object.freeze([]);
+
 export const UNKNOWN_ERROR_PRESENTATION: UnknownErrorPresentation = Object.freeze<UnknownErrorPresentation>({
   kind: "unknown_error",
   errorCode: "system.unknown",
   message: ERROR_MESSAGES["system.unknown"],
-  references: []
+  references: UNKNOWN_ERROR_REFERENCES
 });
 
 function formatParameter(value: ErrorParams[string] | undefined): string {
@@ -180,24 +182,25 @@ export function presentApiError(error: unknown): ErrorPresentation {
       return UNKNOWN_ERROR_PRESENTATION;
     }
 
-    return {
+    const references: readonly [ErrorReferencePresentation, ErrorReferencePresentation] = Object.freeze([
+      Object.freeze({
+        kind: "request",
+        label: "请求编号",
+        shortId: shortenErrorReference(requestIdResult.data)
+      }),
+      Object.freeze({
+        kind: "trace",
+        label: "追踪编号",
+        shortId: shortenErrorReference(traceIdResult.data)
+      })
+    ]);
+    return Object.freeze({
       kind: "api_error",
       errorCode: errorCodeResult.data,
       message: formatErrorMessageFromSnapshot(errorCodeResult.data, params),
       httpStatus,
-      references: [
-        {
-          kind: "request",
-          label: "请求编号",
-          shortId: shortenErrorReference(requestIdResult.data)
-        },
-        {
-          kind: "trace",
-          label: "追踪编号",
-          shortId: shortenErrorReference(traceIdResult.data)
-        }
-      ]
-    };
+      references
+    });
   } catch {
     return UNKNOWN_ERROR_PRESENTATION;
   }

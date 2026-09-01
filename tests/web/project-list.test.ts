@@ -352,4 +352,117 @@ describe("useProjectList", () => {
 
     view.unmount();
   });
+
+  it("后台 refetch 期间排队一次 loadMore，并让重复点击加入同一 forward 请求", async () => {
+    const backgroundPage = deferred<Response>();
+    const secondPage = deferred<Response>();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(successEnvelope([project(1)], null, CURSOR_2))
+      .mockImplementationOnce(() => backgroundPage.promise)
+      .mockImplementationOnce(() => secondPage.promise);
+    vi.stubGlobal("fetch", fetchMock);
+    const client = createTestQueryClient();
+    const wrapper = ({ children }: PropsWithChildren): ReactElement =>
+      createElement(QueryClientProvider, { client }, children);
+    const view = renderHook(useProjectList, { wrapper });
+
+    await waitFor(() => {
+      expect(view.result.current.isSuccess).toBe(true);
+    });
+
+    let backgroundRefetch: ReturnType<typeof view.result.current.refetch> | undefined;
+    act(() => {
+      backgroundRefetch = view.result.current.refetch();
+    });
+    await waitFor(() => {
+      expect(view.result.current.isRefetching).toBe(true);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+    expect(fetchMock.mock.calls[1]?.[0]).toBe("/api/v1/projects?limit=20");
+
+    let firstLoad: Promise<void> | undefined;
+    let secondLoad: Promise<void> | undefined;
+    act(() => {
+      firstLoad = view.result.current.loadMore();
+      secondLoad = view.result.current.loadMore();
+    });
+    if (backgroundRefetch === undefined || firstLoad === undefined || secondLoad === undefined) {
+      throw new Error("Project list 并发测试 promise 未初始化");
+    }
+    const duplicateLoadsSharePromise = firstLoad === secondLoad;
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    act(() => {
+      backgroundPage.resolve(successEnvelope([project(1)], null, CURSOR_2));
+    });
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    });
+    expect(fetchMock.mock.calls[2]?.[0]).toBe(`/api/v1/projects?limit=20&cursor=${CURSOR_2}`);
+
+    await act(async () => {
+      secondPage.resolve(successEnvelope([project(2)], CURSOR_2, null));
+      await Promise.all([backgroundRefetch, firstLoad, secondLoad]);
+    });
+    await waitFor(() => {
+      expect(view.result.current.projects).toEqual([project(1), project(2)]);
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(duplicateLoadsSharePromise).toBe(true);
+
+    view.unmount();
+  });
+
+  it("即使 loadMore 持有 refetch 前的 render 快照，也不会把 forward 请求并入后台 fetch", async () => {
+    const backgroundPage = deferred<Response>();
+    const secondPage = deferred<Response>();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(successEnvelope([project(1)], null, CURSOR_2))
+      .mockImplementationOnce(() => backgroundPage.promise)
+      .mockImplementationOnce(() => secondPage.promise);
+    vi.stubGlobal("fetch", fetchMock);
+    const client = createTestQueryClient();
+    const wrapper = ({ children }: PropsWithChildren): ReactElement =>
+      createElement(QueryClientProvider, { client }, children);
+    const view = renderHook(useProjectList, { wrapper });
+
+    await waitFor(() => {
+      expect(view.result.current.isSuccess).toBe(true);
+    });
+    const loadMoreBeforeRefetchRender = view.result.current.loadMore;
+
+    let backgroundRefetch: ReturnType<typeof view.result.current.refetch> | undefined;
+    act(() => {
+      backgroundRefetch = view.result.current.refetch();
+    });
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    let load: Promise<void> | undefined;
+    act(() => {
+      load = loadMoreBeforeRefetchRender();
+    });
+    if (backgroundRefetch === undefined || load === undefined) {
+      throw new Error("Project list 竞态测试 promise 未初始化");
+    }
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    });
+    expect(fetchMock.mock.calls[2]?.[0]).toBe(`/api/v1/projects?limit=20&cursor=${CURSOR_2}`);
+
+    await act(async () => {
+      backgroundPage.resolve(successEnvelope([project(1)], null, CURSOR_2));
+      secondPage.resolve(successEnvelope([project(2)], CURSOR_2, null));
+      await Promise.all([backgroundRefetch, load]);
+    });
+    await waitFor(() => {
+      expect(view.result.current.projects).toEqual([project(1), project(2)]);
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    view.unmount();
+  });
 });

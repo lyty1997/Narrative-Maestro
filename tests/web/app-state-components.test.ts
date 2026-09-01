@@ -19,6 +19,7 @@ import type {
   AppErrorStateModel,
   AppStateModel
 } from "../../apps/web/src/ui/app-state-model.ts";
+import { normalizeAppStateModel } from "../../apps/web/src/ui/app-state-model.ts";
 import { ConflictDialog, type ConflictDialogModel } from "../../apps/web/src/ui/conflict-dialog.tsx";
 
 const REQUEST_ID = "018f0000-0000-7000-8000-000000000191";
@@ -244,6 +245,76 @@ describe("AppState", () => {
     expect(screen.getByRole("status")).toHaveTextContent("已验证标题");
     expect(screen.getByRole("status")).not.toHaveTextContent("未验证的第二次读取");
     expect(titleReads).toBe(1);
+  });
+
+  it("error 路径复用同一已验证 presentation，不再次读取原始跨 realm 错误", () => {
+    let errorCodeReads = 0;
+    const getterBackedError = {
+      get errorCode(): "chapter.not_found" | "system.unknown" {
+        errorCodeReads += 1;
+        return errorCodeReads === 1 ? "chapter.not_found" : "system.unknown";
+      },
+      params: {},
+      httpStatus: 404,
+      requestId: REQUEST_ID,
+      traceId: TRACE_ID
+    };
+    const rawModel: AppErrorStateModel = {
+      kind: "error",
+      title: "章节读取失败",
+      error: getterBackedError,
+      actions: []
+    };
+
+    render(createElement(AppState, { model: rawModel }));
+
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("章节不存在或已不可访问。");
+    expect(alert).not.toHaveTextContent("发生未预期错误");
+    expect(errorCodeReads).toBe(1);
+  });
+
+  it("页面状态 normalizer 对自己产生的快照幂等，公共 raw 入口仍拒绝伪造 presentation", () => {
+    const normalized = normalizeAppStateModel({
+      kind: "error",
+      title: "章节读取失败",
+      error: new ApiError({
+        errorCode: "chapter.not_found",
+        params: {},
+        httpStatus: 404,
+        requestId: REQUEST_ID,
+        traceId: TRACE_ID
+      }),
+      actions: []
+    });
+    expect(normalizeAppStateModel(normalized)).toBe(normalized);
+    expect(Object.isFrozen(normalized)).toBe(true);
+    if (normalized.kind !== "error") throw new Error("测试模型必须归一化为 error");
+    expect(Object.hasOwn(normalized, "error")).toBe(false);
+    expect(Object.isFrozen(normalized.presentation)).toBe(true);
+    expect(Object.isFrozen(normalized.presentation.references)).toBe(true);
+    expect(Object.isFrozen(normalized.actions)).toBe(true);
+
+    render(
+      createElement(AppErrorState, {
+        model: {
+          kind: "error",
+          title: "伪造展示",
+          error: new Error("不得展示"),
+          presentation: {
+            kind: "api_error",
+            errorCode: "chapter.not_found",
+            message: "伪造的已验证文案",
+            httpStatus: 404,
+            references: []
+          },
+          actions: []
+        } as unknown as AppErrorStateModel
+      })
+    );
+
+    expect(screen.getByRole("alert")).toHaveTextContent("发生未预期错误");
+    expect(screen.getByRole("alert")).not.toHaveTextContent("伪造的已验证文案");
   });
 });
 

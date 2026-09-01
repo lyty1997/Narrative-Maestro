@@ -5155,3 +5155,24 @@ local/server DOM 顺序、native `showModal`、初始焦点、Escape/关闭与�
 随后在授权环境原命令未跳项全绿：74 files passed、1 skipped，846 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint
 全部通过；Next 16.3.2 Web production build 成功完成 compiler-API typecheck 与静态 prerender。本轮未改变既有范围、接口、状态机、
 数据模型或错误码，未实现 UI，未 commit/push。
+
+### 2026-09-01 | #233 review：load-more 并发与错误快照边界根因收口
+
+**真实性、历史与根因**：复核确认两条 review 都是真实缺陷。TanStack Query 5.102.8 对同一 query 只保留一个 active fetch；
+`fetchNextPage({ cancelRefetch:false })` 撞上 focus/失效触发的后台 refetch 时只返回现有 Promise，不会发送 next cursor。`git log/blame/-S`
+显示该问题随 `684a58d` 的首个 Project list hook 引入，没有更早同类实现可复用。错误路径则是已登记 `WEB-07` 后的重复回归：
+`1feaa85` 已修复 normalizer 内部的 getter 二次读取，但回归只覆盖 empty/title；`AppState` 把已归一化 error 交给
+`AppErrorState` 后又执行一次 normalizer，仍会重新读取原始跨 realm error，说明根因是 normalized/raw 边界结构不明确，而非单个 getter。
+
+**根因级修复**：Project hook 现在由单一 in-flight Promise 持有一次 load-more 意图；双击和重入加入同一 Promise，后台 refetch 先以
+`cancelRefetch:false` 等待收敛，再由已去重 owner 发出 forward fetch；最后一步使用 `cancelRefetch:true` 关闭“render 判断 idle 后又插入
+refetch”的竞态窗口，既不静默丢请求也不重复推进 cursor。页面状态 normalizer 以模块私有 WeakSet 登记并冻结自己产生的快照，重复
+归一化保持同一 identity；normalized error 只保留冻结的 `presentation`，不再携带 getter-backed raw error。公共 raw
+`AppErrorState` 输入无法伪造登记身份，仍会完整校验并安全降级。`WEB-07` 已补上 nested normalizer 幂等约束，新增 `WEB-09` 固定
+TanStack infinite query 的同 key fetch 并发语义。
+
+**反例与验证**：新增 background refetch + double-click、旧 render 快照竞态、error getter 首次/再次漂移、normalizer identity/freeze 与
+伪造 presentation 反例；旧实现先稳定得到 3 项失败，修复后定向 5 files / 36 tests 全绿。完整 `pnpm verify` 首次按已知
+`ENV-12` 在 sandbox 的 NUL 扫描命中 `spawnSync git EPERM`，随后在授权环境原命令未跳项全绿：74 files passed、1 skipped，
+850 tests passed、1 skipped；docs/NUL/Prettier/TypeScript/ESLint 全部通过。Next 16.3.2 Web production build 通过。本轮不改变
+既有范围、接口、状态机、数据模型或错误码，未 commit/push。

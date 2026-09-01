@@ -7,7 +7,7 @@
  */
 
 import { useInfiniteQuery, type InfiniteData, type UseInfiniteQueryResult } from "@tanstack/react-query";
-import { useCallback } from "react";
+import { useCallback, useRef } from "react";
 
 import { createProjectListInfiniteQueryOptions } from "../../api/query-options.ts";
 import { fetchProjectListPage, type ProjectListItem, type ProjectListPage } from "./api.ts";
@@ -102,11 +102,32 @@ export function useProjectList(): ProjectListQueryResult {
     ...createProjectListInfiniteQueryOptions(fetchProjectListPage),
     select: projectAuthoritativeProjects
   });
-  const loadMore = useCallback(async (): Promise<void> => {
-    if (!query.hasNextPage || query.isFetchingNextPage) return;
-    // false 让重复点击共享当前 fetch，而不是取消后重新请求同一 opaque cursor。
-    await query.fetchNextPage({ cancelRefetch: false });
-  }, [query.fetchNextPage, query.hasNextPage, query.isFetchingNextPage]);
+  const activeLoadMoreRef = useRef<Promise<void> | null>(null);
+  const loadMore = useCallback((): Promise<void> => {
+    const activeLoadMore = activeLoadMoreRef.current;
+    if (activeLoadMore !== null) return activeLoadMore;
+    if (!query.hasNextPage) return Promise.resolve();
+
+    const operation = (async (): Promise<void> => {
+      if (query.isFetchingNextPage) {
+        await query.fetchNextPage({ cancelRefetch: false });
+        return;
+      }
+      if (query.isFetching) {
+        // 同一 Query 同时只能有一个 fetch；先加入后台 refetch，再推进 forward cursor。
+        await query.refetch({ cancelRefetch: false });
+      }
+      // loadMore owner 已在 ref 中去重；true 关闭“检查 idle 后又插入 refetch”的竞态窗口。
+      await query.fetchNextPage({ cancelRefetch: true });
+    })();
+
+    activeLoadMoreRef.current = operation;
+    const releaseOperation = (): void => {
+      if (activeLoadMoreRef.current === operation) activeLoadMoreRef.current = null;
+    };
+    void operation.then(releaseOperation, releaseOperation);
+    return operation;
+  }, [query.fetchNextPage, query.hasNextPage, query.isFetching, query.isFetchingNextPage, query.refetch]);
 
   return {
     projects: query.data ?? EMPTY_PROJECTS,

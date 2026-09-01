@@ -61,7 +61,6 @@ export type AppStateModel =
 export interface NormalizedAppErrorStateModel {
   readonly kind: "error";
   readonly title: string;
-  readonly error: unknown;
   readonly presentation: ErrorPresentation;
   readonly actions: readonly AppStateAction[];
 }
@@ -73,12 +72,25 @@ export type NormalizedAppStateModel =
   | AppUnauthorizedStateModel
   | AppNotFoundStateModel;
 
-const SAFE_FALLBACK_STATE: NormalizedAppErrorStateModel = Object.freeze({
+const NORMALIZED_APP_STATE_MODELS = new WeakSet<object>();
+const EMPTY_APP_STATE_ACTIONS: readonly AppStateAction[] = Object.freeze([]);
+
+/** WeakSet 作为模块私有验证凭证；冻结快照可幂等穿过组合组件，外部同形 object 仍按 raw 输入重新校验。 */
+function registerNormalizedAppState<T extends NormalizedAppStateModel>(model: T): T {
+  const snapshot = Object.freeze(model);
+  NORMALIZED_APP_STATE_MODELS.add(snapshot);
+  return snapshot;
+}
+
+function isRegisteredNormalizedAppState(model: object): model is NormalizedAppStateModel {
+  return NORMALIZED_APP_STATE_MODELS.has(model);
+}
+
+const SAFE_FALLBACK_STATE: NormalizedAppErrorStateModel = registerNormalizedAppState({
   kind: "error",
   title: "暂时无法显示当前状态",
-  error: undefined,
   presentation: UNKNOWN_ERROR_PRESENTATION,
-  actions: []
+  actions: EMPTY_APP_STATE_ACTIONS
 });
 
 export function getSafeFallbackAppState(): NormalizedAppErrorStateModel {
@@ -117,17 +129,18 @@ export function normalizeExplicitActions(value: unknown): readonly AppStateActio
         return null;
       }
       seenIds.add(id);
-      normalized.push({ kind, id, label, intent, onSelect });
+      normalized.push(Object.freeze({ kind, id, label, intent, onSelect }));
     } catch {
       return null;
     }
   }
-  return normalized;
+  return Object.freeze(normalized);
 }
 
 /** 任何未知 kind、缺字段或畸形 action 都丢弃为无按钮 fallback，禁止组件默认猜动作。 */
 export function normalizeAppStateModel(model: unknown): NormalizedAppStateModel {
   if (typeof model !== "object" || model === null) return SAFE_FALLBACK_STATE;
+  if (isRegisteredNormalizedAppState(model)) return model;
 
   try {
     const kind: unknown = Reflect.get(model, "kind");
@@ -143,7 +156,7 @@ export function normalizeAppStateModel(model: unknown): NormalizedAppStateModel 
       ) {
         return SAFE_FALLBACK_STATE;
       }
-      return { kind, title, description, skeletonRows };
+      return registerNormalizedAppState({ kind, title, description, skeletonRows });
     }
 
     if (kind === "empty" || kind === "unauthorized" || kind === "not_found") {
@@ -151,7 +164,7 @@ export function normalizeAppStateModel(model: unknown): NormalizedAppStateModel 
       const rawActions: unknown = Reflect.get(model, "actions");
       const actions = normalizeExplicitActions(rawActions);
       if (!isBoundedText(description, 400) || actions === null) return SAFE_FALLBACK_STATE;
-      return { kind, title, description, actions };
+      return registerNormalizedAppState({ kind, title, description, actions });
     }
 
     if (kind === "error") {
@@ -159,13 +172,13 @@ export function normalizeAppStateModel(model: unknown): NormalizedAppStateModel 
       const rawError: unknown = Reflect.get(model, "error");
       const actions = normalizeExplicitActions(rawActions);
       if (actions === null) return SAFE_FALLBACK_STATE;
-      return {
+      return registerNormalizedAppState({
         kind,
         title,
-        error: rawError,
+        // presentation 是唯一可消费快照；不把 getter-backed raw error 带过验证边界。
         presentation: presentApiError(rawError),
         actions
-      };
+      });
     }
   } catch {
     return SAFE_FALLBACK_STATE;

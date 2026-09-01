@@ -52,8 +52,9 @@ GitHub：https://github.com/lyty1997
 | WEB-04 | zod `z.object()`、unknown field、silent strip、closed wire schema    | zod object 默认会剥掉未知字段；闭集 wire 的 envelope 与每层嵌套 object 都须显式 `.strict()`，并以未知顶层/嵌套字段反例验收；注入 schema 不会把 permissive schema 自动变 strict。 |
 | WEB-05 | SSE、Response handoff、async generator `yield`、abort、reader lock、unterminated frame、preview delta、O(n²) | 产生 Response 的 operation 须在启动 I/O 前登记 settlement 与迟到结果清理；headers 到达即取得 body 所有权，handoff 前任何拒绝都须 cancel → await settle，且先登记 retirement 再调用可同步重入的 cancel。handoff 后 abort owner 须在 consumer 不再推进时仍独立完成 cancel-settle-release。增量 framing 须单遍且限制 line / event / item 数；已解析 delta 的 append-only accumulator 使用结构共享的持久分段或有界 batching，禁止每次复制完整前缀，并以 pending body、同步重入、abandon、长流结构共享与 exact / `+1` 反例验收。 |
 | WEB-06 | Writer `done.succeeded`、usage journal、`attempt_status`、terminal replay | 跨 chunk 成功证据由 shared 纯 validator 单源校验：live success 必须观察到至少一个 succeeded attempt，terminal IDs 覆盖 journal 且保持有序后缀；只有 virgin mapper 产生、consumer 识别为规范 `progress(completed) + done.succeeded` 的 terminal replay 可放宽成功 attempt，两端必须复用同一校验、穷尽 violation 并共用反例。 |
-| WEB-07 | unknown props、getter、继承属性、validate 后再次读取             | 不可信 object 的校验与消费必须共用一次性读取的局部值或不可变快照；record 只复制 own enumerable 标量，禁止 `Object.values()` 校验后再索引原对象，并以 getter 漂移和 inherited property 反例验收。 |
+| WEB-07 | unknown props、getter、继承属性、validate 后再次读取、nested normalizer | 不可信 object 的校验与消费必须共用一次性读取的局部值或不可变快照；normalized model 不保留 raw source，normalizer 对自己登记的冻结快照必须幂等；record 只复制 own enumerable 标量，禁止 validate 后由子组件再次读取原对象，并以 getter 漂移和 inherited property 反例验收。 |
 | WEB-08 | conflict snapshot、20,000、500,000、展示文本上限                 | 通用 conflict 展示层不得拿单个 DTO 字段上限判整个快照损坏；完整保留已验证的本地/current 文本，以固定高度滚动视口约束布局，并用现行契约最大快照回归。 |
+| WEB-09 | TanStack infinite query、`fetchNextPage`、`cancelRefetch:false`、background refetch、loadMore | `cancelRefetch:false` 会加入同 key 的任意 active fetch，并不保证发出 forward 请求；load-more owner 须以单一 in-flight Promise 合并重复意图，先等待非 forward fetch 收敛，再发 next-page，并关闭“检查 idle 后插入 refetch”的竞态；以 focus/refetch overlap + double-click 反例验收。 |
 
 ## Agent 编排与临时资源
 
