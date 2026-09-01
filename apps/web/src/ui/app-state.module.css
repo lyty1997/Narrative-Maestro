@@ -1,0 +1,350 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：定义通用页面状态与冲突对话框的响应式视觉样式。
+ */
+
+.state,
+.dialog {
+  --state-accent: #64748b;
+  --state-accent-soft: #f1f5f9;
+  background: #ffffff;
+  border: 1px solid #dce3ec;
+  border-radius: 16px;
+  box-shadow: 0 14px 36px rgb(15 23 42 / 8%);
+  color: #172033;
+  max-width: 760px;
+  overflow: hidden;
+  width: 100%;
+}
+
+.state {
+  display: grid;
+  grid-template-columns: 6px minmax(0, 1fr);
+  min-height: 248px;
+}
+
+.state[data-tone="info"] {
+  --state-accent: #2563eb;
+  --state-accent-soft: #eff6ff;
+}
+
+.state[data-tone="warning"] {
+  --state-accent: #b45309;
+  --state-accent-soft: #fffbeb;
+}
+
+.state[data-tone="danger"] {
+  --state-accent: #b42318;
+  --state-accent-soft: #fef3f2;
+}
+
+.marker {
+  background: var(--state-accent);
+}
+
+.body {
+  align-self: center;
+  min-width: 0;
+  padding: 34px 38px 36px;
+}
+
+.eyebrow {
+  color: var(--state-accent);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  line-height: 1.4;
+  margin: 0 0 8px;
+  text-transform: uppercase;
+}
+
+.title {
+  color: #172033;
+  font-size: clamp(22px, 3vw, 30px);
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.description {
+  color: #526079;
+  font-size: 15px;
+  line-height: 1.75;
+  margin: 12px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 24px;
+}
+
+.action {
+  align-items: center;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 10px;
+  color: #25324a;
+  cursor: pointer;
+  display: inline-flex;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 650;
+  justify-content: center;
+  min-height: 44px;
+  padding: 10px 16px;
+}
+
+.action:hover {
+  background: #f8fafc;
+  border-color: #94a3b8;
+}
+
+.action:focus-visible {
+  outline: 3px solid rgb(37 99 235 / 28%);
+  outline-offset: 2px;
+}
+
+.action[data-intent="primary"] {
+  background: #1d4ed8;
+  border-color: #1d4ed8;
+  color: #ffffff;
+}
+
+.action[data-intent="primary"]:hover {
+  background: #1e40af;
+  border-color: #1e40af;
+}
+
+.action[data-intent="danger"] {
+  background: #b42318;
+  border-color: #b42318;
+  color: #ffffff;
+}
+
+.action[data-intent="danger"]:hover {
+  background: #912018;
+  border-color: #912018;
+}
+
+.skeleton {
+  display: grid;
+  gap: 10px;
+  margin-top: 24px;
+  max-width: 520px;
+}
+
+.skeleton span {
+  animation: skeleton-pulse 1.6s ease-in-out infinite;
+  background: linear-gradient(90deg, #e8edf4 15%, #f5f7fa 45%, #e8edf4 75%);
+  background-size: 220% 100%;
+  border-radius: 999px;
+  display: block;
+  height: 12px;
+}
+
+.skeleton span:nth-child(2n) {
+  width: 78%;
+}
+
+.skeleton span:nth-child(3n) {
+  width: 58%;
+}
+
+.errorMeta {
+  align-items: flex-start;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 20px;
+}
+
+.errorMeta code {
+  background: var(--state-accent-soft);
+  border-radius: 7px;
+  color: var(--state-accent);
+  font-size: 12px;
+  padding: 5px 8px;
+  overflow-wrap: anywhere;
+}
+
+.references {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 22px;
+  margin: 0;
+}
+
+.references div {
+  display: grid;
+  gap: 2px;
+}
+
+.references dt {
+  color: #7a879b;
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.references dd {
+  color: #39465c;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  margin: 0;
+}
+
+.dialog {
+  box-sizing: border-box;
+  inset: 0;
+  margin: auto;
+  max-height: calc(100dvh - 48px);
+  overflow: auto;
+  padding: 30px;
+  position: fixed;
+  width: min(760px, calc(100% - 32px));
+}
+
+.dialog::backdrop {
+  background: rgb(15 23 42 / 48%);
+}
+
+.dialogDismiss {
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 9px;
+  color: #39465c;
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 650;
+  min-height: 36px;
+  padding: 7px 12px;
+  position: absolute;
+  right: 24px;
+  top: 24px;
+}
+
+.dialogDismiss:hover {
+  background: #f8fafc;
+  border-color: #94a3b8;
+}
+
+.dialogDismiss:focus-visible {
+  outline: 3px solid rgb(37 99 235 / 28%);
+  outline-offset: 2px;
+}
+
+.dialogHeader {
+  max-width: 640px;
+  padding-right: 72px;
+}
+
+.snapshotGrid {
+  display: grid;
+  gap: 14px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  margin-top: 24px;
+}
+
+.snapshot {
+  background: #f8fafc;
+  border: 1px solid #dce3ec;
+  border-radius: 12px;
+  min-width: 0;
+  padding: 16px;
+}
+
+.snapshot h3 {
+  color: #344259;
+  font-size: 13px;
+  font-weight: 700;
+  margin: 0 0 10px;
+}
+
+.snapshot pre,
+.snapshot p {
+  color: #526079;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.65;
+  margin: 0;
+  max-height: 210px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.snapshot[data-snapshot-kind="unavailable"] {
+  border-style: dashed;
+}
+
+.readOnlyNote {
+  background: #f8fafc;
+  border-radius: 9px;
+  color: #65738a;
+  font-size: 13px;
+  line-height: 1.6;
+  margin: 20px 0 0;
+  padding: 10px 12px;
+}
+
+@keyframes skeleton-pulse {
+  0% {
+    background-position: 100% 0;
+  }
+
+  100% {
+    background-position: -100% 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skeleton span {
+    animation: none;
+  }
+}
+
+@media (max-width: 520px) {
+  .state {
+    min-height: 232px;
+  }
+
+  .body {
+    padding: 26px 22px 28px;
+  }
+
+  .dialog {
+    border-radius: 14px;
+    max-height: calc(100dvh - 24px);
+    padding: 24px 20px;
+    width: calc(100% - 24px);
+  }
+
+  .dialogDismiss {
+    right: 18px;
+    top: 18px;
+  }
+
+  .snapshotGrid {
+    grid-template-columns: 1fr;
+  }
+
+  .actions {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .action {
+    width: 100%;
+  }
+
+  .references {
+    flex-direction: column;
+  }
+}

@@ -5088,3 +5088,113 @@ build 成功完成静态 prerender。本轮未 commit/push。
 **交付物与视觉证据**：4 份 Typed JSON 均为单一可编辑真相源，生成同名自包含 HTML 与 Viewer-native canonical PNG；Markdown 已改为 PNG 主图 + 交互 HTML + JSON 源三联引用。最终 PNG 分别为扩展管线 3812×2112、导入流程 3892×2112、五层兜底 4520×2608、部署拓扑 5200×2088，全部使用安全倍率 ×4 且 `canonical=true`。真实 Chrome 在 1440×900、1600×1000、1920×1080、2048×1320 四档无横纵溢出；人工逐张检查最小/最大视口的浅色与深色截图及 canonical PNG，确认无裁切、Viewer chrome 污染、文字溢出、错误连线或明显留白失衡，故最终 `visual_review: passed`。扩展管线初版四泳道 + 重复说明卡导致真实视口溢出，收敛为三责任泳道并删除正文已完整解释的重复卡后通过，没有缩字体或隐藏 overflow。
 
 **验证**：最终 4 张 `deliver` 均为 showcase 9/9、0 error、0 warning，specification/artifact SHA 与对应 visual-check 回执逐张一致；`pnpm check:diagrams` 为 4 个 Archify source + 11 个剩余 PlantUML block 全部通过。完整 `pnpm verify` 全绿：69 files passed、1 skipped，792 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint 全部通过。格式化后重新执行了受影响图的 validate/deliver/visual/native-export 闭环，视觉证据与格式化前逐字节相同。本轮未改变产品范围、接口、状态机、数据模型或错误码，未 commit/push。
+
+### 2026-08-31 | #191 通用错误/状态映射与保守 UI 基元本地闭环
+
+**主要不变量与映射边界**：新增 `apps/web/src/api/errors.ts`，以 shared `ErrorCode` 穷尽约束 54 个 zh-CN 文案常量，纯 formatter
+只替换有界标量参数；catch 边界对 error code、HTTP status、params 与 request/trace UUID 做跨 realm 结构校验，未知、畸形或 getter
+异常统一收敛到不含原始 message/params/伪编号的 `system.unknown` 展示。新增 `statuses.ts`，完整映射 8 个 Project、7 个 Chapter 与
+`null/streaming/paused/done` Draft 基础标签；已知态仅声明 `actionAuthority=feature`，未知态固定 `actionAuthority=none`，共享层不拥有
+Writer、AutoReview、Revert 或其它 feature 动作矩阵。
+
+**组件与 fail-closed**：新增 loading/empty/error/unauthorized/not-found 状态组件、统一运行时判别联合、响应式 CSS Module 与
+`conflict-dialog`。动作必须由调用方显式传入 `kind/id/label/intent/onSelect`，缺动作即零按钮；unknown kind、重复/畸形 action、损坏
+snapshot、超界文本与抛异常 Proxy 均关闭全部动作并进入安全 fallback。错误态只显示常量文案、稳定错误码和已验证 UUID 的
+`8 字符头部…4 字符尾部`短编号；conflict 只并排/移动端串列展示 server/local snapshot，不内建覆盖、retry、merge、fetch、
+QueryClient 或 mutation。该实现严格落实既有前端与 i18n spec，未改变范围、接口、状态机、数据模型或错误码。
+
+**证据与验证**：新增 4 个 Web 测试文件，38 项 golden/反例覆盖 ErrorCode 全集、参数格式化、结构合法/畸形错误、全部基础状态、
+unknown 零授权、五类页面状态、显式动作、conflict 缺动作及 malformed props，并以源码守卫拒绝 presentation import transport/cache/
+feature 或直接 fetch。真实 Next 16.3.2 临时验收页在 Chromium 1440×1800 与 390×3000 完整渲染，人工检查无文字/控件重叠、横向
+溢出或按钮误开放，截图检查后已删除临时路由。Web production build 完成 compiler-API 类型检查、静态 prerender；完整
+`pnpm verify` 首次按已知 ENV-12 在 sandbox 的 `check:nul` 命中 `spawnSync git EPERM`，随后在授权环境原命令未跳项全绿：73 files
+passed、1 skipped，830 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint 全部通过。本地实现证据已闭环；Issue 评论、
+目标分支 CI 与关闭动作不在本提交内，推送后按远端真实状态回读。
+
+### 2026-08-31 | #191 review：冲突快照、错误参数与 modal 根因收口
+
+**真实性、历史与根因**：复核确认四条 review 均为真实缺陷。`git log/blame/-S` 显示相关实现都由 `6c29129` 首次引入，期间没有
+同一缺陷被反复局部修补；但 getter 安全属于同一提交内测试门槛不足：原测试只覆盖“读取即抛异常”，遗漏“首次合法、再次漂移”与
+inherited property。进一步审计同批 presentation normalizer 后发现 `AppState.title` 也先校验、后再次读取。其余三项分别源于把
+单字段 20,000 字符上限误当通用序列化快照上限、实现顺序未对照 local-left 真相源，以及只声明 ARIA modal 而没有建立真正的
+浏览器 modal 生命周期。本轮依既有 API/frontend/concurrency spec 纠偏，不改变范围、接口、状态机、数据模型或错误码。
+
+**根因级修复**：冲突文本不再用展示层任意长度判损坏，完整保留 Rule 的细纲/32 KiB 约束/16 KiB hook 组合视图及 500,000 字符
+L2 草稿，布局继续由 210px 滚动视口约束；DOM 固定本地快照在前、服务端 current 在后。组件改用原生 `<dialog>.showModal()`，
+由浏览器提供 top-layer、background inert 与 focus trap；组件显式把焦点移入安全“关闭”按钮，关闭按钮/Escape 均关闭并恢复
+原焦点，unmount cleanup 幂等收尾，fallback/零解决动作仍始终可退出。错误 params 在 unknown 边界只枚举并读取一次 own
+enumerable 标量，复制成冻结快照后再格式化，缺失/inherited key 只显示“未知”；`AppState.title` 同步改为单次局部快照。
+可复发判据登记为 `WEB-07/WEB-08`。
+
+**反例与验证**：新增 getter 两次返回不同值、inherited params、AppState getter 漂移、Rule 组合大快照、500,000 字符草稿、
+local/server DOM 顺序、native `showModal`、初始焦点、Escape/关闭与焦点恢复、滚动视口源码守卫。反例在旧实现上先稳定得到 7 项
+失败，修复后定向 3 files / 21 tests 全绿。完整 `pnpm verify` 首次按已知 ENV-12 在 sandbox 停于 `spawnSync git EPERM`，随后在
+授权环境原命令未跳项全绿：73 files passed、1 skipped，835 tests passed、1 skipped；docs/NUL/Prettier/TypeScript/ESLint
+全部通过。Next 16.3.2 Web production build 通过；真实 Chromium 1440×1000 与 500×844 窄屏断点确认 backdrop、初始焦点、
+本地优先布局、滚动边界及无横向溢出，临时验收路由与 dev server 已删除/关闭。本轮未 commit/push。
+
+### 2026-09-01 | #233 Project cursor query 与 authoritative projection 本地闭环
+
+**主要不变量与读取边界**：新增 `features/projects/api.ts`，以显式 GET endpoint 固定同源
+`/api/v1/projects?limit=20`、禁止 CSRF/idempotency/body/status 输入，并让后续 opaque cursor 只由 `pageParam` 原样回传。列表成功
+必须携带与请求 cursor 精确一致的 page meta、固定 limit=20、相互一致的 `has_more/next_cursor`；缺 page、cursor 回显漂移、空值或
+自循环 next cursor 均以稳定的本地 contract failure fail loud。`ProjectSummarySchema` 收紧为 strict 四字段公开形状，服务端
+`tenant_id/git_repo_path` 等额外身份字段不能被静默剥离后进入页面；返回 page、items 与 item 均冻结为只读快照。
+
+**权威投影与生命周期**：新增 `use-project-list.ts`，只复用 #173 的 `qk.projects()` 与
+`createProjectListInfiniteQueryOptions`，没有 feature-local key、filter、retry 或缓存。纯投影同时校验 `pages/pageParams` 等长、从 null
+开始逐页吻合上一 `next_cursor`、cursor 不回环且 project ID 不跨页/页内重复，再按服务端顺序输出唯一扁平只读 `projects`；断链、
+重复页或重复实体不做猜测性去重。hook 不暴露原始 pages/previous-page 命令，只提供状态、refetch 与 `loadMore`；后者固定
+`cancelRefetch:false`，因此同一 render 的重复点击共享当前第二页请求。production source 不 import Zustand、`useState` 或 query cache
+写 API，没有 optimistic/local entity row；create、Hub route/page、detail、PATCH/delete、status filter 与虚拟列表仍分别留给后续 issue。
+
+**反例与验证**：新增 mock browser GET、真实既有 Hono GET、empty/single/two-page、opaque cursor、严格 summary/page meta、
+`request.invalid_cursor`、旧 cursor、重复页/ID、双击 load-more、pre-response 网络仅重试一次及 response/schema 零 retry 证据；编译期
+反例拒绝 tenant/status/可变 page-size、内部身份字段与权威 row 原地修改。定向 5 files / 132 tests（其中 Project suite 9 tests）
+全绿。完整 `pnpm verify` 首次在 sandbox 命中已知 `spawnSync git/bash EPERM` 与 localhost listen EPERM，
+随后在授权环境原命令未跳项全绿：74 files passed、1 skipped，846 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint
+全部通过；Next 16.3.2 Web production build 成功完成 compiler-API typecheck 与静态 prerender。本轮未改变既有范围、接口、状态机、
+数据模型或错误码，未实现 UI，未 commit/push。
+
+### 2026-09-01 | #233 review：load-more 并发与错误快照边界根因收口
+
+**真实性、历史与根因**：复核确认两条 review 都是真实缺陷。TanStack Query 5.102.8 对同一 query 只保留一个 active fetch；
+`fetchNextPage({ cancelRefetch:false })` 撞上 focus/失效触发的后台 refetch 时只返回现有 Promise，不会发送 next cursor。`git log/blame/-S`
+显示该问题随 `684a58d` 的首个 Project list hook 引入，没有更早同类实现可复用。错误路径则是已登记 `WEB-07` 后的重复回归：
+`1feaa85` 已修复 normalizer 内部的 getter 二次读取，但回归只覆盖 empty/title；`AppState` 把已归一化 error 交给
+`AppErrorState` 后又执行一次 normalizer，仍会重新读取原始跨 realm error，说明根因是 normalized/raw 边界结构不明确，而非单个 getter。
+
+**根因级修复**：Project hook 现在由单一 in-flight Promise 持有一次 load-more 意图；双击和重入加入同一 Promise，后台 refetch 先以
+`cancelRefetch:false` 等待收敛，再由已去重 owner 发出 forward fetch；最后一步使用 `cancelRefetch:true` 关闭“render 判断 idle 后又插入
+refetch”的竞态窗口，既不静默丢请求也不重复推进 cursor。页面状态 normalizer 以模块私有 WeakSet 登记并冻结自己产生的快照，重复
+归一化保持同一 identity；normalized error 只保留冻结的 `presentation`，不再携带 getter-backed raw error。公共 raw
+`AppErrorState` 输入无法伪造登记身份，仍会完整校验并安全降级。`WEB-07` 已补上 nested normalizer 幂等约束，新增 `WEB-09` 固定
+TanStack infinite query 的同 key fetch 并发语义。
+
+**反例与验证**：新增 background refetch + double-click、旧 render 快照竞态、error getter 首次/再次漂移、normalizer identity/freeze 与
+伪造 presentation 反例；旧实现先稳定得到 3 项失败，修复后定向 5 files / 36 tests 全绿。完整 `pnpm verify` 首次按已知
+`ENV-12` 在 sandbox 的 NUL 扫描命中 `spawnSync git EPERM`，随后在授权环境原命令未跳项全绿：74 files passed、1 skipped，
+850 tests passed、1 skipped；docs/NUL/Prettier/TypeScript/ESLint 全部通过。Next 16.3.2 Web production build 通过。本轮不改变
+既有范围、接口、状态机、数据模型或错误码，未 commit/push。
+
+### 2026-09-01 | #233 review 二次复核：分页 owner 生命周期与 retry trace 根因收口
+
+**真实性、历史与根因**：两条 review 均为真实缺陷；旧实现的反例稳定得到同一次 query retry 的两个 `X-Trace-Id` 不同，以及
+后台 refetch 等待期间卸载后总请求数由 2 增至 3。分页缺陷是 `042124d` 收口 `WEB-09` 后的第二次 review 遗漏，且与
+`95a13fe` 的 CSRF generation lease、`eae3445` 的 QueryClient retirement 属同一类“取消后 userland continuation 仍可启动资源”
+问题：`activeLoadMoreRef` 只有去重所有权，没有 mount generation。trace 行由 `684a58d` 首次引入，未曾在该行反复修补；但
+`b6cd433` 的公共 `CursorPageFetcher(request, signal)` 从类型层丢失 operation context，迫使 HTTP attempt leaf 生成身份，回归了
+此前已冻结的 caller-owned trace 契约，并会让后续 Rule/Chapter cursor query 复制缺陷。现行前端真相源与资源规则原本已正确，
+本轮不改变范围、架构、接口、状态机、数据模型或错误码。
+
+**根因级修复**：Project load-more owner 增加 mounted/generation fence；cleanup 先关闭 admission、推进 generation 并释放 active
+slot，入口与后台 refetch 的 await 后都核对 owner，已退休 Promise 正常收敛但不再调用 detached observer。公共 cursor query
+现在强制 page fetcher 接收 `{ signal, traceId }`；query-operation owner 以 TanStack 每次 `Query.fetch` 独有、retry/多页共用的
+`AbortSignal` 为 WeakMap key，懒建并冻结 context。同 operation 的 retry 与一次 infinite refetch 多页复用 trace，新
+load-more/refetch 使用新 trace；Project API leaf 不再生成 UUID。`WEB-03/WEB-09` 同步登记 operation identity 与卸载围栏判据。
+
+**反例与验证**：新增普通 unmount 与 session keyed-remount 两条反例，证明后台 signal abort、旧 load-more 零续发、退休 client
+cache 零重建；真实 `InfiniteQueryObserver` 证明 retry/多页 context identity 稳定而新 operation 换 trace，编译期反例禁止退回
+signal-only fetcher。定向 4 files / 35 tests 全绿；完整 `pnpm verify` 首次按已知 `ENV-12` 在 sandbox 的 `check:nul` 命中
+`spawnSync git EPERM`，随后在授权环境原命令未跳项全绿：74 files passed、1 skipped，853 tests passed、1 skipped，
+docs/NUL/Prettier/TypeScript/ESLint 全部通过；Next 16.3.2 Web production build 通过。本轮未 commit/push。

@@ -17,4 +17,14 @@ describe("query key source ownership", () => {
     const violations = files.filter((file) => /\bqueryKey\s*:\s*\[/u.test(readFileSync(file, "utf8")));
     expect(violations).toEqual([]);
   });
+
+  it("Project list feature 不建立 Zustand/entity mirror 或直接写 query cache", () => {
+    const sources = [
+      "apps/web/src/features/projects/api.ts",
+      "apps/web/src/features/projects/use-project-list.ts"
+    ].map((file) => readFileSync(file, "utf8"));
+    expect(sources.join("\n")).not.toMatch(
+      /(?:zustand|workspace-ui-store|setQueryData|setQueriesData|useState)/u
+    );
+  });
 });

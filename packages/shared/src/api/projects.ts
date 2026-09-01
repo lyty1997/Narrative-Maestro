@@ -79,7 +79,7 @@ export const ProjectSummarySchema = ProjectResourceSchema.pick({
   title: true,
   status: true,
   updated_at: true
-});
+}).strict();
 export type ProjectSummary = z.infer<typeof ProjectSummarySchema>;
 
 // GET /projects 的业务过滤；cursor / limit 由 API 的通用分页 helper 处理。
