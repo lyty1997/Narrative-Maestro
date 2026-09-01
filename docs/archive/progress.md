@@ -5244,3 +5244,26 @@ checkpoint/memory 注册台账：controller 尚未建立时先缓冲，建立或
 全绿；完整 `pnpm verify` 首次按已知 `ENV-12` 在 sandbox 的 `check:nul` 命中 `spawnSync git EPERM`，随后在授权环境原命令未跳项
 全绿：81 files passed、1 skipped，918 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint 全部通过；Next 16.3.2 Web
 production build 通过。本轮未 commit/push，未改远端 issue 状态。
+
+### 2026-09-01 | #234 Project same-key create 与 unknown settlement 本地闭环
+
+**主要不变量与出站边界**：Projects feature 新增 typed `POST /api/v1/projects`，从 shared
+`ProjectCreateRequestSchema` 精确裁出 `title/template_id/guidance_level/auto_advance` 四字段 strict schema，固定 CSRF 与
+`project.create:<uuidv7>` 幂等身份，并以 strict `ProjectResource` 校验成功资源。`monthly_cost_limit_microunits` 继续省略并使用服务端
+默认值；`model_preferences/style_config/tenant_id/user_id` 与其它伪造字段在 fetch 前拒绝。Project list cache 只新增
+`qk.projects()` exact invalidation，不写 optimistic row，也不由 create feature 承担 route effect。
+
+**冻结 operation 与表单门禁**：新增 `useProjectCreate` 判别联合与四字段表单；首次合法提交同步冻结规范化 body、key 与 trace，
+pending 双击加入同一 Promise。网络 unknown、`request.idempotency_in_progress` 与 retryable `gitea.unavailable` 锁住表单，只允许
+“继续创建”复用同一 operation object；`project.title_conflict/template.not_found` 保留原表单且未编辑时拒绝再发，任一字段真实变更后
+才建立新 key/trace。只有 exact ProjectResource success/same-key replay 进入 `succeeded` 并失效/refetch list；列表刷新异常作为
+`refreshError` 单独暴露，不把已知 create 成功降级为 unknown。响应 Project ID 留给 #235 Hub 做精确 inspiration 导航，本项没有按标题
+猜测成功、客户端 Project ID、阶段推进、PATCH/delete/restore 或 advanced settings。
+
+**证据与验证**：新增 endpoint/controller/form 3 files / 13 tests，覆盖五种 shared template、三种 guidance、四字段/内部字段负向、
+double-click、network/processing/Gitea same-key、title/template 编辑后新 key、非法表单零 identity、零 optimistic row、精确成功 ID 与
+安全错误短编号；既有真实 Hono Projects API suite 105/105 通过。Next 16.3.2 production build 通过；一次性预览路由经真实 Chromium
+在 1440×900 与 390×844 检查，无裁切、重叠或横向溢出，预览与截图已清理。完整 `pnpm verify` 首次按已知 `ENV-12` 在 sandbox 的
+`check:nul` 命中 `spawnSync git EPERM`，随后在授权环境原命令未跳项全绿：84 files passed、1 skipped，931 tests passed、1 skipped，
+docs/NUL/Prettier/TypeScript/ESLint 全部通过。本轮依既有 spec 实现，未改变范围、架构、接口、状态机、数据模型或错误码，未
+commit/push，未改远端 Issue 状态。

@@ -8,6 +8,10 @@ import type { QueryClient } from "@tanstack/react-query";
 
 import { qk } from "./query-keys.ts";
 
+export async function invalidateProjectList(queryClient: QueryClient): Promise<void> {
+  await queryClient.invalidateQueries({ queryKey: qk.projects(), exact: true });
+}
+
 export async function invalidateRuleLists(queryClient: QueryClient, projectId: string): Promise<void> {
   await queryClient.invalidateQueries({ queryKey: qk.rulesRoot(projectId) });
 }

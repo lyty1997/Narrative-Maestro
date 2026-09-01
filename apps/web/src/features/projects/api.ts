@@ -1,13 +1,19 @@
 /**
  * 作者：lyty1997（Vincent-lu）
  * GitHub：https://github.com/lyty1997
- * 文件摘要：定义 Project cursor list 的 typed GET endpoint、分页响应校验与单页读取边界。
+ * 文件摘要：定义 Project cursor list/create 的 typed endpoint、响应校验与传输边界。
  */
 
-import { ProjectSummarySchema, type ProjectSummary } from "@narrative-maestro/shared";
+import {
+  ProjectCreateRequestSchema,
+  ProjectResourceSchema,
+  ProjectSummarySchema,
+  type ProjectResource,
+  type ProjectSummary
+} from "@narrative-maestro/shared";
 import { z } from "zod";
 
-import { defineEndpoint, requestJson, type PageMeta } from "../../api/client.ts";
+import { defineEndpoint, requestJson, type OperationIdentity, type PageMeta } from "../../api/client.ts";
 import {
   PROJECT_LIST_PAGE_SIZE,
   type ProjectListPageRequest,
@@ -24,6 +30,16 @@ const ProjectListPageRequestSchema = z
 
 const ProjectListDataSchema = z.array(ProjectSummarySchema).max(PROJECT_LIST_PAGE_SIZE);
 
+/** M1 create 面只允许四个字段；成本与高级设置即使由调用方伪造，也会在出站前被拒绝。 */
+export const ProjectCreateFormSchema = ProjectCreateRequestSchema.pick({
+  title: true,
+  template_id: true,
+  guidance_level: true,
+  auto_advance: true
+}).strict();
+
+export type ProjectCreateBody = Readonly<z.infer<typeof ProjectCreateFormSchema>>;
+
 export const projectListEndpoint = defineEndpoint({
   method: "GET",
   path: (request) => {
@@ -34,6 +50,15 @@ export const projectListEndpoint = defineEndpoint({
   requestSchema: ProjectListPageRequestSchema,
   responseSchema: ProjectListDataSchema,
   policy: { csrf: "none", idempotency: "forbidden", response: "json" }
+});
+
+export const projectCreateEndpoint = defineEndpoint({
+  method: "POST",
+  path: () => "/api/v1/projects",
+  requestSchema: ProjectCreateFormSchema,
+  body: (request) => request,
+  responseSchema: ProjectResourceSchema.strict(),
+  policy: { csrf: "required", idempotency: "required", response: "json" }
 });
 
 export type ProjectListPageContractFailure =
@@ -122,4 +147,15 @@ export async function fetchProjectListPage(
     cursor: page.cursor,
     next_cursor: page.next_cursor
   });
+}
+
+export async function submitProjectCreate(
+  body: ProjectCreateBody,
+  identity: OperationIdentity
+): Promise<Readonly<ProjectResource>> {
+  const response = await requestJson(projectCreateEndpoint, {
+    input: body,
+    context: identity
+  });
+  return Object.freeze(response.data);
 }
