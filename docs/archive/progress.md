@@ -5198,3 +5198,28 @@ cache 零重建；真实 `InfiniteQueryObserver` 证明 retry/多页 context ide
 signal-only fetcher。定向 4 files / 35 tests 全绿；完整 `pnpm verify` 首次按已知 `ENV-12` 在 sandbox 的 `check:nul` 命中
 `spawnSync git EPERM`，随后在授权环境原命令未跳项全绿：74 files passed、1 skipped，853 tests passed、1 skipped，
 docs/NUL/Prettier/TypeScript/ESLint 全部通过；Next 16.3.2 Web production build 通过。本轮未 commit/push。
+
+### 2026-09-01 | #232 Auth session-epoch consumer、route guard 与内存隔离本地闭环
+
+**判定中心与页面接线**：新增 Auth feature 的冻结判别联合与纯 reducer，覆盖 booting、anonymous、authenticated、login
+transitioning/unknown、logout pending、external stale 与 fatal；闭集外 state、非法迁移和畸形 `auth/me` 一律收敛到零业务动作
+fatal。`features/auth/api.ts` 独占 auth/me、dev-login、logout endpoint definition，lifecycle/reconcile 只消费 #259 的精确
+capability wrapper；`/`、`/login`、Projects 子树 `AuthGate` 与 logout controller 接入同一状态机。`next` 只接受单 `/` 开头的站内
+path/query，拒绝 external/protocol-relative/scheme/backslash/control/fragment 后固定回 `/projects`；已认证访问 login 不显示热切换
+表单。
+
+**隔离与 unknown settlement**：controller 位于 generation-keyed QueryClientProvider 外、共享同一 session owner；coordinator
+写 transitioning 后立即遮罩/stop-admit，并同步快照可注销的 L1 checkpoint consumer，等待 checkpoint 后才清 feature/L2 memory、
+Zustand 并轮换全新 QueryClient identity。checkpoint 失败仍完成内存隔离，随后 fail loud；旧 client 的 observer/mutation callback
+只能污染永久退休 identity。login 无论 409、响应 unknown 或成功都只以同 transition 内一次 `auth/me` 收敛，unknown 恢复不重放
+credentials；logout unknown 保留同 `epoch_id`，继续退出才重放无 body logout；普通 JSON/SSE 握手观察到 session expired 时同步等待
+同一 logout 类隔离。外部 tab transitioning 只清理不发 auth HTTP，settled 且清理成功后只 hard reload；focus/pageshow 回读可补偿
+漏失事件。
+
+**证据与边界**：新增 7 个 Auth suite 共 57 项定向 normal/counterexample，覆盖凭证失败/409/unknown、双击、双 realm 单 owner、
+刷新落在 transitioning、logout pending、session expiry、L1 失败、旧 query/mutation、漏事件、fatal、redirect 与组件动作；真实 Next
+rewrite 扩展为 login 双 cookie → auth/me 200 → logout 双清 → auth/me 401，授权环境原命令 1 项通过。Next 16.3.2 production build
+通过；真实 Chromium 等待 hydration 后检查 1440×900 与 390×844，最终登录表单无重叠、截断或横向溢出，临时 fixture、浏览器和
+截图均已关闭/清理。排查同时确认 production rewrite 在 build 时冻结，稳定规避登记为 `ENV-18`。完整 `pnpm verify` 的最终结果见
+授权环境原命令未跳项全绿：81 files passed、1 skipped，910 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint
+全部通过；本轮不实现 #233–#235 Project UI、完整 Editor/L2 controller 或生产认证，不 commit/push、不改远端 issue 状态。

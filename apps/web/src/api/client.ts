@@ -25,6 +25,7 @@ import {
   type AuthEpochLease,
   type AuthTransitionCapability
 } from "./auth-epoch.ts";
+import { publishAuthSessionExpired } from "./auth-session-events.ts";
 import { getDefaultAuthEpochCoordinator } from "./browser-auth-epoch-platform.ts";
 import { getOrLoadCsrfToken, invalidateCsrfToken } from "./csrf.ts";
 import { IdempotencyKeySchema, type IdempotencyKey } from "./idempotency.ts";
@@ -1020,6 +1021,22 @@ async function runWithinAuthTransition<T>(
   }
 }
 
+async function runWithinBusinessAuthBoundary<T>(pathname: string, operation: () => Promise<T>): Promise<T> {
+  try {
+    return await operation();
+  } catch (error: unknown) {
+    // auth/me 自己是身份判定中心；只有普通业务入口观察到 401 时才触发 logout 类隔离。
+    if (
+      pathname !== "/api/v1/auth/me" &&
+      error instanceof ApiError &&
+      error.errorCode === "auth.session_expired"
+    ) {
+      await publishAuthSessionExpired(error);
+    }
+    throw error;
+  }
+}
+
 export async function requestJson<
   TRequestSchema extends z.ZodType,
   TResponseSchema extends z.ZodType,
@@ -1030,10 +1047,12 @@ export async function requestJson<
 ): Promise<JsonSuccessResponse<z.output<TResponseSchema>>> {
   assertResponseKind(endpoint, "json");
   const prepared = prepareRequest(endpoint, options);
-  const { response, sessionEpoch, epochCoordinator } = await requestWithPolicy(prepared);
-  return consumeResponseWithinSessionEpoch(response, epochCoordinator, sessionEpoch, () =>
-    parseSuccessEnvelope(response, endpoint.responseSchema)
-  );
+  return runWithinBusinessAuthBoundary(prepared.pathname, async () => {
+    const { response, sessionEpoch, epochCoordinator } = await requestWithPolicy(prepared);
+    return consumeResponseWithinSessionEpoch(response, epochCoordinator, sessionEpoch, () =>
+      parseSuccessEnvelope(response, endpoint.responseSchema)
+    );
+  });
 }
 
 export async function requestAuthLifecycleJson<
@@ -1116,33 +1135,35 @@ export async function openSse<
 ): Promise<OpenSseResult<TEventSchema>> {
   assertResponseKind(endpoint, "sse");
   const prepared = prepareRequest(endpoint, options);
-  const { response, sessionEpoch, epochCoordinator } = await requestWithPolicy(prepared);
-  let handedOff = false;
-  try {
-    epochCoordinator.assertCurrent(sessionEpoch);
-    if (responseMediaType(response) !== "text/event-stream") {
-      throw contractError(
-        "unexpected_content_type",
-        "SSE success response 缺少 text/event-stream Content-Type"
-      );
+  return runWithinBusinessAuthBoundary(prepared.pathname, async () => {
+    const { response, sessionEpoch, epochCoordinator } = await requestWithPolicy(prepared);
+    let handedOff = false;
+    try {
+      epochCoordinator.assertCurrent(sessionEpoch);
+      if (responseMediaType(response) !== "text/event-stream") {
+        throw contractError(
+          "unexpected_content_type",
+          "SSE success response 缺少 text/event-stream Content-Type"
+        );
+      }
+      if (response.body === null) {
+        throw contractError("missing_sse_body", "SSE success response 缺少 byte stream");
+      }
+      const eventSchema = endpoint.eventSchema;
+      const sseFramingLimits = endpoint.sseFramingLimits;
+      epochCoordinator.assertCurrent(sessionEpoch);
+      const stream = fenceReadableStream(response.body, epochCoordinator, sessionEpoch);
+      handedOff = true;
+      return { stream, eventSchema, sseFramingLimits };
+    } catch (cause: unknown) {
+      if (!handedOff) {
+        await retireRejectedResponse(response, cause, (operation) =>
+          epochCoordinator.trackOperation(operation)
+        );
+      }
+      throw cause;
     }
-    if (response.body === null) {
-      throw contractError("missing_sse_body", "SSE success response 缺少 byte stream");
-    }
-    const eventSchema = endpoint.eventSchema;
-    const sseFramingLimits = endpoint.sseFramingLimits;
-    epochCoordinator.assertCurrent(sessionEpoch);
-    const stream = fenceReadableStream(response.body, epochCoordinator, sessionEpoch);
-    handedOff = true;
-    return { stream, eventSchema, sseFramingLimits };
-  } catch (cause: unknown) {
-    if (!handedOff) {
-      await retireRejectedResponse(response, cause, (operation) =>
-        epochCoordinator.trackOperation(operation)
-      );
-    }
-    throw cause;
-  }
+  });
 }
 
 export { AuthEpochChangedError as CsrfSessionEpochChangedError };

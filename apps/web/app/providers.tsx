@@ -14,6 +14,7 @@ import {
   createSessionQueryClientOwner,
   type SessionQueryClientOwner
 } from "../src/api/session-query-client.ts";
+import { AuthSessionProvider } from "../src/features/auth/provider.tsx";
 
 const SessionQueryClientOwnerContext = createContext<SessionQueryClientOwner | undefined>(undefined);
 
@@ -42,7 +43,9 @@ export function AppProviders({ children }: Readonly<{ children: React.ReactNode 
   const [owner] = useState(createSessionQueryClientOwner);
   return (
     <SessionQueryClientOwnerContext.Provider value={owner}>
-      <SessionQueryClientProvider owner={owner}>{children}</SessionQueryClientProvider>
+      <AuthSessionProvider queryClientOwner={owner}>
+        <SessionQueryClientProvider owner={owner}>{children}</SessionQueryClientProvider>
+      </AuthSessionProvider>
     </SessionQueryClientOwnerContext.Provider>
   );
 }

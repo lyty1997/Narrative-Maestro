@@ -34,6 +34,7 @@ GitHub：https://github.com/lyty1997
 | ENV-15 | Archify、Google Fonts、禁网、`loadEventFired`、自动更新检查              | vendored 模板必须移除远程字体并禁用自动更新检查；升级时重放 `.claude/skills/archify/LOCAL_CHANGES.md`，不得在普通绘图任务中联网更新。 |
 | ENV-16 | Archify、canonical PNG、整页截图、tree hash、CRLF                       | Typed JSON/固定 HTML 可做新鲜度检查；文档 PNG 只走 Viewer-native 导出并校验 viewBox×倍率，视觉截图只作临时证据；vendored 路径禁止换行转换，避免固定摘要跨平台漂移。 |
 | ENV-17 | PlantUML 1.2026、`-failfast2`、`-tsvg`、Node `spawnSync --pipe`、ETIMEDOUT | 1.2026 CLI 使用 `--stop-on-error --svg`；Node 同步 stdin pipe 可能已产出却不退出，门禁须把每图抽到临时 `.puml` 走文件编译；沙箱阻止 Node 启动 Java 时按权限规则在沙箱外重跑。 |
+| ENV-18 | Next production rewrite、`WEB_API_PROXY_TARGET`、`next build`、`next start`、API 404 | production rewrite 清单在 build 产物中冻结；真实代理验收须在 `next build` 时提供显式 target，不能只给后续 `next start` 设置环境变量。 |
 
 ## LLM 配置与 Provider
 
