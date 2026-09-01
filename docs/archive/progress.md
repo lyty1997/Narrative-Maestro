@@ -5198,3 +5198,49 @@ cache 零重建；真实 `InfiniteQueryObserver` 证明 retry/多页 context ide
 signal-only fetcher。定向 4 files / 35 tests 全绿；完整 `pnpm verify` 首次按已知 `ENV-12` 在 sandbox 的 `check:nul` 命中
 `spawnSync git EPERM`，随后在授权环境原命令未跳项全绿：74 files passed、1 skipped，853 tests passed、1 skipped，
 docs/NUL/Prettier/TypeScript/ESLint 全部通过；Next 16.3.2 Web production build 通过。本轮未 commit/push。
+
+### 2026-09-01 | #232 Auth session-epoch consumer、route guard 与内存隔离本地闭环
+
+**判定中心与页面接线**：新增 Auth feature 的冻结判别联合与纯 reducer，覆盖 booting、anonymous、authenticated、login
+transitioning/unknown、logout pending、external stale 与 fatal；闭集外 state、非法迁移和畸形 `auth/me` 一律收敛到零业务动作
+fatal。`features/auth/api.ts` 独占 auth/me、dev-login、logout endpoint definition，lifecycle/reconcile 只消费 #259 的精确
+capability wrapper；`/`、`/login`、Projects 子树 `AuthGate` 与 logout controller 接入同一状态机。`next` 只接受单 `/` 开头的站内
+path/query，拒绝 external/protocol-relative/scheme/backslash/control/fragment 后固定回 `/projects`；已认证访问 login 不显示热切换
+表单。
+
+**隔离与 unknown settlement**：controller 位于 generation-keyed QueryClientProvider 外、共享同一 session owner；coordinator
+写 transitioning 后立即遮罩/stop-admit，并同步快照可注销的 L1 checkpoint consumer，等待 checkpoint 后才清 feature/L2 memory、
+Zustand 并轮换全新 QueryClient identity。checkpoint 失败仍完成内存隔离，随后 fail loud；旧 client 的 observer/mutation callback
+只能污染永久退休 identity。login 无论 409、响应 unknown 或成功都只以同 transition 内一次 `auth/me` 收敛，unknown 恢复不重放
+credentials；logout unknown 保留同 `epoch_id`，继续退出才重放无 body logout；普通 JSON/SSE 握手观察到 session expired 时同步等待
+同一 logout 类隔离。外部 tab transitioning 只清理不发 auth HTTP，settled 且清理成功后只 hard reload；focus/pageshow 回读可补偿
+漏失事件。
+
+**证据与边界**：新增 7 个 Auth suite 共 57 项定向 normal/counterexample，覆盖凭证失败/409/unknown、双击、双 realm 单 owner、
+刷新落在 transitioning、logout pending、session expiry、L1 失败、旧 query/mutation、漏事件、fatal、redirect 与组件动作；真实 Next
+rewrite 扩展为 login 双 cookie → auth/me 200 → logout 双清 → auth/me 401，授权环境原命令 1 项通过。Next 16.3.2 production build
+通过；真实 Chromium 等待 hydration 后检查 1440×900 与 390×844，最终登录表单无重叠、截断或横向溢出，临时 fixture、浏览器和
+截图均已关闭/清理。排查同时确认 production rewrite 在 build 时冻结，稳定规避登记为 `ENV-18`。完整 `pnpm verify` 的最终结果见
+授权环境原命令未跳项全绿：81 files passed、1 skipped，910 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint
+全部通过；本轮不实现 #233–#235 Project UI、完整 Editor/L2 controller 或生产认证，不 commit/push、不改远端 issue 状态。
+
+### 2026-09-01 | #232 关闭后 review：canonical redirect 与跨 epoch cleanup 根因收口
+
+**真实性、历史与根因**：三条 review 均为真实缺陷，修复前新增反例稳定得到 3 files / 6 failures：dot-segment 可把已通过原始
+检查的 `next` 规范化成 `//evil.example`；第二个外部 epoch 会在首轮 L1 checkpoint pending 时并发启动 cleanup 并提前 reload；
+descendant passive effect 先于 Provider effect 执行时注册调用被静默丢弃。三处精确代码均由 `d1f206b` 首次引入，未发生同一行
+反复修补；但 redirect 是 `95a13fe` 已修过的 canonical API path 边界问题的概念复发，说明根因是安全白名单只约束输入表示而未约束
+最终交付表示。cleanup 则把“同 epoch 去重”误当成了共享资源串行化，延续了此前多次暴露的异步 continuation ownership 类风险；
+Provider 根因是错误依赖 React 父子 effect 的碰巧顺序，没有为跨 lifecycle owner 的注册建立持久台账。
+
+**根因级修复**：redirect 由同一安全形状谓词依次约束原始输入、解码表示和 URL canonical pathname，最终返回值始终保持单 `/`
+站内 path。Auth controller 在 per-epoch 去重之外增加 realm 内单一 isolation tail；首轮仍同步进入 checkpoint 以封住 unmount 窗口，
+后续 epoch 无论前轮成功或失败都等待其完整收敛，reload 只能等待对应队列节点。Auth Provider 改为持有独立于 controller effect 的
+checkpoint/memory 注册台账：controller 尚未建立时先缓冲，建立或替换后统一绑定，consumer/controller 任一侧 teardown 都幂等解除
+当前 binding。既有真相源已经明确这些不变量，本轮不改变范围、架构、公开接口、状态机、数据模型或错误码。
+
+**反例与验证**：新增 raw/encoded dot-segment protocol-relative 输入、最终输出不变量、双 realm 连续 logout→login 且首轮 checkpoint
+受控 pending、最大并发 checkpoint=1/reload 围栏，以及 descendant-before-provider 注册与注销证据。Auth 定向 7 files / 65 tests
+全绿；完整 `pnpm verify` 首次按已知 `ENV-12` 在 sandbox 的 `check:nul` 命中 `spawnSync git EPERM`，随后在授权环境原命令未跳项
+全绿：81 files passed、1 skipped，918 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint 全部通过；Next 16.3.2 Web
+production build 通过。本轮未 commit/push，未改远端 issue 状态。

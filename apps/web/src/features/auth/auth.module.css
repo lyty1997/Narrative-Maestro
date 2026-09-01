@@ -1,0 +1,152 @@
+.page {
+  align-items: center;
+  background: radial-gradient(circle at 12% 10%, rgb(37 99 235 / 9%), transparent 34%), #f5f7fb;
+  display: flex;
+  justify-content: center;
+  min-height: 100dvh;
+  padding: 32px;
+}
+
+.loginCard {
+  background: #ffffff;
+  border: 1px solid #dce3ec;
+  border-radius: 18px;
+  box-shadow: 0 20px 54px rgb(15 23 42 / 10%);
+  max-width: 460px;
+  padding: 36px;
+  width: 100%;
+}
+
+.brand {
+  color: #1d4ed8;
+  font-size: 12px;
+  font-weight: 750;
+  letter-spacing: 0.12em;
+  margin: 0 0 10px;
+  text-transform: uppercase;
+}
+
+.loginCard h1 {
+  color: #172033;
+  font-size: 28px;
+  margin: 0;
+}
+
+.lead {
+  color: #5b687d;
+  line-height: 1.7;
+  margin: 12px 0 26px;
+}
+
+.form {
+  display: grid;
+  gap: 18px;
+}
+
+.field {
+  color: #334155;
+  display: grid;
+  font-size: 13px;
+  font-weight: 700;
+  gap: 8px;
+}
+
+.field input {
+  background: #ffffff;
+  border: 1px solid #bdc8d8;
+  border-radius: 10px;
+  color: #172033;
+  font: inherit;
+  font-size: 15px;
+  min-height: 46px;
+  padding: 10px 12px;
+  width: 100%;
+}
+
+.field input:focus-visible,
+.submit:focus-visible,
+.logout:focus-visible {
+  outline: 3px solid rgb(37 99 235 / 25%);
+  outline-offset: 2px;
+}
+
+.submit,
+.logout {
+  border: 0;
+  border-radius: 10px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 700;
+  min-height: 46px;
+  padding: 10px 16px;
+}
+
+.submit {
+  background: #1d4ed8;
+  color: #ffffff;
+}
+
+.submit:hover {
+  background: #1e40af;
+}
+
+.logout {
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  color: #334155;
+}
+
+.error {
+  background: #fef3f2;
+  border: 1px solid #f3c7c3;
+  border-radius: 10px;
+  color: #9f271f;
+  font-size: 13px;
+  line-height: 1.6;
+  margin: 0;
+  padding: 10px 12px;
+}
+
+.error code {
+  display: block;
+  font-size: 11px;
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+}
+
+.errorReferences {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  margin: 8px 0 0;
+}
+
+.errorReferences div {
+  display: flex;
+  gap: 5px;
+}
+
+.errorReferences dt {
+  font-weight: 700;
+}
+
+.errorReferences dd {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  margin: 0;
+}
+
+@media (max-width: 520px) {
+  .page {
+    padding: 18px;
+  }
+
+  .loginCard {
+    border-radius: 14px;
+    padding: 26px 22px;
+  }
+
+  .loginCard h1 {
+    font-size: 24px;
+  }
+}

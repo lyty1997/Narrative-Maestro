@@ -25,6 +25,7 @@ interface CapturedRequest {
 interface FixtureState {
   probeRequest: CapturedRequest | undefined;
   writerRequest: CapturedRequest | undefined;
+  logoutRequest: CapturedRequest | undefined;
   durable: boolean;
   readonly timers: Set<NodeJS.Timeout>;
   readonly durableSettled: Promise<void>;
@@ -58,6 +59,7 @@ function createFixtureState(): FixtureState {
   return {
     probeRequest: undefined,
     writerRequest: undefined,
+    logoutRequest: undefined,
     durable: false,
     timers: new Set<NodeJS.Timeout>(),
     durableSettled,
@@ -80,9 +82,60 @@ function createUpstreamFixture(state: FixtureState): Server {
       collectRequest(request, () => {
         response.writeHead(200, {
           "content-type": "application/json",
-          "set-cookie": "nm.session=session-fixture; Path=/; HttpOnly; SameSite=Lax"
+          "set-cookie": [
+            "nm.session=session-fixture; Path=/; HttpOnly; SameSite=Lax",
+            "nm.csrf=csrf-login-fixture; Path=/; HttpOnly; SameSite=Lax"
+          ]
         });
         response.end(jsonEnvelope({ user_id: "fixture-user" }));
+      });
+      return;
+    }
+    if (request.method === "GET" && path === "/api/v1/auth/me") {
+      if (request.headers.cookie?.includes("nm.session=session-fixture") === true) {
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(
+          jsonEnvelope({
+            user: {
+              id: "018f0000-0000-7000-8000-000000000001",
+              name: "Fixture Author",
+              email: "fixture@example.test",
+              image: null,
+              timezone: "Asia/Shanghai"
+            },
+            tenant: {
+              id: "018f0000-0000-7000-8000-000000000002",
+              name: "Fixture Workspace",
+              role: "owner",
+              plan: "free"
+            },
+            features: { graph_builder: false, stylist: false, import_analysis: false }
+          })
+        );
+      } else {
+        response.writeHead(401, { "content-type": "application/json" });
+        response.end(
+          JSON.stringify({
+            error_code: "auth.session_expired",
+            params: {},
+            request_id: REQUEST_ID,
+            trace_id: TRACE_ID
+          })
+        );
+      }
+      return;
+    }
+    if (request.method === "POST" && path === "/api/auth/logout") {
+      collectRequest(request, (body) => {
+        state.logoutRequest = { method: request.method, headers: request.headers, body };
+        response.writeHead(200, {
+          "content-type": "application/json",
+          "set-cookie": [
+            "nm.session=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax",
+            "nm.csrf=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax"
+          ]
+        });
+        response.end(jsonEnvelope({ ok: true }));
       });
       return;
     }
@@ -286,6 +339,18 @@ describe("Next.js real rewrite", () => {
       });
       expect(loginResponse.status).toBe(200);
       expect(loginResponse.headers.get("set-cookie")).toContain("nm.session=session-fixture");
+      expect(loginResponse.headers.get("set-cookie")).toContain("nm.csrf=csrf-login-fixture");
+
+      const authMeResponse = await fetch(`${webOrigin}/api/v1/auth/me`, {
+        headers: { cookie: "nm.session=session-fixture; nm.csrf=csrf-login-fixture" }
+      });
+      expect(authMeResponse.status).toBe(200);
+      expect(await authMeResponse.json()).toMatchObject({
+        data: {
+          user: { id: "018f0000-0000-7000-8000-000000000001" },
+          tenant: { id: "018f0000-0000-7000-8000-000000000002" }
+        }
+      });
 
       const csrfResponse = await fetch(`${webOrigin}/api/auth/csrf`, {
         headers: { cookie: "nm.session=session-fixture" }
@@ -354,6 +419,20 @@ describe("Next.js real rewrite", () => {
       expect(state.writerRequest?.headers.accept).toBe("text/event-stream");
       expect(state.writerRequest?.headers["x-trace-id"]).toBe(TRACE_ID);
       expect(state.writerRequest?.headers["idempotency-key"]).toBe(IDEMPOTENCY_KEY);
+
+      const logoutResponse = await fetch(`${webOrigin}/api/auth/logout`, {
+        method: "POST",
+        headers: { cookie: "nm.session=session-fixture; nm.csrf=csrf-fixture" }
+      });
+      expect(logoutResponse.status).toBe(200);
+      expect(logoutResponse.headers.get("set-cookie")).toContain("nm.session=; Max-Age=0");
+      expect(logoutResponse.headers.get("set-cookie")).toContain("nm.csrf=; Max-Age=0");
+      expect(state.logoutRequest).toMatchObject({ method: "POST", body: "" });
+      expect(state.logoutRequest?.headers.cookie).toBe("nm.session=session-fixture; nm.csrf=csrf-fixture");
+
+      const anonymousMe = await fetch(`${webOrigin}/api/v1/auth/me`);
+      expect(anonymousMe.status).toBe(401);
+      expect(await anonymousMe.json()).toMatchObject({ error_code: "auth.session_expired" });
     } finally {
       for (const timer of state.timers) clearTimeout(timer);
       state.timers.clear();
