@@ -7,7 +7,11 @@
 /** Projects wire schema：守住配置 JSONB 的 16KB/20 层边界，并保持出站资源兼容。 */
 import { describe, expect, it } from "vitest";
 
-import { ProjectPatchRequestSchema, ProjectResourceSchema } from "@narrative-maestro/shared";
+import {
+  ProjectPatchRequestSchema,
+  ProjectResourceSchema,
+  ProjectSummarySchema
+} from "@narrative-maestro/shared";
 
 function nestedObject(depth: number): Record<string, unknown> {
   let value: Record<string, unknown> = { leaf: true };
@@ -60,5 +64,24 @@ describe("Project 配置 JSONB wire 边界", () => {
         updated_at: "2026-07-17T00:00:00.000Z"
       }).success
     ).toBe(true);
+  });
+
+  it("ProjectSummary 只接受四个公开字段，拒绝服务端内部身份泄漏", () => {
+    const summary = {
+      id: "00000000-0000-7000-8000-000000000100",
+      title: "我的书",
+      status: "INSPIRATION",
+      updated_at: "2026-07-17T00:00:00.000Z"
+    } as const;
+    expect(ProjectSummarySchema.safeParse(summary).success).toBe(true);
+    expect(
+      ProjectSummarySchema.safeParse({
+        ...summary,
+        tenant_id: "00000000-0000-7000-8000-000000000101"
+      }).success
+    ).toBe(false);
+    expect(ProjectSummarySchema.safeParse({ ...summary, git_repo_path: "repos/internal" }).success).toBe(
+      false
+    );
   });
 });

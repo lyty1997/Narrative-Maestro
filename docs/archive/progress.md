@@ -5132,3 +5132,26 @@ local/server DOM 顺序、native `showModal`、初始焦点、Escape/关闭与�
 授权环境原命令未跳项全绿：73 files passed、1 skipped，835 tests passed、1 skipped；docs/NUL/Prettier/TypeScript/ESLint
 全部通过。Next 16.3.2 Web production build 通过；真实 Chromium 1440×1000 与 500×844 窄屏断点确认 backdrop、初始焦点、
 本地优先布局、滚动边界及无横向溢出，临时验收路由与 dev server 已删除/关闭。本轮未 commit/push。
+
+### 2026-09-01 | #233 Project cursor query 与 authoritative projection 本地闭环
+
+**主要不变量与读取边界**：新增 `features/projects/api.ts`，以显式 GET endpoint 固定同源
+`/api/v1/projects?limit=20`、禁止 CSRF/idempotency/body/status 输入，并让后续 opaque cursor 只由 `pageParam` 原样回传。列表成功
+必须携带与请求 cursor 精确一致的 page meta、固定 limit=20、相互一致的 `has_more/next_cursor`；缺 page、cursor 回显漂移、空值或
+自循环 next cursor 均以稳定的本地 contract failure fail loud。`ProjectSummarySchema` 收紧为 strict 四字段公开形状，服务端
+`tenant_id/git_repo_path` 等额外身份字段不能被静默剥离后进入页面；返回 page、items 与 item 均冻结为只读快照。
+
+**权威投影与生命周期**：新增 `use-project-list.ts`，只复用 #173 的 `qk.projects()` 与
+`createProjectListInfiniteQueryOptions`，没有 feature-local key、filter、retry 或缓存。纯投影同时校验 `pages/pageParams` 等长、从 null
+开始逐页吻合上一 `next_cursor`、cursor 不回环且 project ID 不跨页/页内重复，再按服务端顺序输出唯一扁平只读 `projects`；断链、
+重复页或重复实体不做猜测性去重。hook 不暴露原始 pages/previous-page 命令，只提供状态、refetch 与 `loadMore`；后者固定
+`cancelRefetch:false`，因此同一 render 的重复点击共享当前第二页请求。production source 不 import Zustand、`useState` 或 query cache
+写 API，没有 optimistic/local entity row；create、Hub route/page、detail、PATCH/delete、status filter 与虚拟列表仍分别留给后续 issue。
+
+**反例与验证**：新增 mock browser GET、真实既有 Hono GET、empty/single/two-page、opaque cursor、严格 summary/page meta、
+`request.invalid_cursor`、旧 cursor、重复页/ID、双击 load-more、pre-response 网络仅重试一次及 response/schema 零 retry 证据；编译期
+反例拒绝 tenant/status/可变 page-size、内部身份字段与权威 row 原地修改。定向 5 files / 132 tests（其中 Project suite 9 tests）
+全绿。完整 `pnpm verify` 首次在 sandbox 命中已知 `spawnSync git/bash EPERM` 与 localhost listen EPERM，
+随后在授权环境原命令未跳项全绿：74 files passed、1 skipped，846 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint
+全部通过；Next 16.3.2 Web production build 成功完成 compiler-API typecheck 与静态 prerender。本轮未改变既有范围、接口、状态机、
+数据模型或错误码，未实现 UI，未 commit/push。
