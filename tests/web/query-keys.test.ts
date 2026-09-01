@@ -23,9 +23,11 @@ import {
   createRuleListInfiniteQueryOptions,
   projectListPageRequestFromContext,
   ruleListPageRequestFromContext,
-  type CursorPage
+  type CursorPage,
+  type QueryOperationContext
 } from "../../apps/web/src/api/query-options.ts";
 import { createAppQueryClient } from "../../apps/web/src/api/query-policy.ts";
+import { ApiPreResponseNetworkError } from "../../apps/web/src/api/transport-errors.ts";
 
 const PROJECT_A = "018f0000-0000-7000-8000-000000000001";
 const PROJECT_B = "018f0000-0000-7000-8000-000000000002";
@@ -33,6 +35,9 @@ const CHAPTER_A = "018f0000-0000-7000-8000-000000000003";
 const CHAPTER_B = "018f0000-0000-7000-8000-000000000004";
 const VOLUME_A = "018f0000-0000-7000-8000-000000000005";
 const VOLUME_B = "018f0000-0000-7000-8000-000000000006";
+const QUERY_TRACE_INITIAL = "018f0000-0000-7000-8000-000000000007";
+const QUERY_TRACE_LOAD_MORE = "018f0000-0000-7000-8000-000000000008";
+const QUERY_TRACE_REFETCH = "018f0000-0000-7000-8000-000000000009";
 
 interface TestPage extends CursorPage {
   readonly rows: readonly string[];
@@ -185,6 +190,80 @@ describe("cursor input → key/pageParam/request", () => {
     expect(changed.queryKey).not.toEqual(firstOptions.queryKey);
     expect(client.getQueryData(changed.queryKey)).toBeUndefined();
     expect(Object.hasOwn(changed, "placeholderData")).toBe(false);
+    client.clear();
+  });
+
+  it("同一 infinite Query.fetch 在 retry/多页间复用 trace，新 operation 换 trace", async () => {
+    const traceSequence = [QUERY_TRACE_INITIAL, QUERY_TRACE_LOAD_MORE, QUERY_TRACE_REFETCH] as const;
+    let nextTraceIndex = 0;
+    const createTraceId = vi.fn((): string => {
+      const traceId = traceSequence[nextTraceIndex];
+      nextTraceIndex += 1;
+      if (traceId === undefined) throw new Error("query trace factory 被额外调用");
+      return traceId;
+    });
+    const records: {
+      readonly context: QueryOperationContext;
+      readonly request: ReturnType<typeof ruleListPageRequestFromContext>;
+    }[] = [];
+    let failFirstForwardAttempt = true;
+    const fetchPage = vi.fn(
+      (
+        request: ReturnType<typeof ruleListPageRequestFromContext>,
+        context: QueryOperationContext
+      ): Promise<TestPage> => {
+        records.push({ context, request });
+        if (request.cursor === "cursor-2" && failFirstForwardAttempt) {
+          failFirstForwardAttempt = false;
+          return Promise.reject(new ApiPreResponseNetworkError(new TypeError("load-more response 前断网")));
+        }
+        return Promise.resolve(
+          request.cursor === undefined
+            ? { rows: ["first"], next_cursor: "cursor-2" }
+            : { rows: ["second"], next_cursor: null }
+        );
+      }
+    );
+    const client = createAppQueryClient("browser");
+    const options = createRuleListInfiniteQueryOptions<TestPage>(
+      PROJECT_A,
+      { chapter_number: 1 },
+      fetchPage,
+      createTraceId
+    );
+    const observer = new InfiniteQueryObserver(client, { ...options, retryDelay: 0 });
+
+    await observer.refetch();
+    const initialRecord = records[0];
+    if (initialRecord === undefined) throw new Error("initial query 未记录 operation context");
+    expect(initialRecord.context.traceId).toBe(QUERY_TRACE_INITIAL);
+    expect(Object.isFrozen(initialRecord.context)).toBe(true);
+
+    const loadMoreStart = records.length;
+    await observer.fetchNextPage();
+    const loadMoreRecords = records.slice(loadMoreStart);
+    expect(loadMoreRecords).toHaveLength(2);
+    expect(loadMoreRecords.map((record) => record.request.cursor)).toEqual(["cursor-2", "cursor-2"]);
+    expect(loadMoreRecords.map((record) => record.context.traceId)).toEqual([
+      QUERY_TRACE_LOAD_MORE,
+      QUERY_TRACE_LOAD_MORE
+    ]);
+    expect(loadMoreRecords[0]?.context).toBe(loadMoreRecords[1]?.context);
+    expect(loadMoreRecords[0]?.context).not.toBe(initialRecord.context);
+
+    const refetchStart = records.length;
+    await observer.refetch();
+    const refetchRecords = records.slice(refetchStart);
+    expect(refetchRecords.map((record) => record.request.cursor)).toEqual([undefined, "cursor-2"]);
+    expect(refetchRecords.map((record) => record.context.traceId)).toEqual([
+      QUERY_TRACE_REFETCH,
+      QUERY_TRACE_REFETCH
+    ]);
+    expect(refetchRecords[0]?.context).toBe(refetchRecords[1]?.context);
+    expect(refetchRecords[0]?.context).not.toBe(loadMoreRecords[0]?.context);
+    expect(createTraceId).toHaveBeenCalledTimes(3);
+
+    observer.destroy();
     client.clear();
   });
 

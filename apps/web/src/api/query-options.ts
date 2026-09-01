@@ -1,10 +1,10 @@
 /**
  * 作者：lyty1997（Vincent-lu）
  * GitHub：https://github.com/lyty1997
- * 文件摘要：把 M1 cursor 查询的完整 key 与 pageParam 重建为 typed feature API 请求。
+ * 文件摘要：把 M1 cursor 查询的完整 key、pageParam 与 operation trace 重建为 typed feature API 请求。
  */
 
-import type { RuleListFilters } from "@narrative-maestro/shared";
+import { createUuidV7, type RuleListFilters } from "@narrative-maestro/shared";
 import {
   infiniteQueryOptions,
   type InfiniteData,
@@ -39,6 +39,13 @@ export class QueryInputContractError extends Error {
 export interface CursorPage {
   readonly next_cursor: string | null;
 }
+
+export interface QueryOperationContext {
+  readonly signal: AbortSignal;
+  readonly traceId: string;
+}
+
+export type QueryTraceIdFactory = () => string;
 
 export interface ProjectListPageRequest {
   readonly limit: typeof PROJECT_LIST_PAGE_SIZE;
@@ -76,8 +83,23 @@ type CursorInfiniteQueryOptions<
 
 export type CursorPageFetcher<TRequest, TPage extends CursorPage> = (
   request: TRequest,
-  signal: AbortSignal
+  context: QueryOperationContext
 ) => Promise<TPage>;
+
+function createQueryOperationContextOwner(
+  createTraceId: QueryTraceIdFactory
+): (signal: AbortSignal) => QueryOperationContext {
+  // TanStack 同一 Query.fetch 的 retry 与 infinite 多页共用 signal；新 fetch 以新 signal 隔离 trace。
+  const contextBySignal = new WeakMap<AbortSignal, QueryOperationContext>();
+  return (signal) => {
+    let context = contextBySignal.get(signal);
+    if (context === undefined) {
+      context = Object.freeze({ signal, traceId: createTraceId() });
+      contextBySignal.set(signal, context);
+    }
+    return context;
+  };
+}
 
 function malformedQueryKey(message: string): QueryInputContractError {
   return new QueryInputContractError("malformed_query_key", message);
@@ -210,8 +232,10 @@ export function chapterDetailRequestFromQueryKey(queryKey: QueryKey): ChapterDet
 }
 
 export function createProjectListInfiniteQueryOptions<TPage extends CursorPage>(
-  fetchPage: CursorPageFetcher<ProjectListPageRequest, TPage>
+  fetchPage: CursorPageFetcher<ProjectListPageRequest, TPage>,
+  createTraceId: QueryTraceIdFactory = createUuidV7
 ): CursorInfiniteQueryOptions<TPage, ProjectListQueryKey> {
+  const operationContext = createQueryOperationContextOwner(createTraceId);
   return infiniteQueryOptions<
     TPage,
     Error,
@@ -221,7 +245,8 @@ export function createProjectListInfiniteQueryOptions<TPage extends CursorPage>(
   >({
     queryKey: qk.projects(),
     initialPageParam: null as string | null,
-    queryFn: (context) => fetchPage(projectListPageRequestFromContext(context), context.signal),
+    queryFn: (context) =>
+      fetchPage(projectListPageRequestFromContext(context), operationContext(context.signal)),
     getNextPageParam: (lastPage) => lastPage.next_cursor
   });
 }
@@ -229,8 +254,10 @@ export function createProjectListInfiniteQueryOptions<TPage extends CursorPage>(
 export function createRuleListInfiniteQueryOptions<TPage extends CursorPage>(
   projectId: string,
   filters: RuleListFilters,
-  fetchPage: CursorPageFetcher<RuleListPageRequest, TPage>
+  fetchPage: CursorPageFetcher<RuleListPageRequest, TPage>,
+  createTraceId: QueryTraceIdFactory = createUuidV7
 ): CursorInfiniteQueryOptions<TPage, RuleListQueryKey> {
+  const operationContext = createQueryOperationContextOwner(createTraceId);
   return infiniteQueryOptions<
     TPage,
     Error,
@@ -241,15 +268,18 @@ export function createRuleListInfiniteQueryOptions<TPage extends CursorPage>(
     queryKey: qk.rules(projectId, filters),
     initialPageParam: null as string | null,
     // filters 只能来自 context.queryKey；fetcher 不会再收到一份可能漂移的闭包输入。
-    queryFn: (context) => fetchPage(ruleListPageRequestFromContext(context), context.signal),
+    queryFn: (context) =>
+      fetchPage(ruleListPageRequestFromContext(context), operationContext(context.signal)),
     getNextPageParam: (lastPage) => lastPage.next_cursor
   });
 }
 
 export function createChapterListInfiniteQueryOptions<TPage extends CursorPage>(
   projectId: string,
-  fetchPage: CursorPageFetcher<ChapterListPageRequest, TPage>
+  fetchPage: CursorPageFetcher<ChapterListPageRequest, TPage>,
+  createTraceId: QueryTraceIdFactory = createUuidV7
 ): CursorInfiniteQueryOptions<TPage, ChapterListQueryKey> {
+  const operationContext = createQueryOperationContextOwner(createTraceId);
   return infiniteQueryOptions<
     TPage,
     Error,
@@ -259,7 +289,8 @@ export function createChapterListInfiniteQueryOptions<TPage extends CursorPage>(
   >({
     queryKey: qk.chapters(projectId),
     initialPageParam: null as string | null,
-    queryFn: (context) => fetchPage(chapterListPageRequestFromContext(context), context.signal),
+    queryFn: (context) =>
+      fetchPage(chapterListPageRequestFromContext(context), operationContext(context.signal)),
     getNextPageParam: (lastPage) => lastPage.next_cursor
   });
 }

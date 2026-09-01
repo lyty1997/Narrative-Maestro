@@ -4,11 +4,15 @@
  * 文件摘要：定义 Project cursor list 的 typed GET endpoint、分页响应校验与单页读取边界。
  */
 
-import { ProjectSummarySchema, createUuidV7, type ProjectSummary } from "@narrative-maestro/shared";
+import { ProjectSummarySchema, type ProjectSummary } from "@narrative-maestro/shared";
 import { z } from "zod";
 
 import { defineEndpoint, requestJson, type PageMeta } from "../../api/client.ts";
-import { PROJECT_LIST_PAGE_SIZE, type ProjectListPageRequest } from "../../api/query-options.ts";
+import {
+  PROJECT_LIST_PAGE_SIZE,
+  type ProjectListPageRequest,
+  type QueryOperationContext
+} from "../../api/query-options.ts";
 
 const ProjectListPageRequestSchema = z
   .object({
@@ -106,11 +110,11 @@ function validatePageMeta(
 
 export async function fetchProjectListPage(
   request: ProjectListPageRequest,
-  signal: AbortSignal
+  context: QueryOperationContext
 ): Promise<ProjectListPage> {
   const response = await requestJson(projectListEndpoint, {
     input: request,
-    context: { traceId: createUuidV7(), signal }
+    context
   });
   const page = validatePageMeta(response.page, request, response.data.length);
   return Object.freeze({

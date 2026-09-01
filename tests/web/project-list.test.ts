@@ -13,10 +13,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ProjectSummary } from "@narrative-maestro/shared";
 
+import { SessionQueryClientProvider } from "../../apps/web/app/providers.tsx";
 import { ApiClientContractError, ApiError } from "../../apps/web/src/api/client.ts";
 import { disposeDefaultAuthEpochCoordinator } from "../../apps/web/src/api/browser-auth-epoch-platform.ts";
+import { qk } from "../../apps/web/src/api/query-keys.ts";
 import { PROJECT_LIST_PAGE_SIZE } from "../../apps/web/src/api/query-options.ts";
 import { createAppQueryClient } from "../../apps/web/src/api/query-policy.ts";
+import { createSessionQueryClientOwner } from "../../apps/web/src/api/session-query-client.ts";
 import {
   fetchProjectListPage,
   ProjectListPageContractError,
@@ -137,12 +140,13 @@ describe("Project list typed GET", () => {
       .mockResolvedValueOnce(successEnvelope([project(2)], CURSOR_2, null));
     vi.stubGlobal("fetch", fetchMock);
     const signal = new AbortController().signal;
+    const context = { signal, traceId: TRACE_ID } as const;
 
-    await expect(fetchProjectListPage({ limit: PROJECT_LIST_PAGE_SIZE }, signal)).resolves.toEqual(
+    await expect(fetchProjectListPage({ limit: PROJECT_LIST_PAGE_SIZE }, context)).resolves.toEqual(
       projectPage([project(1)], null, CURSOR_2)
     );
     await expect(
-      fetchProjectListPage({ limit: PROJECT_LIST_PAGE_SIZE, cursor: CURSOR_2 }, signal)
+      fetchProjectListPage({ limit: PROJECT_LIST_PAGE_SIZE, cursor: CURSOR_2 }, context)
     ).resolves.toEqual(projectPage([project(2)], CURSOR_2, null));
 
     expect(fetchMock).toHaveBeenNthCalledWith(
@@ -164,9 +168,10 @@ describe("Project list typed GET", () => {
 
   it("空列表是带 page 的成功结果", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(successEnvelope([], null, null)));
-    await expect(
-      fetchProjectListPage({ limit: PROJECT_LIST_PAGE_SIZE }, new AbortController().signal)
-    ).resolves.toEqual(projectPage([], null, null));
+    const context = { signal: new AbortController().signal, traceId: TRACE_ID } as const;
+    await expect(fetchProjectListPage({ limit: PROJECT_LIST_PAGE_SIZE }, context)).resolves.toEqual(
+      projectPage([], null, null)
+    );
   });
 
   it("缺 page、响应 schema 损坏与 cursor 回显不符均 fail loud", async () => {
@@ -189,13 +194,14 @@ describe("Project list typed GET", () => {
     );
     const request = { limit: PROJECT_LIST_PAGE_SIZE } as const;
     const signal = new AbortController().signal;
+    const context = { signal, traceId: TRACE_ID } as const;
 
-    await expect(fetchProjectListPage(request, signal)).rejects.toMatchObject({
+    await expect(fetchProjectListPage(request, context)).rejects.toMatchObject({
       name: "ProjectListPageContractError",
       reason: "missing_page_meta"
     });
-    await expect(fetchProjectListPage(request, signal)).rejects.toBeInstanceOf(ApiClientContractError);
-    await expect(fetchProjectListPage(request, signal)).rejects.toMatchObject({
+    await expect(fetchProjectListPage(request, context)).rejects.toBeInstanceOf(ApiClientContractError);
+    await expect(fetchProjectListPage(request, context)).rejects.toMatchObject({
       name: "ProjectListPageContractError",
       reason: "page_cursor_mismatch"
     });
@@ -212,15 +218,16 @@ describe("Project list typed GET", () => {
     );
     const request = { limit: PROJECT_LIST_PAGE_SIZE, cursor: CURSOR_2 } as const;
     const signal = new AbortController().signal;
+    const context = { signal, traceId: TRACE_ID } as const;
 
-    const invalidCursorError = await fetchProjectListPage(request, signal).catch((error: unknown) => error);
+    const invalidCursorError = await fetchProjectListPage(request, context).catch((error: unknown) => error);
     expect(invalidCursorError).toBeInstanceOf(ApiError);
     expect(invalidCursorError).toMatchObject({
       name: "ApiError",
       errorCode: "request.invalid_cursor",
       httpStatus: 400
     });
-    const stalledCursorError = await fetchProjectListPage(request, signal).catch((error: unknown) => error);
+    const stalledCursorError = await fetchProjectListPage(request, context).catch((error: unknown) => error);
     expect(stalledCursorError).toBeInstanceOf(ProjectListPageContractError);
     expect(stalledCursorError).toMatchObject({
       name: "ProjectListPageContractError",
@@ -273,6 +280,7 @@ describe("useProjectList", () => {
     const fetchMock = vi
       .fn()
       .mockRejectedValueOnce(new TypeError("network before response"))
+      .mockResolvedValueOnce(successEnvelope([], null, null))
       .mockResolvedValueOnce(successEnvelope([], null, null));
     vi.stubGlobal("fetch", fetchMock);
     const client = createTestQueryClient();
@@ -288,6 +296,18 @@ describe("useProjectList", () => {
     );
     expect(view.result.current.projects).toEqual([]);
     expect(fetchMock).toHaveBeenCalledTimes(2);
+    const firstAttemptInit = fetchMock.mock.calls[0]?.[1] as RequestInit | undefined;
+    const retryAttemptInit = fetchMock.mock.calls[1]?.[1] as RequestInit | undefined;
+    const firstOperationTraceId = new Headers(firstAttemptInit?.headers).get("X-Trace-Id");
+    expect(firstOperationTraceId).not.toBeNull();
+    expect(new Headers(retryAttemptInit?.headers).get("X-Trace-Id")).toBe(firstOperationTraceId);
+
+    await act(async () => {
+      await view.result.current.refetch();
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    const nextOperationInit = fetchMock.mock.calls[2]?.[1] as RequestInit | undefined;
+    expect(new Headers(nextOperationInit?.headers).get("X-Trace-Id")).not.toBe(firstOperationTraceId);
 
     view.unmount();
   });
@@ -462,6 +482,125 @@ describe("useProjectList", () => {
       expect(view.result.current.projects).toEqual([project(1), project(2)]);
     });
     expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    view.unmount();
+  });
+
+  it("observer 卸载会退休排队的 loadMore，不在取消的 refetch 后续发请求", async () => {
+    let backgroundSignal: AbortSignal | undefined;
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(successEnvelope([project(1)], null, CURSOR_2))
+      .mockImplementationOnce((_input: RequestInfo | URL, init?: RequestInit) => {
+        if (!(init?.signal instanceof AbortSignal)) {
+          throw new Error("Project background refetch 缺少 AbortSignal");
+        }
+        const signal = init.signal;
+        backgroundSignal = signal;
+        return new Promise<Response>((_resolve, reject) => {
+          const rejectOnAbort = (): void => {
+            reject(
+              signal.reason instanceof Error ? signal.reason : new DOMException("aborted", "AbortError")
+            );
+          };
+          if (signal.aborted) rejectOnAbort();
+          else signal.addEventListener("abort", rejectOnAbort, { once: true });
+        });
+      })
+      .mockResolvedValueOnce(successEnvelope([project(2)], CURSOR_2, null));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = createTestQueryClient();
+    const wrapper = ({ children }: PropsWithChildren): ReactElement =>
+      createElement(QueryClientProvider, { client }, children);
+    const view = renderHook(useProjectList, { wrapper });
+
+    await waitFor(() => {
+      expect(view.result.current.isSuccess).toBe(true);
+    });
+    act(() => {
+      void view.result.current.refetch();
+    });
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    let queuedLoadMore: Promise<void> | undefined;
+    act(() => {
+      queuedLoadMore = view.result.current.loadMore();
+    });
+    if (queuedLoadMore === undefined) {
+      throw new Error("Project list 卸载测试 promise 未初始化");
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    view.unmount();
+    await queuedLoadMore;
+
+    expect(backgroundSignal?.aborted).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(client.isFetching()).toBe(0);
+  });
+
+  it("session keyed-remount 不让旧 loadMore 重建已退休 QueryClient cache", async () => {
+    let backgroundSignal: AbortSignal | undefined;
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(successEnvelope([project(1)], null, CURSOR_2))
+      .mockImplementationOnce((_input: RequestInfo | URL, init?: RequestInit) => {
+        if (!(init?.signal instanceof AbortSignal)) {
+          throw new Error("Project background refetch 缺少 AbortSignal");
+        }
+        const signal = init.signal;
+        backgroundSignal = signal;
+        return new Promise<Response>((_resolve, reject) => {
+          const rejectOnAbort = (): void => {
+            reject(
+              signal.reason instanceof Error ? signal.reason : new DOMException("aborted", "AbortError")
+            );
+          };
+          if (signal.aborted) rejectOnAbort();
+          else signal.addEventListener("abort", rejectOnAbort, { once: true });
+        });
+      })
+      .mockResolvedValueOnce(successEnvelope([], null, null))
+      .mockResolvedValueOnce(successEnvelope([project(2)], null, null));
+    vi.stubGlobal("fetch", fetchMock);
+    const owner = createSessionQueryClientOwner(createTestQueryClient);
+    const retiredClient = owner.getSnapshot().client;
+    const wrapper = ({ children }: PropsWithChildren): ReactElement =>
+      createElement(SessionQueryClientProvider, { owner, children });
+    const view = renderHook(useProjectList, { wrapper });
+
+    await waitFor(() => {
+      expect(view.result.current.isSuccess).toBe(true);
+    });
+    act(() => {
+      void view.result.current.refetch();
+    });
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    let queuedLoadMore: Promise<void> | undefined;
+    act(() => {
+      queuedLoadMore = view.result.current.loadMore();
+    });
+    if (queuedLoadMore === undefined) {
+      throw new Error("Project list session 轮换测试 promise 未初始化");
+    }
+
+    act(() => {
+      owner.rotateSession();
+    });
+    await queuedLoadMore;
+    await waitFor(() => {
+      expect(view.result.current.isSuccess).toBe(true);
+    });
+
+    expect(backgroundSignal?.aborted).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock.mock.calls[2]?.[0]).toBe("/api/v1/projects?limit=20");
+    expect(retiredClient.getQueryCache().find({ queryKey: qk.projects() })).toBeUndefined();
 
     view.unmount();
   });

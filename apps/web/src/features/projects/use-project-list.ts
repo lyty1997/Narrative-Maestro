@@ -7,7 +7,7 @@
  */
 
 import { useInfiniteQuery, type InfiniteData, type UseInfiniteQueryResult } from "@tanstack/react-query";
-import { useCallback, useRef } from "react";
+import { useCallback, useEffect, useRef } from "react";
 
 import { createProjectListInfiniteQueryOptions } from "../../api/query-options.ts";
 import { fetchProjectListPage, type ProjectListItem, type ProjectListPage } from "./api.ts";
@@ -103,7 +103,22 @@ export function useProjectList(): ProjectListQueryResult {
     select: projectAuthoritativeProjects
   });
   const activeLoadMoreRef = useRef<Promise<void> | null>(null);
+  // TanStack 默认会吞掉 observer cancel；generation fence 负责让已卸载 owner 的排队 continuation 自主收敛。
+  const lifecycleRef = useRef({ mounted: false, generation: 0 });
+  useEffect(() => {
+    const generation = lifecycleRef.current.generation + 1;
+    lifecycleRef.current = { mounted: true, generation };
+    return () => {
+      if (lifecycleRef.current.generation === generation) {
+        lifecycleRef.current = { mounted: false, generation: generation + 1 };
+      }
+      activeLoadMoreRef.current = null;
+    };
+  }, []);
+
   const loadMore = useCallback((): Promise<void> => {
+    const generation = lifecycleRef.current.generation;
+    if (!lifecycleRef.current.mounted) return Promise.resolve();
     const activeLoadMore = activeLoadMoreRef.current;
     if (activeLoadMore !== null) return activeLoadMore;
     if (!query.hasNextPage) return Promise.resolve();
@@ -117,6 +132,7 @@ export function useProjectList(): ProjectListQueryResult {
         // 同一 Query 同时只能有一个 fetch；先加入后台 refetch，再推进 forward cursor。
         await query.refetch({ cancelRefetch: false });
       }
+      if (!lifecycleRef.current.mounted || lifecycleRef.current.generation !== generation) return;
       // loadMore owner 已在 ref 中去重；true 关闭“检查 idle 后又插入 refetch”的竞态窗口。
       await query.fetchNextPage({ cancelRefetch: true });
     })();

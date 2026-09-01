@@ -5176,3 +5176,25 @@ TanStack infinite query 的同 key fetch 并发语义。
 `ENV-12` 在 sandbox 的 NUL 扫描命中 `spawnSync git EPERM`，随后在授权环境原命令未跳项全绿：74 files passed、1 skipped，
 850 tests passed、1 skipped；docs/NUL/Prettier/TypeScript/ESLint 全部通过。Next 16.3.2 Web production build 通过。本轮不改变
 既有范围、接口、状态机、数据模型或错误码，未 commit/push。
+
+### 2026-09-01 | #233 review 二次复核：分页 owner 生命周期与 retry trace 根因收口
+
+**真实性、历史与根因**：两条 review 均为真实缺陷；旧实现的反例稳定得到同一次 query retry 的两个 `X-Trace-Id` 不同，以及
+后台 refetch 等待期间卸载后总请求数由 2 增至 3。分页缺陷是 `042124d` 收口 `WEB-09` 后的第二次 review 遗漏，且与
+`95a13fe` 的 CSRF generation lease、`eae3445` 的 QueryClient retirement 属同一类“取消后 userland continuation 仍可启动资源”
+问题：`activeLoadMoreRef` 只有去重所有权，没有 mount generation。trace 行由 `684a58d` 首次引入，未曾在该行反复修补；但
+`b6cd433` 的公共 `CursorPageFetcher(request, signal)` 从类型层丢失 operation context，迫使 HTTP attempt leaf 生成身份，回归了
+此前已冻结的 caller-owned trace 契约，并会让后续 Rule/Chapter cursor query 复制缺陷。现行前端真相源与资源规则原本已正确，
+本轮不改变范围、架构、接口、状态机、数据模型或错误码。
+
+**根因级修复**：Project load-more owner 增加 mounted/generation fence；cleanup 先关闭 admission、推进 generation 并释放 active
+slot，入口与后台 refetch 的 await 后都核对 owner，已退休 Promise 正常收敛但不再调用 detached observer。公共 cursor query
+现在强制 page fetcher 接收 `{ signal, traceId }`；query-operation owner 以 TanStack 每次 `Query.fetch` 独有、retry/多页共用的
+`AbortSignal` 为 WeakMap key，懒建并冻结 context。同 operation 的 retry 与一次 infinite refetch 多页复用 trace，新
+load-more/refetch 使用新 trace；Project API leaf 不再生成 UUID。`WEB-03/WEB-09` 同步登记 operation identity 与卸载围栏判据。
+
+**反例与验证**：新增普通 unmount 与 session keyed-remount 两条反例，证明后台 signal abort、旧 load-more 零续发、退休 client
+cache 零重建；真实 `InfiniteQueryObserver` 证明 retry/多页 context identity 稳定而新 operation 换 trace，编译期反例禁止退回
+signal-only fetcher。定向 4 files / 35 tests 全绿；完整 `pnpm verify` 首次按已知 `ENV-12` 在 sandbox 的 `check:nul` 命中
+`spawnSync git EPERM`，随后在授权环境原命令未跳项全绿：74 files passed、1 skipped，853 tests passed、1 skipped，
+docs/NUL/Prettier/TypeScript/ESLint 全部通过；Next 16.3.2 Web production build 通过。本轮未 commit/push。

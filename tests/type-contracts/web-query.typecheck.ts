@@ -13,6 +13,10 @@ import type { ProjectSummary } from "@narrative-maestro/shared";
 
 const PROJECT_ID = "018f0000-0000-7000-8000-000000000031";
 const CHAPTER_ID = "018f0000-0000-7000-8000-000000000032";
+const QUERY_OPERATION_CONTEXT = {
+  signal: new AbortController().signal,
+  traceId: "018f0000-0000-7000-8000-000000000034"
+} as const;
 
 void qk.rules(PROJECT_ID, { chapter_number: 1 });
 void qk.chapter(CHAPTER_ID, false);
@@ -27,12 +31,15 @@ qk.rules(PROJECT_ID, { tenant_id: "018f0000-0000-7000-8000-000000000033" });
 // @ts-expect-error query key 是 readonly tuple，调用方不得原地改变 cache identity。
 qk.projects()[0] = "tenant";
 
+void fetchProjectListPage({ limit: PROJECT_LIST_PAGE_SIZE }, QUERY_OPERATION_CONTEXT);
+
+// @ts-expect-error Project page fetch 必须由 query operation owner 同时提供 signal/trace。
 void fetchProjectListPage({ limit: PROJECT_LIST_PAGE_SIZE }, new AbortController().signal);
 
 void fetchProjectListPage(
   // @ts-expect-error Project list 的 status/page-size 不属于 M1 feature 输入。
   { limit: PROJECT_LIST_PAGE_SIZE, status: "INSPIRATION" },
-  new AbortController().signal
+  QUERY_OPERATION_CONTEXT
 );
 
 // @ts-expect-error useProjectList 不接受 tenant/status/limit 等集合身份参数。
