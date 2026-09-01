@@ -25,8 +25,16 @@ import {
   LogoutButton,
   RootAuthRoute
 } from "../../apps/web/src/features/auth/components.tsx";
+import type {
+  AuthTransitionCheckpointConsumer,
+  AuthTransitionMemoryConsumer
+} from "../../apps/web/src/features/auth/cleanup.ts";
 import type { AuthSessionController } from "../../apps/web/src/features/auth/controller.ts";
-import { AuthSessionProvider } from "../../apps/web/src/features/auth/provider.tsx";
+import {
+  AuthSessionProvider,
+  useAuthTransitionCheckpointConsumer,
+  useAuthTransitionMemoryConsumer
+} from "../../apps/web/src/features/auth/provider.tsx";
 import {
   INITIAL_AUTH_SESSION_STATE,
   normalizeAuthSessionState,
@@ -111,6 +119,18 @@ function renderWithAuth(controller: AuthSessionController, child: ReactElement):
   );
 }
 
+function CleanupConsumerProbe({
+  checkpoint,
+  memory
+}: Readonly<{
+  checkpoint: AuthTransitionCheckpointConsumer;
+  memory: AuthTransitionMemoryConsumer;
+}>): ReactElement | null {
+  useAuthTransitionCheckpointConsumer(checkpoint);
+  useAuthTransitionMemoryConsumer(memory);
+  return null;
+}
+
 function anonymousState(): AuthSessionState {
   return reduceAuthSessionState(INITIAL_AUTH_SESSION_STATE, { type: "boot_anonymous" });
 }
@@ -167,6 +187,33 @@ afterEach(() => {
 });
 
 describe("Auth components", () => {
+  it("Provider 建立 controller 前挂载的 descendant cleanup consumer 会被缓冲并绑定", async () => {
+    const controller = fakeController(anonymousState());
+    const unregisterCheckpoint = vi.fn();
+    const unregisterMemory = vi.fn();
+    const registerCheckpoint = vi
+      .fn<AuthSessionController["registerCheckpointConsumer"]>()
+      .mockReturnValue(unregisterCheckpoint);
+    const registerMemory = vi
+      .fn<AuthSessionController["registerMemoryConsumer"]>()
+      .mockReturnValue(unregisterMemory);
+    controller.registerCheckpointConsumer = registerCheckpoint;
+    controller.registerMemoryConsumer = registerMemory;
+    const checkpoint = { checkpointForAuthTransition: vi.fn() };
+    const memory = { clearForAuthTransition: vi.fn() };
+
+    const rendered = renderWithAuth(controller, createElement(CleanupConsumerProbe, { checkpoint, memory }));
+
+    await waitFor(() => {
+      expect(registerCheckpoint).toHaveBeenCalledExactlyOnceWith(checkpoint);
+      expect(registerMemory).toHaveBeenCalledExactlyOnceWith(memory);
+    });
+
+    rendered.unmount();
+    expect(unregisterCheckpoint).toHaveBeenCalledTimes(1);
+    expect(unregisterMemory).toHaveBeenCalledTimes(1);
+  });
+
   it("anonymous /login 只提交 email/password；空字段留在本地且零调用", async () => {
     const controller = fakeController(anonymousState());
     renderWithAuth(controller, createElement(LoginScreen, { nextPath: "/projects/p1?tab=rules" }));

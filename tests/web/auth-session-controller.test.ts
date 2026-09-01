@@ -524,6 +524,44 @@ describe("Auth controller cross-realm isolation", () => {
     expect(b.owner.getSnapshot().generation).toBe(1);
   });
 
+  it("连续外部 epoch 共用一条隔离队列，后续 settled 不得越过较早 L1 checkpoint reload", async () => {
+    const origin = new FakeOrigin();
+    const a = await createHarness(origin, "serial-a", true);
+    const b = await createHarness(origin, "serial-b", true);
+    const firstCheckpointGate = deferred<undefined>();
+    let activeCheckpoints = 0;
+    let maximumActiveCheckpoints = 0;
+    const checkpoint = vi.fn(() => {
+      activeCheckpoints += 1;
+      maximumActiveCheckpoints = Math.max(maximumActiveCheckpoints, activeCheckpoints);
+      const currentCall = checkpoint.mock.calls.length;
+      const completion = currentCall === 1 ? firstCheckpointGate.promise : Promise.resolve();
+      return completion.finally(() => {
+        activeCheckpoints -= 1;
+      });
+    });
+    b.controller.registerCheckpointConsumer({ checkpointForAuthTransition: checkpoint });
+    a.gateway.reconcile.mockRejectedValueOnce(apiError("auth.session_expired"));
+
+    await a.controller.logout();
+    await a.controller.login(CREDENTIALS);
+
+    const checkpointCountBeforeFirstSettled = checkpoint.mock.calls.length;
+    const reloadCountBeforeFirstSettled = b.reload.mock.calls.length;
+    const maximumActiveBeforeFirstSettled = maximumActiveCheckpoints;
+
+    firstCheckpointGate.resolve(undefined);
+    await vi.waitFor(() => {
+      expect(checkpoint).toHaveBeenCalledTimes(2);
+      expect(b.reload).toHaveBeenCalledTimes(1);
+    });
+    expect(checkpointCountBeforeFirstSettled).toBe(1);
+    expect(reloadCountBeforeFirstSettled).toBe(0);
+    expect(maximumActiveBeforeFirstSettled).toBe(1);
+    expect(maximumActiveCheckpoints).toBe(1);
+    expect(b.owner.getSnapshot().generation).toBe(2);
+  });
+
   it("双 realm 并发 login 只有 transition owner 能在任何 auth HTTP 前通过", async () => {
     const origin = new FakeOrigin();
     const a = await createHarness(origin, "login-a", false);

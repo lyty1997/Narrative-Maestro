@@ -168,11 +168,27 @@ describe("Auth next redirect whitelist", () => {
     "/\\evil.example/path",
     "/%5Cevil.example/path",
     "/%2F%2Fevil.example/path",
+    "/a/..//evil.example/path",
+    "/a/%2e%2e//evil.example/path",
     "/projects\nnext",
     "/projects#fragment",
     " /projects"
   ])("拒绝 external/protocol/scheme/backslash/control：%s", (input) => {
     expect(resolveAuthNextPath(input)).toBe("/projects");
+  });
+
+  it.each([
+    "/projects",
+    "/a/../projects?cursor=opaque",
+    "/a/..//evil.example/path",
+    "/a/%2e%2e//evil.example/path"
+  ])("最终交付值始终保持单斜杠站内 path：%s", (input) => {
+    const resolved = resolveAuthNextPath(input);
+
+    expect(resolved).toMatch(/^\/(?!\/)/u);
+    expect(new URL(resolved, "https://narrative-maestro.invalid").origin).toBe(
+      "https://narrative-maestro.invalid"
+    );
   });
 
   it("未认证回跳只编码经过白名单的站内路径", () => {

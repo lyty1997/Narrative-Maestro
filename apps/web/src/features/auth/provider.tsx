@@ -33,6 +33,21 @@ export type AuthSessionControllerFactory = (
   queryClientOwner: SessionQueryClientOwner
 ) => AuthSessionController;
 
+interface ControllerRegistrationBinding {
+  readonly controller: AuthSessionController;
+  readonly unregister: () => void;
+}
+
+interface BufferedCheckpointRegistration {
+  readonly consumer: AuthTransitionCheckpointConsumer;
+  binding: ControllerRegistrationBinding | undefined;
+}
+
+interface BufferedMemoryRegistration {
+  readonly consumer: AuthTransitionMemoryConsumer;
+  binding: ControllerRegistrationBinding | undefined;
+}
+
 const AuthSessionContext = createContext<AuthSessionContextValue | undefined>(undefined);
 
 function defaultControllerFactory(queryClientOwner: SessionQueryClientOwner): AuthSessionController {
@@ -56,11 +71,81 @@ export function AuthSessionProvider({
   controllerFactory?: AuthSessionControllerFactory;
 }>): React.ReactElement {
   const controllerRef = useRef<AuthSessionController | undefined>(undefined);
+  const checkpointRegistrationsRef = useRef(new Set<BufferedCheckpointRegistration>());
+  const memoryRegistrationsRef = useRef(new Set<BufferedMemoryRegistration>());
   const [state, setState] = useState<AuthSessionState>(INITIAL_AUTH_SESSION_STATE);
+
+  // React mount 时 descendant passive effect 可能先于 Provider effect；台账先接住注册，再绑定当前 controller。
+  const registerCheckpointConsumer = useCallback(
+    (consumer: AuthTransitionCheckpointConsumer): (() => void) => {
+      const registration: BufferedCheckpointRegistration = { consumer, binding: undefined };
+      const registrations = checkpointRegistrationsRef.current;
+      registrations.add(registration);
+      const controller = controllerRef.current;
+      try {
+        if (controller !== undefined) {
+          registration.binding = {
+            controller,
+            unregister: controller.registerCheckpointConsumer(consumer)
+          };
+        }
+      } catch (error: unknown) {
+        registrations.delete(registration);
+        throw error;
+      }
+
+      return () => {
+        if (!registrations.delete(registration)) return;
+        const binding = registration.binding;
+        registration.binding = undefined;
+        binding?.unregister();
+      };
+    },
+    []
+  );
+
+  const registerMemoryConsumer = useCallback((consumer: AuthTransitionMemoryConsumer): (() => void) => {
+    const registration: BufferedMemoryRegistration = { consumer, binding: undefined };
+    const registrations = memoryRegistrationsRef.current;
+    registrations.add(registration);
+    const controller = controllerRef.current;
+    try {
+      if (controller !== undefined) {
+        registration.binding = {
+          controller,
+          unregister: controller.registerMemoryConsumer(consumer)
+        };
+      }
+    } catch (error: unknown) {
+      registrations.delete(registration);
+      throw error;
+    }
+
+    return () => {
+      if (!registrations.delete(registration)) return;
+      const binding = registration.binding;
+      registration.binding = undefined;
+      binding?.unregister();
+    };
+  }, []);
 
   useEffect(() => {
     const controller = controllerFactory(queryClientOwner);
     controllerRef.current = controller;
+    for (const registration of checkpointRegistrationsRef.current) {
+      if (registration.binding !== undefined) continue;
+      registration.binding = {
+        controller,
+        unregister: controller.registerCheckpointConsumer(registration.consumer)
+      };
+    }
+    for (const registration of memoryRegistrationsRef.current) {
+      if (registration.binding !== undefined) continue;
+      registration.binding = {
+        controller,
+        unregister: controller.registerMemoryConsumer(registration.consumer)
+      };
+    }
     const syncState = (): void => {
       setState(controller.getSnapshot());
     };
@@ -68,6 +153,18 @@ export function AuthSessionProvider({
     syncState();
     void controller.start();
     return () => {
+      for (const registration of checkpointRegistrationsRef.current) {
+        if (registration.binding?.controller !== controller) continue;
+        const { unregister } = registration.binding;
+        registration.binding = undefined;
+        unregister();
+      }
+      for (const registration of memoryRegistrationsRef.current) {
+        if (registration.binding?.controller !== controller) continue;
+        const { unregister } = registration.binding;
+        registration.binding = undefined;
+        unregister();
+      }
       unsubscribe();
       controller.stop();
       if (controllerRef.current === controller) controllerRef.current = undefined;
@@ -86,16 +183,6 @@ export function AuthSessionProvider({
   const resumeLogout = useCallback((): Promise<void> => {
     return controllerRef.current?.resumeLogout() ?? Promise.resolve();
   }, []);
-  const registerCheckpointConsumer = useCallback(
-    (consumer: AuthTransitionCheckpointConsumer): (() => void) =>
-      controllerRef.current?.registerCheckpointConsumer(consumer) ?? (() => undefined),
-    []
-  );
-  const registerMemoryConsumer = useCallback(
-    (consumer: AuthTransitionMemoryConsumer): (() => void) =>
-      controllerRef.current?.registerMemoryConsumer(consumer) ?? (() => undefined),
-    []
-  );
 
   const value = useMemo<AuthSessionContextValue>(
     () => ({

@@ -9,6 +9,16 @@ const INTERNAL_ORIGIN = "https://narrative-maestro.invalid";
 const MAX_NEXT_LENGTH = 2_048;
 const CONTROL_CHARACTER = /[\u0000-\u001f\u007f]/u;
 
+// 原始输入、解码表示与 URL canonical pathname 必须共同满足同一不变量，不能只在规范化前做白名单。
+function hasSafeInternalPathShape(value: string): boolean {
+  return (
+    value.startsWith("/") &&
+    !value.startsWith("//") &&
+    !value.includes("\\") &&
+    !CONTROL_CHARACTER.test(value)
+  );
+}
+
 export function resolveAuthNextPath(input: string | null | undefined): string {
   if (
     input === null ||
@@ -16,11 +26,8 @@ export function resolveAuthNextPath(input: string | null | undefined): string {
     input.length === 0 ||
     input.length > MAX_NEXT_LENGTH ||
     input !== input.trim() ||
-    !input.startsWith("/") ||
-    input.startsWith("//") ||
-    input.includes("\\") ||
-    input.includes("#") ||
-    CONTROL_CHARACTER.test(input)
+    !hasSafeInternalPathShape(input) ||
+    input.includes("#")
   ) {
     return DEFAULT_AUTH_DESTINATION;
   }
@@ -31,7 +38,7 @@ export function resolveAuthNextPath(input: string | null | undefined): string {
   } catch {
     return DEFAULT_AUTH_DESTINATION;
   }
-  if (decoded.startsWith("//") || decoded.includes("\\") || CONTROL_CHARACTER.test(decoded)) {
+  if (!hasSafeInternalPathShape(decoded)) {
     return DEFAULT_AUTH_DESTINATION;
   }
 
@@ -41,7 +48,7 @@ export function resolveAuthNextPath(input: string | null | undefined): string {
       url.origin !== INTERNAL_ORIGIN ||
       url.username.length > 0 ||
       url.password.length > 0 ||
-      !url.pathname.startsWith("/")
+      !hasSafeInternalPathShape(url.pathname)
     ) {
       return DEFAULT_AUTH_DESTINATION;
     }

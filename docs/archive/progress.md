@@ -5223,3 +5223,24 @@ rewrite 扩展为 login 双 cookie → auth/me 200 → logout 双清 → auth/me
 截图均已关闭/清理。排查同时确认 production rewrite 在 build 时冻结，稳定规避登记为 `ENV-18`。完整 `pnpm verify` 的最终结果见
 授权环境原命令未跳项全绿：81 files passed、1 skipped，910 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint
 全部通过；本轮不实现 #233–#235 Project UI、完整 Editor/L2 controller 或生产认证，不 commit/push、不改远端 issue 状态。
+
+### 2026-09-01 | #232 关闭后 review：canonical redirect 与跨 epoch cleanup 根因收口
+
+**真实性、历史与根因**：三条 review 均为真实缺陷，修复前新增反例稳定得到 3 files / 6 failures：dot-segment 可把已通过原始
+检查的 `next` 规范化成 `//evil.example`；第二个外部 epoch 会在首轮 L1 checkpoint pending 时并发启动 cleanup 并提前 reload；
+descendant passive effect 先于 Provider effect 执行时注册调用被静默丢弃。三处精确代码均由 `d1f206b` 首次引入，未发生同一行
+反复修补；但 redirect 是 `95a13fe` 已修过的 canonical API path 边界问题的概念复发，说明根因是安全白名单只约束输入表示而未约束
+最终交付表示。cleanup 则把“同 epoch 去重”误当成了共享资源串行化，延续了此前多次暴露的异步 continuation ownership 类风险；
+Provider 根因是错误依赖 React 父子 effect 的碰巧顺序，没有为跨 lifecycle owner 的注册建立持久台账。
+
+**根因级修复**：redirect 由同一安全形状谓词依次约束原始输入、解码表示和 URL canonical pathname，最终返回值始终保持单 `/`
+站内 path。Auth controller 在 per-epoch 去重之外增加 realm 内单一 isolation tail；首轮仍同步进入 checkpoint 以封住 unmount 窗口，
+后续 epoch 无论前轮成功或失败都等待其完整收敛，reload 只能等待对应队列节点。Auth Provider 改为持有独立于 controller effect 的
+checkpoint/memory 注册台账：controller 尚未建立时先缓冲，建立或替换后统一绑定，consumer/controller 任一侧 teardown 都幂等解除
+当前 binding。既有真相源已经明确这些不变量，本轮不改变范围、架构、公开接口、状态机、数据模型或错误码。
+
+**反例与验证**：新增 raw/encoded dot-segment protocol-relative 输入、最终输出不变量、双 realm 连续 logout→login 且首轮 checkpoint
+受控 pending、最大并发 checkpoint=1/reload 围栏，以及 descendant-before-provider 注册与注销证据。Auth 定向 7 files / 65 tests
+全绿；完整 `pnpm verify` 首次按已知 `ENV-12` 在 sandbox 的 `check:nul` 命中 `spawnSync git EPERM`，随后在授权环境原命令未跳项
+全绿：81 files passed、1 skipped，918 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint 全部通过；Next 16.3.2 Web
+production build 通过。本轮未 commit/push，未改远端 issue 状态。

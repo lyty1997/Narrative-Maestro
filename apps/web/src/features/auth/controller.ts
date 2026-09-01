@@ -160,6 +160,7 @@ export function createAuthSessionController(
   const managedOperations = new Set<Promise<unknown>>();
   const isolationByEpoch = new Map<UUIDv7, Promise<void>>();
   const reloadScheduled = new Set<UUIDv7>();
+  let isolationTail: Promise<void> | undefined;
 
   const notify = (): void => {
     for (const listener of listeners) listener();
@@ -202,9 +203,26 @@ export function createAuthSessionController(
   const ensureIsolation = (epochId: UUIDv7): Promise<void> => {
     const existing = isolationByEpoch.get(epochId);
     if (existing !== undefined) return existing;
-    // isolate() 在第一个 await 前同步快照并调用 L1 consumer，封住 React unmount 的注销竞态。
-    const operation = cleanup.isolate();
+
+    const beginIsolation = (): Promise<void> => {
+      try {
+        return cleanup.isolate();
+      } catch (error: unknown) {
+        return Promise.reject(error instanceof Error ? error : new Error("Auth cleanup 同步失败"));
+      }
+    };
+    const previousIsolation = isolationTail;
+    // 首轮同步进入 isolate() 以封住 descendant unmount 竞态；后续 epoch 无论前轮成功或失败都在同一队列收敛。
+    const operation =
+      previousIsolation === undefined
+        ? beginIsolation()
+        : previousIsolation.then(beginIsolation, beginIsolation);
+    isolationTail = operation;
     isolationByEpoch.set(epochId, operation);
+    const releaseTail = (): void => {
+      if (isolationTail === operation) isolationTail = undefined;
+    };
+    void operation.then(releaseTail, releaseTail);
     observeBackground(operation);
     return operation;
   };
