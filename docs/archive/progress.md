@@ -5414,3 +5414,33 @@ open，不因本项完成而连带关闭。
 passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint 全部通过；Next 16.3.2 Web production build 通过。远程 `main` `58860f9` 的 CI
 run `33619347699` 为 completed/success，覆盖完整 verify、integration、API/Web build、依赖审计、migration/PG/Valkey/runtime 与图表
 门禁。`M1.C.02` 已在实施计划标为完成；未改变接口、状态机、数据模型、错误码或既有非范围。
+
+### 2026-09-02 | #160 项目工作台外壳与阶段导航实现完成（待发布验收）
+
+**范围与判定中心**：按已冻结的 M1.C.04 单一叶节点直接实现，未拆新 Issue，也未改变前端/API 真相源。新增动态
+`/projects/[projectId]` layout、默认 Inspiration server redirect，以及 Inspiration/Outline/Rules/Chapters 四个只承载 Shell 的 route
+anchor；anchor 无 query、mutation 或业务动作，Director/Outline/Rules/Chapter Index/Detail 仍分别归 #220/#226/#231/#238/#239。
+Settings、Knowledge Graph、Import Analysis、Stylist 与未知 route 均未注册，也没有 catch-all；Project PATCH、阶段 mutation、业务表单和
+Chapter Detail 均未抢跑。
+
+**权威数据与 UI 边界**：Workspace detail GET 复用 shared `ProjectResourceSchema`、统一 JSON transport 与 `qk.project(projectId)`；请求只从
+完整 query key 重建，同一 Query.fetch 的 pre-response retry 复用 trace，新 refetch 才换 trace。URL UUID 先规范为 lowercase，响应 ID
+必须与 canonical URL/query identity 精确相等，否则拒绝入 cache。切项目 pending/404、已有 cache 的 background refetch error、abort 后
+迟到响应均不发布旧资源。只有 exact success 才向只读 Project context 挂载导航和 child；404/401/contract/error 分别稳定收敛，401
+仍交唯一 Auth owner 隔离 session。Zustand 继续只存 sidebar/dialog/tab 等 UI；顶部最近保存/生成由 Shell-owned UI-only publisher 接收
+子页展示投影，route/project 改变同步隐藏旧 registration，unmount cleanup 按 registration identity 撤销，不覆盖服务端项目阶段。
+
+**导航、状态与反例**：四项 runtime allowlist 及 nav item 均冻结，伪造 `push("settings")` 不能扩展闭集。active module 只由 URL 决定，
+顶部阶段只由 API `ProjectResource.status` 经共享 presentation 映射；8 个合法 status × Chapters/Rules/Inspiration 交叉 fixture 证明 route
+变化不改阶段、status 变化不改四个 href，OUTLINE 下进入 Rules/Chapters 仍显示“大纲规划”且代码无阶段写入口。Chapters matcher 只接受
+index 或单个合法 chapter UUID，跨项目、near-miss、额外 segment 与隐藏路径均不挂 child。收起侧栏后链接仍有独立 accessible name，
+toggle 提供 `aria-controls/aria-expanded`；移动端无论 sidebar UI 值如何都显示四项导航。
+
+**验证与实际渲染**：Project/query/Shell/route/source 直接 suite 4 files / 23 tests、相关 query/list/Hub/store 回归合计 9 files / 66 tests
+全绿；授权环境真实 Next rewrite suite 7/7，证明 `/inspiration` 为真实 200 route、默认 redirect 指向 canonical URL、四个隐藏 URL 为 HTTP
+404，并贯通 anonymous→login→create→detail GET→Shell 标题/服务端阶段。完整 `pnpm verify` 无跳项全绿：88 files passed、1 skipped，
+974 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint 全部通过。Next 16.3.2 production build 通过，route table 仅新增 Workspace
+base 与四个可见 anchor。真实 Chrome CDP 在 1440×900 展开/收起及 390×844（`innerWidth/clientWidth/documentScrollWidth/bodyScrollWidth`
+均为 390）渲染 80 字 CJK 标题、长活动状态与业务 child；标题 `clientWidth=scrollWidth`，sidebar/workspace、header/activity、activity/main
+三组相交面积均为 0，四个移动导航 target 高 48px且唯一 `aria-current`。临时 preview、截图、Chrome profile、隔离 Next distDir 与进程均已
+清理。本轮未 commit/push，未修改远端 Issue 状态；实施计划 checkbox 留待合并后的正式验收关闭。

@@ -76,6 +76,7 @@ export const qk = {
 } as const;
 
 export type ProjectListQueryKey = ReturnType<typeof qk.projects>;
+export type ProjectDetailQueryKey = ReturnType<typeof qk.project>;
 export type RuleListQueryKey = ReturnType<typeof qk.rules>;
 export type ChapterListQueryKey = ReturnType<typeof qk.chapters>;
 export type ChapterDetailQueryKey = ReturnType<typeof qk.chapter>;

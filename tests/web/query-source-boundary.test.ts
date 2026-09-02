@@ -18,10 +18,12 @@ describe("query key source ownership", () => {
     expect(violations).toEqual([]);
   });
 
-  it("Project list feature 不建立 Zustand/entity mirror 或直接写 query cache", () => {
+  it("Project list/detail feature 不建立 Zustand/entity mirror 或直接写 query cache", () => {
     const sources = [
       "apps/web/src/features/projects/api.ts",
-      "apps/web/src/features/projects/use-project-list.ts"
+      "apps/web/src/features/projects/use-project-list.ts",
+      "apps/web/src/features/workspace/api.ts",
+      "apps/web/src/features/workspace/use-project-detail.ts"
     ].map((file) => readFileSync(file, "utf8"));
     expect(sources.join("\n")).not.toMatch(
       /(?:zustand|workspace-ui-store|setQueryData|setQueriesData|useState)/u

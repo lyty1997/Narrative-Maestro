@@ -34,6 +34,7 @@ import {
 } from "../../apps/web/src/api/session-query-client.ts";
 import { LoginScreen } from "../../apps/web/src/features/auth/components.tsx";
 import { AuthSessionProvider } from "../../apps/web/src/features/auth/provider.tsx";
+import { WorkspaceShell } from "../../apps/web/src/features/workspace/workspace-shell.tsx";
 
 const navigation = vi.hoisted(() => {
   const state: {
@@ -80,6 +81,7 @@ interface FixtureState {
   writerRequest: CapturedRequest | undefined;
   logoutRequest: CapturedRequest | undefined;
   readonly projectCreateRequests: CapturedRequest[];
+  readonly projectDetailRequests: CapturedRequest[];
   projectListRequests: number;
   readyProbeRequests: number;
   anonymousAuthMeRequests: number;
@@ -224,6 +226,7 @@ function createFixtureState(): FixtureState {
     writerRequest: undefined,
     logoutRequest: undefined,
     projectCreateRequests: [],
+    projectDetailRequests: [],
     projectListRequests: 0,
     readyProbeRequests: 0,
     anonymousAuthMeRequests: 0,
@@ -343,6 +346,28 @@ function createUpstreamFixture(state: FixtureState): Server {
       }
       response.writeHead(200, { "content-type": "application/json" });
       response.end(projectListEnvelope(state));
+      return;
+    }
+    if (request.method === "GET" && path === `/api/v1/projects/${PROJECT_ID}`) {
+      state.projectDetailRequests.push({
+        method: request.method,
+        headers: request.headers,
+        body: ""
+      });
+      if (request.headers.cookie?.includes("nm.session=session-fixture") !== true) {
+        response.writeHead(401, { "content-type": "application/json" });
+        response.end(
+          JSON.stringify({
+            error_code: "auth.session_expired",
+            params: {},
+            request_id: REQUEST_ID,
+            trace_id: TRACE_ID
+          })
+        );
+        return;
+      }
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(jsonEnvelope(projectResource()));
       return;
     }
     if (request.method === "POST" && path === "/api/v1/projects") {
@@ -759,6 +784,14 @@ function IntegrationRouter(): ReactElement {
       children: createElement(ProjectsPage)
     });
   }
+  if (navigation.state.pathname === `/projects/${PROJECT_ID}/inspiration`) {
+    return createElement(ProjectsLayout, {
+      children: createElement(WorkspaceShell, {
+        projectId: PROJECT_ID,
+        children: createElement("section", { "aria-label": "Inspiration mount slot" }, "灵感业务插槽")
+      })
+    });
+  }
   return createElement("main");
 }
 
@@ -1107,6 +1140,38 @@ describe("Next.js real rewrite", () => {
       expect(projectsRouteHtml).toContain("正在验证登录状态");
       expect(projectsRouteHtml).not.toContain("创作项目");
 
+      const workspaceDefaultResponse = await fetch(`${next.origin}/projects/${PROJECT_ID.toUpperCase()}`, {
+        redirect: "manual"
+      });
+      // 父 AuthGate 已开始 streaming 时，Next 把 server redirect interrupt 注入 RSC/HTML，HTTP 状态保持 200。
+      expect(workspaceDefaultResponse.status).toBe(200);
+      expect(workspaceDefaultResponse.headers.get("location")).toBeNull();
+      const workspaceDefaultHtml = await workspaceDefaultResponse.text();
+      expect(workspaceDefaultHtml).toContain("NEXT_REDIRECT");
+      expect(workspaceDefaultHtml).toContain(`/projects/${PROJECT_ID}/inspiration`);
+      const workspaceAnchorResponse = await fetch(`${next.origin}/projects/${PROJECT_ID}/inspiration`, {
+        redirect: "manual"
+      });
+      expect(workspaceAnchorResponse.status).toBe(200);
+      const workspaceAnchorHtml = await workspaceAnchorResponse.text();
+      expect(workspaceAnchorHtml).toContain("正在验证登录状态");
+      expect(workspaceAnchorHtml).toContain("data-workspace-module-mount");
+      expect(workspaceAnchorHtml).toContain("workspace-inspiration-title");
+      const invalidWorkspaceResponse = await fetch(`${next.origin}/projects/not-a-uuid`, {
+        redirect: "manual"
+      });
+      expect(invalidWorkspaceResponse.status).toBe(200);
+      const invalidWorkspaceHtml = await invalidWorkspaceResponse.text();
+      expect(invalidWorkspaceHtml).toContain("NEXT_HTTP_ERROR_FALLBACK;404");
+      expect(invalidWorkspaceHtml).toContain("404: This page could not be found.");
+      for (const hiddenSegment of ["settings", "knowledge-graph", "import-analysis", "stylist"]) {
+        const hiddenResponse = await fetch(`${next.origin}/projects/${PROJECT_ID}/${hiddenSegment}`, {
+          redirect: "manual"
+        });
+        expect(hiddenResponse.status).toBe(404);
+        expect(await hiddenResponse.text()).not.toContain("敬请期待");
+      }
+
       await disposeDefaultAuthEpochCoordinator();
       window.localStorage.clear();
       restoreLocks = installImmediateWebLocks();
@@ -1126,6 +1191,7 @@ describe("Next.js real rewrite", () => {
       expect(state.anonymousAuthMeRequests).toBeGreaterThan(0);
       expect(state.projectListRequests).toBe(0);
       expect(state.projectCreateRequests).toHaveLength(0);
+      expect(state.projectDetailRequests).toHaveLength(0);
       expect(screen.queryByRole("heading", { name: "创作项目" })).not.toBeInTheDocument();
 
       const user = userEvent.setup();
@@ -1180,8 +1246,21 @@ describe("Next.js real rewrite", () => {
       await waitFor(() => {
         expect(navigation.push).toHaveBeenCalledExactlyOnceWith(exactWorkspacePath);
         expect(navigation.state.pathname).toBe(exactWorkspacePath);
+        expect(screen.getByRole("heading", { name: PROJECT_TITLE })).toBeVisible();
       });
+      expect(screen.getByLabelText("Inspiration mount slot")).toBeVisible();
+      expect(
+        screen.getByText("灵感构思", { selector: "strong[data-project-status='INSPIRATION']" })
+      ).toBeVisible();
+      expect(screen.getByRole("navigation", { name: "创作模块" })).toBeVisible();
+      expect(screen.queryByText(/Settings|KNOWLEDGE_GRAPH|IMPORT_ANALYSIS|Stylist/u)).not.toBeInTheDocument();
       expect(state.projectCreateRequests).toHaveLength(1);
+      expect(state.projectDetailRequests).toHaveLength(1);
+      expect(state.projectDetailRequests[0]).toMatchObject({ method: "GET", body: "" });
+      expect(state.projectDetailRequests[0]?.headers.cookie).toContain("nm.session=session-fixture");
+      expect(state.projectDetailRequests[0]?.headers["x-trace-id"]).toMatch(/^[0-9a-f-]{36}$/u);
+      expect(state.projectDetailRequests[0]?.headers["x-csrf-token"]).toBeUndefined();
+      expect(state.projectDetailRequests[0]?.headers["idempotency-key"]).toBeUndefined();
       expect(state.projectListRequests).toBeGreaterThanOrEqual(2);
       const listRequestsBeforeFreshRemount = state.projectListRequests;
 
