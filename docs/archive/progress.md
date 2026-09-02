@@ -5384,3 +5384,16 @@ deferred route 入口、request body I/O 前登记 response；单一 `sendFixtur
 wiring，并完成 React/Next/upstream teardown；首次沙箱运行只命中已知 `listen EPERM`，未进入业务。完整 `pnpm verify` 在授权环境
 无跳项全绿：85 files passed、1 skipped，952 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint 全部通过。本轮未
 commit/push，未改远端 Issue 状态。Next 16.3.2 production build 通过，route table 保持 `/projects`。
+
+### 2026-09-02 | #235 review：Project 标题 trim 后长度契约收口
+
+**根因与修复**：Project create 标题的 shared schema 与 API 真相源均按 trim 后 1–80 字符校验，但浏览器输入额外声明
+`maxlength=80`，会先按 raw 值截断带首尾空格的合法 80 字正文。表单已移除该 raw 长度门槛，继续由同一 shared schema 控制按钮并在
+controller 提交边界生成 trim 后 canonical body；trim 后超长仍被拒绝，未改变 API、DTO、状态机、数据模型或错误码。
+
+**反例与验证**：新增真实表单 paste 回归，输入“首尾各一个空格 + 80 字正文”时同时证明 DOM 保留完整 82 字符、创建按钮启用、
+executor 只收到 80 字 canonical title；修复前稳定因 `maxlength=80` 失败。Project create form/controller/API 定向 3 files / 19 tests
+全绿。完整 `pnpm verify` 在 sandbox 首次按既有环境限制命中 `spawnSync git EPERM`，授权环境原命令无跳项全绿：85 files passed、
+1 skipped，953 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint 全部通过。Next 16.3.2 Web production build 通过，route
+table 保持 `/projects`；真实 Chromium 1280×900 临时预览确认输入 DOM 无 raw maxlength 且布局正常，临时路由、截图、隔离 distDir 与
+浏览器进程均已清理。本轮未 commit/push，未改远端 Issue 状态。

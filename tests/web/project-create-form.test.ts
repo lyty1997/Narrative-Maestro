@@ -81,6 +81,34 @@ afterEach(() => {
 });
 
 describe("CreateProjectForm", () => {
+  it("按 trim 后长度接收标题，不让浏览器按原始输入截断", async () => {
+    const user = userEvent.setup();
+    const execute = vi.fn().mockResolvedValue(projectResource());
+    const canonicalTitle = "长".repeat(80);
+    const rawTitle = ` ${canonicalTitle} `;
+    renderForm({
+      execute,
+      createKey: () => KEY,
+      createTraceId: () => TRACE_ID
+    });
+
+    const title = screen.getByLabelText("项目标题");
+    await user.click(title);
+    await user.paste(rawTitle);
+
+    expect(title).toHaveValue(rawTitle);
+    expect(title).not.toHaveAttribute("maxlength");
+    expect(screen.getByRole("button", { name: "创建项目" })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: "创建项目" }));
+
+    await waitFor(() => {
+      expect(execute).toHaveBeenCalledWith(
+        expect.objectContaining({ title: canonicalTitle }),
+        expect.any(Object)
+      );
+    });
+  });
+
   it("只渲染四个业务字段与五种模板，pending 时冻结表单且不产生 route effect", async () => {
     const user = userEvent.setup();
     const result = deferred<Readonly<ProjectResource>>();

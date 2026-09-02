@@ -112,7 +112,6 @@ export function CreateProjectForm({
             name="title"
             value={state.form.title}
             required
-            maxLength={80}
             autoComplete="off"
             onChange={(event) => {
               controller.setTitle(event.currentTarget.value);
