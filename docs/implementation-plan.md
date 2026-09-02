@@ -366,7 +366,7 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   DoD：exact-set golden、新增/移除反例、PG shape-vs-app semantic boundary、mapper fail-loud 与 request-hash 合法样例通过；根包 import 路径不变；不新增 migration 或业务 endpoint。
   风险：未来新增 operation 必须先指定 shared ABI owner；不能为兼容从未落地的 writer 保留假成员。
 
-- [ ] **M1.C.02** API client 与前端数据边界（原 2 PD，待 #158 子树重估）
+- [x] **M1.C.02** API client 与前端数据边界（原 2 PD，待 #158 子树重估）
   描述：#158 按独立判定中心拆为 typed JSON/SSE transport（#164）、query/cache policy（#173）、纯 SSE framing/parser（#170）、纯 Writer stream reducer（#190）与通用错误/状态展示基元（#191）。feature `api.ts` 显式声明 endpoint policy，feature hook 持有 operation key/trace、mutation 对账与 invalidation；transport 只允许 CSRF 一次原样重放，query 只对 transport 标记的 pre-response 网络错误最多 retry 一次，mutation 与成功 SSE 均无通用自动 retry。
   依赖：M1.A.06；#164 额外 blocked-by #192。
   DoD：真实代理下 login cookie、CSRF、JSON success/error 与 Writer SSE 首个非终态事件可达；endpoint response/idempotency/CSRF 组合矛盾在出站前 fail loud；parser、reducer、query policy 与通用 presentation 各有独立 normal/counterexample 证据；Writer feature 能消费 reducer effect 做 durable refetch，而 parser/reducer 不越权修改 cache 或发起 retry。

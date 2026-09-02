@@ -5397,3 +5397,20 @@ executor 只收到 80 字 canonical title；修复前稳定因 `maxlength=80` �
 1 skipped，953 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint 全部通过。Next 16.3.2 Web production build 通过，route
 table 保持 `/projects`；真实 Chromium 1280×900 临时预览确认输入 DOM 无 raw maxlength 且布局正常，临时路由、截图、隔离 distDir 与
 浏览器进程均已清理。本轮未 commit/push，未改远端 Issue 状态。
+
+### 2026-09-02 | #158 M1.C.02 前端数据边界父 tracker 验收完成
+
+**依赖与发布闭环**：GitHub 原生子项精确为 #164 Transport、#173 Query/cache、#170 SSE parser、#190 Writer reducer 与 #191
+Presentation，5/5 均以 `completed` 关闭且无遗留 blocked-by；各叶子的 normal/counterexample/ownership 证据已分别归档，并经
+PR #262/#266/#268 发布到 `main`。#241 是下游 Writer consumer，#189 是明确非范围安全专题，均不阻塞本 tracker；父 #157 继续保持
+open，不因本项完成而连带关闭。
+
+**跨边界复核**：全 Web 扫描确认 feature/component 无裸 `fetch` 或手写 `queryKey: [...]`，唯一 fetch 位于统一 transport，query identity
+只由 `qk` 工厂生成；SSE JSON/framing 只在 `api/sse.ts`，parser 与 reducer 均不 import QueryClient/router/store 或执行网络副作用。
+真实 Next rewrite 证据覆盖 login Set-Cookie、CSRF、JSON success/error、Writer 首个非终态 SSE、abort 后 durable refetch、同源
+`/api/*` 与零 CORS 依赖；query、mutation、CSRF replay、Writer unknown 四类 retry/settlement owner 均有会变红的负断言。
+
+**最终验收与同步**：本轮定向复验 16 files / 200 tests 全绿；完整 `pnpm verify` 无跳项全绿：85 files passed、1 skipped，953 tests
+passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint 全部通过；Next 16.3.2 Web production build 通过。远程 `main` `58860f9` 的 CI
+run `33619347699` 为 completed/success，覆盖完整 verify、integration、API/Web build、依赖审计、migration/PG/Valkey/runtime 与图表
+门禁。`M1.C.02` 已在实施计划标为完成；未改变接口、状态机、数据模型、错误码或既有非范围。
