@@ -35,6 +35,7 @@ GitHub：https://github.com/lyty1997
 | ENV-16 | Archify、canonical PNG、整页截图、tree hash、CRLF                       | Typed JSON/固定 HTML 可做新鲜度检查；文档 PNG 只走 Viewer-native 导出并校验 viewBox×倍率，视觉截图只作临时证据；vendored 路径禁止换行转换，避免固定摘要跨平台漂移。 |
 | ENV-17 | PlantUML 1.2026、`-failfast2`、`-tsvg`、Node `spawnSync --pipe`、ETIMEDOUT | 1.2026 CLI 使用 `--stop-on-error --svg`；Node 同步 stdin pipe 可能已产出却不退出，门禁须把每图抽到临时 `.puml` 走文件编译；沙箱阻止 Node 启动 Java 时按权限规则在沙箱外重跑。 |
 | ENV-18 | Next production rewrite、`WEB_API_PROXY_TARGET`、`next build`、`next start`、API 404 | production rewrite 清单在 build 产物中冻结；真实代理验收须在 `next build` 时提供显式 target，不能只给后续 `next start` 设置环境变量。 |
+| ENV-19 | Next dev、`Local:`、`Ready in`、`UND_ERR_SOCKET`、`.next/dev/lock`、并行测试 | 监听端口或 CLI 日志不代表 handlers/rewrite 已可用；测试使用 OS 分配端口与隔离 distDir，并轮询穿过真实 rewrite 的无副作用 marker，只有精确 200 响应才算 ready。 |
 
 ## LLM 配置与 Provider
 
@@ -51,11 +52,15 @@ GitHub：https://github.com/lyty1997
 | WEB-02 | Next Client Component、SSR、`gcTime`、五分钟 timer                   | Client Component 也参与服务端预渲染；QueryClient factory 按 runtime 分流，browser 使用有限 GC，SSR 保持 `Infinity`，不要依赖服务端 effect cleanup。          |
 | WEB-03 | query retry、裸 `TypeError`、Response body 重发、`X-Trace-Id`       | 裸异常类型不能证明失败阶段；只重试 transport 在 fetch 尚未返回 Response 时生成的名义错误，body/schema/程序 `TypeError` 一律不得自动重发。retry 会重入 `queryFn`，故 query-operation owner 必须冻结 trace；HTTP attempt leaf 不得逐次生成。以同 operation retry 共 trace、下一 operation 换 trace 验收。 |
 | WEB-04 | zod `z.object()`、unknown field、silent strip、closed wire schema    | zod object 默认会剥掉未知字段；闭集 wire 的 envelope 与每层嵌套 object 都须显式 `.strict()`，并以未知顶层/嵌套字段反例验收；注入 schema 不会把 permissive schema 自动变 strict。 |
-| WEB-05 | SSE、Response handoff、async generator `yield`、abort、reader lock、unterminated frame、preview delta、O(n²) | 产生 Response 的 operation 须在启动 I/O 前登记 settlement 与迟到结果清理；headers 到达即取得 body 所有权，handoff 前任何拒绝都须 cancel → await settle，且先登记 retirement 再调用可同步重入的 cancel。handoff 后 abort owner 须在 consumer 不再推进时仍独立完成 cancel-settle-release。增量 framing 须单遍且限制 line / event / item 数；已解析 delta 的 append-only accumulator 使用结构共享的持久分段或有界 batching，禁止每次复制完整前缀，并以 pending body、同步重入、abandon、长流结构共享与 exact / `+1` 反例验收。 |
+| WEB-05 | SSE、Response handoff、deferred fixture、ServerResponse、destroyed、finish/close、async generator `yield`、abort、reader lock、unterminated frame、preview delta、O(n²) | 产生 Response 的 operation 须在启动 I/O 前登记 settlement 与迟到结果清理；deferred ServerResponse 终态采用“快照 → 订阅 → 复检”，`destroyed` 只禁止继续写，仍须等待 `close/finish`，`writeHead/end` 异常也进入有界等待的受管 operation。headers 到达即取得 body 所有权，handoff 前任何拒绝都须 cancel → await settle，且先登记 retirement 再调用可同步重入的 cancel。handoff 后 abort owner 须在 consumer 不再推进时仍独立完成 cancel-settle-release。增量 framing 须单遍且限制 line / event / item 数；已解析 delta 的 append-only accumulator 使用结构共享的持久分段或有界 batching，禁止每次复制完整前缀，并以 pending body、同步重入、abandon、长流结构共享与 exact / `+1` 反例验收。 |
 | WEB-06 | Writer `done.succeeded`、usage journal、`attempt_status`、terminal replay | 跨 chunk 成功证据由 shared 纯 validator 单源校验：live success 必须观察到至少一个 succeeded attempt，terminal IDs 覆盖 journal 且保持有序后缀；只有 virgin mapper 产生、consumer 识别为规范 `progress(completed) + done.succeeded` 的 terminal replay 可放宽成功 attempt，两端必须复用同一校验、穷尽 violation 并共用反例。 |
 | WEB-07 | unknown props、getter、继承属性、validate 后再次读取、nested normalizer | 不可信 object 的校验与消费必须共用一次性读取的局部值或不可变快照；normalized model 不保留 raw source，normalizer 对自己登记的冻结快照必须幂等；record 只复制 own enumerable 标量，禁止 validate 后由子组件再次读取原对象，并以 getter 漂移和 inherited property 反例验收。 |
 | WEB-08 | conflict snapshot、20,000、500,000、展示文本上限                 | 通用 conflict 展示层不得拿单个 DTO 字段上限判整个快照损坏；完整保留已验证的本地/current 文本，以固定高度滚动视口约束布局，并用现行契约最大快照回归。 |
 | WEB-09 | TanStack infinite query、`fetchNextPage`、`cancelRefetch:false`、background refetch、loadMore、unmount | `cancelRefetch:false` 会加入同 key 的任意 active fetch，并不保证发出 forward 请求；load-more owner 须以单一 in-flight Promise 合并重复意图，先等待非 forward fetch 收敛，再发 next-page，并关闭“检查 idle 后插入 refetch”的竞态。observer 取消默认会让 fetch Promise 正常 resolve，故所有 await 后的新 I/O 还须通过 mounted/generation fence；以 focus/refetch overlap + double-click + unmount/session-remount 反例验收。 |
+| WEB-10 | TanStack mutation、offline、`retry:false`、paused、reconnect、unmount | `retry:false` 不阻止默认 `networkMode:"online"` 把首次执行暂停到重连；全局 mutation 固定 `networkMode:"always"`，让 feature owner 立即观察并结算失败，same-key 重试只由显式操作触发，并以离线提交→卸载→重连零续发验收。 |
+| WEB-11 | `invalidateQueries`、active refetch、刷新失败未显示、`throwOnError` | TanStack 默认吞掉 active refetch rejection；需要暴露 refresh 状态的 cache invalidation 基元必须传 `{ throwOnError:true }`，并以 active observer 的 refetch 失败反例验收。 |
+| WEB-12 | canonical body、raw edit、trim、idempotency key、identity             | 语义身份必须按“先 canonicalize → 与保留基线比较 → 最后分配 identity”的顺序建立；不能用 raw 表示变化代替语义变化，并以等价变换与改后还原反例验收。 |
+| WEB-13 | ISODate、`slice(0, 10)`、UTC、`updated_at`、`user.timezone`、日界/月界 | ISO timestamp 表示 instant，不代表用户日历字段；用户可见日期必须用 authenticated session 的 IANA timezone 显式投影，不能依赖 wire offset 或运行宿主默认时区；脏 timezone 只回退该字段的契约默认值，并以正/负时区跨日、同 instant 不同 offset 与脏值反例验收。 |
 
 ## Agent 编排与临时资源
 

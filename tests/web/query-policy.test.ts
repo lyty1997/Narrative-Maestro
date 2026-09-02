@@ -4,11 +4,15 @@
  * 文件摘要：验证 QueryClient stale/gc/retry defaults、SSR timer 边界与 mutation 零重试。
  */
 
-import { MutationObserver } from "@tanstack/query-core";
+import { MutationObserver, QueryObserver, onlineManager } from "@tanstack/query-core";
 import { describe, expect, it, vi } from "vitest";
 
 import { ApiError } from "../../apps/web/src/api/client.ts";
-import { invalidateChapterDraft, removeChapterDraft } from "../../apps/web/src/api/query-cache.ts";
+import {
+  invalidateChapterDraft,
+  invalidateProjectList,
+  removeChapterDraft
+} from "../../apps/web/src/api/query-cache.ts";
 import { qk } from "../../apps/web/src/api/query-keys.ts";
 import {
   QUERY_GC_TIME_MS,
@@ -151,5 +155,44 @@ describe("retry ownership", () => {
     await expect(observer.mutate(undefined)).rejects.toBeInstanceOf(ApiPreResponseNetworkError);
     expect(mutationFn).toHaveBeenCalledTimes(1);
     client.clear();
+  });
+
+  it("mutation 离线时立即执行并结算，重连不恢复旧操作", async () => {
+    const client = createAppQueryClient("browser");
+    const failure = new ApiPreResponseNetworkError(new TypeError("offline"));
+    const mutationFn = vi.fn(async (): Promise<never> => Promise.reject(failure));
+    const observer = new MutationObserver(client, { mutationFn });
+
+    onlineManager.setOnline(false);
+    try {
+      await expect(observer.mutate(undefined)).rejects.toBe(failure);
+      expect(mutationFn).toHaveBeenCalledTimes(1);
+      expect(observer.getCurrentResult().isPaused).toBe(false);
+
+      onlineManager.setOnline(true);
+      await Promise.resolve();
+      expect(mutationFn).toHaveBeenCalledTimes(1);
+    } finally {
+      onlineManager.setOnline(true);
+      client.clear();
+    }
+  });
+
+  it("active project list refetch 失败时 invalidation promise 拒绝", async () => {
+    const client = createAppQueryClient("browser");
+    const refreshError = new Error("project list refetch failed");
+    const queryFn = vi.fn(async (): Promise<never> => Promise.reject(refreshError));
+    const key = qk.projects();
+    client.setQueryData(key, { pages: [], pageParams: [] });
+    const observer = new QueryObserver(client, { queryKey: key, queryFn });
+    const unsubscribe = observer.subscribe(() => undefined);
+
+    try {
+      await expect(invalidateProjectList(client)).rejects.toBe(refreshError);
+      expect(queryFn).toHaveBeenCalledTimes(1);
+    } finally {
+      unsubscribe();
+      client.clear();
+    }
   });
 });

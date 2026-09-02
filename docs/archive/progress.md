@@ -5244,3 +5244,156 @@ checkpoint/memory 注册台账：controller 尚未建立时先缓冲，建立或
 全绿；完整 `pnpm verify` 首次按已知 `ENV-12` 在 sandbox 的 `check:nul` 命中 `spawnSync git EPERM`，随后在授权环境原命令未跳项
 全绿：81 files passed、1 skipped，918 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint 全部通过；Next 16.3.2 Web
 production build 通过。本轮未 commit/push，未改远端 issue 状态。
+
+### 2026-09-01 | #234 Project same-key create 与 unknown settlement 本地闭环
+
+**主要不变量与出站边界**：Projects feature 新增 typed `POST /api/v1/projects`，从 shared
+`ProjectCreateRequestSchema` 精确裁出 `title/template_id/guidance_level/auto_advance` 四字段 strict schema，固定 CSRF 与
+`project.create:<uuidv7>` 幂等身份，并以 strict `ProjectResource` 校验成功资源。`monthly_cost_limit_microunits` 继续省略并使用服务端
+默认值；`model_preferences/style_config/tenant_id/user_id` 与其它伪造字段在 fetch 前拒绝。Project list cache 只新增
+`qk.projects()` exact invalidation，不写 optimistic row，也不由 create feature 承担 route effect。
+
+**冻结 operation 与表单门禁**：新增 `useProjectCreate` 判别联合与四字段表单；首次合法提交同步冻结规范化 body、key 与 trace，
+pending 双击加入同一 Promise。网络 unknown、`request.idempotency_in_progress` 与 retryable `gitea.unavailable` 锁住表单，只允许
+“继续创建”复用同一 operation object；`project.title_conflict/template.not_found` 保留原表单且未编辑时拒绝再发，任一字段真实变更后
+才建立新 key/trace。只有 exact ProjectResource success/same-key replay 进入 `succeeded` 并失效/refetch list；列表刷新异常作为
+`refreshError` 单独暴露，不把已知 create 成功降级为 unknown。响应 Project ID 留给 #235 Hub 做精确 inspiration 导航，本项没有按标题
+猜测成功、客户端 Project ID、阶段推进、PATCH/delete/restore 或 advanced settings。
+
+**证据与验证**：新增 endpoint/controller/form 3 files / 13 tests，覆盖五种 shared template、三种 guidance、四字段/内部字段负向、
+double-click、network/processing/Gitea same-key、title/template 编辑后新 key、非法表单零 identity、零 optimistic row、精确成功 ID 与
+安全错误短编号；既有真实 Hono Projects API suite 105/105 通过。Next 16.3.2 production build 通过；一次性预览路由经真实 Chromium
+在 1440×900 与 390×844 检查，无裁切、重叠或横向溢出，预览与截图已清理。完整 `pnpm verify` 首次按已知 `ENV-12` 在 sandbox 的
+`check:nul` 命中 `spawnSync git EPERM`，随后在授权环境原命令未跳项全绿：84 files passed、1 skipped，931 tests passed、1 skipped，
+docs/NUL/Prettier/TypeScript/ESLint 全部通过。本轮依既有 spec 实现，未改变范围、架构、接口、状态机、数据模型或错误码，未
+commit/push，未改远端 Issue 状态。
+
+### 2026-09-01 | #234 review：Project create 终态、离线 mutation 与刷新错误根因收口
+
+**真实性、历史与根因**：三条 review 均为真实缺陷。精确前端代码都由 `8620c26` 首次引入，没有发生同一行反复修补；但问题族并非
+首次出现：Project 跨存储创建先后经 `14bcbf3` 的 final 失败孤儿仓补偿、`4bccc7a` 的持久化 operation identity 与 `b732d36` 的
+poisoned `failed_retryable` 精确恢复收口，前端却把没有终态证据的 `system.unknown` 压扁成可换 key 的普通失败；Query 生命周期也已在
+`eae3445` 收紧 retry ownership，本次仍只测试 `retry:false` 的调用次数，没有覆盖 TanStack 默认离线 pause/reconnect 首次执行。
+`invalidateQueries` 则直接沿用默认吞掉 active refetch rejection 的库语义，使既有 `refreshError` 状态失去真实输入。
+
+**根因级修复与边界**：Project create 对 `system.unknown` 保守进入既有 `settlement_pending`，冻结原 body/key/trace，由 same-key
+replay/reclaim 裁决；现有错误封套不暴露 retryable/final，因此没有新增 API 字段或错误码来扩大跨层范围。QueryClient 全局 mutation
+policy 固定 `retry:false + networkMode:"always"`，离线也立即执行并由 feature owner 结算，不再把首次 POST 留给 owner 卸载后的重连；
+所有 cache invalidation 基元统一传 `throwOnError:true`，让需要区分主操作成功与权威刷新失败的 controller 得到 rejection。前端真相源
+同步明确这三项既有不变量，并登记 `WEB-10/WEB-11`，避免后续 mutation/cache feature 再依赖危险默认值。未新增产品功能、路由、数据
+模型或状态 kind；把 retryability 加进错误 envelope 虽能区分 final 500，但会改变共享 API，本轮判为不必要范围膨胀而未采用。
+
+**反例与验证**：新增 `system.unknown` same-key、离线提交→unmount→reconnect 零续发、全局 offline mutation 非 paused、真实 active
+QueryObserver refetch rejection，以及 create success 后独立 `refreshError` 反例；定向 2 files / 19 tests 全绿。完整 `pnpm verify` 首次按
+既有 `ENV-12` 在 sandbox 的 `check:nul` 命中 `spawnSync git EPERM`，授权环境重跑后只发现并修正两处 Prettier 排版，最终原命令无跳项
+全绿：84 files passed、1 skipped，936 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint 全部通过；Next 16.3.2 Web
+production build 通过。本轮未 commit/push，未改远端 Issue 状态。
+
+### 2026-09-02 | #235 Projects Hub 本地闭环
+
+**页面装配与唯一导航证据**：新增受既有 Projects `AuthGate` 保护的 `/projects` 页面，把 #233 权威 cursor list、#234 四字段 create
+controller、通用 loading/empty/error presentation 与当前 session logout 组合为同一 Hub。初始列表错误不封死创建表单；空态只把焦点
+交给真实创建面板；已有数据时后台刷新/下一页失败保留权威项目行并只给对应 owner 一个显式重试入口。项目卡按 shared status
+presentation 显示阶段，直接使用响应/列表中的 project ID 生成 inspiration URL。create 只有进入 exact `succeeded` 后才导航一次；即使
+list refetch 写入独立 `refreshError`，仍只使用 create 响应 ID，不按标题或列表观察猜测结果。
+
+**范围与交接**：页面只暴露 fixed 20 cursor 的“加载更多”和 title/template/guidance/auto_advance 四字段，不新增 status filter、可变
+page size、optimistic row、Project PATCH/delete/restore、Settings、成本/模型/风格设置或隐藏阶段入口。实现直接消费既有 hooks 与错误/
+状态基元，没有复制 fetch、cache、幂等或 auth 判定中心，也未改变范围、架构、接口、状态机、数据模型或错误码。#161 四个叶子现已在
+本地闭环，`M1.C.03` 标为完成；下游 #160 Workspace Shell 可直接继承精确 `/projects/{id}/inspiration` 入口。
+
+**证据与清理**：新增 `projects-hub` 页面级 suite 6 项，覆盖 loading/empty/error、范围外控件缺席、精确项目链接、load-more、保留已加载
+行的分页失败与 refresh-error success navigation；与 Project list/create 定向合跑 4 files / 31 tests 全绿。完整 `pnpm verify` 在授权环境
+无跳项全绿：85 files passed、1 skipped，942 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint 全部通过；Next 16.3.2
+production build 注册 `/projects` 并通过。一次性 fixture 经真实 Chromium 检查 1440×900；移动端用 CDP 强制真实 390px CSS viewport
+并捕获 390×1757 整页，`innerWidth/clientWidth/scrollWidth/bodyScrollWidth` 均为 390，无裁切、重叠或横向溢出。临时路由、截图、浏览器
+profile、捕获脚本和进程均已清理；本轮未 commit/push，未改远端 Issue 状态。
+
+### 2026-09-02 | #235 review：补丁完整性与 Project create canonical identity 根因收口
+
+**真实性、历史与根因**：两条 review 均成立。Projects Hub 的四个新增文件真实存在且此前测试、build、Chromium 渲染均能读取，
+但仍为 Git untracked，故干净检出只应用 tracked diff 后 `/projects` 仍缺 page；这与 #103 Valkey 新文件曾发生的交付事故完全同类，
+根因是只验证运行工作树而未验证 patch 边界。known failure 问题由 `8620c26` 首次引入，精确代码未反复修补；但它延续了 raw 表示与
+canonical 语义身份混淆的问题族：controller 在首次 raw edit 时丢掉已规范化 operation，又在比较前分配新 key/trace，使标题 trim 等价
+或字段改后还原仍能作为“新意图”重发。两个反例在修复前稳定得到 1 file / 2 failures，均观察到第二次 `execute`。
+
+**根因级修复与范围**：四个 #235 文件已显式进入 Git 索引，`git diff HEAD --name-status` 均报告 `A`；常驻仓库工作流新增补丁完整性
+门禁，要求逐项归属 untracked 并证明预期新增产物进入 `HEAD` diff，避免再用测试/构建全绿替代交付集合检查。Project create 的 editing
+状态现在保留 known-failure canonical operation/error；每次编辑先按 shared schema 规范化并与冻结 body 比较，等价时立即保持
+`known_failure`，提交边界也只在 canonical body 真实不同后才分配 identity。前端真相源澄清该既有语义，并登记 `WEB-12` 的统一顺序：
+先 canonicalize、再比较、最后分配 identity。本轮没有新增 route/产品能力、公开 API、state kind、后端字段、数据模型或错误码；为此
+扩展全局 mutation 框架或后端幂等协议均属不必要范围膨胀，未采用。
+
+**验证**：新增 trim 等价与改后还原反例，并在真实表单交互中证明冲突后追加空格仍保留错误且禁用提交；Project controller/form/Hub、
+list 与 Query policy 定向 5 files / 42 tests 全绿。完整 `pnpm verify` 在 sandbox 首次按 `ENV-12` 命中 `spawnSync git EPERM`；授权环境
+首轮捕获并修正一条测试冗余条件 lint，最终原命令无跳项全绿：85 files passed、1 skipped，944 tests passed、1 skipped，
+docs/NUL/Prettier/TypeScript/ESLint 全部通过。本轮未 commit/push，未改远端 Issue 状态。
+
+**补充 production build**：`pnpm --filter @narrative-maestro/web build` 通过，Next 16.3.2 route table 明确包含 `/projects`。
+
+### 2026-09-02 | #235 验收补证：真实 Projects 全链与 Next readiness 根因收口
+
+**验收缺口与根因**：严格复核 #235 时确认 Hub/Page/Auth/List/Create 的分层实现与 42 项直接测试均正确，但原 Issue 明示的
+`anonymous → login → auth/me → empty/list → create → workspace entry` 真实 rewrite 最短链没有单一可执行证据。同期复跑既有
+rewrite suite，sandbox 首先因 `listen EPERM` 未进入业务；授权环境随后在首个 login fetch 得到 `UND_ERR_SOCKET`。旧 helper 只要观察到
+`Local:` / `Ready in` 任一 CLI 日志就当作应用就绪，没有验证 config/rewrite handlers 与 dev lock 已可服务；改用应用级
+probe 后进一步暴露已有开发服务器持有默认 `.next/dev/lock`。精确 helper 由 `96fcec8` 首次引入，未反复修同一行，但属于“启动迹象
+不等于真实 health”问题族。
+
+**根因级修复与全链证据**：真实 Next 测试改用 `--port 0` 消除 reserve→release→rebind 竞态，每个实例通过受限
+`NM_WEB_TEST_DIST_DIR=.next/rewrite-tests/<safe-leaf>` 获得独立 distDir，从而不杀、不复用开发者正在运行的 Next。日志只用于发现 OS
+分配的 origin；测试持续请求穿过真实 rewrite 的 fixture-only marker，只有精确 200 + marker 才开放后续动作，spawn/exit/timeout
+均带最后日志 fail loud。teardown 按应用 owner → Next → upstream 顺序对隔离 distDir、timer、React tree、Auth coordinator 与
+QueryClient 全部尝试收敛，同时保留主失败与 cleanup failure。可复用判据登记为 `ENV-19`。
+
+同一真实 Next/upstream 下新增 production-equivalent React 集成链：真实 `ProjectsLayout/ProjectsPage`、Auth controller、session
+QueryClient owner、`AuthGate`、`useProjectList/useProjectCreate` 与 Hub 全部参与；唯一替身是只记录 URL 的内存 App Router。fetch bridge 拒绝非相对 `/api/*`，维护
+HttpOnly 等价 cookie jar 并让全部 auth/list/create/CSRF 请求实际穿过 Next rewrite。测试证明 anonymous 阶段零 Project 请求，登录后
+得到 empty；deferred create pending 时 URL 仍为 `/projects`、零 optimistic row；出站携带 session/CSRF/trace、`project.create:*` 与
+精确四字段 body；释放成功后先权威 refetch，再只按 response ID push 一次。随后销毁 Auth/Query owner 并 fresh remount，GET list 只
+渲染同一项目一行。
+
+**范围与验证**：没有新增 Playwright/CDP 基础设施、生产 fetch/auth/query 分支或临时 `/inspiration` 页面；#235 只验证精确 URL，#160
+继续拥有 WorkspaceShell。测试专用 distDir 只允许 development phase 的安全叶子；production phase 误带变量直接 fail loud，未设置时
+production Next config 完全保持原路径。真实 rewrite/config + Hub/Auth/List/Create 定向
+7 files / 58 tests 全绿；授权环境完整 `pnpm verify` 无跳项全绿：85 files passed、1 skipped，946 tests passed、1 skipped，
+docs/NUL/Prettier/TypeScript/ESLint 全部通过。Web production build 通过并注册 `/projects`；所有 rewrite-test distDir、子进程、socket、
+timer 与测试全局均已清理。页面布局未改变，沿用上一条记录的 Chromium 1440×900 与真 390px actual-render 证据。本轮未
+commit/push，未改远端 Issue 状态。
+
+### 2026-09-02 | #161 验收 review：Project 日期时区与 rewrite response settlement 根因收口
+
+**真实性、历史与根因**：两条 review 均成立。Project 卡片由 `872a6b7` 首次引入，直接截取 ISO 前十位会把 wire 的 UTC / 原 offset
+日历字段冒充用户日历；现有 `08:30Z/00:00Z` fixture 都避开日界。精确代码未反复修，但与 `252cd26` 已修过的 `period_month` UTC
+错桶属于同一概念复发。deferred Project response 由 `d371840` 首次引入，`finish/close` listener 注册前若连接已关闭，事件不会重放，
+Promise 永不结算；`writeHead/end` 同步异常还会越过 cleanup。该位置同样未反复修，但属于既有 `WEB-05` Response lifecycle 的
+lost-wakeup 问题族。
+
+**根因级修复与范围**：Projects Hub 从 authenticated `auth/me.user.timezone` 显式向 view/list/card 传递 IANA timezone，并用
+`Intl.DateTimeFormat(...).formatToParts()` 投影稳定 `YYYY.MM.DD`；原始 instant 继续保留在 `time[dateTime]`，历史脏 timezone 仅回退
+数据库既有默认 `Asia/Shanghai`。外层先完成 auth admission，只有 authenticated 内层才建立 Project query/create hooks。fixture 在
+deferred route 入口、request body I/O 前登记 response；单一 `sendFixtureResponse` operation 区分“destroyed/不可再写”与
+“closed/writableFinished/已结算”，使用“终态快照 → 订阅 finish/close/error → 复检”，发送异常先 destroy、再等待异步 close；cleanup
+先卸载 UI 停止 admission，再用 1 秒 watchdog 有界等待且继续聚合后续清理。前端真相源、`WEB-05` 与新增 `WEB-13` 已同步。未改公开 API、DTO、产品状态机、数据
+模型或错误码；未引入 Phase 2 全局 i18n/formatter、收紧 Auth schema、修改生产 HTTP 或建设通用多响应 fixture 状态机，这些均判为
+不必要范围膨胀。
+
+**反例与验证**：Hub suite 7/7 覆盖同一 instant 的 `Z/+08:00`、`Asia/Shanghai` / `America/New_York` 正负跨日、脏 timezone fallback 与
+原始 `dateTime`；response settlement 5 项覆盖 `closed`、`destroyed-before-close`、`writableFinished`、close 早于 complete 及
+`writeHead` 异常后异步 close。真实 Next rewrite suite 在授权环境 7/7，通过 `16:30Z + auth/me Asia/Shanghai → 次日` 证明 session
+wiring，并完成 React/Next/upstream teardown；首次沙箱运行只命中已知 `listen EPERM`，未进入业务。完整 `pnpm verify` 在授权环境
+无跳项全绿：85 files passed、1 skipped，952 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint 全部通过。本轮未
+commit/push，未改远端 Issue 状态。Next 16.3.2 production build 通过，route table 保持 `/projects`。
+
+### 2026-09-02 | #235 review：Project 标题 trim 后长度契约收口
+
+**根因与修复**：Project create 标题的 shared schema 与 API 真相源均按 trim 后 1–80 字符校验，但浏览器输入额外声明
+`maxlength=80`，会先按 raw 值截断带首尾空格的合法 80 字正文。表单已移除该 raw 长度门槛，继续由同一 shared schema 控制按钮并在
+controller 提交边界生成 trim 后 canonical body；trim 后超长仍被拒绝，未改变 API、DTO、状态机、数据模型或错误码。
+
+**反例与验证**：新增真实表单 paste 回归，输入“首尾各一个空格 + 80 字正文”时同时证明 DOM 保留完整 82 字符、创建按钮启用、
+executor 只收到 80 字 canonical title；修复前稳定因 `maxlength=80` 失败。Project create form/controller/API 定向 3 files / 19 tests
+全绿。完整 `pnpm verify` 在 sandbox 首次按既有环境限制命中 `spawnSync git EPERM`，授权环境原命令无跳项全绿：85 files passed、
+1 skipped，953 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint 全部通过。Next 16.3.2 Web production build 通过，route
+table 保持 `/projects`；真实 Chromium 1280×900 临时预览确认输入 DOM 无 raw maxlength 且布局正常，临时路由、截图、隔离 distDir 与
+浏览器进程均已清理。本轮未 commit/push，未改远端 Issue 状态。
