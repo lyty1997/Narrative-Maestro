@@ -5330,3 +5330,33 @@ list 与 Query policy 定向 5 files / 42 tests 全绿。完整 `pnpm verify` �
 docs/NUL/Prettier/TypeScript/ESLint 全部通过。本轮未 commit/push，未改远端 Issue 状态。
 
 **补充 production build**：`pnpm --filter @narrative-maestro/web build` 通过，Next 16.3.2 route table 明确包含 `/projects`。
+
+### 2026-09-02 | #235 验收补证：真实 Projects 全链与 Next readiness 根因收口
+
+**验收缺口与根因**：严格复核 #235 时确认 Hub/Page/Auth/List/Create 的分层实现与 42 项直接测试均正确，但原 Issue 明示的
+`anonymous → login → auth/me → empty/list → create → workspace entry` 真实 rewrite 最短链没有单一可执行证据。同期复跑既有
+rewrite suite，sandbox 首先因 `listen EPERM` 未进入业务；授权环境随后在首个 login fetch 得到 `UND_ERR_SOCKET`。旧 helper 只要观察到
+`Local:` / `Ready in` 任一 CLI 日志就当作应用就绪，没有验证 config/rewrite handlers 与 dev lock 已可服务；改用应用级
+probe 后进一步暴露已有开发服务器持有默认 `.next/dev/lock`。精确 helper 由 `96fcec8` 首次引入，未反复修同一行，但属于“启动迹象
+不等于真实 health”问题族。
+
+**根因级修复与全链证据**：真实 Next 测试改用 `--port 0` 消除 reserve→release→rebind 竞态，每个实例通过受限
+`NM_WEB_TEST_DIST_DIR=.next/rewrite-tests/<safe-leaf>` 获得独立 distDir，从而不杀、不复用开发者正在运行的 Next。日志只用于发现 OS
+分配的 origin；测试持续请求穿过真实 rewrite 的 fixture-only marker，只有精确 200 + marker 才开放后续动作，spawn/exit/timeout
+均带最后日志 fail loud。teardown 按应用 owner → Next → upstream 顺序对隔离 distDir、timer、React tree、Auth coordinator 与
+QueryClient 全部尝试收敛，同时保留主失败与 cleanup failure。可复用判据登记为 `ENV-19`。
+
+同一真实 Next/upstream 下新增 production-equivalent React 集成链：真实 `ProjectsLayout/ProjectsPage`、Auth controller、session
+QueryClient owner、`AuthGate`、`useProjectList/useProjectCreate` 与 Hub 全部参与；唯一替身是只记录 URL 的内存 App Router。fetch bridge 拒绝非相对 `/api/*`，维护
+HttpOnly 等价 cookie jar 并让全部 auth/list/create/CSRF 请求实际穿过 Next rewrite。测试证明 anonymous 阶段零 Project 请求，登录后
+得到 empty；deferred create pending 时 URL 仍为 `/projects`、零 optimistic row；出站携带 session/CSRF/trace、`project.create:*` 与
+精确四字段 body；释放成功后先权威 refetch，再只按 response ID push 一次。随后销毁 Auth/Query owner 并 fresh remount，GET list 只
+渲染同一项目一行。
+
+**范围与验证**：没有新增 Playwright/CDP 基础设施、生产 fetch/auth/query 分支或临时 `/inspiration` 页面；#235 只验证精确 URL，#160
+继续拥有 WorkspaceShell。测试专用 distDir 只允许 development phase 的安全叶子；production phase 误带变量直接 fail loud，未设置时
+production Next config 完全保持原路径。真实 rewrite/config + Hub/Auth/List/Create 定向
+7 files / 58 tests 全绿；授权环境完整 `pnpm verify` 无跳项全绿：85 files passed、1 skipped，946 tests passed、1 skipped，
+docs/NUL/Prettier/TypeScript/ESLint 全部通过。Web production build 通过并注册 `/projects`；所有 rewrite-test distDir、子进程、socket、
+timer 与测试全局均已清理。页面布局未改变，沿用上一条记录的 Chromium 1440×900 与真 390px actual-render 证据。本轮未
+commit/push，未改远端 Issue 状态。

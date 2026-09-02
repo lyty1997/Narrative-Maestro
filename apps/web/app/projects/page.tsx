@@ -4,6 +4,8 @@
  * 文件摘要：装配受 AuthGate 保护的 Projects Hub，并提供当前会话的退出入口。
  */
 
+import * as React from "react";
+
 import { LogoutButton } from "../../src/features/auth/components.tsx";
 import { ProjectsHub } from "../../src/features/projects/projects-hub.tsx";
 

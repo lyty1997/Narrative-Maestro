@@ -20,6 +20,19 @@ const baseConfig: NextConfig = {
 };
 
 export default function createNextConfig(phase: string): NextConfig {
+  const isolatedTestDistDir = process.env["NM_WEB_TEST_DIST_DIR"];
+  if (isolatedTestDistDir !== undefined) {
+    if (phase !== PHASE_DEVELOPMENT_SERVER) {
+      throw new Error("NM_WEB_TEST_DIST_DIR 只允许 development server phase 使用");
+    }
+    if (!/^\.next\/rewrite-tests\/[a-z0-9-]+$/u.test(isolatedTestDistDir)) {
+      throw new Error("NM_WEB_TEST_DIST_DIR 只允许 .next/rewrite-tests/<安全叶子> 测试目录");
+    }
+  }
+  const runtimeConfig: NextConfig = {
+    ...baseConfig,
+    ...(isolatedTestDistDir === undefined ? {} : { distDir: isolatedTestDistDir })
+  };
   const proxyTarget = resolveWebApiProxyTarget({
     explicitTarget: process.env["WEB_API_PROXY_TARGET"],
     allowDevelopmentDefault: phase === PHASE_DEVELOPMENT_SERVER || process.env.NODE_ENV === "test"
@@ -27,11 +40,11 @@ export default function createNextConfig(phase: string): NextConfig {
 
   // 正式部署由 Caddy 在 Next 之前分流 /api/*；没有显式 target 时不烘焙浏览器直连兜底。
   if (proxyTarget === null) {
-    return baseConfig;
+    return runtimeConfig;
   }
 
   return {
-    ...baseConfig,
+    ...runtimeConfig,
     rewrites() {
       return Promise.resolve([
         {

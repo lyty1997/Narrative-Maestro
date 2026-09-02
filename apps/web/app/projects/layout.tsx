@@ -4,6 +4,8 @@
  * 文件摘要：为 Projects 子树提供只认 auth/me settled session 的统一 AuthGate。
  */
 
+import * as React from "react";
+
 import { AuthGate } from "../../src/features/auth/components.tsx";
 
 export default function ProjectsLayout({

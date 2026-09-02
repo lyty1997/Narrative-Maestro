@@ -1,19 +1,71 @@
+// @vitest-environment jsdom
+
 /**
  * 作者：lyty1997（Vincent-lu）
  * GitHub：https://github.com/lyty1997
- * 文件摘要：通过真实 Next dev rewrite 验证 cookie、JSON、CSRF/header 与渐进 SSE 的同源代理透明性。
+ * 文件摘要：通过真实 Next dev rewrite 验证传输透明性、应用就绪握手与 Projects Hub 最短集成链。
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { createServer, type IncomingHttpHeaders, type IncomingMessage, type Server } from "node:http";
+import { rm } from "node:fs/promises";
+import {
+  createServer,
+  type IncomingHttpHeaders,
+  type IncomingMessage,
+  type Server,
+  type ServerResponse
+} from "node:http";
 import { resolve } from "node:path";
 
-import { describe, expect, it } from "vitest";
+import { act, cleanup, render, screen, waitFor, within, type RenderResult } from "@testing-library/react";
+import { userEvent } from "@testing-library/user-event";
+import { createElement, useCallback, useEffect, useReducer, type ReactElement } from "react";
+import { describe, expect, it, vi } from "vitest";
+
+import ProjectsLayout from "../../apps/web/app/projects/layout.tsx";
+import ProjectsPage from "../../apps/web/app/projects/page.tsx";
+import { SessionQueryClientProvider } from "../../apps/web/app/providers.tsx";
+import { disposeDefaultAuthEpochCoordinator } from "../../apps/web/src/api/browser-auth-epoch-platform.ts";
+import { createAppQueryClient } from "../../apps/web/src/api/query-policy.ts";
+import {
+  createSessionQueryClientOwner,
+  type SessionQueryClientOwner
+} from "../../apps/web/src/api/session-query-client.ts";
+import { LoginScreen } from "../../apps/web/src/features/auth/components.tsx";
+import { AuthSessionProvider } from "../../apps/web/src/features/auth/provider.tsx";
+
+const navigation = vi.hoisted(() => {
+  const state: {
+    pathname: string;
+    search: string;
+    onNavigate: ((href: string) => void) | undefined;
+  } = {
+    pathname: "/projects",
+    search: "",
+    onNavigate: undefined
+  };
+  const push = vi.fn<(href: string) => void>((href) => {
+    state.onNavigate?.(href);
+  });
+  const replace = vi.fn<(href: string) => void>((href) => {
+    state.onNavigate?.(href);
+  });
+  return { state, push, replace, router: { push, replace } };
+});
+
+vi.mock("../../apps/web/src/api/navigation.ts", () => ({
+  useAppPathname: () => navigation.state.pathname,
+  useAppRouter: () => navigation.router
+}));
 
 const TRACE_ID = "018f0000-0000-7000-8000-000000000011";
 const REQUEST_ID = "018f0000-0000-7000-8000-000000000012";
 const IDEMPOTENCY_KEY = "chapter.generate:018f0000-0000-7000-8000-000000000013";
+const PROJECT_ID = "018f0000-0000-7000-8000-000000000014";
+const PROJECT_TITLE = "长夜将明";
+const NEXT_READY_MARKER = "narrative-maestro-next-ready-v1";
 const NEXT_READY_TIMEOUT_MS = 30_000;
+const NEXT_READY_PROBE_TIMEOUT_MS = 1_000;
 const PROCESS_STOP_TIMEOUT_MS = 8_000;
 
 interface CapturedRequest {
@@ -26,6 +78,16 @@ interface FixtureState {
   probeRequest: CapturedRequest | undefined;
   writerRequest: CapturedRequest | undefined;
   logoutRequest: CapturedRequest | undefined;
+  readonly projectCreateRequests: CapturedRequest[];
+  projectListRequests: number;
+  readyProbeRequests: number;
+  anonymousAuthMeRequests: number;
+  authenticatedAuthMeRequests: number;
+  loginRequests: number;
+  createdProject: boolean;
+  pendingProjectCreateResponse: ServerResponse | undefined;
+  projectCreateResponseSettled: Promise<void> | undefined;
+  completeProjectCreate: () => void;
   durable: boolean;
   readonly timers: Set<NodeJS.Timeout>;
   readonly durableSettled: Promise<void>;
@@ -34,11 +96,50 @@ interface FixtureState {
 
 interface RunningNext {
   readonly child: ChildProcess;
+  readonly distDirectory: string;
   readonly logs: { value: string };
+  readonly origin: string;
 }
+
+let nextInstanceSequence = 0;
 
 function jsonEnvelope(data: unknown): string {
   return JSON.stringify({ data, meta: { request_id: REQUEST_ID, trace_id: TRACE_ID } });
+}
+
+function projectResource(): Readonly<Record<string, unknown>> {
+  return {
+    id: PROJECT_ID,
+    title: PROJECT_TITLE,
+    template_id: "xuanhuan",
+    status: "INSPIRATION",
+    guidance_level: "balanced",
+    auto_advance: false,
+    git_repo_ready: true,
+    model_preferences: {},
+    style_config: {},
+    monthly_cost_limit_microunits: 30_000_000,
+    currency: "CNY",
+    created_at: "2026-09-02T00:00:00.000Z",
+    updated_at: "2026-09-02T00:00:00.000Z"
+  };
+}
+
+function projectListEnvelope(state: FixtureState): string {
+  return JSON.stringify({
+    data: state.createdProject
+      ? [
+          {
+            id: PROJECT_ID,
+            title: PROJECT_TITLE,
+            status: "INSPIRATION",
+            updated_at: "2026-09-02T00:00:00.000Z"
+          }
+        ]
+      : [],
+    page: { cursor: null, next_cursor: null, limit: 20, has_more: false },
+    meta: { request_id: REQUEST_ID, trace_id: TRACE_ID }
+  });
 }
 
 function collectRequest(request: IncomingMessage, onComplete: (body: string) => void): void {
@@ -56,15 +157,45 @@ function createFixtureState(): FixtureState {
   const durableSettled = new Promise<void>((resolvePromise) => {
     settleDurable = resolvePromise;
   });
-  return {
+  const state: FixtureState = {
     probeRequest: undefined,
     writerRequest: undefined,
     logoutRequest: undefined,
+    projectCreateRequests: [],
+    projectListRequests: 0,
+    readyProbeRequests: 0,
+    anonymousAuthMeRequests: 0,
+    authenticatedAuthMeRequests: 0,
+    loginRequests: 0,
+    createdProject: false,
+    pendingProjectCreateResponse: undefined,
+    projectCreateResponseSettled: undefined,
+    completeProjectCreate: () => {
+      const response = state.pendingProjectCreateResponse;
+      if (response === undefined) return;
+      state.pendingProjectCreateResponse = undefined;
+      state.createdProject = true;
+      state.projectCreateResponseSettled = new Promise<void>((resolvePromise) => {
+        let settled = false;
+        const settle = (): void => {
+          if (settled) return;
+          settled = true;
+          response.off("finish", settle);
+          response.off("close", settle);
+          resolvePromise();
+        };
+        response.once("finish", settle);
+        response.once("close", settle);
+      });
+      response.writeHead(201, { "content-type": "application/json" });
+      response.end(jsonEnvelope(projectResource()));
+    },
     durable: false,
     timers: new Set<NodeJS.Timeout>(),
     durableSettled,
     settleDurable
   };
+  return state;
 }
 
 function schedule(state: FixtureState, delayMs: number, callback: () => void): void {
@@ -78,8 +209,15 @@ function schedule(state: FixtureState, delayMs: number, callback: () => void): v
 function createUpstreamFixture(state: FixtureState): Server {
   return createServer((request, response) => {
     const path = request.url ?? "";
+    if (request.method === "GET" && path === "/api/v1/ready-probe") {
+      state.readyProbeRequests += 1;
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(jsonEnvelope({ marker: NEXT_READY_MARKER }));
+      return;
+    }
     if (request.method === "POST" && path === "/api/auth/dev-login") {
       collectRequest(request, () => {
+        state.loginRequests += 1;
         response.writeHead(200, {
           "content-type": "application/json",
           "set-cookie": [
@@ -87,12 +225,13 @@ function createUpstreamFixture(state: FixtureState): Server {
             "nm.csrf=csrf-login-fixture; Path=/; HttpOnly; SameSite=Lax"
           ]
         });
-        response.end(jsonEnvelope({ user_id: "fixture-user" }));
+        response.end(jsonEnvelope({ user_id: "018f0000-0000-7000-8000-000000000001" }));
       });
       return;
     }
     if (request.method === "GET" && path === "/api/v1/auth/me") {
       if (request.headers.cookie?.includes("nm.session=session-fixture") === true) {
+        state.authenticatedAuthMeRequests += 1;
         response.writeHead(200, { "content-type": "application/json" });
         response.end(
           jsonEnvelope({
@@ -113,6 +252,7 @@ function createUpstreamFixture(state: FixtureState): Server {
           })
         );
       } else {
+        state.anonymousAuthMeRequests += 1;
         response.writeHead(401, { "content-type": "application/json" });
         response.end(
           JSON.stringify({
@@ -136,6 +276,67 @@ function createUpstreamFixture(state: FixtureState): Server {
           ]
         });
         response.end(jsonEnvelope({ ok: true }));
+      });
+      return;
+    }
+    if (request.method === "GET" && path.startsWith("/api/v1/projects?")) {
+      state.projectListRequests += 1;
+      if (request.headers.cookie?.includes("nm.session=session-fixture") !== true) {
+        response.writeHead(401, { "content-type": "application/json" });
+        response.end(
+          JSON.stringify({
+            error_code: "auth.session_expired",
+            params: {},
+            request_id: REQUEST_ID,
+            trace_id: TRACE_ID
+          })
+        );
+        return;
+      }
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(projectListEnvelope(state));
+      return;
+    }
+    if (request.method === "POST" && path === "/api/v1/projects") {
+      if (request.headers.cookie?.includes("nm.session=session-fixture") !== true) {
+        response.writeHead(401, { "content-type": "application/json" });
+        response.end(
+          JSON.stringify({
+            error_code: "auth.session_expired",
+            params: {},
+            request_id: REQUEST_ID,
+            trace_id: TRACE_ID
+          })
+        );
+        return;
+      }
+      if (request.headers["x-csrf-token"] !== "csrf-fixture") {
+        response.writeHead(403, { "content-type": "application/json" });
+        response.end(
+          JSON.stringify({
+            error_code: "auth.csrf_invalid",
+            params: {},
+            request_id: REQUEST_ID,
+            trace_id: TRACE_ID
+          })
+        );
+        return;
+      }
+      collectRequest(request, (body) => {
+        state.projectCreateRequests.push({ method: request.method, headers: request.headers, body });
+        if (state.projectCreateRequests.length > 1 || state.pendingProjectCreateResponse !== undefined) {
+          response.writeHead(409, { "content-type": "application/json" });
+          response.end(
+            JSON.stringify({
+              error_code: "request.idempotency_in_progress",
+              params: {},
+              request_id: REQUEST_ID,
+              trace_id: TRACE_ID
+            })
+          );
+          return;
+        }
+        state.pendingProjectCreateResponse = response;
       });
       return;
     }
@@ -217,79 +418,149 @@ async function listenOnRandomPort(server: Server): Promise<number> {
   return address.port;
 }
 
-async function reservePort(): Promise<number> {
-  const reservation = createServer();
-  const port = await listenOnRandomPort(reservation);
-  await closeServer(reservation);
-  return port;
-}
-
 async function closeServer(server: Server): Promise<void> {
   if (!server.listening) return;
-  await new Promise<void>((resolvePromise, reject) => {
+  const closed = new Promise<void>((resolvePromise, reject) => {
     server.close((error) => {
       if (error === undefined) resolvePromise();
       else reject(error);
     });
   });
+  // 先 close 停止接单，再终止 fixture 遗留 keep-alive/SSE connection。
+  server.closeAllConnections();
+  await closed;
 }
 
-function waitForNextReady(child: ChildProcess, logs: { value: string }): Promise<void> {
-  return new Promise<void>((resolvePromise, reject) => {
-    let settled = false;
-    const settle = (error?: Error): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timeout);
-      child.off("exit", onExit);
-      if (error === undefined) resolvePromise();
-      else reject(error);
-    };
-    const onOutput = (chunk: Buffer): void => {
-      logs.value = `${logs.value}${chunk.toString("utf8")}`.slice(-20_000);
-      if (/Ready in|Local:\s+http/u.test(logs.value)) settle();
-    };
-    const onExit = (code: number | null): void => {
-      settle(new Error(`Next dev 在 ready 前退出（code=${String(code)}）\n${logs.value}`));
-    };
-    const timeout = setTimeout(() => {
-      settle(new Error(`Next dev ready 超时\n${logs.value}`));
-    }, NEXT_READY_TIMEOUT_MS);
-    child.stdout?.on("data", onOutput);
-    child.stderr?.on("data", onOutput);
-    child.once("exit", onExit);
+function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function nextOriginFromLogs(logs: string): string | undefined {
+  const withoutAnsi = logs.replace(/\u001b\[[0-?]*[ -/]*[@-~]/gu, "");
+  const match = /Local:\s+https?:\/\/(?:127\.0\.0\.1|localhost):(\d+)/u.exec(withoutAnsi);
+  const port = match?.[1];
+  return port === undefined ? undefined : `http://127.0.0.1:${port}`;
+}
+
+async function probeNextReady(origin: string): Promise<boolean> {
+  const response = await fetch(`${origin}/api/v1/ready-probe`, {
+    signal: AbortSignal.timeout(NEXT_READY_PROBE_TIMEOUT_MS)
+  });
+  if (response.status !== 200) return false;
+  const body: unknown = await response.json();
+  return isRecord(body) && isRecord(body["data"]) && body["data"]["marker"] === NEXT_READY_MARKER;
+}
+
+async function waitForNextReady(
+  child: ChildProcess,
+  logs: { value: string },
+  spawnError: () => Error | undefined
+): Promise<string> {
+  const deadline = Date.now() + NEXT_READY_TIMEOUT_MS;
+  let lastProbeError: unknown;
+  while (Date.now() < deadline) {
+    const childError = spawnError();
+    if (childError !== undefined) {
+      throw new Error(`Next dev 启动失败\n${logs.value}`, { cause: childError });
+    }
+    if (child.exitCode !== null || child.signalCode !== null) {
+      throw new Error(
+        `Next dev 在应用级 ready probe 前退出（code=${String(child.exitCode)} signal=${String(child.signalCode)})\n${logs.value}`
+      );
+    }
+    const origin = nextOriginFromLogs(logs.value);
+    if (origin !== undefined) {
+      try {
+        if (await probeNextReady(origin)) return origin;
+        lastProbeError = new Error("ready probe 未返回预期 marker");
+      } catch (error: unknown) {
+        lastProbeError = error;
+      }
+    }
+    await new Promise<void>((resolvePromise) => {
+      setTimeout(resolvePromise, 100);
+    });
+  }
+  throw new Error(`Next dev 应用级 ready probe 超时\n${logs.value}`, {
+    cause: lastProbeError
   });
 }
 
-async function startNextDev(port: number, upstreamOrigin: string): Promise<RunningNext> {
+async function startNextDev(upstreamOrigin: string): Promise<RunningNext> {
   const webDirectory = resolve(process.cwd(), "apps/web");
   const nextCli = resolve(webDirectory, "node_modules/next/dist/bin/next");
+  nextInstanceSequence += 1;
+  const relativeDistDirectory = `.next/rewrite-tests/${String(process.pid)}-${String(nextInstanceSequence)}`;
+  const distDirectory = resolve(webDirectory, relativeDistDirectory);
   const childEnvironment: NodeJS.ProcessEnv = {
     ...process.env,
     NODE_ENV: "development",
     WEB_API_PROXY_TARGET: upstreamOrigin,
+    NM_WEB_TEST_DIST_DIR: relativeDistDirectory,
     NEXT_TELEMETRY_DISABLED: "1",
     NO_PROXY: "127.0.0.1,localhost",
     no_proxy: "127.0.0.1,localhost"
   };
-  const child = spawn(process.execPath, [nextCli, "dev", "--hostname", "127.0.0.1", "--port", String(port)], {
+  const child = spawn(process.execPath, [nextCli, "dev", "--hostname", "127.0.0.1", "--port", "0"], {
     cwd: webDirectory,
     env: childEnvironment,
     shell: false,
     stdio: ["ignore", "pipe", "pipe"]
   });
   const logs = { value: "" };
+  let childError: Error | undefined;
+  const onOutput = (chunk: Buffer): void => {
+    logs.value = `${logs.value}${chunk.toString("utf8")}`.slice(-20_000);
+  };
+  child.stdout.on("data", onOutput);
+  child.stderr.on("data", onOutput);
+  child.once("error", (error) => {
+    childError = error;
+  });
   try {
-    await waitForNextReady(child, logs);
+    const origin = await waitForNextReady(child, logs, () => childError);
+    return { child, distDirectory, logs, origin };
   } catch (error: unknown) {
-    await stopNextDev(child);
+    try {
+      await stopNextProcessAndRemoveDist(child, distDirectory);
+    } catch (cleanupError: unknown) {
+      throw new AggregateError([error, cleanupError], "Next dev 启动失败且隔离资源清理失败");
+    }
     throw error;
   }
-  return { child, logs };
 }
 
-function waitForProcessExit(child: ChildProcess, timeoutMs: number): Promise<boolean> {
-  if (child.exitCode !== null || child.signalCode !== null) {
+async function stopNextProcessAndRemoveDist(child: ChildProcess, distDirectory: string): Promise<void> {
+  const failures: unknown[] = [];
+  let stopped = false;
+  try {
+    await stopNextDev(child);
+    stopped = true;
+  } catch (error: unknown) {
+    failures.push(error);
+  }
+  if (stopped) {
+    try {
+      await rm(distDirectory, { recursive: true, force: true });
+    } catch (error: unknown) {
+      failures.push(error);
+    }
+  }
+  if (failures.length > 0) {
+    throw new AggregateError(failures, "Next dev 进程或隔离 distDir 清理失败");
+  }
+}
+
+async function stopRunningNext(next: RunningNext): Promise<void> {
+  await stopNextProcessAndRemoveDist(next.child, next.distDirectory);
+}
+
+function waitForProcessClose(child: ChildProcess, timeoutMs: number): Promise<boolean> {
+  if (
+    (child.exitCode !== null || child.signalCode !== null) &&
+    child.stdout?.readableEnded === true &&
+    child.stderr?.readableEnded === true
+  ) {
     return Promise.resolve(true);
   }
   return new Promise<boolean>((resolvePromise) => {
@@ -298,27 +569,232 @@ function waitForProcessExit(child: ChildProcess, timeoutMs: number): Promise<boo
       if (settled) return;
       settled = true;
       clearTimeout(timeout);
-      child.off("exit", onExit);
+      child.off("close", onClose);
       resolvePromise(exited);
     };
-    const onExit = (): void => {
+    const onClose = (): void => {
       settle(true);
     };
     const timeout = setTimeout(() => {
       settle(false);
     }, timeoutMs);
-    child.once("exit", onExit);
+    child.once("close", onClose);
   });
 }
 
 async function stopNextDev(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return;
+  if (child.exitCode !== null || child.signalCode !== null) {
+    if (await waitForProcessClose(child, PROCESS_STOP_TIMEOUT_MS)) return;
+    throw new Error("Next dev 已 exit 但 stdio/close 未在期限内收敛");
+  }
   child.kill("SIGTERM");
-  if (await waitForProcessExit(child, PROCESS_STOP_TIMEOUT_MS)) return;
+  if (await waitForProcessClose(child, PROCESS_STOP_TIMEOUT_MS)) return;
   child.kill("SIGKILL");
-  if (!(await waitForProcessExit(child, PROCESS_STOP_TIMEOUT_MS))) {
+  if (!(await waitForProcessClose(child, PROCESS_STOP_TIMEOUT_MS))) {
     throw new Error("Next dev 在 SIGKILL 后仍未收敛");
   }
+}
+
+interface CookieJar {
+  readonly applyResponse: (response: Response) => void;
+  readonly header: () => string;
+}
+
+function responseSetCookies(headers: Headers): readonly string[] {
+  const rawGetter: unknown = Reflect.get(headers, "getSetCookie");
+  if (typeof rawGetter === "function") {
+    const rawCookies: unknown = Reflect.apply(rawGetter, headers, []);
+    if (Array.isArray(rawCookies) && rawCookies.every((cookie) => typeof cookie === "string")) {
+      return rawCookies;
+    }
+  }
+  const combined = headers.get("set-cookie");
+  return combined === null ? [] : combined.split(/,(?=\s*nm\.)/u);
+}
+
+function createCookieJar(): CookieJar {
+  const cookies = new Map<string, string>();
+  return {
+    applyResponse(response): void {
+      for (const rawCookie of responseSetCookies(response.headers)) {
+        const pair = rawCookie.split(";", 1)[0];
+        if (pair === undefined) continue;
+        const separator = pair.indexOf("=");
+        if (separator <= 0) continue;
+        const name = pair.slice(0, separator).trim();
+        const value = pair.slice(separator + 1).trim();
+        if (/;\s*Max-Age=0(?:;|$)/iu.test(rawCookie)) cookies.delete(name);
+        else cookies.set(name, value);
+      }
+    },
+    header(): string {
+      return [...cookies].map(([name, value]) => `${name}=${value}`).join("; ");
+    }
+  };
+}
+
+function installRewriteFetchBridge(
+  webOrigin: string,
+  cookieJar: CookieJar,
+  relativeRequests: string[]
+): () => void {
+  const nativeFetch = globalThis.fetch;
+  const bridge: typeof fetch = async (input, init) => {
+    const path = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (!path.startsWith("/api/")) {
+      throw new Error(`Web client 只能向同源相对 /api/* 发请求，实得 ${path}`);
+    }
+    relativeRequests.push(path);
+    const headers = new Headers(init?.headers);
+    const cookieHeader = cookieJar.header();
+    if (cookieHeader.length > 0) headers.set("cookie", cookieHeader);
+    const response = await nativeFetch(`${webOrigin}${path}`, { ...init, headers });
+    cookieJar.applyResponse(response);
+    return response;
+  };
+  vi.stubGlobal("fetch", bridge);
+  return () => {
+    vi.unstubAllGlobals();
+  };
+}
+
+function installImmediateWebLocks(): () => void {
+  const previous = Object.getOwnPropertyDescriptor(window.navigator, "locks");
+  Object.defineProperty(window.navigator, "locks", {
+    configurable: true,
+    value: {
+      request: (
+        _name: string,
+        _options: LockOptions,
+        operation: (lock: Lock | null) => Promise<unknown>
+      ): Promise<unknown> => operation(null)
+    }
+  });
+  return () => {
+    if (previous === undefined) {
+      Reflect.deleteProperty(window.navigator, "locks");
+    } else {
+      Object.defineProperty(window.navigator, "locks", previous);
+    }
+  };
+}
+
+function setNavigationLocation(href: string): void {
+  const location = new URL(href, "http://narrative-maestro.test");
+  navigation.state.pathname = location.pathname;
+  navigation.state.search = location.search;
+  window.history.replaceState({}, "", `${location.pathname}${location.search}`);
+}
+
+function IntegrationRouter(): ReactElement {
+  const [, forceRender] = useReducer((revision: number) => revision + 1, 0);
+  const navigate = useCallback((href: string): void => {
+    setNavigationLocation(href);
+    forceRender();
+  }, []);
+  navigation.state.onNavigate = navigate;
+  useEffect(() => {
+    return () => {
+      if (navigation.state.onNavigate === navigate) navigation.state.onNavigate = undefined;
+    };
+  }, [navigate]);
+
+  if (navigation.state.pathname === "/login") {
+    const nextPath = new URLSearchParams(navigation.state.search).get("next");
+    return createElement(LoginScreen, { nextPath });
+  }
+  if (navigation.state.pathname === "/projects") {
+    return createElement(ProjectsLayout, {
+      children: createElement(ProjectsPage)
+    });
+  }
+  return createElement("main");
+}
+
+function ProjectIntegrationApp({ owner }: Readonly<{ owner: SessionQueryClientOwner }>): ReactElement {
+  return createElement(AuthSessionProvider, {
+    queryClientOwner: owner,
+    children: createElement(SessionQueryClientProvider, {
+      owner,
+      children: createElement(IntegrationRouter)
+    })
+  });
+}
+
+async function cleanupIntegrationResources(
+  owners: readonly SessionQueryClientOwner[],
+  view: RenderResult | undefined
+): Promise<void> {
+  const failures: unknown[] = [];
+  try {
+    view?.unmount();
+  } catch (error: unknown) {
+    failures.push(error);
+  }
+  for (const owner of owners) {
+    try {
+      owner.getSnapshot().client.clear();
+    } catch (error: unknown) {
+      failures.push(error);
+    }
+  }
+  try {
+    await disposeDefaultAuthEpochCoordinator();
+  } catch (error: unknown) {
+    failures.push(error);
+  }
+  try {
+    cleanup();
+    window.localStorage.clear();
+    setNavigationLocation("/");
+    navigation.state.onNavigate = undefined;
+  } catch (error: unknown) {
+    failures.push(error);
+  }
+  if (failures.length > 0) {
+    throw new AggregateError(failures, "Projects Hub integration React/Auth/Query 资源清理失败");
+  }
+}
+
+interface CapturedFailure {
+  readonly reason: unknown;
+}
+
+function throwCollectedFailures(
+  primaryFailure: CapturedFailure | undefined,
+  cleanupFailures: readonly unknown[],
+  message: string
+): void {
+  const failures =
+    primaryFailure === undefined ? [...cleanupFailures] : [primaryFailure.reason, ...cleanupFailures];
+  if (failures.length === 0) return;
+  if (failures.length === 1) {
+    const failure = failures[0];
+    if (failure instanceof Error) throw failure;
+    throw new Error(message, { cause: failure });
+  }
+  throw new AggregateError(failures, message);
+}
+
+async function cleanupNetworkResources(
+  next: RunningNext | undefined,
+  upstream: Server,
+  message: string
+): Promise<void> {
+  const failures: unknown[] = [];
+  if (next !== undefined) {
+    try {
+      await stopRunningNext(next);
+    } catch (error: unknown) {
+      failures.push(error);
+    }
+  }
+  try {
+    await closeServer(upstream);
+  } catch (error: unknown) {
+    failures.push(error);
+  }
+  if (failures.length > 0) throw new AggregateError(failures, message);
 }
 
 describe("Next.js real rewrite", () => {
@@ -326,11 +802,12 @@ describe("Next.js real rewrite", () => {
     const state = createFixtureState();
     const upstream = createUpstreamFixture(state);
     let next: RunningNext | undefined;
+    let primaryFailure: CapturedFailure | undefined;
     try {
       const upstreamPort = await listenOnRandomPort(upstream);
-      const nextPort = await reservePort();
-      next = await startNextDev(nextPort, `http://127.0.0.1:${String(upstreamPort)}`);
-      const webOrigin = `http://127.0.0.1:${String(nextPort)}`;
+      next = await startNextDev(`http://127.0.0.1:${String(upstreamPort)}`);
+      const webOrigin = next.origin;
+      expect(state.readyProbeRequests).toBeGreaterThan(0);
 
       const loginResponse = await fetch(`${webOrigin}/api/auth/dev-login`, {
         method: "POST",
@@ -433,11 +910,177 @@ describe("Next.js real rewrite", () => {
       const anonymousMe = await fetch(`${webOrigin}/api/v1/auth/me`);
       expect(anonymousMe.status).toBe(401);
       expect(await anonymousMe.json()).toMatchObject({ error_code: "auth.session_expired" });
-    } finally {
-      for (const timer of state.timers) clearTimeout(timer);
-      state.timers.clear();
-      if (next !== undefined) await stopNextDev(next.child);
-      await closeServer(upstream);
+    } catch (error: unknown) {
+      primaryFailure = { reason: error };
     }
+    for (const timer of state.timers) clearTimeout(timer);
+    state.timers.clear();
+    const cleanupFailures: unknown[] = [];
+    try {
+      await cleanupNetworkResources(next, upstream, "Next rewrite transport 资源清理失败");
+    } catch (error: unknown) {
+      cleanupFailures.push(error);
+    }
+    throwCollectedFailures(primaryFailure, cleanupFailures, "Next rewrite transport 验证或资源清理失败");
+  }, 60_000);
+
+  it("anonymous 经真实 rewrite 登录后完成 empty→create→精确入口，fresh remount 只保留一行", async () => {
+    const state = createFixtureState();
+    const upstream = createUpstreamFixture(state);
+    const owners: SessionQueryClientOwner[] = [];
+    const relativeRequests: string[] = [];
+    const cookieJar = createCookieJar();
+    let next: RunningNext | undefined;
+    let view: RenderResult | undefined;
+    let restoreFetch: (() => void) | undefined;
+    let restoreLocks: (() => void) | undefined;
+    let primaryFailure: CapturedFailure | undefined;
+    try {
+      const upstreamPort = await listenOnRandomPort(upstream);
+      next = await startNextDev(`http://127.0.0.1:${String(upstreamPort)}`);
+      expect(state.readyProbeRequests).toBeGreaterThan(0);
+      const projectsRouteResponse = await fetch(`${next.origin}/projects`);
+      expect(projectsRouteResponse.status).toBe(200);
+      const projectsRouteHtml = await projectsRouteResponse.text();
+      expect(projectsRouteHtml).toContain("正在验证登录状态");
+      expect(projectsRouteHtml).not.toContain("创作项目");
+
+      await disposeDefaultAuthEpochCoordinator();
+      window.localStorage.clear();
+      restoreLocks = installImmediateWebLocks();
+      navigation.push.mockClear();
+      navigation.replace.mockClear();
+      setNavigationLocation("/projects");
+      restoreFetch = installRewriteFetchBridge(next.origin, cookieJar, relativeRequests);
+
+      const firstOwner = createSessionQueryClientOwner(() => createAppQueryClient("browser"));
+      owners.push(firstOwner);
+      view = render(createElement(ProjectIntegrationApp, { owner: firstOwner }));
+
+      await waitFor(() => {
+        expect(navigation.replace).toHaveBeenCalledWith("/login?next=%2Fprojects");
+        expect(screen.getByRole("heading", { name: "开发环境登录" })).toBeVisible();
+      });
+      expect(state.anonymousAuthMeRequests).toBeGreaterThan(0);
+      expect(state.projectListRequests).toBe(0);
+      expect(state.projectCreateRequests).toHaveLength(0);
+      expect(screen.queryByRole("heading", { name: "创作项目" })).not.toBeInTheDocument();
+
+      const user = userEvent.setup();
+      await user.type(screen.getByLabelText("邮箱"), "dev@example.test");
+      await user.type(screen.getByLabelText("密码"), "fixture-password");
+      await user.click(screen.getByRole("button", { name: "登录" }));
+
+      await waitFor(() => {
+        expect(navigation.state.pathname).toBe("/projects");
+        expect(screen.getByText("从第一个故事开始")).toBeVisible();
+      });
+      expect(state.loginRequests).toBe(1);
+      expect(state.authenticatedAuthMeRequests).toBeGreaterThan(0);
+      expect(state.projectListRequests).toBeGreaterThan(0);
+      expect(screen.queryByRole("list", { name: "项目列表" })).not.toBeInTheDocument();
+
+      await user.type(screen.getByLabelText("项目标题"), PROJECT_TITLE);
+      await user.click(screen.getByRole("button", { name: "创建项目" }));
+      await waitFor(() => {
+        expect(state.projectCreateRequests).toHaveLength(1);
+        expect(screen.getByRole("button", { name: "正在创建…" })).toBeDisabled();
+      });
+      expect(navigation.state.pathname).toBe("/projects");
+      expect(navigation.push).not.toHaveBeenCalled();
+      expect(screen.queryByRole("link", { name: `进入项目：${PROJECT_TITLE}` })).not.toBeInTheDocument();
+
+      const createRequest = state.projectCreateRequests[0];
+      if (createRequest === undefined) throw new Error("Project create fixture 未捕获请求");
+      let createBody: unknown;
+      try {
+        createBody = JSON.parse(createRequest.body);
+      } catch (cause: unknown) {
+        throw new Error("Project create 请求体不是合法 JSON", { cause });
+      }
+      expect(createBody).toEqual({
+        title: PROJECT_TITLE,
+        template_id: "xuanhuan",
+        guidance_level: "balanced",
+        auto_advance: false
+      });
+      expect(createRequest.headers.cookie).toContain("nm.session=session-fixture");
+      expect(createRequest.headers.cookie).toContain("nm.csrf=csrf-fixture");
+      expect(createRequest.headers["x-csrf-token"]).toBe("csrf-fixture");
+      expect(createRequest.headers["x-trace-id"]).toMatch(/^[0-9a-f-]{36}$/u);
+      expect(createRequest.headers["idempotency-key"]).toMatch(/^project\.create:[0-9a-f-]{36}$/u);
+
+      await act(async () => {
+        state.completeProjectCreate();
+        await Promise.resolve();
+      });
+      const exactWorkspacePath = `/projects/${PROJECT_ID}/inspiration`;
+      await waitFor(() => {
+        expect(navigation.push).toHaveBeenCalledExactlyOnceWith(exactWorkspacePath);
+        expect(navigation.state.pathname).toBe(exactWorkspacePath);
+      });
+      expect(state.projectCreateRequests).toHaveLength(1);
+      expect(state.projectListRequests).toBeGreaterThanOrEqual(2);
+      const listRequestsBeforeFreshRemount = state.projectListRequests;
+
+      view.unmount();
+      view = undefined;
+      firstOwner.getSnapshot().client.clear();
+      await disposeDefaultAuthEpochCoordinator();
+      navigation.push.mockClear();
+      navigation.replace.mockClear();
+      setNavigationLocation("/projects");
+
+      const freshOwner = createSessionQueryClientOwner(() => createAppQueryClient("browser"));
+      owners.push(freshOwner);
+      view = render(createElement(ProjectIntegrationApp, { owner: freshOwner }));
+      const projectList = await screen.findByRole("list", { name: "项目列表" });
+      await waitFor(() => {
+        expect(within(projectList).getAllByRole("listitem")).toHaveLength(1);
+      });
+      expect(state.projectListRequests).toBeGreaterThan(listRequestsBeforeFreshRemount);
+      expect(within(projectList).getByRole("link", { name: `进入项目：${PROJECT_TITLE}` })).toHaveAttribute(
+        "href",
+        exactWorkspacePath
+      );
+      expect(screen.queryByLabelText(/成本|模型|风格|状态筛选/iu)).not.toBeInTheDocument();
+      expect(screen.queryByText(/删除项目|恢复项目|Settings/iu)).not.toBeInTheDocument();
+      expect(relativeRequests.length).toBeGreaterThan(0);
+      expect(relativeRequests.every((path) => path.startsWith("/api/"))).toBe(true);
+    } catch (error: unknown) {
+      primaryFailure = { reason: error };
+    }
+
+    const cleanupFailures: unknown[] = [];
+    state.completeProjectCreate();
+    try {
+      await state.projectCreateResponseSettled;
+      await Promise.resolve();
+    } catch (error: unknown) {
+      cleanupFailures.push(error);
+    }
+    for (const timer of state.timers) clearTimeout(timer);
+    state.timers.clear();
+    try {
+      await cleanupIntegrationResources(owners, view);
+    } catch (error: unknown) {
+      cleanupFailures.push(error);
+    }
+    try {
+      restoreFetch?.();
+    } catch (error: unknown) {
+      cleanupFailures.push(error);
+    }
+    try {
+      restoreLocks?.();
+    } catch (error: unknown) {
+      cleanupFailures.push(error);
+    }
+    try {
+      await cleanupNetworkResources(next, upstream, "Projects Hub integration 网络资源清理失败");
+    } catch (error: unknown) {
+      cleanupFailures.push(error);
+    }
+    throwCollectedFailures(primaryFailure, cleanupFailures, "Projects Hub integration 验证或资源清理失败");
   }, 60_000);
 });
