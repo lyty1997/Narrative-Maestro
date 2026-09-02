@@ -1,0 +1,12 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：装配受 AuthGate 保护的 Projects Hub，并提供当前会话的退出入口。
+ */
+
+import { LogoutButton } from "../../src/features/auth/components.tsx";
+import { ProjectsHub } from "../../src/features/projects/projects-hub.tsx";
+
+export default function ProjectsPage(): React.ReactElement {
+  return <ProjectsHub accountAction={<LogoutButton />} />;
+}

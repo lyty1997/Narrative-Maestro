@@ -5267,3 +5267,66 @@ double-click、network/processing/Gitea same-key、title/template 编辑后新 k
 `check:nul` 命中 `spawnSync git EPERM`，随后在授权环境原命令未跳项全绿：84 files passed、1 skipped，931 tests passed、1 skipped，
 docs/NUL/Prettier/TypeScript/ESLint 全部通过。本轮依既有 spec 实现，未改变范围、架构、接口、状态机、数据模型或错误码，未
 commit/push，未改远端 Issue 状态。
+
+### 2026-09-01 | #234 review：Project create 终态、离线 mutation 与刷新错误根因收口
+
+**真实性、历史与根因**：三条 review 均为真实缺陷。精确前端代码都由 `8620c26` 首次引入，没有发生同一行反复修补；但问题族并非
+首次出现：Project 跨存储创建先后经 `14bcbf3` 的 final 失败孤儿仓补偿、`4bccc7a` 的持久化 operation identity 与 `b732d36` 的
+poisoned `failed_retryable` 精确恢复收口，前端却把没有终态证据的 `system.unknown` 压扁成可换 key 的普通失败；Query 生命周期也已在
+`eae3445` 收紧 retry ownership，本次仍只测试 `retry:false` 的调用次数，没有覆盖 TanStack 默认离线 pause/reconnect 首次执行。
+`invalidateQueries` 则直接沿用默认吞掉 active refetch rejection 的库语义，使既有 `refreshError` 状态失去真实输入。
+
+**根因级修复与边界**：Project create 对 `system.unknown` 保守进入既有 `settlement_pending`，冻结原 body/key/trace，由 same-key
+replay/reclaim 裁决；现有错误封套不暴露 retryable/final，因此没有新增 API 字段或错误码来扩大跨层范围。QueryClient 全局 mutation
+policy 固定 `retry:false + networkMode:"always"`，离线也立即执行并由 feature owner 结算，不再把首次 POST 留给 owner 卸载后的重连；
+所有 cache invalidation 基元统一传 `throwOnError:true`，让需要区分主操作成功与权威刷新失败的 controller 得到 rejection。前端真相源
+同步明确这三项既有不变量，并登记 `WEB-10/WEB-11`，避免后续 mutation/cache feature 再依赖危险默认值。未新增产品功能、路由、数据
+模型或状态 kind；把 retryability 加进错误 envelope 虽能区分 final 500，但会改变共享 API，本轮判为不必要范围膨胀而未采用。
+
+**反例与验证**：新增 `system.unknown` same-key、离线提交→unmount→reconnect 零续发、全局 offline mutation 非 paused、真实 active
+QueryObserver refetch rejection，以及 create success 后独立 `refreshError` 反例；定向 2 files / 19 tests 全绿。完整 `pnpm verify` 首次按
+既有 `ENV-12` 在 sandbox 的 `check:nul` 命中 `spawnSync git EPERM`，授权环境重跑后只发现并修正两处 Prettier 排版，最终原命令无跳项
+全绿：84 files passed、1 skipped，936 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint 全部通过；Next 16.3.2 Web
+production build 通过。本轮未 commit/push，未改远端 Issue 状态。
+
+### 2026-09-02 | #235 Projects Hub 本地闭环
+
+**页面装配与唯一导航证据**：新增受既有 Projects `AuthGate` 保护的 `/projects` 页面，把 #233 权威 cursor list、#234 四字段 create
+controller、通用 loading/empty/error presentation 与当前 session logout 组合为同一 Hub。初始列表错误不封死创建表单；空态只把焦点
+交给真实创建面板；已有数据时后台刷新/下一页失败保留权威项目行并只给对应 owner 一个显式重试入口。项目卡按 shared status
+presentation 显示阶段，直接使用响应/列表中的 project ID 生成 inspiration URL。create 只有进入 exact `succeeded` 后才导航一次；即使
+list refetch 写入独立 `refreshError`，仍只使用 create 响应 ID，不按标题或列表观察猜测结果。
+
+**范围与交接**：页面只暴露 fixed 20 cursor 的“加载更多”和 title/template/guidance/auto_advance 四字段，不新增 status filter、可变
+page size、optimistic row、Project PATCH/delete/restore、Settings、成本/模型/风格设置或隐藏阶段入口。实现直接消费既有 hooks 与错误/
+状态基元，没有复制 fetch、cache、幂等或 auth 判定中心，也未改变范围、架构、接口、状态机、数据模型或错误码。#161 四个叶子现已在
+本地闭环，`M1.C.03` 标为完成；下游 #160 Workspace Shell 可直接继承精确 `/projects/{id}/inspiration` 入口。
+
+**证据与清理**：新增 `projects-hub` 页面级 suite 6 项，覆盖 loading/empty/error、范围外控件缺席、精确项目链接、load-more、保留已加载
+行的分页失败与 refresh-error success navigation；与 Project list/create 定向合跑 4 files / 31 tests 全绿。完整 `pnpm verify` 在授权环境
+无跳项全绿：85 files passed、1 skipped，942 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint 全部通过；Next 16.3.2
+production build 注册 `/projects` 并通过。一次性 fixture 经真实 Chromium 检查 1440×900；移动端用 CDP 强制真实 390px CSS viewport
+并捕获 390×1757 整页，`innerWidth/clientWidth/scrollWidth/bodyScrollWidth` 均为 390，无裁切、重叠或横向溢出。临时路由、截图、浏览器
+profile、捕获脚本和进程均已清理；本轮未 commit/push，未改远端 Issue 状态。
+
+### 2026-09-02 | #235 review：补丁完整性与 Project create canonical identity 根因收口
+
+**真实性、历史与根因**：两条 review 均成立。Projects Hub 的四个新增文件真实存在且此前测试、build、Chromium 渲染均能读取，
+但仍为 Git untracked，故干净检出只应用 tracked diff 后 `/projects` 仍缺 page；这与 #103 Valkey 新文件曾发生的交付事故完全同类，
+根因是只验证运行工作树而未验证 patch 边界。known failure 问题由 `8620c26` 首次引入，精确代码未反复修补；但它延续了 raw 表示与
+canonical 语义身份混淆的问题族：controller 在首次 raw edit 时丢掉已规范化 operation，又在比较前分配新 key/trace，使标题 trim 等价
+或字段改后还原仍能作为“新意图”重发。两个反例在修复前稳定得到 1 file / 2 failures，均观察到第二次 `execute`。
+
+**根因级修复与范围**：四个 #235 文件已显式进入 Git 索引，`git diff HEAD --name-status` 均报告 `A`；常驻仓库工作流新增补丁完整性
+门禁，要求逐项归属 untracked 并证明预期新增产物进入 `HEAD` diff，避免再用测试/构建全绿替代交付集合检查。Project create 的 editing
+状态现在保留 known-failure canonical operation/error；每次编辑先按 shared schema 规范化并与冻结 body 比较，等价时立即保持
+`known_failure`，提交边界也只在 canonical body 真实不同后才分配 identity。前端真相源澄清该既有语义，并登记 `WEB-12` 的统一顺序：
+先 canonicalize、再比较、最后分配 identity。本轮没有新增 route/产品能力、公开 API、state kind、后端字段、数据模型或错误码；为此
+扩展全局 mutation 框架或后端幂等协议均属不必要范围膨胀，未采用。
+
+**验证**：新增 trim 等价与改后还原反例，并在真实表单交互中证明冲突后追加空格仍保留错误且禁用提交；Project controller/form/Hub、
+list 与 Query policy 定向 5 files / 42 tests 全绿。完整 `pnpm verify` 在 sandbox 首次按 `ENV-12` 命中 `spawnSync git EPERM`；授权环境
+首轮捕获并修正一条测试冗余条件 lint，最终原命令无跳项全绿：85 files passed、1 skipped，944 tests passed、1 skipped，
+docs/NUL/Prettier/TypeScript/ESLint 全部通过。本轮未 commit/push，未改远端 Issue 状态。
+
+**补充 production build**：`pnpm --filter @narrative-maestro/web build` 通过，Next 16.3.2 route table 明确包含 `/projects`。

@@ -56,6 +56,9 @@ GitHub：https://github.com/lyty1997
 | WEB-07 | unknown props、getter、继承属性、validate 后再次读取、nested normalizer | 不可信 object 的校验与消费必须共用一次性读取的局部值或不可变快照；normalized model 不保留 raw source，normalizer 对自己登记的冻结快照必须幂等；record 只复制 own enumerable 标量，禁止 validate 后由子组件再次读取原对象，并以 getter 漂移和 inherited property 反例验收。 |
 | WEB-08 | conflict snapshot、20,000、500,000、展示文本上限                 | 通用 conflict 展示层不得拿单个 DTO 字段上限判整个快照损坏；完整保留已验证的本地/current 文本，以固定高度滚动视口约束布局，并用现行契约最大快照回归。 |
 | WEB-09 | TanStack infinite query、`fetchNextPage`、`cancelRefetch:false`、background refetch、loadMore、unmount | `cancelRefetch:false` 会加入同 key 的任意 active fetch，并不保证发出 forward 请求；load-more owner 须以单一 in-flight Promise 合并重复意图，先等待非 forward fetch 收敛，再发 next-page，并关闭“检查 idle 后插入 refetch”的竞态。observer 取消默认会让 fetch Promise 正常 resolve，故所有 await 后的新 I/O 还须通过 mounted/generation fence；以 focus/refetch overlap + double-click + unmount/session-remount 反例验收。 |
+| WEB-10 | TanStack mutation、offline、`retry:false`、paused、reconnect、unmount | `retry:false` 不阻止默认 `networkMode:"online"` 把首次执行暂停到重连；全局 mutation 固定 `networkMode:"always"`，让 feature owner 立即观察并结算失败，same-key 重试只由显式操作触发，并以离线提交→卸载→重连零续发验收。 |
+| WEB-11 | `invalidateQueries`、active refetch、刷新失败未显示、`throwOnError` | TanStack 默认吞掉 active refetch rejection；需要暴露 refresh 状态的 cache invalidation 基元必须传 `{ throwOnError:true }`，并以 active observer 的 refetch 失败反例验收。 |
+| WEB-12 | canonical body、raw edit、trim、idempotency key、identity             | 语义身份必须按“先 canonicalize → 与保留基线比较 → 最后分配 identity”的顺序建立；不能用 raw 表示变化代替语义变化，并以等价变换与改后还原反例验收。 |
 
 ## Agent 编排与临时资源
 

@@ -334,9 +334,9 @@ Chapter detail 的 `include_content` 会改变响应字段、Gitea 访问与错�
 
 Retry 规则只作用于 query：只有 transport 在 `fetch` 自身尚未返回 HTTP `Response` 时包装的
 `ApiPreResponseNetworkError` 最多重试 1 次；裸 `TypeError` 不能证明失败阶段，response body/schema/程序错误与任何已经转换成
-`ApiError` 的 HTTP / 业务错误都不自动重试。mutation 全局
-`retry: false`；feature 可按已确认业务契约做 refetch、same-key replay 或由用户显式发起新操作，但不能把它伪装成 React Query /
-API client 的通用自动 retry。
+`ApiError` 的 HTTP / 业务错误都不自动重试。mutation 全局固定 `retry: false + networkMode: "always"`：离线提交也必须立即进入
+`mutationFn` 并结算为 feature 可见的 unknown/error，禁止由 TanStack 暂停后在 owner 卸载、重连时自动执行。feature 可按已确认业务契约
+做 refetch、same-key replay 或由用户显式发起新操作，但不能把它伪装成 React Query / API client 的通用自动 retry。
 
 有限 `gcTime` 只属于 browser cache policy。Next Client Component 也会参与首屏服务端预渲染，因此 SSR request-local
 QueryClient 必须使用 `gcTime: Infinity`，不得为每个请求创建捕获 cache 的五分钟 timer；不能依赖服务端不存在的 effect cleanup。
@@ -553,10 +553,13 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
   `model_preferences/style_config`（不属于 `ProjectCreateRequest`）或 `monthly_cost_limit_microunits`（省略并使用服务端默认）；
   完整设置与成本入口由 #180 后续设计。普通 M1 项目的 `auto_advance` 仍不替代 Director 显式阶段推进。
 - 一次 create 点击冻结 `project.create:<uuidv7>`、trace 与完整 body，禁用重复提交。网络 unknown、
-  `request.idempotency_in_progress` 或 retryable `gitea.unavailable` 保留原 identity；“继续创建”只允许 same-key、same-body。
-  `project.title_conflict/template.not_found` 是已知失败，保留表单；用户修改字段后才建立新操作、新 key。
-- Project create 不向 list cache optimistic 插行。明确 success/same-key replay 后 invalidate/refetch `qk.projects()`，再由页面使用
-  响应的精确 project ID 跳 `/projects/{project_id}/inspiration`；失败、unknown 或只在 refetch 中看到同标题项目均不得猜成功跳转。
+  `request.idempotency_in_progress`、retryable `gitea.unavailable`，以及现有错误封套无法区分 retryable/final 的 `system.unknown`
+  均保留原 identity；“继续创建”只允许 same-key、same-body，由服务端 replay/reclaim 裁决，前端不得生成新 identity 猜测终态。
+  `project.title_conflict/template.not_found` 是已知失败，保留冻结的 canonical body 与 operation；raw 表单编辑期间继续持有该失败基线，
+  只有完整 body 再次规范化后与失败 body 真实不同，才建立新操作、新 key。trim 等价编辑或字段改后还原不得绕过此门禁。
+- Project create 不向 list cache optimistic 插行。明确 success/same-key replay 后 invalidate/refetch `qk.projects()`；active refetch 失败必须
+  拒绝 invalidation promise 并进入独立 `refreshError`，不能被 TanStack 默认吞掉。页面再使用响应的精确 project ID 跳
+  `/projects/{project_id}/inspiration`；失败、unknown 或只在 refetch 中看到同标题项目均不得猜成功跳转。
 - M1 Projects UI 只做 list + create，不暴露 Project PATCH/delete/restore。后端 soft-delete API 保留；Settings danger zone 与
   delete unknown/确认策略进入 #180 设计门禁，restore 仍需未来独立后端/产品设计，不能把“软删除”描述成已有可恢复 UI。
 

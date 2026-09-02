@@ -42,10 +42,17 @@ export class ProjectCreateControllerError extends Error {
   override readonly name = "ProjectCreateControllerError";
 }
 
+interface KnownFailureEvidence {
+  readonly operation: FrozenProjectCreateOperation;
+  readonly error: ApiError;
+}
+
 interface EditingProjectCreateState {
   readonly kind: "editing";
   readonly form: ProjectCreateBody;
   readonly error: ProjectCreateInputError | null;
+  /** raw edit 期间仍保留 canonical 失败基线，避免等价 body 换新 identity。 */
+  readonly knownFailure: Readonly<KnownFailureEvidence> | null;
 }
 
 interface SubmittingProjectCreateState {
@@ -148,18 +155,26 @@ function frozenBody(input: unknown): ProjectCreateBody {
   return Object.freeze(result.data);
 }
 
-export function freezeProjectCreateOperation(
-  input: unknown,
-  createKey: () => IdempotencyKey = () => createIdempotencyKey("project.create"),
-  createTraceId: () => string = createUuidV7
+function freezeProjectCreateOperationWithNewIdentity(
+  body: ProjectCreateBody,
+  createKey: () => IdempotencyKey,
+  createTraceId: () => string
 ): FrozenProjectCreateOperation {
   return Object.freeze({
-    body: frozenBody(input),
+    body,
     identity: Object.freeze({
       idempotencyKey: createKey(),
       traceId: createTraceId()
     })
   });
+}
+
+export function freezeProjectCreateOperation(
+  input: unknown,
+  createKey: () => IdempotencyKey = () => createIdempotencyKey("project.create"),
+  createTraceId: () => string = createUuidV7
+): FrozenProjectCreateOperation {
+  return freezeProjectCreateOperationWithNewIdentity(frozenBody(input), createKey, createTraceId);
 }
 
 function classifyFailure(error: unknown): ClassifiedProjectCreateFailure {
@@ -169,6 +184,11 @@ function classifyFailure(error: unknown): ClassifiedProjectCreateFailure {
     }
     if (error.errorCode === "gitea.unavailable") {
       return { kind: "settlement_pending", reason: "retryable_gitea" };
+    }
+    // system.unknown 既可能对应 failed_retryable，也可能对应 failed_final；现有错误封套不暴露该终态。
+    // 客户端因此不能安全地产生新 identity，只能保守复用原 key，让服务端 replay/reclaim 作最终裁决。
+    if (error.errorCode === "system.unknown") {
+      return { kind: "settlement_pending", reason: "network_unknown" };
     }
     if (error.errorCode === "project.title_conflict" || error.errorCode === "template.not_found") {
       return { kind: "known_failure", error };
@@ -201,7 +221,8 @@ export function useProjectCreate(
   const [state, setReactState] = useState<ProjectCreateState>({
     kind: "editing",
     form: DEFAULT_PROJECT_CREATE_FORM,
-    error: null
+    error: null,
+    knownFailure: null
   });
   const stateRef = useRef(state);
   const mountedRef = useRef(true);
@@ -226,7 +247,32 @@ export function useProjectCreate(
         throw new ProjectCreateControllerError("Project create operation 未结算时表单必须保持冻结");
       }
       if (sameForm(current.form, nextForm)) return;
-      publish({ kind: "editing", form: Object.freeze(nextForm), error: null });
+      const knownFailure =
+        current.kind === "known_failure"
+          ? Object.freeze({ operation: current.operation, error: current.error })
+          : current.kind === "editing"
+            ? current.knownFailure
+            : null;
+      const canonicalResult = ProjectCreateFormSchema.safeParse(nextForm);
+      if (
+        knownFailure !== null &&
+        canonicalResult.success &&
+        sameForm(canonicalResult.data, knownFailure.operation.body)
+      ) {
+        publish({
+          kind: "known_failure",
+          form: Object.freeze(nextForm),
+          operation: knownFailure.operation,
+          error: knownFailure.error
+        });
+        return;
+      }
+      publish({
+        kind: "editing",
+        form: Object.freeze(nextForm),
+        error: null,
+        knownFailure
+      });
     },
     [publish]
   );
@@ -294,17 +340,36 @@ export function useProjectCreate(
     }
     if (current.kind === "succeeded") return Promise.resolve(current.project);
 
-    let operation: FrozenProjectCreateOperation;
+    let body: ProjectCreateBody;
     try {
-      operation = freezeProjectCreateOperation(current.form, createKey, createTraceId);
+      body = frozenBody(current.form);
     } catch (error: unknown) {
       const inputError =
         error instanceof ProjectCreateInputError
           ? error
           : new ProjectCreateInputError("项目表单未通过客户端校验。");
-      publish({ kind: "editing", form: current.form, error: inputError });
+      publish({
+        kind: "editing",
+        form: current.form,
+        error: inputError,
+        knownFailure: current.kind === "editing" ? current.knownFailure : null
+      });
       return Promise.resolve(undefined);
     }
+
+    const knownFailure = current.kind === "editing" ? current.knownFailure : null;
+    if (knownFailure !== null && sameForm(body, knownFailure.operation.body)) {
+      publish({
+        kind: "known_failure",
+        form: knownFailure.operation.body,
+        operation: knownFailure.operation,
+        error: knownFailure.error
+      });
+      return Promise.resolve(undefined);
+    }
+
+    // canonical body 与失败基线完成比较后才分配 identity，raw edit 本身不代表新操作。
+    const operation = freezeProjectCreateOperationWithNewIdentity(body, createKey, createTraceId);
     return runAttempt(operation);
   }, [createKey, createTraceId, publish, runAttempt]);
 

@@ -118,7 +118,10 @@ export function createAppQueryClient(runtime = currentQueryClientRuntime()): Que
         retry: shouldRetryQuery
       },
       mutations: {
-        retry: false
+        retry: false,
+        // 默认 online 会把离线 mutation 暂停并在重连后自动执行，越过 feature owner 的显式继续门禁。
+        // always 只表示立即调用 mutationFn；失败仍由 retry:false 与 feature settlement 状态机收敛。
+        networkMode: "always"
       }
     }
   });

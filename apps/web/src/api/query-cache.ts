@@ -8,16 +8,18 @@ import type { QueryClient } from "@tanstack/react-query";
 
 import { qk } from "./query-keys.ts";
 
+const PROPAGATE_REFETCH_ERROR = { throwOnError: true } as const;
+
 export async function invalidateProjectList(queryClient: QueryClient): Promise<void> {
-  await queryClient.invalidateQueries({ queryKey: qk.projects(), exact: true });
+  await queryClient.invalidateQueries({ queryKey: qk.projects(), exact: true }, PROPAGATE_REFETCH_ERROR);
 }
 
 export async function invalidateRuleLists(queryClient: QueryClient, projectId: string): Promise<void> {
-  await queryClient.invalidateQueries({ queryKey: qk.rulesRoot(projectId) });
+  await queryClient.invalidateQueries({ queryKey: qk.rulesRoot(projectId) }, PROPAGATE_REFETCH_ERROR);
 }
 
 export async function invalidateChapterDetails(queryClient: QueryClient, chapterId: string): Promise<void> {
-  await queryClient.invalidateQueries({ queryKey: qk.chapterRoot(chapterId) });
+  await queryClient.invalidateQueries({ queryKey: qk.chapterRoot(chapterId) }, PROPAGATE_REFETCH_ERROR);
 }
 
 export async function invalidateChapterVersionList(
@@ -25,7 +27,10 @@ export async function invalidateChapterVersionList(
   chapterId: string
 ): Promise<void> {
   // exact 防止 list refresh 把 immutable sha content 一并标 stale。
-  await queryClient.invalidateQueries({ queryKey: qk.chapterVersions(chapterId), exact: true });
+  await queryClient.invalidateQueries(
+    { queryKey: qk.chapterVersions(chapterId), exact: true },
+    PROPAGATE_REFETCH_ERROR
+  );
 }
 
 export function removeChapterDraft(queryClient: QueryClient, chapterId: string): void {
@@ -34,5 +39,8 @@ export function removeChapterDraft(queryClient: QueryClient, chapterId: string):
 
 export async function invalidateChapterDraft(queryClient: QueryClient, chapterId: string): Promise<void> {
   // revert 只标 stale/refetch，不能像 discard/publish 一样提前清掉 L2 正文。
-  await queryClient.invalidateQueries({ queryKey: qk.chapterDraft(chapterId), exact: true });
+  await queryClient.invalidateQueries(
+    { queryKey: qk.chapterDraft(chapterId), exact: true },
+    PROPAGATE_REFETCH_ERROR
+  );
 }

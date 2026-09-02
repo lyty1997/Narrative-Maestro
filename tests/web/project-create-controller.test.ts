@@ -6,6 +6,7 @@
  * 文件摘要：验证 Project create controller 的冻结身份、结果未知对账、表单门禁与零 optimistic 写入。
  */
 
+import { onlineManager } from "@tanstack/query-core";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { createElement, type PropsWithChildren, type ReactElement } from "react";
@@ -169,7 +170,7 @@ describe("useProjectCreate", () => {
       project: { id: PROJECT_ID }
     });
     expect(invalidate).toHaveBeenCalledTimes(1);
-    expect(invalidate).toHaveBeenCalledWith({ queryKey: qk.projects(), exact: true });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: qk.projects(), exact: true }, { throwOnError: true });
     expect(client.getQueryData(qk.projects())).toBe(existingList);
     view.unmount();
   });
@@ -177,7 +178,8 @@ describe("useProjectCreate", () => {
   it.each([
     ["network unknown", new TypeError("connection lost"), "network_unknown"],
     ["processing", apiError("request.idempotency_in_progress"), "processing"],
-    ["retryable Gitea", apiError("gitea.unavailable"), "retryable_gitea"]
+    ["retryable Gitea", apiError("gitea.unavailable"), "retryable_gitea"],
+    ["system unknown", apiError("system.unknown"), "network_unknown"]
   ] as const)("%s 只能 same-key/same-body 继续", async (_label, firstError, reason) => {
     const retry = deferred<Readonly<ProjectResource>>();
     const execute = vi
@@ -244,7 +246,7 @@ describe("useProjectCreate", () => {
   it.each([
     ["project.title_conflict", "title"],
     ["template.not_found", "template"]
-  ] as const)("%s 保留表单，只有编辑后才用新 key", async (errorCode, editedField) => {
+  ] as const)("%s 保留表单，只有 canonical body 真实变化后才用新 key", async (errorCode, editedField) => {
     const execute = vi
       .fn<ExecuteProjectCreate>()
       .mockRejectedValueOnce(apiError(errorCode))
@@ -293,6 +295,134 @@ describe("useProjectCreate", () => {
     expect(secondIdentity).toEqual({ idempotencyKey: KEY_2, traceId: TRACE_ID_2 });
     expect(secondIdentity?.idempotencyKey).not.toBe(firstIdentity?.idempotencyKey);
     expect(view.result.current.state).toMatchObject({ kind: "succeeded", project: { id: PROJECT_ID } });
+    view.unmount();
+  });
+
+  it.each([
+    [
+      "trim 后等价的 raw edit",
+      (controller: ReturnType<typeof useProjectCreate>) => {
+        controller.setTitle("  长夜将明  ");
+      }
+    ],
+    [
+      "字段改动后还原",
+      (controller: ReturnType<typeof useProjectCreate>) => {
+        controller.setGuidanceLevel("autonomous");
+        controller.setGuidanceLevel("balanced");
+      }
+    ]
+  ] as const)("已知失败后的%s不能绕过 canonical true-change 门禁", async (_label, edit) => {
+    const execute = vi.fn<ExecuteProjectCreate>().mockRejectedValue(apiError("project.title_conflict"));
+    const createKey = vi.fn(sequentialFactory<IdempotencyKey>([KEY_1, KEY_2]));
+    const createTraceId = vi.fn(sequentialFactory([TRACE_ID_1, TRACE_ID_2]));
+    const client = createTestQueryClient();
+    const view = renderHook(() => useProjectCreate({ execute, createKey, createTraceId }), {
+      wrapper: wrapperFor(client)
+    });
+
+    act(() => {
+      view.result.current.setTitle("长夜将明");
+    });
+    await act(async () => {
+      await view.result.current.submit();
+    });
+    if (view.result.current.state.kind !== "known_failure") {
+      throw new Error("首次 project.title_conflict 必须进入 known_failure");
+    }
+    const failedOperation = view.result.current.state.operation;
+
+    act(() => {
+      edit(view.result.current);
+    });
+    expect(view.result.current.state.kind).toBe("known_failure");
+    await act(async () => {
+      await view.result.current.submit();
+    });
+
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(createKey).toHaveBeenCalledTimes(1);
+    expect(createTraceId).toHaveBeenCalledTimes(1);
+    expect(view.result.current.state).toMatchObject({
+      kind: "known_failure",
+      form: { guidance_level: "balanced" },
+      error: { errorCode: "project.title_conflict" }
+    });
+    expect(view.result.current.state.operation).toBe(failedOperation);
+    expect(view.result.current.state.operation.body).toEqual({
+      title: "长夜将明",
+      template_id: "xuanhuan",
+      guidance_level: "balanced",
+      auto_advance: false
+    });
+    view.unmount();
+  });
+
+  it("离线提交立即结算，unmount 后重连不会恢复旧 mutation", async () => {
+    const execute = vi.fn<ExecuteProjectCreate>().mockRejectedValue(new TypeError("offline"));
+    const client = createTestQueryClient();
+    const view = renderHook(
+      () =>
+        useProjectCreate({
+          execute,
+          createKey: () => KEY_1,
+          createTraceId: () => TRACE_ID_1
+        }),
+      { wrapper: wrapperFor(client) }
+    );
+
+    onlineManager.setOnline(false);
+    try {
+      act(() => {
+        view.result.current.setTitle("长夜将明");
+      });
+      await act(async () => {
+        await view.result.current.submit();
+      });
+
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(view.result.current.state).toMatchObject({
+        kind: "settlement_pending",
+        reason: "network_unknown"
+      });
+      view.unmount();
+
+      onlineManager.setOnline(true);
+      await Promise.resolve();
+      expect(execute).toHaveBeenCalledTimes(1);
+    } finally {
+      onlineManager.setOnline(true);
+    }
+  });
+
+  it("create 已成功时单独暴露列表刷新失败", async () => {
+    const refreshError = new Error("project list refetch failed");
+    const execute = vi.fn<ExecuteProjectCreate>().mockResolvedValue(projectResource());
+    const invalidateList = vi.fn().mockRejectedValue(refreshError);
+    const client = createTestQueryClient();
+    const view = renderHook(
+      () =>
+        useProjectCreate({
+          execute,
+          createKey: () => KEY_1,
+          createTraceId: () => TRACE_ID_1,
+          invalidateList
+        }),
+      { wrapper: wrapperFor(client) }
+    );
+
+    act(() => {
+      view.result.current.setTitle("长夜将明");
+    });
+    await act(async () => {
+      await view.result.current.submit();
+    });
+
+    expect(view.result.current.state).toMatchObject({
+      kind: "succeeded",
+      project: { id: PROJECT_ID },
+      refreshError
+    });
     view.unmount();
   });
 

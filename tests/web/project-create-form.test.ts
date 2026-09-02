@@ -149,6 +149,11 @@ describe("CreateProjectForm", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("018f0000…0021");
     expect(screen.getByRole("button", { name: "请修改后再创建" })).toBeDisabled();
 
+    await user.type(title, " ");
+    expect(title).toHaveValue("长夜将明 ");
+    expect(screen.getByRole("alert")).toHaveTextContent("project.title_conflict");
+    expect(screen.getByRole("button", { name: "请修改后再创建" })).toBeDisabled();
+
     await user.type(title, "·新");
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "创建项目" })).toBeEnabled();
