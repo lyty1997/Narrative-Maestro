@@ -7,6 +7,7 @@
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { rm } from "node:fs/promises";
 import {
   createServer,
@@ -52,7 +53,6 @@ const navigation = vi.hoisted(() => {
   });
   return { state, push, replace, router: { push, replace } };
 });
-
 vi.mock("../../apps/web/src/api/navigation.ts", () => ({
   useAppPathname: () => navigation.state.pathname,
   useAppRouter: () => navigation.router
@@ -63,6 +63,7 @@ const REQUEST_ID = "018f0000-0000-7000-8000-000000000012";
 const IDEMPOTENCY_KEY = "chapter.generate:018f0000-0000-7000-8000-000000000013";
 const PROJECT_ID = "018f0000-0000-7000-8000-000000000014";
 const PROJECT_TITLE = "长夜将明";
+const PROJECT_UPDATED_AT = "2026-09-01T16:30:00.000Z";
 const NEXT_READY_MARKER = "narrative-maestro-next-ready-v1";
 const NEXT_READY_TIMEOUT_MS = 30_000;
 const NEXT_READY_PROBE_TIMEOUT_MS = 1_000;
@@ -86,8 +87,7 @@ interface FixtureState {
   loginRequests: number;
   createdProject: boolean;
   pendingProjectCreateResponse: ServerResponse | undefined;
-  projectCreateResponseSettled: Promise<void> | undefined;
-  completeProjectCreate: () => void;
+  completeProjectCreate: () => Promise<void>;
   durable: boolean;
   readonly timers: Set<NodeJS.Timeout>;
   readonly durableSettled: Promise<void>;
@@ -120,8 +120,8 @@ function projectResource(): Readonly<Record<string, unknown>> {
     style_config: {},
     monthly_cost_limit_microunits: 30_000_000,
     currency: "CNY",
-    created_at: "2026-09-02T00:00:00.000Z",
-    updated_at: "2026-09-02T00:00:00.000Z"
+    created_at: PROJECT_UPDATED_AT,
+    updated_at: PROJECT_UPDATED_AT
   };
 }
 
@@ -133,7 +133,7 @@ function projectListEnvelope(state: FixtureState): string {
             id: PROJECT_ID,
             title: PROJECT_TITLE,
             status: "INSPIRATION",
-            updated_at: "2026-09-02T00:00:00.000Z"
+            updated_at: PROJECT_UPDATED_AT
           }
         ]
       : [],
@@ -149,6 +149,68 @@ function collectRequest(request: IncomingMessage, onComplete: (body: string) => 
   });
   request.on("end", () => {
     onComplete(Buffer.concat(chunks).toString("utf8"));
+  });
+}
+
+function responseHasSettled(response: ServerResponse): boolean {
+  return response.closed || response.writableFinished;
+}
+
+function responseCanWrite(response: ServerResponse): boolean {
+  return !response.destroyed && !response.closed && !response.writableEnded;
+}
+
+function responseOperationError(reason: unknown): Error {
+  return reason instanceof Error ? reason : new Error("Deferred response operation 失败", { cause: reason });
+}
+
+function sendFixtureResponse(response: ServerResponse, statusCode: number, body: string): Promise<void> {
+  if (responseHasSettled(response)) return Promise.resolve();
+  return new Promise<void>((resolvePromise, reject) => {
+    let settled = false;
+    let failure: Error | undefined;
+    const removeListeners = (): void => {
+      response.off("finish", onFinish);
+      response.off("close", onClose);
+      response.off("error", onError);
+    };
+    const settle = (): void => {
+      if (settled) return;
+      settled = true;
+      removeListeners();
+      if (failure === undefined) resolvePromise();
+      else reject(failure);
+    };
+    const onFinish = (): void => {
+      settle();
+    };
+    const onClose = (): void => {
+      settle();
+    };
+    const onError = (reason: unknown): void => {
+      failure ??= responseOperationError(reason);
+      if (responseHasSettled(response)) settle();
+    };
+
+    response.once("finish", onFinish);
+    response.once("close", onClose);
+    response.once("error", onError);
+    // close/finish 可能发生在首次检查与 listener 注册之间，终态快照必须复检。
+    if (responseHasSettled(response)) {
+      settle();
+      return;
+    }
+    // destroyed 只表示不能继续写；真正 settlement 仍等待后续 close。
+    if (!responseCanWrite(response)) return;
+
+    try {
+      response.writeHead(statusCode, { "content-type": "application/json" });
+      response.end(body);
+    } catch (reason: unknown) {
+      failure = responseOperationError(reason);
+      if (!response.destroyed) response.destroy();
+      if (responseHasSettled(response)) settle();
+    }
   });
 }
 
@@ -169,26 +231,12 @@ function createFixtureState(): FixtureState {
     loginRequests: 0,
     createdProject: false,
     pendingProjectCreateResponse: undefined,
-    projectCreateResponseSettled: undefined,
     completeProjectCreate: () => {
       const response = state.pendingProjectCreateResponse;
-      if (response === undefined) return;
+      if (response === undefined) return Promise.resolve();
       state.pendingProjectCreateResponse = undefined;
       state.createdProject = true;
-      state.projectCreateResponseSettled = new Promise<void>((resolvePromise) => {
-        let settled = false;
-        const settle = (): void => {
-          if (settled) return;
-          settled = true;
-          response.off("finish", settle);
-          response.off("close", settle);
-          resolvePromise();
-        };
-        response.once("finish", settle);
-        response.once("close", settle);
-      });
-      response.writeHead(201, { "content-type": "application/json" });
-      response.end(jsonEnvelope(projectResource()));
+      return sendFixtureResponse(response, 201, jsonEnvelope(projectResource()));
     },
     durable: false,
     timers: new Set<NodeJS.Timeout>(),
@@ -322,9 +370,14 @@ function createUpstreamFixture(state: FixtureState): Server {
         );
         return;
       }
+      const duplicateCreate =
+        state.pendingProjectCreateResponse !== undefined || state.projectCreateRequests.length > 0;
+      // response 一进入 deferred route 就登记；不能等 request body end 后才暴露给 teardown。
+      if (!duplicateCreate) state.pendingProjectCreateResponse = response;
       collectRequest(request, (body) => {
         state.projectCreateRequests.push({ method: request.method, headers: request.headers, body });
-        if (state.projectCreateRequests.length > 1 || state.pendingProjectCreateResponse !== undefined) {
+        if (duplicateCreate) {
+          if (!responseCanWrite(response)) return;
           response.writeHead(409, { "content-type": "application/json" });
           response.end(
             JSON.stringify({
@@ -334,9 +387,7 @@ function createUpstreamFixture(state: FixtureState): Server {
               trace_id: TRACE_ID
             })
           );
-          return;
         }
-        state.pendingProjectCreateResponse = response;
       });
       return;
     }
@@ -797,6 +848,117 @@ async function cleanupNetworkResources(
   if (failures.length > 0) throw new AggregateError(failures, message);
 }
 
+class ServerResponseDouble extends EventEmitter {
+  closed: boolean;
+  destroyed: boolean;
+  writableEnded: boolean;
+  writableFinished: boolean;
+  readonly writeHead: ReturnType<typeof vi.fn>;
+  readonly end: ReturnType<typeof vi.fn>;
+  readonly destroy: ReturnType<typeof vi.fn>;
+
+  constructor(
+    initial: Readonly<{
+      closed?: boolean;
+      destroyed?: boolean;
+      writableFinished?: boolean;
+      writeError?: Error;
+    }> = {}
+  ) {
+    super();
+    this.closed = initial.closed ?? false;
+    this.destroyed = initial.destroyed ?? false;
+    this.writableEnded = initial.writableFinished ?? false;
+    this.writableFinished = initial.writableFinished ?? false;
+    this.writeHead = vi.fn(() => {
+      if (initial.writeError !== undefined) throw initial.writeError;
+    });
+    this.end = vi.fn(() => {
+      this.writableEnded = true;
+      queueMicrotask(() => {
+        this.writableFinished = true;
+        this.emit("finish");
+      });
+    });
+    this.destroy = vi.fn(() => {
+      if (this.destroyed) return;
+      this.destroyed = true;
+      queueMicrotask(() => {
+        this.closed = true;
+        this.emit("close");
+      });
+    });
+    if (this.destroyed && !this.closed && !this.writableFinished) {
+      queueMicrotask(() => {
+        this.closed = true;
+        this.emit("close");
+      });
+    }
+  }
+
+  asServerResponse(): ServerResponse {
+    return this as unknown as ServerResponse;
+  }
+}
+
+async function settleWithin(operation: Promise<void>, timeoutMs = 250): Promise<void> {
+  let timeout: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      operation,
+      new Promise<never>((_resolvePromise, reject) => {
+        timeout = setTimeout(() => {
+          reject(new Error(`fixture operation 未在 ${String(timeoutMs)}ms 内结算`));
+        }, timeoutMs);
+      })
+    ]);
+  } finally {
+    if (timeout !== undefined) clearTimeout(timeout);
+  }
+}
+
+describe("Deferred Project create response settlement", () => {
+  it.each([
+    ["closed", { closed: true }],
+    ["destroyed-before-close", { destroyed: true }],
+    ["writableFinished", { writableFinished: true }]
+  ] as const)("response 已 %s 时立即或在 close 后结算且不重复写入", async (_state, initial) => {
+    const response = new ServerResponseDouble(initial);
+
+    await settleWithin(sendFixtureResponse(response.asServerResponse(), 201, "{}"));
+
+    expect(response.writeHead).not.toHaveBeenCalled();
+    expect(response.end).not.toHaveBeenCalled();
+  });
+
+  it("close 早于 complete 时也立即结算", async () => {
+    const response = new ServerResponseDouble();
+    const state = createFixtureState();
+    state.pendingProjectCreateResponse = response.asServerResponse();
+    response.destroyed = true;
+    response.closed = true;
+    response.emit("close");
+
+    await settleWithin(state.completeProjectCreate());
+
+    expect(state.createdProject).toBe(true);
+    expect(state.pendingProjectCreateResponse).toBeUndefined();
+    expect(response.writeHead).not.toHaveBeenCalled();
+    expect(response.end).not.toHaveBeenCalled();
+  });
+
+  it("writeHead 同步异常进入可等待 operation，并等待异步 close", async () => {
+    const response = new ServerResponseDouble({ writeError: new Error("fixture write failed") });
+
+    await expect(settleWithin(sendFixtureResponse(response.asServerResponse(), 201, "{}"))).rejects.toThrow(
+      "fixture write failed"
+    );
+
+    expect(response.destroy).toHaveBeenCalledTimes(1);
+    expect(response.closed).toBe(true);
+  });
+});
+
 describe("Next.js real rewrite", () => {
   it("透明传递 login cookie、CSRF/JSON/error 与渐进 SSE；abort 后 durable 终态仍可 refetch", async () => {
     const state = createFixtureState();
@@ -1011,7 +1173,7 @@ describe("Next.js real rewrite", () => {
       expect(createRequest.headers["idempotency-key"]).toMatch(/^project\.create:[0-9a-f-]{36}$/u);
 
       await act(async () => {
-        state.completeProjectCreate();
+        await state.completeProjectCreate();
         await Promise.resolve();
       });
       const exactWorkspacePath = `/projects/${PROJECT_ID}/inspiration`;
@@ -1043,6 +1205,10 @@ describe("Next.js real rewrite", () => {
         "href",
         exactWorkspacePath
       );
+      expect(within(projectList).getByText("更新于 2026.09.02")).toHaveAttribute(
+        "dateTime",
+        PROJECT_UPDATED_AT
+      );
       expect(screen.queryByLabelText(/成本|模型|风格|状态筛选/iu)).not.toBeInTheDocument();
       expect(screen.queryByText(/删除项目|恢复项目|Settings/iu)).not.toBeInTheDocument();
       expect(relativeRequests.length).toBeGreaterThan(0);
@@ -1052,9 +1218,14 @@ describe("Next.js real rewrite", () => {
     }
 
     const cleanupFailures: unknown[] = [];
-    state.completeProjectCreate();
     try {
-      await state.projectCreateResponseSettled;
+      view?.unmount();
+      view = undefined;
+    } catch (error: unknown) {
+      cleanupFailures.push(error);
+    }
+    try {
+      await settleWithin(state.completeProjectCreate(), 1_000);
       await Promise.resolve();
     } catch (error: unknown) {
       cleanupFailures.push(error);

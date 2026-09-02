@@ -549,6 +549,9 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
 
 - 项目列表只使用 `qk.projects()` 与 fixed `PROJECT_LIST_PAGE_SIZE=20` 的 infinite query；cursor 只走 pageParam，
   `initialPageParam=null`，next_cursor 原样传回。M1 不提供 status/page-size filter、虚拟列表或 tenant key；只显示“加载更多”。
+- Project `updated_at` 是绝对时间戳；项目卡的日历日期必须显式按当前 authenticated session 的
+  `auth/me.user.timezone`（IANA）投影，不得截取 ISO wire 前缀或依赖浏览器 / SSR 宿主默认时区。`time[dateTime]` 保留原始 ISO instant。
+  历史脏 timezone 无法构造 formatter 时回退 `users.timezone` 的既有默认值 `Asia/Shanghai`，但不得改写 wire timestamp。
 - 创建项目表单只含 `title`、五个 shared `template_id`、`guidance_level`、`auto_advance`。M1 不发送
   `model_preferences/style_config`（不属于 `ProjectCreateRequest`）或 `monthly_cost_limit_microunits`（省略并使用服务端默认）；
   完整设置与成本入口由 #180 后续设计。普通 M1 项目的 `auto_advance` 仍不替代 Director 显式阶段推进。

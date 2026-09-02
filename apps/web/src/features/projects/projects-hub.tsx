@@ -12,11 +12,14 @@ import { useCallback, useEffect, useRef } from "react";
 import { useAppRouter } from "../../api/navigation.ts";
 import { presentProjectStatus } from "../../api/statuses.ts";
 import { AppState } from "../../ui/app-state.tsx";
+import { useAuthSession } from "../auth/provider.tsx";
 import { CreateProjectForm } from "./create-project-form.tsx";
 import type { ProjectListItem } from "./api.ts";
 import { useProjectCreate, type ProjectCreateController } from "./use-project-create.ts";
 import { useProjectList } from "./use-project-list.ts";
 import styles from "./projects-hub.module.css";
+
+const DEFAULT_TIME_ZONE = "Asia/Shanghai";
 
 export interface ProjectsHubListState {
   readonly projects: readonly ProjectListItem[];
@@ -35,6 +38,7 @@ export interface ProjectsHubViewProps {
   readonly accountAction?: React.ReactNode;
   readonly createController: ProjectCreateController;
   readonly list: ProjectsHubListState;
+  readonly timeZone: string;
 }
 
 export interface ProjectCreateNavigationProps {
@@ -67,11 +71,39 @@ function observe(operation: Promise<unknown>): void {
   void operation.catch(() => undefined);
 }
 
-function formatUpdatedAt(isoDate: string): string {
-  return isoDate.slice(0, 10).replaceAll("-", ".");
+function formatUpdatedAt(isoDate: string, timeZone: string): string {
+  const options: Intl.DateTimeFormatOptions = {
+    day: "2-digit",
+    month: "2-digit",
+    timeZone,
+    year: "numeric"
+  };
+  let formatter: Intl.DateTimeFormat;
+  try {
+    formatter = new Intl.DateTimeFormat("en-US", options);
+  } catch (error: unknown) {
+    if (!(error instanceof RangeError)) {
+      throw error instanceof Error
+        ? error
+        : new Error("Project timezone formatter 初始化失败", { cause: error });
+    }
+    formatter = new Intl.DateTimeFormat("en-US", { ...options, timeZone: DEFAULT_TIME_ZONE });
+  }
+  const parts = formatter.formatToParts(new Date(isoDate));
+  const calendar = new Map(parts.map((part) => [part.type, part.value]));
+  const year = calendar.get("year");
+  const month = calendar.get("month");
+  const day = calendar.get("day");
+  if (year === undefined || month === undefined || day === undefined) {
+    throw new Error("Project updated_at 无法投影为会话日历日期");
+  }
+  return `${year}.${month}.${day}`;
 }
 
-function ProjectCard({ project }: Readonly<{ project: ProjectListItem }>): React.ReactElement {
+function ProjectCard({
+  project,
+  timeZone
+}: Readonly<{ project: ProjectListItem; timeZone: string }>): React.ReactElement {
   const status = presentProjectStatus(project.status);
   return (
     <li className={styles["projectItem"]}>
@@ -87,7 +119,7 @@ function ProjectCard({ project }: Readonly<{ project: ProjectListItem }>): React
               {status.label}
             </span>
             <time className={styles["projectTime"]} dateTime={project.updated_at}>
-              更新于 {formatUpdatedAt(project.updated_at)}
+              更新于 {formatUpdatedAt(project.updated_at, timeZone)}
             </time>
           </span>
           <strong className={styles["projectTitle"]}>{project.title}</strong>
@@ -102,10 +134,12 @@ function ProjectCard({ project }: Readonly<{ project: ProjectListItem }>): React
 
 function ProjectListRegion({
   list,
-  onCreateRequested
+  onCreateRequested,
+  timeZone
 }: Readonly<{
   list: ProjectsHubListState;
   onCreateRequested: () => void;
+  timeZone: string;
 }>): React.ReactNode {
   if (list.isPending) {
     return (
@@ -169,7 +203,7 @@ function ProjectListRegion({
     <>
       <ul className={styles["projectList"]} aria-label="项目列表">
         {list.projects.map((project) => (
-          <ProjectCard key={project.id} project={project} />
+          <ProjectCard key={project.id} project={project} timeZone={timeZone} />
         ))}
       </ul>
 
@@ -217,7 +251,8 @@ function ProjectListRegion({
 export function ProjectsHubView({
   accountAction,
   createController,
-  list
+  list,
+  timeZone
 }: Readonly<ProjectsHubViewProps>): React.ReactElement {
   const createPanelRef = useRef<HTMLElement>(null);
   const focusCreatePanel = (): void => {
@@ -257,7 +292,7 @@ export function ProjectsHubView({
             )}
           </div>
           <div className={styles["listBody"]}>
-            <ProjectListRegion list={list} onCreateRequested={focusCreatePanel} />
+            <ProjectListRegion list={list} onCreateRequested={focusCreatePanel} timeZone={timeZone} />
           </div>
         </section>
 
@@ -279,9 +314,10 @@ export function ProjectsHubView({
   );
 }
 
-export function ProjectsHub({
-  accountAction
-}: Readonly<{ accountAction?: React.ReactNode }>): React.ReactElement {
+function AuthenticatedProjectsHub({
+  accountAction,
+  timeZone
+}: Readonly<{ accountAction?: React.ReactNode; timeZone: string }>): React.ReactElement {
   const router = useAppRouter();
   const listQuery = useProjectList();
   const createController = useProjectCreate();
@@ -308,7 +344,24 @@ export function ProjectsHub({
   return (
     <>
       <ProjectCreateNavigation controller={createController} navigate={navigate} />
-      <ProjectsHubView accountAction={accountAction} createController={createController} list={list} />
+      <ProjectsHubView
+        accountAction={accountAction}
+        createController={createController}
+        list={list}
+        timeZone={timeZone}
+      />
     </>
+  );
+}
+
+export function ProjectsHub({
+  accountAction
+}: Readonly<{ accountAction?: React.ReactNode }>): React.ReactElement {
+  const auth = useAuthSession();
+  if (auth.state.kind !== "authenticated") {
+    throw new Error("ProjectsHub 只能在 authenticated AuthGate 内渲染");
+  }
+  return (
+    <AuthenticatedProjectsHub accountAction={accountAction} timeZone={auth.state.session.user.timezone} />
   );
 }

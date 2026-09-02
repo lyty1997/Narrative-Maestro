@@ -6,7 +6,7 @@
  * 文件摘要：验证 Projects Hub 页面装配、保守列表状态与精确成功项目导航。
  */
 
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import { userEvent } from "@testing-library/user-event";
 import { createElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -31,17 +31,19 @@ const REQUEST_ID = "018f0000-0000-7000-8000-000000000031";
 const TRACE_ID = "018f0000-0000-7000-8000-000000000032";
 const PROJECT_ID = "018f0000-0000-7000-8000-000000000033";
 const CREATE_KEY = parseIdempotencyKey("project.create:018f0000-0000-7000-8000-000000000035");
+const SESSION_TIME_ZONE = "Asia/Shanghai";
 
 function project(
   id: string = PROJECT_ID,
   title = "长夜将明",
-  status: ProjectListItem["status"] = "INSPIRATION"
+  status: ProjectListItem["status"] = "INSPIRATION",
+  updatedAt = "2026-09-01T08:30:00.000Z"
 ): ProjectListItem {
   return {
     id,
     title,
     status,
-    updated_at: "2026-09-01T08:30:00.000Z"
+    updated_at: updatedAt
   };
 }
 
@@ -110,7 +112,8 @@ describe("ProjectsHubView", () => {
     render(
       createElement(ProjectsHubView, {
         createController: editingController(),
-        list: listState({ isPending: true })
+        list: listState({ isPending: true }),
+        timeZone: SESSION_TIME_ZONE
       })
     );
 
@@ -126,7 +129,8 @@ describe("ProjectsHubView", () => {
     render(
       createElement(ProjectsHubView, {
         createController: editingController(),
-        list: listState()
+        list: listState(),
+        timeZone: SESSION_TIME_ZONE
       })
     );
 
@@ -150,7 +154,8 @@ describe("ProjectsHubView", () => {
       createElement(ProjectsHubView, {
         accountAction: createElement("button", { type: "button" }, "退出登录"),
         createController: editingController(),
-        list: listState({ error, isError: true, retry })
+        list: listState({ error, isError: true, retry }),
+        timeZone: SESSION_TIME_ZONE
       })
     );
 
@@ -176,7 +181,8 @@ describe("ProjectsHubView", () => {
           projects: [project(), project(secondProjectId, "旧城新雨", "WRITING")],
           hasNextPage: true,
           loadMore
-        })
+        }),
+        timeZone: SESSION_TIME_ZONE
       })
     );
 
@@ -191,10 +197,51 @@ describe("ProjectsHubView", () => {
       "href",
       `/projects/${secondProjectId}/inspiration`
     );
+    expect(screen.getAllByText("更新于 2026.09.01")).toHaveLength(2);
 
     await user.click(screen.getByRole("button", { name: "加载更多" }));
     expect(loadMore).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole("button", { name: /删除|恢复/iu })).not.toBeInTheDocument();
+  });
+
+  it("把不同 offset 的同一 instant 按会话 IANA timezone 投影，并保留原始 dateTime", () => {
+    const sameInstantInUtc = "2026-08-31T16:30:00.000Z";
+    const sameInstantWithOffset = "2026-09-01T00:30:00.000+08:00";
+    const secondProjectId = "018f0000-0000-7000-8000-000000000034";
+    const projects = [
+      project(PROJECT_ID, "UTC 表示", "INSPIRATION", sameInstantInUtc),
+      project(secondProjectId, "Offset 表示", "WRITING", sameInstantWithOffset)
+    ];
+    const view = render(
+      createElement(ProjectsHubView, {
+        createController: editingController(),
+        list: listState({ projects }),
+        timeZone: "Asia/Shanghai"
+      })
+    );
+
+    expect(screen.getAllByText("更新于 2026.09.01")).toHaveLength(2);
+    expect(
+      within(screen.getByRole("link", { name: "进入项目：UTC 表示" })).getByText("更新于 2026.09.01")
+    ).toHaveAttribute("dateTime", sameInstantInUtc);
+
+    view.rerender(
+      createElement(ProjectsHubView, {
+        createController: editingController(),
+        list: listState({ projects }),
+        timeZone: "America/New_York"
+      })
+    );
+    expect(screen.getAllByText("更新于 2026.08.31")).toHaveLength(2);
+
+    view.rerender(
+      createElement(ProjectsHubView, {
+        createController: editingController(),
+        list: listState({ projects }),
+        timeZone: "invalid/session-timezone"
+      })
+    );
+    expect(screen.getAllByText("更新于 2026.09.01")).toHaveLength(2);
   });
 
   it("下一页失败保留已加载项目，并把重试交还同一个 loadMore owner", async () => {
@@ -210,7 +257,8 @@ describe("ProjectsHubView", () => {
           isFetchNextPageError: true,
           hasNextPage: true,
           loadMore
-        })
+        }),
+        timeZone: SESSION_TIME_ZONE
       })
     );
 

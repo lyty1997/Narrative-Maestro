@@ -5360,3 +5360,27 @@ production Next config 完全保持原路径。真实 rewrite/config + Hub/Auth/
 docs/NUL/Prettier/TypeScript/ESLint 全部通过。Web production build 通过并注册 `/projects`；所有 rewrite-test distDir、子进程、socket、
 timer 与测试全局均已清理。页面布局未改变，沿用上一条记录的 Chromium 1440×900 与真 390px actual-render 证据。本轮未
 commit/push，未改远端 Issue 状态。
+
+### 2026-09-02 | #161 验收 review：Project 日期时区与 rewrite response settlement 根因收口
+
+**真实性、历史与根因**：两条 review 均成立。Project 卡片由 `872a6b7` 首次引入，直接截取 ISO 前十位会把 wire 的 UTC / 原 offset
+日历字段冒充用户日历；现有 `08:30Z/00:00Z` fixture 都避开日界。精确代码未反复修，但与 `252cd26` 已修过的 `period_month` UTC
+错桶属于同一概念复发。deferred Project response 由 `d371840` 首次引入，`finish/close` listener 注册前若连接已关闭，事件不会重放，
+Promise 永不结算；`writeHead/end` 同步异常还会越过 cleanup。该位置同样未反复修，但属于既有 `WEB-05` Response lifecycle 的
+lost-wakeup 问题族。
+
+**根因级修复与范围**：Projects Hub 从 authenticated `auth/me.user.timezone` 显式向 view/list/card 传递 IANA timezone，并用
+`Intl.DateTimeFormat(...).formatToParts()` 投影稳定 `YYYY.MM.DD`；原始 instant 继续保留在 `time[dateTime]`，历史脏 timezone 仅回退
+数据库既有默认 `Asia/Shanghai`。外层先完成 auth admission，只有 authenticated 内层才建立 Project query/create hooks。fixture 在
+deferred route 入口、request body I/O 前登记 response；单一 `sendFixtureResponse` operation 区分“destroyed/不可再写”与
+“closed/writableFinished/已结算”，使用“终态快照 → 订阅 finish/close/error → 复检”，发送异常先 destroy、再等待异步 close；cleanup
+先卸载 UI 停止 admission，再用 1 秒 watchdog 有界等待且继续聚合后续清理。前端真相源、`WEB-05` 与新增 `WEB-13` 已同步。未改公开 API、DTO、产品状态机、数据
+模型或错误码；未引入 Phase 2 全局 i18n/formatter、收紧 Auth schema、修改生产 HTTP 或建设通用多响应 fixture 状态机，这些均判为
+不必要范围膨胀。
+
+**反例与验证**：Hub suite 7/7 覆盖同一 instant 的 `Z/+08:00`、`Asia/Shanghai` / `America/New_York` 正负跨日、脏 timezone fallback 与
+原始 `dateTime`；response settlement 5 项覆盖 `closed`、`destroyed-before-close`、`writableFinished`、close 早于 complete 及
+`writeHead` 异常后异步 close。真实 Next rewrite suite 在授权环境 7/7，通过 `16:30Z + auth/me Asia/Shanghai → 次日` 证明 session
+wiring，并完成 React/Next/upstream teardown；首次沙箱运行只命中已知 `listen EPERM`，未进入业务。完整 `pnpm verify` 在授权环境
+无跳项全绿：85 files passed、1 skipped，952 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint 全部通过。本轮未
+commit/push，未改远端 Issue 状态。Next 16.3.2 production build 通过，route table 保持 `/projects`。
