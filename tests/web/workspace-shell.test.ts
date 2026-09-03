@@ -6,6 +6,8 @@
  * 文件摘要：验证 WorkspaceShell 的 URL/阶段分层、固定导航与 Project 准入失败状态。
  */
 
+import { readFileSync } from "node:fs";
+
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import { userEvent } from "@testing-library/user-event";
 import { createElement } from "react";
@@ -328,25 +330,57 @@ describe("WorkspaceProjectBoundary", () => {
     sidebarCollapsed: false,
     onToggleSidebar: () => undefined,
     onBackToProjects: () => undefined,
+    accountAction: createElement("button", { type: "button" }, "账户动作"),
     children: createElement(ProjectContextProbe)
   } as const;
 
-  it("loading 与 404/401/error 都 fail closed，不挂 nav 或 child", async () => {
+  it("loading 保留惰性工作台 frame，但不发布 Project context、导航动作或业务 child", () => {
+    const view = render(
+      createElement(WorkspaceProjectBoundary, {
+        ...baseProps,
+        sidebarCollapsed: true,
+        query: querySnapshot({ project: null, isPending: true, isSuccess: false })
+      })
+    );
+
+    const loadingShell = view.container.querySelector('[data-workspace-shell-state="loading"]');
+    if (!(loadingShell instanceof HTMLElement)) throw new Error("loading Workspace frame 未渲染");
+    const loadingSidebar = loadingShell.querySelector("aside");
+    const loadingTopbar = loadingShell.querySelector("header");
+    const loadingMain = loadingShell.querySelector("main");
+    expect(loadingShell).toHaveAttribute("aria-busy", "true");
+    expect(loadingShell).toHaveAttribute("data-sidebar-collapsed", "true");
+    expect(loadingSidebar).not.toBeNull();
+    expect(loadingTopbar).not.toBeNull();
+    expect(loadingShell.querySelector("dl")).not.toBeNull();
+    expect(loadingMain).not.toBeNull();
+    expect(loadingShell.querySelector('[data-workspace-loading-slot="account-action"]')).not.toBeNull();
+    expect(loadingShell.querySelectorAll("a, button")).toHaveLength(0);
+    expect(screen.getByText("正在打开项目工作台")).toBeVisible();
+    expect(screen.queryByTestId("project-context")).not.toBeInTheDocument();
+
+    view.rerender(
+      createElement(WorkspaceProjectBoundary, {
+        ...baseProps,
+        sidebarCollapsed: true,
+        query: querySnapshot()
+      })
+    );
+    const readyShell = view.container.querySelector('[data-workspace-shell-state="ready"]');
+    expect(readyShell).toBe(loadingShell);
+    expect(readyShell?.querySelector("aside")).toBe(loadingSidebar);
+    expect(readyShell?.querySelector("header")).toBe(loadingTopbar);
+    expect(readyShell?.querySelector("main")).toBe(loadingMain);
+    expect(screen.getByRole("navigation", { name: "创作模块" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "账户动作" })).toBeVisible();
+    expect(screen.getByTestId("project-context")).toBeVisible();
+  });
+
+  it("404/401/error 都 fail closed，不挂 nav 或 child", async () => {
     const user = userEvent.setup();
     const back = vi.fn();
     const refetch = vi.fn(() => Promise.resolve());
     const view = render(
-      createElement(WorkspaceProjectBoundary, {
-        ...baseProps,
-        onBackToProjects: back,
-        query: querySnapshot({ project: null, isPending: true, isSuccess: false })
-      })
-    );
-    expect(screen.getByText("正在打开项目工作台")).toBeVisible();
-    expect(screen.queryByRole("navigation", { name: "创作模块" })).not.toBeInTheDocument();
-    expect(screen.queryByTestId("project-context")).not.toBeInTheDocument();
-
-    view.rerender(
       createElement(WorkspaceProjectBoundary, {
         ...baseProps,
         onBackToProjects: back,
@@ -412,5 +446,36 @@ describe("WorkspaceProjectBoundary", () => {
     expect(screen.getByText("项目工作台身份异常")).toBeVisible();
     expect(screen.queryByTestId("project-context")).not.toBeInTheDocument();
     expect(screen.queryByRole("navigation", { name: "创作模块" })).not.toBeInTheDocument();
+  });
+});
+
+describe("Workspace shell layout CSS", () => {
+  it("sticky sidebar 把短视口的纵向滚动交给可收缩导航区", () => {
+    const source = readFileSync("apps/web/src/features/workspace/workspace-shell.module.css", "utf8");
+    const navigationRule = /\.moduleNavigation\s*\{(?<body>[^}]*)\}/u.exec(source)?.groups?.["body"];
+    expect(navigationRule).toBeDefined();
+    expect(navigationRule).toMatch(/\bmin-height:\s*0\s*;/u);
+    expect(navigationRule).toMatch(/\boverflow-x:\s*hidden\s*;/u);
+    expect(navigationRule).toMatch(/\boverflow-y:\s*auto\s*;/u);
+  });
+
+  it("主内容区为 loading 与短业务 child 保留相同的响应式高度下界", () => {
+    const source = readFileSync("apps/web/src/features/workspace/workspace-shell.module.css", "utf8");
+    const mountSource = readFileSync(
+      "apps/web/src/features/workspace/workspace-module-mount.module.css",
+      "utf8"
+    );
+    const mainRules = [...source.matchAll(/^\s*\.mainContent\s*\{(?<body>[^}]*)\}/gmu)].map(
+      (match) => match.groups?.["body"] ?? ""
+    );
+    const mountRules = [...mountSource.matchAll(/^\s*\.mount\s*\{(?<body>[^}]*)\}/gmu)].map(
+      (match) => match.groups?.["body"] ?? ""
+    );
+    const desktopRule = mainRules.find((rule) => /\bmin-width:\s*0\s*;/u.test(rule));
+    const mobileRule = mainRules.find((rule) => /\bmin-height:\s*16rem\s*;/u.test(rule));
+    expect(desktopRule).toMatch(/\bmin-height:\s*22rem\s*;/u);
+    expect(mobileRule).toBeDefined();
+    expect(mountRules.some((rule) => /\bmin-height:\s*22rem\s*;/u.test(rule))).toBe(true);
+    expect(mountRules.some((rule) => /\bmin-height:\s*16rem\s*;/u.test(rule))).toBe(true);
   });
 });

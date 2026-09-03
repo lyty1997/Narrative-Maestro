@@ -72,6 +72,19 @@ interface WorkspaceProjectBoundaryProps extends WorkspaceActivitySlots {
   readonly sidebarCollapsed: boolean;
 }
 
+type WorkspaceShellScaffoldState =
+  | Readonly<{ kind: "loading"; projectId: string }>
+  | Readonly<{ kind: "ready"; project: Readonly<ProjectResource> }>;
+
+interface WorkspaceShellScaffoldProps extends WorkspaceActivitySlots {
+  readonly accountAction?: React.ReactNode;
+  readonly children?: React.ReactNode;
+  readonly onToggleSidebar: () => void;
+  readonly pathname: string;
+  readonly sidebarCollapsed: boolean;
+  readonly state: WorkspaceShellScaffoldState;
+}
+
 interface WorkspaceActivityRegistration {
   readonly id: symbol;
   readonly presentation: WorkspaceActivityPresentation;
@@ -120,20 +133,23 @@ function WorkspaceStatePage({ children }: Readonly<{ children: React.ReactNode }
   return <main className={styles["statePage"]}>{children}</main>;
 }
 
-export function WorkspaceShellView({
+function WorkspaceShellScaffold({
   accountAction,
   children,
   generationStatus,
   onToggleSidebar,
   pathname,
-  project,
   recentSaveStatus,
-  sidebarCollapsed
-}: Readonly<WorkspaceShellViewProps>): React.ReactElement {
-  const currentModule = workspaceModuleFromPathname(pathname, project.id);
+  sidebarCollapsed,
+  state
+}: Readonly<WorkspaceShellScaffoldProps>): React.ReactElement {
+  const loading = state.kind === "loading";
+  const routeProjectId = state.kind === "ready" ? state.project.id : state.projectId;
+  const project = state.kind === "ready" ? state.project : null;
+  const currentModule = project === null ? null : workspaceModuleFromPathname(pathname, project.id);
   const currentNavItem = WORKSPACE_NAV_ITEMS.find((item) => item.module === currentModule);
-  const projectStatus = presentProjectStatus(project.status);
-  const routeIdentity = `${project.id}:${pathname}`;
+  const projectStatus = project === null ? null : presentProjectStatus(project.status);
+  const routeIdentity = `${routeProjectId}:${pathname}`;
   const [activityRegistration, setActivityRegistration] = useState<WorkspaceActivityRegistration | null>(
     null
   );
@@ -163,52 +179,94 @@ export function WorkspaceShellView({
 
   return (
     <WorkspaceActivityPublisherProvider publisher={activityPublisher}>
-      <div className={styles["shell"]} data-sidebar-collapsed={sidebarCollapsed ? "true" : "false"}>
-        <aside className={styles["sidebar"]} aria-label="项目工作台导航">
+      <div
+        aria-busy={loading ? "true" : undefined}
+        className={styles["shell"]}
+        data-sidebar-collapsed={sidebarCollapsed ? "true" : "false"}
+        data-workspace-shell-state={state.kind}
+      >
+        <aside
+          aria-hidden={loading ? "true" : undefined}
+          aria-label={loading ? undefined : "项目工作台导航"}
+          className={styles["sidebar"]}
+        >
           <div className={styles["sidebarHeader"]}>
-            <Link className={styles["brandLink"]} href="/projects" aria-label="返回项目列表">
-              <span className={styles["brandMark"]} aria-hidden="true">
-                NM
-              </span>
-              <span className={styles["brandCopy"]}>
-                <strong>Narrative</strong>
-                <span>Maestro</span>
-              </span>
-            </Link>
-            <button
-              aria-controls="workspace-module-navigation"
-              aria-expanded={!sidebarCollapsed}
-              aria-label={sidebarCollapsed ? "展开工作台导航" : "收起工作台导航"}
-              className={styles["collapseButton"]}
-              type="button"
-              onClick={onToggleSidebar}
-            >
-              <span aria-hidden="true">{sidebarCollapsed ? "›" : "‹"}</span>
-            </button>
+            {loading ? (
+              <div className={styles["brandLink"]}>
+                <span className={styles["brandMark"]}>NM</span>
+                <span className={styles["brandCopy"]}>
+                  <span className={`${styles["loadingBlock"]} ${styles["loadingBrandPrimary"]}`} />
+                  <span className={`${styles["loadingBlock"]} ${styles["loadingBrandSecondary"]}`} />
+                </span>
+              </div>
+            ) : (
+              <Link className={styles["brandLink"]} href="/projects" aria-label="返回项目列表">
+                <span className={styles["brandMark"]} aria-hidden="true">
+                  NM
+                </span>
+                <span className={styles["brandCopy"]}>
+                  <strong>Narrative</strong>
+                  <span>Maestro</span>
+                </span>
+              </Link>
+            )}
+            {loading ? (
+              <span className={`${styles["collapseButton"]} ${styles["loadingBlock"]}`} />
+            ) : (
+              <button
+                aria-controls="workspace-module-navigation"
+                aria-expanded={!sidebarCollapsed}
+                aria-label={sidebarCollapsed ? "展开工作台导航" : "收起工作台导航"}
+                className={styles["collapseButton"]}
+                type="button"
+                onClick={onToggleSidebar}
+              >
+                <span aria-hidden="true">{sidebarCollapsed ? "›" : "‹"}</span>
+              </button>
+            )}
           </div>
 
-          <nav className={styles["moduleNavigation"]} id="workspace-module-navigation" aria-label="创作模块">
+          <nav
+            aria-hidden={loading ? "true" : undefined}
+            aria-label={loading ? undefined : "创作模块"}
+            className={styles["moduleNavigation"]}
+            id="workspace-module-navigation"
+          >
             <p className={styles["navigationEyebrow"]}>创作流程</p>
             <ul className={styles["navigationList"]}>
               {WORKSPACE_NAV_ITEMS.map((item) => {
                 const active = item.module === currentModule;
                 return (
                   <li key={item.module}>
-                    <Link
-                      aria-current={active ? "page" : undefined}
-                      aria-label={`${item.label} · ${item.technicalLabel}`}
-                      className={styles["navigationLink"]}
-                      data-workspace-module={item.module}
-                      href={workspaceModulePath(project.id, item.module)}
-                    >
-                      <span className={styles["navigationMark"]} aria-hidden="true">
-                        {item.shortLabel}
-                      </span>
-                      <span className={styles["navigationCopy"]}>
-                        <strong>{item.label}</strong>
-                        <span>{item.technicalLabel}</span>
-                      </span>
-                    </Link>
+                    {project === null ? (
+                      <div className={styles["navigationLink"]}>
+                        <span className={`${styles["navigationMark"]} ${styles["loadingBlock"]}`} />
+                        <span className={styles["navigationCopy"]}>
+                          <span
+                            className={`${styles["loadingBlock"]} ${styles["loadingNavigationPrimary"]}`}
+                          />
+                          <span
+                            className={`${styles["loadingBlock"]} ${styles["loadingNavigationSecondary"]}`}
+                          />
+                        </span>
+                      </div>
+                    ) : (
+                      <Link
+                        aria-current={active ? "page" : undefined}
+                        aria-label={`${item.label} · ${item.technicalLabel}`}
+                        className={styles["navigationLink"]}
+                        data-workspace-module={item.module}
+                        href={workspaceModulePath(project.id, item.module)}
+                      >
+                        <span className={styles["navigationMark"]} aria-hidden="true">
+                          {item.shortLabel}
+                        </span>
+                        <span className={styles["navigationCopy"]}>
+                          <strong>{item.label}</strong>
+                          <span>{item.technicalLabel}</span>
+                        </span>
+                      </Link>
+                    )}
                   </li>
                 );
               })}
@@ -216,51 +274,122 @@ export function WorkspaceShellView({
           </nav>
 
           <div className={styles["sidebarFooter"]}>
-            <span className={styles["sidebarFooterMark"]} aria-hidden="true">
-              项
-            </span>
-            <span className={styles["sidebarFooterCopy"]}>项目上下文已锁定</span>
+            {loading ? (
+              <>
+                <span className={`${styles["sidebarFooterMark"]} ${styles["loadingBlock"]}`} />
+                <span
+                  className={`${styles["sidebarFooterCopy"]} ${styles["loadingBlock"]} ${styles["loadingFooterCopy"]}`}
+                />
+              </>
+            ) : (
+              <>
+                <span className={styles["sidebarFooterMark"]} aria-hidden="true">
+                  项
+                </span>
+                <span className={styles["sidebarFooterCopy"]}>项目上下文已锁定</span>
+              </>
+            )}
           </div>
         </aside>
 
         <div className={styles["workspace"]}>
-          <header className={styles["topbar"]}>
+          <header aria-hidden={loading ? "true" : undefined} className={styles["topbar"]}>
             <div className={styles["titleGroup"]}>
               <p className={styles["moduleEyebrow"]}>
-                当前模块 · {currentNavItem?.technicalLabel ?? "UNKNOWN"}
+                {loading ? (
+                  <span className={`${styles["loadingBlock"]} ${styles["loadingEyebrow"]}`} />
+                ) : (
+                  <>当前模块 · {currentNavItem?.technicalLabel ?? "UNKNOWN"}</>
+                )}
               </p>
-              <h1 className={styles["projectTitle"]}>{project.title}</h1>
+              <h1 className={styles["projectTitle"]}>
+                {project === null ? (
+                  <span className={`${styles["loadingBlock"]} ${styles["loadingTitle"]}`} />
+                ) : (
+                  project.title
+                )}
+              </h1>
             </div>
             <div className={styles["topbarActions"]}>
               <div className={styles["stageSummary"]}>
-                <span>服务端当前阶段</span>
-                <strong data-project-status={project.status} data-tone={projectStatus.tone}>
-                  {projectStatus.label}
+                <span>
+                  {loading ? (
+                    <span className={`${styles["loadingBlock"]} ${styles["loadingStageLabel"]}`} />
+                  ) : (
+                    "服务端当前阶段"
+                  )}
+                </span>
+                <strong
+                  className={loading ? `${styles["loadingBlock"]} ${styles["loadingStageValue"]}` : undefined}
+                  data-project-status={project?.status}
+                  data-tone={projectStatus?.tone}
+                >
+                  {projectStatus?.label}
                 </strong>
               </div>
               {accountAction === undefined ? null : (
-                <div className={styles["accountAction"]}>{accountAction}</div>
+                <div className={styles["accountAction"]}>
+                  {loading ? (
+                    <span
+                      className={`${styles["loadingBlock"]} ${styles["loadingAccountAction"]}`}
+                      data-workspace-loading-slot="account-action"
+                    />
+                  ) : (
+                    accountAction
+                  )}
+                </div>
               )}
             </div>
           </header>
 
-          <dl className={styles["activityBar"]} aria-label="工作台活动状态">
+          <dl
+            aria-hidden={loading ? "true" : undefined}
+            aria-label={loading ? undefined : "工作台活动状态"}
+            className={styles["activityBar"]}
+          >
             <div>
               <dt>最近保存</dt>
-              <dd aria-live="polite">{displayedRecentSaveStatus ?? "—"}</dd>
+              <dd aria-live={loading ? undefined : "polite"}>
+                {loading ? (
+                  <span className={`${styles["loadingBlock"]} ${styles["loadingActivityValue"]}`} />
+                ) : (
+                  (displayedRecentSaveStatus ?? "—")
+                )}
+              </dd>
             </div>
             <div>
               <dt>生成状态</dt>
-              <dd aria-live="polite">{displayedGenerationStatus ?? "—"}</dd>
+              <dd aria-live={loading ? undefined : "polite"}>
+                {loading ? (
+                  <span className={`${styles["loadingBlock"]} ${styles["loadingActivityValue"]}`} />
+                ) : (
+                  (displayedGenerationStatus ?? "—")
+                )}
+              </dd>
             </div>
             <div>
               <dt>当前模块</dt>
-              <dd>{currentNavItem?.label ?? "未识别入口"}</dd>
+              <dd>
+                {loading ? (
+                  <span className={`${styles["loadingBlock"]} ${styles["loadingActivityValue"]}`} />
+                ) : (
+                  (currentNavItem?.label ?? "未识别入口")
+                )}
+              </dd>
             </div>
           </dl>
 
           <main className={styles["mainContent"]}>
-            {currentModule === null ? (
+            {project === null ? (
+              <AppState
+                model={{
+                  kind: "loading",
+                  title: "正在打开项目工作台",
+                  description: "正在读取当前项目的权威标题与阶段。",
+                  skeletonRows: 3
+                }}
+              />
+            ) : currentModule === null ? (
               <AppState
                 model={{
                   kind: "not_found",
@@ -270,12 +399,37 @@ export function WorkspaceShellView({
                 }}
               />
             ) : (
-              children
+              <WorkspaceProjectProvider project={project}>{children}</WorkspaceProjectProvider>
             )}
           </main>
         </div>
       </div>
     </WorkspaceActivityPublisherProvider>
+  );
+}
+
+export function WorkspaceShellView({
+  accountAction,
+  children,
+  generationStatus,
+  onToggleSidebar,
+  pathname,
+  project,
+  recentSaveStatus,
+  sidebarCollapsed
+}: Readonly<WorkspaceShellViewProps>): React.ReactElement {
+  return (
+    <WorkspaceShellScaffold
+      accountAction={accountAction}
+      generationStatus={generationStatus}
+      onToggleSidebar={onToggleSidebar}
+      pathname={pathname}
+      recentSaveStatus={recentSaveStatus}
+      sidebarCollapsed={sidebarCollapsed}
+      state={{ kind: "ready", project }}
+    >
+      {children}
+    </WorkspaceShellScaffold>
   );
 }
 
@@ -293,16 +447,15 @@ export function WorkspaceProjectBoundary({
 }: Readonly<WorkspaceProjectBoundaryProps>): React.ReactElement {
   if (query.isPending) {
     return (
-      <WorkspaceStatePage>
-        <AppState
-          model={{
-            kind: "loading",
-            title: "正在打开项目工作台",
-            description: "正在读取当前项目的权威标题与阶段。",
-            skeletonRows: 3
-          }}
-        />
-      </WorkspaceStatePage>
+      <WorkspaceShellScaffold
+        accountAction={accountAction}
+        generationStatus={generationStatus}
+        onToggleSidebar={onToggleSidebar}
+        pathname={pathname}
+        recentSaveStatus={recentSaveStatus}
+        sidebarCollapsed={sidebarCollapsed}
+        state={{ kind: "loading", projectId }}
+      />
     );
   }
 
@@ -403,19 +556,17 @@ export function WorkspaceProjectBoundary({
   }
 
   return (
-    <WorkspaceProjectProvider project={project}>
-      <WorkspaceShellView
-        accountAction={accountAction}
-        generationStatus={generationStatus}
-        onToggleSidebar={onToggleSidebar}
-        pathname={pathname}
-        project={project}
-        recentSaveStatus={recentSaveStatus}
-        sidebarCollapsed={sidebarCollapsed}
-      >
-        {children}
-      </WorkspaceShellView>
-    </WorkspaceProjectProvider>
+    <WorkspaceShellScaffold
+      accountAction={accountAction}
+      generationStatus={generationStatus}
+      onToggleSidebar={onToggleSidebar}
+      pathname={pathname}
+      recentSaveStatus={recentSaveStatus}
+      sidebarCollapsed={sidebarCollapsed}
+      state={{ kind: "ready", project }}
+    >
+      {children}
+    </WorkspaceShellScaffold>
   );
 }
 

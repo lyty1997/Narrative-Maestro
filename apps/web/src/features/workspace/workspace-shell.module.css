@@ -116,6 +116,9 @@
 
 .moduleNavigation {
   flex: 1 1 auto;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
   padding: 1.5rem 0.8rem;
 }
 
@@ -382,6 +385,8 @@
 
 .mainContent {
   min-width: 0;
+  /* 与 Shell-owned module mount 的首屏基线同步，避免 pending/短 child 改变滚动条与主区几何。 */
+  min-height: 22rem;
   margin-top: 1.25rem;
 }
 
@@ -397,6 +402,80 @@
   place-items: center;
   padding: 1.5rem;
   background: radial-gradient(circle at 50% 0%, rgb(117 151 119 / 14%), transparent 30rem), #f4f5ef;
+}
+
+.loadingBlock {
+  display: block;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #dfe6dd 15%, #f1f4ed 45%, #dfe6dd 75%);
+  background-size: 220% 100%;
+  animation: workspace-skeleton-pulse 1.6s ease-in-out infinite;
+}
+
+.loadingBrandPrimary {
+  width: 5.4rem;
+  height: 0.72rem;
+  margin-top: 0;
+}
+
+.loadingBrandSecondary {
+  width: 3.8rem;
+  height: 0.52rem;
+}
+
+.loadingNavigationPrimary {
+  width: 5.6rem;
+  height: 0.68rem;
+}
+
+.loadingNavigationSecondary {
+  width: 3.9rem;
+  height: 0.48rem;
+}
+
+.loadingFooterCopy {
+  width: 6.8rem;
+  height: 0.62rem;
+}
+
+.loadingEyebrow {
+  width: 8.5rem;
+  height: 1.7em;
+}
+
+.loadingTitle {
+  width: min(24rem, 55vw);
+  max-width: 100%;
+  height: 1.18em;
+  border-radius: 0.65rem;
+}
+
+.loadingStageLabel {
+  width: 6rem;
+  height: 1.45em;
+}
+
+.loadingStageValue {
+  width: 6.5rem;
+  min-height: 1.85rem;
+  padding: 0;
+}
+
+.loadingAccountAction {
+  width: 4.6rem;
+  height: 2.35rem;
+  border-radius: 0.68rem;
+}
+
+.loadingActivityValue {
+  width: 68%;
+  height: 1.45em;
+}
+
+.shell[data-workspace-shell-state="loading"] .collapseButton,
+.shell[data-workspace-shell-state="loading"] .navigationLink {
+  cursor: default;
+  pointer-events: none;
 }
 
 .shell[data-sidebar-collapsed="true"] {
@@ -440,8 +519,20 @@
 
 @media (prefers-reduced-motion: reduce) {
   .shell,
-  .navigationLink {
+  .navigationLink,
+  .loadingBlock {
     transition: none;
+    animation: none;
+  }
+}
+
+@keyframes workspace-skeleton-pulse {
+  0% {
+    background-position: 100% 0;
+  }
+
+  100% {
+    background-position: -100% 0;
   }
 }
 
@@ -558,6 +649,8 @@
   }
 
   .mainContent {
+    /* 移动断点同步采用 module mount 的紧凑首屏基线。 */
+    min-height: 16rem;
     margin-top: 0.85rem;
   }
 

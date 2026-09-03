@@ -5444,3 +5444,27 @@ base 与四个可见 anchor。真实 Chrome CDP 在 1440×900 展开/收起及 3
 均为 390）渲染 80 字 CJK 标题、长活动状态与业务 child；标题 `clientWidth=scrollWidth`，sidebar/workspace、header/activity、activity/main
 三组相交面积均为 0，四个移动导航 target 高 48px且唯一 `aria-current`。临时 preview、截图、Chrome profile、隔离 Next distDir 与进程均已
 清理。本轮未 commit/push，未修改远端 Issue 状态；实施计划 checkbox 留待合并后的正式验收关闭。
+
+### 2026-09-03 | #160 review：稳定加载壳层与短视口导航根因收口
+
+**真实性、历史与根因**：两条 review 均成立，且都属于既有 M1.C.04。前端契约早已要求 loading 使用稳定尺寸 skeleton、不得让导航或
+主区跳动；旧实现却在 Project query pending 时从双栏 Shell 早退为全屏 `WorkspaceStatePage`，并由测试错误固化“loading 不挂 nav”。
+短视口侧栏同时采用 sticky `100dvh + overflow:hidden`，flex 导航没有 `min-height:0` 或纵向 overflow owner；真实旧布局在 844×390
+已裁掉 footer 与末项 focus 装饰，默认字体下第四个链接本体仅勉强可见，更短窗口或文字放大即不可达。相关 TSX、CSS 与错误测试均只由
+`0b2e908` 首次引入，Git history/blame 没有反复修补记录；共同根因是首版验收只覆盖成功稳态、1440×900 与 390×844，遗漏状态转换和
+高度轴，而不是旧补丁再次回归。
+
+**根因级修复与范围**：新增 loading/ready 判别的单一 `WorkspaceShellScaffold`，Boundary 两态复用同一 shell/sidebar/topbar/activity/main
+节点；pending 只渲染 inert skeleton，零 link/button，不发布 Project context 或业务 child，exact success 才挂真实导航与 child。
+骨架按真实文字行高校准，main 与 Shell-owned module mount 共用 desktop 22rem / mobile 16rem 的首屏高度下界，避免短 child 改变 document
+scrollbar。侧栏保留横向裁切，由可收缩 `moduleNavigation` 独占 `overflow-y:auto`，header/footer 固定可见。404/401/error、query cache、
+路由/API/状态机/数据模型/错误码与 Phase 2 移动工作台均未改；重做断点、全局 scrollbar gutter 或其它页面响应式被判为不必要范围膨胀。
+可复用规避已登记 `WEB-14`，无需改已正确的产品真相源。
+
+**反例与验收**：旧实现上的两个新增反例稳定得到 1 file / 2 failures；修复后 Shell/Project 定向 2 files / 19 tests 全绿，覆盖
+pending→ready frame node identity、折叠态、context/child fail-closed、无伪交互、滚动 owner 与 main/module baseline 同步。真实 Chrome
+CDP 用 production-like `WorkspaceModuleMount` 验证 844×390 两态 shell/clientWidth/main 几何完全一致，topbar 仅 0.016px 栅格差；
+844×320 的 nav `clientHeight=154 / scrollHeight=321 / finalScrollTop=167`，末项滚后完整位于 nav 内且 footer 完整可见。精确 390×844
+两态 main 宽高不变、Y 仅 0.125px 字体栅格差，移动 2×2 导航完整。完整 `pnpm verify` 在沙箱按已知 `ENV-12` 命中
+`spawnSync git EPERM` 后于授权环境无跳项全绿：88 files passed、1 skipped，977 tests passed、1 skipped；Next 16.3.2 production build
+通过且 route table 无临时入口。临时 fixture、Chrome profile、截图、隔离 distDir 与进程均已清理；本轮未 commit/push，未改远端 Issue。

@@ -61,6 +61,7 @@ GitHub：https://github.com/lyty1997
 | WEB-11 | `invalidateQueries`、active refetch、刷新失败未显示、`throwOnError` | TanStack 默认吞掉 active refetch rejection；需要暴露 refresh 状态的 cache invalidation 基元必须传 `{ throwOnError:true }`，并以 active observer 的 refetch 失败反例验收。 |
 | WEB-12 | canonical body、raw edit、trim、idempotency key、identity             | 语义身份必须按“先 canonicalize → 与保留基线比较 → 最后分配 identity”的顺序建立；不能用 raw 表示变化代替语义变化，并以等价变换与改后还原反例验收。 |
 | WEB-13 | ISODate、`slice(0, 10)`、UTC、`updated_at`、`user.timezone`、日界/月界 | ISO timestamp 表示 instant，不代表用户日历字段；用户可见日期必须用 authenticated session 的 IANA timezone 显式投影，不能依赖 wire offset 或运行宿主默认时区；脏 timezone 只回退该字段的契约默认值，并以正/负时区跨日、同 instant 不同 offset 与脏值反例验收。 |
+| WEB-14 | WorkspaceShell、loading、stable frame、`100dvh`、sticky sidebar、短视口 | 数据准入只隔离权威 context 与业务 child，不得卸载项目无关 frame；固定高度 flex rail 必须指定 `min-height:0` 的纵向滚动 owner。实际渲染同时覆盖 pending→ready 连续性与宽度×高度轴，不能只测成功稳态和竖屏。 |
 
 ## Agent 编排与临时资源
 
