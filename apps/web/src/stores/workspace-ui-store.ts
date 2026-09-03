@@ -6,8 +6,10 @@
 
 import { create } from "zustand";
 
-export const WORKSPACE_TABS = ["inspiration", "outline", "rules", "chapters"] as const;
-export type WorkspaceTab = (typeof WORKSPACE_TABS)[number];
+import { WORKSPACE_MODULES, type WorkspaceModule } from "../features/workspace/routes.ts";
+
+export const WORKSPACE_TABS = WORKSPACE_MODULES;
+export type WorkspaceTab = WorkspaceModule;
 
 export const WORKSPACE_DIALOGS = ["createProject", "conflict", "publish"] as const;
 export type WorkspaceDialog = (typeof WORKSPACE_DIALOGS)[number];

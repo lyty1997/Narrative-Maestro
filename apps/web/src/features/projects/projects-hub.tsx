@@ -13,6 +13,7 @@ import { useAppRouter } from "../../api/navigation.ts";
 import { presentProjectStatus } from "../../api/statuses.ts";
 import { AppState } from "../../ui/app-state.tsx";
 import { useAuthSession } from "../auth/provider.tsx";
+import { projectInspirationPath } from "../workspace/routes.ts";
 import { CreateProjectForm } from "./create-project-form.tsx";
 import type { ProjectListItem } from "./api.ts";
 import { useProjectCreate, type ProjectCreateController } from "./use-project-create.ts";
@@ -44,10 +45,6 @@ export interface ProjectsHubViewProps {
 export interface ProjectCreateNavigationProps {
   readonly controller: ProjectCreateController;
   readonly navigate: (path: string) => void;
-}
-
-export function projectInspirationPath(projectId: string): string {
-  return `/projects/${encodeURIComponent(projectId)}/inspiration`;
 }
 
 export function ProjectCreateNavigation({

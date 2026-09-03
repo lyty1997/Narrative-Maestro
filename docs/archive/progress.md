@@ -5414,3 +5414,75 @@ open，不因本项完成而连带关闭。
 passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint 全部通过；Next 16.3.2 Web production build 通过。远程 `main` `58860f9` 的 CI
 run `33619347699` 为 completed/success，覆盖完整 verify、integration、API/Web build、依赖审计、migration/PG/Valkey/runtime 与图表
 门禁。`M1.C.02` 已在实施计划标为完成；未改变接口、状态机、数据模型、错误码或既有非范围。
+
+### 2026-09-02 | #160 项目工作台外壳与阶段导航实现完成（待发布验收）
+
+**范围与判定中心**：按已冻结的 M1.C.04 单一叶节点直接实现，未拆新 Issue，也未改变前端/API 真相源。新增动态
+`/projects/[projectId]` layout、默认 Inspiration server redirect，以及 Inspiration/Outline/Rules/Chapters 四个只承载 Shell 的 route
+anchor；anchor 无 query、mutation 或业务动作，Director/Outline/Rules/Chapter Index/Detail 仍分别归 #220/#226/#231/#238/#239。
+Settings、Knowledge Graph、Import Analysis、Stylist 与未知 route 均未注册，也没有 catch-all；Project PATCH、阶段 mutation、业务表单和
+Chapter Detail 均未抢跑。
+
+**权威数据与 UI 边界**：Workspace detail GET 复用 shared `ProjectResourceSchema`、统一 JSON transport 与 `qk.project(projectId)`；请求只从
+完整 query key 重建，同一 Query.fetch 的 pre-response retry 复用 trace，新 refetch 才换 trace。URL UUID 先规范为 lowercase，响应 ID
+必须与 canonical URL/query identity 精确相等，否则拒绝入 cache。切项目 pending/404、已有 cache 的 background refetch error、abort 后
+迟到响应均不发布旧资源。只有 exact success 才向只读 Project context 挂载导航和 child；404/401/contract/error 分别稳定收敛，401
+仍交唯一 Auth owner 隔离 session。Zustand 继续只存 sidebar/dialog/tab 等 UI；顶部最近保存/生成由 Shell-owned UI-only publisher 接收
+子页展示投影，route/project 改变同步隐藏旧 registration，unmount cleanup 按 registration identity 撤销，不覆盖服务端项目阶段。
+
+**导航、状态与反例**：四项 runtime allowlist 及 nav item 均冻结，伪造 `push("settings")` 不能扩展闭集。active module 只由 URL 决定，
+顶部阶段只由 API `ProjectResource.status` 经共享 presentation 映射；8 个合法 status × Chapters/Rules/Inspiration 交叉 fixture 证明 route
+变化不改阶段、status 变化不改四个 href，OUTLINE 下进入 Rules/Chapters 仍显示“大纲规划”且代码无阶段写入口。Chapters matcher 只接受
+index 或单个合法 chapter UUID，跨项目、near-miss、额外 segment 与隐藏路径均不挂 child。收起侧栏后链接仍有独立 accessible name，
+toggle 提供 `aria-controls/aria-expanded`；移动端无论 sidebar UI 值如何都显示四项导航。
+
+**验证与实际渲染**：Project/query/Shell/route/source 直接 suite 4 files / 23 tests、相关 query/list/Hub/store 回归合计 9 files / 66 tests
+全绿；授权环境真实 Next rewrite suite 7/7，证明 `/inspiration` 为真实 200 route、默认 redirect 指向 canonical URL、四个隐藏 URL 为 HTTP
+404，并贯通 anonymous→login→create→detail GET→Shell 标题/服务端阶段。完整 `pnpm verify` 无跳项全绿：88 files passed、1 skipped，
+974 tests passed、1 skipped，docs/NUL/Prettier/TypeScript/ESLint 全部通过。Next 16.3.2 production build 通过，route table 仅新增 Workspace
+base 与四个可见 anchor。真实 Chrome CDP 在 1440×900 展开/收起及 390×844（`innerWidth/clientWidth/documentScrollWidth/bodyScrollWidth`
+均为 390）渲染 80 字 CJK 标题、长活动状态与业务 child；标题 `clientWidth=scrollWidth`，sidebar/workspace、header/activity、activity/main
+三组相交面积均为 0，四个移动导航 target 高 48px且唯一 `aria-current`。临时 preview、截图、Chrome profile、隔离 Next distDir 与进程均已
+清理。本轮未 commit/push，未修改远端 Issue 状态；实施计划 checkbox 留待合并后的正式验收关闭。
+
+### 2026-09-03 | #160 review：稳定加载壳层与短视口导航根因收口
+
+**真实性、历史与根因**：两条 review 均成立，且都属于既有 M1.C.04。前端契约早已要求 loading 使用稳定尺寸 skeleton、不得让导航或
+主区跳动；旧实现却在 Project query pending 时从双栏 Shell 早退为全屏 `WorkspaceStatePage`，并由测试错误固化“loading 不挂 nav”。
+短视口侧栏同时采用 sticky `100dvh + overflow:hidden`，flex 导航没有 `min-height:0` 或纵向 overflow owner；真实旧布局在 844×390
+已裁掉 footer 与末项 focus 装饰，默认字体下第四个链接本体仅勉强可见，更短窗口或文字放大即不可达。相关 TSX、CSS 与错误测试均只由
+`0b2e908` 首次引入，Git history/blame 没有反复修补记录；共同根因是首版验收只覆盖成功稳态、1440×900 与 390×844，遗漏状态转换和
+高度轴，而不是旧补丁再次回归。
+
+**根因级修复与范围**：新增 loading/ready 判别的单一 `WorkspaceShellScaffold`，Boundary 两态复用同一 shell/sidebar/topbar/activity/main
+节点；pending 只渲染 inert skeleton，零 link/button，不发布 Project context 或业务 child，exact success 才挂真实导航与 child。
+骨架按真实文字行高校准，main 与 Shell-owned module mount 共用 desktop 22rem / mobile 16rem 的首屏高度下界，避免短 child 改变 document
+scrollbar。侧栏保留横向裁切，由可收缩 `moduleNavigation` 独占 `overflow-y:auto`，header/footer 固定可见。404/401/error、query cache、
+路由/API/状态机/数据模型/错误码与 Phase 2 移动工作台均未改；重做断点、全局 scrollbar gutter 或其它页面响应式被判为不必要范围膨胀。
+可复用规避已登记 `WEB-14`，无需改已正确的产品真相源。
+
+**反例与验收**：旧实现上的两个新增反例稳定得到 1 file / 2 failures；修复后 Shell/Project 定向 2 files / 19 tests 全绿，覆盖
+pending→ready frame node identity、折叠态、context/child fail-closed、无伪交互、滚动 owner 与 main/module baseline 同步。真实 Chrome
+CDP 用 production-like `WorkspaceModuleMount` 验证 844×390 两态 shell/clientWidth/main 几何完全一致，topbar 仅 0.016px 栅格差；
+844×320 的 nav `clientHeight=154 / scrollHeight=321 / finalScrollTop=167`，末项滚后完整位于 nav 内且 footer 完整可见。精确 390×844
+两态 main 宽高不变、Y 仅 0.125px 字体栅格差，移动 2×2 导航完整。完整 `pnpm verify` 在沙箱按已知 `ENV-12` 命中
+`spawnSync git EPERM` 后于授权环境无跳项全绿：88 files passed、1 skipped，977 tests passed、1 skipped；Next 16.3.2 production build
+通过且 route table 无临时入口。临时 fixture、Chrome profile、截图、隔离 distDir 与进程均已清理；本轮未 commit/push，未改远端 Issue。
+
+### 2026-09-03 | push CI 新披露 fast-uri 高危公告根因收口
+
+**触发与历史**：Workspace 修复提交 `7a9cc7b` 推送后，CI run `33699690567` 的质量、构建、迁移与图表 jobs 全绿，依赖审计单独因
+`fast-uri@3.1.5` 命中 4 条 HIGH 公告失败。四条 GHSA 于 2026-09-02 15:41–15:44 UTC 进入 GitHub Advisory Database，晚于前一轮
+`0b2e908` 成功 CI，故不是本次 UI diff 引入。历史复核发现同一 Ajv 子链已在 2026-07-26 与 2026-08-19 分别把 exact override 从
+3.1.4 升至 3.1.5；上游 URI 规范化连续修洞是外因，把安全下限写成 exact 版本上限、阻止常规 lock refresh 接收兼容的 3.x 补丁，是本地
+反复处置的治理根因。
+
+**最小根治与范围**：GitHub 四条 advisory 与 fast-uri `v3.1.6` release 均确认 3.1.6 是 v3 共同首个安全版本；Ajv 8.20.0 原约束
+`^3.0.1` 与之兼容。仅把既有父级限定 override 改为 `ajv@8>fast-uri: ^3.1.6`，锁文件精确落在 3.1.6 及其官方 integrity：既保留安全
+下限与可复现构建，也不放开 v4。未升级 Ajv/commitlint、未修改其它 override、应用代码、接口、状态机、数据模型或运行时依赖；可复用规则
+登记为 `CI-02`，避免以后继续按单个公告盲升 exact 补丁。
+
+**验证**：`pnpm why fast-uri --recursive` 证明全仓唯一版本为 3.1.6，且唯一链为 commitlint → Ajv → fast-uri；
+`pnpm install --frozen-lockfile` 通过。使用 CI 同版且 SHA-256 校验一致的 osv-scanner 2.4.0 扫描 457 packages，仓库 severity gate 返回
+CRITICAL/HIGH/MODERATE/LOW/NONE/UNKNOWN 全 0。完整 `pnpm verify` 继续为 88 files passed、1 skipped，977 tests passed、1 skipped；安全
+补丁保持为独立后续提交，不改写已发布的 Workspace 修复提交。

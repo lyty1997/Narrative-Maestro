@@ -1,21 +1,24 @@
 /**
  * 作者：lyty1997（Vincent-lu）
  * GitHub：https://github.com/lyty1997
- * 文件摘要：把 M1 cursor 查询的完整 key、pageParam 与 operation trace 重建为 typed feature API 请求。
+ * 文件摘要：把 M1 查询的完整 key、pageParam 与 operation trace 重建为 typed feature API 请求。
  */
 
 import { createUuidV7, type RuleListFilters } from "@narrative-maestro/shared";
 import {
   infiniteQueryOptions,
+  queryOptions,
   type InfiniteData,
   type QueryKey,
-  type UseInfiniteQueryOptions
+  type UseInfiniteQueryOptions,
+  type UseQueryOptions
 } from "@tanstack/react-query";
 
 import {
   canonicalizeRuleListFilters,
   qk,
   type ChapterListQueryKey,
+  type ProjectDetailQueryKey,
   type ProjectListQueryKey,
   type RuleListQueryKey
 } from "./query-keys.ts";
@@ -52,6 +55,10 @@ export interface ProjectListPageRequest {
   readonly cursor?: string;
 }
 
+export interface ProjectDetailRequest {
+  readonly project_id: string;
+}
+
 export interface RuleListPageRequest {
   readonly project_id: string;
   readonly chapter_number?: number;
@@ -85,6 +92,11 @@ export type CursorPageFetcher<TRequest, TPage extends CursorPage> = (
   request: TRequest,
   context: QueryOperationContext
 ) => Promise<TPage>;
+
+export type ResourceFetcher<TRequest, TData> = (
+  request: TRequest,
+  context: QueryOperationContext
+) => Promise<TData>;
 
 function createQueryOperationContextOwner(
   createTraceId: QueryTraceIdFactory
@@ -125,6 +137,15 @@ function parseProjectListKey(queryKey: readonly unknown[]): void {
   if (queryKey.length !== 2 || queryKey[0] !== "projects" || queryKey[1] !== "list") {
     throw malformedQueryKey("Project list query key 必须来自 qk.projects() ");
   }
+}
+
+function parseProjectDetailKey(queryKey: readonly unknown[]): string {
+  if (queryKey.length !== 3 || queryKey[0] !== "projects" || queryKey[1] !== "detail") {
+    throw malformedQueryKey("Project detail query key 必须来自 qk.project(projectId)");
+  }
+  const projectId = queryKey[2];
+  assertStringDimension(projectId, "Project detail projectId");
+  return projectId;
 }
 
 function parseChapterListKey(queryKey: readonly unknown[]): string {
@@ -182,6 +203,10 @@ export function projectListPageRequestFromContext(
     limit: PROJECT_LIST_PAGE_SIZE,
     ...cursorField(context.pageParam)
   };
+}
+
+export function projectDetailRequestFromQueryKey(queryKey: QueryKey): ProjectDetailRequest {
+  return { project_id: parseProjectDetailKey(queryKey) };
 }
 
 export function ruleListPageRequestFromContext(
@@ -248,6 +273,20 @@ export function createProjectListInfiniteQueryOptions<TPage extends CursorPage>(
     queryFn: (context) =>
       fetchPage(projectListPageRequestFromContext(context), operationContext(context.signal)),
     getNextPageParam: (lastPage) => lastPage.next_cursor
+  });
+}
+
+export function createProjectDetailQueryOptions<TData>(
+  canonicalProjectId: string,
+  fetchResource: ResourceFetcher<ProjectDetailRequest, TData>,
+  createTraceId: QueryTraceIdFactory = createUuidV7
+): UseQueryOptions<TData, Error, TData, ProjectDetailQueryKey> {
+  const operationContext = createQueryOperationContextOwner(createTraceId);
+  return queryOptions<TData, Error, TData, ProjectDetailQueryKey>({
+    queryKey: qk.project(canonicalProjectId),
+    // projectId 只从完整 query key 重建；禁止闭包 ID 与 cache identity 漂移。
+    queryFn: (context) =>
+      fetchResource(projectDetailRequestFromQueryKey(context.queryKey), operationContext(context.signal))
   });
 }
 

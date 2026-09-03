@@ -1,0 +1,46 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：定义 Shell-owned 模块挂载面的中性首屏层级，供后续业务页面替换。
+ */
+
+.mount {
+  min-height: 22rem;
+  padding: clamp(1.35rem, 4vw, 2.5rem);
+  border: 1px solid rgb(63 76 63 / 15%);
+  border-radius: 1rem;
+  background: rgb(255 255 252 / 88%);
+  box-shadow: 0 1rem 2.8rem rgb(50 60 49 / 6%);
+}
+
+.eyebrow {
+  margin: 0;
+  color: #52715e;
+  font-size: 0.68rem;
+  font-weight: 780;
+  letter-spacing: 0.13em;
+}
+
+.title {
+  margin: 0.45rem 0 0;
+  color: #263128;
+  font-family: Georgia, "Noto Serif SC", "Songti SC", serif;
+  font-size: clamp(1.4rem, 3vw, 2rem);
+  font-weight: 590;
+  letter-spacing: -0.025em;
+}
+
+.description {
+  max-width: 40rem;
+  margin: 0.8rem 0 0;
+  color: #697369;
+  font-size: 0.9rem;
+  line-height: 1.75;
+}
+
+@media (max-width: 720px) {
+  .mount {
+    min-height: 16rem;
+    padding: 1.2rem;
+  }
+}

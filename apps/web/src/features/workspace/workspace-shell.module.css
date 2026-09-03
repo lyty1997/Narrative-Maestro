@@ -1,0 +1,661 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：定义 WorkspaceShell 的稳定双栏层级、状态栏及 390px 无重叠响应式布局。
+ */
+
+.shell {
+  display: grid;
+  grid-template-columns: 15.5rem minmax(0, 1fr);
+  min-height: 100dvh;
+  background: radial-gradient(circle at 78% -12%, rgb(117 151 119 / 13%), transparent 30rem), #f4f5ef;
+  color: #20251f;
+  transition: grid-template-columns 160ms ease;
+}
+
+.sidebar {
+  position: sticky;
+  top: 0;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  height: 100dvh;
+  overflow: hidden;
+  border-right: 1px solid rgb(54 72 57 / 14%);
+  background: rgb(250 249 244 / 94%);
+  box-shadow: 0.8rem 0 2.8rem rgb(48 61 49 / 5%);
+}
+
+.sidebarHeader {
+  display: flex;
+  min-height: 5.5rem;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 1.15rem 1rem 1.15rem 1.2rem;
+  border-bottom: 1px solid rgb(54 72 57 / 11%);
+}
+
+.brandLink {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 0.7rem;
+  color: inherit;
+  text-decoration: none;
+}
+
+.brandMark,
+.navigationMark,
+.sidebarFooterMark {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+}
+
+.brandMark {
+  width: 2.35rem;
+  height: 2.35rem;
+  border: 1px solid #78937d;
+  border-radius: 0.72rem;
+  background: #3f684f;
+  color: #fffef9;
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+}
+
+.brandCopy {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  line-height: 1.05;
+}
+
+.brandCopy strong {
+  color: #263128;
+  font-family: Georgia, "Noto Serif SC", serif;
+  font-size: 0.96rem;
+  font-weight: 620;
+}
+
+.brandCopy span {
+  margin-top: 0.2rem;
+  color: #708073;
+  font-size: 0.66rem;
+  font-weight: 700;
+  letter-spacing: 0.15em;
+  text-transform: uppercase;
+}
+
+.collapseButton {
+  display: inline-flex;
+  width: 2.2rem;
+  height: 2.2rem;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid #d8dfd5;
+  border-radius: 0.68rem;
+  background: #f7f8f3;
+  color: #55705d;
+  cursor: pointer;
+  font: inherit;
+  font-size: 1.35rem;
+  line-height: 1;
+}
+
+.brandLink:focus-visible,
+.collapseButton:focus-visible,
+.navigationLink:focus-visible {
+  outline: 3px solid rgb(47 109 84 / 25%);
+  outline-offset: 3px;
+}
+
+.moduleNavigation {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  padding: 1.5rem 0.8rem;
+}
+
+.navigationEyebrow {
+  margin: 0 0 0.7rem 0.55rem;
+  color: #899188;
+  font-size: 0.68rem;
+  font-weight: 750;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+.navigationList {
+  display: grid;
+  gap: 0.42rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.navigationLink {
+  display: flex;
+  min-height: 3.45rem;
+  align-items: center;
+  gap: 0.78rem;
+  padding: 0.58rem 0.65rem;
+  border: 1px solid transparent;
+  border-radius: 0.85rem;
+  color: #5f695f;
+  text-decoration: none;
+  transition:
+    color 140ms ease,
+    border-color 140ms ease,
+    background 140ms ease;
+}
+
+.navigationLink:hover {
+  border-color: #dfe5dc;
+  background: #f5f7f1;
+  color: #31473a;
+}
+
+.navigationLink[aria-current="page"] {
+  border-color: #cddbcf;
+  background: #eaf1e9;
+  color: #2f6048;
+  box-shadow: inset 0.2rem 0 #4f7b60;
+}
+
+.navigationMark {
+  width: 2rem;
+  height: 2rem;
+  border-radius: 0.62rem;
+  background: #edf1eb;
+  color: #587060;
+  font-family: Georgia, "Noto Serif SC", serif;
+  font-size: 0.82rem;
+  font-weight: 650;
+}
+
+.navigationLink[aria-current="page"] .navigationMark {
+  background: #3f6d52;
+  color: #fff;
+}
+
+.navigationCopy {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 0.14rem;
+}
+
+.navigationCopy strong {
+  overflow: hidden;
+  font-size: 0.86rem;
+  font-weight: 720;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.navigationCopy span {
+  overflow: hidden;
+  color: #90988f;
+  font-size: 0.59rem;
+  font-weight: 720;
+  letter-spacing: 0.09em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebarFooter {
+  display: flex;
+  min-height: 4rem;
+  align-items: center;
+  gap: 0.65rem;
+  margin: 0 0.8rem 0.9rem;
+  padding: 0.65rem;
+  border: 1px solid #e0e5dc;
+  border-radius: 0.82rem;
+  background: #f7f8f3;
+  color: #758076;
+}
+
+.sidebarFooterMark {
+  width: 1.85rem;
+  height: 1.85rem;
+  border-radius: 50%;
+  background: #e8eee6;
+  color: #54705c;
+  font-size: 0.69rem;
+  font-weight: 760;
+}
+
+.sidebarFooterCopy {
+  min-width: 0;
+  overflow: hidden;
+  font-size: 0.68rem;
+  font-weight: 650;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workspace {
+  min-width: 0;
+  padding: 1.5rem clamp(1.1rem, 3.4vw, 3.75rem) 3.5rem;
+}
+
+.topbar,
+.activityBar,
+.mainContent {
+  width: min(80rem, 100%);
+  margin-inline: auto;
+}
+
+.topbar {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1.5rem;
+  padding: 0.55rem 0 1.35rem;
+  border-bottom: 1px solid rgb(54 72 57 / 14%);
+}
+
+.titleGroup {
+  min-width: 0;
+}
+
+.moduleEyebrow {
+  margin: 0 0 0.4rem;
+  color: #52715e;
+  font-size: 0.68rem;
+  font-weight: 780;
+  letter-spacing: 0.13em;
+  text-transform: uppercase;
+}
+
+.projectTitle {
+  overflow-wrap: anywhere;
+  margin: 0;
+  color: #202820;
+  font-family: Georgia, "Noto Serif SC", "Songti SC", serif;
+  font-size: clamp(1.65rem, 3.2vw, 2.55rem);
+  font-weight: 570;
+  letter-spacing: -0.035em;
+  line-height: 1.18;
+}
+
+.topbarActions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 0.8rem;
+}
+
+.stageSummary {
+  display: flex;
+  min-width: 9.5rem;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 0.3rem;
+}
+
+.stageSummary > span {
+  color: #7a847a;
+  font-size: 0.65rem;
+  font-weight: 660;
+}
+
+.stageSummary > strong {
+  display: inline-flex;
+  min-height: 1.85rem;
+  align-items: center;
+  padding: 0.3rem 0.62rem;
+  border-radius: 999px;
+  background: #e9f0e8;
+  color: #39614a;
+  font-size: 0.73rem;
+  font-weight: 740;
+  white-space: nowrap;
+}
+
+.stageSummary > strong[data-tone="progress"] {
+  background: #e6efeb;
+  color: #2f6d54;
+}
+
+.stageSummary > strong[data-tone="success"] {
+  background: #e9f5e8;
+  color: #39713b;
+}
+
+.stageSummary > strong[data-tone="warning"] {
+  background: #fff3d8;
+  color: #805912;
+}
+
+.stageSummary > strong[data-tone="danger"] {
+  background: #fae9e5;
+  color: #914037;
+}
+
+.accountAction > button {
+  min-height: 2.35rem;
+  white-space: nowrap;
+}
+
+.activityBar {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0;
+  margin-top: 1.2rem;
+  overflow: hidden;
+  border: 1px solid rgb(63 76 63 / 14%);
+  border-radius: 0.9rem;
+  background: rgb(255 255 252 / 78%);
+  box-shadow: 0 0.7rem 2rem rgb(50 60 49 / 5%);
+}
+
+.activityBar > div {
+  min-width: 0;
+  padding: 0.78rem 1rem;
+}
+
+.activityBar > div + div {
+  border-left: 1px solid rgb(63 76 63 / 11%);
+}
+
+.activityBar dt {
+  color: #899188;
+  font-size: 0.63rem;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+}
+
+.activityBar dd {
+  overflow-wrap: anywhere;
+  margin: 0.25rem 0 0;
+  color: #3f4d42;
+  font-size: 0.77rem;
+  font-weight: 650;
+  line-height: 1.45;
+}
+
+.mainContent {
+  min-width: 0;
+  /* 与 Shell-owned module mount 的首屏基线同步，避免 pending/短 child 改变滚动条与主区几何。 */
+  min-height: 22rem;
+  margin-top: 1.25rem;
+}
+
+.mainContent > [role="status"],
+.mainContent > [role="alert"],
+.mainContent > [aria-busy="true"] {
+  max-width: none;
+}
+
+.statePage {
+  display: grid;
+  min-height: 100dvh;
+  place-items: center;
+  padding: 1.5rem;
+  background: radial-gradient(circle at 50% 0%, rgb(117 151 119 / 14%), transparent 30rem), #f4f5ef;
+}
+
+.loadingBlock {
+  display: block;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #dfe6dd 15%, #f1f4ed 45%, #dfe6dd 75%);
+  background-size: 220% 100%;
+  animation: workspace-skeleton-pulse 1.6s ease-in-out infinite;
+}
+
+.loadingBrandPrimary {
+  width: 5.4rem;
+  height: 0.72rem;
+  margin-top: 0;
+}
+
+.loadingBrandSecondary {
+  width: 3.8rem;
+  height: 0.52rem;
+}
+
+.loadingNavigationPrimary {
+  width: 5.6rem;
+  height: 0.68rem;
+}
+
+.loadingNavigationSecondary {
+  width: 3.9rem;
+  height: 0.48rem;
+}
+
+.loadingFooterCopy {
+  width: 6.8rem;
+  height: 0.62rem;
+}
+
+.loadingEyebrow {
+  width: 8.5rem;
+  height: 1.7em;
+}
+
+.loadingTitle {
+  width: min(24rem, 55vw);
+  max-width: 100%;
+  height: 1.18em;
+  border-radius: 0.65rem;
+}
+
+.loadingStageLabel {
+  width: 6rem;
+  height: 1.45em;
+}
+
+.loadingStageValue {
+  width: 6.5rem;
+  min-height: 1.85rem;
+  padding: 0;
+}
+
+.loadingAccountAction {
+  width: 4.6rem;
+  height: 2.35rem;
+  border-radius: 0.68rem;
+}
+
+.loadingActivityValue {
+  width: 68%;
+  height: 1.45em;
+}
+
+.shell[data-workspace-shell-state="loading"] .collapseButton,
+.shell[data-workspace-shell-state="loading"] .navigationLink {
+  cursor: default;
+  pointer-events: none;
+}
+
+.shell[data-sidebar-collapsed="true"] {
+  grid-template-columns: 5rem minmax(0, 1fr);
+}
+
+.shell[data-sidebar-collapsed="true"] .sidebarHeader {
+  justify-content: center;
+  padding-inline: 0.7rem;
+}
+
+.shell[data-sidebar-collapsed="true"] .brandCopy,
+.shell[data-sidebar-collapsed="true"] .navigationCopy,
+.shell[data-sidebar-collapsed="true"] .navigationEyebrow,
+.shell[data-sidebar-collapsed="true"] .sidebarFooterCopy {
+  display: none;
+}
+
+.shell[data-sidebar-collapsed="true"] .collapseButton {
+  position: absolute;
+  top: 4.75rem;
+  width: 1.7rem;
+  height: 1.7rem;
+  font-size: 1.05rem;
+}
+
+.shell[data-sidebar-collapsed="true"] .moduleNavigation {
+  padding-inline: 0.65rem;
+}
+
+.shell[data-sidebar-collapsed="true"] .navigationLink {
+  justify-content: center;
+  padding-inline: 0.4rem;
+}
+
+.shell[data-sidebar-collapsed="true"] .sidebarFooter {
+  justify-content: center;
+  margin-inline: 0.65rem;
+  padding-inline: 0.35rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .shell,
+  .navigationLink,
+  .loadingBlock {
+    transition: none;
+    animation: none;
+  }
+}
+
+@keyframes workspace-skeleton-pulse {
+  0% {
+    background-position: 100% 0;
+  }
+
+  100% {
+    background-position: -100% 0;
+  }
+}
+
+@media (max-width: 720px) {
+  .shell,
+  .shell[data-sidebar-collapsed="true"] {
+    display: block;
+  }
+
+  .sidebar {
+    position: static;
+    width: auto;
+    height: auto;
+    border-right: 0;
+    border-bottom: 1px solid rgb(54 72 57 / 14%);
+    box-shadow: 0 0.6rem 2rem rgb(48 61 49 / 5%);
+  }
+
+  .sidebarHeader {
+    min-height: 4.5rem;
+    padding: 0.75rem 1rem;
+  }
+
+  .shell[data-sidebar-collapsed="true"] .sidebarHeader {
+    justify-content: flex-start;
+    padding-inline: 1rem;
+  }
+
+  .shell[data-sidebar-collapsed="true"] .brandCopy,
+  .shell[data-sidebar-collapsed="true"] .navigationCopy,
+  .shell[data-sidebar-collapsed="true"] .navigationEyebrow,
+  .shell[data-sidebar-collapsed="true"] .sidebarFooterCopy {
+    display: flex;
+  }
+
+  .collapseButton,
+  .shell[data-sidebar-collapsed="true"] .collapseButton,
+  .sidebarFooter {
+    display: none;
+  }
+
+  .moduleNavigation,
+  .shell[data-sidebar-collapsed="true"] .moduleNavigation {
+    padding: 0.75rem 0.7rem 0.85rem;
+  }
+
+  .navigationEyebrow {
+    display: none !important;
+  }
+
+  .navigationList {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.42rem;
+  }
+
+  .navigationLink,
+  .shell[data-sidebar-collapsed="true"] .navigationLink {
+    min-height: 3rem;
+    justify-content: flex-start;
+    gap: 0.55rem;
+    padding: 0.45rem 0.55rem;
+  }
+
+  .navigationMark {
+    width: 1.8rem;
+    height: 1.8rem;
+  }
+
+  .navigationCopy strong {
+    font-size: 0.78rem;
+  }
+
+  .navigationCopy span {
+    font-size: 0.53rem;
+  }
+
+  .workspace {
+    padding: 1rem 0.8rem 2.5rem;
+  }
+
+  .topbar {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 0.85rem;
+    padding-bottom: 1rem;
+  }
+
+  .projectTitle {
+    font-size: clamp(1.55rem, 8vw, 2.15rem);
+  }
+
+  .topbarActions {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .stageSummary {
+    min-width: 0;
+    align-items: flex-start;
+  }
+
+  .activityBar {
+    grid-template-columns: 1fr;
+    margin-top: 0.85rem;
+  }
+
+  .activityBar > div {
+    padding: 0.68rem 0.8rem;
+  }
+
+  .activityBar > div + div {
+    border-top: 1px solid rgb(63 76 63 / 11%);
+    border-left: 0;
+  }
+
+  .mainContent {
+    /* 移动断点同步采用 module mount 的紧凑首屏基线。 */
+    min-height: 16rem;
+    margin-top: 0.85rem;
+  }
+
+  .statePage {
+    align-items: start;
+    padding: 1rem;
+  }
+}
