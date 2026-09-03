@@ -105,4 +105,5 @@ GitHub：https://github.com/lyty1997
 | ID    | 检索词 / 现象                                               | 稳定处理                                                                                                                          |
 | ----- | ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
 | CI-01 | `pnpm audit`、npmmirror、410、audit endpoint、OSV UNKNOWN   | 当前门禁使用 osv-scanner；不得把 advisory 端点失败解释为“无漏洞”，扫描、schema 解析及每一条无法分级 advisory 都必须 fail-closed。 |
+| CI-02 | pnpm override、传递依赖、exact 安全版本、重复 advisory      | 父依赖已声明兼容且修复不跨 major 时，父级限定 override 应表达带安全下限的同 major range，锁文件仍精确固定解析版本；没有兼容证据时不得放宽，更不得做无边界全局 override。 |
 | GH-02 | 本机 `gh 2.45.0`、`gh pr edit --base`、GraphQL projectCards | 优先升级 CLI；旧版复现该错误且暂不能升级时，用 REST `gh api ... -X PATCH` 修改并回读确认。                                        |

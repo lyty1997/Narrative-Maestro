@@ -5468,3 +5468,21 @@ CDP 用 production-like `WorkspaceModuleMount` 验证 844×390 两态 shell/clie
 两态 main 宽高不变、Y 仅 0.125px 字体栅格差，移动 2×2 导航完整。完整 `pnpm verify` 在沙箱按已知 `ENV-12` 命中
 `spawnSync git EPERM` 后于授权环境无跳项全绿：88 files passed、1 skipped，977 tests passed、1 skipped；Next 16.3.2 production build
 通过且 route table 无临时入口。临时 fixture、Chrome profile、截图、隔离 distDir 与进程均已清理；本轮未 commit/push，未改远端 Issue。
+
+### 2026-09-03 | push CI 新披露 fast-uri 高危公告根因收口
+
+**触发与历史**：Workspace 修复提交 `7a9cc7b` 推送后，CI run `33699690567` 的质量、构建、迁移与图表 jobs 全绿，依赖审计单独因
+`fast-uri@3.1.5` 命中 4 条 HIGH 公告失败。四条 GHSA 于 2026-09-02 15:41–15:44 UTC 进入 GitHub Advisory Database，晚于前一轮
+`0b2e908` 成功 CI，故不是本次 UI diff 引入。历史复核发现同一 Ajv 子链已在 2026-07-26 与 2026-08-19 分别把 exact override 从
+3.1.4 升至 3.1.5；上游 URI 规范化连续修洞是外因，把安全下限写成 exact 版本上限、阻止常规 lock refresh 接收兼容的 3.x 补丁，是本地
+反复处置的治理根因。
+
+**最小根治与范围**：GitHub 四条 advisory 与 fast-uri `v3.1.6` release 均确认 3.1.6 是 v3 共同首个安全版本；Ajv 8.20.0 原约束
+`^3.0.1` 与之兼容。仅把既有父级限定 override 改为 `ajv@8>fast-uri: ^3.1.6`，锁文件精确落在 3.1.6 及其官方 integrity：既保留安全
+下限与可复现构建，也不放开 v4。未升级 Ajv/commitlint、未修改其它 override、应用代码、接口、状态机、数据模型或运行时依赖；可复用规则
+登记为 `CI-02`，避免以后继续按单个公告盲升 exact 补丁。
+
+**验证**：`pnpm why fast-uri --recursive` 证明全仓唯一版本为 3.1.6，且唯一链为 commitlint → Ajv → fast-uri；
+`pnpm install --frozen-lockfile` 通过。使用 CI 同版且 SHA-256 校验一致的 osv-scanner 2.4.0 扫描 457 packages，仓库 severity gate 返回
+CRITICAL/HIGH/MODERATE/LOW/NONE/UNKNOWN 全 0。完整 `pnpm verify` 继续为 88 files passed、1 skipped，977 tests passed、1 skipped；安全
+补丁保持为独立后续提交，不改写已发布的 Workspace 修复提交。
