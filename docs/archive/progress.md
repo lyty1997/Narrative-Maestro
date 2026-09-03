@@ -5486,3 +5486,14 @@ CDP 用 production-like `WorkspaceModuleMount` 验证 844×390 两态 shell/clie
 `pnpm install --frozen-lockfile` 通过。使用 CI 同版且 SHA-256 校验一致的 osv-scanner 2.4.0 扫描 457 packages，仓库 severity gate 返回
 CRITICAL/HIGH/MODERATE/LOW/NONE/UNKNOWN 全 0。完整 `pnpm verify` 继续为 88 files passed、1 skipped，977 tests passed、1 skipped；安全
 补丁保持为独立后续提交，不改写已发布的 Workspace 修复提交。
+
+### 2026-09-03 | #160 M1.C.04 远端发布验收完成
+
+**发布闭环**：`dev` 的 Workspace 实现、review 根因修复与 fast-uri CI 安全补丁经 PR #272 以 merge commit `f3d86b5` 合入
+`main`；PR head 精确为 `91f122d`，合并前状态为 `MERGEABLE/CLEAN`，pull_request CI run `33707463841` 四个 jobs 全绿。合并后的
+main push CI run `33707747978` 再次完整通过 dependency audit、quality/integration/build、migration/PG/Valkey/runtime 与 diagrams。
+Issue #160 已自动关闭并补交路由树、隐藏入口、状态矩阵、actual render 与目标分支 CI 证据。
+
+**状态同步与边界**：`docs/implementation-plan.md` 的 M1.C.04 勾选为完成；本条只同步已发生的远端发布事实，不改前端/API 真相源、
+应用代码、接口、状态机、数据模型或错误码。Director/Outline/Rules/Chapter 业务 Workbench 与 Phase 1 Settings 继续由既有下游任务承接，
+没有因关闭 Shell 叶节点而提前完成父 Track C 或其它任务。
