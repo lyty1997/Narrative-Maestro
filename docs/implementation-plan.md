@@ -378,7 +378,7 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   DoD：anonymous/login/authenticated/logout/expired 与 login/logout unknown 状态机成立；不支持登录态热切换，有效 session 的 409 只 auth/me；login/logout fetch 前推进 transitioning `auth_epoch`，transition-owner exclusive → 写 marker/abort → cookie-barrier exclusive 的双锁顺序保证旧 CSRF load 收敛、无死锁且跨 tab 单 owner，双 tab 旧 generation 即时遮罩/abort/checkpoint L1/轮换 QueryClient identity/清 Zustand/L2、settled 后才 reload，休眠恢复补检且旧 observer/mutation/request 零回填/replay/交付；marker/Storage/Locks 故障 fail closed，auth/me 后才开放新 epoch，next 只接受站内 path。Project 空态/20 条 cursor pages、五模板四字段 create、same-key unknown/processing/Gitea 与 title/template known failure 成立；零 optimistic row，只有精确 success/replay ID 跳 inspiration；无 status filter、advanced create 字段或 delete UI。
   风险：dev login 不是幂等 create，unknown 必须先 auth/me 而非盲重发；logout unknown 不得重新显示缓存应用。L1 草稿不在 logout 无条件删除，仍由版本围栏保护；生产认证与 session/token 安全专题继续由 #189 设计。
 
-- [ ] **M1.C.04** 项目工作台外壳（2 PD）
+- [x] **M1.C.04** 项目工作台外壳（2 PD）
   描述：左侧导航（INSPIRATION / OUTLINE / RULES / WRITING）+ 右侧主区 + 顶部状态指示；M1 隐藏 Settings / KNOWLEDGE_GRAPH / IMPORT_ANALYSIS。
   依赖：M1.C.03
   DoD：路由切换稳定；当前阶段高亮；项目状态来自 API；Settings 无导航且 `/projects/{id}/settings` 固定 404，无占位页。
