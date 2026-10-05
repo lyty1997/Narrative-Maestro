@@ -16,11 +16,11 @@
   },
   "dependencies": {
     "@narrative-maestro/shared": "workspace:*",
-    "@redis/client": "^6.2.1",
+    "@redis/client": "^6.3.0",
     "diff": "^9.0.0",
-    "drizzle-orm": "^0.45.2",
+    "drizzle-orm": "^0.45.3",
     "postgres": "^3.4.9",
-    "yaml": "^2.9.0",
-    "zod": "^4.4.3"
+    "yaml": "^2.9.1",
+    "zod": "^4.6.5"
   }
 }
