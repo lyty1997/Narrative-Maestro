@@ -79,7 +79,7 @@
     "typescript": "^6.0.3",
     "typescript-eslint": "^8.67.0",
     "vitest": "^4.1.11",
-    "zod": "^4.4.3"
+    "zod": "^4.6.6"
   },
   "dependencies": {
     "@narrative-maestro/core": "workspace:*",
