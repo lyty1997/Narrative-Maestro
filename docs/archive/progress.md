@@ -5497,3 +5497,15 @@ Issue #160 已自动关闭并补交路由树、隐藏入口、状态矩阵、act
 **状态同步与边界**：`docs/implementation-plan.md` 的 M1.C.04 勾选为完成；本条只同步已发生的远端发布事实，不改前端/API 真相源、
 应用代码、接口、状态机、数据模型或错误码。Director/Outline/Rules/Chapter 业务 Workbench 与 Phase 1 Settings 继续由既有下游任务承接，
 没有因关闭 Shell 叶节点而提前完成父 Track C 或其它任务。
+
+### 2026-11-30 | 优化 Codex 项目指令
+
+将根目录 [`AGENTS.md`](../../AGENTS.md) 中的五条新增草稿改为带触发条件的指令，覆盖前提核验、方案复用、外部查证、对照验证和可审计的失败处理。联网查证用于新选型、外部接口和版本相关行为。 [Codex 项目指令指南](https://learn.chatgpt.com/docs/agent-configuration/agents-md)、[GPT-6.2 提示词指南](https://developers.openai.com/api/docs/guides/latest-model#prompting-best-practices)
+
+`pnpm check:docs` 和 `git diff --check` 通过。另核对设计确认条件与两个导航目标。
+
+### 2026-11-30 | 明确常驻工程方法
+
+在根目录 [`AGENTS.md`](../../AGENTS.md) 明写五项工程方法及其执行要求。开始设计或实现前先联网查证，消融固定其余条件后与基线比较，对抗审查用反例和失败路径检验关键假设。
+
+`pnpm check:docs` 和 `git diff --check` 通过。核对了五项方法、设计确认条件与导航目标。
