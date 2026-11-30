@@ -14,6 +14,9 @@
       "next@16>sharp": "~0.35.5",
       "postcss@8>nanoid": "3.3.18",
       "vite": "$vite"
+    },
+    "patchedDependencies": {
+      "@tanstack/query-core@5.102.8": "patches/@tanstack__query-core@5.102.8.patch"
     }
   },
   "scripts": {

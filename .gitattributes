@@ -5,6 +5,9 @@
 # 历史 blob 曾含裸 NUL；强制文本驱动，确保修复提交本身也能逐行 review，并支持三方合并。
 packages/core/src/services/request-hash.ts text diff merge=text
 
+# pnpm 的 unified diff 以一个空格标记上下文行，须保留空行和上游的 tab 缩进。
+patches/*.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab
+
 # Archify 固定目录按原始字节校验，禁止 core.autocrlf 改写；生成图源/HTML 固定 LF，PNG 明确为二进制。
 .claude/skills/archify/** -text
 .agents/skills/archify/** text eol=lf

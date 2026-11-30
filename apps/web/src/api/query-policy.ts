@@ -4,8 +4,15 @@
  * 文件摘要：集中配置 M1 QueryClient 的 stale/gc/retry policy，拒绝未登记或 prefix-only 查询 key。
  */
 
-import { QueryClient, type QueryKey } from "@tanstack/react-query";
+import {
+  notifyManager,
+  QueryClient,
+  type CancelOptions,
+  type QueryFilters,
+  type QueryKey
+} from "@tanstack/react-query";
 
+import { cancelQueryAndCommands } from "./queued-query-requests.ts";
 import { ApiPreResponseNetworkError } from "./transport-errors.ts";
 
 export const QUERY_STALE_TIME_MS = {
@@ -108,8 +115,22 @@ function currentQueryClientRuntime(): QueryClientRuntime {
   return typeof window === "undefined" ? "server" : "browser";
 }
 
+class AppQueryClient extends QueryClient {
+  override async cancelQueries<TKey extends QueryKey = QueryKey>(
+    filters?: QueryFilters<TKey>,
+    options?: CancelOptions
+  ): Promise<void> {
+    const cancelOptions = { revert: true, ...options };
+    const cache = this.getQueryCache();
+    const cancellations = notifyManager.batch(() =>
+      cache.findAll(filters).map((query) => cancelQueryAndCommands(cache, query, cancelOptions))
+    );
+    await Promise.allSettled(cancellations);
+  }
+}
+
 export function createAppQueryClient(runtime = currentQueryClientRuntime()): QueryClient {
-  return new QueryClient({
+  return new AppQueryClient({
     defaultOptions: {
       queries: {
         staleTime: (query) => staleTimeForQueryKey(query.queryKey),

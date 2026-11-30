@@ -5541,3 +5541,33 @@ PR #315 的文档提交在原锁文件上触发 5 项 Critical 与 19 项 High�
 同一客户端和项目共用稳定命令引用，子组件在布局阶段发起的命令等待本次挂载。命令在调用时记录正在等待的实际请求和方向。替代刷新成功后才按新游标补页，显式取消时结束等待。交叉用例覆盖连续接管、手动更新缓存、StrictMode 重挂、布局阶段取消，以及缓存同步通知中加入新的刷新。[查询实现](../../apps/web/src/features/director/use-director-history.ts)
 
 本轮新增 13 项回归。Node 24.18.0 下，四份定向测试按默认顺序和随机种子 217 各跑一次，两次均为 75 项通过。`pnpm verify` 通过，1027 项通过，1 项外部模型测试按配置跳过。Web 生产构建通过。改动位于本地工作树，远端 CI 待提交后验证。
+
+### 2026-11-30 | #217 排队翻页取消、离线订阅与回复唯一性
+
+将 21 个新增用例和原有测试用在 `514bff7` 的实现上，两份 Director 测试共 71 项，其中 14 项失败。真实 QueryClient 和受控 GET 显示，旧实现会在显式取消后沿独立刷新的游标补页，也会因旧投影无下一页而漏掉刷新刚产生的游标。最后一个订阅离开后，离线请求仍在重连时向旧项目发出 GET。两个不同回复引用同一 user 时，旧索引接受了这两条记录。[回归用例](../../tests/web/director-history.test.ts)
+
+同项目的命令现在按缓存条目的网络提交或失败推进。应用 QueryClient 在显式取消命中条目时同步结束排队命令。在 fetch 通知与底层取消器就绪之间收到的取消，会在实际 GET 或离线暂停时生效。回归覆盖回滚通知中重新排队、网络已空闲但翻页尚未启动，以及取消只命中其他项目的对照。离线查询按实际订阅数释放，覆盖 fetch 同步通知内切项目和另一订阅稍后卸载两种时序。消息索引在按 ID 去重后校验回复目标唯一性，目标 user 仍在更早页时也能识别争用。[查询策略](../../apps/web/src/api/query-policy.ts) · [历史查询](../../apps/web/src/features/director/use-director-history.ts) · [消息索引](../../apps/web/src/features/director/history.ts)
+
+Node 24.18.0 下，Director、项目列表、查询键与查询策略五份定向测试以随机种子 217 运行，105 项全部通过。本地 `pnpm verify` 通过，1048 项通过，1 项外部模型测试按配置跳过。Web 生产构建通过。
+
+### 2026-12-01 | #217 查询启动、取消归属与任务消息唯一性
+
+用上一轮工作树的三个实现文件和原版 query-core 5.102.8 运行本轮两份 Director 测试，91 项中有 18 项失败。受控 GET 复现了六条评审意见。额外交叉验证发现，在 observer 收到启动通知时取消并同栈重开，旧游标 GET 可以覆盖新首页。断网清除缓存时，外层命令已完成，底层请求仍挂起。[历史回归用例](../../tests/web/director-history.test.ts)
+
+锁版本补丁先安装本次 retryer 再通知订阅者，已取消的请求直接结算；被接管的旧请求不能再把取消错误写入新请求状态。应用层保留显式取消时已登记的命令集合，每条命令等待自己取得的请求 Promise 并记录其方向。后台刷新、共享订阅、项目切换和会话轮换复用同一套请求身份。[依赖补丁](../../patches/@tanstack__query-core@5.102.8.patch) · [命令取消](../../apps/web/src/api/queued-query-requests.ts) · [历史查询](../../apps/web/src/features/director/use-director-history.ts)
+
+历史投影在跨页按 ID 去重后，校验同一任务中 user 与 Director 各最多一条。若该任务的 user 已知且与回复声明的目标 ID 不同，当前页就能确认完整性错误。合法重叠和仍可能由更早页补齐的回复保持原有行为。[历史索引](../../apps/web/src/features/director/history.ts)
+
+在两个空目录分别使用冻结锁文件离线安装，运行相同的最终应用代码和 91 项 Director 测试。原版依赖下 15 项失败，加上补丁后 91 项全部通过。另用 4 组取消与重开对照检查 modern / legacy 的 ESM 和 CommonJS 四个入口，16 项均通过。本地五份定向测试以种子 217 运行，125 项通过。`pnpm verify` 通过，1068 项通过、1 项可选外部模型测试跳过；Web 生产构建通过。
+
+### 2026-12-01 | #217 订阅交接、静默取消与退避后的缓存回收
+
+用同项目的两个真实 React 视图交接可复现命令丢失。新子组件已请求翻页，旧订阅退出却结束了它的等待。如果旧页正在传输，TanStack 还会在通知退订之前中止该 GET。命令现在由发起它的视图结算。交接期间，新视图登记对共享请求的使用，待显示数据的订阅接手后释放临时 observer。回归同时检查 GET 的游标、次数、信号和已提交页。[历史查询](../../apps/web/src/features/director/use-director-history.ts) · [命令取消](../../apps/web/src/api/queued-query-requests.ts)
+
+独立静默取消后，旧依赖会清除请求 Promise，但保留 `fetching` 或 `paused`。另一个反例中，离线前已取消的重试会在退避到期时重新发布 `paused`，使无订阅的缓存无法回收。补丁在当前请求结算时同步其加载状态，在重试进入暂停前检查它是否已经结算。验证覆盖保留数据与失效标志、后继请求仍在途、未取消的重试在重连后成功，以及经过 `gcTime` 后缓存条目实际消失。[锁版本补丁](../../patches/@tanstack__query-core@5.102.8.patch) · [回归用例](../../tests/web/director-history.test.ts) · [TanStack 取消选项](https://tanstack.com/query/latest/docs/framework/react/guides/query-cancellation#cancel-options)
+
+React 19 的 Activity 或 Suspense 可以保留同一个组件实例并重新连接布局。用同一个 memo 子树验证了隐藏时保存的命令不会跨到重新显示后的布局，当前子组件仍可在布局中请求翻页。另行验证了旧回调不会推迟缓存回收，StrictMode 重放也只提交一次有效分页。[React Activity](https://react.dev/reference/react/Activity) · [React Suspense](https://react.dev/reference/react/Suspense)
+
+固定随机种子 217 和同一组 122 项 Director 测试。本轮评审开始时的工作树有 23 项失败。只更新视图和命令代码，仍有 7 项失败。只更新依赖补丁，仍有 16 项失败。两处同时修复并用冻结锁文件离线安装后，122 项全部通过。缓存回收后恢复视图时，翻页沿首页返回的新游标推进。在条目创建或首屏启动通知中显式取消时，原命令均不续页。实际安装的 modern / legacy、ESM / CommonJS 四个依赖入口另有 28 项取消、重试和回收检查通过。包含项目列表、查询键与策略的五份定向测试 156 项全部通过，Web 生产构建通过。
+
+Node 24.18.0 下运行全仓 `pnpm verify` 通过，1099 项测试通过，1 项可选外部模型测试按配置跳过。

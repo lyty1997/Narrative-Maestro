@@ -11,6 +11,7 @@ import type { DirectorHistoryPage } from "./api.ts";
 
 type Message = Readonly<DirectorMessageResource>;
 type UserMessage = Extract<Message, { role: "user" }>;
+type DirectorMessage = Extract<Message, { role: "director" }>;
 type ReplyTarget =
   | { readonly kind: "unresolved"; readonly userId: string }
   | { readonly kind: "paired"; readonly user: UserMessage };
@@ -65,22 +66,40 @@ export class DirectorHistory {
       }
     }
 
-    // 先收集所有页再解引用，较晚抵达的旧页可以解除 unresolved。created_at 不参与排序或配对。
+    // 按 ID 合并重叠页后，同一 task 最多各有一条 user 和 Director，每个 user 也只能被回复一次。
+    const userTasks = new Set<string>();
+    const repliesByTask = new Map<string, DirectorMessage>();
+    const repliedTo = new Set<string>();
     for (const message of this.#byId.values()) {
-      if (message.role !== "director") continue;
-      const target = this.#byId.get(message.reply_to_message_id);
-      if (target === undefined) {
-        if (nextCursor === null) throw new DirectorHistoryIntegrityError("missing_target", message.id);
-        this.#targets.set(
-          message.id,
-          Object.freeze({ kind: "unresolved", userId: message.reply_to_message_id })
-        );
-      } else {
-        if (target.role !== "user" || target.task_id !== message.task_id) {
-          throw new DirectorHistoryIntegrityError("invalid_target", message.id);
+      if (message.role === "user") {
+        if (userTasks.has(message.task_id)) {
+          throw new DirectorHistoryIntegrityError("conflicting_message", message.id);
         }
-        this.#targets.set(message.id, Object.freeze({ kind: "paired", user: target }));
+        userTasks.add(message.task_id);
+        continue;
       }
+      if (repliedTo.has(message.reply_to_message_id)) {
+        throw new DirectorHistoryIntegrityError("invalid_target", message.id);
+      }
+      repliedTo.add(message.reply_to_message_id);
+      if (repliesByTask.has(message.task_id)) {
+        throw new DirectorHistoryIntegrityError("conflicting_message", message.id);
+      }
+      repliesByTask.set(message.task_id, message);
+      const target = this.#byId.get(message.reply_to_message_id);
+      if (target === undefined) continue;
+      if (target.role !== "user" || target.task_id !== message.task_id) {
+        throw new DirectorHistoryIntegrityError("invalid_target", message.id);
+      }
+      this.#targets.set(message.id, Object.freeze({ kind: "paired", user: target }));
+    }
+
+    // target ID 未出现但同 task 的 user 已加载时，唯一约束已排除后续页补齐该 target 的可能。
+    for (const reply of repliesByTask.values()) {
+      if (this.#targets.has(reply.id)) continue;
+      if (userTasks.has(reply.task_id)) throw new DirectorHistoryIntegrityError("invalid_target", reply.id);
+      if (nextCursor === null) throw new DirectorHistoryIntegrityError("missing_target", reply.id);
+      this.#targets.set(reply.id, Object.freeze({ kind: "unresolved", userId: reply.reply_to_message_id }));
     }
     this.messages = Object.freeze(
       [...this.#byId.values()].sort(

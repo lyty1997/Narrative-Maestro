@@ -16,10 +16,11 @@ import {
   type QueryClient,
   type QueryFunctionContext
 } from "@tanstack/react-query";
-import { useLayoutEffect, useMemo } from "react";
+import { useEffect, useInsertionEffect, useLayoutEffect, useMemo, useState } from "react";
 
 import { qk } from "../../api/query-keys.ts";
 import { createQueryOperationContextOwner } from "../../api/query-options.ts";
+import { queuedQueryRequests, registerBeforeQueryCreation } from "../../api/queued-query-requests.ts";
 import { DIRECTOR_HISTORY_PAGE_SIZE, fetchDirectorMessagesPage, type DirectorHistoryPage } from "./api.ts";
 import { DirectorHistory, DirectorHistoryIntegrityError, recordDirectorPageCursor } from "./history.ts";
 
@@ -34,6 +35,7 @@ async function fetchHistoryPage({
   pageParam,
   signal
 }: QueryFunctionContext<HistoryKey, string | null>): Promise<DirectorHistoryPage> {
+  signal.throwIfAborted();
   // 同一次刷新按新首屏重建游标链；独立翻页则从已提交的 pageParams 接续。网络重试共用本次 signal。
   let seen = cursorsByFetch.get(signal);
   if (seen === undefined) {
@@ -90,11 +92,29 @@ type HistoryObserver = InfiniteQueryObserver<
 >;
 interface CommandOwner {
   observer?: HistoryObserver;
-  pending: Map<HistoryCommand, Promise<void>>;
+  layoutReady?: boolean;
+  layoutLease?: "acquiring" | (() => void);
+  pending: Map<HistoryCommand, { promise: Promise<void>; finish: () => void }>;
+}
+
+function releaseLayoutObserver(current: CommandOwner): void {
+  const release = current.layoutLease;
+  delete current.layoutLease;
+  if (typeof release === "function") release();
+}
+
+function disposeObserver(current: CommandOwner): void {
+  const observer = current.observer;
+  delete current.observer;
+  releaseLayoutObserver(current);
+  observer?.destroy();
 }
 
 function createHistoryScope(client: QueryClient, canonicalProjectId: string) {
   const queryKey = qk.directorMessages(canonicalProjectId);
+  const cache = client.getQueryCache();
+  const { queryHash } = client.defaultQueryOptions({ queryKey });
+  const cachedQuery = () => cache.get<DirectorHistoryPage, Error, HistoryPages, HistoryKey>(queryHash);
   const options = infiniteQueryOptions({
     queryKey,
     initialPageParam: null as string | null,
@@ -103,104 +123,198 @@ function createHistoryScope(client: QueryClient, canonicalProjectId: string) {
     select: projectHistory
   });
   let owner: CommandOwner = { pending: new Map() };
-  let confirmMount!: () => void;
-  const firstMount = new Promise<void>((resolve) => {
-    confirmMount = resolve;
-  });
+  let committed = false;
+  let hasSubscribed = false;
+  let subscribedQuery: ReturnType<typeof cachedQuery>;
 
-  async function run(current: CommandOwner, kind: HistoryCommand): Promise<void> {
-    const cache = client.getQueryCache();
-    const query = cache.find<DirectorHistoryPage, Error, HistoryPages>({ queryKey });
-    if (!query) return;
-    const activeFetch = () => {
-      const request = query.promise;
-      if (query.state.fetchStatus === "idle" || request === undefined) return;
-      const direction: HistoryCommand =
-        query.state.fetchMeta?.fetchMore?.direction === "forward" ? "loadOlder" : "refetch";
-      return { request, direction };
+  function commit(): () => void {
+    // 仅标记已提交的 scope。子布局可先登记命令，真正卸载后的旧回调不能再取得 observer。
+    committed = true;
+    return () => {
+      committed = false;
     };
+  }
 
-    // 子组件的布局 effect 可先于父组件。保留调用时在途的请求，即使它在本次提交中被取消。
-    let flight = activeFetch();
-    if (!current.observer) await firstMount;
-    const observer = current.observer;
-    if (!observer) return;
-    const start = () =>
-      kind === "loadOlder"
-        ? observer.fetchNextPage({ cancelRefetch: false })
-        : observer.refetch({ cancelRefetch: false });
-    while (owner === current && cache.get(query.queryHash) === query) {
-      const { data, fetchStatus } = query.state;
-      if (
-        kind === "loadOlder" &&
-        (data?.pages.at(-1)?.next_cursor == null || !(projectHistory(data) instanceof DirectorHistory))
-      )
-        return;
-
-      const started = !flight && fetchStatus === "idle" ? start() : undefined;
-      if (!flight) {
-        // QueryCache 同步发布 fetch 时，TanStack 尚未登记本次请求的 Promise。
-        if (query.promise === undefined) await Promise.resolve();
-        flight = activeFetch();
-        if (!flight) return;
-      }
-      const { request, direction } = flight;
-      flight = undefined;
-      try {
-        // observer 会把取消映射成旧缓存或后继请求；原始请求的拒绝才保留这一次取消的身份。
-        await Promise.all([request, started]);
-      } catch (error) {
-        if (error instanceof CancelledError && (!error.silent || error.revert)) return;
-        flight = activeFetch();
-        if (flight && flight.request !== request) continue;
-        // 翻页失败时，已排队的显式刷新仍可从首页恢复。刷新失败则保留原始错误并停止翻页。
-        if (!(error instanceof CancelledError) && kind === "refetch" && direction === "loadOlder") continue;
-        return;
-      }
-      if (direction === kind) {
-        // 前一请求的 success 通知中可同步开启同向请求。此时 fetch 通知暂时还能读到前一 Promise。
-        flight = activeFetch();
-        if (flight?.direction !== kind || flight.request === request) return;
-      }
+  function retainLayoutObserver(current: CommandOwner): void {
+    if (current.observer || current.layoutLease) return;
+    if (!cachedQuery() && (hasSubscribed || current.pending.size === 0)) return;
+    // 构造和登记 observer 都会同步通知缓存监听器，重入的命令使用同一 owner。
+    current.layoutLease = "acquiring";
+    let observer: HistoryObserver;
+    try {
+      observer = new InfiniteQueryObserver(client, options);
+    } finally {
+      delete current.layoutLease;
     }
+    const query = observer.getCurrentQuery();
+    if (
+      !committed ||
+      owner !== current ||
+      cachedQuery() !== query ||
+      (!current.layoutReady && current.pending.size === 0)
+    ) {
+      observer.destroy();
+      return;
+    }
+    current.observer = observer;
+    queuedQueryRequests(cache, query);
+    current.layoutLease = () => {
+      query.removeObserver(observer);
+    };
+    // 只保活到数据订阅接手。直接登记不会另行启动挂载刷新或定时器。
+    query.addObserver(observer);
   }
 
   function enqueue(kind: HistoryCommand): Promise<void> {
+    if (!committed) return Promise.resolve();
     const current = owner;
     const pending = current.pending.get(kind);
-    if (pending) return pending;
-    // 先发布命令 Promise 再同步发起 I/O，缓存监听器重入和同一调用栈内的 cancelQueries 都能看到本次操作。
-    let resolveCommand!: (work: Promise<void>) => void;
-    const operation = new Promise<void>((resolve) => {
-      resolveCommand = resolve;
-    }).finally(() => {
-      current.pending.delete(kind);
+    if (pending) return pending.promise;
+    const existing = cachedQuery();
+    if (!existing && hasSubscribed) return Promise.resolve();
+    let unregister: (() => void) | undefined;
+    let resolve!: () => void;
+    let reject!: (cause: unknown) => void;
+    const promise = new Promise<void>((done, fail) => {
+      resolve = done;
+      reject = fail;
     });
-    current.pending.set(kind, operation);
-    resolveCommand(run(current, kind));
-    return operation;
+    function finish(): void {
+      if (current.pending.get(kind)?.promise !== promise) return;
+      unregister?.();
+      current.pending.delete(kind);
+      resolve();
+    }
+    function fail(error: unknown): void {
+      reject(error);
+      finish();
+    }
+
+    const run = async (): Promise<void> => {
+      if (!existing) {
+        // 隐藏期间 GC 可释放缓存。新挂载先登记命令再重建条目，同步 added 通知中的取消仍然有效。
+        unregister = registerBeforeQueryCreation(cache, queryHash, finish);
+        retainLayoutObserver(current);
+        unregister();
+      }
+      const query = existing ?? current.observer?.getCurrentQuery();
+      if (!query || cachedQuery() !== query || current.pending.get(kind)?.promise !== promise) return;
+      const requests = queuedQueryRequests(cache, query);
+      requests.commands.add(finish);
+      unregister = () => {
+        requests.commands.delete(finish);
+      };
+      // 父布局前只有共享在途请求才需要临时保活；空闲命令等待布局，可避免隐藏视图续租缓存。
+      if (current.layoutReady || (requests.active() && query.getObserversCount() > 0))
+        retainLayoutObserver(current);
+      // 子布局可先登记并持有请求。父布局在本次同步提交中确认 owner 后才执行命令。
+      if (!existing || !current.layoutReady || !current.observer) await Promise.resolve();
+      while (
+        requests.commands.has(finish) &&
+        current.layoutReady &&
+        current.observer &&
+        cachedQuery() === query
+      ) {
+        let request = requests.active();
+        if (!request) {
+          const data = query.state.data;
+          // 在途刷新可能修复投影或生成新游标。只有即将发起翻页时才判断能否继续。
+          if (
+            kind === "loadOlder" &&
+            !(existing === undefined && data === undefined) &&
+            (data?.pages.at(-1)?.next_cursor == null || !(projectHistory(data) instanceof DirectorHistory))
+          ) {
+            return;
+          }
+          const started =
+            kind === "loadOlder" && data !== undefined
+              ? current.observer.fetchNextPage({ cancelRefetch: false })
+              : current.observer.refetch({ cancelRefetch: false });
+          void started.catch(fail);
+          request = requests.active();
+          if (!request || !requests.commands.has(finish)) return;
+        }
+        const matches = kind === (request.direction === "forward" ? "loadOlder" : "refetch");
+        try {
+          // 视图离开可以结束自己的等待，即使另一订阅仍在使用暂停的网络请求。
+          await Promise.race([request.promise, promise]);
+        } catch (error) {
+          // TanStack 静默取消被接管的请求。显式取消已同步移除命令，只有存活的命令能进入下一轮。
+          if (error instanceof CancelledError) {
+            const next = requests.active();
+            if (error.silent && next && next.promise !== request.promise) continue;
+            return;
+          }
+          if (kind === "loadOlder") return;
+        }
+        if (matches) return;
+      }
+    };
+
+    current.pending.set(kind, { promise, finish });
+    void run()
+      .then(finish, fail)
+      .then(() => {
+        // 隐藏的布局可能不会接手。等取消流程退出后再释放临时 observer，释放通知可同步启动另一次请求。
+        if (!current.layoutReady && current.pending.size === 0 && current.observer) disposeObserver(current);
+      });
+    return promise;
   }
 
   function mount(): () => void {
     const current = owner;
-    const observer = new InfiniteQueryObserver(client, options);
-    current.observer = observer;
-    confirmMount();
+    current.layoutReady = true;
+    retainLayoutObserver(current);
+    // Suspense 可断开 layout 而保留 passive 数据订阅，重新显示时不会再次运行 handOff。
+    if (subscribedQuery && subscribedQuery === cachedQuery()) releaseLayoutObserver(current);
     return () => {
-      delete current.observer;
+      current.layoutReady = false;
       owner = { pending: new Map() };
-      observer.destroy();
+      for (const command of current.pending.values()) command.finish();
+      disposeObserver(current);
     };
   }
 
-  return { options, mount, loadOlder: () => enqueue("loadOlder"), refetch: () => enqueue("refetch") };
+  function handOff(): () => void {
+    hasSubscribed = true;
+    subscribedQuery = cachedQuery();
+    releaseLayoutObserver(owner);
+    if (!subscribedQuery) {
+      for (const command of owner.pending.values()) command.finish();
+    }
+    return () => {
+      subscribedQuery = undefined;
+    };
+  }
+
+  return {
+    options,
+    commit,
+    mount,
+    handOff,
+    loadOlder: () => enqueue("loadOlder"),
+    refetch: () => enqueue("refetch")
+  };
 }
 
 export function useDirectorHistory(canonicalProjectId: string): DirectorHistoryQuery {
   const client = useQueryClient();
-  const scope = useMemo(() => createHistoryScope(client, canonicalProjectId), [client, canonicalProjectId]);
+  const [layoutGeneration, setLayoutGeneration] = useState(0);
+  useLayoutEffect(() => {
+    // StrictMode 同次提交重放时仍使用已渲染的代。真正断开时排入下一代，保证 memo 子树也会更新命令引用。
+    setLayoutGeneration(layoutGeneration);
+    return () => {
+      setLayoutGeneration(layoutGeneration + 1);
+    };
+  }, [layoutGeneration]);
+  const scope = useMemo(
+    () => createHistoryScope(client, canonicalProjectId),
+    [client, canonicalProjectId, layoutGeneration]
+  );
   const query = useInfiniteQuery(scope.options);
+  useInsertionEffect(scope.commit, [scope]);
   useLayoutEffect(scope.mount, [scope]);
+  useEffect(scope.handOff, [scope]);
 
   // 投影只描述这份缓存是否可展示。独立保留请求错误，让消费者能按最新的 404 / 网络错误处理。
   const projection = query.data;

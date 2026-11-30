@@ -1,0 +1,387 @@
+diff --git a/build/legacy/query.cjs b/build/legacy/query.cjs
+index 2c3032bda14925ae49be50b176385ee5c1ce1b13..3ea3f85780e58a9f0fe97a31704ea1a4b63bd45a 100644
+--- a/build/legacy/query.cjs
++++ b/build/legacy/query.cjs
+@@ -231,13 +231,6 @@ var Query = class extends require_removable.Removable {
+ 		const behavior = require_classPrivateFieldSet2._classPrivateFieldGet2(_queryType, this) === "infinite" ? require_infiniteQueryBehavior.infiniteQueryBehavior(this.options.pages) : this.options.behavior;
+ 		behavior === null || behavior === void 0 || behavior.onFetch(context, this);
+ 		require_classPrivateFieldSet2._classPrivateFieldSet2(_revertState, this, this.state);
+-		if (this.state.fetchStatus === "idle" || this.state.fetchMeta !== ((_context$fetchOptions = context.fetchOptions) === null || _context$fetchOptions === void 0 ? void 0 : _context$fetchOptions.meta)) {
+-			var _context$fetchOptions2;
+-			require_classPrivateFieldSet2._assertClassBrand(_Query_brand, this, _dispatch).call(this, {
+-				type: "fetch",
+-				meta: (_context$fetchOptions2 = context.fetchOptions) === null || _context$fetchOptions2 === void 0 ? void 0 : _context$fetchOptions2.meta
+-			});
+-		}
+ 		const retryer = require_classPrivateFieldSet2._classPrivateFieldSet2(_retryer, this, require_retryer.createRetryer({
+ 			initialPromise: fetchOptions === null || fetchOptions === void 0 ? void 0 : fetchOptions.initialPromise,
+ 			fn: context.fetchFn,
+@@ -268,6 +261,13 @@ var Query = class extends require_removable.Removable {
+ 		}));
+ 		try {
+ 			var _classPrivateFieldGet8, _classPrivateFieldGet9, _classPrivateFieldGet10, _classPrivateFieldGet11;
++			if (this.state.fetchStatus === "idle" || this.state.fetchMeta !== ((_context$fetchOptions = context.fetchOptions) === null || _context$fetchOptions === void 0 ? void 0 : _context$fetchOptions.meta)) {
++				var _context$fetchOptions2;
++				require_classPrivateFieldSet2._assertClassBrand(_Query_brand, this, _dispatch).call(this, {
++					type: "fetch",
++					meta: (_context$fetchOptions2 = context.fetchOptions) === null || _context$fetchOptions2 === void 0 ? void 0 : _context$fetchOptions2.meta
++				});
++			}
+ 			const data = await retryer.start();
+ 			if (data === void 0) {
+ 				if (process.env.NODE_ENV !== "production") console.error(`Query data cannot be undefined. Please make sure to return a value other than undefined from your query function. Affected query key: ${this.queryHash}`);
+@@ -285,6 +285,7 @@ var Query = class extends require_removable.Removable {
+ 					if (this.state.data === void 0) throw error;
+ 					return this.state.data;
+ 				}
++				if (require_classPrivateFieldSet2._classPrivateFieldGet2(_retryer, this) !== retryer) throw error;
+ 			}
+ 			require_classPrivateFieldSet2._assertClassBrand(_Query_brand, this, _dispatch).call(this, {
+ 				type: "error",
+@@ -294,7 +295,10 @@ var Query = class extends require_removable.Removable {
+ 			(_classPrivateFieldGet14 = (_classPrivateFieldGet15 = require_classPrivateFieldSet2._classPrivateFieldGet2(_cache, this).config).onSettled) === null || _classPrivateFieldGet14 === void 0 || _classPrivateFieldGet14.call(_classPrivateFieldGet15, this.state.data, error, this);
+ 			throw error;
+ 		} finally {
+-			if (require_classPrivateFieldSet2._classPrivateFieldGet2(_retryer, this) === retryer) require_classPrivateFieldSet2._classPrivateFieldSet2(_retryer, this, void 0);
++			if (require_classPrivateFieldSet2._classPrivateFieldGet2(_retryer, this) === retryer) {
++				require_classPrivateFieldSet2._classPrivateFieldSet2(_retryer, this, void 0);
++				if (this.state.fetchStatus !== "idle") this.setState({ fetchStatus: "idle" });
++			}
+ 			this.scheduleGc();
+ 		}
+ 	}
+diff --git a/build/legacy/query.js b/build/legacy/query.js
+index ee25fb98efeb681fe6f60020c0a3c213d12b6acb..34c2906ad1a49ce1d748cdae1e2926896f4af842 100644
+--- a/build/legacy/query.js
++++ b/build/legacy/query.js
+@@ -230,13 +230,6 @@ var Query = class extends Removable {
+ 		const behavior = _classPrivateFieldGet2(_queryType, this) === "infinite" ? infiniteQueryBehavior(this.options.pages) : this.options.behavior;
+ 		behavior === null || behavior === void 0 || behavior.onFetch(context, this);
+ 		_classPrivateFieldSet2(_revertState, this, this.state);
+-		if (this.state.fetchStatus === "idle" || this.state.fetchMeta !== ((_context$fetchOptions = context.fetchOptions) === null || _context$fetchOptions === void 0 ? void 0 : _context$fetchOptions.meta)) {
+-			var _context$fetchOptions2;
+-			_assertClassBrand(_Query_brand, this, _dispatch).call(this, {
+-				type: "fetch",
+-				meta: (_context$fetchOptions2 = context.fetchOptions) === null || _context$fetchOptions2 === void 0 ? void 0 : _context$fetchOptions2.meta
+-			});
+-		}
+ 		const retryer = _classPrivateFieldSet2(_retryer, this, createRetryer({
+ 			initialPromise: fetchOptions === null || fetchOptions === void 0 ? void 0 : fetchOptions.initialPromise,
+ 			fn: context.fetchFn,
+@@ -267,6 +260,13 @@ var Query = class extends Removable {
+ 		}));
+ 		try {
+ 			var _classPrivateFieldGet8, _classPrivateFieldGet9, _classPrivateFieldGet10, _classPrivateFieldGet11;
++			if (this.state.fetchStatus === "idle" || this.state.fetchMeta !== ((_context$fetchOptions = context.fetchOptions) === null || _context$fetchOptions === void 0 ? void 0 : _context$fetchOptions.meta)) {
++				var _context$fetchOptions2;
++				_assertClassBrand(_Query_brand, this, _dispatch).call(this, {
++					type: "fetch",
++					meta: (_context$fetchOptions2 = context.fetchOptions) === null || _context$fetchOptions2 === void 0 ? void 0 : _context$fetchOptions2.meta
++				});
++			}
+ 			const data = await retryer.start();
+ 			if (data === void 0) {
+ 				if (process.env.NODE_ENV !== "production") console.error(`Query data cannot be undefined. Please make sure to return a value other than undefined from your query function. Affected query key: ${this.queryHash}`);
+@@ -284,6 +284,7 @@ var Query = class extends Removable {
+ 					if (this.state.data === void 0) throw error;
+ 					return this.state.data;
+ 				}
++				if (_classPrivateFieldGet2(_retryer, this) !== retryer) throw error;
+ 			}
+ 			_assertClassBrand(_Query_brand, this, _dispatch).call(this, {
+ 				type: "error",
+@@ -293,7 +294,10 @@ var Query = class extends Removable {
+ 			(_classPrivateFieldGet14 = (_classPrivateFieldGet15 = _classPrivateFieldGet2(_cache, this).config).onSettled) === null || _classPrivateFieldGet14 === void 0 || _classPrivateFieldGet14.call(_classPrivateFieldGet15, this.state.data, error, this);
+ 			throw error;
+ 		} finally {
+-			if (_classPrivateFieldGet2(_retryer, this) === retryer) _classPrivateFieldSet2(_retryer, this, void 0);
++			if (_classPrivateFieldGet2(_retryer, this) === retryer) {
++				_classPrivateFieldSet2(_retryer, this, void 0);
++				if (this.state.fetchStatus !== "idle") this.setState({ fetchStatus: "idle" });
++			}
+ 			this.scheduleGc();
+ 		}
+ 	}
+diff --git a/build/legacy/retryer.cjs b/build/legacy/retryer.cjs
+index 48b064ea1ded65af0cb7a01beb31c404c8843348..c0ddae6452e0f8ed37b427614ab62bc90e3b099f 100644
+--- a/build/legacy/retryer.cjs
++++ b/build/legacy/retryer.cjs
+@@ -54,19 +54,20 @@ function createRetryer(config) {
+ 	const canStart = () => canFetch(config.networkMode) && config.canRun();
+ 	const resolve = (value) => {
+ 		if (!isResolved()) {
+-			continueFn === null || continueFn === void 0 || continueFn();
+ 			status = "resolved";
++			continueFn === null || continueFn === void 0 || continueFn();
+ 			promiseResolve(value);
+ 		}
+ 	};
+ 	const reject = (value) => {
+ 		if (!isResolved()) {
+-			continueFn === null || continueFn === void 0 || continueFn();
+ 			status = "rejected";
++			continueFn === null || continueFn === void 0 || continueFn();
+ 			promiseReject(value);
+ 		}
+ 	};
+ 	const pause = () => {
++		if (isResolved()) return Promise.resolve();
+ 		return new Promise((continueResolve) => {
+ 			var _config$onPause;
+ 			continueFn = (value) => {
+diff --git a/build/legacy/retryer.js b/build/legacy/retryer.js
+index cb3c2b1f30b36088597ebc16d92498643531243e..c9d34d64f3303fd861f19878a13f60424a65d653 100644
+--- a/build/legacy/retryer.js
++++ b/build/legacy/retryer.js
+@@ -53,19 +53,20 @@ function createRetryer(config) {
+ 	const canStart = () => canFetch(config.networkMode) && config.canRun();
+ 	const resolve = (value) => {
+ 		if (!isResolved()) {
+-			continueFn === null || continueFn === void 0 || continueFn();
+ 			status = "resolved";
++			continueFn === null || continueFn === void 0 || continueFn();
+ 			promiseResolve(value);
+ 		}
+ 	};
+ 	const reject = (value) => {
+ 		if (!isResolved()) {
+-			continueFn === null || continueFn === void 0 || continueFn();
+ 			status = "rejected";
++			continueFn === null || continueFn === void 0 || continueFn();
+ 			promiseReject(value);
+ 		}
+ 	};
+ 	const pause = () => {
++		if (isResolved()) return Promise.resolve();
+ 		return new Promise((continueResolve) => {
+ 			var _config$onPause;
+ 			continueFn = (value) => {
+diff --git a/build/modern/query.cjs b/build/modern/query.cjs
+index 3bfe5d06b3b1343a503296d92d448508872b8a4a..108efd2c56c2ca2e7d0705e9d64da4fa46de227d 100644
+--- a/build/modern/query.cjs
++++ b/build/modern/query.cjs
+@@ -211,10 +211,6 @@ var Query = class extends require_removable.Removable {
+ 		const context = createFetchContext();
+ 		(this.#queryType === "infinite" ? require_infiniteQueryBehavior.infiniteQueryBehavior(this.options.pages) : this.options.behavior)?.onFetch(context, this);
+ 		this.#revertState = this.state;
+-		if (this.state.fetchStatus === "idle" || this.state.fetchMeta !== context.fetchOptions?.meta) this.#dispatch({
+-			type: "fetch",
+-			meta: context.fetchOptions?.meta
+-		});
+ 		const retryer = this.#retryer = require_retryer.createRetryer({
+ 			initialPromise: fetchOptions?.initialPromise,
+ 			fn: context.fetchFn,
+@@ -244,6 +240,10 @@ var Query = class extends require_removable.Removable {
+ 			canRun: () => true
+ 		});
+ 		try {
++			if (this.state.fetchStatus === "idle" || this.state.fetchMeta !== context.fetchOptions?.meta) this.#dispatch({
++				type: "fetch",
++				meta: context.fetchOptions?.meta
++			});
+ 			const data = await retryer.start();
+ 			if (data === void 0) {
+ 				if (process.env.NODE_ENV !== "production") console.error(`Query data cannot be undefined. Please make sure to return a value other than undefined from your query function. Affected query key: ${this.queryHash}`);
+@@ -260,6 +260,7 @@ var Query = class extends require_removable.Removable {
+ 					if (this.state.data === void 0) throw error;
+ 					return this.state.data;
+ 				}
++				if (this.#retryer !== retryer) throw error;
+ 			}
+ 			this.#dispatch({
+ 				type: "error",
+@@ -269,7 +270,10 @@ var Query = class extends require_removable.Removable {
+ 			this.#cache.config.onSettled?.(this.state.data, error, this);
+ 			throw error;
+ 		} finally {
+-			if (this.#retryer === retryer) this.#retryer = void 0;
++			if (this.#retryer === retryer) {
++				this.#retryer = void 0;
++				if (this.state.fetchStatus !== "idle") this.setState({ fetchStatus: "idle" });
++			}
+ 			this.scheduleGc();
+ 		}
+ 	}
+diff --git a/build/modern/query.js b/build/modern/query.js
+index a8e3b50f837dc44936ecbe1f91d53bf1ba3acc5f..1a4aae857a492608d4ae156c3a9ffc32cb88d7f8 100644
+--- a/build/modern/query.js
++++ b/build/modern/query.js
+@@ -210,10 +210,6 @@ var Query = class extends Removable {
+ 		const context = createFetchContext();
+ 		(this.#queryType === "infinite" ? infiniteQueryBehavior(this.options.pages) : this.options.behavior)?.onFetch(context, this);
+ 		this.#revertState = this.state;
+-		if (this.state.fetchStatus === "idle" || this.state.fetchMeta !== context.fetchOptions?.meta) this.#dispatch({
+-			type: "fetch",
+-			meta: context.fetchOptions?.meta
+-		});
+ 		const retryer = this.#retryer = createRetryer({
+ 			initialPromise: fetchOptions?.initialPromise,
+ 			fn: context.fetchFn,
+@@ -243,6 +239,10 @@ var Query = class extends Removable {
+ 			canRun: () => true
+ 		});
+ 		try {
++			if (this.state.fetchStatus === "idle" || this.state.fetchMeta !== context.fetchOptions?.meta) this.#dispatch({
++				type: "fetch",
++				meta: context.fetchOptions?.meta
++			});
+ 			const data = await retryer.start();
+ 			if (data === void 0) {
+ 				if (process.env.NODE_ENV !== "production") console.error(`Query data cannot be undefined. Please make sure to return a value other than undefined from your query function. Affected query key: ${this.queryHash}`);
+@@ -259,6 +259,7 @@ var Query = class extends Removable {
+ 					if (this.state.data === void 0) throw error;
+ 					return this.state.data;
+ 				}
++				if (this.#retryer !== retryer) throw error;
+ 			}
+ 			this.#dispatch({
+ 				type: "error",
+@@ -268,7 +269,10 @@ var Query = class extends Removable {
+ 			this.#cache.config.onSettled?.(this.state.data, error, this);
+ 			throw error;
+ 		} finally {
+-			if (this.#retryer === retryer) this.#retryer = void 0;
++			if (this.#retryer === retryer) {
++				this.#retryer = void 0;
++				if (this.state.fetchStatus !== "idle") this.setState({ fetchStatus: "idle" });
++			}
+ 			this.scheduleGc();
+ 		}
+ 	}
+diff --git a/build/modern/retryer.cjs b/build/modern/retryer.cjs
+index dd363c3f6e5f51786d92b711b4f94aaa77687b79..00ab966dd83d0d8e7553dac91e1b6f33e6d12f43 100644
+--- a/build/modern/retryer.cjs
++++ b/build/modern/retryer.cjs
+@@ -53,19 +53,20 @@ function createRetryer(config) {
+ 	const canStart = () => canFetch(config.networkMode) && config.canRun();
+ 	const resolve = (value) => {
+ 		if (!isResolved()) {
+-			continueFn?.();
+ 			status = "resolved";
++			continueFn?.();
+ 			promiseResolve(value);
+ 		}
+ 	};
+ 	const reject = (value) => {
+ 		if (!isResolved()) {
+-			continueFn?.();
+ 			status = "rejected";
++			continueFn?.();
+ 			promiseReject(value);
+ 		}
+ 	};
+ 	const pause = () => {
++		if (isResolved()) return Promise.resolve();
+ 		return new Promise((continueResolve) => {
+ 			continueFn = (value) => {
+ 				if (isResolved() || canContinue()) continueResolve(value);
+diff --git a/build/modern/retryer.js b/build/modern/retryer.js
+index 489eded234890620985b3680218780c817f828ad..2351b311a6a7f38f36a5ea1492970234fdc63336 100644
+--- a/build/modern/retryer.js
++++ b/build/modern/retryer.js
+@@ -52,19 +52,20 @@ function createRetryer(config) {
+ 	const canStart = () => canFetch(config.networkMode) && config.canRun();
+ 	const resolve = (value) => {
+ 		if (!isResolved()) {
+-			continueFn?.();
+ 			status = "resolved";
++			continueFn?.();
+ 			promiseResolve(value);
+ 		}
+ 	};
+ 	const reject = (value) => {
+ 		if (!isResolved()) {
+-			continueFn?.();
+ 			status = "rejected";
++			continueFn?.();
+ 			promiseReject(value);
+ 		}
+ 	};
+ 	const pause = () => {
++		if (isResolved()) return Promise.resolve();
+ 		return new Promise((continueResolve) => {
+ 			continueFn = (value) => {
+ 				if (isResolved() || canContinue()) continueResolve(value);
+diff --git a/src/query.ts b/src/query.ts
+index aa18e975af7655e92210dee0422930daa1a8a0b8..5ffd9289c5d0149045d7d6197057c54e682397e4 100644
+--- a/src/query.ts
++++ b/src/query.ts
+@@ -521,14 +521,6 @@ export class Query<
+     // Store state in case the current fetch needs to be reverted
+     this.#revertState = this.state
+ 
+-    // Set to fetching state if not already in it
+-    if (
+-      this.state.fetchStatus === 'idle' ||
+-      this.state.fetchMeta !== context.fetchOptions?.meta
+-    ) {
+-      this.#dispatch({ type: 'fetch', meta: context.fetchOptions?.meta })
+-    }
+-
+     // Try to fetch the data
+     const retryer = (this.#retryer = createRetryer({
+       initialPromise: fetchOptions?.initialPromise as
+@@ -560,6 +552,13 @@ export class Query<
+     }))
+ 
+     try {
++      // Publish only after the retryer can be cancelled, including from a synchronous observer.
++      if (
++        this.state.fetchStatus === 'idle' ||
++        this.state.fetchMeta !== context.fetchOptions?.meta
++      ) {
++        this.#dispatch({ type: 'fetch', meta: context.fetchOptions?.meta })
++      }
+       const data = await retryer.start()
+       // this is more of a runtime guard
+       // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+@@ -597,6 +596,8 @@ export class Query<
+           }
+           return this.state.data
+         }
++        // A cancelled predecessor cannot publish an error over an independent fetch.
++        if (this.#retryer !== retryer) throw error
+       }
+       this.#dispatch({
+         type: 'error',
+@@ -620,6 +621,10 @@ export class Query<
+       // result (a second copy after structural sharing) for the query's lifetime
+       if (this.#retryer === retryer) {
+         this.#retryer = undefined
++        // Silent cancellation may have no successor to publish a terminal state.
++        if (this.state.fetchStatus !== 'idle') {
++          this.setState({ fetchStatus: 'idle' })
++        }
+       }
+       // Schedule query gc after fetching
+       this.scheduleGc()
+diff --git a/src/retryer.ts b/src/retryer.ts
+index 73fa0746d4b24833273c7d0ef1c110e2f895ed06..ccbde08f153b95bee7d071e1264de849072f2481 100644
+--- a/src/retryer.ts
++++ b/src/retryer.ts
+@@ -116,21 +116,23 @@ export function createRetryer<TData = unknown, TError = DefaultError>(
+ 
+   const resolve = (value: any) => {
+     if (!isResolved()) {
+-      continueFn?.()
+       status = 'resolved'
++      continueFn?.()
+       promiseResolve(value)
+     }
+   }
+ 
+   const reject = (value: any) => {
+     if (!isResolved()) {
+-      continueFn?.()
+       status = 'rejected'
++      continueFn?.()
+       promiseReject(value)
+     }
+   }
+ 
+   const pause = () => {
++    // Both initial startup and a delayed retry can arrive after cancellation.
++    if (isResolved()) return Promise.resolve()
+     return new Promise((continueResolve) => {
+       continueFn = (value) => {
+         if (isResolved() || canContinue()) {
