@@ -83,6 +83,13 @@ export interface DirectorHistoryQuery {
 }
 
 type HistoryCommand = "refetch" | "loadOlder";
+interface PendingCommand {
+  kind: HistoryCommand;
+  promise: Promise<void>;
+  finish: () => void;
+  waitingFor?: Promise<unknown>;
+  resumeAfterSubscribe?: () => void;
+}
 type HistoryObserver = InfiniteQueryObserver<
   DirectorHistoryPage,
   Error,
@@ -94,7 +101,7 @@ interface CommandOwner {
   observer?: HistoryObserver;
   layoutReady?: boolean;
   layoutLease?: "acquiring" | (() => void);
-  pending: Map<HistoryCommand, { promise: Promise<void>; finish: () => void }>;
+  pending: Set<PendingCommand>;
 }
 
 function releaseLayoutObserver(current: CommandOwner): void {
@@ -122,7 +129,7 @@ function createHistoryScope(client: QueryClient, canonicalProjectId: string) {
     getNextPageParam: (page) => page.next_cursor,
     select: projectHistory
   });
-  let owner: CommandOwner = { pending: new Map() };
+  let owner: CommandOwner = { pending: new Set() };
   let committed = false;
   let hasSubscribed = false;
   let subscribedQuery: ReturnType<typeof cachedQuery>;
@@ -168,10 +175,15 @@ function createHistoryScope(client: QueryClient, canonicalProjectId: string) {
   function enqueue(kind: HistoryCommand): Promise<void> {
     if (!committed) return Promise.resolve();
     const current = owner;
-    const pending = current.pending.get(kind);
-    if (pending) return pending.promise;
     const existing = cachedQuery();
     if (!existing && hasSubscribed) return Promise.resolve();
+    const active = existing && queuedQueryRequests(cache, existing).active();
+    // 同一次 GET 的调用共用等待。前置刷新也有独立身份，它的失败不能提前结束后来登记的翻页。
+    for (const pending of current.pending) {
+      if (pending.kind === kind && (!pending.waitingFor || pending.waitingFor === active?.promise)) {
+        return pending.promise;
+      }
+    }
     let unregister: (() => void) | undefined;
     let resolve!: () => void;
     let reject!: (cause: unknown) => void;
@@ -180,9 +192,9 @@ function createHistoryScope(client: QueryClient, canonicalProjectId: string) {
       reject = fail;
     });
     function finish(): void {
-      if (current.pending.get(kind)?.promise !== promise) return;
+      if (!current.pending.delete(command)) return;
       unregister?.();
-      current.pending.delete(kind);
+      command.resumeAfterSubscribe?.();
       resolve();
     }
     function fail(error: unknown): void {
@@ -191,73 +203,94 @@ function createHistoryScope(client: QueryClient, canonicalProjectId: string) {
     }
 
     const run = async (): Promise<void> => {
-      if (!existing) {
-        // 隐藏期间 GC 可释放缓存。新挂载先登记命令再重建条目，同步 added 通知中的取消仍然有效。
-        unregister = registerBeforeQueryCreation(cache, queryHash, finish);
-        retainLayoutObserver(current);
-        unregister();
-      }
-      const query = existing ?? current.observer?.getCurrentQuery();
-      if (!query || cachedQuery() !== query || current.pending.get(kind)?.promise !== promise) return;
-      const requests = queuedQueryRequests(cache, query);
-      requests.commands.add(finish);
-      unregister = () => {
-        requests.commands.delete(finish);
-      };
-      // 父布局前只有共享在途请求才需要临时保活；空闲命令等待布局，可避免隐藏视图续租缓存。
-      if (current.layoutReady || (requests.active() && query.getObserversCount() > 0))
-        retainLayoutObserver(current);
-      // 子布局可先登记并持有请求。父布局在本次同步提交中确认 owner 后才执行命令。
-      if (!existing || !current.layoutReady || !current.observer) await Promise.resolve();
-      while (
-        requests.commands.has(finish) &&
-        current.layoutReady &&
-        current.observer &&
-        cachedQuery() === query
-      ) {
-        let request = requests.active();
-        if (!request) {
-          const data = query.state.data;
-          // 在途刷新可能修复投影或生成新游标。只有即将发起翻页时才判断能否继续。
-          if (
-            kind === "loadOlder" &&
-            !(existing === undefined && data === undefined) &&
-            (data?.pages.at(-1)?.next_cursor == null || !(projectHistory(data) instanceof DirectorHistory))
-          ) {
-            return;
-          }
-          const started =
-            kind === "loadOlder" && data !== undefined
-              ? current.observer.fetchNextPage({ cancelRefetch: false })
-              : current.observer.refetch({ cancelRefetch: false });
-          void started.catch(fail);
-          request = requests.active();
-          if (!request || !requests.commands.has(finish)) return;
+      try {
+        if (!existing) {
+          // 隐藏期间 GC 可释放缓存。新挂载先登记命令再重建条目，同步 added 通知中的取消仍然有效。
+          unregister = registerBeforeQueryCreation(cache, queryHash, finish);
+          retainLayoutObserver(current);
+          unregister();
         }
-        const matches = kind === (request.direction === "forward" ? "loadOlder" : "refetch");
-        try {
-          // 视图离开可以结束自己的等待，即使另一订阅仍在使用暂停的网络请求。
-          await Promise.race([request.promise, promise]);
-        } catch (error) {
-          // TanStack 静默取消被接管的请求。显式取消已同步移除命令，只有存活的命令能进入下一轮。
-          if (error instanceof CancelledError) {
-            const next = requests.active();
-            if (error.silent && next && next.promise !== request.promise) continue;
-            return;
+        const query = existing ?? current.observer?.getCurrentQuery();
+        if (!query || cachedQuery() !== query || !current.pending.has(command)) return;
+        const requests = queuedQueryRequests(cache, query);
+        requests.commands.add(finish);
+        unregister = () => {
+          requests.commands.delete(finish);
+        };
+        // 父布局前只有共享在途请求才需要临时保活；空闲命令等待布局，可避免隐藏视图续租缓存。
+        if (current.layoutReady || (requests.active() && query.getObserversCount() > 0))
+          retainLayoutObserver(current);
+        // 子布局可先登记并持有请求。父布局在本次同步提交中确认 owner 后才执行命令。
+        if (!existing || !current.layoutReady || !current.observer) await Promise.resolve();
+        while (
+          requests.commands.has(finish) &&
+          current.layoutReady &&
+          current.observer &&
+          cachedQuery() === query
+        ) {
+          delete command.waitingFor;
+          // 同批另一项目的回滚可以先发起此命令，等待本项目已选中的旧请求退出后再读取游标、加入或发起 GET。
+          const cancelling = requests.pendingCancellation();
+          if (cancelling) {
+            await Promise.allSettled([cancelling]);
+            continue;
           }
-          if (kind === "loadOlder") return;
+          let request = requests.active();
+          if (!request) {
+            // 数据 observer 在订阅时才决定首屏是否刷新。布局可登记命令或加入在途请求，空闲时等它接手再发 GET。
+            if (!subscribedQuery) {
+              await new Promise<void>((resume) => {
+                command.resumeAfterSubscribe = resume;
+              });
+              delete command.resumeAfterSubscribe;
+              continue;
+            }
+            const data = query.state.data;
+            // 在途刷新可能修复投影或生成新游标。只有即将发起翻页时才判断能否继续。
+            if (
+              kind === "loadOlder" &&
+              (data?.pages.at(-1)?.next_cursor == null || !(projectHistory(data) instanceof DirectorHistory))
+            ) {
+              return;
+            }
+            const started =
+              kind === "loadOlder"
+                ? current.observer.fetchNextPage({ cancelRefetch: false })
+                : current.observer.refetch({ cancelRefetch: false });
+            void started.catch(fail);
+            request = requests.active();
+            if (!request || !requests.commands.has(finish)) return;
+          }
+          const matches = kind === (request.direction === "forward" ? "loadOlder" : "refetch");
+          command.waitingFor = request.promise;
+          try {
+            // 视图离开可以结束自己的等待，即使另一订阅仍在使用暂停的网络请求。
+            await Promise.race([request.promise, promise]);
+          } catch (error) {
+            // TanStack 静默取消被接管的请求。显式取消已同步移除命令，只有存活的命令能进入下一轮。
+            if (error instanceof CancelledError) {
+              const next = requests.active();
+              if (error.silent && next && next.promise !== request.promise) continue;
+              return;
+            }
+            if (kind === "loadOlder") return;
+          }
+          if (matches) return;
         }
-        if (matches) return;
+      } catch (error) {
+        reject(error);
+      } finally {
+        // 无游标等同步终态也要立即移出队列，同栈接手的新请求才能登记自己的命令。
+        finish();
       }
     };
 
-    current.pending.set(kind, { promise, finish });
-    void run()
-      .then(finish, fail)
-      .then(() => {
-        // 隐藏的布局可能不会接手。等取消流程退出后再释放临时 observer，释放通知可同步启动另一次请求。
-        if (!current.layoutReady && current.pending.size === 0 && current.observer) disposeObserver(current);
-      });
+    const command: PendingCommand = { kind, promise, finish };
+    current.pending.add(command);
+    void run().then(() => {
+      // 隐藏的布局可能不会接手。等取消流程退出后再释放临时 observer，释放通知可同步启动另一次请求。
+      if (!current.layoutReady && current.pending.size === 0 && current.observer) disposeObserver(current);
+    });
     return promise;
   }
 
@@ -269,8 +302,8 @@ function createHistoryScope(client: QueryClient, canonicalProjectId: string) {
     if (subscribedQuery && subscribedQuery === cachedQuery()) releaseLayoutObserver(current);
     return () => {
       current.layoutReady = false;
-      owner = { pending: new Map() };
-      for (const command of current.pending.values()) command.finish();
+      owner = { pending: new Set() };
+      for (const command of current.pending) command.finish();
       disposeObserver(current);
     };
   }
@@ -279,8 +312,9 @@ function createHistoryScope(client: QueryClient, canonicalProjectId: string) {
     hasSubscribed = true;
     subscribedQuery = cachedQuery();
     releaseLayoutObserver(owner);
-    if (!subscribedQuery) {
-      for (const command of owner.pending.values()) command.finish();
+    for (const command of owner.pending) {
+      if (subscribedQuery) command.resumeAfterSubscribe?.();
+      else command.finish();
     }
     return () => {
       subscribedQuery = undefined;

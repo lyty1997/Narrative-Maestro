@@ -7,6 +7,7 @@
 import type { CancelOptions, Query, QueryCache } from "@tanstack/react-query";
 
 type RequestQuery = Pick<Query, "promise" | "cancel" | "state" | "getObserversCount">;
+const scheduledCancellations = new WeakMap<Promise<unknown>, CancelOptions>();
 
 class QueryRequests {
   readonly commands = new Set<() => void>();
@@ -16,8 +17,14 @@ class QueryRequests {
 
   active() {
     const promise = this.query.promise;
-    if (!promise || this.query.state.fetchStatus === "idle" || this.cancelled.has(promise)) return;
+    if (!promise || this.query.state.fetchStatus === "idle") return;
+    if (this.cancelled.has(promise) || scheduledCancellations.has(promise)) return;
     return { promise, direction: this.query.state.fetchMeta?.fetchMore?.direction };
+  }
+
+  pendingCancellation(): Promise<unknown> | undefined {
+    const network = this.query.promise;
+    return network && scheduledCancellations.has(network) ? network : undefined;
   }
 
   cancelNetwork(options: CancelOptions): Promise<void> {
@@ -70,14 +77,31 @@ export function queuedQueryRequests(cache: QueryCache, query: RequestQuery): Que
   return requests;
 }
 
-export function cancelQueryAndCommands(
+export function cancelQueryBatch(
   cache: QueryCache,
-  query: Query,
+  queries: readonly Query[],
   options: CancelOptions
-): Promise<void> {
-  const waiting = awaitingByCache.get(cache)?.get(query.queryHash);
-  if (waiting && cache.get(query.queryHash) === query) {
-    for (const finish of [...waiting]) finish();
+): Promise<unknown>[] {
+  const commands = new Set<() => void>();
+  const networks: { query: Query; network: Promise<unknown> }[] = [];
+  // Query.cancel 会同步发布回滚；首条通知前，固定整批命令和网络身份，包括 added 内尚未交接的命令。
+  for (const query of queries) {
+    if (cache.get(query.queryHash) === query) {
+      for (const finish of awaitingByCache.get(cache)?.get(query.queryHash) ?? []) commands.add(finish);
+    }
+    for (const finish of requestsByQuery.get(query)?.commands ?? []) commands.add(finish);
+    const network = query.promise;
+    if (network) {
+      networks.push({ query, network });
+      if (!scheduledCancellations.has(network)) scheduledCancellations.set(network, options);
+    }
   }
-  return requestsByQuery.get(query)?.cancel(options) ?? query.cancel(options);
+  for (const finish of commands) finish();
+  return networks.map(({ query, network }) => {
+    const scheduled = scheduledCancellations.get(network);
+    scheduledCancellations.delete(network);
+    // 前一条回滚可能已触发嵌套取消、移除或替代网络。当前批次只等待原请求。
+    if (!scheduled || query.promise !== network) return network;
+    return requestsByQuery.get(query)?.cancelNetwork(scheduled) ?? query.cancel(scheduled);
+  });
 }

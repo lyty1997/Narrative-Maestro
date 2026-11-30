@@ -56,13 +56,13 @@ GitHub：https://github.com/lyty1997
 | WEB-06 | Writer `done.succeeded`、usage journal、`attempt_status`、terminal replay | 跨 chunk 成功证据由 shared 纯 validator 单源校验：live success 必须观察到至少一个 succeeded attempt，terminal IDs 覆盖 journal 且保持有序后缀；只有 virgin mapper 产生、consumer 识别为规范 `progress(completed) + done.succeeded` 的 terminal replay 可放宽成功 attempt，两端必须复用同一校验、穷尽 violation 并共用反例。 |
 | WEB-07 | unknown props、getter、继承属性、validate 后再次读取、nested normalizer | 不可信 object 的校验与消费必须共用一次性读取的局部值或不可变快照；normalized model 不保留 raw source，normalizer 对自己登记的冻结快照必须幂等；record 只复制 own enumerable 标量，禁止 validate 后由子组件再次读取原对象，并以 getter 漂移和 inherited property 反例验收。 |
 | WEB-08 | conflict snapshot、20,000、500,000、展示文本上限                 | 通用 conflict 展示层不得拿单个 DTO 字段上限判整个快照损坏；完整保留已验证的本地/current 文本，以固定高度滚动视口约束布局，并用现行契约最大快照回归。 |
-| WEB-09 | TanStack infinite query、`fetchNextPage`、`invalidateQueries`、`cancelQueries`、离线翻页 | 命令等待实际请求并记录方向，刷新成功后用已提交的游标与投影决定能否翻页。显式取消同步结束命中的排队命令。升级 query-core 5.102.8 的锁版本补丁时，验证启动通知内取消或清缓存、同栈重开、成功通知内再次失效。独立静默取消应保留缓存并结束加载，已取消的退避到期后不能重新发布暂停或覆盖接手请求。断言实际 GET、命令结算、加载标志及最后一个订阅离开后的缓存回收。 |
+| WEB-09 | TanStack infinite query、`fetchNextPage`、`invalidateQueries`、`cancelQueries`、离线翻页 | 命令按实际等待的请求去重，刷新成功后沿新游标翻页。用成功或失败通知内的再次调用核对每个调用结算时的缓存。批量取消在首条回滚通知前固定整批命令与请求身份，用相反的缓存插入顺序验证重入。升级 query-core 5.102.8 的锁版本补丁时，验证启动通知内取消或清缓存、同栈重开、成功通知内再次失效。独立静默取消应保留缓存并结束加载，已取消的退避到期后不能重新发布暂停或覆盖接手请求。断言实际 GET、命令结算、加载标志及最后一个订阅离开后的缓存回收。 |
 | WEB-10 | TanStack mutation、offline、`retry:false`、paused、reconnect、unmount | `retry:false` 不阻止默认 `networkMode:"online"` 把首次执行暂停到重连；全局 mutation 固定 `networkMode:"always"`，让 feature owner 立即观察并结算失败，same-key 重试只由显式操作触发，并以离线提交→卸载→重连零续发验收。 |
 | WEB-11 | `invalidateQueries`、active refetch、刷新失败未显示、`throwOnError` | TanStack 默认吞掉 active refetch rejection；需要暴露 refresh 状态的 cache invalidation 基元必须传 `{ throwOnError:true }`，并以 active observer 的 refetch 失败反例验收。 |
 | WEB-12 | canonical body、raw edit、trim、idempotency key、identity             | 语义身份必须按“先 canonicalize → 与保留基线比较 → 最后分配 identity”的顺序建立；不能用 raw 表示变化代替语义变化，并以等价变换与改后还原反例验收。 |
 | WEB-13 | ISODate、`slice(0, 10)`、UTC、`updated_at`、`user.timezone`、日界/月界 | ISO timestamp 表示 instant，不代表用户日历字段；用户可见日期必须用 authenticated session 的 IANA timezone 显式投影，不能依赖 wire offset 或运行宿主默认时区；脏 timezone 只回退该字段的契约默认值，并以正/负时区跨日、同 instant 不同 offset 与脏值反例验收。 |
 | WEB-14 | WorkspaceShell、loading、stable frame、`100dvh`、sticky sidebar、短视口 | 数据准入只隔离权威 context 与业务 child，不得卸载项目无关 frame；固定高度 flex rail 必须指定 `min-height:0` 的纵向滚动 owner。实际渲染同时覆盖 pending→ready 连续性与宽度×高度轴，不能只测成功稳态和竖屏。 |
-| WEB-15 | TanStack Query、切换 query key、命令引用、子组件 layout effect | 对外命令绑定当前 client、项目和挂载周期，引用保持稳定。子组件可在父布局就绪前发起命令，同项目旧视图也可在新视图订阅前退订。交接期间须保留新视图登记的命令及仍有接手者的请求，卸载后释放该视图的等待。用 A→B→A、同项目替换、子布局发命令后最后一个外部订阅退订核对实际 GET、信号与缓存。 |
+| WEB-15 | TanStack Query、切换 query key、命令引用、子组件 layout effect | 对外命令绑定当前 client、项目和挂载周期，引用保持稳定。挂载期间自身和子组件布局均可登记命令，空闲查询须等数据订阅决定是否刷新后再选游标。同项目旧视图也可在新视图订阅前退订。交接期间须保留新视图登记的命令及仍有接手者的请求，卸载后释放该视图的等待。用冷缓存、过期缓存、A→B→A、同项目替换及最后一个外部订阅退订核对 GET、信号与缓存。 |
 | WEB-16 | TanStack Query、`select`、游标回环、刷新错误 | `select` 执行时页已写入缓存，其抛出的异常还可能遮住后续请求错误。在 `queryFn` 校验候选页的游标链，用独立的投影结果表示缓存是否可展示。用末页孤立回复后刷新返回 404 的场景核对错误对象。 |
 
 ## Agent 编排与临时资源

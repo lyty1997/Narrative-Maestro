@@ -12,7 +12,7 @@ import {
   type QueryKey
 } from "@tanstack/react-query";
 
-import { cancelQueryAndCommands } from "./queued-query-requests.ts";
+import { cancelQueryBatch } from "./queued-query-requests.ts";
 import { ApiPreResponseNetworkError } from "./transport-errors.ts";
 
 export const QUERY_STALE_TIME_MS = {
@@ -123,7 +123,7 @@ class AppQueryClient extends QueryClient {
     const cancelOptions = { revert: true, ...options };
     const cache = this.getQueryCache();
     const cancellations = notifyManager.batch(() =>
-      cache.findAll(filters).map((query) => cancelQueryAndCommands(cache, query, cancelOptions))
+      cancelQueryBatch(cache, cache.findAll(filters), cancelOptions)
     );
     await Promise.allSettled(cancellations);
   }

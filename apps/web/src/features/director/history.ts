@@ -88,7 +88,12 @@ export class DirectorHistory {
       repliesByTask.set(message.task_id, message);
       const target = this.#byId.get(message.reply_to_message_id);
       if (target === undefined) continue;
-      if (target.role !== "user" || target.task_id !== message.task_id) {
+      // 服务端以 user 为锚点推进会话 revision 后写入回复。目标已加载时才能核对这条先后关系。
+      if (
+        target.role !== "user" ||
+        target.task_id !== message.task_id ||
+        target.sequence >= message.sequence
+      ) {
         throw new DirectorHistoryIntegrityError("invalid_target", message.id);
       }
       this.#targets.set(message.id, Object.freeze({ kind: "paired", user: target }));

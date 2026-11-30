@@ -109,6 +109,23 @@ describe("Director 权威消息索引", () => {
     );
   });
 
+  it("同页回复早于它引用的 user，即使身份吻合也拒绝配对", () => {
+    const target = { ...user, sequence: 2 };
+    const premature = { ...reply, sequence: 1 };
+    expect(() => history({ ...first, items: [target, premature] })).toThrow(
+      expect.objectContaining({ reason: "invalid_target", messageId: premature.id })
+    );
+  });
+
+  it("跨页补齐 target 时拒绝与回复相同的 sequence，原快照保持 unresolved", () => {
+    const partial = history(first);
+    const target = { ...user, sequence: reply.sequence };
+    expect(() => history(first, { ...last, items: [target], next_cursor: "earlier" })).toThrow(
+      expect.objectContaining({ reason: "invalid_target", messageId: reply.id })
+    );
+    expect(partial.replyTarget(reply.id)).toEqual({ kind: "unresolved", userId: user.id });
+  });
+
   it.each([
     { target: "已加载", users: [user], next: null },
     { target: "仍在更早页", users: [], next: "earlier" }
@@ -842,6 +859,99 @@ describe("Director history query", () => {
     });
   });
 
+  describe.each(["自身布局", "子组件布局"])("挂载时从%s请求旧页", (phase) => {
+    it.each(["冷缓存", "已过期", "仍新鲜"])("%s遵循挂载刷新策略，并等待所请求的旧页提交", async (state) => {
+      const queryKey = qk.directorMessages(projectA);
+      const head = `/api/v1/projects/${projectA}/director/messages?limit=50`;
+      if (state !== "冷缓存") {
+        client.setQueryData(
+          queryKey,
+          { pages: [first], pageParams: [null] },
+          {
+            updatedAt: state === "已过期" ? 1 : Date.now()
+          }
+        );
+      }
+      const refreshed = pendingPage();
+      const tail = pendingPage();
+      const fetch = vi.fn<typeof globalThis.fetch>((url) => (url === head ? refreshed : tail).promise);
+      vi.stubGlobal("fetch", fetch);
+      const calls: Promise<void>[] = [];
+      let settled = false;
+      function load(run: () => Promise<void>): void {
+        calls.push(
+          run().then(() => {
+            settled = true;
+          })
+        );
+      }
+      function Child({ run }: { run: () => Promise<void> }): null {
+        useLayoutEffect(() => {
+          load(run);
+        }, [run]);
+        return null;
+      }
+      function Parent(): ReactElement | null {
+        const { loadOlder } = useDirectorHistory(projectA);
+        useLayoutEffect(() => {
+          if (phase === "自身布局") load(loadOlder);
+        }, [loadOlder]);
+        return phase === "子组件布局" ? createElement(Child, { run: loadOlder }) : null;
+      }
+      render(createElement(Parent), { wrapper });
+      const expectedCursor = state === "仍新鲜" ? cursor : "fresh";
+      const olderUrl = `${head}&cursor=${encodeURIComponent(expectedCursor)}`;
+      const urls = () => fetch.mock.calls.map(([url]) => url);
+      try {
+        await waitFor(() => {
+          expect(urls()).toEqual([state === "仍新鲜" ? olderUrl : head]);
+        });
+        expect(calls).toHaveLength(1);
+        expect(settled).toBe(false);
+        if (state !== "仍新鲜") {
+          refreshed.finish(success({ ...first, next_cursor: expectedCursor }));
+          await waitFor(() => {
+            expect(urls()).toEqual([head, olderUrl]);
+          });
+          expect(settled).toBe(false);
+        }
+      } finally {
+        refreshed.finish(success({ ...first, next_cursor: expectedCursor }));
+        await act(async () => {
+          tail.finish(success({ ...last, cursor: expectedCursor }));
+          await Promise.all(calls);
+        });
+      }
+      expect(client.getQueryData(queryKey)).toMatchObject({ pageParams: [null, expectedCursor] });
+    });
+  });
+
+  it.each(["refetch", "loadOlder"] as const)(
+    "切换项目时首屏立即返回 404，布局 %s 结算时可读到原始错误",
+    async (kind) => {
+      const queryKey = qk.directorMessages(projectB);
+      const head = `/api/v1/projects/${projectB}/director/messages?limit=50`;
+      client.setQueryData(qk.directorMessages(projectA), { pages: [first], pageParams: [null] });
+      client.setQueryData(queryKey, { pages: [first], pageParams: [null] }, { updatedAt: 1 });
+      const fetch = vi.fn<typeof globalThis.fetch>(() => Promise.resolve(failure(404, "project.not_found")));
+      vi.stubGlobal("fetch", fetch);
+      const results: Promise<unknown>[] = [];
+      function View({ project }: { project: string }): null {
+        const run = useDirectorHistory(project)[kind];
+        useLayoutEffect(() => {
+          if (project === projectB) results.push(run().then(() => client.getQueryState(queryKey)?.error));
+        }, [project, run]);
+        return null;
+      }
+      const view = render(createElement(View, { project: projectA }), { wrapper });
+      view.rerender(createElement(View, { project: projectB }));
+      const errors = await act(() => Promise.all(results));
+      expect(errors).toEqual([expect.objectContaining({ httpStatus: 404, errorCode: "project.not_found" })]);
+      expect(fetch.mock.calls.map(([url]) => url)).toEqual([head]);
+      expect(client.getQueryData(queryKey)).toMatchObject({ pageParams: [null] });
+    }
+  );
+
   it.each(["refetch", "loadOlder"] as const)("切换到有缓存的项目时接住子组件布局阶段的 %s", async (kind) => {
     const fetch = vi.fn<typeof globalThis.fetch>(() =>
       Promise.resolve(success(kind === "loadOlder" ? last : { ...first, items: [user] }))
@@ -1284,6 +1394,67 @@ describe("Director history query", () => {
     }
   });
 
+  describe.each(["A→B", "B→A"])("按 %s 建立项目缓存", (order) => {
+    it.each(["空闲", "共享翻页", "刷新接管", "嵌套取消"])(
+      "批量取消在 A 回滚通知前固定目标，保留 B（%s）的新命令",
+      async (mode) => {
+        const keyA = qk.directorMessages(projectA);
+        const keyB = qk.directorMessages(projectB);
+        for (const key of order === "A→B" ? [keyA, keyB] : [keyB, keyA]) {
+          client.setQueryData(key, { pages: [first], pageParams: [null] });
+        }
+        const oldA = pendingPage();
+        const oldB = pendingPage();
+        const hasOldB = mode !== "空闲";
+        const fetch = vi.fn<typeof globalThis.fetch>().mockImplementationOnce(() => oldA.promise);
+        if (hasOldB) fetch.mockImplementationOnce(() => oldB.promise);
+        if (mode === "刷新接管") fetch.mockResolvedValueOnce(success({ ...first, next_cursor: "fresh" }));
+        const expectedCursor = mode === "刷新接管" ? "fresh" : cursor;
+        fetch.mockResolvedValueOnce(success({ ...last, cursor: expectedCursor }));
+        vi.stubGlobal("fetch", fetch);
+
+        const a = mount();
+        const b = renderHook(useDirectorHistory, { initialProps: projectB, wrapper });
+        const bSecond = renderHook(useDirectorHistory, { initialProps: projectB, wrapper });
+        const work = [a.result.current.refetch()];
+        if (hasOldB) work.push(b.result.current.loadOlder(), bSecond.result.current.loadOlder());
+        await waitFor(() => {
+          expect(fetch).toHaveBeenCalledTimes(hasOldB ? 2 : 1);
+        });
+
+        const queryA = client.getQueryCache().find({ queryKey: keyA });
+        const unsubscribe = client.getQueryCache().subscribe((event) => {
+          if (event.type !== "updated" || event.action.type !== "setState" || event.query !== queryA) {
+            return;
+          }
+          unsubscribe();
+          if (mode === "刷新接管") work.push(client.invalidateQueries({ queryKey: keyB }));
+          if (mode === "嵌套取消") work.push(client.cancelQueries({ queryKey: keyB }));
+          work.push(b.result.current.loadOlder(), bSecond.result.current.loadOlder());
+        });
+        try {
+          await act(async () => {
+            await client.cancelQueries({ queryKey: ["director", "messages"] });
+            oldA.finish(success(first));
+            oldB.finish(success(last));
+            await Promise.all(work);
+          });
+          const expectedCalls = 2 + Number(hasOldB) + Number(mode === "刷新接管");
+          expect(fetch).toHaveBeenCalledTimes(expectedCalls);
+          expect(fetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+          if (hasOldB) expect(fetch.mock.calls[1]?.[1]?.signal?.aborted).toBe(true);
+          expect(fetch.mock.calls.at(-1)?.[0]).toBe(
+            `/api/v1/projects/${projectB}/director/messages?limit=50&cursor=${encodeURIComponent(expectedCursor)}`
+          );
+          expect(client.getQueryData(keyA)).toMatchObject({ pageParams: [null] });
+          expect(client.getQueryData(keyB)).toMatchObject({ pageParams: [null, expectedCursor] });
+        } finally {
+          unsubscribe();
+        }
+      }
+    );
+  });
+
   it.each(["当前项目", "其他项目", "predicate 排除"])(
     "刷新提交时取消%s，只终止匹配的排队翻页",
     async (filter) => {
@@ -1430,6 +1601,145 @@ describe("Director history query", () => {
     } finally {
       unsubscribe();
     }
+  });
+
+  it.each([
+    { next: "加入接手刷新", paging: false, failed: false },
+    { next: "再次主动刷新", paging: false, failed: false },
+    { next: "继续翻页", paging: true, failed: false },
+    { next: "重新刷新", paging: false, failed: true },
+    { next: "重试翻页", paging: true, failed: true }
+  ])("请求结算通知内$next，两个命令分别等到各自的结果", async ({ next, paging, failed }) => {
+    const queryKey = qk.directorMessages(projectA);
+    client.setQueryData(queryKey, { pages: [first], pageParams: [null] });
+    const secondResponse = pendingPage();
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(
+        failed
+          ? failure(404, "project.not_found")
+          : success(paging ? { ...last, next_cursor: "tail" } : first)
+      )
+      .mockImplementationOnce(() => secondResponse.promise);
+    vi.stubGlobal("fetch", fetch);
+    const view = await mountWithOlderPage();
+    const run = paging ? view.result.current.loadOlder : view.result.current.refetch;
+    let second: Promise<void> | undefined;
+    let joined: Promise<void> | undefined;
+    let secondSettled = false;
+    const off = client.getQueryCache().subscribe((event) => {
+      if (event.type !== "updated" || event.action.type !== (failed ? "error" : "success")) return;
+      off();
+      if (next === "加入接手刷新") void client.invalidateQueries({ queryKey });
+      second = run();
+      joined = run();
+      void second.then(() => {
+        secondSettled = true;
+      });
+    });
+    try {
+      const initial = run();
+      await act(() => initial);
+      const early = secondSettled;
+      const status = client.getQueryState(queryKey)?.fetchStatus;
+      const secondCursor = failed ? cursor : "tail";
+      await act(async () => {
+        secondResponse.finish(
+          success(paging ? { ...last, cursor: secondCursor } : { ...first, items: [user] })
+        );
+        await second;
+      });
+      expect(second).toBeDefined();
+      expect(early).toBe(false);
+      expect(status).toBe("fetching");
+      expect(joined).toBe(second);
+      const path = `/api/v1/projects/${projectA}/director/messages?limit=50`;
+      expect(fetch.mock.calls.map(([url]) => url)).toEqual(
+        paging
+          ? [
+              `${path}&cursor=${encodeURIComponent(cursor)}`,
+              `${path}&cursor=${encodeURIComponent(secondCursor)}`
+            ]
+          : [path, path]
+      );
+      expect(client.getQueryData(queryKey)).toMatchObject(
+        paging
+          ? { pageParams: failed ? [null, cursor] : [null, cursor, "tail"] }
+          : { pages: [{ items: [user] }] }
+      );
+    } finally {
+      off();
+    }
+  });
+
+  it("前置刷新失败的通知中再次排队翻页，分别按两次刷新的结果结算", async () => {
+    const queryKey = qk.directorMessages(projectA);
+    client.setQueryData(queryKey, { pages: [first], pageParams: [null] });
+    const rejected = pendingPage();
+    const restarted = pendingPage();
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockImplementationOnce(() => rejected.promise)
+      .mockImplementationOnce(() => restarted.promise)
+      .mockResolvedValueOnce(success({ ...last, cursor: "fresh" }));
+    vi.stubGlobal("fetch", fetch);
+    const view = await mountWithOlderPage();
+    const run = view.result.current.loadOlder;
+    const refetch = () => client.invalidateQueries({ queryKey });
+    const work = [refetch(), run()];
+    let secondSettled = false;
+    const off = client.getQueryCache().subscribe((event) => {
+      if (event.type !== "updated" || event.action.type !== "error") return;
+      off();
+      work.push(
+        refetch(),
+        run().then(() => {
+          secondSettled = true;
+        })
+      );
+    });
+    try {
+      await act(async () => {
+        rejected.finish(failure(404, "project.not_found"));
+        await work[1];
+      });
+      const early = secondSettled;
+      await act(async () => {
+        restarted.finish(success({ ...first, next_cursor: "fresh" }));
+        await Promise.all(work);
+      });
+      expect(early).toBe(false);
+      expect(secondSettled).toBe(true);
+      expect(fetch).toHaveBeenCalledTimes(3);
+      expect(client.getQueryData(queryKey)).toMatchObject({ pageParams: [null, "fresh"] });
+    } finally {
+      off();
+    }
+  });
+
+  it("终页翻页已无事可做时，同栈刷新期间的新翻页使用刷新后的游标", async () => {
+    const queryKey = qk.directorMessages(projectA);
+    client.setQueryData(queryKey, {
+      pages: [{ ...first, items: [user], next_cursor: null }],
+      pageParams: [null]
+    });
+    const refreshed = pendingPage();
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockImplementationOnce(() => refreshed.promise)
+      .mockResolvedValueOnce(success({ ...last, cursor: "fresh" }));
+    vi.stubGlobal("fetch", fetch);
+    const view = mount();
+    const terminal = view.result.current.loadOlder();
+    const refresh = view.result.current.refetch();
+    const queued = view.result.current.loadOlder();
+    await act(async () => {
+      refreshed.finish(success({ ...first, next_cursor: "fresh" }));
+      await Promise.all([terminal, refresh, queued]);
+    });
+    const path = `/api/v1/projects/${projectA}/director/messages?limit=50`;
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([path, `${path}&cursor=fresh`]);
+    expect(client.getQueryData(queryKey)).toMatchObject({ pageParams: [null, "fresh"] });
   });
 
   it("旧页请求返回 invalid_cursor 时，排队的显式刷新仍可从首页恢复", async () => {
