@@ -5497,3 +5497,9 @@ Issue #160 已自动关闭并补交路由树、隐藏入口、状态矩阵、act
 **状态同步与边界**：`docs/implementation-plan.md` 的 M1.C.04 勾选为完成；本条只同步已发生的远端发布事实，不改前端/API 真相源、
 应用代码、接口、状态机、数据模型或错误码。Director/Outline/Rules/Chapter 业务 Workbench 与 Phase 1 Settings 继续由既有下游任务承接，
 没有因关闭 Shell 叶节点而提前完成父 Track C 或其它任务。
+
+### 2026-11-30 | 修复依赖审计阻断
+
+PR #315 的文档提交在原锁文件上触发 5 项 Critical 与 19 项 High，本地用 CI 固定版本的 osv-scanner 2.4.0 复现。按公告修复下限更新 Next.js、Zod 与传递依赖，锁定 Next.js 16.4.6、Zod 4.6.7、Vite 7.3.8。Vitest 的 Vite peer 改由工作区显式提供，冻结安装通过。
+
+同版扫描器重新扫描 461 个包，原有门禁通过。Critical、High 与未分级条目均为 0，剩余 15 项 Moderate 和 1 项 Low 继续由日常依赖更新处理。 [首次审计结果](https://github.com/lyty1997/Narrative-Maestro/actions/runs/46391217696/job/141753840012)
