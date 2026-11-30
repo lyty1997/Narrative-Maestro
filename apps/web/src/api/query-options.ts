@@ -98,8 +98,8 @@ export type ResourceFetcher<TRequest, TData> = (
   context: QueryOperationContext
 ) => Promise<TData>;
 
-function createQueryOperationContextOwner(
-  createTraceId: QueryTraceIdFactory
+export function createQueryOperationContextOwner(
+  createTraceId: QueryTraceIdFactory = createUuidV7
 ): (signal: AbortSignal) => QueryOperationContext {
   // TanStack 同一 Query.fetch 的 retry 与 infinite 多页共用 signal；新 fetch 以新 signal 隔离 trace。
   const contextBySignal = new WeakMap<AbortSignal, QueryOperationContext>();

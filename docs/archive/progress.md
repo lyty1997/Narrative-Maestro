@@ -5515,3 +5515,29 @@ PR #315 的文档提交在原锁文件上触发 5 项 Critical 与 19 项 High�
 在根目录 [`AGENTS.md`](../../AGENTS.md) 明写五项工程方法及其执行要求。开始设计或实现前先联网查证，消融固定其余条件后与基线比较，对抗审查用反例和失败路径检验关键假设。
 
 `pnpm check:docs` 和 `git diff --check` 通过。核对了五项方法、设计确认条件与导航目标。
+
+### 2026-11-30 | #217 Director 主会话历史分页与配对
+
+在现有 `qk.directorMessages(projectId)` 上实现[分页查询](../../apps/web/src/features/director/use-director-history.ts)。每页固定 50 条，[GET](../../apps/web/src/features/director/api.ts) 携带上一页返回的游标，校验消息结构与分页回显后写入项目缓存。#218 可直接消费[只读历史索引](../../apps/web/src/features/director/history.ts)的 `messages`、`messageById` 和 `replyTarget`。相同 ID 的完整消息只保留一次，展示顺序为 `(sequence ASC, id ASC)`。回复先到时保留目标 ID，旧页到达后校验目标角色与任务再配对。字段冲突、错误目标或末页孤立回复均暴露完整性错误。
+
+[查询与投影测试](../../tests/web/director-history.test.ts)覆盖首批 50 条、旧页重叠一条并补齐一条，最终依序得到 51 个唯一 ID。非法游标、跨列表游标和响应回显错误均保留已有页，刷新后可沿新游标恢复。仅在 Vitest 加载源码时移除 `task_id` 校验，错任务反例由绿转红。
+
+[滚动容器](../../apps/web/src/features/director/history-viewport.tsx)在 DOM 更新前记录首个可见消息及偏移。[锚点测试](../../tests/web/director-history-viewport.test.ts)覆盖前插、同时尾部追加及切换项目。独立 Chrome fixture 前插 90 px 并在尾部追加 117 px，原生滚动锚定开启和关闭两组均保持原消息偏移 −13 px。聊天页面集成归 #220。
+
+本地 Node 24.18.0 下，两份 Director 定向测试共 21 项通过。`pnpm verify` 通过，998 项通过、1 项按配置跳过；`pnpm --filter @narrative-maestro/web build` 通过。目标分支 CI 待提交推送后验证。
+
+### 2026-11-30 | #217 历史分页评审复核
+
+针对 TanStack Query 5.102.8，用真实 QueryClient 和受控 GET 复现了四项评审反馈。原实现的六个新增用例失败，覆盖同轮调用与刷新状态已渲染两种翻页丢失、旧回调跨项目、卸载后重建缓存、回环页写入缓存，以及旧投影错误遮住新的 404。[查询回归测试](../../tests/web/director-history.test.ts)
+
+刷新和翻页按当前在途请求的方向调度。重复翻页共享同一个 Promise，刷新成功后读取最新游标。项目切换时，订阅 observer 在 effect 中更新 key，布局阶段已经可能触发下一次操作。命令绑定创建时的 client、项目和挂载周期，每次等待结束后重新核对归属。分页 GET 在写缓存前校验本次游标链。投影完整性单独记录，出现 404 时消费者可取得原始请求错误。[查询实现](../../apps/web/src/features/director/use-director-history.ts) · [游标与消息校验](../../apps/web/src/features/director/history.ts)
+
+本轮新增 16 项回归用例，包括在途翻页被后台刷新接管后沿新游标补页、显式取消后零续发，以及会话轮换时旧客户端保持清空。Node 24.18.0 下，Director 历史与锚点、项目列表及查询键四份定向测试共 52 项通过。`pnpm verify` 通过，1014 项通过，手动启用的 DeepSeek smoke 跳过 1 项。Web 生产构建通过。远端 CI 待提交推送后验证。
+
+### 2026-11-30 | #217 历史查询命令的生命周期
+
+以真实 QueryClient 和受控 GET 复核第二轮评审。原有四份定向测试共 62 项通过，新增的五个复现用例在原实现上全部失败。一次启用 effect 发出三次刷新，第二次失效刷新提交后漏取新游标，子组件布局阶段调用新项目的两种命令都没有发出 GET，显式取消翻页后又发出一次首页 GET。[查询回归测试](../../tests/web/director-history.test.ts)
+
+同一客户端和项目共用稳定命令引用，子组件在布局阶段发起的命令等待本次挂载。命令在调用时记录正在等待的实际请求和方向。替代刷新成功后才按新游标补页，显式取消时结束等待。交叉用例覆盖连续接管、手动更新缓存、StrictMode 重挂、布局阶段取消，以及缓存同步通知中加入新的刷新。[查询实现](../../apps/web/src/features/director/use-director-history.ts)
+
+本轮新增 13 项回归。Node 24.18.0 下，四份定向测试按默认顺序和随机种子 217 各跑一次，两次均为 75 项通过。`pnpm verify` 通过，1027 项通过，1 项外部模型测试按配置跳过。Web 生产构建通过。改动位于本地工作树，远端 CI 待提交后验证。

@@ -1,0 +1,100 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：按服务端消息身份合并历史分页，生成只读时间线和可跨页解析的回复索引。
+ */
+
+import type { DirectorMessageResource } from "@narrative-maestro/shared";
+import type { InfiniteData } from "@tanstack/react-query";
+
+import type { DirectorHistoryPage } from "./api.ts";
+
+type Message = Readonly<DirectorMessageResource>;
+type UserMessage = Extract<Message, { role: "user" }>;
+type ReplyTarget =
+  | { readonly kind: "unresolved"; readonly userId: string }
+  | { readonly kind: "paired"; readonly user: UserMessage };
+
+export class DirectorHistoryIntegrityError extends Error {
+  override readonly name = "DirectorHistoryIntegrityError";
+
+  constructor(
+    readonly reason: "invalid_page_chain" | "conflicting_message" | "missing_target" | "invalid_target",
+    readonly messageId?: string
+  ) {
+    super(`Director 历史校验失败（${reason}）`);
+  }
+}
+
+export function recordDirectorPageCursor(seen: Set<string | null>, page: DirectorHistoryPage): void {
+  seen.add(page.cursor);
+  if (page.next_cursor !== null && seen.has(page.next_cursor)) {
+    throw new DirectorHistoryIntegrityError("invalid_page_chain");
+  }
+}
+
+function sameMessage(a: Message, b: Message): boolean {
+  // 两行均经同一个 strict wire schema 校验，每个字段都是标量；重复 ID 必须保留完整原文及信封。
+  return Object.entries(a).every(([field, value]) => Reflect.get(b, field) === value);
+}
+
+export class DirectorHistory {
+  readonly messages: readonly Message[];
+  readonly #byId = new Map<string, Message>();
+  readonly #targets = new Map<string, ReplyTarget>();
+
+  constructor({ pages, pageParams }: InfiniteData<DirectorHistoryPage, string | null>) {
+    if (pages.length !== pageParams.length) throw new DirectorHistoryIntegrityError("invalid_page_chain");
+    const seenCursors = new Set<string | null>();
+    let nextCursor: string | null = null;
+    for (const [index, page] of pages.entries()) {
+      if (
+        pageParams[index] !== nextCursor ||
+        page.cursor !== nextCursor ||
+        (index > 0 && nextCursor === null)
+      ) {
+        throw new DirectorHistoryIntegrityError("invalid_page_chain");
+      }
+      recordDirectorPageCursor(seenCursors, page);
+      nextCursor = page.next_cursor;
+      for (const message of page.items) {
+        const previous = this.#byId.get(message.id);
+        if (previous === undefined) this.#byId.set(message.id, Object.freeze({ ...message }));
+        else if (!sameMessage(previous, message))
+          throw new DirectorHistoryIntegrityError("conflicting_message", message.id);
+      }
+    }
+
+    // 先收集所有页再解引用，较晚抵达的旧页可以解除 unresolved。created_at 不参与排序或配对。
+    for (const message of this.#byId.values()) {
+      if (message.role !== "director") continue;
+      const target = this.#byId.get(message.reply_to_message_id);
+      if (target === undefined) {
+        if (nextCursor === null) throw new DirectorHistoryIntegrityError("missing_target", message.id);
+        this.#targets.set(
+          message.id,
+          Object.freeze({ kind: "unresolved", userId: message.reply_to_message_id })
+        );
+      } else {
+        if (target.role !== "user" || target.task_id !== message.task_id) {
+          throw new DirectorHistoryIntegrityError("invalid_target", message.id);
+        }
+        this.#targets.set(message.id, Object.freeze({ kind: "paired", user: target }));
+      }
+    }
+    this.messages = Object.freeze(
+      [...this.#byId.values()].sort(
+        (a, b) => a.sequence - b.sequence || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+      )
+    );
+    Object.freeze(this);
+  }
+
+  messageById(id: string): Message | undefined {
+    return this.#byId.get(id);
+  }
+
+  replyTarget(replyId: string): ReplyTarget | undefined {
+    return this.#targets.get(replyId);
+  }
+}
