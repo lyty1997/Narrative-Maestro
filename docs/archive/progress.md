@@ -5583,3 +5583,21 @@ Node 24.18.0 下运行全仓 `pnpm verify` 通过，1099 项测试通过，1 项
 历史索引按 ID 找到目标用户消息后，校验回复的 `sequence` 严格大于目标。目标跨页补齐前仍可显示为未解析，补齐后遇到逆序或同序会报告 `invalid_target`。这项约束来自后端以用户消息为锚点推进 revision 的写入流程。[消息追加契约](../backend/data/data-model.md) · [历史索引](../../apps/web/src/features/director/history.ts)
 
 用同一组 181 项定向测试、相同依赖和随机种子 217 验证。原提交有 16 项失败，修复后 181 项全部通过。Node 24.18.0 下全仓 `pnpm verify` 通过，1124 项测试通过，1 项可选外部模型测试按配置跳过。Web 生产构建通过。
+
+### 2026-12-01 | #218 Director 单次发送意图的本地对账
+
+一次发送冻结规范化的同步请求正文、client message ID 和幂等 key。`startDirectorTurn` 生成乐观用户行，`reduceDirectorTurn` 接收 GET、同步响应与已分类的请求结局。视图独立保留用户消息是否已落库，因此重试失败、结果未知和最终失败都能展示已有的权威用户行。#219 可消费首次配对的 `pair_confirmed` 和首次冲突的 `report_conflict`，显式继续对账仍使用同一份意图。[对账实现](../../apps/web/src/features/director/turn-reconciler.ts)
+
+历史分页与同步响应共用消息索引检查完整信封、任务、回复目标和服务端顺序。同步响应还要匹配本次发送的身份及正文。同一页出现两个同 ID 异文时，#217 抛出的错误现在可交出该次查询的冻结快照，#218 据此保留最后一次有效配对和被拒的证据。聊天正文留在本地快照中。[消息索引](../../apps/web/src/features/director/message-index.ts) · [分页投影](../../apps/web/src/features/director/history.ts)
+
+49 项新用例覆盖正常、重放、失败与证据交接，连同既有 Director 测试共 196 项通过。将四个 GET 快照、同步成功、可重试失败与未知结果做全排列，5,040 种次序均得到同一对权威消息，确认效果恰好一次。在同一套 44 项用例上分别移除正文比对、效果去重、未知终态保护及回复顺序检查，各出现 2、2、1、3 项失败。Node 24.18.0 本地 `pnpm verify` 通过，1,173 项测试通过，1 项可选外部模型用例按配置跳过。[验收用例](../../tests/web/director-turn-reconciler.test.ts)
+
+### 2026-12-01 | #218 发送结果与权威消息证据的复核
+
+新幂等 key 复用旧消息 ID 和正文时，服务端还会核对任务 ID。前端现在单独记录本次 key 的同步成功或明确拒绝。GET 仍可显示已落库的消息对。若拒绝先到，后续 GET 保留原错误码且不发确认效果；若 GET 先到，随后返回的拒绝会纠正推断出的发送状态。同一条严格同步响应即使只重放已有行，也会补记 key 的结局。[服务端任务校验](../../packages/core/src/services/director-service.ts) · [对账实现](../../apps/web/src/features/director/turn-reconciler.ts)
+
+缺字段或错误 mode 的响应按原样保留在本地，首次收到时可触发 GET 对账。已通过校验的行和任务 ID 约束后续证据，完整 GET 或同 key 同步重放可以恢复。错位角色、矛盾任务或不同的明确结局仍会冻结并留下证据。发送和重放使用同一份小写 UUID 正文，覆盖 PostgreSQL 回读时的大小写差异。71 项 reducer 测试通过，包括 5,040 种事件排列。[回归测试](../../tests/web/director-turn-reconciler.test.ts) · [PostgreSQL UUID 表示](https://www.postgresql.org/docs/current/datatype-uuid.html)
+
+挂载中移除历史条目后，旧实现的显式刷新会正常返回，GET 总数却停在首屏的 1 次。现在当前视图将数据订阅迁移到新条目，再发起或加入刷新。连续移除两次后，每次都能读回首页，并收到随后写入新条目的数据。会话轮换在清缓存前标记旧 client 已退休，因此同步清理回调也无法重建旧条目。[历史查询](../../apps/web/src/features/director/use-director-history.ts) · [会话轮换](../../apps/web/src/api/session-query-client.ts) · [查询回归测试](../../tests/web/director-history.test.ts)
+
+三份 Director 定向测试共 225 项通过。Node 24.18.0 本地 `pnpm verify` 通过，1,203 项测试通过，1 项可选外部模型测试按配置跳过。Web 生产构建通过。

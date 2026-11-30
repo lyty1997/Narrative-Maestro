@@ -1934,6 +1934,139 @@ describe("Director history query", () => {
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 
+  it("会话轮换清除旧条目时，同栈旧命令不能重建已退休客户端的缓存", async () => {
+    const queryKey = qk.directorMessages(projectA);
+    const cached = { pages: [first], pageParams: [null] };
+    const retired = client;
+    retired.setQueryData(queryKey, cached);
+    const owner = createSessionQueryClientOwner(() => client);
+    const fetch = vi.fn<typeof globalThis.fetch>(() => Promise.resolve(success(first)));
+    vi.stubGlobal("fetch", fetch);
+    const view = renderHook(useDirectorHistory, {
+      initialProps: projectA,
+      wrapper: ({ children }) => createElement(SessionQueryClientProvider, { owner, children })
+    });
+    const stale = view.result.current.refetch;
+    const work: Promise<void>[] = [];
+    const unsubscribe = retired.getQueryCache().subscribe((event) => {
+      if (event.type === "removed") work.push(stale());
+    });
+    try {
+      await act(async () => {
+        client = createAppQueryClient("browser");
+        client.setQueryData(queryKey, cached);
+        owner.rotateSession();
+        work.push(stale());
+        await Promise.all(work);
+      });
+      expect(fetch).not.toHaveBeenCalled();
+      expect(retired.getQueryState(queryKey)).toBeUndefined();
+    } finally {
+      unsubscribe();
+      retired.clear();
+    }
+  });
+
+  it("挂载期间连续移除缓存后，原刷新命令重读首页且视图继续接收新条目的更新", async () => {
+    const queryKey = qk.directorMessages(projectA);
+    const fresh = { items: [user], cursor: null, next_cursor: null };
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(success(first));
+    vi.stubGlobal("fetch", fetch);
+    const view = await mountWithOlderPage();
+    const { refetch } = view.result.current;
+    for (let i = 0; i < 2; i++) {
+      client.removeQueries({ queryKey, exact: true });
+      expect(client.getQueryState(queryKey)).toBeUndefined();
+      fetch.mockResolvedValueOnce(success(fresh));
+      await act(refetch);
+      expect(fetch).toHaveBeenCalledTimes(i + 2);
+      await waitFor(() => {
+        expect(view.result.current.history?.messages).toEqual([user]);
+      });
+      act(() => {
+        client.setQueryData(queryKey, { pages: [first], pageParams: [null] });
+      });
+      await waitFor(() => {
+        expect(view.result.current.hasNextPage).toBe(true);
+      });
+      expect(view.result.current.refetch).toBe(refetch);
+      expect(client.getQueryCache().find({ queryKey })?.getObserversCount()).toBe(1);
+    }
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual(
+      Array(3).fill(`/api/v1/projects/${projectA}/director/messages?limit=50`)
+    );
+  });
+
+  it("原视图加入同键新条目上的在途 GET 后继续接收该条目", async () => {
+    const queryKey = qk.directorMessages(projectA);
+    const fresh = { items: [user], cursor: null, next_cursor: null };
+    const response = pendingPage();
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(success(first))
+      .mockImplementationOnce(() => response.promise);
+    vi.stubGlobal("fetch", fetch);
+    const view = await mountWithOlderPage();
+    client.removeQueries({ queryKey, exact: true });
+    const peer = mount();
+    await waitFor(() => {
+      expect(fetch).toHaveBeenCalledTimes(2);
+    });
+    const work = view.result.current.refetch();
+    response.finish(success(fresh));
+    await act(() => work);
+    await waitFor(() => {
+      expect([view, peer].map((hook) => hook.result.current.history?.messages)).toEqual([[user], [user]]);
+    });
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("挂载期间删除缓存后请求旧页，先重读首页并按新游标翻页", async () => {
+    const queryKey = qk.directorMessages(projectA);
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(success(first))
+      .mockResolvedValueOnce(success({ ...first, next_cursor: "fresh" }))
+      .mockResolvedValueOnce(success({ ...last, cursor: "fresh" }));
+    vi.stubGlobal("fetch", fetch);
+    const view = await mountWithOlderPage();
+    client.removeQueries({ queryKey });
+    await act(view.result.current.loadOlder);
+    const head = `/api/v1/projects/${projectA}/director/messages?limit=50`;
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([head, head, `${head}&cursor=fresh`]);
+    await waitFor(() => {
+      expect(view.result.current.history?.replyTarget(reply.id)?.kind).toBe("paired");
+    });
+    expect(client.getQueryData(queryKey)).toMatchObject({ pageParams: [null, "fresh"] });
+  });
+
+  it.each(["added", "observerAdded", "fetch"])(
+    "挂载视图重建条目时在 %s 取消，零新 GET 且下次刷新可恢复",
+    async (cancelAt) => {
+      const queryKey = qk.directorMessages(projectA);
+      const fetch = vi.fn<typeof globalThis.fetch>(() => Promise.resolve(success(first)));
+      vi.stubGlobal("fetch", fetch);
+      const view = await mountWithOlderPage();
+      client.removeQueries({ queryKey, exact: true });
+      const unsubscribe = client.getQueryCache().subscribe((event) => {
+        if ((event.type === "updated" ? event.action.type : event.type) !== cancelAt) return;
+        unsubscribe();
+        void client.cancelQueries({ queryKey });
+      });
+      try {
+        await act(view.result.current.refetch);
+        expect(fetch).toHaveBeenCalledTimes(1);
+        await act(view.result.current.refetch);
+        expect(fetch).toHaveBeenCalledTimes(2);
+        await waitFor(() => {
+          expect(view.result.current.hasNextPage).toBe(true);
+        });
+      } finally {
+        unsubscribe();
+      }
+    }
+  );
+
   it("多步回环在写缓存前失败，保留两页有效历史，下一次可沿合法游标恢复", async () => {
     const middle = { ...last, next_cursor: "next" };
     const end = { ...last, cursor: "next" };

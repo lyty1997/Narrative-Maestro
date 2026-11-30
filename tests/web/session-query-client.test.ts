@@ -120,4 +120,19 @@ describe("session QueryClient ownership", () => {
     expect(factory).toHaveBeenCalledTimes(2);
     client.clear();
   });
+
+  it("轮换与新 owner 均拒绝先前会话的退休 client", () => {
+    const first = createAppQueryClient("browser");
+    const second = createAppQueryClient("browser");
+    const factory = vi
+      .fn(() => first)
+      .mockReturnValueOnce(first)
+      .mockReturnValueOnce(second);
+    const owner = createSessionQueryClientOwner(factory);
+    owner.rotateSession();
+    expect(() => owner.rotateSession()).toThrow(SessionQueryClientContractError);
+    expect(() => createSessionQueryClientOwner(() => first)).toThrow(SessionQueryClientContractError);
+    expect(owner.getSnapshot()).toEqual({ generation: 1, client: second });
+    second.clear();
+  });
 });

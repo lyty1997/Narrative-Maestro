@@ -62,8 +62,9 @@ GitHub：https://github.com/lyty1997
 | WEB-12 | canonical body、raw edit、trim、idempotency key、identity             | 语义身份必须按“先 canonicalize → 与保留基线比较 → 最后分配 identity”的顺序建立；不能用 raw 表示变化代替语义变化，并以等价变换与改后还原反例验收。 |
 | WEB-13 | ISODate、`slice(0, 10)`、UTC、`updated_at`、`user.timezone`、日界/月界 | ISO timestamp 表示 instant，不代表用户日历字段；用户可见日期必须用 authenticated session 的 IANA timezone 显式投影，不能依赖 wire offset 或运行宿主默认时区；脏 timezone 只回退该字段的契约默认值，并以正/负时区跨日、同 instant 不同 offset 与脏值反例验收。 |
 | WEB-14 | WorkspaceShell、loading、stable frame、`100dvh`、sticky sidebar、短视口 | 数据准入只隔离权威 context 与业务 child，不得卸载项目无关 frame；固定高度 flex rail 必须指定 `min-height:0` 的纵向滚动 owner。实际渲染同时覆盖 pending→ready 连续性与宽度×高度轴，不能只测成功稳态和竖屏。 |
-| WEB-15 | TanStack Query、切换 query key、命令引用、子组件 layout effect | 对外命令绑定当前 client、项目和挂载周期，引用保持稳定。挂载期间自身和子组件布局均可登记命令，空闲查询须等数据订阅决定是否刷新后再选游标。同项目旧视图也可在新视图订阅前退订。交接期间须保留新视图登记的命令及仍有接手者的请求，卸载后释放该视图的等待。用冷缓存、过期缓存、A→B→A、同项目替换及最后一个外部订阅退订核对 GET、信号与缓存。 |
+| WEB-15 | TanStack Query、切换 query key、命令引用、子组件 layout effect | 对外命令绑定当前 client、项目和挂载周期，引用保持稳定。挂载期间自身和子组件布局均可登记命令，空闲查询须等数据订阅决定是否刷新后再选游标。同项目旧视图也可在新视图订阅前退订。交接期间须保留新视图登记的命令及仍有接手者的请求，卸载后释放该视图的等待。用冷缓存、过期缓存、A→B→A、同项目替换及最后一个外部订阅退订核对 GET、信号与缓存。挂载中移除条目后显式刷新，还要验证该视图继续收到重建条目的更新，且退休 client 的同栈回调不能重建条目。 |
 | WEB-16 | TanStack Query、`select`、游标回环、刷新错误 | `select` 执行时页已写入缓存，其抛出的异常还可能遮住后续请求错误。在 `queryFn` 校验候选页的游标链，用独立的投影结果表示缓存是否可展示。用末页孤立回复后刷新返回 404 的场景核对错误对象。 |
+| WEB-17 | Director 对账、半响应、`message_id_conflict`、同一消息跨 key | GET 提供落库行，POST 提供本次 key 的结局。用同 ID 同文的旧消息对与明确拒绝交换到达次序，分别核对展示、拒绝原因与确认效果。半响应须保留诊断和已有身份约束，用相符及相矛盾的完整 GET 验证恢复与冲突。 |
 
 ## Agent 编排与临时资源
 

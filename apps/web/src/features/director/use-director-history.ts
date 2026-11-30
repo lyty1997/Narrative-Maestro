@@ -21,6 +21,7 @@ import { useEffect, useInsertionEffect, useLayoutEffect, useMemo, useState } fro
 import { qk } from "../../api/query-keys.ts";
 import { createQueryOperationContextOwner } from "../../api/query-options.ts";
 import { queuedQueryRequests, registerBeforeQueryCreation } from "../../api/queued-query-requests.ts";
+import { isRetiredSessionQueryClient } from "../../api/session-query-client.ts";
 import { DIRECTOR_HISTORY_PAGE_SIZE, fetchDirectorMessagesPage, type DirectorHistoryPage } from "./api.ts";
 import { DirectorHistory, DirectorHistoryIntegrityError, recordDirectorPageCursor } from "./history.ts";
 
@@ -131,8 +132,7 @@ function createHistoryScope(client: QueryClient, canonicalProjectId: string) {
   });
   let owner: CommandOwner = { pending: new Set() };
   let committed = false;
-  let hasSubscribed = false;
-  let subscribedQuery: ReturnType<typeof cachedQuery>;
+  let dataObserver: NonNullable<ReturnType<typeof cachedQuery>>["observers"][number] | undefined;
 
   function commit(): () => void {
     // 仅标记已提交的 scope。子布局可先登记命令，真正卸载后的旧回调不能再取得 observer。
@@ -143,8 +143,16 @@ function createHistoryScope(client: QueryClient, canonicalProjectId: string) {
   }
 
   function retainLayoutObserver(current: CommandOwner): void {
-    if (current.observer || current.layoutLease) return;
-    if (!cachedQuery() && (hasSubscribed || current.pending.size === 0)) return;
+    if (current.observer) {
+      if (current.layoutReady && dataObserver && current.observer.getCurrentQuery() !== cachedQuery()) {
+        // 交接后命令 observer 无订阅。更新条目只会重建或绑定查询，GET 由队列决定。
+        releaseLayoutObserver(current);
+        current.observer.setOptions(options);
+      }
+      return;
+    }
+    if (current.layoutLease) return;
+    if (!cachedQuery() && (current.layoutReady === false || current.pending.size === 0)) return;
     // 构造和登记 observer 都会同步通知缓存监听器，重入的命令使用同一 owner。
     current.layoutLease = "acquiring";
     let observer: HistoryObserver;
@@ -173,10 +181,10 @@ function createHistoryScope(client: QueryClient, canonicalProjectId: string) {
   }
 
   function enqueue(kind: HistoryCommand): Promise<void> {
-    if (!committed) return Promise.resolve();
+    if (!committed || isRetiredSessionQueryClient(client)) return Promise.resolve();
     const current = owner;
     const existing = cachedQuery();
-    if (!existing && hasSubscribed) return Promise.resolve();
+    if (!existing && current.layoutReady === false) return Promise.resolve();
     const active = existing && queuedQueryRequests(cache, existing).active();
     // 同一次 GET 的调用共用等待。前置刷新也有独立身份，它的失败不能提前结束后来登记的翻页。
     for (const pending of current.pending) {
@@ -205,7 +213,7 @@ function createHistoryScope(client: QueryClient, canonicalProjectId: string) {
     const run = async (): Promise<void> => {
       try {
         if (!existing) {
-          // 隐藏期间 GC 可释放缓存。新挂载先登记命令再重建条目，同步 added 通知中的取消仍然有效。
+          // 先登记意图，再重建被 GC 或显式移除的条目。同步 added 通知可以取消本次命令。
           unregister = registerBeforeQueryCreation(cache, queryHash, finish);
           retainLayoutObserver(current);
           unregister();
@@ -217,8 +225,36 @@ function createHistoryScope(client: QueryClient, canonicalProjectId: string) {
         unregister = () => {
           requests.commands.delete(finish);
         };
+        const reader = dataObserver;
+        const replacing = current.layoutReady && reader && reader.getCurrentQuery() !== query;
+        if (replacing) {
+          // 先把真实数据订阅移到新条目。切换 observer 时的自动刷新会绕过命令的取消与方向判定。
+          const original = reader.options;
+          let moving = true;
+          try {
+            reader.setOptions({
+              ...original,
+              enabled: (entry) =>
+                !moving &&
+                (typeof original.enabled === "function"
+                  ? original.enabled(entry)
+                  : (original.enabled ?? true))
+            });
+          } finally {
+            moving = false;
+            // 先恢复原 enabled 的取值，再还原 options；同一条目不会因重新启用而自动发请求。
+            if (reader === dataObserver && current.layoutReady && cachedQuery() === query) {
+              reader.setOptions(original);
+              reader.onQueryUpdate();
+            }
+          }
+        }
         // 父布局前只有共享在途请求才需要临时保活；空闲命令等待布局，可避免隐藏视图续租缓存。
-        if (current.layoutReady || (requests.active() && query.getObserversCount() > 0))
+        if (
+          requests.commands.has(finish) &&
+          cachedQuery() === query &&
+          (current.layoutReady || (requests.active() && query.getObserversCount() > 0))
+        )
           retainLayoutObserver(current);
         // 子布局可先登记并持有请求。父布局在本次同步提交中确认 owner 后才执行命令。
         if (!existing || !current.layoutReady || !current.observer) await Promise.resolve();
@@ -238,7 +274,7 @@ function createHistoryScope(client: QueryClient, canonicalProjectId: string) {
           let request = requests.active();
           if (!request) {
             // 数据 observer 在订阅时才决定首屏是否刷新。布局可登记命令或加入在途请求，空闲时等它接手再发 GET。
-            if (!subscribedQuery) {
+            if (!dataObserver) {
               await new Promise<void>((resume) => {
                 command.resumeAfterSubscribe = resume;
               });
@@ -246,17 +282,17 @@ function createHistoryScope(client: QueryClient, canonicalProjectId: string) {
               continue;
             }
             const data = query.state.data;
+            const fetchHead = kind === "refetch" || (replacing && data === undefined);
             // 在途刷新可能修复投影或生成新游标。只有即将发起翻页时才判断能否继续。
             if (
-              kind === "loadOlder" &&
+              !fetchHead &&
               (data?.pages.at(-1)?.next_cursor == null || !(projectHistory(data) instanceof DirectorHistory))
             ) {
               return;
             }
-            const started =
-              kind === "loadOlder"
-                ? current.observer.fetchNextPage({ cancelRefetch: false })
-                : current.observer.refetch({ cancelRefetch: false });
+            const started = fetchHead
+              ? current.observer.refetch({ cancelRefetch: false })
+              : current.observer.fetchNextPage({ cancelRefetch: false });
             void started.catch(fail);
             request = requests.active();
             if (!request || !requests.commands.has(finish)) return;
@@ -299,30 +335,33 @@ function createHistoryScope(client: QueryClient, canonicalProjectId: string) {
     current.layoutReady = true;
     retainLayoutObserver(current);
     // Suspense 可断开 layout 而保留 passive 数据订阅，重新显示时不会再次运行 handOff。
-    if (subscribedQuery && subscribedQuery === cachedQuery()) releaseLayoutObserver(current);
+    if (dataObserver && dataObserver.getCurrentQuery() === cachedQuery()) releaseLayoutObserver(current);
     return () => {
       current.layoutReady = false;
-      owner = { pending: new Set() };
+      owner = { layoutReady: false, pending: new Set() };
       for (const command of current.pending) command.finish();
       disposeObserver(current);
     };
   }
 
-  function handOff(): () => void {
-    hasSubscribed = true;
-    subscribedQuery = cachedQuery();
+  function handOff(entry: ReturnType<typeof cachedQuery>, refetch: HistoryObserver["refetch"]): () => void {
+    // 恢复布局可能已重建查询；同步移除也可能让数据订阅暂留在渲染时的旧条目。
+    const findReader = (query: typeof entry) =>
+      query?.observers.find((observer) => observer.getCurrentResult().refetch === refetch);
+    dataObserver = findReader(cachedQuery()) ?? findReader(entry);
     releaseLayoutObserver(owner);
     for (const command of owner.pending) {
-      if (subscribedQuery) command.resumeAfterSubscribe?.();
+      if (dataObserver) command.resumeAfterSubscribe?.();
       else command.finish();
     }
     return () => {
-      subscribedQuery = undefined;
+      dataObserver = undefined;
     };
   }
 
   return {
     options,
+    cachedQuery,
     commit,
     mount,
     handOff,
@@ -348,7 +387,9 @@ export function useDirectorHistory(canonicalProjectId: string): DirectorHistoryQ
   const query = useInfiniteQuery(scope.options);
   useInsertionEffect(scope.commit, [scope]);
   useLayoutEffect(scope.mount, [scope]);
-  useEffect(scope.handOff, [scope]);
+  const entry = scope.cachedQuery();
+  const { refetch } = query;
+  useEffect(() => scope.handOff(entry, refetch), [scope, entry, refetch]);
 
   // 投影只描述这份缓存是否可展示。独立保留请求错误，让消费者能按最新的 404 / 网络错误处理。
   const projection = query.data;
