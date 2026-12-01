@@ -188,6 +188,21 @@ describe("Director turn controller", () => {
     );
   });
 
+  it("未知 POST 后 replay 返回项目不存在：刷新项目，但不把原 key 判为失败", async () => {
+    vi.useFakeTimers();
+    let writes = 0;
+    const readProject = vi.fn(() => Promise.resolve());
+    const { controller } = fixture({
+      send: () => Promise.reject(++writes === 1 ? new TypeError("响应丢失") : error("project.not_found")),
+      readProject
+    });
+    await controller.send("原操作");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(readProject).toHaveBeenCalledTimes(1);
+    expect(controller.getSnapshot()).toMatchObject({ turn: { status: "processing" }, reconciling: true });
+    expect(() => controller.send("不能冒充新操作")).toThrow(DirectorTurnControllerError);
+  });
+
   it("首次 POST 在幂等区前被拒绝时仍可确认该次发送失败", async () => {
     const { controller } = fixture({ send: () => Promise.reject(error("auth.csrf_invalid")) });
     await controller.send("首次拒绝");
@@ -214,7 +229,7 @@ describe("Director turn controller", () => {
     expect(controller.getSnapshot()).toMatchObject({ turn: { status: "processing" }, reconciling: true });
   });
 
-  it("unknown 窗口在累计质数秒 GET-first，30 秒停止，继续仍复用身份", async () => {
+  it("unknown 窗口按约定时点 GET-first，30 秒停止，继续仍复用身份", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(0);
     let attempts = 0;
@@ -228,7 +243,7 @@ describe("Director turn controller", () => {
     });
     await controller.send("对账");
     await vi.advanceTimersByTimeAsync(0);
-    const readTimes = [0, 2_000, 3_000, 5_000, 7_000, 11_000, 13_000, 17_000, 19_000, 23_000, 29_000];
+    const readTimes = [0, 5_000, 11_000, 19_000, 29_000];
     for (let i = 1; i < readTimes.length; i++) {
       await vi.advanceTimersByTimeAsync((readTimes[i] ?? 0) - (readTimes[i - 1] ?? 0));
     }
@@ -256,7 +271,7 @@ describe("Director turn controller", () => {
     expect(identities()).toEqual({ message: 1, key: 1 });
   });
 
-  it("前一轮跨过多个质数时点时不并发、不补发，完成后等下一个时点", async () => {
+  it("前一轮跨过多个读取时点时不并发、不补发，完成后等下一个时点", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(0);
     const pending = deferred<DirectorHistorySnapshot>();
@@ -266,14 +281,14 @@ describe("Director turn controller", () => {
       readHistory: () => (++reads === 1 ? pending.promise : Promise.resolve(empty))
     });
     await controller.send("慢读取");
-    await vi.advanceTimersByTimeAsync(7_500);
+    await vi.advanceTimersByTimeAsync(19_500);
     expect(log.filter((entry) => entry.kind === "GET").map((entry) => entry.time)).toEqual([0]);
     pending.resolve(empty);
     await vi.advanceTimersByTimeAsync(0);
-    await vi.advanceTimersByTimeAsync(3_499);
+    await vi.advanceTimersByTimeAsync(9_499);
     expect(log.filter((entry) => entry.kind === "GET")).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(1);
-    expect(log.filter((entry) => entry.kind === "GET").map((entry) => entry.time)).toEqual([0, 11_000]);
+    expect(log.filter((entry) => entry.kind === "GET").map((entry) => entry.time)).toEqual([0, 29_000]);
   });
 
   it("系统时钟回拨不改变窗口中的相对读取时点", async () => {
@@ -285,13 +300,13 @@ describe("Director turn controller", () => {
     await controller.send("系统时间调整");
     await vi.advanceTimersByTimeAsync(0);
     vi.setSystemTime(0);
-    await vi.advanceTimersByTimeAsync(3_000);
+    await vi.advanceTimersByTimeAsync(11_000);
     expect(log.filter((entry) => entry.kind === "GET").map((entry) => entry.time)).toEqual([
-      100_000, 2_000, 3_000
+      100_000, 5_000, 11_000
     ]);
   });
 
-  it("历史在第 16 秒出现完整消息对时，于第 17 秒确认并停止对账", async () => {
+  it("历史在第 16 秒出现完整消息对时，于第 19 秒确认并停止对账", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(0);
     const request = { client_message_id: id(1), content: "稍后落库", response_mode: "sync" as const };
@@ -306,15 +321,15 @@ describe("Director turn controller", () => {
         )
     });
     await controller.send(request.content);
-    await vi.advanceTimersByTimeAsync(17_000);
+    await vi.advanceTimersByTimeAsync(19_000);
     expect(log.filter((entry) => entry.kind === "GET").map((entry) => entry.time)).toEqual([
-      0, 2_000, 3_000, 5_000, 7_000, 11_000, 13_000, 17_000
+      0, 5_000, 11_000, 19_000
     ]);
     expect(controller.getSnapshot()).toMatchObject({ turn: { status: "succeeded" }, reconciling: false });
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("截止前的迟到定时器只执行一轮，再等待下一个未来质数时点", async () => {
+  it("截止前的迟到定时器只执行一轮，再等待下一个未来读取时点", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(0);
     const { controller, log } = fixture({
@@ -322,11 +337,15 @@ describe("Director turn controller", () => {
     });
     await controller.send("定时器延迟");
     await vi.advanceTimersByTimeAsync(0);
-    vi.setSystemTime(4_000);
+    vi.setSystemTime(8_000);
     await vi.advanceTimersToNextTimerAsync();
-    expect(log.filter((entry) => entry.kind === "GET").map((entry) => entry.time)).toEqual([0, 6_000]);
-    await vi.advanceTimersByTimeAsync(1_000);
-    expect(log.filter((entry) => entry.kind === "GET").map((entry) => entry.time)).toEqual([0, 6_000, 7_000]);
+    expect(log.filter((entry) => entry.kind === "GET").map((entry) => entry.time)).toEqual([0, 13_000]);
+    await vi.advanceTimersByTimeAsync(5_999);
+    expect(log.filter((entry) => entry.kind === "GET")).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(log.filter((entry) => entry.kind === "GET").map((entry) => entry.time)).toEqual([
+      0, 13_000, 19_000
+    ]);
   });
 
   it("定时器恢复执行时已到截止时间，不得再发 GET 或 replay", async () => {
@@ -454,7 +473,7 @@ describe("Director turn controller", () => {
     });
     expect(vi.getTimerCount()).toBeGreaterThan(0);
     expect(log.filter((entry) => entry.kind === "GET").map((entry) => entry.time)).toEqual([
-      0, 2_000, 3_000, 5_000, 7_000, 11_000, 13_000, 17_000, 19_000, 23_000, 29_000, 30_000
+      0, 5_000, 11_000, 19_000, 29_000, 30_000
     ]);
     expect(identities()).toEqual({ message: 1, key: 1 });
   });
@@ -796,7 +815,9 @@ describe("Director turn controller", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(log.map((entry) => entry.kind)).toEqual(["POST", "GET"]);
     expect(controller.getSnapshot().historyError).toBeInstanceOf(TypeError);
-    await vi.advanceTimersByTimeAsync(2_000);
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(log.map((entry) => entry.kind)).toEqual(["POST", "GET"]);
+    await vi.advanceTimersByTimeAsync(1);
     expect(log.map((entry) => entry.kind)).toEqual(["POST", "GET", "GET", "POST"]);
     expect(controller.getSnapshot().historyError).toBeNull();
   });

@@ -59,6 +59,21 @@ const reply = {
 const syncResponse = { mode: "sync", user_message: user, assistant_message: reply, task_id: user.task_id };
 const empty: DirectorHistoryPage = { items: [], cursor: null, next_cursor: null };
 const complete: DirectorHistoryPage = { items: [reply, user], cursor: null, next_cursor: null };
+const inspirationProject = {
+  id: projectId,
+  title: "航海",
+  template_id: "xuanhuan",
+  status: "INSPIRATION",
+  guidance_level: "balanced",
+  auto_advance: false,
+  git_repo_ready: true,
+  model_preferences: {},
+  style_config: {},
+  monthly_cost_limit_microunits: 30_000_000,
+  currency: "CNY",
+  created_at: "2026-12-01T00:00:00Z",
+  updated_at: "2026-12-01T00:00:00Z"
+};
 
 function success(data: unknown): Response {
   return Response.json({ data, meta });
@@ -119,8 +134,552 @@ afterEach(async () => {
 });
 
 describe("Director turn 真实 transport 与历史缓存", () => {
-  it("真实 CSRF 刷新仍被拒绝时不结算原 POST，稍后由原消息对恢复", async () => {
+  it("发送中卸载后重新挂载，保留未知身份并在服务端迟到提交后恢复", async () => {
+    const pendingPost = controlled<Response>();
     const writes: RequestInit[] = [];
+    let committed = false;
+    let reads = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((path: string, init: RequestInit) => {
+        if (path === "/api/auth/csrf") return Promise.resolve(success({ csrf_token: "csrf-token" }));
+        if (init.method === "POST") {
+          writes.push(init);
+          return pendingPost.promise;
+        }
+        reads++;
+        return Promise.resolve(pageResponse(committed ? complete : empty));
+      })
+    );
+    const key = qk.directorMessages(projectId);
+    client.setQueryData(key, { pages: [empty], pageParams: [null] });
+    const first = createController();
+    const sending = first.send("海边");
+    try {
+      await waitFor(() => {
+        expect(writes).toHaveLength(1);
+      });
+      const intent = first.getSnapshot().turn?.intent;
+      await first.dispose();
+      await sending;
+      expect(writes[0]?.signal?.aborted).toBe(true);
+      expect(client.getQueryState(key)?.isInvalidated).toBe(true);
+
+      const wrapper = ({ children }: PropsWithChildren): ReactElement =>
+        createElement(QueryClientProvider, { client }, children);
+      const view = renderHook(() => useDirectorHistory(projectId), { wrapper });
+      await waitFor(() => {
+        expect(reads).toBe(1);
+      });
+      expect(view.result.current.history?.messages).toEqual([]);
+      const resumed = createController();
+      expect(resumed.getSnapshot().turn).toMatchObject({ intent, status: "outcome_unknown" });
+      expect(() => resumed.send("不能丢失旧身份")).toThrow(DirectorTurnControllerError);
+
+      // 首次重挂载读早于服务端提交，不能把空历史当作旧操作已完成。
+      committed = true;
+      await resumed.continueReconciliation();
+      await waitFor(() => {
+        expect(resumed.getSnapshot().turn?.status).toBe("succeeded");
+      });
+      await waitFor(() => {
+        expect(view.result.current.history?.messages).toEqual([user, reply]);
+      });
+      expect(client.getQueryData(qk.directorPendingTurn(projectId))).toBeUndefined();
+      expect(writes).toHaveLength(1);
+      view.unmount();
+    } finally {
+      pendingPost.resolve(success(syncResponse));
+    }
+  });
+
+  it("同项目新视图先接手时，旧视图释放不能取消共享发送", async () => {
+    const pending = controlled<Response>();
+    const writes: RequestInit[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((path: string, init: RequestInit) => {
+        if (path === "/api/auth/csrf") return Promise.resolve(success({ csrf_token: "csrf-token" }));
+        if (init.method === "POST") {
+          writes.push(init);
+          return pending.promise;
+        }
+        return Promise.resolve(pageResponse(complete));
+      })
+    );
+    const first = createController();
+    const sending = first.send("海边");
+    try {
+      await waitFor(() => {
+        expect(writes).toHaveLength(1);
+      });
+      const second = createController();
+      expect(second.getSnapshot().turn?.intent).toEqual(first.getSnapshot().turn?.intent);
+      const oldListener = vi.fn();
+      first.subscribe(oldListener);
+      await first.dispose();
+      const oldCalls = oldListener.mock.calls.length;
+      expect(writes[0]?.signal?.aborted).toBe(false);
+      pending.resolve(success(syncResponse));
+      await sending;
+      await waitFor(() => {
+        expect(second.getSnapshot().turn?.status).toBe("succeeded");
+      });
+      expect(oldListener).toHaveBeenCalledTimes(oldCalls);
+      expect(writes).toHaveLength(1);
+    } finally {
+      pending.resolve(success(syncResponse));
+    }
+  });
+
+  it("发送中卸载后，较早的共享历史 GET 不能把旧缓存恢复成新鲜状态", async () => {
+    const oldRead = controlled<Response>();
+    const pendingPost = controlled<Response>();
+    let reads = 0;
+    let writes = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((path: string, init: RequestInit) => {
+        if (path === "/api/auth/csrf") return Promise.resolve(success({ csrf_token: "csrf-token" }));
+        if (init.method === "POST") {
+          writes++;
+          return pendingPost.promise;
+        }
+        reads++;
+        return oldRead.promise;
+      })
+    );
+    const key = qk.directorMessages(projectId);
+    client.setQueryData(key, { pages: [empty], pageParams: [null] });
+    const wrapper = ({ children }: PropsWithChildren): ReactElement =>
+      createElement(QueryClientProvider, { client }, children);
+    const view = renderHook(() => useDirectorHistory(projectId), { wrapper });
+    const refreshing = view.result.current.refetch();
+    const controller = createController();
+    const sending = controller.send("海边");
+    try {
+      await waitFor(() => {
+        expect(reads).toBe(1);
+        expect(writes).toBe(1);
+      });
+      await controller.dispose();
+      await sending;
+      expect(client.getQueryState(key)?.isInvalidated).toBe(true);
+      await act(async () => {
+        oldRead.resolve(pageResponse(empty));
+        await refreshing;
+      });
+      expect(client.getQueryState(key)?.isInvalidated).toBe(true);
+      expect(client.getQueryData(qk.directorPendingTurn(projectId))).toBeTruthy();
+      view.unmount();
+    } finally {
+      oldRead.resolve(pageResponse(empty));
+      pendingPost.resolve(success(syncResponse));
+    }
+  });
+
+  it("旧共享 GET 被接手时，迟到的旧请求不能让新历史再次失效", async () => {
+    const oldRead = controlled<Response>();
+    const newRead = controlled<Response>();
+    const pendingPost = controlled<Response>();
+    let reads = 0;
+    let writes = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((path: string, init: RequestInit) => {
+        if (path === "/api/auth/csrf") return Promise.resolve(success({ csrf_token: "csrf-token" }));
+        if (init.method === "POST") {
+          writes++;
+          return pendingPost.promise;
+        }
+        return ++reads === 1 ? oldRead.promise : newRead.promise;
+      })
+    );
+    const key = qk.directorMessages(projectId);
+    client.setQueryData(key, { pages: [empty], pageParams: [null] });
+    const wrapper = ({ children }: PropsWithChildren): ReactElement =>
+      createElement(QueryClientProvider, { client }, children);
+    const view = renderHook(() => useDirectorHistory(projectId), { wrapper });
+    const refreshing = view.result.current.refetch();
+    const controller = createController();
+    const sending = controller.send("海边");
+    try {
+      await waitFor(() => {
+        expect(reads).toBe(1);
+        expect(writes).toBe(1);
+      });
+      await controller.dispose();
+      await sending;
+      const replacement = client.invalidateQueries({ queryKey: key, exact: true });
+      await waitFor(() => {
+        expect(reads).toBe(2);
+      });
+      await act(async () => {
+        newRead.resolve(pageResponse(complete));
+        await replacement;
+      });
+      oldRead.resolve(pageResponse(empty));
+      await refreshing;
+      expect(client.getQueryData(key)).toEqual({ pages: [complete], pageParams: [null] });
+      expect(client.getQueryState(key)?.isInvalidated).toBe(false);
+      view.unmount();
+    } finally {
+      oldRead.resolve(pageResponse(empty));
+      newRead.resolve(pageResponse(complete));
+      pendingPost.resolve(success(syncResponse));
+    }
+  });
+
+  it("离开期间不自动续发，重挂载继续对账只重放原身份", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const pending = controlled<Response>();
+    const writes: RequestInit[] = [];
+    let committed = false;
+    let reads = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((path: string, init: RequestInit) => {
+        if (path === "/api/auth/csrf") return Promise.resolve(success({ csrf_token: "csrf-token" }));
+        if (init.method === "POST") {
+          writes.push(init);
+          if (writes.length === 1) return pending.promise;
+          return Promise.resolve(
+            Response.json(
+              { error_code: "request.idempotency_in_progress", params: {}, ...meta },
+              { status: 409 }
+            )
+          );
+        }
+        reads++;
+        return Promise.resolve(pageResponse(committed ? complete : empty));
+      })
+    );
+    const first = createController();
+    try {
+      const sending = first.send("海边");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(writes).toHaveLength(1);
+      await first.dispose();
+      await sending;
+      await vi.advanceTimersByTimeAsync(35_000);
+      expect(writes).toHaveLength(1);
+      expect(reads).toBe(0);
+      const resumed = createController();
+      expect(resumed.getSnapshot().turn?.status).toBe("outcome_unknown");
+      await resumed.continueReconciliation();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reads).toBe(1);
+      expect(writes).toHaveLength(2);
+      expect(writes[1]?.body).toBe(writes[0]?.body);
+      expect(new Headers(writes[1]?.headers).get("Idempotency-Key")).toBe(
+        new Headers(writes[0]?.headers).get("Idempotency-Key")
+      );
+      expect(new Headers(writes[1]?.headers).get("X-Trace-Id")).toBe(
+        new Headers(writes[0]?.headers).get("X-Trace-Id")
+      );
+      committed = true;
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(resumed.getSnapshot().turn?.status).toBe("succeeded");
+      await resumed.dispose();
+    } finally {
+      pending.resolve(success(syncResponse));
+      await first.dispose();
+      client.clear();
+      vi.useRealTimers();
+    }
+  });
+
+  it("最后一个视图交接时同步重挂载，新视图接住尚未写入缓存的身份", async () => {
+    const pending = controlled<Response>();
+    let writes = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((path: string, init: RequestInit) => {
+        if (path === "/api/auth/csrf") return Promise.resolve(success({ csrf_token: "csrf-token" }));
+        if (init.method === "POST") {
+          writes++;
+          return pending.promise;
+        }
+        return Promise.resolve(pageResponse(complete));
+      })
+    );
+    const first = createController();
+    const sending = first.send("海边");
+    let replacement: DirectorTurnController | undefined;
+    const unsubscribe = client.getQueryCache().subscribe((event) => {
+      if (
+        event.type === "added" &&
+        event.query.queryHash ===
+          client.defaultQueryOptions({ queryKey: qk.directorPendingTurn(projectId) }).queryHash &&
+        !replacement
+      )
+        replacement = createController();
+    });
+    try {
+      await waitFor(() => {
+        expect(writes).toBe(1);
+      });
+      const intent = first.getSnapshot().turn?.intent;
+      await first.dispose();
+      await sending;
+      expect(replacement?.getSnapshot().turn).toMatchObject({ status: "outcome_unknown", intent });
+      await replacement?.continueReconciliation();
+      await waitFor(() => {
+        expect(replacement?.getSnapshot().turn?.status).toBe("succeeded");
+      });
+      await replacement?.dispose();
+      expect(client.getQueryData(qk.directorPendingTurn(projectId))).toBeUndefined();
+      expect(writes).toBe(1);
+    } finally {
+      unsubscribe();
+      pending.resolve(success(syncResponse));
+    }
+  });
+
+  it("未结算身份跨普通缓存回收保留，但不串到其他项目", async () => {
+    vi.useFakeTimers();
+    const pending = controlled<Response>();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((path: string) =>
+        path === "/api/auth/csrf" ? Promise.resolve(success({ csrf_token: "csrf-token" })) : pending.promise
+      )
+    );
+    const first = createController();
+    try {
+      const sending = first.send("海边");
+      await vi.advanceTimersByTimeAsync(0);
+      const intent = first.getSnapshot().turn?.intent;
+      await first.dispose();
+      await sending;
+      await vi.advanceTimersByTimeAsync(301_000);
+      expect(client.getQueryData(qk.directorPendingTurn(projectId))).toBeTruthy();
+      const other = createDirectorTurnController({ ports: createDirectorTurnPorts(client, id(51)) });
+      controllers.push(other);
+      expect(other.getSnapshot().turn).toBeNull();
+      const resumed = createController();
+      expect(resumed.getSnapshot().turn).toMatchObject({ status: "outcome_unknown", intent });
+      await resumed.dispose();
+      await other.dispose();
+    } finally {
+      pending.resolve(success(syncResponse));
+      await first.dispose();
+      client.clear();
+      vi.useRealTimers();
+    }
+  });
+
+  it("身份证据冲突不会因卸载重挂载而解除冻结", async () => {
+    let writes = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((path: string, init: RequestInit) => {
+        if (path === "/api/auth/csrf") return Promise.resolve(success({ csrf_token: "csrf-token" }));
+        if (init.method === "POST") {
+          writes++;
+          return Promise.resolve(
+            success({ ...syncResponse, user_message: { ...user, content: "另一条正文" } })
+          );
+        }
+        return Promise.resolve(pageResponse(empty));
+      })
+    );
+    const first = createController();
+    await first.send("海边");
+    expect(first.getSnapshot().turn?.status).toBe("conflict");
+    await first.dispose();
+    const resumed = createController();
+    expect(resumed.getSnapshot().turn?.status).toBe("conflict");
+    expect(() => resumed.send("不能绕过冻结")).toThrow(DirectorTurnControllerError);
+    expect(writes).toBe(1);
+  });
+
+  it.each(["director.turn_superseded", "project.invalid_transition", "project.not_found"] as const)(
+    "%s 拒绝后必须重读项目，不能继续展示旧阶段",
+    async (code) => {
+      const projectRead = controlled<Response>();
+      let projectReads = 0;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((path: string, init: RequestInit) => {
+          if (path === "/api/auth/csrf") return Promise.resolve(success({ csrf_token: "csrf-token" }));
+          if (init.method === "POST")
+            return Promise.resolve(
+              Response.json(
+                { error_code: code, params: {}, ...meta },
+                { status: code === "project.not_found" ? 404 : 409 }
+              )
+            );
+          if (path.endsWith("?limit=50")) return Promise.resolve(pageResponse(empty));
+          projectReads++;
+          return projectRead.promise;
+        })
+      );
+      client.setQueryData(qk.project(projectId), inspirationProject);
+      const wrapper = ({ children }: PropsWithChildren): ReactElement =>
+        createElement(QueryClientProvider, { client }, children);
+      const view = renderHook(() => useProjectDetail(projectId), { wrapper });
+      const controller = createController();
+      const sending = controller.send("海边");
+      try {
+        await waitFor(() => {
+          expect(projectReads).toBeGreaterThan(0);
+        });
+        await waitFor(() => {
+          expect(view.result.current.project).toBeNull();
+        });
+        if (code === "project.not_found") {
+          projectRead.resolve(Response.json({ error_code: code, params: {}, ...meta }, { status: 404 }));
+          await sending;
+          await waitFor(() => {
+            expect(view.result.current.error).toMatchObject({ errorCode: code });
+          });
+          expect(view.result.current.project).toBeNull();
+        } else {
+          projectRead.resolve(success({ ...inspirationProject, status: "OUTLINE" }));
+          await sending;
+          await waitFor(() => {
+            expect(view.result.current.project?.status).toBe("OUTLINE");
+          });
+        }
+      } finally {
+        projectRead.resolve(success({ ...inspirationProject, status: "OUTLINE" }));
+        view.unmount();
+      }
+    }
+  );
+
+  it("项目对账 GET 被卸载中止后保留未确认标志，直到新读取真正提交", async () => {
+    const oldRead = controlled<Response>();
+    const newRead = controlled<Response>();
+    let reads = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((path: string, init: RequestInit) => {
+        if (path === "/api/auth/csrf") return Promise.resolve(success({ csrf_token: "csrf-token" }));
+        if (init.method === "POST")
+          return Promise.resolve(
+            Response.json({ error_code: "director.turn_superseded", params: {}, ...meta }, { status: 409 })
+          );
+        if (path.endsWith("?limit=50")) return Promise.resolve(pageResponse(empty));
+        return ++reads === 1 ? oldRead.promise : newRead.promise;
+      })
+    );
+    const key = qk.project(projectId);
+    client.setQueryData(key, inspirationProject);
+    const controller = createController();
+    const sending = controller.send("海边");
+    try {
+      await waitFor(() => {
+        expect(reads).toBe(1);
+      });
+      await controller.dispose();
+      await sending;
+      expect(client.getQueryData(qk.projectReconciliation(projectId))).toBeTruthy();
+      expect(client.getQueryState(key)?.isInvalidated).toBe(true);
+      const wrapper = ({ children }: PropsWithChildren): ReactElement =>
+        createElement(QueryClientProvider, { client }, children);
+      const view = renderHook(() => useProjectDetail(projectId), { wrapper });
+      await waitFor(() => {
+        expect(reads).toBe(2);
+      });
+      expect(view.result.current.project).toBeNull();
+      await act(async () => {
+        newRead.resolve(success({ ...inspirationProject, status: "OUTLINE" }));
+        await Promise.resolve();
+      });
+      await waitFor(() => {
+        expect(view.result.current.project?.status).toBe("OUTLINE");
+      });
+      oldRead.resolve(success(inspirationProject));
+      await Promise.resolve();
+      expect(client.getQueryData(key)).toMatchObject({ status: "OUTLINE" });
+      view.unmount();
+    } finally {
+      oldRead.resolve(success(inspirationProject));
+      newRead.resolve(success({ ...inspirationProject, status: "OUTLINE" }));
+    }
+  });
+
+  it("新读已确认项目后，旧项目对账被取消不能重新隐藏它", async () => {
+    const oldRead = controlled<Response>();
+    let reads = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => {
+        if (++reads === 1) return oldRead.promise;
+        return Promise.resolve(success({ ...inspirationProject, status: "OUTLINE" }));
+      })
+    );
+    const key = qk.project(projectId);
+    client.setQueryData(key, inspirationProject);
+    const wrapper = ({ children }: PropsWithChildren): ReactElement =>
+      createElement(QueryClientProvider, { client }, children);
+    const view = renderHook(() => useProjectDetail(projectId), { wrapper });
+    const abort = new AbortController();
+    const reading = createDirectorTurnPorts(client, projectId).readProject?.({
+      signal: abort.signal,
+      traceId
+    });
+    const failed = expect(reading).rejects.toThrow();
+    try {
+      await waitFor(() => {
+        expect(reads).toBe(1);
+      });
+      await act(async () => {
+        await view.result.current.refetch();
+      });
+      await waitFor(() => {
+        expect(view.result.current.project?.status).toBe("OUTLINE");
+      });
+      expect(client.getQueryData(qk.projectReconciliation(projectId))).toBeNull();
+      abort.abort();
+      oldRead.resolve(success(inspirationProject));
+      await failed;
+      expect(client.getQueryData(qk.projectReconciliation(projectId))).toBeNull();
+      expect(client.getQueryData(key)).toMatchObject({ status: "OUTLINE" });
+      expect(client.getQueryState(key)?.isInvalidated).toBe(false);
+    } finally {
+      abort.abort();
+      oldRead.resolve(success(inspirationProject));
+      view.unmount();
+    }
+  });
+
+  it("收到阶段拒绝后同步卸载，也先保留项目未确认标志", async () => {
+    const projectRead = controlled<Response>();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((path: string, init: RequestInit) => {
+        if (path === "/api/auth/csrf") return Promise.resolve(success({ csrf_token: "csrf-token" }));
+        if (init.method === "POST")
+          return Promise.resolve(
+            Response.json({ error_code: "project.invalid_transition", params: {}, ...meta }, { status: 409 })
+          );
+        return projectRead.promise;
+      })
+    );
+    client.setQueryData(qk.project(projectId), inspirationProject);
+    const controller = createController();
+    let disposed: Promise<void> | undefined;
+    controller.subscribe(() => {
+      if (!disposed && controller.getSnapshot().error) disposed = controller.dispose();
+    });
+    try {
+      await controller.send("海边");
+      await disposed;
+      expect(client.getQueryData(qk.projectReconciliation(projectId))).toBeTruthy();
+      expect(client.getQueryState(qk.project(projectId))?.isInvalidated).toBe(true);
+    } finally {
+      projectRead.resolve(success(inspirationProject));
+    }
+  });
+  it("真实 CSRF 刷新仍被拒绝时不结算原 POST，稍后由原消息对恢复", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const writes: RequestInit[] = [];
+    const reads: number[] = [];
     let committed = false;
     vi.stubGlobal(
       "fetch",
@@ -133,32 +692,111 @@ describe("Director turn 真实 transport 与历史缓存", () => {
             Response.json({ error_code: "auth.csrf_invalid", params: {}, ...meta }, { status: 403 })
           );
         }
+        reads.push(Date.now());
         return Promise.resolve(pageResponse(committed ? complete : empty));
       })
     );
     const controller = createController();
-    await controller.send("海边");
-    await waitFor(() => {
+    try {
+      const sending = controller.send("海边");
+      await vi.advanceTimersByTimeAsync(0);
+      await sending;
+      await vi.advanceTimersByTimeAsync(0);
       expect(writes).toHaveLength(3);
+      expect(reads).toEqual([0]);
+      expect(controller.getSnapshot()).toMatchObject({ turn: { status: "processing" }, reconciling: true });
+      expect(() => controller.send("新消息")).toThrow(DirectorTurnControllerError);
+      expect(writes.every((write) => write.body === writes[0]?.body)).toBe(true);
+      expect(
+        writes.every(
+          (write) =>
+            new Headers(write.headers).get("Idempotency-Key") ===
+            new Headers(writes[0]?.headers).get("Idempotency-Key")
+        )
+      ).toBe(true);
+      committed = true;
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(reads).toEqual([0]);
+      expect(controller.getSnapshot().turn?.status).toBe("processing");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(reads).toEqual([0, 5_000]);
+      expect(controller.getSnapshot().turn?.status).toBe("succeeded");
+      expect(writes).toHaveLength(3);
+    } finally {
+      await controller.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("多页历史持续处理中时，每个窗口最多读取五轮并只按原身份重放", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const message = (messageId: number, taskId: number, sequence: number) => ({
+      ...user,
+      id: id(messageId),
+      client_message_id: id(messageId),
+      task_id: id(taskId),
+      sequence
     });
-    expect(controller.getSnapshot()).toMatchObject({ turn: { status: "processing" }, reconciling: true });
-    expect(() => controller.send("新消息")).toThrow(DirectorTurnControllerError);
-    expect(writes.every((write) => write.body === writes[0]?.body)).toBe(true);
-    expect(
-      writes.every(
-        (write) =>
-          new Headers(write.headers).get("Idempotency-Key") ===
-          new Headers(writes[0]?.headers).get("Idempotency-Key")
-      )
-    ).toBe(true);
-    committed = true;
-    await waitFor(
-      () => {
-        expect(controller.getSnapshot().turn?.status).toBe("succeeded");
-      },
-      { timeout: 4_000 }
+    const pages: DirectorHistoryPage[] = [
+      { items: [message(3, 13, 3)], cursor: null, next_cursor: "a" },
+      { items: [message(4, 14, 2)], cursor: "a", next_cursor: "b" },
+      { items: [message(5, 15, 1)], cursor: "b", next_cursor: null }
+    ];
+    client.setQueryData(qk.directorMessages(projectId), { pages, pageParams: [null, "a", "b"] });
+    const reads: { time: number; cursor: string | null }[] = [];
+    const writes: RequestInit[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((path: string, init: RequestInit) => {
+        if (path === "/api/auth/csrf") return Promise.resolve(success({ csrf_token: "csrf-token" }));
+        if (init.method === "POST") {
+          writes.push(init);
+          return Promise.resolve(
+            Response.json(
+              { error_code: "request.idempotency_in_progress", params: {}, ...meta },
+              { status: 409 }
+            )
+          );
+        }
+        const cursor = new URL(path, "http://localhost").searchParams.get("cursor");
+        const page = pages.find((candidate) => candidate.cursor === cursor);
+        if (!page) throw new Error("未知分页游标");
+        reads.push({ time: Date.now(), cursor });
+        return Promise.resolve(pageResponse(page));
+      })
     );
-    expect(writes).toHaveLength(3);
+    const controller = createController();
+    try {
+      const sending = controller.send("海边");
+      await vi.advanceTimersByTimeAsync(0);
+      await sending;
+      await vi.advanceTimersByTimeAsync(30_000);
+      const readTimes = [0, 5_000, 11_000, 19_000, 29_000];
+      expect(reads).toEqual(
+        readTimes.flatMap((time) => [null, "a", "b"].map((cursor) => ({ time, cursor })))
+      );
+      expect(writes).toHaveLength(6);
+      expect(writes.every((write) => write.body === writes[0]?.body)).toBe(true);
+      expect(
+        writes.every(
+          (write) =>
+            new Headers(write.headers).get("Idempotency-Key") ===
+            new Headers(writes[0]?.headers).get("Idempotency-Key")
+        )
+      ).toBe(true);
+      expect(controller.getSnapshot()).toMatchObject({
+        turn: { status: "outcome_unknown" },
+        reconciling: false
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(reads).toHaveLength(15);
+      expect(writes).toHaveLength(6);
+    } finally {
+      await controller.dispose();
+      client.clear();
+      vi.useRealTimers();
+    }
   });
 
   it("sync POST 后按相同 trace 重读并更新挂载中的历史视图", async () => {
@@ -1982,8 +2620,91 @@ describe("Director turn 真实 transport 与历史缓存", () => {
     pending.resolve(success(syncResponse));
     await Promise.resolve();
     await Promise.resolve();
+    expect(controller.getSnapshot().turn).toBeNull();
     expect(calls).toHaveLength(2);
     expect(retired.getQueryData(qk.directorMessages(projectId))).toBeUndefined();
     owner.getSnapshot().client.clear();
+  });
+
+  it("session 轮换中止项目对账后，迟到响应不能重建旧 session 的未确认标志", async () => {
+    const owner = createSessionQueryClientOwner(() => createAppQueryClient("browser"));
+    const retired = owner.getSnapshot().client;
+    retired.setQueryData(qk.project(projectId), inspirationProject);
+    const pending = controlled<Response>();
+    let projectReads = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((path: string, init: RequestInit) => {
+        if (path === "/api/auth/csrf") return Promise.resolve(success({ csrf_token: "csrf-token" }));
+        if (init.method === "POST")
+          return Promise.resolve(
+            Response.json({ error_code: "director.turn_superseded", params: {}, ...meta }, { status: 409 })
+          );
+        if (path.endsWith("?limit=50")) return Promise.resolve(pageResponse(empty));
+        projectReads++;
+        return pending.promise;
+      })
+    );
+    const controller = createDirectorTurnController({ ports: createDirectorTurnPorts(retired, projectId) });
+    controllers.push(controller);
+    const sending = controller.send("海边");
+    try {
+      await waitFor(() => {
+        expect(projectReads).toBe(1);
+      });
+      expect(retired.getQueryData(qk.projectReconciliation(projectId))).toBeTruthy();
+      const next = owner.rotateSession().client;
+      await sending;
+      pending.resolve(success({ ...inspirationProject, status: "OUTLINE" }));
+      await Promise.resolve();
+      expect(retired.getQueryData(qk.projectReconciliation(projectId))).toBeUndefined();
+      expect(retired.getQueryData(qk.project(projectId))).toBeUndefined();
+      expect(next.getQueryData(qk.projectReconciliation(projectId))).toBeUndefined();
+      expect(next.getQueryData(qk.project(projectId))).toBeUndefined();
+      next.clear();
+    } finally {
+      pending.resolve(success(inspirationProject));
+    }
+  });
+
+  it("session 轮换清除已交接的未知身份，新 session 不恢复旧 turn", async () => {
+    const owner = createSessionQueryClientOwner(() => createAppQueryClient("browser"));
+    const retired = owner.getSnapshot().client;
+    const pending = controlled<Response>();
+    let writes = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((path: string, init: RequestInit) => {
+        if (path === "/api/auth/csrf") return Promise.resolve(success({ csrf_token: "csrf-token" }));
+        if (init.method === "POST") writes++;
+        return pending.promise;
+      })
+    );
+    const first = createDirectorTurnController({ ports: createDirectorTurnPorts(retired, projectId) });
+    controllers.push(first);
+    const sending = first.send("海边");
+    try {
+      await waitFor(() => {
+        expect(writes).toBe(1);
+      });
+      await first.dispose();
+      await sending;
+      expect(retired.getQueryData(qk.directorPendingTurn(projectId))).toBeTruthy();
+      const next = owner.rotateSession().client;
+      expect(retired.getQueryData(qk.directorPendingTurn(projectId))).toBeUndefined();
+      expect(first.getSnapshot().turn).toBeNull();
+      const fresh = createDirectorTurnController({ ports: createDirectorTurnPorts(next, projectId) });
+      controllers.push(fresh);
+      expect(fresh.getSnapshot().turn).toBeNull();
+      pending.resolve(success(syncResponse));
+      await Promise.resolve();
+      expect(retired.getQueryData(qk.directorPendingTurn(projectId))).toBeUndefined();
+      expect(next.getQueryData(qk.directorPendingTurn(projectId))).toBeUndefined();
+      expect(writes).toBe(1);
+      await fresh.dispose();
+      next.clear();
+    } finally {
+      pending.resolve(success(syncResponse));
+    }
   });
 });

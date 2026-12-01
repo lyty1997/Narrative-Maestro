@@ -5647,3 +5647,21 @@ Node 24.18.0 下运行全仓 `pnpm verify` 通过，1099 项测试通过，1 项
 原实现中八种未知发送后的前置失败、卸载取消和项目/历史同步覆盖反例均失败；中间修复还暴露了成功通知内覆盖与新请求借用旧通知的问题，补齐请求所有权后通过。测试覆盖真实 CSRF token 刷新、重挂载、取消后手工写缓存、旧请求交接、自动恢复取消以及成功通知同步重入。[控制器测试](../../tests/web/director-turn-controller.test.ts) · [真实查询与 HTTP 测试](../../tests/web/director-turn-ports.test.ts)
 
 三份定向测试共 108 项通过。完整 `LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过，1,304 项测试通过、1 项可选真实外部模型测试跳过；Web 生产构建通过。本轮改动尚未提交或推送，远端 CI 未覆盖。
+
+### 2026-12-01 | #219 降低对账读取密度
+
+用户确认将单个 30 秒对账窗口改为立即及累计 5、11、19、29 秒读取。单轮在途、错过时点不补发、截止后停止和继续对账复用原身份均保持原契约。此前所有质数时点的历史记录保留在本台账，不再作为当前时间表。[前端契约](../frontend/m1-frontend-contract.md) · [发送控制器](../../apps/web/src/features/director/turn-controller.ts)
+
+新时间表的七项控制器断言先在旧实现上失败，调整后通过。三页历史与受控 HTTP 的反例验证：持续处理中且每轮及时完成时，五轮共产生 15 次历史 GET、初始 POST 与 5 次同身份重放；30 秒截止后不再发请求。CSRF 恢复测试改用受控时钟，验证第 5 秒前不重读。[控制器测试](../../tests/web/director-turn-controller.test.ts) · [真实查询与受控 HTTP 测试](../../tests/web/director-turn-ports.test.ts)
+
+10 份 Director、项目和 session 定向测试以种子 219 运行，共 367 项通过。`LLM_DEEPSEEK_SMOKE=0 pnpm verify` 在沙箱外通过，1,305 项测试通过、1 项可选真实模型 smoke 跳过；Web 生产构建通过。沙箱内首次门禁因 `spawnSync git EPERM` 未完成，按 ENV-12 重跑完整门禁。上述请求量来自受控用例，不代表实际并发负载测试或线上性能测量。本轮改动尚未提交或推送。
+
+### 2026-12-01 | #219 跨视图对账责任与项目阶段证据
+
+本轮三条评审意见均由真实 QueryClient 和受控 HTTP 复现：发送中卸载会丢失原身份和历史失效责任；`project.invalid_transition` 与 `project.not_found` 未触发项目重读；项目对账被普通 abort 中止时未确认标志丢失。共同问题是把视图或请求的结束当成了服务端结果已确认；错误码遗漏另有触发条件不完整的原因。
+
+用户确认后，同一 session 与项目的视图共享 turn owner；最后视图离开时保留未结算或冲突证据于 session 内存，停止原请求与 timer，并失效历史。重挂载后按原身份显式继续；跨视图交接不取消接手者的请求。较早共享历史 GET 完成后仍需保持失效，但已接手的新请求不受旧请求影响。会话轮换清除缓存及旧句柄可见内容；整页刷新后的持久恢复不在本次范围。[交接 owner](../../apps/web/src/features/director/turn-owner.ts) · [前端契约](../frontend/m1-frontend-contract.md)
+
+三类项目拒绝在发布错误前就标记阶段未确认并触发重读；取消保留标志，较早读取不能重新隐藏已由后继权威 GET 确认的项目。未知发送后的 `project.not_found` 仍不结算原 key。[发送控制器](../../apps/web/src/features/director/turn-controller.ts) · [缓存适配](../../apps/web/src/features/director/turn-ports.ts)
+
+原评审反例以及交接期间同步重挂载、旧共享 GET 迟到、冲突状态跨卸载、session 轮换旧句柄反例均先失败后通过。10 份受影响测试以种子 219 运行，共 384 项通过；完整 `LLM_DEEPSEEK_SMOKE=0 pnpm verify` 在正常执行环境通过，1,322 项通过、1 项可选真实模型 smoke 跳过，Web 生产构建通过。本次未调用真实 DeepSeek；尚未提交、推送或验证远端 CI。[测试](../../tests/web/director-turn-ports.test.ts) · [可复用规则 WEB-18](../../codex-rules/known-issues.md#L68)

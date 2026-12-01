@@ -39,6 +39,8 @@ import {
 export interface DirectorTurnPorts {
   isActive?(): boolean;
   subscribeRetirement?(listener: () => void): () => void;
+  /** 同一 session/project 的视图共享 turn；纯测试 port 可以独立运行。 */
+  shareOwner?(create: (restored?: DirectorTurnSnapshot) => DirectorTurnController): DirectorTurnController;
   send(
     body: Readonly<DirectorMessageCreateRequest>,
     identity: OperationIdentity,
@@ -75,6 +77,17 @@ export interface DirectorTurnSnapshot {
   /** 尚需展示或诊断的旧回合；新意图不能覆盖旧 key 的未知结局。 */
   readonly retainedTurns: readonly RetainedDirectorTurn[];
 }
+
+export const EMPTY_DIRECTOR_TURN_SNAPSHOT: DirectorTurnSnapshot = Object.freeze({
+  turn: null,
+  traceId: null,
+  error: null,
+  historyError: null,
+  projectRefreshError: null,
+  reconciling: false,
+  busy: false,
+  retainedTurns: Object.freeze([])
+});
 
 export interface RetainedDirectorTurn {
   readonly turn: DirectorTurnState;
@@ -137,10 +150,13 @@ const KEY_FINAL_FAILURES = new Set([
   "quota.daily_token_limit_reached",
   "quota.project_monthly_cost_limit_reached"
 ]);
+const PROJECT_RECONCILIATION_FAILURES = new Set([
+  "director.turn_superseded",
+  "project.invalid_transition",
+  "project.not_found"
+]);
 const RECONCILIATION_WINDOW_MS = 30_000;
-const RECONCILIATION_OFFSETS_MS = [
-  2_000, 3_000, 5_000, 7_000, 11_000, 13_000, 17_000, 19_000, 23_000, 29_000
-];
+const RECONCILIATION_OFFSETS_MS = [5_000, 11_000, 19_000, 29_000];
 
 function classifyFailure(error: unknown): Failure {
   if (error instanceof ApiError) {
@@ -185,6 +201,15 @@ function abortable<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
 }
 
 export function createDirectorTurnController(options: DirectorTurnControllerOptions): DirectorTurnController {
+  return (
+    options.ports.shareOwner?.((restored) => createTurnOwner(options, restored)) ?? createTurnOwner(options)
+  );
+}
+
+function createTurnOwner(
+  options: DirectorTurnControllerOptions,
+  restored?: DirectorTurnSnapshot
+): DirectorTurnController {
   const { ports, createMessageId = createUuidV7, createTraceId = createUuidV7 } = options;
   const createKey = options.createKey ?? (() => createIdempotencyKey("director.message.create"));
   const listeners = new Set<() => void>();
@@ -192,17 +217,11 @@ export function createDirectorTurnController(options: DirectorTurnControllerOpti
   let disposed = false;
   let accepting = true;
   let unsubscribeRetirement = (): void => undefined;
-  let current: TurnOwner | undefined;
-  let snapshot: DirectorTurnSnapshot = Object.freeze({
-    turn: null,
-    traceId: null,
-    error: null,
-    historyError: null,
-    projectRefreshError: null,
-    reconciling: false,
-    busy: false,
-    retainedTurns: Object.freeze([])
-  });
+  let current: TurnOwner | undefined =
+    restored?.turn && restored.traceId
+      ? { turn: restored.turn, traceId: restored.traceId, busy: false, unsettled: true }
+      : undefined;
+  let snapshot: DirectorTurnSnapshot = restored ?? EMPTY_DIRECTOR_TURN_SNAPSHOT;
 
   function alive(owner: TurnOwner): boolean {
     if (disposed || current !== owner) return false;
@@ -399,7 +418,8 @@ export function createDirectorTurnController(options: DirectorTurnControllerOpti
           controller.abort(new DirectorTurnControllerError("项目刷新超时"));
         }, RECONCILIATION_WINDOW_MS);
     try {
-      const operation = Promise.resolve().then(() => {
+      // 在发布错误给视图前同步登记项目未确认状态，避免同步卸载时遗失刷新责任。
+      const operation = (async () => {
         assertActive(owner, window);
         controller.signal.throwIfAborted();
         return ports.readProject?.({
@@ -409,7 +429,7 @@ export function createDirectorTurnController(options: DirectorTurnControllerOpti
             assertActive(owner, window);
           }
         });
-      });
+      })();
       await abortable(operation, controller.signal);
       if (!active(owner, window)) return;
       publish(owner, { projectRefreshError: null });
@@ -492,11 +512,19 @@ export function createDirectorTurnController(options: DirectorTurnControllerOpti
     )
       failure = "unknown";
     if (failure === "processing" || failure === "unknown" || failure === "retryable") owner.unsettled = true;
+    const projectRefresh =
+      error instanceof ApiError && PROJECT_RECONCILIATION_FAILURES.has(error.errorCode)
+        ? refreshProject(owner, window)
+        : Promise.resolve();
     publish(owner, { error });
-    if (!active(owner, window)) return;
+    if (!active(owner, window)) {
+      await projectRefresh;
+      return;
+    }
     if (failure === "processing" || failure === "unknown") {
       reduce(owner, { type: "processing" });
       if (!window && alive(owner) && !terminal(owner)) startWindow(owner);
+      await projectRefresh;
       return;
     }
 
@@ -504,12 +532,11 @@ export function createDirectorTurnController(options: DirectorTurnControllerOpti
     if (failure === "final" && error instanceof ApiError)
       reduce(owner, { type: "failed_final", reason: error.errorCode });
     else if (failure === "local") reduce(owner, { type: "failed_final" });
-    if (!active(owner, window)) return;
+    if (!active(owner, window)) {
+      await projectRefresh;
+      return;
+    }
     // 已拒绝也先读取权威行；未落库的 retryable 在 GET 后撤下乐观行，原身份仍保留。
-    const projectRefresh =
-      error instanceof ApiError && error.errorCode === "director.turn_superseded"
-        ? refreshProject(owner, window)
-        : Promise.resolve();
     const [history] = await Promise.all([read(owner, window), projectRefresh]);
     if (!active(owner, window)) return;
     endWindow(owner);
@@ -723,6 +750,10 @@ export function createDirectorTurnController(options: DirectorTurnControllerOpti
           endWindow(owner);
           owner.request?.abort();
           owner.projectRequest?.abort();
+        }
+        if (ports.isActive?.() === false) {
+          current = undefined;
+          snapshot = EMPTY_DIRECTOR_TURN_SNAPSHOT;
         }
         listeners.clear();
       }

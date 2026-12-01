@@ -20,6 +20,7 @@ import {
 } from "./api.ts";
 import { DirectorHistory, recordDirectorPageCursor } from "./history.ts";
 import { releaseDirectorMessageEvidence, retainDirectorMessageEvidence } from "./history-evidence.ts";
+import { shareProjectTurnOwner } from "./turn-owner.ts";
 import {
   createDirectorTurnController,
   DirectorTurnControllerError,
@@ -27,11 +28,7 @@ import {
   type DirectorTurnPorts
 } from "./turn-controller.ts";
 import { fetchProjectDetail } from "../workspace/api.ts";
-import {
-  clearProjectReconciliation,
-  markProjectReconciliation,
-  type ProjectReconciliationIssue
-} from "../../api/project-reconciliation.ts";
+import { clearProjectReconciliation, markProjectReconciliation } from "../../api/project-reconciliation.ts";
 
 type HistoryPages = InfiniteData<DirectorHistoryPage, string | null>;
 const CACHE_READ_ATTEMPTS = 2;
@@ -78,6 +75,7 @@ export function createDirectorTurnPorts(client: QueryClient, projectId: string):
   return {
     isActive: () => !isRetiredSessionQueryClient(client),
     subscribeRetirement: (listener) => subscribeSessionQueryClientRetirement(client, listener),
+    shareOwner: (create) => shareProjectTurnOwner(client, canonicalProjectId, create),
     send: (body, identity, assertActive) =>
       sendDirectorMessage(canonicalProjectId, body, identity, assertActive),
     retainHistory: (messages) => {
@@ -160,20 +158,17 @@ export function createDirectorTurnPorts(client: QueryClient, projectId: string):
     async readProject(context) {
       const key = qk.project(canonicalProjectId);
       const issueKey = qk.projectReconciliation(canonicalProjectId);
-      const issueAtStart = client.getQueryData<ProjectReconciliationIssue | null>(issueKey);
-      let issueForRead: ProjectReconciliationIssue | null = null;
-      const timeout = (): void => {
-        if (
-          context.signal.reason instanceof DirectorTurnControllerError &&
-          !isRetiredSessionQueryClient(client)
-        ) {
-          issueForRead = markProjectReconciliation(client, canonicalProjectId, context.signal.reason);
-          void client
-            .invalidateQueries({ queryKey: key, exact: true, refetchType: "none" })
-            .catch(() => undefined);
-        }
-      };
-      context.signal.addEventListener("abort", timeout, { once: true });
+      if (isRetiredSessionQueryClient(client)) return;
+      // 发起对账即已有旧阶段不可信的证据；标志先于任何异步等待和可重入的取消。
+      let issueForRead = markProjectReconciliation(
+        client,
+        canonicalProjectId,
+        new DirectorTurnControllerError("项目状态尚未确认")
+      );
+      if (!isRetiredSessionQueryClient(client))
+        void client
+          .invalidateQueries({ queryKey: key, exact: true, refetchType: "none" })
+          .catch(() => undefined);
       try {
         for (let attempt = 0; attempt < CACHE_READ_ATTEMPTS; attempt++) {
           assertReadActive(context);
@@ -192,7 +187,7 @@ export function createDirectorTurnPorts(client: QueryClient, projectId: string):
             assertReadActive(context);
             const current = client.getQueryCache().find({ queryKey: key, exact: true });
             if (committed !== undefined && current?.state.data === committed && !current.promise) {
-              clearProjectReconciliation(client, canonicalProjectId, issueAtStart);
+              clearProjectReconciliation(client, canonicalProjectId, issueForRead);
               return;
             }
           }
@@ -204,15 +199,15 @@ export function createDirectorTurnPorts(client: QueryClient, projectId: string):
         await client.invalidateQueries({ queryKey: key, exact: true, refetchType: "none" });
         throw new DirectorTurnCacheConflictError("project");
       } catch (error: unknown) {
-        if (
-          !isRetiredSessionQueryClient(client) &&
-          (!context.signal.aborted || context.signal.reason instanceof DirectorTurnControllerError)
-        ) {
-          issueForRead ??= markProjectReconciliation(client, canonicalProjectId, error);
+        if (!isRetiredSessionQueryClient(client) && client.getQueryData(issueKey) === issueForRead) {
+          // 已取消的旧读不能重新标记已由新读确认的项目，也不能启动自己的恢复请求。
+          if (!context.signal.aborted)
+            issueForRead = markProjectReconciliation(client, canonicalProjectId, error);
           const existing = client.getQueryCache().find({ queryKey: key, exact: true })?.promise;
           if (client.getQueryData(issueKey) === issueForRead) {
             await client.invalidateQueries({ queryKey: key, exact: true, refetchType: "none" });
             try {
+              assertReadActive(context);
               // 旧共享读不能充当本次失败后的恢复读，也不能由本 turn 取消其他观察者。
               if (existing) await waitForSharedRequest(existing, context.signal);
               assertReadActive(context);
@@ -229,8 +224,6 @@ export function createDirectorTurnPorts(client: QueryClient, projectId: string):
           }
         }
         throw error;
-      } finally {
-        context.signal.removeEventListener("abort", timeout);
       }
     }
   };
