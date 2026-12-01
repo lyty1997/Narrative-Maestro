@@ -5627,3 +5627,23 @@ Node 24.18.0 下运行全仓 `pnpm verify` 通过，1099 项测试通过，1 项
 提交 `5a5c3a2` 的 dev CI `46617858583` 中，代码检查、构建、迁移与图表任务通过；依赖审计因既有锁文件中的 `cross-spawn@7.0.6` 命中 [GHSA-ghv9-86vm-4v8m](https://github.com/moxystudio/node-cross-spawn/security/advisories/GHSA-ghv9-86vm-4v8m) 而失败，该提交未改动锁文件。ESLint 10 的版本约束允许 7.x 的安全版本，因此只对其 `cross-spawn` 子依赖设置 `^7.1.0`，锁文件解析到 `7.1.2`，其他依赖版本不变。
 
 修复后 frozen install 与 OSV 严重度门禁通过，扫描仍报告 15 项中危和 1 项低危；Node 22.22.0 下完整 `pnpm verify` 为 1,268 项通过、1 项可选真实模型测试禁用并跳过。该漏洞和上游修复针对 Windows 命令执行，本地未在 Windows 上验证。
+
+### 2026-12-01 | #219 对账改为累计质数秒
+
+用户确认在 30 秒窗口内立即读取一次，随后在累计 2、3、5、7、11、13、17、19、23、29 秒读取；上一轮未结束时跳过错过的时点，截止后不启动新 GET 或 replay。窗口继续对账仍沿用原 key、client ID、正文与 trace。[前端契约](../frontend/m1-frontend-contract.md) · [发送控制器](../../apps/web/src/features/director/turn-controller.ts)
+
+旧实现的反例包括：第 16 秒已落库的消息到 30 秒仍未被重读；事件循环恢复晚于截止后，定时器或 GET/POST 结果仍可能推进；迟到分页会继续请求下一页，迟到项目 GET 会写入阶段，等待 CSRF 刷新后还会发送 POST。现由窗口所有者统一检查截止，实际发请求、逐页读取和缓存提交前复用该检查；已确认消息仍保留，未完成的历史或项目刷新显式报错。共享 CSRF 等待者的其他操作不受过期回合影响。[传输边界](../../apps/web/src/api/client.ts) · [缓存适配](../../apps/web/src/features/director/turn-ports.ts)
+
+控制器使用单调时间防止系统时钟回拨改变相对时点，并用墙钟覆盖部分浏览器休眠期间单调钟暂停；墙钟向前跳变可能使窗口保守地提前结束。[MDN 计时说明](https://developer.mozilla.org/en-US/docs/Web/API/Performance/now) · [控制器测试](../../tests/web/director-turn-controller.test.ts) · [真实查询和 HTTP 测试](../../tests/web/director-turn-ports.test.ts)
+
+反例先在修改前或缺少实际请求边界保护的中间版本上复现失败，修复后通过。Node 22.22.0 下 `LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过，1,282 项测试通过、1 项可选真实模型测试跳过；Web 生产构建通过。远端 #219 的旧时间表尚未同步，本地新改动尚无对应远端 CI。
+
+### 2026-12-01 | #219 重放与项目读取的证据归属
+
+两条评审意见均已复现。共同问题是把某次尝试或缓存状态当成了原操作的结算证据：首次 POST 结果未知后，replay 的 CSRF、请求校验、项目可见性及本地准备错误只能说明此次尝试未获接纳；取消项目刷新则可能把缓存状态回滚为旧的 `success`。现在发送 owner 保留未结算标记，只有确认来自 Director 幂等区内的最终失败才结算旧 key；首次请求在入口被拒仍按已知失败处理。[发送控制器](../../apps/web/src/features/director/turn-controller.ts) · [服务端处理顺序](../backend/api/m1-api-contract.md)
+
+项目查询统一在标志产生后开始的实际请求提交时核对请求身份、标志身份及当前缓存，再决定是否恢复工作台；取消、手工写入、旧请求的通知或同步覆盖均不能冒充新读取。Director 直接读取项目和历史时，也在缓存写入通知结束后复查实际持有的数据及共享请求，发生竞争则等待并重读。[项目未确认标志](../../apps/web/src/api/project-reconciliation.ts) · [查询选项](../../apps/web/src/api/query-options.ts) · [缓存适配](../../apps/web/src/features/director/turn-ports.ts)
+
+原实现中八种未知发送后的前置失败、卸载取消和项目/历史同步覆盖反例均失败；中间修复还暴露了成功通知内覆盖与新请求借用旧通知的问题，补齐请求所有权后通过。测试覆盖真实 CSRF token 刷新、重挂载、取消后手工写缓存、旧请求交接、自动恢复取消以及成功通知同步重入。[控制器测试](../../tests/web/director-turn-controller.test.ts) · [真实查询与 HTTP 测试](../../tests/web/director-turn-ports.test.ts)
+
+三份定向测试共 108 项通过。完整 `LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过，1,304 项测试通过、1 项可选真实外部模型测试跳过；Web 生产构建通过。本轮改动尚未提交或推送，远端 CI 未覆盖。

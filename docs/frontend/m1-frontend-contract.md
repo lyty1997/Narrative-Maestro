@@ -591,8 +591,10 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
 - `request.idempotency_in_progress` 与未知 abort 采用有界 refetch/poll 对账；HTTP 断开不等于后端取消。只有服务端已返回
   failed-final，或用户明确发起一个新的 turn，才生成新的 key/client ID。终态错误可标红原 user，但“重试同一内容”不能
   在不辨认已落库消息的情况下盲目追加。
-- 有界窗口固定为 immediate GET，随后按 `1s / 2s / 4s / 8s / 15s` 调度，累计最多 30 秒；每轮必须 GET-first，任何 POST
-  replay 均复用冻结的 key/client ID/body。窗口耗尽进入稳定 `outcome_unknown` 并清空 timer；用户点“继续对账”只重启同一
+- 有界窗口开始立即 GET，之后按窗口开始后的累计 `2 / 3 / 5 / 7 / 11 / 13 / 17 / 19 / 23 / 29` 秒安排 GET，30 秒截止。
+  同一窗口最多一轮在途；前一轮未结束时错过的时点不补发，轮次结束后只安排下一个尚未到达的时点。定时器因浏览器调度而晚到时，
+  在截止前可执行一次；恢复执行时若已达截止时间，不再启动 GET 或 replay。每轮仍先 GET，任何 POST replay 均复用冻结的
+  key/client ID/body。窗口耗尽时尚未结算的 turn 进入稳定 `outcome_unknown` 并清空 timer；用户点“继续对账”只重启同一
   bounded window，仍不得生成新 turn 身份。
 - “进入大纲阶段”必须是用户显式按钮，不由 Director 回复文本或 `auto_advance` 自动推进。前端在本地 main turn pending
   时禁用按钮，但仍以服务端共享 lease 的 `director.turn_in_progress` 为权威竞态保护；一次点击生成并复用同一

@@ -18,7 +18,7 @@ import { qk } from "../../apps/web/src/api/query-keys.ts";
 import { createAppQueryClient } from "../../apps/web/src/api/query-policy.ts";
 import { createSessionQueryClientOwner } from "../../apps/web/src/api/session-query-client.ts";
 import { useLocalQueryValue } from "../../apps/web/src/api/use-local-query-value.ts";
-import type { DirectorHistoryPage } from "../../apps/web/src/features/director/api.ts";
+import { sendDirectorMessage, type DirectorHistoryPage } from "../../apps/web/src/features/director/api.ts";
 import {
   createDirectorTurnController,
   DirectorTurnControllerError,
@@ -119,6 +119,48 @@ afterEach(async () => {
 });
 
 describe("Director turn 真实 transport 与历史缓存", () => {
+  it("真实 CSRF 刷新仍被拒绝时不结算原 POST，稍后由原消息对恢复", async () => {
+    const writes: RequestInit[] = [];
+    let committed = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((path: string, init: RequestInit) => {
+        if (path === "/api/auth/csrf") return Promise.resolve(success({ csrf_token: "csrf-token" }));
+        if (init.method === "POST") {
+          writes.push(init);
+          if (writes.length === 1) return Promise.reject(new TypeError("丢失服务端响应"));
+          return Promise.resolve(
+            Response.json({ error_code: "auth.csrf_invalid", params: {}, ...meta }, { status: 403 })
+          );
+        }
+        return Promise.resolve(pageResponse(committed ? complete : empty));
+      })
+    );
+    const controller = createController();
+    await controller.send("海边");
+    await waitFor(() => {
+      expect(writes).toHaveLength(3);
+    });
+    expect(controller.getSnapshot()).toMatchObject({ turn: { status: "processing" }, reconciling: true });
+    expect(() => controller.send("新消息")).toThrow(DirectorTurnControllerError);
+    expect(writes.every((write) => write.body === writes[0]?.body)).toBe(true);
+    expect(
+      writes.every(
+        (write) =>
+          new Headers(write.headers).get("Idempotency-Key") ===
+          new Headers(writes[0]?.headers).get("Idempotency-Key")
+      )
+    ).toBe(true);
+    committed = true;
+    await waitFor(
+      () => {
+        expect(controller.getSnapshot().turn?.status).toBe("succeeded");
+      },
+      { timeout: 4_000 }
+    );
+    expect(writes).toHaveLength(3);
+  });
+
   it("sync POST 后按相同 trace 重读并更新挂载中的历史视图", async () => {
     const calls: { path: string; init: RequestInit }[] = [];
     vi.stubGlobal(
@@ -199,6 +241,262 @@ describe("Director turn 真实 transport 与历史缓存", () => {
       new Headers(first?.init.headers).get("Idempotency-Key")
     );
     expect(calls.every((call) => new Headers(call.init.headers).get("X-Trace-Id") === traceId)).toBe(true);
+  });
+
+  it("真实历史 GET 在截止后才返回时不提交缓存，也不重放 POST", async () => {
+    const now = vi.spyOn(Date, "now").mockReturnValue(0);
+    const pending = controlled<Response>();
+    const calls: { path: string; init: RequestInit }[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((path: string, init: RequestInit) => {
+        calls.push({ path, init });
+        if (path === "/api/auth/csrf") return Promise.resolve(success({ csrf_token: "csrf-token" }));
+        if (init.method === "POST")
+          return Promise.resolve(
+            Response.json(
+              { error_code: "request.idempotency_in_progress", params: {}, ...meta },
+              { status: 409 }
+            )
+          );
+        return pending.promise;
+      })
+    );
+    try {
+      const controller = createController();
+      await controller.send("海边");
+      await vi.waitFor(() => {
+        expect(calls).toHaveLength(3);
+      });
+      const historySignal = calls[2]?.init.signal;
+      now.mockReturnValue(30_000);
+      pending.resolve(pageResponse(complete));
+      await vi.waitFor(() => {
+        expect(controller.getSnapshot().turn?.status).toBe("outcome_unknown");
+      });
+      expect(historySignal?.aborted).toBe(true);
+      expect(client.getQueryData(qk.directorMessages(projectId))).toBeUndefined();
+      expect(calls).toHaveLength(3);
+    } finally {
+      pending.resolve(pageResponse(complete));
+      now.mockRestore();
+    }
+  });
+
+  it("历史分页第一页在截止后返回时，不启动下一页 GET", async () => {
+    const now = vi.spyOn(Date, "now").mockReturnValue(0);
+    const pending = controlled<Response>();
+    const calls: { path: string; init: RequestInit }[] = [];
+    const oldPages = {
+      pages: [
+        { ...empty, next_cursor: "old" },
+        { ...empty, cursor: "old" }
+      ],
+      pageParams: [null, "old"]
+    };
+    client.setQueryData(qk.directorMessages(projectId), oldPages);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((path: string, init: RequestInit) => {
+        calls.push({ path, init });
+        if (path === "/api/auth/csrf") return Promise.resolve(success({ csrf_token: "csrf-token" }));
+        if (init.method === "POST")
+          return Promise.resolve(
+            Response.json(
+              { error_code: "request.idempotency_in_progress", params: {}, ...meta },
+              { status: 409 }
+            )
+          );
+        return path.endsWith("?limit=50")
+          ? pending.promise
+          : Promise.resolve(pageResponse({ ...empty, cursor: "fresh" }));
+      })
+    );
+    try {
+      const controller = createController();
+      await controller.send("海边");
+      await vi.waitFor(() => {
+        expect(calls).toHaveLength(3);
+      });
+      now.mockReturnValue(30_000);
+      pending.resolve(pageResponse({ ...empty, items: [user], next_cursor: "fresh" }));
+      await vi.waitFor(() => {
+        expect(controller.getSnapshot().turn?.status).toBe("outcome_unknown");
+      });
+      expect(calls).toHaveLength(3);
+      expect(client.getQueryData(qk.directorMessages(projectId))).toEqual(oldPages);
+    } finally {
+      pending.resolve(pageResponse({ ...empty, items: [user], next_cursor: "fresh" }));
+      now.mockRestore();
+    }
+  });
+
+  it("项目对账 GET 在截止后返回时，不提交阶段并标记缓存未确认", async () => {
+    const now = vi.spyOn(Date, "now").mockReturnValue(0);
+    const pending = controlled<Response>();
+    const oldProject = {
+      id: projectId,
+      title: "航海",
+      template_id: "xuanhuan",
+      status: "INSPIRATION",
+      guidance_level: "balanced",
+      auto_advance: false,
+      git_repo_ready: true,
+      model_preferences: {},
+      style_config: {},
+      monthly_cost_limit_microunits: 30_000_000,
+      currency: "CNY",
+      created_at: "2026-12-01T00:00:00Z",
+      updated_at: "2026-12-01T00:00:00Z"
+    };
+    const calls: { path: string; init: RequestInit }[] = [];
+    let writes = 0;
+    client.setQueryData(qk.project(projectId), oldProject);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((path: string, init: RequestInit) => {
+        calls.push({ path, init });
+        if (path === "/api/auth/csrf") return Promise.resolve(success({ csrf_token: "csrf-token" }));
+        if (init.method === "POST")
+          return Promise.resolve(
+            Response.json(
+              {
+                error_code: ++writes === 1 ? "request.idempotency_in_progress" : "director.turn_superseded",
+                params: {},
+                ...meta
+              },
+              { status: 409 }
+            )
+          );
+        return path.endsWith("?limit=50") ? Promise.resolve(pageResponse(empty)) : pending.promise;
+      })
+    );
+    try {
+      const controller = createController();
+      await controller.send("海边");
+      await vi.waitFor(() => {
+        expect(calls.some((call) => call.path === `/api/v1/projects/${projectId}`)).toBe(true);
+      });
+      now.mockReturnValue(30_000);
+      pending.resolve(success({ ...oldProject, status: "OUTLINE" }));
+      await vi.waitFor(() => {
+        expect(controller.getSnapshot().projectRefreshError).toBeInstanceOf(Error);
+      });
+      expect(client.getQueryData(qk.project(projectId))).toEqual(oldProject);
+      expect(client.getQueryState(qk.project(projectId))?.isInvalidated).toBe(true);
+      expect(client.getQueryData(qk.projectReconciliation(projectId))).toBeTruthy();
+    } finally {
+      pending.resolve(success({ ...oldProject, status: "OUTLINE" }));
+      now.mockRestore();
+    }
+  });
+
+  it("replay 的 CSRF 刷新跨过截止时间时，不再发出后续 POST", async () => {
+    const now = vi.spyOn(Date, "now").mockReturnValue(0);
+    const token = controlled<Response>();
+    let tokenLoads = 0;
+    let writes = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((path: string, init: RequestInit) => {
+        if (path === "/api/auth/csrf") {
+          tokenLoads++;
+          return tokenLoads === 1 ? Promise.resolve(success({ csrf_token: "csrf-token" })) : token.promise;
+        }
+        if (init.method === "POST") {
+          writes++;
+          return Promise.resolve(
+            Response.json(
+              {
+                error_code: writes === 2 ? "auth.csrf_invalid" : "request.idempotency_in_progress",
+                params: {},
+                ...meta
+              },
+              { status: writes === 2 ? 403 : 409 }
+            )
+          );
+        }
+        return Promise.resolve(pageResponse(empty));
+      })
+    );
+    try {
+      const controller = createController();
+      await controller.send("海边");
+      await vi.waitFor(() => {
+        expect(tokenLoads).toBe(2);
+      });
+      expect(writes).toBe(2);
+      now.mockReturnValue(30_000);
+      token.resolve(success({ csrf_token: "fresh-csrf-token" }));
+      await vi.waitFor(() => {
+        expect(controller.getSnapshot().turn?.status).toBe("outcome_unknown");
+      });
+      expect(writes).toBe(2);
+    } finally {
+      token.resolve(success({ csrf_token: "fresh-csrf-token" }));
+      now.mockRestore();
+    }
+  });
+
+  it("共享 CSRF 加载时，一个操作过期不会阻止另一个操作发送", async () => {
+    const token = controlled<Response>();
+    const keys: (string | null)[] = [];
+    let tokenLoads = 0;
+    let firstActive = true;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((path: string, init: RequestInit) => {
+        if (path === "/api/auth/csrf") {
+          tokenLoads++;
+          return token.promise;
+        }
+        keys.push(new Headers(init.headers).get("Idempotency-Key"));
+        return Promise.resolve(success(syncResponse));
+      })
+    );
+    const body = { client_message_id: user.id, content: user.content, response_mode: "sync" as const };
+    const firstAbort = new AbortController();
+    const secondAbort = new AbortController();
+    const first = sendDirectorMessage(
+      projectId,
+      body,
+      {
+        traceId,
+        idempotencyKey: parseIdempotencyKey(`director.message.create:${id(101)}`),
+        signal: firstAbort.signal
+      },
+      () => {
+        if (!firstActive) throw new Error("第一个操作已过期");
+      }
+    );
+    const second = sendDirectorMessage(
+      projectId,
+      body,
+      {
+        traceId,
+        idempotencyKey: parseIdempotencyKey(`director.message.create:${id(102)}`),
+        signal: secondAbort.signal
+      },
+      () => undefined
+    );
+    const results = Promise.allSettled([first, second]);
+    try {
+      await vi.waitFor(() => {
+        expect(tokenLoads).toBe(1);
+      });
+      firstActive = false;
+      token.resolve(success({ csrf_token: "csrf-token" }));
+      const [expired, current] = await results;
+      expect(expired).toMatchObject({ status: "rejected", reason: { message: "第一个操作已过期" } });
+      expect(current).toMatchObject({ status: "fulfilled", value: syncResponse });
+      expect(keys).toEqual([`director.message.create:${id(102)}`]);
+      expect(tokenLoads).toBe(1);
+    } finally {
+      token.resolve(success({ csrf_token: "csrf-token" }));
+      firstAbort.abort();
+      secondAbort.abort();
+      await results;
+    }
   });
 
   it("终态和可重试共用 Gateway 错误码时，显式新 turn 与原 key 重放有不同身份", async () => {
@@ -643,6 +941,459 @@ describe("Director turn 真实 transport 与历史缓存", () => {
     await waitFor(() => {
       expect(view.result.current.project?.status).toBe("OUTLINE");
     });
+  });
+
+  it("最后订阅卸载而取消项目重读时，保留未确认标志直到重新挂载后的真实 GET 成功", async () => {
+    const project = {
+      id: projectId,
+      title: "航海",
+      template_id: "xuanhuan",
+      status: "INSPIRATION",
+      guidance_level: "balanced",
+      auto_advance: false,
+      git_repo_ready: true,
+      model_preferences: {},
+      style_config: {},
+      monthly_cost_limit_microunits: 30_000_000,
+      currency: "CNY",
+      created_at: "2026-12-01T00:00:00Z",
+      updated_at: "2026-12-01T00:00:00Z"
+    };
+    const oldRead = controlled<Response>();
+    const newRead = controlled<Response>();
+    const fetch = vi.fn().mockReturnValueOnce(oldRead.promise).mockReturnValueOnce(newRead.promise);
+    vi.stubGlobal("fetch", fetch);
+    const key = qk.project(projectId);
+    client.setQueryData(key, project);
+    const wrapper = ({ children }: PropsWithChildren): ReactElement =>
+      createElement(QueryClientProvider, { client }, children);
+    const view = renderHook(() => useProjectDetail(projectId), { wrapper });
+    act(() => {
+      markProjectReconciliation(client, projectId, new Error("阶段未确认"));
+    });
+    await client.invalidateQueries({ queryKey: key, exact: true, refetchType: "none" });
+    const refreshing = view.result.current.refetch();
+    try {
+      await waitFor(() => {
+        expect(fetch).toHaveBeenCalledTimes(1);
+      });
+      view.unmount();
+      await refreshing;
+      expect(client.getQueryData(qk.projectReconciliation(projectId))).toBeTruthy();
+      const remounted = renderHook(() => useProjectDetail(projectId), { wrapper });
+      await waitFor(() => {
+        expect(fetch).toHaveBeenCalledTimes(2);
+      });
+      expect(remounted.result.current.project).toBeNull();
+      expect(remounted.result.current.isError).toBe(true);
+      await act(async () => {
+        newRead.resolve(success({ ...project, status: "OUTLINE" }));
+        await Promise.resolve();
+      });
+      await waitFor(() => {
+        expect(remounted.result.current.project?.status).toBe("OUTLINE");
+      });
+      oldRead.resolve(success(project));
+      await Promise.resolve();
+      expect(client.getQueryData(key)).toMatchObject({ status: "OUTLINE" });
+      remounted.unmount();
+    } finally {
+      oldRead.resolve(success(project));
+      newRead.resolve(success({ ...project, status: "OUTLINE" }));
+    }
+  });
+
+  it("Director 项目读取失败后的自动恢复被取消时仍保留失败和未确认状态", async () => {
+    const project = {
+      id: projectId,
+      title: "航海",
+      template_id: "xuanhuan",
+      status: "INSPIRATION",
+      guidance_level: "balanced",
+      auto_advance: false,
+      git_repo_ready: true,
+      model_preferences: {},
+      style_config: {},
+      monthly_cost_limit_microunits: 30_000_000,
+      currency: "CNY",
+      created_at: "2026-12-01T00:00:00Z",
+      updated_at: "2026-12-01T00:00:00Z"
+    };
+    const pending = controlled<Response>();
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json({ error_code: "project.not_found", params: {}, ...meta }, { status: 404 })
+      )
+      .mockReturnValueOnce(pending.promise);
+    vi.stubGlobal("fetch", fetch);
+    client.setQueryData(qk.project(projectId), project);
+    const wrapper = ({ children }: PropsWithChildren): ReactElement =>
+      createElement(QueryClientProvider, { client }, children);
+    const view = renderHook(() => useProjectDetail(projectId), { wrapper });
+    const reading = createDirectorTurnPorts(client, projectId).readProject?.({
+      signal: new AbortController().signal,
+      traceId
+    });
+    const result = expect(reading).rejects.toMatchObject({ errorCode: "project.not_found" });
+    try {
+      await waitFor(() => {
+        expect(fetch).toHaveBeenCalledTimes(2);
+      });
+      view.unmount();
+      await result;
+      expect(client.getQueryData(qk.projectReconciliation(projectId))).toBeTruthy();
+      expect(client.getQueryData(qk.project(projectId))).toEqual(project);
+    } finally {
+      pending.resolve(success({ ...project, status: "OUTLINE" }));
+    }
+  });
+
+  it("Director 直接读取项目提交后被同步覆盖时，重新读取后才完成交接", async () => {
+    const project = {
+      id: projectId,
+      title: "航海",
+      template_id: "xuanhuan",
+      status: "INSPIRATION",
+      guidance_level: "balanced",
+      auto_advance: false,
+      git_repo_ready: true,
+      model_preferences: {},
+      style_config: {},
+      monthly_cost_limit_microunits: 30_000_000,
+      currency: "CNY",
+      created_at: "2026-12-01T00:00:00Z",
+      updated_at: "2026-12-01T00:00:00Z"
+    };
+    const key = qk.project(projectId);
+    client.setQueryData(key, project);
+    markProjectReconciliation(client, projectId, new Error("阶段未确认"));
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(success({ ...project, status: "OUTLINE" }))
+      .mockResolvedValueOnce(success({ ...project, status: "WRITING" }));
+    vi.stubGlobal("fetch", fetch);
+    let overwritten = false;
+    const unsubscribe = client.getQueryCache().subscribe((event) => {
+      if (
+        !overwritten &&
+        event.query.queryHash === client.defaultQueryOptions({ queryKey: key }).queryHash &&
+        event.type === "updated" &&
+        event.action.type === "success" &&
+        event.action.manual
+      ) {
+        overwritten = true;
+        client.setQueryData(key, project);
+      }
+    });
+    try {
+      await createDirectorTurnPorts(client, projectId).readProject?.({
+        signal: new AbortController().signal,
+        traceId
+      });
+      expect(overwritten).toBe(true);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(client.getQueryData(key)).toMatchObject({ status: "WRITING" });
+      expect(client.getQueryData(qk.projectReconciliation(projectId))).toBeNull();
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("Director 直接读取历史提交后被同步覆盖时，重新交接分页并保留消息证据", async () => {
+    const key = qk.directorMessages(projectId);
+    const stale = { pages: [empty], pageParams: [null] };
+    client.setQueryData(key, stale);
+    const ports = createDirectorTurnPorts(client, projectId);
+    ports.retainHistory?.([user, reply]);
+    const fetch = vi.fn(() => Promise.resolve(pageResponse(complete)));
+    vi.stubGlobal("fetch", fetch);
+    let overwritten = false;
+    const unsubscribe = client.getQueryCache().subscribe((event) => {
+      if (
+        !overwritten &&
+        event.query.queryHash === client.defaultQueryOptions({ queryKey: key }).queryHash &&
+        event.type === "updated" &&
+        event.action.type === "success" &&
+        event.action.manual
+      ) {
+        overwritten = true;
+        client.setQueryData(key, stale);
+      }
+    });
+    try {
+      await ports.readHistory({ signal: new AbortController().signal, traceId });
+      expect(overwritten).toBe(true);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(client.getQueryData(key)).toEqual({ pages: [complete], pageParams: [null] });
+      expect(client.getQueryData(qk.directorMessageEvidence(projectId))).toEqual([]);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("Director 项目提交通知中接手的共享读取完成后，必须再次读取才能确认阶段", async () => {
+    const project = {
+      id: projectId,
+      title: "航海",
+      template_id: "xuanhuan",
+      status: "INSPIRATION",
+      guidance_level: "balanced",
+      auto_advance: false,
+      git_repo_ready: true,
+      model_preferences: {},
+      style_config: {},
+      monthly_cost_limit_microunits: 30_000_000,
+      currency: "CNY",
+      created_at: "2026-12-01T00:00:00Z",
+      updated_at: "2026-12-01T00:00:00Z"
+    };
+    const key = qk.project(projectId);
+    const pending = controlled<typeof project>();
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(success({ ...project, status: "OUTLINE" }))
+      .mockResolvedValueOnce(success({ ...project, status: "WRITING" }));
+    vi.stubGlobal("fetch", fetch);
+    client.setQueryData(key, project);
+    markProjectReconciliation(client, projectId, new Error("阶段未确认"));
+    let shared: Promise<unknown> | undefined;
+    const unsubscribe = client.getQueryCache().subscribe((event) => {
+      if (
+        !shared &&
+        event.query.queryHash === client.defaultQueryOptions({ queryKey: key }).queryHash &&
+        event.type === "updated" &&
+        event.action.type === "success" &&
+        event.action.manual
+      ) {
+        shared = client.query({ queryKey: key, queryFn: () => pending.promise, staleTime: 0 });
+      }
+    });
+    const reading = createDirectorTurnPorts(client, projectId).readProject?.({
+      signal: new AbortController().signal,
+      traceId
+    });
+    try {
+      await waitFor(() => {
+        expect(shared).toBeDefined();
+      });
+      expect(client.getQueryData(qk.projectReconciliation(projectId))).toBeTruthy();
+      pending.resolve(project);
+      await shared;
+      await reading;
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(client.getQueryData(key)).toMatchObject({ status: "WRITING" });
+      expect(client.getQueryData(qk.projectReconciliation(projectId))).toBeNull();
+    } finally {
+      pending.resolve(project);
+      unsubscribe();
+    }
+  });
+
+  it("在途刷新期间手工写入缓存再取消，不能把缓存写入当成有效项目读取", async () => {
+    const key = qk.project(projectId);
+    const project = { id: projectId, status: "INSPIRATION" };
+    const pending = controlled<Response>();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => pending.promise)
+    );
+    client.setQueryData(key, project);
+    const wrapper = ({ children }: PropsWithChildren): ReactElement =>
+      createElement(QueryClientProvider, { client }, children);
+    const view = renderHook(() => useProjectDetail(projectId), { wrapper });
+    act(() => {
+      markProjectReconciliation(client, projectId, new Error("阶段未确认"));
+    });
+    const refreshing = view.result.current.refetch();
+    try {
+      await waitFor(() => {
+        expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+      });
+      await act(async () => {
+        client.setQueryData(key, { ...project, status: "OUTLINE" });
+        await client.cancelQueries({ queryKey: key, exact: true });
+        await refreshing;
+      });
+      expect(client.getQueryData(qk.projectReconciliation(projectId))).toBeTruthy();
+      expect(view.result.current.project).toBeNull();
+      expect(view.result.current.isError).toBe(true);
+    } finally {
+      pending.resolve(success(project));
+    }
+  });
+
+  it("成功通知内被其他写者覆盖的数据不能清除项目未确认标志", async () => {
+    const project = {
+      id: projectId,
+      title: "航海",
+      template_id: "xuanhuan",
+      status: "INSPIRATION",
+      guidance_level: "balanced",
+      auto_advance: false,
+      git_repo_ready: true,
+      model_preferences: {},
+      style_config: {},
+      monthly_cost_limit_microunits: 30_000_000,
+      currency: "CNY",
+      created_at: "2026-12-01T00:00:00Z",
+      updated_at: "2026-12-01T00:00:00Z"
+    };
+    const key = qk.project(projectId);
+    client.setQueryData(key, project);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => Promise.resolve(success({ ...project, status: "OUTLINE" })))
+    );
+    let overwritten = false;
+    const unsubscribe = client.getQueryCache().subscribe((event) => {
+      if (
+        !overwritten &&
+        event.query.queryHash === client.defaultQueryOptions({ queryKey: key }).queryHash &&
+        event.type === "updated" &&
+        event.action.type === "success" &&
+        !event.action.manual
+      ) {
+        overwritten = true;
+        client.setQueryData(key, project);
+      }
+    });
+    const wrapper = ({ children }: PropsWithChildren): ReactElement =>
+      createElement(QueryClientProvider, { client }, children);
+    const view = renderHook(() => useProjectDetail(projectId), { wrapper });
+    try {
+      act(() => {
+        markProjectReconciliation(client, projectId, new Error("阶段未确认"));
+      });
+      await act(async () => {
+        await view.result.current.refetch();
+      });
+      expect(overwritten).toBe(true);
+      expect(client.getQueryData(key)).toMatchObject({ status: "INSPIRATION" });
+      expect(client.getQueryData(qk.projectReconciliation(projectId))).toBeTruthy();
+      expect(view.result.current.project).toBeNull();
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("旧项目成功通知内启动的新读不能借用旧通知清除新标志", async () => {
+    const project = {
+      id: projectId,
+      title: "航海",
+      template_id: "xuanhuan",
+      status: "INSPIRATION",
+      guidance_level: "balanced",
+      auto_advance: false,
+      git_repo_ready: true,
+      model_preferences: {},
+      style_config: {},
+      monthly_cost_limit_microunits: 30_000_000,
+      currency: "CNY",
+      created_at: "2026-12-01T00:00:00Z",
+      updated_at: "2026-12-01T00:00:00Z"
+    };
+    const key = qk.project(projectId);
+    const later = controlled<Response>();
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(success({ ...project, status: "OUTLINE" }))
+      .mockReturnValueOnce(later.promise);
+    vi.stubGlobal("fetch", fetch);
+    client.setQueryData(key, project);
+    let restarted = false;
+    const unsubscribe = client.getQueryCache().subscribe((event) => {
+      if (
+        !restarted &&
+        event.query.queryHash === client.defaultQueryOptions({ queryKey: key }).queryHash &&
+        event.type === "updated" &&
+        event.action.type === "success" &&
+        !event.action.manual
+      ) {
+        restarted = true;
+        markProjectReconciliation(client, projectId, new Error("较新的阶段未确认"));
+        void client.invalidateQueries({ queryKey: key, exact: true }).catch(() => undefined);
+      }
+    });
+    const wrapper = ({ children }: PropsWithChildren): ReactElement =>
+      createElement(QueryClientProvider, { client }, children);
+    const view = renderHook(() => useProjectDetail(projectId), { wrapper });
+    try {
+      act(() => {
+        markProjectReconciliation(client, projectId, new Error("第一次未确认"));
+      });
+      const first = view.result.current.refetch();
+      await waitFor(() => {
+        expect(fetch).toHaveBeenCalledTimes(2);
+      });
+      expect(restarted).toBe(true);
+      expect(client.getQueryData(qk.projectReconciliation(projectId))).toBeTruthy();
+      expect(view.result.current.project).toBeNull();
+      await act(async () => {
+        later.resolve(success({ ...project, status: "WRITING" }));
+        await first;
+      });
+      await waitFor(() => {
+        expect(view.result.current.project?.status).toBe("WRITING");
+      });
+    } finally {
+      later.resolve(success({ ...project, status: "WRITING" }));
+      unsubscribe();
+    }
+  });
+
+  it("不取消旧项目读取的显式刷新必须等待旧读后再读取，才能清除新标志", async () => {
+    const project = {
+      id: projectId,
+      title: "航海",
+      template_id: "xuanhuan",
+      status: "INSPIRATION",
+      guidance_level: "balanced",
+      auto_advance: false,
+      git_repo_ready: true,
+      model_preferences: {},
+      style_config: {},
+      monthly_cost_limit_microunits: 30_000_000,
+      currency: "CNY",
+      created_at: "2026-12-01T00:00:00Z",
+      updated_at: "2026-12-01T00:00:00Z"
+    };
+    const oldRead = controlled<Response>();
+    const newRead = controlled<Response>();
+    const fetch = vi.fn().mockReturnValueOnce(oldRead.promise).mockReturnValueOnce(newRead.promise);
+    vi.stubGlobal("fetch", fetch);
+    client.setQueryData(qk.project(projectId), project);
+    const wrapper = ({ children }: PropsWithChildren): ReactElement =>
+      createElement(QueryClientProvider, { client }, children);
+    const view = renderHook(() => useProjectDetail(projectId), { wrapper });
+    const old = view.result.current.refetch();
+    try {
+      await waitFor(() => {
+        expect(fetch).toHaveBeenCalledTimes(1);
+      });
+      act(() => {
+        markProjectReconciliation(client, projectId, new Error("较新标志"));
+      });
+      const next = view.result.current.refetch({ cancelRefetch: false });
+      await act(async () => {
+        oldRead.resolve(success(project));
+        await old;
+      });
+      await waitFor(() => {
+        expect(fetch).toHaveBeenCalledTimes(2);
+      });
+      expect(client.getQueryData(qk.projectReconciliation(projectId))).toBeTruthy();
+      await act(async () => {
+        newRead.resolve(success({ ...project, status: "OUTLINE" }));
+        await next;
+      });
+      await waitFor(() => {
+        expect(view.result.current.project?.status).toBe("OUTLINE");
+      });
+    } finally {
+      oldRead.resolve(success(project));
+      newRead.resolve(success({ ...project, status: "OUTLINE" }));
+    }
   });
 
   it("项目读取超时后工作台隐藏旧阶段，手动重读后迟到结果不能恢复旧状态", async () => {

@@ -16,10 +16,7 @@ import { qk } from "../../api/query-keys.ts";
 import { isRetiredSessionQueryClient } from "../../api/session-query-client.ts";
 import { useLocalQueryValue } from "../../api/use-local-query-value.ts";
 import { fetchProjectDetail } from "./api.ts";
-import {
-  clearProjectReconciliation,
-  type ProjectReconciliationIssue
-} from "../../api/project-reconciliation.ts";
+import type { ProjectReconciliationIssue } from "../../api/project-reconciliation.ts";
 
 type RawProjectDetailQueryResult = UseQueryResult<Readonly<ProjectResource>>;
 
@@ -66,9 +63,7 @@ export function useProjectDetail(canonicalProjectId: string): ProjectDetailQuery
         if (active?.promise) await active.promise.catch(() => undefined);
       }
       if (isRetiredSessionQueryClient(client)) throw new DOMException("Session 已轮换", "AbortError");
-      const result = await queryRefetch(refetchOptions);
-      if (result.isSuccess) clearProjectReconciliation(client, canonicalProjectId, prior);
-      return result;
+      return queryRefetch(refetchOptions);
     },
     [canonicalProjectId, client, queryRefetch]
   );

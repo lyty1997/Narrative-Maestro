@@ -99,6 +99,8 @@ type ContextFor<TPolicy extends IdempotencyPolicy> = TPolicy extends "required"
 export interface EndpointRequestOptions<TRequestSchema extends z.ZodType, TPolicy extends IdempotencyPolicy> {
   readonly input: z.input<TRequestSchema>;
   readonly context: ContextFor<TPolicy>;
+  /** 操作所有者可在每次实际发请求前再次检查生命周期。 */
+  readonly assertActive?: () => void;
 }
 
 export interface ResponseMeta {
@@ -329,6 +331,7 @@ interface PreparedRequest {
   readonly bodyText: string | undefined;
   readonly context: PreparedContext;
   readonly policy: EndpointPolicy;
+  readonly assertActive: (() => void) | undefined;
 }
 
 function prepareContext(rawContext: unknown, policy: IdempotencyPolicy): PreparedContext {
@@ -467,13 +470,18 @@ function prepareRequest<TRequestSchema extends z.ZodType, TPolicy extends Endpoi
   assertPathPolicy(endpoint.method, pathname, endpoint.policy);
 
   const rawContext: unknown = options.context;
+  const assertActive = options.assertActive;
+  if (assertActive !== undefined && typeof assertActive !== "function") {
+    throw contractError("invalid_request_context", "assertActive 必须是函数");
+  }
   return {
     method: endpoint.method,
     path,
     pathname,
     bodyText: serializeBody(body),
     context: prepareContext(rawContext, endpoint.policy.idempotency),
-    policy: endpoint.policy
+    policy: endpoint.policy,
+    assertActive
   };
 }
 
@@ -498,6 +506,7 @@ async function fetchOnce(
   csrfToken?: string,
   signal: AbortSignal | undefined = prepared.context.signal
 ): Promise<Response> {
+  prepared.assertActive?.();
   const init: RequestInit = {
     method: prepared.method,
     credentials: "include",
@@ -841,6 +850,7 @@ async function requestWithPolicy(prepared: PreparedRequest): Promise<PolicyRespo
 
   const epochCoordinator = getDefaultAuthEpochCoordinator();
   await epochCoordinator.start();
+  prepared.assertActive?.();
   const epoch = epochCoordinator.captureLease();
 
   if (prepared.policy.csrf === "none") {
@@ -882,6 +892,7 @@ async function requestWithPolicy(prepared: PreparedRequest): Promise<PolicyRespo
   }
 
   // 唯一透明 replay：只换 CSRF token；prepared 中的 path/body/trace/key 已在首次 fetch 前冻结。
+  prepared.assertActive?.();
   invalidateCsrfToken(epoch, firstToken);
   const secondToken = await getOrLoadCsrfToken(
     epoch,

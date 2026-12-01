@@ -36,6 +36,14 @@ import {
 type HistoryPages = InfiniteData<DirectorHistoryPage, string | null>;
 const CACHE_READ_ATTEMPTS = 2;
 
+function assertReadActive(context: {
+  readonly signal: AbortSignal;
+  readonly assertActive?: () => void;
+}): void {
+  context.assertActive?.();
+  context.signal.throwIfAborted();
+}
+
 export class DirectorTurnCacheConflictError extends Error {
   override readonly name = "DirectorTurnCacheConflictError";
 
@@ -70,7 +78,8 @@ export function createDirectorTurnPorts(client: QueryClient, projectId: string):
   return {
     isActive: () => !isRetiredSessionQueryClient(client),
     subscribeRetirement: (listener) => subscribeSessionQueryClientRetirement(client, listener),
-    send: (body, identity) => sendDirectorMessage(canonicalProjectId, body, identity),
+    send: (body, identity, assertActive) =>
+      sendDirectorMessage(canonicalProjectId, body, identity, assertActive),
     retainHistory: (messages) => {
       retainDirectorMessageEvidence(client, canonicalProjectId, messages);
     },
@@ -87,7 +96,7 @@ export function createDirectorTurnPorts(client: QueryClient, projectId: string):
       context.signal.addEventListener("abort", timeout, { once: true });
       try {
         for (let attempt = 0; attempt < CACHE_READ_ATTEMPTS; attempt++) {
-          context.signal.throwIfAborted();
+          assertReadActive(context);
           if (isRetiredSessionQueryClient(client)) throw new DOMException("Session 已轮换", "AbortError");
           const before = client.getQueryData<HistoryPages>(queryKey);
           const pageCount = Math.max(1, before?.pages.length ?? 0);
@@ -96,15 +105,17 @@ export function createDirectorTurnPorts(client: QueryClient, projectId: string):
           const seen = new Set<string | null>();
           let cursor: string | null = null;
           do {
+            assertReadActive(context);
             const page = await fetchDirectorMessagesPage(
               {
                 project_id: canonicalProjectId,
                 limit: DIRECTOR_HISTORY_PAGE_SIZE,
                 ...(cursor === null ? {} : { cursor })
               },
-              { signal: context.signal, traceId: context.traceId }
+              { signal: context.signal, traceId: context.traceId },
+              context.assertActive
             );
-            context.signal.throwIfAborted();
+            assertReadActive(context);
             recordDirectorPageCursor(seen, page);
             pages.push(page);
             pageParams.push(cursor);
@@ -115,19 +126,24 @@ export function createDirectorTurnPorts(client: QueryClient, projectId: string):
           // 先验证整条新链；权威证据立即交给 reconciler，缓存写入仍须等待并发请求结束。
           const history = new DirectorHistory(data);
           context.observe?.(history);
-          context.signal.throwIfAborted();
+          assertReadActive(context);
           if (isRetiredSessionQueryClient(client)) return history;
           const query = client.getQueryCache().find({ queryKey, exact: true });
           if (!query?.promise && client.getQueryData<HistoryPages>(queryKey) === before) {
-            client.setQueryData<HistoryPages>(queryKey, data);
-            releaseDirectorMessageEvidence(client, canonicalProjectId);
-            return history;
+            const committed = client.setQueryData<HistoryPages>(queryKey, data);
+            assertReadActive(context);
+            const current = client.getQueryCache().find({ queryKey, exact: true });
+            if (committed !== undefined && current?.state.data === committed && !current.promise) {
+              releaseDirectorMessageEvidence(client, canonicalProjectId);
+              return history;
+            }
           }
           if (attempt + 1 === CACHE_READ_ATTEMPTS) break;
           // 较早的共享 GET 可能在我们的读取后才提交；等待它后重新读取，不能靠一次 invalidate 留下假新鲜缓存。
-          if (query?.promise) await waitForSharedRequest(query.promise, context.signal);
+          const pending = client.getQueryCache().find({ queryKey, exact: true })?.promise;
+          if (pending) await waitForSharedRequest(pending, context.signal);
         }
-        context.signal.throwIfAborted();
+        assertReadActive(context);
         await client.invalidateQueries({ queryKey, exact: true, refetchType: "none" });
         throw new DirectorTurnCacheConflictError("history");
       } catch (error: unknown) {
@@ -160,22 +176,31 @@ export function createDirectorTurnPorts(client: QueryClient, projectId: string):
       context.signal.addEventListener("abort", timeout, { once: true });
       try {
         for (let attempt = 0; attempt < CACHE_READ_ATTEMPTS; attempt++) {
-          context.signal.throwIfAborted();
+          assertReadActive(context);
           if (isRetiredSessionQueryClient(client)) return;
           const before = client.getQueryData(key);
-          const project = await fetchProjectDetail({ project_id: canonicalProjectId }, context);
-          context.signal.throwIfAborted();
+          const project = await fetchProjectDetail(
+            { project_id: canonicalProjectId },
+            { traceId: context.traceId, signal: context.signal },
+            context.assertActive
+          );
+          assertReadActive(context);
           if (isRetiredSessionQueryClient(client)) return;
           const query = client.getQueryCache().find({ queryKey: key, exact: true });
           if (!query?.promise && client.getQueryData(key) === before) {
-            client.setQueryData(key, project);
-            clearProjectReconciliation(client, canonicalProjectId, issueAtStart);
-            return;
+            const committed = client.setQueryData(key, project);
+            assertReadActive(context);
+            const current = client.getQueryCache().find({ queryKey: key, exact: true });
+            if (committed !== undefined && current?.state.data === committed && !current.promise) {
+              clearProjectReconciliation(client, canonicalProjectId, issueAtStart);
+              return;
+            }
           }
           if (attempt + 1 === CACHE_READ_ATTEMPTS) break;
-          if (query?.promise) await waitForSharedRequest(query.promise, context.signal);
+          const pending = client.getQueryCache().find({ queryKey: key, exact: true })?.promise;
+          if (pending) await waitForSharedRequest(pending, context.signal);
         }
-        context.signal.throwIfAborted();
+        assertReadActive(context);
         await client.invalidateQueries({ queryKey: key, exact: true, refetchType: "none" });
         throw new DirectorTurnCacheConflictError("project");
       } catch (error: unknown) {
@@ -190,17 +215,13 @@ export function createDirectorTurnPorts(client: QueryClient, projectId: string):
             try {
               // 旧共享读不能充当本次失败后的恢复读，也不能由本 turn 取消其他观察者。
               if (existing) await waitForSharedRequest(existing, context.signal);
-              context.signal.throwIfAborted();
+              assertReadActive(context);
               if (client.getQueryData(issueKey) === issueForRead) {
                 await client.invalidateQueries(
                   { queryKey: key, exact: true, refetchType: "active" },
                   { cancelRefetch: false, throwOnError: true }
                 );
-                const state = client.getQueryState(key);
-                if (state?.status === "success" && !state.isInvalidated) {
-                  clearProjectReconciliation(client, canonicalProjectId, issueForRead);
-                  return;
-                }
+                if (client.getQueryData(issueKey) == null) return;
               }
             } catch {
               // 保留原失败与未确认标志，交由工作台显式刷新。

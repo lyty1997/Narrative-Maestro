@@ -39,14 +39,21 @@ import {
 export interface DirectorTurnPorts {
   isActive?(): boolean;
   subscribeRetirement?(listener: () => void): () => void;
-  send(body: Readonly<DirectorMessageCreateRequest>, identity: OperationIdentity): Promise<unknown>;
+  send(
+    body: Readonly<DirectorMessageCreateRequest>,
+    identity: OperationIdentity,
+    assertActive?: () => void
+  ): Promise<unknown>;
   readHistory(
     context: RequestContext & {
       readonly signal: AbortSignal;
+      readonly assertActive?: () => void;
       readonly observe?: (history: DirectorHistorySnapshot) => void;
     }
   ): Promise<DirectorHistorySnapshot>;
-  readProject?(context: RequestContext & { readonly signal: AbortSignal }): Promise<void>;
+  readProject?(
+    context: RequestContext & { readonly signal: AbortSignal; readonly assertActive?: () => void }
+  ): Promise<void>;
   retainHistory?(messages: readonly Readonly<DirectorMessageResource>[]): void;
 }
 
@@ -93,6 +100,7 @@ export class DirectorTurnControllerError extends Error {
 
 interface WindowOwner {
   readonly start: number;
+  readonly monotonicStart: number;
   deadline: ReturnType<typeof setTimeout>;
   next?: ReturnType<typeof setTimeout>;
   active: boolean;
@@ -109,6 +117,7 @@ interface TurnOwner {
   detachPending?: boolean;
   postQueued?: boolean;
   historyHandedOff?: boolean;
+  unsettled?: boolean;
 }
 
 type Failure = "unknown" | "processing" | "retryable" | "final" | "local";
@@ -119,6 +128,19 @@ const POST_RESPONSE_FAILURES = new Set([
   "malformed_success_envelope",
   "malformed_error_envelope"
 ]);
+// 这些错误只会在 Director 幂等记录开始后产生或从其终态重放，能结算先前同 key 的未知请求。
+const KEY_FINAL_FAILURES = new Set([
+  "director.message_id_conflict",
+  "director.turn_superseded",
+  "project.invalid_transition",
+  "content_safety.blocked",
+  "quota.daily_token_limit_reached",
+  "quota.project_monthly_cost_limit_reached"
+]);
+const RECONCILIATION_WINDOW_MS = 30_000;
+const RECONCILIATION_OFFSETS_MS = [
+  2_000, 3_000, 5_000, 7_000, 11_000, 13_000, 17_000, 19_000, 23_000, 29_000
+];
 
 function classifyFailure(error: unknown): Failure {
   if (error instanceof ApiError) {
@@ -270,7 +292,8 @@ export function createDirectorTurnController(options: DirectorTurnControllerOpti
     owner: TurnOwner,
     kind: "post" | "get",
     run: (signal: AbortSignal) => Promise<T>,
-    timeoutMs?: number
+    timeoutMs?: number,
+    window?: WindowOwner
   ): Promise<T> {
     const controller = new AbortController();
     owner.request = controller;
@@ -288,7 +311,7 @@ export function createDirectorTurnController(options: DirectorTurnControllerOpti
     try {
       // 先登记取消所有权，port 同步重入 detach/dispose 时也不能遗失请求。
       const operation = Promise.resolve().then(() => {
-        if (!alive(owner)) throw new DOMException("Director turn 已退休", "AbortError");
+        assertActive(owner, window);
         controller.signal.throwIfAborted();
         return run(controller.signal);
       });
@@ -303,10 +326,10 @@ export function createDirectorTurnController(options: DirectorTurnControllerOpti
   }
 
   async function read(owner: TurnOwner, window?: WindowOwner): Promise<DirectorHistorySnapshot | null> {
-    if (!alive(owner) || (window && !window.active)) return null;
+    if (!active(owner, window)) return null;
     let observed: DirectorHistorySnapshot | undefined;
     const observe = (history: DirectorHistorySnapshot): void => {
-      if (!alive(owner) || (window && !window.active)) return;
+      if (!active(owner, window)) return;
       observed = history;
       reduce(owner, { type: "authoritative_pages_merged", ...history });
     };
@@ -314,11 +337,21 @@ export function createDirectorTurnController(options: DirectorTurnControllerOpti
       const history = await io(
         owner,
         "get",
-        (signal) => ports.readHistory({ traceId: owner.traceId, signal, observe }),
-        window ? undefined : 30_000
+        (signal) =>
+          ports.readHistory({
+            traceId: owner.traceId,
+            signal,
+            observe,
+            assertActive: () => {
+              assertActive(owner, window);
+            }
+          }),
+        window ? undefined : RECONCILIATION_WINDOW_MS,
+        window
       );
-      if (!alive(owner) || (window && !window.active)) return null;
+      if (!active(owner, window)) return null;
       if (observed !== history) observe(history);
+      if (!active(owner, window)) return null;
       owner.historyHandedOff = includesView(history, owner.turn);
       // 成功回合的消息已由当前分页接手；未知及失败回合仍保留 key 和结局供诊断。
       const retainedTurns = snapshot.retainedTurns.filter(
@@ -330,7 +363,7 @@ export function createDirectorTurnController(options: DirectorTurnControllerOpti
         publish(owner, { retainedTurns: Object.freeze(retainedTurns) });
       return history;
     } catch (error: unknown) {
-      if (!alive(owner) || (window && !window.active)) return null;
+      if (!active(owner, window)) return null;
       if (retireOnAuthChange(owner, error)) return null;
       if (error instanceof DirectorHistoryIntegrityError && error.snapshot) {
         reduce(owner, { type: "authoritative_pages_merged", ...error.snapshot }, { historyError: error });
@@ -357,23 +390,31 @@ export function createDirectorTurnController(options: DirectorTurnControllerOpti
   }
 
   async function refreshProject(owner: TurnOwner, window?: WindowOwner): Promise<void> {
-    if (!ports.readProject || !alive(owner)) return;
+    if (!ports.readProject || !active(owner, window)) return;
     const controller = new AbortController();
     owner.projectRequest = controller;
     const timer = window
       ? undefined
       : setTimeout(() => {
           controller.abort(new DirectorTurnControllerError("项目刷新超时"));
-        }, 30_000);
+        }, RECONCILIATION_WINDOW_MS);
     try {
       const operation = Promise.resolve().then(() => {
-        if (!alive(owner)) throw new DOMException("Director turn 已退休", "AbortError");
+        assertActive(owner, window);
         controller.signal.throwIfAborted();
-        return ports.readProject?.({ traceId: owner.traceId, signal: controller.signal });
+        return ports.readProject?.({
+          traceId: owner.traceId,
+          signal: controller.signal,
+          assertActive: () => {
+            assertActive(owner, window);
+          }
+        });
       });
       await abortable(operation, controller.signal);
+      if (!active(owner, window)) return;
       publish(owner, { projectRefreshError: null });
     } catch (error: unknown) {
+      if (!active(owner, window)) return;
       if (!controller.signal.aborted || error instanceof DirectorTurnControllerError) {
         publish(owner, { projectRefreshError: error });
       }
@@ -392,15 +433,67 @@ export function createDirectorTurnController(options: DirectorTurnControllerOpti
   }
 
   function activeWindow(owner: TurnOwner, window: WindowOwner): boolean {
-    return alive(owner) && owner.window === window && window.active;
+    if (!alive(owner) || owner.window !== window || !window.active) return false;
+    if (windowElapsed(window) >= RECONCILIATION_WINDOW_MS) {
+      expireWindow(owner, window);
+      return false;
+    }
+    return true;
+  }
+
+  function windowElapsed(window: WindowOwner): number {
+    // 单调钟抵御系统时间回拨；部分浏览器在设备休眠时暂停单调钟，因此也检查墙钟。
+    return Math.max(0, Date.now() - window.start, performance.now() - window.monotonicStart);
+  }
+
+  function active(owner: TurnOwner, window?: WindowOwner): boolean {
+    return window ? activeWindow(owner, window) : alive(owner);
+  }
+
+  function assertActive(owner: TurnOwner, window?: WindowOwner): void {
+    if (!active(owner, window)) throw new DOMException("Director turn 已退休或对账已截止", "AbortError");
+  }
+
+  function expireWindow(owner: TurnOwner, window: WindowOwner): void {
+    if (!alive(owner) || owner.window !== window || !window.active) return;
+    const request = owner.request;
+    const projectRequest = owner.projectRequest;
+    const historyPending = owner.requestKind === "get";
+    const historyNeedsHandoff = owner.turn.status === "succeeded" && !owner.historyHandedOff;
+    const projectPending = projectRequest !== undefined;
+    const known = terminal(owner);
+    endWindow(owner);
+    request?.abort(historyPending ? new DirectorTurnControllerError("权威历史读取超时") : undefined);
+    projectRequest?.abort(projectPending ? new DirectorTurnControllerError("项目刷新超时") : undefined);
+    reduce(
+      owner,
+      { type: "outcome_unknown" },
+      {
+        reconciling: false,
+        ...(known && (historyPending || historyNeedsHandoff)
+          ? { historyError: new DirectorTurnControllerError("权威历史读取超时") }
+          : {}),
+        ...(known && projectPending
+          ? { projectRefreshError: new DirectorTurnControllerError("项目刷新超时") }
+          : {})
+      }
+    );
   }
 
   async function handleFailure(owner: TurnOwner, error: unknown, window?: WindowOwner): Promise<void> {
-    if (!alive(owner) || (window && !window.active)) return;
+    if (!active(owner, window)) return;
     if (retireOnAuthChange(owner, error)) return;
-    const failure = classifyFailure(error);
+    let failure = classifyFailure(error);
+    // replay 的前置拒绝只描述这次尝试；不能抹掉先前进入服务端的可能性。
+    if (
+      owner.unsettled &&
+      (failure === "local" ||
+        (failure === "final" && (!(error instanceof ApiError) || !KEY_FINAL_FAILURES.has(error.errorCode))))
+    )
+      failure = "unknown";
+    if (failure === "processing" || failure === "unknown" || failure === "retryable") owner.unsettled = true;
     publish(owner, { error });
-    if (!alive(owner)) return;
+    if (!active(owner, window)) return;
     if (failure === "processing" || failure === "unknown") {
       reduce(owner, { type: "processing" });
       if (!window && alive(owner) && !terminal(owner)) startWindow(owner);
@@ -411,14 +504,14 @@ export function createDirectorTurnController(options: DirectorTurnControllerOpti
     if (failure === "final" && error instanceof ApiError)
       reduce(owner, { type: "failed_final", reason: error.errorCode });
     else if (failure === "local") reduce(owner, { type: "failed_final" });
-    if (!alive(owner)) return;
+    if (!active(owner, window)) return;
     // 已拒绝也先读取权威行；未落库的 retryable 在 GET 后撤下乐观行，原身份仍保留。
     const projectRefresh =
       error instanceof ApiError && error.errorCode === "director.turn_superseded"
         ? refreshProject(owner, window)
         : Promise.resolve();
     const [history] = await Promise.all([read(owner, window), projectRefresh]);
-    if (!alive(owner) || (window && !window.active)) return;
+    if (!active(owner, window)) return;
     endWindow(owner);
     if (failure === "retryable") {
       reduce(
@@ -433,17 +526,28 @@ export function createDirectorTurnController(options: DirectorTurnControllerOpti
   }
 
   async function post(owner: TurnOwner, window?: WindowOwner): Promise<void> {
-    if (!alive(owner) || (window && !window.active)) return;
+    if (!active(owner, window)) return;
     delete owner.postQueued;
     try {
-      const response = await io(owner, "post", (signal) =>
-        ports.send(owner.turn.intent.body, {
-          idempotencyKey: owner.turn.intent.key,
-          traceId: owner.traceId,
-          signal
-        })
+      const response = await io(
+        owner,
+        "post",
+        (signal) =>
+          ports.send(
+            owner.turn.intent.body,
+            {
+              idempotencyKey: owner.turn.intent.key,
+              traceId: owner.traceId,
+              signal
+            },
+            () => {
+              assertActive(owner, window);
+            }
+          ),
+        undefined,
+        window
       );
-      if (!alive(owner) || (window && !window.active)) return;
+      if (!active(owner, window)) return;
       owner.turn = reduceDirectorTurn(owner.turn, { type: "sync_response", response }).state;
       if (owner.turn.status === "conflict") {
         endWindow(owner);
@@ -458,6 +562,7 @@ export function createDirectorTurnController(options: DirectorTurnControllerOpti
           publish(owner, { reconciling: false });
         }
       } else {
+        owner.unsettled = true;
         publish(owner);
         // stream、半响应和不完整成功信封只提供诊断，不能作为同步成功。
         if (!window) startWindow(owner);
@@ -479,8 +584,8 @@ export function createDirectorTurnController(options: DirectorTurnControllerOpti
     // 对账 GET 失败时不能根据旧缓存猜测服务端状态，也不发 POST。
     if (history) await post(owner, window);
     if (!activeWindow(owner, window)) return;
-    const elapsed = Date.now() - window.start;
-    const next = [1_000, 3_000, 7_000, 15_000].find((offset) => offset > elapsed);
+    const elapsed = windowElapsed(window);
+    const next = RECONCILIATION_OFFSETS_MS.find((offset) => offset > elapsed);
     if (next !== undefined) {
       window.next = setTimeout(() => {
         delete window.next;
@@ -501,33 +606,11 @@ export function createDirectorTurnController(options: DirectorTurnControllerOpti
     if (!alive(owner) || owner.window || terminal(owner)) return;
     const window: WindowOwner = {
       start: Date.now(),
+      monotonicStart: performance.now(),
       active: true,
       deadline: setTimeout(() => {
-        if (!alive(owner) || !window.active) return;
-        const historyPending = owner.requestKind === "get";
-        const projectPending = owner.projectRequest !== undefined;
-        const known = terminal(owner);
-        endWindow(owner);
-        owner.request?.abort(
-          historyPending ? new DirectorTurnControllerError("权威历史读取超时") : undefined
-        );
-        owner.projectRequest?.abort(
-          projectPending ? new DirectorTurnControllerError("项目刷新超时") : undefined
-        );
-        reduce(
-          owner,
-          { type: "outcome_unknown" },
-          {
-            reconciling: false,
-            ...(known && historyPending
-              ? { historyError: new DirectorTurnControllerError("权威历史读取超时") }
-              : {}),
-            ...(known && projectPending
-              ? { projectRefreshError: new DirectorTurnControllerError("项目刷新超时") }
-              : {})
-          }
-        );
-      }, 30_000)
+        expireWindow(owner, window);
+      }, RECONCILIATION_WINDOW_MS)
     };
     owner.window = window;
     publish(owner, { reconciling: true });

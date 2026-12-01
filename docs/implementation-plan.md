@@ -385,7 +385,7 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   风险：不做 landing page，第一屏就是可用工作台；Project PATCH 保留，完整设置面板由 Phase 1 #180 承接且不阻塞 M1。
 
 - [ ] **M1.C.05** Director 对话 UI（原 2 PD，待 #163/#177 子树逐叶重估）
-  描述：#177 已转 Chat tracker：#217 DESC cursor history→ASC identity projection、#218 optimistic/authoritative pure reconciler、#219 sync turn + immediate/1/2/4/8/15 秒 bounded unknown controller、#220 Inspiration Chat shell；#171 只在 #220 提供权威成功 pair 且无 pending turn 后允许用户显式进入 OUTLINE。跨页 reply target 未加载时保持 unresolved，全历史耗尽仍缺失才 fail loud；M1 不接 Director SSE。
+  描述：#177 已转 Chat tracker：#217 DESC cursor history→ASC identity projection、#218 optimistic/authoritative pure reconciler、#219 sync turn + 即时及 30 秒内累计质数秒读取的 bounded unknown controller、#220 Inspiration Chat shell；#171 只在 #220 提供权威成功 pair 且无 pending turn 后允许用户显式进入 OUTLINE。跨页 reply target 未加载时保持 unresolved，全历史耗尽仍缺失才 fail loud；M1 不接 Director SSE。
   依赖：M1.B.03 / M1.C.04
   DoD：多页消息不重不漏且不按相邻配对；optimistic/response/GET 任意排列收敛同一 pair；abort/processing/unknown 只 same-key，30 秒后稳定停止 timer且继续对账仍复用身份；页面卸载无资源泄漏；用户确认后 project status 只跳一次 OUTLINE。
   风险：公开 Director SSE / 流式 UI 留 #134，M1 仅完整同步回复与有界 refetch 对账。

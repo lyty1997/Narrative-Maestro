@@ -36,3 +36,48 @@ export function clearProjectReconciliation(
   const key = qk.projectReconciliation(projectId);
   if (client.getQueryData(key) === expected) client.setQueryData(key, null);
 }
+
+/** 只有标志产生之后启动、且由 Query 正式提交的读取才能恢复工作台。 */
+export async function readProjectWithReconciliation<T>(
+  client: QueryClient,
+  projectId: string,
+  signal: AbortSignal,
+  read: () => Promise<T>
+): Promise<T> {
+  const issue = client.getQueryData<ProjectReconciliationIssue | null>(qk.projectReconciliation(projectId));
+  const cache = client.getQueryCache();
+  const query = cache.find({ queryKey: qk.project(projectId), exact: true });
+  const request = query?.promise;
+  if (!issue || !query || !request) return read();
+
+  let returned = false;
+  let unsubscribe = (): void => undefined;
+  const release = (): void => {
+    signal.removeEventListener("abort", release);
+    unsubscribe();
+  };
+  unsubscribe = cache.subscribe((event) => {
+    if (event.query !== query) return;
+    if (event.type === "removed") {
+      release();
+    } else if (returned && event.type === "updated") {
+      if (event.action.type === "success" && !event.action.manual) {
+        // 同步通知可重入并开启新请求或覆盖数据；新请求也可能收到旧请求的通知。
+        const committed =
+          query.promise === request && query.state.data === event.action.data && !signal.aborted;
+        release();
+        if (committed) clearProjectReconciliation(client, projectId, issue);
+      } else if (event.action.type === "error") release();
+    }
+  });
+  if (signal.aborted) release();
+  else signal.addEventListener("abort", release, { once: true });
+  try {
+    const result = await read();
+    returned = true;
+    return result;
+  } catch (error: unknown) {
+    release();
+    throw error;
+  }
+}

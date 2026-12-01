@@ -58,9 +58,14 @@ export interface DirectorHistoryPage {
 
 export async function fetchDirectorMessagesPage(
   request: Readonly<{ project_id: string; limit: typeof DIRECTOR_HISTORY_PAGE_SIZE; cursor?: string }>,
-  context: QueryOperationContext
+  context: QueryOperationContext,
+  assertActive?: () => void
 ): Promise<DirectorHistoryPage> {
-  const response = await requestJson(messagesEndpoint, { input: request, context });
+  const response = await requestJson(messagesEndpoint, {
+    input: request,
+    context,
+    ...(assertActive ? { assertActive } : {})
+  });
   const page = validateCursorPageMeta(response.page, request, response.data.length);
   return { items: response.data, cursor: page.cursor, next_cursor: page.next_cursor };
 }
@@ -68,11 +73,13 @@ export async function fetchDirectorMessagesPage(
 export async function sendDirectorMessage(
   projectId: string,
   body: Readonly<DirectorMessageCreateRequest>,
-  identity: OperationIdentity
+  identity: OperationIdentity,
+  assertActive?: () => void
 ): Promise<unknown> {
   const response = await requestJson(sendEndpoint, {
     input: { project_id: projectId, body },
-    context: identity
+    context: identity,
+    ...(assertActive ? { assertActive } : {})
   });
   return response.data;
 }
