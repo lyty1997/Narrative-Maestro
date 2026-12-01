@@ -5601,3 +5601,23 @@ Node 24.18.0 下运行全仓 `pnpm verify` 通过，1099 项测试通过，1 项
 挂载中移除历史条目后，旧实现的显式刷新会正常返回，GET 总数却停在首屏的 1 次。现在当前视图将数据订阅迁移到新条目，再发起或加入刷新。连续移除两次后，每次都能读回首页，并收到随后写入新条目的数据。会话轮换在清缓存前标记旧 client 已退休，因此同步清理回调也无法重建旧条目。[历史查询](../../apps/web/src/features/director/use-director-history.ts) · [会话轮换](../../apps/web/src/api/session-query-client.ts) · [查询回归测试](../../tests/web/director-history.test.ts)
 
 三份 Director 定向测试共 225 项通过。Node 24.18.0 本地 `pnpm verify` 通过，1,203 项测试通过，1 项可选外部模型测试按配置跳过。Web 生产构建通过。
+
+### 2026-12-01 | #219 Director 同步发送与有界对账
+
+一次发送先规范化正文，再冻结 client message ID、`director.message.create` key 和 trace。同步成功只接受完整消息对；半响应、错误 mode、HTTP 断开与结果未知先读取历史。处理中与未知结果的窗口按立即、1、3、7、15 秒读取，30 秒截止；每次 replay 前先 GET，重放沿用原 key 和正文。截止后停止 timer，显式继续只重开原身份的窗口。[发送控制器](../../apps/web/src/features/director/turn-controller.ts) · [同步 API](../../apps/web/src/features/director/api.ts)
+
+`director.turn_in_progress` 在权威历史读取后等待用户显式重试；只有完整历史能证明目标用户消息不在已读集合中，读取失败或还有更早页时保留乐观意图。明确最终拒绝先交给 reconciler，旧消息对不能覆盖拒绝。Gateway 和 `system.unknown` 可能对应不同的服务端幂等终态，前端保留原身份而不猜测。`turn_superseded` 并发读取项目和历史。[发送控制器测试](../../tests/web/director-turn-controller.test.ts)
+
+对账读取先把已校验的消息证据交给 reconciler，再与项目缓存交接。已有 GET 尚在途时不取消共享请求：等待它结算后以同一 trace 重读，整条游标链验证成功且缓存未被其他写者改变时才提交。连续两次遇到竞争则停止并暴露缓存冲突，防止无界重读。session 轮换先通知在途操作退休并中止本地等待；即使退休通知出错，也先清理旧缓存和通知新 session。组件的项目切换或卸载须调用 controller 的 `dispose()`；HTTP 断开不调用服务端取消接口。[缓存适配](../../apps/web/src/features/director/turn-ports.ts) · [会话资源](../../apps/web/src/api/session-query-client.ts) · [真实查询和 HTTP 测试](../../tests/web/director-turn-ports.test.ts)
+
+九份 Director、session 和查询策略定向测试以随机种子 219 运行，302 项通过。测试包括真实 QueryClient、挂载中的历史视图、同栈状态通知、缓存竞争、离线提交、迟到响应和 session 轮换。Node 22.22.0 下 `pnpm verify` 通过，1,242 项测试通过，1 项可选真实外部模型测试显式禁用并跳过；Web 生产构建通过。Chat 页面集成仍由 #220 负责，远端 CI 待提交推送后验证。
+
+### 2026-12-01 | #219 失败对账的证据与资源交接
+
+复现了评审提出的三个问题：同一 Gateway 错误码可能对应服务端可重试或最终失败；已成功的同步响应在历史 GET 失败后会被下一轮覆盖；项目对账 GET 失败时旧项目缓存仍被视为新鲜。发送控制器现在提供显式新 turn 命令，保留旧 key、trace 和错误；普通重试仍只重放原身份。在途操作和冲突状态不能被新 turn 覆盖。[前端契约](../frontend/m1-frontend-contract.md) · [发送控制器](../../apps/web/src/features/director/turn-controller.ts)
+
+已验证的消息行保留在当前 session 的项目证据缓存中，历史视图合并证据与真实分页；完整历史本身损坏或两份证据冲突时仍报告完整性错误。只有成功提交且没有旧共享 GET 在途的分页包含对应行后，才能释放证据。历史读取失败或超时会失效分页缓存，显式刷新可恢复；连续新 turn 不会清空尚未解决的读取错误。[证据缓存](../../apps/web/src/features/director/history-evidence.ts) · [历史视图](../../apps/web/src/features/director/use-director-history.ts)
+
+项目对账失败或超时会保存独立的未确认标志并失效项目缓存。已挂载工作台隐藏旧阶段并可重读；自动恢复先等待旧共享请求，较早结果不能清除较新的未确认标志。缓存条目移除重建时，本地订阅重新接手，最后一个视图离开后允许回收；session 轮换先退休订阅并禁止旧请求重开。[项目未确认标志](../../apps/web/src/api/project-reconciliation.ts) · [本地缓存订阅](../../apps/web/src/api/use-local-query-value.ts) · [对抗测试](../../tests/web/director-turn-ports.test.ts)
+
+三条评审反例在修复前均失败，额外的证据条目和未确认标志条目移除重建反例也在原普通订阅实现上失败；修复后均通过。实际挂载历史视图和工作台覆盖失败、超时、旧请求迟到、缓存冲突、手动恢复、同步重入与 session 轮换。13 份受影响测试以随机种子 219 运行，共 354 项通过。Node 22.22.0 下完整 `pnpm verify` 通过，1,268 项测试通过，1 项真实外部模型 smoke 已显式禁用并跳过；Web 生产构建通过。尚未提交或推送，远端 CI 未验证。

@@ -5,13 +5,15 @@
  */
 
 import {
+  DirectorMessageCreateRequestSchema,
   DirectorMessageResourceSchema,
   UuidSchema,
+  type DirectorMessageCreateRequest,
   type DirectorMessageResource
 } from "@narrative-maestro/shared";
 import { z } from "zod";
 
-import { defineEndpoint, requestJson } from "../../api/client.ts";
+import { defineEndpoint, requestJson, type OperationIdentity } from "../../api/client.ts";
 import { validateCursorPageMeta } from "../../api/cursor-page.ts";
 import type { QueryOperationContext } from "../../api/query-options.ts";
 
@@ -35,6 +37,19 @@ const messagesEndpoint = defineEndpoint({
   policy: { csrf: "none", idempotency: "forbidden", response: "json" }
 });
 
+const sendEndpoint = defineEndpoint({
+  method: "POST",
+  path: ({ project_id }) => `/api/v1/projects/${project_id}/director/messages`,
+  requestSchema: z.strictObject({
+    project_id: UuidSchema.refine((id) => id === id.toLowerCase()),
+    body: DirectorMessageCreateRequestSchema
+  }),
+  body: ({ body }) => body,
+  // 成功 envelope 仍由 transport 校验；data 的半响应必须交给 reconciler 留证和触发 GET。
+  responseSchema: z.unknown(),
+  policy: { csrf: "required", idempotency: "required", response: "json" }
+});
+
 export interface DirectorHistoryPage {
   readonly items: readonly Readonly<DirectorMessageResource>[];
   readonly cursor: string | null;
@@ -48,4 +63,16 @@ export async function fetchDirectorMessagesPage(
   const response = await requestJson(messagesEndpoint, { input: request, context });
   const page = validateCursorPageMeta(response.page, request, response.data.length);
   return { items: response.data, cursor: page.cursor, next_cursor: page.next_cursor };
+}
+
+export async function sendDirectorMessage(
+  projectId: string,
+  body: Readonly<DirectorMessageCreateRequest>,
+  identity: OperationIdentity
+): Promise<unknown> {
+  const response = await requestJson(sendEndpoint, {
+    input: { project_id: projectId, body },
+    context: identity
+  });
+  return response.data;
 }

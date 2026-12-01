@@ -24,9 +24,28 @@ export class SessionQueryClientContractError extends Error {
 }
 
 const retiredClients = new WeakSet<QueryClient>();
+const retirementListeners = new WeakMap<QueryClient, Set<() => void>>();
 
 export function isRetiredSessionQueryClient(client: QueryClient): boolean {
   return retiredClients.has(client);
+}
+
+/** 需要主动取消在途 IO 的 owner 必须在 clear 通知前得到 session 退休信号。 */
+export function subscribeSessionQueryClientRetirement(client: QueryClient, listener: () => void): () => void {
+  if (retiredClients.has(client)) {
+    listener();
+    return () => undefined;
+  }
+  let listeners = retirementListeners.get(client);
+  if (!listeners) {
+    listeners = new Set();
+    retirementListeners.set(client, listeners);
+  }
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+    if (listeners.size === 0) retirementListeners.delete(client);
+  };
 }
 
 /**
@@ -71,11 +90,23 @@ export function createSessionQueryClientOwner(
         client: next
       };
 
+      const retiring = retirementListeners.get(retiredClient);
+      retirementListeners.delete(retiredClient);
+      const retirementErrors: unknown[] = [];
+      for (const listener of retiring ?? []) {
+        try {
+          listener();
+        } catch (error: unknown) {
+          retirementErrors.push(error);
+        }
+      }
+
       // clear 只负责释放旧 cache/timer，不承担安全隔离；安全性来自新 identity 与 keyed provider remount。
       retiredClient.clear();
       for (const listener of listeners) {
         listener();
       }
+      if (retirementErrors.length) throw new AggregateError(retirementErrors, "session 退休通知失败");
       return snapshot;
     }
   };

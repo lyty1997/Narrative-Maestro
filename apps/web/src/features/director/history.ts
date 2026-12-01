@@ -6,6 +6,8 @@
 
 import type { InfiniteData } from "@tanstack/react-query";
 
+import type { DirectorMessageResource } from "@narrative-maestro/shared";
+
 import type { DirectorHistoryPage } from "./api.ts";
 import {
   DirectorHistoryIntegrityError,
@@ -28,7 +30,11 @@ export class DirectorHistory implements DirectorHistorySnapshot {
   readonly hasNextPage: boolean;
   readonly #index: DirectorMessageIndex;
 
-  constructor({ pages, pageParams }: InfiniteData<DirectorHistoryPage, string | null>) {
+  constructor(
+    { pages, pageParams }: InfiniteData<DirectorHistoryPage, string | null>,
+    evidence: readonly Readonly<DirectorMessageResource>[] = [],
+    historyUnknown = false
+  ) {
     if (pages.length !== pageParams.length) throw new DirectorHistoryIntegrityError("invalid_page_chain");
     const seenCursors = new Set<string | null>();
     let nextCursor: string | null = null;
@@ -44,11 +50,13 @@ export class DirectorHistory implements DirectorHistorySnapshot {
       nextCursor = page.next_cursor;
     }
     const messages = pages.flatMap((page) => page.items);
-    this.hasNextPage = nextCursor !== null;
+    this.hasNextPage = historyUnknown || nextCursor !== null;
     try {
-      this.#index = new DirectorMessageIndex(messages);
+      const raw = new DirectorMessageIndex(messages);
+      // 不能用额外证据修补本次完整 GET 的损坏行，否则会掩盖服务端完整性错误。
+      if (!this.hasNextPage) requireCompleteDirectorTargets(raw.messages);
+      this.#index = raw.merge(evidence);
       this.messages = this.#index.messages;
-      if (!this.hasNextPage) requireCompleteDirectorTargets(this.messages);
     } catch (error) {
       if (!(error instanceof DirectorHistoryIntegrityError)) throw error;
       // 索引拒绝坏行后不会产出可展示的历史。保留本次输入，供当前 turn 冻结冲突双方的证据。

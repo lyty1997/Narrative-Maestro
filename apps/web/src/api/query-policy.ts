@@ -19,6 +19,7 @@ export const QUERY_STALE_TIME_MS = {
   authMe: 60_000,
   projectList: 30_000,
   projectDetail: 15_000,
+  localEvidence: Number.POSITIVE_INFINITY,
   directorMessages: 10_000,
   outlineTree: 15_000,
   ruleList: 15_000,
@@ -59,6 +60,12 @@ export function staleTimeForQueryKey(queryKey: QueryKey): number {
   if (queryKey.length === 3 && queryKey[0] === "projects" && queryKey[1] === "detail") {
     return QUERY_STALE_TIME_MS.projectDetail;
   }
+  if (
+    queryKey.length === 3 &&
+    ((queryKey[0] === "projects" && queryKey[1] === "reconciliation") ||
+      (queryKey[0] === "director" && queryKey[1] === "message-evidence"))
+  )
+    return QUERY_STALE_TIME_MS.localEvidence;
   if (queryKey.length === 3 && queryKey[0] === "director" && queryKey[1] === "messages") {
     return QUERY_STALE_TIME_MS.directorMessages;
   }

@@ -22,8 +22,10 @@ import { qk } from "../../api/query-keys.ts";
 import { createQueryOperationContextOwner } from "../../api/query-options.ts";
 import { queuedQueryRequests, registerBeforeQueryCreation } from "../../api/queued-query-requests.ts";
 import { isRetiredSessionQueryClient } from "../../api/session-query-client.ts";
+import { useLocalQueryValue } from "../../api/use-local-query-value.ts";
 import { DIRECTOR_HISTORY_PAGE_SIZE, fetchDirectorMessagesPage, type DirectorHistoryPage } from "./api.ts";
 import { DirectorHistory, DirectorHistoryIntegrityError, recordDirectorPageCursor } from "./history.ts";
+import { EMPTY_DIRECTOR_MESSAGE_EVIDENCE, releaseDirectorMessageEvidence } from "./history-evidence.ts";
 
 type HistoryPages = InfiniteData<DirectorHistoryPage, string | null>;
 type HistoryKey = ReturnType<typeof qk.directorMessages>;
@@ -385,6 +387,8 @@ export function useDirectorHistory(canonicalProjectId: string): DirectorHistoryQ
     [client, canonicalProjectId, layoutGeneration]
   );
   const query = useInfiniteQuery(scope.options);
+  const evidenceKey = useMemo(() => qk.directorMessageEvidence(canonicalProjectId), [canonicalProjectId]);
+  const evidence = useLocalQueryValue(evidenceKey, EMPTY_DIRECTOR_MESSAGE_EVIDENCE);
   useInsertionEffect(scope.commit, [scope]);
   useLayoutEffect(scope.mount, [scope]);
   const entry = scope.cachedQuery();
@@ -392,7 +396,25 @@ export function useDirectorHistory(canonicalProjectId: string): DirectorHistoryQ
   useEffect(() => scope.handOff(entry, refetch), [scope, entry, refetch]);
 
   // 投影只描述这份缓存是否可展示。独立保留请求错误，让消费者能按最新的 404 / 网络错误处理。
-  const projection = query.data;
+  const rawProjection = query.data;
+  const projection = useMemo(() => {
+    if (!evidence.length || rawProjection instanceof DirectorHistoryIntegrityError) return rawProjection;
+    const data = client.getQueryData<HistoryPages>(qk.directorMessages(canonicalProjectId));
+    try {
+      return new DirectorHistory(data ?? { pages: [], pageParams: [] }, evidence, data === undefined);
+    } catch (error: unknown) {
+      if (error instanceof DirectorHistoryIntegrityError) return error;
+      throw error;
+    }
+  }, [canonicalProjectId, client, evidence, rawProjection]);
+  useEffect(() => {
+    try {
+      releaseDirectorMessageEvidence(client, canonicalProjectId);
+    } catch (error: unknown) {
+      // 投影继续报告坏缓存；不能在 effect 中把冲突证据静默删除。
+      if (!(error instanceof DirectorHistoryIntegrityError)) throw error;
+    }
+  }, [canonicalProjectId, client, evidence, rawProjection]);
   const damaged = projection instanceof DirectorHistoryIntegrityError;
   return {
     history: damaged ? undefined : projection,
