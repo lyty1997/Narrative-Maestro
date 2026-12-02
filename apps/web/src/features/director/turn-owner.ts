@@ -26,17 +26,24 @@ interface ProjectOwner {
 const owners = new WeakMap<QueryClient, Map<string, ProjectOwner>>();
 
 function isUnsettled(snapshot: DirectorTurnSnapshot): boolean {
-  const status = snapshot.turn?.status;
-  return status !== undefined && status !== "succeeded" && status !== "failed_final";
+  const turn = snapshot.turn;
+  return (
+    turn !== null &&
+    turn.status !== "failed_final" &&
+    (turn.status !== "succeeded" || turn.settlement === null)
+  );
+}
+
+function hasUnsettledRetained(snapshot: DirectorTurnSnapshot): boolean {
+  return snapshot.retainedTurns.some(
+    ({ turn }) => turn.status !== "failed_final" && (turn.status !== "succeeded" || turn.settlement === null)
+  );
 }
 
 function handoffSnapshot(snapshot: DirectorTurnSnapshot): DirectorTurnSnapshot | undefined {
-  const unresolvedRetained = snapshot.retainedTurns.some(
-    ({ turn }) => turn.status !== "succeeded" && turn.status !== "failed_final"
-  );
   if (
     !isUnsettled(snapshot) &&
-    !unresolvedRetained &&
+    !hasUnsettledRetained(snapshot) &&
     !snapshot.historyError &&
     !snapshot.projectRefreshError
   )
@@ -139,7 +146,8 @@ export function shareProjectTurnOwner(
     send: (content) => (released ? Promise.resolve() : shared.controller.send(content)),
     startNewTurn: (content) => (released ? Promise.resolve() : shared.controller.startNewTurn(content)),
     retry: () => (released ? Promise.resolve() : shared.controller.retry()),
-    continueReconciliation: () => (released ? Promise.resolve() : shared.controller.continueReconciliation()),
+    continueReconciliation: (key) =>
+      released ? Promise.resolve() : shared.controller.continueReconciliation(key),
     refreshResources: () => (released ? Promise.resolve() : shared.controller.refreshResources()),
     detach: () => {
       if (!released) shared.controller.detach();
@@ -185,7 +193,10 @@ export function shareProjectTurnOwner(
         }
         if (
           !isRetiredSessionQueryClient(client) &&
-          (isUnsettled(releasedSnapshot) || releasedSnapshot.busy || releasedSnapshot.reconciling)
+          (isUnsettled(releasedSnapshot) ||
+            hasUnsettledRetained(releasedSnapshot) ||
+            releasedSnapshot.busy ||
+            releasedSnapshot.reconciling)
         )
           invalidateHistoryOnHandoff(client, projectId);
         if (registry.get(projectId) === shared) registry.delete(projectId);

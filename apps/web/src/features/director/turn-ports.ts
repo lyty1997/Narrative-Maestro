@@ -18,7 +18,7 @@ import {
   sendDirectorMessage,
   type DirectorHistoryPage
 } from "./api.ts";
-import { DirectorHistory, recordDirectorPageCursor } from "./history.ts";
+import { DirectorHistory, DirectorHistoryIntegrityError, recordDirectorPageCursor } from "./history.ts";
 import { releaseDirectorMessageEvidence, retainDirectorMessageEvidence } from "./history-evidence.ts";
 import { shareProjectTurnOwner } from "./turn-owner.ts";
 import {
@@ -28,7 +28,11 @@ import {
   type DirectorTurnPorts
 } from "./turn-controller.ts";
 import { fetchProjectDetail } from "../workspace/api.ts";
-import { clearProjectReconciliation, markProjectReconciliation } from "../../api/project-reconciliation.ts";
+import {
+  clearProjectReconciliation,
+  markProjectReconciliation,
+  requestProjectReconciliationRecovery
+} from "../../api/project-reconciliation.ts";
 
 type HistoryPages = InfiniteData<DirectorHistoryPage, string | null>;
 const CACHE_READ_ATTEMPTS = 2;
@@ -75,6 +79,33 @@ export function createDirectorTurnPorts(client: QueryClient, projectId: string):
   return {
     isActive: () => !isRetiredSessionQueryClient(client),
     subscribeRetirement: (listener) => subscribeSessionQueryClientRetirement(client, listener),
+    subscribeHistory: (listener) => {
+      const cache = client.getQueryCache();
+      const { queryHash } = client.defaultQueryOptions({ queryKey });
+      return cache.subscribe((event) => {
+        if (
+          isRetiredSessionQueryClient(client) ||
+          event.type !== "updated" ||
+          event.action.type !== "success" ||
+          event.action.manual ||
+          event.query.queryHash !== queryHash
+        )
+          return;
+        const query = cache.get<DirectorHistoryPage, Error, HistoryPages>(queryHash);
+        if (!query || event.query !== query || event.action.data === undefined) return;
+        // 同一 typed Query 的 success action 保存的是本次 GET；state 可能已被更早的监听器同步覆盖。
+        const committed = event.action.data as HistoryPages;
+        let history: DirectorHistory | DirectorHistoryIntegrityError;
+        try {
+          history = new DirectorHistory(committed);
+        } catch (error: unknown) {
+          if (!(error instanceof DirectorHistoryIntegrityError)) throw error;
+          history = error;
+        }
+        // 只接收项目查询实际提交的 GET；本地缓存写入不能冒充服务端证据。
+        listener(history);
+      });
+    },
     shareOwner: (create) => shareProjectTurnOwner(client, canonicalProjectId, create),
     send: (body, identity, assertActive) =>
       sendDirectorMessage(canonicalProjectId, body, identity, assertActive),
@@ -165,6 +196,11 @@ export function createDirectorTurnPorts(client: QueryClient, projectId: string):
         canonicalProjectId,
         new DirectorTurnControllerError("项目状态尚未确认")
       );
+      const handoff = (): void => {
+        requestProjectReconciliationRecovery(client, canonicalProjectId, issueForRead);
+      };
+      if (context.signal.aborted) handoff();
+      else context.signal.addEventListener("abort", handoff, { once: true });
       if (!isRetiredSessionQueryClient(client))
         void client
           .invalidateQueries({ queryKey: key, exact: true, refetchType: "none" })
@@ -224,6 +260,8 @@ export function createDirectorTurnPorts(client: QueryClient, projectId: string):
           }
         }
         throw error;
+      } finally {
+        context.signal.removeEventListener("abort", handoff);
       }
     }
   };

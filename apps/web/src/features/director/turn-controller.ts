@@ -39,6 +39,9 @@ import {
 export interface DirectorTurnPorts {
   isActive?(): boolean;
   subscribeRetirement?(listener: () => void): () => void;
+  subscribeHistory?(
+    listener: (history: DirectorHistorySnapshot | DirectorHistoryIntegrityError) => void
+  ): () => void;
   /** 同一 session/project 的视图共享 turn；纯测试 port 可以独立运行。 */
   shareOwner?(create: (restored?: DirectorTurnSnapshot) => DirectorTurnController): DirectorTurnController;
   send(
@@ -101,7 +104,7 @@ export interface DirectorTurnController {
   send(content: string): Promise<void>;
   startNewTurn(content: string): Promise<void>;
   retry(): Promise<void>;
-  continueReconciliation(): Promise<void>;
+  continueReconciliation(key?: IdempotencyKey): Promise<void>;
   refreshResources(): Promise<void>;
   detach(): void;
   dispose(): Promise<void>;
@@ -131,6 +134,8 @@ interface TurnOwner {
   postQueued?: boolean;
   historyHandedOff?: boolean;
   unsettled?: boolean;
+  confirmKey?: boolean;
+  resuming?: boolean;
 }
 
 type Failure = "unknown" | "processing" | "retryable" | "final" | "local";
@@ -217,6 +222,7 @@ function createTurnOwner(
   let disposed = false;
   let accepting = true;
   let unsubscribeRetirement = (): void => undefined;
+  let unsubscribeHistory = (): void => undefined;
   let current: TurnOwner | undefined =
     restored?.turn && restored.traceId
       ? { turn: restored.turn, traceId: restored.traceId, busy: false, unsettled: true }
@@ -344,13 +350,41 @@ function createTurnOwner(
     }
   }
 
+  function observeHistory(
+    owner: TurnOwner,
+    history: DirectorHistorySnapshot,
+    changes: Partial<DirectorTurnSnapshot> = {}
+  ): void {
+    if (!alive(owner)) return;
+    const event = { type: "authoritative_pages_merged", ...history } as const;
+    const retainedTurns = snapshot.retainedTurns.map((retained) => {
+      const turn = reduceDirectorTurn(retained.turn, event).state;
+      return turn === retained.turn ? retained : Object.freeze({ ...retained, turn });
+    });
+    owner.turn = reduceDirectorTurn(owner.turn, event).state;
+    // 同一份历史对每个身份的投影一起发布；GET 行不能充当任何 key 的 POST 结局。
+    if (ports.retainHistory) {
+      try {
+        for (const retained of retainedTurns) {
+          const view = retained.turn.view;
+          if (retained.turn.status === "conflict") continue;
+          if (view.kind === "paired") ports.retainHistory([view.user, view.reply]);
+          else if (view.kind === "pending_reply") ports.retainHistory([view.user]);
+        }
+      } catch (error: unknown) {
+        changes = { ...changes, historyError: error };
+      }
+    }
+    publish(owner, retainView(owner, { ...changes, retainedTurns: Object.freeze(retainedTurns) }));
+  }
+
   async function read(owner: TurnOwner, window?: WindowOwner): Promise<DirectorHistorySnapshot | null> {
     if (!active(owner, window)) return null;
     let observed: DirectorHistorySnapshot | undefined;
-    const observe = (history: DirectorHistorySnapshot): void => {
+    const observe = (history: DirectorHistorySnapshot, changes: Partial<DirectorTurnSnapshot> = {}): void => {
       if (!active(owner, window)) return;
       observed = history;
-      reduce(owner, { type: "authoritative_pages_merged", ...history });
+      observeHistory(owner, history, changes);
     };
     try {
       const history = await io(
@@ -374,7 +408,10 @@ function createTurnOwner(
       owner.historyHandedOff = includesView(history, owner.turn);
       // 成功回合的消息已由当前分页接手；未知及失败回合仍保留 key 和结局供诊断。
       const retainedTurns = snapshot.retainedTurns.filter(
-        (retained) => retained.turn.status !== "succeeded" || !includesView(history, retained.turn)
+        (retained) =>
+          retained.turn.status !== "succeeded" ||
+          retained.turn.settlement === null ||
+          !includesView(history, retained.turn)
       );
       if (owner.historyHandedOff && retainedTurns.every((retained) => includesView(history, retained.turn)))
         publish(owner, { historyError: null, retainedTurns: Object.freeze(retainedTurns) });
@@ -385,7 +422,7 @@ function createTurnOwner(
       if (!active(owner, window)) return null;
       if (retireOnAuthChange(owner, error)) return null;
       if (error instanceof DirectorHistoryIntegrityError && error.snapshot) {
-        reduce(owner, { type: "authoritative_pages_merged", ...error.snapshot }, { historyError: error });
+        observe(error.snapshot, { historyError: error });
       } else publish(owner, { historyError: error });
       return null;
     }
@@ -404,6 +441,7 @@ function createTurnOwner(
     reduce(owner, { type: "outcome_unknown" }, { error, reconciling: false });
     disposed = true;
     unsubscribeRetirement();
+    unsubscribeHistory();
     listeners.clear();
     return true;
   }
@@ -446,7 +484,7 @@ function createTurnOwner(
 
   function terminal(owner: TurnOwner): boolean {
     return (
-      owner.turn.status === "succeeded" ||
+      (owner.turn.status === "succeeded" && (!owner.confirmKey || owner.turn.settlement !== null)) ||
       owner.turn.status === "failed_final" ||
       owner.turn.status === "conflict"
     );
@@ -581,7 +619,7 @@ function createTurnOwner(
         publish(owner, { reconciling: false });
         return;
       }
-      if (owner.turn.status === "succeeded") {
+      if (owner.turn.status === "succeeded" && terminal(owner)) {
         publish(owner, retainView(owner, { error: null }));
         await read(owner, window);
         if (window && activeWindow(owner, window)) {
@@ -663,16 +701,24 @@ function createTurnOwner(
       current &&
       (current.busy ||
         current.window ||
+        current.resuming ||
         current.turn.status === "conflict" ||
         (!terminal(current) &&
-          !(explicitNewTurn && ["retryable", "outcome_unknown"].includes(current.turn.status))))
+          !(
+            explicitNewTurn &&
+            (["retryable", "outcome_unknown"].includes(current.turn.status) ||
+              (current.turn.status === "succeeded" && current.turn.settlement === null))
+          )))
     ) {
       throw new DirectorTurnControllerError("当前 Director turn 尚未结算");
     }
     const canonicalContent = DirectorMessageCreateRequestSchema.shape.content.parse(content);
     const previous = current;
     const retainedTurns =
-      previous && (!previous.historyHandedOff || previous.turn.status !== "succeeded")
+      previous &&
+      (!previous.historyHandedOff ||
+        previous.turn.status !== "succeeded" ||
+        previous.turn.settlement === null)
         ? Object.freeze([
             ...snapshot.retainedTurns,
             Object.freeze({ turn: previous.turn, traceId: previous.traceId, error: snapshot.error })
@@ -689,6 +735,61 @@ function createTurnOwner(
     current = owner;
     publish(owner, { error: null, retainedTurns, reconciling: false });
     return begin(owner, () => post(owner));
+  }
+
+  function retryTurn(owner: TurnOwner): Promise<void> {
+    return begin(owner, async () => {
+      reduce(owner, { type: "processing" });
+      const history = await read(owner);
+      if (!alive(owner) || terminal(owner)) return;
+      if (history) await post(owner);
+      else reduce(owner, { type: "retryable" });
+    });
+  }
+
+  function selectRetained(key: IdempotencyKey): TurnOwner {
+    const previous = current;
+    if (previous?.busy || previous?.window || previous?.resuming || previous?.turn.status === "conflict")
+      throw new DirectorTurnControllerError("当前 Director turn 尚不能切换");
+    const selected = snapshot.retainedTurns.find((retained) => retained.turn.intent.key === key);
+    if (!selected) throw new DirectorTurnControllerError("指定的 Director turn 不能继续对账");
+    if (
+      selected.turn.settlement !== null ||
+      selected.turn.status === "failed_final" ||
+      selected.turn.status === "conflict" ||
+      !["outcome_unknown", "retryable", "succeeded"].includes(selected.turn.status)
+    )
+      throw new DirectorTurnControllerError("指定的 Director turn 不能继续对账");
+    const retainedTurns = snapshot.retainedTurns.filter((retained) => retained !== selected);
+    if (
+      previous &&
+      (!previous.historyHandedOff ||
+        previous.turn.status !== "succeeded" ||
+        previous.turn.settlement === null)
+    )
+      retainedTurns.push(
+        Object.freeze({ turn: previous.turn, traceId: previous.traceId, error: snapshot.error })
+      );
+    const owner: TurnOwner = {
+      turn: selected.turn,
+      traceId: selected.traceId,
+      busy: false,
+      unsettled: true,
+      confirmKey: true,
+      resuming: true
+    };
+    current = owner;
+    try {
+      publish(owner, {
+        error: selected.error,
+        retainedTurns: Object.freeze(retainedTurns),
+        reconciling: false
+      });
+    } catch (error: unknown) {
+      delete owner.resuming;
+      throw error;
+    }
+    return owner;
   }
 
   const controller: DirectorTurnController = {
@@ -708,27 +809,52 @@ function createTurnOwner(
     },
     retry() {
       const owner = current;
-      if (!accepting || !owner || !alive(owner) || owner.turn.status !== "retryable")
+      if (!accepting || !owner || !alive(owner) || owner.resuming || owner.turn.status !== "retryable")
         return Promise.resolve();
-      return begin(owner, async () => {
-        reduce(owner, { type: "processing" });
-        const history = await read(owner);
-        if (!alive(owner) || terminal(owner)) return;
-        if (history) await post(owner);
-        else reduce(owner, { type: "retryable" });
-      });
+      return retryTurn(owner);
     },
-    continueReconciliation() {
-      const owner = current;
-      if (!accepting || !owner || !alive(owner) || owner.turn.status !== "outcome_unknown")
+    continueReconciliation(key) {
+      if (!accepting || disposed || ports.isActive?.() === false) return Promise.resolve();
+      let owner = current;
+      let selected = false;
+      if (key !== undefined && key !== owner?.turn.intent.key) {
+        owner = selectRetained(key);
+        selected = true;
+      }
+      if (!owner || !alive(owner) || (owner.resuming && !selected)) {
+        if (selected && owner) delete owner.resuming;
         return Promise.resolve();
-      reduce(owner, { type: "reconciliation_resumed" });
-      startWindow(owner);
-      return Promise.resolve();
+      }
+      if (owner.busy || owner.window) {
+        if (selected) delete owner.resuming;
+        return Promise.resolve();
+      }
+      const explicitKey = key !== undefined;
+      if (owner.turn.settlement !== null || owner.turn.status === "conflict") {
+        if (selected) delete owner.resuming;
+        return Promise.resolve();
+      }
+      if (
+        owner.turn.status !== "outcome_unknown" &&
+        !(explicitKey && ["retryable", "succeeded"].includes(owner.turn.status))
+      ) {
+        if (selected) delete owner.resuming;
+        return Promise.resolve();
+      }
+      if (explicitKey) owner.confirmKey = true;
+      owner.resuming = true;
+      try {
+        if (owner.turn.status === "retryable") return retryTurn(owner);
+        reduce(owner, { type: "reconciliation_resumed" });
+        startWindow(owner);
+        return Promise.resolve();
+      } finally {
+        delete owner.resuming;
+      }
     },
     refreshResources() {
       const owner = current;
-      if (!accepting || !owner || !alive(owner)) return Promise.resolve();
+      if (!accepting || !owner || !alive(owner) || owner.resuming) return Promise.resolve();
       return begin(owner, async () => {
         await Promise.all([
           snapshot.historyError ? read(owner) : Promise.resolve(),
@@ -745,6 +871,7 @@ function createTurnOwner(
       if (!disposed) {
         disposed = true;
         unsubscribeRetirement();
+        unsubscribeHistory();
         const owner = current;
         if (owner) {
           endWindow(owner);
@@ -768,5 +895,17 @@ function createTurnOwner(
     return disposed;
   }
   if (alreadyDisposed()) unsubscribeRetirement();
+  else {
+    const stopHistory = ports.subscribeHistory?.((history) => {
+      const owner = current;
+      if (!owner || !alive(owner)) return;
+      if (history instanceof DirectorHistoryIntegrityError) {
+        if (history.snapshot) observeHistory(owner, history.snapshot, { historyError: history });
+        else publish(owner, { historyError: history });
+      } else observeHistory(owner, history);
+    });
+    unsubscribeHistory = stopHistory ?? (() => undefined);
+    if (alreadyDisposed()) unsubscribeHistory();
+  }
   return controller;
 }

@@ -12,6 +12,7 @@ import { isRetiredSessionQueryClient } from "./session-query-client.ts";
 export interface ProjectReconciliationIssue {
   readonly identity: symbol;
   readonly error: Error;
+  readonly recoveryRequested?: boolean;
 }
 
 export function markProjectReconciliation(
@@ -35,6 +36,21 @@ export function clearProjectReconciliation(
   if (!expected || isRetiredSessionQueryClient(client)) return;
   const key = qk.projectReconciliation(projectId);
   if (client.getQueryData(key) === expected) client.setQueryData(key, null);
+}
+
+/** 发起方被卸载时，只把自己的未确认读取交给仍挂载的项目观察者。 */
+export function requestProjectReconciliationRecovery(
+  client: QueryClient,
+  projectId: string,
+  expected: ProjectReconciliationIssue | null
+): void {
+  if (!expected || isRetiredSessionQueryClient(client)) return;
+  const key = qk.projectReconciliation(projectId);
+  if (client.getQueryData(key) === expected)
+    client.setQueryData<ProjectReconciliationIssue>(
+      key,
+      Object.freeze({ ...expected, recoveryRequested: true })
+    );
 }
 
 /** 只有标志产生之后启动、且由 Query 正式提交的读取才能恢复工作台。 */

@@ -5665,3 +5665,15 @@ Node 24.18.0 下运行全仓 `pnpm verify` 通过，1099 项测试通过，1 项
 三类项目拒绝在发布错误前就标记阶段未确认并触发重读；取消保留标志，较早读取不能重新隐藏已由后继权威 GET 确认的项目。未知发送后的 `project.not_found` 仍不结算原 key。[发送控制器](../../apps/web/src/features/director/turn-controller.ts) · [缓存适配](../../apps/web/src/features/director/turn-ports.ts)
 
 原评审反例以及交接期间同步重挂载、旧共享 GET 迟到、冲突状态跨卸载、session 轮换旧句柄反例均先失败后通过。10 份受影响测试以种子 219 运行，共 384 项通过；完整 `LLM_DEEPSEEK_SMOKE=0 pnpm verify` 在正常执行环境通过，1,322 项通过、1 项可选真实模型 smoke 跳过，Web 生产构建通过。本次未调用真实 DeepSeek；尚未提交、推送或验证远端 CI。[测试](../../tests/web/director-turn-ports.test.ts) · [可复用规则 WEB-18](../../codex-rules/known-issues.md#L68)
+
+### 2026-12-02 | #219 工作台读取交接与旧 turn 对账复核
+
+两条评审意见均已复现。项目拒绝触发未确认标志后，工作台卸载 Director 子树，原项目读取随之取消；现把尚未完成的读取交给仍挂载的项目观察者，并在旧共享 GET 结束后再重读。真实渲染、旧 GET 交接、404、工作台卸载与迟到响应反例通过。[项目标志](../../apps/web/src/api/project-reconciliation.ts) · [工作台读取](../../apps/web/src/features/workspace/use-project-detail.ts) · [真实查询测试](../../tests/web/director-turn-ports.test.ts)
+
+同一项目的历史对账原来只更新当前 turn。用户确认[前端契约](../frontend/m1-frontend-contract.md)后，共享 owner 也接收历史视图实际提交的 GET，并向所有保留 turn 归并证据；手工缓存写入和其他项目的读取不能冒充权威 GET。同步通知中覆盖缓存时保留本次 GET 证据，GET 仍不推断旧 key 的 POST 结局。[控制器测试](../../tests/web/director-turn-controller.test.ts) · [真实查询测试](../../tests/web/director-turn-ports.test.ts)
+
+用户可指定保留的 key 显式继续对账，保留原 key、消息 ID、正文和 trace；即使已看到配对消息，也可显式重放确认 key。多个旧身份之间切换不得打断在途请求，同步通知重入不能重复发送；最后一个视图离开时，任何未结算旧身份都触发历史失效，并在 session 内存交接。测试覆盖原 key 重放中卸载和 session 轮换，确认旧请求中止且迟到回包不能恢复旧身份。[发送控制器](../../apps/web/src/features/director/turn-controller.ts) · [视图交接](../../apps/web/src/features/director/turn-owner.ts)
+
+10 份 Director、项目、工作台和查询策略定向测试以种子 219 运行，410 项通过。首次完整门禁中，自动恢复与手动刷新各发一次 GET，旧测试重复使用同一个一次性 Response，导致第二次读正文失败，未结算的受控请求继而污染后续测试。固定读取顺序可复现该失败；测试改为每次构造独立 Response，并在 `finally` 结算请求，自动完成后手动刷新和在途接管均通过。[测试](../../tests/web/director-turn-ports.test.ts) · [可复用规则 WEB-19](../../codex-rules/known-issues.md#L69)
+
+沙箱内 `pnpm check:nul` 因 `spawnSync git EPERM` 无法完成，按 ENV-12 在正常执行环境重跑完整 `LLM_DEEPSEEK_SMOKE=0 pnpm verify`，1,345 项通过、1 项真实外部模型测试跳过；Web 生产构建通过。本次未调用真实 DeepSeek，未提交或推送。

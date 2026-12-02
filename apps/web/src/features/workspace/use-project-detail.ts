@@ -7,7 +7,7 @@
  */
 
 import { useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
-import { useCallback, useMemo } from "react";
+import { useCallback, useEffect, useMemo } from "react";
 
 import type { ProjectResource } from "@narrative-maestro/shared";
 
@@ -16,7 +16,10 @@ import { qk } from "../../api/query-keys.ts";
 import { isRetiredSessionQueryClient } from "../../api/session-query-client.ts";
 import { useLocalQueryValue } from "../../api/use-local-query-value.ts";
 import { fetchProjectDetail } from "./api.ts";
-import type { ProjectReconciliationIssue } from "../../api/project-reconciliation.ts";
+import {
+  markProjectReconciliation,
+  type ProjectReconciliationIssue
+} from "../../api/project-reconciliation.ts";
 
 type RawProjectDetailQueryResult = UseQueryResult<Readonly<ProjectResource>>;
 
@@ -51,6 +54,29 @@ export function useProjectDetail(canonicalProjectId: string): ProjectDetailQuery
   const issueKey = useMemo(() => qk.projectReconciliation(canonicalProjectId), [canonicalProjectId]);
   const issue = useLocalQueryValue<ProjectReconciliationIssue | null>(issueKey, null);
   const queryRefetch = query.refetch;
+  useEffect(() => {
+    if (!issue?.recoveryRequested) return;
+    let active = true;
+    const ownsRecovery = (): boolean =>
+      active && !isRetiredSessionQueryClient(client) && client.getQueryData(issueKey) === issue;
+    const recover = async (): Promise<void> => {
+      try {
+        // 旧共享读取可能在标志之前启动，不能取消它，也不能让它确认新标志。
+        const pending = client
+          .getQueryCache()
+          .find({ queryKey: qk.project(canonicalProjectId), exact: true })?.promise;
+        if (pending) await pending.catch(() => undefined);
+        if (!ownsRecovery()) return;
+        await queryRefetch({ cancelRefetch: false, throwOnError: true });
+      } catch (error: unknown) {
+        if (ownsRecovery()) markProjectReconciliation(client, canonicalProjectId, error);
+      }
+    };
+    void recover();
+    return () => {
+      active = false;
+    };
+  }, [canonicalProjectId, client, issue, issueKey, queryRefetch]);
   const refetch = useCallback<RawProjectDetailQueryResult["refetch"]>(
     async (refetchOptions) => {
       if (isRetiredSessionQueryClient(client)) throw new DOMException("Session 已轮换", "AbortError");

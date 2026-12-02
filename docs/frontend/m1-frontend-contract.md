@@ -598,11 +598,17 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
   bounded window，仍不得生成新 turn 身份。
 - 同一 session `QueryClient` 与 project 共同持有一个 Director turn owner，
   同项目并存视图只订阅同一 owner；仅最后一个视图离开时才中止其本地请求、释放 timer/listener，并把尚未结算或发生完整性冲突的
-  key、client ID、body、trace 与对账证据保留在该 session 的内存中，同时失效历史缓存。重挂载后恢复为已有的
-  `outcome_unknown` / `retryable` / `conflict` 状态；前两者由用户显式继续原身份对账，冲突保持冻结。期间不在后台
-  自动重试，也不以空历史证明失败。
+  key、client ID、body、trace 与对账证据保留在该 session 的内存中，同时失效历史缓存。重挂载后恢复原状态；
+  `outcome_unknown` / `retryable` 由用户显式继续原身份对账，冲突保持冻结。消息对已确认但 key 尚未结算时，
+  状态可为 `succeeded` 且 `settlement: null`，仍保留身份供用户显式选择。期间不在后台自动重试，也不以空历史证明失败。
   同项目视图交接不得让旧视图的清理取消新视图；切换项目保持隔离，session 轮换则清除所有旧身份和证据。
   此方案不写持久存储，浏览器进程退出或整页刷新后的恢复仍不在 #219 范围内。
+- 用户显式开始新 turn 后，后续历史 GET 也须合并到同项目保留的旧 turn；发现消息对只确认消息存在，不能凭 GET
+  推断旧幂等 key 的 POST 已结算。尚无 key 结局的旧身份及其消息证据仍须跨视图交接保留。
+  用户可按保留 turn 的 key 显式继续原身份：`continueReconciliation(key?)` 不传 key 时沿用当前 turn，传 key 时选择
+  对应的当前或保留 turn；同一 owner 有请求或窗口在途时不得切换。切换时保留原当前 turn 和证据；conflict 与已有
+  POST 终态不可重放。继续 unknown 使用既有 bounded window，retryable 使用既有显式重试路径；均先 GET，再仅以原 key、
+  client ID、body、trace 重放，用户显式选择未结算旧 key 时，即使 GET 已有消息对也可重放以确认该 key 的结局。
 - “进入大纲阶段”必须是用户显式按钮，不由 Director 回复文本或 `auto_advance` 自动推进。前端在本地 main turn pending
   时禁用按钮，但仍以服务端共享 lease 的 `director.turn_in_progress` 为权威竞态保护；一次点击生成并复用同一
   `user_decision_id + Idempotency-Key`，HTTP 未知结果先 refetch project，不重复推进。

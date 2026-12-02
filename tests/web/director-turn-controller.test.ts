@@ -73,6 +73,7 @@ function fixture(overrides: Partial<DirectorTurnPorts> = {}) {
   }[] = [];
   const ports: DirectorTurnPorts = {
     ...(overrides.isActive ? { isActive: overrides.isActive } : {}),
+    ...(overrides.subscribeHistory ? { subscribeHistory: overrides.subscribeHistory } : {}),
     async send(body, identity) {
       log.push({ kind: "POST", time: Date.now(), body, identity });
       if (overrides.send) return overrides.send(body, identity);
@@ -683,6 +684,398 @@ describe("Director turn controller", () => {
     expect(controller.getSnapshot().retainedTurns[0]).toMatchObject({
       turn: { status: "outcome_unknown", intent: { body: { content: "原消息" } } }
     });
+  });
+
+  it("新 turn 的历史读取也会将权威证据合并到保留的未知 turn", async () => {
+    vi.useFakeTimers();
+    const oldPair = pair({ client_message_id: id(1), content: "旧消息", response_mode: "sync" });
+    let next = false;
+    const { controller } = fixture({
+      send: () => Promise.reject(error(next ? "content_safety.blocked" : "request.idempotency_in_progress")),
+      readHistory: () =>
+        Promise.resolve(
+          next ? { messages: [oldPair.user_message, oldPair.assistant_message], hasNextPage: false } : empty
+        )
+    });
+    await controller.send("旧消息");
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(controller.getSnapshot().turn?.status).toBe("outcome_unknown");
+    next = true;
+    await controller.startNewTurn("新消息");
+    expect(controller.getSnapshot().retainedTurns[0]?.turn).toMatchObject({
+      intent: { body: { client_message_id: id(1) } },
+      view: { kind: "paired", user: oldPair.user_message, reply: oldPair.assistant_message },
+      settlement: null
+    });
+  });
+
+  it("一次历史读取分别更新多个保留身份，且不推断任何旧 key 的结局", async () => {
+    vi.useFakeTimers();
+    const first = pair({ client_message_id: id(1), content: "第一条", response_mode: "sync" });
+    const second = pair({ client_message_id: id(2), content: "第二条", response_mode: "sync" });
+    const secondUser = { ...second.user_message, sequence: 3, task_id: id(20) };
+    const secondReply = { ...second.assistant_message, id: id(21), sequence: 4, task_id: id(20) };
+    let completed = false;
+    const { controller } = fixture({
+      send: () =>
+        Promise.reject(error(completed ? "content_safety.blocked" : "request.idempotency_in_progress")),
+      readHistory: () =>
+        Promise.resolve(
+          completed
+            ? {
+                messages: [first.user_message, first.assistant_message, secondUser, secondReply],
+                hasNextPage: false
+              }
+            : empty
+        )
+    });
+    await controller.send("第一条");
+    await vi.advanceTimersByTimeAsync(30_000);
+    await controller.startNewTurn("第二条");
+    await vi.advanceTimersByTimeAsync(30_000);
+    completed = true;
+    await controller.startNewTurn("第三条");
+    expect(controller.getSnapshot().retainedTurns.map(({ turn }) => turn)).toMatchObject([
+      { intent: { body: { client_message_id: id(1) } }, view: { kind: "paired" }, settlement: null },
+      { intent: { body: { client_message_id: id(2) } }, view: { kind: "paired" }, settlement: null }
+    ]);
+  });
+
+  it("旧身份的权威消息正文不符时冻结该身份，不能污染当前 key 的失败结局", async () => {
+    vi.useFakeTimers();
+    const conflicting = pair({ client_message_id: id(1), content: "不同正文", response_mode: "sync" });
+    let next = false;
+    const { controller } = fixture({
+      send: () =>
+        Promise.reject(error(next ? "director.message_id_conflict" : "request.idempotency_in_progress")),
+      readHistory: () =>
+        Promise.resolve(
+          next
+            ? { messages: [conflicting.user_message, conflicting.assistant_message], hasNextPage: false }
+            : empty
+        )
+    });
+    await controller.send("旧正文");
+    await vi.advanceTimersByTimeAsync(30_000);
+    next = true;
+    await controller.startNewTurn("新正文");
+    expect(controller.getSnapshot().retainedTurns[0]?.turn).toMatchObject({
+      status: "conflict",
+      conflict: { reason: "intent_mismatch" },
+      settlement: null
+    });
+    expect(controller.getSnapshot().turn).toMatchObject({
+      status: "failed_final",
+      settlement: { reason: "director.message_id_conflict" }
+    });
+  });
+
+  it("显式继续时可以重新使用保留 turn 的原身份", async () => {
+    vi.useFakeTimers();
+    let next = false;
+    const { controller, log } = fixture({
+      send: () => Promise.reject(error(next ? "content_safety.blocked" : "request.idempotency_in_progress"))
+    });
+    await controller.send("旧消息");
+    await vi.advanceTimersByTimeAsync(30_000);
+    const oldIntent = controller.getSnapshot().turn?.intent;
+    if (!oldIntent) throw new Error("旧 turn 身份缺失");
+    next = true;
+    await controller.startNewTurn("新消息");
+    const count = log.length;
+    next = false;
+    await controller.continueReconciliation(oldIntent.key);
+    await vi.advanceTimersByTimeAsync(0);
+    const replay = log.slice(count).find((entry) => entry.kind === "POST");
+    expect(replay?.body).toEqual(oldIntent.body);
+    expect(replay?.identity?.idempotencyKey).toBe(oldIntent.key);
+  });
+
+  it("旧消息对已出现但 key 尚未结算时，显式选择仍以原 key 确认服务端结局", async () => {
+    vi.useFakeTimers();
+    const oldPair = pair({ client_message_id: id(1), content: "旧消息", response_mode: "sync" });
+    let phase = 0;
+    const { controller, log, identities } = fixture({
+      send: () =>
+        Promise.reject(
+          error(phase === 0 ? "request.idempotency_in_progress" : "director.message_id_conflict")
+        ),
+      readHistory: () =>
+        Promise.resolve(
+          phase === 0
+            ? empty
+            : { messages: [oldPair.user_message, oldPair.assistant_message], hasNextPage: false }
+        )
+    });
+    await controller.send("旧消息");
+    await vi.advanceTimersByTimeAsync(30_000);
+    const original = log[0];
+    const oldIntent = controller.getSnapshot().turn?.intent;
+    if (!oldIntent) throw new Error("旧 turn 身份缺失");
+    phase = 1;
+    await controller.startNewTurn("新消息");
+    expect(controller.getSnapshot().retainedTurns[0]?.turn).toMatchObject({
+      status: "succeeded",
+      view: { kind: "paired" },
+      settlement: null
+    });
+    const newIntent = controller.getSnapshot().turn?.intent;
+    const before = log.length;
+    phase = 2;
+    await controller.continueReconciliation(oldIntent.key);
+    await vi.advanceTimersByTimeAsync(0);
+    const operation = log.slice(before);
+    expect(operation.slice(0, 2).map((entry) => entry.kind)).toEqual(["GET", "POST"]);
+    expect(operation[1]).toMatchObject({
+      body: oldIntent.body,
+      identity: { idempotencyKey: oldIntent.key, traceId: original?.identity?.traceId }
+    });
+    expect(controller.getSnapshot().turn).toMatchObject({
+      intent: oldIntent,
+      status: "failed_final",
+      settlement: { type: "failed_final", reason: "director.message_id_conflict" },
+      view: { kind: "paired" }
+    });
+    expect(controller.getSnapshot().retainedTurns.map(({ turn }) => turn.intent)).toContain(newIntent);
+    expect(identities()).toEqual({ message: 2, key: 2 });
+  });
+
+  it("选择旧 key 时拒绝打断在途的新 turn，随后仍可继续旧身份", async () => {
+    vi.useFakeTimers();
+    const pending = deferred<unknown>();
+    let second = false;
+    const { controller, log } = fixture({
+      send: () => (second ? pending.promise : Promise.reject(error("request.idempotency_in_progress")))
+    });
+    await controller.send("旧消息");
+    await vi.advanceTimersByTimeAsync(30_000);
+    const oldKey = controller.getSnapshot().turn?.intent.key;
+    if (!oldKey) throw new Error("旧 turn 身份缺失");
+    second = true;
+    const sending = controller.startNewTurn("新消息");
+    await vi.advanceTimersByTimeAsync(0);
+    const before = log.length;
+    expect(() => controller.continueReconciliation(oldKey)).toThrow(DirectorTurnControllerError);
+    expect(log).toHaveLength(before);
+    pending.resolve(pair({ client_message_id: id(2), content: "新消息", response_mode: "sync" }));
+    await sending;
+    second = false;
+    await controller.continueReconciliation(oldKey);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(log.slice(before).some((entry) => entry.identity?.idempotencyKey === oldKey)).toBe(true);
+  });
+
+  it("已配对旧 key 的重放遭前置拒绝时仍未结算，可继续原身份", async () => {
+    vi.useFakeTimers();
+    const oldPair = pair({ client_message_id: id(1), content: "旧消息", response_mode: "sync" });
+    let phase = 0;
+    const { controller, log, identities } = fixture({
+      send: () =>
+        Promise.reject(
+          error(
+            phase === 0
+              ? "request.idempotency_in_progress"
+              : phase === 1
+                ? "director.message_id_conflict"
+                : "auth.csrf_invalid"
+          )
+        ),
+      readHistory: () =>
+        Promise.resolve(
+          phase === 0
+            ? empty
+            : { messages: [oldPair.user_message, oldPair.assistant_message], hasNextPage: false }
+        )
+    });
+    await controller.send("旧消息");
+    await vi.advanceTimersByTimeAsync(30_000);
+    const oldKey = controller.getSnapshot().turn?.intent.key;
+    if (!oldKey) throw new Error("旧 turn 身份缺失");
+    phase = 1;
+    await controller.startNewTurn("新消息");
+    phase = 2;
+    await controller.continueReconciliation(oldKey);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(controller.getSnapshot()).toMatchObject({
+      turn: { status: "succeeded", settlement: null, view: { kind: "paired" } },
+      reconciling: false
+    });
+    const before = log.length;
+    await controller.continueReconciliation(oldKey);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(log.slice(before).map((entry) => entry.kind)).toEqual(["GET", "POST"]);
+    expect(log[before + 1]?.identity?.idempotencyKey).toBe(oldKey);
+    expect(identities()).toEqual({ message: 2, key: 2 });
+  });
+
+  it("选择旧 key 的同步通知重入不会重复对账或创建新身份", async () => {
+    vi.useFakeTimers();
+    let next = false;
+    const { controller, log, identities } = fixture({
+      send: () =>
+        Promise.reject(error(next ? "director.message_id_conflict" : "request.idempotency_in_progress"))
+    });
+    await controller.send("旧消息");
+    await vi.advanceTimersByTimeAsync(30_000);
+    const oldKey = controller.getSnapshot().turn?.intent.key;
+    if (!oldKey) throw new Error("旧 turn 身份缺失");
+    next = true;
+    await controller.startNewTurn("新消息");
+    let reentered = false;
+    const unsubscribe = controller.subscribe(() => {
+      if (reentered || controller.getSnapshot().turn?.intent.key !== oldKey) return;
+      reentered = true;
+      void controller.continueReconciliation(oldKey);
+      expect(() => controller.startNewTurn("重入发送")).toThrow(DirectorTurnControllerError);
+    });
+    const before = log.length;
+    next = false;
+    await controller.continueReconciliation(oldKey);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reentered).toBe(true);
+    expect(log.slice(before).map((entry) => entry.kind)).toEqual(["GET", "POST"]);
+    expect(identities()).toEqual({ message: 2, key: 2 });
+    unsubscribe();
+  });
+
+  it("多个保留 key 可逐个选择，窗口在途时不切换也不丢失其他身份", async () => {
+    vi.useFakeTimers();
+    let final = false;
+    const { controller, log, identities } = fixture({
+      send: () =>
+        Promise.reject(error(final ? "director.message_id_conflict" : "request.idempotency_in_progress"))
+    });
+    await controller.send("第一条");
+    await vi.advanceTimersByTimeAsync(30_000);
+    const first = controller.getSnapshot().turn?.intent.key;
+    await controller.startNewTurn("第二条");
+    await vi.advanceTimersByTimeAsync(30_000);
+    const second = controller.getSnapshot().turn?.intent.key;
+    if (!first || !second) throw new Error("旧 turn 身份缺失");
+    final = true;
+    await controller.startNewTurn("第三条");
+    const third = controller.getSnapshot().turn?.intent.key;
+    final = false;
+    const before = log.length;
+    const windowStart = Date.now();
+    await controller.continueReconciliation(second);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(log[before + 1]?.identity?.idempotencyKey).toBe(second);
+    expect(() => controller.continueReconciliation(first)).toThrow(DirectorTurnControllerError);
+    expect(controller.getSnapshot().retainedTurns.map(({ turn }) => turn.intent.key)).toEqual(
+      expect.arrayContaining([first, third])
+    );
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(
+      log
+        .slice(before)
+        .filter((entry) => entry.kind === "GET")
+        .map((entry) => entry.time - windowStart)
+    ).toEqual([0, 5_000, 11_000, 19_000, 29_000]);
+    const after = log.length;
+    await controller.continueReconciliation(first);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(log[after + 1]?.identity?.idempotencyKey).toBe(first);
+    expect(controller.getSnapshot().retainedTurns.map(({ turn }) => turn.intent.key)).toEqual(
+      expect.arrayContaining([second, third])
+    );
+    expect(identities()).toEqual({ message: 3, key: 3 });
+  });
+
+  it("可重试的旧 turn 也能被选择，先读历史再只重放原 key", async () => {
+    let next = false;
+    const { controller, log } = fixture({
+      send: () => Promise.reject(error(next ? "director.message_id_conflict" : "llm.gateway_circuit_tripped"))
+    });
+    await controller.send("旧消息");
+    const oldIntent = controller.getSnapshot().turn?.intent;
+    if (!oldIntent) throw new Error("旧 turn 身份缺失");
+    next = true;
+    await controller.startNewTurn("新消息");
+    const before = log.length;
+    next = false;
+    await controller.continueReconciliation(oldIntent.key);
+    expect(log.slice(before, before + 2).map((entry) => entry.kind)).toEqual(["GET", "POST"]);
+    expect(log[before + 1]).toMatchObject({
+      body: oldIntent.body,
+      identity: { idempotencyKey: oldIntent.key }
+    });
+    expect(controller.getSnapshot().turn?.status).toBe("retryable");
+  });
+
+  it("选择可重试旧 turn 的通知内重入 retry 和刷新，不会抢占命令或遗留锁", async () => {
+    let next = false;
+    const { controller, log } = fixture({
+      send: () => Promise.reject(error(next ? "director.message_id_conflict" : "llm.gateway_circuit_tripped"))
+    });
+    await controller.send("旧消息");
+    const oldKey = controller.getSnapshot().turn?.intent.key;
+    if (!oldKey) throw new Error("旧 turn 身份缺失");
+    next = true;
+    await controller.startNewTurn("新消息");
+    let reentered = false;
+    let retry: Promise<void> | undefined;
+    let refresh: Promise<void> | undefined;
+    const unsubscribe = controller.subscribe(() => {
+      if (reentered || controller.getSnapshot().turn?.intent.key !== oldKey) return;
+      reentered = true;
+      retry = controller.retry();
+      refresh = controller.refreshResources();
+    });
+    next = false;
+    const before = log.length;
+    await controller.continueReconciliation(oldKey);
+    await Promise.all([retry, refresh]);
+    expect(reentered).toBe(true);
+    expect(log.slice(before).map((entry) => entry.kind)).toEqual(["GET", "POST", "GET"]);
+    unsubscribe();
+    next = true;
+    await expect(controller.startNewTurn("第三条")).resolves.toBeUndefined();
+  });
+
+  it("选择旧 turn 的订阅通知抛错后，仍可用同一身份继续", async () => {
+    let next = false;
+    const { controller, log } = fixture({
+      send: () => Promise.reject(error(next ? "director.message_id_conflict" : "llm.gateway_circuit_tripped"))
+    });
+    await controller.send("旧消息");
+    const oldKey = controller.getSnapshot().turn?.intent.key;
+    if (!oldKey) throw new Error("旧 turn 身份缺失");
+    next = true;
+    await controller.startNewTurn("新消息");
+    const unsubscribe = controller.subscribe(() => {
+      if (controller.getSnapshot().turn?.intent.key === oldKey) throw new Error("订阅失败");
+    });
+    expect(() => controller.continueReconciliation(oldKey)).toThrow("订阅失败");
+    unsubscribe();
+    next = false;
+    const before = log.length;
+    await controller.continueReconciliation(oldKey);
+    expect(log.slice(before, before + 2).map((entry) => entry.kind)).toEqual(["GET", "POST"]);
+    expect(log[before + 1]?.identity?.idempotencyKey).toBe(oldKey);
+  });
+
+  it("历史监听随 owner 释放，迟到通知不能改变已释放的快照", async () => {
+    vi.useFakeTimers();
+    type Listener = Parameters<NonNullable<DirectorTurnPorts["subscribeHistory"]>>[0];
+    let listener: Listener | undefined;
+    const unsubscribe = vi.fn();
+    const { controller } = fixture({
+      subscribeHistory: (receive) => {
+        listener = receive;
+        return unsubscribe;
+      },
+      send: () => Promise.reject(error("request.idempotency_in_progress"))
+    });
+    await controller.send("旧消息");
+    const late = listener;
+    await controller.dispose();
+    const snapshot = controller.getSnapshot();
+    const rows = pair({ client_message_id: id(1), content: "旧消息", response_mode: "sync" });
+    late?.({ messages: [rows.user_message, rows.assistant_message], hasNextPage: false });
+    expect(controller.getSnapshot()).toBe(snapshot);
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("历史和项目的刷新错误跨回合保留，显式刷新成功后才分别清除", async () => {

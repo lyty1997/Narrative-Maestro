@@ -9,7 +9,7 @@
 import { onlineManager, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { userEvent } from "@testing-library/user-event";
-import { createElement, type PropsWithChildren, type ReactElement } from "react";
+import { createElement, useEffect, type PropsWithChildren, type ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { disposeDefaultAuthEpochCoordinator } from "../../apps/web/src/api/browser-auth-epoch-platform.ts";
@@ -134,6 +134,188 @@ afterEach(async () => {
 });
 
 describe("Director turn 真实 transport 与历史缓存", () => {
+  it.each(["正常提交", "提交时同步覆盖"] as const)(
+    "历史视图独立重读（%s）也更新保留的未知 turn",
+    async (mode) => {
+      const pendingPost = controlled<Response>();
+      let writes = 0;
+      const sent: RequestInit[] = [];
+      let committed = false;
+      let overwrite = false;
+      let overwritten = false;
+      const historyKey = qk.directorMessages(projectId);
+      const hash = client.defaultQueryOptions({ queryKey: historyKey }).queryHash;
+      const unsubscribe = client.getQueryCache().subscribe((event) => {
+        if (
+          overwrite &&
+          event.query.queryHash === hash &&
+          event.type === "updated" &&
+          event.action.type === "success" &&
+          !event.action.manual
+        ) {
+          overwrite = false;
+          overwritten = true;
+          client.setQueryData(historyKey, { pages: [empty], pageParams: [null] });
+        }
+      });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((path: string, init: RequestInit) => {
+          if (path === "/api/auth/csrf") return Promise.resolve(success({ csrf_token: "csrf-token" }));
+          if (init.method === "POST") {
+            sent.push(init);
+            if (++writes === 1) return pendingPost.promise;
+            return Promise.resolve(
+              Response.json(
+                { error_code: "director.message_id_conflict", params: {}, ...meta },
+                { status: 409 }
+              )
+            );
+          }
+          return Promise.resolve(pageResponse(committed ? complete : empty));
+        })
+      );
+      const first = createController();
+      const sending = first.send("海边");
+      try {
+        await waitFor(() => {
+          expect(writes).toBe(1);
+        });
+        await first.dispose();
+        await sending;
+        const resumed = createDirectorTurnController({
+          ports: createDirectorTurnPorts(client, projectId),
+          createMessageId: () => id(3),
+          createKey: () => parseIdempotencyKey(`director.message.create:${id(101)}`),
+          createTraceId: () => traceId
+        });
+        controllers.push(resumed);
+        await resumed.startNewTurn("新消息");
+        expect(resumed.getSnapshot().error).toMatchObject({ errorCode: "director.message_id_conflict" });
+        expect(resumed.getSnapshot().turn?.status).toBe("failed_final");
+        expect(resumed.getSnapshot().retainedTurns[0]?.turn.status).toBe("outcome_unknown");
+        await client.query({
+          queryKey: qk.directorMessages(id(51)),
+          queryFn: () => Promise.resolve({ pages: [complete], pageParams: [null] })
+        });
+        expect(resumed.getSnapshot().retainedTurns[0]?.turn.view.kind).toBe("optimistic");
+        const wrapper = ({ children }: PropsWithChildren): ReactElement =>
+          createElement(QueryClientProvider, { client }, children);
+        const view = renderHook(() => useDirectorHistory(projectId), { wrapper });
+        act(() => {
+          client.setQueryData(qk.directorMessages(projectId), { pages: [complete], pageParams: [null] });
+        });
+        expect(resumed.getSnapshot().retainedTurns[0]?.turn.view.kind).toBe("optimistic");
+        committed = true;
+        overwrite = mode === "提交时同步覆盖";
+        await act(async () => {
+          await view.result.current.refetch();
+        });
+        expect(overwritten).toBe(mode === "提交时同步覆盖");
+        expect(resumed.getSnapshot().retainedTurns[0]?.turn).toMatchObject({
+          view: { kind: "paired", user, reply },
+          settlement: null
+        });
+        const oldKey = resumed.getSnapshot().retainedTurns[0]?.turn.intent.key;
+        if (!oldKey) throw new Error("旧 turn 身份缺失");
+        await resumed.dispose();
+        expect(client.getQueryState(qk.directorMessages(projectId))?.isInvalidated).toBe(true);
+        view.unmount();
+        const restored = createController();
+        expect(restored.getSnapshot().retainedTurns[0]?.turn).toMatchObject({
+          intent: { key: oldKey },
+          view: { kind: "paired" },
+          settlement: null
+        });
+        await restored.continueReconciliation(oldKey);
+        await waitFor(() => {
+          expect(restored.getSnapshot().turn).toMatchObject({
+            intent: { key: oldKey },
+            settlement: { reason: "director.message_id_conflict" }
+          });
+        });
+        expect(writes).toBe(3);
+        expect(sent[2]?.body).toBe(sent[0]?.body);
+        expect(new Headers(sent[2]?.headers).get("Idempotency-Key")).toBe(oldKey);
+        expect(new Headers(sent[2]?.headers).get("X-Trace-Id")).toBe(
+          new Headers(sent[0]?.headers).get("X-Trace-Id")
+        );
+      } finally {
+        unsubscribe();
+        pendingPost.resolve(success(syncResponse));
+      }
+    }
+  );
+
+  it("所选旧 key 重放中卸载后，重挂载仍须显式继续同一身份", async () => {
+    const firstPost = controlled<Response>();
+    const replayPost = controlled<Response>();
+    const writes: RequestInit[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((path: string, init: RequestInit) => {
+        if (path === "/api/auth/csrf") return Promise.resolve(success({ csrf_token: "csrf-token" }));
+        if (init.method !== "POST") return Promise.resolve(pageResponse(empty));
+        writes.push(init);
+        if (writes.length === 1) return firstPost.promise;
+        if (writes.length === 2)
+          return Promise.resolve(
+            Response.json(
+              { error_code: "director.message_id_conflict", params: {}, ...meta },
+              { status: 409 }
+            )
+          );
+        return writes.length === 3 ? replayPost.promise : Promise.resolve(success(syncResponse));
+      })
+    );
+    const first = createController();
+    const sending = first.send("海边");
+    try {
+      await waitFor(() => {
+        expect(writes).toHaveLength(1);
+      });
+      await first.dispose();
+      await sending;
+      const resumed = createDirectorTurnController({
+        ports: createDirectorTurnPorts(client, projectId),
+        createMessageId: () => id(3),
+        createKey: () => parseIdempotencyKey(`director.message.create:${id(101)}`),
+        createTraceId: () => traceId
+      });
+      controllers.push(resumed);
+      await resumed.startNewTurn("新消息");
+      const oldKey = resumed.getSnapshot().retainedTurns[0]?.turn.intent.key;
+      if (!oldKey) throw new Error("旧 turn 身份缺失");
+      await resumed.continueReconciliation(oldKey);
+      await waitFor(() => {
+        expect(writes).toHaveLength(3);
+      });
+      await resumed.dispose();
+      expect(writes[2]?.signal?.aborted).toBe(true);
+      const restored = createController();
+      expect(restored.getSnapshot().turn).toMatchObject({
+        status: "outcome_unknown",
+        intent: { key: oldKey, body: { client_message_id: user.id } }
+      });
+      await Promise.resolve();
+      expect(writes).toHaveLength(3);
+      await restored.continueReconciliation(oldKey);
+      await waitFor(() => {
+        expect(restored.getSnapshot().turn).toMatchObject({
+          status: "succeeded",
+          settlement: { type: "sync_response" }
+        });
+      });
+      expect(writes).toHaveLength(4);
+      expect(writes[3]?.body).toBe(writes[0]?.body);
+      expect(new Headers(writes[3]?.headers).get("Idempotency-Key")).toBe(oldKey);
+      expect(new Headers(writes[3]?.headers).get("X-Trace-Id")).toBe(traceId);
+    } finally {
+      firstPost.resolve(success(syncResponse));
+      replayPost.resolve(success(syncResponse));
+    }
+  });
+
   it("发送中卸载后重新挂载，保留未知身份并在服务端迟到提交后恢复", async () => {
     const pendingPost = controlled<Response>();
     const writes: RequestInit[] = [];
@@ -185,7 +367,10 @@ describe("Director turn 真实 transport 与历史缓存", () => {
       await waitFor(() => {
         expect(view.result.current.history?.messages).toEqual([user, reply]);
       });
-      expect(client.getQueryData(qk.directorPendingTurn(projectId))).toBeUndefined();
+      await resumed.dispose();
+      expect(client.getQueryData(qk.directorPendingTurn(projectId))).toMatchObject({
+        turn: { status: "succeeded", view: { kind: "paired" }, settlement: null }
+      });
       expect(writes).toHaveLength(1);
       view.unmount();
     } finally {
@@ -429,7 +614,9 @@ describe("Director turn 真实 transport 与历史缓存", () => {
         expect(replacement?.getSnapshot().turn?.status).toBe("succeeded");
       });
       await replacement?.dispose();
-      expect(client.getQueryData(qk.directorPendingTurn(projectId))).toBeUndefined();
+      expect(client.getQueryData(qk.directorPendingTurn(projectId))).toMatchObject({
+        turn: { status: "succeeded", view: { kind: "paired" }, settlement: null }
+      });
       expect(writes).toBe(1);
     } finally {
       unsubscribe();
@@ -2055,7 +2242,7 @@ describe("Director turn 真实 transport 与历史缓存", () => {
     const fetch = vi
       .fn()
       .mockReturnValueOnce(pending.promise)
-      .mockResolvedValue(success({ ...project, status: "OUTLINE" }));
+      .mockImplementation(() => Promise.resolve(success({ ...project, status: "OUTLINE" })));
     vi.stubGlobal("fetch", fetch);
     const wrapper = ({ children }: PropsWithChildren): ReactElement =>
       createElement(QueryClientProvider, { client }, children);
@@ -2065,26 +2252,38 @@ describe("Director turn 真实 transport 与历史缓存", () => {
       signal: signal.signal,
       traceId
     });
-    await waitFor(() => {
-      expect(fetch).toHaveBeenCalledTimes(1);
-    });
-    act(() => {
-      signal.abort(new DirectorTurnControllerError("项目刷新超时"));
-    });
-    await waitFor(() => {
+    const failed = expect(reading).rejects.toBeInstanceOf(DirectorTurnControllerError);
+    try {
+      await waitFor(() => {
+        expect(fetch).toHaveBeenCalledTimes(1);
+      });
+      act(() => {
+        signal.abort(new DirectorTurnControllerError("项目刷新超时"));
+      });
       expect(view.result.current.isError).toBe(true);
       expect(view.result.current.project).toBeNull();
-    });
-    await act(async () => {
-      await view.result.current.refetch();
-    });
-    await waitFor(() => {
-      expect(view.result.current.project?.status).toBe("OUTLINE");
-    });
-    pending.resolve(success(project));
-    await expect(reading).rejects.toBeInstanceOf(DirectorTurnControllerError);
-    expect(client.getQueryData(qk.projectReconciliation(projectId))).toBeNull();
-    expect(client.getQueryData(qk.project(projectId))).toMatchObject({ status: "OUTLINE" });
+      // 自动接手已完成后，用户仍可以发起一次独立的手动刷新。
+      await waitFor(() => {
+        expect(view.result.current.project?.status).toBe("OUTLINE");
+      });
+      await act(async () => {
+        const result = await view.result.current.refetch();
+        expect(result.isSuccess).toBe(true);
+      });
+      await waitFor(() => {
+        expect(view.result.current.isSuccess).toBe(true);
+        expect(view.result.current.project?.status).toBe("OUTLINE");
+      });
+      pending.resolve(success(project));
+      await failed;
+      expect(client.getQueryData(qk.projectReconciliation(projectId))).toBeNull();
+      expect(client.getQueryData(qk.project(projectId))).toMatchObject({ status: "OUTLINE" });
+    } finally {
+      signal.abort();
+      pending.resolve(success(project));
+      await failed;
+      view.unmount();
+    }
   });
 
   it("较早的项目刷新结果不能清除在途时新产生的未确认标志", async () => {
@@ -2109,7 +2308,7 @@ describe("Director turn 真实 transport 与历史缓存", () => {
     const fetch = vi
       .fn()
       .mockReturnValueOnce(pending.promise)
-      .mockResolvedValue(success({ ...project, status: "OUTLINE" }));
+      .mockImplementation(() => Promise.resolve(success({ ...project, status: "OUTLINE" })));
     vi.stubGlobal("fetch", fetch);
     const wrapper = ({ children }: PropsWithChildren): ReactElement =>
       createElement(QueryClientProvider, { client }, children);
@@ -2288,7 +2487,7 @@ describe("Director turn 真实 transport 与历史缓存", () => {
       .mockResolvedValueOnce(
         Response.json({ error_code: "project.not_found", params: {}, ...meta }, { status: 404 })
       )
-      .mockResolvedValue(success({ ...project, status: "OUTLINE" }));
+      .mockImplementation(() => Promise.resolve(success({ ...project, status: "OUTLINE" })));
     vi.stubGlobal("fetch", fetch);
     const wrapper = ({ children }: PropsWithChildren): ReactElement =>
       createElement(QueryClientProvider, { client }, children);
@@ -2373,6 +2572,267 @@ describe("Director turn 真实 transport 与历史缓存", () => {
     await userEvent.setup().click(screen.getByRole("button", { name: "重新加载" }));
     await waitFor(() => expect(screen.getByText("业务内容")).toBeVisible());
     expect(client.getQueryData(qk.project(projectId))).toMatchObject({ status: "OUTLINE" });
+  });
+
+  it.each(["director.turn_superseded", "project.invalid_transition"] as const)(
+    "%s 触发的权威项目读取不被工作台卸载 Director 子视图中止",
+    async (code) => {
+      const projectRead = controlled<Response>();
+      let projectReads = 0;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((path: string, init: RequestInit) => {
+          if (path === "/api/auth/csrf") return Promise.resolve(success({ csrf_token: "csrf-token" }));
+          if (init.method === "POST")
+            return Promise.resolve(Response.json({ error_code: code, params: {}, ...meta }, { status: 409 }));
+          if (path.endsWith("?limit=50")) return Promise.resolve(pageResponse(empty));
+          projectReads++;
+          return projectRead.promise;
+        })
+      );
+      client.setQueryData(qk.project(projectId), inspirationProject);
+      const controller = createController();
+      function DirectorChild(): ReactElement {
+        useEffect(() => () => void controller.dispose(), []);
+        return createElement("button", { onClick: () => void controller.send("海边") }, "发送");
+      }
+      function Harness(): ReactElement {
+        const query = useProjectDetail(projectId);
+        return createElement(WorkspaceProjectBoundary, {
+          projectId,
+          pathname: `/projects/${projectId}/inspiration`,
+          sidebarCollapsed: false,
+          onToggleSidebar: () => undefined,
+          onBackToProjects: () => undefined,
+          query,
+          children: createElement(DirectorChild)
+        });
+      }
+      const wrapper = ({ children }: PropsWithChildren): ReactElement =>
+        createElement(QueryClientProvider, { client }, children);
+      render(createElement(Harness), { wrapper });
+      try {
+        await userEvent.setup().click(screen.getByRole("button", { name: "发送" }));
+        await waitFor(() => expect(screen.queryByRole("button", { name: "发送" })).not.toBeInTheDocument());
+        await waitFor(() => {
+          expect(projectReads).toBeGreaterThan(0);
+        });
+        projectRead.resolve(success({ ...inspirationProject, status: "OUTLINE" }));
+        await waitFor(() => {
+          expect(client.getQueryData(qk.project(projectId))).toMatchObject({ status: "OUTLINE" });
+        });
+        await waitFor(() =>
+          expect(
+            screen.getByText("大纲规划", { selector: "strong[data-project-status='OUTLINE']" })
+          ).toBeVisible()
+        );
+      } finally {
+        projectRead.resolve(success({ ...inspirationProject, status: "OUTLINE" }));
+      }
+    }
+  );
+
+  it("被交接的项目读取等待标志前的共享 GET，再由工作台发起新的权威读取", async () => {
+    const oldRead = controlled<Response>();
+    const directRead = controlled<Response>();
+    const recoveryRead = controlled<Response>();
+    const fetch = vi
+      .fn()
+      .mockReturnValueOnce(oldRead.promise)
+      .mockReturnValueOnce(directRead.promise)
+      .mockReturnValueOnce(recoveryRead.promise);
+    vi.stubGlobal("fetch", fetch);
+    client.setQueryData(qk.project(projectId), inspirationProject);
+    const wrapper = ({ children }: PropsWithChildren): ReactElement =>
+      createElement(QueryClientProvider, { client }, children);
+    const view = renderHook(() => useProjectDetail(projectId), { wrapper });
+    const prior = view.result.current.refetch();
+    const abort = new AbortController();
+    let direct: Promise<void> | undefined;
+    try {
+      await waitFor(() => {
+        expect(fetch).toHaveBeenCalledTimes(1);
+      });
+      direct = createDirectorTurnPorts(client, projectId).readProject?.({ signal: abort.signal, traceId });
+      void direct?.catch(() => undefined);
+      await waitFor(() => {
+        expect(fetch).toHaveBeenCalledTimes(2);
+      });
+      act(() => {
+        abort.abort();
+      });
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(view.result.current.project).toBeNull();
+      await act(async () => {
+        oldRead.resolve(success(inspirationProject));
+        await prior;
+      });
+      await waitFor(() => {
+        expect(fetch).toHaveBeenCalledTimes(3);
+      });
+      expect(view.result.current.project).toBeNull();
+      await act(async () => {
+        recoveryRead.resolve(success({ ...inspirationProject, status: "OUTLINE" }));
+        await Promise.resolve();
+      });
+      await waitFor(() => {
+        expect(view.result.current.project?.status).toBe("OUTLINE");
+      });
+      directRead.resolve(success(inspirationProject));
+      await expect(direct).rejects.toThrow();
+      expect(client.getQueryData(qk.project(projectId))).toMatchObject({ status: "OUTLINE" });
+    } finally {
+      abort.abort();
+      oldRead.resolve(success(inspirationProject));
+      directRead.resolve(success(inspirationProject));
+      recoveryRead.resolve(success({ ...inspirationProject, status: "OUTLINE" }));
+      view.unmount();
+    }
+  });
+
+  it("交接后的项目读取返回 404 时保留真实错误，不循环重试或发布旧阶段", async () => {
+    const directRead = controlled<Response>();
+    const fetch = vi
+      .fn()
+      .mockReturnValueOnce(directRead.promise)
+      .mockResolvedValue(
+        Response.json({ error_code: "project.not_found", params: {}, ...meta }, { status: 404 })
+      );
+    vi.stubGlobal("fetch", fetch);
+    client.setQueryData(qk.project(projectId), inspirationProject);
+    const wrapper = ({ children }: PropsWithChildren): ReactElement =>
+      createElement(QueryClientProvider, { client }, children);
+    const view = renderHook(() => useProjectDetail(projectId), { wrapper });
+    const abort = new AbortController();
+    const direct = createDirectorTurnPorts(client, projectId).readProject?.({
+      signal: abort.signal,
+      traceId
+    });
+    void direct?.catch(() => undefined);
+    try {
+      await waitFor(() => {
+        expect(fetch).toHaveBeenCalledTimes(1);
+      });
+      act(() => {
+        abort.abort();
+      });
+      await waitFor(() => {
+        expect(view.result.current.error).toMatchObject({ errorCode: "project.not_found" });
+      });
+      expect(view.result.current.project).toBeNull();
+      expect(fetch).toHaveBeenCalledTimes(2);
+      directRead.resolve(success(inspirationProject));
+      await expect(direct).rejects.toThrow();
+      expect(fetch).toHaveBeenCalledTimes(2);
+    } finally {
+      abort.abort();
+      directRead.resolve(success(inspirationProject));
+      view.unmount();
+    }
+  });
+
+  it("手动刷新接管在途的自动项目读取时，旧取消不能重新标记已启动的新读", async () => {
+    const directRead = controlled<Response>();
+    const automaticRead = controlled<Response>();
+    const manualRead = controlled<Response>();
+    const signals: AbortSignal[] = [];
+    const fetch = vi.fn((_path: string, init: RequestInit) => {
+      if (init.signal) signals.push(init.signal);
+      if (signals.length === 1) return directRead.promise;
+      if (signals.length === 2) return automaticRead.promise;
+      return manualRead.promise;
+    });
+    vi.stubGlobal("fetch", fetch);
+    client.setQueryData(qk.project(projectId), inspirationProject);
+    const wrapper = ({ children }: PropsWithChildren): ReactElement =>
+      createElement(QueryClientProvider, { client }, children);
+    const view = renderHook(() => useProjectDetail(projectId), { wrapper });
+    const abort = new AbortController();
+    const direct = createDirectorTurnPorts(client, projectId).readProject?.({
+      signal: abort.signal,
+      traceId
+    });
+    void direct?.catch(() => undefined);
+    try {
+      await waitFor(() => {
+        expect(signals).toHaveLength(1);
+      });
+      act(() => {
+        abort.abort();
+      });
+      await waitFor(() => {
+        expect(signals).toHaveLength(2);
+      });
+      const manual = view.result.current.refetch();
+      await waitFor(() => {
+        expect(signals).toHaveLength(3);
+      });
+      expect(signals[1]?.aborted).toBe(true);
+      await act(async () => {
+        manualRead.resolve(success({ ...inspirationProject, status: "OUTLINE" }));
+        await manual;
+      });
+      await waitFor(() => {
+        expect(view.result.current.project?.status).toBe("OUTLINE");
+      });
+      expect(client.getQueryData(qk.projectReconciliation(projectId))).toBeNull();
+      directRead.resolve(success(inspirationProject));
+      automaticRead.resolve(success(inspirationProject));
+      await expect(direct).rejects.toThrow();
+      expect(client.getQueryData(qk.project(projectId))).toMatchObject({ status: "OUTLINE" });
+    } finally {
+      abort.abort();
+      directRead.resolve(success(inspirationProject));
+      automaticRead.resolve(success(inspirationProject));
+      manualRead.resolve(success({ ...inspirationProject, status: "OUTLINE" }));
+      view.unmount();
+    }
+  });
+
+  it("工作台离开时取消接手的项目读取，迟到结果不会恢复旧 session 中的阶段", async () => {
+    const directRead = controlled<Response>();
+    const recoveryRead = controlled<Response>();
+    const signals: AbortSignal[] = [];
+    const fetch = vi.fn((_path: string, init: RequestInit) => {
+      if (init.signal) signals.push(init.signal);
+      return signals.length === 1 ? directRead.promise : recoveryRead.promise;
+    });
+    vi.stubGlobal("fetch", fetch);
+    client.setQueryData(qk.project(projectId), inspirationProject);
+    const wrapper = ({ children }: PropsWithChildren): ReactElement =>
+      createElement(QueryClientProvider, { client }, children);
+    const view = renderHook(() => useProjectDetail(projectId), { wrapper });
+    const abort = new AbortController();
+    const direct = createDirectorTurnPorts(client, projectId).readProject?.({
+      signal: abort.signal,
+      traceId
+    });
+    void direct?.catch(() => undefined);
+    try {
+      await waitFor(() => {
+        expect(signals).toHaveLength(1);
+      });
+      act(() => {
+        abort.abort();
+      });
+      await waitFor(() => {
+        expect(signals).toHaveLength(2);
+      });
+      view.unmount();
+      expect(signals[1]?.aborted).toBe(true);
+      directRead.resolve(success(inspirationProject));
+      recoveryRead.resolve(success({ ...inspirationProject, status: "OUTLINE" }));
+      await expect(direct).rejects.toThrow();
+      await Promise.resolve();
+      expect(client.getQueryData(qk.project(projectId))).toMatchObject({ status: "INSPIRATION" });
+      expect(client.getQueryData(qk.projectReconciliation(projectId))).toBeTruthy();
+      expect(fetch).toHaveBeenCalledTimes(2);
+    } finally {
+      abort.abort();
+      directRead.resolve(success(inspirationProject));
+      recoveryRead.resolve(success({ ...inspirationProject, status: "OUTLINE" }));
+      view.unmount();
+    }
   });
 
   it("离线时立即执行并可见失败；卸载后重连不补发旧操作", async () => {
@@ -2624,6 +3084,75 @@ describe("Director turn 真实 transport 与历史缓存", () => {
     expect(calls).toHaveLength(2);
     expect(retired.getQueryData(qk.directorMessages(projectId))).toBeUndefined();
     owner.getSnapshot().client.clear();
+  });
+
+  it("session 轮换会中止所选旧 key 的重放，迟到回包不能恢复任何旧身份", async () => {
+    const owner = createSessionQueryClientOwner(() => createAppQueryClient("browser"));
+    const retired = owner.getSnapshot().client;
+    const firstPost = controlled<Response>();
+    const replayPost = controlled<Response>();
+    const writes: RequestInit[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((path: string, init: RequestInit) => {
+        if (path === "/api/auth/csrf") return Promise.resolve(success({ csrf_token: "csrf-token" }));
+        if (init.method !== "POST") return Promise.resolve(pageResponse(empty));
+        writes.push(init);
+        if (writes.length === 1) return firstPost.promise;
+        if (writes.length === 2)
+          return Promise.resolve(
+            Response.json(
+              { error_code: "director.message_id_conflict", params: {}, ...meta },
+              { status: 409 }
+            )
+          );
+        return replayPost.promise;
+      })
+    );
+    const first = createDirectorTurnController({
+      ports: createDirectorTurnPorts(retired, projectId),
+      createMessageId: () => user.id,
+      createKey: () => parseIdempotencyKey(`director.message.create:${id(100)}`),
+      createTraceId: () => traceId
+    });
+    controllers.push(first);
+    const sending = first.send("海边");
+    try {
+      await waitFor(() => {
+        expect(writes).toHaveLength(1);
+      });
+      await first.dispose();
+      await sending;
+      const resumed = createDirectorTurnController({
+        ports: createDirectorTurnPorts(retired, projectId),
+        createMessageId: () => id(3),
+        createKey: () => parseIdempotencyKey(`director.message.create:${id(101)}`),
+        createTraceId: () => traceId
+      });
+      controllers.push(resumed);
+      await resumed.startNewTurn("新消息");
+      const oldKey = resumed.getSnapshot().retainedTurns[0]?.turn.intent.key;
+      if (!oldKey) throw new Error("旧 turn 身份缺失");
+      await resumed.continueReconciliation(oldKey);
+      await waitFor(() => {
+        expect(writes).toHaveLength(3);
+      });
+      const next = owner.rotateSession().client;
+      expect(writes[2]?.signal?.aborted).toBe(true);
+      expect(resumed.getSnapshot().turn).toBeNull();
+      replayPost.resolve(success(syncResponse));
+      firstPost.resolve(success(syncResponse));
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(retired.getQueryData(qk.directorPendingTurn(projectId))).toBeUndefined();
+      expect(retired.getQueryData(qk.directorMessages(projectId))).toBeUndefined();
+      expect(next.getQueryData(qk.directorPendingTurn(projectId))).toBeUndefined();
+      expect(writes).toHaveLength(3);
+      next.clear();
+    } finally {
+      firstPost.resolve(success(syncResponse));
+      replayPost.resolve(success(syncResponse));
+    }
   });
 
   it("session 轮换中止项目对账后，迟到响应不能重建旧 session 的未确认标志", async () => {
