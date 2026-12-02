@@ -13,7 +13,12 @@ import {
 } from "@narrative-maestro/shared";
 import { z } from "zod";
 
-import { defineEndpoint, requestJson, type OperationIdentity, type PageMeta } from "../../api/client.ts";
+import { defineEndpoint, requestJson, type OperationIdentity } from "../../api/client.ts";
+import {
+  CursorPageContractError,
+  validateCursorPageMeta,
+  type CursorPageFailure
+} from "../../api/cursor-page.ts";
 import {
   PROJECT_LIST_PAGE_SIZE,
   type ProjectListPageRequest,
@@ -61,21 +66,10 @@ export const projectCreateEndpoint = defineEndpoint({
   policy: { csrf: "required", idempotency: "required", response: "json" }
 });
 
-export type ProjectListPageContractFailure =
-  | "missing_page_meta"
-  | "page_cursor_mismatch"
-  | "page_limit_mismatch"
-  | "page_has_more_mismatch"
-  | "invalid_next_cursor";
+export type ProjectListPageContractFailure = CursorPageFailure;
 
-export class ProjectListPageContractError extends Error {
+export class ProjectListPageContractError extends CursorPageContractError {
   override readonly name = "ProjectListPageContractError";
-  readonly reason: ProjectListPageContractFailure;
-
-  constructor(reason: ProjectListPageContractFailure, message: string) {
-    super(message);
-    this.reason = reason;
-  }
 }
 
 export type ProjectListItem = Readonly<ProjectSummary>;
@@ -86,53 +80,6 @@ export interface ProjectListPage {
   readonly next_cursor: string | null;
 }
 
-function pageContractError(
-  reason: ProjectListPageContractFailure,
-  message: string
-): ProjectListPageContractError {
-  return new ProjectListPageContractError(reason, message);
-}
-
-function validatePageMeta(
-  page: PageMeta | undefined,
-  request: ProjectListPageRequest,
-  itemCount: number
-): PageMeta {
-  if (page === undefined) {
-    throw pageContractError("missing_page_meta", "Project list 成功响应必须携带 page 元数据");
-  }
-
-  const expectedCursor = request.cursor ?? null;
-  if (page.cursor !== expectedCursor) {
-    throw pageContractError(
-      "page_cursor_mismatch",
-      "Project list page.cursor 必须等于本页请求使用的 opaque cursor"
-    );
-  }
-  if (page.limit !== PROJECT_LIST_PAGE_SIZE) {
-    throw pageContractError(
-      "page_limit_mismatch",
-      `Project list page.limit 必须固定为 ${PROJECT_LIST_PAGE_SIZE}`
-    );
-  }
-  if (page.has_more !== (page.next_cursor !== null)) {
-    throw pageContractError(
-      "page_has_more_mismatch",
-      "Project list has_more 必须与 next_cursor 是否存在一致"
-    );
-  }
-  if (
-    page.next_cursor !== null &&
-    (page.next_cursor.length === 0 || page.next_cursor === page.cursor || itemCount === 0)
-  ) {
-    throw pageContractError(
-      "invalid_next_cursor",
-      "Project list 非终页必须携带可推进且不自循环的 opaque next_cursor"
-    );
-  }
-  return page;
-}
-
 export async function fetchProjectListPage(
   request: ProjectListPageRequest,
   context: QueryOperationContext
@@ -141,7 +88,12 @@ export async function fetchProjectListPage(
     input: request,
     context
   });
-  const page = validatePageMeta(response.page, request, response.data.length);
+  const page = validateCursorPageMeta(
+    response.page,
+    request,
+    response.data.length,
+    ProjectListPageContractError
+  );
   return Object.freeze({
     items: Object.freeze(response.data.map((project) => Object.freeze(project))),
     cursor: page.cursor,

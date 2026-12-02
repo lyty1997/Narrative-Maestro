@@ -432,6 +432,21 @@ function createUpstreamFixture(state: FixtureState): Server {
       });
       return;
     }
+    if (request.method === "POST" && path === `/api/v1/projects/${PROJECT_ID}/director/messages`) {
+      response.writeHead(503, {
+        "content-type": "application/json",
+        "x-director-idempotency-status": "failed_final"
+      });
+      response.end(
+        JSON.stringify({
+          error_code: "llm.gateway_circuit_tripped",
+          params: {},
+          request_id: REQUEST_ID,
+          trace_id: TRACE_ID
+        })
+      );
+      return;
+    }
     if (request.method === "GET" && path === "/api/v1/error") {
       response.writeHead(409, { "content-type": "application/json" });
       response.end(
@@ -1059,6 +1074,15 @@ describe("Next.js real rewrite", () => {
         trace_id: TRACE_ID
       });
 
+      const directorReplay = await fetch(`${webOrigin}/api/v1/projects/${PROJECT_ID}/director/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "idempotency-key": IDEMPOTENCY_KEY },
+        body: "{}"
+      });
+      expect(directorReplay.status).toBe(503);
+      expect(directorReplay.headers.get("X-Director-Idempotency-Status")).toBe("failed_final");
+      expect(await directorReplay.json()).toMatchObject({ error_code: "llm.gateway_circuit_tripped" });
+
       const writerAbort = new AbortController();
       const writerResponse = await fetch(`${webOrigin}/api/v1/writer`, {
         method: "POST",
@@ -1155,8 +1179,9 @@ describe("Next.js real rewrite", () => {
       expect(workspaceAnchorResponse.status).toBe(200);
       const workspaceAnchorHtml = await workspaceAnchorResponse.text();
       expect(workspaceAnchorHtml).toContain("正在验证登录状态");
-      expect(workspaceAnchorHtml).toContain("data-workspace-module-mount");
-      expect(workspaceAnchorHtml).toContain("workspace-inspiration-title");
+      expect(workspaceAnchorHtml).toContain("InspirationChat");
+      expect(workspaceAnchorHtml).not.toContain("workspace-inspiration-title");
+      expect(workspaceAnchorHtml).not.toContain("把灵感聊成故事");
       const invalidWorkspaceResponse = await fetch(`${next.origin}/projects/not-a-uuid`, {
         redirect: "manual"
       });

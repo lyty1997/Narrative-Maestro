@@ -4,14 +4,22 @@
  * 文件摘要：集中配置 M1 QueryClient 的 stale/gc/retry policy，拒绝未登记或 prefix-only 查询 key。
  */
 
-import { QueryClient, type QueryKey } from "@tanstack/react-query";
+import {
+  notifyManager,
+  QueryClient,
+  type CancelOptions,
+  type QueryFilters,
+  type QueryKey
+} from "@tanstack/react-query";
 
+import { cancelQueryBatch } from "./queued-query-requests.ts";
 import { ApiPreResponseNetworkError } from "./transport-errors.ts";
 
 export const QUERY_STALE_TIME_MS = {
   authMe: 60_000,
   projectList: 30_000,
   projectDetail: 15_000,
+  localEvidence: Number.POSITIVE_INFINITY,
   directorMessages: 10_000,
   outlineTree: 15_000,
   ruleList: 15_000,
@@ -52,6 +60,13 @@ export function staleTimeForQueryKey(queryKey: QueryKey): number {
   if (queryKey.length === 3 && queryKey[0] === "projects" && queryKey[1] === "detail") {
     return QUERY_STALE_TIME_MS.projectDetail;
   }
+  if (
+    queryKey.length === 3 &&
+    ((queryKey[0] === "projects" && queryKey[1] === "reconciliation") ||
+      (queryKey[0] === "director" &&
+        (queryKey[1] === "message-evidence" || queryKey[1] === "input" || queryKey[1] === "pending-turn")))
+  )
+    return QUERY_STALE_TIME_MS.localEvidence;
   if (queryKey.length === 3 && queryKey[0] === "director" && queryKey[1] === "messages") {
     return QUERY_STALE_TIME_MS.directorMessages;
   }
@@ -108,8 +123,22 @@ function currentQueryClientRuntime(): QueryClientRuntime {
   return typeof window === "undefined" ? "server" : "browser";
 }
 
+class AppQueryClient extends QueryClient {
+  override async cancelQueries<TKey extends QueryKey = QueryKey>(
+    filters?: QueryFilters<TKey>,
+    options?: CancelOptions
+  ): Promise<void> {
+    const cancelOptions = { revert: true, ...options };
+    const cache = this.getQueryCache();
+    const cancellations = notifyManager.batch(() =>
+      cancelQueryBatch(cache, cache.findAll(filters), cancelOptions)
+    );
+    await Promise.allSettled(cancellations);
+  }
+}
+
 export function createAppQueryClient(runtime = currentQueryClientRuntime()): QueryClient {
-  return new QueryClient({
+  return new AppQueryClient({
     defaultOptions: {
       queries: {
         staleTime: (query) => staleTimeForQueryKey(query.queryKey),

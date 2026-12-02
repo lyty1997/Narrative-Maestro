@@ -8,6 +8,8 @@ import {
   CONFLICT_ERROR_CODES,
   CONTENT_SAFETY_ERROR_CODES,
   ContentSafetyBlockedFailureBodySchema,
+  DIRECTOR_FINAL_REPLAY_HEADER,
+  DIRECTOR_FINAL_REPLAY_VALUE,
   ErrorCodeSchema,
   SseFramingLimitsSchema,
   UuidSchema,
@@ -99,6 +101,8 @@ type ContextFor<TPolicy extends IdempotencyPolicy> = TPolicy extends "required"
 export interface EndpointRequestOptions<TRequestSchema extends z.ZodType, TPolicy extends IdempotencyPolicy> {
   readonly input: z.input<TRequestSchema>;
   readonly context: ContextFor<TPolicy>;
+  /** 操作所有者可在每次实际发请求前再次检查生命周期。 */
+  readonly assertActive?: () => void;
 }
 
 export interface ResponseMeta {
@@ -161,6 +165,8 @@ export class ApiError extends Error {
   readonly current?: unknown;
   readonly blockedTerms?: readonly ContentSafetyBlockedTerm[];
   readonly blockedTermsTruncated?: boolean;
+  /** 仅从当前 Director 消息 POST 的有效错误响应读取的持久终态证明。 */
+  readonly directorFinalReplay?: true;
 
   constructor(
     response: Readonly<{
@@ -172,6 +178,7 @@ export class ApiError extends Error {
       current?: unknown;
       blockedTerms?: readonly ContentSafetyBlockedTerm[];
       blockedTermsTruncated?: boolean;
+      directorFinalReplay?: true;
     }>
   ) {
     super(`API request failed (${response.errorCode})`);
@@ -189,6 +196,7 @@ export class ApiError extends Error {
     if (response.blockedTermsTruncated !== undefined) {
       this.blockedTermsTruncated = response.blockedTermsTruncated;
     }
+    if (response.directorFinalReplay === true) this.directorFinalReplay = true;
   }
 }
 
@@ -329,6 +337,7 @@ interface PreparedRequest {
   readonly bodyText: string | undefined;
   readonly context: PreparedContext;
   readonly policy: EndpointPolicy;
+  readonly assertActive: (() => void) | undefined;
 }
 
 function prepareContext(rawContext: unknown, policy: IdempotencyPolicy): PreparedContext {
@@ -467,13 +476,18 @@ function prepareRequest<TRequestSchema extends z.ZodType, TPolicy extends Endpoi
   assertPathPolicy(endpoint.method, pathname, endpoint.policy);
 
   const rawContext: unknown = options.context;
+  const assertActive = options.assertActive;
+  if (assertActive !== undefined && typeof assertActive !== "function") {
+    throw contractError("invalid_request_context", "assertActive 必须是函数");
+  }
   return {
     method: endpoint.method,
     path,
     pathname,
     bodyText: serializeBody(body),
     context: prepareContext(rawContext, endpoint.policy.idempotency),
-    policy: endpoint.policy
+    policy: endpoint.policy,
+    assertActive
   };
 }
 
@@ -498,6 +512,7 @@ async function fetchOnce(
   csrfToken?: string,
   signal: AbortSignal | undefined = prepared.context.signal
 ): Promise<Response> {
+  prepared.assertActive?.();
   const init: RequestInit = {
     method: prepared.method,
     credentials: "include",
@@ -589,7 +604,7 @@ function isContentSafetyErrorCode(errorCode: ErrorCode): boolean {
   return CONTENT_SAFETY_ERROR_CODES.some((candidate) => candidate === errorCode);
 }
 
-async function apiErrorFromResponse(response: Response): Promise<ApiError> {
+async function apiErrorFromResponse(response: Response, directorMessageResponse = false): Promise<ApiError> {
   const rawBody = await readJsonBody(response);
   const parsed = ERROR_ENVELOPE_SCHEMA.safeParse(rawBody);
   if (!parsed.success) {
@@ -637,8 +652,21 @@ async function apiErrorFromResponse(response: Response): Promise<ApiError> {
     traceId: body.trace_id,
     ...(hasCurrent ? { current: body.current } : {}),
     ...(blockedTerms === undefined ? {} : { blockedTerms }),
-    ...(blockedTermsTruncated === undefined ? {} : { blockedTermsTruncated })
+    ...(blockedTermsTruncated === undefined ? {} : { blockedTermsTruncated }),
+    ...(directorMessageResponse &&
+    response.headers.get(DIRECTOR_FINAL_REPLAY_HEADER) === DIRECTOR_FINAL_REPLAY_VALUE
+      ? { directorFinalReplay: true as const }
+      : {})
   });
+}
+
+/** token 读取或其他 endpoint 的错误绝不能结算 Director 消息 key。 */
+function isDirectorMessageResponse(prepared: PreparedRequest): boolean {
+  return (
+    prepared.method === "POST" &&
+    /^\/api\/v1\/projects\/[^/]+\/director\/messages$/u.test(prepared.pathname) &&
+    prepared.context.idempotencyKey?.startsWith("director.message.create:") === true
+  );
 }
 
 async function parseSuccessEnvelope<TResponseSchema extends z.ZodType>(
@@ -841,6 +869,7 @@ async function requestWithPolicy(prepared: PreparedRequest): Promise<PolicyRespo
 
   const epochCoordinator = getDefaultAuthEpochCoordinator();
   await epochCoordinator.start();
+  prepared.assertActive?.();
   const epoch = epochCoordinator.captureLease();
 
   if (prepared.policy.csrf === "none") {
@@ -875,13 +904,14 @@ async function requestWithPolicy(prepared: PreparedRequest): Promise<PolicyRespo
     return { response: firstResponse, sessionEpoch: epoch, epochCoordinator };
   }
   const firstError = await consumeResponseWithinSessionEpoch(firstResponse, epochCoordinator, epoch, () =>
-    apiErrorFromResponse(firstResponse)
+    apiErrorFromResponse(firstResponse, isDirectorMessageResponse(prepared))
   );
   if (firstError.errorCode !== "auth.csrf_invalid") {
     throw firstError;
   }
 
   // 唯一透明 replay：只换 CSRF token；prepared 中的 path/body/trace/key 已在首次 fetch 前冻结。
+  prepared.assertActive?.();
   invalidateCsrfToken(epoch, firstToken);
   const secondToken = await getOrLoadCsrfToken(
     epoch,
@@ -896,7 +926,7 @@ async function requestWithPolicy(prepared: PreparedRequest): Promise<PolicyRespo
   );
   if (!secondResponse.ok) {
     throw await consumeResponseWithinSessionEpoch(secondResponse, epochCoordinator, epoch, () =>
-      apiErrorFromResponse(secondResponse)
+      apiErrorFromResponse(secondResponse, isDirectorMessageResponse(prepared))
     );
   }
   return { response: secondResponse, sessionEpoch: epoch, epochCoordinator };

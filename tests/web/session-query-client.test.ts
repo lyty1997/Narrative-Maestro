@@ -17,7 +17,8 @@ import { qk } from "../../apps/web/src/api/query-keys.ts";
 import { createAppQueryClient } from "../../apps/web/src/api/query-policy.ts";
 import {
   SessionQueryClientContractError,
-  createSessionQueryClientOwner
+  createSessionQueryClientOwner,
+  subscribeSessionQueryClientRetirement
 } from "../../apps/web/src/api/session-query-client.ts";
 
 const PROJECT_ID = "018f0000-0000-7000-8000-000000000021";
@@ -38,6 +39,25 @@ function deferred<T>(): Deferred<T> {
 }
 
 describe("session QueryClient ownership", () => {
+  it("退休通知失败仍清空旧缓存并通知新 session，最后显式报告失败", () => {
+    const owner = createSessionQueryClientOwner(() => createAppQueryClient("browser"));
+    const oldClient = owner.getSnapshot().client;
+    oldClient.setQueryData(PROJECT_KEY, { title: "旧账号" });
+    const after = vi.fn();
+    const observer = vi.fn();
+    subscribeSessionQueryClientRetirement(oldClient, () => {
+      throw new Error("退订失败");
+    });
+    subscribeSessionQueryClientRetirement(oldClient, after);
+    owner.subscribe(observer);
+    expect(() => owner.rotateSession()).toThrow(AggregateError);
+    expect(oldClient.getQueryData(PROJECT_KEY)).toBeUndefined();
+    expect(owner.getSnapshot().generation).toBe(1);
+    expect(after).toHaveBeenCalledTimes(1);
+    expect(observer).toHaveBeenCalledTimes(1);
+    owner.getSnapshot().client.clear();
+  });
+
   it("轮换 identity 并以 generation key remount，活跃 observer 不再展示旧正文", () => {
     const owner = createSessionQueryClientOwner(() => createAppQueryClient("browser"));
     const retiredClient = owner.getSnapshot().client;
@@ -119,5 +139,20 @@ describe("session QueryClient ownership", () => {
     expect(owner.getSnapshot()).toEqual({ generation: 0, client });
     expect(factory).toHaveBeenCalledTimes(2);
     client.clear();
+  });
+
+  it("轮换与新 owner 均拒绝先前会话的退休 client", () => {
+    const first = createAppQueryClient("browser");
+    const second = createAppQueryClient("browser");
+    const factory = vi
+      .fn(() => first)
+      .mockReturnValueOnce(first)
+      .mockReturnValueOnce(second);
+    const owner = createSessionQueryClientOwner(factory);
+    owner.rotateSession();
+    expect(() => owner.rotateSession()).toThrow(SessionQueryClientContractError);
+    expect(() => createSessionQueryClientOwner(() => first)).toThrow(SessionQueryClientContractError);
+    expect(owner.getSnapshot()).toEqual({ generation: 1, client: second });
+    second.clear();
   });
 });

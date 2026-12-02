@@ -5515,3 +5515,232 @@ PR #315 的文档提交在原锁文件上触发 5 项 Critical 与 19 项 High�
 在根目录 [`AGENTS.md`](../../AGENTS.md) 明写五项工程方法及其执行要求。开始设计或实现前先联网查证，消融固定其余条件后与基线比较，对抗审查用反例和失败路径检验关键假设。
 
 `pnpm check:docs` 和 `git diff --check` 通过。核对了五项方法、设计确认条件与导航目标。
+
+### 2026-11-30 | #217 Director 主会话历史分页与配对
+
+在现有 `qk.directorMessages(projectId)` 上实现[分页查询](../../apps/web/src/features/director/use-director-history.ts)。每页固定 50 条，[GET](../../apps/web/src/features/director/api.ts) 携带上一页返回的游标，校验消息结构与分页回显后写入项目缓存。#218 可直接消费[只读历史索引](../../apps/web/src/features/director/history.ts)的 `messages`、`messageById` 和 `replyTarget`。相同 ID 的完整消息只保留一次，展示顺序为 `(sequence ASC, id ASC)`。回复先到时保留目标 ID，旧页到达后校验目标角色与任务再配对。字段冲突、错误目标或末页孤立回复均暴露完整性错误。
+
+[查询与投影测试](../../tests/web/director-history.test.ts)覆盖首批 50 条、旧页重叠一条并补齐一条，最终依序得到 51 个唯一 ID。非法游标、跨列表游标和响应回显错误均保留已有页，刷新后可沿新游标恢复。仅在 Vitest 加载源码时移除 `task_id` 校验，错任务反例由绿转红。
+
+[滚动容器](../../apps/web/src/features/director/history-viewport.tsx)在 DOM 更新前记录首个可见消息及偏移。[锚点测试](../../tests/web/director-history-viewport.test.ts)覆盖前插、同时尾部追加及切换项目。独立 Chrome fixture 前插 90 px 并在尾部追加 117 px，原生滚动锚定开启和关闭两组均保持原消息偏移 −13 px。聊天页面集成归 #220。
+
+本地 Node 24.18.0 下，两份 Director 定向测试共 21 项通过。`pnpm verify` 通过，998 项通过、1 项按配置跳过；`pnpm --filter @narrative-maestro/web build` 通过。目标分支 CI 待提交推送后验证。
+
+### 2026-11-30 | #217 历史分页评审复核
+
+针对 TanStack Query 5.102.8，用真实 QueryClient 和受控 GET 复现了四项评审反馈。原实现的六个新增用例失败，覆盖同轮调用与刷新状态已渲染两种翻页丢失、旧回调跨项目、卸载后重建缓存、回环页写入缓存，以及旧投影错误遮住新的 404。[查询回归测试](../../tests/web/director-history.test.ts)
+
+刷新和翻页按当前在途请求的方向调度。重复翻页共享同一个 Promise，刷新成功后读取最新游标。项目切换时，订阅 observer 在 effect 中更新 key，布局阶段已经可能触发下一次操作。命令绑定创建时的 client、项目和挂载周期，每次等待结束后重新核对归属。分页 GET 在写缓存前校验本次游标链。投影完整性单独记录，出现 404 时消费者可取得原始请求错误。[查询实现](../../apps/web/src/features/director/use-director-history.ts) · [游标与消息校验](../../apps/web/src/features/director/history.ts)
+
+本轮新增 16 项回归用例，包括在途翻页被后台刷新接管后沿新游标补页、显式取消后零续发，以及会话轮换时旧客户端保持清空。Node 24.18.0 下，Director 历史与锚点、项目列表及查询键四份定向测试共 52 项通过。`pnpm verify` 通过，1014 项通过，手动启用的 DeepSeek smoke 跳过 1 项。Web 生产构建通过。远端 CI 待提交推送后验证。
+
+### 2026-11-30 | #217 历史查询命令的生命周期
+
+以真实 QueryClient 和受控 GET 复核第二轮评审。原有四份定向测试共 62 项通过，新增的五个复现用例在原实现上全部失败。一次启用 effect 发出三次刷新，第二次失效刷新提交后漏取新游标，子组件布局阶段调用新项目的两种命令都没有发出 GET，显式取消翻页后又发出一次首页 GET。[查询回归测试](../../tests/web/director-history.test.ts)
+
+同一客户端和项目共用稳定命令引用，子组件在布局阶段发起的命令等待本次挂载。命令在调用时记录正在等待的实际请求和方向。替代刷新成功后才按新游标补页，显式取消时结束等待。交叉用例覆盖连续接管、手动更新缓存、StrictMode 重挂、布局阶段取消，以及缓存同步通知中加入新的刷新。[查询实现](../../apps/web/src/features/director/use-director-history.ts)
+
+本轮新增 13 项回归。Node 24.18.0 下，四份定向测试按默认顺序和随机种子 217 各跑一次，两次均为 75 项通过。`pnpm verify` 通过，1027 项通过，1 项外部模型测试按配置跳过。Web 生产构建通过。改动位于本地工作树，远端 CI 待提交后验证。
+
+### 2026-11-30 | #217 排队翻页取消、离线订阅与回复唯一性
+
+将 21 个新增用例和原有测试用在 `514bff7` 的实现上，两份 Director 测试共 71 项，其中 14 项失败。真实 QueryClient 和受控 GET 显示，旧实现会在显式取消后沿独立刷新的游标补页，也会因旧投影无下一页而漏掉刷新刚产生的游标。最后一个订阅离开后，离线请求仍在重连时向旧项目发出 GET。两个不同回复引用同一 user 时，旧索引接受了这两条记录。[回归用例](../../tests/web/director-history.test.ts)
+
+同项目的命令现在按缓存条目的网络提交或失败推进。应用 QueryClient 在显式取消命中条目时同步结束排队命令。在 fetch 通知与底层取消器就绪之间收到的取消，会在实际 GET 或离线暂停时生效。回归覆盖回滚通知中重新排队、网络已空闲但翻页尚未启动，以及取消只命中其他项目的对照。离线查询按实际订阅数释放，覆盖 fetch 同步通知内切项目和另一订阅稍后卸载两种时序。消息索引在按 ID 去重后校验回复目标唯一性，目标 user 仍在更早页时也能识别争用。[查询策略](../../apps/web/src/api/query-policy.ts) · [历史查询](../../apps/web/src/features/director/use-director-history.ts) · [消息索引](../../apps/web/src/features/director/history.ts)
+
+Node 24.18.0 下，Director、项目列表、查询键与查询策略五份定向测试以随机种子 217 运行，105 项全部通过。本地 `pnpm verify` 通过，1048 项通过，1 项外部模型测试按配置跳过。Web 生产构建通过。
+
+### 2026-12-01 | #217 查询启动、取消归属与任务消息唯一性
+
+用上一轮工作树的三个实现文件和原版 query-core 5.102.8 运行本轮两份 Director 测试，91 项中有 18 项失败。受控 GET 复现了六条评审意见。额外交叉验证发现，在 observer 收到启动通知时取消并同栈重开，旧游标 GET 可以覆盖新首页。断网清除缓存时，外层命令已完成，底层请求仍挂起。[历史回归用例](../../tests/web/director-history.test.ts)
+
+锁版本补丁先安装本次 retryer 再通知订阅者，已取消的请求直接结算；被接管的旧请求不能再把取消错误写入新请求状态。应用层保留显式取消时已登记的命令集合，每条命令等待自己取得的请求 Promise 并记录其方向。后台刷新、共享订阅、项目切换和会话轮换复用同一套请求身份。[依赖补丁](../../patches/@tanstack__query-core@5.102.8.patch) · [命令取消](../../apps/web/src/api/queued-query-requests.ts) · [历史查询](../../apps/web/src/features/director/use-director-history.ts)
+
+历史投影在跨页按 ID 去重后，校验同一任务中 user 与 Director 各最多一条。若该任务的 user 已知且与回复声明的目标 ID 不同，当前页就能确认完整性错误。合法重叠和仍可能由更早页补齐的回复保持原有行为。[历史索引](../../apps/web/src/features/director/history.ts)
+
+在两个空目录分别使用冻结锁文件离线安装，运行相同的最终应用代码和 91 项 Director 测试。原版依赖下 15 项失败，加上补丁后 91 项全部通过。另用 4 组取消与重开对照检查 modern / legacy 的 ESM 和 CommonJS 四个入口，16 项均通过。本地五份定向测试以种子 217 运行，125 项通过。`pnpm verify` 通过，1068 项通过、1 项可选外部模型测试跳过；Web 生产构建通过。
+
+### 2026-12-01 | #217 订阅交接、静默取消与退避后的缓存回收
+
+用同项目的两个真实 React 视图交接可复现命令丢失。新子组件已请求翻页，旧订阅退出却结束了它的等待。如果旧页正在传输，TanStack 还会在通知退订之前中止该 GET。命令现在由发起它的视图结算。交接期间，新视图登记对共享请求的使用，待显示数据的订阅接手后释放临时 observer。回归同时检查 GET 的游标、次数、信号和已提交页。[历史查询](../../apps/web/src/features/director/use-director-history.ts) · [命令取消](../../apps/web/src/api/queued-query-requests.ts)
+
+独立静默取消后，旧依赖会清除请求 Promise，但保留 `fetching` 或 `paused`。另一个反例中，离线前已取消的重试会在退避到期时重新发布 `paused`，使无订阅的缓存无法回收。补丁在当前请求结算时同步其加载状态，在重试进入暂停前检查它是否已经结算。验证覆盖保留数据与失效标志、后继请求仍在途、未取消的重试在重连后成功，以及经过 `gcTime` 后缓存条目实际消失。[锁版本补丁](../../patches/@tanstack__query-core@5.102.8.patch) · [回归用例](../../tests/web/director-history.test.ts) · [TanStack 取消选项](https://tanstack.com/query/latest/docs/framework/react/guides/query-cancellation#cancel-options)
+
+React 19 的 Activity 或 Suspense 可以保留同一个组件实例并重新连接布局。用同一个 memo 子树验证了隐藏时保存的命令不会跨到重新显示后的布局，当前子组件仍可在布局中请求翻页。另行验证了旧回调不会推迟缓存回收，StrictMode 重放也只提交一次有效分页。[React Activity](https://react.dev/reference/react/Activity) · [React Suspense](https://react.dev/reference/react/Suspense)
+
+固定随机种子 217 和同一组 122 项 Director 测试。本轮评审开始时的工作树有 23 项失败。只更新视图和命令代码，仍有 7 项失败。只更新依赖补丁，仍有 16 项失败。两处同时修复并用冻结锁文件离线安装后，122 项全部通过。缓存回收后恢复视图时，翻页沿首页返回的新游标推进。在条目创建或首屏启动通知中显式取消时，原命令均不续页。实际安装的 modern / legacy、ESM / CommonJS 四个依赖入口另有 28 项取消、重试和回收检查通过。包含项目列表、查询键与策略的五份定向测试 156 项全部通过，Web 生产构建通过。
+
+Node 24.18.0 下运行全仓 `pnpm verify` 通过，1099 项测试通过，1 项可选外部模型测试按配置跳过。
+
+### 2026-12-01 | #217 挂载刷新、命令结算、批量取消与回复顺序
+
+在提交 `0bf0524` 上用真实 QueryClient 和受控 GET 复现四项评审意见。挂载时，自身布局发起的翻页在冷缓存中提前结束，在过期缓存中直接用了旧游标。现在命令可在布局阶段登记和保活已有请求，空闲时等数据订阅完成挂载检查，再读取游标。冷缓存和过期缓存都先请求首页，新鲜缓存直接翻页。[历史查询](../../apps/web/src/features/director/use-director-history.ts) · [TanStack 挂载刷新策略](https://tanstack.com/query/latest/docs/framework/react/reference/useQuery)
+
+去重现在记录命令实际等待的请求，包括翻页所依赖的前置刷新。首个请求在成功或失败通知中触发后继请求时，两次调用分别等待各自的结果。无需发 GET 的末页命令在判定结束时立即退出队列，同一调用栈内的新翻页仍可等刷新打开新游标。[命令回归测试](../../tests/web/director-history.test.ts)
+
+前缀取消先固定所有匹配条目的命令和请求，再发布回滚。重入命令遇到本批即将取消的请求时，等旧请求退出后再执行。仅交换 A、B 的缓存插入顺序，原实现的 8 个用例通过 4 个；只固定批量快照时通过 7 个，补齐旧请求的等待后 8 个均通过。两种顺序都覆盖 B 空闲、共享翻页、刷新接管和嵌套取消。[批量取消实现](../../apps/web/src/api/queued-query-requests.ts)
+
+历史索引按 ID 找到目标用户消息后，校验回复的 `sequence` 严格大于目标。目标跨页补齐前仍可显示为未解析，补齐后遇到逆序或同序会报告 `invalid_target`。这项约束来自后端以用户消息为锚点推进 revision 的写入流程。[消息追加契约](../backend/data/data-model.md) · [历史索引](../../apps/web/src/features/director/history.ts)
+
+用同一组 181 项定向测试、相同依赖和随机种子 217 验证。原提交有 16 项失败，修复后 181 项全部通过。Node 24.18.0 下全仓 `pnpm verify` 通过，1124 项测试通过，1 项可选外部模型测试按配置跳过。Web 生产构建通过。
+
+### 2026-12-01 | #218 Director 单次发送意图的本地对账
+
+一次发送冻结规范化的同步请求正文、client message ID 和幂等 key。`startDirectorTurn` 生成乐观用户行，`reduceDirectorTurn` 接收 GET、同步响应与已分类的请求结局。视图独立保留用户消息是否已落库，因此重试失败、结果未知和最终失败都能展示已有的权威用户行。#219 可消费首次配对的 `pair_confirmed` 和首次冲突的 `report_conflict`，显式继续对账仍使用同一份意图。[对账实现](../../apps/web/src/features/director/turn-reconciler.ts)
+
+历史分页与同步响应共用消息索引检查完整信封、任务、回复目标和服务端顺序。同步响应还要匹配本次发送的身份及正文。同一页出现两个同 ID 异文时，#217 抛出的错误现在可交出该次查询的冻结快照，#218 据此保留最后一次有效配对和被拒的证据。聊天正文留在本地快照中。[消息索引](../../apps/web/src/features/director/message-index.ts) · [分页投影](../../apps/web/src/features/director/history.ts)
+
+49 项新用例覆盖正常、重放、失败与证据交接，连同既有 Director 测试共 196 项通过。将四个 GET 快照、同步成功、可重试失败与未知结果做全排列，5,040 种次序均得到同一对权威消息，确认效果恰好一次。在同一套 44 项用例上分别移除正文比对、效果去重、未知终态保护及回复顺序检查，各出现 2、2、1、3 项失败。Node 24.18.0 本地 `pnpm verify` 通过，1,173 项测试通过，1 项可选外部模型用例按配置跳过。[验收用例](../../tests/web/director-turn-reconciler.test.ts)
+
+### 2026-12-01 | #218 发送结果与权威消息证据的复核
+
+新幂等 key 复用旧消息 ID 和正文时，服务端还会核对任务 ID。前端现在单独记录本次 key 的同步成功或明确拒绝。GET 仍可显示已落库的消息对。若拒绝先到，后续 GET 保留原错误码且不发确认效果；若 GET 先到，随后返回的拒绝会纠正推断出的发送状态。同一条严格同步响应即使只重放已有行，也会补记 key 的结局。[服务端任务校验](../../packages/core/src/services/director-service.ts) · [对账实现](../../apps/web/src/features/director/turn-reconciler.ts)
+
+缺字段或错误 mode 的响应按原样保留在本地，首次收到时可触发 GET 对账。已通过校验的行和任务 ID 约束后续证据，完整 GET 或同 key 同步重放可以恢复。错位角色、矛盾任务或不同的明确结局仍会冻结并留下证据。发送和重放使用同一份小写 UUID 正文，覆盖 PostgreSQL 回读时的大小写差异。71 项 reducer 测试通过，包括 5,040 种事件排列。[回归测试](../../tests/web/director-turn-reconciler.test.ts) · [PostgreSQL UUID 表示](https://www.postgresql.org/docs/current/datatype-uuid.html)
+
+挂载中移除历史条目后，旧实现的显式刷新会正常返回，GET 总数却停在首屏的 1 次。现在当前视图将数据订阅迁移到新条目，再发起或加入刷新。连续移除两次后，每次都能读回首页，并收到随后写入新条目的数据。会话轮换在清缓存前标记旧 client 已退休，因此同步清理回调也无法重建旧条目。[历史查询](../../apps/web/src/features/director/use-director-history.ts) · [会话轮换](../../apps/web/src/api/session-query-client.ts) · [查询回归测试](../../tests/web/director-history.test.ts)
+
+三份 Director 定向测试共 225 项通过。Node 24.18.0 本地 `pnpm verify` 通过，1,203 项测试通过，1 项可选外部模型测试按配置跳过。Web 生产构建通过。
+
+### 2026-12-01 | #219 Director 同步发送与有界对账
+
+一次发送先规范化正文，再冻结 client message ID、`director.message.create` key 和 trace。同步成功只接受完整消息对；半响应、错误 mode、HTTP 断开与结果未知先读取历史。处理中与未知结果的窗口按立即、1、3、7、15 秒读取，30 秒截止；每次 replay 前先 GET，重放沿用原 key 和正文。截止后停止 timer，显式继续只重开原身份的窗口。[发送控制器](../../apps/web/src/features/director/turn-controller.ts) · [同步 API](../../apps/web/src/features/director/api.ts)
+
+`director.turn_in_progress` 在权威历史读取后等待用户显式重试；只有完整历史能证明目标用户消息不在已读集合中，读取失败或还有更早页时保留乐观意图。明确最终拒绝先交给 reconciler，旧消息对不能覆盖拒绝。Gateway 和 `system.unknown` 可能对应不同的服务端幂等终态，前端保留原身份而不猜测。`turn_superseded` 并发读取项目和历史。[发送控制器测试](../../tests/web/director-turn-controller.test.ts)
+
+对账读取先把已校验的消息证据交给 reconciler，再与项目缓存交接。已有 GET 尚在途时不取消共享请求：等待它结算后以同一 trace 重读，整条游标链验证成功且缓存未被其他写者改变时才提交。连续两次遇到竞争则停止并暴露缓存冲突，防止无界重读。session 轮换先通知在途操作退休并中止本地等待；即使退休通知出错，也先清理旧缓存和通知新 session。组件的项目切换或卸载须调用 controller 的 `dispose()`；HTTP 断开不调用服务端取消接口。[缓存适配](../../apps/web/src/features/director/turn-ports.ts) · [会话资源](../../apps/web/src/api/session-query-client.ts) · [真实查询和 HTTP 测试](../../tests/web/director-turn-ports.test.ts)
+
+九份 Director、session 和查询策略定向测试以随机种子 219 运行，302 项通过。测试包括真实 QueryClient、挂载中的历史视图、同栈状态通知、缓存竞争、离线提交、迟到响应和 session 轮换。Node 22.22.0 下 `pnpm verify` 通过，1,242 项测试通过，1 项可选真实外部模型测试显式禁用并跳过；Web 生产构建通过。Chat 页面集成仍由 #220 负责，远端 CI 待提交推送后验证。
+
+### 2026-12-01 | #219 失败对账的证据与资源交接
+
+复现了评审提出的三个问题：同一 Gateway 错误码可能对应服务端可重试或最终失败；已成功的同步响应在历史 GET 失败后会被下一轮覆盖；项目对账 GET 失败时旧项目缓存仍被视为新鲜。发送控制器现在提供显式新 turn 命令，保留旧 key、trace 和错误；普通重试仍只重放原身份。在途操作和冲突状态不能被新 turn 覆盖。[前端契约](../frontend/m1-frontend-contract.md) · [发送控制器](../../apps/web/src/features/director/turn-controller.ts)
+
+已验证的消息行保留在当前 session 的项目证据缓存中，历史视图合并证据与真实分页；完整历史本身损坏或两份证据冲突时仍报告完整性错误。只有成功提交且没有旧共享 GET 在途的分页包含对应行后，才能释放证据。历史读取失败或超时会失效分页缓存，显式刷新可恢复；连续新 turn 不会清空尚未解决的读取错误。[证据缓存](../../apps/web/src/features/director/history-evidence.ts) · [历史视图](../../apps/web/src/features/director/use-director-history.ts)
+
+项目对账失败或超时会保存独立的未确认标志并失效项目缓存。已挂载工作台隐藏旧阶段并可重读；自动恢复先等待旧共享请求，较早结果不能清除较新的未确认标志。缓存条目移除重建时，本地订阅重新接手，最后一个视图离开后允许回收；session 轮换先退休订阅并禁止旧请求重开。[项目未确认标志](../../apps/web/src/api/project-reconciliation.ts) · [本地缓存订阅](../../apps/web/src/api/use-local-query-value.ts) · [对抗测试](../../tests/web/director-turn-ports.test.ts)
+
+三条评审反例在修复前均失败，额外的证据条目和未确认标志条目移除重建反例也在原普通订阅实现上失败；修复后均通过。实际挂载历史视图和工作台覆盖失败、超时、旧请求迟到、缓存冲突、手动恢复、同步重入与 session 轮换。13 份受影响测试以随机种子 219 运行，共 354 项通过。Node 22.22.0 下完整 `pnpm verify` 通过，1,268 项测试通过，1 项真实外部模型 smoke 已显式禁用并跳过；Web 生产构建通过。尚未提交或推送，远端 CI 未验证。
+
+### 2026-12-01 | 修复 #219 推送后的依赖审计阻断
+
+提交 `5a5c3a2` 的 dev CI `46617858583` 中，代码检查、构建、迁移与图表任务通过；依赖审计因既有锁文件中的 `cross-spawn@7.0.6` 命中 [GHSA-ghv9-86vm-4v8m](https://github.com/moxystudio/node-cross-spawn/security/advisories/GHSA-ghv9-86vm-4v8m) 而失败，该提交未改动锁文件。ESLint 10 的版本约束允许 7.x 的安全版本，因此只对其 `cross-spawn` 子依赖设置 `^7.1.0`，锁文件解析到 `7.1.2`，其他依赖版本不变。
+
+修复后 frozen install 与 OSV 严重度门禁通过，扫描仍报告 15 项中危和 1 项低危；Node 22.22.0 下完整 `pnpm verify` 为 1,268 项通过、1 项可选真实模型测试禁用并跳过。该漏洞和上游修复针对 Windows 命令执行，本地未在 Windows 上验证。
+
+### 2026-12-01 | #219 对账改为累计质数秒
+
+用户确认在 30 秒窗口内立即读取一次，随后在累计 2、3、5、7、11、13、17、19、23、29 秒读取；上一轮未结束时跳过错过的时点，截止后不启动新 GET 或 replay。窗口继续对账仍沿用原 key、client ID、正文与 trace。[前端契约](../frontend/m1-frontend-contract.md) · [发送控制器](../../apps/web/src/features/director/turn-controller.ts)
+
+旧实现的反例包括：第 16 秒已落库的消息到 30 秒仍未被重读；事件循环恢复晚于截止后，定时器或 GET/POST 结果仍可能推进；迟到分页会继续请求下一页，迟到项目 GET 会写入阶段，等待 CSRF 刷新后还会发送 POST。现由窗口所有者统一检查截止，实际发请求、逐页读取和缓存提交前复用该检查；已确认消息仍保留，未完成的历史或项目刷新显式报错。共享 CSRF 等待者的其他操作不受过期回合影响。[传输边界](../../apps/web/src/api/client.ts) · [缓存适配](../../apps/web/src/features/director/turn-ports.ts)
+
+控制器使用单调时间防止系统时钟回拨改变相对时点，并用墙钟覆盖部分浏览器休眠期间单调钟暂停；墙钟向前跳变可能使窗口保守地提前结束。[MDN 计时说明](https://developer.mozilla.org/en-US/docs/Web/API/Performance/now) · [控制器测试](../../tests/web/director-turn-controller.test.ts) · [真实查询和 HTTP 测试](../../tests/web/director-turn-ports.test.ts)
+
+反例先在修改前或缺少实际请求边界保护的中间版本上复现失败，修复后通过。Node 22.22.0 下 `LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过，1,282 项测试通过、1 项可选真实模型测试跳过；Web 生产构建通过。远端 #219 的旧时间表尚未同步，本地新改动尚无对应远端 CI。
+
+### 2026-12-01 | #219 重放与项目读取的证据归属
+
+两条评审意见均已复现。共同问题是把某次尝试或缓存状态当成了原操作的结算证据：首次 POST 结果未知后，replay 的 CSRF、请求校验、项目可见性及本地准备错误只能说明此次尝试未获接纳；取消项目刷新则可能把缓存状态回滚为旧的 `success`。现在发送 owner 保留未结算标记，只有确认来自 Director 幂等区内的最终失败才结算旧 key；首次请求在入口被拒仍按已知失败处理。[发送控制器](../../apps/web/src/features/director/turn-controller.ts) · [服务端处理顺序](../backend/api/m1-api-contract.md)
+
+项目查询统一在标志产生后开始的实际请求提交时核对请求身份、标志身份及当前缓存，再决定是否恢复工作台；取消、手工写入、旧请求的通知或同步覆盖均不能冒充新读取。Director 直接读取项目和历史时，也在缓存写入通知结束后复查实际持有的数据及共享请求，发生竞争则等待并重读。[项目未确认标志](../../apps/web/src/api/project-reconciliation.ts) · [查询选项](../../apps/web/src/api/query-options.ts) · [缓存适配](../../apps/web/src/features/director/turn-ports.ts)
+
+原实现中八种未知发送后的前置失败、卸载取消和项目/历史同步覆盖反例均失败；中间修复还暴露了成功通知内覆盖与新请求借用旧通知的问题，补齐请求所有权后通过。测试覆盖真实 CSRF token 刷新、重挂载、取消后手工写缓存、旧请求交接、自动恢复取消以及成功通知同步重入。[控制器测试](../../tests/web/director-turn-controller.test.ts) · [真实查询与 HTTP 测试](../../tests/web/director-turn-ports.test.ts)
+
+三份定向测试共 108 项通过。完整 `LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过，1,304 项测试通过、1 项可选真实外部模型测试跳过；Web 生产构建通过。本轮改动尚未提交或推送，远端 CI 未覆盖。
+
+### 2026-12-01 | #219 降低对账读取密度
+
+用户确认将单个 30 秒对账窗口改为立即及累计 5、11、19、29 秒读取。单轮在途、错过时点不补发、截止后停止和继续对账复用原身份均保持原契约。此前所有质数时点的历史记录保留在本台账，不再作为当前时间表。[前端契约](../frontend/m1-frontend-contract.md) · [发送控制器](../../apps/web/src/features/director/turn-controller.ts)
+
+新时间表的七项控制器断言先在旧实现上失败，调整后通过。三页历史与受控 HTTP 的反例验证：持续处理中且每轮及时完成时，五轮共产生 15 次历史 GET、初始 POST 与 5 次同身份重放；30 秒截止后不再发请求。CSRF 恢复测试改用受控时钟，验证第 5 秒前不重读。[控制器测试](../../tests/web/director-turn-controller.test.ts) · [真实查询与受控 HTTP 测试](../../tests/web/director-turn-ports.test.ts)
+
+10 份 Director、项目和 session 定向测试以种子 219 运行，共 367 项通过。`LLM_DEEPSEEK_SMOKE=0 pnpm verify` 在沙箱外通过，1,305 项测试通过、1 项可选真实模型 smoke 跳过；Web 生产构建通过。沙箱内首次门禁因 `spawnSync git EPERM` 未完成，按 ENV-12 重跑完整门禁。上述请求量来自受控用例，不代表实际并发负载测试或线上性能测量。本轮改动尚未提交或推送。
+
+### 2026-12-01 | #219 跨视图对账责任与项目阶段证据
+
+本轮三条评审意见均由真实 QueryClient 和受控 HTTP 复现：发送中卸载会丢失原身份和历史失效责任；`project.invalid_transition` 与 `project.not_found` 未触发项目重读；项目对账被普通 abort 中止时未确认标志丢失。共同问题是把视图或请求的结束当成了服务端结果已确认；错误码遗漏另有触发条件不完整的原因。
+
+用户确认后，同一 session 与项目的视图共享 turn owner；最后视图离开时保留未结算或冲突证据于 session 内存，停止原请求与 timer，并失效历史。重挂载后按原身份显式继续；跨视图交接不取消接手者的请求。较早共享历史 GET 完成后仍需保持失效，但已接手的新请求不受旧请求影响。会话轮换清除缓存及旧句柄可见内容；整页刷新后的持久恢复不在本次范围。[交接 owner](../../apps/web/src/features/director/turn-owner.ts) · [前端契约](../frontend/m1-frontend-contract.md)
+
+三类项目拒绝在发布错误前就标记阶段未确认并触发重读；取消保留标志，较早读取不能重新隐藏已由后继权威 GET 确认的项目。未知发送后的 `project.not_found` 仍不结算原 key。[发送控制器](../../apps/web/src/features/director/turn-controller.ts) · [缓存适配](../../apps/web/src/features/director/turn-ports.ts)
+
+原评审反例以及交接期间同步重挂载、旧共享 GET 迟到、冲突状态跨卸载、session 轮换旧句柄反例均先失败后通过。10 份受影响测试以种子 219 运行，共 384 项通过；完整 `LLM_DEEPSEEK_SMOKE=0 pnpm verify` 在正常执行环境通过，1,322 项通过、1 项可选真实模型 smoke 跳过，Web 生产构建通过。本次未调用真实 DeepSeek；尚未提交、推送或验证远端 CI。[测试](../../tests/web/director-turn-ports.test.ts) · [可复用规则 WEB-18](../../codex-rules/known-issues.md#L68)
+
+### 2026-12-02 | #219 工作台读取交接与旧 turn 对账复核
+
+两条评审意见均已复现。项目拒绝触发未确认标志后，工作台卸载 Director 子树，原项目读取随之取消；现把尚未完成的读取交给仍挂载的项目观察者，并在旧共享 GET 结束后再重读。真实渲染、旧 GET 交接、404、工作台卸载与迟到响应反例通过。[项目标志](../../apps/web/src/api/project-reconciliation.ts) · [工作台读取](../../apps/web/src/features/workspace/use-project-detail.ts) · [真实查询测试](../../tests/web/director-turn-ports.test.ts)
+
+同一项目的历史对账原来只更新当前 turn。用户确认[前端契约](../frontend/m1-frontend-contract.md)后，共享 owner 也接收历史视图实际提交的 GET，并向所有保留 turn 归并证据；手工缓存写入和其他项目的读取不能冒充权威 GET。同步通知中覆盖缓存时保留本次 GET 证据，GET 仍不推断旧 key 的 POST 结局。[控制器测试](../../tests/web/director-turn-controller.test.ts) · [真实查询测试](../../tests/web/director-turn-ports.test.ts)
+
+用户可指定保留的 key 显式继续对账，保留原 key、消息 ID、正文和 trace；即使已看到配对消息，也可显式重放确认 key。多个旧身份之间切换不得打断在途请求，同步通知重入不能重复发送；最后一个视图离开时，任何未结算旧身份都触发历史失效，并在 session 内存交接。测试覆盖原 key 重放中卸载和 session 轮换，确认旧请求中止且迟到回包不能恢复旧身份。[发送控制器](../../apps/web/src/features/director/turn-controller.ts) · [视图交接](../../apps/web/src/features/director/turn-owner.ts)
+
+10 份 Director、项目、工作台和查询策略定向测试以种子 219 运行，410 项通过。首次完整门禁中，自动恢复与手动刷新各发一次 GET，旧测试重复使用同一个一次性 Response，导致第二次读正文失败，未结算的受控请求继而污染后续测试。固定读取顺序可复现该失败；测试改为每次构造独立 Response，并在 `finally` 结算请求，自动完成后手动刷新和在途接管均通过。[测试](../../tests/web/director-turn-ports.test.ts) · [可复用规则 WEB-19](../../codex-rules/known-issues.md#L69)
+
+沙箱内 `pnpm check:nul` 因 `spawnSync git EPERM` 无法完成，按 ENV-12 在正常执行环境重跑完整 `LLM_DEEPSEEK_SMOKE=0 pnpm verify`，1,345 项通过、1 项真实外部模型测试跳过；Web 生产构建通过。本次未调用真实 DeepSeek，未提交或推送。
+
+### 2026-12-02 | #220 Inspiration 对话页面集成
+
+Inspiration 路由装配既有历史查询、消息投影和项目级 turn owner。页面展示权威消息与明确的 optimistic 状态，提供旧页、
+输入、原身份重试、未知结果继续对账与显式新回合；用户草稿只在本轮同步响应确认权威 user 或主动清空时移除。历史 GET
+没有 key，即使看到同 ID 和正文的旧消息也不能提前清除新发送的草稿。未知项目状态、
+未结算回合和完整性冲突保持保守，页面不接 SSE、不自行配对或生成发送身份。[页面](../../apps/web/src/features/director/director-chat.tsx)
+· [阶段只读投影](../../apps/web/src/features/director/chat-model.ts)
+
+阶段挂载位消费已验证的完整消息对和未结算状态；最新权威 user 尚无配对回复时保持 pending，不把同 ID 的其他失败请求
+当作该行终态。历史视口在前插时保留可见锚点，只有用户停在底部时才跟随尾部追加，且可由键盘聚焦滚动。[滚动容器](../../apps/web/src/features/director/history-viewport.tsx)
+· [页面测试](../../tests/web/director-chat.test.ts) · [真实查询和 HTTP 接线](../../tests/web/director-chat-integration.test.ts)
+
+受控页面测试覆盖连续两轮及翻页、原身份重试、旧未知回合恢复、非 sync 成功信封、用户自行修改草稿、未知阶段和卸载重挂载。
+真实 Chrome 在桌面及 390px 工作台检查正常、空历史、错误、未知结果和长消息，390px 的 `scrollWidth=390`；输入与 Tab 焦点可用。
+截图为本地临时 fixture 渲染，未连接生产服务；不代表远端 CI 或真实模型验收。
+
+补充反例确认：旧消息与新 key 撞 ID 时，历史 GET 可能在服务端最终拒绝前出现，不能据此清除本次输入；视图卸载也曾丢失
+未提交草稿和未确认输入。现将草稿及其清除所需的本轮引用保留在 session / 项目的本地查询缓存，校验当前文本仍等于提交
+时文本后才自动清除；主动清空、并存视图同步、项目隔离和 session 轮换均有真实 QueryClient 用例。该缓存不写入磁盘。
+草稿条目使用 `gcTime: Infinity`，避免离开视图后被默认 GC 抹掉；[TanStack Query 文档](https://tanstack.com/query/latest/docs/framework/react/reference/interfaces/QueryOptions)
+说明该设置禁用条目 GC，session owner 仍在轮换时清除旧 QueryClient。
+
+最终 `LLM_DEEPSEEK_SMOKE=0 pnpm verify` 在正常执行环境通过，1,365 项通过、1 项可选真实模型测试跳过；Web 生产构建通过。
+首次完整门禁发现 Next 集成测试仍断言旧占位页，更新为验证新聊天入口并保持未登录态不显示正文后重跑通过。没有调用真实模型；
+提交、dev CI 和 issue 关闭证据尚待后续处理。
+
+### 2026-12-02 | #220 回合证据和页面恢复复核
+
+四条评审反例均在修复前复现：分页缓存回收后重入且 GET 失败会隐藏已保留的消息对；较早的本地终态会错误放开其他页面
+最新待回复消息的普通发送；挂起的发送没有页面内退出入口；消息冲突时页面要求刷新却未提供动作。前两项共同源于页面没有
+完整消费回合 owner 的身份和证据：现在共享历史查询读取交接快照，并从当前及保留 turn 合并已验证的消息行，与分页共同校验；发送门禁按
+最新未配对 user 的具体未结算身份判断，不能以其他 turn 或同 ID 的已拒绝 key 代替归属。[历史查询](../../apps/web/src/features/director/use-director-history.ts)
+· [阶段与发送投影](../../apps/web/src/features/director/chat-model.ts)
+
+页面可停止等待当前本地请求；POST 结果未知时仍沿原 key 对账，服务端可能继续处理。冲突状态提供只读历史刷新，原冲突
+保持冻结。定向用例覆盖当前及保留回合的缓存回收、GET 失败、同 ID 拒绝、冲突行、挂起 POST、迟到原响应和重试读取取消；
+六份 Director 和 QueryClient policy 测试共 330 项通过，包含独立历史视图、未解析回复重现与补齐、冲突后真实历史 GET 及冻结状态检查。首次完整门禁在 lint 阶段发现本轮新增代码不符合
+箭头函数和变量声明规则，修正并通过定向 lint 后重新验证。[页面测试](../../tests/web/director-chat.test.ts) · [真实缓存与传输测试](../../tests/web/director-chat-integration.test.ts)
+
+真实 Chrome 以本地临时 fixture 渲染 390px 等待状态及 1440px 冲突状态；两个恢复按钮可见、可点击，窄屏无横向溢出。
+该预览使用受控数据，截图仅保存在本地临时目录，不代表生产环境验证。
+
+修正 lint 后完成过完整门禁与 Web 构建；后续又发现独立历史视图缺少交接证据，已补反例和共享查询层修复。本轮未调用真实模型，
+尚未提交、推送或验证远端 CI。
+
+最终 `LLM_DEEPSEEK_SMOKE=0 pnpm verify` 在正常执行环境通过，1,375 项通过、1 项可选真实模型测试跳过；
+包含共享查询和未解析回复修复的最终 Web 生产构建通过。
+
+### 2026-12-02 | Director 终态证明与页面等待复核
+
+三项评审反例均在修复前复现。相同的 `llm.gateway_circuit_tripped` 和相同参数可以分别对应持久
+`failed_retryable` 与 `failed_final`；预算不足同样会冻结终态。按用户确认的接口方案，Director 服务将幂等记录的
+真实重放状态传给路由，仅已持久化的失败重放附加 `X-Director-Idempotency-Status: failed_final`；冻结错误正文不变，
+旧记录也能获得证明。前端只消费当前 Director POST 的有效响应头，缺头、未知值、token 请求失败仍不能证明旧 key 的结局。
+持久状态与 HTTP 码矛盾时拒绝该重放，避免误发终态证明。
+
+阶段变化与本地等待属于另外两个页面投影问题：阶段推进后仍可按原身份对账，但不能发送新消息；停止动作按实际在途
+请求提供，成功结果已经结算时也可中止历史读取，交接快照不保留旧请求状态。受控页面测试覆盖当前和保留旧身份、
+成功后的普通读取及对账窗口内读取、卸载交接与迟到响应。真实 Next.js rewrite 用例确认新响应头透传。
+
+使用仓库固定镜像创建自动清理的隔离 PostgreSQL，完整 Director 服务与 HTTP 数据库定向测试 **18 项通过**，
+其中包含真实预算不足、相同错误正文的两种持久状态，以及 HTTP 首次响应和原 key 重放。真实 Chrome 以临时受控 fixture
+检查 390px 与 1440px：停止等待、已推进阶段的原身份重试均可点击，390px 无横向溢出；该检查不连接生产服务。
+
+最终 `LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过：1,385 项通过、1 项可选真实模型测试跳过；`pnpm build` 的 API 和 Web
+生产构建通过。隔离数据库容器及临时预览已清理；本轮未调用真实模型，也未提交、推送或验证远端 CI。

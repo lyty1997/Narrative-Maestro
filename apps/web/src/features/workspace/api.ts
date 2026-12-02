@@ -42,11 +42,13 @@ export class ProjectDetailContractError extends Error {
 
 export async function fetchProjectDetail(
   request: ProjectDetailRequest,
-  context: QueryOperationContext
+  context: QueryOperationContext,
+  assertActive?: () => void
 ): Promise<Readonly<ProjectResource>> {
   const response = await requestJson(projectDetailEndpoint, {
     input: request,
-    context
+    context,
+    ...(assertActive ? { assertActive } : {})
   });
   if (response.data.id !== request.project_id) {
     throw new ProjectDetailContractError(

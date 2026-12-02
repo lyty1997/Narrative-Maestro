@@ -15,6 +15,7 @@ import type { ProjectResource } from "@narrative-maestro/shared";
 
 import { ApiClientContractError, ApiError } from "../../apps/web/src/api/client.ts";
 import { disposeDefaultAuthEpochCoordinator } from "../../apps/web/src/api/browser-auth-epoch-platform.ts";
+import { markProjectReconciliation } from "../../apps/web/src/api/project-reconciliation.ts";
 import { qk } from "../../apps/web/src/api/query-keys.ts";
 import {
   QueryInputContractError,
@@ -172,6 +173,22 @@ describe("Project detail query identity", () => {
 });
 
 describe("Project detail typed GET", () => {
+  it("项目查询工厂的非 hook 消费者也只在新读取提交后清除未确认标志", async () => {
+    const client = createTestQueryClient();
+    markProjectReconciliation(client, PROJECT_A, new Error("阶段未确认"));
+    const pending = deferred<Readonly<ProjectResource>>();
+    const options = createProjectDetailQueryOptions(
+      PROJECT_A,
+      () => pending.promise,
+      () => TRACE_ID
+    );
+    const reading = client.query(options);
+    expect(client.getQueryData(qk.projectReconciliation(PROJECT_A))).toBeTruthy();
+    pending.resolve(projectResource(PROJECT_A));
+    await reading;
+    expect(client.getQueryData(qk.projectReconciliation(PROJECT_A))).toBeNull();
+  });
+
   it("发送 exact GET/cookie/trace/signal，且不带 body、CSRF 或 Idempotency-Key", async () => {
     const fetchMock = vi.fn().mockResolvedValue(successEnvelope(projectResource(PROJECT_A)));
     vi.stubGlobal("fetch", fetchMock);

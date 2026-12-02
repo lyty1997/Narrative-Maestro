@@ -251,6 +251,16 @@ export interface DirectorTurnResult {
   readonly taskId: UUIDv7;
 }
 
+interface DirectorReplayOutcome {
+  readonly replayed: true;
+  /** 直接来自幂等记录/CAS，不能从 HTTP 状态码推断。 */
+  readonly replayStatus: "succeeded" | "failed_final";
+  readonly responseStatus: number;
+  readonly responseBody: unknown;
+}
+export type DirectorMessageOutcome =
+  { readonly replayed: false; readonly result: DirectorTurnResult } | DirectorReplayOutcome;
+
 export interface DirectorService {
   listMessages(
     ctx: TenantContext,
@@ -262,7 +272,7 @@ export interface DirectorService {
     requestContext: RequestContext,
     command: Readonly<CreateDirectorMessageCommand>,
     commandContext: Readonly<CommandContext>
-  ): Promise<IdempotentOutcome<DirectorTurnResult>>;
+  ): Promise<DirectorMessageOutcome>;
   advanceStage(
     ctx: TenantContext,
     requestContext: RequestContext,
@@ -992,11 +1002,7 @@ async function settleFailure(
   deps: Readonly<DirectorServiceDeps>,
   settlement: Readonly<FailureSettlementContext>,
   originalError: unknown
-): Promise<{
-  readonly replayed: true;
-  readonly responseStatus: number;
-  readonly responseBody: unknown;
-} | null> {
+): Promise<DirectorReplayOutcome | null> {
   const failure = classifyFailure(originalError);
   const transition = await deps.withTenantTransaction(settlement.ctx, async (tx) => {
     const input = {
@@ -1016,6 +1022,7 @@ async function settleFailure(
   if (transition.kind === "already_succeeded" || transition.kind === "already_failed_final") {
     return {
       replayed: true,
+      replayStatus: transition.kind === "already_failed_final" ? "failed_final" : "succeeded",
       responseStatus: transition.responseStatus,
       responseBody: transition.responseBody
     };
@@ -1139,9 +1146,7 @@ async function withMainTurnLease<T>(
   }
 }
 
-function beginReplay(
-  result: IdempotencyBeginResult
-): { readonly replayed: true; readonly responseStatus: number; readonly responseBody: unknown } | null {
+function beginReplay(result: IdempotencyBeginResult): DirectorReplayOutcome | null {
   switch (result.kind) {
     case "in_progress":
       throw new IdempotencyInProgressError();
@@ -1151,6 +1156,7 @@ function beginReplay(
     case "replay_failure":
       return {
         replayed: true,
+        replayStatus: result.kind === "replay_failure" ? "failed_final" : "succeeded",
         responseStatus: result.responseStatus,
         responseBody: result.responseBody
       };
@@ -1211,7 +1217,7 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
     requestContext: RequestContext,
     command: Readonly<CreateDirectorMessageCommand>,
     commandContext: Readonly<CommandContext>
-  ): Promise<IdempotentOutcome<DirectorTurnResult>> => {
+  ): Promise<DirectorMessageOutcome> => {
     if (commandContext.operationType !== "director.message.create") {
       throw new DomainError("request.validation_failed", {
         params: { field: "operation_type" }
@@ -1246,7 +1252,7 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
     let failureTaskId: UUIDv7 | undefined;
     let gatewayCompletion: DirectorGatewayCompletionEvidence | undefined;
     const taskStartedAt = begun.record.createdAt;
-    const handleFailure = async (caught: unknown): Promise<IdempotentOutcome<DirectorTurnResult>> => {
+    const handleFailure = async (caught: unknown): Promise<DirectorMessageOutcome> => {
       let failure: unknown = caught;
       const failedOperation = operation;
       if (caught instanceof DirectorLeaseLostError && failedOperation !== undefined) {
@@ -1284,7 +1290,7 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
       if (replay !== null) return replay;
       throw surfaceClassifiedFailure(failure);
     };
-    let leasedOperation: Promise<IdempotentOutcome<DirectorTurnResult>>;
+    let leasedOperation: Promise<DirectorMessageOutcome>;
     try {
       const decodedOperation = decodeOperationContext(begun.record.operationContext);
       operation = decodedOperation;
@@ -1316,7 +1322,12 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
           return { state, snapshot } as const;
         });
         if (recovery.state.kind === "success") {
-          return { replayed: true, responseStatus: 200, responseBody: recovery.snapshot };
+          return {
+            replayed: true,
+            replayStatus: "succeeded",
+            responseStatus: 200,
+            responseBody: recovery.snapshot
+          };
         }
         if (recovery.state.kind === "superseded") {
           throw new DomainError("director.turn_superseded", {
@@ -1335,8 +1346,8 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
         }
 
         const executeLeasedTurn = (
-          fn: (execution: Readonly<LeaseExecution>) => Promise<IdempotentOutcome<DirectorTurnResult>>
-        ): Promise<IdempotentOutcome<DirectorTurnResult>> =>
+          fn: (execution: Readonly<LeaseExecution>) => Promise<DirectorMessageOutcome>
+        ): Promise<DirectorMessageOutcome> =>
           withMainTurnLease(deps, ctx, operation.conversation_id, fn, handleFailure);
         leasedOperation = executeLeasedTurn(async (execution) => {
           await execution.assertActive();
@@ -1411,7 +1422,12 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
             }
           });
           if (prepared.kind === "success") {
-            return { replayed: true, responseStatus: 200, responseBody: prepared.snapshot };
+            return {
+              replayed: true,
+              replayStatus: "succeeded",
+              responseStatus: 200,
+              responseBody: prepared.snapshot
+            };
           }
           const anchor = prepared.message;
 

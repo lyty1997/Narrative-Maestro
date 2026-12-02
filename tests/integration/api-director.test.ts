@@ -276,6 +276,104 @@ describe("Director API", () => {
     expect(createMessage).not.toHaveBeenCalled();
   });
 
+  it("仅 Director 已持久化最终失败的重放附带终态证明，冻结错误正文保持不变", async () => {
+    const failure = {
+      error_code: "llm.gateway_circuit_tripped",
+      params: { input_budget_tokens: 10, required_tokens: 11 }
+    };
+    const replay = buildApp({
+      createMessage: () =>
+        Promise.resolve({
+          replayed: true,
+          replayStatus: "failed_final",
+          responseStatus: 503,
+          responseBody: failure
+        })
+    });
+    const request = {
+      method: "POST",
+      headers: writeHeaders("director.message.create"),
+      body: JSON.stringify({ client_message_id: IDS.userMessage, content: "测试", response_mode: "sync" })
+    };
+    const response = await replay.request(`/api/v1/projects/${IDS.project}/director/messages`, request);
+    expect(response.status).toBe(503);
+    expect(response.headers.get("X-Director-Idempotency-Status")).toBe("failed_final");
+    expect(await response.json()).toMatchObject(failure);
+
+    const firstAttempt = buildApp({
+      createMessage: () =>
+        Promise.reject(new DomainError("llm.gateway_circuit_tripped", { params: failure.params }))
+    });
+    const first = await firstAttempt.request(`/api/v1/projects/${IDS.project}/director/messages`, request);
+    expect(first.status).toBe(503);
+    expect(first.headers.get("X-Director-Idempotency-Status")).toBeNull();
+
+    const successfulReplay = buildApp({
+      createMessage: () =>
+        Promise.resolve({ replayed: true, replayStatus: "succeeded", responseStatus: 200, responseBody: {} })
+    });
+    const successResponse = await successfulReplay.request(
+      `/api/v1/projects/${IDS.project}/director/messages`,
+      request
+    );
+    expect(successResponse.status).toBe(200);
+    expect(successResponse.headers.get("X-Director-Idempotency-Status")).toBeNull();
+
+    const damagedSuccess = buildApp({
+      createMessage: () =>
+        Promise.resolve({
+          replayed: true,
+          replayStatus: "succeeded",
+          responseStatus: 503,
+          responseBody: failure
+        })
+    });
+    const damaged = await damagedSuccess.request(
+      `/api/v1/projects/${IDS.project}/director/messages`,
+      request
+    );
+    expect(damaged.status).toBe(500);
+    expect(damaged.headers.get("X-Director-Idempotency-Status")).toBeNull();
+    expect(await damaged.json()).toMatchObject({ error_code: "system.unknown" });
+
+    const damagedFailure = buildApp({
+      createMessage: () =>
+        Promise.resolve({
+          replayed: true,
+          replayStatus: "failed_final",
+          responseStatus: 200,
+          responseBody: failure
+        })
+    });
+    const damagedFinal = await damagedFailure.request(
+      `/api/v1/projects/${IDS.project}/director/messages`,
+      request
+    );
+    expect(damagedFinal.status).toBe(500);
+    expect(damagedFinal.headers.get("X-Director-Idempotency-Status")).toBeNull();
+
+    const rejected = await replay.request(`/api/v1/projects/${IDS.project}/director/messages`, {
+      ...request,
+      headers: { ...request.headers, "x-csrf-token": "invalid" }
+    });
+    expect(rejected.status).toBe(403);
+    expect(rejected.headers.get("X-Director-Idempotency-Status")).toBeNull();
+
+    const stage = buildApp({
+      advanceStage: () => Promise.resolve({ replayed: true, responseStatus: 503, responseBody: failure })
+    });
+    const stageResponse = await stage.request(`/api/v1/projects/${IDS.project}/stages/advance`, {
+      method: "POST",
+      headers: writeHeaders("project.stage.advance"),
+      body: JSON.stringify({
+        from_status: "INSPIRATION",
+        to_status: "OUTLINE",
+        user_decision_id: IDS.decision
+      })
+    });
+    expect(stageResponse.headers.get("X-Director-Idempotency-Status")).toBeNull();
+  });
+
   it("显式推进映射 user_decision_id；活跃 turn 冲突按稳定 409 ABI 返回", async () => {
     const advanceStage = vi.fn<DirectorService["advanceStage"]>(() =>
       Promise.resolve({ replayed: false, result: { ...project, status: "OUTLINE" } })

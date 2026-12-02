@@ -282,6 +282,7 @@ export const qk = {
   projects: () => ["projects", "list"] as const,
   project: (projectId: string) => ["projects", "detail", projectId] as const,
   directorMessages: (projectId: string) => ["director", "messages", projectId] as const,
+  directorInput: (projectId: string) => ["director", "input", projectId] as const,
   outlineTree: (projectId: string) => ["outline", "tree", projectId] as const,
   // prefix only：用于失效同项目全部 Rule filter 变体，禁止拿它直接发 query。
   rulesRoot: ruleListRootKey,
@@ -325,6 +326,7 @@ Chapter detail 的 `include_content` 会改变响应字段、Gitea 访问与错�
 | 项目列表 | stale 30s；固定 20 条、cursor 只进 infinite pageParam | create 不 optimistic 插行；success/same-key replay 后 invalidate list |
 | 项目详情 | stale 15s | stage advance / patch 后 invalidate detail |
 | Director messages | stale 10s；以 `client_message_id` 追加/对账 optimistic user message | send 成功、HTTP abort 或未知网络结果后 invalidate messages |
+| Director 输入草稿 | 同 session / 项目内存，跨视图交接；不持久化 | 确认本轮发送或用户清空后更新；session 轮换时清除 |
 | 大纲 | stale 15s | create/PATCH/delete 不乐观改写 tree；成功或对账确认目标已达成后失效并重读当前项目的 `qk.outlineTree(projectId)` |
 | 规则 | stale 15s；cursor 只进 infinite `pageParams` | create/PATCH 不乐观改写任一分页 cache；成功或对账确认目标已达成后失效 `qk.rulesRoot(projectId)` 下全部 filter 变体 |
 | 章节列表 | stale 15s；M1 固定 50 条、cursor 只进 infinite pageParam | create / generate done / review / decision / publish / revert 后按契约 invalidate 当前项目 list |
@@ -416,7 +418,8 @@ Zustand 只存 UI 状态：当前侧栏折叠、当前打开的弹窗、当前�
 
 Writer generate 是 `POST` 并要求 `Accept: text/event-stream`、CSRF、Idempotency-Key，所以前端不能用原生 `EventSource` 消费它；`EventSource` 只适合 GET 且不能稳定携带这些写请求 header。M1 用 `fetch` + `ReadableStream` 解析 SSE。
 
-同源代理必须透明保留 method/body、cookie/`Set-Cookie`、`Accept` / `Content-Type`、CSRF、trace 与 idempotency headers。
+同源代理必须透明保留 method/body、cookie/`Set-Cookie`、`Accept` / `Content-Type`、CSRF、trace 与 idempotency headers，
+包括 Director 失败重放的 `X-Director-Idempotency-Status` 响应头。
 非 2xx JSON 错误仍交给 API client 转为 `ApiError`；只有成功的 `text/event-stream` 响应进入 SSE parser。代理不得把 Writer
 流缓冲到 terminal 才一次返回；浏览器 abort 只关闭本地 reader / 下游订阅并释放相关资源，不能被 UI 描述成取消后台 Writer。
 
@@ -588,15 +591,46 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
 - 普通 API error 或浏览器 abort 后先 refetch：若同 `client_message_id` 不存在，说明正文未落库，可按错误语义移除或保留
   在输入框；若 user 已存在，optimistic 状态立即收敛为服务端行，不再创建另一条 user。配对 reply 已存在则完成；尚无
   reply 且原 key 仍是 retryable/processing 时，显式重试必须复用原 key、client ID 与 task，不生成新操作。
+  Chat 自动清空草稿需本次同步响应确认该 user；只有历史 GET 时继续保留草稿供用户处理，因为 GET 不能证明消息属于本次 key。
+  同 session 与项目的视图共用内存草稿，卸载或导航不能把尚未确认的输入清空；明确清空后的空值也须跨视图保留。
+  自动清除时核对提交时的正文与当前输入，用户随后编辑的内容不能被旧响应抹去；session 轮换清空，整页刷新不承诺恢复。
 - `request.idempotency_in_progress` 与未知 abort 采用有界 refetch/poll 对账；HTTP 断开不等于后端取消。只有服务端已返回
   failed-final，或用户明确发起一个新的 turn，才生成新的 key/client ID。终态错误可标红原 user，但“重试同一内容”不能
   在不辨认已落库消息的情况下盲目追加。
-- 有界窗口固定为 immediate GET，随后按 `1s / 2s / 4s / 8s / 15s` 调度，累计最多 30 秒；每轮必须 GET-first，任何 POST
-  replay 均复用冻结的 key/client ID/body。窗口耗尽进入稳定 `outcome_unknown` 并清空 timer；用户点“继续对账”只重启同一
+- 对错误码本身无法判定是否终态的 Director 消息 POST，有效错误响应携带服务端的
+  `X-Director-Idempotency-Status: failed_final` 时，将该次同 key 重放作为持久失败的权威证据；
+  缺头、未知头值及保护区外拒绝不能结算已有未知身份。先前已冻结的失败也可通过显式同 key 重放取得证明。
+- 有界窗口开始立即 GET，之后按窗口开始后的累计 `5 / 11 / 19 / 29` 秒安排 GET，30 秒截止。
+  同一窗口最多一轮在途；前一轮未结束时错过的时点不补发，轮次结束后只安排下一个尚未到达的时点。定时器因浏览器调度而晚到时，
+  在截止前可执行一次；恢复执行时若已达截止时间，不再启动 GET 或 replay。每轮仍先 GET，任何 POST replay 均复用冻结的
+  key/client ID/body。窗口耗尽时尚未结算的 turn 进入稳定 `outcome_unknown` 并清空 timer；用户点“继续对账”只重启同一
   bounded window，仍不得生成新 turn 身份。
+- 同一 session `QueryClient` 与 project 共同持有一个 Director turn owner，
+  同项目并存视图只订阅同一 owner；仅最后一个视图离开时才中止其本地请求、释放 timer/listener，并把尚未结算或发生完整性冲突的
+  key、client ID、body、trace 与对账证据保留在该 session 的内存中，同时失效历史缓存。重挂载后恢复原状态；
+  `outcome_unknown` / `retryable` 由用户显式继续原身份对账，冲突保持冻结。消息对已确认但 key 尚未结算时，
+  状态可为 `succeeded` 且 `settlement: null`，仍保留身份供用户显式选择。期间不在后台自动重试，也不以空历史证明失败。
+  同项目视图交接不得让旧视图的清理取消新视图；切换项目保持隔离，session 轮换则清除所有旧身份和证据。
+  此方案不写持久存储，浏览器进程退出或整页刷新后的恢复仍不在 #219 范围内。
+  历史展示合并当前及保留 turn 的已验证消息行（包括尚未加载目标的回复），即使分页缓存已回收且新 GET 失败也不丢失；
+  与新分页矛盾时仍报告完整性错误。
+- 页面提供停止本地等待的动作。停止 POST 等待不取消服务端任务，未确认身份进入原有对账路径；停止正在等待的历史读取后
+  保留已有结局和用户草稿。完整性冲突冻结发送，但用户仍可显式、只读地刷新历史，刷新不得解除冻结。
+- 用户显式开始新 turn 后，后续历史 GET 也须合并到同项目保留的旧 turn；发现消息对只确认消息存在，不能凭 GET
+  推断旧幂等 key 的 POST 已结算。尚无 key 结局的旧身份及其消息证据仍须跨视图交接保留。
+  用户可按保留 turn 的 key 显式继续原身份：`continueReconciliation(key?)` 不传 key 时沿用当前 turn，传 key 时选择
+  对应的当前或保留 turn；同一 owner 有请求或窗口在途时不得切换。切换时保留原当前 turn 和证据；conflict 与已有
+  POST 终态不可重放。继续 unknown 使用既有 bounded window，retryable 使用既有显式重试路径；均先 GET，再仅以原 key、
+  client ID、body、trace 重放，用户显式选择未结算旧 key 时，即使 GET 已有消息对也可重放以确认该 key 的结局。
+  项目已推进时禁止发送新消息，但仍允许显式继续已有身份，让服务端重放已冻结结局或裁决旧任务。
 - “进入大纲阶段”必须是用户显式按钮，不由 Director 回复文本或 `auto_advance` 自动推进。前端在本地 main turn pending
   时禁用按钮，但仍以服务端共享 lease 的 `director.turn_in_progress` 为权威竞态保护；一次点击生成并复用同一
   `user_decision_id + Idempotency-Key`，HTTP 未知结果先 refetch project，不重复推进。
+- Chat 向阶段按钮提供只读 `hasSuccessfulPair / mainTurnPending` 和同页挂载位，不在 Chat 中发送阶段命令。前者只认历史
+  索引验证的完整 user/reply；后者包括当前与保留的未结算或冲突回合、正在进行的本地操作，以及最新权威 user 尚无已加载
+  的配对回复。历史行不含 key，不能用同 ID 的失败结果推断该行已终结；更早的未配对 user 不应遮蔽后续已完成的消息对。
+  最新未配对 user 不属于当前或保留的未结算身份时，普通发送保持禁用，只允许用户明确选择开始新 turn。
+  最新 user 尚无配对回复且本地没有原回合身份时，只允许用户明确选择新一轮，不把普通发送当作旧回合已结束。
 
 ### 10.5 Outline / Rules
 

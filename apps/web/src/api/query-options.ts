@@ -22,6 +22,7 @@ import {
   type ProjectListQueryKey,
   type RuleListQueryKey
 } from "./query-keys.ts";
+import { readProjectWithReconciliation } from "./project-reconciliation.ts";
 
 export const PROJECT_LIST_PAGE_SIZE = 20 as const;
 export const RULE_LIST_PAGE_SIZE = 20 as const;
@@ -98,8 +99,8 @@ export type ResourceFetcher<TRequest, TData> = (
   context: QueryOperationContext
 ) => Promise<TData>;
 
-function createQueryOperationContextOwner(
-  createTraceId: QueryTraceIdFactory
+export function createQueryOperationContextOwner(
+  createTraceId: QueryTraceIdFactory = createUuidV7
 ): (signal: AbortSignal) => QueryOperationContext {
   // TanStack 同一 Query.fetch 的 retry 与 infinite 多页共用 signal；新 fetch 以新 signal 隔离 trace。
   const contextBySignal = new WeakMap<AbortSignal, QueryOperationContext>();
@@ -285,8 +286,13 @@ export function createProjectDetailQueryOptions<TData>(
   return queryOptions<TData, Error, TData, ProjectDetailQueryKey>({
     queryKey: qk.project(canonicalProjectId),
     // projectId 只从完整 query key 重建；禁止闭包 ID 与 cache identity 漂移。
-    queryFn: (context) =>
-      fetchResource(projectDetailRequestFromQueryKey(context.queryKey), operationContext(context.signal))
+    queryFn: (context) => {
+      const request = projectDetailRequestFromQueryKey(context.queryKey);
+      const operation = operationContext(context.signal);
+      return readProjectWithReconciliation(context.client, request.project_id, operation.signal, () =>
+        fetchResource(request, operation)
+      );
+    }
   });
 }
 

@@ -6,6 +6,7 @@
 
 import { Hono } from "hono";
 
+import { DomainError } from "@narrative-maestro/core";
 import type {
   AdvanceProjectStageCommand,
   CreateDirectorMessageCommand,
@@ -13,6 +14,8 @@ import type {
   DirectorService
 } from "@narrative-maestro/core";
 import {
+  DIRECTOR_FINAL_REPLAY_HEADER,
+  DIRECTOR_FINAL_REPLAY_VALUE,
   DirectorMessageCreateRequestSchema,
   DirectorSideMessageCreateRequestSchema,
   DirectorSideThreadCreateRequestSchema,
@@ -139,7 +142,17 @@ export function createDirectorRoutes(deps: Readonly<DirectorRouteDeps>): Hono<Ap
     const commandContext = requireCommandContext(c, "director.message.create");
     const outcome = await deps.directorService.createMessage(ctx, requestContext, command, commandContext);
     if (outcome.replayed) {
-      return replayResponse(c, outcome.responseBody, outcome.responseStatus);
+      const validStatus =
+        outcome.replayStatus === "succeeded"
+          ? outcome.responseStatus >= 200 && outcome.responseStatus < 300
+          : outcome.responseStatus >= 400 && outcome.responseStatus <= 599;
+      if (!validStatus)
+        throw new DomainError("system.unknown", { message: "Director 重放状态与 HTTP 状态不一致" });
+      const response = replayResponse(c, outcome.responseBody, outcome.responseStatus);
+      // 此服务的失败 replay 只来自已持久化的 failed_final，首次失败和前置拒绝不经过这里。
+      if (outcome.replayStatus === "failed_final")
+        response.headers.set(DIRECTOR_FINAL_REPLAY_HEADER, DIRECTOR_FINAL_REPLAY_VALUE);
+      return response;
     }
     return ok(c, directorTurnResultToResponse(outcome.result));
   });
