@@ -307,9 +307,8 @@ describe("Director 对话页面", () => {
     expect(screen.getByText(/director.turn_in_progress/u)).toBeInTheDocument();
     expect(screen.getByText(/请求编号/u)).toBeInTheDocument();
     view.rerender(createElement(Harness, { controller, projection: query(), status: "OUTLINE" }));
-    expect(screen.getByRole("button", { name: "按原内容重试" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "按原内容重试" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "作为新一轮发送" })).toBeDisabled();
-    view.rerender(createElement(Harness, { controller, projection: query() }));
     await user.click(retry);
     await waitFor(() => {
       expect(calls).toHaveLength(2);
@@ -536,6 +535,97 @@ describe("Director 对话页面", () => {
     }
   });
 
+  it("同步结果已确认后可停止挂起的历史读取，保留成功证据并释放发送", async () => {
+    const pendingRead = deferred<{ messages: []; hasNextPage: false }>();
+    let readSignal: AbortSignal | undefined;
+    const { controller, calls } = fixture({
+      readHistory: ({ signal }) => {
+        readSignal = signal;
+        return pendingRead.promise;
+      }
+    });
+    render(createElement(Harness, { controller, projection: query() }));
+    const user = userEvent.setup();
+    try {
+      const input = screen.getByRole("textbox", { name: "你的想法" });
+      await user.type(input, "已确认");
+      await user.click(screen.getByRole("button", { name: /发送消息/u }));
+      await waitFor(() => {
+        expect(readSignal).toBeDefined();
+      });
+      expect(controller.getSnapshot().turn).toMatchObject({
+        status: "succeeded",
+        settlement: { type: "sync_response" },
+        view: { kind: "paired" }
+      });
+      expect(controller.getSnapshot().busy).toBe(true);
+      await user.click(screen.getByRole("button", { name: "停止等待" }));
+      await waitFor(() => {
+        expect(controller.getSnapshot().busy).toBe(false);
+      });
+      expect(readSignal?.aborted).toBe(true);
+      expect(controller.getSnapshot().turn).toMatchObject({
+        status: "succeeded",
+        settlement: { type: "sync_response" },
+        view: { kind: "paired" }
+      });
+      expect(calls).toHaveLength(1);
+      expect(input).toHaveValue("");
+      await user.type(input, "下一轮");
+      expect(screen.getByRole("button", { name: /发送消息/u })).toBeEnabled();
+    } finally {
+      await controller.dispose();
+      pendingRead.resolve({ messages: [], hasNextPage: false });
+    }
+  });
+
+  it("对账重放成功后的挂起读取也可停止，窗口和成功结果都能收敛", async () => {
+    vi.useFakeTimers();
+    const pendingRead = deferred<{ messages: []; hasNextPage: false }>();
+    let readSignal: AbortSignal | undefined;
+    let reads = 0;
+    let writes = 0;
+    const { controller, calls } = fixture({
+      send: (body) => (++writes === 1 ? Promise.reject(new Error("响应丢失")) : Promise.resolve(pair(body))),
+      readHistory: ({ signal }) => {
+        if (++reads === 1) return Promise.resolve({ messages: [], hasNextPage: false });
+        readSignal = signal;
+        return pendingRead.promise;
+      }
+    });
+    render(createElement(Harness, { controller, projection: query() }));
+    try {
+      await act(async () => {
+        await controller.send("对账后成功");
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(controller.getSnapshot()).toMatchObject({
+        reconciling: true,
+        activeRequest: "get",
+        turn: { status: "succeeded", settlement: { type: "sync_response" } }
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "停止等待" }));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(readSignal?.aborted).toBe(true);
+      expect(controller.getSnapshot()).toMatchObject({
+        busy: false,
+        reconciling: false,
+        activeRequest: null,
+        turn: { status: "succeeded", settlement: { type: "sync_response" } }
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      expect(reads).toBe(2);
+      expect(calls).toHaveLength(2);
+    } finally {
+      await controller.dispose();
+      pendingRead.resolve({ messages: [], hasNextPage: false });
+    }
+  });
+
   it("加载更早消息走历史命令，读取错误显示安全文案和恢复动作", async () => {
     const older = vi.fn(() => Promise.resolve());
     const refresh = vi.fn(() => Promise.resolve());
@@ -643,7 +733,7 @@ describe("Director 对话页面", () => {
         return Promise.resolve(pair(body, 2));
       }
     });
-    render(createElement(Harness, { controller, projection: query() }));
+    const view = render(createElement(Harness, { controller, projection: query() }));
     await act(async () => {
       await controller.send("旧想法");
     });
@@ -664,7 +754,10 @@ describe("Director 对话页面", () => {
     expect(controller.getSnapshot().turn?.status).toBe("succeeded");
     expect(controller.getSnapshot().retainedTurns).toHaveLength(1);
     expect(screen.getByLabelText("阶段条件")).toHaveTextContent("false/true");
+    view.rerender(createElement(Harness, { controller, projection: query(), status: "OUTLINE" }));
     const oldRetry = screen.getByRole("button", { name: "继续对账" });
+    expect(oldRetry).toBeEnabled();
+    expect(screen.getByRole("button", { name: /发送消息/u })).toBeDisabled();
     await act(async () => {
       fireEvent.click(oldRetry);
       await vi.advanceTimersByTimeAsync(0);

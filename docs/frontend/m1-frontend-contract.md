@@ -418,7 +418,8 @@ Zustand 只存 UI 状态：当前侧栏折叠、当前打开的弹窗、当前�
 
 Writer generate 是 `POST` 并要求 `Accept: text/event-stream`、CSRF、Idempotency-Key，所以前端不能用原生 `EventSource` 消费它；`EventSource` 只适合 GET 且不能稳定携带这些写请求 header。M1 用 `fetch` + `ReadableStream` 解析 SSE。
 
-同源代理必须透明保留 method/body、cookie/`Set-Cookie`、`Accept` / `Content-Type`、CSRF、trace 与 idempotency headers。
+同源代理必须透明保留 method/body、cookie/`Set-Cookie`、`Accept` / `Content-Type`、CSRF、trace 与 idempotency headers，
+包括 Director 失败重放的 `X-Director-Idempotency-Status` 响应头。
 非 2xx JSON 错误仍交给 API client 转为 `ApiError`；只有成功的 `text/event-stream` 响应进入 SSE parser。代理不得把 Writer
 流缓冲到 terminal 才一次返回；浏览器 abort 只关闭本地 reader / 下游订阅并释放相关资源，不能被 UI 描述成取消后台 Writer。
 
@@ -596,6 +597,9 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
 - `request.idempotency_in_progress` 与未知 abort 采用有界 refetch/poll 对账；HTTP 断开不等于后端取消。只有服务端已返回
   failed-final，或用户明确发起一个新的 turn，才生成新的 key/client ID。终态错误可标红原 user，但“重试同一内容”不能
   在不辨认已落库消息的情况下盲目追加。
+- 对错误码本身无法判定是否终态的 Director 消息 POST，有效错误响应携带服务端的
+  `X-Director-Idempotency-Status: failed_final` 时，将该次同 key 重放作为持久失败的权威证据；
+  缺头、未知头值及保护区外拒绝不能结算已有未知身份。先前已冻结的失败也可通过显式同 key 重放取得证明。
 - 有界窗口开始立即 GET，之后按窗口开始后的累计 `5 / 11 / 19 / 29` 秒安排 GET，30 秒截止。
   同一窗口最多一轮在途；前一轮未结束时错过的时点不补发，轮次结束后只安排下一个尚未到达的时点。定时器因浏览器调度而晚到时，
   在截止前可执行一次；恢复执行时若已达截止时间，不再启动 GET 或 replay。每轮仍先 GET，任何 POST replay 均复用冻结的
@@ -618,6 +622,7 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
   对应的当前或保留 turn；同一 owner 有请求或窗口在途时不得切换。切换时保留原当前 turn 和证据；conflict 与已有
   POST 终态不可重放。继续 unknown 使用既有 bounded window，retryable 使用既有显式重试路径；均先 GET，再仅以原 key、
   client ID、body、trace 重放，用户显式选择未结算旧 key 时，即使 GET 已有消息对也可重放以确认该 key 的结局。
+  项目已推进时禁止发送新消息，但仍允许显式继续已有身份，让服务端重放已冻结结局或裁决旧任务。
 - “进入大纲阶段”必须是用户显式按钮，不由 Director 回复文本或 `auto_advance` 自动推进。前端在本地 main turn pending
   时禁用按钮，但仍以服务端共享 lease 的 `director.turn_in_progress` 为权威竞态保护；一次点击生成并复用同一
   `user_decision_id + Idempotency-Key`，HTTP 未知结果先 refetch project，不重复推进。

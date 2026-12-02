@@ -77,6 +77,8 @@ export interface DirectorTurnSnapshot {
   readonly projectRefreshError: unknown;
   readonly reconciling: boolean;
   readonly busy: boolean;
+  /** 当前可由 detach 结束的本地等待；与发送 key 是否结算相互独立。 */
+  readonly activeRequest: "post" | "get" | null;
   /** 尚需展示或诊断的旧回合；新意图不能覆盖旧 key 的未知结局。 */
   readonly retainedTurns: readonly RetainedDirectorTurn[];
 }
@@ -89,6 +91,7 @@ export const EMPTY_DIRECTOR_TURN_SNAPSHOT: DirectorTurnSnapshot = Object.freeze(
   projectRefreshError: null,
   reconciling: false,
   busy: false,
+  activeRequest: null,
   retainedTurns: Object.freeze([])
 });
 
@@ -165,6 +168,7 @@ const RECONCILIATION_OFFSETS_MS = [5_000, 11_000, 19_000, 29_000];
 
 function classifyFailure(error: unknown): Failure {
   if (error instanceof ApiError) {
+    if (error.directorFinalReplay === true) return "final";
     if (error.errorCode === "request.idempotency_in_progress") return "processing";
     if (
       error.errorCode === "director.turn_in_progress" ||
@@ -247,7 +251,8 @@ function createTurnOwner(
       ...changes,
       turn: owner.turn,
       traceId: owner.traceId,
-      busy: owner.busy || owner.window !== undefined
+      busy: owner.busy || owner.window !== undefined,
+      activeRequest: owner.requestKind ?? (owner.postQueued ? "post" : null)
     });
     for (const listener of [...listeners]) {
       if (!alive(owner)) break;
@@ -334,6 +339,7 @@ function createTurnOwner(
             controller.abort(new DirectorTurnControllerError("权威历史读取超时"));
           }, timeoutMs);
     try {
+      publish(owner);
       // 先登记取消所有权，port 同步重入 detach/dispose 时也不能遗失请求。
       const operation = Promise.resolve().then(() => {
         assertActive(owner, window);
@@ -346,6 +352,7 @@ function createTurnOwner(
       if (owner.request === controller) {
         delete owner.request;
         delete owner.requestKind;
+        publish(owner);
       }
     }
   }
@@ -546,7 +553,9 @@ function createTurnOwner(
     if (
       owner.unsettled &&
       (failure === "local" ||
-        (failure === "final" && (!(error instanceof ApiError) || !KEY_FINAL_FAILURES.has(error.errorCode))))
+        (failure === "final" &&
+          (!(error instanceof ApiError) ||
+            (!error.directorFinalReplay && !KEY_FINAL_FAILURES.has(error.errorCode)))))
     )
       failure = "unknown";
     if (failure === "processing" || failure === "unknown" || failure === "retryable") owner.unsettled = true;

@@ -54,7 +54,8 @@ function handoffSnapshot(snapshot: DirectorTurnSnapshot): DirectorTurnSnapshot |
     ...snapshot,
     turn: turn && needsUnknown ? reduceDirectorTurn(turn, { type: "outcome_unknown" }).state : turn,
     busy: false,
-    reconciling: false
+    reconciling: false,
+    activeRequest: null
   });
 }
 

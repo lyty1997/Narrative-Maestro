@@ -19,6 +19,8 @@ import { createAppQueryClient } from "../../apps/web/src/api/query-policy.ts";
 import { createSessionQueryClientOwner } from "../../apps/web/src/api/session-query-client.ts";
 import { useLocalQueryValue } from "../../apps/web/src/api/use-local-query-value.ts";
 import { sendDirectorMessage, type DirectorHistoryPage } from "../../apps/web/src/features/director/api.ts";
+import { selectDirectorStageReadiness } from "../../apps/web/src/features/director/chat-model.ts";
+import { DirectorHistory } from "../../apps/web/src/features/director/history.ts";
 import {
   createDirectorTurnController,
   DirectorTurnControllerError,
@@ -346,6 +348,7 @@ describe("Director turn 真实 transport 与历史缓存", () => {
       await waitFor(() => {
         expect(writes).toHaveLength(1);
       });
+      expect(first.getSnapshot().activeRequest).toBe("post");
       const intent = first.getSnapshot().turn?.intent;
       await first.dispose();
       await sending;
@@ -361,6 +364,7 @@ describe("Director turn 真实 transport 与历史缓存", () => {
       expect(view.result.current.history?.messages).toEqual([]);
       const resumed = createController();
       expect(resumed.getSnapshot().turn).toMatchObject({ intent, status: "outcome_unknown" });
+      expect(resumed.getSnapshot().activeRequest).toBeNull();
       expect(() => resumed.send("不能丢失旧身份")).toThrow(DirectorTurnControllerError);
 
       // 首次重挂载读早于服务端提交，不能把空历史当作旧操作已完成。
@@ -1497,6 +1501,126 @@ describe("Director turn 真实 transport 与历史缓存", () => {
       error: { errorCode: "llm.gateway_circuit_tripped" }
     });
     expect(controller.getSnapshot().turn?.status).toBe("succeeded");
+  });
+
+  it.each([
+    { code: "llm.gateway_circuit_tripped", params: { input_budget_tokens: 10, required_tokens: 11 } },
+    { code: "llm.gateway_circuit_tripped", params: { gateway_error_code: "llm.provider_protocol_error" } },
+    { code: "system.unknown", params: {} }
+  ])("旧 Gateway 失败经同 key 终态重放后不再阻挡阶段推进：%j", async ({ code, params }) => {
+    const posts: { body: string; key: string | null }[] = [];
+    const nextUser = {
+      ...user,
+      id: id(3),
+      client_message_id: id(3),
+      content: "新一轮",
+      sequence: 2,
+      task_id: id(20)
+    };
+    const nextReply = { ...reply, id: id(4), sequence: 3, reply_to_message_id: nextUser.id, task_id: id(20) };
+    let afterNewTurn = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((path: string, init: RequestInit) => {
+        if (path === "/api/auth/csrf") return Promise.resolve(success({ csrf_token: "csrf-token" }));
+        if (init.method === "POST") {
+          if (typeof init.body !== "string") throw new Error("缺少请求正文");
+          posts.push({ body: init.body, key: new Headers(init.headers).get("Idempotency-Key") });
+          if (posts.length === 2) {
+            afterNewTurn = true;
+            return Promise.resolve(
+              success({ mode: "sync", user_message: nextUser, assistant_message: nextReply, task_id: id(20) })
+            );
+          }
+          return Promise.resolve(
+            Response.json(
+              { error_code: posts.length === 3 ? code : "llm.gateway_circuit_tripped", params, ...meta },
+              {
+                status: 503,
+                headers: posts.length === 3 ? { "X-Director-Idempotency-Status": "failed_final" } : {}
+              }
+            )
+          );
+        }
+        return Promise.resolve(
+          pageResponse({ ...empty, items: afterNewTurn ? [nextReply, nextUser, user] : [user] })
+        );
+      })
+    );
+    let next = 0;
+    const controller = createDirectorTurnController({
+      ports: createDirectorTurnPorts(client, projectId),
+      createMessageId: () => (++next === 1 ? user.id : nextUser.id),
+      createKey: () => parseIdempotencyKey(`director.message.create:${id(100 + next)}`),
+      createTraceId: () => traceId
+    });
+    controllers.push(controller);
+    await controller.send("海边");
+    expect(controller.getSnapshot().turn?.status).toBe("retryable");
+    const oldKey = controller.getSnapshot().turn?.intent.key;
+    if (!oldKey) throw new Error("缺少旧身份");
+    await controller.startNewTurn("新一轮");
+    const history = new DirectorHistory({
+      pages: [{ ...empty, items: [nextReply, nextUser, user] }],
+      pageParams: [null]
+    });
+    expect(selectDirectorStageReadiness(history, controller.getSnapshot()).mainTurnPending).toBe(true);
+    await controller.continueReconciliation(oldKey);
+    expect(posts[2]).toEqual(posts[0]);
+    expect(controller.getSnapshot().turn).toMatchObject({
+      status: "failed_final",
+      settlement: { type: "failed_final", reason: code },
+      view: { kind: "pending_reply", user }
+    });
+    expect(selectDirectorStageReadiness(history, controller.getSnapshot())).toEqual({
+      hasSuccessfulPair: true,
+      mainTurnPending: false
+    });
+  });
+
+  it.each(["failed_retryable", "FAILED_FINAL", "failed_final, failed_final"])(
+    "未知终态响应头值 %s 不能结束原身份",
+    async (header) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((path: string, init: RequestInit) => {
+          if (path === "/api/auth/csrf") return Promise.resolve(success({ csrf_token: "csrf-token" }));
+          if (init.method !== "POST") return Promise.resolve(pageResponse(empty));
+          return Promise.resolve(
+            Response.json(
+              { error_code: "llm.gateway_circuit_tripped", params: {}, ...meta },
+              { status: 503, headers: { "X-Director-Idempotency-Status": header } }
+            )
+          );
+        })
+      );
+      const controller = createController();
+      await controller.send("海边");
+      await controller.retry();
+      expect(controller.getSnapshot().turn).toMatchObject({ status: "retryable", settlement: null });
+    }
+  );
+
+  it("CSRF token 请求上的终态头不能冒充 Director POST 的结局", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((path: string) => {
+        if (path !== "/api/auth/csrf") throw new Error("不应发送 Director POST");
+        return Promise.resolve(
+          Response.json(
+            { error_code: "llm.gateway_circuit_tripped", params: {}, ...meta },
+            { status: 503, headers: { "X-Director-Idempotency-Status": "failed_final" } }
+          )
+        );
+      })
+    );
+    const outcome = await sendDirectorMessage(
+      projectId,
+      { client_message_id: user.id, content: user.content, response_mode: "sync" },
+      { idempotencyKey: parseIdempotencyKey(`director.message.create:${id(100)}`), traceId }
+    ).catch((error: unknown) => error);
+    expect(outcome).toMatchObject({ errorCode: "llm.gateway_circuit_tripped" });
+    expect(outcome).toMatchObject({ directorFinalReplay: undefined });
   });
 
   it("superseded 同时重读项目与历史，两个真实 GET 共用操作 trace", async () => {

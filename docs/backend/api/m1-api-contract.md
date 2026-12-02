@@ -1030,6 +1030,11 @@ M1 固定同步返回，`response_mode` 只接受字面量 `"sync"`。`"stream"`
 末尾，才允许同 task 重试 provider。anchor 已后移或项目已推进时，同 key 也必须 final
 `director.turn_superseded`。物理 provider attempt 可能多次，usage 必须逐次记账；消息对保持 exactly-once。
 
+**终态证明**：同 key 命中已持久化 `failed_final` 并重放错误时，响应附带
+`X-Director-Idempotency-Status: failed_final`；首次失败、`failed_retryable`、保护区外拒绝及成功响应均不附带该头。
+该头只表达当前请求 key 的持久终态，不修改原有冻结错误 payload 或 status，也适用于升级前已冻结的失败；
+不能仅凭 `llm.gateway_circuit_tripped`、预算参数或一次读取推断该状态。
+
 同一 `tenant_id + conversation_id` 的主线程一次只允许一个 Director turn。相同 key + hash 的执行中 replay 返回
 `request.idempotency_in_progress`；不同 key 争用活 turn lease 返回 `director.turn_in_progress`，且不得写入该条 user
 message。该争用结果记为 `failed_retryable`；用户 refetch 后显式重试复用原 key/client/task，服务端不得自动循环，也不得

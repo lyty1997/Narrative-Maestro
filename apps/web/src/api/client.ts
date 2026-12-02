@@ -8,6 +8,8 @@ import {
   CONFLICT_ERROR_CODES,
   CONTENT_SAFETY_ERROR_CODES,
   ContentSafetyBlockedFailureBodySchema,
+  DIRECTOR_FINAL_REPLAY_HEADER,
+  DIRECTOR_FINAL_REPLAY_VALUE,
   ErrorCodeSchema,
   SseFramingLimitsSchema,
   UuidSchema,
@@ -163,6 +165,8 @@ export class ApiError extends Error {
   readonly current?: unknown;
   readonly blockedTerms?: readonly ContentSafetyBlockedTerm[];
   readonly blockedTermsTruncated?: boolean;
+  /** 仅从当前 Director 消息 POST 的有效错误响应读取的持久终态证明。 */
+  readonly directorFinalReplay?: true;
 
   constructor(
     response: Readonly<{
@@ -174,6 +178,7 @@ export class ApiError extends Error {
       current?: unknown;
       blockedTerms?: readonly ContentSafetyBlockedTerm[];
       blockedTermsTruncated?: boolean;
+      directorFinalReplay?: true;
     }>
   ) {
     super(`API request failed (${response.errorCode})`);
@@ -191,6 +196,7 @@ export class ApiError extends Error {
     if (response.blockedTermsTruncated !== undefined) {
       this.blockedTermsTruncated = response.blockedTermsTruncated;
     }
+    if (response.directorFinalReplay === true) this.directorFinalReplay = true;
   }
 }
 
@@ -598,7 +604,7 @@ function isContentSafetyErrorCode(errorCode: ErrorCode): boolean {
   return CONTENT_SAFETY_ERROR_CODES.some((candidate) => candidate === errorCode);
 }
 
-async function apiErrorFromResponse(response: Response): Promise<ApiError> {
+async function apiErrorFromResponse(response: Response, directorMessageResponse = false): Promise<ApiError> {
   const rawBody = await readJsonBody(response);
   const parsed = ERROR_ENVELOPE_SCHEMA.safeParse(rawBody);
   if (!parsed.success) {
@@ -646,8 +652,21 @@ async function apiErrorFromResponse(response: Response): Promise<ApiError> {
     traceId: body.trace_id,
     ...(hasCurrent ? { current: body.current } : {}),
     ...(blockedTerms === undefined ? {} : { blockedTerms }),
-    ...(blockedTermsTruncated === undefined ? {} : { blockedTermsTruncated })
+    ...(blockedTermsTruncated === undefined ? {} : { blockedTermsTruncated }),
+    ...(directorMessageResponse &&
+    response.headers.get(DIRECTOR_FINAL_REPLAY_HEADER) === DIRECTOR_FINAL_REPLAY_VALUE
+      ? { directorFinalReplay: true as const }
+      : {})
   });
+}
+
+/** token 读取或其他 endpoint 的错误绝不能结算 Director 消息 key。 */
+function isDirectorMessageResponse(prepared: PreparedRequest): boolean {
+  return (
+    prepared.method === "POST" &&
+    /^\/api\/v1\/projects\/[^/]+\/director\/messages$/u.test(prepared.pathname) &&
+    prepared.context.idempotencyKey?.startsWith("director.message.create:") === true
+  );
 }
 
 async function parseSuccessEnvelope<TResponseSchema extends z.ZodType>(
@@ -885,7 +904,7 @@ async function requestWithPolicy(prepared: PreparedRequest): Promise<PolicyRespo
     return { response: firstResponse, sessionEpoch: epoch, epochCoordinator };
   }
   const firstError = await consumeResponseWithinSessionEpoch(firstResponse, epochCoordinator, epoch, () =>
-    apiErrorFromResponse(firstResponse)
+    apiErrorFromResponse(firstResponse, isDirectorMessageResponse(prepared))
   );
   if (firstError.errorCode !== "auth.csrf_invalid") {
     throw firstError;
@@ -907,7 +926,7 @@ async function requestWithPolicy(prepared: PreparedRequest): Promise<PolicyRespo
   );
   if (!secondResponse.ok) {
     throw await consumeResponseWithinSessionEpoch(secondResponse, epochCoordinator, epoch, () =>
-      apiErrorFromResponse(secondResponse)
+      apiErrorFromResponse(secondResponse, isDirectorMessageResponse(prepared))
     );
   }
   return { response: secondResponse, sessionEpoch: epoch, epochCoordinator };

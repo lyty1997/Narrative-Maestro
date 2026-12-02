@@ -429,16 +429,19 @@ export function DirectorChatView({
           controller &&
           isCurrent &&
           snapshot.busy &&
-          !snapshot.reconciling &&
-          turn.settlement === null &&
-          turn.status !== "conflict" &&
-          turn.status !== "failed_final";
-        if (isSettledSuccess) return null;
+          snapshot.activeRequest !== null &&
+          (!snapshot.reconciling || (turn.settlement !== null && snapshot.activeRequest === "get"));
+        if (isSettledSuccess && !canDetach) return null;
         return (
           <div className={styles["turnNotice"]} data-turn-status={turn.status} key={turn.intent.key}>
             <div role={turn.status === "conflict" || turn.status === "failed_final" ? "alert" : "status"}>
               <strong>{turnDescription(turn)}</strong>
-              {canDetach ? <p>停止等待后，服务端可能仍在处理本轮消息。</p> : null}
+              {canDetach && snapshot.activeRequest === "post" ? (
+                <p>停止等待后，服务端可能仍在处理本轮消息。</p>
+              ) : null}
+              {canDetach && snapshot.activeRequest === "get" && turn.settlement !== null ? (
+                <p>停止读取不会丢失已确认的结果。</p>
+              ) : null}
               {turn.view.kind === "absent" ? <p>原内容：{turn.intent.body.content}</p> : null}
               {error ? (
                 <p>
@@ -449,12 +452,7 @@ export function DirectorChatView({
             </div>
             {controller && canContinueDirectorTurn(turn) ? (
               <button
-                disabled={
-                  projectStatus !== "INSPIRATION" ||
-                  snapshot.busy ||
-                  snapshot.reconciling ||
-                  snapshot.turn?.status === "conflict"
-                }
+                disabled={snapshot.busy || snapshot.reconciling || snapshot.turn?.status === "conflict"}
                 type="button"
                 onClick={() => {
                   execute(() =>

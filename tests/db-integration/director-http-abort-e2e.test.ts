@@ -8,6 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import {
   STATIC_TOOL_REGISTRY,
+  DirectorGatewayError,
   buildSystemDb,
   buildTenantDb,
   createContextOrchestrator,
@@ -393,6 +394,121 @@ async function waitForItemCount<T>(
 }
 
 describe("Director HTTP abort（真 PG）", () => {
+  it.each([true, false])("相同 Gateway 错误按持久状态区分重放证明（retryable=%s）", async (retryable) => {
+    const seed = await seedDirector();
+    let calls = 0;
+    const gateway: DirectorLlmGatewayPort = {
+      planCall: () => ({
+        model: MODEL,
+        inputBudgetTokens: 16_000,
+        maxOutputTokens: 4_000,
+        contextWindowTokens: 32_000
+      }),
+      callStream: () => {
+        calls++;
+        return Promise.reject(new DirectorGatewayError("llm.provider_timeout", retryable, {}, [], null));
+      }
+    };
+    const service = createService(seed, gateway);
+    const app = buildApp(seed, service);
+    const key = `director.message.create:${createUuidV7()}`;
+    const path = `/api/v1/projects/${seed.projectId}/director/messages`;
+    const body = JSON.stringify({
+      client_message_id: createUuidV7(),
+      content: "比较失败状态",
+      response_mode: "sync"
+    });
+    const request = () =>
+      app.request(path, { method: "POST", headers: writeHeaders(key, createUuidV7()), body });
+    try {
+      const first = await request();
+      expect(first.status).toBe(503);
+      expect(first.headers.get("X-Director-Idempotency-Status")).toBeNull();
+      expect(await first.json()).toMatchObject({
+        error_code: "llm.gateway_circuit_tripped",
+        params: { gateway_error_code: "llm.provider_timeout" }
+      });
+      if (client === null) throw new Error("测试数据库尚未初始化");
+      const records = await client.system`
+        select status, response_body from idempotency_keys
+        where tenant_id = ${seed.ctx.tenantId} and idempotency_key = ${key}
+      `;
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject({ status: retryable ? "failed_retryable" : "failed_final" });
+      const replay = await request();
+      expect(replay.status).toBe(503);
+      expect(replay.headers.get("X-Director-Idempotency-Status")).toBe(retryable ? null : "failed_final");
+      expect(await replay.json()).toMatchObject({
+        error_code: "llm.gateway_circuit_tripped",
+        params: { gateway_error_code: "llm.provider_timeout" }
+      });
+      expect(calls).toBe(retryable ? 2 : 1);
+    } finally {
+      await service.close();
+    }
+  });
+
+  it("真实 context 预算不足会冻结最终失败，原 key 重放给出终态证明", async () => {
+    const seed = await seedDirector();
+    const callStream = () => Promise.reject(new Error("预算不足时不应调用 Gateway"));
+    const gateway: DirectorLlmGatewayPort = {
+      planCall: () => ({
+        model: MODEL,
+        inputBudgetTokens: 1,
+        maxOutputTokens: 4_000,
+        contextWindowTokens: 32_000
+      }),
+      callStream
+    };
+    const service = createService(seed, gateway);
+    const app = buildApp(seed, service);
+    const key = `director.message.create:${createUuidV7()}`;
+    const path = `/api/v1/projects/${seed.projectId}/director/messages`;
+    const body = JSON.stringify({
+      client_message_id: createUuidV7(),
+      content: "超出预算",
+      response_mode: "sync"
+    });
+    const request = () =>
+      app.request(path, { method: "POST", headers: writeHeaders(key, createUuidV7()), body });
+    try {
+      const first = await request();
+      expect(first.status).toBe(503);
+      expect(first.headers.get("X-Director-Idempotency-Status")).toBeNull();
+      const firstBody: unknown = await first.json();
+      expect(firstBody).toMatchObject({
+        error_code: "llm.gateway_circuit_tripped",
+        params: { input_budget_tokens: 1 }
+      });
+      if (
+        typeof firstBody !== "object" ||
+        firstBody === null ||
+        !("params" in firstBody) ||
+        typeof firstBody.params !== "object" ||
+        firstBody.params === null ||
+        !("required_tokens" in firstBody.params) ||
+        typeof firstBody.params.required_tokens !== "number"
+      )
+        throw new Error("预算错误缺少 required_tokens");
+      expect(firstBody.params.required_tokens).toBeGreaterThan(1);
+      if (client === null) throw new Error("测试数据库尚未初始化");
+      const records = await client.system`
+        select status from idempotency_keys
+        where tenant_id = ${seed.ctx.tenantId} and idempotency_key = ${key}
+      `;
+      expect(records[0]).toMatchObject({ status: "failed_final" });
+      const replay = await request();
+      expect(replay.status).toBe(503);
+      expect(replay.headers.get("X-Director-Idempotency-Status")).toBe("failed_final");
+      expect(await replay.json()).toMatchObject({
+        error_code: "llm.gateway_circuit_tripped",
+        params: firstBody.params
+      });
+    } finally {
+      await service.close();
+    }
+  });
+
   it("Request abort 不传播到 provider；后台完成后 GET/replay 消息、usage 与事件精确一次", async () => {
     const seed = await seedDirector();
     const controlledGateway = createControlledGateway(seed);
