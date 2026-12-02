@@ -17,6 +17,7 @@ import { qk } from "../../apps/web/src/api/query-keys.ts";
 import { createAppQueryClient } from "../../apps/web/src/api/query-policy.ts";
 import { createSessionQueryClientOwner } from "../../apps/web/src/api/session-query-client.ts";
 import { InspirationChat } from "../../apps/web/src/features/director/director-chat.tsx";
+import type { DirectorTurnSnapshot } from "../../apps/web/src/features/director/turn-controller.ts";
 import { WorkspaceProjectProvider } from "../../apps/web/src/features/workspace/project-context.tsx";
 import { ProjectResourceSchema, type DirectorMessageResource } from "@narrative-maestro/shared";
 
@@ -168,6 +169,203 @@ it.each(["保留", "修改", "清空"] as const)(
       });
     } finally {
       resolveFirst(Response.json({ data: {}, meta }));
+    }
+  }
+);
+
+it("冲突后页面可实际刷新历史而不解冻回合或清空草稿", async () => {
+  Object.defineProperty(window.navigator, "locks", {
+    configurable: true,
+    value: { request: (_name: string, _options: LockOptions, run: () => Promise<unknown>) => run() }
+  });
+  let reads = 0;
+  let writes = 0;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      if (pathOf(input) === "/api/auth/csrf")
+        return Promise.resolve(Response.json({ data: { csrf_token: "token" }, meta }));
+      if (init?.method === "POST") {
+        writes++;
+        const userMessage = {
+          id: id(101),
+          client_message_id: id(101),
+          role: "user",
+          content: "错误的身份",
+          sequence: 1,
+          task_id: id(103),
+          reply_to_message_id: null,
+          created_at: "2026-12-01T00:00:00Z"
+        };
+        const reply = {
+          id: id(102),
+          client_message_id: null,
+          role: "director",
+          content: "回复",
+          sequence: 2,
+          task_id: id(103),
+          reply_to_message_id: id(101),
+          created_at: "2026-12-01T00:00:01Z"
+        };
+        return Promise.resolve(
+          Response.json({
+            data: { mode: "sync", user_message: userMessage, assistant_message: reply, task_id: id(103) },
+            meta
+          })
+        );
+      }
+      reads++;
+      return Promise.resolve(
+        Response.json({
+          data: [],
+          meta,
+          page: { cursor: null, next_cursor: null, has_more: false, limit: 50 }
+        })
+      );
+    })
+  );
+  const user = userEvent.setup();
+  render(app());
+  await screen.findByText("故事从这里开始");
+  const input = screen.getByRole("textbox", { name: "你的想法" });
+  await user.type(input, "需要保留的草稿");
+  await user.click(screen.getByRole("button", { name: /发送消息/u }));
+  await screen.findByText(/消息证据发生冲突/u);
+  const before = reads;
+  await user.click(screen.getByRole("button", { name: "重新读取历史" }));
+  await waitFor(() => {
+    expect(reads).toBe(before + 1);
+  });
+  expect(screen.getByText(/消息证据发生冲突/u)).toBeInTheDocument();
+  expect(input).toHaveValue("需要保留的草稿");
+  expect(screen.getByRole("button", { name: /发送消息/u })).toBeDisabled();
+  expect(writes).toBe(1);
+});
+
+it.each(["当前", "保留"] as const)(
+  "%s未结算回合的消息对在分页缓存回收、重入时 GET 失败后仍可见",
+  async (which) => {
+    Object.defineProperty(window.navigator, "locks", {
+      configurable: true,
+      value: { request: (_name: string, _options: LockOptions, run: () => Promise<unknown>) => run() }
+    });
+    const localClient = createAppQueryClient("browser");
+    const defaults = localClient.getDefaultOptions();
+    localClient.setDefaultOptions({ ...defaults, queries: { ...defaults.queries, gcTime: 40 } });
+    let reads = 0;
+    let writes = 0;
+    let failReads = false;
+    const rows: DirectorMessageResource[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        if (pathOf(input) === "/api/auth/csrf")
+          return Promise.resolve(Response.json({ data: { csrf_token: "token" }, meta }));
+        if (init?.method === "POST") {
+          writes++;
+          if (typeof init.body !== "string") throw new Error("缺少正文");
+          const body: unknown = JSON.parse(init.body);
+          if (!body || typeof body !== "object") throw new Error("正文无效");
+          const clientId: unknown = Reflect.get(body, "client_message_id");
+          const content: unknown = Reflect.get(body, "content");
+          if (typeof clientId !== "string" || typeof content !== "string") throw new Error("正文缺字段");
+          const sequence = rows.length + 1;
+          const taskId = id(10 + sequence);
+          const userMessage: DirectorMessageResource = {
+            id: clientId,
+            client_message_id: clientId,
+            role: "user",
+            content,
+            sequence,
+            task_id: taskId,
+            reply_to_message_id: null,
+            created_at: "2026-12-01T00:00:00Z"
+          };
+          const reply: DirectorMessageResource = {
+            id: id(20 + sequence),
+            client_message_id: null,
+            role: "director",
+            content: writes === 1 ? "稍后恢复的回复" : "第二轮的回复",
+            sequence: sequence + 1,
+            task_id: taskId,
+            reply_to_message_id: clientId,
+            created_at: "2026-12-01T00:00:01Z"
+          };
+          rows.push(userMessage, reply);
+          return writes === 1
+            ? Promise.reject(new TypeError("响应丢失"))
+            : Promise.resolve(
+                Response.json({
+                  data: {
+                    mode: "sync",
+                    user_message: userMessage,
+                    assistant_message: reply,
+                    task_id: taskId
+                  },
+                  meta
+                })
+              );
+        }
+        reads++;
+        if (failReads)
+          return Promise.resolve(
+            Response.json({ error_code: "project.not_found", params: {}, ...meta }, { status: 404 })
+          );
+        return Promise.resolve(
+          Response.json({
+            data: [...rows].reverse(),
+            meta,
+            page: { cursor: null, next_cursor: null, has_more: false, limit: 50 }
+          })
+        );
+      })
+    );
+    const user = userEvent.setup();
+    const first = render(app(localClient));
+    try {
+      await screen.findByText("故事从这里开始");
+      await user.type(screen.getByRole("textbox", { name: "你的想法" }), "保留的提问");
+      await user.click(screen.getByRole("button", { name: /发送消息/u }));
+      await screen.findByText("稍后恢复的回复");
+      await waitFor(() => {
+        expect(reads).toBeGreaterThanOrEqual(2);
+      });
+      if (which === "保留") {
+        const input = screen.getByRole("textbox", { name: "你的想法" });
+        await user.clear(input);
+        await user.type(input, "第二轮提问");
+        const start = await screen.findByRole("button", { name: "作为新一轮发送" });
+        await waitFor(() => expect(start).toBeEnabled());
+        await user.click(start);
+        await screen.findByText("第二轮的回复");
+        await waitFor(() => expect(input).toHaveValue(""));
+      }
+      first.unmount();
+      const handoff = localClient.getQueryData<DirectorTurnSnapshot>(qk.directorPendingTurn(project.id));
+      const original = which === "当前" ? handoff?.turn : handoff?.retainedTurns[0]?.turn;
+      expect(original?.view.kind).toBe("paired");
+      expect(original?.settlement).toBeNull();
+      await waitFor(() => {
+        expect(localClient.getQueryData(qk.directorMessages(project.id))).toBeUndefined();
+      });
+      await waitFor(() => {
+        expect(localClient.getQueryData(qk.directorMessageEvidence(project.id))).toBeUndefined();
+      });
+      failReads = true;
+      render(app(localClient));
+      await screen.findByText("历史读取失败");
+      const list = screen.getByRole("list", { name: "按时间顺序排列的对话记录" });
+      await waitFor(() => expect(within(list).getByText("保留的提问")).toBeInTheDocument());
+      expect(within(list).getByText("稍后恢复的回复")).toBeInTheDocument();
+      if (which === "保留") {
+        expect(within(list).getByText("第二轮提问")).toBeInTheDocument();
+        expect(within(list).getByText("第二轮的回复")).toBeInTheDocument();
+      }
+      expect(writes).toBe(which === "当前" ? 1 : 2);
+    } finally {
+      first.unmount();
+      cleanup();
+      localClient.clear();
     }
   }
 );

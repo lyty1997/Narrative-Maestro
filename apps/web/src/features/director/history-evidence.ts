@@ -13,9 +13,24 @@ import { DirectorHistory } from "./history.ts";
 import type { DirectorHistoryPage } from "./api.ts";
 import { DirectorMessageIndex } from "./message-index.ts";
 import type { InfiniteData } from "@tanstack/react-query";
+import type { DirectorTurnSnapshot } from "./turn-controller.ts";
 
 export type DirectorMessageEvidence = readonly Readonly<DirectorMessageResource>[];
 export const EMPTY_DIRECTOR_MESSAGE_EVIDENCE: DirectorMessageEvidence = Object.freeze([]);
+
+/** 回合 owner 的有效行与分页缓存各有生命周期；只取已验证的 view，不取被拒绝的冲突信封。 */
+export function directorTurnMessageEvidence(
+  snapshot: DirectorTurnSnapshot | undefined
+): DirectorMessageEvidence {
+  if (!snapshot) return EMPTY_DIRECTOR_MESSAGE_EVIDENCE;
+  const turns = snapshot.turn
+    ? [...snapshot.retainedTurns.map(({ turn }) => turn), snapshot.turn]
+    : snapshot.retainedTurns.map(({ turn }) => turn);
+  return turns.flatMap(({ view, unresolved }) => [
+    ...(view.kind === "paired" ? [view.user, view.reply] : view.kind === "pending_reply" ? [view.user] : []),
+    ...(unresolved ? [unresolved] : [])
+  ]);
+}
 
 /** 保持分页原样；失败的 GET 或较早的共享 GET 不能覆盖已验证的 POST/GET 行。 */
 export function retainDirectorMessageEvidence(

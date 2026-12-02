@@ -32,11 +32,10 @@ function turnPending(turn: DirectorTurnState): boolean {
   }
 }
 
-/** 只使用索引验证过的 reply target；不通过相邻行或 optimistic 内容猜测配对。 */
-export function selectDirectorStageReadiness(
-  history: DirectorHistory | undefined,
-  snapshot: DirectorTurnSnapshot
-): DirectorStageReadiness {
+function historyReadiness(history: DirectorHistory | undefined): {
+  readonly hasSuccessfulPair: boolean;
+  readonly latestPendingUserId: string | undefined;
+} {
   const pairedUsers = new Set<string>();
   if (history) {
     for (const message of history.messages) {
@@ -46,16 +45,42 @@ export function selectDirectorStageReadiness(
     }
   }
   const latestUser = history?.messages.findLast((message) => message.role === "user");
-  // GET 行不携带 key，不能用同 ID 的失败结局证明它属于被拒绝的本次发送。
   return {
     hasSuccessfulPair: pairedUsers.size > 0,
+    latestPendingUserId: latestUser && !pairedUsers.has(latestUser.id) ? latestUser.id : undefined
+  };
+}
+
+/** 只使用索引验证过的 reply target；不通过相邻行或 optimistic 内容猜测配对。 */
+export function selectDirectorStageReadiness(
+  history: DirectorHistory | undefined,
+  snapshot: DirectorTurnSnapshot
+): DirectorStageReadiness {
+  const { hasSuccessfulPair, latestPendingUserId } = historyReadiness(history);
+  // GET 行不携带 key，不能用同 ID 的失败结局证明它属于被拒绝的本次发送。
+  return {
+    hasSuccessfulPair,
     mainTurnPending:
       snapshot.busy ||
       snapshot.reconciling ||
-      (latestUser !== undefined && !pairedUsers.has(latestUser.id)) ||
+      latestPendingUserId !== undefined ||
       (snapshot.turn !== null && turnPending(snapshot.turn)) ||
       snapshot.retainedTurns.some(({ turn }) => turnPending(turn))
   };
+}
+
+/** 只把仍未结算的本地身份视为持有该消息；已拒绝的同 ID 不证明历史行归属于该 key。 */
+export function hasUnownedPendingDirectorMessage(
+  history: DirectorHistory | undefined,
+  snapshot: DirectorTurnSnapshot
+): boolean {
+  const { latestPendingUserId } = historyReadiness(history);
+  if (!latestPendingUserId) return false;
+  const turns = snapshot.retainedTurns.map(({ turn }) => turn);
+  if (snapshot.turn) turns.push(snapshot.turn);
+  return !turns.some(
+    (turn) => turnPending(turn) && turn.intent.body.client_message_id === latestPendingUserId
+  );
 }
 
 export function visibleDirectorTurns(snapshot: DirectorTurnSnapshot): readonly RetainedDirectorTurn[] {

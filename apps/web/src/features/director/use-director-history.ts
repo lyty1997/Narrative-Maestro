@@ -25,7 +25,13 @@ import { isRetiredSessionQueryClient } from "../../api/session-query-client.ts";
 import { useLocalQueryValue } from "../../api/use-local-query-value.ts";
 import { DIRECTOR_HISTORY_PAGE_SIZE, fetchDirectorMessagesPage, type DirectorHistoryPage } from "./api.ts";
 import { DirectorHistory, DirectorHistoryIntegrityError, recordDirectorPageCursor } from "./history.ts";
-import { EMPTY_DIRECTOR_MESSAGE_EVIDENCE, releaseDirectorMessageEvidence } from "./history-evidence.ts";
+import {
+  directorTurnMessageEvidence,
+  EMPTY_DIRECTOR_MESSAGE_EVIDENCE,
+  releaseDirectorMessageEvidence
+} from "./history-evidence.ts";
+import { DirectorMessageIndex } from "./message-index.ts";
+import type { DirectorTurnSnapshot } from "./turn-controller.ts";
 
 type HistoryPages = InfiniteData<DirectorHistoryPage, string | null>;
 type HistoryKey = ReturnType<typeof qk.directorMessages>;
@@ -372,7 +378,10 @@ function createHistoryScope(client: QueryClient, canonicalProjectId: string) {
   };
 }
 
-export function useDirectorHistory(canonicalProjectId: string): DirectorHistoryQuery {
+export function useDirectorHistory(
+  canonicalProjectId: string,
+  turnSnapshot?: DirectorTurnSnapshot
+): DirectorHistoryQuery {
   const client = useQueryClient();
   const [layoutGeneration, setLayoutGeneration] = useState(0);
   useLayoutEffect(() => {
@@ -389,6 +398,12 @@ export function useDirectorHistory(canonicalProjectId: string): DirectorHistoryQ
   const query = useInfiniteQuery(scope.options);
   const evidenceKey = useMemo(() => qk.directorMessageEvidence(canonicalProjectId), [canonicalProjectId]);
   const evidence = useLocalQueryValue(evidenceKey, EMPTY_DIRECTOR_MESSAGE_EVIDENCE);
+  const handoffKey = useMemo(() => qk.directorPendingTurn(canonicalProjectId), [canonicalProjectId]);
+  const handoff = useLocalQueryValue<DirectorTurnSnapshot | undefined>(handoffKey, undefined);
+  const turnEvidence = useMemo(
+    () => [...directorTurnMessageEvidence(handoff), ...directorTurnMessageEvidence(turnSnapshot)],
+    [handoff, turnSnapshot]
+  );
   useInsertionEffect(scope.commit, [scope]);
   useLayoutEffect(scope.mount, [scope]);
   const entry = scope.cachedQuery();
@@ -398,15 +413,17 @@ export function useDirectorHistory(canonicalProjectId: string): DirectorHistoryQ
   // 投影只描述这份缓存是否可展示。独立保留请求错误，让消费者能按最新的 404 / 网络错误处理。
   const rawProjection = query.data;
   const projection = useMemo(() => {
-    if (!evidence.length || rawProjection instanceof DirectorHistoryIntegrityError) return rawProjection;
+    if ((!evidence.length && !turnEvidence.length) || rawProjection instanceof DirectorHistoryIntegrityError)
+      return rawProjection;
     const data = client.getQueryData<HistoryPages>(qk.directorMessages(canonicalProjectId));
     try {
-      return new DirectorHistory(data ?? { pages: [], pageParams: [] }, evidence, data === undefined);
+      const extra = new DirectorMessageIndex(evidence).merge(turnEvidence).messages;
+      return new DirectorHistory(data ?? { pages: [], pageParams: [] }, extra, data === undefined);
     } catch (error: unknown) {
       if (error instanceof DirectorHistoryIntegrityError) return error;
       throw error;
     }
-  }, [canonicalProjectId, client, evidence, rawProjection]);
+  }, [canonicalProjectId, client, evidence, rawProjection, turnEvidence]);
   useEffect(() => {
     try {
       releaseDirectorMessageEvidence(client, canonicalProjectId);

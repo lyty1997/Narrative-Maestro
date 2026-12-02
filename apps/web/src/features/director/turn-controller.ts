@@ -864,7 +864,7 @@ function createTurnOwner(
     },
     detach() {
       if (!accepting || !current || !alive(current)) return;
-      if (current.requestKind === "post") current.request?.abort();
+      if (current.request) current.request.abort();
       else if (current.postQueued) current.detachPending = true;
     },
     async dispose() {

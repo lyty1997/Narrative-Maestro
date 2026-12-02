@@ -63,7 +63,8 @@ export function staleTimeForQueryKey(queryKey: QueryKey): number {
   if (
     queryKey.length === 3 &&
     ((queryKey[0] === "projects" && queryKey[1] === "reconciliation") ||
-      (queryKey[0] === "director" && (queryKey[1] === "message-evidence" || queryKey[1] === "input")))
+      (queryKey[0] === "director" &&
+        (queryKey[1] === "message-evidence" || queryKey[1] === "input" || queryKey[1] === "pending-turn")))
   )
     return QUERY_STALE_TIME_MS.localEvidence;
   if (queryKey.length === 3 && queryKey[0] === "director" && queryKey[1] === "messages") {

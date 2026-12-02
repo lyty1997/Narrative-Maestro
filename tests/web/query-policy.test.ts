@@ -42,6 +42,7 @@ describe("QueryClient cache policy", () => {
       QUERY_STALE_TIME_MS.localEvidence
     );
     expect(staleTimeForQueryKey(qk.directorInput(PROJECT_ID))).toBe(QUERY_STALE_TIME_MS.localEvidence);
+    expect(staleTimeForQueryKey(qk.directorPendingTurn(PROJECT_ID))).toBe(QUERY_STALE_TIME_MS.localEvidence);
     expect(staleTimeForQueryKey(qk.directorMessages(PROJECT_ID))).toBe(QUERY_STALE_TIME_MS.directorMessages);
     expect(staleTimeForQueryKey(qk.outlineTree(PROJECT_ID))).toBe(QUERY_STALE_TIME_MS.outlineTree);
     expect(staleTimeForQueryKey(qk.rules(PROJECT_ID))).toBe(QUERY_STALE_TIME_MS.ruleList);

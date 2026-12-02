@@ -22,8 +22,13 @@ import { sendDirectorMessage, type DirectorHistoryPage } from "../../apps/web/sr
 import {
   createDirectorTurnController,
   DirectorTurnControllerError,
+  EMPTY_DIRECTOR_TURN_SNAPSHOT,
   type DirectorTurnController
 } from "../../apps/web/src/features/director/turn-controller.ts";
+import {
+  reduceDirectorTurn,
+  startDirectorTurn
+} from "../../apps/web/src/features/director/turn-reconciler.ts";
 import { createDirectorTurnPorts } from "../../apps/web/src/features/director/turn-ports.ts";
 import { useDirectorHistory } from "../../apps/web/src/features/director/use-director-history.ts";
 import { useProjectDetail } from "../../apps/web/src/features/workspace/use-project-detail.ts";
@@ -655,6 +660,109 @@ describe("Director turn 真实 transport 与历史缓存", () => {
       client.clear();
       vi.useRealTimers();
     }
+  });
+
+  it("独立历史视图在分页回收后也能读取已交接回合的消息证据", async () => {
+    const defaults = client.getDefaultOptions();
+    client.setDefaultOptions({ ...defaults, queries: { ...defaults.queries, gcTime: 40 } });
+    let failReads = false;
+    let writes = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((path: string, init: RequestInit) => {
+        if (path === "/api/auth/csrf") return Promise.resolve(success({ csrf_token: "csrf-token" }));
+        if (init.method === "POST") {
+          writes++;
+          return Promise.reject(new TypeError("响应丢失"));
+        }
+        return failReads
+          ? Promise.resolve(
+              Response.json({ error_code: "project.not_found", params: {}, ...meta }, { status: 404 })
+            )
+          : Promise.resolve(pageResponse(complete));
+      })
+    );
+    const first = createController();
+    await first.send("海边");
+    await waitFor(() => {
+      expect(first.getSnapshot().turn?.view.kind).toBe("paired");
+      expect(first.getSnapshot().turn?.settlement).toBeNull();
+    });
+    await first.dispose();
+    await waitFor(() => {
+      expect(client.getQueryData(qk.directorMessages(projectId))).toBeUndefined();
+      expect(client.getQueryData(qk.directorMessageEvidence(projectId))).toBeUndefined();
+    });
+    expect(client.getQueryData(qk.directorPendingTurn(projectId))).toBeTruthy();
+    failReads = true;
+    const wrapper = ({ children }: PropsWithChildren): ReactElement =>
+      createElement(QueryClientProvider, { client }, children);
+    const view = renderHook(() => useDirectorHistory(projectId), { wrapper });
+    await waitFor(() => {
+      expect(view.result.current.error).not.toBeNull();
+      expect(view.result.current.history?.messages).toEqual([user, reply]);
+    });
+    const otherProject = renderHook(() => useDirectorHistory(id(51)), { wrapper });
+    await waitFor(() => {
+      expect(otherProject.result.current.error).not.toBeNull();
+    });
+    expect(otherProject.result.current.history).toBeUndefined();
+    expect(writes).toBe(1);
+  });
+
+  it("交接快照中的未解析回复也会在历史读取失败后显示", async () => {
+    const turn = reduceDirectorTurn(
+      startDirectorTurn({
+        type: "optimistic_started",
+        key: parseIdempotencyKey(`director.message.create:${id(100)}`),
+        body: { client_message_id: user.id, content: user.content, response_mode: "sync" }
+      }),
+      { type: "authoritative_pages_merged", messages: [reply], hasNextPage: true }
+    ).state;
+    expect(turn.unresolved).toEqual(reply);
+    client.setQueryData(qk.directorPendingTurn(projectId), {
+      ...EMPTY_DIRECTOR_TURN_SNAPSHOT,
+      turn,
+      traceId
+    });
+    let mode: "失败" | "匹配" | "矛盾" = "失败";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => {
+        if (mode === "失败")
+          return Promise.resolve(
+            Response.json({ error_code: "project.not_found", params: {}, ...meta }, { status: 404 })
+          );
+        const target = mode === "匹配" ? user : { ...user, task_id: id(99) };
+        return Promise.resolve(pageResponse({ ...empty, items: [target] }));
+      })
+    );
+    const wrapper = ({ children }: PropsWithChildren): ReactElement =>
+      createElement(QueryClientProvider, { client }, children);
+    const view = renderHook(() => useDirectorHistory(projectId), { wrapper });
+    await waitFor(() => {
+      expect(view.result.current.error).not.toBeNull();
+      expect(view.result.current.history?.messages).toEqual([reply]);
+    });
+    expect(view.result.current.history?.replyTarget(reply.id)).toEqual({
+      kind: "unresolved",
+      userId: user.id
+    });
+    mode = "匹配";
+    await act(async () => {
+      await view.result.current.refetch();
+    });
+    await waitFor(() => {
+      expect(view.result.current.history?.replyTarget(reply.id)).toEqual({ kind: "paired", user });
+    });
+    mode = "矛盾";
+    await act(async () => {
+      await view.result.current.refetch();
+    });
+    await waitFor(() => {
+      expect(view.result.current.history).toBeUndefined();
+      expect(view.result.current.error).toMatchObject({ reason: "invalid_target" });
+    });
   });
 
   it("身份证据冲突不会因卸载重挂载而解除冻结", async () => {
@@ -1597,6 +1705,30 @@ describe("Director turn 真实 transport 与历史缓存", () => {
       expect(view.result.current.error).toMatchObject({ reason: "conflicting_message" });
     });
     expect(client.getQueryData(qk.directorMessageEvidence(projectId))).toEqual([user, reply]);
+  });
+
+  it("回合持有的历史证据与分页矛盾时也必须报告完整性错误", async () => {
+    const turn = reduceDirectorTurn(
+      startDirectorTurn({
+        type: "optimistic_started",
+        key: parseIdempotencyKey(`director.message.create:${id(100)}`),
+        body: { client_message_id: user.id, content: user.content, response_mode: "sync" }
+      }),
+      { type: "authoritative_pages_merged", messages: [user, reply], hasNextPage: false }
+    ).state;
+    const snapshot = { ...EMPTY_DIRECTOR_TURN_SNAPSHOT, turn, traceId };
+    client.setQueryData(qk.directorMessages(projectId), {
+      pages: [{ ...complete, items: [reply, { ...user, content: "不同正文" }] }],
+      pageParams: [null]
+    });
+    const wrapper = ({ children }: PropsWithChildren): ReactElement =>
+      createElement(QueryClientProvider, { client }, children);
+    const view = renderHook(() => useDirectorHistory(projectId, snapshot), { wrapper });
+    await waitFor(() => {
+      expect(view.result.current.history).toBeUndefined();
+      expect(view.result.current.error).toMatchObject({ reason: "conflicting_message" });
+    });
+    expect(snapshot.turn.view.kind).toBe("paired");
   });
 
   it("额外证据不能修补原始完整历史缺失的回复目标", async () => {

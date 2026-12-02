@@ -21,6 +21,7 @@ import {
   canContinueDirectorTurn,
   canSendDirectorTurn,
   canStartExplicitDirectorTurn,
+  hasUnownedPendingDirectorMessage,
   selectDirectorStageReadiness,
   visibleDirectorTurns,
   type DirectorStageReadiness
@@ -183,14 +184,10 @@ export function DirectorChatView({
   const allowed =
     projectStatus === "INSPIRATION" && controller !== null && projection !== undefined && !history.error;
   const validInput = DirectorMessageCreateRequestSchema.shape.content.safeParse(draft).success;
-  // 已落库 user 没有可见回复而本页没有原身份时，也只能由用户明确选择开始新一轮。
-  const unownedPending =
-    snapshot.turn === null &&
-    snapshot.retainedTurns.length === 0 &&
-    !snapshot.busy &&
-    !snapshot.reconciling &&
-    readiness.mainTurnPending;
-  const explicitChoice = canStartExplicitDirectorTurn(snapshot) || unownedPending;
+  // 其他页面的最新待回复消息不能由本地较早回合的终态代为结算。
+  const unownedPending = hasUnownedPendingDirectorMessage(projection, snapshot);
+  const explicitChoice =
+    canStartExplicitDirectorTurn(snapshot) || (unownedPending && canSendDirectorTurn(snapshot));
   const ordinarySend = allowed && validInput && !unownedPending && canSendDirectorTurn(snapshot);
   const explicitSend = allowed && validInput && explicitChoice;
 
@@ -337,6 +334,17 @@ export function DirectorChatView({
 
       <div className={styles["historyTools"]}>
         <span>对话记录</span>
+        {!history.error && turns.some(({ turn }) => turn.status === "conflict") ? (
+          <button
+            disabled={history.isFetching}
+            type="button"
+            onClick={() => {
+              execute(() => history.refetch());
+            }}
+          >
+            重新读取历史
+          </button>
+        ) : null}
         {history.hasNextPage ? (
           <button
             disabled={history.isFetchingNextPage}
@@ -417,11 +425,20 @@ export function DirectorChatView({
         const { turn, traceId, error } = item;
         const isCurrent = snapshot.turn === turn;
         const isSettledSuccess = turn.status === "succeeded" && turn.settlement !== null && !error;
+        const canDetach =
+          controller &&
+          isCurrent &&
+          snapshot.busy &&
+          !snapshot.reconciling &&
+          turn.settlement === null &&
+          turn.status !== "conflict" &&
+          turn.status !== "failed_final";
         if (isSettledSuccess) return null;
         return (
           <div className={styles["turnNotice"]} data-turn-status={turn.status} key={turn.intent.key}>
             <div role={turn.status === "conflict" || turn.status === "failed_final" ? "alert" : "status"}>
               <strong>{turnDescription(turn)}</strong>
+              {canDetach ? <p>停止等待后，服务端可能仍在处理本轮消息。</p> : null}
               {turn.view.kind === "absent" ? <p>原内容：{turn.intent.body.content}</p> : null}
               {error ? (
                 <p>
@@ -450,6 +467,16 @@ export function DirectorChatView({
                 {turn.status === "retryable" ? "按原内容重试" : "继续对账"}
               </button>
             ) : null}
+            {canDetach ? (
+              <button
+                type="button"
+                onClick={() => {
+                  controller.detach();
+                }}
+              >
+                停止等待
+              </button>
+            ) : null}
           </div>
         );
       })}
@@ -460,7 +487,11 @@ export function DirectorChatView({
         </p>
       ) : null}
       {explicitChoice ? (
-        <p className={styles["readOnly"]}>上一轮仍可能完成；发送新一轮会保留旧结果供继续对账。</p>
+        <p className={styles["readOnly"]}>
+          {unownedPending
+            ? "最新消息仍可能收到回复；开始新一轮不会取消已有处理。"
+            : "上一轮仍可能完成；发送新一轮会保留旧结果供继续对账。"}
+        </p>
       ) : null}
       {commandError ? (
         <div className={styles["notice"]} role="alert">
@@ -525,8 +556,8 @@ export function DirectorChatView({
 
 export function InspirationChat({ stageSlot }: Pick<DirectorChatViewProps, "stageSlot">): React.ReactElement {
   const project = useWorkspaceProject();
-  const history = useDirectorHistory(project.id);
   const { controller, snapshot } = useProjectTurn(project.id);
+  const history = useDirectorHistory(project.id, snapshot);
   const draftControl = useSessionDirectorDraft(project.id);
   return (
     <DirectorChatView

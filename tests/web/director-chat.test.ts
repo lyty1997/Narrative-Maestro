@@ -320,10 +320,13 @@ describe("Director 对话页面", () => {
   });
 
   it("权威响应冲突时保留草稿并冻结发送与重试", async () => {
+    const refresh = vi.fn(() => Promise.resolve());
     const { controller } = fixture({
       send: (body) => Promise.resolve(pair({ ...body, client_message_id: id(777) }))
     });
-    render(createElement(Harness, { controller, projection: query() }));
+    const view = render(
+      createElement(Harness, { controller, projection: query(history(), { refetch: refresh }) })
+    );
     const user = userEvent.setup();
     const input = screen.getByRole("textbox", { name: "你的想法" });
     await user.type(input, "不应被覆盖");
@@ -331,8 +334,22 @@ describe("Director 对话页面", () => {
     expect(await screen.findByText(/消息证据发生冲突/u)).toBeInTheDocument();
     expect(input).toHaveValue("不应被覆盖");
     expect(screen.getByRole("button", { name: /发送消息/u })).toBeDisabled();
+    const other = pair({
+      client_message_id: id(78),
+      content: "其他页面",
+      response_mode: "sync"
+    }).user_message;
+    view.rerender(
+      createElement(Harness, { controller, projection: query(history([other]), { refetch: refresh }) })
+    );
+    expect(screen.queryByRole("button", { name: "作为新一轮发送" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "继续对账" })).not.toBeInTheDocument();
     expect(screen.getByLabelText("阶段条件")).toHaveTextContent("false/true");
+    await user.click(screen.getByRole("button", { name: "重新读取历史" }));
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(controller.getSnapshot().turn?.status).toBe("conflict");
+    expect(input).toHaveValue("不应被覆盖");
+    expect(screen.getByRole("button", { name: /发送消息/u })).toBeDisabled();
   });
 
   it("未解析目标不靠相邻消息猜配对；未知项目状态保持只读", async () => {
@@ -365,6 +382,158 @@ describe("Director 对话页面", () => {
     await waitFor(() => {
       expect(calls).toHaveLength(1);
     });
+  });
+
+  it("已完成的本地回合不能代表其他页面的新待回复消息", async () => {
+    const { controller, calls } = fixture();
+    await controller.send("本地已完成");
+    const first = calls[0]?.body;
+    if (!first) throw new Error("缺少本地回合");
+    const complete = pair(first);
+    const other = pair({ client_message_id: id(77), content: "另一页面", response_mode: "sync" }, 2);
+    render(
+      createElement(Harness, {
+        controller,
+        projection: query(history([complete.user_message, complete.assistant_message, other.user_message]))
+      })
+    );
+    const user = userEvent.setup();
+    await user.type(screen.getByRole("textbox", { name: "你的想法" }), "新一轮");
+    expect(screen.getByLabelText("阶段条件")).toHaveTextContent("true/true");
+    expect(screen.getByRole("button", { name: /发送消息/u })).toBeDisabled();
+    expect(screen.getByText(/最新消息仍可能收到回复/u)).toBeInTheDocument();
+    expect(calls).toHaveLength(1);
+    await user.click(screen.getByRole("button", { name: "作为新一轮发送" }));
+    await waitFor(() => {
+      expect(calls).toHaveLength(2);
+    });
+  });
+
+  it("被拒绝的同 ID 发送不能代表历史里同一消息的 key 已结算", async () => {
+    const { controller, calls } = fixture({
+      send: () =>
+        Promise.reject(
+          new ApiError({
+            errorCode: "director.message_id_conflict",
+            params: {},
+            httpStatus: ERROR_HTTP_STATUS["director.message_id_conflict"],
+            requestId: UuidSchema.parse(id(990)),
+            traceId: UuidSchema.parse(id(991))
+          })
+        )
+    });
+    await controller.send("旧 ID");
+    const first = calls[0]?.body;
+    if (!first) throw new Error("缺少被拒绝的回合");
+    render(createElement(Harness, { controller, projection: query(history([pair(first).user_message])) }));
+    const user = userEvent.setup();
+    await user.type(screen.getByRole("textbox", { name: "你的想法" }), "新内容");
+    expect(screen.getByRole("button", { name: /发送消息/u })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "作为新一轮发送" })).toBeEnabled();
+  });
+
+  it("页面可停止等待挂起的首次发送并按原身份开始对账", async () => {
+    const pendingPost = deferred<unknown>();
+    const replayPost = deferred<unknown>();
+    const pendingRead = deferred<{ messages: []; hasNextPage: false }>();
+    const readHistory = vi.fn(() => pendingRead.promise);
+    let writes = 0;
+    const { controller, calls } = fixture({
+      send: () => (++writes === 1 ? pendingPost.promise : replayPost.promise),
+      readHistory
+    });
+    render(createElement(Harness, { controller, projection: query() }));
+    const user = userEvent.setup();
+    try {
+      await user.type(screen.getByRole("textbox", { name: "你的想法" }), "慢连接");
+      await user.click(screen.getByRole("button", { name: /发送消息/u }));
+      await waitFor(() => {
+        expect(calls).toHaveLength(1);
+      });
+      await user.click(screen.getByRole("button", { name: "停止等待" }));
+      await waitFor(() => {
+        expect(readHistory).toHaveBeenCalledOnce();
+      });
+      expect(calls[0]?.identity.signal?.aborted).toBe(true);
+      expect(controller.getSnapshot().reconciling).toBe(true);
+      expect(controller.getSnapshot().turn?.settlement).toBeNull();
+      expect(screen.getByRole("textbox", { name: "你的想法" })).toHaveValue("慢连接");
+      await act(async () => {
+        pendingRead.resolve({ messages: [], hasNextPage: false });
+        await pendingRead.promise;
+      });
+      await waitFor(() => {
+        expect(calls).toHaveLength(2);
+      });
+      expect(calls[1]?.identity.idempotencyKey).toBe(calls[0]?.identity.idempotencyKey);
+      expect(calls[1]?.body).toEqual(calls[0]?.body);
+      const body = calls[0]?.body;
+      if (!body) throw new Error("缺少原发送正文");
+      await act(async () => {
+        pendingPost.resolve(pair(body));
+        await pendingPost.promise;
+      });
+      expect(controller.getSnapshot().turn?.settlement).toBeNull();
+      expect(screen.getByRole("textbox", { name: "你的想法" })).toHaveValue("慢连接");
+      await act(async () => {
+        replayPost.resolve(pair(body));
+        await replayPost.promise;
+      });
+      await waitFor(() => {
+        expect(controller.getSnapshot().turn?.settlement?.type).toBe("sync_response");
+      });
+      await waitFor(() => expect(screen.getByRole("textbox", { name: "你的想法" })).toHaveValue(""));
+    } finally {
+      await controller.dispose();
+      pendingPost.resolve({});
+      replayPost.resolve({});
+      pendingRead.resolve({ messages: [], hasNextPage: false });
+    }
+  });
+
+  it("停止等待也能结束显式重试前卡住的历史读取", async () => {
+    const pendingRead = deferred<{ messages: []; hasNextPage: false }>();
+    let reads = 0;
+    let readSignal: AbortSignal | undefined;
+    const { controller, calls } = fixture({
+      send: () =>
+        Promise.reject(
+          new ApiError({
+            errorCode: "director.turn_in_progress",
+            params: {},
+            httpStatus: ERROR_HTTP_STATUS["director.turn_in_progress"],
+            requestId: UuidSchema.parse(id(990)),
+            traceId: UuidSchema.parse(id(991))
+          })
+        ),
+      readHistory: ({ signal }) => {
+        if (++reads === 1) return Promise.resolve({ messages: [], hasNextPage: false });
+        readSignal = signal;
+        return pendingRead.promise;
+      }
+    });
+    render(createElement(Harness, { controller, projection: query() }));
+    const user = userEvent.setup();
+    try {
+      await user.type(screen.getByRole("textbox", { name: "你的想法" }), "稍后重试");
+      await user.click(screen.getByRole("button", { name: /发送消息/u }));
+      await user.click(await screen.findByRole("button", { name: "按原内容重试" }));
+      await waitFor(() => {
+        expect(reads).toBe(2);
+      });
+      await user.click(screen.getByRole("button", { name: "停止等待" }));
+      await waitFor(() => {
+        expect(readSignal?.aborted).toBe(true);
+      });
+      await waitFor(() => {
+        expect(controller.getSnapshot().turn?.status).toBe("retryable");
+      });
+      expect(calls).toHaveLength(1);
+      expect(screen.getByRole("button", { name: "按原内容重试" })).toBeEnabled();
+    } finally {
+      await controller.dispose();
+      pendingRead.resolve({ messages: [], hasNextPage: false });
+    }
   });
 
   it("加载更早消息走历史命令，读取错误显示安全文案和恢复动作", async () => {
