@@ -1155,8 +1155,9 @@ describe("Next.js real rewrite", () => {
       expect(workspaceAnchorResponse.status).toBe(200);
       const workspaceAnchorHtml = await workspaceAnchorResponse.text();
       expect(workspaceAnchorHtml).toContain("正在验证登录状态");
-      expect(workspaceAnchorHtml).toContain("data-workspace-module-mount");
-      expect(workspaceAnchorHtml).toContain("workspace-inspiration-title");
+      expect(workspaceAnchorHtml).toContain("InspirationChat");
+      expect(workspaceAnchorHtml).not.toContain("workspace-inspiration-title");
+      expect(workspaceAnchorHtml).not.toContain("把灵感聊成故事");
       const invalidWorkspaceResponse = await fetch(`${next.origin}/projects/not-a-uuid`, {
         redirect: "manual"
       });

@@ -16,7 +16,7 @@ type Row = readonly [id: string, height: number];
 function list(projectId: string, rows: readonly Row[]): ReactElement {
   return createElement(
     DirectorHistoryViewport,
-    { projectId, firstMessageId: rows[0]?.[0] },
+    { projectId, firstMessageId: rows[0]?.[0], lastMessageId: rows.at(-1)?.[0] },
     rows.map(([id, height]) => createElement("div", { key: id, "data-message-id": id, style: { height } }))
   );
 }
@@ -33,6 +33,13 @@ it("保留提交时可见行和像素偏移，同时追加新消息也不会多�
   const viewport = view.container.querySelector("div");
   if (!viewport) throw new Error("滚动容器缺失");
   Object.defineProperty(viewport, "clientHeight", { value: 70 });
+  Object.defineProperty(viewport, "scrollHeight", {
+    get: () =>
+      [...viewport.children].reduce(
+        (total, row) => total + Number.parseInt((row as HTMLElement).style.height),
+        0
+      )
+  });
   vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
     if (this === viewport) return new DOMRect(0, 100, 200, 70);
     let top = 100 - viewport.scrollTop;
@@ -52,6 +59,40 @@ it("保留提交时可见行和像素偏移，同时追加新消息也不会多�
   expect(anchor?.getBoundingClientRect().top).toBe(90);
   view.rerender(list("p", [["older", 35], ...rows, ["new", 120], ["newer", 50]]));
   expect(viewport.scrollTop).toBe(85);
+});
+
+it("首屏到达和停在底部时的新消息会到达末尾，阅读较早内容时不抢滚动位置", () => {
+  const view = render(list("p", []));
+  const viewport = view.container.querySelector("div");
+  if (!viewport) throw new Error("滚动容器缺失");
+  Object.defineProperty(viewport, "clientHeight", { value: 50 });
+  Object.defineProperty(viewport, "scrollHeight", { get: () => viewport.children.length * 50 });
+  view.rerender(
+    list("p", [
+      ["a", 50],
+      ["b", 50]
+    ])
+  );
+  expect(viewport.scrollTop).toBe(100);
+  viewport.scrollTop = 50;
+  view.rerender(
+    list("p", [
+      ["a", 50],
+      ["b", 50],
+      ["c", 50]
+    ])
+  );
+  expect(viewport.scrollTop).toBe(150);
+  viewport.scrollTop = 0;
+  view.rerender(
+    list("p", [
+      ["a", 50],
+      ["b", 50],
+      ["c", 50],
+      ["d", 50]
+    ])
+  );
+  expect(viewport.scrollTop).toBe(0);
 });
 
 it("切换项目时，即使测试行 ID 重合，新容器也不继承旧锚点", () => {

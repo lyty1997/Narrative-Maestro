@@ -59,6 +59,7 @@ export const qk = {
   project: (projectId: string) => ["projects", "detail", projectId] as const,
   projectReconciliation: (projectId: string) => ["projects", "reconciliation", projectId] as const,
   directorMessages: (projectId: string) => ["director", "messages", projectId] as const,
+  directorInput: (projectId: string) => ["director", "input", projectId] as const,
   directorMessageEvidence: (projectId: string) => ["director", "message-evidence", projectId] as const,
   directorPendingTurn: (projectId: string) => ["director", "pending-turn", projectId] as const,
   outlineTree: (projectId: string) => ["outline", "tree", projectId] as const,

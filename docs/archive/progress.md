@@ -5677,3 +5677,29 @@ Node 24.18.0 下运行全仓 `pnpm verify` 通过，1099 项测试通过，1 项
 10 份 Director、项目、工作台和查询策略定向测试以种子 219 运行，410 项通过。首次完整门禁中，自动恢复与手动刷新各发一次 GET，旧测试重复使用同一个一次性 Response，导致第二次读正文失败，未结算的受控请求继而污染后续测试。固定读取顺序可复现该失败；测试改为每次构造独立 Response，并在 `finally` 结算请求，自动完成后手动刷新和在途接管均通过。[测试](../../tests/web/director-turn-ports.test.ts) · [可复用规则 WEB-19](../../codex-rules/known-issues.md#L69)
 
 沙箱内 `pnpm check:nul` 因 `spawnSync git EPERM` 无法完成，按 ENV-12 在正常执行环境重跑完整 `LLM_DEEPSEEK_SMOKE=0 pnpm verify`，1,345 项通过、1 项真实外部模型测试跳过；Web 生产构建通过。本次未调用真实 DeepSeek，未提交或推送。
+
+### 2026-12-02 | #220 Inspiration 对话页面集成
+
+Inspiration 路由装配既有历史查询、消息投影和项目级 turn owner。页面展示权威消息与明确的 optimistic 状态，提供旧页、
+输入、原身份重试、未知结果继续对账与显式新回合；用户草稿只在本轮同步响应确认权威 user 或主动清空时移除。历史 GET
+没有 key，即使看到同 ID 和正文的旧消息也不能提前清除新发送的草稿。未知项目状态、
+未结算回合和完整性冲突保持保守，页面不接 SSE、不自行配对或生成发送身份。[页面](../../apps/web/src/features/director/director-chat.tsx)
+· [阶段只读投影](../../apps/web/src/features/director/chat-model.ts)
+
+阶段挂载位消费已验证的完整消息对和未结算状态；最新权威 user 尚无配对回复时保持 pending，不把同 ID 的其他失败请求
+当作该行终态。历史视口在前插时保留可见锚点，只有用户停在底部时才跟随尾部追加，且可由键盘聚焦滚动。[滚动容器](../../apps/web/src/features/director/history-viewport.tsx)
+· [页面测试](../../tests/web/director-chat.test.ts) · [真实查询和 HTTP 接线](../../tests/web/director-chat-integration.test.ts)
+
+受控页面测试覆盖连续两轮及翻页、原身份重试、旧未知回合恢复、非 sync 成功信封、用户自行修改草稿、未知阶段和卸载重挂载。
+真实 Chrome 在桌面及 390px 工作台检查正常、空历史、错误、未知结果和长消息，390px 的 `scrollWidth=390`；输入与 Tab 焦点可用。
+截图为本地临时 fixture 渲染，未连接生产服务；不代表远端 CI 或真实模型验收。
+
+补充反例确认：旧消息与新 key 撞 ID 时，历史 GET 可能在服务端最终拒绝前出现，不能据此清除本次输入；视图卸载也曾丢失
+未提交草稿和未确认输入。现将草稿及其清除所需的本轮引用保留在 session / 项目的本地查询缓存，校验当前文本仍等于提交
+时文本后才自动清除；主动清空、并存视图同步、项目隔离和 session 轮换均有真实 QueryClient 用例。该缓存不写入磁盘。
+草稿条目使用 `gcTime: Infinity`，避免离开视图后被默认 GC 抹掉；[TanStack Query 文档](https://tanstack.com/query/latest/docs/framework/react/reference/interfaces/QueryOptions)
+说明该设置禁用条目 GC，session owner 仍在轮换时清除旧 QueryClient。
+
+最终 `LLM_DEEPSEEK_SMOKE=0 pnpm verify` 在正常执行环境通过，1,365 项通过、1 项可选真实模型测试跳过；Web 生产构建通过。
+首次完整门禁发现 Next 集成测试仍断言旧占位页，更新为验证新聊天入口并保持未登录态不显示正文后重跑通过。没有调用真实模型；
+提交、dev CI 和 issue 关闭证据尚待后续处理。

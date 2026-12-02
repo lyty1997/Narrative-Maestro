@@ -282,6 +282,7 @@ export const qk = {
   projects: () => ["projects", "list"] as const,
   project: (projectId: string) => ["projects", "detail", projectId] as const,
   directorMessages: (projectId: string) => ["director", "messages", projectId] as const,
+  directorInput: (projectId: string) => ["director", "input", projectId] as const,
   outlineTree: (projectId: string) => ["outline", "tree", projectId] as const,
   // prefix only：用于失效同项目全部 Rule filter 变体，禁止拿它直接发 query。
   rulesRoot: ruleListRootKey,
@@ -325,6 +326,7 @@ Chapter detail 的 `include_content` 会改变响应字段、Gitea 访问与错�
 | 项目列表 | stale 30s；固定 20 条、cursor 只进 infinite pageParam | create 不 optimistic 插行；success/same-key replay 后 invalidate list |
 | 项目详情 | stale 15s | stage advance / patch 后 invalidate detail |
 | Director messages | stale 10s；以 `client_message_id` 追加/对账 optimistic user message | send 成功、HTTP abort 或未知网络结果后 invalidate messages |
+| Director 输入草稿 | 同 session / 项目内存，跨视图交接；不持久化 | 确认本轮发送或用户清空后更新；session 轮换时清除 |
 | 大纲 | stale 15s | create/PATCH/delete 不乐观改写 tree；成功或对账确认目标已达成后失效并重读当前项目的 `qk.outlineTree(projectId)` |
 | 规则 | stale 15s；cursor 只进 infinite `pageParams` | create/PATCH 不乐观改写任一分页 cache；成功或对账确认目标已达成后失效 `qk.rulesRoot(projectId)` 下全部 filter 变体 |
 | 章节列表 | stale 15s；M1 固定 50 条、cursor 只进 infinite pageParam | create / generate done / review / decision / publish / revert 后按契约 invalidate 当前项目 list |
@@ -588,6 +590,9 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
 - 普通 API error 或浏览器 abort 后先 refetch：若同 `client_message_id` 不存在，说明正文未落库，可按错误语义移除或保留
   在输入框；若 user 已存在，optimistic 状态立即收敛为服务端行，不再创建另一条 user。配对 reply 已存在则完成；尚无
   reply 且原 key 仍是 retryable/processing 时，显式重试必须复用原 key、client ID 与 task，不生成新操作。
+  Chat 自动清空草稿需本次同步响应确认该 user；只有历史 GET 时继续保留草稿供用户处理，因为 GET 不能证明消息属于本次 key。
+  同 session 与项目的视图共用内存草稿，卸载或导航不能把尚未确认的输入清空；明确清空后的空值也须跨视图保留。
+  自动清除时核对提交时的正文与当前输入，用户随后编辑的内容不能被旧响应抹去；session 轮换清空，整页刷新不承诺恢复。
 - `request.idempotency_in_progress` 与未知 abort 采用有界 refetch/poll 对账；HTTP 断开不等于后端取消。只有服务端已返回
   failed-final，或用户明确发起一个新的 turn，才生成新的 key/client ID。终态错误可标红原 user，但“重试同一内容”不能
   在不辨认已落库消息的情况下盲目追加。
@@ -612,6 +617,10 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
 - “进入大纲阶段”必须是用户显式按钮，不由 Director 回复文本或 `auto_advance` 自动推进。前端在本地 main turn pending
   时禁用按钮，但仍以服务端共享 lease 的 `director.turn_in_progress` 为权威竞态保护；一次点击生成并复用同一
   `user_decision_id + Idempotency-Key`，HTTP 未知结果先 refetch project，不重复推进。
+- Chat 向阶段按钮提供只读 `hasSuccessfulPair / mainTurnPending` 和同页挂载位，不在 Chat 中发送阶段命令。前者只认历史
+  索引验证的完整 user/reply；后者包括当前与保留的未结算或冲突回合、正在进行的本地操作，以及最新权威 user 尚无已加载
+  的配对回复。历史行不含 key，不能用同 ID 的失败结果推断该行已终结；更早的未配对 user 不应遮蔽后续已完成的消息对。
+  最新 user 尚无配对回复且本地没有原回合身份时，只允许用户明确选择新一轮，不把普通发送当作旧回合已结束。
 
 ### 10.5 Outline / Rules
 

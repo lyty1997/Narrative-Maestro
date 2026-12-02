@@ -1,0 +1,321 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：为灵感对话、状态提示和窄屏输入区提供清晰的工作台布局。
+ */
+
+.chat {
+  display: flex;
+  flex-direction: column;
+  width: min(100%, 64rem);
+  min-width: 0;
+  min-height: min(45rem, calc(100vh - 13rem));
+  margin: 0 auto;
+  overflow: hidden;
+  border: 1px solid #dce4da;
+  border-radius: 1.15rem;
+  background: #fffefa;
+  box-shadow: 0 1rem 2.8rem rgb(50 60 49 / 6%);
+}
+
+.header {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 1.5rem 1.8rem 1.25rem;
+  border-bottom: 1px solid #edf0e9;
+}
+
+.header h2 {
+  margin: 0.35rem 0;
+  color: #25352b;
+  font-family: Georgia, "Noto Serif SC", serif;
+  font-size: clamp(1.35rem, 2.5vw, 1.8rem);
+}
+
+.header p:not(.eyebrow) {
+  color: #69766b;
+  font-size: 0.87rem;
+}
+
+.eyebrow {
+  color: #66806a;
+  font-size: 0.65rem;
+  font-weight: 750;
+  letter-spacing: 0.14em;
+}
+
+.stageSlot:empty {
+  display: none;
+}
+
+.historyTools {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 3.1rem;
+  padding: 0.5rem 1.8rem;
+  color: #788379;
+  font-size: 0.75rem;
+  font-weight: 650;
+}
+
+.chat button {
+  min-height: 2.25rem;
+  padding: 0.4rem 0.8rem;
+  border: 1px solid #d8e1d6;
+  border-radius: 0.55rem;
+  background: #fff;
+  color: #3d6149;
+  cursor: pointer;
+  font: inherit;
+  font-size: 0.78rem;
+  font-weight: 650;
+}
+
+.chat button:hover:not(:disabled) {
+  background: #eef5ee;
+}
+
+.chat button:focus-visible,
+.chat textarea:focus-visible,
+.viewport:focus-visible {
+  outline: 3px solid #8dbd98;
+  outline-offset: 2px;
+}
+
+.chat button:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.viewport {
+  flex: 1 1 18rem;
+  min-height: 14rem;
+  max-height: 32rem;
+  padding: 0.5rem 1.8rem 1.25rem;
+  overscroll-behavior: contain;
+}
+
+.empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  min-height: 17rem;
+  text-align: center;
+  color: #68796a;
+}
+
+.empty > span {
+  display: grid;
+  width: 3rem;
+  height: 3rem;
+  place-items: center;
+  border-radius: 1rem;
+  background: #eaf2e9;
+  color: #608869;
+  font-size: 1.4rem;
+}
+
+.empty p {
+  max-width: 23rem;
+  font-size: 0.85rem;
+}
+
+.messages {
+  display: flex;
+  flex-direction: column;
+  gap: 1.2rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.message {
+  align-self: flex-start;
+  width: fit-content;
+  max-width: min(80%, 42rem);
+  min-width: 0;
+}
+
+.message[data-role="user"] {
+  align-self: flex-end;
+}
+
+.messageMeta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin: 0 0.2rem 0.4rem;
+  color: #6f7d70;
+  font-size: 0.72rem;
+}
+
+.message[data-role="user"] .messageMeta {
+  justify-content: flex-end;
+}
+
+.bubble {
+  padding: 0.8rem 1rem;
+  border: 1px solid #edf0e9;
+  border-radius: 0.25rem 0.95rem 0.95rem;
+  background: #f5f7f1;
+  color: #354438;
+  font-size: 0.9rem;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.message[data-role="user"] .bubble {
+  border-color: #dcebdc;
+  border-radius: 0.95rem 0.25rem 0.95rem 0.95rem;
+  background: #eaf4e9;
+}
+
+.notice,
+.turnNotice,
+.readOnly {
+  margin: 0.5rem 1.8rem;
+  padding: 0.75rem 0.9rem;
+  border: 1px solid #e9dfc2;
+  border-radius: 0.65rem;
+  background: #fffbef;
+  color: #67542c;
+  font-size: 0.8rem;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.notice button {
+  margin-left: 0.6rem;
+}
+
+.turnNotice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.turnNotice[data-turn-status="conflict"],
+.turnNotice[data-turn-status="failed_final"] {
+  border-color: #ecd1c9;
+  background: #fff6f3;
+  color: #803e35;
+}
+
+.turnNotice p {
+  color: inherit;
+  font-size: inherit;
+  white-space: pre-wrap;
+}
+
+.reference {
+  display: inline-block;
+  margin-left: 0.55rem;
+  color: #817b68;
+  font-size: 0.7rem;
+}
+
+.typing {
+  margin: 0 1.8rem 0.4rem;
+  color: #607765;
+  font-size: 0.76rem;
+}
+
+.composer {
+  display: grid;
+  gap: 0.55rem;
+  padding: 1rem 1.8rem 1.4rem;
+  border-top: 1px solid #edf0e9;
+}
+
+.composer label {
+  color: #455a49;
+  font-size: 0.78rem;
+  font-weight: 700;
+}
+
+.composer textarea {
+  display: block;
+  width: 100%;
+  min-height: 5rem;
+  padding: 0.75rem 0.85rem;
+  resize: vertical;
+  border: 1px solid #dce4d9;
+  border-radius: 0.65rem;
+  background: #fff;
+  color: #26372a;
+  font: inherit;
+  font-size: 0.9rem;
+  line-height: 1.55;
+}
+
+.composerFooter {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  color: #798479;
+  font-size: 0.72rem;
+}
+
+.composerActions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.45rem;
+}
+
+.chat .send {
+  border-color: #527d5e;
+  background: #527d5e;
+  color: #fff;
+}
+
+.chat .send:hover:not(:disabled) {
+  background: #42684b;
+}
+
+@media (max-width: 720px) {
+  .chat {
+    min-height: 34rem;
+    border-radius: 0.85rem;
+  }
+
+  .header,
+  .composer {
+    padding-right: 1rem;
+    padding-left: 1rem;
+  }
+
+  .historyTools,
+  .viewport {
+    padding-right: 1rem;
+    padding-left: 1rem;
+  }
+
+  .message {
+    max-width: 92%;
+  }
+
+  .notice,
+  .turnNotice,
+  .readOnly {
+    margin-right: 1rem;
+    margin-left: 1rem;
+  }
+
+  .composerFooter,
+  .turnNotice {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .composerActions {
+    width: 100%;
+  }
+}
