@@ -6,7 +6,7 @@
  * 文件摘要：以真实页面、查询缓存和 HTTP 传输验证 Director 视图卸载与原身份恢复。
  */
 
-import { QueryClientProvider, type QueryClient } from "@tanstack/react-query";
+import { QueryClientProvider, type InfiniteData, type QueryClient } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import { userEvent } from "@testing-library/user-event";
 import { createElement, Fragment, StrictMode } from "react";
@@ -16,7 +16,9 @@ import { disposeDefaultAuthEpochCoordinator } from "../../apps/web/src/api/brows
 import { qk } from "../../apps/web/src/api/query-keys.ts";
 import { createAppQueryClient } from "../../apps/web/src/api/query-policy.ts";
 import { createSessionQueryClientOwner } from "../../apps/web/src/api/session-query-client.ts";
+import type { DirectorHistoryPage } from "../../apps/web/src/features/director/api.ts";
 import { InspirationChat } from "../../apps/web/src/features/director/director-chat.tsx";
+import { DirectorHistory } from "../../apps/web/src/features/director/history.ts";
 import type { DirectorTurnSnapshot } from "../../apps/web/src/features/director/turn-controller.ts";
 import { WorkspaceProjectProvider } from "../../apps/web/src/features/workspace/project-context.tsx";
 import { ProjectResourceSchema, type DirectorMessageResource } from "@narrative-maestro/shared";
@@ -575,4 +577,203 @@ it("空历史中连续发送两轮后读取旧页，页面仍按服务端 sequen
   ]);
   expect(new Set(writeKeys).size).toBe(2);
   expect(seenModes).toEqual(["sync", "sync"]);
+});
+
+it("跨页历史、两轮发送及响应丢失后按原身份对账，最终每条权威消息只出现一次", async () => {
+  Object.defineProperty(window.navigator, "locks", {
+    configurable: true,
+    value: { request: (_name: string, _options: LockOptions, run: () => Promise<unknown>) => run() }
+  });
+  function pair(number: number, content: string, sequence: number, userId = id(300 + number)) {
+    const taskId = id(400 + number);
+    const user: DirectorMessageResource = {
+      id: userId,
+      client_message_id: userId,
+      role: "user",
+      content,
+      sequence,
+      task_id: taskId,
+      reply_to_message_id: null,
+      created_at: "2026-12-01T00:00:00Z"
+    };
+    const reply: DirectorMessageResource = {
+      id: id(500 + number),
+      client_message_id: null,
+      role: "director",
+      content: `回应${content}`,
+      sequence: sequence + 1,
+      task_id: taskId,
+      reply_to_message_id: userId,
+      created_at: "2026-12-01T00:00:01Z"
+    };
+    return { user, reply, taskId };
+  }
+
+  const older = pair(1, "旧航线", 1);
+  const recent = pair(2, "旧风暴", 3);
+  const stored = [older.user, older.reply, recent.user, recent.reply];
+  const completed = new Map<string, ReturnType<typeof pair>>();
+  const requests: {
+    kind: "GET" | "POST";
+    path: string;
+    cursor?: string | null;
+    key?: string;
+    body?: string;
+    trace?: string | null;
+  }[] = [];
+  let aborted = false;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const path = pathOf(input);
+      if (path === "/api/auth/csrf")
+        return Promise.resolve(Response.json({ data: { csrf_token: "token" }, meta }));
+      const url = new URL(path, "http://localhost");
+      const headers = new Headers(init?.headers);
+      if (init?.method !== "POST") {
+        const cursor = url.searchParams.get("cursor");
+        requests.push({ kind: "GET", path: url.pathname, cursor, trace: headers.get("X-Trace-Id") });
+        const before = cursor === null ? Infinity : Number(cursor.slice("before-".length));
+        const eligible = stored
+          .filter((message) => message.sequence < before)
+          .toSorted((a, b) => b.sequence - a.sequence);
+        const rows = eligible.slice(0, 3);
+        const last = rows.at(-1);
+        const next = eligible.length > rows.length && last ? `before-${last.sequence}` : null;
+        return Promise.resolve(
+          Response.json({
+            data: rows,
+            meta,
+            page: { cursor, next_cursor: next, has_more: next !== null, limit: 50 }
+          })
+        );
+      }
+      const key = headers.get("Idempotency-Key");
+      if (!key || typeof init.body !== "string") throw new Error("发送缺少身份或正文");
+      requests.push({
+        kind: "POST",
+        path: url.pathname,
+        key,
+        body: init.body,
+        trace: headers.get("X-Trace-Id")
+      });
+      let result = completed.get(key);
+      if (!result) {
+        const payload: unknown = JSON.parse(init.body);
+        if (!payload || typeof payload !== "object") throw new Error("请求正文无效");
+        const clientId: unknown = Reflect.get(payload, "client_message_id");
+        const content: unknown = Reflect.get(payload, "content");
+        if (typeof clientId !== "string" || typeof content !== "string") throw new Error("请求正文缺字段");
+        result = pair(completed.size + 3, content, stored.length + 1, clientId);
+        completed.set(key, result);
+        stored.push(result.user, result.reply);
+        if (completed.size === 2) {
+          const signal = init.signal;
+          if (!signal) throw new Error("发送缺少取消信号");
+          // 服务端已提交消息但响应仍在途；停止等待只取消本地接收。
+          return new Promise<Response>((_resolve, reject) => {
+            signal.addEventListener(
+              "abort",
+              () => {
+                aborted = true;
+                reject(new DOMException("停止等待", "AbortError"));
+              },
+              { once: true }
+            );
+          });
+        }
+      }
+      return Promise.resolve(
+        Response.json({
+          data: {
+            mode: "sync",
+            user_message: result.user,
+            assistant_message: result.reply,
+            task_id: result.taskId
+          },
+          meta
+        })
+      );
+    })
+  );
+
+  const user = userEvent.setup();
+  render(app());
+  const list = screen.getByRole("list", { name: "按时间顺序排列的对话记录" });
+  const olderReplyRow = (await within(list).findByText("关联的提问尚未加载")).closest("li");
+  if (!olderReplyRow) throw new Error("缺少旧回复行");
+  expect(olderReplyRow).toHaveAttribute("data-message-id", older.reply.id);
+  expect(within(list).queryByText(older.user.content)).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "加载更早消息" }));
+  const olderUserRow = (await within(list).findByText(older.user.content)).closest("li");
+  if (!olderUserRow) throw new Error("缺少旧提问行");
+  expect(olderUserRow).toHaveAttribute("data-message-id", older.user.id);
+  await waitFor(() => {
+    expect(within(olderReplyRow).queryByText("关联的提问尚未加载")).not.toBeInTheDocument();
+    expect(within(olderUserRow).queryByText("已送达 · 回复尚未确认")).not.toBeInTheDocument();
+  });
+  const cachedHistory = client.getQueryData<InfiniteData<DirectorHistoryPage, string | null>>(
+    qk.directorMessages(project.id)
+  );
+  if (!cachedHistory) throw new Error("缺少分页历史缓存");
+  expect(new DirectorHistory(cachedHistory).replyTarget(older.reply.id)).toEqual({
+    kind: "paired",
+    user: older.user
+  });
+  const input = screen.getByRole("textbox", { name: "你的想法" });
+  await user.type(input, "新航线");
+  await user.click(screen.getByRole("button", { name: /发送消息/u }));
+  await screen.findByText("回应新航线");
+  await waitFor(() => expect(input).toHaveValue(""));
+  await user.type(input, "航标消失");
+  await waitFor(() => expect(screen.getByRole("button", { name: /发送消息/u })).toBeEnabled());
+  await user.click(screen.getByRole("button", { name: /发送消息/u }));
+  await user.click(await screen.findByRole("button", { name: "停止等待" }));
+  await waitFor(() => {
+    expect(aborted).toBe(true);
+  });
+  await screen.findByText("回应航标消失");
+  const original = requests.filter((request) => request.kind === "POST")[1];
+  if (!original) throw new Error("缺少原请求");
+  expect(original.trace).toEqual(expect.any(String));
+  expect(original.trace).not.toBe("");
+  const historyPath = `/api/v1/projects/${project.id}/director/messages`;
+  const isOriginalHistoryRead = (request: (typeof requests)[number]) =>
+    request.kind === "GET" &&
+    request.path === historyPath &&
+    request.cursor === null &&
+    request.trace === original.trace;
+  const resume = await screen.findByRole("button", { name: "继续对账" });
+  await waitFor(() => expect(resume).toBeEnabled());
+  expect(requests.slice(requests.indexOf(original) + 1).some(isOriginalHistoryRead)).toBe(true);
+  const resumeRequestIndex = requests.length;
+  await user.click(resume);
+  await waitFor(() => {
+    expect(requests.filter((request) => request.kind === "POST")).toHaveLength(3);
+  });
+  await waitFor(() => expect(screen.queryByRole("button", { name: "继续对账" })).not.toBeInTheDocument());
+  const loadMore = screen.queryByRole("button", { name: "加载更早消息" });
+  if (loadMore) await user.click(loadMore);
+  await waitFor(() => {
+    expect(within(list).getAllByRole("listitem")).toHaveLength(8);
+  });
+  const rendered = within(list).getAllByRole("listitem");
+  expect(rendered.map((row) => row.getAttribute("data-message-id"))).toEqual(stored.map((row) => row.id));
+  expect(new Set(rendered.map((row) => row.getAttribute("data-message-id"))).size).toBe(8);
+
+  const posts = requests.filter((request) => request.kind === "POST");
+  const repeated = posts[2];
+  if (!repeated) throw new Error("缺少重放请求");
+  expect(posts[0]?.key).not.toBe(original.key);
+  expect(repeated).toEqual(original);
+  expect(original.path).toBe(historyPath);
+  expect(JSON.parse(original.body ?? "null")).toMatchObject({
+    client_message_id: stored[6]?.id,
+    content: "航标消失",
+    response_mode: "sync"
+  });
+  const replay = requests.indexOf(repeated);
+  expect(replay).toBeGreaterThanOrEqual(resumeRequestIndex);
+  expect(requests.slice(resumeRequestIndex, replay).some(isOriginalHistoryRead)).toBe(true);
+  expect(completed.size).toBe(2);
 });
