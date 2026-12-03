@@ -11,6 +11,7 @@
 import { Buffer } from "node:buffer";
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { z } from "zod";
 
 import {
   buildSystemDb,
@@ -176,6 +177,54 @@ function ruleEvents(ctx: TenantContext, ruleId: string) {
 }
 
 describe("RuleService 真 PG", () => {
+  it.each(["succeeded", "failed_final"] as const)("只对旧版已结算的 %s 重放首次快照", async (status) => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const opts = mkOpts();
+    const base = mkCmd(projectId, 1, "开篇");
+    const nested = { nested: { ["__proto__"]: "嵌套键旧版也保留" } };
+    const full = {
+      ...base,
+      writingConstraints: { ...nested, ["__proto__"]: "写作" },
+      hookDesign: { ...nested, ["__proto__"]: "伏笔" }
+    };
+    // 直接使用 #194 之前的 wire 解析器生成首次写入的命令。
+    const oldRecord = z.record(z.string(), z.unknown());
+    const legacy = {
+      ...base,
+      writingConstraints: oldRecord.parse(full.writingConstraints),
+      hookDesign: oldRecord.parse(full.hookDesign)
+    };
+    if (status === "failed_final") await service.createRule(ctx, mkReq(), base, mkOpts());
+    const first = service.createRule(ctx, mkReq(), legacy, opts);
+    if (status === "succeeded") await first;
+    else await expect(first).rejects.toMatchObject({ code: "rule.chapter_conflict" });
+    const original = await service.createRule(ctx, mkReq(), legacy, opts);
+    expect(original.replayed).toBe(true);
+
+    // 相同的旧形 hash 也可能来自新版真的没有该键的请求，必须先拒绝。
+    await expect(service.createRule(ctx, mkReq(), full, opts)).rejects.toMatchObject({
+      code: "request.idempotency_conflict"
+    });
+    await client.system`update idempotency_keys set created_at = '2000-01-01', updated_at = '2000-01-01'
+      where tenant_id = ${ctx.tenantId} and idempotency_key = ${opts.idempotencyKey}`;
+    await expect(service.createRule(ctx, mkReq(), full, opts)).resolves.toEqual(original);
+    for (const changed of [
+      { ...full, detailedOutline: "不同正文" },
+      { ...full, writingConstraints: { ...full.writingConstraints, nested: { ["__proto__"]: "不同值" } } }
+    ]) {
+      await expect(service.createRule(ctx, mkReq(), changed, opts)).rejects.toMatchObject({
+        code: "request.idempotency_conflict"
+      });
+    }
+    expect((await service.listRules(ctx, projectId, { limit: 10 })).items).toHaveLength(1);
+    // 无可重放快照的旧行也不能将有损匹配作为再次执行业务的授权。
+    await client.system`update idempotency_keys set status = 'failed_retryable', response_status = 500, response_body = null
+      where tenant_id = ${ctx.tenantId} and idempotency_key = ${opts.idempotencyKey}`;
+    await expect(service.createRule(ctx, mkReq(), full, opts)).rejects.toMatchObject({
+      code: "request.idempotency_conflict"
+    });
+  });
   it("特殊 JSON 键经入站、真实 PG、出站与幂等快照无损往返", async () => {
     const ctx = await seedTenant();
     const projectId = await seedProject(ctx);

@@ -9,11 +9,12 @@ import { createUuidV7 } from "@narrative-maestro/shared";
 import type { CommandContext, OutlineId, ProjectId, RequestContext, TenantContext } from "../context.ts";
 import type {
   IdempotentOutcome,
+  TenantDb,
   WithIdempotentUnitOfWork,
   WithTenantTransaction
 } from "../db/transaction.ts";
 import type { CreateOutlineCommand, DeleteOutlineCommand, PatchOutlineCommand } from "../domain/commands.ts";
-import type { OutlineRecord } from "../domain/records.ts";
+import type { OutlineRecord, ProjectRecord } from "../domain/records.ts";
 import { ConflictDomainError, DomainError } from "../errors.ts";
 import { translateRepositoryConflict } from "./conflict-translation.ts";
 import { jsonValuesEqual } from "./json-semantics.ts";
@@ -121,6 +122,27 @@ function outlineNotFound(outlineId: OutlineId): DomainError {
   return new DomainError("outline.not_found", { params: { outline_id: outlineId } });
 }
 
+// 同级排号由项目行（根）或父节点行（子）串行化，所有入口均先锁项目再锁父节点。
+async function lockSiblingGroup(
+  tx: TenantDb,
+  projectId: ProjectId,
+  parentId: OutlineId | null,
+  missingProject: () => DomainError,
+  missingParent: (id: OutlineId) => DomainError
+): Promise<ProjectRecord> {
+  const project = await tx.projects.lockActiveProjectById(projectId, parentId === null ? "update" : "share");
+  if (project === null) throw missingProject();
+  if (parentId !== null) {
+    const parent = await tx.outlines.lockActiveById(parentId);
+    if (
+      parent?.projectId.toLowerCase() !== project.id.toLowerCase() ||
+      parent.tenantId.toLowerCase() !== project.tenantId.toLowerCase()
+    )
+      throw missingParent(parentId);
+  }
+  return project;
+}
+
 function outlineRevisionConflict(
   current: OutlineRecord,
   outlineId: OutlineId,
@@ -209,23 +231,13 @@ export function createOutlineService(deps: {
           toSnapshot: deps.toOutlineSnapshot
         },
         async (tx) => {
-          // 子节点只需共享锁防项目软删；根节点的排号须独占项目锁。所有路径统一先项目、后父节点。
-          const project = await tx.projects.lockActiveProjectById(
+          const project = await lockSiblingGroup(
+            tx,
             intent.projectId,
-            intent.parentId === null ? "update" : "share"
+            intent.parentId,
+            () => new DomainError("project.not_found", { params: { project_id: intent.projectId } }),
+            outlineNotFound
           );
-          if (project === null) {
-            throw new DomainError("project.not_found", { params: { project_id: intent.projectId } });
-          }
-          if (intent.parentId !== null) {
-            const parent = await tx.outlines.lockActiveById(intent.parentId);
-            if (
-              parent?.projectId.toLowerCase() !== project.id.toLowerCase() ||
-              parent.tenantId.toLowerCase() !== ctx.tenantId.toLowerCase()
-            ) {
-              throw new DomainError("outline.not_found", { params: { outline_id: intent.parentId } });
-            }
-          }
           const last =
             intent.orderIndex === undefined
               ? await tx.outlines.findLastSibling(project.id, intent.parentId)
@@ -293,7 +305,11 @@ export function createOutlineService(deps: {
       return deps.withTenantTransaction(ctx, async (tx) => {
         const initial = await tx.outlines.findActiveById(intent.outlineId);
         if (initial === null) throw notFound();
-        const project = await tx.projects.lockActiveProjectById(initial.projectId, "share");
+        // initial 只用来定位不可变的 project/parent；等待期间 revision 和 orderIndex 都可能变化。
+        const project =
+          intent.orderIndex !== undefined
+            ? await lockSiblingGroup(tx, initial.projectId, initial.parentId, notFound, notFound)
+            : await tx.projects.lockActiveProjectById(initial.projectId, "share");
         if (project === null) throw notFound();
         const current = await tx.outlines.findActiveById(intent.outlineId);
         if (
@@ -378,7 +394,7 @@ export function createOutlineService(deps: {
           )
             throw notFound();
           if (current.revision !== intent.revision) throw conflict(current);
-          if (await tx.outlines.hasActiveChildren(current.id)) {
+          if (await tx.outlines.hasActiveChildren(current.projectId, current.id)) {
             throw new DomainError("outline.has_children", { params: { outline_id: current.id } });
           }
           const deleted = await tx.outlines.softDeleteOutline({

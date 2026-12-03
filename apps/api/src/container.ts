@@ -85,7 +85,7 @@ import type {
 } from "@narrative-maestro/llm";
 
 import type { AppConfig } from "./config/env.ts";
-import { rootLogger } from "./lib/logger.ts";
+import { errorLogFields, rootLogger } from "./lib/logger.ts";
 import { deterministicReviewerMockContent } from "./lib/reviewer-mock.ts";
 import {
   chapterPublishResultToVersionResource,
@@ -475,8 +475,7 @@ export async function buildContainer(
           {
             event: "idempotency.background_error",
             context,
-            err_message: err instanceof Error ? err.message : String(err),
-            stack: err instanceof Error ? err.stack : undefined
+            ...errorLogFields(err)
           },
           "幂等 UoW 后台操作失败"
         );
@@ -585,7 +584,7 @@ export async function buildContainer(
       },
       onObserverError: (error) => {
         rootLogger.warn(
-          { event: "llm.gateway_observer_detached", err_message: toError(error).message },
+          { event: "llm.gateway_observer_detached", ...errorLogFields(error) },
           "LLM Gateway 下游观察者已断开"
         );
       }
@@ -621,8 +620,7 @@ export async function buildContainer(
         rootLogger.error(
           {
             event: context,
-            err_message: toError(error).message,
-            stack: error instanceof Error ? error.stack : undefined
+            ...errorLogFields(error)
           },
           "Writer 后台任务失败"
         );
@@ -652,8 +650,7 @@ export async function buildContainer(
         rootLogger.error(
           {
             event: context,
-            err_message: toError(error).message,
-            stack: error instanceof Error ? error.stack : undefined
+            ...errorLogFields(error)
           },
           "Reviewer 后台任务失败"
         );
@@ -686,8 +683,7 @@ export async function buildContainer(
         rootLogger.error(
           {
             event: context,
-            err_message: toError(error).message,
-            stack: error instanceof Error ? error.stack : undefined
+            ...errorLogFields(error)
           },
           "Director 后台任务失败"
         );
@@ -720,8 +716,7 @@ export async function buildContainer(
         rootLogger.error(
           {
             event: context,
-            err_message: toError(error).message,
-            stack: error instanceof Error ? error.stack : undefined
+            ...errorLogFields(error)
           },
           "Director side 后台任务失败"
         );

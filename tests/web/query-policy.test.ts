@@ -31,6 +31,19 @@ const REQUEST_ID = "018f0000-0000-7000-8000-000000000013";
 const TRACE_ID = "018f0000-0000-7000-8000-000000000014";
 
 describe("QueryClient cache policy", () => {
+  it("大纲和规则的第二次缓存写入保留作者 JSON 字段", () => {
+    const client = createAppQueryClient("server");
+    for (const [key, field] of [
+      [qk.outlineTree(PROJECT_ID), "metadata"],
+      [qk.rules(PROJECT_ID), "writing_constraints"]
+    ] as const) {
+      const json = { ["__proto__"]: { author: true } };
+      client.setQueryData(key, [{ [field]: {} }]);
+      client.setQueryData(key, [{ [field]: json }]);
+      expect(JSON.stringify(client.getQueryData(key))).toBe(JSON.stringify([{ [field]: json }]));
+    }
+    client.clear();
+  });
   it("按资源族设置 staleTime，sha content immutable，prefix-only/unknown key fail loud", () => {
     expect(staleTimeForQueryKey(qk.authMe)).toBe(QUERY_STALE_TIME_MS.authMe);
     expect(staleTimeForQueryKey(qk.projects())).toBe(QUERY_STALE_TIME_MS.projectList);

@@ -7,14 +7,16 @@
 /**
  * 全局 onError（管线最后一道，§4.1）：把任何抛出的错误统一转成 ErrorResponse。
  * - AppError → { error_code, params, request_id, trace_id }（ConflictError 额外带 current）+ 其 httpStatus；日志 api.request_failed。
- * - 非 AppError（未预期）→ system.unknown 500，日志记完整 error + stack，响应体**不泄露内部**。
+ * - 非 AppError（未预期）→ system.unknown 500，数据库错误仅保留安全诊断。
  */
 import type { Context } from "hono";
 
+import { databaseErrorDiagnostic } from "@narrative-maestro/core";
 import { ERROR_HTTP_STATUS } from "@narrative-maestro/shared";
 
 import { AppError, ConflictError, ContentSafetyError } from "../lib/app-error.ts";
 import { isDomainError, translateDomainError } from "../lib/domain-error-translator.ts";
+import { errorLogFields } from "../lib/logger.ts";
 import { stringifyJsonWithFallback } from "../lib/stack-safe-json.ts";
 import type { AppEnv } from "../types.ts";
 
@@ -37,16 +39,18 @@ export function onError(err: Error, c: Context<AppEnv>): Response {
   const normalized: Error = isDomainError(err) ? translateDomainError(err) : err;
 
   if (normalized instanceof AppError) {
+    const database = databaseErrorDiagnostic(normalized);
     logger.error(
       {
         event: "api.request_failed",
         method: c.req.method,
         path: c.req.path,
         status: normalized.httpStatus,
-        error_code: normalized.code
+        error_code: normalized.code,
+        ...database
       },
       // message（人读）由 pino msg 参数承载，避免与结构化字段同名重复；缺 logMessage 时退化为 code。
-      normalized.logMessage ?? normalized.code
+      database === null ? (normalized.logMessage ?? normalized.code) : normalized.code
     );
     return jsonResponse(
       {
@@ -68,7 +72,7 @@ export function onError(err: Error, c: Context<AppEnv>): Response {
     );
   }
 
-  // 未预期错误：完整记日志（含 stack）供排障，响应只暴露 system.unknown，绝不把内部细节给前端。
+  // 日志和响应均不序列化驱动异常本身。
   const status = ERROR_HTTP_STATUS["system.unknown"];
   logger.error(
     {
@@ -77,10 +81,9 @@ export function onError(err: Error, c: Context<AppEnv>): Response {
       path: c.req.path,
       status,
       error_code: "system.unknown",
-      stack: err.stack
+      ...errorLogFields(err)
     },
-    // 未预期错误的人读 message 用原始 err.message（仅落日志，不进响应）。
-    err.message
+    "请求执行失败"
   );
   return jsonResponse(
     { error_code: "system.unknown", params: {}, request_id: rc.requestId, trace_id: rc.traceId },

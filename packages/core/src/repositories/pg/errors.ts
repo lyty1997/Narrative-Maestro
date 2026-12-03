@@ -4,6 +4,9 @@
  * 文件摘要：识别 PostgreSQL SQLSTATE 并转换为稳定仓储错误。
  */
 
+import { DrizzleQueryError } from "drizzle-orm/errors";
+import postgres from "postgres";
+
 /**
  * Repository 层冲突错误：携带稳定 error code，由 service 映射成 AppError + HTTP 状态（§10）。
  * M1 暂用轻量类；AppError 基类落地（A.06/A.07）后可改为继承它。
@@ -32,26 +35,40 @@ export class DraftRevisionConflictError extends RepositoryConflictError {
 // 这里把 PG 的 SQLSTATE 23505（unique_violation）+ 约束名识别出来，让 insert* 转成稳定的 RepositoryConflictError，
 // 再由 service 映射成 DomainError（如 project.title_conflict / chapter.number_conflict）。
 
-// postgres.js 的 PostgresError 自带 `code`(SQLSTATE) 与 `constraint_name`；
-// Drizzle 在部分版本会把原始错误包进 `cause`，故两层都探。
-interface PgErrorShape {
-  readonly code?: unknown;
-  readonly constraint_name?: unknown;
-  readonly cause?: unknown;
+// 只有来自 PG 的错误携带 SQLSTATE。连接层的 EPIPE 等 code 也可能恰好是五个字符。
+function readPgError(err: unknown): postgres.PostgresError | null {
+  const seen = new Set<Error>();
+  while (err instanceof Error && !seen.has(err)) {
+    if (err instanceof postgres.PostgresError) return err;
+    seen.add(err);
+    err = err.cause;
+  }
+  return null;
 }
 
-// 从错误（或其 cause 链）里取 SQLSTATE code 与约束名；非 PG 错误返回 null。
-function readPgError(err: unknown): { code: string; constraint: string | undefined } | null {
-  if (typeof err !== "object" || err === null) return null;
-  const e = err as PgErrorShape;
-  if (typeof e.code === "string") {
-    return {
-      code: e.code,
-      constraint: typeof e.constraint_name === "string" ? e.constraint_name : undefined
-    };
+/** 驱动会把绑定值写进 message 和 stack，日志只能使用白名单动词及 SQLSTATE。 */
+export function databaseErrorDiagnostic(error: unknown): { db_operation: string; sqlstate?: string } | null {
+  const seen = new Set<Error>();
+  const pending = [error];
+  while (pending.length > 0) {
+    const err = pending.pop();
+    if (!(err instanceof Error) || seen.has(err)) continue;
+    seen.add(err);
+    if (err instanceof DrizzleQueryError || err instanceof postgres.PostgresError) {
+      const pg = readPgError(err);
+      const verb =
+        err instanceof DrizzleQueryError
+          ? /^\s*(select|insert|update|delete|with)\b/i.exec(err.query)?.[1]
+          : undefined;
+      const sqlstate = pg !== null && /^[0-9A-Z]{5}$/.test(pg.code) ? pg.code : undefined;
+      return {
+        db_operation: verb?.toUpperCase() ?? "QUERY",
+        ...(sqlstate === undefined ? {} : { sqlstate })
+      };
+    }
+    if (err.cause !== undefined) pending.push(err.cause);
+    if (err instanceof AggregateError) for (const cause of err.errors) pending.push(cause);
   }
-  // 外层没有 SQLSTATE → 可能是 Drizzle 包裹层，下探 cause（原始 postgres.js 错误同时带 code + constraint_name）。
-  if (e.cause !== undefined) return readPgError(e.cause);
   return null;
 }
 
@@ -63,5 +80,5 @@ export function isUniqueViolation(err: unknown, constraintName?: string): boolea
   // pg 为 null 时 pg?.code 是 undefined，同样 !== "23505"；过了这道守卫 TS 把 pg 收窄为非空。
   const pg = readPgError(err);
   if (pg?.code !== "23505") return false;
-  return constraintName === undefined || pg.constraint === constraintName;
+  return constraintName === undefined || pg.constraint_name === constraintName;
 }

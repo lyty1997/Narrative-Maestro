@@ -138,7 +138,7 @@ class AppQueryClient extends QueryClient {
 }
 
 export function createAppQueryClient(runtime = currentQueryClientRuntime()): QueryClient {
-  return new AppQueryClient({
+  const client = new AppQueryClient({
     defaultOptions: {
       queries: {
         staleTime: (query) => staleTimeForQueryKey(query.queryKey),
@@ -154,4 +154,13 @@ export function createAppQueryClient(runtime = currentQueryClientRuntime()): Que
       }
     }
   });
+  // 这些 DTO 含作者自定义的 JSON 键；默认结构共享会在重建普通对象时覆盖 __proto__ 自有属性。
+  for (const prefix of [
+    ["projects", "detail"],
+    ["outline", "tree"],
+    ["rules", "list"]
+  ]) {
+    client.setQueryDefaults(prefix, { structuralSharing: false });
+  }
+  return client;
 }

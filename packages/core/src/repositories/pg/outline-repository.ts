@@ -81,13 +81,14 @@ export class PgOutlineRepository implements OutlineRepository {
     return rows[0] === undefined ? null : toOutlineRecord(rows[0]);
   }
 
-  async hasActiveChildren(outlineId: OutlineId): Promise<boolean> {
+  async hasActiveChildren(projectId: ProjectId, outlineId: OutlineId): Promise<boolean> {
     const rows = await this.tx
       .select({ id: outlines.id })
       .from(outlines)
       .where(
         and(
           eq(outlines.tenantId, sql`current_setting('app.tenant_id', true)::uuid`),
+          eq(outlines.projectId, projectId),
           eq(outlines.parentId, outlineId),
           isNull(outlines.deletedAt)
         )

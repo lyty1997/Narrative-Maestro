@@ -11,12 +11,14 @@
  * 断言风格：结构用 toMatchObject（body: unknown 安全断言）；UUID 字段用 JSON.stringify + 正则验，
  * 避开 asymmetric matcher（expect.stringMatching 返回 any）与对 unknown 的取值断言。
  */
+import { DrizzleQueryError } from "drizzle-orm/errors";
 import { Hono } from "hono";
 import { describe, expect, it } from "vitest";
 
 import { ConflictDomainError, DomainError } from "@narrative-maestro/core";
 
 import { AppError, ConflictError } from "../../apps/api/src/lib/app-error.ts";
+import { errorLogFields } from "../../apps/api/src/lib/logger.ts";
 import { ok, okList } from "../../apps/api/src/lib/response.ts";
 import { onError } from "../../apps/api/src/middleware/error-handler.ts";
 import { requestContext } from "../../apps/api/src/middleware/request-context.ts";
@@ -64,6 +66,13 @@ function buildTestApp(): Hono<AppEnv> {
 }
 
 describe("A.06 请求管线", () => {
+  it("后台错误与聚合错误同样隔离驱动参数，无 SQLSTATE 也不回退到原消息", () => {
+    const transport = Object.assign(new Error("pipe closed"), { code: "EPIPE" });
+    const query = new DrizzleQueryError("insert into fixture values ($1)", ["private-fixture"], transport);
+    const error = new AggregateError([new Error("private-fixture", { cause: query })], "private-fixture");
+    expect(errorLogFields(error)).toEqual({ db_operation: "INSERT" });
+    expect(errorLogFields(transport)).toMatchObject({ err_message: "pipe closed" });
+  });
   it("ConflictDomainError 构造即固定为幂等失败终态并强制携带 current", () => {
     const current = { revision: 5 };
     const err = new ConflictDomainError("chapter.revision_conflict", current, {

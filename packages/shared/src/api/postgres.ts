@@ -6,7 +6,9 @@
 
 import { z } from "zod";
 
-/** PostgreSQL text/jsonb 无法表示 U+0000；必须在进入 service、UoW 或外部副作用前拒绝。 */
-export const PostgresTextSchema = z.string().refine((value) => !value.includes("\u0000"), {
-  message: "PostgreSQL text/jsonb 不接受 NUL"
-});
+/** Unicode 模式下合法代理对按一个码点处理；代理区单独命中即无法无损编码为 PostgreSQL UTF-8。 */
+export const PostgresTextSchema = z
+  .string()
+  .refine((value) => !value.includes("\u0000") && !/[\uD800-\uDFFF]/u.test(value), {
+    message: "PostgreSQL text/jsonb 不接受 NUL 或未配对的 Unicode 代理项"
+  });

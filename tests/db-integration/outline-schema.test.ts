@@ -107,7 +107,7 @@ describe("#193 Outline 数据库约束", () => {
       predicate: "(deleted_at IS NULL)"
     });
     expect(indexes.find((index) => index.name === "outlines_active_tree_idx")?.definition).toContain(
-      "(tenant_id, project_id, parent_id, order_index, id)"
+      "(tenant_id, project_id, parent_id NULLS FIRST, order_index, id)"
     );
 
     const constraints = await client.system<{ conname: string; definition: string }[]>`

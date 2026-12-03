@@ -63,4 +63,4 @@ export { PgRuleRepository } from "./rule-repository.ts";
 export { PgTenantRepository } from "./tenant-repository.ts";
 export { PgUsageRepository } from "./usage-repository.ts";
 export { PgVolumeRepository } from "./volume-repository.ts";
-export { DraftRevisionConflictError, RepositoryConflictError } from "./errors.ts";
+export { databaseErrorDiagnostic, DraftRevisionConflictError, RepositoryConflictError } from "./errors.ts";

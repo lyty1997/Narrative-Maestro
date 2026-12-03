@@ -5,7 +5,8 @@
  */
 
 import { drizzle } from "drizzle-orm/postgres-js";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import postgres from "postgres";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 
 import {
   buildSystemDb,
@@ -44,6 +45,7 @@ import {
 
 import { createApp } from "../../apps/api/src/app.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
+import { rootLogger } from "../../apps/api/src/lib/logger.ts";
 import {
   outlineDeleteToResponse,
   outlineRecordToResource
@@ -53,19 +55,26 @@ import { createUnexpectedDirectorSideService } from "../helpers/director-side-se
 import { createUnexpectedReviewerService } from "../helpers/reviewer-service.ts";
 
 let client: DbClient;
+let lockObserver: ReturnType<typeof postgres>;
 let withTenantTransaction: WithTenantTransaction;
 
 beforeAll(async () => {
-  client = await createDbClient(loadDbPoolConfigFromEnv(process.env));
+  const config = loadDbPoolConfigFromEnv(process.env);
+  client = await createDbClient(config);
+  // 用与业务相同的角色读取 pg_stat_activity，但观测者不占持锁者/等待者的连接槽。
+  lockObserver = postgres(config.appDatabaseUrl, { max: 1, connection: { statement_timeout: 2000 } });
   withTenantTransaction = createPgTransactions({
     client,
     buildTenantDb,
     buildSystemDb
   }).withTenantTransaction;
-});
-
-afterAll(async () => {
-  await client.close();
+  return async () => {
+    try {
+      await lockObserver.end();
+    } finally {
+      await client.close();
+    }
+  };
 });
 
 interface Fixture {
@@ -277,11 +286,86 @@ function makeBarrier(): { arrive: () => Promise<void>; readonly count: () => num
   };
 }
 
+function signal(): { readonly promise: Promise<void>; resolve(): void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+function unexpectedEnd(result: unknown): never {
+  throw new Error(
+    result instanceof Response
+      ? "请求在预期锁之前返回 HTTP " + String(result.status)
+      : "操作在预期屏障之前结束"
+  );
+}
+
+// 持有者、对手和每次观测都由同一 finally 收回。即使钩子被移除或请求提前失败，也能释放事务。
+async function runAtBarrier<H, W>(
+  startHolder: (hold: () => Promise<void>) => Promise<H>,
+  startWaiter: () => Promise<W>,
+  isWaiting?: () => Promise<boolean>
+): Promise<[H, W]> {
+  const entered = signal();
+  const release = signal();
+  const holder = startHolder(() => {
+    entered.resolve();
+    return release.promise;
+  });
+  let waiter: Promise<W> | undefined;
+  let observation: Promise<boolean> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error("未在期限内到达预期屏障或行锁"));
+    }, 3500);
+  });
+  try {
+    await Promise.race([entered.promise, holder.then(unexpectedEnd), deadline]);
+    waiter = startWaiter();
+    if (isWaiting) {
+      const early = waiter.then(unexpectedEnd);
+      let blocked = false;
+      while (!blocked) {
+        observation = isWaiting();
+        blocked = await Promise.race([observation, early, deadline]);
+        if (!blocked) await new Promise<void>((resolve) => setTimeout(resolve, 15));
+      }
+    } else {
+      await Promise.race([waiter, deadline]);
+    }
+  } finally {
+    clearTimeout(timer);
+    release.resolve();
+    await Promise.allSettled([holder, waiter, observation]);
+  }
+  return [await holder, await waiter];
+}
+
+function runLockContention<H>(
+  startHolder: (hold: () => Promise<void>) => Promise<H>,
+  startWaiter: () => Promise<Response>,
+  table: "outlines" | "projects" = "outlines"
+): Promise<[H, Response]> {
+  return runAtBarrier(startHolder, startWaiter, async () => {
+    const rows = await lockObserver<
+      { waiting: boolean }[]
+    >`select exists(select 1 from pg_stat_activity where usename = current_user
+         and datname = current_database() and wait_event_type = 'Lock'
+         and lower(query) like ${`%from "${table}"%`} and lower(query) ~ 'for (update|share)') as waiting`;
+    return rows[0]?.waiting === true;
+  });
+}
+
 function instrumentTransactions(hooks: {
   readonly beforeProjectLock?: () => Promise<void>;
   readonly beforeParentLock?: () => Promise<void>;
   readonly afterParentLock?: () => Promise<void>;
   readonly beforeUpdate?: () => Promise<void>;
+  readonly beforeInsert?: () => Promise<void>;
+  readonly invalidWriteOrder?: boolean;
   readonly failEvent?: boolean;
   readonly failSuccessWrite?: boolean;
   readonly failDeleteCas?: boolean;
@@ -311,11 +395,14 @@ function instrumentTransactions(hooks: {
             return record;
           },
           findLastSibling: (id, parent) => tx.outlines.findLastSibling(id, parent),
-          hasActiveChildren: (id) => tx.outlines.hasActiveChildren(id),
-          insertOutline: (input) => tx.outlines.insertOutline(input),
+          hasActiveChildren: (projectId, id) => tx.outlines.hasActiveChildren(projectId, id),
+          async insertOutline(input) {
+            await hooks.beforeInsert?.();
+            return tx.outlines.insertOutline(hooks.invalidWriteOrder ? { ...input, orderIndex: -1 } : input);
+          },
           async updateOutline(input) {
             await hooks.beforeUpdate?.();
-            return tx.outlines.updateOutline(input);
+            return tx.outlines.updateOutline(hooks.invalidWriteOrder ? { ...input, orderIndex: -1 } : input);
           },
           softDeleteOutline: (input) =>
             hooks.failDeleteCas === true ? Promise.resolve(null) : tx.outlines.softDeleteOutline(input)
@@ -407,6 +494,27 @@ describe("#195 Outline 真实 PG 与 HTTP", () => {
       return new PgOutlineRepository(tx).listActiveByProject(fixture.projectId);
     });
     expect(bypassed).toEqual([]);
+    const parent = await seedNode(fixture, null, 1, "有子节点");
+    await seedNode(fixture, parent, 0, "子节点");
+    const hasChildren = (projectId: string) =>
+      withTenantTransaction(fixture.ctx, (tx) => tx.outlines.hasActiveChildren(projectId, parent));
+    expect(await hasChildren(fixture.projectId)).toBe(true);
+    expect(await hasChildren(other.projectId)).toBe(false);
+    const bypassTransaction: WithTenantTransaction = (ctx, fn) =>
+      systemDb.transaction(async (tx) => {
+        await setTenantSession(tx, ctx);
+        return fn(buildTenantDb(tx));
+      });
+    await expect(
+      createService(bypassTransaction).getTree(other.ctx, fixture.projectId)
+    ).rejects.toMatchObject({
+      code: "project.not_found"
+    });
+    await expect(
+      createService(bypassTransaction).getTree(fixture.ctx, fixture.projectId)
+    ).resolves.toMatchObject({
+      projectId: fixture.projectId
+    });
     const foreign = await makeApp(other.ctx).request(`/api/v1/projects/${fixture.projectId}/outline`, {
       headers
     });
@@ -451,6 +559,75 @@ describe("#195 Outline 真实 PG 与 HTTP", () => {
 });
 
 describe("#196 Outline 创建真实 PG 与 HTTP", () => {
+  it("INSERT/PATCH 的驱动失败在请求日志中仅保留安全诊断", async () => {
+    const fixture = await seedProject();
+    const id = await seedNode(fixture, null, 0, "原节点");
+    const app = makeApp(fixture.ctx, createService(instrumentTransactions({ invalidWriteOrder: true })));
+    const logger = rootLogger.child<string>({});
+    const children = vi.spyOn(rootLogger, "child").mockReturnValue(logger);
+    const errors = vi.spyOn(logger, "error").mockImplementation(() => undefined);
+    const fields = { body: "private-body-fixture", metadata: { note: "private-meta-fixture" } };
+    try {
+      for (const [op, response] of [
+        [
+          "INSERT",
+          await postNode(app, fixture.projectId, newKey(), { ...fields, title: "标题", node_type: "act" })
+        ],
+        ["UPDATE", await patchNode(app, id, { revision: 1, ...fields })]
+      ] as const) {
+        expect(response.status).toBe(500);
+        const body = (await response.json()) as { trace_id: string; request_id: string };
+        expect(body).toMatchObject({ error_code: "system.unknown", params: {} });
+        expect(children.mock.calls.map(([bindings]) => bindings)).toContainEqual({
+          trace_id: body.trace_id,
+          request_id: body.request_id
+        });
+        expect(errors.mock.calls.map(([entry]) => entry)).toContainEqual(
+          expect.objectContaining({
+            db_operation: op,
+            sqlstate: "23514"
+          })
+        );
+      }
+      const logged = JSON.stringify(errors.mock.calls);
+      expect(logged).not.toMatch(/private-body-fixture|private-meta-fixture|Failed query|params:|stack/);
+      expect(await eventCount(fixture)).toBe(0);
+    } finally {
+      children.mockRestore();
+      errors.mockRestore();
+    }
+  });
+  it("代理项必须配对：非法文本、metadata 键和值在事务前拒绝，合法字符原样往返", async () => {
+    const fixture = await seedProject();
+    const app = makeApp(fixture.ctx);
+    const base = { node_type: "scene", title: "有效标题" };
+    const id = await seedNode(fixture, null, 0, "旧节点");
+    for (const bad of ["\ud800", "\udfff", "\ud800x", "x\udc00"]) {
+      for (const field of [
+        { title: bad },
+        { body: bad },
+        { metadata: { [bad]: 1 } },
+        { metadata: { nested: [bad] } }
+      ]) {
+        for (const response of [
+          await postNode(app, fixture.projectId, newKey(), { ...base, ...field }),
+          await patchNode(app, id, { revision: 1, ...field })
+        ]) {
+          expect(response.status).toBe(400);
+          expect(await response.json()).toMatchObject({ error_code: "request.validation_failed" });
+        }
+      }
+    }
+    const records =
+      await client.system`select id from idempotency_keys where tenant_id = ${fixture.ctx.tenantId}`;
+    expect(records).toHaveLength(0);
+    expect(await eventCount(fixture)).toBe(0);
+    const text = "人物𠮷🌿";
+    const valid = { title: text, body: text, metadata: { [text]: [text] } };
+    expect(
+      await createdNode(await postNode(app, fixture.projectId, newKey(), { ...base, ...valid }))
+    ).toMatchObject(valid);
+  });
   it("根/子创建、默认追加与同 key 重放只提交一行、一事件及一个成功快照", async () => {
     const fixture = await seedProject();
     const app = makeApp(fixture.ctx);
@@ -689,63 +866,83 @@ describe("#196 Outline 创建真实 PG 与 HTTP", () => {
     expect(await eventCount(fixture)).toBe(4);
   });
 
+  it.each([true, false])("自动追加读到尾号后，改序必须等追加提交（根=%s）", async (root) => {
+    const fixture = await seedProject();
+    const parent = root ? null : await seedNode(fixture, null, 0, "父节点");
+    const sibling = await seedNode(fixture, parent, 0, "原末尾");
+    const [created, reordered] = await runLockContention(
+      (hold) =>
+        postNode(
+          makeApp(fixture.ctx, createService(instrumentTransactions({ beforeInsert: hold }))),
+          fixture.projectId,
+          newKey(),
+          { parent_id: parent, node_type: "scene", title: "追加节点" }
+        ),
+      () => patchNode(makeApp(fixture.ctx), sibling, { revision: 1, order_index: 1 }),
+      root ? "projects" : "outlines"
+    );
+    expect((await createdNode(created)).order_index).toBe(1);
+    expect(reordered.status).toBe(409);
+    expect(await reordered.json()).toMatchObject({ error_code: "outline.order_conflict" });
+    expect(await eventCount(fixture)).toBe(1);
+  });
+
+  it("子节点先改序时，自动追加在取得父锁后从新尾号继续", async () => {
+    const fixture = await seedProject();
+    const parent = await seedNode(fixture, null, 0, "父节点");
+    const sibling = await seedNode(fixture, parent, 0, "原末尾");
+    const [reordered, created] = await runLockContention(
+      (hold) =>
+        patchNode(
+          makeApp(fixture.ctx, createService(instrumentTransactions({ beforeUpdate: hold }))),
+          sibling,
+          { revision: 1, order_index: 10 }
+        ),
+      () =>
+        postNode(makeApp(fixture.ctx), fixture.projectId, newKey(), {
+          parent_id: parent,
+          node_type: "scene",
+          title: "追加节点"
+        })
+    );
+    expect(reordered.status).toBe(200);
+    expect((await createdNode(created)).order_index).toBe(11);
+    expect(await eventCount(fixture)).toBe(2);
+  });
+
+  it("对手提前失败会报告原 HTTP 状态并释放持锁事务", async () => {
+    const fixture = await seedProject();
+    const parent = await seedNode(fixture, null, 0, "父节点");
+    await expect(
+      runLockContention(
+        (hold) =>
+          client.system.begin(async (sql) => {
+            await sql`select id from outlines where id = ${parent} for update`;
+            await hold();
+          }),
+        () => postNode(makeApp(fixture.ctx), fixture.projectId, newKey(), {})
+      )
+    ).rejects.toThrow("HTTP 400");
+    const rows = await client.system`select id from outlines where id = ${parent} for update nowait`;
+    expect(rows).toHaveLength(1);
+  });
+
   it("子节点创建在读取末尾之前实际等待父节点行锁", async () => {
     const fixture = await seedProject();
     const parent = await seedNode(fixture, null, 0, "父节点");
-    let locked: () => void = () => undefined;
-    let release: () => void = () => undefined;
-    const holderReady = new Promise<void>((resolve) => {
-      locked = resolve;
-    });
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const holder = client.system.begin(async (sql) => {
-      await sql`select id from outlines where id = ${parent} for update`;
-      locked();
-      await gate;
-    });
-    await holderReady;
-    let attempted: () => void = () => undefined;
-    const entered = new Promise<void>((resolve) => {
-      attempted = resolve;
-    });
-    const app = makeApp(
-      fixture.ctx,
-      createService(
-        instrumentTransactions({
-          beforeParentLock: () => {
-            attempted();
-            return Promise.resolve();
-          }
+    const [, response] = await runLockContention(
+      (hold) =>
+        client.system.begin(async (sql) => {
+          await sql`select id from outlines where id = ${parent} for update`;
+          await hold();
+        }),
+      () =>
+        postNode(makeApp(fixture.ctx), fixture.projectId, newKey(), {
+          parent_id: parent,
+          node_type: "scene",
+          title: "子节点"
         })
-      )
     );
-    const creation = postNode(app, fixture.projectId, newKey(), {
-      parent_id: parent,
-      node_type: "scene",
-      title: "子节点"
-    });
-    await entered;
-    let waited = false;
-    try {
-      for (let attempt = 0; attempt < 100; attempt += 1) {
-        const rows = await client.app<{ count: number }[]>`
-          select count(*)::int as count from pg_stat_activity
-          where usename = current_user and wait_event_type = 'Lock'
-            and lower(query) like '%from "outlines"%' and lower(query) like '%for update%'
-        `;
-        if ((rows[0]?.count ?? 0) > 0) {
-          waited = true;
-          break;
-        }
-        await new Promise<void>((resolve) => setTimeout(resolve, 20));
-      }
-    } finally {
-      release();
-    }
-    const [response] = await Promise.all([creation, holder]);
-    expect(waited).toBe(true);
     expect((await createdNode(response)).parent_id).toBe(parent);
   });
 
@@ -795,22 +992,6 @@ describe("#196 Outline 创建真实 PG 与 HTTP", () => {
 
   it("冻结创建意图，外部对象在请求挂起后变化不会改变节点和幂等结果", async () => {
     const fixture = await seedProject();
-    let reached: () => void = () => undefined;
-    let release: () => void = () => undefined;
-    const entered = new Promise<void>((resolve) => {
-      reached = resolve;
-    });
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const service = createService(
-      instrumentTransactions({
-        beforeProjectLock: async () => {
-          reached();
-          await gate;
-        }
-      })
-    );
     const metadata = { nested: { title: "原始值" } };
     const command: CreateOutlineCommand = {
       projectId: fixture.projectId,
@@ -826,11 +1007,19 @@ describe("#196 Outline 创建真实 PG 与 HTTP", () => {
       startedAt: new Date()
     };
     const opts: CommandContext = { operationType: "outline.create", idempotencyKey: newKey() };
-    const pending = service.createOutline(fixture.ctx, requestContext, command, opts);
-    await entered;
-    metadata.nested.title = "后续篡改";
-    release();
-    const result = await pending;
+    const [result] = await runAtBarrier(
+      (hold) =>
+        createService(instrumentTransactions({ beforeProjectLock: hold })).createOutline(
+          fixture.ctx,
+          requestContext,
+          command,
+          opts
+        ),
+      () => {
+        metadata.nested.title = "后续篡改";
+        return Promise.resolve();
+      }
+    );
     expect(result.replayed).toBe(false);
     if (result.replayed) throw new Error("首次创建不应重放");
     expect(result.result.metadata).toEqual({ nested: { title: "原始值" } });
@@ -843,60 +1032,29 @@ describe("#196 Outline 创建真实 PG 与 HTTP", () => {
   it("子节点创建持有项目共享锁，项目软删等待创建完成", async () => {
     const fixture = await seedProject();
     const parent = await seedNode(fixture, null, 0, "父节点");
-    let reached: () => void = () => undefined;
-    let release: () => void = () => undefined;
-    const entered = new Promise<void>((resolve) => {
-      reached = resolve;
-    });
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const app = makeApp(
-      fixture.ctx,
-      createService(
-        instrumentTransactions({
-          beforeParentLock: async () => {
-            reached();
-            await gate;
-          }
-        })
-      )
-    );
-    const creation = postNode(app, fixture.projectId, newKey(), {
-      parent_id: parent,
-      node_type: "scene",
-      title: "子节点"
-    });
-    await entered;
-    let reportPid: (pid: number) => void = () => undefined;
-    const started = new Promise<number>((resolve) => {
-      reportPid = resolve;
-    });
-    const deletion = client.system.begin(async (sql) => {
-      const pids = await sql<{ pid: number }[]>`select pg_backend_pid() as pid`;
-      const pid = pids[0]?.pid;
-      if (pid === undefined) throw new Error("缺少数据库连接 PID");
-      reportPid(pid);
-      await sql`update projects set deleted_at = now() where id = ${fixture.projectId}`;
-    });
-    const pid = await started;
-    let blocked = false;
-    try {
-      for (let attempt = 0; attempt < 100; attempt += 1) {
-        const rows = await client.system<{ blocked: boolean }[]>`
-          select cardinality(pg_blocking_pids(${pid})) > 0 as blocked
-        `;
-        if (rows[0]?.blocked === true) {
-          blocked = true;
-          break;
-        }
-        await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    let waitingPid: number | undefined;
+    const [response] = await runAtBarrier(
+      (hold) =>
+        postNode(
+          makeApp(fixture.ctx, createService(instrumentTransactions({ beforeParentLock: hold }))),
+          fixture.projectId,
+          newKey(),
+          { parent_id: parent, node_type: "scene", title: "子节点" }
+        ),
+      () =>
+        client.system.begin(async (sql) => {
+          const rows = await sql<{ pid: number }[]>`select pg_backend_pid() as pid`;
+          waitingPid = rows[0]?.pid;
+          await sql`update projects set deleted_at = now() where id = ${fixture.projectId}`;
+        }),
+      async () => {
+        if (waitingPid === undefined) return false;
+        const rows = await lockObserver<
+          { blocked: boolean }[]
+        >`select cardinality(pg_blocking_pids(${waitingPid})) > 0 as blocked`;
+        return rows[0]?.blocked === true;
       }
-    } finally {
-      release();
-    }
-    const [response] = await Promise.all([creation, deletion]);
-    expect(blocked).toBe(true);
+    );
     const node = await createdNode(response);
     expect(node.parent_id).toBe(parent);
     const after = await makeApp(fixture.ctx).request(`/api/v1/projects/${fixture.projectId}/outline`, {
@@ -908,43 +1066,20 @@ describe("#196 Outline 创建真实 PG 与 HTTP", () => {
   it("项目软删先持锁时子节点创建等待并返回 project.not_found", async () => {
     const fixture = await seedProject();
     const parent = await seedNode(fixture, null, 0, "父节点");
-    let deleted: () => void = () => undefined;
-    let release: () => void = () => undefined;
-    const entered = new Promise<void>((resolve) => {
-      deleted = resolve;
-    });
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const deletion = client.system.begin(async (sql) => {
-      await sql`update projects set deleted_at = now() where id = ${fixture.projectId}`;
-      deleted();
-      await gate;
-    });
-    await entered;
-    let attempted: () => void = () => undefined;
-    const waiting = new Promise<void>((resolve) => {
-      attempted = resolve;
-    });
-    const app = makeApp(
-      fixture.ctx,
-      createService(
-        instrumentTransactions({
-          beforeProjectLock: () => {
-            attempted();
-            return Promise.resolve();
-          }
-        })
-      )
+    const [, response] = await runLockContention(
+      (hold) =>
+        client.system.begin(async (sql) => {
+          await sql`update projects set deleted_at = now() where id = ${fixture.projectId}`;
+          await hold();
+        }),
+      () =>
+        postNode(makeApp(fixture.ctx), fixture.projectId, newKey(), {
+          parent_id: parent,
+          node_type: "scene",
+          title: "拒绝"
+        }),
+      "projects"
     );
-    const creation = postNode(app, fixture.projectId, newKey(), {
-      parent_id: parent,
-      node_type: "scene",
-      title: "拒绝"
-    });
-    await waiting;
-    release();
-    const [, response] = await Promise.all([deletion, creation]);
     expect(response.status).toBe(404);
     expect(await response.json()).toMatchObject({ error_code: "project.not_found" });
     const rows = await client.system<{ count: number }[]>`
@@ -1168,22 +1303,6 @@ describe("#197 Outline revision 更新真实 PG 与 HTTP", () => {
   it("更新命令挂起时冻结 metadata，调用方后续改动不影响写入", async () => {
     const fixture = await seedProject();
     const id = await seedNode(fixture, null, 0, "原标题");
-    let reached: () => void = () => undefined;
-    let release: () => void = () => undefined;
-    const entered = new Promise<void>((resolve) => {
-      reached = resolve;
-    });
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const service = createService(
-      instrumentTransactions({
-        beforeProjectLock: async () => {
-          reached();
-          await gate;
-        }
-      })
-    );
     const metadata = { nested: { title: "原始值" } };
     const command: PatchOutlineCommand = { outlineId: id, revision: 1, metadata };
     const requestContext: RequestContext = {
@@ -1191,11 +1310,18 @@ describe("#197 Outline revision 更新真实 PG 与 HTTP", () => {
       traceId: createUuidV7(),
       startedAt: new Date()
     };
-    const pending = service.patchOutline(fixture.ctx, requestContext, command);
-    await entered;
-    metadata.nested.title = "后续篡改";
-    release();
-    const updated = await pending;
+    const [updated] = await runAtBarrier(
+      (hold) =>
+        createService(instrumentTransactions({ beforeProjectLock: hold })).patchOutline(
+          fixture.ctx,
+          requestContext,
+          command
+        ),
+      () => {
+        metadata.nested.title = "后续篡改";
+        return Promise.resolve();
+      }
+    );
     expect(updated.metadata).toEqual({ nested: { title: "原始值" } });
     const rows = await client.system<{ metadata: unknown }[]>`select metadata from outlines where id = ${id}`;
     expect(rows[0]?.metadata).toEqual({ nested: { title: "原始值" } });
@@ -1503,68 +1629,20 @@ describe("#199 child-create 与 parent-delete 真实锁交错", () => {
     const parent = await seedNode(fixture, null, 0, "父节点");
     const createKey = newKey();
     const deleteKey = `outline.delete:${createUuidV7()}`;
-    let acquired: () => void = () => undefined;
-    let release: () => void = () => undefined;
-    const entered = new Promise<void>((resolve) => {
-      acquired = resolve;
-    });
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const holdingApp = makeApp(
-      fixture.ctx,
-      createService(
-        instrumentTransactions({
-          afterParentLock: async () => {
-            acquired();
-            await gate;
-          }
-        })
-      )
-    );
-    const waitingApp = makeApp(fixture.ctx);
     const createBody = { parent_id: parent, node_type: "scene", title: "并发子节点" };
-    const holder =
-      first === "create"
-        ? postNode(holdingApp, fixture.projectId, createKey, createBody)
-        : deleteNode(holdingApp, parent, deleteKey, 1);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<boolean>((resolve) => {
-      timer = setTimeout(() => {
-        resolve(false);
-      }, 3000);
-    });
-    const ready = await Promise.race([entered.then(() => true), holder.then(() => false), timeout]);
-    clearTimeout(timer);
-    let waiter: Promise<Response> | undefined;
-    let waited = false;
-    try {
-      if (ready) {
-        waiter =
-          first === "create"
-            ? deleteNode(waitingApp, parent, deleteKey, 1)
-            : postNode(waitingApp, fixture.projectId, createKey, createBody);
-        for (let attempt = 0; attempt < 100; attempt += 1) {
-          const waiting = await client.app<{ count: number }[]>`
-            select count(*)::int as count from pg_stat_activity
-            where usename = current_user and wait_event_type = 'Lock'
-              and lower(query) like '%from "outlines"%' and lower(query) like '%for update%'
-          `;
-          if ((waiting[0]?.count ?? 0) > 0) {
-            waited = true;
-            break;
-          }
-          await new Promise<void>((resolve) => setTimeout(resolve, 20));
-        }
-      }
-    } finally {
-      release();
-    }
-    const firstResponse = await holder;
-    const secondResponse = waiter === undefined ? undefined : await waiter;
-    expect(ready).toBe(true);
-    expect(waited).toBe(true);
-    if (secondResponse === undefined) throw new Error("缺少并发等待请求");
+    const waitingApp = makeApp(fixture.ctx);
+    const [firstResponse, secondResponse] = await runLockContention(
+      (hold) => {
+        const app = makeApp(fixture.ctx, createService(instrumentTransactions({ afterParentLock: hold })));
+        return first === "create"
+          ? postNode(app, fixture.projectId, createKey, createBody)
+          : deleteNode(app, parent, deleteKey, 1);
+      },
+      () =>
+        first === "create"
+          ? deleteNode(waitingApp, parent, deleteKey, 1)
+          : postNode(waitingApp, fixture.projectId, createKey, createBody)
+    );
     const createResponse = first === "create" ? firstResponse : secondResponse;
     const deleteResponse = first === "delete" ? firstResponse : secondResponse;
     const rows = await client.system<

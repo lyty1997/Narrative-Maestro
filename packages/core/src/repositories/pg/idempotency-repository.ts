@@ -185,7 +185,11 @@ export class PgIdempotencyRepository implements IdempotencyRepository {
 
   private async evaluate(row: IdempotencyRow, input: IdempotencyBeginInput): Promise<IdempotencyBeginResult> {
     const compatible = input.compatibleRequestHashes?.includes(row.requestHash) ?? false;
-    if (row.requestHash !== input.requestHash && !compatible) {
+    if (
+      row.requestHash !== input.requestHash &&
+      !compatible &&
+      !(await this.matchesLegacyRuleSnapshot(row, input))
+    ) {
       return { kind: "conflict" };
     }
     switch (row.status) {
@@ -215,6 +219,29 @@ export class PgIdempotencyRepository implements IdempotencyRepository {
         throw new Error(`idempotency：未处理状态 ${String(exhaustive)}`);
       }
     }
+  }
+
+  private async matchesLegacyRuleSnapshot(
+    row: IdempotencyRow,
+    input: IdempotencyBeginInput
+  ): Promise<boolean> {
+    if (
+      row.operationType !== "rule.create" ||
+      row.requestHash !== input.legacyRuleSnapshotHash ||
+      (row.status !== "succeeded" && row.status !== "failed_final")
+    )
+      return false;
+    // 在数据库原生时间精度下判定；缺少升级证据或同一时刻均按普通 hash 冲突处理。
+    const old = await this.tx
+      .select({ id: idempotencyKeys.id })
+      .from(idempotencyKeys)
+      .where(
+        and(
+          eq(idempotencyKeys.id, row.id),
+          sql`greatest(${idempotencyKeys.createdAt}, ${idempotencyKeys.updatedAt}) < (select cutoff from public.rule_create_legacy_json_boundary)`
+        )
+      );
+    return old.length === 1;
   }
 
   // 重入 processing：清空上次响应、刷新 expiresAt（持锁中，安全）。按主键 row.id 更新——
