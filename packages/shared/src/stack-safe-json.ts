@@ -14,8 +14,24 @@ interface Frame {
 /** 仅接受 JSON 数据；为完整响应先生成字符串，避免序列化失败后输出部分成功。 */
 export function stringifyJsonData(input: unknown): string {
   const chunks: string[] = [];
+  const fragments: string[] = [];
+  let fragmentLength = 0;
   const frames: Frame[] = [];
   const ancestors = new WeakSet<object>();
+
+  // 批量合并小片段，避免宽对象的每个键、值和标点都一直占用独立数组项。
+  function flush(): void {
+    if (fragments.length === 0) return;
+    chunks.push(fragments.join(""));
+    fragments.length = 0;
+    fragmentLength = 0;
+  }
+
+  function write(fragment: string): void {
+    fragments.push(fragment);
+    fragmentLength += fragment.length;
+    if (fragments.length >= 1024 || fragmentLength >= 16 * 1024) flush();
+  }
 
   function append(value: unknown): void {
     if (
@@ -25,7 +41,7 @@ export function stringifyJsonData(input: unknown): string {
       typeof value === "number"
     ) {
       if (typeof value === "number" && !Number.isFinite(value)) throw new TypeError("响应包含非有限数值");
-      chunks.push(JSON.stringify(value));
+      write(JSON.stringify(value));
       return;
     }
     if (typeof value !== "object") throw new TypeError("响应包含非 JSON 值");
@@ -38,7 +54,7 @@ export function stringifyJsonData(input: unknown): string {
     ancestors.add(value);
     const keys = array ? null : Object.keys(value);
     frames.push({ value, keys, length: array ? value.length : (keys?.length ?? 0), index: 0 });
-    chunks.push(array ? "[" : "{");
+    write(array ? "[" : "{");
   }
 
   append(input);
@@ -46,18 +62,22 @@ export function stringifyJsonData(input: unknown): string {
     const frame = frames.at(-1);
     if (frame === undefined) break;
     if (frame.index === frame.length) {
-      chunks.push(frame.keys === null ? "]" : "}");
+      write(frame.keys === null ? "]" : "}");
       ancestors.delete(frame.value);
       frames.pop();
       continue;
     }
-    if (frame.index > 0) chunks.push(",");
+    if (frame.index > 0) write(",");
     const key = frame.keys === null ? String(frame.index) : frame.keys[frame.index];
     if (key === undefined) throw new TypeError("响应键缺失");
     frame.index += 1;
-    if (frame.keys !== null) chunks.push(JSON.stringify(key), ":");
+    if (frame.keys !== null) {
+      write(JSON.stringify(key));
+      write(":");
+    }
     append(Reflect.get(frame.value, key));
   }
+  flush();
   return chunks.join("");
 }
 

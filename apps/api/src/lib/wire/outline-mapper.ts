@@ -30,8 +30,8 @@ export function outlineDeleteToResponse(result: Readonly<OutlineDeleteResult>): 
   });
 }
 
-export function outlineRecordToResource(record: Readonly<OutlineRecord>): OutlineNodeResource {
-  return OutlineNodeResourceSchema.parse({
+function outlineRecordFields(record: Readonly<OutlineRecord>) {
+  return {
     id: record.id,
     project_id: record.projectId,
     parent_id: record.parentId,
@@ -41,7 +41,11 @@ export function outlineRecordToResource(record: Readonly<OutlineRecord>): Outlin
     body: record.body,
     metadata: record.metadata,
     revision: record.revision
-  });
+  };
+}
+
+export function outlineRecordToResource(record: Readonly<OutlineRecord>): OutlineNodeResource {
+  return OutlineNodeResourceSchema.parse(outlineRecordFields(record));
 }
 
 export function outlineTreeToResponse(tree: Readonly<OutlineTree>): OutlineTreeResponse {
@@ -57,7 +61,8 @@ export function outlineTreeToResponse(tree: Readonly<OutlineTree>): OutlineTreeR
     if (work === undefined) break;
     if (seen.has(work.source)) throw new Error("大纲树包含循环或重复节点引用");
     seen.add(work.source);
-    const fields = outlineRecordToResource(work.source.record);
+    // 完整树 schema 会逐节点校验并快照 metadata；此处不再复制同一份宽对象。
+    const fields = outlineRecordFields(work.source.record);
     const node: OutlineTreeNodeResource = { ...fields, children: [] };
     work.destination.push(node);
     for (let index = work.source.children.length - 1; index >= 0; index -= 1) {

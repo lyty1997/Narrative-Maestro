@@ -311,6 +311,20 @@ describe("#195 Outline 读取 API", () => {
     expect(await res.json()).toMatchObject({ error_code: "system.unknown" });
   });
 
+  it("字段校验失败或序列化后段出现非法值时返回完整的 500 错误", async () => {
+    const metadata = Object.fromEntries(Array.from({ length: 3000 }, (_, index) => [`k${index}`, 0]));
+    for (const record of [
+      { ...outlineRow(1, null), title: "" },
+      { ...outlineRow(1, null), metadata: { ...metadata, bad: undefined } }
+    ]) {
+      const tree = buildOutlineTree(PROJECT_ID, fakeTenant.id, [record]);
+      const app = buildApp({ outline: { getTree: () => Promise.resolve(tree) } });
+      const res = await app.request(`/api/v1/projects/${PROJECT_ID}/outline`, { headers: readHeaders });
+      expect(res.status).toBe(500);
+      expect(await res.json()).toMatchObject({ error_code: "system.unknown" });
+    }
+  });
+
   it("意外出现的节点引用环在 wire 映射阶段失败", async () => {
     const record = outlineRow(1, null);
     const children: OutlineTreeNode[] = [];

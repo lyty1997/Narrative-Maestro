@@ -4,6 +4,9 @@
  * 文件摘要：验证深层 JSON 的语义、特殊键和失败行为。
  */
 
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
 import { describe, expect, it } from "vitest";
 
 import { stringifyJsonData, stringifyJsonWithFallback } from "../../apps/api/src/lib/stack-safe-json.ts";
@@ -25,6 +28,50 @@ describe("深层 JSON 输出", () => {
     expect(() => stringifyJsonData({ date: new Date() })).toThrow();
     expect(() => stringifyJsonData({ bad: Infinity })).toThrow();
   });
+
+  it("跨多个输出批次仍保持原生转义和错误语义", () => {
+    const input = Array.from({ length: 5000 }, (_, index) => ({
+      [`键${index}\\\"`]: index % 2 === 0 ? "值\n😀" : null
+    }));
+    expect(stringifyJsonData(input)).toBe(JSON.stringify(input));
+    expect(() => stringifyJsonData([...input, { bad: undefined }])).toThrow(TypeError);
+  });
+
+  it("256 MiB 堆下完整读取 400 个带大 metadata 的同级节点", () => {
+    const fixture = fileURLToPath(new URL("../helpers/outline-heap-probe.ts", import.meta.url));
+    const result = spawnSync(
+      process.execPath,
+      [
+        "--max-old-space-size=256",
+        "--disable-warning=ExperimentalWarning",
+        "--experimental-transform-types",
+        fixture
+      ],
+      { encoding: "utf8", maxBuffer: 20 * 1024 * 1024, timeout: 60_000 }
+    );
+    expect(result.error?.message, result.stderr).toBeUndefined();
+    expect(result.status, result.stderr).toBe(0);
+    expect(Buffer.byteLength(result.stdout)).toBeGreaterThan(11 * 1024 * 1024);
+
+    const body: unknown = JSON.parse(result.stdout);
+    expect(typeof body).toBe("object");
+    expect(body).not.toBeNull();
+    const data: unknown = Reflect.get(Object(body), "data");
+    expect(Reflect.get(Object(data), "project_id")).toBe("00000000-0000-7000-8000-000000000100");
+    const nodes: unknown = Reflect.get(Object(data), "nodes");
+    if (!Array.isArray(nodes)) throw new Error("响应缺少大纲节点数组");
+    expect(nodes).toHaveLength(400);
+    const expectedMetadata = JSON.stringify(
+      Object.fromEntries(Array.from({ length: 3000 }, (_, index) => [`k${index}`, 0]))
+    );
+    for (const [index, node] of (nodes as readonly unknown[]).entries()) {
+      expect(Reflect.get(Object(node), "id")).toBe(
+        `00000000-0000-7000-8000-${(index + 1).toString(16).padStart(12, "0")}`
+      );
+      expect(JSON.stringify(Reflect.get(Object(node), "metadata"))).toBe(expectedMetadata);
+      expect(Reflect.get(Object(node), "children")).toEqual([]);
+    }
+  }, 90_000);
 
   it("深层 metadata 不依赖调用栈，也不会丢失末端数据", () => {
     let value: unknown = "叶子";
