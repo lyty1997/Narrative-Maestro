@@ -292,6 +292,11 @@
     padding-left: 1rem;
   }
 
+  .header {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
   .historyTools,
   .viewport {
     padding-right: 1rem;

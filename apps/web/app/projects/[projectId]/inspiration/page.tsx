@@ -6,8 +6,8 @@
 
 import * as React from "react";
 
-import { InspirationChat } from "../../../../src/features/director/director-chat.tsx";
+import { InspirationWorkspace } from "../../../../src/features/director/stage-advance-view.tsx";
 
 export default function InspirationWorkspacePage(): React.ReactElement {
-  return <InspirationChat />;
+  return <InspirationWorkspace />;
 }

@@ -145,6 +145,26 @@ afterEach(async () => {
 });
 
 describe("Director 对话页面", () => {
+  it("回合 owner 尚未接手时不把旧历史配对开放为阶段决策", () => {
+    const result = pair({ client_message_id: id(20), content: "历史", response_mode: "sync" });
+    render(
+      createElement(DirectorChatView, {
+        projectId: id(50),
+        projectStatus: "INSPIRATION",
+        history: query(history([result.user_message, result.assistant_message])),
+        controller: null,
+        snapshot: EMPTY_DIRECTOR_TURN_SNAPSHOT,
+        stageSlot: (ready) =>
+          createElement(
+            "output",
+            { "aria-label": "阶段条件" },
+            `${String(ready.hasSuccessfulPair)}/${String(ready.mainTurnPending)}`
+          )
+      })
+    );
+    expect(screen.getByLabelText("阶段条件")).toHaveTextContent("false/true");
+  });
+
   it("发送前保留输入，权威确认后清除，并只按权威顺序展示一次消息", async () => {
     const pending = deferred<unknown>();
     const { controller, calls } = fixture({ send: () => pending.promise });

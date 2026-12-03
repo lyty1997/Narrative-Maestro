@@ -18,6 +18,7 @@ import { useLocalQueryValue } from "../../api/use-local-query-value.ts";
 import { fetchProjectDetail } from "./api.ts";
 import {
   markProjectReconciliation,
+  projectReconciliationConstraintError,
   type ProjectReconciliationIssue
 } from "../../api/project-reconciliation.ts";
 
@@ -93,11 +94,12 @@ export function useProjectDetail(canonicalProjectId: string): ProjectDetailQuery
     },
     [canonicalProjectId, client, queryRefetch]
   );
-  const unresolved = issue != null;
+  const constraintError = projectReconciliationConstraintError(client, canonicalProjectId);
+  const unresolved = issue != null || constraintError != null;
 
   return {
     project: !unresolved && query.isSuccess ? query.data : null,
-    error: issue?.error ?? query.error,
+    error: issue?.error ?? constraintError ?? query.error,
     status: unresolved ? "error" : query.status,
     fetchStatus: query.fetchStatus,
     isPending: !unresolved && query.isPending,
