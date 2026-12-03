@@ -164,6 +164,25 @@ export const projects = pgTable("projects", {
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
 });
 
+export const outlines = pgTable("outlines", {
+  id: uuid("id").primaryKey(),
+  tenantId: uuid("tenant_id")
+    .notNull()
+    .references(() => tenants.id, { onDelete: "restrict" }),
+  // 实际归属由 migration 的 tenant/project 和 tenant/project/parent 复合 FK 保证。
+  projectId: uuid("project_id").notNull(),
+  parentId: uuid("parent_id"),
+  orderIndex: integer("order_index").notNull(),
+  nodeType: text("node_type").notNull(),
+  title: text("title").notNull(),
+  body: text("body").notNull().default(""),
+  metadata: jsonb("metadata").notNull().default({}),
+  revision: integer("revision").notNull().default(1),
+  deletedAt: timestamp("deleted_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
+});
+
 export const conversations = pgTable("conversations", {
   id: uuid("id").primaryKey(),
   tenantId: uuid("tenant_id")

@@ -5855,3 +5855,30 @@ session 轮换、活跃列表重读、同步交接与停止后恢复。真实 Ch
 **交接与剩余条件**：本轮仅新增验收测试及本记录，未修改生产逻辑、未提交推送，也未修改 Issue 状态。#171 的
 验收证据已整理，仍需用户授权后同步和关闭；#163 关闭条件要求 #171 先独立关闭，并需让新增测试经过目标分支 CI。
 本环境没有主动触发平台上下文压缩的工具，本段为交接摘要，并非实际压缩结果。
+
+### 2026-12-03 | #176 / #193 Outline 存储地基
+
+**基线与顺序**：`dev@7972ea27895667f79836ee05b102049abe0934db` 与
+`main@2179ee471d316fc05aca4e1c28c2eab1a17eb6f9` 的 tree 相同。#176 的七个直接子项 #193–#199 均开放，
+#178 和 #192 已关闭；先实现只依赖 #178 的 #193。后续 #194 独立于 #193，#195–#198 依赖两者，#199 依赖
+#196 与 #198。以下是交接摘要；本环境没有主动触发平台上下文压缩的工具，尚未实际压缩。
+
+**本项不变量**：新迁移建立 tenant/project 复合归属、自引用 parent FK、根与子层均生效的 active sibling order
+唯一索引、active tree 索引，以及强制 tenant RLS；软删历史不占用排序。Drizzle 列镜像、领域记录和数据库行映射
+随迁移落地；Repository、Service、wire DTO 和 API 仍由后续子项负责。该设计沿用 #178 已确认真相源。
+
+**反例与自审**：使用仓库固定 PostgreSQL 16 镜像在一次性隔离容器验证 fresh migration 与 0011 down/up；真实 PG
+覆盖跨 tenant/project 父节点、失配项目、RLS 读写、根层/子层排序冲突、软删复用及非法字段的失败残留。
+在隔离数据库副本中分别去掉根层 `NULLS NOT DISTINCT` 和 parent FK，两项行为测试均按预期失败。
+首轮自审另发现 `z.record` 会静默丢弃 JSON 的 `__proto__` 键：先用新测试复现失败，再把本次数据库 mapper 改成
+保持原对象的类型守卫，并用真实 JSONB → Drizzle → domain 的读取覆盖该键。现有共享 `createBoundedJsonObjectSchema`
+也调用同一种解析器；实际 `ProjectPatchRequestSchema` 的 `model_preferences.__proto__` 已复现解析后丢失，
+Project / Rule 出站对象也有同类解析器。#194 实现共享 ABI 时须覆盖受影响的入站与出站路径，不能把本次 mapper 修复
+误认为修复了共享入口。
+
+**验证与边界**：最终 `LLM_DEEPSEEK_SMOKE=0 pnpm verify` 为 1,433 项通过、1 项可选外部模型测试跳过；隔离
+PostgreSQL + Valkey 上 `pnpm test:db` 为 300 项通过、9 项跳过；跳过的两套真实 Gitea 集成未配置独立 Gitea，
+不能视为通过。另一独立 Compose 数据库通过仓库原生迁移脚本的首次和重复 migrate、完整 rollback、重新 migrate、
+角色检查及迁移 runner。两轮均为主执行者自审，并非独立第三方审查；首轮发现并修复上述 metadata 丢失，第二轮复核
+数据库所有权、RLS、回滚、约束反例和交接边界。未调用真实模型，未写入现有开发数据库或缓存。提交、推送、目标分支
+CI 和 Issue 关闭均尚未执行，需按授权处理。

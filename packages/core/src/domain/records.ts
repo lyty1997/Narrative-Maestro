@@ -26,6 +26,7 @@ import type {
   ChapterId,
   ConversationId,
   ConversationMessageId,
+  OutlineId,
   ProjectId,
   RuleId,
   StoryArcId,
@@ -48,6 +49,23 @@ export interface ProjectRecord {
   monthlyCostLimitMicrounits: number;
   currency: CurrencyCode;
   gitRepoPath: string; // 内部字段，映射 wire 时剔除
+  deletedAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+// outlines：稳定节点 ID 与同项目 parent；排序键可重编号，不能用作节点身份。
+export interface OutlineRecord {
+  id: OutlineId;
+  tenantId: TenantId;
+  projectId: ProjectId;
+  parentId: OutlineId | null;
+  orderIndex: number;
+  nodeType: string;
+  title: string;
+  body: string;
+  metadata: Readonly<Record<string, unknown>>;
+  revision: number;
   deletedAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
