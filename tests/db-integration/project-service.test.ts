@@ -52,6 +52,7 @@ import type { OperationType } from "@narrative-maestro/shared";
 import { createUuidV7, ProjectPatchRequestSchema } from "@narrative-maestro/shared";
 
 import { createApp } from "../../apps/api/src/app.ts";
+import { createUnexpectedOutlineService } from "../helpers/outline-service.ts";
 import { projectRecordToResource } from "../../apps/api/src/lib/wire/project-mapper.ts";
 import { createUnexpectedDirectorSideService } from "../helpers/director-side-service.ts";
 import { createUnexpectedReviewerService } from "../helpers/reviewer-service.ts";
@@ -191,6 +192,7 @@ function createProjectApi(ctx: TenantContext) {
     projectService: service,
     chapterService,
     ruleService,
+    outlineService: createUnexpectedOutlineService(),
     directorService: {
       listMessages: reject,
       createMessage: reject,

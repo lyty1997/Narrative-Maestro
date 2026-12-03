@@ -11,6 +11,7 @@ import { test } from "vitest";
 import type { AuthService, ChapterService, ProjectService, RuleService } from "@narrative-maestro/core";
 
 import { createApp } from "../../apps/api/src/app.ts";
+import { createUnexpectedOutlineService } from "../helpers/outline-service.ts";
 import { createUnexpectedDirectorSideService } from "../helpers/director-side-service.ts";
 import { createUnexpectedReviewerService } from "../helpers/reviewer-service.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
@@ -60,6 +61,7 @@ test("GET /healthz returns the API health contract", async () => {
     projectService: stubProjectService,
     chapterService: stubChapterService,
     ruleService: stubRuleService,
+    outlineService: createUnexpectedOutlineService(),
     directorService: {
       listMessages: reject,
       createMessage: reject,

@@ -11,7 +11,12 @@
  */
 import { describe, expect, it, vi } from "vitest";
 
-import { ConflictDomainError, ContentSafetyDomainError, DomainError } from "@narrative-maestro/core";
+import {
+  buildOutlineTree,
+  ConflictDomainError,
+  ContentSafetyDomainError,
+  DomainError
+} from "@narrative-maestro/core";
 import type {
   AuthService,
   ChapterPublishResult,
@@ -20,6 +25,9 @@ import type {
   ChapterVersionContent,
   ChapterVersionDiff,
   ChapterVersionListItem,
+  OutlineService,
+  OutlineRecord,
+  OutlineTreeNode,
   ProjectRecord,
   ProjectService,
   RuleRecord,
@@ -28,8 +36,10 @@ import type {
   TenantRecord,
   UserRecord
 } from "@narrative-maestro/core";
+import { OutlineTreeResponseSchema } from "@narrative-maestro/shared";
 
 import { createApp } from "../../apps/api/src/app.ts";
+import { createUnexpectedOutlineService } from "../helpers/outline-service.ts";
 import { createUnexpectedDirectorSideService } from "../helpers/director-side-service.ts";
 import { createUnexpectedReviewerService } from "../helpers/reviewer-service.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
@@ -168,6 +178,7 @@ function buildApp(
     project?: Partial<ProjectService>;
     chapter?: Partial<ChapterService>;
     rule?: Partial<RuleService>;
+    outline?: Partial<OutlineService>;
   } = {}
 ) {
   const projectService: ProjectService = {
@@ -204,6 +215,7 @@ function buildApp(
     projectService,
     chapterService,
     ruleService,
+    outlineService: { ...createUnexpectedOutlineService(), ...over.outline },
     directorService: {
       listMessages: reject,
       createMessage: reject,
@@ -237,6 +249,100 @@ const CREATE_BODY = JSON.stringify({
   auto_advance: false
 });
 const OVERSIZED_PROJECT_BODY = JSON.stringify({ title: "x".repeat(70 * 1024) });
+
+describe("#195 Outline 读取 API", () => {
+  const outlineId = (index: number): string =>
+    `00000000-0000-7000-8000-${index.toString(16).padStart(12, "0")}`;
+  const outlineRow = (index: number, parent: number | null): OutlineRecord => ({
+    id: outlineId(index),
+    tenantId: fakeTenant.id,
+    projectId: PROJECT_ID,
+    parentId: parent === null ? null : outlineId(parent),
+    orderIndex: 0,
+    nodeType: "act",
+    title: `节点 ${index}`,
+    body: '内容\n"',
+    metadata: { ["__proto__"]: { title: "特殊键" } },
+    revision: 1,
+    deletedAt: null,
+    createdAt: TS,
+    updatedAt: TS
+  });
+
+  it("活动空树走正常封套并传递认证租户", async () => {
+    const getTree = vi.fn<OutlineService["getTree"]>(() =>
+      Promise.resolve({ projectId: PROJECT_ID, nodes: [] })
+    );
+    const app = buildApp({ outline: { getTree } });
+    const res = await app.request(`/api/v1/projects/${PROJECT_ID}/outline`, { headers: readHeaders });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("application/json");
+    expect(await res.json()).toMatchObject({ data: { project_id: PROJECT_ID, nodes: [] }, meta: {} });
+    expect(getTree).toHaveBeenCalledWith(expect.objectContaining({ tenantId: fakeTenant.id }), PROJECT_ID);
+  });
+
+  it("未认证、非法项目和业务 not_found 不返回部分树", async () => {
+    const getTree = vi.fn<OutlineService["getTree"]>(() =>
+      Promise.reject(new DomainError("project.not_found", { params: { project_id: PROJECT_ID } }))
+    );
+    const app = buildApp({ outline: { getTree } });
+    const unauth = await app.request(`/api/v1/projects/${PROJECT_ID}/outline`);
+    expect(unauth.status).toBe(401);
+    const invalid = await app.request("/api/v1/projects/not-a-uuid/outline", { headers: readHeaders });
+    expect(invalid.status).toBe(404);
+    expect(await invalid.json()).toMatchObject({ error_code: "project.not_found" });
+    expect(getTree).not.toHaveBeenCalled();
+    const missing = await app.request(`/api/v1/projects/${PROJECT_ID}/outline`, { headers: readHeaders });
+    expect(missing.status).toBe(404);
+    expect(await missing.json()).toMatchObject({ error_code: "project.not_found" });
+  });
+
+  it("错误的树归属返回 500，不向客户端提交部分成功", async () => {
+    const tree = buildOutlineTree(PROJECT_ID, fakeTenant.id, [outlineRow(1, null)]);
+    const app = buildApp({
+      outline: { getTree: () => Promise.resolve({ ...tree, projectId: outlineId(9) }) }
+    });
+    const res = await app.request(`/api/v1/projects/${PROJECT_ID}/outline`, { headers: readHeaders });
+    expect(res.status).toBe(500);
+    expect(await res.json()).toMatchObject({ error_code: "system.unknown" });
+  });
+
+  it("意外出现的节点引用环在 wire 映射阶段失败", async () => {
+    const record = outlineRow(1, null);
+    const children: OutlineTreeNode[] = [];
+    const root: OutlineTreeNode = { record, children };
+    children.push(root);
+    const app = buildApp({
+      outline: {
+        getTree: () => Promise.resolve({ projectId: PROJECT_ID, nodes: [root] })
+      }
+    });
+    const response = await app.request(`/api/v1/projects/${PROJECT_ID}/outline`, { headers: readHeaders });
+    expect(response.status).toBe(500);
+    expect(await response.json()).toMatchObject({ error_code: "system.unknown" });
+  });
+
+  it("2,500 层树经真实 HTTP 响应和共享 schema 完整往返", async () => {
+    const rows = Array.from({ length: 2500 }, (_, index) =>
+      outlineRow(index + 1, index === 0 ? null : index)
+    );
+    const tree = buildOutlineTree(PROJECT_ID, fakeTenant.id, rows);
+    const app = buildApp({ outline: { getTree: () => Promise.resolve(tree) } });
+    const res = await app.request(`/api/v1/projects/${PROJECT_ID}/outline`, { headers: readHeaders });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { data: unknown };
+    const parsed = OutlineTreeResponseSchema.parse(body.data);
+    let node = parsed.nodes[0];
+    let count = 0;
+    while (node !== undefined) {
+      expect(node.id).toBe(outlineId(count + 1));
+      count += 1;
+      node = node.children[0];
+    }
+    expect(count).toBe(2500);
+    expect(parsed.nodes[0]?.metadata).toEqual({ ["__proto__"]: { title: "特殊键" } });
+  }, 20000);
+});
 
 describe("A.08 业务路由", () => {
   it("POST /projects 首次 → 201 + domain→wire 资源（无 git_repo_path、git_repo_ready=true）", async () => {

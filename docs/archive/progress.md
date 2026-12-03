@@ -5909,3 +5909,33 @@ CI 和 Issue 关闭均尚未执行，需按授权处理。
 Valkey 的 `pnpm test:db` 为 302 项通过、9 项真实 Gitea 集成因未配置独立实例而跳过。API 与 Web 生产构建通过；
 临时数据库、缓存容器及测试配置已清理。当前 #194 为本地工作树，尚未提交、推送、执行目标分支 CI 或关闭；
 真实模型和现有开发数据库未使用。
+
+### 2026-12-03 | #194 交付与 #195 活动树读取
+
+#194 已按授权提交并推送至 `dev@2181552f249ea26473096003c9932085a9769139`；
+[CI 47088253859](https://github.com/lyty1997/Narrative-Maestro/actions/runs/47088253859) 四项作业全部成功，
+其中包含 migration 与真实 PG 矩阵。[验收评论](https://github.com/lyty1997/Narrative-Maestro/issues/194#issuecomment-7375690099)
+已记录 UUID 版本口径、测试和两轮自审；Issue 已以 completed 关闭，#176 直接子项索引已回读同步。
+
+#195 按既定契约加入 tenant transaction 内的 `OutlineRepository.listActiveByProject`、纯组树函数、
+`OutlineService.getTree` 和项目 Outline GET。数据库查询同时约束 tenant、project 和 active，并保留 RLS；
+组树按节点 ID 建索引，拒绝重复身份、跨项目/租户、软删行、孤儿和无法从根消费的环；每层按 order / UUID 排序。
+真实 PG fixture 直接种入空树、多根多层、软删节点、软删父节点遗留的孤儿及不可达环，覆盖 repository、
+service、认证 HTTP、跨租户 404 和损坏时 500，检查重复读取稳定且不写 EventStore。
+
+实现前的本地对照发现：#194 的共享树 schema 可处理 2,500 层，但 Node 原生 `JSON.stringify` 对相同树
+抛 `RangeError`。本项 wire 映射、完整性检查和 JSON 输出均以迭代方式处理；先完整构建响应后再发送，循环、
+非 JSON 值和非有限数值失败时不发送部分成功。正常 JSON 的转义、特殊键及共享引用与原生序列化做了对照，
+同时验证 2,500 层树 HTTP 往返和 12,000 层 metadata 序列化。接口仍返回完整树，内存和响应体大小随树增长，
+分页不属于已确认的 M1 范围。
+
+对抗验证分别临时去掉组树环检查、repository 显式 tenant 谓词，以及恢复原生递归 JSON 输出：对应单测、
+绕过 RLS 的独立 tenant 条件测试和深树 HTTP 测试均变红，随后还原源码并逐文件核对 SHA-256。两轮主执行者自审分别复核读取/隔离、
+损坏闭包与 wire/生命周期；wire 映射另显式拒绝意外节点引用环。这些均为自审而非独立第三方审查，本段是
+交接摘要而非主动触发的平台上下文压缩。
+
+`LLM_DEEPSEEK_SMOKE=0 pnpm verify`：1,468 通过、1 项可选外部模型测试跳过；隔离 PostgreSQL + Valkey 的
+`pnpm test:db`：306 通过、9 项真实 Gitea 测试因未配置独立服务而跳过；API 与 Web 生产构建通过。未调用
+真实模型，未使用现有开发数据库或缓存；临时数据库、缓存与配置目录已清理。提交、推送、目标分支 CI 和 #195
+关闭尚未进行。下游 #196–#198 应复用已建立的 repository 与领域节点模型，不重新定义 wire DTO；完整树读取
+不创建节点、不加写锁、不发事件。

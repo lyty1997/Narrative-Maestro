@@ -17,6 +17,7 @@ import { Hono } from "hono";
 import type {
   ChapterListQuery,
   ChapterService,
+  OutlineService,
   ProjectListQuery,
   ProjectService,
   RuleListQuery,
@@ -42,7 +43,7 @@ import {
 import { AppError } from "../lib/app-error.ts";
 import { requireCommandContext } from "../lib/idempotency.ts";
 import { parseJsonBody } from "../lib/parse.ts";
-import { ok, okList, replayResponse } from "../lib/response.ts";
+import { ok, okDeepJson, okList, replayResponse } from "../lib/response.ts";
 import {
   parsePageQuery,
   parsePositiveDecimalInteger,
@@ -51,6 +52,7 @@ import {
 } from "../lib/route-helpers.ts";
 import { chapterRecordToResource, chapterRecordToSummary } from "../lib/wire/chapter-mapper.ts";
 import { projectRecordToResource, projectRecordToSummary } from "../lib/wire/project-mapper.ts";
+import { outlineTreeToResponse } from "../lib/wire/outline-mapper.ts";
 import { ruleRecordToResource } from "../lib/wire/rule-mapper.ts";
 import type { AppEnv } from "../types.ts";
 
@@ -62,10 +64,18 @@ export interface BusinessRouteDeps {
   readonly projectService: ProjectService;
   readonly chapterService: ChapterService;
   readonly ruleService: RuleService;
+  readonly outlineService: OutlineService;
 }
 
 export function createProjectRoutes(deps: Readonly<BusinessRouteDeps>): Hono<AppEnv> {
   const routes = new Hono<AppEnv>();
+
+  // GET /api/v1/projects/{projectId}/outline：完整活动树；损坏时不返回部分成功。
+  routes.get("/:projectId/outline", async (c) => {
+    const projectId = requireUuidParam(c, "projectId", "project.not_found", "project_id");
+    const tree = await deps.outlineService.getTree(c.get("tenantContext"), projectId);
+    return okDeepJson(c, outlineTreeToResponse(tree));
+  });
 
   // POST /api/v1/projects：建项目（幂等 + 同事务建仓）。
   routes.post("/", async (c) => {

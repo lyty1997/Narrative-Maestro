@@ -18,6 +18,7 @@ import {
 } from "@narrative-maestro/shared";
 
 import type { AppEnv } from "../types.ts";
+import { stringifyJsonData } from "./stack-safe-json.ts";
 
 // 列表分页信息（§1.4）；cursor 不透明，前端原样回传，禁止解析 / 拼接。
 export interface PageMeta {
@@ -37,6 +38,12 @@ function buildMeta(c: Context<AppEnv>): { request_id: string; trace_id: string }
 // data 用 unknown：本 helper 只把它序列化成 JSON，返回类型不携带 data 形状（具体 wire 类型由 handler 侧保证）。
 export function ok(c: Context<AppEnv>, data: unknown, status: ContentfulStatusCode = 200): Response {
   return c.json({ data, meta: buildMeta(c) }, status);
+}
+
+// 完整大纲树没有深度上限；在提交响应前无递归序列化，避免合法深树触发调用栈上限。
+export function okDeepJson(c: Context<AppEnv>, data: unknown): Response {
+  const body = stringifyJsonData({ data, meta: buildMeta(c) });
+  return c.body(body, 200, { "content-type": "application/json; charset=UTF-8" });
 }
 
 // 列表成功响应：{ data, page, meta }（cursor 分页，§1.4）。

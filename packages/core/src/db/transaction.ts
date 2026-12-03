@@ -24,6 +24,7 @@ import type { ChapterVersionRepository } from "../repositories/chapter-version-r
 import type { ConversationRepository } from "../repositories/conversation-repository.ts";
 import type { EventStoreRepository } from "../repositories/eventstore-repository.ts";
 import type { IdempotencyRepository } from "../repositories/idempotency-repository.ts";
+import type { OutlineRepository } from "../repositories/outline-repository.ts";
 import type { ProjectRepository } from "../repositories/project-repository.ts";
 import type { ReviewReportRepository } from "../repositories/review-report-repository.ts";
 import type { RuleRepository } from "../repositories/rule-repository.ts";
@@ -40,6 +41,7 @@ export interface TenantDb {
   conversations: ConversationRepository;
   volumes: VolumeRepository;
   rules: RuleRepository;
+  outlines: OutlineRepository;
   chapters: ChapterRepository;
   // chapter_versions 台账（A.11）：与 chapters 同租户事务内写，append chapter.published 同事务原子（§7.2）。
   chapterVersions: ChapterVersionRepository;

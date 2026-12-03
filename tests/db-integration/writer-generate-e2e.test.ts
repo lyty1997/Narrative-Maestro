@@ -159,6 +159,7 @@ describe.skipIf(!giteaConfigured)("#127 Track B mock API 真依赖 e2e", () => {
       projectService: container.projectService,
       chapterService: container.chapterService,
       ruleService: container.ruleService,
+      outlineService: container.outlineService,
       directorService: container.directorService,
       directorSideService: createUnexpectedDirectorSideService(),
       writerGenerationService: container.writerGenerationService,

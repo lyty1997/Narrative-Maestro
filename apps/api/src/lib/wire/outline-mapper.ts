@@ -1,0 +1,44 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：将完整领域大纲树映射并校验为共享 wire 契约。
+ */
+
+import type { OutlineTree, OutlineTreeNode } from "@narrative-maestro/core";
+import { OutlineNodeResourceSchema, OutlineTreeResponseSchema } from "@narrative-maestro/shared";
+import type { OutlineTreeNodeResource, OutlineTreeResponse } from "@narrative-maestro/shared";
+
+export function outlineTreeToResponse(tree: Readonly<OutlineTree>): OutlineTreeResponse {
+  const nodes: OutlineTreeNodeResource[] = [];
+  const pending: { source: OutlineTreeNode; destination: OutlineTreeNodeResource[] }[] = [];
+  const seen = new WeakSet<object>();
+  for (let index = tree.nodes.length - 1; index >= 0; index -= 1) {
+    const source = tree.nodes[index];
+    if (source !== undefined) pending.push({ source, destination: nodes });
+  }
+  while (pending.length > 0) {
+    const work = pending.pop();
+    if (work === undefined) break;
+    if (seen.has(work.source)) throw new Error("大纲树包含循环或重复节点引用");
+    seen.add(work.source);
+    const record = work.source.record;
+    const fields = OutlineNodeResourceSchema.parse({
+      id: record.id,
+      project_id: record.projectId,
+      parent_id: record.parentId,
+      order_index: record.orderIndex,
+      node_type: record.nodeType,
+      title: record.title,
+      body: record.body,
+      metadata: record.metadata,
+      revision: record.revision
+    });
+    const node: OutlineTreeNodeResource = { ...fields, children: [] };
+    work.destination.push(node);
+    for (let index = work.source.children.length - 1; index >= 0; index -= 1) {
+      const source = work.source.children[index];
+      if (source !== undefined) pending.push({ source, destination: node.children });
+    }
+  }
+  return OutlineTreeResponseSchema.parse({ project_id: tree.projectId, nodes });
+}

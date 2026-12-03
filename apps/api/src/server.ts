@@ -37,6 +37,7 @@ async function main(): Promise<void> {
     projectService: container.projectService,
     chapterService: container.chapterService,
     ruleService: container.ruleService,
+    outlineService: container.outlineService,
     directorService: container.directorService,
     directorSideService: container.directorSideService,
     writerGenerationService: container.writerGenerationService,

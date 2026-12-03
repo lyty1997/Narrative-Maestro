@@ -32,6 +32,7 @@ import {
   createGiteaClient,
   createIdempotentUnitOfWork,
   createPgTransactions,
+  createOutlineService,
   createProjectService,
   createReviewerContextSource,
   createReviewerService,
@@ -60,6 +61,7 @@ import type {
   DirectorSideService,
   DirectorSideTurnLeaseService,
   DirectorService,
+  OutlineService,
   ProjectService,
   ReviewerLlmGatewayPort,
   ReviewerService,
@@ -105,6 +107,7 @@ export interface Container {
   readonly projectService: ProjectService;
   readonly chapterService: ChapterService;
   readonly ruleService: RuleService;
+  readonly outlineService: OutlineService;
   readonly directorService: DirectorService;
   readonly directorSideService: DirectorSideService;
   readonly writerGenerationService: WriterGenerationService;
@@ -519,6 +522,8 @@ export async function buildContainer(
       toRuleSnapshot: ruleRecordToResource
     });
 
+    const outlineService = createOutlineService({ withTenantTransaction: tx.withTenantTransaction });
+
     const writerContextSource = createWriterContextSource({
       withTenantTransaction: tx.withTenantTransaction,
       gitContentStore: giteaClient
@@ -749,6 +754,7 @@ export async function buildContainer(
       projectService,
       chapterService,
       ruleService,
+      outlineService,
       directorService,
       directorSideService,
       writerGenerationService,
