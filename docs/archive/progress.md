@@ -5939,3 +5939,29 @@ service、认证 HTTP、跨租户 404 和损坏时 500，检查重复读取稳�
 真实模型，未使用现有开发数据库或缓存；临时数据库、缓存与配置目录已清理。提交、推送、目标分支 CI 和 #195
 关闭尚未进行。下游 #196–#198 应复用已建立的 repository 与领域节点模型，不重新定义 wire DTO；完整树读取
 不创建节点、不加写锁、不发事件。
+
+### 2026-12-03 | #195 交付与 #196 幂等创建
+
+#195 已按授权提交并推送至 `dev@44c0c327f70300a8ea8e7eea3d38af42a860371e`；
+[CI 47094261876](https://github.com/lyty1997/Narrative-Maestro/actions/runs/47094261876) 的四项作业均成功。
+[验收评论](https://github.com/lyty1997/Narrative-Maestro/issues/195#issuecomment-7376530496) 已回读，Issue 已按
+completed 关闭，#176 子项索引已同步。
+
+#196 实现 Outline 创建纵切：请求按 long-config 256 KiB 分档，共享 schema 校验并填充默认值；service 在计算
+request hash 前规范化项目/父节点 UUID 并冻结 metadata，再由持久幂等 UoW 将节点、`outline.node_created` 和
+201 成功快照置于同一业务事务。根节点持项目独占锁，子节点先持项目共享锁防项目并发软删，再独占锁父节点；
+同级自动追加在锁内读取末尾并分配，尾部已到 1,000,000 上界时按既有 `outline.order_conflict` 拒绝。
+跨租户、跨项目或已删除父节点返回 `outline.not_found`；事件只存结构字段，不复制正文与 metadata。
+
+真实 PostgreSQL/API 定向测试覆盖 root/child、显式排序与默认追加、同 key 等价重放和不同意图冲突、特殊 JSON 键、
+非法请求在进入 UoW 前拒绝、两种项目软删先后顺序，以及事件写入、成功状态写入、快照投影失败的回滚和幂等终态。
+并发 barrier 验证同级追加；另用 `pg_stat_activity` 确认请求实际等待父节点行锁，用 `pg_blocking_pids` 确认项目
+软删实际等待子节点创建持有的共享锁。依次移除父锁、削弱项目锁、取消 metadata 冻结、跳过快照投影、撤销请求限额
+分档，五项测试分别在预期业务断言失败；源码还原后逐文件 SHA-256 一致。两轮均为主执行者自审，不是独立第三方审查；
+此处为交接摘要，并非主动触发平台上下文压缩。
+
+`LLM_DEEPSEEK_SMOKE=0 pnpm verify`：1,469 通过、1 项可选外部模型测试跳过；隔离 PostgreSQL + Valkey 的
+`pnpm test:db`：318 通过、9 项真实 Gitea 测试因未配置独立服务跳过；API/Web 构建通过。修复 lint 后重新运行
+完整 verify 和 16 项真实 PG 定向测试；未调用真实模型或使用现有开发数据库，临时服务已清理。
+下游 #197/#198 应保留项目先于节点的锁顺序，复用 shared DTO、活动节点仓储和 `outlineRecordToResource`，不得让
+独立写路径绕过 revision、父子归属或事件事务边界。#199 仍负责 create/delete 两个跨命令锁序的独立竞态验收。

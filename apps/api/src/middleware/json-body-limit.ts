@@ -27,6 +27,7 @@ export type JsonBodyLimitTier = keyof typeof JSON_BODY_LIMIT_BYTES;
 
 const PROJECT_ITEM_RE = /^\/api\/v1\/projects\/[^/]+$/;
 const RULE_CREATE_RE = /^\/api\/v1\/projects\/[^/]+\/rules$/;
+const OUTLINE_CREATE_RE = /^\/api\/v1\/projects\/[^/]+\/outlines$/;
 const RULE_ITEM_RE = /^\/api\/v1\/rules\/[^/]+$/;
 const OUTLINE_ITEM_RE = /^\/api\/v1\/outlines\/[^/]+$/;
 const DRAFT_RE = /^\/api\/v1\/chapters\/[^/]+\/draft$/;
@@ -41,7 +42,7 @@ export function selectJsonBodyLimitTier(method: string, rawPath: string): JsonBo
   const path = normalizedPath(rawPath);
   if (verb === "PATCH" && DRAFT_RE.test(path)) return "draft";
   if (
-    (verb === "POST" && RULE_CREATE_RE.test(path)) ||
+    (verb === "POST" && (RULE_CREATE_RE.test(path) || OUTLINE_CREATE_RE.test(path))) ||
     (verb === "PATCH" && (RULE_ITEM_RE.test(path) || OUTLINE_ITEM_RE.test(path)))
   ) {
     return "longConfig";

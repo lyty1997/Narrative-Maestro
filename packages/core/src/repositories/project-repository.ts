@@ -43,6 +43,7 @@ export interface ProjectMetadataPatch {
 export interface ProjectRepository {
   listProjects(input: ProjectListQuery): Promise<ProjectRecordPage>;
   findProjectById(projectId: ProjectId): Promise<ProjectRecord | null>;
+  lockActiveProjectById(projectId: ProjectId, mode: "update" | "share"): Promise<ProjectRecord | null>;
   insertProject(input: ProjectInsert): Promise<ProjectRecord>;
   updateProjectMetadata(projectId: ProjectId, patch: ProjectMetadataPatch): Promise<ProjectRecord | null>;
   softDeleteProject(projectId: ProjectId): Promise<ProjectRecord | null>;

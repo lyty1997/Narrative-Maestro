@@ -4,9 +4,27 @@
  * 文件摘要：将完整领域大纲树映射并校验为共享 wire 契约。
  */
 
-import type { OutlineTree, OutlineTreeNode } from "@narrative-maestro/core";
+import type { OutlineRecord, OutlineTree, OutlineTreeNode } from "@narrative-maestro/core";
 import { OutlineNodeResourceSchema, OutlineTreeResponseSchema } from "@narrative-maestro/shared";
-import type { OutlineTreeNodeResource, OutlineTreeResponse } from "@narrative-maestro/shared";
+import type {
+  OutlineNodeResource,
+  OutlineTreeNodeResource,
+  OutlineTreeResponse
+} from "@narrative-maestro/shared";
+
+export function outlineRecordToResource(record: Readonly<OutlineRecord>): OutlineNodeResource {
+  return OutlineNodeResourceSchema.parse({
+    id: record.id,
+    project_id: record.projectId,
+    parent_id: record.parentId,
+    order_index: record.orderIndex,
+    node_type: record.nodeType,
+    title: record.title,
+    body: record.body,
+    metadata: record.metadata,
+    revision: record.revision
+  });
+}
 
 export function outlineTreeToResponse(tree: Readonly<OutlineTree>): OutlineTreeResponse {
   const nodes: OutlineTreeNodeResource[] = [];
@@ -21,18 +39,7 @@ export function outlineTreeToResponse(tree: Readonly<OutlineTree>): OutlineTreeR
     if (work === undefined) break;
     if (seen.has(work.source)) throw new Error("大纲树包含循环或重复节点引用");
     seen.add(work.source);
-    const record = work.source.record;
-    const fields = OutlineNodeResourceSchema.parse({
-      id: record.id,
-      project_id: record.projectId,
-      parent_id: record.parentId,
-      order_index: record.orderIndex,
-      node_type: record.nodeType,
-      title: record.title,
-      body: record.body,
-      metadata: record.metadata,
-      revision: record.revision
-    });
+    const fields = outlineRecordToResource(work.source.record);
     const node: OutlineTreeNodeResource = { ...fields, children: [] };
     work.destination.push(node);
     for (let index = work.source.children.length - 1; index >= 0; index -= 1) {

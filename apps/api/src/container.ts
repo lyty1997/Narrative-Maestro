@@ -94,6 +94,7 @@ import {
   toChapterConflictCurrent
 } from "./lib/wire/chapter-mapper.ts";
 import { directorTurnResultToResponse } from "./lib/wire/director-mapper.ts";
+import { outlineRecordToResource } from "./lib/wire/outline-mapper.ts";
 import { projectRecordToResource } from "./lib/wire/project-mapper.ts";
 import { reviewReportRecordToSummary } from "./lib/wire/reviewer-mapper.ts";
 import { ruleRecordToResource } from "./lib/wire/rule-mapper.ts";
@@ -522,7 +523,11 @@ export async function buildContainer(
       toRuleSnapshot: ruleRecordToResource
     });
 
-    const outlineService = createOutlineService({ withTenantTransaction: tx.withTenantTransaction });
+    const outlineService = createOutlineService({
+      withTenantTransaction: tx.withTenantTransaction,
+      withIdempotentUnitOfWork,
+      toOutlineSnapshot: outlineRecordToResource
+    });
 
     const writerContextSource = createWriterContextSource({
       withTenantTransaction: tx.withTenantTransaction,

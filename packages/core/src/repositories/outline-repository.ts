@@ -4,9 +4,24 @@
  * 文件摘要：定义项目活动大纲节点的租户事务内读取边界。
  */
 
-import type { ProjectId } from "../context.ts";
+import type { OutlineId, ProjectId, TenantId } from "../context.ts";
 import type { OutlineRecord } from "../domain/records.ts";
+
+export interface OutlineInsert {
+  readonly id: OutlineId;
+  readonly tenantId: TenantId;
+  readonly projectId: ProjectId;
+  readonly parentId: OutlineId | null;
+  readonly orderIndex: number;
+  readonly nodeType: string;
+  readonly title: string;
+  readonly body: string;
+  readonly metadata: Readonly<Record<string, unknown>>;
+}
 
 export interface OutlineRepository {
   listActiveByProject(projectId: ProjectId): Promise<readonly OutlineRecord[]>;
+  lockActiveById(outlineId: OutlineId): Promise<OutlineRecord | null>;
+  findLastSibling(projectId: ProjectId, parentId: OutlineId | null): Promise<OutlineRecord | null>;
+  insertOutline(input: Readonly<OutlineInsert>): Promise<OutlineRecord>;
 }

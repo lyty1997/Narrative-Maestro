@@ -25,6 +25,7 @@ import type {
 } from "@narrative-maestro/core";
 import type {
   CreateChapterCommand,
+  CreateOutlineCommand,
   CreateProjectCommand,
   CreateRuleCommand,
   PatchProjectCommand
@@ -32,6 +33,7 @@ import type {
 import {
   ChapterCreateRequestSchema,
   ChapterListFiltersSchema,
+  OutlineCreateRequestSchema,
   ProjectCreateRequestSchema,
   ProjectDeleteResponseSchema,
   ProjectListFiltersSchema,
@@ -52,7 +54,7 @@ import {
 } from "../lib/route-helpers.ts";
 import { chapterRecordToResource, chapterRecordToSummary } from "../lib/wire/chapter-mapper.ts";
 import { projectRecordToResource, projectRecordToSummary } from "../lib/wire/project-mapper.ts";
-import { outlineTreeToResponse } from "../lib/wire/outline-mapper.ts";
+import { outlineRecordToResource, outlineTreeToResponse } from "../lib/wire/outline-mapper.ts";
 import { ruleRecordToResource } from "../lib/wire/rule-mapper.ts";
 import type { AppEnv } from "../types.ts";
 
@@ -75,6 +77,30 @@ export function createProjectRoutes(deps: Readonly<BusinessRouteDeps>): Hono<App
     const projectId = requireUuidParam(c, "projectId", "project.not_found", "project_id");
     const tree = await deps.outlineService.getTree(c.get("tenantContext"), projectId);
     return okDeepJson(c, outlineTreeToResponse(tree));
+  });
+
+  // POST /api/v1/projects/{projectId}/outlines：创建根节点或子节点，首次与重放共享 wire 快照。
+  routes.post("/:projectId/outlines", async (c) => {
+    const projectId = requireUuidParam(c, "projectId", "project.not_found", "project_id");
+    const body = await parseJsonBody(c, OutlineCreateRequestSchema);
+    const command: CreateOutlineCommand = {
+      projectId,
+      parentId: body.parent_id,
+      nodeType: body.node_type,
+      title: body.title,
+      body: body.body,
+      metadata: body.metadata,
+      ...(body.order_index === undefined ? {} : { orderIndex: body.order_index })
+    };
+    const opts = requireCommandContext(c, "outline.create");
+    const outcome = await deps.outlineService.createOutline(
+      c.get("tenantContext"),
+      c.get("requestContext"),
+      command,
+      opts
+    );
+    if (outcome.replayed) return replayResponse(c, outcome.responseBody, outcome.responseStatus);
+    return ok(c, outlineRecordToResource(outcome.result), 201);
   });
 
   // POST /api/v1/projects：建项目（幂等 + 同事务建仓）。

@@ -4,10 +4,21 @@
  * 文件摘要：校验活动大纲节点闭包并确定性构建项目树。
  */
 
-import type { ProjectId, TenantContext } from "../context.ts";
-import type { WithTenantTransaction } from "../db/transaction.ts";
+import { createUuidV7 } from "@narrative-maestro/shared";
+
+import type { CommandContext, ProjectId, RequestContext, TenantContext } from "../context.ts";
+import type {
+  IdempotentOutcome,
+  WithIdempotentUnitOfWork,
+  WithTenantTransaction
+} from "../db/transaction.ts";
+import type { CreateOutlineCommand } from "../domain/commands.ts";
 import type { OutlineRecord } from "../domain/records.ts";
 import { DomainError } from "../errors.ts";
+import { translateRepositoryConflict } from "./conflict-translation.ts";
+import { computeRequestHash } from "./request-hash.ts";
+
+const MAX_ORDER_INDEX = 1_000_000;
 
 export interface OutlineTreeNode {
   readonly record: OutlineRecord;
@@ -81,10 +92,18 @@ export function buildOutlineTree(
 
 export interface OutlineService {
   getTree(ctx: TenantContext, projectId: ProjectId): Promise<OutlineTree>;
+  createOutline(
+    ctx: TenantContext,
+    requestContext: RequestContext,
+    command: CreateOutlineCommand,
+    opts: CommandContext
+  ): Promise<IdempotentOutcome<OutlineRecord>>;
 }
 
 export function createOutlineService(deps: {
   readonly withTenantTransaction: WithTenantTransaction;
+  readonly withIdempotentUnitOfWork: WithIdempotentUnitOfWork;
+  readonly toOutlineSnapshot: (outline: OutlineRecord) => unknown;
 }): OutlineService {
   return {
     getTree(ctx, projectId) {
@@ -96,6 +115,100 @@ export function createOutlineService(deps: {
         const rows = await tx.outlines.listActiveByProject(project.id);
         return buildOutlineTree(project.id, ctx.tenantId, rows);
       });
+    },
+    createOutline(ctx, requestContext, command, opts) {
+      // UUID 格式允许大小写；先规范化并冻结 metadata，使 hash 和后续实际写入对应同一份意图。
+      const intent: CreateOutlineCommand = {
+        ...command,
+        projectId: command.projectId.toLowerCase(),
+        parentId: command.parentId?.toLowerCase() ?? null,
+        metadata: structuredClone(command.metadata)
+      };
+      const outlineId = createUuidV7();
+      const requestHash = computeRequestHash(opts.operationType, intent);
+      return deps.withIdempotentUnitOfWork(
+        ctx,
+        {
+          operationType: opts.operationType,
+          idempotencyKey: opts.idempotencyKey,
+          requestHash,
+          successStatus: 201,
+          resourceType: "outline",
+          resourceIdOf: (outline) => outline.id,
+          toSnapshot: deps.toOutlineSnapshot
+        },
+        async (tx) => {
+          // 子节点只需共享锁防项目软删；根节点的排号须独占项目锁。所有路径统一先项目、后父节点。
+          const project = await tx.projects.lockActiveProjectById(
+            intent.projectId,
+            intent.parentId === null ? "update" : "share"
+          );
+          if (project === null) {
+            throw new DomainError("project.not_found", { params: { project_id: intent.projectId } });
+          }
+          if (intent.parentId !== null) {
+            const parent = await tx.outlines.lockActiveById(intent.parentId);
+            if (
+              parent?.projectId.toLowerCase() !== project.id.toLowerCase() ||
+              parent.tenantId.toLowerCase() !== ctx.tenantId.toLowerCase()
+            ) {
+              throw new DomainError("outline.not_found", { params: { outline_id: intent.parentId } });
+            }
+          }
+          const last =
+            intent.orderIndex === undefined
+              ? await tx.outlines.findLastSibling(project.id, intent.parentId)
+              : null;
+          const orderIndex = intent.orderIndex ?? (last === null ? 0 : last.orderIndex + 1);
+          const conflictParams = {
+            project_id: project.id,
+            parent_id: intent.parentId,
+            order_index: orderIndex
+          };
+          // 当前 sibling 已位于上界时不存在合法追加位置，按既有排序冲突拒绝，不落非法行。
+          if (orderIndex > MAX_ORDER_INDEX)
+            throw new DomainError("outline.order_conflict", { params: conflictParams });
+          let outline: OutlineRecord;
+          try {
+            outline = await tx.outlines.insertOutline({
+              id: outlineId,
+              tenantId: ctx.tenantId,
+              projectId: project.id,
+              parentId: intent.parentId,
+              orderIndex,
+              nodeType: intent.nodeType,
+              title: intent.title,
+              body: intent.body,
+              metadata: intent.metadata
+            });
+          } catch (err) {
+            translateRepositoryConflict(
+              err,
+              "outline.order_conflict",
+              "outline.order_conflict",
+              conflictParams
+            );
+            throw err;
+          }
+          await tx.eventStore.append({
+            tenantId: ctx.tenantId,
+            projectId: project.id,
+            kind: "outline.node_created",
+            actorType: "user",
+            actorId: ctx.userId,
+            entityRef: { kind: "outline", id: outline.id },
+            payload: {
+              outline_id: outline.id,
+              parent_id: outline.parentId,
+              node_type: outline.nodeType,
+              order_index: outline.orderIndex,
+              revision: outline.revision
+            },
+            traceId: requestContext.traceId
+          });
+          return outline;
+        }
+      );
     }
   };
 }
