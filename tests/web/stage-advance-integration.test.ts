@@ -7,12 +7,13 @@
  */
 
 import {
+  DirectorMessageCreateRequestSchema,
   ProjectResourceSchema,
   StageAdvanceRequestSchema,
   type DirectorMessageResource
 } from "@narrative-maestro/shared";
 import { QueryClientProvider, QueryObserver, type QueryClient } from "@tanstack/react-query";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createElement, StrictMode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 
@@ -257,6 +258,101 @@ afterEach(async () => {
   vi.unstubAllGlobals();
   navigation.push.mockReset();
   window.localStorage.clear();
+});
+
+it("空历史完成一次对话后，只有显式点击才推进一次阶段", async () => {
+  const messages: DirectorMessageResource[] = [];
+  const backend = server({ messages });
+  const originalFetch = fetch;
+  const turns: { readonly key: string | null; readonly clientId: string }[] = [];
+  let finishTurn: (() => void) | undefined;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const path = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (!path.endsWith("/director/messages") || init?.method !== "POST") return originalFetch(input, init);
+      if (typeof init.body !== "string") throw new Error("缺少 Director 请求正文");
+      const body = DirectorMessageCreateRequestSchema.parse(JSON.parse(init.body) as unknown);
+      turns.push({ key: new Headers(init.headers).get("Idempotency-Key"), clientId: body.client_message_id });
+      const sent: DirectorMessageResource = {
+        ...user,
+        id: body.client_message_id,
+        client_message_id: body.client_message_id,
+        content: body.content
+      };
+      const answered: DirectorMessageResource = { ...reply, reply_to_message_id: sent.id };
+      return new Promise((resolve) => {
+        finishTurn = () => {
+          messages.push(answered, sent);
+          resolve(
+            Response.json({
+              data: { mode: "sync", user_message: sent, assistant_message: answered, task_id: sent.task_id },
+              meta
+            })
+          );
+        };
+      });
+    })
+  );
+
+  render(app());
+  const advance = await screen.findByRole("button", { name: "进入大纲阶段" });
+  await screen.findByText("故事从这里开始");
+  const slot = document.querySelector('[data-director-stage-slot="true"]');
+  await waitFor(() => {
+    expect(slot).toHaveAttribute("data-main-turn-pending", "false");
+  });
+  expect(slot).toHaveAttribute("data-has-successful-pair", "false");
+  expect(advance).toBeDisabled();
+  fireEvent.change(screen.getByRole("textbox", { name: "你的想法" }), {
+    target: { value: "一艘驶向远方的船" }
+  });
+  fireEvent.click(screen.getByRole("button", { name: /发送消息/u }));
+  await waitFor(() => {
+    expect(turns).toHaveLength(1);
+  });
+  expect(turns[0]?.key).toMatch(/^director\.message\.create:/u);
+  await waitFor(() => {
+    expect(slot).toHaveAttribute("data-main-turn-pending", "true");
+  });
+  expect(advance).toBeDisabled();
+  expect(backend.writes).toHaveLength(0);
+
+  const releaseTurn = finishTurn;
+  if (!releaseTurn) throw new Error("Director 请求未启动");
+  act(() => {
+    releaseTurn();
+  });
+  await screen.findByText("建议进入大纲阶段");
+  await waitFor(() => {
+    expect(advance).toBeEnabled();
+  });
+  expect(slot).toHaveAttribute("data-has-successful-pair", "true");
+  expect(slot).toHaveAttribute("data-main-turn-pending", "false");
+  const list = screen.getByRole("list", { name: "按时间顺序排列的对话记录" });
+  const rows = within(list).getAllByRole("listitem");
+  expect(rows).toHaveLength(2);
+  expect(rows[0]).toHaveTextContent("一艘驶向远方的船");
+  expect(rows[0]).toHaveAttribute("data-message-id", turns[0]?.clientId);
+  expect(rows[0]).not.toHaveTextContent("回复尚未确认");
+  expect(rows[1]).toHaveTextContent("建议进入大纲阶段");
+  expect(rows[1]).toHaveAttribute("data-message-id", reply.id);
+  expect(rows[1]).not.toHaveTextContent("关联的提问尚未加载");
+  expect(messages).toMatchObject([
+    { role: "director", reply_to_message_id: turns[0]?.clientId, task_id: messages[1]?.task_id },
+    { role: "user", id: turns[0]?.clientId }
+  ]);
+  expect(backend.writes).toHaveLength(0);
+  act(() => {
+    fireEvent.click(advance);
+    fireEvent.click(advance);
+  });
+  await waitFor(() => {
+    expect(navigation.push).toHaveBeenCalledWith(`/projects/${projectId}/outline`);
+  });
+  expect(turns).toHaveLength(1);
+  expect(backend.writes).toHaveLength(1);
+  expect(backend.eventCount()).toBe(1);
 });
 
 it("真实页面只由一次点击推进；对话文本与 auto_advance 不产生写请求", async () => {
