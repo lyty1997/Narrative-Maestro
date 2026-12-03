@@ -83,6 +83,11 @@ export interface PatchOutlineCommand {
   orderIndex?: number;
 }
 
+export interface DeleteOutlineCommand {
+  outlineId: OutlineId;
+  revision: number;
+}
+
 export interface PatchRuleCommand {
   ruleId: RuleId;
   revision: number;

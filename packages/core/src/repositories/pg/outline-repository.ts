@@ -81,6 +81,21 @@ export class PgOutlineRepository implements OutlineRepository {
     return rows[0] === undefined ? null : toOutlineRecord(rows[0]);
   }
 
+  async hasActiveChildren(outlineId: OutlineId): Promise<boolean> {
+    const rows = await this.tx
+      .select({ id: outlines.id })
+      .from(outlines)
+      .where(
+        and(
+          eq(outlines.tenantId, sql`current_setting('app.tenant_id', true)::uuid`),
+          eq(outlines.parentId, outlineId),
+          isNull(outlines.deletedAt)
+        )
+      )
+      .limit(1);
+    return rows.length > 0;
+  }
+
   async insertOutline(input: Readonly<OutlineInsert>): Promise<OutlineRecord> {
     try {
       const rows = await this.tx
@@ -137,5 +152,24 @@ export class PgOutlineRepository implements OutlineRepository {
       }
       throw err;
     }
+  }
+
+  async softDeleteOutline(
+    input: Readonly<{ outlineId: OutlineId; expectedRevision: number }>
+  ): Promise<OutlineRecord | null> {
+    const now = new Date();
+    const rows = await this.tx
+      .update(outlines)
+      .set({ deletedAt: now, updatedAt: now, revision: sql`${outlines.revision} + 1` })
+      .where(
+        and(
+          eq(outlines.tenantId, sql`current_setting('app.tenant_id', true)::uuid`),
+          eq(outlines.id, input.outlineId),
+          eq(outlines.revision, input.expectedRevision),
+          isNull(outlines.deletedAt)
+        )
+      )
+      .returning();
+    return rows[0] === undefined ? null : toOutlineRecord(rows[0]);
   }
 }

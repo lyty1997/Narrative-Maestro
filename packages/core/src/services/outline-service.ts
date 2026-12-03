@@ -6,13 +6,13 @@
 
 import { createUuidV7 } from "@narrative-maestro/shared";
 
-import type { CommandContext, ProjectId, RequestContext, TenantContext } from "../context.ts";
+import type { CommandContext, OutlineId, ProjectId, RequestContext, TenantContext } from "../context.ts";
 import type {
   IdempotentOutcome,
   WithIdempotentUnitOfWork,
   WithTenantTransaction
 } from "../db/transaction.ts";
-import type { CreateOutlineCommand, PatchOutlineCommand } from "../domain/commands.ts";
+import type { CreateOutlineCommand, DeleteOutlineCommand, PatchOutlineCommand } from "../domain/commands.ts";
 import type { OutlineRecord } from "../domain/records.ts";
 import { ConflictDomainError, DomainError } from "../errors.ts";
 import { translateRepositoryConflict } from "./conflict-translation.ts";
@@ -29,6 +29,11 @@ export interface OutlineTreeNode {
 export interface OutlineTree {
   readonly projectId: ProjectId;
   readonly nodes: readonly OutlineTreeNode[];
+}
+
+export interface OutlineDeleteResult {
+  readonly outlineId: OutlineId;
+  readonly revision: number;
 }
 
 interface MutableNode {
@@ -104,6 +109,27 @@ export interface OutlineService {
     requestContext: RequestContext,
     command: PatchOutlineCommand
   ): Promise<OutlineRecord>;
+  deleteOutline(
+    ctx: TenantContext,
+    requestContext: RequestContext,
+    command: DeleteOutlineCommand,
+    opts: CommandContext
+  ): Promise<IdempotentOutcome<OutlineDeleteResult>>;
+}
+
+function outlineNotFound(outlineId: OutlineId): DomainError {
+  return new DomainError("outline.not_found", { params: { outline_id: outlineId } });
+}
+
+function outlineRevisionConflict(
+  current: OutlineRecord,
+  outlineId: OutlineId,
+  expectedRevision: number,
+  toSnapshot: (outline: OutlineRecord) => unknown
+): ConflictDomainError<"outline.revision_conflict"> {
+  return new ConflictDomainError("outline.revision_conflict", toSnapshot(current), {
+    params: { outline_id: outlineId, expected_revision: expectedRevision, actual_revision: current.revision }
+  });
 }
 
 function changedFields(
@@ -148,6 +174,7 @@ export function createOutlineService(deps: {
   readonly withTenantTransaction: WithTenantTransaction;
   readonly withIdempotentUnitOfWork: WithIdempotentUnitOfWork;
   readonly toOutlineSnapshot: (outline: OutlineRecord) => unknown;
+  readonly toOutlineDeleteSnapshot: (result: OutlineDeleteResult) => unknown;
 }): OutlineService {
   return {
     getTree(ctx, projectId) {
@@ -260,16 +287,9 @@ export function createOutlineService(deps: {
         outlineId: command.outlineId.toLowerCase(),
         ...(command.metadata === undefined ? {} : { metadata: structuredClone(command.metadata) })
       };
-      const notFound = (): DomainError =>
-        new DomainError("outline.not_found", { params: { outline_id: intent.outlineId } });
+      const notFound = (): DomainError => outlineNotFound(intent.outlineId);
       const conflict = (current: OutlineRecord): ConflictDomainError<"outline.revision_conflict"> =>
-        new ConflictDomainError("outline.revision_conflict", deps.toOutlineSnapshot(current), {
-          params: {
-            outline_id: intent.outlineId,
-            expected_revision: intent.revision,
-            actual_revision: current.revision
-          }
-        });
+        outlineRevisionConflict(current, intent.outlineId, intent.revision, deps.toOutlineSnapshot);
       return deps.withTenantTransaction(ctx, async (tx) => {
         const initial = await tx.outlines.findActiveById(intent.outlineId);
         if (initial === null) throw notFound();
@@ -325,6 +345,71 @@ export function createOutlineService(deps: {
         });
         return updated;
       });
+    },
+    deleteOutline(ctx, requestContext, command, opts) {
+      const intent: DeleteOutlineCommand = {
+        outlineId: command.outlineId.toLowerCase(),
+        revision: command.revision
+      };
+      const notFound = (): DomainError => outlineNotFound(intent.outlineId);
+      const conflict = (current: OutlineRecord): ConflictDomainError<"outline.revision_conflict"> =>
+        outlineRevisionConflict(current, intent.outlineId, intent.revision, deps.toOutlineSnapshot);
+      return deps.withIdempotentUnitOfWork(
+        ctx,
+        {
+          operationType: opts.operationType,
+          idempotencyKey: opts.idempotencyKey,
+          requestHash: computeRequestHash(opts.operationType, intent),
+          successStatus: 200,
+          resourceType: "outline",
+          resourceIdOf: (result) => result.outlineId,
+          toSnapshot: deps.toOutlineDeleteSnapshot
+        },
+        async (tx) => {
+          const initial = await tx.outlines.findActiveById(intent.outlineId);
+          if (initial === null) throw notFound();
+          const project = await tx.projects.lockActiveProjectById(initial.projectId, "share");
+          if (project === null) throw notFound();
+          // create-child 与 delete-target 必须锁同一行；revision 与子节点检查均在锁内。
+          const current = await tx.outlines.lockActiveById(intent.outlineId);
+          if (
+            current?.projectId.toLowerCase() !== project.id.toLowerCase() ||
+            current.tenantId.toLowerCase() !== ctx.tenantId.toLowerCase()
+          )
+            throw notFound();
+          if (current.revision !== intent.revision) throw conflict(current);
+          if (await tx.outlines.hasActiveChildren(current.id)) {
+            throw new DomainError("outline.has_children", { params: { outline_id: current.id } });
+          }
+          const deleted = await tx.outlines.softDeleteOutline({
+            outlineId: current.id,
+            expectedRevision: intent.revision
+          });
+          if (deleted === null) {
+            const latest = await tx.outlines.findActiveById(intent.outlineId);
+            if (latest === null) throw notFound();
+            if (latest.revision !== intent.revision) throw conflict(latest);
+            throw new Error("Outline 叶子删除 CAS 未更新且当前 revision 仍匹配");
+          }
+          await tx.eventStore.append({
+            tenantId: ctx.tenantId,
+            projectId: deleted.projectId,
+            kind: "outline.node_deleted",
+            actorType: "user",
+            actorId: ctx.userId,
+            entityRef: { kind: "outline", id: deleted.id },
+            payload: {
+              outline_id: deleted.id,
+              before_revision: current.revision,
+              after_revision: deleted.revision,
+              parent_id: deleted.parentId,
+              order_index: deleted.orderIndex
+            },
+            traceId: requestContext.traceId
+          });
+          return { outlineId: deleted.id, revision: deleted.revision };
+        }
+      );
     }
   };
 }

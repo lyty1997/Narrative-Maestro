@@ -36,7 +36,11 @@ import type {
   TenantRecord,
   UserRecord
 } from "@narrative-maestro/core";
-import { OutlineNodeResourceSchema, OutlineTreeResponseSchema } from "@narrative-maestro/shared";
+import {
+  OutlineNodeResourceSchema,
+  OutlineTreeResponseSchema,
+  RuleResourceSchema
+} from "@narrative-maestro/shared";
 
 import { createApp } from "../../apps/api/src/app.ts";
 import { createUnexpectedOutlineService } from "../helpers/outline-service.ts";
@@ -404,6 +408,88 @@ describe("#197 Outline 更新 API", () => {
       let value: unknown = metadataValue["nested"];
       for (let index = 0; index < 12000; index += 1) value = Reflect.get(Object(value), "nested");
       expect(value).toBe("叶子");
+    }
+  });
+});
+
+describe("#198 深层 JSON 统一响应", () => {
+  it("普通、列表、幂等成功及冲突响应均能返回深层历史 Rule 数据", async () => {
+    let deep: unknown = 7;
+    for (let index = 0; index < 5000; index += 1) deep = { nested: deep };
+    const writingConstraints = { nested: deep };
+    const record: RuleRecord = { ...fakeRule, writingConstraints };
+    const current = {
+      id: record.id,
+      project_id: record.projectId,
+      volume_id: record.volumeId,
+      chapter_number: record.chapterNumber,
+      detailed_outline: record.detailedOutline,
+      writing_constraints: writingConstraints,
+      hook_design: record.hookDesign,
+      revision: record.revision
+    };
+    const app = buildApp({
+      rule: {
+        patchRule: () => Promise.resolve(record),
+        listRules: () => Promise.resolve({ items: [record], nextCursor: null }),
+        createRule: () => Promise.resolve({ replayed: true, responseStatus: 201, responseBody: current })
+      }
+    });
+    const update = await app.request(`/api/v1/rules/${RULE_ID}`, {
+      method: "PATCH",
+      headers: writeHeaders(),
+      body: JSON.stringify({ revision: 1 })
+    });
+    expect(update.status).toBe(200);
+    const updateBody = (await update.json()) as { data: unknown };
+    const list = await app.request(`/api/v1/projects/${PROJECT_ID}/rules`, { headers: readHeaders });
+    expect(list.status).toBe(200);
+    const listBody = (await list.json()) as { data: unknown[] };
+    const replay = await app.request(`/api/v1/projects/${PROJECT_ID}/rules`, {
+      method: "POST",
+      headers: writeHeaders(`rule.create:${PROJECT_ID}`),
+      body: JSON.stringify({ chapter_number: 1, detailed_outline: "细纲" })
+    });
+    expect(replay.status).toBe(201);
+    const replayBody = (await replay.json()) as { data: unknown };
+    const conflictApp = buildApp({
+      rule: {
+        patchRule: () =>
+          Promise.reject(
+            new ConflictDomainError("rule.revision_conflict", current, { params: { rule_id: RULE_ID } })
+          ),
+        createRule: () =>
+          Promise.resolve({
+            replayed: true,
+            responseStatus: 409,
+            responseBody: { error_code: "rule.revision_conflict", params: { rule_id: RULE_ID }, current }
+          })
+      }
+    });
+    const conflict = await conflictApp.request(`/api/v1/rules/${RULE_ID}`, {
+      method: "PATCH",
+      headers: writeHeaders(),
+      body: JSON.stringify({ revision: 1 })
+    });
+    expect(conflict.status).toBe(409);
+    const conflictBody = (await conflict.json()) as { current: unknown };
+    const replayConflict = await conflictApp.request(`/api/v1/projects/${PROJECT_ID}/rules`, {
+      method: "POST",
+      headers: writeHeaders(`rule.create:${PROJECT_ID}`),
+      body: JSON.stringify({ chapter_number: 1, detailed_outline: "细纲" })
+    });
+    expect(replayConflict.status).toBe(409);
+    const replayConflictBody = (await replayConflict.json()) as { current: unknown };
+    for (const wire of [
+      updateBody.data,
+      listBody.data[0],
+      replayBody.data,
+      conflictBody.current,
+      replayConflictBody.current
+    ]) {
+      let value: unknown = RuleResourceSchema.parse(wire).writing_constraints["nested"];
+      for (let index = 0; index < 5000; index += 1) value = Reflect.get(Object(value), "nested");
+      expect(value).toBe(7);
     }
   });
 });

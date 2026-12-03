@@ -5993,3 +5993,30 @@ title/body/metadata/order_index；先校验 expected revision，stale 统一返�
 23 项真实 PG 定向测试、typecheck 与相关 lint 再次通过。未调用真实模型或使用现有开发数据库；临时服务已清理。
 #198 继续使用同一节点仓储、wire mapper 和项目先于节点的锁顺序，#199 独立验证 child-create 与 parent-delete
 的两个持锁顺序。
+
+### 2026-12-03 | #197 交付与 #198 叶子软删除
+
+#197 已按授权提交并推送至 `dev@ceba2ea1f3aed4d5980f6f37e0f09bdfdc96d8d1`；
+[CI 47102106682](https://github.com/lyty1997/Narrative-Maestro/actions/runs/47102106682) 四项作业全部成功。
+[验收评论](https://github.com/lyty1997/Narrative-Maestro/issues/197#issuecomment-7377721990) 已回读，Issue 已以
+completed 关闭，#176 索引已同步。
+
+#198 实现 `POST /api/v1/outlines/{outline_id}/delete`：幂等 UoW 首先处理重放；首次执行按项目共享锁、目标节点
+独占锁的顺序校验 active 归属，锁内先检查 revision 再检查 active child。仅叶子可用 CAS 设置软删时间并递增
+revision，节点、`outline.node_deleted` 和成功快照同事务；same-key 原样重放，新 key 访问已删节点返回 not-found。
+历史子节点不会级联删除；已软删子节点不阻止父节点删除。
+
+定向反例发现 #197 同源深度问题仍存在于幂等失败快照：5,000 层历史 metadata 的 stale 请求首次返回 409，
+但原生 JSON 序列化导致失败终态写入失败并停在 processing，随后无法同 key 重放。现将迭代 JSON 序列化能力放入
+shared；统一 API 响应与幂等 JSONB 持久化先保留原生 JSON 行为，仅栈不足时使用迭代回退。真实 PG 验证失败快照
+变为 failed-final 并可重放，另验证深层成功快照、SQL NULL、Date/undefined/非有限数与特殊键的既有语义；Rule 的
+普通、列表、成功重放和冲突响应也覆盖深层数据。
+
+真实 PG/API 测试覆盖 leaf/has-children、stale 优先及冻结 current、换 key、跨租户、认证/CSRF、非法输入、CAS 与
+事件/快照失败回滚。临时移除删除 CAS、stale 或 active child 门禁、恢复原幂等快照或冲突重放、跳过事件、恢复
+原生普通响应，七项测试均在预期断言失败；还原后逐文件 SHA-256 一致。两轮为主执行者自审，非独立第三方审查；
+本段为交接摘要，不表示主动触发了平台上下文压缩。
+
+`LLM_DEEPSEEK_SMOKE=0 pnpm verify`：1,476 通过、1 项可选外部模型测试跳过；隔离 PostgreSQL + Valkey 的
+`pnpm test:db`：336 通过、9 项真实 Gitea 测试因未配置独立服务跳过；API/Web 构建通过。未调用真实模型或使用
+现有开发数据库；临时服务已清理。#199 仍须强制验证 child-create 与 parent-delete 两种持锁顺序及删除任一侧锁的反例。

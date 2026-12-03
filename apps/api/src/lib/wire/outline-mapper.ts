@@ -4,13 +4,31 @@
  * 文件摘要：将完整领域大纲树映射并校验为共享 wire 契约。
  */
 
-import type { OutlineRecord, OutlineTree, OutlineTreeNode } from "@narrative-maestro/core";
-import { OutlineNodeResourceSchema, OutlineTreeResponseSchema } from "@narrative-maestro/shared";
+import type {
+  OutlineDeleteResult,
+  OutlineRecord,
+  OutlineTree,
+  OutlineTreeNode
+} from "@narrative-maestro/core";
+import {
+  OutlineDeleteResponseSchema,
+  OutlineNodeResourceSchema,
+  OutlineTreeResponseSchema
+} from "@narrative-maestro/shared";
 import type {
   OutlineNodeResource,
+  OutlineDeleteResponse,
   OutlineTreeNodeResource,
   OutlineTreeResponse
 } from "@narrative-maestro/shared";
+
+export function outlineDeleteToResponse(result: Readonly<OutlineDeleteResult>): OutlineDeleteResponse {
+  return OutlineDeleteResponseSchema.parse({
+    deleted: true,
+    outline_id: result.outlineId,
+    revision: result.revision
+  });
+}
 
 export function outlineRecordToResource(record: Readonly<OutlineRecord>): OutlineNodeResource {
   return OutlineNodeResourceSchema.parse({

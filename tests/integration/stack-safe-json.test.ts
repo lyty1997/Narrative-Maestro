@@ -6,7 +6,7 @@
 
 import { describe, expect, it } from "vitest";
 
-import { stringifyJsonData } from "../../apps/api/src/lib/stack-safe-json.ts";
+import { stringifyJsonData, stringifyJsonWithFallback } from "../../apps/api/src/lib/stack-safe-json.ts";
 
 describe("深层 JSON 输出", () => {
   it("有效 JSON 与原生序列化等价，保留转义、特殊键和共享值", () => {
@@ -35,5 +35,23 @@ describe("深层 JSON 输出", () => {
       parsed = Reflect.get(Object(parsed), "nested");
     }
     expect(parsed).toBe("叶子");
+  });
+
+  it("优先保留原生 JSON 语义，并在栈不足时处理合法深层数据", () => {
+    const normal = {
+      date: new Date("2026-01-01T00:00:00Z"),
+      omitted: undefined,
+      array: [undefined, Infinity]
+    };
+    expect(stringifyJsonWithFallback(normal)).toBe(JSON.stringify(normal));
+    expect(stringifyJsonWithFallback(undefined)).toBeUndefined();
+    let deep: unknown = 7;
+    for (let index = 0; index < 5000; index += 1) deep = { nested: deep };
+    let parsed: unknown = JSON.parse(stringifyJsonWithFallback(deep) ?? "null");
+    for (let index = 0; index < 5000; index += 1) parsed = Reflect.get(Object(parsed), "nested");
+    expect(parsed).toBe(7);
+    const cycle: { self?: unknown } = {};
+    cycle.self = cycle;
+    expect(() => stringifyJsonWithFallback(cycle)).toThrow(TypeError);
   });
 });

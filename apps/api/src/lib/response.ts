@@ -18,7 +18,7 @@ import {
 } from "@narrative-maestro/shared";
 
 import type { AppEnv } from "../types.ts";
-import { stringifyJsonData } from "./stack-safe-json.ts";
+import { stringifyJsonData, stringifyJsonWithFallback } from "./stack-safe-json.ts";
 
 // 列表分页信息（§1.4）；cursor 不透明，前端原样回传，禁止解析 / 拼接。
 export interface PageMeta {
@@ -37,7 +37,9 @@ function buildMeta(c: Context<AppEnv>): { request_id: string; trace_id: string }
 // 普通对象成功响应：{ data, meta }。status 默认 200，创建类可传 201。
 // data 用 unknown：本 helper 只把它序列化成 JSON，返回类型不携带 data 形状（具体 wire 类型由 handler 侧保证）。
 export function ok(c: Context<AppEnv>, data: unknown, status: ContentfulStatusCode = 200): Response {
-  return c.json({ data, meta: buildMeta(c) }, status);
+  const body = stringifyJsonWithFallback({ data, meta: buildMeta(c) });
+  if (body === undefined) throw new TypeError("成功响应无法序列化");
+  return c.body(body, status, { "content-type": "application/json" });
 }
 
 // 完整大纲树没有深度上限；在提交响应前无递归序列化，避免合法深树触发调用栈上限。
@@ -48,13 +50,15 @@ export function okDeepJson(c: Context<AppEnv>, data: unknown): Response {
 
 // 列表成功响应：{ data, page, meta }（cursor 分页，§1.4）。
 export function okList(c: Context<AppEnv>, items: readonly unknown[], page: Readonly<PageMeta>): Response {
-  return c.json({ data: items, page, meta: buildMeta(c) });
+  const body = stringifyJsonWithFallback({ data: items, page, meta: buildMeta(c) });
+  if (body === undefined) throw new TypeError("列表响应无法序列化");
+  return c.body(body, 200, { "content-type": "application/json" });
 }
 
 // 动态 status 的成功响应：幂等重放命中时，status 是运行期从幂等表读出的 number（非字面量），
 // 走不了 c.json 的 ContentfulStatusCode 字面量约束，故用原生 Response（同 onError 的处理），meta 仍注入当次请求。
 export function okWithStatus(c: Context<AppEnv>, data: unknown, status: number): Response {
-  return new Response(JSON.stringify({ data, meta: buildMeta(c) }), {
+  return new Response(stringifyJsonWithFallback({ data, meta: buildMeta(c) }), {
     status,
     headers: { "content-type": "application/json; charset=utf-8" }
   });
@@ -99,7 +103,9 @@ export function replayResponse(c: Context<AppEnv>, responseBody: unknown, status
       ? contentSafetyBody.data
       : responseBody;
   const responseStatus = malformed ? 500 : status;
-  return new Response(JSON.stringify({ ...errorBody, request_id: rc.requestId, trace_id: rc.traceId }), {
+  const envelope = { ...errorBody, request_id: rc.requestId, trace_id: rc.traceId };
+  const serialized = stringifyJsonWithFallback(envelope);
+  return new Response(serialized, {
     status: responseStatus,
     headers: { "content-type": "application/json; charset=utf-8" }
   });

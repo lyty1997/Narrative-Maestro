@@ -8,9 +8,9 @@
  * IdempotencyRepository 的 PG 实现（§6.6）。begin 用 SELECT ... FOR UPDATE 锁住同 key 行，串行化并发判定；
  * 状态机：processing(未超时→in_progress / 超时→重入) / succeeded→replay / failed_final→replay / failed_retryable(同 hash)→重入 / hash 不同→conflict。
  */
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 
-import { createUuidV7 } from "@narrative-maestro/shared";
+import { createUuidV7, stringifyJsonWithFallback } from "@narrative-maestro/shared";
 
 import { idempotencyKeys } from "../../db/schema.ts";
 import type { DbTransaction } from "../../db/transaction.ts";
@@ -26,6 +26,13 @@ import type {
 import { requireRow, toIdempotencyRecord } from "./mappers.ts";
 
 type IdempotencyRow = typeof idempotencyKeys.$inferSelect;
+
+// 常规值沿用原生 JSON 字节；合法深层 JSON 栈溢出时改用迭代序列化，避免终态快照停留在 processing。
+function jsonbSnapshot(value: unknown): unknown {
+  if (value === null) return null;
+  const encoded = stringifyJsonWithFallback(value);
+  return encoded === undefined ? value : sql`${encoded}::jsonb`;
+}
 
 export class PgIdempotencyRepository implements IdempotencyRepository {
   constructor(private readonly tx: DbTransaction) {}
@@ -45,7 +52,9 @@ export class PgIdempotencyRepository implements IdempotencyRepository {
         operationType: input.operationType,
         idempotencyKey: input.idempotencyKey,
         requestHash: input.requestHash,
-        ...(input.operationContext === undefined ? {} : { operationContext: input.operationContext }),
+        ...(input.operationContext === undefined
+          ? {}
+          : { operationContext: jsonbSnapshot(input.operationContext) }),
         status: "processing",
         expiresAt: input.expiresAt
       })
@@ -66,7 +75,7 @@ export class PgIdempotencyRepository implements IdempotencyRepository {
     const set: Partial<typeof idempotencyKeys.$inferInsert> = {
       status: "succeeded",
       responseStatus: input.responseStatus,
-      responseBody: input.responseBody,
+      responseBody: jsonbSnapshot(input.responseBody),
       updatedAt: new Date()
     };
     if (input.resourceType !== undefined) set.resourceType = input.resourceType;
@@ -101,7 +110,7 @@ export class PgIdempotencyRepository implements IdempotencyRepository {
       .set({
         status,
         responseStatus: input.responseStatus,
-        responseBody: input.responseBody,
+        responseBody: jsonbSnapshot(input.responseBody),
         errorCode: input.errorCode,
         updatedAt: new Date()
       })

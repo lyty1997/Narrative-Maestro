@@ -24,6 +24,7 @@ import type {
   CreateOutlineCommand,
   DbClient,
   OutlineRecord,
+  OutlineDeleteResult,
   OutlineService,
   PatchOutlineCommand,
   RequestContext,
@@ -35,6 +36,7 @@ import type {
 } from "@narrative-maestro/core";
 import {
   createUuidV7,
+  OutlineDeleteResponseSchema,
   OutlineErrorResponseSchema,
   OutlineNodeResourceSchema,
   OutlineTreeResponseSchema
@@ -42,7 +44,10 @@ import {
 
 import { createApp } from "../../apps/api/src/app.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
-import { outlineRecordToResource } from "../../apps/api/src/lib/wire/outline-mapper.ts";
+import {
+  outlineDeleteToResponse,
+  outlineRecordToResource
+} from "../../apps/api/src/lib/wire/outline-mapper.ts";
 import * as schema from "../../packages/core/src/db/schema.ts";
 import { createUnexpectedDirectorSideService } from "../helpers/director-side-service.ts";
 import { createUnexpectedReviewerService } from "../helpers/reviewer-service.ts";
@@ -130,7 +135,8 @@ function makeApp(ctx: TenantContext, override?: OutlineService) {
         withTenantTransaction,
         withIdempotentUnitOfWork: createIdempotentUnitOfWork({ withTenantTransaction })
           .withIdempotentUnitOfWork,
-        toOutlineSnapshot: outlineRecordToResource
+        toOutlineSnapshot: outlineRecordToResource,
+        toOutlineDeleteSnapshot: outlineDeleteToResponse
       }),
     projectService: {
       createProject: reject,
@@ -171,13 +177,15 @@ const headers = { Cookie: "nm.session=good" };
 
 function createService(
   transaction: WithTenantTransaction = withTenantTransaction,
-  snapshot: (outline: OutlineRecord) => unknown = outlineRecordToResource
+  snapshot: (outline: OutlineRecord) => unknown = outlineRecordToResource,
+  deleteSnapshot: (result: OutlineDeleteResult) => unknown = outlineDeleteToResponse
 ): OutlineService {
   return createOutlineService({
     withTenantTransaction: transaction,
     withIdempotentUnitOfWork: createIdempotentUnitOfWork({ withTenantTransaction: transaction })
       .withIdempotentUnitOfWork,
-    toOutlineSnapshot: snapshot
+    toOutlineSnapshot: snapshot,
+    toOutlineDeleteSnapshot: deleteSnapshot
   });
 }
 
@@ -212,6 +220,24 @@ async function patchNode(
       "content-type": "application/json"
     },
     body: JSON.stringify(body)
+  });
+}
+
+async function deleteNode(
+  app: ReturnType<typeof makeApp>,
+  outlineId: string,
+  key: string,
+  revision: number
+): Promise<Response> {
+  return app.request(`/api/v1/outlines/${outlineId}/delete`, {
+    method: "POST",
+    headers: {
+      Cookie: "nm.session=good; nm.csrf=csrf1",
+      "X-CSRF-Token": "csrf1",
+      "Idempotency-Key": key,
+      "content-type": "application/json"
+    },
+    body: JSON.stringify({ revision })
   });
 }
 
@@ -257,6 +283,7 @@ function instrumentTransactions(hooks: {
   readonly beforeUpdate?: () => Promise<void>;
   readonly failEvent?: boolean;
   readonly failSuccessWrite?: boolean;
+  readonly failDeleteCas?: boolean;
 }): WithTenantTransaction {
   return (ctx, fn, options) =>
     withTenantTransaction(
@@ -281,11 +308,14 @@ function instrumentTransactions(hooks: {
             return tx.outlines.lockActiveById(id);
           },
           findLastSibling: (id, parent) => tx.outlines.findLastSibling(id, parent),
+          hasActiveChildren: (id) => tx.outlines.hasActiveChildren(id),
           insertOutline: (input) => tx.outlines.insertOutline(input),
           async updateOutline(input) {
             await hooks.beforeUpdate?.();
             return tx.outlines.updateOutline(input);
-          }
+          },
+          softDeleteOutline: (input) =>
+            hooks.failDeleteCas === true ? Promise.resolve(null) : tx.outlines.softDeleteOutline(input)
         };
         const eventStore: TenantDb["eventStore"] = {
           append: (event) =>
@@ -1182,5 +1212,284 @@ describe("#197 Outline revision 更新真实 PG 与 HTTP", () => {
       metadata: { repaired: true }
     });
     expect(await eventCount(fixture)).toBe(1);
+  });
+});
+
+describe("#198 Outline 叶子删除真实 PG 与 HTTP", () => {
+  it("只软删叶子、推进 revision，重放原快照且只产生一条事件", async () => {
+    const fixture = await seedProject();
+    const parent = await seedNode(fixture, null, 0, "父节点");
+    const child = await seedNode(fixture, parent, 4, "叶子");
+    const app = makeApp(fixture.ctx);
+    const key = `outline.delete:${createUuidV7()}`;
+    const first = await deleteNode(app, child, key, 1);
+    expect(first.status).toBe(200);
+    const firstBody = (await first.json()) as { data: unknown };
+    const result = OutlineDeleteResponseSchema.parse(firstBody.data);
+    expect(result).toEqual({ deleted: true, outline_id: child, revision: 2 });
+    const replay = await deleteNode(app, child.toUpperCase(), key, 1);
+    expect(replay.status).toBe(200);
+    expect((await replay.json()) as { data: unknown }).toMatchObject({ data: result });
+    const conflict = await deleteNode(app, child, key, 2);
+    expect(conflict.status).toBe(409);
+    expect(await conflict.json()).toMatchObject({ error_code: "request.idempotency_conflict" });
+    const fresh = await deleteNode(app, child, `outline.delete:${createUuidV7()}`, 2);
+    expect(fresh.status).toBe(404);
+    expect(await fresh.json()).toMatchObject({ error_code: "outline.not_found" });
+    const rows = await client.system<{ id: string; revision: number; deleted: boolean }[]>`
+      select id, revision, deleted_at is not null as deleted from outlines where id in (${parent}, ${child}) order by id
+    `;
+    expect(rows).toHaveLength(2);
+    expect(rows.find((row) => row.id === parent)).toMatchObject({ revision: 1, deleted: false });
+    expect(rows.find((row) => row.id === child)).toMatchObject({ revision: 2, deleted: true });
+    const events = await client.system<{ kind: string; payload: unknown }[]>`
+      select kind, payload from event_store where project_id = ${fixture.projectId}
+    `;
+    expect(events).toEqual([
+      {
+        kind: "outline.node_deleted",
+        payload: {
+          outline_id: child,
+          before_revision: 1,
+          after_revision: 2,
+          parent_id: parent,
+          order_index: 4
+        }
+      }
+    ]);
+    const snapshots = await client.system<
+      { status: string; response_status: number; response_body: unknown }[]
+    >`
+      select status, response_status, response_body from idempotency_keys where tenant_id = ${fixture.ctx.tenantId} and idempotency_key = ${key}
+    `;
+    expect(snapshots).toEqual([{ status: "succeeded", response_status: 200, response_body: result }]);
+    const treeResponse = await app.request(`/api/v1/projects/${fixture.projectId}/outline`, { headers });
+    const treeBody = (await treeResponse.json()) as { data: unknown };
+    const tree = OutlineTreeResponseSchema.parse(treeBody.data);
+    expect(tree.nodes.map((node) => node.id)).toEqual([parent]);
+    expect(tree.nodes[0]?.children).toEqual([]);
+  });
+
+  it("stale 先于 has_children，失败快照在后续更新后仍按原样重放", async () => {
+    const fixture = await seedProject();
+    const parent = await seedNode(fixture, null, 0, "父节点");
+    const child = await seedNode(fixture, parent, 0, "子节点");
+    const app = makeApp(fixture.ctx);
+    const key = `outline.delete:${createUuidV7()}`;
+    const stale = await deleteNode(app, parent, key, 2);
+    expect(stale.status).toBe(409);
+    const staleBody = OutlineErrorResponseSchema.parse(await stale.json());
+    expect(staleBody).toMatchObject({
+      error_code: "outline.revision_conflict",
+      current: { id: parent, revision: 1 }
+    });
+    const update = await patchNode(app, parent, { revision: 1, title: "后来更新" });
+    expect(update.status).toBe(200);
+    const replay = await deleteNode(app, parent, key, 2);
+    expect(replay.status).toBe(409);
+    expect(OutlineErrorResponseSchema.parse(await replay.json())).toMatchObject({
+      error_code: "outline.revision_conflict",
+      current: { id: parent, revision: 1, title: "父节点" }
+    });
+    const hasChildren = await deleteNode(app, parent, `outline.delete:${createUuidV7()}`, 2);
+    expect(hasChildren.status).toBe(409);
+    const body: unknown = await hasChildren.json();
+    expect(body).toMatchObject({ error_code: "outline.has_children" });
+    expect(body).not.toHaveProperty("current");
+    const rows = await client.system<{ id: string; deleted: boolean }[]>`
+      select id, deleted_at is not null as deleted from outlines where id in (${parent}, ${child})
+    `;
+    expect(rows).toHaveLength(2);
+    expect(rows.every((row) => !row.deleted)).toBe(true);
+    expect(await eventCount(fixture)).toBe(1);
+  });
+
+  it("已软删子节点不阻止父叶子删除，不级联物理删除", async () => {
+    const fixture = await seedProject();
+    const parent = await seedNode(fixture, null, 0, "父节点");
+    const child = await seedNode(fixture, parent, 0, "历史子节点");
+    await client.system`update outlines set deleted_at = now(), revision = 2 where id = ${child}`;
+    const response = await deleteNode(makeApp(fixture.ctx), parent, `outline.delete:${createUuidV7()}`, 1);
+    expect(response.status).toBe(200);
+    const rows = await client.system<{ id: string; revision: number; deleted: boolean }[]>`
+      select id, revision, deleted_at is not null as deleted from outlines where id in (${parent}, ${child})
+    `;
+    expect(rows).toHaveLength(2);
+    expect(rows.every((row) => row.deleted && row.revision === 2)).toBe(true);
+    expect(await eventCount(fixture)).toBe(1);
+  });
+
+  it("未认证、CSRF、key、body 和跨租户拒绝不会改变目标节点", async () => {
+    const fixture = await seedProject();
+    const other = await seedProject();
+    const id = await seedNode(fixture, null, 0, "叶子");
+    const app = makeApp(fixture.ctx);
+    const url = `/api/v1/outlines/${id}/delete`;
+    const unauth = await app.request(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: '{"revision":1}'
+    });
+    expect(unauth.status).toBe(401);
+    const noCsrf = await app.request(url, {
+      method: "POST",
+      headers: { ...headers, "content-type": "application/json" },
+      body: '{"revision":1}'
+    });
+    expect(noCsrf.status).toBe(403);
+    const badKey = await deleteNode(app, id, "outline.delete:bad", 1);
+    expect(badKey.status).toBe(400);
+    const badRevision = await deleteNode(app, id, `outline.delete:${createUuidV7()}`, 0);
+    expect(badRevision.status).toBe(400);
+    const foreign = await deleteNode(makeApp(other.ctx), id, `outline.delete:${createUuidV7()}`, 1);
+    expect(foreign.status).toBe(404);
+    expect(await foreign.json()).toMatchObject({ error_code: "outline.not_found" });
+    const rows = await client.system<{ revision: number; deleted: boolean }[]>`
+      select revision, deleted_at is not null as deleted from outlines where id = ${id}
+    `;
+    expect(rows).toEqual([{ revision: 1, deleted: false }]);
+    expect(await eventCount(fixture)).toBe(0);
+  });
+
+  it.each([
+    ["事件写入", { failEvent: true }, "failed_retryable"],
+    ["成功状态写入", { failSuccessWrite: true }, "failed_retryable"],
+    ["删除 CAS", { failDeleteCas: true }, "failed_retryable"]
+  ])("%s失败时节点和事件回滚并保留可重试状态", async (_label, hooks, expectedStatus) => {
+    const fixture = await seedProject();
+    const id = await seedNode(fixture, null, 0, "叶子");
+    const key = `outline.delete:${createUuidV7()}`;
+    const app = makeApp(fixture.ctx, createService(instrumentTransactions(hooks)));
+    const response = await deleteNode(app, id, key, 1);
+    expect(response.status).toBe(500);
+    const rows = await client.system<{ revision: number; deleted: boolean }[]>`
+      select revision, deleted_at is not null as deleted from outlines where id = ${id}
+    `;
+    expect(rows).toEqual([{ revision: 1, deleted: false }]);
+    expect(await eventCount(fixture)).toBe(0);
+    const state = await client.system<{ status: string }[]>`
+      select status from idempotency_keys where tenant_id = ${fixture.ctx.tenantId} and idempotency_key = ${key}
+    `;
+    expect(state[0]?.status).toBe(expectedStatus);
+  });
+
+  it("删除成功快照投影失败时回滚节点和事件并冻结最终失败", async () => {
+    const fixture = await seedProject();
+    const id = await seedNode(fixture, null, 0, "叶子");
+    const key = `outline.delete:${createUuidV7()}`;
+    const app = makeApp(
+      fixture.ctx,
+      createService(withTenantTransaction, outlineRecordToResource, () => {
+        throw new Error("注入删除快照故障");
+      })
+    );
+    const response = await deleteNode(app, id, key, 1);
+    expect(response.status).toBe(500);
+    const rows = await client.system<{ revision: number; deleted: boolean }[]>`
+      select revision, deleted_at is not null as deleted from outlines where id = ${id}
+    `;
+    expect(rows).toEqual([{ revision: 1, deleted: false }]);
+    expect(await eventCount(fixture)).toBe(0);
+    const state = await client.system<{ status: string }[]>`
+      select status from idempotency_keys where tenant_id = ${fixture.ctx.tenantId} and idempotency_key = ${key}
+    `;
+    expect(state[0]?.status).toBe("failed_final");
+  });
+
+  it("仓储删除 CAS 的 revision 不匹配时不修改活动节点", async () => {
+    const fixture = await seedProject();
+    const id = await seedNode(fixture, null, 0, "叶子");
+    const result = await withTenantTransaction(fixture.ctx, (tx) =>
+      tx.outlines.softDeleteOutline({ outlineId: id, expectedRevision: 2 })
+    );
+    expect(result).toBeNull();
+    const rows = await client.system<{ revision: number; deleted: boolean }[]>`
+      select revision, deleted_at is not null as deleted from outlines where id = ${id}
+    `;
+    expect(rows).toEqual([{ revision: 1, deleted: false }]);
+  });
+
+  it("深层历史 metadata 的 stale current 能持久冻结并按同 key 原样重放", async () => {
+    const fixture = await seedProject();
+    const id = await seedNode(fixture, null, 0, "历史节点");
+    const deepJson = `${'{"nested":'.repeat(5000)}0${"}".repeat(5000)}`;
+    await client.system`update outlines set metadata = ${deepJson}::jsonb, revision = 2 where id = ${id}`;
+    const app = makeApp(fixture.ctx);
+    const key = `outline.delete:${createUuidV7()}`;
+    const first = await deleteNode(app, id, key, 1);
+    expect(first.status).toBe(409);
+    const firstBody = OutlineErrorResponseSchema.parse(await first.json());
+    expect(firstBody.error_code).toBe("outline.revision_conflict");
+    const state = await client.system<{ status: string }[]>`
+      select status from idempotency_keys where tenant_id = ${fixture.ctx.tenantId} and idempotency_key = ${key}
+    `;
+    expect(state[0]?.status).toBe("failed_final");
+    const replay = await deleteNode(app, id, key, 1);
+    expect(replay.status).toBe(409);
+    const replayBody = OutlineErrorResponseSchema.parse(await replay.json());
+    expect(replayBody.error_code).toBe("outline.revision_conflict");
+    if (replayBody.error_code !== "outline.revision_conflict") throw new Error("冲突响应类型错误");
+    let value: unknown = replayBody.current.metadata;
+    for (let index = 0; index < 5000; index += 1) value = Reflect.get(Object(value), "nested");
+    expect(value).toBe(0);
+    expect(await eventCount(fixture)).toBe(0);
+  });
+
+  it("幂等 JSONB 快照保留原有序列化语义并支持深层成功快照", async () => {
+    const fixture = await seedProject();
+    async function begin(key: string): Promise<string> {
+      const result = await withTenantTransaction(fixture.ctx, (tx) =>
+        tx.idempotency.begin({
+          tenantId: fixture.ctx.tenantId,
+          userId: fixture.ctx.userId,
+          operationType: "outline.create",
+          idempotencyKey: key,
+          requestHash: "a".repeat(64),
+          expiresAt: new Date(Date.now() + 60000)
+        })
+      );
+      if (result.kind !== "started") throw new Error("测试幂等记录未启动");
+      return result.record.id;
+    }
+    const normalId = await begin(newKey());
+    const normal = {
+      date: new Date("2026-01-01T00:00:00Z"),
+      omitted: undefined,
+      array: [undefined, Infinity],
+      ["__proto__"]: { value: 1 }
+    };
+    await withTenantTransaction(fixture.ctx, (tx) =>
+      tx.idempotency.markSucceeded({
+        id: normalId,
+        responseStatus: 200,
+        responseBody: normal
+      })
+    );
+    const normalRows = await client.system<
+      { response_body: unknown }[]
+    >`select response_body from idempotency_keys where id = ${normalId}`;
+    expect(normalRows[0]?.response_body).toEqual(JSON.parse(JSON.stringify(normal)));
+
+    const nullId = await begin(newKey());
+    await withTenantTransaction(fixture.ctx, (tx) =>
+      tx.idempotency.markSucceeded({ id: nullId, responseStatus: 200, responseBody: null })
+    );
+    const nullRows = await client.system<
+      { sql_null: boolean }[]
+    >`select response_body is null as sql_null from idempotency_keys where id = ${nullId}`;
+    expect(nullRows[0]?.sql_null).toBe(true);
+
+    const deepId = await begin(newKey());
+    let deep: unknown = 7;
+    for (let index = 0; index < 5000; index += 1) deep = { nested: deep };
+    await withTenantTransaction(fixture.ctx, (tx) =>
+      tx.idempotency.markSucceeded({ id: deepId, responseStatus: 200, responseBody: deep })
+    );
+    const deepRows = await client.system<
+      { response_body: unknown }[]
+    >`select response_body from idempotency_keys where id = ${deepId}`;
+    let value: unknown = deepRows[0]?.response_body;
+    for (let index = 0; index < 5000; index += 1) value = Reflect.get(Object(value), "nested");
+    expect(value).toBe(7);
   });
 });

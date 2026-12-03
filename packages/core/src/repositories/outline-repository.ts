@@ -33,6 +33,10 @@ export interface OutlineRepository {
   findActiveById(outlineId: OutlineId): Promise<OutlineRecord | null>;
   lockActiveById(outlineId: OutlineId): Promise<OutlineRecord | null>;
   findLastSibling(projectId: ProjectId, parentId: OutlineId | null): Promise<OutlineRecord | null>;
+  hasActiveChildren(outlineId: OutlineId): Promise<boolean>;
   insertOutline(input: Readonly<OutlineInsert>): Promise<OutlineRecord>;
   updateOutline(input: Readonly<OutlineRevisionPatch>): Promise<OutlineRecord | null>;
+  softDeleteOutline(
+    input: Readonly<{ outlineId: OutlineId; expectedRevision: number }>
+  ): Promise<OutlineRecord | null>;
 }
