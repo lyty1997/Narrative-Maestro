@@ -29,6 +29,7 @@ import {
 } from "./turn-controller.ts";
 import { fetchProjectDetail } from "../workspace/api.ts";
 import {
+  assertProjectReconciliation,
   clearProjectReconciliation,
   markProjectReconciliation,
   requestProjectReconciliationRecovery
@@ -217,6 +218,7 @@ export function createDirectorTurnPorts(client: QueryClient, projectId: string):
           );
           assertReadActive(context);
           if (isRetiredSessionQueryClient(client)) return;
+          assertProjectReconciliation(client, canonicalProjectId, project);
           const query = client.getQueryCache().find({ queryKey: key, exact: true });
           if (!query?.promise && client.getQueryData(key) === before) {
             const committed = client.setQueryData(key, project);

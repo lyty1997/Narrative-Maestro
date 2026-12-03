@@ -12,6 +12,12 @@ import { describe, expect, it } from "vitest";
 
 import ProjectWorkspaceLayout from "../../apps/web/app/projects/[projectId]/layout.tsx";
 import ProjectWorkspaceIndex from "../../apps/web/app/projects/[projectId]/page.tsx";
+import { InspirationChat } from "../../apps/web/src/features/director/director-chat.tsx";
+import {
+  InspirationWorkspace,
+  StageAdvanceAction,
+  StageAdvanceWorkspace
+} from "../../apps/web/src/features/director/stage-advance-view.tsx";
 import { WorkspaceShell } from "../../apps/web/src/features/workspace/workspace-shell.tsx";
 
 const PROJECT_ID = "018f0000-0000-7000-8000-000000000341";
@@ -33,6 +39,21 @@ function interruptDigest(error: unknown): string {
 }
 
 describe("Next Workspace route boundary", () => {
+  it("灵感入口把阶段动作放进真实对话的挂载位", () => {
+    const view = InspirationWorkspace();
+    if (
+      !isValidElement<{
+        stageSlot: (readiness: { hasSuccessfulPair: boolean; mainTurnPending: boolean }) => unknown;
+      }>(view)
+    ) {
+      throw new Error("灵感入口未返回对话组件");
+    }
+    expect(view.type).toBe(InspirationChat);
+    const slot = view.props.stageSlot({ hasSuccessfulPair: true, mainTurnPending: false });
+    if (!isValidElement(slot)) throw new Error("缺少阶段动作挂载位");
+    expect(slot.type).toBe(StageAdvanceAction);
+  });
+
   it("layout await Promise params，uppercase UUID 只向 Shell 发布 lowercase canonical identity", async () => {
     const element = await ProjectWorkspaceLayout({
       children: "业务子页",
@@ -42,8 +63,12 @@ describe("Next Workspace route boundary", () => {
     if (!isValidElement<{ projectId: string; children: unknown }>(element)) {
       throw new Error("Workspace layout 未返回合法 React element");
     }
-    expect(element.type).toBe(WorkspaceShell);
-    expect(element.props).toMatchObject({ projectId: PROJECT_ID, children: "业务子页" });
+    expect(element.type).toBe(StageAdvanceWorkspace);
+    expect(element.props.projectId).toBe(PROJECT_ID);
+    const shell = element.props.children;
+    if (!isValidElement<{ projectId: string; children: unknown }>(shell)) throw new Error("缺少工作台 Shell");
+    expect(shell.type).toBe(WorkspaceShell);
+    expect(shell.props).toMatchObject({ projectId: PROJECT_ID, children: "业务子页" });
   });
 
   it("非法 Project URL 在挂 Shell/query 前触发 Next notFound", async () => {

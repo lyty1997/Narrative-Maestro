@@ -7,7 +7,10 @@
 import type { QueryClient } from "@tanstack/react-query";
 
 import { qk } from "./query-keys.ts";
-import { isRetiredSessionQueryClient } from "./session-query-client.ts";
+import {
+  isRetiredSessionQueryClient,
+  subscribeSessionQueryClientRetirement
+} from "./session-query-client.ts";
 
 export interface ProjectReconciliationIssue {
   readonly identity: symbol;
@@ -15,17 +18,60 @@ export interface ProjectReconciliationIssue {
   readonly recoveryRequested?: boolean;
 }
 
+interface ProjectConstraint {
+  readonly accepts: (project: unknown) => boolean;
+  readonly error: Error;
+}
+
+interface SessionConstraints {
+  readonly projects: Map<string, ProjectConstraint>;
+  readonly unwatch: () => void;
+}
+
+// 写入证明比 query cache 更长寿；会话轮换或匹配的新读取负责释放。
+const sessionConstraints = new WeakMap<QueryClient, SessionConstraints>();
+
+export function projectReconciliationConstraintError(client: QueryClient, projectId: string): Error | null {
+  if (isRetiredSessionQueryClient(client)) return null;
+  return sessionConstraints.get(client)?.projects.get(projectId)?.error ?? null;
+}
+
 export function markProjectReconciliation(
   client: QueryClient,
   projectId: string,
-  error: unknown
+  error: unknown,
+  accepts?: (project: unknown) => boolean
 ): ProjectReconciliationIssue | null {
   if (isRetiredSessionQueryClient(client)) return null;
+  const normalizedError = error instanceof Error ? error : new Error("项目刷新失败", { cause: error });
+  if (accepts) {
+    let session = sessionConstraints.get(client);
+    if (!session) {
+      const projects = new Map<string, ProjectConstraint>();
+      const unwatch = subscribeSessionQueryClientRetirement(client, () => {
+        projects.clear();
+        sessionConstraints.delete(client);
+      });
+      session = { projects, unwatch };
+      sessionConstraints.set(client, session);
+    }
+    const prior = session.projects.get(projectId);
+    session.projects.set(projectId, {
+      accepts: prior ? (project: unknown): boolean => prior.accepts(project) && accepts(project) : accepts,
+      error: normalizedError
+    });
+  }
   const issue = Object.freeze({
     identity: Symbol("project-reconciliation"),
-    error: error instanceof Error ? error : new Error("项目刷新失败", { cause: error })
+    error: normalizedError
   });
   return client.setQueryData<ProjectReconciliationIssue>(qk.projectReconciliation(projectId), issue) ?? issue;
+}
+
+/** 在任何项目读取写入共享缓存之前核对当前约束，包括读取启动后的新标志。 */
+export function assertProjectReconciliation(client: QueryClient, projectId: string, project: unknown): void {
+  const constraint = sessionConstraints.get(client)?.projects.get(projectId);
+  if (constraint && !constraint.accepts(project)) throw constraint.error;
 }
 
 export function clearProjectReconciliation(
@@ -35,7 +81,18 @@ export function clearProjectReconciliation(
 ): void {
   if (!expected || isRetiredSessionQueryClient(client)) return;
   const key = qk.projectReconciliation(projectId);
-  if (client.getQueryData(key) === expected) client.setQueryData(key, null);
+  if (client.getQueryData(key) !== expected) return;
+  const session = sessionConstraints.get(client);
+  const constraint = session?.projects.get(projectId);
+  if (constraint && !constraint.accepts(client.getQueryData(qk.project(projectId)))) return;
+  if (session) {
+    session.projects.delete(projectId);
+    if (session.projects.size === 0) {
+      session.unwatch();
+      sessionConstraints.delete(client);
+    }
+  }
+  client.setQueryData(key, null);
 }
 
 /** 发起方被卸载时，只把自己的未确认读取交给仍挂载的项目观察者。 */
@@ -60,11 +117,17 @@ export async function readProjectWithReconciliation<T>(
   signal: AbortSignal,
   read: () => Promise<T>
 ): Promise<T> {
-  const issue = client.getQueryData<ProjectReconciliationIssue | null>(qk.projectReconciliation(projectId));
+  let issue = client.getQueryData<ProjectReconciliationIssue | null>(qk.projectReconciliation(projectId));
+  const constraintError = projectReconciliationConstraintError(client, projectId);
+  if (!issue && constraintError) issue = markProjectReconciliation(client, projectId, constraintError);
   const cache = client.getQueryCache();
   const query = cache.find({ queryKey: qk.project(projectId), exact: true });
   const request = query?.promise;
-  if (!issue || !query || !request) return read();
+  if (!issue || !query || !request) {
+    const result = await read();
+    assertProjectReconciliation(client, projectId, result);
+    return result;
+  }
 
   let returned = false;
   let unsubscribe = (): void => undefined;
@@ -90,6 +153,7 @@ export async function readProjectWithReconciliation<T>(
   else signal.addEventListener("abort", release, { once: true });
   try {
     const result = await read();
+    assertProjectReconciliation(client, projectId, result);
     returned = true;
     return result;
   } catch (error: unknown) {

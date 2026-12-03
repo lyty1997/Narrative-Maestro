@@ -1,0 +1,93 @@
+/*
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：提供灵感阶段显式决策的紧凑布局与可见反馈。
+ */
+
+.decision {
+  display: grid;
+  justify-items: start;
+  gap: 0.45rem;
+  max-width: 18rem;
+  color: #46554e;
+  font-size: 0.82rem;
+  line-height: 1.45;
+}
+
+.decision p {
+  margin: 0;
+}
+
+.decision .button {
+  min-height: 2.7rem;
+  padding: 0.65rem 1rem;
+  border: 0;
+  border-radius: 0.65rem;
+  background: #235844;
+  color: #fff;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.decision .button:disabled {
+  background: #d9e3dc;
+  color: #66766d;
+  cursor: not-allowed;
+}
+
+.decision .button:hover:not(:disabled) {
+  background: #1d4938;
+}
+
+.decision .button:focus-visible {
+  outline: 3px solid #9f6e34;
+  outline-offset: 3px;
+}
+
+.decision .stop {
+  padding: 0.3rem 0;
+  border: 0;
+  background: transparent;
+  color: #235844;
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.decision .stop:focus-visible {
+  outline: 3px solid #9f6e34;
+  outline-offset: 3px;
+}
+
+.recovery {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.75rem;
+  padding: 0.75rem 1rem;
+  background: #e5eee8;
+  color: #235844;
+}
+
+.recoveryPending {
+  min-height: 100dvh;
+  background: #f4f5ef;
+  font-weight: 600;
+}
+
+.recoveryStop {
+  padding: 0.4rem 0.75rem;
+  border: 1px solid currentcolor;
+  border-radius: 0.5rem;
+  background: #fff;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.recoveryStop:focus-visible {
+  outline: 3px solid #9f6e34;
+  outline-offset: 3px;
+}

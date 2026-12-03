@@ -180,7 +180,11 @@ export function DirectorChatView({
   const mounted = useRef(false);
   const turns = visibleDirectorTurns(snapshot);
   const projection = history.history;
-  const readiness = selectDirectorStageReadiness(projection, snapshot);
+  const selectedReadiness = selectDirectorStageReadiness(projection, snapshot);
+  const readiness =
+    history.error || controller === null
+      ? { hasSuccessfulPair: false, mainTurnPending: true }
+      : selectedReadiness;
   const allowed =
     projectStatus === "INSPIRATION" && controller !== null && projection !== undefined && !history.error;
   const validInput = DirectorMessageCreateRequestSchema.shape.content.safeParse(draft).success;

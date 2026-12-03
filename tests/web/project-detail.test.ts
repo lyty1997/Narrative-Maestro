@@ -15,7 +15,10 @@ import type { ProjectResource } from "@narrative-maestro/shared";
 
 import { ApiClientContractError, ApiError } from "../../apps/web/src/api/client.ts";
 import { disposeDefaultAuthEpochCoordinator } from "../../apps/web/src/api/browser-auth-epoch-platform.ts";
-import { markProjectReconciliation } from "../../apps/web/src/api/project-reconciliation.ts";
+import {
+  markProjectReconciliation,
+  projectReconciliationConstraintError
+} from "../../apps/web/src/api/project-reconciliation.ts";
 import { qk } from "../../apps/web/src/api/query-keys.ts";
 import {
   QueryInputContractError,
@@ -24,6 +27,7 @@ import {
   type QueryOperationContext
 } from "../../apps/web/src/api/query-options.ts";
 import { createAppQueryClient } from "../../apps/web/src/api/query-policy.ts";
+import { createSessionQueryClientOwner } from "../../apps/web/src/api/session-query-client.ts";
 import { ApiPreResponseNetworkError } from "../../apps/web/src/api/transport-errors.ts";
 import { ProjectDetailContractError, fetchProjectDetail } from "../../apps/web/src/features/workspace/api.ts";
 import { useProjectDetail } from "../../apps/web/src/features/workspace/use-project-detail.ts";
@@ -173,6 +177,42 @@ describe("Project detail query identity", () => {
 });
 
 describe("Project detail typed GET", () => {
+  it("已确认阶段约束按 session 隔离，轮换时清除旧证明", () => {
+    const owner = createSessionQueryClientOwner(() => createTestQueryClient());
+    const previous = owner.getSnapshot().client;
+    markProjectReconciliation(previous, PROJECT_A, new Error("已确认推进"), () => false);
+    expect(projectReconciliationConstraintError(previous, PROJECT_A)).toBeTruthy();
+    const current = owner.rotateSession().client;
+    expect(projectReconciliationConstraintError(previous, PROJECT_A)).toBeNull();
+    expect(projectReconciliationConstraintError(current, PROJECT_A)).toBeNull();
+  });
+
+  it("读取开始后收到写入证明时，旧结果不得提交，后续新读才能解除约束", async () => {
+    const client = createTestQueryClient();
+    const old = deferred<Readonly<ProjectResource>>();
+    const options = createProjectDetailQueryOptions(
+      PROJECT_A,
+      () => old.promise,
+      () => TRACE_ID
+    );
+    const reading = client.query(options);
+    const contradiction = new Error("与已确认推进冲突");
+    const accepted = projectResource(PROJECT_A);
+    markProjectReconciliation(client, PROJECT_A, contradiction, (value) => value === accepted);
+    markProjectReconciliation(client, PROJECT_A, new Error("较新的对账标志"));
+    old.resolve(projectResource(PROJECT_A, { status: "INSPIRATION" }));
+    await expect(reading).rejects.toThrow("与已确认推进冲突");
+    expect(client.getQueryData(qk.project(PROJECT_A))).toBeUndefined();
+    expect(client.getQueryData(qk.projectReconciliation(PROJECT_A))).toBeTruthy();
+    const fresh = createProjectDetailQueryOptions(
+      PROJECT_A,
+      () => Promise.resolve(accepted),
+      () => TRACE_ID
+    );
+    await expect(client.query(fresh)).resolves.toEqual(accepted);
+    expect(client.getQueryData(qk.projectReconciliation(PROJECT_A))).toBeNull();
+  });
+
   it("项目查询工厂的非 hook 消费者也只在新读取提交后清除未确认标志", async () => {
     const client = createTestQueryClient();
     markProjectReconciliation(client, PROJECT_A, new Error("阶段未确认"));
