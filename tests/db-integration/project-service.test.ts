@@ -49,9 +49,10 @@ import type {
   WithTenantTransaction
 } from "@narrative-maestro/core";
 import type { OperationType } from "@narrative-maestro/shared";
-import { createUuidV7 } from "@narrative-maestro/shared";
+import { createUuidV7, ProjectPatchRequestSchema } from "@narrative-maestro/shared";
 
 import { createApp } from "../../apps/api/src/app.ts";
+import { projectRecordToResource } from "../../apps/api/src/lib/wire/project-mapper.ts";
 import { createUnexpectedDirectorSideService } from "../helpers/director-side-service.ts";
 import { createUnexpectedReviewerService } from "../helpers/reviewer-service.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
@@ -774,6 +775,33 @@ describe("A.08 ProjectService 真 PG", () => {
         : undefined;
     expect(typeof deletedAt).toBe("string");
     expect(Number.isNaN(Date.parse(String(deletedAt)))).toBe(false);
+  });
+
+  it("Project 配置特殊键经入站、真实 PG 与出站映射无损往返", async () => {
+    const ctx = await seedTenant();
+    const created = await service.createProject(ctx, mkReq(), mkCmd("特殊键项目"), mkOpts("project.create"));
+    if (created.replayed) throw new Error("应首次执行");
+    const special = { ["__proto__"]: { sentinel: "project" }, constructor: "value" };
+    const request = ProjectPatchRequestSchema.parse({ model_preferences: special, style_config: special });
+    if (request.model_preferences === undefined || request.style_config === undefined) {
+      throw new Error("配置字段应被保留");
+    }
+    await service.patchProject(ctx, mkReq(), created.result.id, {
+      modelPreferences: request.model_preferences,
+      styleConfig: request.style_config
+    });
+    const stored = await service.getProject(ctx, created.result.id);
+    const wire = projectRecordToResource(stored);
+    for (const object of [
+      stored.modelPreferences,
+      stored.styleConfig,
+      wire.model_preferences,
+      wire.style_config
+    ]) {
+      expect(Object.hasOwn(object, "__proto__")).toBe(true);
+      expect(object["__proto__"]).toEqual({ sentinel: "project" });
+      expect(object.constructor).toBe("value");
+    }
   });
 
   it("patchProject 空 command 短路（#15）：不 append metadata_updated / 不 bump updated_at / 回当前资源；不存在仍 not_found", async () => {

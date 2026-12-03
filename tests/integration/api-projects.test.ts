@@ -533,6 +533,25 @@ describe("A.08 业务路由", () => {
     expect(body).toMatchObject({ data: { title: "新名" } });
   });
 
+  it("PATCH /projects/{id} 的特殊 JSON 键完整进入 service 并出现在响应中", async () => {
+    const special = { ["__proto__"]: { sentinel: 1 }, constructor: "配置" };
+    const patchProject = vi.fn<ProjectService["patchProject"]>((_ctx, _request, _projectId, command) => {
+      expect(JSON.stringify(command.modelPreferences)).toBe(JSON.stringify(special));
+      return Promise.resolve({ ...fakeProject, modelPreferences: command.modelPreferences ?? {} });
+    });
+    const app = buildApp({ project: { patchProject } });
+    const response = await app.request(`/api/v1/projects/${PROJECT_ID}`, {
+      method: "PATCH",
+      headers: writeHeaders(),
+      body: JSON.stringify({ model_preferences: special })
+    });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain(
+      '"model_preferences":{"__proto__":{"sentinel":1},"constructor":"配置"}'
+    );
+    expect(patchProject).toHaveBeenCalledOnce();
+  });
+
   it("#86 PATCH /projects/{id} JSONB 字符串值含 NUL → 400，且不进入 service", async () => {
     const patchProject = vi.fn<ProjectService["patchProject"]>(() =>
       Promise.reject(new Error("NUL 应在 API schema 边界被拒绝"))
@@ -546,6 +565,29 @@ describe("A.08 业务路由", () => {
     expect(res.status).toBe(400);
     expect(await res.json()).toMatchObject({ error_code: "request.validation_failed" });
     expect(patchProject).not.toHaveBeenCalled();
+  });
+
+  it("特殊键内的 NUL 在 Project / Rule HTTP 入站即被拒绝", async () => {
+    const patchProject = vi.fn<ProjectService["patchProject"]>(reject);
+    const createRule = vi.fn<RuleService["createRule"]>(reject);
+    const app = buildApp({ project: { patchProject }, rule: { createRule } });
+    const invalid = { ["__proto__"]: { hidden: "坏\u0000值" } };
+    const projectResponse = await app.request(`/api/v1/projects/${PROJECT_ID}`, {
+      method: "PATCH",
+      headers: writeHeaders(),
+      body: JSON.stringify({ model_preferences: invalid })
+    });
+    const ruleResponse = await app.request(`/api/v1/projects/${PROJECT_ID}/rules`, {
+      method: "POST",
+      headers: writeHeaders(`rule.create:${RULE_ID}`),
+      body: JSON.stringify({ chapter_number: 1, detailed_outline: "", writing_constraints: invalid })
+    });
+    expect(projectResponse.status).toBe(400);
+    expect(ruleResponse.status).toBe(400);
+    expect(await projectResponse.json()).toMatchObject({ error_code: "request.validation_failed" });
+    expect(await ruleResponse.json()).toMatchObject({ error_code: "request.validation_failed" });
+    expect(patchProject).not.toHaveBeenCalled();
+    expect(createRule).not.toHaveBeenCalled();
   });
 
   it("PATCH /projects/{id} 改名冲突 → 409 project.title_conflict + title params", async () => {
@@ -1425,6 +1467,28 @@ describe("A.08 业务路由", () => {
         revision: 1
       }
     });
+  });
+
+  it("POST /projects/{id}/rules 的特殊 JSON 键完整进入 service 并出现在响应中", async () => {
+    const special = { ["__proto__"]: { sentinel: 1 }, constructor: "规则" };
+    const createRule = vi.fn<RuleService["createRule"]>((_ctx, _request, command) => {
+      expect(JSON.stringify(command.writingConstraints)).toBe(JSON.stringify(special));
+      return Promise.resolve({
+        replayed: false,
+        result: { ...fakeRule, writingConstraints: command.writingConstraints }
+      });
+    });
+    const app = buildApp({ rule: { createRule } });
+    const response = await app.request(`/api/v1/projects/${PROJECT_ID}/rules`, {
+      method: "POST",
+      headers: writeHeaders(`rule.create:${RULE_ID}`),
+      body: JSON.stringify({ chapter_number: 1, detailed_outline: "", writing_constraints: special })
+    });
+    expect(response.status).toBe(201);
+    expect(await response.text()).toContain(
+      '"writing_constraints":{"__proto__":{"sentinel":1},"constructor":"规则"}'
+    );
+    expect(createRule).toHaveBeenCalledOnce();
   });
 
   it("POST /projects/{id}/rules volume_id=null 原样进入命令边界", async () => {

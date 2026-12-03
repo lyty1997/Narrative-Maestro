@@ -36,7 +36,9 @@ import type {
   WithSystemTransaction,
   WithTenantTransaction
 } from "@narrative-maestro/core";
-import { createUuidV7 } from "@narrative-maestro/shared";
+import { createUuidV7, RuleCreateRequestSchema, RuleResourceSchema } from "@narrative-maestro/shared";
+
+import { ruleRecordToResource } from "../../apps/api/src/lib/wire/rule-mapper.ts";
 
 let client: DbClient;
 let withTenantTransaction: WithTenantTransaction;
@@ -174,6 +176,52 @@ function ruleEvents(ctx: TenantContext, ruleId: string) {
 }
 
 describe("RuleService 真 PG", () => {
+  it("特殊 JSON 键经入站、真实 PG、出站与幂等快照无损往返", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const special = { ["__proto__"]: { sentinel: "rule" }, constructor: "value" };
+    const request = RuleCreateRequestSchema.parse({
+      chapter_number: 1,
+      detailed_outline: "",
+      writing_constraints: special,
+      hook_design: special
+    });
+    const command: CreateRuleCommand = {
+      projectId,
+      chapterNumber: request.chapter_number,
+      detailedOutline: request.detailed_outline,
+      writingConstraints: request.writing_constraints,
+      hookDesign: request.hook_design
+    };
+    const options = mkOpts();
+    const created = await service.createRule(ctx, mkReq(), command, options);
+    if (created.replayed) throw new Error("应首次执行");
+    const stored = (await service.listRules(ctx, projectId, { limit: 10 })).items[0];
+    if (stored === undefined) throw new Error("应读回刚创建的规则");
+    const wire = ruleRecordToResource(stored);
+    const replay = await service.createRule(ctx, mkReq(), command, options);
+    if (!replay.replayed) throw new Error("相同幂等意图应重放");
+    const replayWire = RuleResourceSchema.parse(replay.responseBody);
+    for (const object of [
+      stored.writingConstraints,
+      stored.hookDesign,
+      wire.writing_constraints,
+      wire.hook_design,
+      replayWire.writing_constraints,
+      replayWire.hook_design
+    ]) {
+      expect(Object.hasOwn(object, "__proto__")).toBe(true);
+      expect(object["__proto__"]).toEqual({ sentinel: "rule" });
+      expect(object.constructor).toBe("value");
+    }
+
+    const changed = { ["__proto__"]: { sentinel: "different" }, constructor: "value" };
+    await expect(
+      service.createRule(ctx, mkReq(), { ...command, writingConstraints: changed }, options)
+    ).rejects.toMatchObject({ code: "request.idempotency_conflict" });
+    expect((await service.listRules(ctx, projectId, { limit: 10 })).items).toHaveLength(1);
+  });
+
   it("createRule：缺省卷解析为真实默认卷，同 key 用显式 null replay 不重复写行/事件", async () => {
     const ctx = await seedTenant();
     const projectId = await seedProject(ctx);

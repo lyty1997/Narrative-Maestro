@@ -37,6 +37,7 @@ export const ERROR_MESSAGES = {
   "outline.not_found": "大纲节点不存在或已不可访问。",
   "outline.revision_conflict": "大纲节点已被更新，请先查看服务端版本。",
   "outline.order_conflict": "大纲节点顺序发生冲突，请刷新后重试。",
+  "outline.has_children": "请先删除子节点，再删除该大纲节点。",
   "rule.not_found": "创作规则不存在或已不可访问。",
   "rule.chapter_conflict": "该章节号已经存在创作规则。",
   "rule.revision_conflict": "创作规则已被更新，请先查看服务端版本。",

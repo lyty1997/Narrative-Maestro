@@ -5882,3 +5882,30 @@ PostgreSQL + Valkey 上 `pnpm test:db` 为 300 项通过、9 项跳过；跳过�
 角色检查及迁移 runner。两轮均为主执行者自审，并非独立第三方审查；首轮发现并修复上述 metadata 丢失，第二轮复核
 数据库所有权、RLS、回滚、约束反例和交接边界。未调用真实模型，未写入现有开发数据库或缓存。提交、推送、目标分支
 CI 和 Issue 关闭均尚未执行，需按授权处理。
+
+### 2026-12-03 | #193 交付与 #194 共享契约
+
+#193 已按授权提交并推送到 `dev@1ca78ded269af5eb1df34b0c5221fd65d2ac9d58`；
+[CI 47073102637](https://github.com/lyty1997/Narrative-Maestro/actions/runs/47073102637) 四项作业均成功，
+包含真实 PG integration 和 migration rollback/re-apply。验收证据已写入
+[#193 关闭评论](https://github.com/lyty1997/Narrative-Maestro/issues/193#issuecomment-7373311845)，Issue 已按 completed
+关闭，#176 直接子项索引已同步。
+
+#194 在 shared 根出口提供 Outline flat / tree / create / PATCH / delete / revision-current schema 与错误封套；
+树解析迭代检查节点和归属，保持同层确定顺序，不为合法深树引入未确认的深度上限。Issue 的“非法 UUIDv7”表述与
+已确认 API §1.5.1 有歧义：现有契约只要求 UUID 格式，不强制 v7 位型，因此保留合法非 v7 UUID 兼容。
+
+用户确认将既有 Project / Rule JSON 特殊键问题并入本项。实测旧解析器在入站和出站静默丢弃 `__proto__`，还会使
+其中的 NUL、大小与深度校验失效；先用四项反例复现，再改为保留完整键、验证并冻结实际 JSON 快照。真实 HTTP 路由、
+独立 PostgreSQL 的 Project / Rule 持久化与出站映射、Rule 同键重放和不同特殊键值的幂等冲突均已覆盖。
+自审发现直接 Zod 递归约 1,000 层触发 RangeError；保留 `z.lazy` 的公开节点 schema、改为逐节点迭代后，
+2,500 层合法树通过，循环输入明确拒绝。第二轮自审发现保留原 JSON 对象会破坏原有出站顶层快照语义；
+增加安全浅拷贝后，临时取消拷贝使回归用例失败，恢复文件的 SHA-256 与备份一致。另以编译反例确认 create
+请求类型曾错误要求可省略的默认字段，现区分 wire 输入与解析结果类型；独立子树 schema 原先未验证子节点
+父归属，反例复现后也在该入口检查身份、归属和顺序。两轮均为主执行者自审，并非独立第三方审查；
+以上为交接摘要，并非平台实际上下文压缩。
+
+最终 `LLM_DEEPSEEK_SMOKE=0 pnpm verify` 为 1,450 项通过、1 项可选外部模型测试跳过；隔离 PostgreSQL +
+Valkey 的 `pnpm test:db` 为 302 项通过、9 项真实 Gitea 集成因未配置独立实例而跳过。API 与 Web 生产构建通过；
+临时数据库、缓存容器及测试配置已清理。当前 #194 为本地工作树，尚未提交、推送、执行目标分支 CI 或关闭；
+真实模型和现有开发数据库未使用。
