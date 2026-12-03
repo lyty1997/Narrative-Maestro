@@ -1,7 +1,7 @@
 /**
  * 作者：lyty1997（Vincent-lu）
  * GitHub：https://github.com/lyty1997
- * 文件摘要：在真实 PostgreSQL 上验证大纲读取、租户隔离和 HTTP 闭环。
+ * 文件摘要：在真实 PostgreSQL 上验证大纲读写、租户隔离和 HTTP 闭环。
  */
 
 import { drizzle } from "drizzle-orm/postgres-js";
@@ -25,6 +25,7 @@ import type {
   DbClient,
   OutlineRecord,
   OutlineService,
+  PatchOutlineCommand,
   RequestContext,
   TenantDb,
   TenantContext,
@@ -34,6 +35,7 @@ import type {
 } from "@narrative-maestro/core";
 import {
   createUuidV7,
+  OutlineErrorResponseSchema,
   OutlineNodeResourceSchema,
   OutlineTreeResponseSchema
 } from "@narrative-maestro/shared";
@@ -197,6 +199,22 @@ async function postNode(
   });
 }
 
+async function patchNode(
+  app: ReturnType<typeof makeApp>,
+  outlineId: string,
+  body: unknown
+): Promise<Response> {
+  return app.request(`/api/v1/outlines/${outlineId}`, {
+    method: "PATCH",
+    headers: {
+      Cookie: "nm.session=good; nm.csrf=csrf1",
+      "X-CSRF-Token": "csrf1",
+      "content-type": "application/json"
+    },
+    body: JSON.stringify(body)
+  });
+}
+
 async function createdNode(response: Response) {
   expect(response.status).toBe(201);
   const body = (await response.json()) as { data: unknown };
@@ -236,6 +254,7 @@ function makeBarrier(): { arrive: () => Promise<void>; readonly count: () => num
 function instrumentTransactions(hooks: {
   readonly beforeProjectLock?: () => Promise<void>;
   readonly beforeParentLock?: () => Promise<void>;
+  readonly beforeUpdate?: () => Promise<void>;
   readonly failEvent?: boolean;
   readonly failSuccessWrite?: boolean;
 }): WithTenantTransaction {
@@ -256,12 +275,17 @@ function instrumentTransactions(hooks: {
         };
         const outlines: TenantDb["outlines"] = {
           listActiveByProject: (id) => tx.outlines.listActiveByProject(id),
+          findActiveById: (id) => tx.outlines.findActiveById(id),
           async lockActiveById(id) {
             await hooks.beforeParentLock?.();
             return tx.outlines.lockActiveById(id);
           },
           findLastSibling: (id, parent) => tx.outlines.findLastSibling(id, parent),
-          insertOutline: (input) => tx.outlines.insertOutline(input)
+          insertOutline: (input) => tx.outlines.insertOutline(input),
+          async updateOutline(input) {
+            await hooks.beforeUpdate?.();
+            return tx.outlines.updateOutline(input);
+          }
         };
         const eventStore: TenantDb["eventStore"] = {
           append: (event) =>
@@ -895,5 +919,268 @@ describe("#196 Outline 创建真实 PG 与 HTTP", () => {
     `;
     expect(rows[0]?.count).toBe(1);
     expect(await eventCount(fixture)).toBe(0);
+  });
+});
+
+describe("#197 Outline revision 更新真实 PG 与 HTTP", () => {
+  it("每个允许字段和组合更新均只推进一次 revision 和一条事件；等值与空更新不写入", async () => {
+    const fixture = await seedProject();
+    const id = await seedNode(fixture, null, 0, "原标题");
+    const app = makeApp(fixture.ctx);
+    const mutations = [
+      { revision: 1, title: " 新标题 " },
+      { revision: 2, body: "新正文" },
+      { revision: 3, metadata: { b: 2, ["__proto__"]: { sentinel: 3 }, a: 1 } },
+      { revision: 4, order_index: 4 },
+      { revision: 5, title: "组合", body: "组合正文", metadata: { y: 2, x: 1 }, order_index: 6 }
+    ];
+    for (const [index, body] of mutations.entries()) {
+      const response = await patchNode(app, id, body);
+      expect(response.status).toBe(200);
+      const wire = (await response.json()) as { data: unknown };
+      const node = OutlineNodeResourceSchema.parse(wire.data);
+      expect(node.revision).toBe(index + 2);
+      if (index === 2) {
+        const sameSpecialMetadata = await patchNode(app, id, {
+          revision: 4,
+          metadata: { a: 1, ["__proto__"]: { sentinel: 3 }, b: 2 }
+        });
+        expect(sameSpecialMetadata.status).toBe(200);
+        const result = (await sameSpecialMetadata.json()) as { data: unknown };
+        expect(OutlineNodeResourceSchema.parse(result.data).revision).toBe(4);
+        expect(await eventCount(fixture)).toBe(3);
+      }
+    }
+    const rowsBefore = await client.system<
+      {
+        revision: number;
+        updated_at: string;
+        title: string;
+        body: string;
+        metadata: unknown;
+        order_index: number;
+      }[]
+    >`
+      select revision, updated_at::text, title, body, metadata, order_index from outlines where id = ${id}
+    `;
+    expect(rowsBefore[0]).toMatchObject({
+      revision: 6,
+      title: "组合",
+      body: "组合正文",
+      metadata: { x: 1, y: 2 },
+      order_index: 6
+    });
+    const noOp = await patchNode(app, id, {
+      revision: 6,
+      title: " 组合 ",
+      body: "组合正文",
+      metadata: { x: 1, y: 2 },
+      order_index: 6
+    });
+    expect(noOp.status).toBe(200);
+    const empty = await patchNode(app, id, { revision: 6 });
+    expect(empty.status).toBe(200);
+    const rowsAfter = await client.system<
+      {
+        revision: number;
+        updated_at: string;
+        title: string;
+        body: string;
+        metadata: unknown;
+        order_index: number;
+      }[]
+    >`
+      select revision, updated_at::text, title, body, metadata, order_index from outlines where id = ${id}
+    `;
+    expect(rowsAfter).toEqual(rowsBefore);
+    const events = await client.system<{ kind: string; payload: unknown }[]>`
+      select kind, payload from event_store where project_id = ${fixture.projectId} order by stream_revision
+    `;
+    expect(events).toEqual([
+      {
+        kind: "outline.node_updated",
+        payload: { outline_id: id, before_revision: 1, after_revision: 2, fields_changed: ["title"] }
+      },
+      {
+        kind: "outline.node_updated",
+        payload: { outline_id: id, before_revision: 2, after_revision: 3, fields_changed: ["body"] }
+      },
+      {
+        kind: "outline.node_updated",
+        payload: { outline_id: id, before_revision: 3, after_revision: 4, fields_changed: ["metadata"] }
+      },
+      {
+        kind: "outline.node_updated",
+        payload: { outline_id: id, before_revision: 4, after_revision: 5, fields_changed: ["order_index"] }
+      },
+      {
+        kind: "outline.node_updated",
+        payload: {
+          outline_id: id,
+          before_revision: 5,
+          after_revision: 6,
+          fields_changed: ["title", "body", "metadata", "order_index"]
+        }
+      }
+    ]);
+    const keys = await client.system<{ count: number }[]>`
+      select count(*)::int as count from idempotency_keys where tenant_id = ${fixture.ctx.tenantId}
+    `;
+    expect(keys[0]?.count).toBe(0);
+  });
+
+  it("stale 即使提交等值也返回权威 current，非法字段和跨租户均零写入", async () => {
+    const fixture = await seedProject();
+    const other = await seedProject();
+    const id = await seedNode(fixture, null, 0, "原标题");
+    const app = makeApp(fixture.ctx);
+    const unauthenticated = await app.request(`/api/v1/outlines/${id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ revision: 1 })
+    });
+    expect(unauthenticated.status).toBe(401);
+    const noCsrf = await app.request(`/api/v1/outlines/${id}`, {
+      method: "PATCH",
+      headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify({ revision: 1 })
+    });
+    expect(noCsrf.status).toBe(403);
+    const updated = await patchNode(app, id, { revision: 1, title: "新标题" });
+    expect(updated.status).toBe(200);
+    const stale = await patchNode(app, id.toUpperCase(), { revision: 1, title: "新标题" });
+    expect(stale.status).toBe(409);
+    const conflict = OutlineErrorResponseSchema.parse(await stale.json());
+    expect(conflict).toMatchObject({
+      error_code: "outline.revision_conflict",
+      current: { id, revision: 2, title: "新标题" }
+    });
+    for (const body of [
+      { revision: 2, parent_id: null },
+      { revision: 2, node_type: "scene" },
+      { title: "缺 revision" }
+    ]) {
+      const invalid = await patchNode(app, id, body);
+      expect(invalid.status).toBe(400);
+      expect(await invalid.json()).toMatchObject({ error_code: "request.validation_failed" });
+    }
+    const foreign = await patchNode(makeApp(other.ctx), id, { revision: 2, title: "越权" });
+    expect(foreign.status).toBe(404);
+    expect(await foreign.json()).toMatchObject({ error_code: "outline.not_found" });
+    const invalidId = await patchNode(app, "not-a-uuid", { revision: 2 });
+    expect(invalidId.status).toBe(404);
+    await client.system`update projects set deleted_at = now() where id = ${fixture.projectId}`;
+    const deletedProject = await patchNode(app, id, { revision: 2, title: "拒绝" });
+    expect(deletedProject.status).toBe(404);
+    expect(await deletedProject.json()).toMatchObject({ error_code: "outline.not_found" });
+    const rows = await client.system<
+      { revision: number; title: string }[]
+    >`select revision, title from outlines where id = ${id}`;
+    expect(rows).toEqual([{ revision: 2, title: "新标题" }]);
+    expect(await eventCount(fixture)).toBe(1);
+  });
+
+  it("同级排序碰撞返回稳定 409，业务行与事件不变", async () => {
+    const fixture = await seedProject();
+    const first = await seedNode(fixture, null, 0, "一");
+    await seedNode(fixture, null, 1, "二");
+    const response = await patchNode(makeApp(fixture.ctx), first, { revision: 1, order_index: 1 });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ error_code: "outline.order_conflict" });
+    const rows = await client.system<
+      { revision: number; order_index: number }[]
+    >`select revision, order_index from outlines where id = ${first}`;
+    expect(rows).toEqual([{ revision: 1, order_index: 0 }]);
+    expect(await eventCount(fixture)).toBe(0);
+  });
+
+  it("两个同 revision 竞争 CAS 只允许一个成功，另一方得到提交后的 current", async () => {
+    const fixture = await seedProject();
+    const id = await seedNode(fixture, null, 0, "原标题");
+    const barrier = makeBarrier();
+    const app = makeApp(fixture.ctx, createService(instrumentTransactions({ beforeUpdate: barrier.arrive })));
+    const responses = await Promise.all([
+      patchNode(app, id, { revision: 1, title: "并发一" }),
+      patchNode(app, id, { revision: 1, title: "并发二" })
+    ]);
+    expect(barrier.count()).toBe(2);
+    expect(responses.map((response) => response.status).sort()).toEqual([200, 409]);
+    const winner = responses.find((response) => response.status === 200);
+    const loser = responses.find((response) => response.status === 409);
+    if (winner === undefined || loser === undefined) throw new Error("缺少竞争结果");
+    const success = (await winner.json()) as { data: unknown };
+    const node = OutlineNodeResourceSchema.parse(success.data);
+    const conflict = OutlineErrorResponseSchema.parse(await loser.json());
+    expect(conflict).toMatchObject({ error_code: "outline.revision_conflict", current: node });
+    expect(node.revision).toBe(2);
+    expect(await eventCount(fixture)).toBe(1);
+  });
+
+  it("事件写入失败回滚节点、revision 和时间戳", async () => {
+    const fixture = await seedProject();
+    const id = await seedNode(fixture, null, 0, "原标题");
+    const before = await client.system<{ revision: number; title: string; updated_at: string }[]>`
+      select revision, title, updated_at::text from outlines where id = ${id}
+    `;
+    const app = makeApp(fixture.ctx, createService(instrumentTransactions({ failEvent: true })));
+    const response = await patchNode(app, id, { revision: 1, title: "不应提交" });
+    expect(response.status).toBe(500);
+    const after = await client.system<{ revision: number; title: string; updated_at: string }[]>`
+      select revision, title, updated_at::text from outlines where id = ${id}
+    `;
+    expect(after).toEqual(before);
+    expect(await eventCount(fixture)).toBe(0);
+  });
+
+  it("更新命令挂起时冻结 metadata，调用方后续改动不影响写入", async () => {
+    const fixture = await seedProject();
+    const id = await seedNode(fixture, null, 0, "原标题");
+    let reached: () => void = () => undefined;
+    let release: () => void = () => undefined;
+    const entered = new Promise<void>((resolve) => {
+      reached = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const service = createService(
+      instrumentTransactions({
+        beforeProjectLock: async () => {
+          reached();
+          await gate;
+        }
+      })
+    );
+    const metadata = { nested: { title: "原始值" } };
+    const command: PatchOutlineCommand = { outlineId: id, revision: 1, metadata };
+    const requestContext: RequestContext = {
+      requestId: createUuidV7(),
+      traceId: createUuidV7(),
+      startedAt: new Date()
+    };
+    const pending = service.patchOutline(fixture.ctx, requestContext, command);
+    await entered;
+    metadata.nested.title = "后续篡改";
+    release();
+    const updated = await pending;
+    expect(updated.metadata).toEqual({ nested: { title: "原始值" } });
+    const rows = await client.system<{ metadata: unknown }[]>`select metadata from outlines where id = ${id}`;
+    expect(rows[0]?.metadata).toEqual({ nested: { title: "原始值" } });
+    expect(await eventCount(fixture)).toBe(1);
+  });
+
+  it("可将深层历史 metadata 修复为合法配置，而非在比较时栈溢出", async () => {
+    const fixture = await seedProject();
+    const id = await seedNode(fixture, null, 0, "历史节点");
+    const deepJson = `${'{"nested":'.repeat(2500)}0${"}".repeat(2500)}`;
+    await client.system`update outlines set metadata = ${deepJson}::jsonb where id = ${id}`;
+    const response = await patchNode(makeApp(fixture.ctx), id, { revision: 1, metadata: { repaired: true } });
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { data: unknown };
+    expect(OutlineNodeResourceSchema.parse(body.data)).toMatchObject({
+      revision: 2,
+      metadata: { repaired: true }
+    });
+    expect(await eventCount(fixture)).toBe(1);
   });
 });

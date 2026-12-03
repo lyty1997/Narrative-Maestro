@@ -74,6 +74,15 @@ export interface CreateOutlineCommand {
   metadata: Readonly<Record<string, unknown>>;
 }
 
+export interface PatchOutlineCommand {
+  outlineId: OutlineId;
+  revision: number;
+  title?: string;
+  body?: string;
+  metadata?: Readonly<Record<string, unknown>>;
+  orderIndex?: number;
+}
+
 export interface PatchRuleCommand {
   ruleId: RuleId;
   revision: number;

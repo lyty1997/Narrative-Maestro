@@ -34,8 +34,12 @@ export function requireUuidParam(
   c: Context<AppEnv>,
   paramName: string,
   notFoundCode:
-    "project.not_found" | "chapter.not_found" | "rule.not_found" | "director.side_thread_not_found",
-  errorParamName: "project_id" | "chapter_id" | "rule_id" | "side_thread_id"
+    | "project.not_found"
+    | "chapter.not_found"
+    | "rule.not_found"
+    | "outline.not_found"
+    | "director.side_thread_not_found",
+  errorParamName: "project_id" | "chapter_id" | "rule_id" | "outline_id" | "side_thread_id"
 ): string {
   // 动态参数名下 Hono 返回 string | undefined；undefined 与非 UUID 一并按「不存在」处理。
   const value = c.req.param(paramName);

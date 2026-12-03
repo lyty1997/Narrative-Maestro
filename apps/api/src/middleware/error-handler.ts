@@ -15,11 +15,12 @@ import { ERROR_HTTP_STATUS } from "@narrative-maestro/shared";
 
 import { AppError, ConflictError, ContentSafetyError } from "../lib/app-error.ts";
 import { isDomainError, translateDomainError } from "../lib/domain-error-translator.ts";
+import { stringifyJsonData } from "../lib/stack-safe-json.ts";
 import type { AppEnv } from "../types.ts";
 
 // 统一 JSON 响应：status 为动态 number，用原生 Response 避开 Hono c.json 的字面量 status 类型约束（不用 as 断言）。
-function jsonResponse(body: unknown, status: number): Response {
-  return new Response(JSON.stringify(body), {
+function jsonResponse(body: unknown, status: number, deepJson = false): Response {
+  return new Response(deepJson ? stringifyJsonData(body) : JSON.stringify(body), {
     status,
     headers: { "content-type": "application/json; charset=utf-8" }
   });
@@ -63,7 +64,8 @@ export function onError(err: Error, c: Context<AppEnv>): Response {
         request_id: rc.requestId,
         trace_id: rc.traceId
       },
-      normalized.httpStatus
+      normalized.httpStatus,
+      normalized.code === "outline.revision_conflict"
     );
   }
 

@@ -5965,3 +5965,31 @@ request hash 前规范化项目/父节点 UUID 并冻结 metadata，再由持久
 完整 verify 和 16 项真实 PG 定向测试；未调用真实模型或使用现有开发数据库，临时服务已清理。
 下游 #197/#198 应保留项目先于节点的锁顺序，复用 shared DTO、活动节点仓储和 `outlineRecordToResource`，不得让
 独立写路径绕过 revision、父子归属或事件事务边界。#199 仍负责 create/delete 两个跨命令锁序的独立竞态验收。
+
+### 2026-12-03 | #196 交付与 #197 revision 更新
+
+#196 已按授权提交并推送至 `dev@9d6027f00b5ed779cb75077677555e49baa6c1ce`；
+[CI 47098188552](https://github.com/lyty1997/Narrative-Maestro/actions/runs/47098188552) 四项作业全部成功。
+[验收评论](https://github.com/lyty1997/Narrative-Maestro/issues/196#issuecomment-7377089849) 已回读，Issue 已以
+completed 关闭，#176 索引已同步。
+
+#197 新增 `PATCH /api/v1/outlines/{outline_id}`、活动节点查询及字段级 revision CAS。可写字段限定为
+title/body/metadata/order_index；先校验 expected revision，stale 统一返回 `outline.revision_conflict + current`，
+等值或只带 revision 的请求保留原时间戳、revision 和事件数。实际变化只推进一次 revision，并在同事务写入一条
+不含正文的 `outline.node_updated`；同级排序冲突使用既有 409。更新前保持项目共享锁，防止项目软删期间写入。
+
+对抗复核发现两处同源深度限制：已存历史 metadata 可深于当前写入上限，原生 JSON 序列化使成功或冲突 current
+响应溢出；共享 `canonicalJson` 递归比较使用户连修复该历史值也会触发 `RangeError`。现将相关响应序列化与共享
+规范化均改为迭代，真实 PG 的 2,500 层历史值可更新；HTTP 成功与冲突响应覆盖 12,000 层。规范化保留旧有限深度
+行为，并以已有 create 意图 hash golden 和固定种子 1,000 组输入对照旧算法，避免改变既有幂等身份。
+
+真实 PG/API 测试覆盖逐字段/组合更新、metadata 特殊键及等值、stale current、非法字段、跨租户、排序冲突、
+双请求 CAS barrier 和事件失败回滚。临时去掉 revision 条件、跳过 stale 检查、恢复旧递归比较、跳过事件写入、
+恢复原生成功或冲突序列化，六项测试分别在预期断言失败；还原后逐文件 SHA-256 一致。两轮为主执行者自审，
+不是独立第三方审查；本段是交接摘要，不表示主动触发了平台上下文压缩。
+
+`LLM_DEEPSEEK_SMOKE=0 pnpm verify`：1,474 通过、1 项可选外部模型测试跳过；隔离 PostgreSQL + Valkey 的
+`pnpm test:db`：325 通过、9 项真实 Gitea 测试因未配置独立服务跳过；API/Web 构建通过。补充认证和 CSRF 反例后，
+23 项真实 PG 定向测试、typecheck 与相关 lint 再次通过。未调用真实模型或使用现有开发数据库；临时服务已清理。
+#198 继续使用同一节点仓储、wire mapper 和项目先于节点的锁顺序，#199 独立验证 child-create 与 parent-delete
+的两个持锁顺序。

@@ -19,9 +19,20 @@ export interface OutlineInsert {
   readonly metadata: Readonly<Record<string, unknown>>;
 }
 
+export interface OutlineRevisionPatch {
+  readonly outlineId: OutlineId;
+  readonly expectedRevision: number;
+  readonly title?: string;
+  readonly body?: string;
+  readonly metadata?: Readonly<Record<string, unknown>>;
+  readonly orderIndex?: number;
+}
+
 export interface OutlineRepository {
   listActiveByProject(projectId: ProjectId): Promise<readonly OutlineRecord[]>;
+  findActiveById(outlineId: OutlineId): Promise<OutlineRecord | null>;
   lockActiveById(outlineId: OutlineId): Promise<OutlineRecord | null>;
   findLastSibling(projectId: ProjectId, parentId: OutlineId | null): Promise<OutlineRecord | null>;
   insertOutline(input: Readonly<OutlineInsert>): Promise<OutlineRecord>;
+  updateOutline(input: Readonly<OutlineRevisionPatch>): Promise<OutlineRecord | null>;
 }

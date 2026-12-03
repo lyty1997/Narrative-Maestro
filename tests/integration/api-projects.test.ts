@@ -36,7 +36,7 @@ import type {
   TenantRecord,
   UserRecord
 } from "@narrative-maestro/core";
-import { OutlineTreeResponseSchema } from "@narrative-maestro/shared";
+import { OutlineNodeResourceSchema, OutlineTreeResponseSchema } from "@narrative-maestro/shared";
 
 import { createApp } from "../../apps/api/src/app.ts";
 import { createUnexpectedOutlineService } from "../helpers/outline-service.ts";
@@ -342,6 +342,70 @@ describe("#195 Outline 读取 API", () => {
     expect(count).toBe(2500);
     expect(parsed.nodes[0]?.metadata).toEqual({ ["__proto__"]: { title: "特殊键" } });
   }, 20000);
+});
+
+describe("#197 Outline 更新 API", () => {
+  it("历史深层 metadata 可在成功和 revision 冲突响应中完整返回", async () => {
+    let nested: unknown = "叶子";
+    for (let index = 0; index < 12000; index += 1) nested = { nested };
+    const metadata = { nested };
+    const record: OutlineRecord = {
+      id: RULE_ID,
+      tenantId: fakeTenant.id,
+      projectId: PROJECT_ID,
+      parentId: null,
+      orderIndex: 0,
+      nodeType: "act",
+      title: "节点",
+      body: "",
+      metadata,
+      revision: 1,
+      deletedAt: null,
+      createdAt: TS,
+      updatedAt: TS
+    };
+    const current = {
+      id: record.id,
+      project_id: record.projectId,
+      parent_id: null,
+      order_index: 0,
+      node_type: "act",
+      title: "节点",
+      body: "",
+      metadata,
+      revision: 1
+    };
+    const app = buildApp({ outline: { patchOutline: () => Promise.resolve(record) } });
+    const success = await app.request(`/api/v1/outlines/${RULE_ID}`, {
+      method: "PATCH",
+      headers: writeHeaders(),
+      body: JSON.stringify({ revision: 1 })
+    });
+    expect(success.status).toBe(200);
+    const successBody = (await success.json()) as { data: unknown };
+    const successfulNode = OutlineNodeResourceSchema.parse(successBody.data);
+    const conflictApp = buildApp({
+      outline: {
+        patchOutline: () =>
+          Promise.reject(
+            new ConflictDomainError("outline.revision_conflict", current, { params: { outline_id: RULE_ID } })
+          )
+      }
+    });
+    const conflict = await conflictApp.request(`/api/v1/outlines/${RULE_ID}`, {
+      method: "PATCH",
+      headers: writeHeaders(),
+      body: JSON.stringify({ revision: 1 })
+    });
+    expect(conflict.status).toBe(409);
+    const conflictBody = (await conflict.json()) as { current: unknown };
+    const currentNode = OutlineNodeResourceSchema.parse(conflictBody.current);
+    for (const metadataValue of [successfulNode.metadata, currentNode.metadata]) {
+      let value: unknown = metadataValue["nested"];
+      for (let index = 0; index < 12000; index += 1) value = Reflect.get(Object(value), "nested");
+      expect(value).toBe("叶子");
+    }
+  });
 });
 
 describe("A.08 业务路由", () => {

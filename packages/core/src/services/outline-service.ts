@@ -12,10 +12,11 @@ import type {
   WithIdempotentUnitOfWork,
   WithTenantTransaction
 } from "../db/transaction.ts";
-import type { CreateOutlineCommand } from "../domain/commands.ts";
+import type { CreateOutlineCommand, PatchOutlineCommand } from "../domain/commands.ts";
 import type { OutlineRecord } from "../domain/records.ts";
-import { DomainError } from "../errors.ts";
+import { ConflictDomainError, DomainError } from "../errors.ts";
 import { translateRepositoryConflict } from "./conflict-translation.ts";
+import { jsonValuesEqual } from "./json-semantics.ts";
 import { computeRequestHash } from "./request-hash.ts";
 
 const MAX_ORDER_INDEX = 1_000_000;
@@ -98,6 +99,49 @@ export interface OutlineService {
     command: CreateOutlineCommand,
     opts: CommandContext
   ): Promise<IdempotentOutcome<OutlineRecord>>;
+  patchOutline(
+    ctx: TenantContext,
+    requestContext: RequestContext,
+    command: PatchOutlineCommand
+  ): Promise<OutlineRecord>;
+}
+
+function changedFields(
+  current: OutlineRecord,
+  command: PatchOutlineCommand
+): {
+  readonly patch: {
+    title?: string;
+    body?: string;
+    metadata?: Readonly<Record<string, unknown>>;
+    orderIndex?: number;
+  };
+  readonly names: readonly string[];
+} {
+  const patch: {
+    title?: string;
+    body?: string;
+    metadata?: Readonly<Record<string, unknown>>;
+    orderIndex?: number;
+  } = {};
+  const names: string[] = [];
+  if (command.title !== undefined && command.title !== current.title) {
+    patch.title = command.title;
+    names.push("title");
+  }
+  if (command.body !== undefined && command.body !== current.body) {
+    patch.body = command.body;
+    names.push("body");
+  }
+  if (command.metadata !== undefined && !jsonValuesEqual(command.metadata, current.metadata)) {
+    patch.metadata = command.metadata;
+    names.push("metadata");
+  }
+  if (command.orderIndex !== undefined && command.orderIndex !== current.orderIndex) {
+    patch.orderIndex = command.orderIndex;
+    names.push("order_index");
+  }
+  return { patch, names };
 }
 
 export function createOutlineService(deps: {
@@ -209,6 +253,78 @@ export function createOutlineService(deps: {
           return outline;
         }
       );
+    },
+    patchOutline(ctx, requestContext, command) {
+      const intent: PatchOutlineCommand = {
+        ...command,
+        outlineId: command.outlineId.toLowerCase(),
+        ...(command.metadata === undefined ? {} : { metadata: structuredClone(command.metadata) })
+      };
+      const notFound = (): DomainError =>
+        new DomainError("outline.not_found", { params: { outline_id: intent.outlineId } });
+      const conflict = (current: OutlineRecord): ConflictDomainError<"outline.revision_conflict"> =>
+        new ConflictDomainError("outline.revision_conflict", deps.toOutlineSnapshot(current), {
+          params: {
+            outline_id: intent.outlineId,
+            expected_revision: intent.revision,
+            actual_revision: current.revision
+          }
+        });
+      return deps.withTenantTransaction(ctx, async (tx) => {
+        const initial = await tx.outlines.findActiveById(intent.outlineId);
+        if (initial === null) throw notFound();
+        const project = await tx.projects.lockActiveProjectById(initial.projectId, "share");
+        if (project === null) throw notFound();
+        const current = await tx.outlines.findActiveById(intent.outlineId);
+        if (
+          current?.projectId.toLowerCase() !== project.id.toLowerCase() ||
+          current.tenantId.toLowerCase() !== ctx.tenantId.toLowerCase()
+        )
+          throw notFound();
+        if (current.revision !== intent.revision) throw conflict(current);
+        const changes = changedFields(current, intent);
+        if (changes.names.length === 0) return current;
+
+        let updated: OutlineRecord | null;
+        try {
+          updated = await tx.outlines.updateOutline({
+            outlineId: intent.outlineId,
+            expectedRevision: intent.revision,
+            ...changes.patch
+          });
+        } catch (err) {
+          translateRepositoryConflict(err, "outline.order_conflict", "outline.order_conflict", {
+            outline_id: intent.outlineId,
+            project_id: current.projectId,
+            parent_id: current.parentId,
+            order_index: intent.orderIndex ?? current.orderIndex
+          });
+          throw err;
+        }
+        if (updated === null) {
+          const latest = await tx.outlines.findActiveById(intent.outlineId);
+          if (latest === null) throw notFound();
+          if (latest.revision !== intent.revision) throw conflict(latest);
+          if (changedFields(latest, intent).names.length === 0) return latest;
+          throw new Error("Outline CAS 未更新且当前 revision 仍匹配");
+        }
+        await tx.eventStore.append({
+          tenantId: ctx.tenantId,
+          projectId: updated.projectId,
+          kind: "outline.node_updated",
+          actorType: "user",
+          actorId: ctx.userId,
+          entityRef: { kind: "outline", id: updated.id },
+          payload: {
+            outline_id: updated.id,
+            before_revision: current.revision,
+            after_revision: updated.revision,
+            fields_changed: changes.names
+          },
+          traceId: requestContext.traceId
+        });
+        return updated;
+      });
     }
   };
 }

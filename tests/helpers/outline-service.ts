@@ -8,5 +8,5 @@ import type { OutlineService } from "@narrative-maestro/core";
 
 export function createUnexpectedOutlineService(): OutlineService {
   const unexpected = (): Promise<never> => Promise.reject(new Error("当前测试不应调用 OutlineService"));
-  return { getTree: unexpected, createOutline: unexpected };
+  return { getTree: unexpected, createOutline: unexpected, patchOutline: unexpected };
 }
