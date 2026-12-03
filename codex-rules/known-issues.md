@@ -103,6 +103,7 @@ GitHub：https://github.com/lyty1997
 | CH-03  | publish / revert、自愈、`reused=true`、`change_size=0`       | 幂等复用时真实 delta 不可从已推进 HEAD 还原，`change_size` 记 `null`，不伪装成 0。                                              |
 | GIT-02 | publish / revert、HEAD 双读、`previousContentLength`         | 同一 `(resource, ref)` 快照只读一次；由先读端把长度等副产物带出复用。                                                           |
 | GIT-03 | Gitea commits、`MAX_RESPONSE_ITEMS`、limit > 50、分页 offset | 端口 `limit` 是逻辑上限；适配器用固定物理页宽翻页后裁剪，禁止只发一页或在后续页改变 `limit`。                                   |
+| GIT-04 | 版本列表、同毫秒、SHA 次序、Git 历史锚点、空 message | PG 同毫秒的 SHA 排序不保证与 Git 因果顺序一致；窗口未命中的本页 SHA 须限并发精确补查，不能只从页首向旧历史读取。 |
 | CH-04  | publish / revert、去重、守卫、UoW options                    | 只抽逐值相同的守卫 / 编排骨架；清草稿、锁、事件等分叉业务体保持显式，避免配置化掩埋差异。                                       |
 | CH-05  | `REVISING/done`、`draft_substate`、Writer invalid_transition | 章节状态机以 `(status, draft_substate, git_ref)` 复合状态做单行 CAS；进入 Writer 待命态时原子归一化子状态，禁止用 status-only 更新遗留旧子状态。                 |
 | UOW-01 | `externalEffect`、tx2 final、孤儿 Gitea repo、补偿           | 跨存储 create：仅 `final && effectRan && compensator` 时 best-effort 补偿；retryable 留副作用给重试复用，补偿错误不得覆盖原错。 |

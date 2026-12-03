@@ -31,7 +31,7 @@ import {
 // listVersions 列表项：PG 版本行（source/author/sha/created_at 权威）+ 该 commit 的 message（Gitea 取，D5）。
 export interface ChapterVersionListItem {
   version: ChapterVersionRecord;
-  commitMessage: string; // Gitea commit message；映射窗口外的孤儿（M1≈0）回退空串（§5.1-2）
+  commitMessage: string; // Gitea commit message；按 SHA 补查仍未命中时回退空串（§5.1-2）。
 }
 
 // getVersion 结果：版本元数据（PG 行）+ 正文（Gitea getFile by sha）+ message。
@@ -82,6 +82,8 @@ export interface ChapterVersionReadMethods {
   ): Promise<ChapterVersionDiff>;
 }
 
+const VERSION_MESSAGE_LOOKUP_CONCURRENCY = 4;
+
 export function createChapterVersionReadMethods(
   deps: Readonly<ChapterVersionReadDeps>
 ): ChapterVersionReadMethods {
@@ -99,7 +101,7 @@ export function createChapterVersionReadMethods(
       if (read.page.items.length === 0) {
         return { items: [], nextCursor: read.page.nextCursor };
       }
-      // ③ 事务外取 message：以本页最新 sha 为历史起点拉 commit（深页也正确），建 sha→message 映射回填。
+      // ③ 事务外以页首 SHA 为历史锚点；同毫秒排序或孤儿可能让其他版本落在历史窗口外。
       const filePath = buildChapterFilePath(read.chapterNumber);
       // items 非空（②已判），?. ?? 仅为 noUncheckedIndexedAccess 类型收窄；回退值实际不可达。
       const firstSha = read.page.items[0]?.gitRef ?? PUBLISH_BRANCH;
@@ -110,9 +112,33 @@ export function createChapterVersionReadMethods(
         })
       );
       const messageBySha = new Map(commits.map((commit) => [commit.sha, commit.message]));
+      const missing = [...new Set(read.page.items.map((version) => version.gitRef))].filter(
+        (sha) => !messageBySha.has(sha)
+      );
+      for (let index = 0; index < missing.length; index += VERSION_MESSAGE_LOOKUP_CONCURRENCY) {
+        const batch = missing.slice(index, index + VERSION_MESSAGE_LOOKUP_CONCURRENCY);
+        // 一批内即使有请求失败也先等待其余请求结算，避免响应结束后遗留后台 I/O。
+        const results = await Promise.allSettled(
+          batch.map((sha) =>
+            callGitea("listVersions message lookup", () =>
+              deps.gitHistoryReader.listCommits(read.gitRepoPath, filePath, { ref: sha, limit: 1 })
+            )
+          )
+        );
+        for (const [offset, result] of results.entries()) {
+          if (result.status === "rejected") {
+            const error: unknown = result.reason;
+            throw error;
+          }
+          const sha = batch[offset];
+          if (sha === undefined) throw new Error("版本消息补查结果缺少对应 SHA");
+          const exact = result.value.find((commit) => commit.sha === sha);
+          if (exact !== undefined) messageBySha.set(sha, exact.message);
+        }
+      }
       const items = read.page.items.map((version) => ({
         version,
-        // 落映射窗口外的孤儿（M1≈0）→ 空串，权威 message 仍可由 GET /versions/{sha} 自纠（§5.1-2）。
+        // 不存在或不匹配的 ref 保留既有空串回退，不把其他 commit 的消息归给本版本。
         commitMessage: messageBySha.get(version.gitRef) ?? ""
       }));
       return { items, nextCursor: read.page.nextCursor };

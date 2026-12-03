@@ -1769,20 +1769,27 @@ describe("A.08 ChapterService 真 PG", () => {
     const sha1 = await publishContent(ctx, chapterId, "正文 v1", "[author] edit: m1");
     const sha2 = await publishContent(ctx, chapterId, "正文 v2", "[author] edit: m2");
     const sha3 = await publishContent(ctx, chapterId, "正文 v3", "[author] edit: m3");
+    const messages = new Map([
+      [sha1, "[author] edit: m1"],
+      [sha2, "[author] edit: m2"],
+      [sha3, "[author] edit: m3"]
+    ]);
+    const authoritative = await withTenantTransaction(ctx, (db) =>
+      db.chapterVersions.listVersions(chapterId, { limit: 50 })
+    );
+    const expectedRefs = authoritative.items.map((item) => item.gitRef);
+    expect(expectedRefs).toHaveLength(3);
+    expect(new Set(expectedRefs)).toEqual(new Set(messages.keys()));
 
     const all = await service.listVersions(ctx, chapterId, { limit: 50 });
-    // 倒序：最新（v3）在前；message 由 Gitea 按 sha 拼装（D5）。
-    expect(all.items.map((i) => i.version.gitRef)).toEqual([sha3, sha2, sha1]);
-    expect(all.items.map((i) => i.commitMessage)).toEqual([
-      "[author] edit: m3",
-      "[author] edit: m2",
-      "[author] edit: m1"
-    ]);
+    // 同毫秒版本按 SHA 而非插入顺序排列；消息仍须按 SHA 精确回填。
+    expect(all.items.map((i) => i.version.gitRef)).toEqual(expectedRefs);
+    expect(all.items.map((i) => i.commitMessage)).toEqual(expectedRefs.map((sha) => messages.get(sha)));
     expect(all.items.every((i) => i.version.source === "author")).toBe(true);
 
-    // 游标分页：每页 2 条 → 第一页 [v3,v2] + nextCursor，第二页 [v1]。
+    // 游标分页须与 PG 权威顺序一致，包括同毫秒的 SHA 次级排序。
     const page1 = await service.listVersions(ctx, chapterId, { limit: 2 });
-    expect(page1.items.map((i) => i.version.gitRef)).toEqual([sha3, sha2]);
+    expect(page1.items.map((i) => i.version.gitRef)).toEqual(expectedRefs.slice(0, 2));
     expect(page1.nextCursor).not.toBeNull();
     const cursor = page1.nextCursor;
     if (cursor === null) throw new Error("应有 nextCursor");
@@ -1790,11 +1797,13 @@ describe("A.08 ChapterService 真 PG", () => {
       v: 1,
       sort: "created_at_desc",
       created_at: page1.items[1]?.version.createdAt.toISOString(),
-      sha: sha2
+      sha: expectedRefs[1]
     });
     const page2 = await service.listVersions(ctx, chapterId, { limit: 2, cursor });
-    expect(page2.items.map((i) => i.version.gitRef)).toEqual([sha1]);
-    expect(page2.items[0]?.commitMessage).toBe("[author] edit: m1");
+    expect(page2.items.map((i) => i.version.gitRef)).toEqual(expectedRefs.slice(2));
+    expect(page2.items.map((i) => i.commitMessage)).toEqual(
+      expectedRefs.slice(2).map((sha) => messages.get(sha))
+    );
   });
 
   it("#87 listVersions：50 个登记版本夹 1 个孤儿时，逻辑 60 窗口仍补全所有 message", async () => {
@@ -1845,14 +1854,64 @@ describe("A.08 ChapterService 真 PG", () => {
       await appendCommit(index, true);
     }
     await appendCommit(0, false); // 夹在第 49 与第 50 个登记版本之间，占用一格历史窗口。
-    const newestRegisteredSha = await appendCommit(50, true);
+    await appendCommit(50, true);
 
     const page = await service.listVersions(ctx, chapterId, { limit: 50 });
     expect(page.items).toHaveLength(50);
-    expect(page.items[0]?.version.gitRef).toBe(newestRegisteredSha);
+    expect(new Set(page.items.map((item) => item.version.gitRef))).toEqual(new Set(expectedMessages.keys()));
     for (const item of page.items) {
       expect(item.commitMessage).toBe(expectedMessages.get(item.version.gitRef));
     }
+  });
+
+  it("同事务版本按 SHA 逆于 Git 历史时，消息仍按各自 SHA 补全", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const created = await service.createChapter(
+      ctx,
+      mkReq(),
+      mkCmd(projectId, 1, "第一章"),
+      mkOpts("chapter.create")
+    );
+    if (created.replayed) throw new Error("应首次执行");
+    const chapterId = created.result.id;
+    const older = "f".repeat(64);
+    const newer = "0".repeat(64);
+    await withTenantTransaction(ctx, async (db) => {
+      for (const gitRef of [older, newer]) {
+        await db.chapterVersions.insertVersion({
+          id: createUuidV7(),
+          tenantId: ctx.tenantId,
+          projectId,
+          chapterId,
+          gitRef,
+          source: "author",
+          note: null,
+          createdByUserId: ctx.userId
+        });
+      }
+    });
+    const history = [
+      { sha: newer, message: "新版本" },
+      { sha: older, message: "旧版本" }
+    ];
+    const reader: GitHistoryReader = {
+      listCommits: (_repo, _path, query) => {
+        const start = history.findIndex((item) => item.sha === query.ref);
+        return Promise.resolve(start < 0 ? [] : history.slice(start, start + query.limit));
+      }
+    };
+    const tieService = createTestChapterService(
+      fakeGit.port,
+      testConflictCurrent,
+      withIdempotentUnitOfWork,
+      withTenantTransaction,
+      reader
+    );
+    const page = await tieService.listVersions(ctx, chapterId, { limit: 50 });
+    expect(page.items.map((item) => item.version.gitRef)).toEqual([older, newer]);
+    expect(page.items[0]?.version.createdAt).toEqual(page.items[1]?.version.createdAt);
+    expect(page.items.map((item) => item.commitMessage)).toEqual(["旧版本", "新版本"]);
   });
 
   it("listVersions：无版本 → 空列表，且不调 Gitea（listCommits 零调用）", async () => {

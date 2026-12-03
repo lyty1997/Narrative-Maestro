@@ -23,8 +23,7 @@ import type { CommitAuthor, CommitFileResult, GitContentStore } from "./git-cont
 // publish 目标分支（M1 仅 main，git-governance §2）。
 export const PUBLISH_BRANCH = "main";
 
-// listVersions 取 message 时 Gitea commit 拉取的孤儿缓冲（§5.1-2）：以本页最新 sha 为起点多拉几条，
-// 容忍 §3.5-④ 残留的未登记孤儿 commit（M1≈0）夹在本页 sha 之间挤占窗口。落映射窗口外的 sha → message 回退空串。
+// listVersions 首次取 message 时多拉几条，容忍未登记 commit 挤占历史窗口；未命中的版本另按 SHA 补查（§5.1-2）。
 export const VERSION_MESSAGE_FETCH_BUFFER = 10;
 
 // publish / revert 的 domain 结果（两者出参同形 → 共用同一份 toChapterVersionSnapshot 注入）：
