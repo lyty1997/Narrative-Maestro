@@ -6020,3 +6020,23 @@ shared；统一 API 响应与幂等 JSONB 持久化先保留原生 JSON 行为�
 `LLM_DEEPSEEK_SMOKE=0 pnpm verify`：1,476 通过、1 项可选外部模型测试跳过；隔离 PostgreSQL + Valkey 的
 `pnpm test:db`：336 通过、9 项真实 Gitea 测试因未配置独立服务跳过；API/Web 构建通过。未调用真实模型或使用
 现有开发数据库；临时服务已清理。#199 仍须强制验证 child-create 与 parent-delete 两种持锁顺序及删除任一侧锁的反例。
+
+### 2026-12-03 | #198 交付与 #199 跨命令竞态
+
+#198 已按授权提交并推送至 `dev@a345d0cf4a6083869954a318a19d7cc323269d25`；
+[CI 47106623362](https://github.com/lyty1997/Narrative-Maestro/actions/runs/47106623362) 四项作业全部成功。
+[验收评论](https://github.com/lyty1997/Narrative-Maestro/issues/198#issuecomment-7378546677) 已回读，Issue 已以
+completed 关闭，#176 索引已同步。
+
+#199 在真实 PostgreSQL 上用事务 barrier 强制两种持锁顺序，各重复三轮，并通过 `pg_stat_activity` 确认第二个
+请求确实等待 Outline 的 `FOR UPDATE` 行锁。create 先持锁并提交时，delete 返回 `outline.has_children`；delete
+先持锁并提交时，create 返回 `outline.not_found`。两侧分别断言最终行、事件、成功或失败的幂等快照，并查询不存在
+active child 指向 deleted parent。源码锁顺序符合已确认契约，本项无需修改生产协议。
+
+依次临时去掉 create 锁、去掉 delete 锁、将 child 检查提前到持锁前，三项 mutation 均被定向测试捕获；最后一种
+反例中 delete 错误返回 200。源码还原后 SHA-256 一致。两轮为主执行者自审，不是独立第三方审查；本段为交接摘要，
+不表示主动触发了平台上下文压缩。
+
+`LLM_DEEPSEEK_SMOKE=0 pnpm verify`：1,476 通过、1 项可选外部模型测试跳过；隔离 PostgreSQL + Valkey 的
+`pnpm test:db`：338 通过、9 项真实 Gitea 测试因未配置独立服务跳过。未调用真实模型或使用现有开发数据库。
+下一步完成 #199 的 dev CI 和关闭证据，再执行 #176 的完整生命周期集成验收及依赖图回读。

@@ -280,6 +280,7 @@ function makeBarrier(): { arrive: () => Promise<void>; readonly count: () => num
 function instrumentTransactions(hooks: {
   readonly beforeProjectLock?: () => Promise<void>;
   readonly beforeParentLock?: () => Promise<void>;
+  readonly afterParentLock?: () => Promise<void>;
   readonly beforeUpdate?: () => Promise<void>;
   readonly failEvent?: boolean;
   readonly failSuccessWrite?: boolean;
@@ -305,7 +306,9 @@ function instrumentTransactions(hooks: {
           findActiveById: (id) => tx.outlines.findActiveById(id),
           async lockActiveById(id) {
             await hooks.beforeParentLock?.();
-            return tx.outlines.lockActiveById(id);
+            const record = await tx.outlines.lockActiveById(id);
+            await hooks.afterParentLock?.();
+            return record;
           },
           findLastSibling: (id, parent) => tx.outlines.findLastSibling(id, parent),
           hasActiveChildren: (id) => tx.outlines.hasActiveChildren(id),
@@ -1491,5 +1494,145 @@ describe("#198 Outline 叶子删除真实 PG 与 HTTP", () => {
     let value: unknown = deepRows[0]?.response_body;
     for (let index = 0; index < 5000; index += 1) value = Reflect.get(Object(value), "nested");
     expect(value).toBe(7);
+  });
+});
+
+describe("#199 child-create 与 parent-delete 真实锁交错", () => {
+  async function runSchedule(first: "create" | "delete"): Promise<void> {
+    const fixture = await seedProject();
+    const parent = await seedNode(fixture, null, 0, "父节点");
+    const createKey = newKey();
+    const deleteKey = `outline.delete:${createUuidV7()}`;
+    let acquired: () => void = () => undefined;
+    let release: () => void = () => undefined;
+    const entered = new Promise<void>((resolve) => {
+      acquired = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const holdingApp = makeApp(
+      fixture.ctx,
+      createService(
+        instrumentTransactions({
+          afterParentLock: async () => {
+            acquired();
+            await gate;
+          }
+        })
+      )
+    );
+    const waitingApp = makeApp(fixture.ctx);
+    const createBody = { parent_id: parent, node_type: "scene", title: "并发子节点" };
+    const holder =
+      first === "create"
+        ? postNode(holdingApp, fixture.projectId, createKey, createBody)
+        : deleteNode(holdingApp, parent, deleteKey, 1);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => {
+        resolve(false);
+      }, 3000);
+    });
+    const ready = await Promise.race([entered.then(() => true), holder.then(() => false), timeout]);
+    clearTimeout(timer);
+    let waiter: Promise<Response> | undefined;
+    let waited = false;
+    try {
+      if (ready) {
+        waiter =
+          first === "create"
+            ? deleteNode(waitingApp, parent, deleteKey, 1)
+            : postNode(waitingApp, fixture.projectId, createKey, createBody);
+        for (let attempt = 0; attempt < 100; attempt += 1) {
+          const waiting = await client.app<{ count: number }[]>`
+            select count(*)::int as count from pg_stat_activity
+            where usename = current_user and wait_event_type = 'Lock'
+              and lower(query) like '%from "outlines"%' and lower(query) like '%for update%'
+          `;
+          if ((waiting[0]?.count ?? 0) > 0) {
+            waited = true;
+            break;
+          }
+          await new Promise<void>((resolve) => setTimeout(resolve, 20));
+        }
+      }
+    } finally {
+      release();
+    }
+    const firstResponse = await holder;
+    const secondResponse = waiter === undefined ? undefined : await waiter;
+    expect(ready).toBe(true);
+    expect(waited).toBe(true);
+    if (secondResponse === undefined) throw new Error("缺少并发等待请求");
+    const createResponse = first === "create" ? firstResponse : secondResponse;
+    const deleteResponse = first === "delete" ? firstResponse : secondResponse;
+    const rows = await client.system<
+      { id: string; parent_id: string | null; revision: number; deleted: boolean }[]
+    >`
+      select id, parent_id, revision, deleted_at is not null as deleted from outlines where project_id = ${fixture.projectId}
+    `;
+    const events = await client.system<{ kind: string; entity_ref: unknown }[]>`
+      select kind, entity_ref from event_store where project_id = ${fixture.projectId}
+    `;
+    const records = await client.system<
+      { idempotency_key: string; status: string; error_code: string | null; response_body: unknown }[]
+    >`
+      select idempotency_key, status, error_code, response_body from idempotency_keys
+      where tenant_id = ${fixture.ctx.tenantId} and idempotency_key in (${createKey}, ${deleteKey})
+    `;
+    expect(records).toHaveLength(2);
+    const createRecord = records.find((record) => record.idempotency_key === createKey);
+    const deleteRecord = records.find((record) => record.idempotency_key === deleteKey);
+    if (first === "create") {
+      const child = await createdNode(createResponse);
+      expect(deleteResponse.status).toBe(409);
+      expect(await deleteResponse.json()).toMatchObject({ error_code: "outline.has_children" });
+      expect(rows.find((row) => row.id === parent)).toMatchObject({ revision: 1, deleted: false });
+      expect(rows.find((row) => row.id === child.id)).toMatchObject({
+        parent_id: parent,
+        revision: 1,
+        deleted: false
+      });
+      expect(events).toEqual([
+        { kind: "outline.node_created", entity_ref: { kind: "outline", id: child.id } }
+      ]);
+      expect(createRecord).toMatchObject({
+        status: "succeeded",
+        error_code: null,
+        response_body: { id: child.id }
+      });
+      expect(deleteRecord).toMatchObject({ status: "failed_final", error_code: "outline.has_children" });
+    } else {
+      expect(deleteResponse.status).toBe(200);
+      expect((await deleteResponse.json()) as { data: unknown }).toMatchObject({
+        data: { deleted: true, outline_id: parent, revision: 2 }
+      });
+      expect(createResponse.status).toBe(404);
+      expect(await createResponse.json()).toMatchObject({ error_code: "outline.not_found" });
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ id: parent, revision: 2, deleted: true });
+      expect(events).toEqual([{ kind: "outline.node_deleted", entity_ref: { kind: "outline", id: parent } }]);
+      expect(deleteRecord).toMatchObject({
+        status: "succeeded",
+        error_code: null,
+        response_body: { outline_id: parent, revision: 2 }
+      });
+      expect(createRecord).toMatchObject({ status: "failed_final", error_code: "outline.not_found" });
+    }
+    const damaged = await client.system<{ count: number }[]>`
+      select count(*)::int as count from outlines child join outlines parent
+        on parent.id = child.parent_id and parent.tenant_id = child.tenant_id and parent.project_id = child.project_id
+      where child.project_id = ${fixture.projectId} and child.deleted_at is null and parent.deleted_at is not null
+    `;
+    expect(damaged[0]?.count).toBe(0);
+  }
+
+  it("create 先持锁并提交时 delete 返回 has_children，重复三轮", async () => {
+    for (let attempt = 0; attempt < 3; attempt += 1) await runSchedule("create");
+  });
+
+  it("delete 先持锁并提交时 create 返回 not_found，重复三轮", async () => {
+    for (let attempt = 0; attempt < 3; attempt += 1) await runSchedule("delete");
   });
 });
