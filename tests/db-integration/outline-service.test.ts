@@ -1636,3 +1636,117 @@ describe("#199 child-create 与 parent-delete 真实锁交错", () => {
     for (let attempt = 0; attempt < 3; attempt += 1) await runSchedule("delete");
   });
 });
+
+describe("#176 Outline 真实 PostgreSQL 纵切验收", () => {
+  it("空树经创建、读取、更新、冲突与叶子删除重放形成完整闭环", async () => {
+    const fixture = await seedProject();
+    const app = makeApp(fixture.ctx);
+    const treeUrl = `/api/v1/projects/${fixture.projectId}/outline`;
+    const empty = await app.request(treeUrl, { headers });
+    expect(empty.status).toBe(200);
+    expect(await empty.json()).toMatchObject({ data: { project_id: fixture.projectId, nodes: [] } });
+
+    const rootKey = newKey();
+    const childKey = newKey();
+    const root = await createdNode(
+      await postNode(app, fixture.projectId, rootKey, {
+        node_type: "act",
+        title: "第一幕"
+      })
+    );
+    const child = await createdNode(
+      await postNode(app, fixture.projectId, childKey, {
+        parent_id: root.id,
+        node_type: "scene",
+        title: "第一场"
+      })
+    );
+    const loaded = await app.request(treeUrl, { headers });
+    expect(loaded.status).toBe(200);
+    const loadedBody = (await loaded.json()) as { data: unknown };
+    expect(OutlineTreeResponseSchema.parse(loadedBody.data).nodes).toMatchObject([
+      { id: root.id, revision: 1, children: [{ id: child.id, revision: 1, title: "第一场" }] }
+    ]);
+
+    const updated = await patchNode(app, child.id, { revision: 1, title: "修改后的场景" });
+    expect(updated.status).toBe(200);
+    const updatedBody = (await updated.json()) as { data: unknown };
+    expect(OutlineNodeResourceSchema.parse(updatedBody.data)).toMatchObject({
+      id: child.id,
+      title: "修改后的场景",
+      revision: 2
+    });
+    const noOp = await patchNode(app, child.id, { revision: 2, title: "修改后的场景" });
+    expect(noOp.status).toBe(200);
+    const noOpBody = (await noOp.json()) as { data: unknown };
+    expect(OutlineNodeResourceSchema.parse(noOpBody.data).revision).toBe(2);
+    const stale = await patchNode(app, child.id, { revision: 1, title: "过期的写入" });
+    expect(stale.status).toBe(409);
+    expect(OutlineErrorResponseSchema.parse(await stale.json())).toMatchObject({
+      error_code: "outline.revision_conflict",
+      current: { id: child.id, revision: 2, title: "修改后的场景" }
+    });
+    expect(await eventCount(fixture)).toBe(3);
+
+    const parentDeleteKey = `outline.delete:${createUuidV7()}`;
+    const blocked = await deleteNode(app, root.id, parentDeleteKey, 1);
+    expect(blocked.status).toBe(409);
+    expect(await blocked.json()).toMatchObject({ error_code: "outline.has_children" });
+    const deleteKey = `outline.delete:${createUuidV7()}`;
+    const deleted = await deleteNode(app, child.id, deleteKey, 2);
+    expect(deleted.status).toBe(200);
+    const deleteBody = (await deleted.json()) as { data: unknown };
+    const snapshot = OutlineDeleteResponseSchema.parse(deleteBody.data);
+    expect(snapshot).toEqual({ deleted: true, outline_id: child.id, revision: 3 });
+    const replay = await deleteNode(app, child.id, deleteKey, 2);
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toMatchObject({ data: snapshot });
+    const finalRead = await app.request(treeUrl, { headers });
+    expect(finalRead.status).toBe(200);
+    const finalBody = (await finalRead.json()) as { data: unknown };
+    expect(OutlineTreeResponseSchema.parse(finalBody.data).nodes).toMatchObject([
+      { id: root.id, revision: 1, children: [] }
+    ]);
+
+    const rows = await client.system<{ id: string; revision: number; deleted: boolean }[]>`
+      select id, revision, deleted_at is not null as deleted from outlines where project_id = ${fixture.projectId}
+    `;
+    expect(rows).toHaveLength(2);
+    expect(rows.find((row) => row.id === root.id)).toMatchObject({ revision: 1, deleted: false });
+    expect(rows.find((row) => row.id === child.id)).toMatchObject({ revision: 3, deleted: true });
+    const events = await client.system<
+      { kind: string; entity_ref: { id: string; kind: string }; stream_revision: number }[]
+    >`
+      select kind, entity_ref, stream_revision from event_store
+      where project_id = ${fixture.projectId} order by stream_revision
+    `;
+    expect(events).toHaveLength(4);
+    expect(events.filter((event) => event.entity_ref.id === root.id)).toEqual([
+      { kind: "outline.node_created", entity_ref: { kind: "outline", id: root.id }, stream_revision: 1 }
+    ]);
+    expect(events.filter((event) => event.entity_ref.id === child.id)).toEqual([
+      { kind: "outline.node_created", entity_ref: { kind: "outline", id: child.id }, stream_revision: 1 },
+      { kind: "outline.node_updated", entity_ref: { kind: "outline", id: child.id }, stream_revision: 2 },
+      { kind: "outline.node_deleted", entity_ref: { kind: "outline", id: child.id }, stream_revision: 3 }
+    ]);
+    const records = await client.system<
+      { idempotency_key: string; status: string; error_code: string | null }[]
+    >`
+      select idempotency_key, status, error_code from idempotency_keys where tenant_id = ${fixture.ctx.tenantId}
+    `;
+    expect(records).toHaveLength(4);
+    expect(records.find((record) => record.idempotency_key === rootKey)).toMatchObject({
+      status: "succeeded"
+    });
+    expect(records.find((record) => record.idempotency_key === childKey)).toMatchObject({
+      status: "succeeded"
+    });
+    expect(records.find((record) => record.idempotency_key === parentDeleteKey)).toMatchObject({
+      status: "failed_final",
+      error_code: "outline.has_children"
+    });
+    expect(records.find((record) => record.idempotency_key === deleteKey)).toMatchObject({
+      status: "succeeded"
+    });
+  });
+});

@@ -6040,3 +6040,20 @@ active child 指向 deleted parent。源码锁顺序符合已确认契约，本�
 `LLM_DEEPSEEK_SMOKE=0 pnpm verify`：1,476 通过、1 项可选外部模型测试跳过；隔离 PostgreSQL + Valkey 的
 `pnpm test:db`：338 通过、9 项真实 Gitea 测试因未配置独立服务跳过。未调用真实模型或使用现有开发数据库。
 下一步完成 #199 的 dev CI 和关闭证据，再执行 #176 的完整生命周期集成验收及依赖图回读。
+
+### 2026-12-03 | #199 交付与 #176 纵切验收
+
+#199 已提交并推送至 `dev@bc3d301b8ab8d8f6f6aaa1f9f7bb2cd5fcfe0577`；
+[CI 47108930405](https://github.com/lyty1997/Narrative-Maestro/actions/runs/47108930405) 四项作业全部成功，
+[验收评论](https://github.com/lyty1997/Narrative-Maestro/issues/199#issuecomment-7378908682) 与关闭状态已回读。
+#176 的七个直接子项均以 completed 关闭，tracker 子项索引已同步。
+
+父级真实 PostgreSQL 集成链通过 HTTP 依次执行空树、根/子创建、树读取、PATCH、等值 no-op、stale/current、
+有子节点删除拒绝、叶子删除及同 key 重放，并断言最终活动树、历史行、逐节点事件流和幂等快照。GitHub 原生
+parent/sub-issue、子项 DAG 和 #221–#225 的消费依赖均已回读；#172 无宽依赖。迁移 up / rollback / re-apply
+在上述 CI 的数据库作业中通过。逐叶工日重估仍按既有计划等待全轮任务树冻结。
+
+父级验收完成后，按用户指示保持 #176 开放，通知用户 review 和决定合并；不将 dev 合并到 main。
+
+最终本地验证：`LLM_DEEPSEEK_SMOKE=0 pnpm verify` 1,476 通过、1 项可选外部模型测试跳过；隔离 PostgreSQL +
+Valkey 的 `pnpm test:db` 339 通过、9 项真实 Gitea 测试因未配置独立服务跳过。未使用现有开发数据库或真实模型。
