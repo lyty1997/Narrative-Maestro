@@ -112,6 +112,7 @@ export type RuleListQueryResult = Pick<
   | "refetch"
 > & {
   readonly rules: readonly Readonly<RuleResource>[];
+  readonly readCurrentRules: () => readonly Readonly<RuleResource>[] | undefined;
   readonly loadMore: () => Promise<void>;
 };
 
@@ -158,6 +159,25 @@ export function useRuleList(projectId: string, filters: RuleQueryFilters = {}): 
       volume_id: scope.volumeId
     })
   );
+  const readCurrentRules = useCallback((): readonly Readonly<RuleResource>[] | undefined => {
+    if (isRetiredSessionQueryClient(client)) return undefined;
+    const state = client.getQueryState<InfiniteData<RuleListPage, string | null>>(
+      qk.rules(normalizedProjectId, { chapter_number: scope.chapterNumber, volume_id: scope.volumeId })
+    );
+    if (
+      state?.status !== "success" ||
+      state.fetchStatus !== "idle" ||
+      state.isInvalidated ||
+      state.error !== null ||
+      state.data === undefined
+    )
+      return undefined;
+    try {
+      return projectAuthoritativeRules(state.data, scope);
+    } catch {
+      return undefined;
+    }
+  }, [client, normalizedProjectId, scope]);
   useEffect(() => {
     const generation = lifecycle.current.generation + 1;
     lifecycle.current = { mounted: true, generation };
@@ -217,6 +237,7 @@ export function useRuleList(projectId: string, filters: RuleQueryFilters = {}): 
 
   return {
     rules: invalidAuthority ? EMPTY_RULES : (query.data ?? EMPTY_RULES),
+    readCurrentRules,
     error: query.error,
     status: query.status,
     fetchStatus: query.fetchStatus,
