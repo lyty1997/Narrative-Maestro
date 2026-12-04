@@ -21,6 +21,7 @@ export * from "./api/projects.ts";
 export * from "./api/director.ts";
 export * from "./api/chapters.ts";
 export * from "./api/rules.ts";
+export * from "./api/review-basis.ts";
 export * from "./api/outlines.ts";
 export * from "./stack-safe-json.ts";
 export * from "./api/llm-stream.ts";

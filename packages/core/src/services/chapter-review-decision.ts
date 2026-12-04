@@ -12,7 +12,7 @@ import type { ReviewReportRecord } from "../domain/review-report.ts";
 import { DomainError } from "../errors.ts";
 import {
   chapterWriteInvariant,
-  makeChapterConflictError,
+  chapterRevisionConflict,
   type ChapterConflictCurrentMapper
 } from "./chapter-conflict.ts";
 import { chapterTransitionAllowed, requireOwningProject } from "./chapter-service-support.ts";
@@ -178,11 +178,13 @@ export function createChapterReviewDecision(
 
       // 锁内错误优先级是公开 ABI：revision 漂移必须先于状态或报告错误返回。
       if (before.revision !== command.chapterRevision) {
-        throw makeChapterConflictError(deps.toChapterConflictCurrent, {
-          code: "chapter.revision_conflict",
-          chapter: before,
-          expectedRevision: command.chapterRevision
-        });
+        throw await chapterRevisionConflict(
+          deps.toChapterConflictCurrent,
+          ctx,
+          tx,
+          before,
+          command.chapterRevision
+        );
       }
       if (before.status !== "USER_REVIEW" || !chapterTransitionAllowed(before.status, command.decision)) {
         throw new DomainError("chapter.invalid_transition", {

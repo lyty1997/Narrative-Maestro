@@ -234,18 +234,18 @@ Repository 不再单独接收裸 `db`。所有方法默认运行在同一事务�
 
 ### 5.3 withSystemTransaction
 
-只允许 migration、maintenance、**默认 tenant bootstrap**（`ensureDefaultTenant`，§8.4）、测试 fixture 使用：
+只允许 migration、maintenance、**默认 tenant bootstrap**（`ensureDefaultTenant`，§8.4）、认证、测试 fixture 和 §8.3a 自动审核只读扫描使用：
 
 ```typescript
 async function withSystemTransaction<T>(fn: (tx: SystemDb) => Promise<T>): Promise<T>;
 ```
 
-普通 API、Agent、worker 不能用 `withSystemTransaction` 绕过 RLS。后台 worker 处理某个租户任务时仍必须用 `withTenantTransaction`。`SystemDb` 刻意只暴露 `tenants`（bootstrap 唯一所需），不含 `projects` / `chapters` 业务仓库——把「业务写入不得经 BYPASSRLS 系统池」从注释纪律升级为**类型层不可达**；将来维护任务确需 project/chapter 时另开窄接口显式承载，不复用业务 Repository。
+普通 API、Agent、worker 不能用 `withSystemTransaction` 绕过 RLS。后台 worker 处理某个租户任务时仍必须用 `withTenantTransaction`。`SystemDb` 只暴露 `tenants`、`auth` 与自动审核的只读 workset，不含 `projects` / `chapters` 业务仓库——把「业务写入不得经 BYPASSRLS 系统池」从注释纪律升级为**类型层不可达**；自动审核协调器更窄，仅持有扫描仓储端口及其专用连接池（§8.3a）。将来维护任务确需 project/chapter 时另开窄接口显式承载，不复用业务 Repository。
 
-**RLS 绕过机制（M1.A.05 实现约束）**：`tenants` / `tenant_members` 是 `FORCE ROW LEVEL SECURITY`，连表 owner 都受 policy 约束，故登录阶段（还没 tenantId）无法用普通连接按 `user_id` 查 membership。落地用**两个物理隔离的连接池 + 两个 DB role**（详见 `data-model.md §7.4` 落地映射）：
+**RLS 绕过机制（M1.A.05 实现约束）**：`tenants` / `tenant_members` 是 `FORCE ROW LEVEL SECURITY`，连表 owner 都受 policy 约束，故登录阶段（还没 tenantId）无法用普通连接按 `user_id` 查 membership。落地用**物理隔离的 app/system 连接池 + 两个 DB role**（详见 `data-model.md §7.4`）；自动审核另用同一 system role 的独占只读接口池（§8.3a）：
 
 - `APP_DATABASE_URL` → `app_user`（`NOSUPERUSER NOBYPASSRLS`）：`withTenantTransaction` 专用，RLS 真生效。
-- `SYSTEM_DATABASE_URL` → `system_role`（`NOSUPERUSER BYPASSRLS`）：`withSystemTransaction` 专用（migration 运行时除外——DDL 由超级用户单独跑），无视 RLS 按 `user_id` 查/建默认 tenant，仅 bootstrap / maintenance / 测试 fixture，绝不跑普通业务。
+- `SYSTEM_DATABASE_URL` → `system_role`（`NOSUPERUSER BYPASSRLS`）：共享池用于 `withSystemTransaction` 的认证/bootstrap/maintenance，专用池仅用于自动审核只读扫描；migration 的 DDL 由超级用户单独跑。两池均不得绕过 tenant transaction 执行普通业务写入。
 
 **为什么不是「单连接 + `SET LOCAL ROLE`」**：那是「每次记得切角色」的编码纪律，漏一次业务就以超级用户身份裸奔（`FORCE RLS` 也管不住超级用户 / BYPASSRLS），跨租户测试还会假绿。两个物理 role 让「业务绕过 RLS」成为不可能。**启动硬断言**：app 池初始化即查 `SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user`，断言两者皆 `false`，否则抛错拒启动；system 池对称断言 `rolbypassrls = true`。
 
@@ -566,7 +566,9 @@ interface IdempotencyRepository {
 - 已存在且 `failed_final`：replay 复现首次冻结的错误 payload + status；`ConflictErrorCode` 的 payload 含 `current`，内容安全 payload
   含专用 `blocked_terms_truncated + blocked_terms`，meta 用当次请求。
 - 新记录可由 `begin` 同步保存服务端生成的 `operation_context`；已存在同 key+hash 的记录无论 processing reclaim 或 failed_retryable reclaim，都必须返回首次值并忽略本次候选值，绝不覆盖。hash 冲突先于 context 使用判定。
-- `operation_context` 只用于恢复外部副作用所需的稳定身份，必须经 operation 专属严格 decoder 校验。需要 context 的 started/reclaim 行若值缺失或损坏，UoW 以确定性内部错误响亮上报并落 final `system.unknown`，不得按普通未知错误归为 retryable 形成重试风暴。
+- `operation_context` 只用于恢复外部副作用所需的稳定身份和不可重建输入，必须经 operation 专属严格 decoder 校验。publish/revert
+  提交审核时保存首次完整 Rule 基线；读取和恢复边界见 `chapter-publish-spec.md §4.2`。需要 context 的 started/reclaim 行若值缺失
+  或损坏，UoW 以确定性内部错误响亮上报并落 final `system.unknown`，不得按普通未知错误归为 retryable 形成重试风暴。
 - 终态不可逆：`markSucceeded` / `markFailedRetryable` / `markFailedFinal` 都只能以 CAS 从 `processing` 转移；`succeeded` / `failed_final` 不得被任何失败回写、迟到成功或 reclaim 覆盖。`failed_retryable → processing` 只允许由持有 `FOR UPDATE` 行锁的 `begin/reclaim` 执行。CAS 未命中时必须在同一事务重读并区分既有终态；行缺失或仍为其它非终态属于持久化不变量错误，必须响亮失败，不能静默当作已写成功。
 
 M1 processing 超时默认 15 分钟；`chapter.generate` 与 `chapter.review` 设为 60 分钟。Reviewer 的公开 500k 正文会串行切片，
@@ -660,6 +662,11 @@ M1 规则：
 - tx1 为首次 `chapter.generate` 持久化不可变
   `ChapterGenerateOperationContextV1 { v:1, task_id, chapter_id }`。Writer Gitea commit body 写入同一 `task_id` 与
   `content_hash` trailer；它们是崩溃恢复身份，不进入 prompt，也不替代租约、PG revision 或 Gitea expected-base guard。
+- 首次进入 `DRAFTING.streaming` 时，同一 tenant transaction 在 `chapter.status_changed` v2 中保存该 task 实际消费的
+  完整 `review_basis`。必须基线超预算在 provider / Gitea 前失败；same-key reclaim 与最终 auto request 必须使用唯一
+  起始事件中的快照。旧 v1 事件若不能证明完整快照则 fail loud，不读取 current Rule 补造基线，也不回填历史事件。
+  首次任务在任何 Gitea 访问前检查必需预算；已经起始的 task 仍先只读 Git 检查是否有可严格恢复的既有提交，
+  命中时无需重新调用 provider，也不应被当前预算阻断。只有未命中恢复才检查重跑 provider 所需预算。
 - Writer 正常提交必须把任务开始时捕获的 `expectedBaseGitRef` 显式传给 Git 内容端口。端口须在 content-hash
   “相同即复用”短路**之前**校验当前章节文件的 `lastCommitSha`（首发为 null）仍等于 expected base，并把读后到
   PUT 间的 blob 竞争翻译为 `chapter.git_ref_conflict`；不得因提交瞬间重新读到了新 blob 就覆盖。崩溃恢复不再次
@@ -913,13 +920,20 @@ revert 继续与草稿正交，三列和 draft revision 原样保留。
 ### 8.3a AutoReviewCoordinator 与冻结审核基线
 
 - Writer/publish/revert 真正进入 REVIEWING 的最终 tenant transaction，必须在对应版本事件后追加
-  `review.auto_requested`；`cause_event_id` 指向该版本事件。Chapter 状态、版本业务事实、request 任一失败整体回滚。
+  `review.auto_requested`；publish/revert 内容无变化且版本已登记时，先写 `chapter.review_resubmitted`，不新增版本事件。
+  `cause_event_id` 指向同事务的版本事件或重审事实。Chapter 状态、触发事实、request 任一失败整体回滚。
 - request payload 保存 `auto-review-spec §4` 的完整、经 shared schema 校验的 Rule snapshot。Writer 使用任务起点实际消费的
   snapshot；publish/revert true 使用 expected rule revision 预读的 snapshot。不得在 coordinator 执行时调用 `findRuleById`
   重解释旧 request。
 - EventStoreRepository 增加 system-only `listUnsettledAutoReviewRequests(cursor,limit)`：用 `(kind,created_at,event_id)` 索引枚举
   `review.auto_requested`，排除已有 cause-linked `review.report_created | review.auto_failed`。system 查询只返回重建 tenant context
   所需最小 envelope + frozen payload，不返回章节正文。
+- 提交后定向唤醒按 request ID 读取同一只读工作集，并与分页扫描复用完全相同的 request / settlement 校验。协调器使用独占、
+  最多 1 连接的 system 只读接口池，启动/重建时校验 `BYPASSRLS` 且非 superuser。
+  连接建立 3 秒、单语句 2 秒、单次扫描客户端截止 12 秒；超时销毁专用池并等待本次 promise 收敛，后续扫描再重建。该池不可
+  用不主动关闭已运行的 API，不伪造 request settlement；其余数据库请求仍可能失败，既有共享池启动硬断言也不放宽。固定安全原因
+  须可观测。关闭 stop-admit 同时限时回收该池，禁止泄漏在途 promise。
+  连接预算和 liveness 限制见 `../../cross-cutting/deployment-and-operations.md §2 / §9`。
 - Coordinator 以 `chapter.review:<request.event_id>` 调 Reviewer。多实例不另建 PG queue lock；现有 idempotency begin 是唯一
   provider claim，in-progress/replay 是正常竞争结果。进程内 cursor/timer 不是权威，启动与周期扫描必须可从 PG 恢复。
 - ReviewOperationContext 提升版本并冻结 `auto_review_request_id/task_id/report_id/chapter_id`；同 key reclaim 复用。Reviewer

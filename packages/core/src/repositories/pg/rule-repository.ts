@@ -74,6 +74,16 @@ export class PgRuleRepository implements RuleRepository {
     return rows[0] ?? null;
   }
 
+  async lockRuleForReviewBasis(ruleId: RuleId): Promise<RuleRecord | null> {
+    const rows = await this.tx
+      .select()
+      .from(rules)
+      .where(and(eq(rules.id, ruleId), isNull(rules.deletedAt)))
+      .limit(1)
+      .for("share");
+    return rows[0] ?? null;
+  }
+
   async insertRule(input: RuleInsert): Promise<RuleRecord> {
     try {
       const rows = await this.tx

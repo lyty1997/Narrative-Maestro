@@ -328,6 +328,9 @@ export const reviewReports = pgTable("review_reports", {
     .references(() => chapters.id, { onDelete: "restrict" }),
   reviewedChapterRevision: integer("reviewed_chapter_revision").notNull(),
   reviewedGitRef: text("reviewed_git_ref").notNull(),
+  reviewedRuleId: uuid("reviewed_rule_id"),
+  reviewedRuleRevision: integer("reviewed_rule_revision"),
+  reviewedAuthorIntentIds: uuid("reviewed_author_intent_ids").array(),
   conclusion: reviewConclusionEnum("conclusion").notNull(),
   overallRecommendation: reviewOverallRecommendationEnum("overall_recommendation").notNull(),
   // JSONB 列故意保持 unknown：Repository 读写都必须经 ReviewReportRecordSchema 收窄，
@@ -361,6 +364,17 @@ export const eventStore = pgTable("event_store", {
   gitRef: text("git_ref"),
   traceId: text("trace_id"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+});
+
+export const autoReviewScanWorkset = pgTable("auto_review_scan_workset", {
+  requestId: uuid("request_id")
+    .primaryKey()
+    .references(() => eventStore.eventId, { onDelete: "restrict" }),
+  tenantId: uuid("tenant_id")
+    .notNull()
+    .references(() => tenants.id, { onDelete: "restrict" }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
+  generation: uuid("generation").notNull().defaultRandom()
 });
 
 export const llmUsageEvents = pgTable("llm_usage_events", {

@@ -264,6 +264,9 @@ export function createIdempotentUnitOfWork(deps: Readonly<IdempotentUowDeps>): {
           ...(opts.legacyRuleSnapshotHash === undefined
             ? {}
             : { legacyRuleSnapshotHash: opts.legacyRuleSnapshotHash }),
+          ...(opts.legacyRuleIntentHash === undefined
+            ? {}
+            : { legacyRuleIntentHash: opts.legacyRuleIntentHash }),
           ...(opts.compatibleRequestHashes === undefined
             ? {}
             : { compatibleRequestHashes: opts.compatibleRequestHashes }),

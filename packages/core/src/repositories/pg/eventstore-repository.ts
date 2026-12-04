@@ -18,11 +18,13 @@ import { eventStore } from "../../db/schema.ts";
 import type { DbTransaction } from "../../db/transaction.ts";
 import type { EventStoreRecord } from "../../domain/records.ts";
 import type {
+  AutoReviewEventRecord,
   EventStoreAppendInput,
   EventStoreFilter,
   EventStoreRepository
 } from "../eventstore-repository.ts";
 import { requireRow, toEventStoreRecord } from "./mappers.ts";
+import { reconcileAutoReviewWorkset } from "./auto-review-workset.ts";
 
 export class PgEventStoreRepository implements EventStoreRepository {
   constructor(private readonly tx: DbTransaction) {}
@@ -57,7 +59,13 @@ export class PgEventStoreRepository implements EventStoreRepository {
         traceId: event.traceId ?? null
       })
       .returning();
-    return toEventStoreRecord(requireRow(rows, "eventStore.append"));
+    const record = toEventStoreRecord(requireRow(rows, "eventStore.append"));
+    if (
+      event.causeEventId !== undefined &&
+      (event.kind === "review.report_created" || event.kind === "review.auto_failed")
+    )
+      await reconcileAutoReviewWorkset(this.tx, event.causeEventId);
+    return record;
   }
 
   async list(filter: EventStoreFilter): Promise<readonly EventStoreRecord[]> {
@@ -74,6 +82,8 @@ export class PgEventStoreRepository implements EventStoreRepository {
       conds.push(inArray(eventStore.kind, [...filter.kind]));
     }
     if (filter.actorId !== undefined) conds.push(eq(eventStore.actorId, filter.actorId));
+    if (filter.kindVersion !== undefined) conds.push(eq(eventStore.kindVersion, filter.kindVersion));
+    if (filter.taskId !== undefined) conds.push(sql`${eventStore.payload}->>'task_id' = ${filter.taskId}`);
     if (filter.traceId !== undefined) conds.push(eq(eventStore.traceId, filter.traceId));
 
     const rows = await this.tx
@@ -86,5 +96,27 @@ export class PgEventStoreRepository implements EventStoreRepository {
       .orderBy(desc(eventStore.createdAt), desc(eventStore.streamRevision), desc(eventStore.eventId))
       .limit(filter.limit);
     return rows.map(toEventStoreRecord);
+  }
+
+  async findAutoReviewEventById(eventId: string): Promise<AutoReviewEventRecord | null> {
+    const rows = await this.tx.select().from(eventStore).where(eq(eventStore.eventId, eventId)).limit(1);
+    return rows[0] ?? null;
+  }
+
+  async listAutoReviewSettlements(requestId: string): Promise<readonly AutoReviewEventRecord[]> {
+    return this.tx
+      .select()
+      .from(eventStore)
+      .where(
+        and(
+          eq(eventStore.causeEventId, requestId),
+          inArray(eventStore.kind, ["review.report_created", "review.auto_failed"])
+        )
+      )
+      .limit(2);
+  }
+
+  async reconcileAutoReviewSettlement(requestId: string, generation: string): Promise<boolean> {
+    return reconcileAutoReviewWorkset(this.tx, requestId, generation);
   }
 }

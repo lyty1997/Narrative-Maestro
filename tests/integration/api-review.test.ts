@@ -65,6 +65,9 @@ const REPORT: ReviewReportRecord = {
   chapterId: IDS.chapter,
   reviewedChapterRevision: 7,
   reviewedGitRef: GIT_REF,
+  reviewedRuleId: null,
+  reviewedRuleRevision: null,
+  reviewedAuthorIntentIds: null,
   conclusion: "must_rollback",
   overallRecommendation: "rollback_outline",
   issues: [
@@ -201,6 +204,7 @@ function headers(overrides: Record<string, string> = {}): Record<string, string>
 }
 
 const VALID_BODY = JSON.stringify({
+  auto_review_request_id: IDS.requestKey,
   chapter_revision: 7,
   git_ref: GIT_REF,
   round: "textual"
@@ -233,6 +237,7 @@ describe("POST /api/v1/chapters/:chapterId/review", () => {
       ctx: { tenantId: IDS.tenant, userId: IDS.user },
       requestContext: { traceId: IDS.trace },
       command: {
+        autoReviewRequestId: IDS.requestKey,
         chapterId: IDS.chapter,
         chapterRevision: 7,
         gitRef: GIT_REF,
@@ -288,11 +293,26 @@ describe("POST /api/v1/chapters/:chapterId/review", () => {
   });
 
   it.each([
-    { body: { chapter_revision: 7, git_ref: GIT_REF, round: "structural" }, label: "非 textual round" },
     {
-      body: { chapter_revision: 7, git_ref: GIT_REF, round: "textual", decision: "APPROVED" },
+      body: {
+        auto_review_request_id: IDS.requestKey,
+        chapter_revision: 7,
+        git_ref: GIT_REF,
+        round: "structural"
+      },
+      label: "非 textual round"
+    },
+    {
+      body: {
+        auto_review_request_id: IDS.requestKey,
+        chapter_revision: 7,
+        git_ref: GIT_REF,
+        round: "textual",
+        decision: "APPROVED"
+      },
       label: "未知决策字段"
-    }
+    },
+    { body: { chapter_revision: 7, git_ref: GIT_REF, round: "textual" }, label: "缺少 durable request" }
   ])("$label 在 service 前按严格 request schema 拒绝", async ({ body }) => {
     let calls = 0;
     const app = buildApp({

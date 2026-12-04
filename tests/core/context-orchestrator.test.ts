@@ -211,7 +211,16 @@ describe("ContextOrchestrator Writer M1", () => {
       kind: "writer",
       chapterRevision: 11,
       ruleRevision: 7,
-      baseGitRef: "c".repeat(40)
+      baseGitRef: "c".repeat(40),
+      reviewBasis: {
+        v: 1,
+        rule_id: IDS.rule,
+        rule_revision: 7,
+        detailed_outline: "主角进入档案室，发现城门记录被人为涂改。",
+        writing_constraints: { tone: "克制", nested: { z: 2, a: 1 } },
+        hook_design: { ending: "听见自己的声音" },
+        author_intent_ids: []
+      }
     });
     expect(first.metadata.itemsIncluded).toEqual([
       "volume_goal",
@@ -330,7 +339,6 @@ describe("ContextOrchestrator Writer M1", () => {
     const requiredOnly: WriterContextSources = {
       ...full,
       volume: { ...full.volume, goal: "", conflict: "", climax: "", hook: "" },
-      rule: { ...full.rule, writingConstraints: {}, hookDesign: {} },
       recentChapters: []
     };
     const minimum = await serviceFor(requiredOnly).assemble(TENANT_CONTEXT, request());
@@ -340,11 +348,13 @@ describe("ContextOrchestrator Writer M1", () => {
       request({ inputBudgetTokens: minimum.metadata.totalTokensUsed })
     );
 
-    expect(assembled.metadata.itemsIncluded).toEqual(["chapter_detailed_outline"]);
+    expect(assembled.metadata.itemsIncluded).toEqual([
+      "chapter_detailed_outline",
+      "extension:writing_constraints",
+      "extension:hook_design"
+    ]);
     expect(assembled.metadata.itemsDropped).toEqual([
       "volume_goal",
-      "extension:writing_constraints",
-      "extension:hook_design",
       `recent_chapters:2:${IDS.recent2}`,
       `recent_chapters:1:${IDS.recent1}`
     ]);
@@ -357,6 +367,51 @@ describe("ContextOrchestrator Writer M1", () => {
     await expect(
       serviceFor(fullSources()).assemble(TENANT_CONTEXT, request({ inputBudgetTokens: 1 }))
     ).rejects.toBeInstanceOf(BudgetExceededError);
+  });
+
+  it("预算仅够细纲却放不下约束或作者意图时失败，不得丢弃必需基线", async () => {
+    const full = fullSources();
+    if (full.rule === null || full.volume === null) throw new Error("fixture contract");
+    const minimal = await serviceFor({
+      ...full,
+      rule: { ...full.rule, writingConstraints: {}, hookDesign: {} },
+      volume: { ...full.volume, goal: "", conflict: "", climax: "", hook: "" },
+      recentChapters: []
+    }).assemble(TENANT_CONTEXT, request());
+    await expect(
+      serviceFor(full).assemble(
+        TENANT_CONTEXT,
+        request({ inputBudgetTokens: minimal.metadata.totalTokensUsed })
+      )
+    ).rejects.toBeInstanceOf(BudgetExceededError);
+  });
+
+  it("同任务恢复只使用冻结 Rule，当前 Rule 改动不能混入 prompt", async () => {
+    const original = fullSources();
+    if (original.rule === null) throw new Error("fixture contract");
+    const first = await serviceFor(original).assemble(TENANT_CONTEXT, request());
+    const snapshot = first.metadata.sourceSnapshot;
+    if (snapshot.kind !== "writer") throw new Error("fixture contract");
+    const updated: WriterContextSources = {
+      ...original,
+      rule: {
+        ...original.rule,
+        revision: 8,
+        detailedOutline: "后来修改的细纲",
+        writingConstraints: { tone: "后来修改的风格" },
+        hookDesign: { ending: "后来修改的钩子" }
+      }
+    };
+    const resumed = await serviceFor(updated).assemble(
+      TENANT_CONTEXT,
+      request({ writerBasis: snapshot.reviewBasis })
+    );
+    expect(resumed.metadata.sourceSnapshot).toEqual(snapshot);
+    expect(resumed.messages).toEqual(first.messages);
+    expect(JSON.stringify(resumed.messages)).not.toContain("后来修改");
+    await expect(serviceFor(updated).assemble(TENANT_CONTEXT, request())).rejects.toMatchObject({
+      code: "rule.revision_conflict"
+    });
   });
 
   it("空细纲返回 project.minimum_structure_missing", async () => {

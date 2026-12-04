@@ -236,7 +236,7 @@ M1 默认 cursor pagination；禁止 offset pagination 暴露给前端，避免�
 | `OutlineCreateRequest.title` / `OutlinePatchRequest.title` | trim 后 1-120 字符 | 大纲节点标题 |
 | `OutlineCreateRequest.body` / `OutlinePatchRequest.body` | 0-20_000 字符 | 大纲正文块，M1 不接超大设定集；create 缺省为空字符串 |
 | `RuleCreateRequest.detailed_outline` / `RulePatchRequest.detailed_outline` | 0-20_000 字符 | 单章细纲；create 必须显式提供（允许空字符串），patch 可选 |
-| `AuthorIntent.summary` | trim 后 1-500 字符；最多 20 条 intent | 本章明确创作意图；正文与完整 prompt 不进入该字段 |
+| `AuthorIntent.summary` | 新增或实际修改时 trim 后 1-500 字符；最多 20 条 intent | PATCH 原样保留未修改的历史 intent；正文与完整 prompt 不进入该字段 |
 | `DraftPatchRequest.draft_content_temp` | 0-500_000 字符 | L2 临时草稿；正式版本仍走 Gitea |
 | `ChapterPublishRequest.commit_message` / `ChapterRevertRequest.commit_message` | trim 后 1-160 字符 | 走 Gitea commit message；前缀规约见 git-governance |
 | `ReviewReportSummary.issues[].summary` | 1-1_000 字符 | 前端折叠面板摘要 |
@@ -1798,7 +1798,7 @@ snapshot 到 `review.auto_requested`；false 时两字段必须省略。如果�
 
 **Response `201`**：`ChapterVersionResource`。
 
-**Errors**：`chapter.not_found`、`chapter.revision_conflict`、`chapter.draft_revision_conflict`、`chapter.git_ref_conflict`、`chapter.invalid_transition`（仅 `submit_for_review=true` 且当前状态不可迁 `REVIEWING` 时）、`rule.not_found`、`rule.revision_conflict`、`review.intent_requires_review`、`content_safety.blocked`、`gitea.unavailable`。
+**Errors**：`chapter.not_found`、`chapter.revision_conflict`、`chapter.draft_revision_conflict`、`chapter.git_ref_conflict`、`chapter.invalid_transition`（仅 `submit_for_review=true` 且当前状态不可迁 `REVIEWING` 时）、`chapter.edit_not_allowed`（关闭重审的写入会改变在审版本）、`rule.not_found`、`rule.revision_conflict`、`review.intent_requires_review`、`content_safety.blocked`、`gitea.unavailable`。
 
 **Side effects**：Gitea commit；更新 `chapters.git_ref`、`revision`；清空 `draft_content_temp / draft_session_id / draft_updated_at` 并推进 `draft_revision`；追加 `chapter.published` 事件。true 时同一最终事务再迁 REVIEWING 并追加 cause-linked
 `review.auto_requested`；request 写入失败则版本最终事务与幂等成功一起回滚，不能只留“待审核”状态。
@@ -1844,7 +1844,7 @@ snapshot 到 `review.auto_requested`；false 时两字段必须省略。如果�
 
 **Response `201`**：`ChapterVersionResource`。
 
-**Errors**：`chapter.not_found`、`chapter.revision_conflict`、`chapter.invalid_transition`（仅 `submit_for_review=true` 且当前状态不可迁 `REVIEWING` 时）、`rule.not_found`、`rule.revision_conflict`、`review.intent_requires_review`、`content_safety.revert_blocked`（目标历史版本含黑名单命中，L3 拦截、commit 前拒，#99）、`gitea.version_not_found`、`gitea.unavailable`。冲突族只暴露 `chapter.revision_conflict`（不外露 `draft_revision_conflict` / `git_ref_conflict`——revert 仅主行单锁、不碰草稿）。
+**Errors**：`chapter.not_found`、`chapter.revision_conflict`、`chapter.invalid_transition`（仅 `submit_for_review=true` 且当前状态不可迁 `REVIEWING` 时）、`chapter.edit_not_allowed`（关闭重审的写入会改变在审版本）、`rule.not_found`、`rule.revision_conflict`、`review.intent_requires_review`、`content_safety.revert_blocked`（目标历史版本含黑名单命中，L3 拦截、commit 前拒，#99）、`gitea.version_not_found`、`gitea.unavailable`。冲突族只暴露 `chapter.revision_conflict`（不外露 `draft_revision_conflict` / `git_ref_conflict`——revert 仅主行单锁、不碰草稿）。
 
 **Side effects**：Gitea commit；更新 `chapters.git_ref`、`revision`；追加 `chapter.reverted` 事件；`submit_for_review` 为 true 时
 同一最终事务进入 `REVIEWING` 并追加冻结 Rule/intent snapshot 的 `review.auto_requested`。false 同样受最新报告 Rule basis

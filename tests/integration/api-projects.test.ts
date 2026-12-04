@@ -47,6 +47,10 @@ import { createUnexpectedOutlineService } from "../helpers/outline-service.ts";
 import { createUnexpectedDirectorSideService } from "../helpers/director-side-service.ts";
 import { createUnexpectedReviewerService } from "../helpers/reviewer-service.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
+import { disposeDefaultAuthEpochCoordinator } from "../../apps/web/src/api/browser-auth-epoch-platform.ts";
+import { createOutlineTreeQueryOptions } from "../../apps/web/src/api/query-options.ts";
+import { createAppQueryClient } from "../../apps/web/src/api/query-policy.ts";
+import { fetchOutlineTree } from "../../apps/web/src/features/outline/api.ts";
 
 const TS = new Date("2026-06-14T00:00:00.000Z");
 const PROJECT_ID = "00000000-0000-7000-8000-000000000100";
@@ -283,6 +287,37 @@ describe("#195 Outline 读取 API", () => {
     expect(res.headers.get("content-type")).toContain("application/json");
     expect(await res.json()).toMatchObject({ data: { project_id: PROJECT_ID, nodes: [] }, meta: {} });
     expect(getTree).toHaveBeenCalledWith(expect.objectContaining({ tenantId: fakeTenant.id }), PROJECT_ID);
+  });
+
+  it("前端 query 通过真实 GET 路由读取空树和嵌套树", async () => {
+    const rows = [outlineRow(1, null), outlineRow(2, 1), outlineRow(3, 2)];
+    const getTree = vi
+      .fn<OutlineService["getTree"]>()
+      .mockResolvedValueOnce({ projectId: PROJECT_ID, nodes: [] })
+      .mockResolvedValueOnce(buildOutlineTree(PROJECT_ID, fakeTenant.id, rows));
+    const app = buildApp({ outline: { getTree } });
+    const fetchRoute = vi.fn((input: string | URL | Request, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      headers.set("Cookie", readHeaders.Cookie);
+      const path = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      return app.request(path, { ...init, headers });
+    });
+    vi.stubGlobal("fetch", fetchRoute);
+    const client = createAppQueryClient("server");
+    try {
+      const options = createOutlineTreeQueryOptions(PROJECT_ID, fetchOutlineTree);
+      expect((await client.query(options)).nodes).toEqual([]);
+      await client.invalidateQueries({ queryKey: options.queryKey, exact: true });
+      const result = await client.query(options);
+      expect(result.project_id).toBe(PROJECT_ID);
+      expect(result.nodes[0]?.children[0]?.children[0]?.id).toBe(outlineId(3));
+      expect(fetchRoute).toHaveBeenCalledTimes(2);
+      expect(getTree).toHaveBeenCalledWith(expect.objectContaining({ tenantId: fakeTenant.id }), PROJECT_ID);
+    } finally {
+      client.clear();
+      await disposeDefaultAuthEpochCoordinator();
+      vi.unstubAllGlobals();
+    }
   });
 
   it("未认证、非法项目和业务 not_found 不返回部分树", async () => {

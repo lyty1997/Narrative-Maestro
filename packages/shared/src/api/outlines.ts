@@ -7,7 +7,7 @@
 import { z } from "zod";
 
 import { UuidSchema } from "./common.ts";
-import type { ErrorParams } from "./errors.ts";
+import { ErrorParamsSchema } from "./errors.ts";
 import { createBoundedJsonObjectSchema, JsonObjectSchema } from "./json-object.ts";
 import { PostgresTextSchema } from "./postgres.ts";
 
@@ -176,21 +176,6 @@ export const OutlineDeleteResponseSchema = z
   .strict();
 export type OutlineDeleteResponse = z.infer<typeof OutlineDeleteResponseSchema>;
 
-const ErrorParamsSchema = z.custom<ErrorParams>((value) => {
-  const object = JsonObjectSchema.safeParse(value);
-  if (!object.success) return false;
-  try {
-    return Object.values(object.data).every(
-      (item) =>
-        item === null ||
-        typeof item === "string" ||
-        typeof item === "boolean" ||
-        (typeof item === "number" && Number.isFinite(item))
-    );
-  } catch {
-    return false;
-  }
-});
 const errorEnvelope = { params: ErrorParamsSchema, request_id: UuidSchema, trace_id: UuidSchema };
 
 export const OutlineErrorResponseSchema = z

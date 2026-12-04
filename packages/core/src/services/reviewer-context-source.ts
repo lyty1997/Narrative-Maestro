@@ -7,7 +7,7 @@
 import type { WithTenantTransaction } from "../db/transaction.ts";
 import type { ChapterRecord } from "../domain/records.ts";
 import { DomainError } from "../errors.ts";
-import { makeChapterConflictError } from "./chapter-conflict.ts";
+import { chapterRevisionConflict } from "./chapter-conflict.ts";
 import type { ChapterConflictCurrentMapper } from "./chapter-conflict.ts";
 import { buildChapterFilePath } from "./chapter-service-support.ts";
 import {
@@ -49,11 +49,13 @@ export function createReviewerContextSource(
             });
           }
           if (chapter.revision !== input.chapterRevision) {
-            throw makeChapterConflictError(deps.toChapterConflictCurrent, {
-              code: "chapter.revision_conflict",
+            throw await chapterRevisionConflict(
+              deps.toChapterConflictCurrent,
+              ctx,
+              tx,
               chapter,
-              expectedRevision: input.chapterRevision
-            });
+              input.chapterRevision
+            );
           }
           if (chapter.status !== "REVIEWING") {
             throw new DomainError("chapter.invalid_transition", {

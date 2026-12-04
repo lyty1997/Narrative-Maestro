@@ -22,6 +22,7 @@ import {
   GitRefConflictCurrentSchema
 } from "@narrative-maestro/shared";
 import type {
+  AutoReviewSummary,
   ChapterDiffResource,
   ChapterResource,
   ChapterSummary,
@@ -82,6 +83,7 @@ export function chapterDetailToResource(
 ): ChapterResource {
   return ChapterResourceSchema.parse({
     ...baseChapterFields(detail.chapter),
+    ...(detail.autoReview === undefined ? {} : { auto_review: detail.autoReview }),
     ...(detail.latestReview === null
       ? {}
       : { latest_review: reviewReportRecordToSummary(detail.latestReview) }),
@@ -115,11 +117,15 @@ export function draftSaveResultToResource(result: Readonly<DraftSaveResult>): Dr
  */
 export function toChapterConflictCurrent(
   code: ChapterConflictErrorCode,
-  chapter: Readonly<ChapterRecord>
+  chapter: Readonly<ChapterRecord>,
+  autoReview?: AutoReviewSummary
 ): unknown {
   switch (code) {
     case "chapter.revision_conflict":
-      return ChapterSummarySchema.parse(baseChapterFields(chapter));
+      return ChapterResourceSchema.parse({
+        ...baseChapterFields(chapter),
+        ...(autoReview === undefined ? {} : { auto_review: autoReview })
+      });
     case "chapter.draft_revision_conflict":
       return DraftConflictCurrentSchema.parse({
         chapter_id: chapter.id,

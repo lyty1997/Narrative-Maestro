@@ -29,12 +29,24 @@ const IDS = {
   current: "00000000-0000-7000-8000-000000000005",
   recent1: "00000000-0000-7000-8000-000000000006",
   recent2: "00000000-0000-7000-8000-000000000007",
-  task: "00000000-0000-7000-8000-000000000008"
+  task: "00000000-0000-7000-8000-000000000008",
+  rule: "00000000-0000-7000-8000-000000000009",
+  intent: "00000000-0000-7000-8000-00000000000a",
+  request: "00000000-0000-7000-8000-00000000000b"
 } as const;
 
 const NOW = new Date("2026-08-25T00:00:00.000Z");
 const GIT_REF = "a".repeat(40);
 const CTX: TenantContext = { tenantId: IDS.tenant, userId: IDS.user };
+const REVIEW_BASIS = {
+  v: 1 as const,
+  rule_id: IDS.rule,
+  rule_revision: 3,
+  detailed_outline: "冻结的旧细纲",
+  writing_constraints: { viewpoint: "第一人称" },
+  hook_design: { author_intents: [{ id: IDS.intent, kind: "suspense" as const, summary: "埋下钟声" }] },
+  author_intent_ids: [IDS.intent]
+};
 
 const PROJECT: ProjectRecord = {
   id: IDS.project,
@@ -127,8 +139,10 @@ function request(overrides: Partial<AssembleRequest> = {}): AssembleRequest {
     chapterId: IDS.current,
     chapterRevision: 7,
     gitRef: GIT_REF,
+    autoReviewRequestId: IDS.request,
     inputBudgetTokens: 100_000,
     taskId: IDS.task,
+    reviewerBasis: REVIEW_BASIS,
     reviewerRecentChapterRefs: [
       { chapterId: IDS.recent2, gitRef: "b".repeat(40) },
       { chapterId: IDS.recent1, gitRef: "c".repeat(40) }
@@ -153,13 +167,25 @@ describe("ContextOrchestrator Reviewer textual", () => {
   it("只装配 textual 基线，以原生段落编号冻结当前章与最近三章证据范围", async () => {
     const assembled = await orchestrator(sources()).assemble(CTX, request());
 
-    expect(assembled.messages.map((message) => message.role)).toEqual(["system", "user", "user"]);
-    expect(assembled.baseline.items.map((item) => item.kind)).toEqual(["recent_chapters", "current_chapter"]);
+    expect(assembled.messages.map((message) => message.role)).toEqual(["system", "user", "user", "user"]);
+    expect(assembled.baseline.items.map((item) => item.kind)).toEqual([
+      "review_basis",
+      "recent_chapters",
+      "current_chapter"
+    ]);
     expect(assembled.extensions.items).toEqual([]);
-    expect(assembled.metadata.sourceSnapshot).toEqual({
+    const snapshot = assembled.metadata.sourceSnapshot;
+    if (snapshot.kind !== "reviewer_textual") throw new Error("Reviewer snapshot 缺失");
+    expect(snapshot.reviewBasisHash).toMatch(/^[a-f0-9]{64}$/u);
+    expect(snapshot).toEqual({
       kind: "reviewer_textual",
+      autoReviewRequestId: IDS.request,
       chapterRevision: 7,
       gitRef: GIT_REF,
+      ruleId: IDS.rule,
+      ruleRevision: 3,
+      authorIntentIds: [IDS.intent],
+      reviewBasisHash: snapshot.reviewBasisHash,
       recentChapterRefs: [
         { chapterId: IDS.recent2, gitRef: "b".repeat(40) },
         { chapterId: IDS.recent1, gitRef: "c".repeat(40) }
@@ -189,6 +215,9 @@ describe("ContextOrchestrator Reviewer textual", () => {
     expect(prompt.indexOf("第一章正文。")).toBeLessThan(prompt.indexOf("第二章第一段。"));
     expect(prompt).toContain(`[P2] 她推开旧宅的门。`);
     expect(prompt).toContain(`chapter_id=${IDS.current}`);
+    expect(prompt).toContain("冻结的旧细纲");
+    expect(prompt).toContain("第一人称");
+    expect(prompt).toContain("埋下钟声");
     expect(assembled.metadata.totalTokensUsed).toBeLessThanOrEqual(100_000);
   });
 
@@ -202,8 +231,8 @@ describe("ContextOrchestrator Reviewer textual", () => {
       request({ inputBudgetTokens: requiredOnly.metadata.totalTokensUsed })
     );
 
-    expect(assembled.messages.map((message) => message.role)).toEqual(["system", "user"]);
-    expect(assembled.metadata.itemsIncluded).toEqual(["current_chapter"]);
+    expect(assembled.messages.map((message) => message.role)).toEqual(["system", "user", "user"]);
+    expect(assembled.metadata.itemsIncluded).toEqual(["review_basis", "current_chapter"]);
     expect(assembled.metadata.itemsDropped).toHaveLength(2);
     expect(assembled.metadata.itemsDropped.every((item) => item.startsWith("recent_chapters:"))).toBe(true);
     expect(assembled.metadata.sourceSnapshot).toMatchObject({
@@ -288,12 +317,15 @@ describe("ContextOrchestrator Reviewer textual", () => {
       request({ inputBudgetTokens: 100_000, reviewerRecentChapterRefs: [] })
     );
     const system = full.messages[0];
+    const basis = full.messages[1];
     const currentMessage = full.messages.at(-1);
-    if (system === undefined || currentMessage === undefined) throw new Error("Reviewer prompt 不完整");
+    if (system === undefined || basis === undefined || currentMessage === undefined)
+      throw new Error("Reviewer prompt 不完整");
     const header = currentMessage.content.split("\n").slice(0, 4);
     const tokensFor = (length: number): number =>
       estimateLlmMessagesTokens([
         system,
+        basis,
         {
           role: "user",
           content: [...header, `[P1] [chars 1-${String(length)}] ${content.slice(0, length)}`].join("\n")

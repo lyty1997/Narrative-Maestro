@@ -1,0 +1,161 @@
+"use client";
+
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：渲染大纲根节点与活动父节点的创建表单及未知结果继续确认入口。
+ */
+
+import type { OutlineNodeResource } from "@narrative-maestro/shared";
+import * as React from "react";
+
+import { presentApiError } from "../../api/errors.ts";
+import {
+  OutlineCreateInputError,
+  outlineCreateBodyFromForm,
+  type OutlineCreateController,
+  type OutlineCreateForm
+} from "./create-controller.ts";
+
+export interface OutlineCreateFormProps {
+  readonly controller: OutlineCreateController;
+  readonly parents: readonly Pick<OutlineNodeResource, "id" | "title">[];
+}
+
+export function OutlineCreateFormView({ controller, parents }: OutlineCreateFormProps): React.ReactElement {
+  const state = React.useSyncExternalStore(
+    controller.subscribe,
+    controller.getSnapshot,
+    controller.getSnapshot
+  );
+  const id = React.useId();
+  const form = state.form;
+  const editable = state.kind === "editing";
+  const parentAvailable = form.parent_id === null || parents.some((parent) => parent.id === form.parent_id);
+  const update = (patch: Partial<OutlineCreateForm>): void => {
+    controller.setForm({ ...form, ...patch });
+  };
+  let valid = false;
+  let validationError: OutlineCreateInputError | null = null;
+  if (editable) {
+    try {
+      outlineCreateBodyFromForm(form);
+      valid = true;
+    } catch (error: unknown) {
+      if (error instanceof OutlineCreateInputError) validationError = error;
+    }
+  }
+  const error = state.kind === "editing" || state.kind === "settlement_pending" ? state.error : null;
+  const submittedError =
+    error instanceof OutlineCreateInputError
+      ? error.message
+      : error === null
+        ? null
+        : presentApiError(error).message;
+  const showValidation = form.title.trim() !== "" || form.metadata !== "{}" || form.order_index !== "";
+  const errorMessage =
+    !parentAvailable && editable
+      ? "选中的父节点已不在当前树中，请重新选择。"
+      : (submittedError ?? (showValidation ? (validationError?.message ?? null) : null));
+  return (
+    <form
+      aria-label="创建大纲节点"
+      noValidate
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (editable && valid && parentAvailable) void controller.submit();
+      }}
+    >
+      <fieldset disabled={!editable}>
+        <label htmlFor={`${id}-parent`}>父节点</label>
+        <select
+          id={`${id}-parent`}
+          name="parent_id"
+          value={form.parent_id ?? ""}
+          onChange={(event) => {
+            update({ parent_id: event.currentTarget.value || null });
+          }}
+        >
+          <option value="">根节点</option>
+          {!parentAvailable ? (
+            <option value={form.parent_id} disabled>
+              父节点已不存在
+            </option>
+          ) : null}
+          {parents.map((parent) => (
+            <option key={parent.id} value={parent.id}>
+              {parent.title}
+            </option>
+          ))}
+        </select>
+        <label htmlFor={`${id}-type`}>节点类型</label>
+        <input
+          id={`${id}-type`}
+          name="node_type"
+          value={form.node_type}
+          onChange={(event) => {
+            update({ node_type: event.currentTarget.value });
+          }}
+        />
+        <label htmlFor={`${id}-title`}>标题</label>
+        <input
+          id={`${id}-title`}
+          name="title"
+          value={form.title}
+          onChange={(event) => {
+            update({ title: event.currentTarget.value });
+          }}
+        />
+        <label htmlFor={`${id}-body`}>正文</label>
+        <textarea
+          id={`${id}-body`}
+          name="body"
+          value={form.body}
+          onChange={(event) => {
+            update({ body: event.currentTarget.value });
+          }}
+        />
+        <label htmlFor={`${id}-order`}>数字排序</label>
+        <input
+          id={`${id}-order`}
+          name="order_index"
+          inputMode="numeric"
+          value={form.order_index}
+          onChange={(event) => {
+            update({ order_index: event.currentTarget.value });
+          }}
+        />
+        <label htmlFor={`${id}-metadata`}>Metadata JSON</label>
+        <textarea
+          id={`${id}-metadata`}
+          name="metadata"
+          value={form.metadata}
+          onChange={(event) => {
+            update({ metadata: event.currentTarget.value });
+          }}
+        />
+      </fieldset>
+      {errorMessage !== null ? <p role="alert">{errorMessage}</p> : null}
+      {state.kind === "settlement_pending" ? (
+        <>
+          <p>尚未确认创建结果；继续确认会复用原操作身份和内容。</p>
+          <button
+            type="button"
+            onClick={() => {
+              void controller.continueCreate();
+            }}
+          >
+            继续确认
+          </button>
+        </>
+      ) : (
+        <button type="submit" disabled={!editable || !valid || !parentAvailable}>
+          {state.kind === "submitting" ? "正在创建…" : state.kind === "succeeded" ? "已创建" : "创建节点"}
+        </button>
+      )}
+      {state.kind === "succeeded" && state.refreshError !== null ? (
+        <p role="alert">节点已创建，但权威树刷新失败。</p>
+      ) : null}
+    </form>
+  );
+}

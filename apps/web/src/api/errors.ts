@@ -51,6 +51,8 @@ export const ERROR_MESSAGES = {
   "chapter.streaming_locked": "章节正在生成中，暂时不能重复开始。",
   "chapter.edit_not_allowed": "章节当前状态不允许编辑正文。",
   "review.git_ref_mismatch": "审核所依据的章节版本已变化，请刷新后重试。",
+  "review.auto_request_not_found": "自动审核请求不存在或已不可访问。",
+  "review.intent_requires_review": "创作意图或规则已变化，请重新提交审核。",
   "review.report_not_found": "审核报告不存在或已不可用。",
   "review.report_stale": "审核报告已过期，请刷新章节与最新报告。",
   "content_safety.blocked": "内容未通过安全检查，请修改当前正文后再提交。",

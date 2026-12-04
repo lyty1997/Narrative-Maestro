@@ -43,9 +43,11 @@ M1 内测阶段要让后端系统能在**一台资源受限的服务器**上稳�
 
 **要点**：① 只有 Caddy 对公网开 443，PostgreSQL/Gitea/Valkey 全在 compose 内网，宿主不映射它们的端口到公网（安全边界详见 [`security-boundary.md`](./security-boundary.md) §7）。② 后端调 Gitea 走容器内网 `http://gitea:3000`，与对外 `ROOT_URL` 解耦。③ 备份到 COS 走同地域内网，不吃公网流量包。
 
-M1 AutoReviewCoordinator 与 API 同进程，不新增 queue 容器、端口或 Valkey 权威状态。API 启动完成 DB/event schema 校验后立即
-恢复扫描，运行期周期扫描；shutdown 先 stop-admit/停 timer，再交 ReviewerService drain 当前任务。进程重启只丢低延迟通知，
-`review.auto_requested` 与 PG idempotency 仍可恢复；完整生命周期见 `../backend/services/auto-review-spec.md`。
+M1 AutoReviewCoordinator 与 API 同进程，不新增 queue 容器、端口或 Valkey 权威状态。扫描独占最多 1 条 system 连接并只暴露
+只读仓储；连接、语句和客户端扫描截止、网络静默时的销毁重建，以及角色校验见 `../backend/services/auto-review-spec.md §6`。
+专用池不可用时不会主动退出已运行的 API，审核请求保留并按周期恢复；数据库全局不可用仍可能使业务请求失败或令既有共享池启动断言失败，
+`/healthz` 不代表审核可用。shutdown 先 stop-admit/停 timer，
+并限时回收扫描池，同时交 ReviewerService drain；进程重启只丢低延迟通知，`review.auto_requested` 与 PG idempotency 仍可恢复。
 
 ## 3. 资源预算与调优（2C2G 硬约束）
 
@@ -169,7 +171,9 @@ volumes: { pgdata: {}, gitea: {}, caddy_data: {}, caddy_config: {} }
 > **坑**：`caddy_data` 必须是命名卷持久化，否则容器重建丢证书/ACME 账号，生产会触发 Let's Encrypt 速率限制。
 
 3. **应用容器 healthcheck 探 `/readyz`**（见 §7），配 `depends_on: condition: service_healthy` 保证起停顺序。
-4. **优雅关闭已就绪**：`apps/api/src/server.ts` 已实现 SIGTERM/SIGINT → 停新连接 → drain 双池 → 10s 超时强退 + `uncaughtException/unhandledRejection` fatal 兜底（#30 已实现）。compose `stop_grace_period` 设 15s 与之对齐即可，**无需重写**。
+4. **优雅关闭**：`apps/api/src/server.ts` 接收 SIGTERM/SIGINT 后停止新连接和自动审核接单、收敛 Agent、再释放共享连接；进程级
+   强退上限为 45 秒，并保留 `uncaughtException/unhandledRejection` fatal 兜底。生产 compose 应将 `stop_grace_period` 设置为
+   大于 45 秒并实测部署配置；这里是设计要求，不表示已完成生产配置或部署验收。
 
 ## 5. 反向代理与 TLS（Caddy）
 
@@ -323,6 +327,9 @@ DoD 仍以三类依赖全部接线为准，不能静默省略 Valkey。
 - `db:rollback`——引导账本 → **受守卫地读取** `version DESC` 集合 → 逐个跑 `migrations/<version>.down.sql` + `DELETE` 账本行（同事务）。账本空 → 干净 no-op（空库 rollback-first 不再依赖各 down 脚本自身 `IF EXISTS`；但 down 脚本仍保留 `IF EXISTS` 作纵深，容许被直接手动执行）。
 - 两个 runner 都必须先以 command substitution 捕获完整查询输出并检查退出码，再解析行；连接失败、SQL/schema 错误与合法空结果严格区分。任何账本查询失败都在执行 migration/down 之前明确退出，禁止把未知状态当 fresh/empty。Bash process substitution 的子进程退出码不受外层 `set -e` 保护，不得用于承载外部账本查询。
 
+审核基线迁移 0014 和 0017 通过 `DATABASE_URL` 连接同一管理库，复用服务端 v1 校验器。runner 先核对 Compose 目标的集群身份、数据库与用户，再用同一事务执行预检、DDL 和记账。预检失败时按报出的 Rule 或章节 ID 核对原始数据，完成显式修复后重跑 `pnpm db:migrate`。
+在审章节只检查活动项目中仍可读取的章节。预检使用章节详情的投影条件，已成功的请求不能仍处于在审状态，最终失败事件须与同一请求的 `failed_final` 幂等记录匹配。
+
 **加一个迁移的标准流程**：
 1. 建 `packages/core/migrations/NNNN_desc.sql`（up）与 `NNNN_desc.down.sql`（down，与 up 严格对称、每条 DDL 带 `IF EXISTS` 保证可空跑）。子对象的 `DROP ... IF EXISTS` 不保护父表：例如删列必须写 `ALTER TABLE IF EXISTS ... DROP COLUMN IF EXISTS ...`。`NNNN` 四位、字典序即执行序。
 2. 若改表结构：同步 `packages/core/src/db/schema.ts` 的 Drizzle 镜像（列名 / 可空），否则 `schema-guards.test.ts` #11 漂移守护会红。
@@ -338,7 +345,10 @@ DoD 仍以三类依赖全部接线为准，不能静默省略 Valkey。
 
 `packages/core/src/db/client.ts` 双物理池（app_user / system_role）现已注入健壮性选项（commit `a60ccff`）：`connect_timeout` 10s / `idle_timeout` 30s / `max_lifetime` 30min + `statement_timeout` 30s / `idle_in_transaction_session_timeout` 60s（GUC 硬上限）+ `application_name`（`nm-app`/`nm-system`，`pg_stat_activity` 溯源）。各项经 env 可覆盖（`DB_*`，见 `.env.example`）。
 
-**与 §3.2 的协同约束**：单池 `max` 默认 10，双池共用即最多 ~20 连接，须 < `postgresql.conf` 的 `max_connections=30`（留余量给 admin/备份）。生产按 §3.1 内存预算，建议 app 池 `DB_MAX_CONNECTIONS` 压到 10–15。
+**与 §3.2 的协同约束**：app/system 双池各自 `max` 默认 10，AutoReviewCoordinator 专用池再最多 1 条；单 API 实例上限为
+`2 × DB_MAX_CONNECTIONS + 1`，默认最多约 21 条。容量必须按 `API 实例数 × 上式 + 其他服务/管理/备份 + PG 保留连接 ≤
+max_connections` 预算；文档中的 `max_connections=30` 是设计基线，不能代替生产实测。调整 `DB_MAX_CONNECTIONS` 前须同时考虑
+双池与专用池，不能用 15 假设在 30 连接上仍有管理余量。扫描不可用的日志不等于最老请求年龄指标，积压告警需另行建设。
 
 ## 10. 可观测性（#40）
 

@@ -85,6 +85,10 @@ async function main(): Promise<void> {
           process.exit(1);
         });
     });
+    // 先同步停止协调器接单，再取消 Reviewer，避免 shutdown 期间重新派发。
+    void container.autoReviewCoordinator.close().catch(() => {
+      rootLogger.error({ event: "auto_review.shutdown_failed" }, "自动审核协调器关闭失败");
+    });
     // `close()` 幂等；这里只提前触发任务级 abort，让 SSE 主动收敛，完整资源关闭仍由上方回调统一验错。
     void container.writerGenerationService.close().catch((writerCloseErr: unknown) => {
       rootLogger.error(

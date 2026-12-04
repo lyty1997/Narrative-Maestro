@@ -1,0 +1,582 @@
+"use client";
+
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：在项目工作台中装配权威大纲树与节点操作会话。
+ */
+
+import type { OutlineTreeNodeResource, OutlineTreeResponse } from "@narrative-maestro/shared";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
+import * as React from "react";
+
+import { presentApiError } from "../../api/errors.ts";
+import { AppState } from "../../ui/app-state.tsx";
+import { useWorkspaceProject } from "../workspace/project-context.tsx";
+import { OutlineConflictView } from "./conflict-view.tsx";
+import {
+  createOutlineCreateController,
+  type OutlineCreateController,
+  type OutlineCreateState
+} from "./create-controller.ts";
+import { OutlineCreateFormView } from "./create-form.tsx";
+import { OutlineDeleteAction } from "./delete-action.tsx";
+import { OutlineTree } from "./outline-tree.tsx";
+import { waitForOutlineOperation } from "./operation-utils.ts";
+import { OutlinePatchFormView } from "./patch-form.tsx";
+import { createOutlineSelectionSession, type OutlineSelectionSession } from "./selection-session.ts";
+import { cachedOutlineTree, findOutlineTreeNode, readFreshOutlineTree } from "./tree-refresh.ts";
+import { useOutlineTree } from "./use-outline-tree.ts";
+import styles from "./outline-workbench.module.css";
+
+interface SessionEntry {
+  readonly session: OutlineSelectionSession;
+  readonly unsubscribe: () => void;
+}
+
+function useCreateOwner(
+  projectId: string,
+  client: QueryClient
+): {
+  readonly owner: OutlineCreateController | null;
+  readonly state: OutlineCreateState | null;
+} {
+  const [binding, setBinding] = React.useState<{
+    readonly projectId: string;
+    readonly client: QueryClient;
+    readonly owner: OutlineCreateController;
+  } | null>(null);
+  React.useEffect(() => {
+    const source = createOutlineCreateController(projectId, client);
+    let active = true;
+    const owner: OutlineCreateController = {
+      ...source,
+      submit: () => {
+        if (!active) return Promise.resolve(undefined);
+        const state = source.getSnapshot();
+        if (state.kind === "editing") {
+          const tree = cachedOutlineTree(client, projectId);
+          if (tree === undefined) return Promise.resolve(undefined);
+          const parentId = state.form.parent_id;
+          if (parentId !== null) {
+            const parent = findOutlineTreeNode(tree, parentId);
+            if (parent?.id !== parentId || parent.project_id !== projectId) return Promise.resolve(undefined);
+          }
+        }
+        return source.submit();
+      }
+    };
+    setBinding({ projectId, client, owner });
+    return () => {
+      active = false;
+      source.dispose();
+    };
+  }, [projectId, client]);
+  const owner = binding?.projectId === projectId && binding.client === client ? binding.owner : null;
+  const subscribe = React.useCallback(
+    (listener: () => void) => (owner === null ? () => undefined : owner.subscribe(listener)),
+    [owner]
+  );
+  const read = React.useCallback(() => owner?.getSnapshot() ?? null, [owner]);
+  const state = React.useSyncExternalStore(subscribe, read, () => null);
+  return { owner, state };
+}
+
+function parentsFromTree(
+  tree: OutlineTreeResponse
+): readonly Pick<OutlineTreeNodeResource, "id" | "title">[] {
+  const parents: Pick<OutlineTreeNodeResource, "id" | "title">[] = [];
+  const pending = [...tree.nodes].reverse();
+  while (pending.length > 0) {
+    const node = pending.pop();
+    if (node === undefined) break;
+    parents.push({ id: node.id, title: node.title });
+    for (let index = node.children.length - 1; index >= 0; index -= 1) {
+      const child = node.children[index];
+      if (child !== undefined) pending.push(child);
+    }
+  }
+  return parents;
+}
+
+function OutlineSelectionPane({
+  node,
+  session,
+  refresh
+}: Readonly<{
+  node: OutlineTreeNodeResource;
+  session: OutlineSelectionSession;
+  refresh: () => void;
+}>): React.ReactNode {
+  const state = React.useSyncExternalStore(session.subscribe, session.getSnapshot, session.getSnapshot);
+  const base = state.patch.kind === "editing" ? state.patch.base : state.patch.attempt.base;
+  const displayedNode = { ...base, children: node.children };
+  React.useEffect(() => {
+    session.syncNode(node);
+  }, [node, session, state.patch]);
+  return (
+    <section aria-label="当前节点" className={styles["editor"]}>
+      <div className={styles["sectionHeading"]}>
+        <div>
+          <p className={styles["eyebrow"]}>当前节点</p>
+          <h2>{displayedNode.title}</h2>
+        </div>
+        <OutlineDeleteAction
+          key={state.ownerVersion}
+          controller={state.deleteController}
+          node={displayedNode}
+          disabled={state.deleteBlocked}
+        />
+      </div>
+      {state.error !== null ? <p role="alert">节点操作状态异常，请重新读取。</p> : null}
+      {state.authorityChanged ? (
+        <div>
+          <p role="alert">服务端节点版本已更新，当前表单保留本地内容。</p>
+          <button type="button" onClick={session.reloadAuthoritative}>
+            放弃本地内容并加载最新版本
+          </button>
+        </div>
+      ) : null}
+      <div className={styles["formPanel"]}>
+        <OutlinePatchFormView controller={state.patchController} disabled={state.patchBlocked} />
+      </div>
+      {state.patch.kind === "succeeded" && state.patch.refreshError !== null ? (
+        <button type="button" onClick={refresh}>
+          重新读取大纲
+        </button>
+      ) : null}
+      <OutlineConflictView controller={state.conflictController} />
+    </section>
+  );
+}
+
+function RetainedOperation({
+  entry,
+  node,
+  select,
+  refresh,
+  remove
+}: Readonly<{
+  entry: SessionEntry;
+  node: OutlineTreeNodeResource | undefined;
+  select: (id: string) => void;
+  refresh: () => void;
+  remove: (id: string) => void;
+}>): React.ReactNode {
+  const state = React.useSyncExternalStore(
+    entry.session.subscribe,
+    entry.session.getSnapshot,
+    entry.session.getSnapshot
+  );
+  const id = entry.session.nodeId;
+  if (state.deletion.kind === "succeeded") {
+    return (
+      <section className={styles["notice"]} aria-label="已确认的删除">
+        <p>节点删除已确认{state.deletion.refreshError === null ? "。" : "，但权威树刷新尚未完成。"}</p>
+        {node === undefined ? (
+          <button
+            type="button"
+            onClick={() => {
+              remove(id);
+            }}
+          >
+            关闭
+          </button>
+        ) : (
+          <button type="button" onClick={refresh}>
+            重新读取大纲
+          </button>
+        )}
+      </section>
+    );
+  }
+  if (node !== undefined) {
+    return (
+      <section className={styles["notice"]} aria-label="保留的节点操作">
+        <p>“{node.title}”仍有未保存或未结算的操作。</p>
+        <button
+          type="button"
+          onClick={() => {
+            select(id);
+          }}
+        >
+          继续处理
+        </button>
+      </section>
+    );
+  }
+  return (
+    <section className={styles["notice"]} aria-label="不在当前树中的节点操作">
+      <p>该节点已不在当前树中，本地记录仍保留；不能继续写入。</p>
+      {state.patch.kind === "editing" ? (
+        <pre>{`标题：${state.patch.form.title}\n正文：\n${state.patch.form.body}\n数字排序：${state.patch.form.order_index}\nMetadata：\n${state.patch.form.metadata}`}</pre>
+      ) : null}
+      {state.patch.kind === "outcome_unknown" ? (
+        <button type="button" onClick={() => void state.patchController.checkAgain()}>
+          重新读取结果
+        </button>
+      ) : null}
+      {state.deletion.kind === "settlement_pending" ? (
+        <button type="button" onClick={() => void state.deleteController.checkAgain()}>
+          重新读取删除结果
+        </button>
+      ) : null}
+      <OutlineConflictView controller={state.conflictController} allowLoad={false} />
+    </section>
+  );
+}
+
+function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>): React.ReactElement {
+  const client = useQueryClient();
+  const query = useOutlineTree(projectId);
+  const create = useCreateOwner(projectId, client);
+  const [selectedId, setSelectedId] = React.useState<string | null>(null);
+  const selectedRef = React.useRef<string | null>(null);
+  const entries = React.useRef(new Map<string, SessionEntry>()).current;
+  const mounted = React.useRef(false);
+  const [, changed] = React.useReducer((value: number) => value + 1, 0);
+  const [showCreate, setShowCreate] = React.useState(false);
+  const [selectionError, setSelectionError] = React.useState<unknown>(null);
+  const [refreshError, setRefreshError] = React.useState<unknown>(null);
+  const [refreshing, setRefreshing] = React.useState(false);
+  const refreshOwner = React.useRef<AbortController | null>(null);
+  const handledCreate = React.useRef<string | null>(null);
+  const [recoveredCreate, setRecoveredCreate] = React.useState<string | null>(null);
+
+  React.useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      refreshOwner.current?.abort();
+      for (const entry of entries.values()) {
+        entry.unsubscribe();
+        entry.session.dispose();
+      }
+      entries.clear();
+    };
+  }, [entries]);
+
+  const removeEntry = React.useCallback(
+    (id: string): void => {
+      const entry = entries.get(id);
+      if (entry === undefined) return;
+      entry.unsubscribe();
+      entry.session.dispose();
+      entries.delete(id);
+      if (mounted.current) changed();
+    },
+    [entries]
+  );
+
+  const select = React.useCallback(
+    (id: string): void => {
+      const tree = cachedOutlineTree(client, projectId);
+      const node = tree === undefined ? undefined : findOutlineTreeNode(tree, id);
+      if (node?.id !== id || node.project_id !== projectId) {
+        setSelectionError(new Error("节点已不在当前权威树中"));
+        return;
+      }
+      const previous = selectedRef.current;
+      if (previous !== null && previous !== id && entries.get(previous)?.session.canEvict())
+        removeEntry(previous);
+      if (!entries.has(id)) {
+        try {
+          const session = createOutlineSelectionSession(node, client);
+          const unsubscribe = session.subscribe(() => {
+            if (!mounted.current) return;
+            if (session.getSnapshot().deletion.kind === "succeeded" && selectedRef.current === id) {
+              selectedRef.current = null;
+              setSelectedId(null);
+            }
+            changed();
+          });
+          entries.set(id, { session, unsubscribe });
+        } catch (error: unknown) {
+          setSelectionError(error);
+          return;
+        }
+      }
+      setSelectionError(null);
+      selectedRef.current = id;
+      setSelectedId(id);
+    },
+    [client, entries, projectId, removeEntry]
+  );
+
+  const refresh = React.useCallback((): void => {
+    if (refreshOwner.current !== null) return;
+    const owner = new AbortController();
+    refreshOwner.current = owner;
+    setRefreshing(true);
+    setRefreshError(null);
+    const timer = setTimeout(() => {
+      owner.abort(new Error("大纲读取超时"));
+    }, 30_000);
+    void waitForOutlineOperation(readFreshOutlineTree(client, projectId, owner.signal), owner.signal)
+      .then((tree) => {
+        if (!mounted.current || owner.signal.aborted) return;
+        for (const [id, entry] of entries) {
+          const node = findOutlineTreeNode(tree, id);
+          if (node?.id === id) entry.session.syncNode(node, true);
+        }
+        if (create.state?.kind === "succeeded")
+          setRecoveredCreate(create.state.operation.identity.idempotencyKey);
+      })
+      .catch((error: unknown) => {
+        if (mounted.current && !owner.signal.aborted) setRefreshError(error);
+        else if (mounted.current && owner.signal.reason instanceof Error)
+          setRefreshError(owner.signal.reason);
+      })
+      .finally(() => {
+        clearTimeout(timer);
+        if (refreshOwner.current === owner) refreshOwner.current = null;
+        if (mounted.current) setRefreshing(false);
+      });
+  }, [client, create.state, entries, projectId]);
+
+  const tree = query.isSuccess ? query.data : undefined;
+  const selectedNode =
+    tree === undefined || selectedId === null ? undefined : findOutlineTreeNode(tree, selectedId);
+  const exactSelectedNode = selectedNode?.id === selectedId ? selectedNode : undefined;
+  React.useEffect(() => {
+    if (
+      selectedId !== null &&
+      tree !== undefined &&
+      exactSelectedNode === undefined &&
+      selectedRef.current === selectedId
+    ) {
+      selectedRef.current = null;
+      setSelectedId(null);
+    }
+  }, [exactSelectedNode, selectedId, tree]);
+
+  React.useEffect(() => {
+    if (create.state?.kind !== "succeeded") return;
+    const key = create.state.operation.identity.idempotencyKey;
+    if (handledCreate.current === key || (create.state.refreshError !== null && recoveredCreate !== key))
+      return;
+    const latest = cachedOutlineTree(client, projectId);
+    if (latest === undefined) return;
+    handledCreate.current = key;
+    const created = findOutlineTreeNode(latest, create.state.node.id);
+    if (created?.id === create.state.node.id) select(created.id);
+  }, [client, create.state, projectId, recoveredCreate, select, tree]);
+
+  const startCreate = (parentId: string | null): void => {
+    if (create.owner === null || create.state === null) return;
+    if (create.state.kind === "succeeded") {
+      const key = create.state.operation.identity.idempotencyKey;
+      if (create.state.refreshError !== null && recoveredCreate !== key) {
+        setShowCreate(true);
+        return;
+      }
+      create.owner.startNew(parentId);
+    } else if (create.state.kind === "editing") {
+      create.owner.setForm({ ...create.state.form, parent_id: parentId });
+    }
+    setShowCreate(true);
+  };
+
+  if (query.isPending || create.owner === null || create.state === null) {
+    return (
+      <AppState
+        model={{
+          kind: "loading",
+          title: "正在读取大纲",
+          description: "正在加载当前项目的权威树。",
+          skeletonRows: 3
+        }}
+      />
+    );
+  }
+  if (query.isError || tree === undefined) {
+    const presentation = presentApiError(query.error);
+    if (presentation.kind === "api_error" && presentation.httpStatus === 401) {
+      return (
+        <AppState
+          model={{
+            kind: "unauthorized",
+            title: "登录状态已失效",
+            description: "请重新登录后查看大纲。",
+            actions: []
+          }}
+        />
+      );
+    }
+    if (
+      presentation.kind === "api_error" &&
+      presentation.errorCode === "project.not_found" &&
+      presentation.httpStatus === 404
+    ) {
+      return (
+        <AppState
+          model={{
+            kind: "not_found",
+            title: "找不到该项目",
+            description: "项目可能已删除，或不属于当前工作区。",
+            actions: []
+          }}
+        />
+      );
+    }
+    return (
+      <AppState
+        model={{
+          kind: "error",
+          title: "大纲加载失败",
+          error: query.error,
+          actions: [
+            { kind: "action", id: "retry-outline", label: "重新读取", intent: "primary", onSelect: refresh }
+          ]
+        }}
+      />
+    );
+  }
+  const parents = parentsFromTree(tree);
+  const selectedEntry = selectedId === null ? undefined : entries.get(selectedId);
+  const retained = [...entries.entries()].filter(
+    ([id, entry]) => (id !== selectedId || exactSelectedNode === undefined) && !entry.session.canEvict()
+  );
+  const recovered =
+    create.state.kind === "succeeded" && recoveredCreate === create.state.operation.identity.idempotencyKey;
+  return (
+    <section className={styles["workbench"]} aria-label="大纲工作台">
+      <header className={styles["header"]}>
+        <div>
+          <p className={styles["eyebrow"]}>OUTLINE</p>
+          <h1>大纲规划</h1>
+          <p>组织故事节点，按数字排序维护结构。</p>
+        </div>
+        <div className={styles["headerActions"]}>
+          <button type="button" disabled={refreshing} onClick={refresh}>
+            {refreshing ? "正在读取…" : "重新读取"}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              startCreate(exactSelectedNode?.id ?? null);
+            }}
+          >
+            新建节点
+          </button>
+        </div>
+      </header>
+      {selectionError !== null ? <p role="alert">无法安全选择该节点，请重新读取大纲。</p> : null}
+      {refreshError !== null ? <p role="alert">大纲读取失败，请稍后重试。</p> : null}
+      <div className={styles["layout"]}>
+        <section className={styles["treePanel"]} aria-label="大纲树">
+          <div className={styles["sectionHeading"]}>
+            <h2>故事结构</h2>
+            <span>{parents.length} 个节点</span>
+          </div>
+          {tree.nodes.length === 0 ? (
+            <AppState
+              model={{
+                kind: "empty",
+                title: "还没有大纲节点",
+                description: "从第一个节点开始组织故事。",
+                actions: [
+                  {
+                    kind: "action",
+                    id: "create-first",
+                    label: "创建首个节点",
+                    intent: "primary",
+                    onSelect: () => {
+                      startCreate(null);
+                    }
+                  }
+                ]
+              }}
+            />
+          ) : (
+            <OutlineTree
+              nodes={tree.nodes}
+              renderNode={(node) => (
+                <button
+                  type="button"
+                  className={styles["treeNode"]}
+                  aria-pressed={selectedId === node.id}
+                  onClick={() => {
+                    select(node.id);
+                  }}
+                >
+                  <span>{node.title}</span>
+                  {entries.get(node.id)?.session.canEvict() === false ? <small>有未完成操作</small> : null}
+                </button>
+              )}
+            />
+          )}
+        </section>
+        {exactSelectedNode !== undefined && selectedEntry !== undefined ? (
+          <OutlineSelectionPane
+            key={selectedId}
+            node={exactSelectedNode}
+            session={selectedEntry.session}
+            refresh={refresh}
+          />
+        ) : (
+          <section className={styles["editor"]}>
+            <h2>选择一个节点</h2>
+            <p>选择故事结构中的节点，查看或编辑其内容。</p>
+          </section>
+        )}
+      </div>
+      {showCreate ? (
+        <section className={styles["createPanel"]} aria-label="新建大纲节点">
+          <div className={styles["sectionHeading"]}>
+            <h2>新建节点</h2>
+            <button
+              type="button"
+              onClick={() => {
+                setShowCreate(false);
+              }}
+            >
+              收起
+            </button>
+          </div>
+          {recovered ? (
+            <p>节点已创建，权威树已重新读取。</p>
+          ) : (
+            <OutlineCreateFormView controller={create.owner} parents={parents} />
+          )}
+          {create.state.kind === "succeeded" ? (
+            create.state.refreshError !== null && !recovered ? (
+              <button type="button" onClick={refresh}>
+                重新读取大纲
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  startCreate(exactSelectedNode?.id ?? null);
+                }}
+              >
+                继续新建
+              </button>
+            )
+          ) : null}
+        </section>
+      ) : null}
+      {retained.length > 0 ? (
+        <aside className={styles["retained"]} aria-label="保留的操作">
+          <h2>待处理的节点操作</h2>
+          {retained.map(([id, entry]) => (
+            <RetainedOperation
+              key={id}
+              entry={entry}
+              node={findOutlineTreeNode(tree, id)}
+              select={select}
+              refresh={refresh}
+              remove={removeEntry}
+            />
+          ))}
+        </aside>
+      ) : null}
+    </section>
+  );
+}
+
+export function OutlineWorkbench(): React.ReactElement {
+  const project = useWorkspaceProject();
+  return <ProjectOutlineWorkbench key={project.id} projectId={project.id} />;
+}

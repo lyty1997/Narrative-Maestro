@@ -53,6 +53,7 @@ interface DecisionSeed {
   readonly projectId: string;
   readonly volumeId: string;
   readonly chapterId: string;
+  readonly ruleId: string;
   readonly chapterRevision: number;
   readonly report: ReviewReportRecord;
 }
@@ -128,7 +129,8 @@ function createDecisionService(transaction: WithTenantTransaction = withTenantTr
     toChapterSnapshot: (chapter): unknown => ({ id: chapter.id }),
     toChapterReviewDecisionSnapshot: chapterDetailToResource,
     toChapterVersionSnapshot: (result): unknown => ({ sha: result.version.gitRef }),
-    toChapterConflictCurrent
+    toChapterConflictCurrent,
+    toRuleConflictCurrent: (rule): unknown => ({ id: rule.id, revision: rule.revision })
   });
 }
 
@@ -187,6 +189,9 @@ async function insertReport(
       chapterId: seed.chapterId,
       reviewedChapterRevision: seed.chapterRevision - 1,
       reviewedGitRef: options.reviewedGitRef ?? GIT_REF,
+      reviewedRuleId: seed.ruleId,
+      reviewedRuleRevision: 1,
+      reviewedAuthorIntentIds: [],
       conclusion,
       overallRecommendation: recommendationFor(conclusion),
       issues: [],
@@ -200,6 +205,7 @@ async function seedDecision(options: Readonly<DecisionSeedOptions> = {}): Promis
   const projectId = createUuidV7();
   const volumeId = createUuidV7();
   const chapterId = createUuidV7();
+  const ruleId = createUuidV7();
   const chapterRevision = options.chapterRevision ?? 8;
   const gitRef = options.gitRef ?? GIT_REF;
 
@@ -236,6 +242,16 @@ async function seedDecision(options: Readonly<DecisionSeedOptions> = {}): Promis
       chapterNumber: 1,
       title: "待用户审核章节"
     });
+    await db.rules.insertRule({
+      id: ruleId,
+      tenantId: ctx.tenantId,
+      projectId,
+      volumeId,
+      chapterNumber: 1,
+      detailedOutline: "",
+      writingConstraints: {},
+      hookDesign: {}
+    });
   });
   await client.system`
     update chapters
@@ -247,7 +263,7 @@ async function seedDecision(options: Readonly<DecisionSeedOptions> = {}): Promis
     where id = ${chapterId}
   `;
 
-  const base = { ctx, projectId, volumeId, chapterId, chapterRevision };
+  const base = { ctx, projectId, volumeId, chapterId, chapterRevision, ruleId };
   const report = await insertReport(base, {
     reviewedGitRef: gitRef,
     conclusion: options.conclusion ?? "must_rollback"
@@ -636,11 +652,20 @@ describe("ChapterService 用户审核决策真 PG 纵切", () => {
                         event.kind === "chapter.status_changed"
                           ? Promise.reject(new Error("injected event append failure"))
                           : db.eventStore.append(event),
-                      list: db.eventStore.list.bind(db.eventStore)
+                      list: db.eventStore.list.bind(db.eventStore),
+                      findAutoReviewEventById: db.eventStore.findAutoReviewEventById.bind(db.eventStore),
+                      reconcileAutoReviewSettlement: db.eventStore.reconcileAutoReviewSettlement.bind(
+                        db.eventStore
+                      ),
+                      listAutoReviewSettlements: db.eventStore.listAutoReviewSettlements.bind(db.eventStore)
                     }
                   }
                 : {
                     idempotency: {
+                      readLegacyVersionResponse: db.idempotency.readLegacyVersionResponse.bind(
+                        db.idempotency
+                      ),
+                      hasOperation: db.idempotency.hasOperation.bind(db.idempotency),
                       begin: db.idempotency.begin.bind(db.idempotency),
                       markSucceeded: () => Promise.reject(new Error("injected success terminal failure")),
                       markFailedRetryable: db.idempotency.markFailedRetryable.bind(db.idempotency),

@@ -137,6 +137,9 @@ Writer 相对于 Reviewer 的差异集中在**取材权重**上：同样一份�
 
 其它信息（如远期伏笔、世界规则全集、非在场人物）在预算紧张时优先让位。
 
+M1 的非空 `writing_constraints` 和 `hook_design`（含作者意图）与章节细纲同为必须输入；不得截断或丢弃其中任何部分。
+必需基线超出输入预算时，编排器抛出 `BudgetExceededError`。Writer 在调用 provider 或写入 Gitea 之前返回 HTTP 503 `llm.gateway_circuit_tripped`，在 `params` 给出 `gateway_error_code=llm.budget_exceeded`、`input_budget_tokens` 与 `required_tokens`。该结果写入 `failed_final`，同 key 重试重放原 HTTP 错误。卷目标与最近章节仍按装配规范裁剪。
+
 ### 4.3 上下文原则
 
 Writer 不应基于孤立 prompt 进行无结构生成，而应在统一的上下文装配框架下工作——它的正文生成建立在已确认结构、长期事实与当前任务目标之上，而不是仅凭即时语言联想推进。这条原则同时意味着：Writer 在上下文明显缺失时，应该返回"需要补齐"的信号，而不是自己发明结构性事实去补。
@@ -265,6 +268,12 @@ M1 Writer 仍须遵守所有正文 commit 的 L3 内容安全门禁：terminal u
 完整聚合输出，扫描通过后在 Gitea 写入前再次验 owner，才按任务开始时的 expected base 提交。随机 owner token 不是 fencing token；迟到任务还必须
 由 Gitea base guard 与 PG revision CAS 拒绝。若 Gitea 已写而 PG 结果不明，只能用持久化 task identity、commit
 trailer、正文 hash 与 usage 证据恢复，不得重新调用模型后按“文本相似”猜测复用。
+
+首次进入 `DRAFTING.streaming` 的事务同时追加 `chapter.status_changed` v2，携带该 task 实际消费的完整
+`review_basis`（含 Rule identity、revision、细纲、写作约束、钩子和有序 intent IDs）。该事件不含章节正文或 prompt。
+同 key reclaim 无论恢复已提交正文还是重新调用 provider，都必须使用该 task 唯一且可验证的快照；最终生成事务以同一
+快照创建 auto request。历史 v1 起始事件继续可读，但在途任务缺少可证明的完整快照时 fail loud，不读取 current Rule
+猜测、不回填旧事件或伪造 request；显式开启的新任务使用新的身份和当时 Rule。
 
 进程 shutdown 属于任务级取消：同一 `AbortSignal` 必须贯穿 Context / 内容安全 / Gitea / Gateway，数据库阶段则以
 Writer 专用短语句上限保证有界返回。取消后仍须等待章节收敛到 `DRAFTING.paused`、租约 compare-and-release 完成及

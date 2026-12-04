@@ -22,6 +22,7 @@ import type { DbClient } from "@narrative-maestro/core";
 
 // 白盒：直接 reach 进 core 内部 schema（schema.ts 不进 core 公共 index，是查询层内部件）。
 import {
+  autoReviewScanWorkset,
   chapters,
   chapterVersions,
   conversationMessages,
@@ -54,6 +55,7 @@ const TABLES: readonly Table[] = [
   chapters,
   chapterVersions,
   eventStore,
+  autoReviewScanWorkset,
   llmUsageEvents,
   quotaMonthlyBuckets,
   reviewReports,

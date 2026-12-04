@@ -12,6 +12,8 @@
  * 的 listVersions/getVersion/diffVersions）；③ re-export 结果类型，保持包根 `export *` 的公开面与拆分前一致。
  * 具体实现与设计抉择分见各子模块；跨存储一致性模型见 chapter-publish-spec §3.5。
  */
+import type { AutoReviewSummary } from "@narrative-maestro/shared";
+
 import type {
   ChapterId,
   CommandContext,
@@ -22,15 +24,18 @@ import type {
 } from "../context.ts";
 import type {
   IdempotentOutcome,
+  TenantDb,
   WithIdempotentUnitOfWork,
   WithTenantTransaction
 } from "../db/transaction.ts";
 import type { CreateChapterReviewDecisionCommand, SaveDraftCommand } from "../domain/commands.ts";
-import type { ChapterRecord } from "../domain/records.ts";
+import type { ChapterRecord, RuleRecord } from "../domain/records.ts";
 import type { ReviewReportRecord } from "../domain/review-report.ts";
 import { DomainError } from "../errors.ts";
 import type { ChapterListQuery, DraftSaveResult } from "../repositories/chapter-repository.ts";
 import { DraftRevisionConflictError } from "../repositories/pg/errors.ts";
+import { readAutoReviewSummary } from "./auto-review-projection.ts";
+import type { AutoReviewWakeSink } from "./auto-review-trigger.ts";
 import { type ChapterReviewDecisionResult, createChapterReviewDecision } from "./chapter-review-decision.ts";
 import {
   chapterWriteInvariant,
@@ -68,6 +73,7 @@ export type { ChapterReviewDecisionResult };
 export interface ChapterDetail {
   readonly chapter: ChapterRecord;
   readonly latestReview: ReviewReportRecord | null;
+  readonly autoReview?: AutoReviewSummary;
 }
 
 export interface ChapterWithContent extends ChapterDetail {
@@ -118,6 +124,19 @@ export interface ChapterServiceDeps {
   readonly toChapterVersionSnapshot: (result: ChapterPublishResult) => unknown;
   // 三类章节乐观锁冲突 → JSON-safe current（API 边界注入经 Zod 校验的 wire mapper）。
   readonly toChapterConflictCurrent: ChapterConflictCurrentMapper;
+  readonly toRuleConflictCurrent: (rule: Readonly<RuleRecord>) => unknown;
+  readonly autoReviewWakeSink?: AutoReviewWakeSink;
+  readonly onBackgroundError?: (context: string, error: unknown) => void;
+}
+
+async function requireStableChapterDetail(tx: TenantDb, chapterId: ChapterId): Promise<ChapterRecord> {
+  const chapter = await requireVisibleChapter(tx, chapterId);
+  if (chapter.status !== "REVIEWING") return chapter;
+  // 成功结算需更新章节行；短事务内先持锁，使 REVIEWING 与 request/status 投影属于同一条版本线。
+  const locked = await tx.chapters.lockChapterForReviewDecision(chapterId);
+  if (locked !== null) return locked;
+  await requireVisibleChapter(tx, chapterId);
+  throw chapterWriteInvariant("章节详情读取无法锁定仍可见的 REVIEWING 章节");
 }
 
 export function createChapterService(deps: Readonly<ChapterServiceDeps>): ChapterService {
@@ -145,18 +164,20 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
 
     getChapterDetail(ctx, chapterId) {
       return deps.withTenantTransaction(ctx, async (tx) => {
-        const chapter = await requireVisibleChapter(tx, chapterId);
+        const chapter = await requireStableChapterDetail(tx, chapterId);
         await requireOwningProject(tx, chapter.projectId, chapterId);
         const latestReview = await tx.reviewReports.findLatestByChapter(chapter.projectId, chapter.id);
-        return { chapter, latestReview };
+        const autoReview = await readAutoReviewSummary(ctx, tx, chapter);
+        return { chapter, latestReview, ...(autoReview === undefined ? {} : { autoReview }) };
       });
     },
 
     async getChapterWithContent(ctx, chapterId) {
       const read = await deps.withTenantTransaction(ctx, async (tx) => {
-        const chapter = await requireVisibleChapter(tx, chapterId);
+        const chapter = await requireStableChapterDetail(tx, chapterId);
         const project = await requireOwningProject(tx, chapter.projectId, chapterId);
         const latestReview = await tx.reviewReports.findLatestByChapter(chapter.projectId, chapter.id);
+        const autoReview = await readAutoReviewSummary(ctx, tx, chapter);
         if (chapter.gitRef === null) {
           throw new DomainError("gitea.version_not_found", {
             params: { chapter_id: chapterId, sha: null }
@@ -165,6 +186,7 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
         return {
           chapter,
           latestReview,
+          ...(autoReview === undefined ? {} : { autoReview }),
           gitRepoPath: project.gitRepoPath,
           filePath: buildChapterFilePath(chapter.chapterNumber),
           gitRef: chapter.gitRef
@@ -178,7 +200,12 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
           params: { chapter_id: chapterId, sha: read.gitRef }
         });
       }
-      return { chapter: read.chapter, latestReview: read.latestReview, content: file.content };
+      return {
+        chapter: read.chapter,
+        latestReview: read.latestReview,
+        ...(read.autoReview === undefined ? {} : { autoReview: read.autoReview }),
+        content: file.content
+      };
     },
 
     listChapters(ctx, projectId, query) {

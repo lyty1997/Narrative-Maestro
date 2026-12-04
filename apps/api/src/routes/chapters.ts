@@ -29,8 +29,8 @@ import type {
 import {
   ChapterDetailQuerySchema,
   ChapterGenerateRequestSchema,
-  ChapterPublishRequestSchema,
-  ChapterRevertRequestSchema,
+  ChapterPublishWireSchema,
+  ChapterRevertWireSchema,
   DraftPatchRequestSchema,
   ReviewCreateRequestSchema,
   ReviewDecisionCreateRequestSchema
@@ -231,6 +231,7 @@ export function createChapterRoutes(deps: Readonly<ChapterRouteDeps>): Hono<AppE
     const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found", "chapter_id");
     const body = await parseJsonBody(c, ReviewCreateRequestSchema);
     const command: ReviewChapterCommand = {
+      autoReviewRequestId: body.auto_review_request_id,
       chapterId,
       chapterRevision: body.chapter_revision,
       gitRef: body.git_ref,
@@ -276,14 +277,17 @@ export function createChapterRoutes(deps: Readonly<ChapterRouteDeps>): Hono<AppE
     const ctx = c.get("tenantContext");
     const requestContext = c.get("requestContext");
     const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found", "chapter_id");
-    const body = await parseJsonBody(c, ChapterPublishRequestSchema);
+    const body = await parseJsonBody(c, ChapterPublishWireSchema);
     const command: PublishChapterCommand = {
       chapterId,
       chapterRevision: body.chapter_revision,
       draftRevision: body.draft_revision,
       baseGitRef: body.base_git_ref,
       commitMessage: body.commit_message,
-      submitForReview: body.submit_for_review
+      submitForReview: body.submit_for_review,
+      ...("review_rule_id" in body
+        ? { reviewRuleId: body.review_rule_id, reviewRuleRevision: body.review_rule_revision }
+        : {})
     };
     const cmdCtx = requireCommandContext(c, "chapter.publish");
     const outcome = await deps.chapterService.publish(ctx, requestContext, command, cmdCtx);
@@ -301,13 +305,16 @@ export function createChapterRoutes(deps: Readonly<ChapterRouteDeps>): Hono<AppE
     const ctx = c.get("tenantContext");
     const requestContext = c.get("requestContext");
     const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found", "chapter_id");
-    const body = await parseJsonBody(c, ChapterRevertRequestSchema);
+    const body = await parseJsonBody(c, ChapterRevertWireSchema);
     const command: RevertChapterCommand = {
       chapterId,
       chapterRevision: body.chapter_revision,
       targetSha: body.target_sha,
       commitMessage: body.commit_message,
-      submitForReview: body.submit_for_review
+      submitForReview: body.submit_for_review,
+      ...("review_rule_id" in body
+        ? { reviewRuleId: body.review_rule_id, reviewRuleRevision: body.review_rule_revision }
+        : {})
     };
     const cmdCtx = requireCommandContext(c, "chapter.revert");
     const outcome = await deps.chapterService.revert(ctx, requestContext, command, cmdCtx);

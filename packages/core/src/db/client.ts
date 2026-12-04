@@ -18,6 +18,8 @@
  */
 import postgres from "postgres";
 import type { Sql } from "postgres";
+import { sql as drizzleSql } from "drizzle-orm";
+import type { DbTransaction } from "./transaction.ts";
 
 // 连接池健壮性调优项（超时/回收）。单位见字段名：Sec=秒，Ms=毫秒（对齐 postgres.js 顶层选项与 PG GUC 的原生单位）。
 export interface DbPoolTimeouts {
@@ -161,7 +163,7 @@ export function createPoolEventHandlers(logger: DbClientLogger, poolLabel: strin
   };
 }
 
-interface RoleAttributeRow {
+interface RoleAttributeRow extends Record<string, unknown> {
   rolsuper: boolean;
   rolbypassrls: boolean;
 }
@@ -171,13 +173,15 @@ interface RoleAttributeRow {
  * 查 current_user 而非写死角色名：直接验证「这个池连成了谁」，连 URL 配错角色也能抓到。
  */
 export async function assertRoleAttributes(
-  sql: Sql,
+  executor: Sql | DbTransaction,
   expected: Readonly<RoleAttributeRow>,
   poolLabel: string
 ): Promise<void> {
-  const rows = await sql<RoleAttributeRow[]>`
-    SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user
-  `;
+  const query = "SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user";
+  const rows =
+    typeof executor === "function"
+      ? await executor.unsafe<RoleAttributeRow[]>(query)
+      : await executor.execute<RoleAttributeRow>(drizzleSql.raw(query));
   const row = rows[0];
   if (row === undefined) {
     throw new RoleAssertionError(`${poolLabel}：无法读取 current_user 角色属性（连接异常或角色缺失）`);

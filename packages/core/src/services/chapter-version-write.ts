@@ -13,13 +13,14 @@
  * chapter-revert.ts，由 facade 组合；本文件**不** import 那两文件，保依赖单向无环。跨存储一致性模型见 chapter-publish-spec §3.5。
  */
 import { createUuidV7 } from "@narrative-maestro/shared";
+import type { UUIDv7 } from "@narrative-maestro/shared";
 
 import type { ChapterId, CommandContext, ProjectId, RequestContext, TenantContext } from "../context.ts";
 import type {
   ExternalEffectFn,
   IdempotentFinalFailureFn,
   IdempotentOutcome,
-  IdempotentUowOptionsWithEffect,
+  IdempotentUowOptionsBase,
   TenantDb,
   WithIdempotentUnitOfWork,
   WithTenantTransaction
@@ -29,13 +30,19 @@ import type {
   PublishChapterCommand,
   RevertChapterCommand
 } from "../domain/commands.ts";
-import type { ChapterRecord, ChapterVersionRecord } from "../domain/records.ts";
+import type { ChapterRecord, ChapterVersionRecord, EventStoreRecord, RuleRecord } from "../domain/records.ts";
 import { ContentSafetyDomainError, DomainError } from "../errors.ts";
 import type { ChapterVersionSource } from "../repositories/chapter-version-repository.ts";
 import { RepositoryConflictError } from "../repositories/pg/errors.ts";
 import { chapterWriteInvariant, type ChapterConflictCurrentMapper } from "./chapter-conflict.ts";
+import { appendAutoReviewRequest } from "./auto-review-trigger.ts";
+import type { AutoReviewWakeSink } from "./auto-review-trigger.ts";
+import { ChapterReviewResubmittedV1Schema } from "../domain/auto-review-events.ts";
+import type { ChapterReviewOperationContext } from "./chapter-review-basis.ts";
+import { requireReviewedCurrentRule } from "./chapter-review-basis.ts";
 import {
   applySubmitForReview,
+  requireVisibleChapter,
   type ChapterPublishResult,
   type VersionEffect
 } from "./chapter-service-support.ts";
@@ -67,6 +74,9 @@ export interface ChapterWriteDeps {
   readonly toChapterVersionSnapshot: (result: ChapterPublishResult) => unknown;
   // 三类章节乐观锁冲突 → JSON-safe current（由 API 边界 mapper 生成，core 不 import wire DTO）。
   readonly toChapterConflictCurrent: ChapterConflictCurrentMapper;
+  readonly toRuleConflictCurrent: (rule: Readonly<RuleRecord>) => unknown;
+  readonly autoReviewWakeSink?: AutoReviewWakeSink;
+  readonly onBackgroundError?: (context: string, error: unknown) => void;
 }
 
 // 写方法组（facade 的 ChapterService 继承本接口 → 保证签名不漂移）。
@@ -125,6 +135,26 @@ function legacyCreateChapterRequestHashes(
   return [...hashes];
 }
 
+export async function replayLegacyVersion(
+  deps: Readonly<ChapterWriteDeps>,
+  ctx: TenantContext,
+  opts: CommandContext,
+  requestHash: string
+): Promise<IdempotentOutcome<ChapterPublishResult>> {
+  const response = await deps.withTenantTransaction(ctx, (tx) =>
+    tx.idempotency.readLegacyVersionResponse({
+      tenantId: ctx.tenantId,
+      userId: ctx.userId,
+      operationType: opts.operationType,
+      idempotencyKey: opts.idempotencyKey,
+      requestHash
+    })
+  );
+  if (response === null)
+    throw new DomainError("request.validation_failed", { params: { field: "review_rule_id" } });
+  return { replayed: true, ...response };
+}
+
 // publish / revert 共享的 UoW 选项骨架（code review #12）：两者出参同形 ChapterVersionResource、成功统一 201
 //（§4.3 单一固定值）、资源类型 chapter_version、从实际结果提取 version.id、同一份 toChapterVersionSnapshot。
 // 抽出骨架避免两处复制这 7 个字段——漏改一处（如只在 publish 改 successStatus）会让 publish / revert 的幂等快照口径悄悄漂移。
@@ -136,7 +166,7 @@ export function buildVersionUowOptions<E>(args: {
   readonly toSnapshot: (result: ChapterPublishResult) => unknown;
   readonly externalEffect: ExternalEffectFn<E>;
   readonly onFinalFailure?: IdempotentFinalFailureFn;
-}): IdempotentUowOptionsWithEffect<ChapterPublishResult, E> {
+}): IdempotentUowOptionsBase<ChapterPublishResult> & { externalEffect: ExternalEffectFn<E> } {
   return {
     operationType: args.opts.operationType,
     idempotencyKey: args.opts.idempotencyKey,
@@ -199,7 +229,7 @@ export function buildContentSafetyAudit(args: {
 export interface VersionWritePlan<E extends VersionEffect> {
   // 外部副作用钩子整体由 plan 提供（读+预校验+gitea I/O 的错误语义 publish/revert 不同——publish 读在独立 PG 事务
   // 纯 final 预校验、revert 取目标正文属 retryable 面——不强行合并）。
-  readonly externalEffect: ExternalEffectFn<E>;
+  readonly externalEffect: ExternalEffectFn<E, ChapterReviewOperationContext | undefined>;
   // tx2 短路（reused 且版本行已存在）：执行最终并发校验并返回给 applySubmitForReview 的章节现状。
   //   publish → 三锁 clearPublishedDraftIfCurrent；revert → revision SELECT FOR UPDATE（**不碰草稿**）。
   readonly onReusedExisting: (tx: TenantDb, effect: E) => Promise<ChapterRecord>;
@@ -209,9 +239,7 @@ export interface VersionWritePlan<E extends VersionEffect> {
   // tx2 step2 insertVersion 的 source。
   readonly versionSource: ChapterVersionSource;
   // tx2 step3 append 事件（kind + payload 差异）。闭包内自带 ctx/command/opts/requestContext。
-  // 返回 Promise<unknown>：append 产出 EventStoreRecord，但编排层只 await、不使用其结果（Promise<void> 会因
-  // void 在 Promise 内为不变位而拒 Promise<EventStoreRecord>，故用 unknown 承接「完成即可、结果不用」）。
-  readonly appendEvent: (tx: TenantDb, effect: E) => Promise<unknown>;
+  readonly appendEvent: (tx: TenantDb, effect: E, chapterId: ChapterId) => Promise<EventStoreRecord>;
 }
 
 // publish/revert 共享的 tx2 原子写骨架（#41）：短路 → 写 git_ref → insertVersion → 事件 → submit_for_review，
@@ -227,29 +255,77 @@ export function buildVersionTx2Handler<E extends VersionEffect>(
     readonly chapterId: ChapterId;
     readonly commitMessage: string;
     readonly submitForReview: boolean;
+    readonly source: "author_publish" | "chapter_revert";
+    readonly idempotencyKey: string;
+    readonly onRequest: (requestId: UUIDv7) => void;
     readonly plan: VersionWritePlan<E>;
   }
 ): (tx: TenantDb, effect: E) => Promise<ChapterPublishResult> {
   const { versionId, chapterId, commitMessage, submitForReview, plan } = params;
+  const requestReview = async (tx: TenantDb, chapter: ChapterRecord, effect: E, causeEventId: UUIDv7) => {
+    if (!submitForReview) return chapter;
+    if (effect.reviewBasis === null || chapter.gitRef !== effect.sha)
+      throw chapterWriteInvariant("提交审核缺少匹配的冻结基线或章节版本");
+    const finalChapter = await applySubmitForReview({
+      tx,
+      ctx,
+      requestContext,
+      chapter,
+      submitForReview,
+      projectId: effect.projectId
+    });
+    const request = await appendAutoReviewRequest({
+      tx,
+      ctx,
+      requestContext,
+      chapter: finalChapter,
+      source: params.source,
+      basis: effect.reviewBasis,
+      causeEventId
+    });
+    params.onRequest(request.eventId);
+    return finalChapter;
+  };
   // ── tx2：业务原子写（§4.2 / §6.1）。effect = 钩子产出 ──
   return async (tx, effect) => {
+    if (!submitForReview) {
+      const chapter = await requireVisibleChapter(tx, chapterId);
+      // 与 Writer 一致，先锁 Rule 再锁章节，避免 Rule PATCH 越过最终提交边界。
+      await requireReviewedCurrentRule(tx, chapter, true);
+    }
     // step0 无变化短路（D10 / review #1）：reused 且版本行已存在 → 不新增版本/事件，按操作语义收口后返回既有版本。
-    if (effect.reused) {
+    if (effect.versionAction !== "created") {
       const existing = await tx.chapterVersions.findByGitRef(chapterId, effect.sha);
       if (existing !== null) {
         const chapter = await plan.onReusedExisting(tx, effect);
         // 无变化也要兑现 submit_for_review 迁移（否则「点了重新提交审核却没进审核流」静默失败，review P1）。
-        const finalChapter = await applySubmitForReview({
-          tx,
-          ctx,
-          requestContext,
-          chapter,
-          submitForReview,
-          projectId: effect.projectId
-        });
+        let finalChapter = chapter;
+        if (submitForReview) {
+          const payload = ChapterReviewResubmittedV1Schema.parse({
+            chapter_id: chapter.id,
+            git_ref: effect.sha,
+            source: params.source,
+            idempotency_key: params.idempotencyKey
+          });
+          const cause = await tx.eventStore.append({
+            tenantId: ctx.tenantId,
+            projectId: effect.projectId,
+            kind: "chapter.review_resubmitted",
+            kindVersion: 1,
+            actorType: "user",
+            actorId: ctx.userId,
+            entityRef: { kind: "chapter", id: chapter.id },
+            gitRef: effect.sha,
+            payload,
+            traceId: requestContext.traceId
+          });
+          finalChapter = await requestReview(tx, chapter, effect, cause.eventId);
+        }
         return { chapter: finalChapter, version: existing, commitMessage };
       }
-      // reused 但无版本行 → §3.5-③ 崩溃自愈：复用 SHA 正常补登版本行 + 事件，落入 step1–4。
+      if (effect.versionAction === "reuse_reviewing_version")
+        throw chapterWriteInvariant("在审 git_ref 缺少已登记版本，补登会使原审核请求失效");
+      // 普通提交 reused 但无版本行 → §3.5-③ 崩溃自愈：复用 SHA 正常补登版本行 + 事件，落入 step1–4。
     }
     // step1 写 git_ref（乐观锁；命中返回更新后主行，未命中由 plan 抛 final 409，残留 commit 交对账）。
     const updated = await plan.applyGitRef(tx, effect);
@@ -278,16 +354,9 @@ export function buildVersionTx2Handler<E extends VersionEffect>(
       throw err;
     }
     // step3 append 事件（与业务行同事务原子，§7.2）。
-    await plan.appendEvent(tx, effect);
+    const cause = await plan.appendEvent(tx, effect, updated.id);
     // step4 submit_for_review 迁移（与短路分支共用 helper）。
-    const finalChapter = await applySubmitForReview({
-      tx,
-      ctx,
-      requestContext,
-      chapter: updated,
-      submitForReview,
-      projectId: effect.projectId
-    });
+    const finalChapter = await requestReview(tx, updated, effect, cause.eventId);
     return { chapter: finalChapter, version, commitMessage };
   };
 }

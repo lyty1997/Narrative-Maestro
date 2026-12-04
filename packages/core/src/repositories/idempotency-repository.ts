@@ -24,6 +24,7 @@ export interface IdempotencyBeginInput {
   compatibleRequestHashes?: readonly string[];
   // 有损旧解析器的候选值只可读取已证实的历史终态；绝不能参与 reclaim。
   legacyRuleSnapshotHash?: string;
+  legacyRuleIntentHash?: string;
   // 仅新记录写入；同 key+hash 的 reclaim 必须保留并返回首次值，忽略本次候选。
   operationContext?: unknown;
   expiresAt: Date;
@@ -61,6 +62,16 @@ export type IdempotencyFailureTransitionResult =
   | { kind: "already_failed_final"; responseStatus: number; responseBody: unknown };
 
 export interface IdempotencyRepository {
+  /** 只读提示：已存在时可跳过候选构造；所有冲突、重放和并发判定仍由 begin 负责。 */
+  hasOperation(
+    input: Pick<IdempotencyBeginInput, "tenantId" | "userId" | "operationType" | "idempotencyKey">
+  ): Promise<boolean>;
+  readLegacyVersionResponse(
+    input: Pick<
+      IdempotencyBeginInput,
+      "tenantId" | "userId" | "operationType" | "idempotencyKey" | "requestHash"
+    >
+  ): Promise<{ responseStatus: number; responseBody: unknown } | null>;
   begin(input: IdempotencyBeginInput): Promise<IdempotencyBeginResult>;
   markSucceeded(input: IdempotencySuccessInput): Promise<void>;
   markFailedRetryable(input: IdempotencyFailureInput): Promise<IdempotencyFailureTransitionResult>;

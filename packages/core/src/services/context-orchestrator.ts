@@ -4,8 +4,13 @@
  * 文件摘要：实现 Writer、Reviewer 与 Director M1 的确定性上下文装配、预算裁剪与来源快照契约。
  */
 
-import { adjustUtf16SliceEnd, createUuidV7 } from "@narrative-maestro/shared";
-import type { AgentType, LlmMessage, TaskKind, UUIDv7 } from "@narrative-maestro/shared";
+import {
+  adjustUtf16SliceEnd,
+  createUuidV7,
+  FrozenReviewBasisV1Schema,
+  UuidSchema
+} from "@narrative-maestro/shared";
+import type { AgentType, FrozenReviewBasisV1, LlmMessage, TaskKind, UUIDv7 } from "@narrative-maestro/shared";
 
 import type {
   ChapterId,
@@ -29,9 +34,10 @@ import { canonicalJson } from "./json-semantics.ts";
 import { sha256Hex } from "./content-hash.ts";
 import type { DirectorSideThreadSnapshot } from "./director-side-thread-store.ts";
 import { directorAnchorSnapshotHash } from "./director-side-anchor-reader.ts";
+import { freezeReviewBasis } from "./frozen-review-basis.ts";
 
 const WRITER_TEMPLATE_VERSION = "writer-m1-v1";
-const REVIEWER_TEXTUAL_TEMPLATE_VERSION = "reviewer-textual-m1-v1";
+const REVIEWER_TEXTUAL_TEMPLATE_VERSION = "reviewer-textual-m1-v2";
 const DIRECTOR_INSPIRATION_TEMPLATE_VERSION = "director-inspiration-m1-v1";
 const DIRECTOR_SIDE_QUERY_TEMPLATE_VERSION = "director-side-query-m1-v1";
 const MESSAGE_OVERHEAD_TOKENS = 4;
@@ -46,6 +52,8 @@ const WRITER_SYSTEM_PROMPT = [
 const REVIEWER_TEXTUAL_SYSTEM_PROMPT = [
   "你是 Narrative Maestro 的 Reviewer，当前只执行 textual 单轮审核。",
   "只检查 style、character_behavior、consistency_textual；不得检查结构、大纲、图谱、节奏或伏笔。",
+  "冻结的细纲、写作约束与作者意图是审核背景；不得只因声明的有意变化偏离旧大纲就判错。",
+  "仍须在 textual 范围检查人物动机、因果连续性与正文是否执行已声明意图，不得自动代替用户决定章节状态。",
   "角色声线/状态与 Arc 摘要若被标为 unavailable，必须明确视为证据不足，禁止补造。",
   "只输出一个严格 JSON object，不要输出 Markdown code fence、解释或额外字段。",
   "顶层字段固定为 conclusion、overall_recommendation、issues；conclusion 只能是 pass/proceed_with_issues/must_revise/must_rollback。",
@@ -83,6 +91,7 @@ export type ContextItemKind =
   | "project_guidance"
   | "volume_goal"
   | "chapter_detailed_outline"
+  | "review_basis"
   | "related_plotlines"
   | "character_states"
   | "world_rules"
@@ -143,8 +152,10 @@ export interface AssembleRequest {
   readonly chapterId?: ChapterId;
   readonly chapterRevision?: number;
   readonly gitRef?: string;
+  readonly autoReviewRequestId?: UUIDv7;
   readonly ruleId?: RuleId;
   readonly ruleRevision?: number;
+  readonly writerBasis?: Readonly<FrozenReviewBasisV1>;
   readonly conversationId?: ConversationId;
   readonly anchorMessageId?: ConversationMessageId;
   readonly sideThreadId?: UUIDv7;
@@ -152,6 +163,7 @@ export interface AssembleRequest {
   readonly sideClientMessageId?: ConversationMessageId;
   readonly reviewerTextualCursor?: ReviewerTextualCursor;
   readonly reviewerRecentChapterRefs?: readonly ReviewerRecentChapterRef[];
+  readonly reviewerBasis?: Readonly<FrozenReviewBasisV1>;
   readonly inputBudgetTokens: number;
   readonly taskId?: UUIDv7;
 }
@@ -169,11 +181,17 @@ export interface AssembledContext {
           readonly chapterRevision: number;
           readonly ruleRevision: number;
           readonly baseGitRef: string | null;
+          readonly reviewBasis: FrozenReviewBasisV1;
         }
       | {
           readonly kind: "reviewer_textual";
+          readonly autoReviewRequestId: UUIDv7;
           readonly chapterRevision: number;
           readonly gitRef: string;
+          readonly ruleId: RuleId;
+          readonly ruleRevision: number;
+          readonly authorIntentIds: readonly UUIDv7[];
+          readonly reviewBasisHash: string;
           readonly recentChapterRefs: readonly ReviewerRecentChapterRef[];
           readonly evidenceParagraphCounts: Readonly<Record<string, number>>;
           readonly evidenceParagraphRanges: Readonly<Record<string, readonly (readonly [number, number])[]>>;
@@ -480,7 +498,7 @@ function extensionItem(
   return {
     kind: `extension:${kind}`,
     segment: "dynamic_suffix",
-    required: false,
+    required: true,
     sourceRefs: [{ kind: "rule", ruleId: rule.id, revision: rule.revision }],
     renderedContent: `${kind === "writing_constraints" ? "## 写作约束" : "## 钩子设计"}\n${renderJsonObject(value)}`
   };
@@ -567,6 +585,42 @@ function buildAssemblyParts(input: {
   };
 }
 
+function writerRequiredItems(rule: Readonly<RuleRecord>): {
+  readonly outline: ContextItem;
+  readonly writingConstraints: ContextItem | null;
+  readonly hookDesign: ContextItem | null;
+  readonly reviewBasis: FrozenReviewBasisV1;
+} {
+  const reviewBasis = freezeReviewBasis(rule);
+  return {
+    outline: outlineItem(rule, reviewBasis.detailed_outline),
+    writingConstraints: nonemptyJsonObject(reviewBasis.writing_constraints)
+      ? extensionItem("writing_constraints", reviewBasis.writing_constraints, rule)
+      : null,
+    hookDesign: nonemptyJsonObject(reviewBasis.hook_design)
+      ? extensionItem("hook_design", reviewBasis.hook_design, rule)
+      : null,
+    reviewBasis
+  };
+}
+
+/** 在任何可选来源读取前检查必需 Rule 的准确输入预算；与实际装配共用同一渲染路径。 */
+export function assertWriterRequiredBudget(rule: Readonly<RuleRecord>, inputBudgetTokens: number): void {
+  const items = writerRequiredItems(rule);
+  const required = buildAssemblyParts({
+    ...items,
+    volume: null,
+    selection: {
+      includeVolume: false,
+      includeWritingConstraints: items.writingConstraints !== null,
+      includeHookDesign: items.hookDesign !== null,
+      recentChapters: []
+    }
+  });
+  const requiredTokens = estimateLlmMessagesTokens(required.messages);
+  if (requiredTokens > inputBudgetTokens) throw new BudgetExceededError(inputBudgetTokens, requiredTokens);
+}
+
 function validateRecentSources(
   sources: readonly WriterRecentChapterSource[],
   chapter: Readonly<ChapterRecord>
@@ -606,6 +660,7 @@ function validateWriterSources(input: {
   readonly chapterId: ChapterId;
   readonly ruleId: RuleId;
   readonly ruleRevision: number;
+  readonly writerBasis?: Readonly<FrozenReviewBasisV1>;
   readonly toRuleConflictCurrent: (rule: Readonly<RuleRecord>) => unknown;
 }): {
   readonly project: ProjectRecord;
@@ -643,31 +698,45 @@ function validateWriterSources(input: {
     });
   }
 
-  const rule = sources.rule;
-  if (rule === null) {
+  const currentRule = sources.rule;
+  if (currentRule === null) {
     throw new DomainError("rule.not_found", { params: { rule_id: ruleId } });
   }
   if (
-    rule.deletedAt !== null ||
-    rule.id !== ruleId ||
-    rule.projectId !== projectId ||
-    rule.volumeId !== chapter.volumeId ||
-    rule.chapterNumber !== chapter.chapterNumber
+    currentRule.deletedAt !== null ||
+    currentRule.id !== ruleId ||
+    currentRule.projectId !== projectId ||
+    currentRule.volumeId !== chapter.volumeId ||
+    currentRule.chapterNumber !== chapter.chapterNumber
   ) {
     throw new DomainError("rule.not_found", { params: { rule_id: ruleId } });
   }
-  if (rule.revision !== ruleRevision) {
-    throw new ConflictDomainError("rule.revision_conflict", input.toRuleConflictCurrent(rule), {
+  if (input.writerBasis === undefined && currentRule.revision !== ruleRevision) {
+    throw new ConflictDomainError("rule.revision_conflict", input.toRuleConflictCurrent(currentRule), {
       params: {
-        rule_id: rule.id,
+        rule_id: currentRule.id,
         expected_revision: ruleRevision,
-        actual_revision: rule.revision
+        actual_revision: currentRule.revision
       }
     });
   }
 
-  const detailedOutline = normalizeText(rule.detailedOutline);
-  if (detailedOutline.length === 0) {
+  const basis = input.writerBasis === undefined ? null : FrozenReviewBasisV1Schema.parse(input.writerBasis);
+  if (basis !== null && (basis.rule_id !== ruleId || basis.rule_revision !== ruleRevision)) {
+    throw new ContextSourceContractError("Writer 恢复快照的 Rule 身份与任务不一致");
+  }
+  const rule: RuleRecord =
+    basis === null
+      ? currentRule
+      : {
+          ...currentRule,
+          revision: basis.rule_revision,
+          detailedOutline: basis.detailed_outline,
+          writingConstraints: basis.writing_constraints,
+          hookDesign: basis.hook_design
+        };
+  const detailedOutline = rule.detailedOutline;
+  if (normalizeText(detailedOutline).length === 0) {
     throw new DomainError("project.minimum_structure_missing", {
       params: { project_id: projectId, chapter_id: chapterId }
     });
@@ -734,11 +803,11 @@ function reviewerFullChapterItem(
 function reviewerCurrentChapterItem(input: {
   readonly source: Readonly<ReviewerChapterSource>;
   readonly label: string;
-  readonly systemMessage: LlmMessage;
+  readonly prefixMessages: readonly LlmMessage[];
   readonly inputBudgetTokens: number;
   readonly cursor?: Readonly<ReviewerTextualCursor>;
 }): RenderedReviewerCurrentChapterItem {
-  const { source, label, systemMessage, inputBudgetTokens } = input;
+  const { source, label, prefixMessages, inputBudgetTokens } = input;
   const paragraphs = reviewerParagraphs(source.content);
   const header = reviewerChapterHeader(source, label);
   const makeItem = (renderedContent: string): ContextItem => ({
@@ -749,7 +818,7 @@ function reviewerCurrentChapterItem(input: {
     renderedContent
   });
   const fits = (lines: readonly string[]): boolean =>
-    estimateLlmMessagesTokens([systemMessage, { role: "user", content: lines.join("\n") }]) <=
+    estimateLlmMessagesTokens([...prefixMessages, { role: "user", content: lines.join("\n") }]) <=
     inputBudgetTokens;
 
   if (paragraphs.length === 0) {
@@ -758,7 +827,7 @@ function reviewerCurrentChapterItem(input: {
     }
     const lines = [...header, "body_status=empty", "正文为空，无可引用段落。"];
     const requiredTokens = estimateLlmMessagesTokens([
-      systemMessage,
+      ...prefixMessages,
       { role: "user", content: lines.join("\n") }
     ]);
     if (requiredTokens > inputBudgetTokens) {
@@ -822,7 +891,7 @@ function reviewerCurrentChapterItem(input: {
     if (low === 0) {
       if (selected.length > 0) break;
       const requiredTokens = estimateLlmMessagesTokens([
-        systemMessage,
+        ...prefixMessages,
         { role: "user", content: [...baseLines, lineFor(1)].join("\n") }
       ]);
       throw new BudgetExceededError(inputBudgetTokens, requiredTokens);
@@ -832,7 +901,7 @@ function reviewerCurrentChapterItem(input: {
       if (selected.length > 0) break;
       const firstCodePointLength = (remaining.codePointAt(0) ?? 0) > 0xffff ? 2 : 1;
       const requiredTokens = estimateLlmMessagesTokens([
-        systemMessage,
+        ...prefixMessages,
         { role: "user", content: [...baseLines, lineFor(firstCodePointLength)].join("\n") }
       ]);
       throw new BudgetExceededError(inputBudgetTokens, requiredTokens);
@@ -937,16 +1006,28 @@ function validateReviewerTextualSources(input: {
 
 function assembleReviewerTextualContext(input: {
   readonly request: Readonly<AssembleRequest>;
+  readonly autoReviewRequestId: UUIDv7;
   readonly validated: ReturnType<typeof validateReviewerTextualSources>;
   readonly recentChapterRefs: readonly ReviewerRecentChapterRef[];
+  readonly basis: Readonly<FrozenReviewBasisV1>;
   readonly createTaskId: () => UUIDv7;
 }): AssembledContext {
   const { request, validated } = input;
   const systemMessage: LlmMessage = { role: "system", content: REVIEWER_TEXTUAL_SYSTEM_PROMPT };
+  const basisContent = canonicalJson(input.basis);
+  const basisMessage: LlmMessage = { role: "user", content: `## 本次冻结的审核基线\n${basisContent}` };
+  const basisItem: ContextItem = {
+    kind: "review_basis",
+    segment: "semi_stable",
+    required: true,
+    sourceRefs: [{ kind: "rule", ruleId: input.basis.rule_id, revision: input.basis.rule_revision }],
+    renderedContent: basisMessage.content
+  };
+  const prefixMessages = [systemMessage, basisMessage];
   const current = reviewerCurrentChapterItem({
     source: validated.currentChapter,
     label: `当前审核章节（第 ${String(validated.currentChapter.chapterNumber)} 章）`,
-    systemMessage,
+    prefixMessages,
     inputBudgetTokens: request.inputBudgetTokens,
     ...(request.reviewerTextualCursor === undefined ? {} : { cursor: request.reviewerTextualCursor })
   });
@@ -984,7 +1065,8 @@ function assembleReviewerTextualContext(input: {
       ].join("\n\n")
     };
     if (
-      estimateLlmMessagesTokens([systemMessage, recentMessage, currentMessage]) <= request.inputBudgetTokens
+      estimateLlmMessagesTokens([...prefixMessages, recentMessage, currentMessage]) <=
+      request.inputBudgetTokens
     ) {
       selectedRecent.push({ source, ...rendered });
     } else {
@@ -1005,7 +1087,7 @@ function assembleReviewerTextualContext(input: {
             ...recentInStoryOrder.map((entry) => entry.item.renderedContent)
           ].join("\n\n")
         };
-  const messages = [systemMessage, ...(recentMessage === null ? [] : [recentMessage]), currentMessage];
+  const messages = [...prefixMessages, ...(recentMessage === null ? [] : [recentMessage]), currentMessage];
   const recentItem: ContextItem | null =
     recentInStoryOrder.length === 0
       ? null
@@ -1016,7 +1098,7 @@ function assembleReviewerTextualContext(input: {
           sourceRefs: recentInStoryOrder.flatMap((entry) => entry.item.sourceRefs),
           renderedContent: recentMessage?.content ?? ""
         };
-  const baseline = [...(recentItem === null ? [] : [recentItem]), current.item];
+  const baseline = [basisItem, ...(recentItem === null ? [] : [recentItem]), current.item];
   const unavailable: ContextUnavailableItem[] = [
     { kind: "character_states", reason: "not_persisted" },
     { kind: "current_arc_summary", reason: "not_persisted" },
@@ -1052,7 +1134,11 @@ function assembleReviewerTextualContext(input: {
   } as const;
   const itemsIncluded = baseline.map((item) => item.kind);
   const stablePrefixMessages = [systemMessage];
-  const dynamicSuffixMessages = [...(recentMessage === null ? [] : [recentMessage]), currentMessage];
+  const dynamicSuffixMessages = [
+    basisMessage,
+    ...(recentMessage === null ? [] : [recentMessage]),
+    currentMessage
+  ];
 
   return {
     messages,
@@ -1063,8 +1149,13 @@ function assembleReviewerTextualContext(input: {
       inputBudgetTokens: request.inputBudgetTokens,
       sourceSnapshot: {
         kind: "reviewer_textual",
+        autoReviewRequestId: input.autoReviewRequestId,
         chapterRevision: validated.chapter.revision,
         gitRef: validated.currentChapter.gitRef,
+        ruleId: input.basis.rule_id,
+        ruleRevision: input.basis.rule_revision,
+        authorIntentIds: input.basis.author_intent_ids,
+        reviewBasisHash: sha256Hex(basisContent),
         recentChapterRefs: input.recentChapterRefs,
         evidenceParagraphCounts,
         evidenceParagraphRanges,
@@ -1614,6 +1705,14 @@ export function createContextOrchestrator(deps: Readonly<ContextOrchestratorDeps
         const chapterId = requireString(request.chapterId, "chapter_id");
         const chapterRevision = requireChapterRevision(request.chapterRevision);
         const gitRef = requireGitRef(request.gitRef);
+        const requestIdResult = UuidSchema.safeParse(request.autoReviewRequestId);
+        if (!requestIdResult.success) {
+          throw new DomainError("request.validation_failed", { params: { field: "auto_review_request_id" } });
+        }
+        const basisResult = FrozenReviewBasisV1Schema.safeParse(request.reviewerBasis);
+        if (!basisResult.success) {
+          throw new DomainError("request.validation_failed", { params: { field: "reviewer_basis" } });
+        }
         const recentChapterRefs = request.reviewerRecentChapterRefs;
         if (recentChapterRefs === undefined) {
           throw new DomainError("request.validation_failed", {
@@ -1634,6 +1733,7 @@ export function createContextOrchestrator(deps: Readonly<ContextOrchestratorDeps
         options?.executionSignal?.throwIfAborted();
         return assembleReviewerTextualContext({
           request,
+          autoReviewRequestId: requestIdResult.data,
           validated: validateReviewerTextualSources({
             sources,
             projectId: request.projectId,
@@ -1643,6 +1743,7 @@ export function createContextOrchestrator(deps: Readonly<ContextOrchestratorDeps
             recentChapterRefs
           }),
           recentChapterRefs,
+          basis: basisResult.data,
           createTaskId: deps.createTaskId ?? createUuidV7
         });
       }
@@ -1732,23 +1833,18 @@ export function createContextOrchestrator(deps: Readonly<ContextOrchestratorDeps
         chapterId,
         ruleId,
         ruleRevision,
+        ...(request.writerBasis === undefined ? {} : { writerBasis: request.writerBasis }),
         toRuleConflictCurrent: deps.toRuleConflictCurrent
       });
 
-      const outline = outlineItem(validated.rule, validated.detailedOutline);
+      const { outline, writingConstraints, hookDesign, reviewBasis } = writerRequiredItems(validated.rule);
       const renderedVolumeGoal = volumeGoalContent(validated.volume);
       const volume = renderedVolumeGoal === null ? null : volumeItem(validated.volume, renderedVolumeGoal);
-      const writingConstraints = nonemptyJsonObject(validated.rule.writingConstraints)
-        ? extensionItem("writing_constraints", validated.rule.writingConstraints, validated.rule)
-        : null;
-      const hookDesign = nonemptyJsonObject(validated.rule.hookDesign)
-        ? extensionItem("hook_design", validated.rule.hookDesign, validated.rule)
-        : null;
 
       let selection: Selection = {
         includeVolume: false,
-        includeWritingConstraints: false,
-        includeHookDesign: false,
+        includeWritingConstraints: writingConstraints !== null,
+        includeHookDesign: hookDesign !== null,
         recentChapters: []
       };
       const dropped: string[] = [];
@@ -1770,12 +1866,6 @@ export function createContextOrchestrator(deps: Readonly<ContextOrchestratorDeps
 
       if (volume !== null) {
         trySelection({ ...selection, includeVolume: true }, "volume_goal");
-      }
-      if (writingConstraints !== null) {
-        trySelection({ ...selection, includeWritingConstraints: true }, "extension:writing_constraints");
-      }
-      if (hookDesign !== null) {
-        trySelection({ ...selection, includeHookDesign: true }, "extension:hook_design");
       }
       for (const recent of validated.recentChapters) {
         trySelection(
@@ -1832,7 +1922,8 @@ export function createContextOrchestrator(deps: Readonly<ContextOrchestratorDeps
             kind: "writer",
             chapterRevision: validated.chapter.revision,
             ruleRevision: validated.rule.revision,
-            baseGitRef: validated.chapter.gitRef
+            baseGitRef: validated.chapter.gitRef,
+            reviewBasis
           },
           totalTokensUsed,
           itemsIncluded,

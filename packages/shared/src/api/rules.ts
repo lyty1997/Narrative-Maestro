@@ -16,11 +16,11 @@ import { z } from "zod";
 import { UuidSchema } from "./common.ts";
 import { createBoundedJsonObjectSchema, JsonObjectSchema } from "./json-object.ts";
 import { PostgresTextSchema } from "./postgres.ts";
+import { HookDesignSchema, HookDesignSnapshotSchema } from "./review-basis.ts";
 
 const RevisionSchema = z.number().int().min(1).max(2_147_483_647);
 const ChapterNumberSchema = z.number().int().min(1).max(100_000);
 const WritingConstraintsSchema = createBoundedJsonObjectSchema(32 * 1024);
-const HookDesignSchema = createBoundedJsonObjectSchema(16 * 1024);
 
 export const RuleCreateRequestSchema = z
   .object({
@@ -32,13 +32,17 @@ export const RuleCreateRequestSchema = z
   })
   .strict();
 export type RuleCreateRequest = z.infer<typeof RuleCreateRequestSchema>;
+// 服务端保留旧请求参与 hash 的摘要原文，新写入统一在 RuleService 规范化。
+export const RuleCreateWireSchema = RuleCreateRequestSchema.extend({
+  hook_design: HookDesignSnapshotSchema.optional().default({})
+});
 
 export const RulePatchRequestSchema = z
   .object({
     revision: RevisionSchema,
     detailed_outline: PostgresTextSchema.max(20_000).optional(),
     writing_constraints: WritingConstraintsSchema.optional(),
-    hook_design: HookDesignSchema.optional()
+    hook_design: HookDesignSnapshotSchema.optional()
   })
   .strict();
 export type RulePatchRequest = z.infer<typeof RulePatchRequestSchema>;
@@ -50,7 +54,7 @@ export const RuleResourceSchema = z.object({
   chapter_number: ChapterNumberSchema,
   detailed_outline: z.string().max(20_000),
   writing_constraints: JsonObjectSchema,
-  hook_design: JsonObjectSchema,
+  hook_design: HookDesignSnapshotSchema,
   revision: RevisionSchema
 });
 export type RuleResource = z.infer<typeof RuleResourceSchema>;

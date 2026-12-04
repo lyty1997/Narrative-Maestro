@@ -92,6 +92,7 @@ describe("qk identity factory", () => {
     const both = qk.rules(PROJECT_A, { chapter_number: 7, volume_id: VOLUME_A });
 
     expect(hashKey(none)).toBe(hashKey(explicitUndefined));
+    expect(hashKey(none)).toBe(hashKey(qk.rules(PROJECT_A, { chapter_number: null, volume_id: null })));
     expect(new Set([none, chapter, volume, both].map((key) => hashKey(key))).size).toBe(4);
     expect(hashKey(qk.rules(PROJECT_B, { chapter_number: 7, volume_id: VOLUME_A }))).not.toBe(hashKey(both));
     expect(hashKey(qk.rules(PROJECT_A, { chapter_number: 8, volume_id: VOLUME_A }))).not.toBe(hashKey(both));

@@ -45,24 +45,24 @@ M1 不新增通用“变更申请”表；在 `RuleResource.hook_design` 中保�
 
 ```typescript
 type AuthorIntentKind =
-  | 'suspense'
-  | 'foreshadowing_setup'
-  | 'foreshadowing_reinforce'
-  | 'foreshadowing_payoff'
-  | 'plot_adjustment'
-  | 'character_change';
+  | "suspense"
+  | "foreshadowing_setup"
+  | "foreshadowing_reinforce"
+  | "foreshadowing_payoff"
+  | "plot_adjustment"
+  | "character_change";
 
 interface AuthorIntent {
   id: UUIDv7;
   kind: AuthorIntentKind;
-  summary: string;                    // trim 后 1..500 字符
+  summary: string; // trim 后 1..500 字符
   related_outline_id?: UUIDv7;
-  expected_payoff_chapter?: number;   // 1..100000；仅 suspense / foreshadowing_* 可带
+  expected_payoff_chapter?: number; // 1..100000；仅 suspense / foreshadowing_* 可带
 }
 
 interface HookDesign {
   // 既有受控 hook 字段继续保留
-  author_intents?: AuthorIntent[];     // 最多 20 条；id 不重复
+  author_intents?: AuthorIntent[]; // 最多 20 条；id 不重复
   [otherControlledKey: string]: unknown;
 }
 ```
@@ -70,6 +70,9 @@ interface HookDesign {
 `author_intents` 内部对象严格拒绝未知字段、NUL、重复 ID 与越界值；`hook_design` 其它既有受控 key 保持兼容。提供
 `related_outline_id` 时，RuleService 必须校验同 tenant/project 且 active，否则按 `outline.not_found` 拒绝。新增、修改、删除
 任一 intent 都是普通 Rule PATCH：受当前 Rule revision 保护，写 `rules.updated`，409 继续走 reload-only。
+PATCH 的完整 `hook_design` 先严格校验但不提前改写历史值；与当前 revision 中对象逐字段相同的既有 intent 原样保留，
+新增或实际修改的 intent 才按入站规则 trim summary。create 仍规范化所有 intent。服务端与客户端用相同规则确定保存目标，
+其它 hook key 仍是完整替换，不能静默合并或擦除字段。
 
 ### 3.2 编辑器快捷入口
 
@@ -99,8 +102,8 @@ interface FrozenReviewBasisV1 {
   rule_revision: number;
   detailed_outline: string;
   writing_constraints: JsonObject;
-  hook_design: JsonObject;             // 含 author_intents
-  author_intent_ids: UUIDv7[];         // 按 hook_design 中出现顺序，必须全集一致
+  hook_design: JsonObject; // 含 author_intents
+  author_intent_ids: UUIDv7[]; // 按 hook_design 中出现顺序，必须全集一致
 }
 ```
 
@@ -111,11 +114,14 @@ Reviewer 无法重建原输入。ReviewReport 持久化 `reviewed_rule_id / revi
 
 Migration 为历史 `review_reports` 新增的三项 basis 列允许 NULL；新 Reviewer 写入必须 all-present，intent IDs 无内容时写 `[]`。
 legacy all-null 表示无法证明审核过任何 Rule revision，后续 L3 若关闭重审必须以 `review.intent_requires_review` 拒绝，不能用
-current Rule 回填猜测。已有 REVIEWING 行若缺 auto request 同样 fail loud，不批量伪造 snapshot。
+current Rule 回填猜测。升级在同一事务锁定历史数据，逐条用读取合同校验 Rule 钩子，以及每个在审章节最新请求的冻结基线、来源实体、来源载荷和结算事件。发现异常时回滚迁移，按类型报告受影响的记录数和 ID 样例，原文留待显式修复；已执行 0014 的库由 0017 补查。
 
-- Writer source 使用生成任务开始时实际消费的 Rule snapshot，不能在生成结束后重读当前 Rule；
+- Writer 的细纲、非空写作约束与钩子（包括作者意图）都是不可裁剪的输入；预算不足在 provider / Gitea 前失败。
+  source 使用首次进入 streaming 的 `chapter.status_changed` v2 同事务冻结的实际输入，恢复和最终 request 复用该快照，
+  不能在生成结束后重读 current Rule；旧 v1 在途任务缺少可证明快照时 fail loud；
 - author publish / revert 且 `submit_for_review=true` 时，请求必须携 `review_rule_id + review_rule_revision`，服务端先校验章节绑定
-  Rule 与 expected revision，再冻结当时读取到的 snapshot；
+  Rule 与 expected revision；首次候选快照与幂等 processing 在 begin 事务一同持久化，Gitea 前完成校验。同 key 恢复复用首个快照，
+  旧在途记录缺失或损坏时 fail loud，已结算 replay 不读取 current Rule；跨存储恢复规则详见 `chapter-publish-spec.md §4.2`；
 - 同一 auto request 后续无论 Rule 如何修改，Reviewer 只消费已冻结 snapshot；新的 Rule revision 只能随下一次 L3 变更产生新 request。
 
 ## 5. Durable request 与触发源
@@ -129,22 +135,28 @@ interface ReviewAutoRequestedV1 {
   chapter_id: UUIDv7;
   chapter_revision: number;
   git_ref: string;
-  round: 'textual';
-  source: 'writer_generated' | 'author_publish' | 'chapter_revert';
+  round: "textual";
+  source: "writer_generated" | "author_publish" | "chapter_revert";
   requested_by_user_id: UUIDv7;
   review_basis: FrozenReviewBasisV1;
 }
 ```
 
 事件使用 `actor_type='system'`、`actor_id=null`、chapter entity stream；用户/quota 归属只取 payload 中经触发事务冻结的
-`requested_by_user_id`，不能把 user ID 塞进 system actor 字段；`cause_event_id` 分别指向同事务的
-`chapter.generated / chapter.published / chapter.reverted`。事件自身 `event_id` 是 auto request ID。
+`requested_by_user_id`，不能把 user ID 塞进 system actor 字段；`cause_event_id` 指向同事务的触发事实：Writer 使用
+`chapter.generated`，有新版本的 publish/revert 分别使用 `chapter.published / chapter.reverted`。内容无变化且版本已登记的
+publish/revert 使用 `chapter.review_resubmitted`，其身份和 payload 见 `eventstore-spec §4.1`。事件自身 `event_id` 是
+auto request ID。
 
 写入点：
 
 - Writer 最终事务：chapter/generated/status REVIEWING 与 auto request 原子提交；
-- publish/revert：仅 `submit_for_review=true` 时，版本事件、REVIEWING 状态与 auto request 原子提交；
+- publish/revert：仅 `submit_for_review=true` 时，新版本事件或无变化重审事实、REVIEWING 状态与 auto request 原子提交；
 - `submit_for_review=false` 不创建 request，也不得伪造 queued UI。
+
+无变化重审不创建新版本、Gitea commit 或 `chapter.published / chapter.reverted` 事件；只在确实重新进入 REVIEWING 时写
+`chapter.review_resubmitted`。它由发起用户写入同一章节流，包含章节、现有 git ref、来源与当前命令的幂等 key，
+不含正文或 prompt。resolver 必须校验 cause 的用户、租户、项目、章节、来源、git ref、key 所属操作及事件顺序。
 
 任一事务回滚时 request 与 REVIEWING 必须一起回滚。禁止“先提交正文，随后 best-effort 发内存回调”作为唯一触发证据。
 
@@ -169,12 +181,50 @@ Coordinator 是 API 进程内受管服务，但 PG/EventStore 才是权威：
 
 - Writer/publish/revert commit 后通知 coordinator 立即扫描对应 request，只降低延迟；通知丢失不丢任务；
 - 进程启动时扫描全部未 settlement 的 `review.auto_requested`；
-- 运行期每 30 秒增量扫描，M1 每进程最大并发 1；
+- 运行期每 30 秒增量扫描。协调器与 HTTP 恢复入口共用每进程一个审核执行名额，已结算请求可立即重放；
 - 使用 system 只读边界枚举 request，再按事件的 tenant/user/project 重建 TenantContext 调 Reviewer；业务写仍走 tenant transaction；
 - 多实例同时扫描时直接调用同一 deterministic key；idempotency begin 只允许一个进入 provider，其他得到 in-progress/replay。
 
-EventStore 增加 `(kind, created_at, event_id)` 系统扫描索引。未 settlement 定义为：不存在以 request event 为
-`cause_event_id` 的 `review.report_created` 或 `review.auto_failed`。扫描 cursor 持久化优化留实现判断，不能把进程内 cursor 当唯一真相源。
+扫描使用 API 进程内独占的 system 只读接口连接池，最多 1 个连接；它不提供业务写入口，不新增容器或端口。
+每个扫描只读事务先在实际执行查询的连接上校验角色为 `BYPASSRLS` 且非 superuser，校验不通过不得扫描或调用 provider。连接建立上限 3 秒、
+单语句 2 秒；一次扫描还有 12 秒客户端截止，超过时销毁该专用池并等待本次扫描收敛，再由后续周期重建。专用池不与业务
+共享：不会因共享 system 池排队而拖住关闭，也不会在自身网络静默时永久占用唯一连接。销毁、重建与扫描不得并行泄漏句柄；
+若销毁本身失败，必须停止新扫描、记录失败并在关闭时上报，不能盲目重建而遗留旧连接。
+若 PostgreSQL 全局连接已耗尽，扫描池失败不主动关闭**已启动**的 API，协调器只记录固定安全原因并按周期重试；其他依赖
+数据库的业务请求仍可能失败。API 启动时既有 app/system 池角色硬断言仍要求数据库可连接，不因该降级规则放宽。request 保持
+未结算，不伪造失败。`/healthz` 仍是进程存活检查，不代表审核可用；积压年龄和告警阈值须另按监控合同建设，不能从当前日志推断已覆盖。
+
+EventStore 增加 `(kind, created_at, event_id)` 系统扫描索引。只有以 request event 为 `cause_event_id`、且身份、来源、
+事件版本和载荷均通过与 tenant resolver 相同完整校验的唯一 `review.report_created` 或 `review.auto_failed` 才算已结算；
+损坏或多个结算不能隐藏请求或伪造成功。扫描工作集不能以进程内 cursor 当唯一真相源。
+
+system 扫描按持久工作集中的 request 分页，`limit` 约束已扫描的候选数，`nextCursor` 指向本页最后一个候选；lookahead 不提前解析。
+每页分别返回有效未结算 work items 与 `invalid` 清单；已结算项不进入二者，因此允许带 `nextCursor` 的空页。损坏 request 或结算
+只暴露 request ID、tenant ID 和固定安全原因（`invalid_request` / `invalid_settlement`），不暴露 payload、正文或密钥，也不调用
+provider 或伪造 settlement。扫描按页读取触发事件和结算，复用 resolver 的同一校验规则。已软删项目保留事件与分页位置，有效请求不再派发。
+Coordinator 必须逐项报告损坏并继续派发合法项和翻页；重复扫描仍可发现未修复项，不能静默跳过。
+合法项继续由 tenant resolver 严格复核。损坏项位于页首、页中或 lookahead 均不能阻塞其他租户的合法请求。
+
+### 6.1.1 扫描工作集
+
+逐轮遍历历史事件会使恢复时延随已结算历史增长。使用由 EventStore 派生的持久扫描工作集，
+以 request ID、租户、请求时间和变更代次建立有序索引。原始事件仍是权威事实，工作集只保存待处理或待诊断的身份。
+
+- 迁移在阻止相关事件并发写入的事务中，使用运行时同一 request、cause、settlement 校验规则建立初始工作集。
+  未结算和损坏项保留，经过完整校验的唯一合法终态排除。迁移失败整体回滚。
+- 新 request 或引用 request 的 settlement 与工作集变更同事务提交。后续 settlement 使该 request 重新进入待校验集合，
+  因而异常或冲突的结算不会被既有的已结算标记隐藏。
+- 扫描仍使用只读 system 连接并逐页完整校验事实。新应用在终态写入事务复核并移除合法终态，旧应用写入的合法终态由受租户约束的写事务复核后移出工作集，
+  删除时比较变更代次，防止并发事件被遗漏。未结算项可派发，损坏项重复报告。旧应用尚在运行时追加的事件也进入工作集，
+  不依赖旧应用更新派生状态。
+- 多实例并发、事务回滚、请求提交顺序、重启、迁移重跑和项目软删除均须维持同一结果。分页与索引必须使已验证的
+  已结算历史不再占用每轮扫描页。迁移和运行时应复用同一套校验，保留租户隔离与系统扫描只读边界。
+
+旧应用写入的终态需要额外复核写事务。为避免共享业务池饱和或网络静默时无限等待连接、阻断恢复和关闭，
+协调器仅在需要这类复核时懒建独占 app-role 池，最多一条连接；该池不增加容器或端口，也不改变只读 system 扫描池。
+每次复核在实际事务连接上验证非 superuser、非 BYPASSRLS，设置租户上下文和 2 秒单语句上限，再按代次复核并删除。
+单次复核有 12 秒客户端截止，截止或关闭时有界销毁连接并等待事务收敛；失败保留工作集并记录安全原因，后续扫描重试。
+销毁失败必须阻止重建并在关闭时报告，不能留下未管理连接。常规业务写仍使用既有业务池。
 
 ### 6.2 成功与失败
 
@@ -190,7 +240,9 @@ EventStore 增加 `(kind, created_at, event_id)` 系统扫描索引。未 settle
 ### 6.3 关闭
 
 `close()` 先停止新扫描和 post-commit wake，再等待当前 dispatch 交给 ReviewerService 的任务进入已有 shutdown 收敛；timer、
-listener 与 in-flight promise 必须有界回收。不能因 HTTP server 关闭直接把已提交 auto request 标为失败；重启扫描会恢复。
+listener 与 in-flight promise 必须有界回收。关闭同时触发只读扫描池和旧终态复核池的 `end({timeout: 5})`，
+等待事务回调及连接回收；Reviewer 同时排空在途任务。失败结算的单条 SQL 限时 2 秒，关闭时重试窗口收紧为 2 秒。
+结算失败会回滚事务，保留 durable request 和已有幂等记录供重启后按原 key 恢复。共享连接在任务结束后释放。
 
 ## 7. API 与前端状态
 
@@ -209,8 +261,8 @@ M1 浏览器不调用该 route；Coordinator 可直接调 service，HTTP 入口�
 ```typescript
 interface AutoReviewSummary {
   request_id: UUIDv7;
-  source: 'writer_generated' | 'author_publish' | 'chapter_revert';
-  status: 'queued' | 'running' | 'retrying' | 'failed';
+  source: "writer_generated" | "author_publish" | "chapter_revert";
+  status: "queued" | "running" | "retrying" | "failed";
   task_id?: UUIDv7;
   error_code?: ErrorCode;
   params?: ErrorParams;
@@ -239,10 +291,10 @@ interface AutoReviewSummary {
 
 ## 8. 错误码
 
-| error_code | HTTP | 语义 |
-|---|---:|---|
-| `review.auto_request_not_found` | 404 | auto request 不存在、跨 tenant/project/chapter、已损坏或不匹配当前受控入口；合法 settlement same-key 仍 replay |
-| `review.intent_requires_review` | 422 | 当前 Rule revision 与最新报告审核基线不同，L3 操作不得关闭 submit_for_review |
+| error_code                      | HTTP | 语义                                                                                                           |
+| ------------------------------- | ---: | -------------------------------------------------------------------------------------------------------------- |
+| `review.auto_request_not_found` |  404 | auto request 不存在、跨 tenant/project/chapter、已损坏或不匹配当前受控入口；合法 settlement same-key 仍 replay |
+| `review.intent_requires_review` |  422 | 当前 Rule revision 与最新报告审核基线不同，L3 操作不得关闭 submit_for_review                                   |
 
 其余 Reviewer、quota、LLM、chapter/rule 冲突码沿用既有清单。Coordinator failed summary 只暴露已有公开 ErrorCode，不把 DB、
 Valkey、provider 原始异常或堆栈放进 HTTP。
@@ -256,12 +308,12 @@ M1 非范围：通用 Managed Jobs、用户取消审核、Reviewer 流式进度�
 
 ### 9.1 #186 后端工程所有权冻结
 
-| Issue | 唯一主要不变量 | 明确不拥有 |
-|---|---|---|
-| #252 Trigger | 三种真实 REVIEWING transition 的版本事实、状态与 cause-linked durable request 同最终事务，false/失败零 request | scan、Reviewer 执行、投影、timer/container |
-| #253 Dispatch | scan/wake/受控 HTTP 对同一 request 解析出同一最小 envelope、key/hash 与 operation identity，损坏/跨域输入零 provider | provider、settlement、调度循环、UI |
-| #254 Reviewer settlement | frozen basis 下 retryable 保持同 key；success/failed-final 原子且 first-wins，final 后零第二 provider 业务结果 | trigger、Coordinator timer/container、用户 decision |
-| #255 Coordinator runtime | wake/startup/30s scan 最终投递 unsettled request且进程内并发 1；close 后零新接单并有界回收资源 | request schema/resolver、provider/settlement、前端轮询 |
+| Issue                    | 唯一主要不变量                                                                                                       | 明确不拥有                                             |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| #252 Trigger             | 三种真实 REVIEWING transition 的版本事实、状态与 cause-linked durable request 同最终事务，false/失败零 request       | scan、Reviewer 执行、投影、timer/container             |
+| #253 Dispatch            | scan/wake/受控 HTTP 对同一 request 解析出同一最小 envelope、key/hash 与 operation identity，损坏/跨域输入零 provider | provider、settlement、调度循环、UI                     |
+| #254 Reviewer settlement | frozen basis 下 retryable 保持同 key；success/failed-final 原子且 first-wins，final 后零第二 provider 业务结果       | trigger、Coordinator timer/container、用户 decision    |
+| #255 Coordinator runtime | wake/startup/30s scan 最终投递 unsettled request且进程内并发 1；close 后零新接单并有界回收资源                       | request schema/resolver、provider/settlement、前端轮询 |
 
 依赖固定为 `#181/#200 → #252`、`#181 → #253 → #254`、`#252/#254 → #255`。三种 trigger 不按 source 再拆；
 `ChapterResource.auto_review` 是 #254 同一 lifecycle truth table 的公开只读投影，不另建第五项；日志与既有 health/readiness

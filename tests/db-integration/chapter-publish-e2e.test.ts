@@ -30,6 +30,7 @@ import {
   createIdempotentUnitOfWork,
   createPgTransactions,
   createProjectService,
+  createRuleService,
   loadDbPoolConfigFromEnv,
   loadGiteaConfigFromEnv,
   sha256Hex
@@ -135,6 +136,7 @@ describe.skipIf(!giteaConfigured)("A.11-P6 真 Gitea + 真 PG e2e", () => {
         source: r.version.source,
         message: r.commitMessage
       }),
+      toRuleConflictCurrent: (rule): unknown => ({ id: rule.id, revision: rule.revision }),
       toChapterConflictCurrent: (code, chapter): unknown => ({
         kind: code,
         chapter_id: chapter.id,
@@ -270,7 +272,12 @@ describe.skipIf(!giteaConfigured)("A.11-P6 真 Gitea + 真 PG e2e", () => {
   }
 
   // 建章节（默认 BACKLOG）。
-  async function createChapter(ctx: TenantContext, projectId: ProjectId, num: number): Promise<ChapterId> {
+  async function createChapter(
+    ctx: TenantContext,
+    projectId: ProjectId,
+    num: number,
+    detailedOutline = "真实 Gitea 测试细纲"
+  ): Promise<ChapterId> {
     const out = await chapterService.createChapter(
       ctx,
       mkReq(),
@@ -278,6 +285,34 @@ describe.skipIf(!giteaConfigured)("A.11-P6 真 Gitea + 真 PG e2e", () => {
       mkOpts("chapter.create")
     );
     if (out.replayed) throw new Error("期望首次执行");
+    const chapter = out.result;
+    const ruleId = createUuidV7();
+    await withTenantTransaction(ctx, async (db) => {
+      await db.rules.insertRule({
+        id: ruleId,
+        tenantId: ctx.tenantId,
+        projectId,
+        volumeId: chapter.volumeId,
+        chapterNumber: num,
+        detailedOutline,
+        writingConstraints: {},
+        hookDesign: {}
+      });
+      await db.reviewReports.insertReport({
+        id: createUuidV7(),
+        tenantId: ctx.tenantId,
+        projectId,
+        chapterId: chapter.id,
+        reviewedChapterRevision: 1,
+        reviewedGitRef: "abcdef123",
+        reviewedRuleId: ruleId,
+        reviewedRuleRevision: 1,
+        reviewedAuthorIntentIds: [],
+        conclusion: "pass",
+        overallRecommendation: "continue",
+        issues: []
+      });
+    });
     return out.result.id;
   }
 
@@ -418,10 +453,10 @@ describe.skipIf(!giteaConfigured)("A.11-P6 真 Gitea + 真 PG e2e", () => {
     expect(paths).toHaveLength(2);
   });
 
-  it("幸福路径：create 项目(建仓)→章节→草稿→publish→versions→getVersion→diff→revert（真 Gitea 全链路）", async () => {
+  it("真 Gitea 全链路：发布、读取、回退和再次送审，在审期间保留同一正文", async () => {
     const ctx = await seedTenant();
     const projectId = await createRealProject(ctx);
-    const chapterId = await createChapter(ctx, projectId, 1);
+    const chapterId = await createChapter(ctx, projectId, 1, "章".repeat(2_000));
 
     // v1 发布：首发文件不存在 → getFile 404 → 创建文件分支（§4.1 review #5），真 commit。
     const v1 = "第一章初稿正文。\n开篇。\n";
@@ -446,6 +481,9 @@ describe.skipIf(!giteaConfigured)("A.11-P6 真 Gitea + 真 PG e2e", () => {
     const afterPub1 = await mustReadChapter(ctx, chapterId);
     expect(afterPub1.gitRef).toBe(sha1);
     expect(afterPub1.draftContentTemp).toBeNull(); // publish 清草稿
+    expect(afterPub1.draftSessionId).toBeNull();
+    expect(afterPub1.draftUpdatedAt).toBeNull();
+    expect(afterPub1.draftRevision).toBe(dr1 + 1);
 
     // versions：PG 行权威 + 真 Gitea 拼 commit message（D5）。
     const versions1 = await chapterService.listVersions(ctx, chapterId, { limit: 50 });
@@ -512,6 +550,151 @@ describe.skipIf(!giteaConfigured)("A.11-P6 真 Gitea + 真 PG e2e", () => {
     const kinds = await chapterEventKinds(ctx, chapterId);
     expect(kinds).toContain("chapter.published");
     expect(kinds).toContain("chapter.reverted");
+
+    // 从有历史报告的 USER_REVIEW 发起同内容复审，2,000 个汉字的基线会超过原 4 KiB 上限。
+    await client.system`UPDATE chapters SET status = 'USER_REVIEW', revision = revision + 1 WHERE id = ${chapterId}`;
+    const prior = await chapterService.getChapterDetail(ctx, chapterId);
+    const ruleId = prior.latestReview?.reviewedRuleId;
+    if (ruleId == null) throw new Error("缺少已审核 Rule");
+    const submit = await chapterService.revert(
+      ctx,
+      mkReq(),
+      {
+        chapterId,
+        chapterRevision: prior.chapter.revision,
+        targetSha: shaR,
+        commitMessage: "按原稿复审",
+        submitForReview: true,
+        reviewRuleId: ruleId,
+        reviewRuleRevision: 1
+      },
+      mkOpts("chapter.revert")
+    );
+    if (submit.replayed) throw new Error("复审应首次执行");
+    const reviewing = await chapterService.getChapterDetail(ctx, chapterId);
+    expect(reviewing.autoReview).toMatchObject({ status: "queued" });
+    const noReview = {
+      chapterId,
+      chapterRevision: reviewing.chapter.revision,
+      commitMessage: "回退",
+      submitForReview: false
+    };
+    await expect(
+      chapterService.revert(ctx, mkReq(), { ...noReview, targetSha: sha2 }, mkOpts("chapter.revert"))
+    ).rejects.toMatchObject({ code: "chapter.edit_not_allowed" });
+    await expect(
+      chapterService.revert(ctx, mkReq(), { ...noReview, targetSha: sha1 }, mkOpts("chapter.revert"))
+    ).resolves.toMatchObject({ replayed: false, result: { version: { gitRef: shaR } } });
+    expect(await gitea.getFile(`repos/${projectId}`, "chapters/v01/ch001.md", "main")).toMatchObject({
+      content: v1,
+      lastCommitSha: shaR
+    });
+    expect(await chapterService.getChapterDetail(ctx, chapterId)).toEqual(reviewing);
+  });
+
+  it.each(["publish", "revert"] as const)("真 Gitea %s 后 Rule 并发变更时 PG 拒绝跳过审核", async (mode) => {
+    const ctx = await seedTenant();
+    const projectId = await createRealProject(ctx);
+    const chapterId = await createChapter(ctx, projectId, 1);
+    const draft1 = await saveDraft(ctx, chapterId, "第一版", 1);
+    const first = await chapterService.publish(
+      ctx,
+      mkReq(),
+      {
+        chapterId,
+        chapterRevision: 1,
+        draftRevision: draft1,
+        baseGitRef: null,
+        commitMessage: "第一版",
+        submitForReview: false
+      },
+      mkOpts("chapter.publish")
+    );
+    if (first.replayed) throw new Error("首发应首次执行");
+    const firstSha = first.result.version.gitRef;
+    const afterFirst = await mustReadChapter(ctx, chapterId);
+    const draft2 = await saveDraft(ctx, chapterId, "第二版", afterFirst.draftRevision);
+    const second = await chapterService.publish(
+      ctx,
+      mkReq(),
+      {
+        chapterId,
+        chapterRevision: afterFirst.revision,
+        draftRevision: draft2,
+        baseGitRef: firstSha,
+        commitMessage: "第二版",
+        submitForReview: false
+      },
+      mkOpts("chapter.publish")
+    );
+    if (second.replayed) throw new Error("第二次发布应首次执行");
+    let before = await mustReadChapter(ctx, chapterId);
+    if (mode === "publish") {
+      await saveDraft(ctx, chapterId, "并发期间的新草稿", before.draftRevision);
+      before = await mustReadChapter(ctx, chapterId);
+    }
+    const detail = await chapterService.getChapterDetail(ctx, chapterId);
+    const ruleId = detail.latestReview?.reviewedRuleId;
+    if (ruleId == null) throw new Error("缺少已审核 Rule");
+    const { withIdempotentUnitOfWork } = createIdempotentUnitOfWork({ withTenantTransaction });
+    const rules = createRuleService({
+      withTenantTransaction,
+      withIdempotentUnitOfWork,
+      toRuleSnapshot: (rule) => ({ id: rule.id, revision: rule.revision })
+    });
+    let committedSha: string | undefined;
+    const raceService = createChapterService({
+      withTenantTransaction,
+      withIdempotentUnitOfWork,
+      gitContentStore: {
+        getFile: (...args) => gitea.getFile(...args),
+        commitFile: async (input) => {
+          const result = await gitea.commitFile(input);
+          committedSha = result.sha;
+          await rules.patchRule(ctx, mkReq(), { ruleId, revision: 1, detailedOutline: "并发修改细纲" });
+          return result;
+        }
+      },
+      gitHistoryReader: gitea,
+      contentSafetyService: createContentSafetyService([
+        { term: "__content_safety_test_only__", severity: "critical", category: "test" }
+      ]),
+      toChapterSnapshot: (chapter) => ({ id: chapter.id }),
+      toChapterReviewDecisionSnapshot: (result) => ({ id: result.chapter.id }),
+      toChapterVersionSnapshot: (result) => ({ sha: result.version.gitRef }),
+      toRuleConflictCurrent: (rule) => ({ id: rule.id, revision: rule.revision }),
+      toChapterConflictCurrent: (_code, chapter) => ({ id: chapter.id, revision: chapter.revision })
+    });
+    const operation = mode === "publish" ? "chapter.publish" : "chapter.revert";
+    const opts = mkOpts(operation);
+    const common = {
+      chapterId,
+      chapterRevision: before.revision,
+      commitMessage: "并发写入",
+      submitForReview: false
+    };
+    const write = () =>
+      mode === "publish"
+        ? raceService.publish(
+            ctx,
+            mkReq(),
+            { ...common, draftRevision: before.draftRevision, baseGitRef: before.gitRef },
+            opts
+          )
+        : raceService.revert(ctx, mkReq(), { ...common, targetSha: firstSha }, opts);
+    await expect(write()).rejects.toMatchObject({ code: "review.intent_requires_review" });
+    expect(committedSha).toBeDefined();
+    expect(await mustReadChapter(ctx, chapterId)).toEqual(before);
+    expect(
+      await withTenantTransaction(ctx, (db) => db.chapterVersions.findByGitRef(chapterId, committedSha ?? ""))
+    ).toBeNull();
+    expect(await write()).toMatchObject({
+      replayed: true,
+      responseBody: { error_code: "review.intent_requires_review" }
+    });
+    const head = await gitea.getFile(`repos/${projectId}`, "chapters/v01/ch001.md", "main");
+    expect(head?.lastCommitSha).toBe(committedSha);
+    expect(head?.content).toBe(mode === "publish" ? "并发期间的新草稿" : "第一版");
   });
 
   it("#87 真 Gitea：50 个登记版本夹 1 个孤儿，最大页仍补全全部 commit message", async () => {
@@ -698,6 +881,9 @@ describe.skipIf(!giteaConfigured)("A.11-P6 真 Gitea + 真 PG e2e", () => {
     expect(ch.gitRef).toBe(sha); // 主行 git_ref 不变
     expect(ch.revision).toBe(afterFirst.revision); // 无变化短路不动主行 revision
     expect(ch.draftContentTemp).toBeNull(); // 草稿仍被清（D10 / review #1）
+    expect(ch.draftSessionId).toBeNull();
+    expect(ch.draftUpdatedAt).toBeNull();
+    expect(ch.draftRevision).toBe(dr2 + 1);
     const versions = await chapterService.listVersions(ctx, chapterId, { limit: 50 });
     expect(versions.items.length).toBe(1); // 不新增版本行
   });

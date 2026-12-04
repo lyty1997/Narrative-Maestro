@@ -21,7 +21,7 @@ interface RoleAttributeRow {
 // fake sql：postgres.js 的 sql`...` 本质是「调用后返回可 await 的行数组」，这里给个返回固定行的函数即可。
 // 测试 mock 用 as unknown as 是 TS 规范允许的例外。
 function fakeSql(rows: RoleAttributeRow[]): Sql {
-  return (() => Promise.resolve(rows)) as unknown as Sql;
+  return Object.assign(() => undefined, { unsafe: () => Promise.resolve(rows) }) as unknown as Sql;
 }
 
 describe("assertRoleAttributes", () => {

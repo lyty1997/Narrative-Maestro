@@ -185,6 +185,7 @@ describe("useProjectCreate", () => {
     const execute = vi
       .fn<ExecuteProjectCreate>()
       .mockRejectedValueOnce(firstError)
+      .mockRejectedValueOnce(apiError("auth.csrf_invalid"))
       .mockImplementationOnce(() => retry.promise);
     const client = createTestQueryClient();
     const existingList = { pages: [{ items: [], cursor: null, next_cursor: null }], pageParams: [null] };
@@ -211,6 +212,13 @@ describe("useProjectCreate", () => {
       view.result.current.setTitle("另一个项目");
     }).toThrow(ProjectCreateControllerError);
 
+    await act(async () => {
+      await view.result.current.continueCreate();
+    });
+    expect(view.result.current.state).toMatchObject({
+      kind: "settlement_pending",
+      reason: "network_unknown"
+    });
     let firstRetry: Promise<Readonly<ProjectResource> | undefined> | undefined;
     let secondRetry: Promise<Readonly<ProjectResource> | undefined> | undefined;
     act(() => {
@@ -222,9 +230,9 @@ describe("useProjectCreate", () => {
     }
     expect(firstRetry).toBe(secondRetry);
     await waitFor(() => {
-      expect(execute).toHaveBeenCalledTimes(2);
+      expect(execute).toHaveBeenCalledTimes(3);
     });
-    expect(execute.mock.calls[1]?.[0]).toBe(execute.mock.calls[0]?.[0]);
+    expect(execute.mock.calls[2]?.[0]).toBe(execute.mock.calls[0]?.[0]);
     expect(execute.mock.calls[1]?.[1]).toBe(execute.mock.calls[0]?.[1]);
     expect(execute.mock.calls[1]?.[1]).toEqual({
       idempotencyKey: KEY_1,
