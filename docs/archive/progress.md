@@ -6157,3 +6157,22 @@ PostgreSQL 矩阵 355 通过、1 失败：旧 #87 测试假定最后插入的版
 创建与查询相关定向测试 36 项通过；`LLM_DEEPSEEK_SMOKE=0 pnpm verify` 为 1,520 项通过、1 项可选外部模型测试跳过，
 Web 生产构建通过。参考 [IETF Idempotency-Key 草案](https://datatracker.ietf.org/doc/html/draft-ietf-httpapi-idempotency-key-header/)
 的同 key / 同请求语义，具体错误和生命周期仍以本项目既有契约为准。
+
+### 2026-12-04 | #159 / #223 Outline 字段编辑与未知结果对账
+
+编辑控制器接受经共享 schema 校验的单节点或树中选中节点，冻结完整字段快照与 revision，构造最小 dirty PATCH；
+不发送 parent/type/租户/用户或幂等键，也不乐观改写缓存。无改动时采用服务端同 revision 的响应。请求结果未知后
+先读取权威树：完整目标字段一致且 revision 推进时收敛到观察到的节点；字段分叉进入冲突；revision 未推进时展示
+服务端快照，由用户明确复核后才能再次保存。节点缺失、身份不符、revision 回退或同 revision 内容变化均 fail closed。
+409 冲突保留原表单与 current，排序冲突保留表单并刷新；具体的 reload-only 交互由 #225 完成。
+
+两轮主执行者自审中分别复现并修复了：字段已改变但响应仍返回旧 revision 被误判成功；对账开始的通知中控制器被释放后
+仍启动读取；树节点携带 children 无法直接进入编辑；只比较 dirty 字段会把未编辑字段的并发分叉误判为成功。
+另发现 #222 创建与本次编辑共用的 invalidation 在无活跃观察者或无缓存时不会重读树；原路径在两种条件下均以零次 GET
+误报刷新完成。现在两者共用写后权威读取入口；旧读完成后会失效并确保读取写后树，会话退休和超时仍阻止迟到操作。
+同一反例修复后通过，另覆盖 no-op 分叉、旧深层 metadata、非法出站字段、刷新超时及重入。#222 创建和 query 相关
+回归包含在 78 项定向测试内。真实 transport mock 和预填旧树的 query 集成覆盖 PATCH 后读取，真实后端和页面整合由
+#226 验收。参考 [TanStack Query 失效](https://tanstack.com/query/latest/docs/framework/react/guides/query-invalidation)。
+
+环境未提供主动上下文压缩；上述记录是节点交接摘要，两轮审查均为主执行者自审，并非独立审查。
+最终 `LLM_DEEPSEEK_SMOKE=0 pnpm verify` 为 1,564 项通过、1 项可选外部模型测试跳过；Web 生产构建通过。

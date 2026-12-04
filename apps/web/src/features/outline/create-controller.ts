@@ -15,12 +15,13 @@ import type { QueryClient } from "@tanstack/react-query";
 
 import { ApiClientContractError, ApiError, type OperationIdentity } from "../../api/client.ts";
 import { createIdempotencyKey, type IdempotencyKey } from "../../api/idempotency.ts";
-import { invalidateOutlineTree } from "../../api/query-cache.ts";
 import {
   isRetiredSessionQueryClient,
   subscribeSessionQueryClientRetirement
 } from "../../api/session-query-client.ts";
 import { submitOutlineCreate } from "./create-api.ts";
+import { equalOutlineJson, freezeOutlineJson, waitForOutlineOperation } from "./operation-utils.ts";
+import { refreshOutlineTree } from "./tree-refresh.ts";
 
 export interface OutlineCreateForm {
   readonly parent_id: string | null;
@@ -96,12 +97,6 @@ export function emptyOutlineCreateForm(parentId: string | null = null): OutlineC
   });
 }
 
-function freezeJson(value: unknown): void {
-  if (typeof value !== "object" || value === null) return;
-  for (const child of Object.values(value)) freezeJson(child);
-  Object.freeze(value);
-}
-
 /** shared schema 负责正文和 JSON 的最终语义；只在此解释表单的文本字段。 */
 export function outlineCreateBodyFromForm(form: OutlineCreateForm): ParsedOutlineCreateRequest {
   let metadata: unknown;
@@ -123,29 +118,8 @@ export function outlineCreateBodyFromForm(form: OutlineCreateForm): ParsedOutlin
     ...(rawOrder === "" ? {} : { order_index: Number(rawOrder) })
   });
   if (!result.success) throw new OutlineCreateInputError("大纲创建表单未通过校验。");
-  freezeJson(result.data.metadata);
+  freezeOutlineJson(result.data.metadata);
   return Object.freeze(result.data);
-}
-
-function equalJson(left: unknown, right: unknown): boolean {
-  if (left === right) return true;
-  if (typeof left !== "object" || left === null || typeof right !== "object" || right === null) return false;
-  if (Array.isArray(left) || Array.isArray(right)) {
-    return (
-      Array.isArray(left) &&
-      Array.isArray(right) &&
-      left.length === right.length &&
-      left.every((item, index) => equalJson(item, right[index]))
-    );
-  }
-  const leftKeys = Object.keys(left).sort();
-  const rightKeys = Object.keys(right).sort();
-  return (
-    leftKeys.length === rightKeys.length &&
-    leftKeys.every(
-      (key, index) => key === rightKeys[index] && equalJson(Reflect.get(left, key), Reflect.get(right, key))
-    )
-  );
 }
 
 function equalBody(left: ParsedOutlineCreateRequest, right: ParsedOutlineCreateRequest): boolean {
@@ -155,7 +129,7 @@ function equalBody(left: ParsedOutlineCreateRequest, right: ParsedOutlineCreateR
     left.title === right.title &&
     left.body === right.body &&
     left.order_index === right.order_index &&
-    equalJson(left.metadata, right.metadata)
+    equalOutlineJson(left.metadata, right.metadata)
   );
 }
 
@@ -175,29 +149,6 @@ function isKnownFailure(error: unknown): boolean {
   return error instanceof ApiClientContractError && !POST_RESPONSE_FAILURES.has(error.reason);
 }
 
-function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const cancel = (): void => {
-      signal.removeEventListener("abort", cancel);
-      reject(
-        signal.reason instanceof Error ? signal.reason : new DOMException("大纲创建已停止等待", "AbortError")
-      );
-    };
-    void promise.then(
-      (value) => {
-        signal.removeEventListener("abort", cancel);
-        resolve(value);
-      },
-      (error: unknown) => {
-        signal.removeEventListener("abort", cancel);
-        reject(error instanceof Error ? error : new Error("大纲创建请求失败", { cause: error }));
-      }
-    );
-    if (signal.aborted) cancel();
-    else signal.addEventListener("abort", cancel, { once: true });
-  });
-}
-
 export function createOutlineCreateController(
   projectId: string,
   queryClient: QueryClient,
@@ -209,7 +160,7 @@ export function createOutlineCreateController(
   const execute = dependencies.execute ?? submitOutlineCreate;
   const createKey = dependencies.createKey ?? (() => createIdempotencyKey("outline.create"));
   const createTraceId = dependencies.createTraceId ?? createUuidV7;
-  const refresh = dependencies.refresh ?? invalidateOutlineTree;
+  const refresh = dependencies.refresh ?? refreshOutlineTree;
   let state: OutlineCreateState = Object.freeze({
     kind: "editing",
     form: emptyOutlineCreateForm(),
@@ -257,7 +208,7 @@ export function createOutlineCreateController(
       let node: OutlineNodeResource;
       try {
         assertActive();
-        node = await abortable(
+        node = await waitForOutlineOperation(
           Promise.resolve().then(() => {
             // 排队之后可能已切换会话或卸载，必须在实际进入 executor 前再次确认所有权。
             assertActive();
@@ -290,7 +241,7 @@ export function createOutlineCreateController(
       }, OUTLINE_CREATE_REFRESH_TIMEOUT_MS);
       const refreshSignal = AbortSignal.any([abort.signal, deadline.signal]);
       try {
-        await abortable(refresh(queryClient, projectId, refreshSignal), refreshSignal);
+        await waitForOutlineOperation(refresh(queryClient, projectId, refreshSignal), refreshSignal);
       } catch (error: unknown) {
         refreshError = error;
       } finally {

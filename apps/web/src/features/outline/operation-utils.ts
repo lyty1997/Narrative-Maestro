@@ -1,0 +1,68 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：提供大纲操作的 JSON 语义比较、快照冻结与可取消等待基元。
+ */
+
+/** JSON 输入已由 shared schema 校验；迭代比较避免历史深层 metadata 耗尽调用栈。 */
+export function equalOutlineJson(left: unknown, right: unknown): boolean {
+  const pending: [unknown, unknown][] = [[left, right]];
+  while (pending.length > 0) {
+    const pair = pending.pop();
+    if (pair === undefined) break;
+    const [a, b] = pair;
+    if (a === b) continue;
+    if (typeof a !== "object" || a === null || typeof b !== "object" || b === null) return false;
+    if (Array.isArray(a) || Array.isArray(b)) {
+      if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i += 1) pending.push([a[i], b[i]]);
+      continue;
+    }
+    const aKeys = Object.keys(a).sort();
+    const bKeys = Object.keys(b).sort();
+    if (aKeys.length !== bKeys.length) return false;
+    for (let i = 0; i < aKeys.length; i += 1) {
+      const key = aKeys[i];
+      if (key === undefined || key !== bKeys[i]) return false;
+      pending.push([Reflect.get(a, key), Reflect.get(b, key)]);
+    }
+  }
+  return true;
+}
+
+/** 调用方先取得独立 JSON 快照；只冻结快照，不改写共享缓存中的对象。 */
+export function freezeOutlineJson(value: unknown): void {
+  const pending: unknown[] = [value];
+  const seen = new WeakSet<object>();
+  while (pending.length > 0) {
+    const item = pending.pop();
+    if (typeof item !== "object" || item === null || seen.has(item)) continue;
+    seen.add(item);
+    for (const child of Object.values(item)) pending.push(child);
+    Object.freeze(item);
+  }
+}
+
+/** 取消必须使 owner 立即结算，同时仍接收底层 promise 的迟到拒绝。 */
+export function waitForOutlineOperation<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const cancel = (): void => {
+      signal.removeEventListener("abort", cancel);
+      reject(
+        signal.reason instanceof Error ? signal.reason : new DOMException("大纲操作已停止等待", "AbortError")
+      );
+    };
+    void promise.then(
+      (value) => {
+        signal.removeEventListener("abort", cancel);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", cancel);
+        reject(error instanceof Error ? error : new Error("大纲操作失败", { cause: error }));
+      }
+    );
+    if (signal.aborted) cancel();
+    else signal.addEventListener("abort", cancel, { once: true });
+  });
+}

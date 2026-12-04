@@ -1,0 +1,38 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：在大纲写入或对账后有界读取当前项目的完整权威树。
+ */
+
+import type { OutlineTreeResponse } from "@narrative-maestro/shared";
+import type { QueryClient } from "@tanstack/react-query";
+
+import { invalidateOutlineTree } from "../../api/query-cache.ts";
+import { createOutlineTreeQueryOptions } from "../../api/query-options.ts";
+import { isRetiredSessionQueryClient } from "../../api/session-query-client.ts";
+import { fetchOutlineTree } from "./api.ts";
+import { waitForOutlineOperation } from "./operation-utils.ts";
+
+export async function readFreshOutlineTree(
+  queryClient: QueryClient,
+  projectId: string,
+  signal: AbortSignal
+): Promise<OutlineTreeResponse> {
+  await invalidateOutlineTree(queryClient, projectId, signal);
+  signal.throwIfAborted();
+  if (isRetiredSessionQueryClient(queryClient)) throw new DOMException("Session 已轮换", "AbortError");
+  // invalidate 只自动重读 active observer；无 observer 或无缓存时也必须完成一次权威读取。
+  const options = createOutlineTreeQueryOptions(projectId, fetchOutlineTree);
+  const tree = await waitForOutlineOperation(queryClient.query(options), signal);
+  signal.throwIfAborted();
+  if (isRetiredSessionQueryClient(queryClient)) throw new DOMException("Session 已轮换", "AbortError");
+  return tree;
+}
+
+export async function refreshOutlineTree(
+  queryClient: QueryClient,
+  projectId: string,
+  signal: AbortSignal
+): Promise<void> {
+  await readFreshOutlineTree(queryClient, projectId, signal);
+}
