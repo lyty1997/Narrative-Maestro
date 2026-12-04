@@ -6194,3 +6194,22 @@ revision 和 `outline.has_children`。成功或未知结果均读取当前项目
 环境未提供主动上下文压缩；本段是交接摘要，两轮均为主执行者自审，并非独立审查。
 #225 / #226 应在用户明确加载 current 后建立基于新 revision 的新删除操作和新 key；加载动作本身不发请求。
 最终 `LLM_DEEPSEEK_SMOKE=0 pnpm verify` 为 1,595 项通过、1 项可选外部模型测试跳过；Web 生产构建通过。
+
+### 2026-12-04 | #159 / #225 Outline reload-only 冲突
+
+冲突状态机独立复制并冻结 PATCH/delete 本地操作与服务端 current，校验项目、节点、revision、请求快照及删除身份。
+关闭、复制和稍后处理保留冻结状态；明确加载 current 才原子替换节点与字段表单，不发写请求。页面 owner 应在发起操作时
+捕获 generation，收到冲突时将该 generation 交给控制器；加载后必须新建基于 current 的操作，删除再次确认使用新 key。
+旧 mutation 代次和旧对话框代次的回调均不得覆盖新证据或解冻写入口。畸形 current、未知操作和身份不符均 fail closed。
+
+两轮主执行者自审复现并修复未知事件默认解冻、关闭后的旧加载动作解冻、卸载后迟到回调抛错，以及旧复制失败污染重开
+对话框；同一反例回归通过。覆盖 PATCH/delete、精确本地字段复制、深层历史 metadata 与特殊自有键、重入和零 fetch。
+定向测试包含通用对话框和三种大纲命令，共 135 项通过；关闭、重开和迟到冲突的 27 组三步排列均保留首个证据。
+
+真实 Chrome 145 使用组件 fixture 分别以 1440×900 和实际 390×844 视口渲染；对话框为 native modal，焦点在框内，
+关闭恢复原焦点，两侧内容可见，无横向溢出；旧按钮不能解冻，明确加载后为 revision 2，页面 `fetch` 调用为零。
+移动端对话框左右边界为 12 / 378px；测试结果与截图临时保存在 `/tmp/nm-225-browser-results.json` 和
+`/tmp/nm-225-{desktop,mobile}.png`。这是独立组件 fixture，非 #226 工作台页面；Chrome 后台日志有 GCM 连接尝试，
+上述零 fetch 只指页面动作，不代表浏览器后台流量隔离。参考 [WAI modal dialog](https://www.w3.org/WAI/ARIA/apg/patterns/dialog-modal/)。
+环境未提供主动上下文压缩；本段为交接摘要，两轮均由主执行者自审。
+最终 `LLM_DEEPSEEK_SMOKE=0 pnpm verify` 为 1,617 项通过、1 项可选外部模型测试跳过；Web 生产构建通过。
