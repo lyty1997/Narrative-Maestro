@@ -11,8 +11,7 @@ import {
   UuidSchema,
   type OutlineNodeResource,
   type OutlinePatchRequest,
-  type OutlineTreeNodeResource,
-  type OutlineTreeResponse
+  type OutlineTreeNodeResource
 } from "@narrative-maestro/shared";
 import type { QueryClient } from "@tanstack/react-query";
 
@@ -29,7 +28,7 @@ import {
   snapshotOutlineNode,
   type OutlinePatchForm
 } from "./patch-draft.ts";
-import { readFreshOutlineTree, refreshOutlineTree } from "./tree-refresh.ts";
+import { findOutlineTreeNode, readFreshOutlineTree, refreshOutlineTree } from "./tree-refresh.ts";
 
 export interface FrozenOutlinePatchAttempt {
   readonly projectId: string;
@@ -107,17 +106,6 @@ const RESPONSE_FAILURES = new Set([
 ]);
 const READ_TIMEOUT_MS = 30_000;
 
-function findTreeNode(tree: OutlineTreeResponse, outlineId: string): OutlineTreeNodeResource | undefined {
-  const pending = [...tree.nodes];
-  while (pending.length > 0) {
-    const node = pending.pop();
-    if (node === undefined) break;
-    if (node.id === outlineId) return node;
-    for (const child of node.children) pending.push(child);
-  }
-  return undefined;
-}
-
 async function readCurrentTreeNode(
   queryClient: QueryClient,
   projectId: string,
@@ -125,7 +113,7 @@ async function readCurrentTreeNode(
   signal: AbortSignal
 ): Promise<OutlineNodeResource> {
   const tree = await readFreshOutlineTree(queryClient, projectId, signal);
-  const found = findTreeNode(tree, outlineId);
+  const found = findOutlineTreeNode(tree, outlineId);
   if (found === undefined) throw new OutlinePatchControllerError("权威树中不存在目标节点");
   const node: Record<string, unknown> = { ...found };
   delete node["children"];

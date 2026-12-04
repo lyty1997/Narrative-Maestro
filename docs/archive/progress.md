@@ -6176,3 +6176,21 @@ Web 生产构建通过。参考 [IETF Idempotency-Key 草案](https://datatracke
 
 环境未提供主动上下文压缩；上述记录是节点交接摘要，两轮审查均为主执行者自审，并非独立审查。
 最终 `LLM_DEEPSEEK_SMOKE=0 pnpm verify` 为 1,564 项通过、1 项可选外部模型测试跳过；Web 生产构建通过。
+
+### 2026-12-04 | #159 / #224 Outline 叶子删除与对账
+
+删除入口仅显示当前可见叶子，确认时冻结节点快照、revision、`outline.delete` key 与 trace；服务端仍最终裁决
+revision 和 `outline.has_children`。成功或未知结果均读取当前项目权威树，不乐观删除缓存；未知且目标已不在树中时
+只报告观察到的结果，仍存在时由用户显式同 key、同 body 继续。409 保留原快照和 current，子节点冲突重读并提示
+自底向上删除。成功但刷新失败或树仍包含目标时保留删除响应与刷新错误，不声称树已收敛。
+
+两轮主执行者自审复现了读取失败仍能继续发送，以及合法 UUID 大小写不同导致同一目标被误判缺失；修复后同一反例通过。
+后者在共享树查找处修复，并回归 #223。另覆盖确认前叶子变化、同身份 replay、子节点竞争、快照独立冻结、同栈重入、
+会话退休、无缓存刷新与超时。真实前端 transport / QueryClient 加 mock 服务的测试保留同级节点；真实 PostgreSQL 与
+页面装配由 #226 验收。删除、编辑、创建和 query 定向测试 109 项通过。
+
+对照 [TanStack Query 失效语义](https://tanstack.com/query/latest/docs/framework/react/guides/query-invalidation)
+和 [WAI 确认交互](https://www.w3.org/WAI/ARIA/apg/patterns/alertdialog/)；本次使用内联确认组，不标记未实现的 modal。
+环境未提供主动上下文压缩；本段是交接摘要，两轮均为主执行者自审，并非独立审查。
+#225 / #226 应在用户明确加载 current 后建立基于新 revision 的新删除操作和新 key；加载动作本身不发请求。
+最终 `LLM_DEEPSEEK_SMOKE=0 pnpm verify` 为 1,595 项通过、1 项可选外部模型测试跳过；Web 生产构建通过。

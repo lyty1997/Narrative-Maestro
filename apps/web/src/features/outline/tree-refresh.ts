@@ -4,7 +4,7 @@
  * 文件摘要：在大纲写入或对账后有界读取当前项目的完整权威树。
  */
 
-import type { OutlineTreeResponse } from "@narrative-maestro/shared";
+import type { OutlineTreeNodeResource, OutlineTreeResponse } from "@narrative-maestro/shared";
 import type { QueryClient } from "@tanstack/react-query";
 
 import { invalidateOutlineTree } from "../../api/query-cache.ts";
@@ -12,6 +12,21 @@ import { createOutlineTreeQueryOptions } from "../../api/query-options.ts";
 import { isRetiredSessionQueryClient } from "../../api/session-query-client.ts";
 import { fetchOutlineTree } from "./api.ts";
 import { waitForOutlineOperation } from "./operation-utils.ts";
+
+export function findOutlineTreeNode(
+  tree: OutlineTreeResponse,
+  outlineId: string
+): OutlineTreeNodeResource | undefined {
+  const target = outlineId.toLowerCase();
+  const pending = [...tree.nodes];
+  while (pending.length > 0) {
+    const node = pending.pop();
+    if (node === undefined) break;
+    if (node.id.toLowerCase() === target) return node;
+    for (const child of node.children) pending.push(child);
+  }
+  return undefined;
+}
 
 export async function readFreshOutlineTree(
   queryClient: QueryClient,
