@@ -6295,3 +6295,13 @@ Rule 列表按 project 与规范化 chapter/volume filter 使用独立 query key
 父进程的 provider 等待期间，子进程从真实 PostgreSQL 定向读取同一未结算请求并竞争，观察到 in-progress 且不调用
 provider；放行后仅有一条 task/report/usage 链并进入 USER_REVIEW。定向扫描夹具不替代系统分页测试；测试使用隔离
 数据库与 mock Gateway，不连接生产。精确提交和 CI 见 Issue 验收记录。
+
+### 2026-12-04 | #159 / #228 Rule 创建与结果确认
+
+创建表单直接使用 shared Rule/AuthorIntent 合同；默认卷 null 交由服务端解析，响应采用真实 Rule 与卷 ID。每次操作
+冻结 key、trace 和 body，未知结果只以原身份继续确认；成功后刷新当前项目全部 Rule 筛选，不乐观插入缓存。章节冲突
+保留表单并跨卷重读精确章节，空细纲只提示暂不能用于 Writer。
+
+主执行者两轮审查覆盖双击合并、typed POST 断线后同身份重发、成功但列表刷新失败、非法或超限 JSON 零请求、
+合法意图规范化、冲突旧请求迟到及会话退休。完整门禁与目标分支精确 CI 见 Issue 验收记录；环境没有主动上下文压缩
+入口，交接摘要不代表实际压缩。

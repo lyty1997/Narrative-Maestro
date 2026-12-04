@@ -29,8 +29,21 @@ export async function invalidateProjectList(queryClient: QueryClient): Promise<v
   await queryClient.invalidateQueries({ queryKey: qk.projects(), exact: true }, PROPAGATE_REFETCH_ERROR);
 }
 
-export async function invalidateRuleLists(queryClient: QueryClient, projectId: string): Promise<void> {
-  await queryClient.invalidateQueries({ queryKey: qk.rulesRoot(projectId) }, PROPAGATE_REFETCH_ERROR);
+export async function invalidateRuleLists(
+  queryClient: QueryClient,
+  projectId: string,
+  signal?: AbortSignal
+): Promise<void> {
+  const queryKey = qk.rulesRoot(projectId);
+  // 首次列表读取尚无 data 时，TanStack 的 invalidate 会复用旧 promise；必须先让写前读取结束。
+  const previous = queryClient
+    .getQueryCache()
+    .findAll({ queryKey })
+    .flatMap((query) => (query.promise === undefined ? [] : [query.promise.catch(() => undefined)]));
+  await Promise.all(previous);
+  signal?.throwIfAborted();
+  if (isRetiredSessionQueryClient(queryClient)) throw new DOMException("Session 已轮换", "AbortError");
+  await queryClient.invalidateQueries({ queryKey }, PROPAGATE_REFETCH_ERROR);
 }
 
 export async function invalidateChapterDetails(queryClient: QueryClient, chapterId: string): Promise<void> {
