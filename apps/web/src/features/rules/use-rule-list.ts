@@ -28,7 +28,7 @@ export class RuleListProjectionError extends Error {
   override readonly name = "RuleListProjectionError";
 }
 
-function isInvalidAuthority(error: unknown): boolean {
+export function isInvalidRuleListAuthority(error: unknown): boolean {
   return (
     error instanceof ApiClientContractError ||
     error instanceof CursorPageContractError ||
@@ -149,7 +149,7 @@ export function useRuleList(projectId: string, filters: RuleQueryFilters = {}): 
     [client, normalizedProjectId, scope]
   );
   const query: RawRuleListQueryResult = useInfiniteQuery(options);
-  const invalidAuthority = isInvalidAuthority(query.error);
+  const invalidAuthority = isInvalidRuleListAuthority(query.error);
   const activeLoad = useRef<Promise<void> | null>(null);
   const lifecycle = useRef({ mounted: false, generation: 0 });
   const scopeKey = JSON.stringify(
@@ -179,7 +179,7 @@ export function useRuleList(projectId: string, filters: RuleQueryFilters = {}): 
     const state = client.getQueryState(
       qk.rules(normalizedProjectId, { chapter_number: scope.chapterNumber, volume_id: scope.volumeId })
     );
-    if (isInvalidAuthority(state?.error)) return Promise.resolve();
+    if (isInvalidRuleListAuthority(state?.error)) return Promise.resolve();
     const operation = (async (): Promise<void> => {
       if (state?.fetchStatus !== undefined && state.fetchStatus !== "idle" && state.fetchMeta?.fetchMore) {
         await query.fetchNextPage({ cancelRefetch: false });

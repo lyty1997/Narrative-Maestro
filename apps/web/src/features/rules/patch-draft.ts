@@ -1,0 +1,87 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：生成 Rule 编辑草稿与按字段完整替换的 revision PATCH。
+ */
+import {
+  RulePatchRequestSchema,
+  RuleResourceSchema,
+  normalizeHookDesignForPatch,
+  stringifyJsonData,
+  type RulePatchRequest,
+  type RuleResource
+} from "@narrative-maestro/shared";
+
+import { equalOperationJson, freezeOperationJson } from "../../api/operation-utils.ts";
+
+export interface RulePatchForm {
+  readonly detailed_outline: string;
+  readonly writing_constraints: string;
+  readonly hook_design: string;
+}
+
+export class RulePatchInputError extends Error {
+  override readonly name = "RulePatchInputError";
+}
+
+export function snapshotRule(value: unknown): RuleResource {
+  const copy = structuredClone(value);
+  const rule = RuleResourceSchema.parse(copy);
+  freezeOperationJson(rule);
+  return rule;
+}
+
+export function rulePatchFormFromRule(rule: Readonly<RuleResource>): RulePatchForm {
+  return Object.freeze({
+    detailed_outline: rule.detailed_outline,
+    writing_constraints: stringifyJsonData(rule.writing_constraints),
+    hook_design: stringifyJsonData(rule.hook_design)
+  });
+}
+
+export function rulePatchBodyFromForm(
+  rule: Readonly<RuleResource>,
+  original: Readonly<RulePatchForm>,
+  form: Readonly<RulePatchForm>
+): RulePatchRequest {
+  let constraints: unknown;
+  let hook: unknown;
+  try {
+    if (form.writing_constraints !== original.writing_constraints)
+      constraints = JSON.parse(form.writing_constraints);
+    if (form.hook_design !== original.hook_design) hook = JSON.parse(form.hook_design);
+  } catch {
+    throw new RulePatchInputError("写作约束和钩子必须是有效的 JSON 对象。");
+  }
+  const parsed = RulePatchRequestSchema.safeParse({
+    revision: rule.revision,
+    ...(form.detailed_outline === original.detailed_outline
+      ? {}
+      : { detailed_outline: form.detailed_outline }),
+    ...(form.writing_constraints === original.writing_constraints
+      ? {}
+      : { writing_constraints: constraints }),
+    ...(form.hook_design === original.hook_design ? {} : { hook_design: hook })
+  });
+  if (!parsed.success) throw new RulePatchInputError("Rule 更新字段未通过校验。");
+  const candidate = parsed.data;
+  const hookDesign =
+    candidate.hook_design === undefined
+      ? undefined
+      : normalizeHookDesignForPatch(rule.hook_design, candidate.hook_design);
+  const body: RulePatchRequest = {
+    revision: rule.revision,
+    ...(candidate.detailed_outline === undefined || candidate.detailed_outline === rule.detailed_outline
+      ? {}
+      : { detailed_outline: candidate.detailed_outline }),
+    ...(candidate.writing_constraints === undefined ||
+    equalOperationJson(candidate.writing_constraints, rule.writing_constraints)
+      ? {}
+      : { writing_constraints: candidate.writing_constraints }),
+    ...(hookDesign === undefined || equalOperationJson(hookDesign, rule.hook_design)
+      ? {}
+      : { hook_design: hookDesign })
+  };
+  freezeOperationJson(body);
+  return body;
+}
