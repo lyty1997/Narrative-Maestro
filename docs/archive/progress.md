@@ -6140,3 +6140,20 @@ PostgreSQL 矩阵 355 通过、1 失败：旧 #87 测试假定最后插入的版
 定向前端测试 8 项通过，前端 query 经真实路由的 fixture 集成通过；`LLM_DEEPSEEK_SMOKE=0 pnpm verify` 为
 1,496 项通过、1 项可选外部模型测试跳过，Web 生产构建通过。沙箱内首轮全量检查因 `spawnSync git EPERM` 中止，
 随后在正常权限下重跑通过。浏览器探针验证了组件而非工作台页面；完整页面交互和跨子任务链由 #226 验收。
+
+### 2026-12-04 | #159 / #222 Outline 创建与未知结果
+
+大纲创建表单及控制器消费 shared schema 和 `outline.create` 身份。一次操作冻结规范化 body、嵌套 metadata、key 和 trace；
+网络未知、处理中及不能可信解析的响应只允许用户显式复用原身份继续确认。根和子节点成功后只失效当前项目权威树，
+不在缓存插入临时节点。父节点从当前树消失时表单禁用提交，服务端仍是最终守卫；已知 not-found / order 冲突保留表单。
+
+审查中用反例发现三处交接错误：unknown 通知中继续误加入旧 attempt、退休前排队的 executor 仍可能启动、创建成功后的
+刷新可能复用写入前开始的旧读取。修复后均以同一反例通过；当前项目的失效会先等待旧读结算，并在会话退休或刷新超时
+后阻止迟到的失效。已确认创建但刷新失败 / 30 秒超时仍保留成功结果和错误，不自动重发创建。真实 transport mock
+验证 same-key / same-trace / same-body，真实后端与工作台页面的整合仍由 #226 验收。
+
+两轮均为主执行者自审；环境未提供主动上下文压缩，本段交接摘要不表示实际发生压缩。#226 应让当前项目的页面 owner
+持有创建控制器、提供来自权威树的活动父节点并在退休时 dispose；不得重建操作 key 或直接修改树缓存。
+创建与查询相关定向测试 36 项通过；`LLM_DEEPSEEK_SMOKE=0 pnpm verify` 为 1,520 项通过、1 项可选外部模型测试跳过，
+Web 生产构建通过。参考 [IETF Idempotency-Key 草案](https://datatracker.ietf.org/doc/html/draft-ietf-httpapi-idempotency-key-header/)
+的同 key / 同请求语义，具体错误和生命周期仍以本项目既有契约为准。

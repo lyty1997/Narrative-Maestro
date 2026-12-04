@@ -7,8 +7,23 @@
 import type { QueryClient } from "@tanstack/react-query";
 
 import { qk } from "./query-keys.ts";
+import { isRetiredSessionQueryClient } from "./session-query-client.ts";
 
 const PROPAGATE_REFETCH_ERROR = { throwOnError: true } as const;
+
+export async function invalidateOutlineTree(
+  queryClient: QueryClient,
+  projectId: string,
+  signal: AbortSignal
+): Promise<void> {
+  const queryKey = qk.outlineTree(projectId);
+  // 无缓存时 TanStack 会复用在途读取；旧读取可能早于写入，不能作为写后的权威刷新。
+  const previous = queryClient.getQueryCache().find({ queryKey, exact: true })?.promise;
+  if (previous) await previous.catch(() => undefined);
+  signal.throwIfAborted();
+  if (isRetiredSessionQueryClient(queryClient)) throw new DOMException("Session 已轮换", "AbortError");
+  await queryClient.invalidateQueries({ queryKey, exact: true }, PROPAGATE_REFETCH_ERROR);
+}
 
 export async function invalidateProjectList(queryClient: QueryClient): Promise<void> {
   await queryClient.invalidateQueries({ queryKey: qk.projects(), exact: true }, PROPAGATE_REFETCH_ERROR);
