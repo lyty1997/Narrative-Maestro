@@ -4,7 +4,15 @@
  * 文件摘要：集中生成 M1 React Query key，并规范化会改变服务端返回集合的查询输入。
  */
 
-import { RuleListFiltersSchema, type RuleListFilters } from "@narrative-maestro/shared";
+import { RuleListFiltersSchema } from "@narrative-maestro/shared";
+import type { z } from "zod";
+
+// query key 的 null 表示未筛选；HTTP 入站继续使用 shared schema 的 optional 语义。
+const RuleQueryFiltersSchema = RuleListFiltersSchema.extend({
+  chapter_number: RuleListFiltersSchema.shape.chapter_number.unwrap().nullable().optional(),
+  volume_id: RuleListFiltersSchema.shape.volume_id.unwrap().nullable().optional()
+});
+export type RuleQueryFilters = z.input<typeof RuleQueryFiltersSchema>;
 
 export interface CanonicalRuleListFilters {
   readonly chapter_number: number | null;
@@ -23,8 +31,8 @@ export class QueryKeyContractError extends Error {
   }
 }
 
-export function canonicalizeRuleListFilters(filters: RuleListFilters = {}): CanonicalRuleListFilters {
-  const parsed = RuleListFiltersSchema.safeParse(filters);
+export function canonicalizeRuleListFilters(filters: RuleQueryFilters = {}): CanonicalRuleListFilters {
+  const parsed = RuleQueryFiltersSchema.safeParse(filters);
   if (!parsed.success) {
     throw new QueryKeyContractError(
       "invalid_rule_filters",
@@ -65,7 +73,7 @@ export const qk = {
   outlineTree: (projectId: string) => ["outline", "tree", projectId] as const,
   // prefix only：用于失效同项目全部 Rule filter 变体，禁止拿它直接发 query。
   rulesRoot: ruleListRootKey,
-  rules: (projectId: string, filters: RuleListFilters = {}) =>
+  rules: (projectId: string, filters: RuleQueryFilters = {}) =>
     [...ruleListRootKey(projectId), canonicalizeRuleListFilters(filters)] as const,
   chapters: (projectId: string) => ["chapters", "list", projectId] as const,
   // prefix only：用于同时失效 metadata-only / include-content 两种详情，禁止拿它直接发 query。

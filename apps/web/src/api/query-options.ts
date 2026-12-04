@@ -4,7 +4,7 @@
  * 文件摘要：把 M1 查询的完整 key、pageParam 与 operation trace 重建为 typed feature API 请求。
  */
 
-import { createUuidV7, type RuleListFilters } from "@narrative-maestro/shared";
+import { createUuidV7 } from "@narrative-maestro/shared";
 import {
   infiniteQueryOptions,
   queryOptions,
@@ -21,7 +21,8 @@ import {
   type OutlineTreeQueryKey,
   type ProjectDetailQueryKey,
   type ProjectListQueryKey,
-  type RuleListQueryKey
+  type RuleListQueryKey,
+  type RuleQueryFilters
 } from "./query-keys.ts";
 import { readProjectWithReconciliation } from "./project-reconciliation.ts";
 
@@ -326,7 +327,7 @@ export function createOutlineTreeQueryOptions<TData>(
 
 export function createRuleListInfiniteQueryOptions<TPage extends CursorPage>(
   projectId: string,
-  filters: RuleListFilters,
+  filters: RuleQueryFilters,
   fetchPage: CursorPageFetcher<RuleListPageRequest, TPage>,
   createTraceId: QueryTraceIdFactory = createUuidV7
 ): CursorInfiniteQueryOptions<TPage, RuleListQueryKey> {
