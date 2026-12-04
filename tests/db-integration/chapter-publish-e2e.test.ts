@@ -446,6 +446,9 @@ describe.skipIf(!giteaConfigured)("A.11-P6 真 Gitea + 真 PG e2e", () => {
     const afterPub1 = await mustReadChapter(ctx, chapterId);
     expect(afterPub1.gitRef).toBe(sha1);
     expect(afterPub1.draftContentTemp).toBeNull(); // publish 清草稿
+    expect(afterPub1.draftSessionId).toBeNull();
+    expect(afterPub1.draftUpdatedAt).toBeNull();
+    expect(afterPub1.draftRevision).toBe(dr1 + 1);
 
     // versions：PG 行权威 + 真 Gitea 拼 commit message（D5）。
     const versions1 = await chapterService.listVersions(ctx, chapterId, { limit: 50 });
@@ -698,6 +701,9 @@ describe.skipIf(!giteaConfigured)("A.11-P6 真 Gitea + 真 PG e2e", () => {
     expect(ch.gitRef).toBe(sha); // 主行 git_ref 不变
     expect(ch.revision).toBe(afterFirst.revision); // 无变化短路不动主行 revision
     expect(ch.draftContentTemp).toBeNull(); // 草稿仍被清（D10 / review #1）
+    expect(ch.draftSessionId).toBeNull();
+    expect(ch.draftUpdatedAt).toBeNull();
+    expect(ch.draftRevision).toBe(dr2 + 1);
     const versions = await chapterService.listVersions(ctx, chapterId, { limit: 50 });
     expect(versions.items.length).toBe(1); // 不新增版本行
   });

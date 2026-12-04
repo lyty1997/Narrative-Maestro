@@ -218,6 +218,8 @@ export class PgChapterRepository implements ChapterRepository {
         // 不接受 caller 传入，杜绝传错跳号 / 回写同版本 / 污染 EventStore before-after revision 证据链。
         revision: sql`${chapters.revision} + 1`,
         draftContentTemp: null,
+        draftSessionId: null,
+        draftUpdatedAt: null,
         // 推进草稿锁：发布成功须使所有在途 saveDraft（持发布前 draft_revision）的乐观锁失效，
         // 否则在途自动保存会把发布前旧草稿写回 draft_content_temp（草稿"诈尸"，lost update）。见契约 §6.3。
         draftRevision: sql`${chapters.draftRevision} + 1`,
@@ -249,6 +251,8 @@ export class PgChapterRepository implements ChapterRepository {
       .update(chapters)
       .set({
         draftContentTemp: null,
+        draftSessionId: null,
+        draftUpdatedAt: null,
         draftRevision: sql`${chapters.draftRevision} + 1`,
         updatedAt: new Date()
       })

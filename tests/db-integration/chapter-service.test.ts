@@ -958,6 +958,9 @@ describe("A.08 ChapterService 真 PG", () => {
     const projectId = await seedProject(ctx);
     const content = "第一章正文";
     const { chapterId } = await seedChapterWithDraft(ctx, projectId, 1, content);
+    const beforeChapter = await mustReadChapter(ctx, chapterId);
+    expect(beforeChapter.draftSessionId).not.toBeNull();
+    expect(beforeChapter.draftUpdatedAt).toBeInstanceOf(Date);
     const before = fakeGit.putCount();
 
     const opts = mkOpts("chapter.publish");
@@ -978,6 +981,8 @@ describe("A.08 ChapterService 真 PG", () => {
     expect(ch.gitRef).toBe(out.result.version.gitRef);
     expect(ch.revision).toBe(2); // publishGitRef +1
     expect(ch.draftContentTemp).toBeNull(); // 草稿清空
+    expect(ch.draftSessionId).toBeNull();
+    expect(ch.draftUpdatedAt).toBeNull();
     expect(ch.draftRevision).toBe(3); // saveDraft 后 2 → publishGitRef 推 → 3
 
     // chapter.published 事件 payload 契约（eventstore-spec §8.2 / §4.1，review #3）：逐字段断言，
@@ -1142,6 +1147,7 @@ describe("A.08 ChapterService 真 PG", () => {
     const out1 = await service.publish(ctx, mkReq(), cmd, opts);
     if (out1.replayed) throw new Error("期望首次执行");
     const afterFirst = fakeGit.putCount();
+    const afterFirstChapter = await mustReadChapter(ctx, chapterId);
 
     const out2 = await service.publish(ctx, mkReq(), cmd, opts); // 同 key 同 hash
     expect(out2.replayed).toBe(true);
@@ -1154,6 +1160,12 @@ describe("A.08 ChapterService 真 PG", () => {
       });
     }
     expect(fakeGit.putCount()).toBe(afterFirst); // 钩子未跑（replay 命中）
+    expect(await mustReadChapter(ctx, chapterId)).toMatchObject({
+      draftRevision: afterFirstChapter.draftRevision,
+      draftContentTemp: null,
+      draftSessionId: null,
+      draftUpdatedAt: null
+    });
   });
 
   it("无变化发布：内容 == 已发布版本 → 不新增版本/事件，但清草稿 + 不动主行，201", async () => {
@@ -1179,21 +1191,28 @@ describe("A.08 ChapterService 真 PG", () => {
         draftSessionId: createUuidV7()
       })
     );
+    const beforeNoChange = await mustReadChapter(ctx, chapterId);
+    expect(beforeNoChange.draftSessionId).not.toBeNull();
+    expect(beforeNoChange.draftUpdatedAt).toBeInstanceOf(Date);
     const putsBefore = fakeGit.putCount();
 
     const noopOpts = mkOpts("chapter.publish");
-    const out = await service.publish(
-      ctx,
-      mkReq(),
-      pubCmd({ chapterId, chapterRevision: 2, draftRevision: saved.draftRevision, baseGitRef: sha }),
-      noopOpts
-    );
+    const noopCommand = pubCmd({
+      chapterId,
+      chapterRevision: 2,
+      draftRevision: saved.draftRevision,
+      baseGitRef: sha
+    });
+    const out = await service.publish(ctx, mkReq(), noopCommand, noopOpts);
     if (out.replayed) throw new Error("期望首次执行（不同 key）");
     expect(fakeGit.putCount()).toBe(putsBefore); // 内容未变 → reused，无新 commit
     expect(out.result.version.gitRef).toBe(sha); // 复用本文件 last_commit_sha（review #4）
 
     const ch = await mustReadChapter(ctx, chapterId);
     expect(ch.draftContentTemp).toBeNull(); // 草稿仍被清（D10 / review #1）
+    expect(ch.draftSessionId).toBeNull();
+    expect(ch.draftUpdatedAt).toBeNull();
+    expect(ch.draftRevision).toBe(saved.draftRevision + 1);
     expect(ch.gitRef).toBe(sha); // 主行 git_ref 不变
     expect(ch.revision).toBe(2); // 无变化短路不动主行 revision
     const publishedCount = (await chapterEventKinds(ctx, chapterId)).filter(
@@ -1208,6 +1227,44 @@ describe("A.08 ChapterService 真 PG", () => {
         and idempotency_key = ${noopOpts.idempotencyKey}
     `;
     expect(idem[0]?.resource_id).toBe(first.result.version.id); // #73：实际既有版本 ID，非本次未使用候选
+    const eventsBeforeReplay = await chapterEventKinds(ctx, chapterId);
+    expect((await service.publish(ctx, mkReq(), noopCommand, noopOpts)).replayed).toBe(true);
+    expect((await mustReadChapter(ctx, chapterId)).draftRevision).toBe(ch.draftRevision);
+    expect(await chapterEventKinds(ctx, chapterId)).toEqual(eventsBeforeReplay);
+  });
+
+  it.each([
+    { mode: "normal", stale: "chapter" },
+    { mode: "normal", stale: "draft" },
+    { mode: "normal", stale: "git" },
+    { mode: "no-change", stale: "chapter" },
+    { mode: "no-change", stale: "draft" },
+    { mode: "no-change", stale: "git" }
+  ] as const)("$mode publish 的 $stale 最终围栏失配时不修改任何草稿字段", async ({ mode, stale }) => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const { chapterId } = await seedChapterWithDraft(ctx, projectId, 1, "并发草稿");
+    const before = await mustReadChapter(ctx, chapterId);
+    const expected = {
+      chapterId,
+      expectedRevision: before.revision + (stale === "chapter" ? 1 : 0),
+      expectedDraftRevision: before.draftRevision + (stale === "draft" ? 1 : 0),
+      expectedBaseGitRef: stale === "git" ? "abcdef123" : before.gitRef
+    };
+    const result = await withTenantTransaction(ctx, (db) =>
+      mode === "normal"
+        ? db.chapters.publishGitRef({ ...expected, gitRef: "123456789" })
+        : db.chapters.clearPublishedDraftIfCurrent(expected)
+    );
+    expect(result).toBeNull();
+    expect(await mustReadChapter(ctx, chapterId)).toMatchObject({
+      revision: before.revision,
+      gitRef: before.gitRef,
+      draftRevision: before.draftRevision,
+      draftContentTemp: before.draftContentTemp,
+      draftSessionId: before.draftSessionId,
+      draftUpdatedAt: before.draftUpdatedAt
+    });
   });
 
   it("#74 无变化 publish 的 effect→tx2 窗口发生主 revision 并发推进：返回 409 且绝不清草稿", async () => {
@@ -1270,6 +1327,8 @@ describe("A.08 ChapterService 真 PG", () => {
     const after = await mustReadChapter(ctx, chapterId);
     expect(after.draftContentTemp).toBe("并发稳定正文");
     expect(after.draftRevision).toBe(saved.draftRevision);
+    expect(after.draftSessionId).toBe(before.draftSessionId);
+    expect(after.draftUpdatedAt).toEqual(before.draftUpdatedAt);
     expect(after.gitRef).toBe(before.gitRef);
     expect((await chapterEventKinds(ctx, chapterId)).filter((k) => k === "chapter.published")).toHaveLength(
       1
@@ -1420,6 +1479,7 @@ describe("A.08 ChapterService 真 PG", () => {
       const ctx = await seedTenant();
       const projectId = await seedProject(ctx);
       const { chapterId } = await seedChapterWithDraft(ctx, projectId, 1, "正文");
+      const beforeFailure = await mustReadChapter(ctx, chapterId);
       const command = scenario.command(chapterId);
       const opts = mkOpts("chapter.publish");
       const current = {
@@ -1435,6 +1495,12 @@ describe("A.08 ChapterService 真 PG", () => {
         code: scenario.code,
         params: scenario.params(chapterId),
         current
+      });
+      expect(await mustReadChapter(ctx, chapterId)).toMatchObject({
+        draftContentTemp: beforeFailure.draftContentTemp,
+        draftSessionId: beforeFailure.draftSessionId,
+        draftUpdatedAt: beforeFailure.draftUpdatedAt,
+        draftRevision: beforeFailure.draftRevision
       });
 
       // 首次失败后改变 DB 现状；同 key replay 仍必须返回首次冻结的 current，不得重新读取成 draft_revision=3。
@@ -1699,6 +1765,7 @@ describe("A.08 ChapterService 真 PG", () => {
     const ctx = await seedTenant();
     const projectId = await seedProject(ctx);
     const { chapterId } = await seedChapterWithDraft(ctx, projectId, 1, "正文");
+    const beforeFailure = await mustReadChapter(ctx, chapterId);
     const duplicateSha = sha256Hex("defensive-insert-version-conflict");
     await withTenantTransaction(ctx, (db) =>
       db.chapterVersions.insertVersion({
@@ -1742,7 +1809,14 @@ describe("A.08 ChapterService 真 PG", () => {
       cause: { code: "chapter.git_ref_conflict" }
     });
     const after = await mustReadChapter(ctx, chapterId);
-    expect(after).toMatchObject({ revision: 1, draftRevision: 2, gitRef: null });
+    expect(after).toMatchObject({
+      revision: 1,
+      draftRevision: 2,
+      gitRef: null,
+      draftContentTemp: beforeFailure.draftContentTemp,
+      draftSessionId: beforeFailure.draftSessionId,
+      draftUpdatedAt: beforeFailure.draftUpdatedAt
+    });
     expect(await chapterEventKinds(ctx, chapterId)).not.toContain("chapter.published");
 
     await expect(defensiveService.publish(ctx, mkReq(), command, opts)).resolves.toEqual({
@@ -1751,6 +1825,110 @@ describe("A.08 ChapterService 真 PG", () => {
       responseBody: { error_code: "system.unknown", params: {} }
     });
     expect(commits).toBe(1);
+  });
+
+  it.each([
+    { mode: "normal", target: "event" },
+    { mode: "normal", target: "idempotency" },
+    { mode: "no-change", target: "idempotency" }
+  ] as const)("$mode publish 的 $target 失败回滚全部草稿字段，同 key 可恢复", async ({ mode, target }) => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const { chapterId } = await seedChapterWithDraft(ctx, projectId, 1, "事务草稿");
+    if (mode === "no-change") {
+      await service.publish(ctx, mkReq(), pubCmd({ chapterId }), mkOpts("chapter.publish"));
+      const current = await mustReadChapter(ctx, chapterId);
+      await withTenantTransaction(ctx, (db) =>
+        db.chapters.saveDraft({
+          chapterId,
+          draftContentTemp: "事务草稿",
+          expectedDraftRevision: current.draftRevision,
+          draftSessionId: createUuidV7()
+        })
+      );
+    }
+    const before = await mustReadChapter(ctx, chapterId);
+    const initialEvents = await chapterEventKinds(ctx, chapterId);
+    const initialVersions = await withTenantTransaction(ctx, (db) =>
+      db.chapterVersions.listVersions(chapterId, { limit: 10 })
+    );
+    const command = pubCmd({
+      chapterId,
+      chapterRevision: before.revision,
+      draftRevision: before.draftRevision,
+      baseGitRef: before.gitRef
+    });
+    const opts = mkOpts("chapter.publish");
+    const commitsBefore = fakeGit.putCount();
+    const injected: WithTenantTransaction = (tenantCtx, fn, options) =>
+      withTenantTransaction(
+        tenantCtx,
+        (db) =>
+          fn({
+            ...db,
+            eventStore: {
+              append: (event) =>
+                target === "event" && event.kind === "chapter.published"
+                  ? Promise.reject(new Error("injected publish event failure"))
+                  : db.eventStore.append(event),
+              list: db.eventStore.list.bind(db.eventStore)
+            },
+            idempotency: {
+              begin: db.idempotency.begin.bind(db.idempotency),
+              markSucceeded: (input) =>
+                target === "idempotency"
+                  ? Promise.reject(new Error("injected success snapshot failure"))
+                  : db.idempotency.markSucceeded(input),
+              markFailedRetryable: db.idempotency.markFailedRetryable.bind(db.idempotency),
+              markFailedFinal: db.idempotency.markFailedFinal.bind(db.idempotency)
+            }
+          }),
+        options
+      );
+    const injectedUow = createIdempotentUnitOfWork({
+      withTenantTransaction: injected
+    }).withIdempotentUnitOfWork;
+    const failingService = createTestChapterService(fakeGit.port, testConflictCurrent, injectedUow, injected);
+
+    await expect(failingService.publish(ctx, mkReq(), command, opts)).rejects.toBeInstanceOf(Error);
+    expect(await mustReadChapter(ctx, chapterId)).toMatchObject({
+      revision: before.revision,
+      gitRef: before.gitRef,
+      draftRevision: before.draftRevision,
+      draftContentTemp: before.draftContentTemp,
+      draftSessionId: before.draftSessionId,
+      draftUpdatedAt: before.draftUpdatedAt
+    });
+    expect(await chapterEventKinds(ctx, chapterId)).toEqual(initialEvents);
+    const versionsAfter = await withTenantTransaction(ctx, (db) =>
+      db.chapterVersions.listVersions(chapterId, { limit: 10 })
+    );
+    expect(versionsAfter.items).toEqual(initialVersions.items);
+    expect(fakeGit.putCount()).toBe(commitsBefore + (mode === "normal" ? 1 : 0));
+    const failedIdempotency = await client.system<{ status: string }[]>`
+      select status from idempotency_keys
+      where tenant_id = ${ctx.tenantId} and user_id = ${ctx.userId}
+        and idempotency_key = ${opts.idempotencyKey}
+    `;
+    expect(failedIdempotency[0]?.status).toBe("failed_retryable");
+
+    const recovered = await service.publish(ctx, mkReq(), command, opts);
+    expect(recovered.replayed).toBe(false);
+    expect(await mustReadChapter(ctx, chapterId)).toMatchObject({
+      draftRevision: before.draftRevision + 1,
+      draftContentTemp: null,
+      draftSessionId: null,
+      draftUpdatedAt: null
+    });
+    expect(fakeGit.putCount()).toBe(commitsBefore + (mode === "normal" ? 1 : 0));
+    const recoveredVersions = await withTenantTransaction(ctx, (db) =>
+      db.chapterVersions.listVersions(chapterId, { limit: 10 })
+    );
+    expect(recoveredVersions.items).toHaveLength(initialVersions.items.length + (mode === "normal" ? 1 : 0));
+    const recoveredEvents = await chapterEventKinds(ctx, chapterId);
+    expect(recoveredEvents.filter((kind) => kind === "chapter.published")).toHaveLength(1);
+    expect((await service.publish(ctx, mkReq(), command, opts)).replayed).toBe(true);
+    expect(await chapterEventKinds(ctx, chapterId)).toEqual(recoveredEvents);
   });
 
   // ── A.11-P4 版本读 ──────────────────────────────────────────────────────────
@@ -2164,20 +2342,18 @@ describe("A.08 ChapterService 真 PG", () => {
       })
     );
     const before = await mustReadChapter(ctx, chapterId);
+    expect(before.draftSessionId).not.toBeNull();
+    expect(before.draftUpdatedAt).toBeInstanceOf(Date);
     const putsBefore = fakeGit.putCount();
     const opts = mkOpts("chapter.revert");
+    const command = revCmd({
+      chapterId,
+      chapterRevision: before.revision,
+      targetSha: shaA,
+      commitMessage: "[author] revert: 回到初稿"
+    });
 
-    const out = await service.revert(
-      ctx,
-      mkReq(),
-      revCmd({
-        chapterId,
-        chapterRevision: before.revision,
-        targetSha: shaA,
-        commitMessage: "[author] revert: 回到初稿"
-      }),
-      opts
-    );
+    const out = await service.revert(ctx, mkReq(), command, opts);
     if (out.replayed) throw new Error("期望首次执行（replayed=false）");
     expect(fakeGit.putCount() - putsBefore).toBe(1); // 目标内容 ≠ 当前 → 新前向 commit（非 git reset 回旧 sha）
     const newSha = out.result.version.gitRef;
@@ -2191,6 +2367,15 @@ describe("A.08 ChapterService 真 PG", () => {
     // 关键：草稿原样保留——revert 操作发布线，与草稿正交（review #3）。
     expect(ch.draftContentTemp).toBe("未发布草稿");
     expect(ch.draftRevision).toBe(draftSaved.draftRevision); // draft_revision 不被推进
+    expect(ch.draftSessionId).toBe(before.draftSessionId);
+    expect(ch.draftUpdatedAt).toEqual(before.draftUpdatedAt);
+    expect((await service.revert(ctx, mkReq(), command, opts)).replayed).toBe(true);
+    expect(await mustReadChapter(ctx, chapterId)).toMatchObject({
+      draftContentTemp: before.draftContentTemp,
+      draftRevision: before.draftRevision,
+      draftSessionId: before.draftSessionId,
+      draftUpdatedAt: before.draftUpdatedAt
+    });
 
     // chapter.reverted payload 逐字段（§6.2）：防 target_sha/from_git_ref/content_hash/change_size 任一回归。
     expect(await chapterEventKinds(ctx, chapterId)).toContain("chapter.reverted");
@@ -2505,15 +2690,14 @@ describe("A.08 ChapterService 真 PG", () => {
       })
     );
     const before = await mustReadChapter(ctx, chapterId);
+    expect(before.draftSessionId).not.toBeNull();
+    expect(before.draftUpdatedAt).toBeInstanceOf(Date);
     const putsBefore = fakeGit.putCount();
 
     // 回退到 shaA，但 shaA 内容 == 当前 HEAD → reused 短路。
-    const out = await service.revert(
-      ctx,
-      mkReq(),
-      revCmd({ chapterId, chapterRevision: before.revision, targetSha: shaA }),
-      mkOpts("chapter.revert")
-    );
+    const command = revCmd({ chapterId, chapterRevision: before.revision, targetSha: shaA });
+    const opts = mkOpts("chapter.revert");
+    const out = await service.revert(ctx, mkReq(), command, opts);
     if (out.replayed) throw new Error("期望首次执行（不同 key）");
     expect(fakeGit.putCount()).toBe(putsBefore); // 内容未变 → 无新 commit
     expect(out.result.version.gitRef).toBe(shaA); // 复用既有版本 SHA
@@ -2526,6 +2710,15 @@ describe("A.08 ChapterService 真 PG", () => {
     // 关键：revert 短路也**不清草稿**（与 publish 的 D10「无变化仍清草稿」相反）。
     expect(ch.draftContentTemp).toBe("保留草稿");
     expect(ch.draftRevision).toBe(draftSaved.draftRevision);
+    expect(ch.draftSessionId).toBe(before.draftSessionId);
+    expect(ch.draftUpdatedAt).toEqual(before.draftUpdatedAt);
+    expect((await service.revert(ctx, mkReq(), command, opts)).replayed).toBe(true);
+    expect(await mustReadChapter(ctx, chapterId)).toMatchObject({
+      draftContentTemp: before.draftContentTemp,
+      draftRevision: before.draftRevision,
+      draftSessionId: before.draftSessionId,
+      draftUpdatedAt: before.draftUpdatedAt
+    });
     // 短路不发 chapter.reverted。
     expect((await chapterEventKinds(ctx, chapterId)).filter((k) => k === "chapter.reverted").length).toBe(0);
   });
