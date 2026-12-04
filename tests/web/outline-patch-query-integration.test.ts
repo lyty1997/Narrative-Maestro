@@ -7,6 +7,7 @@
 import type { OutlineNodeResource } from "@narrative-maestro/shared";
 import { afterEach, expect, it, vi } from "vitest";
 
+import { readFreshOutlineTree } from "../../apps/web/src/features/outline/tree-refresh.ts";
 import { disposeDefaultAuthEpochCoordinator } from "../../apps/web/src/api/browser-auth-epoch-platform.ts";
 import { parseIdempotencyKey } from "../../apps/web/src/api/idempotency.ts";
 import { qk } from "../../apps/web/src/api/query-keys.ts";
@@ -41,6 +42,60 @@ function resource(title: string, revision: number): OutlineNodeResource {
 afterEach(async () => {
   vi.unstubAllGlobals();
   await disposeDefaultAuthEpochCoordinator();
+});
+
+it("超时取消实际 HTTP 读取，重试替代挂起的 GET", async () => {
+  const client = createAppQueryClient("server");
+  const signals: AbortSignal[] = [];
+  const tree = { project_id: PROJECT, nodes: [] };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((_url: string, options: RequestInit) => {
+      const signal = options.signal;
+      if (!signal) throw new Error("实际请求缺少 signal");
+      signals.push(signal);
+      if (signals.length === 3)
+        return Promise.resolve(
+          new Response(JSON.stringify({ data: tree, meta: { request_id: REQUEST, trace_id: TRACE } }), {
+            headers: { "content-type": "application/json" }
+          })
+        );
+      return new Promise<Response>((_, reject) => {
+        signal.addEventListener(
+          "abort",
+          () => {
+            reject(new DOMException("已取消", "AbortError"));
+          },
+          {
+            once: true
+          }
+        );
+      });
+    })
+  );
+  try {
+    const a = new AbortController(),
+      b = new AbortController();
+    const first = readFreshOutlineTree(client, PROJECT, a.signal).catch(() => undefined);
+    await vi.waitFor(() => {
+      expect(signals).toHaveLength(1);
+    });
+    const second = readFreshOutlineTree(client, PROJECT, b.signal).catch(() => undefined);
+    await vi.waitFor(() => {
+      expect(signals).toHaveLength(2);
+    });
+    expect(signals[0]?.aborted).toBe(true);
+    a.abort();
+    expect(signals[1]?.aborted).toBe(false);
+    b.abort();
+    await second;
+    expect(signals[1]?.aborted).toBe(true);
+    expect(await readFreshOutlineTree(client, PROJECT, new AbortController().signal)).toEqual(tree);
+    await first;
+    expect(client.getQueryState(qk.outlineTree(PROJECT))?.fetchStatus).toBe("idle");
+  } finally {
+    client.clear();
+  }
 });
 
 it("无活跃观察者时 PATCH 成功后仍读取最新树", async () => {
@@ -144,7 +199,7 @@ it("无观察者的旧在途读取结算后，PATCH 必须再读取写后树", a
     await Promise.resolve();
     expect(fetchMock).not.toHaveBeenCalled();
     resolveOld?.(oldTree);
-    await reading;
+    await reading.catch(() => undefined);
     await pending;
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(client.getQueryData(qk.outlineTree(PROJECT))).toEqual(freshTree);

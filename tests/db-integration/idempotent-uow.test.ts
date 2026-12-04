@@ -906,7 +906,7 @@ describe("#73 不可变 operation_context + 实际 resource_id", () => {
     expect(hook).not.toHaveBeenCalled();
   });
 
-  it("operation_context 必须是至多 4 KiB 的 JSON object", async () => {
+  it("project.create 的 operation_context 必须是至多 4 KiB 的 JSON object", async () => {
     const ctx = await seedTenant();
     await expect(
       withTenantTransaction(ctx, (db) =>

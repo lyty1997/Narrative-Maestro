@@ -129,6 +129,14 @@ function OutlineSelectionPane({
         />
       </div>
       {state.error !== null ? <p role="alert">节点操作状态异常，请重新读取。</p> : null}
+      {state.authorityChanged ? (
+        <div>
+          <p role="alert">服务端节点版本已更新，当前表单保留本地内容。</p>
+          <button type="button" onClick={session.reloadAuthoritative}>
+            放弃本地内容并加载最新版本
+          </button>
+        </div>
+      ) : null}
       <div className={styles["formPanel"]}>
         <OutlinePatchFormView controller={state.patchController} disabled={state.patchBlocked} />
       </div>

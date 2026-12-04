@@ -37,6 +37,7 @@ export interface OutlineSelectionSnapshot {
   readonly conflict: OutlineConflictState;
   readonly ownerVersion: number;
   readonly patchBlocked: boolean;
+  readonly authorityChanged: boolean;
   readonly deleteBlocked: boolean;
   readonly error: unknown;
 }
@@ -46,6 +47,7 @@ export interface OutlineSelectionSession {
   readonly getSnapshot: () => OutlineSelectionSnapshot;
   readonly subscribe: (listener: () => void) => () => void;
   readonly canEvict: () => boolean;
+  readonly reloadAuthoritative: () => void;
   readonly syncNode: (node: OutlineTreeNodeResource, freshlyRead?: boolean) => void;
   readonly dispose: () => void;
 }
@@ -98,14 +100,21 @@ export function createOutlineSelectionSession(
       ownsSession() && conflictEditable() && (current.kind === "ready" || current.kind === "has_children")
     );
   }
+  function newerEditableNode(): OutlineTreeNodeResource | undefined {
+    const current = patch.getSnapshot();
+    const active = currentTreeNode();
+    if (current.kind === "editing" && canPatchRead() && active && active.revision > current.base.revision)
+      return active;
+    return undefined;
+  }
   function canPatch(): boolean {
-    return canPatchRead() && nodePresent();
+    return canPatchRead() && nodePresent() && !newerEditableNode();
   }
   function canDeleteRead(): boolean {
     return ownsSession() && conflictEditable() && patch.getSnapshot().kind === "editing";
   }
   function canDelete(): boolean {
-    return canDeleteRead() && nodePresent();
+    return canDeleteRead() && nodePresent() && !newerEditableNode();
   }
   function wrapConflict(owner: OutlineConflictController): OutlineConflictController {
     const owns = (): boolean => !disposed && conflict === owner && !isRetiredSessionQueryClient(client);
@@ -153,7 +162,7 @@ export function createOutlineSelectionSession(
         const editing = patch.getSnapshot();
         if (active === undefined || editing.kind !== "editing") return Promise.resolve();
         if (active.children.length > 0) return owner.confirm(active);
-        return owner.confirm({ ...editing.base, children: [] });
+        return owner.confirm({ ...editing.base, children: [] }, editing.form);
       },
       continueDelete: () => (owns() ? owner.continueDelete() : Promise.resolve()),
       checkAgain: () => (deletion === owner && canDeleteRead() ? owner.checkAgain() : Promise.resolve()),
@@ -177,6 +186,7 @@ export function createOutlineSelectionSession(
       conflict: conflict.getSnapshot(),
       ownerVersion,
       patchBlocked: !canPatch(),
+      authorityChanged: newerEditableNode() !== undefined,
       deleteBlocked: !canDelete(),
       error
     });
@@ -279,6 +289,24 @@ export function createOutlineSelectionSession(
     bindConflict();
     publish();
   }
+  function canEvict(): boolean {
+    const currentPatch = patch.getSnapshot();
+    const currentDelete = deletion.getSnapshot();
+    const currentConflict = conflict.getSnapshot();
+    return (
+      error === null &&
+      currentPatch.kind === "editing" &&
+      currentDelete.kind === "ready" &&
+      currentConflict.kind === "editable" &&
+      currentPatch.error === null &&
+      currentPatch.refreshError === null &&
+      currentDelete.error === null &&
+      currentPatch.form.title === currentPatch.original.title &&
+      currentPatch.form.body === currentPatch.original.body &&
+      currentPatch.form.order_index === currentPatch.original.order_index &&
+      currentPatch.form.metadata === currentPatch.original.metadata
+    );
+  }
   bindMutations();
   bindConflict();
   publish();
@@ -297,29 +325,20 @@ export function createOutlineSelectionSession(
         listeners.delete(listener);
       };
     },
-    canEvict() {
-      const currentPatch = patch.getSnapshot();
-      const currentDelete = deletion.getSnapshot();
-      const currentConflict = conflict.getSnapshot();
-      return (
-        error === null &&
-        currentPatch.kind === "editing" &&
-        currentDelete.kind === "ready" &&
-        currentConflict.kind === "editable" &&
-        currentPatch.error === null &&
-        currentPatch.refreshError === null &&
-        currentDelete.error === null &&
-        currentPatch.form.title === currentPatch.original.title &&
-        currentPatch.form.body === currentPatch.original.body &&
-        currentPatch.form.order_index === currentPatch.original.order_index &&
-        currentPatch.form.metadata === currentPatch.original.metadata
-      );
+    canEvict,
+    reloadAuthoritative() {
+      const active = newerEditableNode();
+      if (ownsSession() && active) resetToNode(active);
     },
     syncNode(node, freshlyRead = false) {
       const activeNode = currentTreeNode();
       if (!ownsSession() || node.id !== nodeId || node.project_id !== projectId || activeNode === undefined)
         return;
       const current = patch.getSnapshot();
+      if (newerEditableNode() && canEvict()) {
+        resetToNode(activeNode);
+        return;
+      }
       if (
         current.kind !== "succeeded" ||
         (current.refreshError !== null && !freshlyRead) ||

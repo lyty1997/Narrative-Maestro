@@ -204,6 +204,19 @@ function ProjectRulesWorkbench({ projectId }: Readonly<{ projectId: string }>): 
     },
     [entries]
   );
+  const evictPrevious = React.useCallback(
+    (next: string | null): void => {
+      const previous = selectedRef.current;
+      if (previous !== null && previous !== next && entries.get(previous)?.session.canEvict())
+        removeEntry(previous);
+    },
+    [entries, removeEntry]
+  );
+  const clearSelection = React.useCallback(() => {
+    evictPrevious(null);
+    selectedRef.current = null;
+    setSelectedId(null);
+  }, [evictPrevious]);
   const select = React.useCallback(
     (id: string): void => {
       const rule = readAuthority.current()?.find((candidate) => candidate.id === id);
@@ -211,9 +224,7 @@ function ProjectRulesWorkbench({ projectId }: Readonly<{ projectId: string }>): 
         setSelectionError(new Error("规则不在当前权威列表"));
         return;
       }
-      const previous = selectedRef.current;
-      if (previous !== null && previous !== id && entries.get(previous)?.session.canEvict())
-        removeEntry(previous);
+      evictPrevious(id);
       if (!entries.has(id)) {
         try {
           const session = createRuleSelectionSession(rule, client, () =>
@@ -235,7 +246,7 @@ function ProjectRulesWorkbench({ projectId }: Readonly<{ projectId: string }>): 
       setSelectedId(id);
       setSelectionError(null);
     },
-    [client, entries, projectId, removeEntry]
+    [client, entries, projectId, evictPrevious]
   );
   React.useEffect(() => {
     const freshlyRead =
@@ -248,10 +259,17 @@ function ProjectRulesWorkbench({ projectId }: Readonly<{ projectId: string }>): 
       selectedRef.current !== null &&
       !query.rules.some((rule) => rule.id === selectedRef.current)
     ) {
-      selectedRef.current = null;
-      setSelectedId(null);
+      clearSelection();
     }
-  }, [entries, manualRefreshEpoch, query.isError, query.isSuccess, query.isFetching, query.rules]);
+  }, [
+    clearSelection,
+    entries,
+    manualRefreshEpoch,
+    query.isError,
+    query.isSuccess,
+    query.isFetching,
+    query.rules
+  ]);
   React.useEffect(() => {
     if (create.state?.kind !== "succeeded") return;
     const key = create.state.operation.identity.idempotencyKey;
@@ -261,13 +279,12 @@ function ProjectRulesWorkbench({ projectId }: Readonly<{ projectId: string }>): 
     const rule = create.state.rule;
     scopeVersion.current += 1;
     readAuthority.current = () => undefined;
-    selectedRef.current = null;
-    setSelectedId(null);
+    clearSelection();
     setChapterInput(String(rule.chapter_number));
     setVolumeInput(rule.volume_id);
     setFilters({ chapter_number: rule.chapter_number, volume_id: rule.volume_id });
     setPendingCreate({ id: rule.id, chapter: rule.chapter_number, volume: rule.volume_id });
-  }, [create.state, recoveredCreate]);
+  }, [clearSelection, create.state, recoveredCreate]);
   React.useEffect(() => {
     if (
       pendingCreate === null ||
@@ -308,8 +325,7 @@ function ProjectRulesWorkbench({ projectId }: Readonly<{ projectId: string }>): 
     scopeVersion.current += 1;
     readAuthority.current = () => undefined;
     setVolumeInput(volume);
-    selectedRef.current = null;
-    setSelectedId(null);
+    clearSelection();
     setPendingCreate(null);
     setFilters({
       ...(chapterInput === "" ? {} : { chapter_number: Number(chapterInput) }),
@@ -353,7 +369,7 @@ function ProjectRulesWorkbench({ projectId }: Readonly<{ projectId: string }>): 
         }}
       />
     );
-  if (query.isError && !query.isFetchNextPageError) {
+  if (query.isError) {
     const presentation = presentApiError(query.error);
     if (presentation.kind === "api_error" && presentation.httpStatus === 401)
       return (
@@ -381,18 +397,20 @@ function ProjectRulesWorkbench({ projectId }: Readonly<{ projectId: string }>): 
           }}
         />
       );
-    return (
-      <AppState
-        model={{
-          kind: "error",
-          title: "规则加载失败",
-          error: query.error,
-          actions: [
-            { kind: "action", id: "retry-rules", label: "重新读取", intent: "primary", onSelect: refresh }
-          ]
-        }}
-      />
-    );
+    if (!query.isFetchNextPageError || !query.hasNextPage)
+      return (
+        <AppState
+          model={{
+            kind: "error",
+            title:
+              presentation.errorCode === "request.invalid_cursor" ? "列表状态已失效，请刷新" : "规则加载失败",
+            error: query.error,
+            actions: [
+              { kind: "action", id: "retry-rules", label: "重新读取", intent: "primary", onSelect: refresh }
+            ]
+          }}
+        />
+      );
   }
   const selected = selectedId === null ? undefined : authority.current.find((rule) => rule.id === selectedId);
   const selectedEntry = selectedId === null ? undefined : entries.get(selectedId);

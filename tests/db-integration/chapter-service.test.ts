@@ -63,7 +63,7 @@ import type {
   WithTenantTransaction
 } from "@narrative-maestro/core";
 import type { ChapterStatus, OperationType } from "@narrative-maestro/shared";
-import { createUuidV7 } from "@narrative-maestro/shared";
+import { createUuidV7, RuleCreateRequestSchema } from "@narrative-maestro/shared";
 
 // ── fake GitContentStore & GitHistoryReader：内存版，镜像真 GiteaClient（P3/P4 用真 PG + 假 Gitea，
 // 真 Gitea 端到端留 P6/#25）。相对 P3 升级：按 commit sha 存历史正文（getVersion/diff 取历史版本正文需要），
@@ -287,7 +287,11 @@ beforeAll(async () => {
 
 type ReviewVersionMode = "publish" | "revert";
 
-async function seedReviewVersionWrite(mode: ReviewVersionMode, noChange: boolean) {
+async function seedReviewVersionWrite(
+  mode: ReviewVersionMode,
+  noChange: boolean,
+  uppercase?: "chapter" | "rule" | "both"
+) {
   const ctx = await seedTenant();
   const projectId = await seedProject(ctx);
   const { chapterId } = await seedChapterWithDraft(ctx, projectId, 1, "已审核基线正文");
@@ -333,6 +337,8 @@ async function seedReviewVersionWrite(mode: ReviewVersionMode, noChange: boolean
           submitForReview: true
         })
       : revCmd({ chapterId, chapterRevision: before.revision, targetSha, submitForReview: true });
+  if (uppercase === "chapter" || uppercase === "both") command.chapterId = chapterId.toUpperCase();
+  if (uppercase === "rule" || uppercase === "both") command.reviewRuleId = ruleId.toUpperCase();
   const opts = mkOpts(mode === "publish" ? "chapter.publish" : "chapter.revert");
   const execute = (target: ChapterService) =>
     mode === "publish"
@@ -342,76 +348,253 @@ async function seedReviewVersionWrite(mode: ReviewVersionMode, noChange: boolean
 }
 
 describe("#252 publish / revert 审核事实与跨存储恢复", () => {
+  it.each(["publish", "revert"] as const)("%s 大写 Rule UUID 按同一冻结基线恢复", async (mode) => {
+    const fixture = await seedReviewVersionWrite(mode, false, "rule");
+    const first = await fixture.execute(service);
+    expect(first.replayed).toBe(false);
+    expect((await fixture.execute(service)).replayed).toBe(true);
+    expect((await service.getChapterDetail(fixture.ctx, fixture.chapterId)).autoReview?.status).toBe(
+      "queued"
+    );
+  });
+  it.each([
+    { mode: "publish", drift: false },
+    { mode: "revert", drift: false },
+    { mode: "publish", drift: true },
+    { mode: "revert", drift: true }
+  ] as const)("$mode 在审版本的只读复用校验文件 SHA 与正文 drift=$drift", async ({ mode, drift }) => {
+    // 无变化 revert 发起重审且保留草稿，两个 false 入口随后都确实有可用输入。
+    const fixture = await seedReviewVersionWrite("revert", true);
+    const { ctx, chapterId, projectId } = fixture;
+    const content = "已审核基线正文";
+    await service.saveDraft(ctx, {
+      chapterId,
+      expectedDraftRevision: fixture.before.draftRevision,
+      draftSessionId: createUuidV7(),
+      draftContentTemp: content
+    });
+    await fixture.execute(service);
+    const before = await service.getChapterDetail(ctx, chapterId);
+    const { revision, draftRevision, gitRef } = before.chapter;
+    if (gitRef === null || before.autoReview === undefined) throw new Error("缺少在审版本");
+    if (drift) {
+      // 模拟 Gitea 领先于 PG：即使 HEAD 最终有相同正文，文件的 commit 已变，不能当作当前在审版本。
+      for (const body of ["中间稿", content]) {
+        await fakeGit.port.commitFile({
+          gitRepoPath: `repos/${projectId}`,
+          filePath: "chapters/v01/ch001.md",
+          content: body,
+          contentHash: sha256Hex(body),
+          message: "外部提交",
+          author: { name: "test", email: "test@nm.local" }
+        });
+      }
+    }
+    const calls = fakeGit.commitFileCount();
+    const events = await chapterEventKinds(ctx, chapterId);
+    const write =
+      mode === "publish"
+        ? service.publish(
+            ctx,
+            mkReq(),
+            pubCmd({ chapterId, chapterRevision: revision, draftRevision, baseGitRef: gitRef }),
+            mkOpts("chapter.publish")
+          )
+        : service.revert(
+            ctx,
+            mkReq(),
+            revCmd({ chapterId, chapterRevision: revision, targetSha: gitRef }),
+            mkOpts("chapter.revert")
+          );
+    if (drift) {
+      await expect(write).rejects.toMatchObject({ code: "chapter.edit_not_allowed" });
+    } else {
+      await expect(write).resolves.toMatchObject({ replayed: false, result: { version: { gitRef } } });
+    }
+    const after = await service.getChapterDetail(ctx, chapterId);
+    expect(after.chapter).toMatchObject({
+      revision,
+      gitRef,
+      draftContentTemp: !drift && mode === "publish" ? null : content,
+      draftRevision: draftRevision + (!drift && mode === "publish" ? 1 : 0)
+    });
+    expect(after.autoReview).toEqual(before.autoReview);
+    expect(await chapterEventKinds(ctx, chapterId)).toEqual(events);
+    expect(fakeGit.commitFileCount()).toBe(calls);
+  });
+
+  it.each([
+    { mode: "publish", retry: false },
+    { mode: "revert", retry: false },
+    { mode: "publish", retry: true },
+    { mode: "revert", retry: true }
+  ] as const)("$mode 合法上限的完整审核基线 retry=$retry", async ({ mode, retry }) => {
+    const fixture = await seedReviewVersionWrite(mode, false);
+    const intents = Array.from({ length: 20 }, () => ({
+      id: createUuidV7(),
+      kind: "suspense",
+      summary: "悬念"
+    }));
+    // 5e-324 在入站 JSON 仅占 6 字节，PG 的 jsonb::text 会展开为数百字节。
+    function fillObject(maxBytes: number, fields: Record<string, unknown>) {
+      const object = { ...fields, numbers: [] as number[], padding: "" };
+      const room = maxBytes - Buffer.byteLength(JSON.stringify(object));
+      object.numbers = Array<number>(Math.floor(room / 7)).fill(Number.MIN_VALUE);
+      object.padding = "x".repeat(maxBytes - Buffer.byteLength(JSON.stringify(object)));
+      expect(Buffer.byteLength(JSON.stringify(object))).toBe(maxBytes);
+      return object;
+    }
+    const rule = RuleCreateRequestSchema.parse({
+      chapter_number: 1,
+      detailed_outline: "章".repeat(2_000) + "\u0001".repeat(18_000),
+      writing_constraints: fillObject(32 * 1024, {}),
+      hook_design: fillObject(16 * 1024, { author_intents: intents })
+    });
+    const { ctx, chapterId, ruleId, command, opts } = fixture;
+    const updated = await withTenantTransaction(ctx, (db) =>
+      db.rules.updateRule({
+        ruleId,
+        expectedRevision: 1,
+        detailedOutline: rule.detailed_outline,
+        writingConstraints: rule.writing_constraints,
+        hookDesign: rule.hook_design
+      })
+    );
+    expect(updated?.revision).toBe(2);
+    const expectedBasis = {
+      v: 1,
+      rule_id: ruleId,
+      rule_revision: 2,
+      detailed_outline: rule.detailed_outline,
+      writing_constraints: rule.writing_constraints,
+      hook_design: rule.hook_design,
+      author_intent_ids: intents.map((intent) => intent.id)
+    };
+    const submit = (target = service) =>
+      "targetSha" in command
+        ? target.revert(ctx, mkReq(), { ...command, reviewRuleRevision: 2 }, opts)
+        : target.publish(ctx, mkReq(), { ...command, reviewRuleRevision: 2 }, opts);
+    const puts = fakeGit.putCount();
+    if (retry) {
+      const lostReply = createTestChapterService({
+        getFile: fakeGit.port.getFile.bind(fakeGit.port),
+        commitFile: async (input) => {
+          await fakeGit.port.commitFile(input);
+          throw new Error("模拟 Gitea 提交已落地但响应丢失");
+        }
+      });
+      await expect(submit(lostReply)).rejects.toMatchObject({ code: "gitea.unavailable" });
+      expect(fakeGit.putCount()).toBe(puts + 1);
+      const changed = await withTenantTransaction(ctx, (db) =>
+        db.rules.updateRule({
+          ruleId,
+          expectedRevision: 2,
+          detailedOutline: "新稿",
+          writingConstraints: {},
+          hookDesign: {}
+        })
+      );
+      expect(changed?.revision).toBe(3);
+    }
+    const result = await submit();
+    if (result.replayed) throw new Error("首次成功应提交版本及审核请求");
+    const stored = await client.system<{ basis: unknown; bytes: number }[]>`
+      SELECT operation_context->'review_basis' AS basis, octet_length(operation_context::text) AS bytes
+      FROM idempotency_keys WHERE tenant_id = ${ctx.tenantId} AND idempotency_key = ${opts.idempotencyKey}`;
+    expect(stored[0]?.bytes).toBeGreaterThan(2 * 1024 * 1024);
+    expect(stored[0]?.basis).toEqual(expectedBasis);
+    expect(await latestEventPayload(ctx, chapterId, "review.auto_requested")).toHaveProperty(
+      "review_basis",
+      expectedBasis
+    );
+    await expect(submit()).resolves.toMatchObject({
+      replayed: true,
+      responseStatus: 201,
+      responseBody: { sha: result.result.version.gitRef }
+    });
+    expect(fakeGit.putCount()).toBe(puts + 1);
+    expect(
+      (await chapterEventKinds(ctx, chapterId)).filter((kind) => kind === "review.auto_requested")
+    ).toHaveLength(1);
+  });
+
   it.each([
     { mode: "publish", noChange: false },
     { mode: "publish", noChange: true },
     { mode: "revert", noChange: false },
     { mode: "revert", noChange: true }
-  ] as const)("$mode noChange=$noChange 原子落因果链并只在提交后唤醒", async ({ mode, noChange }) => {
-    const fixture = await seedReviewVersionWrite(mode, noChange);
-    const beforeVersions = await withTenantTransaction(fixture.ctx, (db) =>
-      db.chapterVersions.listVersions(fixture.chapterId, { limit: 20 })
-    );
-    const putsBefore = fakeGit.putCount();
-    const wakes: string[] = [];
-    const wakeFailures: string[] = [];
-    const wakeService = createTestChapterService(
-      fakeGit.port,
-      testConflictCurrent,
-      withIdempotentUnitOfWork,
-      withTenantTransaction,
-      fakeGit.port,
-      allowAllContentSafetyService,
-      {
-        wake: async (requestId) => {
-          const committed = await withTenantTransaction(fixture.ctx, (db) =>
-            db.eventStore.findAutoReviewEventById(requestId)
-          );
-          expect(committed?.kind).toBe("review.auto_requested");
-          wakes.push(requestId);
-          throw new Error("模拟唤醒故障");
+  ] as const)(
+    "$mode noChange=$noChange 大写 UUID 原子落因果链并只在提交后唤醒",
+    async ({ mode, noChange }) => {
+      const fixture = await seedReviewVersionWrite(mode, noChange, "chapter");
+      const beforeVersions = await withTenantTransaction(fixture.ctx, (db) =>
+        db.chapterVersions.listVersions(fixture.chapterId, { limit: 20 })
+      );
+      const putsBefore = fakeGit.putCount();
+      const wakes: string[] = [];
+      const wakeFailures: string[] = [];
+      const wakeService = createTestChapterService(
+        fakeGit.port,
+        testConflictCurrent,
+        withIdempotentUnitOfWork,
+        withTenantTransaction,
+        fakeGit.port,
+        allowAllContentSafetyService,
+        {
+          wake: async (requestId) => {
+            const committed = await withTenantTransaction(fixture.ctx, (db) =>
+              db.eventStore.findAutoReviewEventById(requestId)
+            );
+            expect(committed?.kind).toBe("review.auto_requested");
+            wakes.push(requestId);
+            throw new Error("模拟唤醒故障");
+          }
+        },
+        (context) => {
+          wakeFailures.push(context);
         }
-      },
-      (context) => {
-        wakeFailures.push(context);
-      }
-    );
-    const result = await fixture.execute(wakeService);
-    if (result.replayed) throw new Error("应首次成功");
-    const events = await withTenantTransaction(fixture.ctx, (db) =>
-      db.eventStore.list({ entityRef: { kind: "chapter", id: fixture.chapterId }, limit: 100 })
-    );
-    const requests = events.filter((event) => event.kind === "review.auto_requested");
-    expect(requests).toHaveLength(1);
-    const request = requests[0];
-    if (request === undefined) throw new Error("缺少自动审核请求");
-    const cause = events.find((event) => event.eventId === request.causeEventId);
-    expect(cause?.kind).toBe(
-      noChange ? "chapter.review_resubmitted" : mode === "publish" ? "chapter.published" : "chapter.reverted"
-    );
-    expect(request.payload).toMatchObject({
-      chapter_id: fixture.chapterId,
-      chapter_revision: result.result.chapter.revision,
-      git_ref: result.result.version.gitRef,
-      requested_by_user_id: fixture.ctx.userId,
-      source: mode === "publish" ? "author_publish" : "chapter_revert",
-      review_basis: { rule_id: fixture.ruleId, rule_revision: 1, author_intent_ids: [] }
-    });
-    expect(wakes).toEqual([request.eventId]);
-    expect(wakeFailures).toEqual(["auto_review.wake"]);
-    expect((await service.getChapterDetail(fixture.ctx, fixture.chapterId)).autoReview).toMatchObject({
-      request_id: request.eventId,
-      status: "queued",
-      source: mode === "publish" ? "author_publish" : "chapter_revert"
-    });
-    const afterVersions = await withTenantTransaction(fixture.ctx, (db) =>
-      db.chapterVersions.listVersions(fixture.chapterId, { limit: 20 })
-    );
-    expect(afterVersions.items.length).toBe(beforeVersions.items.length + (noChange ? 0 : 1));
-    expect(fakeGit.putCount()).toBe(putsBefore + (noChange ? 0 : 1));
-    expect((await fixture.execute(wakeService)).replayed).toBe(true);
-    expect(wakes).toHaveLength(1);
-  });
+      );
+      const result = await fixture.execute(wakeService);
+      if (result.replayed) throw new Error("应首次成功");
+      const events = await withTenantTransaction(fixture.ctx, (db) =>
+        db.eventStore.list({ entityRef: { kind: "chapter", id: fixture.chapterId }, limit: 100 })
+      );
+      const requests = events.filter((event) => event.kind === "review.auto_requested");
+      expect(requests).toHaveLength(1);
+      const request = requests[0];
+      if (request === undefined) throw new Error("缺少自动审核请求");
+      const cause = events.find((event) => event.eventId === request.causeEventId);
+      expect(cause?.kind).toBe(
+        noChange
+          ? "chapter.review_resubmitted"
+          : mode === "publish"
+            ? "chapter.published"
+            : "chapter.reverted"
+      );
+      expect(request.payload).toMatchObject({
+        chapter_id: fixture.chapterId,
+        chapter_revision: result.result.chapter.revision,
+        git_ref: result.result.version.gitRef,
+        requested_by_user_id: fixture.ctx.userId,
+        source: mode === "publish" ? "author_publish" : "chapter_revert",
+        review_basis: { rule_id: fixture.ruleId, rule_revision: 1, author_intent_ids: [] }
+      });
+      expect(wakes).toEqual([request.eventId]);
+      expect(wakeFailures).toEqual(["auto_review.wake"]);
+      expect((await service.getChapterDetail(fixture.ctx, fixture.chapterId)).autoReview).toMatchObject({
+        request_id: request.eventId,
+        status: "queued",
+        source: mode === "publish" ? "author_publish" : "chapter_revert"
+      });
+      const afterVersions = await withTenantTransaction(fixture.ctx, (db) =>
+        db.chapterVersions.listVersions(fixture.chapterId, { limit: 20 })
+      );
+      expect(afterVersions.items.length).toBe(beforeVersions.items.length + (noChange ? 0 : 1));
+      expect(fakeGit.putCount()).toBe(putsBefore + (noChange ? 0 : 1));
+      expect((await fixture.execute(wakeService)).replayed).toBe(true);
+      expect(wakes).toHaveLength(1);
+    }
+  );
 
   it.each([
     { mode: "publish", noChange: false, target: "chapter.published" },
@@ -453,9 +636,13 @@ describe("#252 publish / revert 审核事实与跨存储恢复", () => {
                     : db.eventStore.append(event),
                 list: db.eventStore.list.bind(db.eventStore),
                 findAutoReviewEventById: db.eventStore.findAutoReviewEventById.bind(db.eventStore),
+                reconcileAutoReviewSettlement: db.eventStore.reconcileAutoReviewSettlement.bind(
+                  db.eventStore
+                ),
                 listAutoReviewSettlements: db.eventStore.listAutoReviewSettlements.bind(db.eventStore)
               },
               idempotency: {
+                readLegacyVersionResponse: db.idempotency.readLegacyVersionResponse.bind(db.idempotency),
                 hasOperation: db.idempotency.hasOperation.bind(db.idempotency),
                 begin: db.idempotency.begin.bind(db.idempotency),
                 markSucceeded: (input) =>
@@ -2410,9 +2597,11 @@ describe("A.08 ChapterService 真 PG", () => {
                   : db.eventStore.append(event),
               list: db.eventStore.list.bind(db.eventStore),
               findAutoReviewEventById: db.eventStore.findAutoReviewEventById.bind(db.eventStore),
+              reconcileAutoReviewSettlement: db.eventStore.reconcileAutoReviewSettlement.bind(db.eventStore),
               listAutoReviewSettlements: db.eventStore.listAutoReviewSettlements.bind(db.eventStore)
             },
             idempotency: {
+              readLegacyVersionResponse: db.idempotency.readLegacyVersionResponse.bind(db.idempotency),
               hasOperation: db.idempotency.hasOperation.bind(db.idempotency),
               begin: db.idempotency.begin.bind(db.idempotency),
               markSucceeded: (input) =>

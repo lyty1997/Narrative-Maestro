@@ -35,6 +35,8 @@ export interface EventStoreFilter {
   entityRef?: EntityRef;
   kind?: string | readonly string[];
   actorId?: string;
+  kindVersion?: number;
+  taskId?: string;
   traceId?: string;
   limit: number;
 }
@@ -63,4 +65,6 @@ export interface EventStoreRepository {
   list(filter: EventStoreFilter): Promise<readonly EventStoreRecord[]>;
   findAutoReviewEventById(eventId: string): Promise<AutoReviewEventRecord | null>;
   listAutoReviewSettlements(requestId: string): Promise<readonly AutoReviewEventRecord[]>;
+  /** 在当前租户事务中复核终态，只有代次未变才移除扫描候选。 */
+  reconcileAutoReviewSettlement(requestId: string, generation: string): Promise<boolean>;
 }

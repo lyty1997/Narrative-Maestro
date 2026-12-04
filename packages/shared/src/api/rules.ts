@@ -32,6 +32,10 @@ export const RuleCreateRequestSchema = z
   })
   .strict();
 export type RuleCreateRequest = z.infer<typeof RuleCreateRequestSchema>;
+// 服务端保留旧请求参与 hash 的摘要原文，新写入统一在 RuleService 规范化。
+export const RuleCreateWireSchema = RuleCreateRequestSchema.extend({
+  hook_design: HookDesignSnapshotSchema.optional().default({})
+});
 
 export const RulePatchRequestSchema = z
   .object({

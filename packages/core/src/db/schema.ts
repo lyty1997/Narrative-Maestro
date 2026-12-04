@@ -366,6 +366,17 @@ export const eventStore = pgTable("event_store", {
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
 });
 
+export const autoReviewScanWorkset = pgTable("auto_review_scan_workset", {
+  requestId: uuid("request_id")
+    .primaryKey()
+    .references(() => eventStore.eventId, { onDelete: "restrict" }),
+  tenantId: uuid("tenant_id")
+    .notNull()
+    .references(() => tenants.id, { onDelete: "restrict" }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
+  generation: uuid("generation").notNull().defaultRandom()
+});
+
 export const llmUsageEvents = pgTable("llm_usage_events", {
   id: uuid("id").primaryKey(),
   // 审计流水 append-only：tenant FK 用 RESTRICT（与 migration 0001 一致；原 CASCADE 与 append-only 触发器矛盾）。

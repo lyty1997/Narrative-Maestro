@@ -174,11 +174,17 @@ end note
    - 已存在且 `sha256(当前文件正文) === content_hash` → 复用 **`lastCommitSha`**（`reused=true`），**不新建 commit**；
    - 已存在且内容不同 → `PUT /contents/{path}` **带 `blobSha`（更新，文件级乐观锁）** → 新 commit SHA。
    - author = 用户显示名 `<user_id@nm.local>`、committer = `narrative-maestro <noreply@nm.local>`（`git-governance §2`）；Gitea 不可用/超时 → 抛错 → `gitea.unavailable`(503, retryable)。
-4. `change_size` = 正文长度 − `previousContentLength`（首发 `previousContentLength=null` → = 正文长度）。**`reused` 时记 `null`**（无变化 / §3.5-③ 自愈复用下 HEAD 已等于新正文，差值退化为 0、并发窗口下则为相对瞬时中间态的无意义值，都不反映真实 delta、会谎报「无变化」；自愈是唯一会落版本事件的 `reused` 路径，真实 delta 在崩溃 commit 落地后已无法从 HEAD 复原，故诚实记 `null`，code review #3）。钩子产出 `{ sha, reused, contentHash, changeSize }` 传入 tx2（`sha` = 新 commit SHA 或复用的本文件 `lastCommitSha`，**始终指向本章节文件的 commit**）。
+4. `change_size` = 正文长度 − `previousContentLength`（首发 `previousContentLength=null` → = 正文长度）。**`reused` 时记 `null`**（无变化 / §3.5-③ 自愈复用下 HEAD 已等于新正文，差值退化为 0、并发窗口下则为相对瞬时中间态的无意义值，都不反映真实 delta、会谎报「无变化」；自愈是唯一会落版本事件的 `reused` 路径，真实 delta 在崩溃 commit 落地后已无法从 HEAD 复原，故诚实记 `null`，code review #3）。钩子传给 tx2 的 SHA 始终指向本章节文件的 commit，并区分新建、普通复用和在审版本只读复用（§4.2）。
 
 > `repoPath` 来自 `projects.git_repo_path`（`repos/{project_uuid}`，GiteaClient 据末段映射 org+repo）；`filePath` 见 D8。Gitea 1.24.6 端点（运行实例 swagger + **P6 真 e2e 校准**）：`GET /repos/{owner}/{repo}/contents/{filepath}?ref=main`（返回 `content`(base64)/`sha`(blob)/**`last_commit_sha`**）、`POST /repos/{owner}/{repo}/contents/{filepath}`（**创建**，body 含 `content`(base64)/`message`/`branch`/`author`/`committer`，**不带 sha**；响应 `commit.sha`）、`PUT /repos/{owner}/{repo}/contents/{filepath}`（**更新**，body 同上 **必带 blob `sha`**；响应 `commit.sha`）。注：PUT 无 sha 会 422「[SHA]: Required」——创建必须 POST。
 
 ### 4.2 tx2（PG 原子）
+
+publish / revert 必须保持在途审核的 `(chapter_revision, git_ref)` 可解析。
+在 `REVIEWING` 下关闭重审时，经既有 Rule/报告门禁后，只能复用当前已登记的在审版本。
+Gitea 只读确认本文件 `last_commit_sha` 与章节 `git_ref` 相符且正文与目标相同才走无变化短路。
+否则在任何 Gitea 写入前返回 `chapter.edit_not_allowed`（422）。只读命中但 PG 版本缺失属于不变量损坏，
+不得走孤儿版本补登。最终事务仍重验原 revision，保留 D10 清草稿与 D13 保留草稿的区别。
 
 在**同一事务**内：
 
@@ -188,11 +194,12 @@ replay、冲突或 reclaim。不存在时只读构造与章节、expected Rule I
 与 `processing` 一起保存版本化 `operation_context`，严格绑定操作身份和 `FrozenReviewBasisV1`。候选无法证明时保存明确的无效候选，
 首次执行由 Gitea 前资源预检返回原有错误。reclaim 必须复用首个 context，不得覆盖或以 current Rule 重建；因此 Gitea 写入成功、
 tx2 回滚后即使 Rule 被 PATCH，原 key 仍以首次基线恢复。旧在途 true 记录缺少或损坏该快照时 fail loud；已结算的 success / final
-replay 不依赖 current Rule。context 只含操作身份与 Rule/intent，不含正文、prompt、cookie 或密钥。
+replay 不依赖 current Rule。升级前已结算的 true 命令仍可按原 key、原请求体精确重放；缺少 Rule 字段的请求只查历史终态，首次执行与未结算的重领均要求完整基线。context 只含操作身份与 Rule/intent，不含正文、prompt、cookie 或密钥。
 
 首次执行在 Gitea 前仍验证章节归属、乐观锁和冻结基线；false 无需快照，但必须在 Gitea 前比较 current Rule 与 latest
-ReviewReport basis，未审核的新 revision 以 `review.intent_requires_review` 终止。冻结 snapshot 随 effect 进入 tx2，不能在外部写后
-重读 current Rule。
+ReviewReport basis，未审核的新 revision 以 `review.intent_requires_review` 终止。最终事务再次验证最新报告并对对应 Rule 持有共享行锁至提交，
+锁顺序为 Rule 后章节，覆盖普通写入、无变化短路与重试恢复。预检通过后 Rule 已变更时，PG 最终事务拒绝并回滚，已产生的 Gitea commit 按现有孤儿对账处理。
+true 的冻结 snapshot 随 effect 进入 tx2，不在外部写后以 current Rule 替换。
 
 0. **无变化短路（D10 / #74 / #175）**：当 `reused=true`（正文 == 当前已发布文件内容）且 `findByGitRef(chapterId, sha)` 命中既有版本行 → **无新版本**，但必须在 tx2 调 `clearPublishedDraftIfCurrent({ chapterId, expectedRevision, expectedDraftRevision, expectedBaseGitRef })`，以单条 UPDATE 原子重验三锁并清 `draft_content_temp / draft_session_id / draft_updated_at` + 推 `draft_revision`。成功仍**不动主行 `revision`/`git_ref`、不插版本行、不发 `chapter.published`**；任一锁失配时 UPDATE 不得清草稿，service 同事务重读并按 revision → git ref → draft 优先级返回带 current 的 final 409，若三锁仍匹配则 final 500。**未命中既有版本**才继续 1–4。
    - **submit_for_review 仍生效（review-P3 收口）**：短路收口 `clearPublishedDraftIfCurrent` 后，若 `submit_for_review===true` **照常执行 step 4 的状态迁移**（`USER_REVIEW|APPROVED → REVIEWING` + `chapter.status_changed`）。同事务追加 `chapter.review_resubmitted(source=author_publish)` 和以它为 cause 的 `review.auto_requested`；不伪造新版本或 `chapter.published`。内容短路本身不自增主行 `revision`，但真实状态迁移仍可推进 revision。

@@ -327,6 +327,9 @@ DoD 仍以三类依赖全部接线为准，不能静默省略 Valkey。
 - `db:rollback`——引导账本 → **受守卫地读取** `version DESC` 集合 → 逐个跑 `migrations/<version>.down.sql` + `DELETE` 账本行（同事务）。账本空 → 干净 no-op（空库 rollback-first 不再依赖各 down 脚本自身 `IF EXISTS`；但 down 脚本仍保留 `IF EXISTS` 作纵深，容许被直接手动执行）。
 - 两个 runner 都必须先以 command substitution 捕获完整查询输出并检查退出码，再解析行；连接失败、SQL/schema 错误与合法空结果严格区分。任何账本查询失败都在执行 migration/down 之前明确退出，禁止把未知状态当 fresh/empty。Bash process substitution 的子进程退出码不受外层 `set -e` 保护，不得用于承载外部账本查询。
 
+审核基线迁移 0014 和 0017 通过 `DATABASE_URL` 连接同一管理库，复用服务端 v1 校验器。runner 先核对 Compose 目标的集群身份、数据库与用户，再用同一事务执行预检、DDL 和记账。预检失败时按报出的 Rule 或章节 ID 核对原始数据，完成显式修复后重跑 `pnpm db:migrate`。
+在审章节只检查活动项目中仍可读取的章节。预检使用章节详情的投影条件，已成功的请求不能仍处于在审状态，最终失败事件须与同一请求的 `failed_final` 幂等记录匹配。
+
 **加一个迁移的标准流程**：
 1. 建 `packages/core/migrations/NNNN_desc.sql`（up）与 `NNNN_desc.down.sql`（down，与 up 严格对称、每条 DDL 带 `IF EXISTS` 保证可空跑）。子对象的 `DROP ... IF EXISTS` 不保护父表：例如删列必须写 `ALTER TABLE IF EXISTS ... DROP COLUMN IF EXISTS ...`。`NNNN` 四位、字典序即执行序。
 2. 若改表结构：同步 `packages/core/src/db/schema.ts` 的 Drizzle 镜像（列名 / 可空），否则 `schema-guards.test.ts` #11 漂移守护会红。

@@ -11,6 +11,7 @@ import { DomainError } from "../errors.ts";
 import type {
   AutoReviewScanPage,
   AutoReviewScanSource,
+  AutoReviewSettlementSource,
   AutoReviewWorkItem,
   InvalidAutoReviewScanItem
 } from "../repositories/auto-review-scan-repository.ts";
@@ -52,6 +53,7 @@ export interface AutoReviewCoordinator extends AutoReviewWakeSink {
 export interface AutoReviewCoordinatorDeps {
   readonly scanSource: AutoReviewScanSource;
   readonly reviewerService: Pick<ReviewerService, "review">;
+  readonly settlementSource: AutoReviewSettlementSource;
   readonly onDiagnostic: (diagnostic: AutoReviewCoordinatorDiagnostic) => void;
   /** 仅供测试控制时钟；生产使用 30 秒。 */
   readonly intervalMs?: number;
@@ -61,6 +63,7 @@ interface Sweep {
   cursor: string | undefined;
   page: AutoReviewScanPage | undefined;
   index: number;
+  settledIndex: number;
   /** 当前页内定向唤醒和扫描互不重复。 */
   seen: Set<string>;
 }
@@ -160,6 +163,21 @@ export function createAutoReviewCoordinator(
       }
       return;
     }
+    const settled = current.page?.settled[current.settledIndex];
+    if (settled !== undefined) {
+      current.settledIndex += 1;
+      try {
+        await deps.settlementSource.reconcile(settled);
+      } catch (error) {
+        if (!closed)
+          report({
+            event: "auto_review.scan_failed",
+            code: errorCode(error),
+            reason: scanFailureReason(error)
+          });
+      }
+      return;
+    }
     if (current.page?.nextCursor === null) {
       sweep = undefined;
       return;
@@ -175,6 +193,7 @@ export function createAutoReviewCoordinator(
       if (closed) return;
       current.page = page;
       current.index = 0;
+      current.settledIndex = 0;
       current.seen.clear();
       for (const invalid of page.invalid) reportInvalid(invalid);
     } catch (error) {
@@ -191,7 +210,7 @@ export function createAutoReviewCoordinator(
     while (!closed) {
       if (sweep === undefined && sweepRequested) {
         sweepRequested = false;
-        sweep = { cursor: undefined, page: undefined, index: 0, seen: new Set<string>() };
+        sweep = { cursor: undefined, page: undefined, index: 0, settledIndex: 0, seen: new Set<string>() };
       }
       const wakeId = wakeIds.values().next().value;
       if (wakeId !== undefined && (sweep === undefined || !lastWasWake)) {
@@ -252,13 +271,20 @@ export function createAutoReviewCoordinator(
       wakeIds.clear();
       sweepRequested = false;
       // 同步停接单后立即开始回收专用池；Reviewer drain 由组合根并发触发。
-      let scanPoolClose: Promise<void>;
-      try {
-        scanPoolClose = deps.scanSource.close();
-      } catch (error) {
-        scanPoolClose = Promise.reject(error instanceof Error ? error : new Error("自动审核扫描池关闭失败"));
-      }
-      closePromise = Promise.allSettled([running ?? Promise.resolve(), scanPoolClose]).then((results) => {
+      const closeSource = (close: () => Promise<void>): Promise<void> => {
+        try {
+          return close();
+        } catch (error) {
+          return Promise.reject(error instanceof Error ? error : new Error("自动审核连接池关闭失败"));
+        }
+      };
+      const scanPoolClose = closeSource(() => deps.scanSource.close());
+      const settlementPoolClose = closeSource(() => deps.settlementSource.close());
+      closePromise = Promise.allSettled([
+        running ?? Promise.resolve(),
+        scanPoolClose,
+        settlementPoolClose
+      ]).then((results) => {
         const errors: Error[] = [];
         for (const result of results) {
           if (result.status !== "rejected") continue;

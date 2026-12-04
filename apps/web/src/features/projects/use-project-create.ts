@@ -15,7 +15,8 @@ import {
 } from "@narrative-maestro/shared";
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { ApiClientContractError, ApiError, type OperationIdentity } from "../../api/client.ts";
+import { ApiError, type OperationIdentity } from "../../api/client.ts";
+import { classifyIdempotentWriteFailure } from "../../api/operation-utils.ts";
 import { createIdempotencyKey, type IdempotencyKey } from "../../api/idempotency.ts";
 import { invalidateProjectList } from "../../api/query-cache.ts";
 import { ProjectCreateFormSchema, submitProjectCreate, type ProjectCreateBody } from "./api.ts";
@@ -131,13 +132,6 @@ type ClassifiedProjectCreateFailure =
   | Readonly<{ kind: "known_failure"; error: ApiError }>
   | Readonly<{ kind: "failed" }>;
 
-const POST_RESPONSE_CONTRACT_FAILURES = new Set([
-  "unexpected_content_type",
-  "malformed_json",
-  "malformed_success_envelope",
-  "malformed_error_envelope"
-]);
-
 function sameForm(left: ProjectCreateBody, right: ProjectCreateBody): boolean {
   return (
     left.title === right.title &&
@@ -177,7 +171,7 @@ export function freezeProjectCreateOperation(
   return freezeProjectCreateOperationWithNewIdentity(frozenBody(input), createKey, createTraceId);
 }
 
-function classifyFailure(error: unknown): ClassifiedProjectCreateFailure {
+function classifyFailure(error: unknown, wasPending: boolean): ClassifiedProjectCreateFailure {
   if (error instanceof ApiError) {
     if (error.errorCode === "request.idempotency_in_progress") {
       return { kind: "settlement_pending", reason: "processing" };
@@ -185,19 +179,13 @@ function classifyFailure(error: unknown): ClassifiedProjectCreateFailure {
     if (error.errorCode === "gitea.unavailable") {
       return { kind: "settlement_pending", reason: "retryable_gitea" };
     }
-    // system.unknown 既可能对应 failed_retryable，也可能对应 failed_final；现有错误封套不暴露该终态。
-    // 客户端因此不能安全地产生新 identity，只能保守复用原 key，让服务端 replay/reclaim 作最终裁决。
-    if (error.errorCode === "system.unknown") {
-      return { kind: "settlement_pending", reason: "network_unknown" };
-    }
-    if (error.errorCode === "project.title_conflict" || error.errorCode === "template.not_found") {
-      return { kind: "known_failure", error };
-    }
-    return { kind: "failed" };
   }
-  if (error instanceof ApiClientContractError && !POST_RESPONSE_CONTRACT_FAILURES.has(error.reason)) {
-    return { kind: "failed" };
-  }
+  const failure = classifyIdempotentWriteFailure(error, wasPending, [
+    "project.title_conflict",
+    "template.not_found"
+  ]);
+  if (failure === "settled" && error instanceof ApiError) return { kind: "known_failure", error };
+  if (failure === "rejected") return { kind: "failed" };
   // fetch 未取得 Response、abort 或响应损坏都不能证明服务端没有完成 create。
   return { kind: "settlement_pending", reason: "network_unknown" };
 }
@@ -282,13 +270,14 @@ export function useProjectCreate(
       const active = activeAttemptRef.current;
       if (active !== null) return active.promise;
 
+      const wasPending = stateRef.current.kind === "settlement_pending";
       publish({ kind: "submitting", form: operation.body, operation });
       const promise = (async (): Promise<Readonly<ProjectResource> | undefined> => {
         let project: Readonly<ProjectResource>;
         try {
           project = await mutation.mutateAsync(operation);
         } catch (error: unknown) {
-          const failure = classifyFailure(error);
+          const failure = classifyFailure(error, wasPending);
           if (failure.kind === "settlement_pending") {
             publish({
               kind: "settlement_pending",

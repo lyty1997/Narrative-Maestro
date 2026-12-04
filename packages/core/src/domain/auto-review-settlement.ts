@@ -4,9 +4,14 @@
  * 文件摘要：统一验证自动审核请求的成功或失败结算事实。
  */
 import { z } from "zod";
-import { UuidSchema, type ErrorCode, type ErrorParams } from "@narrative-maestro/shared";
+import { PostgresTextSchema, UuidSchema, type ErrorCode, type ErrorParams } from "@narrative-maestro/shared";
 
-import { ReviewAutoFailedV1Schema, ReviewReportCreatedV3Schema } from "./auto-review-events.ts";
+import {
+  ChapterReviewResubmittedV1Schema,
+  ReviewAutoRequestedV1Schema,
+  ReviewAutoFailedV1Schema,
+  ReviewReportCreatedV3Schema
+} from "./auto-review-events.ts";
 import type { ReviewAutoRequestedV1 } from "./auto-review-events.ts";
 
 export interface ReviewSettlementEvent {
@@ -48,6 +53,107 @@ export function isReviewChapterEvent(event: Readonly<ReviewSettlementEvent>, cha
     entity.success &&
     sameReviewId(entity.data.id, chapterId) &&
     event.streamId.toLowerCase() === `chapter:${chapterId.toLowerCase()}`
+  );
+}
+
+/** 请求本身的事件身份与载荷由扫描、租户解析和升级预检共同验证。 */
+export function parseAutoReviewRequestEvent(
+  event: Readonly<ReviewSettlementEvent>
+): ReviewAutoRequestedV1 | null {
+  const parsed = ReviewAutoRequestedV1Schema.safeParse(event.payload);
+  if (
+    !parsed.success ||
+    event.kind !== "review.auto_requested" ||
+    event.kindVersion !== 1 ||
+    event.actorType !== "system" ||
+    event.actorId !== null ||
+    event.causeEventId === null ||
+    event.gitRef !== parsed.data.git_ref ||
+    !isReviewChapterEvent(event, parsed.data.chapter_id)
+  )
+    return null;
+  return parsed.data;
+}
+
+const GitRefSchema = PostgresTextSchema.min(7).max(64);
+const RevisionSchema = z.number().int().min(1).max(2_147_483_647);
+const BaseCauseSchema = {
+  git_ref: GitRefSchema,
+  content_hash: z.string().regex(/^[a-f0-9]{64}$/u),
+  // 正文长度差可为负数；恢复复用时为 null。三种 source 共用同一事实语义。
+  change_size: z.number().nullable()
+};
+const GeneratedCauseSchema = z
+  .object({
+    ...BaseCauseSchema,
+    task_id: UuidSchema,
+    rule_id: UuidSchema,
+    rule_revision: RevisionSchema,
+    base_git_ref: GitRefSchema.nullable()
+  })
+  .strict();
+const PublishedCauseSchema = z
+  .object({
+    ...BaseCauseSchema,
+    idempotency_key: PostgresTextSchema.min(1),
+    commit_message: PostgresTextSchema.min(1)
+  })
+  .strict();
+const RevertedCauseSchema = PublishedCauseSchema.extend({
+  target_sha: GitRefSchema,
+  from_git_ref: GitRefSchema.nullable()
+}).strict();
+
+export function validAutoReviewCause(
+  request: Readonly<ReviewSettlementEvent>,
+  cause: Readonly<ReviewSettlementEvent>,
+  payload: Readonly<ReviewAutoRequestedV1>
+): boolean {
+  if (
+    !sameReviewId(request.causeEventId, cause.eventId) ||
+    cause.kindVersion !== 1 ||
+    !sameReviewId(cause.tenantId, request.tenantId) ||
+    !sameReviewId(cause.projectId, request.projectId) ||
+    !isReviewChapterEvent(cause, payload.chapter_id) ||
+    cause.streamId !== request.streamId ||
+    cause.streamRevision >= request.streamRevision ||
+    cause.gitRef !== payload.git_ref ||
+    !sameReviewId(cause.actorId, payload.requested_by_user_id)
+  )
+    return false;
+  if (payload.source === "writer_generated") {
+    const parsed = GeneratedCauseSchema.safeParse(cause.payload);
+    return (
+      cause.kind === "chapter.generated" &&
+      cause.actorType === "writer" &&
+      parsed.success &&
+      parsed.data.git_ref === payload.git_ref &&
+      sameReviewId(parsed.data.rule_id, payload.review_basis.rule_id) &&
+      parsed.data.rule_revision === payload.review_basis.rule_revision
+    );
+  }
+  if (cause.kind === "chapter.review_resubmitted") {
+    const parsed = ChapterReviewResubmittedV1Schema.safeParse(cause.payload);
+    return (
+      cause.actorType === "user" &&
+      parsed.success &&
+      parsed.data.source === payload.source &&
+      parsed.data.git_ref === payload.git_ref &&
+      sameReviewId(parsed.data.chapter_id, payload.chapter_id)
+    );
+  }
+  const parsed =
+    payload.source === "author_publish"
+      ? PublishedCauseSchema.safeParse(cause.payload)
+      : RevertedCauseSchema.safeParse(cause.payload);
+  const operationPrefix = payload.source === "author_publish" ? "chapter.publish:" : "chapter.revert:";
+  return (
+    cause.kind === (payload.source === "author_publish" ? "chapter.published" : "chapter.reverted") &&
+    cause.actorType === "user" &&
+    parsed.success &&
+    parsed.data.git_ref === payload.git_ref &&
+    parsed.data.idempotency_key.startsWith(operationPrefix) &&
+    UuidSchema.safeParse(parsed.data.idempotency_key.slice(operationPrefix.length)).success
   );
 }
 
@@ -106,4 +212,23 @@ export function classifyReviewSettlement(
     errorCode: failed.data.error_code,
     params: failed.data.params
   };
+}
+
+/** 扫描、工作集维护和迁移共用同一套请求及结算事实校验。 */
+export function classifyAutoReviewFacts(
+  request: Readonly<ReviewSettlementEvent>,
+  cause: Readonly<ReviewSettlementEvent> | null | undefined,
+  settlements: readonly Readonly<ReviewSettlementEvent>[],
+  projectExists: boolean
+):
+  | { readonly kind: "invalid_request" }
+  | { readonly kind: "invalid_settlement" }
+  | { readonly kind: "unsettled"; readonly payload: ReviewAutoRequestedV1 }
+  | { readonly kind: "settled"; readonly payload: ReviewAutoRequestedV1 } {
+  const payload = parseAutoReviewRequestEvent(request);
+  if (!payload || !cause || !projectExists || !validAutoReviewCause(request, cause, payload))
+    return { kind: "invalid_request" };
+  const settlement = classifyReviewSettlement(request, payload, settlements);
+  if (settlement.kind === "invalid") return { kind: "invalid_settlement" };
+  return { kind: settlement.kind === "none" ? "unsettled" : "settled", payload };
 }

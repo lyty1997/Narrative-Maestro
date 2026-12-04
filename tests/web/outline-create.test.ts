@@ -144,6 +144,15 @@ describe("Outline create controller", () => {
     const execute = vi
       .fn<NonNullable<OutlineCreateDependencies["execute"]>>()
       .mockRejectedValueOnce(new TypeError("连接中断"))
+      .mockRejectedValueOnce(
+        new ApiError({
+          errorCode: "auth.csrf_invalid",
+          params: {},
+          httpStatus: 403,
+          requestId: REQUEST,
+          traceId: TRACE
+        })
+      )
       .mockResolvedValueOnce(node(ROOT, null, "根"));
     const keyFactory = vi.fn(() => KEY);
     const owner = controller(queryClient, { execute, createKey: keyFactory });
@@ -158,10 +167,17 @@ describe("Outline create controller", () => {
     expect(Object.isFrozen(body)).toBe(true);
     expect(Object.isFrozen(body?.metadata["a"])).toBe(true);
     expect(await owner.submit()).toBeUndefined();
+    const pending = owner.getSnapshot();
+    if (pending.kind !== "settlement_pending") throw new Error("首次创建应等待结算");
+    await owner.continueCreate();
+    const replay = owner.getSnapshot();
+    expect(replay.kind).toBe("settlement_pending");
+    if (replay.kind !== "settlement_pending") throw new Error("403 后仍应允许重放");
+    expect(replay.operation).toBe(pending.operation);
     await expect(owner.continueCreate()).resolves.toMatchObject({ id: ROOT });
-    expect(execute).toHaveBeenCalledTimes(2);
-    expect(execute.mock.calls[1]?.[1]).toBe(body);
-    expect(execute.mock.calls[1]?.[2]).toMatchObject({ idempotencyKey: KEY, traceId: TRACE });
+    expect(execute).toHaveBeenCalledTimes(3);
+    expect(execute.mock.calls[2]?.[1]).toBe(body);
+    expect(execute.mock.calls[2]?.[2]).toMatchObject({ idempotencyKey: KEY, traceId: TRACE });
     expect(keyFactory).toHaveBeenCalledTimes(1);
   });
 
@@ -427,9 +443,11 @@ describe("Outline create controller", () => {
       await vi.advanceTimersByTimeAsync(OUTLINE_CREATE_REFRESH_TIMEOUT_MS);
       await pending;
       oldRead.resolve({ project_id: PROJECT, nodes: [] });
-      await reading;
+      const callsAfterDeadline = invalidate.mock.calls.length;
+      await reading.catch(() => undefined);
       await Promise.resolve();
-      expect(invalidate).not.toHaveBeenCalled();
+      expect(invalidate).toHaveBeenCalledTimes(callsAfterDeadline);
+      expect(queryClient.getQueryState(qk.outlineTree(PROJECT))?.fetchStatus).not.toBe("fetching");
     } finally {
       vi.useRealTimers();
     }
@@ -464,13 +482,14 @@ describe("Outline create controller", () => {
     await new Promise<void>((resolve) => {
       setTimeout(resolve, 0);
     });
+    const callsBeforeRotation = invalidate.mock.calls.length;
     const currentClient = sessions.rotateSession().client;
     await expect(pending).resolves.toBeUndefined();
     oldRead.resolve({ project_id: PROJECT, nodes: [] });
     await new Promise<void>((resolve) => {
       setTimeout(resolve, 0);
     });
-    expect(invalidate).not.toHaveBeenCalled();
+    expect(invalidate).toHaveBeenCalledTimes(callsBeforeRotation);
     expect(currentClient.getQueryData(qk.outlineTree(PROJECT))).toBeUndefined();
     unsubscribe();
   });

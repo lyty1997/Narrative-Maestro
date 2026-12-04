@@ -765,6 +765,7 @@ describe("#69 GiteaClient 响应体端到端超时", () => {
     const content = "新正文";
     const result = await expectTimedBodyFailure("commitFile", () =>
       commitAndMeasureChange(client(), {
+        chapter: { id: "018f0000-0000-7000-8000-000000000001", status: "USER_REVIEW", gitRef: null },
         gitRepoPath: "repos/commit-stall",
         filePath: "chapters/v01/ch001.md",
         content,

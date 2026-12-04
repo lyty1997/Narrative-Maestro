@@ -13,19 +13,21 @@ import {
 } from "@narrative-maestro/shared";
 import type { QueryClient } from "@tanstack/react-query";
 
-import { ApiClientContractError, ApiError, type OperationIdentity } from "../../api/client.ts";
+import { ApiError, type OperationIdentity } from "../../api/client.ts";
 import { createIdempotencyKey, type IdempotencyKey } from "../../api/idempotency.ts";
-import { equalOperationJson, freezeOperationJson, waitForOperation } from "../../api/operation-utils.ts";
+import {
+  classifyIdempotentWriteFailure,
+  equalOperationJson,
+  freezeOperationJson,
+  waitForOperation
+} from "../../api/operation-utils.ts";
 import { invalidateRuleLists } from "../../api/query-cache.ts";
-import { qk } from "../../api/query-keys.ts";
-import { createRuleListInfiniteQueryOptions } from "../../api/query-options.ts";
 import {
   isRetiredSessionQueryClient,
   subscribeSessionQueryClientRetirement
 } from "../../api/session-query-client.ts";
-import { fetchRuleListPage } from "./api.ts";
 import { submitRuleCreate, validateRuleCreateResponse } from "./create-api.ts";
-import { projectAuthoritativeRules } from "./use-rule-list.ts";
+import { readFreshRuleChapter } from "./use-rule-list.ts";
 
 export interface RuleCreateForm {
   readonly chapter_number: string;
@@ -136,43 +138,6 @@ export function ruleCreateBodyFromForm(form: Readonly<RuleCreateForm>): RuleCrea
   return result.data;
 }
 
-const POST_RESPONSE_FAILURES = new Set([
-  "unexpected_content_type",
-  "malformed_json",
-  "malformed_success_envelope",
-  "malformed_error_envelope"
-]);
-function isKnownFailure(error: unknown): boolean {
-  if (error instanceof ApiError)
-    return error.httpStatus < 500 && error.errorCode !== "request.idempotency_in_progress";
-  return error instanceof ApiClientContractError && !POST_RESPONSE_FAILURES.has(error.reason);
-}
-
-async function findConflictRule(
-  client: QueryClient,
-  projectId: string,
-  chapterNumber: number,
-  signal: AbortSignal
-): Promise<RuleResource | null> {
-  // Rule 章节号在项目内唯一；显式卷不同也必须能找到冲突行。
-  const filters = { chapter_number: chapterNumber, volume_id: null };
-  const queryKey = qk.rules(projectId, filters);
-  await client.cancelQueries({ queryKey, exact: true });
-  signal.throwIfAborted();
-  if (isRetiredSessionQueryClient(client)) throw new DOMException("Session 已轮换", "AbortError");
-  await client.invalidateQueries({ queryKey, exact: true, refetchType: "none" });
-  const options = createRuleListInfiniteQueryOptions(projectId, filters, (request, context) =>
-    fetchRuleListPage(request, { ...context, signal: AbortSignal.any([context.signal, signal]) })
-  );
-  const data = await waitForOperation(client.infiniteQuery({ ...options, staleTime: 0 }), signal);
-  signal.throwIfAborted();
-  if (isRetiredSessionQueryClient(client)) throw new DOMException("Session 已轮换", "AbortError");
-  const rows = projectAuthoritativeRules(data, { projectId, chapterNumber, volumeId: null });
-  if (rows.length > 1 || data.pages.some((page) => page.next_cursor !== null))
-    throw new RuleCreateControllerError("唯一章节的 Rule 查询返回多行或额外页");
-  return rows[0] ?? null;
-}
-
 export function createRuleCreateController(
   projectId: string,
   client: QueryClient,
@@ -190,7 +155,10 @@ export function createRuleCreateController(
       if (isRetiredSessionQueryClient(queryClient)) throw new DOMException("Session 已轮换", "AbortError");
       await waitForOperation(invalidateRuleLists(queryClient, id, signal), signal);
     });
-  const findConflict = dependencies.findConflict ?? findConflictRule;
+  const findConflict: NonNullable<RuleCreateDependencies["findConflict"]> =
+    dependencies.findConflict ??
+    ((queryClient, id, chapterNumber, signal) =>
+      readFreshRuleChapter(queryClient, { projectId: id, chapterNumber, volumeId: null }, signal));
   let state: RuleCreateState = Object.freeze({
     kind: "editing",
     form: emptyRuleCreateForm(),
@@ -217,6 +185,7 @@ export function createRuleCreateController(
   ): Promise<RuleResource | undefined> {
     if (active !== null) return active.promise;
     ensureActive();
+    const wasPending = state.kind === "settlement_pending";
     const abort = new AbortController();
     let settle: ((value: RuleResource | undefined) => void) | undefined;
     const promise = new Promise<RuleResource | undefined>((resolve) => {
@@ -249,7 +218,17 @@ export function createRuleCreateController(
         rule = validateRuleCreateResponse(result, operation.projectId, operation.body);
       } catch (error: unknown) {
         if (!valid()) return undefined;
-        if (error instanceof ApiError && error.errorCode === "rule.chapter_conflict") {
+        const failure = classifyIdempotentWriteFailure(error, wasPending, [
+          "rule.chapter_conflict",
+          "project.not_found",
+          "outline.not_found",
+          "volume.not_found"
+        ]);
+        if (
+          failure === "settled" &&
+          error instanceof ApiError &&
+          error.errorCode === "rule.chapter_conflict"
+        ) {
           let conflictRule: RuleResource | null = null;
           let conflictRefreshError: unknown = null;
           const deadline = new AbortController();
@@ -288,12 +267,12 @@ export function createRuleCreateController(
           });
         } else {
           active = null;
-          if (isKnownFailure(error))
+          if (failure !== "unknown")
             publish({
               kind: "editing",
               form,
               error,
-              baseline: Object.freeze({ operation, error }),
+              baseline: failure === "settled" ? Object.freeze({ operation, error }) : null,
               conflictRule: null,
               conflictRefreshError: null
             });

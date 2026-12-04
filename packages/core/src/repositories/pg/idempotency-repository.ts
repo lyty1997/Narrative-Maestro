@@ -55,6 +55,32 @@ export class PgIdempotencyRepository implements IdempotencyRepository {
     return rows.length !== 0;
   }
 
+  async readLegacyVersionResponse(
+    input: Pick<
+      IdempotencyBeginInput,
+      "tenantId" | "userId" | "operationType" | "idempotencyKey" | "requestHash"
+    >
+  ) {
+    if (input.operationType !== "chapter.publish" && input.operationType !== "chapter.revert") return null;
+    const [row] = await this.tx
+      .select({ responseStatus: idempotencyKeys.responseStatus, responseBody: idempotencyKeys.responseBody })
+      .from(idempotencyKeys)
+      .where(
+        and(
+          eq(idempotencyKeys.tenantId, input.tenantId),
+          eq(idempotencyKeys.userId, input.userId),
+          eq(idempotencyKeys.operationType, input.operationType),
+          eq(idempotencyKeys.idempotencyKey, input.idempotencyKey),
+          eq(idempotencyKeys.requestHash, input.requestHash),
+          sql`${idempotencyKeys.status} in ('succeeded','failed_final')`,
+          sql`greatest(${idempotencyKeys.createdAt},${idempotencyKeys.updatedAt}) < (select cutoff from public.review_basis_upgrade_boundary)`
+        )
+      );
+    return row?.responseStatus == null
+      ? null
+      : { responseStatus: row.responseStatus, responseBody: row.responseBody };
+  }
+
   async begin(input: IdempotencyBeginInput): Promise<IdempotencyBeginResult> {
     const existing = await this.lockByKey(input);
     if (existing !== null) {
@@ -245,18 +271,22 @@ export class PgIdempotencyRepository implements IdempotencyRepository {
   ): Promise<boolean> {
     if (
       row.operationType !== "rule.create" ||
-      row.requestHash !== input.legacyRuleSnapshotHash ||
+      (row.requestHash !== input.legacyRuleSnapshotHash && row.requestHash !== input.legacyRuleIntentHash) ||
       (row.status !== "succeeded" && row.status !== "failed_final")
     )
       return false;
     // 在数据库原生时间精度下判定；缺少升级证据或同一时刻均按普通 hash 冲突处理。
+    const cutoff =
+      row.requestHash === input.legacyRuleIntentHash
+        ? sql`(select cutoff from public.review_basis_upgrade_boundary)`
+        : sql`(select cutoff from public.rule_create_legacy_json_boundary)`;
     const old = await this.tx
       .select({ id: idempotencyKeys.id })
       .from(idempotencyKeys)
       .where(
         and(
           eq(idempotencyKeys.id, row.id),
-          sql`greatest(${idempotencyKeys.createdAt}, ${idempotencyKeys.updatedAt}) < (select cutoff from public.rule_create_legacy_json_boundary)`
+          sql`greatest(${idempotencyKeys.createdAt}, ${idempotencyKeys.updatedAt}) < ${cutoff}`
         )
       );
     return old.length === 1;

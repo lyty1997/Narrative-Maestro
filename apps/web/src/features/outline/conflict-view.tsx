@@ -27,7 +27,7 @@ function localSnapshot(evidence: OutlineConflictEvidence): string {
   if (evidence.kind === "patch") {
     return formatSnapshot(evidence.attempt.base.revision, evidence.attempt.form);
   }
-  return `待删除节点\n\n${formatSnapshot(evidence.operation.base.revision, outlinePatchFormFromNode(evidence.operation.base))}`;
+  return `待删除节点\n\n${formatSnapshot(evidence.operation.base.revision, evidence.operation.form)}`;
 }
 
 export function OutlineConflictView({

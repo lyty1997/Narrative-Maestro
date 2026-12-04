@@ -22,8 +22,22 @@ export interface InvalidAutoReviewScanItem {
   readonly reason: "invalid_request" | "invalid_settlement";
 }
 
+export interface SettledAutoReviewScanItem {
+  readonly requestId: string;
+  readonly tenantId: string;
+  readonly userId: string;
+  readonly generation: string;
+}
+
+/** 旧版本终态的受租户约束复核；连接与任务生命周期由实现持有。 */
+export interface AutoReviewSettlementSource {
+  reconcile(item: Readonly<SettledAutoReviewScanItem>): Promise<boolean>;
+  close(): Promise<void>;
+}
+
 export interface AutoReviewScanPage extends Page<AutoReviewWorkItem> {
   readonly invalid: readonly InvalidAutoReviewScanItem[];
+  readonly settled: readonly SettledAutoReviewScanItem[];
 }
 
 /** 仅在 system pool 暴露只读 workset；具体业务请求仍须回到 tenant transaction 重新校验。 */

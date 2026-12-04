@@ -1798,7 +1798,7 @@ snapshot 到 `review.auto_requested`；false 时两字段必须省略。如果�
 
 **Response `201`**：`ChapterVersionResource`。
 
-**Errors**：`chapter.not_found`、`chapter.revision_conflict`、`chapter.draft_revision_conflict`、`chapter.git_ref_conflict`、`chapter.invalid_transition`（仅 `submit_for_review=true` 且当前状态不可迁 `REVIEWING` 时）、`rule.not_found`、`rule.revision_conflict`、`review.intent_requires_review`、`content_safety.blocked`、`gitea.unavailable`。
+**Errors**：`chapter.not_found`、`chapter.revision_conflict`、`chapter.draft_revision_conflict`、`chapter.git_ref_conflict`、`chapter.invalid_transition`（仅 `submit_for_review=true` 且当前状态不可迁 `REVIEWING` 时）、`chapter.edit_not_allowed`（关闭重审的写入会改变在审版本）、`rule.not_found`、`rule.revision_conflict`、`review.intent_requires_review`、`content_safety.blocked`、`gitea.unavailable`。
 
 **Side effects**：Gitea commit；更新 `chapters.git_ref`、`revision`；清空 `draft_content_temp / draft_session_id / draft_updated_at` 并推进 `draft_revision`；追加 `chapter.published` 事件。true 时同一最终事务再迁 REVIEWING 并追加 cause-linked
 `review.auto_requested`；request 写入失败则版本最终事务与幂等成功一起回滚，不能只留“待审核”状态。
@@ -1844,7 +1844,7 @@ snapshot 到 `review.auto_requested`；false 时两字段必须省略。如果�
 
 **Response `201`**：`ChapterVersionResource`。
 
-**Errors**：`chapter.not_found`、`chapter.revision_conflict`、`chapter.invalid_transition`（仅 `submit_for_review=true` 且当前状态不可迁 `REVIEWING` 时）、`rule.not_found`、`rule.revision_conflict`、`review.intent_requires_review`、`content_safety.revert_blocked`（目标历史版本含黑名单命中，L3 拦截、commit 前拒，#99）、`gitea.version_not_found`、`gitea.unavailable`。冲突族只暴露 `chapter.revision_conflict`（不外露 `draft_revision_conflict` / `git_ref_conflict`——revert 仅主行单锁、不碰草稿）。
+**Errors**：`chapter.not_found`、`chapter.revision_conflict`、`chapter.invalid_transition`（仅 `submit_for_review=true` 且当前状态不可迁 `REVIEWING` 时）、`chapter.edit_not_allowed`（关闭重审的写入会改变在审版本）、`rule.not_found`、`rule.revision_conflict`、`review.intent_requires_review`、`content_safety.revert_blocked`（目标历史版本含黑名单命中，L3 拦截、commit 前拒，#99）、`gitea.version_not_found`、`gitea.unavailable`。冲突族只暴露 `chapter.revision_conflict`（不外露 `draft_revision_conflict` / `git_ref_conflict`——revert 仅主行单锁、不碰草稿）。
 
 **Side effects**：Gitea commit；更新 `chapters.git_ref`、`revision`；追加 `chapter.reverted` 事件；`submit_for_review` 为 true 时
 同一最终事务进入 `REVIEWING` 并追加冻结 Rule/intent snapshot 的 `review.auto_requested`。false 同样受最新报告 Rule basis

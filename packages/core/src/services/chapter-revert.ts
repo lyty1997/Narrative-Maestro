@@ -18,7 +18,7 @@ import type { CommandContext, ProjectId, RequestContext, TenantContext } from ".
 import type { IdempotentOutcome } from "../db/transaction.ts";
 import type { RevertChapterCommand } from "../domain/commands.ts";
 import { ContentSafetyDomainError, DomainError } from "../errors.ts";
-import { chapterWriteInvariant, makeChapterConflictError } from "./chapter-conflict.ts";
+import { chapterWriteInvariant, chapterRevisionConflict } from "./chapter-conflict.ts";
 import {
   buildChapterFilePath,
   buildCommitAuthor,
@@ -32,6 +32,7 @@ import {
   buildContentSafetyAudit,
   buildVersionTx2Handler,
   buildVersionUowOptions,
+  replayLegacyVersion,
   type ChapterWriteDeps,
   type RevertEffect,
   type VersionWritePlan
@@ -59,6 +60,12 @@ export async function revertChapter(
   // 版本行主键事务外预生成（同 publish）；成功 resource_id 由实际结果提取，短路记录既有 version.id。
   const versionId = createUuidV7();
   const requestHash = computeRequestHash(opts.operationType, command);
+  if (
+    command.submitForReview &&
+    command.reviewRuleId === undefined &&
+    command.reviewRuleRevision === undefined
+  )
+    return replayLegacyVersion(deps, ctx, opts, requestHash);
   // 每次 revert 调用独占的审计上下文；仅内容安全命中时赋值，由 UoW 的 failed_final 事务消费（同 publish）。
   let blockedProjectId: ProjectId | null = null;
   let wakeRequestId: UUIDv7 | undefined;
@@ -70,11 +77,13 @@ export async function revertChapter(
         const chapter = await requireVisibleChapter(tx, command.chapterId);
         if (chapter.revision !== command.chapterRevision) {
           // commit 前拒（无 Gitea 孤儿）；revert 唯一冲突类型。
-          throw makeChapterConflictError(deps.toChapterConflictCurrent, {
-            code: "chapter.revision_conflict",
+          throw await chapterRevisionConflict(
+            deps.toChapterConflictCurrent,
+            ctx,
+            tx,
             chapter,
-            expectedRevision: command.chapterRevision
-          });
+            command.chapterRevision
+          );
         }
         // submit_for_review 状态前置也在 commit 前校验（同 publish §3.5-①）：非法迁移在此拒，避免 commit 后才发现产生孤儿。
         if (command.submitForReview && !chapterTransitionAllowed(chapter.status, "REVIEWING")) {
@@ -91,6 +100,7 @@ export async function revertChapter(
           toRuleConflictCurrent: deps.toRuleConflictCurrent
         });
         return {
+          chapter: { id: chapter.id, status: chapter.status, gitRef: chapter.gitRef },
           projectId: chapter.projectId,
           gitRepoPath: project.gitRepoPath,
           chapterNumber: chapter.chapterNumber,
@@ -132,6 +142,7 @@ export async function revertChapter(
       // ④ content_hash(目标正文)；⑤ commitFile + change_size（把目标正文作为新前向 commit 重提；== 当前 HEAD → reused）。
       const contentHash = sha256Hex(target.content);
       const measure = await commitAndMeasureChange(deps.gitContentStore, {
+        chapter: read.chapter,
         gitRepoPath: read.gitRepoPath,
         filePath,
         content: target.content,
@@ -141,10 +152,8 @@ export async function revertChapter(
         failureMessage: "Gitea 提交 / 读取失败（revert）"
       });
       return {
-        sha: measure.sha,
-        reused: measure.reused,
+        ...measure,
         contentHash,
-        changeSize: measure.changeSize,
         projectId: read.projectId,
         fromGitRef: read.fromGitRef,
         reviewBasis: read.reviewBasis
@@ -159,11 +168,13 @@ export async function revertChapter(
       if (locked !== null) return locked;
       const current = await requireVisibleChapter(tx, command.chapterId);
       if (current.revision !== command.chapterRevision) {
-        throw makeChapterConflictError(deps.toChapterConflictCurrent, {
-          code: "chapter.revision_conflict",
-          chapter: current,
-          expectedRevision: command.chapterRevision
-        });
+        throw await chapterRevisionConflict(
+          deps.toChapterConflictCurrent,
+          ctx,
+          tx,
+          current,
+          command.chapterRevision
+        );
       }
       throw chapterWriteInvariant(
         "lockChapterRevision 返回 null，但同事务重读后 revision 仍与 expected 匹配"
@@ -179,11 +190,13 @@ export async function revertChapter(
       if (reverted === null) {
         const current = await requireVisibleChapter(tx, command.chapterId);
         if (current.revision !== command.chapterRevision) {
-          throw makeChapterConflictError(deps.toChapterConflictCurrent, {
-            code: "chapter.revision_conflict",
-            chapter: current,
-            expectedRevision: command.chapterRevision
-          });
+          throw await chapterRevisionConflict(
+            deps.toChapterConflictCurrent,
+            ctx,
+            tx,
+            current,
+            command.chapterRevision
+          );
         }
         throw chapterWriteInvariant("revertGitRef 返回 null，但同事务重读后 revision 仍与 expected 匹配");
       }
@@ -191,14 +204,14 @@ export async function revertChapter(
     },
     versionSource: "revert", // source=revert（回退新 commit）
     // step3 append chapter.reverted（同构 + revert 专属 target_sha/from_git_ref，§6.2）。
-    appendEvent: (tx, effect) =>
+    appendEvent: (tx, effect, chapterId) =>
       tx.eventStore.append({
         tenantId: ctx.tenantId,
         projectId: effect.projectId,
         kind: "chapter.reverted",
         actorType: "user",
         actorId: ctx.userId,
-        entityRef: { kind: "chapter", id: command.chapterId },
+        entityRef: { kind: "chapter", id: chapterId },
         gitRef: effect.sha,
         payload: {
           git_ref: effect.sha,

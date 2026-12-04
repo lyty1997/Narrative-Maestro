@@ -104,14 +104,51 @@ export function decodeChapterReviewContext(
   const parsed = OperationContextSchema.parse(value);
   if (
     parsed.operation !== operation ||
-    parsed.chapter_id !== command.chapterId ||
+    parsed.chapter_id.toLowerCase() !== command.chapterId.toLowerCase() ||
     parsed.chapter_revision !== command.chapterRevision ||
     (parsed.review_basis !== null &&
-      (parsed.review_basis.rule_id !== command.reviewRuleId ||
+      (parsed.review_basis.rule_id.toLowerCase() !== command.reviewRuleId?.toLowerCase() ||
         parsed.review_basis.rule_revision !== command.reviewRuleRevision))
   )
     throw new Error("发布审核恢复上下文与命令身份不一致");
   return parsed;
+}
+
+/** 最终事务可持有 Rule 共享锁，直到章节版本和幂等结果一起提交。 */
+export async function requireReviewedCurrentRule(
+  tx: TenantDb,
+  chapter: Readonly<ChapterRecord>,
+  lockRule: boolean
+): Promise<void> {
+  const rules = await tx.rules.listRules(chapter.projectId, {
+    chapterNumber: chapter.chapterNumber,
+    volumeId: chapter.volumeId,
+    limit: 2
+  });
+  const candidate = rules.items[0];
+  if (candidate === undefined || rules.items.length !== 1)
+    throw new DomainError("review.intent_requires_review");
+  const rule = lockRule ? await tx.rules.lockRuleForReviewBasis(candidate.id) : candidate;
+  const report = await tx.reviewReports.findLatestByChapter(chapter.projectId, chapter.id);
+  if (
+    rule === null ||
+    !belongsToChapter(rule, chapter) ||
+    report?.reviewedRuleId !== rule.id ||
+    report.reviewedRuleRevision !== rule.revision ||
+    report.reviewedAuthorIntentIds === null
+  )
+    throw new DomainError("review.intent_requires_review");
+  let intentIds: readonly string[];
+  try {
+    intentIds = freezeReviewBasis(rule).author_intent_ids;
+  } catch {
+    throw new DomainError("review.intent_requires_review");
+  }
+  if (
+    report.reviewedAuthorIntentIds.length !== intentIds.length ||
+    report.reviewedAuthorIntentIds.some((id, index) => id.toLowerCase() !== intentIds[index]?.toLowerCase())
+  )
+    throw new DomainError("review.intent_requires_review");
 }
 
 export async function validateChapterReviewBasis(args: {
@@ -123,34 +160,7 @@ export async function validateChapterReviewBasis(args: {
 }): Promise<FrozenReviewBasisV1 | null> {
   const { tx, chapter, command, context } = args;
   if (!command.submitForReview) {
-    const [rules, report] = await Promise.all([
-      tx.rules.listRules(chapter.projectId, {
-        chapterNumber: chapter.chapterNumber,
-        volumeId: chapter.volumeId,
-        limit: 2
-      }),
-      tx.reviewReports.findLatestByChapter(chapter.projectId, chapter.id)
-    ]);
-    const rule = rules.items[0];
-    if (
-      rule === undefined ||
-      rules.items.length !== 1 ||
-      report?.reviewedRuleId !== rule.id ||
-      report.reviewedRuleRevision !== rule.revision ||
-      report.reviewedAuthorIntentIds === null
-    )
-      throw new DomainError("review.intent_requires_review");
-    let intentIds: readonly string[];
-    try {
-      intentIds = freezeReviewBasis(rule).author_intent_ids;
-    } catch {
-      throw new DomainError("review.intent_requires_review");
-    }
-    if (
-      report.reviewedAuthorIntentIds.length !== intentIds.length ||
-      report.reviewedAuthorIntentIds.some((id, index) => id.toLowerCase() !== intentIds[index]?.toLowerCase())
-    )
-      throw new DomainError("review.intent_requires_review");
+    await requireReviewedCurrentRule(tx, chapter, false);
     return null;
   }
 

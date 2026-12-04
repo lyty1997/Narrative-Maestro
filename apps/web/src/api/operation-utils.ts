@@ -4,6 +4,33 @@
  * 文件摘要：提供业务操作的 JSON 语义比较、快照冻结与可取消等待基元。
  */
 
+import { ERROR_HTTP_STATUS, type ErrorCode } from "@narrative-maestro/shared";
+import { ApiClientContractError, ApiError } from "./client.ts";
+
+const RESPONSE_FAILURES = new Set([
+  "unexpected_content_type",
+  "malformed_json",
+  "malformed_success_envelope",
+  "malformed_error_envelope"
+]);
+
+/** 只有该命令业务事务内的确定失败能结算旧身份。前置拒绝只说明本次没有写入。 */
+export function classifyIdempotentWriteFailure(
+  error: unknown,
+  wasPending: boolean,
+  finalCodes: readonly ErrorCode[]
+): "settled" | "rejected" | "unknown" {
+  if (error instanceof ApiError) {
+    if (error.httpStatus === ERROR_HTTP_STATUS[error.errorCode] && finalCodes.includes(error.errorCode))
+      return "settled";
+    if (!wasPending && error.httpStatus < 500 && error.errorCode !== "request.idempotency_in_progress")
+      return "rejected";
+  }
+  if (!wasPending && error instanceof ApiClientContractError && !RESPONSE_FAILURES.has(error.reason))
+    return "rejected";
+  return "unknown";
+}
+
 /** JSON 输入已由 shared schema 校验；迭代比较避免历史深层 metadata 耗尽调用栈。 */
 export function equalOperationJson(left: unknown, right: unknown): boolean {
   const pending: [unknown, unknown][] = [[left, right]];

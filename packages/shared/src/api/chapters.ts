@@ -223,6 +223,10 @@ export const ChapterPublishRequestSchema = z.discriminatedUnion("submit_for_revi
   z.object({ ...ChapterPublishFields, submit_for_review: z.literal(true), ...ReviewRuleFields }).strict()
 ]);
 export type ChapterPublishRequest = z.infer<typeof ChapterPublishRequestSchema>;
+export const ChapterPublishWireSchema = z.union([
+  ChapterPublishRequestSchema,
+  z.object({ ...ChapterPublishFields, submit_for_review: z.literal(true) }).strict()
+]);
 
 const ChapterRevertFields = {
   chapter_revision: RevisionSchema,
@@ -234,6 +238,10 @@ export const ChapterRevertRequestSchema = z.discriminatedUnion("submit_for_revie
   z.object({ ...ChapterRevertFields, submit_for_review: z.literal(true), ...ReviewRuleFields }).strict()
 ]);
 export type ChapterRevertRequest = z.infer<typeof ChapterRevertRequestSchema>;
+export const ChapterRevertWireSchema = z.union([
+  ChapterRevertRequestSchema,
+  z.object({ ...ChapterRevertFields, submit_for_review: z.literal(true) }).strict()
+]);
 
 export const ChapterVersionResourceSchema = z.object({
   sha: GitRefSchema,

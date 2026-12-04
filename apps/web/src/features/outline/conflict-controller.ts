@@ -45,6 +45,7 @@ const DeleteOperationSchema = z.strictObject({
   projectId: CanonicalUuid,
   outlineId: CanonicalUuid,
   base: OutlineNodeResourceSchema,
+  form: FormSchema,
   body: OutlineDeleteRequestSchema,
   identity: z.strictObject({ idempotencyKey: z.string(), traceId: CanonicalUuid })
 });
@@ -133,6 +134,7 @@ function freezeEvidence(input: unknown, expected: OutlineNodeResource): OutlineC
     projectId: local.projectId,
     outlineId: local.outlineId,
     base,
+    form: Object.freeze({ ...parsed.operation.form }),
     body: Object.freeze({ revision: parsed.operation.body.revision }),
     identity: Object.freeze({ idempotencyKey, traceId: parsed.operation.identity.traceId })
   });

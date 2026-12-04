@@ -18,6 +18,7 @@ import {
   createAuthService,
   createAutoReviewCoordinator,
   createAutoReviewScanPool,
+  createAutoReviewSettlementPool,
   createChapterService,
   createChapterStreamLeaseService,
   createContextOrchestrator,
@@ -673,6 +674,7 @@ export async function buildContainer(
     const autoReviewCoordinator = createAutoReviewCoordinator({
       scanSource: createAutoReviewScanPool(dbPoolConfig, { logger: dbLogger }),
       reviewerService,
+      settlementSource: createAutoReviewSettlementPool(dbPoolConfig, { logger: dbLogger }),
       onDiagnostic: (diagnostic) => {
         rootLogger.warn(diagnostic, "自动审核协调器需要关注");
       }

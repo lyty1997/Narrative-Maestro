@@ -14,13 +14,10 @@ import type { QueryClient } from "@tanstack/react-query";
 import { ApiClientContractError, ApiError, type RequestContext } from "../../api/client.ts";
 import { equalOperationJson, waitForOperation } from "../../api/operation-utils.ts";
 import { invalidateRuleLists } from "../../api/query-cache.ts";
-import { qk } from "../../api/query-keys.ts";
-import { createRuleListInfiniteQueryOptions } from "../../api/query-options.ts";
 import {
   isRetiredSessionQueryClient,
   subscribeSessionQueryClientRetirement
 } from "../../api/session-query-client.ts";
-import { fetchRuleListPage } from "./api.ts";
 import { RulePatchResponseError, submitRulePatch } from "./patch-api.ts";
 import {
   rulePatchBodyFromForm,
@@ -28,7 +25,7 @@ import {
   snapshotRule,
   type RulePatchForm
 } from "./patch-draft.ts";
-import { isInvalidRuleListAuthority, projectAuthoritativeRules } from "./use-rule-list.ts";
+import { isInvalidRuleListAuthority, readFreshRuleChapter } from "./use-rule-list.ts";
 
 export interface FrozenRulePatchAttempt {
   readonly projectId: string;
@@ -104,27 +101,12 @@ async function readCurrentRule(
   base: Readonly<RuleResource>,
   signal: AbortSignal
 ): Promise<RuleResource> {
-  const filters = { chapter_number: base.chapter_number, volume_id: base.volume_id };
-  const queryKey = qk.rules(base.project_id, filters);
-  await client.cancelQueries({ queryKey, exact: true });
-  signal.throwIfAborted();
-  if (isRetiredSessionQueryClient(client)) throw new DOMException("Session 已轮换", "AbortError");
-  await client.invalidateQueries({ queryKey, exact: true, refetchType: "none" });
-  const options = createRuleListInfiniteQueryOptions(base.project_id, filters, (request, context) =>
-    fetchRuleListPage(request, { ...context, signal: AbortSignal.any([context.signal, signal]) })
+  const current = await readFreshRuleChapter(
+    client,
+    { projectId: base.project_id, chapterNumber: base.chapter_number, volumeId: base.volume_id },
+    signal
   );
-  const data = await waitForOperation(client.infiniteQuery({ ...options, staleTime: 0 }), signal);
-  signal.throwIfAborted();
-  if (isRetiredSessionQueryClient(client)) throw new DOMException("Session 已轮换", "AbortError");
-  const rows = projectAuthoritativeRules(data, {
-    projectId: base.project_id,
-    chapterNumber: base.chapter_number,
-    volumeId: base.volume_id
-  });
-  if (rows.length !== 1 || data.pages.some((page) => page.next_cursor !== null))
-    throw new RulePatchControllerError("权威章节查询未返回唯一 Rule");
-  const current = rows[0];
-  if (current === undefined) throw new RulePatchControllerError("Rule 不存在");
+  if (current === null) throw new RulePatchControllerError("Rule 不存在");
   return snapshotRule(current);
 }
 function matchesTarget(current: Readonly<RuleResource>, attempt: FrozenRulePatchAttempt): boolean {

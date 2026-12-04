@@ -148,6 +148,10 @@ export function createRuleSelectionSession(
     stopPatch = owner.subscribe(() => {
       if (disposed || patch !== owner) return;
       const state = owner.getSnapshot();
+      if (state.kind === "succeeded") {
+        sync();
+        return;
+      }
       if (state.kind === "conflict")
         conflict.raise(operationGeneration, { attempt: state.attempt, current: state.current });
       publish();
@@ -212,6 +216,47 @@ export function createRuleSelectionSession(
     bindConflict();
     publish();
   }
+  function sync(freshlyRead = false): void {
+    if (disposed || isRetiredSessionQueryClient(client)) return;
+    const found = current();
+    const state = patch.getSnapshot();
+    const snapshot = base();
+    if (error !== null) {
+      // 只对权威数据完整性错误开放恢复，且必须由用户触发一次新读取来重新证明原始基线。
+      if (
+        !(error instanceof RuleAuthorityIntegrityError) ||
+        !freshlyRead ||
+        found?.volume_id !== snapshot.volume_id ||
+        found.chapter_number !== snapshot.chapter_number ||
+        found.revision < snapshot.revision ||
+        (found.revision === snapshot.revision && !equalOperationJson(found, snapshot))
+      )
+        return;
+      error = null;
+    }
+    if (
+      found !== undefined &&
+      (found.volume_id !== snapshot.volume_id ||
+        found.chapter_number !== snapshot.chapter_number ||
+        (found.revision === snapshot.revision && !equalOperationJson(found, snapshot)) ||
+        (found.revision < snapshot.revision && !allowOlderList))
+    ) {
+      error = new RuleAuthorityIntegrityError("Rule 权威身份或 revision 不一致");
+      publish();
+      return;
+    }
+    if (
+      found !== undefined &&
+      state.kind === "succeeded" &&
+      (state.refreshError === null || freshlyRead) &&
+      found.revision >= state.rule.revision &&
+      conflict.getSnapshot().kind === "editable"
+    ) {
+      reset(found);
+      return;
+    }
+    publish();
+  }
   bindPatch();
   bindConflict();
   publish();
@@ -235,47 +280,7 @@ export function createRuleSelectionSession(
         equalOperationJson(state.form, state.original)
       );
     },
-    sync(freshlyRead = false) {
-      if (disposed || isRetiredSessionQueryClient(client)) return;
-      const found = current();
-      const state = patch.getSnapshot();
-      const snapshot = base();
-      if (error !== null) {
-        // 只对权威数据完整性错误开放恢复，且必须由用户触发一次新读取来重新证明原始基线。
-        if (
-          !(error instanceof RuleAuthorityIntegrityError) ||
-          !freshlyRead ||
-          found?.volume_id !== snapshot.volume_id ||
-          found.chapter_number !== snapshot.chapter_number ||
-          found.revision < snapshot.revision ||
-          (found.revision === snapshot.revision && !equalOperationJson(found, snapshot))
-        )
-          return;
-        error = null;
-      }
-      if (
-        found !== undefined &&
-        (found.volume_id !== snapshot.volume_id ||
-          found.chapter_number !== snapshot.chapter_number ||
-          (found.revision === snapshot.revision && !equalOperationJson(found, snapshot)) ||
-          (found.revision < snapshot.revision && !allowOlderList))
-      ) {
-        error = new RuleAuthorityIntegrityError("Rule 权威身份或 revision 不一致");
-        publish();
-        return;
-      }
-      if (
-        found !== undefined &&
-        state.kind === "succeeded" &&
-        (state.refreshError === null || freshlyRead) &&
-        found.revision >= state.rule.revision &&
-        conflict.getSnapshot().kind === "editable"
-      ) {
-        reset(found);
-        return;
-      }
-      publish();
-    },
+    sync,
     reloadAuthoritative() {
       const found = current();
       if (

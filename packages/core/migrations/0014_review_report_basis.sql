@@ -2,100 +2,13 @@
 -- GitHub：https://github.com/lyty1997
 -- 文件摘要：为 Reviewer 报告追加不可改写的 Rule 与作者意图审核基线。
 
--- 旧 REVIEWING 若没有同章同版本的 durable request，无法据 current Rule 反推曾经的审核输入。
--- 交给操作者显式处理，不能迁移后伪造一份已冻结的事实。
+-- db-migrate 在同一事务锁定历史数据、用运行时 v1 schema 核验后再执行 DDL。
 DO $$
 BEGIN
-  IF EXISTS (
-    SELECT 1 FROM chapters AS chapter
-    WHERE chapter.status = 'REVIEWING' AND chapter.deleted_at IS NULL
-      AND NOT EXISTS (
-        SELECT 1 FROM event_store AS request
-        WHERE request.tenant_id = chapter.tenant_id
-          AND request.project_id = chapter.project_id
-          AND request.kind = 'review.auto_requested' AND request.kind_version = 1
-          AND request.actor_type = 'system' AND request.actor_id IS NULL
-          AND request.stream_id = 'chapter:' || chapter.id::text
-          -- 详情投影以 stream_revision 选择最新请求；不能让较早的合法事实掩盖后来的损坏事实。
-          AND NOT EXISTS (
-            SELECT 1 FROM event_store AS later
-            WHERE later.tenant_id = request.tenant_id AND later.project_id = request.project_id
-              AND later.stream_id = request.stream_id AND later.kind = 'review.auto_requested'
-              AND later.stream_revision > request.stream_revision
-          )
-          AND request.cause_event_id IS NOT NULL
-          AND request.entity_ref->>'kind' = 'chapter'
-          AND request.entity_ref->>'id' = chapter.id::text
-          AND jsonb_typeof(request.payload) = 'object'
-          AND request.payload ?& ARRAY['chapter_id','chapter_revision','git_ref','round','source','requested_by_user_id','review_basis']
-          AND request.payload - ARRAY['chapter_id','chapter_revision','git_ref','round','source','requested_by_user_id','review_basis'] = '{}'::jsonb
-          AND request.payload->>'chapter_id' = chapter.id::text
-          AND jsonb_typeof(request.payload->'chapter_revision') = 'number'
-          AND request.payload->>'chapter_revision' = chapter.revision::text
-          AND jsonb_typeof(request.payload->'git_ref') = 'string'
-          AND request.payload->>'git_ref' = chapter.git_ref
-          AND request.git_ref = chapter.git_ref
-          AND request.payload->>'round' = 'textual'
-          AND request.payload->>'source' IN ('writer_generated','author_publish','chapter_revert')
-          AND EXISTS (
-            SELECT 1 FROM tenant_members AS member
-            WHERE member.tenant_id = chapter.tenant_id
-              AND member.user_id::text = lower(request.payload->>'requested_by_user_id')
-          )
-          AND EXISTS (
-            SELECT 1 FROM event_store AS origin
-            WHERE origin.event_id = request.cause_event_id
-              AND origin.tenant_id = request.tenant_id AND origin.project_id = request.project_id
-              AND origin.stream_id = request.stream_id AND origin.stream_revision < request.stream_revision
-              AND origin.kind_version = 1 AND origin.git_ref = chapter.git_ref
-              AND origin.actor_id::text = lower(request.payload->>'requested_by_user_id')
-              AND (
-                (request.payload->>'source' = 'writer_generated' AND origin.kind = 'chapter.generated' AND origin.actor_type = 'writer')
-                OR (request.payload->>'source' = 'author_publish' AND origin.kind IN ('chapter.published','chapter.review_resubmitted') AND origin.actor_type = 'user')
-                OR (request.payload->>'source' = 'chapter_revert' AND origin.kind IN ('chapter.reverted','chapter.review_resubmitted') AND origin.actor_type = 'user')
-              )
-          )
-          AND jsonb_typeof(request.payload->'review_basis') = 'object'
-          AND (request.payload->'review_basis') ?& ARRAY['v','rule_id','rule_revision','detailed_outline','writing_constraints','hook_design','author_intent_ids']
-          AND (request.payload->'review_basis') - ARRAY['v','rule_id','rule_revision','detailed_outline','writing_constraints','hook_design','author_intent_ids'] = '{}'::jsonb
-          AND jsonb_typeof(request.payload->'review_basis'->'v') = 'number'
-          AND request.payload->'review_basis'->>'v' = '1'
-          AND jsonb_typeof(request.payload->'review_basis'->'rule_id') = 'string'
-          AND request.payload->'review_basis'->>'rule_id' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-          AND jsonb_typeof(request.payload->'review_basis'->'rule_revision') = 'number'
-          AND CASE WHEN request.payload->'review_basis'->>'rule_revision' ~ '^[1-9][0-9]{0,9}$'
-            THEN (request.payload->'review_basis'->>'rule_revision')::numeric <= 2147483647
-            ELSE false END
-          AND jsonb_typeof(request.payload->'review_basis'->'detailed_outline') = 'string'
-          AND char_length(request.payload->'review_basis'->>'detailed_outline') <= 20000
-          AND jsonb_typeof(request.payload->'review_basis'->'writing_constraints') = 'object'
-          AND jsonb_typeof(request.payload->'review_basis'->'hook_design') = 'object'
-          AND CASE WHEN jsonb_typeof(request.payload->'review_basis'->'author_intent_ids') = 'array'
-            THEN jsonb_array_length(request.payload->'review_basis'->'author_intent_ids') <= 20
-              AND NOT EXISTS (
-                SELECT 1 FROM jsonb_array_elements(request.payload->'review_basis'->'author_intent_ids') AS ids(value)
-                WHERE jsonb_typeof(ids.value) <> 'string'
-                  OR ids.value #>> '{}' !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-              )
-              AND (
-                SELECT count(DISTINCT lower(ids.value #>> '{}'))
-                FROM jsonb_array_elements(request.payload->'review_basis'->'author_intent_ids') AS ids(value)
-              ) = jsonb_array_length(request.payload->'review_basis'->'author_intent_ids')
-              AND CASE WHEN (request.payload->'review_basis'->'hook_design') ? 'author_intents'
-                THEN CASE WHEN jsonb_typeof(request.payload->'review_basis'->'hook_design'->'author_intents') = 'array'
-                  THEN (
-                    SELECT COALESCE(array_agg(lower(intent.value->>'id') ORDER BY intent.ord), ARRAY[]::text[])
-                    FROM jsonb_array_elements(request.payload->'review_basis'->'hook_design'->'author_intents') WITH ORDINALITY AS intent(value, ord)
-                  ) = (
-                    SELECT COALESCE(array_agg(lower(ids.value #>> '{}') ORDER BY ids.ord), ARRAY[]::text[])
-                    FROM jsonb_array_elements(request.payload->'review_basis'->'author_intent_ids') WITH ORDINALITY AS ids(value, ord)
-                  )
-                  ELSE false END
-                ELSE jsonb_array_length(request.payload->'review_basis'->'author_intent_ids') = 0 END
-            ELSE false END
-      )
-  ) THEN
-    RAISE EXCEPTION 'REVIEWING chapters without a frozen auto-review request require explicit repair';
+  IF current_setting('nm.review_upgrade_checked', true) IS DISTINCT FROM '1'
+     AND (EXISTS (SELECT FROM chapters WHERE status = 'REVIEWING' AND deleted_at IS NULL)
+          OR EXISTS (SELECT FROM rules)) THEN
+    RAISE EXCEPTION 'existing rules and REVIEWING chapters require the db:migrate preflight';
   END IF;
 END;
 $$;

@@ -414,9 +414,12 @@ function instrumentTransactions(hooks: {
               : tx.eventStore.append(event),
           list: (filter) => tx.eventStore.list(filter),
           findAutoReviewEventById: (id) => tx.eventStore.findAutoReviewEventById(id),
+          reconcileAutoReviewSettlement: (id, generation) =>
+            tx.eventStore.reconcileAutoReviewSettlement(id, generation),
           listAutoReviewSettlements: (id) => tx.eventStore.listAutoReviewSettlements(id)
         };
         const idempotency: TenantDb["idempotency"] = {
+          readLegacyVersionResponse: tx.idempotency.readLegacyVersionResponse.bind(tx.idempotency),
           hasOperation: (input) => tx.idempotency.hasOperation(input),
           begin: (input) => tx.idempotency.begin(input),
           markSucceeded: (input) =>

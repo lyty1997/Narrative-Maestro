@@ -7,6 +7,7 @@
  */
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { createElement } from "react";
+import { onlineManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RuleResource } from "@narrative-maestro/shared";
 import { InfiniteQueryObserver } from "@tanstack/react-query";
@@ -114,6 +115,29 @@ afterEach(async () => {
 });
 
 describe("Rule create", () => {
+  it("离线时销毁控制器会取消已暂停的创建冲突查询", async () => {
+    const client = appClient();
+    const key = qk.rules(PROJECT, { chapter_number: 2, volume_id: null });
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    const owner = controller(client, { execute: () => Promise.reject(conflict()) });
+    owner.setForm(form());
+    onlineManager.setOnline(false);
+    try {
+      const pending = owner.submit();
+      await vi.waitFor(() => {
+        expect(client.getQueryState(key)?.fetchStatus).toBe("paused");
+      });
+      owner.dispose();
+      await pending;
+      expect(client.getQueryState(key)?.fetchStatus).toBe("idle");
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      owner.dispose();
+      onlineManager.setOnline(true);
+    }
+  });
+
   it("默认卷和显式卷发送不同命令语义，采用服务端真实卷与 ID", async () => {
     const calls: { input: string; init?: RequestInit }[] = [];
     vi.stubGlobal(
@@ -153,6 +177,15 @@ describe("Rule create", () => {
     const execute = vi
       .fn<NonNullable<RuleCreateDependencies["execute"]>>()
       .mockRejectedValueOnce(new TypeError("连接断开"))
+      .mockRejectedValueOnce(
+        new ApiError({
+          errorCode: "auth.csrf_invalid",
+          params: {},
+          httpStatus: 403,
+          requestId: REQUEST,
+          traceId: TRACE
+        })
+      )
       .mockResolvedValueOnce(resource());
     const owner = controller(client, { execute });
     owner.setForm(form());
@@ -166,11 +199,13 @@ describe("Rule create", () => {
       owner.setForm({ ...form(), chapter_number: "3" });
     }).toThrow();
     await owner.continueCreate();
-    expect(execute).toHaveBeenCalledTimes(2);
-    expect(execute.mock.calls[0]?.[1]).toBe(execute.mock.calls[1]?.[1]);
+    expect(owner.getSnapshot()).toMatchObject({ kind: "settlement_pending", operation: pending.operation });
+    await owner.continueCreate();
+    expect(execute).toHaveBeenCalledTimes(3);
+    expect(execute.mock.calls[0]?.[1]).toBe(execute.mock.calls[2]?.[1]);
     expect(execute.mock.calls[0]?.[2].idempotencyKey).toBe(KEY);
-    expect(execute.mock.calls[1]?.[2].idempotencyKey).toBe(KEY);
-    expect(execute.mock.calls[1]?.[2].traceId).toBe(TRACE);
+    expect(execute.mock.calls[2]?.[2].idempotencyKey).toBe(KEY);
+    expect(execute.mock.calls[2]?.[2].traceId).toBe(TRACE);
     expect(owner.getSnapshot()).toMatchObject({
       kind: "succeeded",
       rule: { id: RULE, volume_id: VOLUME },

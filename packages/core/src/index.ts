@@ -33,6 +33,7 @@ export * from "./repositories/tenant-repository.ts";
 export * from "./repositories/auth-repository.ts";
 export * from "./db/client.ts";
 export * from "./db/auto-review-scan-pool.ts";
+export * from "./db/auto-review-settlement-pool.ts";
 export * from "./db/env.ts";
 export * from "./db/raw-sql.ts";
 export * from "./db/transaction.ts";

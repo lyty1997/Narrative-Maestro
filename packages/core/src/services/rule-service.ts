@@ -151,13 +151,15 @@ export function createRuleService(deps: Readonly<RuleServiceDeps>): RuleService 
         volumeId: command.volumeId ?? null
       };
       const requestHash = computeRequestHash(opts.operationType, intent);
+      const rawIntent = { ...intent, hookDesign: command.hookDesign };
+      const untrimmedHash = computeRequestHash(opts.operationType, rawIntent);
       // 旧版 z.record 只重建这两个顶层对象，嵌套自有键一直属于请求身份。
       const legacyHash =
         Object.hasOwn(intent.writingConstraints, "__proto__") || Object.hasOwn(intent.hookDesign, "__proto__")
           ? computeRequestHash(opts.operationType, {
-              ...intent,
-              writingConstraints: withoutLegacyDroppedKey(intent.writingConstraints),
-              hookDesign: withoutLegacyDroppedKey(intent.hookDesign)
+              ...rawIntent,
+              writingConstraints: withoutLegacyDroppedKey(rawIntent.writingConstraints),
+              hookDesign: withoutLegacyDroppedKey(rawIntent.hookDesign)
             })
           : undefined;
       const requestedVolumeId = command.volumeId;
@@ -168,6 +170,7 @@ export function createRuleService(deps: Readonly<RuleServiceDeps>): RuleService 
           idempotencyKey: opts.idempotencyKey,
           requestHash,
           ...(legacyHash === undefined ? {} : { legacyRuleSnapshotHash: legacyHash }),
+          ...(untrimmedHash === requestHash ? {} : { legacyRuleIntentHash: untrimmedHash }),
           successStatus: 201,
           resourceType: "rule",
           resourceIdOf: (rule) => rule.id,

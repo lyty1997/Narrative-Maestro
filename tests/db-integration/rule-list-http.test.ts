@@ -8,6 +8,7 @@ import { Hono } from "hono";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import {
+  computeRequestHash,
   buildSystemDb,
   buildTenantDb,
   createDbClient,
@@ -177,6 +178,40 @@ describe("Rule 列表真实 HTTP + PG", () => {
       expect(both.items).toEqual(byChapter.items);
       expect(empty.items).toEqual([]);
       expect(empty.next_cursor).toBeNull();
+      const key = "rule.create:" + createUuidV7();
+      const hook = { author_intents: [{ id: intentId, kind: "suspense", summary: "  x  " }] };
+      const original = {
+        projectId,
+        chapterNumber: 26,
+        volumeId,
+        detailedOutline: "旧摘要",
+        writingConstraints: {},
+        hookDesign: hook
+      };
+      const row = { ...first.items[0], id: createUuidV7(), chapter_number: 26, hook_design: hook };
+      await client.system`insert into idempotency_keys(id,tenant_id,user_id,operation_type,idempotency_key,request_hash,status,response_status,response_body,expires_at,created_at,updated_at)
+        values(${createUuidV7()},${tenantId},${userId},'rule.create',${key},${computeRequestHash("rule.create", original)},'succeeded',201,${JSON.stringify(row)}::jsonb,now(),'2000-01-01','2000-01-01')`;
+      const body = { chapter_number: 26, volume_id: volumeId, detailed_outline: "旧摘要", hook_design: hook };
+      const post = (id: string, summary: string) =>
+        app.request(`/api/v1/projects/${projectId}/rules`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "idempotency-key": id },
+          body: JSON.stringify({
+            ...body,
+            hook_design: { author_intents: [{ id: intentId, kind: "suspense", summary }] }
+          })
+        });
+      const old = await post(key, "  x  ");
+      expect(old.status).toBe(201);
+      expect(await old.json()).toMatchObject({ data: row });
+      expect((await post(key, " x ")).status).toBe(409);
+      const freshKey = "rule.create:" + createUuidV7();
+      const fresh = await post(freshKey, "  x  ");
+      expect(fresh.status).toBe(201);
+      expect(await fresh.json()).toMatchObject({
+        data: { hook_design: { author_intents: [{ summary: "x" }] } }
+      });
+      expect((await post(freshKey, "x")).status).toBe(201);
       expect(both.items[0]?.hook_design).toMatchObject({
         author_intents: [{ id: intentId, kind: "suspense" }]
       });

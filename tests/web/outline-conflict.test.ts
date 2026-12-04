@@ -76,6 +76,7 @@ function deletion(base = node(), current = node({ title: "服务端标题", revi
       projectId: PROJECT,
       outlineId: NODE,
       base,
+      form: { ...outlinePatchFormFromNode(base), body: "删除前未保存的正文" },
       body: { revision: base.revision },
       identity: { idempotencyKey: KEY, traceId: TRACE }
     },
@@ -337,32 +338,44 @@ describe("Outline conflict controller", () => {
 });
 
 describe("Outline conflict dialog", () => {
-  it("复制和稍后处理不解冻；显式加载只做本地状态转换", async () => {
-    const fetchMock = vi.fn();
-    vi.stubGlobal("fetch", fetchMock);
-    const writeText = vi.fn<(text: string) => Promise<void>>().mockResolvedValue();
-    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
-    const owner = createOutlineConflictController(node());
-    owner.raise(0, patch());
-    render(createElement(OutlineConflictView, { controller: owner }));
-    expect(screen.getByRole("dialog")).toHaveTextContent("本地标题");
-    expect(screen.getByRole("dialog")).toHaveTextContent("服务端标题");
-    fireEvent.click(screen.getByRole("button", { name: "复制本地值" }));
-    await waitFor(() => {
-      expect(writeText).toHaveBeenCalledTimes(1);
-    });
-    expect(writeText.mock.calls[0]?.[0]).toBe(
+  it.each([
+    [
+      patch(),
+      "本地标题",
       '版本：1\n标题：本地标题\n正文：\n原正文\n数字排序：0\nMetadata：\n{"nested":{"x":1}}'
-    );
-    expect(owner.getSnapshot().kind).toBe("conflict");
-    fireEvent.click(screen.getByRole("button", { name: "稍后处理" }));
-    expect(owner.getSnapshot()).toMatchObject({ kind: "conflict", open: false });
-    fireEvent.click(screen.getByRole("button", { name: "查看大纲冲突" }));
-    fireEvent.click(screen.getByRole("button", { name: "加载服务端版本" }));
-    expect(owner.getSnapshot()).toMatchObject({ kind: "editable", generation: 1, node: { revision: 2 } });
-    expect(fetchMock).not.toHaveBeenCalled();
-    owner.dispose();
-  });
+    ],
+    [
+      deletion(),
+      "删除前未保存的正文",
+      '待删除节点\n\n版本：1\n标题：原标题\n正文：\n删除前未保存的正文\n数字排序：0\nMetadata：\n{"nested":{"x":1}}'
+    ]
+  ] as const)(
+    "冲突时复制冻结的表单、稍后处理，再显式加载服务端版本（%s）",
+    async (evidence, local, expected) => {
+      const fetchMock = vi.fn();
+      vi.stubGlobal("fetch", fetchMock);
+      const writeText = vi.fn<(text: string) => Promise<void>>().mockResolvedValue();
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+      const owner = createOutlineConflictController(node());
+      owner.raise(0, evidence);
+      render(createElement(OutlineConflictView, { controller: owner }));
+      expect(screen.getByRole("dialog")).toHaveTextContent(local);
+      expect(screen.getByRole("dialog")).toHaveTextContent("服务端标题");
+      fireEvent.click(screen.getByRole("button", { name: "复制本地值" }));
+      await waitFor(() => {
+        expect(writeText).toHaveBeenCalledTimes(1);
+      });
+      expect(writeText.mock.calls[0]?.[0]).toBe(expected);
+      expect(owner.getSnapshot().kind).toBe("conflict");
+      fireEvent.click(screen.getByRole("button", { name: "稍后处理" }));
+      expect(owner.getSnapshot()).toMatchObject({ kind: "conflict", open: false });
+      fireEvent.click(screen.getByRole("button", { name: "查看大纲冲突" }));
+      fireEvent.click(screen.getByRole("button", { name: "加载服务端版本" }));
+      expect(owner.getSnapshot()).toMatchObject({ kind: "editable", generation: 1, node: { revision: 2 } });
+      expect(fetchMock).not.toHaveBeenCalled();
+      owner.dispose();
+    }
+  );
 
   it("复制失败在对话框内提示，快照仍冻结", async () => {
     Object.defineProperty(navigator, "clipboard", {

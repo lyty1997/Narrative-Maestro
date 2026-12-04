@@ -57,6 +57,29 @@ function setup(patch: OutlinePatchDependencies = {}, deletion: OutlineDeleteDepe
   return { session, client };
 }
 
+it.each([false, true])("远端刷新时按本地草稿更新表单 dirty=%s", (dirty) => {
+  const { client, session } = setup();
+  const original = session.getSnapshot();
+  if (original.patch.kind !== "editing") throw new Error("初始状态非法");
+  if (dirty) original.patchController.setForm({ ...original.patch.form, title: "本地" });
+  const remote = node({ revision: 2, title: "远端" });
+  client.setQueryData(qk.outlineTree(PROJECT), { project_id: PROJECT, nodes: [remote] });
+  session.syncNode(remote, true);
+  if (dirty) {
+    expect(session.getSnapshot()).toMatchObject({
+      patchBlocked: true,
+      deleteBlocked: true,
+      authorityChanged: true,
+      patch: { base: { revision: 1 }, form: { title: "本地" } }
+    });
+    session.reloadAuthoritative();
+  }
+  expect(session.getSnapshot()).toMatchObject({
+    patchBlocked: false,
+    deleteBlocked: false,
+    patch: { base: { revision: 2 }, form: { title: "远端" } }
+  });
+});
 afterEach(() => {
   for (const session of sessions) session.dispose();
   sessions.clear();
@@ -101,6 +124,36 @@ describe("Outline selection session", () => {
     expect(executeDelete.mock.calls[0]?.[3]).toMatchObject({ idempotencyKey: KEY });
   });
 
+  it("删除 409 保留确认时尚未保存的原始表单，包括未完成的 JSON", async () => {
+    const current = resource({ revision: 2, title: "服务端" });
+    const { session } = setup(
+      {},
+      {
+        execute: () =>
+          Promise.reject(
+            new ApiError({
+              errorCode: "outline.revision_conflict",
+              httpStatus: 409,
+              params: {},
+              requestId: TRACE,
+              traceId: TRACE,
+              current
+            })
+          )
+      }
+    );
+    const editing = session.getSnapshot();
+    if (editing.patch.kind !== "editing") throw new Error("初始状态非法");
+    const draft = { ...editing.patch.form, title: "本地标题", body: "未保存正文", metadata: "{" };
+    editing.patchController.setForm(draft);
+    await editing.deleteController.confirm(node());
+    expect(session.getSnapshot().conflict).toMatchObject({
+      kind: "conflict",
+      evidence: { kind: "delete", operation: { form: draft }, current }
+    });
+    session.getSnapshot().conflictController.loadCurrent(0, 0);
+    expect(session.getSnapshot().patch).toMatchObject({ kind: "editing", form: { title: "服务端" } });
+  });
   it("删除未结算时不能通过旧编辑引用提交", async () => {
     let resolveDelete: ((value: { deleted: true; outline_id: string; revision: number }) => void) | undefined;
     const response = new Promise<{ deleted: true; outline_id: string; revision: number }>((resolve) => {

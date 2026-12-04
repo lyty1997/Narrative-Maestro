@@ -6,7 +6,7 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { createAutoReviewCoordinator, DomainError } from "@narrative-maestro/core";
+import { AutoReviewScanFailure, createAutoReviewCoordinator, DomainError } from "@narrative-maestro/core";
 import { createUuidV7 } from "@narrative-maestro/shared";
 import type {
   AutoReviewScanPage,
@@ -15,6 +15,11 @@ import type {
   AutoReviewWorkItem,
   ReviewerService
 } from "@narrative-maestro/core";
+
+const settlementSource = {
+  reconcile: () => Promise.reject(new Error("未配置终态复核")),
+  close: () => Promise.resolve()
+};
 
 const ids = {
   tenant: "00000000-0000-7000-8000-000000000001",
@@ -61,6 +66,7 @@ function setup(repository: AutoReviewScanRepository, review: ReviewerService["re
     close: () => Promise.resolve()
   };
   const coordinator = createAutoReviewCoordinator({
+    settlementSource,
     scanSource,
     reviewerService: { review },
     onDiagnostic: (diagnostic) => diagnostics.push(diagnostic),
@@ -77,7 +83,7 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-const empty = (): AutoReviewScanPage => ({ items: [], invalid: [], nextCursor: null });
+const empty = (): AutoReviewScanPage => ({ items: [], invalid: [], settled: [], nextCursor: null });
 const noResult: ReviewerService["review"] = () =>
   Promise.resolve({ replayed: true, responseBody: {}, responseStatus: 200 });
 
@@ -86,6 +92,123 @@ afterEach(() => {
 });
 
 describe("AutoReviewCoordinator", () => {
+  it("关闭时同时回收扫描池和终态池，并汇总两侧错误", async () => {
+    const scanClose = vi.fn(() => Promise.reject(new Error("scan close failed")));
+    const settlementClose = vi.fn(() => Promise.reject(new Error("settlement close failed")));
+    const coordinator = createAutoReviewCoordinator({
+      scanSource: {
+        withScan: () => Promise.reject(new Error("不得扫描")),
+        close: scanClose
+      },
+      settlementSource: {
+        reconcile: () => Promise.reject(new Error("不得复核")),
+        close: settlementClose
+      },
+      reviewerService: { review: noResult },
+      onDiagnostic: () => undefined
+    });
+    const closing = coordinator.close();
+    expect(coordinator.close()).toBe(closing);
+    await expect(closing).rejects.toMatchObject({
+      errors: [
+        expect.objectContaining({ message: "scan close failed" }),
+        expect.objectContaining({ message: "settlement close failed" })
+      ]
+    });
+    expect(scanClose).toHaveBeenCalledTimes(1);
+    expect(settlementClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("旧版本留下的合法终态通过租户事务复核并清理，不派发审核", async () => {
+    const reconcile = vi.fn<(requestId: string, generation: string) => Promise<boolean>>(() =>
+      Promise.resolve(true)
+    );
+    const settlements = {
+      reconcile: (candidate: { tenantId: string; userId: string; requestId: string; generation: string }) => {
+        expect({ tenantId: candidate.tenantId, userId: candidate.userId }).toEqual({
+          tenantId: ids.tenant,
+          userId: ids.user
+        });
+        return reconcile(candidate.requestId, candidate.generation);
+      },
+      close: () => Promise.resolve()
+    };
+    const review = vi.fn(noResult);
+    const source: AutoReviewScanSource = {
+      withScan: (fn) =>
+        fn({
+          listUnsettledAutoReviewRequests: () =>
+            Promise.resolve({
+              items: [item(ids.one)],
+              invalid: [],
+              settled: [{ requestId: ids.two, tenantId: ids.tenant, userId: ids.user, generation: ids.rule }],
+              nextCursor: null
+            }),
+          findUnsettledAutoReviewRequest: () => Promise.resolve(null)
+        }),
+      close: () => Promise.resolve()
+    };
+    const coordinator = createAutoReviewCoordinator({
+      scanSource: source,
+      reviewerService: { review },
+      settlementSource: settlements,
+      onDiagnostic: () => undefined
+    });
+    coordinator.start();
+    await vi.waitFor(() => {
+      expect(reconcile).toHaveBeenCalledWith(ids.two, ids.rule);
+    });
+    expect(review).toHaveBeenCalledTimes(1);
+    await coordinator.close();
+  });
+
+  it("旧终态复核截止只报告安全原因，随后继续扫描", async () => {
+    const diagnostics: unknown[] = [];
+    const review = vi.fn(noResult);
+    const coordinator = createAutoReviewCoordinator({
+      scanSource: {
+        withScan: (fn) =>
+          fn({
+            listUnsettledAutoReviewRequests: (query) =>
+              Promise.resolve(
+                query.cursor === undefined
+                  ? {
+                      items: [],
+                      invalid: [],
+                      settled: [
+                        { requestId: ids.two, tenantId: ids.tenant, userId: ids.user, generation: ids.rule }
+                      ],
+                      nextCursor: "next"
+                    }
+                  : { items: [item(ids.one)], invalid: [], settled: [], nextCursor: null }
+              ),
+            findUnsettledAutoReviewRequest: () => Promise.resolve(null)
+          }),
+        close: () => Promise.resolve()
+      },
+      settlementSource: {
+        reconcile: () => Promise.reject(new AutoReviewScanFailure("deadline", new Error("secret detail"))),
+        close: () => Promise.resolve()
+      },
+      reviewerService: { review },
+      onDiagnostic: (event) => diagnostics.push(event)
+    });
+    try {
+      coordinator.start();
+      await vi.waitFor(() => {
+        expect(review).toHaveBeenCalledTimes(1);
+      });
+      expect(diagnostics).toContainEqual({
+        event: "auto_review.scan_failed",
+        code: "system.unknown",
+        reason: "deadline"
+      });
+      expect(JSON.stringify(diagnostics)).not.toContain("secret detail");
+    } finally {
+      await coordinator.close();
+    }
+  });
+
   it("启动立即扫描，30 秒前不重复，满 30 秒扫描且关闭清除 timer", async () => {
     vi.useFakeTimers();
     const scan = vi.fn(() => Promise.resolve(empty()));
@@ -98,6 +221,7 @@ describe("AutoReviewCoordinator", () => {
       close: () => Promise.resolve()
     };
     const coordinator = createAutoReviewCoordinator({
+      settlementSource,
       scanSource,
       reviewerService: { review: noResult },
       onDiagnostic: () => undefined
@@ -117,10 +241,12 @@ describe("AutoReviewCoordinator", () => {
   });
   it("启动扫描继续穿越已结算空页并隔离损坏请求", async () => {
     const scan = vi.fn(({ cursor }: { cursor?: string }) => {
-      if (cursor === undefined) return Promise.resolve({ items: [], invalid: [], nextCursor: "next" });
+      if (cursor === undefined)
+        return Promise.resolve({ items: [], invalid: [], settled: [], nextCursor: "next" });
       return Promise.resolve({
         items: [item(ids.one)],
         invalid: [{ requestId: ids.invalid, tenantId: ids.tenant, reason: "invalid_settlement" as const }],
+        settled: [],
         nextCursor: null
       });
     });
@@ -159,6 +285,7 @@ describe("AutoReviewCoordinator", () => {
       Promise.resolve({
         items: [item(ids.one), item(ids.two)],
         invalid: [],
+        settled: [],
         nextCursor: null
       })
     );
@@ -233,7 +360,7 @@ describe("AutoReviewCoordinator", () => {
     });
     await Promise.resolve();
     expect(done).toBe(false);
-    pending.resolve({ items: [item(ids.one)], invalid: [], nextCursor: null });
+    pending.resolve({ items: [item(ids.one)], invalid: [], settled: [], nextCursor: null });
     await closing;
     expect(review).not.toHaveBeenCalled();
     expect(find).not.toHaveBeenCalled();
@@ -244,7 +371,7 @@ describe("AutoReviewCoordinator", () => {
     const scan = vi.fn(({ cursor }: { cursor?: string }) =>
       cursor === undefined
         ? firstPage.promise
-        : Promise.resolve({ items: [item(ids.one)], invalid: [], nextCursor: null })
+        : Promise.resolve({ items: [item(ids.one)], invalid: [], settled: [], nextCursor: null })
     );
     const find = vi.fn(() => Promise.resolve(null));
     let wakesBeforeReview = -1;
@@ -261,7 +388,7 @@ describe("AutoReviewCoordinator", () => {
       expect(scan).toHaveBeenCalledTimes(1);
     });
     for (let index = 0; index < 150; index += 1) coordinator.wake(createUuidV7());
-    firstPage.resolve({ items: [], invalid: [], nextCursor: "tail" });
+    firstPage.resolve({ items: [], invalid: [], settled: [], nextCursor: "tail" });
     await vi.waitFor(() => {
       expect(review.mock.calls.length).toBeGreaterThanOrEqual(1);
     });
@@ -277,6 +404,7 @@ describe("AutoReviewCoordinator", () => {
       Promise.resolve({
         items: retry ? [item(ids.one), item(ids.two)] : [],
         invalid: [],
+        settled: [],
         nextCursor: null
       })
     );
@@ -312,6 +440,7 @@ describe("AutoReviewCoordinator", () => {
       Promise.resolve({
         items: [item(ids.one), item(ids.two)],
         invalid: [],
+        settled: [],
         nextCursor: null
       })
     );
@@ -347,12 +476,13 @@ describe("AutoReviewCoordinator", () => {
       withScan: (fn) =>
         fn({
           listUnsettledAutoReviewRequests: () =>
-            Promise.resolve({ items: [item(ids.one)], invalid: [], nextCursor: null }),
+            Promise.resolve({ items: [item(ids.one)], invalid: [], settled: [], nextCursor: null }),
           findUnsettledAutoReviewRequest: () => Promise.resolve(null)
         }),
       close: () => Promise.reject(new Error("pool close failed"))
     };
     const coordinator = createAutoReviewCoordinator({
+      settlementSource,
       scanSource: source,
       reviewerService: { review },
       onDiagnostic: () => undefined

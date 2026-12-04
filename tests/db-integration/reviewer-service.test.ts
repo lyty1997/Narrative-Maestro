@@ -20,6 +20,7 @@ import {
   createDbClient,
   createIdempotentUnitOfWork,
   createPgTransactions,
+  createRuleService,
   createReviewerContextSource,
   createReviewerService,
   DomainError,
@@ -30,6 +31,7 @@ import {
 import type {
   ChapterService,
   AutoReviewScanSource,
+  AutoReviewSettlementSource,
   CommandContext,
   DbClient,
   GitContentStore,
@@ -42,7 +44,9 @@ import type {
   WithSystemTransaction,
   WithTenantTransaction
 } from "@narrative-maestro/core";
-import { ReviewReportSummarySchema, createUuidV7 } from "@narrative-maestro/shared";
+import { computeRequestHash } from "@narrative-maestro/core";
+import postgres from "postgres";
+import { ChapterResourceSchema, ReviewReportSummarySchema, createUuidV7 } from "@narrative-maestro/shared";
 import type { InternalReviewConclusion, LlmMessage, UUIDv7 } from "@narrative-maestro/shared";
 
 import {
@@ -125,6 +129,14 @@ let client: DbClient;
 let withTenantTransaction: WithTenantTransaction;
 let withSystemTransaction: WithSystemTransaction;
 
+const settlementSource: AutoReviewSettlementSource = {
+  reconcile: (item) =>
+    withTenantTransaction({ tenantId: item.tenantId, userId: item.userId }, (tx) =>
+      tx.eventStore.reconcileAutoReviewSettlement(item.requestId, item.generation)
+    ),
+  close: () => Promise.resolve()
+};
+
 function scanSourceFromTransaction(transaction: WithSystemTransaction): AutoReviewScanSource {
   return {
     withScan: (fn) => transaction((system) => fn(system.autoReviewScan)),
@@ -142,7 +154,7 @@ function scanOnlyRequest(requestId: string): AutoReviewScanSource {
           listUnsettledAutoReviewRequests: async () => {
             const found = await system.autoReviewScan.findUnsettledAutoReviewRequest(requestId);
             if (found?.kind !== "item") throw new Error("测试请求未被扫描到");
-            return { items: [found.item], invalid: [], nextCursor: null };
+            return { items: [found.item], invalid: [], settled: [], nextCursor: null };
           }
         }
       })
@@ -658,12 +670,15 @@ const unusedDecisionGit: GitContentStore & GitHistoryReader = {
   listCommits: () => Promise.reject(new Error("用户审核决策不应读取 Gitea 历史"))
 };
 
-function createDecisionService(): ChapterService {
-  const { withIdempotentUnitOfWork } = createIdempotentUnitOfWork({ withTenantTransaction });
+function createDecisionService(
+  gitContentStore: GitContentStore = unusedDecisionGit,
+  transaction: WithTenantTransaction = withTenantTransaction
+): ChapterService {
+  const { withIdempotentUnitOfWork } = createIdempotentUnitOfWork({ withTenantTransaction: transaction });
   return createChapterService({
-    withTenantTransaction,
+    withTenantTransaction: transaction,
     withIdempotentUnitOfWork,
-    gitContentStore: unusedDecisionGit,
+    gitContentStore,
     gitHistoryReader: unusedDecisionGit,
     contentSafetyService: createContentSafetyService([
       { term: "__reviewer_decision_flow_test_only__", severity: "critical", category: "test" }
@@ -681,6 +696,7 @@ function createHarness(
     FakeGatewayOptions & {
       withTransaction?: WithTenantTransaction;
       reviewerWithTransaction?: WithTenantTransaction;
+      multipleRequests?: boolean;
       quotaError?: DomainError;
       gitFiles?: readonly GitFileFixture[];
     }
@@ -712,8 +728,8 @@ function createHarness(
     },
     toChapterConflictCurrent,
     toReviewSnapshot: reviewReportRecordToSummary,
-    createTaskId: () => taskId,
-    createReportId: () => reportId,
+    createTaskId: options.multipleRequests ? createUuidV7 : () => taskId,
+    createReportId: options.multipleRequests ? createUuidV7 : () => reportId,
     createIssueId: createUuidV7
   });
   return { service, gateway, gitReads: git.reads, taskId, reportId };
@@ -732,6 +748,14 @@ function command(seed: Readonly<ReviewerSeed>, overrides: Record<string, unknown
 
 function requestContext() {
   return { requestId: createUuidV7(), traceId: createUuidV7(), startedAt: new Date() };
+}
+
+function reviewBarrier() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
 }
 
 function commandContext(key: string) {
@@ -759,7 +783,477 @@ async function evidence(seed: Readonly<ReviewerSeed>, taskId: UUIDv7, traceId?: 
   }));
 }
 
+function reviewHttpApp(seed: ReviewerSeed, outsider: ReviewerSeed, harness: ReviewerHarness) {
+  const unexpected = (): Promise<never> => Promise.reject(new Error("未预期调用"));
+  const app = new Hono<AppEnv>();
+  app.use("*", async (c, next) => {
+    c.set("tenantContext", c.req.header("x-fixture-tenant") === "other" ? outsider.ctx : seed.ctx);
+    c.set("requestContext", requestContext());
+    c.set("logger", rootLogger);
+    await next();
+  });
+  app.route(
+    "/chapters",
+    createChapterRoutes({
+      chapterService: createDecisionService(),
+      reviewerService: harness.service,
+      writerGenerationService: { startGeneration: unexpected, close: () => Promise.resolve() },
+      projectService: {
+        createProject: unexpected,
+        listProjects: unexpected,
+        getProject: unexpected,
+        patchProject: unexpected,
+        deleteProject: unexpected
+      },
+      ruleService: { createRule: unexpected, listRules: unexpected, patchRule: unexpected },
+      outlineService: createUnexpectedOutlineService()
+    })
+  );
+  app.onError(onError);
+  return app;
+}
+
 describe("ReviewerService textual 真 PG 纵切", () => {
+  it.each(["report", "failure"] as const)("%s 终态提交时移出扫描工作集", async (terminal) => {
+    const seed = await seedReviewer();
+    const harness = createHarness(terminal === "failure" ? { rawContent: "{invalid" } : {});
+    try {
+      expect(
+        await client.system`select request_id from auto_review_scan_workset where request_id=${seed.autoReviewRequestId}`
+      ).toHaveLength(1);
+      const review = harness.service.review(
+        seed.ctx,
+        requestContext(),
+        command(seed),
+        commandContext(seed.autoReviewRequestId)
+      );
+      if (terminal === "report") await expect(review).resolves.toMatchObject({ replayed: false });
+      else await expect(review).rejects.toMatchObject({ code: "llm.gateway_circuit_tripped" });
+      expect(
+        await client.system`select request_id from auto_review_scan_workset where request_id=${seed.autoReviewRequestId}`
+      ).toHaveLength(0);
+    } finally {
+      await harness.service.close();
+    }
+  });
+
+  it.each(["publish", "revert"] as const)("%s 最终事务提交前持有 Rule 锁", async (mode) => {
+    const seed = await seedReviewer();
+    const harness = createHarness();
+    try {
+      await harness.service.review(
+        seed.ctx,
+        requestContext(),
+        command(seed),
+        commandContext(seed.autoReviewRequestId)
+      );
+    } finally {
+      await harness.service.close();
+    }
+    const locked = reviewBarrier();
+    const release = reviewBarrier();
+    const transaction: WithTenantTransaction = (ctx, fn, options) =>
+      withTenantTransaction(
+        ctx,
+        (db) =>
+          fn({
+            ...db,
+            rules: {
+              listRules: db.rules.listRules.bind(db.rules),
+              findRuleById: db.rules.findRuleById.bind(db.rules),
+              insertRule: db.rules.insertRule.bind(db.rules),
+              updateRule: db.rules.updateRule.bind(db.rules),
+              lockRuleForReviewBasis: async (id) => {
+                const rule = await db.rules.lockRuleForReviewBasis(id);
+                locked.resolve();
+                await release.promise;
+                return rule;
+              }
+            }
+          }),
+        options
+      );
+    const chapters = createDecisionService(
+      {
+        getFile: (_repo, _path, ref) =>
+          Promise.resolve({ content: CURRENT_BODY, lastCommitSha: ref, blobSha: "b".repeat(40) }),
+        commitFile: () =>
+          Promise.resolve({ sha: "c".repeat(40), reused: false, previousContentLength: CURRENT_BODY.length })
+      },
+      transaction
+    );
+    const { withIdempotentUnitOfWork } = createIdempotentUnitOfWork({ withTenantTransaction });
+    const rules = createRuleService({
+      withTenantTransaction,
+      withIdempotentUnitOfWork,
+      toRuleSnapshot: (rule) => ({ id: rule.id, revision: rule.revision })
+    });
+    const detail = await chapters.getChapterDetail(seed.ctx, seed.chapterId);
+    await chapters.saveDraft(seed.ctx, {
+      chapterId: seed.chapterId,
+      expectedDraftRevision: detail.chapter.draftRevision,
+      draftContentTemp: "待发布的草稿",
+      draftSessionId: createUuidV7()
+    });
+    const before = await chapters.getChapterDetail(seed.ctx, seed.chapterId);
+    const operationType = mode === "publish" ? "chapter.publish" : "chapter.revert";
+    const opts = { operationType, idempotencyKey: `${operationType}:${createUuidV7()}` } as const;
+    const common = {
+      chapterId: seed.chapterId,
+      chapterRevision: before.chapter.revision,
+      commitMessage: "持锁校验",
+      submitForReview: false
+    };
+    const write =
+      mode === "publish"
+        ? chapters.publish(
+            seed.ctx,
+            requestContext(),
+            { ...common, draftRevision: before.chapter.draftRevision, baseGitRef: seed.gitRef },
+            opts
+          )
+        : chapters.revert(seed.ctx, requestContext(), { ...common, targetSha: seed.gitRef }, opts);
+    await locked.promise;
+    const patch = rules.patchRule(seed.ctx, requestContext(), {
+      ruleId: seed.ruleId,
+      revision: 1,
+      detailedOutline: "写入之后更新的细纲"
+    });
+    const observer = postgres(process.env["DATABASE_URL"] ?? "", { max: 1 });
+    try {
+      let blocked = false;
+      for (let attempt = 0; attempt < 100 && !blocked; attempt += 1) {
+        const rows = await observer<{ blocked: boolean }[]>`
+          select exists (
+            select 1 from pg_stat_activity waiter
+            join pg_stat_activity holder on holder.pid = any(pg_blocking_pids(waiter.pid))
+            where waiter.datname = current_database()
+              and waiter.wait_event_type = 'Lock'
+              and waiter.query like 'update "rules" set%'
+              and holder.query like '%from "rules"%for share%'
+          ) as blocked
+        `;
+        blocked = rows[0]?.blocked === true;
+        if (!blocked) await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      expect(blocked).toBe(true);
+    } finally {
+      release.resolve();
+      await observer.end();
+    }
+    expect(await write).toMatchObject({ replayed: false, result: { version: { gitRef: "c".repeat(40) } } });
+    expect(await patch).toMatchObject({ id: seed.ruleId, revision: 2 });
+  });
+
+  it.each([
+    ["publish", "created"],
+    ["publish", "reused"],
+    ["publish", "recovery"],
+    ["revert", "created"],
+    ["revert", "reused"],
+    ["revert", "recovery"]
+  ] as const)("%s %s 最终写入前 Rule 变更时必须拒绝跳过审核", async (mode, scenario) => {
+    const seed = await seedReviewer();
+    const harness = createHarness();
+    try {
+      await harness.service.review(
+        seed.ctx,
+        requestContext(),
+        command(seed),
+        commandContext(seed.autoReviewRequestId)
+      );
+    } finally {
+      await harness.service.close();
+    }
+
+    const { withIdempotentUnitOfWork } = createIdempotentUnitOfWork({ withTenantTransaction });
+    const rules = createRuleService({
+      withTenantTransaction,
+      withIdempotentUnitOfWork,
+      toRuleSnapshot: (rule) => ({ id: rule.id, revision: rule.revision })
+    });
+    await withTenantTransaction(seed.ctx, (db) =>
+      db.chapterVersions.insertVersion({
+        id: createUuidV7(),
+        tenantId: seed.ctx.tenantId,
+        projectId: seed.projectId,
+        chapterId: seed.chapterId,
+        gitRef: seed.gitRef,
+        source: "author",
+        createdByUserId: seed.ctx.userId
+      })
+    );
+
+    let commitCalls = 0;
+    const newSha = "c".repeat(40);
+    const chapters = createDecisionService({
+      getFile: (_repo, _path, ref) =>
+        Promise.resolve({ content: CURRENT_BODY, lastCommitSha: ref, blobSha: "b".repeat(40) }),
+      commitFile: async () => {
+        commitCalls += 1;
+        if (scenario === "recovery" && commitCalls === 1) throw new Error("提交后连接中断");
+        await rules.patchRule(seed.ctx, requestContext(), {
+          ruleId: seed.ruleId,
+          revision: 1,
+          detailedOutline: "并发更新后的细纲"
+        });
+        return {
+          sha: scenario === "reused" ? seed.gitRef : newSha,
+          reused: scenario !== "created",
+          previousContentLength: CURRENT_BODY.length
+        };
+      }
+    });
+    const detail = await chapters.getChapterDetail(seed.ctx, seed.chapterId);
+    await chapters.saveDraft(seed.ctx, {
+      chapterId: seed.chapterId,
+      expectedDraftRevision: detail.chapter.draftRevision,
+      draftContentTemp: "待发布的草稿",
+      draftSessionId: createUuidV7()
+    });
+    const before = await chapters.getChapterDetail(seed.ctx, seed.chapterId);
+    const operationType = mode === "publish" ? "chapter.publish" : "chapter.revert";
+    const opts = { operationType, idempotencyKey: `${operationType}:${createUuidV7()}` } as const;
+    const common = {
+      chapterId: seed.chapterId,
+      chapterRevision: before.chapter.revision,
+      commitMessage: "并发校验",
+      submitForReview: false
+    };
+    const write = () =>
+      mode === "publish"
+        ? chapters.publish(
+            seed.ctx,
+            requestContext(),
+            { ...common, draftRevision: before.chapter.draftRevision, baseGitRef: seed.gitRef },
+            opts
+          )
+        : chapters.revert(seed.ctx, requestContext(), { ...common, targetSha: seed.gitRef }, opts);
+    if (scenario === "recovery") await expect(write()).rejects.toMatchObject({ code: "gitea.unavailable" });
+    await expect(write()).rejects.toMatchObject({ code: "review.intent_requires_review" });
+    expect(await chapters.getChapterDetail(seed.ctx, seed.chapterId)).toEqual(before);
+    expect(
+      await withTenantTransaction(seed.ctx, (db) => db.chapterVersions.findByGitRef(seed.chapterId, newSha))
+    ).toBeNull();
+    expect(await write()).toMatchObject({
+      replayed: true,
+      responseBody: { error_code: "review.intent_requires_review" }
+    });
+  });
+
+  it.each(["publish", "revert"] as const)("%s 旧 wire 只读重放已结算原身份", async (mode) => {
+    const seed = await seedReviewer(),
+      harness = createHarness();
+    const app = reviewHttpApp(seed, seed, harness);
+    const scope = mode === "publish" ? "chapter.publish" : "chapter.revert";
+    const wire = {
+      chapter_revision: seed.chapterRevision - 1,
+      commit_message: "历史",
+      submit_for_review: true,
+      ...(mode === "publish" ? { draft_revision: 1, base_git_ref: seed.gitRef } : { target_sha: seed.gitRef })
+    };
+    const requestHash = computeRequestHash(scope, {
+      chapterId: seed.chapterId,
+      chapterRevision: wire.chapter_revision,
+      commitMessage: "历史",
+      submitForReview: true,
+      ...(mode === "publish" ? { draftRevision: 1, baseGitRef: seed.gitRef } : { targetSha: seed.gitRef })
+    });
+    const post = (key: string, body: unknown) =>
+      app.request(`/chapters/${seed.chapterId}/${mode}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "idempotency-key": key },
+        body: JSON.stringify(body)
+      });
+    try {
+      const unusedKey = scope + ":" + createUuidV7();
+      expect((await post(unusedKey, wire)).status).toBe(400);
+      expect(
+        await client.system`select id from idempotency_keys where idempotency_key=${unusedKey}`
+      ).toHaveLength(0);
+      for (const status of ["succeeded", "failed_final", "failed_retryable", "processing"] as const) {
+        const key = scope + ":" + createUuidV7();
+        const snapshot =
+          status === "succeeded"
+            ? { sha: seed.gitRef, chapter_id: seed.chapterId }
+            : { error_code: "chapter.edit_not_allowed", params: {} };
+        const responseStatus = status === "succeeded" ? 201 : 422;
+        await client.system`insert into idempotency_keys(id,tenant_id,user_id,operation_type,idempotency_key,request_hash,status,response_status,response_body,expires_at,created_at,updated_at)
+          values(${createUuidV7()},${seed.ctx.tenantId},${seed.ctx.userId},${scope},${key},${requestHash},${status},${responseStatus},${JSON.stringify(snapshot)}::jsonb,now(),'2000-01-01','2000-01-01')`;
+        const response = await post(key, wire);
+        if (status === "succeeded" || status === "failed_final") {
+          expect(response.status).toBe(responseStatus);
+          expect(await response.json()).toMatchObject(status === "succeeded" ? { data: snapshot } : snapshot);
+          expect((await post(key, { ...wire, commit_message: "不同" })).status).toBe(400);
+        } else expect(response.status).toBe(400);
+        expect(
+          (await client.system`select status from idempotency_keys where idempotency_key=${key}`)[0]?.[
+            "status"
+          ]
+        ).toBe(status);
+      }
+    } finally {
+      await harness.service.close();
+    }
+  });
+  it.each(["publish", "revert"] as const)("%s 不能改写在审版本，原请求仍能完成", async (mode) => {
+    const seed = await seedReviewer();
+    const { ctx, chapterId, gitRef } = seed;
+    const previousRef = "b".repeat(40);
+    const commitFile = vi.fn<GitContentStore["commitFile"]>((input) =>
+      Promise.resolve({
+        sha: input.content === CURRENT_BODY ? gitRef : "c".repeat(40),
+        reused: input.content === CURRENT_BODY,
+        previousContentLength: CURRENT_BODY.length
+      })
+    );
+    const chapters = createDecisionService({
+      getFile: (_repo, _path, ref) =>
+        Promise.resolve({
+          content: ref === previousRef ? "内容不同的旧稿" : CURRENT_BODY,
+          lastCommitSha: ref === "main" ? gitRef : ref,
+          blobSha: "a".repeat(40)
+        }),
+      commitFile
+    });
+    // 已审核的正文、同一 Rule 的历史报告及保留的 L2 草稿都通过正常服务参与重审。
+    await withTenantTransaction(ctx, async (db) => {
+      for (const sha of [previousRef, gitRef])
+        await db.chapterVersions.insertVersion({
+          id: createUuidV7(),
+          tenantId: ctx.tenantId,
+          projectId: seed.projectId,
+          chapterId,
+          gitRef: sha,
+          source: "author",
+          createdByUserId: ctx.userId
+        });
+    });
+    const prior = createHarness();
+    try {
+      await prior.service.review(
+        ctx,
+        requestContext(),
+        command(seed),
+        commandContext(seed.autoReviewRequestId)
+      );
+    } finally {
+      await prior.service.close();
+    }
+    const approvedText = await chapters.getChapterDetail(ctx, chapterId);
+    expect(approvedText.latestReview?.id).toBe(prior.reportId);
+    await chapters.saveDraft(ctx, {
+      chapterId,
+      expectedDraftRevision: approvedText.chapter.draftRevision,
+      draftContentTemp: "内容不同的草稿",
+      draftSessionId: createUuidV7()
+    });
+    const resubmit = await chapters.revert(
+      ctx,
+      requestContext(),
+      {
+        chapterId,
+        chapterRevision: approvedText.chapter.revision,
+        targetSha: gitRef,
+        commitMessage: "原文重审",
+        submitForReview: true,
+        reviewRuleId: seed.ruleId,
+        reviewRuleRevision: 1
+      },
+      { operationType: "chapter.revert", idempotencyKey: `chapter.revert:${createUuidV7()}` }
+    );
+    if (resubmit.replayed) throw new Error("重审应创建独立请求");
+    const before = await chapters.getChapterDetail(ctx, chapterId);
+    const requestId = before.autoReview?.request_id;
+    if (requestId === undefined) throw new Error("缺少原重审请求");
+    expect(requestId).not.toBe(seed.autoReviewRequestId);
+    const { revision, draftRevision } = before.chapter;
+    const operationType = mode === "publish" ? "chapter.publish" : "chapter.revert";
+    const opts = { operationType, idempotencyKey: `${operationType}:${createUuidV7()}` } as const;
+    const common = {
+      chapterId,
+      chapterRevision: revision,
+      commitMessage: "在审期间改稿",
+      submitForReview: false
+    };
+    const write = () =>
+      mode === "publish"
+        ? chapters.publish(ctx, requestContext(), { ...common, draftRevision, baseGitRef: gitRef }, opts)
+        : chapters.revert(ctx, requestContext(), { ...common, targetSha: previousRef }, opts);
+    const beforeCalls = commitFile.mock.calls.length;
+    const versions = () =>
+      withTenantTransaction(ctx, (db) => db.chapterVersions.listVersions(chapterId, { limit: 10 }));
+    const beforeVersions = await versions();
+    await expect(write()).rejects.toMatchObject({ code: "chapter.edit_not_allowed" });
+    expect(await write()).toMatchObject({
+      replayed: true,
+      responseStatus: 422,
+      responseBody: { error_code: "chapter.edit_not_allowed" }
+    });
+    expect(commitFile.mock.calls).toHaveLength(beforeCalls);
+    expect(await versions()).toEqual(beforeVersions);
+    expect(await chapters.getChapterDetail(ctx, chapterId)).toEqual(before);
+
+    const pending = createHarness();
+    try {
+      await pending.service.review(
+        ctx,
+        requestContext(),
+        command(seed, { autoReviewRequestId: requestId, chapterRevision: revision }),
+        commandContext(requestId)
+      );
+      const detail = await chapters.getChapterDetail(ctx, chapterId);
+      expect(detail.chapter.status).toBe("USER_REVIEW");
+      expect(detail.autoReview).toBeUndefined();
+      expect(detail.latestReview).toMatchObject({
+        id: pending.reportId,
+        reviewedChapterRevision: revision,
+        reviewedGitRef: gitRef
+      });
+      expect(pending.gateway.calls).toBe(1);
+    } finally {
+      await pending.service.close();
+    }
+  });
+
+  it.each(["publish", "revert"] as const)(
+    "%s 在审 409 的 current 可由 ChapterResource 解析并重放",
+    async (mode) => {
+      const seed = await seedReviewer();
+      const harness = createHarness();
+      const app = reviewHttpApp(seed, seed, harness);
+      const scope = `chapter.${mode}`;
+      const body = {
+        chapter_revision: seed.chapterRevision - 1,
+        commit_message: "冲突",
+        submit_for_review: true,
+        review_rule_id: seed.ruleId,
+        review_rule_revision: 1,
+        ...(mode === "publish"
+          ? { draft_revision: 1, base_git_ref: seed.gitRef }
+          : { target_sha: seed.gitRef })
+      };
+      try {
+        const currentKey = scope + ":" + createUuidV7();
+
+        for (let i = 0; i < 2; i++) {
+          const response = await app.request(`/chapters/${seed.chapterId}/${mode}`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "idempotency-key": currentKey },
+            body: JSON.stringify(body)
+          });
+          expect(response.status).toBe(409);
+          const conflict = (await response.json()) as { current: unknown };
+          expect(ChapterResourceSchema.parse(conflict.current)).toMatchObject({
+            status: "REVIEWING",
+            auto_review: { request_id: seed.autoReviewRequestId, status: "queued" }
+          });
+        }
+      } finally {
+        await harness.service.close();
+      }
+    }
+  );
   it("Rule 后续修改不改变已冻结的 prompt、任务与报告，审核链不读取 current Rule", async () => {
     const seed = await seedReviewer();
     const changed = await withTenantTransaction(seed.ctx, (db) =>
@@ -819,6 +1313,78 @@ describe("ReviewerService textual 真 PG 纵切", () => {
         }
       });
     } finally {
+      await harness.service.close();
+    }
+  });
+
+  it("协调器与 HTTP 不同请求共享执行位，等待期间不占 claim，已结算 HTTP 仍可重放", async () => {
+    const [a, b, done] = await Promise.all([seedReviewer(), seedReviewer(), seedReviewer()]);
+    const firstEntered = reviewBarrier();
+    const secondProbed = reviewBarrier();
+    const release = reviewBarrier();
+    let active = 0;
+    let peak = 0;
+    const harness = createHarness({
+      multipleRequests: true,
+      withTransaction: async (ctx, fn) => {
+        try {
+          return await withTenantTransaction(ctx, fn);
+        } finally {
+          if (ctx.tenantId === b.ctx.tenantId) secondProbed.resolve();
+        }
+      },
+      afterCall: async (call) => {
+        active++;
+        peak = Math.max(active, peak);
+        if (call === 2) {
+          firstEntered.resolve();
+          await release.promise;
+        }
+        active--;
+      }
+    });
+    const coordinator = createAutoReviewCoordinator({
+      settlementSource,
+      scanSource: scanOnlyRequest(a.autoReviewRequestId),
+      reviewerService: harness.service,
+      onDiagnostic: () => undefined
+    });
+    const app = reviewHttpApp(b, done, harness);
+    const post = (seed: ReviewerSeed, tenant = "") =>
+      app.request(`/chapters/${seed.chapterId}/review`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "idempotency-key": commandContext(seed.autoReviewRequestId).idempotencyKey,
+          "x-fixture-tenant": tenant
+        },
+        body: JSON.stringify({
+          auto_review_request_id: seed.autoReviewRequestId,
+          chapter_revision: seed.chapterRevision,
+          git_ref: seed.gitRef,
+          round: "textual"
+        })
+      });
+    let second;
+    try {
+      expect((await post(done, "other")).status).toBe(200);
+      coordinator.start();
+      await firstEntered.promise;
+      second = post(b);
+      await secondProbed.promise;
+      const rows =
+        await client.system`select status from idempotency_keys where tenant_id=${b.ctx.tenantId} and operation_type='chapter.review'`;
+      expect.soft(rows).toHaveLength(0);
+      expect((await post(done, "other")).status).toBe(200);
+      if (rows.length) await second;
+      release.resolve();
+      expect((await second).status).toBe(200);
+      expect(peak).toBe(1);
+      expect(harness.gateway.calls).toBe(3);
+    } finally {
+      release.resolve();
+      await second;
+      await coordinator.close();
       await harness.service.close();
     }
   });
@@ -908,18 +1474,20 @@ describe("ReviewerService textual 真 PG 纵切", () => {
               scans += 1;
               if (scans === 2) releaseScans();
               await scanBarrier;
-              return { items: [found.item], invalid: [], nextCursor: null };
+              return { items: [found.item], invalid: [], settled: [], nextCursor: null };
             }
           }
         })
       );
     const diagnostics: unknown[] = [];
     const a = createAutoReviewCoordinator({
+      settlementSource,
       scanSource: scanSourceFromTransaction(targeted),
       reviewerService: first.service,
       onDiagnostic: (event) => diagnostics.push(event)
     });
     const b = createAutoReviewCoordinator({
+      settlementSource,
       scanSource: scanSourceFromTransaction(targeted),
       reviewerService: second.service,
       onDiagnostic: (event) => diagnostics.push(event)
@@ -976,7 +1544,12 @@ describe("ReviewerService textual 真 PG 纵切", () => {
                   ? null
                   : await system.autoReviewScan.findUnsettledAutoReviewRequest(target);
               if (found?.kind === "invalid") throw new Error("测试 request 不应损坏");
-              return { items: found === null ? [] : [found.item], invalid: [], nextCursor: null };
+              return {
+                items: found === null ? [] : [found.item],
+                invalid: [],
+                settled: [],
+                nextCursor: null
+              };
             }
           }
         })
@@ -984,6 +1557,7 @@ describe("ReviewerService textual 真 PG 纵切", () => {
     const diagnostics: unknown[] = [];
     const first = createHarness();
     const running = createAutoReviewCoordinator({
+      settlementSource,
       scanSource: scanSourceFromTransaction(targeted),
       reviewerService: first.service,
       intervalMs: 50,
@@ -1018,6 +1592,7 @@ describe("ReviewerService textual 真 PG 纵切", () => {
     target = afterCrash.autoReviewRequestId;
     const restartedHarness = createHarness();
     const restarted = createAutoReviewCoordinator({
+      settlementSource,
       scanSource: scanSourceFromTransaction(targeted),
       reviewerService: restartedHarness.service,
       onDiagnostic: (event) => diagnostics.push(event)
@@ -1051,6 +1626,7 @@ describe("ReviewerService textual 真 PG 纵切", () => {
       const harness = createHarness();
       const diagnostics: unknown[] = [];
       const coordinator = createAutoReviewCoordinator({
+        settlementSource,
         scanSource: scanOnlyRequest(seed.autoReviewRequestId),
         reviewerService: harness.service,
         onDiagnostic: (event) => diagnostics.push(event)
@@ -1092,6 +1668,7 @@ describe("ReviewerService textual 真 PG 纵切", () => {
     });
     const diagnostics: unknown[] = [];
     const coordinator = createAutoReviewCoordinator({
+      settlementSource,
       scanSource: scanOnlyRequest(seed.autoReviewRequestId),
       reviewerService: harness.service,
       onDiagnostic: (event) => diagnostics.push(event)
@@ -1209,6 +1786,193 @@ describe("ReviewerService textual 真 PG 纵切", () => {
     }
   }, 40_000);
 
+  it("失败事实在重复派发首次读取后才提交，首次重放即返回原失败", async () => {
+    const seed = await seedReviewer();
+    let enter = (): void => undefined;
+    let release = (): void => undefined;
+    const gatewayEntered = new Promise<void>((resolve) => {
+      enter = resolve;
+    });
+    const pause = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const first = createHarness({
+      rawContent: "{invalid",
+      afterCall: () => {
+        enter();
+        return pause;
+      }
+    });
+    const args = [
+      seed.ctx,
+      requestContext(),
+      command(seed),
+      commandContext(seed.autoReviewRequestId)
+    ] as const;
+    const failure = first.service.review(...args).catch((e: unknown) => e);
+    let reads = 0;
+    const interleave: WithTenantTransaction = (ctx, fn, opts) =>
+      withTenantTransaction(
+        ctx,
+        (db) =>
+          fn({
+            ...db,
+            eventStore: {
+              append: db.eventStore.append.bind(db.eventStore),
+              list: db.eventStore.list.bind(db.eventStore),
+              findAutoReviewEventById: db.eventStore.findAutoReviewEventById.bind(db.eventStore),
+              reconcileAutoReviewSettlement: db.eventStore.reconcileAutoReviewSettlement.bind(db.eventStore),
+              async listAutoReviewSettlements(id) {
+                const rows = await db.eventStore.listAutoReviewSettlements(id);
+                if (++reads === 1) {
+                  expect(rows).toHaveLength(0);
+                  release();
+                  await failure;
+                }
+                return rows;
+              }
+            }
+          }),
+        opts
+      );
+    const second = createHarness({ withTransaction: interleave });
+    try {
+      await gatewayEntered;
+      const replay = await second.service.review(...args);
+      expect(replay).toMatchObject({
+        replayed: true,
+        responseStatus: 503,
+        responseBody: { error_code: "llm.gateway_circuit_tripped" }
+      });
+      expect(await failure).toMatchObject({ code: "llm.gateway_circuit_tripped" });
+      expect(reads).toBe(2);
+      expect(second.gateway.calls).toBe(0);
+    } finally {
+      release();
+      await Promise.all([first.service.close(), second.service.close()]);
+    }
+  });
+
+  it("关闭期间结算持续失败，排空实际任务且保留请求供重启认领", async () => {
+    const seed = await seedReviewer();
+    let down = true,
+      attempts = 0;
+    const inject: WithTenantTransaction = (ctx, fn, opts) =>
+      withTenantTransaction(
+        ctx,
+        (db) =>
+          fn({
+            ...db,
+            eventStore: {
+              list: db.eventStore.list.bind(db.eventStore),
+              findAutoReviewEventById: db.eventStore.findAutoReviewEventById.bind(db.eventStore),
+              reconcileAutoReviewSettlement: db.eventStore.reconcileAutoReviewSettlement.bind(db.eventStore),
+              listAutoReviewSettlements: db.eventStore.listAutoReviewSettlements.bind(db.eventStore),
+              append(event) {
+                if (down && event.kind === "review.auto_failed") {
+                  attempts++;
+                  return Promise.reject(new Error("pg unavailable"));
+                }
+                return db.eventStore.append(event);
+              }
+            }
+          }),
+        opts
+      );
+    const first = createHarness({ withTransaction: inject, rawContent: "{invalid" });
+    const args = [
+      seed.ctx,
+      requestContext(),
+      command(seed),
+      commandContext(seed.autoReviewRequestId)
+    ] as const;
+    const failed = first.service.review(...args).catch((e: unknown) => e);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await vi.waitFor(() => {
+        expect(attempts).toBeGreaterThan(0);
+      });
+      await Promise.race([
+        first.service.close(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error("关闭未能排空结算"));
+          }, 6000);
+        })
+      ]);
+      expect(await failed).toMatchObject({ code: "system.dependency_unavailable" });
+      const key = args[3].idempotencyKey;
+      expect(
+        (await client.system`select status from idempotency_keys where idempotency_key=${key}`)[0]?.["status"]
+      ).toBe("processing");
+      await client.system`update idempotency_keys set expires_at=now() where idempotency_key=${key}`;
+      const restarted = createHarness();
+      try {
+        expect((await restarted.service.review(...args)).replayed).toBe(false);
+      } finally {
+        await restarted.service.close();
+      }
+    } finally {
+      if (timer) clearTimeout(timer);
+      down = false;
+      await first.service.close();
+      await failed;
+    }
+  });
+
+  it("失败结算在 PG 行锁上等待时，关闭可在锁释放前收回实际任务", async () => {
+    const seed = await seedReviewer();
+    let entered!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const finishProvider = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const reviewer = createHarness({
+      rawContent: "{invalid",
+      afterCall: () => {
+        entered();
+        return finishProvider;
+      }
+    });
+    const key = commandContext(seed.autoReviewRequestId);
+    const result = reviewer.service
+      .review(seed.ctx, requestContext(), command(seed), key)
+      .catch((error: unknown) => error);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await started;
+      await client.system.begin(async (holder) => {
+        await holder`select id from idempotency_keys where idempotency_key=${key.idempotencyKey} for update`;
+        release();
+        await vi.waitFor(async () => {
+          const [blocked] = await holder`select exists(select from pg_stat_activity
+            where pg_backend_pid() = any(pg_blocking_pids(pid))) as waiting`;
+          expect(blocked?.["waiting"]).toBe(true);
+        });
+        await Promise.race([
+          reviewer.service.close(),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              reject(new Error("Reviewer 关闭仍依赖释放外部行锁"));
+            }, 8_000);
+          })
+        ]);
+        expect(await result).toMatchObject({ code: "system.dependency_unavailable" });
+        const [row] =
+          await holder`select status from idempotency_keys where idempotency_key=${key.idempotencyKey}`;
+        expect(row?.["status"]).toBe("processing");
+      });
+    } finally {
+      clearTimeout(timer);
+      release();
+      await reviewer.service.close();
+      await result;
+    }
+  });
+
   it("auto_failed 写入瞬时失败回滚 final CAS，重试后仅有一条终态且不重复 provider", async () => {
     const seed = await seedReviewer();
     let failuresInjected = 0;
@@ -1228,6 +1992,7 @@ describe("ReviewerService textual 真 PG 纵切", () => {
               },
               list: db.eventStore.list.bind(db.eventStore),
               findAutoReviewEventById: db.eventStore.findAutoReviewEventById.bind(db.eventStore),
+              reconcileAutoReviewSettlement: db.eventStore.reconcileAutoReviewSettlement.bind(db.eventStore),
               listAutoReviewSettlements: db.eventStore.listAutoReviewSettlements.bind(db.eventStore)
             }
           }),
@@ -1289,32 +2054,7 @@ describe("ReviewerService textual 真 PG 纵切", () => {
     const seed = await seedReviewer();
     const outsider = await seedReviewer();
     const harness = createHarness();
-    const unexpected = (): Promise<never> => Promise.reject(new Error("未预期调用"));
-    const app = new Hono<AppEnv>();
-    app.use("*", async (c, next) => {
-      c.set("tenantContext", c.req.header("x-fixture-tenant") === "other" ? outsider.ctx : seed.ctx);
-      c.set("requestContext", requestContext());
-      c.set("logger", rootLogger);
-      await next();
-    });
-    app.route(
-      "/chapters",
-      createChapterRoutes({
-        chapterService: createDecisionService(),
-        reviewerService: harness.service,
-        writerGenerationService: { startGeneration: unexpected, close: () => Promise.resolve() },
-        projectService: {
-          createProject: unexpected,
-          listProjects: unexpected,
-          getProject: unexpected,
-          patchProject: unexpected,
-          deleteProject: unexpected
-        },
-        ruleService: { createRule: unexpected, listRules: unexpected, patchRule: unexpected },
-        outlineService: createUnexpectedOutlineService()
-      })
-    );
-    app.onError(onError);
+    const app = reviewHttpApp(seed, outsider, harness);
     const url = `/chapters/${seed.chapterId}`;
     const body = JSON.stringify({
       auto_review_request_id: seed.autoReviewRequestId,
@@ -2614,6 +3354,9 @@ describe("ReviewerService textual 真 PG 纵切", () => {
                           : db.eventStore.append(input),
                       list: db.eventStore.list.bind(db.eventStore),
                       findAutoReviewEventById: db.eventStore.findAutoReviewEventById.bind(db.eventStore),
+                      reconcileAutoReviewSettlement: db.eventStore.reconcileAutoReviewSettlement.bind(
+                        db.eventStore
+                      ),
                       listAutoReviewSettlements: db.eventStore.listAutoReviewSettlements.bind(db.eventStore)
                     } satisfies TenantDb["eventStore"]
                   }
@@ -2621,6 +3364,9 @@ describe("ReviewerService textual 真 PG 纵切", () => {
               ...(failureTarget === "idempotency"
                 ? {
                     idempotency: {
+                      readLegacyVersionResponse: db.idempotency.readLegacyVersionResponse.bind(
+                        db.idempotency
+                      ),
                       hasOperation: db.idempotency.hasOperation.bind(db.idempotency),
                       begin: db.idempotency.begin.bind(db.idempotency),
                       markSucceeded: () => Promise.reject(new Error("injected success snapshot failure")),

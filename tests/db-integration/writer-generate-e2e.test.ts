@@ -358,9 +358,44 @@ describe.skipIf(!giteaConfigured)("#127 Track B mock API 真依赖 e2e", () => {
       })
     });
     expect(ruleResponse.status).toBe(201);
-    const rule = await readData(ruleResponse, RuleResourceSchema);
+    let rule = await readData(ruleResponse, RuleResourceSchema);
     expect(rule.volume_id).toBe(chapter.volume_id);
 
+    // 同一 HTTP 入口先验证合法大 Rule 的确定性拒绝，再恢复正常约束完成真实生成。
+    let large: Record<string, unknown> = { values: Array<number>(13_500).fill(0) };
+    for (let depth = 0; depth < 16; depth++) large = { layer: large };
+    const patchConstraints = async (value: Record<string, unknown>) => {
+      const patch = await app.request(`/api/v1/rules/${rule.id}`, {
+        method: "PATCH",
+        headers: {
+          cookie: session.cookie,
+          "content-type": "application/json",
+          "x-csrf-token": session.csrfToken
+        },
+        body: JSON.stringify({ revision: rule.revision, writing_constraints: value })
+      });
+      expect(patch.status).toBe(200);
+      return readData(patch, RuleResourceSchema);
+    };
+    rule = await patchConstraints(large);
+    const budgetHeaders = { ...writeHeaders(session, "chapter.generate"), accept: "text/event-stream" };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const rejected = await app.request(`/api/v1/chapters/${chapter.id}/generate`, {
+        method: "POST",
+        headers: budgetHeaders,
+        body: JSON.stringify({
+          chapter_revision: chapter.revision,
+          rule_id: rule.id,
+          rule_revision: rule.revision
+        })
+      });
+      expect(rejected.status).toBe(503);
+      expect(await rejected.json()).toMatchObject({
+        error_code: "llm.gateway_circuit_tripped",
+        params: { gateway_error_code: "llm.budget_exceeded", required_tokens: expect.any(Number) as unknown }
+      });
+    }
+    rule = await patchConstraints({ perspective: "third_person" });
     const writerTraceId = createUuidV7();
     const generateResponse = await app.request(`/api/v1/chapters/${chapter.id}/generate`, {
       method: "POST",

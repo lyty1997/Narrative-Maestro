@@ -16,9 +16,13 @@ import { z } from "zod";
 import type { TenantContext } from "../context.ts";
 import type { TenantDb } from "../db/transaction.ts";
 import { ReviewAutoRequestedV1Schema, ReviewOperationContextV2Schema } from "../domain/auto-review-events.ts";
-import type { ChapterRecord } from "../domain/records.ts";
+import type { ChapterRecord, IdempotencyRecord } from "../domain/records.ts";
 import { DomainError } from "../errors.ts";
-import { autoReviewIdempotencyKey, resolveAutoReviewRequest } from "./auto-review-request.ts";
+import {
+  autoReviewIdempotencyKey,
+  resolveAutoReviewRequest,
+  type ResolvedAutoReviewRequest
+} from "./auto-review-request.ts";
 import { canonicalJson } from "./json-semantics.ts";
 
 function projectionInvariant(): DomainError {
@@ -61,9 +65,28 @@ export async function readAutoReviewSummary(
     userId: requestContext.userId,
     idempotencyKey: key
   });
+  if (operation?.status === "failed_final" && resolved.settlement === null) {
+    // READ COMMITTED 下终态可能恰好在前一次事件查询后提交；复读同一 request 后再判定。
+    resolved = await resolve();
+  }
+  const summary = projectReviewingSummary(resolved, operation);
+  if (summary === null) throw projectionInvariant();
+  return summary;
+}
+
+export type ReviewProjectionOperation = Pick<
+  IdempotencyRecord,
+  "status" | "requestHash" | "operationContext" | "responseStatus" | "responseBody" | "errorCode"
+>;
+
+/** 只有可投影为当前 REVIEWING 摘要的证据组合才允许升级；调用方各自负责一致的读取边界。 */
+export function projectReviewingSummary(
+  resolved: Pick<ResolvedAutoReviewRequest, "requestId" | "requestHash" | "payload" | "settlement">,
+  operation: Readonly<ReviewProjectionOperation> | null
+): AutoReviewSummary | null {
   const base = { request_id: resolved.requestId, source: resolved.payload.source };
   if (operation === null) {
-    if (resolved.settlement !== null) throw projectionInvariant();
+    if (resolved.settlement !== null) return null;
     return AutoReviewSummarySchema.parse({ ...base, status: "queued" });
   }
   const context = ReviewOperationContextV2Schema.safeParse(operation.operationContext);
@@ -71,15 +94,11 @@ export async function readAutoReviewSummary(
     !context.success ||
     operation.requestHash !== resolved.requestHash ||
     context.data.auto_review_request_id.toLowerCase() !== resolved.requestId.toLowerCase() ||
-    context.data.chapter_id.toLowerCase() !== chapter.id.toLowerCase()
+    context.data.chapter_id.toLowerCase() !== resolved.payload.chapter_id.toLowerCase()
   )
-    throw projectionInvariant();
-  if (operation.status === "failed_final" && resolved.settlement === null) {
-    // READ COMMITTED 下终态可能恰好在前一次事件查询后提交；复读同一 request 后再判定。
-    resolved = await resolve();
-  }
+    return null;
   if (operation.status === "processing" || operation.status === "failed_retryable") {
-    if (resolved.settlement !== null) throw projectionInvariant();
+    if (resolved.settlement !== null) return null;
     return AutoReviewSummarySchema.parse({
       ...base,
       status: operation.status === "processing" ? "running" : "retrying",
@@ -99,7 +118,7 @@ export async function readAutoReviewSummary(
       canonicalJson(failure.data.params) !== canonicalJson(resolved.settlement.params) ||
       context.data.task_id.toLowerCase() !== resolved.settlement.taskId.toLowerCase()
     )
-      throw projectionInvariant();
+      return null;
     return AutoReviewSummarySchema.parse({
       ...base,
       status: "failed",
@@ -108,5 +127,5 @@ export async function readAutoReviewSummary(
       params: resolved.settlement.params
     });
   }
-  throw projectionInvariant();
+  return null;
 }

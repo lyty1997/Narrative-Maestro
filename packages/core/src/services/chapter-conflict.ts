@@ -11,7 +11,10 @@
  * 生成。mapper 抛错代表确定性的契约/序列化缺陷，必须作为 final 500 暴露，不能把一个缺失 current 的
  * 畸形 409 写进幂等记录。
  */
-import type { ConflictErrorCode } from "@narrative-maestro/shared";
+import type { AutoReviewSummary, ConflictErrorCode } from "@narrative-maestro/shared";
+import type { TenantContext } from "../context.ts";
+import type { TenantDb } from "../db/transaction.ts";
+import { readAutoReviewSummary } from "./auto-review-projection.ts";
 
 import type { ChapterRecord } from "../domain/records.ts";
 import { ConflictDomainError, DomainError } from "../errors.ts";
@@ -23,7 +26,8 @@ export type ChapterConflictErrorCode = Extract<
 
 export type ChapterConflictCurrentMapper = (
   code: ChapterConflictErrorCode,
-  chapter: Readonly<ChapterRecord>
+  chapter: Readonly<ChapterRecord>,
+  autoReview?: AutoReviewSummary
 ) => unknown;
 
 type ChapterConflictInput =
@@ -51,11 +55,12 @@ type ChapterConflictInput =
  */
 export function makeChapterConflictError(
   toCurrent: ChapterConflictCurrentMapper,
-  input: ChapterConflictInput
+  input: ChapterConflictInput,
+  autoReview?: AutoReviewSummary
 ): ConflictDomainError<ChapterConflictErrorCode> {
   let current: unknown;
   try {
-    current = toCurrent(input.code, input.chapter);
+    current = toCurrent(input.code, input.chapter, autoReview);
   } catch (cause) {
     throw new DomainError("system.unknown", {
       message: `章节冲突 current 映射失败：${input.code}`,
@@ -89,6 +94,24 @@ export function makeChapterConflictError(
         }
       });
   }
+}
+
+/** 在同一事务内冻结 revision 冲突所需的在审进度，避免详情和 409 的 DTO 漂移。 */
+export async function chapterRevisionConflict(
+  toCurrent: ChapterConflictCurrentMapper,
+  ctx: TenantContext,
+  tx: TenantDb,
+  chapter: Readonly<ChapterRecord>,
+  expectedRevision: number
+): Promise<ConflictDomainError<ChapterConflictErrorCode>> {
+  const current =
+    chapter.status === "REVIEWING" ? await tx.chapters.lockChapterForReviewDecision(chapter.id) : chapter;
+  if (current === null) throw new DomainError("chapter.not_found");
+  return makeChapterConflictError(
+    toCurrent,
+    { code: "chapter.revision_conflict", chapter: current, expectedRevision },
+    await readAutoReviewSummary(ctx, tx, current)
+  );
 }
 
 /** 条件 UPDATE 返回 null，但同事务重读后锁值仍全部匹配：这不是客户端冲突，而是实现不变量损坏。 */

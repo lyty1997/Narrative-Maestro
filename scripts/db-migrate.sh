@@ -84,6 +84,18 @@ for migration in packages/core/migrations/*.sql; do
     continue
   fi
   echo "▶ 应用迁移：$version"
+  if [[ "$version" == "0014_review_report_basis" || "$version" == "0017_review_upgrade_boundary" ]]; then
+    target_id="$(query_sql <<< "SELECT system_identifier::text || '/' || (SELECT oid FROM pg_database WHERE datname=current_database())::text FROM pg_control_system()")"
+    node --experimental-transform-types scripts/migrate-review-basis.mjs "$version" "$target_id"
+    applied_now=$((applied_now + 1))
+    continue
+  fi
+  if [[ "$version" == "0018_auto_review_workset" ]]; then
+    target_id="$(query_sql <<< "SELECT system_identifier::text || '/' || (SELECT oid FROM pg_database WHERE datname=current_database())::text FROM pg_control_system()")"
+    node --experimental-transform-types scripts/migrate-auto-review-workset.mjs "$target_id"
+    applied_now=$((applied_now + 1))
+    continue
+  fi
   # 外层事务把「迁移 DDL」与「写账本」绑成原子：任一失败整体回滚，杜绝「apply 成功却没记账」的账本漂移。
   # 迁移文件内部的 BEGIN 都是 DO $$ 块（PL/pgSQL），非 SQL 事务控制，可安全嵌在外层事务内。
   {

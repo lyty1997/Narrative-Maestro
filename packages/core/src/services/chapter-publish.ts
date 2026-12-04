@@ -14,13 +14,14 @@
 import { createUuidV7 } from "@narrative-maestro/shared";
 
 import type { CommandContext, ProjectId, RequestContext, TenantContext } from "../context.ts";
-import type { IdempotentOutcome } from "../db/transaction.ts";
+import type { IdempotentOutcome, TenantDb } from "../db/transaction.ts";
 import type { PublishChapterCommand } from "../domain/commands.ts";
 import type { ChapterRecord } from "../domain/records.ts";
 import { ContentSafetyDomainError, DomainError } from "../errors.ts";
 import {
   chapterWriteInvariant,
   makeChapterConflictError,
+  chapterRevisionConflict,
   type ChapterConflictCurrentMapper
 } from "./chapter-conflict.ts";
 import {
@@ -36,6 +37,7 @@ import {
   buildContentSafetyAudit,
   buildVersionTx2Handler,
   buildVersionUowOptions,
+  replayLegacyVersion,
   type ChapterWriteDeps,
   type PublishEffect,
   type VersionWritePlan
@@ -54,17 +56,15 @@ import type { UUIDv7 } from "@narrative-maestro/shared";
 
 // 三锁失配 → 对应 409 ConflictDomainError(final)；全中返 null。优先级：主行 revision > base git_ref > draft_revision。
 // 既用于钩子内预校验（commit 前拒、无孤儿），也用于 tx2 publishGitRef 返 null 时再读现状定错误码（§3.5-④）。
-function classifyPublishConflict(
+async function classifyPublishConflict(
+  ctx: TenantContext,
+  tx: TenantDb,
   toCurrent: ChapterConflictCurrentMapper,
   command: Readonly<PublishChapterCommand>,
   chapter: Readonly<ChapterRecord>
-): ReturnType<typeof makeChapterConflictError> | null {
+): Promise<ReturnType<typeof makeChapterConflictError> | null> {
   if (chapter.revision !== command.chapterRevision) {
-    return makeChapterConflictError(toCurrent, {
-      code: "chapter.revision_conflict",
-      chapter,
-      expectedRevision: command.chapterRevision
-    });
+    return chapterRevisionConflict(toCurrent, ctx, tx, chapter, command.chapterRevision);
   }
   if (chapter.gitRef !== command.baseGitRef) {
     return makeChapterConflictError(toCurrent, {
@@ -94,6 +94,12 @@ export async function publishChapter(
   // 版本行主键事务外预生成；成功 resource_id 由实际结果提取，无变化短路会记录既有 version.id。
   const versionId = createUuidV7();
   const requestHash = computeRequestHash(opts.operationType, command);
+  if (
+    command.submitForReview &&
+    command.reviewRuleId === undefined &&
+    command.reviewRuleRevision === undefined
+  )
+    return replayLegacyVersion(deps, ctx, opts, requestHash);
   // 每次 publish 调用独占的审计上下文；仅扫描命中时赋值，并由 UoW 的 failed_final 事务消费。
   let blockedProjectId: ProjectId | null = null;
   let wakeRequestId: UUIDv7 | undefined;
@@ -103,7 +109,13 @@ export async function publishChapter(
       // ① 读 + 预校验（只读短事务，§4.1 step1）：stale 客户端在此被 final 拒，commit 前拒、无 Gitea 孤儿。
       const read = await deps.withTenantTransaction(effectCtx, async (tx) => {
         const chapter = await requireVisibleChapter(tx, command.chapterId);
-        const conflict = classifyPublishConflict(deps.toChapterConflictCurrent, command, chapter);
+        const conflict = await classifyPublishConflict(
+          ctx,
+          tx,
+          deps.toChapterConflictCurrent,
+          command,
+          chapter
+        );
         if (conflict !== null) throw conflict;
         // submit_for_review 的状态前置也在 commit 前校验（§3.5-①）：非法迁移在此 final 拒，避免「commit 已落、
         // tx2 step4 才发现状态不可迁」产生 Gitea 孤儿。tx2 step4 用 publish 后现状再校一次（防御）。
@@ -129,6 +141,7 @@ export async function publishChapter(
           toRuleConflictCurrent: deps.toRuleConflictCurrent
         });
         return {
+          chapter: { id: chapter.id, status: chapter.status, gitRef: chapter.gitRef },
           projectId: chapter.projectId,
           gitRepoPath: project.gitRepoPath, // 权威取 projects.git_repo_path（不硬编码 repos/{id} 约定）
           content: chapter.draftContentTemp, // 回调内已判非空 → 收窄为 string 带出
@@ -148,6 +161,7 @@ export async function publishChapter(
       const filePath = buildChapterFilePath(read.chapterNumber);
       const contentHash = sha256Hex(read.content);
       const measure = await commitAndMeasureChange(deps.gitContentStore, {
+        chapter: read.chapter,
         gitRepoPath: read.gitRepoPath,
         filePath,
         content: read.content,
@@ -157,10 +171,8 @@ export async function publishChapter(
         failureMessage: "Gitea 提交 / 读取失败"
       });
       return {
-        sha: measure.sha,
-        reused: measure.reused,
+        ...measure,
         contentHash,
-        changeSize: measure.changeSize,
         projectId: read.projectId,
         reviewBasis: read.reviewBasis
       };
@@ -175,7 +187,13 @@ export async function publishChapter(
       });
       if (cleared === null) {
         const current = await requireVisibleChapter(tx, command.chapterId);
-        const conflict = classifyPublishConflict(deps.toChapterConflictCurrent, command, current);
+        const conflict = await classifyPublishConflict(
+          ctx,
+          tx,
+          deps.toChapterConflictCurrent,
+          command,
+          current
+        );
         if (conflict !== null) throw conflict;
         throw chapterWriteInvariant(
           "clearPublishedDraftIfCurrent 返回 null，但同事务重读后三把乐观锁仍全部匹配"
@@ -194,7 +212,13 @@ export async function publishChapter(
       });
       if (published === null) {
         const current = await requireVisibleChapter(tx, command.chapterId);
-        const conflict = classifyPublishConflict(deps.toChapterConflictCurrent, command, current);
+        const conflict = await classifyPublishConflict(
+          ctx,
+          tx,
+          deps.toChapterConflictCurrent,
+          command,
+          current
+        );
         if (conflict !== null) throw conflict;
         throw chapterWriteInvariant("publishGitRef 返回 null，但同事务重读后三把乐观锁仍全部匹配");
       }
@@ -202,14 +226,14 @@ export async function publishChapter(
     },
     versionSource: "author", // source=author（用户 publish）
     // step3 append chapter.published。
-    appendEvent: (tx, effect) =>
+    appendEvent: (tx, effect, chapterId) =>
       tx.eventStore.append({
         tenantId: ctx.tenantId,
         projectId: effect.projectId,
         kind: "chapter.published",
         actorType: "user",
         actorId: ctx.userId,
-        entityRef: { kind: "chapter", id: command.chapterId },
+        entityRef: { kind: "chapter", id: chapterId },
         gitRef: effect.sha,
         payload: {
           git_ref: effect.sha,

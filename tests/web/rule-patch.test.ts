@@ -7,6 +7,7 @@
  */
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { createElement } from "react";
+import { onlineManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RuleResource } from "@narrative-maestro/shared";
 
@@ -111,6 +112,29 @@ afterEach(async () => {
 });
 
 describe("Rule PATCH", () => {
+  it("离线时销毁控制器会取消已暂停的PATCH 对账查询", async () => {
+    const client = appClient();
+    const key = qk.rules(PROJECT, { chapter_number: 2, volume_id: VOLUME });
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    const owner = controller(client, { execute: () => Promise.reject(new TypeError("响应丢失")) });
+    owner.setForm({ ...rulePatchFormFromRule(resource()), detailed_outline: "修改" });
+    onlineManager.setOnline(false);
+    try {
+      const pending = owner.submit();
+      await vi.waitFor(() => {
+        expect(client.getQueryState(key)?.fetchStatus).toBe("paused");
+      });
+      owner.dispose();
+      await pending;
+      expect(client.getQueryState(key)?.fetchStatus).toBe("idle");
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      owner.dispose();
+      onlineManager.setOnline(true);
+    }
+  });
+
   it("按 dirty 生成 revision 或完整字段，保留其它 hook 和作者意图", () => {
     const base = snapshotRule(resource());
     const original = rulePatchFormFromRule(base);

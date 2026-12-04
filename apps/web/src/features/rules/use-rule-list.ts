@@ -9,6 +9,7 @@
 import { UuidSchema, type RuleResource } from "@narrative-maestro/shared";
 import {
   useInfiniteQuery,
+  type QueryClient,
   useQueryClient,
   type InfiniteData,
   type UseInfiniteQueryResult
@@ -16,7 +17,8 @@ import {
 import { useCallback, useEffect, useMemo, useRef } from "react";
 
 import { canonicalizeRuleListFilters, qk, type RuleQueryFilters } from "../../api/query-keys.ts";
-import { ApiClientContractError } from "../../api/client.ts";
+import { readWithQuerySignal } from "../../api/query-cache.ts";
+import { ApiClientContractError, ApiError } from "../../api/client.ts";
 import { CursorPageContractError } from "../../api/cursor-page.ts";
 import { createRuleListInfiniteQueryOptions } from "../../api/query-options.ts";
 import { isRetiredSessionQueryClient } from "../../api/session-query-client.ts";
@@ -30,6 +32,10 @@ export class RuleListProjectionError extends Error {
 
 export function isInvalidRuleListAuthority(error: unknown): boolean {
   return (
+    (error instanceof ApiError &&
+      (error.httpStatus === 401 ||
+        error.errorCode === "project.not_found" ||
+        error.errorCode === "request.invalid_cursor")) ||
     error instanceof ApiClientContractError ||
     error instanceof CursorPageContractError ||
     error instanceof RuleListIdentityError ||
@@ -92,6 +98,30 @@ export function projectAuthoritativeRules(
     expectedCursor = page.next_cursor;
   }
   return Object.freeze(rules);
+}
+
+/** 创建冲突和 PATCH 对账都要求重读唯一章节。离线暂停也归查询 owner 管理。 */
+export async function readFreshRuleChapter(
+  client: QueryClient,
+  scope: Readonly<RuleListScope> & { chapterNumber: number },
+  signal: AbortSignal
+): Promise<Readonly<RuleResource> | null> {
+  signal.throwIfAborted();
+  if (isRetiredSessionQueryClient(client)) throw new DOMException("Session 已轮换", "AbortError");
+  const filters = { chapter_number: scope.chapterNumber, volume_id: scope.volumeId };
+  const options = createRuleListInfiniteQueryOptions(scope.projectId, filters, fetchRuleListPage);
+  const exact = { queryKey: options.queryKey, exact: true };
+  await client.cancelQueries(exact);
+  signal.throwIfAborted();
+  await client.invalidateQueries({ ...exact, refetchType: "none" });
+  const data = await readWithQuerySignal(client, exact, signal, () =>
+    client.infiniteQuery({ ...options, staleTime: 0 })
+  );
+  if (isRetiredSessionQueryClient(client)) throw new DOMException("Session 已轮换", "AbortError");
+  const rows = projectAuthoritativeRules(data, scope);
+  if (rows.length > 1 || data.pages.some((page) => page.next_cursor !== null))
+    throw new RuleListProjectionError("唯一章节的 Rule 查询返回多行或额外页");
+  return rows[0] ?? null;
 }
 
 type RawRuleListQueryResult = UseInfiniteQueryResult<readonly Readonly<RuleResource>[]>;

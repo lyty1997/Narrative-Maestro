@@ -43,7 +43,7 @@ import type {
 } from "../domain/records.ts";
 import { ConflictDomainError, DomainError, IdempotencyFailureSnapshotError } from "../errors.ts";
 import type { ChapterConflictCurrentMapper } from "./chapter-conflict.ts";
-import { makeChapterConflictError } from "./chapter-conflict.ts";
+import { makeChapterConflictError, chapterRevisionConflict } from "./chapter-conflict.ts";
 import { buildChapterFilePath, buildCommitAuthor } from "./chapter-service-support.ts";
 import type {
   ChapterStreamLease,
@@ -51,7 +51,7 @@ import type {
   LeaseRenewalSupervisor
 } from "./chapter-stream-lease.ts";
 import type { AssembledContext, ContextOrchestrator } from "./context-orchestrator.ts";
-import { assertWriterRequiredBudget } from "./context-orchestrator.ts";
+import { assertWriterRequiredBudget, BudgetExceededError } from "./context-orchestrator.ts";
 import { appendAutoReviewRequest, wakeAutoReviewAfterCommit } from "./auto-review-trigger.ts";
 import type { AutoReviewWakeSink } from "./auto-review-trigger.ts";
 import { sha256Hex } from "./content-hash.ts";
@@ -105,9 +105,6 @@ const WriterStartEventPayloadV2Schema = WriterStartEventPayloadSchema.extend({
 });
 
 const WriterTaskEventPayloadSchema = z.object({ task_id: UuidSchema });
-const WriterStreamingMarkerSchema = WriterTaskEventPayloadSchema.extend({
-  to_draft_substate: z.literal("streaming")
-});
 const WriterTrailerHashSchema = z.string().regex(/^[0-9a-f]{64}$/);
 const WriterOutputPreparedPayloadSchema = z
   .object({
@@ -547,52 +544,60 @@ function writerTaskMatchesRecovery(
   );
 }
 
-function parseWriterTaskStart(
-  events: readonly EventStoreRecord[],
+function writerBudgetFailure(cause: unknown): unknown {
+  return cause instanceof BudgetExceededError
+    ? new DomainError("llm.gateway_circuit_tripped", {
+        idempotencyFinal: true,
+        params: {
+          gateway_error_code: cause.code,
+          input_budget_tokens: cause.inputBudgetTokens,
+          required_tokens: cause.requiredTokens
+        },
+        cause
+      })
+    : cause;
+}
+
+async function readWriterTaskStart(
+  tx: TenantDb,
+  chapterId: ChapterId,
   taskId: UUIDv7,
   userId: UUIDv7
-): WriterTaskStartEvidence | null {
-  let start: WriterTaskStartEvidence | null = null;
-  let legacyStart = false;
-  for (const event of events) {
-    if (event.kind !== "chapter.status_changed") continue;
-    const marker = WriterTaskEventPayloadSchema.safeParse(event.payload);
-    if (!marker.success || marker.data.task_id !== taskId) continue;
-    if (event.kindVersion === 1 && !WriterStreamingMarkerSchema.safeParse(event.payload).success) continue;
-    const parsed = WriterStartEventPayloadSchema.safeParse(event.payload);
-    if (!parsed.success) {
-      throw new DomainError("system.unknown", { message: "Writer 任务起点字段损坏" });
-    }
-    if (event.kindVersion === 1) {
-      legacyStart = true;
-      continue;
-    }
-    const v2 = WriterStartEventPayloadV2Schema.safeParse(event.payload);
-    if (
-      event.kindVersion !== 2 ||
-      !v2.success ||
-      start !== null ||
-      event.actorType !== "writer" ||
-      event.actorId !== userId ||
-      v2.data.review_basis.rule_id !== v2.data.rule_id ||
-      v2.data.review_basis.rule_revision !== v2.data.rule_revision
-    ) {
-      throw new DomainError("system.unknown", { message: "Writer 任务起点快照损坏或不唯一" });
-    }
-    start = {
-      taskId: v2.data.task_id,
-      requestChapterRevision: v2.data.request_chapter_revision,
-      ruleId: v2.data.rule_id,
-      ruleRevision: v2.data.rule_revision,
-      baseGitRef: v2.data.base_git_ref,
-      afterRevision: v2.data.after_revision,
-      reviewBasis: v2.data.review_basis
-    };
+): Promise<WriterTaskStartEvidence | null> {
+  const filter = {
+    entityRef: { kind: "chapter" as const, id: chapterId },
+    kind: "chapter.status_changed",
+    taskId
+  };
+  const starts = await tx.eventStore.list({ ...filter, kindVersion: 2, limit: 2 });
+  if (starts.length === 0) {
+    if ((await tx.eventStore.list({ ...filter, limit: 1 })).length > 0)
+      throw new DomainError("system.unknown", { message: "历史 Writer 任务缺少可证明的完整审核基线" });
+    return null;
   }
-  if (start === null && legacyStart) {
-    throw new DomainError("system.unknown", { message: "历史 Writer 任务缺少可证明的完整审核基线" });
-  }
-  return start;
+  const [event] = starts;
+  const parsed = WriterStartEventPayloadV2Schema.safeParse(event?.payload);
+  if (
+    !event ||
+    starts.length !== 1 ||
+    !parsed.success ||
+    parsed.data.task_id !== taskId ||
+    event.actorType !== "writer" ||
+    event.actorId !== userId ||
+    parsed.data.review_basis.rule_id.toLowerCase() !== parsed.data.rule_id.toLowerCase() ||
+    parsed.data.review_basis.rule_revision !== parsed.data.rule_revision
+  )
+    throw new DomainError("system.unknown", { message: "Writer 任务起点快照损坏或不唯一" });
+  const start = parsed.data;
+  return {
+    taskId: start.task_id,
+    requestChapterRevision: start.request_chapter_revision,
+    ruleId: start.rule_id.toLowerCase(),
+    ruleRevision: start.rule_revision,
+    baseGitRef: start.base_git_ref,
+    afterRevision: start.after_revision,
+    reviewBasis: start.review_basis
+  };
 }
 
 function latestWriterTaskId(events: readonly EventStoreRecord[]): UUIDv7 | null {
@@ -897,7 +902,7 @@ export function createWriterGenerationService(
           limit: 200
         });
         executionSignal.throwIfAborted();
-        const taskStart = isReclaim ? parseWriterTaskStart(events, taskId, ctx.userId) : null;
+        const taskStart = isReclaim ? await readWriterTaskStart(tx, chapter.id, taskId, ctx.userId) : null;
         const latestTaskId = latestWriterTaskId(events);
         const reclaimOwnsCurrentState =
           isReclaim &&
@@ -912,11 +917,13 @@ export function createWriterGenerationService(
           taskStart.ruleRevision === command.ruleRevision;
 
         if (chapter.revision !== command.chapterRevision && !reclaimOwnsCurrentState) {
-          throw makeChapterConflictError(deps.toChapterConflictCurrent, {
-            code: "chapter.revision_conflict",
+          throw await chapterRevisionConflict(
+            deps.toChapterConflictCurrent,
+            ctx,
+            tx,
             chapter,
-            expectedRevision: command.chapterRevision
-          });
+            command.chapterRevision
+          );
         }
         if (rule.revision !== command.ruleRevision && !reclaimOwnsCurrentState) {
           throw requireRuleConflictCurrent(deps.toRuleConflictCurrent, rule, command.ruleRevision);
@@ -985,6 +992,7 @@ export function createWriterGenerationService(
         const events = await tx.eventStore.list({
           entityRef: { kind: "chapter", id: command.chapterId },
           kind: "writer.output_prepared",
+          taskId: operation.task_id,
           limit: 200
         });
         const checkpoints = events.map((event) => {
@@ -1227,11 +1235,13 @@ export function createWriterGenerationService(
             throw new Error("Writer 收到非 writer Context source snapshot");
           }
           if (current.revision !== snapshot.chapterRevision) {
-            throw makeChapterConflictError(deps.toChapterConflictCurrent, {
-              code: "chapter.revision_conflict",
-              chapter: current,
-              expectedRevision: snapshot.chapterRevision
-            });
+            throw await chapterRevisionConflict(
+              deps.toChapterConflictCurrent,
+              ctx,
+              tx,
+              current,
+              snapshot.chapterRevision
+            );
           }
           if (current.gitRef !== snapshot.baseGitRef) {
             throw conflictForGit(current, snapshot.baseGitRef, current.gitRef);
@@ -1241,11 +1251,13 @@ export function createWriterGenerationService(
           }
         } else {
           if (current.revision !== resources.chapter.revision) {
-            throw makeChapterConflictError(deps.toChapterConflictCurrent, {
-              code: "chapter.revision_conflict",
-              chapter: current,
-              expectedRevision: resources.chapter.revision
-            });
+            throw await chapterRevisionConflict(
+              deps.toChapterConflictCurrent,
+              ctx,
+              tx,
+              current,
+              resources.chapter.revision
+            );
           }
           if (current.gitRef !== resources.chapter.gitRef) {
             throw conflictForGit(current, resources.chapter.gitRef, current.gitRef);
@@ -1299,11 +1311,13 @@ export function createWriterGenerationService(
             if (paused === null) {
               const latest = await tx.chapters.findChapterById(current.id);
               if (latest === null) throw new DomainError("chapter.not_found");
-              throw makeChapterConflictError(deps.toChapterConflictCurrent, {
-                code: "chapter.revision_conflict",
-                chapter: latest,
-                expectedRevision: current.revision
-              });
+              throw await chapterRevisionConflict(
+                deps.toChapterConflictCurrent,
+                ctx,
+                tx,
+                latest,
+                current.revision
+              );
             }
             await appendWriterStatusEvent(
               tx,
@@ -1345,11 +1359,13 @@ export function createWriterGenerationService(
           if (streaming === null) {
             const latest = await tx.chapters.findChapterById(current.id);
             if (latest === null) throw new DomainError("chapter.not_found");
-            throw makeChapterConflictError(deps.toChapterConflictCurrent, {
-              code: "chapter.revision_conflict",
-              chapter: latest,
-              expectedRevision: current.revision
-            });
+            throw await chapterRevisionConflict(
+              deps.toChapterConflictCurrent,
+              ctx,
+              tx,
+              latest,
+              current.revision
+            );
           }
           await appendWriterStatusEvent(
             tx,
@@ -1401,11 +1417,13 @@ export function createWriterGenerationService(
       expectedGitRef: state.expectedBaseGitRef
     });
     if (paused === null) {
-      throw makeChapterConflictError(deps.toChapterConflictCurrent, {
-        code: "chapter.revision_conflict",
-        chapter: current,
-        expectedRevision: state.streamingRevision
-      });
+      throw await chapterRevisionConflict(
+        deps.toChapterConflictCurrent,
+        ctx,
+        tx,
+        current,
+        state.streamingRevision
+      );
     }
     await appendWriterStatusEvent(
       tx,
@@ -1538,11 +1556,13 @@ export function createWriterGenerationService(
       if (latest.gitRef !== effect.expectedBaseGitRef) {
         throw conflictForGit(latest, effect.expectedBaseGitRef, latest.gitRef);
       }
-      throw makeChapterConflictError(deps.toChapterConflictCurrent, {
-        code: "chapter.revision_conflict",
-        chapter: latest,
-        expectedRevision: effect.streamingRevision
-      });
+      throw await chapterRevisionConflict(
+        deps.toChapterConflictCurrent,
+        ctx,
+        tx,
+        latest,
+        effect.streamingRevision
+      );
     }
     await appendWriterStatusEvent(
       tx,
@@ -1672,12 +1692,17 @@ export function createWriterGenerationService(
   };
 
   return {
-    async startGeneration(ctx, requestContext, command, commandContext, observer) {
+    async startGeneration(ctx, requestContext, wireCommand, commandContext, observer) {
       if (closed) throw new Error("WriterGenerationService 已关闭");
       if (commandContext.operationType !== "chapter.generate") {
         throw new DomainError("request.invalid_idempotency_key");
       }
 
+      const command = {
+        ...wireCommand,
+        chapterId: wireCommand.chapterId.toLowerCase(),
+        ruleId: wireCommand.ruleId.toLowerCase()
+      };
       const candidateTaskId = createTaskId();
       let wakeRequestId: UUIDv7 | undefined;
       const operationContext: ChapterGenerateOperationContextV1 = {
@@ -1685,7 +1710,7 @@ export function createWriterGenerationService(
         task_id: candidateTaskId,
         chapter_id: command.chapterId
       };
-      const requestHash = computeRequestHash(commandContext.operationType, command);
+      const requestHash = computeRequestHash(commandContext.operationType, wireCommand);
       const startup = createDeferred<StartupSignal>();
       const acknowledged = createDeferred<undefined>();
       const taskAbort = new AbortController();
@@ -1867,6 +1892,7 @@ export function createWriterGenerationService(
       const operation = (async (): Promise<void> => {
         let terminalToEmit: WriterTerminalOutcome | null = null;
         let preconnectError: unknown;
+        let httpReplay: Extract<StartupSignal, { kind: "http_replay" }> | undefined;
         try {
           const outcome = await deps.withIdempotentUnitOfWork<
             Extract<WriterTerminalOutcome, { completionStatus: "succeeded" }>,
@@ -1888,7 +1914,7 @@ export function createWriterGenerationService(
               onFinalFailure,
               externalEffect: async (effectCtx, persistedOperation) => {
                 activeTaskId = persistedOperation.task_id;
-                if (persistedOperation.chapter_id !== command.chapterId) {
+                if (persistedOperation.chapter_id.toLowerCase() !== command.chapterId) {
                   throw new Error("chapter.generate operation_context.chapter_id 与命令不匹配");
                 }
                 const isReclaim = persistedOperation.task_id !== candidateTaskId;
@@ -1983,7 +2009,11 @@ export function createWriterGenerationService(
                 let plan: WriterGatewayBudgetPlan | null = null;
                 if (resources.taskStart === null) {
                   plan = planWriterCall();
-                  assertWriterRequiredBudget(resources.rule, plan.inputBudgetTokens);
+                  try {
+                    assertWriterRequiredBudget(resources.rule, plan.inputBudgetTokens);
+                  } catch (cause) {
+                    throw writerBudgetFailure(cause);
+                  }
                 }
 
                 let currentFile: GetFileResult | null;
@@ -2085,7 +2115,7 @@ export function createWriterGenerationService(
                     if (taskAbort.signal.aborted) {
                       throwExecutionAuthorityFailure("preconnect", runtime.usageEventIds, cause);
                     }
-                    throw cause;
+                    throw writerBudgetFailure(cause);
                   }
                 }
 
@@ -2454,11 +2484,11 @@ export function createWriterGenerationService(
             if (outcome.responseStatus === 200) {
               terminalToEmit = deps.fromTerminalSnapshot(outcome.responseBody);
             } else if (!startup.settled()) {
-              startup.resolve({
+              httpReplay = {
                 kind: "http_replay",
                 responseStatus: outcome.responseStatus,
                 responseBody: outcome.responseBody
-              });
+              };
             } else {
               terminalToEmit = terminalFailure({
                 taskId: activeTaskId,
@@ -2530,6 +2560,10 @@ export function createWriterGenerationService(
         }
         await cleanupLease();
 
+        if (httpReplay !== undefined) {
+          startup.resolve(httpReplay);
+          return;
+        }
         if (preconnectError !== undefined) {
           startup.reject(preconnectError);
           return;

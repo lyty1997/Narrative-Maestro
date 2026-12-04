@@ -38,11 +38,8 @@ export interface ChapterPublishResult {
 
 // publish/revert 外部副作用钩子产出的共同字段（§4.1）：commit SHA + 幂等判据 + 写事件所需的派生量，透传给 tx2。
 // RevertEffect 在此基础上加 fromGitRef（见 chapter-version-write.ts）。runVersionWrite 的 tx2 骨架只依赖这些共同字段。
-export interface VersionEffect {
-  sha: string; // 始终指向本章节文件的 commit（新 commit 或复用的 last_commit_sha，D12）
-  reused: boolean; // true = content_hash 命中、未新建 commit（无变化 / 自愈复用）
+export interface VersionEffect extends CommitMeasure {
   contentHash: string; // sha256(正文)，写进 chapter.published / chapter.reverted 事件
-  changeSize: number | null; // 正文长度 − HEAD 正文长度；reused（无变化/自愈复用）→ null（HEAD 已是新正文，0 会谎报无变化，review #3）
   projectId: ProjectId; // insertVersion / event append 需要（从钩子读到的章节带出，免 tx2 再读）
   reviewBasis: FrozenReviewBasisV1 | null;
 }
@@ -153,18 +150,17 @@ export async function requireOwningProject(
 }
 
 // publish/revert 外部副作用钩子共用的「幂等提交 + 度量变化」（#41 抽出两处逐字重复的 commit 尾段）：
-// 只负责 commitFile 本身的错误包装（gitea.unavailable, retryable：副作用可能已发生，同 key 重试 content_hash 自愈 §3.3）。
-// **不包**调用方在 commit 之前各自做的 gitea 读（如 revert 取 targetSha 正文）——那些读的错误语义（final vs retryable）
-// 与 commit 不同，由调用方各自用 callGitea 包装，切勿混入本函数。
+// 在审版本只允许只读复用，普通版本的提交仍可按 content_hash 自愈（§3.3）。
 export interface CommitMeasure {
   readonly sha: string; // 始终指向本章节文件的 commit（新 commit 或复用 last_commit_sha）
-  readonly reused: boolean; // content_hash 命中未新建 commit
+  readonly versionAction: "created" | "reused" | "reuse_reviewing_version";
   readonly changeSize: number | null; // reused → null（见下方注释）
 }
 
 export async function commitAndMeasureChange(
   store: GitContentStore,
   args: {
+    readonly chapter: Pick<ChapterRecord, "id" | "status" | "gitRef">;
     readonly gitRepoPath: string;
     readonly filePath: string;
     readonly content: string; // 要提交的正文，同时是 change_size 的分子（publish=草稿正文，revert=目标版本正文）
@@ -176,6 +172,16 @@ export async function commitAndMeasureChange(
 ): Promise<CommitMeasure> {
   let commit: CommitFileResult;
   try {
+    if (args.chapter.status === "REVIEWING") {
+      // 在审请求绑定主 revision / git ref。只读证明目标是同一版本，避免检查后再 commitFile 的竞争窗口。
+      const head = await store.getFile(args.gitRepoPath, args.filePath, PUBLISH_BRANCH);
+      if (head?.lastCommitSha !== args.chapter.gitRef || head.content !== args.content) {
+        throw new DomainError("chapter.edit_not_allowed", {
+          params: { chapter_id: args.chapter.id, status: args.chapter.status }
+        });
+      }
+      return { sha: head.lastCommitSha, versionAction: "reuse_reviewing_version", changeSize: null };
+    }
     commit = await store.commitFile({
       gitRepoPath: args.gitRepoPath,
       filePath: args.filePath,
@@ -185,7 +191,7 @@ export async function commitAndMeasureChange(
       author: args.author
     });
   } catch (err) {
-    if (err instanceof DomainError) throw err; // 预校验 DomainError 已在读阶段抛出，此处仅防御
+    if (err instanceof DomainError) throw err;
     throw new DomainError("gitea.unavailable", {
       idempotencyFinal: false, // retryable：副作用「可能已发生」，同 key 重试 content_hash 自愈（§3.3）
       message: args.failureMessage,
@@ -198,7 +204,7 @@ export async function commitAndMeasureChange(
   const changeSize = args.content.length - (commit.previousContentLength ?? 0);
   return {
     sha: commit.sha,
-    reused: commit.reused,
+    versionAction: commit.reused ? "reused" : "created",
     // reused（content_hash 命中：无变化 / §3.5-③ 自愈复用）时 commit 前 HEAD 已等于新正文 →
     // previousContentLength == 新正文长度、changeSize 退化为 0，不反映真实 delta、会谎报「无变化」。
     // 真实 delta 在崩溃 commit 落地后已无法从 HEAD 复原，故诚实记 null（未知，code review #3），而非误导性的 0。

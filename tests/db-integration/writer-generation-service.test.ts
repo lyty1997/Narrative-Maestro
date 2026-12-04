@@ -4,7 +4,8 @@
  * 文件摘要：以真实 PostgreSQL 验证 Writer 生成编排、失败收敛、orphan 接管与严格恢复。
  */
 
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { RulePatchRequestSchema } from "@narrative-maestro/shared";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import {
   buildSystemDb,
@@ -950,13 +951,40 @@ describe("WriterGenerationService（真 PG）", () => {
 
   it("必需基线超预算时不调用 provider 或 Gitea，也不推进章节", async () => {
     const seed = await seedWriter();
-    const gateway = createFakeGateway(seed, { inputBudgetTokens: 1 });
+    const budget = 100_000;
+    let nested: Record<string, unknown> = { values: Array<number>(13_500).fill(0) };
+    for (let i = 0; i < 16; i++) nested = { layer: nested };
+    const write = RulePatchRequestSchema.parse({ revision: 1, writing_constraints: nested });
+    await client.system`update rules set writing_constraints=${JSON.stringify(write.writing_constraints)}::jsonb where id=${seed.ruleId}`;
+    const key = commandContext();
+    const gateway = createFakeGateway(seed, { inputBudgetTokens: budget });
     const harness = createHarness(seed, { gateway });
     await expect(
-      harness.service.startGeneration(seed.ctx, requestContext(), command(seed), commandContext(), {
+      harness.service.startGeneration(seed.ctx, requestContext(), command(seed), key, {
         onEvent: () => undefined
       })
-    ).rejects.toMatchObject({ code: "llm.budget_exceeded" });
+    ).rejects.toMatchObject({
+      code: "llm.gateway_circuit_tripped",
+      httpStatus: 503,
+      params: {
+        gateway_error_code: "llm.budget_exceeded",
+        input_budget_tokens: budget,
+        required_tokens: expect.any(Number) as unknown
+      }
+    });
+    const [stored] =
+      await client.system`select status,response_status,response_body from idempotency_keys where idempotency_key=${key.idempotencyKey}`;
+    expect(stored).toMatchObject({
+      status: "failed_final",
+      response_status: 503,
+      response_body: { params: { gateway_error_code: "llm.budget_exceeded" } }
+    });
+    const onEvent = vi.fn();
+    await expect(
+      harness.service.startGeneration(seed.ctx, requestContext(), command(seed), key, { onEvent })
+    ).resolves.toMatchObject({ kind: "http_replay", responseStatus: 503 });
+    await harness.service.close();
+    expect(onEvent).not.toHaveBeenCalled();
     expect(gateway.calls).toBe(0);
     expect(harness.git.readCalls).toBe(0);
     expect(harness.git.commitCalls).toBe(0);
@@ -2144,7 +2172,11 @@ describe("WriterGenerationService（真 PG）", () => {
     });
     const lease = createFakeLease();
     const harness = createHarness(seed, { git, lease });
-    const cmd = command(seed);
+    const cmd = {
+      ...command(seed),
+      chapterId: seed.chapterId.toUpperCase(),
+      ruleId: seed.ruleId.toUpperCase()
+    };
     const cmdCtx = commandContext();
     const firstEvents: WriterGenerationEvent[] = [];
     const first = await harness.service.startGeneration(seed.ctx, requestContext(), cmd, cmdCtx, {
@@ -2599,6 +2631,18 @@ describe("WriterGenerationService（真 PG）", () => {
       where tenant_id = ${seed.ctx.tenantId} and idempotency_key = ${cmdCtx.idempotencyKey}
     `;
     expect(afterConflict[0]?.status).toBe("failed_retryable");
+    await withTenantTransaction(seed.ctx, async (db) => {
+      for (let i = 0; i < 201; i++)
+        await db.eventStore.append({
+          tenantId: seed.ctx.tenantId,
+          projectId: seed.projectId,
+          entityRef: { kind: "chapter", id: seed.chapterId },
+          kind: "chapter.status_changed",
+          actorType: "writer",
+          actorId: seed.ctx.userId,
+          payload: { task_id: first.taskId, to_draft_substate: "paused" }
+        });
+    });
 
     const recovered = await harness.service.startGeneration(seed.ctx, requestContext(), cmd, cmdCtx, {
       onEvent: () => undefined

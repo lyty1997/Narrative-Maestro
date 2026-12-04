@@ -84,18 +84,7 @@ export function RulePatchFormView({
         <>
           <p>更新结果尚未确认；不会自动重发。</p>
           {state.current === null ? (
-            <>
-              <p role="alert">{presentApiError(state.readError).message}</p>
-              <button
-                type="button"
-                disabled={disabled}
-                onClick={() => {
-                  if (!disabled) void controller.checkAgain();
-                }}
-              >
-                重新读取
-              </button>
-            </>
+            <p role="alert">{presentApiError(state.readError).message}</p>
           ) : (
             <>
               <section aria-label="服务端对账结果">
@@ -118,6 +107,9 @@ export function RulePatchFormView({
               </button>
             </>
           )}
+          <button type="button" onClick={() => void controller.checkAgain()}>
+            重新读取
+          </button>
         </>
       ) : (
         <button type="submit" disabled={!editable || !valid}>

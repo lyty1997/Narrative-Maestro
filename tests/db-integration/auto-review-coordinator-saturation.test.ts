@@ -10,9 +10,16 @@ import { describe, expect, it, vi } from "vitest";
 import {
   createAutoReviewCoordinator,
   createAutoReviewScanPool,
+  createAutoReviewSettlementPool,
   createDbClient,
   loadDbPoolConfigFromEnv
 } from "@narrative-maestro/core";
+import { createUuidV7 } from "@narrative-maestro/shared";
+
+const unusedSettlementSource = {
+  reconcile: () => Promise.reject(new Error("不得进行租户写入")),
+  close: () => Promise.resolve()
+};
 
 async function faultProxy(databaseUrl: string) {
   const target = new URL(databaseUrl);
@@ -65,6 +72,9 @@ async function faultProxy(databaseUrl: string) {
     refuse: (value: boolean) => {
       refuse = value;
     },
+    disconnect: () => {
+      for (const socket of sockets) socket.destroy();
+    },
     close: () =>
       new Promise<void>((resolve) => {
         for (const socket of sockets) socket.destroy();
@@ -76,6 +86,193 @@ async function faultProxy(databaseUrl: string) {
 }
 
 describe("自动审核扫描池与故障恢复", () => {
+  it("旧终态清理等待饱和业务池时，关闭不等待无关事务", async () => {
+    const config = loadDbPoolConfigFromEnv(process.env);
+    const limited = await createDbClient({ ...config, maxConnections: 1 });
+    const source = createAutoReviewSettlementPool(config);
+    const settled = {
+      requestId: createUuidV7(),
+      tenantId: createUuidV7(),
+      userId: createUuidV7(),
+      generation: createUuidV7()
+    };
+    let started!: () => void;
+    const cleanupStarted = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const coordinator = createAutoReviewCoordinator({
+      scanSource: {
+        close: () => Promise.resolve(),
+        withScan: (fn) =>
+          fn({
+            listUnsettledAutoReviewRequests: () =>
+              Promise.resolve({ items: [], invalid: [], settled: [settled], nextCursor: null }),
+            findUnsettledAutoReviewRequest: () => Promise.resolve(null)
+          })
+      },
+      reviewerService: { review: () => Promise.reject(new Error("不得派发")) },
+      settlementSource: {
+        reconcile: (item) => {
+          started();
+          return source.reconcile(item);
+        },
+        close: () => source.close()
+      },
+      onDiagnostic: () => undefined
+    });
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let holderStarted!: () => void;
+    const holderReady = new Promise<void>((resolve) => {
+      holderStarted = resolve;
+    });
+    const holder = limited.app.begin(async () => {
+      holderStarted();
+      await blocked;
+    });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await holderReady;
+      coordinator.start();
+      await cleanupStarted;
+      await Promise.race([
+        coordinator.close(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error("关闭仍在等待被其他事务占用的业务连接"));
+          }, 1000);
+        })
+      ]);
+    } finally {
+      clearTimeout(timer);
+      release();
+      await holder;
+      await coordinator.close();
+      await limited.close();
+    }
+  });
+
+  it("旧终态复核连接网络静默时按截止销毁，并在下次复核重建", async () => {
+    const config = loadDbPoolConfigFromEnv(process.env);
+    const proxy = await faultProxy(config.appDatabaseUrl);
+    const source = createAutoReviewSettlementPool(
+      { ...config, appDatabaseUrl: proxy.databaseUrl },
+      { operationTimeoutMs: 250, shutdownTimeoutSec: 0.1 }
+    );
+    const candidate = {
+      requestId: createUuidV7(),
+      tenantId: createUuidV7(),
+      userId: createUuidV7(),
+      generation: createUuidV7()
+    };
+    try {
+      await expect(source.reconcile(candidate)).resolves.toBe(false);
+      proxy.drop(true);
+      await expect(source.reconcile(candidate)).rejects.toMatchObject({ reason: "deadline" });
+      proxy.drop(false);
+      await expect(source.reconcile(candidate)).resolves.toBe(false);
+    } finally {
+      await source.close();
+      await proxy.close();
+    }
+  });
+
+  it("旧终态复核连接中途断开后可以重连，不遗留事务回调", async () => {
+    const config = loadDbPoolConfigFromEnv(process.env);
+    const proxy = await faultProxy(config.appDatabaseUrl);
+    const source = createAutoReviewSettlementPool(
+      { ...config, appDatabaseUrl: proxy.databaseUrl },
+      { operationTimeoutMs: 1_000, shutdownTimeoutSec: 0.1 }
+    );
+    const candidate = {
+      requestId: createUuidV7(),
+      tenantId: createUuidV7(),
+      userId: createUuidV7(),
+      generation: createUuidV7()
+    };
+    try {
+      await expect(source.reconcile(candidate)).resolves.toBe(false);
+      proxy.drop(true);
+      const interrupted = source.reconcile(candidate).then(
+        () => null,
+        (error: unknown) => error
+      );
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 40);
+      });
+      proxy.disconnect();
+      proxy.drop(false);
+      expect(await interrupted).toMatchObject({ reason: "unavailable" });
+      await expect(source.reconcile(candidate)).resolves.toBe(false);
+    } finally {
+      await source.close();
+      await proxy.close();
+    }
+  });
+
+  it("关闭时网络静默的旧终态复核被回收且不再接单", async () => {
+    const config = loadDbPoolConfigFromEnv(process.env);
+    const proxy = await faultProxy(config.appDatabaseUrl);
+    const source = createAutoReviewSettlementPool(
+      { ...config, appDatabaseUrl: proxy.databaseUrl },
+      { operationTimeoutMs: 5_000, shutdownTimeoutSec: 0.1 }
+    );
+    const candidate = {
+      requestId: createUuidV7(),
+      tenantId: createUuidV7(),
+      userId: createUuidV7(),
+      generation: createUuidV7()
+    };
+    try {
+      await expect(source.reconcile(candidate)).resolves.toBe(false);
+      proxy.drop(true);
+      const result = source.reconcile(candidate).then(
+        () => null,
+        (error: unknown) => error
+      );
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 40);
+      });
+      const started = performance.now();
+      const closing = source.close();
+      await expect(source.reconcile(candidate)).rejects.toMatchObject({ reason: "closed" });
+      expect(source.close()).toBe(closing);
+      await closing;
+      expect(await result).toMatchObject({ reason: "closed" });
+      expect(performance.now() - started).toBeLessThan(1_000);
+    } finally {
+      await source.close();
+      await proxy.close();
+    }
+  });
+
+  it("终态复核每次在实际事务连接上拒绝失去 RLS 约束的角色", async () => {
+    const config = loadDbPoolConfigFromEnv(process.env);
+    const observer = postgres(process.env["DATABASE_URL"] ?? "", { max: 1 });
+    const source = createAutoReviewSettlementPool(config);
+    const candidate = {
+      requestId: createUuidV7(),
+      tenantId: createUuidV7(),
+      userId: createUuidV7(),
+      generation: createUuidV7()
+    };
+    try {
+      await expect(source.reconcile(candidate)).resolves.toBe(false);
+      await observer`alter role app_user bypassrls`;
+      await expect(source.reconcile(candidate)).rejects.toMatchObject({ reason: "role_invalid" });
+      await observer`alter role app_user nobypassrls`;
+      await expect(source.reconcile(candidate)).resolves.toBe(false);
+    } finally {
+      try {
+        await observer`alter role app_user nobypassrls`;
+      } finally {
+        await Promise.all([source.close(), observer.end()]);
+      }
+    }
+  });
+
   it.skipIf(process.env["NM_TEST_GLOBAL_CONNECTION_LIMIT"] !== "1")(
     "真实 PostgreSQL 全局非保留连接耗尽后拒绝扫描，释放连接后恢复",
     async () => {
@@ -125,40 +322,55 @@ describe("自动审核扫描池与故障恢复", () => {
     const config = loadDbPoolConfigFromEnv(process.env);
     const observer = await createDbClient(config);
     const limited = await createDbClient({ ...config, maxConnections: 1 });
+    const source = createAutoReviewScanPool(config);
+    let started!: () => void;
+    const scanStarted = new Promise<void>((resolve) => {
+      started = resolve;
+    });
     const coordinator = createAutoReviewCoordinator({
-      scanSource: createAutoReviewScanPool(config),
+      settlementSource: unusedSettlementSource,
+      scanSource: {
+        close: () => source.close(),
+        withScan: (callback) =>
+          source.withScan((repository) => {
+            started();
+            return callback(repository);
+          })
+      },
       reviewerService: { review: () => Promise.reject(new Error("不得派发")) },
       onDiagnostic: () => undefined
     });
+    let waiter: Promise<unknown> | undefined;
     try {
-      const rows = await limited.system<{ pid: number }[]>`select pg_backend_pid() as pid`;
-      const pid = rows[0]?.pid;
-      if (pid === undefined) throw new Error("缺少连接进程 ID");
-      const occupied = limited.system`select pg_sleep(1)`;
-      const occupiedResult = occupied.then(() => undefined);
-      await vi.waitFor(async () => {
-        const status = await observer.system<{ running: boolean }[]>`
-          select wait_event = 'PgSleep' as running from pg_stat_activity where pid = ${pid}
-        `;
-        expect(status[0]?.running).toBe(true);
+      const [backend] = await limited.system<{ pid: number }[]>`select pg_backend_pid() as pid`;
+      if (!backend) throw new Error("缺少连接进程 ID");
+      const pid = backend.pid;
+      await observer.system.begin(async (holder) => {
+        await holder`select pg_advisory_xact_lock(${pid}::bigint)`;
+        waiter = limited.system`select pg_advisory_xact_lock(${pid}::bigint)`.execute();
+        const blocked = async () => {
+          const [row] = await holder`select pg_backend_pid() = any(pg_blocking_pids(${pid})) as blocked`;
+          expect(row?.["blocked"]).toBe(true);
+        };
+        await vi.waitFor(blocked);
+        let watchdog: ReturnType<typeof setTimeout> | undefined;
+        try {
+          coordinator.start();
+          await Promise.race([
+            scanStarted.then(() => coordinator.close()),
+            new Promise<never>((_, reject) => {
+              watchdog = setTimeout(() => {
+                reject(new Error("独立扫描启动或关闭等待共享连接"));
+              }, 10_000);
+            })
+          ]);
+          await blocked();
+        } finally {
+          clearTimeout(watchdog);
+        }
       });
-      coordinator.start();
-      await new Promise<void>((resolve) => {
-        setTimeout(resolve, 40);
-      });
-      const closing = coordinator.close();
-      const closedQuickly = await Promise.race([
-        closing.then(() => true),
-        new Promise<boolean>((resolve) => {
-          setTimeout(() => {
-            resolve(false);
-          }, 200);
-        })
-      ]);
-      await occupiedResult;
-      await closing;
-      expect(closedQuickly).toBe(true);
     } finally {
+      await waiter;
       await coordinator.close();
       await Promise.all([limited.close(), observer.close()]);
     }

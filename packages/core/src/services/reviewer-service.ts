@@ -49,7 +49,7 @@ import {
   SnapshotSerializationError
 } from "../errors.ts";
 import type { IdempotencyBeginResult } from "../repositories/idempotency-repository.ts";
-import { makeChapterConflictError } from "./chapter-conflict.ts";
+import { chapterRevisionConflict } from "./chapter-conflict.ts";
 import type { ChapterConflictCurrentMapper } from "./chapter-conflict.ts";
 import type {
   AssembledContext,
@@ -77,6 +77,7 @@ const REVIEWER_TASK_LIFECYCLE_KINDS = [
 const REVIEWER_TASK_LIFECYCLE_CARDINALITY_PROBE_LIMIT = 3;
 const MAX_USAGE_EVENT_IDS = 64;
 const REVIEWER_GATEWAY_METERED_ATTEMPT_RESERVATION = 2;
+const REVIEWER_SETTLEMENT_SHUTDOWN_MS = 2_000;
 const REVIEWER_SETTLEMENT_RETRY_INITIAL_MS = 25;
 const REVIEWER_SETTLEMENT_RETRY_MAX_MS = 1_000;
 
@@ -408,20 +409,24 @@ async function readTaskLifecycle(
   return { started, completed, failed };
 }
 
-function validateChapterSnapshot(
+async function validateChapterSnapshot(
+  ctx: TenantContext,
+  tx: TenantDb,
   deps: Readonly<ReviewerServiceDeps>,
   chapter: ChapterRecord | null,
   command: Readonly<ReviewChapterCommand>
-): ChapterRecord {
+): Promise<ChapterRecord> {
   if (chapter?.deletedAt !== null) {
     throw new DomainError("chapter.not_found", { params: { chapter_id: command.chapterId } });
   }
   if (chapter.revision !== command.chapterRevision) {
-    throw makeChapterConflictError(deps.toChapterConflictCurrent, {
-      code: "chapter.revision_conflict",
+    throw await chapterRevisionConflict(
+      deps.toChapterConflictCurrent,
+      ctx,
+      tx,
       chapter,
-      expectedRevision: command.chapterRevision
-    });
+      command.chapterRevision
+    );
   }
   if (chapter.status !== "REVIEWING") {
     throw new DomainError("chapter.invalid_transition", {
@@ -1049,49 +1054,53 @@ async function settleFailure(
   readonly responseBody: unknown;
 } | null> {
   const failure = classifyFailure(originalError);
-  const transition = await deps.withTenantTransaction(settlement.ctx, async (tx) => {
-    const input = {
-      id: settlement.recordId,
-      responseStatus: failure.httpStatus,
-      responseBody: failure.responseBody,
-      errorCode: failure.errorCode
-    };
-    const result = failure.final
-      ? await tx.idempotency.markFailedFinal(input)
-      : await tx.idempotency.markFailedRetryable(input);
-    if (result.kind === "marked") {
-      await appendFailureEvidence(tx, deps, settlement, failure, originalError);
-      if (failure.final) {
-        if (settlement.projectId === undefined) {
-          throw new IdempotencyCommittedResultMismatchError(
-            "chapter.review",
-            settlement.taskId,
-            "missing_project_for_auto_failure"
-          );
+  const transition = await deps.withTenantTransaction(
+    settlement.ctx,
+    async (tx) => {
+      const input = {
+        id: settlement.recordId,
+        responseStatus: failure.httpStatus,
+        responseBody: failure.responseBody,
+        errorCode: failure.errorCode
+      };
+      const result = failure.final
+        ? await tx.idempotency.markFailedFinal(input)
+        : await tx.idempotency.markFailedRetryable(input);
+      if (result.kind === "marked") {
+        await appendFailureEvidence(tx, deps, settlement, failure, originalError);
+        if (failure.final) {
+          if (settlement.projectId === undefined) {
+            throw new IdempotencyCommittedResultMismatchError(
+              "chapter.review",
+              settlement.taskId,
+              "missing_project_for_auto_failure"
+            );
+          }
+          await tx.eventStore.append({
+            tenantId: settlement.ctx.tenantId,
+            projectId: settlement.projectId,
+            kind: "review.auto_failed",
+            kindVersion: 1,
+            actorType: "reviewer",
+            actorId: settlement.ctx.userId,
+            entityRef: { kind: "chapter", id: settlement.chapterId },
+            causeEventId: settlement.autoReviewRequestId,
+            gitRef: settlement.gitRef,
+            payload: {
+              auto_review_request_id: settlement.autoReviewRequestId,
+              task_id: settlement.taskId,
+              chapter_id: settlement.chapterId,
+              error_code: failure.errorCode,
+              params: failure.params
+            },
+            traceId: settlement.requestContext.traceId
+          });
         }
-        await tx.eventStore.append({
-          tenantId: settlement.ctx.tenantId,
-          projectId: settlement.projectId,
-          kind: "review.auto_failed",
-          kindVersion: 1,
-          actorType: "reviewer",
-          actorId: settlement.ctx.userId,
-          entityRef: { kind: "chapter", id: settlement.chapterId },
-          causeEventId: settlement.autoReviewRequestId,
-          gitRef: settlement.gitRef,
-          payload: {
-            auto_review_request_id: settlement.autoReviewRequestId,
-            task_id: settlement.taskId,
-            chapter_id: settlement.chapterId,
-            error_code: failure.errorCode,
-            params: failure.params
-          },
-          traceId: settlement.requestContext.traceId
-        });
       }
-    }
-    return result;
-  });
+      return result;
+    },
+    { statementTimeoutMs: REVIEWER_SETTLEMENT_SHUTDOWN_MS }
+  );
   if (transition.kind === "already_succeeded" || transition.kind === "already_failed_final") {
     return {
       replayed: true,
@@ -1106,7 +1115,8 @@ async function settleFailureUntilDurable(
   deps: Readonly<ReviewerServiceDeps>,
   settlement: Readonly<FailureSettlementContext>,
   originalError: unknown,
-  expiresAt: Date
+  expiresAt: Date,
+  shutdownDeadline: () => number
 ): ReturnType<typeof settleFailure> {
   const maximumElapsedMs = Math.max(0, expiresAt.getTime() - (deps.clock?.now() ?? new Date()).getTime());
   const startedAt = Date.now();
@@ -1129,29 +1139,37 @@ async function settleFailureUntilDurable(
         throw markError;
       }
       deps.onBackgroundError?.("reviewer.idempotency.mark_failure", markError);
-      const remainingMs = maximumElapsedMs - (Date.now() - startedAt);
-      if (remainingMs <= 0) {
+      const remaining = () => Math.min(startedAt + maximumElapsedMs, shutdownDeadline()) - Date.now();
+      const delay = Math.min(retryDelayMs, remaining());
+      if (delay > 0)
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, delay);
+        });
+      if (remaining() <= 0) {
         throw new DomainError("system.dependency_unavailable", {
           params: { dependency: "postgresql" },
           idempotencyFinal: false,
-          message: "Reviewer 失败终态在幂等窗口内未能持久化",
+          message: "Reviewer 失败终态在结算期限内未能持久化",
           cause: markError
         });
       }
-      await new Promise<void>((resolve) => {
-        setTimeout(resolve, Math.min(retryDelayMs, remainingMs));
-      });
+
       retryDelayMs = Math.min(retryDelayMs * 2, REVIEWER_SETTLEMENT_RETRY_MAX_MS);
     }
   }
 }
+
+/** 只查重放时遇到需要实际执行的 claim，回滚当前事务，等执行位空闲后重新取得它。 */
+class RequiresReviewerSlot extends Error {}
 
 export function createReviewerService(deps: Readonly<ReviewerServiceDeps>): ReviewerService {
   const createTaskId = deps.createTaskId ?? createUuidV7;
   const createReportId = deps.createReportId ?? createUuidV7;
   const createIssueId = deps.createIssueId ?? createUuidV7;
   const shutdown = new AbortController();
+  let settlementDeadline = Infinity;
   const activeOperations = new Set<Promise<void>>();
+  let executionTail: Promise<void> | undefined;
   let closePromise: Promise<void> | undefined;
 
   const track = <T>(operation: Promise<T>): Promise<T> => {
@@ -1171,7 +1189,8 @@ export function createReviewerService(deps: Readonly<ReviewerServiceDeps>): Revi
     ctx: TenantContext,
     requestContext: RequestContext,
     rawCommand: Readonly<ReviewChapterCommand>,
-    commandContext: Readonly<CommandContext>
+    commandContext: Readonly<CommandContext>,
+    replayOnly: boolean
   ): Promise<IdempotentOutcome<ReviewReportRecord>> => {
     if (commandContext.operationType !== "chapter.review") {
       throw new DomainError("request.validation_failed", { params: { field: "operation_type" } });
@@ -1186,14 +1205,16 @@ export function createReviewerService(deps: Readonly<ReviewerServiceDeps>): Revi
     const { begun, resolved, operation } = await deps.withTenantTransaction(ctx, async (tx) => {
       // 与成功事务使用相同锁顺序，使章节状态和 settlement 在读取期间不会跨越提交边界。
       await tx.chapters.lockChapterForReviewDecision(rawCommand.chapterId);
-      const resolved = await resolveAutoReviewRequest(ctx, tx, {
-        requestId: rawCommand.autoReviewRequestId,
-        chapterId: rawCommand.chapterId,
-        chapterRevision: rawCommand.chapterRevision,
-        gitRef: rawCommand.gitRef,
-        round: rawCommand.round,
-        idempotencyKey: commandContext.idempotencyKey
-      });
+      const resolve = () =>
+        resolveAutoReviewRequest(ctx, tx, {
+          requestId: rawCommand.autoReviewRequestId,
+          chapterId: rawCommand.chapterId,
+          chapterRevision: rawCommand.chapterRevision,
+          gitRef: rawCommand.gitRef,
+          round: rawCommand.round,
+          idempotencyKey: commandContext.idempotencyKey
+        });
+      let resolved = await resolve();
       const candidate: ReviewOperationContextV2 = {
         v: 2,
         auto_review_request_id: resolved.requestId,
@@ -1210,7 +1231,10 @@ export function createReviewerService(deps: Readonly<ReviewerServiceDeps>): Revi
         operationContext: candidate,
         expiresAt: new Date((deps.clock?.now() ?? new Date()).getTime() + REVIEWER_IDEMPOTENCY_TTL_MS)
       });
+      // 失败事务无需章节锁；begin 看见终态后复读同一请求，再判断证据是否缺失。
+      if (begun.kind === "replay_failure" && resolved.settlement === null) resolved = await resolve();
       await validateSettlementReplay(begun, resolved, tx, ctx);
+      if (replayOnly && begun.kind === "started") throw new RequiresReviewerSlot();
       const operation =
         begun.kind === "started" ? decodeOperationContext(begun.record.operationContext) : null;
       if (
@@ -1235,7 +1259,9 @@ export function createReviewerService(deps: Readonly<ReviewerServiceDeps>): Revi
     let gatewayCompletion: GatewayCompletionEvidence | undefined;
     try {
       const prepared = await deps.withTenantTransaction(ctx, async (tx) => {
-        const chapter = validateChapterSnapshot(
+        const chapter = await validateChapterSnapshot(
+          ctx,
+          tx,
           deps,
           await tx.chapters.findChapterById(command.chapterId),
           command
@@ -1421,7 +1447,9 @@ export function createReviewerService(deps: Readonly<ReviewerServiceDeps>): Revi
       shutdown.signal.throwIfAborted();
 
       const result = await deps.withTenantTransaction(ctx, async (tx) => {
-        const before = validateChapterSnapshot(
+        const before = await validateChapterSnapshot(
+          ctx,
+          tx,
           deps,
           await tx.chapters.findChapterById(command.chapterId),
           command
@@ -1433,7 +1461,13 @@ export function createReviewerService(deps: Readonly<ReviewerServiceDeps>): Revi
           expectedRevision: command.chapterRevision
         });
         if (after === null) {
-          validateChapterSnapshot(deps, await tx.chapters.findChapterById(command.chapterId), command);
+          await validateChapterSnapshot(
+            ctx,
+            tx,
+            deps,
+            await tx.chapters.findChapterById(command.chapterId),
+            command
+          );
           throw new IdempotencyCommittedResultMismatchError(
             commandContext.operationType,
             operation.task_id,
@@ -1570,19 +1604,44 @@ export function createReviewerService(deps: Readonly<ReviewerServiceDeps>): Revi
           ...(gatewayCompletion === undefined ? {} : { gatewayCompletion })
         },
         failure,
-        begun.record.expiresAt
+        begun.record.expiresAt,
+        () => settlementDeadline
       );
       if (settled !== null) return settled;
       throw surfaceFailure(failure);
     }
   };
 
+  const review: ReviewerService["review"] = async (ctx, requestContext, command, commandContext) => {
+    if (executionTail !== undefined) {
+      try {
+        return await execute(ctx, requestContext, command, commandContext, true);
+      } catch (error) {
+        if (!(error instanceof RequiresReviewerSlot)) throw error;
+      }
+    }
+    // 等待期间既不持有数据库连接，也不消耗幂等 claim 的有效期。所有入口共享此执行位。
+    const run = (executionTail ?? Promise.resolve()).then(() =>
+      execute(ctx, requestContext, command, commandContext, false)
+    );
+    const completion = run.then(
+      () => undefined,
+      () => undefined
+    );
+    executionTail = completion;
+    try {
+      return await run;
+    } finally {
+      if (executionTail === completion) executionTail = undefined;
+    }
+  };
   return {
     review(ctx, requestContext, command, commandContext) {
-      return track(execute(ctx, requestContext, command, commandContext));
+      return track(review(ctx, requestContext, command, commandContext));
     },
     close() {
       closePromise ??= (async () => {
+        settlementDeadline = Date.now() + REVIEWER_SETTLEMENT_SHUTDOWN_MS;
         shutdown.abort(new ReviewerServiceClosedError());
         await Promise.all(activeOperations);
       })();

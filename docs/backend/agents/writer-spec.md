@@ -138,7 +138,7 @@ Writer 相对于 Reviewer 的差异集中在**取材权重**上：同样一份�
 其它信息（如远期伏笔、世界规则全集、非在场人物）在预算紧张时优先让位。
 
 M1 的非空 `writing_constraints` 和 `hook_design`（含作者意图）与章节细纲同为必须输入；不得截断或丢弃其中任何部分。
-必须基线超出输入预算时，在 provider 和 Gitea 前以 `BudgetExceededError` 失败。卷目标与最近章节仍按装配规范裁剪。
+必需基线超出输入预算时，编排器抛出 `BudgetExceededError`。Writer 在调用 provider 或写入 Gitea 之前返回 HTTP 503 `llm.gateway_circuit_tripped`，在 `params` 给出 `gateway_error_code=llm.budget_exceeded`、`input_budget_tokens` 与 `required_tokens`。该结果写入 `failed_final`，同 key 重试重放原 HTTP 错误。卷目标与最近章节仍按装配规范裁剪。
 
 ### 4.3 上下文原则
 

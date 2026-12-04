@@ -157,9 +157,19 @@ describe("Outline delete controller", () => {
     const execute = vi
       .fn<NonNullable<OutlineDeleteDependencies["execute"]>>()
       .mockRejectedValueOnce(new TypeError("响应丢失"))
+      .mockRejectedValueOnce(
+        new ApiError({
+          errorCode: "auth.csrf_invalid",
+          params: {},
+          httpStatus: 403,
+          requestId: REQUEST,
+          traceId: TRACE
+        })
+      )
       .mockResolvedValueOnce({ deleted: true, outline_id: NODE, revision: 2 });
     const readTree = vi
       .fn()
+      .mockResolvedValueOnce(tree([leaf()]))
       .mockResolvedValueOnce(tree([leaf()]))
       .mockResolvedValueOnce(tree([]));
     const createKey = vi.fn(() => KEY);
@@ -168,10 +178,12 @@ describe("Outline delete controller", () => {
     expect(owner.getSnapshot()).toMatchObject({ kind: "settlement_pending", current: { id: NODE } });
     expect(execute).toHaveBeenCalledTimes(1);
     await owner.continueDelete();
+    expect(owner.getSnapshot()).toMatchObject({ kind: "settlement_pending", current: { id: NODE } });
+    await owner.continueDelete();
     expect(owner.getSnapshot()).toMatchObject({ kind: "succeeded", evidence: "response" });
-    expect(execute).toHaveBeenCalledTimes(2);
-    expect(execute.mock.calls[1]?.[2]).toBe(execute.mock.calls[0]?.[2]);
-    expect(execute.mock.calls[1]?.[3]).toMatchObject({ idempotencyKey: KEY, traceId: TRACE });
+    expect(execute).toHaveBeenCalledTimes(3);
+    expect(execute.mock.calls[2]?.[2]).toBe(execute.mock.calls[0]?.[2]);
+    expect(execute.mock.calls[2]?.[3]).toMatchObject({ idempotencyKey: KEY, traceId: TRACE });
     expect(createKey).toHaveBeenCalledTimes(1);
   });
 

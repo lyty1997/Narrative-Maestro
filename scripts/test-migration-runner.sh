@@ -132,7 +132,9 @@ for down in \
   packages/core/migrations/0009_review_reports.down.sql \
   packages/core/migrations/0010_review_reports_delete_guard.down.sql \
   packages/core/migrations/0012_outline_tree_order.down.sql \
-  packages/core/migrations/0013_rule_json_replay_boundary.down.sql; do
+  packages/core/migrations/0013_rule_json_replay_boundary.down.sql \
+  packages/core/migrations/0014_review_report_basis.down.sql \
+  packages/core/migrations/0018_auto_review_workset.down.sql; do
   psql_db "$ROUNDTRIP_DB" --single-transaction --file=- < "$down"
 done
 restored_review_function="$(
@@ -140,6 +142,45 @@ restored_review_function="$(
     "SELECT (to_regprocedure('public.prevent_review_report_fact_mutation()') IS NOT NULL)::text;"
 )"
 assert_equals "$restored_review_function" "false" "0010 empty down 不遗留恢复函数"
+
+echo "▶ 验证 0014 禁止抹除持久基线，允许在旧报告表上重复回退"
+basis_down=packages/core/migrations/0014_review_report_basis.down.sql
+psql_db "$ROUNDTRIP_DB" -c "CREATE TABLE review_reports(id uuid, reviewed_rule_id uuid);"
+# 写入事务等到 down 真正等待它的表锁才提交，固定检查与 DDL 之间的竞争窗口。
+psql_db "$ROUNDTRIP_DB" --single-transaction --file=- <<'SQL' &
+SET LOCAL statement_timeout = '10s';
+INSERT INTO review_reports VALUES (gen_random_uuid(), gen_random_uuid());
+DO $$ BEGIN
+  WHILE NOT EXISTS (SELECT FROM pg_locks WHERE relation='public.review_reports'::regclass
+                    AND NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))) LOOP
+    PERFORM pg_sleep(0.01);
+  END LOOP;
+END $$;
+SQL
+report_writer=$!
+wait_for_writer="SET LOCAL statement_timeout = '10s';
+  DO \$\$ BEGIN
+    WHILE NOT EXISTS (SELECT FROM pg_locks WHERE relation='public.review_reports'::regclass
+                      AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+                      AND mode='RowExclusiveLock' AND granted) LOOP
+      PERFORM pg_sleep(0.01);
+    END LOOP;
+  END \$\$;"
+if refusal="$(psql_db "$ROUNDTRIP_DB" --single-transaction -c "$wait_for_writer" --file=- < "$basis_down" 2>&1)"; then
+  echo "✗ 0014 down 未阻止删除持久基线" >&2
+  exit 1
+fi
+wait "$report_writer"
+assert_contains "$refusal" "cannot remove persisted review rule basis" "0014 非空基线"
+assert_equals "$(psql_db "$ROUNDTRIP_DB" -tAX -c 'SELECT count(reviewed_rule_id) FROM review_reports')" "1" "0014 回读并发提交的基线"
+psql_db "$ROUNDTRIP_DB" -c "TRUNCATE review_reports;"
+for attempt in 1 2; do
+  psql_db "$ROUNDTRIP_DB" --single-transaction --file=- < "$basis_down"
+  restored_trigger="$(psql_db "$ROUNDTRIP_DB" -tAX -c "SELECT count(*) FROM pg_trigger
+    WHERE tgrelid='public.review_reports'::regclass AND tgname='review_reports_facts_immutable'
+      AND tgtype=27 AND tgenabled='O';")"
+  assert_equals "$restored_trigger" "1" "0014 第 ${attempt} 次 down 恢复 UPDATE/DELETE 触发器"
+done
 
 echo "▶ 验证 0006 删除重复 Volume 索引、保留查询路径并可往返"
 psql_db "$ROUNDTRIP_DB" --single-transaction <<'SQL'

@@ -38,7 +38,7 @@ import {
   ProjectDeleteResponseSchema,
   ProjectListFiltersSchema,
   ProjectPatchRequestSchema,
-  RuleCreateRequestSchema,
+  RuleCreateWireSchema,
   RuleListFiltersSchema
 } from "@narrative-maestro/shared";
 
@@ -249,7 +249,7 @@ export function createProjectRoutes(deps: Readonly<BusinessRouteDeps>): Hono<App
     const ctx = c.get("tenantContext");
     const requestContext = c.get("requestContext");
     const projectId = requireUuidParam(c, "projectId", "project.not_found", "project_id");
-    const body = await parseJsonBody(c, RuleCreateRequestSchema);
+    const body = await parseJsonBody(c, RuleCreateWireSchema);
     const command: CreateRuleCommand = {
       projectId,
       chapterNumber: body.chapter_number,

@@ -654,11 +654,17 @@ describe("ChapterService 用户审核决策真 PG 纵切", () => {
                           : db.eventStore.append(event),
                       list: db.eventStore.list.bind(db.eventStore),
                       findAutoReviewEventById: db.eventStore.findAutoReviewEventById.bind(db.eventStore),
+                      reconcileAutoReviewSettlement: db.eventStore.reconcileAutoReviewSettlement.bind(
+                        db.eventStore
+                      ),
                       listAutoReviewSettlements: db.eventStore.listAutoReviewSettlements.bind(db.eventStore)
                     }
                   }
                 : {
                     idempotency: {
+                      readLegacyVersionResponse: db.idempotency.readLegacyVersionResponse.bind(
+                        db.idempotency
+                      ),
                       hasOperation: db.idempotency.hasOperation.bind(db.idempotency),
                       begin: db.idempotency.begin.bind(db.idempotency),
                       markSucceeded: () => Promise.reject(new Error("injected success terminal failure")),

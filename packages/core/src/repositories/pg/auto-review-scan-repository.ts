@@ -4,21 +4,22 @@
  * 文件摘要：按微秒精度 keyset 扫描未结算的自动审核 durable request。
  */
 
-import { and, asc, eq, inArray, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
 
 import type { PageQuery } from "../../context.ts";
-import { eventStore } from "../../db/schema.ts";
+import { autoReviewScanWorkset, eventStore, projects } from "../../db/schema.ts";
 import type { DbTransaction } from "../../db/transaction.ts";
-import { ReviewAutoRequestedV1Schema } from "../../domain/auto-review-events.ts";
-import { classifyReviewSettlement } from "../../domain/auto-review-settlement.ts";
+import { classifyAutoReviewFacts } from "../../domain/auto-review-settlement.ts";
 import type { ReviewSettlementEvent } from "../../domain/auto-review-settlement.ts";
 import type {
   AutoReviewScanPage,
   AutoReviewScanRepository,
   AutoReviewWorkItem,
-  InvalidAutoReviewScanItem
+  InvalidAutoReviewScanItem,
+  SettledAutoReviewScanItem
 } from "../auto-review-scan-repository.ts";
+import { autoReviewEventFields as eventFields } from "./auto-review-event-fields.ts";
 import { decodeAndParseCursor, encodeCursor, PostgresTimestamptzCursorSchema, toPage } from "./cursor.ts";
 
 const ScanCursorSchema = z
@@ -46,71 +47,124 @@ export class PgAutoReviewScanRepository implements AutoReviewScanRepository {
       throw new RangeError("自动审核扫描 limit 必须为 1..100 的整数");
     const cursor =
       input.cursor === undefined ? undefined : decodeAndParseCursor(input.cursor, ScanCursorSchema);
-    const rows = await this.tx
+    // 先限制候选，再连接事件表。否则优化器可能先扫描全部历史事件，抵消工作集索引的作用。
+    const candidates = this.tx
       .select({
-        requestId: eventStore.eventId,
-        tenantId: eventStore.tenantId,
-        projectId: eventStore.projectId,
-        kindVersion: eventStore.kindVersion,
-        actorType: eventStore.actorType,
-        actorId: eventStore.actorId,
-        streamId: eventStore.streamId,
-        streamRevision: eventStore.streamRevision,
-        entityRef: eventStore.entityRef,
-        gitRef: eventStore.gitRef,
-        causeEventId: eventStore.causeEventId,
-        payload: eventStore.payload,
-        // JS Date 会截断 PG 微秒；游标必须使用数据库原始精度，否则相邻 request 会漏页。
-        cursorTime: sql<string>`to_char(${eventStore.createdAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`
+        requestId: autoReviewScanWorkset.requestId,
+        tenantId: autoReviewScanWorkset.tenantId,
+        createdAt: autoReviewScanWorkset.createdAt,
+        generation: autoReviewScanWorkset.generation,
+        cursorTime:
+          sql<string>`to_char(${autoReviewScanWorkset.createdAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`.as(
+            "cursor_time"
+          )
       })
-      .from(eventStore)
+      .from(autoReviewScanWorkset)
       .where(
         and(
-          eq(eventStore.kind, "review.auto_requested"),
-          requestId === undefined ? undefined : eq(eventStore.eventId, requestId),
+          requestId === undefined ? undefined : eq(autoReviewScanWorkset.requestId, requestId),
           cursor === undefined
             ? undefined
-            : sql`(${eventStore.createdAt}, ${eventStore.eventId}) > (${cursor.created_at}::timestamptz, ${cursor.event_id}::uuid)`
+            : sql`(${autoReviewScanWorkset.createdAt}, ${autoReviewScanWorkset.requestId}) > (${cursor.created_at}::timestamptz, ${cursor.event_id}::uuid)`
         )
       )
-      .orderBy(asc(eventStore.createdAt), asc(eventStore.eventId))
-      .limit(input.limit + 1);
+      .orderBy(asc(autoReviewScanWorkset.createdAt), asc(autoReviewScanWorkset.requestId))
+      .limit(input.limit + 1)
+      .as("candidates");
+    const rows = await this.tx
+      .select({
+        ...eventFields,
+        generation: candidates.generation,
+        ownerProjectId: projects.id,
+        projectDeletedAt: projects.deletedAt,
+        // JS Date 会截断 PG 微秒；游标必须使用数据库原始精度，否则相邻 request 会漏页。
+        cursorTime: candidates.cursorTime
+      })
+      .from(candidates)
+      .innerJoin(
+        eventStore,
+        and(eq(eventStore.eventId, candidates.requestId), eq(eventStore.tenantId, candidates.tenantId))
+      )
+      .leftJoin(
+        projects,
+        and(eq(projects.id, eventStore.projectId), eq(projects.tenantId, eventStore.tenantId))
+      )
+      .orderBy(asc(candidates.createdAt), asc(candidates.requestId));
     // 对原始行先分页：即使 lookahead 损坏，也不能阻断当前页或使 cursor 跳过它。
     const page = toPage(rows, input.limit, (row) =>
-      encodeCursor({ v: 1, created_at: row.cursorTime, event_id: row.requestId })
+      encodeCursor({ v: 1, created_at: row.cursorTime, event_id: row.eventId })
     );
     const items: AutoReviewWorkItem[] = [];
     const invalid: InvalidAutoReviewScanItem[] = [];
+    const settled: SettledAutoReviewScanItem[] = [];
     // 单页批量读取可能的结算，再复用 resolver 的完整事实校验；不能仅凭 kind/cause 排除损坏请求。
-    const candidateIdentities = page.items.map((row) =>
-      and(eq(eventStore.tenantId, row.tenantId), eq(eventStore.causeEventId, row.requestId))
+    const candidateIdentities = page.items.map((row) => sql`(${row.tenantId}::uuid, ${row.eventId}::uuid)`);
+    const causeIdentities = page.items.flatMap((row) =>
+      row.causeEventId === null ? [] : [sql`(${row.tenantId}::uuid, ${row.causeEventId}::uuid)`]
     );
+    const causeLookup = this.tx
+      .select(eventFields)
+      .from(eventStore)
+      .where(
+        and(eq(eventStore.tenantId, sql`identities.tenant_id`), eq(eventStore.eventId, sql`identities.id`))
+      )
+      .limit(1)
+      .as("cause");
+    const causes =
+      causeIdentities.length === 0
+        ? []
+        : await this.tx
+            .select({
+              eventId: causeLookup.eventId,
+              tenantId: causeLookup.tenantId,
+              projectId: causeLookup.projectId,
+              streamId: causeLookup.streamId,
+              streamRevision: causeLookup.streamRevision,
+              kind: causeLookup.kind,
+              kindVersion: causeLookup.kindVersion,
+              actorType: causeLookup.actorType,
+              actorId: causeLookup.actorId,
+              entityRef: causeLookup.entityRef,
+              payload: causeLookup.payload,
+              causeEventId: causeLookup.causeEventId,
+              gitRef: causeLookup.gitRef
+            })
+            .from(sql`(values ${sql.join(causeIdentities, sql`, `)}) as identities(tenant_id, id)`)
+            .innerJoinLateral(causeLookup, sql`true`);
+    const byCause = new Map(causes.map((cause) => [cause.eventId, cause]));
+    const settlementLookup = this.tx
+      .select(eventFields)
+      .from(eventStore)
+      .where(
+        and(
+          eq(eventStore.tenantId, sql`identities.tenant_id`),
+          eq(eventStore.causeEventId, sql`identities.id`),
+          inArray(eventStore.kind, ["review.report_created", "review.auto_failed"])
+        )
+      )
+      .limit(2)
+      .as("settlement");
     const settlements =
       candidateIdentities.length === 0
         ? []
         : await this.tx
             .select({
-              eventId: eventStore.eventId,
-              tenantId: eventStore.tenantId,
-              projectId: eventStore.projectId,
-              streamId: eventStore.streamId,
-              streamRevision: eventStore.streamRevision,
-              kind: eventStore.kind,
-              kindVersion: eventStore.kindVersion,
-              actorType: eventStore.actorType,
-              actorId: eventStore.actorId,
-              entityRef: eventStore.entityRef,
-              payload: eventStore.payload,
-              causeEventId: eventStore.causeEventId,
-              gitRef: eventStore.gitRef
+              eventId: settlementLookup.eventId,
+              tenantId: settlementLookup.tenantId,
+              projectId: settlementLookup.projectId,
+              streamId: settlementLookup.streamId,
+              streamRevision: settlementLookup.streamRevision,
+              kind: settlementLookup.kind,
+              kindVersion: settlementLookup.kindVersion,
+              actorType: settlementLookup.actorType,
+              actorId: settlementLookup.actorId,
+              entityRef: settlementLookup.entityRef,
+              payload: settlementLookup.payload,
+              causeEventId: settlementLookup.causeEventId,
+              gitRef: settlementLookup.gitRef
             })
-            .from(eventStore)
-            .where(
-              and(
-                or(...candidateIdentities),
-                inArray(eventStore.kind, ["review.report_created", "review.auto_failed"])
-              )
-            );
+            .from(sql`(values ${sql.join(candidateIdentities, sql`, `)}) as identities(tenant_id, id)`)
+            .innerJoinLateral(settlementLookup, sql`true`);
     const byRequest = new Map<string, ReviewSettlementEvent[]>();
     for (const settlement of settlements) {
       if (settlement.causeEventId === null) continue;
@@ -120,49 +174,37 @@ export class PgAutoReviewScanRepository implements AutoReviewScanRepository {
       byRequest.set(key, group);
     }
     for (const row of page.items) {
-      const payload = ReviewAutoRequestedV1Schema.safeParse(row.payload);
-      const entity = z
-        .object({ kind: z.literal("chapter"), id: z.guid() })
-        .strict()
-        .safeParse(row.entityRef);
-      if (
-        !payload.success ||
-        !entity.success ||
-        row.kindVersion !== 1 ||
-        row.actorType !== "system" ||
-        row.actorId !== null ||
-        row.causeEventId === null ||
-        row.gitRef !== payload.data.git_ref ||
-        row.streamId.toLowerCase() !== `chapter:${payload.data.chapter_id.toLowerCase()}` ||
-        entity.data.id.toLowerCase() !== payload.data.chapter_id.toLowerCase()
-      ) {
-        invalid.push({ requestId: row.requestId, tenantId: row.tenantId, reason: "invalid_request" });
-        continue;
-      }
-      const request: ReviewSettlementEvent = {
-        ...row,
-        eventId: row.requestId,
-        kind: "review.auto_requested"
-      };
-      const settlement = classifyReviewSettlement(
-        request,
-        payload.data,
-        byRequest.get(`${row.tenantId}:${row.requestId}`) ?? []
+      const cause = row.causeEventId === null ? undefined : byCause.get(row.causeEventId);
+      const facts = classifyAutoReviewFacts(
+        row,
+        cause,
+        byRequest.get(`${row.tenantId}:${row.eventId}`) ?? [],
+        row.ownerProjectId !== null
       );
-      if (settlement.kind === "invalid") {
-        invalid.push({ requestId: row.requestId, tenantId: row.tenantId, reason: "invalid_settlement" });
+      if (facts.kind === "invalid_request" || facts.kind === "invalid_settlement") {
+        invalid.push({ requestId: row.eventId, tenantId: row.tenantId, reason: facts.kind });
         continue;
       }
-      if (settlement.kind !== "none") continue;
+      const { payload } = facts;
+      if (facts.kind === "settled") {
+        settled.push({
+          requestId: row.eventId,
+          tenantId: row.tenantId,
+          userId: payload.requested_by_user_id,
+          generation: row.generation
+        });
+        continue;
+      }
+      if (row.projectDeletedAt !== null) continue;
       items.push({
-        requestId: row.requestId,
+        requestId: row.eventId,
         tenantId: row.tenantId,
         projectId: row.projectId,
-        chapterId: payload.data.chapter_id,
-        userId: payload.data.requested_by_user_id,
-        payload: payload.data
+        chapterId: payload.chapter_id,
+        userId: payload.requested_by_user_id,
+        payload
       });
     }
-    return { items, invalid, nextCursor: page.nextCursor };
+    return { items, invalid, settled, nextCursor: page.nextCursor };
   }
 }

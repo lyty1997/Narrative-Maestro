@@ -18,7 +18,8 @@ import {
 } from "@narrative-maestro/shared";
 import type { QueryClient } from "@tanstack/react-query";
 
-import { ApiClientContractError, ApiError, type OperationIdentity } from "../../api/client.ts";
+import { ApiError, type OperationIdentity } from "../../api/client.ts";
+import { classifyIdempotentWriteFailure } from "../../api/operation-utils.ts";
 import { createIdempotencyKey, type IdempotencyKey } from "../../api/idempotency.ts";
 import {
   isRetiredSessionQueryClient,
@@ -26,13 +27,14 @@ import {
 } from "../../api/session-query-client.ts";
 import { OutlineDeleteResponseError, submitOutlineDelete } from "./delete-api.ts";
 import { waitForOutlineOperation } from "./operation-utils.ts";
-import { snapshotOutlineNode } from "./patch-draft.ts";
+import { outlinePatchFormFromNode, snapshotOutlineNode, type OutlinePatchForm } from "./patch-draft.ts";
 import { findOutlineTreeNode, readFreshOutlineTree } from "./tree-refresh.ts";
 
 export interface FrozenOutlineDeleteOperation {
   readonly projectId: string;
   readonly outlineId: string;
   readonly base: OutlineNodeResource;
+  readonly form: OutlinePatchForm;
   readonly body: OutlineDeleteRequest;
   readonly identity: Readonly<{ idempotencyKey: IdempotencyKey; traceId: string }>;
 }
@@ -67,7 +69,7 @@ export interface OutlineDeleteController {
   readonly outlineId: string;
   readonly getSnapshot: () => OutlineDeleteState;
   readonly subscribe: (listener: () => void) => () => void;
-  readonly confirm: (node: OutlineTreeNodeResource) => Promise<void>;
+  readonly confirm: (node: OutlineTreeNodeResource, form?: Readonly<OutlinePatchForm>) => Promise<void>;
   readonly continueDelete: () => Promise<void>;
   readonly checkAgain: () => Promise<void>;
   readonly resetAfterChildren: () => void;
@@ -95,20 +97,7 @@ export class OutlineDeleteControllerError extends Error {
   override readonly name = "OutlineDeleteControllerError";
 }
 
-const RESPONSE_FAILURES = new Set([
-  "unexpected_content_type",
-  "malformed_json",
-  "malformed_success_envelope",
-  "malformed_error_envelope"
-]);
 export const OUTLINE_DELETE_READ_TIMEOUT_MS = 30_000;
-
-function isKnownFailure(error: unknown): boolean {
-  if (error instanceof ApiError) {
-    return error.httpStatus < 500 && error.errorCode !== "request.idempotency_in_progress";
-  }
-  return error instanceof ApiClientContractError && !RESPONSE_FAILURES.has(error.reason);
-}
 
 function snapshotTreeNode(node: OutlineTreeNodeResource): OutlineNodeResource {
   const fields: Record<string, unknown> = { ...node };
@@ -156,6 +145,7 @@ export function createOutlineDeleteController(
   ): Promise<void> {
     if (active !== null) return active.promise;
     ensureActive();
+    const wasPending = state.kind === "settlement_pending";
     const abort = new AbortController();
     let settle: (() => void) | undefined;
     const promise = new Promise<void>((resolve) => {
@@ -276,7 +266,7 @@ export function createOutlineDeleteController(
           if (valid()) finish({ kind: "has_children", operation, error, readError });
           return;
         }
-        if (!isKnownFailure(error)) {
+        if (classifyIdempotentWriteFailure(error, wasPending, ["outline.not_found"]) === "unknown") {
           publish({ kind: "reconciling", operation });
           return reconcile(error);
         }
@@ -319,7 +309,7 @@ export function createOutlineDeleteController(
         listeners.delete(listener);
       };
     },
-    confirm(node) {
+    confirm(node, form) {
       ensureActive();
       if (active !== null) return active.promise;
       if (state.kind !== "ready") return Promise.resolve();
@@ -337,6 +327,7 @@ export function createOutlineDeleteController(
         projectId,
         outlineId,
         base,
+        form: form === undefined ? outlinePatchFormFromNode(base) : Object.freeze({ ...form }),
         body: Object.freeze({ revision: base.revision }),
         identity: Object.freeze({ idempotencyKey: createKey(), traceId: createTraceId() })
       });
