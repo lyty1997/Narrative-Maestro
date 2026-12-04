@@ -390,6 +390,16 @@ describe("Outline conflict dialog", () => {
     owner.dispose();
   });
 
+  it("目标已不在树中时只提供查看、复制和稍后处理", () => {
+    const owner = createOutlineConflictController(node());
+    owner.raise(0, patch());
+    render(createElement(OutlineConflictView, { controller: owner, allowLoad: false }));
+    expect(screen.getByRole("button", { name: "复制本地值" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "稍后处理" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "加载服务端版本" })).toBeNull();
+    owner.dispose();
+  });
+
   it("旧对话框的迟到复制失败不污染重新打开的对话框", async () => {
     let rejectCopy: ((reason: Error) => void) | undefined;
     const copy = new Promise<void>((_resolve, reject) => {

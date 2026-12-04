@@ -6213,3 +6213,25 @@ revision 和 `outline.has_children`。成功或未知结果均读取当前项目
 上述零 fetch 只指页面动作，不代表浏览器后台流量隔离。参考 [WAI modal dialog](https://www.w3.org/WAI/ARIA/apg/patterns/dialog-modal/)。
 环境未提供主动上下文压缩；本段为交接摘要，两轮均由主执行者自审。
 最终 `LLM_DEEPSEEK_SMOKE=0 pnpm verify` 为 1,617 项通过、1 项可选外部模型测试跳过；Web 生产构建通过。
+
+### 2026-12-04 | #159 / #226 Outline 工作台页面整合
+
+Outline route 在现有 WorkspaceShell 中装配项目权威树、创建、节点编辑、叶子删除与 reload-only 冲突。页面选择只记录
+node ID，操作会话按节点保留未保存内容和未结算身份；项目切换时释放旧会话，权威树移除节点后不再展示可写表单。
+成功的创建按响应 ID 定位，成功的删除清除选择；所有刷新仍走 feature 的当前项目 query，不在页面手写 fetch、query key
+或乐观树更新。真实 API 在首次创建后返回的父子关系、四字段 PATCH、数字排序及叶子删除均已在浏览器读回。
+
+首轮主执行者自审复现了删除冲突加载 current 后旧确认仍使用旧 revision，以及权威树已移除父节点、旧表单尚未重渲染时
+仍能发出子节点创建；修复分别在节点操作 owner 与页面创建 owner 核对当前状态。同一反例在旧实现失败、修复后通过。
+根节点创建同样要求当前树可用，已发出的未知创建仍保留同 key / 同 body 继续确认。第二轮主执行者自审复核项目切换后
+迟到创建响应、StrictMode 重放、已删除节点的旧引用和只读对账；两轮均非独立第三方审查。环境没有主动上下文压缩入口，
+本段是交接摘要，不表示已主动压缩。
+
+真实验收使用固定 Playwright Core 1.65.2 和本机 Chrome 145，经过实际 Next 同源代理、dev 登录、Hono API、
+独立 PostgreSQL/AGE 及 Valkey，覆盖空树到根/子创建、四字段 PATCH、双标签页 PATCH/delete 409 和显式手工重做。
+冲突两侧快照可见，加载 current 不发写请求，删除重做使用新 revision 与新 key。桌面 1440×900、移动 390×844 的
+实际视口均无横向溢出；截图和请求记录保存在 `/tmp/nm226-artifacts` 与 `/tmp/nm226-repo-e2e-final.log`。测试项目直接
+在隔离数据库中建立，Gitea 仅为未调用的占位配置；未使用现有开发数据库、缓存或真实模型。临时容器和服务已清理。
+可复用入口为 `pnpm test:e2e:outline`，环境变量和仅对本机空测试项目写入的要求见脚本；该浏览器路径不属于默认 verify
+或现有 CI。相关前端定向测试 145 项通过；`LLM_DEEPSEEK_SMOKE=0 pnpm verify` 为 1,641 项通过、1 项可选外部模型
+测试跳过，Web 生产构建通过。目标分支 CI 待提交推送后按确切 SHA 记录。

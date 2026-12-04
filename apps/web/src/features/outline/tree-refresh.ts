@@ -8,10 +8,20 @@ import type { OutlineTreeNodeResource, OutlineTreeResponse } from "@narrative-ma
 import type { QueryClient } from "@tanstack/react-query";
 
 import { invalidateOutlineTree } from "../../api/query-cache.ts";
+import { qk } from "../../api/query-keys.ts";
 import { createOutlineTreeQueryOptions } from "../../api/query-options.ts";
 import { isRetiredSessionQueryClient } from "../../api/session-query-client.ts";
 import { fetchOutlineTree } from "./api.ts";
 import { waitForOutlineOperation } from "./operation-utils.ts";
+
+export function cachedOutlineTree(
+  queryClient: QueryClient,
+  projectId: string
+): OutlineTreeResponse | undefined {
+  const query = queryClient.getQueryCache().find({ queryKey: qk.outlineTree(projectId), exact: true });
+  const tree = query?.state.data as OutlineTreeResponse | undefined;
+  return query?.state.status === "success" && tree?.project_id === projectId ? tree : undefined;
+}
 
 export function findOutlineTreeNode(
   tree: OutlineTreeResponse,

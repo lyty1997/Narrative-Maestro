@@ -14,15 +14,16 @@ import { type OutlinePatchController } from "./patch-controller.ts";
 import { OutlinePatchInputError, outlinePatchBodyFromForm, type OutlinePatchForm } from "./patch-draft.ts";
 
 export function OutlinePatchFormView({
-  controller
-}: Readonly<{ controller: OutlinePatchController }>): React.ReactElement {
+  controller,
+  disabled = false
+}: Readonly<{ controller: OutlinePatchController; disabled?: boolean }>): React.ReactElement {
   const state = React.useSyncExternalStore(
     controller.subscribe,
     controller.getSnapshot,
     controller.getSnapshot
   );
   const id = React.useId();
-  const editable = state.kind === "editing";
+  const editable = state.kind === "editing" && !disabled;
   const form = state.kind === "editing" ? state.form : state.attempt.form;
   const update = (patch: Partial<OutlinePatchForm>): void => {
     controller.setForm({ ...form, ...patch });
@@ -102,8 +103,9 @@ export function OutlinePatchFormView({
               <p role="alert">{presentApiError(state.readError).message}</p>
               <button
                 type="button"
+                disabled={disabled}
                 onClick={() => {
-                  void controller.checkAgain();
+                  if (!disabled) void controller.checkAgain();
                 }}
               >
                 重新读取
@@ -126,8 +128,9 @@ export function OutlinePatchFormView({
               </section>
               <button
                 type="button"
+                disabled={disabled}
                 onClick={() => {
-                  void controller.retryAfterReview();
+                  if (!disabled) void controller.retryAfterReview();
                 }}
               >
                 确认后再次保存

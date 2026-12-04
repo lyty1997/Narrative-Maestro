@@ -31,8 +31,9 @@ function localSnapshot(evidence: OutlineConflictEvidence): string {
 }
 
 export function OutlineConflictView({
-  controller
-}: Readonly<{ controller: OutlineConflictController }>): React.ReactNode {
+  controller,
+  allowLoad = true
+}: Readonly<{ controller: OutlineConflictController; allowLoad?: boolean }>): React.ReactNode {
   const state = React.useSyncExternalStore(
     controller.subscribe,
     controller.getSnapshot,
@@ -116,15 +117,19 @@ export function OutlineConflictView({
         controller.dismiss(state.generation, state.dialogVersion);
       }
     },
-    {
-      kind: "action",
-      id: "load-current",
-      label: "加载服务端版本",
-      intent: "primary",
-      onSelect: () => {
-        controller.loadCurrent(state.generation, state.dialogVersion);
-      }
-    }
+    ...(allowLoad
+      ? [
+          {
+            kind: "action" as const,
+            id: "load-current",
+            label: "加载服务端版本",
+            intent: "primary" as const,
+            onSelect: () => {
+              controller.loadCurrent(state.generation, state.dialogVersion);
+            }
+          }
+        ]
+      : [])
   ];
   return (
     <>

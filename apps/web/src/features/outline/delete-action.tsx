@@ -14,8 +14,13 @@ import type { OutlineDeleteController } from "./delete-controller.ts";
 
 export function OutlineDeleteAction({
   controller,
-  node
-}: Readonly<{ controller: OutlineDeleteController; node: OutlineTreeNodeResource | null }>): React.ReactNode {
+  node,
+  disabled = false
+}: Readonly<{
+  controller: OutlineDeleteController;
+  node: OutlineTreeNodeResource | null;
+  disabled?: boolean;
+}>): React.ReactNode {
   const state = React.useSyncExternalStore(
     controller.subscribe,
     controller.getSnapshot,
@@ -34,8 +39,9 @@ export function OutlineDeleteAction({
               <p>确定删除“{node.title}”吗？此操作只删除该叶子节点。</p>
               <button
                 type="button"
+                disabled={disabled}
                 onClick={() => {
-                  void controller.confirm(node);
+                  if (!disabled) void controller.confirm(node);
                 }}
               >
                 确认删除
@@ -52,8 +58,9 @@ export function OutlineDeleteAction({
           ) : (
             <button
               type="button"
+              disabled={disabled}
               onClick={() => {
-                setConfirming(true);
+                if (!disabled) setConfirming(true);
               }}
             >
               删除节点
@@ -72,11 +79,23 @@ export function OutlineDeleteAction({
               权威树中仍存在“{state.current.title}”，revision {state.current.revision}。
             </p>
           )}
-          <button type="button" onClick={() => void controller.checkAgain()}>
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={() => {
+              if (!disabled) void controller.checkAgain();
+            }}
+          >
             重新读取
           </button>
           {state.current !== null ? (
-            <button type="button" onClick={() => void controller.continueDelete()}>
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={() => {
+                if (!disabled) void controller.continueDelete();
+              }}
+            >
               继续确认删除
             </button>
           ) : null}

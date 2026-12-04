@@ -1,0 +1,577 @@
+// @vitest-environment jsdom
+
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：验证大纲工作台的页面装配、选择生命周期与真实前端请求链。
+ */
+
+import type {
+  OutlineNodeResource,
+  OutlineTreeNodeResource,
+  ProjectResource
+} from "@narrative-maestro/shared";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { createElement, StrictMode } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { disposeDefaultAuthEpochCoordinator } from "../../apps/web/src/api/browser-auth-epoch-platform.ts";
+import { qk } from "../../apps/web/src/api/query-keys.ts";
+import { createAppQueryClient } from "../../apps/web/src/api/query-policy.ts";
+import { OutlineWorkbench } from "../../apps/web/src/features/outline/outline-workbench.tsx";
+import { WorkspaceProjectProvider } from "../../apps/web/src/features/workspace/project-context.tsx";
+
+const PROJECT = "018f0000-0000-7000-8000-000000000f01";
+const OTHER = "018f0000-0000-7000-8000-000000000f02";
+const ROOT = "018f0000-0000-7000-8000-000000000f03";
+const CHILD = "018f0000-0000-7000-8000-000000000f04";
+const REQUEST = "018f0000-0000-7000-8000-000000000f05";
+const TRACE = "018f0000-0000-7000-8000-000000000f06";
+const clients = new Set<ReturnType<typeof createAppQueryClient>>();
+const originalShowModal = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, "showModal");
+const originalClose = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, "close");
+const originalLocks = Object.getOwnPropertyDescriptor(window.navigator, "locks");
+
+function project(id = PROJECT): ProjectResource {
+  return {
+    id,
+    title: "测试项目",
+    template_id: "xuanhuan",
+    status: "OUTLINE",
+    guidance_level: "balanced",
+    auto_advance: false,
+    git_repo_ready: true,
+    model_preferences: {},
+    style_config: {},
+    monthly_cost_limit_microunits: 30_000_000,
+    currency: "CNY",
+    created_at: "2026-12-01T00:00:00Z",
+    updated_at: "2026-12-01T00:00:00Z"
+  };
+}
+
+function resource(id: string, title: string, parentId: string | null, revision = 1): OutlineNodeResource {
+  return {
+    id,
+    project_id: PROJECT,
+    parent_id: parentId,
+    order_index: 0,
+    node_type: "act",
+    title,
+    body: "",
+    metadata: {},
+    revision
+  };
+}
+
+function envelope(data: unknown): Response {
+  return new Response(JSON.stringify({ data, meta: { request_id: REQUEST, trace_id: TRACE } }), {
+    status: 200,
+    headers: { "content-type": "application/json" }
+  });
+}
+
+function failure(code: string, status: number, current?: unknown): Response {
+  return new Response(
+    JSON.stringify({
+      error_code: code,
+      params: {},
+      request_id: REQUEST,
+      trace_id: TRACE,
+      ...(current === undefined ? {} : { current })
+    }),
+    {
+      status,
+      headers: { "content-type": "application/json" }
+    }
+  );
+}
+
+function flat(node: OutlineTreeNodeResource): OutlineNodeResource {
+  const { children, ...fields } = node;
+  void children;
+  return fields;
+}
+
+function backend(initial: OutlineTreeNodeResource[] = []) {
+  let nodes = initial;
+  const writes: { url: string; body: Record<string, unknown>; key: string | null }[] = [];
+  const find = (id: string): OutlineTreeNodeResource | undefined => {
+    const pending = [...nodes];
+    while (pending.length > 0) {
+      const current = pending.pop();
+      if (!current) break;
+      if (current.id === id) return current;
+      pending.push(...current.children);
+    }
+    return undefined;
+  };
+  const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+    if (url === "/api/auth/csrf") return Promise.resolve(envelope({ csrf_token: "csrf-test" }));
+    if (url === `/api/v1/projects/${PROJECT}/outline`)
+      return Promise.resolve(envelope({ project_id: PROJECT, nodes }));
+    if (url === `/api/v1/projects/${OTHER}/outline`)
+      return Promise.resolve(envelope({ project_id: OTHER, nodes: [] }));
+    const method = init?.method ?? "GET";
+    const body: Record<string, unknown> =
+      typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+    const headers = new Headers(init?.headers);
+    writes.push({ url, body, key: headers.get("Idempotency-Key") });
+    if (url === `/api/v1/projects/${PROJECT}/outlines` && method === "POST") {
+      const parentId = typeof body["parent_id"] === "string" ? body["parent_id"] : null;
+      const id = parentId === null ? ROOT : CHILD;
+      const created = { ...resource(id, String(body["title"]), parentId), children: [] };
+      if (parentId === null) nodes = [...nodes, created];
+      else {
+        const parent = find(parentId);
+        if (!parent) return Promise.resolve(failure("outline.not_found", 404));
+        parent.children.push(created);
+      }
+      return Promise.resolve(envelope(flat(created)));
+    }
+    const match = /^\/api\/v1\/outlines\/([^/]+)(\/delete)?$/u.exec(url);
+    const selected = match?.[1] === undefined ? undefined : find(match[1]);
+    if (!selected) return Promise.resolve(failure("outline.not_found", 404));
+    if (body["revision"] !== selected.revision)
+      return Promise.resolve(failure("outline.revision_conflict", 409, flat(selected)));
+    if (match?.[2] === "/delete" && method === "POST") {
+      if (selected.children.length > 0) return Promise.resolve(failure("outline.has_children", 409));
+      if (selected.parent_id === null) nodes = nodes.filter((item) => item.id !== selected.id);
+      else {
+        const parent = find(selected.parent_id);
+        if (parent) parent.children = parent.children.filter((item) => item.id !== selected.id);
+      }
+      return Promise.resolve(
+        envelope({ deleted: true, outline_id: selected.id, revision: selected.revision + 1 })
+      );
+    }
+    if (method === "PATCH") {
+      for (const field of ["title", "body", "order_index", "metadata"] as const) {
+        if (body[field] !== undefined) Object.assign(selected, { [field]: body[field] });
+      }
+      selected.revision += 1;
+      return Promise.resolve(envelope(flat(selected)));
+    }
+    throw new Error(`意外请求 ${method} ${url}`);
+  });
+  return {
+    fetchMock,
+    writes,
+    find,
+    setNodes: (next: OutlineTreeNodeResource[]) => {
+      nodes = next;
+    }
+  };
+}
+
+function mount(id = PROJECT) {
+  const client = createAppQueryClient("browser");
+  clients.add(client);
+  const view = render(
+    createElement(
+      QueryClientProvider,
+      { client },
+      createElement(WorkspaceProjectProvider, {
+        project: project(id),
+        children: createElement(OutlineWorkbench)
+      })
+    )
+  );
+  return { client, view };
+}
+
+beforeEach(() => {
+  window.localStorage.clear();
+  Object.defineProperty(window.navigator, "locks", {
+    configurable: true,
+    value: { request: (_name: string, _options: LockOptions, run: () => Promise<unknown>) => run() }
+  });
+  Object.defineProperty(HTMLDialogElement.prototype, "showModal", {
+    configurable: true,
+    value(this: HTMLDialogElement) {
+      this.open = true;
+    }
+  });
+  Object.defineProperty(HTMLDialogElement.prototype, "close", {
+    configurable: true,
+    value(this: HTMLDialogElement) {
+      this.open = false;
+    }
+  });
+});
+
+afterEach(async () => {
+  cleanup();
+  for (const client of clients) client.clear();
+  clients.clear();
+  if (originalShowModal === undefined) Reflect.deleteProperty(HTMLDialogElement.prototype, "showModal");
+  else Object.defineProperty(HTMLDialogElement.prototype, "showModal", originalShowModal);
+  if (originalClose === undefined) Reflect.deleteProperty(HTMLDialogElement.prototype, "close");
+  else Object.defineProperty(HTMLDialogElement.prototype, "close", originalClose);
+  if (originalLocks === undefined) Reflect.deleteProperty(window.navigator, "locks");
+  else Object.defineProperty(window.navigator, "locks", originalLocks);
+  vi.unstubAllGlobals();
+  await disposeDefaultAuthEpochCoordinator();
+  window.localStorage.clear();
+});
+
+describe("Outline workspace page", () => {
+  it("读取期间展示 loading，空树展示创建入口", async () => {
+    let resolveRead: ((value: Response) => void) | undefined;
+    const reading = new Promise<Response>((resolve) => {
+      resolveRead = resolve;
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => reading)
+    );
+    mount();
+    expect(screen.getByText("正在读取大纲")).toBeInTheDocument();
+    await act(async () => {
+      resolveRead?.(envelope({ project_id: PROJECT, nodes: [] }));
+      await Promise.resolve();
+    });
+    expect(await screen.findByRole("button", { name: "创建首个节点" })).toBeInTheDocument();
+  });
+
+  it.each([
+    ["会话失效", "auth.session_expired", 401, "登录状态已失效"],
+    ["项目缺失", "project.not_found", 404, "找不到该项目"],
+    ["服务错误", "system.unknown", 500, "大纲加载失败"]
+  ])("%s 时呈现对应页面状态", async (_label, code, status, title) => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => Promise.resolve(failure(code, status)))
+    );
+    mount();
+    expect(await screen.findByText(title)).toBeInTheDocument();
+  });
+
+  it("空树创建根和子节点，编辑四字段后删除叶子并清除选择", async () => {
+    const api = backend();
+    vi.stubGlobal("fetch", api.fetchMock);
+    const { client } = mount();
+    const otherTree = { project_id: OTHER, nodes: [] };
+    client.setQueryData(qk.outlineTree(OTHER), otherTree);
+    await waitFor(() => {
+      const state = client.getQueryState(qk.outlineTree(PROJECT));
+      if (state?.status === "error")
+        throw state.error instanceof Error ? state.error : new Error("大纲读取失败");
+      expect(state?.status).toBe("success");
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "创建首个节点" }));
+    let createForm = screen.getByRole("form", { name: "创建大纲节点" });
+    fireEvent.change(within(createForm).getByLabelText("标题"), { target: { value: "第一幕" } });
+    fireEvent.click(within(createForm).getByRole("button", { name: "创建节点" }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "第一幕" })).toHaveAttribute("aria-pressed", "true")
+    );
+    fireEvent.click(screen.getByRole("button", { name: "新建节点" }));
+    createForm = screen.getByRole("form", { name: "创建大纲节点" });
+    expect(within(createForm).getByLabelText("父节点")).toHaveValue(ROOT);
+    fireEvent.change(within(createForm).getByLabelText("标题"), { target: { value: "场景一" } });
+    fireEvent.click(within(createForm).getByRole("button", { name: "创建节点" }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "场景一" })).toHaveAttribute("aria-pressed", "true")
+    );
+    const edit = screen.getByRole("form", { name: "编辑大纲节点" });
+    fireEvent.change(within(edit).getByLabelText("标题"), { target: { value: "场景二" } });
+    fireEvent.change(within(edit).getByLabelText("正文"), { target: { value: "正文内容" } });
+    fireEvent.change(within(edit).getByLabelText("数字排序"), { target: { value: "7" } });
+    fireEvent.change(within(edit).getByLabelText("Metadata JSON"), { target: { value: '{"tone":"明亮"}' } });
+    fireEvent.click(within(edit).getByRole("button", { name: "保存" }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "场景二" })).toHaveAttribute("aria-pressed", "true")
+    );
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole("form", { name: "编辑大纲节点" })).getByRole("button", { name: "保存" })
+      ).toBeEnabled()
+    );
+    fireEvent.click(screen.getByRole("button", { name: "删除节点" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认删除" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "场景二" })).toBeNull();
+    });
+    expect(screen.getByRole("button", { name: "第一幕" })).toBeInTheDocument();
+    expect(screen.queryByRole("form", { name: "编辑大纲节点" })).toBeNull();
+    const patchWrite = api.writes.find((item) => item.url === `/api/v1/outlines/${CHILD}`);
+    expect(patchWrite?.body).toEqual({
+      revision: 1,
+      title: "场景二",
+      body: "正文内容",
+      order_index: 7,
+      metadata: { tone: "明亮" }
+    });
+    expect(patchWrite?.key).toBeNull();
+    expect(api.writes.find((item) => item.url === `/api/v1/outlines/${CHILD}/delete`)?.body).toEqual({
+      revision: 2
+    });
+    expect(client.getQueryData(qk.outlineTree(OTHER))).toBe(otherTree);
+  });
+
+  it("切换节点保留未保存表单；节点远端消失后清空选择并禁用旧写入口", async () => {
+    const root = {
+      ...resource(ROOT, "第一幕", null),
+      children: [{ ...resource(CHILD, "场景一", ROOT), children: [] }]
+    };
+    const api = backend([root]);
+    vi.stubGlobal("fetch", api.fetchMock);
+    const { client } = mount();
+    fireEvent.click(await screen.findByRole("button", { name: "第一幕" }));
+    const edit = await screen.findByRole("form", { name: "编辑大纲节点" });
+    fireEvent.change(within(edit).getByLabelText("标题"), { target: { value: "未保存内容" } });
+    fireEvent.click(screen.getByRole("button", { name: "场景一" }));
+    fireEvent.click(screen.getByRole("button", { name: /第一幕/ }));
+    expect(
+      within(await screen.findByRole("form", { name: "编辑大纲节点" })).getByLabelText("标题")
+    ).toHaveValue("未保存内容");
+    await act(async () => {
+      client.setQueryData(qk.outlineTree(PROJECT), { project_id: PROJECT, nodes: [] });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole("form", { name: "编辑大纲节点" })).toBeNull();
+    });
+    expect(screen.getByText(/该节点已不在当前树中/)).toBeInTheDocument();
+    expect(screen.getByText(/未保存内容/)).toBeInTheDocument();
+    expect(api.writes).toHaveLength(0);
+  });
+
+  it("切换项目时释放旧操作和选择，不借用旧项目表单", async () => {
+    const api = backend([{ ...resource(ROOT, "第一幕", null), children: [] }]);
+    vi.stubGlobal("fetch", api.fetchMock);
+    const { client, view } = mount();
+    fireEvent.click(await screen.findByRole("button", { name: "第一幕" }));
+    const edit = await screen.findByRole("form", { name: "编辑大纲节点" });
+    fireEvent.change(within(edit).getByLabelText("标题"), { target: { value: "项目一草稿" } });
+    view.rerender(
+      createElement(
+        QueryClientProvider,
+        { client },
+        createElement(WorkspaceProjectProvider, {
+          project: project(OTHER),
+          children: createElement(OutlineWorkbench)
+        })
+      )
+    );
+    expect(await screen.findByRole("button", { name: "创建首个节点" })).toBeInTheDocument();
+    expect(screen.queryByDisplayValue("项目一草稿")).toBeNull();
+    expect(screen.queryByRole("form", { name: "编辑大纲节点" })).toBeNull();
+    expect(api.writes).toHaveLength(0);
+  });
+
+  it("项目切换后迟到的创建响应不能重读旧项目或污染新项目", async () => {
+    const api = backend();
+    let settle: ((response: Response) => void) | undefined;
+    let submitted = 0;
+    const pending = new Promise<Response>((resolve) => {
+      settle = resolve;
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        if (url === `/api/v1/projects/${PROJECT}/outlines` && init?.method === "POST") {
+          submitted += 1;
+          return pending;
+        }
+        return api.fetchMock(url, init);
+      })
+    );
+    const { client, view } = mount();
+    fireEvent.click(await screen.findByRole("button", { name: "创建首个节点" }));
+    const form = screen.getByRole("form", { name: "创建大纲节点" });
+    fireEvent.change(within(form).getByLabelText("标题"), { target: { value: "迟到响应" } });
+    fireEvent.click(within(form).getByRole("button", { name: "创建节点" }));
+    await waitFor(() => {
+      expect(submitted).toBe(1);
+    });
+    view.rerender(
+      createElement(
+        QueryClientProvider,
+        { client },
+        createElement(WorkspaceProjectProvider, {
+          project: project(OTHER),
+          children: createElement(OutlineWorkbench)
+        })
+      )
+    );
+    expect(await screen.findByRole("button", { name: "创建首个节点" })).toBeInTheDocument();
+    const oldReads = api.fetchMock.mock.calls.filter(
+      ([url]) => url === `/api/v1/projects/${PROJECT}/outline`
+    ).length;
+    await act(async () => {
+      settle?.(envelope(resource(ROOT, "迟到响应", null)));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(
+      api.fetchMock.mock.calls.filter(([url]) => url === `/api/v1/projects/${PROJECT}/outline`)
+    ).toHaveLength(oldReads);
+    expect(screen.queryByText("迟到响应")).toBeNull();
+    expect(client.getQueryData(qk.outlineTree(OTHER))).toEqual({ project_id: OTHER, nodes: [] });
+    expect(submitted).toBe(1);
+  });
+
+  it("StrictMode 重放挂载后仍可创建并选择节点", async () => {
+    const api = backend();
+    vi.stubGlobal("fetch", api.fetchMock);
+    const client = createAppQueryClient("browser");
+    clients.add(client);
+    render(
+      createElement(
+        StrictMode,
+        null,
+        createElement(
+          QueryClientProvider,
+          { client },
+          createElement(WorkspaceProjectProvider, {
+            project: project(),
+            children: createElement(OutlineWorkbench)
+          })
+        )
+      )
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "创建首个节点" }));
+    const form = screen.getByRole("form", { name: "创建大纲节点" });
+    fireEvent.change(within(form).getByLabelText("标题"), { target: { value: "严格模式节点" } });
+    fireEvent.click(within(form).getByRole("button", { name: "创建节点" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "严格模式节点" })).toHaveAttribute("aria-pressed", "true");
+    });
+    expect(api.writes).toHaveLength(1);
+  });
+
+  it("父节点从权威树移除后，即使表单尚未重渲染也不发起新的子节点创建", async () => {
+    const api = backend([{ ...resource(ROOT, "第一幕", null), children: [] }]);
+    vi.stubGlobal("fetch", api.fetchMock);
+    const { client } = mount();
+    fireEvent.click(await screen.findByRole("button", { name: "第一幕" }));
+    fireEvent.click(screen.getByRole("button", { name: "新建节点" }));
+    const form = screen.getByRole("form", { name: "创建大纲节点" });
+    expect(within(form).getByLabelText("父节点")).toHaveValue(ROOT);
+    fireEvent.change(within(form).getByLabelText("标题"), { target: { value: "迟到子节点" } });
+    await act(async () => {
+      client.setQueryData(qk.outlineTree(PROJECT), { project_id: PROJECT, nodes: [] });
+      fireEvent.submit(form);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(api.writes).toHaveLength(0);
+  });
+
+  it("根节点创建时权威树已不可用，旧表单事件不发写请求", async () => {
+    const api = backend();
+    vi.stubGlobal("fetch", api.fetchMock);
+    const { client } = mount();
+    fireEvent.click(await screen.findByRole("button", { name: "创建首个节点" }));
+    const form = screen.getByRole("form", { name: "创建大纲节点" });
+    fireEvent.change(within(form).getByLabelText("标题"), { target: { value: "迟到根节点" } });
+    await act(async () => {
+      client.removeQueries({ queryKey: qk.outlineTree(PROJECT), exact: true });
+      fireEvent.submit(form);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(api.writes).toHaveLength(0);
+  });
+
+  it("父节点暂时不在缓存中时，未知结果仍只能按原身份继续确认", async () => {
+    const api = backend([{ ...resource(ROOT, "第一幕", null), children: [] }]);
+    const attempts: { body: string | null | undefined; key: string | null }[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        if (url === `/api/v1/projects/${PROJECT}/outlines` && init?.method === "POST") {
+          attempts.push({
+            body: typeof init.body === "string" ? init.body : null,
+            key: new Headers(init.headers).get("Idempotency-Key")
+          });
+          if (attempts.length === 1) return Promise.reject(new TypeError("连接中断"));
+        }
+        return api.fetchMock(url, init);
+      })
+    );
+    const { client } = mount();
+    fireEvent.click(await screen.findByRole("button", { name: "第一幕" }));
+    fireEvent.click(screen.getByRole("button", { name: "新建节点" }));
+    const form = screen.getByRole("form", { name: "创建大纲节点" });
+    fireEvent.change(within(form).getByLabelText("标题"), { target: { value: "待确认的子节点" } });
+    fireEvent.click(within(form).getByRole("button", { name: "创建节点" }));
+    const continueButton = await screen.findByRole("button", { name: "继续确认" });
+    act(() => {
+      client.setQueryData(qk.outlineTree(PROJECT), { project_id: PROJECT, nodes: [] });
+    });
+    fireEvent.click(continueButton);
+    await waitFor(() => {
+      expect(attempts).toHaveLength(2);
+    });
+    expect(attempts[1]).toEqual(attempts[0]);
+    expect(attempts[0]?.key).toMatch(/^outline\.create:/u);
+  });
+
+  it("PATCH 冲突在切换节点后仍冻结；加载 current 零写请求，手工重做才发新 revision", async () => {
+    const root = {
+      ...resource(ROOT, "第一幕", null),
+      children: [{ ...resource(CHILD, "场景一", ROOT), children: [] }]
+    };
+    const api = backend([root]);
+    vi.stubGlobal("fetch", api.fetchMock);
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "第一幕" }));
+    const edit = await screen.findByRole("form", { name: "编辑大纲节点" });
+    fireEvent.change(within(edit).getByLabelText("标题"), { target: { value: "本地修改" } });
+    const server = api.find(ROOT);
+    if (!server) throw new Error("缺少测试节点");
+    server.title = "服务端修改";
+    server.revision = 2;
+    fireEvent.click(within(edit).getByRole("button", { name: "保存" }));
+    expect(await screen.findByRole("dialog")).toHaveTextContent("本地修改");
+    expect(screen.getByRole("dialog")).toHaveTextContent("服务端修改");
+    fireEvent.click(screen.getByRole("button", { name: "稍后处理" }));
+    fireEvent.click(screen.getByRole("button", { name: "场景一" }));
+    fireEvent.click(screen.getByRole("button", { name: /第一幕/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "查看大纲冲突" }));
+    const before = api.writes.length;
+    fireEvent.click(screen.getByRole("button", { name: "加载服务端版本" }));
+    expect(api.writes).toHaveLength(before);
+    const loaded = await screen.findByRole("form", { name: "编辑大纲节点" });
+    expect(within(loaded).getByLabelText("标题")).toHaveValue("服务端修改");
+    fireEvent.change(within(loaded).getByLabelText("标题"), { target: { value: "手工重做" } });
+    fireEvent.click(within(loaded).getByRole("button", { name: "保存" }));
+    await waitFor(() => {
+      expect(api.writes.filter((item) => item.url === `/api/v1/outlines/${ROOT}`)).toHaveLength(2);
+    });
+    expect(api.writes.at(-1)?.body).toEqual({ revision: 2, title: "手工重做" });
+  });
+
+  it("删除冲突加载 current 后，新确认使用 current revision 和新 key", async () => {
+    const root = {
+      ...resource(ROOT, "第一幕", null),
+      children: [{ ...resource(CHILD, "场景一", ROOT), children: [] }]
+    };
+    const api = backend([root]);
+    vi.stubGlobal("fetch", api.fetchMock);
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "场景一" }));
+    await screen.findByRole("form", { name: "编辑大纲节点" });
+    const server = api.find(CHILD);
+    if (!server) throw new Error("缺少测试节点");
+    server.title = "服务端场景";
+    server.revision = 2;
+    fireEvent.click(screen.getByRole("button", { name: "删除节点" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认删除" }));
+    expect(await screen.findByRole("dialog")).toHaveTextContent("服务端场景");
+    const first = api.writes.at(-1);
+    expect(first?.body).toEqual({ revision: 1 });
+    const count = api.writes.length;
+    fireEvent.click(screen.getByRole("button", { name: "加载服务端版本" }));
+    expect(api.writes).toHaveLength(count);
+    fireEvent.click(screen.getByRole("button", { name: "删除节点" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认删除" }));
+    await waitFor(() => {
+      expect(api.writes.filter((item) => item.url.endsWith("/delete"))).toHaveLength(2);
+    });
+    const second = api.writes.at(-1);
+    expect(second?.body).toEqual({ revision: 2 });
+    expect(second?.key).not.toBe(first?.key);
+  });
+});
