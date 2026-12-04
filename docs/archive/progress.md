@@ -6120,3 +6120,23 @@ PostgreSQL 矩阵 355 通过、1 失败：旧 #87 测试假定最后插入的版
 
 使用随机本地端口的临时 PostgreSQL/AGE 与 Gitea 容器运行两项真实服务测试，2 项通过、7 项未选中；两容器均已
 自动删除，没有连接既有开发服务。上述结果补充前一节的桩 Git 反例，不代表生产数据库已迁移。
+
+### 2026-12-04 | #159 / #221 Outline 权威树读取与投影
+
+前端复用共享 Outline 树 schema、项目级 query key 和统一只读重试策略。请求从 key 重建项目 ID，响应还须与请求项目一致；
+空树是成功，切项目期间不借用旧树，迟到的旧响应也不进入新项目缓存。投影按服务端顺序遍历，节点身份始终使用 ID，
+不新增实体缓存。真实 Hono GET 路由与前端 query 已连通；该集成测试的 service 是 fixture，不代表本次测试连接了 PostgreSQL。
+
+首次审查发现嵌套组件在极深树上不可靠：相同的独立 Chrome 探针中，50、500 层可以渲染卸载，2,500 层旧实现超过
+15 秒未完成；同等输入改为迭代投影、平面 DOM 后完整渲染并卸载。层级和同级位置通过 ARIA 明确表达；视觉缩进封顶后
+显示具体层级，避免深节点在窄屏被挤出。2,500 层渲染/卸载已加入自动测试。另将 React key 临时改成 order 值后，
+节点重排反例出现状态错位；恢复 ID 后测试通过，临时修改前后文件哈希一致。
+对照参考：[TanStack Query Keys](https://tanstack.com/query/latest/docs/framework/react/guides/query-keys)、
+[React 列表 key](https://react.dev/learn/rendering-lists) 和
+[WAI-ARIA 层级属性](https://www.w3.org/TR/wai-aria/#aria-level)。
+
+第二轮审查核对了跨项目迟到响应、HTTP 错误不重试、树内重复 ID、深层视觉层级与客户端无写请求等边界。两轮均为
+主执行者自审，并非独立审查。环境未提供主动上下文压缩；上述记录是交接摘要，不表示实际发生了上下文压缩。
+定向前端测试 8 项通过，前端 query 经真实路由的 fixture 集成通过；`LLM_DEEPSEEK_SMOKE=0 pnpm verify` 为
+1,496 项通过、1 项可选外部模型测试跳过，Web 生产构建通过。沙箱内首轮全量检查因 `spawnSync git EPERM` 中止，
+随后在正常权限下重跑通过。浏览器探针验证了组件而非工作台页面；完整页面交互和跨子任务链由 #226 验收。

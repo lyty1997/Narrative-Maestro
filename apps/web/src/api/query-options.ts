@@ -18,6 +18,7 @@ import {
   canonicalizeRuleListFilters,
   qk,
   type ChapterListQueryKey,
+  type OutlineTreeQueryKey,
   type ProjectDetailQueryKey,
   type ProjectListQueryKey,
   type RuleListQueryKey
@@ -57,6 +58,10 @@ export interface ProjectListPageRequest {
 }
 
 export interface ProjectDetailRequest {
+  readonly project_id: string;
+}
+
+export interface OutlineTreeRequest {
   readonly project_id: string;
 }
 
@@ -210,6 +215,15 @@ export function projectDetailRequestFromQueryKey(queryKey: QueryKey): ProjectDet
   return { project_id: parseProjectDetailKey(queryKey) };
 }
 
+export function outlineTreeRequestFromQueryKey(queryKey: QueryKey): OutlineTreeRequest {
+  if (queryKey.length !== 3 || queryKey[0] !== "outline" || queryKey[1] !== "tree") {
+    throw malformedQueryKey("Outline tree query key 必须来自 qk.outlineTree(projectId)");
+  }
+  const projectId = queryKey[2];
+  assertStringDimension(projectId, "Outline tree projectId");
+  return { project_id: projectId };
+}
+
 export function ruleListPageRequestFromContext(
   context: CursorQueryContext<RuleListQueryKey>
 ): RuleListPageRequest {
@@ -293,6 +307,20 @@ export function createProjectDetailQueryOptions<TData>(
         fetchResource(request, operation)
       );
     }
+  });
+}
+
+export function createOutlineTreeQueryOptions<TData>(
+  canonicalProjectId: string,
+  fetchResource: ResourceFetcher<OutlineTreeRequest, TData>,
+  createTraceId: QueryTraceIdFactory = createUuidV7
+): UseQueryOptions<TData, Error, TData, OutlineTreeQueryKey> {
+  const operationContext = createQueryOperationContextOwner(createTraceId);
+  return queryOptions<TData, Error, TData, OutlineTreeQueryKey>({
+    queryKey: qk.outlineTree(canonicalProjectId),
+    // 请求身份只从 query key 提取，不能使用可能与缓存身份不同的闭包值。
+    queryFn: (context) =>
+      fetchResource(outlineTreeRequestFromQueryKey(context.queryKey), operationContext(context.signal))
   });
 }
 
