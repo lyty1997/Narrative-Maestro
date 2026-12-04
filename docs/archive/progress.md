@@ -6288,3 +6288,10 @@ Rule 列表按 project 与规范化 chapter/volume filter 使用独立 query key
 修复后读取缓存中的实时 fetch 状态，损坏刷新不再翻页，多消费者的并发翻页合并，并验证正常新 cursor 与终页。
 真实 PostgreSQL + Hono GET 覆盖四种筛选与跨页；测试仅使用隔离数据库。环境无主动上下文压缩入口，交接摘要
 不代表实际压缩；精确测试总数和目标分支 CI 在 Issue 验收记录中给出。
+
+### 2026-12-04 | #186 跨进程 Coordinator 补充验收
+
+在同进程双 Coordinator barrier 与跨进程 Reviewer claim 之外，新增两个独立 Node 进程的 Coordinator 回归：
+父进程的 provider 等待期间，子进程从真实 PostgreSQL 定向读取同一未结算请求并竞争，观察到 in-progress 且不调用
+provider；放行后仅有一条 task/report/usage 链并进入 USER_REVIEW。定向扫描夹具不替代系统分页测试；测试使用隔离
+数据库与 mock Gateway，不连接生产。精确提交和 CI 见 Issue 验收记录。

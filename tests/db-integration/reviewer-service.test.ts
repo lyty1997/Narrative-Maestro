@@ -132,6 +132,24 @@ function scanSourceFromTransaction(transaction: WithSystemTransaction): AutoRevi
   };
 }
 
+function scanOnlyRequest(requestId: string): AutoReviewScanSource {
+  return scanSourceFromTransaction((fn) =>
+    withSystemTransaction((system) =>
+      fn({
+        ...system,
+        autoReviewScan: {
+          findUnsettledAutoReviewRequest: (id) => system.autoReviewScan.findUnsettledAutoReviewRequest(id),
+          listUnsettledAutoReviewRequests: async () => {
+            const found = await system.autoReviewScan.findUnsettledAutoReviewRequest(requestId);
+            if (found?.kind !== "item") throw new Error("测试请求未被扫描到");
+            return { items: [found.item], invalid: [], nextCursor: null };
+          }
+        }
+      })
+    )
+  );
+}
+
 beforeAll(async () => {
   client = await createDbClient(loadDbPoolConfigFromEnv(process.env));
   const transactions = createPgTransactions({ client, buildTenantDb, buildSystemDb });
@@ -1023,6 +1041,102 @@ describe("ReviewerService textual 真 PG 纵切", () => {
       await Promise.all([restarted.close(), restartedHarness.service.close()]);
     }
   });
+
+  it.skipIf(process.env["NM_COORDINATOR_CHILD_SEED"] === undefined)(
+    "跨进程 Coordinator 子入口",
+    async () => {
+      const raw = process.env["NM_COORDINATOR_CHILD_SEED"];
+      if (raw === undefined) throw new Error("缺少 Coordinator 子进程 fixture");
+      const seed = JSON.parse(raw) as ReviewerSeed;
+      const harness = createHarness();
+      const diagnostics: unknown[] = [];
+      const coordinator = createAutoReviewCoordinator({
+        scanSource: scanOnlyRequest(seed.autoReviewRequestId),
+        reviewerService: harness.service,
+        onDiagnostic: (event) => diagnostics.push(event)
+      });
+      try {
+        coordinator.start();
+        await vi.waitFor(
+          () => {
+            expect(diagnostics).toContainEqual(
+              expect.objectContaining({
+                event: "auto_review.dispatch_failed",
+                code: "request.idempotency_in_progress"
+              })
+            );
+          },
+          { timeout: 15_000, interval: 25 }
+        );
+        expect(diagnostics).toHaveLength(1);
+        expect(harness.gateway.calls).toBe(0);
+      } finally {
+        await Promise.all([coordinator.close(), harness.service.close()]);
+      }
+    },
+    20_000
+  );
+
+  it("独立 Node 进程的 Coordinator 扫描同一请求时只产生一条审核链", async () => {
+    const seed = await seedReviewer();
+    let release = (): void => undefined;
+    let providerStarted = false;
+    const providerWait = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const harness = createHarness({
+      afterCall: async () => {
+        providerStarted = true;
+        await providerWait;
+      }
+    });
+    const diagnostics: unknown[] = [];
+    const coordinator = createAutoReviewCoordinator({
+      scanSource: scanOnlyRequest(seed.autoReviewRequestId),
+      reviewerService: harness.service,
+      onDiagnostic: (event) => diagnostics.push(event)
+    });
+    try {
+      coordinator.start();
+      await vi.waitFor(
+        () => {
+          expect(providerStarted).toBe(true);
+        },
+        { timeout: 10_000, interval: 25 }
+      );
+      await execFileAsync(
+        process.execPath,
+        [
+          "node_modules/vitest/vitest.mjs",
+          "run",
+          "--config",
+          "vitest.db.config.ts",
+          "tests/db-integration/reviewer-service.test.ts",
+          "-t",
+          "跨进程 Coordinator 子入口"
+        ],
+        { env: { ...process.env, NM_COORDINATOR_CHILD_SEED: JSON.stringify(seed) }, timeout: 30_000 }
+      );
+      expect(harness.gateway.calls).toBe(1);
+      release();
+      await vi.waitFor(
+        async () => {
+          const stored = await evidence(seed, harness.taskId);
+          expect(stored.chapterEvents.filter((event) => event.kind === "review.report_created")).toHaveLength(
+            1
+          );
+          expect(stored.usage).toHaveLength(1);
+          expect(stored.taskEvents.filter((event) => event.kind === "agent.task_completed")).toHaveLength(1);
+          expect(stored.chapter?.status).toBe("USER_REVIEW");
+        },
+        { timeout: 10_000, interval: 25 }
+      );
+      expect(diagnostics).toEqual([]);
+    } finally {
+      release();
+      await Promise.all([coordinator.close(), harness.service.close()]);
+    }
+  }, 60_000);
 
   it.skipIf(process.env["NM_REVIEWER_CHILD_SEED"] === undefined)("跨进程子进程入口", async () => {
     const raw = process.env["NM_REVIEWER_CHILD_SEED"];
