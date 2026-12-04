@@ -22,9 +22,15 @@ import {
 const UUID = "00000000-0000-7000-8000-000000000100";
 
 describe("PostgreSQL text/jsonb wire 边界（#86）", () => {
-  it("共享 PostgresTextSchema 只拒绝 U+0000，不误伤其它合法控制字符", () => {
+  it("PostgresTextSchema 拒绝 NUL 和孤立代理项，保留换行、合法代理对和替换字符本身", () => {
     expect(PostgresTextSchema.safeParse("正常文本\n下一行").success).toBe(true);
     expect(PostgresTextSchema.safeParse("前\u0000后").success).toBe(false);
+    expect(PostgresTextSchema.safeParse("前\ud800后").success).toBe(false);
+    expect(PostgresTextSchema.parse("𠮷\ufffd")).toBe("𠮷\ufffd");
+    expect(ProjectPatchRequestSchema.safeParse({ style_config: { ["\udfff"]: "配置" } }).success).toBe(false);
+    expect(
+      RulePatchRequestSchema.safeParse({ revision: 1, hook_design: { nested: ["\ud800"] } }).success
+    ).toBe(false);
   });
 
   it("Project/Rule create 与 patch 的直接文本字段拒绝 NUL", () => {

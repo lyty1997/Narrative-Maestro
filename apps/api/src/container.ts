@@ -32,6 +32,7 @@ import {
   createGiteaClient,
   createIdempotentUnitOfWork,
   createPgTransactions,
+  createOutlineService,
   createProjectService,
   createReviewerContextSource,
   createReviewerService,
@@ -60,6 +61,7 @@ import type {
   DirectorSideService,
   DirectorSideTurnLeaseService,
   DirectorService,
+  OutlineService,
   ProjectService,
   ReviewerLlmGatewayPort,
   ReviewerService,
@@ -83,7 +85,7 @@ import type {
 } from "@narrative-maestro/llm";
 
 import type { AppConfig } from "./config/env.ts";
-import { rootLogger } from "./lib/logger.ts";
+import { errorLogFields, rootLogger } from "./lib/logger.ts";
 import { deterministicReviewerMockContent } from "./lib/reviewer-mock.ts";
 import {
   chapterPublishResultToVersionResource,
@@ -92,6 +94,7 @@ import {
   toChapterConflictCurrent
 } from "./lib/wire/chapter-mapper.ts";
 import { directorTurnResultToResponse } from "./lib/wire/director-mapper.ts";
+import { outlineDeleteToResponse, outlineRecordToResource } from "./lib/wire/outline-mapper.ts";
 import { projectRecordToResource } from "./lib/wire/project-mapper.ts";
 import { reviewReportRecordToSummary } from "./lib/wire/reviewer-mapper.ts";
 import { ruleRecordToResource } from "./lib/wire/rule-mapper.ts";
@@ -105,6 +108,7 @@ export interface Container {
   readonly projectService: ProjectService;
   readonly chapterService: ChapterService;
   readonly ruleService: RuleService;
+  readonly outlineService: OutlineService;
   readonly directorService: DirectorService;
   readonly directorSideService: DirectorSideService;
   readonly writerGenerationService: WriterGenerationService;
@@ -471,8 +475,7 @@ export async function buildContainer(
           {
             event: "idempotency.background_error",
             context,
-            err_message: err instanceof Error ? err.message : String(err),
-            stack: err instanceof Error ? err.stack : undefined
+            ...errorLogFields(err)
           },
           "幂等 UoW 后台操作失败"
         );
@@ -517,6 +520,13 @@ export async function buildContainer(
       withIdempotentUnitOfWork,
       // 同一 mapper 同时作为 create 幂等快照与 revision_conflict current，确保首次/重放/冲突形状一致。
       toRuleSnapshot: ruleRecordToResource
+    });
+
+    const outlineService = createOutlineService({
+      withTenantTransaction: tx.withTenantTransaction,
+      withIdempotentUnitOfWork,
+      toOutlineSnapshot: outlineRecordToResource,
+      toOutlineDeleteSnapshot: outlineDeleteToResponse
     });
 
     const writerContextSource = createWriterContextSource({
@@ -574,7 +584,7 @@ export async function buildContainer(
       },
       onObserverError: (error) => {
         rootLogger.warn(
-          { event: "llm.gateway_observer_detached", err_message: toError(error).message },
+          { event: "llm.gateway_observer_detached", ...errorLogFields(error) },
           "LLM Gateway 下游观察者已断开"
         );
       }
@@ -610,8 +620,7 @@ export async function buildContainer(
         rootLogger.error(
           {
             event: context,
-            err_message: toError(error).message,
-            stack: error instanceof Error ? error.stack : undefined
+            ...errorLogFields(error)
           },
           "Writer 后台任务失败"
         );
@@ -641,8 +650,7 @@ export async function buildContainer(
         rootLogger.error(
           {
             event: context,
-            err_message: toError(error).message,
-            stack: error instanceof Error ? error.stack : undefined
+            ...errorLogFields(error)
           },
           "Reviewer 后台任务失败"
         );
@@ -675,8 +683,7 @@ export async function buildContainer(
         rootLogger.error(
           {
             event: context,
-            err_message: toError(error).message,
-            stack: error instanceof Error ? error.stack : undefined
+            ...errorLogFields(error)
           },
           "Director 后台任务失败"
         );
@@ -709,8 +716,7 @@ export async function buildContainer(
         rootLogger.error(
           {
             event: context,
-            err_message: toError(error).message,
-            stack: error instanceof Error ? error.stack : undefined
+            ...errorLogFields(error)
           },
           "Director side 后台任务失败"
         );
@@ -749,6 +755,7 @@ export async function buildContainer(
       projectService,
       chapterService,
       ruleService,
+      outlineService,
       directorService,
       directorSideService,
       writerGenerationService,

@@ -11,7 +11,7 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { createElement, type PropsWithChildren, type ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { ProjectResource } from "@narrative-maestro/shared";
+import { ProjectResourceSchema, type ProjectResource } from "@narrative-maestro/shared";
 
 import { ApiClientContractError, ApiError } from "../../apps/web/src/api/client.ts";
 import { disposeDefaultAuthEpochCoordinator } from "../../apps/web/src/api/browser-auth-epoch-platform.ts";
@@ -105,6 +105,23 @@ function createTestQueryClient(): ReturnType<typeof createAppQueryClient> {
   queryClients.add(client);
   return client;
 }
+
+it("项目第二次 GET 以及直接写缓存均保留配置的 JSON 自有键", async () => {
+  const client = createTestQueryClient();
+  const queryKey = qk.project(PROJECT_A);
+  client.setQueryData(queryKey, projectResource(PROJECT_A));
+  for (const write of ["GET", "cache"] as const) {
+    const config = { ["__proto__"]: { value: write }, nested: { ["__proto__"]: null } };
+    const resource = projectResource(PROJECT_A, { style_config: config, model_preferences: config });
+    if (write === "GET") await client.query({ queryKey, queryFn: () => resource, staleTime: 0 });
+    else client.setQueryData(queryKey, resource);
+    const cached = ProjectResourceSchema.parse(client.getQueryData(queryKey));
+    for (const field of [cached.style_config, cached.model_preferences]) {
+      expect(Object.hasOwn(field, "__proto__")).toBe(true);
+      expect(field).toEqual(config);
+    }
+  }
+});
 
 function wrapperFor(client: ReturnType<typeof createAppQueryClient>) {
   return ({ children }: PropsWithChildren): ReactElement =>

@@ -17,6 +17,7 @@ import type { GuidanceLevel, ReviewDecision, TemplateId } from "@narrative-maest
 import type {
   ChapterId,
   ConversationMessageId,
+  OutlineId,
   ProjectId,
   ReviewReportId,
   RuleId,
@@ -61,6 +62,30 @@ export interface CreateRuleCommand {
   detailedOutline: string;
   writingConstraints: Readonly<Record<string, unknown>>;
   hookDesign: Readonly<Record<string, unknown>>;
+}
+
+export interface CreateOutlineCommand {
+  projectId: ProjectId;
+  parentId: OutlineId | null;
+  nodeType: string;
+  title: string;
+  body: string;
+  orderIndex?: number;
+  metadata: Readonly<Record<string, unknown>>;
+}
+
+export interface PatchOutlineCommand {
+  outlineId: OutlineId;
+  revision: number;
+  title?: string;
+  body?: string;
+  metadata?: Readonly<Record<string, unknown>>;
+  orderIndex?: number;
+}
+
+export interface DeleteOutlineCommand {
+  outlineId: OutlineId;
+  revision: number;
 }
 
 export interface PatchRuleCommand {

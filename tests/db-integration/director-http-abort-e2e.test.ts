@@ -41,6 +41,7 @@ import {
 } from "@narrative-maestro/shared";
 
 import { createApp } from "../../apps/api/src/app.ts";
+import { createUnexpectedOutlineService } from "../helpers/outline-service.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
 import { directorTurnResultToResponse } from "../../apps/api/src/lib/wire/director-mapper.ts";
 import { projectRecordToResource } from "../../apps/api/src/lib/wire/project-mapper.ts";
@@ -352,6 +353,7 @@ function buildApp(seed: Readonly<DirectorSeed>, directorService: DirectorService
     projectService,
     chapterService,
     ruleService,
+    outlineService: createUnexpectedOutlineService(),
     directorService,
     directorSideService: createUnexpectedDirectorSideService(),
     writerGenerationService: { startGeneration: unexpected, close: () => Promise.resolve() },

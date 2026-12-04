@@ -261,6 +261,9 @@ export function createIdempotentUnitOfWork(deps: Readonly<IdempotentUowDeps>): {
           operationType: opts.operationType,
           idempotencyKey: opts.idempotencyKey,
           requestHash: opts.requestHash,
+          ...(opts.legacyRuleSnapshotHash === undefined
+            ? {}
+            : { legacyRuleSnapshotHash: opts.legacyRuleSnapshotHash }),
           ...(opts.compatibleRequestHashes === undefined
             ? {}
             : { compatibleRequestHashes: opts.compatibleRequestHashes }),

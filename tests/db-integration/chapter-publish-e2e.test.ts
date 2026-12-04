@@ -18,7 +18,7 @@
  *   ⑦ #87 最大 50 条版本页夹孤儿 commit 时，Gitea 历史跨页补全 message。
  * 每个用例造全新 tenant/project（真仓 nm-platform/{projectId}），afterAll best-effort 删仓清理（dev Gitea 卫生）。
  */
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import {
   buildSystemDb,
@@ -557,13 +557,69 @@ describe.skipIf(!giteaConfigured)("A.11-P6 真 Gitea + 真 PG e2e", () => {
       await appendCommit(index, true);
     }
     await appendCommit(0, false);
-    const newestRegisteredSha = await appendCommit(50, true);
+    await appendCommit(50, true);
 
     const versions = await chapterService.listVersions(ctx, chapterId, { limit: 50 });
     expect(versions.items).toHaveLength(50);
-    expect(versions.items[0]?.version.gitRef).toBe(newestRegisteredSha);
+    expect(new Set(versions.items.map((item) => item.version.gitRef))).toEqual(
+      new Set(expectedMessages.keys())
+    );
     for (const item of versions.items) {
       expect(item.commitMessage).toBe(expectedMessages.get(item.version.gitRef));
+    }
+  }, 60_000);
+
+  it("真 Gitea + 同事务版本：历史窗口缺项时按精确 SHA 补全 message", async () => {
+    const ctx = await seedTenant();
+    const projectId = await createRealProject(ctx);
+    const chapterId = await createChapter(ctx, projectId, 1);
+    const repoPath = `repos/${projectId}`;
+    const filePath = "chapters/v01/ch001.md";
+    const appendCommit = async (index: number): Promise<string> => {
+      const content = `fallback-version-${String(index)}`;
+      const commit = await gitea.commitFile({
+        gitRepoPath: repoPath,
+        filePath,
+        content,
+        contentHash: sha256Hex(content),
+        message: `[author] edit: fallback-${String(index)}`,
+        author: { name: "补查验收", email: `${ctx.userId}@nm.local` }
+      });
+      return commit.sha;
+    };
+    const older = await appendCommit(0);
+    for (let index = 1; index <= 12; index += 1) await appendCommit(index);
+    const newer = await appendCommit(13);
+    await withTenantTransaction(ctx, async (db) => {
+      for (const gitRef of [older, newer]) {
+        await db.chapterVersions.insertVersion({
+          id: createUuidV7(),
+          tenantId: ctx.tenantId,
+          projectId,
+          chapterId,
+          gitRef,
+          source: "author",
+          note: null,
+          createdByUserId: ctx.userId
+        });
+      }
+    });
+    const history = vi.spyOn(gitea, "listCommits");
+    try {
+      const page = await chapterService.listVersions(ctx, chapterId, { limit: 50 });
+      expect(page.items).toHaveLength(2);
+      expect(new Map(page.items.map((item) => [item.version.gitRef, item.commitMessage]))).toEqual(
+        new Map([
+          [older, "[author] edit: fallback-0"],
+          [newer, "[author] edit: fallback-13"]
+        ])
+      );
+      expect(page.items[0]?.version.createdAt).toEqual(page.items[1]?.version.createdAt);
+      expect(history).toHaveBeenCalledTimes(2);
+      expect(history.mock.calls[0]?.[2].limit).toBe(12);
+      expect(history.mock.calls[1]?.[2].limit).toBe(1);
+    } finally {
+      history.mockRestore();
     }
   }, 60_000);
 

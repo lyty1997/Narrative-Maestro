@@ -70,7 +70,32 @@ export class PgProjectRepository implements ProjectRepository {
   }
 
   async findProjectById(projectId: ProjectId): Promise<ProjectRecord | null> {
-    const rows = await this.tx.select().from(projects).where(eq(projects.id, projectId)).limit(1);
+    const rows = await this.tx
+      .select()
+      .from(projects)
+      .where(
+        and(
+          eq(projects.tenantId, sql`current_setting('app.tenant_id', true)::uuid`),
+          eq(projects.id, projectId)
+        )
+      )
+      .limit(1);
+    return rows[0] ?? null;
+  }
+
+  async lockActiveProjectById(projectId: ProjectId, mode: "update" | "share"): Promise<ProjectRecord | null> {
+    const rows = await this.tx
+      .select()
+      .from(projects)
+      .where(
+        and(
+          eq(projects.tenantId, sql`current_setting('app.tenant_id', true)::uuid`),
+          eq(projects.id, projectId),
+          isNull(projects.deletedAt)
+        )
+      )
+      .limit(1)
+      .for(mode);
     return rows[0] ?? null;
   }
 

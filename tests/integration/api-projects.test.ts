@@ -11,7 +11,12 @@
  */
 import { describe, expect, it, vi } from "vitest";
 
-import { ConflictDomainError, ContentSafetyDomainError, DomainError } from "@narrative-maestro/core";
+import {
+  buildOutlineTree,
+  ConflictDomainError,
+  ContentSafetyDomainError,
+  DomainError
+} from "@narrative-maestro/core";
 import type {
   AuthService,
   ChapterPublishResult,
@@ -20,6 +25,9 @@ import type {
   ChapterVersionContent,
   ChapterVersionDiff,
   ChapterVersionListItem,
+  OutlineService,
+  OutlineRecord,
+  OutlineTreeNode,
   ProjectRecord,
   ProjectService,
   RuleRecord,
@@ -28,8 +36,14 @@ import type {
   TenantRecord,
   UserRecord
 } from "@narrative-maestro/core";
+import {
+  OutlineNodeResourceSchema,
+  OutlineTreeResponseSchema,
+  RuleResourceSchema
+} from "@narrative-maestro/shared";
 
 import { createApp } from "../../apps/api/src/app.ts";
+import { createUnexpectedOutlineService } from "../helpers/outline-service.ts";
 import { createUnexpectedDirectorSideService } from "../helpers/director-side-service.ts";
 import { createUnexpectedReviewerService } from "../helpers/reviewer-service.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
@@ -168,6 +182,7 @@ function buildApp(
     project?: Partial<ProjectService>;
     chapter?: Partial<ChapterService>;
     rule?: Partial<RuleService>;
+    outline?: Partial<OutlineService>;
   } = {}
 ) {
   const projectService: ProjectService = {
@@ -204,6 +219,7 @@ function buildApp(
     projectService,
     chapterService,
     ruleService,
+    outlineService: { ...createUnexpectedOutlineService(), ...over.outline },
     directorService: {
       listMessages: reject,
       createMessage: reject,
@@ -237,6 +253,260 @@ const CREATE_BODY = JSON.stringify({
   auto_advance: false
 });
 const OVERSIZED_PROJECT_BODY = JSON.stringify({ title: "x".repeat(70 * 1024) });
+
+describe("#195 Outline 读取 API", () => {
+  const outlineId = (index: number): string =>
+    `00000000-0000-7000-8000-${index.toString(16).padStart(12, "0")}`;
+  const outlineRow = (index: number, parent: number | null): OutlineRecord => ({
+    id: outlineId(index),
+    tenantId: fakeTenant.id,
+    projectId: PROJECT_ID,
+    parentId: parent === null ? null : outlineId(parent),
+    orderIndex: 0,
+    nodeType: "act",
+    title: `节点 ${index}`,
+    body: '内容\n"',
+    metadata: { ["__proto__"]: { title: "特殊键" } },
+    revision: 1,
+    deletedAt: null,
+    createdAt: TS,
+    updatedAt: TS
+  });
+
+  it("活动空树走正常封套并传递认证租户", async () => {
+    const getTree = vi.fn<OutlineService["getTree"]>(() =>
+      Promise.resolve({ projectId: PROJECT_ID, nodes: [] })
+    );
+    const app = buildApp({ outline: { getTree } });
+    const res = await app.request(`/api/v1/projects/${PROJECT_ID}/outline`, { headers: readHeaders });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("application/json");
+    expect(await res.json()).toMatchObject({ data: { project_id: PROJECT_ID, nodes: [] }, meta: {} });
+    expect(getTree).toHaveBeenCalledWith(expect.objectContaining({ tenantId: fakeTenant.id }), PROJECT_ID);
+  });
+
+  it("未认证、非法项目和业务 not_found 不返回部分树", async () => {
+    const getTree = vi.fn<OutlineService["getTree"]>(() =>
+      Promise.reject(new DomainError("project.not_found", { params: { project_id: PROJECT_ID } }))
+    );
+    const app = buildApp({ outline: { getTree } });
+    const unauth = await app.request(`/api/v1/projects/${PROJECT_ID}/outline`);
+    expect(unauth.status).toBe(401);
+    const invalid = await app.request("/api/v1/projects/not-a-uuid/outline", { headers: readHeaders });
+    expect(invalid.status).toBe(404);
+    expect(await invalid.json()).toMatchObject({ error_code: "project.not_found" });
+    expect(getTree).not.toHaveBeenCalled();
+    const missing = await app.request(`/api/v1/projects/${PROJECT_ID}/outline`, { headers: readHeaders });
+    expect(missing.status).toBe(404);
+    expect(await missing.json()).toMatchObject({ error_code: "project.not_found" });
+  });
+
+  it("错误的树归属返回 500，不向客户端提交部分成功", async () => {
+    const tree = buildOutlineTree(PROJECT_ID, fakeTenant.id, [outlineRow(1, null)]);
+    const app = buildApp({
+      outline: { getTree: () => Promise.resolve({ ...tree, projectId: outlineId(9) }) }
+    });
+    const res = await app.request(`/api/v1/projects/${PROJECT_ID}/outline`, { headers: readHeaders });
+    expect(res.status).toBe(500);
+    expect(await res.json()).toMatchObject({ error_code: "system.unknown" });
+  });
+
+  it("字段校验失败或序列化后段出现非法值时返回完整的 500 错误", async () => {
+    const metadata = Object.fromEntries(Array.from({ length: 3000 }, (_, index) => [`k${index}`, 0]));
+    for (const record of [
+      { ...outlineRow(1, null), title: "" },
+      { ...outlineRow(1, null), metadata: { ...metadata, bad: undefined } }
+    ]) {
+      const tree = buildOutlineTree(PROJECT_ID, fakeTenant.id, [record]);
+      const app = buildApp({ outline: { getTree: () => Promise.resolve(tree) } });
+      const res = await app.request(`/api/v1/projects/${PROJECT_ID}/outline`, { headers: readHeaders });
+      expect(res.status).toBe(500);
+      expect(await res.json()).toMatchObject({ error_code: "system.unknown" });
+    }
+  });
+
+  it("意外出现的节点引用环在 wire 映射阶段失败", async () => {
+    const record = outlineRow(1, null);
+    const children: OutlineTreeNode[] = [];
+    const root: OutlineTreeNode = { record, children };
+    children.push(root);
+    const app = buildApp({
+      outline: {
+        getTree: () => Promise.resolve({ projectId: PROJECT_ID, nodes: [root] })
+      }
+    });
+    const response = await app.request(`/api/v1/projects/${PROJECT_ID}/outline`, { headers: readHeaders });
+    expect(response.status).toBe(500);
+    expect(await response.json()).toMatchObject({ error_code: "system.unknown" });
+  });
+
+  it("2,500 层树经真实 HTTP 响应和共享 schema 完整往返", async () => {
+    const rows = Array.from({ length: 2500 }, (_, index) =>
+      outlineRow(index + 1, index === 0 ? null : index)
+    );
+    const tree = buildOutlineTree(PROJECT_ID, fakeTenant.id, rows);
+    const app = buildApp({ outline: { getTree: () => Promise.resolve(tree) } });
+    const res = await app.request(`/api/v1/projects/${PROJECT_ID}/outline`, { headers: readHeaders });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { data: unknown };
+    const parsed = OutlineTreeResponseSchema.parse(body.data);
+    let node = parsed.nodes[0];
+    let count = 0;
+    while (node !== undefined) {
+      expect(node.id).toBe(outlineId(count + 1));
+      count += 1;
+      node = node.children[0];
+    }
+    expect(count).toBe(2500);
+    expect(parsed.nodes[0]?.metadata).toEqual({ ["__proto__"]: { title: "特殊键" } });
+  }, 20000);
+});
+
+describe("#197 Outline 更新 API", () => {
+  it("历史深层 metadata 可在成功和 revision 冲突响应中完整返回", async () => {
+    let nested: unknown = "叶子";
+    for (let index = 0; index < 12000; index += 1) nested = { nested };
+    const metadata = { nested };
+    const record: OutlineRecord = {
+      id: RULE_ID,
+      tenantId: fakeTenant.id,
+      projectId: PROJECT_ID,
+      parentId: null,
+      orderIndex: 0,
+      nodeType: "act",
+      title: "节点",
+      body: "",
+      metadata,
+      revision: 1,
+      deletedAt: null,
+      createdAt: TS,
+      updatedAt: TS
+    };
+    const current = {
+      id: record.id,
+      project_id: record.projectId,
+      parent_id: null,
+      order_index: 0,
+      node_type: "act",
+      title: "节点",
+      body: "",
+      metadata,
+      revision: 1
+    };
+    const app = buildApp({ outline: { patchOutline: () => Promise.resolve(record) } });
+    const success = await app.request(`/api/v1/outlines/${RULE_ID}`, {
+      method: "PATCH",
+      headers: writeHeaders(),
+      body: JSON.stringify({ revision: 1 })
+    });
+    expect(success.status).toBe(200);
+    const successBody = (await success.json()) as { data: unknown };
+    const successfulNode = OutlineNodeResourceSchema.parse(successBody.data);
+    const conflictApp = buildApp({
+      outline: {
+        patchOutline: () =>
+          Promise.reject(
+            new ConflictDomainError("outline.revision_conflict", current, { params: { outline_id: RULE_ID } })
+          )
+      }
+    });
+    const conflict = await conflictApp.request(`/api/v1/outlines/${RULE_ID}`, {
+      method: "PATCH",
+      headers: writeHeaders(),
+      body: JSON.stringify({ revision: 1 })
+    });
+    expect(conflict.status).toBe(409);
+    const conflictBody = (await conflict.json()) as { current: unknown };
+    const currentNode = OutlineNodeResourceSchema.parse(conflictBody.current);
+    for (const metadataValue of [successfulNode.metadata, currentNode.metadata]) {
+      let value: unknown = metadataValue["nested"];
+      for (let index = 0; index < 12000; index += 1) value = Reflect.get(Object(value), "nested");
+      expect(value).toBe("叶子");
+    }
+  });
+});
+
+describe("#198 深层 JSON 统一响应", () => {
+  it("普通、列表、幂等成功及冲突响应均能返回深层历史 Rule 数据", async () => {
+    let deep: unknown = 7;
+    for (let index = 0; index < 5000; index += 1) deep = { nested: deep };
+    const writingConstraints = { nested: deep };
+    const record: RuleRecord = { ...fakeRule, writingConstraints };
+    const current = {
+      id: record.id,
+      project_id: record.projectId,
+      volume_id: record.volumeId,
+      chapter_number: record.chapterNumber,
+      detailed_outline: record.detailedOutline,
+      writing_constraints: writingConstraints,
+      hook_design: record.hookDesign,
+      revision: record.revision
+    };
+    const app = buildApp({
+      rule: {
+        patchRule: () => Promise.resolve(record),
+        listRules: () => Promise.resolve({ items: [record], nextCursor: null }),
+        createRule: () => Promise.resolve({ replayed: true, responseStatus: 201, responseBody: current })
+      }
+    });
+    const update = await app.request(`/api/v1/rules/${RULE_ID}`, {
+      method: "PATCH",
+      headers: writeHeaders(),
+      body: JSON.stringify({ revision: 1 })
+    });
+    expect(update.status).toBe(200);
+    const updateBody = (await update.json()) as { data: unknown };
+    const list = await app.request(`/api/v1/projects/${PROJECT_ID}/rules`, { headers: readHeaders });
+    expect(list.status).toBe(200);
+    const listBody = (await list.json()) as { data: unknown[] };
+    const replay = await app.request(`/api/v1/projects/${PROJECT_ID}/rules`, {
+      method: "POST",
+      headers: writeHeaders(`rule.create:${PROJECT_ID}`),
+      body: JSON.stringify({ chapter_number: 1, detailed_outline: "细纲" })
+    });
+    expect(replay.status).toBe(201);
+    const replayBody = (await replay.json()) as { data: unknown };
+    const conflictApp = buildApp({
+      rule: {
+        patchRule: () =>
+          Promise.reject(
+            new ConflictDomainError("rule.revision_conflict", current, { params: { rule_id: RULE_ID } })
+          ),
+        createRule: () =>
+          Promise.resolve({
+            replayed: true,
+            responseStatus: 409,
+            responseBody: { error_code: "rule.revision_conflict", params: { rule_id: RULE_ID }, current }
+          })
+      }
+    });
+    const conflict = await conflictApp.request(`/api/v1/rules/${RULE_ID}`, {
+      method: "PATCH",
+      headers: writeHeaders(),
+      body: JSON.stringify({ revision: 1 })
+    });
+    expect(conflict.status).toBe(409);
+    const conflictBody = (await conflict.json()) as { current: unknown };
+    const replayConflict = await conflictApp.request(`/api/v1/projects/${PROJECT_ID}/rules`, {
+      method: "POST",
+      headers: writeHeaders(`rule.create:${PROJECT_ID}`),
+      body: JSON.stringify({ chapter_number: 1, detailed_outline: "细纲" })
+    });
+    expect(replayConflict.status).toBe(409);
+    const replayConflictBody = (await replayConflict.json()) as { current: unknown };
+    for (const wire of [
+      updateBody.data,
+      listBody.data[0],
+      replayBody.data,
+      conflictBody.current,
+      replayConflictBody.current
+    ]) {
+      let value: unknown = RuleResourceSchema.parse(wire).writing_constraints["nested"];
+      for (let index = 0; index < 5000; index += 1) value = Reflect.get(Object(value), "nested");
+      expect(value).toBe(7);
+    }
+  });
+});
 
 describe("A.08 业务路由", () => {
   it("POST /projects 首次 → 201 + domain→wire 资源（无 git_repo_path、git_repo_ready=true）", async () => {
@@ -533,6 +803,25 @@ describe("A.08 业务路由", () => {
     expect(body).toMatchObject({ data: { title: "新名" } });
   });
 
+  it("PATCH /projects/{id} 的特殊 JSON 键完整进入 service 并出现在响应中", async () => {
+    const special = { ["__proto__"]: { sentinel: 1 }, constructor: "配置" };
+    const patchProject = vi.fn<ProjectService["patchProject"]>((_ctx, _request, _projectId, command) => {
+      expect(JSON.stringify(command.modelPreferences)).toBe(JSON.stringify(special));
+      return Promise.resolve({ ...fakeProject, modelPreferences: command.modelPreferences ?? {} });
+    });
+    const app = buildApp({ project: { patchProject } });
+    const response = await app.request(`/api/v1/projects/${PROJECT_ID}`, {
+      method: "PATCH",
+      headers: writeHeaders(),
+      body: JSON.stringify({ model_preferences: special })
+    });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain(
+      '"model_preferences":{"__proto__":{"sentinel":1},"constructor":"配置"}'
+    );
+    expect(patchProject).toHaveBeenCalledOnce();
+  });
+
   it("#86 PATCH /projects/{id} JSONB 字符串值含 NUL → 400，且不进入 service", async () => {
     const patchProject = vi.fn<ProjectService["patchProject"]>(() =>
       Promise.reject(new Error("NUL 应在 API schema 边界被拒绝"))
@@ -546,6 +835,29 @@ describe("A.08 业务路由", () => {
     expect(res.status).toBe(400);
     expect(await res.json()).toMatchObject({ error_code: "request.validation_failed" });
     expect(patchProject).not.toHaveBeenCalled();
+  });
+
+  it("特殊键内的 NUL 在 Project / Rule HTTP 入站即被拒绝", async () => {
+    const patchProject = vi.fn<ProjectService["patchProject"]>(reject);
+    const createRule = vi.fn<RuleService["createRule"]>(reject);
+    const app = buildApp({ project: { patchProject }, rule: { createRule } });
+    const invalid = { ["__proto__"]: { hidden: "坏\u0000值" } };
+    const projectResponse = await app.request(`/api/v1/projects/${PROJECT_ID}`, {
+      method: "PATCH",
+      headers: writeHeaders(),
+      body: JSON.stringify({ model_preferences: invalid })
+    });
+    const ruleResponse = await app.request(`/api/v1/projects/${PROJECT_ID}/rules`, {
+      method: "POST",
+      headers: writeHeaders(`rule.create:${RULE_ID}`),
+      body: JSON.stringify({ chapter_number: 1, detailed_outline: "", writing_constraints: invalid })
+    });
+    expect(projectResponse.status).toBe(400);
+    expect(ruleResponse.status).toBe(400);
+    expect(await projectResponse.json()).toMatchObject({ error_code: "request.validation_failed" });
+    expect(await ruleResponse.json()).toMatchObject({ error_code: "request.validation_failed" });
+    expect(patchProject).not.toHaveBeenCalled();
+    expect(createRule).not.toHaveBeenCalled();
   });
 
   it("PATCH /projects/{id} 改名冲突 → 409 project.title_conflict + title params", async () => {
@@ -1425,6 +1737,28 @@ describe("A.08 业务路由", () => {
         revision: 1
       }
     });
+  });
+
+  it("POST /projects/{id}/rules 的特殊 JSON 键完整进入 service 并出现在响应中", async () => {
+    const special = { ["__proto__"]: { sentinel: 1 }, constructor: "规则" };
+    const createRule = vi.fn<RuleService["createRule"]>((_ctx, _request, command) => {
+      expect(JSON.stringify(command.writingConstraints)).toBe(JSON.stringify(special));
+      return Promise.resolve({
+        replayed: false,
+        result: { ...fakeRule, writingConstraints: command.writingConstraints }
+      });
+    });
+    const app = buildApp({ rule: { createRule } });
+    const response = await app.request(`/api/v1/projects/${PROJECT_ID}/rules`, {
+      method: "POST",
+      headers: writeHeaders(`rule.create:${RULE_ID}`),
+      body: JSON.stringify({ chapter_number: 1, detailed_outline: "", writing_constraints: special })
+    });
+    expect(response.status).toBe(201);
+    expect(await response.text()).toContain(
+      '"writing_constraints":{"__proto__":{"sentinel":1},"constructor":"规则"}'
+    );
+    expect(createRule).toHaveBeenCalledOnce();
   });
 
   it("POST /projects/{id}/rules volume_id=null 原样进入命令边界", async () => {

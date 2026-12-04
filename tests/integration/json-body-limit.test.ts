@@ -46,6 +46,7 @@ describe("#77 动态 JSON body limit", () => {
     ["POST", "/api/v1/projects/id/rules", "longConfig"],
     ["PATCH", "/api/v1/rules/id", "longConfig"],
     ["PATCH", "/api/v1/outlines/id", "longConfig"],
+    ["POST", "/api/v1/projects/id/outlines", "longConfig"],
     ["PATCH", "/api/v1/chapters/id/draft", "draft"],
     ["POST", "/api/v1/future-json-route", "compact"]
   ] as const)("%s %s → %s 档", (method, path, tier) => {

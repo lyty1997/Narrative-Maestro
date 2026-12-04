@@ -89,15 +89,31 @@ function revisionConflict(
   });
 }
 
+function withoutLegacyDroppedKey(
+  value: Readonly<Record<string, unknown>>
+): Readonly<Record<string, unknown>> {
+  return Object.fromEntries(Object.entries(value).filter(([key]) => key !== "__proto__"));
+}
+
 export function createRuleService(deps: Readonly<RuleServiceDeps>): RuleService {
   return {
     createRule(ctx, requestContext, command, opts) {
       const ruleId = createUuidV7();
       // API 契约声明 volume_id 缺省与 null 等价；先规范化再 hash，避免同一业务请求重试误判冲突。
-      const requestHash = computeRequestHash(opts.operationType, {
+      const intent = {
         ...command,
         volumeId: command.volumeId ?? null
-      });
+      };
+      const requestHash = computeRequestHash(opts.operationType, intent);
+      // 旧版 z.record 只重建这两个顶层对象，嵌套自有键一直属于请求身份。
+      const legacyHash =
+        Object.hasOwn(intent.writingConstraints, "__proto__") || Object.hasOwn(intent.hookDesign, "__proto__")
+          ? computeRequestHash(opts.operationType, {
+              ...intent,
+              writingConstraints: withoutLegacyDroppedKey(intent.writingConstraints),
+              hookDesign: withoutLegacyDroppedKey(intent.hookDesign)
+            })
+          : undefined;
       const requestedVolumeId = command.volumeId;
       return deps.withIdempotentUnitOfWork(
         ctx,
@@ -105,6 +121,7 @@ export function createRuleService(deps: Readonly<RuleServiceDeps>): RuleService 
           operationType: opts.operationType,
           idempotencyKey: opts.idempotencyKey,
           requestHash,
+          ...(legacyHash === undefined ? {} : { legacyRuleSnapshotHash: legacyHash }),
           successStatus: 201,
           resourceType: "rule",
           resourceIdOf: (rule) => rule.id,

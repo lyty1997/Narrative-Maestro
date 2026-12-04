@@ -21,11 +21,10 @@ import {
   TemplateIdSchema,
   UuidSchema
 } from "./common.ts";
-import { createBoundedJsonObjectSchema } from "./json-object.ts";
+import { createBoundedJsonObjectSchema, JsonObjectSchema } from "./json-object.ts";
 import { PostgresTextSchema } from "./postgres.ts";
 
 // 出站 JSONB 只验证 object 形状；入站另用有字节/深度/JSON 值边界的 schema，避免把越界对象写进 PG。
-const JsonObjectSchema = z.record(z.string(), z.unknown());
 const ProjectConfigSchema = createBoundedJsonObjectSchema(16 * 1024);
 
 // POST /api/v1/projects 入站。

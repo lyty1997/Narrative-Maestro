@@ -5855,3 +5855,268 @@ session 轮换、活跃列表重读、同步交接与停止后恢复。真实 Ch
 **交接与剩余条件**：本轮仅新增验收测试及本记录，未修改生产逻辑、未提交推送，也未修改 Issue 状态。#171 的
 验收证据已整理，仍需用户授权后同步和关闭；#163 关闭条件要求 #171 先独立关闭，并需让新增测试经过目标分支 CI。
 本环境没有主动触发平台上下文压缩的工具，本段为交接摘要，并非实际压缩结果。
+
+### 2026-12-03 | #176 / #193 Outline 存储地基
+
+**基线与顺序**：`dev@7972ea27895667f79836ee05b102049abe0934db` 与
+`main@2179ee471d316fc05aca4e1c28c2eab1a17eb6f9` 的 tree 相同。#176 的七个直接子项 #193–#199 均开放，
+#178 和 #192 已关闭；先实现只依赖 #178 的 #193。后续 #194 独立于 #193，#195–#198 依赖两者，#199 依赖
+#196 与 #198。以下是交接摘要；本环境没有主动触发平台上下文压缩的工具，尚未实际压缩。
+
+**本项不变量**：新迁移建立 tenant/project 复合归属、自引用 parent FK、根与子层均生效的 active sibling order
+唯一索引、active tree 索引，以及强制 tenant RLS；软删历史不占用排序。Drizzle 列镜像、领域记录和数据库行映射
+随迁移落地；Repository、Service、wire DTO 和 API 仍由后续子项负责。该设计沿用 #178 已确认真相源。
+
+**反例与自审**：使用仓库固定 PostgreSQL 16 镜像在一次性隔离容器验证 fresh migration 与 0011 down/up；真实 PG
+覆盖跨 tenant/project 父节点、失配项目、RLS 读写、根层/子层排序冲突、软删复用及非法字段的失败残留。
+在隔离数据库副本中分别去掉根层 `NULLS NOT DISTINCT` 和 parent FK，两项行为测试均按预期失败。
+首轮自审另发现 `z.record` 会静默丢弃 JSON 的 `__proto__` 键：先用新测试复现失败，再把本次数据库 mapper 改成
+保持原对象的类型守卫，并用真实 JSONB → Drizzle → domain 的读取覆盖该键。现有共享 `createBoundedJsonObjectSchema`
+也调用同一种解析器；实际 `ProjectPatchRequestSchema` 的 `model_preferences.__proto__` 已复现解析后丢失，
+Project / Rule 出站对象也有同类解析器。#194 实现共享 ABI 时须覆盖受影响的入站与出站路径，不能把本次 mapper 修复
+误认为修复了共享入口。
+
+**验证与边界**：最终 `LLM_DEEPSEEK_SMOKE=0 pnpm verify` 为 1,433 项通过、1 项可选外部模型测试跳过；隔离
+PostgreSQL + Valkey 上 `pnpm test:db` 为 300 项通过、9 项跳过；跳过的两套真实 Gitea 集成未配置独立 Gitea，
+不能视为通过。另一独立 Compose 数据库通过仓库原生迁移脚本的首次和重复 migrate、完整 rollback、重新 migrate、
+角色检查及迁移 runner。两轮均为主执行者自审，并非独立第三方审查；首轮发现并修复上述 metadata 丢失，第二轮复核
+数据库所有权、RLS、回滚、约束反例和交接边界。未调用真实模型，未写入现有开发数据库或缓存。提交、推送、目标分支
+CI 和 Issue 关闭均尚未执行，需按授权处理。
+
+### 2026-12-03 | #193 交付与 #194 共享契约
+
+#193 已按授权提交并推送到 `dev@1ca78ded269af5eb1df34b0c5221fd65d2ac9d58`；
+[CI 47073102637](https://github.com/lyty1997/Narrative-Maestro/actions/runs/47073102637) 四项作业均成功，
+包含真实 PG integration 和 migration rollback/re-apply。验收证据已写入
+[#193 关闭评论](https://github.com/lyty1997/Narrative-Maestro/issues/193#issuecomment-7373311845)，Issue 已按 completed
+关闭，#176 直接子项索引已同步。
+
+#194 在 shared 根出口提供 Outline flat / tree / create / PATCH / delete / revision-current schema 与错误封套；
+树解析迭代检查节点和归属，保持同层确定顺序，不为合法深树引入未确认的深度上限。Issue 的“非法 UUIDv7”表述与
+已确认 API §1.5.1 有歧义：现有契约只要求 UUID 格式，不强制 v7 位型，因此保留合法非 v7 UUID 兼容。
+
+用户确认将既有 Project / Rule JSON 特殊键问题并入本项。实测旧解析器在入站和出站静默丢弃 `__proto__`，还会使
+其中的 NUL、大小与深度校验失效；先用四项反例复现，再改为保留完整键、验证并冻结实际 JSON 快照。真实 HTTP 路由、
+独立 PostgreSQL 的 Project / Rule 持久化与出站映射、Rule 同键重放和不同特殊键值的幂等冲突均已覆盖。
+自审发现直接 Zod 递归约 1,000 层触发 RangeError；保留 `z.lazy` 的公开节点 schema、改为逐节点迭代后，
+2,500 层合法树通过，循环输入明确拒绝。第二轮自审发现保留原 JSON 对象会破坏原有出站顶层快照语义；
+增加安全浅拷贝后，临时取消拷贝使回归用例失败，恢复文件的 SHA-256 与备份一致。另以编译反例确认 create
+请求类型曾错误要求可省略的默认字段，现区分 wire 输入与解析结果类型；独立子树 schema 原先未验证子节点
+父归属，反例复现后也在该入口检查身份、归属和顺序。两轮均为主执行者自审，并非独立第三方审查；
+以上为交接摘要，并非平台实际上下文压缩。
+
+最终 `LLM_DEEPSEEK_SMOKE=0 pnpm verify` 为 1,450 项通过、1 项可选外部模型测试跳过；隔离 PostgreSQL +
+Valkey 的 `pnpm test:db` 为 302 项通过、9 项真实 Gitea 集成因未配置独立实例而跳过。API 与 Web 生产构建通过；
+临时数据库、缓存容器及测试配置已清理。当前 #194 为本地工作树，尚未提交、推送、执行目标分支 CI 或关闭；
+真实模型和现有开发数据库未使用。
+
+### 2026-12-03 | #194 交付与 #195 活动树读取
+
+#194 已按授权提交并推送至 `dev@2181552f249ea26473096003c9932085a9769139`；
+[CI 47088253859](https://github.com/lyty1997/Narrative-Maestro/actions/runs/47088253859) 四项作业全部成功，
+其中包含 migration 与真实 PG 矩阵。[验收评论](https://github.com/lyty1997/Narrative-Maestro/issues/194#issuecomment-7375690099)
+已记录 UUID 版本口径、测试和两轮自审；Issue 已以 completed 关闭，#176 直接子项索引已回读同步。
+
+#195 按既定契约加入 tenant transaction 内的 `OutlineRepository.listActiveByProject`、纯组树函数、
+`OutlineService.getTree` 和项目 Outline GET。数据库查询同时约束 tenant、project 和 active，并保留 RLS；
+组树按节点 ID 建索引，拒绝重复身份、跨项目/租户、软删行、孤儿和无法从根消费的环；每层按 order / UUID 排序。
+真实 PG fixture 直接种入空树、多根多层、软删节点、软删父节点遗留的孤儿及不可达环，覆盖 repository、
+service、认证 HTTP、跨租户 404 和损坏时 500，检查重复读取稳定且不写 EventStore。
+
+实现前的本地对照发现：#194 的共享树 schema 可处理 2,500 层，但 Node 原生 `JSON.stringify` 对相同树
+抛 `RangeError`。本项 wire 映射、完整性检查和 JSON 输出均以迭代方式处理；先完整构建响应后再发送，循环、
+非 JSON 值和非有限数值失败时不发送部分成功。正常 JSON 的转义、特殊键及共享引用与原生序列化做了对照，
+同时验证 2,500 层树 HTTP 往返和 12,000 层 metadata 序列化。接口仍返回完整树，内存和响应体大小随树增长，
+分页不属于已确认的 M1 范围。
+
+对抗验证分别临时去掉组树环检查、repository 显式 tenant 谓词，以及恢复原生递归 JSON 输出：对应单测、
+绕过 RLS 的独立 tenant 条件测试和深树 HTTP 测试均变红，随后还原源码并逐文件核对 SHA-256。两轮主执行者自审分别复核读取/隔离、
+损坏闭包与 wire/生命周期；wire 映射另显式拒绝意外节点引用环。这些均为自审而非独立第三方审查，本段是
+交接摘要而非主动触发的平台上下文压缩。
+
+`LLM_DEEPSEEK_SMOKE=0 pnpm verify`：1,468 通过、1 项可选外部模型测试跳过；隔离 PostgreSQL + Valkey 的
+`pnpm test:db`：306 通过、9 项真实 Gitea 测试因未配置独立服务而跳过；API 与 Web 生产构建通过。未调用
+真实模型，未使用现有开发数据库或缓存；临时数据库、缓存与配置目录已清理。提交、推送、目标分支 CI 和 #195
+关闭尚未进行。下游 #196–#198 应复用已建立的 repository 与领域节点模型，不重新定义 wire DTO；完整树读取
+不创建节点、不加写锁、不发事件。
+
+### 2026-12-03 | #195 交付与 #196 幂等创建
+
+#195 已按授权提交并推送至 `dev@44c0c327f70300a8ea8e7eea3d38af42a860371e`；
+[CI 47094261876](https://github.com/lyty1997/Narrative-Maestro/actions/runs/47094261876) 的四项作业均成功。
+[验收评论](https://github.com/lyty1997/Narrative-Maestro/issues/195#issuecomment-7376530496) 已回读，Issue 已按
+completed 关闭，#176 子项索引已同步。
+
+#196 实现 Outline 创建纵切：请求按 long-config 256 KiB 分档，共享 schema 校验并填充默认值；service 在计算
+request hash 前规范化项目/父节点 UUID 并冻结 metadata，再由持久幂等 UoW 将节点、`outline.node_created` 和
+201 成功快照置于同一业务事务。根节点持项目独占锁，子节点先持项目共享锁防项目并发软删，再独占锁父节点；
+同级自动追加在锁内读取末尾并分配，尾部已到 1,000,000 上界时按既有 `outline.order_conflict` 拒绝。
+跨租户、跨项目或已删除父节点返回 `outline.not_found`；事件只存结构字段，不复制正文与 metadata。
+
+真实 PostgreSQL/API 定向测试覆盖 root/child、显式排序与默认追加、同 key 等价重放和不同意图冲突、特殊 JSON 键、
+非法请求在进入 UoW 前拒绝、两种项目软删先后顺序，以及事件写入、成功状态写入、快照投影失败的回滚和幂等终态。
+并发 barrier 验证同级追加；另用 `pg_stat_activity` 确认请求实际等待父节点行锁，用 `pg_blocking_pids` 确认项目
+软删实际等待子节点创建持有的共享锁。依次移除父锁、削弱项目锁、取消 metadata 冻结、跳过快照投影、撤销请求限额
+分档，五项测试分别在预期业务断言失败；源码还原后逐文件 SHA-256 一致。两轮均为主执行者自审，不是独立第三方审查；
+此处为交接摘要，并非主动触发平台上下文压缩。
+
+`LLM_DEEPSEEK_SMOKE=0 pnpm verify`：1,469 通过、1 项可选外部模型测试跳过；隔离 PostgreSQL + Valkey 的
+`pnpm test:db`：318 通过、9 项真实 Gitea 测试因未配置独立服务跳过；API/Web 构建通过。修复 lint 后重新运行
+完整 verify 和 16 项真实 PG 定向测试；未调用真实模型或使用现有开发数据库，临时服务已清理。
+下游 #197/#198 应保留项目先于节点的锁顺序，复用 shared DTO、活动节点仓储和 `outlineRecordToResource`，不得让
+独立写路径绕过 revision、父子归属或事件事务边界。#199 仍负责 create/delete 两个跨命令锁序的独立竞态验收。
+
+### 2026-12-03 | #196 交付与 #197 revision 更新
+
+#196 已按授权提交并推送至 `dev@9d6027f00b5ed779cb75077677555e49baa6c1ce`；
+[CI 47098188552](https://github.com/lyty1997/Narrative-Maestro/actions/runs/47098188552) 四项作业全部成功。
+[验收评论](https://github.com/lyty1997/Narrative-Maestro/issues/196#issuecomment-7377089849) 已回读，Issue 已以
+completed 关闭，#176 索引已同步。
+
+#197 新增 `PATCH /api/v1/outlines/{outline_id}`、活动节点查询及字段级 revision CAS。可写字段限定为
+title/body/metadata/order_index；先校验 expected revision，stale 统一返回 `outline.revision_conflict + current`，
+等值或只带 revision 的请求保留原时间戳、revision 和事件数。实际变化只推进一次 revision，并在同事务写入一条
+不含正文的 `outline.node_updated`；同级排序冲突使用既有 409。更新前保持项目共享锁，防止项目软删期间写入。
+
+对抗复核发现两处同源深度限制：已存历史 metadata 可深于当前写入上限，原生 JSON 序列化使成功或冲突 current
+响应溢出；共享 `canonicalJson` 递归比较使用户连修复该历史值也会触发 `RangeError`。现将相关响应序列化与共享
+规范化均改为迭代，真实 PG 的 2,500 层历史值可更新；HTTP 成功与冲突响应覆盖 12,000 层。规范化保留旧有限深度
+行为，并以已有 create 意图 hash golden 和固定种子 1,000 组输入对照旧算法，避免改变既有幂等身份。
+
+真实 PG/API 测试覆盖逐字段/组合更新、metadata 特殊键及等值、stale current、非法字段、跨租户、排序冲突、
+双请求 CAS barrier 和事件失败回滚。临时去掉 revision 条件、跳过 stale 检查、恢复旧递归比较、跳过事件写入、
+恢复原生成功或冲突序列化，六项测试分别在预期断言失败；还原后逐文件 SHA-256 一致。两轮为主执行者自审，
+不是独立第三方审查；本段是交接摘要，不表示主动触发了平台上下文压缩。
+
+`LLM_DEEPSEEK_SMOKE=0 pnpm verify`：1,474 通过、1 项可选外部模型测试跳过；隔离 PostgreSQL + Valkey 的
+`pnpm test:db`：325 通过、9 项真实 Gitea 测试因未配置独立服务跳过；API/Web 构建通过。补充认证和 CSRF 反例后，
+23 项真实 PG 定向测试、typecheck 与相关 lint 再次通过。未调用真实模型或使用现有开发数据库；临时服务已清理。
+#198 继续使用同一节点仓储、wire mapper 和项目先于节点的锁顺序，#199 独立验证 child-create 与 parent-delete
+的两个持锁顺序。
+
+### 2026-12-03 | #197 交付与 #198 叶子软删除
+
+#197 已按授权提交并推送至 `dev@ceba2ea1f3aed4d5980f6f37e0f09bdfdc96d8d1`；
+[CI 47102106682](https://github.com/lyty1997/Narrative-Maestro/actions/runs/47102106682) 四项作业全部成功。
+[验收评论](https://github.com/lyty1997/Narrative-Maestro/issues/197#issuecomment-7377721990) 已回读，Issue 已以
+completed 关闭，#176 索引已同步。
+
+#198 实现 `POST /api/v1/outlines/{outline_id}/delete`：幂等 UoW 首先处理重放；首次执行按项目共享锁、目标节点
+独占锁的顺序校验 active 归属，锁内先检查 revision 再检查 active child。仅叶子可用 CAS 设置软删时间并递增
+revision，节点、`outline.node_deleted` 和成功快照同事务；same-key 原样重放，新 key 访问已删节点返回 not-found。
+历史子节点不会级联删除；已软删子节点不阻止父节点删除。
+
+定向反例发现 #197 同源深度问题仍存在于幂等失败快照：5,000 层历史 metadata 的 stale 请求首次返回 409，
+但原生 JSON 序列化导致失败终态写入失败并停在 processing，随后无法同 key 重放。现将迭代 JSON 序列化能力放入
+shared；统一 API 响应与幂等 JSONB 持久化先保留原生 JSON 行为，仅栈不足时使用迭代回退。真实 PG 验证失败快照
+变为 failed-final 并可重放，另验证深层成功快照、SQL NULL、Date/undefined/非有限数与特殊键的既有语义；Rule 的
+普通、列表、成功重放和冲突响应也覆盖深层数据。
+
+真实 PG/API 测试覆盖 leaf/has-children、stale 优先及冻结 current、换 key、跨租户、认证/CSRF、非法输入、CAS 与
+事件/快照失败回滚。临时移除删除 CAS、stale 或 active child 门禁、恢复原幂等快照或冲突重放、跳过事件、恢复
+原生普通响应，七项测试均在预期断言失败；还原后逐文件 SHA-256 一致。两轮为主执行者自审，非独立第三方审查；
+本段为交接摘要，不表示主动触发了平台上下文压缩。
+
+`LLM_DEEPSEEK_SMOKE=0 pnpm verify`：1,476 通过、1 项可选外部模型测试跳过；隔离 PostgreSQL + Valkey 的
+`pnpm test:db`：336 通过、9 项真实 Gitea 测试因未配置独立服务跳过；API/Web 构建通过。未调用真实模型或使用
+现有开发数据库；临时服务已清理。#199 仍须强制验证 child-create 与 parent-delete 两种持锁顺序及删除任一侧锁的反例。
+
+### 2026-12-03 | #198 交付与 #199 跨命令竞态
+
+#198 已按授权提交并推送至 `dev@a345d0cf4a6083869954a318a19d7cc323269d25`；
+[CI 47106623362](https://github.com/lyty1997/Narrative-Maestro/actions/runs/47106623362) 四项作业全部成功。
+[验收评论](https://github.com/lyty1997/Narrative-Maestro/issues/198#issuecomment-7378546677) 已回读，Issue 已以
+completed 关闭，#176 索引已同步。
+
+#199 在真实 PostgreSQL 上用事务 barrier 强制两种持锁顺序，各重复三轮，并通过 `pg_stat_activity` 确认第二个
+请求确实等待 Outline 的 `FOR UPDATE` 行锁。create 先持锁并提交时，delete 返回 `outline.has_children`；delete
+先持锁并提交时，create 返回 `outline.not_found`。两侧分别断言最终行、事件、成功或失败的幂等快照，并查询不存在
+active child 指向 deleted parent。源码锁顺序符合已确认契约，本项无需修改生产协议。
+
+依次临时去掉 create 锁、去掉 delete 锁、将 child 检查提前到持锁前，三项 mutation 均被定向测试捕获；最后一种
+反例中 delete 错误返回 200。源码还原后 SHA-256 一致。两轮为主执行者自审，不是独立第三方审查；本段为交接摘要，
+不表示主动触发了平台上下文压缩。
+
+`LLM_DEEPSEEK_SMOKE=0 pnpm verify`：1,476 通过、1 项可选外部模型测试跳过；隔离 PostgreSQL + Valkey 的
+`pnpm test:db`：338 通过、9 项真实 Gitea 测试因未配置独立服务跳过。未调用真实模型或使用现有开发数据库。
+下一步完成 #199 的 dev CI 和关闭证据，再执行 #176 的完整生命周期集成验收及依赖图回读。
+
+### 2026-12-03 | #199 交付与 #176 纵切验收
+
+#199 已提交并推送至 `dev@bc3d301b8ab8d8f6f6aaa1f9f7bb2cd5fcfe0577`；
+[CI 47108930405](https://github.com/lyty1997/Narrative-Maestro/actions/runs/47108930405) 四项作业全部成功，
+[验收评论](https://github.com/lyty1997/Narrative-Maestro/issues/199#issuecomment-7378908682) 与关闭状态已回读。
+#176 的七个直接子项均以 completed 关闭，tracker 子项索引已同步。
+
+父级真实 PostgreSQL 集成链通过 HTTP 依次执行空树、根/子创建、树读取、PATCH、等值 no-op、stale/current、
+有子节点删除拒绝、叶子删除及同 key 重放，并断言最终活动树、历史行、逐节点事件流和幂等快照。GitHub 原生
+parent/sub-issue、子项 DAG 和 #221–#225 的消费依赖均已回读；#172 无宽依赖。迁移 up / rollback / re-apply
+在上述 CI 的数据库作业中通过。逐叶工日重估仍按既有计划等待全轮任务树冻结。
+
+父级验收完成后，按用户指示保持 #176 开放，通知用户 review 和决定合并；不将 dev 合并到 main。
+
+最终本地验证：`LLM_DEEPSEEK_SMOKE=0 pnpm verify` 1,476 通过、1 项可选外部模型测试跳过；隔离 PostgreSQL +
+Valkey 的 `pnpm test:db` 339 通过、9 项真实 Gitea 测试因未配置独立服务跳过。未使用现有开发数据库或真实模型。
+
+### 2026-12-03 | #176 复核后的十项修复
+
+在 `3849410` 上重放十条审查意见。真实 HTTP 创建和更新触发 PostgreSQL 写入错误时，驱动把测试正文和
+metadata 写进了异常文本。现在 API 请求、后台任务和进程日志共用数据库错误识别，只记录安全动词和可用的
+SQLSTATE。创建与改序复用同级锁。叶子探测带全 tenant/project/parent 条件，项目读取也在 SQL 内约束租户。
+活动树索引通过增量迁移与根节点优先顺序对齐。5,020 行对照中，在选择索引扫描的条件下，旧索引需要排序，
+新索引直接提供结果顺序，叶子查询用三个等值条件定位。
+
+入站文本与嵌套 JSON 拒绝未配对代理项，合法代理对可原样往返。项目详情、大纲树与规则列表在缓存二次写入时
+保留特殊自有键。旧 Rule 请求只在能证明记录于 0011 前已结算、旧形哈希一致时重放原快照。迁移后的记录、
+正文或嵌套键有变的请求、缺少终态证据的记录均沿用严格匹配。
+
+行锁用例通过独立观测连接核验实际等待，持锁者从进入屏障起就有清理路径。对手提前返回 400 后，可立即重新
+取得同一行锁。双连接配置下的 59 项定向用例通过。隔离 PostgreSQL、Valkey 与 Gitea 的完整数据库套件
+356 项通过。13 个迁移完成全量回滚、重施及结构核查，迁移 runner 的空库回滚检查通过。常规门禁
+1,479 项通过，跳过一项可选外部模型测试。两轮自审分别复核生产入口与反例的观察、断言和清理。
+
+### 2026-12-04 | 大纲树序列化内存修复
+
+完整树读取没有节点总量上限。旧实现把每个 JSON 键、值和标点分别保留到最后，宽 metadata 会放大临时对象
+开销；树映射还对每个 metadata 做了两次顶层快照。现在序列化器分批合并小片段，树映射只在最终共享 schema
+校验时做一次顶层快照，仍先完成序列化再提交响应。
+
+固定 400 个同级节点、每个节点含 3,000 个标量键的 28,891 字节 metadata，并保留相同映射实现，切回旧
+序列化器在 Node 22 的 256 MiB old-space 下 OOM；修复后实际 Hono 读取路由返回约 11.6 MB 响应，独立
+父进程校验全部节点 ID、metadata 和 children。跨批次转义、后段非法值的完整 500、特殊键及 2,500 层树
+也已覆盖。使用本机已有 Ubuntu 镜像、只读挂载、禁网络且自动删除的临时容器，在 384 MiB cgroup 内存、
+零 swap 和 256 MiB old-space 下分别以 Node 22.22.0 与 24.18.0 完成同一读取；容器内回读的限制为
+`memory.max=402653184`、`memory.swap.max=0`。
+
+`LLM_DEEPSEEK_SMOKE=0 pnpm verify`：1,482 项通过，1 项可选外部模型测试跳过。两轮自审分别核对生产
+调用链 / 校验语义和反例 / 子进程收尾；本环境未提供主动上下文压缩，以上是交接摘要，不表示已实际压缩。
+本次使用桩 service 和进程内 HTTP 请求，未测真实数据库及并发读取；完整树总量无硬上限，极端规模仍可能
+超出资源预算。尚未提交或推送。
+
+### 2026-12-04 | PR #321 章节版本消息补查
+
+合并 PR 的 [CI 47227010197](https://github.com/lyty1997/Narrative-Maestro/actions/runs/47227010197) 中，
+PostgreSQL 矩阵 355 通过、1 失败：旧 #87 测试假定最后插入的版本必排首位，但版本列表按毫秒时间戳和 SHA
+排序。进一步在进程内 HTTP 路由和隔离 PostgreSQL 同事务反例确认：页首可能是较旧的 Git commit，从该 SHA
+向旧历史读取会遗漏同页较新的 commit，导致已有 message 返回空串。
+
+用户确认后更新 `chapter-publish-spec.md §5.1`：保留原有历史窗口快路径，仅对未命中的本页 SHA 精确补查；
+每批最多并发 4 个，所有请求结算后才处理失败，HTTP 一页至多 50 次补查。分页顺序、cursor、PG 事务边界与
+既有 `gitea.unavailable` 错误码不变。不存在或不匹配的 ref 仍回退空串。旧 50 项测试改为校验完整 SHA 集合
+和消息，不再假定同毫秒插入顺序；另以真实 PG 同事务插入固定逆序 SHA 验证该反例。
+
+旧实现的 HTTP 与隔离 PG 反例均失败，新实现通过；隔离 PG 的章节服务套件 64 项通过。HTTP 定向测试 5 项通过，
+覆盖空页、真实空 message、深页、缺失 / 不匹配 ref、50 项补查、503 和失败收敛。临时放开并发上限使测试观测
+49 而非 4 个并发；改成失败即返回使等待结算测试失败；恢复源码后 SHA-256 与 mutation 前一致并复测通过。
+`LLM_DEEPSEEK_SMOKE=0 pnpm verify` 为 1,487 项通过、1 项可选外部模型测试跳过。两轮为主执行者自审，
+并非独立审查；环境未提供主动上下文压缩，上述记录是交接摘要。真实 PG 测试使用桩 Git 历史；真实 Gitea
+正常版本链由现有 CI 覆盖，补查最坏每页可能增加 50 次请求及相应延迟。
+
+### 2026-12-04 | 真实 Gitea 补查与同源测试复核
+
+第二轮审查发现真 Gitea 的 50 版本测试也把最后插入误作排序首项，现改为核对 50 个已登记 SHA 的完整集合和
+逐项 message。另新增真 PostgreSQL + 真 Gitea 反例：两个版本在同一事务登记，中间穿插 12 个未登记 commit；
+无论同毫秒 SHA 排序选中哪个锚点，首次历史窗口都无法包含另一版本，必须精确补查才能返回两条 message。
+
+使用随机本地端口的临时 PostgreSQL/AGE 与 Gitea 容器运行两项真实服务测试，2 项通过、7 项未选中；两容器均已
+自动删除，没有连接既有开发服务。上述结果补充前一节的桩 Git 反例，不代表生产数据库已迁移。

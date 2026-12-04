@@ -15,6 +15,7 @@ import type {
   ChapterService,
   DirectorService,
   DirectorSideService,
+  OutlineService,
   ProjectService,
   ReviewerService,
   RuleService,
@@ -31,6 +32,7 @@ import { createAuthLifecycleRoutes, createAuthMeRoutes } from "./routes/auth.ts"
 import { createChapterRoutes } from "./routes/chapters.ts";
 import { createDirectorRoutes } from "./routes/director.ts";
 import { createProjectRoutes } from "./routes/projects.ts";
+import { createOutlineRoutes } from "./routes/outlines.ts";
 import { createRuleRoutes } from "./routes/rules.ts";
 import type { AppEnv } from "./types.ts";
 
@@ -39,6 +41,7 @@ export interface AppDeps {
   readonly projectService: ProjectService;
   readonly chapterService: ChapterService;
   readonly ruleService: RuleService;
+  readonly outlineService: OutlineService;
   readonly directorService: DirectorService;
   readonly directorSideService: DirectorSideService;
   readonly writerGenerationService: WriterGenerationService;
@@ -65,6 +68,7 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
   app.route("/api/v1/auth", createAuthMeRoutes());
   app.route("/api/v1/projects", createDirectorRoutes(deps));
   app.route("/api/v1/projects", createProjectRoutes(deps));
+  app.route("/api/v1/outlines", createOutlineRoutes(deps));
   app.route("/api/v1/chapters", createChapterRoutes(deps));
   app.route("/api/v1/rules", createRuleRoutes(deps));
 

@@ -8,13 +8,14 @@
  * 生产/dev 启动入口：校验配置（生产硬断言失败即退出）→ 装配 container（真 PG）→ createApp → serve。
  */
 import { serve } from "@hono/node-server";
+import { databaseErrorDiagnostic } from "@narrative-maestro/core";
 import { ZodError } from "zod";
 
 import { createApp } from "./app.ts";
 import type { AppConfig } from "./config/env.ts";
 import { loadAppConfig } from "./config/env.ts";
 import { buildContainer } from "./container.ts";
-import { rootLogger } from "./lib/logger.ts";
+import { errorLogFields, rootLogger } from "./lib/logger.ts";
 
 const GRACEFUL_SHUTDOWN_TIMEOUT_MS = 45_000;
 
@@ -37,6 +38,7 @@ async function main(): Promise<void> {
     projectService: container.projectService,
     chapterService: container.chapterService,
     ruleService: container.ruleService,
+    outlineService: container.outlineService,
     directorService: container.directorService,
     directorSideService: container.directorSideService,
     writerGenerationService: container.writerGenerationService,
@@ -74,12 +76,12 @@ async function main(): Promise<void> {
         .then(() => {
           const hadError = httpErr !== undefined;
           if (hadError) {
-            console.error("HTTP server 关闭出错：", httpErr);
+            console.error("HTTP server 关闭出错：", databaseErrorDiagnostic(httpErr) ?? httpErr);
           }
           process.exit(hadError ? 1 : exitCode);
         })
         .catch((closeErr: unknown) => {
-          console.error("关闭 API 外部资源出错：", closeErr);
+          console.error("关闭 API 外部资源出错：", databaseErrorDiagnostic(closeErr) ?? closeErr);
           process.exit(1);
         });
     });
@@ -88,8 +90,7 @@ async function main(): Promise<void> {
       rootLogger.error(
         {
           event: "writer.shutdown_failed",
-          err_message: writerCloseErr instanceof Error ? writerCloseErr.message : String(writerCloseErr),
-          stack: writerCloseErr instanceof Error ? writerCloseErr.stack : undefined
+          ...errorLogFields(writerCloseErr)
         },
         "Writer 关闭失败，等待 container 关闭流程汇总错误"
       );
@@ -98,9 +99,7 @@ async function main(): Promise<void> {
       rootLogger.error(
         {
           event: "reviewer.shutdown_failed",
-          err_message:
-            reviewerCloseErr instanceof Error ? reviewerCloseErr.message : String(reviewerCloseErr),
-          stack: reviewerCloseErr instanceof Error ? reviewerCloseErr.stack : undefined
+          ...errorLogFields(reviewerCloseErr)
         },
         "Reviewer 关闭失败，等待 container 关闭流程汇总错误"
       );
@@ -109,8 +108,7 @@ async function main(): Promise<void> {
       rootLogger.error(
         {
           event: "director_side.shutdown_failed",
-          err_message: sideCloseErr instanceof Error ? sideCloseErr.message : String(sideCloseErr),
-          stack: sideCloseErr instanceof Error ? sideCloseErr.stack : undefined
+          ...errorLogFields(sideCloseErr)
         },
         "Director side 提前关闭失败"
       );
@@ -120,9 +118,7 @@ async function main(): Promise<void> {
       rootLogger.error(
         {
           event: "director.shutdown_failed",
-          err_message:
-            directorCloseErr instanceof Error ? directorCloseErr.message : String(directorCloseErr),
-          stack: directorCloseErr instanceof Error ? directorCloseErr.stack : undefined
+          ...errorLogFields(directorCloseErr)
         },
         "Director 关闭失败，等待 container 关闭流程汇总错误"
       );
@@ -139,16 +135,13 @@ async function main(): Promise<void> {
   // 由编排层 restart 拉起，而非带病继续运行。Node 默认也会因此杀进程，这里显式接管以确保 DB 连接被 drain。
   process.on("uncaughtException", (err: Error) => {
     rootLogger.fatal(
-      { event: "process.uncaught_exception", err_message: err.message, stack: err.stack },
+      { event: "process.uncaught_exception", ...errorLogFields(err) },
       "未捕获异常，触发优雅关闭"
     );
     shutdown("uncaughtException", 1);
   });
   process.on("unhandledRejection", (reason: unknown) => {
-    const detail =
-      reason instanceof Error
-        ? { err_message: reason.message, stack: reason.stack }
-        : { err_message: String(reason) };
+    const detail = errorLogFields(reason);
     rootLogger.fatal(
       { event: "process.unhandled_rejection", ...detail },
       "未处理的 Promise rejection，触发优雅关闭"
@@ -158,6 +151,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((err: unknown) => {
-  console.error("[fatal] API 启动失败：", err);
+  console.error("[fatal] API 启动失败：", databaseErrorDiagnostic(err) ?? err);
   process.exit(1);
 });

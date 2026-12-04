@@ -22,6 +22,8 @@ export interface IdempotencyBeginInput {
   requestHash: string;
   // 仅用于已上线规范化规则的向后兼容：调用方枚举语义等价的旧 hash；新记录始终写 requestHash。
   compatibleRequestHashes?: readonly string[];
+  // 有损旧解析器的候选值只可读取已证实的历史终态；绝不能参与 reclaim。
+  legacyRuleSnapshotHash?: string;
   // 仅新记录写入；同 key+hash 的 reclaim 必须保留并返回首次值，忽略本次候选。
   operationContext?: unknown;
   expiresAt: Date;

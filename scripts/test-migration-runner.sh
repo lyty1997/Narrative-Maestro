@@ -125,12 +125,14 @@ assert_equals "$state" "false|0" "rollback schema/账本"
 empty_rollback_output="$(cd "$ROUNDTRIP_FIXTURE" && bash scripts/db-rollback.sh)"
 assert_contains "$empty_rollback_output" "账本为空，无已应用迁移可回滚" "空账本 rollback"
 
-echo "▶ 验证含父表 trigger DDL 的 down 在缺少父表时可安全空跑"
+echo "▶ 验证触发器、索引与视图的 down 在空库可安全执行"
 for down in \
   packages/core/migrations/0005_idempotency_operation_context.down.sql \
   packages/core/migrations/0008_main_conversations_and_messages.down.sql \
   packages/core/migrations/0009_review_reports.down.sql \
-  packages/core/migrations/0010_review_reports_delete_guard.down.sql; do
+  packages/core/migrations/0010_review_reports_delete_guard.down.sql \
+  packages/core/migrations/0012_outline_tree_order.down.sql \
+  packages/core/migrations/0013_rule_json_replay_boundary.down.sql; do
   psql_db "$ROUNDTRIP_DB" --single-transaction --file=- < "$down"
 done
 restored_review_function="$(

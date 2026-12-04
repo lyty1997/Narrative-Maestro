@@ -6,25 +6,33 @@
 
 /**
  * 行 → domain record 映射。多数表 Drizzle `$inferSelect` 与 domain record 结构相容，Repository 直接返回行；
- * 仅以下四类「DB 列宽于 domain」需窄化：
+ * 仅以下「DB 列宽于 domain」需窄化：
  *   - event_store.actor_type（可空 text） / entity_ref（可空 jsonb）→ domain 要求非空 ActorType / EntityRef
  *   - idempotency_keys.operation_type（text）→ domain OperationType（联合）
  *   - llm_usage_events.task_kind（text）→ domain TaskKind（联合 + 模板字面量）
  *   - review_reports.issues / cross_chapter_signals（jsonb unknown）→ 严格 internal Reviewer schema
+ *   - outlines.metadata（jsonb unknown）→ domain JSON object
  * 窄化用 zod parse / 类型守卫，不用 `as`。
  */
 import { z } from "zod";
 
 import { OperationTypeSchema, TaskKindSchema } from "@narrative-maestro/shared";
 
-import type { eventStore, idempotencyKeys, llmUsageEvents, reviewReports } from "../../db/schema.ts";
+import type {
+  eventStore,
+  idempotencyKeys,
+  llmUsageEvents,
+  outlines,
+  reviewReports
+} from "../../db/schema.ts";
 import { ReviewReportRecordSchema } from "../../domain/review-report.ts";
 import type { ReviewReportRecord } from "../../domain/review-report.ts";
 import type {
   ActorType,
   EventStoreRecord,
   IdempotencyRecord,
-  LlmUsageEventRecord
+  LlmUsageEventRecord,
+  OutlineRecord
 } from "../../domain/records.ts";
 
 // insert/update ... returning() 后取唯一行；拿不到说明写入异常。
@@ -74,6 +82,18 @@ export function toIdempotencyRecord(row: typeof idempotencyKeys.$inferSelect): I
 
 export function toLlmUsageEventRecord(row: typeof llmUsageEvents.$inferSelect): LlmUsageEventRecord {
   return { ...row, taskKind: TaskKindSchema.parse(row.taskKind) };
+}
+
+function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const prototype = Reflect.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+/** 保留数据库 JSON 对象的全部键；不要用会重建对象并丢弃特殊键的解析器。 */
+export function toOutlineRecord(row: typeof outlines.$inferSelect): OutlineRecord {
+  if (!isPlainJsonObject(row.metadata)) throw new Error("outlines.metadata 必须为 JSON 对象");
+  return { ...row, metadata: row.metadata };
 }
 
 /** 读取端与写入端共用同一严格 schema；畸形历史 JSON 响亮失败，不向上层伪装有效报告。 */

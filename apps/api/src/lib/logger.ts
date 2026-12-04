@@ -12,8 +12,19 @@
  */
 import pino from "pino";
 import type { Logger } from "pino";
+import { databaseErrorDiagnostic } from "@narrative-maestro/core";
 
 export type AppLogger = Logger;
+
+/** 错误的自由文本只能在排除数据库错误后记录；日志字段脱敏无法撤回已经拼进字符串的 SQL 参数。 */
+export function errorLogFields(error: unknown): Readonly<Record<string, string | undefined>> {
+  return (
+    databaseErrorDiagnostic(error) ??
+    (error instanceof Error
+      ? { err_message: error.message, stack: error.stack }
+      : { err_message: String(error) })
+  );
+}
 
 /**
  * 建根 logger。约定：

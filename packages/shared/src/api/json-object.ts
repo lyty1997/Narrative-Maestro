@@ -12,12 +12,27 @@ import { PostgresTextSchema } from "./postgres.ts";
 const MAX_JSON_NESTING_DEPTH = 20;
 const utf8Encoder = new TextEncoder();
 
+/** 保留 JSON 自有键，避免重建 record 时静默丢弃 __proto__ 等合法内容。 */
+export const JsonObjectSchema = z
+  .custom<Record<string, unknown>>(
+    (value) => {
+      if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+      try {
+        const prototype = Reflect.getPrototypeOf(value);
+        return prototype === Object.prototype || prototype === null;
+      } catch {
+        return false;
+      }
+    },
+    { message: "必须为普通 JSON 对象" }
+  )
+  // 展开会定义自有属性（不会调用 __proto__ setter），也保留原 record 解析器的顶层快照语义。
+  .transform((value) => ({ ...value }));
+
 function jsonStructureError(value: unknown, depth: number, ancestors: WeakSet<object>): string | undefined {
   if (value === null || typeof value === "boolean") return undefined;
   if (typeof value === "string") {
-    return PostgresTextSchema.safeParse(value).success
-      ? undefined
-      : "字符串值不得包含 PostgreSQL 无法表示的 NUL";
+    return PostgresTextSchema.safeParse(value).success ? undefined : "字符串值包含 PostgreSQL 无法表示的字符";
   }
   if (typeof value === "number") {
     return Number.isFinite(value) ? undefined : "只允许有限数值";
@@ -32,7 +47,7 @@ function jsonStructureError(value: unknown, depth: number, ancestors: WeakSet<ob
     if (prototype !== Object.prototype && prototype !== null) return "只允许普通 JSON object";
     for (const key of Object.keys(value)) {
       if (!PostgresTextSchema.safeParse(key).success) {
-        return "object key 不得包含 PostgreSQL 无法表示的 NUL";
+        return "object key 包含 PostgreSQL 无法表示的字符";
       }
     }
   }
@@ -48,27 +63,39 @@ function jsonStructureError(value: unknown, depth: number, ancestors: WeakSet<ob
 }
 
 export function createBoundedJsonObjectSchema(maxBytes: number) {
-  return z.record(z.string(), z.unknown()).superRefine((value, ctx) => {
-    let structureError: string | undefined;
+  return JsonObjectSchema.transform((value, ctx) => {
     try {
-      structureError = jsonStructureError(value, 1, new WeakSet<object>());
-    } catch {
-      structureError = "对象结构无法安全读取";
-    }
-    if (structureError !== undefined) {
-      ctx.addIssue({ code: "custom", message: structureError });
-      return;
-    }
+      const structureError = jsonStructureError(value, 1, new WeakSet<object>());
+      if (structureError !== undefined) {
+        ctx.addIssue({ code: "custom", message: structureError });
+        return z.NEVER;
+      }
 
-    let serialized: string;
-    try {
-      serialized = JSON.stringify(value);
+      // 用一次 JSON 往返冻结实际将被传输的值；随后再次检查快照，防止 getter 在两次读取之间改变内容。
+      const serialized: unknown = JSON.stringify(value);
+      if (typeof serialized !== "string") {
+        ctx.addIssue({ code: "custom", message: "对象必须可序列化为 JSON" });
+        return z.NEVER;
+      }
+      if (utf8Encoder.encode(serialized).byteLength > maxBytes) {
+        ctx.addIssue({ code: "custom", message: `UTF-8 JSON 序列化后不得超过 ${maxBytes} 字节` });
+        return z.NEVER;
+      }
+      const snapshot: unknown = JSON.parse(serialized);
+      const object = JsonObjectSchema.safeParse(snapshot);
+      if (!object.success) {
+        ctx.addIssue({ code: "custom", message: "序列化结果必须为 JSON 对象" });
+        return z.NEVER;
+      }
+      const snapshotError = jsonStructureError(object.data, 1, new WeakSet<object>());
+      if (snapshotError !== undefined) {
+        ctx.addIssue({ code: "custom", message: snapshotError });
+        return z.NEVER;
+      }
+      return object.data;
     } catch {
-      ctx.addIssue({ code: "custom", message: "对象必须可序列化为 JSON" });
-      return;
-    }
-    if (utf8Encoder.encode(serialized).byteLength > maxBytes) {
-      ctx.addIssue({ code: "custom", message: `UTF-8 JSON 序列化后不得超过 ${maxBytes} 字节` });
+      ctx.addIssue({ code: "custom", message: "对象结构无法安全读取或序列化" });
+      return z.NEVER;
     }
   });
 }

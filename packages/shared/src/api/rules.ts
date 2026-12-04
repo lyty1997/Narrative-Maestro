@@ -14,12 +14,11 @@
 import { z } from "zod";
 
 import { UuidSchema } from "./common.ts";
-import { createBoundedJsonObjectSchema } from "./json-object.ts";
+import { createBoundedJsonObjectSchema, JsonObjectSchema } from "./json-object.ts";
 import { PostgresTextSchema } from "./postgres.ts";
 
 const RevisionSchema = z.number().int().min(1).max(2_147_483_647);
 const ChapterNumberSchema = z.number().int().min(1).max(100_000);
-const JsonObjectSchema = z.record(z.string(), z.unknown());
 const WritingConstraintsSchema = createBoundedJsonObjectSchema(32 * 1024);
 const HookDesignSchema = createBoundedJsonObjectSchema(16 * 1024);
 

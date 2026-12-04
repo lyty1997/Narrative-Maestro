@@ -384,7 +384,7 @@ interface OutlineRepository {
   findActiveById(outlineId: OutlineId): Promise<OutlineRecord | null>;
   lockActiveById(outlineId: OutlineId): Promise<OutlineRecord | null>;
   findLastSibling(projectId: ProjectId, parentId: OutlineId | null): Promise<OutlineRecord | null>;
-  hasActiveChildren(outlineId: OutlineId): Promise<boolean>;
+  hasActiveChildren(projectId: ProjectId, outlineId: OutlineId): Promise<boolean>;
   insertOutline(input: OutlineInsert): Promise<OutlineRecord>;
   updateOutline(input: OutlineRevisionPatch): Promise<OutlineRecord | null>;
   softDeleteOutline(input: { outlineId: OutlineId; expectedRevision: number }): Promise<OutlineRecord | null>;
@@ -395,6 +395,8 @@ interface OutlineRepository {
 递归 `children` wire tree 由 service / mapper 构造并再次断言 parent 闭包、无环和同层顺序，Repository 不返回 HTTP DTO。
 空树合法。create 根节点时 service 先锁 active Project；create 子节点与 delete 时均调用 `lockActiveById(parent/target)`，
 让“同 parent 追加 child”和“删除该 parent”争用同一行锁，避免叶子检查后又插入 child 的 TOCTOU。
+对现有节点写入 `orderIndex` 也须先取得该同级集合的排号锁：根节点独占项目行，子节点先共享锁项目、再独占父行。取得锁后再读取 current 并校验 revision。
+叶子检查带当前 tenant、project 和 parent 三个等值条件，活动树索引的 parent 列按 `ASC NULLS FIRST` 排列。
 
 `parent_id / node_type` 不进入 M1 `OutlineRevisionPatch`；可写字段只有 `title / body / metadata / orderIndex`。
 无变化由 service 在 UPDATE 前短路；实际 UPDATE 和 soft delete 都在单条语句校验 expected revision 并内部 `revision + 1`。
@@ -854,6 +856,7 @@ processing/retryable/final/replay 语义。
 
 ### 8.2a RuleService
 
+- 历史 `rule.create` 的 record 解析器曾丢弃 `writing_constraints / hook_design` 的顶层 `__proto__`。按迁移先于应用的升级顺序，已在本库 `0011_outlines` 记账前结算的成功或最终失败可以按旧表示重放原快照。其余记录保留完整 hash 比较；嵌套键、其他字段和未结算写入不使用该兼容路径。
 - `createRule` 使用 `operationType="rule.create"`、201 成功语义和 Rule wire snapshot；先校验 active Project，再按与 Chapter 相同规则解析真实 Volume。`insertRule` 的 `(tenant_id, project_id, chapter_number) WHERE deleted_at IS NULL` 唯一冲突翻译为 final `rule.chapter_conflict`；Rule 与 `rules.created`、幂等成功快照同事务。
 - `listRules` 先验证 active Project，再调用 cursor Repository；GET 不产事件。
 - `patchRule` 直接走 `withTenantTransaction`，不经过幂等 UoW。读取 active Rule 后，Project 与 active Volume

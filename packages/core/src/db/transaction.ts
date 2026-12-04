@@ -24,6 +24,7 @@ import type { ChapterVersionRepository } from "../repositories/chapter-version-r
 import type { ConversationRepository } from "../repositories/conversation-repository.ts";
 import type { EventStoreRepository } from "../repositories/eventstore-repository.ts";
 import type { IdempotencyRepository } from "../repositories/idempotency-repository.ts";
+import type { OutlineRepository } from "../repositories/outline-repository.ts";
 import type { ProjectRepository } from "../repositories/project-repository.ts";
 import type { ReviewReportRepository } from "../repositories/review-report-repository.ts";
 import type { RuleRepository } from "../repositories/rule-repository.ts";
@@ -40,6 +41,7 @@ export interface TenantDb {
   conversations: ConversationRepository;
   volumes: VolumeRepository;
   rules: RuleRepository;
+  outlines: OutlineRepository;
   chapters: ChapterRepository;
   // chapter_versions 台账（A.11）：与 chapters 同租户事务内写，append chapter.published 同事务原子（§7.2）。
   chapterVersions: ChapterVersionRepository;
@@ -113,6 +115,7 @@ export interface IdempotentUowOptionsBase<T> extends CommandContext {
   processingTtlMs?: number;
   // 历史规范化兼容值；只能由 service 从同一 domain command 的等价旧表示计算，不能用来放宽业务差异。
   compatibleRequestHashes?: readonly string[];
+  legacyRuleSnapshotHash?: string;
   // 业务成功语义状态：资源新建=201 / 其余=200。写入幂等表 response_status；apps/api replay 时复用（meta 仍用当次请求）。
   // 这是"业务成功语义"（是否新建资源）而非 HTTP method/route，故不违反 §8「HTTP 概念不进 service」。
   successStatus: number;

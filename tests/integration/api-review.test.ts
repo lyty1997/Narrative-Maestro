@@ -20,6 +20,7 @@ import type {
 import { DomainError } from "@narrative-maestro/core";
 
 import { createApp } from "../../apps/api/src/app.ts";
+import { createUnexpectedOutlineService } from "../helpers/outline-service.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
 import { createUnexpectedDirectorSideService } from "../helpers/director-side-service.ts";
 
@@ -174,6 +175,7 @@ function buildApp(
     projectService,
     chapterService: { ...chapterService, ...chapterOverrides },
     ruleService,
+    outlineService: createUnexpectedOutlineService(),
     directorService: {
       listMessages: reject,
       createMessage: reject,

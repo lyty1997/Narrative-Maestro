@@ -216,7 +216,7 @@ publish(ctx, requestContext, command: PublishChapterCommand, opts: CommandContex
 
 Gitea 1.24.6 端点按运行实例 swagger 校准（review #6）。
 
-- `GET /versions`：`ChapterVersionRepository.listVersions(chapterId, {cursor,limit})`（PG，`created_at desc, sha desc`，source/author/sha/created_at 权威），再向 Gitea `GET /repos/{owner}/{repo}/commits?sha=main&path={filePath}&limit&page` 按 sha 取 commit message 拼 `ChapterVersionResource[]`（D5）。Gitea 不可用 → `gitea.unavailable`。
+- `GET /versions`：`ChapterVersionRepository.listVersions(chapterId, {cursor,limit})`（PG，`created_at desc, sha desc`，source/author/sha/created_at 权威），再向 Gitea 的 commits API 按版本 SHA 取 commit message 拼 `ChapterVersionResource[]`（D5，查询和补查见 §5.1-2）。Gitea 不可用 → `gitea.unavailable`。
 - `GET /versions/{sha}`：`getVersion` = `GET /repos/{owner}/{repo}/raw/{filePath}?ref={sha}`（**`ref` 是 query，不是路径段**——review #6）取正文 → `ChapterVersionContentResource`；ref/文件不存在 → `gitea.version_not_found`；Gitea 网络/5xx → `gitea.unavailable`（落地经 `callGitea` 包装，§5.1-3）。正文 > 1e6 字符为 M1 边界外（章节正文极少超；超限 stream/下载留后续，契约 §7.5）。
 - `GET /diff?base&head`：**`/compare` 在 1.24.6 仅返回 `{commits,total_commits}`、无 diff 文本（review #6 / D11）**——改为 `getVersion(base)` + `getVersion(head)` 取两版 raw 正文，在 **TS 端**算 unified diff（jsdiff `structuredPatch` 统计增删行 + `createTwoFilesPatch` 出文本）→ `ChapterDiffResource{ diff_unified, stats:{added_lines,removed_lines}, diff_truncated }`；`diff_unified` > 1e6 → 截断 + `diff_truncated=true`（增删行取截断前全量）。任一 sha 不存在 → `gitea.version_not_found`；Gitea 网络/5xx → `gitea.unavailable`。
 
@@ -230,9 +230,8 @@ Gitea 1.24.6 端点按运行实例 swagger 校准（review #6）。
    `listCommits(gitRepoPath, filePath, { ref, limit }): Promise<readonly GitCommitMeta[]>`（`GitCommitMeta = { sha, message }`）。
    GiteaClient 同实例实现三端口交集（`createGiteaClient` 返回 `GitRepoProvisioner & GitContentStore & GitHistoryReader`）。版本读消费 `GitContentStore.getFile`（正文）+ `GitHistoryReader.listCommits`（message）。
 
-2. **listVersions 取 message 的分页锚点**：以 PG `listVersions`（keyset：`created_at desc, git_ref desc`）为**分页权威**（决定本页有哪些版本 + nextCursor）；
-   message 用**一次逻辑端口调用**拼装——`listCommits(ref={本页最新版本的 git_ref}, limit={页大小+孤儿缓冲})`，起点取**本页首个 sha**（非 `sha=main`），使深页也正确（版本行与文件 commit 按 sha 1:1，时间倒序对齐）。`limit` 是逻辑上限；Gitea 1.24.6 默认 `MAX_RESPONSE_ITEMS=50`，适配器按固定 `limit=50` 翻 `page=1..n` 后裁到逻辑上限，不能把 60 只发成一页，也不能在第二页改 `limit=10` 造成 offset 重叠。
-   建 `sha→message` 映射后逐行回填；§3.5-④ 残留孤儿 commit（M1≈0）极少导致某 sha 落映射窗口外 → 该项 `message` 回退空串（权威 message 仍可由 `GET /versions/{sha}` 自纠）。空页（无版本）**不调 Gitea**（无 `gitea.unavailable`）。
+2. **listVersions 取 message 的分页锚点与补查**：以 PG `listVersions`（keyset：`created_at desc, git_ref desc`）为**分页权威**（决定本页有哪些版本 + nextCursor）。先以本页首个 SHA 为锚点，调用 `listCommits(ref={首个 git_ref}, limit={页大小+孤儿缓冲})`，避免深页从 `main` 扫描。`limit` 是逻辑上限；Gitea 1.24.6 默认 `MAX_RESPONSE_ITEMS=50`，适配器按固定 `limit=50` 翻 `page=1..n` 后裁到逻辑上限，不能把 60 只发成一页，也不能在第二页改 `limit=10` 造成 offset 重叠。
+   版本行按毫秒粒度排序，同毫秒或事务开始顺序与 Git 提交顺序不一致时，页首 SHA 可能不是 Git 历史中最新的 SHA；孤儿 commit 也可能挤占历史窗口。因此只对首次结果中缺失的本页 SHA 追加 `listCommits(ref=sha, limit=1)`，最多并发 4 次，每页额外调用数不超过本页条数（HTTP 上限 50）。仅接收 SHA 与请求相同的结果；ref 不存在或结果不匹配时该项 message 回退空串，网络 / 5xx 沿用 `gitea.unavailable`。每批查询全部结算后才裁决失败，不能遗留后台请求。空页不访问 Gitea；所有 Gitea 查询均在 PG 事务外，分页排序与 cursor 不变。
 
 3. **getVersion 正文复用 `getFile`；diff 在 core 用 jsdiff**：
    - getVersion 正文用既有 `getFile(repoPath, filePath, ref=sha)`（contents API，已实现/已测）而非新开 `/raw/`——两者都取 ref 下正文，复用省一套端点解析；元数据（source/author/created_at）取 PG `findByGitRef`，message 用 `listCommits(ref=sha, limit=1)[0]`。正文与 message 在事务外并发读取，并在两路都 settle 后按既有顺序裁决：正文请求失败优先，其次正文 404=`gitea.version_not_found`，最后才是 message 请求失败；因此正文 404 不会被同时发生的 message 503 覆盖。PG 无该版本行 **或** Gitea 取不到正文（404=null）→ `gitea.version_not_found`。
