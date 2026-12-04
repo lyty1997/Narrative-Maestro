@@ -48,7 +48,7 @@ import type {
   WriterGatewayStreamEvent,
   WriterLlmGatewayPort
 } from "@narrative-maestro/core";
-import { createUuidV7, type UUIDv7 } from "@narrative-maestro/shared";
+import { createUuidV7, type FrozenReviewBasisV1, type UUIDv7 } from "@narrative-maestro/shared";
 
 import {
   writerTerminalOutcomeToSnapshot,
@@ -108,6 +108,7 @@ interface WriterSeed {
 interface FakeGit extends GitContentStore, GitHistoryReader {
   readonly commitInputs: readonly Readonly<CommitFileInput>[];
   readonly commitCalls: number;
+  readonly readCalls: number;
   setCommitted(content: string, sha: string, message: string): void;
 }
 
@@ -120,6 +121,7 @@ interface FakeGitOptions {
 function createFakeGit(options: Readonly<FakeGitOptions> = {}): FakeGit {
   let current: { content: string; sha: string; message: string } | null = null;
   let commitCalls = 0;
+  let readCalls = 0;
   let listCommitCalls = 0;
   const commitInputs: Readonly<CommitFileInput>[] = [];
 
@@ -130,10 +132,14 @@ function createFakeGit(options: Readonly<FakeGitOptions> = {}): FakeGit {
     get commitCalls() {
       return commitCalls;
     },
+    get readCalls() {
+      return readCalls;
+    },
     setCommitted(content, sha, message) {
       current = { content, sha, message };
     },
     getFile: (_repo, _path, ref) => {
+      readCalls += 1;
       if (current === null || (ref !== "main" && ref !== current.sha)) return Promise.resolve(null);
       return Promise.resolve({
         content: current.content,
@@ -281,7 +287,8 @@ function assembledContext(
   taskId: UUIDv7,
   chapterRevision: number,
   ruleRevision: number,
-  baseGitRef: string | null
+  baseGitRef: string | null,
+  reviewBasis: FrozenReviewBasisV1
 ): AssembledContext {
   return {
     messages: [{ role: "user", content: "依据细纲生成本章正文" }],
@@ -290,7 +297,7 @@ function assembledContext(
     metadata: {
       taskId,
       inputBudgetTokens: 100_000,
-      sourceSnapshot: { kind: "writer", chapterRevision, ruleRevision, baseGitRef },
+      sourceSnapshot: { kind: "writer", chapterRevision, ruleRevision, baseGitRef, reviewBasis },
       totalTokensUsed: 20,
       itemsIncluded: ["chapter_detailed_outline"],
       itemsDropped: [],
@@ -401,6 +408,7 @@ interface FakeGatewayOptions {
   readonly waitForAbort?: boolean;
   readonly afterUsage?: () => Promise<void>;
   readonly costMicrounits?: number;
+  readonly inputBudgetTokens?: number;
 }
 
 function createFakeGateway(
@@ -430,7 +438,7 @@ function createFakeGateway(
       }
       return {
         model: MODEL,
-        inputBudgetTokens: 100_000,
+        inputBudgetTokens: gatewayOptions.inputBudgetTokens ?? 100_000,
         maxOutputTokens: 16_000,
         contextWindowTokens: 131_072
       };
@@ -525,6 +533,8 @@ interface HarnessOptions {
   readonly afterContextSnapshot?: (executionSignal?: AbortSignal) => Promise<void>;
   readonly toTerminalSnapshot?: typeof writerTerminalOutcomeToSnapshot;
   readonly onBackgroundError?: (channel: string, error: unknown) => void;
+  readonly onAutoReviewWake?: (requestId: UUIDv7) => Promise<void> | void;
+  readonly serviceWithTransaction?: WithTenantTransaction;
 }
 
 interface WriterHarness {
@@ -539,8 +549,11 @@ function createHarness(seed: Readonly<WriterSeed>, options: Readonly<HarnessOpti
   const lease = options.lease ?? createFakeLease();
   const gateway = options.gateway ?? createFakeGateway(seed);
   const service = createWriterGenerationService({
-    withTenantTransaction,
+    withTenantTransaction: options.serviceWithTransaction ?? withTenantTransaction,
     withIdempotentUnitOfWork,
+    ...(options.onAutoReviewWake === undefined
+      ? {}
+      : { autoReviewWakeSink: { wake: options.onAutoReviewWake } }),
     contextOrchestrator: {
       assemble: async (ctx, request, executionOptions) => {
         const snapshot = await withTenantTransaction(ctx, async (db) => {
@@ -549,8 +562,17 @@ function createHarness(seed: Readonly<WriterSeed>, options: Readonly<HarnessOpti
           if (chapter === null || rule === null) throw new Error("Writer fixture 资源丢失");
           return {
             chapterRevision: chapter.revision,
-            ruleRevision: rule.revision,
-            baseGitRef: chapter.gitRef
+            ruleRevision: request.writerBasis?.rule_revision ?? rule.revision,
+            baseGitRef: chapter.gitRef,
+            reviewBasis: request.writerBasis ?? {
+              v: 1 as const,
+              rule_id: rule.id,
+              rule_revision: rule.revision,
+              detailed_outline: rule.detailedOutline,
+              writing_constraints: rule.writingConstraints,
+              hook_design: rule.hookDesign,
+              author_intent_ids: []
+            }
           };
         });
         await options.afterContextSnapshot?.(executionOptions?.executionSignal);
@@ -559,7 +581,8 @@ function createHarness(seed: Readonly<WriterSeed>, options: Readonly<HarnessOpti
           request.taskId,
           snapshot.chapterRevision,
           snapshot.ruleRevision,
-          snapshot.baseGitRef
+          snapshot.baseGitRef,
+          snapshot.reviewBasis
         );
       }
     },
@@ -633,7 +656,11 @@ function requireEventPayload(value: unknown): object {
   return value;
 }
 
-async function seedStreamingEvidence(seed: Readonly<WriterSeed>, taskId: UUIDv7): Promise<ChapterRecord> {
+async function seedStreamingEvidence(
+  seed: Readonly<WriterSeed>,
+  taskId: UUIDv7,
+  legacy = false
+): Promise<ChapterRecord> {
   return withTenantTransaction(seed.ctx, async (db) => {
     const before = await db.chapters.findChapterById(seed.chapterId);
     if (before === null) throw new Error("Writer fixture chapter 丢失");
@@ -647,10 +674,13 @@ async function seedStreamingEvidence(seed: Readonly<WriterSeed>, taskId: UUIDv7)
       expectedGitRef: null
     });
     if (streaming === null) throw new Error("Writer fixture 无法进入 streaming");
+    const rule = await db.rules.findRuleById(seed.ruleId);
+    if (rule === null) throw new Error("Writer fixture rule 丢失");
     await db.eventStore.append({
       tenantId: seed.ctx.tenantId,
       projectId: seed.projectId,
       kind: "chapter.status_changed",
+      kindVersion: legacy ? 1 : 2,
       actorType: "writer",
       actorId: seed.ctx.userId,
       entityRef: { kind: "chapter", id: seed.chapterId },
@@ -665,7 +695,20 @@ async function seedStreamingEvidence(seed: Readonly<WriterSeed>, taskId: UUIDv7)
         request_chapter_revision: before.revision,
         rule_id: seed.ruleId,
         rule_revision: 1,
-        base_git_ref: null
+        base_git_ref: null,
+        ...(legacy
+          ? {}
+          : {
+              review_basis: {
+                v: 1,
+                rule_id: rule.id,
+                rule_revision: rule.revision,
+                detailed_outline: rule.detailedOutline,
+                writing_constraints: rule.writingConstraints,
+                hook_design: rule.hookDesign,
+                author_intent_ids: []
+              }
+            })
       },
       traceId: createUuidV7()
     });
@@ -680,9 +723,12 @@ interface PausedRecoveryEvidence {
   readonly git: FakeGit;
 }
 
-async function seedPausedRecoveryEvidence(seed: Readonly<WriterSeed>): Promise<PausedRecoveryEvidence> {
+async function seedPausedRecoveryEvidence(
+  seed: Readonly<WriterSeed>,
+  legacy = false
+): Promise<PausedRecoveryEvidence> {
   const taskId = createUuidV7();
-  const streaming = await seedStreamingEvidence(seed, taskId);
+  const streaming = await seedStreamingEvidence(seed, taskId, legacy);
   await withTenantTransaction(seed.ctx, async (db) => {
     const paused = await db.chapters.transitionChapterState({
       chapterId: seed.chapterId,
@@ -838,8 +884,45 @@ describe("WriterGenerationService（真 PG）", () => {
       }
     });
     expect(await readEventKinds(seed)).toEqual(
-      expect.arrayContaining(["chapter.status_changed", "llm.stream_completed", "chapter.generated"])
+      expect.arrayContaining([
+        "chapter.status_changed",
+        "llm.stream_completed",
+        "chapter.generated",
+        "review.auto_requested"
+      ])
     );
+    const persisted = await withTenantTransaction(seed.ctx, (db) =>
+      db.eventStore.list({ entityRef: { kind: "chapter", id: seed.chapterId }, limit: 50 })
+    );
+    const startEvent = persisted.find(
+      (event) => event.kind === "chapter.status_changed" && event.kindVersion === 2
+    );
+    const generated = persisted.find((event) => event.kind === "chapter.generated");
+    const request = persisted.find((event) => event.kind === "review.auto_requested");
+    expect(startEvent?.payload).toMatchObject({
+      task_id: started.taskId,
+      review_basis: {
+        rule_id: seed.ruleId,
+        rule_revision: 1,
+        detailed_outline: "主人公在雨夜找到关键线索，并决定进入旧宅。",
+        writing_constraints: { pov: "limited" },
+        hook_design: { ending: "door_opens" },
+        author_intent_ids: []
+      }
+    });
+    expect(request).toMatchObject({
+      actorType: "system",
+      actorId: null,
+      causeEventId: generated?.eventId,
+      gitRef: chapter?.gitRef,
+      payload: {
+        chapter_id: seed.chapterId,
+        chapter_revision: chapter?.revision,
+        source: "writer_generated",
+        requested_by_user_id: seed.ctx.userId,
+        review_basis: { rule_id: seed.ruleId, rule_revision: 1 }
+      }
+    });
     const usage = events.find((event) => event.type === "usage");
     if (usage?.type !== "usage") throw new Error("fixture 未收到 usage event");
     expect((await readEventPayloads(seed, "llm.stream_completed"))[0]).toMatchObject({
@@ -865,9 +948,88 @@ describe("WriterGenerationService（真 PG）", () => {
     expect(harness.lease.acquireCalls).toBe(1);
   });
 
+  it("必需基线超预算时不调用 provider 或 Gitea，也不推进章节", async () => {
+    const seed = await seedWriter();
+    const gateway = createFakeGateway(seed, { inputBudgetTokens: 1 });
+    const harness = createHarness(seed, { gateway });
+    await expect(
+      harness.service.startGeneration(seed.ctx, requestContext(), command(seed), commandContext(), {
+        onEvent: () => undefined
+      })
+    ).rejects.toMatchObject({ code: "llm.budget_exceeded" });
+    expect(gateway.calls).toBe(0);
+    expect(harness.git.readCalls).toBe(0);
+    expect(harness.git.commitCalls).toBe(0);
+    expect(await readChapter(seed)).toMatchObject({ status: "BACKLOG", revision: 1 });
+  });
+
+  it("任务期间 Rule 后改时，最终请求仍使用起始快照；唤醒发生在提交后且失败不覆盖成功", async () => {
+    const seed = await seedWriter();
+    const wakeRequests: UUIDv7[] = [];
+    const logged: string[] = [];
+    const gateway = createFakeGateway(seed, {
+      afterUsage: () =>
+        withTenantTransaction(seed.ctx, async (db) => {
+          const changed = await db.rules.updateRule({
+            ruleId: seed.ruleId,
+            expectedRevision: 1,
+            detailedOutline: "新的细纲"
+          });
+          if (changed === null) throw new Error("Rule 更新失败");
+        })
+    });
+    const harness = createHarness(seed, {
+      gateway,
+      onAutoReviewWake: async (requestId) => {
+        const persisted = await withTenantTransaction(seed.ctx, (db) =>
+          db.eventStore.list({
+            entityRef: { kind: "chapter", id: seed.chapterId },
+            kind: "review.auto_requested",
+            limit: 5
+          })
+        );
+        expect(persisted.map((event) => event.eventId)).toContain(requestId);
+        expect(await readChapter(seed)).toMatchObject({ status: "REVIEWING" });
+        wakeRequests.push(requestId);
+        throw new Error("wake unavailable");
+      },
+      onBackgroundError: (channel) => logged.push(channel)
+    });
+    const started = await harness.service.startGeneration(
+      seed.ctx,
+      requestContext(),
+      command(seed),
+      commandContext(),
+      {
+        onEvent: () => undefined
+      }
+    );
+    if (started.kind !== "started") throw new Error("Writer 未启动");
+    started.acknowledge();
+    await started.completion;
+    const requests = await withTenantTransaction(seed.ctx, (db) =>
+      db.eventStore.list({
+        entityRef: { kind: "chapter", id: seed.chapterId },
+        kind: "review.auto_requested",
+        limit: 5
+      })
+    );
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.payload).toMatchObject({
+      review_basis: { rule_revision: 1, detailed_outline: "主人公在雨夜找到关键线索，并决定进入旧宅。" }
+    });
+    expect(wakeRequests).toEqual([requests[0]?.eventId]);
+    expect(logged).toContain("auto_review.wake");
+    expect(await readChapter(seed)).toMatchObject({ status: "REVIEWING" });
+  });
+
   it("终态持久化在 usage/Git 之后异常时，fallback terminal 仍携带已流出的 usage_event_ids", async () => {
     const seed = await seedWriter();
+    const wakeRequests: UUIDv7[] = [];
     const harness = createHarness(seed, {
+      onAutoReviewWake: (id) => {
+        wakeRequests.push(id);
+      },
       toTerminalSnapshot: (outcome) => {
         if (outcome.completionStatus === "succeeded") {
           throw new Error("fixture: final snapshot persistence failed");
@@ -901,7 +1063,90 @@ describe("WriterGenerationService（真 PG）", () => {
         error: { errorCode: "system.unknown", retryable: true }
       }
     });
+    expect(await readEventKinds(seed)).not.toContain("review.auto_requested");
+    expect(wakeRequests).toEqual([]);
   });
+
+  it("已提交 Git 的同 task 恢复在 Rule 后改时使用唯一 v2 起始快照", async () => {
+    const seed = await seedWriter();
+    const evidence = await seedPausedRecoveryEvidence(seed);
+    await withTenantTransaction(seed.ctx, async (db) => {
+      const changed = await db.rules.updateRule({
+        ruleId: seed.ruleId,
+        expectedRevision: 1,
+        detailedOutline: "恢复前的新细纲"
+      });
+      if (changed === null) throw new Error("Rule 更新失败");
+    });
+    const harness = createHarness(seed, { git: evidence.git });
+    const recovered = await harness.service.startGeneration(
+      seed.ctx,
+      requestContext(),
+      evidence.command,
+      evidence.commandContext,
+      { onEvent: () => undefined }
+    );
+    expect(recovered).toMatchObject({ kind: "terminal_replay", terminal: { completionStatus: "succeeded" } });
+    expect(harness.gateway.calls).toBe(0);
+    expect((await readEventPayloads(seed, "review.auto_requested"))[0]).toMatchObject({
+      review_basis: { rule_revision: 1, detailed_outline: "主人公在雨夜找到关键线索，并决定进入旧宅。" }
+    });
+    const events = await withTenantTransaction(seed.ctx, (db) =>
+      db.eventStore.list({
+        entityRef: { kind: "chapter", id: seed.chapterId },
+        kind: "chapter.status_changed",
+        limit: 50
+      })
+    );
+    expect(events.filter((event) => event.kindVersion === 2)).toHaveLength(1);
+  });
+
+  it("历史 v1 在途任务没有完整快照时 fail loud，不读取 Git 或伪造审核请求", async () => {
+    const seed = await seedWriter();
+    const evidence = await seedPausedRecoveryEvidence(seed, true);
+    const harness = createHarness(seed, { git: evidence.git });
+    await expect(
+      harness.service.startGeneration(seed.ctx, requestContext(), evidence.command, evidence.commandContext, {
+        onEvent: () => undefined
+      })
+    ).rejects.toMatchObject({ code: "system.unknown" });
+    expect(harness.gateway.calls).toBe(0);
+    expect(harness.git.readCalls).toBe(0);
+    expect(await readEventKinds(seed)).not.toContain("review.auto_requested");
+  });
+
+  it.each([{ to_draft_substate: "streaming" }, {}])(
+    "同 task 出现第二条损坏的 v2 起始事实时 fail loud %#",
+    async (fields) => {
+      const seed = await seedWriter();
+      const evidence = await seedPausedRecoveryEvidence(seed);
+      await withTenantTransaction(seed.ctx, (db) =>
+        db.eventStore.append({
+          tenantId: seed.ctx.tenantId,
+          projectId: seed.projectId,
+          kind: "chapter.status_changed",
+          kindVersion: 2,
+          actorType: "writer",
+          actorId: seed.ctx.userId,
+          entityRef: { kind: "chapter", id: seed.chapterId },
+          payload: { task_id: evidence.taskId, ...fields }
+        })
+      );
+      const harness = createHarness(seed, { git: evidence.git });
+      await expect(
+        harness.service.startGeneration(
+          seed.ctx,
+          requestContext(),
+          evidence.command,
+          evidence.commandContext,
+          { onEvent: () => undefined }
+        )
+      ).rejects.toMatchObject({ code: "system.unknown" });
+      expect(harness.gateway.calls).toBe(0);
+      expect(harness.git.readCalls).toBe(0);
+      expect(await readEventKinds(seed)).not.toContain("review.auto_requested");
+    }
+  );
 
   it("Context 装配后 Rule 被并发 PATCH 时在 200/provider 前拒绝且不改变章节状态", async () => {
     const seed = await seedWriter();
@@ -932,6 +1177,66 @@ describe("WriterGenerationService（真 PG）", () => {
     expect(harness.gateway.calls).toBe(0);
     expect(harness.git.commitCalls).toBe(0);
     expect(harness.lease.releaseCalls).toBe(1);
+  });
+
+  it("Writer 起点重验 Rule 到 streaming 提交期间阻止并发 PATCH 越过快照边界", async () => {
+    const seed = await seedWriter();
+    const barrier = createTestBarrier();
+    let ruleReads = 0;
+    const wrapped: WithTenantTransaction = (ctx, fn, options) =>
+      withTenantTransaction(
+        ctx,
+        (db) =>
+          fn({
+            ...db,
+            rules: {
+              listRules: db.rules.listRules.bind(db.rules),
+              findRuleById: async (id) => {
+                const rule = await db.rules.findRuleById(id);
+                ruleReads += 1;
+                if (ruleReads === 2) await barrier.wait();
+                return rule;
+              },
+              lockRuleForReviewBasis: async (id) => {
+                const rule = await db.rules.lockRuleForReviewBasis(id);
+                ruleReads += 1;
+                if (ruleReads === 2) await barrier.wait();
+                return rule;
+              },
+              insertRule: db.rules.insertRule.bind(db.rules),
+              updateRule: db.rules.updateRule.bind(db.rules)
+            }
+          }),
+        options
+      );
+    const harness = createHarness(seed, { serviceWithTransaction: wrapped });
+    const starting = harness.service.startGeneration(
+      seed.ctx,
+      requestContext(),
+      command(seed),
+      commandContext(),
+      {
+        onEvent: () => undefined
+      }
+    );
+    let patchError: unknown;
+    try {
+      await barrier.entered;
+      await client.system.begin(async (sql) => {
+        await sql`set local lock_timeout = '150ms'`;
+        await sql`update rules set detailed_outline = '并发新细纲', revision = revision + 1 where id = ${seed.ruleId}`;
+      });
+    } catch (error) {
+      patchError = error;
+    } finally {
+      barrier.release();
+    }
+    const started = await starting;
+    if (started.kind !== "started") throw new Error("Writer 未启动");
+    started.acknowledge();
+    await started.completion;
+    expect(patchError).toMatchObject({ code: "55P03" });
+    expect(harness.gateway.calls).toBe(1);
   });
 
   it("Context 装配窗口 Chapter revision 前进时建连前冲突，Writer 不覆盖并发状态", async () => {

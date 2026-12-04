@@ -5,7 +5,7 @@
  */
 
 import type { Hono } from "hono";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import {
   buildSystemDb,
@@ -397,31 +397,47 @@ describe.skipIf(!giteaConfigured)("#127 Track B mock API 真依赖 e2e", () => {
       throw new Error(`Writer 成功 done 缺少 revision/git_ref：${JSON.stringify(done)}`);
     }
 
-    const currentResponse = await app.request(`/api/v1/chapters/${chapter.id}?include_content=true`, {
-      headers: { cookie: session.cookie }
+    // 不手动触发审核：生产组合根必须在 Writer 提交后自动完成 request。
+    const afterReview = await vi.waitFor(
+      async () => {
+        const response = await app.request(`/api/v1/chapters/${chapter.id}?include_content=true`, {
+          headers: { cookie: session.cookie }
+        });
+        expect(response.status).toBe(200);
+        const resource = await readData(response, ChapterResourceSchema);
+        expect(resource.status).toBe("USER_REVIEW");
+        return resource;
+      },
+      { timeout: 20_000, interval: 50 }
+    );
+    expect(afterReview).toMatchObject({
+      status: "USER_REVIEW",
+      revision: writerChapterRevision + 1,
+      git_ref: writerGitRef
     });
-    expect(currentResponse.status).toBe(200);
-    const current = await readData(currentResponse, ChapterResourceSchema);
-    expect(current).toMatchObject({
-      status: "REVIEWING",
-      draft_substate: "done",
-      git_ref: writerGitRef,
-      revision: writerChapterRevision
-    });
-    expect(current.content_markdown).toContain("主人公停在门前");
-
-    if (current.git_ref === null) throw new Error("Writer 成功后缺少 git_ref");
-    const reviewTraceId = createUuidV7();
-    const reviewOperationId = createUuidV7();
-    const reviewHeaders = {
-      ...writeHeaders(session, "chapter.review", reviewOperationId),
-      "x-trace-id": reviewTraceId
-    };
+    expect(afterReview.content_markdown).toContain("主人公停在门前");
+    const autoEvents = await tx.withTenantTransaction(ctx, (db) =>
+      db.eventStore.list({
+        entityRef: { kind: "chapter", id: chapter.id },
+        limit: 100
+      })
+    );
+    const requestEvent = autoEvents.find((event) => event.kind === "review.auto_requested");
+    const reportEvent = autoEvents.find((event) => event.kind === "review.report_created");
+    const reviewTraceId = reportEvent?.traceId;
+    if (requestEvent === undefined || reviewTraceId === undefined || reviewTraceId === null) {
+      throw new Error("自动审核缺少 request、report 或 trace");
+    }
+    expect(reportEvent?.causeEventId).toBe(requestEvent.eventId);
+    const reviewOperationId = requestEvent.eventId;
+    const reviewHeaders = writeHeaders(session, "chapter.review", reviewOperationId);
     const reviewBody = JSON.stringify({
-      chapter_revision: current.revision,
-      git_ref: current.git_ref,
+      chapter_revision: writerChapterRevision,
+      auto_review_request_id: reviewOperationId,
+      git_ref: writerGitRef,
       round: "textual"
     });
+    // 受控接口应能重放协调器已经完成的同一操作。
     const reviewResponse = await app.request(`/api/v1/chapters/${chapter.id}/review`, {
       method: "POST",
       headers: reviewHeaders,
@@ -441,7 +457,7 @@ describe.skipIf(!giteaConfigured)("#127 Track B mock API 真依赖 e2e", () => {
       "character_behavior",
       "consistency_textual"
     ]);
-
+    expect(afterReview.latest_review).toMatchObject({ id: review.id, conclusion: "needs_revision" });
     const reviewReplayResponse = await app.request(`/api/v1/chapters/${chapter.id}/review`, {
       method: "POST",
       headers: reviewHeaders,
@@ -449,18 +465,6 @@ describe.skipIf(!giteaConfigured)("#127 Track B mock API 真依赖 e2e", () => {
     });
     expect(reviewReplayResponse.status).toBe(200);
     expect(await readData(reviewReplayResponse, ReviewReportSummarySchema)).toEqual(review);
-
-    const afterReviewResponse = await app.request(`/api/v1/chapters/${chapter.id}`, {
-      headers: { cookie: session.cookie }
-    });
-    expect(afterReviewResponse.status).toBe(200);
-    const afterReview = await readData(afterReviewResponse, ChapterResourceSchema);
-    expect(afterReview).toMatchObject({
-      status: "USER_REVIEW",
-      revision: writerChapterRevision + 1,
-      git_ref: writerGitRef,
-      latest_review: { id: review.id, conclusion: "needs_revision" }
-    });
 
     const staleDecisionTraceId = createUuidV7();
     const staleDecisionResponse = await app.request(`/api/v1/chapters/${chapter.id}/review-decisions`, {
@@ -752,7 +756,7 @@ describe.skipIf(!giteaConfigured)("#127 Track B mock API 真依赖 e2e", () => {
     );
     expect(
       orderedChapterEvents.filter((event) => event.kind.startsWith("review.")).map((event) => event.kind)
-    ).toEqual(["review.report_created", "review.user_decided"]);
+    ).toEqual(["review.auto_requested", "review.report_created", "review.user_decided"]);
     const transitions = orderedChapterEvents
       .filter((event) => event.kind === "chapter.status_changed")
       .map((event) => statusTransition(event.payload));
@@ -828,5 +832,53 @@ describe.skipIf(!giteaConfigured)("#127 Track B mock API 真依赖 e2e", () => {
     if (directorReleased.acquired) {
       await container.directorMainTurnLeaseService.release(directorReleased.lease);
     }
+  });
+
+  it("组合根启动失败回收数据库连接；关闭失败仍按顺序释放全部资源并上报", async () => {
+    const countConnections = async (applicationName = "nm-system"): Promise<number> => {
+      const rows = await container.dbClient.system<{ count: number }[]>`
+        select count(*)::int as count from pg_stat_activity
+        where usename = current_user and application_name = ${applicationName}
+      `;
+      return rows[0]?.count ?? 0;
+    };
+    const before = await countConnections();
+    await expect(buildContainer(config, { ...process.env, GITEA_BASE_URL: "invalid-url" })).rejects.toThrow();
+    await vi.waitFor(async () => {
+      expect(await countConnections()).toBe(before);
+    });
+
+    const beforeScanConnections = await countConnections("nm-auto-review");
+    const local = await buildContainer(config, process.env);
+    await vi.waitFor(async () => {
+      expect(await countConnections("nm-auto-review")).toBe(beforeScanConnections + 1);
+    });
+    const order: string[] = [];
+    const coordinatorClose = local.autoReviewCoordinator.close.bind(local.autoReviewCoordinator);
+    const reviewerClose = local.reviewerService.close.bind(local.reviewerService);
+    const writerClose = local.writerGenerationService.close.bind(local.writerGenerationService);
+    const databaseClose = local.dbClient.close.bind(local.dbClient);
+    vi.spyOn(local.autoReviewCoordinator, "close").mockImplementation(() => {
+      order.push("coordinator");
+      return coordinatorClose();
+    });
+    vi.spyOn(local.reviewerService, "close").mockImplementation(() => {
+      order.push("reviewer");
+      return reviewerClose();
+    });
+    vi.spyOn(local.writerGenerationService, "close").mockImplementation(async () => {
+      await writerClose();
+      throw new Error("injected writer close failure");
+    });
+    vi.spyOn(local.dbClient, "close").mockImplementation(() => {
+      order.push("database");
+      return databaseClose();
+    });
+    await expect(local.close()).rejects.toThrow("injected writer close failure");
+    expect(order).toEqual(["coordinator", "reviewer", "database"]);
+    await vi.waitFor(async () => {
+      expect(await countConnections()).toBe(before);
+      expect(await countConnections("nm-auto-review")).toBe(beforeScanConnections);
+    });
   });
 });

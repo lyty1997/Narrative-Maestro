@@ -40,8 +40,16 @@ import { sha256Hex } from "./content-hash.ts";
 import { parseContentSafetyResult } from "./content-safety-service.ts";
 import type { GetFileResult } from "./git-content-store.ts";
 import { computeRequestHash } from "./request-hash.ts";
+import {
+  decodeChapterReviewContext,
+  prepareChapterReviewContext,
+  validateChapterReviewBasis
+} from "./chapter-review-basis.ts";
+import type { ChapterReviewOperationContext } from "./chapter-review-basis.ts";
+import { wakeAutoReviewAfterCommit } from "./auto-review-trigger.ts";
+import type { UUIDv7 } from "@narrative-maestro/shared";
 
-export function revertChapter(
+export async function revertChapter(
   deps: Readonly<ChapterWriteDeps>,
   ctx: TenantContext,
   requestContext: RequestContext,
@@ -53,9 +61,10 @@ export function revertChapter(
   const requestHash = computeRequestHash(opts.operationType, command);
   // 每次 revert 调用独占的审计上下文；仅内容安全命中时赋值，由 UoW 的 failed_final 事务消费（同 publish）。
   let blockedProjectId: ProjectId | null = null;
+  let wakeRequestId: UUIDv7 | undefined;
   const plan: VersionWritePlan<RevertEffect> = {
     // ── 外部副作用钩子（§6.1）：读 + 预校验主行 revision + 取目标正文 + commitFile ──
-    externalEffect: async (effectCtx) => {
+    externalEffect: async (effectCtx, operationContext) => {
       // ① 读 + 预校验（只读短事务）：仅校主行 revision（revert 错误面只含 revision_conflict，不碰草稿锁）。
       const read = await deps.withTenantTransaction(effectCtx, async (tx) => {
         const chapter = await requireVisibleChapter(tx, command.chapterId);
@@ -74,11 +83,19 @@ export function revertChapter(
           });
         }
         const project = await requireOwningProject(tx, chapter.projectId, command.chapterId);
+        const reviewBasis = await validateChapterReviewBasis({
+          tx,
+          chapter,
+          command,
+          context: operationContext,
+          toRuleConflictCurrent: deps.toRuleConflictCurrent
+        });
         return {
           projectId: chapter.projectId,
           gitRepoPath: project.gitRepoPath,
           chapterNumber: chapter.chapterNumber,
-          fromGitRef: chapter.gitRef // revert 前的发布线 SHA（事件 from_git_ref 留痕；无发布版本时 null）
+          fromGitRef: chapter.gitRef, // revert 前的发布线 SHA（事件 from_git_ref 留痕；无发布版本时 null）
+          reviewBasis
         };
       });
       const filePath = buildChapterFilePath(read.chapterNumber);
@@ -129,7 +146,8 @@ export function revertChapter(
         contentHash,
         changeSize: measure.changeSize,
         projectId: read.projectId,
-        fromGitRef: read.fromGitRef
+        fromGitRef: read.fromGitRef,
+        reviewBasis: read.reviewBasis
       };
     },
     // 短路：持行锁做最终 revision 校验；**不清草稿、不写主行**。匹配现状供 submit_for_review 使用。
@@ -195,28 +213,53 @@ export function revertChapter(
       })
   };
   // 具体 E=RevertEffect 直接调 UoW（条件类型即解析）。
-  return deps.withIdempotentUnitOfWork<ChapterPublishResult, RevertEffect>(
-    ctx,
-    buildVersionUowOptions<RevertEffect>({
-      opts,
-      requestHash,
-      toSnapshot: deps.toChapterVersionSnapshot,
-      externalEffect: plan.externalEffect,
-      // failed_final 时脱敏审计 content_safety.blocked（与 publish 共享单源钩子，#99）——revert 命中
-      // content_safety.revert_blocked 同为 ContentSafetyDomainError，审计事件与 publish 拦截同形（source=commit）。
-      onFinalFailure: buildContentSafetyAudit({
-        ctx,
-        requestContext,
-        chapterId: command.chapterId,
-        resolveBlockedProjectId: () => blockedProjectId
-      })
-    }),
-    buildVersionTx2Handler<RevertEffect>(ctx, requestContext, {
-      versionId,
+  const commonOptions = buildVersionUowOptions<RevertEffect>({
+    opts,
+    requestHash,
+    toSnapshot: deps.toChapterVersionSnapshot,
+    externalEffect: (effectCtx) => plan.externalEffect(effectCtx, undefined),
+    // failed_final 时脱敏审计 content_safety.blocked（与 publish 共享单源钩子，#99）——revert 命中
+    // content_safety.revert_blocked 同为 ContentSafetyDomainError，审计事件与 publish 拦截同形（source=commit）。
+    onFinalFailure: buildContentSafetyAudit({
+      ctx,
+      requestContext,
       chapterId: command.chapterId,
-      commitMessage: command.commitMessage,
-      submitForReview: command.submitForReview,
-      plan
+      resolveBlockedProjectId: () => blockedProjectId
     })
-  );
+  });
+  const handler = buildVersionTx2Handler<RevertEffect>(ctx, requestContext, {
+    versionId,
+    chapterId: command.chapterId,
+    commitMessage: command.commitMessage,
+    submitForReview: command.submitForReview,
+    source: "chapter_revert",
+    idempotencyKey: opts.idempotencyKey,
+    onRequest: (requestId) => {
+      wakeRequestId = requestId;
+    },
+    plan
+  });
+  const outcome = command.submitForReview
+    ? await deps.withIdempotentUnitOfWork<ChapterPublishResult, RevertEffect, ChapterReviewOperationContext>(
+        ctx,
+        {
+          ...commonOptions,
+          operationContext: {
+            initialValue: await prepareChapterReviewContext(
+              deps.withTenantTransaction,
+              ctx,
+              "chapter.revert",
+              command,
+              opts
+            ),
+            decode: (value) => decodeChapterReviewContext(value, "chapter.revert", command)
+          },
+          externalEffect: plan.externalEffect
+        },
+        handler
+      )
+    : await deps.withIdempotentUnitOfWork<ChapterPublishResult, RevertEffect>(ctx, commonOptions, handler);
+  if (!outcome.replayed && wakeRequestId !== undefined)
+    await wakeAutoReviewAfterCommit(deps.autoReviewWakeSink, wakeRequestId, deps.onBackgroundError);
+  return outcome;
 }

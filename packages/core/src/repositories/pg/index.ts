@@ -12,6 +12,8 @@
  */
 import type { DbTransaction, SystemDb, TenantDb } from "../../db/transaction.ts";
 import { PgAuthRepository } from "./auth-repository.ts";
+import { PgAutoReviewScanRepository } from "./auto-review-scan-repository.ts";
+import { PgAutoReviewProjectionRepository } from "./auto-review-projection-repository.ts";
 import { PgChapterRepository } from "./chapter-repository.ts";
 import { PgChapterVersionRepository } from "./chapter-version-repository.ts";
 import { PgConversationRepository } from "./conversation-repository.ts";
@@ -22,6 +24,7 @@ import { PgProjectRepository } from "./project-repository.ts";
 import { PgReviewReportRepository } from "./review-report-repository.ts";
 import { PgRuleRepository } from "./rule-repository.ts";
 import { PgTenantRepository } from "./tenant-repository.ts";
+import { PgTenantMemberReader } from "./tenant-member-reader.ts";
 import { PgUsageRepository } from "./usage-repository.ts";
 import { PgVolumeRepository } from "./volume-repository.ts";
 
@@ -37,16 +40,19 @@ export function buildTenantDb(tx: DbTransaction): TenantDb {
     reviewReports: new PgReviewReportRepository(tx),
     usage: new PgUsageRepository(tx),
     idempotency: new PgIdempotencyRepository(tx),
-    eventStore: new PgEventStoreRepository(tx)
+    eventStore: new PgEventStoreRepository(tx),
+    tenantMembers: new PgTenantMemberReader(tx),
+    autoReviewProjection: new PgAutoReviewProjectionRepository(tx)
   };
 }
 
 export function buildSystemDb(tx: DbTransaction): SystemDb {
-  // 装配 tenants（bootstrap）+ auth（session/user 读写）；二者都是系统池合法用途（全局无 RLS 表）。
+  // 只开放 tenants、auth 与自动审核最小工作集；后者只读且不返回正文。
   // 仍不暴露 project/chapter 仓库——业务写入不能经 BYPASSRLS 系统池绕 RLS（见 SystemDb 注释）。
   return {
     tenants: new PgTenantRepository(tx),
-    auth: new PgAuthRepository(tx)
+    auth: new PgAuthRepository(tx),
+    autoReviewScan: new PgAutoReviewScanRepository(tx)
   };
 }
 

@@ -7,6 +7,7 @@
 import { z } from "zod";
 
 import {
+  AuthorIntentIdsSchema,
   InternalReviewConclusionSchema,
   InternalReviewSeveritySchema,
   PostgresTextSchema,
@@ -192,14 +193,34 @@ const ReviewReportFactObjectSchema = z
   })
   .strict();
 
-export const ReviewReportFactSchema = ReviewReportFactObjectSchema.superRefine(refineReviewReportSemantics);
+const reviewBasisFields = {
+  reviewedRuleId: UuidSchema,
+  reviewedRuleRevision: PositivePgIntegerSchema,
+  reviewedAuthorIntentIds: AuthorIntentIdsSchema
+};
+
+export const ReviewReportFactSchema = ReviewReportFactObjectSchema.extend(reviewBasisFields)
+  .strict()
+  .superRefine(refineReviewReportSemantics);
 
 export const ReviewReportRecordSchema = ReviewReportFactObjectSchema.extend({
+  reviewedRuleId: UuidSchema.nullable(),
+  reviewedRuleRevision: PositivePgIntegerSchema.nullable(),
+  reviewedAuthorIntentIds: AuthorIntentIdsSchema.nullable(),
   deletedAt: z.date().nullable(),
   createdAt: z.date()
 })
   .strict()
-  .superRefine(refineReviewReportSemantics);
+  .superRefine((report, ctx) => {
+    refineReviewReportSemantics(report, ctx);
+    const present = [
+      report.reviewedRuleId,
+      report.reviewedRuleRevision,
+      report.reviewedAuthorIntentIds
+    ].filter((value) => value !== null).length;
+    if (present !== 0 && present !== 3)
+      ctx.addIssue({ code: "custom", message: "审核 Rule 基线必须全部存在或全部为历史 NULL" });
+  });
 
 export type ReviewReportFactInput = z.input<typeof ReviewReportFactSchema>;
 export type ReviewReportFact = z.output<typeof ReviewReportFactSchema>;

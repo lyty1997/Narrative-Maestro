@@ -135,6 +135,7 @@ describe.skipIf(!giteaConfigured)("A.11-P6 真 Gitea + 真 PG e2e", () => {
         source: r.version.source,
         message: r.commitMessage
       }),
+      toRuleConflictCurrent: (rule): unknown => ({ id: rule.id, revision: rule.revision }),
       toChapterConflictCurrent: (code, chapter): unknown => ({
         kind: code,
         chapter_id: chapter.id,
@@ -278,6 +279,34 @@ describe.skipIf(!giteaConfigured)("A.11-P6 真 Gitea + 真 PG e2e", () => {
       mkOpts("chapter.create")
     );
     if (out.replayed) throw new Error("期望首次执行");
+    const chapter = out.result;
+    const ruleId = createUuidV7();
+    await withTenantTransaction(ctx, async (db) => {
+      await db.rules.insertRule({
+        id: ruleId,
+        tenantId: ctx.tenantId,
+        projectId,
+        volumeId: chapter.volumeId,
+        chapterNumber: num,
+        detailedOutline: "真实 Gitea 测试细纲",
+        writingConstraints: {},
+        hookDesign: {}
+      });
+      await db.reviewReports.insertReport({
+        id: createUuidV7(),
+        tenantId: ctx.tenantId,
+        projectId,
+        chapterId: chapter.id,
+        reviewedChapterRevision: 1,
+        reviewedGitRef: "abcdef123",
+        reviewedRuleId: ruleId,
+        reviewedRuleRevision: 1,
+        reviewedAuthorIntentIds: [],
+        conclusion: "pass",
+        overallRecommendation: "continue",
+        issues: []
+      });
+    });
     return out.result.id;
   }
 

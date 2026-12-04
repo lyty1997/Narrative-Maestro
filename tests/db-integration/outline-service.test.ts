@@ -412,9 +412,12 @@ function instrumentTransactions(hooks: {
             hooks.failEvent === true
               ? Promise.reject(new Error("注入事件写入故障"))
               : tx.eventStore.append(event),
-          list: (filter) => tx.eventStore.list(filter)
+          list: (filter) => tx.eventStore.list(filter),
+          findAutoReviewEventById: (id) => tx.eventStore.findAutoReviewEventById(id),
+          listAutoReviewSettlements: (id) => tx.eventStore.listAutoReviewSettlements(id)
         };
         const idempotency: TenantDb["idempotency"] = {
+          hasOperation: (input) => tx.idempotency.hasOperation(input),
           begin: (input) => tx.idempotency.begin(input),
           markSucceeded: (input) =>
             hooks.failSuccessWrite === true

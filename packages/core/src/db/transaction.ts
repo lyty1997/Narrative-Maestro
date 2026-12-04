@@ -19,6 +19,8 @@ import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 
 import type { CommandContext, TenantContext } from "../context.ts";
 import type { AuthRepository } from "../repositories/auth-repository.ts";
+import type { AutoReviewScanRepository } from "../repositories/auto-review-scan-repository.ts";
+import type { AutoReviewProjectionRepository } from "../repositories/auto-review-projection-repository.ts";
 import type { ChapterRepository } from "../repositories/chapter-repository.ts";
 import type { ChapterVersionRepository } from "../repositories/chapter-version-repository.ts";
 import type { ConversationRepository } from "../repositories/conversation-repository.ts";
@@ -29,6 +31,7 @@ import type { ProjectRepository } from "../repositories/project-repository.ts";
 import type { ReviewReportRepository } from "../repositories/review-report-repository.ts";
 import type { RuleRepository } from "../repositories/rule-repository.ts";
 import type { TenantRepository } from "../repositories/tenant-repository.ts";
+import type { TenantMemberReader } from "../repositories/tenant-member-reader.ts";
 import type { UsageRepository } from "../repositories/usage-repository.ts";
 import type { VolumeRepository } from "../repositories/volume-repository.ts";
 import type { DbClient } from "./client.ts";
@@ -50,17 +53,19 @@ export interface TenantDb {
   usage: UsageRepository;
   idempotency: IdempotencyRepository;
   eventStore: EventStoreRepository;
+  tenantMembers: TenantMemberReader;
+  autoReviewProjection: AutoReviewProjectionRepository;
 }
 
 // 系统事务：仅 migration / maintenance / 测试 fixture（§5.3），不绕 RLS 跑普通业务。
-// 刻意只暴露 tenants——bootstrap（ensureDefaultTenant，登录期还没 tenantId）唯一所需。业务 project/chapter 写入
-// 必须走 withTenantTransaction（RLS 真生效），故不在此暴露，使「业务写入经 BYPASSRLS 系统池绕过 RLS」在类型层即不可达
-// （收窄面而非靠注释纪律）。将来若有维护任务确需 project/chapter，应另开窄接口显式承载，而非复用业务 Repository。
+// 系统池仅开放 bootstrap/auth 和自动审核最小只读工作集；业务写入必须走 withTenantTransaction。
 export interface SystemDb {
   tenants: TenantRepository;
   // auth：sessions / users 读写（方案甲后端自管 session）。与 tenants 同属系统池——都是全局无 RLS 表，
   // 登录期还没 tenantId，必须 BYPASSRLS 才能按 user/session 查。不暴露业务 project/chapter（见上注）。
   auth: AuthRepository;
+  // 唯一跨租户审核入口：只枚举最小工作项，不暴露业务写仓储。
+  autoReviewScan: AutoReviewScanRepository;
 }
 
 export type TenantTransactionFn<T> = (tx: TenantDb) => Promise<T>;

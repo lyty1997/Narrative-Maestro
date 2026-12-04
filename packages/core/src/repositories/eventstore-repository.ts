@@ -39,7 +39,28 @@ export interface EventStoreFilter {
   limit: number;
 }
 
+/** 自动审核解析必须自己验证历史/受损行，故这里把宽数据库列保留为 unknown。 */
+export interface AutoReviewEventRecord {
+  readonly eventId: string;
+  readonly tenantId: string;
+  readonly projectId: string;
+  readonly streamId: string;
+  readonly streamRevision: number;
+  readonly kind: string;
+  readonly kindVersion: number;
+  readonly actorType: string | null;
+  readonly actorId: string | null;
+  readonly entityRef: unknown;
+  readonly payload: unknown;
+  readonly causeEventId: string | null;
+  readonly gitRef: string | null;
+  readonly traceId: string | null;
+  readonly createdAt: Date;
+}
+
 export interface EventStoreRepository {
   append(event: EventStoreAppendInput): Promise<EventStoreRecord>;
   list(filter: EventStoreFilter): Promise<readonly EventStoreRecord[]>;
+  findAutoReviewEventById(eventId: string): Promise<AutoReviewEventRecord | null>;
+  listAutoReviewSettlements(requestId: string): Promise<readonly AutoReviewEventRecord[]>;
 }

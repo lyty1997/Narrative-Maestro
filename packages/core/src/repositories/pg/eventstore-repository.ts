@@ -18,6 +18,7 @@ import { eventStore } from "../../db/schema.ts";
 import type { DbTransaction } from "../../db/transaction.ts";
 import type { EventStoreRecord } from "../../domain/records.ts";
 import type {
+  AutoReviewEventRecord,
   EventStoreAppendInput,
   EventStoreFilter,
   EventStoreRepository
@@ -86,5 +87,23 @@ export class PgEventStoreRepository implements EventStoreRepository {
       .orderBy(desc(eventStore.createdAt), desc(eventStore.streamRevision), desc(eventStore.eventId))
       .limit(filter.limit);
     return rows.map(toEventStoreRecord);
+  }
+
+  async findAutoReviewEventById(eventId: string): Promise<AutoReviewEventRecord | null> {
+    const rows = await this.tx.select().from(eventStore).where(eq(eventStore.eventId, eventId)).limit(1);
+    return rows[0] ?? null;
+  }
+
+  async listAutoReviewSettlements(requestId: string): Promise<readonly AutoReviewEventRecord[]> {
+    return this.tx
+      .select()
+      .from(eventStore)
+      .where(
+        and(
+          eq(eventStore.causeEventId, requestId),
+          inArray(eventStore.kind, ["review.report_created", "review.auto_failed"])
+        )
+      )
+      .limit(2);
   }
 }

@@ -42,6 +42,8 @@ export interface RuleRevisionPatch {
 export interface RuleRepository {
   listRules(projectId: ProjectId, input: RuleListQuery): Promise<RuleRecordPage>;
   findRuleById(ruleId: RuleId): Promise<RuleRecord | null>;
+  // 任务起点复验后持有共享行锁至事务结束，避免 Rule PATCH 越过快照提交边界。
+  lockRuleForReviewBasis(ruleId: RuleId): Promise<RuleRecord | null>;
   insertRule(input: RuleInsert): Promise<RuleRecord>;
   // revision 不匹配、记录不可见/已软删、或传入字段与当前值无实际差异时均不更新并返回 null。
   updateRule(input: RuleRevisionPatch): Promise<RuleRecord | null>;

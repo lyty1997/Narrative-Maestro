@@ -12,7 +12,7 @@
  * ruleId 是 service 入参（校验同 tenant/project/chapter/volume，对应 rule.not_found），故进 command，但不存入
  * chapters 行（rule↔chapter 经 rules.chapter_number 关联，非 chapters 列）。
  */
-import type { GuidanceLevel, ReviewDecision, TemplateId } from "@narrative-maestro/shared";
+import type { GuidanceLevel, ReviewDecision, TemplateId, UUIDv7 } from "@narrative-maestro/shared";
 
 import type {
   ChapterId,
@@ -103,6 +103,8 @@ export interface PublishChapterCommand {
   baseGitRef: string | null;
   commitMessage: string;
   submitForReview: boolean;
+  reviewRuleId?: RuleId;
+  reviewRuleRevision?: number;
 }
 
 // 回退命令（A.11-P5 / chapter-publish-spec §6）：把 targetSha 历史版本正文作为**新前向 commit** 重提（非 git reset）。
@@ -117,6 +119,8 @@ export interface RevertChapterCommand {
   targetSha: string; // 被恢复的历史 commit SHA（其正文将作为新 commit 重提）
   commitMessage: string;
   submitForReview: boolean;
+  reviewRuleId?: RuleId;
+  reviewRuleRevision?: number;
 }
 
 // L2 草稿保存命令（#19 / m1-api-contract §7.5 PATCH /draft）：把作者编辑中的临时正文写入 draft_content_temp，
@@ -143,6 +147,7 @@ export interface GenerateChapterCommand {
 
 /** Reviewer M1 textual 审核命令；revision 与 gitRef 共同冻结实际被审核的正文快照。 */
 export interface ReviewChapterCommand {
+  autoReviewRequestId: UUIDv7;
   chapterId: ChapterId;
   chapterRevision: number;
   gitRef: string;

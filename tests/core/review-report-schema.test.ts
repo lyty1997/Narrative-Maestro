@@ -6,7 +6,7 @@
 
 import { describe, expect, it } from "vitest";
 
-import { ReviewReportFactSchema } from "@narrative-maestro/core";
+import { ReviewReportFactSchema, ReviewReportRecordSchema } from "@narrative-maestro/core";
 
 const TENANT_ID = "00000000-0000-7000-8000-000000000001";
 const PROJECT_ID = "00000000-0000-7000-8000-000000000002";
@@ -23,6 +23,9 @@ const VALID_REPORT = {
   chapterId: CHAPTER_ID,
   reviewedChapterRevision: 3,
   reviewedGitRef: "9fceb02",
+  reviewedRuleId: "00000000-0000-7000-8000-000000000005",
+  reviewedRuleRevision: 1,
+  reviewedAuthorIntentIds: [],
   conclusion: "proceed_with_issues",
   overallRecommendation: "local_revise",
   issues: [
@@ -60,6 +63,24 @@ const VALID_REPORT = {
 } as const;
 
 describe("ReviewReport internal schema", () => {
+  it("新报告必须带完整基线；历史记录只允许全部为 NULL", () => {
+    const withoutRule = Object.fromEntries(
+      Object.entries(VALID_REPORT).filter(([key]) => key !== "reviewedRuleId")
+    );
+    expect(ReviewReportFactSchema.safeParse(withoutRule).success).toBe(false);
+    const legacy = {
+      ...VALID_REPORT,
+      reviewedRuleId: null,
+      reviewedRuleRevision: null,
+      reviewedAuthorIntentIds: null,
+      createdAt: new Date("2026-01-01T00:00:00Z"),
+      deletedAt: null
+    };
+    expect(ReviewReportRecordSchema.safeParse(legacy).success).toBe(true);
+    expect(
+      ReviewReportRecordSchema.safeParse({ ...legacy, reviewedRuleId: VALID_REPORT.reviewedRuleId }).success
+    ).toBe(false);
+  });
   it("完整 issues/evidence/metrics/signals 无损通过", () => {
     expect(ReviewReportFactSchema.parse(VALID_REPORT)).toEqual(VALID_REPORT);
   });

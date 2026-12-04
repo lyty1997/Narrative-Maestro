@@ -12,7 +12,7 @@
  * 不放任何操作特有的编排（那在 chapter-version-write.ts / chapter-version-read.ts）。
  */
 import { ALLOWED_CHAPTER_TRANSITIONS } from "@narrative-maestro/shared";
-import type { ChapterStatus } from "@narrative-maestro/shared";
+import type { ChapterStatus, FrozenReviewBasisV1 } from "@narrative-maestro/shared";
 
 import type { ChapterId, ProjectId, RequestContext, TenantContext } from "../context.ts";
 import type { TenantDb } from "../db/transaction.ts";
@@ -44,6 +44,7 @@ export interface VersionEffect {
   contentHash: string; // sha256(正文)，写进 chapter.published / chapter.reverted 事件
   changeSize: number | null; // 正文长度 − HEAD 正文长度；reused（无变化/自愈复用）→ null（HEAD 已是新正文，0 会谎报无变化，review #3）
   projectId: ProjectId; // insertVersion / event append 需要（从钩子读到的章节带出，免 tx2 再读）
+  reviewBasis: FrozenReviewBasisV1 | null;
 }
 
 // D8 / data-model §3：章节文件路径 chapters/v{vol:02d}/ch{num:03d}.md。当前 M1 只创建且只对外可达项目的

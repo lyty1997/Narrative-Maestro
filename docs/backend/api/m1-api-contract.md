@@ -236,7 +236,7 @@ M1 默认 cursor pagination；禁止 offset pagination 暴露给前端，避免�
 | `OutlineCreateRequest.title` / `OutlinePatchRequest.title` | trim 后 1-120 字符 | 大纲节点标题 |
 | `OutlineCreateRequest.body` / `OutlinePatchRequest.body` | 0-20_000 字符 | 大纲正文块，M1 不接超大设定集；create 缺省为空字符串 |
 | `RuleCreateRequest.detailed_outline` / `RulePatchRequest.detailed_outline` | 0-20_000 字符 | 单章细纲；create 必须显式提供（允许空字符串），patch 可选 |
-| `AuthorIntent.summary` | trim 后 1-500 字符；最多 20 条 intent | 本章明确创作意图；正文与完整 prompt 不进入该字段 |
+| `AuthorIntent.summary` | 新增或实际修改时 trim 后 1-500 字符；最多 20 条 intent | PATCH 原样保留未修改的历史 intent；正文与完整 prompt 不进入该字段 |
 | `DraftPatchRequest.draft_content_temp` | 0-500_000 字符 | L2 临时草稿；正式版本仍走 Gitea |
 | `ChapterPublishRequest.commit_message` / `ChapterRevertRequest.commit_message` | trim 后 1-160 字符 | 走 Gitea commit message；前缀规约见 git-governance |
 | `ReviewReportSummary.issues[].summary` | 1-1_000 字符 | 前端折叠面板摘要 |

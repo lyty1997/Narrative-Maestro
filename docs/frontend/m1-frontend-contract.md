@@ -668,7 +668,8 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
   展示已有行，不得误入 revision conflict dialog。create 允许空 `detailed_outline`，但页面明确提示该 Rule 尚不能用于 Writer。
 - Rules 页继续按完整字段保存：`writing_constraints` 与 `hook_design` 使用 JSON object 文本输入，非法 JSON、array/primitive、
   大小或 shared schema 不合法时零请求。二者在 PATCH 中都是完整字段替换，不是嵌套 merge；调用方必须从当前 Rule snapshot
-  保留未编辑的受控 key，尤其不能在更新其它 hook 时擦除 `author_intents`。
+  保留未编辑的受控 key，尤其不能在更新其它 hook 时擦除 `author_intents`。与当前 revision 逐字段相同的历史 intent 原样
+  保留，包括已有摘要空白；新增或实际修改的 intent 仍按 shared 规则 trim，前后端共用目标规范化规则。
 - 结构化 AuthorIntent 专用交互只有 #188 编辑器侧栏拥有：六类 kind 表单、related Outline picker、payoff 条件与 review-basis 提示
   不在 Rules 页复制。Rules 页只把完整 `hook_design` 当通用 JSON object 展示/编辑；两处都直接消费 #181 的 shared
   `HookDesign/AuthorIntent` schema，不重建 DTO。

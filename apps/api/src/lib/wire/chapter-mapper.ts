@@ -82,6 +82,7 @@ export function chapterDetailToResource(
 ): ChapterResource {
   return ChapterResourceSchema.parse({
     ...baseChapterFields(detail.chapter),
+    ...(detail.autoReview === undefined ? {} : { auto_review: detail.autoReview }),
     ...(detail.latestReview === null
       ? {}
       : { latest_review: reviewReportRecordToSummary(detail.latestReview) }),

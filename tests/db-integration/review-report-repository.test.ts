@@ -70,10 +70,11 @@ async function seedChapter(
   ctx: TenantContext,
   title: string,
   chapterNumber = 1
-): Promise<{ projectId: string; chapterId: string }> {
+): Promise<{ projectId: string; chapterId: string; ruleId: string }> {
   const project = makeProjectInsert(ctx.tenantId, title);
   const volumeId = createUuidV7();
   const chapterId = createUuidV7();
+  const ruleId = createUuidV7();
   await withTenantTransaction(ctx, async (db) => {
     await db.projects.insertProject(project);
     await db.volumes.insertVolume({
@@ -98,13 +99,23 @@ async function seedChapter(
       chapterNumber,
       title: "开篇"
     });
+    await db.rules.insertRule({
+      id: ruleId,
+      tenantId: ctx.tenantId,
+      projectId: project.id,
+      volumeId,
+      chapterNumber,
+      detailedOutline: "",
+      writingConstraints: {},
+      hookDesign: {}
+    });
   });
-  return { projectId: project.id, chapterId };
+  return { projectId: project.id, chapterId, ruleId };
 }
 
 function makeReport(
   ctx: TenantContext,
-  owner: Readonly<{ projectId: string; chapterId: string }>,
+  owner: Readonly<{ projectId: string; chapterId: string; ruleId: string }>,
   id = createUuidV7()
 ): ReviewReportInsert {
   const issueId = createUuidV7();
@@ -115,6 +126,9 @@ function makeReport(
     chapterId: owner.chapterId,
     reviewedChapterRevision: 2,
     reviewedGitRef: "9fceb02",
+    reviewedRuleId: owner.ruleId,
+    reviewedRuleRevision: 1,
+    reviewedAuthorIntentIds: [],
     conclusion: "proceed_with_issues",
     overallRecommendation: "local_revise",
     issues: [
@@ -256,7 +270,11 @@ describe("ReviewReportRepository 租户/项目/章节隔离", () => {
     try {
       await withTenantTransaction(tenantA, (db) =>
         db.reviewReports.insertReport(
-          makeReport(tenantA, { projectId: ownerA.projectId, chapterId: ownerA2.chapterId })
+          makeReport(tenantA, {
+            projectId: ownerA.projectId,
+            chapterId: ownerA2.chapterId,
+            ruleId: ownerA.ruleId
+          })
         )
       );
     } catch (error) {
@@ -272,6 +290,50 @@ describe("ReviewReportRepository 租户/项目/章节隔离", () => {
 });
 
 describe("review_reports 数据库级 schema 与不可变守护", () => {
+  it("新报告缺基线、重复意图或跨项目 Rule 均被数据库拒绝，基线字段不可改写", async () => {
+    const ctx = await seedTenant();
+    const owner = await seedChapter(ctx, "基线 DB 守护");
+    const other = await seedChapter(ctx, "另一项目基线");
+    const report = makeReport(ctx, owner);
+    await withTenantTransaction(ctx, (db) => db.reviewReports.insertReport(report));
+
+    await expect(client.system`
+      insert into review_reports (
+        id, tenant_id, project_id, chapter_id, reviewed_chapter_revision, reviewed_git_ref,
+        conclusion, overall_recommendation, issues, cross_chapter_signals
+      ) values (
+        ${createUuidV7()}, ${ctx.tenantId}, ${owner.projectId}, ${owner.chapterId}, 2, '9fceb02',
+        'pass', 'continue', '[]'::jsonb, '[]'::jsonb
+      )
+    `).rejects.toThrow("new review reports require a complete rule basis");
+
+    const repeated = createUuidV7();
+    await expect(client.system`
+      insert into review_reports (
+        id, tenant_id, project_id, chapter_id, reviewed_chapter_revision, reviewed_git_ref,
+        reviewed_rule_id, reviewed_rule_revision, reviewed_author_intent_ids,
+        conclusion, overall_recommendation, issues, cross_chapter_signals
+      ) values (
+        ${createUuidV7()}, ${ctx.tenantId}, ${owner.projectId}, ${owner.chapterId}, 2, '9fceb02',
+        ${owner.ruleId}, 1, ARRAY[${repeated}::uuid, ${repeated}::uuid],
+        'pass', 'continue', '[]'::jsonb, '[]'::jsonb
+      )
+    `).rejects.toThrow();
+
+    let wrongRule: unknown;
+    try {
+      await withTenantTransaction(ctx, (db) =>
+        db.reviewReports.insertReport({ ...makeReport(ctx, owner), reviewedRuleId: other.ruleId })
+      );
+    } catch (error) {
+      wrongRule = error;
+    }
+    expect(pgConstraintName(wrongRule)).toBe("review_reports_rule_owner_fk");
+    await expect(
+      client.system`update review_reports set reviewed_rule_revision = 2 where id = ${report.id}`
+    ).rejects.toThrow("review_reports facts are immutable");
+  });
+
   it("绕过 Repository 的非法 conclusion / evidence JSON 仍不能落库", async () => {
     const ctx = await seedTenant();
     const owner = await seedChapter(ctx, "DB schema 反例");
@@ -281,9 +343,11 @@ describe("review_reports 数据库级 schema 与不可变守护", () => {
       client.system`
         insert into review_reports (
           id, tenant_id, project_id, chapter_id, reviewed_chapter_revision, reviewed_git_ref,
+          reviewed_rule_id, reviewed_rule_revision, reviewed_author_intent_ids,
           conclusion, overall_recommendation, issues, cross_chapter_signals
         ) values (
           ${invalidConclusionId}, ${ctx.tenantId}, ${owner.projectId}, ${owner.chapterId}, 2, '9fceb02',
+          ${owner.ruleId}, 1, '{}'::uuid[],
           ${"approved"}::review_conclusion, 'continue', ${JSON.stringify(valid.issues)}::jsonb, '[]'::jsonb
         )
       `
@@ -296,9 +360,11 @@ describe("review_reports 数据库级 schema 与不可变守护", () => {
       await client.system`
         insert into review_reports (
           id, tenant_id, project_id, chapter_id, reviewed_chapter_revision, reviewed_git_ref,
+          reviewed_rule_id, reviewed_rule_revision, reviewed_author_intent_ids,
           conclusion, overall_recommendation, issues, cross_chapter_signals
         ) values (
           ${invalidEvidenceId}, ${ctx.tenantId}, ${owner.projectId}, ${owner.chapterId}, 2, '9fceb02',
+          ${owner.ruleId}, 1, '{}'::uuid[],
           'pass', 'continue', ${JSON.stringify(invalidIssues)}::jsonb, '[]'::jsonb
         )
       `;

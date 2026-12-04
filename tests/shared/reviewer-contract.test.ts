@@ -8,6 +8,10 @@ import { describe, expect, it } from "vitest";
 
 import {
   ALLOWED_CHAPTER_TRANSITIONS,
+  ChapterResourceSchema,
+  ChapterSummarySchema,
+  ChapterPublishRequestSchema,
+  ChapterRevertRequestSchema,
   CONFLICT_ERROR_CODES,
   ERROR_HTTP_STATUS,
   ErrorCodeSchema,
@@ -43,6 +47,23 @@ const VALID_REPORT = {
     }
   ],
   created_at: CREATED_AT
+} as const;
+
+const CHAPTER_RESOURCE = {
+  id: CHAPTER_ID,
+  project_id: REPORT_ID,
+  volume_id: "00000000-0000-7000-8000-000000000300",
+  chapter_number: 1,
+  title: "章节",
+  status: "REVIEWING",
+  draft_substate: null,
+  git_ref: "9fceb02",
+  revision: 2,
+  draft_revision: 1,
+  draft_updated_at: null,
+  has_unpublished_draft: false,
+  created_at: CREATED_AT,
+  updated_at: CREATED_AT
 } as const;
 
 describe("Reviewer internal → wire 映射", () => {
@@ -91,6 +112,25 @@ describe("ReviewReportSummary wire 契约", () => {
 
   it("接受带被审核 revision / git ref 的 textual 三维摘要", () => {
     expect(ReviewReportSummarySchema.safeParse(VALID_REPORT).success).toBe(true);
+  });
+
+  it("历史摘要可不带 Rule 基线，新摘要必须完整且意图 ID 不重复", () => {
+    const basis = {
+      reviewed_rule_id: REPORT_ID,
+      reviewed_rule_revision: 2,
+      reviewed_author_intent_ids: [CHAPTER_ID]
+    };
+    expect(ReviewReportSummarySchema.safeParse({ ...VALID_REPORT, ...basis }).success).toBe(true);
+    expect(
+      ReviewReportSummarySchema.safeParse({ ...VALID_REPORT, reviewed_rule_id: REPORT_ID }).success
+    ).toBe(false);
+    expect(
+      ReviewReportSummarySchema.safeParse({
+        ...VALID_REPORT,
+        ...basis,
+        reviewed_author_intent_ids: [CHAPTER_ID, CHAPTER_ID.toUpperCase()]
+      }).success
+    ).toBe(false);
   });
 
   it.each([
@@ -154,6 +194,57 @@ describe("显式用户审核决策契约", () => {
 });
 
 describe("审核状态所有权、幂等 scope 与错误 ABI", () => {
+  it.each([
+    [
+      ChapterPublishRequestSchema,
+      { chapter_revision: 2, draft_revision: 2, base_git_ref: null, commit_message: "发布" }
+    ],
+    [ChapterRevertRequestSchema, { chapter_revision: 2, target_sha: "9fceb02", commit_message: "回退" }]
+  ] as const)("发布与回退仅在提交审核时接受完整 Rule 身份", (schema, base) => {
+    expect(schema.safeParse({ ...base, submit_for_review: false }).success).toBe(true);
+    expect(schema.safeParse({ ...base, submit_for_review: true }).success).toBe(false);
+    expect(schema.safeParse({ ...base, submit_for_review: true, review_rule_id: REPORT_ID }).success).toBe(
+      false
+    );
+    expect(
+      schema.safeParse({
+        ...base,
+        submit_for_review: true,
+        review_rule_id: REPORT_ID,
+        review_rule_revision: 2
+      }).success
+    ).toBe(true);
+    expect(
+      schema.safeParse({
+        ...base,
+        submit_for_review: false,
+        review_rule_id: REPORT_ID,
+        review_rule_revision: 2
+      }).success
+    ).toBe(false);
+  });
+
+  it("章节详情仅 REVIEWING 可且必须携带严格自动审核摘要，列表不携带", () => {
+    const autoReview = { request_id: REPORT_ID, source: "writer_generated", status: "queued" };
+    expect(ChapterResourceSchema.safeParse(CHAPTER_RESOURCE).success).toBe(false);
+    expect(ChapterResourceSchema.safeParse({ ...CHAPTER_RESOURCE, auto_review: autoReview }).success).toBe(
+      true
+    );
+    expect(
+      ChapterResourceSchema.safeParse({ ...CHAPTER_RESOURCE, status: "USER_REVIEW", auto_review: autoReview })
+        .success
+    ).toBe(false);
+    expect(
+      ChapterResourceSchema.safeParse({
+        ...CHAPTER_RESOURCE,
+        auto_review: { ...autoReview, status: "queued", task_id: CHAPTER_ID }
+      }).success
+    ).toBe(false);
+    expect(ChapterSummarySchema.parse({ ...CHAPTER_RESOURCE, auto_review: autoReview })).not.toHaveProperty(
+      "auto_review"
+    );
+  });
+
   it("Reviewer 成功只允许 REVIEWING → USER_REVIEW", () => {
     expect(ALLOWED_CHAPTER_TRANSITIONS.REVIEWING).toEqual(["USER_REVIEW"]);
     expect(ALLOWED_CHAPTER_TRANSITIONS.REVIEWING).not.toContain("APPROVED");
@@ -171,5 +262,12 @@ describe("审核状态所有权、幂等 scope 与错误 ABI", () => {
     expect(ERROR_HTTP_STATUS["review.report_not_found"]).toBe(404);
     expect(ERROR_HTTP_STATUS["review.report_stale"]).toBe(409);
     expect(CONFLICT_ERROR_CODES).not.toContain("review.report_stale");
+  });
+
+  it("自动审核请求和基线错误使用约定状态码", () => {
+    expect(ErrorCodeSchema.safeParse("review.auto_request_not_found").success).toBe(true);
+    expect(ErrorCodeSchema.safeParse("review.intent_requires_review").success).toBe(true);
+    expect(ERROR_HTTP_STATUS["review.auto_request_not_found"]).toBe(404);
+    expect(ERROR_HTTP_STATUS["review.intent_requires_review"]).toBe(422);
   });
 });

@@ -97,10 +97,10 @@ interface AssembleRequest {
   git_ref?: string;                     // Reviewer 当前审核正文 ref
   auto_review_request_id?: string;      // Reviewer M1 必填；服务端 durable request event ID，不来自浏览器自由输入
   frozen_review_basis?: FrozenReviewBasisV1;
-                                        // Reviewer M1 必填；直接来自 auto request，禁止 adapter 重读 current Rule
+                                        // Reviewer request 或 Writer 同 task 恢复的服务端持久快照，不得由 wire 指定
   reviewer_textual_cursor?: { paragraph_no: number; char_offset: number };
   reviewer_recent_chapter_refs?: Array<{ chapter_id: string; git_ref: string }>;
-                                        // 仅 Reviewer service 从 task_started v2 恢复后传入；不得由 wire 指定
+                                        // 仅 Reviewer service 从 task_started v3 恢复后传入；不得由 wire 指定
   rule_id?: string;                     // Writer M1 调用时必填：调用方已断言归属的 active Rule
   rule_revision?: number;               // Writer M1 与 rule_id 同时必填；最终 streaming CAS 会复核装配快照
   pending_patch_id?: string;            // Reviewer structural 装配时传入，联合 pending 装配
@@ -200,6 +200,7 @@ interface AssembledContext {
           chapter_revision: number;
           rule_revision: number;
           base_git_ref: string | null;
+          review_basis: FrozenReviewBasisV1;
         }
       | {
           kind: 'reviewer_textual';
@@ -209,6 +210,7 @@ interface AssembledContext {
           rule_id: string;
           rule_revision: number;
           author_intent_ids: string[];
+          review_basis_hash: string;    // 完整基线的规范化 hash，由 Reviewer service 校验
           recent_chapter_refs: Array<{ chapter_id: string; git_ref: string }>;
           evidence_paragraph_counts: Record<string, number>;
           evidence_paragraph_ranges: Record<string, Array<[number, number]>>;
@@ -307,7 +309,7 @@ type AgentStopReason =
 
 **Reviewer 任务级来源冻结**：`review.auto_requested` 已先冻结当前章 revision/ref + 完整 Rule/intent basis；服务端在首次
 provider 调用前再选定最近三章，并把 auto request ID、当前章/Rule refs、intent IDs 与最近章
-`chapter_id/git_ref` 写入 `agent.task_started(kind_version=2)`。当前章超预算产生的所有 continuation 以及
+`chapter_id/git_ref` 写入 `agent.task_started(kind_version=3)`。当前章超预算产生的所有 continuation 以及
 `failed_retryable` reclaim 都必须从该 durable snapshot 恢复 `reviewer_recent_chapter_refs`，按冻结 ref 读取 Gitea；不得重新
 执行“最近章节”选择查询或重读 current Rule。`metadata.source_snapshot` 必须原样回传并由 Reviewer service 逐项校验。这样
 最近章或 Rule 在任务期间重新发布/更新只影响下一 request，不会让同一报告混合多个证据基线。
@@ -333,7 +335,7 @@ Orchestrator 默认装配这 8 项；各 Agent 的差异通过下一节的"裁�
 | 当前卷目标 | `volumes.goal/conflict/climax/hook`；字段与读取已存在，但默认卷当前只会被创建为空值，尚无更新 Repository / API | 非空才装配；空值进入 `items_unavailable:missing_source`，不阻塞 Writer M1；卷目标写入链落地后再提升为必须项 |
 | 当前章节细纲 | 编排方按 `rule_id + rule_revision` 断言并校验后的 `rules.detailed_outline` | 必须；Rule 不存在 / 归属不符 / revision 漂移分别走稳定资源或冲突错误，细纲为空时在装配前返回 `project.minimum_structure_missing` |
 | 最近几章原文 | Gitea 当前 `git_ref` 对应的已发布章节内容；`chapters.summary` 可作辅助 | 可裁剪；按章节号倒序取材、最终按正文顺序渲染，第一章为 `not_applicable` |
-| 写作约束 / 钩子 | `rules.writing_constraints` / `rules.hook_design` | Writer 附加强基线；仅渲染非空对象并固定 key 排序，空对象不伪装成有效提示 |
+| 写作约束 / 钩子与作者意图 | `rules.writing_constraints` / `rules.hook_design` | 与细纲同为必须基线；非空对象须完整渲染并固定 key 排序，空对象保留在冻结快照中，不伪装成有效提示 |
 | 相关 plotline 正文 | 当前只有 `volumes.related_plotlines` ID，占位表 / Repository 未建 | `not_persisted`；ID 不进入 prompt |
 | 角色状态 | 表 / Repository 未建 | `not_persisted` |
 | 世界规则事实 | 表 / Repository 未建；不得把任意 writing constraints 偷换成世界规则真相 | `not_persisted` |
@@ -343,15 +345,17 @@ Orchestrator 默认装配这 8 项；各 Agent 的差异通过下一节的"裁�
 M1 实现采用注入式 `ContextSourcePort` 读取上述现有来源；纯装配内核不直接 import DB / Gitea client。
 `ContextSourcePort.loadWriterContext(ctx, input)` 的 `ctx` 必须由 `assemble(ctx, request)` 显式原样贯穿，
 使生产 adapter 能在每次调用内建立 tenant transaction；端口只收资源 ID 而缺少 `TenantContext` 属于不安全契约。
-正常路径必须至少包含非空章节细纲；卷目标与 Writer 附加强基线仅在真实非空时追加。必须项本身超过
-`input_budget_tokens` 时抛 `BudgetExceededError`；可裁剪的最近章节按确定性规则丢弃，并只记入
+正常路径必须包含非空章节细纲和完整的写作约束、钩子及作者意图；空对象不占 prompt 信号但必须存在于快照中。
+这些基线不得截断或按预算丢弃，连同固定 prompt 超过 `input_budget_tokens` 时在 provider / Gitea 前抛
+`BudgetExceededError`；卷目标和最近章节按确定性规则裁剪，并只记入
 `items_dropped`。后续数据表建成后逐项把 `not_persisted` 转为真实 `ContextItem`，不改变
 `AssembledContext.messages` 的消费方式。
 
-Writer 调用顺序固定为：取得租约后先 `assemble()`，再在单个 PG 事务中重读 Chapter / Rule 并比较
-`metadata.source_snapshot` 的 `chapter_revision / rule_revision / base_git_ref`，CAS 成功进入 streaming 后才把
-`messages` 原样交给 Gateway。这样 Rule 在装配窗口被 PATCH 会建连前返回 `rule.revision_conflict`，不会出现
-“校验旧细纲、调用新细纲”或相反的混合快照；HTTP 200 后不再重读 / 重渲染 Rule。
+Writer 调用顺序固定为：取得租约后先 `assemble()`，再在单个 PG 事务中重读 Chapter、对 active Rule 持共享行锁并比较
+`metadata.source_snapshot` 的 `chapter_revision / rule_revision / base_git_ref` 与完整 `review_basis`，CAS 成功进入
+streaming 的同一事务把快照写入 `chapter.status_changed` v2，之后才把 `messages` 原样交给 Gateway。共享锁确保 Rule
+PATCH 与起点事务有明确先后：先提交的 PATCH 触发 `rule.revision_conflict`，后来的 PATCH 等待起点提交。同 task 恢复必须使用该事件快照，不从 current Rule 重新装配或
+推断基线。历史 v1 起始事件缺少完整快照时 fail loud，不回填或伪造审核请求。
 
 ### 4.1.2 M1 Director side query 固定 fork 装配（#137）
 
@@ -413,7 +417,7 @@ Orchestrator 按以下顺序装配并累计 token 占用：
 
 每一步装配前都检查预算是否足够；不够时进入降级流程。
 
-上列是完整 Phase 1 的优先级。#102 的 Writer M1 例外以 §4.1.1 为准：当前唯一必须项是非空章节细纲；
+上列是完整 Phase 1 的优先级。Writer M1 例外以 §4.1.1 为准：必须项包括非空章节细纲与完整的写作约束、钩子和作者意图；
 空卷目标记 `missing_source`，尚未持久化的 plotline 记 `not_persisted`，二者都不能被伪装成必须项已满足。
 
 ### 4.4 Prompt Cache 友好装配
@@ -511,6 +515,7 @@ Layer A 在一次 `assemble()` 调用内部，按预算占用渐进降级——�
 无论 Layer A 档位多高，以下内容**不得裁剪**，宁可让任务失败：
 
 - 当前章节细纲
+- Writer 任务中的完整写作约束、钩子与作者意图
 - 当前卷目标
 - 当前 plot_event 的主归属 plotline 与相关冲突
 - Reviewer 任务中的 pending_patch 内容

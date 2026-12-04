@@ -37,6 +37,24 @@ function jsonbSnapshot(value: unknown): unknown {
 export class PgIdempotencyRepository implements IdempotencyRepository {
   constructor(private readonly tx: DbTransaction) {}
 
+  async hasOperation(
+    input: Pick<IdempotencyBeginInput, "tenantId" | "userId" | "operationType" | "idempotencyKey">
+  ): Promise<boolean> {
+    const rows = await this.tx
+      .select({ id: idempotencyKeys.id })
+      .from(idempotencyKeys)
+      .where(
+        and(
+          eq(idempotencyKeys.tenantId, input.tenantId),
+          eq(idempotencyKeys.userId, input.userId),
+          eq(idempotencyKeys.operationType, input.operationType),
+          eq(idempotencyKeys.idempotencyKey, input.idempotencyKey)
+        )
+      )
+      .limit(1);
+    return rows.length !== 0;
+  }
+
   async begin(input: IdempotencyBeginInput): Promise<IdempotencyBeginResult> {
     const existing = await this.lockByKey(input);
     if (existing !== null) {

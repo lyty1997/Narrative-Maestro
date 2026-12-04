@@ -93,13 +93,18 @@ Phase 1 事件 kind 以本节为准；当前约 45 种 kind。
 |---|---|---|
 | `chapter.created` | 创建章节元数据 | v2：`{ chapter_id, chapter_number, title, rule_id: uuid|null, volume_id: uuid }`；volume_id 必为解析后的真实卷 ID |
 | `chapter.metadata_updated` | PATCH chapters 元数据（title / summary / story_arc_id 等） | `{ before_revision, after_revision, fields_changed: string[] }` |
-| `chapter.status_changed` | status 或 `draft_substate` 切换（如 BACKLOG → DRAFTING、streaming → paused） | `{ from_status, to_status, from_draft_substate?, to_draft_substate?, reason?, task_id? }`；仅子状态变化时 from/to status 均为 DRAFTING；Writer 子状态变化必须带 task_id |
+| `chapter.status_changed` | status 或 `draft_substate` 切换（如 BACKLOG → DRAFTING、streaming → paused） | v1：`{ from_status, to_status, from_draft_substate?, to_draft_substate?, reason?, task_id? }`；Writer 首次进入 streaming 使用 v2，在既有 Writer 任务字段之外增加完整 `review_basis`；其他状态事件仍用原版本。仅子状态变化时 from/to status 均为 DRAFTING；Writer 子状态变化必须带 task_id |
 | `chapter.draft_autosaved` | L2 服务端草稿 PATCH 成功 | `{ draft_revision, char_count_delta, session_id }`（**不记完整内容** §7）；#19 已确认 M1 首个 save 纵切暂不写，保留为独立 follow-up，不由 #175 偷带实现 |
 | `chapter.draft_discarded` | 用户主动丢弃草稿 | v1：`{ chapter_id, before_draft_revision, after_draft_revision, draft_session_id }`；不记正文，且只在真实清理时写 |
 | `chapter.reverted` | revert：把目标历史版本内容作为**新前向 commit** 重提（非 git reset） | `{ git_ref, target_sha, from_git_ref, idempotency_key, commit_message, content_hash, change_size }`（2026-06-14 与 `chapter.published` 同构对齐 + revert 专属 `target_sha`/`from_git_ref`；详见 `../services/chapter-publish-spec.md §6.2`） |
 | `chapter.generated` | Writer 生成完成并提交初稿到 Gitea | `{ git_ref, task_id, rule_id, rule_revision, base_git_ref, content_hash, change_size }`；记录实际 prompt 使用的 Rule 快照版本与 Gitea 起点 |
 | `chapter.published` | L3 用户主动 commit 到 git | `{ git_ref, idempotency_key, commit_message, content_hash, change_size }` |
+| `chapter.review_resubmitted` | publish/revert 内容无变化、版本已登记且用户重新提交审核 | v1 严格 `{ chapter_id, git_ref, source:'author_publish'\|'chapter_revert', idempotency_key }`；user actor 与章节流，gitRef 列同 payload；cause 为同事务 `review.auto_requested` 的前置事实，不含正文或 prompt，不表示新版本 |
 | `chapter.approved` | 用户通过独立决策接口明确选择 APPROVED | `{ review_report_id }`；`cause_event_id` 指向同事务的 `review.user_decided` |
+
+Writer streaming 起始 v2 的 `review_basis` 是 `auto-review-spec §4` 的完整冻结 Rule/intent 结构，和章节进入 streaming
+同事务写入，供该 task 恢复与最终 request 使用；不得包含章节正文、prompt 或密钥。历史 v1 事件保持可读且不回填，
+缺少可证明快照的旧在途任务必须 fail loud，不能从 current Rule 猜测。
 
 ### 4.2 outline.* / volume.* / rules.* / plotline.* — 结构化字段
 
@@ -141,14 +146,15 @@ revision 匹配但本来就没有草稿时返回成功 no-op，不推进 revisio
 
 | kind | payload 概览 |
 |---|---|
-| `review.auto_requested` | v1 `{ chapter_id, chapter_revision, git_ref, round:'textual', source, requested_by_user_id, review_basis }`；`review_basis` 是 `auto-review-spec §4` 的完整冻结 Rule/intent snapshot；event_id 即 request ID，cause 指向 generated/published/reverted |
+| `review.auto_requested` | v1 `{ chapter_id, chapter_revision, git_ref, round:'textual', source, requested_by_user_id, review_basis }`；`review_basis` 是 `auto-review-spec §4` 的完整冻结 Rule/intent snapshot；event_id 即 request ID，cause 指向 generated/published/reverted 或无变化的 review_resubmitted |
 | `review.auto_failed` | v1 `{ auto_review_request_id, task_id, chapter_id, error_code, params }`；只在 Reviewer failed-final 时写，cause 指向 request，不含正文/prompt |
 | `review.report_created` | v1 历史 payload 不含 task identity；v2 增 task/source snapshot；M1 auto-review 新写 v3 `{ auto_review_request_id, task_id, report_id, chapter_id, reviewed_chapter_revision, reviewed_git_ref, reviewed_rule_id, reviewed_rule_revision, reviewed_author_intent_ids, round:'textual', textual_issue_count, structural_issue_count:0, blocking_issue_count, conclusion }`，cause 指向 auto request；`conclusion` 使用 Reviewer 内部枚举（详见 reviewer-spec §9） |
 | `review.director_translated` | `{ report_id, processing_paths, recommended_action }` |
 | `review.user_decided` | `{ chapter_id, review_report_id, decision: 'APPROVED' \| 'REVISING' \| 'BLOCKED', before_chapter_revision, after_chapter_revision, reason? }` |
 
-**自动请求事件链**：Writer generated、author publish 或 revert 真实进入 REVIEWING 的同一事务，必须先有对应正文版本事件，再追加
-`review.auto_requested(actor_type=system, actor_id=null, payload.requested_by_user_id=触发用户, cause_event_id=版本事件)`；请求
+**自动请求事件链**：Writer generated、author publish 或 revert 真实进入 REVIEWING 的同一事务，必须先有对应正文版本事件；
+无变化且已登记版本的 publish/revert 使用 `chapter.review_resubmitted` 代替新版本事件。随后追加
+`review.auto_requested(actor_type=system, actor_id=null, payload.requested_by_user_id=触发用户, cause_event_id=触发事实)`；请求
 snapshot 与状态迁移任一失败
 则整个事务回滚。事件自己就是 durable intent，post-commit 内存通知只降低延迟，不能替代它。
 

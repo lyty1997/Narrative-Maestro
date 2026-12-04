@@ -10,11 +10,17 @@
  * create 走幂等 UoW，保证 rules 行、rules.created 与成功快照原子；PATCH 依 revision 乐观锁，
  * 与项目 PATCH 一样直接走 tenant transaction，不额外叠 Idempotency-Key。
  */
-import { createUuidV7 } from "@narrative-maestro/shared";
+import {
+  AuthorIntentListSchema,
+  createUuidV7,
+  HookDesignSchema,
+  normalizeHookDesignForPatch
+} from "@narrative-maestro/shared";
 
 import type { CommandContext, ProjectId, RequestContext, TenantContext } from "../context.ts";
 import type {
   IdempotentOutcome,
+  TenantDb,
   WithIdempotentUnitOfWork,
   WithTenantTransaction
 } from "../db/transaction.ts";
@@ -95,13 +101,53 @@ function withoutLegacyDroppedKey(
   return Object.fromEntries(Object.entries(value).filter(([key]) => key !== "__proto__"));
 }
 
+function normalizeHookDesign(value: Readonly<Record<string, unknown>>): Readonly<Record<string, unknown>> {
+  const parsed = HookDesignSchema.safeParse(value);
+  if (!parsed.success)
+    throw new DomainError("request.validation_failed", { params: { field: "hook_design" } });
+  return parsed.data;
+}
+
+async function validateIntentOutlines(
+  tx: TenantDb,
+  projectId: ProjectId,
+  tenantId: string,
+  hookDesign: Readonly<Record<string, unknown>>,
+  projectMissing: () => DomainError
+): Promise<void> {
+  const raw = hookDesign["author_intents"];
+  if (raw === undefined) return;
+  const intents = AuthorIntentListSchema.parse(raw);
+  const ids = [
+    ...new Set(
+      intents.flatMap((intent) =>
+        intent.related_outline_id === undefined ? [] : [intent.related_outline_id.toLowerCase()]
+      )
+    )
+  ].sort();
+  if (ids.length === 0) return;
+  // 与 Outline 删除保持项目→节点的锁顺序；多个引用再按稳定 ID 排序，避免相反顺序造成死锁。
+  const project = await tx.projects.lockActiveProjectById(projectId, "share");
+  if (project?.tenantId.toLowerCase() !== tenantId.toLowerCase()) throw projectMissing();
+  for (const id of ids) {
+    const node = await tx.outlines.lockActiveById(id);
+    if (
+      node?.projectId.toLowerCase() !== project.id.toLowerCase() ||
+      node.tenantId.toLowerCase() !== tenantId.toLowerCase()
+    ) {
+      throw new DomainError("outline.not_found", { params: { outline_id: id } });
+    }
+  }
+}
+
 export function createRuleService(deps: Readonly<RuleServiceDeps>): RuleService {
   return {
-    createRule(ctx, requestContext, command, opts) {
+    async createRule(ctx, requestContext, command, opts) {
       const ruleId = createUuidV7();
       // API 契约声明 volume_id 缺省与 null 等价；先规范化再 hash，避免同一业务请求重试误判冲突。
       const intent = {
         ...command,
+        hookDesign: normalizeHookDesign(command.hookDesign),
         volumeId: command.volumeId ?? null
       };
       const requestHash = computeRequestHash(opts.operationType, intent);
@@ -135,6 +181,14 @@ export function createRuleService(deps: Readonly<RuleServiceDeps>): RuleService 
             });
           }
 
+          await validateIntentOutlines(
+            tx,
+            project.id,
+            ctx.tenantId,
+            intent.hookDesign,
+            () => new DomainError("project.not_found", { params: { project_id: command.projectId } })
+          );
+
           const useDefaultVolume = requestedVolumeId === undefined || requestedVolumeId === null;
           const volume = useDefaultVolume
             ? await tx.volumes.findDefaultByProject(command.projectId)
@@ -163,7 +217,7 @@ export function createRuleService(deps: Readonly<RuleServiceDeps>): RuleService 
               chapterNumber: command.chapterNumber,
               detailedOutline: command.detailedOutline,
               writingConstraints: command.writingConstraints,
-              hookDesign: command.hookDesign
+              hookDesign: intent.hookDesign
             });
           } catch (err) {
             translateRepositoryConflict(err, "rule.chapter_conflict", "rule.chapter_conflict", {
@@ -187,7 +241,7 @@ export function createRuleService(deps: Readonly<RuleServiceDeps>): RuleService 
               chapter_number: command.chapterNumber,
               detailed_outline: command.detailedOutline,
               writing_constraints: command.writingConstraints,
-              hook_design: command.hookDesign,
+              hook_design: intent.hookDesign,
               revision: rule.revision
             },
             traceId: requestContext.traceId
@@ -228,7 +282,27 @@ export function createRuleService(deps: Readonly<RuleServiceDeps>): RuleService 
           throw revisionConflict(deps, current, command.revision);
         }
 
-        const { patch, fieldsChanged } = changedRulePatch(current, command);
+        let hookDesign: Readonly<Record<string, unknown>> | undefined;
+        if (command.hookDesign !== undefined) {
+          try {
+            hookDesign = normalizeHookDesignForPatch(current.hookDesign, command.hookDesign);
+          } catch {
+            throw new DomainError("request.validation_failed", { params: { field: "hook_design" } });
+          }
+        }
+        if (hookDesign !== undefined) {
+          await validateIntentOutlines(
+            tx,
+            current.projectId,
+            ctx.tenantId,
+            hookDesign,
+            () => new DomainError("rule.not_found", { params: { rule_id: command.ruleId } })
+          );
+        }
+        const { patch, fieldsChanged } = changedRulePatch(current, {
+          ...command,
+          ...(hookDesign === undefined ? {} : { hookDesign })
+        });
         if (fieldsChanged.length === 0) {
           return current;
         }

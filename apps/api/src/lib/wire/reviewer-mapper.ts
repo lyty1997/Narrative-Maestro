@@ -21,6 +21,15 @@ export function reviewReportRecordToSummary(value: Readonly<ReviewReportRecord>)
     chapter_id: report.chapterId,
     reviewed_chapter_revision: report.reviewedChapterRevision,
     reviewed_git_ref: report.reviewedGitRef,
+    ...(report.reviewedRuleId !== null &&
+    report.reviewedRuleRevision !== null &&
+    report.reviewedAuthorIntentIds !== null
+      ? {
+          reviewed_rule_id: report.reviewedRuleId,
+          reviewed_rule_revision: report.reviewedRuleRevision,
+          reviewed_author_intent_ids: report.reviewedAuthorIntentIds
+        }
+      : {}),
     round: "textual",
     conclusion: mapInternalReviewConclusionToWire(report.conclusion),
     issues: report.issues.map((issue) => ({

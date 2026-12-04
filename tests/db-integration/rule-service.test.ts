@@ -37,7 +37,12 @@ import type {
   WithSystemTransaction,
   WithTenantTransaction
 } from "@narrative-maestro/core";
-import { createUuidV7, RuleCreateRequestSchema, RuleResourceSchema } from "@narrative-maestro/shared";
+import {
+  createUuidV7,
+  RuleCreateRequestSchema,
+  RulePatchRequestSchema,
+  RuleResourceSchema
+} from "@narrative-maestro/shared";
 
 import { ruleRecordToResource } from "../../apps/api/src/lib/wire/rule-mapper.ts";
 
@@ -176,7 +181,116 @@ function ruleEvents(ctx: TenantContext, ruleId: string) {
   );
 }
 
+async function seedOutline(ctx: TenantContext, projectId: ProjectId): Promise<string> {
+  const id = createUuidV7();
+  await withTenantTransaction(ctx, (db) =>
+    db.outlines.insertOutline({
+      id,
+      tenantId: ctx.tenantId,
+      projectId,
+      parentId: null,
+      orderIndex: 0,
+      nodeType: "act",
+      title: "关联节点",
+      body: "",
+      metadata: {}
+    })
+  );
+  return id;
+}
+
+function hookFor(outlineId: string): Record<string, unknown> {
+  return {
+    author_intents: [{ id: createUuidV7(), kind: "suspense", summary: "悬念", related_outline_id: outlineId }]
+  };
+}
+
 describe("RuleService 真 PG", () => {
+  it("PATCH 修改其他 hook 时保留未编辑的历史意图原文，新增和编辑意图才规范化", async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const created = await service.createRule(ctx, mkReq(), mkCmd(projectId, 1, "细纲"), mkOpts());
+    if (created.replayed) throw new Error("应首次执行");
+    const legacy = { id: createUuidV7(), kind: "suspense", summary: "  历史原文  " };
+    const edited = { id: createUuidV7(), kind: "suspense", summary: "  旧意图  " };
+    await client.system`update rules set hook_design = ${JSON.stringify({ author_intents: [legacy, edited], ending: "旧" })}::jsonb where id = ${created.result.id}`;
+    const added = { id: createUuidV7(), kind: "suspense", summary: "  新意图  " };
+    const body = RulePatchRequestSchema.parse({
+      revision: 1,
+      hook_design: {
+        author_intents: [legacy, { ...edited, summary: "  已编辑  " }, added],
+        ending: "新"
+      }
+    });
+    if (body.hook_design === undefined) throw new Error("测试缺少 hook_design");
+    const updated = await service.patchRule(ctx, mkReq(), {
+      ruleId: created.result.id,
+      revision: body.revision,
+      hookDesign: body.hook_design
+    });
+    expect(updated.hookDesign).toEqual({
+      author_intents: [legacy, { ...edited, summary: "已编辑" }, { ...added, summary: "新意图" }],
+      ending: "新"
+    });
+    const stored = await withTenantTransaction(ctx, (db) => db.rules.findRuleById(created.result.id));
+    expect(stored?.hookDesign).toEqual(updated.hookDesign);
+    await expect(
+      service.patchRule(ctx, mkReq(), {
+        ruleId: created.result.id,
+        revision: 1,
+        hookDesign: body.hook_design
+      })
+    ).rejects.toMatchObject({ code: "rule.revision_conflict" });
+  });
+  it("创建和 PATCH 只接受同租户同项目的活动 Outline 引用", async () => {
+    const ctx = await seedTenant();
+    const foreignTenant = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const siblingProject = await seedProject(ctx);
+    const foreignProject = await seedProject(foreignTenant);
+    const own = await seedOutline(ctx, projectId);
+    const otherProject = await seedOutline(ctx, siblingProject);
+    const otherTenant = await seedOutline(foreignTenant, foreignProject);
+    const missing = createUuidV7();
+    const validHook = hookFor(own);
+
+    const created = await service.createRule(
+      ctx,
+      mkReq(),
+      { ...mkCmd(projectId, 1, "细纲"), hookDesign: validHook },
+      mkOpts()
+    );
+    if (created.replayed) throw new Error("应首次执行");
+    expect(created.result.hookDesign).toEqual(validHook);
+    const noOp = await service.patchRule(ctx, mkReq(), {
+      ruleId: created.result.id,
+      revision: 1,
+      hookDesign: validHook
+    });
+    expect(noOp.revision).toBe(1);
+
+    for (const id of [otherProject, otherTenant, missing]) {
+      await expect(
+        service.createRule(
+          ctx,
+          mkReq(),
+          { ...mkCmd(projectId, 2, "拒绝"), hookDesign: hookFor(id) },
+          mkOpts()
+        )
+      ).rejects.toMatchObject({ code: "outline.not_found", httpStatus: 404 });
+      await expect(
+        service.patchRule(ctx, mkReq(), { ruleId: created.result.id, revision: 1, hookDesign: hookFor(id) })
+      ).rejects.toMatchObject({ code: "outline.not_found", httpStatus: 404 });
+    }
+    await client.system`update outlines set deleted_at = now() where id = ${own}`;
+    await expect(
+      service.patchRule(ctx, mkReq(), { ruleId: created.result.id, revision: 1, hookDesign: validHook })
+    ).rejects.toMatchObject({ code: "outline.not_found", httpStatus: 404 });
+    const stored = (await service.listRules(ctx, projectId, { limit: 10 })).items;
+    expect(stored).toHaveLength(1);
+    expect(stored[0]).toMatchObject({ revision: 1, hookDesign: validHook });
+    expect((await ruleEvents(ctx, created.result.id)).map((event) => event.kind)).toEqual(["rules.created"]);
+  });
   it.each(["succeeded", "failed_final"] as const)("只对旧版已结算的 %s 重放首次快照", async (status) => {
     const ctx = await seedTenant();
     const projectId = await seedProject(ctx);

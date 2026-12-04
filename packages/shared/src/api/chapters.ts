@@ -12,6 +12,7 @@ import { z } from "zod";
 
 import { ChapterStatusSchema, DraftSubstateSchema, IsoDateSchema, UuidSchema } from "./common.ts";
 import { PostgresTextSchema } from "./postgres.ts";
+import { AuthorIntentIdsSchema, AutoReviewSummarySchema } from "./review-basis.ts";
 
 // revision / draft_revision：PostgreSQL integer 正数范围（§1.5.1）。
 const RevisionSchema = z.number().int().min(1).max(2_147_483_647);
@@ -64,26 +65,40 @@ export function mapInternalReviewSeverityToWire(value: unknown): WireReviewSever
   return INTERNAL_TO_WIRE_REVIEW_SEVERITY[severity];
 }
 
-export const ReviewReportSummarySchema = z.object({
-  id: UuidSchema,
-  chapter_id: UuidSchema,
-  reviewed_chapter_revision: RevisionSchema,
-  reviewed_git_ref: GitRefSchema,
-  round: z.literal("textual"),
-  conclusion: WireReviewConclusionSchema,
-  issues: z.array(
-    z.object({
-      dimension: TextualReviewDimensionSchema,
-      severity: WireReviewSeveritySchema,
-      summary: z.string().min(1).max(1_000)
-    })
-  ),
-  created_at: IsoDateSchema
-});
+export const ReviewReportSummarySchema = z
+  .object({
+    id: UuidSchema,
+    chapter_id: UuidSchema,
+    reviewed_chapter_revision: RevisionSchema,
+    reviewed_git_ref: GitRefSchema,
+    reviewed_rule_id: UuidSchema.optional(),
+    reviewed_rule_revision: RevisionSchema.optional(),
+    reviewed_author_intent_ids: AuthorIntentIdsSchema.optional(),
+    round: z.literal("textual"),
+    conclusion: WireReviewConclusionSchema,
+    issues: z.array(
+      z.object({
+        dimension: TextualReviewDimensionSchema,
+        severity: WireReviewSeveritySchema,
+        summary: z.string().min(1).max(1_000)
+      })
+    ),
+    created_at: IsoDateSchema
+  })
+  .superRefine((report, ctx) => {
+    const present = [
+      report.reviewed_rule_id,
+      report.reviewed_rule_revision,
+      report.reviewed_author_intent_ids
+    ].filter((value) => value !== undefined).length;
+    if (present !== 0 && present !== 3)
+      ctx.addIssue({ code: "custom", message: "审核 Rule 基线必须全部存在或全部省略" });
+  });
 export type ReviewReportSummary = z.infer<typeof ReviewReportSummarySchema>;
 
 export const ReviewCreateRequestSchema = z
   .object({
+    auto_review_request_id: UuidSchema,
     chapter_revision: RevisionSchema,
     git_ref: GitRefSchema,
     round: z.literal("textual")
@@ -105,7 +120,7 @@ export const ReviewDecisionCreateRequestSchema = z
 export type ReviewDecisionCreateRequest = z.infer<typeof ReviewDecisionCreateRequestSchema>;
 
 // ── 章节资源 ──────────────────────────────────────────────────────────────
-export const ChapterResourceSchema = z.object({
+const ChapterResourceFieldsSchema = z.object({
   id: UuidSchema,
   project_id: UuidSchema,
   volume_id: UuidSchema,
@@ -118,17 +133,24 @@ export const ChapterResourceSchema = z.object({
   draft_revision: RevisionSchema,
   draft_updated_at: IsoDateSchema.nullable(),
   has_unpublished_draft: z.boolean(),
+  auto_review: AutoReviewSummarySchema.optional(),
   latest_review: ReviewReportSummarySchema.optional(),
   content_markdown: z.string().max(1_000_000).optional(),
   created_at: IsoDateSchema,
   updated_at: IsoDateSchema
 });
+export const ChapterResourceSchema = ChapterResourceFieldsSchema.superRefine((chapter, ctx) => {
+  if ((chapter.status === "REVIEWING") !== (chapter.auto_review !== undefined)) {
+    ctx.addIssue({ code: "custom", path: ["auto_review"], message: "自动审核状态与章节状态不一致" });
+  }
+});
 export type ChapterResource = z.infer<typeof ChapterResourceSchema>;
 
-// 列表项（§8.4：Omit<ChapterResource, 'content_markdown'|'latest_review'>）。
-export const ChapterSummarySchema = ChapterResourceSchema.omit({
+// 列表项不暴露正文、报告或自动审核详情；状态只在详情投影。
+export const ChapterSummarySchema = ChapterResourceFieldsSchema.omit({
   content_markdown: true,
-  latest_review: true
+  latest_review: true,
+  auto_review: true
 });
 export type ChapterSummary = z.infer<typeof ChapterSummarySchema>;
 
@@ -189,25 +211,28 @@ export const ChapterGenerateRequestSchema = z
 export type ChapterGenerateRequest = z.infer<typeof ChapterGenerateRequestSchema>;
 
 // ── 版本（Gitea commit）──────────────────────────────────────────────────
-export const ChapterPublishRequestSchema = z
-  .object({
-    chapter_revision: RevisionSchema,
-    draft_revision: RevisionSchema,
-    base_git_ref: GitRefSchema.nullable(),
-    commit_message: PostgresTextSchema.trim().min(1).max(160),
-    submit_for_review: z.boolean()
-  })
-  .strict();
+const ChapterPublishFields = {
+  chapter_revision: RevisionSchema,
+  draft_revision: RevisionSchema,
+  base_git_ref: GitRefSchema.nullable(),
+  commit_message: PostgresTextSchema.trim().min(1).max(160)
+};
+const ReviewRuleFields = { review_rule_id: UuidSchema, review_rule_revision: RevisionSchema };
+export const ChapterPublishRequestSchema = z.discriminatedUnion("submit_for_review", [
+  z.object({ ...ChapterPublishFields, submit_for_review: z.literal(false) }).strict(),
+  z.object({ ...ChapterPublishFields, submit_for_review: z.literal(true), ...ReviewRuleFields }).strict()
+]);
 export type ChapterPublishRequest = z.infer<typeof ChapterPublishRequestSchema>;
 
-export const ChapterRevertRequestSchema = z
-  .object({
-    chapter_revision: RevisionSchema,
-    target_sha: GitRefSchema,
-    commit_message: PostgresTextSchema.trim().min(1).max(160),
-    submit_for_review: z.boolean()
-  })
-  .strict();
+const ChapterRevertFields = {
+  chapter_revision: RevisionSchema,
+  target_sha: GitRefSchema,
+  commit_message: PostgresTextSchema.trim().min(1).max(160)
+};
+export const ChapterRevertRequestSchema = z.discriminatedUnion("submit_for_review", [
+  z.object({ ...ChapterRevertFields, submit_for_review: z.literal(false) }).strict(),
+  z.object({ ...ChapterRevertFields, submit_for_review: z.literal(true), ...ReviewRuleFields }).strict()
+]);
 export type ChapterRevertRequest = z.infer<typeof ChapterRevertRequestSchema>;
 
 export const ChapterVersionResourceSchema = z.object({

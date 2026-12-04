@@ -22,6 +22,7 @@ import {
   ContentSafetyBlockedTermSchema,
   MAX_BLOCKED_TERMS_SNAPSHOT
 } from "./content-safety.ts";
+import { JsonObjectSchema } from "./json-object.ts";
 
 // ── 错误码全集（§9 矩阵；用 as const 元组做单源，下方 ErrorCode / schema / 状态表都从它派生）──
 export const ERROR_CODES = [
@@ -69,6 +70,8 @@ export const ERROR_CODES = [
   "chapter.streaming_locked",
   "chapter.edit_not_allowed",
   "review.git_ref_mismatch",
+  "review.auto_request_not_found",
+  "review.intent_requires_review",
   "review.report_not_found",
   "review.report_stale",
   "content_safety.blocked",
@@ -131,6 +134,8 @@ export const ERROR_HTTP_STATUS: Readonly<Record<ErrorCode, number>> = {
   "chapter.streaming_locked": 423,
   "chapter.edit_not_allowed": 422,
   "review.git_ref_mismatch": 409,
+  "review.auto_request_not_found": 404,
+  "review.intent_requires_review": 422,
   "review.report_not_found": 404,
   "review.report_stale": 409,
   "content_safety.blocked": 422,
@@ -165,6 +170,31 @@ export type ContentSafetyBlockedErrorCode = (typeof CONTENT_SAFETY_ERROR_CODES)[
 
 // params 只允许可序列化标量（§2.2a：Record<string, string|number|boolean|null>）。
 export type ErrorParams = Readonly<Record<string, string | number | boolean | null>>;
+export const ErrorParamsSchema = z.unknown().transform((value, ctx): ErrorParams | typeof z.NEVER => {
+  try {
+    const object = JsonObjectSchema.safeParse(value);
+    if (object.success) {
+      const snapshot: Record<string, string | number | boolean | null> = {};
+      for (const [key, item] of Object.entries(object.data)) {
+        if (
+          item !== null &&
+          typeof item !== "string" &&
+          typeof item !== "boolean" &&
+          !(typeof item === "number" && Number.isFinite(item))
+        ) {
+          ctx.addIssue({ code: "custom", path: [key], message: "错误参数必须是有限 JSON 标量" });
+          return z.NEVER;
+        }
+        Object.defineProperty(snapshot, key, { value: item, enumerable: true });
+      }
+      return snapshot;
+    }
+  } catch {
+    // 代理或 getter 抛错时按普通校验失败处理，不将异常穿透到错误响应边界。
+  }
+  ctx.addIssue({ code: "custom", message: "错误参数必须是可安全读取的对象" });
+  return z.NEVER;
+});
 
 // ── 错误响应封套（后端产出 → 前端 i18n 渲染）──
 export interface ErrorResponse {

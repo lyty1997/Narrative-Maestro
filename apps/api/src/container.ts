@@ -16,6 +16,8 @@ import {
   buildSystemDb,
   buildTenantDb,
   createAuthService,
+  createAutoReviewCoordinator,
+  createAutoReviewScanPool,
   createChapterService,
   createChapterStreamLeaseService,
   createContextOrchestrator,
@@ -52,6 +54,7 @@ import {
 } from "@narrative-maestro/core";
 import type {
   AuthService,
+  AutoReviewCoordinator,
   ChapterStreamLeaseService,
   ChapterService,
   DbClient,
@@ -113,6 +116,7 @@ export interface Container {
   readonly directorSideService: DirectorSideService;
   readonly writerGenerationService: WriterGenerationService;
   readonly reviewerService: ReviewerService;
+  readonly autoReviewCoordinator: AutoReviewCoordinator;
   readonly chapterStreamLeaseService: ChapterStreamLeaseService;
   readonly directorMainTurnLeaseService: DirectorMainTurnLeaseService;
   readonly directorSideTurnLeaseService: DirectorSideTurnLeaseService;
@@ -447,7 +451,8 @@ export async function buildContainer(
     }
   };
 
-  const dbClient = await createDbClient(loadDbPoolConfigFromEnv(envSource), { logger: dbLogger });
+  const dbPoolConfig = loadDbPoolConfigFromEnv(envSource);
+  const dbClient = await createDbClient(dbPoolConfig, { logger: dbLogger });
   let valkeyClient: ValkeyClient | undefined;
   try {
     // #103：组合根只建一个共享连接；#101 租约、#38 限流 Lua 与 #32 PING 均注入此实例。
@@ -466,6 +471,12 @@ export async function buildContainer(
       client: connectedValkeyClient
     });
     const tx = createPgTransactions({ client: dbClient, buildTenantDb, buildSystemDb });
+    // 触发源在 Reviewer 之前装配；启动前不会接收请求，提交后的通知指向最终协调器。
+    const autoReviewWakeSink = {
+      wake: (requestId: string) => {
+        autoReviewCoordinator.wake(requestId);
+      }
+    };
     const { withIdempotentUnitOfWork } = createIdempotentUnitOfWork({
       withTenantTransaction: tx.withTenantTransaction,
       // tx3 记失败终态 / 外部副作用补偿的「次级失败」经此上报——绝不静默吞（对齐「不埋雷」规范）。
@@ -502,6 +513,7 @@ export async function buildContainer(
     const chapterService = createChapterService({
       withTenantTransaction: tx.withTenantTransaction,
       withIdempotentUnitOfWork,
+      autoReviewWakeSink,
       // publish 钩子用同一 GiteaClient 的 GitContentStore 面（读草稿对应文件 + 幂等 commit）。
       gitContentStore: giteaClient,
       contentSafetyService,
@@ -511,6 +523,7 @@ export async function buildContainer(
       toChapterReviewDecisionSnapshot: chapterDetailToResource,
       // 三类乐观锁冲突的 current 由 wire 边界构造；core 只依赖注入的纯 mapper，不反向依赖 API DTO。
       toChapterConflictCurrent,
+      toRuleConflictCurrent: ruleRecordToResource,
       // publish 结果 → ChapterVersionResource（幂等快照 + 首次响应同一份映射）。
       toChapterVersionSnapshot: chapterPublishResultToVersionResource
     });
@@ -592,6 +605,7 @@ export async function buildContainer(
     const writerGenerationService = createWriterGenerationService({
       withTenantTransaction: tx.withTenantTransaction,
       withIdempotentUnitOfWork,
+      autoReviewWakeSink,
       contextOrchestrator,
       gateway: toWriterGatewayPort(llmGateway),
       quotaPreflight: {
@@ -654,6 +668,13 @@ export async function buildContainer(
           },
           "Reviewer 后台任务失败"
         );
+      }
+    });
+    const autoReviewCoordinator = createAutoReviewCoordinator({
+      scanSource: createAutoReviewScanPool(dbPoolConfig, { logger: dbLogger }),
+      reviewerService,
+      onDiagnostic: (diagnostic) => {
+        rootLogger.warn(diagnostic, "自动审核协调器需要关注");
       }
     });
     const directorService = createDirectorService({
@@ -726,8 +747,9 @@ export async function buildContainer(
     let closePromise: Promise<void> | undefined;
     const close = (): Promise<void> => {
       closePromise ??= (async () => {
-        // 顺序固定：先等待 Agent 任务收敛，再停 lease service，最后释放共享连接。
+        // 先同步停止协调器接单，同时触发 Reviewer abort；之后再停租约与连接。
         const agentErrors = await collectCloseErrors([
+          async () => autoReviewCoordinator.close(),
           async () => writerGenerationService.close(),
           async () => reviewerService.close(),
           async () => directorService.close(),
@@ -750,6 +772,7 @@ export async function buildContainer(
       return closePromise;
     };
 
+    autoReviewCoordinator.start();
     return {
       authService,
       projectService,
@@ -760,6 +783,7 @@ export async function buildContainer(
       directorSideService,
       writerGenerationService,
       reviewerService,
+      autoReviewCoordinator,
       chapterStreamLeaseService,
       directorMainTurnLeaseService,
       directorSideTurnLeaseService,

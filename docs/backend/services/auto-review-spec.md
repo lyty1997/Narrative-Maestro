@@ -70,6 +70,9 @@ interface HookDesign {
 `author_intents` 内部对象严格拒绝未知字段、NUL、重复 ID 与越界值；`hook_design` 其它既有受控 key 保持兼容。提供
 `related_outline_id` 时，RuleService 必须校验同 tenant/project 且 active，否则按 `outline.not_found` 拒绝。新增、修改、删除
 任一 intent 都是普通 Rule PATCH：受当前 Rule revision 保护，写 `rules.updated`，409 继续走 reload-only。
+PATCH 的完整 `hook_design` 先严格校验但不提前改写历史值；与当前 revision 中对象逐字段相同的既有 intent 原样保留，
+新增或实际修改的 intent 才按入站规则 trim summary。create 仍规范化所有 intent。服务端与客户端用相同规则确定保存目标，
+其它 hook key 仍是完整替换，不能静默合并或擦除字段。
 
 ### 3.2 编辑器快捷入口
 
@@ -113,9 +116,12 @@ Migration 为历史 `review_reports` 新增的三项 basis 列允许 NULL；新 
 legacy all-null 表示无法证明审核过任何 Rule revision，后续 L3 若关闭重审必须以 `review.intent_requires_review` 拒绝，不能用
 current Rule 回填猜测。已有 REVIEWING 行若缺 auto request 同样 fail loud，不批量伪造 snapshot。
 
-- Writer source 使用生成任务开始时实际消费的 Rule snapshot，不能在生成结束后重读当前 Rule；
+- Writer 的细纲、非空写作约束与钩子（包括作者意图）都是不可裁剪的输入；预算不足在 provider / Gitea 前失败。
+  source 使用首次进入 streaming 的 `chapter.status_changed` v2 同事务冻结的实际输入，恢复和最终 request 复用该快照，
+  不能在生成结束后重读 current Rule；旧 v1 在途任务缺少可证明快照时 fail loud；
 - author publish / revert 且 `submit_for_review=true` 时，请求必须携 `review_rule_id + review_rule_revision`，服务端先校验章节绑定
-  Rule 与 expected revision，再冻结当时读取到的 snapshot；
+  Rule 与 expected revision；首次候选快照与幂等 processing 在 begin 事务一同持久化，Gitea 前完成校验。同 key 恢复复用首个快照，
+  旧在途记录缺失或损坏时 fail loud，已结算 replay 不读取 current Rule；跨存储恢复规则详见 `chapter-publish-spec.md §4.2`；
 - 同一 auto request 后续无论 Rule 如何修改，Reviewer 只消费已冻结 snapshot；新的 Rule revision 只能随下一次 L3 变更产生新 request。
 
 ## 5. Durable request 与触发源
@@ -137,14 +143,20 @@ interface ReviewAutoRequestedV1 {
 ```
 
 事件使用 `actor_type='system'`、`actor_id=null`、chapter entity stream；用户/quota 归属只取 payload 中经触发事务冻结的
-`requested_by_user_id`，不能把 user ID 塞进 system actor 字段；`cause_event_id` 分别指向同事务的
-`chapter.generated / chapter.published / chapter.reverted`。事件自身 `event_id` 是 auto request ID。
+`requested_by_user_id`，不能把 user ID 塞进 system actor 字段；`cause_event_id` 指向同事务的触发事实：Writer 使用
+`chapter.generated`，有新版本的 publish/revert 分别使用 `chapter.published / chapter.reverted`。内容无变化且版本已登记的
+publish/revert 使用 `chapter.review_resubmitted`，其身份和 payload 见 `eventstore-spec §4.1`。事件自身 `event_id` 是
+auto request ID。
 
 写入点：
 
 - Writer 最终事务：chapter/generated/status REVIEWING 与 auto request 原子提交；
-- publish/revert：仅 `submit_for_review=true` 时，版本事件、REVIEWING 状态与 auto request 原子提交；
+- publish/revert：仅 `submit_for_review=true` 时，新版本事件或无变化重审事实、REVIEWING 状态与 auto request 原子提交；
 - `submit_for_review=false` 不创建 request，也不得伪造 queued UI。
+
+无变化重审不创建新版本、Gitea commit 或 `chapter.published / chapter.reverted` 事件；只在确实重新进入 REVIEWING 时写
+`chapter.review_resubmitted`。它由发起用户写入同一章节流，包含章节、现有 git ref、来源与当前命令的幂等 key，
+不含正文或 prompt。resolver 必须校验 cause 的用户、租户、项目、章节、来源、git ref、key 所属操作及事件顺序。
 
 任一事务回滚时 request 与 REVIEWING 必须一起回滚。禁止“先提交正文，随后 best-effort 发内存回调”作为唯一触发证据。
 
@@ -173,8 +185,25 @@ Coordinator 是 API 进程内受管服务，但 PG/EventStore 才是权威：
 - 使用 system 只读边界枚举 request，再按事件的 tenant/user/project 重建 TenantContext 调 Reviewer；业务写仍走 tenant transaction；
 - 多实例同时扫描时直接调用同一 deterministic key；idempotency begin 只允许一个进入 provider，其他得到 in-progress/replay。
 
-EventStore 增加 `(kind, created_at, event_id)` 系统扫描索引。未 settlement 定义为：不存在以 request event 为
-`cause_event_id` 的 `review.report_created` 或 `review.auto_failed`。扫描 cursor 持久化优化留实现判断，不能把进程内 cursor 当唯一真相源。
+扫描使用 API 进程内独占的 system 只读接口连接池，最多 1 个连接；它不提供业务写入口，不新增容器、端口或持久队列。
+首次扫描及池重建时先校验连接角色为 `BYPASSRLS` 且非 superuser，校验不通过不得扫描或调用 provider。连接建立上限 3 秒、
+单语句 2 秒；一次扫描还有 12 秒客户端截止，超过时销毁该专用池并等待本次扫描收敛，再由后续周期重建。专用池不与业务
+共享：不会因共享 system 池排队而拖住关闭，也不会在自身网络静默时永久占用唯一连接。销毁、重建与扫描不得并行泄漏句柄；
+若销毁本身失败，必须停止新扫描、记录失败并在关闭时上报，不能盲目重建而遗留旧连接。
+若 PostgreSQL 全局连接已耗尽，扫描池失败不主动关闭**已启动**的 API，协调器只记录固定安全原因并按周期重试；其他依赖
+数据库的业务请求仍可能失败。API 启动时既有 app/system 池角色硬断言仍要求数据库可连接，不因该降级规则放宽。request 保持
+未结算，不伪造失败。`/healthz` 仍是进程存活检查，不代表审核可用；积压年龄和告警阈值须另按监控合同建设，不能从当前日志推断已覆盖。
+
+EventStore 增加 `(kind, created_at, event_id)` 系统扫描索引。只有以 request event 为 `cause_event_id`、且身份、来源、
+事件版本和载荷均通过与 tenant resolver 相同完整校验的唯一 `review.report_created` 或 `review.auto_failed` 才算已结算；
+损坏或多个结算不能隐藏请求或伪造成功。扫描 cursor 持久化优化留实现判断，不能把进程内 cursor 当唯一真相源。
+
+system 扫描按原始 request 事件分页，`limit` 约束已扫描的事件数，`nextCursor` 指向本页最后一个已扫描事件；lookahead 不提前解析。
+每页分别返回有效未结算 work items 与 `invalid` 清单；已结算项不进入二者，因此允许带 `nextCursor` 的空页。损坏 request 或结算
+只暴露 request ID、tenant ID 和固定安全原因（`invalid_request` / `invalid_settlement`），不暴露 payload、正文或密钥，也不调用
+provider 或伪造 settlement。扫描批量读取当前页结算并复用 resolver 的同一校验规则；必须遍历原始历史（包括已结算事件），利用
+索引与有界分页控制开销。Coordinator 必须逐项报告损坏并继续派发合法项和翻页；重复扫描仍可发现未修复项，不能静默跳过。
+合法项继续由 tenant resolver 严格复核。损坏项位于页首、页中或 lookahead 均不能阻塞其他租户的合法请求。
 
 ### 6.2 成功与失败
 
@@ -190,7 +219,8 @@ EventStore 增加 `(kind, created_at, event_id)` 系统扫描索引。未 settle
 ### 6.3 关闭
 
 `close()` 先停止新扫描和 post-commit wake，再等待当前 dispatch 交给 ReviewerService 的任务进入已有 shutdown 收敛；timer、
-listener 与 in-flight promise 必须有界回收。不能因 HTTP server 关闭直接把已提交 auto request 标为失败；重启扫描会恢复。
+listener 与 in-flight promise 必须有界回收。关闭同时触发专用池 `end({timeout: 5})`，使卡在池内的只读扫描在限时后收敛；
+Reviewer drain 与之并发，最后才释放共享连接。不能因 HTTP server 关闭直接把已提交 auto request 标为失败；重启扫描会恢复。
 
 ## 7. API 与前端状态
 
