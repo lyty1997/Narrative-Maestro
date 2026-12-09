@@ -377,6 +377,15 @@ export const autoReviewScanWorkset = pgTable("auto_review_scan_workset", {
   generation: uuid("generation").notNull().defaultRandom()
 });
 
+export const legacyReviewUnresolved = pgTable("legacy_review_unresolved", {
+  chapterId: uuid("chapter_id").primaryKey(),
+  tenantId: uuid("tenant_id").notNull(),
+  projectId: uuid("project_id").notNull(),
+  chapterRevision: integer("chapter_revision").notNull(),
+  gitRef: text("git_ref"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+});
+
 export const llmUsageEvents = pgTable("llm_usage_events", {
   id: uuid("id").primaryKey(),
   // 审计流水 append-only：tenant FK 用 RESTRICT（与 migration 0001 一致；原 CASCADE 与 append-only 触发器矛盾）。

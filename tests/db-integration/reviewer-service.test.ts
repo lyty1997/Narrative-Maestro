@@ -1164,8 +1164,9 @@ describe("ReviewerService textual 真 PG 纵切", () => {
     );
     if (resubmit.replayed) throw new Error("重审应创建独立请求");
     const before = await chapters.getChapterDetail(ctx, chapterId);
-    const requestId = before.autoReview?.request_id;
-    if (requestId === undefined) throw new Error("缺少原重审请求");
+    if (before.autoReview === undefined || before.autoReview.status === "legacy_unresolved")
+      throw new Error("缺少原重审请求");
+    const requestId = before.autoReview.request_id;
     expect(requestId).not.toBe(seed.autoReviewRequestId);
     const { revision, draftRevision } = before.chapter;
     const operationType = mode === "publish" ? "chapter.publish" : "chapter.revert";

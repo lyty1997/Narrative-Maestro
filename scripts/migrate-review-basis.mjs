@@ -8,7 +8,11 @@ import postgres from "postgres";
 import { checkReviewUpgrade } from "../packages/core/migrations/review-upgrade-preflight.ts";
 
 const version = process.argv[2];
-if (version !== "0014_review_report_basis" && version !== "0017_review_upgrade_boundary")
+if (
+  version !== "0014_review_report_basis" &&
+  version !== "0017_review_upgrade_boundary" &&
+  version !== "0019_legacy_review_unresolved"
+)
   throw new Error("未知审核迁移");
 const url = process.env["DATABASE_URL"];
 if (!url) throw new Error("审核预检缺少迁移管理连接 DATABASE_URL");

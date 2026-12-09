@@ -15,6 +15,7 @@ GitHub：https://github.com/lyty1997
 ```
 docs/
 ├── README.md                              本文件 — 文档导航
+├── user-guide.md                          本地试用手册（启动、项目与创作工作台）
 ├── architecture.md                        系统总架构（系统级总览，瘦身后约 1100 行）
 ├── phase1-scope.md                        Phase 1 范围硬边界（做什么 / 不做 / 留 Phase 2）
 ├── implementation-plan.md                 Phase 1 实施路线图（M1 详细任务 + M2-M5 PoR + sprint 模板）
@@ -78,6 +79,7 @@ docs/
 
 | 我想知道... | 去哪份文档 |
 |---|---|
+| 如何启动并试用当前网页 | [user-guide.md](user-guide.md) |
 | Phase 1 要做什么 / 不做什么 | `phase1-scope.md` |
 | 这周 sprint 干哪些 task / 工日估算 | `implementation-plan.md` |
 | 系统总架构 / 模块清单 / 创作流程状态机 | `architecture.md` |

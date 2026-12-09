@@ -710,7 +710,8 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
   refetch瞬间仍为REVIEWING。
 - M1 不显示“开始审核”按钮，也不从 React effect 调 `/review`。Writer/publish/revert 进入 REVIEWING 时后端已原子创建 durable
   auto request；AutoReview feature 全程只读 `ChapterResource`，不得创建 review task/key、调用 `/review` 或把状态复制进 Zustand。
-- AutoReview 状态模型只接受 shared 判别联合：queued 只有 request/source，running/retrying 必须带 task，failed 必须带
+- AutoReview 状态模型只接受 shared 判别联合：legacy_unresolved 不带 request/source/task，仅提示历史依据缺失并停止轮询；
+  queued 只有 request/source，running/retrying 必须带 task，failed 必须带
   task/error/params。`REVIEWING` 缺 auto_review、非 REVIEWING 带 auto_review、unknown status/source/error 或字段组合不合法都 fail
   closed、停止 timer并关闭全部动作；不得用默认枚举把损坏投影伪装成 queued/running。
 - REVIEWING 的 metadata GET 轮询 identity 固定为 `(chapter_id, auto_review.request_id)`，schedule 固定 immediate、
@@ -805,7 +806,7 @@ M1.C.* 完成时至少覆盖：
   普通UI不渲染raw thinking.text。
 - Version/Revert 测试：所有可读状态可 list/read/diff，只有 USER_REVIEW/APPROVED 可 revert；重审 toggle 默认 on、未知结果
   same-key、revision conflict 无 git-ref 伪码、content-safety 零改动、成功新 commit 且 L2 字节级保留并触发围栏冲突。
-- Auto-review 状态测试：三 source 与 queued/running/retrying/failed 判别联合 golden；缺/多余字段、unknown enum、REVIEWING 缺 summary、
+- Auto-review 状态测试：三 source 与 legacy_unresolved/queued/running/retrying/failed 判别联合 golden；缺/多余字段、unknown enum、REVIEWING 缺 summary、
   非 REVIEWING 带 summary 均 fail closed。failed 只显示 error/request/task，不伪造 trace、恢复按钮、review POST/key 或报告/decision UI。
 - Auto-review polling 测试：同 `(chapter,request)` immediate/1/2/4/8/15 秒后每 15 秒至 5 分钟、单 GET in-flight、request epoch/迟到
   response fence、hidden/visible/unmount/timer cleanup与 `refresh_paused` 手工单 GET；USER_REVIEW handoff及直接观察到更高 revision 后续

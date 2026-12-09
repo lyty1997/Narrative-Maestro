@@ -1,0 +1,300 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：管理开发进程组，并在启动器或监督者异常退出时回收资源。
+ */
+import { spawn } from "node:child_process";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parentOf, signalGroup, waitForGroup } from "./lib/process-group.mjs";
+import { managedNextEnvironment } from "./lib/next-options.mjs";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const script = fileURLToPath(import.meta.url);
+const heartbeatMs = 1_000;
+const heartbeatTimeoutMs = 15_000;
+const shutdownTimeoutMs = 50_000;
+/** @typedef {"both" | "api" | "web"} DevMode */
+
+/** @param {Record<string, string | boolean>} message */
+function send(message) {
+  if (process.connected && process.send) {
+    process.send(message, (error) => {
+      if (error && process.connected) console.error("开发监督者通信失败：", error);
+    });
+  }
+}
+
+/** @param {DevMode} mode */
+function commands(mode) {
+  const result = [];
+  if (mode === "both" || mode === "api") {
+    result.push({
+      name: "API",
+      command: process.execPath,
+      args: [join(root, "scripts/api-watch.mjs")],
+      cwd: root,
+      env: process.env
+    });
+  }
+  if (mode === "both" || mode === "web") {
+    result.push({
+      name: "Web",
+      command: process.execPath,
+      args: [join(root, "apps/web/node_modules/next/dist/bin/next"), "dev", "-p", "3000"],
+      cwd: join(root, "apps/web"),
+      env: managedNextEnvironment(process.env)
+    });
+  }
+  return result;
+}
+
+/** @param {DevMode} mode */
+async function worker(mode) {
+  if (!process.connected) throw new Error("开发监督者缺少启动器连接");
+  /** @type {import("node:child_process").ChildProcess[]} */
+  const children = [];
+  /** @type {Promise<void>[]} */
+  const childClosures = [];
+  let stopping = false;
+  let failed = false;
+  let lastHeartbeat = Date.now();
+  /** @type {() => void} */
+  let finish = () => {
+    throw new Error("监督者完成回调尚未初始化");
+  };
+  /** @type {Promise<void>} */
+  const completed = new Promise((resolvePromise) => {
+    finish = resolvePromise;
+  });
+
+  /** @param {string} reason @param {boolean} [abnormal] */
+  const stop = async (reason, abnormal = false) => {
+    if (abnormal) failed = true;
+    if (stopping) return;
+    stopping = true;
+    console.log(`开发服务收到 ${reason}，等待 API 和 Web 关闭…`);
+    if (abnormal) {
+      // 子管理器异常退出时，其孙进程可能已失去直接父进程；同组广播覆盖这些仍存活的进程。
+      try {
+        signalGroup(process.pid, "SIGTERM");
+      } catch (error) {
+        console.error("停止异常开发进程组失败：", error);
+        failed = true;
+      }
+    } else {
+      for (const child of children) {
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+      }
+    }
+    try {
+      if (!(await waitForGroup(process.pid, process.pid, shutdownTimeoutMs))) {
+        console.error(`开发服务关闭超过 ${String(shutdownTimeoutMs / 1_000)} 秒，强制终止剩余进程。`);
+        failed = true;
+        send({ type: "timeout" });
+        // 进程组只由本次启动创建；监督者也在组中，由启动器观察强退结果。
+        signalGroup(process.pid, "SIGKILL");
+      }
+      await Promise.all(childClosures);
+    } catch (error) {
+      console.error("无法核实开发进程组是否退出：", error);
+      failed = true;
+    }
+    finish();
+  };
+
+  process.on("message", (message) => {
+    if (typeof message !== "object" || message === null || !("type" in message)) return;
+    if (message?.type === "heartbeat") lastHeartbeat = Date.now();
+    if (message?.type === "stop")
+      void stop("reason" in message && typeof message.reason === "string" ? message.reason : "退出");
+  });
+  const disconnected = () => void stop("启动器断开", true);
+  process.on("disconnect", disconnected);
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+    process.on(signal, () => void stop(signal));
+  }
+  const heartbeat = setInterval(() => {
+    send({ type: "heartbeat" });
+    if (Date.now() - lastHeartbeat > heartbeatTimeoutMs) void stop("启动器失联", true);
+  }, heartbeatMs);
+
+  for (const spec of commands(mode)) {
+    const child = spawn(spec.command, spec.args, {
+      cwd: spec.cwd,
+      env: spec.env,
+      shell: false,
+      stdio: "inherit"
+    });
+    children.push(child);
+    childClosures.push(new Promise((resolvePromise) => child.once("close", () => resolvePromise())));
+    child.once("error", (error) => {
+      console.error(`${spec.name} 启动失败：`, error);
+      void stop(`${spec.name} 启动失败`, true);
+    });
+    child.once("exit", (code, signal) => {
+      if (!stopping) {
+        console.error(`${spec.name} 意外退出（code=${String(code)} signal=${String(signal)}）。`);
+        void stop(`${spec.name} 意外退出`, true);
+      } else if (signal !== null || code !== 0) {
+        failed = true;
+        console.error(`${spec.name} 关闭失败（code=${String(code)} signal=${String(signal)}）。`);
+      }
+    });
+  }
+  send({ type: "ready" });
+  await completed;
+  clearInterval(heartbeat);
+  send({ type: "finished", failed });
+  process.removeListener("disconnect", disconnected);
+  if (process.connected) process.disconnect?.();
+  process.exitCode = failed ? 1 : 0;
+}
+
+/** @param {DevMode} mode @param {number} wrapperPid @param {number} originalParentPid */
+async function controller(mode, wrapperPid, originalParentPid) {
+  if ((await parentOf(wrapperPid)) !== originalParentPid || process.ppid !== wrapperPid) {
+    throw new Error("无法确认开发启动器的父子关系");
+  }
+  const child = spawn(process.execPath, [script, "--worker", mode], {
+    cwd: root,
+    detached: true,
+    shell: false,
+    stdio: ["ignore", "inherit", "inherit", "ipc"]
+  });
+  const pgid = child.pid;
+  if (!pgid) throw new Error("无法启动开发监督者");
+  let stopping = false;
+  let failed = false;
+  let workerFailed = false;
+  let lastHeartbeat = Date.now();
+  let parentCheckRunning = false;
+  let cleanupStarted = false;
+  /** @type {NodeJS.Timeout | undefined} */
+  let stopTimer;
+  /** @type {() => void} */
+  let finish = () => {
+    throw new Error("启动器完成回调尚未初始化");
+  };
+  /** @type {Promise<void>} */
+  const done = new Promise((resolvePromise) => {
+    finish = resolvePromise;
+  });
+
+  /** @param {string} reason @param {boolean} [abnormal] */
+  const stop = (reason, abnormal = false) => {
+    if (abnormal) failed = true;
+    if (stopping) return;
+    stopping = true;
+    if (child.connected) {
+      child.send({ type: "stop", reason }, (error) => {
+        if (error && child.connected) console.error("通知开发监督者停止失败：", error);
+      });
+    }
+    stopTimer = setTimeout(() => {
+      console.error(`开发监督者关闭超过 ${String(shutdownTimeoutMs / 1_000)} 秒，强制终止进程组。`);
+      failed = true;
+      workerFailed = true;
+      try {
+        signalGroup(pgid, "SIGKILL");
+      } catch (error) {
+        console.error("强制终止开发进程组失败：", error);
+      }
+    }, shutdownTimeoutMs + 1_000);
+  };
+  const cleanup = async () => {
+    if (cleanupStarted) return;
+    cleanupStarted = true;
+    try {
+      if (workerFailed) signalGroup(pgid, "SIGTERM");
+      if (!(await waitForGroup(pgid, -1, shutdownTimeoutMs))) {
+        console.error(`开发进程组关闭超过 ${String(shutdownTimeoutMs / 1_000)} 秒，强制终止。`);
+        failed = true;
+        signalGroup(pgid, "SIGKILL");
+        if (!(await waitForGroup(pgid, -1, 5_000))) throw new Error("强退后仍有开发进程未退出");
+      }
+    } catch (error) {
+      console.error("开发进程组清理失败：", error);
+      failed = true;
+    }
+    clearTimeout(stopTimer);
+    finish();
+  };
+
+  child.on("message", (message) => {
+    if (typeof message !== "object" || message === null || !("type" in message)) return;
+    if (message?.type === "heartbeat" || message?.type === "ready") lastHeartbeat = Date.now();
+    if (message?.type === "timeout" || ("failed" in message && message.failed === true)) failed = true;
+  });
+  child.once("error", (error) => {
+    console.error("启动开发监督者失败：", error);
+    failed = true;
+    workerFailed = true;
+    void cleanup();
+  });
+  child.once("exit", (code, signal) => {
+    if (!stopping || code !== 0 || signal !== null) {
+      failed = true;
+      workerFailed = true;
+    }
+    void cleanup();
+  });
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+    process.on(signal, () => stop(signal));
+  }
+  const heartbeat = setInterval(() => {
+    if (child.connected) {
+      child.send({ type: "heartbeat" }, (error) => {
+        if (error && child.connected) console.error("开发监督者心跳发送失败：", error);
+      });
+    }
+    if (!stopping && Date.now() - lastHeartbeat > heartbeatTimeoutMs) {
+      console.error("开发监督者失联，停止受管进程组。");
+      failed = true;
+      workerFailed = true;
+      try {
+        signalGroup(pgid, "SIGTERM");
+      } catch (error) {
+        console.error("停止失联监督者失败：", error);
+      }
+      stop("监督者失联", true);
+    }
+    if (parentCheckRunning || stopping) return;
+    parentCheckRunning = true;
+    void parentOf(wrapperPid)
+      .then((parent) => {
+        if (parent !== originalParentPid || process.ppid !== wrapperPid) stop("启动进程退出", true);
+      })
+      .catch((error) => {
+        console.error("无法核实开发启动器父进程：", error);
+        stop("启动器状态不可用", true);
+      })
+      .finally(() => {
+        parentCheckRunning = false;
+      });
+  }, heartbeatMs);
+  await done;
+  clearInterval(heartbeat);
+  if (!failed) console.log("开发服务已全部关闭。");
+  process.exitCode = failed ? 1 : 0;
+}
+
+const [operation, mode, wrapper, parent] = process.argv.slice(2);
+if (mode !== "both" && mode !== "api" && mode !== "web") throw new Error("不支持的开发模式");
+if (operation === "--worker") {
+  await worker(mode);
+} else if (operation === "--controller") {
+  const wrapperPid = Number(wrapper);
+  const parentPid = Number(parent);
+  if (
+    !Number.isSafeInteger(wrapperPid) ||
+    wrapperPid <= 1 ||
+    !Number.isSafeInteger(parentPid) ||
+    parentPid <= 1
+  ) {
+    throw new Error("启动器 PID 无效");
+  }
+  await controller(mode, wrapperPid, parentPid);
+} else {
+  throw new Error("不支持的开发管理命令");
+}

@@ -23,10 +23,17 @@ import {
   resolveAutoReviewRequest,
   type ResolvedAutoReviewRequest
 } from "./auto-review-request.ts";
+import { requireOwningProject } from "./chapter-service-support.ts";
 import { canonicalJson } from "./json-semantics.ts";
 
 function projectionInvariant(): DomainError {
   return new DomainError("system.unknown", { message: "自动审核状态证据不一致" });
+}
+
+async function failProjection(tx: TenantDb, chapter: Readonly<ChapterRecord>): Promise<never> {
+  // READ COMMITTED 下项目可能在首次可见性检查后软删除；先按既有章节 404 语义复核。
+  await requireOwningProject(tx, chapter.projectId, chapter.id);
+  throw projectionInvariant();
 }
 
 /** 查询只投影持久化事实；不创建幂等行、唤醒任务或调用 provider。 */
@@ -37,8 +44,20 @@ export async function readAutoReviewSummary(
 ): Promise<AutoReviewSummary | undefined> {
   if (chapter.status !== "REVIEWING") return undefined;
   const event = await tx.autoReviewProjection.findLatestRequest(chapter.id);
-  const payload = ReviewAutoRequestedV1Schema.safeParse(event?.payload);
-  if (event === null || !payload.success) throw projectionInvariant();
+  if (event === "ambiguous") return failProjection(tx, chapter);
+  if (event === null) {
+    const legacy = await tx.autoReviewProjection.isLegacyUnresolved({
+      tenantId: ctx.tenantId,
+      projectId: chapter.projectId,
+      chapterId: chapter.id,
+      chapterRevision: chapter.revision,
+      gitRef: chapter.gitRef
+    });
+    if (legacy) return AutoReviewSummarySchema.parse({ status: "legacy_unresolved" });
+    return failProjection(tx, chapter);
+  }
+  const payload = ReviewAutoRequestedV1Schema.safeParse(event.payload);
+  if (!payload.success) return failProjection(tx, chapter);
   const key = autoReviewIdempotencyKey(event.eventId);
   const requestContext = { ...ctx, userId: payload.data.requested_by_user_id };
   const input = {
@@ -54,7 +73,7 @@ export async function readAutoReviewSummary(
       return await resolveAutoReviewRequest(requestContext, tx, input);
     } catch (error) {
       if (error instanceof DomainError && error.code === "review.auto_request_not_found") {
-        throw projectionInvariant();
+        return failProjection(tx, chapter);
       }
       throw error;
     }
@@ -70,7 +89,7 @@ export async function readAutoReviewSummary(
     resolved = await resolve();
   }
   const summary = projectReviewingSummary(resolved, operation);
-  if (summary === null) throw projectionInvariant();
+  if (summary === null) return failProjection(tx, chapter);
   return summary;
 }
 

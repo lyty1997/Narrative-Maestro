@@ -2243,6 +2243,7 @@ interface ChapterResource {
 type ChapterSummary = Omit<ChapterResource, 'content_markdown' | 'latest_review' | 'auto_review'>;
 
 type AutoReviewSummary =
+  | { status: 'legacy_unresolved' }
   | { request_id: UUIDv7; source: AutoReviewSource; status: 'queued' }
   | { request_id: UUIDv7; source: AutoReviewSource; status: 'running'; task_id: UUIDv7 }
   | { request_id: UUIDv7; source: AutoReviewSource; status: 'retrying'; task_id: UUIDv7 }
@@ -2351,7 +2352,7 @@ interface ReviewDecisionCreateRequest {
 }
 
 // ChapterResource 必须 refine：status === 'REVIEWING' 当且仅当 auto_review 存在；其它状态必须省略。
-// AutoReviewSummary 各 status 的 task/error 字段严格按判别联合出现，未知 status fail closed。
+// AutoReviewSummary 各 status 的字段严格按判别联合出现，legacy_unresolved 不含 request/source/task，未知 status fail closed。
 // ReviewReportSummary 三个 reviewed_rule_* 字段必须 all-present 或 all-absent；新报告只允许 all-present。
 // reviewed_author_intent_ids 最多 20 个且不得重复；legacy all-absent 不能证明 Rule basis，后续 L3 强制重审。
 // publish/revert：submit_for_review=true 当且仅当 review_rule_id/review_rule_revision 两项都存在；false 时两项必须省略。

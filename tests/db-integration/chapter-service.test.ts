@@ -19,6 +19,8 @@
  */
 import { Buffer } from "node:buffer";
 
+import { Hono } from "hono";
+import postgres from "postgres";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import {
@@ -64,6 +66,11 @@ import type {
 } from "@narrative-maestro/core";
 import type { ChapterStatus, OperationType } from "@narrative-maestro/shared";
 import { createUuidV7, RuleCreateRequestSchema } from "@narrative-maestro/shared";
+import { chapterDetailToResource } from "../../apps/api/src/lib/wire/chapter-mapper.ts";
+import { onError } from "../../apps/api/src/middleware/error-handler.ts";
+import { requestContext } from "../../apps/api/src/middleware/request-context.ts";
+import { createChapterRoutes } from "../../apps/api/src/routes/chapters.ts";
+import type { AppEnv } from "../../apps/api/src/types.ts";
 
 // ── fake GitContentStore & GitHistoryReader：内存版，镜像真 GiteaClient（P3/P4 用真 PG + 假 Gitea，
 // 真 Gitea 端到端留 P6/#25）。相对 P3 升级：按 commit sha 存历史正文（getVersion/diff 取历史版本正文需要），
@@ -4002,5 +4009,313 @@ describe("#27 复核补测：chapter / version 列表游标错误路径 → requ
         })
       ).rejects.toMatchObject({ code: "chapter.not_found", httpStatus: 404 });
     });
+  });
+});
+
+describe("历史审核依据缺失的章节详情", () => {
+  function chapterHttp(ctx: TenantContext, chapterService: ChapterService = service): Hono<AppEnv> {
+    const app = new Hono<AppEnv>();
+    app.use("*", requestContext);
+    app.use("*", async (c, next) => {
+      c.set("tenantContext", ctx);
+      await next();
+    });
+    // 此 GET 只使用真实 ChapterService，其他路由依赖不会被调用。
+    const unused = {} as never;
+    app.route(
+      "/api/v1/chapters",
+      createChapterRoutes({
+        chapterService,
+        projectService: unused,
+        ruleService: unused,
+        outlineService: unused,
+        writerGenerationService: unused,
+        reviewerService: unused
+      })
+    );
+    app.onError(onError);
+    return app;
+  }
+
+  async function seedLegacyMarker(gitRef: string | null) {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const { chapterId } = await seedChapterWithDraft(ctx, projectId, 1, "保留的旧草稿");
+    await client.system`UPDATE chapters SET status='REVIEWING', revision=7, git_ref=${gitRef} WHERE id=${chapterId}`;
+    const url = process.env["DATABASE_URL"];
+    if (!url) throw new Error("测试需要隔离数据库的管理连接");
+    const admin = postgres(url, { max: 1 });
+    try {
+      await admin`INSERT INTO legacy_review_unresolved
+        (chapter_id, tenant_id, project_id, chapter_revision, git_ref)
+        VALUES (${chapterId}, ${ctx.tenantId}, ${projectId}, 7, ${gitRef})`;
+    } finally {
+      await admin.end();
+    }
+    return { ctx, projectId, chapterId, gitRef };
+  }
+
+  async function appendUppercaseRequest(fixture: Awaited<ReturnType<typeof seedLegacyMarker>>) {
+    const { ctx, projectId, chapterId } = fixture;
+    const stream = `CHAPTER:${chapterId.toUpperCase()}`;
+    const causeId = createUuidV7();
+    const requestId = createUuidV7();
+    const entity = JSON.stringify({ kind: "chapter", id: chapterId });
+    const cause = JSON.stringify({
+      chapter_id: chapterId,
+      git_ref: "abcdef123",
+      source: "author_publish",
+      idempotency_key: `chapter.publish:${createUuidV7()}`
+    });
+    const request = JSON.stringify({
+      chapter_id: chapterId,
+      chapter_revision: 7,
+      git_ref: "abcdef123",
+      round: "textual",
+      source: "author_publish",
+      requested_by_user_id: ctx.userId,
+      review_basis: {
+        v: 1,
+        rule_id: createUuidV7(),
+        rule_revision: 1,
+        detailed_outline: "冻结细纲",
+        writing_constraints: {},
+        hook_design: {},
+        author_intent_ids: []
+      }
+    });
+    await client.system`INSERT INTO event_store
+      (event_id, tenant_id, project_id, stream_id, stream_revision, kind, kind_version,
+        actor_type, actor_id, entity_ref, payload, cause_event_id, git_ref)
+      VALUES
+        (${causeId}, ${ctx.tenantId}, ${projectId}, ${stream}, 1000, 'chapter.review_resubmitted', 1,
+          'user', ${ctx.userId}, ${entity}::text::jsonb, ${cause}::text::jsonb, NULL, 'abcdef123'),
+        (${requestId}, ${ctx.tenantId}, ${projectId}, ${stream}, 1001, 'review.auto_requested', 1,
+          'system', NULL, ${entity}::text::jsonb, ${request}::text::jsonb, ${causeId}, 'abcdef123')`;
+    return requestId;
+  }
+
+  it.each([null, "abcdef123"])("精确标记可只读投影，Git ref=%s", async (gitRef) => {
+    const { ctx, projectId, chapterId } = await seedLegacyMarker(gitRef);
+    const [before] = await client.system<{ events: string; operations: string; workset: string }[]>`
+      SELECT (SELECT count(*)::text FROM event_store WHERE project_id=${projectId}) AS events,
+        (SELECT count(*)::text FROM idempotency_keys WHERE tenant_id=${ctx.tenantId}) AS operations,
+        (SELECT count(*)::text FROM auto_review_scan_workset WHERE tenant_id=${ctx.tenantId}) AS workset`;
+    const detail = await service.getChapterDetail(ctx, chapterId);
+    expect(detail.autoReview).toEqual({ status: "legacy_unresolved" });
+    expect(chapterDetailToResource(detail).auto_review).toEqual({ status: "legacy_unresolved" });
+    const response = await chapterHttp(ctx).request(`/api/v1/chapters/${chapterId}`);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ data: { auto_review: { status: "legacy_unresolved" } } });
+    const [after] = await client.system<{ events: string; operations: string; workset: string }[]>`
+      SELECT (SELECT count(*)::text FROM event_store WHERE project_id=${projectId}) AS events,
+        (SELECT count(*)::text FROM idempotency_keys WHERE tenant_id=${ctx.tenantId}) AS operations,
+        (SELECT count(*)::text FROM auto_review_scan_workset WHERE tenant_id=${ctx.tenantId}) AS workset`;
+    expect(after).toEqual(before);
+    const other = await seedTenant();
+    await expect(service.getChapterDetail(other, chapterId)).rejects.toMatchObject({
+      code: "chapter.not_found"
+    });
+    expect((await chapterHttp(other).request(`/api/v1/chapters/${chapterId}`)).status).toBe(404);
+    const input = { tenantId: ctx.tenantId, projectId, chapterId, chapterRevision: 7, gitRef };
+    expect(await withTenantTransaction(ctx, (db) => db.autoReviewProjection.isLegacyUnresolved(input))).toBe(
+      true
+    );
+    expect(
+      await withTenantTransaction(other, (db) => db.autoReviewProjection.isLegacyUnresolved(input))
+    ).toBe(false);
+    expect(
+      await withTenantTransaction(ctx, (db) =>
+        db.autoReviewProjection.isLegacyUnresolved({ ...input, chapterRevision: 8 })
+      )
+    ).toBe(false);
+    expect(
+      await withTenantTransaction(ctx, (db) =>
+        db.autoReviewProjection.isLegacyUnresolved({ ...input, gitRef: gitRef === null ? "abcdef123" : null })
+      )
+    ).toBe(false);
+  });
+
+  it("无标记、新请求损坏或章节基线变化时仍 fail closed", async () => {
+    const unmarked = await seedTenant();
+    const projectId = await seedProject(unmarked);
+    const { chapterId } = await seedChapterWithDraft(unmarked, projectId, 1, "旧草稿");
+    await client.system`UPDATE chapters SET status='REVIEWING' WHERE id=${chapterId}`;
+    await expect(service.getChapterDetail(unmarked, chapterId)).rejects.toMatchObject({
+      code: "system.unknown"
+    });
+
+    const changed = await seedLegacyMarker(null);
+    await client.system`UPDATE chapters SET git_ref='abcdef123' WHERE id=${changed.chapterId}`;
+    await expect(service.getChapterDetail(changed.ctx, changed.chapterId)).rejects.toMatchObject({
+      code: "system.unknown"
+    });
+
+    const invalid = await seedLegacyMarker(null);
+    const stream = `chapter:${invalid.chapterId}`;
+    await client.system`INSERT INTO event_store
+      (event_id, tenant_id, project_id, stream_id, stream_revision, kind, payload)
+      SELECT ${createUuidV7()}, ${invalid.ctx.tenantId}, ${invalid.projectId}, ${stream},
+        COALESCE(MAX(stream_revision), 0) + 1, 'review.auto_requested', '{}'::jsonb
+      FROM event_store WHERE tenant_id=${invalid.ctx.tenantId} AND project_id=${invalid.projectId}
+        AND stream_id=${stream}`;
+    await expect(service.getChapterDetail(invalid.ctx, invalid.chapterId)).rejects.toMatchObject({
+      code: "system.unknown"
+    });
+    const response = await chapterHttp(invalid.ctx).request(`/api/v1/chapters/${invalid.chapterId}`);
+    expect(response.status).toBe(500);
+    expect(await response.json()).toMatchObject({ error_code: "system.unknown" });
+    expect(
+      await withTenantTransaction(invalid.ctx, (db) =>
+        db.autoReviewProjection.isLegacyUnresolved({
+          tenantId: invalid.ctx.tenantId,
+          projectId: invalid.projectId,
+          chapterId: invalid.chapterId,
+          chapterRevision: 7,
+          gitRef: null
+        })
+      )
+    ).toBe(false);
+  });
+
+  it("已有有效请求时优先投影请求，不让同版本历史标记覆盖排队状态", async () => {
+    const fixture = await seedReviewVersionWrite("publish", true);
+    const result = await fixture.execute(service);
+    if (result.replayed) throw new Error("应首次提交审核");
+    const chapter = result.result.chapter;
+    const url = process.env["DATABASE_URL"];
+    if (!url) throw new Error("测试需要隔离数据库的管理连接");
+    const admin = postgres(url, { max: 1 });
+    try {
+      // 模拟历史标记与后续请求并存；迁移本身不会为有请求的章节创建标记。
+      await admin`INSERT INTO legacy_review_unresolved
+        (chapter_id, tenant_id, project_id, chapter_revision, git_ref)
+        VALUES (${fixture.chapterId}, ${fixture.ctx.tenantId}, ${fixture.projectId}, ${chapter.revision}, ${chapter.gitRef})`;
+    } finally {
+      await admin.end();
+    }
+    const detail = await service.getChapterDetail(fixture.ctx, fixture.chapterId);
+    expect(detail.autoReview).toMatchObject({ status: "queued", source: "author_publish" });
+    expect(
+      await withTenantTransaction(fixture.ctx, (db) =>
+        db.autoReviewProjection.isLegacyUnresolved({
+          tenantId: fixture.ctx.tenantId,
+          projectId: fixture.projectId,
+          chapterId: fixture.chapterId,
+          chapterRevision: chapter.revision,
+          gitRef: chapter.gitRef
+        })
+      )
+    ).toBe(false);
+  });
+
+  it("大写章节流的有效请求优先于历史标记并返回 queued", async () => {
+    const fixture = await seedLegacyMarker("abcdef123");
+    const requestId = await appendUppercaseRequest(fixture);
+    const response = await chapterHttp(fixture.ctx).request(`/api/v1/chapters/${fixture.chapterId}`);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      data: { auto_review: { request_id: requestId, status: "queued", source: "author_publish" } }
+    });
+    expect(
+      await withTenantTransaction(fixture.ctx, (db) =>
+        db.autoReviewProjection.isLegacyUnresolved({
+          tenantId: fixture.ctx.tenantId,
+          projectId: fixture.projectId,
+          chapterId: fixture.chapterId,
+          chapterRevision: 7,
+          gitRef: "abcdef123"
+        })
+      )
+    ).toBe(false);
+  });
+
+  it("大写章节流的损坏请求不能被历史标记掩盖", async () => {
+    const fixture = await seedLegacyMarker(null);
+    await client.system`INSERT INTO event_store
+      (event_id, tenant_id, project_id, stream_id, stream_revision, kind, payload)
+      VALUES (${createUuidV7()}, ${fixture.ctx.tenantId}, ${fixture.projectId},
+        ${`CHAPTER:${fixture.chapterId.toUpperCase()}`}, 1, 'review.auto_requested', '{}'::jsonb)`;
+    const response = await chapterHttp(fixture.ctx).request(`/api/v1/chapters/${fixture.chapterId}`);
+    expect(response.status).toBe(500);
+    expect(await response.json()).toMatchObject({ error_code: "system.unknown" });
+  });
+
+  it("同一章节存在不同物理流时不按跨流 revision 随意选择请求", async () => {
+    const fixture = await seedLegacyMarker("abcdef123");
+    await appendUppercaseRequest(fixture);
+    await client.system`INSERT INTO event_store
+      (event_id, tenant_id, project_id, stream_id, stream_revision, kind, payload)
+      SELECT ${createUuidV7()}, ${fixture.ctx.tenantId}, ${fixture.projectId},
+        ${`chapter:${fixture.chapterId}`}, COALESCE(MAX(stream_revision), 0) + 1, 'review.auto_requested', '{}'::jsonb
+      FROM event_store WHERE tenant_id=${fixture.ctx.tenantId} AND project_id=${fixture.projectId}
+        AND stream_id=${`chapter:${fixture.chapterId}`}`;
+    const response = await chapterHttp(fixture.ctx).request(`/api/v1/chapters/${fixture.chapterId}`);
+    expect(response.status).toBe(500);
+    expect(await response.json()).toMatchObject({ error_code: "system.unknown" });
+  });
+
+  it.each([
+    [999, 200],
+    [1002, 500]
+  ])("同一物理流的损坏请求 revision=%i 时按最新请求投影", async (revision, status) => {
+    const fixture = await seedLegacyMarker("abcdef123");
+    const requestId = await appendUppercaseRequest(fixture);
+    await client.system`INSERT INTO event_store
+      (event_id, tenant_id, project_id, stream_id, stream_revision, kind, payload)
+      VALUES (${createUuidV7()}, ${fixture.ctx.tenantId}, ${fixture.projectId},
+        ${`CHAPTER:${fixture.chapterId.toUpperCase()}`}, ${revision}, 'review.auto_requested', '{}'::jsonb)`;
+    const response = await chapterHttp(fixture.ctx).request(`/api/v1/chapters/${fixture.chapterId}`);
+    expect(response.status).toBe(status);
+    if (status === 200) {
+      expect(await response.json()).toMatchObject({
+        data: { auto_review: { request_id: requestId, status: "queued" } }
+      });
+    } else {
+      expect(await response.json()).toMatchObject({ error_code: "system.unknown" });
+    }
+  });
+
+  it.each([
+    ["历史标记", false, false],
+    ["历史标记含正文", false, true],
+    ["有效请求", true, false],
+    ["有效请求含正文", true, true]
+  ])("%s 投影期间项目软删除返回章节 404", async (_description, hasRequest, includeContent) => {
+    const fixture = await seedLegacyMarker("abcdef123");
+    if (hasRequest) await appendUppercaseRequest(fixture);
+    let reachedProjection = false;
+    const gatedTransaction: WithTenantTransaction = (tenantCtx, fn, options) =>
+      withTenantTransaction(
+        tenantCtx,
+        (db) =>
+          fn({
+            ...db,
+            autoReviewProjection: {
+              findLatestRequest: async (id) => {
+                const event = await db.autoReviewProjection.findLatestRequest(id);
+                await client.system`UPDATE projects SET deleted_at=now() WHERE id=${fixture.projectId}`;
+                reachedProjection = true;
+                return event;
+              },
+              isLegacyUnresolved: db.autoReviewProjection.isLegacyUnresolved.bind(db.autoReviewProjection),
+              findOperation: db.autoReviewProjection.findOperation.bind(db.autoReviewProjection)
+            }
+          }),
+        options
+      );
+    const gatedService = createTestChapterService(
+      fakeGit.port,
+      testConflictCurrent,
+      withIdempotentUnitOfWork,
+      gatedTransaction
+    );
+    const query = includeContent ? "?include_content=true" : "";
+    const response = await chapterHttp(fixture.ctx, gatedService).request(
+      `/api/v1/chapters/${fixture.chapterId}${query}`
+    );
+    expect(reachedProjection).toBe(true);
+    expect(response.status).toBe(404);
+    expect(await response.json()).toMatchObject({ error_code: "chapter.not_found" });
   });
 });

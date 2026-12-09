@@ -12,6 +12,7 @@ export default defineConfig({
   test: {
     environment: "node",
     include: ["tests/db-integration/**/*.test.ts"],
+    globalSetup: ["tests/db-integration/safety-setup.ts"],
     restoreMocks: true,
     // 共享同一个 DB，文件间串行、单 fork，避免并发 seed 互相干扰。
     fileParallelism: false,

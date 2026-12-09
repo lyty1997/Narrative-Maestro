@@ -164,6 +164,7 @@ export type AutoReviewSource = z.infer<typeof AutoReviewSourceSchema>;
 
 const autoReviewIdentity = { request_id: UuidSchema, source: AutoReviewSourceSchema };
 export const AutoReviewSummarySchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("legacy_unresolved") }).strict(),
   z.object({ ...autoReviewIdentity, status: z.literal("queued") }).strict(),
   z.object({ ...autoReviewIdentity, status: z.literal("running"), task_id: UuidSchema }).strict(),
   z.object({ ...autoReviewIdentity, status: z.literal("retrying"), task_id: UuidSchema }).strict(),

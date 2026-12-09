@@ -15,6 +15,7 @@ import {
   loadDbPoolConfigFromEnv
 } from "@narrative-maestro/core";
 import { createUuidV7 } from "@narrative-maestro/shared";
+import { roles } from "./test-roles.ts";
 
 const unusedSettlementSource = {
   reconcile: () => Promise.reject(new Error("不得进行租户写入")),
@@ -260,13 +261,13 @@ describe("自动审核扫描池与故障恢复", () => {
     };
     try {
       await expect(source.reconcile(candidate)).resolves.toBe(false);
-      await observer`alter role app_user bypassrls`;
+      await observer`alter role ${observer(roles.app)} bypassrls`;
       await expect(source.reconcile(candidate)).rejects.toMatchObject({ reason: "role_invalid" });
-      await observer`alter role app_user nobypassrls`;
+      await observer`alter role ${observer(roles.app)} nobypassrls`;
       await expect(source.reconcile(candidate)).resolves.toBe(false);
     } finally {
       try {
-        await observer`alter role app_user nobypassrls`;
+        await observer`alter role ${observer(roles.app)} nobypassrls`;
       } finally {
         await Promise.all([source.close(), observer.end()]);
       }

@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "next dev -p 3000",
+    "dev": "exec bash ../../scripts/dev.sh web",
     "build": "next build",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "lint": "eslint ."

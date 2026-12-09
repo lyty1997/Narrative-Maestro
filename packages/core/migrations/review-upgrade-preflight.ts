@@ -24,6 +24,7 @@ interface ReviewingRow {
   revision: number;
   git_ref: string | null;
   request: ReviewSettlementEvent | null;
+  ambiguous: boolean | null;
   origin: ReviewSettlementEvent | null;
   member: boolean;
   operation: ReviewProjectionOperation | null;
@@ -77,13 +78,18 @@ export async function checkReviewUpgrade(tx: postgres.TransactionSql): Promise<v
     actor_type AS "actorType", actor_id AS "actorId", entity_ref AS "entityRef", payload,
     cause_event_id AS "causeEventId", git_ref AS "gitRef" FROM event_store`;
   const reviewing = tx<ReviewingRow[]>`WITH events AS NOT MATERIALIZED (${events})
-    SELECT c.id, c.project_id, c.revision, c.git_ref, to_jsonb(r) AS request, to_jsonb(o) AS origin,
+    SELECT c.id, c.project_id, c.revision, c.git_ref, to_jsonb(r) AS request, r.ambiguous, to_jsonb(o) AS origin,
       m.user_id IS NOT NULL AS member, to_jsonb(op) AS operation,
       COALESCE((SELECT jsonb_agg(to_jsonb(s)) FROM (SELECT * FROM events s WHERE s."causeEventId"=r."eventId" AND s."tenantId"=c.tenant_id
         AND s.kind IN ('review.report_created','review.auto_failed') LIMIT 2) s), '[]'::jsonb) AS settlements
     FROM chapters c JOIN projects p ON p.id=c.project_id AND p.tenant_id=c.tenant_id AND p.deleted_at IS NULL
     LEFT JOIN LATERAL (
-      SELECT * FROM events e WHERE e."tenantId"=c.tenant_id AND e."streamId"='chapter:'||c.id::text
+      SELECT e.*, EXISTS (
+        SELECT FROM events other WHERE other."tenantId"=c.tenant_id
+          AND lower(other."streamId")='chapter:'||c.id::text AND other.kind='review.auto_requested'
+          AND (other."streamId"<>e."streamId" OR other."projectId"<>e."projectId")
+      ) AS ambiguous
+      FROM events e WHERE e."tenantId"=c.tenant_id AND lower(e."streamId")='chapter:'||c.id::text
         AND e.kind='review.auto_requested' ORDER BY e."streamRevision" DESC LIMIT 1
     ) r ON true
     LEFT JOIN events o ON o."eventId"=r."causeEventId"
@@ -96,7 +102,16 @@ export async function checkReviewUpgrade(tx: postgres.TransactionSql): Promise<v
     ) op ON true
     WHERE c.status='REVIEWING' AND c.deleted_at IS NULL ORDER BY c.id`;
   for await (const rows of reviewing.cursor(8)) {
-    for (const row of rows) if (!validRequest(row)) invalid("chapter", row.id);
+    // 旧版在审章节可能从未创建自动请求；0019 将在重新持锁预检后记录未解决状态。
+    // 只允许请求完全缺失，已有请求的损坏仍须阻断升级。
+    for (const row of rows)
+      if (
+        !Number.isInteger(row.revision) ||
+        row.revision < 1 ||
+        row.ambiguous === true ||
+        (row.request !== null && !validRequest(row))
+      )
+        invalid("chapter", row.id);
   }
   if (counts.rule || counts.chapter)
     throw new Error(

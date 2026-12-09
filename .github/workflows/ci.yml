@@ -199,18 +199,31 @@ jobs:
         run: pnpm test:migrations
 
       - name: Verify 0003/0004 legacy-data upgrade and rollback
+        env:
+          NM_MIGRATION_TEST_CANONICAL: "1"
         run: bash scripts/test-migration-0003.sh
 
       - name: Verify 0008 main-conversation backfill and rollback
+        env:
+          NM_MIGRATION_TEST_CANONICAL: "1"
         run: bash scripts/test-migration-0008.sh
 
       - name: Verify 0009/0010 review-report constraints and rollback
+        env:
+          NM_MIGRATION_TEST_CANONICAL: "1"
         run: bash scripts/test-migration-0009.sh
+
+      - name: Verify legacy reviewing migration and rollback protection
+        env:
+          NM_MIGRATION_TEST_CANONICAL: "1"
+        run: NM_ISOLATED_DB_TEST=1 bash scripts/test-migration-0019.sh
 
       - name: Run Valkey lease integration matrix
         run: pnpm test:valkey
 
       - name: Run PG integration matrix
+        env:
+          NM_DB_TEST_CANONICAL: "1"
         run: pnpm test:db
 
       # runtime smoke check 移到本 job：apps/api server 现在启动即连双池 + 断言角色（方案甲后端自管 session

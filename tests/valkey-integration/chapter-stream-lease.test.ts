@@ -4,8 +4,6 @@
  * 文件摘要：使用真实 Valkey 验证章节短租约的 TTL、竞争与 Lua 所有权 CAS。
  */
 
-import { execFileSync } from "node:child_process";
-
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 
 import {
@@ -21,6 +19,7 @@ import type {
   ValkeyClientLogger
 } from "@narrative-maestro/core";
 import { createUuidV7 } from "@narrative-maestro/shared";
+import { createNodeRedisDriver } from "../../packages/core/src/adapters/valkey/client.ts";
 
 const silentLogger: ValkeyClientLogger = {
   info: () => undefined,
@@ -31,18 +30,6 @@ const silentLogger: ValkeyClientLogger = {
 let client: ValkeyClient;
 let service: ChapterStreamLeaseService;
 const cleanupLeases: ChapterStreamLease[] = [];
-const COMPOSE_ARGS = [
-  "compose",
-  "--env-file",
-  ".env",
-  "-f",
-  "deploy/docker-compose.dev.yml",
-  "exec",
-  "-T",
-  "valkey",
-  "valkey-cli",
-  "--raw"
-] as const;
 
 function integerReply(value: unknown): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value)) {
@@ -56,29 +43,6 @@ async function acquire(): Promise<ChapterStreamLease> {
   if (!result.acquired) throw new Error("唯一 integration key 不应争用");
   cleanupLeases.push(result.lease);
   return result.lease;
-}
-
-function applicationClientIds(): ReadonlySet<number> {
-  const output = execFileSync("docker", [...COMPOSE_ARGS, "CLIENT", "LIST", "TYPE", "normal"], {
-    cwd: process.cwd(),
-    encoding: "utf8"
-  });
-  const ids = new Set<number>();
-  for (const line of output.split("\n")) {
-    // 当前 valkey-cli 自己也出现在列表里；按 cmd 排除它，只比较长连接应用 client。
-    if (line.length === 0 || line.includes("cmd=client|list")) continue;
-    const id = /(?:^|\s)id=(\d+)(?:\s|$)/.exec(line)?.[1];
-    if (id !== undefined) ids.add(Number(id));
-  }
-  return ids;
-}
-
-function killClient(id: number): void {
-  const reply = execFileSync("docker", [...COMPOSE_ARGS, "CLIENT", "KILL", "ID", String(id)], {
-    cwd: process.cwd(),
-    encoding: "utf8"
-  }).trim();
-  if (reply !== "1") throw new Error(`精确终止 Valkey client ${String(id)} 失败：${reply}`);
 }
 
 async function waitUntilReady(target: ValkeyClient): Promise<void> {
@@ -96,12 +60,21 @@ beforeAll(async () => {
 
 afterEach(async () => {
   const leases = cleanupLeases.splice(0);
-  await Promise.allSettled(leases.map(async (lease) => service.release(lease)));
+  const results = await Promise.allSettled(leases.map(async (lease) => service.release(lease)));
+  const failures = results.filter((result): result is PromiseRejectedResult => result.status === "rejected");
+  if (failures.length)
+    throw new AggregateError(
+      failures.map((failure): unknown => failure.reason),
+      "清理章节租约失败"
+    );
 });
 
 afterAll(async () => {
-  await service.close();
-  await client.close();
+  try {
+    await service.close();
+  } finally {
+    await client.close();
+  }
 });
 
 describe("真实 Valkey：共享 client 与章节 streaming lease", () => {
@@ -175,7 +148,6 @@ describe("真实 Valkey：共享 client 与章节 streaming lease", () => {
   });
 
   it("精确断开测试 client 会广播可观测错误并递增 epoch；重连后仅新任务继续", async () => {
-    const before = applicationClientIds();
     const errorEvents: Readonly<Record<string, unknown>>[] = [];
     const observableLogger: ValkeyClientLogger = {
       info: () => undefined,
@@ -184,16 +156,25 @@ describe("真实 Valkey：共享 client 与章节 streaming lease", () => {
         errorEvents.push(obj);
       }
     };
-    const isolated = await createValkeyClient(loadValkeyConfigFromEnv(process.env), {
-      logger: observableLogger
+    const clientId: { read?: () => Promise<number> } = {};
+    const controller: { kill?: (id: number) => Promise<unknown> } = {};
+    const config = loadValkeyConfigFromEnv(process.env);
+    const isolated = await createValkeyClient(config, {
+      logger: observableLogger,
+      driverFactory: (source) => createNodeRedisDriver(source, (readId) => (clientId.read = readId))
     });
+    let other: ValkeyClient | undefined;
     try {
+      other = await createValkeyClient(config, {
+        logger: silentLogger,
+        driverFactory: (source) =>
+          createNodeRedisDriver(source, (_readId, killId) => {
+            controller.kill = killId;
+          })
+      });
       await isolated.ping();
-      const after = applicationClientIds();
-      const created = [...after].filter((id) => !before.has(id));
-      expect(created).toHaveLength(1);
-      const targetId = created[0];
-      if (targetId === undefined) throw new Error("未识别测试 client id");
+      if (!clientId.read) throw new Error("测试 driver 未提供自己的 client id");
+      const targetId = await clientId.read();
 
       let resolveUnavailable: (error: Error) => void = () => undefined;
       const unavailable = new Promise<Error>((resolve) => {
@@ -201,7 +182,9 @@ describe("真实 Valkey：共享 client 与章节 streaming lease", () => {
       });
       const unsubscribe = isolated.subscribeUnavailable(resolveUnavailable);
       const epoch = isolated.connectionEpoch;
-      killClient(targetId);
+      if (!controller.kill) throw new Error("测试控制连接未就绪");
+      const killed = await controller.kill(targetId);
+      if (killed !== 1) throw new Error(`精确终止 Valkey client 失败：${String(killed)}`);
 
       const failure = await unavailable;
       expect(failure).toBeInstanceOf(Error);
@@ -211,8 +194,13 @@ describe("真实 Valkey：共享 client 与章节 streaming lease", () => {
 
       await waitUntilReady(isolated);
       await expect(isolated.ping()).resolves.toBe("PONG");
+      await expect(other.ping()).resolves.toBe("PONG");
     } finally {
-      await isolated.close();
+      try {
+        await other?.close();
+      } finally {
+        await isolated.close();
+      }
     }
   });
 });

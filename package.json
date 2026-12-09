@@ -21,7 +21,7 @@
     }
   },
   "scripts": {
-    "dev": "pnpm --parallel --filter @narrative-maestro/api --filter @narrative-maestro/web dev",
+    "dev": "exec bash scripts/dev.sh",
     "dev:services": "bash scripts/dev-up.sh",
     "dev:wait": "bash scripts/dev-wait.sh",
     "dev:reset": "bash scripts/dev-reset.sh",
@@ -45,12 +45,12 @@
     "test:integration": "vitest run tests/integration",
     "test:e2e:outline": "node scripts/e2e/outline.mjs",
     "test:e2e:rules": "node scripts/e2e/rules.mjs",
-    "test:db": "bash scripts/test-db.sh",
+    "test:db": "exec bash scripts/test-db.sh",
     "test:valkey": "bash scripts/test-valkey.sh",
-    "test:migrations": "bash scripts/test-migration-runner.sh",
-    "test:runtime": "bash scripts/runtime-dev-check.sh smoke",
-    "test:stability": "bash scripts/runtime-dev-check.sh stability",
-    "test:load": "bash scripts/runtime-dev-check.sh load",
+    "test:migrations": "exec bash scripts/test-migration-runner.sh",
+    "test:runtime": "exec bash scripts/runtime-dev-check.sh smoke",
+    "test:stability": "exec bash scripts/runtime-dev-check.sh stability",
+    "test:load": "exec bash scripts/runtime-dev-check.sh load",
     "verify": "pnpm check:docs && pnpm check:nul && pnpm format:check && pnpm typecheck && pnpm lint && pnpm test",
     "prepare": "husky"
   },

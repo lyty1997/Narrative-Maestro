@@ -1,0 +1,578 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：在共享 PostgreSQL 和 Gitea 中创建并回收本次数据库测试专属资源。
+ */
+import { randomBytes } from "node:crypto";
+import { spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
+import { readdir, readFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
+
+import postgres from "postgres";
+import { checkReviewUpgrade } from "../packages/core/migrations/review-upgrade-preflight.ts";
+import { backfillAutoReviewWorkset } from "../packages/core/migrations/auto-review-workset-backfill.ts";
+import { signalGroup, waitForGroup } from "./lib/process-group.mjs";
+import { assertTestDirectoryAvailable, cleanupTestDirectory } from "./lib/test-directories.mjs";
+import { mapMigrationRoles, testRoles } from "./lib/test-role-map.mjs";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const script = fileURLToPath(import.meta.url);
+const loader = join(root, "apps/api/node_modules/tsx/dist/loader.mjs");
+const shutdownTimeoutMs = 55_000;
+
+interface Target {
+  readonly url: URL;
+  readonly clusterId: string;
+  readonly ownerOid: number;
+}
+
+interface Resources {
+  readonly id: string;
+  readonly database: string;
+  readonly auxiliaryDatabase: string;
+  readonly appRole: string;
+  readonly systemRole: string;
+  readonly org: string;
+  readonly marker: string;
+  readonly withGitea: boolean;
+}
+
+function resources(id: string, withGitea: boolean): Resources {
+  if (!/^[a-f0-9]{24}$/u.test(id)) throw new Error("隔离测试运行标识无效");
+  return {
+    id,
+    database: `nm_test_${id}`,
+    auxiliaryDatabase: `nm_mig_runner_bad_${id}`,
+    appRole: `nm_test_app_${id}`,
+    systemRole: `nm_test_sys_${id}`,
+    org: `nmtest${id}`,
+    marker: `narrative-maestro-test:${id}`,
+    withGitea
+  };
+}
+
+function databaseUrl(): URL {
+  const source = process.env["DATABASE_URL"];
+  const appSource = process.env["APP_DATABASE_URL"];
+  const systemSource = process.env["SYSTEM_DATABASE_URL"];
+  if (!source || !appSource || !systemSource) throw new Error("缺少数据库管理、业务或系统连接配置");
+  const url = new URL(source);
+  const app = new URL(appSource);
+  const system = new URL(systemSource);
+  if (
+    !["postgres:", "postgresql:"].includes(url.protocol) ||
+    !["127.0.0.1", "localhost", "[::1]"].includes(url.hostname) ||
+    [app, system].some(
+      (candidate) =>
+        candidate.hostname !== url.hostname ||
+        candidate.port !== url.port ||
+        candidate.pathname !== url.pathname
+    ) ||
+    decodeURIComponent(url.pathname.slice(1)) !== (process.env["POSTGRES_DB"] ?? "narrative_maestro") ||
+    decodeURIComponent(url.username) !== (process.env["POSTGRES_USER"] ?? "narrative")
+  ) {
+    throw new Error("数据库连接必须指向同一个已配置的本机服务和原始数据库");
+  }
+  return url;
+}
+
+function connect(url: URL): postgres.Sql {
+  return postgres(url.href, {
+    max: 1,
+    connect_timeout: 5,
+    onnotice: () => undefined,
+    connection: { application_name: "nm-isolated-test", statement_timeout: 30_000 }
+  });
+}
+
+async function target(url: URL): Promise<Target> {
+  const sql = connect(url);
+  try {
+    const [row] = await sql<{ cluster_id: string; owner_oid: number; is_superuser: string }[]>`
+      SELECT system_identifier::text AS cluster_id,
+        (SELECT oid::int FROM pg_roles WHERE rolname = current_user) AS owner_oid,
+        current_setting('is_superuser') AS is_superuser FROM pg_control_system()
+    `;
+    if (row?.is_superuser !== "on") throw new Error("隔离测试需要本机数据库管理角色");
+    return { url, clusterId: row.cluster_id, ownerOid: row.owner_oid };
+  } finally {
+    await sql.end({ timeout: 2 });
+  }
+}
+
+async function assertAvailable(info: Target, item: Resources): Promise<void> {
+  const sql = connect(info.url);
+  try {
+    const [row] = await sql<{ db_count: number; role_count: number }[]>`
+      SELECT (SELECT count(*)::int FROM pg_database WHERE datname IN (${item.database}, ${item.auxiliaryDatabase})) AS db_count,
+        (SELECT count(*)::int FROM pg_roles WHERE rolname IN (${item.appRole}, ${item.systemRole})) AS role_count
+    `;
+    if (row?.db_count !== 0 || row.role_count !== 0) throw new Error("随机测试资源名已存在，拒绝使用");
+  } finally {
+    await sql.end({ timeout: 2 });
+  }
+  for (const directory of testDirectories(item)) await assertTestDirectoryAvailable(directory);
+}
+
+function testDirectories(item: Resources): readonly string[] {
+  return [
+    join(root, "apps/web/.next/rewrite-tests", `nm-runtime-${item.id}`),
+    join(tmpdir(), `nm-migration-0019-${item.id}`),
+    join(tmpdir(), `nm-migration-runner-${item.id}`)
+  ];
+}
+
+function gitea(): { base: string; token: string } | undefined {
+  const token = process.env["GITEA_ADMIN_TOKEN"];
+  if (!token) return undefined;
+  const raw = process.env["GITEA_BASE_URL"];
+  if (!raw) throw new Error("配置 Gitea token 时必须提供本机 Gitea 地址");
+  const url = new URL(raw);
+  if (
+    !["http:", "https:"].includes(url.protocol) ||
+    !["127.0.0.1", "localhost", "[::1]"].includes(url.hostname) ||
+    url.pathname !== "/" ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash
+  ) {
+    throw new Error("隔离测试只允许使用本机 Gitea");
+  }
+  return { base: url.origin, token };
+}
+
+async function giteaRequest(path: string, method = "GET", body?: unknown): Promise<Response> {
+  const config = gitea();
+  if (!config) throw new Error("Gitea 未配置");
+  return await fetch(`${config.base}/api/v1${path}`, {
+    method,
+    headers: {
+      authorization: `token ${config.token}`,
+      ...(body === undefined ? {} : { "content-type": "application/json" })
+    },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    signal: AbortSignal.timeout(10_000)
+  });
+}
+
+async function createOrg(item: Resources): Promise<void> {
+  if (!item.withGitea || !gitea()) return;
+  const existing = await giteaRequest(`/orgs/${item.org}`);
+  if (existing.status !== 404) throw new Error("测试 Gitea 组织已存在或无法验证，拒绝使用");
+  const response = await giteaRequest("/orgs", "POST", {
+    username: item.org,
+    description: item.marker,
+    visibility: "private"
+  });
+  if (!response.ok) throw new Error(`创建测试 Gitea 组织失败：HTTP ${String(response.status)}`);
+  const body: unknown = await response.json();
+  if (typeof body !== "object" || body === null || !("username" in body) || body.username !== item.org) {
+    throw new Error("创建的测试 Gitea 组织身份不匹配");
+  }
+}
+
+async function removeOrg(item: Resources): Promise<void> {
+  if (!item.withGitea || !gitea()) return;
+  const current = await giteaRequest(`/orgs/${item.org}`);
+  if (current.status === 404) return;
+  if (!current.ok) throw new Error(`核对测试 Gitea 组织失败：HTTP ${String(current.status)}`);
+  const body: unknown = await current.json();
+  if (
+    typeof body !== "object" ||
+    body === null ||
+    !("username" in body) ||
+    body.username !== item.org ||
+    !("description" in body) ||
+    body.description !== item.marker
+  )
+    throw new Error("测试 Gitea 组织归属不符，拒绝删除");
+  const removed = await giteaRequest(`/orgs/${item.org}`, "DELETE");
+  if (!removed.ok && removed.status !== 404)
+    throw new Error(`删除测试 Gitea 组织失败：HTTP ${String(removed.status)}`);
+  const verify = await giteaRequest(`/orgs/${item.org}`);
+  if (verify.status !== 404) throw new Error("测试 Gitea 组织删除后仍可见");
+}
+
+async function dropTestDatabase(
+  sql: postgres.Sql,
+  info: Target,
+  item: Resources,
+  name = item.database
+): Promise<void> {
+  if (![item.database, item.auxiliaryDatabase].includes(name))
+    throw new Error("测试数据库名称不属于本次运行");
+  const [database] = await sql<{ owner_oid: number; marker: string | null }[]>`
+    SELECT datdba::int AS owner_oid, shobj_description(oid, 'pg_database') AS marker
+    FROM pg_database WHERE datname = ${name}
+  `;
+  if (!database) return;
+  if (database.owner_oid !== info.ownerOid || (database.marker !== null && database.marker !== item.marker)) {
+    throw new Error("测试数据库归属不符，拒绝删除");
+  }
+  await sql.unsafe(`DROP DATABASE "${name}" WITH (FORCE)`);
+}
+
+async function cleanup(info: Target, item: Resources): Promise<void> {
+  const errors: unknown[] = [];
+  for (const directory of testDirectories(item)) {
+    try {
+      await cleanupTestDirectory(directory, item.marker);
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  try {
+    await removeOrg(item);
+  } catch (error) {
+    errors.push(error);
+  }
+  const sql = connect(info.url);
+  try {
+    const [identity] = await sql<
+      { cluster_id: string }[]
+    >`SELECT system_identifier::text AS cluster_id FROM pg_control_system()`;
+    if (identity?.cluster_id !== info.clusterId) throw new Error("数据库集群身份改变，拒绝清理");
+    await dropTestDatabase(sql, info, item);
+    await dropTestDatabase(sql, info, item, item.auxiliaryDatabase);
+    const found = await sql<{ rolname: string; marker: string | null }[]>`
+      SELECT rolname, shobj_description(oid, 'pg_authid') AS marker FROM pg_roles
+      WHERE rolname IN (${item.appRole}, ${item.systemRole})
+    `;
+    for (const role of found) {
+      if (role.marker !== item.marker || ![item.appRole, item.systemRole].includes(role.rolname)) {
+        throw new Error("测试角色归属不符，拒绝删除");
+      }
+      await sql.unsafe(`DROP ROLE "${role.rolname}"`);
+    }
+  } catch (error) {
+    errors.push(error);
+  } finally {
+    await sql.end({ timeout: 2 });
+  }
+  if (errors.length) throw new AggregateError(errors, "测试资源清理失败");
+}
+
+function derivedUrl(base: URL, database: string, user?: string, password?: string): URL {
+  const url = new URL(base.href);
+  url.pathname = `/${database}`;
+  if (user !== undefined) url.username = user;
+  if (password !== undefined) url.password = password;
+  return url;
+}
+
+async function initialize(
+  info: Target,
+  item: Resources,
+  password: string,
+  shouldStop: () => boolean
+): Promise<void> {
+  const admin = connect(info.url);
+  try {
+    await admin.unsafe(`CREATE DATABASE "${item.database}"`);
+    await admin.unsafe(`COMMENT ON DATABASE "${item.database}" IS '${item.marker}'`);
+  } finally {
+    await admin.end({ timeout: 2 });
+  }
+  const sql = connect(derivedUrl(info.url, item.database));
+  const roles = testRoles(item.appRole, item.systemRole);
+  try {
+    await sql`CREATE SCHEMA IF NOT EXISTS nm_meta`;
+    await sql`CREATE TABLE IF NOT EXISTS nm_meta.schema_migrations (version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`;
+    const directory = join(root, "packages/core/migrations");
+    const files = (await readdir(directory))
+      .filter((name) => /^\d{4}_.+\.sql$/u.test(name) && !name.endsWith(".down.sql"))
+      .sort();
+    if (!files.length) throw new Error("未找到数据库迁移文件");
+    for (const file of files) {
+      if (shouldStop()) throw new Error("数据库测试已中止");
+      const version = file.slice(0, -4);
+      const migration = mapMigrationRoles(await readFile(join(directory, file), "utf8"), roles);
+      await sql.begin(async (tx) => {
+        if (
+          [
+            "0014_review_report_basis",
+            "0017_review_upgrade_boundary",
+            "0019_legacy_review_unresolved"
+          ].includes(version)
+        ) {
+          await checkReviewUpgrade(tx);
+        }
+        if (version === "0018_auto_review_workset") {
+          await tx`LOCK TABLE projects, event_store IN SHARE MODE`;
+          await tx`SELECT set_config('nm.review_workset_backfill', '1', true)`;
+        }
+        await tx.unsafe(migration).simple();
+        if (version === "0001_business_foundation") {
+          await tx.unsafe(`ALTER ROLE "${item.appRole}" LOGIN PASSWORD '${password}'`);
+          await tx.unsafe(`ALTER ROLE "${item.systemRole}" LOGIN PASSWORD '${password}'`);
+          await tx.unsafe(`COMMENT ON ROLE "${item.appRole}" IS '${item.marker}'`);
+          await tx.unsafe(`COMMENT ON ROLE "${item.systemRole}" IS '${item.marker}'`);
+        }
+        if (version === "0018_auto_review_workset") await backfillAutoReviewWorkset(tx);
+        await tx`INSERT INTO nm_meta.schema_migrations(version) VALUES (${version})`;
+      });
+    }
+  } finally {
+    await sql.end({ timeout: 2 });
+  }
+}
+
+async function worker(item: Resources, expectedCluster: string, args: readonly string[]): Promise<void> {
+  const state = { stopRequested: false };
+  const isStopping = (): boolean => state.stopRequested;
+  let child: ChildProcess | undefined;
+  let lastHeartbeat = Date.now();
+  let forceTimer: NodeJS.Timeout | undefined;
+  let recovering = false;
+  const force = (): void => {
+    if (recovering) return;
+    if (process.connected && Date.now() - lastHeartbeat <= 15_000) {
+      process.send?.({ type: "force" }, () => undefined);
+      // 连接仍在但启动器卡死时，心跳过期后由独立恢复者接管。
+      setTimeout(force, 16_000);
+      return;
+    }
+    recovering = true;
+    // 启动器已经消失时，让独立恢复者先接管，再结束本次进程组并回收资源。
+    const recovery = spawn(
+      process.execPath,
+      [
+        "--import",
+        loader,
+        script,
+        "--recover",
+        item.id,
+        expectedCluster,
+        item.withGitea ? "gitea" : "database",
+        String(process.pid)
+      ],
+      {
+        cwd: root,
+        detached: true,
+        shell: false,
+        stdio: ["ignore", "inherit", "inherit", "ipc"]
+      }
+    );
+    recovery.once("error", (error) => {
+      console.error("无法启动数据库测试恢复者：", error);
+    });
+    recovery.on("message", (message: unknown) => {
+      if (typeof message === "object" && message !== null && "type" in message && message.type === "ready") {
+        if (recovery.connected) recovery.disconnect();
+      }
+    });
+  };
+  const stop = (): void => {
+    if (state.stopRequested) return;
+    state.stopRequested = true;
+    child?.kill("SIGTERM");
+    forceTimer = setTimeout(force, 47_000);
+  };
+  process.on("disconnect", stop);
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, stop);
+  process.on("message", (message: unknown) => {
+    if (typeof message !== "object" || message === null || !("type" in message)) return;
+    if (message.type === "heartbeat") lastHeartbeat = Date.now();
+    if (message.type === "stop") stop();
+  });
+  const heartbeat = setInterval(() => {
+    if (process.connected) process.send?.({ type: "heartbeat" }, () => undefined);
+    if (Date.now() - lastHeartbeat > 15_000) stop();
+  }, 1_000);
+  const info = await target(databaseUrl());
+  if (info.clusterId !== expectedCluster) throw new Error("数据库集群身份与启动时不一致");
+  let result = 1;
+  try {
+    const password = randomBytes(24).toString("hex");
+    await initialize(info, item, password, isStopping);
+    if (isStopping()) throw new Error("数据库测试已中止");
+    await createOrg(item);
+    if (isStopping()) throw new Error("数据库测试已中止");
+    console.log(`数据库测试使用本次临时库和专属角色：${item.database}`);
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      DATABASE_URL: derivedUrl(info.url, item.database).href,
+      APP_DATABASE_URL: derivedUrl(info.url, item.database, item.appRole, password).href,
+      SYSTEM_DATABASE_URL: derivedUrl(info.url, item.database, item.systemRole, password).href,
+      NM_TEST_APP_ROLE: item.appRole,
+      NM_TEST_SYSTEM_ROLE: item.systemRole,
+      NM_TEST_CLUSTER_ID: info.clusterId,
+      ...(item.withGitea && gitea() ? { GITEA_ORG: item.org } : {})
+    };
+    const runtime = args[0] === "--runtime";
+    const migration = args[0] === "--migration";
+    let executable = process.execPath;
+    let command: string[];
+    if (migration) {
+      const version = args[1];
+      if (!version || !["0003", "0008", "0009", "0019", "runner"].includes(version) || args.length !== 2) {
+        throw new Error("未知的受管迁移测试");
+      }
+      const admin = connect(info.url);
+      try {
+        await dropTestDatabase(admin, info, item);
+      } finally {
+        await admin.end({ timeout: 2 });
+      }
+      if (isStopping()) throw new Error("数据库测试已中止");
+      env["NM_MIGRATION_TEST_MANAGED"] = "1";
+      env["NM_ISOLATED_DB_TEST"] = "1";
+      executable = "bash";
+      command = [join(root, `scripts/test-migration-${version}.sh`)];
+    } else {
+      command = runtime
+        ? [join(root, "scripts/runtime-dev-check.mjs"), ...args.slice(1)]
+        : [join(root, "node_modules/vitest/vitest.mjs"), "run", "--config", "vitest.db.config.ts", ...args];
+    }
+    child = spawn(executable, command, {
+      cwd: root,
+      env,
+      shell: false,
+      stdio: "inherit"
+    });
+    result = await new Promise<number>((resolvePromise) => {
+      child?.once("error", (error) => {
+        console.error("启动数据库测试失败：", error);
+        resolvePromise(1);
+      });
+      child?.once("exit", (code, signal) => {
+        resolvePromise(signal === null ? (code ?? 1) : 1);
+      });
+    });
+  } finally {
+    // Vitest 退出不代表其派生的进程也退出；先回收进程组，之后才能删除其数据库和组织。
+    if (!(await waitForGroup(process.pid, process.pid, 1_000))) {
+      state.stopRequested = true;
+      signalGroup(process.pid, "SIGTERM");
+      if (!(await waitForGroup(process.pid, process.pid, 45_000))) {
+        console.error("数据库测试子进程未退出，交由监督者强制回收。");
+        force();
+        await new Promise<void>(() => undefined);
+      }
+    }
+    clearInterval(heartbeat);
+    clearTimeout(forceTimer);
+    await cleanup(info, item);
+    console.log(`数据库测试专属资源已回收：${item.database}`);
+  }
+  if (isStopping()) result = 1;
+  process.send?.({ type: "finished", result }, () => undefined);
+  process.removeListener("disconnect", stop);
+  if (process.connected) process.disconnect?.();
+  process.exitCode = result;
+}
+
+async function controller(args: readonly string[]): Promise<void> {
+  const info = await target(databaseUrl());
+  const item = resources(randomBytes(12).toString("hex"), args[0] !== "--migration");
+  await assertAvailable(info, item);
+  const originalParent = process.ppid;
+  const child = spawn(
+    process.execPath,
+    [
+      "--import",
+      loader,
+      script,
+      "--worker",
+      item.id,
+      info.clusterId,
+      item.withGitea ? "gitea" : "database",
+      ...args
+    ],
+    {
+      cwd: root,
+      detached: true,
+      shell: false,
+      stdio: ["ignore", "inherit", "inherit", "ipc"]
+    }
+  );
+  const pgid = child.pid;
+  if (!pgid) throw new Error("数据库测试监督者启动失败");
+  const state = { stopping: false, finished: false, interrupted: false };
+  let lastHeartbeat = Date.now();
+  let timer: NodeJS.Timeout | undefined;
+  const stop = (): void => {
+    state.interrupted = true;
+    if (state.stopping) return;
+    state.stopping = true;
+    if (child.connected) child.send({ type: "stop" }, () => undefined);
+    timer = setTimeout(() => {
+      console.error("数据库测试关闭超时，强制终止本次进程组。");
+      try {
+        signalGroup(pgid, "SIGKILL");
+      } catch (error) {
+        console.error("无法强制终止数据库测试进程组：", error);
+      }
+    }, shutdownTimeoutMs);
+  };
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, stop);
+  child.on("message", (message: unknown) => {
+    if (typeof message !== "object" || message === null || !("type" in message)) return;
+    if (message.type === "heartbeat") lastHeartbeat = Date.now();
+    if (message.type === "finished") state.finished = true;
+    if (message.type === "force") {
+      state.stopping = true;
+      console.error("数据库测试子进程关闭超时，强制回收本次进程组。");
+      signalGroup(pgid, "SIGKILL");
+    }
+  });
+  const heartbeat = setInterval(() => {
+    if (child.connected) child.send({ type: "heartbeat" }, () => undefined);
+    if (process.ppid !== originalParent || Date.now() - lastHeartbeat > 15_000) stop();
+  }, 1_000);
+  let result = await new Promise<number>((resolvePromise) => {
+    child.once("error", (error) => {
+      console.error("启动数据库测试监督者失败：", error);
+      resolvePromise(1);
+    });
+    child.once("close", (code, signal) => {
+      resolvePromise(signal === null ? (code ?? 1) : 1);
+    });
+  });
+  clearInterval(heartbeat);
+  clearTimeout(timer);
+  if (!state.finished) {
+    result = 1;
+    signalGroup(pgid, "SIGTERM");
+  }
+  if (!(await waitForGroup(pgid, -1, 10_000))) {
+    console.error("数据库测试进程组未退出，强制终止。");
+    result = 1;
+    signalGroup(pgid, "SIGKILL");
+    if (!(await waitForGroup(pgid, -1, 5_000))) throw new Error("数据库测试进程组未能回收");
+  }
+  if (!state.finished) await cleanup(info, item);
+  process.exitCode = state.interrupted ? 1 : result;
+}
+
+async function recover(item: Resources, expectedCluster: string, group: number): Promise<void> {
+  if (!process.connected || process.ppid !== group || !Number.isSafeInteger(group) || group <= 1) {
+    throw new Error("数据库恢复者父子关系无效");
+  }
+  const info = await target(databaseUrl());
+  if (info.clusterId !== expectedCluster) throw new Error("数据库恢复者集群身份不匹配");
+  process.send?.({ type: "ready" }, () => undefined);
+  signalGroup(group, "SIGKILL");
+  if (!(await waitForGroup(group, -1, 10_000))) throw new Error("数据库测试进程组未能回收");
+  await cleanup(info, item);
+  console.log(`异常退出后的数据库测试资源已回收：${item.database}`);
+}
+
+const args = process.argv.slice(2);
+if (args[0] === "--worker") {
+  const [, id, cluster, scope, ...testArgs] = args;
+  if (!id || !cluster || !["gitea", "database"].includes(scope ?? ""))
+    throw new Error("数据库测试监督参数不完整");
+  await worker(resources(id, scope === "gitea"), cluster, testArgs);
+} else if (args[0] === "--recover") {
+  const [, id, cluster, scope, group] = args;
+  if (!id || !cluster || !group || !["gitea", "database"].includes(scope ?? ""))
+    throw new Error("数据库测试恢复参数不完整");
+  await recover(resources(id, scope === "gitea"), cluster, Number(group));
+} else {
+  await controller(args);
+}

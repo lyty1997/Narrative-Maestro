@@ -8,6 +8,9 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
+if [[ "${NM_MIGRATION_TEST_MANAGED:-}" != 1 ]] && [[ "${NM_MIGRATION_TEST_CANONICAL:-}:${CI:-}:${GITHUB_ACTIONS:-}" != 1:true:true ]]; then
+  exec bash "$ROOT_DIR/scripts/test-db.sh" --migration 0008
+fi
 
 # shellcheck source=scripts/lib/env-file.sh
 . "$ROOT_DIR/scripts/lib/env-file.sh"
@@ -21,7 +24,9 @@ set +a
 COMPOSE_FILE="deploy/docker-compose.dev.yml"
 POSTGRES_ADMIN="${POSTGRES_USER:-narrative}"
 SHARED_DB="${POSTGRES_DB:-narrative_maestro}"
-TEST_DB="nm_mig_0008_${$}_${RANDOM}"
+TEST_DB=""
+TEST_DB_CREATED=false
+MIGRATION_ROLES_READY=false
 
 compose_exec() {
   docker compose --env-file .env -f "$COMPOSE_FILE" exec -T postgres "$@"
@@ -30,7 +35,7 @@ compose_exec() {
 psql_db() {
   local database="$1"
   shift
-  compose_exec psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_ADMIN" -d "$database" "$@"
+  compose_exec psql -X -v ON_ERROR_STOP=1 -v nm_test_system_role="$TEST_SYSTEM_ROLE" -U "$POSTGRES_ADMIN" -d "$database" "$@"
 }
 
 drop_test_db() {
@@ -39,28 +44,35 @@ drop_test_db() {
 
 cleanup() {
   local status=$?
-  trap - EXIT INT TERM
-  drop_test_db >/dev/null 2>&1 || true
+  trap - EXIT INT TERM HUP
+  if [[ "$TEST_DB_CREATED" == true ]] && ! compose_exec dropdb --if-exists --force -U "$POSTGRES_ADMIN" "$TEST_DB" >/dev/null; then
+    echo "✗ 无法清理本次测试库：$TEST_DB" >&2
+    status=1
+  fi
+  if [[ "$MIGRATION_ROLES_READY" == true ]] && ! drop_migration_test_roles; then
+    echo "✗ 无法清理本次测试角色。" >&2
+    status=1
+  fi
   exit "$status"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
 
 apply_sql_file() {
   local sql_file="$1"
-  psql_db "$TEST_DB" --single-transaction --file=- < "$sql_file"
+  map_migration_test_file "$sql_file" | psql_db "$TEST_DB" --single-transaction --file=-
 }
 
-role_count="$(
-  psql_db "$SHARED_DB" -tAX -c \
-    "SELECT count(*) FROM pg_roles WHERE rolname IN ('app_user', 'system_role');"
-)"
-if [[ "$role_count" != "2" ]]; then
-  echo "✗ 0008 migration regression 前置失败：须先运行 pnpm db:migrate && pnpm db:roles" >&2
-  exit 1
-fi
+# shellcheck source=scripts/lib/test-migration-roles.sh
+. "$ROOT_DIR/scripts/lib/test-migration-roles.sh"
+prepare_migration_test_roles
+MIGRATION_ROLES_READY=true
+TEST_DB="$(migration_test_database 0008)"
 
 echo "▶ 创建隔离迁移测试库：$TEST_DB"
 compose_exec createdb -U "$POSTGRES_ADMIN" --template=template0 "$TEST_DB"
+TEST_DB_CREATED=true
 
 echo "▶ 构造 0007 schema"
 for migration in \

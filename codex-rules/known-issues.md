@@ -36,6 +36,7 @@ GitHub：https://github.com/lyty1997
 | ENV-17 | PlantUML 1.2026、`-failfast2`、`-tsvg`、Node `spawnSync --pipe`、ETIMEDOUT | 1.2026 CLI 使用 `--stop-on-error --svg`；Node 同步 stdin pipe 可能已产出却不退出，门禁须把每图抽到临时 `.puml` 走文件编译；沙箱阻止 Node 启动 Java 时按权限规则在沙箱外重跑。 |
 | ENV-18 | Next production rewrite、`WEB_API_PROXY_TARGET`、`next build`、`next start`、API 404 | production rewrite 清单在 build 产物中冻结；真实代理验收须在 `next build` 时提供显式 target，不能只给后续 `next start` 设置环境变量。 |
 | ENV-19 | Next dev、`Local:`、`Ready in`、`UND_ERR_SOCKET`、`.next/dev/lock`、并行测试 | 监听端口或 CLI 日志不代表 handlers/rewrite 已可用；测试使用 OS 分配端口与隔离 distDir，并轮询穿过真实 rewrite 的无副作用 marker，只有精确 200 响应才算 ready。 |
+| ENV-20 | pnpm parallel、`SIGINT`、`tsx watch`、孤儿进程、优雅关闭 | pnpm 10 的信号退出可能误报 `Failed`，且 tsx 4.23.12 只等 5 秒就强杀；需核对实际子进程和连接，不能仅凭日志或 pnpm 退出认定清理完成。 |
 
 ## LLM 配置与 Provider
 

@@ -8,6 +8,9 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
+if [[ "${NM_MIGRATION_TEST_MANAGED:-}" != 1 ]]; then
+  exec bash "$ROOT_DIR/scripts/test-db.sh" --migration runner
+fi
 
 # shellcheck source=scripts/lib/env-file.sh
 . "$ROOT_DIR/scripts/lib/env-file.sh"
@@ -20,11 +23,15 @@ set +a
 
 COMPOSE_FILE="deploy/docker-compose.dev.yml"
 POSTGRES_ADMIN="${POSTGRES_USER:-narrative}"
-ROUNDTRIP_DB="nm_mig_runner_rt_${BASHPID}_${RANDOM}"
-BROKEN_DB="nm_mig_runner_bad_${BASHPID}_${RANDOM}"
-FIXTURE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/nm-migration-runner.XXXXXX")"
-ROUNDTRIP_FIXTURE="$FIXTURE_ROOT/roundtrip"
-BROKEN_FIXTURE="$FIXTURE_ROOT/broken"
+SHARED_DB="${POSTGRES_DB:-narrative_maestro}"
+ROUNDTRIP_DB=""
+BROKEN_DB=""
+FIXTURE_ROOT=""
+ROUNDTRIP_CREATED=false
+BROKEN_CREATED=false
+FIXTURE_CREATED=false
+legacy_writer=""
+report_writer=""
 
 compose_exec() {
   docker compose --env-file .env -f "$COMPOSE_FILE" exec -T postgres "$@"
@@ -43,13 +50,34 @@ drop_test_db() {
 
 cleanup() {
   local status=$?
-  trap - EXIT INT TERM
-  drop_test_db "$ROUNDTRIP_DB" >/dev/null 2>&1 || true
-  drop_test_db "$BROKEN_DB" >/dev/null 2>&1 || true
-  rm -rf -- "$FIXTURE_ROOT"
+  trap - EXIT INT TERM HUP
+  local writer
+  for writer in "$legacy_writer" "$report_writer"; do
+    if [[ -n "$writer" ]]; then
+      kill "$writer" 2>/dev/null || true
+      wait "$writer" 2>/dev/null || true
+    fi
+  done
+  if [[ "$ROUNDTRIP_CREATED" == true ]] && ! drop_test_db "$ROUNDTRIP_DB" >/dev/null; then status=1; fi
+  if [[ "$BROKEN_CREATED" == true ]] && ! drop_test_db "$BROKEN_DB" >/dev/null; then status=1; fi
+  if [[ "$FIXTURE_CREATED" == true ]] && ! remove_owned_migration_directory "$FIXTURE_ROOT" "$MIGRATION_TEST_MARKER"; then status=1; fi
   exit "$status"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+
+# shellcheck source=scripts/lib/test-migration-roles.sh
+. "$ROOT_DIR/scripts/lib/test-migration-roles.sh"
+prepare_migration_test_roles
+ROUNDTRIP_DB="nm_test_$MIGRATION_TEST_ID"
+BROKEN_DB="nm_mig_runner_bad_$MIGRATION_TEST_ID"
+FIXTURE_ROOT="${TMPDIR:-/tmp}/nm-migration-runner-$MIGRATION_TEST_ID"
+mkdir -m 700 "$FIXTURE_ROOT"
+FIXTURE_CREATED=true
+printf '%s' "$MIGRATION_TEST_MARKER" > "$FIXTURE_ROOT/.nm-test-owner"
+ROUNDTRIP_FIXTURE="$FIXTURE_ROOT/roundtrip"
+BROKEN_FIXTURE="$FIXTURE_ROOT/broken"
 
 assert_contains() {
   local haystack="$1"
@@ -98,7 +126,11 @@ SQL
 
 echo "▶ 创建隔离 runner 测试库"
 compose_exec createdb -U "$POSTGRES_ADMIN" --template=template0 "$ROUNDTRIP_DB"
+ROUNDTRIP_CREATED=true
+psql_db "$ROUNDTRIP_DB" -c "COMMENT ON DATABASE \"$ROUNDTRIP_DB\" IS '$MIGRATION_TEST_MARKER'"
 compose_exec createdb -U "$POSTGRES_ADMIN" --template=template0 "$BROKEN_DB"
+BROKEN_CREATED=true
+psql_db "$BROKEN_DB" -c "COMMENT ON DATABASE \"$BROKEN_DB\" IS '$MIGRATION_TEST_MARKER'"
 prepare_fixture "$ROUNDTRIP_FIXTURE" "$ROUNDTRIP_DB"
 prepare_fixture "$BROKEN_FIXTURE" "$BROKEN_DB"
 
@@ -134,7 +166,8 @@ for down in \
   packages/core/migrations/0012_outline_tree_order.down.sql \
   packages/core/migrations/0013_rule_json_replay_boundary.down.sql \
   packages/core/migrations/0014_review_report_basis.down.sql \
-  packages/core/migrations/0018_auto_review_workset.down.sql; do
+  packages/core/migrations/0018_auto_review_workset.down.sql \
+  packages/core/migrations/0019_legacy_review_unresolved.down.sql; do
   psql_db "$ROUNDTRIP_DB" --single-transaction --file=- < "$down"
 done
 restored_review_function="$(
@@ -171,6 +204,7 @@ if refusal="$(psql_db "$ROUNDTRIP_DB" --single-transaction -c "$wait_for_writer"
   exit 1
 fi
 wait "$report_writer"
+report_writer=""
 assert_contains "$refusal" "cannot remove persisted review rule basis" "0014 非空基线"
 assert_equals "$(psql_db "$ROUNDTRIP_DB" -tAX -c 'SELECT count(reviewed_rule_id) FROM review_reports')" "1" "0014 回读并发提交的基线"
 psql_db "$ROUNDTRIP_DB" -c "TRUNCATE review_reports;"
@@ -181,6 +215,40 @@ for attempt in 1 2; do
       AND tgtype=27 AND tgenabled='O';")"
   assert_equals "$restored_trigger" "1" "0014 第 ${attempt} 次 down 恢复 UPDATE/DELETE 触发器"
 done
+
+echo "▶ 验证 0019 回退先持锁再检查并发提交的历史标记"
+legacy_down=packages/core/migrations/0019_legacy_review_unresolved.down.sql
+psql_db "$ROUNDTRIP_DB" -c "CREATE TABLE legacy_review_unresolved(chapter_id uuid PRIMARY KEY);"
+psql_db "$ROUNDTRIP_DB" --single-transaction --file=- <<'SQL' &
+SET LOCAL statement_timeout = '10s';
+INSERT INTO legacy_review_unresolved VALUES (gen_random_uuid());
+DO $$ BEGIN
+  WHILE NOT EXISTS (SELECT FROM pg_locks WHERE relation='public.legacy_review_unresolved'::regclass
+                    AND NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))) LOOP
+    PERFORM pg_sleep(0.01);
+  END LOOP;
+END $$;
+SQL
+legacy_writer=$!
+wait_for_legacy_writer="SET LOCAL statement_timeout = '10s';
+  DO \$\$ BEGIN
+    WHILE NOT EXISTS (SELECT FROM pg_locks WHERE relation='public.legacy_review_unresolved'::regclass
+                      AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+                      AND mode='RowExclusiveLock' AND granted) LOOP
+      PERFORM pg_sleep(0.01);
+    END LOOP;
+  END \$\$;"
+if refusal="$(psql_db "$ROUNDTRIP_DB" --single-transaction -c "$wait_for_legacy_writer" --file=- < "$legacy_down" 2>&1)"; then
+  echo "✗ 0019 down 未阻止删除并发提交的历史标记" >&2
+  exit 1
+fi
+wait "$legacy_writer"
+legacy_writer=""
+assert_contains "$refusal" "cannot remove preserved legacy review markers" "0019 非空标记"
+assert_equals "$(psql_db "$ROUNDTRIP_DB" -tAX -c 'SELECT count(*) FROM legacy_review_unresolved')" "1" "0019 回读并发提交的标记"
+psql_db "$ROUNDTRIP_DB" -c "TRUNCATE legacy_review_unresolved;"
+psql_db "$ROUNDTRIP_DB" --single-transaction --file=- < "$legacy_down"
+psql_db "$ROUNDTRIP_DB" --single-transaction --file=- < "$legacy_down"
 
 echo "▶ 验证 0006 删除重复 Volume 索引、保留查询路径并可往返"
 psql_db "$ROUNDTRIP_DB" --single-transaction <<'SQL'

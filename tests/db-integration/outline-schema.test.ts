@@ -14,6 +14,7 @@ import { createUuidV7 } from "@narrative-maestro/shared";
 
 import { outlines } from "../../packages/core/src/db/schema.ts";
 import { toOutlineRecord } from "../../packages/core/src/repositories/pg/mappers.ts";
+import { roles } from "./test-roles.ts";
 
 let client: DbClient;
 
@@ -131,7 +132,7 @@ describe("#193 Outline 数据库约束", () => {
       }[]
     >`
       select c.relrowsecurity, c.relforcerowsecurity, p.qual, p.with_check,
-             has_table_privilege('app_user', 'public.outlines', 'DELETE') as can_delete
+             has_table_privilege(${roles.app}, 'public.outlines', 'DELETE') as can_delete
       from pg_class c join pg_policies p on p.schemaname = 'public' and p.tablename = c.relname
       where c.oid = 'public.outlines'::regclass and p.policyname = 'outlines_current'
     `;
