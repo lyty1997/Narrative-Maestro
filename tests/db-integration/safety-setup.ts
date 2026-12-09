@@ -4,6 +4,7 @@
  * 文件摘要：防止数据库集成用例误用原有数据库或共享角色。
  */
 import postgres from "postgres";
+import { parseTestDatabaseUrl, verifyTestAdmin } from "../../scripts/lib/test-database-target.ts";
 import { testRoles } from "../../scripts/lib/test-role-map.mjs";
 
 export default async function validateTestDatabase(): Promise<void> {
@@ -21,19 +22,14 @@ export default async function validateTestDatabase(): Promise<void> {
   const expectedDatabase = `nm_test_${id}`;
   const expectedOrg = `nmtest${id}`;
   const marker = `narrative-maestro-test:${id}`;
-  const values = [
-    process.env["DATABASE_URL"],
-    process.env["APP_DATABASE_URL"],
-    process.env["SYSTEM_DATABASE_URL"]
-  ];
-  if (values.some((value) => !value)) throw new Error("数据库测试连接配置不完整");
-  const urls = values.map((value) => new URL(value ?? ""));
+  const urls = ["DATABASE_URL", "APP_DATABASE_URL", "SYSTEM_DATABASE_URL"].map((name) =>
+    parseTestDatabaseUrl(process.env[name] ?? "", name)
+  );
   const [admin, app, system] = urls;
   if (
     !admin ||
     !app ||
     !system ||
-    !["127.0.0.1", "localhost", "[::1]"].includes(admin.hostname) ||
     urls.some(
       (url) =>
         url.hostname !== admin.hostname ||
@@ -46,19 +42,36 @@ export default async function validateTestDatabase(): Promise<void> {
   ) {
     throw new Error("数据库测试资源与本次运行不匹配");
   }
+  const clusterId = process.env["NM_TEST_CLUSTER_ID"];
+  if (!clusterId) throw new Error("数据库测试缺少监督者核验的集群身份");
   const sql = postgres(admin.href, { max: 1, connect_timeout: 5 });
   try {
-    const rows = await sql<{ kind: string; marker: string | null }[]>`
-      SELECT 'database' AS kind, shobj_description(oid, 'pg_database') AS marker
-      FROM pg_database WHERE datname = ${expectedDatabase}
-      UNION ALL
-      SELECT rolname AS kind, shobj_description(oid, 'pg_authid') AS marker
-      FROM pg_roles WHERE rolname IN (${roles.app}, ${roles.system})
-    `;
-    if (rows.length !== 3 || rows.some((row) => row.marker !== marker)) {
-      throw new Error("数据库测试资源缺少本次运行的归属标记");
-    }
+    await verifyTestAdmin(sql, {
+      database: expectedDatabase,
+      user: process.env["POSTGRES_USER"] ?? "narrative",
+      clusterId,
+      marker
+    });
   } finally {
     await sql.end({ timeout: 2 });
+  }
+  for (const roleUrl of [app, system]) {
+    const role = postgres(roleUrl.href, { max: 1, connect_timeout: 5 });
+    try {
+      const [row] = await role`SELECT pg_catalog.current_database() AS db, current_user AS role,
+        pg_catalog.shobj_description(d.oid, 'pg_database') AS db_marker,
+        pg_catalog.shobj_description(r.oid, 'pg_authid') AS role_marker
+        FROM pg_catalog.pg_database d, pg_catalog.pg_roles r
+        WHERE d.datname=pg_catalog.current_database() AND r.rolname=current_user`;
+      if (
+        row?.["db"] !== expectedDatabase ||
+        row["role"] !== decodeURIComponent(roleUrl.username) ||
+        row["db_marker"] !== marker ||
+        row["role_marker"] !== marker
+      )
+        throw new Error("数据库测试角色连接的实际目标不符");
+    } finally {
+      await role.end({ timeout: 2 });
+    }
   }
 }

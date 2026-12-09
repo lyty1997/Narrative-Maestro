@@ -4,29 +4,41 @@
  * 文件摘要：在租户 RLS 内读取章节最新自动审核事实及其幂等状态。
  */
 
-import { and, desc, eq, isNull, notExists, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, notExists, or, sql } from "drizzle-orm";
 
 import { chapters, eventStore, idempotencyKeys, legacyReviewUnresolved, projects } from "../../db/schema.ts";
 import type { DbTransaction } from "../../db/transaction.ts";
-import type { IdempotencyRecord } from "../../domain/records.ts";
+import type { ChapterRecord, IdempotencyRecord } from "../../domain/records.ts";
 import type { AutoReviewProjectionRepository } from "../auto-review-projection-repository.ts";
 import type { AutoReviewEventRecord } from "../eventstore-repository.ts";
 import { toIdempotencyRecord } from "./mappers.ts";
 
+function chapterRequests(tenantId: string, projectId: string, chapterId: string) {
+  const id = chapterId.toLowerCase();
+  return and(
+    eq(eventStore.tenantId, tenantId),
+    eq(eventStore.kind, "review.auto_requested"),
+    or(
+      sql`lower(${eventStore.streamId}) = ${`chapter:${id}`}`,
+      and(
+        eq(eventStore.projectId, projectId),
+        sql`${id} IN (lower(${eventStore.entityRef}->>'id'), lower(${eventStore.payload}->>'chapter_id'))`
+      )
+    )
+  );
+}
+
 export class PgAutoReviewProjectionRepository implements AutoReviewProjectionRepository {
   constructor(private readonly tx: DbTransaction) {}
 
-  async findLatestRequest(chapterId: string): Promise<AutoReviewEventRecord | "ambiguous" | null> {
+  async findLatestRequest(
+    chapter: Pick<ChapterRecord, "tenantId" | "projectId" | "id">
+  ): Promise<AutoReviewEventRecord | "ambiguous" | null> {
     // 不同物理流的 revision 不可比较；每条流先取最新请求，多个流必须 fail closed。
     const rows = await this.tx
       .selectDistinctOn([eventStore.projectId, eventStore.streamId])
       .from(eventStore)
-      .where(
-        and(
-          sql`lower(${eventStore.streamId}) = ${`chapter:${chapterId.toLowerCase()}`}`,
-          eq(eventStore.kind, "review.auto_requested")
-        )
-      )
+      .where(chapterRequests(chapter.tenantId, chapter.projectId, chapter.id))
       .orderBy(eventStore.projectId, eventStore.streamId, desc(eventStore.streamRevision))
       .limit(2);
     if (rows.length > 1) return "ambiguous";
@@ -44,13 +56,7 @@ export class PgAutoReviewProjectionRepository implements AutoReviewProjectionRep
     const requests = this.tx
       .select({ eventId: eventStore.eventId })
       .from(eventStore)
-      .where(
-        and(
-          eq(eventStore.tenantId, legacyReviewUnresolved.tenantId),
-          sql`lower(${eventStore.streamId}) = ${`chapter:${input.chapterId.toLowerCase()}`}`,
-          eq(eventStore.kind, "review.auto_requested")
-        )
-      );
+      .where(chapterRequests(input.tenantId, input.projectId, input.chapterId));
     const rows = await this.tx
       .select({ chapterId: legacyReviewUnresolved.chapterId })
       .from(legacyReviewUnresolved)

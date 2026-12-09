@@ -93,6 +93,7 @@ GitHub：https://github.com/lyty1997
 | DB-06  | down.sql、`DROP COLUMN IF EXISTS`、`relation does not exist`、safe-empty | 子对象级 `IF EXISTS` 不保护父表；手工可空跑的 down DDL 同时写父对象级守卫，如 `ALTER TABLE IF EXISTS ... DROP COLUMN IF EXISTS ...`，并用隔离 PG + `ON_ERROR_STOP=1` 实测。 |
 | DB-07  | partial unique、重复普通索引、相同列/顺序/谓词、写放大                  | unique B-tree 已可服务相同读取；删除重复索引须新增前向 migration（不改已应用 migration），并用 catalog + `EXPLAIN` 锁定约束与查询路径，down 恢复旧索引。                 |
 | DB-08  | `llm_usage_events`、同事务 `now()`、UUIDv7、usage journal、flaky        | `now()` 在同一事务内固定，UUIDv7 同毫秒内不保证随机尾部单调；checkpoint / fixture 必须从 Repository 回读 `occurred_at, id` 稳定顺序，并以最后一条 journal 记录确定 `final_call_id`，不得使用插入顺序。 |
+| DB-09  | postgres.js、启动参数、测试迁移写入目标 | URL 路径与驱动实际连接的数据库可能不同。派生测试库连接时校验查询参数，并在写 DDL 的同一事务中核实实际库、角色、集群及运行标记。见[本机测试数据边界](../docs/cross-cutting/deployment-and-operations.md#本机统一服务与测试数据边界)。 |
 
 ## 章节、Gitea 与跨存储
 

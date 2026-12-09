@@ -167,6 +167,48 @@ describe("0019 旧版在审升级", () => {
     });
   });
 
+  it.each(["both", "entity", "payload"] as const)(
+    "流名损坏但可从 %s 归属的请求阻断预检与历史标记",
+    async (hint) => {
+      await withLegacyFixture(async (tx, ids) => {
+        // 先给 SQL 单独的已预检快照，再插入反例，独立验证回填也能识别它。
+        await checkReviewUpgrade(tx);
+        const entity = {
+          kind: "chapter",
+          id: hint === "payload" ? ids.otherChapter : ids.chapterA.toUpperCase()
+        };
+        const payload = { chapter_id: hint === "entity" ? ids.otherChapter : ids.chapterA.toUpperCase() };
+        await tx`INSERT INTO event_store VALUES (${createUuidV7()}, ${ids.tenantA}, ${ids.projectA},
+        'incorrect-stream', 1, 'review.auto_requested', 1, 'system', NULL, ${tx.json(entity)},
+        ${tx.json(payload)}, NULL, NULL)`;
+        await tx.unsafe(migration).simple();
+        expect
+          .soft(await tx`SELECT chapter_id FROM legacy_review_unresolved ORDER BY chapter_id`)
+          .toEqual([{ chapter_id: ids.chapterB }]);
+        await expect(checkReviewUpgrade(tx)).rejects.toThrow(`chapter=${ids.chapterA}`);
+      });
+    }
+  );
+
+  it("流名无关时，其他租户或其他项目的载荷不能占用本章的历史标记", async () => {
+    await withLegacyFixture(async (tx, ids) => {
+      const entity = tx.json({ kind: "chapter", id: ids.chapterA });
+      const payload = tx.json({ chapter_id: ids.chapterA });
+      for (const [tenant, project] of [
+        [ids.tenantB, ids.projectB],
+        [ids.tenantA, ids.archivedProject]
+      ] as const) {
+        await tx`INSERT INTO event_store VALUES (${createUuidV7()}, ${tenant}, ${project}, 'other-stream', 1,
+          'review.auto_requested', 1, 'system', NULL, ${entity}, ${payload}, NULL, NULL)`;
+      }
+      await checkReviewUpgrade(tx);
+      await tx.unsafe(migration).simple();
+      expect(
+        await tx`SELECT chapter_id FROM legacy_review_unresolved WHERE chapter_id=${ids.chapterA}`
+      ).toEqual([{ chapter_id: ids.chapterA }]);
+    });
+  });
+
   it.each([false, true])("大写章节流中的有效请求与不同物理流冲突=%s", async (conflict) => {
     await withLegacyFixture(async (tx, ids) => {
       const userId = createUuidV7();

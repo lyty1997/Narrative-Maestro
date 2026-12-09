@@ -4,11 +4,13 @@
  * 文件摘要：定义租户内自动审核请求与幂等状态的只读投影查询。
  */
 
-import type { IdempotencyRecord } from "../domain/records.ts";
+import type { ChapterRecord, IdempotencyRecord } from "../domain/records.ts";
 import type { AutoReviewEventRecord } from "./eventstore-repository.ts";
 
 export interface AutoReviewProjectionRepository {
-  findLatestRequest(chapterId: string): Promise<AutoReviewEventRecord | "ambiguous" | null>;
+  findLatestRequest(
+    chapter: Pick<ChapterRecord, "tenantId" | "projectId" | "id">
+  ): Promise<AutoReviewEventRecord | "ambiguous" | null>;
   isLegacyUnresolved(input: {
     readonly tenantId: string;
     readonly projectId: string;

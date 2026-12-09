@@ -77,21 +77,33 @@ export async function checkReviewUpgrade(tx: postgres.TransactionSql): Promise<v
     stream_id AS "streamId", stream_revision AS "streamRevision", kind, kind_version AS "kindVersion",
     actor_type AS "actorType", actor_id AS "actorId", entity_ref AS "entityRef", payload,
     cause_event_id AS "causeEventId", git_ref AS "gitRef" FROM event_store`;
-  const reviewing = tx<ReviewingRow[]>`WITH events AS NOT MATERIALIZED (${events})
-    SELECT c.id, c.project_id, c.revision, c.git_ref, to_jsonb(r) AS request, r.ambiguous, to_jsonb(o) AS origin,
+  // 流名是租户内的候选身份；损坏的流也可能在本项目的实体或载荷中指向章节。
+  // 先归属请求，再在每条物理流内取最新版本；跨流的 revision 没有可比性。
+  const reviewing = tx<ReviewingRow[]>`WITH events AS NOT MATERIALIZED (${events}), reviewing_chapters AS (
+      SELECT c.id, c.tenant_id, c.project_id, c.revision, c.git_ref FROM chapters c JOIN projects p
+        ON p.id=c.project_id AND p.tenant_id=c.tenant_id
+      WHERE c.status='REVIEWING' AND c.deleted_at IS NULL AND p.deleted_at IS NULL
+    ), latest_per_stream AS (
+      SELECT DISTINCT ON (c.id, e.project_id, e.stream_id) c.id AS chapter_id, e.event_id
+      FROM event_store e CROSS JOIN LATERAL (VALUES
+        (lower(e.stream_id), NULL::uuid),
+        ('chapter:' || lower(e.entity_ref->>'id'), e.project_id),
+        ('chapter:' || lower(e.payload->>'chapter_id'), e.project_id)
+      ) AS hint(stream, project_id)
+      JOIN reviewing_chapters c ON c.tenant_id=e.tenant_id AND hint.stream='chapter:'||c.id::text
+        AND (hint.project_id IS NULL OR hint.project_id=c.project_id)
+      WHERE e.kind='review.auto_requested'
+      ORDER BY c.id, e.project_id, e.stream_id, e.stream_revision DESC
+    ), chapter_requests AS (
+      SELECT DISTINCT ON (chapter_id) chapter_id, event_id, count(*) OVER (PARTITION BY chapter_id)>1 AS ambiguous
+      FROM latest_per_stream
+    )
+    SELECT c.id, c.project_id, c.revision, c.git_ref, to_jsonb(r) AS request, cr.ambiguous, to_jsonb(o) AS origin,
       m.user_id IS NOT NULL AS member, to_jsonb(op) AS operation,
       COALESCE((SELECT jsonb_agg(to_jsonb(s)) FROM (SELECT * FROM events s WHERE s."causeEventId"=r."eventId" AND s."tenantId"=c.tenant_id
         AND s.kind IN ('review.report_created','review.auto_failed') LIMIT 2) s), '[]'::jsonb) AS settlements
-    FROM chapters c JOIN projects p ON p.id=c.project_id AND p.tenant_id=c.tenant_id AND p.deleted_at IS NULL
-    LEFT JOIN LATERAL (
-      SELECT e.*, EXISTS (
-        SELECT FROM events other WHERE other."tenantId"=c.tenant_id
-          AND lower(other."streamId")='chapter:'||c.id::text AND other.kind='review.auto_requested'
-          AND (other."streamId"<>e."streamId" OR other."projectId"<>e."projectId")
-      ) AS ambiguous
-      FROM events e WHERE e."tenantId"=c.tenant_id AND lower(e."streamId")='chapter:'||c.id::text
-        AND e.kind='review.auto_requested' ORDER BY e."streamRevision" DESC LIMIT 1
-    ) r ON true
+    FROM reviewing_chapters c LEFT JOIN chapter_requests cr ON cr.chapter_id=c.id
+    LEFT JOIN events r ON r."eventId"=cr.event_id
     LEFT JOIN events o ON o."eventId"=r."causeEventId"
     LEFT JOIN tenant_members m ON m.tenant_id=c.tenant_id AND m.user_id::text=lower(r.payload->>'requested_by_user_id')
     LEFT JOIN LATERAL (
@@ -100,7 +112,7 @@ export async function checkReviewUpgrade(tx: postgres.TransactionSql): Promise<v
       FROM idempotency_keys i WHERE i.tenant_id=c.tenant_id AND i.user_id=m.user_id
         AND i.operation_type='chapter.review' AND i.idempotency_key='chapter.review:'||r."eventId"::text
     ) op ON true
-    WHERE c.status='REVIEWING' AND c.deleted_at IS NULL ORDER BY c.id`;
+    ORDER BY c.id`;
   for await (const rows of reviewing.cursor(8)) {
     // 旧版在审章节可能从未创建自动请求；0019 将在重新持锁预检后记录未解决状态。
     // 只允许请求完全缺失，已有请求的损坏仍须阻断升级。

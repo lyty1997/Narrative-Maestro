@@ -171,6 +171,7 @@ export function classifyReviewSettlement(
     !sameReviewId(settlement.projectId, request.projectId) ||
     !sameReviewId(settlement.causeEventId, request.eventId) ||
     !isReviewChapterEvent(settlement, payload.chapter_id) ||
+    settlement.streamId !== request.streamId ||
     settlement.streamRevision <= request.streamRevision ||
     settlement.actorType !== "reviewer" ||
     !sameReviewId(settlement.actorId, payload.requested_by_user_id) ||

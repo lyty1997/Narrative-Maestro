@@ -45,6 +45,8 @@ JOIN projects p ON p.id = c.project_id AND p.tenant_id = c.tenant_id
 WHERE c.status = 'REVIEWING' AND c.deleted_at IS NULL AND p.deleted_at IS NULL
   AND NOT EXISTS (
     SELECT 1 FROM event_store e
-    WHERE e.tenant_id = c.tenant_id AND lower(e.stream_id) = 'chapter:' || c.id::text
-      AND e.kind = 'review.auto_requested'
+    WHERE e.tenant_id = c.tenant_id AND e.kind = 'review.auto_requested'
+      AND (lower(e.stream_id) = 'chapter:' || c.id::text
+           OR (e.project_id = c.project_id
+               AND c.id::text IN (lower(e.entity_ref->>'id'), lower(e.payload->>'chapter_id'))))
   );

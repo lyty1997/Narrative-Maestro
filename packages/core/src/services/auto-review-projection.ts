@@ -43,7 +43,7 @@ export async function readAutoReviewSummary(
   chapter: Readonly<ChapterRecord>
 ): Promise<AutoReviewSummary | undefined> {
   if (chapter.status !== "REVIEWING") return undefined;
-  const event = await tx.autoReviewProjection.findLatestRequest(chapter.id);
+  const event = await tx.autoReviewProjection.findLatestRequest(chapter);
   if (event === "ambiguous") return failProjection(tx, chapter);
   if (event === null) {
     const legacy = await tx.autoReviewProjection.isLegacyUnresolved({

@@ -127,6 +127,14 @@ describe("自动审核 request 解析", () => {
     const scan = autoReviewWorkItemToDispatch(item);
     const wake = autoReviewWorkItemToDispatch(item);
     expect(scan).toEqual(wake);
+    const historicalPayload = {
+      ...item.payload,
+      chapter_id: CHAPTER.toUpperCase(),
+      requested_by_user_id: USER.toUpperCase()
+    };
+    expect(
+      autoReviewWorkItemToDispatch({ ...item, tenantId: TENANT.toUpperCase(), payload: historicalPayload })
+    ).toEqual(scan);
     expect(scan).toEqual({
       tenantContext: ctx,
       command: {
@@ -147,6 +155,19 @@ describe("自动审核 request 解析", () => {
       idempotencyKey: scan.commandContext.idempotencyKey
     });
     const fromHttp = await resolveAutoReviewRequest(ctx, fixture().db, input);
+    const streamId = event.streamId.toUpperCase();
+    const historical = await resolveAutoReviewRequest(
+      ctx,
+      fixture({ ...event, streamId, payload: historicalPayload }, { ...cause, streamId }).db,
+      input
+    );
+    expect(historical).toMatchObject({
+      chapterId: CHAPTER,
+      userId: USER,
+      streamId,
+      payload: historicalPayload,
+      requestHash: fromHttp.requestHash
+    });
     expect(fromScan.requestHash).toBe(fromHttp.requestHash);
     expect(fromScan.idempotencyKey).toBe(fromHttp.idempotencyKey);
     expect(() => autoReviewWorkItemToDispatch({ ...item, userId: RULE })).toThrow();
@@ -335,6 +356,25 @@ describe("自动审核 request 解析", () => {
       gitRef: "abcdef123"
     });
     await expect(resolveAutoReviewRequest(ctx, db, input)).resolves.toMatchObject({ requestId: REQUEST });
+    const streamId = event.streamId.toUpperCase();
+    const request = { ...event, streamId, streamRevision: 1001 };
+    const origin = { ...cause, streamId, streamRevision: 1000 };
+    for (const streamRevision of [1, 1002]) {
+      await expect(
+        resolveAutoReviewRequest(
+          ctx,
+          fixture(request, origin, true, [{ ...settled, streamRevision }]).db,
+          input
+        )
+      ).rejects.toMatchObject({ code: "review.auto_request_not_found" });
+    }
+    await expect(
+      resolveAutoReviewRequest(
+        ctx,
+        fixture(request, origin, true, [{ ...settled, streamId, streamRevision: 1002 }]).db,
+        input
+      )
+    ).resolves.toMatchObject({ requestId: REQUEST });
     await expect(
       resolveAutoReviewRequest(ctx, fixture(event, cause, true, [{ ...settled, gitRef: null }]).db, input)
     ).rejects.toMatchObject({ code: "review.auto_request_not_found" });

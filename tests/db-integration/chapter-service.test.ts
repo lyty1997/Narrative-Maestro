@@ -4055,7 +4055,10 @@ describe("历史审核依据缺失的章节详情", () => {
     return { ctx, projectId, chapterId, gitRef };
   }
 
-  async function appendUppercaseRequest(fixture: Awaited<ReturnType<typeof seedLegacyMarker>>) {
+  async function appendHistoricalRequest(
+    fixture: Awaited<ReturnType<typeof seedLegacyMarker>>,
+    requestStream?: string
+  ) {
     const { ctx, projectId, chapterId } = fixture;
     const stream = `CHAPTER:${chapterId.toUpperCase()}`;
     const causeId = createUuidV7();
@@ -4090,7 +4093,7 @@ describe("历史审核依据缺失的章节详情", () => {
       VALUES
         (${causeId}, ${ctx.tenantId}, ${projectId}, ${stream}, 1000, 'chapter.review_resubmitted', 1,
           'user', ${ctx.userId}, ${entity}::text::jsonb, ${cause}::text::jsonb, NULL, 'abcdef123'),
-        (${requestId}, ${ctx.tenantId}, ${projectId}, ${stream}, 1001, 'review.auto_requested', 1,
+        (${requestId}, ${ctx.tenantId}, ${projectId}, ${requestStream ?? stream}, 1001, 'review.auto_requested', 1,
           'system', NULL, ${entity}::text::jsonb, ${request}::text::jsonb, ${causeId}, 'abcdef123')`;
     return requestId;
   }
@@ -4211,7 +4214,7 @@ describe("历史审核依据缺失的章节详情", () => {
 
   it("大写章节流的有效请求优先于历史标记并返回 queued", async () => {
     const fixture = await seedLegacyMarker("abcdef123");
-    const requestId = await appendUppercaseRequest(fixture);
+    const requestId = await appendHistoricalRequest(fixture);
     const response = await chapterHttp(fixture.ctx).request(`/api/v1/chapters/${fixture.chapterId}`);
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({
@@ -4230,6 +4233,32 @@ describe("历史审核依据缺失的章节详情", () => {
     ).toBe(false);
   });
 
+  it("流名损坏的请求在扫描、标记复查和章节 HTTP 详情中都不能算缺失", async () => {
+    const fixture = await seedLegacyMarker("abcdef123");
+    // 与上一个 queued 反例用同一完整请求，仅改变请求的物理流。
+    const requestId = await appendHistoricalRequest(fixture, "incorrect-stream");
+    const { ctx, projectId, chapterId } = fixture;
+    expect(
+      await withSystemTransaction((db) => db.autoReviewScan.findUnsettledAutoReviewRequest(requestId))
+    ).toMatchObject({ kind: "invalid", item: { reason: "invalid_request" } });
+    expect
+      .soft(
+        await withTenantTransaction(ctx, (db) =>
+          db.autoReviewProjection.isLegacyUnresolved({
+            tenantId: ctx.tenantId,
+            projectId,
+            chapterId,
+            chapterRevision: 7,
+            gitRef: fixture.gitRef
+          })
+        )
+      )
+      .toBe(false);
+    const response = await chapterHttp(ctx).request(`/api/v1/chapters/${chapterId}`);
+    expect.soft(response.status).toBe(500);
+    expect(await response.json()).toMatchObject({ error_code: "system.unknown" });
+  });
+
   it("大写章节流的损坏请求不能被历史标记掩盖", async () => {
     const fixture = await seedLegacyMarker(null);
     await client.system`INSERT INTO event_store
@@ -4243,7 +4272,7 @@ describe("历史审核依据缺失的章节详情", () => {
 
   it("同一章节存在不同物理流时不按跨流 revision 随意选择请求", async () => {
     const fixture = await seedLegacyMarker("abcdef123");
-    await appendUppercaseRequest(fixture);
+    await appendHistoricalRequest(fixture);
     await client.system`INSERT INTO event_store
       (event_id, tenant_id, project_id, stream_id, stream_revision, kind, payload)
       SELECT ${createUuidV7()}, ${fixture.ctx.tenantId}, ${fixture.projectId},
@@ -4260,7 +4289,7 @@ describe("历史审核依据缺失的章节详情", () => {
     [1002, 500]
   ])("同一物理流的损坏请求 revision=%i 时按最新请求投影", async (revision, status) => {
     const fixture = await seedLegacyMarker("abcdef123");
-    const requestId = await appendUppercaseRequest(fixture);
+    const requestId = await appendHistoricalRequest(fixture);
     await client.system`INSERT INTO event_store
       (event_id, tenant_id, project_id, stream_id, stream_revision, kind, payload)
       VALUES (${createUuidV7()}, ${fixture.ctx.tenantId}, ${fixture.projectId},
@@ -4283,7 +4312,7 @@ describe("历史审核依据缺失的章节详情", () => {
     ["有效请求含正文", true, true]
   ])("%s 投影期间项目软删除返回章节 404", async (_description, hasRequest, includeContent) => {
     const fixture = await seedLegacyMarker("abcdef123");
-    if (hasRequest) await appendUppercaseRequest(fixture);
+    if (hasRequest) await appendHistoricalRequest(fixture);
     let reachedProjection = false;
     const gatedTransaction: WithTenantTransaction = (tenantCtx, fn, options) =>
       withTenantTransaction(
@@ -4292,8 +4321,8 @@ describe("历史审核依据缺失的章节详情", () => {
           fn({
             ...db,
             autoReviewProjection: {
-              findLatestRequest: async (id) => {
-                const event = await db.autoReviewProjection.findLatestRequest(id);
+              findLatestRequest: async (chapter) => {
+                const event = await db.autoReviewProjection.findLatestRequest(chapter);
                 await client.system`UPDATE projects SET deleted_at=now() WHERE id=${fixture.projectId}`;
                 reachedProjection = true;
                 return event;

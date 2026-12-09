@@ -15,6 +15,7 @@ import postgres from "postgres";
 import { checkReviewUpgrade } from "../packages/core/migrations/review-upgrade-preflight.ts";
 import { backfillAutoReviewWorkset } from "../packages/core/migrations/auto-review-workset-backfill.ts";
 import { signalGroup, waitForGroup } from "./lib/process-group.mjs";
+import { parseTestDatabaseUrl, runTestMigration, verifyTestAdmin } from "./lib/test-database-target.ts";
 import { assertTestDirectoryAvailable, cleanupTestDirectory } from "./lib/test-directories.mjs";
 import { mapMigrationRoles, testRoles } from "./lib/test-role-map.mjs";
 
@@ -59,12 +60,10 @@ function databaseUrl(): URL {
   const appSource = process.env["APP_DATABASE_URL"];
   const systemSource = process.env["SYSTEM_DATABASE_URL"];
   if (!source || !appSource || !systemSource) throw new Error("缺少数据库管理、业务或系统连接配置");
-  const url = new URL(source);
-  const app = new URL(appSource);
-  const system = new URL(systemSource);
+  const url = parseTestDatabaseUrl(source, "DATABASE_URL");
+  const app = parseTestDatabaseUrl(appSource, "APP_DATABASE_URL");
+  const system = parseTestDatabaseUrl(systemSource, "SYSTEM_DATABASE_URL");
   if (
-    !["postgres:", "postgresql:"].includes(url.protocol) ||
-    !["127.0.0.1", "localhost", "[::1]"].includes(url.hostname) ||
     [app, system].some(
       (candidate) =>
         candidate.hostname !== url.hostname ||
@@ -91,15 +90,35 @@ function connect(url: URL): postgres.Sql {
 async function target(url: URL): Promise<Target> {
   const sql = connect(url);
   try {
-    const [row] = await sql<{ cluster_id: string; owner_oid: number; is_superuser: string }[]>`
-      SELECT system_identifier::text AS cluster_id,
-        (SELECT oid::int FROM pg_roles WHERE rolname = current_user) AS owner_oid,
-        current_setting('is_superuser') AS is_superuser FROM pg_control_system()
-    `;
-    if (row?.is_superuser !== "on") throw new Error("隔离测试需要本机数据库管理角色");
-    return { url, clusterId: row.cluster_id, ownerOid: row.owner_oid };
+    const identity = await verifyTestAdmin(sql, {
+      database: decodeURIComponent(url.pathname.slice(1)),
+      user: decodeURIComponent(url.username)
+    });
+    return { url, ...identity };
   } finally {
     await sql.end({ timeout: 2 });
+  }
+}
+
+async function withMaintenanceConnection(
+  info: Target,
+  run: (sql: postgres.ReservedSql) => Promise<void>
+): Promise<void> {
+  const pool = connect(info.url);
+  try {
+    const sql = await pool.reserve();
+    try {
+      await verifyTestAdmin(sql, {
+        database: decodeURIComponent(info.url.pathname.slice(1)),
+        user: decodeURIComponent(info.url.username),
+        clusterId: info.clusterId
+      });
+      await run(sql);
+    } finally {
+      sql.release();
+    }
+  } finally {
+    await pool.end({ timeout: 2 });
   }
 }
 
@@ -230,28 +249,23 @@ async function cleanup(info: Target, item: Resources): Promise<void> {
   } catch (error) {
     errors.push(error);
   }
-  const sql = connect(info.url);
   try {
-    const [identity] = await sql<
-      { cluster_id: string }[]
-    >`SELECT system_identifier::text AS cluster_id FROM pg_control_system()`;
-    if (identity?.cluster_id !== info.clusterId) throw new Error("数据库集群身份改变，拒绝清理");
-    await dropTestDatabase(sql, info, item);
-    await dropTestDatabase(sql, info, item, item.auxiliaryDatabase);
-    const found = await sql<{ rolname: string; marker: string | null }[]>`
+    await withMaintenanceConnection(info, async (sql) => {
+      await dropTestDatabase(sql, info, item);
+      await dropTestDatabase(sql, info, item, item.auxiliaryDatabase);
+      const found = await sql<{ rolname: string; marker: string | null }[]>`
       SELECT rolname, shobj_description(oid, 'pg_authid') AS marker FROM pg_roles
       WHERE rolname IN (${item.appRole}, ${item.systemRole})
     `;
-    for (const role of found) {
-      if (role.marker !== item.marker || ![item.appRole, item.systemRole].includes(role.rolname)) {
-        throw new Error("测试角色归属不符，拒绝删除");
+      for (const role of found) {
+        if (role.marker !== item.marker || ![item.appRole, item.systemRole].includes(role.rolname)) {
+          throw new Error("测试角色归属不符，拒绝删除");
+        }
+        await sql.unsafe(`DROP ROLE "${role.rolname}"`);
       }
-      await sql.unsafe(`DROP ROLE "${role.rolname}"`);
-    }
+    });
   } catch (error) {
     errors.push(error);
-  } finally {
-    await sql.end({ timeout: 2 });
   }
   if (errors.length) throw new AggregateError(errors, "测试资源清理失败");
 }
@@ -270,18 +284,23 @@ async function initialize(
   password: string,
   shouldStop: () => boolean
 ): Promise<void> {
-  const admin = connect(info.url);
-  try {
+  await withMaintenanceConnection(info, async (admin) => {
     await admin.unsafe(`CREATE DATABASE "${item.database}"`);
     await admin.unsafe(`COMMENT ON DATABASE "${item.database}" IS '${item.marker}'`);
-  } finally {
-    await admin.end({ timeout: 2 });
-  }
+  });
   const sql = connect(derivedUrl(info.url, item.database));
   const roles = testRoles(item.appRole, item.systemRole);
+  const expected = {
+    database: item.database,
+    user: decodeURIComponent(info.url.username),
+    clusterId: info.clusterId,
+    marker: item.marker
+  };
   try {
-    await sql`CREATE SCHEMA IF NOT EXISTS nm_meta`;
-    await sql`CREATE TABLE IF NOT EXISTS nm_meta.schema_migrations (version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`;
+    await runTestMigration(sql, expected, async (tx) => {
+      await tx`CREATE SCHEMA IF NOT EXISTS nm_meta`;
+      await tx`CREATE TABLE IF NOT EXISTS nm_meta.schema_migrations (version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`;
+    });
     const directory = join(root, "packages/core/migrations");
     const files = (await readdir(directory))
       .filter((name) => /^\d{4}_.+\.sql$/u.test(name) && !name.endsWith(".down.sql"))
@@ -291,7 +310,7 @@ async function initialize(
       if (shouldStop()) throw new Error("数据库测试已中止");
       const version = file.slice(0, -4);
       const migration = mapMigrationRoles(await readFile(join(directory, file), "utf8"), roles);
-      await sql.begin(async (tx) => {
+      await runTestMigration(sql, expected, async (tx) => {
         if (
           [
             "0014_review_report_basis",
@@ -412,12 +431,7 @@ async function worker(item: Resources, expectedCluster: string, args: readonly s
       if (!version || !["0003", "0008", "0009", "0019", "runner"].includes(version) || args.length !== 2) {
         throw new Error("未知的受管迁移测试");
       }
-      const admin = connect(info.url);
-      try {
-        await dropTestDatabase(admin, info, item);
-      } finally {
-        await admin.end({ timeout: 2 });
-      }
+      await withMaintenanceConnection(info, (admin) => dropTestDatabase(admin, info, item));
       if (isStopping()) throw new Error("数据库测试已中止");
       env["NM_MIGRATION_TEST_MANAGED"] = "1";
       env["NM_ISOLATED_DB_TEST"] = "1";
