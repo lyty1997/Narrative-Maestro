@@ -20,3 +20,10 @@ export const autoReviewEventFields = {
   causeEventId: eventStore.causeEventId,
   gitRef: eventStore.gitRef
 };
+
+// EventStore 对外提供原始事实；用于索引的生成列只参与查询谓词。
+export const eventRecordFields = {
+  ...autoReviewEventFields,
+  traceId: eventStore.traceId,
+  createdAt: eventStore.createdAt
+};

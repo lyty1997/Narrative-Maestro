@@ -85,3 +85,21 @@ export async function runTestMigration(
     await apply(tx);
   });
 }
+
+/** 共享管理员是多个数据库的 owner。即使名字和管理员均相同，也必须有本次运行标记。 */
+export async function dropTestDatabase(
+  sql: postgres.ISql,
+  runId: string,
+  name: string,
+  ownerOid: number
+): Promise<void> {
+  if (!/^[0-9a-f]{24}$/u.test(runId) || ![`nm_test_${runId}`, `nm_mig_runner_bad_${runId}`].includes(name))
+    throw new Error("测试数据库名称不属于本次运行");
+  const [database] = await sql<{ owner_oid: number; marker: string | null }[]>`
+    SELECT datdba::int AS owner_oid, pg_catalog.shobj_description(oid, 'pg_database') AS marker
+    FROM pg_catalog.pg_database WHERE datname=${name}`;
+  if (!database) return;
+  if (database.owner_oid !== ownerOid || database.marker !== `narrative-maestro-test:${runId}`)
+    throw new Error(`测试数据库 ${name} 归属不符，拒绝删除`);
+  await sql.unsafe(`DROP DATABASE "${name}" WITH (FORCE)`);
+}

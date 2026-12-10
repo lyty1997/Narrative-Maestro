@@ -41,20 +41,21 @@ function fixture() {
     path.join(root, "scripts/test-migration-runner.sh")
   );
   cpSync(path.join(process.cwd(), "scripts/lib/env-file.sh"), path.join(root, "scripts/lib/env-file.sh"));
+  cpSync("scripts/lib/test-database-target.ts", path.join(root, "scripts/lib/test-database-target.ts"));
   cpSync(
     path.join(process.cwd(), "scripts/lib/test-migration-roles.sh"),
     path.join(root, "scripts/lib/test-migration-roles.sh")
   );
   writeFileSync(path.join(root, "deploy/docker-compose.dev.yml"), "services: {}\n");
   const envFile =
-    "POSTGRES_USER=narrative\nPOSTGRES_DB=fixture\nDATABASE_URL=postgresql://a:b@127.0.0.1/fixture\n";
+    "POSTGRES_USER=narrative\nPOSTGRES_DB=first\nDATABASE_URL=postgresql://narrative:b@127.0.0.1/fixture\nPOSTGRES_DB=fixture\n";
   writeFileSync(path.join(root, ".env"), envFile, { mode: 0o600 });
   writeFileSync(path.join(root, ".env.example"), envFile, { mode: 0o600 });
   const log = path.join(root, "docker.log");
   const docker = path.join(root, "bin/docker");
   writeFileSync(
     docker,
-    '#!/bin/sh\nprintf "%s\\n" "$*" >> "$FAKE_DOCKER_LOG"\ncase "$*" in *pg_control_system*) printf "test-cluster|2\\n";; esac\ncase " $* " in *" createdb "*) if [ -n "${FAKE_OWNER_DIRECTORY:-}" ]; then printf foreign > "$FAKE_OWNER_DIRECTORY/.nm-test-owner"; printf keep > "$FAKE_OWNER_DIRECTORY/sentinel"; fi; exit 42;; esac\nexit 0\n'
+    '#!/bin/sh\nprintf "%s\\n" "$*" >> "$FAKE_DOCKER_LOG"\ncase "$*" in *pg_control_system*) printf "test-cluster|2\\n";; esac\ncase " $* " in *" createdb "*) for dir in "$TMPDIR"/nm-migration-0019.*; do if [ -f "$dir/.env" ]; then cp "$dir/.env" "$TMPDIR/captured.env"; fi; done; if [ -n "${FAKE_OWNER_DIRECTORY:-}" ]; then printf foreign > "$FAKE_OWNER_DIRECTORY/.nm-test-owner"; printf keep > "$FAKE_OWNER_DIRECTORY/sentinel"; fi; exit 42;; esac\nexit 0\n'
   );
   chmodSync(docker, 0o755);
   return {
@@ -76,6 +77,9 @@ function fixture() {
           GITHUB_ACTIONS: "true",
           FAKE_DOCKER_LOG: log,
           TMPDIR: root,
+          POSTGRES_DB: "fixture",
+          POSTGRES_USER: "narrative",
+          DATABASE_URL: "postgresql://narrative:b@127.0.0.1/nm_test_abcdef0123456789abcdef01",
           PATH: `${path.join(root, "bin")}:${process.env["PATH"] ?? ""}`,
           ...extraEnv
         }
@@ -99,6 +103,14 @@ describe("0019 迁移测试资源所有权", () => {
     const calls = readFileSync(item.log, "utf8");
     expect(calls).toContain("createdb");
     expect(calls).not.toContain("dropdb");
+    const fixtureEnv = readFileSync(path.join(item.root, "captured.env"), "utf8");
+    const database = /createdb .* (nm_mig_0019_[a-f0-9]{24})/u.exec(calls)?.[1];
+    expect(database).toBeDefined();
+    expect(fixtureEnv.trim().split("\n")).toEqual([
+      "POSTGRES_USER=narrative",
+      `POSTGRES_DB=${database}`,
+      `DATABASE_URL=postgresql://narrative:b@127.0.0.1/${database}`
+    ]);
     expect(readdirSync(item.root).filter((name) => name.startsWith("nm-migration-0019."))).toEqual([]);
   });
 

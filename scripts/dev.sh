@@ -13,16 +13,27 @@ case "$mode" in
   *) echo "不支持的开发模式：$mode" >&2; exit 2 ;;
 esac
 
-if [[ -t 0 && -t 1 ]]; then
+if (( $# )); then shift; fi
+if [[ "$mode" != web && $# -gt 0 ]]; then
+  echo "附加 Next 参数仅适用于独立 Web 入口。" >&2
+  exit 2
+fi
+in_foreground() {
+  local groups own foreground
+  groups="$(ps -o pgid=,tpgid= -p "$$")" || return 1
+  read -r own foreground <<< "$groups"
+  [[ "$own" =~ ^[1-9][0-9]*$ && "$own" == "$foreground" ]]
+}
+if [[ -t 0 && -t 1 ]] && in_foreground; then
   # 使 Ctrl+C 只到管理器，而不让外层 pnpm 提前把一次正常停止当作失败。
   set -m
-  node "$ROOT_DIR/scripts/dev-manager.mjs" --controller "$mode" "$$" "$PPID" &
+  node "$ROOT_DIR/scripts/dev-manager.mjs" --controller "$mode" "$$" "$PPID" "$@" &
   manager_pid=$!
   fg %1
   exit "$?"
 fi
 
-node "$ROOT_DIR/scripts/dev-manager.mjs" --controller "$mode" "$$" "$PPID" &
+node "$ROOT_DIR/scripts/dev-manager.mjs" --controller "$mode" "$$" "$PPID" "$@" &
 manager_pid=$!
 forward_stop() {
   kill -TERM "$manager_pid" 2>/dev/null || true

@@ -29,6 +29,8 @@ prepare_migration_test_roles() {
   MIGRATION_TEST_MARKER="narrative-maestro-test:$MIGRATION_TEST_ID"
   if [[ "${NM_MIGRATION_TEST_CANONICAL:-}" == 1 && "${CI:-}" == true && "${GITHUB_ACTIONS:-}" == true ]]; then
     MIGRATION_CANONICAL=true
+    NM_TEST_CLUSTER_ID="$(compose_exec psql -XAt -v ON_ERROR_STOP=1 -U "$POSTGRES_ADMIN" -d "$SHARED_DB" -c 'SELECT system_identifier FROM pg_control_system()')" || return 1
+    export NM_TEST_CLUSTER_ID
     TEST_APP_ROLE=app_user
     TEST_SYSTEM_ROLE=system_role
     return
@@ -50,6 +52,39 @@ migration_test_database() {
   else
     printf 'nm_mig_%s_%s' "$1" "$MIGRATION_TEST_ID"
   fi
+}
+
+create_migration_test_database() {
+  local database="$1"
+  compose_exec createdb -U "$POSTGRES_ADMIN" --template=template0 "$database" || return 1
+  # createdb 成功后才标记。进程在二者之间中断时保留无标记库，供人工核实。
+  compose_exec psql -Xq -v ON_ERROR_STOP=1 -U "$POSTGRES_ADMIN" -d "$database" \
+    -v db="$database" -v admin="$POSTGRES_ADMIN" -v cluster="$NM_TEST_CLUSTER_ID" -v marker="$MIGRATION_TEST_MARKER" <<'SQL'
+SELECT current_database() = :'db' AND current_user = :'admin' AND system_identifier::text = :'cluster' AS verified FROM pg_control_system() \gset
+\if :verified
+COMMENT ON DATABASE :"db" IS :'marker';
+\else
+DO $$ BEGIN RAISE EXCEPTION 'test database creation identity mismatch'; END $$;
+\endif
+SQL
+}
+
+drop_migration_test_database() {
+  local database="$1"
+  compose_exec psql -Xq -v ON_ERROR_STOP=1 -U "$POSTGRES_ADMIN" -d "$SHARED_DB" \
+    -v db="$database" -v cluster="$NM_TEST_CLUSTER_ID" -v marker="$MIGRATION_TEST_MARKER" <<'SQL'
+SELECT EXISTS(SELECT FROM pg_database WHERE datname = :'db') AS present,
+  EXISTS(SELECT FROM pg_database d, pg_control_system() s WHERE d.datname = :'db'
+    AND pg_get_userbyid(d.datdba) = current_user AND s.system_identifier::text = :'cluster'
+    AND shobj_description(d.oid, 'pg_database') = :'marker') AS owned \gset
+\if :present
+  \if :owned
+    DROP DATABASE :"db" WITH (FORCE);
+  \else
+    DO $$ BEGIN RAISE EXCEPTION 'test database ownership mismatch, refusing removal'; END $$;
+  \endif
+\endif
+SQL
 }
 
 remove_owned_migration_directory() {

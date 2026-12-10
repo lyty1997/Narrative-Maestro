@@ -25,7 +25,6 @@ const watchers = [];
 let current;
 let closing = false;
 let failed = false;
-let pending = false;
 /** @type {Promise<void> | undefined} */
 let restartPromise;
 /** @type {Promise<void> | undefined} */
@@ -94,13 +93,9 @@ async function stopApi(record) {
 async function restart() {
   if (closing || restartPromise) return;
   restartPromise = (async () => {
-    do {
-      pending = false;
-      console.log("API 文件已更改，等待当前进程关闭后重启…");
-      await stopApi(current);
-      if (closing || failed) break;
-      startApi();
-    } while (pending && !closing);
+    console.log("API 文件已更改，等待当前进程关闭后重启…");
+    await stopApi(current);
+    if (!closing && !failed) startApi();
   })();
   try {
     await restartPromise;
@@ -115,10 +110,10 @@ async function restart() {
 
 /** @param {string} _event @param {string | Buffer | null} filename */
 function onChange(_event, filename) {
-  if (closing) return;
+  // 替代进程会读取关闭期间的全部修改，这段时间无需再排一次重启。
+  if (closing || restartPromise) return;
   const path = String(filename ?? "");
   if (path.split(/[\\/]/u).some((part) => part === "node_modules" || part.startsWith("."))) return;
-  pending = true;
   clearTimeout(debounce);
   debounce = setTimeout(() => void restart(), 200);
 }

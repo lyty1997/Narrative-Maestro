@@ -94,6 +94,7 @@ GitHub：https://github.com/lyty1997
 | DB-07  | partial unique、重复普通索引、相同列/顺序/谓词、写放大                  | unique B-tree 已可服务相同读取；删除重复索引须新增前向 migration（不改已应用 migration），并用 catalog + `EXPLAIN` 锁定约束与查询路径，down 恢复旧索引。                 |
 | DB-08  | `llm_usage_events`、同事务 `now()`、UUIDv7、usage journal、flaky        | `now()` 在同一事务内固定，UUIDv7 同毫秒内不保证随机尾部单调；checkpoint / fixture 必须从 Repository 回读 `occurred_at, id` 稳定顺序，并以最后一条 journal 记录确定 `final_call_id`，不得使用插入顺序。 |
 | DB-09  | postgres.js、启动参数、测试迁移写入目标 | URL 路径与驱动实际连接的数据库可能不同。派生测试库连接时校验查询参数，并在写 DDL 的同一事务中核实实际库、角色、集群及运行标记。见[本机测试数据边界](../docs/cross-cutting/deployment-and-operations.md#本机统一服务与测试数据边界)。 |
+| DB-10 | RLS、`lower`、JSON 归属提示、查询计划 | 管理角色命中表达式索引不能证明业务角色可用同一索引。审核详情在普通租户角色下用真实形状请求运行 `EXPLAIN ANALYZE`，验证三个检索键及移除索引后的对照。 |
 
 ## 章节、Gitea 与跨存储
 

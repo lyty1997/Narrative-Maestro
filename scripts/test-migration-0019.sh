@@ -20,9 +20,11 @@ fi
 # shellcheck source=scripts/lib/env-file.sh
 . "$ROOT_DIR/scripts/lib/env-file.sh"
 ensure_private_env_file "$ROOT_DIR/.env" "$ROOT_DIR/.env.example"
-set -a
-. ./.env
-set +a
+if [[ "${NM_MIGRATION_TEST_MANAGED:-}" != 1 ]]; then
+  set -a
+  . ./.env
+  set +a
+fi
 
 TEST_DB=""
 TEST_ROOT=""
@@ -43,7 +45,7 @@ cleanup() {
   local status=$?
   trap - EXIT INT TERM HUP
   if [[ "$TEST_DB_CREATED" == true ]]; then
-    if ! compose_exec dropdb --if-exists --force -U "$POSTGRES_ADMIN" "$TEST_DB" >/dev/null 2>&1; then
+    if ! drop_migration_test_database "$TEST_DB" >/dev/null; then
       echo "✗ 无法清理本次测试库：$TEST_DB" >&2
       [[ "$status" -ne 0 ]] || status=1
     fi
@@ -101,27 +103,24 @@ ln -s "$ROOT_DIR/scripts" "$TEST_ROOT/scripts"
 ln -s "$ROOT_DIR/node_modules" "$TEST_ROOT/node_modules"
 cp "$COMPOSE_FILE" "$TEST_ROOT/deploy/docker-compose.dev.yml"
 
-# 只在私有 fixture 中改数据库名；不打印或拼接凭据到命令输出。
-NM_TEST_ROOT="$TEST_ROOT" NM_TEST_DB="$TEST_DB" node --input-type=module <<'NODE'
-import { readFileSync, writeFileSync } from "node:fs";
-const dir = process.env.NM_TEST_ROOT;
-const database = process.env.NM_TEST_DB;
-const source = process.env.DATABASE_URL;
-if (!dir || !database || !source) throw new Error("缺少测试管理连接");
-const url = new URL(source);
-url.pathname = `/${database}`;
-if (/[\r\n']/u.test(url.href)) throw new Error("测试连接串包含不支持的字符");
-let env = readFileSync(".env", "utf8");
-if (!/^POSTGRES_DB=.*$/mu.test(env) || !/^DATABASE_URL=.*$/mu.test(env))
-  throw new Error("测试环境缺少数据库配置");
-env = env.replace(/^POSTGRES_DB=.*$/mu, `POSTGRES_DB=${database}`);
-env = env.replace(/^DATABASE_URL=.*$/mu, `DATABASE_URL='${url.href}'`);
-writeFileSync(`${dir}/.env`, env, { mode: 0o600 });
-writeFileSync(`${dir}/.env.example`, env, { mode: 0o600 });
+# 只写本夹具使用的三个配置项；核验依据由创建者独立传给迁移进程。
+export NM_TEST_EXPECTED_DB="$TEST_DB" NM_TEST_EXPECTED_ADMIN="$POSTGRES_ADMIN" NM_TEST_EXPECTED_MARKER="$MIGRATION_TEST_MARKER"
+fixture_url="$(node --experimental-strip-types --input-type=module <<'NODE'
+import { parseTestDatabaseUrl } from "./scripts/lib/test-database-target.ts";
+const url = parseTestDatabaseUrl(process.env.DATABASE_URL ?? "", "DATABASE_URL");
+const db = process.env.NM_TEST_EXPECTED_DB;
+const base = process.env.NM_MIGRATION_TEST_MANAGED === "1" ? db : (process.env.POSTGRES_DB ?? "narrative_maestro");
+if (!db || decodeURIComponent(url.username) !== process.env.NM_TEST_EXPECTED_ADMIN ||
+    decodeURIComponent(url.pathname.slice(1)) !== base) throw new Error("测试管理连接身份不符");
+url.pathname = "/" + db;
+process.stdout.write(url.href);
 NODE
+)"
+(umask 077; printf 'POSTGRES_USER=%q\nPOSTGRES_DB=%q\nDATABASE_URL=%q\n' \
+  "$POSTGRES_ADMIN" "$TEST_DB" "$fixture_url" > "$TEST_ROOT/.env")
 
 echo "▶ 创建隔离旧版数据库并应用 0001–0013"
-compose_exec createdb -U "$POSTGRES_ADMIN" --template=template0 "$TEST_DB"
+create_migration_test_database "$TEST_DB"
 TEST_DB_CREATED=true
 link_migrations 1 13
 (cd "$TEST_ROOT" && bash scripts/db-migrate.sh) > "$TEST_ROOT/baseline.log" 2>&1

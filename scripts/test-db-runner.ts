@@ -15,9 +15,15 @@ import postgres from "postgres";
 import { checkReviewUpgrade } from "../packages/core/migrations/review-upgrade-preflight.ts";
 import { backfillAutoReviewWorkset } from "../packages/core/migrations/auto-review-workset-backfill.ts";
 import { signalGroup, waitForGroup } from "./lib/process-group.mjs";
-import { parseTestDatabaseUrl, runTestMigration, verifyTestAdmin } from "./lib/test-database-target.ts";
+import {
+  dropTestDatabase,
+  parseTestDatabaseUrl,
+  runTestMigration,
+  verifyTestAdmin
+} from "./lib/test-database-target.ts";
 import { assertTestDirectoryAvailable, cleanupTestDirectory } from "./lib/test-directories.mjs";
 import { mapMigrationRoles, testRoles } from "./lib/test-role-map.mjs";
+import { needsTestGitea, removeTestOrg } from "./lib/test-gitea.ts";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const script = fileURLToPath(import.meta.url);
@@ -195,44 +201,7 @@ async function createOrg(item: Resources): Promise<void> {
 }
 
 async function removeOrg(item: Resources): Promise<void> {
-  if (!item.withGitea || !gitea()) return;
-  const current = await giteaRequest(`/orgs/${item.org}`);
-  if (current.status === 404) return;
-  if (!current.ok) throw new Error(`核对测试 Gitea 组织失败：HTTP ${String(current.status)}`);
-  const body: unknown = await current.json();
-  if (
-    typeof body !== "object" ||
-    body === null ||
-    !("username" in body) ||
-    body.username !== item.org ||
-    !("description" in body) ||
-    body.description !== item.marker
-  )
-    throw new Error("测试 Gitea 组织归属不符，拒绝删除");
-  const removed = await giteaRequest(`/orgs/${item.org}`, "DELETE");
-  if (!removed.ok && removed.status !== 404)
-    throw new Error(`删除测试 Gitea 组织失败：HTTP ${String(removed.status)}`);
-  const verify = await giteaRequest(`/orgs/${item.org}`);
-  if (verify.status !== 404) throw new Error("测试 Gitea 组织删除后仍可见");
-}
-
-async function dropTestDatabase(
-  sql: postgres.Sql,
-  info: Target,
-  item: Resources,
-  name = item.database
-): Promise<void> {
-  if (![item.database, item.auxiliaryDatabase].includes(name))
-    throw new Error("测试数据库名称不属于本次运行");
-  const [database] = await sql<{ owner_oid: number; marker: string | null }[]>`
-    SELECT datdba::int AS owner_oid, shobj_description(oid, 'pg_database') AS marker
-    FROM pg_database WHERE datname = ${name}
-  `;
-  if (!database) return;
-  if (database.owner_oid !== info.ownerOid || (database.marker !== null && database.marker !== item.marker)) {
-    throw new Error("测试数据库归属不符，拒绝删除");
-  }
-  await sql.unsafe(`DROP DATABASE "${name}" WITH (FORCE)`);
+  if (item.withGitea && gitea()) await removeTestOrg(item.org, item.marker, giteaRequest);
 }
 
 async function cleanup(info: Target, item: Resources): Promise<void> {
@@ -251,8 +220,13 @@ async function cleanup(info: Target, item: Resources): Promise<void> {
   }
   try {
     await withMaintenanceConnection(info, async (sql) => {
-      await dropTestDatabase(sql, info, item);
-      await dropTestDatabase(sql, info, item, item.auxiliaryDatabase);
+      for (const name of [item.database, item.auxiliaryDatabase]) {
+        try {
+          await dropTestDatabase(sql, item.id, name, info.ownerOid);
+        } catch (error) {
+          errors.push(error);
+        }
+      }
       const found = await sql<{ rolname: string; marker: string | null }[]>`
       SELECT rolname, shobj_description(oid, 'pg_authid') AS marker FROM pg_roles
       WHERE rolname IN (${item.appRole}, ${item.systemRole})
@@ -420,7 +394,9 @@ async function worker(item: Resources, expectedCluster: string, args: readonly s
       NM_TEST_APP_ROLE: item.appRole,
       NM_TEST_SYSTEM_ROLE: item.systemRole,
       NM_TEST_CLUSTER_ID: info.clusterId,
-      ...(item.withGitea && gitea() ? { GITEA_ORG: item.org } : {})
+      NM_TEST_MAINTENANCE_DB: decodeURIComponent(info.url.pathname.slice(1)),
+      GITEA_ORG: item.org,
+      GITEA_ADMIN_TOKEN: item.withGitea ? (process.env["GITEA_ADMIN_TOKEN"] ?? "") : ""
     };
     const runtime = args[0] === "--runtime";
     const migration = args[0] === "--migration";
@@ -431,7 +407,9 @@ async function worker(item: Resources, expectedCluster: string, args: readonly s
       if (!version || !["0003", "0008", "0009", "0019", "runner"].includes(version) || args.length !== 2) {
         throw new Error("未知的受管迁移测试");
       }
-      await withMaintenanceConnection(info, (admin) => dropTestDatabase(admin, info, item));
+      await withMaintenanceConnection(info, (admin) =>
+        dropTestDatabase(admin, item.id, item.database, info.ownerOid)
+      );
       if (isStopping()) throw new Error("数据库测试已中止");
       env["NM_MIGRATION_TEST_MANAGED"] = "1";
       env["NM_ISOLATED_DB_TEST"] = "1";
@@ -446,8 +424,19 @@ async function worker(item: Resources, expectedCluster: string, args: readonly s
       cwd: root,
       env,
       shell: false,
-      stdio: "inherit"
+      stdio: runtime ? ["ignore", "inherit", "inherit", "ipc"] : "inherit"
     });
+    if (runtime) {
+      child.on("message", (message: unknown) => {
+        if (
+          typeof message === "object" &&
+          message !== null &&
+          "type" in message &&
+          message.type === "runtime-shutdown-timeout"
+        )
+          force();
+      });
+    }
     result = await new Promise<number>((resolvePromise) => {
       child?.once("error", (error) => {
         console.error("启动数据库测试失败：", error);
@@ -468,21 +457,29 @@ async function worker(item: Resources, expectedCluster: string, args: readonly s
         await new Promise<void>(() => undefined);
       }
     }
-    clearInterval(heartbeat);
-    clearTimeout(forceTimer);
-    await cleanup(info, item);
-    console.log(`数据库测试专属资源已回收：${item.database}`);
+    try {
+      await cleanup(info, item);
+      console.log(`数据库测试专属资源已回收：${item.database}`);
+      if (isStopping()) result = 1;
+      if (process.connected)
+        await new Promise<void>((done) => {
+          process.send?.({ type: "finished", result }, () => {
+            done();
+          });
+        });
+    } finally {
+      clearInterval(heartbeat);
+      clearTimeout(forceTimer);
+      process.removeListener("disconnect", stop);
+      if (process.connected) process.disconnect?.();
+    }
   }
-  if (isStopping()) result = 1;
-  process.send?.({ type: "finished", result }, () => undefined);
-  process.removeListener("disconnect", stop);
-  if (process.connected) process.disconnect?.();
   process.exitCode = result;
 }
 
 async function controller(args: readonly string[]): Promise<void> {
   const info = await target(databaseUrl());
-  const item = resources(randomBytes(12).toString("hex"), args[0] !== "--migration");
+  const item = resources(randomBytes(12).toString("hex"), needsTestGitea(args));
   await assertAvailable(info, item);
   const originalParent = process.ppid;
   const child = spawn(

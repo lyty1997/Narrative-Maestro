@@ -18,16 +18,8 @@ set -a
 . ./.env
 set +a
 
-# 灌 SQL（迁移 DDL / 事务）：ON_ERROR_STOP=1 使任何语句出错即中止 → 外层事务未达 COMMIT，连接断开时隐式回滚。
-run_sql() {
-  docker compose --env-file .env -f deploy/docker-compose.dev.yml exec -T postgres \
-    psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-narrative}" -d "${POSTGRES_DB:-narrative_maestro}"
-}
-# 查询（-tAX：仅数据行 / 不对齐 / 不读 psqlrc）：读账本已应用版本，每行一个 version。
-query_sql() {
-  docker compose --env-file .env -f deploy/docker-compose.dev.yml exec -T postgres \
-    psql -tAX -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-narrative}" -d "${POSTGRES_DB:-narrative_maestro}"
-}
+# shellcheck source=scripts/lib/migration-psql.sh
+. "$ROOT_DIR/scripts/lib/migration-psql.sh"
 
 # 迁移账本（#36）。刻意放独立 schema nm_meta 而非 public：
 #   0001 里的 `GRANT ... ON ALL TABLES IN SCHEMA public TO system_role` 与 `ALTER DEFAULT PRIVILEGES

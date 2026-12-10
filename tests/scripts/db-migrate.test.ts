@@ -39,6 +39,7 @@ function makeFixture(options: FixtureOptions) {
   const migratePath = path.join(scriptsDir, "db-migrate.sh");
   cpSync(SOURCE_SCRIPT, migratePath);
   cpSync(SOURCE_ENV_HELPER, path.join(scriptsLibDir, "env-file.sh"));
+  cpSync("scripts/lib/migration-psql.sh", path.join(scriptsLibDir, "migration-psql.sh"));
   writeFileSync(path.join(root, ".env.example"), "POSTGRES_USER=narrative\nPOSTGRES_DB=fixture\n");
   writeFileSync(path.join(migrationsDir, "0001_fixture.sql"), "CREATE TABLE fixture_marker(id integer);\n");
   writeFileSync(path.join(migrationsDir, "0001_fixture.down.sql"), "DROP TABLE IF EXISTS fixture_marker;\n");

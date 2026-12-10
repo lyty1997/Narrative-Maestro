@@ -52,7 +52,11 @@ import type {
 } from "./chapter-stream-lease.ts";
 import type { AssembledContext, ContextOrchestrator } from "./context-orchestrator.ts";
 import { assertWriterRequiredBudget, BudgetExceededError } from "./context-orchestrator.ts";
-import { appendAutoReviewRequest, wakeAutoReviewAfterCommit } from "./auto-review-trigger.ts";
+import {
+  appendAutoReviewRequest,
+  reviewSubmissionStream,
+  wakeAutoReviewAfterCommit
+} from "./auto-review-trigger.ts";
 import type { AutoReviewWakeSink } from "./auto-review-trigger.ts";
 import { sha256Hex } from "./content-hash.ts";
 import type { ContentSafetyService } from "./content-safety-service.ts";
@@ -1629,6 +1633,7 @@ export function createWriterGenerationService(
       traceId: requestContext.traceId
     });
     const generated = await tx.eventStore.append({
+      streamId: await reviewSubmissionStream(tx, done),
       tenantId: ctx.tenantId,
       projectId: effect.projectId,
       kind: "chapter.generated",
@@ -1676,7 +1681,7 @@ export function createWriterGenerationService(
       chapter: reviewing,
       source: "writer_generated",
       basis: effect.reviewBasis,
-      causeEventId: generated.eventId
+      cause: generated
     });
     onRequest(autoRequest.eventId);
 

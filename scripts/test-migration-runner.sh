@@ -16,10 +16,11 @@ fi
 . "$ROOT_DIR/scripts/lib/env-file.sh"
 ensure_private_env_file "$ROOT_DIR/.env" "$ROOT_DIR/.env.example"
 
-set -a
-# shellcheck disable=SC1091
-. ./.env
-set +a
+if [[ "${NM_MIGRATION_TEST_MANAGED:-}" != 1 ]]; then
+  set -a
+  . ./.env
+  set +a
+fi
 
 COMPOSE_FILE="deploy/docker-compose.dev.yml"
 POSTGRES_ADMIN="${POSTGRES_USER:-narrative}"
@@ -43,11 +44,6 @@ psql_db() {
   compose_exec psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_ADMIN" -d "$database" "$@"
 }
 
-drop_test_db() {
-  local database="$1"
-  compose_exec dropdb --if-exists --force -U "$POSTGRES_ADMIN" "$database"
-}
-
 cleanup() {
   local status=$?
   trap - EXIT INT TERM HUP
@@ -58,8 +54,8 @@ cleanup() {
       wait "$writer" 2>/dev/null || true
     fi
   done
-  if [[ "$ROUNDTRIP_CREATED" == true ]] && ! drop_test_db "$ROUNDTRIP_DB" >/dev/null; then status=1; fi
-  if [[ "$BROKEN_CREATED" == true ]] && ! drop_test_db "$BROKEN_DB" >/dev/null; then status=1; fi
+  if [[ "$ROUNDTRIP_CREATED" == true ]] && ! drop_migration_test_database "$ROUNDTRIP_DB" >/dev/null; then status=1; fi
+  if [[ "$BROKEN_CREATED" == true ]] && ! drop_migration_test_database "$BROKEN_DB" >/dev/null; then status=1; fi
   if [[ "$FIXTURE_CREATED" == true ]] && ! remove_owned_migration_directory "$FIXTURE_ROOT" "$MIGRATION_TEST_MARKER"; then status=1; fi
   exit "$status"
 }
@@ -108,10 +104,12 @@ prepare_fixture() {
     "$fixture/deploy" \
     "$fixture/packages/core/migrations"
   cp scripts/db-migrate.sh scripts/db-rollback.sh "$fixture/scripts/"
-  cp scripts/lib/env-file.sh "$fixture/scripts/lib/"
+  cp scripts/lib/{env-file,migration-psql}.sh "$fixture/scripts/lib/"
   cp deploy/docker-compose.dev.yml "$fixture/deploy/"
   printf 'POSTGRES_USER=%s\nPOSTGRES_DB=%s\n' "$POSTGRES_ADMIN" "$database" > "$fixture/.env.example"
   cp "$fixture/.env.example" "$fixture/.env"
+  printf 'NM_TEST_EXPECTED_DB=%q\nNM_TEST_EXPECTED_ADMIN=%q\nNM_TEST_EXPECTED_MARKER=%q\n' \
+    "$database" "$POSTGRES_ADMIN" "$MIGRATION_TEST_MARKER" >> "$fixture/.env"
   chmod 0600 "$fixture/.env"
 
   cat > "$fixture/packages/core/migrations/0001_fixture.sql" <<'SQL'
@@ -125,14 +123,31 @@ SQL
 }
 
 echo "▶ 创建隔离 runner 测试库"
-compose_exec createdb -U "$POSTGRES_ADMIN" --template=template0 "$ROUNDTRIP_DB"
+create_migration_test_database "$ROUNDTRIP_DB"
 ROUNDTRIP_CREATED=true
-psql_db "$ROUNDTRIP_DB" -c "COMMENT ON DATABASE \"$ROUNDTRIP_DB\" IS '$MIGRATION_TEST_MARKER'"
-compose_exec createdb -U "$POSTGRES_ADMIN" --template=template0 "$BROKEN_DB"
+create_migration_test_database "$BROKEN_DB"
 BROKEN_CREATED=true
-psql_db "$BROKEN_DB" -c "COMMENT ON DATABASE \"$BROKEN_DB\" IS '$MIGRATION_TEST_MARKER'"
 prepare_fixture "$ROUNDTRIP_FIXTURE" "$ROUNDTRIP_DB"
 prepare_fixture "$BROKEN_FIXTURE" "$BROKEN_DB"
+
+if refusal="$(MIGRATION_TEST_MARKER="another-run" drop_migration_test_database "$BROKEN_DB" 2>&1)"; then
+  echo "✗ 清理接受了其他运行的归属标记" >&2
+  exit 1
+fi
+assert_contains "$refusal" "ownership mismatch" "同一管理员的异属数据库拒绝删除"
+
+echo "▶ 将配置指向另一个专属库，验证 migrate/rollback 在建账本前均拒绝写入"
+cp "$ROUNDTRIP_FIXTURE/.env" "$ROUNDTRIP_FIXTURE/expected.env"
+printf 'POSTGRES_DB=%q\n' "$BROKEN_DB" >> "$ROUNDTRIP_FIXTURE/.env"
+for command in db-migrate db-rollback; do
+  if output="$(cd "$ROUNDTRIP_FIXTURE" && bash "scripts/$command.sh" 2>&1)"; then
+    echo "✗ $command 接受了错误的实际目标库" >&2
+    exit 1
+  fi
+  assert_contains "$output" "migration test database identity mismatch" "$command 写入前核验"
+done
+mv "$ROUNDTRIP_FIXTURE/expected.env" "$ROUNDTRIP_FIXTURE/.env"
+assert_equals "$(psql_db "$BROKEN_DB" -tAX -c "SELECT to_regnamespace('nm_meta') IS NULL")" "t" "错误目标库没有账本"
 
 echo "▶ 验证空账本首次 migrate、重复 migrate 与完整 rollback"
 first_output="$(cd "$ROUNDTRIP_FIXTURE" && bash scripts/db-migrate.sh)"
@@ -167,6 +182,7 @@ for down in \
   packages/core/migrations/0013_rule_json_replay_boundary.down.sql \
   packages/core/migrations/0014_review_report_basis.down.sql \
   packages/core/migrations/0018_auto_review_workset.down.sql \
+  packages/core/migrations/0020_review_request_streams.down.sql \
   packages/core/migrations/0019_legacy_review_unresolved.down.sql; do
   psql_db "$ROUNDTRIP_DB" --single-transaction --file=- < "$down"
 done

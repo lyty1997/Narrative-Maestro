@@ -25,6 +25,7 @@ import type {
 } from "../eventstore-repository.ts";
 import { requireRow, toEventStoreRecord } from "./mappers.ts";
 import { reconcileAutoReviewWorkset } from "./auto-review-workset.ts";
+import { eventRecordFields } from "./auto-review-event-fields.ts";
 
 export class PgEventStoreRepository implements EventStoreRepository {
   constructor(private readonly tx: DbTransaction) {}
@@ -58,7 +59,7 @@ export class PgEventStoreRepository implements EventStoreRepository {
         gitRef: event.gitRef ?? null,
         traceId: event.traceId ?? null
       })
-      .returning();
+      .returning(eventRecordFields);
     const record = toEventStoreRecord(requireRow(rows, "eventStore.append"));
     if (
       event.causeEventId !== undefined &&
@@ -87,7 +88,7 @@ export class PgEventStoreRepository implements EventStoreRepository {
     if (filter.traceId !== undefined) conds.push(eq(eventStore.traceId, filter.traceId));
 
     const rows = await this.tx
-      .select()
+      .select(eventRecordFields)
       .from(eventStore)
       .where(conds.length > 0 ? and(...conds) : undefined)
       // 定序键含 stream_revision：同事务连续 append 的多条同 stream 事件共享同一 created_at
@@ -99,13 +100,17 @@ export class PgEventStoreRepository implements EventStoreRepository {
   }
 
   async findAutoReviewEventById(eventId: string): Promise<AutoReviewEventRecord | null> {
-    const rows = await this.tx.select().from(eventStore).where(eq(eventStore.eventId, eventId)).limit(1);
+    const rows = await this.tx
+      .select(eventRecordFields)
+      .from(eventStore)
+      .where(eq(eventStore.eventId, eventId))
+      .limit(1);
     return rows[0] ?? null;
   }
 
   async listAutoReviewSettlements(requestId: string): Promise<readonly AutoReviewEventRecord[]> {
     return this.tx
-      .select()
+      .select(eventRecordFields)
       .from(eventStore)
       .where(
         and(

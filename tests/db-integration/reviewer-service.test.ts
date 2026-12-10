@@ -7,6 +7,12 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { readFileSync } from "node:fs";
+import { drizzle } from "drizzle-orm/postgres-js";
+import { sql } from "drizzle-orm";
+import * as schema from "../../packages/core/src/db/schema.ts";
+import { PgAutoReviewProjectionRepository } from "../../packages/core/src/repositories/pg/auto-review-projection-repository.ts";
+import { roles } from "./test-roles.ts";
 import { Hono } from "hono";
 
 import {
@@ -791,7 +797,12 @@ async function evidence(seed: Readonly<ReviewerSeed>, taskId: UUIDv7, traceId?: 
   }));
 }
 
-function reviewHttpApp(seed: ReviewerSeed, outsider: ReviewerSeed, harness: ReviewerHarness) {
+function reviewHttpApp(
+  seed: ReviewerSeed,
+  outsider: ReviewerSeed,
+  harness: ReviewerHarness,
+  chapters = createDecisionService()
+) {
   const unexpected = (): Promise<never> => Promise.reject(new Error("未预期调用"));
   const app = new Hono<AppEnv>();
   app.use("*", async (c, next) => {
@@ -803,7 +814,7 @@ function reviewHttpApp(seed: ReviewerSeed, outsider: ReviewerSeed, harness: Revi
   app.route(
     "/chapters",
     createChapterRoutes({
-      chapterService: createDecisionService(),
+      chapterService: chapters,
       reviewerService: harness.service,
       writerGenerationService: { startGeneration: unexpected, close: () => Promise.resolve() },
       projectService: {
@@ -822,6 +833,192 @@ function reviewHttpApp(seed: ReviewerSeed, outsider: ReviewerSeed, harness: Revi
 }
 
 describe("ReviewerService textual 真 PG 纵切", () => {
+  it.each([
+    ["publish", false],
+    ["publish", true],
+    ["revert", false],
+    ["revert", true]
+  ] as const)("历史审核成功后 %s 再次送审，复用版本=%s", async (mode, reused) => {
+    const seed = await seedReviewer("uppercase_ids");
+    const harness = createHarness();
+    const { ctx, chapterId, gitRef, projectId } = seed;
+    const chapters = createDecisionService({
+      getFile: (_repo, _path, ref) =>
+        Promise.resolve({ content: CURRENT_BODY, lastCommitSha: ref, blobSha: "b".repeat(40) }),
+      commitFile: () =>
+        Promise.resolve({
+          sha: reused ? gitRef : "c".repeat(40),
+          reused,
+          previousContentLength: CURRENT_BODY.length
+        })
+    });
+    const app = reviewHttpApp(seed, seed, harness, chapters);
+    try {
+      await harness.service.review(
+        ctx,
+        requestContext(),
+        command(seed),
+        commandContext(seed.autoReviewRequestId)
+      );
+      const detail = await chapters.getChapterDetail(ctx, chapterId);
+      expect(detail.chapter.status).toBe("USER_REVIEW");
+      await withTenantTransaction(ctx, (db) =>
+        db.chapterVersions.insertVersion({
+          id: createUuidV7(),
+          tenantId: ctx.tenantId,
+          projectId,
+          chapterId,
+          gitRef,
+          source: "author",
+          createdByUserId: ctx.userId
+        })
+      );
+      await chapters.saveDraft(ctx, {
+        chapterId,
+        expectedDraftRevision: detail.chapter.draftRevision,
+        draftContentTemp: CURRENT_BODY,
+        draftSessionId: createUuidV7()
+      });
+      const before = await chapters.getChapterDetail(ctx, chapterId);
+      const response = await app.request(`/chapters/${chapterId}/${mode}`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "idempotency-key": `chapter.${mode}:${createUuidV7()}`
+        },
+        body: JSON.stringify({
+          chapter_revision: before.chapter.revision,
+          commit_message: "再次提交",
+          submit_for_review: true,
+          review_rule_id: seed.ruleId,
+          review_rule_revision: 1,
+          ...(mode === "publish"
+            ? { draft_revision: before.chapter.draftRevision, base_git_ref: gitRef }
+            : { target_sha: gitRef })
+        })
+      });
+      expect(response.status).toBe(201);
+      const read = await app.request(`/chapters/${chapterId}`);
+      expect(read.status).toBe(200);
+      expect(await read.json()).toMatchObject({
+        data: { status: "REVIEWING", auto_review: { status: "queued" } }
+      });
+      const stream = `CHAPTER:${chapterId.toUpperCase()}`;
+      const rows =
+        await client.system`SELECT r.stream_id, c.stream_id AS cause_stream, c.kind FROM event_store r
+          JOIN event_store c ON c.event_id=r.cause_event_id WHERE r.project_id=${projectId} AND r.kind='review.auto_requested' AND r.event_id<>${seed.autoReviewRequestId}`;
+      expect(rows).toMatchObject([
+        {
+          stream_id: stream,
+          cause_stream: stream,
+          kind: reused
+            ? "chapter.review_resubmitted"
+            : mode === "publish"
+              ? "chapter.published"
+              : "chapter.reverted"
+        }
+      ]);
+    } finally {
+      await harness.service.close();
+    }
+  });
+  it("0020 将旧版 0018 已移出的跨流报告重新登记，在 USER_REVIEW 仍可诊断", async () => {
+    const seed = await seedReviewer("uppercase");
+    const harness = createHarness();
+    const admin = postgres(process.env["DATABASE_URL"] ?? "", { max: 1, onnotice: () => undefined });
+    try {
+      await harness.service.review(
+        seed.ctx,
+        requestContext(),
+        command(seed),
+        commandContext(seed.autoReviewRequestId)
+      );
+      expect((await createDecisionService().getChapterDetail(seed.ctx, seed.chapterId)).chapter.status).toBe(
+        "USER_REVIEW"
+      );
+      // 在本次测试库还原旧写方写入另一物理流、0018 已将请求排除的升级前快照。
+      await admin.begin(async (tx) => {
+        await tx
+          .unsafe(readFileSync("packages/core/migrations/0020_review_request_streams.down.sql", "utf8"))
+          .simple();
+        await tx`set local session_replication_role = replica`;
+        await tx`update event_store set stream_id=lower(stream_id), stream_revision=stream_revision+100
+          where cause_event_id=${seed.autoReviewRequestId} and kind='review.report_created'`;
+      });
+      const scan = () =>
+        withSystemTransaction((db) =>
+          db.autoReviewScan.findUnsettledAutoReviewRequest(seed.autoReviewRequestId)
+        );
+      expect(await scan()).toBeNull();
+      await admin.begin((tx) =>
+        tx.unsafe(readFileSync("packages/core/migrations/0020_review_request_streams.sql", "utf8")).simple()
+      );
+      expect(await scan()).toMatchObject({
+        kind: "invalid",
+        item: { requestId: seed.autoReviewRequestId, reason: "invalid_settlement" }
+      });
+    } finally {
+      await admin.end();
+      await harness.service.close();
+    }
+  });
+
+  it("同租户八千条请求下按三项章节归属索引读取详情", async () => {
+    const seed = await seedReviewer();
+    let query = "";
+    let params: string[] = [];
+    const orm = drizzle(client.app, {
+      schema,
+      logger: {
+        logQuery(statement, values) {
+          if (statement.includes("distinct on")) {
+            query = statement;
+            params = values.map(String);
+          }
+        }
+      }
+    });
+    await orm.transaction(async (tx) => {
+      await tx.execute(sql`select set_config('app.tenant_id',${seed.ctx.tenantId},true)`);
+      await new PgAutoReviewProjectionRepository(tx).findLatestRequest({
+        tenantId: seed.ctx.tenantId,
+        projectId: seed.projectId,
+        id: seed.chapterId
+      });
+    });
+    expect(query).toContain("distinct on");
+    const admin = postgres(process.env["DATABASE_URL"] ?? "", { max: 1, onnotice: () => undefined });
+    const rollback = new Error("结束查询计划夹具");
+    try {
+      await expect(
+        admin.begin(async (tx) => {
+          await tx`insert into event_store(event_id,tenant_id,project_id,stream_id,stream_revision,kind,actor_type,entity_ref,payload,cause_event_id,git_ref)
+          select gen_random_uuid(),r.tenant_id,r.project_id,'chapter:'||c.id,1,r.kind,r.actor_type,
+            jsonb_set(r.entity_ref,'{id}',to_jsonb(c.id)),jsonb_set(r.payload,'{chapter_id}',to_jsonb(c.id)),r.cause_event_id,r.git_ref
+          from event_store r cross join (select gen_random_uuid() as id from generate_series(1,8000)) c where r.event_id=${seed.autoReviewRequestId}`;
+          await tx`analyze event_store`;
+          async function plan() {
+            await tx`set local role ${tx(roles.app)}`;
+            await tx`select set_config('app.tenant_id',${seed.ctx.tenantId},true)`;
+            const rows = await tx.unsafe(`EXPLAIN (ANALYZE, BUFFERS, COSTS OFF) ${query}`, params);
+            return rows.map((row) => String(row["QUERY PLAN"])).join("\n");
+          }
+          const indexed = await plan();
+          expect(indexed).toContain("event_store_review_stream_idx");
+          expect(indexed).toContain("event_store_review_entity_idx");
+          expect(indexed).toContain("event_store_review_payload_idx");
+          expect(indexed).not.toMatch(/Rows Removed by Filter: [1-9]\d{3}/u);
+          await tx`reset role`;
+          await tx`DROP INDEX event_store_review_stream_idx, event_store_review_entity_idx, event_store_review_payload_idx`;
+          expect(await plan()).toMatch(/Rows Removed by Filter: [1-9]\d{3}/u);
+          throw rollback;
+        })
+      ).rejects.toBe(rollback);
+    } finally {
+      await admin.end();
+    }
+  });
+
   it.each([
     ["report", "canonical"],
     ["failure", "canonical"],

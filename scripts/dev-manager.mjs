@@ -25,8 +25,8 @@ function send(message) {
   }
 }
 
-/** @param {DevMode} mode */
-function commands(mode) {
+/** @param {DevMode} mode @param {string[]} webArgs */
+function commands(mode, webArgs) {
   const result = [];
   if (mode === "both" || mode === "api") {
     result.push({
@@ -41,7 +41,7 @@ function commands(mode) {
     result.push({
       name: "Web",
       command: process.execPath,
-      args: [join(root, "apps/web/node_modules/next/dist/bin/next"), "dev", "-p", "3000"],
+      args: [join(root, "apps/web/node_modules/next/dist/bin/next"), "dev", ...webArgs],
       cwd: join(root, "apps/web"),
       env: managedNextEnvironment(process.env)
     });
@@ -49,8 +49,8 @@ function commands(mode) {
   return result;
 }
 
-/** @param {DevMode} mode */
-async function worker(mode) {
+/** @param {DevMode} mode @param {string[]} webArgs */
+async function worker(mode, webArgs) {
   if (!process.connected) throw new Error("开发监督者缺少启动器连接");
   /** @type {import("node:child_process").ChildProcess[]} */
   const children = [];
@@ -119,7 +119,7 @@ async function worker(mode) {
     if (Date.now() - lastHeartbeat > heartbeatTimeoutMs) void stop("启动器失联", true);
   }, heartbeatMs);
 
-  for (const spec of commands(mode)) {
+  for (const spec of commands(mode, webArgs)) {
     const child = spawn(spec.command, spec.args, {
       cwd: spec.cwd,
       env: spec.env,
@@ -151,12 +151,12 @@ async function worker(mode) {
   process.exitCode = failed ? 1 : 0;
 }
 
-/** @param {DevMode} mode @param {number} wrapperPid @param {number} originalParentPid */
-async function controller(mode, wrapperPid, originalParentPid) {
+/** @param {DevMode} mode @param {number} wrapperPid @param {number} originalParentPid @param {string[]} webArgs */
+async function controller(mode, wrapperPid, originalParentPid, webArgs) {
   if ((await parentOf(wrapperPid)) !== originalParentPid || process.ppid !== wrapperPid) {
     throw new Error("无法确认开发启动器的父子关系");
   }
-  const child = spawn(process.execPath, [script, "--worker", mode], {
+  const child = spawn(process.execPath, [script, "--worker", mode, ...webArgs], {
     cwd: root,
     detached: true,
     shell: false,
@@ -279,11 +279,12 @@ async function controller(mode, wrapperPid, originalParentPid) {
   process.exitCode = failed ? 1 : 0;
 }
 
-const [operation, mode, wrapper, parent] = process.argv.slice(2);
+const [operation, mode, ...args] = process.argv.slice(2);
 if (mode !== "both" && mode !== "api" && mode !== "web") throw new Error("不支持的开发模式");
 if (operation === "--worker") {
-  await worker(mode);
+  await worker(mode, args);
 } else if (operation === "--controller") {
+  const [wrapper, parent, ...webArgs] = args;
   const wrapperPid = Number(wrapper);
   const parentPid = Number(parent);
   if (
@@ -294,7 +295,9 @@ if (operation === "--worker") {
   ) {
     throw new Error("启动器 PID 无效");
   }
-  await controller(mode, wrapperPid, parentPid);
+  // 保留项目默认端口。显式端口（含短参数连写）完整交给 Next CLI。
+  const hasPort = webArgs.some((arg) => arg === "--port" || arg.startsWith("--port=") || /^-p/u.test(arg));
+  await controller(mode, wrapperPid, parentPid, hasPort ? webArgs : ["-p", "3000", ...webArgs]);
 } else {
   throw new Error("不支持的开发管理命令");
 }

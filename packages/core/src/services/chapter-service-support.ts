@@ -79,6 +79,7 @@ export async function applySubmitForReview(args: {
   readonly requestContext: RequestContext;
   readonly chapter: ChapterRecord;
   readonly submitForReview: boolean;
+  readonly streamId: string;
   readonly projectId: ProjectId;
 }): Promise<ChapterRecord> {
   const { tx, ctx, requestContext, chapter, submitForReview, projectId } = args;
@@ -105,6 +106,7 @@ export async function applySubmitForReview(args: {
     tenantId: ctx.tenantId,
     projectId,
     kind: "chapter.status_changed",
+    streamId: args.streamId,
     actorType: "user",
     actorId: ctx.userId,
     entityRef: { kind: "chapter", id: chapter.id },

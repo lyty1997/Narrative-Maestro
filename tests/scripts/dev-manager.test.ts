@@ -9,6 +9,7 @@ import { describe, expect, it } from "vitest";
 describe.skipIf(process.platform !== "linux")("开发进程生命周期", () => {
   it.each([
     "tty",
+    "background",
     "pnpm_term",
     "controller_kill",
     "worker_kill",
@@ -18,7 +19,10 @@ describe.skipIf(process.platform !== "linux")("开发进程生命周期", () => 
     "timeout",
     "api_only",
     "web_only",
-    "close_failure"
+    "close_failure",
+    "runtime_timeout",
+    "runtime_signal",
+    "runtime_ok"
   ])(
     "%s 后等待真实子进程退出",
     (mode) => {

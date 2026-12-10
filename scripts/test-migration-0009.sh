@@ -16,10 +16,11 @@ fi
 . "$ROOT_DIR/scripts/lib/env-file.sh"
 ensure_private_env_file "$ROOT_DIR/.env" "$ROOT_DIR/.env.example"
 
-set -a
-# shellcheck disable=SC1091
-. ./.env
-set +a
+if [[ "${NM_MIGRATION_TEST_MANAGED:-}" != 1 ]]; then
+  set -a
+  . ./.env
+  set +a
+fi
 
 COMPOSE_FILE="deploy/docker-compose.dev.yml"
 POSTGRES_ADMIN="${POSTGRES_USER:-narrative}"
@@ -41,7 +42,7 @@ psql_db() {
 cleanup() {
   local status=$?
   trap - EXIT INT TERM HUP
-  if [[ "$TEST_DB_CREATED" == true ]] && ! compose_exec dropdb --if-exists --force -U "$POSTGRES_ADMIN" "$TEST_DB" >/dev/null; then
+  if [[ "$TEST_DB_CREATED" == true ]] && ! drop_migration_test_database "$TEST_DB" >/dev/null; then
     echo "✗ 无法清理本次测试库：$TEST_DB" >&2
     status=1
   fi
@@ -67,7 +68,7 @@ MIGRATION_ROLES_READY=true
 TEST_DB="$(migration_test_database 0009)"
 
 echo "▶ 创建隔离迁移测试库：$TEST_DB"
-compose_exec createdb -U "$POSTGRES_ADMIN" --template=template0 "$TEST_DB"
+create_migration_test_database "$TEST_DB"
 TEST_DB_CREATED=true
 
 echo "▶ 构造 0008 schema"

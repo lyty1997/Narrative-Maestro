@@ -5,7 +5,7 @@
  */
 import postgres from "postgres";
 import { expect, it, vi } from "vitest";
-import { runTestMigration } from "../../scripts/lib/test-database-target.ts";
+import { dropTestDatabase, runTestMigration } from "../../scripts/lib/test-database-target.ts";
 
 it("实际库、角色、集群及归属逐项核对；任一不匹配时首条 DDL 都不执行", async () => {
   const source = process.env["DATABASE_URL"];
@@ -37,6 +37,23 @@ it("实际库、角色、集群及归属逐项核对；任一不匹配时首条 
     if (actual.marker !== null) {
       await runTestMigration(sql, expected, ddl);
       expect(ddl).toHaveBeenCalledOnce();
+      const id = /^nm_test_([a-f0-9]{24})$/u.exec(actual.database)?.[1];
+      if (!id) throw new Error("临时库名缺少运行标识");
+      // 在事务里暂时改变标记；即便回归误发 DROP，PostgreSQL 也不能删除当前连接的库。
+      const rollback = new Error("回滚测试库标记");
+      await expect(
+        sql.begin(async (tx) => {
+          const [owner] =
+            await tx`select datdba::int as oid from pg_database where datname=current_database()`;
+          for (const comment of ["NULL", "'other-test-run'"]) {
+            await tx.unsafe(`COMMENT ON DATABASE "${actual.database}" IS ${comment}`);
+            await expect(dropTestDatabase(tx, id, actual.database, Number(owner?.["oid"]))).rejects.toThrow(
+              "归属不符"
+            );
+          }
+          throw rollback;
+        })
+      ).rejects.toBe(rollback);
     }
     expect(await sql`SELECT to_regclass('pg_temp.nm_target_probe')::text AS probe`).toEqual([
       { probe: null }

@@ -12,17 +12,18 @@ import type { ChapterRecord, IdempotencyRecord } from "../../domain/records.ts";
 import type { AutoReviewProjectionRepository } from "../auto-review-projection-repository.ts";
 import type { AutoReviewEventRecord } from "../eventstore-repository.ts";
 import { toIdempotencyRecord } from "./mappers.ts";
+import { eventRecordFields } from "./auto-review-event-fields.ts";
 
 function chapterRequests(tenantId: string, projectId: string, chapterId: string) {
   const id = chapterId.toLowerCase();
   return and(
     eq(eventStore.tenantId, tenantId),
-    eq(eventStore.kind, "review.auto_requested"),
+    sql`${eventStore.kind} = 'review.auto_requested'`,
     or(
-      sql`lower(${eventStore.streamId}) = ${`chapter:${id}`}`,
+      eq(eventStore.reviewStreamKey, `chapter:${id}`),
       and(
         eq(eventStore.projectId, projectId),
-        sql`${id} IN (lower(${eventStore.entityRef}->>'id'), lower(${eventStore.payload}->>'chapter_id'))`
+        or(eq(eventStore.reviewEntityKey, id), eq(eventStore.reviewPayloadKey, id))
       )
     )
   );
@@ -36,7 +37,7 @@ export class PgAutoReviewProjectionRepository implements AutoReviewProjectionRep
   ): Promise<AutoReviewEventRecord | "ambiguous" | null> {
     // 不同物理流的 revision 不可比较；每条流先取最新请求，多个流必须 fail closed。
     const rows = await this.tx
-      .selectDistinctOn([eventStore.projectId, eventStore.streamId])
+      .selectDistinctOn([eventStore.projectId, eventStore.streamId], eventRecordFields)
       .from(eventStore)
       .where(chapterRequests(chapter.tenantId, chapter.projectId, chapter.id))
       .orderBy(eventStore.projectId, eventStore.streamId, desc(eventStore.streamRevision))

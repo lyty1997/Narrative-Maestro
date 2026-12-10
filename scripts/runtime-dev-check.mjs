@@ -42,6 +42,8 @@ function freePort() {
 const children = [];
 let stopping = false;
 let failed = false;
+/** @type {NodeJS.Timeout | undefined} */
+let stopTimer;
 /** @param {string} name @param {string[]} args @param {string} cwd @param {NodeJS.ProcessEnv} env */
 function start(name, args, cwd, env) {
   const child = spawn(process.execPath, args, { cwd, env, shell: false, stdio: "inherit" });
@@ -52,8 +54,12 @@ function start(name, args, cwd, env) {
       failed = true;
     });
     child.once("close", (code, signal) => {
-      if (!stopping || (code !== null && code !== 0)) failed = true;
-      resolvePromise(signal === null ? (code ?? 1) : 1);
+      const ok = stopping && (code === 0 || (child.killed && signal === "SIGTERM"));
+      if (!ok) {
+        failed = true;
+        console.error(`${name} 异常退出（code=${String(code)} signal=${String(signal)}）。`);
+      }
+      resolvePromise(ok ? 0 : 1);
     });
   });
   children.push({ child, closed });
@@ -61,6 +67,13 @@ function start(name, args, cwd, env) {
 function stop() {
   if (stopping) return;
   stopping = true;
+  stopTimer = setTimeout(() => {
+    failed = true;
+    console.error("运行时服务关闭超时，通知监督者回收进程组。");
+    if (process.connected) process.send?.({ type: "runtime-shutdown-timeout" }, () => undefined);
+    for (const { child } of children)
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  }, 50_000);
   for (const { child } of children)
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
 }
@@ -128,7 +141,9 @@ try {
   failed = true;
 } finally {
   stop();
-  await Promise.all(children.map(({ closed }) => closed));
+  const statuses = await Promise.all(children.map(({ closed }) => closed));
+  clearTimeout(stopTimer);
+  if (statuses.some((code) => code !== 0)) failed = true;
   await cleanupTestDirectory(output, ownerMarker);
 }
 process.exitCode = failed ? 1 : 0;

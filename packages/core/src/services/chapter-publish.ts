@@ -226,11 +226,12 @@ export async function publishChapter(
     },
     versionSource: "author", // source=author（用户 publish）
     // step3 append chapter.published。
-    appendEvent: (tx, effect, chapterId) =>
+    appendEvent: (tx, effect, chapterId, streamId) =>
       tx.eventStore.append({
         tenantId: ctx.tenantId,
         projectId: effect.projectId,
         kind: "chapter.published",
+        ...(streamId === undefined ? {} : { streamId }),
         actorType: "user",
         actorId: ctx.userId,
         entityRef: { kind: "chapter", id: chapterId },

@@ -187,6 +187,9 @@ volumes: { pgdata: {}, gitea: {}, caddy_data: {}, caddy_config: {} }
   API 关闭预算为 45 秒，监听器最多等待 47 秒，监督者在约 50 秒仍未收敛时报告错误并强制终止进程组。
 - 后台 SIGTERM、终端断开、启动器或监督者异常退出时，存活的一侧会通知并回收本次进程组；重复信号不跳过正在进行的关闭。
   `pnpm test:runtime` 的真实 API/Web 由数据库测试监督者在自己的进程组内启动和等待。
+  运行时探测结束后最多等待服务关闭 50 秒。超时会通知进程组所有者强退，意外信号和强退均使检查失败。
+- 连续保存在旧 API 关闭期间合并为一次重启。交互 shell 的后台作业保留原前台进程组。
+  独立 Web 入口支持 Next 的参数，例如 `pnpm --filter @narrative-maestro/web dev --hostname 127.0.0.1 --port 4500`。
 - Next 开发进程可能为遥测发送创建 `detached` 子进程；受管进程的 `spawn` 和 `fork` 将此类子进程留在本次进程组，
   避免 Next 先退出后监督者误判全部结束。此处理依赖 Node 启动选项与 Next 的内部关闭行为，升级 Node 或 Next 时应重新验证。
 - 进程组不是 Linux cgroup：程序若自行调用 `setsid` 或通过未受管方式脱离进程组，仍可能逃逸；监督者同时失效、系统崩溃或
@@ -204,11 +207,25 @@ Linux 本机已用真实 API/Web 和专属测试数据验证 HTTP 200、单次 C
 运行时检查从 `scripts/test-db.sh` 进入，先确认配置指向本机同一数据库服务，再为每次运行创建随机专属库和业务/系统角色；
 需要 Gitea 的用例另创建专属测试组织。测试结束后核对归属标记并删除。测试管理账号需具备创建数据库和角色的权限；原有业务库和共享角色不参与测试写入。
 直接调用数据库 Vitest 配置而没有专属资源时会拒绝运行。`pnpm test:db -- <测试文件>` 可限定选集。
+数据库选集按 Vitest 文件过滤器分配外部资源。真实写仓用例为 `chapter-publish-e2e` 和 `writer-generate-e2e`。
+仅 PostgreSQL 的选集可以在 Gitea 停机时运行。回收专属组织时先核对标记、组织 ID 及各仓库的 owner，
+逐页清仓，再删组织并验证 404。工作进程持续发送心跳，直至回收和完成通知结束。
 
 三条数据库 URL 的库名放在路径中，角色放在用户名位置。测试入口允许连接串携带 `ssl`、`sslmode`、`connect_timeout`、
 `idle_timeout`、`max_lifetime`、`application_name` 和 `statement_timeout`，其余查询参数在连接前会被拒绝。
 管理连接在建库前核对本机服务的实际库名、角色和集群标识。建立迁移账本和执行每个版本的事务都先向 PostgreSQL
 核对这三项及临时库的本次运行标记，任何一项不符便终止该事务。
+0019 夹具只写入已核实的管理员、临时库名和临时连接串。迁移与回退都在实际 psql 会话内先验证身份，
+包括账本引导。重建的临时库也须登记本次标记；创建成功后若在标记前中断，清理会保留该库并报告归属问题。
+
+全局连接耗尽实验使用专用本机 PostgreSQL 实例。其管理库为 `nm255_capacity`，连接上限为 6，
+为超级用户保留 1 个连接，其他保留连接为 0。将该实例的三条连接串、`POSTGRES_USER` 和 `POSTGRES_DB`
+写入私有配置文件后，可执行下列命令。监督者仍会在该实例内创建并核对本次临时库和角色。
+
+```bash
+NM_TEST_GLOBAL_CONNECTION_LIMIT=1 NM_TEST_CAPACITY_ENV_FILE=/path/to/capacity.env \
+  pnpm test:db -- auto-review-coordinator-saturation.test.ts -t '全局非保留连接'
+```
 
 PostgreSQL 角色属于整个集群，仅分库不足以隔离角色修改。本机测试对迁移 SQL 的内存副本映射专属角色名，原始迁移文件保持不变；
 本机结果因此不能替代逐字执行原始迁移。CI 配置仍在其独立 runner 上执行原始迁移和共享角色路径，实际 CI 结果需单独核验。

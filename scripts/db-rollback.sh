@@ -18,16 +18,8 @@ set -a
 . ./.env
 set +a
 
-# 灌 SQL（回滚 DDL / 事务）：ON_ERROR_STOP=1 使出错即中止、外层事务回滚。
-run_sql() {
-  docker compose --env-file .env -f deploy/docker-compose.dev.yml exec -T postgres \
-    psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-narrative}" -d "${POSTGRES_DB:-narrative_maestro}"
-}
-# 查询账本已应用版本（-tAX：仅数据行 / 不对齐 / 不读 psqlrc）。
-query_sql() {
-  docker compose --env-file .env -f deploy/docker-compose.dev.yml exec -T postgres \
-    psql -tAX -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-narrative}" -d "${POSTGRES_DB:-narrative_maestro}"
-}
+# shellcheck source=scripts/lib/migration-psql.sh
+. "$ROOT_DIR/scripts/lib/migration-psql.sh"
 
 # 账本引导（与 db-migrate.sh 同款，放 nm_meta；理由见该脚本注释）。先引导再读，使「空库 rollback-first」
 # 成为干净 no-op——不再依赖各 down 脚本自身 IF EXISTS 兜住空库（IF EXISTS 仍保留作纵深，容许直接手动跑 down）。

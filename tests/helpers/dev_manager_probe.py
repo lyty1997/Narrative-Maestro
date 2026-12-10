@@ -82,6 +82,21 @@ def run(mode,delay):
  root=fixture(delay);known={};fd=None;proc=None;shell=None;out=b''
  print('\nCASE',mode,'delay',delay,flush=True)
  try:
+  if mode=='background':
+   shell,fd=pty.fork()
+   if shell==0:
+    os.chdir(root);os.execvp('bash',['bash','--noprofile','--norc','-i'])
+   os.write(fd,b"pnpm dev &\n")
+   out=read_until(fd,'API_READY',out)
+   out=read_until(fd,'WEB_READY',out)
+   assert os.tcgetpgrp(fd)==os.getpgid(shell), 'background job took the terminal'
+   os.write(fd,b"echo SHELL_$((20+22))\n")
+   out=read_until(fd,'SHELL_42',out)
+   os.write(fd,b"kill -TERM \"$!\"; wait \"$!\"; printf 'BG_EXIT=%s\\n' \"$?\"\n")
+   read_until(fd,'BG_EXIT=0',out)
+   assert all(row[0]==shell for row in scan(root)),scan(root)
+   print('PASS background',flush=True)
+   return
   if mode=='tty':
    shell,fd=pty.fork()
    if shell==0:
@@ -137,7 +152,7 @@ def run(mode,delay):
   print('PASS',mode,round(elapsed,2),flush=True)
  finally:
   cleanup(root,known)
-  if fd is not None and mode=='tty':os.close(fd)
+  if fd is not None and mode in ('tty','background'):os.close(fd)
 
 def read_until(fd, text, output, timeout=20):
  end=time.monotonic()+timeout
@@ -157,18 +172,19 @@ def hot_reload():
 import {readFileSync} from 'node:fs';
 const policy=readFileSync(new URL('../../../packages/core/config/policy.yaml',import.meta.url),'utf8').trim();
 console.log('API_VERSION '+value+' '+policy);
-let stopping=false;process.on('SIGTERM',()=>{if(stopping)return;stopping=true;setTimeout(()=>process.exit(0),200)});
+let stopping=false;process.on('SIGTERM',()=>{if(stopping)return;stopping=true;console.log('API_RELOADING');setTimeout(()=>process.exit(0),1300)});
 setInterval(()=>{},1000);
 ''')
   proc=subprocess.Popen(['pnpm','dev'],cwd=root,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,start_new_session=True)
   fd=proc.stdout.fileno()
   out=read_until(fd,'API_VERSION v1 policy-v1',b'')
   helper.write_text("export const value='v2'\n")
-  out=read_until(fd,'API_VERSION v2 policy-v1',out)
+  out=read_until(fd,'API_RELOADING',out)
   policy.write_text('policy-v2\n')
   out=read_until(fd,'API_VERSION v2 policy-v2',out)
   os.kill(proc.pid,signal.SIGTERM)
   proc.wait(timeout=15);out+=drain(fd)
+  assert out.count(b'API_VERSION ')==2, out.decode(errors='replace')[-3000:]
   assert proc.returncode==0, out.decode(errors='replace')[-3000:]
   assert not scan(root), scan(root)
   print('PASS hot_reload',flush=True)
@@ -237,11 +253,16 @@ process.on('SIGTERM',()=>{});setInterval(()=>{},1000);
 def app_mode(name):
  root=fixture(200);known={}
  try:
-  proc=subprocess.Popen(['pnpm','--filter',f'nm-{name}-probe','dev'],cwd=root,stdout=subprocess.PIPE,
+  extra=['--hostname','127.0.0.1','--port','4500'] if name=='web' else []
+  if extra:
+   cli=root/'apps/web/node_modules/next/dist/bin/next'
+   cli.write_text("console.log('WEB_ARGS '+process.argv.slice(2).join(' '));\n"+cli.read_text())
+  proc=subprocess.Popen(['pnpm','--filter',f'nm-{name}-probe','dev',*extra],cwd=root,stdout=subprocess.PIPE,
    stderr=subprocess.STDOUT,start_new_session=True)
   out=read_until(proc.stdout.fileno(),'API_READY' if name=='api' else 'WEB_READY',b'')
   time.sleep(.3);out+=drain(proc.stdout.fileno())
   assert (b'WEB_READY' if name=='api' else b'API_READY') not in out, out.decode(errors='replace')[-3000:]
+  if extra:assert b'WEB_ARGS dev --hostname 127.0.0.1 --port 4500' in out,out.decode(errors='replace')
   os.kill(proc.pid,signal.SIGTERM)
   end=time.monotonic()+15
   while time.monotonic()<end:
@@ -270,9 +291,48 @@ process.on('SIGTERM',()=>process.exit(7));setInterval(()=>{},1000);
   print('PASS close_failure',flush=True)
  finally:cleanup(root,known)
 
+def runtime_shutdown(mode: str) -> None:
+    root = fixture(100)
+    try:
+        script = (repo / 'scripts/runtime-dev-check.mjs').read_text().replace('50_000', '400')
+        (root / 'scripts/runtime-dev-check.mjs').write_text(script)
+        shutil.copyfile(repo / 'scripts/lib/test-directories.mjs', root / 'scripts/lib/test-directories.mjs')
+        (root / 'scripts/runtime-check.mjs').write_text("console.log('PROBE_DONE')")
+        listen = "createServer((req, res) => res.end('ok')).listen(PORT, '127.0.0.1');"
+        (root / 'scripts/api-watch.mjs').write_text(
+            "import { createServer } from 'node:http';\n" + listen.replace('PORT', 'Number(process.env.PORT)') +
+            "\nprocess.on('SIGTERM', () => process.exit(0));"
+        )
+        handlers = {
+            'runtime_timeout': '() => {}',
+            'runtime_signal': "() => process.kill(process.pid, 'SIGKILL')",
+            'runtime_ok': '() => process.exit(0)'
+        }
+        (root / 'apps/web/node_modules/next/dist/bin/next').write_text(
+            "const { createServer } = require('node:http');\n" + listen.replace('PORT', 'Number(process.argv.at(-1))') +
+            f"\nprocess.on('SIGTERM', {handlers[mode]});"
+        )
+        supervisor = """const { fork } = require('node:child_process');
+const child = fork('scripts/runtime-dev-check.mjs', [], { stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
+child.on('message', (message) => console.log('OWNER', message.type));
+child.on('exit', (code) => { process.exitCode = code ?? 1; });"""
+        env = {**os.environ, 'NM_TEST_APP_ROLE': 'nm_test_app_abcdef0123456789abcdef01'}
+        result = subprocess.run(
+            ['node', '-e', supervisor], cwd=root, env=env, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, timeout=15
+        )
+        assert b'PROBE_DONE' in result.stdout, result.stdout
+        assert result.returncode == (0 if mode == 'runtime_ok' else 1), result.stdout
+        assert (b'OWNER runtime-shutdown-timeout' in result.stdout) == (mode == 'runtime_timeout'), result.stdout
+        assert not scan(root), scan(root)
+        print('PASS', mode, flush=True)
+    finally:
+        cleanup(root, {})
+
 if __name__=='__main__':
  mode=sys.argv[1]
- if mode=='hot_reload':hot_reload()
+ if mode.startswith('runtime_'):runtime_shutdown(mode)
+ elif mode=='hot_reload':hot_reload()
  elif mode=='fatal':fatal()
  elif mode=='detached_child':detached_child()
  elif mode=='timeout':timeout()

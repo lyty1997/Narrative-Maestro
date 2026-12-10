@@ -204,11 +204,12 @@ export async function revertChapter(
     },
     versionSource: "revert", // source=revert（回退新 commit）
     // step3 append chapter.reverted（同构 + revert 专属 target_sha/from_git_ref，§6.2）。
-    appendEvent: (tx, effect, chapterId) =>
+    appendEvent: (tx, effect, chapterId, streamId) =>
       tx.eventStore.append({
         tenantId: ctx.tenantId,
         projectId: effect.projectId,
         kind: "chapter.reverted",
+        ...(streamId === undefined ? {} : { streamId }),
         actorType: "user",
         actorId: ctx.userId,
         entityRef: { kind: "chapter", id: chapterId },
