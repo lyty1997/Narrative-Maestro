@@ -76,7 +76,7 @@ for migration in packages/core/migrations/*.sql; do
     continue
   fi
   echo "▶ 应用迁移：$version"
-  if [[ "$version" == "0014_review_report_basis" || "$version" == "0017_review_upgrade_boundary" || "$version" == "0019_legacy_review_unresolved" ]]; then
+  if [[ "$version" == "0014_review_report_basis" || "$version" == "0017_review_upgrade_boundary" || "$version" == "0019_legacy_review_unresolved" || "$version" == "0020_review_request_streams" ]]; then
     target_id="$(query_sql <<< "SELECT system_identifier::text || '/' || (SELECT oid FROM pg_database WHERE datname=current_database())::text FROM pg_control_system()")"
     node --experimental-transform-types scripts/migrate-review-basis.mjs "$version" "$target_id"
     applied_now=$((applied_now + 1))

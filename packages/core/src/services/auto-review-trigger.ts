@@ -17,7 +17,7 @@ export interface AutoReviewWakeSink {
   wake(requestId: UUIDv7): Promise<void> | void;
 }
 
-/** 调用方已锁住章节。首次送审使用规范流，后续送审须沿用同一条可归属的物理流。 */
+/** Git 写入前核验历史归属，最终写事务锁住章节后再次调用，以该次结果追加整条送审事件链。 */
 export async function reviewSubmissionStream(
   tx: TenantDb,
   chapter: Readonly<ChapterRecord>

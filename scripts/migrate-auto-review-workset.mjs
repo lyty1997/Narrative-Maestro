@@ -6,6 +6,7 @@
 import { readFile } from "node:fs/promises";
 import postgres from "postgres";
 import { backfillAutoReviewWorkset } from "../packages/core/migrations/auto-review-workset-backfill.ts";
+import { verifyMigrationTarget } from "./lib/migration-target.ts";
 
 const version = "0018_auto_review_workset";
 const url = process.env["DATABASE_URL"];
@@ -14,14 +15,7 @@ const migration = await readFile(`packages/core/migrations/${version}.sql`, "utf
 const client = postgres(url, { max: 1, onnotice: () => undefined });
 try {
   await client.begin(async (tx) => {
-    const [target] = await tx`select current_database() as name, current_user as owner,
-      system_identifier::text || '/' || (select oid from pg_database where datname=current_database())::text as identity from pg_control_system()`;
-    if (
-      target?.["identity"] !== process.argv[2] ||
-      target?.["name"] !== (process.env["POSTGRES_DB"] ?? "narrative_maestro") ||
-      target?.["owner"] !== (process.env["POSTGRES_USER"] ?? "narrative")
-    )
-      throw new Error("审核工作集管理连接与目标库不符");
+    await verifyMigrationTarget(tx, process.argv[2]);
     await tx`LOCK TABLE projects, event_store IN SHARE MODE`;
     await tx`SELECT set_config('nm.review_workset_backfill', '1', true)`;
     await tx.unsafe(migration).simple();

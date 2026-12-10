@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
 
 describe("迁移测试角色清理", () => {
-  it("数据库客户端读取标准输入时，两个专属角色仍都被回收", () => {
+  it("核对集群与两个角色归属后在同一维护会话内回收", () => {
     const result = spawnSync(
       "bash",
       [
@@ -20,15 +20,10 @@ TEST_SYSTEM_ROLE=nm_test_sys_0123456789abcdef01234567
 MIGRATION_TEST_MARKER=narrative-maestro-test:0123456789abcdef01234567
 POSTGRES_ADMIN=narrative
 SHARED_DB=narrative_maestro
-test_log="$(mktemp)"
-trap 'rm -f "$test_log"' EXIT
+NM_TEST_CLUSTER_ID=123
 compose_exec() {
-  case "$*" in
-    *"SELECT rolname"*) printf '%s|%s\\n' "$TEST_APP_ROLE" "$MIGRATION_TEST_MARKER" "$TEST_SYSTEM_ROLE" "$MIGRATION_TEST_MARKER" ;;
-    *"DROP ROLE"*) cat >/dev/null; printf '%s\\n' "$*" >> "$test_log" ;;
-    *"SELECT count"*) if [[ "$(wc -l < "$test_log")" == 2 ]]; then printf '0\\n'; else printf '1\\n'; fi ;;
-    *) return 1 ;;
-  esac
+  printf 'maintenance session: %s\\n' "$*"
+  cat
 }
 drop_migration_test_roles
 `
@@ -37,5 +32,10 @@ drop_migration_test_roles
     );
     expect(result.stderr).toBe("");
     expect(result.status).toBe(0);
+    expect(result.stdout.match(/maintenance session:/gu)).toHaveLength(1);
+    expect(result.stdout).toContain("cluster=123");
+    expect(result.stdout).toMatch(
+      /current_database\(\)[\s\S]+IS DISTINCT FROM :'marker'[\s\S]+DROP ROLE %I[\s\S]+AS removed/u
+    );
   });
 });

@@ -123,6 +123,18 @@ SQL
 }
 
 echo "▶ 创建隔离 runner 测试库"
+if refusal="$(NM_TEST_CLUSTER_ID=wrong-cluster create_migration_test_database "$ROUNDTRIP_DB" 2>&1)"; then
+  echo "✗ 建库前未拒绝错误集群" >&2
+  exit 1
+fi
+assert_contains "$refusal" "maintenance identity mismatch" "错误集群拒绝建库"
+assert_equals "$(psql_db "$SHARED_DB" -tAX -c "SELECT count(*) FROM pg_database WHERE datname='$ROUNDTRIP_DB'")" "0" "拒绝后没有无标记库"
+if refusal="$(MIGRATION_TEST_MARKER=wrong-run drop_migration_test_roles 2>&1)"; then
+  echo "✗ 角色清理接受了错误归属" >&2
+  exit 1
+fi
+assert_contains "$refusal" "test role ownership mismatch" "异属角色拒绝删除"
+assert_equals "$(psql_db "$SHARED_DB" -tAX -c "SELECT count(*) FROM pg_roles WHERE rolname IN ('$TEST_APP_ROLE','$TEST_SYSTEM_ROLE')")" "2" "拒绝后两个角色保留"
 create_migration_test_database "$ROUNDTRIP_DB"
 ROUNDTRIP_CREATED=true
 create_migration_test_database "$BROKEN_DB"

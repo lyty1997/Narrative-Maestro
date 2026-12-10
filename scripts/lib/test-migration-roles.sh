@@ -37,9 +37,11 @@ prepare_migration_test_roles() {
   fi
   TEST_APP_ROLE="nm_test_app_$MIGRATION_TEST_ID"
   TEST_SYSTEM_ROLE="nm_test_sys_$MIGRATION_TEST_ID"
-  local count
-  count="$(compose_exec psql -X -v ON_ERROR_STOP=1 -tAX -U "$POSTGRES_ADMIN" -d "$SHARED_DB" \
-    -c "SELECT count(*) FROM pg_roles WHERE rolname IN ('$TEST_APP_ROLE', '$TEST_SYSTEM_ROLE')")"
+  local identity count
+  identity="$(compose_exec psql -X -v ON_ERROR_STOP=1 -tAX -F '|' -U "$POSTGRES_ADMIN" -d "$SHARED_DB" \
+    -c "SELECT system_identifier, (SELECT count(*) FROM pg_roles WHERE rolname IN ('$TEST_APP_ROLE', '$TEST_SYSTEM_ROLE')) FROM pg_control_system()")" || return 1
+  IFS='|' read -r NM_TEST_CLUSTER_ID count <<< "$identity"
+  export NM_TEST_CLUSTER_ID
   if [[ "$count" != 0 ]]; then
     echo "✗ 随机测试角色已存在，拒绝使用。" >&2
     return 1
@@ -54,28 +56,33 @@ migration_test_database() {
   fi
 }
 
-create_migration_test_database() {
-  local database="$1"
-  compose_exec createdb -U "$POSTGRES_ADMIN" --template=template0 "$database" || return 1
-  # createdb 成功后才标记。进程在二者之间中断时保留无标记库，供人工核实。
-  compose_exec psql -Xq -v ON_ERROR_STOP=1 -U "$POSTGRES_ADMIN" -d "$database" \
-    -v db="$database" -v admin="$POSTGRES_ADMIN" -v cluster="$NM_TEST_CLUSTER_ID" -v marker="$MIGRATION_TEST_MARKER" <<'SQL'
-SELECT current_database() = :'db' AND current_user = :'admin' AND system_identifier::text = :'cluster' AS verified FROM pg_control_system() \gset
+migration_test_maintenance_sql() {
+  {
+    cat <<'SQL'
+SELECT current_database() = :'maintenance' AND current_user = :'admin' AND system_identifier::text = :'cluster' AS verified FROM pg_control_system() \gset
 \if :verified
-COMMENT ON DATABASE :"db" IS :'marker';
 \else
-DO $$ BEGIN RAISE EXCEPTION 'test database creation identity mismatch'; END $$;
+DO $$ BEGIN RAISE EXCEPTION 'test maintenance identity mismatch'; END $$;
 \endif
+SQL
+    cat
+  } | compose_exec psql -Xq -v ON_ERROR_STOP=1 -U "$POSTGRES_ADMIN" -d "$SHARED_DB" \
+    -v maintenance="$SHARED_DB" -v admin="$POSTGRES_ADMIN" -v cluster="$NM_TEST_CLUSTER_ID" -v marker="$MIGRATION_TEST_MARKER" "$@"
+}
+
+create_migration_test_database() {
+  # CREATE DATABASE 不能在事务内执行；核验、创建及标记必须共用同一个维护会话。
+  migration_test_maintenance_sql -v db="$1" <<'SQL'
+CREATE DATABASE :"db" TEMPLATE template0;
+COMMENT ON DATABASE :"db" IS :'marker';
 SQL
 }
 
 drop_migration_test_database() {
-  local database="$1"
-  compose_exec psql -Xq -v ON_ERROR_STOP=1 -U "$POSTGRES_ADMIN" -d "$SHARED_DB" \
-    -v db="$database" -v cluster="$NM_TEST_CLUSTER_ID" -v marker="$MIGRATION_TEST_MARKER" <<'SQL'
+  migration_test_maintenance_sql -v db="$1" <<'SQL'
 SELECT EXISTS(SELECT FROM pg_database WHERE datname = :'db') AS present,
-  EXISTS(SELECT FROM pg_database d, pg_control_system() s WHERE d.datname = :'db'
-    AND pg_get_userbyid(d.datdba) = current_user AND s.system_identifier::text = :'cluster'
+  EXISTS(SELECT FROM pg_database d WHERE d.datname = :'db'
+    AND pg_get_userbyid(d.datdba) = current_user
     AND shobj_description(d.oid, 'pg_database') = :'marker') AS owned \gset
 \if :present
   \if :owned
@@ -119,20 +126,21 @@ NODE
 
 drop_migration_test_roles() {
   [[ "$MIGRATION_CANONICAL" == true ]] && return 0
-  local role marker roles
-  roles="$(compose_exec psql -X -v ON_ERROR_STOP=1 -tAX -F '|' -U "$POSTGRES_ADMIN" -d "$SHARED_DB" \
-    -c "SELECT rolname, shobj_description(oid, 'pg_authid') FROM pg_roles WHERE rolname IN ('$TEST_APP_ROLE', '$TEST_SYSTEM_ROLE')")" || return 1
-  while IFS='|' read -r role marker; do
-    [[ -z "$role" ]] && continue
-    if [[ "$marker" != "$MIGRATION_TEST_MARKER" || ( "$role" != "$TEST_APP_ROLE" && "$role" != "$TEST_SYSTEM_ROLE" ) ]]; then
-      echo "✗ 测试角色归属不符，拒绝删除：$role" >&2
-      return 1
-    fi
-    compose_exec psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_ADMIN" -d "$SHARED_DB" \
-      -c "DROP ROLE \"$role\"" </dev/null >/dev/null || return 1
-  done <<< "$roles"
-  local remaining
-  remaining="$(compose_exec psql -X -v ON_ERROR_STOP=1 -tAX -U "$POSTGRES_ADMIN" -d "$SHARED_DB" \
-    -c "SELECT count(*) FROM pg_roles WHERE rolname IN ('$TEST_APP_ROLE', '$TEST_SYSTEM_ROLE')")" || return 1
-  [[ "$remaining" == 0 ]] || { echo "✗ 测试角色删除后仍然存在。" >&2; return 1; }
+  migration_test_maintenance_sql -v app="$TEST_APP_ROLE" -v system="$TEST_SYSTEM_ROLE" <<'SQL'
+BEGIN;
+SELECT NOT EXISTS(SELECT FROM pg_roles WHERE rolname IN (:'app', :'system')
+  AND shobj_description(oid, 'pg_authid') IS DISTINCT FROM :'marker') AS owned \gset
+\if :owned
+SELECT format('DROP ROLE %I', rolname) FROM pg_roles
+ WHERE rolname IN (:'app', :'system') AND shobj_description(oid, 'pg_authid') = :'marker' \gexec
+SELECT NOT EXISTS(SELECT FROM pg_roles WHERE rolname IN (:'app', :'system')) AS removed \gset
+\if :removed
+\else
+DO $$ BEGIN RAISE EXCEPTION 'test roles still exist'; END $$;
+\endif
+\else
+DO $$ BEGIN RAISE EXCEPTION 'test role ownership mismatch, refusing removal'; END $$;
+\endif
+COMMIT;
+SQL
 }

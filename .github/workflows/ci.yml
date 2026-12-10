@@ -226,6 +226,17 @@ jobs:
           NM_DB_TEST_CANONICAL: "1"
         run: pnpm test:db
 
+      # 此 job 的服务是独占临时实例；污染 template1，验证受管测试库不会复制其中的对象和数据。
+      - name: Verify test database ignores customized template1
+        run: |
+          docker compose --env-file .env -f deploy/docker-compose.dev.yml exec -T postgres \
+            sh -c 'exec psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d template1' <<'SQL'
+          CREATE TABLE public.nm_template_isolation_fixture (value text NOT NULL);
+          INSERT INTO public.nm_template_isolation_fixture VALUES ('synthetic fixture only');
+          CREATE TYPE public.tenant_role AS ENUM ('fixture');
+          SQL
+          pnpm test:db -- schema-guards.test.ts -t '不复制 template1 中的其他数据'
+
       # runtime smoke check 移到本 job：apps/api server 现在启动即连双池 + 断言角色（方案甲后端自管 session
       # 后 server.ts 依赖真 DB），quality job 无 PG 故起不来；这里 PG 已起 + migrate + db:roles，server 能正常 boot。
       - name: Run runtime smoke check

@@ -836,6 +836,40 @@ async function seedPausedRecoveryEvidence(
 }
 
 describe("WriterGenerationService（真 PG）", () => {
+  it("历史审核请求跨流时在生成和 Git 写入前拒绝", async () => {
+    const seed = await seedWriter();
+    for (const stream of [`chapter:${seed.chapterId}`, `CHAPTER:${seed.chapterId.toUpperCase()}`]) {
+      await withTenantTransaction(seed.ctx, (db) =>
+        db.eventStore.append({
+          tenantId: seed.ctx.tenantId,
+          projectId: seed.projectId,
+          kind: "review.auto_requested",
+          streamId: stream,
+          actorType: "system",
+          entityRef: { kind: "chapter", id: seed.chapterId },
+          payload: { chapter_id: seed.chapterId }
+        })
+      );
+    }
+    const harness = createHarness(seed);
+    try {
+      const attempt = harness.service.startGeneration(
+        seed.ctx,
+        requestContext(),
+        command(seed),
+        commandContext(),
+        {
+          onEvent: () => undefined
+        }
+      );
+      await expect(attempt).rejects.toMatchObject({ code: "system.unknown" });
+      expect(harness.gateway.calls).toBe(0);
+      expect(harness.git.commitCalls).toBe(0);
+      expect(await readChapter(seed)).toMatchObject({ status: "BACKLOG", revision: 1, gitRef: null });
+    } finally {
+      await harness.service.close();
+    }
+  });
   it("200 放行前完成 streaming CAS；成功后计量、expected-base commit、最终事务与短重放闭环", async () => {
     const seed = await seedWriter();
     const harness = createHarness(seed);

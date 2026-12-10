@@ -4,25 +4,31 @@
  * 文件摘要：按 Vitest 选集分配 Gitea，并核对归属后回收中断留下的仓库和组织。
  */
 import { relative } from "node:path";
-import { parseCLI } from "vitest/node";
+import { createVitest, parseCLI } from "vitest/node";
 import { z } from "zod";
 
 const suites = ["chapter-publish-e2e", "writer-generate-e2e"].map(
   (name) => `tests/db-integration/${name}.test.ts`
 );
 
-export function needsTestGitea(args: readonly string[]): boolean {
+export async function needsTestGitea(args: readonly string[]): Promise<boolean> {
   if (args[0] === "--migration") return false;
   if (args[0] === "--runtime") return true;
-  const { filter } = parseCLI(["vitest", "run", ...args]);
-  return (
-    !filter.length ||
-    filter.some((arg) => {
-      const path = arg.replace(/:\d+(?:-\d+)?$/u, "");
-      const normalized = relative(process.cwd(), path).toLowerCase();
-      return suites.some((suite) => suite.includes(path.toLowerCase()) || suite.includes(normalized));
-    })
-  );
+  const { filter, options } = parseCLI(["vitest", "run", "--config", "vitest.db.config.ts", ...args]);
+  // 与 Vitest CLI 一样合并配置文件的 exclude，并保留显式的行号过滤配置。
+  const { exclude, ...config } = options;
+  const ctx = await createVitest("test", {
+    ...config,
+    ...(exclude ? { cliExclude: exclude } : {}),
+    includeTaskLocation: config.includeTaskLocation ?? filter.some((path) => path.includes(":"))
+  });
+  try {
+    let specs = await ctx.getRelevantTestSpecifications(filter);
+    if (ctx.config.shard) specs = await new ctx.config.sequence.sequencer(ctx).shard(specs);
+    return specs.some((spec) => suites.includes(relative(process.cwd(), spec.moduleId)));
+  } finally {
+    await ctx.close();
+  }
 }
 
 type Request = (path: string, method?: string) => Promise<Response>;

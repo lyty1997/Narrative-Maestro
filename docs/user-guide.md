@@ -12,6 +12,8 @@ GitHub：https://github.com/lyty1997
 
 ## 1. 启动前准备
 
+开发启动器和迁移脚本使用 Bash 4 或更新版本。macOS 自带 Bash 3.2，使用 Homebrew 时可运行 `brew install bash`，再用 `export PATH="$(brew --prefix bash)/bin:$PATH"` 将它放在 PATH 前面。在运行 pnpm 的同一终端执行 `bash --version` 核对版本。
+
 需要一台运行 Linux 或 macOS 的电脑，以及本项目代码、Node.js 22、pnpm 10.30.2、Docker 和 Docker Compose。Node.js 建议使用 22.22.2 或以上的 22.x，以满足开发测试依赖的版本要求。下面的终端命令从仓库根目录执行；如果代码不在示例路径，请改成自己的路径：
 
 ```bash
@@ -64,7 +66,7 @@ docker compose version
    pnpm dev:wait
    ```
 
-4. 首次建立数据库，或代码更新后存在尚未应用的迁移时，在确认数据已备份后运行：
+4. 首次初始化或代码更新带来新迁移时运行下列命令。升级已有库前，先停止旧版 API 和所有能写入该库的后台任务。本机 `pnpm dev` 可按 `Ctrl+C`，等待终端确认服务全部关闭。保持 PostgreSQL 运行，核对备份后开始迁移，直至下列命令全部成功才启动新版应用。
 
    ```bash
    pnpm db:migrate &&

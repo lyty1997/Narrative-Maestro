@@ -5,17 +5,21 @@
  */
 import { spawn } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
-import { createServer } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { managedNextEnvironment } from "./lib/next-options.mjs";
+import {
+  managedNextEnvironment,
+  nextOriginFromLogs,
+  prepareTestWebApp,
+  testWebAppParent
+} from "./lib/next-options.mjs";
 import { cleanupTestDirectory } from "./lib/test-directories.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const match = /^nm_test_app_([a-f0-9]{24})$/u.exec(process.env["NM_TEST_APP_ROLE"] ?? "");
 if (!match?.[1]) throw new Error("运行时检查必须使用本次专属测试资源");
 const leaf = `nm-runtime-${match[1]}`;
-const outputParent = join(root, "apps/web/.next/rewrite-tests");
+const outputParent = testWebAppParent(root);
 const output = join(outputParent, leaf);
 const ownerMarker = `narrative-maestro-test:${match[1]}`;
 await mkdir(outputParent, { recursive: true });
@@ -25,19 +29,6 @@ await writeFile(join(output, ".nm-test-owner"), ownerMarker, {
   mode: 0o600
 });
 
-/** @returns {Promise<number>} */
-function freePort() {
-  return new Promise((resolvePromise, reject) => {
-    const server = createServer();
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const address = server.address();
-      if (!address || typeof address === "string") return reject(new Error("无法获取测试端口"));
-      server.close((error) => (error ? reject(error) : resolvePromise(address.port)));
-    });
-  });
-}
-
 /** @type {{child: import("node:child_process").ChildProcess, closed: Promise<number>}[]} */
 const children = [];
 let stopping = false;
@@ -46,7 +37,37 @@ let failed = false;
 let stopTimer;
 /** @param {string} name @param {string[]} args @param {string} cwd @param {NodeJS.ProcessEnv} env */
 function start(name, args, cwd, env) {
-  const child = spawn(process.execPath, args, { cwd, env, shell: false, stdio: "inherit" });
+  if (stopping || failed) throw new Error("运行时服务启动已取消");
+  const child = spawn(process.execPath, args, {
+    cwd,
+    env,
+    shell: false,
+    stdio: ["ignore", "pipe", "inherit", "ipc"]
+  });
+  let origin = "";
+  let outputTail = "";
+  child.stdout?.on("data", (chunk) => {
+    process.stdout.write(chunk);
+    if (name === "Web" && !origin) {
+      outputTail = (outputTail + String(chunk)).slice(-8_192);
+      origin = nextOriginFromLogs(outputTail) ?? "";
+    }
+  });
+  child.on("message", (message) => {
+    if (
+      name === "API" &&
+      typeof message === "object" &&
+      message !== null &&
+      "type" in message &&
+      message.type === "api-listening" &&
+      "port" in message &&
+      typeof message.port === "number" &&
+      Number.isInteger(message.port) &&
+      message.port > 0 &&
+      message.port <= 65_535
+    )
+      origin = `http://127.0.0.1:${String(message.port)}`;
+  });
   /** @type {Promise<number>} */
   const closed = new Promise((resolvePromise) => {
     child.once("error", (error) => {
@@ -63,6 +84,7 @@ function start(name, args, cwd, env) {
     });
   });
   children.push({ child, closed });
+  return () => origin;
 }
 function stop() {
   if (stopping) return;
@@ -79,52 +101,74 @@ function stop() {
 }
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, stop);
 
+const deadline = performance.now() + 90_000;
+let lastProbe = "等待服务绑定端口";
+async function waitForService() {
+  if (failed || stopping) throw new Error("运行时服务在就绪前退出");
+  if (performance.now() >= deadline) throw new Error(`等待运行时服务超时，${lastProbe}`);
+  await new Promise((done) => setTimeout(done, 100));
+}
+
 try {
-  const apiPort = await freePort();
-  let webPort = await freePort();
-  while (webPort === apiPort) webPort = await freePort();
-  const api = `http://127.0.0.1:${String(apiPort)}`;
-  const web = `http://127.0.0.1:${String(webPort)}`;
-  const env = {
-    ...process.env,
-    PORT: String(apiPort),
-    WEB_API_PROXY_TARGET: api,
-    NM_RUNTIME_API_URL: api,
-    NM_RUNTIME_WEB_URL: web,
-    NM_WEB_TEST_DIST_DIR: `.next/rewrite-tests/${leaf}`
-  };
+  const webDirectory = join(root, "apps/web");
+  await prepareTestWebApp(webDirectory, output);
+  await mkdir(join(output, "public"), { recursive: true });
+  await writeFile(join(output, "public/nm-runtime-owner.txt"), ownerMarker);
   if (stopping) throw new Error("运行时检查已中止");
-  start("API", [join(root, "scripts/api-watch.mjs")], root, env);
-  start(
+  const apiOrigin = start(
+    "API",
+    ["--experimental-transform-types", join(root, "scripts/runtime-api.ts")],
+    root,
+    process.env
+  );
+  while (!apiOrigin()) await waitForService();
+  const api = apiOrigin();
+  const env = { ...process.env, WEB_API_PROXY_TARGET: api, NM_RUNTIME_API_URL: api };
+  const webOrigin = start(
     "Web",
-    [join(root, "apps/web/node_modules/next/dist/bin/next"), "dev", "-p", String(webPort)],
-    join(root, "apps/web"),
+    [join(webDirectory, "node_modules/next/dist/bin/next"), "dev", "--hostname", "127.0.0.1", "--port", "0"],
+    output,
     managedNextEnvironment(env)
   );
-  const deadline = Date.now() + 90_000;
+  while (!webOrigin()) await waitForService();
+  const web = webOrigin();
   while (true) {
-    if (stopping || failed) throw new Error("运行时服务在就绪前退出");
-    if (Date.now() > deadline) throw new Error("等待运行时服务超时");
+    await waitForService();
     try {
-      const [apiResponse, webResponse] = await Promise.all([
+      const [apiResponse, marker, webResponse] = await Promise.all([
         fetch(`${api}/healthz`, { signal: AbortSignal.timeout(2_000) }),
+        fetch(`${web}/nm-runtime-owner.txt`, { signal: AbortSignal.timeout(2_000) }),
         fetch(web, { signal: AbortSignal.timeout(2_000) })
       ]);
+      lastProbe = `最近探测 HTTP 状态（API / 实例标记 / Web）为 ${apiResponse.status} / ${marker.status} / ${webResponse.status}`;
+      await webResponse.body?.cancel();
+      const markerText = await marker.text();
+      /** @type {unknown} */
+      const health = await apiResponse.json();
       if (
-        apiResponse.ok &&
-        webResponse.ok &&
+        apiResponse.status === 200 &&
+        typeof health === "object" &&
+        health !== null &&
+        "ok" in health &&
+        health.ok === true &&
+        "service" in health &&
+        health.service === "narrative-maestro-api" &&
+        marker.status === 200 &&
+        markerText === ownerMarker &&
+        webResponse.status === 200 &&
         children.every(({ child }) => child.exitCode === null && child.signalCode === null)
       )
         break;
-    } catch {
-      /* 服务启动中。 */
+    } catch (error) {
+      lastProbe = error instanceof Error ? error.name : "未取得探测响应";
     }
-    await new Promise((resolvePromise) => setTimeout(resolvePromise, 500));
+    await new Promise((done) => setTimeout(done, 400));
   }
+  if (stopping || failed) throw new Error("运行时探测已取消");
   const check = spawn(
     process.execPath,
     [join(root, "scripts/runtime-check.mjs"), "--profile", process.argv[2] ?? "smoke"],
-    { cwd: root, env, shell: false, stdio: "inherit" }
+    { cwd: root, env: { ...env, NM_RUNTIME_WEB_URL: web }, shell: false, stdio: "inherit" }
   );
   /** @type {Promise<number>} */
   const checked = new Promise((resolvePromise) => {

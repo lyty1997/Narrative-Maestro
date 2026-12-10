@@ -13,7 +13,7 @@ def interrupted(_signal, _frame):
 signal.signal(signal.SIGTERM, interrupted)
 
 def fixture(delay):
- root=pathlib.Path(tempfile.mkdtemp(prefix='nm-manager-smoke-'))
+ root=pathlib.Path(tempfile.mkdtemp(prefix='nm-manager #?-'))
  for d in ['scripts','apps/api/src','apps/web/node_modules/next/dist/bin','packages/core/src','packages/core/config','packages/shared/src','packages/llm/src']:(root/d).mkdir(parents=True,exist_ok=True)
  for f in ['dev.sh','dev-manager.mjs','api-watch.mjs']:shutil.copyfile(repo/'scripts'/f,root/'scripts'/f)
  (root/'scripts/lib').mkdir()
@@ -21,10 +21,11 @@ def fixture(delay):
   shutil.copyfile(repo/'scripts/lib'/f,root/'scripts/lib'/f)
  (root/'node_modules').symlink_to(repo/'node_modules',target_is_directory=True)
  (root/'apps/api/node_modules').symlink_to(repo/'apps/api/node_modules',target_is_directory=True)
- (root/'package.json').write_text(json.dumps({'private':True,'scripts':{'dev':'exec bash scripts/dev.sh'}}))
+ (root/'package.json').write_text(json.dumps({'private':True,'type':'module','scripts':{'dev':'exec bash scripts/dev.sh'}}))
+ (root/'apps/web/node_modules/next/package.json').write_text('{"type":"commonjs"}')
  (root/'pnpm-workspace.yaml').write_text("packages:\n  - 'apps/*'\n")
  for name in ['api','web']:
-  (root/f'apps/{name}/package.json').write_text(json.dumps({'name':f'nm-{name}-probe','private':True,
+  (root/f'apps/{name}/package.json').write_text(json.dumps({'name':f'nm-{name}-probe','private':True,'type':'module',
    'scripts':{'dev':f'exec bash ../../scripts/dev.sh {name}'}}))
  (root/'apps/api/src/server.ts').write_text('''import {writeFileSync} from 'node:fs';
 console.log('API_READY pid='+process.pid);let closing=false;
@@ -97,7 +98,7 @@ def run(mode,delay):
    assert all(row[0]==shell for row in scan(root)),scan(root)
    print('PASS background',flush=True)
    return
-  if mode=='tty':
+  if mode.startswith('tty'):
    shell,fd=pty.fork()
    if shell==0:
     os.chdir(root);os.execvp('bash',['bash','--noprofile','--norc','-i'])
@@ -117,6 +118,20 @@ def run(mode,delay):
    os.write(fd,b'\x03')
    time.sleep(.1)
    os.write(fd,b'\x03')
+  elif mode.startswith('tty_'):
+   if mode=='tty_term':
+    target=next(row[0] for row in scan(root) if row[1]==shell)
+   else:
+    flag=b'--terminal-job' if mode=='tty_job_kill' else b'--controller'
+    target=next(row[0] for row in scan(root) if flag in row[4])
+   started=time.monotonic()
+   os.kill(target,signal.SIGTERM if mode=='tty_term' else signal.SIGKILL)
+   out=read_until(fd,'MANAGER_EXIT=0' if mode=='tty_term' else 'MANAGER_EXIT=137',out,timeout=10)
+   assert b'API_CLEANED' in out and b'WEB_CLEANED' in out, out.decode(errors='replace')[-3000:]
+   assert time.monotonic()-started >= delay/1000-.1
+   assert all(row[0]==shell for row in scan(root)), scan(root)
+   print('PASS',mode,flush=True)
+   return
   elif mode=='pnpm_term':os.kill(proc.pid,signal.SIGTERM)
   elif mode=='controller_kill':
    r=[r for r in scan(root) if b'--controller' in r[4]]
@@ -152,7 +167,7 @@ def run(mode,delay):
   print('PASS',mode,round(elapsed,2),flush=True)
  finally:
   cleanup(root,known)
-  if fd is not None and mode in ('tty','background'):os.close(fd)
+  if fd is not None and (mode.startswith('tty') or mode=='background'):os.close(fd)
 
 def read_until(fd, text, output, timeout=20):
  end=time.monotonic()+timeout
@@ -171,7 +186,9 @@ def hot_reload():
   (root/'apps/api/src/server.ts').write_text('''import {value} from '../../../packages/shared/src/helper.ts';
 import {readFileSync} from 'node:fs';
 const policy=readFileSync(new URL('../../../packages/core/config/policy.yaml',import.meta.url),'utf8').trim();
+if(value==='slow'){console.log('API_LOADING');await new Promise(resolve=>setTimeout(resolve,5000));}
 console.log('API_VERSION '+value+' '+policy);
+process.send?.({type:'api-listening'});
 let stopping=false;process.on('SIGTERM',()=>{if(stopping)return;stopping=true;console.log('API_RELOADING');setTimeout(()=>process.exit(0),1300)});
 setInterval(()=>{},1000);
 ''')
@@ -182,9 +199,17 @@ setInterval(()=>{},1000);
   out=read_until(fd,'API_RELOADING',out)
   policy.write_text('policy-v2\n')
   out=read_until(fd,'API_VERSION v2 policy-v2',out)
+  helper.write_text('export const value = ;\n')
+  out=read_until(fd,'API 热重载启动失败',out)
+  helper.write_text("export const value='fixed'\n")
+  out=read_until(fd,'API_VERSION fixed policy-v2',out)
+  helper.write_text("export const value='slow'\n")
+  out=read_until(fd,'API_LOADING',out)
+  helper.write_text("export const value='latest'\n")
+  out=read_until(fd,'API_VERSION latest policy-v2',out)
   os.kill(proc.pid,signal.SIGTERM)
   proc.wait(timeout=15);out+=drain(fd)
-  assert out.count(b'API_VERSION ')==2, out.decode(errors='replace')[-3000:]
+  assert out.count(b'API_VERSION ')==4 and out.count(b'WEB_READY')==1, out.decode(errors='replace')[-3000:]
   assert proc.returncode==0, out.decode(errors='replace')[-3000:]
   assert not scan(root), scan(root)
   print('PASS hot_reload',flush=True)
@@ -200,6 +225,93 @@ def fatal():
   assert not scan(root), scan(root)
   print('PASS fatal',flush=True)
  finally:cleanup(root,known)
+
+def suspend_job(mode):
+    root = fixture(100)
+    fd = None
+    try:
+        manager = root / 'scripts/dev-manager.mjs'
+        manager.write_text(manager.read_text().replace('const heartbeatTimeoutMs = 15_000;', 'const heartbeatTimeoutMs = 2_500;'))
+        shell, fd = pty.fork()
+        if shell == 0:
+            os.chdir(root)
+            os.execvp('bash', ['bash', '--noprofile', '--norc', '-i'])
+        os.write(fd, b'pnpm dev\n')
+        out = read_until(fd, 'WEB_READY', b'')
+        out = read_until(fd, 'API_READY', out)
+        launcher_group = os.getpgid(next(r[0] for r in scan(root) if r[1] == shell))
+        os.write(fd, b'\x1a')
+        out = read_until(fd, 'Stopped', out)
+        assert os.tcgetpgrp(fd) == os.getpgid(shell)
+        time.sleep(3)
+        for kind in (b'api-watch.mjs', b'/dist/bin/next'):
+            members = [r for r in scan(root) if any(kind in a for a in r[4])]
+            assert members and all((pathlib.Path('/proc') / str(r[0]) / 'stat').read_text().rsplit(')', 1)[1].split()[0] == 'T' for r in members)
+        if mode == 'suspend_kill':
+            os.kill(launcher_group, signal.SIGKILL)
+            deadline = time.monotonic() + 10
+            while any(r[0] != shell for r in scan(root)) and time.monotonic() < deadline:
+                time.sleep(.1)
+        else:
+            os.write(fd, b"fg; printf 'RESUMED_EXIT=%s\\n' \"$?\"\n")
+            deadline = time.monotonic() + 5
+            while os.tcgetpgrp(fd) == os.getpgid(shell) and time.monotonic() < deadline:
+                time.sleep(.05)
+            time.sleep(.4)
+            os.write(fd, b'\x03')
+            read_until(fd, 'RESUMED_EXIT=0', out)
+        assert all(r[0] == shell for r in scan(root))
+        print('PASS', mode, flush=True)
+    finally:
+        cleanup(root, {})
+        if fd is not None:
+            os.close(fd)
+
+def wall_clock():
+    root = fixture(100)
+    try:
+        # 两端的定时器照常工作，只把第一轮心跳观察到的实时时间向前拨一分钟。
+        preload = root / 'clock.mjs'
+        preload.write_text("const now = Date.now; const start = performance.now(); Date.now = () => now() + (performance.now() - start > 800 ? 60000 : 0);")
+        proc = subprocess.Popen(['pnpm', 'dev'], cwd=root, env={**os.environ, 'NODE_OPTIONS': '--import ' + preload.as_uri()},
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+        out = read_until(proc.stdout.fileno(), 'API_READY', b'')
+        time.sleep(2.5)
+        assert proc.poll() is None
+        proc.terminate()
+        proc.wait(timeout=15)
+        assert proc.returncode == 0, out + drain(proc.stdout.fileno())
+        assert not scan(root)
+        print('PASS wall_clock', flush=True)
+    finally:
+        cleanup(root, {})
+
+def offline_recovery():
+    # 自建临时会话和停机的回环测试目标。即使数据库清理报错，两层进程也必须先退出。
+    root = fixture(100)
+    try:
+        runner = repo / 'scripts/test-db-runner.ts'
+        source = """const {spawn, fork} = require('node:child_process');
+const leaf = spawn(process.execPath, ['-e', "process.on('SIGTERM',()=>{});process.send('ready');setInterval(()=>{},1000)"],
+  {stdio:['ignore','inherit','inherit','ipc']});
+process.on('SIGTERM',()=>{});
+leaf.once('message', () => {
+  const recovery = fork(process.argv[1], ['--recover', require('node:crypto').randomBytes(12).toString('hex'),
+    '123', '10', 'database', String(process.pid)], {execArgv:['--experimental-transform-types'],detached:true,
+    stdio:['ignore','inherit','inherit','ipc']});
+  recovery.on('message', () => {});
+});"""
+        url = 'postgresql://fixture@127.0.0.1:1/fixture'
+        env = {**os.environ, 'DATABASE_URL': url, 'APP_DATABASE_URL': url, 'SYSTEM_DATABASE_URL': url,
+               'POSTGRES_DB': 'fixture', 'POSTGRES_USER': 'fixture', 'GITEA_ADMIN_TOKEN': ''}
+        result = subprocess.run(['node', '-e', source, str(runner)], cwd=root, env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True, timeout=15)
+        assert result.returncode == -signal.SIGKILL, result.stdout
+        assert '测试资源清理失败'.encode() in result.stdout, result.stdout
+        assert not scan(root), scan(root)
+        print('PASS offline_recovery', flush=True)
+    finally:
+        cleanup(root, {})
 
 def detached_child():
  root=fixture(100);known={}
@@ -298,10 +410,20 @@ def runtime_shutdown(mode: str) -> None:
         (root / 'scripts/runtime-dev-check.mjs').write_text(script)
         shutil.copyfile(repo / 'scripts/lib/test-directories.mjs', root / 'scripts/lib/test-directories.mjs')
         (root / 'scripts/runtime-check.mjs').write_text("console.log('PROBE_DONE')")
-        listen = "createServer((req, res) => res.end('ok')).listen(PORT, '127.0.0.1');"
-        (root / 'scripts/api-watch.mjs').write_text(
-            "import { createServer } from 'node:http';\n" + listen.replace('PORT', 'Number(process.env.PORT)') +
-            "\nprocess.on('SIGTERM', () => process.exit(0));"
+        web = root / 'apps/web'
+        for name in ['app', 'src', '.next/dev/types']:
+            (web / name).mkdir(parents=True, exist_ok=True)
+        for name in ['next.config.ts', 'tsconfig.json']:
+            (web / name).write_text('{}')
+        types = web / '.next/dev/types/routes.d.ts'
+        types.write_text('export {};')
+        declaration = 'import "./.next/dev/types/routes.d.ts";'
+        (web / 'next-env.d.ts').write_text(declaration)
+        (root / 'scripts/runtime-api.ts').write_text(
+            "import { createServer } from 'node:http';\n"
+            "const server = createServer((req, res) => res.end(JSON.stringify({ok:true, service:'narrative-maestro-api'})));"
+            "server.listen(0, '127.0.0.1', () => process.send({type:'api-listening', port:server.address().port}));"
+            "process.on('SIGTERM', () => process.exit(0));"
         )
         handlers = {
             'runtime_timeout': '() => {}',
@@ -309,14 +431,24 @@ def runtime_shutdown(mode: str) -> None:
             'runtime_ok': '() => process.exit(0)'
         }
         (root / 'apps/web/node_modules/next/dist/bin/next').write_text(
-            "const { createServer } = require('node:http');\n" + listen.replace('PORT', 'Number(process.argv.at(-1))') +
+            """const {createServer} = require('node:http');
+const fs = require('node:fs');
+fs.writeFileSync('next-env.d.ts', 'generated in test');
+const server = createServer((req,res) => res.end(req.url === '/nm-runtime-owner.txt' ? fs.readFileSync('public/nm-runtime-owner.txt') : 'ok'));
+const clean = require(process.env.NM_PROBE_NEXT_CLEAN).recursiveDeleteSyncWithAsyncRetries;
+clean(process.env.NM_PROBE_WEB_DIST, new Set(['cache','dev','diagnostics','lock','trace'])).then(() => {
+  server.listen(Number(process.argv.at(-1)), '127.0.0.1', () => console.log('Local: http://127.0.0.1:'+server.address().port));
+});
+""" +
             f"\nprocess.on('SIGTERM', {handlers[mode]});"
         )
         supervisor = """const { fork } = require('node:child_process');
 const child = fork('scripts/runtime-dev-check.mjs', [], { stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
 child.on('message', (message) => console.log('OWNER', message.type));
 child.on('exit', (code) => { process.exitCode = code ?? 1; });"""
-        env = {**os.environ, 'NM_TEST_APP_ROLE': 'nm_test_app_abcdef0123456789abcdef01'}
+        env = {**os.environ, 'NM_TEST_APP_ROLE': 'nm_test_app_abcdef0123456789abcdef01',
+               'NM_PROBE_NEXT_CLEAN': str(repo / 'apps/web/node_modules/next/dist/lib/recursive-delete.js'),
+               'NM_PROBE_WEB_DIST': str(web / '.next')}
         result = subprocess.run(
             ['node', '-e', supervisor], cwd=root, env=env, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, timeout=15
@@ -324,6 +456,7 @@ child.on('exit', (code) => { process.exitCode = code ?? 1; });"""
         assert b'PROBE_DONE' in result.stdout, result.stdout
         assert result.returncode == (0 if mode == 'runtime_ok' else 1), result.stdout
         assert (b'OWNER runtime-shutdown-timeout' in result.stdout) == (mode == 'runtime_timeout'), result.stdout
+        assert (web / 'next-env.d.ts').read_text() == declaration and types.is_file()
         assert not scan(root), scan(root)
         print('PASS', mode, flush=True)
     finally:
@@ -334,6 +467,9 @@ if __name__=='__main__':
  if mode.startswith('runtime_'):runtime_shutdown(mode)
  elif mode=='hot_reload':hot_reload()
  elif mode=='fatal':fatal()
+ elif mode.startswith('suspend_'):suspend_job(mode)
+ elif mode=='wall_clock':wall_clock()
+ elif mode=='offline_recovery':offline_recovery()
  elif mode=='detached_child':detached_child()
  elif mode=='timeout':timeout()
  elif mode=='api_only':app_mode('api')

@@ -58,7 +58,8 @@ async function worker(mode, webArgs) {
   const childClosures = [];
   let stopping = false;
   let failed = false;
-  let lastHeartbeat = Date.now();
+  let lastHeartbeat = performance.now();
+  let paused = false;
   /** @type {() => void} */
   let finish = () => {
     throw new Error("监督者完成回调尚未初始化");
@@ -73,6 +74,7 @@ async function worker(mode, webArgs) {
     if (abnormal) failed = true;
     if (stopping) return;
     stopping = true;
+    if (paused) signalGroup(process.pid, "SIGCONT");
     console.log(`开发服务收到 ${reason}，等待 API 和 Web 关闭…`);
     if (abnormal) {
       // 子管理器异常退出时，其孙进程可能已失去直接父进程；同组广播覆盖这些仍存活的进程。
@@ -105,7 +107,15 @@ async function worker(mode, webArgs) {
 
   process.on("message", (message) => {
     if (typeof message !== "object" || message === null || !("type" in message)) return;
-    if (message?.type === "heartbeat") lastHeartbeat = Date.now();
+    if (message?.type === "heartbeat") lastHeartbeat = performance.now();
+    if (message.type === "pause" && !stopping) {
+      paused = true;
+      send({ type: "paused" });
+    }
+    if (message.type === "resume") {
+      paused = false;
+      lastHeartbeat = performance.now();
+    }
     if (message?.type === "stop")
       void stop("reason" in message && typeof message.reason === "string" ? message.reason : "退出");
   });
@@ -116,7 +126,7 @@ async function worker(mode, webArgs) {
   }
   const heartbeat = setInterval(() => {
     send({ type: "heartbeat" });
-    if (Date.now() - lastHeartbeat > heartbeatTimeoutMs) void stop("启动器失联", true);
+    if (!paused && performance.now() - lastHeartbeat > heartbeatTimeoutMs) void stop("启动器失联", true);
   }, heartbeatMs);
 
   for (const spec of commands(mode, webArgs)) {
@@ -151,23 +161,32 @@ async function worker(mode, webArgs) {
   process.exitCode = failed ? 1 : 0;
 }
 
-/** @param {DevMode} mode @param {number} wrapperPid @param {number} originalParentPid @param {string[]} webArgs */
-async function controller(mode, wrapperPid, originalParentPid, webArgs) {
-  if ((await parentOf(wrapperPid)) !== originalParentPid || process.ppid !== wrapperPid) {
+/** @param {DevMode} mode @param {number} jobPid @param {number} wrapperPid @param {number} originalParentPid @param {string[]} webArgs */
+async function controller(mode, jobPid, wrapperPid, originalParentPid, webArgs) {
+  const attached = async () =>
+    process.ppid === jobPid &&
+    (jobPid === wrapperPid || (await parentOf(jobPid)) === wrapperPid) &&
+    (await parentOf(wrapperPid)) === originalParentPid;
+  if (!(await attached())) {
     throw new Error("无法确认开发启动器的父子关系");
   }
   const child = spawn(process.execPath, [script, "--worker", mode, ...webArgs], {
     cwd: root,
     detached: true,
     shell: false,
-    stdio: ["ignore", "inherit", "inherit", "ipc"]
+    // 前台监督者继承收尾管道的写端。即使作业 shell 或控制器先退出，pnpm 仍等待本组回收。
+    stdio:
+      jobPid === wrapperPid
+        ? ["ignore", "inherit", "inherit", "ipc"]
+        : ["ignore", "inherit", "inherit", "ipc", 5]
   });
   const pgid = child.pid;
   if (!pgid) throw new Error("无法启动开发监督者");
   let stopping = false;
   let failed = false;
   let workerFailed = false;
-  let lastHeartbeat = Date.now();
+  let pausing = false;
+  let lastHeartbeat = performance.now();
   let parentCheckRunning = false;
   let cleanupStarted = false;
   /** @type {NodeJS.Timeout | undefined} */
@@ -186,6 +205,19 @@ async function controller(mode, wrapperPid, originalParentPid, webArgs) {
     if (abnormal) failed = true;
     if (stopping) return;
     stopping = true;
+    if (pausing) {
+      signalGroup(pgid, "SIGCONT");
+      if (process.ppid === jobPid) {
+        process.kill(jobPid, "SIGCONT");
+        if (jobPid !== wrapperPid) {
+          void parentOf(jobPid)
+            .then((parent) => {
+              if (parent === wrapperPid) process.kill(wrapperPid, "SIGCONT");
+            })
+            .catch((error) => console.error("恢复开发作业失败：", error));
+        }
+      }
+    }
     if (child.connected) {
       child.send({ type: "stop", reason }, (error) => {
         if (error && child.connected) console.error("通知开发监督者停止失败：", error);
@@ -223,8 +255,27 @@ async function controller(mode, wrapperPid, originalParentPid, webArgs) {
 
   child.on("message", (message) => {
     if (typeof message !== "object" || message === null || !("type" in message)) return;
-    if (message?.type === "heartbeat" || message?.type === "ready") lastHeartbeat = Date.now();
+    if (message?.type === "heartbeat" || message?.type === "ready") lastHeartbeat = performance.now();
     if (message?.type === "timeout" || ("failed" in message && message.failed === true)) failed = true;
+    if (message.type === "paused" && pausing && !stopping) {
+      // 业务子树暂停，组长保持可运行，仍能在控制器断开时恢复并回收整组。
+      signalGroup(pgid, "SIGSTOP");
+      child.kill("SIGCONT");
+      process.kill(process.pid, "SIGSTOP");
+    }
+  });
+  process.on("SIGTSTP", () => {
+    if (stopping || pausing || !child.connected) return;
+    pausing = true;
+    child.send({ type: "pause" }, () => undefined);
+  });
+  // Bash 已让控制器在后台监护，只有外层作业实际被 fg/bg 恢复才会发此通知。
+  process.on("SIGUSR2", () => {
+    if (!pausing) return;
+    pausing = false;
+    lastHeartbeat = performance.now();
+    if (child.connected) child.send({ type: "resume" }, () => undefined);
+    signalGroup(pgid, "SIGCONT");
   });
   child.once("error", (error) => {
     console.error("启动开发监督者失败：", error);
@@ -248,7 +299,7 @@ async function controller(mode, wrapperPid, originalParentPid, webArgs) {
         if (error && child.connected) console.error("开发监督者心跳发送失败：", error);
       });
     }
-    if (!stopping && Date.now() - lastHeartbeat > heartbeatTimeoutMs) {
+    if (!stopping && !pausing && performance.now() - lastHeartbeat > heartbeatTimeoutMs) {
       console.error("开发监督者失联，停止受管进程组。");
       failed = true;
       workerFailed = true;
@@ -261,9 +312,9 @@ async function controller(mode, wrapperPid, originalParentPid, webArgs) {
     }
     if (parentCheckRunning || stopping) return;
     parentCheckRunning = true;
-    void parentOf(wrapperPid)
-      .then((parent) => {
-        if (parent !== originalParentPid || process.ppid !== wrapperPid) stop("启动进程退出", true);
+    void attached()
+      .then((alive) => {
+        if (!alive) stop("启动进程退出", true);
       })
       .catch((error) => {
         console.error("无法核实开发启动器父进程：", error);
@@ -284,20 +335,23 @@ if (mode !== "both" && mode !== "api" && mode !== "web") throw new Error("不支
 if (operation === "--worker") {
   await worker(mode, args);
 } else if (operation === "--controller") {
-  const [wrapper, parent, ...webArgs] = args;
+  const [job, wrapper, parent, ...webArgs] = args;
+  const jobPid = Number(job);
   const wrapperPid = Number(wrapper);
   const parentPid = Number(parent);
   if (
+    !Number.isSafeInteger(jobPid) ||
+    jobPid <= 1 ||
     !Number.isSafeInteger(wrapperPid) ||
     wrapperPid <= 1 ||
     !Number.isSafeInteger(parentPid) ||
-    parentPid <= 1
+    parentPid < 1
   ) {
     throw new Error("启动器 PID 无效");
   }
   // 保留项目默认端口。显式端口（含短参数连写）完整交给 Next CLI。
   const hasPort = webArgs.some((arg) => arg === "--port" || arg.startsWith("--port=") || /^-p/u.test(arg));
-  await controller(mode, wrapperPid, parentPid, hasPort ? webArgs : ["-p", "3000", ...webArgs]);
+  await controller(mode, jobPid, wrapperPid, parentPid, hasPort ? webArgs : ["-p", "3000", ...webArgs]);
 } else {
   throw new Error("不支持的开发管理命令");
 }

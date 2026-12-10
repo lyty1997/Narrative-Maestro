@@ -210,4 +210,43 @@ if [[ "$down_output" != *'cannot remove preserved legacy review markers'* ]]; th
 fi
 expect_equal "$(psql_test -tAX -c "SELECT count(*) FROM legacy_review_unresolved")" "1549" "拒绝回退后标记保留"
 expect_equal "$(psql_test -tAX -c "SELECT count(*) FROM nm_meta.schema_migrations")" "19" "拒绝回退后账本保留"
-echo "✓ 0019 旧库升级与回退保护验证通过"
+echo "▶ 从已有 0019 账本验证 0020 的审核预检"
+link_migrations 20 20
+target_id="$(psql_test -tAX -c "SELECT system_identifier::text || '/' || (SELECT oid FROM pg_database WHERE datname=current_database())::text FROM pg_control_system()")"
+if (cd "$TEST_ROOT" && set -a && . ./.env &&
+    NM_TEST_EXPECTED_MARKER=wrong-run node --experimental-transform-types scripts/migrate-review-basis.mjs 0020_review_request_streams "$target_id") > "$TEST_ROOT/target-0020.log" 2>&1; then
+  echo "✗ Node 迁移事务接受了异属测试库" >&2
+  exit 1
+fi
+grep -Fq "审核迁移测试库归属不符" "$TEST_ROOT/target-0020.log"
+bad_chapter=00000000-0000-7000-8000-000000000120
+psql_test -v chapter="$bad_chapter" <<'SQL'
+INSERT INTO event_store(event_id,tenant_id,project_id,stream_id,stream_revision,kind,payload)
+SELECT gen_random_uuid(),tenant_id,project_id,'wrong-stream',1,'review.auto_requested',
+       jsonb_build_object('chapter_id',id) FROM chapters WHERE id=:'chapter';
+SQL
+if psql_test --single-transaction --file=- < packages/core/migrations/0020_review_request_streams.sql > "$TEST_ROOT/direct-0020.log" 2>&1; then
+  echo "✗ 0020 SQL 允许绕过同事务预检" >&2
+  exit 1
+fi
+grep -Fq "0020 requires the db:migrate preflight" "$TEST_ROOT/direct-0020.log"
+if (cd "$TEST_ROOT" && bash scripts/db-migrate.sh) > "$TEST_ROOT/blocked-0020.log" 2>&1; then
+  echo "✗ 0020 接受了旧版 0019 已标记、实际有损坏请求的章节" >&2
+  exit 1
+fi
+grep -Fq "chapter=$bad_chapter" "$TEST_ROOT/blocked-0020.log"
+expect_equal "$(psql_test -tAX -c "SELECT count(*) FROM nm_meta.schema_migrations")" "19" "0020 失败后账本"
+expect_equal "$(psql_test -tAX -c "SELECT to_regclass('public.event_store_review_stream_idx') IS NULL")" "t" "0020 失败后无新索引"
+# 只归档夹具中的坏章节，保留不可变事件；剩余合法标记应能升级并幂等重跑。
+psql_test -c "UPDATE chapters SET deleted_at=now() WHERE id='$bad_chapter'"
+other_chapter=00000000-0000-7000-8000-000000000121
+psql_test -c "UPDATE chapters SET revision=8 WHERE id='$other_chapter'"
+if (cd "$TEST_ROOT" && bash scripts/db-migrate.sh) > "$TEST_ROOT/stale-0020.log" 2>&1; then
+  echo "✗ 0020 接受了与章节版本不匹配的历史标记" >&2
+  exit 1
+fi
+grep -Fq "chapter=$other_chapter" "$TEST_ROOT/stale-0020.log"
+psql_test -c "UPDATE chapters SET revision=7 WHERE id='$other_chapter'"
+(cd "$TEST_ROOT" && bash scripts/db-migrate.sh && bash scripts/db-migrate.sh)
+expect_equal "$(psql_test -tAX -c "SELECT count(*) FROM nm_meta.schema_migrations")" "20" "0020 成功重试"
+echo "✓ 0019 旧库升级、回退保护与 0020 重新预检通过"

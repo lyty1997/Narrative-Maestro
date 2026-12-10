@@ -178,17 +178,18 @@ volumes: { pgdata: {}, gitea: {}, caddy_data: {}, caddy_config: {} }
 ### 本地开发进程关闭
 
 `pnpm dev` 及 API、Web 的独立开发入口由 `scripts/dev.sh` 和 `scripts/dev-manager.mjs` 管理。
-启动器和独立监督者双向检查心跳；监督者负责 API、Web 及其 POSIX 进程组。API 直接由 Node 加载 tsx，
+启动器和独立监督者用单调时钟检查双向心跳；监督者负责 API、Web 及其 POSIX 进程组。API 和数据库测试入口由 Node 22 的 `--experimental-transform-types` 加载，
 受管监听器跟踪 API 和共享包源码及配置，等待旧进程关闭后再重启。之前的 `tsx watch` 最多等待 5 秒，
 与 API 的 45 秒关闭预算冲突；[上游实现](https://github.com/privatenumber/tsx/blob/v4.23.12/src/watch/index.ts)
 和 [pnpm 信号退出问题](https://github.com/pnpm/pnpm/issues/16964)分别记录了相关行为。
 
 - 终端单次 Ctrl+C 正常完成时，等待受管进程全部退出，根 `pnpm dev` 返回 0；因此调用方不能把 130 当作唯一的中断识别方式。
   API 关闭预算为 45 秒，监听器最多等待 47 秒，监督者在约 50 秒仍未收敛时报告错误并强制终止进程组。
-- 后台 SIGTERM、终端断开、启动器或监督者异常退出时，存活的一侧会通知并回收本次进程组；重复信号不跳过正在进行的关闭。
+- 在终端前台或后台向 pnpm 发出 SIGTERM，启动命令都会等待本次服务收尾。重复信号沿用正在进行的关闭。终端断开、启动器或监督者异常退出时，存活的一侧负责回收本次进程组。
   `pnpm test:runtime` 的真实 API/Web 由数据库测试监督者在自己的进程组内启动和等待。
   运行时探测结束后最多等待服务关闭 50 秒。超时会通知进程组所有者强退，意外信号和强退均使检查失败。
-- 连续保存在旧 API 关闭期间合并为一次重启。交互 shell 的后台作业保留原前台进程组。
+- 连续保存在旧 API 关闭期间合并为一次重启。已正常监听的 API 若在下一轮重载编译失败，保留 Web 和源码监听，下一次保存会重试。
+  初次启动失败、已监听进程崩溃及异常信号会使组合命令失败。前台作业支持 Ctrl+Z 暂停和 fg 恢复，后台作业保留原前台进程组。
   独立 Web 入口支持 Next 的参数，例如 `pnpm --filter @narrative-maestro/web dev --hostname 127.0.0.1 --port 4500`。
 - Next 开发进程可能为遥测发送创建 `detached` 子进程；受管进程的 `spawn` 和 `fork` 将此类子进程留在本次进程组，
   避免 Next 先退出后监督者误判全部结束。此处理依赖 Node 启动选项与 Next 的内部关闭行为，升级 Node 或 Next 时应重新验证。
@@ -204,14 +205,16 @@ Linux 本机已用真实 API/Web 和专属测试数据验证 HTTP 200、单次 C
 ### 本机统一服务与测试数据边界
 
 开发、调试、测试和验收共用本机原有 PostgreSQL、Valkey 和 Gitea，不维护独立常驻试用环境。数据库集成测试和
-运行时检查从 `scripts/test-db.sh` 进入，先确认配置指向本机同一数据库服务，再为每次运行创建随机专属库和业务/系统角色；
+运行时检查从 `scripts/test-db.sh` 进入，先确认配置指向本机同一数据库服务，再以 `template0` 为每次运行创建随机专属库和业务/系统角色；
 需要 Gitea 的用例另创建专属测试组织。测试结束后核对归属标记并删除。测试管理账号需具备创建数据库和角色的权限；原有业务库和共享角色不参与测试写入。
 直接调用数据库 Vitest 配置而没有专属资源时会拒绝运行。`pnpm test:db -- <测试文件>` 可限定选集。
 数据库选集按 Vitest 文件过滤器分配外部资源。真实写仓用例为 `chapter-publish-e2e` 和 `writer-generate-e2e`。
 仅 PostgreSQL 的选集可以在 Gitea 停机时运行。回收专属组织时先核对标记、组织 ID 及各仓库的 owner，
 逐页清仓，再删组织并验证 404。工作进程持续发送心跳，直至回收和完成通知结束。
+运行时检查和 rewrite 测试在工作区 `.vitest/next-apps/` 为每次运行创建独立应用根和类型入口，生产构建可以同时清理自己的 `.next`。API 与 Web 各自绑定回环随机端口，检查读取已绑定地址，并核对健康响应与本次 Web 实例标记。
+测试 worker 通过监督者的父子 IPC 接收资源。恢复者先核实并回收进程组，再清理专属目录、组织和数据库，数据库离线也会报告独立清理结果。
 
-三条数据库 URL 的库名放在路径中，角色放在用户名位置。测试入口允许连接串携带 `ssl`、`sslmode`、`connect_timeout`、
+三条数据库 URL 的库名放在路径中，角色放在用户名位置。测试入口先取 URL 显式端口，省略时取 `PGPORT`，两者均省略时使用 5432。测试入口允许连接串携带 `ssl`、`sslmode`、`connect_timeout`、
 `idle_timeout`、`max_lifetime`、`application_name` 和 `statement_timeout`，其余查询参数在连接前会被拒绝。
 管理连接在建库前核对本机服务的实际库名、角色和集群标识。建立迁移账本和执行每个版本的事务都先向 PostgreSQL
 核对这三项及临时库的本次运行标记，任何一项不符便终止该事务。

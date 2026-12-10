@@ -937,6 +937,9 @@ export function createWriterGenerationService(
             params: { project_id: chapter.projectId, chapter_id: chapter.id }
           });
         }
+        // Writer 成功时一定送审。已有历史流冲突时，在租约、模型调用和 Git 提交之前结束。
+        await reviewSubmissionStream(tx, chapter);
+        executionSignal.throwIfAborted();
 
         return {
           project,

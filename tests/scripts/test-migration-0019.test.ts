@@ -55,7 +55,23 @@ function fixture() {
   const docker = path.join(root, "bin/docker");
   writeFileSync(
     docker,
-    '#!/bin/sh\nprintf "%s\\n" "$*" >> "$FAKE_DOCKER_LOG"\ncase "$*" in *pg_control_system*) printf "test-cluster|2\\n";; esac\ncase " $* " in *" createdb "*) for dir in "$TMPDIR"/nm-migration-0019.*; do if [ -f "$dir/.env" ]; then cp "$dir/.env" "$TMPDIR/captured.env"; fi; done; if [ -n "${FAKE_OWNER_DIRECTORY:-}" ]; then printf foreign > "$FAKE_OWNER_DIRECTORY/.nm-test-owner"; printf keep > "$FAKE_OWNER_DIRECTORY/sentinel"; fi; exit 42;; esac\nexit 0\n'
+    `#!/bin/sh
+printf "%s\\n" "$*" >> "$FAKE_DOCKER_LOG"
+case "$*" in *pg_control_system*) printf "test-cluster|2\\n";; esac
+case " $* " in *" -v maintenance="*)
+  sql="$(cat)"
+  printf "%s\\n" "$sql" >> "$FAKE_DOCKER_LOG"
+  case "$sql" in *"CREATE DATABASE"*) ;; *) exit 0;; esac
+  for dir in "$TMPDIR"/nm-migration-0019.*; do
+    if [ -f "$dir/.env" ]; then cp "$dir/.env" "$TMPDIR/captured.env"; fi
+  done
+  if [ -n "$FAKE_OWNER_DIRECTORY" ]; then
+    printf foreign > "$FAKE_OWNER_DIRECTORY/.nm-test-owner"
+    printf keep > "$FAKE_OWNER_DIRECTORY/sentinel"
+  fi
+  exit 42;;
+esac
+`
   );
   chmodSync(docker, 0o755);
   return {
@@ -95,21 +111,23 @@ describe("0019 迁移测试资源所有权", () => {
     expect(result.stderr).toContain("只可对隔离 CI 实例");
   });
 
-  it("createdb 失败时绝不删除可能同名的既有数据库", () => {
+  it("同会话校验后建库失败时保留可能同名的既有数据库", () => {
     const item = fixture();
-    const result = item.run("1");
+    const result = item.run("1", { PGPORT: "15432" });
     expect(result.error).toBeUndefined();
     expect(result.status).not.toBe(0);
     const calls = readFileSync(item.log, "utf8");
-    expect(calls).toContain("createdb");
-    expect(calls).not.toContain("dropdb");
+    expect(calls).toMatch(
+      /current_database\(\) = :'maintenance'[\s\S]+identity mismatch[\s\S]+CREATE DATABASE/u
+    );
+    expect(calls).not.toContain("DROP DATABASE");
     const fixtureEnv = readFileSync(path.join(item.root, "captured.env"), "utf8");
-    const database = /createdb .* (nm_mig_0019_[a-f0-9]{24})/u.exec(calls)?.[1];
+    const database = /-v db=(nm_mig_0019_[a-f0-9]{24})/u.exec(calls)?.[1];
     expect(database).toBeDefined();
     expect(fixtureEnv.trim().split("\n")).toEqual([
       "POSTGRES_USER=narrative",
       `POSTGRES_DB=${database}`,
-      `DATABASE_URL=postgresql://narrative:b@127.0.0.1/${database}`
+      `DATABASE_URL=postgresql://narrative:b@127.0.0.1:15432/${database}`
     ]);
     expect(readdirSync(item.root).filter((name) => name.startsWith("nm-migration-0019."))).toEqual([]);
   });

@@ -29,6 +29,13 @@ export function parseTestDatabaseUrl(source: string, name: string): URL {
       [url.username, url.password, url.pathname].some((part) => decodeURIComponent(part).includes("\0"))
     )
       throw new Error();
+    // 固定 postgres.js 最终要连接的端口，供监督者、Vitest 和派生 URL 共用。
+    if (!url.port) {
+      const configured = process.env["PGPORT"] ?? "";
+      const port = configured === "" ? "5432" : configured;
+      if (!/^\d+$/u.test(port) || Number(port) < 1 || Number(port) > 65_535) throw new Error();
+      url.port = String(Number(port));
+    }
   } catch {
     throw new Error(`${name} 必须是有效的本机 PostgreSQL 连接`);
   }
@@ -37,6 +44,29 @@ export function parseTestDatabaseUrl(source: string, name: string): URL {
       throw new Error(`${name} 包含不支持的数据库连接参数`);
   }
   return url;
+}
+
+/** 以各自通过验证的连接为基准，只替换本次运行拥有的库及登录身份。 */
+export function testDatabaseUrl(base: URL, database: string, role?: { user: string; password: string }): URL {
+  const url = new URL(base.href);
+  url.pathname = `/${database}`;
+  if (role) {
+    url.username = role.user;
+    url.password = role.password;
+  }
+  return url;
+}
+
+export function testDatabaseEnvironment(
+  urls: { admin: URL; app: URL; system: URL },
+  item: { database: string; appRole: string; systemRole: string },
+  password: string
+) {
+  return {
+    DATABASE_URL: testDatabaseUrl(urls.admin, item.database).href,
+    APP_DATABASE_URL: testDatabaseUrl(urls.app, item.database, { user: item.appRole, password }).href,
+    SYSTEM_DATABASE_URL: testDatabaseUrl(urls.system, item.database, { user: item.systemRole, password }).href
+  };
 }
 
 interface ExpectedAdmin {

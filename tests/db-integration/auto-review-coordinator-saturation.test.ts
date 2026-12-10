@@ -16,6 +16,7 @@ import {
 } from "@narrative-maestro/core";
 import { createUuidV7 } from "@narrative-maestro/shared";
 import { roles } from "./test-roles.ts";
+import { parseTestDatabaseUrl } from "../../scripts/lib/test-database-target.ts";
 
 const unusedSettlementSource = {
   reconcile: () => Promise.reject(new Error("不得进行租户写入")),
@@ -23,9 +24,9 @@ const unusedSettlementSource = {
 };
 
 async function faultProxy(databaseUrl: string) {
-  const target = new URL(databaseUrl);
+  const target = parseTestDatabaseUrl(databaseUrl, "测试代理连接");
   const host = target.hostname;
-  const port = Number(target.port || "5432");
+  const port = Number(target.port);
   let dropReplies = false;
   let refuse = false;
   const sockets = new Set<Socket>();

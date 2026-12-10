@@ -8,8 +8,30 @@ import { describe, expect, it } from "vitest";
 
 describe.skipIf(process.platform !== "linux")("开发进程生命周期", () => {
   it.each([
+    ["0", "启动器 PID 无效"],
+    ["1", "无法确认开发启动器的父子关系"]
+  ])("父 PID %s 仍须通过真实进程链核验", (parent, message) => {
+    // 新控制器的直接父进程是 Vitest。即使声明合法的父 PID 1，伪造中间作业仍会被拒绝。
+    const wrapper = String(process.pid);
+    const wrongJob = String(process.pid + 1);
+    const result = spawnSync(
+      process.execPath,
+      ["scripts/dev-manager.mjs", "--controller", "api", wrongJob, wrapper, parent],
+      { encoding: "utf8", timeout: 5000 }
+    );
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(message);
+  });
+  it.each([
     "tty",
+    "tty_term",
+    "tty_job_kill",
+    "tty_controller_kill",
     "background",
+    "suspend_job",
+    "suspend_kill",
+    "wall_clock",
+    "offline_recovery",
     "pnpm_term",
     "controller_kill",
     "worker_kill",

@@ -87,11 +87,11 @@ export function signalGroup(pgid, signal) {
 
 /** @param {number} pgid @param {number} excludePid @param {number} timeoutMs */
 export async function waitForGroup(pgid, excludePid, timeoutMs) {
-  const deadline = Date.now() + timeoutMs;
+  const deadline = performance.now() + timeoutMs;
   while (true) {
     const members = (await processRows()).filter((row) => row.pgid === pgid && row.pid !== excludePid);
     if (members.length === 0) return true;
-    if (Date.now() >= deadline) return false;
+    if (performance.now() >= deadline) return false;
     await sleep(200);
   }
 }

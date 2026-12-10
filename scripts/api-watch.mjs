@@ -25,6 +25,7 @@ const watchers = [];
 let current;
 let closing = false;
 let failed = false;
+let servedOnce = false;
 /** @type {Promise<void> | undefined} */
 let restartPromise;
 /** @type {Promise<void> | undefined} */
@@ -33,11 +34,23 @@ let shutdownPromise;
 let debounce;
 
 function startApi() {
-  const child = spawn(process.execPath, ["--import", "tsx", "src/server.ts"], {
+  const child = spawn(process.execPath, ["--experimental-transform-types", "src/server.ts"], {
     cwd: apiDirectory,
     env: process.env,
     shell: false,
-    stdio: "inherit"
+    stdio: ["inherit", "inherit", "inherit", "ipc"]
+  });
+  let listening = false;
+  child.on("message", (message) => {
+    if (
+      typeof message === "object" &&
+      message !== null &&
+      "type" in message &&
+      message.type === "api-listening"
+    ) {
+      listening = true;
+      servedOnce = true;
+    }
   });
   /** @type {ApiRecord} */
   const record = { child, expectedStop: false, stopPromise: undefined, closed: Promise.resolve() };
@@ -49,11 +62,20 @@ function startApi() {
     });
     child.once("close", (code, signal) => {
       if (!record.expectedStop && !closing) {
-        console.error(`API 意外退出（code=${String(code)} signal=${String(signal)}）。`);
-        void shutdown(true);
-      } else if (signal !== null || code !== 0) {
-        failed = true;
-        console.error(`API 关闭失败（code=${String(code)} signal=${String(signal)}）。`);
+        if (servedOnce && !listening && !failed && signal === null && code !== 0) {
+          console.error("API 热重载启动失败，等待下一次保存。");
+          if (current === record) current = undefined;
+        } else {
+          console.error(`API 意外退出（code=${String(code)} signal=${String(signal)}）。`);
+          void shutdown(true);
+        }
+      } else {
+        // 替代进程在装配期间还没有安装退出处理器，可以被本监听器主动取消。
+        const cancelledStartup = record.expectedStop && child.killed && !listening && signal === "SIGTERM";
+        if (!cancelledStartup && (signal !== null || code !== 0)) {
+          failed = true;
+          console.error(`API 关闭失败（code=${String(code)} signal=${String(signal)}）。`);
+        }
       }
       resolvePromise();
     });

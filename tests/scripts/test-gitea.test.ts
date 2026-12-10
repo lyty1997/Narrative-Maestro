@@ -7,17 +7,19 @@ import { describe, expect, it } from "vitest";
 import { needsTestGitea, removeTestOrg } from "../../scripts/lib/test-gitea.ts";
 
 describe("Gitea 测试资源", () => {
-  it("按 Vitest 的实际文件过滤器识别写仓选集", () => {
-    expect(needsTestGitea(["outline-schema.test.ts", "-t", "chapter-publish-e2e"])).toBe(false);
-    expect(needsTestGitea(["--migration", "0019"])).toBe(false);
+  it("按 Vitest 的实际文件过滤器识别写仓选集", async () => {
+    expect(await needsTestGitea(["outline-schema.test.ts", "-t", "chapter-publish-e2e"])).toBe(false);
+    expect(await needsTestGitea(["--migration", "0019"])).toBe(false);
+    expect(await needsTestGitea(["--exclude", "**/*-e2e.test.ts"])).toBe(false);
     for (const args of [
       [],
       ["-t", "outline"],
       ["CHAPTER-PUBLISH-E2E"],
-      ["writer-generate-e2e.test.ts:35"],
+      ["tests/db-integration/writer-generate-e2e.test.ts:35"],
+      ["--exclude", "**/writer-generate-e2e.test.ts"],
       ["outline-schema", "writer-generate"]
     ])
-      expect(needsTestGitea(args)).toBe(true);
+      expect(await needsTestGitea(args)).toBe(true);
   });
 
   it.each(["owned", "foreign-org", "foreign-repo", "replaced"] as const)(

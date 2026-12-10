@@ -12,13 +12,17 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 
 import postgres from "postgres";
-import { checkReviewUpgrade } from "../packages/core/migrations/review-upgrade-preflight.ts";
+import { z } from "zod";
+import { checkReviewUpgrade, isReviewUpgrade } from "../packages/core/migrations/review-upgrade-preflight.ts";
 import { backfillAutoReviewWorkset } from "../packages/core/migrations/auto-review-workset-backfill.ts";
-import { signalGroup, waitForGroup } from "./lib/process-group.mjs";
+import { processRows, signalGroup, waitForGroup } from "./lib/process-group.mjs";
+import { testWebAppParent } from "./lib/next-options.mjs";
 import {
   dropTestDatabase,
   parseTestDatabaseUrl,
   runTestMigration,
+  testDatabaseEnvironment,
+  testDatabaseUrl,
   verifyTestAdmin
 } from "./lib/test-database-target.ts";
 import { assertTestDirectoryAvailable, cleanupTestDirectory } from "./lib/test-directories.mjs";
@@ -27,7 +31,6 @@ import { needsTestGitea, removeTestOrg } from "./lib/test-gitea.ts";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const script = fileURLToPath(import.meta.url);
-const loader = join(root, "apps/api/node_modules/tsx/dist/loader.mjs");
 const shutdownTimeoutMs = 55_000;
 
 interface Target {
@@ -61,7 +64,7 @@ function resources(id: string, withGitea: boolean): Resources {
   };
 }
 
-function databaseUrl(): URL {
+function databaseUrls(): { admin: URL; app: URL; system: URL } {
   const source = process.env["DATABASE_URL"];
   const appSource = process.env["APP_DATABASE_URL"];
   const systemSource = process.env["SYSTEM_DATABASE_URL"];
@@ -81,7 +84,7 @@ function databaseUrl(): URL {
   ) {
     throw new Error("数据库连接必须指向同一个已配置的本机服务和原始数据库");
   }
-  return url;
+  return { admin: url, app, system };
 }
 
 function connect(url: URL): postgres.Sql {
@@ -114,11 +117,12 @@ async function withMaintenanceConnection(
   try {
     const sql = await pool.reserve();
     try {
-      await verifyTestAdmin(sql, {
+      const identity = await verifyTestAdmin(sql, {
         database: decodeURIComponent(info.url.pathname.slice(1)),
         user: decodeURIComponent(info.url.username),
         clusterId: info.clusterId
       });
+      if (identity.ownerOid !== info.ownerOid) throw new Error("数据库测试管理角色已更换");
       await run(sql);
     } finally {
       sql.release();
@@ -144,7 +148,7 @@ async function assertAvailable(info: Target, item: Resources): Promise<void> {
 
 function testDirectories(item: Resources): readonly string[] {
   return [
-    join(root, "apps/web/.next/rewrite-tests", `nm-runtime-${item.id}`),
+    join(testWebAppParent(root), `nm-runtime-${item.id}`),
     join(tmpdir(), `nm-migration-0019-${item.id}`),
     join(tmpdir(), `nm-migration-runner-${item.id}`)
   ];
@@ -244,25 +248,13 @@ async function cleanup(info: Target, item: Resources): Promise<void> {
   if (errors.length) throw new AggregateError(errors, "测试资源清理失败");
 }
 
-function derivedUrl(base: URL, database: string, user?: string, password?: string): URL {
-  const url = new URL(base.href);
-  url.pathname = `/${database}`;
-  if (user !== undefined) url.username = user;
-  if (password !== undefined) url.password = password;
-  return url;
-}
-
 async function initialize(
   info: Target,
   item: Resources,
   password: string,
   shouldStop: () => boolean
 ): Promise<void> {
-  await withMaintenanceConnection(info, async (admin) => {
-    await admin.unsafe(`CREATE DATABASE "${item.database}"`);
-    await admin.unsafe(`COMMENT ON DATABASE "${item.database}" IS '${item.marker}'`);
-  });
-  const sql = connect(derivedUrl(info.url, item.database));
+  const sql = connect(testDatabaseUrl(info.url, item.database));
   const roles = testRoles(item.appRole, item.systemRole);
   const expected = {
     database: item.database,
@@ -285,15 +277,7 @@ async function initialize(
       const version = file.slice(0, -4);
       const migration = mapMigrationRoles(await readFile(join(directory, file), "utf8"), roles);
       await runTestMigration(sql, expected, async (tx) => {
-        if (
-          [
-            "0014_review_report_basis",
-            "0017_review_upgrade_boundary",
-            "0019_legacy_review_unresolved"
-          ].includes(version)
-        ) {
-          await checkReviewUpgrade(tx);
-        }
+        if (isReviewUpgrade(version)) await checkReviewUpgrade(tx, version);
         if (version === "0018_auto_review_workset") {
           await tx`LOCK TABLE projects, event_store IN SHARE MODE`;
           await tx`SELECT set_config('nm.review_workset_backfill', '1', true)`;
@@ -314,16 +298,61 @@ async function initialize(
   }
 }
 
-async function worker(item: Resources, expectedCluster: string, args: readonly string[]): Promise<void> {
-  const state = { stopRequested: false };
+const handoff = z.object({
+  type: z.literal("start"),
+  controller: z.number().int().positive(),
+  worker: z.number().int().positive(),
+  id: z.string().regex(/^[a-f0-9]{24}$/u),
+  clusterId: z.string().regex(/^\d+$/u),
+  ownerOid: z.number().int().positive(),
+  withGitea: z.boolean(),
+  args: z.array(z.string())
+});
+
+async function receiveHandoff(): Promise<z.infer<typeof handoff>> {
+  if (!process.connected) throw new Error("测试 worker 缺少监督者 IPC 移交");
+  return new Promise((accept, reject) => {
+    const cancel = (): void => {
+      clear();
+      reject(new Error("测试 worker 未收到监督者移交"));
+    };
+    const receive = (message: unknown): void => {
+      clear();
+      const grant = handoff.safeParse(message);
+      if (
+        !grant.success ||
+        !process.connected ||
+        grant.data.controller !== process.ppid ||
+        grant.data.worker !== process.pid
+      ) {
+        reject(new Error("测试 worker 的监督者或移交对象不匹配"));
+      } else accept(grant.data);
+    };
+    const timer = setTimeout(cancel, 15_000);
+    const clear = (): void => {
+      clearTimeout(timer);
+      process.off("disconnect", cancel);
+      process.off("message", receive);
+    };
+    process.once("disconnect", cancel);
+    process.once("message", receive);
+  });
+}
+
+async function worker(grant: z.infer<typeof handoff>): Promise<void> {
+  const { args, clusterId, ownerOid } = grant;
+  const item = resources(grant.id, grant.withGitea);
+  const urls = databaseUrls();
+  const info = { url: urls.admin, clusterId, ownerOid };
+  const state = { stopRequested: false, created: false };
   const isStopping = (): boolean => state.stopRequested;
   let child: ChildProcess | undefined;
-  let lastHeartbeat = Date.now();
+  let lastHeartbeat = performance.now();
   let forceTimer: NodeJS.Timeout | undefined;
   let recovering = false;
   const force = (): void => {
     if (recovering) return;
-    if (process.connected && Date.now() - lastHeartbeat <= 15_000) {
+    if (process.connected && performance.now() - lastHeartbeat <= 15_000) {
       process.send?.({ type: "force" }, () => undefined);
       // 连接仍在但启动器卡死时，心跳过期后由独立恢复者接管。
       setTimeout(force, 16_000);
@@ -334,12 +363,12 @@ async function worker(item: Resources, expectedCluster: string, args: readonly s
     const recovery = spawn(
       process.execPath,
       [
-        "--import",
-        loader,
+        "--experimental-transform-types",
         script,
         "--recover",
         item.id,
-        expectedCluster,
+        clusterId,
+        String(ownerOid),
         item.withGitea ? "gitea" : "database",
         String(process.pid)
       ],
@@ -369,18 +398,29 @@ async function worker(item: Resources, expectedCluster: string, args: readonly s
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, stop);
   process.on("message", (message: unknown) => {
     if (typeof message !== "object" || message === null || !("type" in message)) return;
-    if (message.type === "heartbeat") lastHeartbeat = Date.now();
+    if (message.type === "heartbeat") lastHeartbeat = performance.now();
     if (message.type === "stop") stop();
   });
   const heartbeat = setInterval(() => {
     if (process.connected) process.send?.({ type: "heartbeat" }, () => undefined);
-    if (Date.now() - lastHeartbeat > 15_000) stop();
+    if (performance.now() - lastHeartbeat > 15_000) stop();
   }, 1_000);
-  const info = await target(databaseUrl());
-  if (info.clusterId !== expectedCluster) throw new Error("数据库集群身份与启动时不一致");
+  if (!process.connected || process.ppid !== grant.controller) stop();
   let result = 1;
   try {
+    if (
+      !(await processRows()).some(
+        (row) => row.pid === process.pid && row.ppid === grant.controller && row.pgid === process.pid
+      )
+    )
+      throw new Error("测试 worker 没有监督者分配的独立进程组");
     const password = randomBytes(24).toString("hex");
+    if (isStopping()) throw new Error("数据库测试已中止");
+    await withMaintenanceConnection(info, async (admin) => {
+      await admin.unsafe(`CREATE DATABASE "${item.database}" TEMPLATE template0`);
+      state.created = true;
+      await admin.unsafe(`COMMENT ON DATABASE "${item.database}" IS '${item.marker}'`);
+    });
     await initialize(info, item, password, isStopping);
     if (isStopping()) throw new Error("数据库测试已中止");
     await createOrg(item);
@@ -388,9 +428,7 @@ async function worker(item: Resources, expectedCluster: string, args: readonly s
     console.log(`数据库测试使用本次临时库和专属角色：${item.database}`);
     const env: NodeJS.ProcessEnv = {
       ...process.env,
-      DATABASE_URL: derivedUrl(info.url, item.database).href,
-      APP_DATABASE_URL: derivedUrl(info.url, item.database, item.appRole, password).href,
-      SYSTEM_DATABASE_URL: derivedUrl(info.url, item.database, item.systemRole, password).href,
+      ...testDatabaseEnvironment(urls, item, password),
       NM_TEST_APP_ROLE: item.appRole,
       NM_TEST_SYSTEM_ROLE: item.systemRole,
       NM_TEST_CLUSTER_ID: info.clusterId,
@@ -458,8 +496,10 @@ async function worker(item: Resources, expectedCluster: string, args: readonly s
       }
     }
     try {
-      await cleanup(info, item);
-      console.log(`数据库测试专属资源已回收：${item.database}`);
+      if (state.created) {
+        await cleanup(info, item);
+        console.log(`数据库测试专属资源已回收：${item.database}`);
+      }
       if (isStopping()) result = 1;
       if (process.connected)
         await new Promise<void>((done) => {
@@ -478,33 +518,35 @@ async function worker(item: Resources, expectedCluster: string, args: readonly s
 }
 
 async function controller(args: readonly string[]): Promise<void> {
-  const info = await target(databaseUrl());
-  const item = resources(randomBytes(12).toString("hex"), needsTestGitea(args));
-  await assertAvailable(info, item);
   const originalParent = process.ppid;
-  const child = spawn(
-    process.execPath,
-    [
-      "--import",
-      loader,
-      script,
-      "--worker",
-      item.id,
-      info.clusterId,
-      item.withGitea ? "gitea" : "database",
-      ...args
-    ],
-    {
-      cwd: root,
-      detached: true,
-      shell: false,
-      stdio: ["ignore", "inherit", "inherit", "ipc"]
-    }
-  );
+  const info = await target(databaseUrls().admin);
+  const item = resources(randomBytes(12).toString("hex"), await needsTestGitea(args));
+  await assertAvailable(info, item);
+  const child = spawn(process.execPath, ["--experimental-transform-types", script, "--worker"], {
+    cwd: root,
+    detached: true,
+    shell: false,
+    stdio: ["ignore", "inherit", "inherit", "ipc"]
+  });
   const pgid = child.pid;
   if (!pgid) throw new Error("数据库测试监督者启动失败");
+  child.send(
+    {
+      type: "start",
+      controller: process.pid,
+      worker: pgid,
+      id: item.id,
+      clusterId: info.clusterId,
+      ownerOid: info.ownerOid,
+      withGitea: item.withGitea,
+      args
+    },
+    (error) => {
+      if (error) console.error("无法将测试资源移交给 worker：", error.message);
+    }
+  );
   const state = { stopping: false, finished: false, interrupted: false };
-  let lastHeartbeat = Date.now();
+  let lastHeartbeat = performance.now();
   let timer: NodeJS.Timeout | undefined;
   const stop = (): void => {
     state.interrupted = true;
@@ -523,7 +565,7 @@ async function controller(args: readonly string[]): Promise<void> {
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, stop);
   child.on("message", (message: unknown) => {
     if (typeof message !== "object" || message === null || !("type" in message)) return;
-    if (message.type === "heartbeat") lastHeartbeat = Date.now();
+    if (message.type === "heartbeat") lastHeartbeat = performance.now();
     if (message.type === "finished") state.finished = true;
     if (message.type === "force") {
       state.stopping = true;
@@ -533,7 +575,7 @@ async function controller(args: readonly string[]): Promise<void> {
   });
   const heartbeat = setInterval(() => {
     if (child.connected) child.send({ type: "heartbeat" }, () => undefined);
-    if (process.ppid !== originalParent || Date.now() - lastHeartbeat > 15_000) stop();
+    if (process.ppid !== originalParent || performance.now() - lastHeartbeat > 15_000) stop();
   }, 1_000);
   let result = await new Promise<number>((resolvePromise) => {
     child.once("error", (error) => {
@@ -560,30 +602,43 @@ async function controller(args: readonly string[]): Promise<void> {
   process.exitCode = state.interrupted ? 1 : result;
 }
 
-async function recover(item: Resources, expectedCluster: string, group: number): Promise<void> {
-  if (!process.connected || process.ppid !== group || !Number.isSafeInteger(group) || group <= 1) {
+async function recover(item: Resources, clusterId: string, ownerOid: number, group: number): Promise<void> {
+  const hasParent = (): boolean => process.connected && process.ppid === group;
+  if (!hasParent() || !Number.isSafeInteger(group) || group <= 1) {
     throw new Error("数据库恢复者父子关系无效");
   }
-  const info = await target(databaseUrl());
-  if (info.clusterId !== expectedCluster) throw new Error("数据库恢复者集群身份不匹配");
+  const rows = await processRows();
+  if (
+    !rows.some((row) => row.pid === group && row.pgid === group) ||
+    !rows.some((row) => row.pid === process.pid && row.ppid === group && row.pgid === process.pid) ||
+    !hasParent()
+  )
+    throw new Error("无法确认数据库测试进程组归属");
   process.send?.({ type: "ready" }, () => undefined);
   signalGroup(group, "SIGKILL");
   if (!(await waitForGroup(group, -1, 10_000))) throw new Error("数据库测试进程组未能回收");
-  await cleanup(info, item);
+  // 进程组回收只依赖已核实的父子关系。数据库不可达也要先回收进程及其他独立资源。
+  await cleanup({ url: databaseUrls().admin, clusterId, ownerOid }, item);
   console.log(`异常退出后的数据库测试资源已回收：${item.database}`);
 }
 
 const args = process.argv.slice(2);
 if (args[0] === "--worker") {
-  const [, id, cluster, scope, ...testArgs] = args;
-  if (!id || !cluster || !["gitea", "database"].includes(scope ?? ""))
-    throw new Error("数据库测试监督参数不完整");
-  await worker(resources(id, scope === "gitea"), cluster, testArgs);
+  if (args.length !== 1) throw new Error("测试 worker 只接受监督者 IPC 移交");
+  await worker(await receiveHandoff());
 } else if (args[0] === "--recover") {
-  const [, id, cluster, scope, group] = args;
-  if (!id || !cluster || !group || !["gitea", "database"].includes(scope ?? ""))
+  const [, id, cluster, owner, scope, group] = args;
+  const ownerOid = Number(owner);
+  if (
+    !id ||
+    !cluster ||
+    !Number.isSafeInteger(ownerOid) ||
+    ownerOid <= 0 ||
+    !group ||
+    !["gitea", "database"].includes(scope ?? "")
+  )
     throw new Error("数据库测试恢复参数不完整");
-  await recover(resources(id, scope === "gitea"), cluster, Number(group));
+  await recover(resources(id, scope === "gitea"), cluster, ownerOid, Number(group));
 } else {
   await controller(args);
 }

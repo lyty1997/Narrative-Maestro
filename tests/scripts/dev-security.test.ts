@@ -7,8 +7,10 @@
 import { spawnSync } from "node:child_process";
 import {
   chmodSync,
+  cpSync,
   lstatSync,
   mkdtempSync,
+  mkdirSync,
   readFileSync,
   readdirSync,
   rmSync,
@@ -78,6 +80,39 @@ describe("dev compose 默认暴露面", () => {
 });
 
 describe(".env owner-only 生命周期", () => {
+  it("在含空格、# 和 ? 的工作区通过真实 Node 加载 TypeScript 测试入口", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "nm db #?-"));
+    tempDirs.push(dir);
+    mkdirSync(path.join(dir, "scripts/lib"), { recursive: true });
+    cpSync("scripts/test-db.sh", path.join(dir, "scripts/test-db.sh"));
+    cpSync(ENV_HELPER, path.join(dir, "scripts/lib/env-file.sh"));
+    writeFileSync(path.join(dir, "package.json"), '{"type":"module"}');
+    writeFileSync(path.join(dir, ".env"), "", { mode: 0o600 });
+    writeFileSync(
+      path.join(dir, "scripts/test-db-runner.ts"),
+      'const loaded: string = "loaded"; console.log(loaded);'
+    );
+    const result = spawnSync("bash", ["scripts/test-db.sh"], { cwd: dir, encoding: "utf8" });
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(0);
+    expect(result.stdout.trim()).toBe("loaded");
+  });
+  it.each([0o644, 0o664, 0o600])("专用容量入口在 source 前检查权限 %i", (mode) => {
+    const { envFile } = fixture();
+    writeFileSync(envFile, "exit 23\n");
+    chmodSync(envFile, mode);
+    const result = spawnSync("bash", ["scripts/test-db.sh"], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        NM_TEST_GLOBAL_CONNECTION_LIMIT: "1",
+        NM_TEST_CAPACITY_ENV_FILE: envFile
+      }
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(mode === 0o600 ? 23 : 1);
+    expect(statSync(envFile).mode & 0o777).toBe(mode);
+  });
   it("umask 002 下首次创建及 token 原子更新后都保持 0600，且不输出 token", () => {
     const { dir, envFile, example } = fixture();
     const token = "dummy-secret-token";

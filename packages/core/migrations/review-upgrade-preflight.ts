@@ -25,6 +25,7 @@ interface ReviewingRow {
   git_ref: string | null;
   request: ReviewSettlementEvent | null;
   ambiguous: boolean | null;
+  missingAllowed: boolean;
   origin: ReviewSettlementEvent | null;
   member: boolean;
   operation: ReviewProjectionOperation | null;
@@ -58,9 +59,20 @@ function validRequest(row: ReviewingRow): boolean {
   );
 }
 
-export async function checkReviewUpgrade(tx: postgres.TransactionSql): Promise<void> {
+export function isReviewUpgrade(version: string): boolean {
+  return [
+    "0014_review_report_basis",
+    "0017_review_upgrade_boundary",
+    "0019_legacy_review_unresolved",
+    "0020_review_request_streams"
+  ].includes(version);
+}
+
+export async function checkReviewUpgrade(tx: postgres.TransactionSql, version?: string): Promise<void> {
   // SHARE 锁一直持有到迁移及账本一起提交，避免旧写入在预检通过后夹入。
   await tx`LOCK TABLE projects, chapters, rules, tenant_members, event_store, idempotency_keys IN SHARE MODE`;
+  const markersExist = version === "0020_review_request_streams";
+  if (markersExist) await tx`LOCK TABLE legacy_review_unresolved IN SHARE MODE`;
   const examples: string[] = [];
   const counts = { rule: 0, chapter: 0 };
   function invalid(kind: keyof typeof counts, id: string): void {
@@ -99,6 +111,13 @@ export async function checkReviewUpgrade(tx: postgres.TransactionSql): Promise<v
       FROM latest_per_stream
     )
     SELECT c.id, c.project_id, c.revision, c.git_ref, to_jsonb(r) AS request, cr.ambiguous, to_jsonb(o) AS origin,
+      ${
+        markersExist
+          ? tx`EXISTS(SELECT FROM legacy_review_unresolved l WHERE l.tenant_id=c.tenant_id
+        AND l.project_id=c.project_id AND l.chapter_id=c.id AND l.chapter_revision=c.revision
+        AND l.git_ref IS NOT DISTINCT FROM c.git_ref)`
+          : tx`true`
+      } AS "missingAllowed",
       m.user_id IS NOT NULL AS member, to_jsonb(op) AS operation,
       COALESCE((SELECT jsonb_agg(to_jsonb(s)) FROM (SELECT * FROM events s WHERE s."causeEventId"=r."eventId" AND s."tenantId"=c.tenant_id
         AND s.kind IN ('review.report_created','review.auto_failed') LIMIT 2) s), '[]'::jsonb) AS settlements
@@ -121,7 +140,7 @@ export async function checkReviewUpgrade(tx: postgres.TransactionSql): Promise<v
         !Number.isInteger(row.revision) ||
         row.revision < 1 ||
         row.ambiguous === true ||
-        (row.request !== null && !validRequest(row))
+        (row.request === null ? !row.missingAllowed : !validRequest(row))
       )
         invalid("chapter", row.id);
   }
@@ -129,5 +148,6 @@ export async function checkReviewUpgrade(tx: postgres.TransactionSql): Promise<v
     throw new Error(
       `审核升级预检失败，需显式修复 ${counts.rule} 条 Rule、${counts.chapter} 个章节（最多列出 20 条）：${examples.join(", ")}`
     );
-  await tx`SELECT set_config('nm.review_upgrade_checked','1',true)`;
+  // 0020 还核对已有标记。旧版本的预检凭据不能用于本次迁移。
+  await tx`SELECT set_config('nm.review_upgrade_checked',${markersExist ? version : "1"},true)`;
 }

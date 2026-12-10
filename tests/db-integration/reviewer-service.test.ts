@@ -12,6 +12,7 @@ import { drizzle } from "drizzle-orm/postgres-js";
 import { sql } from "drizzle-orm";
 import * as schema from "../../packages/core/src/db/schema.ts";
 import { PgAutoReviewProjectionRepository } from "../../packages/core/src/repositories/pg/auto-review-projection-repository.ts";
+import { checkReviewUpgrade } from "../../packages/core/migrations/review-upgrade-preflight.ts";
 import { roles } from "./test-roles.ts";
 import { Hono } from "hono";
 
@@ -834,23 +835,31 @@ function reviewHttpApp(
 
 describe("ReviewerService textual 真 PG 纵切", () => {
   it.each([
-    ["publish", false],
-    ["publish", true],
-    ["revert", false],
-    ["revert", true]
-  ] as const)("历史审核成功后 %s 再次送审，复用版本=%s", async (mode, reused) => {
+    ["publish", false, "无"],
+    ["publish", true, "无"],
+    ["revert", false, "无"],
+    ["revert", true, "无"],
+    ["publish", false, "预检前"],
+    ["revert", false, "预检前"],
+    ["publish", false, "Git 提交后"]
+  ] as const)("历史审核成功后 %s 再次送审，复用版本=%s，流冲突=%s", async (mode, reused, conflict) => {
     const seed = await seedReviewer("uppercase_ids");
     const harness = createHarness();
     const { ctx, chapterId, gitRef, projectId } = seed;
+    let head = gitRef;
+    const addConflictingStream = () => client.system`INSERT INTO event_store
+      (event_id, tenant_id, project_id, stream_id, stream_revision, kind, actor_type, entity_ref, payload, cause_event_id, git_ref)
+      SELECT ${createUuidV7()}, tenant_id, project_id, lower(stream_id), 100, kind, actor_type,
+             entity_ref, payload, cause_event_id, git_ref FROM event_store WHERE event_id=${seed.autoReviewRequestId}`;
+    const commitFile = vi.fn(async () => {
+      head = reused ? gitRef : "c".repeat(40);
+      if (conflict === "Git 提交后") await addConflictingStream();
+      return { sha: head, reused, previousContentLength: CURRENT_BODY.length };
+    });
     const chapters = createDecisionService({
       getFile: (_repo, _path, ref) =>
         Promise.resolve({ content: CURRENT_BODY, lastCommitSha: ref, blobSha: "b".repeat(40) }),
-      commitFile: () =>
-        Promise.resolve({
-          sha: reused ? gitRef : "c".repeat(40),
-          reused,
-          previousContentLength: CURRENT_BODY.length
-        })
+      commitFile
     });
     const app = reviewHttpApp(seed, seed, harness, chapters);
     try {
@@ -880,6 +889,7 @@ describe("ReviewerService textual 真 PG 纵切", () => {
         draftSessionId: createUuidV7()
       });
       const before = await chapters.getChapterDetail(ctx, chapterId);
+      if (conflict === "预检前") await addConflictingStream();
       const response = await app.request(`/chapters/${chapterId}/${mode}`, {
         method: "POST",
         headers: {
@@ -897,6 +907,13 @@ describe("ReviewerService textual 真 PG 纵切", () => {
             : { target_sha: gitRef })
         })
       });
+      if (conflict !== "无") {
+        expect(response.status).toBe(500);
+        expect(commitFile).toHaveBeenCalledTimes(conflict === "预检前" ? 0 : 1);
+        expect(head).toBe(conflict === "预检前" ? gitRef : "c".repeat(40));
+        expect((await chapters.getChapterDetail(ctx, chapterId)).chapter).toEqual(before.chapter);
+        return;
+      }
       expect(response.status).toBe(201);
       const read = await app.request(`/chapters/${chapterId}`);
       expect(read.status).toBe(200);
@@ -936,23 +953,26 @@ describe("ReviewerService textual 真 PG 纵切", () => {
       expect((await createDecisionService().getChapterDetail(seed.ctx, seed.chapterId)).chapter.status).toBe(
         "USER_REVIEW"
       );
-      // 在本次测试库还原旧写方写入另一物理流、0018 已将请求排除的升级前快照。
-      await admin.begin(async (tx) => {
-        await tx
-          .unsafe(readFileSync("packages/core/migrations/0020_review_request_streams.down.sql", "utf8"))
-          .simple();
-        await tx`set local session_replication_role = replica`;
-        await tx`update event_store set stream_id=lower(stream_id), stream_revision=stream_revision+100
-          where cause_event_id=${seed.autoReviewRequestId} and kind='review.report_created'`;
-      });
       const scan = () =>
         withSystemTransaction((db) =>
           db.autoReviewScan.findUnsettledAutoReviewRequest(seed.autoReviewRequestId)
         );
       expect(await scan()).toBeNull();
-      await admin.begin((tx) =>
-        tx.unsafe(readFileSync("packages/core/migrations/0020_review_request_streams.sql", "utf8")).simple()
-      );
+      await admin.begin(async (tx) => {
+        await tx`set local session_replication_role = replica`;
+        await tx`update event_store set stream_id=lower(stream_id), stream_revision=stream_revision+100
+          where cause_event_id=${seed.autoReviewRequestId} and kind='review.report_created'`;
+        await tx`set local session_replication_role = origin`;
+        // 在临时表还原本租户的 0019 输入。预检、0020 DDL 和实际工作集回填共用事务。
+        await tx`CREATE TEMP TABLE projects ON COMMIT DROP AS SELECT * FROM public.projects WHERE tenant_id=${seed.ctx.tenantId}`;
+        await tx`CREATE TEMP TABLE rules ON COMMIT DROP AS SELECT * FROM public.rules WHERE tenant_id=${seed.ctx.tenantId}`;
+        await tx`CREATE TEMP TABLE event_store ON COMMIT DROP AS SELECT * FROM public.event_store WHERE tenant_id=${seed.ctx.tenantId}`;
+        await tx`ALTER TABLE pg_temp.event_store DROP COLUMN review_stream_key, DROP COLUMN review_entity_key, DROP COLUMN review_payload_key`;
+        await checkReviewUpgrade(tx, "0020_review_request_streams");
+        await tx
+          .unsafe(readFileSync("packages/core/migrations/0020_review_request_streams.sql", "utf8"))
+          .simple();
+      });
       expect(await scan()).toMatchObject({
         kind: "invalid",
         item: { requestId: seed.autoReviewRequestId, reason: "invalid_settlement" }
