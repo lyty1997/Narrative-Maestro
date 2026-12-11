@@ -22,7 +22,6 @@ export function parseTestDatabaseUrl(source: string, name: string): URL {
     url = new URL(source);
     if (
       !["postgres:", "postgresql:"].includes(url.protocol) ||
-      !["127.0.0.1", "localhost", "[::1]"].includes(url.hostname) ||
       url.hash ||
       !url.username ||
       !url.pathname.slice(1) ||
@@ -39,6 +38,9 @@ export function parseTestDatabaseUrl(source: string, name: string): URL {
   } catch {
     throw new Error(`${name} 必须是有效的本机 PostgreSQL 连接`);
   }
+  // postgres.js 3.4.x 按冒号拆分 URL 的主机，无法用 [::1] 指定回环地址。
+  if (!["127.0.0.1", "localhost"].includes(url.hostname))
+    throw new Error(`${name} 的主机必须为 127.0.0.1 或 localhost`);
   for (const [key, value] of url.searchParams) {
     if (!testConnectionOptions.has(key) || value.includes("\0"))
       throw new Error(`${name} 包含不支持的数据库连接参数`);

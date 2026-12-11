@@ -46,10 +46,7 @@ Narrative Maestro 是一个面向长篇作品的 AI 辅助创作项目。它希�
 2. 仅在 `.env` 不存在时从示例创建，已有文件不要覆盖：
 
    ```bash
-   if [ ! -e .env ]; then
-     umask 077
-     cp .env.example .env
-   fi
+   . ./scripts/lib/env-file.sh && ensure_private_env_file .env .env.example
    ```
 
    首次配置时，用编辑器在 `.env` 中设置本地开发登录，邮箱和密码自行替换；修改已有行或取消对应行的注释，避免重复：
@@ -79,14 +76,15 @@ Narrative Maestro 是一个面向长篇作品的 AI 辅助创作项目。它希�
 
    ```bash
    (
+     . ./scripts/lib/env-file.sh || exit 1
      set -a
-     . ./.env || exit 1
+     source_private_env_file ./.env || exit 1
      set +a
      pnpm dev
    )
    ```
 
-   打开 <http://127.0.0.1:3000>，使用 `.env` 里的开发邮箱和密码登录。默认 API 端口为 `3002`；如更改 API 端口，还需相应配置 `WEB_API_PROXY_TARGET`。按 `Ctrl+C` 停止网页和 API；Docker 数据服务和数据卷会保留。
+   网页和开发 API 默认都只监听 `127.0.0.1`。打开 <http://127.0.0.1:3000>，使用 `.env` 里的开发邮箱和密码登录。默认 API 端口为 `3002`；如更改 API 端口，还需相应配置 `WEB_API_PROXY_TARGET`。按 `Ctrl+C` 停止网页和 API；Docker 数据服务和数据卷会保留。
 
 ## 技术与目录
 

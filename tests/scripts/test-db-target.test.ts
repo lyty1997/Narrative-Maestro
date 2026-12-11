@@ -13,6 +13,20 @@ const config = { DATABASE_URL: base, APP_DATABASE_URL: base, SYSTEM_DATABASE_URL
 
 describe("测试运行器的连接边界", () => {
   afterEach(() => vi.unstubAllEnvs());
+  it.each(["127.0.0.1", "localhost"])("允许的回环主机 %s 与驱动使用的主机一致", async (host) => {
+    const url = parseTestDatabaseUrl(`postgresql://fixture@${host}/fixture`, "DATABASE_URL");
+    const driver = postgres(url.href);
+    try {
+      expect(driver.options.host).toEqual([host]);
+    } finally {
+      await driver.end();
+    }
+  });
+  it("在驱动连接前拒绝 IPv6 字面地址", () => {
+    expect(() => parseTestDatabaseUrl("postgresql://fixture@[::1]:5432/fixture", "DATABASE_URL")).toThrow(
+      /DATABASE_URL.*127\.0\.0\.1.*localhost/
+    );
+  });
   it.each([
     [undefined, "", "5432"],
     ["", "", "5432"],

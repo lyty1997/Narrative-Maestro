@@ -41,7 +41,16 @@ function commands(mode, webArgs) {
     result.push({
       name: "Web",
       command: process.execPath,
-      args: [join(root, "apps/web/node_modules/next/dist/bin/next"), "dev", ...webArgs],
+      // Next CLI 采用最后一个显式选项；独立 Web 入口仍可指定监听地址和端口。
+      args: [
+        join(root, "apps/web/node_modules/next/dist/bin/next"),
+        "dev",
+        "--hostname",
+        "127.0.0.1",
+        "-p",
+        "3000",
+        ...webArgs
+      ],
       cwd: join(root, "apps/web"),
       env: managedNextEnvironment(process.env)
     });
@@ -361,9 +370,7 @@ if (operation === "--worker") {
   ) {
     throw new Error("启动器 PID 无效");
   }
-  // 保留项目默认端口。显式端口（含短参数连写）完整交给 Next CLI。
-  const hasPort = webArgs.some((arg) => arg === "--port" || arg.startsWith("--port=") || /^-p/u.test(arg));
-  await controller(mode, jobPid, wrapperPid, parentPid, hasPort ? webArgs : ["-p", "3000", ...webArgs]);
+  await controller(mode, jobPid, wrapperPid, parentPid, webArgs);
 } else {
   throw new Error("不支持的开发管理命令");
 }

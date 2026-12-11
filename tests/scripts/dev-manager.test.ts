@@ -44,6 +44,7 @@ describe.skipIf(process.platform !== "linux")("开发进程生命周期", () => 
     "detached_child",
     "timeout",
     "api_only",
+    "listen_hosts",
     "web_only",
     "close_failure",
     "cold_web_cancel",

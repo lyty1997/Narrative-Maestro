@@ -42,10 +42,7 @@ docker compose version
 2. 检查仓库根目录是否已有 `.env`。**已有文件不要覆盖**，使用其中已配置的登录邮箱和密码。仅当文件不存在时，创建一份本地配置：
 
    ```bash
-   if [ ! -e .env ]; then
-     umask 077
-     cp .env.example .env
-   fi
+   . ./scripts/lib/env-file.sh && ensure_private_env_file .env .env.example
    ```
 
    首次配置时，用文本编辑器打开 `.env`，将下面的值设置为本机试用值。修改已有行或取消对应行的注释，避免同名配置重复；邮箱和密码可自定，下面只是示例：
@@ -82,16 +79,17 @@ docker compose version
 
 ```bash
 (
+  . ./scripts/lib/env-file.sh || exit 1
   set -a
-  . ./.env || exit 1
+  source_private_env_file ./.env || exit 1
   set +a
   pnpm dev
 )
 ```
 
-这里会把本机 `.env` 加载到启动进程，再同时启动网页和 API；只加载自己信任的 `.env`。等待终端显示服务已就绪，然后用浏览器打开 <http://127.0.0.1:3000>。保持该终端运行；试用结束按 `Ctrl+C` 停止网页和 API，Docker 中的数据服务仍会保留。
+启动命令只加载当前用户独占的普通 `.env` 文件。遇到符号链接或他人可写的配置时，请先从可信来源恢复文件。等待终端显示服务已就绪，然后用浏览器打开 <http://127.0.0.1:3000>。保持该终端运行，试用结束按 `Ctrl+C` 停止网页和 API，Docker 中的数据服务仍会保留。
 
-默认 API 端口为 `3002`。如果 `.env` 中的 `PORT` 已改成其他值，还需将 `WEB_API_PROXY_TARGET` 设置为对应的 API 地址，例如 `http://127.0.0.1:3003`，然后重新加载配置并启动。
+网页和开发 API 默认都只监听 `127.0.0.1`，API 端口为 `3002`。如果 `.env` 中的 `PORT` 已改成其他值，还需将 `WEB_API_PROXY_TARGET` 设置为对应的 API 地址，例如 `http://127.0.0.1:3003`，然后重新加载配置并启动。
 
 ## 2. 登录并创建试用项目
 

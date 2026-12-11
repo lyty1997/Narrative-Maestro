@@ -190,7 +190,7 @@ volumes: { pgdata: {}, gitea: {}, caddy_data: {}, caddy_config: {} }
   运行时探测结束后最多等待服务关闭 50 秒。已报告监听的 API 和 Web 须在收尾完成后以 0 退出。管理器主动取消尚未就绪的服务时允许 SIGTERM 退出。超时会通知进程组所有者强退。
 - 连续保存在旧 API 关闭期间合并为一次重启。已正常监听的 API 若在下一轮重载编译失败，保留 Web 和源码监听，下一次保存会重试。
   初次启动失败、已监听进程崩溃及异常信号会使组合命令失败。前台作业支持 Ctrl+Z 暂停和 fg 恢复，后台作业保留原前台进程组。
-  独立 Web 入口支持 Next 的参数，例如 `pnpm --filter @narrative-maestro/web dev --hostname 127.0.0.1 --port 4500`。
+  网页及开发 API 默认分别监听 `127.0.0.1:3000` 和 `127.0.0.1:3002`。局域网联调时先核对登录配置和主机防火墙，再分别启动 API 和 Web，给独立 Web 入口显式传入 `--hostname <本机局域网地址>`。Web 仍通过回环地址代理 API。独立 Web 入口也支持 `--port`。
 - Next 开发进程可能为遥测发送创建 `detached` 子进程；受管进程的 `spawn` 和 `fork` 将此类子进程留在本次进程组，
   避免 Next 先退出后监督者误判全部结束。此处理依赖 Node 启动选项与 Next 的内部关闭行为，升级 Node 或 Next 时应重新验证。
 - 进程组不是 Linux cgroup：程序若自行调用 `setsid` 或通过未受管方式脱离进程组，仍可能逃逸；监督者同时失效、系统崩溃或
@@ -214,7 +214,7 @@ Linux 本机已用真实 API/Web 和专属测试数据验证 HTTP 200、单次 C
 运行时检查和 rewrite 测试在工作区 `.vitest/next-apps/` 为每次运行创建独立应用根和类型入口，生产构建可以同时清理自己的 `.next`。API 与 Web 各自绑定回环随机端口，检查读取已绑定地址，并核对健康响应与本次 Web 实例标记。
 测试 worker 通过监督者的父子 IPC 接收资源。恢复者先核实并回收进程组，再清理专属目录、组织和数据库，数据库离线也会报告独立清理结果。
 
-三条数据库 URL 的库名放在路径中，角色放在用户名位置。测试入口先取 URL 显式端口，省略时取 `PGPORT`，两者均省略时使用 5432。测试入口允许连接串携带 `ssl`、`sslmode`、`connect_timeout`、
+三条数据库 URL 的库名放在路径中，角色放在用户名位置。主机填写 `127.0.0.1` 或 `localhost`；当前 postgres.js 无法正确解析 URL 中的 IPv6 字面地址。测试入口先取 URL 显式端口，省略时取 `PGPORT`，两者均省略时使用 5432。测试入口允许连接串携带 `ssl`、`sslmode`、`connect_timeout`、
 `idle_timeout`、`max_lifetime`、`application_name` 和 `statement_timeout`，其余查询参数在连接前会被拒绝。
 管理连接在建库前核对本机服务的实际库名、角色和集群标识。建立迁移账本和执行每个版本的事务都先向 PostgreSQL
 核对这三项及临时库的本次运行标记，任何一项不符便终止该事务。
@@ -426,7 +426,7 @@ max_connections` 预算；文档中的 `max_connections=30` 是设计基线，�
 ## 11. 密钥与环境变量管理
 
 - **生产密钥绝不落仓**：DB 密码 / `GITEA_ADMIN_TOKEN` / GPG 口令 / COS 密钥走宿主 `.env`（`chmod 600`）或密钥管理，仓库只留 `.env.example` 占位。
-- **dev 自动化同样强制 0600**：所有会创建或 source `.env` 的脚本先调用 `scripts/lib/env-file.sh`；首次复制在 `umask 077` 下完成，既有宽权限普通文件在 source 前收紧，symlink/非当前用户文件直接拒绝。Gitea token 写回使用 0600 临时文件原子替换，不能按调用方 umask 重生为 0644/0664。
+- **dev 自动化同样强制私有配置**。初始化通过 `scripts/lib/env-file.sh` 在 `umask 077` 下创建文件，已有普通文件若仅额外开放读取，可在准备阶段收紧至 0600。符号链接、非当前用户文件和他人可写的配置均须拒绝。执行配置内容时核验实际打开的文件并从同一描述符加载。Gitea token 写回使用 0600 临时文件原子替换。
 - **dev 端口默认仅本机**：`docker-compose.dev.yml` 的 PostgreSQL、Valkey、Gitea HTTP/SSH、Maildev Web/SMTP host mapping 全部显式绑定 `127.0.0.1`；远程联调不提供隐式默认开口，需开发者自行作受控显式覆盖。
 - **`.env.example` 已清理（#46，2026-07-14）**：删除陈旧的 `NEXTAUTH_URL/NEXTAUTH_SECRET`（方案甲已弃 NextAuth 运行时），补齐 `PORT/AUTH_DEV_CREDENTIALS_ENABLED/DEV_AUTH_*/SESSION_TTL_DAYS/GITEA_TIMEOUT_MS`，并在文件顶部标注**环境变量真相源是三个 zod loader**（`apps/api/config/env.ts`、`core/db/env.ts`、`core/adapters/gitea/env.ts`），`.env.example` 仅为样例清单不参与校验。
 - **`PORT` 已收编（#46，2026-07-14）**：`server.ts` 不再直读 `process.env['PORT']`，已纳入 `apps/api/config/env.ts` 的 zod `EnvSchema`（`z.coerce.number().int().min(1).max(65535).default(3002)`），越界/非数字在启动配置校验阶段 fail-fast，`server.ts` 直接用 `config.port`。

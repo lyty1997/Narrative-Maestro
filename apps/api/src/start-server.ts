@@ -46,8 +46,10 @@ export async function startApiServer(bind?: { port: number; hostname: string }):
     config
   });
   // 端口由 loadAppConfig 经 zod 校验后给出（#46：不再自读 process.env['PORT']，越界/非法在配置校验阶段已 fail-fast）。
-  const server = serve({ fetch: app.fetch, ...(bind ?? { port: config.port }) }, (info) => {
-    console.log(`API listening on http://127.0.0.1:${info.port}`);
+  const listener = bind ?? { port: config.port, ...(config.isProduction ? {} : { hostname: "127.0.0.1" }) };
+  const server = serve({ fetch: app.fetch, ...listener }, (info) => {
+    const host = info.family === "IPv6" ? `[${info.address}]` : info.address;
+    console.log(`API listening on http://${host}:${info.port}`);
     if (process.connected) process.send?.({ type: "api-listening", port: info.port }, () => undefined);
   });
 

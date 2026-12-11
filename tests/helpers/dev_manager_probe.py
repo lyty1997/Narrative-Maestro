@@ -463,6 +463,66 @@ process.on('SIGTERM',()=>{});setInterval(()=>{},1000);
   print('PASS timeout',flush=True)
  finally:cleanup(root,known)
 
+def listen_hosts() -> None:
+    parent = repo / '.vitest/next-apps'
+    parent.mkdir(parents=True, exist_ok=True)
+    root = fixture(0, parent)
+    try:
+        api = root / 'apps/api/src'
+        for relative in ['server.ts', 'start-server.ts', 'config/env.ts', 'lib/logger.ts']:
+            (api / relative).parent.mkdir(exist_ok=True)
+            shutil.copyfile(repo / 'apps/api/src' / relative, api / relative)
+        (api / 'app.ts').write_text("export function createApp() { return {fetch: () => new Response('fixture')}; }")
+        (api / 'container.ts').write_text("""
+const service = {close: async () => {}};
+export async function buildContainer() { return {close: service.close, autoReviewCoordinator: service,
+  writerGenerationService: service, reviewerService: service, directorSideService: service, directorService: service}; }
+""")
+        web = root / 'apps/web'
+        shutil.rmtree(web / 'node_modules')
+        (web / 'node_modules').symlink_to(repo / 'apps/web/node_modules', target_is_directory=True)
+        (web / 'app').mkdir()
+        (web / 'app/page.js').write_text('export default function Page() { return null }')
+        (web / 'app/layout.js').write_text('export default function Layout({children}) { return <html><body>{children}</body></html> }')
+        (web / 'next.config.mjs').write_text('export default {turbopack: {root: ' + json.dumps(str(repo)) + '}}')
+        # 只替换端口，保留真实 Next / Hono 选择的地址并从监听 socket 读回。
+        script = root / 'observe-bind.cjs'
+        script.write_text("""
+const { Server } = require('node:net');
+if (process.argv[1]?.endsWith('/next/dist/bin/next') && process.send) {
+  const send = process.send;
+  process.send = function(message, ...args) {
+    if (message?.type === 'dev-service-ready') console.log('NEXT_REPORTED_READY');
+    return send.call(this, message, ...args);
+  };
+}
+const listen = Server.prototype.listen;
+Server.prototype.listen = function(port, ...args) {
+  if (port === 3000 || port === 3002) {
+    const requested = port;
+    this.once('listening', () => console.log('BOUND_' + requested + '=' + this.address().address));
+    port = 0;
+  }
+  return listen.call(this, port, ...args);
+};
+""")
+        env = {**os.environ, 'NODE_ENV': 'development', 'PORT': '3002', 'NEXT_TELEMETRY_DISABLED': '1',
+               'AUTH_DEV_CREDENTIALS_ENABLED': 'true', 'DEV_AUTH_EMAIL': 'fixture@example.test',
+               'DEV_AUTH_PASSWORD': 'fixture', 'NODE_OPTIONS': '--require ' + json.dumps(str(script))}
+        proc = subprocess.Popen(['pnpm', 'dev'], cwd=root, env=env, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, start_new_session=True)
+        out = read_until(proc.stdout.fileno(), 'BOUND_3002=', b'')
+        out = read_until(proc.stdout.fileno(), 'BOUND_3000=', out)
+        out = read_until(proc.stdout.fileno(), 'NEXT_REPORTED_READY', out)
+        proc.terminate()
+        proc.wait(timeout=20)
+        addresses = {line for line in out.splitlines() if line.startswith(b'BOUND_')}
+        assert addresses == {b'BOUND_3002=127.0.0.1', b'BOUND_3000=127.0.0.1'}, out
+        assert proc.returncode == 0 and not scan(root), scan(root)
+        print('PASS listen_hosts', flush=True)
+    finally:
+        cleanup(root, {})
+
 def app_mode(name):
  root=fixture(200);known={}
  try:
@@ -615,7 +675,8 @@ child.on('exit', (code) => { process.exitCode = code ?? 1; });"""
 
 if __name__=='__main__':
  mode=sys.argv[1]
- if mode.startswith('runtime_'):runtime_shutdown(mode)
+ if mode=='listen_hosts':listen_hosts()
+ elif mode.startswith('runtime_'):runtime_shutdown(mode)
  elif mode=='hot_reload':hot_reload()
  elif mode=='fatal':fatal()
  elif mode.startswith('suspend_'):suspend_job(mode)

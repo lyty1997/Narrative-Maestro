@@ -80,6 +80,35 @@ describe("dev compose 默认暴露面", () => {
 });
 
 describe(".env owner-only 生命周期", () => {
+  it.each(["README.md", "docs/user-guide.md"])("%s 的试用命令只使用当前用户独占的普通文件", (manual) => {
+    const command = [...readFileSync(manual, "utf8").matchAll(/```bash\n([\s\S]*?)```/gu)]
+      .map((match) => match[1])
+      .find((block) => /^\s*pnpm dev\s*$/mu.test(block ?? ""));
+    if (command === undefined) throw new Error("缺少试用启动示例");
+    const { dir, envFile } = fixture();
+    mkdirSync(path.join(dir, "scripts/lib"), { recursive: true });
+    cpSync(ENV_HELPER, path.join(dir, "scripts/lib/env-file.sh"));
+    writeFileSync(
+      path.join(dir, "pnpm"),
+      '#!/bin/sh\n[ "$1" = dev ] && [ "$TRIAL_FIXTURE" = loaded ] && echo launched\n',
+      { mode: 0o700 }
+    );
+    const launch = () =>
+      spawnSync("bash", ["-c", command], {
+        cwd: dir,
+        encoding: "utf8",
+        env: { ...process.env, PATH: `${dir}:${process.env["PATH"] ?? ""}` }
+      });
+    writeFileSync(envFile, "TRIAL_FIXTURE=loaded\n", { mode: 0o600 });
+    expect(launch()).toMatchObject({ status: 0, stdout: "launched\n" });
+    chmodSync(envFile, 0o664);
+    expect.soft(launch()).toMatchObject({ status: 1, stdout: "" });
+    rmSync(envFile);
+    writeFileSync(path.join(dir, "target"), "TRIAL_FIXTURE=loaded\n", { mode: 0o600 });
+    symlinkSync("target", envFile);
+    expect(launch()).toMatchObject({ status: 1, stdout: "" });
+  });
+
   it("在含空格、# 和 ? 的工作区通过真实 Node 加载 TypeScript 测试入口", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "nm db #?-"));
     tempDirs.push(dir);
@@ -132,20 +161,31 @@ update_env_var_secure "$2" GITEA_ADMIN_TOKEN "$4"`,
     expect(`${result.stdout}${result.stderr}`).not.toContain(token);
   });
 
-  it("已存在的 0664 普通文件在 source 前被收紧为 0600", () => {
+  it.each([0o644, 0o664])("准备入口仅收紧他人只读的权限，模式 %i", (mode) => {
     const { envFile, example } = fixture();
     writeFileSync(envFile, "SAFE_KEY=existing\n", { mode: 0o664 });
-    chmodSync(envFile, 0o664);
+    chmodSync(envFile, mode);
     const result = runHelper(
       `set -euo pipefail
 source "$1"
 ensure_private_env_file "$2" "$3"
-source "$2"`,
+source_private_env_file "$2"`,
       [envFile, example]
     );
 
-    expect(result.status).toBe(0);
-    expect(statSync(envFile).mode & 0o777).toBe(0o600);
+    expect(result.status).toBe(mode === 0o644 ? 0 : 1);
+    expect(statSync(envFile).mode & 0o777).toBe(mode === 0o644 ? 0o600 : mode);
+  });
+
+  it("写回配置前再次验证输入，不能把已变为他人可写的内容重新保存为私有文件", () => {
+    const { envFile } = fixture();
+    const original = "SAFE_KEY=original\n";
+    writeFileSync(envFile, original, { mode: 0o600 });
+    chmodSync(envFile, 0o664);
+    const result = runHelper('source "$1" && update_env_var_secure "$2" SAFE_KEY changed', [envFile]);
+    expect(result.status).not.toBe(0);
+    expect(readFileSync(envFile, "utf8")).toBe(original);
+    expect(statSync(envFile).mode & 0o777).toBe(0o664);
   });
 
   it("拒绝 symlink .env，不跟随 chmod/source", () => {

@@ -24,7 +24,7 @@ GitHub：https://github.com/lyty1997
 | ENV-05 | localhost、Privoxy、502、HMR WebSocket                                 | 本地探针用 `curl --noproxy '*'`；Next dev origin 按项目配置 `allowedDevOrigins`。                                                  |
 | ENV-06 | `bwrap: loopback`、`RTM_NEWADDR`                                       | 这是沙箱初始化失败，不是项目命令失败；按审批机制以 `require_escalated` 重跑必要命令。                                              |
 | ENV-07 | 文件级 `tsc`、`packages/*/src/*.js`、format / eslint 突然失败          | 禁止用 `tsc <file>` 产出源码旁 emit；污染物须同时由 git、Prettier、ESLint 三套 ignore 隔离，并检查 `git status`。                  |
-| ENV-08 | `.env`、0664、shell source、token、临时文件替换                        | source 前经统一 helper 强制 owner-only 普通文件；创建用 `umask 077`，含密钥更新用 0600 临时文件原子替换，拒绝 symlink。            |
+| ENV-08 | `.env`、0664、shell source、token、临时文件替换 | 初始化拒绝他人可写的既有文件。source 和 token 写回均在实际读取的描述符上核对普通文件、归属及独占权限。创建用 `umask 077`，写回用 0600 临时文件原子替换。 |
 | ENV-09 | 源码、裸 NUL、`file: data`、Git binary diff                            | 运行时 NUL 必须用 `"\u0000"` 等源码 escape 表示；`pnpm check:nul` 扫描 tracked/untracked 一方源码与文档并 fail-closed。            |
 | ENV-10 | Bash、process substitution、`while read`、`set -e`、查询失败被当空结果 | 外部查询先用受守卫的 command substitution 捕获并检查退出码，再解析输出；process substitution 子进程失败不会可靠触发外层 `set -e`。 |
 | ENV-11 | dotenv、`KEY=`、Zod `.optional()`、空串被拒                           | 仅对约定“留空即未配置”的可选字段，在字段 schema 内先把 trim 后空串归一化为 `undefined`，再做 optional 校验；不得全局吞掉必填空值。  |
@@ -93,7 +93,7 @@ GitHub：https://github.com/lyty1997
 | DB-06  | down.sql、`DROP COLUMN IF EXISTS`、`relation does not exist`、safe-empty | 子对象级 `IF EXISTS` 不保护父表；手工可空跑的 down DDL 同时写父对象级守卫，如 `ALTER TABLE IF EXISTS ... DROP COLUMN IF EXISTS ...`，并用隔离 PG + `ON_ERROR_STOP=1` 实测。 |
 | DB-07  | partial unique、重复普通索引、相同列/顺序/谓词、写放大                  | unique B-tree 已可服务相同读取；删除重复索引须新增前向 migration（不改已应用 migration），并用 catalog + `EXPLAIN` 锁定约束与查询路径，down 恢复旧索引。                 |
 | DB-08  | `llm_usage_events`、同事务 `now()`、UUIDv7、usage journal、flaky        | `now()` 在同一事务内固定，UUIDv7 同毫秒内不保证随机尾部单调；checkpoint / fixture 必须从 Repository 回读 `occurred_at, id` 稳定顺序，并以最后一条 journal 记录确定 `final_call_id`，不得使用插入顺序。 |
-| DB-09  | postgres.js、启动参数、测试迁移写入目标 | URL 路径与驱动实际连接的数据库可能不同。派生测试库连接时校验查询参数，并在写 DDL 的同一事务中核实实际库、角色、集群及运行标记。见[本机测试数据边界](../docs/cross-cutting/deployment-and-operations.md#本机统一服务与测试数据边界)。 |
+| DB-09  | postgres.js、启动参数、测试迁移写入目标 | 校验 URL 后还须核对驱动的实际目标。3.4.9 将 URL 主机 `[::1]` 拆为 `[`，隔离测试只接受 `127.0.0.1` 和 `localhost`。派生测试库连接时校验查询参数，并在写 DDL 的同一事务中核实实际库、角色、集群及运行标记。见[本机测试数据边界](../docs/cross-cutting/deployment-and-operations.md#本机统一服务与测试数据边界)。 |
 | DB-10 | RLS、`lower`、JSON 归属提示、查询计划 | 管理角色命中表达式索引不能证明业务角色可用同一索引。审核详情在普通租户角色下用真实形状请求运行 `EXPLAIN ANALYZE`，验证三个检索键及移除索引后的对照。 |
 
 ## 章节、Gitea 与跨存储

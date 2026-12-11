@@ -259,6 +259,7 @@ Next 代理只解决同源传输，不自动获得生产可信代理身份；涉
 **最小暴露原则**（与 [`deployment-and-operations.md`](./deployment-and-operations.md) §2/§5 同步）：
 
 - **只有 Caddy 对公网映射 443/80**；PostgreSQL(5432) / Gitea(3000) / Valkey(6379) / api(3002) **全部只在 compose 内网 bridge**，宿主不 `ports:` 映射它们到公网。
+- 本机 `pnpm dev` 启动的网页和开发 API 都默认绑定 `127.0.0.1`。网页的同源代理也能转发开发登录请求；如需局域网联调，须显式指定 Web 监听地址并核对准入范围。
 - dev compose 的确需 host 访问端口也全部固定到 `127.0.0.1`，默认不监听 `0.0.0.0`；局域网联调必须显式修改绑定并同步检查主机防火墙，不能由默认配置静默暴露。
 - Gitea `HTTP_ADDR=127.0.0.1`（只让 Caddy 连）；`/metrics`（#40）仅内网或加 basic-auth，不经公网。
 - 云服务器安全组只放行 22(SSH，最好限源 IP) + 80 + 443；数据库/缓存端口一律不对公网开。

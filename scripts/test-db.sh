@@ -17,8 +17,7 @@ if [[ "${NM_TEST_GLOBAL_CONNECTION_LIMIT:-}" == 1 && -n "${NM_TEST_CAPACITY_ENV_
   source_private_env_file "$NM_TEST_CAPACITY_ENV_FILE"
 else
   ensure_private_env_file "$env_file" "$ROOT_DIR/.env.example"
-  # shellcheck disable=SC1091
-  . "$env_file"
+  source_private_env_file "$env_file"
 fi
 set +a
 

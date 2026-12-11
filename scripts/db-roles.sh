@@ -14,8 +14,7 @@ cd "$ROOT_DIR"
 ensure_private_env_file "$ROOT_DIR/.env" "$ROOT_DIR/.env.example"
 
 set -a
-# shellcheck disable=SC1091
-. ./.env
+source_private_env_file ./.env
 set +a
 
 # M1.A.05：给 migration 建好的 NOLOGIN 双角色注入 LOGIN + 密码（密码只从环境变量来，绝不写进 migration SQL）。
