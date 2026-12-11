@@ -253,4 +253,30 @@ grep -Fq "chapter=$other_chapter" "$TEST_ROOT/stale-0020.log"
 psql_db "$TEST_DB" <<< "UPDATE chapters SET revision=7 WHERE id='$other_chapter'"
 (cd "$TEST_ROOT" && bash scripts/db-migrate.sh && bash scripts/db-migrate.sh)
 expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM nm_meta.schema_migrations")" "20" "0020 成功重试"
-echo "✓ 0019 旧库升级、回退保护与 0020 重新预检通过"
+
+echo "▶ 从已有 0020 账本验证 0021 事件保真、回退与重新升级"
+psql_db "$TEST_DB" <<'SQL'
+INSERT INTO event_store(event_id,tenant_id,project_id,stream_id,stream_revision,kind,payload)
+VALUES ('00000000-0000-7000-8000-000000000abc','00000000-0000-7000-8000-000000000010',
+        '00000000-0000-7000-8000-000000000100','CHAPTER:00000000-0000-7000-8000-000000000121',
+        1,'chapter.generated','{}'::jsonb);
+SQL
+event_hash_0020="$(psql_db "$TEST_DB" -tAX <<< "SELECT md5(string_agg(to_jsonb(e)::text,',' ORDER BY e.event_id)) FROM event_store e")"
+link_migrations 21 21
+(cd "$TEST_ROOT" && bash scripts/db-migrate.sh && bash scripts/db-migrate.sh)
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM nm_meta.schema_migrations")" "21" "0021 升级账本"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT chapter_stream_key FROM event_store WHERE event_id='00000000-0000-7000-8000-000000000abc'")" \
+  "chapter:00000000-0000-7000-8000-000000000121" "0021 归一化历史流"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT md5(string_agg((to_jsonb(e)-'chapter_stream_key')::text,',' ORDER BY e.event_id)) FROM event_store e")" \
+  "$event_hash_0020" "0021 保留原始事件"
+{ cat packages/core/migrations/0021_chapter_stream_history.down.sql
+  printf "DELETE FROM nm_meta.schema_migrations WHERE version='0021_chapter_stream_history';\n"
+} | psql_db "$TEST_DB"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT to_regclass('public.event_store_tenant_stream_ci_idx') IS NULL")" "t" "0021 回退索引"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT md5(string_agg(to_jsonb(e)::text,',' ORDER BY e.event_id)) FROM event_store e")" \
+  "$event_hash_0020" "0021 回退保留原始事件"
+(cd "$TEST_ROOT" && bash scripts/db-migrate.sh)
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM nm_meta.schema_migrations")" "21" "0021 重新升级账本"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT md5(string_agg((to_jsonb(e)-'chapter_stream_key')::text,',' ORDER BY e.event_id)) FROM event_store e")" \
+  "$event_hash_0020" "0021 重新升级保留原始事件"
+echo "✓ 0019 旧库升级、回退保护及 0020–0021 升级通过"

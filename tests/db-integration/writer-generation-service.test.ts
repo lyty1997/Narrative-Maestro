@@ -660,7 +660,8 @@ function requireEventPayload(value: unknown): object {
 async function seedStreamingEvidence(
   seed: Readonly<WriterSeed>,
   taskId: UUIDv7,
-  legacy = false
+  legacy = false,
+  streamId?: string
 ): Promise<ChapterRecord> {
   return withTenantTransaction(seed.ctx, async (db) => {
     const before = await db.chapters.findChapterById(seed.chapterId);
@@ -680,6 +681,7 @@ async function seedStreamingEvidence(
     await db.eventStore.append({
       tenantId: seed.ctx.tenantId,
       projectId: seed.projectId,
+      ...(streamId === undefined ? {} : { streamId }),
       kind: "chapter.status_changed",
       kindVersion: legacy ? 1 : 2,
       actorType: "writer",
@@ -921,6 +923,21 @@ describe("WriterGenerationService（真 PG）", () => {
         { kind: "chapter.status_changed", payload: { from_status: "DRAFTING", to_status: "REVIEWING" } },
         { kind: "review.auto_requested", causeEventId: submission[0]?.eventId }
       ]);
+      const history = await withTenantTransaction(ctx, (db) =>
+        db.eventStore.list({
+          entityRef: { kind: "chapter", id: chapterId },
+          traceId: request.traceId,
+          limit: 50
+        })
+      );
+      expect(history.map((event) => event.eventId)).toEqual(
+        expect.arrayContaining(submission.map((event) => event.eventId))
+      );
+      expect(history).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ kind: "chapter.status_changed", streamId: `chapter:${chapterId}` })
+        ])
+      );
     } finally {
       await harness.service.close();
     }
@@ -2152,49 +2169,61 @@ describe("WriterGenerationService（真 PG）", () => {
     });
   });
 
-  it("新 key 取得过期租约后按旧 task_id 审计 orphan，再启动新任务", async () => {
-    const seed = await seedWriter();
-    const oldTaskId = createUuidV7();
-    const streaming = await seedStreamingEvidence(seed, oldTaskId);
-    const harness = createHarness(seed);
-    const started = await harness.service.startGeneration(
-      seed.ctx,
-      requestContext(),
-      command(seed, streaming.revision),
-      commandContext(),
-      { onEvent: () => undefined }
-    );
-    if (started.kind !== "started") throw new Error(`期望 started，实际 ${started.kind}`);
-
-    expect(await readChapter(seed)).toMatchObject({
-      status: "DRAFTING",
-      draftSubstate: "streaming",
-      revision: 4
-    });
-    const preProviderEvents = await withTenantTransaction(seed.ctx, (db) =>
-      db.eventStore.list({
-        entityRef: { kind: "chapter", id: seed.chapterId },
-        kind: "chapter.status_changed",
-        limit: 10
-      })
-    );
-    expect(
-      preProviderEvents.some((event) => {
-        const payload = event.payload;
-        return (
-          typeof payload === "object" &&
-          payload !== null &&
-          "reason" in payload &&
-          payload.reason === "lease_expired"
+  it.each(["canonical", "historical"] as const)(
+    "新 key 接管 %s 流上的 orphan 并审计旧 task_id",
+    async (stream) => {
+      const seed = await seedWriter();
+      const oldTaskId = createUuidV7();
+      const streaming = await seedStreamingEvidence(
+        seed,
+        oldTaskId,
+        false,
+        stream === "historical" ? `CHAPTER:${seed.chapterId.toUpperCase()}` : undefined
+      );
+      const harness = createHarness(seed);
+      try {
+        const started = await harness.service.startGeneration(
+          seed.ctx,
+          requestContext(),
+          command(seed, streaming.revision),
+          commandContext(),
+          { onEvent: () => undefined }
         );
-      })
-    ).toBe(true);
+        if (started.kind !== "started") throw new Error(`期望 started，实际 ${started.kind}`);
 
-    started.acknowledge();
-    await started.completion;
-    expect(await readChapter(seed)).toMatchObject({ status: "REVIEWING", revision: 6 });
-    expect(harness.gateway.calls).toBe(1);
-  });
+        expect(await readChapter(seed)).toMatchObject({
+          status: "DRAFTING",
+          draftSubstate: "streaming",
+          revision: 4
+        });
+        const preProviderEvents = await withTenantTransaction(seed.ctx, (db) =>
+          db.eventStore.list({
+            entityRef: { kind: "chapter", id: seed.chapterId },
+            kind: "chapter.status_changed",
+            limit: 10
+          })
+        );
+        const expired = preProviderEvents.find((event) => {
+          const payload = event.payload;
+          return (
+            typeof payload === "object" &&
+            payload !== null &&
+            "reason" in payload &&
+            payload.reason === "lease_expired"
+          );
+        });
+        expect(expired?.actorType).toBe("writer");
+        expect(expired?.payload).toMatchObject({ task_id: oldTaskId, reason: "lease_expired" });
+
+        started.acknowledge();
+        await started.completion;
+        expect(await readChapter(seed)).toMatchObject({ status: "REVIEWING", revision: 6 });
+        expect(harness.gateway.calls).toBe(1);
+      } finally {
+        await harness.service.close();
+      }
+    }
+  );
 
   it("新 key 发现 orphan 的 Gitea 已前进时不改状态、不调用 provider", async () => {
     const seed = await seedWriter();

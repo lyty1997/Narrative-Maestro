@@ -10,6 +10,7 @@
  * 自隔离：每个用例用 createUuidV7 造全新 tenant/user/project，互不干扰，无需 truncate。
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import postgres from "postgres";
 
 import {
   buildSystemDb,
@@ -28,6 +29,8 @@ import type {
   WithTenantTransaction
 } from "@narrative-maestro/core";
 import { createUuidV7 } from "@narrative-maestro/shared";
+import { verifyTestAdmin } from "../../scripts/lib/test-database-target.ts";
+import { roles } from "./test-roles.ts";
 
 let client: DbClient;
 let withTenantTransaction: WithTenantTransaction;
@@ -700,6 +703,129 @@ describe("A.05-5 Repository 运行时行为", () => {
       db.eventStore.list({ entityRef: { kind: "project", id: insert.id }, limit: 10 })
     );
     expect(byEntity).toHaveLength(0);
+  });
+
+  it("章节实体查询包含大小写不同的物理流，显式流查询与租户隔离仍精确", async () => {
+    const a = await seedTenant();
+    const b = await seedTenant();
+    const projectA = makeProjectInsert(a.tenantId);
+    const projectB = makeProjectInsert(b.tenantId);
+    await withTenantTransaction(a, (db) => db.projects.insertProject(projectA));
+    await withTenantTransaction(b, (db) => db.projects.insertProject(projectB));
+    const chapterId = createUuidV7();
+    const taskId = createUuidV7();
+    const canonical = `chapter:${chapterId}`;
+    const historical = `CHAPTER:${chapterId.toUpperCase()}`;
+    const mixed = `Chapter:${chapterId}`;
+    const entityRef = { kind: "chapter", id: chapterId };
+    const rows = await withTenantTransaction(a, async (db) => {
+      const append = (streamId: string, kind: string) =>
+        db.eventStore.append({
+          tenantId: a.tenantId,
+          projectId: projectA.id,
+          streamId,
+          entityRef,
+          kind,
+          actorType: "system",
+          payload: { task_id: taskId }
+        });
+      return {
+        canonical: await append(canonical, "chapter.status_changed"),
+        historical: await append(historical, "chapter.generated"),
+        request: await append(historical, "review.auto_requested"),
+        mixed: await append(mixed, "chapter.published"),
+        custom: await append(`other:${chapterId}`, "chapter.custom"),
+        other: await append(`chapter:${createUuidV7()}`, "chapter.other")
+      };
+    });
+    await withTenantTransaction(b, (db) =>
+      db.eventStore.append({
+        tenantId: b.tenantId,
+        projectId: projectB.id,
+        streamId: historical,
+        entityRef,
+        kind: "chapter.other_tenant",
+        actorType: "system",
+        payload: {}
+      })
+    );
+
+    const read = (filter: { streamId?: string; kind?: string; taskId?: string; limit: number }) =>
+      withTenantTransaction(a, (db) =>
+        db.eventStore.list({ ...filter, entityRef: { kind: "chapter", id: chapterId.toUpperCase() } })
+      );
+    const history = await read({ limit: 20 });
+    expect(history.map((row) => row.eventId).toSorted()).toEqual(
+      [rows.canonical.eventId, rows.historical.eventId, rows.request.eventId, rows.mixed.eventId].toSorted()
+    );
+    expect(history.findIndex((row) => row.eventId === rows.request.eventId)).toBeLessThan(
+      history.findIndex((row) => row.eventId === rows.historical.eventId)
+    );
+    expect(await read({ kind: "chapter.generated", taskId, limit: 1 })).toMatchObject([
+      { eventId: rows.historical.eventId }
+    ]);
+    expect((await read({ streamId: historical, limit: 20 })).map((row) => row.eventId)).toEqual([
+      rows.request.eventId,
+      rows.historical.eventId
+    ]);
+    expect(await withTenantTransaction(b, (db) => db.eventStore.list({ entityRef, limit: 20 }))).toHaveLength(
+      1
+    );
+  });
+
+  it("章节大小写查询在大量同租户事件下使用归一化流索引", async () => {
+    const ctx = await seedTenant();
+    const project = makeProjectInsert(ctx.tenantId);
+    await withTenantTransaction(ctx, (db) => db.projects.insertProject(project));
+    const chapterId = createUuidV7();
+    const admin = postgres(process.env["DATABASE_URL"] ?? "", { max: 1, onnotice: () => undefined });
+    const rollback = new Error("回滚索引计划夹具");
+    const canonical =
+      process.env["NM_DB_TEST_CANONICAL"] === "1" &&
+      process.env["CI"] === "true" &&
+      process.env["GITHUB_ACTIONS"] === "true";
+    const runId = /^nm_test_app_([a-f0-9]{24})$/u.exec(roles.app)?.[1];
+    const clusterId = process.env["NM_TEST_CLUSTER_ID"];
+    try {
+      await expect(
+        admin.begin(async (tx) => {
+          const user = process.env["POSTGRES_USER"] ?? "narrative";
+          if (canonical) {
+            await verifyTestAdmin(tx, { database: process.env["POSTGRES_DB"] ?? "narrative_maestro", user });
+          } else {
+            if (!runId || !clusterId) throw new Error("缺少专属测试库身份");
+            await verifyTestAdmin(tx, {
+              database: `nm_test_${runId}`,
+              user,
+              clusterId,
+              marker: `narrative-maestro-test:${runId}`
+            });
+          }
+          await tx`INSERT INTO event_store(event_id, tenant_id, project_id, stream_id, stream_revision, kind, payload)
+            SELECT gen_random_uuid(), ${ctx.tenantId}, ${project.id}, 'chapter:' || gen_random_uuid(), 1,
+                   'chapter.status_changed', '{}'::jsonb FROM generate_series(1, 8000)`;
+          await tx`ANALYZE event_store`;
+          const plan = async () => {
+            await tx`set local role ${tx(roles.app)}`;
+            await tx`select set_config('app.tenant_id', ${ctx.tenantId}, true)`;
+            const result = await tx`EXPLAIN (ANALYZE, BUFFERS, COSTS OFF)
+              SELECT event_id FROM event_store WHERE chapter_stream_key=${`chapter:${chapterId}`}
+              ORDER BY created_at DESC, stream_revision DESC, event_id DESC LIMIT 200`;
+            await tx`reset role`;
+            return result.map((row) => String(row["QUERY PLAN"])).join("\n");
+          };
+          const indexed = await plan();
+          expect(indexed).toContain("event_store_tenant_stream_ci_idx");
+          expect(indexed).not.toMatch(/Rows Removed by Filter: [1-9]\d{3}/u);
+          await tx`DROP INDEX event_store_tenant_stream_ci_idx`;
+          await tx`ANALYZE event_store`;
+          expect(await plan()).toMatch(/Rows Removed by Filter: [1-9]\d{3}/u);
+          throw rollback;
+        })
+      ).rejects.toBe(rollback);
+    } finally {
+      await admin.end();
+    }
   });
 
   // 回归 #10：entity_ref 畸形（缺 id）的行被读取时，toEventStoreRecord 须抛错，而非返回 id=undefined 的"合法"记录。

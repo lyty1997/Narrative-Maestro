@@ -353,6 +353,9 @@ export const eventStore = pgTable("event_store", {
     .references(() => projects.id, { onDelete: "restrict" }),
   streamId: text("stream_id").notNull(),
   streamRevision: integer("stream_revision").notNull(),
+  chapterStreamKey: text("chapter_stream_key").generatedAlwaysAs(
+    sql`CASE WHEN octet_length(stream_id) = 44 AND lower(left(stream_id, 8)) = 'chapter:' THEN lower(stream_id) END`
+  ),
   reviewStreamKey: text("review_stream_key").generatedAlwaysAs(
     sql`CASE WHEN kind = 'review.auto_requested' AND octet_length(stream_id) = 44 THEN lower(stream_id) END`
   ),

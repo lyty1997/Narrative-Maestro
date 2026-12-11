@@ -30,7 +30,7 @@ export interface EventStoreAppendInput {
 }
 
 export interface EventStoreFilter {
-  // 直接按 stream_id 查（覆盖 append 用过自定义 streamId 的流）；与 entityRef 二选一，streamId 优先。
+  // 直接精确查物理流；与 entityRef 并存时优先。章节 entityRef 覆盖名称仅大小写不同的历史流。
   streamId?: string;
   entityRef?: EntityRef;
   kind?: string | readonly string[];

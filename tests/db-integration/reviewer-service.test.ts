@@ -1005,6 +1005,23 @@ describe("ReviewerService textual 真 PG 纵切", () => {
               : "chapter.reverted"
         }
       ]);
+      const history = await withTenantTransaction(ctx, (db) =>
+        db.eventStore.list({ entityRef: { kind: "chapter", id: chapterId }, limit: 50 })
+      );
+      expect(history).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ eventId: seed.autoReviewRequestId, streamId: stream }),
+          expect.objectContaining({ kind: "review.report_created", streamId: stream }),
+          expect.objectContaining({
+            kind: reused
+              ? "chapter.review_resubmitted"
+              : mode === "publish"
+                ? "chapter.published"
+                : "chapter.reverted",
+            streamId: stream
+          })
+        ])
+      );
     } finally {
       await harness.service.close();
     }

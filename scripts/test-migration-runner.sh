@@ -196,6 +196,7 @@ for down in \
   packages/core/migrations/0013_rule_json_replay_boundary.down.sql \
   packages/core/migrations/0014_review_report_basis.down.sql \
   packages/core/migrations/0018_auto_review_workset.down.sql \
+  packages/core/migrations/0021_chapter_stream_history.down.sql \
   packages/core/migrations/0020_review_request_streams.down.sql \
   packages/core/migrations/0019_legacy_review_unresolved.down.sql; do
   psql_db "$ROUNDTRIP_DB" < "$down"
