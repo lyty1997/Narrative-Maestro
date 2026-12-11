@@ -131,11 +131,10 @@ describe("Outline create controller", () => {
     expect(execute.mock.calls[0]?.[2].idempotencyKey).toBe(KEY);
     expect(execute.mock.calls[1]?.[2].idempotencyKey).toBe(KEY2);
     expect(queryClient.getQueryData(qk.outlineTree(PROJECT))).toEqual(server);
-    expect(invalidate).toHaveBeenCalledTimes(2);
-    expect(invalidate).toHaveBeenCalledWith(
-      { queryKey: qk.outlineTree(PROJECT), exact: true },
-      { throwOnError: true }
-    );
+    const filter = { queryKey: qk.outlineTree(PROJECT), exact: true };
+    expect(invalidate.mock.calls.map(([target]) => target)).toEqual([filter, filter]);
+    expect(queryClient.getQueryState(qk.outlineTree(PROJECT))?.isInvalidated).toBe(false);
+    expect(queryClient.getQueryState(qk.outlineTree(OTHER))?.isInvalidated).toBe(false);
     unsubscribe();
   });
 

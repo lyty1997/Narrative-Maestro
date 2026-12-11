@@ -834,6 +834,76 @@ function reviewHttpApp(
 }
 
 describe("ReviewerService textual 真 PG 纵切", () => {
+  it.each(["pending", "report", "failure"] as const)(
+    "两条各自有效的大小写物理流出现时拒绝派发，已结算请求仍可重放：%s",
+    async (initial) => {
+      const seed = await seedReviewer("uppercase_ids");
+      const harness = createHarness(initial === "failure" ? { rawContent: "{invalid" } : {});
+      const review = (id: string) =>
+        harness.service.review(
+          seed.ctx,
+          requestContext(),
+          { ...command(seed), autoReviewRequestId: id },
+          commandContext(id)
+        );
+      try {
+        if (initial === "report")
+          await expect(review(seed.autoReviewRequestId)).resolves.toMatchObject({ replayed: false });
+        if (initial === "failure")
+          await expect(review(seed.autoReviewRequestId)).rejects.toMatchObject({
+            code: "llm.gateway_circuit_tripped"
+          });
+        const otherCause = createUuidV7();
+        const otherRequest = createUuidV7();
+        await client.system.begin(async (tx) => {
+          await tx`INSERT INTO event_store (event_id, tenant_id, project_id, stream_id, stream_revision, kind, actor_type, actor_id, entity_ref, payload, git_ref)
+            SELECT ${otherCause}, c.tenant_id, c.project_id, lower(c.stream_id), c.stream_revision, c.kind, c.actor_type, c.actor_id, c.entity_ref, c.payload, c.git_ref
+            FROM event_store r JOIN event_store c ON c.event_id=r.cause_event_id WHERE r.event_id=${seed.autoReviewRequestId}`;
+          await tx`INSERT INTO event_store (event_id, tenant_id, project_id, stream_id, stream_revision, kind, actor_type, entity_ref, payload, cause_event_id, git_ref)
+            SELECT ${otherRequest}, tenant_id, project_id, lower(stream_id), stream_revision, kind, actor_type, entity_ref, payload, ${otherCause}, git_ref
+            FROM event_store WHERE event_id=${seed.autoReviewRequestId}`;
+        });
+        if (initial === "pending") {
+          await expect(
+            createDecisionService().getChapterDetail(seed.ctx, seed.chapterId)
+          ).rejects.toMatchObject({ code: "system.unknown" });
+          // 两条候选都能单独通过扫描，最终领取必须在租户事务内拒绝。
+          for (const id of [seed.autoReviewRequestId, otherRequest]) {
+            const found = await withSystemTransaction((db) =>
+              db.autoReviewScan.findUnsettledAutoReviewRequest(id)
+            );
+            if (found?.kind !== "item") throw new Error("测试缺少独立有效的请求与来源");
+            const dispatch = autoReviewWorkItemToDispatch(found.item);
+            await expect(
+              harness.service.review(
+                dispatch.tenantContext,
+                requestContext(),
+                dispatch.command,
+                dispatch.commandContext
+              )
+            ).rejects.toMatchObject({ code: "review.auto_request_not_found" });
+          }
+          expect(
+            await client.system`SELECT FROM idempotency_keys WHERE tenant_id=${seed.ctx.tenantId}`
+          ).toHaveLength(0);
+          expect((await evidence(seed, harness.taskId)).chapter).toMatchObject({
+            status: "REVIEWING",
+            revision: seed.chapterRevision
+          });
+          expect(harness.gateway.calls).toBe(0);
+        } else {
+          await expect(review(seed.autoReviewRequestId)).resolves.toMatchObject({
+            replayed: true,
+            responseStatus: initial === "report" ? 200 : 503
+          });
+          expect(harness.gateway.calls).toBe(1);
+        }
+      } finally {
+        await harness.service.close();
+      }
+    }
+  );
+
   it.each([
     ["publish", false, "无"],
     ["publish", true, "无"],

@@ -175,14 +175,18 @@ export async function resolveAutoReviewRequest(
     throw notFound();
   const settlement = classifyReviewSettlement(event, payload, settlements);
   if (settlement.kind === "invalid") throw notFound();
-  // 只有未结算请求需要匹配当前待审核章节；合法终态仍须允许同 key 重放。
-  if (
-    settlement.kind === "none" &&
-    (chapter.status !== "REVIEWING" ||
+  if (settlement.kind === "none") {
+    if (
+      chapter.status !== "REVIEWING" ||
       chapter.revision !== payload.chapter_revision ||
-      chapter.gitRef !== payload.git_ref)
-  )
-    throw notFound();
+      chapter.gitRef !== payload.git_ref
+    )
+      throw notFound();
+    // 领取时已持章节锁。与详情使用同一归属查询，避免按 ID 单查绕过跨物理流冲突。
+    const latest = await tx.autoReviewProjection.findLatestRequest(chapter);
+    if (latest === "ambiguous" || latest?.streamId !== event.streamId || latest.projectId !== event.projectId)
+      throw notFound();
+  }
   const resolvedSettlement = settlement.kind === "none" ? null : settlement;
   // UUID 用于业务查询；物理流名及用于幂等校验的冻结载荷保留事件原值。
   freezeSnapshot(payload);

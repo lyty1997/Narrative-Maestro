@@ -6,7 +6,7 @@
 import { spawn } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parentOf, signalGroup, waitForGroup } from "./lib/process-group.mjs";
+import { cancelledDuringStartup, parentOf, signalGroup, waitForGroup } from "./lib/process-group.mjs";
 import { managedNextEnvironment } from "./lib/next-options.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -134,23 +134,37 @@ async function worker(mode, webArgs) {
       cwd: spec.cwd,
       env: spec.env,
       shell: false,
-      stdio: "inherit"
+      stdio: ["inherit", "inherit", "inherit", "ipc"]
+    });
+    let ready = false;
+    child.on("message", (message) => {
+      if (
+        typeof message === "object" &&
+        message !== null &&
+        "type" in message &&
+        message.type === "dev-service-ready"
+      )
+        ready = true;
     });
     children.push(child);
-    childClosures.push(new Promise((resolvePromise) => child.once("close", () => resolvePromise())));
     child.once("error", (error) => {
       console.error(`${spec.name} 启动失败：`, error);
       void stop(`${spec.name} 启动失败`, true);
     });
-    child.once("exit", (code, signal) => {
-      if (!stopping) {
-        console.error(`${spec.name} 意外退出（code=${String(code)} signal=${String(signal)}）。`);
-        void stop(`${spec.name} 意外退出`, true);
-      } else if (signal !== null || code !== 0) {
-        failed = true;
-        console.error(`${spec.name} 关闭失败（code=${String(code)} signal=${String(signal)}）。`);
-      }
-    });
+    childClosures.push(
+      new Promise((done) => {
+        child.once("close", (code, signal) => {
+          if (!stopping) {
+            console.error(`${spec.name} 意外退出（code=${String(code)} signal=${String(signal)}）。`);
+            void stop(`${spec.name} 意外退出`, true);
+          } else if ((signal !== null || code !== 0) && !cancelledDuringStartup(child, ready, signal)) {
+            failed = true;
+            console.error(`${spec.name} 关闭失败（code=${String(code)} signal=${String(signal)}）。`);
+          }
+          done();
+        });
+      })
+    );
   }
   send({ type: "ready" });
   await completed;
@@ -174,11 +188,8 @@ async function controller(mode, jobPid, wrapperPid, originalParentPid, webArgs) 
     cwd: root,
     detached: true,
     shell: false,
-    // 前台监督者继承收尾管道的写端。即使作业 shell 或控制器先退出，pnpm 仍等待本组回收。
-    stdio:
-      jobPid === wrapperPid
-        ? ["ignore", "inherit", "inherit", "ipc"]
-        : ["ignore", "inherit", "inherit", "ipc", 5]
+    // 监督者持有收尾管道的写端，终端与重定向入口均以 EOF 确认回收。
+    stdio: ["ignore", "inherit", "inherit", "ipc", 5]
   });
   const pgid = child.pid;
   if (!pgid) throw new Error("无法启动开发监督者");
@@ -269,8 +280,9 @@ async function controller(mode, jobPid, wrapperPid, originalParentPid, webArgs) 
     pausing = true;
     child.send({ type: "pause" }, () => undefined);
   });
-  // Bash 已让控制器在后台监护，只有外层作业实际被 fg/bg 恢复才会发此通知。
-  process.on("SIGUSR2", () => {
+  // 有终端包装层时，SIGCONT 也用于后台监护，只有 SIGUSR2 表示用户已恢复作业。
+  // 没有包装层时，控制器在调用方的作业组内，fg/bg 会直接向它发送 SIGCONT。
+  process.on(jobPid === wrapperPid ? "SIGCONT" : "SIGUSR2", () => {
     if (!pausing) return;
     pausing = false;
     lastHeartbeat = performance.now();

@@ -22,7 +22,7 @@ fi
 ensure_private_env_file "$ROOT_DIR/.env" "$ROOT_DIR/.env.example"
 if [[ "${NM_MIGRATION_TEST_MANAGED:-}" != 1 ]]; then
   set -a
-  . ./.env
+  source_private_env_file ./.env
   set +a
 fi
 
@@ -37,9 +37,6 @@ COMPOSE_FILE="deploy/docker-compose.dev.yml"
 
 compose_exec() {
   docker compose --env-file .env -f "$COMPOSE_FILE" exec -T postgres "$@"
-}
-psql_test() {
-  compose_exec psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_ADMIN" -d "$TEST_DB" "$@"
 }
 cleanup() {
   local status=$?
@@ -125,7 +122,7 @@ TEST_DB_CREATED=true
 link_migrations 1 13
 (cd "$TEST_ROOT" && bash scripts/db-migrate.sh) > "$TEST_ROOT/baseline.log" 2>&1
 
-psql_test --single-transaction <<'SQL'
+psql_db "$TEST_DB" <<'SQL'
 INSERT INTO users(id,email) VALUES ('00000000-0000-7000-8000-000000000001','migration-0019@test.local');
 INSERT INTO tenants(id,name,owner_user_id) VALUES
   ('00000000-0000-7000-8000-000000000010','migration-0019','00000000-0000-7000-8000-000000000001');
@@ -171,33 +168,40 @@ SELECT ('40000000-0000-7000-8000-' || lpad(n::text,12,'0'))::uuid,
 FROM generate_series(1,868) n;
 SQL
 
-chapter_hash="$(psql_test -tAX -c "SELECT md5(string_agg(to_jsonb(c)::text,',' ORDER BY c.id)) FROM chapters c")"
-event_hash="$(psql_test -tAX -c "SELECT md5(string_agg(to_jsonb(e)::text,',' ORDER BY e.event_id)) FROM event_store e")"
-project_hash="$(psql_test -tAX -c "SELECT md5(string_agg(to_jsonb(p)::text,',' ORDER BY p.id)) FROM projects p")"
-rule_hash="$(psql_test -tAX -c "SELECT md5(string_agg(to_jsonb(r)::text,',' ORDER BY r.id)) FROM rules r")"
+chapter_hash="$(psql_db "$TEST_DB" -tAX <<< "SELECT md5(string_agg(to_jsonb(c)::text,',' ORDER BY c.id)) FROM chapters c")"
+event_hash="$(psql_db "$TEST_DB" -tAX <<< "SELECT md5(string_agg(to_jsonb(e)::text,',' ORDER BY e.event_id)) FROM event_store e")"
+project_hash="$(psql_db "$TEST_DB" -tAX <<< "SELECT md5(string_agg(to_jsonb(p)::text,',' ORDER BY p.id)) FROM projects p")"
+rule_hash="$(psql_db "$TEST_DB" -tAX <<< "SELECT md5(string_agg(to_jsonb(r)::text,',' ORDER BY r.id)) FROM rules r")"
+
+if refusal="$(MIGRATION_TEST_MARKER=wrong-run psql_db "$TEST_DB" <<< "UPDATE rules SET detailed_outline='wrong-target'" 2>&1)"; then
+  echo "✗ 夹具向异属库写入了规则" >&2
+  exit 1
+fi
+grep -Fq "migration test database identity mismatch" <<< "$refusal"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT md5(string_agg(to_jsonb(r)::text,',' ORDER BY r.id)) FROM rules r")" "$rule_hash" "拒绝后规则原样保留"
 
 echo "▶ 应用 0014–0018，再验证 0019 重新预检并原子失败"
 link_migrations 14 18
 (cd "$TEST_ROOT" && bash scripts/db-migrate.sh) > "$TEST_ROOT/pre-0019.log" 2>&1
 link_migrations 19 19
-psql_test -c "UPDATE rules SET hook_design='{\"author_intents\":[\"invalid\"]}'::jsonb"
+psql_db "$TEST_DB" <<< "UPDATE rules SET hook_design='{\"author_intents\":[\"invalid\"]}'::jsonb"
 if (cd "$TEST_ROOT" && bash scripts/db-migrate.sh) > "$TEST_ROOT/blocked.log" 2>&1; then
   echo "✗ 损坏的 Rule 未阻断 0019" >&2
   exit 1
 fi
-expect_equal "$(psql_test -tAX -c "SELECT count(*) FROM nm_meta.schema_migrations")" "18" "失败后账本"
-expect_equal "$(psql_test -tAX -c "SELECT to_regclass('public.legacy_review_unresolved') IS NULL")" "t" "失败后无标记表"
-psql_test -c "UPDATE rules SET hook_design='{}'::jsonb"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM nm_meta.schema_migrations")" "18" "失败后账本"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT to_regclass('public.legacy_review_unresolved') IS NULL")" "t" "失败后无标记表"
+psql_db "$TEST_DB" <<< "UPDATE rules SET hook_design='{}'::jsonb"
 
 echo "▶ 重试 0019 并核对原始事实、重复运行及回退保护"
 (cd "$TEST_ROOT" && bash scripts/db-migrate.sh) > "$TEST_ROOT/success.log" 2>&1
-expect_equal "$(psql_test -tAX -c "SELECT count(*) FROM nm_meta.schema_migrations")" "19" "完整账本"
-expect_equal "$(psql_test -tAX -c "SELECT count(*) FROM legacy_review_unresolved")" "1549" "仅活动旧章节被标记"
-expect_equal "$(psql_test -tAX -c "SELECT count(*) FROM legacy_review_unresolved WHERE git_ref IS NULL")" "118" "空 Git ref 保留"
-expect_equal "$(psql_test -tAX -c "SELECT md5(string_agg(to_jsonb(c)::text,',' ORDER BY c.id)) FROM chapters c")" "$chapter_hash" "章节原样保留"
-expect_equal "$(psql_test -tAX -c "SELECT md5(string_agg(to_jsonb(e)::text,',' ORDER BY e.event_id)) FROM event_store e")" "$event_hash" "事件原样保留"
-expect_equal "$(psql_test -tAX -c "SELECT md5(string_agg(to_jsonb(p)::text,',' ORDER BY p.id)) FROM projects p")" "$project_hash" "项目原样保留"
-expect_equal "$(psql_test -tAX -c "SELECT md5(string_agg(to_jsonb(r)::text,',' ORDER BY r.id)) FROM rules r")" "$rule_hash" "规则原样保留"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM nm_meta.schema_migrations")" "19" "完整账本"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM legacy_review_unresolved")" "1549" "仅活动旧章节被标记"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM legacy_review_unresolved WHERE git_ref IS NULL")" "118" "空 Git ref 保留"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT md5(string_agg(to_jsonb(c)::text,',' ORDER BY c.id)) FROM chapters c")" "$chapter_hash" "章节原样保留"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT md5(string_agg(to_jsonb(e)::text,',' ORDER BY e.event_id)) FROM event_store e")" "$event_hash" "事件原样保留"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT md5(string_agg(to_jsonb(p)::text,',' ORDER BY p.id)) FROM projects p")" "$project_hash" "项目原样保留"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT md5(string_agg(to_jsonb(r)::text,',' ORDER BY r.id)) FROM rules r")" "$rule_hash" "规则原样保留"
 (cd "$TEST_ROOT" && bash scripts/db-migrate.sh) > "$TEST_ROOT/repeat.log" 2>&1
 if (cd "$TEST_ROOT" && bash scripts/db-rollback.sh) > "$TEST_ROOT/down.log" 2>&1; then
   echo "✗ 回退删除了历史审核标记" >&2
@@ -208,24 +212,24 @@ if [[ "$down_output" != *'cannot remove preserved legacy review markers'* ]]; th
   echo "✗ 回退未按预期保护历史审核标记" >&2
   exit 1
 fi
-expect_equal "$(psql_test -tAX -c "SELECT count(*) FROM legacy_review_unresolved")" "1549" "拒绝回退后标记保留"
-expect_equal "$(psql_test -tAX -c "SELECT count(*) FROM nm_meta.schema_migrations")" "19" "拒绝回退后账本保留"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM legacy_review_unresolved")" "1549" "拒绝回退后标记保留"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM nm_meta.schema_migrations")" "19" "拒绝回退后账本保留"
 echo "▶ 从已有 0019 账本验证 0020 的审核预检"
 link_migrations 20 20
-target_id="$(psql_test -tAX -c "SELECT system_identifier::text || '/' || (SELECT oid FROM pg_database WHERE datname=current_database())::text FROM pg_control_system()")"
-if (cd "$TEST_ROOT" && set -a && . ./.env &&
+target_id="$(psql_db "$TEST_DB" -tAX <<< "SELECT system_identifier::text || '/' || (SELECT oid FROM pg_database WHERE datname=current_database())::text FROM pg_control_system()")"
+if (cd "$TEST_ROOT" && set -a && source_private_env_file ./.env &&
     NM_TEST_EXPECTED_MARKER=wrong-run node --experimental-transform-types scripts/migrate-review-basis.mjs 0020_review_request_streams "$target_id") > "$TEST_ROOT/target-0020.log" 2>&1; then
   echo "✗ Node 迁移事务接受了异属测试库" >&2
   exit 1
 fi
 grep -Fq "审核迁移测试库归属不符" "$TEST_ROOT/target-0020.log"
 bad_chapter=00000000-0000-7000-8000-000000000120
-psql_test -v chapter="$bad_chapter" <<'SQL'
+psql_db "$TEST_DB" -v chapter="$bad_chapter" <<'SQL'
 INSERT INTO event_store(event_id,tenant_id,project_id,stream_id,stream_revision,kind,payload)
 SELECT gen_random_uuid(),tenant_id,project_id,'wrong-stream',1,'review.auto_requested',
        jsonb_build_object('chapter_id',id) FROM chapters WHERE id=:'chapter';
 SQL
-if psql_test --single-transaction --file=- < packages/core/migrations/0020_review_request_streams.sql > "$TEST_ROOT/direct-0020.log" 2>&1; then
+if psql_db "$TEST_DB" < packages/core/migrations/0020_review_request_streams.sql > "$TEST_ROOT/direct-0020.log" 2>&1; then
   echo "✗ 0020 SQL 允许绕过同事务预检" >&2
   exit 1
 fi
@@ -235,18 +239,18 @@ if (cd "$TEST_ROOT" && bash scripts/db-migrate.sh) > "$TEST_ROOT/blocked-0020.lo
   exit 1
 fi
 grep -Fq "chapter=$bad_chapter" "$TEST_ROOT/blocked-0020.log"
-expect_equal "$(psql_test -tAX -c "SELECT count(*) FROM nm_meta.schema_migrations")" "19" "0020 失败后账本"
-expect_equal "$(psql_test -tAX -c "SELECT to_regclass('public.event_store_review_stream_idx') IS NULL")" "t" "0020 失败后无新索引"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM nm_meta.schema_migrations")" "19" "0020 失败后账本"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT to_regclass('public.event_store_review_stream_idx') IS NULL")" "t" "0020 失败后无新索引"
 # 只归档夹具中的坏章节，保留不可变事件；剩余合法标记应能升级并幂等重跑。
-psql_test -c "UPDATE chapters SET deleted_at=now() WHERE id='$bad_chapter'"
+psql_db "$TEST_DB" <<< "UPDATE chapters SET deleted_at=now() WHERE id='$bad_chapter'"
 other_chapter=00000000-0000-7000-8000-000000000121
-psql_test -c "UPDATE chapters SET revision=8 WHERE id='$other_chapter'"
+psql_db "$TEST_DB" <<< "UPDATE chapters SET revision=8 WHERE id='$other_chapter'"
 if (cd "$TEST_ROOT" && bash scripts/db-migrate.sh) > "$TEST_ROOT/stale-0020.log" 2>&1; then
   echo "✗ 0020 接受了与章节版本不匹配的历史标记" >&2
   exit 1
 fi
 grep -Fq "chapter=$other_chapter" "$TEST_ROOT/stale-0020.log"
-psql_test -c "UPDATE chapters SET revision=7 WHERE id='$other_chapter'"
+psql_db "$TEST_DB" <<< "UPDATE chapters SET revision=7 WHERE id='$other_chapter'"
 (cd "$TEST_ROOT" && bash scripts/db-migrate.sh && bash scripts/db-migrate.sh)
-expect_equal "$(psql_test -tAX -c "SELECT count(*) FROM nm_meta.schema_migrations")" "20" "0020 成功重试"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM nm_meta.schema_migrations")" "20" "0020 成功重试"
 echo "✓ 0019 旧库升级、回退保护与 0020 重新预检通过"

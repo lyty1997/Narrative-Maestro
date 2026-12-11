@@ -14,8 +14,7 @@ cd "$ROOT_DIR"
 ensure_private_env_file "$ROOT_DIR/.env" "$ROOT_DIR/.env.example"
 
 set -a
-# shellcheck disable=SC1091
-. ./.env
+source_private_env_file ./.env
 set +a
 
 # shellcheck source=scripts/lib/migration-psql.sh
@@ -59,10 +58,6 @@ for version in "${versions[@]}"; do
   fi
   echo "▶ 回滚迁移：$version"
   # 外层事务把「down DDL」与「删账本行」绑成原子：回滚与销账一起成败，账本始终反映真实 schema 状态。
-  {
-    echo "BEGIN;"
-    cat "$down"
-    printf "\nDELETE FROM nm_meta.schema_migrations WHERE version = '%s';\nCOMMIT;\n" "$version"
-  } | run_sql
+  run_sql "DELETE FROM nm_meta.schema_migrations WHERE version = '$version';" < "$down"
 done
 echo "✓ 已回滚 ${#versions[@]} 个迁移（账本已同步清除）"

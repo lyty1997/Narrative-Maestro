@@ -165,8 +165,7 @@ function backend(initial: OutlineTreeNodeResource[] = []) {
   };
 }
 
-function mount(id = PROJECT) {
-  const client = createAppQueryClient("browser");
+function mount(id = PROJECT, client = createAppQueryClient("browser")) {
   clients.add(client);
   const view = render(
     createElement(
@@ -217,6 +216,104 @@ afterEach(async () => {
 });
 
 describe("Outline workspace page", () => {
+  it.each(["响应已丢失", "仍在等待响应"])(
+    "创建已落库但%s时离页，返回后只允许显式原身份确认",
+    async (phase) => {
+      const api = backend();
+      const attempts: { key: string | null; trace: string | null; body: RequestInit["body"] }[] = [];
+      const committed = new Map<string | null, Response>();
+      let finish: (() => void) | undefined;
+      vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+        if (url !== `/api/v1/projects/${PROJECT}/outlines` || init?.method !== "POST")
+          return api.fetchMock(url, init);
+        const headers = new Headers(init.headers);
+        const key = headers.get("Idempotency-Key");
+        attempts.push({ key, trace: headers.get("X-Trace-Id"), body: init.body });
+        const replay = committed.get(key);
+        if (replay) return replay.clone();
+        const response = await api.fetchMock(url, init);
+        committed.set(key, response);
+        if (phase === "仍在等待响应") {
+          await new Promise<void>((resolve) => {
+            finish = resolve;
+          });
+          return response.clone();
+        }
+        throw new TypeError("响应丢失");
+      });
+      const first = mount();
+      fireEvent.click(await screen.findByRole("button", { name: "创建首个节点" }));
+      const form = within(screen.getByRole("form", { name: "创建大纲节点" }));
+      fireEvent.change(form.getByLabelText("标题"), { target: { value: "无显式排序" } });
+      fireEvent.click(form.getByRole("button", { name: "创建节点" }));
+      await waitFor(() => {
+        expect(committed.size).toBe(1);
+      });
+      if (phase === "响应已丢失") await screen.findByRole("button", { name: "继续确认" });
+      first.view.unmount();
+      act(() => {
+        finish?.();
+      });
+      const other = mount(OTHER, first.client);
+      await screen.findByRole("button", { name: "新建节点" });
+      expect(screen.queryByRole("button", { name: "继续确认" })).toBeNull();
+      other.view.unmount();
+      const freshSession = mount();
+      await screen.findByRole("button", { name: "新建节点" });
+      expect(screen.queryByRole("button", { name: "继续确认" })).toBeNull();
+      freshSession.view.unmount();
+      mount(PROJECT, first.client);
+      const resume = await screen.findByRole("button", { name: "继续确认" });
+      expect(attempts).toHaveLength(1);
+      expect(screen.getByDisplayValue("无显式排序")).toBeDisabled();
+      fireEvent.click(resume);
+      await screen.findByRole("form", { name: "编辑大纲节点" });
+      expect(attempts).toHaveLength(2);
+      expect(attempts[1]).toEqual(attempts[0]);
+      expect(attempts[0]?.key).toMatch(/^outline\.create:/u);
+      expect(attempts[0]?.trace).toBeTruthy();
+      expect(committed.size).toBe(1);
+    }
+  );
+
+  it("创建响应已确认后离页，只需重读大纲，读完再返回时不再提示刷新失败", async () => {
+    const api = backend();
+    let held: AbortSignal | null | undefined;
+    vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
+      if (url === `/api/v1/projects/${PROJECT}/outline` && api.writes.length > 0 && !held) {
+        held = init?.signal;
+        return new Promise<Response>((_, reject) => {
+          held?.addEventListener(
+            "abort",
+            () => {
+              reject(new DOMException("离页", "AbortError"));
+            },
+            { once: true }
+          );
+        });
+      }
+      return api.fetchMock(url, init);
+    });
+    const first = mount();
+    fireEvent.click(await screen.findByRole("button", { name: "创建首个节点" }));
+    const form = within(screen.getByRole("form", { name: "创建大纲节点" }));
+    fireEvent.change(form.getByLabelText("标题"), { target: { value: "已确认" } });
+    fireEvent.click(form.getByRole("button", { name: "创建节点" }));
+    await waitFor(() => {
+      expect(held).toBeTruthy();
+    });
+    first.view.unmount();
+    expect(held?.aborted).toBe(true);
+    const second = mount(PROJECT, first.client);
+    fireEvent.click(await screen.findByRole("button", { name: "重新读取大纲" }));
+    await screen.findByRole("form", { name: "编辑大纲节点" });
+    second.view.unmount();
+    mount(PROJECT, first.client);
+    await screen.findByRole("button", { name: "已确认" });
+    expect(screen.queryByText("节点已创建，但权威树刷新失败。")).toBeNull();
+    expect(api.writes).toHaveLength(1);
+  });
+
   it("读取期间展示 loading，空树展示创建入口", async () => {
     let resolveRead: ((value: Response) => void) | undefined;
     const reading = new Promise<Response>((resolve) => {

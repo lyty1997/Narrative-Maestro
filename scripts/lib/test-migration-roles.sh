@@ -4,6 +4,18 @@
 # GitHub：https://github.com/lyty1997
 # 文件摘要：为本机迁移回归创建和回收不影响共享角色的专属角色名。
 
+# shellcheck source=scripts/lib/migration-psql.sh
+. "$(dirname "${BASH_SOURCE[0]}")/migration-psql.sh"
+
+# 所有版本夹具都从标准输入提交 SQL；归属核验与 DDL、数据写入同事务。
+psql_db() {
+  local database="${1:?缺少夹具库名}"
+  shift
+  POSTGRES_DB="$database" POSTGRES_USER="$POSTGRES_ADMIN" NM_TEST_EXPECTED_DB="$database" \
+    NM_TEST_EXPECTED_ADMIN="$POSTGRES_ADMIN" NM_TEST_EXPECTED_MARKER="$MIGRATION_TEST_MARKER" \
+    migration_psql --single-transaction -v nm_test_system_role="$TEST_SYSTEM_ROLE" "$@"
+}
+
 prepare_migration_test_roles() {
   MIGRATION_CANONICAL=false
   if [[ "${NM_MIGRATION_TEST_MANAGED:-}" == 1 ]]; then

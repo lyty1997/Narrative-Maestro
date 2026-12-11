@@ -24,7 +24,27 @@ childProcess.spawn = new Proxy(childProcess.spawn, {
 childProcess.fork = new Proxy(childProcess.fork, {
   apply(target, thisArg, values) {
     keepInGroup(values);
-    return Reflect.apply(target, thisArg, values);
+    /** @type {import("node:child_process").ChildProcess} */
+    const child = Reflect.apply(target, thisArg, values);
+    const options = values[2] ?? values[1];
+    if (
+      process.connected &&
+      options?.env?.NEXT_PRIVATE_WORKER === "1" &&
+      !process.env["NEXT_PRIVATE_WORKER"]
+    ) {
+      // 与 Next CLI 使用同一条服务就绪消息；fork 成功时服务可能还未启动。
+      child.on("message", (message) => {
+        if (
+          typeof message === "object" &&
+          message !== null &&
+          "nextServerReady" in message &&
+          message.nextServerReady === true &&
+          process.connected
+        )
+          process.send?.({ type: "dev-service-ready" }, () => undefined);
+      });
+    }
+    return child;
   }
 });
 syncBuiltinESMExports();

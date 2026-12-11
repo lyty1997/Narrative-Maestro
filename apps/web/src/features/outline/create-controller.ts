@@ -15,6 +15,7 @@ import type { QueryClient } from "@tanstack/react-query";
 
 import type { OperationIdentity } from "../../api/client.ts";
 import { classifyIdempotentWriteFailure } from "../../api/operation-utils.ts";
+import { projectCreateOwners } from "../../api/project-create-owner.ts";
 import { createIdempotencyKey, type IdempotencyKey } from "../../api/idempotency.ts";
 import {
   isRetiredSessionQueryClient,
@@ -67,6 +68,8 @@ export type OutlineCreateState =
 
 export interface OutlineCreateController {
   readonly getSnapshot: () => OutlineCreateState;
+  readonly getHandoff: () => OutlineCreateState | undefined;
+  readonly confirmRefresh: (operation: FrozenOutlineCreateOperation) => void;
   readonly subscribe: (listener: () => void) => () => void;
   readonly setForm: (form: OutlineCreateForm) => void;
   readonly submit: () => Promise<OutlineNodeResource | undefined>;
@@ -139,7 +142,8 @@ export const OUTLINE_CREATE_REFRESH_TIMEOUT_MS = 30_000;
 export function createOutlineCreateController(
   projectId: string,
   queryClient: QueryClient,
-  dependencies: OutlineCreateDependencies = {}
+  dependencies: OutlineCreateDependencies = {},
+  restored?: OutlineCreateState
 ): OutlineCreateController {
   if (!UuidSchema.safeParse(projectId).success || projectId !== projectId.toLowerCase()) {
     throw new OutlineCreateControllerError("项目 ID 必须是 lowercase canonical UUID");
@@ -148,20 +152,24 @@ export function createOutlineCreateController(
   const createKey = dependencies.createKey ?? (() => createIdempotencyKey("outline.create"));
   const createTraceId = dependencies.createTraceId ?? createUuidV7;
   const refresh = dependencies.refresh ?? refreshOutlineTree;
-  let state: OutlineCreateState = Object.freeze({
-    kind: "editing",
-    form: emptyOutlineCreateForm(),
-    error: null,
-    baseline: null
-  });
+  let state: OutlineCreateState =
+    restored ??
+    Object.freeze({
+      kind: "editing",
+      form: emptyOutlineCreateForm(),
+      error: null,
+      baseline: null
+    });
   let retired = false;
   let disposed = false;
   const listeners = new Set<() => void>();
-  let active: {
+  interface Attempt {
     operation: FrozenOutlineCreateOperation;
     abort: AbortController;
     promise: Promise<OutlineNodeResource | undefined>;
-  } | null = null;
+    confirmed?: OutlineNodeResource;
+  }
+  let active: Attempt | null = null;
 
   function publish(next: OutlineCreateState): void {
     state = Object.freeze(next);
@@ -184,7 +192,7 @@ export function createOutlineCreateController(
     const promise = new Promise<OutlineNodeResource | undefined>((resolve) => {
       settle = resolve;
     });
-    const current = { operation, abort, promise };
+    const current: Attempt = { operation, abort, promise };
     active = current;
     publish({ kind: "submitting", form, operation });
     const valid = (): boolean =>
@@ -232,6 +240,7 @@ export function createOutlineCreateController(
         return undefined;
       }
       if (!valid()) return undefined;
+      current.confirmed = node;
       let refreshError: unknown = null;
       const deadline = new AbortController();
       const timer = setTimeout(() => {
@@ -269,6 +278,23 @@ export function createOutlineCreateController(
 
   return {
     getSnapshot: () => state,
+    getHandoff() {
+      if (state.kind === "settlement_pending" || (state.kind === "succeeded" && state.refreshError !== null))
+        return state;
+      if (state.kind !== "submitting") return undefined;
+      const node = active?.confirmed;
+      if (node) return { ...state, kind: "succeeded", node, refreshError: new Error("大纲树读取已中断") };
+      return { ...state, kind: "settlement_pending", error: null };
+    },
+    confirmRefresh(operation) {
+      if (
+        !retired &&
+        state.kind === "succeeded" &&
+        state.operation === operation &&
+        state.refreshError !== null
+      )
+        publish({ ...state, refreshError: null });
+    },
     subscribe(listener) {
       listeners.add(listener);
       return () => {
@@ -325,3 +351,8 @@ export function createOutlineCreateController(
     }
   };
 }
+
+export const acquireOutlineCreateOwner = projectCreateOwners(
+  (projectId, client, restored?: OutlineCreateState) =>
+    createOutlineCreateController(projectId, client, {}, restored)
+);

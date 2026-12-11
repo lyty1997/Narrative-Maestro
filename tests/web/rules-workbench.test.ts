@@ -7,7 +7,7 @@
  */
 import type { ProjectResource, RuleResource } from "@narrative-maestro/shared";
 import { readFileSync } from "node:fs";
-import { QueryObserver, QueryClientProvider, type InfiniteData } from "@tanstack/react-query";
+import { onlineManager, QueryObserver, QueryClientProvider, type InfiniteData } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -193,8 +193,7 @@ function backend(initial: RuleResource[] = []) {
     }
   };
 }
-function mount(id = PROJECT) {
-  const client = createAppQueryClient("browser");
+function mount(id = PROJECT, client = createAppQueryClient("browser")) {
   clients.add(client);
   const view = render(
     createElement(
@@ -243,6 +242,58 @@ afterEach(async () => {
 });
 
 describe("Rules 工作台", () => {
+  it("已缓存的损坏页可以重新读取，随后收到的 404 显示找不到项目", async () => {
+    const client = createAppQueryClient("browser");
+    const scope = { projectId: PROJECT, chapterNumber: null, volumeId: null };
+    client.setQueryData(qk.rules(PROJECT), {
+      pages: [{ scope, items: [rule(2), rule(1)], cursor: null, next_cursor: null }],
+      pageParams: [null]
+    });
+    const read = vi.fn(() => Promise.resolve(failure("project.not_found", 404)));
+    vi.stubGlobal("fetch", read);
+    mount(PROJECT, client);
+    await screen.findByText("规则加载失败");
+    fireEvent.click(screen.getByRole("button", { name: "重新读取" }));
+    await screen.findByText("找不到该项目");
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it("创建后的精确筛选离线暂停时保留待选择的规则，重连后按响应 ID 定位", async () => {
+    const api = backend();
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      const response = await api.fetchMock(url, init);
+      if (init?.method === "POST") onlineManager.setOnline(false);
+      return response;
+    });
+    const { client, view } = mount();
+    try {
+      const filters = within(await screen.findByRole("form", { name: "规则筛选" }));
+      fireEvent.change(filters.getByLabelText("章节号"), { target: { value: "4" } });
+      fireEvent.change(filters.getByLabelText("卷 ID"), { target: { value: VOLUME } });
+      fireEvent.click(filters.getByRole("button", { name: "应用筛选" }));
+      const key = qk.rules(PROJECT, { chapter_number: 4, volume_id: VOLUME });
+      await waitFor(() => {
+        expect(client.getQueryState(key)?.status).toBe("success");
+      });
+      fireEvent.click(screen.getByRole("button", { name: "创建规则" }));
+      const create = within(screen.getByRole("form", { name: "创建章节规则" }));
+      fireEvent.change(create.getByLabelText("章节号"), { target: { value: "4" } });
+      fireEvent.click(create.getByRole("button", { name: "创建规则" }));
+      await waitFor(() => {
+        expect(client.getQueryState(key)?.fetchStatus).toBe("paused");
+      });
+      expect(screen.queryByText(/权威列表没有返回/)).toBeNull();
+      act(() => {
+        onlineManager.setOnline(true);
+      });
+      await screen.findByRole("form", { name: "编辑章节规则" });
+      expect(api.writes).toHaveLength(1);
+    } finally {
+      view.unmount();
+      onlineManager.setOnline(true);
+    }
+  });
+
   it.each([
     ["project.not_found", 404, "找不到该项目"],
     ["request.invalid_cursor", 400, "列表状态已失效，请刷新"]
@@ -447,7 +498,7 @@ describe("Rules 工作台", () => {
     const api = backend();
     api.failCreateRefresh();
     vi.stubGlobal("fetch", api.fetchMock);
-    mount();
+    const { client, view } = mount();
     fireEvent.click(await screen.findByRole("button", { name: "创建规则" }));
     const create = screen.getByRole("form", { name: "创建章节规则" });
     fireEvent.change(within(create).getByLabelText("章节号"), { target: { value: "4" } });
@@ -455,15 +506,18 @@ describe("Rules 工作台", () => {
     expect(await screen.findByText("规则加载失败")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "重新读取" }));
     expect(await screen.findByRole("form", { name: "编辑章节规则" })).toBeInTheDocument();
+    view.unmount();
+    mount(PROJECT, client);
+    await screen.findByRole("button", { name: /第 4 章/u });
     expect(screen.queryByText("规则已创建，但列表刷新失败。")).toBeNull();
     expect(api.writes.filter((write) => write.method === "POST")).toHaveLength(1);
   });
 
-  it("显式卷创建的未知结果继续确认复用原 key 和 body", async () => {
+  it("显式卷创建的未知结果在离页返回后继续确认仍复用原 key 和 body", async () => {
     const api = backend();
     api.failCreateResponse();
     vi.stubGlobal("fetch", api.fetchMock);
-    mount();
+    const { view, client } = mount();
     fireEvent.click(await screen.findByRole("button", { name: "创建规则" }));
     const create = screen.getByRole("form", { name: "创建章节规则" });
     fireEvent.change(within(create).getByLabelText("章节号"), { target: { value: "5" } });
@@ -471,7 +525,10 @@ describe("Rules 工作台", () => {
       target: { value: VOLUME_TWO }
     });
     fireEvent.click(within(create).getByRole("button", { name: "创建规则" }));
-    fireEvent.click(await within(create).findByRole("button", { name: "继续确认" }));
+    await within(create).findByRole("button", { name: "继续确认" });
+    view.unmount();
+    mount(PROJECT, client);
+    fireEvent.click(await screen.findByRole("button", { name: "继续确认" }));
     expect(await screen.findByRole("form", { name: "编辑章节规则" })).toBeInTheDocument();
     const attempts = api.writes.filter((write) => write.method === "POST");
     expect(attempts).toHaveLength(2);

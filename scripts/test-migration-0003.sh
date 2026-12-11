@@ -18,7 +18,7 @@ ensure_private_env_file "$ROOT_DIR/.env" "$ROOT_DIR/.env.example"
 
 if [[ "${NM_MIGRATION_TEST_MANAGED:-}" != 1 ]]; then
   set -a
-  . ./.env
+  source_private_env_file ./.env
   set +a
 fi
 
@@ -32,12 +32,6 @@ MIGRATION_ROLES_READY=false
 
 compose_exec() {
   docker compose --env-file .env -f "$COMPOSE_FILE" exec -T postgres "$@"
-}
-
-psql_db() {
-  local database="$1"
-  shift
-  compose_exec psql -X -v ON_ERROR_STOP=1 -v nm_test_system_role="$TEST_SYSTEM_ROLE" -U "$POSTGRES_ADMIN" -d "$database" "$@"
 }
 
 cleanup() {
@@ -60,7 +54,7 @@ trap 'exit 143' TERM HUP
 apply_sql_file() {
   local sql_file="$1"
   # 与正式 runner 一样：每个 migration 文件单独事务 + 任一 SQL 失败立即回滚。
-  map_migration_test_file "$sql_file" | psql_db "$TEST_DB" --single-transaction --file=-
+  map_migration_test_file "$sql_file" | psql_db "$TEST_DB"
 }
 
 # shellcheck source=scripts/lib/test-migration-roles.sh
@@ -78,7 +72,7 @@ apply_sql_file packages/core/migrations/0001_business_foundation.sql
 apply_sql_file packages/core/migrations/0002_chapter_version_source_check.sql
 
 echo "▶ 写入 0002 旧态 fixture"
-psql_db "$TEST_DB" --single-transaction <<'SQL'
+psql_db "$TEST_DB" <<'SQL'
 INSERT INTO users (id, email)
 VALUES ('00000000-0000-7000-8000-000000000001', 'migration-0003@test.local');
 
@@ -301,7 +295,7 @@ SQL
 
 echo "▶ 应用 0003 并验证旧数据升级"
 apply_sql_file packages/core/migrations/0003_rules_and_default_volumes.sql
-psql_db "$TEST_DB" --single-transaction <<'SQL'
+psql_db "$TEST_DB" <<'SQL'
 DO $migration_0003_up$
 DECLARE
   active_volume_id uuid;
@@ -450,7 +444,7 @@ $migration_0003_up$;
 SQL
 
 echo "▶ 模拟旧版 0003 已记账后应用 0004 数据补丁"
-psql_db "$TEST_DB" --single-transaction <<'SQL'
+psql_db "$TEST_DB" <<'SQL'
 UPDATE idempotency_keys
 SET response_body = jsonb_set(
   response_body,
@@ -461,7 +455,7 @@ SET response_body = jsonb_set(
 WHERE id = '00000000-0000-7000-8000-000000000404';
 SQL
 apply_sql_file packages/core/migrations/0004_chapter_create_snapshot_replay.sql
-psql_db "$TEST_DB" --single-transaction <<'SQL'
+psql_db "$TEST_DB" <<'SQL'
 DO $migration_0004_up$
 DECLARE
   expected text;
@@ -480,7 +474,7 @@ END
 $migration_0004_up$;
 SQL
 apply_sql_file packages/core/migrations/0004_chapter_create_snapshot_replay.down.sql
-psql_db "$TEST_DB" --single-transaction <<'SQL'
+psql_db "$TEST_DB" <<'SQL'
 DO $migration_0004_down$
 DECLARE
   expected text;
@@ -501,7 +495,7 @@ SQL
 
 echo "▶ 回滚 0003 并验证 0002 形态恢复"
 apply_sql_file packages/core/migrations/0003_rules_and_default_volumes.down.sql
-psql_db "$TEST_DB" --single-transaction <<'SQL'
+psql_db "$TEST_DB" <<'SQL'
 DO $migration_0003_down$
 DECLARE
   actual text;

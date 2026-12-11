@@ -52,7 +52,7 @@ function makeFixture(options: FixtureOptions) {
       "#!/usr/bin/env bash",
       "set -euo pipefail",
       'input="$(cat)"',
-      'printf "%s\\n---\\n" "$input" >> "$FAKE_SQL_LOG"',
+      'printf "%s\\n%s\\n---\\n" "$*" "$input" >> "$FAKE_SQL_LOG"',
       'if [[ " $* " == *" -tAX "* ]]; then',
       '  if [[ "$FAKE_QUERY_STATUS" -ne 0 ]]; then',
       '    echo "fake ledger query failed" >&2',
@@ -107,7 +107,9 @@ describe("db-migrate", () => {
     expect(result.stdout).toContain("新应用 1，跳过 0，账本共 1 条");
     expect(sql).toContain("CREATE TABLE fixture_marker");
     expect(sql).toContain("INSERT INTO nm_meta.schema_migrations");
-    expect(sql).toContain("COMMIT;");
+    expect(sql).toMatch(
+      /--command=BEGIN --file=-[^\n]*\nCREATE TABLE fixture_marker[^]*INSERT INTO nm_meta.schema_migrations[^\n]*\nCOMMIT;/u
+    );
   });
 
   it("账本已有版本时重复 migrate 只跳过，不重放 migration", () => {

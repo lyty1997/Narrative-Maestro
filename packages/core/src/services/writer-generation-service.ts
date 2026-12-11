@@ -819,10 +819,15 @@ async function appendWriterStatusEvent(
   taskId: UUIDv7,
   command: Readonly<GenerateChapterCommand>,
   baseGitRef: string | null,
-  reason?: string,
-  reviewBasis?: Readonly<FrozenReviewBasisV1>
+  options: {
+    readonly reason?: string;
+    readonly reviewBasis?: Readonly<FrozenReviewBasisV1>;
+    readonly streamId?: string;
+  } = {}
 ): Promise<void> {
+  const { reason, reviewBasis, ...stream } = options;
   await tx.eventStore.append({
+    ...stream,
     tenantId: ctx.tenantId,
     projectId: before.projectId,
     kind: "chapter.status_changed",
@@ -1335,7 +1340,7 @@ export function createWriterGenerationService(
               oldTaskId,
               command,
               baseGitRef,
-              "lease_expired"
+              { reason: "lease_expired" }
             );
             current = paused;
           }
@@ -1383,8 +1388,7 @@ export function createWriterGenerationService(
             taskId,
             command,
             baseGitRef,
-            undefined,
-            resources.taskStart === null ? reviewBasis : undefined
+            resources.taskStart === null ? { reviewBasis } : {}
           );
           current = streaming;
         }
@@ -1441,7 +1445,7 @@ export function createWriterGenerationService(
       state.taskId,
       command,
       state.expectedBaseGitRef,
-      terminal.completionStatus === "cancelled" ? "cancelled" : terminal.error.errorCode
+      { reason: terminal.completionStatus === "cancelled" ? "cancelled" : terminal.error.errorCode }
     );
 
     const usageEventIds = [...terminal.usageEventIds];
@@ -1674,7 +1678,8 @@ export function createWriterGenerationService(
       reviewing,
       effect.taskId,
       command,
-      effect.expectedBaseGitRef
+      effect.expectedBaseGitRef,
+      { streamId: generated.streamId }
     );
 
     const autoRequest = await appendAutoReviewRequest({

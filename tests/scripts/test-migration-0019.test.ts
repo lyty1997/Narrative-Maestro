@@ -42,6 +42,7 @@ function fixture() {
   );
   cpSync(path.join(process.cwd(), "scripts/lib/env-file.sh"), path.join(root, "scripts/lib/env-file.sh"));
   cpSync("scripts/lib/test-database-target.ts", path.join(root, "scripts/lib/test-database-target.ts"));
+  cpSync("scripts/lib/migration-psql.sh", path.join(root, "scripts/lib/migration-psql.sh"));
   cpSync(
     path.join(process.cwd(), "scripts/lib/test-migration-roles.sh"),
     path.join(root, "scripts/lib/test-migration-roles.sh")

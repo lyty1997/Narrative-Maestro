@@ -836,6 +836,95 @@ async function seedPausedRecoveryEvidence(
 }
 
 describe("WriterGenerationService（真 PG）", () => {
+  it("再次生成时在历史物理流内回放来源、进入在审的状态和新请求", async () => {
+    const seed = await seedWriter();
+    const { ctx, chapterId, projectId, ruleId } = seed;
+    const streamId = `CHAPTER:${chapterId.toUpperCase()}`;
+    const baseSha = "b".repeat(40);
+    const previousBody = "旧版正文";
+    await withTenantTransaction(ctx, async (db) => {
+      const identity = {
+        tenantId: ctx.tenantId,
+        projectId,
+        streamId,
+        entityRef: { kind: "chapter", id: chapterId }
+      } as const;
+      const cause = await db.eventStore.append({
+        ...identity,
+        kind: "chapter.published",
+        actorType: "user",
+        actorId: ctx.userId,
+        gitRef: baseSha,
+        payload: {
+          git_ref: baseSha,
+          content_hash: sha256Hex(previousBody),
+          change_size: previousBody.length,
+          idempotency_key: `chapter.publish:${createUuidV7()}`,
+          commit_message: "旧版提交"
+        }
+      });
+      await db.eventStore.append({
+        ...identity,
+        kind: "review.auto_requested",
+        actorType: "system",
+        gitRef: baseSha,
+        causeEventId: cause.eventId,
+        payload: {
+          chapter_id: chapterId,
+          chapter_revision: 3,
+          git_ref: baseSha,
+          round: "textual",
+          source: "author_publish",
+          requested_by_user_id: ctx.userId,
+          review_basis: {
+            v: 1,
+            rule_id: ruleId,
+            rule_revision: 1,
+            detailed_outline: "旧版细纲",
+            writing_constraints: {},
+            hook_design: {},
+            author_intent_ids: []
+          }
+        }
+      });
+    });
+    await client.system`update chapters set status='REVISING', revision=5, git_ref=${baseSha}
+      where id=${chapterId} and tenant_id=${ctx.tenantId}`;
+    const harness = createHarness(seed);
+    harness.git.setCommitted(previousBody, baseSha, "[author] previous version");
+    try {
+      const request = requestContext();
+      const started = await harness.service.startGeneration(
+        ctx,
+        request,
+        command(seed, 5),
+        commandContext(),
+        {
+          onEvent: () => undefined
+        }
+      );
+      if (started.kind !== "started") throw new Error(`期望 started，实际 ${started.kind}`);
+      started.acknowledge();
+      await started.completion;
+      expect(await readChapter(seed)).toMatchObject({ status: "REVIEWING", revision: 8 });
+      const events = await withTenantTransaction(ctx, (db) =>
+        db.eventStore.list({
+          streamId,
+          traceId: request.traceId,
+          kind: ["chapter.generated", "chapter.status_changed", "review.auto_requested"],
+          limit: 3
+        })
+      );
+      const submission = events.toSorted((a, b) => a.streamRevision - b.streamRevision);
+      expect(submission).toMatchObject([
+        { kind: "chapter.generated" },
+        { kind: "chapter.status_changed", payload: { from_status: "DRAFTING", to_status: "REVIEWING" } },
+        { kind: "review.auto_requested", causeEventId: submission[0]?.eventId }
+      ]);
+    } finally {
+      await harness.service.close();
+    }
+  });
   it("历史审核请求跨流时在生成和 Git 写入前拒绝", async () => {
     const seed = await seedWriter();
     for (const stream of [`chapter:${seed.chapterId}`, `CHAPTER:${seed.chapterId.toUpperCase()}`]) {

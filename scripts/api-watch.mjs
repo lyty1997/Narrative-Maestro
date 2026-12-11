@@ -7,6 +7,7 @@ import { spawn } from "node:child_process";
 import { watch } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { cancelledDuringStartup } from "./lib/process-group.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const apiDirectory = join(root, "apps/api");
@@ -50,6 +51,7 @@ function startApi() {
     ) {
       listening = true;
       servedOnce = true;
+      if (process.connected) process.send?.({ type: "dev-service-ready" }, () => undefined);
     }
   });
   /** @type {ApiRecord} */
@@ -71,7 +73,7 @@ function startApi() {
         }
       } else {
         // 替代进程在装配期间还没有安装退出处理器，可以被本监听器主动取消。
-        const cancelledStartup = record.expectedStop && child.killed && !listening && signal === "SIGTERM";
+        const cancelledStartup = record.expectedStop && cancelledDuringStartup(child, listening, signal);
         if (!cancelledStartup && (signal !== null || code !== 0)) {
           failed = true;
           console.error(`API 关闭失败（code=${String(code)} signal=${String(signal)}）。`);

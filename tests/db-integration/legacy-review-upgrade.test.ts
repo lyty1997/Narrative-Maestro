@@ -95,6 +95,49 @@ async function withLegacyFixture(
 }
 
 describe("0019 旧版在审升级", () => {
+  it("同租户混合旧章节与其他章节的历史请求时，回填不逐章扫描请求", async () => {
+    await withLegacyFixture(async (tx, ids) => {
+      await tx`INSERT INTO chapters SELECT gen_random_uuid(), ${ids.tenantA}, ${ids.projectA},
+        'REVIEWING', NULL, 1, NULL FROM generate_series(1,1547)`;
+      await tx`WITH other_chapters AS (
+          INSERT INTO chapters SELECT gen_random_uuid(), ${ids.tenantA}, ${ids.projectA},
+            'USER_REVIEW', NULL, 2, 'abcdef123' FROM generate_series(1,2000) RETURNING id
+        )
+        INSERT INTO event_store (event_id, tenant_id, project_id, stream_id, stream_revision, kind, entity_ref, payload)
+        SELECT gen_random_uuid(), ${ids.tenantA}, ${ids.projectA}, 'chapter:' || id, 1, 'review.auto_requested',
+          jsonb_build_object('id',id), jsonb_build_object('chapter_id',id)
+        FROM other_chapters`;
+      await tx`ANALYZE chapters`;
+      await tx`ANALYZE event_store`;
+      await checkReviewUpgrade(tx);
+      const start = migration.indexOf("INSERT INTO legacy_review_unresolved");
+      expect(start).toBeGreaterThan(0);
+      await tx.unsafe(migration.slice(0, start)).simple();
+      interface Plan {
+        "Actual Rows": number;
+        "Actual Loops": number;
+        "Rows Removed by Filter"?: number;
+        "Rows Removed by Join Filter"?: number;
+        Plans?: Plan[];
+      }
+      const [row] = await tx.unsafe<{ "QUERY PLAN": { Plan: Plan }[] }[]>(
+        `EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) ${migration.slice(start)}`
+      );
+      function maxRowsVisited(plan: Plan): number {
+        const rows =
+          plan["Actual Rows"] +
+          (plan["Rows Removed by Filter"] ?? 0) +
+          (plan["Rows Removed by Join Filter"] ?? 0);
+        return Math.max(rows * plan["Actual Loops"], ...(plan.Plans ?? []).map(maxRowsVisited));
+      }
+      // 允许顺序扫描、排序或哈希。逐章遍历会超过三百万次。
+      const plan = row?.["QUERY PLAN"][0]?.Plan;
+      if (!plan) throw new Error("缺少 0019 回填执行计划");
+      expect(maxRowsVisited(plan)).toBeLessThan(50_000);
+      expect(await tx`SELECT count(*)::int AS n FROM legacy_review_unresolved`).toEqual([{ n: 1549 }]);
+    });
+  });
+
   it("持锁预检后只标记活动旧章节，保留原记录并强制只读租户隔离", async () => {
     await withLegacyFixture(async (tx, ids) => {
       const before = await tx`SELECT * FROM chapters ORDER BY id`;

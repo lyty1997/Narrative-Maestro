@@ -634,6 +634,7 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
 
 ### 10.5 Outline / Rules
 
+- 大纲和规则的待确认创建按登录会话和项目保留表单、请求体、trace 与幂等键。最后一个对应视图离开时停止本地等待，返回后由用户显式继续确认。会话轮换时清理这些内存记录。
 - Outline tree query 只使用 `qk.outlineTree(projectId)`；递归节点按服务端返回的 `children` 顺序展示，selection 只保存稳定 node ID，
   不把 `order_index` 当身份或在前端另造一套树缓存。项目切换不得沿用上一项目的节点或表单；refetch 后 selected ID 已不存在时
   清空 stale selection/form。
@@ -682,6 +683,7 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
   三方 diff 或持久化冲突草稿。
 - Rule create、普通 PATCH 与 #188 author-intent PATCH 只有 success 或对账确认目标达成后才能 prefix-invalidate
   `qk.rulesRoot(projectId)` 的全部筛选缓存；不能只刷新当前 key，也不得命中其它项目。
+- 规则页入缓存前核验游标链、筛选归属和行顺序。翻页和重读命令绑定发起视图的完整筛选。写入后遇到离线暂停时，精确章节筛选须等权威读取完成再结算待选择的规则 ID。
 - 完整 Outline 数据模型已保留 parent/order/type/revision/soft-delete；未来 move/subtree/restore 使用新增命令，前端不得把
   当前 PATCH 或 delete 解释成永久能力上限。
 

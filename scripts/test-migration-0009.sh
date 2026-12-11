@@ -18,7 +18,7 @@ ensure_private_env_file "$ROOT_DIR/.env" "$ROOT_DIR/.env.example"
 
 if [[ "${NM_MIGRATION_TEST_MANAGED:-}" != 1 ]]; then
   set -a
-  . ./.env
+  source_private_env_file ./.env
   set +a
 fi
 
@@ -31,12 +31,6 @@ MIGRATION_ROLES_READY=false
 
 compose_exec() {
   docker compose --env-file .env -f "$COMPOSE_FILE" exec -T postgres "$@"
-}
-
-psql_db() {
-  local database="$1"
-  shift
-  compose_exec psql -X -v ON_ERROR_STOP=1 -v nm_test_system_role="$TEST_SYSTEM_ROLE" -U "$POSTGRES_ADMIN" -d "$database" "$@"
 }
 
 cleanup() {
@@ -58,7 +52,7 @@ trap 'exit 143' TERM HUP
 
 apply_sql_file() {
   local sql_file="$1"
-  map_migration_test_file "$sql_file" | psql_db "$TEST_DB" --single-transaction --file=-
+  map_migration_test_file "$sql_file" | psql_db "$TEST_DB"
 }
 
 # shellcheck source=scripts/lib/test-migration-roles.sh
@@ -85,7 +79,7 @@ for migration in \
 done
 
 echo "▶ 写入报告归属 fixture"
-psql_db "$TEST_DB" --single-transaction <<'SQL'
+psql_db "$TEST_DB" <<'SQL'
 INSERT INTO users(id, email)
 VALUES ('00000000-0000-7000-8000-000000000001', 'migration-0009@test.local');
 
@@ -163,7 +157,7 @@ SQL
 echo "▶ 应用 0009/0010 并验证约束、不可变与 RLS"
 apply_sql_file packages/core/migrations/0009_review_reports.sql
 apply_sql_file packages/core/migrations/0010_review_reports_delete_guard.sql
-psql_db "$TEST_DB" --single-transaction <<'SQL'
+psql_db "$TEST_DB" <<'SQL'
 SET LOCAL ROLE :nm_test_system_role;
 DO $migration_0009_up$
 DECLARE
@@ -329,7 +323,7 @@ $migration_0009_up$;
 SQL
 
 plan="$(
-  psql_db "$TEST_DB" -c \
+  psql_db "$TEST_DB" <<< \
     "SET enable_seqscan = off;
      EXPLAIN (COSTS OFF)
      SELECT id FROM review_reports
@@ -350,7 +344,7 @@ echo "▶ 回滚 0010/0009 并验证新对象已干净移除"
 apply_sql_file packages/core/migrations/0010_review_reports_delete_guard.down.sql
 apply_sql_file packages/core/migrations/0009_review_reports.down.sql
 state="$(
-  psql_db "$TEST_DB" -tAX -c \
+  psql_db "$TEST_DB" -tAX <<< \
     "SELECT (to_regclass('public.review_reports') IS NULL)::text || '|' ||
             (to_regtype('public.review_conclusion') IS NULL)::text || '|' ||
             (to_regtype('public.review_overall_recommendation') IS NULL)::text || '|' ||
@@ -367,7 +361,7 @@ echo "▶ 重放 0009/0010"
 apply_sql_file packages/core/migrations/0009_review_reports.sql
 apply_sql_file packages/core/migrations/0010_review_reports_delete_guard.sql
 replayed="$(
-  psql_db "$TEST_DB" -tAX -c \
+  psql_db "$TEST_DB" -tAX <<< \
     "SELECT (to_regclass('public.review_reports') IS NOT NULL)::text || '|' ||
             (to_regclass('public.review_reports_tenant_project_chapter_created_idx') IS NOT NULL)::text || '|' ||
             (SELECT count(*)::text FROM review_reports);"

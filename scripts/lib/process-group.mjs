@@ -10,8 +10,14 @@ import { readFile } from "node:fs/promises";
 /** @param {number} ms */
 const sleep = (ms) => new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
 
-/** @returns {Promise<ProcessRow[]>} */
-export async function processRows() {
+/** 仅在关闭路径调用。子进程报告就绪后必须自行完成收尾。
+ * @param {import("node:child_process").ChildProcess} child @param {boolean} ready @param {NodeJS.Signals | null} signal */
+export function cancelledDuringStartup(child, ready, signal) {
+  return !ready && child.killed && signal === "SIGTERM";
+}
+
+/** @param {number} [timeoutMs] @returns {Promise<ProcessRow[]>} */
+export async function processRows(timeoutMs = 5_000) {
   return await new Promise((resolvePromise, reject) => {
     const child = spawn("ps", ["-A", "-o", "pid=,ppid=,pgid=,stat="], {
       shell: false,
@@ -20,7 +26,7 @@ export async function processRows() {
     let output = "";
     let errorOutput = "";
     let overflow = false;
-    const timeout = setTimeout(() => child.kill("SIGKILL"), 5_000);
+    const timeout = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
     child.stdout.on("data", (data) => {
       output += data.toString();
       if (output.length > 2_000_000) {
@@ -73,7 +79,7 @@ export async function parentOf(pid) {
   return (await processRows()).find((row) => row.pid === pid)?.ppid;
 }
 
-/** @param {number} pgid @param {NodeJS.Signals} signal */
+/** @param {number} pgid @param {NodeJS.Signals | 0} signal */
 export function signalGroup(pgid, signal) {
   if (!Number.isSafeInteger(pgid) || pgid <= 1) throw new Error("拒绝向无效进程组发送信号");
   try {
@@ -88,10 +94,19 @@ export function signalGroup(pgid, signal) {
 /** @param {number} pgid @param {number} excludePid @param {number} timeoutMs */
 export async function waitForGroup(pgid, excludePid, timeoutMs) {
   const deadline = performance.now() + timeoutMs;
-  while (true) {
-    const members = (await processRows()).filter((row) => row.pgid === pgid && row.pid !== excludePid);
-    if (members.length === 0) return true;
-    if (performance.now() >= deadline) return false;
-    await sleep(200);
+  let reported = false;
+  while (signalGroup(pgid, 0)) {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) return false;
+    try {
+      const rows = await processRows(Math.min(remaining, 5_000));
+      if (!rows.some((row) => row.pgid === pgid && row.pid !== excludePid)) return true;
+    } catch (error) {
+      // ps 失效时不能证明其他成员已退出。保留期限并用内核核验整个组，超时由所有者强退。
+      if (!reported) console.error("无法枚举进程组，继续等待进程组退出：", error);
+      reported = true;
+    }
+    await sleep(Math.max(0, Math.min(200, deadline - performance.now())));
   }
+  return true;
 }

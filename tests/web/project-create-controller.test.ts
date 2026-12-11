@@ -169,8 +169,10 @@ describe("useProjectCreate", () => {
       kind: "succeeded",
       project: { id: PROJECT_ID }
     });
-    expect(invalidate).toHaveBeenCalledTimes(1);
-    expect(invalidate).toHaveBeenCalledWith({ queryKey: qk.projects(), exact: true }, { throwOnError: true });
+    expect(invalidate.mock.calls.map(([target]) => target)).toEqual([
+      { queryKey: qk.projects(), exact: true }
+    ]);
+    expect(client.getQueryState(qk.projects())?.isInvalidated).toBe(true);
     expect(client.getQueryData(qk.projects())).toBe(existingList);
     view.unmount();
   });

@@ -28,11 +28,14 @@ export async function readWithQuerySignal<T>(
   const owner = {};
   for (const query of client.getQueryCache().findAll(filters))
     if (query.promise) refreshOwners.set(query.promise, owner);
-  const abort = () => {
-    void client.cancelQueries({
+  let cancellation: Promise<void> | undefined;
+  const cancelOwnedReads = (): Promise<void> =>
+    (cancellation ??= client.cancelQueries({
       ...filters,
       predicate: (query) => query.promise !== undefined && refreshOwners.get(query.promise) === owner
-    });
+    }));
+  const abort = (): void => {
+    void cancelOwnedReads();
   };
   signal?.addEventListener("abort", abort, { once: true });
   if (signal?.aborted) abort();
@@ -40,10 +43,44 @@ export async function readWithQuerySignal<T>(
     const value = await (signal ? waitForOperation(pending, signal) : pending);
     signal?.throwIfAborted();
     return value;
+  } catch (error: unknown) {
+    // 一次刷新可能包含多个读取；任意一个失败或等待被取消，都要回收仍由本次持有的读取。
+    await cancelOwnedReads();
+    throw error;
   } finally {
     signal?.removeEventListener("abort", abort);
   }
 }
+
+async function invalidateAndConfirmReads(
+  client: QueryClient,
+  filters: QueryFilters,
+  signal?: AbortSignal
+): Promise<void> {
+  const cache = client.getQueryCache();
+  const active = cache.findAll({ ...filters, type: "active" }).map((query) => ({
+    query,
+    updates: query.state.dataUpdateCount
+  }));
+  // invalidateQueries 会放弃等待 paused 的 fetch。保留其默认拒绝处理，下面从各次读取取回真实结果。
+  const invalidation = client.invalidateQueries(filters);
+  const reads = active.map(({ query }) => {
+    if (!signal && query.state.fetchStatus === "paused")
+      return Promise.reject(new Error("活动查询尚未完成，网络读取已暂停"));
+    return query.promise;
+  });
+  await Promise.all([invalidation, ...reads]);
+  for (const { query, updates } of active) {
+    const state = query.state;
+    if (state.status === "error")
+      throw state.error instanceof Error
+        ? state.error
+        : new Error("活动查询读取失败", { cause: state.error });
+    if (cache.get(query.queryHash) !== query || state.isInvalidated || state.dataUpdateCount <= updates)
+      throw new Error("活动查询尚未完成权威读取");
+  }
+}
+
 async function replaceActiveReads(
   client: QueryClient,
   filters: QueryFilters,
@@ -53,7 +90,7 @@ async function replaceActiveReads(
   if (isRetiredSessionQueryClient(client)) throw new DOMException("Session 已轮换", "AbortError");
   await client.cancelQueries(filters);
   await readWithQuerySignal(client, filters, signal, () =>
-    client.invalidateQueries(filters, PROPAGATE_REFETCH_ERROR)
+    invalidateAndConfirmReads(client, filters, signal)
   );
 }
 
@@ -66,7 +103,7 @@ export async function invalidateOutlineTree(
 }
 
 export async function invalidateProjectList(queryClient: QueryClient): Promise<void> {
-  await queryClient.invalidateQueries({ queryKey: qk.projects(), exact: true }, PROPAGATE_REFETCH_ERROR);
+  await replaceActiveReads(queryClient, { queryKey: qk.projects(), exact: true });
 }
 
 export async function invalidateRuleLists(

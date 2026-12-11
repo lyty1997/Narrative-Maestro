@@ -39,14 +39,22 @@ BEFORE UPDATE OR DELETE ON legacy_review_unresolved
 FOR EACH ROW EXECUTE FUNCTION prevent_append_only_mutation();
 
 INSERT INTO legacy_review_unresolved (chapter_id, tenant_id, project_id, chapter_revision, git_ref)
+-- 0020 的索引尚未建立。一次归集历史请求的三个归属提示，与旧章节按租户、流键做等值连接。
+WITH request_hints AS MATERIALIZED (
+  SELECT DISTINCT e.tenant_id, hint.stream, hint.project_id
+  FROM event_store e CROSS JOIN LATERAL (VALUES
+    (lower(e.stream_id), NULL::uuid),
+    ('chapter:' || lower(e.entity_ref->>'id'), e.project_id),
+    ('chapter:' || lower(e.payload->>'chapter_id'), e.project_id)
+  ) AS hint(stream, project_id)
+  WHERE e.kind = 'review.auto_requested' AND hint.stream IS NOT NULL
+)
 SELECT c.id, c.tenant_id, c.project_id, c.revision, c.git_ref
 FROM chapters c
 JOIN projects p ON p.id = c.project_id AND p.tenant_id = c.tenant_id
 WHERE c.status = 'REVIEWING' AND c.deleted_at IS NULL AND p.deleted_at IS NULL
   AND NOT EXISTS (
-    SELECT 1 FROM event_store e
-    WHERE e.tenant_id = c.tenant_id AND e.kind = 'review.auto_requested'
-      AND (lower(e.stream_id) = 'chapter:' || c.id::text
-           OR (e.project_id = c.project_id
-               AND c.id::text IN (lower(e.entity_ref->>'id'), lower(e.payload->>'chapter_id'))))
+    SELECT FROM request_hints h
+    WHERE h.tenant_id = c.tenant_id AND h.stream = 'chapter:' || c.id::text
+      AND (h.project_id IS NULL OR h.project_id = c.project_id)
   );

@@ -15,7 +15,7 @@ import { AppState } from "../../ui/app-state.tsx";
 import { useWorkspaceProject } from "../workspace/project-context.tsx";
 import { OutlineConflictView } from "./conflict-view.tsx";
 import {
-  createOutlineCreateController,
+  acquireOutlineCreateOwner,
   type OutlineCreateController,
   type OutlineCreateState
 } from "./create-controller.ts";
@@ -47,7 +47,7 @@ function useCreateOwner(
     readonly owner: OutlineCreateController;
   } | null>(null);
   React.useEffect(() => {
-    const source = createOutlineCreateController(projectId, client);
+    const { controller: source, release } = acquireOutlineCreateOwner(projectId, client);
     let active = true;
     const owner: OutlineCreateController = {
       ...source,
@@ -69,7 +69,7 @@ function useCreateOwner(
     setBinding({ projectId, client, owner });
     return () => {
       active = false;
-      source.dispose();
+      release();
     };
   }, [projectId, client]);
   const owner = binding?.projectId === projectId && binding.client === client ? binding.owner : null;
@@ -235,7 +235,7 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
   const entries = React.useRef(new Map<string, SessionEntry>()).current;
   const mounted = React.useRef(false);
   const [, changed] = React.useReducer((value: number) => value + 1, 0);
-  const [showCreate, setShowCreate] = React.useState(false);
+  const [showCreate, setShowCreate] = React.useState<boolean | undefined>(undefined);
   const [selectionError, setSelectionError] = React.useState<unknown>(null);
   const [refreshError, setRefreshError] = React.useState<unknown>(null);
   const [refreshing, setRefreshing] = React.useState(false);
@@ -319,8 +319,10 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
           const node = findOutlineTreeNode(tree, id);
           if (node?.id === id) entry.session.syncNode(node, true);
         }
-        if (create.state?.kind === "succeeded")
+        if (create.state?.kind === "succeeded") {
+          create.owner?.confirmRefresh(create.state.operation);
           setRecoveredCreate(create.state.operation.identity.idempotencyKey);
+        }
       })
       .catch((error: unknown) => {
         if (mounted.current && !owner.signal.aborted) setRefreshError(error);
@@ -332,7 +334,7 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
         if (refreshOwner.current === owner) refreshOwner.current = null;
         if (mounted.current) setRefreshing(false);
       });
-  }, [client, create.state, entries, projectId]);
+  }, [client, create.owner, create.state, entries, projectId]);
 
   const tree = query.isSuccess ? query.data : undefined;
   const selectedNode =
@@ -353,20 +355,18 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
   React.useEffect(() => {
     if (create.state?.kind !== "succeeded") return;
     const key = create.state.operation.identity.idempotencyKey;
-    if (handledCreate.current === key || (create.state.refreshError !== null && recoveredCreate !== key))
-      return;
+    if (handledCreate.current === key || create.state.refreshError !== null) return;
     const latest = cachedOutlineTree(client, projectId);
     if (latest === undefined) return;
     handledCreate.current = key;
     const created = findOutlineTreeNode(latest, create.state.node.id);
     if (created?.id === create.state.node.id) select(created.id);
-  }, [client, create.state, projectId, recoveredCreate, select, tree]);
+  }, [client, create.state, projectId, select, tree]);
 
   const startCreate = (parentId: string | null): void => {
     if (create.owner === null || create.state === null) return;
     if (create.state.kind === "succeeded") {
-      const key = create.state.operation.identity.idempotencyKey;
-      if (create.state.refreshError !== null && recoveredCreate !== key) {
+      if (create.state.refreshError !== null) {
         setShowCreate(true);
         return;
       }
@@ -521,7 +521,7 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
           </section>
         )}
       </div>
-      {showCreate ? (
+      {(showCreate ?? create.state.kind !== "editing") ? (
         <section className={styles["createPanel"]} aria-label="新建大纲节点">
           <div className={styles["sectionHeading"]}>
             <h2>新建节点</h2>
@@ -540,7 +540,7 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
             <OutlineCreateFormView controller={create.owner} parents={parents} />
           )}
           {create.state.kind === "succeeded" ? (
-            create.state.refreshError !== null && !recovered ? (
+            create.state.refreshError !== null ? (
               <button type="button" onClick={refresh}>
                 重新读取大纲
               </button>

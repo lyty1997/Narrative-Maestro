@@ -8,13 +8,15 @@
 
 import { UuidSchema, type RuleResource } from "@narrative-maestro/shared";
 import {
+  InfiniteQueryObserver,
   useInfiniteQuery,
   type QueryClient,
   useQueryClient,
   type InfiniteData,
-  type UseInfiniteQueryResult
+  type UseInfiniteQueryResult,
+  type RefetchOptions
 } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useRef } from "react";
+import { useCallback, useInsertionEffect, useMemo } from "react";
 
 import { canonicalizeRuleListFilters, qk, type RuleQueryFilters } from "../../api/query-keys.ts";
 import { readWithQuerySignal } from "../../api/query-cache.ts";
@@ -43,46 +45,46 @@ export function isInvalidRuleListAuthority(error: unknown): boolean {
   );
 }
 
-/** cursor 页必须属于同一 query 身份并按服务端顺序衔接，禁止旧筛选集合混入。 */
-export function projectAuthoritativeRules(
-  data: InfiniteData<RuleListPage, string | null>,
-  scope: Readonly<RuleListScope>
-): readonly Readonly<RuleResource>[] {
-  if (data.pages.length !== data.pageParams.length)
-    throw new RuleListProjectionError("Rule 页与游标数量不一致");
-  const rules: Readonly<RuleResource>[] = [];
-  const seenCursors = new Set<string>();
-  const seenIds = new Set<string>();
-  let expectedCursor: string | null = null;
-  let previous: Readonly<RuleResource> | undefined;
-  for (const [index, page] of data.pages.entries()) {
-    const pageParam = data.pageParams[index];
+type RulePages = InfiniteData<RuleListPage, string | null>;
+type RuleRows = readonly Readonly<RuleResource>[];
+
+class RulePageChain {
+  readonly rows: Readonly<RuleResource>[] = [];
+  private readonly cursors = new Set<string | null>();
+  private readonly ids = new Set<string>();
+  private next: string | null = null;
+
+  constructor(private readonly scope: Readonly<RuleListScope>) {}
+
+  append(page: RuleListPage, pageParam: string | null | undefined): void {
+    const scope = this.scope;
     if (
       pageParam === undefined ||
-      pageParam !== expectedCursor ||
+      pageParam !== this.next ||
       page.cursor !== pageParam ||
       page.scope.projectId !== scope.projectId ||
       page.scope.chapterNumber !== scope.chapterNumber ||
       page.scope.volumeId !== scope.volumeId
     )
       throw new RuleListProjectionError("Rule 页的游标或筛选身份不一致");
-    if (pageParam !== null) {
-      if (seenCursors.has(pageParam)) throw new RuleListProjectionError("Rule cursor 重复");
-      seenCursors.add(pageParam);
-    }
+    if (this.cursors.has(pageParam)) throw new RuleListProjectionError("Rule cursor 重复");
+    this.cursors.add(pageParam);
     if (
       page.next_cursor !== null &&
       (page.next_cursor.length === 0 ||
         page.next_cursor === page.cursor ||
         page.items.length === 0 ||
-        seenCursors.has(page.next_cursor))
+        this.cursors.has(page.next_cursor))
     ) {
       throw new RuleListProjectionError("Rule cursor 无法推进或发生回环");
     }
+    if (scope.chapterNumber !== null && (page.items.length > 1 || page.next_cursor !== null))
+      throw new RuleListProjectionError("唯一章节的 Rule 查询返回多行或额外页");
     for (const rule of page.items) {
       const id = rule.id.toLowerCase();
+      const previous = this.rows.at(-1);
       if (
-        seenIds.has(id) ||
+        this.ids.has(id) ||
         rule.project_id.toLowerCase() !== scope.projectId.toLowerCase() ||
         (scope.chapterNumber !== null && rule.chapter_number !== scope.chapterNumber) ||
         (scope.volumeId !== null && rule.volume_id.toLowerCase() !== scope.volumeId.toLowerCase()) ||
@@ -91,13 +93,44 @@ export function projectAuthoritativeRules(
             (rule.chapter_number === previous.chapter_number && id <= previous.id.toLowerCase())))
       )
         throw new RuleListProjectionError("Rule 行重复、乱序或不属于当前筛选");
-      seenIds.add(id);
-      rules.push(rule);
-      previous = rule;
+      this.ids.add(id);
+      this.rows.push(rule);
     }
-    expectedCursor = page.next_cursor;
+    this.next = page.next_cursor;
   }
-  return Object.freeze(rules);
+
+  restore(data: RulePages): void {
+    if (data.pages.length !== data.pageParams.length)
+      throw new RuleListProjectionError("Rule 页与游标数量不一致");
+    for (const [index, page] of data.pages.entries()) this.append(page, data.pageParams[index]);
+  }
+}
+
+export function projectAuthoritativeRules(data: RulePages, scope: Readonly<RuleListScope>): RuleRows {
+  const chain = new RulePageChain(scope);
+  chain.restore(data);
+  return Object.freeze(chain.rows);
+}
+
+function ruleListOptions(client: QueryClient, scope: Readonly<RuleListScope>) {
+  const filters = { chapter_number: scope.chapterNumber, volume_id: scope.volumeId };
+  const key = qk.rules(scope.projectId, filters);
+  const reads = new WeakMap<AbortSignal, RulePageChain>();
+  return createRuleListInfiniteQueryOptions(scope.projectId, filters, async (request, context) => {
+    if (isRetiredSessionQueryClient(client)) throw new DOMException("Session 已轮换", "AbortError");
+    let chain = reads.get(context.signal);
+    if (!chain) {
+      chain = new RulePageChain(scope);
+      // 翻页接续已提交的前缀。整链刷新则只接续同次 GET 序列，不能与旧缓存的游标或行混合。
+      const prior = request.cursor === undefined ? undefined : client.getQueryData<RulePages>(key);
+      if (prior) chain.restore(prior);
+      reads.set(context.signal, chain);
+    }
+    const page = await fetchRuleListPage(request, context);
+    context.signal.throwIfAborted();
+    chain.append(page, request.cursor ?? null);
+    return page;
+  });
 }
 
 /** 创建冲突和 PATCH 对账都要求重读唯一章节。离线暂停也归查询 owner 管理。 */
@@ -108,8 +141,7 @@ export async function readFreshRuleChapter(
 ): Promise<Readonly<RuleResource> | null> {
   signal.throwIfAborted();
   if (isRetiredSessionQueryClient(client)) throw new DOMException("Session 已轮换", "AbortError");
-  const filters = { chapter_number: scope.chapterNumber, volume_id: scope.volumeId };
-  const options = createRuleListInfiniteQueryOptions(scope.projectId, filters, fetchRuleListPage);
+  const options = ruleListOptions(client, scope);
   const exact = { queryKey: options.queryKey, exact: true };
   await client.cancelQueries(exact);
   signal.throwIfAborted();
@@ -119,12 +151,10 @@ export async function readFreshRuleChapter(
   );
   if (isRetiredSessionQueryClient(client)) throw new DOMException("Session 已轮换", "AbortError");
   const rows = projectAuthoritativeRules(data, scope);
-  if (rows.length > 1 || data.pages.some((page) => page.next_cursor !== null))
-    throw new RuleListProjectionError("唯一章节的 Rule 查询返回多行或额外页");
   return rows[0] ?? null;
 }
 
-type RawRuleListQueryResult = UseInfiniteQueryResult<readonly Readonly<RuleResource>[]>;
+type RawRuleListQueryResult = UseInfiniteQueryResult<RuleRows | RuleListProjectionError>;
 
 export type RuleListQueryResult = Pick<
   RawRuleListQueryResult,
@@ -163,124 +193,116 @@ export function useRuleList(projectId: string, filters: RuleQueryFilters = {}): 
   );
   const options = useMemo(
     () => ({
-      ...createRuleListInfiniteQueryOptions(
-        normalizedProjectId,
-        {
-          chapter_number: scope.chapterNumber,
-          volume_id: scope.volumeId
-        },
-        (request, context) => {
-          if (isRetiredSessionQueryClient(client)) throw new DOMException("Session 已轮换", "AbortError");
-          return fetchRuleListPage(request, context);
-        }
-      ),
+      ...ruleListOptions(client, scope),
       enabled: () => !isRetiredSessionQueryClient(client),
-      select: (data: InfiniteData<RuleListPage, string | null>) => projectAuthoritativeRules(data, scope)
+      select(data: RulePages): RuleRows | RuleListProjectionError {
+        try {
+          return projectAuthoritativeRules(data, scope);
+        } catch (error: unknown) {
+          if (error instanceof RuleListProjectionError) return error;
+          throw error;
+        }
+      }
     }),
-    [client, normalizedProjectId, scope]
+    [client, scope]
   );
   const query: RawRuleListQueryResult = useInfiniteQuery(options);
-  const invalidAuthority = isInvalidRuleListAuthority(query.error);
-  const activeLoad = useRef<Promise<void> | null>(null);
-  const lifecycle = useRef({ mounted: false, generation: 0 });
-  const scopeKey = JSON.stringify(
-    qk.rules(normalizedProjectId, {
-      chapter_number: scope.chapterNumber,
-      volume_id: scope.volumeId
-    })
-  );
-  const readCurrentRules = useCallback((): readonly Readonly<RuleResource>[] | undefined => {
-    if (isRetiredSessionQueryClient(client)) return undefined;
-    const state = client.getQueryState<InfiniteData<RuleListPage, string | null>>(
-      qk.rules(normalizedProjectId, { chapter_number: scope.chapterNumber, volume_id: scope.volumeId })
-    );
-    if (
-      state?.status !== "success" ||
-      state.fetchStatus !== "idle" ||
-      state.isInvalidated ||
-      state.error !== null ||
-      state.data === undefined
-    )
-      return undefined;
-    try {
-      return projectAuthoritativeRules(state.data, scope);
-    } catch {
-      return undefined;
-    }
-  }, [client, normalizedProjectId, scope]);
-  useEffect(() => {
-    const generation = lifecycle.current.generation + 1;
-    lifecycle.current = { mounted: true, generation };
-    return () => {
-      if (lifecycle.current.generation === generation) {
-        lifecycle.current = { mounted: false, generation: generation + 1 };
-      }
-      activeLoad.current = null;
+  const commands = useMemo(() => {
+    let mounted = false;
+    let loading: Promise<void> | undefined;
+    // 数据 observer 会随 React 切换筛选。命令只绑定创建它的完整 key，
+    // 即使在新视图的布局阶段调用，也不能借用相邻视图的 observer。
+    const createReader = () => new InfiniteQueryObserver(client, options);
+    let reader: ReturnType<typeof createReader> | undefined;
+    const current = (): boolean => mounted && !isRetiredSessionQueryClient(client);
+    const refetch = async (settings?: RefetchOptions) => {
+      if (!current()) throw new DOMException("规则筛选已切换", "AbortError");
+      reader ??= createReader();
+      const result = await reader.refetch(settings);
+      if (!current()) throw new DOMException("规则筛选已切换", "AbortError");
+      return result;
     };
-  }, [scopeKey]);
-
-  const loadMore = useCallback((): Promise<void> => {
-    const generation = lifecycle.current.generation;
-    if (!lifecycle.current.mounted || isRetiredSessionQueryClient(client) || invalidAuthority)
-      return Promise.resolve();
-    if (activeLoad.current !== null) return activeLoad.current;
-    if (!query.hasNextPage) return Promise.resolve();
-    // React 尚未重绘时，observer 的 isFetching 可能比缓存真实状态滞后一整个事件循环。
-    const state = client.getQueryState(
-      qk.rules(normalizedProjectId, { chapter_number: scope.chapterNumber, volume_id: scope.volumeId })
-    );
-    if (isInvalidRuleListAuthority(state?.error)) return Promise.resolve();
-    const operation = (async (): Promise<void> => {
-      if (state?.fetchStatus !== undefined && state.fetchStatus !== "idle" && state.fetchMeta?.fetchMore) {
-        await query.fetchNextPage({ cancelRefetch: false });
-        return;
-      }
-      if (state?.fetchStatus !== undefined && state.fetchStatus !== "idle") {
-        const refreshed = await query.refetch({ cancelRefetch: false });
-        // 刷新失败时旧 cursor 已不具备权威性，不能靠下一页成功清掉错误并复活旧页。
-        if (refreshed.isError) return;
-      }
+    const loadMore = (): Promise<void> => {
+      if (!current()) return Promise.resolve();
+      if (loading) return loading;
+      const state = client.getQueryState<RulePages>(options.queryKey);
       if (
-        !lifecycle.current.mounted ||
-        lifecycle.current.generation !== generation ||
-        isRetiredSessionQueryClient(client)
+        !state?.data ||
+        isInvalidRuleListAuthority(state.error) ||
+        state.data.pages.at(-1)?.next_cursor == null
       )
-        return;
-      await query.fetchNextPage({ cancelRefetch: true });
-    })();
-    activeLoad.current = operation;
-    const clear = (): void => {
-      if (activeLoad.current === operation) activeLoad.current = null;
+        return Promise.resolve();
+      if (options.select(state.data) instanceof RuleListProjectionError) return Promise.resolve();
+      reader ??= createReader();
+      const target = reader;
+      const operation = (async () => {
+        if (state.fetchStatus !== "idle" && state.fetchMeta?.fetchMore) {
+          await target.fetchNextPage({ cancelRefetch: false });
+          return;
+        }
+        if (state.fetchStatus !== "idle" || state.isInvalidated) {
+          const refreshed = await target.refetch({ cancelRefetch: false });
+          if (
+            refreshed.isError ||
+            refreshed.data instanceof RuleListProjectionError ||
+            client.getQueryState(options.queryKey)?.isInvalidated !== false
+          )
+            return;
+        }
+        if (current()) await target.fetchNextPage({ cancelRefetch: true });
+      })();
+      loading = operation;
+      const clear = (): void => {
+        if (loading === operation) loading = undefined;
+      };
+      void operation.then(clear, clear);
+      return operation;
     };
-    void operation.then(clear, clear);
-    return operation;
-  }, [
-    client,
-    invalidAuthority,
-    normalizedProjectId,
-    query.fetchNextPage,
-    query.hasNextPage,
-    query.refetch,
-    scope.chapterNumber,
-    scope.volumeId
-  ]);
+    return {
+      current,
+      refetch,
+      loadMore,
+      mount: () => {
+        mounted = true;
+        return () => {
+          mounted = false;
+          reader?.destroy();
+          reader = undefined;
+          loading = undefined;
+        };
+      }
+    };
+  }, [client, options]);
+  useInsertionEffect(commands.mount, [commands]);
+  const readCurrentRules = useCallback((): RuleRows | undefined => {
+    if (!commands.current()) return undefined;
+    const state = client.getQueryState<RulePages>(options.queryKey);
+    if (state?.status !== "success" || state.fetchStatus !== "idle" || state.isInvalidated || !state.data)
+      return undefined;
+    const rows = options.select(state.data);
+    return rows instanceof RuleListProjectionError ? undefined : rows;
+  }, [client, options, commands]);
+  const projection = query.data;
+  const damaged = projection instanceof RuleListProjectionError;
+  const error = query.error ?? (damaged ? projection : null);
+  const invalidAuthority = isInvalidRuleListAuthority(error);
 
   return {
-    rules: invalidAuthority ? EMPTY_RULES : (query.data ?? EMPTY_RULES),
+    rules: damaged || invalidAuthority ? EMPTY_RULES : (projection ?? EMPTY_RULES),
     readCurrentRules,
-    error: query.error,
-    status: query.status,
+    error,
+    status: damaged ? "error" : query.status,
     fetchStatus: query.fetchStatus,
     isPending: query.isPending,
-    isError: query.isError,
-    isSuccess: query.isSuccess,
+    isError: query.isError || damaged,
+    isSuccess: query.isSuccess && !damaged,
     isFetching: query.isFetching,
     isRefetching: query.isRefetching,
     isFetchingNextPage: query.isFetchingNextPage,
     isFetchNextPageError: query.isFetchNextPageError,
-    hasNextPage: !invalidAuthority && query.hasNextPage,
-    refetch: query.refetch,
-    loadMore
+    hasNextPage: !damaged && !invalidAuthority && query.hasNextPage,
+    refetch: commands.refetch,
+    loadMore: commands.loadMore
   };
 }
 
@@ -293,6 +315,5 @@ export function useExactRule(
   readonly rule: Readonly<RuleResource> | null;
 } {
   const query = useRuleList(projectId, { chapter_number: chapterNumber, volume_id: volumeId });
-  if (query.rules.length > 1) throw new RuleListProjectionError("单章节出现多条 Rule");
   return { ...query, rule: query.rules[0] ?? null };
 }

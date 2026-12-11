@@ -14,8 +14,7 @@ cd "$ROOT_DIR"
 ensure_private_env_file "$ROOT_DIR/.env" "$ROOT_DIR/.env.example"
 
 set -a
-# shellcheck disable=SC1091
-. ./.env
+source_private_env_file ./.env
 set +a
 
 # shellcheck source=scripts/lib/migration-psql.sh
@@ -88,13 +87,7 @@ for migration in packages/core/migrations/*.sql; do
     applied_now=$((applied_now + 1))
     continue
   fi
-  # 外层事务把「迁移 DDL」与「写账本」绑成原子：任一失败整体回滚，杜绝「apply 成功却没记账」的账本漂移。
-  # 迁移文件内部的 BEGIN 都是 DO $$ 块（PL/pgSQL），非 SQL 事务控制，可安全嵌在外层事务内。
-  {
-    echo "BEGIN;"
-    cat "$migration"
-    printf "\nINSERT INTO nm_meta.schema_migrations(version) VALUES ('%s');\nCOMMIT;\n" "$version"
-  } | run_sql
+  run_sql "INSERT INTO nm_meta.schema_migrations(version) VALUES ('$version');" < "$migration"
   applied_now=$((applied_now + 1))
 done
 

@@ -95,6 +95,7 @@ function fixture(
 ) {
   const find = vi.fn((id: string) => Promise.resolve(id.toLowerCase() === REQUEST ? request : origin));
   const db = {
+    autoReviewProjection: { findLatestRequest: () => Promise.resolve(request) },
     eventStore: {
       findAutoReviewEventById: find,
       listAutoReviewSettlements: () => Promise.resolve(settlements)

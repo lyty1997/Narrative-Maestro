@@ -7,6 +7,7 @@ import { spawn } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { cancelledDuringStartup } from "./lib/process-group.mjs";
 import {
   managedNextEnvironment,
   nextOriginFromLogs,
@@ -75,7 +76,7 @@ function start(name, args, cwd, env) {
       failed = true;
     });
     child.once("close", (code, signal) => {
-      const ok = stopping && (code === 0 || (child.killed && signal === "SIGTERM"));
+      const ok = stopping && (code === 0 || cancelledDuringStartup(child, origin !== "", signal));
       if (!ok) {
         failed = true;
         console.error(`${name} 异常退出（code=${String(code)} signal=${String(signal)}）。`);

@@ -18,7 +18,7 @@ ensure_private_env_file "$ROOT_DIR/.env" "$ROOT_DIR/.env.example"
 
 if [[ "${NM_MIGRATION_TEST_MANAGED:-}" != 1 ]]; then
   set -a
-  . ./.env
+  source_private_env_file ./.env
   set +a
 fi
 
@@ -36,12 +36,6 @@ report_writer=""
 
 compose_exec() {
   docker compose --env-file .env -f "$COMPOSE_FILE" exec -T postgres "$@"
-}
-
-psql_db() {
-  local database="$1"
-  shift
-  compose_exec psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_ADMIN" -d "$database" "$@"
 }
 
 cleanup() {
@@ -128,19 +122,27 @@ if refusal="$(NM_TEST_CLUSTER_ID=wrong-cluster create_migration_test_database "$
   exit 1
 fi
 assert_contains "$refusal" "maintenance identity mismatch" "错误集群拒绝建库"
-assert_equals "$(psql_db "$SHARED_DB" -tAX -c "SELECT count(*) FROM pg_database WHERE datname='$ROUNDTRIP_DB'")" "0" "拒绝后没有无标记库"
+assert_equals "$(migration_test_maintenance_sql -tAX <<< "SELECT count(*) FROM pg_database WHERE datname='$ROUNDTRIP_DB'")" "0" "拒绝后没有无标记库"
 if refusal="$(MIGRATION_TEST_MARKER=wrong-run drop_migration_test_roles 2>&1)"; then
   echo "✗ 角色清理接受了错误归属" >&2
   exit 1
 fi
 assert_contains "$refusal" "test role ownership mismatch" "异属角色拒绝删除"
-assert_equals "$(psql_db "$SHARED_DB" -tAX -c "SELECT count(*) FROM pg_roles WHERE rolname IN ('$TEST_APP_ROLE','$TEST_SYSTEM_ROLE')")" "2" "拒绝后两个角色保留"
+assert_equals "$(migration_test_maintenance_sql -tAX <<< "SELECT count(*) FROM pg_roles
+  WHERE rolname IN ('$TEST_APP_ROLE','$TEST_SYSTEM_ROLE') AND NOT rolcanlogin AND NOT rolbypassrls")" "2" "夹具建库前保留两个专属角色，权限尚未经过业务迁移初始化"
 create_migration_test_database "$ROUNDTRIP_DB"
 ROUNDTRIP_CREATED=true
 create_migration_test_database "$BROKEN_DB"
 BROKEN_CREATED=true
 prepare_fixture "$ROUNDTRIP_FIXTURE" "$ROUNDTRIP_DB"
 prepare_fixture "$BROKEN_FIXTURE" "$BROKEN_DB"
+
+if refusal="$(NM_TEST_CLUSTER_ID=wrong-cluster psql_db "$ROUNDTRIP_DB" <<<'CREATE TABLE wrong_target(id int)' 2>&1)"; then
+  echo "✗ 夹具向错误集群写入了结构" >&2
+  exit 1
+fi
+assert_contains "$refusal" "migration test database identity mismatch" "夹具 DDL 前核验"
+assert_equals "$(psql_db "$ROUNDTRIP_DB" -tAX <<< "SELECT to_regclass('public.wrong_target') IS NULL")" "t" "拒绝后无结构变动"
 
 if refusal="$(MIGRATION_TEST_MARKER="another-run" drop_migration_test_database "$BROKEN_DB" 2>&1)"; then
   echo "✗ 清理接受了其他运行的归属标记" >&2
@@ -159,13 +161,13 @@ for command in db-migrate db-rollback; do
   assert_contains "$output" "migration test database identity mismatch" "$command 写入前核验"
 done
 mv "$ROUNDTRIP_FIXTURE/expected.env" "$ROUNDTRIP_FIXTURE/.env"
-assert_equals "$(psql_db "$BROKEN_DB" -tAX -c "SELECT to_regnamespace('nm_meta') IS NULL")" "t" "错误目标库没有账本"
+assert_equals "$(psql_db "$BROKEN_DB" -tAX <<< "SELECT to_regnamespace('nm_meta') IS NULL")" "t" "错误目标库没有账本"
 
 echo "▶ 验证空账本首次 migrate、重复 migrate 与完整 rollback"
 first_output="$(cd "$ROUNDTRIP_FIXTURE" && bash scripts/db-migrate.sh)"
 assert_contains "$first_output" "新应用 1，跳过 0，账本共 1 条" "首次 migrate"
 state="$(
-  psql_db "$ROUNDTRIP_DB" -tAX -c \
+  psql_db "$ROUNDTRIP_DB" -tAX <<< \
     "SELECT (to_regclass('public.fixture_marker') IS NOT NULL)::text || '|' || (SELECT count(*)::text FROM nm_meta.schema_migrations);"
 )"
 assert_equals "$state" "true|1" "首次 migrate schema/账本"
@@ -176,7 +178,7 @@ assert_contains "$repeat_output" "新应用 0，跳过 1，账本共 1 条" "重
 rollback_output="$(cd "$ROUNDTRIP_FIXTURE" && bash scripts/db-rollback.sh)"
 assert_contains "$rollback_output" "已回滚 1 个迁移" "完整 rollback"
 state="$(
-  psql_db "$ROUNDTRIP_DB" -tAX -c \
+  psql_db "$ROUNDTRIP_DB" -tAX <<< \
     "SELECT (to_regclass('public.fixture_marker') IS NOT NULL)::text || '|' || (SELECT count(*)::text FROM nm_meta.schema_migrations);"
 )"
 assert_equals "$state" "false|0" "rollback schema/账本"
@@ -196,19 +198,19 @@ for down in \
   packages/core/migrations/0018_auto_review_workset.down.sql \
   packages/core/migrations/0020_review_request_streams.down.sql \
   packages/core/migrations/0019_legacy_review_unresolved.down.sql; do
-  psql_db "$ROUNDTRIP_DB" --single-transaction --file=- < "$down"
+  psql_db "$ROUNDTRIP_DB" < "$down"
 done
 restored_review_function="$(
-  psql_db "$ROUNDTRIP_DB" -tAX -c \
+  psql_db "$ROUNDTRIP_DB" -tAX <<< \
     "SELECT (to_regprocedure('public.prevent_review_report_fact_mutation()') IS NOT NULL)::text;"
 )"
 assert_equals "$restored_review_function" "false" "0010 empty down 不遗留恢复函数"
 
 echo "▶ 验证 0014 禁止抹除持久基线，允许在旧报告表上重复回退"
 basis_down=packages/core/migrations/0014_review_report_basis.down.sql
-psql_db "$ROUNDTRIP_DB" -c "CREATE TABLE review_reports(id uuid, reviewed_rule_id uuid);"
+psql_db "$ROUNDTRIP_DB" <<< "CREATE TABLE review_reports(id uuid, reviewed_rule_id uuid);"
 # 写入事务等到 down 真正等待它的表锁才提交，固定检查与 DDL 之间的竞争窗口。
-psql_db "$ROUNDTRIP_DB" --single-transaction --file=- <<'SQL' &
+psql_db "$ROUNDTRIP_DB" <<'SQL' &
 SET LOCAL statement_timeout = '10s';
 INSERT INTO review_reports VALUES (gen_random_uuid(), gen_random_uuid());
 DO $$ BEGIN
@@ -227,18 +229,18 @@ wait_for_writer="SET LOCAL statement_timeout = '10s';
       PERFORM pg_sleep(0.01);
     END LOOP;
   END \$\$;"
-if refusal="$(psql_db "$ROUNDTRIP_DB" --single-transaction -c "$wait_for_writer" --file=- < "$basis_down" 2>&1)"; then
+if refusal="$({ printf '%s\n' "$wait_for_writer"; cat "$basis_down"; } | psql_db "$ROUNDTRIP_DB" 2>&1)"; then
   echo "✗ 0014 down 未阻止删除持久基线" >&2
   exit 1
 fi
 wait "$report_writer"
 report_writer=""
 assert_contains "$refusal" "cannot remove persisted review rule basis" "0014 非空基线"
-assert_equals "$(psql_db "$ROUNDTRIP_DB" -tAX -c 'SELECT count(reviewed_rule_id) FROM review_reports')" "1" "0014 回读并发提交的基线"
-psql_db "$ROUNDTRIP_DB" -c "TRUNCATE review_reports;"
+assert_equals "$(psql_db "$ROUNDTRIP_DB" -tAX <<< 'SELECT count(reviewed_rule_id) FROM review_reports')" "1" "0014 回读并发提交的基线"
+psql_db "$ROUNDTRIP_DB" <<< "TRUNCATE review_reports;"
 for attempt in 1 2; do
-  psql_db "$ROUNDTRIP_DB" --single-transaction --file=- < "$basis_down"
-  restored_trigger="$(psql_db "$ROUNDTRIP_DB" -tAX -c "SELECT count(*) FROM pg_trigger
+  psql_db "$ROUNDTRIP_DB" < "$basis_down"
+  restored_trigger="$(psql_db "$ROUNDTRIP_DB" -tAX <<< "SELECT count(*) FROM pg_trigger
     WHERE tgrelid='public.review_reports'::regclass AND tgname='review_reports_facts_immutable'
       AND tgtype=27 AND tgenabled='O';")"
   assert_equals "$restored_trigger" "1" "0014 第 ${attempt} 次 down 恢复 UPDATE/DELETE 触发器"
@@ -246,8 +248,8 @@ done
 
 echo "▶ 验证 0019 回退先持锁再检查并发提交的历史标记"
 legacy_down=packages/core/migrations/0019_legacy_review_unresolved.down.sql
-psql_db "$ROUNDTRIP_DB" -c "CREATE TABLE legacy_review_unresolved(chapter_id uuid PRIMARY KEY);"
-psql_db "$ROUNDTRIP_DB" --single-transaction --file=- <<'SQL' &
+psql_db "$ROUNDTRIP_DB" <<< "CREATE TABLE legacy_review_unresolved(chapter_id uuid PRIMARY KEY);"
+psql_db "$ROUNDTRIP_DB" <<'SQL' &
 SET LOCAL statement_timeout = '10s';
 INSERT INTO legacy_review_unresolved VALUES (gen_random_uuid());
 DO $$ BEGIN
@@ -266,20 +268,20 @@ wait_for_legacy_writer="SET LOCAL statement_timeout = '10s';
       PERFORM pg_sleep(0.01);
     END LOOP;
   END \$\$;"
-if refusal="$(psql_db "$ROUNDTRIP_DB" --single-transaction -c "$wait_for_legacy_writer" --file=- < "$legacy_down" 2>&1)"; then
+if refusal="$({ printf '%s\n' "$wait_for_legacy_writer"; cat "$legacy_down"; } | psql_db "$ROUNDTRIP_DB" 2>&1)"; then
   echo "✗ 0019 down 未阻止删除并发提交的历史标记" >&2
   exit 1
 fi
 wait "$legacy_writer"
 legacy_writer=""
 assert_contains "$refusal" "cannot remove preserved legacy review markers" "0019 非空标记"
-assert_equals "$(psql_db "$ROUNDTRIP_DB" -tAX -c 'SELECT count(*) FROM legacy_review_unresolved')" "1" "0019 回读并发提交的标记"
-psql_db "$ROUNDTRIP_DB" -c "TRUNCATE legacy_review_unresolved;"
-psql_db "$ROUNDTRIP_DB" --single-transaction --file=- < "$legacy_down"
-psql_db "$ROUNDTRIP_DB" --single-transaction --file=- < "$legacy_down"
+assert_equals "$(psql_db "$ROUNDTRIP_DB" -tAX <<< 'SELECT count(*) FROM legacy_review_unresolved')" "1" "0019 回读并发提交的标记"
+psql_db "$ROUNDTRIP_DB" <<< "TRUNCATE legacy_review_unresolved;"
+psql_db "$ROUNDTRIP_DB" < "$legacy_down"
+psql_db "$ROUNDTRIP_DB" < "$legacy_down"
 
 echo "▶ 验证 0006 删除重复 Volume 索引、保留查询路径并可往返"
-psql_db "$ROUNDTRIP_DB" --single-transaction <<'SQL'
+psql_db "$ROUNDTRIP_DB" <<'SQL'
 CREATE TABLE volumes (
   id uuid PRIMARY KEY,
   tenant_id uuid NOT NULL,
@@ -302,10 +304,10 @@ VALUES (
 );
 ANALYZE volumes;
 SQL
-psql_db "$ROUNDTRIP_DB" --single-transaction --file=- \
+psql_db "$ROUNDTRIP_DB" \
   < packages/core/migrations/0006_drop_redundant_volume_number_index.sql
 index_state="$(
-  psql_db "$ROUNDTRIP_DB" -tAX -c \
+  psql_db "$ROUNDTRIP_DB" -tAX <<< \
     "SELECT i.indisunique::text || '|' || (to_regclass('public.volumes_tenant_project_number_idx') IS NOT NULL)::text
        FROM pg_index i
        JOIN pg_class c ON c.oid = i.indexrelid
@@ -313,7 +315,7 @@ index_state="$(
 )"
 assert_equals "$index_state" "true|false" "0006 up 索引目录"
 default_volume_plan="$(
-  psql_db "$ROUNDTRIP_DB" -c \
+  psql_db "$ROUNDTRIP_DB" <<< \
     "SET enable_seqscan = off;
      EXPLAIN (COSTS OFF)
      SELECT id FROM volumes
@@ -326,32 +328,32 @@ default_volume_plan="$(
 assert_contains "$default_volume_plan" "Index Scan using volumes_tenant_project_number_active_idx" \
   "0006 up 默认卷 EXPLAIN"
 
-psql_db "$ROUNDTRIP_DB" --single-transaction --file=- \
+psql_db "$ROUNDTRIP_DB" \
   < packages/core/migrations/0006_drop_redundant_volume_number_index.down.sql
 index_state="$(
-  psql_db "$ROUNDTRIP_DB" -tAX -c \
+  psql_db "$ROUNDTRIP_DB" -tAX <<< \
     "SELECT i.indisunique::text || '|' || (to_regclass('public.volumes_tenant_project_number_idx') IS NOT NULL)::text
        FROM pg_index i
        JOIN pg_class c ON c.oid = i.indexrelid
       WHERE c.oid = to_regclass('public.volumes_tenant_project_number_active_idx');"
 )"
 assert_equals "$index_state" "true|true" "0006 down 恢复普通索引"
-psql_db "$ROUNDTRIP_DB" --single-transaction --file=- \
+psql_db "$ROUNDTRIP_DB" \
   < packages/core/migrations/0006_drop_redundant_volume_number_index.sql
 index_state="$(
-  psql_db "$ROUNDTRIP_DB" -tAX -c \
+  psql_db "$ROUNDTRIP_DB" -tAX <<< \
     "SELECT i.indisunique::text || '|' || (to_regclass('public.volumes_tenant_project_number_idx') IS NOT NULL)::text
        FROM pg_index i
        JOIN pg_class c ON c.oid = i.indexrelid
       WHERE c.oid = to_regclass('public.volumes_tenant_project_number_active_idx');"
 )"
 assert_equals "$index_state" "true|false" "0006 二次 up"
-psql_db "$ROUNDTRIP_DB" -c "DROP TABLE volumes;"
-psql_db "$ROUNDTRIP_DB" --single-transaction --file=- \
+psql_db "$ROUNDTRIP_DB" <<< "DROP TABLE volumes;"
+psql_db "$ROUNDTRIP_DB" \
   < packages/core/migrations/0006_drop_redundant_volume_number_index.down.sql
 
 echo "▶ 验证 0007 Writer usage task/chapter 索引及回滚往返"
-psql_db "$ROUNDTRIP_DB" --single-transaction <<'SQL'
+psql_db "$ROUNDTRIP_DB" <<'SQL'
 CREATE TABLE llm_usage_events (
   id uuid PRIMARY KEY,
   tenant_id uuid NOT NULL,
@@ -369,10 +371,10 @@ VALUES (
 );
 ANALYZE llm_usage_events;
 SQL
-psql_db "$ROUNDTRIP_DB" --single-transaction --file=- \
+psql_db "$ROUNDTRIP_DB" \
   < packages/core/migrations/0007_llm_usage_task_chapter_index.sql
 index_state="$(
-  psql_db "$ROUNDTRIP_DB" -tAX -c \
+  psql_db "$ROUNDTRIP_DB" -tAX <<< \
     "SELECT i.indisunique::text || '|' || string_agg(a.attname, ',' ORDER BY key.ordinality)
        FROM pg_index i
        JOIN pg_class c ON c.oid = i.indexrelid
@@ -383,7 +385,7 @@ index_state="$(
 )"
 assert_equals "$index_state" "false|tenant_id,task_id,chapter_id,occurred_at,id" "0007 up 索引目录"
 usage_plan="$(
-  psql_db "$ROUNDTRIP_DB" -c \
+  psql_db "$ROUNDTRIP_DB" <<< \
     "SET enable_seqscan = off;
      EXPLAIN (COSTS OFF)
      SELECT id FROM llm_usage_events
@@ -394,26 +396,26 @@ usage_plan="$(
 )"
 assert_contains "$usage_plan" "llm_usage_task_chapter_idx" "0007 Writer usage EXPLAIN"
 
-psql_db "$ROUNDTRIP_DB" --single-transaction --file=- \
+psql_db "$ROUNDTRIP_DB" \
   < packages/core/migrations/0007_llm_usage_task_chapter_index.down.sql
 index_state="$(
-  psql_db "$ROUNDTRIP_DB" -tAX -c \
+  psql_db "$ROUNDTRIP_DB" -tAX <<< \
     "SELECT (to_regclass('public.llm_usage_task_chapter_idx') IS NOT NULL)::text;"
 )"
 assert_equals "$index_state" "false" "0007 down 删除索引"
-psql_db "$ROUNDTRIP_DB" --single-transaction --file=- \
+psql_db "$ROUNDTRIP_DB" \
   < packages/core/migrations/0007_llm_usage_task_chapter_index.sql
 index_state="$(
-  psql_db "$ROUNDTRIP_DB" -tAX -c \
+  psql_db "$ROUNDTRIP_DB" -tAX <<< \
     "SELECT (to_regclass('public.llm_usage_task_chapter_idx') IS NOT NULL)::text;"
 )"
 assert_equals "$index_state" "true" "0007 二次 up"
-psql_db "$ROUNDTRIP_DB" -c "DROP TABLE llm_usage_events;"
-psql_db "$ROUNDTRIP_DB" --single-transaction --file=- \
+psql_db "$ROUNDTRIP_DB" <<< "DROP TABLE llm_usage_events;"
+psql_db "$ROUNDTRIP_DB" \
   < packages/core/migrations/0007_llm_usage_task_chapter_index.down.sql
 
 echo "▶ 用真实 PostgreSQL 畸形账本验证查询失败必须阻断"
-psql_db "$BROKEN_DB" --single-transaction <<'SQL'
+psql_db "$BROKEN_DB" <<'SQL'
 CREATE SCHEMA nm_meta;
 CREATE TABLE nm_meta.schema_migrations (
   broken_column text
@@ -432,7 +434,7 @@ fi
 assert_contains "$broken_output" "column \"version\" does not exist" "真实账本 SQL 失败"
 assert_contains "$broken_output" "读取迁移账本失败，无法安全迁移" "runner fail-closed"
 marker_exists="$(
-  psql_db "$BROKEN_DB" -tAX -c "SELECT (to_regclass('public.fixture_marker') IS NOT NULL)::text;"
+  psql_db "$BROKEN_DB" -tAX <<< "SELECT (to_regclass('public.fixture_marker') IS NOT NULL)::text;"
 )"
 assert_equals "$marker_exists" "false" "账本失败后不得执行 migration"
 

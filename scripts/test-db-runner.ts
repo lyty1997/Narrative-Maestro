@@ -13,8 +13,6 @@ import { fileURLToPath } from "node:url";
 
 import postgres from "postgres";
 import { z } from "zod";
-import { checkReviewUpgrade, isReviewUpgrade } from "../packages/core/migrations/review-upgrade-preflight.ts";
-import { backfillAutoReviewWorkset } from "../packages/core/migrations/auto-review-workset-backfill.ts";
 import { processRows, signalGroup, waitForGroup } from "./lib/process-group.mjs";
 import { testWebAppParent } from "./lib/next-options.mjs";
 import {
@@ -248,12 +246,11 @@ async function cleanup(info: Target, item: Resources): Promise<void> {
   if (errors.length) throw new AggregateError(errors, "测试资源清理失败");
 }
 
-async function initialize(
-  info: Target,
-  item: Resources,
-  password: string,
-  shouldStop: () => boolean
-): Promise<void> {
+async function initialize(info: Target, item: Resources, shouldStop: () => boolean): Promise<void> {
+  const [{ checkReviewUpgrade, isReviewUpgrade }, { backfillAutoReviewWorkset }] = await Promise.all([
+    import("../packages/core/migrations/review-upgrade-preflight.ts"),
+    import("../packages/core/migrations/auto-review-workset-backfill.ts")
+  ]);
   const sql = connect(testDatabaseUrl(info.url, item.database));
   const roles = testRoles(item.appRole, item.systemRole);
   const expected = {
@@ -283,12 +280,6 @@ async function initialize(
           await tx`SELECT set_config('nm.review_workset_backfill', '1', true)`;
         }
         await tx.unsafe(migration).simple();
-        if (version === "0001_business_foundation") {
-          await tx.unsafe(`ALTER ROLE "${item.appRole}" LOGIN PASSWORD '${password}'`);
-          await tx.unsafe(`ALTER ROLE "${item.systemRole}" LOGIN PASSWORD '${password}'`);
-          await tx.unsafe(`COMMENT ON ROLE "${item.appRole}" IS '${item.marker}'`);
-          await tx.unsafe(`COMMENT ON ROLE "${item.systemRole}" IS '${item.marker}'`);
-        }
         if (version === "0018_auto_review_workset") await backfillAutoReviewWorkset(tx);
         await tx`INSERT INTO nm_meta.schema_migrations(version) VALUES (${version})`;
       });
@@ -344,7 +335,7 @@ async function worker(grant: z.infer<typeof handoff>): Promise<void> {
   const item = resources(grant.id, grant.withGitea);
   const urls = databaseUrls();
   const info = { url: urls.admin, clusterId, ownerOid };
-  const state = { stopRequested: false, created: false };
+  const state = { stopRequested: false, cleanupRequired: false };
   const isStopping = (): boolean => state.stopRequested;
   let child: ChildProcess | undefined;
   let lastHeartbeat = performance.now();
@@ -414,16 +405,41 @@ async function worker(grant: z.infer<typeof handoff>): Promise<void> {
       )
     )
       throw new Error("测试 worker 没有监督者分配的独立进程组");
+    const runtime = args[0] === "--runtime";
+    const migration = args[0] === "--migration";
+    const version = args[1];
+    if (
+      migration &&
+      (!version || !["0003", "0008", "0009", "0019", "runner"].includes(version) || args.length !== 2)
+    )
+      throw new Error("未知的受管迁移测试");
     const password = randomBytes(24).toString("hex");
     if (isStopping()) throw new Error("数据库测试已中止");
     await withMaintenanceConnection(info, async (admin) => {
-      await admin.unsafe(`CREATE DATABASE "${item.database}" TEMPLATE template0`);
-      state.created = true;
-      await admin.unsafe(`COMMENT ON DATABASE "${item.database}" IS '${item.marker}'`);
+      // 单个 simple query 原子创建两个角色并登记归属；重名会整体失败。
+      // 迁移夹具只需 SET ROLE，自行建库并执行所选版本。
+      const login = migration ? "NOLOGIN" : `LOGIN PASSWORD '${password}'`;
+      state.cleanupRequired = true;
+      await admin
+        .unsafe(
+          `
+        CREATE ROLE "${item.appRole}" ${login};
+        COMMENT ON ROLE "${item.appRole}" IS '${item.marker}';
+        CREATE ROLE "${item.systemRole}" ${login};
+        COMMENT ON ROLE "${item.systemRole}" IS '${item.marker}';
+      `
+        )
+        .simple();
+      if (!migration) {
+        await admin.unsafe(`CREATE DATABASE "${item.database}" TEMPLATE template0`);
+        await admin.unsafe(`COMMENT ON DATABASE "${item.database}" IS '${item.marker}'`);
+      }
     });
-    await initialize(info, item, password, isStopping);
-    if (isStopping()) throw new Error("数据库测试已中止");
-    await createOrg(item);
+    if (!migration) {
+      await initialize(info, item, isStopping);
+      if (isStopping()) throw new Error("数据库测试已中止");
+      await createOrg(item);
+    }
     if (isStopping()) throw new Error("数据库测试已中止");
     console.log(`数据库测试使用本次临时库和专属角色：${item.database}`);
     const env: NodeJS.ProcessEnv = {
@@ -436,19 +452,9 @@ async function worker(grant: z.infer<typeof handoff>): Promise<void> {
       GITEA_ORG: item.org,
       GITEA_ADMIN_TOKEN: item.withGitea ? (process.env["GITEA_ADMIN_TOKEN"] ?? "") : ""
     };
-    const runtime = args[0] === "--runtime";
-    const migration = args[0] === "--migration";
     let executable = process.execPath;
     let command: string[];
     if (migration) {
-      const version = args[1];
-      if (!version || !["0003", "0008", "0009", "0019", "runner"].includes(version) || args.length !== 2) {
-        throw new Error("未知的受管迁移测试");
-      }
-      await withMaintenanceConnection(info, (admin) =>
-        dropTestDatabase(admin, item.id, item.database, info.ownerOid)
-      );
-      if (isStopping()) throw new Error("数据库测试已中止");
       env["NM_MIGRATION_TEST_MANAGED"] = "1";
       env["NM_ISOLATED_DB_TEST"] = "1";
       executable = "bash";
@@ -496,7 +502,7 @@ async function worker(grant: z.infer<typeof handoff>): Promise<void> {
       }
     }
     try {
-      if (state.created) {
+      if (state.cleanupRequired) {
         await cleanup(info, item);
         console.log(`数据库测试专属资源已回收：${item.database}`);
       }

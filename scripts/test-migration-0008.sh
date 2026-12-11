@@ -18,7 +18,7 @@ ensure_private_env_file "$ROOT_DIR/.env" "$ROOT_DIR/.env.example"
 
 if [[ "${NM_MIGRATION_TEST_MANAGED:-}" != 1 ]]; then
   set -a
-  . ./.env
+  source_private_env_file ./.env
   set +a
 fi
 
@@ -31,12 +31,6 @@ MIGRATION_ROLES_READY=false
 
 compose_exec() {
   docker compose --env-file .env -f "$COMPOSE_FILE" exec -T postgres "$@"
-}
-
-psql_db() {
-  local database="$1"
-  shift
-  compose_exec psql -X -v ON_ERROR_STOP=1 -v nm_test_system_role="$TEST_SYSTEM_ROLE" -U "$POSTGRES_ADMIN" -d "$database" "$@"
 }
 
 cleanup() {
@@ -58,7 +52,7 @@ trap 'exit 143' TERM HUP
 
 apply_sql_file() {
   local sql_file="$1"
-  map_migration_test_file "$sql_file" | psql_db "$TEST_DB" --single-transaction --file=-
+  map_migration_test_file "$sql_file" | psql_db "$TEST_DB"
 }
 
 # shellcheck source=scripts/lib/test-migration-roles.sh
@@ -84,7 +78,7 @@ for migration in \
 done
 
 echo "▶ 写入 0007 历史项目 fixture"
-psql_db "$TEST_DB" --single-transaction <<'SQL'
+psql_db "$TEST_DB" <<'SQL'
 INSERT INTO users (id, email)
 VALUES ('00000000-0000-7000-8000-000000000001', 'migration-0008@test.local');
 
@@ -184,7 +178,7 @@ SQL
 
 echo "▶ 应用 0008 并验证回填与约束"
 apply_sql_file packages/core/migrations/0008_main_conversations_and_messages.sql
-psql_db "$TEST_DB" --single-transaction <<'SQL'
+psql_db "$TEST_DB" <<'SQL'
 DO $migration_0008_up$
 DECLARE
   active_conversation_id uuid;
@@ -262,14 +256,14 @@ $migration_0008_up$;
 SQL
 
 first_ids="$(
-  psql_db "$TEST_DB" -tAX -c \
+  psql_db "$TEST_DB" -tAX <<< \
     "SELECT string_agg(project_id::text || '=' || id::text, ',' ORDER BY project_id) FROM conversations;"
 )"
 
 echo "▶ 回滚 0008 并验证业务前置数据保留"
 apply_sql_file packages/core/migrations/0008_main_conversations_and_messages.down.sql
 state="$(
-  psql_db "$TEST_DB" -tAX -c \
+  psql_db "$TEST_DB" -tAX <<< \
     "SELECT (to_regclass('public.conversations') IS NULL)::text || '|' ||
             (to_regclass('public.conversation_messages') IS NULL)::text || '|' ||
             (to_regtype('public.conversation_message_role') IS NULL)::text || '|' ||
@@ -283,7 +277,7 @@ fi
 echo "▶ 重放 0008 并验证派生主会话 ID 确定性"
 apply_sql_file packages/core/migrations/0008_main_conversations_and_messages.sql
 second_ids="$(
-  psql_db "$TEST_DB" -tAX -c \
+  psql_db "$TEST_DB" -tAX <<< \
     "SELECT string_agg(project_id::text || '=' || id::text, ',' ORDER BY project_id) FROM conversations;"
 )"
 if [[ "$second_ids" != "$first_ids" ]]; then

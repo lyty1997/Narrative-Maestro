@@ -12,8 +12,8 @@ def interrupted(_signal, _frame):
 
 signal.signal(signal.SIGTERM, interrupted)
 
-def fixture(delay):
- root=pathlib.Path(tempfile.mkdtemp(prefix='nm-manager #?-'))
+def fixture(delay: int, parent: pathlib.Path | None = None) -> pathlib.Path:
+ root=pathlib.Path(tempfile.mkdtemp(prefix='nm-manager #?-', dir=parent))
  for d in ['scripts','apps/api/src','apps/web/node_modules/next/dist/bin','packages/core/src','packages/core/config','packages/shared/src','packages/llm/src']:(root/d).mkdir(parents=True,exist_ok=True)
  for f in ['dev.sh','dev-manager.mjs','api-watch.mjs']:shutil.copyfile(repo/'scripts'/f,root/'scripts'/f)
  (root/'scripts/lib').mkdir()
@@ -137,6 +137,11 @@ def run(mode,delay):
    r=[r for r in scan(root) if b'--controller' in r[4]]
    if len(r)!=1:raise RuntimeError('controller not unique')
    os.kill(r[0][0],signal.SIGKILL)
+   # 在 pnpm 返回的瞬间检查，不能额外等日志 EOF 或替它等待孤儿收尾。
+   assert proc.wait(timeout=15) == 137
+   assert (root/'apps/api/API_CLEANED').is_file() and not scan(root), scan(root)
+   print('PASS controller_kill',flush=True)
+   return
   elif mode=='worker_kill':
    r=[r for r in scan(root) if b'--worker' in r[4]]
    if len(r)!=1:raise RuntimeError('worker not unique')
@@ -236,28 +241,80 @@ def suspend_job(mode):
         if shell == 0:
             os.chdir(root)
             os.execvp('bash', ['bash', '--noprofile', '--norc', '-i'])
-        os.write(fd, b'pnpm dev\n')
-        out = read_until(fd, 'WEB_READY', b'')
-        out = read_until(fd, 'API_READY', out)
+        redirected = mode.startswith('suspend_redirected')
+        if redirected:
+            log = root / 'dev.log'
+            log.touch()
+            command = b'pnpm dev >dev.log\n' if mode == 'suspend_redirected_stdout' else b'pnpm dev </dev/null >dev.log 2>&1\n'
+            os.write(fd, command)
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                data = log.read_bytes()
+                if b'WEB_READY' in data and b'API_READY' in data:
+                    break
+                time.sleep(.1)
+            else:
+                raise AssertionError(log.read_text())
+            out = b''
+        else:
+            os.write(fd, b'pnpm dev\n')
+            out = read_until(fd, 'WEB_READY', b'')
+            out = read_until(fd, 'API_READY', out)
         launcher_group = os.getpgid(next(r[0] for r in scan(root) if r[1] == shell))
+        worker = next(r for r in scan(root) if b'--worker' in r[4])
+        members = [r[0] for r in scan(root) if r[2] == worker[2] and r[0] != worker[0]]
+        assert len(members) >= 4  # API watcher, API, Web and its child
+        def suspended(pid):
+            return (pathlib.Path('/proc') / str(pid) / 'stat').read_text().rsplit(')', 1)[1].split()[0] == 'T'
+        foreground_job = os.tcgetpgrp(fd)
         os.write(fd, b'\x1a')
         out = read_until(fd, 'Stopped', out)
         assert os.tcgetpgrp(fd) == os.getpgid(shell)
         time.sleep(3)
-        for kind in (b'api-watch.mjs', b'/dist/bin/next'):
-            members = [r for r in scan(root) if any(kind in a for a in r[4])]
-            assert members and all((pathlib.Path('/proc') / str(r[0]) / 'stat').read_text().rsplit(')', 1)[1].split()[0] == 'T' for r in members)
-        if mode == 'suspend_kill':
+        assert all(suspended(pid) for pid in members), (
+            f'foreground={foreground_job}, child groups={[(pid, os.getpgid(pid), suspended(pid)) for pid in members]}, '
+            f'output={log.read_text()[-1500:] if redirected else out[-1500:]}'
+        )
+        def resume_in_background():
+            os.write(fd, b'bg\n')
+            deadline = time.monotonic() + 5
+            while any(suspended(pid) for pid in members) and time.monotonic() < deadline:
+                time.sleep(.02)
+            assert not any(suspended(pid) for pid in members)
+            assert os.tcgetpgrp(fd) == os.getpgid(shell)
+        if mode in ('suspend_bg_fg', 'suspend_redirected'):
+            resume_in_background()
+            os.write(fd, b'fg\n')
+            deadline = time.monotonic() + 5
+            while os.tcgetpgrp(fd) == os.getpgid(shell) and time.monotonic() < deadline:
+                time.sleep(.02)
+            assert os.tcgetpgrp(fd) != os.getpgid(shell)
+            os.write(fd, b'\x1a')
+            out = read_until(fd, 'Stopped', b'')
+            deadline = time.monotonic() + 3
+            job_shells = [r[0] for r in scan(root) if b'--terminal-job' in r[4]]
+            expected_stops = [*members, *job_shells]
+            while not all(suspended(pid) for pid in expected_stops) and time.monotonic() < deadline:
+                time.sleep(.02)
+            assert all(suspended(pid) for pid in members), 'services still running after bg -> fg -> Ctrl+Z'
+            assert all(suspended(pid) for pid in job_shells)
+            resume_in_background()
+        if mode.endswith('_kill'):
             os.kill(launcher_group, signal.SIGKILL)
             deadline = time.monotonic() + 10
             while any(r[0] != shell for r in scan(root)) and time.monotonic() < deadline:
                 time.sleep(.1)
         else:
             os.write(fd, b"fg; printf 'RESUMED_EXIT=%s\\n' \"$?\"\n")
+            # Bash 先将终端交给 pnpm，再由终端包装层交还控制器。Ctrl+C 必须到达恢复后的前台组。
             deadline = time.monotonic() + 5
-            while os.tcgetpgrp(fd) == os.getpgid(shell) and time.monotonic() < deadline:
+            while time.monotonic() < deadline:
+                stopped = [pid for pid in members if suspended(pid)]
+                if not stopped and os.tcgetpgrp(fd) == foreground_job:
+                    break
                 time.sleep(.05)
-            time.sleep(.4)
+            else:
+                raise AssertionError(f'fg did not complete: stopped={stopped}, foreground={os.tcgetpgrp(fd)}, expected={foreground_job}')
             os.write(fd, b'\x03')
             read_until(fd, 'RESUMED_EXIT=0', out)
         assert all(r[0] == shell for r in scan(root))
@@ -266,6 +323,50 @@ def suspend_job(mode):
         cleanup(root, {})
         if fd is not None:
             os.close(fd)
+
+def worker_kill_without_ps():
+    root = fixture(100)
+    try:
+        manager = root / 'scripts/dev-manager.mjs'
+        manager.write_text(manager.read_text().replace('const shutdownTimeoutMs = 50_000;', 'const shutdownTimeoutMs = 1_500;'))
+        tools = root / 'bin'
+        tools.mkdir()
+        ps = tools / 'ps'
+        ps.write_text('#!/bin/sh\necho ps-probe-unavailable >&2\nexit 71\n')
+        ps.chmod(0o755)
+        (root / 'apps/api/src/server.ts').write_text(
+            "process.on('SIGTERM', () => {}); console.log('API_READY'); setInterval(() => {}, 1000);"
+        )
+        env = {**os.environ, 'PATH': str(tools) + os.pathsep + os.environ['PATH']}
+        proc = subprocess.Popen(['pnpm', 'dev'], cwd=root, env=env, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, start_new_session=True)
+        out = read_until(proc.stdout.fileno(), 'API_READY', b'')
+        out = read_until(proc.stdout.fileno(), 'WEB_READY', out)
+        worker = next(r for r in scan(root) if b'--worker' in r[4])
+        os.kill(worker[0], signal.SIGKILL)
+        # 本夹具是 subreaper，模拟 init 回收脱离监督者的后代；只等待本次服务组。
+        deadline = time.monotonic() + 12
+        while proc.poll() is None and time.monotonic() < deadline:
+            try:
+                while os.waitpid(-worker[2], os.WNOHANG)[0]:
+                    pass
+            except ChildProcessError:
+                pass
+            time.sleep(.05)
+        proc.wait(timeout=1)
+        out += drain(proc.stdout.fileno())
+        assert proc.returncode != 0, out
+        assert not scan(root), f'launcher returned before cleanup: {scan(root)}'
+        assert '强制终止'.encode() in out, out
+        try:
+            os.killpg(worker[2], 0)
+        except ProcessLookupError:
+            pass
+        else:
+            raise AssertionError('launcher returned while its service group still exists')
+        print('PASS worker_kill_without_ps', flush=True)
+    finally:
+        cleanup(root, {})
 
 def wall_clock():
     root = fixture(100)
@@ -365,7 +466,7 @@ process.on('SIGTERM',()=>{});setInterval(()=>{},1000);
 def app_mode(name):
  root=fixture(200);known={}
  try:
-  extra=['--hostname','127.0.0.1','--port','4500'] if name=='web' else []
+  extra=['--hostname','127.0.0.2','--port','4500'] if name=='web' else []
   if extra:
    cli=root/'apps/web/node_modules/next/dist/bin/next'
    cli.write_text("console.log('WEB_ARGS '+process.argv.slice(2).join(' '));\n"+cli.read_text())
@@ -374,7 +475,7 @@ def app_mode(name):
   out=read_until(proc.stdout.fileno(),'API_READY' if name=='api' else 'WEB_READY',b'')
   time.sleep(.3);out+=drain(proc.stdout.fileno())
   assert (b'WEB_READY' if name=='api' else b'API_READY') not in out, out.decode(errors='replace')[-3000:]
-  if extra:assert b'WEB_ARGS dev --hostname 127.0.0.1 --port 4500' in out,out.decode(errors='replace')
+  if extra:assert b'--hostname 127.0.0.2 --port 4500\n' in out,out.decode(errors='replace')
   os.kill(proc.pid,signal.SIGTERM)
   end=time.monotonic()+15
   while time.monotonic()<end:
@@ -403,6 +504,50 @@ process.on('SIGTERM',()=>process.exit(7));setInterval(()=>{},1000);
   print('PASS close_failure',flush=True)
  finally:cleanup(root,known)
 
+def web_termination(mode: str) -> None:
+    root = fixture(0)
+    try:
+        web = root / 'apps/web'
+        cli = web / 'node_modules/next/dist/bin/next'
+        env = os.environ.copy()
+        if mode == 'ready_web_term':
+            # 模拟 Next CLI fork 的服务报告就绪，但 CLI 随后丢失自己的关闭处理器。
+            (web / 'server.cjs').write_text("process.send({nextServerReady:true}); setInterval(()=>{},1000);")
+            cli.write_text("""
+const child=require('node:child_process').fork('./server.cjs', [], {env:{...process.env, NEXT_PRIVATE_WORKER:'1'}});
+child.on('message', () => console.log('WEB_STAGE'));
+process.on('SIGTERM', () => {
+  child.kill('SIGTERM'); process.removeAllListeners('SIGTERM'); process.kill(process.pid,'SIGTERM');
+});
+""")
+        else:
+            cli.unlink()
+            cli.symlink_to(repo / 'apps/web/node_modules/next/dist/bin/next')
+            # 固定在真实 CLI 已 exec、尚未安装处理器的窗口。
+            preload = root / 'cold.cjs'
+            preload.write_text("""
+if (process.argv[1]?.endsWith('/next/dist/bin/next')) {
+  require('node:fs').writeSync(1,'WEB_STAGE\\n');
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,30000);
+}
+""")
+            env['NODE_OPTIONS'] = env.get('NODE_OPTIONS', '') + ' --require ' + json.dumps(str(preload))
+        proc = subprocess.Popen(['pnpm', '--filter', 'nm-web-probe', 'dev'], cwd=root, env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+        out = read_until(proc.stdout.fileno(), 'WEB_STAGE', b'')
+        if mode == 'unexpected_web_term':
+            pid = next(row[0] for row in scan(root) if os.fsencode(cli) in row[4])
+            os.kill(pid, signal.SIGTERM)
+        else:
+            proc.terminate()
+        status = proc.wait(timeout=15)
+        out += drain(proc.stdout.fileno())
+        assert status == (0 if mode == 'cold_web_cancel' else 1), (status, out)
+        assert not scan(root), scan(root)
+        print('PASS', mode, flush=True)
+    finally:
+        cleanup(root, {})
+
 def runtime_shutdown(mode: str) -> None:
     root = fixture(100)
     try:
@@ -419,16 +564,18 @@ def runtime_shutdown(mode: str) -> None:
         types.write_text('export {};')
         declaration = 'import "./.next/dev/types/routes.d.ts";'
         (web / 'next-env.d.ts').write_text(declaration)
+        api_shutdown = "" if mode == 'runtime_api_signal' else "process.on('SIGTERM', () => process.exit(0));"
         (root / 'scripts/runtime-api.ts').write_text(
             "import { createServer } from 'node:http';\n"
             "const server = createServer((req, res) => res.end(JSON.stringify({ok:true, service:'narrative-maestro-api'})));"
             "server.listen(0, '127.0.0.1', () => process.send({type:'api-listening', port:server.address().port}));"
-            "process.on('SIGTERM', () => process.exit(0));"
+            + api_shutdown
         )
         handlers = {
             'runtime_timeout': '() => {}',
             'runtime_signal': "() => process.kill(process.pid, 'SIGKILL')",
-            'runtime_ok': '() => process.exit(0)'
+            'runtime_ok': '() => process.exit(0)',
+            'runtime_api_signal': '() => process.exit(0)'
         }
         (root / 'apps/web/node_modules/next/dist/bin/next').write_text(
             """const {createServer} = require('node:http');
@@ -440,7 +587,7 @@ clean(process.env.NM_PROBE_WEB_DIST, new Set(['cache','dev','diagnostics','lock'
   server.listen(Number(process.argv.at(-1)), '127.0.0.1', () => console.log('Local: http://127.0.0.1:'+server.address().port));
 });
 """ +
-            f"\nprocess.on('SIGTERM', {handlers[mode]});"
+            ("" if mode == 'runtime_web_signal' else f"\nprocess.on('SIGTERM', {handlers[mode]});")
         )
         supervisor = """const { fork } = require('node:child_process');
 const child = fork('scripts/runtime-dev-check.mjs', [], { stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
@@ -455,6 +602,10 @@ child.on('exit', (code) => { process.exitCode = code ?? 1; });"""
         )
         assert b'PROBE_DONE' in result.stdout, result.stdout
         assert result.returncode == (0 if mode == 'runtime_ok' else 1), result.stdout
+        if mode == 'runtime_api_signal':
+            assert 'API 异常退出（code=null signal=SIGTERM）'.encode() in result.stdout, result.stdout
+        if mode == 'runtime_web_signal':
+            assert 'Web 异常退出（code=null signal=SIGTERM）'.encode() in result.stdout, result.stdout
         assert (b'OWNER runtime-shutdown-timeout' in result.stdout) == (mode == 'runtime_timeout'), result.stdout
         assert (web / 'next-env.d.ts').read_text() == declaration and types.is_file()
         assert not scan(root), scan(root)
@@ -469,10 +620,12 @@ if __name__=='__main__':
  elif mode=='fatal':fatal()
  elif mode.startswith('suspend_'):suspend_job(mode)
  elif mode=='wall_clock':wall_clock()
+ elif mode=='worker_kill_without_ps':worker_kill_without_ps()
  elif mode=='offline_recovery':offline_recovery()
  elif mode=='detached_child':detached_child()
  elif mode=='timeout':timeout()
  elif mode=='api_only':app_mode('api')
  elif mode=='web_only':app_mode('web')
  elif mode=='close_failure':close_failure()
+ elif mode in ('cold_web_cancel', 'ready_web_term', 'unexpected_web_term'):web_termination(mode)
  else:run(mode,7000 if mode=='tty' else 1500)
