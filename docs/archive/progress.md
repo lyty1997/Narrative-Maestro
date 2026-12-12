@@ -6758,3 +6758,11 @@ Chrome 145 使用受控接口响应，在 1440×900 与 390×844 核验了草稿
 针对 Dependabot 未关闭的 Hono、node-server、Vitest mocker 和 minimatch 告警，升级 Hono 至 4.13.16、node-server 至 2.1.6，Vitest 及覆盖率包至 4.1.12。升级 ESLint 至 10.17.0、typescript-eslint 至 8.75.0，使其上游依赖自然解析 minimatch 11.0.12，并移除不再适用的 minimatch 10 覆盖规则。Vitest 告警的[上游公告](https://github.com/vitest-dev/vitest/security/advisories/GHSA-qxg6-89mg-rqv8)和 minimatch 的[上游公告](https://github.com/isaacs/minimatch/security/advisories/GHSA-c859-jr93-m5j4)记载了对应修复版本。
 
 新版 lint 在原有严格规则下检出既有用法，迁移 Zod 废弃参数并整理未使用参数及类型测试，保留原检查和错误内容。最终 OSV 扫描 471 个包，各严重度发现均为零。冻结锁文件离线安装、`pnpm build` 和完整 `pnpm verify` 通过，测试 2,029 项通过、1 项真实模型调用跳过。API 定向集成 147 项通过，Node 24 下运行时冒烟检查通过。远端告警状态需在修复进入默认分支后由 GitHub 重算，本次仅完成本地修复与验证。
+
+### 2026-12-12 | #236 Chapter 列表基座
+
+以 `dev@43bd755` 为基线，复用 shared `ChapterSummary`、`qk.chapters(projectId)` 和公共游标查询；每页固定 50 条，游标仅由服务端响应传给下一次 `pageParam`。章节页在进入投影前校验项目、分页元数据、跨页顺序和重复身份；显式失效或缓存替换期间到达的旧页不能接续前缀。缓存不可再证明时，页面不会把旧行或空数组当成成功结果，重读从首页恢复。并发读取按公共列表 owner 合并，符合 [TanStack Query 的无限查询行为](https://tanstack.com/query/latest/docs/framework/react/guides/infinite-queries)。
+
+`tests/web/chapter-list.test.ts` 23 项通过；临时移除失效后重读分支，两个恢复反例均失败，恢复代码后均通过。前端 query 经 Hono 认证路由的受控 service 集成测试通过。隔离 PostgreSQL 集成验证空页、50+5 条、软删除、非法游标与跨租户 404；两次运行的临时库和角色经只读回查均无残留。首次数据库夹具违反 owner 唯一约束，修正为两个用户后重跑通过。
+
+本地 `VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过，2,053 项测试通过、1 项真实模型调用跳过；Web 生产构建通过。沙箱内的首次完整门禁在 NUL 扫描启动 Git 时被 `EPERM` 阻断，未计为通过；上述结果来自正常权限下的完整重跑。该记录仅涵盖 #236 的本地工作，#169 的创建、页面和详情尚未实现，尚无本次改动的远端 CI 证据。
