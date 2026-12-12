@@ -26,7 +26,7 @@ Managed Agent Jobs、queue API、取消状态机或多业务 Artifact 平台。
 
 ## 2. 主要不变量
 
-1. **自动触发**：每次真实、成功地进入 `REVIEWING`，同一事务必须产生一个 `review.auto_requested`；没有 durable request 就
+1. **自动触发**：新写链每次真实、成功地进入 `REVIEWING`，同一事务必须产生一个 `review.auto_requested`；没有 durable request 就
    不能宣称已安排审核。
 2. **冻结基线**：一次 request 完整冻结 chapter revision/git ref、Rule snapshot 与 author intent IDs；Coordinator / Reviewer
    不得执行时重读一版当前 Rule 后冒充原审核输入。
@@ -114,7 +114,7 @@ Reviewer 无法重建原输入。ReviewReport 持久化 `reviewed_rule_id / revi
 
 Migration 为历史 `review_reports` 新增的三项 basis 列允许 NULL；新 Reviewer 写入必须 all-present，intent IDs 无内容时写 `[]`。
 legacy all-null 表示无法证明审核过任何 Rule revision，后续 L3 若关闭重审必须以 `review.intent_requires_review` 拒绝，不能用
-current Rule 回填猜测。升级在同一事务锁定历史数据，逐条用读取合同校验 Rule 钩子，以及每个在审章节最新请求的冻结基线、来源实体、来源载荷和结算事件。发现异常时回滚迁移，按类型报告受影响的记录数和 ID 样例，原文留待显式修复；已执行 0014 的库由 0017 补查。
+current Rule 回填猜测。升级在同一事务锁定历史数据，逐条用读取合同校验 Rule 钩子，以及每个在审章节已有最新请求的冻结基线、来源实体、来源载荷和结算事件。发现异常时回滚迁移，按类型报告受影响的记录数和 ID 样例，原文留待显式修复；已执行 0014 的库由 0017 补查。无请求的旧版在审章节按 §4.1 保留为未解决状态。
 
 - Writer 的细纲、非空写作约束与钩子（包括作者意图）都是不可裁剪的输入；预算不足在 provider / Gitea 前失败。
   source 使用首次进入 streaming 的 `chapter.status_changed` v2 同事务冻结的实际输入，恢复和最终 request 复用该快照，
@@ -123,6 +123,42 @@ current Rule 回填猜测。升级在同一事务锁定历史数据，逐条用�
   Rule 与 expected revision；首次候选快照与幂等 processing 在 begin 事务一同持久化，Gitea 前完成校验。同 key 恢复复用首个快照，
   旧在途记录缺失或损坏时 fail loud，已结算 replay 不读取 current Rule；跨存储恢复规则详见 `chapter-publish-spec.md §4.2`；
 - 同一 auto request 后续无论 Rule 如何修改，Reviewer 只消费已冻结 snapshot；新的 Rule revision 只能随下一次 L3 变更产生新 request。
+
+### 4.1 旧版在审章节升级兼容
+
+引入自动审核之前，Writer 和 publish/revert 已允许章节进入 `REVIEWING`，但当时不会写
+`review.auto_requested`。新版 0014/0017 将这类章节全部当作无效请求拒绝升级。旧数据没有冻结的 Rule 快照，
+部分章节还缺少可用于定位来源的事件或 Git ref；不能以当前 Rule 猜测过去的审核依据，也不能声称已有审核任务。
+
+已确认方案：
+
+1. 在停写维护窗口运行完整迁移。0014/0017 对**已有**自动审核请求继续按现行规则严格核验；对迁移时已有、处于
+   `REVIEWING` 且没有任何自动审核请求的活动章节，不伪造请求，交由新增迁移 `0019` 在同一事务中建立持久的
+   “历史审核依据缺失”标记。0019 与账本同事务，持锁复用同一预检，防止 0014/0017 之后的数据变化绕过校验。
+   已登记 0019 的数据库在应用 0020 时再次持锁核验。无请求的活动在审章节必须已有完全匹配的标记。
+   损坏请求或失配标记会中止整个 0020 事务，由操作员核实章节后重试。
+   标记绑定 tenant、project、chapter、revision 和可为空的 Git ref，按租户隔离，普通业务及系统角色不得增删改，
+   不记录正文、提示词或猜测出的 Rule 内容。迁移期间禁止旧应用继续写入；完整迁移失败时不得启动新应用。
+   存在标记时 0019 回退必须拒绝，防止删除唯一的历史缺失证据；空表及空库允许安全回退。
+2. 章节详情仅在**没有自动审核请求**、标记归属和章节 revision/Git ref 均精确匹配时，返回新的只读
+   `auto_review.status = legacy_unresolved`；该状态不携带虚构的 request ID、来源或任务 ID，明确表示需要后续人工处理，
+   不进入自动扫描、不调用模型、不改变章节状态。历史标记留作审计；后续产生有效请求时按正常请求规则投影。
+3. 已有请求但载荷、来源、结算或幂等事实无效时仍拒绝升级；升级后新出现的无请求章节、标记不匹配或缺失仍 fail closed，
+   不得被通用“历史数据”分支吞掉。旧版无请求数据的标记代表**无法证明审核依据**，不代表数据合法或审核通过。
+   预检、0019 回填和详情查询都按租户检查章节流。即使流名写错，只要同项目请求的 `entity_ref.id` 或
+   `payload.chapter_id` 指向该章节，就须核验该请求。章节标识按 UUID 比较，每条物理流内取最新请求；
+   多条物理流同时指向该章节时，须报告身份冲突。
+   Reviewer 在章节锁内领取未结算请求前复核该物理流。已结算请求按原请求 ID 和幂等键核验、重放。
+   发布、回退和 Writer 在写入 Git 前检查已有请求能否归属唯一物理流。最终事务在章节写锁内再次选择该流，来源事件、新请求与终态共享该流的 revision 序列。
+   章节实体事件读取同时覆盖规范流和大小写不同的历史流；按物理 `stream_id` 的读取仍精确匹配。不同流的 revision 不能用于判断先后或归属，
+   合并读取不改变写入归属，也不放宽请求冲突的 fail-closed 校验。
+   详情查询须在普通租户角色的 RLS 约束内按章节索引定位。EventStore 保存三项由数据库
+   自动生成的只读检索键，对应归一化的流名、实体 ID 和载荷章节 ID，仅审核请求产生键值。实体与载荷
+   的索引包含项目维度。检索键只加速候选查找，业务归属和结算仍由原始事件核验。
+4. 扩展 API schema 与前端状态合同以展示该只读状态并停止轮询。补充明确的恢复操作属于后续独立设计；本方案不自动修改
+   Rule、章节状态或审核结果，也不提供假装可用的重审按钮。
+5. 在隔离数据库验证旧版无请求反例、空 Git ref、无来源事件、合法新请求、损坏请求、跨租户和并发写入；验证 0014、0017、
+   0019 的中断重跑与完整账本、实际章节详情、扫描器不派发该状态，以及迁移前后原始记录和审计事实不变。
 
 ## 5. Durable request 与触发源
 
@@ -197,6 +233,8 @@ Coordinator 是 API 进程内受管服务，但 PG/EventStore 才是权威：
 EventStore 增加 `(kind, created_at, event_id)` 系统扫描索引。只有以 request event 为 `cause_event_id`、且身份、来源、
 事件版本和载荷均通过与 tenant resolver 相同完整校验的唯一 `review.report_created` 或 `review.auto_failed` 才算已结算；
 损坏或多个结算不能隐藏请求或伪造成功。扫描工作集不能以进程内 cursor 当唯一真相源。
+Reviewer 写入结算时沿用请求原有的完整 `stream_id`，包括历史流名的大小写。同一租户、项目和物理流内，
+结算版本须大于请求版本。
 
 system 扫描按持久工作集中的 request 分页，`limit` 约束已扫描的候选数，`nextCursor` 指向本页最后一个候选；lookahead 不提前解析。
 每页分别返回有效未结算 work items 与 `invalid` 清单；已结算项不进入二者，因此允许带 `nextCursor` 的空页。损坏 request 或结算
@@ -212,6 +250,7 @@ Coordinator 必须逐项报告损坏并继续派发合法项和翻页；重复�
 
 - 迁移在阻止相关事件并发写入的事务中，使用运行时同一 request、cause、settlement 校验规则建立初始工作集。
   未结算和损坏项保留，经过完整校验的唯一合法终态排除。迁移失败整体回滚。
+  后续升级会把旧版 0018 曾排除的跨物理流结算重新放回工作集，涵盖已经进入用户审核的章节。
 - 新 request 或引用 request 的 settlement 与工作集变更同事务提交。后续 settlement 使该 request 重新进入待校验集合，
   因而异常或冲突的结算不会被既有的已结算标记隐藏。
 - 扫描仍使用只读 system 连接并逐页完整校验事实。新应用在终态写入事务复核并移除合法终态，旧应用写入的合法终态由受租户约束的写事务复核后移出工作集，
@@ -256,20 +295,19 @@ M1 浏览器不调用该 route；Coordinator 可直接调 service，HTTP 入口�
 
 ### 7.2 ChapterResource 投影
 
-`ChapterResource` 新增可选：
+`ChapterResource` 新增可选判别联合（完整 wire schema 见 `../api/m1-api-contract.md`）：
 
 ```typescript
-interface AutoReviewSummary {
-  request_id: UUIDv7;
-  source: "writer_generated" | "author_publish" | "chapter_revert";
-  status: "queued" | "running" | "retrying" | "failed";
-  task_id?: UUIDv7;
-  error_code?: ErrorCode;
-  params?: ErrorParams;
-}
+type AutoReviewSummary =
+  | { status: "legacy_unresolved" }
+  | { request_id: UUIDv7; source: AutoReviewSource; status: "queued" }
+  | { request_id: UUIDv7; source: AutoReviewSource; status: "running" | "retrying"; task_id: UUIDv7 }
+  | { request_id: UUIDv7; source: AutoReviewSource; status: "failed"; task_id: UUIDv7;
+      error_code: ErrorCode; params: ErrorParams };
 ```
 
-仅当前章节处于 REVIEWING 且存在最新 auto request 时返回；status 与可选字段组合由 shared zod 判别联合严格校验。审核成功后
+仅当前章节处于 REVIEWING 时返回；存在最新 auto request 时按请求投影，无请求仅在命中 §4.1 标记时返回 `legacy_unresolved`。
+status 与字段组合由 shared zod 判别联合严格校验。审核成功后
 章节进入 USER_REVIEW，以 `latest_review` 为权威，`auto_review` 省略。GET 投影可读取 request/cause events 与 idempotency 状态，
 但不得修改任务或用 GET 隐式触发 provider。
 
@@ -278,6 +316,7 @@ interface AutoReviewSummary {
 - 不渲染“开始审核”按钮；
 - REVIEWING 根据严格 `auto_review` 判别联合显示“等待自动审核 / 自动审核中 / 正在重试 / 自动审核失败”；缺失、跨状态残留、
   unknown enum 或字段组合非法都停止轮询并 fail closed；
+- `legacy_unresolved` 显示“历史审核依据缺失，需后续人工处理”，停止轮询，不展示不存在的请求 ID、任务 ID 或恢复按钮；
 - 轮询只发 metadata GET，identity 为 `(chapter_id, request_id)`；固定 immediate、1/2/4/8/15 秒，随后每 15 秒，单窗口最长
   5 分钟且单 in-flight。request identity 变化建立新 epoch并 fence 旧响应；hidden/unmount 清 timer，deadline 后进入只允许手工单次
   GET 的 `refresh_paused`，不启动 provider；

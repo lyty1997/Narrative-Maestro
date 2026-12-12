@@ -28,6 +28,7 @@ export function OutlineDeleteAction({
   );
   const [confirming, setConfirming] = React.useState(false);
   const leaf = node !== null && node.id === controller.outlineId && node.children.length === 0;
+  const failure = state.kind === "failed_closed" ? presentApiError(state.error) : null;
   if (state.kind === "ready" && !leaf) return null;
   return (
     <section aria-label="删除大纲节点">
@@ -79,13 +80,7 @@ export function OutlineDeleteAction({
               权威树中仍存在“{state.current.title}”，revision {state.current.revision}。
             </p>
           )}
-          <button
-            type="button"
-            disabled={disabled}
-            onClick={() => {
-              if (!disabled) void controller.checkAgain();
-            }}
-          >
+          <button type="button" onClick={() => void controller.checkAgain()}>
             重新读取
           </button>
           {state.current !== null ? (
@@ -117,7 +112,16 @@ export function OutlineDeleteAction({
         </>
       ) : null}
       {state.kind === "conflict" ? <p role="alert">节点已发生版本冲突，请先查看服务端版本。</p> : null}
-      {state.kind === "failed_closed" ? <p role="alert">删除结果无法安全确认，请重新查看节点。</p> : null}
+      {state.kind === "failed_closed" ? (
+        <>
+          <p role="alert">
+            {failure?.errorCode === "outline.not_found"
+              ? failure.message
+              : "删除结果无法安全确认，请重新查看节点。"}
+          </p>
+          {state.readError != null ? <p role="alert">权威树刷新失败，请重新读取大纲。</p> : null}
+        </>
+      ) : null}
       {state.kind === "succeeded" ? (
         <>
           <p>{state.refreshError === null ? "节点已不在活动树中。" : "删除请求已确认。"}</p>

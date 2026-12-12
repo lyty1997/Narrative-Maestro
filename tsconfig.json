@@ -23,6 +23,7 @@
     "apps/**/*.tsx",
     "packages/**/*.ts",
     "scripts/**/*.mjs",
+    "scripts/**/*.ts",
     "tests/**/*.ts",
     "vitest.config.ts",
     "vitest.db.config.ts",

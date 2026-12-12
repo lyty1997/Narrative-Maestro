@@ -29,6 +29,7 @@ import {
   conversations,
   eventStore,
   idempotencyKeys,
+  legacyReviewUnresolved,
   llmUsageEvents,
   outlines,
   projects,
@@ -57,6 +58,7 @@ const TABLES: readonly Table[] = [
   eventStore,
   autoReviewScanWorkset,
   llmUsageEvents,
+  legacyReviewUnresolved,
   quotaMonthlyBuckets,
   reviewReports,
   idempotencyKeys
@@ -70,6 +72,15 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await client.close();
+});
+
+describe("数据库测试隔离", () => {
+  it("不复制 template1 中的其他数据", async () => {
+    const [row] = await client.system<{ inherited: string | null }[]>`
+      select to_regclass('public.nm_template_isolation_fixture')::text as inherited
+    `;
+    expect(row?.inherited).toBeNull();
+  });
 });
 
 describe("#11 schema 漂移守护：Drizzle 镜像 vs 真 PG information_schema", () => {

@@ -634,6 +634,7 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
 
 ### 10.5 Outline / Rules
 
+- 大纲和规则的待确认创建按登录会话和项目保留表单、请求体、trace 与幂等键。最后一个对应视图离开时停止本地等待，返回后由用户显式继续确认。会话轮换时清理这些内存记录。
 - Outline tree query 只使用 `qk.outlineTree(projectId)`；递归节点按服务端返回的 `children` 顺序展示，selection 只保存稳定 node ID，
   不把 `order_index` 当身份或在前端另造一套树缓存。项目切换不得沿用上一项目的节点或表单；refetch 后 selected ID 已不存在时
   清空 stale selection/form。
@@ -641,6 +642,7 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
   一次点击冻结并复用 `outline.create:<uuidv7>`、trace 与 request body。网络结果未知时保留表单和 operation identity，禁止生成新
   key 或按 title/body 猜测已创建；用户继续确认只能 same-key、same-body replay。已知成功或 replay success 后以响应 ID 定位节点，
   再 invalidate/refetch 权威树，不向 cache 乐观插入临时节点。
+  已确认排序冲突后，重读证明显式位置已空出，或留空时同级末尾仍可追加，才允许以原表单和新 key 手工创建。
 - Outline create/PATCH 表单允许 title/body/数字 `order_index` 与 metadata；metadata 在 M1 使用 JSON object 文本输入，非法 JSON、
   array 或非 object 值在发请求前 fail loud，不引入复杂可视化 metadata editor。
 - Outline PATCH 必须冻结 expected revision 与本次字段快照；M1 不允许改 `parent_id / node_type`，也不携 Idempotency-Key。字段 no-op
@@ -652,6 +654,7 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
   `outline.delete:<uuidv7>`、trace、revision 与 body。删除不从 cache 乐观抹节点：成功后 invalidate/refetch；网络结果未知时先
   refetch，目标已不在 active tree 即视为删除目标达成，目标仍存在则保留原 identity，继续确认只能 same-key、same-body replay。
   `outline.has_children` 必须保留节点/表单、refetch 并提示自底向上删除，不得伪造级联确认。
+- 大纲和规则的 JSON 文本字段在创建和编辑时都须拒绝超出 JavaScript 安全整数范围的数字，提示长编号用字符串，避免发送已舍入的值。
 - Outline 的 revision 409 必须冻结本次本地表单/命令快照以及该响应的服务端 `current`；旧表单进入 conflict 状态并禁用保存，
   不自动改用 current revision 重试。用户可查看/复制本地修改；只有明确点击“加载服务端版本”后，表单才替换成 current 并恢复
   编辑，随后用户手工重做修改、以 current revision 发起新的 PATCH。M1 不提供“一键用本地覆盖”、自动 rebase/merge、三方
@@ -670,6 +673,9 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
   大小或 shared schema 不合法时零请求。二者在 PATCH 中都是完整字段替换，不是嵌套 merge；调用方必须从当前 Rule snapshot
   保留未编辑的受控 key，尤其不能在更新其它 hook 时擦除 `author_intents`。与当前 revision 逐字段相同的历史 intent 原样
   保留，包括已有摘要空白；新增或实际修改的 intent 仍按 shared 规则 trim，前后端共用目标规范化规则。
+  在规则页粘贴完整钩子对象时，省略 `author_intents` 表示未编辑该字段，表单从当前版本带回该列表后再校验完整请求。
+  显式提供列表时以输入为准，清空意图用空数组。若有既有意图 ID 被移除，保存前须确认，取消后保留输入且不写入。
+  服务端仍完整替换 `hook_design`。
 - 结构化 AuthorIntent 专用交互只有 #188 编辑器侧栏拥有：六类 kind 表单、related Outline picker、payoff 条件与 review-basis 提示
   不在 Rules 页复制。Rules 页只把完整 `hook_design` 当通用 JSON object 展示/编辑；两处都直接消费 #181 的 shared
   `HookDesign/AuthorIntent` schema，不重建 DTO。
@@ -680,8 +686,10 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
 - Rule revision 409 冻结本次完整本地表单以及该响应的 `current`，stale 保存持续禁用；复制/稍后处理不解冻，明确“加载服务端
   版本”只替换本地表单、零写请求，随后用户手工重做并以 current revision 发起新 PATCH。M1 不提供覆盖、自动 retry/rebase/merge、
   三方 diff 或持久化冲突草稿。
+- 大纲和规则在手工加载 `current` 后，切换条目再返回不得退回树或列表中的旧 revision。
 - Rule create、普通 PATCH 与 #188 author-intent PATCH 只有 success 或对账确认目标达成后才能 prefix-invalidate
   `qk.rulesRoot(projectId)` 的全部筛选缓存；不能只刷新当前 key，也不得命中其它项目。
+- 规则页入缓存前核验游标链、筛选归属和行顺序。翻页和重读命令绑定发起视图的完整筛选。写入后遇到离线暂停时，精确章节筛选须等权威读取完成再结算待选择的规则 ID。
 - 完整 Outline 数据模型已保留 parent/order/type/revision/soft-delete；未来 move/subtree/restore 使用新增命令，前端不得把
   当前 PATCH 或 delete 解释成永久能力上限。
 
@@ -710,7 +718,8 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
   refetch瞬间仍为REVIEWING。
 - M1 不显示“开始审核”按钮，也不从 React effect 调 `/review`。Writer/publish/revert 进入 REVIEWING 时后端已原子创建 durable
   auto request；AutoReview feature 全程只读 `ChapterResource`，不得创建 review task/key、调用 `/review` 或把状态复制进 Zustand。
-- AutoReview 状态模型只接受 shared 判别联合：queued 只有 request/source，running/retrying 必须带 task，failed 必须带
+- AutoReview 状态模型只接受 shared 判别联合：legacy_unresolved 不带 request/source/task，仅提示历史依据缺失并停止轮询；
+  queued 只有 request/source，running/retrying 必须带 task，failed 必须带
   task/error/params。`REVIEWING` 缺 auto_review、非 REVIEWING 带 auto_review、unknown status/source/error 或字段组合不合法都 fail
   closed、停止 timer并关闭全部动作；不得用默认枚举把损坏投影伪装成 queued/running。
 - REVIEWING 的 metadata GET 轮询 identity 固定为 `(chapter_id, auto_review.request_id)`，schedule 固定 immediate、
@@ -805,7 +814,7 @@ M1.C.* 完成时至少覆盖：
   普通UI不渲染raw thinking.text。
 - Version/Revert 测试：所有可读状态可 list/read/diff，只有 USER_REVIEW/APPROVED 可 revert；重审 toggle 默认 on、未知结果
   same-key、revision conflict 无 git-ref 伪码、content-safety 零改动、成功新 commit 且 L2 字节级保留并触发围栏冲突。
-- Auto-review 状态测试：三 source 与 queued/running/retrying/failed 判别联合 golden；缺/多余字段、unknown enum、REVIEWING 缺 summary、
+- Auto-review 状态测试：三 source 与 legacy_unresolved/queued/running/retrying/failed 判别联合 golden；缺/多余字段、unknown enum、REVIEWING 缺 summary、
   非 REVIEWING 带 summary 均 fail closed。failed 只显示 error/request/task，不伪造 trace、恢复按钮、review POST/key 或报告/decision UI。
 - Auto-review polling 测试：同 `(chapter,request)` immediate/1/2/4/8/15 秒后每 15 秒至 5 分钟、单 GET in-flight、request epoch/迟到
   response fence、hidden/visible/unmount/timer cleanup与 `refresh_paused` 手工单 GET；USER_REVIEW handoff及直接观察到更高 revision 后续

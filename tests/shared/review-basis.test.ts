@@ -122,6 +122,7 @@ describe("自动审核摘要", () => {
   const identity = { request_id: RULE, source: "writer_generated" };
 
   it.each([
+    { status: "legacy_unresolved" },
     { ...identity, status: "queued" },
     { ...identity, status: "running", task_id: INTENT },
     { ...identity, status: "retrying", task_id: INTENT },
@@ -131,6 +132,8 @@ describe("自动审核摘要", () => {
   });
 
   it.each([
+    { ...identity, status: "legacy_unresolved" },
+    { status: "legacy_unresolved", task_id: INTENT },
     { ...identity, status: "queued", task_id: INTENT },
     { ...identity, status: "running" },
     { ...identity, status: "retrying", task_id: INTENT, error_code: "system.unknown" },

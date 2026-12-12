@@ -5,6 +5,7 @@
 # Node / pnpm 本地依赖目录
 node_modules/
 apps/**/.next/
+/.vitest/next-apps/
 /apps/web/next-env.d.ts
 
 # TS 源码目录里的编译产物（packages/*/src 是纯 TypeScript，运行时直接走 .ts；

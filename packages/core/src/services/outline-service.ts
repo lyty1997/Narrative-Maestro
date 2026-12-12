@@ -122,23 +122,30 @@ function outlineNotFound(outlineId: OutlineId): DomainError {
   return new DomainError("outline.not_found", { params: { outline_id: outlineId } });
 }
 
-// 同级排号由项目行（根）或父节点行（子）串行化，所有入口均先锁项目再锁父节点。
+// 同级排号由项目行（根）或父节点行（子）串行化，所有入口均先锁项目再锁节点。
 async function lockSiblingGroup(
   tx: TenantDb,
   projectId: ProjectId,
   parentId: OutlineId | null,
   missingProject: () => DomainError,
-  missingParent: (id: OutlineId) => DomainError
+  missingNode: (id: OutlineId) => DomainError,
+  reorderingId?: OutlineId
 ): Promise<ProjectRecord> {
   const project = await tx.projects.lockActiveProjectById(projectId, parentId === null ? "update" : "share");
   if (project === null) throw missingProject();
   if (parentId !== null) {
+    // 与 Rule 引用校验一样按 UUID 升序取节点锁。同毫秒创建的子节点可能排在父节点之前，
+    // 此时须提前取得本会由 UPDATE 获取的子锁，避免与同时引用父子的 Rule 互等。
+    if (reorderingId !== undefined && reorderingId < parentId.toLowerCase()) {
+      const target = await tx.outlines.lockActiveById(reorderingId);
+      if (target === null) throw missingNode(reorderingId);
+    }
     const parent = await tx.outlines.lockActiveById(parentId);
     if (
       parent?.projectId.toLowerCase() !== project.id.toLowerCase() ||
       parent.tenantId.toLowerCase() !== project.tenantId.toLowerCase()
     )
-      throw missingParent(parentId);
+      throw missingNode(parentId);
   }
   return project;
 }
@@ -308,7 +315,14 @@ export function createOutlineService(deps: {
         // initial 只用来定位不可变的 project/parent；等待期间 revision 和 orderIndex 都可能变化。
         const project =
           intent.orderIndex !== undefined
-            ? await lockSiblingGroup(tx, initial.projectId, initial.parentId, notFound, notFound)
+            ? await lockSiblingGroup(
+                tx,
+                initial.projectId,
+                initial.parentId,
+                notFound,
+                notFound,
+                intent.outlineId
+              )
             : await tx.projects.lockActiveProjectById(initial.projectId, "share");
         if (project === null) throw notFound();
         const current = await tx.outlines.findActiveById(intent.outlineId);

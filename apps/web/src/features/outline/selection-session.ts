@@ -27,6 +27,8 @@ import {
   type OutlinePatchState
 } from "./patch-controller.ts";
 import { cachedOutlineTree, findOutlineTreeNode } from "./tree-refresh.ts";
+import { equalOutlineJson } from "./operation-utils.ts";
+import { outlineNodeFields } from "./patch-draft.ts";
 
 export interface OutlineSelectionSnapshot {
   readonly patchController: OutlinePatchController;
@@ -46,7 +48,9 @@ export interface OutlineSelectionSession {
   readonly nodeId: string;
   readonly getSnapshot: () => OutlineSelectionSnapshot;
   readonly subscribe: (listener: () => void) => () => void;
+  readonly isClean: () => boolean;
   readonly canEvict: () => boolean;
+  readonly syncSelection: () => void;
   readonly reloadAuthoritative: () => void;
   readonly syncNode: (node: OutlineTreeNodeResource, freshlyRead?: boolean) => void;
   readonly dispose: () => void;
@@ -58,8 +62,9 @@ export interface OutlineSelectionDependencies {
 }
 
 export function createOutlineSelectionSession(
-  initial: OutlineTreeNodeResource,
+  initial: OutlineTreeNodeResource | OutlineNodeResource,
   client: QueryClient,
+  isSelected: () => boolean,
   dependencies: OutlineSelectionDependencies = {}
 ): OutlineSelectionSession {
   const projectId = initial.project_id;
@@ -69,6 +74,10 @@ export function createOutlineSelectionSession(
   if (initialState.kind !== "editing") throw new Error("新建大纲编辑控制器状态非法");
   let conflict = createOutlineConflictController(initialState.base);
   let deletion = createOutlineDeleteController(projectId, nodeId, client, dependencies.deletion);
+  const restored = deletion.getSnapshot();
+  if (restored.kind === "settlement_pending" || restored.kind === "succeeded") {
+    patch.setForm(restored.operation.form);
+  }
   let generation = 0;
   let ownerVersion = 0;
   let error: unknown = null;
@@ -108,13 +117,20 @@ export function createOutlineSelectionSession(
     return undefined;
   }
   function canPatch(): boolean {
-    return canPatchRead() && nodePresent() && !newerEditableNode();
+    if (!isSelected() || !canPatchRead()) return false;
+    const active = currentTreeNode();
+    if (!active) return false;
+    const current = patch.getSnapshot();
+    // 写入口也核对当下的树，覆盖缓存成功通知中、会话尚未收到通知就触发旧按钮的情形。
+    if (current.kind === "outcome_unknown")
+      return current.current !== null && equalOutlineJson(outlineNodeFields(active), current.attempt.base);
+    return current.kind !== "editing" || active.revision <= current.base.revision;
   }
   function canDeleteRead(): boolean {
     return ownsSession() && conflictEditable() && patch.getSnapshot().kind === "editing";
   }
   function canDelete(): boolean {
-    return canDeleteRead() && nodePresent() && !newerEditableNode();
+    return isSelected() && canDeleteRead() && nodePresent() && !newerEditableNode();
   }
   function wrapConflict(owner: OutlineConflictController): OutlineConflictController {
     const owns = (): boolean => !disposed && conflict === owner && !isRetiredSessionQueryClient(client);
@@ -131,7 +147,7 @@ export function createOutlineSelectionSession(
         if (owns()) owner.open();
       },
       loadCurrent: (operationGeneration, version) => {
-        if (owns() && nodePresent()) owner.loadCurrent(operationGeneration, version);
+        if (owns() && isSelected() && nodePresent()) owner.loadCurrent(operationGeneration, version);
       },
       dispose: () => undefined
     };
@@ -218,7 +234,7 @@ export function createOutlineSelectionSession(
     });
   }
   function replaceMutations(node: OutlineNodeResource, nextGeneration: number): void {
-    let nextPatch: OutlinePatchController | undefined;
+    let nextPatch: typeof patch | undefined;
     let nextDelete: OutlineDeleteController | undefined;
     try {
       nextPatch = createOutlinePatchController(projectId, node, client, dependencies.patch);
@@ -254,7 +270,7 @@ export function createOutlineSelectionSession(
     });
   }
   function resetToNode(node: OutlineTreeNodeResource): void {
-    let nextPatch: OutlinePatchController | undefined;
+    let nextPatch: typeof patch | undefined;
     let nextDelete: OutlineDeleteController | undefined;
     let nextConflict: OutlineConflictController | undefined;
     try {
@@ -289,7 +305,7 @@ export function createOutlineSelectionSession(
     bindConflict();
     publish();
   }
-  function canEvict(): boolean {
+  function isClean(): boolean {
     const currentPatch = patch.getSnapshot();
     const currentDelete = deletion.getSnapshot();
     const currentConflict = conflict.getSnapshot();
@@ -313,7 +329,21 @@ export function createOutlineSelectionSession(
   const treeKey = qk.outlineTree(projectId);
   const stopTree = client.getQueryCache().subscribe((event) => {
     const key = event.query.queryKey as readonly unknown[];
-    if (key.length === treeKey.length && key.every((value, index) => value === treeKey[index])) publish();
+    if (key.length !== treeKey.length || !key.every((value, index) => value === treeKey[index])) return;
+    if (
+      patch.getSnapshot().kind === "outcome_unknown" &&
+      event.type === "updated" &&
+      event.action.type === "success" &&
+      !event.action.manual
+    ) {
+      const tree = cachedOutlineTree(client, projectId);
+      // 只有本次 GET 提交的树能结算旧写入；手动写缓存、取消回滚和已被替换的结果均不算。
+      if (tree && tree === event.action.data && ownsSession()) {
+        patch.observeTreeNode(findOutlineTreeNode(tree, nodeId));
+        return;
+      }
+    }
+    publish();
   });
   return {
     nodeId,
@@ -325,17 +355,29 @@ export function createOutlineSelectionSession(
         listeners.delete(listener);
       };
     },
-    canEvict,
+    isClean,
+    canEvict() {
+      // 409 的 current 只替换表单，不能用仍旧落后的树重建这份干净的编辑基线。
+      const state = patch.getSnapshot();
+      return (
+        isClean() &&
+        (generation === 0 ||
+          (state.kind === "editing" && (currentTreeNode()?.revision ?? 0) >= state.base.revision))
+      );
+    },
+    syncSelection() {
+      if (!disposed) publish();
+    },
     reloadAuthoritative() {
       const active = newerEditableNode();
-      if (ownsSession() && active) resetToNode(active);
+      if (ownsSession() && isSelected() && active) resetToNode(active);
     },
     syncNode(node, freshlyRead = false) {
       const activeNode = currentTreeNode();
       if (!ownsSession() || node.id !== nodeId || node.project_id !== projectId || activeNode === undefined)
         return;
       const current = patch.getSnapshot();
-      if (newerEditableNode() && canEvict()) {
+      if (newerEditableNode() && isClean()) {
         resetToNode(activeNode);
         return;
       }

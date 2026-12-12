@@ -8,6 +8,25 @@
 
 import { performance } from "node:perf_hooks";
 
+/** @param {string | undefined} value @param {string} fallback */
+function localUrl(value, fallback) {
+  const url = new URL(value ?? fallback);
+  if (
+    url.protocol !== "http:" ||
+    url.hostname !== "127.0.0.1" ||
+    url.username ||
+    url.password ||
+    url.pathname !== "/" ||
+    url.search ||
+    url.hash
+  ) {
+    throw new Error("运行时检查地址必须是本机 HTTP 根地址");
+  }
+  return url.origin;
+}
+const apiUrl = localUrl(process.env["NM_RUNTIME_API_URL"], "http://127.0.0.1:3002");
+const webUrl = localUrl(process.env["NM_RUNTIME_WEB_URL"], "http://127.0.0.1:3000");
+
 /**
  * @typedef {Readonly<{
  *   name: string;
@@ -34,36 +53,36 @@ const PROFILES = {
     checks: [
       {
         name: "api-healthz",
-        url: "http://127.0.0.1:3002/healthz",
+        url: `${apiUrl}/healthz`,
         requests: 12,
         concurrency: 3,
         p95Ms: 1_000
       },
-      { name: "web-home", url: "http://127.0.0.1:3000", requests: 8, concurrency: 2, p95Ms: 2_500 }
+      { name: "web-home", url: webUrl, requests: 8, concurrency: 2, p95Ms: 2_500 }
     ]
   },
   stability: {
     checks: [
       {
         name: "api-healthz",
-        url: "http://127.0.0.1:3002/healthz",
+        url: `${apiUrl}/healthz`,
         requests: 180,
         concurrency: 6,
         p95Ms: 1_000
       },
-      { name: "web-home", url: "http://127.0.0.1:3000", requests: 60, concurrency: 3, p95Ms: 3_500 }
+      { name: "web-home", url: webUrl, requests: 60, concurrency: 3, p95Ms: 3_500 }
     ]
   },
   load: {
     checks: [
       {
         name: "api-healthz",
-        url: "http://127.0.0.1:3002/healthz",
+        url: `${apiUrl}/healthz`,
         requests: 500,
         concurrency: 25,
         p95Ms: 1_000
       },
-      { name: "web-home", url: "http://127.0.0.1:3000", requests: 120, concurrency: 6, p95Ms: 4_000 }
+      { name: "web-home", url: webUrl, requests: 120, concurrency: 6, p95Ms: 4_000 }
     ]
   }
 };

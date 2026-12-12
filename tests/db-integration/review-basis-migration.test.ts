@@ -30,6 +30,7 @@ async function runGuard(
   mode:
     | "valid"
     | "missing"
+    | "missing_invalid_revision"
     | "invalid_basis"
     | "later_invalid"
     | "empty_origin"
@@ -76,9 +77,10 @@ async function runGuard(
       kind text, kind_version integer, actor_type text, actor_id uuid, entity_ref jsonb,
       payload jsonb, cause_event_id uuid, git_ref text
     ) on commit drop`;
-    await sql`insert into chapters values (${chapterId}, ${tenantId}, ${projectId}, 'REVIEWING', null, 3, 'abcdef123')`;
+    await sql`insert into chapters values (${chapterId}, ${tenantId}, ${projectId}, 'REVIEWING', null,
+      ${mode === "missing_invalid_revision" ? 0 : 3}, 'abcdef123')`;
     await sql`insert into tenant_members values (${tenantId}, ${userId})`;
-    if (mode !== "missing") {
+    if (mode !== "missing" && mode !== "missing_invalid_revision") {
       const stream = `chapter:${chapterId}`;
       const entity = JSON.stringify({ kind: "chapter", id: chapterId });
       const source =
@@ -224,8 +226,11 @@ describe("0014 REVIEWING 迁移防线", () => {
   ] as const)("%s 合法的最新冻结请求允许迁移", async (mode) => {
     await expect(runGuard(mode)).resolves.toBeUndefined();
   });
+  it("旧版没有自动请求的在审章节允许预检，留待 0019 标记", async () => {
+    await expect(runGuard("missing")).resolves.toBeUndefined();
+  });
   it.each([
-    "missing",
+    "missing_invalid_revision",
     "invalid_basis",
     "later_invalid",
     "empty_origin",

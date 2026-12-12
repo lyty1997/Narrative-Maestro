@@ -12,7 +12,7 @@ import {
 import type { QueryClient } from "@tanstack/react-query";
 
 import { ApiClientContractError, ApiError, type RequestContext } from "../../api/client.ts";
-import { equalOperationJson, waitForOperation } from "../../api/operation-utils.ts";
+import { equalOperationJson, waitForOperation, waitForWriteOperation } from "../../api/operation-utils.ts";
 import { invalidateRuleLists } from "../../api/query-cache.ts";
 import {
   isRetiredSessionQueryClient,
@@ -275,18 +275,17 @@ export function createRulePatchController(
       let updated: RuleResource;
       try {
         updated = checked(
-          await waitForOperation(
-            Promise.resolve().then(() => {
-              assertActive();
-              return execute(
+          await waitForWriteOperation(
+            (signal, assertWriteActive) =>
+              execute(
                 projectId,
                 attempt.ruleId,
                 attempt.body,
-                { traceId: attempt.traceId, signal: abort.signal },
-                assertActive
-              );
-            }),
-            abort.signal
+                { traceId: attempt.traceId, signal },
+                assertWriteActive
+              ),
+            abort.signal,
+            assertActive
           )
         );
         const expectedRevision = attempt.base.revision + (Object.keys(attempt.body).length > 1 ? 1 : 0);

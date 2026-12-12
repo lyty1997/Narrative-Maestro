@@ -35,7 +35,7 @@ import { ContentSafetyDomainError, DomainError } from "../errors.ts";
 import type { ChapterVersionSource } from "../repositories/chapter-version-repository.ts";
 import { RepositoryConflictError } from "../repositories/pg/errors.ts";
 import { chapterWriteInvariant, type ChapterConflictCurrentMapper } from "./chapter-conflict.ts";
-import { appendAutoReviewRequest } from "./auto-review-trigger.ts";
+import { appendAutoReviewRequest, reviewSubmissionStream } from "./auto-review-trigger.ts";
 import type { AutoReviewWakeSink } from "./auto-review-trigger.ts";
 import { ChapterReviewResubmittedV1Schema } from "../domain/auto-review-events.ts";
 import type { ChapterReviewOperationContext } from "./chapter-review-basis.ts";
@@ -239,7 +239,12 @@ export interface VersionWritePlan<E extends VersionEffect> {
   // tx2 step2 insertVersion 的 source。
   readonly versionSource: ChapterVersionSource;
   // tx2 step3 append 事件（kind + payload 差异）。闭包内自带 ctx/command/opts/requestContext。
-  readonly appendEvent: (tx: TenantDb, effect: E, chapterId: ChapterId) => Promise<EventStoreRecord>;
+  readonly appendEvent: (
+    tx: TenantDb,
+    effect: E,
+    chapterId: ChapterId,
+    streamId?: string
+  ) => Promise<EventStoreRecord>;
 }
 
 // publish/revert 共享的 tx2 原子写骨架（#41）：短路 → 写 git_ref → insertVersion → 事件 → submit_for_review，
@@ -262,7 +267,7 @@ export function buildVersionTx2Handler<E extends VersionEffect>(
   }
 ): (tx: TenantDb, effect: E) => Promise<ChapterPublishResult> {
   const { versionId, chapterId, commitMessage, submitForReview, plan } = params;
-  const requestReview = async (tx: TenantDb, chapter: ChapterRecord, effect: E, causeEventId: UUIDv7) => {
+  const requestReview = async (tx: TenantDb, chapter: ChapterRecord, effect: E, cause: EventStoreRecord) => {
     if (!submitForReview) return chapter;
     if (effect.reviewBasis === null || chapter.gitRef !== effect.sha)
       throw chapterWriteInvariant("提交审核缺少匹配的冻结基线或章节版本");
@@ -272,7 +277,8 @@ export function buildVersionTx2Handler<E extends VersionEffect>(
       requestContext,
       chapter,
       submitForReview,
-      projectId: effect.projectId
+      projectId: effect.projectId,
+      streamId: cause.streamId
     });
     const request = await appendAutoReviewRequest({
       tx,
@@ -281,7 +287,7 @@ export function buildVersionTx2Handler<E extends VersionEffect>(
       chapter: finalChapter,
       source: params.source,
       basis: effect.reviewBasis,
-      causeEventId
+      cause
     });
     params.onRequest(request.eventId);
     return finalChapter;
@@ -311,6 +317,7 @@ export function buildVersionTx2Handler<E extends VersionEffect>(
             tenantId: ctx.tenantId,
             projectId: effect.projectId,
             kind: "chapter.review_resubmitted",
+            streamId: await reviewSubmissionStream(tx, chapter),
             kindVersion: 1,
             actorType: "user",
             actorId: ctx.userId,
@@ -319,7 +326,7 @@ export function buildVersionTx2Handler<E extends VersionEffect>(
             payload,
             traceId: requestContext.traceId
           });
-          finalChapter = await requestReview(tx, chapter, effect, cause.eventId);
+          finalChapter = await requestReview(tx, chapter, effect, cause);
         }
         return { chapter: finalChapter, version: existing, commitMessage };
       }
@@ -354,9 +361,10 @@ export function buildVersionTx2Handler<E extends VersionEffect>(
       throw err;
     }
     // step3 append 事件（与业务行同事务原子，§7.2）。
-    const cause = await plan.appendEvent(tx, effect, updated.id);
+    const streamId = submitForReview ? await reviewSubmissionStream(tx, updated) : undefined;
+    const cause = await plan.appendEvent(tx, effect, updated.id, streamId);
     // step4 submit_for_review 迁移（与短路分支共用 helper）。
-    const finalChapter = await requestReview(tx, updated, effect, cause.eventId);
+    const finalChapter = await requestReview(tx, updated, effect, cause);
     return { chapter: finalChapter, version, commitMessage };
   };
 }

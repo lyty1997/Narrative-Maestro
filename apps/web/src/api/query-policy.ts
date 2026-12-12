@@ -8,6 +8,8 @@ import {
   notifyManager,
   QueryClient,
   type CancelOptions,
+  type InvalidateOptions,
+  type InvalidateQueryFilters,
   type QueryFilters,
   type QueryKey
 } from "@tanstack/react-query";
@@ -124,6 +126,22 @@ function currentQueryClientRuntime(): QueryClientRuntime {
 }
 
 class AppQueryClient extends QueryClient {
+  private readonly invalidationGenerations = new WeakMap<object, number>();
+
+  invalidationGeneration(query: object): number {
+    return this.invalidationGenerations.get(query) ?? 0;
+  }
+
+  override invalidateQueries<TKey extends QueryKey = QueryKey>(
+    filters?: InvalidateQueryFilters<TKey>,
+    options?: InvalidateOptions
+  ): Promise<void> {
+    // Query 在读取失败时也会设 isInvalidated；即使该标记已为 true，仍须记录显式失效。
+    for (const query of this.getQueryCache().findAll(filters))
+      this.invalidationGenerations.set(query, this.invalidationGeneration(query) + 1);
+    return super.invalidateQueries(filters, options);
+  }
+
   override async cancelQueries<TKey extends QueryKey = QueryKey>(
     filters?: QueryFilters<TKey>,
     options?: CancelOptions
@@ -135,6 +153,10 @@ class AppQueryClient extends QueryClient {
     );
     await Promise.allSettled(cancellations);
   }
+}
+
+export function queryInvalidationGeneration(client: QueryClient, query: object): number | undefined {
+  return client instanceof AppQueryClient ? client.invalidationGeneration(query) : undefined;
 }
 
 export function createAppQueryClient(runtime = currentQueryClientRuntime()): QueryClient {

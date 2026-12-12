@@ -98,6 +98,36 @@ it("超时取消实际 HTTP 读取，重试替代挂起的 GET", async () => {
   }
 });
 
+it("无活跃观察者时取消重读，不能把回滚的旧树当作已提交的刷新", async () => {
+  const client = createAppQueryClient("server");
+  const queryKey = qk.outlineTree(PROJECT);
+  const tree = { project_id: PROJECT, nodes: [] };
+  client.setQueryData(queryKey, tree);
+  let finish!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => {
+    finish = resolve;
+  });
+  const read = vi.fn(() => pending);
+  vi.stubGlobal("fetch", read);
+  try {
+    const result = readFreshOutlineTree(client, PROJECT, new AbortController().signal);
+    await vi.waitFor(() => {
+      expect(read).toHaveBeenCalledOnce();
+    });
+    const rejected = expect(result).rejects.toBeInstanceOf(Error);
+    await client.cancelQueries({ queryKey, exact: true });
+    await rejected;
+    expect(client.getQueryState(queryKey)).toMatchObject({
+      data: tree,
+      isInvalidated: true,
+      fetchStatus: "idle"
+    });
+  } finally {
+    finish(new Response(null, { status: 503 }));
+    client.clear();
+  }
+});
+
 it("无活跃观察者时 PATCH 成功后仍读取最新树", async () => {
   const current = resource("新标题", 2);
   const tree = { project_id: PROJECT, nodes: [{ ...current, children: [] }] };

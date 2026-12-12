@@ -8,7 +8,7 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import {
   createServer,
   type IncomingHttpHeaders,
@@ -35,6 +35,7 @@ import {
 import { LoginScreen } from "../../apps/web/src/features/auth/components.tsx";
 import { AuthSessionProvider } from "../../apps/web/src/features/auth/provider.tsx";
 import { WorkspaceShell } from "../../apps/web/src/features/workspace/workspace-shell.tsx";
+import { nextOriginFromLogs, prepareTestWebApp, testWebAppParent } from "../../scripts/lib/next-options.mjs";
 
 const navigation = vi.hoisted(() => {
   const state: {
@@ -98,12 +99,10 @@ interface FixtureState {
 
 interface RunningNext {
   readonly child: ChildProcess;
-  readonly distDirectory: string;
+  readonly appDirectory: string;
   readonly logs: { value: string };
   readonly origin: string;
 }
-
-let nextInstanceSequence = 0;
 
 function jsonEnvelope(data: unknown): string {
   return JSON.stringify({ data, meta: { request_id: REQUEST_ID, trace_id: TRACE_ID } });
@@ -526,13 +525,6 @@ function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function nextOriginFromLogs(logs: string): string | undefined {
-  const withoutAnsi = logs.replace(/\u001b\[[0-?]*[ -/]*[@-~]/gu, "");
-  const match = /Local:\s+https?:\/\/(?:127\.0\.0\.1|localhost):(\d+)/u.exec(withoutAnsi);
-  const port = match?.[1];
-  return port === undefined ? undefined : `http://127.0.0.1:${port}`;
-}
-
 async function probeNextReady(origin: string): Promise<boolean> {
   const response = await fetch(`${origin}/api/v1/ready-probe`, {
     signal: AbortSignal.timeout(NEXT_READY_PROBE_TIMEOUT_MS)
@@ -580,20 +572,25 @@ async function waitForNextReady(
 async function startNextDev(upstreamOrigin: string): Promise<RunningNext> {
   const webDirectory = resolve(process.cwd(), "apps/web");
   const nextCli = resolve(webDirectory, "node_modules/next/dist/bin/next");
-  nextInstanceSequence += 1;
-  const relativeDistDirectory = `.next/rewrite-tests/${String(process.pid)}-${String(nextInstanceSequence)}`;
-  const distDirectory = resolve(webDirectory, relativeDistDirectory);
+  const parent = testWebAppParent(process.cwd());
+  await mkdir(parent, { recursive: true });
+  const appDirectory = await mkdtemp(resolve(parent, "rewrite-"));
+  try {
+    await prepareTestWebApp(webDirectory, appDirectory);
+  } catch (error) {
+    await rm(appDirectory, { recursive: true });
+    throw error;
+  }
   const childEnvironment: NodeJS.ProcessEnv = {
     ...process.env,
     NODE_ENV: "development",
     WEB_API_PROXY_TARGET: upstreamOrigin,
-    NM_WEB_TEST_DIST_DIR: relativeDistDirectory,
     NEXT_TELEMETRY_DISABLED: "1",
     NO_PROXY: "127.0.0.1,localhost",
     no_proxy: "127.0.0.1,localhost"
   };
   const child = spawn(process.execPath, [nextCli, "dev", "--hostname", "127.0.0.1", "--port", "0"], {
-    cwd: webDirectory,
+    cwd: appDirectory,
     env: childEnvironment,
     shell: false,
     stdio: ["ignore", "pipe", "pipe"]
@@ -610,10 +607,10 @@ async function startNextDev(upstreamOrigin: string): Promise<RunningNext> {
   });
   try {
     const origin = await waitForNextReady(child, logs, () => childError);
-    return { child, distDirectory, logs, origin };
+    return { child, appDirectory, logs, origin };
   } catch (error: unknown) {
     try {
-      await stopNextProcessAndRemoveDist(child, distDirectory);
+      await stopNextProcessAndRemoveApp(child, appDirectory);
     } catch (cleanupError: unknown) {
       throw new AggregateError([error, cleanupError], "Next dev 启动失败且隔离资源清理失败");
     }
@@ -621,7 +618,7 @@ async function startNextDev(upstreamOrigin: string): Promise<RunningNext> {
   }
 }
 
-async function stopNextProcessAndRemoveDist(child: ChildProcess, distDirectory: string): Promise<void> {
+async function stopNextProcessAndRemoveApp(child: ChildProcess, appDirectory: string): Promise<void> {
   const failures: unknown[] = [];
   let stopped = false;
   try {
@@ -632,18 +629,18 @@ async function stopNextProcessAndRemoveDist(child: ChildProcess, distDirectory: 
   }
   if (stopped) {
     try {
-      await rm(distDirectory, { recursive: true, force: true });
+      await rm(appDirectory, { recursive: true });
     } catch (error: unknown) {
       failures.push(error);
     }
   }
   if (failures.length > 0) {
-    throw new AggregateError(failures, "Next dev 进程或隔离 distDir 清理失败");
+    throw new AggregateError(failures, "Next dev 进程或隔离应用目录清理失败");
   }
 }
 
 async function stopRunningNext(next: RunningNext): Promise<void> {
-  await stopNextProcessAndRemoveDist(next.child, next.distDirectory);
+  await stopNextProcessAndRemoveApp(next.child, next.appDirectory);
 }
 
 function waitForProcessClose(child: ChildProcess, timeoutMs: number): Promise<boolean> {

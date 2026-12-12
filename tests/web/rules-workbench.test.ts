@@ -7,7 +7,7 @@
  */
 import type { ProjectResource, RuleResource } from "@narrative-maestro/shared";
 import { readFileSync } from "node:fs";
-import { QueryObserver, QueryClientProvider, type InfiniteData } from "@tanstack/react-query";
+import { onlineManager, QueryObserver, QueryClientProvider, type InfiniteData } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -193,8 +193,7 @@ function backend(initial: RuleResource[] = []) {
     }
   };
 }
-function mount(id = PROJECT) {
-  const client = createAppQueryClient("browser");
+function mount(id = PROJECT, client = createAppQueryClient("browser")) {
   clients.add(client);
   const view = render(
     createElement(
@@ -243,8 +242,89 @@ afterEach(async () => {
 });
 
 describe("Rules 工作台", () => {
+  it("已缓存的损坏页可以重新读取，随后收到的 404 显示找不到项目", async () => {
+    const client = createAppQueryClient("browser");
+    const scope = { projectId: PROJECT, chapterNumber: null, volumeId: null };
+    client.setQueryData(qk.rules(PROJECT), {
+      pages: [{ scope, items: [rule(2), rule(1)], cursor: null, next_cursor: null }],
+      pageParams: [null]
+    });
+    const read = vi.fn(() => Promise.resolve(failure("project.not_found", 404)));
+    vi.stubGlobal("fetch", read);
+    mount(PROJECT, client);
+    await screen.findByText("规则加载失败");
+    fireEvent.click(screen.getByRole("button", { name: "重新读取" }));
+    await screen.findByText("找不到该项目");
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it("创建冲突后重试精确章节读取，保留表单并展示第一页以外的已有规则", async () => {
+    const api = backend(Array.from({ length: 21 }, (_, i) => rule(i + 1)));
+    const post = vi.fn(() => Promise.resolve(failure("rule.chapter_conflict", 409)));
+    const exactReads: string[] = [];
+    vi.stubGlobal("fetch", (input: string, init?: RequestInit) => {
+      if (init?.method === "POST" && input.endsWith("/rules")) return post();
+      if (new URL(input, "http://test").searchParams.get("chapter_number") === "21") {
+        exactReads.push(input);
+        if (exactReads.length === 1) return Promise.resolve(failure("system.unknown", 500));
+      }
+      return api.fetchMock(input, init);
+    });
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "新建规则" }));
+    const form = within(screen.getByRole("form", { name: "创建章节规则" }));
+    fireEvent.change(form.getByLabelText("章节号"), { target: { value: "21" } });
+    fireEvent.change(form.getByLabelText("本章细纲"), { target: { value: "未保存的细纲" } });
+    fireEvent.click(form.getByRole("button", { name: "创建规则" }));
+    await form.findByText(/已有规则读取失败/u);
+    fireEvent.click(form.getByRole("button", { name: "重新读取此章规则" }));
+    expect(await form.findByText(/此章节已有规则：第 21 章/u)).toHaveTextContent(VOLUME);
+    expect(form.getByLabelText("本章细纲")).toHaveValue("未保存的细纲");
+    expect(exactReads).toHaveLength(2);
+    expect(exactReads[1]).toBe(exactReads[0]);
+    expect(api.reads).toHaveLength(2); // 初次列表和成功的精确读取。
+    expect(post).toHaveBeenCalledOnce();
+  });
+
+  it("创建后的精确筛选离线暂停时保留待选择的规则，重连后按响应 ID 定位", async () => {
+    const api = backend();
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      const response = await api.fetchMock(url, init);
+      if (init?.method === "POST") onlineManager.setOnline(false);
+      return response;
+    });
+    const { client, view } = mount();
+    try {
+      const filters = within(await screen.findByRole("form", { name: "规则筛选" }));
+      fireEvent.change(filters.getByLabelText("章节号"), { target: { value: "4" } });
+      fireEvent.change(filters.getByLabelText("卷 ID"), { target: { value: VOLUME } });
+      fireEvent.click(filters.getByRole("button", { name: "应用筛选" }));
+      const key = qk.rules(PROJECT, { chapter_number: 4, volume_id: VOLUME });
+      await waitFor(() => {
+        expect(client.getQueryState(key)?.status).toBe("success");
+      });
+      fireEvent.click(screen.getByRole("button", { name: "创建规则" }));
+      const create = within(screen.getByRole("form", { name: "创建章节规则" }));
+      fireEvent.change(create.getByLabelText("章节号"), { target: { value: "4" } });
+      fireEvent.click(create.getByRole("button", { name: "创建规则" }));
+      await waitFor(() => {
+        expect(client.getQueryState(key)?.fetchStatus).toBe("paused");
+      });
+      expect(screen.queryByText(/权威列表没有返回/)).toBeNull();
+      act(() => {
+        onlineManager.setOnline(true);
+      });
+      await screen.findByRole("form", { name: "编辑章节规则" });
+      expect(api.writes).toHaveLength(1);
+    } finally {
+      view.unmount();
+      onlineManager.setOnline(true);
+    }
+  });
+
   it.each([
     ["project.not_found", 404, "找不到该项目"],
+    ["auth.dev_provider_disabled", 403, "规则加载失败"],
     ["request.invalid_cursor", 400, "列表状态已失效，请刷新"]
   ] as const)("后续页 %s 停止使用旧数据和游标", async (code, status, title) => {
     const api = backend(Array.from({ length: 21 }, (_, index) => rule(index + 1)));
@@ -272,12 +352,84 @@ describe("Rules 工作台", () => {
       }
       return api.fetchMock(input, init);
     });
-    mount();
+    const { client } = mount();
+    fireEvent.click(await screen.findByRole("button", { name: /第 1 章/u }));
+    const firstEdit = within(screen.getByRole("form", { name: "编辑章节规则" }));
+    fireEvent.change(firstEdit.getByLabelText("本章细纲"), { target: { value: "未保存草稿" } });
     fireEvent.click(await screen.findByRole("button", { name: "加载更多" }));
     expect(await screen.findByText("加载更多规则失败，请重试。")).toBeInTheDocument();
+    expect(client.getQueryState(qk.rules(PROJECT))).toMatchObject({
+      status: "error",
+      fetchStatus: "idle",
+      isInvalidated: true,
+      fetchMeta: { fetchMore: { direction: "forward" } }
+    });
     expect(screen.getByRole("button", { name: /第 1 章/u })).toBeInTheDocument();
+    expect(within(screen.getByRole("form", { name: "编辑章节规则" })).getByLabelText("本章细纲")).toHaveValue(
+      "未保存草稿"
+    );
+    fireEvent.click(screen.getByRole("button", { name: /第 2 章/u }));
+    const secondEdit = within(screen.getByRole("form", { name: "编辑章节规则" }));
+    fireEvent.change(secondEdit.getByLabelText("本章细纲"), { target: { value: "分页失败后仍可保存" } });
+    fireEvent.click(secondEdit.getByRole("button", { name: "保存" }));
+    await waitFor(() => {
+      expect(api.getRows()[1]?.detailed_outline).toBe("分页失败后仍可保存");
+    });
     fireEvent.click(screen.getByRole("button", { name: "加载更多" }));
     expect(await screen.findByRole("button", { name: /第 21 章/u })).toBeInTheDocument();
+  });
+
+  it("分页失败后若列表被显式失效，同一事件内旧表单不能写入", async () => {
+    const api = backend(Array.from({ length: 21 }, (_, index) => rule(index + 1)));
+    vi.stubGlobal("fetch", (input: string, init?: RequestInit) =>
+      input.includes("cursor=") ? Promise.resolve(failure("system.unknown", 500)) : api.fetchMock(input, init)
+    );
+    const { client } = mount();
+    fireEvent.click(await screen.findByRole("button", { name: /第 1 章/u }));
+    const edit = within(screen.getByRole("form", { name: "编辑章节规则" }));
+    fireEvent.change(edit.getByLabelText("本章细纲"), { target: { value: "需要重新读取" } });
+    fireEvent.click(screen.getByRole("button", { name: "加载更多" }));
+    await screen.findByText("加载更多规则失败，请重试。");
+    expect(edit.getByRole("button", { name: "保存" })).toBeEnabled();
+    await act(async () => {
+      const invalidation = client.invalidateQueries({
+        queryKey: qk.rules(PROJECT),
+        exact: true,
+        refetchType: "none"
+      });
+      fireEvent.click(edit.getByRole("button", { name: "保存" }));
+      await invalidation;
+    });
+    expect(api.writes).toHaveLength(0);
+  });
+
+  it("代理返回 HTML 502 时仍可使用此前校验的规则页", async () => {
+    const api = backend(Array.from({ length: 21 }, (_, index) => rule(index + 1)));
+    vi.stubGlobal("fetch", (input: string, init?: RequestInit) =>
+      input.includes("cursor=")
+        ? Promise.resolve(new Response("<h1>Bad Gateway</h1>", { status: 502 }))
+        : api.fetchMock(input, init)
+    );
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: /第 1 章/u }));
+    fireEvent.click(screen.getByRole("button", { name: "加载更多" }));
+    expect(await screen.findByText("加载更多规则失败，请重试。")).toBeInTheDocument();
+    expect(
+      within(screen.getByRole("form", { name: "编辑章节规则" })).getByRole("button", { name: "保存" })
+    ).toBeEnabled();
+  });
+
+  it.each([200, 401])("后续页 HTTP %s 返回 HTML 时不把旧规则当作权威数据", async (status) => {
+    const api = backend(Array.from({ length: 21 }, (_, index) => rule(index + 1)));
+    vi.stubGlobal("fetch", (input: string, init?: RequestInit) =>
+      input.includes("cursor=")
+        ? Promise.resolve(new Response("<h1>Invalid response</h1>", { status }))
+        : api.fetchMock(input, init)
+    );
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "加载更多" }));
+    expect(await screen.findByText("规则加载失败")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /第 1 章/u })).toBeNull();
   });
 
   it("当前列表先于另一活动筛选刷新完毕时，PATCH 成功自动恢复可编辑的最新版本", async () => {
@@ -447,7 +599,7 @@ describe("Rules 工作台", () => {
     const api = backend();
     api.failCreateRefresh();
     vi.stubGlobal("fetch", api.fetchMock);
-    mount();
+    const { client, view } = mount();
     fireEvent.click(await screen.findByRole("button", { name: "创建规则" }));
     const create = screen.getByRole("form", { name: "创建章节规则" });
     fireEvent.change(within(create).getByLabelText("章节号"), { target: { value: "4" } });
@@ -455,15 +607,18 @@ describe("Rules 工作台", () => {
     expect(await screen.findByText("规则加载失败")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "重新读取" }));
     expect(await screen.findByRole("form", { name: "编辑章节规则" })).toBeInTheDocument();
+    view.unmount();
+    mount(PROJECT, client);
+    await screen.findByRole("button", { name: /第 4 章/u });
     expect(screen.queryByText("规则已创建，但列表刷新失败。")).toBeNull();
     expect(api.writes.filter((write) => write.method === "POST")).toHaveLength(1);
   });
 
-  it("显式卷创建的未知结果继续确认复用原 key 和 body", async () => {
+  it("显式卷创建的未知结果在离页返回后继续确认仍复用原 key 和 body", async () => {
     const api = backend();
     api.failCreateResponse();
     vi.stubGlobal("fetch", api.fetchMock);
-    mount();
+    const { view, client } = mount();
     fireEvent.click(await screen.findByRole("button", { name: "创建规则" }));
     const create = screen.getByRole("form", { name: "创建章节规则" });
     fireEvent.change(within(create).getByLabelText("章节号"), { target: { value: "5" } });
@@ -471,13 +626,46 @@ describe("Rules 工作台", () => {
       target: { value: VOLUME_TWO }
     });
     fireEvent.click(within(create).getByRole("button", { name: "创建规则" }));
-    fireEvent.click(await within(create).findByRole("button", { name: "继续确认" }));
+    await within(create).findByRole("button", { name: "继续确认" });
+    view.unmount();
+    mount(PROJECT, client);
+    fireEvent.click(await screen.findByRole("button", { name: "继续确认" }));
     expect(await screen.findByRole("form", { name: "编辑章节规则" })).toBeInTheDocument();
     const attempts = api.writes.filter((write) => write.method === "POST");
     expect(attempts).toHaveLength(2);
     expect(attempts[0]).toEqual(attempts[1]);
     expect(attempts[0]?.body["volume_id"]).toBe(VOLUME_TWO);
     expect(api.getRows()).toHaveLength(1);
+  });
+
+  it.each(["继续确认", "重新读取此章规则"])("跨页恢复创建后%s，展示已有规则并保留草稿", async (action) => {
+    const api = backend([rule(1)]);
+    let posts = 0;
+    let exactReads = 0;
+    vi.stubGlobal("fetch", (input: string, init?: RequestInit) => {
+      if (input.endsWith("/rules") && init?.method === "POST") {
+        if (++posts === 1 && action === "继续确认") return Promise.reject(new TypeError("响应丢失"));
+        return Promise.resolve(failure("rule.chapter_conflict", 409));
+      }
+      if (input.includes("chapter_number=1") && ++exactReads === 1 && action === "重新读取此章规则")
+        return Promise.resolve(failure("system.unknown", 500));
+      return api.fetchMock(input, init);
+    });
+    const { view, client } = mount();
+    fireEvent.click(await screen.findByRole("button", { name: "新建规则" }));
+    const form = within(screen.getByRole("form", { name: "创建章节规则" }));
+    fireEvent.change(form.getByLabelText("章节号"), { target: { value: "1" } });
+    fireEvent.change(form.getByLabelText("本章细纲"), { target: { value: "作者草稿" } });
+    fireEvent.click(form.getByRole("button", { name: "创建规则" }));
+    await form.findByRole("button", { name: action });
+    view.unmount();
+    mount(PROJECT, client);
+    fireEvent.click(await screen.findByRole("button", { name: action }));
+    expect(await screen.findByText(/此章节已有规则：第 1 章/u)).toHaveTextContent(VOLUME);
+    expect(screen.getByLabelText("本章细纲")).toHaveValue("作者草稿");
+    expect(posts).toBe(action === "继续确认" ? 2 : 1);
+    fireEvent.click(screen.getByRole("button", { name: "收起" }));
+    expect(screen.queryByRole("form", { name: "创建章节规则" })).toBeNull();
   });
 
   it("从筛选清空选择时释放干净会话与订阅", async () => {
@@ -723,14 +911,14 @@ describe("Rules 工作台", () => {
     expect(api.writes).toHaveLength(0);
   });
 
-  it("409 冻结快照，明确加载只改变本地表单", async () => {
-    const api = backend([rule(1)]);
+  it("409 明确加载后切换规则保留 current，手工重做才写新版本", async () => {
+    const api = backend([rule(1), rule(2)]);
     vi.stubGlobal("fetch", api.fetchMock);
     mount();
     fireEvent.click(await screen.findByRole("button", { name: /第 1 章/u }));
     const edit = screen.getByRole("form", { name: "编辑章节规则" });
     fireEvent.change(within(edit).getByLabelText("本章细纲"), { target: { value: "我的修改" } });
-    api.setRows([{ ...rule(1), revision: 2, detailed_outline: "服务端版本" }]);
+    api.setRows([{ ...rule(1), revision: 2, detailed_outline: "服务端版本" }, rule(2)]);
     fireEvent.click(within(edit).getByRole("button", { name: "保存" }));
     expect(await screen.findByRole("dialog")).toBeInTheDocument();
     const dialog = screen.getByRole("dialog");
@@ -739,10 +927,90 @@ describe("Rules 工作台", () => {
     const writes = api.writes.length;
     fireEvent.click(screen.getByRole("button", { name: "加载服务端版本" }));
     expect(api.writes).toHaveLength(writes);
+    fireEvent.click(screen.getByRole("button", { name: /第 2 章/u }));
+    expect(screen.queryByText("有未完成操作")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /第 1 章/u }));
     expect(within(screen.getByRole("form", { name: "编辑章节规则" })).getByLabelText("本章细纲")).toHaveValue(
       "服务端版本"
     );
+    expect(api.writes).toHaveLength(writes);
+    fireEvent.change(screen.getByLabelText("本章细纲"), { target: { value: "手工重做" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => {
+      expect(api.writes.map((write) => write.body["revision"])).toEqual([1, 2]);
+    });
   });
+
+  it.each(["409", "列表刷新"])("跨筛选保留通过%s手工加载的版本，即使当前列表已追上", async (source) => {
+    const api = backend([rule(1), rule(2)]);
+    vi.stubGlobal("fetch", api.fetchMock);
+    const { client } = mount();
+    const apply = (chapter: string): void => {
+      const filters = within(screen.getByRole("form", { name: "规则筛选" }));
+      fireEvent.change(filters.getByLabelText("章节号"), { target: { value: chapter } });
+      fireEvent.click(filters.getByRole("button", { name: "应用筛选" }));
+    };
+    await screen.findByRole("button", { name: /第 2 章/u });
+    apply("1");
+    await screen.findByRole("button", { name: /第 1 章/u });
+    apply("");
+    fireEvent.click(await screen.findByRole("button", { name: /第 1 章/u }));
+    fireEvent.change(screen.getByLabelText("本章细纲"), { target: { value: "旧草稿" } });
+    api.setRows([{ ...rule(1), revision: 2, detailed_outline: "新基线" }, rule(2)]);
+    if (source === "409") {
+      fireEvent.click(screen.getByRole("button", { name: "保存" }));
+      fireEvent.click(await screen.findByRole("button", { name: "加载服务端版本" }));
+    }
+    fireEvent.click(screen.getByRole("button", { name: "重新读取" }));
+    await waitFor(() => {
+      expect(
+        client.getQueryData<InfiniteData<RuleListPage>>(qk.rules(PROJECT))?.pages[0]?.items[0]?.revision
+      ).toBe(2);
+    });
+    if (source === "列表刷新")
+      fireEvent.click(await screen.findByRole("button", { name: "放弃本地修改并加载当前列表版本" }));
+    await screen.findByDisplayValue("新基线");
+    fireEvent.click(screen.getByRole("button", { name: /第 2 章/u }));
+    expect(screen.queryByText("有未完成操作")).toBeNull();
+    apply("1");
+    fireEvent.click(await screen.findByRole("button", { name: /第 1 章/u }));
+    expect.soft(screen.getByLabelText("本章细纲")).toHaveValue("新基线");
+    expect(api.writes).toHaveLength(source === "409" ? 1 : 0);
+    fireEvent.change(screen.getByLabelText("本章细纲"), { target: { value: "手工重做" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => {
+      expect(api.writes.map((write) => write.body["revision"])).toEqual(source === "409" ? [1, 2] : [2]);
+    });
+  });
+
+  it.each([{ intents: [] }, { intents: [{ id: OTHER, kind: "suspense", summary: "另一条意图" }] }])(
+    "清空或替换已有意图必须确认，取消后保留输入且零写入 %j",
+    async ({ intents }) => {
+      const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+      const api = backend([
+        {
+          ...rule(1),
+          hook_design: {
+            author_intents: [{ id: REQUEST, kind: "suspense", summary: "原意图" }]
+          }
+        }
+      ]);
+      vi.stubGlobal("fetch", api.fetchMock);
+      mount();
+      fireEvent.click(await screen.findByRole("button", { name: /第 1 章/u }));
+      const hook = JSON.stringify({ author_intents: intents });
+      fireEvent.change(screen.getByLabelText("钩子设计 JSON"), { target: { value: hook } });
+      fireEvent.click(screen.getByRole("button", { name: "保存" }));
+      expect(confirm).toHaveBeenCalledWith(expect.stringContaining("移除 1 条"));
+      expect(api.writes).toHaveLength(0);
+      expect(screen.getByLabelText("钩子设计 JSON")).toHaveValue(hook);
+      fireEvent.click(screen.getByRole("button", { name: "保存" }));
+      await waitFor(() => {
+        expect(api.writes).toHaveLength(1);
+      });
+      expect(api.writes[0]?.body).toEqual({ revision: 1, hook_design: { author_intents: intents } });
+    }
+  );
 
   it.each(["目标", "他人的修改"])("PATCH 未知后列表先推进，仍可只读核对 %s", async (title) => {
     const api = backend([rule(1)]);

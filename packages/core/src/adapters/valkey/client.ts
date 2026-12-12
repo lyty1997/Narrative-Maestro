@@ -111,7 +111,11 @@ function positiveTimeout(value: number | undefined, fallback: number): number {
   return value;
 }
 
-function createNodeRedisDriver(config: Readonly<ValkeyConfig>): ValkeyDriver {
+/** 测试可读取该 driver 自己的 client ID，以免根据连接列表差集误断其他客户端。 */
+export function createNodeRedisDriver(
+  config: Readonly<ValkeyConfig>,
+  captureClientId?: (readId: () => Promise<number>, killId: (id: number) => Promise<unknown>) => void
+): ValkeyDriver {
   let hasReachedReady = false;
   const raw = createClient({
     url: config.url,
@@ -132,6 +136,13 @@ function createNodeRedisDriver(config: Readonly<ValkeyConfig>): ValkeyDriver {
   raw.on("ready", () => {
     hasReachedReady = true;
   });
+  captureClientId?.(
+    () => raw.withAbortSignal(AbortSignal.timeout(VALKEY_COMMAND_TIMEOUT_MS)).clientId(),
+    (id) =>
+      raw
+        .withAbortSignal(AbortSignal.timeout(VALKEY_COMMAND_TIMEOUT_MS))
+        .sendCommand(["CLIENT", "KILL", "ID", String(id)])
+  );
 
   return {
     get isOpen() {

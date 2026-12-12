@@ -16,7 +16,7 @@ import { AppState } from "../../ui/app-state.tsx";
 import { useWorkspaceProject } from "../workspace/project-context.tsx";
 import { RuleConflictView } from "./conflict-view.tsx";
 import {
-  createRuleCreateController,
+  acquireRuleCreateOwner,
   type RuleCreateController,
   type RuleCreateState
 } from "./create-controller.ts";
@@ -32,7 +32,8 @@ interface SessionEntry {
 }
 function useCreateOwner(
   projectId: string,
-  client: QueryClient
+  client: QueryClient,
+  setShowCreate: (open: boolean) => void
 ): { owner: RuleCreateController | null; state: RuleCreateState | null } {
   const [binding, setBinding] = React.useState<{
     projectId: string;
@@ -40,12 +41,13 @@ function useCreateOwner(
     owner: RuleCreateController;
   } | null>(null);
   React.useEffect(() => {
-    const owner = createRuleCreateController(projectId, client);
+    const { controller: owner, release } = acquireRuleCreateOwner(projectId, client);
+    // 精确章节重读中断时，交接的已经是带失败基线的编辑态。
+    const initial = owner.getSnapshot();
+    setShowCreate(initial.kind !== "editing" || initial.baseline !== null);
     setBinding({ projectId, client, owner });
-    return () => {
-      owner.dispose();
-    };
-  }, [projectId, client]);
+    return release;
+  }, [projectId, client, setShowCreate]);
   const owner = binding?.projectId === projectId && binding.client === client ? binding.owner : null;
   const subscribe = React.useCallback(
     (listener: () => void) => owner?.subscribe(listener) ?? (() => undefined),
@@ -169,7 +171,7 @@ function ProjectRulesWorkbench({ projectId }: Readonly<{ projectId: string }>): 
   const [recoveredCreate, setRecoveredCreate] = React.useState<string | null>(null);
   const [manualRefreshEpoch, setManualRefreshEpoch] = React.useState(0);
   const query = useRuleList(projectId, filters);
-  const create = useCreateOwner(projectId, client);
+  const create = useCreateOwner(projectId, client, setShowCreate);
   const entries = React.useRef(new Map<string, SessionEntry>()).current;
   const mounted = React.useRef(false);
   const selectedRef = React.useRef<string | null>(null);
@@ -178,7 +180,8 @@ function ProjectRulesWorkbench({ projectId }: Readonly<{ projectId: string }>): 
   const scopeVersion = React.useRef(0);
   const [, changed] = React.useReducer((value: number) => value + 1, 0);
   const authority = React.useRef<readonly Readonly<RuleResource>[]>([]);
-  authority.current = query.isSuccess && !query.isFetching && !query.isError ? query.rules : [];
+  authority.current =
+    (query.isSuccess || query.isFetchNextPageError) && query.fetchStatus === "idle" ? query.rules : [];
   const readAuthority = React.useRef(query.readCurrentRules);
   readAuthority.current = query.readCurrentRules;
 
@@ -249,15 +252,14 @@ function ProjectRulesWorkbench({ projectId }: Readonly<{ projectId: string }>): 
     [client, entries, projectId, evictPrevious]
   );
   React.useEffect(() => {
-    const freshlyRead =
-      manualRefreshEpoch !== handledRefresh.current && query.isSuccess && !query.isFetching && !query.isError;
+    const rows = query.readCurrentRules();
+    const freshlyRead = manualRefreshEpoch !== handledRefresh.current && rows !== undefined;
     for (const entry of entries.values()) entry.session.sync(freshlyRead);
     if (freshlyRead) handledRefresh.current = manualRefreshEpoch;
     if (
-      query.isSuccess &&
-      !query.isFetching &&
+      rows !== undefined &&
       selectedRef.current !== null &&
-      !query.rules.some((rule) => rule.id === selectedRef.current)
+      !rows.some((rule) => rule.id === selectedRef.current)
     ) {
       clearSelection();
     }
@@ -265,15 +267,15 @@ function ProjectRulesWorkbench({ projectId }: Readonly<{ projectId: string }>): 
     clearSelection,
     entries,
     manualRefreshEpoch,
-    query.isError,
-    query.isSuccess,
-    query.isFetching,
+    query.status,
+    query.fetchStatus,
+    query.readCurrentRules,
     query.rules
   ]);
   React.useEffect(() => {
     if (create.state?.kind !== "succeeded") return;
     const key = create.state.operation.identity.idempotencyKey;
-    if (create.state.refreshError !== null && recoveredCreate !== key) return;
+    if (create.state.refreshError !== null) return;
     if (handledCreate.current === key) return;
     handledCreate.current = key;
     const rule = create.state.rule;
@@ -284,18 +286,18 @@ function ProjectRulesWorkbench({ projectId }: Readonly<{ projectId: string }>): 
     setVolumeInput(rule.volume_id);
     setFilters({ chapter_number: rule.chapter_number, volume_id: rule.volume_id });
     setPendingCreate({ id: rule.id, chapter: rule.chapter_number, volume: rule.volume_id });
-  }, [clearSelection, create.state, recoveredCreate]);
+  }, [clearSelection, create.state]);
   React.useEffect(() => {
     if (
       pendingCreate === null ||
-      !query.isSuccess ||
-      query.isFetching ||
-      query.isError ||
       filters.chapter_number !== pendingCreate.chapter ||
       filters.volume_id !== pendingCreate.volume
     )
       return;
-    const rule = query.rules.find((candidate) => candidate.id === pendingCreate.id);
+    // 旧空页在离线暂停时仍可呈现 success。只有当前筛选已提交的权威读取能结算待选择的 ID。
+    const rows = query.readCurrentRules();
+    if (!rows) return;
+    const rule = rows.find((candidate) => candidate.id === pendingCreate.id);
     if (rule === undefined) setSelectionError(new Error("创建成功但权威列表没有返回该规则"));
     else select(rule.id);
     setPendingCreate(null);
@@ -303,9 +305,9 @@ function ProjectRulesWorkbench({ projectId }: Readonly<{ projectId: string }>): 
     filters.chapter_number,
     filters.volume_id,
     pendingCreate,
-    query.isError,
-    query.isFetching,
-    query.isSuccess,
+    query.status,
+    query.fetchStatus,
+    query.readCurrentRules,
     query.rules,
     select
   ]);
@@ -335,18 +337,19 @@ function ProjectRulesWorkbench({ projectId }: Readonly<{ projectId: string }>): 
   const refresh = (): void => {
     setRefreshError(null);
     const scope = scopeVersion.current;
-    const operationKey =
-      create.state !== null && create.state.kind !== "editing"
-        ? create.state.operation.identity.idempotencyKey
-        : null;
+    const operation = create.state?.kind === "succeeded" ? create.state.operation : null;
     void query
       .refetch()
       .then((result) => {
         if (!mounted.current || scope !== scopeVersion.current) return;
         if (result.isError) setRefreshError(result.error);
+        else if (!query.readCurrentRules()) setRefreshError(new Error("规则列表尚未完成权威读取"));
         else {
           setManualRefreshEpoch((epoch) => epoch + 1);
-          if (operationKey !== null) setRecoveredCreate(operationKey);
+          if (operation) {
+            create.owner?.confirmRefresh(operation);
+            setRecoveredCreate(operation.identity.idempotencyKey);
+          }
         }
       })
       .catch((failure: unknown) => {
@@ -415,7 +418,7 @@ function ProjectRulesWorkbench({ projectId }: Readonly<{ projectId: string }>): 
   const selected = selectedId === null ? undefined : authority.current.find((rule) => rule.id === selectedId);
   const selectedEntry = selectedId === null ? undefined : entries.get(selectedId);
   const retained = [...entries.entries()].filter(
-    ([id, entry]) => (id !== selectedId || selected === undefined) && !entry.session.canEvict()
+    ([id, entry]) => (id !== selectedId || selected === undefined) && !entry.session.isClean()
   );
   return (
     <section className={styles["workbench"]} aria-label="规则工作台">
@@ -486,14 +489,14 @@ function ProjectRulesWorkbench({ projectId }: Readonly<{ projectId: string }>): 
                   <button
                     type="button"
                     aria-pressed={selectedId === rule.id}
-                    disabled={query.isFetching}
+                    disabled={query.fetchStatus !== "idle"}
                     onClick={() => {
                       select(rule.id);
                     }}
                   >
                     第 {rule.chapter_number} 章 · 卷 {rule.volume_id}
                   </button>
-                  {entries.get(rule.id)?.session.canEvict() === false ? <small>有未完成操作</small> : null}
+                  {entries.get(rule.id)?.session.isClean() === false ? <small>有未完成操作</small> : null}
                 </li>
               ))}
             </ul>
@@ -534,7 +537,6 @@ function ProjectRulesWorkbench({ projectId }: Readonly<{ projectId: string }>): 
             </button>
           </div>
           {create.state.kind === "succeeded" &&
-          create.state.refreshError !== null &&
           recoveredCreate === create.state.operation.identity.idempotencyKey ? (
             <p>规则已创建，权威列表已重新读取。</p>
           ) : (

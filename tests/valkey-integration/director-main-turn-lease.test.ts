@@ -44,12 +44,21 @@ beforeAll(async () => {
 
 afterEach(async () => {
   const leases = cleanup.splice(0);
-  await Promise.allSettled(leases.map(async (lease) => service.release(lease)));
+  const results = await Promise.allSettled(leases.map(async (lease) => service.release(lease)));
+  const failures = results.filter((result): result is PromiseRejectedResult => result.status === "rejected");
+  if (failures.length)
+    throw new AggregateError(
+      failures.map((failure): unknown => failure.reason),
+      "清理主对话租约失败"
+    );
 });
 
 afterAll(async () => {
-  await service.close();
-  await client.close();
+  try {
+    await service.close();
+  } finally {
+    await client.close();
+  }
 });
 
 describe("真实 Valkey：Director main turn lease", () => {

@@ -51,6 +51,11 @@ import { disposeDefaultAuthEpochCoordinator } from "../../apps/web/src/api/brows
 import { createOutlineTreeQueryOptions } from "../../apps/web/src/api/query-options.ts";
 import { createAppQueryClient } from "../../apps/web/src/api/query-policy.ts";
 import { fetchOutlineTree } from "../../apps/web/src/features/outline/api.ts";
+import {
+  rulePatchBodyFromForm,
+  rulePatchFormFromRule,
+  snapshotRule
+} from "../../apps/web/src/features/rules/patch-draft.ts";
 
 const TS = new Date("2026-06-14T00:00:00.000Z");
 const PROJECT_ID = "00000000-0000-7000-8000-000000000100";
@@ -494,6 +499,13 @@ describe("#198 深层 JSON 统一响应", () => {
     const list = await app.request(`/api/v1/projects/${PROJECT_ID}/rules`, { headers: readHeaders });
     expect(list.status).toBe(200);
     const listBody = (await list.json()) as { data: unknown[] };
+    const snapshot = snapshotRule(listBody.data[0]);
+    const original = rulePatchFormFromRule(snapshot);
+    expect(original.writing_constraints).toBe(`${'{"nested":'.repeat(5001)}7${"}".repeat(5001)}`);
+    expect(rulePatchBodyFromForm(snapshot, original, { ...original, detailed_outline: "只改细纲" })).toEqual({
+      revision: snapshot.revision,
+      detailed_outline: "只改细纲"
+    });
     const replay = await app.request(`/api/v1/projects/${PROJECT_ID}/rules`, {
       method: "POST",
       headers: writeHeaders(`rule.create:${PROJECT_ID}`),

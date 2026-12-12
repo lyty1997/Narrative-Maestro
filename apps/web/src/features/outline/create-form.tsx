@@ -20,9 +20,14 @@ import {
 export interface OutlineCreateFormProps {
   readonly controller: OutlineCreateController;
   readonly parents: readonly Pick<OutlineNodeResource, "id" | "title">[];
+  readonly treeReady?: boolean;
 }
 
-export function OutlineCreateFormView({ controller, parents }: OutlineCreateFormProps): React.ReactElement {
+export function OutlineCreateFormView({
+  controller,
+  parents,
+  treeReady = true
+}: OutlineCreateFormProps): React.ReactElement {
   const state = React.useSyncExternalStore(
     controller.subscribe,
     controller.getSnapshot,
@@ -63,7 +68,7 @@ export function OutlineCreateFormView({ controller, parents }: OutlineCreateForm
       noValidate
       onSubmit={(event) => {
         event.preventDefault();
-        if (editable && valid && parentAvailable) void controller.submit();
+        if (editable && valid && parentAvailable && treeReady) void controller.submit();
       }}
     >
       <fieldset disabled={!editable}>
@@ -136,6 +141,9 @@ export function OutlineCreateFormView({ controller, parents }: OutlineCreateForm
         />
       </fieldset>
       {errorMessage !== null ? <p role="alert">{errorMessage}</p> : null}
+      {state.kind === "editing" && state.refreshError != null ? (
+        <p role="alert">权威树刷新失败，请重新读取大纲。</p>
+      ) : null}
       {state.kind === "settlement_pending" ? (
         <>
           <p>尚未确认创建结果；继续确认会复用原操作身份和内容。</p>
@@ -149,7 +157,7 @@ export function OutlineCreateFormView({ controller, parents }: OutlineCreateForm
           </button>
         </>
       ) : (
-        <button type="submit" disabled={!editable || !valid || !parentAvailable}>
+        <button type="submit" disabled={!editable || !valid || !parentAvailable || !treeReady}>
           {state.kind === "submitting" ? "正在创建…" : state.kind === "succeeded" ? "已创建" : "创建节点"}
         </button>
       )}

@@ -20,9 +20,10 @@ import {
   isRetiredSessionQueryClient,
   subscribeSessionQueryClientRetirement
 } from "../../api/session-query-client.ts";
-import { equalOutlineJson, waitForOutlineOperation } from "./operation-utils.ts";
+import { equalOutlineJson, waitForOutlineOperation, waitForWriteOperation } from "./operation-utils.ts";
 import { OutlinePatchResponseError, submitOutlinePatch } from "./patch-api.ts";
 import {
+  outlineNodeFields,
   outlinePatchBodyFromForm,
   outlinePatchFormFromNode,
   snapshotOutlineNode,
@@ -57,7 +58,12 @@ export type OutlinePatchState =
       readError: unknown;
     }>
   | Readonly<{ kind: "conflict"; attempt: FrozenOutlinePatchAttempt; current: OutlineNodeResource }>
-  | Readonly<{ kind: "failed_closed"; attempt: FrozenOutlinePatchAttempt; error: unknown }>
+  | Readonly<{
+      kind: "failed_closed";
+      attempt: FrozenOutlinePatchAttempt;
+      error: unknown;
+      refreshError?: unknown;
+    }>
   | Readonly<{
       kind: "succeeded";
       attempt: FrozenOutlinePatchAttempt;
@@ -74,6 +80,10 @@ export interface OutlinePatchController {
   readonly checkAgain: () => Promise<OutlineNodeResource | undefined>;
   readonly retryAfterReview: () => Promise<OutlineNodeResource | undefined>;
   readonly dispose: () => void;
+}
+
+interface OutlinePatchOwner extends OutlinePatchController {
+  readonly observeTreeNode: (node: OutlineTreeNodeResource | undefined) => void;
 }
 
 export interface OutlinePatchDependencies {
@@ -115,9 +125,7 @@ async function readCurrentTreeNode(
   const tree = await readFreshOutlineTree(queryClient, projectId, signal);
   const found = findOutlineTreeNode(tree, outlineId);
   if (found === undefined) throw new OutlinePatchControllerError("权威树中不存在目标节点");
-  const node: Record<string, unknown> = { ...found };
-  delete node["children"];
-  return snapshotOutlineNode(node);
+  return outlineNodeFields(found);
 }
 
 function matchesPatch(current: OutlineNodeResource, attempt: FrozenOutlinePatchAttempt): boolean {
@@ -135,21 +143,32 @@ function unknownFailure(error: unknown): boolean {
   return !(error instanceof ApiClientContractError) || RESPONSE_FAILURES.has(error.reason);
 }
 
+function reconcileObservedNode(
+  attempt: FrozenOutlinePatchAttempt,
+  current: OutlineNodeResource,
+  cause: unknown
+): OutlinePatchState {
+  if (current.revision < attempt.base.revision)
+    throw new OutlinePatchControllerError("权威节点 revision 回退");
+  if (current.revision === attempt.base.revision) {
+    if (!equalOutlineJson(current, attempt.base))
+      throw new OutlinePatchControllerError("同 revision 的节点内容不一致");
+    return { kind: "outcome_unknown", attempt, current, error: cause, readError: null };
+  }
+  return matchesPatch(current, attempt)
+    ? { kind: "succeeded", attempt, node: current, evidence: "observed", refreshError: null }
+    : { kind: "conflict", attempt, current };
+}
+
 export function createOutlinePatchController(
   projectId: string,
   node: OutlineNodeResource | OutlineTreeNodeResource,
   queryClient: QueryClient,
   dependencies: OutlinePatchDependencies = {}
-): OutlinePatchController {
-  let base: OutlineNodeResource;
-  if ("children" in node) {
-    const selected = OutlineTreeNodeResourceSchema.parse(node);
-    const fields: Record<string, unknown> = { ...selected };
-    delete fields["children"];
-    base = snapshotOutlineNode(fields);
-  } else {
-    base = snapshotOutlineNode(node);
-  }
+): OutlinePatchOwner {
+  const base = snapshotOutlineNode(
+    "children" in node ? outlineNodeFields(OutlineTreeNodeResourceSchema.parse(node)) : node
+  );
   if (
     !UuidSchema.safeParse(projectId).success ||
     projectId !== projectId.toLowerCase() ||
@@ -184,6 +203,17 @@ export function createOutlinePatchController(
     if (retired || isRetiredSessionQueryClient(queryClient))
       throw new OutlinePatchControllerError("大纲 PATCH 控制器已退休");
   }
+  function checkedNode(value: unknown): OutlineNodeResource {
+    let result: OutlineNodeResource;
+    try {
+      result = snapshotOutlineNode(value);
+    } catch {
+      throw new OutlinePatchControllerError("对账节点结构非法");
+    }
+    if (result.id !== base.id || result.project_id !== projectId)
+      throw new OutlinePatchControllerError("对账节点身份不一致");
+    return result;
+  }
   function run(
     attempt: FrozenOutlinePatchAttempt,
     mode: "write" | "read",
@@ -211,17 +241,6 @@ export function createOutlinePatchController(
       active = null;
       publish(next);
     };
-    const checkedNode = (value: unknown): OutlineNodeResource => {
-      let result: OutlineNodeResource;
-      try {
-        result = snapshotOutlineNode(value);
-      } catch {
-        throw new OutlinePatchControllerError("对账节点结构非法");
-      }
-      if (result.id !== attempt.outlineId || result.project_id !== projectId)
-        throw new OutlinePatchControllerError("对账节点身份不一致");
-      return result;
-    };
     const readWithDeadline = async <T>(operation: (signal: AbortSignal) => Promise<T>): Promise<T> => {
       const deadline = new AbortController();
       const timer = setTimeout(() => {
@@ -238,11 +257,14 @@ export function createOutlinePatchController(
     };
     const reconcile = async (cause: unknown): Promise<OutlineNodeResource | undefined> => {
       if (!valid()) return undefined;
-      let current: OutlineNodeResource;
       try {
-        current = checkedNode(
+        const current = checkedNode(
           await readWithDeadline((signal) => readCurrent(queryClient, projectId, attempt.outlineId, signal))
         );
+        if (!valid()) return undefined;
+        const next = reconcileObservedNode(attempt, current, cause);
+        finish(next);
+        return next.kind === "succeeded" ? current : undefined;
       } catch (error: unknown) {
         if (valid())
           finish(
@@ -252,26 +274,6 @@ export function createOutlinePatchController(
           );
         return undefined;
       }
-      if (!valid()) return undefined;
-      if (current.revision < attempt.base.revision) {
-        finish({
-          kind: "failed_closed",
-          attempt,
-          error: new OutlinePatchControllerError("权威节点 revision 回退")
-        });
-      } else if (current.revision === attempt.base.revision) {
-        if (!equalOutlineJson(current, attempt.base)) {
-          finish({
-            kind: "failed_closed",
-            attempt,
-            error: new OutlinePatchControllerError("同 revision 的节点内容不一致")
-          });
-        } else finish({ kind: "outcome_unknown", attempt, current, error: cause, readError: null });
-      } else if (matchesPatch(current, attempt)) {
-        finish({ kind: "succeeded", attempt, node: current, evidence: "observed", refreshError: null });
-        return current;
-      } else finish({ kind: "conflict", attempt, current });
-      return undefined;
     };
     const task = async (): Promise<OutlineNodeResource | undefined> => {
       if (!valid()) return undefined;
@@ -279,18 +281,17 @@ export function createOutlinePatchController(
       let updated: OutlineNodeResource;
       try {
         updated = checkedNode(
-          await waitForOutlineOperation(
-            Promise.resolve().then(() => {
-              assertActive();
-              return execute(
+          await waitForWriteOperation(
+            (signal, assertWriteActive) =>
+              execute(
                 projectId,
                 attempt.outlineId,
                 attempt.body,
-                { traceId: attempt.traceId, signal: abort.signal },
-                assertActive
-              );
-            }),
-            abort.signal
+                { traceId: attempt.traceId, signal },
+                assertWriteActive
+              ),
+            abort.signal,
+            assertActive
           )
         );
         const expectedRevision = attempt.base.revision + (Object.keys(attempt.body).length > 1 ? 1 : 0);
@@ -304,6 +305,20 @@ export function createOutlinePatchController(
         }
       } catch (error: unknown) {
         if (!valid()) return undefined;
+        if (
+          error instanceof ApiError &&
+          error.httpStatus === 404 &&
+          error.errorCode === "outline.not_found"
+        ) {
+          const missing = { kind: "failed_closed", attempt, error } as const;
+          publish(missing);
+          try {
+            await readWithDeadline((signal) => refresh(queryClient, projectId, signal));
+          } catch (refreshError: unknown) {
+            if (valid()) finish({ ...missing, refreshError });
+          }
+          return undefined;
+        }
         if (error instanceof ApiError && error.errorCode === "outline.revision_conflict") {
           try {
             if (error.httpStatus !== 409) throw new OutlinePatchControllerError("冲突响应状态非法");
@@ -392,6 +407,18 @@ export function createOutlinePatchController(
   });
   return {
     getSnapshot: () => state,
+    observeTreeNode(node) {
+      if (retired || isRetiredSessionQueryClient(queryClient) || state.kind !== "outcome_unknown") return;
+      const { attempt, error } = state;
+      let next: OutlinePatchState;
+      try {
+        if (!node) throw new OutlinePatchControllerError("权威树中不存在目标节点");
+        next = reconcileObservedNode(attempt, checkedNode(outlineNodeFields(node)), error);
+      } catch (failure: unknown) {
+        next = { kind: "failed_closed", attempt, error: failure };
+      }
+      publish(next);
+    },
     subscribe(listener) {
       listeners.add(listener);
       return () => {

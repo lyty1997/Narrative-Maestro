@@ -25,6 +25,7 @@ import type {
 } from "../eventstore-repository.ts";
 import { requireRow, toEventStoreRecord } from "./mappers.ts";
 import { reconcileAutoReviewWorkset } from "./auto-review-workset.ts";
+import { eventRecordFields } from "./auto-review-event-fields.ts";
 
 export class PgEventStoreRepository implements EventStoreRepository {
   constructor(private readonly tx: DbTransaction) {}
@@ -58,7 +59,7 @@ export class PgEventStoreRepository implements EventStoreRepository {
         gitRef: event.gitRef ?? null,
         traceId: event.traceId ?? null
       })
-      .returning();
+      .returning(eventRecordFields);
     const record = toEventStoreRecord(requireRow(rows, "eventStore.append"));
     if (
       event.causeEventId !== undefined &&
@@ -70,11 +71,16 @@ export class PgEventStoreRepository implements EventStoreRepository {
 
   async list(filter: EventStoreFilter): Promise<readonly EventStoreRecord[]> {
     const conds: SQL[] = [];
-    // streamId 优先：直接按流查（覆盖 append 用过自定义 streamId 的流）；否则由 entityRef 派生流名，与 append 派生口径一致。
+    // 显式 streamId 保留物理流精确读取；章节实体读取须同时覆盖名称仅大小写不同的历史流。
     if (filter.streamId !== undefined) {
       conds.push(eq(eventStore.streamId, filter.streamId));
     } else if (filter.entityRef !== undefined) {
-      conds.push(eq(eventStore.streamId, `${filter.entityRef.kind}:${filter.entityRef.id}`));
+      const streamId = `${filter.entityRef.kind}:${filter.entityRef.id}`;
+      conds.push(
+        filter.entityRef.kind === "chapter"
+          ? eq(eventStore.chapterStreamKey, streamId.toLowerCase())
+          : eq(eventStore.streamId, streamId)
+      );
     }
     if (typeof filter.kind === "string") {
       conds.push(eq(eventStore.kind, filter.kind));
@@ -87,7 +93,7 @@ export class PgEventStoreRepository implements EventStoreRepository {
     if (filter.traceId !== undefined) conds.push(eq(eventStore.traceId, filter.traceId));
 
     const rows = await this.tx
-      .select()
+      .select(eventRecordFields)
       .from(eventStore)
       .where(conds.length > 0 ? and(...conds) : undefined)
       // 定序键含 stream_revision：同事务连续 append 的多条同 stream 事件共享同一 created_at
@@ -99,13 +105,17 @@ export class PgEventStoreRepository implements EventStoreRepository {
   }
 
   async findAutoReviewEventById(eventId: string): Promise<AutoReviewEventRecord | null> {
-    const rows = await this.tx.select().from(eventStore).where(eq(eventStore.eventId, eventId)).limit(1);
+    const rows = await this.tx
+      .select(eventRecordFields)
+      .from(eventStore)
+      .where(eq(eventStore.eventId, eventId))
+      .limit(1);
     return rows[0] ?? null;
   }
 
   async listAutoReviewSettlements(requestId: string): Promise<readonly AutoReviewEventRecord[]> {
     return this.tx
-      .select()
+      .select(eventRecordFields)
       .from(eventStore)
       .where(
         and(

@@ -63,6 +63,9 @@ event_store                              # 不可变事件流（版本与审计�
 -- 行级 RLS policy：USING / WITH CHECK (tenant_id = current_setting('app.tenant_id', true)::uuid)
 ```
 
+0020 为审核请求增加三个只读检索列，服务返回的事件仍取上面的事实字段。列与索引见
+[数据模型](data-model.md)，历史流的写入与冲突判据见[自动审核规范](../services/auto-review-spec.md)。
+
 ### 3.2 snapshots 表
 
 ```text

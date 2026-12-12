@@ -24,7 +24,7 @@ GitHub：https://github.com/lyty1997
 | ENV-05 | localhost、Privoxy、502、HMR WebSocket                                 | 本地探针用 `curl --noproxy '*'`；Next dev origin 按项目配置 `allowedDevOrigins`。                                                  |
 | ENV-06 | `bwrap: loopback`、`RTM_NEWADDR`                                       | 这是沙箱初始化失败，不是项目命令失败；按审批机制以 `require_escalated` 重跑必要命令。                                              |
 | ENV-07 | 文件级 `tsc`、`packages/*/src/*.js`、format / eslint 突然失败          | 禁止用 `tsc <file>` 产出源码旁 emit；污染物须同时由 git、Prettier、ESLint 三套 ignore 隔离，并检查 `git status`。                  |
-| ENV-08 | `.env`、0664、shell source、token、临时文件替换                        | source 前经统一 helper 强制 owner-only 普通文件；创建用 `umask 077`，含密钥更新用 0600 临时文件原子替换，拒绝 symlink。            |
+| ENV-08 | `.env`、0664、shell source、token、临时文件替换 | 初始化拒绝他人可写的既有文件。source 和 token 写回均在实际读取的描述符上核对普通文件、归属及独占权限。创建用 `umask 077`，写回用 0600 临时文件原子替换。 |
 | ENV-09 | 源码、裸 NUL、`file: data`、Git binary diff                            | 运行时 NUL 必须用 `"\u0000"` 等源码 escape 表示；`pnpm check:nul` 扫描 tracked/untracked 一方源码与文档并 fail-closed。            |
 | ENV-10 | Bash、process substitution、`while read`、`set -e`、查询失败被当空结果 | 外部查询先用受守卫的 command substitution 捕获并检查退出码，再解析输出；process substitution 子进程失败不会可靠触发外层 `set -e`。 |
 | ENV-11 | dotenv、`KEY=`、Zod `.optional()`、空串被拒                           | 仅对约定“留空即未配置”的可选字段，在字段 schema 内先把 trim 后空串归一化为 `undefined`，再做 optional 校验；不得全局吞掉必填空值。  |
@@ -35,7 +35,8 @@ GitHub：https://github.com/lyty1997
 | ENV-16 | Archify、canonical PNG、整页截图、tree hash、CRLF                       | Typed JSON/固定 HTML 可做新鲜度检查；文档 PNG 只走 Viewer-native 导出并校验 viewBox×倍率，视觉截图只作临时证据；vendored 路径禁止换行转换，避免固定摘要跨平台漂移。 |
 | ENV-17 | PlantUML 1.2026、`-failfast2`、`-tsvg`、Node `spawnSync --pipe`、ETIMEDOUT | 1.2026 CLI 使用 `--stop-on-error --svg`；Node 同步 stdin pipe 可能已产出却不退出，门禁须把每图抽到临时 `.puml` 走文件编译；沙箱阻止 Node 启动 Java 时按权限规则在沙箱外重跑。 |
 | ENV-18 | Next production rewrite、`WEB_API_PROXY_TARGET`、`next build`、`next start`、API 404 | production rewrite 清单在 build 产物中冻结；真实代理验收须在 `next build` 时提供显式 target，不能只给后续 `next start` 设置环境变量。 |
-| ENV-19 | Next dev、`Local:`、`Ready in`、`UND_ERR_SOCKET`、`.next/dev/lock`、并行测试 | 监听端口或 CLI 日志不代表 handlers/rewrite 已可用；测试使用 OS 分配端口与隔离 distDir，并轮询穿过真实 rewrite 的无副作用 marker，只有精确 200 响应才算 ready。 |
+| ENV-19 | Next dev、`Local:`、`Ready in`、`next-env.d.ts`、`.next/dev/lock`、并行测试 | 让实际服务绑定 OS 分配的端口，核对本次实例标记及真实 HTTP 响应。Next 会改写应用根的类型入口，生产构建还会清理整个 distDir。将独立测试应用放在两者之外。rewrite 测试须读回经代理的精确标记。 |
+| ENV-20 | pnpm parallel、`SIGINT`、`tsx watch`、孤儿进程、优雅关闭 | pnpm 10 的信号退出可能误报 `Failed`，且 tsx 4.23.12 只等 5 秒就强杀；需核对实际子进程和连接，不能仅凭日志或 pnpm 退出认定清理完成。 |
 
 ## LLM 配置与 Provider
 
@@ -58,7 +59,7 @@ GitHub：https://github.com/lyty1997
 | WEB-08 | conflict snapshot、20,000、500,000、展示文本上限                 | 通用 conflict 展示层不得拿单个 DTO 字段上限判整个快照损坏；完整保留已验证的本地/current 文本，以固定高度滚动视口约束布局，并用现行契约最大快照回归。 |
 | WEB-09 | TanStack infinite query、`fetchNextPage`、`invalidateQueries`、`cancelQueries`、离线翻页 | 命令按实际等待的请求去重，刷新成功后沿新游标翻页。用成功或失败通知内的再次调用核对每个调用结算时的缓存。批量取消在首条回滚通知前固定整批命令与请求身份，用相反的缓存插入顺序验证重入。升级 query-core 5.102.8 的锁版本补丁时，验证启动通知内取消或清缓存、同栈重开、成功通知内再次失效。独立静默取消应保留缓存并结束加载，已取消的退避到期后不能重新发布暂停或覆盖接手请求。断言实际 GET、命令结算、加载标志及最后一个订阅离开后的缓存回收。 |
 | WEB-10 | TanStack mutation、offline、`retry:false`、paused、reconnect、unmount | `retry:false` 不阻止默认 `networkMode:"online"` 把首次执行暂停到重连；全局 mutation 固定 `networkMode:"always"`，让 feature owner 立即观察并结算失败，same-key 重试只由显式操作触发，并以离线提交→卸载→重连零续发验收。 |
-| WEB-11 | `invalidateQueries`、active refetch、刷新失败未显示、`throwOnError`、取消回滚 | TanStack 默认吞掉 active refetch rejection；需要暴露 refresh 状态的 cache invalidation 基元必须传 `{ throwOnError:true }`。取消可能恢复旧 `success`；恢复标志只能由标志产生后启动且实际提交的读取清除，并以取消、手工缓存写入和成功通知内重入验收。 |
+| WEB-11 | `invalidateQueries`、active refetch、`throwOnError`、暂停、取消回滚 | 写入后的刷新须取得每个活动查询本次读取的结果并传播原始异常。批量失效在查询暂停时会提前兑现，`throwOnError` 也无法证明读取完成。带截止时间的调用等待实际请求，无法继续等待时向调用方报告未完成。只有写入后发起且提交的读取能解除恢复标志，用离线重连、取消、手工写缓存及成功通知内重入核验。 |
 | WEB-12 | canonical body、raw edit、trim、idempotency key、identity             | 语义身份必须按“先 canonicalize → 与保留基线比较 → 最后分配 identity”的顺序建立；不能用 raw 表示变化代替语义变化，并以等价变换与改后还原反例验收。 |
 | WEB-13 | ISODate、`slice(0, 10)`、UTC、`updated_at`、`user.timezone`、日界/月界 | ISO timestamp 表示 instant，不代表用户日历字段；用户可见日期必须用 authenticated session 的 IANA timezone 显式投影，不能依赖 wire offset 或运行宿主默认时区；脏 timezone 只回退该字段的契约默认值，并以正/负时区跨日、同 instant 不同 offset 与脏值反例验收。 |
 | WEB-14 | WorkspaceShell、loading、stable frame、`100dvh`、sticky sidebar、短视口 | 数据准入只隔离权威 context 与业务 child，不得卸载项目无关 frame；固定高度 flex rail 必须指定 `min-height:0` 的纵向滚动 owner。实际渲染同时覆盖 pending→ready 连续性与宽度×高度轴，不能只测成功稳态和竖屏。 |
@@ -92,6 +93,8 @@ GitHub：https://github.com/lyty1997
 | DB-06  | down.sql、`DROP COLUMN IF EXISTS`、`relation does not exist`、safe-empty | 子对象级 `IF EXISTS` 不保护父表；手工可空跑的 down DDL 同时写父对象级守卫，如 `ALTER TABLE IF EXISTS ... DROP COLUMN IF EXISTS ...`，并用隔离 PG + `ON_ERROR_STOP=1` 实测。 |
 | DB-07  | partial unique、重复普通索引、相同列/顺序/谓词、写放大                  | unique B-tree 已可服务相同读取；删除重复索引须新增前向 migration（不改已应用 migration），并用 catalog + `EXPLAIN` 锁定约束与查询路径，down 恢复旧索引。                 |
 | DB-08  | `llm_usage_events`、同事务 `now()`、UUIDv7、usage journal、flaky        | `now()` 在同一事务内固定，UUIDv7 同毫秒内不保证随机尾部单调；checkpoint / fixture 必须从 Repository 回读 `occurred_at, id` 稳定顺序，并以最后一条 journal 记录确定 `final_call_id`，不得使用插入顺序。 |
+| DB-09  | postgres.js、启动参数、测试迁移写入目标 | 校验 URL 后还须核对驱动的实际目标。3.4.9 将 URL 主机 `[::1]` 拆为 `[`，隔离测试只接受 `127.0.0.1` 和 `localhost`。派生测试库连接时校验查询参数，并在写 DDL 的同一事务中核实实际库、角色、集群及运行标记。见[本机测试数据边界](../docs/cross-cutting/deployment-and-operations.md#本机统一服务与测试数据边界)。 |
+| DB-10 | RLS、`lower`、JSON 归属提示、查询计划 | 管理角色命中表达式索引不能证明业务角色可用同一索引。审核详情在普通租户角色下用真实形状请求运行 `EXPLAIN ANALYZE`，验证三个检索键及移除索引后的对照。 |
 
 ## 章节、Gitea 与跨存储
 

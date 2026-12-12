@@ -13,8 +13,7 @@ cd "$ROOT_DIR"
 . "$ROOT_DIR/scripts/lib/env-file.sh"
 ensure_private_env_file "$ROOT_DIR/.env" "$ROOT_DIR/.env.example"
 set -a
-# shellcheck disable=SC1091
-. ./.env
+source_private_env_file ./.env
 set +a
 
 COMPOSE=(docker compose --env-file .env -f deploy/docker-compose.dev.yml)

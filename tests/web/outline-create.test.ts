@@ -90,6 +90,34 @@ afterEach(() => {
 });
 
 describe("Outline create controller", () => {
+  it("写请求无响应时保留身份，只有显式继续才同身份重放", async () => {
+    vi.useFakeTimers();
+    try {
+      const first = deferred<OutlineNodeResource>();
+      const execute = vi
+        .fn<NonNullable<OutlineCreateDependencies["execute"]>>()
+        .mockReturnValueOnce(first.promise)
+        .mockResolvedValueOnce(node(ROOT, null, "根"));
+      const owner = controller(client(), { execute, refresh: () => Promise.resolve() });
+      owner.setForm({ ...emptyOutlineCreateForm(), title: "根" });
+      const pending = owner.submit();
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(owner.getSnapshot()).toMatchObject({ kind: "settlement_pending" });
+      expect(execute.mock.calls[0]?.[2].signal?.aborted).toBe(true);
+      expect(execute).toHaveBeenCalledTimes(1);
+      await expect(pending).resolves.toBeUndefined();
+      first.resolve(node(ROOT, null, "根"));
+      await Promise.resolve();
+      expect(owner.getSnapshot().kind).toBe("settlement_pending");
+      await expect(owner.continueCreate()).resolves.toMatchObject({ id: ROOT });
+      expect(execute.mock.calls[1]?.[1]).toEqual(execute.mock.calls[0]?.[1]);
+      expect(execute.mock.calls[1]?.[2].idempotencyKey).toBe(KEY);
+      expect(execute.mock.calls[1]?.[2].traceId).toBe(TRACE);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("根与子创建不乐观写树，成功后只刷新本项目权威树", async () => {
     const queryClient = client();
     const initial: OutlineTreeResponse = { project_id: PROJECT, nodes: [] };
@@ -131,11 +159,10 @@ describe("Outline create controller", () => {
     expect(execute.mock.calls[0]?.[2].idempotencyKey).toBe(KEY);
     expect(execute.mock.calls[1]?.[2].idempotencyKey).toBe(KEY2);
     expect(queryClient.getQueryData(qk.outlineTree(PROJECT))).toEqual(server);
-    expect(invalidate).toHaveBeenCalledTimes(2);
-    expect(invalidate).toHaveBeenCalledWith(
-      { queryKey: qk.outlineTree(PROJECT), exact: true },
-      { throwOnError: true }
-    );
+    const filter = { queryKey: qk.outlineTree(PROJECT), exact: true };
+    expect(invalidate.mock.calls.map(([target]) => target)).toEqual([filter, filter]);
+    expect(queryClient.getQueryState(qk.outlineTree(PROJECT))?.isInvalidated).toBe(false);
+    expect(queryClient.getQueryState(qk.outlineTree(OTHER))?.isInvalidated).toBe(false);
     unsubscribe();
   });
 
@@ -213,6 +240,46 @@ describe("Outline create controller", () => {
     expect(keys).toHaveBeenCalledTimes(1);
   });
 
+  it("排序冲突的刷新失败不会被编辑、校验或另一操作的读取清除", async () => {
+    const queryClient = client();
+    const queryKey = qk.outlineTree(PROJECT);
+    const tree = { project_id: PROJECT, nodes: [] };
+    queryClient.setQueryData(queryKey, tree);
+    const refreshError = new Error("树读取失败");
+    const observer = new QueryObserver(queryClient, {
+      queryKey,
+      queryFn: () => Promise.reject(refreshError)
+    });
+    const stop = observer.subscribe(() => undefined);
+    const error = new ApiError({
+      errorCode: "outline.order_conflict",
+      params: {},
+      httpStatus: 409,
+      requestId: REQUEST,
+      traceId: TRACE
+    });
+    const execute = vi.fn(() => Promise.reject(error));
+    const owner = controller(queryClient, { execute });
+    try {
+      const draft = { ...emptyOutlineCreateForm(), title: "草稿", order_index: "0" };
+      owner.setForm(draft);
+      await owner.submit();
+      const initial = owner.getSnapshot();
+      if (initial.kind !== "editing" || !initial.baseline) throw new Error("未保留冲突基线");
+      expect(initial.refreshError).toBe(refreshError);
+      owner.setForm({ ...draft, metadata: "[" });
+      await owner.submit();
+      expect(owner.getSnapshot()).toMatchObject({ refreshError });
+      owner.setForm(draft);
+      await owner.submit();
+      owner.confirmRefresh({ ...initial.baseline.operation });
+      expect(owner.getSnapshot()).toMatchObject({ form: draft, error, refreshError });
+      expect(execute).toHaveBeenCalledOnce();
+    } finally {
+      stop();
+    }
+  });
+
   it("已知顺序冲突保留表单，语义相同的 JSON/空白编辑不会分配新 key", async () => {
     const conflict = new ApiError({
       errorCode: "outline.order_conflict",
@@ -245,16 +312,72 @@ describe("Outline create controller", () => {
     expect(execute.mock.calls[1]?.[2].idempotencyKey).toBe(KEY2);
   });
 
-  it.each(["{", "[]", "null", '"text"'])("非法 metadata %s 在发请求前失败", async (metadata) => {
-    const execute = vi.fn<NonNullable<OutlineCreateDependencies["execute"]>>();
-    const owner = controller(client(), { execute });
-    owner.setForm({ ...emptyOutlineCreateForm(), title: "根", metadata });
-    await owner.submit();
-    expect(execute).not.toHaveBeenCalled();
-    const state = owner.getSnapshot();
-    expect(state.kind).toBe("editing");
-    if (state.kind === "editing") expect(state.error).toBeInstanceOf(Error);
-  });
+  it.each([
+    [null, "7"],
+    [ROOT, "7"],
+    [null, ""],
+    [ROOT, ""]
+  ] as const)(
+    "排序冲突后须重新读到同级位置空闲，原表单才能以新 key 创建，parent=%s，order=%s",
+    async (parentId, order) => {
+      const queryClient = client();
+      const key = qk.outlineTree(PROJECT);
+      const conflict = new ApiError({
+        errorCode: "outline.order_conflict",
+        params: {},
+        httpStatus: 409,
+        requestId: REQUEST,
+        traceId: TRACE
+      });
+      const execute = vi
+        .fn<NonNullable<OutlineCreateDependencies["execute"]>>()
+        .mockRejectedValueOnce(conflict)
+        .mockResolvedValueOnce(node(CHILD, parentId, "新节点"));
+      const owner = controller(queryClient, {
+        execute,
+        createKey: vi.fn().mockReturnValueOnce(KEY).mockReturnValueOnce(KEY2),
+        refresh: () => Promise.resolve()
+      });
+      const root = { ...node(ROOT, null, "根"), order_index: parentId === null ? 1 : 7, children: [] };
+      const occupied = {
+        ...node(CHILD, parentId, "占位"),
+        order_index: order === "" ? 1_000_000 : 7,
+        children: []
+      };
+      const free = { project_id: PROJECT, nodes: [root] };
+      queryClient.setQueryData(key, free);
+      owner.setForm({ ...emptyOutlineCreateForm(parentId), title: "新节点", order_index: order });
+      await owner.submit();
+      await owner.submit();
+      expect(execute).toHaveBeenCalledTimes(1);
+      queryClient.setQueryData(key, {
+        project_id: PROJECT,
+        nodes: parentId === null ? [root, occupied] : [{ ...root, children: [occupied] }]
+      });
+      await owner.submit();
+      expect(execute).toHaveBeenCalledTimes(1);
+      queryClient.setQueryData(key, free);
+      expect(execute).toHaveBeenCalledTimes(1);
+      await owner.submit();
+      expect(execute).toHaveBeenCalledTimes(2);
+      expect(execute.mock.calls[1]?.[1]).toEqual(execute.mock.calls[0]?.[1]);
+      expect(execute.mock.calls[1]?.[2].idempotencyKey).toBe(KEY2);
+    }
+  );
+
+  it.each(["{", "[]", "null", '"text"', '{"深层":[{"ref":9007199254740993}]}'])(
+    "非法 metadata %s 在发请求前失败",
+    async (metadata) => {
+      const execute = vi.fn<NonNullable<OutlineCreateDependencies["execute"]>>();
+      const owner = controller(client(), { execute });
+      owner.setForm({ ...emptyOutlineCreateForm(), title: "根", metadata });
+      await owner.submit();
+      expect(execute).not.toHaveBeenCalled();
+      const state = owner.getSnapshot();
+      expect(state.kind).toBe("editing");
+      if (state.kind === "editing") expect(state.error).toBeInstanceOf(Error);
+    }
+  );
 
   it.each(["project.not_found", "outline.not_found"] as const)(
     "%s 保留表单且不修改树缓存",

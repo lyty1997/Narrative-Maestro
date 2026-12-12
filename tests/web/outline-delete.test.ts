@@ -94,6 +94,30 @@ afterEach(() => {
 });
 
 describe("Outline delete controller", () => {
+  it("写请求无响应时有界对账并保留原删除身份", async () => {
+    vi.useFakeTimers();
+    try {
+      const execute = vi
+        .fn<NonNullable<OutlineDeleteDependencies["execute"]>>()
+        .mockReturnValue(new Promise(() => undefined));
+      const readTree = vi.fn(() => Promise.resolve(tree([leaf()])));
+      const { owner } = setup({ execute, readTree });
+      const pending = owner.confirm(leaf());
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(owner.getSnapshot()).toMatchObject({
+        kind: "settlement_pending",
+        current: { id: NODE },
+        operation: { identity: { idempotencyKey: KEY, traceId: TRACE } }
+      });
+      expect(execute.mock.calls[0]?.[3].signal?.aborted).toBe(true);
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(readTree).toHaveBeenCalledTimes(1);
+      await pending;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("叶子成功后读取权威树，原缓存不被乐观移除", async () => {
     const execute = vi
       .fn<NonNullable<OutlineDeleteDependencies["execute"]>>()

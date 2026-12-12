@@ -26,9 +26,14 @@ import {
   subscribeSessionQueryClientRetirement
 } from "../../api/session-query-client.ts";
 import { OutlineDeleteResponseError, submitOutlineDelete } from "./delete-api.ts";
-import { waitForOutlineOperation } from "./operation-utils.ts";
-import { outlinePatchFormFromNode, snapshotOutlineNode, type OutlinePatchForm } from "./patch-draft.ts";
-import { findOutlineTreeNode, readFreshOutlineTree } from "./tree-refresh.ts";
+import { waitForOutlineOperation, waitForWriteOperation } from "./operation-utils.ts";
+import {
+  outlineNodeFields,
+  outlinePatchFormFromNode,
+  snapshotOutlineNode,
+  type OutlinePatchForm
+} from "./patch-draft.ts";
+import { cachedOutlineTree, findOutlineTreeNode, readFreshOutlineTree } from "./tree-refresh.ts";
 
 export interface FrozenOutlineDeleteOperation {
   readonly projectId: string;
@@ -56,7 +61,12 @@ export type OutlineDeleteState =
       readError: unknown;
     }>
   | Readonly<{ kind: "conflict"; operation: FrozenOutlineDeleteOperation; current: OutlineNodeResource }>
-  | Readonly<{ kind: "failed_closed"; operation: FrozenOutlineDeleteOperation; error: unknown }>
+  | Readonly<{
+      kind: "failed_closed";
+      operation: FrozenOutlineDeleteOperation;
+      error: unknown;
+      readError?: unknown;
+    }>
   | Readonly<{
       kind: "succeeded";
       operation: FrozenOutlineDeleteOperation;
@@ -99,10 +109,29 @@ export class OutlineDeleteControllerError extends Error {
 
 export const OUTLINE_DELETE_READ_TIMEOUT_MS = 30_000;
 
-function snapshotTreeNode(node: OutlineTreeNodeResource): OutlineNodeResource {
-  const fields: Record<string, unknown> = { ...node };
-  delete fields["children"];
-  return snapshotOutlineNode(fields);
+type DeleteHandoff = Extract<OutlineDeleteState, { kind: "settlement_pending" | "succeeded" }>;
+interface DeleteAttempt {
+  readonly abort: AbortController;
+  readonly promise: Promise<void>;
+  confirmed?: OutlineDeleteResponse;
+  rejected?: boolean;
+}
+const detachedDeletes = new WeakMap<QueryClient, Map<string, DeleteHandoff>>();
+
+export function detachedOutlineDeletes(client: QueryClient, projectId: string): readonly DeleteHandoff[] {
+  return [...(detachedDeletes.get(client)?.values() ?? [])].filter(
+    ({ operation }) => operation.projectId === projectId
+  );
+}
+
+function retainDelete(client: QueryClient, handoff: DeleteHandoff): void {
+  let commands = detachedDeletes.get(client);
+  if (!commands) {
+    commands = new Map();
+    detachedDeletes.set(client, commands);
+    subscribeSessionQueryClientRetirement(client, () => detachedDeletes.delete(client));
+  }
+  commands.set(`${handoff.operation.projectId}/${handoff.operation.outlineId}`, handoff);
 }
 
 export function createOutlineDeleteController(
@@ -125,9 +154,41 @@ export function createOutlineDeleteController(
   const createTraceId = dependencies.createTraceId ?? createUuidV7;
   const listeners = new Set<() => void>();
   let state: OutlineDeleteState = Object.freeze({ kind: "ready", error: null });
+  const commands = detachedDeletes.get(queryClient);
+  const commandKey = `${projectId}/${outlineId}`;
+  const handoff = commands?.get(commandKey);
+  if (handoff) {
+    state = handoff;
+    commands?.delete(commandKey);
+  }
   let retired = false;
   let disposed = false;
-  let active: { abort: AbortController; promise: Promise<void> } | null = null;
+  let active: DeleteAttempt | null = null;
+
+  function handoffOnLeave(): DeleteHandoff | undefined {
+    if (state.kind === "settlement_pending") return state;
+    if (state.kind === "succeeded" && state.refreshError !== null) {
+      const tree = cachedOutlineTree(queryClient, projectId);
+      if (!tree || findOutlineTreeNode(tree, outlineId)) return state;
+    }
+    if ((state.kind !== "submitting" && state.kind !== "reconciling") || active?.rejected) return undefined;
+    const interrupted = new Error("已离开工作台，请重新读取删除结果。");
+    if (active?.confirmed)
+      return {
+        kind: "succeeded",
+        operation: state.operation,
+        evidence: "response",
+        response: active.confirmed,
+        refreshError: interrupted
+      };
+    return {
+      kind: "settlement_pending",
+      operation: state.operation,
+      current: null,
+      error: null,
+      readError: interrupted
+    };
+  }
 
   function publish(next: OutlineDeleteState): void {
     state = Object.freeze(next);
@@ -151,7 +212,7 @@ export function createOutlineDeleteController(
     const promise = new Promise<void>((resolve) => {
       settle = resolve;
     });
-    const owner = { abort, promise };
+    const owner: DeleteAttempt = { abort, promise };
     active = owner;
     publish({ kind: mode === "write" ? "submitting" : "reconciling", operation });
     const valid = (): boolean =>
@@ -188,7 +249,7 @@ export function createOutlineDeleteController(
         if (found === undefined) {
           finish({ kind: "succeeded", operation, evidence: "observed", response: null, refreshError: null });
         } else {
-          const current = snapshotTreeNode(found);
+          const current = snapshotOutlineNode(outlineNodeFields(found));
           if (current.id !== outlineId || current.project_id !== projectId)
             throw new OutlineDeleteControllerError("对账节点身份不一致");
           finish({ kind: "settlement_pending", operation, current, error: cause, readError: null });
@@ -208,24 +269,37 @@ export function createOutlineDeleteController(
       if (mode === "read") return reconcile(originalError);
       let response: OutlineDeleteResponse;
       try {
-        const value = await waitForOutlineOperation(
-          Promise.resolve().then(() => {
-            assertActive();
-            return execute(
+        const value = await waitForWriteOperation(
+          (signal, assertWriteActive) =>
+            execute(
               projectId,
               outlineId,
               operation.body,
-              { ...operation.identity, signal: abort.signal },
-              assertActive
-            );
-          }),
-          abort.signal
+              { ...operation.identity, signal },
+              assertWriteActive
+            ),
+          abort.signal,
+          assertActive
         );
         response = Object.freeze(OutlineDeleteResponseSchema.parse(value));
         if (response.outline_id !== outlineId || response.revision !== operation.body.revision + 1)
           throw new OutlineDeleteResponseError("删除响应与冻结身份或 revision 不一致");
       } catch (error: unknown) {
         if (!valid()) return;
+        if (
+          error instanceof ApiError &&
+          error.httpStatus === 404 &&
+          error.errorCode === "outline.not_found"
+        ) {
+          const missing = { kind: "failed_closed", operation, error } as const;
+          publish(missing);
+          try {
+            await readWithDeadline();
+          } catch (readError: unknown) {
+            if (valid()) finish({ ...missing, readError });
+          }
+          return;
+        }
         if (error instanceof ApiError && error.errorCode === "outline.revision_conflict") {
           try {
             if (error.httpStatus !== 409) throw new OutlineDeleteControllerError("冲突响应状态非法");
@@ -258,6 +332,7 @@ export function createOutlineDeleteController(
             return;
           }
           let readError: unknown = null;
+          owner.rejected = true;
           try {
             await readWithDeadline();
           } catch (failure: unknown) {
@@ -266,7 +341,7 @@ export function createOutlineDeleteController(
           if (valid()) finish({ kind: "has_children", operation, error, readError });
           return;
         }
-        if (classifyIdempotentWriteFailure(error, wasPending, ["outline.not_found"]) === "unknown") {
+        if (classifyIdempotentWriteFailure(error, wasPending, []) === "unknown") {
           publish({ kind: "reconciling", operation });
           return reconcile(error);
         }
@@ -274,6 +349,7 @@ export function createOutlineDeleteController(
         return;
       }
       if (!valid()) return;
+      owner.confirmed = response;
       let refreshError: unknown = null;
       try {
         const tree = await readWithDeadline();
@@ -318,7 +394,7 @@ export function createOutlineDeleteController(
         const selected = OutlineTreeNodeResourceSchema.parse(node);
         if (selected.project_id !== projectId || selected.id !== outlineId || selected.children.length !== 0)
           throw new OutlineDeleteControllerError("只能删除当前项目中选定的可见叶子");
-        base = snapshotTreeNode(selected);
+        base = snapshotOutlineNode(outlineNodeFields(selected));
       } catch (error: unknown) {
         publish({ kind: "ready", error });
         return Promise.resolve();
@@ -354,6 +430,10 @@ export function createOutlineDeleteController(
     dispose() {
       if (disposed) return;
       disposed = true;
+      if (!retired && !isRetiredSessionQueryClient(queryClient)) {
+        const snapshot = handoffOnLeave();
+        if (snapshot) retainDelete(queryClient, snapshot);
+      }
       retired = true;
       unsubscribeRetirement();
       active?.abort.abort();

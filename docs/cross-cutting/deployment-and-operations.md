@@ -175,6 +175,69 @@ volumes: { pgdata: {}, gitea: {}, caddy_data: {}, caddy_config: {} }
    强退上限为 45 秒，并保留 `uncaughtException/unhandledRejection` fatal 兜底。生产 compose 应将 `stop_grace_period` 设置为
    大于 45 秒并实测部署配置；这里是设计要求，不表示已完成生产配置或部署验收。
 
+### 本地开发进程关闭
+
+`pnpm dev` 及 API、Web 的独立开发入口由 `scripts/dev.sh` 和 `scripts/dev-manager.mjs` 管理。
+启动器和独立监督者用单调时钟检查双向心跳；监督者负责 API、Web 及其 POSIX 进程组。API 和数据库测试入口由 Node 22 的 `--experimental-transform-types` 加载，
+受管监听器跟踪 API 和共享包源码及配置，等待旧进程关闭后再重启。之前的 `tsx watch` 最多等待 5 秒，
+与 API 的 45 秒关闭预算冲突；[上游实现](https://github.com/privatenumber/tsx/blob/v4.23.12/src/watch/index.ts)
+和 [pnpm 信号退出问题](https://github.com/pnpm/pnpm/issues/16964)分别记录了相关行为。
+
+- 终端单次 Ctrl+C 正常完成时，等待受管进程全部退出，根 `pnpm dev` 返回 0；因此调用方不能把 130 当作唯一的中断识别方式。
+  API 关闭预算为 45 秒，监听器最多等待 47 秒，监督者在约 50 秒仍未收敛时报告错误并强制终止进程组。
+- 在终端前台或后台向 pnpm 发出 SIGTERM，启动命令都会等待本次服务收尾。重复信号沿用正在进行的关闭。终端断开、启动器或监督者异常退出时，存活的一侧负责回收本次进程组。
+  `pnpm test:runtime` 的真实 API/Web 由数据库测试监督者在自己的进程组内启动和等待。
+  运行时探测结束后最多等待服务关闭 50 秒。已报告监听的 API 和 Web 须在收尾完成后以 0 退出。管理器主动取消尚未就绪的服务时允许 SIGTERM 退出。超时会通知进程组所有者强退。
+- 连续保存在旧 API 关闭期间合并为一次重启。已正常监听的 API 若在下一轮重载编译失败，保留 Web 和源码监听，下一次保存会重试。
+  初次启动失败、已监听进程崩溃及异常信号会使组合命令失败。前台作业支持 Ctrl+Z 暂停和 fg 恢复，后台作业保留原前台进程组。
+  网页及开发 API 默认分别监听 `127.0.0.1:3000` 和 `127.0.0.1:3002`。局域网联调时先核对登录配置和主机防火墙，再分别启动 API 和 Web，给独立 Web 入口显式传入 `--hostname <本机局域网地址>`。Web 仍通过回环地址代理 API。独立 Web 入口也支持 `--port`。
+- Next 开发进程可能为遥测发送创建 `detached` 子进程；受管进程的 `spawn` 和 `fork` 将此类子进程留在本次进程组，
+  避免 Next 先退出后监督者误判全部结束。此处理依赖 Node 启动选项与 Next 的内部关闭行为，升级 Node 或 Next 时应重新验证。
+- 进程组不是 Linux cgroup：程序若自行调用 `setsid` 或通过未受管方式脱离进程组，仍可能逃逸；监督者同时失效、系统崩溃或
+  内核不可中断任务也不在回收保证内。若回收失败，不得仅凭启动器消失就停止依赖服务或声称子进程已结束。
+- 数据服务不是本次启动管理的子进程。退出后系统会回收进程内存、文件和 socket，数据库处理断线事务；
+  已提交的外部操作不能仅凭进程退出视为撤销。不得停止包含其他程序的共享登录会话来回收本项目进程。
+
+Linux 本机已用真实 API/Web 和专属测试数据验证 HTTP 200、单次 Ctrl+C、Valkey 关闭、端口和进程释放；
+模拟进程覆盖 7 秒慢关闭、重复信号、后台 SIGTERM、启动器/监督者被强杀、启动失败、热重载及缩短预算的超时强退。
+另以脱离子进程做对照：未归组时管理器提前返回，归组后等待其完成。macOS 尚未实测。
+
+### 本机统一服务与测试数据边界
+
+开发、调试、测试和验收共用本机原有 PostgreSQL、Valkey 和 Gitea，不维护独立常驻试用环境。数据库集成测试和
+运行时检查从 `scripts/test-db.sh` 进入，先确认配置指向本机同一数据库服务，再以 `template0` 为每次运行创建随机专属库和业务/系统角色；
+需要 Gitea 的用例另创建专属测试组织。测试结束后核对归属标记并删除。测试管理账号需具备创建数据库和角色的权限；原有业务库和共享角色不参与测试写入。
+直接调用数据库 Vitest 配置而没有专属资源时会拒绝运行。`pnpm test:db -- <测试文件>` 可限定选集。
+数据库选集按 Vitest 文件过滤器分配外部资源。真实写仓用例为 `chapter-publish-e2e` 和 `writer-generate-e2e`。
+仅 PostgreSQL 的选集可以在 Gitea 停机时运行。回收专属组织时先核对标记、组织 ID 及各仓库的 owner，
+逐页清仓，再删组织并验证 404。工作进程持续发送心跳，直至回收和完成通知结束。
+运行时检查和 rewrite 测试在工作区 `.vitest/next-apps/` 为每次运行创建独立应用根和类型入口，生产构建可以同时清理自己的 `.next`。API 与 Web 各自绑定回环随机端口，检查读取已绑定地址，并核对健康响应与本次 Web 实例标记。
+测试 worker 通过监督者的父子 IPC 接收资源。恢复者先核实并回收进程组，再清理专属目录、组织和数据库，数据库离线也会报告独立清理结果。
+
+三条数据库 URL 的库名放在路径中，角色放在用户名位置。主机填写 `127.0.0.1` 或 `localhost`；当前 postgres.js 无法正确解析 URL 中的 IPv6 字面地址。测试入口先取 URL 显式端口，省略时取 `PGPORT`，两者均省略时使用 5432。测试入口允许连接串携带 `ssl`、`sslmode`、`connect_timeout`、
+`idle_timeout`、`max_lifetime`、`application_name` 和 `statement_timeout`，其余查询参数在连接前会被拒绝。
+管理连接在建库前核对本机服务的实际库名、角色和集群标识。建立迁移账本和执行每个版本的事务都先向 PostgreSQL
+核对这三项及临时库的本次运行标记，任何一项不符便终止该事务。
+定向迁移测试只预建带本次归属标记的专属角色。夹具在已核验的维护连接上建库，随后应用该测试所需的版本。对夹具库执行的表结构变更、数据写入、迁移回退和账本引导，都在各自的写入事务内核验目标。
+0019 夹具只写入已核实的管理员、临时库名和临时连接串。重建的临时库也须登记本次标记；创建成功后若在标记前中断，清理会保留该库并报告归属问题。
+
+全局连接耗尽实验使用专用本机 PostgreSQL 实例。其管理库为 `nm255_capacity`，连接上限为 6，
+为超级用户保留 1 个连接，其他保留连接为 0。将该实例的三条连接串、`POSTGRES_USER` 和 `POSTGRES_DB`
+写入私有配置文件后，可执行下列命令。监督者仍会在该实例内创建并核对本次临时库和角色。
+
+```bash
+NM_TEST_GLOBAL_CONNECTION_LIMIT=1 NM_TEST_CAPACITY_ENV_FILE=/path/to/capacity.env \
+  pnpm test:db -- auto-review-coordinator-saturation.test.ts -t '全局非保留连接'
+```
+
+PostgreSQL 角色属于整个集群，仅分库不足以隔离角色修改。本机测试对迁移 SQL 的内存副本映射专属角色名，原始迁移文件保持不变；
+本机结果因此不能替代逐字执行原始迁移。CI 配置仍在其独立 runner 上执行原始迁移和共享角色路径，实际 CI 结果需单独核验。
+`pnpm test:migrations` 和旧迁移回归使用同一监督者及专属资源；`pnpm test:runtime` 使用随机端口和专属 Web 构建目录。
+`pnpm test:valkey` 以测试连接自己的 ID，通过连接同一服务的控制连接断开，不使用连接列表差集；测试租约使用独立键并回收。
+
+监督者在正常结束、启动器被终止或工作进程被强杀后先等待本次进程组，再回收自身资源；清理失败返回非零。
+若监督者同时失效或服务不可用，资源可能保留，须先按输出的运行标识核验归属后处理；不能清空共享数据库、共享角色或服务。
+
 ## 5. 反向代理与 TLS（Caddy）
 
 **为什么选 Caddy**：它把「申请 + 续期 TLS 证书」全自动化——生产写一个域名它就自动跟 Let's Encrypt 签好、到期自动续，你不碰证书细节。对无运维经验的场景，这一条省掉最多坑。
@@ -328,16 +391,20 @@ DoD 仍以三类依赖全部接线为准，不能静默省略 Valkey。
 - 两个 runner 都必须先以 command substitution 捕获完整查询输出并检查退出码，再解析行；连接失败、SQL/schema 错误与合法空结果严格区分。任何账本查询失败都在执行 migration/down 之前明确退出，禁止把未知状态当 fresh/empty。Bash process substitution 的子进程退出码不受外层 `set -e` 保护，不得用于承载外部账本查询。
 
 审核基线迁移 0014 和 0017 通过 `DATABASE_URL` 连接同一管理库，复用服务端 v1 校验器。runner 先核对 Compose 目标的集群身份、数据库与用户，再用同一事务执行预检、DDL 和记账。预检失败时按报出的 Rule 或章节 ID 核对原始数据，完成显式修复后重跑 `pnpm db:migrate`。
-在审章节只检查活动项目中仍可读取的章节。预检使用章节详情的投影条件，已成功的请求不能仍处于在审状态，最终失败事件须与同一请求的 `failed_final` 幂等记录匹配。
+在审章节只检查活动项目中仍可读取的章节。预检使用章节详情的投影条件，已成功的请求不能仍处于在审状态，最终失败事件须与同一请求的 `failed_final` 幂等记录匹配。旧版无请求章节由 0019 持锁复查后写入只读历史标记，详细兼容与 fail-closed 边界见 `../backend/services/auto-review-spec.md §4.1`。升级前备份并停止旧应用写入；全部迁移完成前不得启动新应用。存在历史标记时 0019 禁止回退，不能以删除标记的方式绕过。
 
 **加一个迁移的标准流程**：
 1. 建 `packages/core/migrations/NNNN_desc.sql`（up）与 `NNNN_desc.down.sql`（down，与 up 严格对称、每条 DDL 带 `IF EXISTS` 保证可空跑）。子对象的 `DROP ... IF EXISTS` 不保护父表：例如删列必须写 `ALTER TABLE IF EXISTS ... DROP COLUMN IF EXISTS ...`。`NNNN` 四位、字典序即执行序。
 2. 若改表结构：同步 `packages/core/src/db/schema.ts` 的 Drizzle 镜像（列名 / 可空），否则 `schema-guards.test.ts` #11 漂移守护会红。
 3. 若**新增业务表**（带 `tenant_id`）：在 up 里 `ENABLE`+`FORCE ROW LEVEL SECURITY` + 建 policy + 给 `app_user`/`system_role` 显式 `GRANT`（写权限最小化），否则 #12 RLS 守护会红。系统/元数据表（无 `tenant_id`）不需要。
 4. 若引入有限集合字段：三处枚举同步（DB CHECK/enum、`core` 类型、`shared` wire z.enum，见 known-issues 0002 条）。
-5. 本地 `pnpm db:migrate`（幂等，只 apply 新文件）→ `pnpm db:roles` → `pnpm db:check`；再 `pnpm db:rollback && pnpm db:migrate` 验证 down/up 往返干净。CI（`ci.yml` up + rollback→up、`stability.yml` rollback-first）会复跑这条往返。
+5. 对需要保留数据的本地库，先核对目标、备份并停写，再按授权执行 `pnpm db:migrate` → `pnpm db:roles` → `pnpm db:check`；
+   不在该库执行 `pnpm db:rollback` 做测试。原样 up/down 往返在不会影响本地共享角色的环境验收；当前 CI 的独立 runner
+   执行对应迁移回归，本机共享服务的角色隔离改造及原样迁移验收边界见 §4 的待确认方案。
 
-**过渡态（现存无账本的库）**：账本引入前用旧 runner 迁移过的库（本地 dev / 早期环境）有业务表但 `nm_meta` 账本为空——直接跑新 `db:migrate` 会因账本判「未应用」而重放 0001 → 撞「表已存在」报错。因 CI 每次用 fresh 容器、且 M1 无生产库，采**一次性重置**过渡（不做 baseline 采纳逻辑，避免过度工程）：`docker compose -f deploy/docker-compose.dev.yml rm -sf postgres && docker volume rm narrative_maestro_postgres-data`，再 `pnpm dev:services && pnpm db:migrate && pnpm db:roles`。dev 库数据可丢弃、由迁移+seed 重建。
+**过渡态（现存无账本的库）**：账本引入前用旧 runner 迁移过的库可能有业务表但 `nm_meta` 账本为空；直接跑新
+`db:migrate` 可能重放 0001 并撞上已有表。此时先停止迁移，核对数据、账本和备份，再确定处理方案；
+不得因它被称为 dev 库就假定数据可丢弃或删除原有数据卷。CI 自建空库的行为不能推广到需要保留的数据。
 
 **生产遗留**：runner 仍靠 `docker compose exec` 进容器灌 psql；生产需改为**脱离 dev 容器、用连接串独立跑**（compose 一次性 job / 部署步骤），归 #34 部署外壳一并处理。
 
@@ -359,7 +426,7 @@ max_connections` 预算；文档中的 `max_connections=30` 是设计基线，�
 ## 11. 密钥与环境变量管理
 
 - **生产密钥绝不落仓**：DB 密码 / `GITEA_ADMIN_TOKEN` / GPG 口令 / COS 密钥走宿主 `.env`（`chmod 600`）或密钥管理，仓库只留 `.env.example` 占位。
-- **dev 自动化同样强制 0600**：所有会创建或 source `.env` 的脚本先调用 `scripts/lib/env-file.sh`；首次复制在 `umask 077` 下完成，既有宽权限普通文件在 source 前收紧，symlink/非当前用户文件直接拒绝。Gitea token 写回使用 0600 临时文件原子替换，不能按调用方 umask 重生为 0644/0664。
+- **dev 自动化同样强制私有配置**。初始化通过 `scripts/lib/env-file.sh` 在 `umask 077` 下创建文件，已有普通文件若仅额外开放读取，可在准备阶段收紧至 0600。符号链接、非当前用户文件和他人可写的配置均须拒绝。执行配置内容时核验实际打开的文件并从同一描述符加载。Gitea token 写回使用 0600 临时文件原子替换。
 - **dev 端口默认仅本机**：`docker-compose.dev.yml` 的 PostgreSQL、Valkey、Gitea HTTP/SSH、Maildev Web/SMTP host mapping 全部显式绑定 `127.0.0.1`；远程联调不提供隐式默认开口，需开发者自行作受控显式覆盖。
 - **`.env.example` 已清理（#46，2026-07-14）**：删除陈旧的 `NEXTAUTH_URL/NEXTAUTH_SECRET`（方案甲已弃 NextAuth 运行时），补齐 `PORT/AUTH_DEV_CREDENTIALS_ENABLED/DEV_AUTH_*/SESSION_TTL_DAYS/GITEA_TIMEOUT_MS`，并在文件顶部标注**环境变量真相源是三个 zod loader**（`apps/api/config/env.ts`、`core/db/env.ts`、`core/adapters/gitea/env.ts`），`.env.example` 仅为样例清单不参与校验。
 - **`PORT` 已收编（#46，2026-07-14）**：`server.ts` 不再直读 `process.env['PORT']`，已纳入 `apps/api/config/env.ts` 的 zod `EnvSchema`（`z.coerce.number().int().min(1).max(65535).default(3002)`），越界/非数字在启动配置校验阶段 fail-fast，`server.ts` 直接用 `config.port`。

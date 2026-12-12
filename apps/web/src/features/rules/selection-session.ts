@@ -37,6 +37,7 @@ export interface RuleSelectionSession {
   readonly ruleId: string;
   readonly getSnapshot: () => RuleSelectionSnapshot;
   readonly subscribe: (listener: () => void) => () => void;
+  readonly isClean: () => boolean;
   readonly canEvict: () => boolean;
   readonly sync: (freshlyRead?: boolean) => void;
   readonly reloadAuthoritative: () => void;
@@ -186,7 +187,7 @@ export function createRuleSelectionSession(
       publish();
     });
   }
-  function reset(rule: Readonly<RuleResource>): void {
+  function reset(rule: Readonly<RuleResource>, source: "manual" | "write"): void {
     let nextPatch: RulePatchController | undefined;
     let nextConflict: RuleConflictController | undefined;
     try {
@@ -208,7 +209,7 @@ export function createRuleSelectionSession(
     patch = nextPatch;
     conflict = nextConflict;
     generation = 0;
-    allowOlderList = false;
+    allowOlderList = source === "manual";
     ownerVersion += 1;
     patchController = wrapPatch(patch);
     conflictController = wrapConflict(conflict);
@@ -252,10 +253,20 @@ export function createRuleSelectionSession(
       found.revision >= state.rule.revision &&
       conflict.getSnapshot().kind === "editable"
     ) {
-      reset(found);
+      reset(found, "write");
       return;
     }
     publish();
+  }
+  function isClean(): boolean {
+    const state = patch.getSnapshot();
+    return (
+      error === null &&
+      state.kind === "editing" &&
+      state.error === null &&
+      conflict.getSnapshot().kind === "editable" &&
+      equalOperationJson(state.form, state.original)
+    );
   }
   bindPatch();
   bindConflict();
@@ -270,15 +281,10 @@ export function createRuleSelectionSession(
         listeners.delete(listener);
       };
     },
+    isClean,
     canEvict() {
-      const state = patch.getSnapshot();
-      return (
-        error === null &&
-        state.kind === "editing" &&
-        state.error === null &&
-        conflict.getSnapshot().kind === "editable" &&
-        equalOperationJson(state.form, state.original)
-      );
+      // 手工加载只更新这条规则的编辑基线。单个筛选追上后，其他筛选仍可能持有旧行。
+      return isClean() && !allowOlderList;
     },
     sync,
     reloadAuthoritative() {
@@ -292,7 +298,7 @@ export function createRuleSelectionSession(
         patch.getSnapshot().kind === "editing" &&
         conflict.getSnapshot().kind === "editable"
       )
-        reset(found);
+        reset(found, "manual");
     },
     dispose() {
       if (disposed) return;

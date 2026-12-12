@@ -29,6 +29,7 @@ import type { IdempotentOutcome, TenantDb, WithTenantTransaction } from "../db/t
 import type { ReviewChapterCommand } from "../domain/commands.ts";
 import { ReviewerTaskStartedV3Schema, ReviewOperationContextV2Schema } from "../domain/auto-review-events.ts";
 import type { ReviewOperationContextV2 } from "../domain/auto-review-events.ts";
+import { sameReviewId } from "../domain/auto-review-settlement.ts";
 import {
   refineReviewReportSemantics,
   ReviewOverallRecommendationSchema,
@@ -271,6 +272,7 @@ interface FailureSettlementContext {
   readonly projectId?: ProjectId;
   readonly chapterId: ChapterId;
   readonly autoReviewRequestId: UUIDv7;
+  readonly requestStreamId: string;
   readonly gitRef: string;
   readonly recordId: string;
   readonly taskId: UUIDv7;
@@ -713,7 +715,7 @@ async function ensureTaskStarted(input: {
       event.entityRef.id !== input.taskId ||
       event.causeEventId !== input.command.autoReviewRequestId ||
       parsed.data.source_snapshot.auto_review_request_id !== input.command.autoReviewRequestId ||
-      parsed.data.source_snapshot.chapter_id !== input.command.chapterId ||
+      !sameReviewId(parsed.data.source_snapshot.chapter_id, input.command.chapterId) ||
       parsed.data.source_snapshot.chapter_revision !== input.command.chapterRevision ||
       parsed.data.source_snapshot.git_ref !== input.command.gitRef ||
       parsed.data.source_snapshot.rule_id !== input.basis.rule_id ||
@@ -1079,6 +1081,7 @@ async function settleFailure(
           await tx.eventStore.append({
             tenantId: settlement.ctx.tenantId,
             projectId: settlement.projectId,
+            streamId: settlement.requestStreamId,
             kind: "review.auto_failed",
             kindVersion: 1,
             actorType: "reviewer",
@@ -1517,6 +1520,7 @@ export function createReviewerService(deps: Readonly<ReviewerServiceDeps>): Revi
         await tx.eventStore.append({
           tenantId: ctx.tenantId,
           projectId: reviewProjectId,
+          streamId: resolved.streamId,
           kind: "review.report_created",
           kindVersion: 3,
           actorType: "reviewer",
@@ -1545,6 +1549,7 @@ export function createReviewerService(deps: Readonly<ReviewerServiceDeps>): Revi
         await tx.eventStore.append({
           tenantId: ctx.tenantId,
           projectId: reviewProjectId,
+          streamId: resolved.streamId,
           kind: "chapter.status_changed",
           actorType: "reviewer",
           actorId: ctx.userId,
@@ -1597,6 +1602,7 @@ export function createReviewerService(deps: Readonly<ReviewerServiceDeps>): Revi
           projectId,
           chapterId: command.chapterId,
           autoReviewRequestId: command.autoReviewRequestId,
+          requestStreamId: resolved.streamId,
           gitRef: command.gitRef,
           recordId: begun.record.id,
           taskId: operation.task_id,

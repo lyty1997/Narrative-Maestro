@@ -52,7 +52,11 @@ import type {
 } from "./chapter-stream-lease.ts";
 import type { AssembledContext, ContextOrchestrator } from "./context-orchestrator.ts";
 import { assertWriterRequiredBudget, BudgetExceededError } from "./context-orchestrator.ts";
-import { appendAutoReviewRequest, wakeAutoReviewAfterCommit } from "./auto-review-trigger.ts";
+import {
+  appendAutoReviewRequest,
+  reviewSubmissionStream,
+  wakeAutoReviewAfterCommit
+} from "./auto-review-trigger.ts";
 import type { AutoReviewWakeSink } from "./auto-review-trigger.ts";
 import { sha256Hex } from "./content-hash.ts";
 import type { ContentSafetyService } from "./content-safety-service.ts";
@@ -815,10 +819,15 @@ async function appendWriterStatusEvent(
   taskId: UUIDv7,
   command: Readonly<GenerateChapterCommand>,
   baseGitRef: string | null,
-  reason?: string,
-  reviewBasis?: Readonly<FrozenReviewBasisV1>
+  options: {
+    readonly reason?: string;
+    readonly reviewBasis?: Readonly<FrozenReviewBasisV1>;
+    readonly streamId?: string;
+  } = {}
 ): Promise<void> {
+  const { reason, reviewBasis, ...stream } = options;
   await tx.eventStore.append({
+    ...stream,
     tenantId: ctx.tenantId,
     projectId: before.projectId,
     kind: "chapter.status_changed",
@@ -933,6 +942,9 @@ export function createWriterGenerationService(
             params: { project_id: chapter.projectId, chapter_id: chapter.id }
           });
         }
+        // Writer 成功时一定送审。已有历史流冲突时，在租约、模型调用和 Git 提交之前结束。
+        await reviewSubmissionStream(tx, chapter);
+        executionSignal.throwIfAborted();
 
         return {
           project,
@@ -1328,7 +1340,7 @@ export function createWriterGenerationService(
               oldTaskId,
               command,
               baseGitRef,
-              "lease_expired"
+              { reason: "lease_expired" }
             );
             current = paused;
           }
@@ -1376,8 +1388,7 @@ export function createWriterGenerationService(
             taskId,
             command,
             baseGitRef,
-            undefined,
-            resources.taskStart === null ? reviewBasis : undefined
+            resources.taskStart === null ? { reviewBasis } : {}
           );
           current = streaming;
         }
@@ -1434,7 +1445,7 @@ export function createWriterGenerationService(
       state.taskId,
       command,
       state.expectedBaseGitRef,
-      terminal.completionStatus === "cancelled" ? "cancelled" : terminal.error.errorCode
+      { reason: terminal.completionStatus === "cancelled" ? "cancelled" : terminal.error.errorCode }
     );
 
     const usageEventIds = [...terminal.usageEventIds];
@@ -1564,6 +1575,8 @@ export function createWriterGenerationService(
         effect.streamingRevision
       );
     }
+    // 章节写锁内选定物理流。同一事务的事件时间相同，只有流内 revision 能保证回放顺序。
+    const streamId = await reviewSubmissionStream(tx, done);
     await appendWriterStatusEvent(
       tx,
       ctx,
@@ -1572,7 +1585,8 @@ export function createWriterGenerationService(
       done,
       effect.taskId,
       command,
-      effect.expectedBaseGitRef
+      effect.expectedBaseGitRef,
+      { streamId }
     );
 
     const existingVersion = await tx.chapterVersions.findByGitRef(command.chapterId, effect.sha);
@@ -1608,6 +1622,7 @@ export function createWriterGenerationService(
     const costMicrounits = usageRows.reduce((sum, row) => sum + row.costMicrounits, 0);
 
     await tx.eventStore.append({
+      streamId,
       tenantId: ctx.tenantId,
       projectId: effect.projectId,
       kind: "llm.stream_completed",
@@ -1629,6 +1644,7 @@ export function createWriterGenerationService(
       traceId: requestContext.traceId
     });
     const generated = await tx.eventStore.append({
+      streamId,
       tenantId: ctx.tenantId,
       projectId: effect.projectId,
       kind: "chapter.generated",
@@ -1666,7 +1682,8 @@ export function createWriterGenerationService(
       reviewing,
       effect.taskId,
       command,
-      effect.expectedBaseGitRef
+      effect.expectedBaseGitRef,
+      { streamId: generated.streamId }
     );
 
     const autoRequest = await appendAutoReviewRequest({
@@ -1676,7 +1693,7 @@ export function createWriterGenerationService(
       chapter: reviewing,
       source: "writer_generated",
       basis: effect.reviewBasis,
-      causeEventId: generated.eventId
+      cause: generated
     });
     onRequest(autoRequest.eventId);
 

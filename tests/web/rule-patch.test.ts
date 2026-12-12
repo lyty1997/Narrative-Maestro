@@ -112,6 +112,81 @@ afterEach(async () => {
 });
 
 describe("Rule PATCH", () => {
+  it("写请求无响应时有界对账，迟到成功不能覆盖未知状态", async () => {
+    vi.useFakeTimers();
+    let resolveWrite!: (rule: RuleResource) => void;
+    try {
+      const write = new Promise<RuleResource>((resolve) => {
+        resolveWrite = resolve;
+      });
+      const execute = vi.fn<NonNullable<RulePatchDependencies["execute"]>>().mockReturnValue(write);
+      const readCurrent = vi.fn(() => Promise.resolve(resource()));
+      const owner = controller(appClient(), { execute, readCurrent });
+      owner.setForm({ ...rulePatchFormFromRule(resource()), detailed_outline: "修改" });
+      const pending = owner.submit();
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(owner.getSnapshot()).toMatchObject({ kind: "outcome_unknown", current: resource() });
+      expect(execute.mock.calls[0]?.[3].signal?.aborted).toBe(true);
+      expect(readCurrent).toHaveBeenCalledTimes(1);
+      expect(execute).toHaveBeenCalledTimes(1);
+      await expect(pending).resolves.toBeUndefined();
+      resolveWrite({ ...resource(), detailed_outline: "修改", revision: 2 });
+      await Promise.resolve();
+      expect(owner.getSnapshot().kind).toBe("outcome_unknown");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("真实 HTTP 调用在超时后对账，迟到的 CSRF 拒绝不能触发透明重放", async () => {
+    vi.useFakeTimers();
+    let finishPatch!: (response: Response) => void;
+    let finishRead!: (response: Response) => void;
+    try {
+      const patchResponse = new Promise<Response>((resolve) => {
+        finishPatch = resolve;
+      });
+      const readResponse = new Promise<Response>((resolve) => {
+        finishRead = resolve;
+      });
+      const fetchMock = vi.fn((input: string, init?: RequestInit): Promise<Response> => {
+        if (input === "/api/auth/csrf") return Promise.resolve(envelope({ csrf_token: "csrf-test" }));
+        if (init?.method === "PATCH") return patchResponse;
+        return readResponse;
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      const owner = controller(appClient());
+      owner.setForm({ ...rulePatchFormFromRule(resource()), detailed_outline: "修改" });
+      const pending = owner.submit();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "PATCH")).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(owner.getSnapshot().kind).toBe("reconciling");
+      const patchSignal = fetchMock.mock.calls.find(([, init]) => init?.method === "PATCH")?.[1]?.signal;
+      expect(patchSignal?.aborted).toBe(true);
+      finishPatch(
+        new Response(
+          JSON.stringify({
+            error_code: "auth.csrf_invalid",
+            params: {},
+            request_id: REQUEST,
+            trace_id: TRACE
+          }),
+          { status: 403, headers: { "content-type": "application/json" } }
+        )
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "PATCH")).toHaveLength(1);
+      expect(fetchMock.mock.calls.filter(([input]) => input === "/api/auth/csrf")).toHaveLength(1);
+      finishRead(envelope([resource()], { cursor: null, next_cursor: null, limit: 20, has_more: false }));
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(pending).resolves.toBeUndefined();
+      expect(owner.getSnapshot()).toMatchObject({ kind: "outcome_unknown", current: resource() });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("离线时销毁控制器会取消已暂停的PATCH 对账查询", async () => {
     const client = appClient();
     const key = qk.rules(PROJECT, { chapter_number: 2, volume_id: VOLUME });
@@ -149,6 +224,20 @@ describe("Rule PATCH", () => {
     expect(Object.isFrozen(body.hook_design)).toBe(true);
   });
 
+  it("粘贴整段钩子仅保留遗漏的作者意图，显式空数组仍可清空", () => {
+    const base = snapshotRule(resource());
+    const original = rulePatchFormFromRule(base);
+    const replace = (hook_design: string) =>
+      rulePatchBodyFromForm(base, original, { ...original, hook_design }).hook_design;
+    expect(replace('{"ending":"新钩子"}')).toEqual({
+      ending: "新钩子",
+      author_intents: base.hook_design["author_intents"]
+    });
+    expect(replace('{"author_intents":[]}')).toEqual({ author_intents: [] });
+    // JSON 单独未超限，但完整替换目标加回历史意图后超出 16 KiB。
+    expect(() => replace(JSON.stringify({ ending: "x".repeat(16 * 1024 - 30) }))).toThrow("未通过校验");
+  });
+
   it("细纲、完整写作约束与钩子组合变更不引入其他可写字段", () => {
     const base = snapshotRule(resource());
     const original = rulePatchFormFromRule(base);
@@ -179,7 +268,7 @@ describe("Rule PATCH", () => {
     const original = rulePatchFormFromRule(base);
     const body = rulePatchBodyFromForm(base, original, {
       ...original,
-      hook_design: JSON.stringify({ ...base.hook_design, ending_hook: "新的结尾" })
+      hook_design: JSON.stringify({ ending_hook: "新的结尾" })
     });
     expect(body.hook_design?.["author_intents"]).toEqual(base.hook_design["author_intents"]);
   });
@@ -216,6 +305,28 @@ describe("Rule PATCH", () => {
       expect(execute).not.toHaveBeenCalled();
       const next = owner.getSnapshot();
       expect(next.kind === "editing" && next.error instanceof Error).toBe(true);
+    }
+  );
+
+  it.each(["writing_constraints", "hook_design"] as const)(
+    "拒绝 %s 嵌套的不安全整数，允许字符串编号",
+    async (field) => {
+      const execute = vi.fn<NonNullable<RulePatchDependencies["execute"]>>();
+      const owner = controller(appClient(), { execute });
+      const state = owner.getSnapshot();
+      if (state.kind !== "editing") throw new Error("缺少编辑态");
+      owner.setForm({ ...state.form, [field]: '{"refs":[9007199254740993]}' });
+      await owner.submit();
+      expect(execute).not.toHaveBeenCalled();
+      const rejected = owner.getSnapshot();
+      if (rejected.kind !== "editing" || !(rejected.error instanceof Error))
+        throw new Error("未拒绝非法编号");
+      expect(rejected.error.message).toContain("安全整数");
+      const body = rulePatchBodyFromForm(state.base, state.original, {
+        ...state.form,
+        [field]: '{"refs":["9007199254740993",9007199254740991,1.25]}'
+      });
+      expect(body[field]).toMatchObject({ refs: ["9007199254740993", Number.MAX_SAFE_INTEGER, 1.25] });
     }
   );
 
@@ -336,6 +447,49 @@ describe("Rule PATCH", () => {
     const url = new URL(urls[0] ?? "", "https://example.invalid");
     expect(url.searchParams.get("chapter_number")).toBe("2");
     expect(url.searchParams.get("volume_id")).toBe(VOLUME);
+  });
+
+  it("精确章节读取中手动写缓存再取消不能确认 PATCH 目标已达成", async () => {
+    const client = appClient();
+    const key = qk.rules(PROJECT, { chapter_number: 2, volume_id: VOLUME });
+    const target = { ...resource(), revision: 2, detailed_outline: "目标细纲" };
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    const reply = () => envelope([target], { cursor: null, next_cursor: null, limit: 20, has_more: false });
+    const read = vi
+      .fn()
+      .mockReturnValueOnce(pending)
+      .mockImplementation(() => Promise.resolve(reply()));
+    vi.stubGlobal("fetch", read);
+    const execute = vi
+      .fn<NonNullable<RulePatchDependencies["execute"]>>()
+      .mockRejectedValue(new TypeError("断开"));
+    const owner = controller(client, { execute });
+    owner.setForm({ ...rulePatchFormFromRule(resource()), detailed_outline: target.detailed_outline });
+    try {
+      const writing = owner.submit();
+      await waitFor(() => {
+        expect(read).toHaveBeenCalledOnce();
+      });
+      const scope = { projectId: PROJECT, chapterNumber: 2, volumeId: VOLUME };
+      client.setQueryData(key, {
+        pages: [{ items: [target], cursor: null, next_cursor: null, scope }],
+        pageParams: [null]
+      });
+      await client.cancelQueries({ queryKey: key, exact: true });
+      await writing;
+      const state = owner.getSnapshot();
+      expect(state).toMatchObject({ kind: "outcome_unknown", current: null });
+      if (state.kind === "outcome_unknown") expect(state.readError).toBeInstanceOf(Error);
+      await owner.checkAgain();
+      expect(owner.getSnapshot()).toMatchObject({ kind: "succeeded", evidence: "observed", rule: target });
+      expect(execute).toHaveBeenCalledOnce();
+      expect(read).toHaveBeenCalledTimes(2);
+    } finally {
+      finish(reply());
+    }
   });
 
   it("unknown 对账不受写前 GET 的迟到旧响应覆盖", async () => {

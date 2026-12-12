@@ -6,5 +6,6 @@
 export {
   equalOperationJson as equalOutlineJson,
   freezeOperationJson as freezeOutlineJson,
-  waitForOperation as waitForOutlineOperation
+  waitForOperation as waitForOutlineOperation,
+  waitForWriteOperation
 } from "../../api/operation-utils.ts";

@@ -329,6 +329,15 @@ review_reports          # 审核报告落盘
 -- legacy NULL 表示无法证明审核过当前 Rule basis，后续 L3 submit_for_review=false 必须按 review.intent_requires_review 拒绝，
 -- 不能用 current Rule 猜回历史审核输入。
 
+legacy_review_unresolved # 历史在审章节缺少自动审核依据的只读迁移标记
+├── chapter_id (PK)
+├── tenant_id / project_id / chapter_id  # 复合 FK → 同租户同项目的章节
+├── chapter_revision    # 迁移时章节主 revision
+├── git_ref             # 迁移时正文 ref，可为 NULL
+├── created_at          # 标记写入时间
+-- 0019 在持锁预检后只为活动项目中无 auto request 的 REVIEWING 章节写入；不回填作者内容或猜测的审核基线。
+-- RLS 强制租户隔离，运行时角色只读；原章节演进后标记保留为审计但不得替代当前请求。
+
 graph_pending_patches   # GraphBuilder 的 pending 增量
 ├── id (PK)
 ├── project_id (FK)
@@ -766,7 +775,10 @@ event_store "1" <-- "*" event_store : cause_event_id
 | `review_reports` | `index(tenant_id, project_id, chapter_id, created_at desc, id desc)`；`index(tenant_id, project_id, reviewed_rule_id, reviewed_rule_revision)` | 每章可保留多份审核历史；Rule/intent 基线与 reviewed git ref 一起冻结。 |
 | `graph_pending_patches` | `index(tenant_id, project_id, status, created_at desc, id desc)`；`index(tenant_id, project_id, chapter_id, status)` | 支持后台扫描 pending patch 和章节页展示待处理图谱增量。 |
 | `event_store` | `primary key(event_id)`；`unique(tenant_id, project_id, stream_id, stream_revision)`；`index(tenant_id, project_id, created_at desc, event_id desc)`；`index(tenant_id, project_id, kind, created_at desc, event_id desc)`；`index(kind, created_at, event_id)`（system auto-review scan）；`index(tenant_id, cause_event_id)`；`index(tenant_id, trace_id, created_at desc)` | EventStore 是审计和 replay 底座；同一 stream 的 revision 不能重复，system scan 只枚举 durable intent 后再回 tenant transaction。 |
+| `event_store` 章节历史检索 | 只读生成列 `chapter_stream_key` 保存章节物理流的归一化名称；部分索引 `index(tenant_id, chapter_stream_key) where chapter_stream_key is not null` | 在租户 RLS 内定位章节规范流和大小写不同的历史物理流；不改变原始流名或 revision 身份。新增存储生成列会持表锁并重写既有行，升级应选择合适的维护窗口。 |
+| `event_store` 审核请求检索 | 0020 添加只读生成列 `review_stream_key`、`review_entity_key`、`review_payload_key`。部分索引分别使用租户与流键、租户与项目及实体键、租户与项目及载荷键 | 仅存储可匹配章节标识长度的归一化归属提示，原始事件保留完整内容。普通角色仍按原表 RLS 读取。 |
 | `auto_review_scan_workset` | `primary key(request_id)`；`index(created_at, request_id)`；`request_id` 引用 `event_store`；包含 `tenant_id`、请求时间与变更代次 | 自动审核候选的可重建派生工作集。事件追加同事务标记候选，合法结算经租户事务复核后按代次移除，损坏事实保留供扫描诊断。完整规则见 `../services/auto-review-spec.md §6.1.1`。 |
+| `legacy_review_unresolved` | `primary key(chapter_id)`；复合 FK `(tenant_id, project_id, chapter_id)` 引用章节 | 历史审核依据缺失标记；只读匹配原 revision 和可空 Git ref，详见 `../services/auto-review-spec.md §4.1`。 |
 | `snapshots` | `unique(tenant_id, project_id, entity_ref_hash, snapshot_version, at_event_id)`；`index(tenant_id, project_id, entity_ref_hash, created_at desc)` | `entity_ref` 是 JSONB，唯一约束使用规范化 JSON 后的稳定 hash。 |
 | `story_arcs` | `index(tenant_id, project_id)`；如范围查询成为热点，再加 `gist(chapter_range)` 或启用 `btree_gist` 后建组合 GiST | 支持按章节范围查 story arc；M1 先不为低频范围查询引入额外扩展。 |
 | `conversations` | `unique(tenant_id, project_id)`；`unique(tenant_id, project_id, id)`（供消息复合 FK） | M1 每项目恰好一个服务端主会话；API 不接受客户端选择 conversation。`revision` 从 0 起按消息单调递增，CAS 先由主键定位单行，无需为 revision 另建索引。 |
@@ -839,6 +851,7 @@ CREATE POLICY <table_name>_tenant_delete ON <table_name>
 | 知识图谱事实表 | `characters` / `plot_events` / `plotlines` / `foreshadowings` / `conflicts` / `factions` / `locations` / `items` / `world_rules` / `power_systems` | 启用默认 tenant policy。AGE 图查询必须通过 Knowledge Graph Service，不能绕过 PG 侧 tenant 过滤。 |
 | AGE 内部表 | `ag_catalog.*`（AGE 节点 / 边持久化） | **不在 RLS 范围**——AGE 把图数据存在 PG 系统表里，RLS policy 不生效。租户隔离全靠 `KnowledgeGraphService` 应用层兜底：节点 properties 冗余 `tenant_id` + 所有 Cypher 强制 `WHERE n.tenant_id = $tenant_id` filter（详见 §2 多租户安全硬约束）。`ag_catalog` 仅 `KnowledgeGraphService` 内部可访问，业务层禁止 import 底层 `ageDriver`。 |
 | 审核与图谱 pending | `review_reports` / `graph_pending_patches` | 启用默认 tenant policy。后台 GraphBuilder / Reviewer 写入时也必须设置 `app.tenant_id`。 |
+| 历史审核依据缺失 | `legacy_review_unresolved` | 启用并强制 tenant RLS；运行时 app/system 角色仅可读取，标记只由迁移管理事务写入。 |
 | 事件与快照 | `event_store` / `snapshots` | 启用默认 tenant policy。EventStore append / replay / query 都必须在事务中设置 `app.tenant_id`。 |
 | 灵感与离线同步 | `inspirations` | 启用默认 tenant policy。`project_id nullable` 不影响 tenant 隔离；跨端同步冲突处理仍以 `tenant_id + id + revision` 为边界。 |
 | 扩展 Agent 配置 | `extension_agent_configs` | 启用默认 tenant policy。启停扩展、模型覆盖、优先级调整必须同时走 service 层权限校验。 |

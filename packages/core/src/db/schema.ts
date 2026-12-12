@@ -16,6 +16,7 @@
  * auth 表：M1 方案甲后端自管 session，故 `users` / `sessions` 镜像在此（供 AuthRepository 写带类型查询）；
  * `accounts` / `verification_tokens`（OAuth / 邮箱验证）M1 不用，留 Phase 2 接 NextAuth 时补，暂不在 core schema。
  */
+import { sql } from "drizzle-orm";
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import {
   bigint,
@@ -352,6 +353,18 @@ export const eventStore = pgTable("event_store", {
     .references(() => projects.id, { onDelete: "restrict" }),
   streamId: text("stream_id").notNull(),
   streamRevision: integer("stream_revision").notNull(),
+  chapterStreamKey: text("chapter_stream_key").generatedAlwaysAs(
+    sql`CASE WHEN octet_length(stream_id) = 44 AND lower(left(stream_id, 8)) = 'chapter:' THEN lower(stream_id) END`
+  ),
+  reviewStreamKey: text("review_stream_key").generatedAlwaysAs(
+    sql`CASE WHEN kind = 'review.auto_requested' AND octet_length(stream_id) = 44 THEN lower(stream_id) END`
+  ),
+  reviewEntityKey: text("review_entity_key").generatedAlwaysAs(
+    sql`CASE WHEN kind = 'review.auto_requested' AND octet_length(entity_ref->>'id') = 36 THEN lower(entity_ref->>'id') END`
+  ),
+  reviewPayloadKey: text("review_payload_key").generatedAlwaysAs(
+    sql`CASE WHEN kind = 'review.auto_requested' AND octet_length(payload->>'chapter_id') = 36 THEN lower(payload->>'chapter_id') END`
+  ),
   kind: text("kind").notNull(),
   kindVersion: integer("kind_version").notNull().default(1),
   actorType: text("actor_type"),
@@ -375,6 +388,15 @@ export const autoReviewScanWorkset = pgTable("auto_review_scan_workset", {
     .references(() => tenants.id, { onDelete: "restrict" }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
   generation: uuid("generation").notNull().defaultRandom()
+});
+
+export const legacyReviewUnresolved = pgTable("legacy_review_unresolved", {
+  chapterId: uuid("chapter_id").primaryKey(),
+  tenantId: uuid("tenant_id").notNull(),
+  projectId: uuid("project_id").notNull(),
+  chapterRevision: integer("chapter_revision").notNull(),
+  gitRef: text("git_ref"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
 });
 
 export const llmUsageEvents = pgTable("llm_usage_events", {

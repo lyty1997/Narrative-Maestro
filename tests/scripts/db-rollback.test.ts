@@ -31,6 +31,7 @@ function makeFixture(queryStatus: number) {
   const rollbackPath = path.join(scriptsDir, "db-rollback.sh");
   cpSync(SOURCE_SCRIPT, rollbackPath);
   cpSync(SOURCE_ENV_HELPER, path.join(scriptsLibDir, "env-file.sh"));
+  cpSync("scripts/lib/migration-psql.sh", path.join(scriptsLibDir, "migration-psql.sh"));
   writeFileSync(path.join(root, ".env.example"), "POSTGRES_USER=narrative\nPOSTGRES_DB=narrative_maestro\n");
 
   const dockerPath = path.join(binDir, "docker");

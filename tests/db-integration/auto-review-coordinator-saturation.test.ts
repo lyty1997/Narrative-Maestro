@@ -15,6 +15,8 @@ import {
   loadDbPoolConfigFromEnv
 } from "@narrative-maestro/core";
 import { createUuidV7 } from "@narrative-maestro/shared";
+import { roles } from "./test-roles.ts";
+import { parseTestDatabaseUrl } from "../../scripts/lib/test-database-target.ts";
 
 const unusedSettlementSource = {
   reconcile: () => Promise.reject(new Error("不得进行租户写入")),
@@ -22,9 +24,9 @@ const unusedSettlementSource = {
 };
 
 async function faultProxy(databaseUrl: string) {
-  const target = new URL(databaseUrl);
+  const target = parseTestDatabaseUrl(databaseUrl, "测试代理连接");
   const host = target.hostname;
-  const port = Number(target.port || "5432");
+  const port = Number(target.port);
   let dropReplies = false;
   let refuse = false;
   const sockets = new Set<Socket>();
@@ -260,13 +262,13 @@ describe("自动审核扫描池与故障恢复", () => {
     };
     try {
       await expect(source.reconcile(candidate)).resolves.toBe(false);
-      await observer`alter role app_user bypassrls`;
+      await observer`alter role ${observer(roles.app)} bypassrls`;
       await expect(source.reconcile(candidate)).rejects.toMatchObject({ reason: "role_invalid" });
-      await observer`alter role app_user nobypassrls`;
+      await observer`alter role ${observer(roles.app)} nobypassrls`;
       await expect(source.reconcile(candidate)).resolves.toBe(false);
     } finally {
       try {
-        await observer`alter role app_user nobypassrls`;
+        await observer`alter role ${observer(roles.app)} nobypassrls`;
       } finally {
         await Promise.all([source.close(), observer.end()]);
       }
@@ -279,11 +281,22 @@ describe("自动审核扫描池与故障恢复", () => {
       const config = loadDbPoolConfigFromEnv(process.env);
       const probe = postgres(config.systemDatabaseUrl, { max: 1, connect_timeout: 3 });
       try {
-        const capacity = await probe<{ db: string; maximum: number; reserved: number }[]>`
+        const capacity = await probe<
+          { db: string; marker: string | null; maximum: number; reserved: number; extra_reserved: number }[]
+        >`
           select current_database() as db, current_setting('max_connections')::int as maximum,
-                 current_setting('superuser_reserved_connections')::int as reserved
+                 current_setting('superuser_reserved_connections')::int as reserved,
+                 coalesce(current_setting('reserved_connections', true), '0')::int as extra_reserved,
+                 shobj_description(d.oid, 'pg_database') as marker from pg_database d where d.datname=current_database()
         `;
-        if (capacity[0]?.db !== "nm255_capacity" || capacity[0].maximum !== 6 || capacity[0].reserved !== 1)
+        const row = capacity[0];
+        const run = /^nm_test_app_([a-f0-9]{24})$/u.exec(roles.app)?.[1];
+        const dedicated = run
+          ? process.env["NM_TEST_MAINTENANCE_DB"] === "nm255_capacity" &&
+            row?.db === `nm_test_${run}` &&
+            row.marker === `narrative-maestro-test:${run}`
+          : row?.db === "nm255_capacity";
+        if (!dedicated || row?.maximum !== 6 || row.reserved !== 1 || row.extra_reserved !== 0)
           throw new Error("连接耗尽实验仅允许专门创建的低配隔离数据库");
       } finally {
         await probe.end({ timeout: 1 });

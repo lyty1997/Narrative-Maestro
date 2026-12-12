@@ -590,6 +590,56 @@ describe.skipIf(!giteaConfigured)("A.11-P6 真 Gitea + 真 PG e2e", () => {
       lastCommitSha: shaR
     });
     expect(await chapterService.getChapterDetail(ctx, chapterId)).toEqual(reviewing);
+
+    // 旧版已审核章节可能带着两个物理流完成升级。两个操作都将改变正文，错误必须发生在推送前。
+    await client.system`UPDATE chapters SET status='APPROVED',revision=revision+1 WHERE id=${chapterId}`;
+    await client.system`INSERT INTO event_store
+      (event_id, tenant_id, project_id, stream_id, stream_revision, kind, actor_type, entity_ref, payload, cause_event_id, git_ref)
+      SELECT ${createUuidV7()},tenant_id,project_id,upper(stream_id),1,kind,actor_type,entity_ref,payload,cause_event_id,git_ref
+      FROM event_store WHERE project_id=${projectId} AND kind='review.auto_requested'`;
+    const changedDraft = await saveDraft(
+      ctx,
+      chapterId,
+      "修改后待复审的正文",
+      reviewing.chapter.draftRevision
+    );
+    const before = await mustReadChapter(ctx, chapterId);
+    const retry = {
+      chapterId,
+      chapterRevision: before.revision,
+      submitForReview: true,
+      reviewRuleId: ruleId,
+      reviewRuleRevision: 1,
+      commitMessage: "再次送审"
+    };
+    await expect(
+      chapterService.publish(
+        ctx,
+        mkReq(),
+        {
+          ...retry,
+          draftRevision: changedDraft,
+          baseGitRef: shaR
+        },
+        mkOpts("chapter.publish")
+      )
+    ).rejects.toMatchObject({ code: "system.unknown" });
+    await expect(
+      chapterService.revert(
+        ctx,
+        mkReq(),
+        {
+          ...retry,
+          targetSha: sha2
+        },
+        mkOpts("chapter.revert")
+      )
+    ).rejects.toMatchObject({ code: "system.unknown" });
+    expect(await gitea.getFile(`repos/${projectId}`, "chapters/v01/ch001.md", "main")).toMatchObject({
+      content: v1,
+      lastCommitSha: shaR
+    });
+    expect(await mustReadChapter(ctx, chapterId)).toEqual(before);
   });
 
   it.each(["publish", "revert"] as const)("真 Gitea %s 后 Rule 并发变更时 PG 拒绝跳过审核", async (mode) => {

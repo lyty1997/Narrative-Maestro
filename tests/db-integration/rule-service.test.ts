@@ -283,6 +283,10 @@ describe("RuleService 真 PG", () => {
       ).rejects.toMatchObject({ code: "outline.not_found", httpStatus: 404 });
     }
     await client.system`update outlines set deleted_at = now() where id = ${own}`;
+    // 同一版本省略钩子仍是 no-op，显式提交钩子则必须验证引用当前有效。
+    await expect(
+      service.patchRule(ctx, mkReq(), { ruleId: created.result.id, revision: 1 })
+    ).resolves.toMatchObject({ revision: 1, hookDesign: validHook });
     await expect(
       service.patchRule(ctx, mkReq(), { ruleId: created.result.id, revision: 1, hookDesign: validHook })
     ).rejects.toMatchObject({ code: "outline.not_found", httpStatus: 404 });

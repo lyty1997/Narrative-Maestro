@@ -4,31 +4,89 @@
  * 文件摘要：在租户 RLS 内读取章节最新自动审核事实及其幂等状态。
  */
 
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, isNull, notExists, or, sql } from "drizzle-orm";
 
-import { eventStore, idempotencyKeys } from "../../db/schema.ts";
+import { chapters, eventStore, idempotencyKeys, legacyReviewUnresolved, projects } from "../../db/schema.ts";
 import type { DbTransaction } from "../../db/transaction.ts";
-import type { IdempotencyRecord } from "../../domain/records.ts";
+import type { ChapterRecord, IdempotencyRecord } from "../../domain/records.ts";
 import type { AutoReviewProjectionRepository } from "../auto-review-projection-repository.ts";
 import type { AutoReviewEventRecord } from "../eventstore-repository.ts";
 import { toIdempotencyRecord } from "./mappers.ts";
+import { eventRecordFields } from "./auto-review-event-fields.ts";
+
+function chapterRequests(tenantId: string, projectId: string, chapterId: string) {
+  const id = chapterId.toLowerCase();
+  return and(
+    eq(eventStore.tenantId, tenantId),
+    sql`${eventStore.kind} = 'review.auto_requested'`,
+    or(
+      eq(eventStore.reviewStreamKey, `chapter:${id}`),
+      and(
+        eq(eventStore.projectId, projectId),
+        or(eq(eventStore.reviewEntityKey, id), eq(eventStore.reviewPayloadKey, id))
+      )
+    )
+  );
+}
 
 export class PgAutoReviewProjectionRepository implements AutoReviewProjectionRepository {
   constructor(private readonly tx: DbTransaction) {}
 
-  async findLatestRequest(chapterId: string): Promise<AutoReviewEventRecord | null> {
+  async findLatestRequest(
+    chapter: Pick<ChapterRecord, "tenantId" | "projectId" | "id">
+  ): Promise<AutoReviewEventRecord | "ambiguous" | null> {
+    // 不同物理流的 revision 不可比较；每条流先取最新请求，多个流必须 fail closed。
     const rows = await this.tx
-      .select()
+      .selectDistinctOn([eventStore.projectId, eventStore.streamId], eventRecordFields)
       .from(eventStore)
-      .where(
+      .where(chapterRequests(chapter.tenantId, chapter.projectId, chapter.id))
+      .orderBy(eventStore.projectId, eventStore.streamId, desc(eventStore.streamRevision))
+      .limit(2);
+    if (rows.length > 1) return "ambiguous";
+    return rows[0] ?? null;
+  }
+
+  async isLegacyUnresolved(input: {
+    readonly tenantId: string;
+    readonly projectId: string;
+    readonly chapterId: string;
+    readonly chapterRevision: number;
+    readonly gitRef: string | null;
+  }): Promise<boolean> {
+    // 同一 SQL 快照复核章节、标记与请求缺失，避免 READ COMMITTED 下分次查询掩盖新请求。
+    const requests = this.tx
+      .select({ eventId: eventStore.eventId })
+      .from(eventStore)
+      .where(chapterRequests(input.tenantId, input.projectId, input.chapterId));
+    const rows = await this.tx
+      .select({ chapterId: legacyReviewUnresolved.chapterId })
+      .from(legacyReviewUnresolved)
+      .innerJoin(
+        chapters,
         and(
-          eq(eventStore.streamId, `chapter:${chapterId.toLowerCase()}`),
-          eq(eventStore.kind, "review.auto_requested")
+          eq(chapters.id, legacyReviewUnresolved.chapterId),
+          eq(chapters.tenantId, legacyReviewUnresolved.tenantId),
+          eq(chapters.projectId, legacyReviewUnresolved.projectId)
         )
       )
-      .orderBy(desc(eventStore.streamRevision))
+      .innerJoin(projects, and(eq(projects.id, chapters.projectId), eq(projects.tenantId, chapters.tenantId)))
+      .where(
+        and(
+          eq(legacyReviewUnresolved.tenantId, input.tenantId),
+          eq(legacyReviewUnresolved.projectId, input.projectId),
+          eq(legacyReviewUnresolved.chapterId, input.chapterId),
+          eq(legacyReviewUnresolved.chapterRevision, input.chapterRevision),
+          sql`${legacyReviewUnresolved.gitRef} IS NOT DISTINCT FROM ${input.gitRef}`,
+          eq(chapters.revision, legacyReviewUnresolved.chapterRevision),
+          sql`${chapters.gitRef} IS NOT DISTINCT FROM ${legacyReviewUnresolved.gitRef}`,
+          eq(chapters.status, "REVIEWING"),
+          isNull(chapters.deletedAt),
+          isNull(projects.deletedAt),
+          notExists(requests)
+        )
+      )
       .limit(1);
-    return rows[0] ?? null;
+    return rows.length === 1;
   }
 
   async findOperation(input: {

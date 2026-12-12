@@ -12,6 +12,7 @@ import type { TenantDb, WithTenantTransaction } from "../db/transaction.ts";
 import type { PublishChapterCommand, RevertChapterCommand } from "../domain/commands.ts";
 import type { ChapterRecord, RuleRecord } from "../domain/records.ts";
 import { ConflictDomainError, DomainError } from "../errors.ts";
+import { reviewSubmissionStream } from "./auto-review-trigger.ts";
 import { freezeReviewBasis } from "./frozen-review-basis.ts";
 
 type ReviewCommand = Readonly<PublishChapterCommand | RevertChapterCommand>;
@@ -171,6 +172,8 @@ export async function validateChapterReviewBasis(args: {
       context.chapter_number !== chapter.chapterNumber
     )
       throw new Error("发布审核快照的章节归属不一致");
+    // publish/revert 在这段只读事务之后才会提交 Git，已存在的流冲突须在此拒绝。
+    await reviewSubmissionStream(tx, chapter);
     return context.review_basis;
   }
 

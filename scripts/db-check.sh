@@ -14,8 +14,7 @@ cd "$ROOT_DIR"
 ensure_private_env_file "$ROOT_DIR/.env" "$ROOT_DIR/.env.example"
 
 set -a
-# shellcheck disable=SC1091
-. ./.env
+source_private_env_file ./.env
 set +a
 
 docker compose --env-file .env -f deploy/docker-compose.dev.yml exec -T postgres \

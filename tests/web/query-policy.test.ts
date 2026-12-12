@@ -11,6 +11,8 @@ import { ApiError } from "../../apps/web/src/api/client.ts";
 import {
   invalidateChapterDraft,
   invalidateProjectList,
+  invalidateRuleLists,
+  readWithQuerySignal,
   removeChapterDraft
 } from "../../apps/web/src/api/query-cache.ts";
 import { qk } from "../../apps/web/src/api/query-keys.ts";
@@ -213,6 +215,154 @@ describe("retry ownership", () => {
       expect(queryFn).toHaveBeenCalledTimes(1);
     } finally {
       unsubscribe();
+      client.clear();
+    }
+  });
+
+  it("创建前已发出的首次项目 GET 不会结算写入后的刷新", async () => {
+    const client = createAppQueryClient("browser");
+    const key = qk.projects();
+    let finish: ((value: string[]) => void) | undefined;
+    const previous = new Promise<string[]>((resolve) => {
+      finish = resolve;
+    });
+    const read = vi
+      .fn<() => Promise<string[]>>()
+      .mockReturnValueOnce(previous)
+      .mockResolvedValue([PROJECT_ID]);
+    const observer = new QueryObserver(client, { queryKey: key, queryFn: read });
+    const unsubscribe = observer.subscribe(() => undefined);
+    try {
+      expect(read).toHaveBeenCalledTimes(1);
+      const refresh = invalidateProjectList(client);
+      finish?.([]);
+      await refresh;
+      expect(client.getQueryData(key)).toEqual([PROJECT_ID]);
+      expect(read).toHaveBeenCalledTimes(2);
+    } finally {
+      finish?.([]);
+      unsubscribe();
+      client.clear();
+    }
+  });
+
+  it.each([false, true])(
+    "活动的项目列表离线暂停时把刷新尚未完成交给创建表单（缓存写入 %s）",
+    async (writeCache) => {
+      const client = createAppQueryClient("browser");
+      const key = qk.projects();
+      client.setQueryData(key, { pages: [], pageParams: [] });
+      const read = vi.fn(() => Promise.resolve({ pages: [], pageParams: [] }));
+      const observer = new QueryObserver(client, { queryKey: key, queryFn: read });
+      const unsubscribe = observer.subscribe(() => undefined);
+      const stop = client.getQueryCache().subscribe((event) => {
+        if (writeCache && event.type === "updated" && event.action.type === "fetch")
+          client.setQueryData(key, { pages: [], pageParams: [] });
+      });
+      try {
+        onlineManager.setOnline(false);
+        await expect(invalidateProjectList(client)).rejects.toThrow("尚未完成");
+        expect(client.getQueryState(key)?.fetchStatus).toBe("idle");
+        expect(client.getQueryState(key)?.isInvalidated).toBe(!writeCache);
+        expect(read).not.toHaveBeenCalled();
+      } finally {
+        stop();
+        unsubscribe();
+        client.clear();
+        onlineManager.setOnline(true);
+      }
+    }
+  );
+
+  it("无取消信号的离线刷新失败后取消暂停读取，卸载后重连不续发", async () => {
+    const client = createAppQueryClient("browser");
+    const key = qk.projects();
+    client.setQueryData(key, { pages: [], pageParams: [] });
+    const read = vi.fn(() => Promise.resolve({ pages: [], pageParams: [] }));
+    const observer = new QueryObserver(client, { queryKey: key, queryFn: read });
+    client.mount();
+    const unsubscribe = observer.subscribe(() => undefined);
+    try {
+      onlineManager.setOnline(false);
+      await expect(invalidateProjectList(client)).rejects.toThrow("尚未完成");
+      expect(client.getQueryState(key)?.fetchStatus).toBe("idle");
+      unsubscribe();
+      onlineManager.setOnline(true);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(read).not.toHaveBeenCalled();
+    } finally {
+      unsubscribe();
+      client.unmount();
+      client.clear();
+      onlineManager.setOnline(true);
+    }
+  });
+
+  it("一个规则列表刷新失败时取消同次刷新仍在进行的其他列表", async () => {
+    const client = createAppQueryClient("browser");
+    const first = qk.rules(PROJECT_ID);
+    const second = qk.rules(PROJECT_ID, { chapter_number: 3 });
+    client.setQueryData(first, []);
+    client.setQueryData(second, []);
+    const failure = new Error("first rule list failed");
+    const cancelled = vi.fn();
+    const firstObserver = new QueryObserver(client, {
+      queryKey: first,
+      queryFn: () => Promise.reject(failure),
+      retry: false
+    });
+    const secondObserver = new QueryObserver(client, {
+      queryKey: second,
+      queryFn: ({ signal }) =>
+        new Promise<never>((_resolve, reject) => {
+          signal.addEventListener("abort", () => {
+            cancelled();
+            reject(signal.reason instanceof Error ? signal.reason : new Error("cancelled"));
+          });
+        }),
+      retry: false
+    });
+    const stopFirst = firstObserver.subscribe(() => undefined);
+    const stopSecond = secondObserver.subscribe(() => undefined);
+    try {
+      await expect(invalidateRuleLists(client, PROJECT_ID, new AbortController().signal)).rejects.toBe(
+        failure
+      );
+      expect(cancelled).toHaveBeenCalledOnce();
+      expect(client.getQueryState(second)?.fetchStatus).toBe("idle");
+    } finally {
+      stopFirst();
+      stopSecond();
+      client.clear();
+    }
+  });
+
+  it("旧读取等待被取消时不得取消已由新 owner 接管的同一查询", async () => {
+    const client = createAppQueryClient("browser");
+    const key = qk.projects();
+    const filters = { queryKey: key, exact: true };
+    const abort = new AbortController();
+    const cancelled = vi.fn();
+    let finish: ((value: string[]) => void) | undefined;
+    const options = {
+      queryKey: key,
+      queryFn: ({ signal }: { signal: AbortSignal }) =>
+        new Promise<string[]>((resolve) => {
+          finish = resolve;
+          signal.addEventListener("abort", cancelled);
+        })
+    };
+    try {
+      const previous = readWithQuerySignal(client, filters, abort.signal, () => client.query(options));
+      const next = readWithQuerySignal(client, filters, undefined, () => client.query(options));
+      abort.abort();
+      await expect(previous).rejects.toMatchObject({ name: "AbortError" });
+      expect(cancelled).not.toHaveBeenCalled();
+      finish?.([PROJECT_ID]);
+      await expect(next).resolves.toEqual([PROJECT_ID]);
+    } finally {
+      abort.abort();
+      finish?.([]);
       client.clear();
     }
   });

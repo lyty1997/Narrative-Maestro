@@ -19,8 +19,7 @@ cd "$ROOT_DIR"
 ensure_private_env_file "$ROOT_DIR/.env" "$ROOT_DIR/.env.example"
 
 set -a
-# shellcheck disable=SC1091
-. ./.env
+source_private_env_file ./.env
 set +a
 
 : "${GITEA_ADMIN_USER:?GITEA_ADMIN_USER 未设置（见 .env.example）}"

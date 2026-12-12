@@ -42,6 +42,7 @@ export type ResolveAutoReviewInput = z.infer<typeof ResolveInputSchema>;
 
 export interface ResolvedAutoReviewRequest {
   readonly requestId: string;
+  readonly streamId: string;
   readonly projectId: string;
   readonly chapterId: string;
   readonly userId: string;
@@ -113,10 +114,13 @@ export function autoReviewWorkItemToDispatch(item: Readonly<AutoReviewWorkItem>)
     throw notFound();
   const payload = parsed.data;
   return {
-    tenantContext: { tenantId: item.tenantId, userId: payload.requested_by_user_id },
+    tenantContext: {
+      tenantId: item.tenantId.toLowerCase(),
+      userId: payload.requested_by_user_id.toLowerCase()
+    },
     command: {
       autoReviewRequestId: item.requestId,
-      chapterId: payload.chapter_id,
+      chapterId: payload.chapter_id.toLowerCase(),
       chapterRevision: payload.chapter_revision,
       gitRef: payload.git_ref,
       round: payload.round
@@ -171,22 +175,28 @@ export async function resolveAutoReviewRequest(
     throw notFound();
   const settlement = classifyReviewSettlement(event, payload, settlements);
   if (settlement.kind === "invalid") throw notFound();
-  // 只有未结算请求需要匹配当前待审核章节；合法终态仍须允许同 key 重放。
-  if (
-    settlement.kind === "none" &&
-    (chapter.status !== "REVIEWING" ||
+  if (settlement.kind === "none") {
+    if (
+      chapter.status !== "REVIEWING" ||
       chapter.revision !== payload.chapter_revision ||
-      chapter.gitRef !== payload.git_ref)
-  )
-    throw notFound();
+      chapter.gitRef !== payload.git_ref
+    )
+      throw notFound();
+    // 领取时已持章节锁。与详情使用同一归属查询，避免按 ID 单查绕过跨物理流冲突。
+    const latest = await tx.autoReviewProjection.findLatestRequest(chapter);
+    if (latest === "ambiguous" || latest?.streamId !== event.streamId || latest.projectId !== event.projectId)
+      throw notFound();
+  }
   const resolvedSettlement = settlement.kind === "none" ? null : settlement;
+  // UUID 用于业务查询；物理流名及用于幂等校验的冻结载荷保留事件原值。
   freezeSnapshot(payload);
   if (resolvedSettlement?.kind === "failed") freezeSnapshot(resolvedSettlement.params);
   return Object.freeze({
     requestId: event.eventId,
+    streamId: event.streamId,
     projectId: event.projectId,
-    chapterId: payload.chapter_id,
-    userId: payload.requested_by_user_id,
+    chapterId: payload.chapter_id.toLowerCase(),
+    userId: payload.requested_by_user_id.toLowerCase(),
     payload,
     settlement: resolvedSettlement === null ? null : Object.freeze(resolvedSettlement),
     idempotencyKey: requested.idempotencyKey,

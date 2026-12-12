@@ -14,20 +14,11 @@ cd "$ROOT_DIR"
 ensure_private_env_file "$ROOT_DIR/.env" "$ROOT_DIR/.env.example"
 
 set -a
-# shellcheck disable=SC1091
-. ./.env
+source_private_env_file ./.env
 set +a
 
-# 灌 SQL（迁移 DDL / 事务）：ON_ERROR_STOP=1 使任何语句出错即中止 → 外层事务未达 COMMIT，连接断开时隐式回滚。
-run_sql() {
-  docker compose --env-file .env -f deploy/docker-compose.dev.yml exec -T postgres \
-    psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-narrative}" -d "${POSTGRES_DB:-narrative_maestro}"
-}
-# 查询（-tAX：仅数据行 / 不对齐 / 不读 psqlrc）：读账本已应用版本，每行一个 version。
-query_sql() {
-  docker compose --env-file .env -f deploy/docker-compose.dev.yml exec -T postgres \
-    psql -tAX -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-narrative}" -d "${POSTGRES_DB:-narrative_maestro}"
-}
+# shellcheck source=scripts/lib/migration-psql.sh
+. "$ROOT_DIR/scripts/lib/migration-psql.sh"
 
 # 迁移账本（#36）。刻意放独立 schema nm_meta 而非 public：
 #   0001 里的 `GRANT ... ON ALL TABLES IN SCHEMA public TO system_role` 与 `ALTER DEFAULT PRIVILEGES
@@ -84,7 +75,7 @@ for migration in packages/core/migrations/*.sql; do
     continue
   fi
   echo "▶ 应用迁移：$version"
-  if [[ "$version" == "0014_review_report_basis" || "$version" == "0017_review_upgrade_boundary" ]]; then
+  if [[ "$version" == "0014_review_report_basis" || "$version" == "0017_review_upgrade_boundary" || "$version" == "0019_legacy_review_unresolved" || "$version" == "0020_review_request_streams" ]]; then
     target_id="$(query_sql <<< "SELECT system_identifier::text || '/' || (SELECT oid FROM pg_database WHERE datname=current_database())::text FROM pg_control_system()")"
     node --experimental-transform-types scripts/migrate-review-basis.mjs "$version" "$target_id"
     applied_now=$((applied_now + 1))
@@ -96,13 +87,7 @@ for migration in packages/core/migrations/*.sql; do
     applied_now=$((applied_now + 1))
     continue
   fi
-  # 外层事务把「迁移 DDL」与「写账本」绑成原子：任一失败整体回滚，杜绝「apply 成功却没记账」的账本漂移。
-  # 迁移文件内部的 BEGIN 都是 DO $$ 块（PL/pgSQL），非 SQL 事务控制，可安全嵌在外层事务内。
-  {
-    echo "BEGIN;"
-    cat "$migration"
-    printf "\nINSERT INTO nm_meta.schema_migrations(version) VALUES ('%s');\nCOMMIT;\n" "$version"
-  } | run_sql
+  run_sql "INSERT INTO nm_meta.schema_migrations(version) VALUES ('$version');" < "$migration"
   applied_now=$((applied_now + 1))
 done
 

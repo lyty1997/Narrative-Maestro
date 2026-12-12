@@ -13,6 +13,58 @@ const RESPONSE_FAILURES = new Set([
   "malformed_success_envelope",
   "malformed_error_envelope"
 ]);
+const WRITE_TIMEOUT_MS = 30_000;
+
+/** 只解析用户编辑的 JSON。历史快照仍按原有读取合同处理，避免未编辑字段阻塞其他修改。 */
+export function parseFormJsonObject(
+  text: string,
+  field: string,
+  InputError: new (message: string) => Error
+): Record<string, unknown> {
+  const invalid = () => new InputError(`${field}必须是有效的 JSON 对象。`);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text, (_key: string, value: unknown) => {
+      // 嵌套的长编号在 JSON.parse 时就可能被舍入，不能再用它比较草稿或生成写入身份。
+      if (typeof value === "number" && Number.isInteger(value) && !Number.isSafeInteger(value))
+        throw new InputError(`${field}中的数字超出安全整数范围，请将长编号写成字符串。`);
+      return value;
+    });
+  } catch (error: unknown) {
+    if (error instanceof InputError) throw error;
+    throw invalid();
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw invalid();
+  return parsed as Record<string, unknown>;
+}
+
+/** 本地等待有界；服务端可能仍在提交，因此超时必须沿用未知结果处理。 */
+export async function waitForWriteOperation<T>(
+  operation: (signal: AbortSignal, assertActive: () => void) => Promise<T>,
+  parentSignal: AbortSignal,
+  assertActive: () => void
+): Promise<T> {
+  const deadline = new AbortController();
+  const timer = setTimeout(() => {
+    deadline.abort(new Error("写请求等待超时"));
+  }, WRITE_TIMEOUT_MS);
+  const signal = AbortSignal.any([parentSignal, deadline.signal]);
+  const assertWriteActive = (): void => {
+    assertActive();
+    signal.throwIfAborted();
+  };
+  try {
+    return await waitForOperation(
+      Promise.resolve().then(() => {
+        assertWriteActive();
+        return operation(signal, assertWriteActive);
+      }),
+      signal
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /** 只有该命令业务事务内的确定失败能结算旧身份。前置拒绝只说明本次没有写入。 */
 export function classifyIdempotentWriteFailure(

@@ -63,7 +63,9 @@ function isActorType(value: string): value is ActorType {
 // 防非 repo 路径 / backfill 写入畸形 jsonb 后被当成合法 EntityRef（消费方读 entityRef.id 运行时 undefined）。
 const EntityRefSchema = z.object({ kind: z.string().min(1), id: z.string().min(1) });
 
-export function toEventStoreRecord(row: typeof eventStore.$inferSelect): EventStoreRecord {
+export function toEventStoreRecord(
+  row: Pick<typeof eventStore.$inferSelect, keyof EventStoreRecord>
+): EventStoreRecord {
   if (row.actorType === null || !isActorType(row.actorType)) {
     throw new Error(`event_store.actor_type 非法或为空：${String(row.actorType)}`);
   }

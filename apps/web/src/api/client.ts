@@ -155,6 +155,27 @@ export class ApiClientContractError extends Error {
   }
 }
 
+// 保留错误响应的传输状态，供调用方区分网关 5xx 与损坏的成功数据；不把未验证响应体作为业务错误。
+const responseContractStatuses = new WeakMap<ApiClientContractError, number>();
+
+export function apiContractResponseStatus(error: ApiClientContractError): number | undefined {
+  return responseContractStatuses.get(error);
+}
+
+/** 暂时无法读取时，调用方仍可展示同一会话先前取得的本地内容。 */
+export function isTemporaryApiReadFailure(error: unknown): boolean {
+  const status =
+    error instanceof ApiError
+      ? error.httpStatus
+      : error instanceof ApiClientContractError
+        ? apiContractResponseStatus(error)
+        : undefined;
+  return (
+    error instanceof ApiPreResponseNetworkError ||
+    (status !== undefined && (status >= 500 || status === 429 || status === 408))
+  );
+}
+
 export class ApiError extends Error {
   override readonly name = "ApiError";
   readonly errorCode: ErrorCode;
@@ -605,6 +626,18 @@ function isContentSafetyErrorCode(errorCode: ErrorCode): boolean {
 }
 
 async function apiErrorFromResponse(response: Response, directorMessageResponse = false): Promise<ApiError> {
+  try {
+    return await parseApiErrorFromResponse(response, directorMessageResponse);
+  } catch (error: unknown) {
+    if (error instanceof ApiClientContractError) responseContractStatuses.set(error, response.status);
+    throw error;
+  }
+}
+
+async function parseApiErrorFromResponse(
+  response: Response,
+  directorMessageResponse: boolean
+): Promise<ApiError> {
   const rawBody = await readJsonBody(response);
   const parsed = ERROR_ENVELOPE_SCHEMA.safeParse(rawBody);
   if (!parsed.success) {
