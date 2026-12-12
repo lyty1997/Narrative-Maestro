@@ -1,0 +1,176 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：章节列表与创建入口的桌面和窄屏布局。
+ */
+
+.index {
+  display: grid;
+  min-width: 0;
+  gap: 1.35rem;
+  color: #202b27;
+}
+
+.header h1,
+.panel h2 {
+  margin: 0;
+}
+
+.header > p:last-child,
+.hint,
+.count,
+.draftTime {
+  color: #607169;
+}
+
+.eyebrow {
+  margin: 0 0 0.35rem;
+  color: #557263;
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+}
+
+.layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(17rem, 0.8fr);
+  align-items: start;
+  gap: 1rem;
+}
+
+.panel,
+.navigationError {
+  min-width: 0;
+  padding: 1.25rem;
+  border: 1px solid #dbe4de;
+  border-radius: 1rem;
+  background: #fff;
+}
+
+.panel h2 {
+  font-size: 1.15rem;
+}
+
+.hint {
+  margin: 0.5rem 0 1rem;
+  line-height: 1.6;
+}
+
+.list {
+  display: grid;
+  gap: 0.75rem;
+  margin: 1rem 0;
+  padding: 0;
+  list-style: none;
+}
+
+.item,
+.card {
+  min-width: 0;
+}
+
+.card {
+  display: grid;
+  gap: 0.6rem;
+  padding: 1rem;
+  border: 1px solid #e0e8e2;
+  border-radius: 0.75rem;
+  color: inherit;
+  text-decoration: none;
+}
+
+.card:hover {
+  border-color: #6e9a7c;
+  background: #f8fbf8;
+}
+
+.card:focus-visible,
+.loadMore:focus-visible {
+  outline: 3px solid rgb(47 109 84 / 30%);
+  outline-offset: 2px;
+}
+
+.topline,
+.details {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem 0.8rem;
+}
+
+.topline {
+  justify-content: space-between;
+}
+
+.number,
+.details,
+.draftTime {
+  font-size: 0.86rem;
+}
+
+.number {
+  color: #557263;
+  font-weight: 700;
+}
+
+.title {
+  font-size: 1.08rem;
+  overflow-wrap: anywhere;
+}
+
+.badge {
+  padding: 0.2rem 0.55rem;
+  border-radius: 999px;
+  background: #eef4ef;
+  color: #35634a;
+  font-size: 0.8rem;
+}
+
+.badge[data-tone="warning"],
+.badge[data-tone="danger"] {
+  background: #fff2e8;
+  color: #87522e;
+}
+
+.details {
+  color: #66756b;
+}
+
+.open {
+  color: #2f6d54;
+  font-size: 0.9rem;
+  font-weight: 650;
+}
+
+.confirmed a {
+  color: #2f6d54;
+  font-weight: 650;
+}
+
+.loadMore,
+.navigationError button {
+  min-height: 2.75rem;
+  padding: 0.65rem 1rem;
+  border: 1px solid #b7c8bc;
+  border-radius: 0.65rem;
+  background: #fff;
+  color: #2f6d54;
+  font: inherit;
+  cursor: pointer;
+}
+
+.loadMore:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+@media (max-width: 760px) {
+  .layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .panel,
+  .navigationError {
+    padding: 1rem;
+  }
+}
