@@ -1,0 +1,96 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：定义章节创建字段、规则选择与反馈在不同视口下的布局。
+ */
+
+.form,
+.fields {
+  display: grid;
+  min-width: 0;
+  gap: 0.75rem;
+}
+
+.fields {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.fields > label,
+.ruleOptions legend {
+  color: #2c302c;
+  font-size: 0.92rem;
+  font-weight: 650;
+}
+
+.textInput {
+  width: 100%;
+  min-width: 0;
+  min-height: 2.75rem;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid #b7beb4;
+  border-radius: 0.65rem;
+  background: #fff;
+  color: #171a17;
+  font: inherit;
+}
+
+.ruleOptions {
+  display: grid;
+  min-width: 0;
+  gap: 0.65rem;
+  margin: 0.25rem 0 0;
+  padding: 0.8rem;
+  border: 1px solid #dce2ea;
+  border-radius: 0.65rem;
+}
+
+.choice {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  font-size: 0.92rem;
+}
+
+.choice input {
+  flex: none;
+  width: 1rem;
+  height: 1rem;
+  margin: 0;
+  accent-color: #2f6d54;
+}
+
+.form button {
+  min-height: 2.75rem;
+  padding: 0.65rem 1rem;
+  border: 1px solid #b7beb4;
+  border-radius: 0.65rem;
+  background: #fff;
+  color: #2c302c;
+  font: inherit;
+  cursor: pointer;
+}
+
+.form .primary {
+  border-color: #2f6d54;
+  background: #2f6d54;
+  color: #fff;
+  font-weight: 700;
+}
+
+.form button:disabled,
+.fields:disabled {
+  cursor: not-allowed;
+  opacity: 0.62;
+}
+
+.form input:focus-visible,
+.form button:focus-visible {
+  outline: 3px solid rgb(47 109 84 / 24%);
+  outline-offset: 2px;
+}
+
+.form [role="alert"] {
+  color: #7d2e24;
+}

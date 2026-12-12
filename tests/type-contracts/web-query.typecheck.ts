@@ -7,6 +7,9 @@
 import { qk } from "../../apps/web/src/api/query-keys.ts";
 import { CHAPTER_LIST_PAGE_SIZE, PROJECT_LIST_PAGE_SIZE } from "../../apps/web/src/api/query-options.ts";
 import { fetchChapterListPage } from "../../apps/web/src/features/chapters/api.ts";
+import type { ChapterCreateBody } from "../../apps/web/src/features/chapters/create-api.ts";
+import type { ChapterCreateController } from "../../apps/web/src/features/chapters/create-controller.ts";
+import { ChapterCreateFormView } from "../../apps/web/src/features/chapters/create-form.tsx";
 import { useChapterList } from "../../apps/web/src/features/chapters/use-chapter-list.ts";
 import { fetchProjectListPage } from "../../apps/web/src/features/projects/api.ts";
 import { useProjectList } from "../../apps/web/src/features/projects/use-project-list.ts";
@@ -72,6 +75,13 @@ declare const projectedChapter: ChapterListHookResult["chapters"][number];
 projectedChapter.tenant_id = PROJECT_ID;
 // @ts-expect-error ChapterSummary 行为只读快照。
 projectedChapter.title = "本地改名";
+
+declare const chapterCreateBody: ChapterCreateBody;
+// @ts-expect-error 创建请求的规则断言在冻结后不得修改。
+chapterCreateBody.rule_id = CHAPTER_ID;
+declare const chapterCreateController: ChapterCreateController;
+// @ts-expect-error 表单的项目身份只能来自 controller，不接受第二份可能漂移的 projectId。
+void ChapterCreateFormView({ controller: chapterCreateController, projectId: PROJECT_ID });
 
 // @ts-expect-error Zustand 只保存 UI state，不能镜像 Chapter 服务端实体。
 useWorkspaceUiStore.setState({ chapter: { id: CHAPTER_ID, revision: 1 } });

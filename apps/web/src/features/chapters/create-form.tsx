@@ -1,0 +1,258 @@
+"use client";
+
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：渲染章节创建输入、可选规则断言与未知结果恢复。
+ */
+
+import * as React from "react";
+
+import { presentApiError } from "../../api/errors.ts";
+import { useRuleList } from "../rules/use-rule-list.ts";
+import { ChapterCreateBodySchema } from "./create-api.ts";
+import {
+  ChapterCreateInputError,
+  chapterCreateNumber,
+  type ChapterCreateController,
+  type ChapterCreateForm,
+  type ReadChapterRules
+} from "./create-controller.ts";
+import styles from "./create-form.module.css";
+
+interface RuleReader {
+  readonly projectId: string;
+  readonly chapterNumber: number;
+  readonly read: ReadChapterRules;
+}
+
+function ChapterRuleSelector({
+  projectId,
+  chapterNumber,
+  selectedId,
+  controller,
+  register
+}: Readonly<{
+  projectId: string;
+  chapterNumber: number;
+  selectedId: string | null;
+  controller: ChapterCreateController;
+  register: (reader: RuleReader) => () => void;
+}>): React.ReactElement {
+  const query = useRuleList(projectId, { chapter_number: chapterNumber });
+  const [selectionError, setSelectionError] = React.useState<string | null>(null);
+  const id = React.useId();
+  React.useLayoutEffect(
+    () => register({ projectId, chapterNumber, read: query.readCurrentRules }),
+    [register, projectId, chapterNumber, query.readCurrentRules]
+  );
+  const rule = query.rules[0];
+  const selectedVisible = selectedId === null || rule?.id.toLowerCase() === selectedId;
+  return (
+    <fieldset className={styles["ruleOptions"]}>
+      <legend>本章规则（可选）</legend>
+      <label className={styles["choice"]} htmlFor={`${id}-none`}>
+        <input
+          id={`${id}-none`}
+          type="radio"
+          name={`${id}-rule`}
+          checked={selectedId === null}
+          onChange={() => {
+            controller.selectRule(null);
+            setSelectionError(null);
+          }}
+        />
+        暂不选择规则
+      </label>
+      {query.isPending ? <p>正在读取本章规则…</p> : null}
+      {query.isError ? (
+        <>
+          <p role="alert">本章规则读取失败；仍可不选规则创建。</p>
+          <button
+            type="button"
+            onClick={() => {
+              void query.refetch();
+            }}
+          >
+            重新读取规则
+          </button>
+        </>
+      ) : null}
+      {query.isSuccess && rule === undefined ? <p>本章暂无规则。</p> : null}
+      {rule === undefined ? null : (
+        <label className={styles["choice"]} htmlFor={`${id}-selected`}>
+          <input
+            id={`${id}-selected`}
+            type="radio"
+            name={`${id}-rule`}
+            checked={selectedId === rule.id.toLowerCase()}
+            disabled={query.fetchStatus !== "idle" || query.isError}
+            onChange={() => {
+              const current = query
+                .readCurrentRules()
+                ?.find((item) => item.id.toLowerCase() === rule.id.toLowerCase());
+              if (!current) {
+                setSelectionError("规则已变化，请重新读取。");
+                return;
+              }
+              controller.selectRule(current.id);
+              setSelectionError(null);
+            }}
+          />
+          使用本章规则{rule.detailed_outline.trim() === "" ? "（细纲为空）" : ""}
+        </label>
+      )}
+      {selectedVisible ? null : <p role="alert">所选规则已不可用，请重新选择。</p>}
+      {selectionError === null ? null : <p role="alert">{selectionError}</p>}
+    </fieldset>
+  );
+}
+
+export function ChapterCreateFormView({
+  controller
+}: Readonly<{ controller: ChapterCreateController }>): React.ReactElement {
+  const projectId = controller.projectId;
+  const state = React.useSyncExternalStore(
+    controller.subscribe,
+    controller.getSnapshot,
+    controller.getSnapshot
+  );
+  const authority = React.useRef<RuleReader | null>(null);
+  const register = React.useCallback((reader: RuleReader): (() => void) => {
+    authority.current = reader;
+    return () => {
+      if (authority.current === reader) authority.current = null;
+    };
+  }, []);
+  const id = React.useId();
+  const form = state.form;
+  const editable = state.kind === "editing";
+  const number = chapterCreateNumber(form.chapter_number);
+  const valid =
+    number !== null &&
+    ChapterCreateBodySchema.safeParse({
+      chapter_number: number,
+      title: form.title,
+      volume_id: null,
+      rule_id: null
+    }).success;
+  const update = (patch: Partial<ChapterCreateForm>): void => {
+    const current = controller.getSnapshot();
+    if (current.kind === "editing") controller.setForm({ ...current.form, ...patch });
+  };
+  // 未知结果已有明确的继续确认说明，避免通用错误文案诱导用户另起请求。
+  const error = state.kind === "editing" ? state.error : null;
+  const message =
+    error instanceof ChapterCreateInputError
+      ? error.message
+      : error === null
+        ? null
+        : presentApiError(error).message;
+  const validation =
+    form.chapter_number !== "" && number === null
+      ? "章节号必须是 1 至 100000 的整数。"
+      : form.title !== "" && number !== null && !valid
+        ? "请填写 1 至 120 字的章节标题。"
+        : null;
+  const shownMessage = message ?? validation;
+  return (
+    <form
+      aria-label="创建章节"
+      className={styles["form"]}
+      noValidate
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (!editable || !valid) return;
+        void controller.submit(() => {
+          const current = controller.getSnapshot();
+          const reader = authority.current;
+          if (
+            reader?.projectId !== projectId ||
+            reader.chapterNumber !== chapterCreateNumber(current.form.chapter_number)
+          )
+            return undefined;
+          return reader.read();
+        });
+      }}
+    >
+      <fieldset className={styles["fields"]} disabled={!editable}>
+        <label htmlFor={`${id}-number`}>章节号</label>
+        <input
+          className={styles["textInput"]}
+          id={`${id}-number`}
+          name="chapter_number"
+          inputMode="numeric"
+          required
+          value={form.chapter_number}
+          onChange={(event) => {
+            update({ chapter_number: event.currentTarget.value });
+          }}
+        />
+        <label htmlFor={`${id}-title`}>章节标题</label>
+        <input
+          className={styles["textInput"]}
+          id={`${id}-title`}
+          name="title"
+          required
+          value={form.title}
+          onChange={(event) => {
+            update({ title: event.currentTarget.value });
+          }}
+        />
+        {number === null ? null : (
+          <ChapterRuleSelector
+            projectId={projectId}
+            chapterNumber={number}
+            selectedId={form.rule_id}
+            controller={controller}
+            register={register}
+          />
+        )}
+      </fieldset>
+      <p>未选择规则或细纲为空时仍可创建，生成前需补充规则和细纲。</p>
+      {shownMessage === null ? null : <p role="alert">{shownMessage}</p>}
+      {state.kind === "editing" && state.refreshError !== null ? (
+        <>
+          <p role="alert">相关列表读取失败，请重试。</p>
+          <button
+            type="button"
+            onClick={() => {
+              void controller.retryRefresh();
+            }}
+          >
+            重新读取
+          </button>
+        </>
+      ) : null}
+      {state.kind === "settlement_pending" ? (
+        <>
+          <p>尚未确认创建结果；继续确认将复用原请求。</p>
+          <button
+            type="button"
+            onClick={() => {
+              void controller.continueCreate();
+            }}
+          >
+            继续确认
+          </button>
+        </>
+      ) : (
+        <button className={styles["primary"]} type="submit" disabled={!editable || !valid}>
+          {state.kind === "submitting"
+            ? state.refreshing
+              ? "正在读取列表…"
+              : "正在创建…"
+            : state.kind === "succeeded"
+              ? "已创建"
+              : "创建章节"}
+        </button>
+      )}
+      {state.kind === "succeeded" && state.operation.writerUnavailable ? (
+        <p>章节已创建；生成前请先补充规则和细纲。</p>
+      ) : null}
+      {state.kind === "succeeded" && state.refreshError !== null ? (
+        <p role="alert">章节已创建，但列表刷新失败。</p>
+      ) : null}
+    </form>
+  );
+}
