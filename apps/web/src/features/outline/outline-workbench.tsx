@@ -6,11 +6,16 @@
  * 文件摘要：在项目工作台中装配权威大纲树与节点操作会话。
  */
 
-import type { OutlineTreeNodeResource, OutlineTreeResponse } from "@narrative-maestro/shared";
+import type {
+  OutlineNodeResource,
+  OutlineTreeNodeResource,
+  OutlineTreeResponse
+} from "@narrative-maestro/shared";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import * as React from "react";
 
 import { presentApiError } from "../../api/errors.ts";
+import { isTemporaryApiReadFailure } from "../../api/client.ts";
 import { AppState } from "../../ui/app-state.tsx";
 import { useWorkspaceProject } from "../workspace/project-context.tsx";
 import { OutlineConflictView } from "./conflict-view.tsx";
@@ -21,9 +26,11 @@ import {
 } from "./create-controller.ts";
 import { OutlineCreateFormView } from "./create-form.tsx";
 import { OutlineDeleteAction } from "./delete-action.tsx";
+import { detachedOutlineDeletes } from "./delete-controller.ts";
 import { OutlineTree } from "./outline-tree.tsx";
 import { waitForOutlineOperation } from "./operation-utils.ts";
 import { OutlinePatchFormView } from "./patch-form.tsx";
+import type { OutlinePatchState } from "./patch-controller.ts";
 import { createOutlineSelectionSession, type OutlineSelectionSession } from "./selection-session.ts";
 import { cachedOutlineTree, findOutlineTreeNode, readFreshOutlineTree } from "./tree-refresh.ts";
 import { useOutlineTree } from "./use-outline-tree.ts";
@@ -150,6 +157,13 @@ function OutlineSelectionPane({
   );
 }
 
+function LocalOutlineDraft({ patch }: Readonly<{ patch: OutlinePatchState }>): React.ReactElement {
+  const form = patch.kind === "editing" ? patch.form : patch.attempt.form;
+  return (
+    <pre>{`标题：${form.title}\n正文：\n${form.body}\n数字排序：${form.order_index}\nMetadata：\n${form.metadata}`}</pre>
+  );
+}
+
 function RetainedOperation({
   entry,
   node,
@@ -172,7 +186,7 @@ function RetainedOperation({
   if (state.deletion.kind === "succeeded") {
     return (
       <section className={styles["notice"]} aria-label="已确认的删除">
-        <p>节点删除已确认{state.deletion.refreshError === null ? "。" : "，但权威树刷新尚未完成。"}</p>
+        <p>节点删除已确认{node === undefined ? "。" : "，但权威树刷新尚未完成。"}</p>
         {node === undefined ? (
           <button
             type="button"
@@ -208,9 +222,7 @@ function RetainedOperation({
   return (
     <section className={styles["notice"]} aria-label="不在当前树中的节点操作">
       <p>该节点已不在当前树中，本地记录仍保留；不能继续写入。</p>
-      {state.patch.kind === "editing" ? (
-        <pre>{`标题：${state.patch.form.title}\n正文：\n${state.patch.form.body}\n数字排序：${state.patch.form.order_index}\nMetadata：\n${state.patch.form.metadata}`}</pre>
-      ) : null}
+      <LocalOutlineDraft patch={state.patch} />
       {state.patch.kind === "outcome_unknown" ? (
         <button type="button" onClick={() => void state.patchController.checkAgain()}>
           重新读取结果
@@ -243,8 +255,28 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
   const handledCreate = React.useRef<string | null>(null);
   const [recoveredCreate, setRecoveredCreate] = React.useState<string | null>(null);
 
+  const attachSession = React.useCallback(
+    (node: OutlineNodeResource): void => {
+      const id = node.id;
+      const session = createOutlineSelectionSession(node, client, () => selectedRef.current === id);
+      const unsubscribe = session.subscribe(() => {
+        if (!mounted.current) return;
+        if (session.getSnapshot().deletion.kind === "succeeded" && selectedRef.current === id) {
+          selectedRef.current = null;
+          setSelectedId(null);
+        }
+        changed();
+      });
+      entries.set(id, { session, unsubscribe });
+    },
+    [client, entries]
+  );
+
   React.useEffect(() => {
     mounted.current = true;
+    const detached = detachedOutlineDeletes(client, projectId);
+    for (const { operation } of detached) attachSession(operation.base);
+    if (detached.length > 0) changed();
     return () => {
       mounted.current = false;
       refreshOwner.current?.abort();
@@ -254,7 +286,7 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
       }
       entries.clear();
     };
-  }, [entries]);
+  }, [attachSession, client, entries, projectId]);
 
   const removeEntry = React.useCallback(
     (id: string): void => {
@@ -277,30 +309,25 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
         return;
       }
       const previous = selectedRef.current;
-      if (previous !== null && previous !== id && entries.get(previous)?.session.canEvict())
-        removeEntry(previous);
       if (!entries.has(id)) {
         try {
-          const session = createOutlineSelectionSession(node, client);
-          const unsubscribe = session.subscribe(() => {
-            if (!mounted.current) return;
-            if (session.getSnapshot().deletion.kind === "succeeded" && selectedRef.current === id) {
-              selectedRef.current = null;
-              setSelectedId(null);
-            }
-            changed();
-          });
-          entries.set(id, { session, unsubscribe });
+          attachSession(node);
         } catch (error: unknown) {
           setSelectionError(error);
           return;
         }
       }
-      setSelectionError(null);
       selectedRef.current = id;
       setSelectedId(id);
+      if (previous !== null && previous !== id) {
+        const oldSession = entries.get(previous)?.session;
+        if (oldSession?.canEvict()) removeEntry(previous);
+        else oldSession?.syncSelection();
+      }
+      entries.get(id)?.session.syncSelection();
+      setSelectionError(null);
     },
-    [client, entries, projectId, removeEntry]
+    [attachSession, client, entries, projectId, removeEntry]
   );
 
   const refresh = React.useCallback((): void => {
@@ -322,6 +349,9 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
         if (create.state?.kind === "succeeded") {
           create.owner?.confirmRefresh(create.state.operation);
           setRecoveredCreate(create.state.operation.identity.idempotencyKey);
+        } else if (create.state?.kind === "editing" && create.state.baseline) {
+          // 冲突重读只恢复该次创建的树读取，保留原草稿和重复提交检查。
+          create.owner?.confirmRefresh(create.state.baseline.operation);
         }
       })
       .catch((error: unknown) => {
@@ -345,12 +375,16 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
       selectedId !== null &&
       tree !== undefined &&
       exactSelectedNode === undefined &&
-      selectedRef.current === selectedId
+      selectedRef.current === selectedId &&
+      cachedOutlineTree(client, projectId) === tree
     ) {
       selectedRef.current = null;
+      const session = entries.get(selectedId)?.session;
+      if (session?.canEvict()) removeEntry(selectedId);
+      else session?.syncSelection();
       setSelectedId(null);
     }
-  }, [exactSelectedNode, selectedId, tree]);
+  }, [client, entries, exactSelectedNode, projectId, query.fetchStatus, removeEntry, selectedId, tree]);
 
   React.useEffect(() => {
     if (create.state?.kind !== "succeeded") return;
@@ -361,7 +395,7 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
     handledCreate.current = key;
     const created = findOutlineTreeNode(latest, create.state.node.id);
     if (created?.id === create.state.node.id) select(created.id);
-  }, [client, create.state, projectId, select, tree]);
+  }, [client, create.state, projectId, query.fetchStatus, select, tree]);
 
   const startCreate = (parentId: string | null): void => {
     if (create.owner === null || create.state === null) return;
@@ -420,16 +454,26 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
       );
     }
     return (
-      <AppState
-        model={{
-          kind: "error",
-          title: "大纲加载失败",
-          error: query.error,
-          actions: [
-            { kind: "action", id: "retry-outline", label: "重新读取", intent: "primary", onSelect: refresh }
-          ]
-        }}
-      />
+      <>
+        <AppState
+          model={{
+            kind: "error",
+            title: "大纲加载失败",
+            error: query.error,
+            actions: [
+              { kind: "action", id: "retry-outline", label: "重新读取", intent: "primary", onSelect: refresh }
+            ]
+          }}
+        />
+        {isTemporaryApiReadFailure(query.error) &&
+          [...entries.values()]
+            .filter(({ session }) => !session.canEvict())
+            .map(({ session }) => (
+              <section key={session.nodeId} className={styles["notice"]} aria-label="本地大纲草稿">
+                <LocalOutlineDraft patch={session.getSnapshot().patch} />
+              </section>
+            ))}
+      </>
     );
   }
   const parents = parentsFromTree(tree);
@@ -537,7 +581,11 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
           {recovered ? (
             <p>节点已创建，权威树已重新读取。</p>
           ) : (
-            <OutlineCreateFormView controller={create.owner} parents={parents} />
+            <OutlineCreateFormView
+              controller={create.owner}
+              parents={parents}
+              treeReady={query.fetchStatus === "idle" && cachedOutlineTree(client, projectId) !== undefined}
+            />
           )}
           {create.state.kind === "succeeded" ? (
             create.state.refreshError !== null ? (

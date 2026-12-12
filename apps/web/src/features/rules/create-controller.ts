@@ -19,7 +19,8 @@ import {
   classifyIdempotentWriteFailure,
   equalOperationJson,
   freezeOperationJson,
-  waitForOperation
+  waitForOperation,
+  waitForWriteOperation
 } from "../../api/operation-utils.ts";
 import { invalidateRuleLists } from "../../api/query-cache.ts";
 import { projectCreateOwners } from "../../api/project-create-owner.ts";
@@ -61,7 +62,12 @@ export type RuleCreateState =
       conflictRule: RuleResource | null;
       conflictRefreshError: unknown;
     }>
-  | Readonly<{ kind: "submitting"; form: RuleCreateForm; operation: FrozenRuleCreateOperation }>
+  | Readonly<{
+      kind: "submitting";
+      form: RuleCreateForm;
+      operation: FrozenRuleCreateOperation;
+      readingConflict: boolean;
+    }>
   | Readonly<{
       kind: "settlement_pending";
       form: RuleCreateForm;
@@ -85,6 +91,7 @@ export interface RuleCreateController {
   readonly setForm: (form: RuleCreateForm) => void;
   readonly submit: () => Promise<RuleResource | undefined>;
   readonly continueCreate: () => Promise<RuleResource | undefined>;
+  readonly retryConflictRead: () => Promise<RuleResource | undefined>;
   readonly startNew: () => void;
   readonly dispose: () => void;
 }
@@ -193,7 +200,8 @@ export function createRuleCreateController(
   };
   function run(
     operation: FrozenRuleCreateOperation,
-    form: RuleCreateForm
+    form: RuleCreateForm,
+    knownConflict?: ApiError
   ): Promise<RuleResource | undefined> {
     if (active !== null) return active.promise;
     ensureActive();
@@ -205,27 +213,64 @@ export function createRuleCreateController(
     });
     const current: Attempt = { abort, promise };
     active = current;
-    publish({ kind: "submitting", form, operation });
     const valid = (): boolean =>
       active === current && !retired && !isRetiredSessionQueryClient(client) && !abort.signal.aborted;
     const assertActive = (): void => {
       if (!valid()) throw new DOMException("Rule 创建已停止等待", "AbortError");
     };
+    const readConflict = async (error: ApiError): Promise<undefined> => {
+      current.conflict = error;
+      publish({ kind: "submitting", form, operation, readingConflict: true });
+      const deadline = new AbortController();
+      const timer = setTimeout(() => {
+        deadline.abort(new Error("Rule 查询超时"));
+      }, RULE_CREATE_REFRESH_TIMEOUT_MS);
+      const signal = AbortSignal.any([abort.signal, deadline.signal]);
+      let conflictRule: RuleResource | null = null;
+      let conflictRefreshError: unknown = null;
+      try {
+        assertActive();
+        const candidate = await waitForOperation(
+          findConflict(client, projectId, operation.body.chapter_number, signal),
+          signal
+        );
+        if (candidate === null) throw new RuleCreateControllerError("精确章节查询没有返回已有规则");
+        const checked = RuleResourceSchema.parse(candidate);
+        if (
+          checked.project_id.toLowerCase() !== projectId ||
+          checked.chapter_number !== operation.body.chapter_number
+        )
+          throw new RuleCreateControllerError("冲突查询返回了其他项目或章节");
+        conflictRule = checked;
+      } catch (failure: unknown) {
+        conflictRefreshError = failure;
+      } finally {
+        clearTimeout(timer);
+      }
+      if (valid()) {
+        active = null;
+        publish({
+          kind: "editing",
+          form,
+          error,
+          baseline: Object.freeze({ operation, error }),
+          conflictRule,
+          conflictRefreshError
+        });
+      }
+      return undefined;
+    };
     const task = async (): Promise<RuleResource | undefined> => {
+      if (knownConflict) return readConflict(knownConflict);
+      publish({ kind: "submitting", form, operation, readingConflict: false });
       let rule: RuleResource;
       try {
         assertActive();
-        const result = await waitForOperation(
-          Promise.resolve().then(() => {
-            assertActive();
-            return execute(
-              projectId,
-              operation.body,
-              { ...operation.identity, signal: abort.signal },
-              assertActive
-            );
-          }),
-          abort.signal
+        const result = await waitForWriteOperation(
+          (signal, assertWriteActive) =>
+            execute(projectId, operation.body, { ...operation.identity, signal }, assertWriteActive),
+          abort.signal,
+          assertActive
         );
         rule = validateRuleCreateResponse(result, operation.projectId, operation.body);
       } catch (error: unknown) {
@@ -236,61 +281,19 @@ export function createRuleCreateController(
           "outline.not_found",
           "volume.not_found"
         ]);
-        if (
-          failure === "settled" &&
-          error instanceof ApiError &&
-          error.errorCode === "rule.chapter_conflict"
-        ) {
-          let conflictRule: RuleResource | null = null;
-          let conflictRefreshError: unknown = null;
-          current.conflict = error;
-          const deadline = new AbortController();
-          const timer = setTimeout(() => {
-            deadline.abort(new Error("Rule 查询超时"));
-          }, RULE_CREATE_REFRESH_TIMEOUT_MS);
-          const signal = AbortSignal.any([abort.signal, deadline.signal]);
-          try {
-            const candidate = await waitForOperation(
-              findConflict(client, projectId, operation.body.chapter_number, signal),
-              signal
-            );
-            if (candidate !== null) {
-              const checked = RuleResourceSchema.parse(candidate);
-              if (
-                checked.project_id.toLowerCase() !== projectId ||
-                checked.chapter_number !== operation.body.chapter_number
-              )
-                throw new RuleCreateControllerError("冲突查询返回了其他项目或章节");
-              conflictRule = checked;
-            }
-          } catch (failure: unknown) {
-            conflictRefreshError = failure;
-          } finally {
-            clearTimeout(timer);
-          }
-          if (!valid()) return undefined;
-          active = null;
+        if (failure === "settled" && error instanceof ApiError && error.errorCode === "rule.chapter_conflict")
+          return readConflict(error);
+        active = null;
+        if (failure !== "unknown")
           publish({
             kind: "editing",
             form,
             error,
-            baseline: Object.freeze({ operation, error }),
-            conflictRule,
-            conflictRefreshError
+            baseline: failure === "settled" ? Object.freeze({ operation, error }) : null,
+            conflictRule: null,
+            conflictRefreshError: null
           });
-        } else {
-          active = null;
-          if (failure !== "unknown")
-            publish({
-              kind: "editing",
-              form,
-              error,
-              baseline: failure === "settled" ? Object.freeze({ operation, error }) : null,
-              conflictRule: null,
-              conflictRefreshError: null
-            });
-          else publish({ kind: "settlement_pending", form, operation, error });
-        }
+        else publish({ kind: "settlement_pending", form, operation, error });
         return undefined;
       }
       if (!valid()) return undefined;
@@ -336,9 +339,25 @@ export function createRuleCreateController(
     retired = true;
     active?.abort.abort();
   });
+  function retryConflictRead(): Promise<RuleResource | undefined> {
+    ensureActive();
+    if (active !== null) return active.promise;
+    if (state.kind !== "editing") return Promise.resolve(undefined);
+    const baseline = state.baseline;
+    if (
+      state.conflictRule !== null ||
+      !(baseline?.error instanceof ApiError) ||
+      baseline.error.errorCode !== "rule.chapter_conflict" ||
+      state.form.chapter_number !== String(baseline.operation.body.chapter_number)
+    )
+      return Promise.resolve(undefined);
+    return run(baseline.operation, state.form, baseline.error);
+  }
   return {
     getSnapshot: () => state,
+    retryConflictRead,
     getHandoff() {
+      if (state.kind === "editing" && state.conflictRefreshError !== null) return state;
       if (state.kind === "settlement_pending" || (state.kind === "succeeded" && state.refreshError !== null))
         return state;
       if (state.kind !== "submitting") return undefined;
@@ -404,7 +423,7 @@ export function createRuleCreateController(
       }
       if (state.baseline !== null && equalOperationJson(body, state.baseline.operation.body)) {
         publish({ ...state, error: state.baseline.error });
-        return Promise.resolve(undefined);
+        return retryConflictRead();
       }
       const key = createKey();
       if (!key.startsWith("rule.create:")) throw new RuleCreateControllerError("Rule 创建 key scope 错误");

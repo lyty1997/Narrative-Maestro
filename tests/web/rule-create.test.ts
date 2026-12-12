@@ -5,7 +5,7 @@
  * GitHub：https://github.com/lyty1997
  * 文件摘要：验证 Rule 创建的默认卷、冻结身份、冲突对账与缓存边界。
  */
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { createElement } from "react";
 import { onlineManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -15,6 +15,7 @@ import { InfiniteQueryObserver } from "@tanstack/react-query";
 import { disposeDefaultAuthEpochCoordinator } from "../../apps/web/src/api/browser-auth-epoch-platform.ts";
 import { ApiError } from "../../apps/web/src/api/client.ts";
 import { parseIdempotencyKey } from "../../apps/web/src/api/idempotency.ts";
+import { invalidateRuleLists } from "../../apps/web/src/api/query-cache.ts";
 import { qk } from "../../apps/web/src/api/query-keys.ts";
 import { createRuleListInfiniteQueryOptions } from "../../apps/web/src/api/query-options.ts";
 import { createAppQueryClient } from "../../apps/web/src/api/query-policy.ts";
@@ -115,6 +116,37 @@ afterEach(async () => {
 });
 
 describe("Rule create", () => {
+  it("写请求无响应时保留身份，只有显式继续才同身份重放", async () => {
+    vi.useFakeTimers();
+    let resolveWrite!: (rule: RuleResource) => void;
+    try {
+      const write = new Promise<RuleResource>((resolve) => {
+        resolveWrite = resolve;
+      });
+      const execute = vi
+        .fn<NonNullable<RuleCreateDependencies["execute"]>>()
+        .mockReturnValueOnce(write)
+        .mockResolvedValueOnce(resource());
+      const owner = controller(appClient(), { execute, refresh: () => Promise.resolve() });
+      owner.setForm(form());
+      const pending = owner.submit();
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(owner.getSnapshot()).toMatchObject({ kind: "settlement_pending" });
+      expect(execute.mock.calls[0]?.[2].signal?.aborted).toBe(true);
+      expect(execute).toHaveBeenCalledTimes(1);
+      await expect(pending).resolves.toBeUndefined();
+      resolveWrite(resource());
+      await Promise.resolve();
+      expect(owner.getSnapshot().kind).toBe("settlement_pending");
+      await expect(owner.continueCreate()).resolves.toMatchObject({ id: RULE });
+      expect(execute.mock.calls[1]?.[1]).toEqual(execute.mock.calls[0]?.[1]);
+      expect(execute.mock.calls[1]?.[2].idempotencyKey).toBe(KEY);
+      expect(execute.mock.calls[1]?.[2].traceId).toBe(TRACE);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("离线时销毁控制器会取消已暂停的创建冲突查询", async () => {
     const client = appClient();
     const key = qk.rules(PROJECT, { chapter_number: 2, volume_id: null });
@@ -432,6 +464,109 @@ describe("Rule create", () => {
       conflictRule: { id: RULE, volume_id: VOLUME2 }
     });
     expect(client.getQueryData(qk.rules(PROJECT, { chapter_number: 2, volume_id: null }))).toBeDefined();
+  });
+
+  it("同项目写入取消冲突重读后不展示回滚行，保留草稿和精确重读入口", async () => {
+    const client = appClient();
+    const filters = { chapter_number: 2, volume_id: null };
+    const page = { cursor: null, next_cursor: null, limit: 20, has_more: false };
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(envelope([resource()], 200, page))
+      .mockResolvedValueOnce(new Response("Bad Gateway", { status: 502 }))
+      .mockReturnValueOnce(pending)
+      .mockResolvedValueOnce(envelope([resource(VOLUME2)], 200, page));
+    vi.stubGlobal("fetch", read);
+    await client.infiniteQuery(createRuleListInfiniteQueryOptions(PROJECT, filters, fetchRuleListPage));
+    const execute = vi.fn<NonNullable<RuleCreateDependencies["execute"]>>().mockRejectedValue(conflict());
+    const owner = controller(client, { execute });
+    const draft = { ...form(), detailed_outline: "本地草稿" };
+    owner.setForm(draft);
+    await owner.submit();
+    const view = render(createElement(RuleCreateFormView, { controller: owner }));
+    const retry = () => screen.getByRole("button", { name: "重新读取此章规则" });
+    try {
+      fireEvent.click(retry());
+      await waitFor(() => {
+        expect(read).toHaveBeenCalledTimes(3);
+      });
+      await act(async () => {
+        await invalidateRuleLists(client, PROJECT);
+      });
+      expect(client.getQueryState(qk.rules(PROJECT, filters))?.isInvalidated).toBe(true);
+      expect(owner.getSnapshot()).toMatchObject({
+        kind: "editing",
+        form: draft,
+        conflictRule: null
+      });
+      fireEvent.click(retry());
+      await screen.findByText(/此章节已有规则/u);
+      expect(owner.getSnapshot()).toMatchObject({
+        kind: "editing",
+        form: draft,
+        conflictRule: { volume_id: VOLUME2 },
+        conflictRefreshError: null
+      });
+      expect(execute).toHaveBeenCalledOnce();
+      expect(read).toHaveBeenCalledTimes(4);
+    } finally {
+      finish(envelope([resource()], 200, page));
+      view.unmount();
+    }
+  });
+
+  it("重试冲突读取只接续原章节，读取期间离页可恢复且保留作者修改", async () => {
+    const client = appClient();
+    const execute = vi.fn<NonNullable<RuleCreateDependencies["execute"]>>().mockRejectedValue(conflict());
+    let release!: (rule: RuleResource) => void;
+    const findConflict = vi
+      .fn<NonNullable<RuleCreateDependencies["findConflict"]>>()
+      .mockRejectedValueOnce(new Error("网络故障"))
+      .mockImplementationOnce(
+        () =>
+          new Promise<RuleResource>((done) => {
+            release = done;
+          })
+      )
+      .mockResolvedValueOnce(resource(VOLUME2));
+    const owner = controller(client, { execute, findConflict });
+    owner.setForm(form());
+    await owner.submit();
+    owner.setForm({ ...form(), chapter_number: "3" });
+    await owner.retryConflictRead();
+    expect(findConflict).toHaveBeenCalledTimes(1);
+    owner.setForm(form());
+    const edited = { ...form(), detailed_outline: "冲突后补写的细纲" };
+    owner.setForm(edited);
+    const read = owner.retryConflictRead();
+    try {
+      expect(owner.retryConflictRead()).toBe(read);
+      const handoff = owner.getHandoff();
+      expect(handoff).toMatchObject({
+        kind: "editing",
+        form: edited,
+        baseline: { error: { errorCode: "rule.chapter_conflict" } }
+      });
+      owner.dispose();
+      await read;
+      expect(findConflict.mock.calls[1]?.[3].aborted).toBe(true);
+      const restored = createRuleCreateController(PROJECT, client, { execute, findConflict }, handoff);
+      controllers.add(restored);
+      await restored.retryConflictRead();
+      expect(restored.getSnapshot()).toMatchObject({
+        kind: "editing",
+        form: edited,
+        conflictRule: { volume_id: VOLUME2 }
+      });
+      expect(execute).toHaveBeenCalledOnce();
+      expect(findConflict.mock.calls.map((args) => args[2])).toEqual([2, 2, 2]);
+    } finally {
+      release(resource());
+    }
   });
 
   it("章节冲突时旧列表请求迟到不能覆盖重查结果", async () => {

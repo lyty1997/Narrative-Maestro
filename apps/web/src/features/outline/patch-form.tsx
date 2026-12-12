@@ -101,13 +101,7 @@ export function OutlinePatchFormView({
           {state.current === null ? (
             <>
               <p role="alert">{presentApiError(state.readError).message}</p>
-              <button
-                type="button"
-                disabled={disabled}
-                onClick={() => {
-                  if (!disabled) void controller.checkAgain();
-                }}
-              >
+              <button type="button" onClick={() => void controller.checkAgain()}>
                 重新读取
               </button>
             </>
@@ -145,6 +139,9 @@ export function OutlinePatchFormView({
       )}
       {state.kind === "succeeded" && state.refreshError !== null ? (
         <p role="alert">节点已保存，但权威树刷新失败。</p>
+      ) : null}
+      {state.kind === "failed_closed" && state.refreshError != null ? (
+        <p role="alert">权威树刷新失败，请重新读取大纲。</p>
       ) : null}
     </form>
   );

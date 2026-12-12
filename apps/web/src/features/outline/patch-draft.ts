@@ -9,7 +9,8 @@ import {
   OutlinePatchRequestSchema,
   stringifyJsonData,
   type OutlineNodeResource,
-  type OutlinePatchRequest
+  type OutlinePatchRequest,
+  type OutlineTreeNodeResource
 } from "@narrative-maestro/shared";
 
 import { equalOutlineJson, freezeOutlineJson } from "./operation-utils.ts";
@@ -23,6 +24,12 @@ export interface OutlinePatchForm {
 
 export class OutlinePatchInputError extends Error {
   override readonly name = "OutlinePatchInputError";
+}
+
+export function outlineNodeFields({ children, ...fields }: OutlineTreeNodeResource): OutlineNodeResource {
+  // children 属于整棵树的投影，不能写入单节点快照或参与 revision 对账。
+  void children;
+  return fields;
 }
 
 /** 复制并冻结独立快照，不能冻结权威 query cache 里的对象。 */

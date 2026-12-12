@@ -13,6 +13,35 @@ const RESPONSE_FAILURES = new Set([
   "malformed_success_envelope",
   "malformed_error_envelope"
 ]);
+const WRITE_TIMEOUT_MS = 30_000;
+
+/** 本地等待有界；服务端可能仍在提交，因此超时必须沿用未知结果处理。 */
+export async function waitForWriteOperation<T>(
+  operation: (signal: AbortSignal, assertActive: () => void) => Promise<T>,
+  parentSignal: AbortSignal,
+  assertActive: () => void
+): Promise<T> {
+  const deadline = new AbortController();
+  const timer = setTimeout(() => {
+    deadline.abort(new Error("写请求等待超时"));
+  }, WRITE_TIMEOUT_MS);
+  const signal = AbortSignal.any([parentSignal, deadline.signal]);
+  const assertWriteActive = (): void => {
+    assertActive();
+    signal.throwIfAborted();
+  };
+  try {
+    return await waitForOperation(
+      Promise.resolve().then(() => {
+        assertWriteActive();
+        return operation(signal, assertWriteActive);
+      }),
+      signal
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /** 只有该命令业务事务内的确定失败能结算旧身份。前置拒绝只说明本次没有写入。 */
 export function classifyIdempotentWriteFailure(

@@ -4,7 +4,7 @@
  * 文件摘要：提供由 query-key 工厂驱动的精确 cache invalidation 与 draft remove 基元。
  */
 
-import type { QueryClient, QueryFilters } from "@tanstack/react-query";
+import type { QueryClient, QueryFilters, QueryKey } from "@tanstack/react-query";
 
 import { waitForOperation } from "./operation-utils.ts";
 import { qk } from "./query-keys.ts";
@@ -13,6 +13,40 @@ import { isRetiredSessionQueryClient } from "./session-query-client.ts";
 const PROPAGATE_REFETCH_ERROR = { throwOnError: true } as const;
 
 const refreshOwners = new WeakMap<Promise<unknown>, object>();
+
+/** 取消会让 query() 兑现为回滚值。对账只接受本轮 GET 提交且仍属于该条目的原始数据。 */
+export async function readCommittedQuery<T>(
+  client: QueryClient,
+  queryKey: QueryKey,
+  read: () => Promise<T>
+): Promise<T> {
+  const cache = client.getQueryCache();
+  const { queryHash } = client.defaultQueryOptions({ queryKey });
+  let committed: { query: object; data: unknown } | undefined;
+  const stop = cache.subscribe((event) => {
+    if (event.type !== "updated" || event.query.queryHash !== queryHash) return;
+    if (event.action.type === "success") {
+      committed = event.action.manual ? undefined : { query: event.query, data: event.action.data };
+    }
+  });
+  try {
+    const data = await read();
+    const query = cache.get(queryHash);
+    if (
+      !query ||
+      committed?.query !== query ||
+      committed.data !== data ||
+      query.state.data !== data ||
+      query.state.status !== "success" ||
+      query.state.fetchStatus !== "idle" ||
+      query.state.isInvalidated
+    )
+      throw new Error("查询尚未完成权威读取");
+    return data;
+  } finally {
+    stop();
+  }
+}
 
 /** 截止只取消本次启动的读取；晚到的旧 owner 无权取消替代它的新查询。 */
 export async function readWithQuerySignal<T>(

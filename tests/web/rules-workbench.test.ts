@@ -258,6 +258,34 @@ describe("Rules 工作台", () => {
     expect(read).toHaveBeenCalledTimes(1);
   });
 
+  it("创建冲突后重试精确章节读取，保留表单并展示第一页以外的已有规则", async () => {
+    const api = backend(Array.from({ length: 21 }, (_, i) => rule(i + 1)));
+    const post = vi.fn(() => Promise.resolve(failure("rule.chapter_conflict", 409)));
+    const exactReads: string[] = [];
+    vi.stubGlobal("fetch", (input: string, init?: RequestInit) => {
+      if (init?.method === "POST" && input.endsWith("/rules")) return post();
+      if (new URL(input, "http://test").searchParams.get("chapter_number") === "21") {
+        exactReads.push(input);
+        if (exactReads.length === 1) return Promise.resolve(failure("system.unknown", 500));
+      }
+      return api.fetchMock(input, init);
+    });
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "新建规则" }));
+    const form = within(screen.getByRole("form", { name: "创建章节规则" }));
+    fireEvent.change(form.getByLabelText("章节号"), { target: { value: "21" } });
+    fireEvent.change(form.getByLabelText("本章细纲"), { target: { value: "未保存的细纲" } });
+    fireEvent.click(form.getByRole("button", { name: "创建规则" }));
+    await form.findByText(/已有规则读取失败/u);
+    fireEvent.click(form.getByRole("button", { name: "重新读取此章规则" }));
+    expect(await form.findByText(/此章节已有规则：第 21 章/u)).toHaveTextContent(VOLUME);
+    expect(form.getByLabelText("本章细纲")).toHaveValue("未保存的细纲");
+    expect(exactReads).toHaveLength(2);
+    expect(exactReads[1]).toBe(exactReads[0]);
+    expect(api.reads).toHaveLength(2); // 初次列表和成功的精确读取。
+    expect(post).toHaveBeenCalledOnce();
+  });
+
   it("创建后的精确筛选离线暂停时保留待选择的规则，重连后按响应 ID 定位", async () => {
     const api = backend();
     vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
@@ -296,6 +324,7 @@ describe("Rules 工作台", () => {
 
   it.each([
     ["project.not_found", 404, "找不到该项目"],
+    ["auth.dev_provider_disabled", 403, "规则加载失败"],
     ["request.invalid_cursor", 400, "列表状态已失效，请刷新"]
   ] as const)("后续页 %s 停止使用旧数据和游标", async (code, status, title) => {
     const api = backend(Array.from({ length: 21 }, (_, index) => rule(index + 1)));
@@ -323,12 +352,84 @@ describe("Rules 工作台", () => {
       }
       return api.fetchMock(input, init);
     });
-    mount();
+    const { client } = mount();
+    fireEvent.click(await screen.findByRole("button", { name: /第 1 章/u }));
+    const firstEdit = within(screen.getByRole("form", { name: "编辑章节规则" }));
+    fireEvent.change(firstEdit.getByLabelText("本章细纲"), { target: { value: "未保存草稿" } });
     fireEvent.click(await screen.findByRole("button", { name: "加载更多" }));
     expect(await screen.findByText("加载更多规则失败，请重试。")).toBeInTheDocument();
+    expect(client.getQueryState(qk.rules(PROJECT))).toMatchObject({
+      status: "error",
+      fetchStatus: "idle",
+      isInvalidated: true,
+      fetchMeta: { fetchMore: { direction: "forward" } }
+    });
     expect(screen.getByRole("button", { name: /第 1 章/u })).toBeInTheDocument();
+    expect(within(screen.getByRole("form", { name: "编辑章节规则" })).getByLabelText("本章细纲")).toHaveValue(
+      "未保存草稿"
+    );
+    fireEvent.click(screen.getByRole("button", { name: /第 2 章/u }));
+    const secondEdit = within(screen.getByRole("form", { name: "编辑章节规则" }));
+    fireEvent.change(secondEdit.getByLabelText("本章细纲"), { target: { value: "分页失败后仍可保存" } });
+    fireEvent.click(secondEdit.getByRole("button", { name: "保存" }));
+    await waitFor(() => {
+      expect(api.getRows()[1]?.detailed_outline).toBe("分页失败后仍可保存");
+    });
     fireEvent.click(screen.getByRole("button", { name: "加载更多" }));
     expect(await screen.findByRole("button", { name: /第 21 章/u })).toBeInTheDocument();
+  });
+
+  it("分页失败后若列表被显式失效，同一事件内旧表单不能写入", async () => {
+    const api = backend(Array.from({ length: 21 }, (_, index) => rule(index + 1)));
+    vi.stubGlobal("fetch", (input: string, init?: RequestInit) =>
+      input.includes("cursor=") ? Promise.resolve(failure("system.unknown", 500)) : api.fetchMock(input, init)
+    );
+    const { client } = mount();
+    fireEvent.click(await screen.findByRole("button", { name: /第 1 章/u }));
+    const edit = within(screen.getByRole("form", { name: "编辑章节规则" }));
+    fireEvent.change(edit.getByLabelText("本章细纲"), { target: { value: "需要重新读取" } });
+    fireEvent.click(screen.getByRole("button", { name: "加载更多" }));
+    await screen.findByText("加载更多规则失败，请重试。");
+    expect(edit.getByRole("button", { name: "保存" })).toBeEnabled();
+    await act(async () => {
+      const invalidation = client.invalidateQueries({
+        queryKey: qk.rules(PROJECT),
+        exact: true,
+        refetchType: "none"
+      });
+      fireEvent.click(edit.getByRole("button", { name: "保存" }));
+      await invalidation;
+    });
+    expect(api.writes).toHaveLength(0);
+  });
+
+  it("代理返回 HTML 502 时仍可使用此前校验的规则页", async () => {
+    const api = backend(Array.from({ length: 21 }, (_, index) => rule(index + 1)));
+    vi.stubGlobal("fetch", (input: string, init?: RequestInit) =>
+      input.includes("cursor=")
+        ? Promise.resolve(new Response("<h1>Bad Gateway</h1>", { status: 502 }))
+        : api.fetchMock(input, init)
+    );
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: /第 1 章/u }));
+    fireEvent.click(screen.getByRole("button", { name: "加载更多" }));
+    expect(await screen.findByText("加载更多规则失败，请重试。")).toBeInTheDocument();
+    expect(
+      within(screen.getByRole("form", { name: "编辑章节规则" })).getByRole("button", { name: "保存" })
+    ).toBeEnabled();
+  });
+
+  it.each([200, 401])("后续页 HTTP %s 返回 HTML 时不把旧规则当作权威数据", async (status) => {
+    const api = backend(Array.from({ length: 21 }, (_, index) => rule(index + 1)));
+    vi.stubGlobal("fetch", (input: string, init?: RequestInit) =>
+      input.includes("cursor=")
+        ? Promise.resolve(new Response("<h1>Invalid response</h1>", { status }))
+        : api.fetchMock(input, init)
+    );
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "加载更多" }));
+    expect(await screen.findByText("规则加载失败")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /第 1 章/u })).toBeNull();
   });
 
   it("当前列表先于另一活动筛选刷新完毕时，PATCH 成功自动恢复可编辑的最新版本", async () => {

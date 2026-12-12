@@ -25,7 +25,7 @@ export class RulePatchInputError extends Error {
 }
 
 export function snapshotRule(value: unknown): RuleResource {
-  const copy = structuredClone(value);
+  const copy: unknown = JSON.parse(stringifyJsonData(value));
   const rule = RuleResourceSchema.parse(copy);
   freezeOperationJson(rule);
   return rule;

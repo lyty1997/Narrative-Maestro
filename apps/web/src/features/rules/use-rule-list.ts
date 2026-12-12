@@ -8,22 +8,22 @@
 
 import { UuidSchema, type RuleResource } from "@narrative-maestro/shared";
 import {
-  InfiniteQueryObserver,
-  useInfiniteQuery,
+  type Query,
   type QueryClient,
   useQueryClient,
   type InfiniteData,
-  type UseInfiniteQueryResult,
-  type RefetchOptions
+  type UseInfiniteQueryResult
 } from "@tanstack/react-query";
-import { useCallback, useInsertionEffect, useMemo } from "react";
+import { useCallback, useMemo } from "react";
 
 import { canonicalizeRuleListFilters, qk, type RuleQueryFilters } from "../../api/query-keys.ts";
-import { readWithQuerySignal } from "../../api/query-cache.ts";
-import { ApiClientContractError, ApiError } from "../../api/client.ts";
+import { readCommittedQuery, readWithQuerySignal } from "../../api/query-cache.ts";
+import { isTemporaryApiReadFailure, ApiClientContractError, ApiError } from "../../api/client.ts";
 import { CursorPageContractError } from "../../api/cursor-page.ts";
 import { createRuleListInfiniteQueryOptions } from "../../api/query-options.ts";
+import { queryInvalidationGeneration } from "../../api/query-policy.ts";
 import { isRetiredSessionQueryClient } from "../../api/session-query-client.ts";
+import { useCursorList } from "../../api/use-cursor-list.ts";
 import { fetchRuleListPage, RuleListIdentityError, type RuleListPage, type RuleListScope } from "./api.ts";
 
 const EMPTY_RULES: readonly Readonly<RuleResource>[] = Object.freeze([]);
@@ -36,9 +36,10 @@ export function isInvalidRuleListAuthority(error: unknown): boolean {
   return (
     (error instanceof ApiError &&
       (error.httpStatus === 401 ||
+        error.httpStatus === 403 ||
         error.errorCode === "project.not_found" ||
         error.errorCode === "request.invalid_cursor")) ||
-    error instanceof ApiClientContractError ||
+    (error instanceof ApiClientContractError && !isTemporaryApiReadFailure(error)) ||
     error instanceof CursorPageContractError ||
     error instanceof RuleListIdentityError ||
     error instanceof RuleListProjectionError
@@ -47,6 +48,22 @@ export function isInvalidRuleListAuthority(error: unknown): boolean {
 
 type RulePages = InfiniteData<RuleListPage, string | null>;
 type RuleRows = readonly Readonly<RuleResource>[];
+type RuleQuery = Pick<Query<RuleListPage, Error, RulePages>, "state">;
+const failedPagePrefixes = new WeakMap<Error, { query: RuleQuery; data: RulePages; generation: number }>();
+
+function hasVerifiedRulePages(client: QueryClient, query: RuleQuery): boolean {
+  const state = query.state;
+  if (state.status === "success") return !state.isInvalidated;
+  if (state.status !== "error" || state.fetchMeta?.fetchMore?.direction !== "forward" || !state.error) {
+    return false;
+  }
+  const prefix = failedPagePrefixes.get(state.error);
+  return (
+    prefix?.query === query &&
+    prefix.data === state.data &&
+    prefix.generation === queryInvalidationGeneration(client, query)
+  );
+}
 
 class RulePageChain {
   readonly rows: Readonly<RuleResource>[] = [];
@@ -118,18 +135,44 @@ function ruleListOptions(client: QueryClient, scope: Readonly<RuleListScope>) {
   const reads = new WeakMap<AbortSignal, RulePageChain>();
   return createRuleListInfiniteQueryOptions(scope.projectId, filters, async (request, context) => {
     if (isRetiredSessionQueryClient(client)) throw new DOMException("Session 已轮换", "AbortError");
+    const query =
+      request.cursor === undefined
+        ? undefined
+        : client.getQueryCache().find<RuleListPage, Error, RulePages>({ queryKey: key, exact: true });
+    const prior = query?.state.data;
     let chain = reads.get(context.signal);
     if (!chain) {
       chain = new RulePageChain(scope);
       // 翻页接续已提交的前缀。整链刷新则只接续同次 GET 序列，不能与旧缓存的游标或行混合。
-      const prior = request.cursor === undefined ? undefined : client.getQueryData<RulePages>(key);
       if (prior) chain.restore(prior);
       reads.set(context.signal, chain);
     }
-    const page = await fetchRuleListPage(request, context);
-    context.signal.throwIfAborted();
-    chain.append(page, request.cursor ?? null);
-    return page;
+    // 固定本次游标所接续的前缀。读取期间的失效或数据替换会使这份证据自动过期。
+    const generation =
+      query &&
+      prior &&
+      query.state.fetchMeta?.fetchMore?.direction === "forward" &&
+      hasVerifiedRulePages(client, query)
+        ? queryInvalidationGeneration(client, query)
+        : undefined;
+    try {
+      const page = await fetchRuleListPage(request, context);
+      context.signal.throwIfAborted();
+      chain.append(page, request.cursor ?? null);
+      return page;
+    } catch (error: unknown) {
+      if (
+        query &&
+        prior &&
+        generation !== undefined &&
+        !context.signal.aborted &&
+        error instanceof Error &&
+        isTemporaryApiReadFailure(error) &&
+        !isInvalidRuleListAuthority(error)
+      )
+        failedPagePrefixes.set(error, { query, data: prior, generation });
+      throw error;
+    }
   });
 }
 
@@ -146,9 +189,10 @@ export async function readFreshRuleChapter(
   await client.cancelQueries(exact);
   signal.throwIfAborted();
   await client.invalidateQueries({ ...exact, refetchType: "none" });
-  const data = await readWithQuerySignal(client, exact, signal, () =>
-    client.infiniteQuery({ ...options, staleTime: 0 })
+  const data = await readCommittedQuery(client, options.queryKey, () =>
+    readWithQuerySignal(client, exact, signal, () => client.infiniteQuery({ ...options, staleTime: 0 }))
   );
+  signal.throwIfAborted();
   if (isRetiredSessionQueryClient(client)) throw new DOMException("Session 已轮换", "AbortError");
   const rows = projectAuthoritativeRules(data, scope);
   return rows[0] ?? null;
@@ -206,82 +250,30 @@ export function useRuleList(projectId: string, filters: RuleQueryFilters = {}): 
     }),
     [client, scope]
   );
-  const query: RawRuleListQueryResult = useInfiniteQuery(options);
-  const commands = useMemo(() => {
-    let mounted = false;
-    let loading: Promise<void> | undefined;
-    // 数据 observer 会随 React 切换筛选。命令只绑定创建它的完整 key，
-    // 即使在新视图的布局阶段调用，也不能借用相邻视图的 observer。
-    const createReader = () => new InfiniteQueryObserver(client, options);
-    let reader: ReturnType<typeof createReader> | undefined;
-    const current = (): boolean => mounted && !isRetiredSessionQueryClient(client);
-    const refetch = async (settings?: RefetchOptions) => {
-      if (!current()) throw new DOMException("规则筛选已切换", "AbortError");
-      reader ??= createReader();
-      const result = await reader.refetch(settings);
-      if (!current()) throw new DOMException("规则筛选已切换", "AbortError");
-      return result;
-    };
-    const loadMore = (): Promise<void> => {
-      if (!current()) return Promise.resolve();
-      if (loading) return loading;
-      const state = client.getQueryState<RulePages>(options.queryKey);
+  const pageAccess = useCallback(
+    (query: RuleQuery) => {
+      const { data, error } = query.state;
       if (
-        !state?.data ||
-        isInvalidRuleListAuthority(state.error) ||
-        state.data.pages.at(-1)?.next_cursor == null
+        !data ||
+        isInvalidRuleListAuthority(error) ||
+        options.select(data) instanceof RuleListProjectionError
       )
-        return Promise.resolve();
-      if (options.select(state.data) instanceof RuleListProjectionError) return Promise.resolve();
-      reader ??= createReader();
-      const target = reader;
-      const operation = (async () => {
-        if (state.fetchStatus !== "idle" && state.fetchMeta?.fetchMore) {
-          await target.fetchNextPage({ cancelRefetch: false });
-          return;
-        }
-        if (state.fetchStatus !== "idle" || state.isInvalidated) {
-          const refreshed = await target.refetch({ cancelRefetch: false });
-          if (
-            refreshed.isError ||
-            refreshed.data instanceof RuleListProjectionError ||
-            client.getQueryState(options.queryKey)?.isInvalidated !== false
-          )
-            return;
-        }
-        if (current()) await target.fetchNextPage({ cancelRefetch: true });
-      })();
-      loading = operation;
-      const clear = (): void => {
-        if (loading === operation) loading = undefined;
-      };
-      void operation.then(clear, clear);
-      return operation;
-    };
-    return {
-      current,
-      refetch,
-      loadMore,
-      mount: () => {
-        mounted = true;
-        return () => {
-          mounted = false;
-          reader?.destroy();
-          reader = undefined;
-          loading = undefined;
-        };
-      }
-    };
-  }, [client, options]);
-  useInsertionEffect(commands.mount, [commands]);
+        return "stop";
+      return hasVerifiedRulePages(client, query) ? "next" : "refresh";
+    },
+    [client, options]
+  );
+  const { query, current, refetch, loadMore } = useCursorList(options, pageAccess);
   const readCurrentRules = useCallback((): RuleRows | undefined => {
-    if (!commands.current()) return undefined;
-    const state = client.getQueryState<RulePages>(options.queryKey);
-    if (state?.status !== "success" || state.fetchStatus !== "idle" || state.isInvalidated || !state.data)
+    if (!current()) return undefined;
+    const query = client
+      .getQueryCache()
+      .find<RuleListPage, Error, RulePages>({ queryKey: options.queryKey, exact: true });
+    if (!query?.state.data || query.state.fetchStatus !== "idle" || !hasVerifiedRulePages(client, query))
       return undefined;
-    const rows = options.select(state.data);
+    const rows = options.select(query.state.data);
     return rows instanceof RuleListProjectionError ? undefined : rows;
-  }, [client, options, commands]);
+  }, [client, options, current]);
   const projection = query.data;
   const damaged = projection instanceof RuleListProjectionError;
   const error = query.error ?? (damaged ? projection : null);
@@ -301,8 +293,8 @@ export function useRuleList(projectId: string, filters: RuleQueryFilters = {}): 
     isFetchingNextPage: query.isFetchingNextPage,
     isFetchNextPageError: query.isFetchNextPageError,
     hasNextPage: !damaged && !invalidAuthority && query.hasNextPage,
-    refetch: commands.refetch,
-    loadMore: commands.loadMore
+    refetch,
+    loadMore
   };
 }
 

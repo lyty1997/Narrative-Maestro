@@ -13,7 +13,8 @@ import {
 import { z } from "zod";
 
 import { defineEndpoint, requestJson, type OperationIdentity } from "../../api/client.ts";
-import { equalOperationJson, freezeOperationJson } from "../../api/operation-utils.ts";
+import { equalOperationJson } from "../../api/operation-utils.ts";
+import { snapshotRule } from "./patch-draft.ts";
 
 const RuleCreateEndpointRequestSchema = z.strictObject({
   project_id: UuidSchema.refine((id) => id === id.toLowerCase()),
@@ -39,7 +40,7 @@ export function validateRuleCreateResponse(
   body: Readonly<RuleCreateRequest>
 ): RuleResource {
   // 与命令比较前先独立复制响应，防止共享对象在成功后被其他调用者修改。
-  const parsed = RuleResourceSchema.parse(structuredClone(value));
+  const parsed = snapshotRule(value);
   if (
     parsed.project_id.toLowerCase() !== projectId.toLowerCase() ||
     parsed.chapter_number !== body.chapter_number ||
@@ -50,7 +51,6 @@ export function validateRuleCreateResponse(
     !equalOperationJson(parsed.hook_design, body.hook_design)
   )
     throw new RuleCreateResponseError("Rule 创建响应与冻结操作不一致");
-  freezeOperationJson(parsed);
   return parsed;
 }
 

@@ -13,17 +13,23 @@ import {
 } from "@narrative-maestro/shared";
 import type { QueryClient } from "@tanstack/react-query";
 
-import type { OperationIdentity } from "../../api/client.ts";
+import { ApiError, type OperationIdentity } from "../../api/client.ts";
 import { classifyIdempotentWriteFailure } from "../../api/operation-utils.ts";
 import { projectCreateOwners } from "../../api/project-create-owner.ts";
 import { createIdempotencyKey, type IdempotencyKey } from "../../api/idempotency.ts";
+import { invalidateOutlineTree } from "../../api/query-cache.ts";
 import {
   isRetiredSessionQueryClient,
   subscribeSessionQueryClientRetirement
 } from "../../api/session-query-client.ts";
 import { submitOutlineCreate } from "./create-api.ts";
-import { equalOutlineJson, freezeOutlineJson, waitForOutlineOperation } from "./operation-utils.ts";
-import { refreshOutlineTree } from "./tree-refresh.ts";
+import {
+  equalOutlineJson,
+  freezeOutlineJson,
+  waitForOutlineOperation,
+  waitForWriteOperation
+} from "./operation-utils.ts";
+import { cachedOutlineTree, findOutlineTreeNode, refreshOutlineTree } from "./tree-refresh.ts";
 
 export interface OutlineCreateForm {
   readonly parent_id: string | null;
@@ -50,7 +56,13 @@ export class OutlineCreateControllerError extends Error {
 
 type FailureBaseline = Readonly<{ operation: FrozenOutlineCreateOperation; error: unknown }>;
 export type OutlineCreateState =
-  | Readonly<{ kind: "editing"; form: OutlineCreateForm; error: unknown; baseline: FailureBaseline | null }>
+  | Readonly<{
+      kind: "editing";
+      form: OutlineCreateForm;
+      error: unknown;
+      baseline: FailureBaseline | null;
+      refreshError?: unknown;
+    }>
   | Readonly<{ kind: "submitting"; form: OutlineCreateForm; operation: FrozenOutlineCreateOperation }>
   | Readonly<{
       kind: "settlement_pending";
@@ -168,6 +180,7 @@ export function createOutlineCreateController(
     abort: AbortController;
     promise: Promise<OutlineNodeResource | undefined>;
     confirmed?: OutlineNodeResource;
+    rejected?: boolean;
   }
   let active: Attempt | null = null;
 
@@ -179,6 +192,14 @@ export function createOutlineCreateController(
     if (retired || isRetiredSessionQueryClient(queryClient)) {
       throw new OutlineCreateControllerError("大纲创建控制器已退休");
     }
+  }
+  function orderConflictResolved({ operation, error }: FailureBaseline): boolean {
+    if (!(error instanceof ApiError) || error.errorCode !== "outline.order_conflict") return false;
+    const { order_index, parent_id } = operation.body;
+    const tree = cachedOutlineTree(queryClient, projectId);
+    if (tree === undefined || order_index === undefined) return false;
+    const siblings = parent_id == null ? tree.nodes : findOutlineTreeNode(tree, parent_id)?.children;
+    return siblings?.every((node) => node.order_index !== order_index) === true;
   }
   function run(
     operation: FrozenOutlineCreateOperation,
@@ -200,40 +221,66 @@ export function createOutlineCreateController(
     const assertActive = (): void => {
       if (!valid()) throw new DOMException("大纲创建已停止等待", "AbortError");
     };
+    const refreshWithDeadline = async (read: typeof refresh): Promise<unknown> => {
+      const deadline = new AbortController();
+      const timer = setTimeout(() => {
+        deadline.abort(new Error("大纲树刷新超时"));
+      }, OUTLINE_CREATE_REFRESH_TIMEOUT_MS);
+      const signal = AbortSignal.any([abort.signal, deadline.signal]);
+      try {
+        await waitForOutlineOperation(read(queryClient, projectId, signal), signal);
+        return null;
+      } catch (error: unknown) {
+        return error;
+      } finally {
+        clearTimeout(timer);
+      }
+    };
     const task = async (): Promise<OutlineNodeResource | undefined> => {
       let node: OutlineNodeResource;
       try {
         assertActive();
-        node = await waitForOutlineOperation(
-          Promise.resolve().then(() => {
-            // 排队之后可能已切换会话或卸载，必须在实际进入 executor 前再次确认所有权。
-            assertActive();
-            return execute(
+        node = await waitForWriteOperation(
+          (signal, assertWriteActive) =>
+            execute(
               projectId,
               operation.body,
               {
                 ...operation.identity,
-                signal: abort.signal
+                signal
               },
-              assertActive
-            );
-          }),
-          abort.signal
+              assertWriteActive
+            ),
+          abort.signal,
+          assertActive
         );
       } catch (error: unknown) {
         if (!valid()) return undefined;
-        // 发布终态前释放旧 attempt，使订阅通知内的用户动作可以建立自己的新 attempt。
-        active = null;
         const failure = classifyIdempotentWriteFailure(error, wasPending, [
           "project.not_found",
           "outline.not_found",
           "outline.order_conflict"
         ]);
+        let refreshError: unknown = null;
+        if (
+          failure === "settled" &&
+          error instanceof ApiError &&
+          (error.errorCode === "outline.order_conflict" ||
+            (error.errorCode === "outline.not_found" && operation.body.parent_id != null))
+        ) {
+          // 父节点或同级位置已变化，替换旧读取，只有之后的权威树可以批准下一条命令。
+          current.rejected = true;
+          refreshError = await refreshWithDeadline(invalidateOutlineTree);
+          if (!valid()) return undefined;
+        }
+        // 发布终态前释放旧 attempt，使订阅通知内的用户动作可以建立自己的新 attempt。
+        active = null;
         if (failure !== "unknown") {
           publish({
             kind: "editing",
             form,
             error,
+            refreshError,
             baseline: failure === "settled" ? Object.freeze({ operation, error }) : null
           });
         } else publish({ kind: "settlement_pending", form, operation, error });
@@ -241,19 +288,7 @@ export function createOutlineCreateController(
       }
       if (!valid()) return undefined;
       current.confirmed = node;
-      let refreshError: unknown = null;
-      const deadline = new AbortController();
-      const timer = setTimeout(() => {
-        deadline.abort(new Error("大纲树刷新超时"));
-      }, OUTLINE_CREATE_REFRESH_TIMEOUT_MS);
-      const refreshSignal = AbortSignal.any([abort.signal, deadline.signal]);
-      try {
-        await waitForOutlineOperation(refresh(queryClient, projectId, refreshSignal), refreshSignal);
-      } catch (error: unknown) {
-        refreshError = error;
-      } finally {
-        clearTimeout(timer);
-      }
+      const refreshError = await refreshWithDeadline(refresh);
       if (!valid()) return undefined;
       active = null;
       publish({ kind: "succeeded", form, operation, node, refreshError });
@@ -281,19 +316,15 @@ export function createOutlineCreateController(
     getHandoff() {
       if (state.kind === "settlement_pending" || (state.kind === "succeeded" && state.refreshError !== null))
         return state;
-      if (state.kind !== "submitting") return undefined;
+      if (state.kind !== "submitting" || active?.rejected) return undefined;
       const node = active?.confirmed;
       if (node) return { ...state, kind: "succeeded", node, refreshError: new Error("大纲树读取已中断") };
       return { ...state, kind: "settlement_pending", error: null };
     },
     confirmRefresh(operation) {
-      if (
-        !retired &&
-        state.kind === "succeeded" &&
-        state.operation === operation &&
-        state.refreshError !== null
-      )
-        publish({ ...state, refreshError: null });
+      if (retired || (state.kind !== "succeeded" && state.kind !== "editing")) return;
+      const pending = state.kind === "succeeded" ? state.operation : state.baseline?.operation;
+      if (pending === operation && state.refreshError != null) publish({ ...state, refreshError: null });
     },
     subscribe(listener) {
       listeners.add(listener);
@@ -304,7 +335,7 @@ export function createOutlineCreateController(
     setForm(form) {
       ensureActive();
       if (state.kind !== "editing") throw new OutlineCreateControllerError("未结算的创建表单必须冻结");
-      publish({ kind: "editing", form: Object.freeze({ ...form }), error: null, baseline: state.baseline });
+      publish({ ...state, form: Object.freeze({ ...form }), error: null });
     },
     submit() {
       ensureActive();
@@ -315,11 +346,15 @@ export function createOutlineCreateController(
       try {
         body = outlineCreateBodyFromForm(form);
       } catch (error: unknown) {
-        publish({ kind: "editing", form, error, baseline: state.baseline });
+        publish({ ...state, error });
         return Promise.resolve(undefined);
       }
-      if (state.baseline !== null && equalBody(body, state.baseline.operation.body)) {
-        publish({ kind: "editing", form, error: state.baseline.error, baseline: state.baseline });
+      if (
+        state.baseline !== null &&
+        equalBody(body, state.baseline.operation.body) &&
+        !orderConflictResolved(state.baseline)
+      ) {
+        publish({ ...state, error: state.baseline.error });
         return Promise.resolve(undefined);
       }
       const operation = Object.freeze({

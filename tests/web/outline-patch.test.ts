@@ -6,12 +6,13 @@
  * 文件摘要：验证大纲 revision PATCH 的对账分支、冲突冻结与零乐观树写入。
  */
 
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { OutlineNodeResource } from "@narrative-maestro/shared";
 
 import { ApiError } from "../../apps/web/src/api/client.ts";
+import { waitForWriteOperation } from "../../apps/web/src/api/operation-utils.ts";
 import { qk } from "../../apps/web/src/api/query-keys.ts";
 import { createAppQueryClient } from "../../apps/web/src/api/query-policy.ts";
 import {
@@ -82,6 +83,122 @@ afterEach(() => {
 });
 
 describe("Outline PATCH controller", () => {
+  it("写等待成功或取消时清理期限计时器", async () => {
+    vi.useFakeTimers();
+    try {
+      const parent = new AbortController();
+      await expect(
+        waitForWriteOperation(
+          () => Promise.resolve("ok"),
+          parent.signal,
+          () => undefined
+        )
+      ).resolves.toBe("ok");
+      expect(vi.getTimerCount()).toBe(0);
+      const pending = waitForWriteOperation(
+        () => new Promise(() => undefined),
+        parent.signal,
+        () => undefined
+      );
+      const result = expect(pending).rejects.toMatchObject({ name: "AbortError" });
+      parent.abort();
+      await result;
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("写超时后表单展示保留的输入与显式复核入口", async () => {
+    vi.useFakeTimers();
+    try {
+      const execute = vi.fn<NonNullable<OutlinePatchDependencies["execute"]>>(
+        () => new Promise(() => undefined)
+      );
+      const { owner } = setup({ execute, readCurrent: () => Promise.resolve(resource()) });
+      render(createElement(OutlinePatchFormView, { controller: owner }));
+      fireEvent.change(screen.getByLabelText("标题"), { target: { value: "本地修改" } });
+      fireEvent.click(screen.getByRole("button", { name: "保存" }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      expect(screen.getByLabelText("标题")).toHaveValue("本地修改");
+      expect(screen.getByText("更新结果尚未确认；不会自动重发。")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "确认后再次保存" })).toBeEnabled();
+      expect(execute).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("写请求无响应时有界对账，迟到成功不能覆盖未知状态", async () => {
+    vi.useFakeTimers();
+    let resolveWrite!: (node: OutlineNodeResource) => void;
+    try {
+      const write = new Promise<OutlineNodeResource>((resolve) => {
+        resolveWrite = resolve;
+      });
+      const execute = vi.fn<NonNullable<OutlinePatchDependencies["execute"]>>().mockReturnValue(write);
+      const readCurrent = vi.fn(() => Promise.resolve(resource()));
+      const { owner } = setup({ execute, readCurrent });
+      editTitle(owner);
+      const pending = owner.submit();
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(owner.getSnapshot()).toMatchObject({ kind: "outcome_unknown", current: resource() });
+      expect(execute.mock.calls[0]?.[3].signal?.aborted).toBe(true);
+      expect(readCurrent).toHaveBeenCalledTimes(1);
+      expect(execute).toHaveBeenCalledTimes(1);
+      await expect(pending).resolves.toBeUndefined();
+      resolveWrite(resource({ title: "新标题", revision: 2 }));
+      await Promise.resolve();
+      expect(owner.getSnapshot().kind).toBe("outcome_unknown");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("写入和对账各有独立期限，超时后旧写入不能继续发送", async () => {
+    vi.useFakeTimers();
+    try {
+      let assertWriteActive!: () => void;
+      let readSignal!: AbortSignal;
+      const execute = vi.fn<NonNullable<OutlinePatchDependencies["execute"]>>(
+        (_project, _id, _body, _context, assertActive) => {
+          assertWriteActive = assertActive;
+          return new Promise(() => undefined);
+        }
+      );
+      const readCurrent = vi.fn<NonNullable<OutlinePatchDependencies["readCurrent"]>>(
+        (_client, _project, _id, signal) => {
+          readSignal = signal;
+          return new Promise(() => undefined);
+        }
+      );
+      const { owner } = setup({ execute, readCurrent });
+      editTitle(owner);
+      const pending = owner.submit();
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(owner.getSnapshot().kind).toBe("submitting");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(owner.getSnapshot().kind).toBe("reconciling");
+      expect(readSignal.aborted).toBe(false);
+      expect(assertWriteActive).toThrow("写请求等待超时");
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(owner.getSnapshot().kind).toBe("reconciling");
+      await vi.advanceTimersByTimeAsync(1);
+      await pending;
+      expect(owner.getSnapshot()).toMatchObject({
+        kind: "outcome_unknown",
+        error: { message: "写请求等待超时" },
+        readError: { message: "大纲树读取超时" }
+      });
+      expect(readSignal.aborted).toBe(true);
+      expect(execute).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("可直接从大纲树选中的节点建立编辑控制器", async () => {
     const client = createAppQueryClient("browser");
     clients.add(client);

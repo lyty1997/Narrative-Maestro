@@ -118,7 +118,12 @@ export function RuleCreateFormView({
         </p>
       ) : null}
       {state.kind === "editing" && state.conflictRefreshError !== null ? (
-        <p role="alert">章节冲突，但已有规则读取失败；请刷新后再确认。</p>
+        <>
+          <p role="alert">章节冲突，已有规则读取失败。</p>
+          <button type="button" onClick={() => void controller.retryConflictRead()}>
+            重新读取此章规则
+          </button>
+        </>
       ) : null}
       {state.kind === "settlement_pending" ? (
         <>
@@ -134,7 +139,13 @@ export function RuleCreateFormView({
         </>
       ) : (
         <button type="submit" disabled={!editable || !valid}>
-          {state.kind === "submitting" ? "正在创建…" : state.kind === "succeeded" ? "已创建" : "创建规则"}
+          {state.kind === "submitting"
+            ? state.readingConflict
+              ? "正在读取此章规则…"
+              : "正在创建…"
+            : state.kind === "succeeded"
+              ? "已创建"
+              : "创建规则"}
         </button>
       )}
       {state.kind === "succeeded" && state.writerUnavailable ? <p>细纲为空，暂不能用于 Writer。</p> : null}

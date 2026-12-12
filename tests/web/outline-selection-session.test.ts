@@ -49,7 +49,7 @@ function setup(patch: OutlinePatchDependencies = {}, deletion: OutlineDeleteDepe
   const client = createAppQueryClient("browser");
   clients.add(client);
   client.setQueryData(qk.outlineTree(PROJECT), { project_id: PROJECT, nodes: [node()] });
-  const session = createOutlineSelectionSession(node(), client, {
+  const session = createOutlineSelectionSession(node(), client, () => true, {
     patch: { createTraceId: () => TRACE, ...patch },
     deletion: { createTraceId: () => TRACE, createKey: () => KEY, ...deletion }
   });
@@ -88,6 +88,31 @@ afterEach(() => {
 });
 
 describe("Outline selection session", () => {
+  it("手动改树不能结算未知 PATCH，旧按钮也不能据此重发，随后 GET 可确认目标", async () => {
+    const execute = vi
+      .fn<NonNullable<OutlinePatchDependencies["execute"]>>()
+      .mockRejectedValue(new TypeError("断线"));
+    const { session, client } = setup({ execute, readCurrent: () => Promise.resolve(resource()) });
+    const { patchController, patch } = session.getSnapshot();
+    if (patch.kind !== "editing") throw new Error("缺少初始表单");
+    patchController.setForm({ ...patch.form, body: "我的修改" });
+    await patchController.submit();
+    expect(session.getSnapshot().patch).toMatchObject({ kind: "outcome_unknown", current: { revision: 1 } });
+    const key = qk.outlineTree(PROJECT);
+    const tree = { project_id: PROJECT, nodes: [node({ revision: 2, body: "我的修改" })] };
+    client.setQueryData(key, tree);
+    await patchController.retryAfterReview();
+    expect(execute).toHaveBeenCalledOnce();
+    expect(session.getSnapshot()).toMatchObject({ patchBlocked: true, patch: { kind: "outcome_unknown" } });
+    await client.query({ queryKey: key, staleTime: 0, queryFn: () => Promise.resolve(tree) });
+    expect(session.getSnapshot().patch).toMatchObject({
+      kind: "succeeded",
+      evidence: "observed",
+      node: { revision: 2 }
+    });
+    expect(execute).toHaveBeenCalledOnce();
+  });
+
   it("编辑未结算时同步阻止删除；权威新 revision 后才更换操作 owner", async () => {
     let resolvePatch: ((value: OutlineNodeResource) => void) | undefined;
     const response = new Promise<OutlineNodeResource>((resolve) => {

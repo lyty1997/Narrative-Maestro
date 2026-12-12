@@ -176,7 +176,8 @@ function ProjectRulesWorkbench({ projectId }: Readonly<{ projectId: string }>): 
   const scopeVersion = React.useRef(0);
   const [, changed] = React.useReducer((value: number) => value + 1, 0);
   const authority = React.useRef<readonly Readonly<RuleResource>[]>([]);
-  authority.current = query.isSuccess && query.fetchStatus === "idle" ? query.rules : [];
+  authority.current =
+    (query.isSuccess || query.isFetchNextPageError) && query.fetchStatus === "idle" ? query.rules : [];
   const readAuthority = React.useRef(query.readCurrentRules);
   readAuthority.current = query.readCurrentRules;
 

@@ -7,8 +7,15 @@
  */
 
 import { QueryClientProvider } from "@tanstack/react-query";
-import { act, renderHook, waitFor } from "@testing-library/react";
-import { createElement, type PropsWithChildren, type ReactElement } from "react";
+import { act, render, renderHook, waitFor } from "@testing-library/react";
+import {
+  Activity,
+  createElement,
+  StrictMode,
+  useLayoutEffect,
+  type PropsWithChildren,
+  type ReactElement
+} from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ProjectSummary } from "@narrative-maestro/shared";
@@ -276,6 +283,210 @@ describe("Project authoritative projection", () => {
 });
 
 describe("useProjectList", () => {
+  it.each(["过期", "空", "新鲜"] as const)("布局阶段翻页先等订阅判断首页是否刷新，缓存%s", async (state) => {
+    const client = createTestQueryClient();
+    if (state !== "空") {
+      client.setQueryData(
+        qk.projects(),
+        { pages: [projectPage([project(1)], null, "old")], pageParams: [null] },
+        { updatedAt: state === "过期" ? 1 : Date.now() }
+      );
+    }
+    const cursors: (string | null)[] = [];
+    vi.stubGlobal("fetch", (url: string) => {
+      const cursor = new URL(url, "http://test").searchParams.get("cursor");
+      cursors.push(cursor);
+      return Promise.resolve(
+        cursor === null
+          ? successEnvelope([project(2)], null, "fresh")
+          : successEnvelope([project(cursor === "old" ? 5 : 3)], cursor, null)
+      );
+    });
+    const wrapper = ({ children }: PropsWithChildren): ReactElement =>
+      createElement(QueryClientProvider, { client }, children);
+    const calls: Promise<void>[] = [];
+    const view = renderHook(
+      () => {
+        const list = useProjectList();
+        useLayoutEffect(() => {
+          calls.push(list.loadMore());
+        }, [list.loadMore]);
+        return list;
+      },
+      { wrapper }
+    );
+    try {
+      await act(() => Promise.all(calls));
+      expect(calls).toHaveLength(1);
+      expect(cursors).toEqual(state === "新鲜" ? ["old"] : [null, "fresh"]);
+      expect(client.getQueryData(qk.projects())).toMatchObject({
+        pageParams: [null, state === "新鲜" ? "old" : "fresh"]
+      });
+      await waitFor(() => {
+        expect(view.result.current.projects).toEqual(
+          state === "新鲜" ? [project(1), project(5)] : [project(2), project(3)]
+        );
+      });
+    } finally {
+      view.unmount();
+    }
+  });
+
+  it.each(["StrictMode", "Activity", "取消后立即重发", "隐藏时旧回调", "恢复时取消"] as const)(
+    "%s 只执行当前子组件布局登记的翻页",
+    async (scenario) => {
+      const client = createTestQueryClient();
+      const queryKey = qk.projects();
+      client.setQueryData(queryKey, { pages: [projectPage([project(1)], null, "next")], pageParams: [null] });
+      const read = vi.fn(() => Promise.resolve(successEnvelope([project(2)], "next", null)));
+      vi.stubGlobal("fetch", read);
+      const calls: Promise<void>[] = [];
+      let ready = scenario === "StrictMode" || scenario === "取消后立即重发";
+      let saved!: () => Promise<void>;
+      function Child({ load }: { load: () => Promise<void> }): null {
+        useLayoutEffect(() => {
+          if (!ready) return;
+          calls.push(load());
+          if (scenario === "取消后立即重发") calls.push(client.cancelQueries({ queryKey }), load());
+          if (scenario === "恢复时取消") calls.push(client.cancelQueries({ queryKey }));
+        }, [load]);
+        return null;
+      }
+      function Parent(): ReactElement {
+        const { loadMore } = useProjectList();
+        useLayoutEffect(() => {
+          saved = loadMore;
+        }, [loadMore]);
+        return createElement(Child, { load: loadMore });
+      }
+      const content = createElement(QueryClientProvider, { client }, createElement(Parent));
+      const tree = (hidden: boolean) =>
+        scenario === "StrictMode"
+          ? createElement(StrictMode, null, content)
+          : createElement(Activity, { mode: hidden ? "hidden" : "visible", children: content });
+      const view = render(tree(false));
+      try {
+        if (!ready) {
+          view.rerender(tree(true));
+          if (scenario === "隐藏时旧回调") calls.push(saved());
+          else ready = true;
+          view.rerender(tree(false));
+        }
+        await act(() => Promise.all(calls));
+        const cancelled = scenario === "隐藏时旧回调" || scenario === "恢复时取消";
+        expect(read).toHaveBeenCalledTimes(cancelled ? 0 : 1);
+        expect(client.getQueryData(queryKey)).toMatchObject({
+          pageParams: cancelled ? [null] : [null, "next"]
+        });
+        expect(client.getQueryCache().find({ queryKey })?.getObserversCount()).toBe(1);
+      } finally {
+        view.unmount();
+      }
+    }
+  );
+
+  it("同项目视图交接保留在途翻页，旧视图立即结束等待", async () => {
+    const client = createTestQueryClient();
+    const queryKey = qk.projects();
+    client.setQueryData(queryKey, { pages: [projectPage([project(1)], null, "next")], pageParams: [null] });
+    const page = deferred<Response>();
+    const read = vi.fn<typeof fetch>(() => page.promise);
+    vi.stubGlobal("fetch", read);
+    const calls: Promise<void>[] = [];
+    function List(): null {
+      const { loadMore } = useProjectList();
+      useLayoutEffect(() => {
+        calls.push(loadMore());
+      }, [loadMore]);
+      return null;
+    }
+    const tree = (key: string) =>
+      createElement(QueryClientProvider, { client }, createElement(List, { key }));
+    const view = render(tree("before"));
+    try {
+      await waitFor(() => {
+        expect(read).toHaveBeenCalledOnce();
+      });
+      view.rerender(tree("after"));
+      await calls[0];
+      expect(read.mock.calls[0]?.[1]?.signal?.aborted).toBe(false);
+      await act(async () => {
+        page.resolve(successEnvelope([project(2)], "next", null));
+        await Promise.all(calls);
+      });
+      expect(calls).toHaveLength(2);
+      expect(read).toHaveBeenCalledOnce();
+      expect(client.getQueryData(queryKey)).toMatchObject({ pageParams: [null, "next"] });
+    } finally {
+      page.resolve(successEnvelope([], "next", null));
+      view.unmount();
+    }
+    expect(client.getQueryCache().find({ queryKey })?.getObserversCount()).toBe(0);
+  });
+
+  it.each([false, true])("Activity 隐藏只结束本视图的等待，另一视图共享首页=%s", async (shared) => {
+    const client = createTestQueryClient();
+    const queryKey = qk.projects();
+    client.setQueryData(queryKey, { pages: [projectPage([project(1)], null, "old")], pageParams: [null] });
+    const head = deferred<Response>();
+    const read = vi.fn<(url: string, init?: RequestInit) => Promise<Response>>((url) => {
+      const cursor = new URL(url, "http://test").searchParams.get("cursor");
+      return cursor === null ? head.promise : Promise.resolve(successEnvelope([project(3)], cursor, null));
+    });
+    vi.stubGlobal("fetch", read);
+    let list!: ReturnType<typeof useProjectList>;
+    function List(): null {
+      const current = useProjectList();
+      useLayoutEffect(() => {
+        list = current;
+      });
+      return null;
+    }
+    const wrapper = ({ children }: PropsWithChildren): ReactElement =>
+      createElement(QueryClientProvider, { client }, children);
+    const tree = (hidden: boolean) =>
+      createElement(Activity, { mode: hidden ? "hidden" : "visible", children: createElement(List) });
+    const view = render(tree(false), { wrapper });
+    const other = shared ? renderHook(useProjectList, { wrapper }) : undefined;
+    try {
+      const { loadMore, refetch } = list;
+      const refreshing = client.invalidateQueries({ queryKey });
+      const loading = loadMore();
+      const waiting = other?.result.current.loadMore();
+      await waitFor(() => {
+        expect(read).toHaveBeenCalledTimes(1);
+      });
+      view.rerender(tree(true));
+      expect(client.getQueryCache().find({ queryKey })?.getObserversCount()).toBe(shared ? 1 : 0);
+      expect(read.mock.calls[0]?.[1]?.signal?.aborted).toBe(!shared);
+      const settled = vi.fn();
+      void loading.then(settled);
+      await waitFor(() => {
+        expect(settled).toHaveBeenCalledOnce();
+      });
+      expect(read).toHaveBeenCalledOnce();
+      await act(async () => {
+        const stale = loadMore();
+        const staleRefresh = refetch();
+        head.resolve(successEnvelope([project(2)], null, "fresh"));
+        await expect(staleRefresh).rejects.toMatchObject({ name: "AbortError" });
+        await Promise.all([refreshing, waiting, stale]);
+      });
+      expect(read.mock.calls.map(([url]) => new URL(url, "http://test").searchParams.get("cursor"))).toEqual(
+        shared ? [null, "fresh"] : [null]
+      );
+      if (other) {
+        await waitFor(() => {
+          expect(other.result.current.projects).toEqual([project(2), project(3)]);
+        });
+      }
+    } finally {
+      head.resolve(successEnvelope([], null, null));
+      view.unmount();
+      other?.unmount();
+    }
+  });
+
   it("只继承 query policy：pre-response 网络失败重试一次后成功", async () => {
     const fetchMock = vi
       .fn()
@@ -434,6 +645,87 @@ describe("useProjectList", () => {
     view.unmount();
   });
 
+  it("项目页成功通知内可以继续读取下一游标", async () => {
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(successEnvelope([project(1)], null, "b"))
+      .mockResolvedValueOnce(successEnvelope([project(2)], "b", "c"))
+      .mockResolvedValueOnce(successEnvelope([project(3)], "c", null));
+    vi.stubGlobal("fetch", read);
+    const client = createTestQueryClient();
+    const wrapper = ({ children }: PropsWithChildren): ReactElement =>
+      createElement(QueryClientProvider, { client }, children);
+    const { result, unmount } = renderHook(useProjectList, { wrapper });
+    await waitFor(() => {
+      expect(result.current.hasNextPage).toBe(true);
+    });
+    let next: Promise<void> | undefined;
+    const stop = client.getQueryCache().subscribe((event) => {
+      if (event.type !== "updated" || event.action.type !== "success") return;
+      const data = client.getQueryData<{ pages: ProjectListPage[] }>(qk.projects());
+      if (data?.pages.at(-1)?.next_cursor === "c") next = result.current.loadMore();
+    });
+    try {
+      await act(async () => {
+        await result.current.loadMore();
+        await next;
+      });
+      expect(
+        read.mock.calls.map(([url]) => new URL(String(url), "http://test").searchParams.get("cursor"))
+      ).toEqual([null, "b", "c"]);
+      await waitFor(() => {
+        expect(result.current.projects).toEqual([project(1), project(2), project(3)]);
+      });
+    } finally {
+      stop();
+      unmount();
+    }
+  });
+
+  it("两个项目视图等待刷新时共用新游标读取", async () => {
+    const head = deferred<Response>();
+    const page = deferred<Response>();
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(successEnvelope([project(1)], null, "old"))
+      .mockReturnValueOnce(head.promise)
+      .mockReturnValue(page.promise);
+    vi.stubGlobal("fetch", read);
+    const client = createTestQueryClient();
+    const wrapper = ({ children }: PropsWithChildren): ReactElement =>
+      createElement(QueryClientProvider, { client }, children);
+    const first = renderHook(useProjectList, { wrapper });
+    const second = renderHook(useProjectList, { wrapper });
+    try {
+      await waitFor(() => {
+        expect(second.result.current.hasNextPage).toBe(true);
+      });
+      const refreshing = first.result.current.refetch();
+      await waitFor(() => {
+        expect(first.result.current.isRefetching).toBe(true);
+        expect(second.result.current.isRefetching).toBe(true);
+      });
+      const loading = [first.result.current.loadMore(), second.result.current.loadMore()];
+      await act(async () => {
+        head.resolve(successEnvelope([project(1)], null, "new"));
+        await refreshing;
+        page.resolve(successEnvelope([project(2)], "new", null));
+        await Promise.all(loading);
+      });
+      expect(
+        read.mock.calls.map(([url]) => new URL(String(url), "http://test").searchParams.get("cursor"))
+      ).toEqual([null, null, "new"]);
+      await waitFor(() => {
+        expect(second.result.current.projects).toEqual([project(1), project(2)]);
+      });
+    } finally {
+      head.resolve(successEnvelope([], null, null));
+      page.resolve(successEnvelope([], "new", null));
+      first.unmount();
+      second.unmount();
+    }
+  });
+
   it("即使 loadMore 持有 refetch 前的 render 快照，也不会把 forward 请求并入后台 fetch", async () => {
     const backgroundPage = deferred<Response>();
     const secondPage = deferred<Response>();
@@ -448,42 +740,34 @@ describe("useProjectList", () => {
       createElement(QueryClientProvider, { client }, children);
     const view = renderHook(useProjectList, { wrapper });
 
-    await waitFor(() => {
-      expect(view.result.current.isSuccess).toBe(true);
-    });
-    const loadMoreBeforeRefetchRender = view.result.current.loadMore;
-
-    let backgroundRefetch: ReturnType<typeof view.result.current.refetch> | undefined;
-    act(() => {
-      backgroundRefetch = view.result.current.refetch();
-    });
-    await waitFor(() => {
+    try {
+      await waitFor(() => {
+        expect(view.result.current.isSuccess).toBe(true);
+      });
+      const loadMore = view.result.current.loadMore;
+      const background = view.result.current.refetch();
+      await waitFor(() => {
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+      });
+      const loading = loadMore();
       expect(fetchMock).toHaveBeenCalledTimes(2);
-    });
-
-    let load: Promise<void> | undefined;
-    act(() => {
-      load = loadMoreBeforeRefetchRender();
-    });
-    if (backgroundRefetch === undefined || load === undefined) {
-      throw new Error("Project list 竞态测试 promise 未初始化");
-    }
-    await waitFor(() => {
+      backgroundPage.resolve(successEnvelope([project(1)], null, "fresh"));
+      await waitFor(() => {
+        expect(fetchMock.mock.calls[2]?.[0]).toBe("/api/v1/projects?limit=20&cursor=fresh");
+      });
+      await act(async () => {
+        secondPage.resolve(successEnvelope([project(2)], "fresh", null));
+        await Promise.all([background, loading]);
+      });
+      await waitFor(() => {
+        expect(view.result.current.projects).toEqual([project(1), project(2)]);
+      });
       expect(fetchMock).toHaveBeenCalledTimes(3);
-    });
-    expect(fetchMock.mock.calls[2]?.[0]).toBe(`/api/v1/projects?limit=20&cursor=${CURSOR_2}`);
-
-    await act(async () => {
-      backgroundPage.resolve(successEnvelope([project(1)], null, CURSOR_2));
-      secondPage.resolve(successEnvelope([project(2)], CURSOR_2, null));
-      await Promise.all([backgroundRefetch, load]);
-    });
-    await waitFor(() => {
-      expect(view.result.current.projects).toEqual([project(1), project(2)]);
-    });
-    expect(fetchMock).toHaveBeenCalledTimes(3);
-
-    view.unmount();
+    } finally {
+      backgroundPage.resolve(successEnvelope([], null, null));
+      secondPage.resolve(successEnvelope([], "fresh", null));
+      view.unmount();
+    }
   });
 
   it("observer 卸载会退休排队的 loadMore，不在取消的 refetch 后续发请求", async () => {
