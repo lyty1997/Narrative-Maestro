@@ -17,6 +17,7 @@ import {
 import {
   canonicalizeRuleListFilters,
   qk,
+  type ChapterDetailQueryKey,
   type ChapterListQueryKey,
   type OutlineTreeQueryKey,
   type ProjectDetailQueryKey,
@@ -366,5 +367,20 @@ export function createChapterListInfiniteQueryOptions<TPage extends CursorPage>(
     queryFn: (context) =>
       fetchPage(chapterListPageRequestFromContext(context), operationContext(context.signal)),
     getNextPageParam: (lastPage) => lastPage.next_cursor
+  });
+}
+
+export function createChapterDetailQueryOptions<TData>(
+  chapterId: string,
+  includeContent: boolean,
+  fetchResource: ResourceFetcher<ChapterDetailRequest, TData>,
+  createTraceId: QueryTraceIdFactory = createUuidV7
+): UseQueryOptions<TData, Error, TData, ChapterDetailQueryKey> {
+  const operationContext = createQueryOperationContextOwner(createTraceId);
+  return queryOptions<TData, Error, TData, ChapterDetailQueryKey>({
+    queryKey: qk.chapter(chapterId, includeContent),
+    // ID 和内容模式仅来自完整 key，不能从当前视图闭包重建请求。
+    queryFn: (context) =>
+      fetchResource(chapterDetailRequestFromQueryKey(context.queryKey), operationContext(context.signal))
   });
 }

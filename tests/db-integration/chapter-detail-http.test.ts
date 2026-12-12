@@ -1,0 +1,445 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：以实际章节服务、Hono GET 和隔离 PostgreSQL 验证详情读取边界。
+ */
+
+import { Hono } from "hono";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+
+import {
+  buildSystemDb,
+  buildTenantDb,
+  createAuthService,
+  createChapterService,
+  createDbClient,
+  createIdempotentUnitOfWork,
+  createPgTransactions,
+  loadDbPoolConfigFromEnv,
+  type ChapterService,
+  type DbClient,
+  type GitContentStore,
+  type TenantContext,
+  type WithSystemTransaction,
+  type WithTenantTransaction
+} from "@narrative-maestro/core";
+import { AuthMeResponseSchema, createUuidV7 } from "@narrative-maestro/shared";
+
+import { createApp } from "../../apps/api/src/app.ts";
+import { loadAppConfig } from "../../apps/api/src/config/env.ts";
+import { rootLogger } from "../../apps/api/src/lib/logger.ts";
+import { chapterRecordToResource } from "../../apps/api/src/lib/wire/chapter-mapper.ts";
+import { onError } from "../../apps/api/src/middleware/error-handler.ts";
+import { createChapterRoutes } from "../../apps/api/src/routes/chapters.ts";
+import { createProjectRoutes } from "../../apps/api/src/routes/projects.ts";
+import type { AppEnv } from "../../apps/api/src/types.ts";
+import { disposeDefaultAuthEpochCoordinator } from "../../apps/web/src/api/browser-auth-epoch-platform.ts";
+import { createIdempotencyKey } from "../../apps/web/src/api/idempotency.ts";
+import { CHAPTER_LIST_PAGE_SIZE } from "../../apps/web/src/api/query-options.ts";
+import { fetchChapterListPage } from "../../apps/web/src/features/chapters/api.ts";
+import { submitChapterCreate } from "../../apps/web/src/features/chapters/create-api.ts";
+import { fetchChapterDetail } from "../../apps/web/src/features/chapters/detail-api.ts";
+import { createUnexpectedOutlineService } from "../helpers/outline-service.ts";
+import { createUnexpectedDirectorSideService } from "../helpers/director-side-service.ts";
+import { createUnexpectedReviewerService } from "../helpers/reviewer-service.ts";
+
+let client: DbClient;
+let withSystemTransaction: WithSystemTransaction;
+let withTenantTransaction: WithTenantTransaction;
+let chapterService: ChapterService;
+const gitRead = vi.fn<GitContentStore["getFile"]>(() =>
+  Promise.resolve({ content: "隔离测试正文", blobSha: "b".repeat(40), lastCommitSha: "a".repeat(40) })
+);
+const unexpected = (): Promise<never> => Promise.reject(new Error("详情 GET 不应调用此端口"));
+const unexpectedSync = (): never => {
+  throw new Error("详情 GET 不应调用此映射");
+};
+
+beforeAll(async () => {
+  client = await createDbClient(loadDbPoolConfigFromEnv(process.env));
+  const transactions = createPgTransactions({ client, buildTenantDb, buildSystemDb });
+  withSystemTransaction = transactions.withSystemTransaction;
+  withTenantTransaction = transactions.withTenantTransaction;
+  const { withIdempotentUnitOfWork } = createIdempotentUnitOfWork({ withTenantTransaction });
+  chapterService = createChapterService({
+    withTenantTransaction,
+    withIdempotentUnitOfWork,
+    gitContentStore: { getFile: gitRead, commitFile: unexpected },
+    gitHistoryReader: { listCommits: unexpected },
+    contentSafetyService: { check: unexpected },
+    toChapterSnapshot: chapterRecordToResource,
+    toChapterReviewDecisionSnapshot: unexpectedSync,
+    toChapterVersionSnapshot: unexpectedSync,
+    toChapterConflictCurrent: unexpectedSync,
+    toRuleConflictCurrent: unexpectedSync
+  });
+});
+
+afterAll(async () => {
+  vi.unstubAllGlobals();
+  await disposeDefaultAuthEpochCoordinator();
+  await client.close();
+});
+
+describe("Chapter 详情 Hono GET + PG", () => {
+  it("元数据零 Git 读取，正文模式访问指定 ref；不存在、软删除和跨租户均为 404", async () => {
+    const userId = createUuidV7();
+    const otherUserId = createUuidV7();
+    const tenantId = createUuidV7();
+    const otherTenantId = createUuidV7();
+    const projectId = createUuidV7();
+    const secondProjectId = createUuidV7();
+    const volumeId = createUuidV7();
+    const secondVolumeId = createUuidV7();
+    const chapterId = createUuidV7();
+    const noRefId = createUuidV7();
+    const deletedId = createUuidV7();
+    const otherProjectChapterId = createUuidV7();
+    const ctx: TenantContext = { tenantId, userId };
+    await client.system`insert into users (id, email) values (${userId}, ${`${userId}@chapter-detail.test`}), (${otherUserId}, ${`${otherUserId}@chapter-detail.test`})`;
+    await client.system`insert into tenants (id, name, owner_user_id) values (${tenantId}, 'chapters', ${userId}), (${otherTenantId}, 'other', ${otherUserId})`;
+    await client.system`insert into tenant_members (tenant_id, user_id, role) values (${tenantId}, ${userId}, 'owner'), (${otherTenantId}, ${otherUserId}, 'owner')`;
+    await withTenantTransaction(ctx, async (db) => {
+      for (const [id, volume] of [
+        [projectId, volumeId],
+        [secondProjectId, secondVolumeId]
+      ] as const) {
+        await db.projects.insertProject({
+          id,
+          tenantId,
+          title: `detail-${id}`,
+          templateId: "xuanhuan",
+          guidanceLevel: "balanced",
+          autoAdvance: false,
+          monthlyCostLimitMicrounits: 0,
+          gitRepoPath: `repos/${id}`
+        });
+        await db.volumes.insertVolume({
+          id: volume,
+          tenantId,
+          projectId: id,
+          volumeNumber: 1,
+          title: "第一卷",
+          goal: "",
+          conflict: "",
+          climax: "",
+          hook: "",
+          chapterRange: "[1,100001)",
+          relatedPlotlines: [],
+          metadata: {}
+        });
+      }
+      for (const [id, number] of [
+        [chapterId, 1],
+        [noRefId, 2],
+        [deletedId, 3]
+      ] as const) {
+        await db.chapters.insertChapter({
+          id,
+          tenantId,
+          projectId,
+          volumeId,
+          chapterNumber: number,
+          title: `章节 ${number}`
+        });
+      }
+      await db.chapters.insertChapter({
+        id: otherProjectChapterId,
+        tenantId,
+        projectId: secondProjectId,
+        volumeId: secondVolumeId,
+        chapterNumber: 1,
+        title: "另一项目"
+      });
+    });
+    await client.system`update chapters set git_ref = ${"a".repeat(40)} where id = ${chapterId}`;
+    await client.system`update chapters set deleted_at = now() where id = ${deletedId}`;
+    let requestTenant = ctx;
+    const app = new Hono<AppEnv>();
+    app.use("*", async (c, next) => {
+      c.set("tenantContext", requestTenant);
+      c.set("requestContext", { requestId: createUuidV7(), traceId: createUuidV7(), startedAt: new Date() });
+      c.set("logger", rootLogger);
+      await next();
+    });
+    // 本夹具仅调用 GET 详情；其它 feature service 不参与请求。
+    app.route(
+      "/api/v1/chapters",
+      createChapterRoutes({ chapterService } as unknown as Parameters<typeof createChapterRoutes>[0])
+    );
+    app.onError(onError);
+    vi.stubGlobal("fetch", (input: string, init?: RequestInit) => app.request(input, init));
+    const context = { signal: new AbortController().signal, traceId: createUuidV7() };
+    try {
+      const metadata = await fetchChapterDetail({ chapter_id: chapterId, include_content: "false" }, context);
+      expect(metadata).toMatchObject({ id: chapterId, project_id: projectId, git_ref: "a".repeat(40) });
+      expect(metadata.content_markdown).toBeUndefined();
+      expect(gitRead).not.toHaveBeenCalled();
+      const other = await fetchChapterDetail(
+        { chapter_id: otherProjectChapterId, include_content: "false" },
+        context
+      );
+      expect(other.project_id).toBe(secondProjectId);
+      expect(gitRead).not.toHaveBeenCalled();
+      const content = await fetchChapterDetail({ chapter_id: chapterId, include_content: "true" }, context);
+      expect(content.content_markdown).toBe("隔离测试正文");
+      expect(gitRead).toHaveBeenCalledOnce();
+      expect(gitRead.mock.calls[0]?.[2]).toBe("a".repeat(40));
+      await expect(
+        fetchChapterDetail({ chapter_id: noRefId, include_content: "true" }, context)
+      ).rejects.toMatchObject({ errorCode: "gitea.version_not_found", httpStatus: 404 });
+      expect(gitRead).toHaveBeenCalledOnce();
+      for (const missing of [deletedId, createUuidV7()]) {
+        await expect(
+          fetchChapterDetail({ chapter_id: missing, include_content: "false" }, context)
+        ).rejects.toMatchObject({ errorCode: "chapter.not_found", httpStatus: 404 });
+      }
+      requestTenant = { tenantId: otherTenantId, userId: otherUserId };
+      await expect(
+        fetchChapterDetail({ chapter_id: chapterId, include_content: "false" }, context)
+      ).rejects.toMatchObject({ errorCode: "chapter.not_found", httpStatus: 404 });
+      expect(gitRead).toHaveBeenCalledOnce();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("空列表经创建和同键重放进入精确详情，数据库只出现一章", async () => {
+    const userId = createUuidV7();
+    const tenantId = createUuidV7();
+    const projectId = createUuidV7();
+    const volumeId = createUuidV7();
+    const ctx: TenantContext = { tenantId, userId };
+    await client.system`insert into users (id, email) values (${userId}, ${`${userId}@chapter-flow.test`})`;
+    await client.system`insert into tenants (id, name, owner_user_id) values (${tenantId}, 'flow', ${userId})`;
+    await client.system`insert into tenant_members (tenant_id, user_id, role) values (${tenantId}, ${userId}, 'owner')`;
+    await withTenantTransaction(ctx, async (db) => {
+      await db.projects.insertProject({
+        id: projectId,
+        tenantId,
+        title: `flow-${projectId}`,
+        templateId: "xuanhuan",
+        guidanceLevel: "balanced",
+        autoAdvance: false,
+        monthlyCostLimitMicrounits: 0,
+        gitRepoPath: `repos/${projectId}`
+      });
+      await db.volumes.insertVolume({
+        id: volumeId,
+        tenantId,
+        projectId,
+        volumeNumber: 1,
+        title: "第一卷",
+        goal: "",
+        conflict: "",
+        climax: "",
+        hook: "",
+        chapterRange: "[1,100001)",
+        relatedPlotlines: [],
+        metadata: {}
+      });
+    });
+    const app = new Hono<AppEnv>();
+    app.use("*", async (c, next) => {
+      c.set("tenantContext", ctx);
+      c.set("requestContext", { requestId: createUuidV7(), traceId: createUuidV7(), startedAt: new Date() });
+      c.set("logger", rootLogger);
+      await next();
+    });
+    app.route(
+      "/api/v1/projects",
+      createProjectRoutes({
+        chapterService,
+        outlineService: createUnexpectedOutlineService(),
+        projectService: {
+          createProject: unexpected,
+          listProjects: unexpected,
+          getProject: unexpected,
+          patchProject: unexpected,
+          deleteProject: unexpected
+        },
+        ruleService: { createRule: unexpected, listRules: unexpected, patchRule: unexpected }
+      })
+    );
+    app.route(
+      "/api/v1/chapters",
+      createChapterRoutes({ chapterService } as unknown as Parameters<typeof createChapterRoutes>[0])
+    );
+    app.onError(onError);
+    vi.stubGlobal("fetch", (input: string, init?: RequestInit) => {
+      if (input === "/api/auth/csrf")
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              data: { csrf_token: "csrf-test" },
+              meta: { request_id: createUuidV7(), trace_id: createUuidV7() }
+            }),
+            {
+              status: 200,
+              headers: { "content-type": "application/json" }
+            }
+          )
+        );
+      return app.request(input, init);
+    });
+    const context = { signal: new AbortController().signal, traceId: createUuidV7() };
+    const list = { project_id: projectId, limit: CHAPTER_LIST_PAGE_SIZE } as const;
+    const body = { chapter_number: 1, title: "第一章", volume_id: null, rule_id: null } as const;
+    const identity = { idempotencyKey: createIdempotencyKey("chapter.create"), traceId: createUuidV7() };
+    gitRead.mockClear();
+    try {
+      expect((await fetchChapterListPage(list, context)).items).toEqual([]);
+      const created = await submitChapterCreate(projectId, body, identity, () => undefined);
+      const replay = await submitChapterCreate(projectId, body, identity, () => undefined);
+      expect(replay.id).toBe(created.id);
+      const rows = await fetchChapterListPage(list, context);
+      expect(rows.items).toHaveLength(1);
+      expect(rows.items[0]?.id).toBe(created.id);
+      const detail = await fetchChapterDetail({ chapter_id: created.id, include_content: "false" }, context);
+      expect(detail).toMatchObject({
+        id: created.id,
+        project_id: projectId,
+        volume_id: volumeId,
+        title: "第一章"
+      });
+      expect(detail.content_markdown).toBeUndefined();
+      expect(gitRead).not.toHaveBeenCalled();
+      const rowsInDatabase =
+        await client.system`select count(*)::int as count from chapters where project_id = ${projectId} and deleted_at is null`;
+      expect(rowsInDatabase[0]?.["count"]).toBe(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("真实认证与 CSRF 管线经过列表、创建、同键重放和详情", async () => {
+    const email = `chapter-flow-${createUuidV7()}@test.local`;
+    const password = "chapter-flow-test-password";
+    const config = loadAppConfig({
+      NODE_ENV: "test",
+      AUTH_DEV_CREDENTIALS_ENABLED: "true",
+      DEV_AUTH_EMAIL: email,
+      DEV_AUTH_PASSWORD: password,
+      DEV_AUTH_NAME: "章节链路测试"
+    });
+    const authService = createAuthService({ withSystemTransaction, sessionTtlMs: config.session.ttlMs });
+    const app = createApp({
+      authService,
+      chapterService,
+      projectService: {
+        createProject: unexpected,
+        listProjects: unexpected,
+        getProject: unexpected,
+        patchProject: unexpected,
+        deleteProject: unexpected
+      },
+      ruleService: { createRule: unexpected, listRules: unexpected, patchRule: unexpected },
+      outlineService: createUnexpectedOutlineService(),
+      directorService: {
+        listMessages: unexpected,
+        createMessage: unexpected,
+        advanceStage: unexpected,
+        close: () => Promise.resolve()
+      },
+      directorSideService: createUnexpectedDirectorSideService(),
+      writerGenerationService: { startGeneration: unexpected, close: () => Promise.resolve() },
+      reviewerService: createUnexpectedReviewerService(),
+      config
+    });
+    expect((await app.request("/api/v1/auth/me")).status).toBe(401);
+    const login = await app.request("/api/auth/dev-login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email, password })
+    });
+    expect(login.status).toBe(200);
+    const cookie = (name: string): string => {
+      const header = login.headers.getSetCookie().find((value) => value.startsWith(`${name}=`));
+      const pair = header?.split(";")[0];
+      if (pair === undefined || pair === `${name}=`) throw new Error("登录未设置所需 cookie");
+      return pair;
+    };
+    const cookies = `${cookie(config.session.cookieName)}; ${cookie(config.session.csrfCookieName)}`;
+    const meResponse = await app.request("/api/v1/auth/me", { headers: { cookie: cookies } });
+    expect(meResponse.status).toBe(200);
+    const envelope: unknown = await meResponse.json();
+    if (typeof envelope !== "object" || envelope === null || !("data" in envelope))
+      throw new Error("auth/me 响应缺少 data");
+    const me = AuthMeResponseSchema.parse(envelope.data);
+    const ctx: TenantContext = { tenantId: me.tenant.id, userId: me.user.id };
+    const projectId = createUuidV7();
+    const volumeId = createUuidV7();
+    await withTenantTransaction(ctx, async (db) => {
+      await db.projects.insertProject({
+        id: projectId,
+        tenantId: ctx.tenantId,
+        title: `authenticated-flow-${projectId}`,
+        templateId: "xuanhuan",
+        guidanceLevel: "balanced",
+        autoAdvance: false,
+        monthlyCostLimitMicrounits: 0,
+        gitRepoPath: `repos/${projectId}`
+      });
+      await db.volumes.insertVolume({
+        id: volumeId,
+        tenantId: ctx.tenantId,
+        projectId,
+        volumeNumber: 1,
+        title: "第一卷",
+        goal: "",
+        conflict: "",
+        climax: "",
+        hook: "",
+        chapterRange: "[1,100001)",
+        relatedPlotlines: [],
+        metadata: {}
+      });
+    });
+    const path = `/api/v1/projects/${projectId}/chapters`;
+    expect((await app.request(`${path}?limit=50`)).status).toBe(401);
+    const rejected = await app.request(path, {
+      method: "POST",
+      headers: {
+        cookie: cookies,
+        "content-type": "application/json",
+        "idempotency-key": `chapter.create:${createUuidV7()}`
+      },
+      body: JSON.stringify({ chapter_number: 1, title: "第一章", volume_id: null, rule_id: null })
+    });
+    expect(rejected.status).toBe(403);
+    await disposeDefaultAuthEpochCoordinator();
+    vi.stubGlobal("fetch", (input: string, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      headers.set("cookie", cookies);
+      return app.request(input, { ...init, headers });
+    });
+    const context = { signal: new AbortController().signal, traceId: createUuidV7() };
+    const list = { project_id: projectId, limit: CHAPTER_LIST_PAGE_SIZE } as const;
+    const body = { chapter_number: 1, title: "第一章", volume_id: null, rule_id: null } as const;
+    const identity = { idempotencyKey: createIdempotencyKey("chapter.create"), traceId: createUuidV7() };
+    gitRead.mockClear();
+    try {
+      expect((await fetchChapterListPage(list, context)).items).toEqual([]);
+      const created = await submitChapterCreate(projectId, body, identity, () => undefined);
+      const replay = await submitChapterCreate(projectId, body, identity, () => undefined);
+      expect(replay.id).toBe(created.id);
+      const rows = await fetchChapterListPage(list, context);
+      expect(rows.items).toHaveLength(1);
+      expect(rows.items[0]?.id).toBe(created.id);
+      const detail = await fetchChapterDetail({ chapter_id: created.id, include_content: "false" }, context);
+      expect(detail).toMatchObject({
+        id: created.id,
+        project_id: projectId,
+        volume_id: volumeId,
+        title: "第一章"
+      });
+      expect(detail.content_markdown).toBeUndefined();
+      expect(gitRead).not.toHaveBeenCalled();
+      const rowsInDatabase =
+        await client.system`select count(*)::int as count from chapters where project_id = ${projectId} and deleted_at is null`;
+      expect(rowsInDatabase[0]?.["count"]).toBe(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});

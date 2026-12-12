@@ -1,0 +1,566 @@
+// @vitest-environment jsdom
+
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：验证章节详情的内容模式、项目归属和受控功能挂载。
+ */
+
+import type { ChapterResource, ProjectResource } from "@narrative-maestro/shared";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { createElement, type ReactElement, type ReactNode } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { disposeDefaultAuthEpochCoordinator } from "../../apps/web/src/api/browser-auth-epoch-platform.ts";
+import { qk } from "../../apps/web/src/api/query-keys.ts";
+import { createAppQueryClient } from "../../apps/web/src/api/query-policy.ts";
+import { createSessionQueryClientOwner } from "../../apps/web/src/api/session-query-client.ts";
+import {
+  ChapterDetail,
+  type ChapterDetailSlotProps,
+  type ChapterDetailSlots
+} from "../../apps/web/src/features/chapters/chapter-detail.tsx";
+import {
+  ChapterDetailContractError,
+  fetchChapterDetail,
+  validateChapterDetail
+} from "../../apps/web/src/features/chapters/detail-api.ts";
+import { useChapterDetail } from "../../apps/web/src/features/chapters/use-chapter-detail.ts";
+import { WorkspaceProjectProvider } from "../../apps/web/src/features/workspace/project-context.tsx";
+
+const PROJECT = "018f0000-0000-7000-8000-000000000c01";
+const OTHER = "018f0000-0000-7000-8000-000000000c02";
+const CHAPTER = "018f0000-0000-7000-8000-000000000c03";
+const OTHER_CHAPTER = "018f0000-0000-7000-8000-000000000c04";
+const VOLUME = "018f0000-0000-7000-8000-000000000c05";
+const REQUEST = "018f0000-0000-7000-8000-000000000c06";
+const TRACE = "018f0000-0000-7000-8000-000000000c07";
+const DATE = "2026-08-01T00:00:00.000Z";
+const clients = new Set<ReturnType<typeof createAppQueryClient>>();
+const originalLocks = Object.getOwnPropertyDescriptor(window.navigator, "locks");
+
+function project(id = PROJECT): ProjectResource {
+  return {
+    id,
+    title: "项目",
+    template_id: "xuanhuan",
+    status: "WRITING",
+    guidance_level: "balanced",
+    auto_advance: false,
+    git_repo_ready: true,
+    model_preferences: {},
+    style_config: {},
+    monthly_cost_limit_microunits: 30_000_000,
+    currency: "CNY",
+    created_at: DATE,
+    updated_at: DATE
+  };
+}
+
+function chapter(overrides: Partial<ChapterResource> = {}): ChapterResource {
+  return {
+    id: CHAPTER,
+    project_id: PROJECT,
+    volume_id: VOLUME,
+    chapter_number: 2,
+    title: "流放诏书",
+    status: "BACKLOG",
+    draft_substate: null,
+    git_ref: null,
+    revision: 1,
+    draft_revision: 1,
+    draft_updated_at: null,
+    has_unpublished_draft: false,
+    created_at: DATE,
+    updated_at: DATE,
+    ...overrides
+  };
+}
+
+function success(data: unknown): Response {
+  return new Response(JSON.stringify({ data, meta: { request_id: REQUEST, trace_id: TRACE } }), {
+    status: 200,
+    headers: { "content-type": "application/json" }
+  });
+}
+
+function failure(code: string, status: number): Response {
+  return new Response(
+    JSON.stringify({ error_code: code, params: {}, request_id: REQUEST, trace_id: TRACE }),
+    {
+      status,
+      headers: { "content-type": "application/json" }
+    }
+  );
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+function appClient(): ReturnType<typeof createAppQueryClient> {
+  const client = createAppQueryClient("browser");
+  clients.add(client);
+  return client;
+}
+
+function wrapper(client: ReturnType<typeof createAppQueryClient>) {
+  return ({ children }: Readonly<{ children: ReactNode }>): ReactElement =>
+    createElement(QueryClientProvider, { client }, children);
+}
+
+function Slot({ projectId, chapter: resource }: ChapterDetailSlotProps): ReactElement {
+  return createElement("button", { type: "button" }, `slot ${projectId} ${resource.id}`);
+}
+const slots: ChapterDetailSlots = {
+  writer: Slot,
+  autoReview: Slot,
+  reviewer: Slot,
+  versions: Slot,
+  editor: Slot
+};
+
+function mount(id = PROJECT, client = appClient(), providedSlots: ChapterDetailSlots = slots) {
+  const element = (projectId: string) =>
+    createElement(
+      QueryClientProvider,
+      { client },
+      createElement(WorkspaceProjectProvider, {
+        project: project(projectId),
+        children: createElement(ChapterDetail, { chapterId: CHAPTER, slots: providedSlots })
+      })
+    );
+  const view = render(element(id));
+  return { client, view, element };
+}
+
+beforeEach(() => {
+  window.localStorage.clear();
+  Object.defineProperty(window.navigator, "locks", {
+    configurable: true,
+    value: { request: (_name: string, _options: LockOptions, run: () => Promise<unknown>) => run() }
+  });
+});
+afterEach(async () => {
+  cleanup();
+  clients.forEach((client) => {
+    client.clear();
+  });
+  clients.clear();
+  if (originalLocks === undefined) Reflect.deleteProperty(window.navigator, "locks");
+  else Object.defineProperty(window.navigator, "locks", originalLocks);
+  vi.unstubAllGlobals();
+  await disposeDefaultAuthEpochCoordinator();
+  window.localStorage.clear();
+});
+
+describe("Chapter detail typed GET", () => {
+  it("显式发送 false/true 并分别接收元数据和正文", async () => {
+    const requests: string[] = [];
+    vi.stubGlobal("fetch", (input: string) => {
+      requests.push(input);
+      return Promise.resolve(
+        success(
+          input.endsWith("=true") ? chapter({ git_ref: "abcdef0", content_markdown: "正文" }) : chapter()
+        )
+      );
+    });
+    const context = { signal: new AbortController().signal, traceId: TRACE };
+    const metadata = await fetchChapterDetail({ chapter_id: CHAPTER, include_content: "false" }, context);
+    const content = await fetchChapterDetail({ chapter_id: CHAPTER, include_content: "true" }, context);
+    expect(metadata.content_markdown).toBeUndefined();
+    expect(content.content_markdown).toBe("正文");
+    expect(requests).toEqual([
+      `/api/v1/chapters/${CHAPTER}?include_content=false`,
+      `/api/v1/chapters/${CHAPTER}?include_content=true`
+    ]);
+  });
+
+  it.each([
+    [{ ...chapter(), id: OTHER_CHAPTER }, "false"],
+    [{ ...chapter(), content_markdown: "不应出现在元数据" }, "false"],
+    [chapter(), "true"],
+    [{ ...chapter(), content_markdown: "没有版本引用的正文" }, "true"],
+    [{ ...chapter(), status: "FUTURE" }, "false"],
+    [{ ...chapter(), draft_substate: "unknown" }, "false"],
+    [
+      {
+        ...chapter(),
+        latest_review: {
+          id: REQUEST,
+          chapter_id: OTHER_CHAPTER,
+          reviewed_chapter_revision: 1,
+          reviewed_git_ref: "abcdef0",
+          round: "textual",
+          conclusion: "pass",
+          issues: [],
+          created_at: DATE
+        }
+      },
+      "false"
+    ]
+  ] as const)("拒绝身份、正文模式或状态不符合合同的详情 %#", (value, mode) => {
+    expect(() => validateChapterDetail(value, { chapter_id: CHAPTER, include_content: mode })).toThrow(
+      ChapterDetailContractError
+    );
+  });
+
+  it("交给槽位的嵌套审核快照不可变", () => {
+    const result = validateChapterDetail(
+      chapter({
+        latest_review: {
+          id: REQUEST,
+          chapter_id: CHAPTER,
+          reviewed_chapter_revision: 1,
+          reviewed_git_ref: "abcdef0",
+          round: "textual",
+          conclusion: "pass",
+          issues: [{ dimension: "style", severity: "minor", summary: "提示" }],
+          created_at: DATE
+        }
+      }),
+      { chapter_id: CHAPTER, include_content: "false" }
+    );
+    expect(Object.isFrozen(result)).toBe(true);
+    expect(Object.isFrozen(result.latest_review)).toBe(true);
+    expect(Object.isFrozen(result.latest_review?.issues)).toBe(true);
+    expect(Object.isFrozen(result.latest_review?.issues[0])).toBe(true);
+  });
+});
+
+describe("Chapter detail cache", () => {
+  it("false/true 分开缓存；元数据重读不清正文，root 失效命中两者", async () => {
+    let title = "流放诏书";
+    const reads: string[] = [];
+    vi.stubGlobal("fetch", (input: string) => {
+      reads.push(input);
+      return Promise.resolve(
+        success(
+          input.endsWith("=true")
+            ? chapter({ title, git_ref: "abcdef0", content_markdown: "正文" })
+            : chapter({ title })
+        )
+      );
+    });
+    const client = appClient();
+    const metadata = renderHook(() => useChapterDetail(PROJECT, CHAPTER, false), {
+      wrapper: wrapper(client)
+    });
+    const content = renderHook(() => useChapterDetail(PROJECT, CHAPTER, true), { wrapper: wrapper(client) });
+    await waitFor(() => {
+      expect(metadata.result.current.isSuccess).toBe(true);
+      expect(content.result.current.chapter?.content_markdown).toBe("正文");
+    });
+    title = "更新后的标题";
+    await act(async () => {
+      await metadata.result.current.refetch();
+    });
+    await waitFor(() => {
+      expect(metadata.result.current.chapter?.title).toBe("更新后的标题");
+    });
+    expect(client.getQueryData<ChapterResource>(qk.chapter(CHAPTER, true))?.content_markdown).toBe("正文");
+    expect(
+      client.getQueryData<ChapterResource>(qk.chapter(CHAPTER, false))?.content_markdown
+    ).toBeUndefined();
+    const before = reads.length;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: qk.chapterRoot(CHAPTER) });
+    });
+    expect(reads.slice(before).toSorted()).toEqual([
+      `/api/v1/chapters/${CHAPTER}?include_content=false`,
+      `/api/v1/chapters/${CHAPTER}?include_content=true`
+    ]);
+    await waitFor(() => {
+      expect(content.result.current.chapter?.content_markdown).toBe("正文");
+    });
+  });
+
+  it("相同 chapter ID 的缓存不能跨项目开放槽位", async () => {
+    const fetchMock = vi.fn(() => Promise.resolve(success(chapter())));
+    vi.stubGlobal("fetch", fetchMock);
+    const { view, element } = mount();
+    expect(await screen.findByRole("heading", { name: "流放诏书" })).toBeVisible();
+    expect(screen.getAllByRole("button", { name: `slot ${PROJECT} ${CHAPTER}` })).toHaveLength(5);
+    view.rerender(element(OTHER));
+    expect(await screen.findByText("找不到该章节")).toBeVisible();
+    expect(screen.queryByRole("heading", { name: "流放诏书" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /slot/u })).not.toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("缓存内错误正文模式或未知状态也不能直接交给槽位", async () => {
+    const held = deferred<Response>();
+    vi.stubGlobal("fetch", () => held.promise);
+    const client = appClient();
+    client.setQueryData(qk.chapter(CHAPTER, false), { ...chapter(), content_markdown: "正文" });
+    mount(PROJECT, client);
+    expect(await screen.findByText("章节读取失败")).toBeVisible();
+    expect(screen.queryByRole("button", { name: /slot/u })).not.toBeInTheDocument();
+    expect(screen.queryByText("正文")).not.toBeInTheDocument();
+  });
+
+  it("形状正确但没有当前查询读取证明的缓存不能开放槽位", async () => {
+    const client = appClient();
+    client.setQueryData(qk.chapter(CHAPTER, false), chapter());
+    vi.stubGlobal("fetch", () => Promise.resolve(success(chapter())));
+    mount(PROJECT, client);
+    expect(await screen.findByText("章节读取失败")).toBeVisible();
+    expect(screen.queryByRole("button", { name: /slot/u })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "重新读取" }));
+    expect(await screen.findByRole("heading", { name: "流放诏书" })).toBeVisible();
+  });
+
+  it("多个观察者共享同一读取证明，失效后一起使用新结果", async () => {
+    const held = deferred<Response>();
+    const read = vi
+      .fn()
+      .mockReturnValueOnce(held.promise)
+      .mockResolvedValue(success(chapter({ title: "新标题" })));
+    vi.stubGlobal("fetch", read);
+    const client = appClient();
+    const first = renderHook(() => useChapterDetail(PROJECT, CHAPTER, false), { wrapper: wrapper(client) });
+    const second = renderHook(() => useChapterDetail(PROJECT, CHAPTER, false), { wrapper: wrapper(client) });
+    await waitFor(() => {
+      expect(read).toHaveBeenCalledTimes(1);
+    });
+    await act(async () => {
+      held.resolve(success(chapter()));
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(first.result.current.chapter?.title).toBe("流放诏书");
+      expect(second.result.current.chapter?.title).toBe("流放诏书");
+    });
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: qk.chapterRoot(CHAPTER) });
+    });
+    await waitFor(() => {
+      expect(first.result.current.chapter?.title).toBe("新标题");
+      expect(second.result.current.chapter?.title).toBe("新标题");
+    });
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it("显式失效但不自动重读时立即关闭已有槽位", async () => {
+    vi.stubGlobal("fetch", () => Promise.resolve(success(chapter())));
+    const { client } = mount();
+    await screen.findByRole("heading", { name: "流放诏书" });
+    expect(screen.getAllByRole("button", { name: /slot/u })).toHaveLength(5);
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: qk.chapterRoot(CHAPTER), refetchType: "none" });
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: /slot/u })).not.toBeInTheDocument();
+    });
+    expect(screen.getByText("章节读取失败")).toBeVisible();
+  });
+
+  it("活动 Query 被移除或会话退休后，不再发布原缓存中的槽位", async () => {
+    vi.stubGlobal("fetch", () => Promise.resolve(success(chapter())));
+    const session = createSessionQueryClientOwner(() => createAppQueryClient("browser"));
+    const client = session.getSnapshot().client;
+    clients.add(client);
+    mount(PROJECT, client);
+    await screen.findByRole("heading", { name: "流放诏书" });
+    act(() => {
+      client.removeQueries({ queryKey: qk.chapter(CHAPTER, false), exact: true });
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: /slot/u })).not.toBeInTheDocument();
+    });
+    act(() => {
+      clients.add(session.rotateSession().client);
+    });
+    expect(screen.queryByRole("button", { name: /slot/u })).not.toBeInTheDocument();
+  });
+
+  it("请求尚在途时切换项目，同一个章节 ID 的旧项目响应不能进入新槽位", async () => {
+    const oldRead = deferred<Response>();
+    const newRead = deferred<Response>();
+    const fetchMock = vi.fn().mockReturnValueOnce(oldRead.promise).mockReturnValueOnce(newRead.promise);
+    vi.stubGlobal("fetch", fetchMock);
+    const { view, element } = mount();
+    expect(screen.getByText("正在读取章节")).toBeVisible();
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+    view.rerender(element(OTHER));
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+    await act(async () => {
+      oldRead.resolve(success(chapter()));
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole("heading", { name: "流放诏书" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /slot/u })).not.toBeInTheDocument();
+    await act(async () => {
+      newRead.resolve(success(chapter()));
+      await Promise.resolve();
+    });
+    expect(await screen.findByText("找不到该章节")).toBeVisible();
+    expect(screen.queryByRole("heading", { name: "流放诏书" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /slot/u })).not.toBeInTheDocument();
+  });
+
+  it("读取返回与写入缓存之间发生失效时，不把旧响应提交到缓存", async () => {
+    const held = deferred<Response>();
+    const read = vi.fn(() => held.promise);
+    vi.stubGlobal("fetch", read);
+    const { client } = mount();
+    await waitFor(() => {
+      expect(read).toHaveBeenCalledTimes(1);
+    });
+    const query = client.getQueryCache().find({ queryKey: qk.chapter(CHAPTER, false), exact: true });
+    if (query === undefined) throw new Error("缺少在途章节 query");
+    const commit = query.setData.bind(query);
+    vi.spyOn(query, "setData").mockImplementationOnce((data, options) => {
+      void client.invalidateQueries({ queryKey: qk.chapterRoot(CHAPTER), refetchType: "none" });
+      return commit(data, options);
+    });
+    await act(async () => {
+      held.resolve(success(chapter({ title: "不应提交" })));
+      await Promise.resolve();
+    });
+    expect(await screen.findByText("章节读取失败")).toBeVisible();
+    expect(client.getQueryData(qk.chapter(CHAPTER, false))).toBeUndefined();
+    expect(screen.queryByRole("button", { name: /slot/u })).not.toBeInTheDocument();
+  });
+
+  it("首次读取期间被显式失效时，迟到的旧结果不能重新开放槽位", async () => {
+    const held = deferred<Response>();
+    const read = vi
+      .fn()
+      .mockReturnValueOnce(held.promise)
+      .mockResolvedValue(success(chapter({ title: "新章节状态" })));
+    vi.stubGlobal("fetch", read);
+    const { client } = mount();
+    await waitFor(() => {
+      expect(read).toHaveBeenCalledTimes(1);
+    });
+    let invalidation: Promise<void> | undefined;
+    act(() => {
+      invalidation = client.invalidateQueries({ queryKey: qk.chapterRoot(CHAPTER) });
+    });
+    await act(async () => {
+      held.resolve(success(chapter({ title: "已失效的旧状态" })));
+      await invalidation;
+    });
+    expect(screen.queryByRole("heading", { name: "已失效的旧状态" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /slot/u })).not.toBeInTheDocument();
+    expect(await screen.findByText("章节读取失败")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "重新读取" }));
+    expect(await screen.findByRole("heading", { name: "新章节状态" })).toBeVisible();
+  });
+});
+
+describe("Chapter detail 页面与槽位", () => {
+  it.each([
+    ["BACKLOG", null, "待创作", "非生成态"],
+    ["DRAFTING", "streaming", "生成草稿", "正在生成"],
+    ["DRAFTING", "paused", "生成草稿", "生成已暂停"],
+    ["REVIEWING", null, "审核中", "非生成态"],
+    ["USER_REVIEW", null, "待作者审核", "非生成态"],
+    ["APPROVED", null, "已通过", "非生成态"],
+    ["BLOCKED", null, "已阻塞", "非生成态"]
+  ] as const)("%s / %s 展示同一资源和所有显式槽位", async (status, draftSubstate, label, draftLabel) => {
+    const resource = chapter({
+      status,
+      draft_substate: draftSubstate,
+      git_ref: status === "BACKLOG" ? null : "abcdef0",
+      has_unpublished_draft: status === "DRAFTING",
+      draft_updated_at: status === "DRAFTING" ? DATE : null,
+      ...(status === "REVIEWING"
+        ? {
+            auto_review: {
+              status: "queued" as const,
+              request_id: REQUEST,
+              source: "writer_generated" as const
+            }
+          }
+        : {})
+    });
+    const reads: string[] = [];
+    vi.stubGlobal("fetch", (input: string) => {
+      reads.push(input);
+      return Promise.resolve(success(resource));
+    });
+    mount();
+    expect(await screen.findByRole("heading", { name: "流放诏书" })).toBeVisible();
+    expect(screen.getByText(label)).toBeVisible();
+    expect(screen.getByText(draftLabel)).toBeVisible();
+    expect(screen.getByText(VOLUME)).toBeVisible();
+    expect(screen.getAllByRole("button", { name: `slot ${PROJECT} ${CHAPTER}` })).toHaveLength(5);
+    expect(reads).toEqual([`/api/v1/chapters/${CHAPTER}?include_content=false`]);
+  });
+
+  it("默认基座不渲染下游操作或正文，返回链接指向本项目章节列表", async () => {
+    vi.stubGlobal("fetch", () => Promise.resolve(success(chapter())));
+    mount(PROJECT, appClient(), {});
+    expect(await screen.findByRole("heading", { name: "流放诏书" })).toBeVisible();
+    expect(screen.getByRole("link", { name: "返回章节列表" })).toHaveAttribute(
+      "href",
+      `/projects/${PROJECT}/chapters`
+    );
+    expect(screen.queryByRole("button", { name: /生成|审核|编辑|恢复/u })).not.toBeInTheDocument();
+  });
+
+  it("初始加载不开放槽位", async () => {
+    const held = deferred<Response>();
+    vi.stubGlobal("fetch", () => held.promise);
+    mount();
+    expect(screen.getByText("正在读取章节")).toBeVisible();
+    expect(screen.queryByRole("button", { name: /slot/u })).not.toBeInTheDocument();
+    await act(async () => {
+      held.resolve(success(chapter()));
+      await Promise.resolve();
+    });
+    expect(await screen.findByRole("heading", { name: "流放诏书" })).toBeVisible();
+  });
+
+  it.each([
+    ["auth.session_expired", 401, "登录状态已失效"],
+    ["chapter.not_found", 404, "找不到该章节"],
+    ["system.dependency_unavailable", 503, "章节读取失败"]
+  ] as const)("%s 关闭全部槽位", async (code, status, title) => {
+    vi.stubGlobal("fetch", () => Promise.resolve(failure(code, status)));
+    mount();
+    expect(await screen.findByText(title)).toBeVisible();
+    expect(screen.queryByRole("button", { name: /slot/u })).not.toBeInTheDocument();
+  });
+
+  it.each([
+    { ...chapter(), project_id: OTHER },
+    { ...chapter(), id: OTHER_CHAPTER },
+    { ...chapter(), status: "FUTURE" },
+    { ...chapter(), draft_substate: "future" },
+    { ...chapter(), status: "REVIEWING" }
+  ])("错误项目、身份、状态或审核摘要均关闭槽位 %#", async (resource) => {
+    vi.stubGlobal("fetch", () => Promise.resolve(success(resource)));
+    mount();
+    await waitFor(() => {
+      expect(screen.queryByText("正在读取章节")).not.toBeInTheDocument();
+    });
+    expect(screen.queryByRole("button", { name: /slot/u })).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "流放诏书" })).not.toBeInTheDocument();
+    expect(screen.getByText(resource.project_id === OTHER ? "找不到该章节" : "章节读取失败")).toBeVisible();
+  });
+
+  it("详情读取失败后可显式重试，但失败阶段不显示旧槽位", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(failure("system.dependency_unavailable", 503))
+      .mockResolvedValueOnce(success(chapter()));
+    vi.stubGlobal("fetch", fetchMock);
+    mount();
+    expect(await screen.findByText("章节读取失败")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "重新读取" }));
+    expect(await screen.findByRole("heading", { name: "流放诏书" })).toBeVisible();
+    expect(screen.getAllByRole("button", { name: `slot ${PROJECT} ${CHAPTER}` })).toHaveLength(5);
+  });
+});
