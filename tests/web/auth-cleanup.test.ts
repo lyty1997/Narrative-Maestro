@@ -6,7 +6,7 @@
 
 import { describe, expect, it, vi } from "vitest";
 
-import type { QueryClient } from "@tanstack/react-query";
+import { QueryClient } from "@tanstack/react-query";
 
 import type { SessionQueryClientOwner } from "../../apps/web/src/api/session-query-client.ts";
 import { createAuthTransitionCleanupPipeline } from "../../apps/web/src/features/auth/cleanup.ts";
@@ -28,11 +28,11 @@ function deferred<T>(): Deferred<T> {
 
 function fakeOwner(onRotate: () => void): SessionQueryClientOwner {
   return {
-    getSnapshot: () => ({ generation: 0, client: {} as QueryClient }),
+    getSnapshot: () => ({ generation: 0, client: new QueryClient() }),
     subscribe: () => () => undefined,
     rotateSession: () => {
       onRotate();
-      return { generation: 1, client: {} as QueryClient };
+      return { generation: 1, client: new QueryClient() };
     }
   };
 }

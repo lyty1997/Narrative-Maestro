@@ -32,7 +32,7 @@ const HttpUrlSchema = z
         return false;
       }
     },
-    { message: "必须是可解析的 http:// 或 https:// URL" }
+    { error: "必须是可解析的 http:// 或 https:// URL" }
   );
 
 export const GiteaEnvSchema = z.object({

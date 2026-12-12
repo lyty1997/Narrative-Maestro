@@ -27,9 +27,9 @@ export class OutlinePatchInputError extends Error {
   override readonly name = "OutlinePatchInputError";
 }
 
+// eslint-disable-next-line @typescript-eslint/no-unused-vars -- 从投影中剔除 children。
 export function outlineNodeFields({ children, ...fields }: OutlineTreeNodeResource): OutlineNodeResource {
   // children 属于整棵树的投影，不能写入单节点快照或参与 revision 对账。
-  void children;
   return fields;
 }
 

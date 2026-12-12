@@ -44,7 +44,7 @@ export type ReviewLayer = z.infer<typeof ReviewLayerSchema>;
 
 const ParagraphRangeSchema = z
   .tuple([PositivePgIntegerSchema, PositivePgIntegerSchema])
-  .refine(([start, end]) => start <= end, { message: "paragraph_range 起点不得大于终点" });
+  .refine(([start, end]) => start <= end, { error: "paragraph_range 起点不得大于终点" });
 
 export const ReviewEvidenceRefSchema = z.discriminatedUnion("kind", [
   z

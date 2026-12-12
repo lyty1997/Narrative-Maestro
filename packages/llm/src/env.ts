@@ -42,7 +42,7 @@ const HttpUrlSchema = z
         return false;
       }
     },
-    { message: "必须是可解析的 http:// 或 https:// URL" }
+    { error: "必须是可解析的 http:// 或 https:// URL" }
   );
 
 // dotenv 会把 `KEY=` 解析成空串；可选 key 在校验前归一化为空缺，其他非字符串类型仍 fail closed。

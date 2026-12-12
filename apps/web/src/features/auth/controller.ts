@@ -606,11 +606,10 @@ export function createAuthSessionController(
       return runExclusive(() => performLogout(epochId, reason, false));
     },
 
-    handleSessionExpired(error): Promise<void> {
+    handleSessionExpired(): Promise<void> {
       if (stopped) return Promise.resolve();
       if (activeAuthOperation !== undefined) return activeAuthOperation;
       if (state.kind !== "authenticated") return Promise.resolve();
-      void error;
       return runExclusive(() => performLogout(undefined, "session_expired", true));
     },
 

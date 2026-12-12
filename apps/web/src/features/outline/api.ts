@@ -13,7 +13,7 @@ import type { OutlineTreeRequest, QueryOperationContext } from "../../api/query-
 const OutlineTreeRequestSchema = z
   .object({
     project_id: UuidSchema.refine((id) => id === id.toLowerCase(), {
-      message: "project_id 必须是 lowercase canonical UUID"
+      error: "project_id 必须是 lowercase canonical UUID"
     })
   })
   .strict();

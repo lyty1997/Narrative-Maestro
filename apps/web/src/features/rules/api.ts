@@ -21,7 +21,7 @@ import {
 } from "../../api/query-options.ts";
 
 const RuleListPageRequestSchema = RuleListFiltersSchema.extend({
-  project_id: UuidSchema.refine((id) => id === id.toLowerCase(), { message: "project_id 必须为规范 UUID" }),
+  project_id: UuidSchema.refine((id) => id === id.toLowerCase(), { error: "project_id 必须为规范 UUID" }),
   limit: z.literal(RULE_LIST_PAGE_SIZE),
   cursor: z.string().min(1).optional()
 });

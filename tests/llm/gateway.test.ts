@@ -41,8 +41,8 @@ const REQUEST: LlmGatewayRequest = {
 };
 
 function withoutProvider(deps: Readonly<MeteredLlmCallDeps>): Omit<MeteredLlmCallDeps, "provider"> {
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- 排除 provider 以构造计量参数。
   const { provider: ignoredProvider, ...metering } = deps;
-  void ignoredProvider;
   return metering;
 }
 

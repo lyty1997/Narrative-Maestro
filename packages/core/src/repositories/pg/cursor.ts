@@ -21,7 +21,7 @@ import { DomainError } from "../../errors.ts";
 // 强转时抛 22008。游标值域必须先收窄到 PG 可接受子集，避免伪造游标把客户端错误推成 500（#68 复核）。
 export const PostgresTimestamptzCursorSchema = z.iso
   .datetime()
-  .refine((value) => !value.startsWith("0000-"), { message: "PostgreSQL timestamptz 不接受 year 0000" });
+  .refine((value) => !value.startsWith("0000-"), { error: "PostgreSQL timestamptz 不接受 year 0000" });
 
 // 游标与 HTTP 写入共用同一 PostgreSQL text 可表示性边界，避免两套规则漂移。
 export const PostgresTextCursorSchema = PostgresTextSchema;
