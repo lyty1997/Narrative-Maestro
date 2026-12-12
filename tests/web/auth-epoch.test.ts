@@ -355,18 +355,7 @@ describe("Auth epoch coordinator", () => {
     const tab = origin.openTab("no-locks");
     const unavailablePlatform: AuthEpochPlatform = {
       ...tab.platform,
-      withLock: <T>(
-        resource: "transition" | "cookie",
-        mode: "shared" | "exclusive",
-        signal: AbortSignal | undefined,
-        operation: () => Promise<T>
-      ) => {
-        void resource;
-        void mode;
-        void signal;
-        void operation;
-        return Promise.reject(new AuthEpochUnavailableError("locks unavailable"));
-      }
+      withLock: () => Promise.reject(new AuthEpochUnavailableError("locks unavailable"))
     };
     const coordinator = createAuthEpochCoordinator(unavailablePlatform);
     coordinators.push(coordinator);

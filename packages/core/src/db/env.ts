@@ -27,7 +27,7 @@ const PostgresUrlSchema = z
         return false;
       }
     },
-    { message: "必须是可解析的 postgres:// 或 postgresql:// 连接串" }
+    { error: "必须是可解析的 postgres:// 或 postgresql:// 连接串" }
   );
 
 export const DbEnvSchema = z.object({

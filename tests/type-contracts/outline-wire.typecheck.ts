@@ -21,4 +21,4 @@ const metadata: Record<string, unknown> = normalized.metadata;
 // @ts-expect-error M1 PATCH 不允许改 parent_id。
 const illegalPatch: OutlinePatchRequest = { revision: 1, parent_id: null };
 
-void [body, parent, metadata, illegalPatch];
+export { body, parent, metadata, illegalPatch };

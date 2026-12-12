@@ -90,7 +90,7 @@ const ReviewerParagraphEvidenceSchema = z
     paragraph_range: z
       .tuple([PositivePgIntegerSchema, PositivePgIntegerSchema])
       .refine(([start, end]) => start <= end, {
-        message: "paragraph_range 起点不得大于终点"
+        error: "paragraph_range 起点不得大于终点"
       })
   })
   .strict();

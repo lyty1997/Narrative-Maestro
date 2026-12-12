@@ -93,7 +93,7 @@ export const TaskKindSchema = z.union([
   // z.custom<T>：运行时跑校验函数，类型侧固定为 T（模板字面量），不参与穷举。
   z.custom<`extension_${string}`>(
     (value) => typeof value === "string" && EXTENSION_TASK_KIND_RE.test(value),
-    { message: "task_kind 非法：扩展任务须形如 extension_<slug>（小写 slug）" }
+    { error: "task_kind 非法：扩展任务须形如 extension_<slug>（小写 slug）" }
   )
 ]);
 export type TaskKind = z.infer<typeof TaskKindSchema>;

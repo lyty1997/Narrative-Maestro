@@ -56,7 +56,7 @@ const ContentSafetyTermSchema = z
     term: PostgresTextSchema.min(1)
       .max(200)
       .refine((term) => term === term.trim(), {
-        message: "term 首尾不得含空白"
+        error: "term 首尾不得含空白"
       }),
     severity: z.enum(["critical", "warning"]),
     category: z

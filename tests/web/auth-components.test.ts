@@ -78,8 +78,7 @@ interface FakeController extends AuthSessionController {
 }
 
 function fakeController(state: AuthSessionState): FakeController {
-  const loginMock = vi.fn((credentials: unknown) => {
-    void credentials;
+  const loginMock = vi.fn<(credentials: unknown) => Promise<void>>(() => {
     return Promise.resolve();
   });
   const logoutMock = vi.fn(() => Promise.resolve());

@@ -45,11 +45,11 @@ void fetchProjectListPage(
 // @ts-expect-error useProjectList 不接受 tenant/status/limit 等集合身份参数。
 void useProjectList({ tenant_id: "00000000-0000-7000-8000-000000000033" });
 
-declare const projectSummary: ProjectSummary;
+export declare const projectSummary: ProjectSummary;
 // @ts-expect-error ProjectSummary 不暴露服务端 tenant 身份。
-void projectSummary.tenant_id;
+export type ProjectTenant = typeof projectSummary.tenant_id;
 // @ts-expect-error ProjectSummary 不暴露内部 Gitea repo path。
-void projectSummary.git_repo_path;
+export type ProjectGitRepo = typeof projectSummary.git_repo_path;
 
 type ProjectListHookResult = ReturnType<typeof useProjectList>;
 declare const projectedProject: ProjectListHookResult["projects"][number];

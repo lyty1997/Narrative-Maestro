@@ -24,7 +24,7 @@ export const JsonObjectSchema = z
         return false;
       }
     },
-    { message: "必须为普通 JSON 对象" }
+    { error: "必须为普通 JSON 对象" }
   )
   // 展开会定义自有属性（不会调用 __proto__ setter），也保留原 record 解析器的顶层快照语义。
   .transform((value) => ({ ...value }));

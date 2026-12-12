@@ -10,5 +10,5 @@ import { z } from "zod";
 export const PostgresTextSchema = z
   .string()
   .refine((value) => !value.includes("\u0000") && !/[\uD800-\uDFFF]/u.test(value), {
-    message: "PostgreSQL text/jsonb 不接受 NUL 或未配对的 Unicode 代理项"
+    error: "PostgreSQL text/jsonb 不接受 NUL 或未配对的 Unicode 代理项"
   });

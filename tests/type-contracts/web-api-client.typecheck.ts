@@ -52,8 +52,7 @@ defineEndpoint({
 });
 
 const key = createIdempotencyKey("project.create");
-const reviewDecisionKey = createIdempotencyKey("chapter.review.decision.create");
-void reviewDecisionKey;
+createIdempotencyKey("chapter.review.decision.create");
 void requestJson(requiredJson, {
   input: { value: "ok" },
   context: { traceId: "00000000-0000-7000-8000-000000000001", idempotencyKey: key }

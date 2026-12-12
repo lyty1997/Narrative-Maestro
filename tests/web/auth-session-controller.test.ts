@@ -193,26 +193,21 @@ interface FakeGateway extends AuthFeatureGateway {
 
 function createGateway(authenticated: boolean): FakeGateway {
   return {
-    readCurrent: vi.fn((context: RequestContext): Promise<AuthMeResponse> => {
-      void context;
+    readCurrent: vi.fn<(context: RequestContext) => Promise<AuthMeResponse>>(() => {
       return authenticated ? Promise.resolve(SESSION) : Promise.reject(apiError("auth.session_expired"));
     }),
     login: vi.fn(
-      (credentials, context: RequestContext, capability: AuthTransitionCapability): Promise<void> => {
-        void credentials;
-        void context;
+      (_credentials, _context: RequestContext, capability: AuthTransitionCapability): Promise<void> => {
         capability.assertOwned();
         return Promise.resolve();
       }
     ),
-    logout: vi.fn((context: RequestContext, capability: AuthTransitionCapability): Promise<void> => {
-      void context;
+    logout: vi.fn((_context: RequestContext, capability: AuthTransitionCapability): Promise<void> => {
       capability.assertOwned();
       return Promise.resolve();
     }),
     reconcile: vi.fn(
-      (context: RequestContext, capability: AuthTransitionCapability): Promise<AuthMeResponse> => {
-        void context;
+      (_context: RequestContext, capability: AuthTransitionCapability): Promise<AuthMeResponse> => {
         capability.assertOwned();
         return Promise.resolve(SESSION);
       }

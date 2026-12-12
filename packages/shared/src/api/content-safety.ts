@@ -23,7 +23,7 @@ export const ContentSafetyPositionSchema = z
   })
   .strict()
   .refine((position) => position.end > position.start, {
-    message: "内容安全位置必须是非空 UTF-16 半开区间"
+    error: "内容安全位置必须是非空 UTF-16 半开区间"
   });
 export interface ContentSafetyPosition {
   readonly start: number;

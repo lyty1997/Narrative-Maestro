@@ -83,7 +83,7 @@ const illegalRecoveryWithoutContext: IdempotentUowOptions<Snap, Sha> = {
 };
 
 // 防止 lint 将编译期样本判为未使用；这里没有运行时测试或行为断言。
-void [
+export {
   legalNoEffect,
   legalWithEffect,
   legalWithContext,
@@ -92,4 +92,4 @@ void [
   illegalMissingContext,
   illegalContextWithoutEffect,
   illegalRecoveryWithoutContext
-];
+};

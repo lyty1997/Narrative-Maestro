@@ -11,7 +11,7 @@ import { defineEndpoint, requestJson } from "../../api/client.ts";
 import type { ProjectDetailRequest, QueryOperationContext } from "../../api/query-options.ts";
 
 const CanonicalProjectIdSchema = UuidSchema.refine((projectId) => projectId === projectId.toLowerCase(), {
-  message: "project_id 必须是 lowercase canonical UUID"
+  error: "project_id 必须是 lowercase canonical UUID"
 });
 
 const ProjectDetailRequestSchema = z

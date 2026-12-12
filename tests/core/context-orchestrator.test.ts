@@ -178,8 +178,8 @@ function request(overrides: Partial<AssembleRequest> = {}): AssembleRequest {
 }
 
 function withoutProvider(deps: Readonly<MeteredLlmCallDeps>): Omit<MeteredLlmCallDeps, "provider"> {
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- 排除 provider 以构造计量参数。
   const { provider: ignoredProvider, ...metering } = deps;
-  void ignoredProvider;
   return metering;
 }
 
@@ -432,8 +432,8 @@ describe("ContextOrchestrator Writer M1", () => {
     [
       "缺 rule_id",
       () => {
+        // eslint-disable-next-line @typescript-eslint/no-unused-vars -- 构造缺少 ruleId 的输入。
         const { ruleId: omitted, ...missingRuleId } = request();
-        void omitted;
         return missingRuleId;
       },
       "rule_id"
@@ -441,8 +441,8 @@ describe("ContextOrchestrator Writer M1", () => {
     [
       "缺 rule_revision",
       () => {
+        // eslint-disable-next-line @typescript-eslint/no-unused-vars -- 构造缺少 ruleRevision 的输入。
         const { ruleRevision: omitted, ...missingRuleRevision } = request();
-        void omitted;
         return missingRuleRevision;
       },
       "rule_revision"

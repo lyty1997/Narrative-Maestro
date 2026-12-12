@@ -89,8 +89,8 @@ function failure(code: string, status: number, current?: unknown): Response {
 }
 
 function flat(node: OutlineTreeNodeResource): OutlineNodeResource {
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- 从树节点中提取单节点字段。
   const { children, ...fields } = node;
-  void children;
   return fields;
 }
 
