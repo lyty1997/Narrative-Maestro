@@ -33,6 +33,7 @@ describe.skipIf(process.platform !== "linux")("开发进程生命周期", () => 
     "suspend_redirected",
     "suspend_redirected_stdout",
     "suspend_kill",
+    "suspend_worker_kill",
     "wall_clock",
     "offline_recovery",
     "pnpm_term",

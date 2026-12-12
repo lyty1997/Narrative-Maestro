@@ -395,7 +395,9 @@ interface OutlineRepository {
 递归 `children` wire tree 由 service / mapper 构造并再次断言 parent 闭包、无环和同层顺序，Repository 不返回 HTTP DTO。
 空树合法。create 根节点时 service 先锁 active Project；create 子节点与 delete 时均调用 `lockActiveById(parent/target)`，
 让“同 parent 追加 child”和“删除该 parent”争用同一行锁，避免叶子检查后又插入 child 的 TOCTOU。
-对现有节点写入 `orderIndex` 也须先取得该同级集合的排号锁：根节点独占项目行，子节点先共享锁项目、再独占父行。取得锁后再读取 current 并校验 revision。
+对现有节点写入 `orderIndex` 也须先取得该同级集合的排号锁。根节点独占项目行，子节点共享锁项目并独占父行。
+改序与 Rule 引用校验均先锁项目，再按小写 UUID 升序取节点锁。若子 ID 较小，改序在锁父行前先锁目标子行，
+否则由后续 UPDATE 取得子行锁。取得排号锁后再读取 current 并校验 revision。
 叶子检查带当前 tenant、project 和 parent 三个等值条件，活动树索引的 parent 列按 `ASC NULLS FIRST` 排列。
 
 `parent_id / node_type` 不进入 M1 `OutlineRevisionPatch`；可写字段只有 `title / body / metadata / orderIndex`。

@@ -312,9 +312,14 @@ describe("Outline create controller", () => {
     expect(execute.mock.calls[1]?.[2].idempotencyKey).toBe(KEY2);
   });
 
-  it.each([null, ROOT])(
-    "排序冲突后须重新读到同级位置空闲，原表单才能以新 key 创建，parent=%s",
-    async (parentId) => {
+  it.each([
+    [null, "7"],
+    [ROOT, "7"],
+    [null, ""],
+    [ROOT, ""]
+  ] as const)(
+    "排序冲突后须重新读到同级位置空闲，原表单才能以新 key 创建，parent=%s，order=%s",
+    async (parentId, order) => {
       const queryClient = client();
       const key = qk.outlineTree(PROJECT);
       const conflict = new ApiError({
@@ -334,10 +339,14 @@ describe("Outline create controller", () => {
         refresh: () => Promise.resolve()
       });
       const root = { ...node(ROOT, null, "根"), order_index: parentId === null ? 1 : 7, children: [] };
-      const occupied = { ...node(CHILD, parentId, "占位"), order_index: 7, children: [] };
+      const occupied = {
+        ...node(CHILD, parentId, "占位"),
+        order_index: order === "" ? 1_000_000 : 7,
+        children: []
+      };
       const free = { project_id: PROJECT, nodes: [root] };
       queryClient.setQueryData(key, free);
-      owner.setForm({ ...emptyOutlineCreateForm(parentId), title: "新节点", order_index: "7" });
+      owner.setForm({ ...emptyOutlineCreateForm(parentId), title: "新节点", order_index: order });
       await owner.submit();
       await owner.submit();
       expect(execute).toHaveBeenCalledTimes(1);
@@ -356,16 +365,19 @@ describe("Outline create controller", () => {
     }
   );
 
-  it.each(["{", "[]", "null", '"text"'])("非法 metadata %s 在发请求前失败", async (metadata) => {
-    const execute = vi.fn<NonNullable<OutlineCreateDependencies["execute"]>>();
-    const owner = controller(client(), { execute });
-    owner.setForm({ ...emptyOutlineCreateForm(), title: "根", metadata });
-    await owner.submit();
-    expect(execute).not.toHaveBeenCalled();
-    const state = owner.getSnapshot();
-    expect(state.kind).toBe("editing");
-    if (state.kind === "editing") expect(state.error).toBeInstanceOf(Error);
-  });
+  it.each(["{", "[]", "null", '"text"', '{"深层":[{"ref":9007199254740993}]}'])(
+    "非法 metadata %s 在发请求前失败",
+    async (metadata) => {
+      const execute = vi.fn<NonNullable<OutlineCreateDependencies["execute"]>>();
+      const owner = controller(client(), { execute });
+      owner.setForm({ ...emptyOutlineCreateForm(), title: "根", metadata });
+      await owner.submit();
+      expect(execute).not.toHaveBeenCalled();
+      const state = owner.getSnapshot();
+      expect(state.kind).toBe("editing");
+      if (state.kind === "editing") expect(state.error).toBeInstanceOf(Error);
+    }
+  );
 
   it.each(["project.not_found", "outline.not_found"] as const)(
     "%s 保留表单且不修改树缓存",

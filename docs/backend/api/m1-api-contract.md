@@ -1447,7 +1447,9 @@ subtree delete 可在显式命令上增加非默认 mode；restore、模板批�
 
 **Response `201`**：`RuleResource`。
 
-**Errors**：`project.not_found`、`volume.not_found`、`rule.chapter_conflict`。
+**Errors**：`project.not_found`、`volume.not_found`、`outline.not_found`、`rule.chapter_conflict`。
+
+提交的作者意图引用了不存在、已软删或不属于当前租户和项目的大纲节点时，返回 404 `outline.not_found`。
 
 **Side effects**：在同一 PG 事务内写 `rules`、追加 `rules.created`，并冻结幂等成功快照。同一项目同一 `chapter_number` 只能存在一条未删除 Rule；唯一约束竞争统一返回 `rule.chapter_conflict`（普通 409，无 `current`）。
 
@@ -1473,9 +1475,13 @@ subtree delete 可在显式命令上增加非默认 mode；restore、模板批�
 
 **Response `200`**：`RuleResource`。
 
-**Errors**：`rule.not_found`、`rule.revision_conflict`。
+**Errors**：`rule.not_found`、`rule.revision_conflict`、`outline.not_found`。
 
-`chapter_number` / `volume_id` 不可由 PATCH 改动。service 先按 `rule_id + expected revision` 执行乐观锁；revision 过期返回 `rule.revision_conflict`，`params={ rule_id, expected_revision, actual_revision }` 且 `current` 为完整 `RuleResource`。如果提供的可变字段与当前值完全相同（包括只传 `revision` 的空业务 patch），返回当前资源，不推进 revision、不写 `rules.updated`；但仍校验传入 revision，旧 revision 仍返回 409。
+`chapter_number` / `volume_id` 不可由 PATCH 改动。service 先校验 `rule_id + expected revision`，revision 过期返回 409
+`rule.revision_conflict`，`params={ rule_id, expected_revision, actual_revision }` 且 `current` 为完整 `RuleResource`。
+提供 `hook_design` 时，即使与当前值相同，也要校验作者意图引用的大纲节点仍属于同租户、同项目且未软删，否则返回
+404 `outline.not_found`。省略该字段时不重新校验已有引用。校验通过后，如果提供的可变字段均未变化（包括只传
+`revision` 的空业务 patch），返回当前资源，不推进 revision、不写 `rules.updated`。
 
 **Side effects**：实际有字段变化时，单条原子 UPDATE 将 revision 加 1，并在同一 tenant transaction 追加 `rules.updated`。PATCH 依 revision 乐观锁防 lost update，不使用 `Idempotency-Key` 或幂等 replay。
 

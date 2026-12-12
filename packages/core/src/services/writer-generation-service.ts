@@ -1575,6 +1575,8 @@ export function createWriterGenerationService(
         effect.streamingRevision
       );
     }
+    // 章节写锁内选定物理流。同一事务的事件时间相同，只有流内 revision 能保证回放顺序。
+    const streamId = await reviewSubmissionStream(tx, done);
     await appendWriterStatusEvent(
       tx,
       ctx,
@@ -1583,7 +1585,8 @@ export function createWriterGenerationService(
       done,
       effect.taskId,
       command,
-      effect.expectedBaseGitRef
+      effect.expectedBaseGitRef,
+      { streamId }
     );
 
     const existingVersion = await tx.chapterVersions.findByGitRef(command.chapterId, effect.sha);
@@ -1619,6 +1622,7 @@ export function createWriterGenerationService(
     const costMicrounits = usageRows.reduce((sum, row) => sum + row.costMicrounits, 0);
 
     await tx.eventStore.append({
+      streamId,
       tenantId: ctx.tenantId,
       projectId: effect.projectId,
       kind: "llm.stream_completed",
@@ -1640,7 +1644,7 @@ export function createWriterGenerationService(
       traceId: requestContext.traceId
     });
     const generated = await tx.eventStore.append({
-      streamId: await reviewSubmissionStream(tx, done),
+      streamId,
       tenantId: ctx.tenantId,
       projectId: effect.projectId,
       kind: "chapter.generated",

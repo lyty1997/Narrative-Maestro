@@ -32,7 +32,8 @@ interface SessionEntry {
 }
 function useCreateOwner(
   projectId: string,
-  client: QueryClient
+  client: QueryClient,
+  setShowCreate: (open: boolean) => void
 ): { owner: RuleCreateController | null; state: RuleCreateState | null } {
   const [binding, setBinding] = React.useState<{
     projectId: string;
@@ -41,9 +42,12 @@ function useCreateOwner(
   } | null>(null);
   React.useEffect(() => {
     const { controller: owner, release } = acquireRuleCreateOwner(projectId, client);
+    // 精确章节重读中断时，交接的已经是带失败基线的编辑态。
+    const initial = owner.getSnapshot();
+    setShowCreate(initial.kind !== "editing" || initial.baseline !== null);
     setBinding({ projectId, client, owner });
     return release;
-  }, [projectId, client]);
+  }, [projectId, client, setShowCreate]);
   const owner = binding?.projectId === projectId && binding.client === client ? binding.owner : null;
   const subscribe = React.useCallback(
     (listener: () => void) => owner?.subscribe(listener) ?? (() => undefined),
@@ -156,7 +160,7 @@ function ProjectRulesWorkbench({ projectId }: Readonly<{ projectId: string }>): 
   const [volumeInput, setVolumeInput] = React.useState("");
   const [filterError, setFilterError] = React.useState<string | null>(null);
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
-  const [showCreate, setShowCreate] = React.useState<boolean | undefined>(undefined);
+  const [showCreate, setShowCreate] = React.useState(false);
   const [pendingCreate, setPendingCreate] = React.useState<{
     id: string;
     chapter: number;
@@ -167,7 +171,7 @@ function ProjectRulesWorkbench({ projectId }: Readonly<{ projectId: string }>): 
   const [recoveredCreate, setRecoveredCreate] = React.useState<string | null>(null);
   const [manualRefreshEpoch, setManualRefreshEpoch] = React.useState(0);
   const query = useRuleList(projectId, filters);
-  const create = useCreateOwner(projectId, client);
+  const create = useCreateOwner(projectId, client, setShowCreate);
   const entries = React.useRef(new Map<string, SessionEntry>()).current;
   const mounted = React.useRef(false);
   const selectedRef = React.useRef<string | null>(null);
@@ -414,7 +418,7 @@ function ProjectRulesWorkbench({ projectId }: Readonly<{ projectId: string }>): 
   const selected = selectedId === null ? undefined : authority.current.find((rule) => rule.id === selectedId);
   const selectedEntry = selectedId === null ? undefined : entries.get(selectedId);
   const retained = [...entries.entries()].filter(
-    ([id, entry]) => (id !== selectedId || selected === undefined) && !entry.session.canEvict()
+    ([id, entry]) => (id !== selectedId || selected === undefined) && !entry.session.isClean()
   );
   return (
     <section className={styles["workbench"]} aria-label="规则工作台">
@@ -492,7 +496,7 @@ function ProjectRulesWorkbench({ projectId }: Readonly<{ projectId: string }>): 
                   >
                     第 {rule.chapter_number} 章 · 卷 {rule.volume_id}
                   </button>
-                  {entries.get(rule.id)?.session.canEvict() === false ? <small>有未完成操作</small> : null}
+                  {entries.get(rule.id)?.session.isClean() === false ? <small>有未完成操作</small> : null}
                 </li>
               ))}
             </ul>
@@ -519,7 +523,7 @@ function ProjectRulesWorkbench({ projectId }: Readonly<{ projectId: string }>): 
           </section>
         )}
       </div>
-      {(showCreate ?? create.state.kind !== "editing") ? (
+      {showCreate ? (
         <section className={styles["createPanel"]} aria-label="新建章节规则">
           <div className={styles["sectionHeading"]}>
             <h2>新建规则</h2>

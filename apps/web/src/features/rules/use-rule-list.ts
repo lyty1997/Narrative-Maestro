@@ -49,20 +49,30 @@ export function isInvalidRuleListAuthority(error: unknown): boolean {
 type RulePages = InfiniteData<RuleListPage, string | null>;
 type RuleRows = readonly Readonly<RuleResource>[];
 type RuleQuery = Pick<Query<RuleListPage, Error, RulePages>, "state">;
-const failedPagePrefixes = new WeakMap<Error, { query: RuleQuery; data: RulePages; generation: number }>();
+type RulePagePrefix = Readonly<{ query: RuleQuery; data: RulePages; generation: number | undefined }>;
+// 视图可以在翻页期间交接。原始数据、响应页和临时错误都指向选定游标时的同一份前缀。
+const pagePrefixes = new WeakMap<object, RulePagePrefix>();
+
+function matchesPrefix(client: QueryClient, query: RuleQuery | undefined, prefix: RulePagePrefix): boolean {
+  return (
+    prefix.query === query &&
+    prefix.data === query.state.data &&
+    prefix.generation === queryInvalidationGeneration(client, query)
+  );
+}
 
 function hasVerifiedRulePages(client: QueryClient, query: RuleQuery): boolean {
   const state = query.state;
-  if (state.status === "success") return !state.isInvalidated;
+  if (state.status === "success" && state.data) {
+    // 取消会把 isInvalidated 一起回滚，无法撤销读取期间的显式失效。
+    const prefix = pagePrefixes.get(state.data);
+    return !state.isInvalidated && (!prefix || matchesPrefix(client, query, prefix));
+  }
   if (state.status !== "error" || state.fetchMeta?.fetchMore?.direction !== "forward" || !state.error) {
     return false;
   }
-  const prefix = failedPagePrefixes.get(state.error);
-  return (
-    prefix?.query === query &&
-    prefix.data === state.data &&
-    prefix.generation === queryInvalidationGeneration(client, query)
-  );
+  const prefix = pagePrefixes.get(state.error);
+  return prefix !== undefined && matchesPrefix(client, query, prefix);
 }
 
 class RulePageChain {
@@ -132,48 +142,64 @@ export function projectAuthoritativeRules(data: RulePages, scope: Readonly<RuleL
 function ruleListOptions(client: QueryClient, scope: Readonly<RuleListScope>) {
   const filters = { chapter_number: scope.chapterNumber, volume_id: scope.volumeId };
   const key = qk.rules(scope.projectId, filters);
-  const reads = new WeakMap<AbortSignal, RulePageChain>();
-  return createRuleListInfiniteQueryOptions(scope.projectId, filters, async (request, context) => {
+  const cached = () =>
+    client.getQueryCache().find<RuleListPage, Error, RulePages>({ queryKey: key, exact: true });
+  const reads = new WeakMap<AbortSignal, { chain: RulePageChain; prefix?: RulePagePrefix }>();
+  const options = createRuleListInfiniteQueryOptions(scope.projectId, filters, async (request, context) => {
     if (isRetiredSessionQueryClient(client)) throw new DOMException("Session 已轮换", "AbortError");
-    const query =
-      request.cursor === undefined
-        ? undefined
-        : client.getQueryCache().find<RuleListPage, Error, RulePages>({ queryKey: key, exact: true });
-    const prior = query?.state.data;
-    let chain = reads.get(context.signal);
-    if (!chain) {
-      chain = new RulePageChain(scope);
-      // 翻页接续已提交的前缀。整链刷新则只接续同次 GET 序列，不能与旧缓存的游标或行混合。
-      if (prior) chain.restore(prior);
-      reads.set(context.signal, chain);
+    let read = reads.get(context.signal);
+    if (!read) {
+      read = { chain: new RulePageChain(scope) };
+      // 只有首个 GET 就带游标时才接续缓存。整链刷新和网络重试都沿用同一份起点证据。
+      if (request.cursor !== undefined) {
+        const query = cached();
+        const prefix = query?.state.data && pagePrefixes.get(query.state.data);
+        if (!prefix || !matchesPrefix(client, query, prefix))
+          throw new Error("规则列表已失效，请从首页重新读取");
+        read.prefix = prefix;
+        read.chain.restore(prefix.data);
+      }
+      reads.set(context.signal, read);
     }
-    // 固定本次游标所接续的前缀。读取期间的失效或数据替换会使这份证据自动过期。
-    const generation =
-      query &&
-      prior &&
-      query.state.fetchMeta?.fetchMore?.direction === "forward" &&
-      hasVerifiedRulePages(client, query)
-        ? queryInvalidationGeneration(client, query)
-        : undefined;
+    const { chain, prefix } = read;
     try {
       const page = await fetchRuleListPage(request, context);
       context.signal.throwIfAborted();
       chain.append(page, request.cursor ?? null);
+      if (prefix) pagePrefixes.set(page, prefix);
       return page;
     } catch (error: unknown) {
       if (
-        query &&
-        prior &&
-        generation !== undefined &&
+        prefix?.generation !== undefined &&
         !context.signal.aborted &&
         error instanceof Error &&
         isTemporaryApiReadFailure(error) &&
         !isInvalidRuleListAuthority(error)
       )
-        failedPagePrefixes.set(error, { query, data: prior, generation });
+        pagePrefixes.set(error, prefix);
       throw error;
     }
   });
+  return {
+    ...options,
+    // Query 在 queryFn 兑现之后才提交。这里是 setData 发布 success、清除失效标记前的同步校验点。
+    // 保持原有的不做结构共享策略，行投影、整链重读和手工写入没有待接续页，直接返回。
+    structuralSharing(previous: unknown, next: unknown): unknown {
+      if (!next || typeof next !== "object" || !("pages" in next) || !Array.isArray(next.pages)) return next;
+      const last: unknown = next.pages.at(-1);
+      if (!last || typeof last !== "object") return next;
+      const prefix = pagePrefixes.get(last);
+      if (!prefix) return next;
+      pagePrefixes.delete(last);
+      if (
+        previous !== prefix.data ||
+        !matchesPrefix(client, cached(), prefix) ||
+        !hasVerifiedRulePages(client, prefix.query)
+      )
+        throw new Error("规则列表已失效，请从首页重新读取");
+      return next;
+    }
+  };
 }
 
 /** 创建冲突和 PATCH 对账都要求重读唯一章节。离线暂停也归查询 owner 管理。 */
@@ -259,7 +285,10 @@ export function useRuleList(projectId: string, filters: RuleQueryFilters = {}): 
         options.select(data) instanceof RuleListProjectionError
       )
         return "stop";
-      return hasVerifiedRulePages(client, query) ? "next" : "refresh";
+      if (!hasVerifiedRulePages(client, query)) return "refresh";
+      // TanStack 在 fetch 通知之前就固定了旧页，通知内也可能同步替换缓存。
+      pagePrefixes.set(data, { query, data, generation: queryInvalidationGeneration(client, query) });
+      return "next";
     },
     [client, options]
   );

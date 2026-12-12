@@ -6,7 +6,7 @@
  * 文件摘要：渲染 Rule 字段修改和未知结果的显式复核入口。
  */
 import * as React from "react";
-import { stringifyJsonData } from "@narrative-maestro/shared";
+import { AuthorIntentListSchema, stringifyJsonData, type RulePatchRequest } from "@narrative-maestro/shared";
 import { presentApiError } from "../../api/errors.ts";
 import type { RulePatchController } from "./patch-controller.ts";
 import { RulePatchInputError, rulePatchBodyFromForm, type RulePatchForm } from "./patch-draft.ts";
@@ -26,12 +26,12 @@ export function RulePatchFormView({
   const update = (patch: Partial<RulePatchForm>): void => {
     controller.setForm({ ...form, ...patch });
   };
-  let valid = false;
+  const intents = state.kind === "editing" ? state.base.hook_design["author_intents"] : undefined;
+  let body: RulePatchRequest | undefined;
   let validationError: RulePatchInputError | null = null;
   if (state.kind === "editing") {
     try {
-      rulePatchBodyFromForm(state.base, state.original, state.form);
-      valid = true;
+      body = rulePatchBodyFromForm(state.base, state.original, state.form);
     } catch (error: unknown) {
       if (error instanceof RulePatchInputError) validationError = error;
     }
@@ -49,7 +49,18 @@ export function RulePatchFormView({
       noValidate
       onSubmit={(event) => {
         event.preventDefault();
-        if (editable && valid) void controller.submit();
+        if (!editable || !body || controller.getSnapshot() !== state) return;
+        const next = body.hook_design?.["author_intents"];
+        if (intents !== undefined && next !== undefined) {
+          // 条数相同也可能整批换掉意图。只比较 ID，不在确认框暴露正文。
+          const kept = new Set(AuthorIntentListSchema.parse(next).map(({ id }) => id.toLowerCase()));
+          const removed = AuthorIntentListSchema.parse(intents).filter(
+            ({ id }) => !kept.has(id.toLowerCase())
+          );
+          if (removed.length && !window.confirm(`保存将移除 ${removed.length} 条已有创作意图。确认保存吗？`))
+            return;
+        }
+        void controller.submit();
       }}
     >
       <fieldset disabled={!editable}>
@@ -70,8 +81,14 @@ export function RulePatchFormView({
           }}
         />
         <label htmlFor={`${id}-hook`}>钩子设计 JSON</label>
+        {intents !== undefined ? (
+          <small id={`${id}-intent-hint`}>
+            省略 author_intents 会保留已有创作意图。要清空意图，请将该字段设为 []。
+          </small>
+        ) : null}
         <textarea
           id={`${id}-hook`}
+          aria-describedby={intents === undefined ? undefined : `${id}-intent-hint`}
           value={form.hook_design}
           onChange={(event) => {
             update({ hook_design: event.currentTarget.value });
@@ -112,7 +129,7 @@ export function RulePatchFormView({
           </button>
         </>
       ) : (
-        <button type="submit" disabled={!editable || !valid}>
+        <button type="submit" disabled={!editable || !body}>
           {state.kind === "submitting" ? "正在保存…" : "保存"}
         </button>
       )}

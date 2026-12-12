@@ -21,6 +21,7 @@ import { useWorkspaceProject } from "../workspace/project-context.tsx";
 import { OutlineConflictView } from "./conflict-view.tsx";
 import {
   acquireOutlineCreateOwner,
+  emptyOutlineCreateForm,
   type OutlineCreateController,
   type OutlineCreateState
 } from "./create-controller.ts";
@@ -28,7 +29,7 @@ import { OutlineCreateFormView } from "./create-form.tsx";
 import { OutlineDeleteAction } from "./delete-action.tsx";
 import { detachedOutlineDeletes } from "./delete-controller.ts";
 import { OutlineTree } from "./outline-tree.tsx";
-import { waitForOutlineOperation } from "./operation-utils.ts";
+import { equalOutlineJson, waitForOutlineOperation } from "./operation-utils.ts";
 import { OutlinePatchFormView } from "./patch-form.tsx";
 import type { OutlinePatchState } from "./patch-controller.ts";
 import { createOutlineSelectionSession, type OutlineSelectionSession } from "./selection-session.ts";
@@ -43,7 +44,8 @@ interface SessionEntry {
 
 function useCreateOwner(
   projectId: string,
-  client: QueryClient
+  client: QueryClient,
+  setShowCreate: (open: boolean) => void
 ): {
   readonly owner: OutlineCreateController | null;
   readonly state: OutlineCreateState | null;
@@ -55,6 +57,9 @@ function useCreateOwner(
   } | null>(null);
   React.useEffect(() => {
     const { controller: source, release } = acquireOutlineCreateOwner(projectId, client);
+    // 只在接手操作时决定初始可见性。确认失败回到编辑态后仍需展示草稿和错误。
+    const initial = source.getSnapshot();
+    setShowCreate(initial.kind !== "editing" || initial.baseline !== null);
     let active = true;
     const owner: OutlineCreateController = {
       ...source,
@@ -78,7 +83,7 @@ function useCreateOwner(
       active = false;
       release();
     };
-  }, [projectId, client]);
+  }, [projectId, client, setShowCreate]);
   const owner = binding?.projectId === projectId && binding.client === client ? binding.owner : null;
   const subscribe = React.useCallback(
     (listener: () => void) => (owner === null ? () => undefined : owner.subscribe(listener)),
@@ -241,13 +246,13 @@ function RetainedOperation({
 function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>): React.ReactElement {
   const client = useQueryClient();
   const query = useOutlineTree(projectId);
-  const create = useCreateOwner(projectId, client);
+  const [showCreate, setShowCreate] = React.useState(false);
+  const create = useCreateOwner(projectId, client, setShowCreate);
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
   const selectedRef = React.useRef<string | null>(null);
   const entries = React.useRef(new Map<string, SessionEntry>()).current;
   const mounted = React.useRef(false);
   const [, changed] = React.useReducer((value: number) => value + 1, 0);
-  const [showCreate, setShowCreate] = React.useState<boolean | undefined>(undefined);
   const [selectionError, setSelectionError] = React.useState<unknown>(null);
   const [refreshError, setRefreshError] = React.useState<unknown>(null);
   const [refreshing, setRefreshing] = React.useState(false);
@@ -380,7 +385,7 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
     ) {
       selectedRef.current = null;
       const session = entries.get(selectedId)?.session;
-      if (session?.canEvict()) removeEntry(selectedId);
+      if (session?.isClean()) removeEntry(selectedId);
       else session?.syncSelection();
       setSelectedId(null);
     }
@@ -405,7 +410,12 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
         return;
       }
       create.owner.startNew(parentId);
-    } else if (create.state.kind === "editing") {
+    } else if (
+      create.state.kind === "editing" &&
+      create.state.baseline === null &&
+      equalOutlineJson(create.state.form, emptyOutlineCreateForm())
+    ) {
+      // 只有空白表单才从当前选中节点推断父节点，重新展开不能改写已有草稿。
       create.owner.setForm({ ...create.state.form, parent_id: parentId });
     }
     setShowCreate(true);
@@ -467,7 +477,7 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
         />
         {isTemporaryApiReadFailure(query.error) &&
           [...entries.values()]
-            .filter(({ session }) => !session.canEvict())
+            .filter(({ session }) => !session.isClean())
             .map(({ session }) => (
               <section key={session.nodeId} className={styles["notice"]} aria-label="本地大纲草稿">
                 <LocalOutlineDraft patch={session.getSnapshot().patch} />
@@ -479,7 +489,7 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
   const parents = parentsFromTree(tree);
   const selectedEntry = selectedId === null ? undefined : entries.get(selectedId);
   const retained = [...entries.entries()].filter(
-    ([id, entry]) => (id !== selectedId || exactSelectedNode === undefined) && !entry.session.canEvict()
+    ([id, entry]) => (id !== selectedId || exactSelectedNode === undefined) && !entry.session.isClean()
   );
   const recovered =
     create.state.kind === "succeeded" && recoveredCreate === create.state.operation.identity.idempotencyKey;
@@ -545,7 +555,7 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
                   }}
                 >
                   <span>{node.title}</span>
-                  {entries.get(node.id)?.session.canEvict() === false ? <small>有未完成操作</small> : null}
+                  {entries.get(node.id)?.session.isClean() === false ? <small>有未完成操作</small> : null}
                 </button>
               )}
             />
@@ -565,7 +575,7 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
           </section>
         )}
       </div>
-      {(showCreate ?? create.state.kind !== "editing") ? (
+      {showCreate ? (
         <section className={styles["createPanel"]} aria-label="新建大纲节点">
           <div className={styles["sectionHeading"]}>
             <h2>新建节点</h2>

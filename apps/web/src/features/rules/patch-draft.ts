@@ -12,7 +12,7 @@ import {
   type RuleResource
 } from "@narrative-maestro/shared";
 
-import { equalOperationJson, freezeOperationJson } from "../../api/operation-utils.ts";
+import { equalOperationJson, freezeOperationJson, parseFormJsonObject } from "../../api/operation-utils.ts";
 
 export interface RulePatchForm {
   readonly detailed_outline: string;
@@ -44,14 +44,12 @@ export function rulePatchBodyFromForm(
   original: Readonly<RulePatchForm>,
   form: Readonly<RulePatchForm>
 ): RulePatchRequest {
-  let constraints: unknown;
-  let hook: unknown;
-  try {
-    if (form.writing_constraints !== original.writing_constraints)
-      constraints = JSON.parse(form.writing_constraints);
-    if (form.hook_design !== original.hook_design) hook = JSON.parse(form.hook_design);
-  } catch {
-    throw new RulePatchInputError("写作约束和钩子必须是有效的 JSON 对象。");
+  let hook: Record<string, unknown> | undefined;
+  if (form.hook_design !== original.hook_design) {
+    hook = parseFormJsonObject(form.hook_design, "钩子设计", RulePatchInputError);
+    // 仅补回未编辑的作者意图，显式列表（包括 []）优先。完整目标仍须通过大小和内容校验。
+    if (!Object.hasOwn(hook, "author_intents") && Object.hasOwn(rule.hook_design, "author_intents"))
+      hook["author_intents"] = rule.hook_design["author_intents"];
   }
   const parsed = RulePatchRequestSchema.safeParse({
     revision: rule.revision,
@@ -60,8 +58,10 @@ export function rulePatchBodyFromForm(
       : { detailed_outline: form.detailed_outline }),
     ...(form.writing_constraints === original.writing_constraints
       ? {}
-      : { writing_constraints: constraints }),
-    ...(form.hook_design === original.hook_design ? {} : { hook_design: hook })
+      : {
+          writing_constraints: parseFormJsonObject(form.writing_constraints, "写作约束", RulePatchInputError)
+        }),
+    ...(hook === undefined ? {} : { hook_design: hook })
   });
   if (!parsed.success) throw new RulePatchInputError("Rule 更新字段未通过校验。");
   const candidate = parsed.data;

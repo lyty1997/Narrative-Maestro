@@ -6724,3 +6724,31 @@ README 和手册的试用示例、数据库及 Gitea 脚本共用配置加载函
 - 大纲创建冲突后的手动重读只清除对应操作的刷新失败提示，保留草稿与排序冲突基线。
 
 本地 `LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过，2,006 项通过，1 项外部模型测试跳过。Chrome 145 用受控接口响应验证了过期缓存翻页、隐藏退订和双视图重建取消。大纲和规则工作台在 1440×900 和 390×844 下均保留作者草稿，每个冲突场景只发送一次创建 POST，无页面异常和横向溢出。本轮浏览器检查未连接真实 API 或数据库。
+
+### 2026-12-12 | #159 大纲与规则工作台缺陷复核及修复
+
+以 `dev@9b4bf07` 为基线。改动前，工作台的 13 个反例和 PostgreSQL 子节点 ID 较小的并发用例失败。首轮复核再用显式清空、同数量替换意图两个用例验证删除确认。修复后这两组工作台测试和两种父子 ID 顺序的数据库测试均通过。
+
+- 规则页从当前 revision 带回遗漏的 `author_intents`，再校验完整钩子的大小和内容。显式提交的列表若移除了旧 ID，先确认移除数量。取消后保留输入，零请求。大纲与规则创建、编辑共用 JSON 文本解析，拒绝超出[安全整数范围](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Number/isSafeInteger)的数字，允许字符串编号。
+- 409 加载后区分表单是否干净与缓存能否重建本次编辑基线。大纲修改、删除和规则修改切换条目后，手工提交的版本从 `[1,1]` 变为 `[1,2]`。创建排序冲突后按实际同级尾号判断能否追加，重读后只有手工重提才分配新幂等键。
+- 规则引用校验与大纲改序统一按项目、节点 UUID 升序[加锁](https://www.postgresql.org/docs/16/explicit-locking.html#LOCKING-DEADLOCKS)。原先触发 `40P01` 的交错和反向对照均提交成功，两个资源回读 revision 都为 2。Hono 路由和真实 PostgreSQL 临时用例验证钩子写入保留原意图，引用失效时创建与修改均返回 404 `outline.not_found`，过期 revision 仍先返回 409。补齐 API 错误清单与同值提交前提。
+
+Chrome 145 以受控接口响应挂载两个工作台，1440×900 和 390×844 下确认整数拦截、切换后的版本、删除意图的取消与确认，无横向溢出。另用独立 PostgreSQL 16 和 Valkey 执行 `scripts/test-db-runner.ts`，532 项通过，16 项依 Gitea、连接上限或子进程入口条件跳过。已核验专属数据库、测试角色和容器回收。
+
+本地门禁首轮发现两处新增测试的 lint 错误，修正后一次全量运行在测试阶段收到终止信号，退出码 143，未得到测试汇总。
+以 `VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 完整重跑通过，2,017 项通过，跳过 1 项真实模型调用。
+证据限于本地，未提交、推送或触发远端 CI。
+
+### 2026-12-12 | 创建恢复、规则筛选与翻页、暂停回收和 Writer 事件顺序
+
+以 `dev@9b4bf07` 加本轮开始时已有的工作区改动为对照。四个原始 Web 反例在旧实现全部失败，修复后全部通过。另在仓库补入 11 个 Web 用例，旧实现 10 项失败、普通取消对照通过，修复后全部通过。
+
+- 大纲与规则工作台接手待确认操作时展开面板。确认失败转回编辑态后，保留作者草稿、排序冲突或已有规则。再次展开大纲草稿保留原父节点。规则页也能接手已确认章节冲突、尚未成功读回已有规则的操作。
+- 手工加载的 Rule 版本按规则 ID 保留，单个筛选刷新不再释放该基线。返回旧的精确筛选后，连续两次 PATCH 的 revision 从 `[1,1]` 变为 `[1,2]`。从列表手工加载新版本也覆盖同一检查。
+- 规则[无限查询](https://tanstack.com/query/latest/docs/framework/react/guides/infinite-queries)在选择游标时固定缓存条目、数据与[显式失效](https://tanstack.com/query/latest/docs/framework/react/guides/query-invalidation)代次。在仓库补丁版 TanStack Query 5.102.8 上，单在 GET 完成时检查仍会漏过写缓存前的失效。改在提交时核验，并拒绝取消回滚后已经过期的前缀。工作台补充对照中，失效后迟到的成功页原先可放行一次 PATCH，现为零次，手工重读后原草稿仍可保存。
+- Linux 伪终端执行 Ctrl+Z，确认四个业务进程暂停，再强杀监督者。旧实现等到夹具的 2.5 秒期限后强杀，API 未清理。控制器先发 [SIGCONT](https://man7.org/linux/man-pages/man7/signal.7.html) 再温和终止后，API 和 Web 在前台恢复之前就已完成清理，进程组无残留，启动器仍返回 1。
+- PostgreSQL 16.13 中，规范流版本较高且已有大写审核流时，旧的章节合并历史在 `REVIEWING` 前返回 `DRAFTING`。因[事务时间戳相同](https://www.postgresql.org/docs/16/functions-datetime.html#FUNCTIONS-DATETIME-CURRENT)，Writer 在章节写锁内、第一条终态事件之前选定物理流。本次最终事务的五条事件现按同一流的 revision 倒序回放。未改动既有历史数据。
+
+Chrome 145 使用受控接口响应，在 1440×900 与 390×844 核验了草稿、错误提示、原请求身份、父节点及实际发送的版本，未观察到页面异常或横向溢出。完整 `pnpm test:db` 通过 545 项，按条件跳过 3 项。只读回查两次运行的临时库、角色残留均为零。
+
+本地 `VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 完整通过，2,029 项测试通过，跳过 1 项真实模型调用。未提交、推送或触发远端 CI。

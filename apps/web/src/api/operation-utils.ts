@@ -15,6 +15,29 @@ const RESPONSE_FAILURES = new Set([
 ]);
 const WRITE_TIMEOUT_MS = 30_000;
 
+/** 只解析用户编辑的 JSON。历史快照仍按原有读取合同处理，避免未编辑字段阻塞其他修改。 */
+export function parseFormJsonObject(
+  text: string,
+  field: string,
+  InputError: new (message: string) => Error
+): Record<string, unknown> {
+  const invalid = () => new InputError(`${field}必须是有效的 JSON 对象。`);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text, (_key: string, value: unknown) => {
+      // 嵌套的长编号在 JSON.parse 时就可能被舍入，不能再用它比较草稿或生成写入身份。
+      if (typeof value === "number" && Number.isInteger(value) && !Number.isSafeInteger(value))
+        throw new InputError(`${field}中的数字超出安全整数范围，请将长编号写成字符串。`);
+      return value;
+    });
+  } catch (error: unknown) {
+    if (error instanceof InputError) throw error;
+    throw invalid();
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw invalid();
+  return parsed as Record<string, unknown>;
+}
+
 /** 本地等待有界；服务端可能仍在提交，因此超时必须沿用未知结果处理。 */
 export async function waitForWriteOperation<T>(
   operation: (signal: AbortSignal, assertActive: () => void) => Promise<T>,

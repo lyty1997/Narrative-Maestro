@@ -218,7 +218,7 @@ describe("Outline selection session", () => {
       .mockRejectedValueOnce(failure)
       .mockResolvedValueOnce({ ...current, title: "重做", revision: 3 });
     const executeDelete = vi.fn<NonNullable<OutlineDeleteDependencies["execute"]>>();
-    const { session } = setup(
+    const { client, session } = setup(
       { execute: executePatch, refresh: () => Promise.resolve() },
       { execute: executeDelete }
     );
@@ -233,6 +233,10 @@ describe("Outline selection session", () => {
     frozen.conflictController.loadCurrent(0, 0);
     const loaded = session.getSnapshot();
     expect(loaded.patch).toMatchObject({ kind: "editing", base: { revision: 2, title: "服务端" } });
+    expect(session.isClean()).toBe(true);
+    expect(session.canEvict()).toBe(false);
+    client.setQueryData(qk.outlineTree(PROJECT), { project_id: PROJECT, nodes: [node(current)] });
+    expect(session.canEvict()).toBe(true);
     await old.patchController.submit();
     expect(executePatch).toHaveBeenCalledTimes(1);
     if (loaded.patch.kind !== "editing") throw new Error("加载后应可编辑");

@@ -591,11 +591,11 @@ describe("Outline PATCH controller", () => {
 });
 
 describe("Outline PATCH form", () => {
-  it("非法 metadata 显示错误并且零请求", () => {
+  it.each(["[]", '{"ref":-9007199254740993}'])("非法 metadata %s 显示错误并且零请求", (input) => {
     const execute = vi.fn<NonNullable<OutlinePatchDependencies["execute"]>>();
     const { owner } = setup({ execute });
     render(createElement(OutlinePatchFormView, { controller: owner }));
-    fireEvent.change(screen.getByLabelText("Metadata JSON"), { target: { value: "[]" } });
+    fireEvent.change(screen.getByLabelText("Metadata JSON"), { target: { value: input } });
     expect(screen.getByRole("alert")).toBeTruthy();
     expect(screen.getByRole("button", { name: "保存" })).toBeDisabled();
     fireEvent.submit(screen.getByRole("form", { name: "编辑大纲节点" }));

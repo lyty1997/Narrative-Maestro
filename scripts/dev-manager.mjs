@@ -258,7 +258,11 @@ async function controller(mode, jobPid, wrapperPid, originalParentPid, webArgs) 
     if (cleanupStarted) return;
     cleanupStarted = true;
     try {
-      if (workerFailed) signalGroup(pgid, "SIGTERM");
+      if (workerFailed) {
+        // 监督者退出后只能由控制器唤醒暂停的服务，让它们能执行关闭处理器。
+        if (pausing) signalGroup(pgid, "SIGCONT");
+        signalGroup(pgid, "SIGTERM");
+      }
       if (!(await waitForGroup(pgid, -1, shutdownTimeoutMs))) {
         console.error(`开发进程组关闭超过 ${String(shutdownTimeoutMs / 1_000)} 秒，强制终止。`);
         failed = true;

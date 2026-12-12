@@ -7,7 +7,7 @@
  */
 
 import type { RuleResource } from "@narrative-maestro/shared";
-import { onlineManager, QueryClientProvider } from "@tanstack/react-query";
+import { onlineManager, QueryClientProvider, type InfiniteData } from "@tanstack/react-query";
 import { act, render, renderHook, waitFor } from "@testing-library/react";
 import { createElement, useLayoutEffect, type PropsWithChildren, type ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -434,6 +434,147 @@ describe("Rule cursor list", () => {
       });
       expect(result.current.readCurrentRules()).toBeUndefined();
     } finally {
+      unmount();
+    }
+  });
+
+  it.each(["显式失效", "替换缓存"])(
+    "翻页期间%s，成功的迟到页也不能恢复旧行，重试须从首页开始",
+    async (change) => {
+      let finishPage!: (response: Response) => void;
+      const pending = new Promise<Response>((resolve) => {
+        finishPage = resolve;
+      });
+      const cursors: (string | null)[] = [];
+      vi.stubGlobal("fetch", (input: string) => {
+        const cursor = new URL(input, "http://test").searchParams.get("cursor");
+        cursors.push(cursor);
+        if (cursors.length === 1) return Promise.resolve(success([rule(1)], null, "old"));
+        if (cursors.length === 2) return pending;
+        if (cursors.length === 3) return Promise.resolve(new Response("Server error", { status: 500 }));
+        return Promise.resolve(
+          cursor === null ? success([rule(3)], null, "new") : success([rule(4)], cursor)
+        );
+      });
+      const client = appClient();
+      const key = qk.rules(PROJECT);
+      const { result, unmount } = renderHook(() => useRuleList(PROJECT), { wrapper: wrapperFor(client) });
+      try {
+        await waitFor(() => {
+          expect(result.current.readCurrentRules()).toEqual([rule(1)]);
+        });
+        const loading = result.current.loadMore();
+        await waitFor(() => {
+          expect(cursors).toEqual([null, "old"]);
+        });
+        await act(async () => {
+          if (change === "显式失效")
+            await client.invalidateQueries({ queryKey: key, exact: true, refetchType: "none" });
+          else {
+            const data = client.getQueryData<InfiniteData<RuleListPage>>(key);
+            if (!data) throw new Error("缺少首页");
+            client.setQueryData(key, { ...data });
+          }
+          finishPage(success([rule(2)], "old", "stale"));
+          await loading;
+        });
+        expect.soft(result.current.readCurrentRules()).toBeUndefined();
+        expect.soft(client.getQueryData<{ pages: RuleListPage[] }>(key)?.pages).toHaveLength(1);
+        await act(() => result.current.loadMore());
+        expect.soft(result.current.readCurrentRules()).toBeUndefined();
+        expect.soft(cursors).toEqual([null, "old", null]);
+        await act(() => result.current.loadMore());
+        expect(cursors).toEqual([null, "old", null, null, "new"]);
+        expect(result.current.readCurrentRules()).toEqual([rule(3), rule(4)]);
+      } finally {
+        unmount();
+      }
+    }
+  );
+
+  it.each([false, true])("取消翻页后仅保留未失效的首页，显式失效=%s", async (invalidate) => {
+    const client = appClient();
+    const key = qk.rules(PROJECT);
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(success([rule(1)], null, "next"))
+      .mockImplementationOnce(
+        (_url: string, init: RequestInit) =>
+          new Promise<Response>((_, reject) => {
+            init.signal?.addEventListener(
+              "abort",
+              () => {
+                reject(new DOMException("取消", "AbortError"));
+              },
+              { once: true }
+            );
+          })
+      );
+    vi.stubGlobal("fetch", fetchMock);
+    const { result, unmount } = renderHook(() => useRuleList(PROJECT), { wrapper: wrapperFor(client) });
+    try {
+      await waitFor(() => {
+        expect(result.current.readCurrentRules()).toEqual([rule(1)]);
+      });
+      const loading = result.current.loadMore();
+      await waitFor(() => {
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+      });
+      await act(async () => {
+        if (invalidate) await client.invalidateQueries({ queryKey: key, exact: true, refetchType: "none" });
+        await client.cancelQueries({ queryKey: key, exact: true });
+        await loading;
+      });
+      expect(result.current.readCurrentRules()).toEqual(invalidate ? undefined : [rule(1)]);
+    } finally {
+      unmount();
+    }
+  });
+
+  it.each(["请求开始时替换", "响应兑现时失效"])("下一页%s，不能再提交旧前缀", async (change) => {
+    const client = appClient();
+    const key = qk.rules(PROJECT);
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValueOnce(success([rule(1)], null, "next"))
+        .mockResolvedValueOnce(success([rule(2)], "next"))
+    );
+    const { result, unmount } = renderHook(() => useRuleList(PROJECT), { wrapper: wrapperFor(client) });
+    await waitFor(() => {
+      expect(result.current.readCurrentRules()).toEqual([rule(1)]);
+    });
+    let changed: Promise<void> | undefined;
+    const stop = client.getQueryCache().subscribe((event) => {
+      if (event.type === "updated" && event.action.type === "fetch") {
+        if (change === "请求开始时替换") {
+          // TanStack 已经选定前缀，queryFn 尚未开始。
+          const data = client.getQueryData<InfiniteData<RuleListPage>>(key);
+          if (!data) throw new Error("缺少首页");
+          client.setQueryData(key, {
+            ...data,
+            pages: data.pages.map((page) => ({ ...page, items: [{ ...rule(1), revision: 2 }] }))
+          });
+          changed = Promise.resolve();
+        } else {
+          // 在 Query 开始等待请求之前登记，覆盖响应已解析但还没有 setData 的窗口。
+          changed = event.query.promise?.then(() =>
+            client.invalidateQueries({ queryKey: key, exact: true, refetchType: "none" })
+          );
+        }
+      }
+    });
+    try {
+      await act(async () => {
+        await result.current.loadMore();
+        await changed;
+      });
+      expect(changed).toBeDefined();
+      expect(result.current.readCurrentRules()).toBeUndefined();
+      expect(client.getQueryData<{ pages: RuleListPage[] }>(key)?.pages).toHaveLength(1);
+    } finally {
+      stop();
       unmount();
     }
   });

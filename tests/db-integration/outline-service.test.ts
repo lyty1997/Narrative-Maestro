@@ -15,6 +15,7 @@ import {
   createIdempotentUnitOfWork,
   createOutlineService,
   createPgTransactions,
+  createRuleService,
   loadDbPoolConfigFromEnv,
   PgOutlineRepository,
   setTenantSession
@@ -50,6 +51,7 @@ import {
   outlineDeleteToResponse,
   outlineRecordToResource
 } from "../../apps/api/src/lib/wire/outline-mapper.ts";
+import { ruleRecordToResource } from "../../apps/api/src/lib/wire/rule-mapper.ts";
 import * as schema from "../../packages/core/src/db/schema.ts";
 import { createUnexpectedDirectorSideService } from "../helpers/director-side-service.ts";
 import { createUnexpectedReviewerService } from "../helpers/reviewer-service.ts";
@@ -99,9 +101,9 @@ async function seedNode(
   fixture: Fixture,
   parentId: string | null,
   order: number,
-  title: string
+  title: string,
+  id = createUuidV7()
 ): Promise<string> {
-  const id = createUuidV7();
   await client.system`
     insert into outlines (id, tenant_id, project_id, parent_id, order_index, node_type, title, body, metadata)
     values (${id}, ${fixture.ctx.tenantId}, ${fixture.projectId}, ${parentId}, ${order}, 'act', ${title}, '内容',
@@ -344,11 +346,11 @@ async function runAtBarrier<H, W>(
   return [await holder, await waiter];
 }
 
-function runLockContention<H>(
+function runLockContention<H, W>(
   startHolder: (hold: () => Promise<void>) => Promise<H>,
-  startWaiter: () => Promise<Response>,
+  startWaiter: () => Promise<W>,
   table: "outlines" | "projects" = "outlines"
-): Promise<[H, Response]> {
+): Promise<[H, W]> {
   return runAtBarrier(startHolder, startWaiter, async () => {
     const rows = await lockObserver<
       { waiting: boolean }[]
@@ -362,7 +364,7 @@ function runLockContention<H>(
 function instrumentTransactions(hooks: {
   readonly beforeProjectLock?: () => Promise<void>;
   readonly beforeParentLock?: () => Promise<void>;
-  readonly afterParentLock?: () => Promise<void>;
+  readonly afterNodeLock?: () => Promise<void>;
   readonly beforeUpdate?: () => Promise<void>;
   readonly beforeInsert?: () => Promise<void>;
   readonly invalidWriteOrder?: boolean;
@@ -391,7 +393,7 @@ function instrumentTransactions(hooks: {
           async lockActiveById(id) {
             await hooks.beforeParentLock?.();
             const record = await tx.outlines.lockActiveById(id);
-            await hooks.afterParentLock?.();
+            await hooks.afterNodeLock?.();
             return record;
           },
           findLastSibling: (id, parent) => tx.outlines.findLastSibling(id, parent),
@@ -892,6 +894,59 @@ describe("#196 Outline 创建真实 PG 与 HTTP", () => {
     expect(await reordered.json()).toMatchObject({ error_code: "outline.order_conflict" });
     expect(await eventCount(fixture)).toBe(1);
   });
+
+  it.each([true, false])(
+    "规则同时引用父子节点与子节点改序按相同顺序加锁，子 ID 较小=%s",
+    async (childFirst) => {
+      const fixture = await seedProject();
+      const { ctx, projectId } = fixture;
+      const prefix = createUuidV7().slice(0, -1);
+      const parent = await seedNode(fixture, null, 0, "父节点", prefix + (childFirst ? "2" : "1"));
+      const child = await seedNode(fixture, parent, 0, "子节点", prefix + (childFirst ? "1" : "2"));
+      const volumeId = createUuidV7();
+      const ruleId = createUuidV7();
+      await client.system`
+        insert into volumes (id, tenant_id, project_id, volume_number, title, chapter_range)
+        values (${volumeId}, ${ctx.tenantId}, ${projectId}, 1, '卷', '[1,100001)'::int4range)
+      `;
+      await client.system`
+        insert into rules (id, tenant_id, project_id, volume_id, chapter_number, detailed_outline)
+        values (${ruleId}, ${ctx.tenantId}, ${projectId}, ${volumeId}, 1, '细纲')
+      `;
+      const rules = createRuleService({
+        withTenantTransaction,
+        ...createIdempotentUnitOfWork({ withTenantTransaction }),
+        toRuleSnapshot: ruleRecordToResource
+      });
+      const hookDesign = {
+        author_intents: [parent, child].map((id) => ({
+          id: createUuidV7(),
+          related_outline_id: id,
+          kind: "suspense",
+          summary: "关联节点"
+        }))
+      };
+      // 改序拿到第一把节点锁后暂停，直到真实的规则事务阻塞在节点行锁上。
+      const [response] = await runLockContention(
+        (hold) =>
+          patchNode(makeApp(ctx, createService(instrumentTransactions({ afterNodeLock: hold }))), child, {
+            revision: 1,
+            order_index: 5
+          }),
+        () =>
+          rules.patchRule(
+            ctx,
+            { requestId: createUuidV7(), traceId: createUuidV7(), startedAt: new Date() },
+            { ruleId, revision: 1, hookDesign }
+          )
+      );
+      expect(response.status).toBe(200);
+      await withTenantTransaction(ctx, async (tx) => {
+        expect(await tx.outlines.findActiveById(child)).toMatchObject({ revision: 2, orderIndex: 5 });
+        expect(await tx.rules.findRuleById(ruleId)).toMatchObject({ revision: 2, hookDesign });
+      });
+    }
+  );
 
   it("子节点先改序时，自动追加在取得父锁后从新尾号继续", async () => {
     const fixture = await seedProject();
@@ -1639,7 +1694,7 @@ describe("#199 child-create 与 parent-delete 真实锁交错", () => {
     const waitingApp = makeApp(fixture.ctx);
     const [firstResponse, secondResponse] = await runLockContention(
       (hold) => {
-        const app = makeApp(fixture.ctx, createService(instrumentTransactions({ afterParentLock: hold })));
+        const app = makeApp(fixture.ctx, createService(instrumentTransactions({ afterNodeLock: hold })));
         return first === "create"
           ? postNode(app, fixture.projectId, createKey, createBody)
           : deleteNode(app, parent, deleteKey, 1);

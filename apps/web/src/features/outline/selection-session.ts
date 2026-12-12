@@ -48,6 +48,7 @@ export interface OutlineSelectionSession {
   readonly nodeId: string;
   readonly getSnapshot: () => OutlineSelectionSnapshot;
   readonly subscribe: (listener: () => void) => () => void;
+  readonly isClean: () => boolean;
   readonly canEvict: () => boolean;
   readonly syncSelection: () => void;
   readonly reloadAuthoritative: () => void;
@@ -304,7 +305,7 @@ export function createOutlineSelectionSession(
     bindConflict();
     publish();
   }
-  function canEvict(): boolean {
+  function isClean(): boolean {
     const currentPatch = patch.getSnapshot();
     const currentDelete = deletion.getSnapshot();
     const currentConflict = conflict.getSnapshot();
@@ -354,7 +355,16 @@ export function createOutlineSelectionSession(
         listeners.delete(listener);
       };
     },
-    canEvict,
+    isClean,
+    canEvict() {
+      // 409 的 current 只替换表单，不能用仍旧落后的树重建这份干净的编辑基线。
+      const state = patch.getSnapshot();
+      return (
+        isClean() &&
+        (generation === 0 ||
+          (state.kind === "editing" && (currentTreeNode()?.revision ?? 0) >= state.base.revision))
+      );
+    },
     syncSelection() {
       if (!disposed) publish();
     },
@@ -367,7 +377,7 @@ export function createOutlineSelectionSession(
       if (!ownsSession() || node.id !== nodeId || node.project_id !== projectId || activeNode === undefined)
         return;
       const current = patch.getSnapshot();
-      if (newerEditableNode() && canEvict()) {
+      if (newerEditableNode() && isClean()) {
         resetToNode(activeNode);
         return;
       }

@@ -851,20 +851,25 @@ describe("WriterGenerationService（真 PG）", () => {
         streamId,
         entityRef: { kind: "chapter", id: chapterId }
       } as const;
-      const cause = await db.eventStore.append({
-        ...identity,
-        kind: "chapter.published",
-        actorType: "user",
-        actorId: ctx.userId,
-        gitRef: baseSha,
-        payload: {
-          git_ref: baseSha,
-          content_hash: sha256Hex(previousBody),
-          change_size: previousBody.length,
-          idempotency_key: `chapter.publish:${createUuidV7()}`,
-          commit_message: "旧版提交"
-        }
-      });
+      const publish = (target: string) =>
+        db.eventStore.append({
+          ...identity,
+          streamId: target,
+          kind: "chapter.published",
+          actorType: "user",
+          actorId: ctx.userId,
+          gitRef: baseSha,
+          payload: {
+            git_ref: baseSha,
+            content_hash: sha256Hex(previousBody),
+            change_size: previousBody.length,
+            idempotency_key: `chapter.publish:${createUuidV7()}`,
+            commit_message: "旧版提交"
+          }
+        });
+      // 规范流有更长的历史。若终态拆到两条流，同事务的中间状态就会排在 REVIEWING 前面。
+      for (let index = 0; index < 5; index++) await publish(`chapter:${chapterId}`);
+      const cause = await publish(streamId);
       await db.eventStore.append({
         ...identity,
         kind: "review.auto_requested",
@@ -933,10 +938,19 @@ describe("WriterGenerationService（真 PG）", () => {
       expect(history.map((event) => event.eventId)).toEqual(
         expect.arrayContaining(submission.map((event) => event.eventId))
       );
-      expect(history).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({ kind: "chapter.status_changed", streamId: `chapter:${chapterId}` })
-        ])
+      expect(history.slice(0, 5)).toMatchObject([
+        { streamId, kind: "review.auto_requested" },
+        { streamId, kind: "chapter.status_changed", payload: { to_status: "REVIEWING" } },
+        { streamId, kind: "chapter.generated" },
+        { streamId, kind: "llm.stream_completed" },
+        {
+          streamId,
+          kind: "chapter.status_changed",
+          payload: { from_draft_substate: "streaming", to_draft_substate: "done" }
+        }
+      ]);
+      expect(history.slice(5)).toContainEqual(
+        expect.objectContaining({ kind: "chapter.status_changed", streamId: `chapter:${chapterId}` })
       );
     } finally {
       await harness.service.close();

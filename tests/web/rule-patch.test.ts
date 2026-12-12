@@ -224,6 +224,20 @@ describe("Rule PATCH", () => {
     expect(Object.isFrozen(body.hook_design)).toBe(true);
   });
 
+  it("粘贴整段钩子仅保留遗漏的作者意图，显式空数组仍可清空", () => {
+    const base = snapshotRule(resource());
+    const original = rulePatchFormFromRule(base);
+    const replace = (hook_design: string) =>
+      rulePatchBodyFromForm(base, original, { ...original, hook_design }).hook_design;
+    expect(replace('{"ending":"新钩子"}')).toEqual({
+      ending: "新钩子",
+      author_intents: base.hook_design["author_intents"]
+    });
+    expect(replace('{"author_intents":[]}')).toEqual({ author_intents: [] });
+    // JSON 单独未超限，但完整替换目标加回历史意图后超出 16 KiB。
+    expect(() => replace(JSON.stringify({ ending: "x".repeat(16 * 1024 - 30) }))).toThrow("未通过校验");
+  });
+
   it("细纲、完整写作约束与钩子组合变更不引入其他可写字段", () => {
     const base = snapshotRule(resource());
     const original = rulePatchFormFromRule(base);
@@ -254,7 +268,7 @@ describe("Rule PATCH", () => {
     const original = rulePatchFormFromRule(base);
     const body = rulePatchBodyFromForm(base, original, {
       ...original,
-      hook_design: JSON.stringify({ ...base.hook_design, ending_hook: "新的结尾" })
+      hook_design: JSON.stringify({ ending_hook: "新的结尾" })
     });
     expect(body.hook_design?.["author_intents"]).toEqual(base.hook_design["author_intents"]);
   });
@@ -291,6 +305,28 @@ describe("Rule PATCH", () => {
       expect(execute).not.toHaveBeenCalled();
       const next = owner.getSnapshot();
       expect(next.kind === "editing" && next.error instanceof Error).toBe(true);
+    }
+  );
+
+  it.each(["writing_constraints", "hook_design"] as const)(
+    "拒绝 %s 嵌套的不安全整数，允许字符串编号",
+    async (field) => {
+      const execute = vi.fn<NonNullable<RulePatchDependencies["execute"]>>();
+      const owner = controller(appClient(), { execute });
+      const state = owner.getSnapshot();
+      if (state.kind !== "editing") throw new Error("缺少编辑态");
+      owner.setForm({ ...state.form, [field]: '{"refs":[9007199254740993]}' });
+      await owner.submit();
+      expect(execute).not.toHaveBeenCalled();
+      const rejected = owner.getSnapshot();
+      if (rejected.kind !== "editing" || !(rejected.error instanceof Error))
+        throw new Error("未拒绝非法编号");
+      expect(rejected.error.message).toContain("安全整数");
+      const body = rulePatchBodyFromForm(state.base, state.original, {
+        ...state.form,
+        [field]: '{"refs":["9007199254740993",9007199254740991,1.25]}'
+      });
+      expect(body[field]).toMatchObject({ refs: ["9007199254740993", Number.MAX_SAFE_INTEGER, 1.25] });
     }
   );
 

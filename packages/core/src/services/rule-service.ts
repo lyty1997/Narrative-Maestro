@@ -126,7 +126,7 @@ async function validateIntentOutlines(
     )
   ].sort();
   if (ids.length === 0) return;
-  // 与 Outline 删除保持项目→节点的锁顺序；多个引用再按稳定 ID 排序，避免相反顺序造成死锁。
+  // 与 Outline 删除和改序一致，先锁项目，再按小写 UUID 升序锁节点，父子关系不保证 ID 大小。
   const project = await tx.projects.lockActiveProjectById(projectId, "share");
   if (project?.tenantId.toLowerCase() !== tenantId.toLowerCase()) throw projectMissing();
   for (const id of ids) {

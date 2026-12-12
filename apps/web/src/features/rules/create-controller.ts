@@ -19,6 +19,7 @@ import {
   classifyIdempotentWriteFailure,
   equalOperationJson,
   freezeOperationJson,
+  parseFormJsonObject,
   waitForOperation,
   waitForWriteOperation
 } from "../../api/operation-utils.ts";
@@ -128,20 +129,12 @@ export function emptyRuleCreateForm(): RuleCreateForm {
 
 export function ruleCreateBodyFromForm(form: Readonly<RuleCreateForm>): RuleCreateRequest {
   if (!/^[1-9][0-9]*$/u.test(form.chapter_number)) throw new RuleCreateInputError("章节号必须是正整数。");
-  let constraints: unknown;
-  let hook: unknown;
-  try {
-    constraints = JSON.parse(form.writing_constraints);
-    hook = JSON.parse(form.hook_design);
-  } catch {
-    throw new RuleCreateInputError("写作约束和钩子必须是有效的 JSON 对象。");
-  }
   const result = RuleCreateRequestSchema.safeParse({
     chapter_number: Number(form.chapter_number),
     volume_id: form.volume_id === "" ? null : form.volume_id.toLowerCase(),
     detailed_outline: form.detailed_outline,
-    writing_constraints: constraints,
-    hook_design: hook
+    writing_constraints: parseFormJsonObject(form.writing_constraints, "写作约束", RuleCreateInputError),
+    hook_design: parseFormJsonObject(form.hook_design, "钩子设计", RuleCreateInputError)
   });
   if (!result.success) throw new RuleCreateInputError("章节、卷或 Rule 内容未通过校验。");
   freezeOperationJson(result.data);

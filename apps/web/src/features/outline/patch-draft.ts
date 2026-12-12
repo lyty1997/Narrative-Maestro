@@ -13,6 +13,7 @@ import {
   type OutlineTreeNodeResource
 } from "@narrative-maestro/shared";
 
+import { parseFormJsonObject } from "../../api/operation-utils.ts";
 import { equalOutlineJson, freezeOutlineJson } from "./operation-utils.ts";
 
 export interface OutlinePatchForm {
@@ -58,20 +59,14 @@ export function outlinePatchBodyFromForm(
 ): OutlinePatchRequest {
   const order = form.order_index.trim();
   if (!/^\d+$/u.test(order)) throw new OutlinePatchInputError("排序值必须是非负整数。");
-  let metadata: unknown;
-  if (form.metadata !== original.metadata) {
-    try {
-      metadata = JSON.parse(form.metadata);
-    } catch {
-      throw new OutlinePatchInputError("metadata 必须是有效的 JSON object。");
-    }
-  }
   const parsed = OutlinePatchRequestSchema.safeParse({
     revision: node.revision,
     ...(form.title === original.title ? {} : { title: form.title }),
     ...(form.body === original.body ? {} : { body: form.body }),
     ...(form.order_index === original.order_index ? {} : { order_index: Number(order) }),
-    ...(form.metadata === original.metadata ? {} : { metadata })
+    ...(form.metadata === original.metadata
+      ? {}
+      : { metadata: parseFormJsonObject(form.metadata, "大纲元数据", OutlinePatchInputError) })
   });
   if (!parsed.success) throw new OutlinePatchInputError("大纲更新表单未通过校验。");
   const candidate = parsed.data;

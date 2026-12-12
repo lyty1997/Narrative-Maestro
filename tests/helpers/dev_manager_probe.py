@@ -237,6 +237,8 @@ def suspend_job(mode):
     try:
         manager = root / 'scripts/dev-manager.mjs'
         manager.write_text(manager.read_text().replace('const heartbeatTimeoutMs = 15_000;', 'const heartbeatTimeoutMs = 2_500;'))
+        if mode == 'suspend_worker_kill':
+            manager.write_text(manager.read_text().replace('const shutdownTimeoutMs = 50_000;', 'const shutdownTimeoutMs = 2_500;'))
         shell, fd = pty.fork()
         if shell == 0:
             os.chdir(root)
@@ -299,7 +301,18 @@ def suspend_job(mode):
             assert all(suspended(pid) for pid in members), 'services still running after bg -> fg -> Ctrl+Z'
             assert all(suspended(pid) for pid in job_shells)
             resume_in_background()
-        if mode.endswith('_kill'):
+        if mode == 'suspend_worker_kill':
+            # 不用 fg 帮忙恢复业务子树，监督者失效后必须由控制器独立完成清理。
+            os.kill(worker[0], signal.SIGKILL)
+            deadline = time.monotonic() + 8
+            while any(r[2] == worker[2] for r in scan(root)) and time.monotonic() < deadline:
+                time.sleep(.05)
+            out += drain(fd)
+            assert (root / 'apps/api/API_CLEANED').is_file(), out[-1500:]
+            assert b'WEB_CLEANED' in out and not any(r[2] == worker[2] for r in scan(root)), out[-1500:]
+            os.write(fd, b"fg; printf 'RESUMED_EXIT=%s\\n' \"$?\"\n")
+            read_until(fd, 'RESUMED_EXIT=1', out)
+        elif mode.endswith('_kill'):
             os.kill(launcher_group, signal.SIGKILL)
             deadline = time.monotonic() + 10
             while any(r[0] != shell for r in scan(root)) and time.monotonic() < deadline:

@@ -402,6 +402,8 @@ describe("Rule create", () => {
   );
 
   it.each([
+    { field: "writing_constraints", input: '{"外部编号":9007199254740993}' },
+    { field: "hook_design", input: '{"数组":[-9007199254740993]}' },
     { field: "writing_constraints", input: "[]" },
     { field: "writing_constraints", input: JSON.stringify({ value: "x".repeat(32 * 1024) }) },
     { field: "hook_design", input: JSON.stringify({ value: "x".repeat(16 * 1024) }) }

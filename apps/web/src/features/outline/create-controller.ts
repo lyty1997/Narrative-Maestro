@@ -7,6 +7,7 @@
 import {
   createUuidV7,
   OutlineCreateRequestSchema,
+  OutlineNodeResourceSchema,
   UuidSchema,
   type OutlineNodeResource,
   type ParsedOutlineCreateRequest
@@ -14,7 +15,7 @@ import {
 import type { QueryClient } from "@tanstack/react-query";
 
 import { ApiError, type OperationIdentity } from "../../api/client.ts";
-import { classifyIdempotentWriteFailure } from "../../api/operation-utils.ts";
+import { classifyIdempotentWriteFailure, parseFormJsonObject } from "../../api/operation-utils.ts";
 import { projectCreateOwners } from "../../api/project-create-owner.ts";
 import { createIdempotencyKey, type IdempotencyKey } from "../../api/idempotency.ts";
 import { invalidateOutlineTree } from "../../api/query-cache.ts";
@@ -115,12 +116,7 @@ export function emptyOutlineCreateForm(parentId: string | null = null): OutlineC
 
 /** shared schema 负责正文和 JSON 的最终语义；只在此解释表单的文本字段。 */
 export function outlineCreateBodyFromForm(form: OutlineCreateForm): ParsedOutlineCreateRequest {
-  let metadata: unknown;
-  try {
-    metadata = JSON.parse(form.metadata);
-  } catch {
-    throw new OutlineCreateInputError("metadata 必须是有效的 JSON object。");
-  }
+  const metadata = parseFormJsonObject(form.metadata, "大纲元数据", OutlineCreateInputError);
   const rawOrder = form.order_index.trim();
   if (rawOrder !== "" && !/^\d+$/u.test(rawOrder)) {
     throw new OutlineCreateInputError("排序值必须是非负整数。");
@@ -197,9 +193,16 @@ export function createOutlineCreateController(
     if (!(error instanceof ApiError) || error.errorCode !== "outline.order_conflict") return false;
     const { order_index, parent_id } = operation.body;
     const tree = cachedOutlineTree(queryClient, projectId);
-    if (tree === undefined || order_index === undefined) return false;
+    if (tree === undefined) return false;
     const siblings = parent_id == null ? tree.nodes : findOutlineTreeNode(tree, parent_id)?.children;
-    return siblings?.every((node) => node.order_index !== order_index) === true;
+    if (siblings === undefined) return false;
+    if (order_index !== undefined) return siblings.every((node) => node.order_index !== order_index);
+    // 权威树已按同级序号升序校验。留空时服务端只追加到末尾，不会使用中间空位。
+    const last = siblings.at(-1);
+    return (
+      last === undefined ||
+      OutlineNodeResourceSchema.shape.order_index.safeParse(last.order_index + 1).success
+    );
   }
   function run(
     operation: FrozenOutlineCreateOperation,
