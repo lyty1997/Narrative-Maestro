@@ -35,8 +35,11 @@ export async function invalidateOnChapterHandoff(
 ): Promise<number> {
   const listeners = observations.get(query);
   if (!listeners || ![...listeners].some((handoff) => handoff(next))) return generation;
+  const chapterId = next.id.toLowerCase();
   await Promise.all([
-    client.invalidateQueries({ queryKey: qk.chapterRoot(next.id.toLowerCase()), refetchType: "none" }),
+    // 先同步回滚正文重读，避免它在根失效后以旧代次提交错误，抹掉已验证的 Git 快照。
+    client.cancelQueries({ queryKey: qk.chapter(chapterId, true), exact: true }),
+    client.invalidateQueries({ queryKey: qk.chapterRoot(chapterId), refetchType: "none" }),
     client.invalidateQueries({
       queryKey: qk.chapters(next.project_id.toLowerCase()),
       exact: true,

@@ -13,12 +13,14 @@ import type { QueryClient } from "@tanstack/react-query";
 import { ApiError } from "../../api/client.ts";
 import { formatErrorMessage, presentApiError } from "../../api/errors.ts";
 import { WriteDispatch } from "../../api/operation-utils.ts";
+import { isInterruptedQuery, withQueryReadTimeout } from "../../api/query-cache.ts";
 import { qk } from "../../api/query-keys.ts";
 import {
   isRetiredSessionQueryClient,
   subscribeSessionQueryClientRetirement
 } from "../../api/session-query-client.ts";
 import {
+  isTemporaryChapterReadFailure,
   readCurrentChapterDetail,
   readFreshChapterDetail,
   type ChapterRoute
@@ -142,10 +144,15 @@ export class WriterFlow {
     this.#recovery?.dispose();
     this.#terminal = undefined;
     if (this.#dispatch?.mayHaveWritten && !isRetiredSessionQueryClient(this.client)) {
-      // 先让旧读取同步回滚，再撤销两种详情。离开页面不启动请求，重进时必须重新取得元数据。
+      // 离页后结算不会再刷新列表。先回滚详情，再撤销本章与项目列表的旧快照，不在离页时发请求。
       const queryKey = qk.chapterRoot(this.route.chapterId);
       void this.client.cancelQueries({ queryKey });
       void this.client.invalidateQueries({ queryKey, refetchType: "none" });
+      void this.client.invalidateQueries({
+        queryKey: qk.chapters(this.route.projectId),
+        exact: true,
+        refetchType: "none"
+      });
     }
   }
 
@@ -281,25 +288,45 @@ export class WriterFlow {
     await this.#finish(await this.#recovery.start());
   }
 
+  async #readEntry(signal: AbortSignal): Promise<"streaming" | "idle"> {
+    const chapter = await readFreshChapterDetail(this.client, this.route, false, signal);
+    const entry = deriveWriterAction({ ...this.route, chapter, interactive: true, rules: undefined });
+    if (entry.kind === "streaming") return "streaming";
+    if (entry.kind === "unavailable" && entry.reason === "rule") {
+      await readFreshRuleChapter(
+        this.client,
+        {
+          projectId: this.route.projectId,
+          chapterNumber: chapter.chapter_number,
+          volumeId: chapter.volume_id.toLowerCase()
+        },
+        signal
+      );
+    }
+    return "idle";
+  }
+
   refresh(): void {
     if (this.#state.phase !== "rejected") return;
     this.#run(async () => {
       if (this.#terminal) return this.#settle(this.#terminal);
       this.#show("checking", "正在重新读取章节");
-      const chapter = await readFreshChapterDetail(this.client, this.route, false, this.#owner.signal);
-      const entry = deriveWriterAction({ ...this.route, chapter, interactive: true, rules: undefined });
-      if (entry.kind === "streaming") return this.#watch();
-      if (entry.kind === "unavailable" && entry.reason === "rule") {
-        await readFreshRuleChapter(
-          this.client,
-          {
-            projectId: this.route.projectId,
-            chapterNumber: chapter.chapter_number,
-            volumeId: chapter.volume_id.toLowerCase()
-          },
-          this.#owner.signal
-        );
+      const entry = await withQueryReadTimeout(this.#owner.signal, (signal) => this.#readEntry(signal)).catch(
+        (error: unknown) => {
+          // 生成已被拒绝，只有本次 GET 未完成。业务错误仍由统一分支展示错误码对应的文案与编号。
+          if (
+            error instanceof ApiError ||
+            (!isTemporaryChapterReadFailure(error) && !isInterruptedQuery(error))
+          )
+            throw error;
+          return "rejected" as const;
+        }
+      );
+      if (entry === "rejected") {
+        this.#show("rejected", "暂时无法读取章节或规则，请重新读取。");
+        return;
       }
+      if (entry === "streaming") return this.#watch();
       this.#begin();
       this.#show("idle", "");
     });

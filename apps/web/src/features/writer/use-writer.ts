@@ -45,6 +45,8 @@ export function useWriterBody({
 interface WriterPanelModel {
   readonly view: WriterView;
   readonly offerRule: boolean;
+  readonly showBody: boolean;
+  readonly canRecover: boolean;
   readonly background: boolean;
   readonly generate: (operation: WriterOperation) => void;
   readonly stop: () => void;
@@ -56,7 +58,8 @@ export function useWriter({
   projectId,
   chapter,
   interactive,
-  allowWriterRecovery
+  allowWriterRecovery,
+  onWriterReceivingChange
 }: ChapterDetailSlotProps): WriterPanelModel {
   const client = useQueryClient();
   const chapterId = chapter.id.toLowerCase();
@@ -66,6 +69,16 @@ export function useWriter({
   const entry = deriveWriterAction(source);
   const background = entry.kind === "streaming";
   const ready = canStartWriter(view);
+  const canRecover =
+    (view.phase === "unknown" || view.phase === "rejected") && (interactive || allowWriterRecovery === true);
+  // 只有实际持有本地读者的面板需要让父槽位保留停止按钮。后台生成状态本身不提供该能力。
+  useLayoutEffect(() => {
+    if (!view.receiving || !onWriterReceivingChange) return;
+    onWriterReceivingChange(true);
+    return () => {
+      onWriterReceivingChange(false);
+    };
+  }, [view.receiving, onWriterReceivingChange]);
   useLayoutEffect(() => {
     const flow = new WriterFlow(client, { projectId, chapterId }, setView);
     ref.current = flow;
@@ -83,18 +96,26 @@ export function useWriter({
   return {
     view,
     background,
+    canRecover,
+    // 重新进入页面或只读观察结束时没有本地终态；暂停章节仍可引用上一次成功的 Git 正文。
+    showBody:
+      chapter.git_ref !== null &&
+      (view.phase === "saved" ||
+        view.phase === "failed" ||
+        (view.phase === "idle" && chapter.status === "DRAFTING" && chapter.draft_substate === "paused")),
     offerRule: entry.kind === "unavailable" && entry.reason === "rule" && ready,
     generate: (operation) => {
       if (interactive) ref.current?.generate(operation);
     },
     stop: () => {
-      if (interactive) ref.current?.stopReceiving();
+      // 仅由当前流的持有者判断能否本地停止，不依赖章节写入资格。
+      ref.current?.stopReceiving();
     },
     refresh: () => {
-      if (interactive) ref.current?.refresh();
+      if (canRecover) ref.current?.refresh();
     },
     resumeCheck: () => {
-      if (interactive || allowWriterRecovery) ref.current?.continue();
+      if (canRecover) ref.current?.continue();
     }
   };
 }

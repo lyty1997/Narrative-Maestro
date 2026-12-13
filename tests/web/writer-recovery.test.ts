@@ -6,10 +6,13 @@
  * 文件摘要：从真实章节页面验证请求阶段、同键恢复、读取身份与跨页面缓存准入。
  */
 
-import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { act, fireEvent, renderHook, screen, waitFor } from "@testing-library/react";
+import { createElement } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { qk } from "../../apps/web/src/api/query-keys.ts";
 import { readCurrentChapterDetail } from "../../apps/web/src/features/chapters/use-chapter-detail.ts";
+import { useChapterList } from "../../apps/web/src/features/chapters/use-chapter-list.ts";
 import { mountChapterWorkspace, pageReply, setupChapterBrowser } from "../helpers/chapter-workspace.ts";
 import {
   CHAPTER,
@@ -284,6 +287,47 @@ describe("生成请求是否真正出站", () => {
     }
   );
 
+  it("握手后立即离页不主动读列表，缓存期内返回也要重新读取所在项目", async () => {
+    const stream = pendingStream();
+    let sent = false;
+    let listReads = 0;
+    const { button, client, rendered } = await page((path, init) => {
+      if (init.method === "POST") {
+        sent = true;
+        return stream.response;
+      }
+      if (path.includes("/chapters?")) {
+        listReads++;
+        return pageReply([sent ? streaming : writerChapter()], 50);
+      }
+      return writerJson(writerChapter());
+    });
+    const list = () =>
+      renderHook(() => useChapterList(PROJECT), {
+        wrapper: ({ children }) => createElement(QueryClientProvider, { client }, children)
+      });
+    const before = list();
+    await waitFor(() => {
+      expect(before.result.current.chapters[0]?.status).toBe("BACKLOG");
+    });
+    before.unmount();
+    client.setQueryData(qk.chapters(OTHER), []);
+    fireEvent.click(button);
+    await screen.findByRole("button", { name: "停止接收" });
+    rendered.unmount();
+    expect(listReads).toBe(1);
+    expect(client.getQueryState(qk.chapters(OTHER))?.isInvalidated).toBe(false);
+    const after = list();
+    await waitFor(() => {
+      expect(after.result.current.chapters[0]).toMatchObject({
+        status: "DRAFTING",
+        draft_substate: "streaming"
+      });
+    });
+    expect(listReads).toBe(2);
+    expect(stream.stream.locked).toBe(false);
+  });
+
   it("握手成功后接收可跨过握手截止，离开后重进只从新元数据观察后台", async () => {
     const stream = pendingStream();
     const { button, posts, reads, navigate, client } = await page((path, init) => {
@@ -313,6 +357,151 @@ describe("生成请求是否真正出站", () => {
 });
 
 describe("生成后章节读取", () => {
+  it.each(["pending", "503"] as const)("元数据刷新 %s 时仍能停止本页接收，只对账不开新任务", async (mode) => {
+    const stream = pendingStream();
+    const pending = deferred();
+    let first = true;
+    const { button, client, posts, reads } = await page((_path, init) => {
+      if (init.method === "POST") return stream.response;
+      if (!first) return writerJson(streaming);
+      first = false;
+      return mode === "pending" ? pending.promise : writerFailure("system.dependency_unavailable", 503);
+    });
+    fireEvent.click(button);
+    await screen.findByRole("button", { name: "停止接收" });
+    const refresh = client.refetchQueries({ queryKey: metadata, exact: true });
+    try {
+      await screen.findByText(mode === "pending" ? /正在刷新章节信息/u : "章节读取失败");
+      const stop = screen.getByRole("button", { name: "停止接收" });
+      expect(stream.stream.locked).toBe(true);
+      expect(stop).toBeEnabled();
+      expect(stop.closest("[inert]")).toBeNull();
+      if (mode === "pending") expect(screen.getByText(/仍可停止接收/u)).toBeVisible();
+      expect(screen.queryByRole("button", { name: "生成章节" })).toBeNull();
+      fireEvent.click(stop);
+      await screen.findByText(/正在后台生成/u);
+    } finally {
+      pending.resolve(writerJson(writerChapter()));
+      await refresh;
+    }
+    expect(stream.cancelled).toHaveLength(1);
+    expect(stream.stream.locked).toBe(false);
+    expect(posts()).toHaveLength(1);
+    expect(reads()).toHaveLength(2);
+    expect(readCurrentChapterDetail(client, route, false)).toEqual(streaming);
+  });
+
+  it.each(["chapter", "chapter-with-base-retry", "rule"] as const)(
+    "明确拒绝后的 %s GET 响应中断仍可重试，不重发生成",
+    async (mode) => {
+      let interrupted = false;
+      let posts = 0;
+      const { requests } = await mountChapterWorkspace((path, init) => {
+        if (init.method === "POST") {
+          posts++;
+          return writerFailure("chapter.streaming_locked", 423);
+        }
+        const rule = path.includes("/rules?");
+        if (posts && !interrupted && rule === (mode === "rule")) {
+          interrupted = true;
+          return interruptedJson(200);
+        }
+        return rule ? pageReply([writerRule()]) : writerJson(writerChapter());
+      });
+      fireEvent.click(await start());
+      const retry = () => screen.findByRole("button", { name: "重新读取章节" });
+      fireEvent.click(await retry());
+      if (mode !== "rule") {
+        const baseRetry = await screen.findByRole("button", { name: "重新读取" });
+        if (mode === "chapter-with-base-retry") fireEvent.click(baseRetry);
+      }
+      await waitFor(() => {
+        expect(interrupted).toBe(true);
+        expect(screen.getByRole("button", { name: "重新读取章节" })).toBeEnabled();
+        expect(screen.getByRole("button", { name: "重新读取章节" }).closest("[inert]")).toBeNull();
+      });
+      if (mode === "chapter") expect(screen.getByText(/章节信息接收中断/u)).toBeVisible();
+      expect(screen.queryByText(/无法确认生成结果/u)).toBeNull();
+      expect(screen.queryByRole("button", { name: "生成章节" })).toBeNull();
+      const count = requests.length;
+      fireEvent.click(await retry());
+      expect(await start()).toBeEnabled();
+      expect(requests.slice(count).map((r) => r.path)).toEqual([
+        expect.stringContaining("include_content=false"),
+        expect.stringContaining("/rules?")
+      ]);
+      expect(posts).toBe(1);
+    }
+  );
+
+  it.each(["chapter", "rule"] as const)("明确拒绝后的 %s GET 挂起不能永久锁住重新读取", async (mode) => {
+    const slow = deferred();
+    let hold = false;
+    const { requests } = await mountChapterWorkspace((path, init) => {
+      if (init.method === "POST") return writerFailure("chapter.streaming_locked", 423);
+      const rule = path.includes("/rules?");
+      if (hold && rule === (mode === "rule")) return slow.promise;
+      return rule ? pageReply([writerRule()]) : writerJson(writerChapter());
+    });
+    fireEvent.click(await start());
+    const retry = await screen.findByRole("button", { name: "重新读取章节" });
+    vi.useFakeTimers();
+    hold = true;
+    fireEvent.click(retry);
+    try {
+      await advance(29_999);
+      const read = requests.at(-1);
+      expect(read?.init.method).toBe("GET");
+      expect(read?.init.signal?.aborted).toBe(false);
+      await advance(50);
+      expect(read?.init.signal?.aborted).toBe(true);
+      hold = false;
+      fireEvent.click(screen.getByRole("button", { name: "重新读取章节" }));
+      await advance(50);
+      expect(screen.getByRole("button", { name: "生成章节" })).toBeEnabled();
+      expect(requests.filter((r) => r.init.method === "POST")).toHaveLength(1);
+    } finally {
+      slow.resolve(writerJson(streaming));
+    }
+  });
+
+  it.each(["field", "utf8", "json", "bad-field", "bad-utf8"] as const)(
+    "生成流 %s 只有未完成的尾帧才先读章节并按原身份重放",
+    async (mode) => {
+      const stream = pendingStream();
+      const prefix = new TextEncoder().encode('data: {"type":"content","payload":{"text":"中');
+      const tails = {
+        field: prefix.slice(0, 2),
+        utf8: prefix.slice(0, -2),
+        json: prefix,
+        "bad-field": new TextEncoder().encode("da\n\n"),
+        "bad-utf8": new Uint8Array([...prefix.slice(0, -2), 10, 10])
+      };
+      stream.source.enqueue(tails[mode]);
+      stream.source.close();
+      let sent = 0;
+      const { button, posts, reads } = await page((path, init) => {
+        if (init.method === "POST") return ++sent === 1 ? stream.response : success(init);
+        if (sent === 1) return writerJson(paused);
+        return writerJson(path.endsWith("true") ? { ...published, content_markdown: "完整正文" } : published);
+      });
+      vi.useFakeTimers();
+      fireEvent.click(button);
+      await advance(200);
+      expect(stream.stream.locked).toBe(false);
+      if (mode.startsWith("bad-")) {
+        expect(screen.getByText(/无法确认生成结果/u)).toBeVisible();
+        expect(reads()).toHaveLength(0);
+        expect(posts()).toHaveLength(1);
+        return;
+      }
+      expect(reads()[0]?.path).toContain("include_content=false");
+      expect(posts()).toHaveLength(2);
+      checkIdentity(posts());
+      expect(screen.getByText("完整正文")).toBeVisible();
+    }
+  );
+
   it.each([200, 502, 404])("生成成功，元数据 %i 响应体中断时按读取阶段保留或撤销资格", async (status) => {
     let first = true;
     const { button, posts, reads, client } = await page((path, init) => {

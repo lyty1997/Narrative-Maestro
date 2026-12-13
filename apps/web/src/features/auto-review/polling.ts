@@ -6,7 +6,7 @@
 
 import type { QueryClient } from "@tanstack/react-query";
 import { operationTimeRemaining } from "../../api/operation-utils.ts";
-import { isInterruptedQuery } from "../../api/query-cache.ts";
+import { isInterruptedQuery, withQueryReadTimeout } from "../../api/query-cache.ts";
 import { qk } from "../../api/query-keys.ts";
 import { subscribeSessionQueryClientRetirement } from "../../api/session-query-client.ts";
 import { observeChapterMetadata } from "../chapters/chapter-observation.ts";
@@ -102,7 +102,12 @@ export function observeAutoReview(
 
   async function read(attempt: AbortController): Promise<void> {
     try {
-      await readFreshChapterDetail(client, route, false, attempt.signal, paused ? "once" : "refresh");
+      // 跨截止补读和手工刷新都没有剩余轮询窗口，单独限时且不重开轮询。
+      if (paused)
+        await withQueryReadTimeout(attempt.signal, (signal) =>
+          readFreshChapterDetail(client, route, false, signal, "once")
+        );
+      else await readFreshChapterDetail(client, route, false, attempt.signal);
     } catch (cause) {
       if (reading !== attempt) return;
       // 其它读取方可接手同一个 query。取消后的回滚值不是结果，换请求或确定失败由缓存订阅立即收口。

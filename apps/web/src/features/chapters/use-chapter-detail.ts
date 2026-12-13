@@ -20,6 +20,7 @@ import { useCallback, useLayoutEffect, useMemo, useState, useSyncExternalStore }
 import { isTemporaryApiReadFailure } from "../../api/client.ts";
 import {
   isTimedOutRefresh,
+  QueryReadTimeoutError,
   readCommittedQuery,
   readWithQuerySignal,
   UncommittedQueryError
@@ -53,7 +54,11 @@ interface CommittedChapterRead extends ChapterReadProof {
 export class ChapterReadBehindError extends ChapterDetailContractError {}
 
 export function isTemporaryChapterReadFailure(error: unknown): boolean {
-  return error instanceof ChapterReadBehindError || isTemporaryApiReadFailure(error);
+  return (
+    error instanceof ChapterReadBehindError ||
+    error instanceof QueryReadTimeoutError ||
+    isTemporaryApiReadFailure(error)
+  );
 }
 
 // 每个 GET 只能提交一次。所有观察者共享当前 Query 的最后一次提交。
@@ -106,6 +111,12 @@ function assertCurrentRevision(client: QueryClient, chapter: Readonly<ChapterRes
 function chapterDetailOptions(client: QueryClient, chapterId: string, includeContent: boolean) {
   const key = qk.chapter(chapterId, includeContent);
   const cached = () => client.getQueryCache().find({ queryKey: key, exact: true });
+  // 审核观察期由元数据调度器独占可见性刷新。正文也要检查同章当前的元数据 Query，
+  // 但不继承它的交接权限；请求结束或条目换代后两种模式都恢复默认刷新。
+  const canAutoRefresh = () => {
+    const metadata = client.getQueryCache().find({ queryKey: qk.chapter(chapterId, false), exact: true });
+    return !metadata || allowAutomaticRefetch(metadata);
+  };
   return {
     ...createChapterDetailQueryOptions(chapterId, includeContent, async (request, context) => {
       if (isRetiredSessionQueryClient(client)) throw new DOMException("Session 已轮换", "AbortError");
@@ -129,8 +140,8 @@ function chapterDetailOptions(client: QueryClient, chapterId: string, includeCon
       return chapter;
     }),
     enabled: () => !isRetiredSessionQueryClient(client),
-    refetchOnWindowFocus: allowAutomaticRefetch,
-    refetchOnReconnect: allowAutomaticRefetch,
+    refetchOnWindowFocus: canAutoRefresh,
+    refetchOnReconnect: canAutoRefresh,
     structuralSharing(_previous: unknown, next: unknown): unknown {
       const proof = next !== null && typeof next === "object" ? pendingReads.get(next) : undefined;
       const query = cached();

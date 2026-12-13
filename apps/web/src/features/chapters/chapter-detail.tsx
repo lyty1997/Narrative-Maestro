@@ -10,9 +10,10 @@ import type { ChapterResource } from "@narrative-maestro/shared";
 import LinkModule from "next/link.js";
 import * as React from "react";
 
-import { ApiClientContractError } from "../../api/client.ts";
+import { ApiClientContractError, isTemporaryApiReadFailure } from "../../api/client.ts";
 import { presentApiError } from "../../api/errors.ts";
 import { presentChapterStatus, presentDraftStatus } from "../../api/statuses.ts";
+import { ApiResponseReadError } from "../../api/transport-errors.ts";
 import { AppState } from "../../ui/app-state.tsx";
 import { AppStateFrame } from "../../ui/app-state-frame.tsx";
 import { SessionDate } from "../auth/session-date.tsx";
@@ -32,6 +33,7 @@ export interface ChapterDetailSlotProps {
   readonly interactive: boolean;
   // 只允许原操作从新一轮读取恢复。保留的快照不能授权写入。
   readonly allowWriterRecovery?: boolean;
+  readonly onWriterReceivingChange?: (receiving: boolean) => void;
 }
 
 export type ChapterDetailSlots = Readonly<
@@ -141,26 +143,29 @@ function ChapterReadFailure({
         actions={[]}
       />
     );
-  return (
-    <AppState
-      model={{
-        kind: "error",
-        title: "章节读取失败",
-        error,
-        actions: [
-          {
-            kind: "action",
-            id: "retry-chapter-detail",
-            label: "重新读取",
-            intent: "primary",
-            onSelect: () => {
-              void retry().catch(() => undefined);
-            }
-          }
-        ]
-      }}
-    />
-  );
+  const actions = [
+    {
+      kind: "action",
+      id: "retry-chapter-detail",
+      label: "重新读取",
+      intent: "primary",
+      onSelect: () => {
+        void retry().catch(() => undefined);
+      }
+    }
+  ] as const;
+  if (error instanceof ApiResponseReadError && isTemporaryApiReadFailure(error))
+    return (
+      <AppStateFrame
+        eyebrow="章节详情"
+        title="章节读取失败"
+        description="章节信息接收中断，请重新读取。"
+        tone="warning"
+        role="alert"
+        actions={actions}
+      />
+    );
+  return <AppState model={{ kind: "error", title: "章节读取失败", error, actions }} />;
 }
 
 function ProjectChapterDetail({
@@ -172,6 +177,7 @@ function ProjectChapterDetail({
   const query = useChapterDetail(projectId, chapterId, false);
   const chapter = query.chapter ?? query.retainedChapter;
   const interaction = useSlotInteractionGuard(query.retainedChapter !== null);
+  const [writerReceiving, setWriterReceiving] = React.useState(false);
   if (query.isPending && chapter === null)
     return (
       <AppState
@@ -244,7 +250,9 @@ function ProjectChapterDetail({
         <div className={styles["summaryHeading"]}>
           <h2 id="chapter-summary-title">章节概况</h2>
           {query.retainedChapter !== null && query.fetchStatus !== "idle" ? (
-            <p role="status">正在刷新章节信息，操作暂不可用。</p>
+            <p role="status">
+              {writerReceiving ? "正在刷新章节信息，仍可停止接收。" : "正在刷新章节信息，操作暂不可用。"}
+            </p>
           ) : null}
         </div>
         <dl>
@@ -293,15 +301,15 @@ function ProjectChapterDetail({
       ) : null}
       {SLOT_LABELS.map(([name, label]) => {
         const Slot = slots?.[name];
-        // 窗口可能在 GET 内超时，也可能在临时读取失败后的退避期耗尽。
-        // Writer 只对持有待核对结果的视图放行“继续对账”，其它槽位仍整体冻结。
+        // Writer 自行隔离命令。保留期间允许随时关闭本地接收，读取停止后才允许恢复对账。
+        // 父容器的 inert 无法由子按钮解除，其它槽位仍整体冻结。
         const allowWriterRecovery =
           name === "writer" && query.retainedChapter !== null && query.fetchStatus === "idle";
         return Slot === undefined ? null : (
           <section
             className={styles["slot"]}
             aria-label={label}
-            {...(allowWriterRecovery ? {} : interaction)}
+            {...(allowWriterRecovery || (name === "writer" && writerReceiving) ? {} : interaction)}
             key={name}
           >
             <Slot
@@ -309,6 +317,7 @@ function ProjectChapterDetail({
               chapter={chapter}
               interactive={query.chapter !== null}
               allowWriterRecovery={allowWriterRecovery}
+              {...(name === "writer" ? { onWriterReceivingChange: setWriterReceiving } : {})}
             />
           </section>
         );

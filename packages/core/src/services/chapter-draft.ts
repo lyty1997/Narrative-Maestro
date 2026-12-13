@@ -50,7 +50,8 @@ export interface DraftWriteMethods {
 // 不能拿首次可见性读到的状态做门禁。并发工作流迁移可以改变 status 而不推进 draft_revision。
 async function lockEditableChapter(tx: TenantDb, chapterId: ChapterId): Promise<ChapterRecord> {
   const visible = await requireVisibleChapter(tx, chapterId);
-  await requireOwningProject(tx, visible.projectId, chapterId);
+  // 等待章节锁期间也要阻止项目软删，确保项目可见与章节可编辑在同一时刻成立。
+  await requireOwningProject(tx, visible.projectId, chapterId, "share");
   const locked = await tx.chapters.lockChapterForDraftWrite(chapterId);
   if (locked === null) {
     await requireVisibleChapter(tx, chapterId);

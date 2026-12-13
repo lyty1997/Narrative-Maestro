@@ -63,6 +63,24 @@ export class QueryReadTimeoutError extends Error {
   override readonly name = "QueryReadTimeoutError";
 }
 
+/** 单次刷新不属于轮询窗口。截止只传给这次读取，由 readWithQuerySignal 按实际请求归属回滚。 */
+export async function withQueryReadTimeout<T>(
+  owner: AbortSignal,
+  read: (signal: AbortSignal) => Promise<T>
+): Promise<T> {
+  owner.throwIfAborted();
+  const deadline = new AbortController();
+  const signal = AbortSignal.any([owner, deadline.signal]);
+  const timer = setTimeout(() => {
+    deadline.abort(new QueryReadTimeoutError("刷新等待超时"));
+  }, 30_000);
+  try {
+    return await read(signal);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** 仅在取消同步回滚时核验实际在途的读取。外部失效、接管或会话结束均不构成超时证明。 */
 export function isTimedOutRefresh(client: QueryClient, query: Pick<Query, "promise">): boolean {
   const read = query.promise && refreshOwners.get(query.promise);

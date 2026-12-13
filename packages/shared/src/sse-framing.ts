@@ -31,10 +31,16 @@ export type SseLineFramingFailure = "invalid_utf8" | "line_too_large" | "framer_
 export class SseLineFramingError extends Error {
   override readonly name = "SseLineFramingError";
   readonly reason: SseLineFramingFailure;
+  readonly incompleteAtEof: boolean;
 
-  constructor(reason: SseLineFramingFailure, message: string, options?: ErrorOptions) {
+  constructor(
+    reason: SseLineFramingFailure,
+    message: string,
+    options?: ErrorOptions & { incompleteAtEof?: boolean }
+  ) {
     super(message, options);
     this.reason = reason;
+    this.incompleteAtEof = options?.incompleteAtEof === true;
   }
 }
 
@@ -136,11 +142,18 @@ export class BoundedSseLineFramer {
   #takeLine(): SseDecodedLine {
     let byteLength = this.#length;
     let text: string;
+    let flushing = false;
     try {
-      text = this.#decoder.decode(this.#buffer.subarray(0, byteLength));
+      // 仅 EOF 尾行分两步解码。非法字节在第一步抛错，合法但缺续字节的前缀只在 flush 时抛错。
+      text = this.#decoder.decode(this.#buffer.subarray(0, byteLength), { stream: this.#finished });
+      if (this.#finished) {
+        flushing = true;
+        text += this.#decoder.decode();
+      }
     } catch (error) {
       throw new SseLineFramingError("invalid_utf8", "SSE line 包含非法或不完整 UTF-8", {
-        cause: error
+        cause: error,
+        incompleteAtEof: flushing
       });
     }
     this.#length = 0;

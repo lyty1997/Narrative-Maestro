@@ -3905,6 +3905,65 @@ describe("#27 复核补测：chapter / version 列表游标错误路径 → requ
       }
     );
 
+    it.each(["save", "discard"] as const)(
+      "%s 等锁期间项目软删且章节刚变为可编辑，不能拼接两个时点的权限",
+      async (operation) => {
+        const ctx = await seedTenant();
+        const projectId = await seedProject(ctx);
+        const { chapterId, draftRevision } = await seedChapterWithDraft(ctx, projectId, 1, "保留草稿");
+        await transitionChapter(ctx, chapterId, "BACKLOG", "DRAFTING");
+        await transitionChapter(ctx, chapterId, "DRAFTING", "REVIEWING");
+        const before = await mustReadChapter(ctx, chapterId);
+        let outcome: Promise<unknown> | undefined;
+        try {
+          await client.system.begin(async (tx) => {
+            // 原子切换可见状态。旧实现会先读到尚未软删的项目，再等到新的 USER_REVIEW 行。
+            await tx`UPDATE projects SET deleted_at=now() WHERE id=${projectId}`;
+            await tx`UPDATE chapters SET status='USER_REVIEW', revision=revision+1 WHERE id=${chapterId}`;
+            const command =
+              operation === "save"
+                ? service.saveDraft(ctx, {
+                    chapterId,
+                    draftContentTemp: "不能覆盖",
+                    draftSessionId: createUuidV7(),
+                    expectedDraftRevision: draftRevision
+                  })
+                : service.discardDraft(
+                    ctx,
+                    mkReq(),
+                    { chapterId, expectedDraftRevision: draftRevision },
+                    mkOpts("chapter.draft.discard")
+                  );
+            outcome = command.catch((error: unknown) => error);
+            await vi.waitUntil(
+              async () => {
+                const [row] = await tx`
+                  SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+                `;
+                return row !== undefined;
+              },
+              { interval: 10, timeout: 5_000 }
+            );
+          });
+        } finally {
+          await outcome;
+        }
+        expect(await mustReadChapter(ctx, chapterId)).toMatchObject({
+          status: "USER_REVIEW",
+          draftRevision,
+          draftContentTemp: before.draftContentTemp,
+          draftSessionId: before.draftSessionId,
+          draftUpdatedAt: before.draftUpdatedAt
+        });
+        expect(await chapterEventKinds(ctx, chapterId)).not.toContain("chapter.draft_discarded");
+        expect(await outcome).toMatchObject({
+          code: "chapter.not_found",
+          httpStatus: 404,
+          params: { chapter_id: chapterId }
+        });
+      }
+    );
+
     it("#204 仓储 CAS 单独拒绝旧版本，服务拒绝非丢弃 scope", async () => {
       const ctx = await seedTenant();
       const projectId = await seedProject(ctx);

@@ -95,23 +95,21 @@ function CurrentBody({
 
 export function WriterPanel(slot: ChapterDetailSlotProps): React.ReactElement | null {
   const model = useWriter(slot);
-  const { view, background, offerRule } = model;
+  const { view, background, offerRule, canRecover } = model;
   if (!offerRule && !background && view.phase === "idle") return null;
   const alert = view.phase === "failed" || view.phase === "fault" || view.phase === "rejected";
-  const disabled = !slot.interactive;
-  const canResume = view.phase === "unknown" && (slot.interactive || slot.allowWriterRecovery === true);
   const entry = offerRule ? <Entry slot={slot} generate={model.generate} /> : null;
   return (
-    <div className={styles["panel"]} inert={disabled && !canResume}>
+    <div className={styles["panel"]} inert={!slot.interactive && !canRecover && !view.receiving}>
       <div className={styles["row"]}>
         <h2>章节生成</h2>
         {view.receiving ? (
-          <button type="button" onClick={model.stop} disabled={disabled}>
+          <button type="button" onClick={model.stop}>
             停止接收
           </button>
         ) : null}
         {view.phase === "rejected" ? (
-          <button type="button" onClick={model.refresh} disabled={disabled}>
+          <button type="button" onClick={model.refresh} disabled={!canRecover}>
             重新读取章节
           </button>
         ) : null}
@@ -120,7 +118,7 @@ export function WriterPanel(slot: ChapterDetailSlotProps): React.ReactElement | 
             type="button"
             className={styles["primary"]}
             onClick={model.resumeCheck}
-            disabled={!canResume}
+            disabled={!canRecover}
           >
             继续对账
           </button>
@@ -157,11 +155,7 @@ export function WriterPanel(slot: ChapterDetailSlotProps): React.ReactElement | 
           ))}
         </ul>
       ) : null}
-      {(view.phase === "saved" || view.phase === "failed") && slot.chapter.git_ref !== null ? (
-        <CurrentBody slot={slot}>{entry}</CurrentBody>
-      ) : (
-        entry
-      )}
+      {model.showBody ? <CurrentBody slot={slot}>{entry}</CurrentBody> : entry}
     </div>
   );
 }

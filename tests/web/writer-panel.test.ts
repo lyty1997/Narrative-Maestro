@@ -226,6 +226,18 @@ describe("#244 真实章节路由挂载 Writer 面板", () => {
     );
   });
 
+  it.each([SHA, null])("硬刷新暂停章节，按持久引用 %s 恢复已保存的正文", async (gitRef) => {
+    const server = respond({ ...paused, git_ref: gitRef }, () =>
+      writerFailure("chapter.streaming_locked", 423)
+    );
+    const { requests } = await mountChapterWorkspace(server.serve);
+    expect(await screen.findByRole("button", { name: "重新生成" })).toBeEnabled();
+    expect(screen.queryByText("正式章节内容") !== null).toBe(gitRef !== null);
+    expect(screen.queryByText(/生成预览|本次生成已保存/u)).toBeNull();
+    expect(requests.filter((r) => r.path.endsWith("=true"))).toHaveLength(gitRef ? 1 : 0);
+    expect(requests.every((r) => r.init.method === "GET")).toBe(true);
+  });
+
   it("硬刷新只用元数据对账，后台生成结束后才重开合法入口", async () => {
     const server = respond(streaming, () => writerFailure("chapter.streaming_locked", 423));
     const { requests } = await mountChapterWorkspace(server.serve);
@@ -239,6 +251,7 @@ describe("#244 真实章节路由挂载 Writer 面板", () => {
     expect(screen.queryByRole("button", { name: /停止接收|生成/u })).toBeNull();
     server.set(paused);
     await screen.findByRole("button", { name: "重新生成" }, { timeout: 2500 });
+    expect(screen.getByText("正式章节内容")).toBeVisible();
     expect(requests.some((r) => r.init.method === "POST")).toBe(false);
   });
 

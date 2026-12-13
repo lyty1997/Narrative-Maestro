@@ -7,6 +7,7 @@
  */
 
 import { readFileSync } from "node:fs";
+import { focusManager, onlineManager } from "@tanstack/react-query";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { ChapterResource } from "@narrative-maestro/shared";
@@ -58,6 +59,25 @@ function setHidden(hidden: boolean): void {
   act(() => {
     document.dispatchEvent(new Event("visibilitychange"));
   });
+}
+
+async function mountSavedChapter(read: (content: boolean) => Response | Promise<Response>) {
+  let generated = false;
+  const workspace = await mountChapterWorkspace((path, init) => {
+    if (path.includes("/rules?")) return pageReply([writerRule()]);
+    if (init.method === "POST") {
+      const op = writerOperation();
+      const traceId = new Headers(init.headers).get("x-trace-id");
+      if (!traceId) throw new Error("请求缺少 traceId");
+      generated = true;
+      return writerStream(...writerSuccess({ ...op, identity: { ...op.identity, traceId } }));
+    }
+    return generated ? read(path.endsWith("=true")) : writerJson(writerChapter());
+  });
+  fireEvent.click(await screen.findByRole("button", { name: "生成章节" }));
+  await screen.findByText("渡口有一盏灯。");
+  await screen.findByText("本页会自动更新审核状态。");
+  return workspace;
 }
 
 describe("#250 真实路由只显示本章自动审核阶段", () => {
@@ -222,6 +242,45 @@ describe("#250 自动刷新与交接", () => {
     await advance(60_000);
     assertReads(requests, 25);
   });
+  it.each(["manual", "visible"] as const)("截止后的 %s 单读挂起会释放并可重试，不重启轮询", async (mode) => {
+    vi.useFakeTimers();
+    let resolve!: (response: Response) => void;
+    const pending = new Promise<Response>((done) => {
+      resolve = done;
+    });
+    let hold = false;
+    const { requests, client } = await mountChapterWorkspace(() => (hold ? pending : writerJson(queued)));
+    await advance();
+    await advance();
+    if (mode === "visible") setHidden(true);
+    await advance(300_000);
+    const before = requests.length;
+    hold = true;
+    const refresh = () => screen.getByRole("button", { name: "刷新状态" });
+    if (mode === "visible") setHidden(false);
+    else fireEvent.click(refresh());
+    try {
+      await advance();
+      expect(panel()).toHaveTextContent("正在读取审核状态");
+      const signal = requests.at(-1)?.init.signal;
+      expect(signal?.aborted).toBe(false);
+      await advance(30_000);
+      expect(signal?.aborted).toBe(true);
+      expect(client.getQueryState(qk.chapter(CHAPTER, false))?.fetchStatus).toBe("idle");
+      expect(panel()).toHaveTextContent("本次刷新未成功");
+      expect(refresh().closest("[inert]")).toBeNull();
+      hold = false;
+      fireEvent.click(refresh());
+      await advance();
+    } finally {
+      resolve(writerJson(writerReviewed()));
+    }
+    await advance(600_000);
+    expect(panel()).toHaveTextContent("本页已暂停自动刷新");
+    expect(refresh()).toBeEnabled();
+    assertReads(requests, before + 2);
+  });
+
   it("暂停后单读失败保留提示，基座重读见到最终失败后只留安全摘要", async () => {
     vi.useFakeTimers();
     const failed = writerReviewing({
@@ -307,28 +366,67 @@ describe("#250 自动刷新与交接", () => {
       expect(requests.every((r) => r.init.method === "GET")).toBe(true);
     }
   );
-  it.each([true, false])("Writer 保存后交接只显示匹配当前 Git 的已保存正文，同一版本 %s", async (sameRef) => {
-    let current = writerChapter();
-    let denied = false;
-    const { requests, client } = await mountChapterWorkspace((path, init) => {
-      if (path.includes("/rules?")) return pageReply([writerRule()]);
-      if (init.method === "POST") {
-        const op = writerOperation();
-        const traceId = new Headers(init.headers).get("x-trace-id");
-        if (!traceId) throw new Error("请求缺少 traceId");
-        current = queued;
-        return writerStream(...writerSuccess({ ...op, identity: { ...op.identity, traceId } }));
+  it.each(["focus", "reconnect", "in-flight"] as const)(
+    "隐藏超过缓存期，%s 与交接只更新元数据，保留已验证正文",
+    async (mode) => {
+      let current = queued;
+      let resolve!: (response: Response) => void;
+      const pending = new Promise<Response>((done) => {
+        resolve = done;
+      });
+      const { requests, client } = await mountSavedChapter((content) => {
+        if (!content) return writerJson(current);
+        return current === queued ? writerJson({ ...current, content_markdown: "渡口有一盏灯。" }) : pending;
+      });
+      let refetch: Promise<void> | undefined;
+      vi.useFakeTimers();
+      try {
+        setHidden(true);
+        focusManager.setFocused(false);
+        if (mode === "reconnect") onlineManager.setOnline(false);
+        await advance(16_000);
+        current = writerReviewed();
+        // 显式重读也可能恰在交接前开始。旧 GET 应回滚，不能把同一提交的已读正文变成协议错误。
+        if (mode === "in-flight") {
+          refetch = client.refetchQueries({ queryKey: qk.chapter(CHAPTER, true), exact: true });
+          await advance();
+          expect(requests.at(-1)?.path).toContain("include_content=true");
+        }
+        const before = requests.length;
+        if (mode === "reconnect") onlineManager.setOnline(true);
+        setHidden(false);
+        if (mode === "focus") focusManager.setFocused(true);
+        await advance();
+        resolve(writerJson({ ...current, content_markdown: "迟到的响应" }));
+        await advance();
+        expect(screen.getByText("待作者审核")).toBeVisible();
+        expect(screen.getByText("渡口有一盏灯。")).toBeVisible();
+        expect(screen.queryByText(/迟到的响应|发生未预期错误/u)).toBeNull();
+        if (mode === "in-flight") expect(requests[before - 1]?.init.signal?.aborted).toBe(true);
+        assertReads(requests.slice(before), 1);
+        expect(
+          readCurrentChapterDetail(client, { chapterId: CHAPTER, projectId: PROJECT }, true)
+        ).toBeUndefined();
+      } finally {
+        resolve(writerJson(queued));
+        await refetch;
+        focusManager.setFocused(undefined);
+        onlineManager.setOnline(true);
       }
-      if (!path.endsWith("=true")) return writerJson(current);
+    }
+  );
+
+  it.each([true, false])("Writer 保存后交接只显示匹配当前 Git 的已保存正文，同一版本 %s", async (sameRef) => {
+    let current = queued;
+    let denied = false;
+    const { requests, client } = await mountSavedChapter((content) => {
+      if (!content) return writerJson(current);
       if (denied) return writerFailure("chapter.not_found", 404);
       return writerJson({
         ...current,
         content_markdown: current.git_ref === queued.git_ref ? "渡口有一盏灯。" : "江上有一叶舟。"
       });
     });
-    fireEvent.click(await screen.findByRole("button", { name: "生成章节" }));
-    await screen.findByText("渡口有一盏灯。");
-    await screen.findByText("本页会自动更新审核状态。");
     setHidden(true);
     current = sameRef
       ? writerReviewed()

@@ -195,6 +195,18 @@ describe("parseSse typed framing", () => {
     expect(stream.locked).toBe(false);
   });
 
+  it("合法中文帧从字段名到最后一个换行的任意非空截断都报告未完成事件", async () => {
+    const wire = bytes(singleFrame(WRITER_EVENTS[0]));
+    for (let end = 1; end < wire.length; end++) {
+      const stream = streamFromChunks([wire.subarray(0, end)]);
+      await expect(
+        collect(parseSse(stream, WriterSseChunkSchema, { limits: WRITER_SSE_FRAMING_LIMITS })),
+        `截断在第 ${String(end)} 字节`
+      ).rejects.toMatchObject({ reason: "truncated_event" });
+      expect(stream.locked).toBe(false);
+    }
+  });
+
   it("真实单行 emitter 可承载最大有界 content-safety remediation 快照", async () => {
     const positionsPerTerm = MAX_BLOCKED_POSITIONS_SNAPSHOT / MAX_BLOCKED_TERMS_SNAPSHOT;
     const blockedTerms = Array.from({ length: MAX_BLOCKED_TERMS_SNAPSHOT }, (_, termIndex) => ({
@@ -236,6 +248,10 @@ describe("parseSse typed framing", () => {
 
   it.each([
     ["没有冒号的 field", "data {}\n\n", "malformed_framing"],
+    ["完整行缺少冒号", "da\n\n", "malformed_framing"],
+    ["非法尾部字段", "date", "malformed_framing"],
+    ["字段名未收完", "da", "truncated_event"],
+    ["缺少字段冒号", "data", "truncated_event"],
     ["data-only 契约外 field", "event: progress\n\n", "malformed_framing"],
     ["损坏 JSON", "data: {not-json}\n\n", "malformed_json"],
     ["未知 event type", singleFrame({ ...WRITER_EVENTS[2], type: "future" }), "invalid_event"],
@@ -332,16 +348,18 @@ describe("parseSse typed framing", () => {
   });
 
   it.each([
-    ["非法序列", new Uint8Array([0x64, 0x61, 0x74, 0x61, 0x3a, 0x20, 0xc3, 0x28])],
-    ["尾部不完整序列", new Uint8Array([...bytes('data: {"text":"'), 0xe4, 0xb8])]
-  ] as const)("%s UTF-8 fail loud", async (_label, input) => {
+    ["非法序列", new Uint8Array([...bytes("data: "), 0xc3, 0x28]), "invalid_utf8"],
+    ["换行前不完整序列", new Uint8Array([...bytes("data: "), 0xe4, 0xb8, 10]), "invalid_utf8"],
+    ["非法首字节", new Uint8Array([...bytes("data: "), 0xff]), "invalid_utf8"],
+    ["尾部不完整序列", new Uint8Array([...bytes('data: {"text":"'), 0xe4, 0xb8]), "truncated_event"]
+  ] as const)("%s UTF-8 fail loud", async (_label, input, reason) => {
     const stream = streamFromChunks([input]);
 
     await expect(
       collect(parseSse(stream, WriterSseChunkSchema, { limits: WRITER_SSE_FRAMING_LIMITS }))
     ).rejects.toMatchObject({
       name: "SseParserError",
-      reason: "invalid_utf8"
+      reason
     });
     expect(stream.locked).toBe(false);
   });
