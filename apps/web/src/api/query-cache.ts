@@ -18,8 +18,6 @@ import { qk } from "./query-keys.ts";
 import { queryInvalidationGeneration } from "./query-policy.ts";
 import { isRetiredSessionQueryClient } from "./session-query-client.ts";
 
-const PROPAGATE_REFETCH_ERROR = { throwOnError: true } as const;
-
 interface RefreshOwner {
   readonly owner: object;
   readonly signal: AbortSignal | undefined;
@@ -277,10 +275,17 @@ export function removeChapterDraft(queryClient: QueryClient, chapterId: string):
   queryClient.removeQueries({ queryKey: qk.chapterDraft(chapterId), exact: true });
 }
 
-export async function invalidateChapterDraft(queryClient: QueryClient, chapterId: string): Promise<void> {
-  // revert 只标 stale/refetch，不能像 discard/publish 一样提前清掉 L2 正文。
-  await queryClient.invalidateQueries(
+export async function invalidateChapterDraft(
+  queryClient: QueryClient,
+  chapterId: string,
+  signal?: AbortSignal,
+  traceId?: string
+): Promise<void> {
+  // 审核决定和回退都保留服务端草稿。让活动读取越过写入边界，非活动条目只标记失效。
+  await replaceActiveReads(
+    queryClient,
     { queryKey: qk.chapterDraft(chapterId), exact: true },
-    PROPAGATE_REFETCH_ERROR
+    signal,
+    traceId
   );
 }

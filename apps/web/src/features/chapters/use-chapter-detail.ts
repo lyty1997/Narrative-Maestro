@@ -47,6 +47,7 @@ interface ChapterReadProof {
 }
 interface CommittedChapterRead extends ChapterReadProof {
   readonly continuity: symbol;
+  superseded?: boolean;
   temporaryFailureGeneration?: number;
   timeoutGeneration?: number;
 }
@@ -124,6 +125,9 @@ function chapterDetailOptions(client: QueryClient, chapterId: string, includeCon
       const generation = query === undefined ? undefined : queryInvalidationGeneration(client, query);
       if (query === undefined || generation === undefined)
         throw new ChapterDetailContractError("章节读取缺少可验证的查询身份");
+      // 取消会恢复原数据和 success 状态。旧正文还可保留展示，命令授权必须等新读取真正提交。
+      const previous = committedReads.get(query);
+      if (previous) previous.superseded = true;
       const chapter = await fetchChapterDetail(request, context);
       context.signal.throwIfAborted();
       if (isRetiredSessionQueryClient(client) || cached() !== query)
@@ -171,11 +175,12 @@ function chapterDetailOptions(client: QueryClient, chapterId: string, includeCon
   };
 }
 
-/** 只接受仍由这一客户端、查询对象和失效代次证明的详情，拒绝刷新中的保留快照。 */
+/** 观察可以保留取消后恢复的上次结果，命令还要求它是最后一轮已提交的读取。 */
 export function readCurrentChapterDetail(
   client: QueryClient,
   route: ChapterRoute,
-  includeContent: boolean
+  includeContent: boolean,
+  purpose: "observe" | "command" = "observe"
 ): Readonly<ChapterResource> | undefined {
   assertDetailRoute(route.projectId, route.chapterId, includeContent);
   if (isRetiredSessionQueryClient(client)) return undefined;
@@ -188,6 +193,7 @@ export function readCurrentChapterDetail(
   if (
     proof?.client !== client ||
     proof.query !== query ||
+    (purpose === "command" && proof.superseded) ||
     proof.generation !== queryInvalidationGeneration(client, query) ||
     proof.chapter !== query.state.data
   )
@@ -232,7 +238,7 @@ export async function readFreshChapterDetail(
     )
   );
   signal.throwIfAborted();
-  if (readCurrentChapterDetail(client, { projectId, chapterId }, includeContent) !== chapter)
+  if (readCurrentChapterDetail(client, { projectId, chapterId }, includeContent, "command") !== chapter)
     throw new UncommittedQueryError("章节读取结果已被替换，请重新读取");
   return chapter;
 }
