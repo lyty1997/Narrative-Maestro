@@ -34,8 +34,19 @@ setInterval(()=>{},1000);
 '''.replace('DELAY',str(delay)))
  (root/'apps/web/node_modules/next/dist/bin/next').write_text('''const {spawn}=require('node:child_process');
 const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'inherit'});
-console.log('WEB_READY pid='+process.pid+' child='+child.pid);let closing=false;
-for(const s of ['SIGINT','SIGTERM']) process.on(s,()=>{console.log('WEB_SIGNAL '+s);if(closing)return;closing=true;child.kill('SIGTERM');child.on('exit',()=>{console.log('WEB_CLEANED');process.exit(0)})});
+// 整组接收 SIGTERM 时，子进程有可能先于 Web 的信号处理器退出。
+const exited=new Promise(resolve=>child.once('exit',resolve));
+let closing=false;
+for(const s of ['SIGINT','SIGTERM']) process.on(s,async()=>{
+  console.log('WEB_SIGNAL '+s);
+  if(closing)return;
+  closing=true;
+  if(child.exitCode===null && child.signalCode===null)child.kill('SIGTERM');
+  await exited;
+  console.log('WEB_CLEANED');
+  process.exit(0);
+});
+console.log('WEB_READY pid='+process.pid+' child='+child.pid);
 setInterval(()=>{},1000);
 ''')
  return root
@@ -231,13 +242,14 @@ def fatal():
   print('PASS fatal',flush=True)
  finally:cleanup(root,known)
 
-def suspend_job(mode):
+def suspend_job(mode: str) -> None:
+    kill_worker = mode in ('suspend_worker_kill', 'suspend_worker_kill_child_first')
     root = fixture(100)
     fd = None
     try:
         manager = root / 'scripts/dev-manager.mjs'
         manager.write_text(manager.read_text().replace('const heartbeatTimeoutMs = 15_000;', 'const heartbeatTimeoutMs = 2_500;'))
-        if mode == 'suspend_worker_kill':
+        if kill_worker:
             manager.write_text(manager.read_text().replace('const shutdownTimeoutMs = 50_000;', 'const shutdownTimeoutMs = 2_500;'))
         shell, fd = pty.fork()
         if shell == 0:
@@ -266,6 +278,18 @@ def suspend_job(mode):
         worker = next(r for r in scan(root) if b'--worker' in r[4])
         members = [r[0] for r in scan(root) if r[2] == worker[2] and r[0] != worker[0]]
         assert len(members) >= 4  # API watcher, API, Web and its child
+        if mode == 'suspend_worker_kill_child_first':
+            # 固定组信号的另一种顺序。Web 处理关闭前，子进程已经退出并被 Web 回收。
+            group = [row for row in scan(root) if row[2] == worker[2]]
+            web = next(row[0] for row in group if any(arg.endswith(b'/next/dist/bin/next') for arg in row[4]))
+            child = next(row[0] for row in group if row[1] == web)
+            os.kill(child, signal.SIGTERM)
+            proc_dir = pathlib.Path('/proc') / str(child)
+            deadline = time.monotonic() + 3
+            while proc_dir.exists() and time.monotonic() < deadline:
+                time.sleep(.02)
+            assert not proc_dir.exists(), 'Web 未回收先退出的子进程'
+            members.remove(child)
         def suspended(pid):
             return (pathlib.Path('/proc') / str(pid) / 'stat').read_text().rsplit(')', 1)[1].split()[0] == 'T'
         foreground_job = os.tcgetpgrp(fd)
@@ -301,7 +325,7 @@ def suspend_job(mode):
             assert all(suspended(pid) for pid in members), 'services still running after bg -> fg -> Ctrl+Z'
             assert all(suspended(pid) for pid in job_shells)
             resume_in_background()
-        if mode == 'suspend_worker_kill':
+        if kill_worker:
             # 不用 fg 帮忙恢复业务子树，监督者失效后必须由控制器独立完成清理。
             os.kill(worker[0], signal.SIGKILL)
             deadline = time.monotonic() + 8
@@ -309,6 +333,7 @@ def suspend_job(mode):
                 time.sleep(.05)
             out += drain(fd)
             assert (root / 'apps/api/API_CLEANED').is_file(), out[-1500:]
+            assert b'WEB_SIGNAL SIGTERM' in out, out[-1500:]
             assert b'WEB_CLEANED' in out and not any(r[2] == worker[2] for r in scan(root)), out[-1500:]
             os.write(fd, b"fg; printf 'RESUMED_EXIT=%s\\n' \"$?\"\n")
             read_until(fd, 'RESUMED_EXIT=1', out)
