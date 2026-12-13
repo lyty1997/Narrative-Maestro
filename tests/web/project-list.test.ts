@@ -283,6 +283,259 @@ describe("Project authoritative projection", () => {
 });
 
 describe("useProjectList", () => {
+  it("连续临时翻页失败保留已验证项目，可用原游标重试", async () => {
+    const cursors: (string | null)[] = [];
+    vi.stubGlobal("fetch", (input: string) => {
+      const cursor = new URL(input, "http://test").searchParams.get("cursor");
+      cursors.push(cursor);
+      if (cursors.length === 1) return Promise.resolve(successEnvelope([project(1)], null, "next"));
+      if (cursors.length <= 3) return Promise.resolve(errorEnvelope("system.unknown", 500));
+      return Promise.resolve(successEnvelope([project(2)], cursor, null));
+    });
+    const client = createTestQueryClient();
+    const wrapper = ({ children }: PropsWithChildren): ReactElement =>
+      createElement(QueryClientProvider, { client }, children);
+    const view = renderHook(useProjectList, { wrapper });
+    try {
+      await waitFor(() => {
+        expect(view.result.current.projects).toEqual([project(1)]);
+      });
+      for (let retry = 0; retry < 2; retry += 1) {
+        await act(() => view.result.current.loadMore());
+        expect(view.result.current.projects).toEqual([project(1)]);
+      }
+      await act(() => view.result.current.loadMore());
+      await waitFor(() => {
+        expect(view.result.current.projects).toEqual([project(1), project(2)]);
+      });
+      expect(cursors).toEqual([null, "next", "next", "next"]);
+    } finally {
+      view.unmount();
+    }
+  });
+
+  it("失效后权威重读即使内容与旧首页相同，也能恢复项目列表", async () => {
+    const reads = vi
+      .fn()
+      .mockResolvedValueOnce(successEnvelope([project(1)], null, "next"))
+      .mockResolvedValueOnce(errorEnvelope("system.unknown", 500))
+      .mockResolvedValueOnce(successEnvelope([project(1)], null, "next"));
+    vi.stubGlobal("fetch", reads);
+    const client = createTestQueryClient();
+    const wrapper = ({ children }: PropsWithChildren): ReactElement =>
+      createElement(QueryClientProvider, { client }, children);
+    const view = renderHook(useProjectList, { wrapper });
+    try {
+      await waitFor(() => {
+        expect(view.result.current.projects).toEqual([project(1)]);
+      });
+      await act(() => view.result.current.loadMore());
+      expect(view.result.current.projects).toEqual([project(1)]);
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: qk.projects(), exact: true });
+      });
+      await waitFor(() => {
+        expect(view.result.current.isSuccess).toBe(true);
+        expect(view.result.current.projects).toEqual([project(1)]);
+      });
+      expect(reads).toHaveBeenCalledTimes(3);
+    } finally {
+      view.unmount();
+    }
+  });
+
+  it("临时翻页失败后再显式失效，立即撤销原项目前缀", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValueOnce(successEnvelope([project(1)], null, "next"))
+        .mockResolvedValueOnce(errorEnvelope("system.unknown", 500))
+    );
+    const client = createTestQueryClient();
+    const wrapper = ({ children }: PropsWithChildren): ReactElement =>
+      createElement(QueryClientProvider, { client }, children);
+    const view = renderHook(useProjectList, { wrapper });
+    try {
+      await waitFor(() => {
+        expect(view.result.current.projects).toEqual([project(1)]);
+      });
+      await act(() => view.result.current.loadMore());
+      await waitFor(() => {
+        expect(view.result.current.isFetchNextPageError).toBe(true);
+      });
+      expect(view.result.current.projects).toEqual([project(1)]);
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: qk.projects(), exact: true, refetchType: "none" });
+      });
+      await waitFor(() => {
+        expect(view.result.current.projects).toEqual([]);
+      });
+    } finally {
+      view.unmount();
+    }
+  });
+
+  it("项目缓存已失效但未重读时不得作为当前列表", async () => {
+    const reads = vi
+      .fn()
+      .mockResolvedValueOnce(successEnvelope([project(1)], null, null))
+      .mockResolvedValueOnce(successEnvelope([project(2)], null, null));
+    vi.stubGlobal("fetch", reads);
+    const client = createTestQueryClient();
+    const wrapper = ({ children }: PropsWithChildren): ReactElement =>
+      createElement(QueryClientProvider, { client }, children);
+    const view = renderHook(useProjectList, { wrapper });
+    try {
+      await waitFor(() => {
+        expect(view.result.current.projects).toEqual([project(1)]);
+      });
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: qk.projects(), exact: true, refetchType: "none" });
+      });
+      await waitFor(() => {
+        expect(view.result.current.projects).toEqual([]);
+        expect(view.result.current.isSuccess).toBe(false);
+        expect(view.result.current.isError).toBe(true);
+      });
+      await act(async () => {
+        await view.result.current.refetch();
+      });
+      await waitFor(() => {
+        expect(view.result.current.projects).toEqual([project(2)]);
+      });
+    } finally {
+      view.unmount();
+    }
+  });
+
+  it.each(["发送通知内", "后续页在途"] as const)(
+    "项目翻页%s 失效时不能恢复旧前缀，重试从首页开始",
+    async (phase) => {
+      const next = deferred<Response>();
+      const reads = vi.fn().mockResolvedValueOnce(successEnvelope([project(1)], null, "old"));
+      if (phase === "后续页在途") reads.mockReturnValueOnce(next.promise);
+      reads
+        .mockResolvedValueOnce(successEnvelope([project(2)], null, "new"))
+        .mockResolvedValueOnce(successEnvelope([project(3)], "new", null));
+      vi.stubGlobal("fetch", reads);
+      const client = createTestQueryClient();
+      const key = qk.projects();
+      const wrapper = ({ children }: PropsWithChildren): ReactElement =>
+        createElement(QueryClientProvider, { client }, children);
+      const view = renderHook(useProjectList, { wrapper });
+      let invalidation: Promise<void> | undefined;
+      let stop = (): void => undefined;
+      try {
+        await waitFor(() => {
+          expect(view.result.current.projects).toEqual([project(1)]);
+        });
+        if (phase === "发送通知内") {
+          stop = client.getQueryCache().subscribe((event) => {
+            if (event.type === "updated" && event.action.type === "fetch" && invalidation === undefined)
+              invalidation = client.invalidateQueries({ queryKey: key, exact: true, refetchType: "none" });
+          });
+        }
+        let loading!: Promise<void>;
+        act(() => {
+          loading = view.result.current.loadMore();
+        });
+        if (phase === "后续页在途") {
+          await waitFor(() => {
+            expect(reads).toHaveBeenCalledTimes(2);
+          });
+          act(() => {
+            invalidation = client.invalidateQueries({ queryKey: key, exact: true, refetchType: "none" });
+          });
+        } else {
+          await waitFor(() => {
+            expect(invalidation).toBeDefined();
+          });
+        }
+        stop();
+        await act(async () => {
+          next.resolve(successEnvelope([project(4)], "old", null));
+          await invalidation;
+          await loading;
+        });
+        await waitFor(() => {
+          expect(view.result.current.projects).toEqual([]);
+        });
+        expect(view.result.current.isSuccess).toBe(false);
+        await act(() => view.result.current.loadMore());
+        await waitFor(() => {
+          expect(view.result.current.projects).toEqual([project(2), project(3)]);
+        });
+        expect(
+          reads.mock.calls.map(([url]) => new URL(String(url), "http://test").searchParams.get("cursor"))
+        ).toEqual(phase === "后续页在途" ? [null, "old", null, "new"] : [null, null, "new"]);
+      } finally {
+        stop();
+        next.resolve(successEnvelope([project(4)], "old", null));
+        view.unmount();
+      }
+    }
+  );
+
+  it.each(["在途失效并重读", "在途失效不重读", "提交前失效"] as const)(
+    "项目首页%s 不能把旧列表标为当前",
+    async (phase) => {
+      const head = deferred<Response>();
+      const read = vi
+        .fn()
+        .mockReturnValueOnce(head.promise)
+        .mockResolvedValueOnce(successEnvelope([project(2)], null, null));
+      vi.stubGlobal("fetch", read);
+      const client = createTestQueryClient();
+      const key = qk.projects();
+      const wrapper = ({ children }: PropsWithChildren): ReactElement =>
+        createElement(QueryClientProvider, { client }, children);
+      const view = renderHook(useProjectList, { wrapper });
+      try {
+        await waitFor(() => {
+          expect(read).toHaveBeenCalledTimes(1);
+        });
+        let invalidation: Promise<void> | undefined;
+        if (phase === "提交前失效") {
+          const query = client.getQueryCache().find({ queryKey: key, exact: true });
+          if (!query) throw new Error("缺少在途项目列表");
+          const commit = query.setData.bind(query);
+          vi.spyOn(query, "setData").mockImplementationOnce((data, options) => {
+            invalidation = client.invalidateQueries({ queryKey: key, exact: true, refetchType: "none" });
+            return commit(data, options);
+          });
+        } else {
+          act(() => {
+            invalidation = client.invalidateQueries({
+              queryKey: key,
+              exact: true,
+              ...(phase === "在途失效不重读" ? { refetchType: "none" as const } : {})
+            });
+          });
+        }
+        await act(async () => {
+          head.resolve(successEnvelope([project(1)], null, null));
+          await invalidation;
+        });
+        await waitFor(() => {
+          expect(view.result.current.isError).toBe(true);
+        });
+        expect(view.result.current.projects).toEqual([]);
+        expect(client.getQueryData(key)).toBeUndefined();
+        await act(async () => {
+          await view.result.current.refetch();
+        });
+        await waitFor(() => {
+          expect(view.result.current.projects).toEqual([project(2)]);
+        });
+        expect(read).toHaveBeenCalledTimes(2);
+      } finally {
+        head.resolve(successEnvelope([project(1)], null, null));
+        view.unmount();
+      }
+    }
+  );
+
   it.each(["过期", "空", "新鲜"] as const)("布局阶段翻页先等订阅判断首页是否刷新，缓存%s", async (state) => {
     const client = createTestQueryClient();
     if (state !== "空") {

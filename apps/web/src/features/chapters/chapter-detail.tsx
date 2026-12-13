@@ -23,6 +23,7 @@ const Link = LinkModule.default;
 
 export interface ChapterDetailSlotProps {
   readonly projectId: string;
+  // 槽位保留期间这是最近一次校验快照；feature 命令仍须以当前权威读取校验准入。
   readonly chapter: Readonly<ChapterResource>;
 }
 
@@ -43,6 +44,32 @@ const SLOT_LABELS = [
   ["editor", "作者编辑"]
 ] as const satisfies readonly (readonly [keyof ChapterDetailSlots, string])[];
 
+function ChapterReadFailure({
+  error,
+  retry
+}: Readonly<{ error: unknown; retry: () => Promise<unknown> }>): React.ReactElement {
+  return (
+    <AppState
+      model={{
+        kind: "error",
+        title: "章节读取失败",
+        error,
+        actions: [
+          {
+            kind: "action",
+            id: "retry-chapter-detail",
+            label: "重新读取",
+            intent: "primary",
+            onSelect: () => {
+              void retry().catch(() => undefined);
+            }
+          }
+        ]
+      }}
+    />
+  );
+}
+
 function ProjectChapterDetail({
   projectId,
   chapterId,
@@ -50,7 +77,8 @@ function ProjectChapterDetail({
 }: Readonly<{ projectId: string; chapterId: string; slots?: ChapterDetailSlots }>): React.ReactElement {
   // 基座只读取元数据；下游正文消费者必须另行使用 includeContent=true。
   const query = useChapterDetail(projectId, chapterId, false);
-  if (query.isPending)
+  const chapter = query.chapter ?? query.retainedChapter;
+  if (query.isPending && chapter === null)
     return (
       <AppState
         model={{
@@ -61,7 +89,7 @@ function ProjectChapterDetail({
         }}
       />
     );
-  if (query.isError) {
+  if (query.isError && query.retainedChapter === null) {
     const presentation = presentApiError(query.error);
     if (
       query.error instanceof ChapterProjectMismatchError ||
@@ -90,28 +118,8 @@ function ProjectChapterDetail({
           }}
         />
       );
-    return (
-      <AppState
-        model={{
-          kind: "error",
-          title: "章节读取失败",
-          error: query.error,
-          actions: [
-            {
-              kind: "action",
-              id: "retry-chapter-detail",
-              label: "重新读取",
-              intent: "primary",
-              onSelect: () => {
-                void query.refetch().catch(() => undefined);
-              }
-            }
-          ]
-        }}
-      />
-    );
+    return <ChapterReadFailure error={query.error} retry={query.refetch} />;
   }
-  const chapter = query.chapter;
   if (chapter === null) {
     return (
       <AppState
@@ -121,8 +129,18 @@ function ProjectChapterDetail({
   }
   const status = presentChapterStatus(chapter.status);
   const draft = presentDraftStatus(chapter.draft_substate);
+  // portal 的 DOM 位于 inert 区域外，但 React 事件仍沿槽位组件树传播。
+  const withholdRetainedAction = (event: React.SyntheticEvent): void => {
+    if (query.retainedChapter === null) return;
+    event.preventDefault();
+    event.stopPropagation();
+  };
   return (
-    <article className={styles["detail"]} aria-labelledby="chapter-detail-title">
+    <article
+      className={styles["detail"]}
+      aria-labelledby="chapter-detail-title"
+      aria-busy={query.isPending || (query.retainedChapter !== null && query.fetchStatus !== "idle")}
+    >
       <Link className={styles["back"]} href={workspaceModulePath(projectId, "chapters")}>
         <span aria-hidden="true">← </span>返回章节列表
       </Link>
@@ -173,10 +191,29 @@ function ProjectChapterDetail({
           </div>
         </dl>
       </section>
+      {query.retainedChapter === null ? null : query.fetchStatus !== "idle" ? (
+        <p role="status">正在刷新章节信息，操作暂不可用。</p>
+      ) : (
+        <ChapterReadFailure error={query.error} retry={query.refetch} />
+      )}
       {SLOT_LABELS.map(([name, label]) => {
         const Slot = slots?.[name];
         return Slot === undefined ? null : (
-          <section className={styles["slot"]} aria-label={label} key={name}>
+          <section
+            className={styles["slot"]}
+            aria-label={label}
+            inert={query.retainedChapter !== null}
+            onClickCapture={withholdRetainedAction}
+            onSubmitCapture={withholdRetainedAction}
+            onKeyDownCapture={withholdRetainedAction}
+            onKeyUpCapture={withholdRetainedAction}
+            onPointerDownCapture={withholdRetainedAction}
+            onPointerUpCapture={withholdRetainedAction}
+            onMouseDownCapture={withholdRetainedAction}
+            onMouseUpCapture={withholdRetainedAction}
+            onChangeCapture={withholdRetainedAction}
+            key={name}
+          >
             <Slot projectId={projectId} chapter={chapter} />
           </section>
         );

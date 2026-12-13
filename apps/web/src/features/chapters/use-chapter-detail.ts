@@ -10,6 +10,7 @@ import { UuidSchema, type ChapterResource } from "@narrative-maestro/shared";
 import { useQuery, useQueryClient, type QueryClient, type UseQueryResult } from "@tanstack/react-query";
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 
+import { isTemporaryApiReadFailure } from "../../api/client.ts";
 import { qk } from "../../api/query-keys.ts";
 import { createChapterDetailQueryOptions } from "../../api/query-options.ts";
 import { queryInvalidationGeneration } from "../../api/query-policy.ts";
@@ -32,7 +33,11 @@ const readProofs = new WeakMap<object, ChapterReadProof>();
 export type ChapterDetailQueryResult = Pick<
   RawQuery,
   "error" | "status" | "fetchStatus" | "isPending" | "isError" | "isSuccess" | "isFetching" | "refetch"
-> & { readonly chapter: Readonly<ChapterResource> | null };
+> & {
+  readonly chapter: Readonly<ChapterResource> | null;
+  // 只用于保持已有 UI 所有者挂载，读取尚未完成时不能作为动作授权。
+  readonly retainedChapter: Readonly<ChapterResource> | null;
+};
 
 export function useChapterDetail(
   projectId: string,
@@ -107,38 +112,52 @@ export function useChapterDetail(
   );
   const generation = useSyncExternalStore(subscribeCache, readGeneration, () => undefined);
   const projection = useMemo(() => {
-    if (query.data === undefined) return { chapter: null, error: null };
+    if (query.data === undefined) return { chapter: null, proofGeneration: undefined, error: null };
     try {
       const proof = readProofs.get(query.data);
-      if (proof?.client !== client || proof.query !== entry || proof.generation !== generation)
+      if (proof?.client !== client || proof.query !== entry)
         throw new ChapterDetailContractError("章节缓存缺少当前读取的有效证明");
       const chapter = validateChapterDetail(query.data, {
         chapter_id: chapterId,
         include_content: includeContent ? "true" : "false"
       });
       if (chapter.project_id.toLowerCase() !== projectId)
-        return { chapter: null, error: new ChapterProjectMismatchError("章节不属于当前项目") };
-      return { chapter, error: null };
+        return {
+          chapter: null,
+          proofGeneration: undefined,
+          error: new ChapterProjectMismatchError("章节不属于当前项目")
+        };
+      // 校验后的快照只随原始数据或身份变化；单纯代次变化不能重置下游 effect。
+      return { chapter, proofGeneration: proof.generation, error: null };
     } catch (error: unknown) {
       return {
         chapter: null,
+        proofGeneration: undefined,
         error:
           error instanceof ChapterDetailContractError
             ? error
             : new ChapterDetailContractError("章节详情不可验证")
       };
     }
-  }, [chapterId, client, entry, generation, includeContent, projectId, query.data]);
+  }, [chapterId, client, entry, includeContent, projectId, query.data]);
   const retired = isRetiredSessionQueryClient(client);
   const invalidated = client.getQueryState(key)?.isInvalidated === true;
   const awaitingAuthority = query.isSuccess && (invalidated || query.fetchStatus !== "idle");
   const waiting = awaitingAuthority && query.fetchStatus !== "idle";
   const staleError =
     awaitingAuthority && !waiting ? new ChapterDetailContractError("章节详情已失效，请重新读取") : null;
-  const error = query.error ?? projection.error ?? staleError;
-  const isError = query.isError || projection.error !== null || staleError !== null;
+  const proofError =
+    projection.chapter !== null && projection.proofGeneration !== generation
+      ? new ChapterDetailContractError("章节缓存缺少当前读取的有效证明")
+      : null;
+  const error = query.error ?? projection.error ?? proofError ?? staleError;
+  const isError = query.isError || projection.error !== null || proofError !== null || staleError !== null;
   const isSuccess =
     !retired && query.isSuccess && !awaitingAuthority && !isError && projection.chapter !== null;
+  const retainedChapter =
+    !retired && (waiting || (query.isError && isTemporaryApiReadFailure(query.error)))
+      ? projection.chapter
+      : null;
   const queryRefetch = query.refetch;
   const refetch = useCallback<RawQuery["refetch"]>(
     (refetchOptions) => {
@@ -150,6 +169,7 @@ export function useChapterDetail(
   );
   return {
     chapter: isSuccess ? projection.chapter : null,
+    retainedChapter,
     error,
     status: retired ? "pending" : isError ? "error" : waiting ? "pending" : query.status,
     fetchStatus: query.fetchStatus,

@@ -18,7 +18,11 @@ import { useCallback, useMemo } from "react";
 
 import { isTemporaryApiReadFailure } from "../../api/client.ts";
 import { qk } from "../../api/query-keys.ts";
-import { createChapterListInfiniteQueryOptions } from "../../api/query-options.ts";
+import {
+  assertCursorReadCommit,
+  createChapterListInfiniteQueryOptions,
+  CursorReadAuthorityError
+} from "../../api/query-options.ts";
 import { queryInvalidationGeneration } from "../../api/query-policy.ts";
 import { isRetiredSessionQueryClient } from "../../api/session-query-client.ts";
 import { useCursorList } from "../../api/use-cursor-list.ts";
@@ -175,6 +179,7 @@ function chapterListOptions(client: QueryClient, projectId: string) {
   return {
     ...options,
     structuralSharing(previous: unknown, next: unknown): unknown {
+      assertCursorReadCommit(next);
       if (!next || typeof next !== "object" || !("pages" in next) || !Array.isArray(next.pages)) return next;
       const last: unknown = next.pages.at(-1);
       if (!last || typeof last !== "object") return next;
@@ -237,7 +242,10 @@ export function useChapterList(projectId: string): ChapterListQueryResult {
       const { data, error } = entry.state;
       if (
         !data ||
-        (error && !(error instanceof ChapterListAuthorityError) && !isTemporaryApiReadFailure(error)) ||
+        (error &&
+          !(error instanceof ChapterListAuthorityError) &&
+          !(error instanceof CursorReadAuthorityError) &&
+          !isTemporaryApiReadFailure(error)) ||
         options.select(data) instanceof ChapterListProjectionError
       )
         return "stop";

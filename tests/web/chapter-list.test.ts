@@ -267,6 +267,94 @@ describe("Chapter authoritative projection", () => {
 });
 
 describe("useChapterList", () => {
+  it("临时翻页失败后再显式失效，立即撤销原前缀", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValueOnce(success([chapter(1)], null, "next"))
+        .mockResolvedValueOnce(failure("system.unknown", 500))
+    );
+    const client = appClient();
+    const view = renderHook(() => useChapterList(PROJECT), { wrapper: wrapperFor(client) });
+    try {
+      await waitFor(() => {
+        expect(view.result.current.chapters).toEqual([chapter(1)]);
+      });
+      await act(() => view.result.current.loadMore());
+      await waitFor(() => {
+        expect(view.result.current.isFetchNextPageError).toBe(true);
+      });
+      expect(view.result.current.chapters).toEqual([chapter(1)]);
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: qk.chapters(PROJECT), exact: true, refetchType: "none" });
+      });
+      await waitFor(() => {
+        expect(view.result.current.chapters).toEqual([]);
+      });
+    } finally {
+      view.unmount();
+    }
+  });
+
+  it.each(["在途失效并重读", "在途失效不重读", "提交前失效"] as const)(
+    "首页%s 时旧数据不能进入缓存或作为当前列表",
+    async (phase) => {
+      const held = deferred<Response>();
+      const read = vi
+        .fn()
+        .mockReturnValueOnce(held.promise)
+        .mockResolvedValueOnce(success([chapter(2)]));
+      vi.stubGlobal("fetch", read);
+      const client = appClient();
+      const key = qk.chapters(PROJECT);
+      const view = renderHook(() => useChapterList(PROJECT), { wrapper: wrapperFor(client) });
+      try {
+        await waitFor(() => {
+          expect(read).toHaveBeenCalledTimes(1);
+        });
+        let invalidation: Promise<void> | undefined;
+        if (phase === "提交前失效") {
+          const query = client.getQueryCache().find({ queryKey: key, exact: true });
+          if (!query) throw new Error("缺少在途章节列表");
+          const commit = query.setData.bind(query);
+          vi.spyOn(query, "setData").mockImplementationOnce((data, options) => {
+            invalidation = client.invalidateQueries({ queryKey: key, exact: true, refetchType: "none" });
+            return commit(data, options);
+          });
+        } else {
+          act(() => {
+            invalidation = client.invalidateQueries({
+              queryKey: key,
+              exact: true,
+              ...(phase === "在途失效不重读" ? { refetchType: "none" as const } : {})
+            });
+          });
+        }
+        await act(async () => {
+          held.resolve(success([chapter(1)]));
+          await invalidation;
+        });
+        await waitFor(() => {
+          expect(view.result.current.isError).toBe(true);
+        });
+        expect(view.result.current.chapters).toEqual([]);
+        expect(client.getQueryData(key)).toBeUndefined();
+        expect(read).toHaveBeenCalledTimes(1);
+        await act(async () => {
+          await view.result.current.refetch();
+        });
+        await waitFor(() => {
+          expect(view.result.current.chapters).toEqual([chapter(2)]);
+        });
+        expect(read).toHaveBeenCalledTimes(2);
+      } finally {
+        held.resolve(success([chapter(1)]));
+        view.unmount();
+      }
+    }
+  );
+
   it("并发翻页只请求一次，并将 cursor 放在 pageParam 而非 key", async () => {
     const pending = deferred<Response>();
     const fetchMock = vi

@@ -15,11 +15,19 @@ import {
   type Query,
   type QueryKey
 } from "@tanstack/react-query";
-import { useInsertionEffect, useLayoutEffect, useMemo, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useInsertionEffect,
+  useLayoutEffect,
+  useMemo,
+  useState,
+  useSyncExternalStore
+} from "react";
 
 import { waitForOperation } from "./operation-utils.ts";
 import { queuedQueryRequests, registerBeforeQueryCreation } from "./queued-query-requests.ts";
 import type { CursorPage } from "./query-options.ts";
+import { queryInvalidationGeneration, subscribeQueryInvalidations } from "./query-policy.ts";
 import { isRetiredSessionQueryClient } from "./session-query-client.ts";
 
 type PageAccess = "next" | "refresh" | "stop";
@@ -35,6 +43,15 @@ export function useCursorList<Page extends CursorPage, Rows, Key extends QueryKe
   refetch: CursorObserverResult<Rows>["refetch"];
 } {
   const client = useQueryClient();
+  const subscribeInvalidations = useCallback(
+    (listener: () => void) => subscribeQueryInvalidations(client, listener),
+    [client]
+  );
+  const readInvalidationGeneration = useCallback(() => {
+    const entry = client.getQueryCache().find({ queryKey: options.queryKey, exact: true });
+    return entry === undefined ? undefined : queryInvalidationGeneration(client, entry);
+  }, [client, options.queryKey]);
+  useSyncExternalStore(subscribeInvalidations, readInvalidationGeneration, () => undefined);
   const [layoutGeneration, setLayoutGeneration] = useState(0);
   useLayoutEffect(() => {
     // 同次提交内 StrictMode 会立即重放布局。真正隐藏后再显示时才换命令引用。

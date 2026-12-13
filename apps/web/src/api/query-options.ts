@@ -8,7 +8,10 @@ import { createUuidV7 } from "@narrative-maestro/shared";
 import {
   infiniteQueryOptions,
   queryOptions,
+  replaceEqualDeep,
   type InfiniteData,
+  type Query,
+  type QueryClient,
   type QueryKey,
   type UseInfiniteQueryOptions,
   type UseQueryOptions
@@ -26,6 +29,8 @@ import {
   type RuleQueryFilters
 } from "./query-keys.ts";
 import { readProjectWithReconciliation } from "./project-reconciliation.ts";
+import { queryInvalidationGeneration } from "./query-policy.ts";
+import { isRetiredSessionQueryClient } from "./session-query-client.ts";
 
 export const PROJECT_LIST_PAGE_SIZE = 20 as const;
 export const RULE_LIST_PAGE_SIZE = 20 as const;
@@ -45,6 +50,65 @@ export class QueryInputContractError extends Error {
 
 export interface CursorPage {
   readonly next_cursor: string | null;
+}
+
+export class CursorReadAuthorityError extends Error {
+  override readonly name = "CursorReadAuthorityError";
+}
+
+interface CursorReadProof {
+  readonly client: QueryClient;
+  readonly query: Query;
+  readonly generation: number;
+}
+
+// 不同 observer 可以替换 query options；页的读取证明必须随页共享，不能归某个 render 所有。
+const cursorReadProofs = new WeakMap<object, CursorReadProof>();
+
+function assertCursorReadProof(proof: CursorReadProof): void {
+  if (
+    isRetiredSessionQueryClient(proof.client) ||
+    proof.client.getQueryCache().get(proof.query.queryHash) !== proof.query ||
+    queryInvalidationGeneration(proof.client, proof.query) !== proof.generation
+  )
+    throw new CursorReadAuthorityError("列表读取期间已失效，请重新读取");
+}
+
+function createCursorReadFence() {
+  const reads = new WeakMap<AbortSignal, CursorReadProof>();
+  return async <TPage extends CursorPage>(
+    client: QueryClient,
+    key: QueryKey,
+    signal: AbortSignal,
+    fetchPage: () => Promise<TPage>
+  ): Promise<TPage> => {
+    let proof = reads.get(signal);
+    if (proof === undefined) {
+      const query = client.getQueryCache().find({ queryKey: key, exact: true });
+      const generation = query && queryInvalidationGeneration(client, query);
+      if (query === undefined || generation === undefined)
+        throw new CursorReadAuthorityError("列表读取缺少可验证的查询身份");
+      proof = { client, query, generation };
+      reads.set(signal, proof);
+    }
+    assertCursorReadProof(proof);
+    const page = await fetchPage();
+    signal.throwIfAborted();
+    assertCursorReadProof(proof);
+    cursorReadProofs.set(page, proof);
+    return page;
+  };
+}
+
+/** Query 在 queryFn 后才提交；同一检查还必须覆盖这两步之间的同步失效。 */
+export function assertCursorReadCommit(next: unknown): void {
+  if (!next || typeof next !== "object" || !("pages" in next) || !Array.isArray(next.pages)) return;
+  const last: unknown = next.pages.at(-1);
+  if (!last || typeof last !== "object") return;
+  const proof = cursorReadProofs.get(last);
+  if (proof === undefined) return;
+  cursorReadProofs.delete(last);
+  assertCursorReadProof(proof);
 }
 
 export interface QueryOperationContext {
@@ -278,6 +342,7 @@ export function createProjectListInfiniteQueryOptions<TPage extends CursorPage>(
   createTraceId: QueryTraceIdFactory = createUuidV7
 ): CursorInfiniteQueryOptions<TPage, ProjectListQueryKey> {
   const operationContext = createQueryOperationContextOwner(createTraceId);
+  const read = createCursorReadFence();
   return infiniteQueryOptions<
     TPage,
     Error,
@@ -288,7 +353,13 @@ export function createProjectListInfiniteQueryOptions<TPage extends CursorPage>(
     queryKey: qk.projects(),
     initialPageParam: null as string | null,
     queryFn: (context) =>
-      fetchPage(projectListPageRequestFromContext(context), operationContext(context.signal)),
+      read(context.client, context.queryKey, context.signal, () =>
+        fetchPage(projectListPageRequestFromContext(context), operationContext(context.signal))
+      ),
+    structuralSharing: (previous, next) => {
+      assertCursorReadCommit(next);
+      return replaceEqualDeep(previous, next);
+    },
     getNextPageParam: (lastPage) => lastPage.next_cursor
   });
 }
@@ -333,6 +404,7 @@ export function createRuleListInfiniteQueryOptions<TPage extends CursorPage>(
   createTraceId: QueryTraceIdFactory = createUuidV7
 ): CursorInfiniteQueryOptions<TPage, RuleListQueryKey> {
   const operationContext = createQueryOperationContextOwner(createTraceId);
+  const read = createCursorReadFence();
   return infiniteQueryOptions<
     TPage,
     Error,
@@ -344,7 +416,13 @@ export function createRuleListInfiniteQueryOptions<TPage extends CursorPage>(
     initialPageParam: null as string | null,
     // filters 只能来自 context.queryKey；fetcher 不会再收到一份可能漂移的闭包输入。
     queryFn: (context) =>
-      fetchPage(ruleListPageRequestFromContext(context), operationContext(context.signal)),
+      read(context.client, context.queryKey, context.signal, () =>
+        fetchPage(ruleListPageRequestFromContext(context), operationContext(context.signal))
+      ),
+    structuralSharing: (_previous, next) => {
+      assertCursorReadCommit(next);
+      return next;
+    },
     getNextPageParam: (lastPage) => lastPage.next_cursor
   });
 }
@@ -355,6 +433,7 @@ export function createChapterListInfiniteQueryOptions<TPage extends CursorPage>(
   createTraceId: QueryTraceIdFactory = createUuidV7
 ): CursorInfiniteQueryOptions<TPage, ChapterListQueryKey> {
   const operationContext = createQueryOperationContextOwner(createTraceId);
+  const read = createCursorReadFence();
   return infiniteQueryOptions<
     TPage,
     Error,
@@ -365,7 +444,13 @@ export function createChapterListInfiniteQueryOptions<TPage extends CursorPage>(
     queryKey: qk.chapters(projectId),
     initialPageParam: null as string | null,
     queryFn: (context) =>
-      fetchPage(chapterListPageRequestFromContext(context), operationContext(context.signal)),
+      read(context.client, context.queryKey, context.signal, () =>
+        fetchPage(chapterListPageRequestFromContext(context), operationContext(context.signal))
+      ),
+    structuralSharing: (previous, next) => {
+      assertCursorReadCommit(next);
+      return replaceEqualDeep(previous, next);
+    },
     getNextPageParam: (lastPage) => lastPage.next_cursor
   });
 }

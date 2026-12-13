@@ -20,7 +20,11 @@ import { canonicalizeRuleListFilters, qk, type RuleQueryFilters } from "../../ap
 import { readCommittedQuery, readWithQuerySignal } from "../../api/query-cache.ts";
 import { isTemporaryApiReadFailure, ApiClientContractError, ApiError } from "../../api/client.ts";
 import { CursorPageContractError } from "../../api/cursor-page.ts";
-import { createRuleListInfiniteQueryOptions } from "../../api/query-options.ts";
+import {
+  assertCursorReadCommit,
+  createRuleListInfiniteQueryOptions,
+  CursorReadAuthorityError
+} from "../../api/query-options.ts";
 import { queryInvalidationGeneration } from "../../api/query-policy.ts";
 import { isRetiredSessionQueryClient } from "../../api/session-query-client.ts";
 import { useCursorList } from "../../api/use-cursor-list.ts";
@@ -41,6 +45,7 @@ export function isInvalidRuleListAuthority(error: unknown): boolean {
         error.errorCode === "request.invalid_cursor")) ||
     (error instanceof ApiClientContractError && !isTemporaryApiReadFailure(error)) ||
     error instanceof CursorPageContractError ||
+    error instanceof CursorReadAuthorityError ||
     error instanceof RuleListIdentityError ||
     error instanceof RuleListProjectionError
   );
@@ -185,6 +190,7 @@ function ruleListOptions(client: QueryClient, scope: Readonly<RuleListScope>) {
     // Query 在 queryFn 兑现之后才提交。这里是 setData 发布 success、清除失效标记前的同步校验点。
     // 保持原有的不做结构共享策略，行投影、整链重读和手工写入没有待接续页，直接返回。
     structuralSharing(previous: unknown, next: unknown): unknown {
+      assertCursorReadCommit(next);
       if (!next || typeof next !== "object" || !("pages" in next) || !Array.isArray(next.pages)) return next;
       const last: unknown = next.pages.at(-1);
       if (!last || typeof last !== "object") return next;
@@ -281,10 +287,11 @@ export function useRuleList(projectId: string, filters: RuleQueryFilters = {}): 
       const { data, error } = query.state;
       if (
         !data ||
-        isInvalidRuleListAuthority(error) ||
+        (isInvalidRuleListAuthority(error) && !(error instanceof CursorReadAuthorityError)) ||
         options.select(data) instanceof RuleListProjectionError
       )
         return "stop";
+      if (error instanceof CursorReadAuthorityError) return "refresh";
       if (!hasVerifiedRulePages(client, query)) return "refresh";
       // TanStack 在 fetch 通知之前就固定了旧页，通知内也可能同步替换缓存。
       pagePrefixes.set(data, { query, data, generation: queryInvalidationGeneration(client, query) });
@@ -305,23 +312,33 @@ export function useRuleList(projectId: string, filters: RuleQueryFilters = {}): 
   }, [client, options, current]);
   const projection = query.data;
   const damaged = projection instanceof RuleListProjectionError;
-  const error = query.error ?? (damaged ? projection : null);
+  const entry = client
+    .getQueryCache()
+    .find<RuleListPage, Error, RulePages>({ queryKey: options.queryKey, exact: true });
+  const verified = entry !== undefined && hasVerifiedRulePages(client, entry);
+  const unverified = query.isSuccess && !damaged && !verified;
+  const waiting = unverified && entry !== undefined && entry.state.fetchStatus !== "idle";
+  const error =
+    query.error ??
+    (damaged ? projection : null) ??
+    (unverified && !waiting ? new CursorReadAuthorityError("规则列表已失效，请刷新") : null);
   const invalidAuthority = isInvalidRuleListAuthority(error);
+  const usable = !damaged && verified && !invalidAuthority;
 
   return {
-    rules: damaged || invalidAuthority ? EMPTY_RULES : (projection ?? EMPTY_RULES),
+    rules: usable ? (projection ?? EMPTY_RULES) : EMPTY_RULES,
     readCurrentRules,
     error,
-    status: damaged ? "error" : query.status,
+    status: damaged || (unverified && !waiting) ? "error" : waiting ? "pending" : query.status,
     fetchStatus: query.fetchStatus,
-    isPending: query.isPending,
-    isError: query.isError || damaged,
-    isSuccess: query.isSuccess && !damaged,
+    isPending: query.isPending || waiting,
+    isError: query.isError || damaged || (unverified && !waiting),
+    isSuccess: query.isSuccess && !damaged && verified,
     isFetching: query.isFetching,
     isRefetching: query.isRefetching,
     isFetchingNextPage: query.isFetchingNextPage,
     isFetchNextPageError: query.isFetchNextPageError,
-    hasNextPage: !damaged && !invalidAuthority && query.hasNextPage,
+    hasNextPage: usable && query.hasNextPage,
     refetch,
     loadMore
   };
