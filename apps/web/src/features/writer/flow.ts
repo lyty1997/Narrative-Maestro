@@ -12,11 +12,25 @@ import {
 import type { QueryClient } from "@tanstack/react-query";
 import { ApiError } from "../../api/client.ts";
 import { formatErrorMessage, presentApiError } from "../../api/errors.ts";
-import { subscribeSessionQueryClientRetirement } from "../../api/session-query-client.ts";
-import { readFreshChapterDetail, type ChapterRoute } from "../chapters/use-chapter-detail.ts";
-import { readFreshRuleChapter } from "../rules/use-rule-list.ts";
+import { WriteDispatch } from "../../api/operation-utils.ts";
+import { qk } from "../../api/query-keys.ts";
+import {
+  isRetiredSessionQueryClient,
+  subscribeSessionQueryClientRetirement
+} from "../../api/session-query-client.ts";
+import {
+  readCurrentChapterDetail,
+  readFreshChapterDetail,
+  type ChapterRoute
+} from "../chapters/use-chapter-detail.ts";
+import { readCurrentRuleList, readFreshRuleChapter } from "../rules/use-rule-list.ts";
 import { deriveWriterAction, type WriterOperation } from "./action.ts";
-import { WriterAttemptController, type WriterAttemptUpdate, type WriterTerminal } from "./attempt.ts";
+import {
+  WriterAttemptController,
+  WriterNotSentError,
+  type WriterAttemptUpdate,
+  type WriterTerminal
+} from "./attempt.ts";
 import { materializeWriterPreviewSegments } from "./preview-segments.ts";
 import { WriterReconciler, type WriterRecoveryProgress, type WriterRecoveryResult } from "./reconcile.ts";
 import { settleWriter, WriterSettlementError } from "./settlement.ts";
@@ -75,6 +89,23 @@ function displayUsage(state: WriterAttemptUpdate["state"]): readonly string[] {
   );
 }
 
+/** 正文观察者可能比元数据更早看见一次发布。已知旧的元数据不能授权首次出站。 */
+export function readWriterChapter(
+  client: QueryClient,
+  route: ChapterRoute
+): ReturnType<typeof readCurrentChapterDetail> {
+  const chapter = readCurrentChapterDetail(client, route, false);
+  if (!chapter) return undefined;
+  const body = readCurrentChapterDetail(client, route, true);
+  if (
+    body &&
+    (body.revision > chapter.revision ||
+      (body.revision === chapter.revision && body.git_ref !== chapter.git_ref))
+  )
+    return undefined;
+  return chapter;
+}
+
 /** 一个挂载周期只持有当前操作。React 只接收显示模型，流、重试身份和部分片段不进入持久存储。 */
 export class WriterFlow {
   readonly #owner = new AbortController();
@@ -82,6 +113,7 @@ export class WriterFlow {
   readonly #stopSession: () => void;
   #recovery: WriterReconciler | undefined;
   #terminal: WriterTerminal | undefined;
+  #dispatch: WriteDispatch | undefined;
   #state = IDLE_WRITER;
   #running = false;
   #batch: ReturnType<typeof setTimeout> | undefined;
@@ -103,11 +135,18 @@ export class WriterFlow {
   }
 
   #release(): void {
+    if (this.#owner.signal.aborted) return;
     this.#owner.abort();
     this.#clearBatch();
     this.#attempt.dispose();
     this.#recovery?.dispose();
     this.#terminal = undefined;
+    if (this.#dispatch?.mayHaveWritten && !isRetiredSessionQueryClient(this.client)) {
+      // 先让旧读取同步回滚，再撤销两种详情。离开页面不启动请求，重进时必须重新取得元数据。
+      const queryKey = qk.chapterRoot(this.route.chapterId);
+      void this.client.cancelQueries({ queryKey });
+      void this.client.invalidateQueries({ queryKey, refetchType: "none" });
+    }
   }
 
   #clearBatch(): void {
@@ -163,6 +202,14 @@ export class WriterFlow {
     void work()
       .catch((error: unknown) => {
         if (this.#owner.signal.aborted) return;
+        if (error instanceof WriterNotSentError) {
+          this.#dispatch = undefined;
+          this.#show(
+            "idle",
+            error.cause instanceof ApiError ? presentApiError(error.cause).message : error.message
+          );
+          return;
+        }
         if (error instanceof ApiError) {
           const safe = presentApiError(error);
           this.#show(
@@ -186,14 +233,36 @@ export class WriterFlow {
     this.#recovery?.dispose();
     this.#recovery = undefined;
     this.#terminal = undefined;
+    this.#dispatch = undefined;
     this.#state = IDLE_WRITER;
+  }
+
+  // 首次握手的 CSRF 等待期间，章节和规则可能已换代。只复核冻结的断言，不生成替代请求。
+  #isCurrent(operation: WriterOperation): boolean {
+    const chapter = readWriterChapter(this.client, this.route);
+    if (chapter?.revision !== operation.body.chapter_revision) return false;
+    const rules = readCurrentRuleList(this.client, {
+      projectId: this.route.projectId,
+      chapterNumber: chapter.chapter_number,
+      volumeId: chapter.volume_id.toLowerCase()
+    });
+    const entry = deriveWriterAction({ ...this.route, chapter, rules, interactive: true });
+    return (
+      entry.kind === "ready" &&
+      entry.basis.ruleId === operation.body.rule_id &&
+      entry.basis.ruleRevision === operation.body.rule_revision
+    );
   }
 
   generate(operation: WriterOperation): void {
     if (!canStartWriter(this.#state)) return;
     this.#run(async () => {
       this.#begin();
-      const result = await this.#attempt.run(operation, this.#observe);
+      this.#dispatch = new WriteDispatch();
+      const result = await this.#attempt.run(operation, this.#observe, {
+        dispatch: this.#dispatch,
+        isCurrent: () => this.#isCurrent(operation)
+      });
       if (this.#owner.signal.aborted || result.kind === "detached") return;
       if (result.kind === "terminal") return this.#settle(result);
       this.#recovery = new WriterReconciler(this.client, result, this.#progress);
@@ -236,6 +305,7 @@ export class WriterFlow {
     });
   }
 
+  /** 已有终态只能重读。未知结果必须先等本轮元数据提交，才可判断是否重放原请求。 */
   continue(): void {
     if (this.#state.phase !== "unknown") return;
     this.#run(async () => {
@@ -253,7 +323,9 @@ export class WriterFlow {
   async #finish(result: WriterRecoveryResult): Promise<void> {
     if (this.#owner.signal.aborted || result.kind === "detached") return;
     if (result.kind === "outcome_unknown") {
-      this.#show("unknown", "暂时无法确认生成结果。可继续核对同一任务。");
+      const message =
+        result.cause instanceof ApiError ? presentApiError(result.cause).message : "暂时无法确认生成结果。";
+      this.#show("unknown", message + "可继续核对同一任务。");
       return;
     }
     if (result.kind === "terminal") return this.#settle(result);
@@ -272,8 +344,9 @@ export class WriterFlow {
       return;
     }
     this.#terminal = undefined;
+    this.#dispatch = undefined;
     if (result.kind === "failed") this.#show("failed", streamMessage(result.errorCode));
-    else this.#show("saved", "本次生成已保存。下方显示当前正式版本。");
+    else this.#show("saved", "本次生成已保存。");
   }
 }
 

@@ -30,6 +30,8 @@ export interface ChapterDetailSlotProps {
   readonly chapter: Readonly<ChapterResource>;
   // Portal 的实际容器需同步 inert，编辑器和非 DOM 命令也依此暂停交互。
   readonly interactive: boolean;
+  // 只允许原操作从新一轮读取恢复。保留的快照不能授权写入。
+  readonly allowWriterRecovery?: boolean;
 }
 
 export type ChapterDetailSlots = Readonly<
@@ -283,13 +285,31 @@ function ProjectChapterDetail({
         </dl>
       </section>
       {query.retainedChapter !== null && query.fetchStatus === "idle" ? (
-        <ChapterReadFailure error={query.error} retry={query.refetch} />
+        query.refreshTimedOut ? (
+          <p role="status">章节信息刷新超时，当前显示的是上次读取的版本。</p>
+        ) : (
+          <ChapterReadFailure error={query.error} retry={query.refetch} />
+        )
       ) : null}
       {SLOT_LABELS.map(([name, label]) => {
         const Slot = slots?.[name];
+        // 窗口可能在 GET 内超时，也可能在临时读取失败后的退避期耗尽。
+        // Writer 只对持有待核对结果的视图放行“继续对账”，其它槽位仍整体冻结。
+        const allowWriterRecovery =
+          name === "writer" && query.retainedChapter !== null && query.fetchStatus === "idle";
         return Slot === undefined ? null : (
-          <section className={styles["slot"]} aria-label={label} {...interaction} key={name}>
-            <Slot projectId={projectId} chapter={chapter} interactive={query.chapter !== null} />
+          <section
+            className={styles["slot"]}
+            aria-label={label}
+            {...(allowWriterRecovery ? {} : interaction)}
+            key={name}
+          >
+            <Slot
+              projectId={projectId}
+              chapter={chapter}
+              interactive={query.chapter !== null}
+              allowWriterRecovery={allowWriterRecovery}
+            />
           </section>
         );
       })}

@@ -122,6 +122,9 @@ describe("#243 Writer 结算", () => {
       expect(requests.map((r) => [r.path, r.init.method])).toEqual([
         [`/api/v1/chapters/${CHAPTER}?include_content=true`, "GET"]
       ]);
+      expect(new Headers(requests[0]?.init.headers).get("x-trace-id")).toBe(
+        result.operation.identity.traceId
+      );
       expect(invalidated).toHaveBeenCalledWith({ queryKey: qk.chapterRoot(CHAPTER) });
       for (const key of [metadata, list, versions])
         expect(client.getQueryState(key)?.isInvalidated).toBe(true);
@@ -169,6 +172,9 @@ describe("#243 Writer 结算", () => {
       expect(requests.map((r) => [r.path, r.init.method])).toEqual([
         [`/api/v1/chapters/${CHAPTER}?include_content=false`, "GET"]
       ]);
+      expect(new Headers(requests[0]?.init.headers).get("x-trace-id")).toBe(
+        result.operation.identity.traceId
+      );
       expect(client.getQueryData(metadata)).toEqual(meta);
       expect(client.getQueryData(detail)).toBe(base);
       expect(client.getQueryState(list)?.isInvalidated).toBe(true);
@@ -183,6 +189,7 @@ describe("#243 Writer 结算", () => {
   it.each([
     writerReviewing(),
     writerReviewed(),
+    writerReviewed({ revision: 7, git_ref: "b".repeat(40) }),
     writerReviewed({ status: "APPROVED", revision: 7 }),
     writerReviewed({ status: "BLOCKED", revision: 7 }),
     writerReviewed({ status: "REVISING", revision: 8, git_ref: "b".repeat(40) }),
@@ -467,6 +474,8 @@ describe("#243 Writer 结算", () => {
             value: { kind: "durable", chapter: { revision: 5 } }
           });
           expect(client.getQueryData(metadata)).toEqual(writerReviewing());
+          for (const { init } of requests)
+            expect(new Headers(init.headers).get("x-trace-id")).toBe(input.operation.identity.traceId);
           if (mode === "matching") expect(requests).toHaveLength(2);
         }
         expect(vi.getTimerCount()).toBe(0);

@@ -149,6 +149,36 @@ export type RuleListQueryResult = CursorListResult<RuleRows> & {
   readonly readCurrentRules: () => readonly Readonly<RuleResource>[] | undefined;
 };
 
+function selectRules(data: RulePages, scope: Readonly<RuleListScope>): RuleRows | RuleListProjectionError {
+  try {
+    return projectAuthoritativeRules(data, scope);
+  } catch (error: unknown) {
+    if (error instanceof RuleListProjectionError) return error;
+    throw error;
+  }
+}
+
+/** 规则选择器随生成按钮卸载，发送前仍须核对同一会话中已提交的精确筛选。 */
+export function readCurrentRuleList(
+  client: QueryClient,
+  scope: Readonly<RuleListScope>
+): RuleRows | undefined {
+  const queryKey = qk.rules(scope.projectId, {
+    chapter_number: scope.chapterNumber,
+    volume_id: scope.volumeId
+  });
+  const query = client.getQueryCache().find<RuleListPage, Error, RulePages>({ queryKey, exact: true });
+  if (
+    !query?.state.data ||
+    query.state.fetchStatus !== "idle" ||
+    isInvalidRuleListAuthority(query.state.error) ||
+    !hasVerifiedCursorPages(client, query)
+  )
+    return undefined;
+  const rows = selectRules(query.state.data, scope);
+  return rows instanceof RuleListProjectionError ? undefined : rows;
+}
+
 export function useRuleList(projectId: string, filters: RuleQueryFilters = {}): RuleListQueryResult {
   const client = useQueryClient();
   const canonical = canonicalizeRuleListFilters(filters);
@@ -168,14 +198,7 @@ export function useRuleList(projectId: string, filters: RuleQueryFilters = {}): 
     () => ({
       ...ruleListOptions(client, scope),
       enabled: () => !isRetiredSessionQueryClient(client),
-      select(data: RulePages): RuleRows | RuleListProjectionError {
-        try {
-          return projectAuthoritativeRules(data, scope);
-        } catch (error: unknown) {
-          if (error instanceof RuleListProjectionError) return error;
-          throw error;
-        }
-      }
+      select: (data: RulePages) => selectRules(data, scope)
     }),
     [client, scope]
   );
@@ -198,21 +221,10 @@ export function useRuleList(projectId: string, filters: RuleQueryFilters = {}): 
     pageAccess,
     () => new CursorReadAuthorityError("规则列表已失效，请刷新")
   );
-  const readCurrentRules = useCallback((): RuleRows | undefined => {
-    if (!current()) return undefined;
-    const query = client
-      .getQueryCache()
-      .find<RuleListPage, Error, RulePages>({ queryKey: options.queryKey, exact: true });
-    if (
-      !query?.state.data ||
-      query.state.fetchStatus !== "idle" ||
-      isInvalidRuleListAuthority(query.state.error) ||
-      !hasVerifiedCursorPages(client, query)
-    )
-      return undefined;
-    const rows = options.select(query.state.data);
-    return rows instanceof RuleListProjectionError ? undefined : rows;
-  }, [client, options, current]);
+  const readCurrentRules = useCallback(
+    () => (current() ? readCurrentRuleList(client, scope) : undefined),
+    [client, scope, current]
+  );
   return { ...result, rules: rows ?? EMPTY_RULES, readCurrentRules };
 }
 

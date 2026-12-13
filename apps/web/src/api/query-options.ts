@@ -18,6 +18,7 @@ import {
 
 import { trackChapterProjectRead } from "./chapter-project.ts";
 import { isTemporaryApiReadFailure } from "./client.ts";
+import { queryReadTrace } from "./query-cache.ts";
 import {
   canonicalizeRuleListFilters,
   qk,
@@ -262,11 +263,11 @@ const contextBySignal = new WeakMap<AbortSignal, QueryOperationContext>();
 
 export function createQueryOperationContextOwner(
   createTraceId: QueryTraceIdFactory = createUuidV7
-): (signal: AbortSignal) => QueryOperationContext {
-  return (signal) => {
+): (signal: AbortSignal, traceId?: string) => QueryOperationContext {
+  return (signal, traceId) => {
     let context = contextBySignal.get(signal);
     if (context === undefined) {
-      context = Object.freeze({ signal, traceId: createTraceId() });
+      context = Object.freeze({ signal, traceId: traceId ?? createTraceId() });
       contextBySignal.set(signal, context);
     }
     return context;
@@ -524,7 +525,10 @@ export function createChapterListInfiniteQueryOptions<TPage extends CursorPage>(
     initialPageParam: null as string | null,
     queryFn: (context) =>
       readCursorPage(context, () =>
-        fetchPage(chapterListPageRequestFromContext(context), operationContext(context.signal))
+        fetchPage(
+          chapterListPageRequestFromContext(context),
+          operationContext(context.signal, queryReadTrace(context.client, context.queryKey))
+        )
       ),
     structuralSharing: commitCursorRead,
     getNextPageParam: (lastPage) => lastPage.next_cursor
@@ -542,6 +546,9 @@ export function createChapterDetailQueryOptions<TData>(
     queryKey: qk.chapter(chapterId, includeContent),
     // ID 和内容模式仅来自完整 key，不能从当前视图闭包重建请求。
     queryFn: (context) =>
-      fetchResource(chapterDetailRequestFromQueryKey(context.queryKey), operationContext(context.signal))
+      fetchResource(
+        chapterDetailRequestFromQueryKey(context.queryKey),
+        operationContext(context.signal, queryReadTrace(context.client, context.queryKey))
+      )
   });
 }

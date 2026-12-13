@@ -7,11 +7,40 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { presentApiError } from "../../api/errors.ts";
+import { qk } from "../../api/query-keys.ts";
 import type { ChapterDetailSlotProps } from "../chapters/chapter-detail.tsx";
-import { readCurrentChapterDetail } from "../chapters/use-chapter-detail.ts";
+import {
+  ChapterReadBehindError,
+  readCurrentChapterDetail,
+  useChapterDetail
+} from "../chapters/use-chapter-detail.ts";
 import { useExactRule } from "../rules/use-rule-list.ts";
 import { deriveWriterAction, prepareWriterOperation, type WriterOperation } from "./action.ts";
-import { canStartWriter, IDLE_WRITER, WriterFlow, type WriterView } from "./flow.ts";
+import { canStartWriter, IDLE_WRITER, readWriterChapter, WriterFlow, type WriterView } from "./flow.ts";
+
+export function useWriterBody({
+  projectId,
+  chapter,
+  interactive
+}: ChapterDetailSlotProps): Pick<
+  ReturnType<typeof useChapterDetail>,
+  "isPending" | "error" | "publishedVersion"
+> & { readonly retry: () => void; readonly ahead: boolean } {
+  const client = useQueryClient();
+  const chapterId = chapter.id.toLowerCase();
+  const current = useChapterDetail(projectId, chapterId, true);
+  return {
+    ...current,
+    ahead: current.chapter !== null && current.chapter.revision > chapter.revision,
+    retry: () => {
+      if (!interactive) return;
+      // 两个模式可因焦点、审核交接而单独刷新。版本矛盾时无法只凭一侧断定应保留哪个提交。
+      if (current.publishedVersion || current.error instanceof ChapterReadBehindError)
+        void client.refetchQueries({ queryKey: qk.chapterRoot(chapterId), type: "active" });
+      else void current.refetch();
+    }
+  };
+}
 
 interface WriterPanelModel {
   readonly view: WriterView;
@@ -23,7 +52,12 @@ interface WriterPanelModel {
   readonly resumeCheck: () => void;
 }
 
-export function useWriter({ projectId, chapter, interactive }: ChapterDetailSlotProps): WriterPanelModel {
+export function useWriter({
+  projectId,
+  chapter,
+  interactive,
+  allowWriterRecovery
+}: ChapterDetailSlotProps): WriterPanelModel {
   const client = useQueryClient();
   const chapterId = chapter.id.toLowerCase();
   const [view, setView] = useState(IDLE_WRITER);
@@ -31,6 +65,7 @@ export function useWriter({ projectId, chapter, interactive }: ChapterDetailSlot
   const source = { projectId, chapterId, chapter, rules: undefined, interactive: true };
   const entry = deriveWriterAction(source);
   const background = entry.kind === "streaming";
+  const ready = canStartWriter(view);
   useLayoutEffect(() => {
     const flow = new WriterFlow(client, { projectId, chapterId }, setView);
     ref.current = flow;
@@ -41,14 +76,14 @@ export function useWriter({ projectId, chapter, interactive }: ChapterDetailSlot
     };
   }, [client, projectId, chapterId]);
   useEffect(() => {
-    if (!background || !interactive) return;
+    if (!background || !interactive || !ready) return;
     const snapshot = readCurrentChapterDetail(client, { projectId, chapterId }, false);
     if (snapshot?.revision === chapter.revision) ref.current?.observeBackground();
-  }, [background, chapter.revision, projectId, chapterId, client, interactive]);
+  }, [background, chapter.revision, projectId, chapterId, client, interactive, ready]);
   return {
     view,
     background,
-    offerRule: entry.kind === "unavailable" && entry.reason === "rule" && canStartWriter(view),
+    offerRule: entry.kind === "unavailable" && entry.reason === "rule" && ready,
     generate: (operation) => {
       if (interactive) ref.current?.generate(operation);
     },
@@ -59,7 +94,7 @@ export function useWriter({ projectId, chapter, interactive }: ChapterDetailSlot
       if (interactive) ref.current?.refresh();
     },
     resumeCheck: () => {
-      if (interactive) ref.current?.continue();
+      if (interactive || allowWriterRecovery) ref.current?.continue();
     }
   };
 }
@@ -114,7 +149,7 @@ export function useWriterEntry(
         projectId,
         chapterId,
         interactive,
-        chapter: readCurrentChapterDetail(client, { projectId, chapterId }, false),
+        chapter: readWriterChapter(client, { projectId, chapterId }),
         rules: rules.readCurrentRules()
       });
       setChanged(prepared.kind === "blocked");

@@ -6927,3 +6927,13 @@ Chrome 使用临时受控页面、模拟 API 与测试编辑槽，在 1440×900 
 两轮审查修正交接导致同一 Git 版本正文消失、新版本提示错误和轮询期间页面跳动。Writer 只能显示本章同一提交的已校验正文，不恢复已失效的读取或写入权限。单独传入错误参数、移除版本核对均触发回归。Chrome 生产构建在 1440 与 390 像素宽度用可控响应、[时钟](https://playwright.dev/docs/clock)和可见性事件各验证十种页面，合计 20 次章节元数据 GET，零写入和幂等键。读取时操作锁定，面板位移由约 43 像素降至 0。
 
 #187 阶段联测使用隔离的 Hono、PostgreSQL、Valkey、Gitea 和模拟模型，运行桌面提前关第二页、窄屏双页等待与不延迟审核的单页场景。每轮仅一次生成，自动审核请求、关联报告各一，页面显示待作者审核和同一提交的已保存正文。定向回归 310 项通过。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过 2601 项，1 项真实模型调用跳过。Web 生产构建通过。
+
+### 2026-12-14 | #187 阶段复核 · Writer 请求、恢复与正文交接
+
+按 [Writer 生成与对账](../frontend/m1-frontend-contract.md) 和 [API 幂等契约](../backend/api/m1-api-contract.md) 复核 11 条意见。在 `4031729` 上加入反例，首批五套测试 134 项中 28 项失败、106 项通过。核对 [响应体读取](https://developer.mozilla.org/en-US/docs/Web/API/Response/text)、[流取消](https://developer.mozilla.org/en-US/docs/Web/API/ReadableStreamDefaultReader/cancel) 和 [浏览器时钟](https://developer.mozilla.org/en-US/docs/Web/API/Performance/now) 后，首次握手复用 30 秒写等待，实际出站前复核章节与规则。未发送时只恢复手动操作，已发送而结果未知时保留原请求。同键争锁消耗原窗口的一轮，墙钟或单调时钟任一到期就停止。已接纳的终态在旧读者关闭后交给原操作。
+
+按 [TanStack Query 取消语义](https://tanstack.com/query/latest/docs/framework/react/guides/query-cancellation) 和 [React 外部订阅](https://react.dev/reference/react/useSyncExternalStore) 核对缓存。生成派生的读取沿用本次 trace，离开未结算章节时撤销两种详情。限时读取回滚后只保留当前视图的恢复资格，旧快照不能授权写入。已知终态只重读，未知结果先读元数据。允许审核后继续发布并保留上一份报告，正文与元数据提交不符时重读两者。
+
+两轮审查补充旧窗口迟到拒绝、CSRF 等待期间基线变化、200 响应体中断、正文领先时旧按钮再次提交、503 后超时或退避耗尽时无法继续，以及移除活动查询时重复通知 React。最终七套测试逐文件比对，在隔离的 `4031729` 上 42 项失败、226 项通过，当前补丁 268 项全通过。扩大到 16 套定向回归，530 项通过。运行 `VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify`，2633 项通过、1 项真实模型调用跳过。`pnpm build` 通过。Chrome 1440 / 390 像素各验证五个场景，包括 15 秒缓存期内返回原章、断流后同键 423、元数据读取超时、聚焦读到新正文和服务暂不可用。重进时旧流关闭，读回后台生成状态，未重复生成。
+
+`pnpm test:db` 使用隔离 PostgreSQL，579 项通过、3 项条件跳过。另用本机 Hono、PostgreSQL、Valkey、Gitea、Chrome 与模拟模型分别验证首次响应丢失后重放和成功后元数据超时。两轮均实测生成版本 4、审核版本 5、作者以 `submit_for_review=false` 发布版本 6，旧报告保留，最终页面正文与新提交一致。每轮只有一次生成事件、一次自动审核请求和一份报告。重放链两次 POST 与三次派生 GET 共用 trace，独立读取换号。临时仓库、测试库、专属角色和连接已回收。

@@ -4,19 +4,73 @@
  * 文件摘要：提供由 query-key 工厂驱动的精确 cache invalidation 与 draft remove 基元。
  */
 
-import { CancelledError, type QueryClient, type QueryFilters, type QueryKey } from "@tanstack/react-query";
+import {
+  CancelledError,
+  matchQuery,
+  type Query,
+  type QueryClient,
+  type QueryFilters,
+  type QueryKey
+} from "@tanstack/react-query";
 
 import { waitForOperation } from "./operation-utils.ts";
 import { qk } from "./query-keys.ts";
+import { queryInvalidationGeneration } from "./query-policy.ts";
 import { isRetiredSessionQueryClient } from "./session-query-client.ts";
 
 const PROPAGATE_REFETCH_ERROR = { throwOnError: true } as const;
 
-const refreshOwners = new WeakMap<Promise<unknown>, object>();
+interface RefreshOwner {
+  readonly owner: object;
+  readonly signal: AbortSignal | undefined;
+  readonly generation: number | undefined;
+}
+const refreshOwners = new WeakMap<Promise<unknown>, RefreshOwner>();
+const readTraces = new WeakMap<Promise<unknown>, string>();
+
+/** 只关联本次启动的物理读取。绑定到 queryFn 配置会令后续独立的焦点刷新也继承旧 trace。 */
+export function queryReadTrace(client: QueryClient, queryKey: QueryKey): string | undefined {
+  const pending = client.getQueryCache().find({ queryKey, exact: true })?.promise;
+  return pending && readTraces.get(pending);
+}
+
+function startRead<T>(
+  client: QueryClient,
+  filters: QueryFilters,
+  read: () => Promise<T>,
+  traceId: string | undefined
+): Promise<T> {
+  if (!traceId) return read();
+  // Query.fetch 在首个 queryFn 前同步发布 fetch，离线时也先登记。后续重试沿用同一 promise。
+  const stop = client.getQueryCache().subscribe((event) => {
+    if (event.type !== "updated" || event.action.type !== "fetch") return;
+    const { query } = event;
+    if (query.promise && matchQuery(filters, query)) readTraces.set(query.promise, traceId);
+  });
+  try {
+    return read();
+  } finally {
+    stop();
+  }
+}
 
 /** 读取被取消或替换时，不可用回滚数据确认结果。持续观察者可等下一轮正式读取。 */
 export class UncommittedQueryError extends Error {
   override readonly name = "UncommittedQueryError";
+}
+
+export class QueryReadTimeoutError extends Error {
+  override readonly name = "QueryReadTimeoutError";
+}
+
+/** 仅在取消同步回滚时核验实际在途的读取。外部失效、接管或会话结束均不构成超时证明。 */
+export function isTimedOutRefresh(client: QueryClient, query: Pick<Query, "promise">): boolean {
+  const read = query.promise && refreshOwners.get(query.promise);
+  return (
+    read?.signal?.reason instanceof QueryReadTimeoutError &&
+    read.generation !== undefined &&
+    read.generation === queryInvalidationGeneration(client, query)
+  );
 }
 
 export function isInterruptedQuery(error: unknown): boolean {
@@ -62,20 +116,26 @@ export async function readWithQuerySignal<T>(
   client: QueryClient,
   filters: QueryFilters,
   signal: AbortSignal | undefined,
-  read: () => Promise<T>
+  read: () => Promise<T>,
+  traceId?: string
 ): Promise<T> {
   signal?.throwIfAborted();
   if (isRetiredSessionQueryClient(client)) throw new DOMException("Session 已轮换", "AbortError");
-  const pending = read();
+  const pending = startRead(client, filters, read, traceId);
   // 同一事件循环发起的刷新可能共享 TanStack 的 promise；后发 owner 接管其取消权。
   const owner = {};
   for (const query of client.getQueryCache().findAll(filters))
-    if (query.promise) refreshOwners.set(query.promise, owner);
+    if (query.promise)
+      refreshOwners.set(query.promise, {
+        owner,
+        signal,
+        generation: queryInvalidationGeneration(client, query)
+      });
   let cancellation: Promise<void> | undefined;
   const cancelOwnedReads = (): Promise<void> =>
     (cancellation ??= client.cancelQueries({
       ...filters,
-      predicate: (query) => query.promise !== undefined && refreshOwners.get(query.promise) === owner
+      predicate: (query) => query.promise !== undefined && refreshOwners.get(query.promise)?.owner === owner
     }));
   const abort = (): void => {
     void cancelOwnedReads();
@@ -127,13 +187,18 @@ async function invalidateAndConfirmReads(
 async function replaceActiveReads(
   client: QueryClient,
   filters: QueryFilters,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  traceId?: string
 ): Promise<void> {
   signal?.throwIfAborted();
   if (isRetiredSessionQueryClient(client)) throw new DOMException("Session 已轮换", "AbortError");
   await client.cancelQueries(filters);
-  await readWithQuerySignal(client, filters, signal, () =>
-    invalidateAndConfirmReads(client, filters, signal)
+  await readWithQuerySignal(
+    client,
+    filters,
+    signal,
+    () => invalidateAndConfirmReads(client, filters, signal),
+    traceId
   );
 }
 
@@ -160,26 +225,34 @@ export async function invalidateRuleLists(
 export async function invalidateChapterList(
   queryClient: QueryClient,
   projectId: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  traceId?: string
 ): Promise<void> {
-  await replaceActiveReads(queryClient, { queryKey: qk.chapters(projectId), exact: true }, signal);
+  await replaceActiveReads(queryClient, { queryKey: qk.chapters(projectId), exact: true }, signal, traceId);
 }
 
 export async function invalidateChapterDetails(
   queryClient: QueryClient,
   chapterId: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  traceId?: string
 ): Promise<void> {
-  await replaceActiveReads(queryClient, { queryKey: qk.chapterRoot(chapterId) }, signal);
+  await replaceActiveReads(queryClient, { queryKey: qk.chapterRoot(chapterId) }, signal, traceId);
 }
 
 export async function invalidateChapterVersionList(
   queryClient: QueryClient,
   chapterId: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  traceId?: string
 ): Promise<void> {
   // exact 防止 list refresh 把 immutable sha content 一并标 stale。
-  await replaceActiveReads(queryClient, { queryKey: qk.chapterVersions(chapterId), exact: true }, signal);
+  await replaceActiveReads(
+    queryClient,
+    { queryKey: qk.chapterVersions(chapterId), exact: true },
+    signal,
+    traceId
+  );
 }
 
 export function removeChapterDraft(queryClient: QueryClient, chapterId: string): void {

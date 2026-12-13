@@ -10,9 +10,8 @@ import LinkModule from "next/link.js";
 import * as React from "react";
 import { presentApiError } from "../../api/errors.ts";
 import type { ChapterDetailSlotProps } from "../chapters/chapter-detail.tsx";
-import { useChapterDetail } from "../chapters/use-chapter-detail.ts";
 import { workspaceModulePath } from "../workspace/routes.ts";
-import { useWriter, useWriterEntry } from "./use-writer.ts";
+import { useWriter, useWriterBody, useWriterEntry } from "./use-writer.ts";
 import styles from "./writer-panel.module.css";
 
 const Link = LinkModule.default;
@@ -60,10 +59,14 @@ function Entry({
   }
 }
 
-function CurrentBody({ projectId, chapter, interactive }: ChapterDetailSlotProps): React.ReactElement {
-  const current = useChapterDetail(projectId, chapter.id.toLowerCase(), true);
+function CurrentBody({
+  slot,
+  children
+}: React.PropsWithChildren<{ readonly slot: ChapterDetailSlotProps }>): React.ReactElement {
+  const { chapter, interactive } = slot;
+  const current = useWriterBody(slot);
   if (current.isPending) return <p role="status">正在读取已保存正文…</p>;
-  if (current.publishedVersion?.gitRef !== chapter.git_ref) {
+  if (current.ahead || current.publishedVersion?.gitRef !== chapter.git_ref) {
     return (
       <div className={styles["row"]}>
         <p role="alert">
@@ -71,25 +74,22 @@ function CurrentBody({ projectId, chapter, interactive }: ChapterDetailSlotProps
             ? presentApiError(current.error).message
             : "章节版本已变化，请重新读取正文。"}
         </p>
-        <button
-          type="button"
-          disabled={!interactive}
-          onClick={() => {
-            void current.refetch();
-          }}
-        >
+        <button type="button" disabled={!interactive} onClick={current.retry}>
           重新读取正文
         </button>
       </div>
     );
   }
   return (
-    <div className={styles["manuscript"]}>
-      <h3>当前已保存正文</h3>
-      <div className={styles["body"]} role="region" aria-label="当前已保存正文" tabIndex={0}>
-        {current.publishedVersion.markdown}
+    <>
+      <div className={styles["manuscript"]}>
+        <h3>当前已保存正文</h3>
+        <div className={styles["body"]} role="region" aria-label="当前已保存正文" tabIndex={0}>
+          {current.publishedVersion.markdown}
+        </div>
       </div>
-    </div>
+      {children}
+    </>
   );
 }
 
@@ -99,8 +99,10 @@ export function WriterPanel(slot: ChapterDetailSlotProps): React.ReactElement | 
   if (!offerRule && !background && view.phase === "idle") return null;
   const alert = view.phase === "failed" || view.phase === "fault" || view.phase === "rejected";
   const disabled = !slot.interactive;
+  const canResume = view.phase === "unknown" && (slot.interactive || slot.allowWriterRecovery === true);
+  const entry = offerRule ? <Entry slot={slot} generate={model.generate} /> : null;
   return (
-    <div className={styles["panel"]}>
+    <div className={styles["panel"]} inert={disabled && !canResume}>
       <div className={styles["row"]}>
         <h2>章节生成</h2>
         {view.receiving ? (
@@ -114,7 +116,12 @@ export function WriterPanel(slot: ChapterDetailSlotProps): React.ReactElement | 
           </button>
         ) : null}
         {view.phase === "unknown" ? (
-          <button type="button" className={styles["primary"]} onClick={model.resumeCheck} disabled={disabled}>
+          <button
+            type="button"
+            className={styles["primary"]}
+            onClick={model.resumeCheck}
+            disabled={!canResume}
+          >
             继续对账
           </button>
         ) : null}
@@ -151,9 +158,10 @@ export function WriterPanel(slot: ChapterDetailSlotProps): React.ReactElement | 
         </ul>
       ) : null}
       {(view.phase === "saved" || view.phase === "failed") && slot.chapter.git_ref !== null ? (
-        <CurrentBody {...slot} />
-      ) : null}
-      {offerRule ? <Entry slot={slot} generate={model.generate} /> : null}
+        <CurrentBody slot={slot}>{entry}</CurrentBody>
+      ) : (
+        entry
+      )}
     </div>
   );
 }

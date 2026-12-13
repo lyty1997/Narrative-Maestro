@@ -18,7 +18,12 @@ import {
 import { useCallback, useLayoutEffect, useMemo, useState, useSyncExternalStore } from "react";
 
 import { isTemporaryApiReadFailure } from "../../api/client.ts";
-import { readCommittedQuery, readWithQuerySignal, UncommittedQueryError } from "../../api/query-cache.ts";
+import {
+  isTimedOutRefresh,
+  readCommittedQuery,
+  readWithQuerySignal,
+  UncommittedQueryError
+} from "../../api/query-cache.ts";
 import { qk } from "../../api/query-keys.ts";
 import { createChapterDetailQueryOptions } from "../../api/query-options.ts";
 import { queryInvalidationGeneration, subscribeQueryInvalidations } from "../../api/query-policy.ts";
@@ -42,6 +47,7 @@ interface ChapterReadProof {
 interface CommittedChapterRead extends ChapterReadProof {
   readonly continuity: symbol;
   temporaryFailureGeneration?: number;
+  timeoutGeneration?: number;
 }
 /** 可能有另一个正文模式的读取已经观察到更新的提交。旧响应不能让缓存版本倒退。 */
 export class ChapterReadBehindError extends ChapterDetailContractError {}
@@ -61,6 +67,7 @@ export type ChapterDetailQueryResult = Pick<
   readonly chapter: Readonly<ChapterResource> | null;
   // 只用于保持已有 UI 所有者挂载，读取尚未完成时不能作为动作授权。
   readonly retainedChapter: Readonly<ChapterResource> | null;
+  readonly refreshTimedOut: boolean;
   // 只读展示已从 Git 取得的固定版本。调用方须核对元数据的 git_ref，不可用作当前章节或写入证明。
   readonly publishedVersion: { readonly gitRef: string; readonly markdown: string } | null;
 };
@@ -185,7 +192,8 @@ export async function readFreshChapterDetail(
   route: ChapterRoute,
   includeContent: boolean,
   signal: AbortSignal,
-  mode: "refresh" | "once" = "refresh"
+  mode: "refresh" | "once" = "refresh",
+  traceId?: string
 ): Promise<Readonly<ChapterResource>> {
   const { projectId, chapterId } = route;
   assertDetailRoute(projectId, chapterId, includeContent);
@@ -195,16 +203,22 @@ export async function readFreshChapterDetail(
   const exact = { queryKey: options.queryKey, exact: true };
   await client.cancelQueries(exact);
   const chapter = await readCommittedQuery(client, options.queryKey, () =>
-    readWithQuerySignal(client, exact, signal, () => {
-      const request = client.defaultQueryOptions({
-        ...options,
-        // 单读须当场结算，不能挂起到网络恢复后再发。
-        ...(mode === "once" ? { retry: false, networkMode: "always" as const } : {})
-      });
-      // 系统时钟回拨后 dataUpdatedAt 落在未来，staleTime=0 仍可能命中旧值。
-      // 跟随 QueryObserver.refetch 直接刷新本条 Query，保留客户端策略与 #239 的提交证明。
-      return client.getQueryCache().build(client, request).fetch(request);
-    })
+    readWithQuerySignal(
+      client,
+      exact,
+      signal,
+      () => {
+        const request = client.defaultQueryOptions({
+          ...options,
+          // 单读须当场结算，不能挂起到网络恢复后再发。
+          ...(mode === "once" ? { retry: false, networkMode: "always" as const } : {})
+        });
+        // 系统时钟回拨后 dataUpdatedAt 落在未来，staleTime=0 仍可能命中旧值。
+        // 跟随 QueryObserver.refetch 直接刷新本条 Query，保留客户端策略与 #239 的提交证明。
+        return client.getQueryCache().build(client, request).fetch(request);
+      },
+      traceId
+    )
   );
   signal.throwIfAborted();
   if (readCurrentChapterDetail(client, { projectId, chapterId }, includeContent) !== chapter)
@@ -231,17 +245,35 @@ export function useChapterDetail(
     (listener: () => void) =>
       client.getQueryCache().subscribe((event) => {
         if (event.query.queryHash !== hash) return;
+        // 取消会回滚到失效但没有 error 的状态。只能保住同一代次中本视图已接受的快照。
+        if (
+          event.type === "updated" &&
+          event.action.type === "setState" &&
+          event.query.state.fetchStatus === "idle" &&
+          event.query.state.isInvalidated &&
+          isTimedOutRefresh(client, event.query)
+        ) {
+          const proof = committedReads.get(event.query);
+          const generation = queryInvalidationGeneration(client, event.query);
+          if (proof && proof.chapter === event.query.state.data && generation !== undefined)
+            proof.timeoutGeneration = generation;
+        }
         // React 可能把连续的 404 和 503 合成一次渲染。必须在确定性错误提交时
         // 撤销旧数据的证明，不能等界面观察到某个中间状态。
         if (event.type === "updated" && event.action.type === "error") {
           const proof = committedReads.get(event.query);
           const generation = queryInvalidationGeneration(client, event.query);
-          if (proof && generation !== undefined && isTemporaryChapterReadFailure(event.action.error))
+          if (proof && generation !== undefined && isTemporaryChapterReadFailure(event.action.error)) {
+            delete proof.timeoutGeneration;
             proof.temporaryFailureGeneration = generation;
-          else committedReads.delete(event.query);
+          } else committedReads.delete(event.query);
         }
-        if (event.type === "removed") committedReads.delete(event.query);
-        if (event.type === "added" || event.type === "removed") listener();
+        // 移除必须同步撤销。useQuery 会在下一次渲染中构建替代条目，随后 readEntry 即可读到；
+        // 不能在该次构建的 added 通知中再次触发 React 更新。
+        if (event.type === "removed") {
+          committedReads.delete(event.query);
+          listener();
+        }
       }),
     [client, hash]
   );
@@ -300,12 +332,14 @@ export function useChapterDetail(
   // 只保留本视图已提交过的槽位。新挂载不能用旧缓存启动 effect，确定失败、身份切换、
   // 缓存移除或不伴随重读的失效都会结束保留期。
   const [accepted, setAccepted] = useState<{ chapter: Readonly<ChapterResource>; continuity: symbol }>();
+  const timedOut = generation !== undefined && proof?.timeoutGeneration === generation;
   const retainedChapter =
     !retired &&
     proof !== undefined &&
     projection.chapter !== null &&
     accepted?.continuity === proof.continuity &&
     (waiting ||
+      timedOut ||
       (isTemporaryChapterReadFailure(query.error) && proof.temporaryFailureGeneration === generation))
       ? accepted.chapter
       : null;
@@ -337,6 +371,7 @@ export function useChapterDetail(
     publishedVersion,
     chapter: isSuccess ? projection.chapter : null,
     retainedChapter,
+    refreshTimedOut: timedOut && !waiting && retainedChapter !== null,
     error,
     status: isPending ? "pending" : isSuccess ? "success" : "error",
     fetchStatus: query.fetchStatus,

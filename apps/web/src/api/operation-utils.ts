@@ -15,6 +15,17 @@ const RESPONSE_FAILURES = new Set([
 ]);
 const WRITE_TIMEOUT_MS = 30_000;
 
+/** 设备休眠时部分浏览器会暂停单调时钟，系统时钟又可回拨。任一时钟到期即停止。 */
+export function operationTimeRemaining(durationMs: number): () => number {
+  const wall = Date.now() + durationMs;
+  const monotonic = performance.now() + durationMs;
+  return () => Math.ceil(Math.min(wall - Date.now(), monotonic - performance.now()));
+}
+
+export class WriteTimeoutError extends Error {
+  override readonly name = "WriteTimeoutError";
+}
+
 /** 只解析用户编辑的 JSON。历史快照仍按原有读取合同处理，避免未编辑字段阻塞其他修改。 */
 export function parseFormJsonObject(
   text: string,
@@ -65,12 +76,15 @@ export async function waitForWriteOperation<T>(
   dispatch = new WriteDispatch()
 ): Promise<T> {
   const deadline = new AbortController();
-  const timer = setTimeout(() => {
-    deadline.abort(new Error("写请求等待超时"));
-  }, WRITE_TIMEOUT_MS);
+  const remaining = operationTimeRemaining(WRITE_TIMEOUT_MS);
+  const expire = (): void => {
+    deadline.abort(new WriteTimeoutError("写请求等待超时"));
+  };
+  const timer = setTimeout(expire, WRITE_TIMEOUT_MS);
   const signal = AbortSignal.any([parentSignal, deadline.signal]);
   const assertWriteActive = (): void => {
     assertActive();
+    if (remaining() <= 0) expire();
     signal.throwIfAborted();
   };
   try {

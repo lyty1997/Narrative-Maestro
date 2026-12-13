@@ -17,6 +17,7 @@ import {
 import { requireWriterOperation, type WriterOperation } from "./action.ts";
 import {
   WriterAttemptController,
+  WriterNotSentError,
   type WriterAttemptResult,
   type WriterAttemptUpdate,
   type WriterTerminal
@@ -26,13 +27,16 @@ import { runWriterWindow } from "./window.ts";
 type Interrupted = Extract<WriterAttemptResult, { kind: "reconcile" }>;
 type Source = Interrupted | (ChapterRoute & { readonly kind: "refresh" });
 type Confirmed = WriterTerminal | { readonly kind: "observed"; readonly chapter: Readonly<ChapterResource> };
+interface Unconfirmed {
+  readonly kind: "outcome_unknown";
+  readonly cause: unknown;
+}
 
 export type WriterRecoveryProgress =
   | { readonly kind: "checking"; readonly round: number; readonly cause: unknown }
   | { readonly kind: "attempt"; readonly update: WriterAttemptUpdate };
 
-export type WriterRecoveryResult =
-  Confirmed | { readonly kind: "outcome_unknown"; readonly cause: unknown } | { readonly kind: "detached" };
+export type WriterRecoveryResult = Confirmed | Unconfirmed | { readonly kind: "detached" };
 
 // 首个窗口接管冻结操作，后续窗口只能由同一持有者显式继续。弱集合不保留请求或页面。
 const claimed = new WeakSet<WriterOperation>();
@@ -44,7 +48,8 @@ export class WriterReconciler {
   #phase: "idle" | "running" | "outcome_unknown" | "settled" = "idle";
   #cause: unknown;
   #reader: WriterAttemptController | undefined;
-  #pending: Promise<WriterAttemptResult> | undefined;
+  #pending: Promise<void> | undefined;
+  #terminal: WriterTerminal | undefined;
 
   constructor(
     private readonly client: QueryClient,
@@ -78,6 +83,7 @@ export class WriterReconciler {
   dispose(): void {
     this.#owner.abort();
     this.#reader?.dispose();
+    this.#terminal = undefined;
   }
 
   async #run(expected: "idle" | "outcome_unknown"): Promise<WriterRecoveryResult> {
@@ -93,58 +99,93 @@ export class WriterReconciler {
       this.dispose();
     });
     try {
-      const result = await runWriterWindow<Confirmed>(owner, (signal, round) => this.#probe(signal, round));
+      const result = await runWriterWindow<Confirmed | Unconfirmed>(owner, (signal, round, assertOpen) =>
+        this.#probe(signal, round, assertOpen)
+      );
       if (owner.aborted) return { kind: "detached" };
-      if (result) return result;
+      if (result && result.kind !== "outcome_unknown") {
+        this.#terminal = undefined;
+        return result;
+      }
       this.#phase = "outcome_unknown";
-      return { kind: "outcome_unknown", cause: this.#cause };
+      return result ?? { kind: "outcome_unknown", cause: this.#cause };
     } catch (error) {
       if (owner.aborted) return { kind: "detached" };
       throw error;
     } finally {
       stop();
-      this.#reader?.dispose();
-      this.#reader = undefined;
+      this.#reader?.endWindow();
       if (this.#phase === "running") this.#phase = "settled";
     }
   }
 
-  async #probe(signal: AbortSignal, round: number): Promise<Confirmed | undefined> {
+  async #probe(
+    signal: AbortSignal,
+    round: number,
+    assertOpen: () => void
+  ): Promise<Confirmed | Unconfirmed | undefined> {
     this.observe({ kind: "checking", round, cause: this.#cause });
     // 即使传输忽略上次窗口的 abort，继续对账也不能与尚未退出的同键接收者重叠。
     if (this.#pending) await this.#pending;
-    signal.throwIfAborted();
+    assertOpen();
+    if (this.#terminal) return this.#terminal;
     let chapter: Readonly<ChapterResource>;
     try {
-      chapter = await readFreshChapterDetail(this.client, this.#route, false, signal);
+      chapter = await readFreshChapterDetail(
+        this.client,
+        this.#route,
+        false,
+        signal,
+        "refresh",
+        this.#operation?.identity.traceId
+      );
     } catch (error) {
       if (!isTemporaryChapterReadFailure(error) && !(error instanceof CancelledError)) throw error;
       this.#cause = error;
       return undefined;
     }
-    signal.throwIfAborted();
+    assertOpen();
     if (chapter.status === "DRAFTING" && chapter.draft_substate === "streaming") return undefined;
     if (!this.#operation) return { kind: "observed", chapter };
     const reader = new WriterAttemptController();
     this.#reader = reader;
-    const attempt = reader.run(this.#operation, (update) => {
-      if (!signal.aborted) this.observe({ kind: "attempt", update });
-    });
-    this.#pending = attempt;
+    const attempt = reader.run(
+      this.#operation,
+      (update) => {
+        if (!signal.aborted) this.observe({ kind: "attempt", update });
+      },
+      { assertWindowOpen: assertOpen }
+    );
+    // 后继窗口只等旧读者退出并接收已验证的终态。旧请求拒绝由下方原窗口处理，不能传给新窗口。
+    const pending = attempt.then(
+      (result) => {
+        if (result.kind === "terminal" && !this.#owner.signal.aborted) this.#terminal = result;
+      },
+      () => undefined
+    );
+    this.#pending = pending;
     try {
       const result = await attempt;
-      signal.throwIfAborted();
+      assertOpen();
       if (result.kind === "terminal") return result;
       if (result.kind === "detached") throw new Error("当前对账意外失去生成流");
       this.#cause = result.cause;
     } catch (error) {
-      // 旧操作可能已写入 Git，存储暂不可读不能证明该操作已经失败。
-      if (!(error instanceof ApiError && error.errorCode === "gitea.unavailable")) throw error;
+      assertOpen();
+      // 本次前置拒绝不能结算旧请求，也不能在 CSRF 两次拒绝后继续自动发送。
+      if (error instanceof WriterNotSentError) return { kind: "outcome_unknown", cause: error.cause };
+      // 仅同键 reclaim 的旧租约冲突仍可重试；新任务首次争锁由上层按明确拒绝处理。
+      if (!(
+        error instanceof ApiError &&
+        (error.errorCode === "gitea.unavailable" ||
+          (error.errorCode === "chapter.streaming_locked" && error.httpStatus === 423))
+      ))
+        throw error;
       this.#cause = error;
     } finally {
       reader.dispose();
       if (this.#reader === reader) this.#reader = undefined;
-      if (this.#pending === attempt) this.#pending = undefined;
+      if (this.#pending === pending) this.#pending = undefined;
     }
     if (!signal.aborted) this.observe({ kind: "checking", round, cause: this.#cause });
     return undefined;

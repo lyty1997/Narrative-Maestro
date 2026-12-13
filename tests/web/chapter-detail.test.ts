@@ -613,12 +613,16 @@ describe("Chapter detail cache", () => {
     clients.add(client);
     mount(PROJECT, client);
     await screen.findByRole("heading", { name: "流放诏书" });
-    act(() => {
-      client.removeQueries({ queryKey: qk.chapter(CHAPTER, false), exact: true });
-    });
-    await waitFor(() => {
+    const errors = vi.spyOn(console, "error");
+    try {
+      act(() => {
+        client.removeQueries({ queryKey: qk.chapter(CHAPTER, false), exact: true });
+      });
       expect(screen.queryByRole("button", { name: /slot/u })).not.toBeInTheDocument();
-    });
+      expect(errors).not.toHaveBeenCalled();
+    } finally {
+      errors.mockRestore();
+    }
     act(() => {
       clients.add(session.rotateSession().client);
     });

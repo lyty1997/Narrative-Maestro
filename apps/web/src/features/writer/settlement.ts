@@ -107,8 +107,18 @@ function verifyCurrent(chapter: Readonly<ChapterResource>, done: Success): void 
     )
       throw new WriterSettlementError("review");
   }
-  if (chapter.status === "USER_REVIEW" && chapter.latest_review?.reviewed_git_ref !== chapter.git_ref)
-    throw new WriterSettlementError("review");
+  if (chapter.status === "USER_REVIEW") {
+    const report = chapter.latest_review;
+    // 审核完成后作者可保留报告再发布。报告只能证明被审核的版本，不能限制后来发布的正文。
+    if (
+      !report ||
+      report.reviewed_chapter_revision >= chapter.revision ||
+      (report.reviewed_chapter_revision === done.revision && report.reviewed_git_ref !== done.gitRef) ||
+      (report.reviewed_chapter_revision + 1 === chapter.revision &&
+        report.reviewed_git_ref !== chapter.git_ref)
+    )
+      throw new WriterSettlementError("review");
+  }
 }
 
 function canRepeatRead(error: unknown): boolean {
@@ -121,14 +131,18 @@ async function refreshAfterWriter(
   success: boolean,
   signal: AbortSignal
 ): Promise<void> {
-  const { chapterId, projectId } = terminal.operation;
-  const updates: Promise<unknown>[] = [invalidateChapterList(client, projectId, signal)];
+  const {
+    chapterId,
+    projectId,
+    identity: { traceId }
+  } = terminal.operation;
+  const updates: Promise<unknown>[] = [invalidateChapterList(client, projectId, signal, traceId)];
   if (success)
     updates.push(
-      invalidateChapterDetails(client, chapterId, signal),
-      invalidateChapterVersionList(client, chapterId, signal)
+      invalidateChapterDetails(client, chapterId, signal, traceId),
+      invalidateChapterVersionList(client, chapterId, signal, traceId)
     );
-  else updates.push(readFreshChapterDetail(client, terminal.operation, false, signal));
+  else updates.push(readFreshChapterDetail(client, terminal.operation, false, signal, "refresh", traceId));
   const results = await Promise.allSettled(updates);
   signal.throwIfAborted();
   const errors = results
@@ -152,29 +166,38 @@ export async function settleWriter(
   let invalidated = false;
   let cause: unknown;
   try {
-    const settled = await runWriterWindow<Confirmed>(lifetime, async (signal) => {
+    const settled = await runWriterWindow<Confirmed>(lifetime, async (signal, _round, assertOpen) => {
+      const readCurrent = (content: boolean) => {
+        assertOpen();
+        return readFreshChapterDetail(
+          client,
+          operation,
+          content,
+          signal,
+          "refresh",
+          operation.identity.traceId
+        );
+      };
       try {
         const first = !invalidated;
         if (first) {
           await refreshAfterWriter(client, terminal, done.status === "succeeded", signal);
-          signal.throwIfAborted();
+          assertOpen();
           invalidated = true;
         }
         if (done.status !== "succeeded") {
-          const chapter =
-            readCurrentChapterDetail(client, operation, false) ??
-            (await readFreshChapterDetail(client, operation, false, signal));
+          const chapter = readCurrentChapterDetail(client, operation, false) ?? (await readCurrent(false));
           return { kind: "failed", chapter, ...done };
         }
         // 已挂载的正文观察者可在根失效时完成本轮 GET，不重复发起一次读取。
         const current = first ? readCurrentChapterDetail(client, operation, true) : undefined;
-        const chapter = current ?? (await readFreshChapterDetail(client, operation, true, signal));
+        const chapter = current ?? (await readCurrent(true));
         verifyCurrent(chapter, done);
         // 页面可能只观察元数据，也可能两种模式各自先返回。较早的摘要不能让旧生成入口重新可用。
         let metadata = readCurrentChapterDetail(client, operation, false);
         if (metadata && metadata.revision < chapter.revision) {
           invalidated = false;
-          metadata = await readFreshChapterDetail(client, operation, false, signal);
+          metadata = await readCurrent(false);
           invalidated = true;
         }
         if (metadata) {

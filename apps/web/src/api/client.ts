@@ -31,7 +31,7 @@ import { publishAuthSessionExpired } from "./auth-session-events.ts";
 import { getDefaultAuthEpochCoordinator } from "./browser-auth-epoch-platform.ts";
 import { getOrLoadCsrfToken, invalidateCsrfToken } from "./csrf.ts";
 import { IdempotencyKeySchema, type IdempotencyKey } from "./idempotency.ts";
-import { ApiPreResponseNetworkError } from "./transport-errors.ts";
+import { ApiPreResponseNetworkError, ApiResponseReadError } from "./transport-errors.ts";
 
 export type HttpMethod = "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE";
 export type CsrfPolicy = "required" | "none";
@@ -166,8 +166,11 @@ export function apiContractResponseStatus(error: ApiClientContractError): number
 
 /** 暂时无法读取时，调用方仍可展示同一会话先前取得的本地内容。 */
 export function isTemporaryApiReadFailure(error: unknown): boolean {
+  // 成功响应若在传输途中中断，既没有可提交的数据，也没有证实旧资源消失。
+  // 这里只决定旧视图能否暂留，不改变 Query 对响应体读取失败零自动重试的策略。
+  if (error instanceof ApiResponseReadError && error.httpStatus >= 200 && error.httpStatus < 300) return true;
   const status =
-    error instanceof ApiError
+    error instanceof ApiError || error instanceof ApiResponseReadError
       ? error.httpStatus
       : error instanceof ApiClientContractError
         ? apiContractResponseStatus(error)
@@ -606,7 +609,13 @@ async function readJsonBody(response: Response): Promise<unknown> {
     await cancelRejectedResponseBody(response, error);
     throw error;
   }
-  const bodyText = await response.text();
+  let bodyText: string;
+  try {
+    bodyText = await response.text();
+  } catch (cause) {
+    if (cause instanceof Error && cause.name === "AbortError") throw cause;
+    throw new ApiResponseReadError(response.status, cause);
+  }
   try {
     const parsed: unknown = JSON.parse(bodyText);
     return parsed;
@@ -895,6 +904,8 @@ async function consumeResponseWithinSessionEpoch<T>(
 }
 
 async function requestWithPolicy(prepared: PreparedRequest): Promise<PolicyResponse> {
+  // JSON 写入和 SSE 握手共享同一个出站边界。令牌预取失败并不代表业务请求已发出。
+  if (prepared.policy.csrf === "required") prepared.assertActive?.("preparing");
   if (prepared.pathname.startsWith("/api/auth/")) {
     throw contractError(
       "auth_transition_required",
@@ -1030,6 +1041,8 @@ function fenceReadableStream(
       try {
         coordinator.assertCurrent(epoch);
         const result = await waitForSessionOperation(coordinator, () => reader.read(), epoch.signal);
+        // cancel 也会让悬挂的 read 返回 done，此时只有 cancelReader 可在底层取消收敛后释放锁。
+        if (cancelPromise !== undefined) return;
         coordinator.assertCurrent(epoch);
         if (result.done) {
           finished = true;
@@ -1112,7 +1125,6 @@ export async function requestJson<
 ): Promise<JsonSuccessResponse<z.output<TResponseSchema>>> {
   assertResponseKind(endpoint, "json");
   const prepared = prepareRequest(endpoint, options);
-  if (prepared.policy.csrf === "required") prepared.assertActive?.("preparing");
   return runWithinBusinessAuthBoundary(prepared.pathname, async () => {
     const { response, sessionEpoch, epochCoordinator } = await requestWithPolicy(prepared);
     return consumeResponseWithinSessionEpoch(response, epochCoordinator, sessionEpoch, () =>

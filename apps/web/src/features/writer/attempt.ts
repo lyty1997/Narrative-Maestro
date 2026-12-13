@@ -18,9 +18,11 @@ import {
   CsrfSessionEpochChangedError,
   defineEndpoint,
   openSse,
-  type OpenSseResult
+  type OpenSseResult,
+  type RequestGuard
 } from "../../api/client.ts";
-import { ApiPreResponseNetworkError } from "../../api/transport-errors.ts";
+import { waitForWriteOperation, WriteDispatch, WriteTimeoutError } from "../../api/operation-utils.ts";
+import { ApiPreResponseNetworkError, ApiResponseReadError } from "../../api/transport-errors.ts";
 import { SseParserError, parseSse } from "../../api/sse.ts";
 import { requireWriterOperation, type WriterOperation } from "./action.ts";
 import { createWriterStreamState, reduceWriterStream, type WriterStreamReduction } from "./stream-reducer.ts";
@@ -62,10 +64,20 @@ export class WriterAttemptError extends Error {
   }
 }
 
+export class WriterNotSentError extends Error {
+  override readonly name = "WriterNotSentError";
+}
+
+type Opening = OpenSseResult<typeof WriterSseChunkSchema>;
+type AttemptScope =
+  | { readonly dispatch: WriteDispatch; readonly isCurrent?: () => boolean }
+  | { readonly assertWindowOpen: () => void };
+
 interface Admission {
   busy: boolean;
   settled: boolean;
   taskId?: string;
+  retiring?: Promise<void>;
 }
 
 // 弱关联到 #240 签发的不可变操作。HTTP request 可以换代，同键 task 不可换代。
@@ -104,8 +116,58 @@ function needsReconcile(error: unknown): boolean {
     ].includes(error.reason);
   }
   return (
-    error instanceof ApiPreResponseNetworkError || (error instanceof Error && error.name === "AbortError")
+    error instanceof ApiPreResponseNetworkError ||
+    error instanceof ApiResponseReadError ||
+    error instanceof WriteTimeoutError ||
+    (error instanceof Error && error.name === "AbortError")
   );
+}
+
+/** 首次只约束握手。重放已有五分钟总截止，连补取令牌后的实际出站也须在该窗口内。 */
+async function openWriter(
+  operation: WriterOperation,
+  admission: Admission,
+  signal: AbortSignal,
+  scope: AttemptScope
+): Promise<Opening> {
+  const dispatch = "dispatch" in scope ? scope.dispatch : new WriteDispatch();
+  const check = (): void => {
+    signal.throwIfAborted();
+    if ("assertWindowOpen" in scope) scope.assertWindowOpen();
+  };
+  let opening: Promise<Opening> | undefined;
+  const send = (requestSignal: AbortSignal, assertActive: RequestGuard): Promise<Opening> => {
+    opening = openSse(GENERATE, {
+      input: { chapterId: operation.chapterId, body: operation.body },
+      context: { ...operation.identity, signal: requestSignal },
+      assertActive: (stage) => {
+        if (stage === "sending" && "dispatch" in scope && scope.isCurrent && !scope.isCurrent())
+          throw new WriterNotSentError("章节或规则已变更，请核对最新版本后重新操作。");
+        assertActive(stage);
+      }
+    });
+    return opening;
+  };
+  if (admission.retiring) await admission.retiring;
+  check();
+  try {
+    return "assertWindowOpen" in scope
+      ? await send(signal, dispatch.guard(check))
+      : await waitForWriteOperation(send, signal, check, dispatch);
+  } catch (error) {
+    // fetch 可能忽略 abort。元数据可以先读，但下一次同键 POST 必须等迟到的流关闭。
+    if (opening && (error instanceof WriteTimeoutError || signal.aborted)) {
+      admission.retiring = opening.then(
+        (late) => late.stream.cancel(error),
+        () => undefined
+      );
+      if (signal.aborted) await admission.retiring;
+    }
+    if (error instanceof CsrfSessionEpochChangedError || error instanceof WriterNotSentError) throw error;
+    if (!dispatch.mayHaveWritten || (error instanceof ApiError && error.errorCode === "auth.csrf_invalid"))
+      throw new WriterNotSentError("生成请求未发送，请检查网络后重试。", { cause: error });
+    throw error;
+  }
 }
 
 interface Attempt {
@@ -128,6 +190,11 @@ export class WriterAttemptController {
     return true;
   }
 
+  /** 窗口到期后停止接收新帧，但已验证的终态仍归同一个等待者。 */
+  endWindow(): void {
+    this.#current?.controller.abort();
+  }
+
   dispose(): void {
     this.#disposed = true;
     const previous = this.#current;
@@ -137,7 +204,8 @@ export class WriterAttemptController {
 
   async run(
     operation: WriterOperation,
-    observe: (update: WriterAttemptUpdate) => void
+    observe: (update: WriterAttemptUpdate) => void,
+    scope: AttemptScope = { dispatch: new WriteDispatch() }
   ): Promise<WriterAttemptResult> {
     requireWriterOperation(operation);
     if (this.#disposed) throw new WriterAttemptError("disposed");
@@ -152,7 +220,7 @@ export class WriterAttemptController {
     try {
       previous?.controller.abort();
       if (this.#current !== attempt) return DETACHED;
-      const result = await this.#receive(operation, admission, attempt, observe);
+      const result = await this.#receive(operation, admission, attempt, observe, scope);
       return this.#current === attempt ? result : DETACHED;
     } finally {
       admission.busy = false;
@@ -163,7 +231,8 @@ export class WriterAttemptController {
     operation: WriterOperation,
     admission: Admission,
     attempt: Attempt,
-    observe: (update: WriterAttemptUpdate) => void
+    observe: (update: WriterAttemptUpdate) => void,
+    scope: AttemptScope
   ): Promise<WriterAttemptResult> {
     const { signal } = attempt.controller;
     const current = (): boolean => this.#current === attempt;
@@ -179,21 +248,15 @@ export class WriterAttemptController {
     });
     publish();
     if (!current()) return DETACHED;
-    let response: OpenSseResult<typeof WriterSseChunkSchema>;
+    let response: Opening;
     try {
-      response = await openSse(GENERATE, {
-        input: { chapterId: operation.chapterId, body: operation.body },
-        context: { ...operation.identity, signal },
-        assertActive: () => {
-          signal.throwIfAborted();
-        }
-      });
+      response = await openWriter(operation, admission, signal, scope);
     } catch (error) {
       if (!current()) return DETACHED;
       if (needsReconcile(error)) return reconcile(error);
       throw error;
     }
-    if (!current()) {
+    if (!current() || signal.aborted) {
       await response.stream.cancel(signal.reason);
       return DETACHED;
     }
@@ -215,7 +278,7 @@ export class WriterAttemptController {
         signal
       })) {
         if (!current()) return DETACHED;
-        if (signal.aborted) break;
+        signal.throwIfAborted();
         reading = false;
         validateIdentity(operation, admission, requestId, chunk);
         reduction = reduceWriterStream(reduction.state, { type: "chunk", chunk });

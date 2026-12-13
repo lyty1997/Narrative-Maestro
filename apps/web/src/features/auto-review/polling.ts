@@ -5,6 +5,7 @@
  */
 
 import type { QueryClient } from "@tanstack/react-query";
+import { operationTimeRemaining } from "../../api/operation-utils.ts";
 import { isInterruptedQuery } from "../../api/query-cache.ts";
 import { qk } from "../../api/query-keys.ts";
 import { subscribeSessionQueryClientRetirement } from "../../api/session-query-client.ts";
@@ -57,10 +58,7 @@ export function observeAutoReview(
   const belongs = (value: unknown) => observedRequest(toAutoReviewState(route, value)) === requestId;
   if (!query || !belongs(readCurrentChapterDetail(client, route, false)))
     return { refresh: () => undefined, dispose: () => undefined };
-  // 墙钟覆盖部分浏览器在设备休眠时停走的单调时钟，单调时钟则防止手工回拨延长窗口。
-  const deadline = Date.now() + WINDOW_MS;
-  const elapsedLimit = performance.now() + WINDOW_MS;
-  const remaining = () => Math.ceil(Math.min(deadline - Date.now(), elapsedLimit - performance.now()));
+  const remaining = operationTimeRemaining(WINDOW_MS);
   let round = 0;
   let hidden = page.hidden;
   let paused = false;

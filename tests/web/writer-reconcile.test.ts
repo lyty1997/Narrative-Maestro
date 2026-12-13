@@ -21,6 +21,7 @@ import {
 import { CHAPTER, OTHER, PROJECT, SHA, writerChapter, writerOperation } from "../helpers/writer-fixture.ts";
 import {
   pendingStream,
+  writerBytes,
   writerFailure,
   writerFetch,
   writerJson,
@@ -147,11 +148,12 @@ describe("#242 Writer 未知结果", () => {
       effects: [{ type: "refetch_durable_chapter" }]
     });
     expect(table).toEqual(["0 GET", "0 POST", "1000 GET", "3000 GET", "3000 POST", "7000 GET", "7000 POST"]);
-    for (const { init } of requests.filter((r) => r.init.method === "POST")) {
+    for (const { init } of requests) {
+      expect(new Headers(init.headers).get("x-trace-id")).toBe(operation.identity.traceId);
+      if (init.method !== "POST") continue;
       expect(init.body).toBe(JSON.stringify(operation.body));
       const headers = new Headers(init.headers);
       expect(headers.get("idempotency-key")).toBe(operation.identity.idempotencyKey);
-      expect(headers.get("x-trace-id")).toBe(operation.identity.traceId);
     }
     expect(updates.some((u) => u.kind === "attempt" && u.update.receiving)).toBe(true);
     expect(vi.getTimerCount()).toBe(0);
@@ -340,32 +342,176 @@ describe("#242 Writer 未知结果", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("暂时读取失败与存储不可用只消耗当前轮次，明确拒绝保留 API 错误", async () => {
+  it("暂时读取失败、存储不可用与同键 423 只消耗当前轮次，明确拒绝保留 API 错误", async () => {
     const input = await interrupted();
     let failed = false;
-    let posting = false;
+    let posting = 0;
     const requests = stub((_, init) => {
       if (!failed) {
         failed = true;
         return writerFailure("system.dependency_unavailable", 503);
       }
       if (init.method === "GET") return writerJson(paused);
-      if (!posting) {
-        posting = true;
-        return writerFailure("gitea.unavailable", 503);
-      }
-      return writerFailure("chapter.streaming_locked", 423);
+      if (++posting === 1) return writerFailure("gitea.unavailable", 503);
+      if (posting === 2) return writerFailure("chapter.streaming_locked", 423);
+      return writerFailure("chapter.not_found", 404);
     });
     const owner = new WriterReconciler(client, input, noop);
-    const result = expect(owner.start()).rejects.toMatchObject({
-      name: "ApiError",
-      errorCode: "chapter.streaming_locked"
-    });
-    await advance(3000);
-    await result;
-    expect(requests.map((r) => r.init.method)).toEqual(["GET", "GET", "POST", "GET", "POST"]);
+    const result = Promise.allSettled([owner.start()]);
+    await advance(7000);
+    expect(await result).toMatchObject([
+      { status: "rejected", reason: { name: "ApiError", errorCode: "chapter.not_found" } }
+    ]);
+    expect(requests.map((r) => r.init.method)).toEqual(["GET", "GET", "POST", "GET", "POST", "GET", "POST"]);
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it("旧窗口仍在关闭时继续，过期 POST 的令牌拒绝不能结算新窗口", async () => {
+    const input = await interrupted();
+    const gate = deferred();
+    let recovered = false;
+    const requests = stub((_, init) => {
+      if (init.method === "GET") return writerJson(paused);
+      return recovered ? writerStream(...writerSuccess(input.operation)) : gate.promise;
+    });
+    const recovery = new WriterReconciler(client, input, noop);
+    const first = recovery.start();
+    await advance(300_000);
+    await expect(first).resolves.toMatchObject({ kind: "outcome_unknown" });
+    const next = Promise.allSettled([recovery.continue()]);
+    await advance();
+    expect(requests).toHaveLength(2);
+    recovered = true;
+    gate.resolve(writerFailure("auth.csrf_invalid", 403));
+    await advance();
+    expect(await next).toMatchObject([
+      { status: "fulfilled", value: { kind: "terminal", operation: input.operation } }
+    ]);
+    expect(requests.map((r) => r.init.method)).toEqual(["GET", "POST", "GET", "POST"]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("同键 423 持续到原截止只允许显式继续，绝不换新 key", async () => {
+    const input = await interrupted();
+    let locked = true;
+    const requests = stub((_, init) => {
+      if (init.method === "GET") return writerJson(paused);
+      return locked
+        ? writerFailure("chapter.streaming_locked", 423)
+        : writerStream(...writerSuccess(input.operation));
+    });
+    const recovery = new WriterReconciler(client, input, noop);
+    const first = Promise.allSettled([recovery.start()]);
+    await advance(300_000);
+    expect(await first).toMatchObject([
+      {
+        status: "fulfilled",
+        value: { kind: "outcome_unknown", cause: { errorCode: "chapter.streaming_locked" } }
+      }
+    ]);
+    const turn = ["GET", "POST"];
+    expect(requests.map((r) => r.init.method)).toEqual(Array.from({ length: 23 }, () => turn).flat());
+    expect(vi.getTimerCount()).toBe(0);
+    locked = false;
+    await advance(300_000);
+    expect(requests).toHaveLength(46);
+    await expect(recovery.continue()).resolves.toMatchObject({
+      kind: "terminal",
+      operation: input.operation
+    });
+    expect(requests.slice(-2).map((r) => r.init.method)).toEqual(turn);
+    for (const { init } of requests) {
+      if (init.method === "POST")
+        expect(new Headers(init.headers).get("idempotency-key")).toBe(
+          input.operation.identity.idempotencyKey
+        );
+    }
+  });
+
+  it.each(["backoff", "reading", "sending"] as const)(
+    "设备在 %s 休眠跨过绝对截止，不自动发 POST",
+    async (when) => {
+      const input = await interrupted();
+      const gate = deferred();
+      let asleep = false;
+      const requests = stub((_, init) => {
+        if (init.method === "POST") return writerStream(...writerSuccess(input.operation));
+        if (asleep || when === "sending") return writerJson(paused);
+        return when === "backoff" ? writerJson(streaming) : gate.promise;
+      });
+      const jump = () => {
+        asleep = true;
+        vi.setSystemTime(Date.now() + 30 * 60_000);
+      };
+      const recovery = new WriterReconciler(client, input, (event) => {
+        if (!asleep && when === "sending" && event.kind === "attempt") jump();
+      });
+      const pending = recovery.start();
+      await advance();
+      if (when !== "sending") jump();
+      gate.resolve(writerJson(paused));
+      await advance(1000);
+      expect(requests.map((r) => r.init.method)).toEqual(["GET"]);
+      expect(vi.getTimerCount()).toBe(0);
+      await expect(pending).resolves.toMatchObject({ kind: "outcome_unknown" });
+      await expect(recovery.continue()).resolves.toMatchObject({
+        kind: "terminal",
+        operation: input.operation
+      });
+      expect(requests.map((r) => r.init.method)).toEqual(["GET", "GET", "POST"]);
+    }
+  );
+
+  it.each(["before", "after"] as const)(
+    "迟到的清理在继续对账 %s 收敛，已接纳的 done 只交付一次",
+    async (order) => {
+      const input = await interrupted();
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const cancel = vi.fn(() => gate);
+      let source!: ReadableStreamDefaultController<Uint8Array>;
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          source = controller;
+        },
+        cancel
+      });
+      const requests = stub((_, init) =>
+        init.method === "GET"
+          ? writerJson(paused)
+          : new Response(stream, { headers: { "content-type": "text/event-stream" } })
+      );
+      const recovery = new WriterReconciler(client, input, noop);
+      const first = recovery.start();
+      await advance(299_900);
+      source.enqueue(writerBytes(...writerSuccess(input.operation)));
+      await advance(100);
+      await expect(first).resolves.toMatchObject({ kind: "outcome_unknown" });
+      const lockedDuringCancellation = stream.locked;
+      if (order === "before") {
+        release();
+        await advance();
+      }
+      const resumed = Promise.allSettled([recovery.continue()]);
+      await advance();
+      if (order === "after") release();
+      await advance();
+      expect(await resumed).toMatchObject([
+        {
+          status: "fulfilled",
+          value: { kind: "terminal", operation: input.operation, state: { status: "completed" } }
+        }
+      ]);
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(lockedDuringCancellation).toBe(true);
+      expect(requests.map((r) => r.init.method)).toEqual(["GET", "POST"]);
+      expect(stream.locked).toBe(false);
+      await expect(recovery.continue()).rejects.toThrow("重复");
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  );
 
   it.each(["wrong_project", "invalid", "invalidated"] as const)(
     "元数据 %s 没有提交权限",
