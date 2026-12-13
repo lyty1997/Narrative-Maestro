@@ -10,9 +10,11 @@ import type { ChapterResource } from "@narrative-maestro/shared";
 import LinkModule from "next/link.js";
 import * as React from "react";
 
+import { ApiClientContractError } from "../../api/client.ts";
 import { presentApiError } from "../../api/errors.ts";
 import { presentChapterStatus, presentDraftStatus } from "../../api/statuses.ts";
 import { AppState } from "../../ui/app-state.tsx";
+import { AppStateFrame } from "../../ui/app-state-frame.tsx";
 import { SessionDate } from "../auth/session-date.tsx";
 import { useWorkspaceProject } from "../workspace/project-context.tsx";
 import { workspaceModulePath } from "../workspace/routes.ts";
@@ -125,6 +127,18 @@ function ChapterReadFailure({
   error,
   retry
 }: Readonly<{ error: unknown; retry: () => Promise<unknown> }>): React.ReactElement {
+  // 损坏的成功响应在数据进入各槽位之前已被拒绝。这里不能假装成可重试的网络错误。
+  if (error instanceof ApiClientContractError && error.reason === "malformed_success_envelope")
+    return (
+      <AppStateFrame
+        eyebrow="章节详情"
+        title="章节读取失败"
+        description="章节数据格式不符合要求，暂时无法显示。请联系维护者。"
+        tone="danger"
+        role="alert"
+        actions={[]}
+      />
+    );
   return (
     <AppState
       model={{
@@ -225,7 +239,12 @@ function ProjectChapterDetail({
         </p>
       </header>
       <section className={styles["summary"]} aria-labelledby="chapter-summary-title">
-        <h2 id="chapter-summary-title">章节概况</h2>
+        <div className={styles["summaryHeading"]}>
+          <h2 id="chapter-summary-title">章节概况</h2>
+          {query.retainedChapter !== null && query.fetchStatus !== "idle" ? (
+            <p role="status">正在刷新章节信息，操作暂不可用。</p>
+          ) : null}
+        </div>
         <dl>
           <div>
             <dt>章节 ID</dt>
@@ -263,11 +282,9 @@ function ProjectChapterDetail({
           </div>
         </dl>
       </section>
-      {query.retainedChapter === null ? null : query.fetchStatus !== "idle" ? (
-        <p role="status">正在刷新章节信息，操作暂不可用。</p>
-      ) : (
+      {query.retainedChapter !== null && query.fetchStatus === "idle" ? (
         <ChapterReadFailure error={query.error} retry={query.refetch} />
-      )}
+      ) : null}
       {SLOT_LABELS.map(([name, label]) => {
         const Slot = slots?.[name];
         return Slot === undefined ? null : (

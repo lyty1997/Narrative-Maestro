@@ -69,6 +69,20 @@
   background: #fff;
 }
 
+.summaryHeading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.summaryHeading p {
+  margin: 0;
+  font-size: 0.8rem;
+  color: #52665a;
+}
+
 .summary h2 {
   font-size: 1.15rem;
 }

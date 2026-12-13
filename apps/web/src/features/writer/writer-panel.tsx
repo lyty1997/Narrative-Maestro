@@ -63,11 +63,13 @@ function Entry({
 function CurrentBody({ projectId, chapter, interactive }: ChapterDetailSlotProps): React.ReactElement {
   const current = useChapterDetail(projectId, chapter.id.toLowerCase(), true);
   if (current.isPending) return <p role="status">正在读取已保存正文…</p>;
-  if (current.chapter?.git_ref !== chapter.git_ref) {
+  if (current.publishedVersion?.gitRef !== chapter.git_ref) {
     return (
       <div className={styles["row"]}>
         <p role="alert">
-          {current.error ? presentApiError(current.error).message : "章节版本已变化，请重新读取正文。"}
+          {current.publishedVersion === null && current.error
+            ? presentApiError(current.error).message
+            : "章节版本已变化，请重新读取正文。"}
         </p>
         <button
           type="button"
@@ -85,7 +87,7 @@ function CurrentBody({ projectId, chapter, interactive }: ChapterDetailSlotProps
     <div className={styles["manuscript"]}>
       <h3>当前已保存正文</h3>
       <div className={styles["body"]} role="region" aria-label="当前已保存正文" tabIndex={0}>
-        {current.chapter.content_markdown}
+        {current.publishedVersion.markdown}
       </div>
     </div>
   );

@@ -61,6 +61,8 @@ export type ChapterDetailQueryResult = Pick<
   readonly chapter: Readonly<ChapterResource> | null;
   // 只用于保持已有 UI 所有者挂载，读取尚未完成时不能作为动作授权。
   readonly retainedChapter: Readonly<ChapterResource> | null;
+  // 只读展示已从 Git 取得的固定版本。调用方须核对元数据的 git_ref，不可用作当前章节或写入证明。
+  readonly publishedVersion: { readonly gitRef: string; readonly markdown: string } | null;
 };
 
 export interface ChapterRoute {
@@ -324,7 +326,15 @@ export function useChapterDetail(
     },
     [refresh]
   );
+  // 审核交接会失效两种详情，但不会修改同一 Git 提交的正文。只取经身份与模式校验的成功响应，
+  // 不保留读取失败、会话退出或条目被替换时的数据，也不改变当前版本与交互授权的判定。
+  const body = projection.chapter;
+  const publishedVersion =
+    includeContent && !isPending && query.isSuccess && body?.git_ref && body.content_markdown !== undefined
+      ? { gitRef: body.git_ref, markdown: body.content_markdown }
+      : null;
   return {
+    publishedVersion,
     chapter: isSuccess ? projection.chapter : null,
     retainedChapter,
     error,

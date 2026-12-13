@@ -6919,3 +6919,11 @@ Chrome 使用临时受控页面、模拟 API 与测试编辑槽，在 1440×900 
 参考 [Page Visibility](https://developer.mozilla.org/en-US/docs/Web/API/Page_Visibility_API)、[浏览器时钟](https://developer.mozilla.org/en-US/docs/Web/API/Performance/now) 与 TanStack [焦点刷新](https://tanstack.com/query/latest/docs/framework/react/guides/window-focus-refetching)、[网络模式](https://tanstack.com/query/latest/docs/framework/react/guides/network-mode)和 [QueryObserver](https://tanstack.com/query/latest/docs/reference/QueryObserver)，按已验证的章节与审核请求串行观察元数据。首次立即读取，随后等待 1、2、4、8、15 秒，再按 15 秒间隔读取。隐藏时释放定时器和在途读取，恢复时沿用绝对截止。五分钟后只允许手工单读。离开审核时在本次提交中失效两种详情和列表，不触发正文请求。
 
 两轮审查验证同请求读取被替换、断网单读、时钟回拨和恢复后清除旧错误。回拨 60 秒曾让实际 GET 从 23 降至 17，改为显式刷新并同时限制单调时间和墙钟时间。审核交接若使 Writer 在途正文失效，由 Writer 在原窗口内重新读取，未确认的写操作仍须拒绝失效证据。隔离 PostgreSQL 两组回归 91 项通过，2 个子进程入口按条件跳过。两个独立客户端 4 次真实元数据 GET，Git 与模型调用为零，事件和幂等记录数不变。定向回归 274 项通过。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过 2571 项，1 项真实模型调用跳过。Web 生产构建通过。
+
+### 2026-12-13 | #250 自动审核面板与章节状态交接
+
+按 [W3C 状态消息](https://www.w3.org/WAI/WCAG22/Understanding/status-messages.html)、MDN [inert](https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Global_attributes/inert) 与 [focus](https://developer.mozilla.org/en-US/docs/Web/API/HTMLElement/focus) 检查读屏标签与键盘操作。章节工作台用 #248 和 #249 显示审核阶段、来源、短编号与安全失败文案。历史记录只提示缺失依据，损坏的成功响应关闭操作。暂停后的刷新只读一次，同一请求可恢复按钮焦点，用户已移开时不抢回。离开审核即撤下面板，报告和用户决策由 #165 跟进。
+
+两轮审查修正交接导致同一 Git 版本正文消失、新版本提示错误和轮询期间页面跳动。Writer 只能显示本章同一提交的已校验正文，不恢复已失效的读取或写入权限。单独传入错误参数、移除版本核对均触发回归。Chrome 生产构建在 1440 与 390 像素宽度用可控响应、[时钟](https://playwright.dev/docs/clock)和可见性事件各验证十种页面，合计 20 次章节元数据 GET，零写入和幂等键。读取时操作锁定，面板位移由约 43 像素降至 0。
+
+#187 阶段联测使用隔离的 Hono、PostgreSQL、Valkey、Gitea 和模拟模型，运行桌面提前关第二页、窄屏双页等待与不延迟审核的单页场景。每轮仅一次生成，自动审核请求、关联报告各一，页面显示待作者审核和同一提交的已保存正文。定向回归 310 项通过。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过 2601 项，1 项真实模型调用跳过。Web 生产构建通过。

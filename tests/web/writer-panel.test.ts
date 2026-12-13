@@ -112,7 +112,15 @@ describe("#244 真实章节路由挂载 Writer 面板", () => {
     const { requests } = await mountChapterWorkspace(() => writerJson(chapter));
     await screen.findByRole("heading", { name: chapter.title });
     expect(screen.queryByRole("button", { name: /生成|停止接收/u })).toBeNull();
-    expect(requests).toHaveLength(1);
+    // 已进入审核的页面还会立即观察同一个请求。两次均不得触发 Writer、规则或正文读取。
+    const count = chapter.status === "REVIEWING" ? 2 : 1;
+    await waitFor(() => {
+      expect(requests).toHaveLength(count);
+    });
+    for (const { path, init } of requests) {
+      expect([path, init.method]).toEqual([`/api/v1/chapters/${CHAPTER}?include_content=false`, "GET"]);
+      expect(new Headers(init.headers).has("Idempotency-Key")).toBe(false);
+    }
   });
 
   it.each(["missing", "empty", "wrong", "unauthorized", "invalid"] as const)(
