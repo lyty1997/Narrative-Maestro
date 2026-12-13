@@ -1,0 +1,98 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：章节元数据和功能挂载区域的响应式布局。
+ */
+
+.detail {
+  display: grid;
+  min-width: 0;
+  gap: 1.2rem;
+  color: #202b27;
+}
+
+.back {
+  width: fit-content;
+  color: #2f6d54;
+  font-weight: 650;
+  text-decoration: none;
+}
+
+.back:focus-visible {
+  outline: 3px solid rgb(47 109 84 / 30%);
+  outline-offset: 3px;
+}
+
+.header h1,
+.summary h2 {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.eyebrow {
+  margin: 0 0 0.4rem;
+  color: #557263;
+  font-weight: 700;
+}
+
+.badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin: 0.8rem 0 0;
+}
+
+.badges span {
+  padding: 0.3rem 0.65rem;
+  border-radius: 999px;
+  background: #eef4ef;
+  color: #35634a;
+  font-size: 0.86rem;
+}
+
+.badges [data-tone="warning"],
+.badges [data-tone="danger"] {
+  background: #fff2e8;
+  color: #87522e;
+}
+
+.summary,
+.slot {
+  min-width: 0;
+  padding: 1.25rem;
+  border: 1px solid #dbe4de;
+  border-radius: 1rem;
+  background: #fff;
+}
+
+.summary h2 {
+  font-size: 1.15rem;
+}
+
+.summary dl {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem 1.5rem;
+  margin: 1.2rem 0 0;
+}
+
+.summary dt {
+  color: #65776c;
+  font-size: 0.84rem;
+}
+
+.summary dd {
+  margin: 0.3rem 0 0;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 760px) {
+  .summary,
+  .slot {
+    padding: 1rem;
+  }
+
+  .summary dl {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

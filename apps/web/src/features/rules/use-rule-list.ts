@@ -7,23 +7,21 @@
  */
 
 import { UuidSchema, type RuleResource } from "@narrative-maestro/shared";
-import {
-  type Query,
-  type QueryClient,
-  useQueryClient,
-  type InfiniteData,
-  type UseInfiniteQueryResult
-} from "@tanstack/react-query";
+import { type Query, type QueryClient, useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import { useCallback, useMemo } from "react";
 
 import { canonicalizeRuleListFilters, qk, type RuleQueryFilters } from "../../api/query-keys.ts";
 import { readCommittedQuery, readWithQuerySignal } from "../../api/query-cache.ts";
 import { isTemporaryApiReadFailure, ApiClientContractError, ApiError } from "../../api/client.ts";
 import { CursorPageContractError } from "../../api/cursor-page.ts";
-import { createRuleListInfiniteQueryOptions } from "../../api/query-options.ts";
-import { queryInvalidationGeneration } from "../../api/query-policy.ts";
+import {
+  hasVerifiedCursorPages,
+  createRuleListInfiniteQueryOptions,
+  CursorReadAuthorityError,
+  withCursorChain
+} from "../../api/query-options.ts";
 import { isRetiredSessionQueryClient } from "../../api/session-query-client.ts";
-import { useCursorList } from "../../api/use-cursor-list.ts";
+import { useCursorList, type CursorListResult } from "../../api/use-cursor-list.ts";
 import { fetchRuleListPage, RuleListIdentityError, type RuleListPage, type RuleListScope } from "./api.ts";
 
 const EMPTY_RULES: readonly Readonly<RuleResource>[] = Object.freeze([]);
@@ -41,6 +39,7 @@ export function isInvalidRuleListAuthority(error: unknown): boolean {
         error.errorCode === "request.invalid_cursor")) ||
     (error instanceof ApiClientContractError && !isTemporaryApiReadFailure(error)) ||
     error instanceof CursorPageContractError ||
+    error instanceof CursorReadAuthorityError ||
     error instanceof RuleListIdentityError ||
     error instanceof RuleListProjectionError
   );
@@ -49,32 +48,6 @@ export function isInvalidRuleListAuthority(error: unknown): boolean {
 type RulePages = InfiniteData<RuleListPage, string | null>;
 type RuleRows = readonly Readonly<RuleResource>[];
 type RuleQuery = Pick<Query<RuleListPage, Error, RulePages>, "state">;
-type RulePagePrefix = Readonly<{ query: RuleQuery; data: RulePages; generation: number | undefined }>;
-// 视图可以在翻页期间交接。原始数据、响应页和临时错误都指向选定游标时的同一份前缀。
-const pagePrefixes = new WeakMap<object, RulePagePrefix>();
-
-function matchesPrefix(client: QueryClient, query: RuleQuery | undefined, prefix: RulePagePrefix): boolean {
-  return (
-    prefix.query === query &&
-    prefix.data === query.state.data &&
-    prefix.generation === queryInvalidationGeneration(client, query)
-  );
-}
-
-function hasVerifiedRulePages(client: QueryClient, query: RuleQuery): boolean {
-  const state = query.state;
-  if (state.status === "success" && state.data) {
-    // 取消会把 isInvalidated 一起回滚，无法撤销读取期间的显式失效。
-    const prefix = pagePrefixes.get(state.data);
-    return !state.isInvalidated && (!prefix || matchesPrefix(client, query, prefix));
-  }
-  if (state.status !== "error" || state.fetchMeta?.fetchMore?.direction !== "forward" || !state.error) {
-    return false;
-  }
-  const prefix = pagePrefixes.get(state.error);
-  return prefix !== undefined && matchesPrefix(client, query, prefix);
-}
-
 class RulePageChain {
   readonly rows: Readonly<RuleResource>[] = [];
   private readonly cursors = new Set<string | null>();
@@ -142,64 +115,11 @@ export function projectAuthoritativeRules(data: RulePages, scope: Readonly<RuleL
 function ruleListOptions(client: QueryClient, scope: Readonly<RuleListScope>) {
   const filters = { chapter_number: scope.chapterNumber, volume_id: scope.volumeId };
   const key = qk.rules(scope.projectId, filters);
-  const cached = () =>
-    client.getQueryCache().find<RuleListPage, Error, RulePages>({ queryKey: key, exact: true });
-  const reads = new WeakMap<AbortSignal, { chain: RulePageChain; prefix?: RulePagePrefix }>();
-  const options = createRuleListInfiniteQueryOptions(scope.projectId, filters, async (request, context) => {
-    if (isRetiredSessionQueryClient(client)) throw new DOMException("Session 已轮换", "AbortError");
-    let read = reads.get(context.signal);
-    if (!read) {
-      read = { chain: new RulePageChain(scope) };
-      // 只有首个 GET 就带游标时才接续缓存。整链刷新和网络重试都沿用同一份起点证据。
-      if (request.cursor !== undefined) {
-        const query = cached();
-        const prefix = query?.state.data && pagePrefixes.get(query.state.data);
-        if (!prefix || !matchesPrefix(client, query, prefix))
-          throw new Error("规则列表已失效，请从首页重新读取");
-        read.prefix = prefix;
-        read.chain.restore(prefix.data);
-      }
-      reads.set(context.signal, read);
-    }
-    const { chain, prefix } = read;
-    try {
-      const page = await fetchRuleListPage(request, context);
-      context.signal.throwIfAborted();
-      chain.append(page, request.cursor ?? null);
-      if (prefix) pagePrefixes.set(page, prefix);
-      return page;
-    } catch (error: unknown) {
-      if (
-        prefix?.generation !== undefined &&
-        !context.signal.aborted &&
-        error instanceof Error &&
-        isTemporaryApiReadFailure(error) &&
-        !isInvalidRuleListAuthority(error)
-      )
-        pagePrefixes.set(error, prefix);
-      throw error;
-    }
-  });
-  return {
-    ...options,
-    // Query 在 queryFn 兑现之后才提交。这里是 setData 发布 success、清除失效标记前的同步校验点。
-    // 保持原有的不做结构共享策略，行投影、整链重读和手工写入没有待接续页，直接返回。
-    structuralSharing(previous: unknown, next: unknown): unknown {
-      if (!next || typeof next !== "object" || !("pages" in next) || !Array.isArray(next.pages)) return next;
-      const last: unknown = next.pages.at(-1);
-      if (!last || typeof last !== "object") return next;
-      const prefix = pagePrefixes.get(last);
-      if (!prefix) return next;
-      pagePrefixes.delete(last);
-      if (
-        previous !== prefix.data ||
-        !matchesPrefix(client, cached(), prefix) ||
-        !hasVerifiedRulePages(client, prefix.query)
-      )
-        throw new Error("规则列表已失效，请从首页重新读取");
-      return next;
-    }
-  };
+  return createRuleListInfiniteQueryOptions(
+    scope.projectId,
+    filters,
+    withCursorChain(client, key, fetchRuleListPage, () => new RulePageChain(scope))
+  );
 }
 
 /** 创建冲突和 PATCH 对账都要求重读唯一章节。离线暂停也归查询 owner 管理。 */
@@ -224,26 +144,9 @@ export async function readFreshRuleChapter(
   return rows[0] ?? null;
 }
 
-type RawRuleListQueryResult = UseInfiniteQueryResult<RuleRows | RuleListProjectionError>;
-
-export type RuleListQueryResult = Pick<
-  RawRuleListQueryResult,
-  | "error"
-  | "status"
-  | "fetchStatus"
-  | "isPending"
-  | "isError"
-  | "isSuccess"
-  | "isFetching"
-  | "isRefetching"
-  | "isFetchingNextPage"
-  | "isFetchNextPageError"
-  | "hasNextPage"
-  | "refetch"
-> & {
+export type RuleListQueryResult = CursorListResult<RuleRows> & {
   readonly rules: readonly Readonly<RuleResource>[];
   readonly readCurrentRules: () => readonly Readonly<RuleResource>[] | undefined;
-  readonly loadMore: () => Promise<void>;
 };
 
 export function useRuleList(projectId: string, filters: RuleQueryFilters = {}): RuleListQueryResult {
@@ -281,50 +184,36 @@ export function useRuleList(projectId: string, filters: RuleQueryFilters = {}): 
       const { data, error } = query.state;
       if (
         !data ||
-        isInvalidRuleListAuthority(error) ||
+        (isInvalidRuleListAuthority(error) && !(error instanceof CursorReadAuthorityError)) ||
         options.select(data) instanceof RuleListProjectionError
       )
         return "stop";
-      if (!hasVerifiedRulePages(client, query)) return "refresh";
-      // TanStack 在 fetch 通知之前就固定了旧页，通知内也可能同步替换缓存。
-      pagePrefixes.set(data, { query, data, generation: queryInvalidationGeneration(client, query) });
-      return "next";
+      if (error instanceof CursorReadAuthorityError) return "refresh";
+      return hasVerifiedCursorPages(client, query) ? "next" : "refresh";
     },
     [client, options]
   );
-  const { query, current, refetch, loadMore } = useCursorList(options, pageAccess);
+  const { result, rows, current } = useCursorList(
+    options,
+    pageAccess,
+    () => new CursorReadAuthorityError("规则列表已失效，请刷新")
+  );
   const readCurrentRules = useCallback((): RuleRows | undefined => {
     if (!current()) return undefined;
     const query = client
       .getQueryCache()
       .find<RuleListPage, Error, RulePages>({ queryKey: options.queryKey, exact: true });
-    if (!query?.state.data || query.state.fetchStatus !== "idle" || !hasVerifiedRulePages(client, query))
+    if (
+      !query?.state.data ||
+      query.state.fetchStatus !== "idle" ||
+      isInvalidRuleListAuthority(query.state.error) ||
+      !hasVerifiedCursorPages(client, query)
+    )
       return undefined;
     const rows = options.select(query.state.data);
     return rows instanceof RuleListProjectionError ? undefined : rows;
   }, [client, options, current]);
-  const projection = query.data;
-  const damaged = projection instanceof RuleListProjectionError;
-  const error = query.error ?? (damaged ? projection : null);
-  const invalidAuthority = isInvalidRuleListAuthority(error);
-
-  return {
-    rules: damaged || invalidAuthority ? EMPTY_RULES : (projection ?? EMPTY_RULES),
-    readCurrentRules,
-    error,
-    status: damaged ? "error" : query.status,
-    fetchStatus: query.fetchStatus,
-    isPending: query.isPending,
-    isError: query.isError || damaged,
-    isSuccess: query.isSuccess && !damaged,
-    isFetching: query.isFetching,
-    isRefetching: query.isRefetching,
-    isFetchingNextPage: query.isFetchingNextPage,
-    isFetchNextPageError: query.isFetchNextPageError,
-    hasNextPage: !damaged && !invalidAuthority && query.hasNextPage,
-    refetch,
-    loadMore
-  };
+  return { ...result, rules: rows ?? EMPTY_RULES, readCurrentRules };
 }
 
 /** 供 Writer 与作者意图功能复用的精确 chapter + volume 选择，状态仍来自权威 list query。 */

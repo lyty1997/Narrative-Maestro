@@ -15,7 +15,11 @@ import {
 import type { QueryClient } from "@tanstack/react-query";
 
 import { ApiError, type OperationIdentity } from "../../api/client.ts";
-import { classifyIdempotentWriteFailure, parseFormJsonObject } from "../../api/operation-utils.ts";
+import {
+  classifyIdempotentWriteFailure,
+  parseFormJsonObject,
+  WriteDispatch
+} from "../../api/operation-utils.ts";
 import { projectCreateOwners } from "../../api/project-create-owner.ts";
 import { createIdempotencyKey, type IdempotencyKey } from "../../api/idempotency.ts";
 import { invalidateOutlineTree } from "../../api/query-cache.ts";
@@ -172,6 +176,8 @@ export function createOutlineCreateController(
   let disposed = false;
   const listeners = new Set<() => void>();
   interface Attempt {
+    dispatch: WriteDispatch;
+    editing: Extract<OutlineCreateState, { kind: "editing" }> | null;
     operation: FrozenOutlineCreateOperation;
     abort: AbortController;
     promise: Promise<OutlineNodeResource | undefined>;
@@ -216,7 +222,13 @@ export function createOutlineCreateController(
     const promise = new Promise<OutlineNodeResource | undefined>((resolve) => {
       settle = resolve;
     });
-    const current: Attempt = { operation, abort, promise };
+    const current: Attempt = {
+      operation,
+      abort,
+      promise,
+      dispatch: new WriteDispatch(),
+      editing: state.kind === "editing" ? state : null
+    };
     active = current;
     publish({ kind: "submitting", form, operation });
     const valid = (): boolean =>
@@ -255,15 +267,17 @@ export function createOutlineCreateController(
               assertWriteActive
             ),
           abort.signal,
-          assertActive
+          assertActive,
+          current.dispatch
         );
       } catch (error: unknown) {
         if (!valid()) return undefined;
-        const failure = classifyIdempotentWriteFailure(error, wasPending, [
-          "project.not_found",
-          "outline.not_found",
-          "outline.order_conflict"
-        ]);
+        const failure = classifyIdempotentWriteFailure(
+          error,
+          wasPending,
+          ["project.not_found", "outline.not_found", "outline.order_conflict"],
+          current.dispatch
+        );
         let refreshError: unknown = null;
         if (
           failure === "settled" &&
@@ -284,7 +298,10 @@ export function createOutlineCreateController(
             form,
             error,
             refreshError,
-            baseline: failure === "settled" ? Object.freeze({ operation, error }) : null
+            baseline:
+              failure === "settled"
+                ? Object.freeze({ operation, error })
+                : (current.editing?.baseline ?? null)
           });
         } else publish({ kind: "settlement_pending", form, operation, error });
         return undefined;
@@ -322,6 +339,7 @@ export function createOutlineCreateController(
       if (state.kind !== "submitting" || active?.rejected) return undefined;
       const node = active?.confirmed;
       if (node) return { ...state, kind: "succeeded", node, refreshError: new Error("大纲树读取已中断") };
+      if (active?.editing && !active.dispatch.mayHaveWritten) return active.editing;
       return { ...state, kind: "settlement_pending", error: null };
     },
     confirmRefresh(operation) {

@@ -5,7 +5,7 @@
  */
 
 import { ERROR_HTTP_STATUS, type ErrorCode } from "@narrative-maestro/shared";
-import { ApiClientContractError, ApiError } from "./client.ts";
+import { ApiClientContractError, ApiError, type RequestGuard } from "./client.ts";
 
 const RESPONSE_FAILURES = new Set([
   "unexpected_content_type",
@@ -38,11 +38,31 @@ export function parseFormJsonObject(
   return parsed as Record<string, unknown>;
 }
 
-/** 本地等待有界；服务端可能仍在提交，因此超时必须沿用未知结果处理。 */
+/** 每次尝试独立计数。首次发送前及 CSRF 明确拒绝后，只有预备读取在途。 */
+export class WriteDispatch {
+  private started = false;
+
+  get mayHaveWritten(): boolean {
+    return this.started;
+  }
+
+  guard(assertActive: () => void): RequestGuard {
+    // 不报告请求阶段的执行器一经调用就可能已发送，不能仅凭网络错误解除冻结。
+    this.started = true;
+    return (stage) => {
+      if (stage === "preparing") this.started = false;
+      assertActive();
+      if (stage === "sending") this.started = true;
+    };
+  }
+}
+
+/** 本地等待有界，超时后根据发送阶段判断是否需要对账。 */
 export async function waitForWriteOperation<T>(
-  operation: (signal: AbortSignal, assertActive: () => void) => Promise<T>,
+  operation: (signal: AbortSignal, assertActive: RequestGuard) => Promise<T>,
   parentSignal: AbortSignal,
-  assertActive: () => void
+  assertActive: () => void,
+  dispatch = new WriteDispatch()
 ): Promise<T> {
   const deadline = new AbortController();
   const timer = setTimeout(() => {
@@ -57,7 +77,7 @@ export async function waitForWriteOperation<T>(
     return await waitForOperation(
       Promise.resolve().then(() => {
         assertWriteActive();
-        return operation(signal, assertWriteActive);
+        return operation(signal, dispatch.guard(assertWriteActive));
       }),
       signal
     );
@@ -70,8 +90,10 @@ export async function waitForWriteOperation<T>(
 export function classifyIdempotentWriteFailure(
   error: unknown,
   wasPending: boolean,
-  finalCodes: readonly ErrorCode[]
+  finalCodes: readonly ErrorCode[],
+  dispatch: WriteDispatch
 ): "settled" | "rejected" | "unknown" {
+  if (!dispatch.mayHaveWritten) return wasPending ? "unknown" : "rejected";
   if (error instanceof ApiError) {
     if (error.httpStatus === ERROR_HTTP_STATUS[error.errorCode] && finalCodes.includes(error.errorCode))
       return "settled";

@@ -16,7 +16,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { ApiError, type OperationIdentity } from "../../api/client.ts";
-import { classifyIdempotentWriteFailure } from "../../api/operation-utils.ts";
+import { classifyIdempotentWriteFailure, WriteDispatch } from "../../api/operation-utils.ts";
 import { createIdempotencyKey, type IdempotencyKey } from "../../api/idempotency.ts";
 import { invalidateProjectList } from "../../api/query-cache.ts";
 import { ProjectCreateFormSchema, submitProjectCreate, type ProjectCreateBody } from "./api.ts";
@@ -110,13 +110,8 @@ export interface ProjectCreateController {
   readonly continueCreate: () => Promise<Readonly<ProjectResource> | undefined>;
 }
 
-type ProjectCreateExecutor = (
-  body: ProjectCreateBody,
-  identity: OperationIdentity
-) => Promise<Readonly<ProjectResource>>;
-
 export interface ProjectCreateControllerDependencies {
-  readonly execute?: ProjectCreateExecutor;
+  readonly execute?: typeof submitProjectCreate;
   readonly createKey?: () => IdempotencyKey;
   readonly createTraceId?: () => string;
   readonly invalidateList?: (queryClient: QueryClient) => Promise<void>;
@@ -171,8 +166,12 @@ export function freezeProjectCreateOperation(
   return freezeProjectCreateOperationWithNewIdentity(frozenBody(input), createKey, createTraceId);
 }
 
-function classifyFailure(error: unknown, wasPending: boolean): ClassifiedProjectCreateFailure {
-  if (error instanceof ApiError) {
+function classifyFailure(
+  error: unknown,
+  wasPending: boolean,
+  dispatch: WriteDispatch
+): ClassifiedProjectCreateFailure {
+  if (dispatch.mayHaveWritten && error instanceof ApiError) {
     if (error.errorCode === "request.idempotency_in_progress") {
       return { kind: "settlement_pending", reason: "processing" };
     }
@@ -180,10 +179,12 @@ function classifyFailure(error: unknown, wasPending: boolean): ClassifiedProject
       return { kind: "settlement_pending", reason: "retryable_gitea" };
     }
   }
-  const failure = classifyIdempotentWriteFailure(error, wasPending, [
-    "project.title_conflict",
-    "template.not_found"
-  ]);
+  const failure = classifyIdempotentWriteFailure(
+    error,
+    wasPending,
+    ["project.title_conflict", "template.not_found"],
+    dispatch
+  );
   if (failure === "settled" && error instanceof ApiError) return { kind: "known_failure", error };
   if (failure === "rejected") return { kind: "failed" };
   // fetch 未取得 Response、abort 或响应损坏都不能证明服务端没有完成 create。
@@ -202,8 +203,17 @@ export function useProjectCreate(
   const createKey = dependencies.createKey ?? (() => createIdempotencyKey("project.create"));
   const createTraceId = dependencies.createTraceId ?? createUuidV7;
   const invalidateList = dependencies.invalidateList ?? invalidateProjectList;
-  const mutation = useMutation<Readonly<ProjectResource>, unknown, FrozenProjectCreateOperation>({
-    mutationFn: (operation) => execute(operation.body, operation.identity),
+  const mutation = useMutation<
+    Readonly<ProjectResource>,
+    unknown,
+    { operation: FrozenProjectCreateOperation; dispatch: WriteDispatch }
+  >({
+    mutationFn: ({ operation, dispatch }) =>
+      execute(
+        operation.body,
+        operation.identity,
+        dispatch.guard(() => undefined)
+      ),
     retry: false
   });
   const [state, setReactState] = useState<ProjectCreateState>({
@@ -274,10 +284,11 @@ export function useProjectCreate(
       publish({ kind: "submitting", form: operation.body, operation });
       const promise = (async (): Promise<Readonly<ProjectResource> | undefined> => {
         let project: Readonly<ProjectResource>;
+        const dispatch = new WriteDispatch();
         try {
-          project = await mutation.mutateAsync(operation);
+          project = await mutation.mutateAsync({ operation, dispatch });
         } catch (error: unknown) {
-          const failure = classifyFailure(error, wasPending);
+          const failure = classifyFailure(error, wasPending, dispatch);
           if (failure.kind === "settlement_pending") {
             publish({
               kind: "settlement_pending",

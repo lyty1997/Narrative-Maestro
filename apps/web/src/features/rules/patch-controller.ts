@@ -12,7 +12,12 @@ import {
 import type { QueryClient } from "@tanstack/react-query";
 
 import { ApiClientContractError, ApiError, type RequestContext } from "../../api/client.ts";
-import { equalOperationJson, waitForOperation, waitForWriteOperation } from "../../api/operation-utils.ts";
+import {
+  equalOperationJson,
+  waitForOperation,
+  waitForWriteOperation,
+  WriteDispatch
+} from "../../api/operation-utils.ts";
 import { invalidateRuleLists } from "../../api/query-cache.ts";
 import {
   isRetiredSessionQueryClient,
@@ -272,6 +277,7 @@ export function createRulePatchController(
     const task = async (): Promise<RuleResource | undefined> => {
       if (!valid()) return undefined;
       if (mode === "read") return reconcile(originalError);
+      const dispatch = new WriteDispatch();
       let updated: RuleResource;
       try {
         updated = checked(
@@ -285,7 +291,8 @@ export function createRulePatchController(
                 assertWriteActive
               ),
             abort.signal,
-            assertActive
+            assertActive,
+            dispatch
           )
         );
         const expectedRevision = attempt.base.revision + (Object.keys(attempt.body).length > 1 ? 1 : 0);
@@ -315,7 +322,7 @@ export function createRulePatchController(
           finish({ kind: "failed_closed", attempt, error });
           return undefined;
         }
-        if (unknownFailure(error)) {
+        if (dispatch.mayHaveWritten && unknownFailure(error)) {
           publish({ kind: "reconciling", attempt });
           return reconcile(error);
         }

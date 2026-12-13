@@ -224,6 +224,40 @@ describe("审核状态所有权、幂等 scope 与错误 ABI", () => {
     ).toBe(false);
   });
 
+  it.each([
+    ["BACKLOG", "streaming", false],
+    ["BACKLOG", "done", false],
+    ["REVISING", "done", false],
+    ["REVISING", null, true],
+    ["DRAFTING", null, false],
+    ["DRAFTING", "paused", true],
+    ["DRAFTING", "done", true],
+    ["DRAFTING", "streaming", true],
+    ["USER_REVIEW", "paused", false],
+    ["USER_REVIEW", "done", true],
+    ["APPROVED", "done", true],
+    ["BLOCKED", "done", true]
+  ] as const)("章节与摘要对 %s / %s 的判断一致", (status, draft_substate, valid) => {
+    const chapter = { ...CHAPTER_RESOURCE, status, draft_substate };
+    expect(ChapterResourceSchema.safeParse(chapter).success).toBe(valid);
+    expect(ChapterSummarySchema.safeParse(chapter).success).toBe(valid);
+  });
+
+  it.each([
+    [null, true],
+    ["abCD012", true],
+    ["a".repeat(64), true],
+    ["", false],
+    ["abcdef", false],
+    ["a".repeat(65), false],
+    ["abcdefg", false],
+    ["abcdef0 ", false]
+  ] as const)("章节与摘要只接受空值或 7–64 位十六进制版本引用 %#", (git_ref, valid) => {
+    const chapter = { ...CHAPTER_RESOURCE, status: "USER_REVIEW", git_ref };
+    expect(ChapterResourceSchema.safeParse(chapter).success).toBe(valid);
+    expect(ChapterSummarySchema.safeParse(chapter).success).toBe(valid);
+  });
+
   it("章节详情仅 REVIEWING 可且必须携带严格自动审核摘要，列表不携带", () => {
     const autoReview = { request_id: REPORT_ID, source: "writer_generated", status: "queued" };
     expect(ChapterResourceSchema.safeParse(CHAPTER_RESOURCE).success).toBe(false);
@@ -243,6 +277,12 @@ describe("审核状态所有权、幂等 scope 与错误 ABI", () => {
     expect(ChapterSummarySchema.parse({ ...CHAPTER_RESOURCE, auto_review: autoReview })).not.toHaveProperty(
       "auto_review"
     );
+  });
+
+  it("正文即使为空也必须指向发布版本，元数据可以没有版本", () => {
+    const chapter = { ...CHAPTER_RESOURCE, status: "USER_REVIEW", content_markdown: "" };
+    expect(ChapterResourceSchema.safeParse(chapter).success).toBe(true);
+    expect(ChapterResourceSchema.safeParse({ ...chapter, git_ref: null }).success).toBe(false);
   });
 
   it("Reviewer 成功只允许 REVIEWING → USER_REVIEW", () => {

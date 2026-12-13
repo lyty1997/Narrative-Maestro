@@ -803,31 +803,47 @@ describe("Rules 工作台", () => {
     expect(api.writes).toHaveLength(0);
   });
 
-  it("查询缓存已更新而界面尚未重绘时，不得使用旧 revision 保存", async () => {
-    const api = backend([rule(1)]);
-    vi.stubGlobal("fetch", api.fetchMock);
-    const { client } = mount();
-    fireEvent.click(await screen.findByRole("button", { name: /第 1 章/u }));
-    const edit = screen.getByRole("form", { name: "编辑章节规则" });
-    fireEvent.change(within(edit).getByLabelText("本章细纲"), { target: { value: "旧表单草稿" } });
-    const key = qk.rules(PROJECT);
-    const previous = client.getQueryData<InfiniteData<RuleListPage, string | null>>(key);
-    expect(previous).toBeDefined();
-    if (previous === undefined) throw new Error("缺少已读取的 Rule 页");
-    await act(async () => {
-      client.setQueryData(key, {
-        ...previous,
-        pages: previous.pages.map((page) => ({
-          ...page,
-          items: [{ ...rule(1), revision: 2, detailed_outline: "新缓存版本" }]
-        }))
+  it.each(["权威重读", "手工替换"])(
+    "%s 已更新缓存而界面尚未重绘时，不得使用旧 revision 保存",
+    async (source) => {
+      const api = backend([rule(1)]);
+      vi.stubGlobal("fetch", api.fetchMock);
+      const { client } = mount();
+      fireEvent.click(await screen.findByRole("button", { name: /第 1 章/u }));
+      const edit = screen.getByRole("form", { name: "编辑章节规则" });
+      fireEvent.change(within(edit).getByLabelText("本章细纲"), { target: { value: "旧表单草稿" } });
+      const key = qk.rules(PROJECT);
+      const previous = client.getQueryData<InfiniteData<RuleListPage, string | null>>(key);
+      if (previous === undefined) throw new Error("缺少已读取的 Rule 页");
+      const items = [{ ...rule(1), revision: 2, detailed_outline: "新缓存版本" }];
+      api.setRows(items);
+      const save = vi.fn(() => {
+        expect(edit).toBeInTheDocument();
+        fireEvent.click(within(edit).getByRole("button", { name: "保存" }));
       });
-      fireEvent.click(within(edit).getByRole("button", { name: "保存" }));
-      await new Promise((resolve) => setTimeout(resolve, 30));
-    });
-    expect(api.writes).toHaveLength(0);
-    expect(await screen.findByText(/旧表单暂不能保存/u)).toBeInTheDocument();
-  });
+      const query = client.getQueryCache().find({ queryKey: key, exact: true });
+      const stop = client.getQueryCache().subscribe((event) => {
+        if (event.query === query && event.type === "updated" && event.action.type === "success") save();
+      });
+      try {
+        await act(async () => {
+          if (source === "权威重读") await client.refetchQueries({ queryKey: key, exact: true });
+          else
+            client.setQueryData(key, {
+              ...previous,
+              pages: previous.pages.map((page) => ({ ...page, items }))
+            });
+        });
+        expect(save).toHaveBeenCalledOnce();
+        expect(
+          await screen.findByText(source === "权威重读" ? /旧表单暂不能保存/u : "规则加载失败")
+        ).toBeInTheDocument();
+        expect(api.writes).toHaveLength(0);
+      } finally {
+        stop();
+      }
+    }
+  );
 
   it("同 revision 的权威行发生内容漂移时保持 fail closed，不能加载后继续写", async () => {
     const api = backend([rule(1)]);

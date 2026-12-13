@@ -1,0 +1,232 @@
+"use client";
+
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：按完整正文模式读取章节，并在消费缓存时核验当前项目归属。
+ */
+
+import { UuidSchema, type ChapterResource } from "@narrative-maestro/shared";
+import {
+  hashKey,
+  useQuery,
+  useQueryClient,
+  type QueryClient,
+  type RefetchOptions,
+  type UseQueryResult
+} from "@tanstack/react-query";
+import { useCallback, useLayoutEffect, useMemo, useState, useSyncExternalStore } from "react";
+
+import { isTemporaryApiReadFailure } from "../../api/client.ts";
+import { qk } from "../../api/query-keys.ts";
+import { createChapterDetailQueryOptions } from "../../api/query-options.ts";
+import { queryInvalidationGeneration, subscribeQueryInvalidations } from "../../api/query-policy.ts";
+import { isRetiredSessionQueryClient } from "../../api/session-query-client.ts";
+import { useViewRefetch } from "../../api/use-view-refetch.ts";
+import {
+  ChapterDetailContractError,
+  ChapterProjectMismatchError,
+  fetchChapterDetail,
+  validateChapterDetail
+} from "./detail-api.ts";
+
+type RawQuery = UseQueryResult<Readonly<ChapterResource>>;
+interface ChapterReadProof {
+  readonly client: QueryClient;
+  readonly query: object;
+  readonly generation: number;
+  readonly chapter: Readonly<ChapterResource>;
+}
+interface CommittedChapterRead extends ChapterReadProof {
+  readonly continuity: symbol;
+  temporaryFailureGeneration?: number;
+}
+// 每个 GET 只能提交一次。所有观察者共享当前 Query 的最后一次提交。
+const pendingReads = new WeakMap<object, ChapterReadProof>();
+const committedReads = new WeakMap<object, CommittedChapterRead>();
+export type ChapterDetailQueryResult = Pick<
+  RawQuery,
+  "error" | "status" | "fetchStatus" | "isPending" | "isError" | "isSuccess" | "isFetching"
+> & {
+  readonly refetch: (settings?: RefetchOptions) => Promise<void>;
+  readonly chapter: Readonly<ChapterResource> | null;
+  // 只用于保持已有 UI 所有者挂载，读取尚未完成时不能作为动作授权。
+  readonly retainedChapter: Readonly<ChapterResource> | null;
+};
+
+export function useChapterDetail(
+  projectId: string,
+  chapterId: string,
+  includeContent: boolean
+): ChapterDetailQueryResult {
+  const client = useQueryClient();
+  if (
+    !UuidSchema.safeParse(projectId).success ||
+    projectId !== projectId.toLowerCase() ||
+    !UuidSchema.safeParse(chapterId).success ||
+    chapterId !== chapterId.toLowerCase() ||
+    typeof includeContent !== "boolean"
+  )
+    throw new ChapterDetailContractError("章节详情需要规范的项目、章节和正文模式");
+  const key = useMemo(() => qk.chapter(chapterId, includeContent), [chapterId, includeContent]);
+  const options = useMemo(() => {
+    const cached = () => client.getQueryCache().find({ queryKey: key, exact: true });
+    return {
+      ...createChapterDetailQueryOptions(chapterId, includeContent, async (request, context) => {
+        if (isRetiredSessionQueryClient(client)) throw new DOMException("Session 已轮换", "AbortError");
+        const query = cached();
+        const generation = query === undefined ? undefined : queryInvalidationGeneration(client, query);
+        if (query === undefined || generation === undefined)
+          throw new ChapterDetailContractError("章节读取缺少可验证的查询身份");
+        const chapter = await fetchChapterDetail(request, context);
+        context.signal.throwIfAborted();
+        if (
+          isRetiredSessionQueryClient(client) ||
+          cached() !== query ||
+          queryInvalidationGeneration(client, query) !== generation
+        )
+          throw new ChapterDetailContractError("章节读取期间已失效，请重新读取");
+        pendingReads.set(chapter, { client, query, generation, chapter });
+        return chapter;
+      }),
+      enabled: () => !isRetiredSessionQueryClient(client),
+      structuralSharing(_previous: unknown, next: unknown): unknown {
+        const proof = next !== null && typeof next === "object" ? pendingReads.get(next) : undefined;
+        const query = cached();
+        // queryFn 返回到缓存提交之间也可能发生失效或 Query 替换。
+        if (
+          proof === undefined ||
+          query === undefined ||
+          proof.client !== client ||
+          proof.query !== query ||
+          queryInvalidationGeneration(client, query) !== proof.generation ||
+          isRetiredSessionQueryClient(client)
+        )
+          throw new ChapterDetailContractError("章节提交缓存时已失效，请重新读取");
+        pendingReads.delete(proof.chapter);
+        // 同一 Query 连续成功时，后一次读取可以先于 React 接纳前一次结果。
+        // 仅延续挂载资格，不把新响应提前交给编辑器。确定失败已删除上一份证明。
+        const previous = committedReads.get(query);
+        const continuity =
+          previous?.chapter.project_id.toLowerCase() === proof.chapter.project_id.toLowerCase()
+            ? previous.continuity
+            : Symbol();
+        committedReads.set(query, { ...proof, continuity });
+        return next;
+      }
+    };
+  }, [chapterId, client, includeContent, key]);
+  const query: RawQuery = useQuery(options);
+  const hash = hashKey(key);
+  // Query observer 不一定把“失效但未重读”视为已使用字段变化；订阅 Query 身份和失效代次本身。
+  const subscribeCache = useCallback(
+    (listener: () => void) =>
+      client.getQueryCache().subscribe((event) => {
+        if (event.query.queryHash !== hash) return;
+        // React 可能把连续的 404 和 503 合成一次渲染。必须在确定性错误提交时
+        // 撤销旧数据的证明，不能等界面观察到某个中间状态。
+        if (event.type === "updated" && event.action.type === "error") {
+          const proof = committedReads.get(event.query);
+          const generation = queryInvalidationGeneration(client, event.query);
+          if (proof && generation !== undefined && isTemporaryApiReadFailure(event.action.error))
+            proof.temporaryFailureGeneration = generation;
+          else committedReads.delete(event.query);
+        }
+        if (event.type === "removed") committedReads.delete(event.query);
+        if (event.type === "added" || event.type === "removed") listener();
+      }),
+    [client, hash]
+  );
+  const readEntry = useCallback(
+    () => client.getQueryCache().find({ queryKey: key, exact: true }),
+    [client, key]
+  );
+  const entry = useSyncExternalStore(subscribeCache, readEntry, () => undefined);
+  const readGeneration = useCallback(
+    () => (entry === undefined ? undefined : queryInvalidationGeneration(client, entry)),
+    [client, entry]
+  );
+  const subscribeGeneration = useCallback(
+    (listener: () => void) => subscribeQueryInvalidations(client, listener),
+    [client]
+  );
+  const generation = useSyncExternalStore(subscribeGeneration, readGeneration, () => undefined);
+  const proof = entry && committedReads.get(entry);
+  const projection = useMemo(() => {
+    if (query.data === undefined) return { chapter: null, error: null };
+    try {
+      if (proof?.client !== client || proof.query !== entry || proof.chapter !== query.data)
+        throw new ChapterDetailContractError("章节缓存缺少当前读取的有效证明");
+      const chapter = validateChapterDetail(query.data, {
+        chapter_id: chapterId,
+        include_content: includeContent ? "true" : "false"
+      });
+      if (chapter.project_id.toLowerCase() !== projectId)
+        return {
+          chapter: null,
+          error: new ChapterProjectMismatchError("章节不属于当前项目")
+        };
+      // 校验后的快照只随原始数据或身份变化；单纯代次变化不能重置下游 effect。
+      return { chapter, error: null, continuity: proof.continuity };
+    } catch (error: unknown) {
+      return {
+        chapter: null,
+        error:
+          error instanceof ChapterDetailContractError
+            ? error
+            : new ChapterDetailContractError("章节详情不可验证")
+      };
+    }
+  }, [chapterId, client, entry, includeContent, projectId, proof, query.data]);
+  const retired = isRetiredSessionQueryClient(client);
+  const waiting = query.fetchStatus !== "idle";
+  const isPending = retired || query.isPending || waiting;
+  const error = isPending
+    ? null
+    : (query.error ??
+      projection.error ??
+      (entry?.state.isInvalidated || !proof || proof.generation !== generation
+        ? new ChapterDetailContractError("章节详情已失效，请重新读取")
+        : null));
+  const isSuccess = !isPending && error === null && projection.chapter !== null;
+  // 只保留本视图已提交过的槽位。新挂载不能用旧缓存启动 effect，确定失败、身份切换、
+  // 缓存移除或不伴随重读的失效都会结束保留期。
+  const [accepted, setAccepted] = useState<{ chapter: Readonly<ChapterResource>; continuity: symbol }>();
+  const retainedChapter =
+    !retired &&
+    proof !== undefined &&
+    projection.chapter !== null &&
+    accepted?.continuity === proof.continuity &&
+    (waiting || (isTemporaryApiReadFailure(query.error) && proof.temporaryFailureGeneration === generation))
+      ? accepted.chapter
+      : null;
+  const nextAccepted = isSuccess ? projection : retainedChapter ? accepted : undefined;
+  useLayoutEffect(() => {
+    setAccepted(nextAccepted);
+  }, [nextAccepted]);
+  useLayoutEffect(
+    () => () => {
+      setAccepted(undefined);
+    },
+    []
+  );
+  const refresh = useViewRefetch(client, projectId, key, query.refetch);
+  const refetch = useCallback(
+    async (settings?: RefetchOptions): Promise<void> => {
+      await refresh(settings);
+    },
+    [refresh]
+  );
+  return {
+    chapter: isSuccess ? projection.chapter : null,
+    retainedChapter,
+    error,
+    status: isPending ? "pending" : isSuccess ? "success" : "error",
+    fetchStatus: query.fetchStatus,
+    isPending,
+    isError: !isPending && !isSuccess,
+    isSuccess,
+    isFetching: query.isFetching,
+    refetch
+  };
+}

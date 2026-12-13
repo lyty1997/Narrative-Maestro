@@ -8,6 +8,7 @@
 
 import * as React from "react";
 
+import type { ErrorReferencePresentation } from "../api/errors.ts";
 import {
   getSafeFallbackAppState,
   normalizeAppStateModel,
@@ -43,6 +44,22 @@ function normalizeErrorLikeState(
   }
 }
 
+export function ErrorReferences({
+  references
+}: Readonly<{ references: readonly ErrorReferencePresentation[] }>): React.ReactNode {
+  if (references.length === 0) return null;
+  return (
+    <dl className={styles["references"]}>
+      {references.map((reference) => (
+        <div key={reference.kind}>
+          <dt>{reference.label}</dt>
+          <dd>{reference.shortId}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
 export function AppErrorState({ model }: Readonly<{ model: AppErrorLikeStateModel }>): React.ReactNode {
   const normalized = normalizeErrorLikeState(model);
   switch (normalized.kind) {
@@ -58,16 +75,7 @@ export function AppErrorState({ model }: Readonly<{ model: AppErrorLikeStateMode
         >
           <div className={styles["errorMeta"]}>
             <code>{normalized.presentation.errorCode}</code>
-            {normalized.presentation.references.length > 0 ? (
-              <dl className={styles["references"]}>
-                {normalized.presentation.references.map((reference) => (
-                  <div key={reference.kind}>
-                    <dt>{reference.label}</dt>
-                    <dd>{reference.shortId}</dd>
-                  </div>
-                ))}
-              </dl>
-            ) : null}
+            <ErrorReferences references={normalized.presentation.references} />
           </div>
         </AppStateFrame>
       );

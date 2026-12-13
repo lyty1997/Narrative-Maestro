@@ -165,6 +165,7 @@ describe("Outline tree GET 和 query", () => {
     await waitFor(() => {
       expect(result.current.data?.project_id).toBe(PROJECT_A);
     });
+    const oldRefresh = result.current.refetch;
     rerender({ projectId: PROJECT_B });
     expect(result.current.data).toBeUndefined();
     act(() => {
@@ -175,6 +176,8 @@ describe("Outline tree GET 和 query", () => {
     });
     expect(client.getQueryData(qk.outlineTree(PROJECT_A))).toEqual(tree());
     expect(client.getQueryData(qk.outlineTree(PROJECT_B))).toEqual({ project_id: PROJECT_B, nodes: [] });
+    await expect(oldRefresh()).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it("切项目后旧请求才返回时，旧项目数据不会出现在新 query", async () => {

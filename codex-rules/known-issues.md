@@ -51,7 +51,7 @@ GitHub：https://github.com/lyty1997
 | ------ | -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | WEB-01 | TanStack Query、`QueryClient.clear()`、observer 仍有旧数据、mutation 回填 | `clear()` 只清 cache entry，不终止 active observer 或 pending mutation callback；先 checkpoint L1，再轮换全新 QueryClient identity 并 keyed-remount provider；transition owner 留在 keyed 子树外，旧 client 只作退休清理。 |
 | WEB-02 | Next Client Component、SSR、`gcTime`、五分钟 timer                   | Client Component 也参与服务端预渲染；QueryClient factory 按 runtime 分流，browser 使用有限 GC，SSR 保持 `Infinity`，不要依赖服务端 effect cleanup。          |
-| WEB-03 | query retry、裸 `TypeError`、Response body 重发、`X-Trace-Id`       | 裸异常类型不能证明失败阶段；只重试 transport 在 fetch 尚未返回 Response 时生成的名义错误，body/schema/程序 `TypeError` 一律不得自动重发。retry 会重入 `queryFn`，故 query-operation owner 必须冻结 trace；HTTP attempt leaf 不得逐次生成。以同 operation retry 共 trace、下一 operation 换 trace 验收。 |
+| WEB-03 | query retry、裸 `TypeError`、Response body 重发、`X-Trace-Id`       | 裸异常类型不能证明失败阶段；只重试 transport 在 fetch 尚未返回 Response 时生成的名义错误，body/schema/程序 `TypeError` 一律不得自动重发。重试前新观察者可能替换 `queryFn`，按实际读取的 `AbortSignal` 共享 trace。用退避中挂载第二个观察者验证共用 trace，下一次独立读取再换号。 |
 | WEB-04 | zod `z.object()`、unknown field、silent strip、closed wire schema    | zod object 默认会剥掉未知字段；闭集 wire 的 envelope 与每层嵌套 object 都须显式 `.strict()`，并以未知顶层/嵌套字段反例验收；注入 schema 不会把 permissive schema 自动变 strict。 |
 | WEB-05 | SSE、Response handoff、deferred fixture、ServerResponse、destroyed、finish/close、async generator `yield`、abort、reader lock、unterminated frame、preview delta、O(n²) | 产生 Response 的 operation 须在启动 I/O 前登记 settlement 与迟到结果清理；deferred ServerResponse 终态采用“快照 → 订阅 → 复检”，`destroyed` 只禁止继续写，仍须等待 `close/finish`，`writeHead/end` 异常也进入有界等待的受管 operation。headers 到达即取得 body 所有权，handoff 前任何拒绝都须 cancel → await settle，且先登记 retirement 再调用可同步重入的 cancel。handoff 后 abort owner 须在 consumer 不再推进时仍独立完成 cancel-settle-release。增量 framing 须单遍且限制 line / event / item 数；已解析 delta 的 append-only accumulator 使用结构共享的持久分段或有界 batching，禁止每次复制完整前缀，并以 pending body、同步重入、abandon、长流结构共享与 exact / `+1` 反例验收。 |
 | WEB-06 | Writer `done.succeeded`、usage journal、`attempt_status`、terminal replay | 跨 chunk 成功证据由 shared 纯 validator 单源校验：live success 必须观察到至少一个 succeeded attempt，terminal IDs 覆盖 journal 且保持有序后缀；只有 virgin mapper 产生、consumer 识别为规范 `progress(completed) + done.succeeded` 的 terminal replay 可放宽成功 attempt，两端必须复用同一校验、穷尽 violation 并共用反例。 |
@@ -59,7 +59,7 @@ GitHub：https://github.com/lyty1997
 | WEB-08 | conflict snapshot、20,000、500,000、展示文本上限                 | 通用 conflict 展示层不得拿单个 DTO 字段上限判整个快照损坏；完整保留已验证的本地/current 文本，以固定高度滚动视口约束布局，并用现行契约最大快照回归。 |
 | WEB-09 | TanStack infinite query、`fetchNextPage`、`invalidateQueries`、`cancelQueries`、离线翻页 | 命令按实际等待的请求去重，刷新成功后沿新游标翻页。用成功或失败通知内的再次调用核对每个调用结算时的缓存。批量取消在首条回滚通知前固定整批命令与请求身份，用相反的缓存插入顺序验证重入。升级 query-core 5.102.8 的锁版本补丁时，验证启动通知内取消或清缓存、同栈重开、成功通知内再次失效。独立静默取消应保留缓存并结束加载，已取消的退避到期后不能重新发布暂停或覆盖接手请求。断言实际 GET、命令结算、加载标志及最后一个订阅离开后的缓存回收。 |
 | WEB-10 | TanStack mutation、offline、`retry:false`、paused、reconnect、unmount | `retry:false` 不阻止默认 `networkMode:"online"` 把首次执行暂停到重连；全局 mutation 固定 `networkMode:"always"`，让 feature owner 立即观察并结算失败，same-key 重试只由显式操作触发，并以离线提交→卸载→重连零续发验收。 |
-| WEB-11 | `invalidateQueries`、active refetch、`throwOnError`、暂停、取消回滚 | 写入后的刷新须取得每个活动查询本次读取的结果并传播原始异常。批量失效在查询暂停时会提前兑现，`throwOnError` 也无法证明读取完成。带截止时间的调用等待实际请求，无法继续等待时向调用方报告未完成。只有写入后发起且提交的读取能解除恢复标志，用离线重连、取消、手工写缓存及成功通知内重入核验。 |
+| WEB-11 | `invalidateQueries`、active refetch、`throwOnError`、暂停、取消回滚 | 写入后的刷新须取得每个活动查询本次读取的结果并传播原始异常。批量失效在查询暂停时会提前兑现，`throwOnError` 也无法证明读取完成。带截止时间的调用等待实际请求，无法继续等待时向调用方报告未完成。只有写入后发起且提交的读取能解除恢复标志。取消会回滚 `isInvalidated`，从首页起每次提交都要核对 Query、失效代次和提交版本。用离线重连、失效后取消、手工写回原对象及成功通知内重入核验。 |
 | WEB-12 | canonical body、raw edit、trim、idempotency key、identity             | 语义身份必须按“先 canonicalize → 与保留基线比较 → 最后分配 identity”的顺序建立；不能用 raw 表示变化代替语义变化，并以等价变换与改后还原反例验收。 |
 | WEB-13 | ISODate、`slice(0, 10)`、UTC、`updated_at`、`user.timezone`、日界/月界 | ISO timestamp 表示 instant，不代表用户日历字段；用户可见日期必须用 authenticated session 的 IANA timezone 显式投影，不能依赖 wire offset 或运行宿主默认时区；脏 timezone 只回退该字段的契约默认值，并以正/负时区跨日、同 instant 不同 offset 与脏值反例验收。 |
 | WEB-14 | WorkspaceShell、loading、stable frame、`100dvh`、sticky sidebar、短视口 | 数据准入只隔离权威 context 与业务 child，不得卸载项目无关 frame；固定高度 flex rail 必须指定 `min-height:0` 的纵向滚动 owner。实际渲染同时覆盖 pending→ready 连续性与宽度×高度轴，不能只测成功稳态和竖屏。 |
@@ -70,6 +70,10 @@ GitHub：https://github.com/lyty1997
 | WEB-19 | fetch mock、`mockResolvedValue`、Response body、`Body is unusable` | Response 正文只能消费一次；同一 URL 可能被自动恢复与手动刷新分别请求，mock 应为每次请求创建独立 Response。受控未完成请求必须在 `finally` 中结算，避免首个断言失败后污染后续测试。 |
 | WEB-20 | 阶段推进、未知决策、项目对账、项目列表、缓存回收 | 未知写入的身份与证据独立于当前重试阶段保留；后续前置拒绝不能抹掉旧的不确定结果。写入已确认时，所有项目读取在提交前核对该证据，新的失败标志或缓存回收不得解除约束；只有之后实际提交的相符读取或 session 轮换可清除。目标达成时失效列表；页面隐藏不可信项目时仍可停止在途读取，主动停止不得自动重开。用同 key 多次重试、旧 GET 晚到、缓存移除、跨视图重入、活跃列表与同步取消验收。 |
 | WEB-21 | 作者自定义 JSON、TanStack Query、结构共享、`__proto__` | 项目详情、大纲树和规则列表必须保留 JSON 自有键。对同一查询先写入空配置，再用 GET 和手动缓存写入增加嵌套特殊键，断言自有属性、原型和 DTO 仍有效。 |
+| WEB-22 | CSRF 预取、写请求超时、继续确认 | 在真正发送前标记阶段。首次预取失败或明确的 `auth.csrf_invalid` 后补取失败，恢复编辑并在首次发送前复核输入。无规则写入也要同步核对项目缺失。之前已有未知结果时，重试的预取失败仍须保留原身份。用查询提交后、视图卸载前完成预取的时序核对 POST 次数、规则版本和重放身份。 |
+| WEB-23 | 详情连续刷新、保留草稿、连续 404 与 503 | 区分当前 GET 证明与视图已接纳的快照。新 GET 可能在渲染前再次失效，原视图只在身份连续时保留自己的快照，确定性失败提交时立即撤销。用同批成功后再刷新、连续错误、失效重挂载和临时错误恢复核对编辑节点、输入和 effect 清理次数。 |
+| WEB-24 | 章节和规则列表、项目缺失、缓存 404 | 按会话、项目和查询代次在缓存提交时记录缺失。只让此后发起并通过校验的章节列表 GET 解除。用 404 接 503、旧请求迟到、同章号重进、手工回填和条目移除核对页面与发送权限。 |
+| WEB-25 | React Portal、inert、焦点、失焦保存 | Portal 容器在父级 DOM 之外。把交互状态传给实际容器和命令，暂停时隔离已有焦点与失焦副作用。验证输入、粘贴、拖放和双击均被阻止，恢复时同一编辑节点仍持有原值。 |
 
 ## Agent 编排与临时资源
 

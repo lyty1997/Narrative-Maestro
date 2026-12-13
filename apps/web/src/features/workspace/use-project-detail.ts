@@ -6,7 +6,7 @@
  * 文件摘要：以 canonical Project query key 读取工作台权威项目资源，不发布旧项目占位数据。
  */
 
-import { useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
+import { useQuery, useQueryClient, type RefetchOptions, type UseQueryResult } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo } from "react";
 
 import type { ProjectResource } from "@narrative-maestro/shared";
@@ -15,6 +15,7 @@ import { createProjectDetailQueryOptions } from "../../api/query-options.ts";
 import { qk } from "../../api/query-keys.ts";
 import { isRetiredSessionQueryClient } from "../../api/session-query-client.ts";
 import { useLocalQueryValue } from "../../api/use-local-query-value.ts";
+import { useViewRefetch, type ViewRefetch } from "../../api/use-view-refetch.ts";
 import { fetchProjectDetail } from "./api.ts";
 import {
   markProjectReconciliation,
@@ -26,16 +27,9 @@ type RawProjectDetailQueryResult = UseQueryResult<Readonly<ProjectResource>>;
 
 export type ProjectDetailQueryResult = Pick<
   RawProjectDetailQueryResult,
-  | "error"
-  | "status"
-  | "fetchStatus"
-  | "isPending"
-  | "isError"
-  | "isSuccess"
-  | "isFetching"
-  | "isRefetching"
-  | "refetch"
+  "error" | "status" | "fetchStatus" | "isPending" | "isError" | "isSuccess" | "isFetching" | "isRefetching"
 > & {
+  readonly refetch: ViewRefetch;
   readonly project: Readonly<ProjectResource> | null;
 };
 
@@ -78,22 +72,19 @@ export function useProjectDetail(canonicalProjectId: string): ProjectDetailQuery
       active = false;
     };
   }, [canonicalProjectId, client, issue, issueKey, queryRefetch]);
-  const refetch = useCallback<RawProjectDetailQueryResult["refetch"]>(
-    async (refetchOptions) => {
-      if (isRetiredSessionQueryClient(client)) throw new DOMException("Session 已轮换", "AbortError");
-      const prior = client.getQueryData<ProjectReconciliationIssue | null>(
-        qk.projectReconciliation(canonicalProjectId)
-      );
+  const precedingRead = useCallback(
+    (refetchOptions?: RefetchOptions) => {
+      const prior = client.getQueryData<ProjectReconciliationIssue | null>(issueKey);
       // 显式不取消旧请求时，必须在旧结果之后发新读，不能拿它清除较新的未确认标志。
       if (prior && refetchOptions?.cancelRefetch === false) {
-        const active = client.getQueryCache().find({ queryKey: qk.project(canonicalProjectId), exact: true });
-        if (active?.promise) await active.promise.catch(() => undefined);
+        const active = client.getQueryCache().find({ queryKey: options.queryKey, exact: true });
+        return active?.promise?.catch(() => undefined);
       }
-      if (isRetiredSessionQueryClient(client)) throw new DOMException("Session 已轮换", "AbortError");
-      return queryRefetch(refetchOptions);
+      return undefined;
     },
-    [canonicalProjectId, client, queryRefetch]
+    [client, issueKey, options.queryKey]
   );
+  const refetch = useViewRefetch(client, canonicalProjectId, options.queryKey, queryRefetch, precedingRead);
   const constraintError = projectReconciliationConstraintError(client, canonicalProjectId);
   const unresolved = issue != null || constraintError != null;
 

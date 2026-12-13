@@ -148,6 +148,14 @@ export async function invalidateRuleLists(
   await replaceActiveReads(queryClient, { queryKey: qk.rulesRoot(projectId) }, signal);
 }
 
+export async function invalidateChapterList(
+  queryClient: QueryClient,
+  projectId: string,
+  signal?: AbortSignal
+): Promise<void> {
+  await replaceActiveReads(queryClient, { queryKey: qk.chapters(projectId), exact: true }, signal);
+}
+
 export async function invalidateChapterDetails(queryClient: QueryClient, chapterId: string): Promise<void> {
   await queryClient.invalidateQueries({ queryKey: qk.chapterRoot(chapterId) }, PROPAGATE_REFETCH_ERROR);
 }

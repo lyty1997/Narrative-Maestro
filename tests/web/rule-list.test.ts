@@ -94,6 +94,176 @@ afterEach(async () => {
 });
 
 describe("Rule cursor list", () => {
+  it("精确章节规则在首次刷新中失效后被取消，不得重新交给选择器", async () => {
+    const client = appClient();
+    const filter = { queryKey: qk.rules(PROJECT, { chapter_number: 1 }), exact: true };
+    let finish!: (response: Response) => void;
+    const held = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(success([rule(1)]))
+      .mockReturnValueOnce(held)
+      .mockResolvedValueOnce(success([rule(1)]));
+    vi.stubGlobal("fetch", read);
+    const view = renderHook(() => useRuleList(PROJECT, { chapter_number: 1 }), {
+      wrapper: wrapperFor(client)
+    });
+    try {
+      await waitFor(() => {
+        expect(view.result.current.rules).toEqual([rule(1)]);
+      });
+      const refresh = view.result.current.refetch();
+      await waitFor(() => {
+        expect(read).toHaveBeenCalledTimes(2);
+      });
+      await act(async () => {
+        await client.invalidateQueries({ ...filter, refetchType: "none" });
+        await client.cancelQueries(filter);
+        const result = await refresh;
+        expect(result.isSuccess).toBe(false);
+        expect(result.data).toBeUndefined();
+      });
+      expect(view.result.current.readCurrentRules()).toBeUndefined();
+      await waitFor(() => {
+        expect(view.result.current.rules).toEqual([]);
+      });
+      await act(async () => {
+        await view.result.current.refetch();
+      });
+      await waitFor(() => {
+        expect(view.result.current.readCurrentRules()).toEqual([rule(1)]);
+      });
+    } finally {
+      finish(success([]));
+      view.unmount();
+    }
+  });
+
+  it("临时翻页失败后再显式失效，立即撤销原规则前缀", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValueOnce(success([rule(1)], null, "next"))
+        .mockResolvedValueOnce(new Response("Bad gateway", { status: 502 }))
+    );
+    const client = appClient();
+    const view = renderHook(() => useRuleList(PROJECT), { wrapper: wrapperFor(client) });
+    try {
+      await waitFor(() => {
+        expect(view.result.current.rules).toEqual([rule(1)]);
+      });
+      await act(() => view.result.current.loadMore());
+      await waitFor(() => {
+        expect(view.result.current.isFetchNextPageError).toBe(true);
+      });
+      expect(view.result.current.rules).toEqual([rule(1)]);
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: qk.rules(PROJECT), exact: true, refetchType: "none" });
+      });
+      await waitFor(() => {
+        expect(view.result.current.rules).toEqual([]);
+      });
+      expect(view.result.current.readCurrentRules()).toBeUndefined();
+    } finally {
+      view.unmount();
+    }
+  });
+
+  it("规则缓存已失效但未重读时不得作为当前规则提供给选择器", async () => {
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(success([rule(1)]))
+      .mockResolvedValueOnce(success([rule(2)]));
+    vi.stubGlobal("fetch", read);
+    const client = appClient();
+    const view = renderHook(() => useRuleList(PROJECT), { wrapper: wrapperFor(client) });
+    try {
+      await waitFor(() => {
+        expect(view.result.current.rules).toEqual([rule(1)]);
+      });
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: qk.rules(PROJECT), exact: true, refetchType: "none" });
+      });
+      await waitFor(() => {
+        expect(view.result.current.rules).toEqual([]);
+        expect(view.result.current.isSuccess).toBe(false);
+        expect(view.result.current.isError).toBe(true);
+      });
+      expect(view.result.current.readCurrentRules()).toBeUndefined();
+      await act(async () => {
+        await view.result.current.refetch();
+      });
+      await waitFor(() => {
+        expect(view.result.current.rules).toEqual([rule(2)]);
+      });
+    } finally {
+      view.unmount();
+    }
+  });
+
+  it.each(["在途失效并重读", "在途失效不重读", "提交前失效"] as const)(
+    "规则首页%s 不能把旧规则交给工作台",
+    async (phase) => {
+      let finish!: (response: Response) => void;
+      const held = new Promise<Response>((resolve) => {
+        finish = resolve;
+      });
+      const read = vi
+        .fn()
+        .mockReturnValueOnce(held)
+        .mockResolvedValueOnce(success([rule(2)]));
+      vi.stubGlobal("fetch", read);
+      const client = appClient();
+      const key = qk.rules(PROJECT);
+      const view = renderHook(() => useRuleList(PROJECT), { wrapper: wrapperFor(client) });
+      try {
+        await waitFor(() => {
+          expect(read).toHaveBeenCalledTimes(1);
+        });
+        let invalidation: Promise<void> | undefined;
+        if (phase === "提交前失效") {
+          const query = client.getQueryCache().find({ queryKey: key, exact: true });
+          if (!query) throw new Error("缺少在途规则列表");
+          const commit = query.setData.bind(query);
+          vi.spyOn(query, "setData").mockImplementationOnce((data, options) => {
+            invalidation = client.invalidateQueries({ queryKey: key, exact: true, refetchType: "none" });
+            return commit(data, options);
+          });
+        } else {
+          act(() => {
+            invalidation = client.invalidateQueries({
+              queryKey: key,
+              exact: true,
+              ...(phase === "在途失效不重读" ? { refetchType: "none" as const } : {})
+            });
+          });
+        }
+        await act(async () => {
+          finish(success([rule(1)]));
+          await invalidation;
+        });
+        await waitFor(() => {
+          expect(view.result.current.isError).toBe(true);
+        });
+        expect(view.result.current.readCurrentRules()).toBeUndefined();
+        expect(client.getQueryData(key)).toBeUndefined();
+        await act(async () => {
+          await view.result.current.refetch();
+        });
+        await waitFor(() => {
+          expect(view.result.current.readCurrentRules()).toEqual([rule(2)]);
+        });
+        expect(read).toHaveBeenCalledTimes(2);
+      } finally {
+        finish(success([rule(1)]));
+        view.unmount();
+      }
+    }
+  );
+
   it.each([false, true])("子布局显式刷新只发一次 GET，已有缓存过期=%s", async (stale) => {
     const client = appClient();
     const page = {

@@ -13,7 +13,7 @@ import {
 } from "@narrative-maestro/shared";
 import { z } from "zod";
 
-import { defineEndpoint, requestJson, type OperationIdentity } from "../../api/client.ts";
+import { defineEndpoint, requestJson, type OperationIdentity, type RequestGuard } from "../../api/client.ts";
 import {
   CursorPageContractError,
   validateCursorPageMeta,
@@ -103,11 +103,13 @@ export async function fetchProjectListPage(
 
 export async function submitProjectCreate(
   body: ProjectCreateBody,
-  identity: OperationIdentity
+  identity: OperationIdentity,
+  assertActive?: RequestGuard
 ): Promise<Readonly<ProjectResource>> {
   const response = await requestJson(projectCreateEndpoint, {
     input: body,
-    context: identity
+    context: identity,
+    ...(assertActive && { assertActive })
   });
   return Object.freeze(response.data);
 }

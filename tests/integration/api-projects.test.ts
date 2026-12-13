@@ -48,8 +48,14 @@ import { createUnexpectedDirectorSideService } from "../helpers/director-side-se
 import { createUnexpectedReviewerService } from "../helpers/reviewer-service.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
 import { disposeDefaultAuthEpochCoordinator } from "../../apps/web/src/api/browser-auth-epoch-platform.ts";
-import { createOutlineTreeQueryOptions } from "../../apps/web/src/api/query-options.ts";
+import {
+  CHAPTER_LIST_PAGE_SIZE,
+  createChapterListInfiniteQueryOptions,
+  createOutlineTreeQueryOptions
+} from "../../apps/web/src/api/query-options.ts";
 import { createAppQueryClient } from "../../apps/web/src/api/query-policy.ts";
+import { fetchChapterListPage } from "../../apps/web/src/features/chapters/api.ts";
+import { projectAuthoritativeChapters } from "../../apps/web/src/features/chapters/use-chapter-list.ts";
 import { fetchOutlineTree } from "../../apps/web/src/features/outline/api.ts";
 import {
   rulePatchBodyFromForm,
@@ -1042,6 +1048,66 @@ describe("A.08 业务路由", () => {
     });
   });
 
+  it("前端章节 query 通过真实认证 GET 路由读取游标页并保留业务错误", async () => {
+    const cursor = "bmV4dA";
+    const badCursor = "YmFk";
+    const second: ChapterRecord = {
+      ...fakeChapter,
+      id: "00000000-0000-7000-8000-000000000201",
+      chapterNumber: 2,
+      title: "第二章"
+    };
+    const listChapters = vi.fn<ChapterService["listChapters"]>((_ctx, _projectId, query) => {
+      if (query.cursor === badCursor) return Promise.reject(new DomainError("request.invalid_cursor"));
+      return Promise.resolve(
+        query.cursor === cursor
+          ? { items: [second], nextCursor: null }
+          : { items: [fakeChapter], nextCursor: cursor }
+      );
+    });
+    const app = buildApp({ chapter: { listChapters } });
+    const fetchRoute = vi.fn((input: string | URL | Request, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      headers.set("Cookie", readHeaders.Cookie);
+      const path = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      return app.request(path, { ...init, headers });
+    });
+    vi.stubGlobal("fetch", fetchRoute);
+    const client = createAppQueryClient("server");
+    try {
+      const options = createChapterListInfiniteQueryOptions(PROJECT_ID, fetchChapterListPage);
+      const result = await client.infiniteQuery({ ...options, pages: 2 });
+      expect(result.pageParams).toEqual([null, cursor]);
+      expect(projectAuthoritativeChapters(result, PROJECT_ID).map((chapter) => chapter.id)).toEqual([
+        CHAPTER_ID,
+        second.id
+      ]);
+      expect(listChapters).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({ tenantId: fakeTenant.id }),
+        PROJECT_ID,
+        { limit: CHAPTER_LIST_PAGE_SIZE }
+      );
+      expect(listChapters).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({ tenantId: fakeTenant.id }),
+        PROJECT_ID,
+        { limit: CHAPTER_LIST_PAGE_SIZE, cursor }
+      );
+      await expect(
+        fetchChapterListPage(
+          { project_id: PROJECT_ID, limit: CHAPTER_LIST_PAGE_SIZE, cursor: badCursor },
+          { signal: new AbortController().signal, traceId: SESSION_ID }
+        )
+      ).rejects.toMatchObject({ errorCode: "request.invalid_cursor", httpStatus: 400 });
+      expect(fetchRoute).toHaveBeenCalledTimes(3);
+    } finally {
+      client.clear();
+      await disposeDefaultAuthEpochCoordinator();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("GET /projects/{id}/chapters 应用 status + volume_id 组合过滤", async () => {
     const app = buildApp({
       chapter: {
@@ -1742,14 +1808,16 @@ describe("A.08 业务路由", () => {
     expect(await res.json()).toMatchObject({ error_code: "request.validation_failed" });
   });
 
-  it("GET /chapters/{id}/diff base 非法 git ref → 400（service 不被调）", async () => {
-    const app = buildApp();
-    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/diff?base=xx&head=${SHA}`, {
-      headers: readHeaders
-    });
-    expect(res.status).toBe(400);
-    expect(await res.json()).toMatchObject({ error_code: "request.validation_failed" });
-  });
+  it.each([`diff?base=xx&head=${SHA}`, `diff?base=abcdefg&head=${SHA}`, "versions/abcdefg"])(
+    "GET /chapters/{id}/%s 非法 git ref → 400（service 不被调）",
+    async (path) => {
+      const res = await buildApp().request(`/api/v1/chapters/${CHAPTER_ID}/${path}`, {
+        headers: readHeaders
+      });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ error_code: "request.validation_failed" });
+    }
+  );
 
   // ── Rules 垂直切片 HTTP 边界 ────────────────────────────────────────────
   it("POST /projects/{id}/rules 首次 → 201，缺省 JSON 字段映射为空对象", async () => {

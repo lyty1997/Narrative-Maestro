@@ -127,9 +127,17 @@ function currentQueryClientRuntime(): QueryClientRuntime {
 
 class AppQueryClient extends QueryClient {
   private readonly invalidationGenerations = new WeakMap<object, number>();
+  private readonly invalidationListeners = new Set<() => void>();
 
   invalidationGeneration(query: object): number {
     return this.invalidationGenerations.get(query) ?? 0;
+  }
+
+  subscribeInvalidations(listener: () => void): () => void {
+    this.invalidationListeners.add(listener);
+    return () => {
+      this.invalidationListeners.delete(listener);
+    };
   }
 
   override invalidateQueries<TKey extends QueryKey = QueryKey>(
@@ -137,9 +145,16 @@ class AppQueryClient extends QueryClient {
     options?: InvalidateOptions
   ): Promise<void> {
     // Query 在读取失败时也会设 isInvalidated；即使该标记已为 true，仍须记录显式失效。
-    for (const query of this.getQueryCache().findAll(filters))
+    const queries = this.getQueryCache().findAll(filters);
+    for (const query of queries)
       this.invalidationGenerations.set(query, this.invalidationGeneration(query) + 1);
-    return super.invalidateQueries(filters, options);
+    const invalidation = super.invalidateQueries(filters, options);
+    // Query 已因后续页错误而 invalidated 时，TanStack 不会再次通知；代次仍须送达列表消费者。
+    if (queries.length > 0)
+      this.invalidationListeners.forEach((listener) => {
+        listener();
+      });
+    return invalidation;
   }
 
   override async cancelQueries<TKey extends QueryKey = QueryKey>(
@@ -157,6 +172,10 @@ class AppQueryClient extends QueryClient {
 
 export function queryInvalidationGeneration(client: QueryClient, query: object): number | undefined {
   return client instanceof AppQueryClient ? client.invalidationGeneration(query) : undefined;
+}
+
+export function subscribeQueryInvalidations(client: QueryClient, listener: () => void): () => void {
+  return client instanceof AppQueryClient ? client.subscribeInvalidations(listener) : () => undefined;
 }
 
 export function createAppQueryClient(runtime = currentQueryClientRuntime()): QueryClient {

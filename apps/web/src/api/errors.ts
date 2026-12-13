@@ -91,6 +91,15 @@ export interface UnknownErrorPresentation {
 
 export type ErrorPresentation = KnownApiErrorPresentation | UnknownErrorPresentation;
 
+export function missingProjectError(error: unknown): KnownApiErrorPresentation | null {
+  const presentation = presentApiError(error);
+  return presentation.kind === "api_error" &&
+    presentation.httpStatus === 404 &&
+    presentation.errorCode === "project.not_found"
+    ? presentation
+    : null;
+}
+
 const UNKNOWN_ERROR_REFERENCES: readonly [] = Object.freeze([]);
 
 export const UNKNOWN_ERROR_PRESENTATION: UnknownErrorPresentation = Object.freeze<UnknownErrorPresentation>({

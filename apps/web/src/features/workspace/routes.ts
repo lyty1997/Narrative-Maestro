@@ -95,6 +95,12 @@ export function projectInspirationPath(projectId: string): string {
   return workspaceModulePath(projectId, "inspiration");
 }
 
+/** 详情路径仅接受服务端 Chapter UUID，不接受任意 URL 或路径片段。 */
+export function chapterDetailPath(projectId: string, chapterId: string): string {
+  const canonicalChapterId = UuidSchema.parse(chapterId).toLowerCase();
+  return `${workspaceModulePath(projectId, "chapters")}/${encodeURIComponent(canonicalChapterId)}`;
+}
+
 /**
  * URL 是 active module 的唯一来源；project status 不参与该投影。
  * Chapters 详情仍归 WRITING 模块，其它模块只接受精确单段路径。
