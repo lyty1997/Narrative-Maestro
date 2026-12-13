@@ -6877,3 +6877,9 @@ Chrome 使用临时受控页面、模拟 API 与测试编辑槽，在 1440×900 
 按编辑器、前端 §10.6 与自动审核 §3–5，在 `apps/web/src/features/chapters/review-submission-policy.ts` 复用 [Zod 解析](https://zod.dev/basics)和 [TypeScript 判别联合](https://www.typescriptlang.org/docs/handbook/2/narrowing.html#discriminated-unions)。对齐后端 requireReviewedCurrentRule。仅规则 ID、版本及持久化意图 ID 序列一致时允许免审，发布默认关、回退默认开。缺少当前规则禁用确认。展示排序、时间和编辑器建议不改变判定。确认时须重新读取后再校验，不接受旧身份或伪造选择。#213、#216、#188 接入同一模块。
 
 两轮审查检查了字段组合、冻结身份、陈旧选择、展示无关性及 Web 源码归属。本次尚无其他消费者。删掉版本比较有 8 项失败，绕过最新判定有 28 项失败，恢复后 `pnpm test tests/web/review-submission-policy.test.ts` 全部 54 项通过。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过 2,342 项，1 项真实模型调用跳过。Web 生产构建通过。
+
+### 2026-12-13 | #240 冻结 Writer 新生成动作与请求
+
+对照前端 §9 和 API §7.5，复用 #239 详情校验、#227 精确同章同卷规则与 #101 幂等键。[MDN 的浅冻结说明](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Object/freeze)与 [TanStack Query 的缓存默认行为](https://tanstack.com/query/latest/docs/framework/react/guides/important-defaults)用于核查点击时重新读依据及逐层冻结。仅首次、修改后重生成、暂停后完整重生成可创建新身份。流中、审核、终态、未知、非交互、缺失或错位规则均不能发起。操作只保留路径、标量请求正文和独立 key、trace。出站前须核验签发对象，防止替换同键正文。
+
+两轮审查补充跨路由、旧视图、来源突变与无关时间变化。单独删除规则版本复核、放宽签发检查为浅冻结时各有 1 项失败。恢复后 `pnpm test tests/web/writer-action.test.ts tests/web/chapter-detail.test.ts tests/web/idempotency.test.ts` 通过 102 项，其中新动作测试 20 项。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过 2,362 项，1 项真实模型调用跳过。Web 生产构建通过。网络和实际渲染分属 #241、#244。
