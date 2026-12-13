@@ -6871,3 +6871,9 @@ Chrome 使用临时受控页面、模拟 API 与测试编辑槽，在 1440×900 
 初始主版本 2、草稿 4。保存胜出时三类清理均冻结 409，正文、会话、时间与草稿版本 5 完整保留，PG 版本和事件不增加。清理胜出时三列归空、草稿版本 5，迟到保存 409。丢弃只写丢弃事件，普通发布主版本 3 且登记新 SHA，无变化发布复用原版本。重放均维持终态。按发布规范 D9 / §3.5，普通发布可能先推进 Gitea 再在 PG 最终写入败给保存，实测剩余提交未登记为权威版本，仍需对账。
 
 消融删除清理版本条件触发两个发布反例与 #204 独立 CAS 失败，漏推进使三种清理先提交用例失败，移除共享行锁使六种顺序全部失败。每次核对恢复哈希。未改生产代码。#179 集成回归 `pnpm test:migrations`、定向 shared/API 144 项通过。`pnpm test:db -- --reporter=verbose` 覆盖 33 文件，578 通过、3 个条件入口跳过。13 组隔离库、角色和连接均已回收。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过 2,288 项，跳过 1 项真实模型调用。
+
+### 2026-12-13 | #206 统一发布与回退的重审判定
+
+按编辑器、前端 §10.6 与自动审核 §3–5，在 `apps/web/src/features/chapters/review-submission-policy.ts` 复用 [Zod 解析](https://zod.dev/basics)和 [TypeScript 判别联合](https://www.typescriptlang.org/docs/handbook/2/narrowing.html#discriminated-unions)。对齐后端 requireReviewedCurrentRule。仅规则 ID、版本及持久化意图 ID 序列一致时允许免审，发布默认关、回退默认开。缺少当前规则禁用确认。展示排序、时间和编辑器建议不改变判定。确认时须重新读取后再校验，不接受旧身份或伪造选择。#213、#216、#188 接入同一模块。
+
+两轮审查检查了字段组合、冻结身份、陈旧选择、展示无关性及 Web 源码归属。本次尚无其他消费者。删掉版本比较有 8 项失败，绕过最新判定有 28 项失败，恢复后 `pnpm test tests/web/review-submission-policy.test.ts` 全部 54 项通过。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过 2,342 项，1 项真实模型调用跳过。Web 生产构建通过。
