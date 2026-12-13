@@ -6889,3 +6889,9 @@ Chrome 使用临时受控页面、模拟 API 与测试编辑槽，在 1440×900 
 核对 [AbortController](https://developer.mozilla.org/en-US/docs/Web/API/AbortController/abort)、[releaseLock](https://developer.mozilla.org/en-US/docs/Web/API/ReadableStreamDefaultReader/releaseLock) 与前端 §9、API §3.2、§4、§7.5。仅接受 #240 的原请求，经 openSse、parseSse、reduceWriterStream 交付过程、终态或对账输入。单次 HTTP 锁定 request_id，同键跨握手锁定 task 和 trace，done 必须同章。停止只终止本地接收，换代和卸载隔离旧响应。已缓冲迟到帧由 reducer 拒绝，收到终态后不无限等对端关流。
 
 两轮审查发现单请求换号初版误收终态，修复并验证合法跨请求换号。移除任务绑定时 2 项失败，移除换代检查时 1 项失败。恢复后核验流锁、取消、监听器最终集合、请求次数、无缓存写入。接收专项 24 项，连同 API client、解析器、归约器及动作共 137 项通过。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过 2,386 项，1 项真实模型调用跳过。Web 生产构建通过。真实 mock SSE/API 由 #168 集成验收。
+
+### 2026-12-13 | #242 按原操作身份有界对账 Writer 未知结果
+
+按前端 §6、§9 和 API §7.5，核对 [TanStack Query 取消语义](https://tanstack.com/query/latest/docs/framework/react/guides/query-cancellation)、[单调时间](https://developer.mozilla.org/en-US/docs/Web/API/Performance/now)与 [Vitest 假时钟](https://vitest.dev/api/vi#vi-advancetimersbytimeasync)。复用 #239 同代详情证明和 #173 已提交查询校验。每轮先 GET 元数据，仍在生成只读，其余状态才把同键、同 trace、同正文交 #241。第 300 秒进入稳定未知状态并清理资源，继续沿原操作。硬刷新无身份，只读至权威状态改变。
+
+持续生成完整窗口 23 次 GET、零 POST。专项 19 项覆盖串行间隔、超时、迟到、重放和权限轮换。首审修复同一操作跨实例重复对账。二审单独改变生成中判定或跳过上一窗口 POST 退出等待各捕获 1 个失败，恢复并复查哈希。定向回归 133 项通过。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过 2405 项，1 项真实模型调用跳过。Web 生产构建通过。
