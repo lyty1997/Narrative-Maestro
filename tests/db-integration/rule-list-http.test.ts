@@ -30,6 +30,7 @@ import { ruleRecordToResource } from "../../apps/api/src/lib/wire/rule-mapper.ts
 import type { AppEnv } from "../../apps/api/src/types.ts";
 import { disposeDefaultAuthEpochCoordinator } from "../../apps/web/src/api/browser-auth-epoch-platform.ts";
 import { fetchRuleListPage } from "../../apps/web/src/features/rules/api.ts";
+import { createUnexpectedChapterService } from "../helpers/chapter-service.ts";
 import { createUnexpectedOutlineService } from "../helpers/outline-service.ts";
 
 let client: DbClient;
@@ -126,20 +127,7 @@ describe("Rule 列表真实 HTTP + PG", () => {
           patchProject: unexpected,
           deleteProject: unexpected
         },
-        chapterService: {
-          createChapter: unexpected,
-          createReviewDecision: unexpected,
-          saveDraft: unexpected,
-          getChapter: unexpected,
-          getChapterDetail: unexpected,
-          getChapterWithContent: unexpected,
-          listChapters: unexpected,
-          publish: unexpected,
-          revert: unexpected,
-          listVersions: unexpected,
-          getVersion: unexpected,
-          diffVersions: unexpected
-        }
+        chapterService: createUnexpectedChapterService()
       })
     );
     app.onError(onError);

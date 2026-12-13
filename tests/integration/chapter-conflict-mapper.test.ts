@@ -12,7 +12,7 @@ import { describe, expect, it } from "vitest";
 
 import type { ChapterConflictErrorCode, ChapterRecord } from "@narrative-maestro/core";
 
-import { toChapterConflictCurrent } from "../../apps/api/src/lib/wire/chapter-mapper.ts";
+import { draftToResource, toChapterConflictCurrent } from "../../apps/api/src/lib/wire/chapter-mapper.ts";
 
 const TS = new Date("2026-07-16T01:02:03.000Z");
 const DRAFT_TS = new Date("2026-07-16T04:05:06.000Z");
@@ -42,6 +42,32 @@ const chapter: ChapterRecord = {
   createdAt: TS,
   updatedAt: TS
 };
+
+describe("draftToResource", () => {
+  it("完整草稿只含六个公开字段，空串不会被当作无草稿", () => {
+    expect(draftToResource({ ...chapter, draftContentTemp: "" })).toEqual({
+      chapter_id: CHAPTER_ID,
+      draft_content_temp: "",
+      draft_revision: 4,
+      draft_session_id: DRAFT_SESSION_ID,
+      draft_updated_at: DRAFT_TS.toISOString(),
+      has_unpublished_draft: true
+    });
+  });
+
+  it("拒绝六种内部不一致，不能自动清除元数据或臆造草稿来源", () => {
+    for (let mask = 1; mask < 7; mask++) {
+      expect(() =>
+        draftToResource({
+          ...chapter,
+          draftContentTemp: mask & 4 ? "" : null,
+          draftSessionId: mask & 2 ? DRAFT_SESSION_ID : null,
+          draftUpdatedAt: mask & 1 ? DRAFT_TS : null
+        })
+      ).toThrow();
+    }
+  });
+});
 
 describe("toChapterConflictCurrent", () => {
   it("revision_conflict → ChapterSummary，不含正文、latest_review 或 domain 内部字段", () => {

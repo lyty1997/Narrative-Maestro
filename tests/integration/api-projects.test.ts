@@ -43,6 +43,7 @@ import {
 } from "@narrative-maestro/shared";
 
 import { createApp } from "../../apps/api/src/app.ts";
+import { createUnexpectedChapterService } from "../helpers/chapter-service.ts";
 import { createUnexpectedOutlineService } from "../helpers/outline-service.ts";
 import { createUnexpectedDirectorSideService } from "../helpers/director-side-service.ts";
 import { createUnexpectedReviewerService } from "../helpers/reviewer-service.ts";
@@ -208,21 +209,7 @@ function buildApp(
     deleteProject: reject,
     ...over.project
   };
-  const chapterService: ChapterService = {
-    createChapter: reject,
-    createReviewDecision: reject,
-    saveDraft: reject,
-    getChapter: reject,
-    getChapterDetail: reject,
-    getChapterWithContent: reject,
-    listChapters: reject,
-    publish: reject,
-    revert: reject,
-    listVersions: reject,
-    getVersion: reject,
-    diffVersions: reject,
-    ...over.chapter
-  };
+  const chapterService: ChapterService = { ...createUnexpectedChapterService(), ...over.chapter };
   const ruleService: RuleService = {
     createRule: reject,
     listRules: reject,
@@ -969,6 +956,54 @@ describe("A.08 业务路由", () => {
     });
     expect(res.status).toBe(400);
     expect(await res.json()).toMatchObject({ error_code: "request.idempotency_required" });
+  });
+
+  it("GET /draft 仅凭已认证租户读取，返回 no-store，错误 ID 不进入 service", async () => {
+    const getDraft = vi.fn<ChapterService["getDraft"]>().mockResolvedValue({
+      ...fakeChapter,
+      draftRevision: 3,
+      draftUpdatedAt: TS,
+      draftSessionId: SESSION_ID,
+      draftContentTemp: ""
+    });
+    const app = buildApp({ chapter: { getDraft } });
+    const path = `/api/v1/chapters/${CHAPTER_ID}/draft`;
+    expect((await app.request(path)).status).toBe(401);
+    const invalid = await app.request("/api/v1/chapters/not-a-uuid/draft", { headers: readHeaders });
+    expect(invalid.status).toBe(404);
+    expect(await invalid.json()).toMatchObject({ error_code: "chapter.not_found" });
+    expect(getDraft).not.toHaveBeenCalled();
+    const response = await app.request(path, { headers: readHeaders });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(getDraft).toHaveBeenCalledExactlyOnceWith(
+      { tenantId: fakeTenant.id, userId: fakeUser.id, userName: fakeUser.name },
+      CHAPTER_ID
+    );
+    expect(await response.json()).toMatchObject({
+      data: {
+        chapter_id: CHAPTER_ID,
+        draft_content_temp: "",
+        draft_session_id: SESSION_ID,
+        draft_revision: 3,
+        draft_updated_at: TS.toISOString(),
+        has_unpublished_draft: true
+      }
+    });
+  });
+
+  it("GET /draft 不得把内部损坏的数据包装为正常草稿或暴露正文", async () => {
+    const app = buildApp({
+      chapter: {
+        getDraft: () =>
+          Promise.resolve({ ...fakeChapter, draftContentTemp: "未公开文本", draftUpdatedAt: TS })
+      }
+    });
+    const response = await app.request(`/api/v1/chapters/${CHAPTER_ID}/draft`, { headers: readHeaders });
+    expect(response.status).toBe(500);
+    const error: unknown = await response.json();
+    expect(error).toMatchObject({ error_code: "system.unknown" });
+    expect(JSON.stringify(error)).not.toContain("未公开文本");
   });
 
   it("PATCH /chapters/{id}/draft 首次 → 200 DraftPatchResponse（sync_status=saved_to_l2）", async () => {

@@ -48,7 +48,8 @@ import {
   chapterVersionContentToResource,
   chapterVersionDiffToResource,
   chapterVersionListItemToResource,
-  draftSaveResultToResource
+  draftSaveResultToResource,
+  draftToResource
 } from "../lib/wire/chapter-mapper.ts";
 import { WriterSseMapper, encodeWriterSseChunk } from "../lib/wire/llm-stream-mapper.ts";
 import { reviewReportRecordToSummary } from "../lib/wire/reviewer-mapper.ts";
@@ -122,6 +123,14 @@ export function createChapterRoutes(deps: Readonly<ChapterRouteDeps>): Hono<AppE
     }
     const detail = await deps.chapterService.getChapterDetail(ctx, chapterId);
     return ok(c, chapterDetailToResource(detail));
+  });
+
+  // 专用恢复入口会返回未发布全文，禁止 HTTP 缓存跨会话重用。
+  routes.get("/:chapterId/draft", async (c) => {
+    const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found", "chapter_id");
+    const draft = await deps.chapterService.getDraft(c.get("tenantContext"), chapterId);
+    c.header("Cache-Control", "no-store");
+    return ok(c, draftToResource(draft));
   });
 
   // PATCH /api/v1/chapters/{chapterId}/draft：保存作者编辑中的 L2 草稿（draft_revision 乐观锁，不推进主 revision）。

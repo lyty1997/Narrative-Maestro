@@ -11,6 +11,7 @@ import { test } from "vitest";
 import type { AuthService, ChapterService, ProjectService, RuleService } from "@narrative-maestro/core";
 
 import { createApp } from "../../apps/api/src/app.ts";
+import { createUnexpectedChapterService } from "../helpers/chapter-service.ts";
 import { createUnexpectedOutlineService } from "../helpers/outline-service.ts";
 import { createUnexpectedDirectorSideService } from "../helpers/director-side-service.ts";
 import { createUnexpectedReviewerService } from "../helpers/reviewer-service.ts";
@@ -31,20 +32,7 @@ const stubProjectService: ProjectService = {
   patchProject: reject,
   deleteProject: reject
 };
-const stubChapterService: ChapterService = {
-  createChapter: reject,
-  createReviewDecision: reject,
-  saveDraft: reject,
-  getChapter: reject,
-  getChapterDetail: reject,
-  getChapterWithContent: reject,
-  listChapters: reject,
-  publish: reject,
-  revert: reject,
-  listVersions: reject,
-  getVersion: reject,
-  diffVersions: reject
-};
+const stubChapterService: ChapterService = createUnexpectedChapterService();
 const stubRuleService: RuleService = {
   createRule: reject,
   listRules: reject,

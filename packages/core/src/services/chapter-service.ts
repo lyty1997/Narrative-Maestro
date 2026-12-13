@@ -80,11 +80,16 @@ export interface ChapterWithContent extends ChapterDetail {
   readonly content: string;
 }
 
+export type ChapterDraft = Readonly<
+  Pick<ChapterRecord, "id" | "draftContentTemp" | "draftRevision" | "draftSessionId" | "draftUpdatedAt">
+>;
+
 // 对外服务契约：写方法组 + 版本读方法组（各自 spec 见子模块）+ 基础章节读（getChapter/listChapters）。
 // 继承 ChapterWriteMethods / ChapterVersionReadMethods 而非重抄签名 → 子模块工厂返回类型与本契约同源、不漂移。
 export interface ChapterService extends ChapterWriteMethods, ChapterVersionReadMethods {
   // 读：不存在 / 软删 / 跨租户 → chapter.not_found；列章节先校验 project 属租户（跨租户 404 而非空列表）。
   getChapter(ctx: TenantContext, chapterId: ChapterId): Promise<ChapterRecord>;
+  getDraft(ctx: TenantContext, chapterId: ChapterId): Promise<ChapterDraft>;
   // API 详情读取：在同一 tenant transaction 返回章节与最近未删除审核报告。
   getChapterDetail(ctx: TenantContext, chapterId: ChapterId): Promise<ChapterDetail>;
   // include_content=true 专用：短 PG 事务取权威 git_ref/repo/path，事务外读 Gitea；无当前版本按 version_not_found。
@@ -144,6 +149,15 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
   // 写链三操作是独立函数（createChapterOp / publishChapter / revertChapter），在此绑定 deps 组合进门面；
   // 版本读三方法由工厂返回后展开。
   const versionRead = createChapterVersionReadMethods(deps);
+  function getChapter(ctx: TenantContext, chapterId: ChapterId): Promise<ChapterRecord> {
+    return deps.withTenantTransaction(ctx, async (tx) => {
+      const chapter = await requireVisibleChapter(tx, chapterId);
+      // 项目软删 / 不存在时章节同样不可见；统一返回 chapter.not_found，不外露归属项目状态（#66）。
+      await requireOwningProject(tx, chapter.projectId, chapterId);
+      return chapter;
+    });
+  }
+
   return {
     createChapter: (ctx, requestContext, command, opts) =>
       createChapterOp(deps, ctx, requestContext, command, opts),
@@ -153,13 +167,14 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
       createChapterReviewDecision(deps, ctx, requestContext, command, opts),
     ...versionRead,
 
-    getChapter(ctx, chapterId) {
-      return deps.withTenantTransaction(ctx, async (tx) => {
-        const chapter = await requireVisibleChapter(tx, chapterId);
-        // 项目软删 / 不存在时章节同样不可见；统一返回 chapter.not_found，不外露归属项目状态（#66）。
-        await requireOwningProject(tx, chapter.projectId, chapterId);
-        return chapter;
-      });
+    getChapter,
+    async getDraft(ctx, chapterId) {
+      // 工作流可能在保存后继续前进。恢复仅读章节同一行的 L2 快照，不依赖可编辑状态、Git 或审核进度。
+      const { id, draftContentTemp, draftRevision, draftSessionId, draftUpdatedAt } = await getChapter(
+        ctx,
+        chapterId
+      );
+      return { id, draftContentTemp, draftRevision, draftSessionId, draftUpdatedAt };
     },
 
     getChapterDetail(ctx, chapterId) {

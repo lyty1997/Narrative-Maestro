@@ -1,0 +1,26 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：为 API 夹具集中声明未授权调用即失败的章节服务替身。
+ */
+
+import type { ChapterService } from "@narrative-maestro/core";
+
+export function createUnexpectedChapterService(): ChapterService {
+  const unexpected = (): Promise<never> => Promise.reject(new Error("当前测试不应调用 ChapterService"));
+  return {
+    createChapter: unexpected,
+    createReviewDecision: unexpected,
+    saveDraft: unexpected,
+    getDraft: unexpected,
+    getChapter: unexpected,
+    getChapterDetail: unexpected,
+    getChapterWithContent: unexpected,
+    listChapters: unexpected,
+    publish: unexpected,
+    revert: unexpected,
+    listVersions: unexpected,
+    getVersion: unexpected,
+    diffVersions: unexpected
+  };
+}

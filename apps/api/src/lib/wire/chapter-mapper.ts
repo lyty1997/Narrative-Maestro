@@ -19,6 +19,7 @@ import {
   ChapterVersionResourceSchema,
   DraftConflictCurrentSchema,
   DraftPatchResponseSchema,
+  DraftResourceSchema,
   GitRefConflictCurrentSchema
 } from "@narrative-maestro/shared";
 import type {
@@ -28,12 +29,14 @@ import type {
   ChapterSummary,
   ChapterVersionContentResource,
   ChapterVersionResource,
-  DraftPatchResponse
+  DraftPatchResponse,
+  DraftResource
 } from "@narrative-maestro/shared";
 
 import type {
   ChapterConflictErrorCode,
   ChapterDetail,
+  ChapterDraft,
   ChapterPublishResult,
   ChapterRecord,
   ChapterVersionContent,
@@ -95,6 +98,24 @@ export function chapterRecordToSummary(chapter: Readonly<ChapterRecord>): Chapte
   return ChapterSummarySchema.parse(baseChapterFields(chapter));
 }
 
+// 读取与冲突证据共用原始列映射，只有专用 GET 返回已校验的草稿存在标记。
+function draftFields(draft: ChapterDraft) {
+  return {
+    chapter_id: draft.id,
+    draft_revision: draft.draftRevision,
+    draft_content_temp: draft.draftContentTemp,
+    draft_updated_at: draft.draftUpdatedAt === null ? null : draft.draftUpdatedAt.toISOString(),
+    draft_session_id: draft.draftSessionId
+  };
+}
+
+export function draftToResource(draft: ChapterDraft): DraftResource {
+  return DraftResourceSchema.parse({
+    ...draftFields(draft),
+    has_unpublished_draft: draft.draftContentTemp !== null
+  });
+}
+
 /**
  * L2 草稿保存结果 → DraftPatchResponse（#19 PATCH /draft）。sync_status 恒为 "saved_to_l2"——本端点只写
  * 服务端 L2 草稿（draft_content_temp），不触发 Gitea/L3；draft_updated_at 是服务端权威时刻（非客户端提示）。
@@ -127,13 +148,7 @@ export function toChapterConflictCurrent(
         ...(autoReview === undefined ? {} : { auto_review: autoReview })
       });
     case "chapter.draft_revision_conflict":
-      return DraftConflictCurrentSchema.parse({
-        chapter_id: chapter.id,
-        draft_revision: chapter.draftRevision,
-        draft_content_temp: chapter.draftContentTemp,
-        draft_updated_at: chapter.draftUpdatedAt === null ? null : chapter.draftUpdatedAt.toISOString(),
-        draft_session_id: chapter.draftSessionId
-      });
+      return DraftConflictCurrentSchema.parse(draftFields(chapter));
     case "chapter.git_ref_conflict":
       return GitRefConflictCurrentSchema.parse({
         chapter_id: chapter.id,

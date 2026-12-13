@@ -312,7 +312,7 @@ describe("Chapter 详情 Hono GET + PG", () => {
     }
   });
 
-  it("真实认证与 CSRF 管线经过列表、创建、同键重放和详情", async () => {
+  async function authenticatedChapterProject() {
     const email = `chapter-flow-${createUuidV7()}@test.local`;
     const password = "chapter-flow-test-password";
     const config = loadAppConfig({
@@ -395,6 +395,125 @@ describe("Chapter 详情 Hono GET + PG", () => {
         metadata: {}
       });
     });
+    return { app, cookies, ctx, projectId, volumeId };
+  }
+
+  it("#203 七种工作流状态均可读完整草稿，普通详情隐藏正文，读取无持久副作用", async () => {
+    const { app, cookies, ctx, projectId, volumeId } = await authenticatedChapterProject();
+    const chapterId = createUuidV7();
+    const session = createUuidV7();
+    const updatedAt = "2026-04-03T02:01:00.123Z";
+    const text = "𠮷\r\n文".repeat(100_000);
+    await withTenantTransaction(ctx, (db) =>
+      db.chapters.insertChapter({
+        id: chapterId,
+        tenantId: ctx.tenantId,
+        projectId,
+        volumeId,
+        chapterNumber: 1,
+        title: "草稿读取"
+      })
+    );
+    const base = `/api/v1/chapters/${chapterId}`;
+    const path = base + "/draft";
+    const headers = { cookie: cookies };
+    const facts = async () => client.system`SELECT
+      (SELECT count(*)::int FROM event_store WHERE tenant_id=${ctx.tenantId}) AS events,
+      (SELECT count(*)::int FROM idempotency_keys WHERE tenant_id=${ctx.tenantId}) AS snapshots`;
+    const draft = async () => {
+      const rowVersion = () =>
+        client.system`SELECT xmin::text AS version FROM chapters WHERE id=${chapterId}`;
+      const beforeRead = await rowVersion();
+      const res = await app.request(path, { headers });
+      expect(res.status).toBe(200);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      expect(await rowVersion()).toEqual(beforeRead);
+      const envelope: unknown = await res.json();
+      if (typeof envelope !== "object" || envelope === null || !("data" in envelope))
+        throw new Error("草稿响应缺少 data");
+      return envelope.data;
+    };
+    gitRead.mockClear();
+    const before = await facts();
+    expect((await app.request(path)).status).toBe(401);
+    expect(await draft()).toEqual({
+      chapter_id: chapterId,
+      draft_content_temp: null,
+      draft_revision: 1,
+      draft_session_id: null,
+      draft_updated_at: null,
+      has_unpublished_draft: false
+    });
+    const states = [
+      "BACKLOG",
+      "DRAFTING",
+      "REVIEWING",
+      "USER_REVIEW",
+      "APPROVED",
+      "REVISING",
+      "BLOCKED"
+    ] as const;
+    for (const [index, status] of states.entries()) {
+      const content = index === 0 ? "" : text;
+      await client.system`UPDATE chapters SET status=${status}, draft_substate=${status === "DRAFTING" ? "paused" : null},
+        draft_content_temp=${content},draft_session_id=${session},draft_updated_at=${updatedAt},draft_revision=${index + 2}
+        WHERE id=${chapterId}`;
+      expect(await draft()).toEqual({
+        chapter_id: chapterId,
+        draft_content_temp: content,
+        draft_revision: index + 2,
+        draft_session_id: session,
+        draft_updated_at: updatedAt,
+        has_unpublished_draft: true
+      });
+    }
+    const metadata = await app.request(base + "?include_content=false", { headers });
+    expect(metadata.status).toBe(200);
+    const serialized = await metadata.text();
+    expect(serialized).toContain('"has_unpublished_draft":true');
+    expect(serialized).not.toContain("draft_session_id");
+    expect(serialized).not.toContain("draft_content_temp");
+    expect(serialized).not.toContain("𠮷");
+    expect(serialized.length).toBeLessThan(4096);
+    expect(await facts()).toEqual(before);
+    expect(gitRead).not.toHaveBeenCalled();
+  });
+
+  it("#203 无法看见的项目、章节、其它租户和随机 ID 都只返回 chapter.not_found", async () => {
+    const owner = await authenticatedChapterProject();
+    const other = await authenticatedChapterProject();
+    const chapterId = createUuidV7();
+    await withTenantTransaction(owner.ctx, (db) =>
+      db.chapters.insertChapter({
+        id: chapterId,
+        tenantId: owner.ctx.tenantId,
+        projectId: owner.projectId,
+        volumeId: owner.volumeId,
+        chapterNumber: 1,
+        title: "仅本人"
+      })
+    );
+    await client.system`UPDATE chapters SET draft_content_temp='不可外露',draft_session_id=${createUuidV7()},draft_updated_at=now() WHERE id=${chapterId}`;
+    const missing = async (viewer: typeof owner, id: string) => {
+      const res = await viewer.app.request(`/api/v1/chapters/${id}/draft`, {
+        headers: { cookie: viewer.cookies }
+      });
+      expect(res.status).toBe(404);
+      const error: unknown = await res.json();
+      expect(error).toMatchObject({ error_code: "chapter.not_found", params: { chapter_id: id } });
+      expect(JSON.stringify(error)).not.toContain("不可外露");
+    };
+    await missing(other, chapterId);
+    await missing(owner, createUuidV7());
+    await client.system`UPDATE projects SET deleted_at=now() WHERE id=${owner.projectId}`;
+    await missing(owner, chapterId);
+    await client.system`UPDATE projects SET deleted_at=null WHERE id=${owner.projectId}`;
+    await client.system`UPDATE chapters SET deleted_at=now() WHERE id=${chapterId}`;
+    await missing(owner, chapterId);
+  });
+
+  it("真实认证与 CSRF 管线经过列表、创建、同键重放和详情", async () => {
+    const { app, cookies, projectId, volumeId } = await authenticatedChapterProject();
     const path = `/api/v1/projects/${projectId}/chapters`;
     expect((await app.request(`${path}?limit=50`)).status).toBe(401);
     const rejected = await app.request(path, {

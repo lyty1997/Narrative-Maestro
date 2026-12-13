@@ -6851,3 +6851,9 @@ Chrome 使用临时受控页面、模拟 API 与测试编辑槽，在 1440×900 
 按 API §1.5.1、§7.5、§8.4，在 `packages/shared/src/api/chapters.ts` 使用 [Zod 严格对象和判别联合](https://zod.dev/api)区分完整草稿与规范空状态。空字符串是草稿，读取保留原文。丢弃请求只含版本；成功与 no-op 均须明确确认无草稿。沿用共享 UUID 格式、日期、版本和 PostgreSQL 文本约束。既有 PATCH、409 current、错误码及幂等操作集合不变。
 
 两轮审查覆盖根导出、必填、多余字段、int4 上下界及 16 种标记和数据组合。临时放宽无草稿分支的会话，只有会话的反例变红；恢复文件核对哈希后 shared 和冲突映射 187 项通过。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过 2,282 项，跳过 1 项真实模型调用。#203/#204 负责真实读写，#209 按权威资源处理恢复。
+
+### 2026-12-13 | #203 可见章节的只读草稿快照
+
+按 API §7.5 / §8.4、[RFC 9111](https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2.2.5) 和 [Hono Context](https://hono.dev/docs/api/context)，GET /chapters/{chapter_id}/draft 返回严格校验的 DraftResource 及 `Cache-Control: no-store`。复用章节和项目可见性检查，所有可见状态可读。普通详情仅有摘要。#210 可据此区分无草稿和真实空字符串。
+
+两轮审查覆盖非法三列、普通详情、隐藏资源、错误响应及只读性。入口补齐前的两项反例变绿。真实认证及 PostgreSQL 验证七种状态、50 万字符、跨租户和软删，读取前后 xmin、事件数和幂等行数不变。mapper、API 和 shared 定向 142 项、数据库 6 套件 207 项通过，临时库、角色、连接无残留。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过 2,286 项，跳过 1 项真实模型调用。

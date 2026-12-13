@@ -53,6 +53,7 @@ import {
 } from "../../apps/api/src/lib/wire/outline-mapper.ts";
 import { ruleRecordToResource } from "../../apps/api/src/lib/wire/rule-mapper.ts";
 import * as schema from "../../packages/core/src/db/schema.ts";
+import { createUnexpectedChapterService } from "../helpers/chapter-service.ts";
 import { createUnexpectedDirectorSideService } from "../helpers/director-side-service.ts";
 import { createUnexpectedReviewerService } from "../helpers/reviewer-service.ts";
 
@@ -157,20 +158,7 @@ function makeApp(ctx: TenantContext, override?: OutlineService) {
       deleteProject: reject
     },
     ruleService: { createRule: reject, listRules: reject, patchRule: reject },
-    chapterService: {
-      createChapter: reject,
-      createReviewDecision: reject,
-      saveDraft: reject,
-      getChapter: reject,
-      getChapterDetail: reject,
-      getChapterWithContent: reject,
-      listChapters: reject,
-      publish: reject,
-      revert: reject,
-      listVersions: reject,
-      getVersion: reject,
-      diffVersions: reject
-    },
+    chapterService: createUnexpectedChapterService(),
     directorService: {
       listMessages: reject,
       createMessage: reject,
