@@ -99,6 +99,7 @@ GitHub：https://github.com/lyty1997
 | DB-08  | `llm_usage_events`、同事务 `now()`、UUIDv7、usage journal、flaky        | `now()` 在同一事务内固定，UUIDv7 同毫秒内不保证随机尾部单调；checkpoint / fixture 必须从 Repository 回读 `occurred_at, id` 稳定顺序，并以最后一条 journal 记录确定 `final_call_id`，不得使用插入顺序。 |
 | DB-09  | postgres.js、启动参数、测试迁移写入目标 | 校验 URL 后还须核对驱动的实际目标。3.4.9 将 URL 主机 `[::1]` 拆为 `[`，隔离测试只接受 `127.0.0.1` 和 `localhost`。派生测试库连接时校验查询参数，并在写 DDL 的同一事务中核实实际库、角色、集群及运行标记。见[本机测试数据边界](../docs/cross-cutting/deployment-and-operations.md#本机统一服务与测试数据边界)。 |
 | DB-10 | RLS、`lower`、JSON 归属提示、查询计划 | 管理角色命中表达式索引不能证明业务角色可用同一索引。审核详情在普通租户角色下用真实形状请求运行 `EXPLAIN ANALYZE`，验证三个检索键及移除索引后的对照。 |
+| DB-11 | `VITEST_MAX_WORKERS`、`auto-review-scan`、超时后候选消失 | Vitest 4.1.12 最后用该环境变量覆盖 `fileParallelism: false` 设置的单 worker。共享测试库时其他文件启动的协调器会扫描同一批候选。仅给普通门禁单独设置并发，用 `env -u VITEST_MAX_WORKERS pnpm test:db` 串行验证。 |
 
 ## 章节、Gitea 与跨存储
 

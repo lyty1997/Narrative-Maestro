@@ -6837,3 +6837,11 @@ Chrome 使用临时受控页面、模拟 API 与测试编辑槽，在 1440×900 
 另用临时夹具联调独立运行的 Next 生产构建、Chrome、Hono 真实登录与 CSRF、规则和章节服务及隔离 PostgreSQL。在等待 CSRF 时软删除测试项目，规则 GET 返回 404，章节 POST 和落库行数均为 0。恢复测试项目后在同页触发可见性刷新，列表与原章号规则均返回 200。手动创建一次返回 201，仅写入一行，详情页 ID 与数据库记录一致。最初两次进程内启动 Next 均在加载配置时退出，改用 Web 目录的独立进程后通过。测试进程及监听已关闭，临时夹具已移出工作区。只读复核本次 5 次数据库运行，临时库、专属角色及相关连接残留均为 0。
 
 本地 `VITEST_MAX_WORKERS=5 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过，137 个文件共 2,270 项通过，按配置跳过 1 项真实模型调用。沙箱下两项 Next 代理测试监听回环端口报 EPERM，正常本机权限下该文件 7 项全过。Web 生产构建通过。另跑章节、Writer 和 Reviewer 的 7 个 PostgreSQL 套件，通过 272 项，主进程跳过 2 个由父用例另启进程调用的入口。未调用外部 Gitea 或真实模型，未提交、推送或运行远端 CI。
+
+### 2026-12-13 | #201 L2 草稿三列一致性
+
+基线 `6b32b13` 的真实 PostgreSQL 缺少草稿检查约束，只有更新时间的记录可以写入。核对 #200 两条发布清理及 save 后，按 [PostgreSQL 的空值计数函数](https://www.postgresql.org/docs/16/functions-comparison.html)及 [Drizzle 表级检查](https://orm.drizzle.team/docs/indexes-constraints)落地 0022。迁移在事务内持表锁，只清理无正文记录的残留会话和时间。正文存在但缺来源时，具名约束 `chapters_draft_consistency` 拒绝升级，前面的清理也回滚。down 仅撤销约束，不伪造历史元数据。
+
+两轮审查核对写入方、事务、目录、Drizzle 声明和最终行。基线两项失败，新增 `tests/db-integration/draft-schema.test.ts` 六项通过。六种部分 NULL 均报 23514，三种历史残留归一，空串和非空正文、草稿版本原样保留，三种损坏升级均完整回滚。临时表 up/down/up 和 `pnpm test:migrations` 通过。首次全量数据库测试误继承 6 个 worker，其他套件的审核协调器同时扫描共享数据，候选保留断言失败。定向用例通过，Vitest 实测及处理见 DB-11。取消该变量后 `pnpm test:db` 串行通过 556 项，3 个条件入口跳过。7 次隔离运行的临时库、角色和连接残留均为零。
+
+修正测试中的类型和 lint 问题后，`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过 2,270 项，1 项真实模型调用跳过。未操作业务库。#203/#204 应以三列同时为空或同时有值为前提，空串保留。远端结果按提交归档到子任务。
