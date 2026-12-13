@@ -19,6 +19,7 @@
  * 每个用例造全新 tenant/project（真仓 nm-platform/{projectId}），afterAll best-effort 删仓清理（dev Gitea 卫生）。
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { draftDiscardToResponse } from "../../apps/api/src/lib/wire/chapter-mapper.ts";
 
 import {
   buildSystemDb,
@@ -130,6 +131,7 @@ describe.skipIf(!giteaConfigured)("A.11-P6 真 Gitea + 真 PG e2e", () => {
         { term: "__content_safety_test_only__", severity: "critical", category: "test" }
       ]),
       toChapterSnapshot: (c): unknown => ({ id: c.id, chapter_number: c.chapterNumber, title: c.title }),
+      toDraftDiscardSnapshot: draftDiscardToResponse,
       toChapterReviewDecisionSnapshot: (result): unknown => ({ id: result.chapter.id }),
       toChapterVersionSnapshot: (r): unknown => ({
         sha: r.version.gitRef,
@@ -710,6 +712,7 @@ describe.skipIf(!giteaConfigured)("A.11-P6 真 Gitea + 真 PG e2e", () => {
         { term: "__content_safety_test_only__", severity: "critical", category: "test" }
       ]),
       toChapterSnapshot: (chapter) => ({ id: chapter.id }),
+      toDraftDiscardSnapshot: draftDiscardToResponse,
       toChapterReviewDecisionSnapshot: (result) => ({ id: result.chapter.id }),
       toChapterVersionSnapshot: (result) => ({ sha: result.version.gitRef }),
       toRuleConflictCurrent: (rule) => ({ id: rule.id, revision: rule.revision }),

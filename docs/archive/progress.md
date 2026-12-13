@@ -6857,3 +6857,9 @@ Chrome 使用临时受控页面、模拟 API 与测试编辑槽，在 1440×900 
 按 API §7.5 / §8.4、[RFC 9111](https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2.2.5) 和 [Hono Context](https://hono.dev/docs/api/context)，GET /chapters/{chapter_id}/draft 返回严格校验的 DraftResource 及 `Cache-Control: no-store`。复用章节和项目可见性检查，所有可见状态可读。普通详情仅有摘要。#210 可据此区分无草稿和真实空字符串。
 
 两轮审查覆盖非法三列、普通详情、隐藏资源、错误响应及只读性。入口补齐前的两项反例变绿。真实认证及 PostgreSQL 验证七种状态、50 万字符、跨租户和软删，读取前后 xmin、事件数和幂等行数不变。mapper、API 和 shared 定向 142 项、数据库 6 套件 207 项通过，临时库、角色、连接无残留。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过 2,286 项，跳过 1 项真实模型调用。
+
+### 2026-12-13 | #204 草稿显式丢弃与幂等重放
+
+按仓储 §6.3/7.2/8.2c、API §7.5 和事件 §4.1，复用 [PostgreSQL 行锁](https://www.postgresql.org/docs/16/explicit-locking.html#LOCKING-ROWS)、[读已提交隔离行为](https://www.postgresql.org/docs/16/transaction-iso.html#XACT-READ-COMMITTED) 与 [Drizzle 事务](https://orm.drizzle.team/docs/transactions)。`chapter-draft.ts` 对保存和丢弃共用行锁，锁内看状态再看版本。三种清理共用原子更新列。POST /draft/discard 实际清理时只记录锁内会话和版本，匹配空态只冻成功回执，旧版本即使当前为空也返回带 current 的 409。#212 只在确认成功后清对应 L1。
+
+两轮审查覆盖从真实登录、保存、读取、丢弃到新保存后重放，及同键换参数、越权、软删、状态迁移和事务回滚。入口从两项 404 变绿。临时把门禁改读加锁前状态，保存和丢弃均错误成功，两个迁移反例变红；恢复并核对哈希。事件或快照 SQL 后注入故障保留原行，无成功记录，原键可重试。相同版本 CAS 零行则冻结 500。定向 API 144 项、数据库 19 项通过。全量 `pnpm test:db -- --reporter=verbose` 566 项通过，3 个条件入口跳过，4 次运行的隔离库、角色和连接零残留。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 2,288 项通过，1 项真实模型调用跳过。跨命令时序交 #205。

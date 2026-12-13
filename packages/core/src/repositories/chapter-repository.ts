@@ -45,6 +45,10 @@ export interface DraftSaveInput {
   expectedDraftRevision: number;
   draftSessionId: string;
 }
+export interface DraftDiscardInput {
+  chapterId: ChapterId;
+  expectedDraftRevision: number;
+}
 export interface DraftSaveResult {
   chapterId: ChapterId;
   draftRevision: number;
@@ -112,9 +116,10 @@ export interface ChapterRepository {
   updateChapterStatus(input: ChapterStatusTransition): Promise<ChapterRecord | null>;
   // 用户审核决策的线性化点：无 revision 条件锁住 active 行，service 在锁内按固定优先级校验 revision / status / report。
   lockChapterForReviewDecision(chapterId: ChapterId): Promise<ChapterRecord | null>;
-  // L2 草稿状态门禁线性化点：无 revision 条件锁 active 行，service 在锁内检查可编辑状态后再保存。
-  lockChapterForDraftSave(chapterId: ChapterId): Promise<ChapterRecord | null>;
+  // L2 草稿状态门禁线性化点：无 revision 条件锁 active 行，service 在锁内检查可编辑状态后再保存或丢弃。
+  lockChapterForDraftWrite(chapterId: ChapterId): Promise<ChapterRecord | null>;
   saveDraft(input: DraftSaveInput): Promise<DraftSaveResult>;
+  discardDraftIfCurrent(input: DraftDiscardInput): Promise<ChapterRecord | null>;
   publishGitRef(input: ChapterPublishInput): Promise<ChapterRecord | null>;
   // 无变化发布收口（#74）：三锁原子匹配才清草稿 + 推 draft_revision；任一失配返 null。
   clearPublishedDraftIfCurrent(input: ClearPublishedDraftIfCurrentInput): Promise<ChapterRecord | null>;

@@ -18,6 +18,7 @@ import {
   ChapterVersionContentResourceSchema,
   ChapterVersionResourceSchema,
   DraftConflictCurrentSchema,
+  DraftDiscardResponseSchema,
   DraftPatchResponseSchema,
   DraftResourceSchema,
   GitRefConflictCurrentSchema
@@ -29,6 +30,7 @@ import type {
   ChapterSummary,
   ChapterVersionContentResource,
   ChapterVersionResource,
+  DraftDiscardResponse,
   DraftPatchResponse,
   DraftResource
 } from "@narrative-maestro/shared";
@@ -43,6 +45,7 @@ import type {
   ChapterVersionDiff,
   ChapterVersionListItem,
   ChapterVersionRecord,
+  DraftDiscardResult,
   DraftSaveResult
 } from "@narrative-maestro/core";
 
@@ -113,6 +116,15 @@ export function draftToResource(draft: ChapterDraft): DraftResource {
   return DraftResourceSchema.parse({
     ...draftFields(draft),
     has_unpublished_draft: draft.draftContentTemp !== null
+  });
+}
+
+export function draftDiscardToResponse(result: DraftDiscardResult): DraftDiscardResponse {
+  return DraftDiscardResponseSchema.parse({
+    chapter_id: result.chapterId,
+    draft_revision: result.draftRevision,
+    discarded: result.discarded,
+    has_unpublished_draft: false
   });
 }
 

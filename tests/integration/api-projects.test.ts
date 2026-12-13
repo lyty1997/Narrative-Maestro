@@ -1006,6 +1006,55 @@ describe("A.08 业务路由", () => {
     expect(JSON.stringify(error)).not.toContain("未公开文本");
   });
 
+  it("#204 丢弃只映射章节和期望版本，使用持久 scope 与显式 false 回执", async () => {
+    const key = `chapter.draft.discard:${CHAPTER_ID}`;
+    const app = buildApp({
+      chapter: {
+        discardDraft: (ctx, request, command, opts) => {
+          expect(ctx).toMatchObject({ tenantId: fakeTenant.id, userId: fakeUser.id });
+          expect(request.traceId).toBeTruthy();
+          expect(command).toEqual({ chapterId: CHAPTER_ID, expectedDraftRevision: 4 });
+          expect(opts).toEqual({ operationType: "chapter.draft.discard", idempotencyKey: key });
+          return Promise.resolve({
+            replayed: false,
+            result: { chapterId: CHAPTER_ID, draftRevision: 5, discarded: true }
+          });
+        }
+      }
+    });
+    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/draft/discard`, {
+      method: "POST",
+      headers: writeHeaders(key),
+      body: JSON.stringify({ draft_revision: 4 })
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      data: { chapter_id: CHAPTER_ID, draft_revision: 5, discarded: true, has_unpublished_draft: false }
+    });
+  });
+
+  it("#204 丢弃入口在调用 service 前拒绝错误 CSRF、scope、版本、会话及超限 body", async () => {
+    const app = buildApp();
+    const key = `chapter.draft.discard:${CHAPTER_ID}`;
+    const valid = { draft_revision: 5 };
+    for (const [headers, body, status, code] of [
+      [{ ...writeHeaders(key), "X-CSRF-Token": "wrong" }, valid, 403, "auth.csrf_invalid"],
+      [writeHeaders(), valid, 400, "request.idempotency_required"],
+      [writeHeaders(`chapter.publish:${CHAPTER_ID}`), valid, 400, "request.invalid_idempotency_key"],
+      [writeHeaders(key), { draft_revision: 0 }, 400, "request.validation_failed"],
+      [writeHeaders(key), { ...valid, draft_session_id: SESSION_ID }, 400, "request.validation_failed"],
+      [writeHeaders(key), { content: "x".repeat(70 * 1024) }, 413, "request.body_too_large"]
+    ] as const) {
+      const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/draft/discard`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body)
+      });
+      expect(res.status, code).toBe(status);
+      expect(await res.json()).toMatchObject({ error_code: code });
+    }
+  });
+
   it("PATCH /chapters/{id}/draft 首次 → 200 DraftPatchResponse（sync_status=saved_to_l2）", async () => {
     let seenCommand: SaveDraftCommand | undefined;
     const app = buildApp({

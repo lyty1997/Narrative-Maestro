@@ -59,6 +59,7 @@ import type { InternalReviewConclusion, LlmMessage, UUIDv7 } from "@narrative-ma
 
 import {
   chapterDetailToResource,
+  draftDiscardToResponse,
   toChapterConflictCurrent
 } from "../../apps/api/src/lib/wire/chapter-mapper.ts";
 import { reviewReportRecordToSummary } from "../../apps/api/src/lib/wire/reviewer-mapper.ts";
@@ -699,6 +700,7 @@ function createDecisionService(
       { term: "__reviewer_decision_flow_test_only__", severity: "critical", category: "test" }
     ]),
     toChapterSnapshot: (chapter): unknown => ({ id: chapter.id }),
+    toDraftDiscardSnapshot: draftDiscardToResponse,
     toChapterReviewDecisionSnapshot: chapterDetailToResource,
     toChapterVersionSnapshot: (result): unknown => ({ sha: result.version.gitRef }),
     toChapterConflictCurrent,
@@ -3683,7 +3685,8 @@ describe("ReviewerService textual 真 PG 纵切", () => {
                       lockChapterForReviewDecision: db.chapters.lockChapterForReviewDecision.bind(
                         db.chapters
                       ),
-                      lockChapterForDraftSave: db.chapters.lockChapterForDraftSave.bind(db.chapters),
+                      lockChapterForDraftWrite: db.chapters.lockChapterForDraftWrite.bind(db.chapters),
+                      discardDraftIfCurrent: db.chapters.discardDraftIfCurrent.bind(db.chapters),
                       saveDraft: db.chapters.saveDraft.bind(db.chapters),
                       publishGitRef: db.chapters.publishGitRef.bind(db.chapters),
                       clearPublishedDraftIfCurrent: db.chapters.clearPublishedDraftIfCurrent.bind(

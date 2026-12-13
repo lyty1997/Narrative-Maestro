@@ -135,6 +135,12 @@ export interface SaveDraftCommand {
   draftSessionId: string;
 }
 
+// 客户端只声明预期版本，审计会话由服务端在持锁后读取。
+export interface DiscardDraftCommand {
+  chapterId: ChapterId;
+  expectedDraftRevision: number;
+}
+
 /** Writer M1 生成命令；Rule 身份与显式 revision 都进入 request hash。 */
 export interface GenerateChapterCommand {
   chapterId: ChapterId;

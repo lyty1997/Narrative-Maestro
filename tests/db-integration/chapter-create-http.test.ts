@@ -52,6 +52,7 @@ beforeAll(async () => {
     gitHistoryReader: { listCommits: unexpected },
     contentSafetyService: { check: unexpected },
     toChapterSnapshot: chapterRecordToResource,
+    toDraftDiscardSnapshot: unexpectedSync,
     toChapterReviewDecisionSnapshot: unexpectedSync,
     toChapterVersionSnapshot: unexpectedSync,
     toChapterConflictCurrent: unexpectedSync,

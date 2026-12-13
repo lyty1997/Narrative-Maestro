@@ -1,7 +1,7 @@
 /**
  * 作者：lyty1997（Vincent-lu）
  * GitHub：https://github.com/lyty1997
- * 文件摘要：以实际章节服务、Hono GET 和隔离 PostgreSQL 验证详情读取边界。
+ * 文件摘要：以实际章节服务、Hono 和隔离 PostgreSQL 验证详情与草稿读写边界。
  */
 
 import { Hono } from "hono";
@@ -28,7 +28,11 @@ import { AuthMeResponseSchema, createUuidV7 } from "@narrative-maestro/shared";
 import { createApp } from "../../apps/api/src/app.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
 import { rootLogger } from "../../apps/api/src/lib/logger.ts";
-import { chapterRecordToResource } from "../../apps/api/src/lib/wire/chapter-mapper.ts";
+import {
+  chapterRecordToResource,
+  draftDiscardToResponse,
+  toChapterConflictCurrent
+} from "../../apps/api/src/lib/wire/chapter-mapper.ts";
 import { onError } from "../../apps/api/src/middleware/error-handler.ts";
 import { createChapterRoutes } from "../../apps/api/src/routes/chapters.ts";
 import { createProjectRoutes } from "../../apps/api/src/routes/projects.ts";
@@ -50,9 +54,9 @@ let chapterService: ChapterService;
 const gitRead = vi.fn<GitContentStore["getFile"]>(() =>
   Promise.resolve({ content: "隔离测试正文", blobSha: "b".repeat(40), lastCommitSha: "a".repeat(40) })
 );
-const unexpected = (): Promise<never> => Promise.reject(new Error("详情 GET 不应调用此端口"));
+const unexpected = (): Promise<never> => Promise.reject(new Error("章节测试不应调用此端口"));
 const unexpectedSync = (): never => {
-  throw new Error("详情 GET 不应调用此映射");
+  throw new Error("章节测试不应调用此映射");
 };
 
 beforeAll(async () => {
@@ -68,9 +72,10 @@ beforeAll(async () => {
     gitHistoryReader: { listCommits: unexpected },
     contentSafetyService: { check: unexpected },
     toChapterSnapshot: chapterRecordToResource,
+    toDraftDiscardSnapshot: draftDiscardToResponse,
     toChapterReviewDecisionSnapshot: unexpectedSync,
     toChapterVersionSnapshot: unexpectedSync,
-    toChapterConflictCurrent: unexpectedSync,
+    toChapterConflictCurrent,
     toRuleConflictCurrent: unexpectedSync
   });
 });
@@ -81,7 +86,7 @@ afterAll(async () => {
   await client.close();
 });
 
-describe("Chapter 详情 Hono GET + PG", () => {
+describe("Chapter 详情与草稿 Hono + PG", () => {
   it("元数据零 Git 读取，正文模式访问指定 ref；不存在、软删除和跨租户均为 404", async () => {
     const userId = createUuidV7();
     const otherUserId = createUuidV7();
@@ -395,7 +400,8 @@ describe("Chapter 详情 Hono GET + PG", () => {
         metadata: {}
       });
     });
-    return { app, cookies, ctx, projectId, volumeId };
+    const csrf = cookie(config.session.csrfCookieName).slice(config.session.csrfCookieName.length + 1);
+    return { app, cookies, csrf, ctx, projectId, volumeId };
   }
 
   it("#203 七种工作流状态均可读完整草稿，普通详情隐藏正文，读取无持久副作用", async () => {
@@ -510,6 +516,244 @@ describe("Chapter 详情 Hono GET + PG", () => {
     await client.system`UPDATE projects SET deleted_at=null WHERE id=${owner.projectId}`;
     await client.system`UPDATE chapters SET deleted_at=now() WHERE id=${chapterId}`;
     await missing(owner, chapterId);
+  });
+
+  type Viewer = Awaited<ReturnType<typeof authenticatedChapterProject>>;
+
+  async function prepareDraft(owner: Viewer, status: "APPROVED" | "USER_REVIEW") {
+    const { ctx, projectId, volumeId } = owner;
+    const chapterId = createUuidV7();
+    await withTenantTransaction(ctx, (db) =>
+      db.chapters.insertChapter({
+        id: chapterId,
+        tenantId: ctx.tenantId,
+        projectId,
+        volumeId,
+        chapterNumber: 1,
+        title: "待丢弃草稿"
+      })
+    );
+    await client.system`UPDATE chapters SET status=${status}, git_ref=${"c".repeat(40)} WHERE id=${chapterId}`;
+    const path = `/api/v1/chapters/${chapterId}/draft`;
+    const headers = { cookie: owner.cookies, "content-type": "application/json", "X-CSRF-Token": owner.csrf };
+    async function save(content: string, revision: number) {
+      const session = createUuidV7();
+      const res = await owner.app.request(path, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({
+          draft_revision: revision,
+          draft_content_temp: content,
+          draft_session_id: session,
+          client_updated_at: "2026-04-03T02:01:00.000Z"
+        })
+      });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({
+        data: { draft_revision: revision + 1, sync_status: "saved_to_l2" }
+      });
+      const read = await owner.app.request(path, { headers });
+      expect(read.status).toBe(200);
+      expect(read.headers.get("cache-control")).toBe("no-store");
+      expect(await read.json()).toMatchObject({
+        data: {
+          chapter_id: chapterId,
+          draft_revision: revision + 1,
+          draft_content_temp: content,
+          draft_session_id: session,
+          has_unpublished_draft: true
+        }
+      });
+      return session;
+    }
+    return { chapterId, save, row: () => chapterService.getChapter(ctx, chapterId) };
+  }
+
+  function discard(
+    viewer: Viewer,
+    chapterId: string,
+    draftRevision: number,
+    key = createIdempotencyKey("chapter.draft.discard"),
+    trace = createUuidV7()
+  ) {
+    return viewer.app.request(`/api/v1/chapters/${chapterId}/draft/discard`, {
+      method: "POST",
+      headers: {
+        cookie: viewer.cookies,
+        "content-type": "application/json",
+        "X-CSRF-Token": viewer.csrf,
+        "Idempotency-Key": key,
+        "X-Trace-Id": trace
+      },
+      body: JSON.stringify({ draft_revision: draftRevision })
+    });
+  }
+
+  it.each([
+    ["USER_REVIEW", "正文\n第二段"],
+    ["APPROVED", ""]
+  ] as const)(
+    "#204 %s 保存、读取、丢弃与空状态 no-op 均可精确重放，不删除之后的新草稿",
+    async (status, content) => {
+      const owner = await authenticatedChapterProject();
+      const { ctx, projectId } = owner;
+      const { chapterId, save, row } = await prepareDraft(owner, status);
+      const session = await save(content, 1);
+      const before = await row();
+      const key = createIdempotencyKey("chapter.draft.discard");
+      const trace = createUuidV7();
+      const cleared = {
+        chapter_id: chapterId,
+        draft_revision: 3,
+        discarded: true,
+        has_unpublished_draft: false
+      };
+      const empty = { ...cleared, discarded: false };
+      const success = async (
+        revision: number,
+        identity: ReturnType<typeof createIdempotencyKey>,
+        data: typeof cleared
+      ) => {
+        const res = await discard(owner, chapterId, revision, identity, trace);
+        expect(res.status).toBe(200);
+        expect(await res.json()).toMatchObject({ data });
+      };
+      await success(2, key, cleared);
+      expect(await row()).toEqual({
+        ...before,
+        draftRevision: 3,
+        draftContentTemp: null,
+        draftSessionId: null,
+        draftUpdatedAt: null
+      });
+      const version = () => client.system`SELECT xmin::text AS version FROM chapters WHERE id=${chapterId}`;
+      const clearedVersion = await version();
+      const noOpKey = createIdempotencyKey("chapter.draft.discard");
+      await success(3, noOpKey, empty);
+      expect(await version()).toEqual(clearedVersion);
+      const snapshots =
+        () => client.system`SELECT idempotency_key, response_status, response_body, resource_type,
+        resource_id, status FROM idempotency_keys WHERE tenant_id=${ctx.tenantId} AND user_id=${ctx.userId}
+        AND operation_type='chapter.draft.discard' AND status='succeeded' ORDER BY idempotency_key`;
+      const expected = [
+        [key, cleared],
+        [noOpKey, empty]
+      ] as const;
+      const frozen = await snapshots();
+      expect(frozen).toHaveLength(2);
+      for (const [identity, data] of expected) {
+        expect(frozen).toContainEqual({
+          idempotency_key: identity,
+          response_status: 200,
+          response_body: data,
+          resource_type: "chapter",
+          resource_id: chapterId,
+          status: "succeeded"
+        });
+      }
+      const staleKey = createIdempotencyKey("chapter.draft.discard");
+      const stale = async () => {
+        const res = await discard(owner, chapterId, 2, staleKey);
+        expect(res.status).toBe(409);
+        expect(await res.json()).toMatchObject({
+          error_code: "chapter.draft_revision_conflict",
+          current: {
+            chapter_id: chapterId,
+            draft_revision: 3,
+            draft_content_temp: null,
+            draft_updated_at: null,
+            draft_session_id: null
+          }
+        });
+      };
+      await stale();
+      for (const [id, revision] of [
+        [chapterId, 3],
+        [createUuidV7(), 2]
+      ] as const) {
+        const mismatch = await discard(owner, id, revision, key);
+        expect(mismatch.status).toBe(409);
+        expect(await mismatch.json()).toMatchObject({ error_code: "request.idempotency_conflict" });
+      }
+      expect(await version()).toEqual(clearedVersion);
+      await save("后续草稿", 3);
+      const newer = await row();
+      await success(2, key, cleared);
+      await success(3, noOpKey, empty);
+      await stale();
+      expect(await row()).toEqual(newer);
+      expect(await snapshots()).toEqual(frozen);
+      const events = await withTenantTransaction(ctx, (db) =>
+        db.eventStore.list({ entityRef: { kind: "chapter", id: chapterId }, limit: 10 })
+      );
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({
+        tenantId: ctx.tenantId,
+        projectId,
+        kind: "chapter.draft_discarded",
+        traceId: trace,
+        actorType: "user",
+        actorId: ctx.userId,
+        entityRef: { kind: "chapter", id: chapterId }
+      });
+      expect(events[0]?.payload).toEqual({
+        chapter_id: chapterId,
+        before_draft_revision: 2,
+        after_draft_revision: 3,
+        draft_session_id: session
+      });
+    }
+  );
+
+  it("#204 可见性先于状态，状态先于版本，错误响应保留草稿", async () => {
+    const owner = await authenticatedChapterProject();
+    const other = await authenticatedChapterProject();
+    const { chapterId, save, row } = await prepareDraft(owner, "APPROVED");
+    const session = await save("不可外露", 1);
+    const before = await row();
+    const stale = await discard(owner, chapterId, 1);
+    expect(stale.status).toBe(409);
+    expect(await stale.json()).toMatchObject({
+      error_code: "chapter.draft_revision_conflict",
+      current: {
+        chapter_id: chapterId,
+        draft_session_id: session,
+        draft_content_temp: "不可外露",
+        draft_revision: 2,
+        draft_updated_at: before.draftUpdatedAt?.toISOString()
+      }
+    });
+    const reject = async (who: Viewer, status: number, code: string, revision = 2) => {
+      const res = await discard(who, chapterId, revision);
+      expect(res.status).toBe(status);
+      const body: unknown = await res.json();
+      expect(body).toMatchObject({ error_code: code });
+      expect(JSON.stringify(body)).not.toContain("不可外露");
+    };
+    await reject(other, 404, "chapter.not_found");
+    expect(await row()).toEqual(before);
+    for (const status of ["BACKLOG", "DRAFTING", "REVIEWING", "REVISING", "BLOCKED"]) {
+      const substate = status === "DRAFTING" ? "paused" : null;
+      await client.system`UPDATE chapters SET status=${status}, draft_substate=${substate} WHERE id=${chapterId}`;
+      const unchanged = await row();
+      await reject(owner, 422, "chapter.edit_not_allowed");
+      await reject(owner, 422, "chapter.edit_not_allowed", 1);
+      expect(await row()).toEqual(unchanged);
+    }
+    await client.system`UPDATE projects SET deleted_at=now() WHERE id=${owner.projectId}`;
+    await reject(owner, 404, "chapter.not_found");
+    await client.system`UPDATE projects SET deleted_at=null WHERE id=${owner.projectId}`;
+    await client.system`UPDATE chapters SET deleted_at=now() WHERE id=${chapterId}`;
+    await reject(owner, 404, "chapter.not_found");
+    expect(
+      await client.system`SELECT draft_content_temp, draft_revision FROM chapters WHERE id=${chapterId}`
+    ).toEqual([{ draft_content_temp: "不可外露", draft_revision: 2 }]);
+    expect(
+      await client.system`SELECT id FROM idempotency_keys WHERE tenant_id=${owner.ctx.tenantId} AND status='succeeded'`
+    ).toHaveLength(0);
+    expect(
+      await client.system`SELECT event_id FROM event_store WHERE tenant_id=${owner.ctx.tenantId}`
+    ).toHaveLength(0);
   });
 
   it("真实认证与 CSRF 管线经过列表、创建、同键重放和详情", async () => {

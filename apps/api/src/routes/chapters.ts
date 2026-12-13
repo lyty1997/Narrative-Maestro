@@ -19,6 +19,7 @@ import type {
   GenerateChapterCommand,
   PublishChapterCommand,
   CreateChapterReviewDecisionCommand,
+  DiscardDraftCommand,
   ReviewChapterCommand,
   RevertChapterCommand,
   SaveDraftCommand,
@@ -30,6 +31,7 @@ import {
   ChapterGenerateRequestSchema,
   ChapterPublishWireSchema,
   ChapterRevertWireSchema,
+  DraftDiscardRequestSchema,
   DraftPatchRequestSchema,
   GitRefSchema,
   ReviewCreateRequestSchema,
@@ -48,6 +50,7 @@ import {
   chapterVersionContentToResource,
   chapterVersionDiffToResource,
   chapterVersionListItemToResource,
+  draftDiscardToResponse,
   draftSaveResultToResource,
   draftToResource
 } from "../lib/wire/chapter-mapper.ts";
@@ -150,6 +153,20 @@ export function createChapterRoutes(deps: Readonly<ChapterRouteDeps>): Hono<AppE
     };
     const result = await deps.chapterService.saveDraft(ctx, command);
     return ok(c, draftSaveResultToResource(result));
+  });
+
+  routes.post("/:chapterId/draft/discard", async (c) => {
+    const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found", "chapter_id");
+    const body = await parseJsonBody(c, DraftDiscardRequestSchema);
+    const command: DiscardDraftCommand = { chapterId, expectedDraftRevision: body.draft_revision };
+    const outcome = await deps.chapterService.discardDraft(
+      c.get("tenantContext"),
+      c.get("requestContext"),
+      command,
+      requireCommandContext(c, "chapter.draft.discard")
+    );
+    if (outcome.replayed) return replayResponse(c, outcome.responseBody, outcome.responseStatus);
+    return ok(c, draftDiscardToResponse(outcome.result));
   });
 
   // POST /api/v1/chapters/{chapterId}/generate：建连前完成全部快照/CAS 门禁，200 后才启动 provider。

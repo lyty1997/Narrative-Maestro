@@ -42,6 +42,7 @@ import type {
 
 import {
   chapterDetailToResource,
+  draftDiscardToResponse,
   toChapterConflictCurrent
 } from "../../apps/api/src/lib/wire/chapter-mapper.ts";
 
@@ -127,6 +128,7 @@ function createDecisionService(transaction: WithTenantTransaction = withTenantTr
       { term: "__review_decision_test_only__", severity: "critical", category: "test" }
     ]),
     toChapterSnapshot: (chapter): unknown => ({ id: chapter.id }),
+    toDraftDiscardSnapshot: draftDiscardToResponse,
     toChapterReviewDecisionSnapshot: chapterDetailToResource,
     toChapterVersionSnapshot: (result): unknown => ({ sha: result.version.gitRef }),
     toChapterConflictCurrent,
