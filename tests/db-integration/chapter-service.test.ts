@@ -70,6 +70,7 @@ import {
   chapterDetailToResource,
   draftDiscardToResponse
 } from "../../apps/api/src/lib/wire/chapter-mapper.ts";
+import { defineDraftCleanupRaces } from "../helpers/chapter-draft-race.ts";
 import { onError } from "../../apps/api/src/middleware/error-handler.ts";
 import { requestContext } from "../../apps/api/src/middleware/request-context.ts";
 import { createChapterRoutes } from "../../apps/api/src/routes/chapters.ts";
@@ -1264,6 +1265,21 @@ async function publishContent(
 }
 
 describe("A.08 ChapterService 真 PG", () => {
+  defineDraftCleanupRaces(async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const out = await service.createChapter(
+      ctx,
+      mkReq(),
+      mkCmd(projectId, 1, "草稿竞争"),
+      mkOpts("chapter.create")
+    );
+    if (out.replayed) throw new Error("创建章节意外重放");
+    const chapterId = out.result.id;
+    await seedReviewedRule(ctx, projectId, chapterId, 1);
+    return { client, ctx, chapterId, store: fakeGit.port };
+  });
+
   it("createChapter 首次缺省落库 + 同 key 用显式 null 重放命中", async () => {
     const ctx = await seedTenant();
     const projectId = await seedProject(ctx);

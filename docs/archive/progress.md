@@ -6863,3 +6863,11 @@ Chrome 使用临时受控页面、模拟 API 与测试编辑槽，在 1440×900 
 按仓储 §6.3/7.2/8.2c、API §7.5 和事件 §4.1，复用 [PostgreSQL 行锁](https://www.postgresql.org/docs/16/explicit-locking.html#LOCKING-ROWS)、[读已提交隔离行为](https://www.postgresql.org/docs/16/transaction-iso.html#XACT-READ-COMMITTED) 与 [Drizzle 事务](https://orm.drizzle.team/docs/transactions)。`chapter-draft.ts` 对保存和丢弃共用行锁，锁内看状态再看版本。三种清理共用原子更新列。POST /draft/discard 实际清理时只记录锁内会话和版本，匹配空态只冻成功回执，旧版本即使当前为空也返回带 current 的 409。#212 只在确认成功后清对应 L1。
 
 两轮审查覆盖从真实登录、保存、读取、丢弃到新保存后重放，及同键换参数、越权、软删、状态迁移和事务回滚。入口从两项 404 变绿。临时把门禁改读加锁前状态，保存和丢弃均错误成功，两个迁移反例变红；恢复并核对哈希。事件或快照 SQL 后注入故障保留原行，无成功记录，原键可重试。相同版本 CAS 零行则冻结 500。定向 API 144 项、数据库 19 项通过。全量 `pnpm test:db -- --reporter=verbose` 566 项通过，3 个条件入口跳过，4 次运行的隔离库、角色和连接零残留。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 2,288 项通过，1 项真实模型调用跳过。跨命令时序交 #205。
+
+### 2026-12-13 | #205 保存与三条草稿清理路径的并发验收
+
+在 `tests/helpers/chapter-draft-race.ts` 用两条 PostgreSQL 连接运行真实命令。持锁者通过 [pg_blocking_pids](https://www.postgresql.org/docs/16/functions-info.html) 确认目标 SQL 正在等待自己，[vi.waitUntil](https://vitest.dev/api/vi.html#vi-waituntil) 只等条件成立。两轮审查后独立准备基线，排除先前清理错误掩盖竞争和后续 UPDATE 也阻塞的假阳性。最终版在 chapter-service 和 chapter-publish-e2e 跑三轮，36/36 通过，覆盖真实 PG 与真实 Gitea。
+
+初始主版本 2、草稿 4。保存胜出时三类清理均冻结 409，正文、会话、时间与草稿版本 5 完整保留，PG 版本和事件不增加。清理胜出时三列归空、草稿版本 5，迟到保存 409。丢弃只写丢弃事件，普通发布主版本 3 且登记新 SHA，无变化发布复用原版本。重放均维持终态。按发布规范 D9 / §3.5，普通发布可能先推进 Gitea 再在 PG 最终写入败给保存，实测剩余提交未登记为权威版本，仍需对账。
+
+消融删除清理版本条件触发两个发布反例与 #204 独立 CAS 失败，漏推进使三种清理先提交用例失败，移除共享行锁使六种顺序全部失败。每次核对恢复哈希。未改生产代码。#179 集成回归 `pnpm test:migrations`、定向 shared/API 144 项通过。`pnpm test:db -- --reporter=verbose` 覆盖 33 文件，578 通过、3 个条件入口跳过。13 组隔离库、角色和连接均已回收。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过 2,288 项，跳过 1 项真实模型调用。
