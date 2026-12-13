@@ -303,9 +303,9 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 - [x] 按需快照（章节 APPROVED / 卷结束 / 用户手动 / Arc 摘要生成时）
 - [x] 版本历史前端页面（list / restore / diff）
 - [x] 版本历史 API（薄封装 git）：`GET /chapters/{id}/versions`、`GET /chapters/{id}/versions/{sha}`、`GET /chapters/{id}/diff?base=&head=`、`POST /chapters/{id}/revert`
-- [x] 章节作者编辑能力（一等公民）：L1 localStorage 暂存 + L2 服务端草稿字段 + L3 用户主动 commit；多 tab 走 `draft_revision` 独立乐观锁；详见 `frontend/editor-and-author-mode.md`
+- [x] 章节作者编辑能力（一等公民）：L1 localStorage 暂存 + L2 服务端草稿字段 + L3 用户主动 commit；同浏览器分区同章独占，跨设备验证三项版本和草稿依据，详见[作者编辑](frontend/editor-and-author-mode.md)
 - [x] EventStore 跨存储一致性：PG `idempotency_keys` + `request_hash` + `content_hash` 三层保护（重试不产生重复业务记录或孤立 commit）；后台 reconciler 月度兜底；详见 `eventstore-spec.md §8`
-- [x] 章节正文草稿 L1 增强：保留所有未同步草稿 + 同步失败永久保留；已 commit 到 git 的草稿 7 天后自动清理；用户主动导出的 .md 文件不在缓存范围
+- [x] 章节正文草稿 L1 增强：保留所有未同步草稿 + 同步失败永久保留；独立保留最近一份已确认发布备份，超过 7 天后清理；用户主动导出的 .md 文件不在缓存范围
 - [x] EventStore 完整 schema（含 tenant_id / kind_version / actor_id / trace_id）+ 35+ 事件 kind 命名空间目录 + Schema 演进策略（双向兼容 + versioned deserializer）+ 查询 API；详见 `eventstore-spec.md`
 - [x] **Gitea 治理**（git 操作对用户完全不可见）：仓库 lifecycle（POST /projects 同步建 + uuid 命名 + 不随项目改名）/ Phase 1 仅 main 分支 / commit 规约 `[source] action: subject`（5 source × 5 action）/ 自动 tag（章节 APPROVED 与卷 COMPLETED）/ 用户不能 git push / 备份策略（每日 git bundle 增量 + 每周全量；RPO 24h / RTO 4h）/ Phase 1 单实例 + 备份兜底；详见 `cross-cutting/git-governance.md`
 
@@ -340,12 +340,12 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
   恢复编辑并手工重做，不提供一键覆盖、自动 retry/rebase/merge
 - [x] 章节编辑器“本章创作意图”侧栏：版本化保存悬念/伏笔/情节/角色意图到 Rule；basis 改变强制自动重审，Reviewer 消费
   冻结 snapshot 而非 current Rule；正式图谱提升后移 GraphBuilder #185
-- [x] 章节审阅区（含作者编辑模式入口；详见 §5.15）
+- [x] 章节审阅区（M1.C.07 D1–D3）。取得同章独占权并成功读取与最新报告匹配的正式版才可决定。通过正式版 A 可保留草稿 B，详见 §5.15
 - [x] 知识图谱区（静态可视化，**完全只读**——修改入口在大纲 / 细纲 / 章节正文，详见 `architecture.md §6.0 派生性原则`）
 - [x] 审核报告区（折叠面板）
 - [x] 时间线工作台
 - [x] 导入分析确认页
-- [x] 版本历史区；M1 全状态可读 list/read/diff，revert 仅 USER_REVIEW / APPROVED，重审默认开启、创建前向 commit 且保留 L2
+- [x] 版本历史区；M1 全状态可读 list/read/diff，revert 仅 USER_REVIEW / APPROVED，重审默认开启，换版创建前向提交，已登记同正文可复用，完整保留 L2
 - [x] 项目设置面板（M1 后移且直接 URL 404；Phase 1 后续 #180）
 - [x] 项目操作日志页（基于 EventStore 渲染时间线）
 - [x] 用户中心页
@@ -366,15 +366,16 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 
 ### 5.15 章节编辑器 UI（作者编辑模式，A1-A6 决议）
 
-- [x] **进入入口**：章节状态为 USER_REVIEW / APPROVED 时章节审阅区右上角 `[编辑章节正文]` 按钮；其他状态无此入口
+- [x] **进入入口**。USER_REVIEW 或 APPROVED 在审阅区右上角显示 `[编辑章节正文]`，其他状态无此入口。每章一份工作稿，审核决定不发布、不删除草稿。继续编辑前核对原始依据。
+- [x] **保真与上限**。未修改保留原始字节，实际编辑后允许对支持的 Markdown 规范化。超过 50 万字符只读，不截断。
 - [x] **编辑器**：TipTap WYSIWYG markdown（默认隐藏源码，作者只见富文本，类 Word 体验）；顶部工具栏 `[B] [I] [H1▾] [• 列表] [❝ 引用] [↶] [↷]` + `[</> 源码]` toggle（默认关闭）；Ctrl+B / Ctrl+I 等快捷键；Word / Docs 粘贴自动转 markdown；编辑器内置字符级 undo / redo（Ctrl+Z/Y），不与 D4 项目级 undo/redo 决议冲突
 - [x] **草稿横幅**：进入章节若 `draft_content_temp ≠ null` 顶部黄色横幅"你有未保存草稿（最后修改于 X / 来自另一台设备）" + `[继续编辑] [丢弃] [对比当前版本]`
 - [x] **实时指示器**：编辑器右上角 Google Docs 风格 🟢 已保存到云 / ⚪ 保存中… / 🔴 保存失败 [重试] / 🟡 离线 - 已存本机
 - [x] **三按钮**：工具栏右侧 `[保存版本]`（主） / `[丢弃]`（次，二次确认） / `[退出编辑]`（有未保存改动弹三选项弹窗：保存为版本 / 保留草稿稍后再编 / 丢弃改动）
 - [x] **保存版本弹窗**：版本备注输入框 + 永久 toggle `[ ] 保存后重新提交审核`（默认 off + 启发式自动勾选 + commit 后重置）
-- [x] **多 tab 冲突弹窗**：左右对比 + 3 按钮 `[用本端覆盖] [接受对端] [稍后处理]`（手动合并 = 编辑器内复制粘贴后覆盖）
-- [x] **启动恢复围栏**：L1 保存 chapter revision + base git ref + draft revision；恢复只比较版本围栏，不按客户端/服务端时间戳
-  猜最新。围栏不一致、同 revision 正文不同或本地记录损坏均 fail loud，publish 后 L1 保留 7 天，discard 成功才立即删除
+- [x] **逐行对比**。本地高亮正式版与草稿的新增、删除和修改。不提供逐段采纳、多份并行草稿或自动合并。
+- [x] **恢复与备份**。同一分区同章单写，跨登录本人确认。核对章节版本、Git 引用、草稿版本和 L2 原始依据。
+  版本不符或来源未知先比较再明确选择。独立保留本地工作稿与最近一次发布备份，丢弃工作稿不删除发布备份。
 - [x] **状态机过渡**：默认 commit 不改 status；toggle 开启时 USER_REVIEW / APPROVED → REVIEWING
 
 详见 `frontend/editor-and-author-mode.md`。

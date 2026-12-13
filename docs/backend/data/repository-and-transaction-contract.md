@@ -325,24 +325,27 @@ interface ChapterVersionRepository {
 按固定公开优先级校验归属项目可见性、`revision`、`USER_REVIEW` 状态，再校验用户提交的报告身份；不同幂等 key 的并发决策
 因此至多一个成功，等待方必须用锁内新 revision 返回 `chapter.revision_conflict`，不得先凭锁外报告或状态快照做决定。
 
-`lockChapterForDraftWrite` 是 L2 草稿保存 / 丢弃共用的状态门禁线性化点（#175 把原
-`lockChapterForDraftSave` 提升为通用命名）：以 `SELECT ... FOR UPDATE` 按 `chapter_id + deleted_at IS NULL` 一次锁住
-active chapter，**不附加主 `revision` 条件**。service 必须在同一 tenant transaction 内先完成资源 / 归属可见性校验，
-再取得该行锁，随后以锁内最新 `status` 强制 `{USER_REVIEW, APPROVED}` 门禁，最后调用 `saveDraft` 或
-`discardDraftIfCurrent`。行锁持有到草稿 UPDATE、事件与事务提交结束，保证并发 `submit_for_review` 要么先提交、草稿命令
-看到 `REVIEWING` 后返回 `chapter.edit_not_allowed(422)`，要么等待草稿命令先提交后再迁移；禁止退回“普通 SELECT 状态后
-只按 `draft_revision` UPDATE”的 TOCTOU 写法，也禁止用带 `expectedRevision` 的条件锁循环模拟无条件锁。
+审核决定只按所选正式版推进章节状态与主 revision。不得修改 L2 的正文、会话、时间、版本或依据。
+保存先提交时决定保留其结果。决定先通过时，先前发出的保存因主版本过期被拒，若已进入不可编辑状态则拒绝写入。
 
-`discardDraftIfCurrent` 必须用单条 UPDATE 校验 expected `draft_revision`；命中时把 `draft_content_temp` /
-`draft_session_id` / `draft_updated_at` 全部置 NULL、内部 `draft_revision + 1`，但不改主 `revision / status / git_ref`。
-service 在锁内发现 revision 匹配且 `draft_content_temp IS NULL` 时直接返回成功 no-op，不调用本方法、不写事件；stale revision
-无论当前是否有草稿都返回 null，再由 service 重读构造 `chapter.draft_revision_conflict + DraftConflictCurrent`。
+**草稿写入（#175、#329）**。沿用可见性检查，在同一租户事务中先取得有效归属项目共享锁，再用
+`lockChapterForDraftWrite` 按章节 ID 与未删除条件执行 `SELECT ... FOR UPDATE`。不能把预期版本放入这个取锁条件。
+持锁至提交，先核实状态为 `USER_REVIEW / APPROVED`。项目先软删返回 `chapter.not_found`，不可编辑返回 `chapter.edit_not_allowed`。
+禁止用锁外刚读到的状态授权。以下 #329 细节随[接口候选](../api/m1-api-contract.md)在编码前确认。
 
-`publishGitRef` 的 `ChapterPublishInput` 必须在**同一条 UPDATE** 内原子校验三把锁——`expectedRevision`（主行）、`expectedDraftRevision`（草稿锁）、`expectedBaseGitRef`（当前 git_ref 须等于 base），任一不匹配分别返回 `chapter.revision_conflict` / `chapter.draft_revision_conflict` / `chapter.git_ref_conflict`；成功时同条 UPDATE 清空 `draft_content_temp / draft_session_id / draft_updated_at`（草稿已发布）+ **内部自增主行 `revision`（`= revision + 1`，与 `updateChapterStatus` 一致、对齐 eventstore-spec 发布流程的 `revision++`；不外露 `newRevision`，避免 caller 传错跳号 / 回写同版本 / 污染 EventStore before-after 证据链）** + **推进 `draft_revision`（`= draft_revision + 1`），使所有在途 `saveDraft` 的草稿锁立即失效**。后者是硬约束：若发布只清空内容而不推进 `draft_revision`，则发布前抢读到旧 `draft_revision` 的在途自动保存仍能命中乐观锁，把发布前的旧草稿写回 `draft_content_temp`（草稿"诈尸"，lost update）。禁止「先 SELECT 后 UPDATE」的非原子写法。
-
-`revertGitRef`（A.11 新增，区别于 `publishGitRef`）：`ChapterRevertInput = { chapterId, gitRef(revert 新 commit SHA), expectedRevision }`。同一条 UPDATE 内**只校验主行 `expectedRevision`**（不匹配 → `chapter.revision_conflict`），成功时设 `git_ref = 新SHA` + 内部自增 `revision`，**不触碰 `draft_content_temp` / `draft_revision`**——revert 操作的是「已发布正文线」，与用户未发布草稿正交，故**不丢草稿、不暴露 `draft_revision_conflict` / `git_ref_conflict`**（与 `m1-api-contract` revert 错误矩阵一致：仅 `chapter.revision_conflict`）。当前 `git_ref` 由 service 读取后内部用作 EventStore `from_git_ref` 留痕，不作为客户端可传的乐观锁（revert 请求体无 `base_git_ref`）。
-
-`clearPublishedDraftIfCurrent`（A.11 **无变化发布**收口，#74/#175 加固）：单条 UPDATE 必须同时校验 `expectedRevision`、`expectedDraftRevision`、`expectedBaseGitRef` 三把锁；任一失配返回 null，由 service 在同事务重读并按 revision → git ref → draft 优先级构造带 `current` 的对应 409。命中时清空 `draft_content_temp / draft_session_id / draft_updated_at` + 内部自增 `draft_revision`，**不动主行 `revision` / `git_ref`**，因此既保留“无新版本/事件”的 D10 语义，又把规范空状态与最终并发条件放在同一个线性化点。禁止退回“先 SELECT 三锁、再只按 draft_revision UPDATE”的非原子写法。
+- `saveDraft` 在锁内依次核对草稿版本、章节主版本、当前 Git 引用和已有 L2 来源。前两类版本使用正整数，
+  引用用 `IS NOT DISTINCT FROM` 或等价的空值安全比较。已有来源缺失或任一不符时，仅当本次请求明确采用且三项预期均匹配才可继续。
+  禁止把原始 revision 未知等同于已知的空引用。新正文、会话、服务端时间和锁内取得的原始依据同写，仅推进草稿版本。
+  返回新草稿版本、时间和实际依据。一次采用后旧版本必失效，后续普通保存不得继承采用意图。
+- `discardDraftIfCurrent` 不要求来源匹配，仍按已确认的草稿版本清理。无稿且版本相符返回 `discarded:false`，
+  不调用清理、不写事件。即使无稿，过期版本仍返回 `chapter.draft_revision_conflict`。不触碰章节主版本、状态或 Git 引用。
+- `publishGitRef` 和 `clearPublishedDraftIfCurrent` 的单条 UPDATE 都须原子核对当前章节主版本、Git 引用、草稿版本，
+  且有 L2、原始 revision 已知并等于当前主版本、原始引用与当前引用空值安全相等。先读后无条件更新不能满足这个约束。
+  未命中在同事务重读，按主版本 → Git 引用 → 草稿版本 → 持久来源分类。均满足而未命中时报内部不变量错误。
+  前者更新引用并在数据库内推进主版本，后者复用已登记版本。后续提交审核引起的状态迁移另计。
+- 三条实际清理路径在同一条 UPDATE 内将正文、会话、时间、原始章节版本和原始引用全部置空并推进 `draft_revision`，
+  防止旧保存复活。`revertGitRef` 只校验主版本，正文变化时更新引用、推进主版本，保留 L2 全部字段。
+  回退只暴露 `chapter.revision_conflict`，不接收客户端基准引用。事件 `from_git_ref` 从服务端当前版本取值。
 
 `lockChapterRevision`（A.11 **无变化 revert**最终校验，#74）：以 `SELECT ... FOR UPDATE` 锁住 active chapter，并在同一查询校验 `expectedRevision`；不匹配返回 null，由 service 映射 `chapter.revision_conflict`，匹配则返回持锁现状直到 tx2 提交。该方法**不修改** `revision` / `git_ref` / 草稿列、不产生事件；它是 reused+existing revert 的线性化点，防止预校验与 tx2 之间的并发写被误报为成功。revert 的公开冲突面仍只有主 revision。
 
@@ -897,27 +900,17 @@ create/delete 与 update 共享 RLS、active owning Project 和复合 parent FK 
 
 ### 8.2c ChapterService L2 draft 生命周期（#175）
 
-- `getDraft` 对任意 visible active Chapter 开放，只读完整 L2 content/revision/session/server timestamp；不要求可编辑状态，
-  不产事件，HTTP mapper 设置 `Cache-Control: no-store`。无草稿返回规范 null 三元组。
-- `saveDraft` 保持 #19 已交付语义：非幂等 PATCH，锁内状态门禁 `{USER_REVIEW, APPROVED}` + expected draft revision，
-  空字符串是合法草稿；`chapter.draft_autosaved` 仍按既有用户决策留独立 follow-up。
+- `getDraft` 对任意可见的活动章开放，只读 L2 与来源，返回 `Cache-Control: no-store`。不产生事件。
+- `saveDraft` 为非幂等 PATCH，按 §6.3 锁内比较，不进幂等表。空串是有稿，`chapter.draft_autosaved` 仍归 #19 后续。
 - `discardDraft` 使用 `operationType="chapter.draft.discard"` 与 200 成功 snapshot。service 锁 active row后按 status →
   expected draft revision 顺序校验；无草稿且 revision 匹配返回 `{discarded:false}` no-op，真实草稿则调用
   `discardDraftIfCurrent` 并在同一事务追加一条 `chapter.draft_discarded`。事件或成功快照失败必须回滚清理。
 - 客户端不提交 `draftSessionId`；事件从锁内 current 取原 session。discard 不扫内容安全、不改主 revision/status/git ref。
 
-publish 两条最终写路径与 discard 共用“无草稿规范状态”：content/session/server timestamp 全清、draft revision 推进。
-revert 继续与草稿正交，三列和 draft revision 原样保留。
-
 ### 8.3 ChapterService.publish
 
-> 📌 顺延 **A.11**：publish 需 Gitea commit（跨存储「先建 commit → 后 PG」，§7.3）+ `chapter_versions` 登记，依赖 Gitea client 未就绪。`ChapterRepository.publishGitRef`（三把锁原子 UPDATE）已在 A.05 备好，等 A.11 的 Gitea client 接通即可组装。interface 暂保留方法签名但不实现。
-
-职责（A.11 实现）：
-
-1. 校验 `draft_revision` / `chapter_revision` / `git_ref`。
-2. 调 Gitea commit 或复用 content_hash 对应 commit。
-3. PG transaction 内更新 `chapters.git_ref` / `revision`，写 `chapter_versions`，append EventStore，mark idempotency success。
+按[章节发布规约](../services/chapter-publish-spec.md)跨存储执行。提交前短事务核对请求与持久来源，外部写入期间不持有数据库行锁。
+最终事务按 §6.3 原子复核并执行普通或无变化清理。新增版本、事件及幂等成功原子提交。未知结果仅同键对账。
 
 ### 8.3a AutoReviewCoordinator 与冻结审核基线
 
@@ -967,7 +960,7 @@ revert 继续与草稿正交，三列和 draft revision 原样保留。
 
 - **读**（`listProjects` / `getProject` / `getChapter` / `getChapterWithContent` / `listChapters`）：PG 部分直接 `withTenantTransaction`（无幂等、无 append）。`get*` 命中 null → `DomainError("*.not_found")`；`listChapters` 先 `findProjectById` 校验 project 属租户，跨租户表现为 404。项目/章节列表的 `status`、章节列表的 `volumeId` 进入 Repository SQL `WHERE`，过滤条件下仍沿用同一 keyset。`getChapterWithContent` 在短事务内取权威 `git_ref` / repo / path 后释放连接，再到 Gitea 读正文；`git_ref=null` 或正文不存在映射 `gitea.version_not_found`。
 - **PATCH / DELETE**（`patchProject` / `deleteProject`）：§7.2 未要求 `Idempotency-Key`，故**不走 `withIdempotentUnitOfWork`**，直接 `withTenantTransaction` 内更新 + append（`project.metadata_updated` / `project.deleted`），返回 domain record（非 `IdempotentOutcome`）。`updateProjectMetadata` / `softDeleteProject` 命中 null → `DomainError("project.not_found")`；patch 改名命中 title 唯一冲突同 §8.1 映射 `project.title_conflict`。
-- **Outline / Draft 补充**：`getTree/getDraft` 属普通只读；`patchOutline/saveDraft` 只靠行级 revision，均不进入持久幂等表。
+- **Outline / Draft 补充**：`getTree/getDraft` 属普通只读；`patchOutline` 走行级 revision，`saveDraft` 走 §6.3 版本及来源检查，均不进入持久幂等表。
   `createOutline/deleteOutline/discardDraft` 是带用户意图身份的显式命令，必须走 §7.2 UoW。不能因为 HTTP method 都是
   POST/PATCH 就一刀切，也不能给高频 autosave 每 5 秒制造幂等账本行。
 - **空 patch no-op（#15）**：`patchProject` 收到**无任何可写字段**的 command（全 undefined）时**短路**——不 `updateProjectMetadata`（不 bump `updated_at`）、不 append 空 payload 的 `project.metadata_updated` 事件，直接 `findProjectById` 回当前资源（仍强制 not_found：不存在 / 软删）。空 PATCH 语义上是 no-op（非错误 → 200 + 当前资源），与 apps/api 路由层的空 body 短路一致。守卫落在 **service**（传输无关的不变量强制层，`hasWritablePatchField`）而非仅路由：非 HTTP 调用方 / 未来别的路由传空 command 也不能污染事件流 + 击穿 `updated_at` 缓存。路由层短路是保留的传输层快路径（defense-in-depth，两层不同职责）。
@@ -1041,7 +1034,7 @@ M1.A.05 / M1.A.06 完成前至少覆盖：
 | Rule 创建 / 列表 / revision PATCH        | 真 PG 覆盖 create replay、chapter 冲突、keyset、无变化不增 revision、PATCH 409 current。 |
 | Outline 生命周期 / 演进边界              | 空树、create replay、根/子同级排序、复合 parent FK、PATCH no-op/409、并发 child-create vs leaf-delete、has_children 与 soft-delete 事件原子性。 |
 | Chapter 的 Volume / Rule 断言            | 默认卷解析成功；显式跨 tenant/project/deleted 卷与错 chapter/volume Rule 均按稳定 404 拒绝。 |
-| L2 草稿读取 / 丢弃 / publish 清理         | 完整 draft read、no-store、discard replay/no-op/stale/status race、事件失败回滚，以及 discard/publish 后 content/session/time 规范 NULL + draft revision fence。 |
+| L2 草稿读取 / 丢弃 / publish 清理         | 完整 draft read、no-store、discard replay/no-op/stale/status race、事件失败回滚，以及 discard/publish 后内容、会话、时间与来源全空，草稿版本推进，审核与回退完整保留。 |
 | handler 不直接访问 DB                    | lint 或结构测试约束 apps/api routes 不 import db client。 |
 
 测试 fixture 可以使用 `withSystemTransaction` 创建用户 / tenant，但业务行为测试必须走 `withTenantTransaction` 或 HTTP API。

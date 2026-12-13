@@ -6947,3 +6947,22 @@ Chrome 使用临时受控页面、模拟 API 与测试编辑槽，在 1440×900 
 审核暂停后的手工刷新、跨截止补读，以及生成被拒绝后的章节与规则重读各有 30 秒上限。超时只取消当前持有的请求，保留重试入口，不重开审核窗口或重发生成。复核中补测了提示与操作一致性。四个前端测试文件逐一比对，在隔离的 `92d746d` 上 21 项失败、116 项通过，修复后 137 项全通过。扩展到 19 个文件，585 项全通过。`pnpm build` 通过。生产构建配合受控 HTTP 和 SSE 响应，用 Chrome 在 1440 和 390 像素宽度各验证 8 个场景，覆盖刷新、断流、停止接收、读取重试、审核交接和列表返回。没有遗留挂起连接。
 
 一次全量测试收到终止信号后，单独重跑 `VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify`，正常退出。文档、NUL 字节、格式、类型和 lint 检查通过，2660 项测试通过，1 项真实模型测试跳过。
+
+### 2026-12-13（UTC−04:00） | M1.C.07 章节审核与编辑决议回写
+
+在 dev `221fec4` 核对 [#162](https://github.com/lyty1997/Narrative-Maestro/issues/162) 的原生子树和 [#329](https://github.com/lyty1997/Narrative-Maestro/issues/329)。
+产品方向 D1–D8 已确认。同步[审核页面](../frontend/m1-frontend-contract.md)、[编辑器](../frontend/editor-and-author-mode.md)、
+[草稿来源](../backend/data/data-model.md)与[停写升级](../cross-cutting/deployment-and-operations.md)。前端、接口和数据层共同区分
+“通过 A 并保留 B”与“发布换版后无改动重送”。仅状态推进也保留旧稿来源，继续编辑须本人确认。具体接口字段、冲突顺序及
+`chapter.draft_base_conflict` 是[编码前待确认的候选](../backend/api/m1-api-contract.md)。
+
+对照 [Web Locks](https://developer.mozilla.org/en-US/docs/Web/API/LockManager/request)、[本地存储并发边界](https://html.spec.whatwg.org/multipage/webstorage.html)
+与 [PostgreSQL 行锁](https://www.postgresql.org/docs/current/explicit-locking.html)，把同分区互斥和跨设备竞争分开验收。
+参考 [TipTap Markdown](https://tiptap.dev/docs/editor/markdown) 与 [jsdiff](https://github.com/kpdecker/jsdiff)，
+原始字节、富文本语义与草稿逐行差异分别验证。更新并回读 18 个开放 Issue，补 22 项待验收用例，未改变原生依赖或关闭状态。
+
+本地 Node 24.18.0。起初按 UTF-16 长度推断，25 万个单码点非 BMP 字符加一个汉字仍能通过草稿校验。
+核对锁定的 Zod 4.6.7 与共享 schema，按 Unicode 码点重测空串、中文、代理对及组合字符的 13 组读写输入，
+并验证 5 组逐行对比均可还原两端原文。现有草稿 PATCH 严格拒绝候选新增字段，不能当作 #329 已实现。
+`pnpm exec vitest run --no-cache --maxWorkers=3` 定向运行共享草稿、重审策略、章节详情、认证清理与会话、版本读接口，
+6 个文件 165 项通过。本次仅更新文档和 Issue。未执行数据库迁移、浏览器联测或新功能验收。

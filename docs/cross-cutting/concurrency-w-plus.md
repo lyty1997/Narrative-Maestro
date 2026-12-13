@@ -21,7 +21,7 @@ Phase 1 不做多人协作，但同一作者多设备 / 多浏览器 tab / 多�
 | 数据类型 | 存储 | 并发机制 |
 |---|---|---|
 | **章节正文（已发布版本）** | Gitea 仓库 | git fast-forward 拒绝：提交时带 base SHA，与最新不一致即 409 |
-| **章节正文（编辑中草稿）** | `chapters.draft_content_temp` 字段 + 前端 localStorage | 三层保护（L1 localStorage / L2 服务端草稿字段 / L3 用户主动 commit），多 tab 走 `draft_revision` 独立乐观锁；详见 ../frontend/editor-and-author-mode.md |
+| **章节正文（编辑中草稿）** | `chapters.draft_content_temp` 字段 + 前端 localStorage | 三层保护（L1 localStorage / L2 服务端草稿字段 / L3 用户主动 commit），同分区同章独占，跨设备由服务端比较三项版本与原始基线。详见[编辑器设计](../frontend/editor-and-author-mode.md) |
 | **章节元数据 / 大纲 / 细纲 / 叙事线** | PostgreSQL（`chapters` / `outlines` / `rules` / `plotlines`） | 行级乐观锁：4 张表加 `revision: int`，`UPDATE WHERE revision = ?`，冲突返回 409 |
 | **`DRAFTING.streaming` 期间的章节** | Valkey 短租约 + PG/Git fence | 进入 streaming 前 `SET nm:v1:lease:chapter-stream:{tenant_id}:{chapter_id} <owner_token> NX PX 30000`，10s 滚动续期；防止多端同时触发 LLM 生成，最终写仍由 PG revision + Git expected base 保护 |
 | **Director 主 conversation / 阶段推进** | Valkey 可续租协调 + PG conversation CAS | `director.message.create` 与 `project.stage.advance` 争用同一 conversation lease；消息 `revision + last_message_id` 与 project status 是迟到 holder 的持久化 fence |
@@ -127,34 +127,37 @@ reload-only；保存成功前不能进入审核基线。进入 REVIEWING 的最�
 Rule PATCH 不改旧 request。多个 coordinator / wake 使用 `chapter.review:<request_event_id>` 同一 PG idempotency identity，只有
 一个进入 provider；成功 report 或 final auto failure 以 cause_event_id 对 request first-wins settlement，不能双终态。
 
-**L2 discard 特化（#175）**：save/discard 共用 active chapter 行锁并在锁内执行状态门禁；discard 再校验 expected
-`draft_revision`，命中时清 content/session/time + revision+1。旧 tab 因 publish/discard 的 revision fence 必须 409，不能把
-“当前已无草稿”猜成本请求已成功；只有同 Idempotency-Key replay 能确认未知响应后的首次 discard。前端在确认服务端成功前
-永久保留 L1，避免网络错误把最后一份正文也删掉。
+**同章写入与审核决定（M1.C.07 D1）**。同一浏览器存储分区只允许一个持有者。以租户、用户、项目和章节的规范 ID
+组成稳定锁名，禁止加入页面、登录代次或版本号。使用 [Web Locks 独占请求](https://developer.mozilla.org/en-US/docs/Web/API/LockManager/request)
+并在不可用时保持只读。禁止强抢、按时间推定失效或用 [localStorage 先读后写](https://html.spec.whatwg.org/multipage/webstorage.html)模拟互斥。
 
-**L1 启动恢复特化**：本地记录以 `(chapter_revision, base_git_ref, draft_revision)` 固定其 L3/L2 基线，启动时与当前
-Chapter + Draft 围栏比较。时间戳只用于 UI、排障与 `committed_to_git` 7 天 GC，不参与覆盖排序；任一围栏不一致或同 revision
-正文不同都必须进入显式冲突流程。publish success/replay 后 L1 标记 committed 并保留 7 天，discard success/replay 才立即删除；
-完整矩阵见 `../frontend/editor-and-author-mode.md`。
+- 编辑期连续持锁，保存、丢弃、冲突写入、发布、回退、侧栏保存、审核决定及本地清理都核验同一持有资格。
+  独立命令短期取锁并重读后才可提交。已持有的页面直接复用，不能等待自己的锁。只读展示不申请写锁。
+- 交接先停写、保全最新副本并处理在途结果，再释放。接手须显式操作并重新核实身份、权限、正文、报告及相关草稿。
+  旧响应不能更新新持有者的副本。结果未知只按各命令的原身份对账。认证切换不等待章节锁。
+- 同分区用两个真实页面证明第二页零写，独立分区用两个会话证明服务端竞争。两项分别验收。
+
+**跨设备与纯状态变化（D2、#329）**。服务端不信任浏览器锁。保存比较章节 revision、Git 引用、草稿 revision
+以及有稿时的原始依据。决定、回退均保留原稿。仅 revision 改变也须重新确认。发布前和最终写入均核对来源。
+显式丢弃仍只按所见草稿版本和幂等键处理。详见[事务契约](../backend/data/repository-and-transaction-contract.md)。
+本机工作稿与发布备份独立，启动与清理按[恢复矩阵](../frontend/editor-and-author-mode.md)执行。
 
 ### 4. 冲突处理 UI
 
-服务端 409 响应附带：
-- 客户端提交时的 revision
-- 服务端当前的 revision + 当前完整行内容
+乐观锁冲突返回[接口约定的最小快照](../backend/api/m1-api-contract.md)。草稿冲突后重新读取当前章节和草稿，禁止只替换版本号重试。
 
 不同资源不能复用一套“通用覆盖”动作：
 
 - **Outline / Rule（M1 reload-only）**：左侧保留本次本地表单快照，右侧显示 `current`；旧 revision 的保存入口立即禁用，
   不自动 retry，也不把旧 payload 换成 current revision。用户可以查看/复制本地值；明确加载 current 后才恢复编辑，再手工重做
   并提交新 PATCH。M1 不提供一键覆盖、自动 rebase/merge、三方 diff 或持久化冲突草稿。
-- **章节 L2 草稿**：继续使用 `editor-and-author-mode.md` 的本端覆盖 / 接受对端 / 稍后处理三选项，并受 chapter/git/draft
+- **章节 L2 草稿**：明确确认所选正文 / 接受服务端 / 稍后处理，并受 chapter/git/draft
   三项围栏约束；正文数据安全要求高于结构字段，不能被 reload-only 静默丢弃。
 - **章节 L3 git ref**：提示先读取最新版本 / diff 后重新发布，不把 fast-forward 失败降级为通用覆盖按钮。
 
 ### 5. EventStore 与 revision 的关系
 
-每次成功 PATCH / 章节 commit 都写 EventStore 事件（按 `eventstore-spec.md §5` 命名规范：`chapter.metadata_updated` / `outline.node_updated` / `plotline.updated` / `rules.updated`），payload 携带 `before_revision` 与 `after_revision`，为冲突追溯提供完整证据链。
+除 #19 单独跟踪的 L2 草稿保存外，结构化资源写入与新增章节版本按约定写 EventStore 事件（按 `eventstore-spec.md §5` 命名规范：`chapter.metadata_updated` / `outline.node_updated` / `plotline.updated` / `rules.updated`），payload 携带 `before_revision` 与 `after_revision`，为冲突追溯提供完整证据链。
 
 ### 6. Phase 2 演进
 

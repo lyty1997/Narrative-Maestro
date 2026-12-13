@@ -215,6 +215,8 @@ chapters                # 章节元数据（正文走 git，不落这张表）
 ├── draft_revision      # int NOT NULL DEFAULT 1，draft_content_temp 自己的乐观锁版本号（与 chapters.revision 分离，避免高频草稿 PATCH 影响主行）
 ├── draft_session_id    # uuid NULL，最后写入草稿的会话 ID
 ├── draft_updated_at    # timestamptz NULL，服务端权威草稿更新时间
+├── draft_base_chapter_revision  # integer NULL，保存本稿时的章节主版本（#329 候选）
+├── draft_base_git_ref           # text NULL，同一时刻的 Git 引用，可为合法空引用
 ├── deleted_at          # timestamptz NULL；soft delete 标记（详见 §5 删除策略 + §6.2 partial unique index）
 ├── created_at / updated_at
 ```
@@ -235,14 +237,24 @@ revision，不另建时间戳胜负或隐式 merge。ReviewReport 冻结的 `rev
 默认把多个 NULL 视为不同值。实现使用 `NULLS NOT DISTINCT`（或语义等价的受控表达式索引），确保 active 根层与子层都满足
 `(tenant_id, project_id, parent_id, order_index)` 唯一。
 
-**L2 草稿规范空状态（#175）**：`draft_content_temp IS NULL` 当且仅当没有未发布草稿；此时
-`draft_session_id / draft_updated_at` 也必须为 NULL。保存草稿（空字符串也算存在）写入 content/session/server timestamp 并推进
-`draft_revision`；publish、无变化 publish 与显式 discard 均在最终 CAS 命中时清空三列并推进 `draft_revision`，使所有在途旧
-save 失效；只有真正产生新版本的 publish 才按既有契约推进章节主 `revision/git_ref`，无变化 publish 与 discard 不推进。
-`draft_updated_at` 是服务端展示/排障时间，不是内容版本；跨设备恢复和冲突必须按章节 revision + git ref + draft revision
-围栏裁决，禁止时间戳 last-write-wins。
-落地 migration 必须先把历史
-`draft_content_temp IS NULL` 行的残留 session/time 归一为 NULL，再增加三列一致性 CHECK；`draft_revision` 永不置空或归零。
+**一章一份 L2（M1.C.07 D2、D8）**。沿用 `chapters` 行，不增加平行工作稿。#329 要求保留草稿原始依据。
+以下两列与约束是编码前待确认的契约。既有 `0022` 对正文、会话、时间三列全空或全有的约束继续生效。
+
+| 情形 | 正文 / 会话 / 时间 | `draft_base_chapter_revision` | `draft_base_git_ref` |
+|---|---|---|---|
+| 无草稿 | 全 NULL | NULL | NULL |
+| 历史有稿，来源未知 | 全有 | NULL | NULL |
+| 已知来源，当时章节无 Git 引用 | 全有 | 正整数 | NULL |
+| 已知来源，当时已有正式版 | 全有 | 正整数 | 合法 GitRef |
+
+空串是有稿。新增 CHECK 排除无稿带基线、无原始 revision 却有引用、非正 revision 及非法引用。
+不得要求原始依据永远等于当前章节。回退或审核决定推进章节后仍要能读回旧稿及其真实来源。
+`draft_revision` 独立、非空、单调递增。成功保存从锁内当前行取依据，仅推进草稿版本。
+真实丢弃、普通发布和无变化发布原子清空正文、会话、时间和两项依据并推进草稿版本。无稿丢弃不推进。
+时间戳只供展示和排障。写入与竞争见[仓储契约](repository-and-transaction-contract.md)。
+
+**迁移**。新增可空列，无默认当前值。存量稿保留正文、时间、会话和版本，缺证据时两项均为 NULL。
+禁止按当前引用、时间或内容相同推断来源。迁移不改变正式版、不触发审核。协调升级与安全降级按[部署规约 §8](../../cross-cutting/deployment-and-operations.md)执行。
 
 **M1 默认卷不变量**：`ProjectService.createProject` 必须在创建 `projects` 行的同一 PG 事务内创建一条真实 `volumes` 行：`volume_number=1`、`title='第一卷'`、`chapter_range='[1,100001)'::int4range`，其余文本为空字符串、`related_plotlines=[]`、`metadata={}`。它不是全局占位 UUID，也不在 `volume_id` 中保存 `default` / 全零 UUID 等哨兵值；每个项目拥有自己的默认卷 ID。M1 不提供删除或改号默认卷的接口；后续正式分卷切片可调整 `chapter_range`。
 

@@ -397,9 +397,17 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   风险：`order_index` 只是可重编号排序键，M1 只提供数字输入；metadata 与 Rule JSON 字段仅 object 文本输入。Rule JSON PATCH 是完整字段替换，不能误做 nested merge；Rules 页不得复制 #188 的 AuthorIntent/basis UI。根层 NULL sibling 唯一和复合 parent FK 必须在数据库真实约束；Outline / Rule 不提供一键覆盖或自动 merge，不能与章节 L2 冲突策略混用。
 
 - [ ] **M1.C.07** 章节生成 / 审阅 UI（原 3 PD，待 #162/#166/#167/#179/#183 子树重估）
+  **M1.C.07 D1–D8 产品方向已确认，交付仍待验收。** [#162](https://github.com/lyty1997/Narrative-Maestro/issues/162)
+  按原生依赖推进。选项为 D1.A、D2.B（方案一，单工作稿）、D3.A、D4.A、D5.A、D6.B、D7.B、D8.A。
+  A 验证[正式正文和审核决定](frontend/m1-frontend-contract.md)，B 验证[保真与草稿保护](frontend/editor-and-author-mode.md)，
+  C 验证保留工作稿、换版和无修改重送，D 在同一 dev 提交跑真实依赖与模拟模型的浏览器回归。四组不新增串行依赖。
+  [#329](https://github.com/lyty1997/Narrative-Maestro/issues/329) 单独提供 B/C 所需的真实服务端证据。
+  前端可先使用约定样本。首次采用[协调升级](cross-cutting/deployment-and-operations.md)，生产混合版本留待评估。
+  具体字段、冲突码和顺序见[API 候选](backend/api/m1-api-contract.md)，编码前确认。
+
   描述：#169 为 Chapter 基座 #236–#239；#168 为 Writer UI tracker #240–#244；#165 为 Reviewer UI tracker #245–#247。#186 为 AutoReview 后端 tracker：#252 三源 Trigger、#253 canonical Dispatch、#254 Reviewer settlement/projection、#255 Coordinator runtime。#187 为 AutoReview UI tracker：#248 strict State、#249 GET-only Polling/handoff、#250 Panel；它不复制报告/决策，#250 才阻塞 #247。failed-final M1 只读可见，显式恢复状态/API/event设计另见非阻塞 #251。其后 Versions 与作者编辑；#179为L2后端#200–#205，#166为作者编辑#207–#214，#167为Versions#215/#216，#206统一review-basis policy。
   依赖：AutoReview后端为`#181/#200 → #252`、`#181 → #253 → #254`、`#252/#254 → #255`。Chapter基座为`#18/#173 → #236`、`#18/#173/#227 → #237`、`#236/#237/#160/#191 → #238`、`#18/#19/#160/#173/#191 → #239`。Writer为`#239/#227/#101 → #240`、`#240/#164/#190 → #241`、`#241/#239/#173 → #242`、`#241/#242/#239/#173/#252/#254 → #243`、`#240–#243/#191 → #244`。AutoReview UI为`#181 → #248`、`#248/#173/#239/#254 → #249`、`#248/#249/#191 → #250`；Reviewer为`#181/#239 → #245`、`#164/#173/#239/#135 → #246`、`#245/#246/#250/#244/#191 → #247`；`#252/#254 → #213/#216`，其余DAG见#162。
-  DoD：Chapter list/create/Detail cache mode成立。Writer三入口只冻结合法Chapter/Rule基线；同operation单reader、错task/chapter/trace fail loud、local abort零后台取消；unknown按immediate/1/2/4/8/15秒后每15秒至5分钟GET-first，continue同identity且hard refresh无持久ledger。partial/failed/cancelled/safety blocked零durable写；success/replay失效chapterRoot两mode/list/versions并处理低/同/高revision与快速USER_REVIEW；普通Panel不显示raw thinking。AutoReview strict四态与5分钟GET-only request epoch成立，hidden/unmount收敛，failed零假trace/恢复动作，USER_REVIEW或更高revision current完成handoff。Reviewer三维/basis只读投影不产生决定；三个用户终态只由current USER_REVIEW+latest report显式授权，unknown只same-key，stale/missing/revision冲突不换报告重放，success以refetch current收敛。单章BACKLOG到APPROVED及其余policy/version/editor/L2证据独立成立。
+  DoD：Chapter list/create/Detail cache mode成立。Writer三入口只冻结合法Chapter/Rule基线；同operation单reader、错task/chapter/trace fail loud、local abort零后台取消；unknown按immediate/1/2/4/8/15秒后每15秒至5分钟GET-first，continue同identity且hard refresh无持久ledger。partial/failed/cancelled/safety blocked零durable写；success/replay失效chapterRoot两mode/list/versions并处理低/同/高revision与快速USER_REVIEW；普通Panel不显示raw thinking。AutoReview strict四态与5分钟GET-only request epoch成立，hidden/unmount收敛，failed零假trace/恢复动作，USER_REVIEW或更高revision current完成handoff。Reviewer三维/basis只读投影不产生决定；三个用户终态仅在同章持锁、USER_REVIEW、正式正文已加载且匹配最新报告时显式授权，unknown只same-key，stale/missing/revision冲突不换报告重放，success以refetch current收敛。单章BACKLOG到APPROVED及其余policy/version/editor/L2证据独立成立。
   风险：`chapter.draft_autosaved` 仍按 #19 的既有决定留独立 follow-up；局部改写、整章重写、复杂 diff 交互与完整 PWA 后移。
 
 ### 4.4 Track D — DevOps + 验证（8 PD）

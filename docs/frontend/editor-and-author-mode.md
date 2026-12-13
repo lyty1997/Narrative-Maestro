@@ -14,35 +14,66 @@ GitHub：https://github.com/lyty1997
 
 ## 章节正文编辑与版本管理
 
-章节正文是**作者一等公民**——不仅 Writer 流式生成，作者也会频繁手动编辑细节（资深作者尤其，整体接近构想但细节自己上手改更快）。Phase 1 用三层保护 + 用户主动版本提交：
+本页 D1–D8 指 M1.C.07 决议。审核决定的正文与报告要求见[前端契约 §10.6](m1-frontend-contract.md)，
+独占权与交接见[W+](../cross-cutting/concurrency-w-plus.md)。本页的“发布”指保存为项目内正式版本。
 
-| 层 | 触发 | 写入 | 目的 |
-|---|---|---|---|
-| **L1 localStorage**（增强）| 编辑器 onChange 节流 5s + 同步状态变化触发 | 浏览器本地 `nm:drafts:{project_id}:{chapter_id}` | 单端崩溃 / 刷新保护，最近一次成功 checkpoint 前最多有 5s 内存窗口；**保留所有未同步草稿 + 同步失败永久保留**（兜底 git+PG 全失败场景）；已 commit 到 git 的草稿 7 天后自动清理（每次进入项目工作台时扫描 `nm:drafts:*`）；**用户主动导出的 .md 文件不在缓存范围**（属用户文件系统，系统不参与）；详见 `eventstore-spec.md §8.4` |
-| **L2 服务端草稿字段** | 静默 5 秒 OR 60 秒强制 OR 切 tab beforeunload；显式读取/丢弃 | `GET/PATCH /chapters/{id}/draft` + `POST /chapters/{id}/draft/discard`，权威列为 content/revision/session/server timestamp | 跨设备 + 多 tab 共享草稿；完整正文只由专用 GET 返回且 `no-store` |
-| **L3 git commit** | 用户主动点"保存版本" / 退出编辑器选择"保存为版本" | 新 git commit，更新 `chapters.git_ref` + `chapters.revision`，清空 L2 content/session/time 并推进 draft_revision | 作者主动的版本快照，git history 干净 |
+### 一份工作稿和一份本地发布备份（M1.C.07 D2、D5）
+
+正式版 A 与未发布草稿 B 可以共存。作者可以通过 A，再继续编辑 B。同一章只维护一份工作稿，不支持保留 B 的同时
+从 A 另开草稿 C。本地未同步修改、云端草稿和冲突时冻结的快照可能不同，须保留各自来源。
+
+| 层 | 写入时机 | 保留规则 |
+|---|---|---|
+| L1 浏览器本地 | 修改后最迟 5 秒尝试备份，同步状态变化时更新 | 工作副本与最近一次确认发布的备份分开，开始下一轮编辑或丢弃工作稿都不删除发布备份 |
+| L2 服务端 | 静默 5 秒或连续编辑满 60 秒同步 | 每章一份正文及其原始章节版本。审核决定和回退完整保留，发布或显式丢弃成功才清理 |
+| L3 正式版本 | 作者确认保存版本，服务端使用已同步的精确 L2 | 正文变化时创建前向提交，已登记的同正文可复用。历史版本由 Git 保存 |
+
+按租户、用户、项目、章节分区。工作稿使用 `pending_save / sync_failed / synced_to_l2`，发布备份使用 `committed_to_git`。
+两个位置各有记录代次。每次变更在同章锁内复读并比对预期记录，迟到回调不能修改新副本。写失败保留旧值并提示哪一层未保存。
+本地记录结构见[事件与恢复 §8.4](../backend/data/eventstore-spec.md)。
+
+仅在发布或原请求重放成功且重读核实本次版本、清理结果和对应工作副本后，用该副本替换上一份发布备份。
+若本次 L1 未能写入或重读时已有新工作稿，保留原备份和工作稿，提示本地备份未更新，不回滚服务器已确认的发布。
+备份从首次确认起保留 7 天，期间再次成功发布只留最近一份，重复响应不延长保留期。进入项目时只扫描本人获授权范围，
+取得同章锁并复读后才清理超过 7 天的备份。锁忙则跳过。工作稿、损坏、归属不明或待本人确认的记录不按年龄清理。
+备份不自动恢复为工作稿，用户导出的文件不参与清理。
 
 **Writer 流式生成的写盘时机**（与 L3 同源但路径不同）：M1 流式期间由 Gateway 在内存聚合正文并实时推送，正文 chunk 不写 EventStore；客户端断开后服务端仍继续生成，刷新时读取最终章节状态。完整输出先通过 L3 内容扫描，DRAFTING.done 时才由系统自动 commit 一次到 git，更新 git_ref + revision，commit message `[writer] draft: <subject>`（详细规约见 ../cross-cutting/git-governance.md §2）。后续作者在 USER_REVIEW / APPROVED 状态下的手动编辑走 L1+L2+L3 三层；commit message `[author] edit: <subject>`。两类 commit 在版本列表中通过 source 前缀可视化区分。chunk 持久化与按 sequence 续传留 Phase 2。
 
-**启动恢复只认版本围栏，不按时间戳猜“最新”**。L1 每条记录保存
-`(chapter_revision, base_git_ref, draft_revision)`：前两项固定本地编辑所基于的 L3，后一项固定本地正文所基于的 L2。
-编辑器打开时必须同时读取当前 `ChapterResource` 与 `DraftResource`，组成服务端围栏
-`(revision, git_ref, draft_revision)`。`last_local_save_at / last_synced_at / draft_updated_at` 只用于相对时间、排障和 7 天 GC；
-客户端时钟可能漂移，服务端时间也不能证明某份内容继承了另一份内容，因此任一时间戳都不得参与覆盖、丢弃或自动恢复裁决。
+### 启动恢复与显式处理（P1-2 至 P1-4、D2）
 
-启动矩阵：
+1. 用 `auth/me` 核实身份和登录代次，验证项目、章节权限。仅 `USER_REVIEW / APPROVED` 可进入作者编辑。
+   取得同章独占 Web Lock 后才可写。其余页面可读、比较，不能经快捷键、侧栏或旧回调写入。原页释放后显式接手并重读。
+2. 读取带正文的 Chapter 和专用 Draft，核对同章、版本和有稿标志。主 revision 相等但元数据已见草稿 5、正文响应仍为草稿 4 时，
+   暂停写入并重读。有限次重读仍不一致则提示重试，禁止拼接不同快照。
+3. 只要有 L2 就核对保存时的章节 revision 和 Git 引用，即使没有 L1 也执行。已知 revision 配合法 `null` 引用与历史未知分开处理。
+   空字符串是有稿。L1 以 `(chapter_revision, base_git_ref, draft_revision)` 记录编辑所依据的 L3 和 L2。时间只用于展示、排障和清理。
+4. 重新登录后，原账号须先明确允许检查本地副本，再裁决版本。拒绝或稍后均保留原稿，禁止自动载入、覆盖、清理或回写。
+   换账号、跨租户、撤权或归属不明时不得向当前用户展示、复制、导出或删除旧内容。
 
-| L1 / 服务端状态 | 初始化与写入行为 |
+下表仅适用于身份、访问权限、本人授权和编辑权均已核实的页面。任一前提失效立即停写。
+
+| 输入 | 编辑器行为 |
 |---|---|
-| 无 L1，或 L1 为 `committed_to_git` | 有 L2 就读 L2，否则读当前 L3；`committed_to_git` 只作 7 天备份，不自动重新载入编辑器。 |
-| L1 为 `pending_save / sync_failed`，且三项围栏与服务端完全一致 | 恢复 L1，显示“本地未同步”，随后按正常 checkpoint 尝试写 L2。 |
-| L1 为 `synced_to_l2`，且三项围栏与服务端一致、正文与 L2 字节级相同 | 以 L2 初始化；L1 只是同一 revision 的本地副本。 |
-| 任一围栏不匹配、同 draft revision 正文不同、L1 revision 超前，或 L1 声称 synced 但服务端无对应 L2 | 进入冲突态，不自动覆盖或删除；展示 L1 与当前 L2/L3，由用户明确选择本端覆盖、接受服务端或稍后处理。 |
-| L1 JSON 损坏、`schema_version` 未知或字段非法 | 保留原始 localStorage 值并 fail loud，提供复制/导出与显式丢弃；用户处理前不得用同 key 覆盖证据。 |
+| L2 来源未知或与当前章节不同 | 优先保留 L2、当前 L3 和所有已授权的本地修改，暂停自动保存和发布 |
+| 没有工作副本，仅有发布备份或无 L1 | 有有效 L2 时加载 L2，否则读 L3 |
+| `pending_save / sync_failed` 且三项一致 | 恢复本地未同步正文，它可以与原 L2 不同 |
+| `synced_to_l2` 且三项一致、与 L2 字节一致 | 使用 L2 初始化 |
+| 任一版本不符、本地超前、声称已同步但异文或 L2 缺失 | 冻结各方，等待本人处理 |
+| 损坏 JSON、未知格式、归属不明或历史无账号键 | 保留原字节，不推断归属、不自动迁移。仅在归属和权限可证明时提供受限导出或明确处置 |
 
-用户在冲突态选择“用本端覆盖”时，必须先把 L1 的三项基线更新为刚刚展示并确认的服务端围栏，再以当前
-`draft_revision` 发起 PATCH；选择“接受服务端”才删除本端 L1；选择“稍后处理”期间不启动自动保存。空字符串 L2 仍是草稿，
-正文比较不能把它等同于无草稿。
+冲突面板标明实际存在的本地稿、服务端稿和正式版。没有 L1 时也能对比旧 L2 与新 L3。
+
+- **基于当前版本继续编辑**。作者选定正文并确认刚看到的三项版本，只向同步控制器交付一次明确写入意图。
+  成功后才更新本地基线。再次竞争、失锁、取消或结果未知时保留原始依据。禁止把确认带入普通自动保存。
+- **接受服务端**。仅处理本人明确放弃且版本匹配的本地工作稿。若 L2 自身与 L3 冲突，此操作不选中旧稿，也不清空 L2。
+  丢弃云端草稿须单独确认。
+- **稍后处理**。保留各方，可查看和复制，零写入。重新登录后允许查看本地稿与授权采用新基线须分开确认。
+
+例如草稿 B 来自 `(7,A)`，通过 A 后章节变成 `(8,A)`。决定不改变 B、其草稿版本或来源。重进编辑时提示
+“正文未变，章节状态已更新”，作者确认后才基于 `(8,A)` 继续保存 B。确认期间若另一设备已改稿，仍须重新比较。
+
+### 同步、身份切换与退出
 
 **checkpoint 顺序与失败边界**：onChange 先只标记内存 dirty；节流任务最迟 5s 尝试写 L1，然后才调度对应 L2 PATCH。
 L1 quota / 序列化 / storage 写入失败必须保留旧记录并显示“本地备份失败”，但在线时仍继续尝试 L2，不能因一层失效主动
@@ -54,10 +85,14 @@ L1 quota / 序列化 / storage 写入失败必须保留旧记录并显示“本�
 synced，或在 conflict/unknown 状态继续自动 PATCH。controller 关闭按 stop-admit → 清 timer/listener → 收敛在途结果执行；
 beforeunload 仍只是 best effort，不把异步请求完成包装成保证。
 
-跨 tab `auth_epoch` 进入 transitioning 时，编辑器先停止新的 L2 admission，并尝试把当前 dirty 正文同步 checkpoint 到既有 L1；
-成功后才清编辑器内存并等待 epoch settled/reload。L1 写失败必须 fail loud 且保留上一次成功记录，不能为完成切换伪称最新内容已保存。
-logout 不无条件删除 L1，但新账号或新 epoch 不得自动恢复旧账号留下的记录；重新进入编辑器仍必须经过本节
-`chapter_revision + base_git_ref + draft_revision` 三项围栏和显式冲突选择。
+普通保存、强制同步及离开前写入都须核验身份、编辑权、正文代次和三项版本。结果未知先重读，未核实前暂停写入。
+正常交接先停止新写入、清理计时器、保全最新副本并处理在途结果，再释放锁。浏览器恢复旧页面时不得复活先前的写入资格。
+
+- 主动退出账号前，先检查本页最新修改是否有可恢复的精确副本。若备份仍失败，允许取消、重试、导出后本人确认退出或明确放弃
+  未保全部分。点击下载、请求已发出或上次保存成功均不能证明最新修改已保存。此时不删除旧副本。
+- 会话过期、另页退出或认证切换已经开始时，立即遮罩并停写。仅原持有者可对原账号最后尝试一次同步本地备份。
+  失败仍清理敏感内存，保留旧副本并提示风险。禁止切换身份后补发请求。详见[认证切换](m1-frontend-contract.md)。
+  本地明文分区只约束应用访问，不提供设备级保密。
 
 **本章创作意图侧栏**：作者在不离开编辑器的情况下读取当前章节绑定 Rule，并编辑
 `hook_design.author_intents`。M1 支持悬念、伏笔埋设/强化/回收、情节调整与角色变化；每条有稳定 UUID、简述，可选关联 Outline
@@ -74,59 +109,69 @@ publish / revert / AuthorIntent UI 必须消费同一纯前端 policy：只有 c
 off，revert 默认 on；启发式只能建议 on，不能降级 forced。conditional request fields 也由同一 policy 生成，三个 feature
 不得各自复制 comparator/default matrix。
 
-**多 tab 编辑同一章节**走 `draft_revision` 独立乐观锁（与 `chapters.revision` 分离，避免高频草稿 PATCH 影响主行 revision）：
-- tab A 编辑 + PATCH `/chapters/{id}/draft` body `{ draft_revision: 12, content: "..." }` → 服务端 → 13
-- tab B 进入编辑读到 draft_revision=13 + tab A 的最新草稿（多 tab 看到相同未提交内容）
-- tab B PATCH 带 13 → 14；tab A 仍持 12 → 409 → 弹窗"另一会话已编辑过草稿，是否合并 / 覆盖 / 放弃"
+### 正文保真、对比与长度（D4、D6、D7）
 
-**L2 正常读取**：编辑器打开先 `GET /api/v1/chapters/{id}/draft`，读取完整 content/revision/session/server timestamp；
+- **原文保真**。保留载入的原始 Markdown。打开、聚焦、切换视图、撤销回原始内容及无改动重送不得以富文本重新序列化的结果替换原文。
+  验收逐字节比较 CRLF、末尾换行、列表标记、代码块和 Unicode。实际编辑后允许对支持的语法规范化，重复转换须稳定且语义不丢失。
+  未支持结构先检查再解析，保留原文并仅开放源码编辑。移除全部未支持结构后由作者显式切回富文本。
+- **逐行差异**。默认从已核验的正式版 A 对比所选工作稿 B。标明方向、版本和草稿来源，前端按原文逐行高亮新增、删除和修改，
+  同时提供文字或符号标记。空白、行尾和空串均可区分。复用 #215 的只读展示和逐行比较能力，#214 提供已授权快照，
+  #211 通过传入的对比能力展示冲突。不得将草稿上传到版本对比接口、伪造 SHA、进入不可变版本缓存或自动合并。
+  输入换代时丢弃旧结果。计算受限时明确提示不完整并保留原文。两个历史 SHA 继续使用服务端 diff。
+- **长度边界**。沿用共享草稿校验的 Unicode 码点数。500,000 可编辑，500,001 至读取上限 1,000,000
+  只读并说明原因，保留查看、复制和对比。不得通过源码、粘贴、恢复、强制同步或无改动重送截断上传、绕过限制。
+  单个非 BMP 字符计一个码点，不能直接用 JS `string.length`。组合字符按实际码点数计，禁止为满足上限自动归一化原文。
+  对编辑中会越界的输入明确提示并保留此前内容。已有超限原文或草稿须完整保留。正文只读不妨碍对已完整加载的正式版作合法审核决定。
+
+### 保存、丢弃与版本恢复
+
+**L2 正常读取**：编辑器打开先 `GET /api/v1/chapters/{id}/draft`，读取完整正文、草稿版本、会话、服务端时间和原始依据；
 `ChapterResource.has_unpublished_draft` 只用于列表/横幅摘要，409 current 只用于冲突，不得被当作正常读接口。无草稿固定返回
-content/session/time 全 null；空字符串仍是存在的草稿。GET 对任何 visible active chapter 可读，避免状态并发变化后草稿失联，
+正文、会话、时间及原始依据均为 null；空字符串仍是存在的草稿。GET 对任何 visible active chapter 可读，避免状态并发变化后草稿失联，
 但编辑入口与写命令仍只允许 USER_REVIEW / APPROVED。server timestamp 只用于横幅“最后修改于”提示，不参与上面的恢复裁决。
 
 **用户主动丢弃**：二次确认后调用 `POST /api/v1/chapters/{id}/draft/discard`，body 只带当前
 `draft_revision`，并冻结 `chapter.draft.discard:<uuidv7>`。服务端成功或 same-key replay 且确认
-`has_unpublished_draft=false` 后才清 L1；409/422/5xx/未知结果保留 L1。客户端不提交旧 `draft_session_id`，它只由服务端
-写入 `chapter.draft_discarded` 审计。真实清理把 content/session/time 全置 null 并推进 draft_revision；匹配 revision 的无草稿
+`has_unpublished_draft=false` 后，重读并核对本次清理后的草稿版本和空基线，仅删除精确匹配的工作副本。保留最近发布备份；409/422/5xx/未知结果保留 L1。客户端不提交旧 `draft_session_id`，它只由服务端
+写入 `chapter.draft_discarded` 审计。真实清理把正文、会话、时间及原始依据全置 null 并推进 draft_revision；匹配 revision 的无草稿
 请求是无事件 no-op，stale revision 始终 409。
 
-**用户主动 commit**：点击确认保存时，前端必须先强制执行当前正文的最新 L1 checkpoint 与 L2 flush；只有 L2 PATCH 成功并取得
-新 `draft_revision` 后才能冻结 `chapter.publish` key 与请求体。L1 quota/写入失败可明确降级并继续尝试 L2，但 L2 409、失败或
-unknown 必须阻止 publish，不能把旧服务端草稿提交成版本。随后调用 `POST /chapters/{id}/publish` body `{ draft_revision, commit_message, submit_for_review,
-review_rule_id?, review_rule_revision? }` → 校验后把 draft_content_temp commit 到 git → 新 SHA → 更新 git_ref + chapters.revision++ → 清空 draft_content_temp / draft_session_id / draft_updated_at，并把 draft_revision 推进 1（不是置空或归零）。true 时
-版本事实、REVIEWING 与自动审核 request 同事务；false 只有在 current Rule basis 已被 latest report 审核时才合法。只有首次成功或
-same-key success replay 且 refetch 得到新三项围栏后，前端才把对应 L1 标为 `committed_to_git` 并更新围栏 /
-`last_synced_at`；该记录保留 7 天作恢复备份，不在 publish 成功瞬间删除。未知结果、409/422/5xx 继续保留原 L1 状态与正文。
+**主动保存版本**。作者确认后先尝试最新 L1，再经同一控制器完成 L2 PATCH。L1 失败提示降级，在线 L2 仍可继续。
+只有收到这份正文对应的最新 `draft_revision` 并复核身份、编辑权和版本后，才冻结 `chapter.publish` 键、章节与草稿版本、
+基准 Git 引用、备注和重审字段。L2 冲突、失败或结果未知时零 publish。发布结果未知时仅以同键和原请求对账。
+成功或成功重放后重读章节正文、草稿、版本与审核状态，按 D5 更新精确副本。已被其他操作推进时不得覆盖或清理后来的修改。
+
+**无改动重送**。`USER_REVIEW` 下关闭重审并发布新版本会使旧报告失效，确认前须提示。作者仍可进入编辑器明确选择重审。
+打开或取消弹窗不产生写入。即使没有新输入且无 L2，也须在确认后用原文字节执行上述完整同步流程。已登记的同一版本只产生一次
+`chapter.review_resubmitted` 及关联的 `review.auto_requested`，不新增提交、版本行或 `chapter.published`。
+未决草稿、未知基线或超限只读时不得绕过保护。新报告到达后须重新显式决定。
 
 **离开编辑器路径**：
 
 | 用户行为 | 系统行为 |
 |---|---|
-| 主动点"保存版本" | L3 git commit |
-| 主动点"丢弃改动" | 二次确认 → 服务端幂等 discard；只有成功/replay 后清 L1，回到 git_ref |
+| 主动点"保存版本" | 确认后同步并发布，已登记同正文可复用 |
+| 主动点"丢弃改动" | 二次确认 → 服务端幂等 discard；成功且重读核实后才清对应工作副本，回到 git_ref |
 | 关 tab（beforeunload） | best-effort flush L1 / PATCH L2；不承诺浏览器一定等待完成 |
-| 浏览器崩溃 | 从最近一次成功 L1/L2 checkpoint 恢复；L1 onChange 窗口最多 5s |
-| 切设备 | L2 已在服务端，新设备读到草稿 |
-| 离开编辑器但页面不关 | 弹窗询问"未保存草稿，是否继续编辑 / 丢弃 / 保留为草稿" |
+| 浏览器崩溃 | 只能恢复到最近成功写入的副本。5 秒是尝试间隔，存储失败时可能丢失更多未保存输入 |
+| 切设备 | 仅能读取服务端已确认的 L2，继续编辑前核实原始依据 |
+| 离开编辑器但页面不关 | 选择保存版本、保留草稿、丢弃或取消导航。保留时先核实最新副本。冲突或结果未知时不默认离开 |
 
 **版本历史 API 薄封装**（git 自带）：
 - `GET /chapters/{id}/versions` → cursor 分页返回 `ChapterVersionResource[]`；任意可读章节状态可查看
 - `GET /chapters/{id}/versions/{sha}` → 返回该 immutable SHA 的完整 markdown
 - `GET /chapters/{id}/diff?base=&head=` → 返回 unified diff；`diff_truncated=true` 时必须明确提示不完整
-- `POST /chapters/{id}/revert` body `{ chapter_revision, target_sha, commit_message, submit_for_review }` → 创建新的前向 commit，
-  更新 git_ref + revision；不是 git reset，也不删除任何历史版本
+- `POST /chapters/{id}/revert` → 版本变化时创建前向提交，已登记的同正文可复用原 SHA。保留历史及全部草稿事实。
 
-M1 只在 USER_REVIEW / APPROVED 显示 revert。确认弹窗展示 target SHA / message / 当前 chapter revision；
-`[恢复后重新提交审核]` 默认开启，关闭须由用户明确操作。存在 L2 时提示“恢复已发布版本不会删除未发布草稿”，成功后完整
-保留 L2；由于 chapter revision / git ref 已变化，本地 L1/L2 下次初始化按三项围栏进入显式冲突，不自动把草稿贴到新版本。
-一次点击冻结 `chapter.revert:<uuidv7>` 与完整 body，未知结果 same-key 对账；成功后刷新 Chapter/Versions/Diff/Draft。
-公开冲突只有 `chapter.revision_conflict`；`content_safety.revert_blocked` 零改动并引导选择其它版本。
-若 current Rule revision 新于 latest report basis，revert toggle 与 publish 一样强制 on；true body 携
-`review_rule_id/review_rule_revision`，成功事务创建自动审核 request。false 绕过由后端 `review.intent_requires_review` 拒绝。
+仅 `USER_REVIEW / APPROVED` 可发起回退。取得同章写入资格，确认目标 SHA、备注、当前 revision 和草稿保留提示。
+重审默认开启，沿用共享策略。关闭时须提示换版会使旧报告失效。一次确认冻结 `chapter.revert:<uuidv7>` 和完整请求，
+未知结果只重放同一请求。成功后重读可变资源，按实际 SHA 选择内容与差异。依据仍匹配时不制造冲突，变化或未知时由作者处理。
+版本竞争沿用 `chapter.revision_conflict`，`content_safety.revert_blocked` 不改变正文或草稿。
 
 **EventStore 事件**（手动编辑 + 发布的审计链）：
 - `chapter.draft_autosaved`（设计保留；#19 已确认 M1 首个 save 纵切暂不写，后续独立补；正文永不进事件）
-- `chapter.published`（每次 L3 commit）
+- `chapter.published`（新建作者发布版本）
+- `chapter.review_resubmitted`（复用已登记版本时显式重审）
 - `chapter.reverted`（以新前向 commit 恢复旧版本，不是 git checkout/reset）
 - `chapter.draft_discarded`（用户主动放弃真实 L2 草稿；无草稿 no-op 不写）
 
@@ -134,13 +179,13 @@ M1 只在 USER_REVIEW / APPROVED 显示 revert。确认弹窗展示 target SHA /
 
 | # | 规约 |
 |---|---|
-| **进入入口** | 章节状态为 USER_REVIEW 或 APPROVED 时，章节审阅区右上角显示 `[编辑章节正文]` 按钮；BACKLOG / DRAFTING / REVIEWING / REVISING / BLOCKED 状态下无此入口 |
-| **编辑器** | **TipTap** WYSIWYG markdown 编辑器（基于 ProseMirror，默认隐藏 markdown 源码，作者只见富文本视觉，类 Word 体验）；顶部工具栏 `[B] [I] [H1▾] [• 列表] [❝ 引用] [↶] [↷]`；右侧 `[</> 源码]` toggle 默认关闭，供懂 markdown 的高级作者用；支持 Ctrl+B / Ctrl+I 等快捷键 + Word / Docs 粘贴自动转 markdown；编辑器内置字符级 undo / redo（Ctrl+Z/Y），不与 D4 项目级 undo/redo 决议冲突；支持的 markdown 子集：段落 / H1-H4 / 粗体 / 斜体 / 有序无序列表 / 引用 / 行内代码 / 代码块 / 链接 / 分隔线。输入含表格 / raw HTML / 自定义扩展等未支持结构时，必须原字节保留并进入带明确提示的 source-only fail-closed；用户移除全部未支持结构前不得走富文本 serializer，禁止静默丢内容。 |
+| **进入入口** | USER_REVIEW 或 APPROVED 显示 `[编辑章节正文]`。只读条件命中时说明原因，其他状态无编辑入口。 |
+| **编辑器** | **TipTap** WYSIWYG markdown 编辑器（基于 ProseMirror，默认隐藏 markdown 源码，作者只见富文本视觉，类 Word 体验）；顶部工具栏 `[B] [I] [H1▾] [• 列表] [❝ 引用] [↶] [↷]`；右侧 `[</> 源码]` toggle 默认关闭，供懂 markdown 的高级作者用；支持 Ctrl+B / Ctrl+I 等快捷键 + Word / Docs 粘贴自动转 markdown；编辑器内置字符级 undo / redo（Ctrl+Z/Y），与项目级 undo/redo 分开；支持的 markdown 子集：段落 / H1-H4 / 粗体 / 斜体 / 有序无序列表 / 引用 / 行内代码 / 代码块 / 链接 / 分隔线。输入含表格 / raw HTML / 自定义扩展等未支持结构时，必须原字节保留并进入带明确提示的 source-only fail-closed；用户移除全部未支持结构前不得走富文本 serializer，禁止静默丢内容。 |
 | **本章创作意图** | 编辑器内侧栏直接编辑当前 Rule 的 author intents；显示 Rule revision 与保存状态。新增/修改意图后重审 toggle 强制 on；Reviewer 把它视为有意变化而非豁免。M1 不自动写 Outline/图谱。 |
-| **草稿状态指示** | (1) 进入章节时若 `draft_content_temp ≠ null`，顶部黄色横幅"你有未保存草稿（最后修改于 X 分钟前 / 来自另一台设备）" + `[继续编辑] [丢弃] [对比当前版本]`；(2) 编辑模式下右上角 Google Docs 风格指示器：🟢 已保存到云 / ⚪ 保存中… / 🔴 保存失败 [重试] / 🟡 离线 - 已存本机 |
-| **退出 / 保存按钮** | 工具栏右侧三按钮 `[保存版本]`（主，触发 L3） / `[丢弃]`（次，二次确认后先调服务端 discard，成功才清 L1） / `[退出编辑]`（点击或导航离开时若有未保存改动弹三选项弹窗：保存为版本 / 保留草稿稍后再编 / 丢弃改动） |
+| **草稿状态指示** | 有未发布草稿时显示黄色横幅、最后修改时间和可用操作 `[继续编辑] [丢弃] [对比当前版本]`。编辑区区分已保存到云、保存中、失败可重试和仅存本机。未核实保存成功不得展示成功状态。 |
+| **退出 / 保存按钮** | 工具栏右侧三按钮 `[保存版本]`（主，触发 L3） / `[丢弃]`（次，二次确认后调用服务端 discard，重读核实后仅清工作副本） / `[退出编辑]`（点击或导航离开时若有未保存改动弹三选项弹窗：保存为版本 / 保留草稿稍后再编 / 丢弃改动） |
 | **保存版本弹窗** | 输入框 `版本备注（可选）` 默认 `Manual edit at HH:MM` + 永久 toggle `[ ] 保存后重新提交审核`（Rule basis 未变化时默认 off，commit 后自动重置） + 启发式建议（改动 > 200 字符 / 改动段落数 > 2 / 涉及对话引号 / 涉及人物名时自动勾选并提示"建议重审"）；Rule/intent revision 新于 latest report 时 toggle 强制 on 且不可关闭 + `[确认保存]` |
-| **多 tab / 启动恢复冲突弹窗** | 触发：启动时三项版本围栏不一致，或 L2 自动保存 / L3 主动保存收到 409；标题 `另一会话已编辑过本章节`；左面板"本端未保存改动（含 chapter/git/draft 基线）"；右面板"服务端当前 L2/L3（含同组三项围栏）"；3 按钮 `[用本端覆盖]` / `[接受对端，丢弃本端]` / `[稍后处理（手动对比合并）]`——Phase 1 不做自动合并，手动合并 = 在编辑器内复制粘贴后再点"用本端覆盖"；时间戳只显示，不排序胜负。 |
+| **多 tab / 启动恢复冲突弹窗** | 按上方启动矩阵列出实际版本。支持逐行查看、复制、明确选择和稍后处理，不自动合并。 |
 | **状态机过渡** | 默认 commit 不改 status（USER_REVIEW → USER_REVIEW、APPROVED → APPROVED），commit message `[author] edit: <subject>`；toggle 开启时 USER_REVIEW / APPROVED → REVIEWING，commit message `[author] re-review: <subject>`；APPROVED 后走重审需明确开启 toggle 避免误触，commit message 含 `re-review after approved` 上下文（详细规约见 ../cross-cutting/git-governance.md §2） |
 
 ## Phase 2 演进

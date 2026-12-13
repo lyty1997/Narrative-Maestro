@@ -378,7 +378,8 @@ M1 进入 REVIEWING 不等待用户点“开始审核”：Writer generated，�
 
 章节状态机的并发与一致性约束（多 tab / 多设备同时操作的处理）详见 §8.8。
 
-作者在 USER_REVIEW / APPROVED 状态下手动编辑章节正文（详见 `frontend/editor-and-author-mode.md`）默认**不改 status**（保留原状态 + commit message `[author] edit: <subject>`），仅在编辑器 toolbar 显式开启 `[ ] 保存后重新提交审核` toggle 时回到 REVIEWING 走二次审核（commit message `[author] re-review: <subject>`）。详细 commit 规约见 `cross-cutting/git-governance.md §2`。
+作者在 USER_REVIEW / APPROVED 下可手动编辑。审核决定针对已加载的正式版本，保留未发布工作稿。保存版本默认保留状态，
+作者选择重审或 Rule 策略要求重审时进入 REVIEWING。详见[章节页面](frontend/m1-frontend-contract.md)与[作者编辑](frontend/editor-and-author-mode.md)。
 
 作者临时加入悬念、伏笔或结构调整时，通过编辑器“本章创作意图”侧栏修改当前 Rule 的版本化 `author_intents`。Reviewer 对冻结
 intent 不以“旧 Outline 未出现”单因子判错，但仍审查硬冲突与执行质量；Rule basis 新于 latest report 时 L3 重审 toggle 强制
@@ -1080,18 +1081,11 @@ reducer 才处理 sequence / usage / terminal / partial preview；feature hook �
 > **完整规约已拆出**：详见 `docs/frontend/editor-and-author-mode.md`
 >
 > 摘要：
-> - 编辑器：**TipTap** WYSIWYG markdown（基于 ProseMirror，类 Word 体验）
-> - 超出 M1 Markdown 子集的正文保留原文并进入 source-only fail-closed，不允许富文本 round-trip 静默丢结构
-> - 三层草稿保护：L1 localStorage（5s 节流）+ L2 服务端 `draft_content_temp` 字段（5s 静默 / 60s 强制 / beforeunload）+ L3 用户主动 git commit
-> - 启动恢复按 `chapter revision + base git ref + draft revision` 三项围栏裁决；时间戳只展示/排障/GC，不做 last-write-wins
-> - 同 session L2 save 单 in-flight + dirty coalesce；publish 前必须成功 flush 最新 L2 后才冻结请求
-> - L2 完整正文走专用 `GET /chapters/{id}/draft` 且 no-store；显式 discard 以 draft revision + Idempotency-Key 防止 stale tab/未知结果误删，成功后前端才清 L1
-> - publish / 无变化 publish / discard 统一把 L2 content/session/server timestamp 清为 NULL并推进 draft revision；revert 保留草稿
-> - A1 编辑入口：USER_REVIEW + APPROVED 状态显示 `[编辑章节正文]` 按钮
-> - A3 实时指示器（Google Docs 风格）/ A4 三按钮工具栏 / A5 多 tab 冲突弹窗 / A6 状态机过渡
-> - 4 个版本 API：`GET versions` / `GET versions/{sha}` / `GET diff` / `POST revert`
-> - M1 revert 只在 USER_REVIEW / APPROVED 开放；以新前向 commit 恢复，重审 toggle 默认开启且 L2 完整保留，成功后旧 L1/L2
->   基线按新 git ref 进入围栏冲突
+> - [审核决定 D1–D3](frontend/m1-frontend-contract.md)要求取得同章独占权、成功读取正式正文并核对最新报告。通过 A 可保留工作稿 B。
+> - [作者编辑 D4–D7](frontend/editor-and-author-mode.md)保留未修改原文，提供草稿逐行对比。超过 50 万字符仅可阅读正文。
+> - [三层保护](backend/data/eventstore-spec.md)区分本机工作副本与最近发布备份、服务端单份草稿和 Git 正式版本。发布须先同步，回退与审核决定保留草稿。
+> - [跨设备并发](cross-cutting/concurrency-w-plus.md)核对三项版本与原始依据。来源未知或仅章节版本号变化也须重新确认。
+> - [D8 协调升级](cross-cutting/deployment-and-operations.md)先停写。接口与数据模型增量见 [#329](https://github.com/lyty1997/Narrative-Maestro/issues/329)。
 
 #### 10.8.4 Phase 2 演进
 
