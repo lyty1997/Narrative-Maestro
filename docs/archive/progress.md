@@ -6913,3 +6913,9 @@ Chrome 使用临时受控页面、模拟 API 与测试编辑槽，在 1440×900 
 ### 2026-12-13 | #248 自动审核状态的只读投影
 
 用现有 [Zod 判别联合](https://zod.dev/api#discriminated-unions) 解析章节和审核摘要，按 [TypeScript 穷尽分支](https://www.typescriptlang.org/docs/handbook/2/narrowing.html#exhaustiveness-checking) 输出三种来源及各阶段所需字段。错误参数与返回对象独立冻结，所有状态关闭人工审核入口。早期 Issue 未列出已有的 `legacy_unresolved`，依据前端 §10.6、API §8.4 和 AutoReview §7.3 保留无请求、无任务的独立历史状态。测试覆盖字段缺失、额外字段、未知枚举、外层状态和路由归属。去掉路由校验后，跨项目、跨章节两项错误通过了投影，测试均转红，恢复后通过。定向回归 236 项通过。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过 2535 项，1 项真实模型调用跳过。Web 生产构建通过。
+
+### 2026-12-13 | #249 自动审核限时观察与状态交接
+
+参考 [Page Visibility](https://developer.mozilla.org/en-US/docs/Web/API/Page_Visibility_API)、[浏览器时钟](https://developer.mozilla.org/en-US/docs/Web/API/Performance/now) 与 TanStack [焦点刷新](https://tanstack.com/query/latest/docs/framework/react/guides/window-focus-refetching)、[网络模式](https://tanstack.com/query/latest/docs/framework/react/guides/network-mode)和 [QueryObserver](https://tanstack.com/query/latest/docs/reference/QueryObserver)，按已验证的章节与审核请求串行观察元数据。首次立即读取，随后等待 1、2、4、8、15 秒，再按 15 秒间隔读取。隐藏时释放定时器和在途读取，恢复时沿用绝对截止。五分钟后只允许手工单读。离开审核时在本次提交中失效两种详情和列表，不触发正文请求。
+
+两轮审查验证同请求读取被替换、断网单读、时钟回拨和恢复后清除旧错误。回拨 60 秒曾让实际 GET 从 23 降至 17，改为显式刷新并同时限制单调时间和墙钟时间。审核交接若使 Writer 在途正文失效，由 Writer 在原窗口内重新读取，未确认的写操作仍须拒绝失效证据。隔离 PostgreSQL 两组回归 91 项通过，2 个子进程入口按条件跳过。两个独立客户端 4 次真实元数据 GET，Git 与模型调用为零，事件和幂等记录数不变。定向回归 274 项通过。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过 2571 项，1 项真实模型调用跳过。Web 生产构建通过。

@@ -67,6 +67,16 @@ import { createChapterRoutes } from "../../apps/api/src/routes/chapters.ts";
 import { onError } from "../../apps/api/src/middleware/error-handler.ts";
 import { rootLogger } from "../../apps/api/src/lib/logger.ts";
 import type { AppEnv } from "../../apps/api/src/types.ts";
+import { disposeDefaultAuthEpochCoordinator } from "../../apps/web/src/api/browser-auth-epoch-platform.ts";
+import { createAppQueryClient } from "../../apps/web/src/api/query-policy.ts";
+import {
+  observeAutoReview,
+  type AutoReviewObservation
+} from "../../apps/web/src/features/auto-review/polling.ts";
+import {
+  readCurrentChapterDetail,
+  readFreshChapterDetail
+} from "../../apps/web/src/features/chapters/use-chapter-detail.ts";
 import { createUnexpectedOutlineService } from "../helpers/outline-service.ts";
 import { ReviewerTaskStartedV3Schema } from "../../packages/core/src/domain/auto-review-events.ts";
 
@@ -2396,6 +2406,69 @@ describe("ReviewerService textual 真 PG 纵切", () => {
       code: "system.unknown"
     });
     expect(await counts()).toEqual(before);
+  });
+
+  it("#249 两次挂载沿真实 GET 只读同一排队请求，正文、审核与写入端口保持空闲", async () => {
+    const seed = await seedReviewer();
+    const harness = createHarness();
+    const getFile = vi.fn<GitContentStore["getFile"]>((...args) => unusedDecisionGit.getFile(...args));
+    const app = reviewHttpApp(seed, seed, harness, createDecisionService({ ...unusedDecisionGit, getFile }));
+    const counts = () => client.system`
+       select (select count(*)::int from event_store where tenant_id=${seed.ctx.tenantId}) as events,
+              (select count(*)::int from idempotency_keys where tenant_id=${seed.ctx.tenantId}) as operations`;
+    const calls: { path: string; method: string | undefined; key: string | null }[] = [];
+    vi.stubGlobal("fetch", (path: string, init: RequestInit) => {
+      calls.push({ path, method: init.method, key: new Headers(init.headers).get("Idempotency-Key") });
+      return app.request(path.slice("/api/v1".length), init);
+    });
+    try {
+      const before = await counts();
+      for (let tab = 0; tab < 2; tab++) {
+        const cache = createAppQueryClient("server");
+        let observation: AutoReviewObservation | undefined;
+        try {
+          const initial = await readFreshChapterDetail(cache, seed, false, new AbortController().signal);
+          expect(initial.auto_review).toEqual({
+            status: "queued",
+            request_id: seed.autoReviewRequestId,
+            source: "writer_generated"
+          });
+          expect(initial).not.toHaveProperty("content_markdown");
+          const observed = reviewBarrier();
+          observation = observeAutoReview(
+            cache,
+            seed,
+            seed.autoReviewRequestId,
+            (progress) => {
+              if (progress.phase === "active") observed.resolve();
+            },
+            Object.assign(new EventTarget(), { hidden: false })
+          );
+          await observed.promise;
+          const next = readCurrentChapterDetail(cache, seed, false);
+          expect(next).not.toBe(initial);
+          expect(next).toEqual(initial);
+        } finally {
+          observation?.dispose();
+          cache.clear();
+        }
+      }
+      expect(calls).toEqual(
+        Array.from({ length: 4 }, () => ({
+          method: "GET",
+          path: `/api/v1/chapters/${seed.chapterId}?include_content=false`,
+          key: null
+        }))
+      );
+      expect(await counts()).toEqual(before);
+      expect(getFile).not.toHaveBeenCalled();
+      expect(harness.gateway.calls).toBe(0);
+      expect(harness.gitReads).toHaveLength(0);
+    } finally {
+      vi.unstubAllGlobals();
+      await disposeDefaultAuthEpochCoordinator();
+      await harness.service.close();
+    }
   });
 
   it("真实 HTTP 路由连接 PostgreSQL：GET 只投影，错 key/跨租户拒绝，合法请求和重放只调用一次", async () => {

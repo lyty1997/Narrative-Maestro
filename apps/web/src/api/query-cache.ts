@@ -4,7 +4,7 @@
  * 文件摘要：提供由 query-key 工厂驱动的精确 cache invalidation 与 draft remove 基元。
  */
 
-import type { QueryClient, QueryFilters, QueryKey } from "@tanstack/react-query";
+import { CancelledError, type QueryClient, type QueryFilters, type QueryKey } from "@tanstack/react-query";
 
 import { waitForOperation } from "./operation-utils.ts";
 import { qk } from "./query-keys.ts";
@@ -13,6 +13,15 @@ import { isRetiredSessionQueryClient } from "./session-query-client.ts";
 const PROPAGATE_REFETCH_ERROR = { throwOnError: true } as const;
 
 const refreshOwners = new WeakMap<Promise<unknown>, object>();
+
+/** 读取被取消或替换时，不可用回滚数据确认结果。持续观察者可等下一轮正式读取。 */
+export class UncommittedQueryError extends Error {
+  override readonly name = "UncommittedQueryError";
+}
+
+export function isInterruptedQuery(error: unknown): boolean {
+  return error instanceof UncommittedQueryError || error instanceof CancelledError;
+}
 
 /** 取消会让 query() 兑现为回滚值。对账只接受本轮 GET 提交且仍属于该条目的原始数据。 */
 export async function readCommittedQuery<T>(
@@ -41,7 +50,7 @@ export async function readCommittedQuery<T>(
       query.state.fetchStatus !== "idle" ||
       query.state.isInvalidated
     )
-      throw new Error("查询尚未完成权威读取");
+      throw new UncommittedQueryError("查询尚未完成权威读取");
     return data;
   } finally {
     stop();

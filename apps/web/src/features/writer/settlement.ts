@@ -11,10 +11,11 @@ import {
   type ChapterResource,
   type WriterStreamErrorCode
 } from "@narrative-maestro/shared";
-import { CancelledError, type QueryClient } from "@tanstack/react-query";
+import type { QueryClient } from "@tanstack/react-query";
 import {
   invalidateChapterDetails,
   invalidateChapterList,
+  isInterruptedQuery,
   invalidateChapterVersionList
 } from "../../api/query-cache.ts";
 import { subscribeSessionQueryClientRetirement } from "../../api/session-query-client.ts";
@@ -111,7 +112,7 @@ function verifyCurrent(chapter: Readonly<ChapterResource>, done: Success): void 
 }
 
 function canRepeatRead(error: unknown): boolean {
-  return isTemporaryChapterReadFailure(error) || error instanceof CancelledError;
+  return isTemporaryChapterReadFailure(error) || isInterruptedQuery(error);
 }
 
 async function refreshAfterWriter(

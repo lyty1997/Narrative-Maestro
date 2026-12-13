@@ -18,12 +18,13 @@ import {
 import { useCallback, useLayoutEffect, useMemo, useState, useSyncExternalStore } from "react";
 
 import { isTemporaryApiReadFailure } from "../../api/client.ts";
-import { readCommittedQuery, readWithQuerySignal } from "../../api/query-cache.ts";
+import { readCommittedQuery, readWithQuerySignal, UncommittedQueryError } from "../../api/query-cache.ts";
 import { qk } from "../../api/query-keys.ts";
 import { createChapterDetailQueryOptions } from "../../api/query-options.ts";
 import { queryInvalidationGeneration, subscribeQueryInvalidations } from "../../api/query-policy.ts";
 import { isRetiredSessionQueryClient } from "../../api/session-query-client.ts";
 import { useViewRefetch } from "../../api/use-view-refetch.ts";
+import { allowAutomaticRefetch, invalidateOnChapterHandoff } from "./chapter-observation.ts";
 import {
   ChapterDetailContractError,
   ChapterProjectMismatchError,
@@ -78,6 +79,21 @@ function assertDetailRoute(projectId: string, chapterId: string, includeContent:
     throw new ChapterDetailContractError("章节详情需要规范的项目、章节和正文模式");
 }
 
+function assertCurrentRevision(client: QueryClient, chapter: Readonly<ChapterResource>): void {
+  for (const entry of client
+    .getQueryCache()
+    .findAll({ queryKey: qk.chapterRoot(chapter.id.toLowerCase()) })) {
+    const accepted = committedReads.get(entry);
+    if (
+      accepted &&
+      entry.state.data === accepted.chapter &&
+      accepted.chapter.project_id.toLowerCase() === chapter.project_id.toLowerCase() &&
+      accepted.chapter.revision > chapter.revision
+    )
+      throw new ChapterReadBehindError("章节读取早于已知版本，请重新读取");
+  }
+}
+
 function chapterDetailOptions(client: QueryClient, chapterId: string, includeContent: boolean) {
   const key = qk.chapter(chapterId, includeContent);
   const cached = () => client.getQueryCache().find({ queryKey: key, exact: true });
@@ -90,16 +106,22 @@ function chapterDetailOptions(client: QueryClient, chapterId: string, includeCon
         throw new ChapterDetailContractError("章节读取缺少可验证的查询身份");
       const chapter = await fetchChapterDetail(request, context);
       context.signal.throwIfAborted();
-      if (
-        isRetiredSessionQueryClient(client) ||
-        cached() !== query ||
-        queryInvalidationGeneration(client, query) !== generation
-      )
-        throw new ChapterDetailContractError("章节读取期间已失效，请重新读取");
-      pendingReads.set(chapter, { client, query, generation, chapter });
+      if (isRetiredSessionQueryClient(client) || cached() !== query)
+        throw new ChapterDetailContractError("章节查询已被替换，请重新读取");
+      if (queryInvalidationGeneration(client, query) !== generation)
+        throw new UncommittedQueryError("章节读取期间已失效，请重新读取");
+      let expected = generation;
+      if (!allowAutomaticRefetch(query)) {
+        assertCurrentRevision(client, chapter);
+        expected = await invalidateOnChapterHandoff(client, query, chapter, generation);
+        context.signal.throwIfAborted();
+      }
+      pendingReads.set(chapter, { client, query, generation: expected, chapter });
       return chapter;
     }),
     enabled: () => !isRetiredSessionQueryClient(client),
+    refetchOnWindowFocus: allowAutomaticRefetch,
+    refetchOnReconnect: allowAutomaticRefetch,
     structuralSharing(_previous: unknown, next: unknown): unknown {
       const proof = next !== null && typeof next === "object" ? pendingReads.get(next) : undefined;
       const query = cached();
@@ -109,21 +131,13 @@ function chapterDetailOptions(client: QueryClient, chapterId: string, includeCon
         query === undefined ||
         proof.client !== client ||
         proof.query !== query ||
-        queryInvalidationGeneration(client, query) !== proof.generation ||
         isRetiredSessionQueryClient(client)
       )
         throw new ChapterDetailContractError("章节提交缓存时已失效，请重新读取");
       pendingReads.delete(proof.chapter);
-      for (const entry of client.getQueryCache().findAll({ queryKey: qk.chapterRoot(chapterId) })) {
-        const accepted = committedReads.get(entry);
-        if (
-          accepted &&
-          entry.state.data === accepted.chapter &&
-          accepted.chapter.project_id.toLowerCase() === proof.chapter.project_id.toLowerCase() &&
-          accepted.chapter.revision > proof.chapter.revision
-        )
-          throw new ChapterReadBehindError("章节读取早于已知版本，请重新读取");
-      }
+      if (queryInvalidationGeneration(client, query) !== proof.generation)
+        throw new UncommittedQueryError("章节提交缓存时已失效，请重新读取");
+      assertCurrentRevision(client, proof.chapter);
       // 同一 Query 连续成功时，后一次读取可以先于 React 接纳前一次结果。
       // 仅延续挂载资格，不把新响应提前交给编辑器。确定失败已删除上一份证明。
       const previous = committedReads.get(query);
@@ -168,7 +182,8 @@ export async function readFreshChapterDetail(
   client: QueryClient,
   route: ChapterRoute,
   includeContent: boolean,
-  signal: AbortSignal
+  signal: AbortSignal,
+  mode: "refresh" | "once" = "refresh"
 ): Promise<Readonly<ChapterResource>> {
   const { projectId, chapterId } = route;
   assertDetailRoute(projectId, chapterId, includeContent);
@@ -178,11 +193,20 @@ export async function readFreshChapterDetail(
   const exact = { queryKey: options.queryKey, exact: true };
   await client.cancelQueries(exact);
   const chapter = await readCommittedQuery(client, options.queryKey, () =>
-    readWithQuerySignal(client, exact, signal, () => client.query({ ...options, staleTime: 0 }))
+    readWithQuerySignal(client, exact, signal, () => {
+      const request = client.defaultQueryOptions({
+        ...options,
+        // 单读须当场结算，不能挂起到网络恢复后再发。
+        ...(mode === "once" ? { retry: false, networkMode: "always" as const } : {})
+      });
+      // 系统时钟回拨后 dataUpdatedAt 落在未来，staleTime=0 仍可能命中旧值。
+      // 跟随 QueryObserver.refetch 直接刷新本条 Query，保留客户端策略与 #239 的提交证明。
+      return client.getQueryCache().build(client, request).fetch(request);
+    })
   );
   signal.throwIfAborted();
   if (readCurrentChapterDetail(client, { projectId, chapterId }, includeContent) !== chapter)
-    throw new ChapterDetailContractError("章节读取结果已被替换，请重新读取");
+    throw new UncommittedQueryError("章节读取结果已被替换，请重新读取");
   return chapter;
 }
 

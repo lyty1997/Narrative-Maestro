@@ -10,6 +10,7 @@ import { disposeDefaultAuthEpochCoordinator } from "../../apps/web/src/api/brows
 import { createAppQueryClient } from "../../apps/web/src/api/query-policy.ts";
 import { qk } from "../../apps/web/src/api/query-keys.ts";
 import { readFreshChapterDetail } from "../../apps/web/src/features/chapters/use-chapter-detail.ts";
+import { observeAutoReview } from "../../apps/web/src/features/auto-review/polling.ts";
 import { WriterAttemptController, type WriterTerminal } from "../../apps/web/src/features/writer/attempt.ts";
 import { settleWriter } from "../../apps/web/src/features/writer/settlement.ts";
 import {
@@ -303,6 +304,56 @@ describe("#243 Writer 结算", () => {
     expect(invalidate).not.toHaveBeenCalled();
     expect(requests).toEqual([]);
   });
+
+  it.each([writerReviewing(), writerReviewed()])(
+    "#249 审核交接早于 Writer 正文 $status 返回，结算只重读正文",
+    async (earlier) => {
+      const done = await terminal();
+      const { signal } = controller();
+      stub(() => writerJson(writerChapter()));
+      await readFreshChapterDetail(client, route, false, signal);
+      const stop = observeMode(false);
+      let resolve!: (reply: Response) => void;
+      const slow = new Promise<Response>((done) => {
+        resolve = done;
+      });
+      let first = true;
+      let reviewed = false;
+      const current = writerReviewed({ content_markdown: "已审核正文" });
+      const requests = stub((path) => {
+        if (path.endsWith("false")) return writerJson(reviewed ? writerReviewed() : writerReviewing());
+        if (first) {
+          first = false;
+          return slow;
+        }
+        return writerJson(current);
+      });
+      const result = settleWriter(client, done, signal).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(first).toBe(false);
+      reviewed = true;
+      const observation = observeAutoReview(
+        client,
+        route,
+        OTHER,
+        () => undefined,
+        Object.assign(new EventTarget(), { hidden: false })
+      );
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        expect(client.getQueryData(metadata)).toEqual(writerReviewed());
+        resolve(writerJson({ ...earlier, content_markdown: "失效前读取" }));
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(await result).toEqual({ kind: "durable", chapter: current });
+        expect(requests.map((r) => r.path.split("=")[1])).toEqual(["false", "true", "false", "true"]);
+        expect(requests.every((r) => r.init.method === "GET")).toBe(true);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        observation.dispose();
+        stop();
+      }
+    }
+  );
 
   it("低版本按原窗口重读，最后一次 GET 才是正式结果", async () => {
     const result = await terminal();
