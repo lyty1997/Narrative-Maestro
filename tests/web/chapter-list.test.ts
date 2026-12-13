@@ -204,8 +204,13 @@ describe("Chapter list GET", () => {
     });
   });
 
-  it("列表也拒绝主状态与草稿子状态矛盾的行", async () => {
-    vi.stubGlobal("fetch", () => Promise.resolve(success([{ ...chapter(1), draft_substate: "streaming" }])));
+  it.each([
+    { draft_substate: "streaming" },
+    { status: "DRAFTING", draft_substate: null },
+    { git_ref: "" },
+    { git_ref: "not-a-sha" }
+  ])("列表也拒绝状态矛盾或版本引用无效的行 %#", async (fields) => {
+    vi.stubGlobal("fetch", () => Promise.resolve(success([{ ...chapter(1), ...fields }])));
     await expect(
       fetchChapterListPage({ project_id: PROJECT, limit: CHAPTER_LIST_PAGE_SIZE }, CONTEXT)
     ).rejects.toBeInstanceOf(ApiClientContractError);

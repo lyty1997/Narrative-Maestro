@@ -8,7 +8,7 @@
 
 import * as React from "react";
 
-import { missingProjectError, presentApiError, type KnownApiErrorPresentation } from "../../api/errors.ts";
+import { missingProjectError, presentApiError } from "../../api/errors.ts";
 import { ErrorReferences } from "../../ui/app-error-state.tsx";
 import { useRuleList } from "../rules/use-rule-list.ts";
 import { ChapterCreateBodySchema } from "./create-api.ts";
@@ -19,6 +19,7 @@ import {
   type ChapterCreateForm,
   type ReadChapterRules
 } from "./create-controller.ts";
+import { useMissingChapterProject } from "./use-chapter-list.ts";
 import styles from "./create-form.module.css";
 
 interface RuleReader {
@@ -32,14 +33,12 @@ function ChapterRuleSelector({
   chapterNumber,
   selectedId,
   controller,
-  onProjectMissing,
   register
 }: Readonly<{
   projectId: string;
   chapterNumber: number;
   selectedId: string | null;
   controller: ChapterCreateController;
-  onProjectMissing: ((error: KnownApiErrorPresentation) => void) | undefined;
   register: (reader: RuleReader) => () => void;
 }>): React.ReactElement {
   const query = useRuleList(projectId, { chapter_number: chapterNumber });
@@ -49,11 +48,9 @@ function ChapterRuleSelector({
     () => register({ projectId, chapterNumber, read: query.readCurrentRules }),
     [register, projectId, chapterNumber, query.readCurrentRules]
   );
-  const missing = React.useMemo(() => missingProjectError(query.error), [query.error]);
-  React.useLayoutEffect(() => {
-    if (missing) onProjectMissing?.(missing);
-  }, [missing, onProjectMissing]);
-  if (missing) return <p role="alert">{missing.message}</p>;
+  // 项目缺失由查询提交时统一处理。恢复后重进同一章时，首次渲染仍可能读到上次的 404。
+  const previousMissing = missingProjectError(query.error);
+  const failure = query.isError && !previousMissing ? presentApiError(query.error) : null;
   const rule = query.rules[0];
   const selectedVisible = selectedId === null || rule?.id.toLowerCase() === selectedId;
   return (
@@ -72,10 +69,15 @@ function ChapterRuleSelector({
         />
         暂不选择规则
       </label>
-      {query.isPending ? <p>正在读取本章规则…</p> : null}
-      {query.isError ? (
+      {query.isPending || (previousMissing && query.fetchStatus !== "idle") ? <p>正在读取本章规则…</p> : null}
+      {failure || (previousMissing && query.fetchStatus === "idle") ? (
         <>
-          <p role="alert">本章规则读取失败；仍可不选规则创建。</p>
+          <div role="alert" className={styles["failure"]}>
+            <span>
+              {failure ? `本章规则读取失败。${failure.message}` : "本章规则需重新读取。"}仍可不选规则创建。
+            </span>
+            {failure ? <ErrorReferences references={failure.references} /> : null}
+          </div>
           <button
             type="button"
             onClick={() => {
@@ -117,13 +119,10 @@ function ChapterRuleSelector({
 }
 
 export function ChapterCreateFormView({
-  controller,
-  onProjectMissing
-}: Readonly<{
-  controller: ChapterCreateController;
-  onProjectMissing?: (error: KnownApiErrorPresentation) => void;
-}>): React.ReactElement {
+  controller
+}: Readonly<{ controller: ChapterCreateController }>): React.ReactElement {
   const projectId = controller.projectId;
+  const missing = useMissingChapterProject(projectId);
   const state = React.useSyncExternalStore(
     controller.subscribe,
     controller.getSnapshot,
@@ -137,6 +136,13 @@ export function ChapterCreateFormView({
     };
   }, []);
   const id = React.useId();
+  if (missing)
+    return (
+      <div role="alert" className={styles["failure"]}>
+        <span>{missing.message}</span>
+        <ErrorReferences references={missing.references} />
+      </div>
+    );
   const form = state.form;
   const editable = state.kind === "editing";
   const number = chapterCreateNumber(form.chapter_number);
@@ -214,7 +220,6 @@ export function ChapterCreateFormView({
             chapterNumber={number}
             selectedId={form.rule_id}
             controller={controller}
-            onProjectMissing={onProjectMissing}
             register={register}
           />
         )}

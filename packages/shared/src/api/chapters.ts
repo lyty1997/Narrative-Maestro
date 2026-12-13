@@ -17,7 +17,7 @@ import { AuthorIntentIdsSchema, AutoReviewSummarySchema } from "./review-basis.t
 // revision / draft_revision：PostgreSQL integer 正数范围（§1.5.1）。
 const RevisionSchema = z.number().int().min(1).max(2_147_483_647);
 // git_ref / sha：7-64 字符，hex 前缀或完整 SHA（§1.5.1）。
-const GitRefSchema = PostgresTextSchema.min(7).max(64);
+export const GitRefSchema = PostgresTextSchema.regex(/^[0-9a-fA-F]{7,64}$/);
 
 // ── 审核 ──────────────────────────────────────────────────────────────────
 export const InternalReviewConclusionSchema = z.enum([
@@ -128,7 +128,7 @@ const ChapterResourceFieldsSchema = z.object({
   title: z.string(),
   status: ChapterStatusSchema,
   draft_substate: DraftSubstateSchema,
-  git_ref: z.string().nullable(),
+  git_ref: GitRefSchema.nullable(),
   revision: RevisionSchema,
   draft_revision: RevisionSchema,
   draft_updated_at: IsoDateSchema.nullable(),
@@ -139,7 +139,7 @@ const ChapterResourceFieldsSchema = z.object({
   created_at: IsoDateSchema,
   updated_at: IsoDateSchema
 });
-// Writer 只在 DRAFTING 生成或暂停。完成后 done 可随审核、批准或阻塞保留，
+// DRAFTING 必须有子状态，且只有它可以生成或暂停。完成后 done 可随审核、批准或阻塞保留，
 // 但下一次生成的两个待命状态必须已经清空子状态。
 function validateDraftState(
   chapter: Pick<z.infer<typeof ChapterResourceFieldsSchema>, "status" | "draft_substate">,
@@ -147,6 +147,7 @@ function validateDraftState(
 ): void {
   const { status, draft_substate } = chapter;
   if (
+    (status === "DRAFTING" && draft_substate === null) ||
     (status !== "DRAFTING" && (draft_substate === "streaming" || draft_substate === "paused")) ||
     ((status === "BACKLOG" || status === "REVISING") && draft_substate !== null)
   ) {
@@ -156,6 +157,9 @@ function validateDraftState(
 
 export const ChapterResourceSchema = ChapterResourceFieldsSchema.superRefine(validateDraftState).superRefine(
   (chapter, ctx) => {
+    if (chapter.content_markdown !== undefined && chapter.git_ref === null) {
+      ctx.addIssue({ code: "custom", path: ["git_ref"], message: "章节正文缺少发布版本" });
+    }
     if ((chapter.status === "REVIEWING") !== (chapter.auto_review !== undefined)) {
       ctx.addIssue({ code: "custom", path: ["auto_review"], message: "自动审核状态与章节状态不一致" });
     }
@@ -301,7 +305,7 @@ export type DraftConflictCurrent = z.infer<typeof DraftConflictCurrentSchema>;
 export const GitRefConflictCurrentSchema = z.object({
   chapter_id: UuidSchema,
   chapter_revision: RevisionSchema,
-  git_ref: z.string().nullable(),
+  git_ref: GitRefSchema.nullable(),
   latest_version: ChapterVersionResourceSchema.optional()
 });
 export type GitRefConflictCurrent = z.infer<typeof GitRefConflictCurrentSchema>;

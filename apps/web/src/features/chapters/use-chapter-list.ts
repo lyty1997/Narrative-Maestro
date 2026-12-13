@@ -8,9 +8,11 @@
 
 import { UuidSchema } from "@narrative-maestro/shared";
 import { useQueryClient, type InfiniteData, type Query, type QueryClient } from "@tanstack/react-query";
-import { useCallback, useMemo } from "react";
+import { useCallback, useMemo, useSyncExternalStore } from "react";
 
+import { chapterProjectMissing, subscribeChapterProjects } from "../../api/chapter-project.ts";
 import { isTemporaryApiReadFailure } from "../../api/client.ts";
+import type { KnownApiErrorPresentation } from "../../api/errors.ts";
 import { qk } from "../../api/query-keys.ts";
 import {
   hasVerifiedCursorPages,
@@ -28,6 +30,17 @@ import {
 } from "./api.ts";
 
 const EMPTY_CHAPTERS: readonly ChapterListItem[] = Object.freeze([]);
+
+/** 规则和创建也能确认项目缺失，不能依赖章节列表条目仍在缓存中。 */
+export function useMissingChapterProject(projectId: string): KnownApiErrorPresentation | null {
+  const client = useQueryClient();
+  const subscribe = useCallback((notify: () => void) => subscribeChapterProjects(client, notify), [client]);
+  return useSyncExternalStore(
+    subscribe,
+    () => chapterProjectMissing(client, projectId),
+    () => null
+  );
+}
 
 export class ChapterListProjectionError extends Error {
   override readonly name = "ChapterListProjectionError";

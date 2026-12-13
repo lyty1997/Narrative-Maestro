@@ -22,6 +22,7 @@ import { createPortal } from "react-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { disposeDefaultAuthEpochCoordinator } from "../../apps/web/src/api/browser-auth-epoch-platform.ts";
+import { ApiClientContractError } from "../../apps/web/src/api/client.ts";
 import { qk } from "../../apps/web/src/api/query-keys.ts";
 import { createAppQueryClient } from "../../apps/web/src/api/query-policy.ts";
 import { createSessionQueryClientOwner } from "../../apps/web/src/api/session-query-client.ts";
@@ -199,6 +200,9 @@ describe("Chapter detail typed GET", () => {
     [{ ...chapter(), content_markdown: "不应出现在元数据" }, "false"],
     [chapter(), "true"],
     [{ ...chapter(), content_markdown: "没有版本引用的正文" }, "true"],
+    [chapter({ git_ref: "", content_markdown: "空版本引用" }), "true"],
+    [chapter({ git_ref: "abcdefg", content_markdown: "非十六进制引用" }), "true"],
+    [chapter({ git_ref: "" }), "false"],
     [{ ...chapter(), status: "FUTURE" }, "false"],
     [{ ...chapter(), draft_substate: "unknown" }, "false"],
     [
@@ -221,6 +225,18 @@ describe("Chapter detail typed GET", () => {
     expect(() => validateChapterDetail(value, { chapter_id: CHAPTER, include_content: mode })).toThrow(
       ChapterDetailContractError
     );
+  });
+
+  it("正文 GET 不能将空版本引用冻结为成功快照", async () => {
+    vi.stubGlobal("fetch", () =>
+      Promise.resolve(success(chapter({ git_ref: "", content_markdown: "无基线正文" })))
+    );
+    await expect(
+      fetchChapterDetail(
+        { chapter_id: CHAPTER, include_content: "true" },
+        { signal: new AbortController().signal, traceId: TRACE }
+      )
+    ).rejects.toBeInstanceOf(ApiClientContractError);
   });
 
   it("交给槽位的嵌套审核快照不可变", () => {
@@ -705,34 +721,40 @@ describe("Chapter detail 页面与槽位", () => {
     expect(screen.getByText(date)).toHaveAttribute("datetime", instant);
   });
 
-  it.each(["分开提交", "连续失败"] as const)("确认章节不存在之后 503 不得复活旧槽位，%s", async (mode) => {
-    const read = vi
-      .fn()
-      .mockResolvedValueOnce(success(chapter()))
-      .mockResolvedValueOnce(failure("chapter.not_found", 404))
-      .mockResolvedValueOnce(failure("system.dependency_unavailable", 503))
-      .mockResolvedValueOnce(success(chapter({ title: "重新确认的章节" })));
-    vi.stubGlobal("fetch", read);
-    const { client } = mount();
-    await screen.findByRole("heading", { name: "流放诏书" });
-    const refresh = () => client.invalidateQueries({ queryKey: qk.chapterRoot(CHAPTER) });
-    if (mode === "分开提交") {
-      await act(refresh);
-      expect(await screen.findByText("找不到该章节")).toBeVisible();
-      await act(refresh);
-    } else {
-      await act(async () => {
-        await refresh();
-        await refresh();
-      });
+  it.each(["分开提交", "连续失败", "中间成功尚未渲染"] as const)(
+    "确认章节不存在之后 503 不得复活旧槽位，%s",
+    async (mode) => {
+      const read = vi
+        .fn()
+        .mockResolvedValueOnce(success(chapter()))
+        .mockResolvedValueOnce(failure("chapter.not_found", 404));
+      if (mode === "中间成功尚未渲染") read.mockResolvedValueOnce(success(chapter({ revision: 2 })));
+      read
+        .mockResolvedValueOnce(failure("system.dependency_unavailable", 503))
+        .mockResolvedValueOnce(success(chapter({ title: "重新确认的章节" })));
+      vi.stubGlobal("fetch", read);
+      const { client } = mount();
+      await screen.findByRole("heading", { name: "流放诏书" });
+      const refresh = () => client.invalidateQueries({ queryKey: qk.chapterRoot(CHAPTER) });
+      if (mode === "分开提交") {
+        await act(refresh);
+        expect(await screen.findByText("找不到该章节")).toBeVisible();
+        await act(refresh);
+      } else {
+        await act(async () => {
+          await refresh();
+          if (mode === "中间成功尚未渲染") await refresh();
+          await refresh();
+        });
+      }
+      expect(await screen.findByText("章节读取失败")).toBeVisible();
+      expect(screen.queryByRole("heading", { name: "流放诏书" })).not.toBeInTheDocument();
+      expect(screen.queryAllByRole("button", { name: /slot/u })).toHaveLength(0);
+      fireEvent.click(screen.getByRole("button", { name: "重新读取" }));
+      expect(await screen.findByRole("heading", { name: "重新确认的章节" })).toBeVisible();
+      expect(screen.getAllByRole("button", { name: /slot/u })).toHaveLength(5);
     }
-    expect(await screen.findByText("章节读取失败")).toBeVisible();
-    expect(screen.queryByRole("heading", { name: "流放诏书" })).not.toBeInTheDocument();
-    expect(screen.queryAllByRole("button", { name: /slot/u })).toHaveLength(0);
-    fireEvent.click(screen.getByRole("button", { name: "重新读取" }));
-    expect(await screen.findByRole("heading", { name: "重新确认的章节" })).toBeVisible();
-    expect(screen.getAllByRole("button", { name: /slot/u })).toHaveLength(5);
-  });
+  );
 
   it("重新挂载已失效的详情不会在新读取成功之前启动旧槽位 effect", async () => {
     const held = deferred<Response>();
@@ -768,7 +790,82 @@ describe("Chapter detail 页面与槽位", () => {
     }
   });
 
-  it("后台重读时连槽位通过 portal 渲染的操作也必须暂停", async () => {
+  it.each([
+    ["成功", 1],
+    ["临时失败", 1],
+    ["临时失败", 2]
+  ] as const)(
+    "连续刷新之间没有渲染时仍保留已接纳的编辑输入，第二次%s，中间版本 %i",
+    async (outcome, intermediate) => {
+      const held = deferred<Response>();
+      const read = vi
+        .fn()
+        .mockResolvedValueOnce(success(chapter()))
+        .mockResolvedValueOnce(success(chapter({ revision: intermediate })))
+        .mockReturnValueOnce(held.promise)
+        .mockResolvedValueOnce(success(chapter({ revision: 3 })));
+      vi.stubGlobal("fetch", read);
+      const accepted = vi.fn();
+      const unmount = vi.fn();
+      function Editor({ chapter: snapshot }: ChapterDetailSlotProps): ReactElement {
+        const [value, setValue] = useState("");
+        useEffect(() => {
+          accepted(snapshot.revision);
+          return () => {
+            unmount();
+          };
+        }, [snapshot]);
+        return createElement("input", {
+          "aria-label": "连续刷新草稿",
+          value,
+          onChange: (event: React.ChangeEvent<HTMLInputElement>) => {
+            setValue(event.target.value);
+          }
+        });
+      }
+      const { client } = mount(PROJECT, appClient(), { editor: Editor });
+      const editor = await screen.findByRole("textbox");
+      fireEvent.change(editor, { target: { value: "未保存输入" } });
+      let refreshing: Promise<void> | undefined;
+      try {
+        await act(async () => {
+          await client.refetchQueries({ queryKey: qk.chapter(CHAPTER, false) });
+          refreshing = client.invalidateQueries({ queryKey: qk.chapterRoot(CHAPTER) });
+        });
+        expect(read).toHaveBeenCalledTimes(3);
+        expect.soft(editor).toBeInTheDocument();
+        expect.soft(editor.closest("section")).toHaveAttribute("inert");
+        expect.soft(accepted.mock.calls).toEqual([[1]]);
+        expect.soft(unmount).not.toHaveBeenCalled();
+        await act(async () => {
+          held.resolve(
+            outcome === "成功"
+              ? success(chapter({ revision: 2 }))
+              : failure("system.dependency_unavailable", 503)
+          );
+          await refreshing;
+        });
+        if (outcome === "临时失败") {
+          await screen.findByText("章节读取失败");
+          expect.soft(editor).toBeInTheDocument();
+          expect.soft(editor).toHaveValue("未保存输入");
+          expect.soft(unmount).not.toHaveBeenCalled();
+          fireEvent.click(screen.getByRole("button", { name: "重新读取" }));
+        }
+        await waitFor(() => {
+          expect(accepted).toHaveBeenLastCalledWith(outcome === "成功" ? 2 : 3);
+        });
+        expect(screen.getByRole("textbox")).toBe(editor);
+        expect(editor).toHaveValue("未保存输入");
+        expect(editor.closest("section")).not.toHaveAttribute("inert");
+      } finally {
+        held.resolve(success(chapter()));
+        await refreshing;
+      }
+    }
+  );
+
+  it("后台重读时已聚焦的 Portal 编辑框不能继续输入、粘贴、拖放或双击", async () => {
     const held = deferred<Response>();
     vi.stubGlobal(
       "fetch",
@@ -776,11 +873,77 @@ describe("Chapter detail 页面与槽位", () => {
     );
     const command = vi.fn();
     function Editor(): ReactElement {
+      const [value, setValue] = useState("已有草稿");
+      return createPortal(
+        createElement("input", {
+          "aria-label": "弹窗正文",
+          value,
+          onInput: (event: React.SyntheticEvent<HTMLInputElement>) => {
+            command("input");
+            setValue(event.currentTarget.value);
+          },
+          onChange: (event: React.ChangeEvent<HTMLInputElement>) => {
+            setValue(event.target.value);
+          },
+          onBlur: () => {
+            command("blur");
+          },
+          onPaste: () => {
+            command("paste");
+          },
+          onDrop: () => {
+            command("drop");
+          },
+          onDoubleClick: () => {
+            command("doubleClick");
+          }
+        }),
+        document.body
+      );
+    }
+    const { client } = mount(PROJECT, appClient(), { editor: Editor });
+    const editor = await screen.findByRole("textbox", { name: "弹窗正文" });
+    editor.focus();
+    expect(editor).toHaveFocus();
+    const refreshing = client.refetchQueries({ queryKey: qk.chapter(CHAPTER, false) });
+    try {
+      await screen.findByText("正在刷新章节信息，操作暂不可用。");
+      expect.soft(editor).toHaveAttribute("inert");
+      fireEvent.input(editor, { target: { value: "不应接纳" } });
+      fireEvent.paste(editor);
+      fireEvent.drop(editor);
+      fireEvent.doubleClick(editor);
+      expect.soft(command).not.toHaveBeenCalled();
+      expect.soft(editor).toHaveValue("已有草稿");
+      expect.soft(editor).not.toHaveFocus();
+    } finally {
+      await act(async () => {
+        held.resolve(success(chapter({ revision: 2 })));
+        await refreshing;
+      });
+    }
+    await waitFor(() => expect(screen.queryByText(/操作暂不可用/u)).not.toBeInTheDocument());
+    expect(screen.getByRole("textbox", { name: "弹窗正文" })).toBe(editor);
+    expect(editor).not.toHaveAttribute("inert");
+    fireEvent.input(editor, { target: { value: "恢复输入" } });
+    expect(editor).toHaveValue("恢复输入");
+    expect(command).toHaveBeenCalledOnce();
+  });
+
+  it("后台重读时连槽位通过 portal 渲染的操作也必须暂停", async () => {
+    const held = deferred<Response>();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce(success(chapter())).mockReturnValueOnce(held.promise)
+    );
+    const command = vi.fn();
+    function Editor({ interactive }: ChapterDetailSlotProps): ReactElement {
       return createPortal(
         createElement(
           "form",
           {
             "aria-label": "编辑弹窗",
+            inert: !interactive,
             onSubmit: (event: React.SyntheticEvent) => {
               event.preventDefault();
               command("submit");
@@ -814,6 +977,7 @@ describe("Chapter detail 页面与槽位", () => {
         refreshing = client.refetchQueries({ queryKey: qk.chapter(CHAPTER, false), exact: true });
       });
       await screen.findByText("正在刷新章节信息，操作暂不可用。");
+      expect(button.closest("form")).toHaveAttribute("inert");
       fireEvent.pointerDown(button);
       fireEvent.keyDown(button, { key: "Enter" });
       fireEvent.click(button);
@@ -827,6 +991,7 @@ describe("Chapter detail 页面与槽位", () => {
         expect(screen.queryByText("正在刷新章节信息，操作暂不可用。")).not.toBeInTheDocument();
       });
       fireEvent.click(button);
+      expect(button.closest("form")).not.toHaveAttribute("inert");
       expect(command).toHaveBeenCalledOnce();
     } finally {
       held.resolve(success(chapter()));
@@ -1000,6 +1165,7 @@ describe("Chapter detail 页面与槽位", () => {
     ["BACKLOG", null, "待创作", "非生成态"],
     ["DRAFTING", "streaming", "生成草稿", "正在生成"],
     ["DRAFTING", "paused", "生成草稿", "生成已暂停"],
+    ["DRAFTING", "done", "生成草稿", "生成完成"],
     ["REVIEWING", null, "审核中", "非生成态"],
     ["REVIEWING", "done", "审核中", "生成完成"],
     ["USER_REVIEW", null, "待作者审核", "非生成态"],
@@ -1077,6 +1243,8 @@ describe("Chapter detail 页面与槽位", () => {
     { ...chapter(), status: "FUTURE" },
     { ...chapter(), draft_substate: "future" },
     { ...chapter(), draft_substate: "streaming" },
+    { ...chapter(), status: "DRAFTING", draft_substate: null },
+    { ...chapter(), git_ref: "" },
     { ...chapter(), status: "APPROVED", draft_substate: "paused" },
     { ...chapter(), status: "REVIEWING" }
   ])("错误项目、身份、状态或审核摘要均关闭槽位 %#", async (resource) => {

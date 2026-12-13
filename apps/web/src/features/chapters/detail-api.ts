@@ -65,8 +65,7 @@ export function validateChapterDetail(
     (chapter.latest_review !== undefined &&
       chapter.latest_review.chapter_id.toLowerCase() !== parsedRequest.data.chapter_id) ||
     (parsedRequest.data.include_content === "false" && chapter.content_markdown !== undefined) ||
-    (parsedRequest.data.include_content === "true" &&
-      (chapter.content_markdown === undefined || chapter.git_ref === null))
+    (parsedRequest.data.include_content === "true" && chapter.content_markdown === undefined)
   )
     throw new ChapterDetailContractError("章节详情身份、审核归属或正文模式不一致");
   return freezeSnapshot(chapter);

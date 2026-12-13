@@ -16,6 +16,7 @@ import {
   type UseQueryOptions
 } from "@tanstack/react-query";
 
+import { trackChapterProjectRead } from "./chapter-project.ts";
 import { isTemporaryApiReadFailure } from "./client.ts";
 import {
   canonicalizeRuleListFilters,
@@ -124,6 +125,7 @@ async function readCursorPage<TPage extends CursorPage>(
     const generation = query && queryInvalidationGeneration(client, query);
     if (query === undefined || generation === undefined)
       throw new CursorReadAuthorityError("列表读取缺少可验证的查询身份");
+    trackChapterProjectRead(client, query, generation, () => hasVerifiedCursorPages(client, query));
     // 仅首个请求已有 cursor 时才是续页。整链重读的后续页共用本轮的 signal。
     const prefix = pageParam === null ? undefined : cursorCommits.get(query);
     if (pageParam !== null && !prefix) throw new CursorReadAuthorityError("列表缺少已验证的首页");

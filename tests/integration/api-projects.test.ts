@@ -1808,14 +1808,16 @@ describe("A.08 业务路由", () => {
     expect(await res.json()).toMatchObject({ error_code: "request.validation_failed" });
   });
 
-  it("GET /chapters/{id}/diff base 非法 git ref → 400（service 不被调）", async () => {
-    const app = buildApp();
-    const res = await app.request(`/api/v1/chapters/${CHAPTER_ID}/diff?base=xx&head=${SHA}`, {
-      headers: readHeaders
-    });
-    expect(res.status).toBe(400);
-    expect(await res.json()).toMatchObject({ error_code: "request.validation_failed" });
-  });
+  it.each([`diff?base=xx&head=${SHA}`, `diff?base=abcdefg&head=${SHA}`, "versions/abcdefg"])(
+    "GET /chapters/{id}/%s 非法 git ref → 400（service 不被调）",
+    async (path) => {
+      const res = await buildApp().request(`/api/v1/chapters/${CHAPTER_ID}/${path}`, {
+        headers: readHeaders
+      });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ error_code: "request.validation_failed" });
+    }
+  );
 
   // ── Rules 垂直切片 HTTP 边界 ────────────────────────────────────────────
   it("POST /projects/{id}/rules 首次 → 201，缺省 JSON 字段映射为空对象", async () => {

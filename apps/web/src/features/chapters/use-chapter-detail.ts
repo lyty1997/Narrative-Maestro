@@ -36,11 +36,14 @@ interface ChapterReadProof {
   readonly query: object;
   readonly generation: number;
   readonly chapter: Readonly<ChapterResource>;
+}
+interface CommittedChapterRead extends ChapterReadProof {
+  readonly continuity: symbol;
   temporaryFailureGeneration?: number;
 }
 // 每个 GET 只能提交一次。所有观察者共享当前 Query 的最后一次提交。
 const pendingReads = new WeakMap<object, ChapterReadProof>();
-const committedReads = new WeakMap<object, ChapterReadProof>();
+const committedReads = new WeakMap<object, CommittedChapterRead>();
 export type ChapterDetailQueryResult = Pick<
   RawQuery,
   "error" | "status" | "fetchStatus" | "isPending" | "isError" | "isSuccess" | "isFetching"
@@ -101,7 +104,14 @@ export function useChapterDetail(
         )
           throw new ChapterDetailContractError("章节提交缓存时已失效，请重新读取");
         pendingReads.delete(proof.chapter);
-        committedReads.set(query, proof);
+        // 同一 Query 连续成功时，后一次读取可以先于 React 接纳前一次结果。
+        // 仅延续挂载资格，不把新响应提前交给编辑器。确定失败已删除上一份证明。
+        const previous = committedReads.get(query);
+        const continuity =
+          previous?.chapter.project_id.toLowerCase() === proof.chapter.project_id.toLowerCase()
+            ? previous.continuity
+            : Symbol();
+        committedReads.set(query, { ...proof, continuity });
         return next;
       }
     };
@@ -157,7 +167,7 @@ export function useChapterDetail(
           error: new ChapterProjectMismatchError("章节不属于当前项目")
         };
       // 校验后的快照只随原始数据或身份变化；单纯代次变化不能重置下游 effect。
-      return { chapter, error: null };
+      return { chapter, error: null, continuity: proof.continuity };
     } catch (error: unknown) {
       return {
         chapter: null,
@@ -181,15 +191,16 @@ export function useChapterDetail(
   const isSuccess = !isPending && error === null && projection.chapter !== null;
   // 只保留本视图已提交过的槽位。新挂载不能用旧缓存启动 effect，确定失败、身份切换、
   // 缓存移除或不伴随重读的失效都会结束保留期。
-  const [accepted, setAccepted] = useState<ChapterReadProof | undefined>();
+  const [accepted, setAccepted] = useState<{ chapter: Readonly<ChapterResource>; continuity: symbol }>();
   const retainedChapter =
     !retired &&
     proof !== undefined &&
-    proof === accepted &&
+    projection.chapter !== null &&
+    accepted?.continuity === proof.continuity &&
     (waiting || (isTemporaryApiReadFailure(query.error) && proof.temporaryFailureGeneration === generation))
-      ? projection.chapter
+      ? accepted.chapter
       : null;
-  const nextAccepted = isSuccess || retainedChapter !== null ? proof : undefined;
+  const nextAccepted = isSuccess ? projection : retainedChapter ? accepted : undefined;
   useLayoutEffect(() => {
     setAccepted(nextAccepted);
   }, [nextAccepted]);

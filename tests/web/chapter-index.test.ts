@@ -13,6 +13,7 @@ import { createElement, StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { disposeDefaultAuthEpochCoordinator } from "../../apps/web/src/api/browser-auth-epoch-platform.ts";
+import { qk } from "../../apps/web/src/api/query-keys.ts";
 import { createAppQueryClient } from "../../apps/web/src/api/query-policy.ts";
 import {
   createSessionQueryClientOwner,
@@ -20,6 +21,7 @@ import {
 } from "../../apps/web/src/api/session-query-client.ts";
 import { ChapterIndex } from "../../apps/web/src/features/chapters/chapter-index.tsx";
 import { acquireChapterCreateOwner } from "../../apps/web/src/features/chapters/create-controller.ts";
+import { readFreshRuleChapter } from "../../apps/web/src/features/rules/use-rule-list.ts";
 import { WorkspaceProjectProvider } from "../../apps/web/src/features/workspace/project-context.tsx";
 import { chapterDetailPath } from "../../apps/web/src/features/workspace/routes.ts";
 
@@ -318,6 +320,242 @@ describe("Chapter Index", () => {
     }
   );
 
+  it("同批提交项目 404、503 后不能开放创建，只有新列表 GET 可以解除", async () => {
+    const api = backend([chapter(1)]);
+    const fetchMock = vi.fn(api.fetchMock);
+    vi.stubGlobal("fetch", fetchMock);
+    const { client } = mount();
+    await screen.findByRole("link", { name: /进入第 1 章/u });
+    const queryKey = qk.chapters(PROJECT);
+    const cached = client.getQueryData(queryKey);
+    fetchMock
+      .mockResolvedValueOnce(failure("project.not_found", 404))
+      .mockResolvedValueOnce(failure("system.dependency_unavailable", 503));
+    await act(async () => {
+      await client.refetchQueries({ queryKey });
+      await client.refetchQueries({ queryKey });
+    });
+    expect(client.getQueryState(queryKey)?.error).toMatchObject({ httpStatus: 503 });
+    expect(screen.queryByRole("form")).not.toBeInTheDocument();
+    expect(screen.getByText("找不到该项目")).toBeVisible();
+    act(() => {
+      client.setQueryData(queryKey, cached);
+    });
+    expect(screen.queryByRole("form")).not.toBeInTheDocument();
+    await act(() => client.refetchQueries({ queryKey }));
+    expect(await screen.findByRole("form", { name: "创建章节" })).toBeVisible();
+    expect(screen.getByRole("link", { name: /进入第 1 章/u })).toBeVisible();
+  });
+
+  it.each(["留在原页", "重新进入"] as const)(
+    "规则 404 后%s，更新的章节列表确认项目恢复，原章号可以重新读取",
+    async (mode) => {
+      const api = backend([chapter(1)]);
+      let ruleReads = 0;
+      vi.stubGlobal("fetch", (input: string, init?: RequestInit) => {
+        if (input.includes("/rules?") && ++ruleReads === 1)
+          return Promise.resolve(failure("project.not_found", 404));
+        return api.fetchMock(input, init);
+      });
+      const { client, view } = mount();
+      await screen.findByRole("link", { name: /进入第 1 章/u });
+      fillForm();
+      await screen.findByText("找不到该项目");
+      if (mode === "留在原页") {
+        await act(() => client.refetchQueries({ queryKey: qk.chapters(PROJECT) }));
+      } else {
+        view.unmount();
+        mount(PROJECT, client);
+      }
+      await screen.findByRole("link", { name: /进入第 1 章/u });
+      fireEvent.change(screen.getByLabelText("章节号"), { target: { value: "2" } });
+      expect(await screen.findByText("本章暂无规则。")).toBeVisible();
+      expect(ruleReads).toBe(2);
+      expect(screen.queryByText("找不到该项目")).not.toBeInTheDocument();
+      expect(screen.getByRole("form", { name: "创建章节" })).toBeVisible();
+    }
+  );
+
+  it.each(["创建", "成功后刷新"] as const)(
+    "%s 的项目 404 由同页新列表解除，恢复后不重复创建或导航",
+    async (source) => {
+      const api = backend([chapter(1)]);
+      if (source === "创建") api.setMode("project.not_found");
+      let recovered = false;
+      vi.stubGlobal("fetch", (input: string, init?: RequestInit) => {
+        if (!recovered && source === "成功后刷新" && api.writes.length > 0 && input.includes("/chapters?"))
+          return Promise.resolve(failure("project.not_found", 404));
+        return api.fetchMock(input, init);
+      });
+      const { client } = mount();
+      await screen.findByRole("link", { name: /进入第 1 章/u });
+      fireEvent.click(fillForm().getByRole("button", { name: "创建章节" }));
+      await screen.findByText("找不到该项目");
+      recovered = true;
+      await act(() => client.refetchQueries({ queryKey: qk.chapters(PROJECT) }));
+      expect(await screen.findByRole("form", { name: "创建章节" })).toBeVisible();
+      expect(api.writes).toHaveLength(1);
+      expect(push).not.toHaveBeenCalled();
+    }
+  );
+
+  it("规则 404 之前已启动的列表刷新即使迟到成功也不能恢复项目", async () => {
+    const api = backend([chapter(1)]);
+    const stale = deferred<Response>();
+    let block = true;
+    vi.stubGlobal("fetch", (input: string, init?: RequestInit) => {
+      if (input.includes("/rules?")) return Promise.resolve(failure("project.not_found", 404));
+      if (block && input.includes("/chapters?") && api.reads.length > 0) return stale.promise;
+      return api.fetchMock(input, init);
+    });
+    const { client } = mount();
+    await screen.findByRole("link", { name: /进入第 1 章/u });
+    const queryKey = qk.chapters(PROJECT);
+    const request = client.refetchQueries({ queryKey });
+    try {
+      fillForm();
+      await screen.findByText("找不到该项目");
+    } finally {
+      await act(async () => {
+        block = false;
+        stale.resolve(success([], { cursor: null, next_cursor: null, limit: 50, has_more: false }));
+        await request;
+      });
+    }
+    expect(screen.queryByRole("form")).not.toBeInTheDocument();
+    await act(() => client.refetchQueries({ queryKey }));
+    expect(await screen.findByRole("form", { name: "创建章节" })).toBeVisible();
+    fireEvent.change(screen.getByLabelText("章节号"), { target: { value: "2" } });
+    expect(await screen.findByText("找不到该项目")).toBeVisible();
+  });
+
+  it("已失效的并行规则读取在列表恢复后才返回项目 404，不能再次关闭创建", async () => {
+    const api = backend([chapter(1)]);
+    const stale = deferred<Response>();
+    const started = deferred<undefined>();
+    let missing = false;
+    vi.stubGlobal("fetch", (input: string, init?: RequestInit) => {
+      if (input.includes("/rules?")) {
+        started.resolve(undefined);
+        return stale.promise;
+      }
+      if (missing && input.includes("/chapters?")) return Promise.resolve(failure("project.not_found", 404));
+      return api.fetchMock(input, init);
+    });
+    const { client } = mount();
+    await screen.findByRole("link", { name: /进入第 1 章/u });
+    const rules = readFreshRuleChapter(
+      client,
+      { projectId: PROJECT, chapterNumber: 2, volumeId: null },
+      new AbortController().signal
+    );
+    const refresh = () => client.refetchQueries({ queryKey: qk.chapters(PROJECT) });
+    try {
+      await started.promise;
+      missing = true;
+      await act(refresh);
+      expect(await screen.findByText("找不到该项目")).toBeVisible();
+      missing = false;
+      await act(refresh);
+      expect(await screen.findByRole("form", { name: "创建章节" })).toBeVisible();
+    } finally {
+      await act(async () => {
+        stale.resolve(failure("project.not_found", 404));
+        await expect(rules).rejects.toThrow();
+      });
+    }
+    expect(screen.queryByText("找不到该项目")).not.toBeInTheDocument();
+    expect(screen.getByRole("form", { name: "创建章节" })).toBeVisible();
+  });
+
+  it("规则错误展示映射原因与脱敏编号，临时错误仍可不选规则创建", async () => {
+    const api = backend();
+    vi.stubGlobal("fetch", (input: string, init?: RequestInit) =>
+      input.includes("/rules?")
+        ? Promise.resolve(failure("system.dependency_unavailable", 503))
+        : api.fetchMock(input, init)
+    );
+    mount();
+    await screen.findByText("从第一章开始");
+    const form = fillForm();
+    const error = await form.findByRole("alert");
+    expect(error).toHaveTextContent("依赖服务暂时不可用，请稍后再试。");
+    expect(error).toHaveTextContent("仍可不选规则创建");
+    expect(error).toHaveTextContent("018f0000…0b05");
+    expect(error).toHaveTextContent("018f0000…0b06");
+    expect(error).not.toHaveTextContent(REQUEST);
+    expect(error).not.toHaveTextContent(TRACE);
+    fireEvent.click(form.getByRole("button", { name: "创建章节" }));
+    await waitFor(() => {
+      expect(push).toHaveBeenCalledTimes(1);
+    });
+    expect(api.writes).toHaveLength(1);
+  });
+
+  it("章节条目被移除后，规则 404 仍要关闭创建并等待新列表", async () => {
+    const api = backend([chapter(1)]);
+    vi.stubGlobal("fetch", (input: string, init?: RequestInit) =>
+      input.includes("/rules?")
+        ? Promise.resolve(failure("project.not_found", 404))
+        : api.fetchMock(input, init)
+    );
+    const { client } = mount();
+    await screen.findByRole("link", { name: /进入第 1 章/u });
+    act(() => {
+      client.removeQueries({ queryKey: qk.chapters(PROJECT) });
+    });
+    await screen.findByText("章节加载失败");
+    fireEvent.change(screen.getByLabelText("章节号"), { target: { value: "2" } });
+    expect(await screen.findByText("找不到该项目")).toBeVisible();
+    expect(screen.queryByRole("form")).not.toBeInTheDocument();
+  });
+
+  it.each(["规则", "列表"] as const)(
+    "等待 CSRF 时%s已提交项目 404，在 React 提交前也不得发送无规则创建",
+    async (source) => {
+      const api = backend([chapter(1)]);
+      const csrf = deferred<Response>();
+      const rules = deferred<Response>();
+      const preparing = deferred<undefined>();
+      vi.stubGlobal("fetch", (input: string, init?: RequestInit) => {
+        if (input === "/api/auth/csrf") {
+          preparing.resolve(undefined);
+          return csrf.promise;
+        }
+        if (input.includes("/rules?")) return rules.promise;
+        if (input.includes("/chapters?") && api.reads.length > 0)
+          return Promise.resolve(failure("project.not_found", 404));
+        return api.fetchMock(input, init);
+      });
+      const { client } = mount();
+      await screen.findByRole("link", { name: /进入第 1 章/u });
+      // 另一视图仍持有控制器，排除卸载碰巧中止发送。
+      const { controller, release } = acquireChapterCreateOwner(PROJECT, client);
+      try {
+        fireEvent.click(fillForm().getByRole("button", { name: "创建章节" }));
+        await preparing.promise;
+        const submission = controller.submit();
+        const queryKey = source === "规则" ? qk.rules(PROJECT, { chapter_number: 2 }) : qk.chapters(PROJECT);
+        await act(async () => {
+          const committed = client.refetchQueries({ queryKey, exact: true });
+          if (source === "规则") rules.resolve(failure("project.not_found", 404));
+          await committed;
+          expect(client.getQueryState(queryKey)?.error).toMatchObject({ httpStatus: 404 });
+          csrf.resolve(success({ csrf_token: "late" }));
+          await submission;
+        });
+        expect(api.writes).toHaveLength(0);
+        expect(controller.getSnapshot().kind).toBe("editing");
+        expect(await screen.findByText("找不到该项目")).toBeVisible();
+        expect(push).not.toHaveBeenCalled();
+      } finally {
+        csrf.resolve(success({ csrf_token: "late" }));
+        rules.resolve(success([], { cursor: null, next_cursor: null, limit: 20, has_more: false }));
+        release();
+      }
+    }
+  );
+
   it("等待 CSRF 时规则读取确认项目已删除，停止尚未发送的无规则创建", async () => {
     const api = backend([chapter(1)]);
     const csrf = deferred<Response>();
@@ -401,7 +639,7 @@ describe("Chapter Index", () => {
       ...chapter(1),
       status: "DRAFTING",
       draft_substate: "paused",
-      git_ref: "abc",
+      git_ref: "abcdef0",
       has_unpublished_draft: true,
       draft_updated_at: "2026-08-02T00:00:00.000Z"
     };

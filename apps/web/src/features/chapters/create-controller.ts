@@ -7,6 +7,7 @@
 import { createUuidV7, UuidSchema, type ChapterResource, type RuleResource } from "@narrative-maestro/shared";
 import type { QueryClient } from "@tanstack/react-query";
 
+import { chapterProjectMissing, reportMissingChapterProject } from "../../api/chapter-project.ts";
 import { ApiError, type OperationIdentity } from "../../api/client.ts";
 import { missingProjectError, type KnownApiErrorPresentation } from "../../api/errors.ts";
 import { createIdempotencyKey, type IdempotencyKey } from "../../api/idempotency.ts";
@@ -255,6 +256,9 @@ export function createChapterCreateController(
       active === attempt && !retired && !isRetiredSessionQueryClient(client) && !abort.signal.aborted;
     const assertActive = (): void => {
       if (!valid()) throw new DOMException("章节创建已停止等待", "AbortError");
+      // 规则可以不选，但项目必须仍可访问。CSRF 完成到真正发送之间不能等 React 卸载。
+      const missing = chapterProjectMissing(client, projectId);
+      if (missing) throw new ChapterCreateAuthorityError(missing.message);
       // 首次发送前反复读取当前 selector；unknown replay 必须保留原断言，不能替换为新规则。
       if (!wasPending && operation.body.rule_id !== null) {
         const current = chapterCreateBodyFromForm(form, projectId, readRules);
@@ -286,6 +290,7 @@ export function createChapterCreateController(
     };
     const settleFailure = async (error: ApiError): Promise<undefined> => {
       attempt.failure = error;
+      if (error.errorCode === "project.not_found") reportMissingChapterProject(client, projectId, error);
       publish({ kind: "submitting", form, operation, refreshing: true });
       const refreshError =
         error.errorCode === "chapter.number_conflict"
@@ -379,7 +384,12 @@ export function createChapterCreateController(
     getSnapshot: () => state,
     getHandoff() {
       // 路由资源已不可访问，已结算的旧操作不能在下次权威读成功后再触发 404 或导航。
-      if (chapterCreateMissingProject(state)) return undefined;
+      if (
+        chapterCreateMissingProject(state) ||
+        (chapterProjectMissing(client, projectId) &&
+          (state.kind === "succeeded" || active?.confirmed || active?.failure))
+      )
+        return undefined;
       if (state.kind === "editing" && state.baseline !== null) return state;
       if (state.kind === "settlement_pending" || state.kind === "succeeded") return state;
       if (state.kind !== "submitting") return undefined;

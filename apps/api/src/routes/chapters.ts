@@ -14,7 +14,6 @@
  * DomainError（not_found / *_conflict / gitea.unavailable / gitea.version_not_found）由全局 onError 翻译（沿用「子 app 抛错父中间件 catch 不到」修法）。
  */
 import { Hono } from "hono";
-import type { Context } from "hono";
 
 import type {
   GenerateChapterCommand,
@@ -32,6 +31,7 @@ import {
   ChapterPublishWireSchema,
   ChapterRevertWireSchema,
   DraftPatchRequestSchema,
+  GitRefSchema,
   ReviewCreateRequestSchema,
   ReviewDecisionCreateRequestSchema
 } from "@narrative-maestro/shared";
@@ -58,9 +58,6 @@ import type { AppEnv } from "../types.ts";
 // 版本列表每页上限（契约 m1-api-contract §7.5：默认 20、最大 50），覆盖 parsePageQuery 缺省的 100。
 const VERSIONS_MAX_LIMIT = 50;
 
-// 版本 sha / diff base·head 的轻量校验（git ref：7-64 位字母数字，对齐 shared GitRefSchema 长度口径）。
-// 格式不合法 → request.validation_failed(400)，避免把空串 / 垃圾透传给 Gitea 拿到错位的 503。
-const GIT_REF_RE = /^[A-Za-z0-9]{7,64}$/;
 const HTTP_QVALUE_RE = /^(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/;
 
 interface ChapterRouteDeps extends BusinessRouteDeps {
@@ -91,14 +88,15 @@ function acceptsWriterSse(accept: string | undefined): boolean {
   });
 }
 
-function requireGitRef(c: Context<AppEnv>, value: string | undefined, field: string): string {
-  if (value === undefined || !GIT_REF_RE.test(value)) {
+function requireGitRef(value: string | undefined, field: string): string {
+  const parsed = GitRefSchema.safeParse(value);
+  if (!parsed.success) {
     throw new AppError("request.validation_failed", {
       params: { field },
-      logMessage: `版本 ref 参数 ${field} 非法 git ref：${value ?? "<undefined>"}`
+      logMessage: `版本 ref 参数 ${field} 非法`
     });
   }
-  return value;
+  return parsed.data;
 }
 
 export function createChapterRoutes(deps: Readonly<ChapterRouteDeps>): Hono<AppEnv> {
@@ -338,11 +336,11 @@ export function createChapterRoutes(deps: Readonly<ChapterRouteDeps>): Hono<AppE
   });
 
   // GET /api/v1/chapters/{chapterId}/versions/{sha}：读指定版本正文（ChapterVersionContentResource）。
-  // sha 非已登记版本 / Gitea 取不到正文 → gitea.version_not_found(404)。sha 由 service findByGitRef 兜底，无需路由校验。
+  // 格式错误在路由返回 400。合法但未登记的版本或缺失的正文由 service 返回 gitea.version_not_found。
   routes.get("/:chapterId/versions/:sha", async (c) => {
     const ctx = c.get("tenantContext");
     const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found", "chapter_id");
-    const sha = c.req.param("sha"); // 路由已匹配，必有值
+    const sha = requireGitRef(c.req.param("sha"), "sha");
     const content = await deps.chapterService.getVersion(ctx, chapterId, sha);
     return ok(c, chapterVersionContentToResource(content));
   });
@@ -352,8 +350,8 @@ export function createChapterRoutes(deps: Readonly<ChapterRouteDeps>): Hono<AppE
   routes.get("/:chapterId/diff", async (c) => {
     const ctx = c.get("tenantContext");
     const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found", "chapter_id");
-    const baseSha = requireGitRef(c, c.req.query("base"), "base");
-    const headSha = requireGitRef(c, c.req.query("head"), "head");
+    const baseSha = requireGitRef(c.req.query("base"), "base");
+    const headSha = requireGitRef(c.req.query("head"), "head");
     const diff = await deps.chapterService.diffVersions(ctx, chapterId, baseSha, headSha);
     return ok(c, chapterVersionDiffToResource(diff));
   });

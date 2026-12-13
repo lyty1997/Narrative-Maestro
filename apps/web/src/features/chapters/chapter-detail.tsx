@@ -26,6 +26,8 @@ export interface ChapterDetailSlotProps {
   readonly projectId: string;
   // 槽位保留期间这是最近一次校验快照；feature 命令仍须以当前权威读取校验准入。
   readonly chapter: Readonly<ChapterResource>;
+  // Portal 的实际容器需同步 inert，编辑器和非 DOM 命令也依此暂停交互。
+  readonly interactive: boolean;
 }
 
 export type ChapterDetailSlots = Readonly<
@@ -44,6 +46,80 @@ const SLOT_LABELS = [
   ["versions", "章节版本"],
   ["editor", "作者编辑"]
 ] as const satisfies readonly (readonly [keyof ChapterDetailSlots, string])[];
+
+/** Portal 在槽位 DOM 外，焦点事件仍沿 React 树抵达槽位。只冻结本视图拥有的焦点，不影响外部控件。 */
+function useSlotInteractionGuard(retained: boolean): React.HTMLAttributes<HTMLElement> {
+  const focused = React.useRef<HTMLElement | null>(null);
+  const frozenInput = React.useRef<{ target: HTMLInputElement | HTMLTextAreaElement; value: string } | null>(
+    null
+  );
+  React.useLayoutEffect(() => {
+    const target = focused.current;
+    if (!retained || !target) return;
+    if (target.ownerDocument.activeElement !== target) return;
+    // 输入法可能在失焦时提交最后一次编辑，input 到达时 DOM 的值已经改变。
+    if (
+      target instanceof HTMLTextAreaElement ||
+      (target instanceof HTMLInputElement && target.type !== "file")
+    )
+      frozenInput.current = { target, value: target.value };
+    const wasInert = target.hasAttribute("inert");
+    if (!wasInert) target.setAttribute("inert", "");
+    target.blur();
+    focused.current = null;
+    return () => {
+      frozenInput.current = null;
+      if (!wasInert) target.removeAttribute("inert");
+    };
+  }, [retained]);
+  const block = (event: React.SyntheticEvent): void => {
+    event.preventDefault();
+    event.stopPropagation();
+  };
+  if (!retained)
+    return {
+      onFocusCapture: (event) => {
+        focused.current =
+          event.target instanceof HTMLElement && !event.currentTarget.contains(event.target)
+            ? event.target
+            : null;
+      },
+      onBlurCapture: () => {
+        focused.current = null;
+      }
+    };
+  const blockInput = (event: React.SyntheticEvent): void => {
+    block(event);
+    const input = frozenInput.current;
+    if (input?.target === event.target && input.target.value !== input.value)
+      input.target.value = input.value;
+  };
+  return {
+    inert: true,
+    // 暂停导致的失焦不能触发编辑器的自动保存。
+    onBlurCapture: block,
+    onFocusCapture: (event) => {
+      block(event);
+      if (event.target instanceof HTMLElement) event.target.blur();
+    },
+    onClickCapture: block,
+    onDoubleClickCapture: block,
+    onSubmitCapture: block,
+    onKeyDownCapture: block,
+    onKeyUpCapture: block,
+    onPointerDownCapture: block,
+    onPointerUpCapture: block,
+    onMouseDownCapture: block,
+    onMouseUpCapture: block,
+    onBeforeInputCapture: block,
+    onInputCapture: blockInput,
+    onChangeCapture: blockInput,
+    onCutCapture: block,
+    onPasteCapture: block,
+    onDragOverCapture: block,
+    onDropCapture: block
+  };
+}
 
 function ChapterReadFailure({
   error,
@@ -79,6 +155,7 @@ function ProjectChapterDetail({
   // 基座只读取元数据；下游正文消费者必须另行使用 includeContent=true。
   const query = useChapterDetail(projectId, chapterId, false);
   const chapter = query.chapter ?? query.retainedChapter;
+  const interaction = useSlotInteractionGuard(query.retainedChapter !== null);
   if (query.isPending && chapter === null)
     return (
       <AppState
@@ -130,12 +207,6 @@ function ProjectChapterDetail({
   }
   const status = presentChapterStatus(chapter.status);
   const draft = presentDraftStatus(chapter.draft_substate);
-  // portal 的 DOM 位于 inert 区域外，但 React 事件仍沿槽位组件树传播。
-  const withholdRetainedAction = (event: React.SyntheticEvent): void => {
-    if (query.retainedChapter === null) return;
-    event.preventDefault();
-    event.stopPropagation();
-  };
   return (
     <article
       className={styles["detail"]}
@@ -200,22 +271,8 @@ function ProjectChapterDetail({
       {SLOT_LABELS.map(([name, label]) => {
         const Slot = slots?.[name];
         return Slot === undefined ? null : (
-          <section
-            className={styles["slot"]}
-            aria-label={label}
-            inert={query.retainedChapter !== null}
-            onClickCapture={withholdRetainedAction}
-            onSubmitCapture={withholdRetainedAction}
-            onKeyDownCapture={withholdRetainedAction}
-            onKeyUpCapture={withholdRetainedAction}
-            onPointerDownCapture={withholdRetainedAction}
-            onPointerUpCapture={withholdRetainedAction}
-            onMouseDownCapture={withholdRetainedAction}
-            onMouseUpCapture={withholdRetainedAction}
-            onChangeCapture={withholdRetainedAction}
-            key={name}
-          >
-            <Slot projectId={projectId} chapter={chapter} />
+          <section className={styles["slot"]} aria-label={label} {...interaction} key={name}>
+            <Slot projectId={projectId} chapter={chapter} interactive={query.chapter !== null} />
           </section>
         );
       })}

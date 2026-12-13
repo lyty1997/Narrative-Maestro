@@ -13,7 +13,7 @@ import { createElement, type ReactElement, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { disposeDefaultAuthEpochCoordinator } from "../../apps/web/src/api/browser-auth-epoch-platform.ts";
-import { ApiError } from "../../apps/web/src/api/client.ts";
+import { ApiClientContractError, ApiError } from "../../apps/web/src/api/client.ts";
 import { parseIdempotencyKey } from "../../apps/web/src/api/idempotency.ts";
 import { qk } from "../../apps/web/src/api/query-keys.ts";
 import { createAppQueryClient } from "../../apps/web/src/api/query-policy.ts";
@@ -200,6 +200,7 @@ describe("Chapter create typed API", () => {
     { ...chapter(), volume_id: VOLUME2 },
     { ...chapter(), revision: 2 },
     { ...chapter(), status: "APPROVED" as const },
+    { ...chapter(), git_ref: "abc1234", content_markdown: "已经发布的正文" },
     { ...chapter(), content_markdown: "不应出现在创建响应" }
   ])("不接受与冻结请求不符的成功响应", async (response) => {
     vi.stubGlobal(
@@ -213,7 +214,11 @@ describe("Chapter create typed API", () => {
     const body = chapterCreateBodyFromForm({ ...form(), rule_id: RULE }, PROJECT, () => [rule()]).body;
     await expect(
       submitChapterCreate(PROJECT, body, { idempotencyKey: KEY, traceId: TRACE }, () => undefined)
-    ).rejects.toBeInstanceOf(ChapterCreateResponseError);
+    ).rejects.toBeInstanceOf(
+      "content_markdown" in response && response.git_ref === null
+        ? ApiClientContractError
+        : ChapterCreateResponseError
+    );
   });
 });
 
@@ -685,6 +690,37 @@ describe("Chapter create controller", () => {
 });
 
 describe("Chapter create form", () => {
+  it("独立挂载时也展示本次规则读取确认的项目缺失并关闭创建", async () => {
+    vi.stubGlobal("fetch", () =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            error_code: "project.not_found",
+            params: {},
+            request_id: REQUEST,
+            trace_id: TRACE
+          }),
+          { status: 404, headers: { "content-type": "application/json" } }
+        )
+      )
+    );
+    const client = appClient();
+    const controller = owner(client);
+    controller.setForm(form());
+    const view = render(
+      createElement(QueryClientProvider, { client }, createElement(ChapterCreateFormView, { controller }))
+    );
+    try {
+      const error = await screen.findByRole("alert");
+      expect(error).toHaveTextContent("项目不存在或已不可访问。");
+      expect(error).toHaveTextContent("018f0000…0a08");
+      expect(error).toHaveTextContent("018f0000…0a07");
+      expect(screen.queryByRole("form")).not.toBeInTheDocument();
+    } finally {
+      view.unmount();
+    }
+  });
+
   it("非法章节号和空白标题显示可操作的校验信息且不提交", async () => {
     vi.stubGlobal(
       "fetch",
