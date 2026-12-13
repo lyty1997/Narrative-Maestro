@@ -6909,3 +6909,7 @@ Chrome 使用临时受控页面、模拟 API 与测试编辑槽，在 1440×900 
 ### 2026-12-13 | #244 修复 CI 开发进程探针错过退出事件
 
 [首次 dev CI](https://github.com/lyty1997/Narrative-Maestro/actions/runs/49112271033/job/151074562344) 仅 suspend_worker_kill 失败。Web 替身看到组信号后才监听子进程退出，先退出时漏收事件，导致清理等待超时。依据 [Node 子进程状态](https://nodejs.org/api/child_process.html#subprocesssignalcode) 与 [事件分发顺序](https://nodejs.org/api/events.html#asynchronous-vs-synchronous)，改为启动时监听，收到关闭信号才等待清理完成。新增固定子进程先退出的黑盒反例，旧替身重现缺少 WEB_CLEANED。保留 2.5 秒强退阈值并检查服务信号、清理标记和进程组回收。未改动开发服务。两种时序各跑 3 次通过，完整开发进程套件 36 项通过。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 2477 项通过，1 项真实模型调用跳过。Web 生产构建通过。
+
+### 2026-12-13 | #248 自动审核状态的只读投影
+
+用现有 [Zod 判别联合](https://zod.dev/api#discriminated-unions) 解析章节和审核摘要，按 [TypeScript 穷尽分支](https://www.typescriptlang.org/docs/handbook/2/narrowing.html#exhaustiveness-checking) 输出三种来源及各阶段所需字段。错误参数与返回对象独立冻结，所有状态关闭人工审核入口。早期 Issue 未列出已有的 `legacy_unresolved`，依据前端 §10.6、API §8.4 和 AutoReview §7.3 保留无请求、无任务的独立历史状态。测试覆盖字段缺失、额外字段、未知枚举、外层状态和路由归属。去掉路由校验后，跨项目、跨章节两项错误通过了投影，测试均转红，恢复后通过。定向回归 236 项通过。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过 2535 项，1 项真实模型调用跳过。Web 生产构建通过。
