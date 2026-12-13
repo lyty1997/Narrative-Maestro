@@ -40,6 +40,35 @@ export function writerChapter(changes: Partial<ChapterResource> = {}): ChapterRe
   };
 }
 
+export function writerReviewing(changes: Partial<ChapterResource> = {}): ChapterResource {
+  return writerChapter({
+    status: "REVIEWING",
+    revision: 5,
+    git_ref: SHA,
+    auto_review: { status: "queued", source: "writer_generated", request_id: OTHER },
+    ...changes
+  });
+}
+
+export function writerReviewed(changes: Partial<ChapterResource> = {}): ChapterResource {
+  return writerChapter({
+    status: "USER_REVIEW",
+    revision: 6,
+    git_ref: SHA,
+    latest_review: {
+      id: EVENT,
+      chapter_id: CHAPTER,
+      reviewed_chapter_revision: 5,
+      reviewed_git_ref: SHA,
+      round: "textual",
+      conclusion: "pass",
+      issues: [],
+      created_at: "2026-09-11T10:00:01Z"
+    },
+    ...changes
+  });
+}
+
 export function writerRule(changes: Partial<RuleResource> = {}): RuleResource {
   return {
     id: RULE,

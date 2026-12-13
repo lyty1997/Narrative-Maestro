@@ -156,19 +156,21 @@ export async function invalidateChapterList(
   await replaceActiveReads(queryClient, { queryKey: qk.chapters(projectId), exact: true }, signal);
 }
 
-export async function invalidateChapterDetails(queryClient: QueryClient, chapterId: string): Promise<void> {
-  await queryClient.invalidateQueries({ queryKey: qk.chapterRoot(chapterId) }, PROPAGATE_REFETCH_ERROR);
+export async function invalidateChapterDetails(
+  queryClient: QueryClient,
+  chapterId: string,
+  signal?: AbortSignal
+): Promise<void> {
+  await replaceActiveReads(queryClient, { queryKey: qk.chapterRoot(chapterId) }, signal);
 }
 
 export async function invalidateChapterVersionList(
   queryClient: QueryClient,
-  chapterId: string
+  chapterId: string,
+  signal?: AbortSignal
 ): Promise<void> {
   // exact 防止 list refresh 把 immutable sha content 一并标 stale。
-  await queryClient.invalidateQueries(
-    { queryKey: qk.chapterVersions(chapterId), exact: true },
-    PROPAGATE_REFETCH_ERROR
-  );
+  await replaceActiveReads(queryClient, { queryKey: qk.chapterVersions(chapterId), exact: true }, signal);
 }
 
 export function removeChapterDraft(queryClient: QueryClient, chapterId: string): void {

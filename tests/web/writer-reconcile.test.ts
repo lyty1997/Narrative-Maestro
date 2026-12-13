@@ -115,16 +115,16 @@ describe("#242 Writer 未知结果", () => {
     await expect(recovery.continue()).rejects.toThrow("重复");
   });
 
-  it("GET 依次为生成中、暂停、旧基线、后继状态，processing 和短流都只用同一份请求", async () => {
+  it("GET 依次为旧基线、生成中、暂停、后继状态，processing 和短流都只用同一份请求", async () => {
     const input = await interrupted();
     const { operation } = input;
     const responses = [
+      writerJson(writerChapter()),
+      writerFailure("request.idempotency_in_progress", 409),
       writerJson(streaming),
       writerJson(paused),
-      writerFailure("request.idempotency_in_progress", 409),
-      writerJson(writerChapter()),
       writerStream(),
-      writerJson(writerChapter({ status: "USER_REVIEW", git_ref: SHA, revision: 5 })),
+      writerJson(writerChapter({ status: "USER_REVIEW", git_ref: SHA, revision: 6 })),
       writerStream(...writerSuccess(operation))
     ];
     const table: string[] = [];
@@ -146,15 +146,7 @@ describe("#242 Writer 未知结果", () => {
       state: { lastSequence: 2 },
       effects: [{ type: "refetch_durable_chapter" }]
     });
-    expect(table).toEqual([
-      "0 GET",
-      "1000 GET",
-      "1000 POST",
-      "3000 GET",
-      "3000 POST",
-      "7000 GET",
-      "7000 POST"
-    ]);
+    expect(table).toEqual(["0 GET", "0 POST", "1000 GET", "3000 GET", "3000 POST", "7000 GET", "7000 POST"]);
     for (const { init } of requests.filter((r) => r.init.method === "POST")) {
       expect(init.body).toBe(JSON.stringify(operation.body));
       const headers = new Headers(init.headers);

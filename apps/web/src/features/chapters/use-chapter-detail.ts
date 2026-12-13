@@ -42,6 +42,13 @@ interface CommittedChapterRead extends ChapterReadProof {
   readonly continuity: symbol;
   temporaryFailureGeneration?: number;
 }
+/** 可能有另一个正文模式的读取已经观察到更新的提交。旧响应不能让缓存版本倒退。 */
+export class ChapterReadBehindError extends ChapterDetailContractError {}
+
+export function isTemporaryChapterReadFailure(error: unknown): boolean {
+  return error instanceof ChapterReadBehindError || isTemporaryApiReadFailure(error);
+}
+
 // 每个 GET 只能提交一次。所有观察者共享当前 Query 的最后一次提交。
 const pendingReads = new WeakMap<object, ChapterReadProof>();
 const committedReads = new WeakMap<object, CommittedChapterRead>();
@@ -107,6 +114,16 @@ function chapterDetailOptions(client: QueryClient, chapterId: string, includeCon
       )
         throw new ChapterDetailContractError("章节提交缓存时已失效，请重新读取");
       pendingReads.delete(proof.chapter);
+      for (const entry of client.getQueryCache().findAll({ queryKey: qk.chapterRoot(chapterId) })) {
+        const accepted = committedReads.get(entry);
+        if (
+          accepted &&
+          entry.state.data === accepted.chapter &&
+          accepted.chapter.project_id.toLowerCase() === proof.chapter.project_id.toLowerCase() &&
+          accepted.chapter.revision > proof.chapter.revision
+        )
+          throw new ChapterReadBehindError("章节读取早于已知版本，请重新读取");
+      }
       // 同一 Query 连续成功时，后一次读取可以先于 React 接纳前一次结果。
       // 仅延续挂载资格，不把新响应提前交给编辑器。确定失败已删除上一份证明。
       const previous = committedReads.get(query);
@@ -193,7 +210,7 @@ export function useChapterDetail(
         if (event.type === "updated" && event.action.type === "error") {
           const proof = committedReads.get(event.query);
           const generation = queryInvalidationGeneration(client, event.query);
-          if (proof && generation !== undefined && isTemporaryApiReadFailure(event.action.error))
+          if (proof && generation !== undefined && isTemporaryChapterReadFailure(event.action.error))
             proof.temporaryFailureGeneration = generation;
           else committedReads.delete(event.query);
         }
@@ -262,7 +279,8 @@ export function useChapterDetail(
     proof !== undefined &&
     projection.chapter !== null &&
     accepted?.continuity === proof.continuity &&
-    (waiting || (isTemporaryApiReadFailure(query.error) && proof.temporaryFailureGeneration === generation))
+    (waiting ||
+      (isTemporaryChapterReadFailure(query.error) && proof.temporaryFailureGeneration === generation))
       ? accepted.chapter
       : null;
   const nextAccepted = isSuccess ? projection : retainedChapter ? accepted : undefined;

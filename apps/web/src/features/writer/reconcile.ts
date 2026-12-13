@@ -7,9 +7,13 @@
 import type { ChapterResource } from "@narrative-maestro/shared";
 import { CancelledError, type QueryClient } from "@tanstack/react-query";
 
-import { ApiError, isTemporaryApiReadFailure } from "../../api/client.ts";
+import { ApiError } from "../../api/client.ts";
 import { subscribeSessionQueryClientRetirement } from "../../api/session-query-client.ts";
-import { readFreshChapterDetail, type ChapterRoute } from "../chapters/use-chapter-detail.ts";
+import {
+  isTemporaryChapterReadFailure,
+  readFreshChapterDetail,
+  type ChapterRoute
+} from "../chapters/use-chapter-detail.ts";
 import { requireWriterOperation, type WriterOperation } from "./action.ts";
 import {
   WriterAttemptController,
@@ -114,7 +118,7 @@ export class WriterReconciler {
     try {
       chapter = await readFreshChapterDetail(this.client, this.#route, false, signal);
     } catch (error) {
-      if (!isTemporaryApiReadFailure(error) && !(error instanceof CancelledError)) throw error;
+      if (!isTemporaryChapterReadFailure(error) && !(error instanceof CancelledError)) throw error;
       this.#cause = error;
       return undefined;
     }

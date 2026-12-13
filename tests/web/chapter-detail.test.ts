@@ -731,7 +731,7 @@ describe("Chapter detail 页面与槽位", () => {
       if (mode === "中间成功尚未渲染") read.mockResolvedValueOnce(success(chapter({ revision: 2 })));
       read
         .mockResolvedValueOnce(failure("system.dependency_unavailable", 503))
-        .mockResolvedValueOnce(success(chapter({ title: "重新确认的章节" })));
+        .mockResolvedValueOnce(success(chapter({ revision: 3, title: "重新确认的章节" })));
       vi.stubGlobal("fetch", read);
       const { client } = mount();
       await screen.findByRole("heading", { name: "流放诏书" });

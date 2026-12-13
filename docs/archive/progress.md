@@ -6895,3 +6895,9 @@ Chrome 使用临时受控页面、模拟 API 与测试编辑槽，在 1440×900 
 按前端 §6、§9 和 API §7.5，核对 [TanStack Query 取消语义](https://tanstack.com/query/latest/docs/framework/react/guides/query-cancellation)、[单调时间](https://developer.mozilla.org/en-US/docs/Web/API/Performance/now)与 [Vitest 假时钟](https://vitest.dev/api/vi#vi-advancetimersbytimeasync)。复用 #239 同代详情证明和 #173 已提交查询校验。每轮先 GET 元数据，仍在生成只读，其余状态才把同键、同 trace、同正文交 #241。第 300 秒进入稳定未知状态并清理资源，继续沿原操作。硬刷新无身份，只读至权威状态改变。
 
 持续生成完整窗口 23 次 GET、零 POST。专项 19 项覆盖串行间隔、超时、迟到、重放和权限轮换。首审修复同一操作跨实例重复对账。二审单独改变生成中判定或跳过上一窗口 POST 退出等待各捕获 1 个失败，恢复并复查哈希。定向回归 133 项通过。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过 2405 项，1 项真实模型调用跳过。Web 生产构建通过。
+
+### 2026-12-13 | #243 从权威章节确认 Writer 终态
+
+核对 [TanStack Query 前缀与精确失效](https://tanstack.com/query/latest/docs/framework/react/guides/query-invalidation)、[并行结果核验](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Promise/allSettled)、前端 §9、API §7.5 与自动审核 §5–7。成功与重放先核验身份，再失效两种章节模式、项目列表和精确版本列表。只取权威正文，同版要求 Git 与审核来源一致，低版有界重读，高版接受已完成的审核及后续演进。失败只刷新元数据与列表，保留旧正文。
+
+两轮审查复现 8→7 旧版本写入、元数据先返回后摘要滞后、同版两种模式的 Git 矛盾及列表失败吞掉元数据读取。修复在详情提交和结算层。原 #239 与 #242 两处测试时间线改为单调版本，保留原断言并补四种倒退组合。初次生成三次状态迁移与后端一致。专项 44 项通过，删除同版 Git 或来源核对各有 1 项失败，还原后核对哈希。定向回归 189 项通过。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过 2449 项，1 项真实模型调用跳过。Web 生产构建通过。

@@ -36,10 +36,60 @@ export function writerSuccess(op: WriterOperation): readonly WriterSseChunk[] {
       completion_status: "succeeded",
       chapter_id: CHAPTER,
       git_ref: SHA,
-      chapter_revision: op.body.chapter_revision + 2,
+      chapter_revision: op.body.chapter_revision + 3,
       event_id: EVENT,
       usage_event_ids: [USAGE]
     })
+  ];
+}
+
+export function writerLive(
+  op: WriterOperation,
+  outcome: "success" | "failed" | "safety" | "cancelled"
+): WriterSseChunk[] {
+  const frames = [
+    writerChunk(op, 1, "progress", { stage: "streaming" }),
+    writerChunk(op, 2, "thinking", { text: "仅用于阶段判断", redacted: false }),
+    writerChunk(op, 3, "content", { text: "临时预览", content_offset: 4 })
+  ];
+  if (outcome === "cancelled")
+    return [...frames, writerChunk(op, 4, "done", { chapter_id: CHAPTER, completion_status: "cancelled" })];
+  if (outcome === "success") {
+    const done = writerSuccess(op)[1];
+    if (!done) throw new Error("缺少生成终态");
+    return [
+      ...frames,
+      writerChunk(op, 4, "usage", {
+        call_id: OTHER,
+        usage_event_id: USAGE,
+        attempt_no: 1,
+        attempt_status: "succeeded",
+        provider: "deepseek",
+        model_used: "deepseek-v4-flash",
+        input_tokens: 100,
+        output_tokens: 50,
+        cost_microunits: 120,
+        currency: "CNY"
+      }),
+      { ...done, sequence: 5 }
+    ];
+  }
+  const error =
+    outcome === "safety"
+      ? {
+          error_code: "content_safety.generated_blocked",
+          params: { source: "commit", severity: "warning", blocked_terms_count: 1 },
+          retryable: false,
+          blocked_terms_truncated: false,
+          blocked_terms: [
+            { term: "风险词", severity: "warning", category: "test", positions: [{ start: 0, end: 3 }] }
+          ]
+        }
+      : { error_code: "llm.provider_timeout", params: {}, retryable: true };
+  return [
+    ...frames,
+    writerChunk(op, 4, "error", error),
+    writerChunk(op, 5, "done", { chapter_id: CHAPTER, completion_status: "failed" })
   ];
 }
 
