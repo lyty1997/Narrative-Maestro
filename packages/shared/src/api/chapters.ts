@@ -219,6 +219,36 @@ export const DraftPatchResponseSchema = z.object({
 });
 export type DraftPatchResponse = z.infer<typeof DraftPatchResponseSchema>;
 
+// L2 正常读取不复用 409 current。以显式标记收窄三列，空串与尚未保存的 NULL 必须分开。
+const draftIdentity = { chapter_id: UuidSchema, draft_revision: RevisionSchema };
+export const DraftResourceSchema = z.discriminatedUnion("has_unpublished_draft", [
+  z.strictObject({
+    ...draftIdentity,
+    has_unpublished_draft: z.literal(true),
+    draft_content_temp: PostgresTextSchema,
+    draft_session_id: UuidSchema,
+    draft_updated_at: IsoDateSchema
+  }),
+  z.strictObject({
+    ...draftIdentity,
+    has_unpublished_draft: z.literal(false),
+    draft_content_temp: z.null(),
+    draft_session_id: z.null(),
+    draft_updated_at: z.null()
+  })
+]);
+export type DraftResource = z.infer<typeof DraftResourceSchema>;
+
+// 会话由服务端从锁内草稿取得。真实清理和 no-op 都必须明确确认无草稿。
+export const DraftDiscardRequestSchema = z.strictObject({ draft_revision: RevisionSchema });
+export type DraftDiscardRequest = z.infer<typeof DraftDiscardRequestSchema>;
+export const DraftDiscardResponseSchema = z.strictObject({
+  ...draftIdentity,
+  discarded: z.boolean(),
+  has_unpublished_draft: z.literal(false)
+});
+export type DraftDiscardResponse = z.infer<typeof DraftDiscardResponseSchema>;
+
 // ── Writer 生成 ──────────────────────────────────────────────────────────
 export const ChapterGenerateRequestSchema = z
   .object({
