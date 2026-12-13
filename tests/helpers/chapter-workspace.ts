@@ -1,0 +1,92 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：在浏览器测试环境下装配真实章节路由、会话查询客户端和项目上下文。
+ */
+
+import { QueryClientProvider } from "@tanstack/react-query";
+import { cleanup, render } from "@testing-library/react";
+import { createElement, StrictMode } from "react";
+import { afterEach, beforeEach, vi } from "vitest";
+
+import ChapterDetailPage from "../../apps/web/app/projects/[projectId]/chapters/[chapterId]/page.tsx";
+import { disposeDefaultAuthEpochCoordinator } from "../../apps/web/src/api/browser-auth-epoch-platform.ts";
+import { createAppQueryClient } from "../../apps/web/src/api/query-policy.ts";
+import { WorkspaceProjectProvider } from "../../apps/web/src/features/workspace/project-context.tsx";
+import { CHAPTER, PROJECT, OTHER, TASK } from "./writer-fixture.ts";
+import { writerFetch } from "./writer-stream.ts";
+
+const originalLocks = Object.getOwnPropertyDescriptor(window.navigator, "locks");
+const clients = new Set<ReturnType<typeof createAppQueryClient>>();
+
+export function setupChapterBrowser(): void {
+  beforeEach(() => {
+    window.localStorage.clear();
+    Object.defineProperty(window.navigator, "locks", {
+      configurable: true,
+      value: { request: (_name: string, _options: LockOptions, run: () => Promise<unknown>) => run() }
+    });
+  });
+  afterEach(async () => {
+    cleanup();
+    for (const client of clients) client.clear();
+    clients.clear();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+    await disposeDefaultAuthEpochCoordinator();
+    window.localStorage.clear();
+    if (originalLocks) Object.defineProperty(window.navigator, "locks", originalLocks);
+    else Reflect.deleteProperty(window.navigator, "locks");
+  });
+}
+
+export function pageReply(data: readonly unknown[], limit = 20): Response {
+  return Response.json({
+    data,
+    page: { cursor: null, next_cursor: null, limit, has_more: false },
+    meta: { request_id: OTHER, trace_id: TASK }
+  });
+}
+
+export async function mountChapterWorkspace(serve: Parameters<typeof writerFetch>[0], strict = false) {
+  const client = createAppQueryClient("browser");
+  clients.add(client);
+  const { requests, fetcher } = writerFetch(serve);
+  vi.stubGlobal("fetch", fetcher);
+  async function page(chapterId: string) {
+    const view = await ChapterDetailPage({ params: Promise.resolve({ chapterId }) });
+    const element = createElement(
+      QueryClientProvider,
+      { client },
+      createElement(WorkspaceProjectProvider, {
+        project: {
+          id: PROJECT,
+          title: "夜雨",
+          template_id: "xuanhuan",
+          status: "WRITING",
+          guidance_level: "balanced",
+          auto_advance: false,
+          git_repo_ready: true,
+          model_preferences: {},
+          style_config: {},
+          monthly_cost_limit_microunits: 30_000_000,
+          currency: "CNY",
+          created_at: "2026-09-01T10:00:00Z",
+          updated_at: "2026-09-01T10:00:00Z"
+        },
+        children: view
+      })
+    );
+    return strict ? createElement(StrictMode, null, element) : element;
+  }
+  const rendered = render(await page(CHAPTER));
+  return {
+    client,
+    requests,
+    rendered,
+    navigate: async (chapterId: string) => {
+      rendered.rerender(await page(chapterId));
+    }
+  };
+}

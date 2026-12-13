@@ -1,0 +1,124 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：绑定章节槽位生命周期，点击时重新读取规则和章节并委托生成操作。
+ */
+
+import { useQueryClient } from "@tanstack/react-query";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { presentApiError } from "../../api/errors.ts";
+import type { ChapterDetailSlotProps } from "../chapters/chapter-detail.tsx";
+import { readCurrentChapterDetail } from "../chapters/use-chapter-detail.ts";
+import { useExactRule } from "../rules/use-rule-list.ts";
+import { deriveWriterAction, prepareWriterOperation, type WriterOperation } from "./action.ts";
+import { canStartWriter, IDLE_WRITER, WriterFlow, type WriterView } from "./flow.ts";
+
+interface WriterPanelModel {
+  readonly view: WriterView;
+  readonly offerRule: boolean;
+  readonly background: boolean;
+  readonly generate: (operation: WriterOperation) => void;
+  readonly stop: () => void;
+  readonly refresh: () => void;
+  readonly resumeCheck: () => void;
+}
+
+export function useWriter({ projectId, chapter, interactive }: ChapterDetailSlotProps): WriterPanelModel {
+  const client = useQueryClient();
+  const chapterId = chapter.id.toLowerCase();
+  const [view, setView] = useState(IDLE_WRITER);
+  const ref = useRef<WriterFlow | null>(null);
+  const source = { projectId, chapterId, chapter, rules: undefined, interactive: true };
+  const entry = deriveWriterAction(source);
+  const background = entry.kind === "streaming";
+  useLayoutEffect(() => {
+    const flow = new WriterFlow(client, { projectId, chapterId }, setView);
+    ref.current = flow;
+    setView(IDLE_WRITER);
+    return () => {
+      ref.current = null;
+      flow.dispose();
+    };
+  }, [client, projectId, chapterId]);
+  useEffect(() => {
+    if (!background || !interactive) return;
+    const snapshot = readCurrentChapterDetail(client, { projectId, chapterId }, false);
+    if (snapshot?.revision === chapter.revision) ref.current?.observeBackground();
+  }, [background, chapter.revision, projectId, chapterId, client, interactive]);
+  return {
+    view,
+    background,
+    offerRule: entry.kind === "unavailable" && entry.reason === "rule" && canStartWriter(view),
+    generate: (operation) => {
+      if (interactive) ref.current?.generate(operation);
+    },
+    stop: () => {
+      if (interactive) ref.current?.stopReceiving();
+    },
+    refresh: () => {
+      if (interactive) ref.current?.refresh();
+    },
+    resumeCheck: () => {
+      if (interactive) ref.current?.continue();
+    }
+  };
+}
+
+type WriterEntryModel =
+  | { readonly kind: "pending" }
+  | { readonly kind: "error"; readonly message: string; readonly refresh: () => void }
+  | { readonly kind: "missing"; readonly message: string }
+  | {
+      readonly kind: "action";
+      readonly label: string;
+      readonly revision: number;
+      readonly start: () => void;
+      readonly changed: boolean;
+    };
+
+export function useWriterEntry(
+  { projectId, chapter, interactive }: ChapterDetailSlotProps,
+  generate: (operation: WriterOperation) => void
+): WriterEntryModel {
+  const [changed, setChanged] = useState(false);
+  const client = useQueryClient();
+  const rules = useExactRule(projectId, chapter.chapter_number, chapter.volume_id.toLowerCase());
+  const chapterId = chapter.id.toLowerCase();
+  if (rules.isPending || rules.isFetching) return { kind: "pending" };
+  if (rules.isError)
+    return {
+      kind: "error",
+      message: presentApiError(rules.error).message,
+      refresh: () => {
+        void rules.refetch();
+      }
+    };
+  const source = { projectId, chapterId, chapter, interactive: true, rules: rules.rules };
+  const action = deriveWriterAction(source);
+  if (action.kind !== "ready")
+    return {
+      kind: "missing",
+      message:
+        action.kind === "unavailable" && action.reason === "empty_outline"
+          ? "本章规则还没有细纲。请先填写细纲。"
+          : "请先为本章创建同一分卷的创作规则。"
+    };
+  return {
+    kind: "action",
+    label: action.label,
+    revision: action.basis.ruleRevision,
+    changed,
+    start: () => {
+      if (!interactive) return;
+      const prepared = prepareWriterOperation(action, {
+        projectId,
+        chapterId,
+        interactive,
+        chapter: readCurrentChapterDetail(client, { projectId, chapterId }, false),
+        rules: rules.readCurrentRules()
+      });
+      setChanged(prepared.kind === "blocked");
+      if (prepared.kind === "start") generate(prepared.operation);
+    }
+  };
+}

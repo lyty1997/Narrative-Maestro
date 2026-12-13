@@ -1,0 +1,17 @@
+"use client";
+
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：把已交付的章节功能装配到详情槽位，保持基础详情与业务面板隔离。
+ */
+
+import * as React from "react";
+import { WriterPanel } from "../writer/writer-panel.tsx";
+import { ChapterDetail, type ChapterDetailSlots } from "./chapter-detail.tsx";
+
+const slots = { writer: WriterPanel } satisfies ChapterDetailSlots;
+
+export function ChapterWorkspace({ chapterId }: Readonly<{ chapterId: string }>): React.ReactElement {
+  return <ChapterDetail chapterId={chapterId} slots={slots} />;
+}

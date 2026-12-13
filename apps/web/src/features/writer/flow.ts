@@ -1,0 +1,282 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：在章节页面内串联生成、接收、未知结果对账和正式结果展示。
+ */
+
+import {
+  ErrorCodeSchema,
+  type WriterProgressStage,
+  type WriterStreamErrorCode
+} from "@narrative-maestro/shared";
+import type { QueryClient } from "@tanstack/react-query";
+import { ApiError } from "../../api/client.ts";
+import { formatErrorMessage, presentApiError } from "../../api/errors.ts";
+import { subscribeSessionQueryClientRetirement } from "../../api/session-query-client.ts";
+import { readFreshChapterDetail, type ChapterRoute } from "../chapters/use-chapter-detail.ts";
+import { readFreshRuleChapter } from "../rules/use-rule-list.ts";
+import { deriveWriterAction, type WriterOperation } from "./action.ts";
+import { WriterAttemptController, type WriterAttemptUpdate, type WriterTerminal } from "./attempt.ts";
+import { materializeWriterPreviewSegments } from "./preview-segments.ts";
+import { WriterReconciler, type WriterRecoveryProgress, type WriterRecoveryResult } from "./reconcile.ts";
+import { settleWriter, WriterSettlementError } from "./settlement.ts";
+
+type Phase =
+  "idle" | "reading" | "checking" | "settling" | "unknown" | "saved" | "failed" | "rejected" | "fault";
+export interface WriterView {
+  readonly phase: Phase;
+  readonly message: string;
+  readonly receiving: boolean;
+  readonly preview: string;
+  readonly desynced: boolean;
+  readonly usage: readonly string[];
+}
+
+export const IDLE_WRITER: WriterView = {
+  phase: "idle",
+  message: "",
+  receiving: false,
+  preview: "",
+  desynced: false,
+  usage: []
+};
+
+const STAGES = {
+  queued: "等待生成",
+  assembling_context: "正在整理上下文",
+  calling_provider: "正在准备生成",
+  streaming: "正在生成正文",
+  committing_git: "正在保存正文",
+  updating_chapter: "正在更新章节",
+  completed: "正在核对结果"
+} as const satisfies Record<WriterProgressStage, string>;
+
+function streamMessage(code: WriterStreamErrorCode | null): string {
+  if (!code) return "本次生成已取消。";
+  if (code === "content_safety.generated_blocked") return "生成内容未通过安全检查，未保存本次正文。";
+  if (code === "writer.lease_lost") return "生成任务已失去执行权，请确认当前章节版本。";
+  const known = ErrorCodeSchema.safeParse(code);
+  return known.success ? formatErrorMessage(known.data) : "生成服务未完成本次请求，未保存本次正文。";
+}
+
+function progressMessage({ state }: WriterAttemptUpdate): string {
+  if (state.streamError) return "生成遇到问题，正在核对结果";
+  const stage = state.progress?.payload.stage;
+  if (stage && stage !== "streaming" && state.progress.sequence === state.lastSequence) return STAGES[stage];
+  const thinking = state.preview.diagnosticThinkingChunks;
+  if (thinking.kind === "segment" && thinking.value.sequence === state.lastSequence) return "思考中";
+  return state.preview.contentChunks.count > 0 ? "正在生成正文" : stage ? STAGES[stage] : "已连接，等待生成";
+}
+
+function displayUsage(state: WriterAttemptUpdate["state"]): readonly string[] {
+  return state.usageJournal.map(
+    ({ payload }) =>
+      `第 ${String(payload.attempt_no)} 次调用 · 输入 ${String(payload.input_tokens)} / 输出 ${String(payload.output_tokens)} token · ${String(payload.cost_microunits / 1_000_000)} ${payload.currency}`
+  );
+}
+
+/** 一个挂载周期只持有当前操作。React 只接收显示模型，流、重试身份和部分片段不进入持久存储。 */
+export class WriterFlow {
+  readonly #owner = new AbortController();
+  readonly #attempt = new WriterAttemptController();
+  readonly #stopSession: () => void;
+  #recovery: WriterReconciler | undefined;
+  #terminal: WriterTerminal | undefined;
+  #state = IDLE_WRITER;
+  #running = false;
+  #batch: ReturnType<typeof setTimeout> | undefined;
+  #latest: WriterAttemptUpdate | undefined;
+
+  constructor(
+    private readonly client: QueryClient,
+    private readonly route: ChapterRoute,
+    private readonly publish: (state: WriterView) => void
+  ) {
+    this.#stopSession = subscribeSessionQueryClientRetirement(client, () => {
+      this.#release();
+    });
+  }
+
+  dispose(): void {
+    this.#stopSession();
+    this.#release();
+  }
+
+  #release(): void {
+    this.#owner.abort();
+    this.#clearBatch();
+    this.#attempt.dispose();
+    this.#recovery?.dispose();
+    this.#terminal = undefined;
+  }
+
+  #clearBatch(): void {
+    if (this.#batch !== undefined) clearTimeout(this.#batch);
+    this.#batch = undefined;
+    this.#latest = undefined;
+  }
+
+  #show(phase: Phase, message: string, overrides: Partial<WriterView> = {}): void {
+    this.#clearBatch();
+    if (this.#owner.signal.aborted) return;
+    this.#state = { ...this.#state, phase, message, preview: "", receiving: false, ...overrides };
+    this.publish(this.#state);
+  }
+
+  #observe = (update: WriterAttemptUpdate): void => {
+    if (this.#owner.signal.aborted) return;
+    const { receiving, state } = update;
+    if (!receiving || state.lastSequence === 0 || state.streamError) {
+      this.#show("reading", !receiving ? "正在连接生成服务" : progressMessage(update), {
+        receiving,
+        desynced: state.desynced,
+        usage: displayUsage(state)
+      });
+      return;
+    }
+    // 每批仅展开最新的正文链。思考内容始终留在接收层，不传给组件。
+    this.#latest = update;
+    this.#batch ??= setTimeout(() => {
+      const current = this.#latest;
+      if (!current) return;
+      const { preview, desynced } = current.state;
+      const content = materializeWriterPreviewSegments(preview.contentChunks)
+        .map((chunk) => chunk.payload.text)
+        .join("");
+      this.#show("reading", progressMessage(current), {
+        receiving: true,
+        preview: content,
+        desynced,
+        usage: displayUsage(current.state)
+      });
+    }, 80);
+  };
+
+  #progress = (progress: WriterRecoveryProgress): void => {
+    if (progress.kind === "attempt") this.#observe(progress.update);
+    else this.#show("checking", `正在核对后台生成结果 · 第 ${String(progress.round)} 次查询`);
+  };
+
+  #run(work: () => Promise<void>): void {
+    if (this.#owner.signal.aborted || this.#running) return;
+    this.#running = true;
+    void work()
+      .catch((error: unknown) => {
+        if (this.#owner.signal.aborted) return;
+        if (error instanceof ApiError) {
+          const safe = presentApiError(error);
+          this.#show(
+            "rejected",
+            [safe.message, ...safe.references.map((ref) => ref.label + " " + ref.shortId)].join(" · ")
+          );
+        } else {
+          this.#show(
+            "fault",
+            error instanceof WriterSettlementError
+              ? "已收到生成结果，但章节版本或审核依据不一致。请刷新页面核对。"
+              : "无法确认生成结果，请刷新页面核对当前章节。"
+          );
+        }
+      })
+      .finally(() => {
+        this.#running = false;
+      });
+  }
+  #begin(): void {
+    this.#recovery?.dispose();
+    this.#recovery = undefined;
+    this.#terminal = undefined;
+    this.#state = IDLE_WRITER;
+  }
+
+  generate(operation: WriterOperation): void {
+    if (!canStartWriter(this.#state)) return;
+    this.#run(async () => {
+      this.#begin();
+      const result = await this.#attempt.run(operation, this.#observe);
+      if (this.#owner.signal.aborted || result.kind === "detached") return;
+      if (result.kind === "terminal") return this.#settle(result);
+      this.#recovery = new WriterReconciler(this.client, result, this.#progress);
+      await this.#finish(await this.#recovery.start());
+    });
+  }
+
+  observeBackground(): void {
+    if (!canStartWriter(this.#state)) return;
+    this.#run(() => this.#watch());
+  }
+
+  async #watch(): Promise<void> {
+    this.#begin();
+    this.#recovery = new WriterReconciler(this.client, { kind: "refresh", ...this.route }, this.#progress);
+    await this.#finish(await this.#recovery.start());
+  }
+
+  refresh(): void {
+    if (this.#state.phase !== "rejected") return;
+    this.#run(async () => {
+      if (this.#terminal) return this.#settle(this.#terminal);
+      this.#show("checking", "正在重新读取章节");
+      const chapter = await readFreshChapterDetail(this.client, this.route, false, this.#owner.signal);
+      const entry = deriveWriterAction({ ...this.route, chapter, interactive: true, rules: undefined });
+      if (entry.kind === "streaming") return this.#watch();
+      if (entry.kind === "unavailable" && entry.reason === "rule") {
+        await readFreshRuleChapter(
+          this.client,
+          {
+            projectId: this.route.projectId,
+            chapterNumber: chapter.chapter_number,
+            volumeId: chapter.volume_id.toLowerCase()
+          },
+          this.#owner.signal
+        );
+      }
+      this.#begin();
+      this.#show("idle", "");
+    });
+  }
+
+  continue(): void {
+    if (this.#state.phase !== "unknown") return;
+    this.#run(async () => {
+      if (this.#terminal) return this.#settle(this.#terminal);
+      if (this.#recovery) return this.#finish(await this.#recovery.continue());
+      throw new Error("当前窗口没有可用的生成身份");
+    });
+  }
+
+  stopReceiving(): void {
+    if (this.#attempt.stopReceiving() || this.#recovery?.stopReceiving())
+      this.#show("checking", "本页已停止接收，后台任务仍可继续。");
+  }
+
+  async #finish(result: WriterRecoveryResult): Promise<void> {
+    if (this.#owner.signal.aborted || result.kind === "detached") return;
+    if (result.kind === "outcome_unknown") {
+      this.#show("unknown", "暂时无法确认生成结果。可继续核对同一任务。");
+      return;
+    }
+    if (result.kind === "terminal") return this.#settle(result);
+    this.#show("idle", "");
+  }
+
+  async #settle(terminal: WriterTerminal): Promise<void> {
+    this.#terminal = terminal;
+    this.#show("settling", "正在读取当前章节", {
+      desynced: terminal.state.desynced,
+      usage: displayUsage(terminal.state)
+    });
+    const result = await settleWriter(this.client, terminal, this.#owner.signal);
+    if (result.kind === "outcome_unknown") {
+      this.#show("unknown", "生成任务已结束，暂时无法确认当前版本。继续对账只会重新读取章节。");
+      return;
+    }
+    this.#terminal = undefined;
+    if (result.kind === "failed") this.#show("failed", streamMessage(result.errorCode));
+    else this.#show("saved", "本次生成已保存。下方显示当前正式版本。");
+  }
+}
+
+export function canStartWriter(state: WriterView): boolean {
+  return state.phase === "idle" || state.phase === "saved" || state.phase === "failed";
+}

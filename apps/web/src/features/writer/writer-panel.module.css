@@ -1,0 +1,105 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：使当前章节的生成操作、成稿与临时预览在宽窄视口内均能阅读。
+ */
+
+.panel {
+  display: grid;
+  min-width: 0;
+  gap: 0.85rem;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.panel :is(h2, h3, p, ul) {
+  margin: 0;
+}
+.panel h2 {
+  font-size: 1.15rem;
+}
+.panel h3 {
+  font-size: 0.9rem;
+  color: #315d47;
+}
+.row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.7rem 1.2rem;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.panel button {
+  min-height: 2.75rem;
+  padding: 0.55rem 1rem;
+  border: 1px solid #aec8b7;
+  border-radius: 0.65rem;
+  background: #fff;
+  color: #23543d;
+  cursor: pointer;
+  font: inherit;
+  font-weight: 650;
+}
+.panel a {
+  color: #285b43;
+  font-weight: 650;
+  text-underline-offset: 0.2em;
+}
+.panel .primary {
+  background: #245e43;
+  color: #fff;
+  border-color: #245e43;
+}
+.panel button:enabled:hover {
+  background: #e9f3ec;
+  color: #17472e;
+}
+.panel button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.panel :is(button, a, .body):focus-visible {
+  outline: 3px solid #548968;
+  outline-offset: 3px;
+}
+.note,
+.usage {
+  color: #52665a;
+  font-size: 0.88rem;
+}
+.usage {
+  padding-inline-start: 1.2rem;
+  font-variant-numeric: tabular-nums;
+}
+.warning {
+  padding: 0.65rem 0.8rem;
+  border-inline-start: 3px solid #a86533;
+  background: #fff4e9;
+  color: #793e17;
+}
+.manuscript {
+  display: grid;
+  gap: 0.55rem;
+  min-width: 0;
+  border-top: 1px solid #e1e9e3;
+  padding-top: 1rem;
+}
+.body {
+  white-space: pre-wrap;
+  max-block-size: min(45vh, 30rem);
+  padding: 0.85rem 1rem;
+  border-radius: 0.6rem;
+  background: #f6f8f5;
+  font-size: 1.025rem;
+  line-height: 1.95;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 520px) {
+  .row button {
+    width: 100%;
+  }
+  .body {
+    padding: 0.7rem;
+  }
+}

@@ -6901,3 +6901,7 @@ Chrome 使用临时受控页面、模拟 API 与测试编辑槽，在 1440×900 
 核对 [TanStack Query 前缀与精确失效](https://tanstack.com/query/latest/docs/framework/react/guides/query-invalidation)、[并行结果核验](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Promise/allSettled)、前端 §9、API §7.5 与自动审核 §5–7。成功与重放先核验身份，再失效两种章节模式、项目列表和精确版本列表。只取权威正文，同版要求 Git 与审核来源一致，低版有界重读，高版接受已完成的审核及后续演进。失败只刷新元数据与列表，保留旧正文。
 
 两轮审查复现 8→7 旧版本写入、元数据先返回后摘要滞后、同版两种模式的 Git 矛盾及列表失败吞掉元数据读取。修复在详情提交和结算层。原 #239 与 #242 两处测试时间线改为单调版本，保留原断言并补四种倒退组合。初次生成三次状态迁移与后端一致。专项 44 项通过，删除同版 Git 或来源核对各有 1 项失败，还原后核对哈希。定向回归 189 项通过。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过 2449 项，1 项真实模型调用跳过。Web 生产构建通过。
+
+### 2026-12-13 | #244 章节页接入 Writer 生成面板
+
+沿用 #240–#243 的入口、读流、对账和版本核对。参考 [React 的 Effect 清理约定](https://react.dev/reference/react/useEffect) 和 [Playwright 可操作性检查](https://playwright.dev/docs/actionability)，验证握手前禁停、跨章卸载、停止仅关本地、短重放及正式正文读取。首次模拟 423 时旧 BACKLOG 会重开生成，改为先重读章节和可用规则。已收到成功终态但正文不可读时，5 分钟内 23 次读取，继续对账不重发生成。把思考字段接到预览的反例引发两项 DOM 泄露断言失败，恢复后通过。Chrome 配合生产包和受控流检查 1440×900、390×844 两种视口的入口、预览、已保存正文和停止，未见横向溢出，4 条流全部关闭。定向回归 214 项通过。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过 2476 项，1 项真实模型调用跳过。Web 生产构建通过。
