@@ -392,7 +392,7 @@ Zustand 只存 UI 状态：当前侧栏折叠、当前打开的弹窗、当前�
 | `*.revision_conflict` | 打开 conflict dialog；M1 Outline / Rule 只允许查看/复制本地快照或明确加载服务端版本，不提供一键覆盖、自动 retry / merge。章节草稿走下方独立策略。 |
 | `outline.has_children` | 保留节点与本地表单，refetch tree 并提示先自底向上删除；不得改成级联确认。 |
 | `chapter.draft_revision_conflict` | 暂停保存与发布，重读 Chapter 和 Draft，按[编辑器冲突流程](editor-and-author-mode.md)处理。 |
-| `chapter.draft_base_conflict`（#329 候选） | 区分原始依据未知与已变化，保留各方并引导显式处理。 |
+| `chapter.draft_base_conflict` | 区分原始依据未知与已变化，保留各方并引导显式处理。 |
 | `chapter.git_ref_conflict` | 草稿保存或发布时版本已变，冻结输入，重读后由作者裁决。 |
 | `review.report_not_found` | 不猜测或替换报告；refetch 章节详情，若仍不存在则隐藏决策按钮并显示报告已不可用。 |
 | `review.report_stale` | 当前正文或最新报告已变化；立即 refetch 章节详情，禁止用旧报告自动重试决策。 |

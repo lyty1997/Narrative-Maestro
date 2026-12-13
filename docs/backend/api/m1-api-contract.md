@@ -326,7 +326,7 @@ type ConflictErrorCode =
   | "rule.revision_conflict"
   | "chapter.revision_conflict"
   | "chapter.draft_revision_conflict"
-  | "chapter.draft_base_conflict" // #329 候选，见 §7.5
+  | "chapter.draft_base_conflict" // 见 §7.5
   | "chapter.git_ref_conflict";
 
 interface ConflictErrorResponse<C extends ConflictErrorCode, TCurrent> {
@@ -344,11 +344,11 @@ interface ConflictErrorResponse<C extends ConflictErrorCode, TCurrent> {
 | `rule.revision_conflict` | `RuleResource` | 前端冻结本地表单并展示当前细纲 / 约束 / hook；用户明确加载 current 后手工重做 |
 | `chapter.revision_conflict` | `ChapterResource`（不含 `content_markdown`） | 草稿保存、审核决定、元数据或 publish/revert 基于旧主 revision |
 | `chapter.draft_revision_conflict` | `DraftConflictCurrent` | 请求所用草稿版本已变化 |
-| `chapter.draft_base_conflict`（#329 候选） | `DraftConflictCurrent` | 请求版本都匹配，但已有草稿的来源未知或不同 |
+| `chapter.draft_base_conflict` | `DraftConflictCurrent` | 请求版本都匹配，但已有草稿的来源未知或不同 |
 | `chapter.git_ref_conflict` | `GitRefConflictCurrent` | PATCH 或 publish 基于旧正文引用，需先对比最新 git_ref |
 
 章节及草稿版本冲突携 `chapter_id`、`expected_revision`、`actual_revision`。引用冲突携 `chapter_id`、`expected_git_ref`、`actual_git_ref`。
-#329 候选的来源冲突使用 §7.5 的 `chapter_id` 与 `reason`，不复用版本号差异参数。
+草稿来源冲突使用 §7.5 的 `chapter_id` 与 `reason`，不复用版本号差异参数。
 
 Outline / Rule 的 `current` 只提供重新建立编辑基线所需的权威资源，不授权客户端把旧 payload 换成 current revision 自动重放。
 M1 前端必须保留本次本地快照供查看/复制，同时禁用旧 revision 保存；用户明确加载 current 并手工重做后才产生新的 PATCH。
@@ -1537,11 +1537,11 @@ subtree delete 可在显式命令上增加非默认 mode；restore、模板批�
 
 #### GET `/api/v1/chapters/{chapter_id}/draft`
 
-**#329 契约候选，编码前确认**。原始依据、显式采用和协调升级方向已确认。下述字段名、单次采用标记、冲突码及顺序
-供接口、仓储与前端共用同一套样本。当前实现未交付这些增量。
+**草稿原始依据（#329）**。接口、仓储与前端使用下述字段、单次采用标记和冲突顺序。
+按[协调升级流程](../../cross-cutting/deployment-and-operations.md)先停写再切换。
 
 读取完整 L2 服务端草稿，供刷新、崩溃恢复和跨设备继续编辑。普通 `ChapterResource` 仍只暴露草稿摘要，避免列表或详情
-默认携带最多 500,000 字符正文；编辑器必须显式调用本端点，不能从 409 `current` 反向充当正常读取通道。
+默认携带最多 500,000 个 Unicode 码点的正文；编辑器必须显式调用本端点，不能从 409 `current` 反向充当正常读取通道。
 
 **Response `200`**：`DraftResource`，并设置 `Cache-Control: no-store`。active chapter 无论当前状态是否可编辑都允许读取，
 避免工作流并发变化后让用户草稿不可见；写入/丢弃仍按各自状态门禁执行。没有 L2 草稿时返回 200，
@@ -1605,15 +1605,18 @@ PATCH 随后依次比较以下条件，第一项失败即返回对应 409，保�
 | 草稿版本 | `chapter.draft_revision_conflict` | 保持 #205 的旧保存与发布清理同时竞争时的错误优先级 |
 | 章节主版本 | `chapter.revision_conflict` | 仅审核通过，引用相同，主版本已变 |
 | 当前 Git 引用 | `chapter.git_ref_conflict` | 仅引用不同，包括 null 变化 |
-| 已有 L2 来源 | `chapter.draft_base_conflict`（候选） | 请求三项均匹配，草稿来源仍未知或过期，且没有本次明确采用 |
+| 已有 L2 来源 | `chapter.draft_base_conflict` | 请求三项均匹配，草稿来源仍未知或过期，且没有本次明确采用 |
 
 来源冲突的 `params` 为 `{chapter_id, reason: "unknown" | "changed"}`，不虚构不相等的草稿版本。
 无稿可正常首存。成功时服务端从锁内章节取两项依据，仅推进草稿版本。
 
-> L2 草稿保存**不触发内容安全扫描**（不调 `ContentSafetyService`）：草稿是编辑过程中的临时态、约 5 秒一次高频写入，实时扫描既有性能开销、又会打断作者输入。违禁内容由 L3 正文 commit 前置 hook 兜底：Writer 自动 commit 走 generate 流内扫描，用户 publish / revert 在主动 `[保存版本]` / 回退时扫描（见 `../../cross-cutting/content-safety.md` §L3 与"应用时机"）；故本草稿端点错误面**不含** `content_safety.blocked`。`draft_content_temp` 上限（500,000 字符）与 `draft_revision` 乐观锁仍在本端点校验。
+> L2 草稿保存**不触发内容安全扫描**（不调 `ContentSafetyService`）：草稿是编辑过程中的临时态、约 5 秒一次高频写入，实时扫描既有性能开销、又会打断作者输入。违禁内容由 L3 正文 commit 前置 hook 兜底：Writer 自动 commit 走 generate 流内扫描，用户 publish / revert 在主动 `[保存版本]` / 回退时扫描（见 `../../cross-cutting/content-safety.md` §L3 与"应用时机"）；故本草稿端点错误面**不含** `content_safety.blocked`。本端点仍校验 `draft_content_temp` 上限（500,000 个 Unicode 码点）、三项版本和已有草稿来源。
 
 **409 current** 按 §2.2a 分型。草稿冲突快照包含原始依据，主版本与引用冲突不附草稿正文。
-冲突后须重读 Chapter 和 Draft。升级前冻结的旧幂等错误快照按原样重放，缺来源时仅用于解释历史结果，禁止补填来源或授权写入。
+草稿读取、保存、丢弃和发布入口统一设置 `Cache-Control: no-store`，覆盖失败响应和幂等重放。
+冲突后须重读 Chapter 和 Draft。发布和丢弃返回草稿冲突快照前（含同键重放），须与 GET 一样确认调用方仍可见章节和项目。
+失去访问权限时返回 `404 chapter.not_found`，不改变已冻结的结果。可见时按原样重放，包括升级前冻结的旧幂等错误快照。
+缺来源时仅用于解释历史结果，禁止补填来源或授权写入。
 
 #### POST `/api/v1/chapters/{chapter_id}/draft/discard`
 
@@ -1837,11 +1840,11 @@ snapshot 到 `review.auto_requested`；false 时两字段必须省略。如果�
 
 **Response `201`**：`ChapterVersionResource`。
 
-**#329 候选**。publish 既有冲突顺序保持章节 revision → Git 引用 → 草稿 revision，然后校验持久来源。
+**发布前与最终事务（#329）**。publish 既有冲突顺序保持章节 revision → Git 引用 → 草稿 revision，然后校验持久来源。
 在 Git 写入前及最终事务都要检查。三项相符但已有来源未知或变化时返回 `409 chapter.draft_base_conflict`。
 publish 不接受采用标记，冲突时回编辑器显式处理。无 L2 时沿用现有无稿拒绝。
 
-**Errors**：`chapter.not_found`、`chapter.revision_conflict`、`chapter.draft_revision_conflict`、`chapter.git_ref_conflict`、`chapter.invalid_transition`（仅 `submit_for_review=true` 且当前状态不可迁 `REVIEWING` 时）、`chapter.edit_not_allowed`（关闭重审的写入会改变在审版本）、`rule.not_found`、`rule.revision_conflict`、`review.intent_requires_review`、`content_safety.blocked`、`gitea.unavailable`。
+**Errors**：`chapter.not_found`、`chapter.revision_conflict`、`chapter.draft_revision_conflict`、`chapter.git_ref_conflict`、`chapter.draft_base_conflict`、`chapter.invalid_transition`（仅 `submit_for_review=true` 且当前状态不可迁 `REVIEWING` 时）、`chapter.edit_not_allowed`（关闭重审的写入会改变在审版本）、`rule.not_found`、`rule.revision_conflict`、`review.intent_requires_review`、`content_safety.blocked`、`gitea.unavailable`。
 
 **发布结果**。新增版本时更新 `git_ref`、推进章节 revision 并追加 `chapter.published`。已登记的同正文复用原版本。
 两条路径都原子清空 L2 正文、会话、时间和两项依据并推进草稿版本。送审时在同一最终事务迁入 REVIEWING，
@@ -2508,7 +2511,7 @@ interface ChapterRevertRequest {
 | `chapter.number_conflict` | 409 | 同项目章节号冲突 |
 | `chapter.revision_conflict` | 409 | 章节主 revision 不一致 |
 | `chapter.draft_revision_conflict` | 409 | L2 草稿 revision 不一致 |
-| `chapter.draft_base_conflict` | 409 | #329 候选。已有草稿来源未知或已变化，须由作者处理 |
+| `chapter.draft_base_conflict` | 409 | 已有草稿来源未知或已变化，须由作者处理 |
 | `chapter.git_ref_conflict` | 409 | publish 的 base_git_ref 不是当前 git_ref |
 | `chapter.invalid_transition` | 409 | 章节状态机非法跳转 |
 | `chapter.streaming_locked` | 423 | Writer 正在流式生成，同章拒绝重复生成 |

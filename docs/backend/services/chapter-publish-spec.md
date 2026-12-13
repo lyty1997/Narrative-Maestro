@@ -172,7 +172,7 @@ end note
 
 1. **读与预校验**。在只读短事务内核实租户、项目、活动章节、请求三项版本、状态及 L2 存在性。
    无稿沿用 `chapter.not_found`。#329 要求先核实持久来源，再扫描原文并调用 Gitea。普通发布和无变化重送都适用。
-   即使请求比较值全新，历史未知或过期草稿仍不能发布。冲突顺序和错误快照按[接口候选 §7.5](../api/m1-api-contract.md)。
+   即使请求比较值全新，历史未知或过期草稿仍不能发布。冲突顺序和错误快照按[接口契约 §7.5](../api/m1-api-contract.md)。
 2. `content_hash = sha256(正文)`（`change_size` 改在 commitFile 之后算，见 step 4——commitFile 内部那次 `getFile` 已读到 HEAD 正文，顺带带出其长度 `previousContentLength`，钩子**不再单独读一次 HEAD**，消除双读，code review #9/#10）。
 3. `GiteaClient.commitFile`（D3 幂等）返回 `{ sha, reused, previousContentLength }`：
    - `getFile(repoPath, filePath, "main")` → `{ content, blobSha, lastCommitSha }` 或 **`null`（404=文件不存在=首次发布，review #5）**；`lastCommitSha` = contents API 的 `last_commit_sha`（**最后改动本文件的 commit，非 repo 分支 HEAD**——review #4：本项目一仓多文件，HEAD 可能是别章节的 commit）。`previousContentLength` = 这次读到的当前正文长度（首发=`null`），既是 content_hash 幂等判据的副产物、又供钩子算 `change_size`（单次读两用，故无需第二次 HEAD 读）。
@@ -202,9 +202,10 @@ replay、冲突或 reclaim。不存在时只读构造与章节、expected Rule I
 tx2 回滚后即使 Rule 被 PATCH，原 key 仍以首次基线恢复。旧在途 true 记录缺少或损坏该快照时 fail loud；已结算的 success / final
 replay 不依赖 current Rule。升级前已结算的 true 命令仍可按原 key、原请求体精确重放；缺少 Rule 字段的请求只查历史终态，首次执行与未结算的重领均要求完整基线。context 只含操作身份与 Rule/intent，不含正文、prompt、cookie 或密钥。
 
-首次执行在 Gitea 前仍验证章节归属、乐观锁和冻结基线；false 无需快照，但必须在 Gitea 前比较 current Rule 与 latest
+发布和回退首次执行在 Gitea 前先核实项目与章节可见性，再检查锁值和冻结基线。不可见返回 `chapter.not_found`，不附 `current`。
+false 无需快照，但必须在 Gitea 前比较 current Rule 与 latest
 ReviewReport basis，未审核的新 revision 以 `review.intent_requires_review` 终止。最终事务再次验证最新报告并对对应 Rule 持有共享行锁至提交，
-锁顺序为 Rule 后章节，覆盖普通写入、无变化短路与重试恢复。预检通过后 Rule 已变更时，PG 最终事务拒绝并回滚，已产生的 Gitea commit 按现有孤儿对账处理。
+两种提交意图在最终事务都先锁定可见的归属项目，再依次取得所需的 Rule 锁和章节锁，覆盖普通写入、无变化短路与重试恢复。预检通过后 Rule 已变更时，PG 最终事务拒绝并回滚，已产生的 Gitea commit 按现有孤儿对账处理。
 true 的冻结 snapshot 随 effect 进入 tx2，不在外部写后以 current Rule 替换。
 
 0. **无变化短路（D10 / #74 / #175 / #329）**。`reused=true` 且 `findByGitRef(chapterId, sha)` 命中已登记版本时，
@@ -318,7 +319,7 @@ cause-linked auto request；false 但 current Rule basis 尚未被 latest report
 
 - **状态前置**：publish 默认不改 `status`（只 `submit_for_review=true` 触发迁移）。M1 publish 入口对齐 `m1-api-contract`：草稿编辑入口仅 `USER_REVIEW`/`APPROVED`（编辑器 toggle）；service 校验后再调 repo。
 - **内容安全顺序**：先在只读短事务完成资源可见性、三把乐观锁、`submit_for_review` 状态、草稿存在性和持久来源校验；随后对权威 `draft_content_temp` 以 source=`commit` 扫描。命中时不调用 Gitea，UoW 在同一失败事务原子写 `failed_final` 快照与脱敏 `content_safety.blocked` 事件；首次响应和 replay 返回同一 `blocked_terms_truncated + blocked_terms`。只有扫描通过才计算正文 hash 并进入 Gitea commit。
-- 来源不符的 #329 候选错误见[API 契约](../api/m1-api-contract.md)，实施前同步共享类型与错误映射。
+- 已有草稿来源未知或已变化时返回 `409 chapter.draft_base_conflict`，见[API 契约](../api/m1-api-contract.md) §7.5。
 - **既有错误码**：`chapter.not_found`、`chapter.revision_conflict`/`draft_revision_conflict`/`git_ref_conflict`(409)、`content_safety.blocked`(422)、`gitea.unavailable`(503)、`gitea.version_not_found`(404)。
 - DomainError → AppError 经全局 `onError` 翻译（沿用「Hono 子 app 抛错父中间件 catch 不到」的修法）。
 
@@ -336,7 +337,7 @@ cause-linked auto request；false 但 current Rule basis 尚未被 latest report
 | 真并发冲突 (b) | 窗口内另一发布成功 → tx2 `publishGitRef` 返回 null → **409 final**，残留 commit 交对账；同 key 重试在预校验阶段返 409（**不自愈**，review #3）                                                            |
 | 无变化并发窗口 | fake Gitea barrier 卡在 effect 完成、tx2 前：并发推进主线后，publish 三锁拒绝且草稿不清；revert revision 锁拒绝，不组合当前 chapter + 旧 version 返回成功                                                 |
 | 来源失配（#329） | 两种 publish 分别验证预检失败零 Git 写入，最终事务拒绝保留新草稿及来源。审核仅推进主版本、回退换版、历史来源未知均需覆盖。 |
-| 冲突           | publish：revision/draft_revision/git_ref 三类 409（commit 前预校验拒，无孤儿）；revert：仅 revision_conflict；跨租户 404                                                                                  |
+| 冲突           | publish 依次为 revision、git_ref、draft_revision、draft_base 四类 409（commit 前预校验拒，无孤儿）；revert：仅 revision_conflict；跨租户 404                                                                                  |
 | 边界           | diff 超 1e6 截断；revert 到不存在 SHA → `gitea.version_not_found`                                                                                                                                         |
 | revert 保草稿  | 有未发布草稿时 revert：草稿 `draft_content_temp`/`draft_revision` 不变（review #3）                                                                                                                       |
 | 版本 SHA 语义  | 一仓多文件：另一章节刚 commit 后，本章节无变化发布/登记的 SHA 仍指向**本文件** commit，非他章 HEAD（review #4）                                                                                           |

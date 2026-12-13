@@ -120,6 +120,8 @@ function fullSources(tenantId: string = IDS.tenant): WriterContextSources {
       draftRevision: 1,
       draftSessionId: null,
       draftUpdatedAt: null,
+      draftBaseChapterRevision: null,
+      draftBaseGitRef: null,
       revision: 11,
       deletedAt: null,
       createdAt: NOW,

@@ -200,9 +200,12 @@ export const ChapterDetailQuerySchema = z
   .strict();
 export type ChapterDetailQuery = z.infer<typeof ChapterDetailQuerySchema>;
 
-// ── L2 草稿保存（draft_revision 乐观锁）──────────────────────────────────────
+// 入站只接收用户看到的三个版本。来源取自锁内章节，采用意图不能从旧草稿继承。
 export const DraftPatchRequestSchema = z
   .object({
+    chapter_revision: RevisionSchema,
+    base_git_ref: GitRefSchema.nullable(),
+    adopt_current_base: z.literal(true).optional(),
     draft_content_temp: PostgresTextSchema.max(500_000),
     draft_revision: RevisionSchema,
     draft_session_id: UuidSchema,
@@ -211,31 +214,46 @@ export const DraftPatchRequestSchema = z
   .strict();
 export type DraftPatchRequest = z.infer<typeof DraftPatchRequestSchema>;
 
-export const DraftPatchResponseSchema = z.object({
-  chapter_id: UuidSchema,
-  draft_revision: RevisionSchema,
+const draftIdentity = { chapter_id: UuidSchema, draft_revision: RevisionSchema };
+const knownDraftBase = {
+  draft_base_chapter_revision: RevisionSchema,
+  draft_base_git_ref: GitRefSchema.nullable()
+};
+
+export const DraftPatchResponseSchema = z.strictObject({
+  ...draftIdentity,
+  ...knownDraftBase,
   draft_updated_at: IsoDateSchema,
   sync_status: z.literal("saved_to_l2")
 });
 export type DraftPatchResponse = z.infer<typeof DraftPatchResponseSchema>;
 
-// L2 正常读取不复用 409 current。以显式标记收窄三列，空串与尚未保存的 NULL 必须分开。
-const draftIdentity = { chapter_id: UuidSchema, draft_revision: RevisionSchema };
+// 有稿且两项依据皆空才是来源未知。空串也是稿，已知版本可以没有 Git 引用。
+const presentDraft = {
+  ...draftIdentity,
+  ...knownDraftBase,
+  draft_base_chapter_revision: RevisionSchema.nullable(),
+  draft_content_temp: PostgresTextSchema,
+  draft_session_id: UuidSchema,
+  draft_updated_at: IsoDateSchema
+};
+const absentDraft = {
+  ...draftIdentity,
+  draft_base_chapter_revision: z.null(),
+  draft_base_git_ref: z.null(),
+  draft_content_temp: z.null(),
+  draft_session_id: z.null(),
+  draft_updated_at: z.null()
+};
+function validDraftBase(draft: {
+  draft_base_chapter_revision: number | null;
+  draft_base_git_ref: string | null;
+}): boolean {
+  return draft.draft_base_chapter_revision !== null || draft.draft_base_git_ref === null;
+}
 export const DraftResourceSchema = z.discriminatedUnion("has_unpublished_draft", [
-  z.strictObject({
-    ...draftIdentity,
-    has_unpublished_draft: z.literal(true),
-    draft_content_temp: PostgresTextSchema,
-    draft_session_id: UuidSchema,
-    draft_updated_at: IsoDateSchema
-  }),
-  z.strictObject({
-    ...draftIdentity,
-    has_unpublished_draft: z.literal(false),
-    draft_content_temp: z.null(),
-    draft_session_id: z.null(),
-    draft_updated_at: z.null()
-  })
+  z.strictObject({ ...presentDraft, has_unpublished_draft: z.literal(true) }).refine(validDraftBase),
+  z.strictObject({ ...absentDraft, has_unpublished_draft: z.literal(false) })
 ]);
 export type DraftResource = z.infer<typeof DraftResourceSchema>;
 
@@ -323,13 +341,11 @@ export const ChapterDiffResourceSchema = z.object({
 export type ChapterDiffResource = z.infer<typeof ChapterDiffResourceSchema>;
 
 // ── 409 冲突 current 形状（§2.2a）──────────────────────────────────────────
-export const DraftConflictCurrentSchema = z.object({
-  chapter_id: UuidSchema,
-  draft_revision: RevisionSchema,
-  draft_content_temp: z.string().nullable(),
-  draft_updated_at: IsoDateSchema.nullable(),
-  draft_session_id: UuidSchema.nullable()
-});
+// 只约束新生成的 current。升级前持久化的错误快照由幂等层原样重放。
+export const DraftConflictCurrentSchema = z.union([
+  z.object(presentDraft).refine(validDraftBase),
+  z.object(absentDraft)
+]);
 export type DraftConflictCurrent = z.infer<typeof DraftConflictCurrentSchema>;
 
 export const GitRefConflictCurrentSchema = z.object({

@@ -18,6 +18,8 @@ import {
   type DraftResource
 } from "@narrative-maestro/shared";
 
+import { draftSamples } from "../helpers/draft-fixture.ts";
+
 const id = "018f0000-0000-7000-8000-000000000001";
 const session = "018f0000-0000-7000-8000-000000000002";
 const timestamp = "2026-12-01T05:04:03.001Z";
@@ -27,6 +29,8 @@ const saved = {
   draft_content_temp: "未发布\n𠮷",
   draft_session_id: session,
   draft_updated_at: timestamp,
+  draft_base_chapter_revision: null,
+  draft_base_git_ref: null,
   has_unpublished_draft: true
 } satisfies DraftResource;
 const empty = {
@@ -35,6 +39,8 @@ const empty = {
   draft_content_temp: null,
   draft_session_id: null,
   draft_updated_at: null,
+  draft_base_chapter_revision: null,
+  draft_base_git_ref: null,
   has_unpublished_draft: false
 } satisfies DraftResource;
 const request = { draft_revision: 2 } satisfies DraftDiscardRequest;
@@ -134,6 +140,8 @@ describe("#202 草稿读取和丢弃", () => {
 
   it("原 PATCH 保持写入上限，409 current 仍缺少 has，不能作为读取资源", () => {
     const patch = {
+      chapter_revision: 1,
+      base_git_ref: null,
       draft_content_temp: "",
       draft_session_id: session,
       draft_revision: 1,
@@ -148,11 +156,71 @@ describe("#202 草稿读取和丢弃", () => {
         chapter_id: id,
         draft_revision: 2,
         draft_updated_at: timestamp,
+        draft_base_chapter_revision: 1,
+        draft_base_git_ref: null,
         sync_status: "saved_to_l2"
       }).sync_status
     ).toBe("saved_to_l2");
     const current = DraftConflictCurrentSchema.parse(saved);
     expect(current).not.toHaveProperty("has_unpublished_draft");
     expect(DraftResourceSchema.safeParse(current).success).toBe(false);
+  });
+});
+
+describe("#329 草稿共同样本", () => {
+  const { known, unknown, absent, empty, unpublished, ordinary, adopt, adopted, current } = draftSamples;
+  it("正常读取和冲突快照保留真实来源，只有保存成功才承诺已知", () => {
+    for (const item of [known, unknown, absent, empty, unpublished, current]) {
+      expect(DraftResourceSchema.parse(item)).toEqual(item);
+      const expected = Object.fromEntries(
+        Object.entries(item).filter(([key]) => key !== "has_unpublished_draft")
+      );
+      expect(DraftConflictCurrentSchema.parse(expected)).toEqual(expected);
+    }
+    expect(DraftPatchResponseSchema.parse(adopted)).toEqual(adopted);
+    expect(
+      DraftPatchResponseSchema.safeParse({ ...adopted, draft_base_chapter_revision: null }).success
+    ).toBe(false);
+    for (const bad of [
+      { ...known, draft_base_chapter_revision: null },
+      { ...absent, draft_base_chapter_revision: 7 },
+      { ...known, draft_base_chapter_revision: 0 },
+      { ...known, draft_base_git_ref: "not-ref" },
+      { ...unknown, draft_base_git_ref: undefined },
+      { ...known, draft_base_chapter_revision: undefined }
+    ]) {
+      expect(DraftResourceSchema.safeParse(bad).success).toBe(false);
+      expect(DraftConflictCurrentSchema.safeParse(bad).success).toBe(false);
+    }
+  });
+
+  it("PATCH 三项版本缺一不可，采用只能显式为 true，不能回填来源列", () => {
+    for (const item of [ordinary, adopt, { ...ordinary, base_git_ref: null }])
+      expect(DraftPatchRequestSchema.parse(item)).toEqual(item);
+    for (const invalid of [
+      { chapter_revision: undefined },
+      { base_git_ref: undefined },
+      { draft_revision: undefined },
+      { adopt_current_base: false },
+      { adopt_current_base: 1 },
+      { adopt_current_base: null },
+      { draft_base_git_ref: null },
+      { draft_base_chapter_revision: 7 }
+    ]) {
+      expect(DraftPatchRequestSchema.safeParse({ ...ordinary, ...invalid }).success).toBe(false);
+    }
+  });
+
+  it.each(["文", "𠮷"])("按 Unicode 码点检查 %s 500000/500001 写入边界，保留超长旧稿读取", (point) => {
+    const limit = point.repeat(500_000);
+    expect(DraftPatchRequestSchema.parse({ ...ordinary, draft_content_temp: limit }).draft_content_temp).toBe(
+      limit
+    );
+    expect(
+      DraftPatchRequestSchema.safeParse({ ...ordinary, draft_content_temp: limit + point }).success
+    ).toBe(false);
+    expect(
+      DraftResourceSchema.parse({ ...known, draft_content_temp: limit + point }).draft_content_temp
+    ).toBe(limit + point);
   });
 });

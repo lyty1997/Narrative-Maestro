@@ -331,7 +331,7 @@ interface ChapterVersionRepository {
 **草稿写入（#175、#329）**。沿用可见性检查，在同一租户事务中先取得有效归属项目共享锁，再用
 `lockChapterForDraftWrite` 按章节 ID 与未删除条件执行 `SELECT ... FOR UPDATE`。不能把预期版本放入这个取锁条件。
 持锁至提交，先核实状态为 `USER_REVIEW / APPROVED`。项目先软删返回 `chapter.not_found`，不可编辑返回 `chapter.edit_not_allowed`。
-禁止用锁外刚读到的状态授权。以下 #329 细节随[接口候选](../api/m1-api-contract.md)在编码前确认。
+禁止用锁外刚读到的状态授权。冲突码与快照按[接口契约](../api/m1-api-contract.md) §2.2a、§7.5 和 §8.4。
 
 - `saveDraft` 在锁内依次核对草稿版本、章节主版本、当前 Git 引用和已有 L2 来源。前两类版本使用正整数，
   引用用 `IS NOT DISTINCT FROM` 或等价的空值安全比较。已有来源缺失或任一不符时，仅当本次请求明确采用且三项预期均匹配才可继续。
@@ -910,7 +910,7 @@ create/delete 与 update 共享 RLS、active owning Project 和复合 parent FK 
 ### 8.3 ChapterService.publish
 
 按[章节发布规约](../services/chapter-publish-spec.md)跨存储执行。提交前短事务核对请求与持久来源，外部写入期间不持有数据库行锁。
-最终事务按 §6.3 原子复核并执行普通或无变化清理。新增版本、事件及幂等成功原子提交。未知结果仅同键对账。
+最终事务先锁定仍可见的归属项目，再按 §6.3 原子复核并执行普通或无变化清理。新增版本、事件及幂等成功原子提交。未知结果仅同键对账。
 
 ### 8.3a AutoReviewCoordinator 与冻结审核基线
 

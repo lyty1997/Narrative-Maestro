@@ -6992,3 +6992,12 @@ Chrome 使用临时受控页面、模拟 API 与测试编辑槽，在 1440×900 
 [定向测试](../../tests/web/local-drafts.test.ts) 61 项，含认证和审核共 346 项通过。
 隔离 Chrome 145 两页 20 轮均只有一个持有者，配额不足原值不变，异常关页可接手。账号分区仅限制应用内访问。
 #209 处理版本裁决，#214 接工作台与认证切换，#162 验证完整链路。
+
+### 2026-12-14 | #329 L2 原始依据与显式采用
+
+[0023 迁移](../../packages/core/migrations/0023_chapter_draft_base.sql)保留旧草稿未知来源，拒绝未停写升级和有损降级。
+[保存](../../packages/core/src/services/chapter-draft.ts)与[发布](../../packages/core/src/services/chapter-publish.ts)核对请求和原稿依据，只有显式采用可认领，回退与审核保留原稿。
+真 PG 和 Gitea 的[并发对照](../../tests/helpers/chapter-draft-race.ts)复现旧实现会在回退后发布旧稿。
+分别移除保存来源、主版本或发布预检使 2、3、3 项失败。首审修复失去项目访问后仍可返回冲突稿及落版的问题。
+二审补齐提前拒绝的禁缓存响应，验证降级等待并发写入后拒绝丢失来源。
+[跨层样本](../../tests/helpers/draft-fixture.ts)供 #209 至 #216 复用，部署前仍须按 D8 停写并阻止旧进程重连。

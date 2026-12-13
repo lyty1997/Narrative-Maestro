@@ -12,6 +12,7 @@
 import type { ChapterStatus, DraftSubstate } from "@narrative-maestro/shared";
 
 import type { ChapterId, Page, PageQuery, ProjectId, TenantId, VolumeId } from "../context.ts";
+import type { SaveDraftCommand } from "../domain/commands.ts";
 import type { ChapterRecord } from "../domain/records.ts";
 
 export type ChapterRecordPage = Page<ChapterRecord>;
@@ -38,13 +39,8 @@ export interface ChapterStatusTransition {
   expectedRevision: number;
 }
 
-// L2 草稿保存（draft_revision 乐观锁）
-export interface DraftSaveInput {
-  chapterId: ChapterId;
-  draftContentTemp: string;
-  expectedDraftRevision: number;
-  draftSessionId: string;
-}
+// 服务与仓储必须沿用同次作者意图和同一组预期值。
+export type DraftSaveInput = SaveDraftCommand;
 export interface DraftDiscardInput {
   chapterId: ChapterId;
   expectedDraftRevision: number;
@@ -53,6 +49,8 @@ export interface DraftSaveResult {
   chapterId: ChapterId;
   draftRevision: number;
   draftUpdatedAt: Date;
+  draftBaseChapterRevision: number;
+  draftBaseGitRef: string | null;
 }
 
 // publish：在同一条 UPDATE 内原子校验三把锁 + 清草稿（§6.3）；service 从 PublishChapterCommand 映射各 expected*。

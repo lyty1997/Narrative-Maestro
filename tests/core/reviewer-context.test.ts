@@ -82,6 +82,8 @@ const CHAPTER: ChapterRecord = {
   draftRevision: 1,
   draftSessionId: null,
   draftUpdatedAt: null,
+  draftBaseChapterRevision: null,
+  draftBaseGitRef: null,
   revision: 7,
   deletedAt: null,
   createdAt: NOW,

@@ -59,6 +59,14 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
   app.use("/api/auth/*", dynamicJsonBodyLimit);
   app.route("/api/auth", createAuthLifecycleRoutes(deps));
 
+  // 草稿读取和三种可返回私稿冲突的写入统一禁止缓存。注册在认证之前以覆盖提前拒绝和 onError 响应。
+  for (const suffix of ["draft", "draft/discard", "publish"]) {
+    app.use(`/api/v1/chapters/:chapterId/${suffix}`, async (c, next) => {
+      await next();
+      c.res.headers.set("Cache-Control", "no-store");
+    });
+  }
+
   // /api/v1/*：先 auth-boundary（验 session → 挂 TenantContext），再 CSRF（非 GET/HEAD 双提交），再业务路由。
   // 注册顺序即执行顺序：use 必须先于 route，否则中间件不覆盖后挂的路由。
   // 业务 DomainError → AppError 的翻译在全局 onError 里做（经 app.route 挂载的子 app handler 抛错直达根 onError）。

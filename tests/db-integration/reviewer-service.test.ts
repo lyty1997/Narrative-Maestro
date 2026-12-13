@@ -966,6 +966,8 @@ describe("ReviewerService textual 真 PG 纵切", () => {
       );
       await chapters.saveDraft(ctx, {
         chapterId,
+        expectedRevision: detail.chapter.revision,
+        expectedBaseGitRef: detail.chapter.gitRef,
         expectedDraftRevision: detail.chapter.draftRevision,
         draftContentTemp: CURRENT_BODY,
         draftSessionId: createUuidV7()
@@ -1248,6 +1250,8 @@ describe("ReviewerService textual 真 PG 纵切", () => {
     const detail = await chapters.getChapterDetail(seed.ctx, seed.chapterId);
     await chapters.saveDraft(seed.ctx, {
       chapterId: seed.chapterId,
+      expectedRevision: detail.chapter.revision,
+      expectedBaseGitRef: detail.chapter.gitRef,
       expectedDraftRevision: detail.chapter.draftRevision,
       draftContentTemp: "待发布的草稿",
       draftSessionId: createUuidV7()
@@ -1364,6 +1368,8 @@ describe("ReviewerService textual 真 PG 纵切", () => {
     const detail = await chapters.getChapterDetail(seed.ctx, seed.chapterId);
     await chapters.saveDraft(seed.ctx, {
       chapterId: seed.chapterId,
+      expectedRevision: detail.chapter.revision,
+      expectedBaseGitRef: detail.chapter.gitRef,
       expectedDraftRevision: detail.chapter.draftRevision,
       draftContentTemp: "待发布的草稿",
       draftSessionId: createUuidV7()
@@ -1501,6 +1507,8 @@ describe("ReviewerService textual 真 PG 纵切", () => {
     expect(approvedText.latestReview?.id).toBe(prior.reportId);
     await chapters.saveDraft(ctx, {
       chapterId,
+      expectedRevision: approvedText.chapter.revision,
+      expectedBaseGitRef: approvedText.chapter.gitRef,
       expectedDraftRevision: approvedText.chapter.draftRevision,
       draftContentTemp: "内容不同的草稿",
       draftSessionId: createUuidV7()
@@ -1542,11 +1550,13 @@ describe("ReviewerService textual 真 PG 纵切", () => {
     const versions = () =>
       withTenantTransaction(ctx, (db) => db.chapterVersions.listVersions(chapterId, { limit: 10 }));
     const beforeVersions = await versions();
-    await expect(write()).rejects.toMatchObject({ code: "chapter.edit_not_allowed" });
+    // 重审推进了章节版本。发布先核实旧草稿来源，回退仍只操作正式版。
+    const code = mode === "publish" ? "chapter.draft_base_conflict" : "chapter.edit_not_allowed";
+    await expect(write()).rejects.toMatchObject({ code });
     expect(await write()).toMatchObject({
       replayed: true,
-      responseStatus: 422,
-      responseBody: { error_code: "chapter.edit_not_allowed" }
+      responseStatus: mode === "publish" ? 409 : 422,
+      responseBody: { error_code: code }
     });
     expect(commitFile.mock.calls).toHaveLength(beforeCalls);
     expect(await versions()).toEqual(beforeVersions);

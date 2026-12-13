@@ -42,6 +42,7 @@ import type { ChapterReviewOperationContext } from "./chapter-review-basis.ts";
 import { requireReviewedCurrentRule } from "./chapter-review-basis.ts";
 import {
   applySubmitForReview,
+  requireOwningProject,
   requireVisibleChapter,
   type ChapterPublishResult,
   type VersionEffect
@@ -72,7 +73,7 @@ export interface ChapterWriteDeps {
   readonly toChapterSnapshot: (chapter: ChapterRecord) => unknown;
   // publish/revert 结果 → ChapterVersionResource 快照（幂等重放与首次响应用同一份映射）。
   readonly toChapterVersionSnapshot: (result: ChapterPublishResult) => unknown;
-  // 三类章节乐观锁冲突 → JSON-safe current（由 API 边界 mapper 生成，core 不 import wire DTO）。
+  // 章节乐观锁与草稿来源冲突 → JSON-safe current（由 API 边界 mapper 生成，core 不 import wire DTO）。
   readonly toChapterConflictCurrent: ChapterConflictCurrentMapper;
   readonly toRuleConflictCurrent: (rule: Readonly<RuleRecord>) => unknown;
   readonly autoReviewWakeSink?: AutoReviewWakeSink;
@@ -294,6 +295,8 @@ export function buildVersionTx2Handler<E extends VersionEffect>(
   };
   // ── tx2：业务原子写（§4.2 / §6.1）。effect = 钩子产出 ──
   return async (tx, effect) => {
+    // 外部写期间不能持有 PG 锁。版本登记、清稿或送审前先锁住仍可见的归属项目。
+    await requireOwningProject(tx, effect.projectId, chapterId, "share");
     if (!submitForReview) {
       const chapter = await requireVisibleChapter(tx, chapterId);
       // 与 Writer 一致，先锁 Rule 再锁章节，避免 Rule PATCH 越过最终提交边界。

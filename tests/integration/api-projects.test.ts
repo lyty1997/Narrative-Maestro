@@ -121,6 +121,8 @@ const fakeChapter: ChapterRecord = {
   draftRevision: 1,
   draftSessionId: null,
   draftUpdatedAt: null,
+  draftBaseChapterRevision: null,
+  draftBaseGitRef: null,
   revision: 1,
   deletedAt: null,
   createdAt: TS,
@@ -171,7 +173,9 @@ const chapterConflictCases = [
       draft_revision: 1,
       draft_content_temp: null,
       draft_updated_at: null,
-      draft_session_id: null
+      draft_session_id: null,
+      draft_base_chapter_revision: null,
+      draft_base_git_ref: null
     }
   },
   {
@@ -958,6 +962,32 @@ describe("A.08 业务路由", () => {
     expect(await res.json()).toMatchObject({ error_code: "request.idempotency_required" });
   });
 
+  it("#329 返回私稿的路由在认证、CSRF 及大小检查提前退出时同样禁止缓存", async () => {
+    const app = buildApp();
+    for (const [suffix, method] of [
+      ["draft", "GET"],
+      ["draft", "PATCH"],
+      ["draft/discard", "POST"],
+      ["publish", "POST"]
+    ] as const) {
+      const path = `/api/v1/chapters/${CHAPTER_ID}/${suffix}`;
+      const denied = await app.request(path, { method });
+      expect(denied.status).toBe(401);
+      expect.soft(denied.headers.get("cache-control")).toBe("no-store");
+      if (method === "GET") continue;
+      const csrf = await app.request(path, { method, headers: readHeaders });
+      expect(csrf.status).toBe(403);
+      expect.soft(csrf.headers.get("cache-control")).toBe("no-store");
+    }
+    const oversized = await app.request(`/api/v1/chapters/${CHAPTER_ID}/draft/discard`, {
+      method: "POST",
+      headers: writeHeaders(`chapter.draft.discard:${CHAPTER_ID}`),
+      body: JSON.stringify({ content: "x".repeat(70 * 1024) })
+    });
+    expect(oversized.status).toBe(413);
+    expect.soft(oversized.headers.get("cache-control")).toBe("no-store");
+  });
+
   it("GET /draft 仅凭已认证租户读取，返回 no-store，错误 ID 不进入 service", async () => {
     const getDraft = vi.fn<ChapterService["getDraft"]>().mockResolvedValue({
       ...fakeChapter,
@@ -1064,6 +1094,8 @@ describe("A.08 业务路由", () => {
           return Promise.resolve({
             chapterId: CHAPTER_ID,
             draftRevision: 5,
+            draftBaseChapterRevision: 7,
+            draftBaseGitRef: "abcdeff",
             draftUpdatedAt: new Date("2026-05-26T00:00:01.000Z")
           });
         }
@@ -1074,6 +1106,8 @@ describe("A.08 业务路由", () => {
       headers: writeHeaders(), // 非幂等写：无需 Idempotency-Key，但 CSRF 双提交仍必需
       body: JSON.stringify({
         draft_content_temp: "作者编辑中的草稿",
+        chapter_revision: 7,
+        base_git_ref: "abcdeff",
         draft_revision: 4,
         draft_session_id: SESSION_ID,
         client_updated_at: "2026-05-26T00:00:00.000Z"
@@ -1084,6 +1118,8 @@ describe("A.08 业务路由", () => {
       data: {
         chapter_id: CHAPTER_ID,
         draft_revision: 5,
+        draft_base_chapter_revision: 7,
+        draft_base_git_ref: "abcdeff",
         draft_updated_at: "2026-05-26T00:00:01.000Z",
         sync_status: "saved_to_l2"
       }
@@ -1093,6 +1129,8 @@ describe("A.08 业务路由", () => {
       chapterId: CHAPTER_ID,
       draftContentTemp: "作者编辑中的草稿",
       expectedDraftRevision: 4,
+      expectedRevision: 7,
+      expectedBaseGitRef: "abcdeff",
       draftSessionId: SESSION_ID
     });
   });
@@ -1104,6 +1142,8 @@ describe("A.08 业务路由", () => {
       headers: { Cookie: "nm.session=good", "content-type": "application/json" }, // 无 X-CSRF-Token
       body: JSON.stringify({
         draft_content_temp: "x",
+        chapter_revision: 7,
+        base_git_ref: "abcdeff",
         draft_revision: 4,
         draft_session_id: SESSION_ID,
         client_updated_at: "2026-05-26T00:00:00.000Z"

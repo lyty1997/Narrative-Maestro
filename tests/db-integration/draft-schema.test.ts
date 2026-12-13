@@ -146,3 +146,63 @@ describe("#201 L2 草稿三列一致性", () => {
     });
   });
 });
+
+describe("#329 草稿来源", () => {
+  it("实际约束接受已知空引用与未知旧稿，拒绝所有部分缺失和无效字段", async () => {
+    const name = "chapters_draft_base_consistency";
+    expect(getTableConfig(chapters).checks.some((item) => item.name === name)).toBe(true);
+    await admin.begin(async (tx) => {
+      await tx`CREATE TEMP TABLE origin_probe (LIKE public.chapters INCLUDING CONSTRAINTS INCLUDING DEFAULTS) ON COMMIT DROP`;
+      await tx`INSERT INTO origin_probe(id,tenant_id,project_id,volume_id,chapter_number,title,revision,git_ref)
+        VALUES (gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),1,'测试',8,'abcdef1')`;
+      const reject = async (revision: number | null, ref: string | null) => {
+        await expect(
+          tx.savepoint(
+            (sp) => sp`UPDATE origin_probe
+          SET draft_base_chapter_revision=${revision}, draft_base_git_ref=${ref}`
+          )
+        ).rejects.toMatchObject({ code: "23514", constraint_name: name });
+      };
+      await reject(7, null);
+      await reject(7, "abcdef1");
+      await reject(null, "abcdef1");
+      await tx`UPDATE origin_probe SET draft_content_temp='',draft_session_id=${session},draft_updated_at=${updated}`;
+      for (const [rev, ref] of [
+        [null, "abcdef1"],
+        [0, null],
+        [-1, null],
+        [1, ""],
+        [1, "a".repeat(6)],
+        [1, "a".repeat(65)],
+        [1, "abcdegg"],
+        [1, "abcdef1\n"]
+      ] as const)
+        await reject(rev, ref);
+      for (const ref of [null, "ABCdef0", "a".repeat(64)]) {
+        const result =
+          await tx`UPDATE origin_probe SET draft_base_chapter_revision=7,draft_base_git_ref=${ref}
+          RETURNING draft_content_temp,draft_base_chapter_revision,draft_base_git_ref`;
+        expect(result).toEqual([
+          { draft_content_temp: "", draft_base_chapter_revision: 7, draft_base_git_ref: ref }
+        ]);
+      }
+    });
+  });
+
+  it("有未排空的章节访问时立即拒绝升级", async () => {
+    const url = process.env["DATABASE_URL"];
+    if (!url) throw new Error("缺隔离库");
+    const other = postgres(url, { max: 1, connection: { statement_timeout: 3000 } });
+    try {
+      await admin.begin(async (tx) => {
+        await tx`SELECT 1 FROM public.chapters LIMIT 0`;
+        const upgrade = readFileSync("packages/core/migrations/0023_chapter_draft_base.sql", "utf8");
+        await expect(other.begin((sp) => sp.unsafe(upgrade).simple())).rejects.toMatchObject({
+          code: "55P03"
+        });
+      });
+    } finally {
+      await other.end();
+    }
+  });
+});

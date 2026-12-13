@@ -215,7 +215,7 @@ chapters                # 章节元数据（正文走 git，不落这张表）
 ├── draft_revision      # int NOT NULL DEFAULT 1，draft_content_temp 自己的乐观锁版本号（与 chapters.revision 分离，避免高频草稿 PATCH 影响主行）
 ├── draft_session_id    # uuid NULL，最后写入草稿的会话 ID
 ├── draft_updated_at    # timestamptz NULL，服务端权威草稿更新时间
-├── draft_base_chapter_revision  # integer NULL，保存本稿时的章节主版本（#329 候选）
+├── draft_base_chapter_revision  # integer NULL，保存本稿时的章节主版本（#329）
 ├── draft_base_git_ref           # text NULL，同一时刻的 Git 引用，可为合法空引用
 ├── deleted_at          # timestamptz NULL；soft delete 标记（详见 §5 删除策略 + §6.2 partial unique index）
 ├── created_at / updated_at
@@ -238,7 +238,7 @@ revision，不另建时间戳胜负或隐式 merge。ReviewReport 冻结的 `rev
 `(tenant_id, project_id, parent_id, order_index)` 唯一。
 
 **一章一份 L2（M1.C.07 D2、D8）**。沿用 `chapters` 行，不增加平行工作稿。#329 要求保留草稿原始依据。
-以下两列与约束是编码前待确认的契约。既有 `0022` 对正文、会话、时间三列全空或全有的约束继续生效。
+`0023` 新增两列与来源约束。既有 `0022` 对正文、会话、时间三列全空或全有的约束继续生效。
 
 | 情形 | 正文 / 会话 / 时间 | `draft_base_chapter_revision` | `draft_base_git_ref` |
 |---|---|---|---|

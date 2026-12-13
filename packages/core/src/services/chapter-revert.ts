@@ -75,6 +75,8 @@ export async function revertChapter(
       // ① 读 + 预校验（只读短事务）：仅校主行 revision（revert 错误面只含 revision_conflict，不碰草稿锁）。
       const read = await deps.withTenantTransaction(effectCtx, async (tx) => {
         const chapter = await requireVisibleChapter(tx, command.chapterId);
+        // 冲突也可能携带当前快照。先核实归属项目可见，不让失效项目返回章节或私稿。
+        const project = await requireOwningProject(tx, chapter.projectId, command.chapterId);
         if (chapter.revision !== command.chapterRevision) {
           // commit 前拒（无 Gitea 孤儿）；revert 唯一冲突类型。
           throw await chapterRevisionConflict(
@@ -91,7 +93,6 @@ export async function revertChapter(
             params: { from_status: chapter.status, to_status: "REVIEWING" }
           });
         }
-        const project = await requireOwningProject(tx, chapter.projectId, command.chapterId);
         const reviewBasis = await validateChapterReviewBasis({
           tx,
           chapter,

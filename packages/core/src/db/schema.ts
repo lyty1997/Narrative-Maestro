@@ -293,6 +293,8 @@ export const chapters = pgTable(
     draftRevision: integer("draft_revision").notNull().default(1),
     draftSessionId: uuid("draft_session_id"),
     draftUpdatedAt: timestamp("draft_updated_at", { withTimezone: true }),
+    draftBaseChapterRevision: integer("draft_base_chapter_revision"),
+    draftBaseGitRef: text("draft_base_git_ref"),
     revision: integer("revision").notNull().default(1),
     deletedAt: timestamp("deleted_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
@@ -302,6 +304,13 @@ export const chapters = pgTable(
     check(
       "chapters_draft_consistency",
       sql`num_nonnulls(${table.draftContentTemp}, ${table.draftSessionId}, ${table.draftUpdatedAt}) IN (0, 3)`
+    ),
+    check(
+      "chapters_draft_base_consistency",
+      sql`(${table.draftBaseChapterRevision} IS NULL AND ${table.draftBaseGitRef} IS NULL)
+        OR (${table.draftContentTemp} IS NOT NULL AND ${table.draftBaseChapterRevision} IS NOT NULL
+            AND ${table.draftBaseChapterRevision} > 0
+            AND (${table.draftBaseGitRef} IS NULL OR ${table.draftBaseGitRef} ~ '^[0-9a-fA-F]{7,64}$'))`
     )
   ]
 );

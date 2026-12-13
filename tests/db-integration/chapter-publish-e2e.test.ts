@@ -326,10 +326,13 @@ describe.skipIf(!giteaConfigured)("A.11-P6 真 Gitea + 真 PG e2e", () => {
     content: string,
     expected: number
   ): Promise<number> {
+    const basis = await mustReadChapter(ctx, chapterId);
     const r = await withTenantTransaction(ctx, (db) =>
       db.chapters.saveDraft({
         chapterId,
         draftContentTemp: content,
+        expectedRevision: basis.revision,
+        expectedBaseGitRef: basis.gitRef,
         expectedDraftRevision: expected,
         draftSessionId: createUuidV7()
       })

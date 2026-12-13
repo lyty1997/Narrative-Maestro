@@ -77,7 +77,16 @@ export interface ChapterWithContent extends ChapterDetail {
 }
 
 export type ChapterDraft = Readonly<
-  Pick<ChapterRecord, "id" | "draftContentTemp" | "draftRevision" | "draftSessionId" | "draftUpdatedAt">
+  Pick<
+    ChapterRecord,
+    | "id"
+    | "draftContentTemp"
+    | "draftRevision"
+    | "draftSessionId"
+    | "draftUpdatedAt"
+    | "draftBaseChapterRevision"
+    | "draftBaseGitRef"
+  >
 >;
 
 // 对外服务契约：写方法组 + 版本读方法组（各自 spec 见子模块）+ 基础章节读（getChapter/listChapters）。
@@ -120,7 +129,7 @@ export interface ChapterServiceDeps {
   readonly toChapterReviewDecisionSnapshot: (result: ChapterReviewDecisionResult) => unknown;
   // publish 结果 → ChapterVersionResource 快照（边界注入；幂等重放与首次响应用同一份映射，core 不 import wire DTO）。
   readonly toChapterVersionSnapshot: (result: ChapterPublishResult) => unknown;
-  // 三类章节乐观锁冲突 → JSON-safe current（API 边界注入经 Zod 校验的 wire mapper）。
+  // 章节乐观锁与草稿来源冲突 → JSON-safe current（API 边界注入经 Zod 校验的 wire mapper）。
   readonly toChapterConflictCurrent: ChapterConflictCurrentMapper;
   readonly toRuleConflictCurrent: (rule: Readonly<RuleRecord>) => unknown;
   readonly autoReviewWakeSink?: AutoReviewWakeSink;
@@ -142,6 +151,7 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
   // 写链三操作是独立函数（createChapterOp / publishChapter / revertChapter），在此绑定 deps 组合进门面；
   // 版本读三方法由工厂返回后展开。
   const versionRead = createChapterVersionReadMethods(deps);
+  const drafts = createDraftWriteMethods(deps);
   function getChapter(ctx: TenantContext, chapterId: ChapterId): Promise<ChapterRecord> {
     return deps.withTenantTransaction(ctx, async (tx) => {
       const chapter = await requireVisibleChapter(tx, chapterId);
@@ -151,24 +161,62 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
     });
   }
 
+  // 在 key 与请求摘要核对之后复查草稿读取权。冻结快照可能早于软删除，不能靠旧请求继续读取正文。
+  // 这里仅用当下的可见性，重放的负载、状态及来源始终使用原始快照。
+  async function checkDraftReplay<T>(
+    ctx: TenantContext,
+    chapterId: ChapterId,
+    operation: Promise<IdempotentOutcome<T>>
+  ): Promise<IdempotentOutcome<T>> {
+    const outcome = await operation;
+    if (!outcome.replayed || outcome.responseStatus !== 409) return outcome;
+    const body = outcome.responseBody;
+    if (
+      typeof body === "object" &&
+      body !== null &&
+      "error_code" in body &&
+      (body.error_code === "chapter.draft_revision_conflict" ||
+        body.error_code === "chapter.draft_base_conflict")
+    ) {
+      await getChapter(ctx, chapterId);
+    }
+    return outcome;
+  }
+
   return {
     createChapter: (ctx, requestContext, command, opts) =>
       createChapterOp(deps, ctx, requestContext, command, opts),
-    publish: (ctx, requestContext, command, opts) => publishChapter(deps, ctx, requestContext, command, opts),
+    publish: (ctx, requestContext, command, opts) =>
+      checkDraftReplay(ctx, command.chapterId, publishChapter(deps, ctx, requestContext, command, opts)),
     revert: (ctx, requestContext, command, opts) => revertChapter(deps, ctx, requestContext, command, opts),
     createReviewDecision: (ctx, requestContext, command, opts) =>
       createChapterReviewDecision(deps, ctx, requestContext, command, opts),
     ...versionRead,
-    ...createDraftWriteMethods(deps),
+    ...drafts,
+    discardDraft: (ctx, requestContext, command, opts) =>
+      checkDraftReplay(ctx, command.chapterId, drafts.discardDraft(ctx, requestContext, command, opts)),
 
     getChapter,
     async getDraft(ctx, chapterId) {
       // 工作流可能在保存后继续前进。恢复仅读章节同一行的 L2 快照，不依赖可编辑状态、Git 或审核进度。
-      const { id, draftContentTemp, draftRevision, draftSessionId, draftUpdatedAt } = await getChapter(
-        ctx,
-        chapterId
-      );
-      return { id, draftContentTemp, draftRevision, draftSessionId, draftUpdatedAt };
+      const {
+        id,
+        draftContentTemp,
+        draftRevision,
+        draftSessionId,
+        draftUpdatedAt,
+        draftBaseChapterRevision,
+        draftBaseGitRef
+      } = await getChapter(ctx, chapterId);
+      return {
+        id,
+        draftContentTemp,
+        draftRevision,
+        draftSessionId,
+        draftUpdatedAt,
+        draftBaseChapterRevision,
+        draftBaseGitRef
+      };
     },
 
     getChapterDetail(ctx, chapterId) {

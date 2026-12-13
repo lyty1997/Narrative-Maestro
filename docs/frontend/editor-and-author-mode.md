@@ -130,6 +130,10 @@ off，revert 默认 on；启发式只能建议 on，不能降级 forced。condit
 正文、会话、时间及原始依据均为 null；空字符串仍是存在的草稿。GET 对任何 visible active chapter 可读，避免状态并发变化后草稿失联，
 但编辑入口与写命令仍只允许 USER_REVIEW / APPROVED。server timestamp 只用于横幅“最后修改于”提示，不参与上面的恢复裁决。
 
+**明确采用（#329）**。有稿但 `draft_base_chapter_revision=null` 表示原始依据未知。正整数配 `draft_base_git_ref=null`
+仍是已知版本。比较后作者明确选定正文，才在单次 PATCH 携带 `adopt_current_base: true` 及当时所见三项版本。
+409 后重读 Chapter 与 Draft 并重新确认。该标记不进入定时保存、强制同步、发布或旧请求重放，详见[API §7.5](../backend/api/m1-api-contract.md)。
+
 **用户主动丢弃**：二次确认后调用 `POST /api/v1/chapters/{id}/draft/discard`，body 只带当前
 `draft_revision`，并冻结 `chapter.draft.discard:<uuidv7>`。服务端成功或 same-key replay 且确认
 `has_unpublished_draft=false` 后，重读并核对本次清理后的草稿版本和空基线，仅删除精确匹配的工作副本。保留最近发布备份；409/422/5xx/未知结果保留 L1。客户端不提交旧 `draft_session_id`，它只由服务端

@@ -20,6 +20,7 @@ import type { ChapterRecord } from "../domain/records.ts";
 import { ContentSafetyDomainError, DomainError } from "../errors.ts";
 import {
   chapterWriteInvariant,
+  draftBaseConflict,
   makeChapterConflictError,
   chapterRevisionConflict,
   type ChapterConflictCurrentMapper
@@ -54,7 +55,7 @@ import type { ChapterReviewOperationContext } from "./chapter-review-basis.ts";
 import { wakeAutoReviewAfterCommit } from "./auto-review-trigger.ts";
 import type { UUIDv7 } from "@narrative-maestro/shared";
 
-// 三锁失配 → 对应 409 ConflictDomainError(final)；全中返 null。优先级：主行 revision > base git_ref > draft_revision。
+// 发布沿用主版本、Git 引用、草稿版本的冲突优先级，最后核实已有草稿的来源。
 // 既用于钩子内预校验（commit 前拒、无孤儿），也用于 tx2 publishGitRef 返 null 时再读现状定错误码（§3.5-④）。
 async function classifyPublishConflict(
   ctx: TenantContext,
@@ -81,7 +82,7 @@ async function classifyPublishConflict(
       expectedRevision: command.draftRevision
     });
   }
-  return null;
+  return draftBaseConflict(toCurrent, chapter);
 }
 
 export async function publishChapter(
@@ -109,6 +110,8 @@ export async function publishChapter(
       // ① 读 + 预校验（只读短事务，§4.1 step1）：stale 客户端在此被 final 拒，commit 前拒、无 Gitea 孤儿。
       const read = await deps.withTenantTransaction(effectCtx, async (tx) => {
         const chapter = await requireVisibleChapter(tx, command.chapterId);
+        // 冲突也可能携带当前快照。先核实归属项目可见，不让失效项目返回章节或私稿。
+        const project = await requireOwningProject(tx, chapter.projectId, command.chapterId);
         const conflict = await classifyPublishConflict(
           ctx,
           tx,
@@ -131,8 +134,6 @@ export async function publishChapter(
             params: { chapter_id: command.chapterId }
           });
         }
-        // 项目软删 / 不存在 → 章节不可发布（按 not_found 统一对外，见 requireOwningProject）。
-        const project = await requireOwningProject(tx, chapter.projectId, command.chapterId);
         const reviewBasis = await validateChapterReviewBasis({
           tx,
           chapter,
@@ -196,7 +197,7 @@ export async function publishChapter(
         );
         if (conflict !== null) throw conflict;
         throw chapterWriteInvariant(
-          "clearPublishedDraftIfCurrent 返回 null，但同事务重读后三把乐观锁仍全部匹配"
+          "clearPublishedDraftIfCurrent 返回 null，但同事务重读后三把乐观锁和草稿来源仍全部匹配"
         );
       }
       return cleared;
@@ -220,7 +221,7 @@ export async function publishChapter(
           current
         );
         if (conflict !== null) throw conflict;
-        throw chapterWriteInvariant("publishGitRef 返回 null，但同事务重读后三把乐观锁仍全部匹配");
+        throw chapterWriteInvariant("publishGitRef 返回 null，但同事务重读后三把乐观锁和草稿来源仍全部匹配");
       }
       return published;
     },

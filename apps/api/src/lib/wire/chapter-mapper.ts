@@ -107,6 +107,8 @@ function draftFields(draft: ChapterDraft) {
     chapter_id: draft.id,
     draft_revision: draft.draftRevision,
     draft_content_temp: draft.draftContentTemp,
+    draft_base_chapter_revision: draft.draftBaseChapterRevision,
+    draft_base_git_ref: draft.draftBaseGitRef,
     draft_updated_at: draft.draftUpdatedAt === null ? null : draft.draftUpdatedAt.toISOString(),
     draft_session_id: draft.draftSessionId
   };
@@ -138,6 +140,8 @@ export function draftSaveResultToResource(result: Readonly<DraftSaveResult>): Dr
     chapter_id: result.chapterId,
     draft_revision: result.draftRevision,
     draft_updated_at: result.draftUpdatedAt.toISOString(),
+    draft_base_chapter_revision: result.draftBaseChapterRevision,
+    draft_base_git_ref: result.draftBaseGitRef,
     sync_status: "saved_to_l2"
   });
 }
@@ -160,6 +164,7 @@ export function toChapterConflictCurrent(
         ...(autoReview === undefined ? {} : { auto_review: autoReview })
       });
     case "chapter.draft_revision_conflict":
+    case "chapter.draft_base_conflict":
       return DraftConflictCurrentSchema.parse(draftFields(chapter));
     case "chapter.git_ref_conflict":
       return GitRefConflictCurrentSchema.parse({

@@ -46,6 +46,7 @@ export const ERROR_MESSAGES = {
   "chapter.number_conflict": "该项目中已经存在相同章节号。",
   "chapter.revision_conflict": "章节已被更新，请先查看最新版本。",
   "chapter.draft_revision_conflict": "草稿已在其他位置更新，请先比较两个版本。",
+  "chapter.draft_base_conflict": "草稿所依据的章节版本未知或已变化，请比较后再选择。",
   "chapter.git_ref_conflict": "章节版本基线已变化，请先查看最新版本与差异。",
   "chapter.invalid_transition": "章节当前状态不允许执行此操作。",
   "chapter.streaming_locked": "章节正在生成中，暂时不能重复开始。",
@@ -147,6 +148,10 @@ function snapshotErrorParams(value: unknown): ErrorParams | null {
 }
 
 function formatErrorMessageFromSnapshot(errorCode: ErrorCode, params: ErrorParams): string {
+  if (errorCode === "chapter.draft_base_conflict") {
+    if (params["reason"] === "unknown") return "无法确认草稿来自哪一版，请与当前正文比较后再选择。";
+    if (params["reason"] === "changed") return "草稿所依据的章节版本已变化，请与当前正文比较后再选择。";
+  }
   const template = ERROR_MESSAGES[errorCode];
   return template.replaceAll(/\{([a-z][a-z0-9_]*)\}/gu, (_placeholder, name: string) =>
     formatParameter(Object.hasOwn(params, name) ? params[name] : undefined)

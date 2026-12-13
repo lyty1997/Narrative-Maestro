@@ -18,6 +18,8 @@ import type { DraftSaveResult } from "../repositories/chapter-repository.ts";
 import { DraftRevisionConflictError } from "../repositories/pg/errors.ts";
 import {
   chapterWriteInvariant,
+  chapterRevisionConflict,
+  draftBaseConflict,
   makeChapterConflictError,
   type ChapterConflictCurrentMapper
 } from "./chapter-conflict.ts";
@@ -78,16 +80,40 @@ function draftConflict(deps: DraftWriteDeps, current: ChapterRecord, expectedRev
 
 export function createDraftWriteMethods(deps: DraftWriteDeps): DraftWriteMethods {
   return {
-    // 高频 PATCH 只依赖草稿乐观锁，无持久幂等键。L2 不触发 L3 的内容安全扫描。
+    // 高频 PATCH 无持久幂等键。清理与旧保存竞争时，先报草稿冲突（#205）。
     saveDraft(ctx, command) {
       return deps.withTenantTransaction(ctx, async (tx) => {
-        await lockEditableChapter(tx, command.chapterId);
+        const current = await lockEditableChapter(tx, command.chapterId);
+        if (current.draftRevision !== command.expectedDraftRevision) {
+          throw draftConflict(deps, current, command.expectedDraftRevision);
+        }
+        if (current.revision !== command.expectedRevision) {
+          throw await chapterRevisionConflict(
+            deps.toChapterConflictCurrent,
+            ctx,
+            tx,
+            current,
+            command.expectedRevision
+          );
+        }
+        if (current.gitRef !== command.expectedBaseGitRef) {
+          throw makeChapterConflictError(deps.toChapterConflictCurrent, {
+            code: "chapter.git_ref_conflict",
+            chapter: current,
+            expectedGitRef: command.expectedBaseGitRef,
+            actualGitRef: current.gitRef
+          });
+        }
+        if (command.adoptCurrentBase !== true) {
+          const conflict = draftBaseConflict(deps.toChapterConflictCurrent, current);
+          if (conflict !== null) throw conflict;
+        }
         try {
           return await tx.chapters.saveDraft(command);
         } catch (err) {
           if (!(err instanceof DraftRevisionConflictError)) throw err;
-          const current = await requireVisibleChapter(tx, command.chapterId);
-          throw draftConflict(deps, current, command.expectedDraftRevision);
+          // 上述 FOR UPDATE 的锁一直保留到提交。已全部核对却没更新时不能虚构客户端版本冲突。
+          throw chapterWriteInvariant(`草稿锁内核验通过后条件写入未命中：${current.id}`);
         }
       });
     },
@@ -130,7 +156,9 @@ export function createDraftWriteMethods(deps: DraftWriteDeps): DraftWriteMethods
             after.draftRevision !== before.draftRevision + 1 ||
             after.draftContentTemp !== null ||
             after.draftSessionId !== null ||
-            after.draftUpdatedAt !== null
+            after.draftUpdatedAt !== null ||
+            after.draftBaseChapterRevision !== null ||
+            after.draftBaseGitRef !== null
           ) {
             throw chapterWriteInvariant(`丢弃草稿后版本或空状态异常：${chapterId}`);
           }

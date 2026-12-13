@@ -132,7 +132,6 @@ export function createChapterRoutes(deps: Readonly<ChapterRouteDeps>): Hono<AppE
   routes.get("/:chapterId/draft", async (c) => {
     const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found", "chapter_id");
     const draft = await deps.chapterService.getDraft(c.get("tenantContext"), chapterId);
-    c.header("Cache-Control", "no-store");
     return ok(c, draftToResource(draft));
   });
 
@@ -144,10 +143,13 @@ export function createChapterRoutes(deps: Readonly<ChapterRouteDeps>): Hono<AppE
     const ctx = c.get("tenantContext");
     const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found", "chapter_id");
     const body = await parseJsonBody(c, DraftPatchRequestSchema);
-    // client_updated_at 已由 schema 校验存在，但 M1 服务端不消费（draft_revision 才是并发权威锁）——不入 command。
+    // 时间仅用于排障。缺少任一比较值时 schema 已拒绝，绝不代填当前值。
     const command: SaveDraftCommand = {
       chapterId,
       draftContentTemp: body.draft_content_temp,
+      expectedRevision: body.chapter_revision,
+      expectedBaseGitRef: body.base_git_ref,
+      ...(body.adopt_current_base === true ? { adoptCurrentBase: true } : {}),
       expectedDraftRevision: body.draft_revision,
       draftSessionId: body.draft_session_id
     };
