@@ -6883,3 +6883,9 @@ Chrome 使用临时受控页面、模拟 API 与测试编辑槽，在 1440×900 
 对照前端 §9 和 API §7.5，复用 #239 详情校验、#227 精确同章同卷规则与 #101 幂等键。[MDN 的浅冻结说明](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Object/freeze)与 [TanStack Query 的缓存默认行为](https://tanstack.com/query/latest/docs/framework/react/guides/important-defaults)用于核查点击时重新读依据及逐层冻结。仅首次、修改后重生成、暂停后完整重生成可创建新身份。流中、审核、终态、未知、非交互、缺失或错位规则均不能发起。操作只保留路径、标量请求正文和独立 key、trace。出站前须核验签发对象，防止替换同键正文。
 
 两轮审查补充跨路由、旧视图、来源突变与无关时间变化。单独删除规则版本复核、放宽签发检查为浅冻结时各有 1 项失败。恢复后 `pnpm test tests/web/writer-action.test.ts tests/web/chapter-detail.test.ts tests/web/idempotency.test.ts` 通过 102 项，其中新动作测试 20 项。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过 2,362 项，1 项真实模型调用跳过。Web 生产构建通过。网络和实际渲染分属 #241、#244。
+
+### 2026-12-13 | #241 隔离 Writer 流身份与接收生命周期
+
+核对 [AbortController](https://developer.mozilla.org/en-US/docs/Web/API/AbortController/abort)、[releaseLock](https://developer.mozilla.org/en-US/docs/Web/API/ReadableStreamDefaultReader/releaseLock) 与前端 §9、API §3.2、§4、§7.5。仅接受 #240 的原请求，经 openSse、parseSse、reduceWriterStream 交付过程、终态或对账输入。单次 HTTP 锁定 request_id，同键跨握手锁定 task 和 trace，done 必须同章。停止只终止本地接收，换代和卸载隔离旧响应。已缓冲迟到帧由 reducer 拒绝，收到终态后不无限等对端关流。
+
+两轮审查发现单请求换号初版误收终态，修复并验证合法跨请求换号。移除任务绑定时 2 项失败，移除换代检查时 1 项失败。恢复后核验流锁、取消、监听器最终集合、请求次数、无缓存写入。接收专项 24 项，连同 API client、解析器、归约器及动作共 137 项通过。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过 2,386 项，1 项真实模型调用跳过。Web 生产构建通过。真实 mock SSE/API 由 #168 集成验收。

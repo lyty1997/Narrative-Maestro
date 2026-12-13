@@ -1,0 +1,252 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：将冻结的生成操作交给单个 SSE 读者，隔离同键任务身份与迟到回调。
+ */
+
+import {
+  ChapterGenerateRequestSchema,
+  UuidSchema,
+  WRITER_SSE_FRAMING_LIMITS,
+  WriterSseChunkSchema,
+  type WriterSseChunk
+} from "@narrative-maestro/shared";
+import { z } from "zod";
+import {
+  ApiClientContractError,
+  ApiError,
+  CsrfSessionEpochChangedError,
+  defineEndpoint,
+  openSse,
+  type OpenSseResult
+} from "../../api/client.ts";
+import { ApiPreResponseNetworkError } from "../../api/transport-errors.ts";
+import { SseParserError, parseSse } from "../../api/sse.ts";
+import { requireWriterOperation, type WriterOperation } from "./action.ts";
+import { createWriterStreamState, reduceWriterStream, type WriterStreamReduction } from "./stream-reducer.ts";
+
+const GENERATE = defineEndpoint({
+  method: "POST",
+  requestSchema: z.object({ chapterId: UuidSchema, body: ChapterGenerateRequestSchema }).strict(),
+  path: ({ chapterId }) => `/api/v1/chapters/${chapterId}/generate`,
+  body: ({ body }) => body,
+  eventSchema: WriterSseChunkSchema,
+  sseFramingLimits: WRITER_SSE_FRAMING_LIMITS,
+  policy: { csrf: "required", idempotency: "required", response: "sse" }
+});
+
+export interface WriterAttemptUpdate extends WriterStreamReduction {
+  readonly operation: WriterOperation;
+  readonly receiving: boolean;
+}
+
+export interface WriterTerminal extends WriterStreamReduction {
+  readonly kind: "terminal";
+  readonly operation: WriterOperation;
+  readonly taskId: string;
+}
+
+export type WriterAttemptResult =
+  | WriterTerminal
+  | (WriterStreamReduction & {
+      readonly kind: "reconcile";
+      readonly operation: WriterOperation;
+      readonly cause: unknown;
+    })
+  | { readonly kind: "detached" };
+
+export class WriterAttemptError extends Error {
+  override readonly name = "WriterAttemptError";
+  constructor(readonly reason: "busy" | "settled" | "disposed" | "request" | "task" | "trace" | "chapter") {
+    super(`Writer 流接收约束不满足（${reason}）`);
+  }
+}
+
+interface Admission {
+  busy: boolean;
+  settled: boolean;
+  taskId?: string;
+}
+
+// 弱关联到 #240 签发的不可变操作。HTTP request 可以换代，同键 task 不可换代。
+const admissions = new WeakMap<WriterOperation, Admission>();
+
+function validateIdentity(
+  operation: WriterOperation,
+  admission: Admission,
+  requestId: string | undefined,
+  chunk: WriterSseChunk
+): void {
+  if (requestId !== undefined && chunk.request_id.toLowerCase() !== requestId)
+    throw new WriterAttemptError("request");
+  if (chunk.trace_id.toLowerCase() !== operation.identity.traceId) throw new WriterAttemptError("trace");
+  if (admission.taskId !== undefined && chunk.task_id.toLowerCase() !== admission.taskId)
+    throw new WriterAttemptError("task");
+  // 非终态信封没有章节字段，只有 done 可以验证路由与流是否属于同章。
+  if (chunk.type === "done" && chunk.payload.chapter_id?.toLowerCase() !== operation.chapterId)
+    throw new WriterAttemptError("chapter");
+}
+
+function needsReconcile(error: unknown): boolean {
+  if (error instanceof ApiError) {
+    return (
+      error.errorCode === "request.idempotency_in_progress" ||
+      error.errorCode === "system.unknown" ||
+      error.errorCode === "system.dependency_unavailable"
+    );
+  }
+  if (error instanceof ApiClientContractError) {
+    return [
+      "malformed_json",
+      "malformed_error_envelope",
+      "missing_sse_body",
+      "unexpected_content_type"
+    ].includes(error.reason);
+  }
+  return (
+    error instanceof ApiPreResponseNetworkError || (error instanceof Error && error.name === "AbortError")
+  );
+}
+
+interface Attempt {
+  readonly controller: AbortController;
+  receiving: boolean;
+}
+
+const DETACHED = { kind: "detached" } as const;
+
+/** 只管理一次握手与流接收。发起后续同键请求属于对账控制器。 */
+export class WriterAttemptController {
+  #current: Attempt | undefined;
+  #disposed = false;
+
+  stopReceiving(): boolean {
+    const current = this.#current;
+    if (!current?.receiving) return false;
+    current.receiving = false;
+    current.controller.abort();
+    return true;
+  }
+
+  dispose(): void {
+    this.#disposed = true;
+    const previous = this.#current;
+    this.#current = undefined;
+    previous?.controller.abort();
+  }
+
+  async run(
+    operation: WriterOperation,
+    observe: (update: WriterAttemptUpdate) => void
+  ): Promise<WriterAttemptResult> {
+    requireWriterOperation(operation);
+    if (this.#disposed) throw new WriterAttemptError("disposed");
+    const admission: Admission = admissions.get(operation) ?? { busy: false, settled: false };
+    if (admission.busy) throw new WriterAttemptError("busy");
+    if (admission.settled) throw new WriterAttemptError("settled");
+    admission.busy = true;
+    admissions.set(operation, admission);
+    const previous = this.#current;
+    const attempt: Attempt = { controller: new AbortController(), receiving: false };
+    this.#current = attempt;
+    try {
+      previous?.controller.abort();
+      if (this.#current !== attempt) return DETACHED;
+      const result = await this.#receive(operation, admission, attempt, observe);
+      return this.#current === attempt ? result : DETACHED;
+    } finally {
+      admission.busy = false;
+      if (this.#current === attempt) this.#current = undefined;
+    }
+  }
+  async #receive(
+    operation: WriterOperation,
+    admission: Admission,
+    attempt: Attempt,
+    observe: (update: WriterAttemptUpdate) => void
+  ): Promise<WriterAttemptResult> {
+    const { signal } = attempt.controller;
+    const current = (): boolean => this.#current === attempt;
+    let reduction = reduceWriterStream(createWriterStreamState(), { type: "connect" });
+    const publish = (): void => {
+      observe({ ...reduction, operation, receiving: attempt.receiving });
+    };
+    const reconcile = (cause?: unknown): WriterAttemptResult => ({
+      kind: "reconcile",
+      operation,
+      cause,
+      ...reduceWriterStream(reduction.state, { type: signal.aborted ? "local_abort" : "stream_ended" })
+    });
+    publish();
+    if (!current()) return DETACHED;
+    let response: OpenSseResult<typeof WriterSseChunkSchema>;
+    try {
+      response = await openSse(GENERATE, {
+        input: { chapterId: operation.chapterId, body: operation.body },
+        context: { ...operation.identity, signal },
+        assertActive: () => {
+          signal.throwIfAborted();
+        }
+      });
+    } catch (error) {
+      if (!current()) return DETACHED;
+      if (needsReconcile(error)) return reconcile(error);
+      throw error;
+    }
+    if (!current()) {
+      await response.stream.cancel(signal.reason);
+      return DETACHED;
+    }
+    attempt.receiving = true;
+    try {
+      publish();
+    } catch (error) {
+      await response.stream.cancel(error);
+      throw error;
+    }
+
+    let draining: ReturnType<typeof setTimeout> | undefined;
+    let reading = true;
+    let requestId: string | undefined;
+    let terminal: WriterTerminal | undefined;
+    try {
+      for await (const chunk of parseSse(response.stream, response.eventSchema, {
+        limits: response.sseFramingLimits,
+        signal
+      })) {
+        if (!current()) return DETACHED;
+        if (signal.aborted) break;
+        reading = false;
+        validateIdentity(operation, admission, requestId, chunk);
+        reduction = reduceWriterStream(reduction.state, { type: "chunk", chunk });
+        requestId ??= chunk.request_id.toLowerCase();
+        admission.taskId ??= chunk.task_id.toLowerCase();
+        if (reduction.state.terminal === null) {
+          publish();
+        } else if (!terminal) {
+          attempt.receiving = false;
+          admission.settled = true;
+          terminal = { kind: "terminal", operation, taskId: admission.taskId, ...reduction };
+          // 已缓冲的迟到帧仍交 reducer 拒绝。下一轮事件循环即停读，不等对端无限期关闭。
+          draining = setTimeout(() => {
+            attempt.controller.abort();
+          }, 0);
+        }
+        reading = true;
+      }
+    } catch (error) {
+      if (!current()) return DETACHED;
+      if (
+        !reading ||
+        error instanceof CsrfSessionEpochChangedError ||
+        (error instanceof SseParserError && error.reason !== "truncated_event")
+      )
+        throw error;
+      return terminal ?? reconcile(error);
+    } finally {
+      if (draining !== undefined) clearTimeout(draining);
+      attempt.receiving = false;
+    }
+    return current() ? (terminal ?? reconcile()) : DETACHED;
+  }
+}
