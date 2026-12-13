@@ -94,3 +94,13 @@
 .form [role="alert"] {
   color: #7d2e24;
 }
+
+.failure {
+  display: grid;
+  gap: 0.55rem;
+  padding: 0.8rem;
+  border: 1px solid #ddb0a8;
+  border-radius: 0.65rem;
+  background: #fff4f1;
+  line-height: 1.5;
+}

@@ -19,7 +19,7 @@ import {
 import type { QueryClient } from "@tanstack/react-query";
 
 import { ApiError, type OperationIdentity } from "../../api/client.ts";
-import { classifyIdempotentWriteFailure } from "../../api/operation-utils.ts";
+import { classifyIdempotentWriteFailure, WriteDispatch } from "../../api/operation-utils.ts";
 import { createIdempotencyKey, type IdempotencyKey } from "../../api/idempotency.ts";
 import {
   isRetiredSessionQueryClient,
@@ -111,6 +111,8 @@ export const OUTLINE_DELETE_READ_TIMEOUT_MS = 30_000;
 
 type DeleteHandoff = Extract<OutlineDeleteState, { kind: "settlement_pending" | "succeeded" }>;
 interface DeleteAttempt {
+  readonly dispatch: WriteDispatch;
+  readonly wasPending: boolean;
   readonly abort: AbortController;
   readonly promise: Promise<void>;
   confirmed?: OutlineDeleteResponse;
@@ -172,6 +174,7 @@ export function createOutlineDeleteController(
       if (!tree || findOutlineTreeNode(tree, outlineId)) return state;
     }
     if ((state.kind !== "submitting" && state.kind !== "reconciling") || active?.rejected) return undefined;
+    if (active && !active.wasPending && !active.dispatch.mayHaveWritten) return undefined;
     const interrupted = new Error("已离开工作台，请重新读取删除结果。");
     if (active?.confirmed)
       return {
@@ -212,7 +215,7 @@ export function createOutlineDeleteController(
     const promise = new Promise<void>((resolve) => {
       settle = resolve;
     });
-    const owner: DeleteAttempt = { abort, promise };
+    const owner: DeleteAttempt = { abort, promise, wasPending, dispatch: new WriteDispatch() };
     active = owner;
     publish({ kind: mode === "write" ? "submitting" : "reconciling", operation });
     const valid = (): boolean =>
@@ -279,13 +282,18 @@ export function createOutlineDeleteController(
               assertWriteActive
             ),
           abort.signal,
-          assertActive
+          assertActive,
+          owner.dispatch
         );
         response = Object.freeze(OutlineDeleteResponseSchema.parse(value));
         if (response.outline_id !== outlineId || response.revision !== operation.body.revision + 1)
           throw new OutlineDeleteResponseError("删除响应与冻结身份或 revision 不一致");
       } catch (error: unknown) {
         if (!valid()) return;
+        if (!owner.dispatch.mayHaveWritten && !wasPending) {
+          finish({ kind: "ready", error });
+          return;
+        }
         if (
           error instanceof ApiError &&
           error.httpStatus === 404 &&
@@ -341,7 +349,7 @@ export function createOutlineDeleteController(
           if (valid()) finish({ kind: "has_children", operation, error, readError });
           return;
         }
-        if (classifyIdempotentWriteFailure(error, wasPending, []) === "unknown") {
+        if (classifyIdempotentWriteFailure(error, wasPending, [], owner.dispatch) === "unknown") {
           publish({ kind: "reconciling", operation });
           return reconcile(error);
         }

@@ -12,9 +12,15 @@ import { useMemo } from "react";
 
 import { createOutlineTreeQueryOptions } from "../../api/query-options.ts";
 import { isRetiredSessionQueryClient } from "../../api/session-query-client.ts";
+import { useViewRefetch, type ViewRefetch } from "../../api/use-view-refetch.ts";
 import { fetchOutlineTree } from "./api.ts";
 
-export function useOutlineTree(canonicalProjectId: string): UseQueryResult<OutlineTreeResponse> {
+export function useOutlineTree(
+  canonicalProjectId: string
+): Pick<
+  UseQueryResult<OutlineTreeResponse>,
+  "status" | "fetchStatus" | "isPending" | "isSuccess" | "isError" | "data" | "error" | "isFetching"
+> & { readonly refetch: ViewRefetch } {
   const client = useQueryClient();
   const options = useMemo(
     () => ({
@@ -26,5 +32,17 @@ export function useOutlineTree(canonicalProjectId: string): UseQueryResult<Outli
     }),
     [canonicalProjectId, client]
   );
-  return useQuery(options);
+  const query = useQuery(options);
+  const refetch = useViewRefetch(client, canonicalProjectId, options.queryKey, query.refetch);
+  return {
+    status: query.status,
+    fetchStatus: query.fetchStatus,
+    isPending: query.isPending,
+    isSuccess: query.isSuccess,
+    isError: query.isError,
+    isFetching: query.isFetching,
+    data: query.data,
+    error: query.error,
+    refetch
+  };
 }

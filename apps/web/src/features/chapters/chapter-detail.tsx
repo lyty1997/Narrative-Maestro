@@ -13,6 +13,7 @@ import * as React from "react";
 import { presentApiError } from "../../api/errors.ts";
 import { presentChapterStatus, presentDraftStatus } from "../../api/statuses.ts";
 import { AppState } from "../../ui/app-state.tsx";
+import { SessionDate } from "../auth/session-date.tsx";
 import { useWorkspaceProject } from "../workspace/project-context.tsx";
 import { workspaceModulePath } from "../workspace/routes.ts";
 import { ChapterProjectMismatchError } from "./detail-api.ts";
@@ -185,7 +186,7 @@ function ProjectChapterDetail({
               {chapter.draft_updated_at === null ? (
                 "暂无"
               ) : (
-                <time dateTime={chapter.draft_updated_at}>{chapter.draft_updated_at.slice(0, 10)}</time>
+                <SessionDate instant={chapter.draft_updated_at} />
               )}
             </dd>
           </div>

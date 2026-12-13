@@ -330,6 +330,7 @@ describe("useProjectDetail project switch isolation", () => {
     await waitFor(() => {
       expect(view.result.current.project?.title).toBe("甲项目");
     });
+    const oldRefresh = view.result.current.refetch;
     view.rerender({ projectId: PROJECT_B });
     expect(view.result.current.isPending).toBe(true);
     expect(view.result.current.project).toBeNull();
@@ -344,6 +345,8 @@ describe("useProjectDetail project switch isolation", () => {
     expect(view.result.current.project).toBeNull();
     expect(client.getQueryData(qk.project(PROJECT_A))).toEqual(projectResource(PROJECT_A));
     expect(client.getQueryData(qk.project(PROJECT_B))).toBeUndefined();
+    await expect(oldRefresh()).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it("unmount abort 当前 signal，迟到响应不能写入 Project cache", async () => {

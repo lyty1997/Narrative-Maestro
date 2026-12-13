@@ -139,11 +139,28 @@ const ChapterResourceFieldsSchema = z.object({
   created_at: IsoDateSchema,
   updated_at: IsoDateSchema
 });
-export const ChapterResourceSchema = ChapterResourceFieldsSchema.superRefine((chapter, ctx) => {
-  if ((chapter.status === "REVIEWING") !== (chapter.auto_review !== undefined)) {
-    ctx.addIssue({ code: "custom", path: ["auto_review"], message: "自动审核状态与章节状态不一致" });
+// Writer 只在 DRAFTING 生成或暂停。完成后 done 可随审核、批准或阻塞保留，
+// 但下一次生成的两个待命状态必须已经清空子状态。
+function validateDraftState(
+  chapter: Pick<z.infer<typeof ChapterResourceFieldsSchema>, "status" | "draft_substate">,
+  ctx: z.RefinementCtx
+): void {
+  const { status, draft_substate } = chapter;
+  if (
+    (status !== "DRAFTING" && (draft_substate === "streaming" || draft_substate === "paused")) ||
+    ((status === "BACKLOG" || status === "REVISING") && draft_substate !== null)
+  ) {
+    ctx.addIssue({ code: "custom", path: ["draft_substate"], message: "草稿子状态与章节状态不一致" });
   }
-});
+}
+
+export const ChapterResourceSchema = ChapterResourceFieldsSchema.superRefine(validateDraftState).superRefine(
+  (chapter, ctx) => {
+    if ((chapter.status === "REVIEWING") !== (chapter.auto_review !== undefined)) {
+      ctx.addIssue({ code: "custom", path: ["auto_review"], message: "自动审核状态与章节状态不一致" });
+    }
+  }
+);
 export type ChapterResource = z.infer<typeof ChapterResourceSchema>;
 
 // 列表项不暴露正文、报告或自动审核详情；状态只在详情投影。
@@ -151,7 +168,7 @@ export const ChapterSummarySchema = ChapterResourceFieldsSchema.omit({
   content_markdown: true,
   latest_review: true,
   auto_review: true
-});
+}).superRefine(validateDraftState);
 export type ChapterSummary = z.infer<typeof ChapterSummarySchema>;
 
 export const ChapterCreateRequestSchema = z

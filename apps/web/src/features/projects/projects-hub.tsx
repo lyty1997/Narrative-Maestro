@@ -13,14 +13,13 @@ import { useAppRouter } from "../../api/navigation.ts";
 import { presentProjectStatus } from "../../api/statuses.ts";
 import { AppState } from "../../ui/app-state.tsx";
 import { useAuthSession } from "../auth/provider.tsx";
+import { formatSessionDate } from "../auth/session-date.tsx";
 import { projectInspirationPath } from "../workspace/routes.ts";
 import { CreateProjectForm } from "./create-project-form.tsx";
 import type { ProjectListItem } from "./api.ts";
 import { useProjectCreate, type ProjectCreateController } from "./use-project-create.ts";
 import { useProjectList } from "./use-project-list.ts";
 import styles from "./projects-hub.module.css";
-
-const DEFAULT_TIME_ZONE = "Asia/Shanghai";
 
 export interface ProjectsHubListState {
   readonly projects: readonly ProjectListItem[];
@@ -68,35 +67,6 @@ function observe(operation: Promise<unknown>): void {
   void operation.catch(() => undefined);
 }
 
-function formatUpdatedAt(isoDate: string, timeZone: string): string {
-  const options: Intl.DateTimeFormatOptions = {
-    day: "2-digit",
-    month: "2-digit",
-    timeZone,
-    year: "numeric"
-  };
-  let formatter: Intl.DateTimeFormat;
-  try {
-    formatter = new Intl.DateTimeFormat("en-US", options);
-  } catch (error: unknown) {
-    if (!(error instanceof RangeError)) {
-      throw error instanceof Error
-        ? error
-        : new Error("Project timezone formatter 初始化失败", { cause: error });
-    }
-    formatter = new Intl.DateTimeFormat("en-US", { ...options, timeZone: DEFAULT_TIME_ZONE });
-  }
-  const parts = formatter.formatToParts(new Date(isoDate));
-  const calendar = new Map(parts.map((part) => [part.type, part.value]));
-  const year = calendar.get("year");
-  const month = calendar.get("month");
-  const day = calendar.get("day");
-  if (year === undefined || month === undefined || day === undefined) {
-    throw new Error("Project updated_at 无法投影为会话日历日期");
-  }
-  return `${year}.${month}.${day}`;
-}
-
 function ProjectCard({
   project,
   timeZone
@@ -116,7 +86,7 @@ function ProjectCard({
               {status.label}
             </span>
             <time className={styles["projectTime"]} dateTime={project.updated_at}>
-              更新于 {formatUpdatedAt(project.updated_at, timeZone)}
+              更新于 {formatSessionDate(project.updated_at, timeZone, ".")}
             </time>
           </span>
           <strong className={styles["projectTitle"]}>{project.title}</strong>

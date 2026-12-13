@@ -8,7 +8,6 @@ import { createUuidV7 } from "@narrative-maestro/shared";
 import {
   infiniteQueryOptions,
   queryOptions,
-  replaceEqualDeep,
   type InfiniteData,
   type Query,
   type QueryClient,
@@ -17,6 +16,7 @@ import {
   type UseQueryOptions
 } from "@tanstack/react-query";
 
+import { isTemporaryApiReadFailure } from "./client.ts";
 import {
   canonicalizeRuleListFilters,
   qk,
@@ -60,55 +60,108 @@ interface CursorReadProof {
   readonly client: QueryClient;
   readonly query: Query;
   readonly generation: number;
+  readonly prefix?: CursorCommit;
+  lastPage?: CursorPage;
 }
 
-// 不同 observer 可以替换 query options；页的读取证明必须随页共享，不能归某个 render 所有。
+interface CursorCommit {
+  readonly data: unknown;
+  readonly generation: number;
+  readonly updateCount: number;
+}
+
+// 取消会回滚 Query.state（含 isInvalidated），不会撤销显式失效。每次提交都把
+// 数据引用和代次绑定到实际 Query，首页、整链刷新和续页使用同一份证据。
+const cursorCommits = new WeakMap<object, CursorCommit>();
+const temporaryPageFailures = new WeakMap<Error, CursorCommit>();
+const cursorReads = new WeakMap<AbortSignal, CursorReadProof>();
 const cursorReadProofs = new WeakMap<object, CursorReadProof>();
+
+export function hasVerifiedCursorPages(client: QueryClient, query: Pick<Query, "state">): boolean {
+  const commit = cursorCommits.get(query);
+  const { state } = query;
+  if (
+    !commit ||
+    commit.data !== state.data ||
+    commit.updateCount !== state.dataUpdateCount ||
+    commit.generation !== queryInvalidationGeneration(client, query) ||
+    isRetiredSessionQueryClient(client)
+  )
+    return false;
+  if (state.status === "success") return !state.isInvalidated;
+  // 只有沿这份快照续页的临时错误才可保留原行，刷新失败不能降级为续页失败。
+  return (
+    state.status === "error" &&
+    state.fetchMeta?.fetchMore?.direction === "forward" &&
+    state.error !== null &&
+    temporaryPageFailures.get(state.error) === commit
+  );
+}
 
 function assertCursorReadProof(proof: CursorReadProof): void {
   if (
     isRetiredSessionQueryClient(proof.client) ||
     proof.client.getQueryCache().get(proof.query.queryHash) !== proof.query ||
-    queryInvalidationGeneration(proof.client, proof.query) !== proof.generation
+    queryInvalidationGeneration(proof.client, proof.query) !== proof.generation ||
+    (proof.prefix !== undefined &&
+      (cursorCommits.get(proof.query) !== proof.prefix || !hasVerifiedCursorPages(proof.client, proof.query)))
   )
     throw new CursorReadAuthorityError("列表读取期间已失效，请重新读取");
 }
 
-function createCursorReadFence() {
-  const reads = new WeakMap<AbortSignal, CursorReadProof>();
-  return async <TPage extends CursorPage>(
-    client: QueryClient,
-    key: QueryKey,
-    signal: AbortSignal,
-    fetchPage: () => Promise<TPage>
-  ): Promise<TPage> => {
-    let proof = reads.get(signal);
-    if (proof === undefined) {
-      const query = client.getQueryCache().find({ queryKey: key, exact: true });
-      const generation = query && queryInvalidationGeneration(client, query);
-      if (query === undefined || generation === undefined)
-        throw new CursorReadAuthorityError("列表读取缺少可验证的查询身份");
-      proof = { client, query, generation };
-      reads.set(signal, proof);
-    }
-    assertCursorReadProof(proof);
+async function readCursorPage<TPage extends CursorPage>(
+  {
+    client,
+    queryKey,
+    signal,
+    pageParam
+  }: { client: QueryClient; queryKey: QueryKey; signal: AbortSignal; pageParam: string | null },
+  fetchPage: () => Promise<TPage>
+): Promise<TPage> {
+  let proof = cursorReads.get(signal);
+  if (proof === undefined) {
+    const query = client.getQueryCache().find({ queryKey, exact: true });
+    const generation = query && queryInvalidationGeneration(client, query);
+    if (query === undefined || generation === undefined)
+      throw new CursorReadAuthorityError("列表读取缺少可验证的查询身份");
+    // 仅首个请求已有 cursor 时才是续页。整链重读的后续页共用本轮的 signal。
+    const prefix = pageParam === null ? undefined : cursorCommits.get(query);
+    if (pageParam !== null && !prefix) throw new CursorReadAuthorityError("列表缺少已验证的首页");
+    proof = { client, query, generation, ...(prefix ? { prefix } : {}) };
+    cursorReads.set(signal, proof);
+  }
+  assertCursorReadProof(proof);
+  try {
     const page = await fetchPage();
     signal.throwIfAborted();
     assertCursorReadProof(proof);
+    // 整链重读只提交最后一页。中间页不能再被单独回填，冒充另一次成功。
+    if (proof.lastPage) cursorReadProofs.delete(proof.lastPage);
+    proof.lastPage = page;
     cursorReadProofs.set(page, proof);
     return page;
-  };
+  } catch (error) {
+    if (proof.prefix && !signal.aborted && error instanceof Error && isTemporaryApiReadFailure(error))
+      temporaryPageFailures.set(error, proof.prefix);
+    throw error;
+  }
 }
 
-/** Query 在 queryFn 后才提交；同一检查还必须覆盖这两步之间的同步失效。 */
-export function assertCursorReadCommit(next: unknown): void {
-  if (!next || typeof next !== "object" || !("pages" in next) || !Array.isArray(next.pages)) return;
+/** 在 Query 发布 success 前复核；select 产生的行数组和手工写入都不产生读取证明。 */
+function commitCursorRead(_previous: unknown, next: unknown): unknown {
+  if (!next || typeof next !== "object" || !("pages" in next) || !Array.isArray(next.pages)) return next;
   const last: unknown = next.pages.at(-1);
-  if (!last || typeof last !== "object") return;
+  if (!last || typeof last !== "object") return next;
   const proof = cursorReadProofs.get(last);
-  if (proof === undefined) return;
+  if (proof === undefined) return next;
   cursorReadProofs.delete(last);
   assertCursorReadProof(proof);
+  cursorCommits.set(proof.query, {
+    data: next,
+    generation: proof.generation,
+    updateCount: proof.query.state.dataUpdateCount + 1
+  });
+  return next;
 }
 
 export interface QueryOperationContext {
@@ -165,16 +218,49 @@ export type CursorPageFetcher<TRequest, TPage extends CursorPage> = (
   context: QueryOperationContext
 ) => Promise<TPage>;
 
+interface CursorChain<Page> {
+  restore(data: InfiniteData<Page, string | null>): void;
+  append(page: Page, param: string | null): void;
+}
+
+/** 在写入缓存前逐页校验。整链刷新从空链开始，只有独立续页才恢复已验证的前缀。 */
+export function withCursorChain<Request extends { readonly cursor?: string }, Page extends CursorPage>(
+  client: QueryClient,
+  key: QueryKey,
+  fetchPage: CursorPageFetcher<Request, Page>,
+  createChain: () => CursorChain<Page>
+): CursorPageFetcher<Request, Page> {
+  const reads = new WeakMap<AbortSignal, CursorChain<Page>>();
+  return async (request, context) => {
+    let chain = reads.get(context.signal);
+    if (!chain) {
+      chain = createChain();
+      if (request.cursor !== undefined) {
+        const data = client.getQueryData<InfiniteData<Page, string | null>>(key);
+        if (!data) throw new CursorReadAuthorityError("列表缺少已验证的首页");
+        chain.restore(data);
+      }
+      reads.set(context.signal, chain);
+    }
+    const page = await fetchPage(request, context);
+    context.signal.throwIfAborted();
+    chain.append(page, request.cursor ?? null);
+    return page;
+  };
+}
+
 export type ResourceFetcher<TRequest, TData> = (
   request: TRequest,
   context: QueryOperationContext
 ) => Promise<TData>;
 
+// 同一 Query.fetch 在重试前可能换用另一观察者的 queryFn。signal 才是这次读取的
+// 共享身份，下一次独立读取（即使 key 相同）会得到新的 signal。
+const contextBySignal = new WeakMap<AbortSignal, QueryOperationContext>();
+
 export function createQueryOperationContextOwner(
   createTraceId: QueryTraceIdFactory = createUuidV7
 ): (signal: AbortSignal) => QueryOperationContext {
-  // TanStack 同一 Query.fetch 的 retry 与 infinite 多页共用 signal；新 fetch 以新 signal 隔离 trace。
-  const contextBySignal = new WeakMap<AbortSignal, QueryOperationContext>();
   return (signal) => {
     let context = contextBySignal.get(signal);
     if (context === undefined) {
@@ -342,7 +428,6 @@ export function createProjectListInfiniteQueryOptions<TPage extends CursorPage>(
   createTraceId: QueryTraceIdFactory = createUuidV7
 ): CursorInfiniteQueryOptions<TPage, ProjectListQueryKey> {
   const operationContext = createQueryOperationContextOwner(createTraceId);
-  const read = createCursorReadFence();
   return infiniteQueryOptions<
     TPage,
     Error,
@@ -353,13 +438,10 @@ export function createProjectListInfiniteQueryOptions<TPage extends CursorPage>(
     queryKey: qk.projects(),
     initialPageParam: null as string | null,
     queryFn: (context) =>
-      read(context.client, context.queryKey, context.signal, () =>
+      readCursorPage(context, () =>
         fetchPage(projectListPageRequestFromContext(context), operationContext(context.signal))
       ),
-    structuralSharing: (previous, next) => {
-      assertCursorReadCommit(next);
-      return replaceEqualDeep(previous, next);
-    },
+    structuralSharing: commitCursorRead,
     getNextPageParam: (lastPage) => lastPage.next_cursor
   });
 }
@@ -404,7 +486,6 @@ export function createRuleListInfiniteQueryOptions<TPage extends CursorPage>(
   createTraceId: QueryTraceIdFactory = createUuidV7
 ): CursorInfiniteQueryOptions<TPage, RuleListQueryKey> {
   const operationContext = createQueryOperationContextOwner(createTraceId);
-  const read = createCursorReadFence();
   return infiniteQueryOptions<
     TPage,
     Error,
@@ -416,13 +497,10 @@ export function createRuleListInfiniteQueryOptions<TPage extends CursorPage>(
     initialPageParam: null as string | null,
     // filters 只能来自 context.queryKey；fetcher 不会再收到一份可能漂移的闭包输入。
     queryFn: (context) =>
-      read(context.client, context.queryKey, context.signal, () =>
+      readCursorPage(context, () =>
         fetchPage(ruleListPageRequestFromContext(context), operationContext(context.signal))
       ),
-    structuralSharing: (_previous, next) => {
-      assertCursorReadCommit(next);
-      return next;
-    },
+    structuralSharing: commitCursorRead,
     getNextPageParam: (lastPage) => lastPage.next_cursor
   });
 }
@@ -433,7 +511,6 @@ export function createChapterListInfiniteQueryOptions<TPage extends CursorPage>(
   createTraceId: QueryTraceIdFactory = createUuidV7
 ): CursorInfiniteQueryOptions<TPage, ChapterListQueryKey> {
   const operationContext = createQueryOperationContextOwner(createTraceId);
-  const read = createCursorReadFence();
   return infiniteQueryOptions<
     TPage,
     Error,
@@ -444,13 +521,10 @@ export function createChapterListInfiniteQueryOptions<TPage extends CursorPage>(
     queryKey: qk.chapters(projectId),
     initialPageParam: null as string | null,
     queryFn: (context) =>
-      read(context.client, context.queryKey, context.signal, () =>
+      readCursorPage(context, () =>
         fetchPage(chapterListPageRequestFromContext(context), operationContext(context.signal))
       ),
-    structuralSharing: (previous, next) => {
-      assertCursorReadCommit(next);
-      return replaceEqualDeep(previous, next);
-    },
+    structuralSharing: commitCursorRead,
     getNextPageParam: (lastPage) => lastPage.next_cursor
   });
 }

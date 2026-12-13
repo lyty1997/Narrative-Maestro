@@ -10,16 +10,21 @@ import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import LinkModule from "next/link.js";
 import * as React from "react";
 
-import { presentApiError } from "../../api/errors.ts";
+import { missingProjectError, presentApiError, type KnownApiErrorPresentation } from "../../api/errors.ts";
 import { useAppRouter } from "../../api/navigation.ts";
+import { qk } from "../../api/query-keys.ts";
 import { isRetiredSessionQueryClient } from "../../api/session-query-client.ts";
 import { presentChapterStatus, presentDraftStatus } from "../../api/statuses.ts";
+import { ErrorReferences } from "../../ui/app-error-state.tsx";
 import { AppState } from "../../ui/app-state.tsx";
+import { AppStateFrame } from "../../ui/app-state-frame.tsx";
+import { SessionDate } from "../auth/session-date.tsx";
 import { useWorkspaceProject } from "../workspace/project-context.tsx";
 import { chapterDetailPath } from "../workspace/routes.ts";
 import type { ChapterListItem } from "./api.ts";
 import {
   acquireChapterCreateOwner,
+  chapterCreateMissingProject,
   type ChapterCreateController,
   type ChapterCreateState
 } from "./create-controller.ts";
@@ -38,7 +43,7 @@ function useCreateOwner(
     client: QueryClient;
     owner: ChapterCreateController;
   } | null>(null);
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
     const { controller: owner, release } = acquireChapterCreateOwner(projectId, client);
     setBinding({ projectId, client, owner });
     return release;
@@ -80,8 +85,7 @@ function ChapterCard({ chapter }: Readonly<{ chapter: ChapterListItem }>): React
         </span>
         {chapter.draft_updated_at === null ? null : (
           <span className={styles["draftTime"]}>
-            草稿更新于{" "}
-            <time dateTime={chapter.draft_updated_at}>{chapter.draft_updated_at.slice(0, 10)}</time>
+            草稿更新于 <SessionDate instant={chapter.draft_updated_at} />
           </span>
         )}
         <span className={styles["open"]}>查看章节 →</span>
@@ -192,25 +196,37 @@ function ChapterList({
   );
 }
 
-function ProjectChapterIndex({ projectId }: Readonly<{ projectId: string }>): React.ReactElement {
+function AvailableProjectChapters({
+  projectId,
+  query,
+  onProjectMissing
+}: Readonly<{
+  projectId: string;
+  query: ChapterListQueryResult;
+  onProjectMissing: (error: KnownApiErrorPresentation) => void;
+}>): React.ReactElement | null {
   const client = useQueryClient();
   const router = useAppRouter();
-  const query = useChapterList(projectId);
   const { owner, state } = useCreateOwner(projectId, client);
   const createRef = React.useRef<HTMLElement>(null);
   const navigated = React.useRef<string | null>(null);
   const [navigationError, setNavigationError] = React.useState(false);
   const [destination, setDestination] = React.useState<string | null>(null);
-  const presentation = presentApiError(query.error);
-  const unauthorized = query.isError && presentation.kind === "api_error" && presentation.httpStatus === 401;
-  const missing =
-    query.isError &&
-    presentation.kind === "api_error" &&
-    presentation.httpStatus === 404 &&
-    presentation.errorCode === "project.not_found";
+  const missing = React.useMemo(() => chapterCreateMissingProject(state), [state]);
+  const blocked = React.useRef(false);
+  const blockProject = React.useCallback(
+    (error: KnownApiErrorPresentation) => {
+      blocked.current = true;
+      onProjectMissing(error);
+    },
+    [onProjectMissing]
+  );
+  React.useLayoutEffect(() => {
+    if (missing) blockProject(missing);
+  }, [missing, blockProject]);
   const navigateCreated = React.useCallback(() => {
     if (
-      unauthorized ||
+      blocked.current ||
       missing ||
       isRetiredSessionQueryClient(client) ||
       owner?.projectId !== projectId ||
@@ -239,33 +255,12 @@ function ProjectChapterIndex({ projectId }: Readonly<{ projectId: string }>): Re
     setDestination(path);
     // 成功由控制器确认；消费结果后返回列表不会重复跳转或重新发送。
     owner.startNew();
-  }, [client, missing, owner, projectId, router, state, unauthorized]);
+  }, [client, missing, owner, projectId, router, state]);
   React.useEffect(() => {
     if (!navigationError) navigateCreated();
   }, [navigateCreated, navigationError]);
 
-  if (unauthorized)
-    return (
-      <AppState
-        model={{
-          kind: "unauthorized",
-          title: "登录状态已失效",
-          description: "请重新登录后查看章节。",
-          actions: []
-        }}
-      />
-    );
-  if (missing)
-    return (
-      <AppState
-        model={{
-          kind: "not_found",
-          title: "找不到该项目",
-          description: "项目可能已删除，或不属于当前工作区。",
-          actions: []
-        }}
-      />
-    );
+  if (missing) return null;
   return (
     <section className={styles["index"]} aria-labelledby="chapter-index-title">
       <header className={styles["header"]}>
@@ -311,12 +306,63 @@ function ProjectChapterIndex({ projectId }: Readonly<{ projectId: string }>): Re
           ) : owner === null ? (
             <p>正在准备创建表单…</p>
           ) : (
-            <ChapterCreateFormView controller={owner} />
+            <ChapterCreateFormView controller={owner} onProjectMissing={blockProject} />
           )}
         </section>
       </div>
     </section>
   );
+}
+
+// 只要旧条目仍在缓存中，重新进入页面也要等新的列表确认项目存在。
+const missingProjects = new WeakSet<object>();
+
+function ProjectChapterIndex({ projectId }: Readonly<{ projectId: string }>): React.ReactElement {
+  const client = useQueryClient();
+  const query = useChapterList(projectId);
+  const entry = client.getQueryCache().find({ queryKey: qk.chapters(projectId), exact: true });
+  const [reported, setReported] = React.useState<KnownApiErrorPresentation | null>(null);
+  const presentation = presentApiError(query.error);
+  const missing = React.useMemo(() => missingProjectError(query.error) ?? reported, [query.error, reported]);
+  React.useLayoutEffect(() => {
+    if (!entry) return;
+    if (missing) {
+      missingProjects.add(entry);
+      observe(
+        client.invalidateQueries({ queryKey: qk.chapters(projectId), exact: true, refetchType: "none" })
+      );
+      observe(client.invalidateQueries({ queryKey: qk.rulesRoot(projectId), refetchType: "none" }));
+    } else if (query.isSuccess) missingProjects.delete(entry);
+  }, [client, entry, missing, projectId, query.isSuccess]);
+  if (query.isError && presentation.kind === "api_error" && presentation.httpStatus === 401)
+    return (
+      <AppState
+        model={{
+          kind: "unauthorized",
+          title: "登录状态已失效",
+          description: "请重新登录后查看章节。",
+          actions: []
+        }}
+      />
+    );
+  if (missing)
+    return (
+      <AppStateFrame
+        eyebrow="未找到内容"
+        title="找不到该项目"
+        description="项目可能已删除，或不属于当前工作区。"
+        role="status"
+        tone="neutral"
+        actions={[]}
+      >
+        <div className={styles["missingReferences"]}>
+          <ErrorReferences references={missing.references} />
+        </div>
+      </AppStateFrame>
+    );
+  if (entry && missingProjects.has(entry) && !query.isSuccess)
+    return <ChapterList query={query} focusCreate={null} />;
+  return <AvailableProjectChapters projectId={projectId} query={query} onProjectMissing={setReported} />;
 }
 
 export function ChapterIndex(): React.ReactElement {

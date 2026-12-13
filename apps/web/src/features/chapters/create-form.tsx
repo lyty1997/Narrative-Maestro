@@ -8,7 +8,8 @@
 
 import * as React from "react";
 
-import { presentApiError } from "../../api/errors.ts";
+import { missingProjectError, presentApiError, type KnownApiErrorPresentation } from "../../api/errors.ts";
+import { ErrorReferences } from "../../ui/app-error-state.tsx";
 import { useRuleList } from "../rules/use-rule-list.ts";
 import { ChapterCreateBodySchema } from "./create-api.ts";
 import {
@@ -31,12 +32,14 @@ function ChapterRuleSelector({
   chapterNumber,
   selectedId,
   controller,
+  onProjectMissing,
   register
 }: Readonly<{
   projectId: string;
   chapterNumber: number;
   selectedId: string | null;
   controller: ChapterCreateController;
+  onProjectMissing: ((error: KnownApiErrorPresentation) => void) | undefined;
   register: (reader: RuleReader) => () => void;
 }>): React.ReactElement {
   const query = useRuleList(projectId, { chapter_number: chapterNumber });
@@ -46,6 +49,11 @@ function ChapterRuleSelector({
     () => register({ projectId, chapterNumber, read: query.readCurrentRules }),
     [register, projectId, chapterNumber, query.readCurrentRules]
   );
+  const missing = React.useMemo(() => missingProjectError(query.error), [query.error]);
+  React.useLayoutEffect(() => {
+    if (missing) onProjectMissing?.(missing);
+  }, [missing, onProjectMissing]);
+  if (missing) return <p role="alert">{missing.message}</p>;
   const rule = query.rules[0];
   const selectedVisible = selectedId === null || rule?.id.toLowerCase() === selectedId;
   return (
@@ -109,8 +117,12 @@ function ChapterRuleSelector({
 }
 
 export function ChapterCreateFormView({
-  controller
-}: Readonly<{ controller: ChapterCreateController }>): React.ReactElement {
+  controller,
+  onProjectMissing
+}: Readonly<{
+  controller: ChapterCreateController;
+  onProjectMissing?: (error: KnownApiErrorPresentation) => void;
+}>): React.ReactElement {
   const projectId = controller.projectId;
   const state = React.useSyncExternalStore(
     controller.subscribe,
@@ -141,20 +153,17 @@ export function ChapterCreateFormView({
     if (current.kind === "editing") controller.setForm({ ...current.form, ...patch });
   };
   // 未知结果已有明确的继续确认说明，避免通用错误文案诱导用户另起请求。
-  const error = state.kind === "editing" ? state.error : null;
-  const message =
-    error instanceof ChapterCreateInputError
-      ? error.message
-      : error === null
-        ? null
-        : presentApiError(error).message;
+  const error = state.kind === "editing" || state.kind === "settlement_pending" ? state.error : null;
+  const presentation =
+    error === null || error instanceof ChapterCreateInputError ? null : presentApiError(error);
+  const message = error instanceof ChapterCreateInputError ? error.message : presentation?.message;
   const validation =
     form.chapter_number !== "" && number === null
       ? "章节号必须是 1 至 100000 的整数。"
       : form.title !== "" && number !== null && !valid
         ? "请填写 1 至 120 字的章节标题。"
         : null;
-  const shownMessage = message ?? validation;
+  const shownMessage = editable ? (message ?? validation) : null;
   return (
     <form
       aria-label="创建章节"
@@ -205,12 +214,20 @@ export function ChapterCreateFormView({
             chapterNumber={number}
             selectedId={form.rule_id}
             controller={controller}
+            onProjectMissing={onProjectMissing}
             register={register}
           />
         )}
       </fieldset>
       <p>未选择规则或细纲为空时仍可创建，生成前需补充规则和细纲。</p>
-      {shownMessage === null ? null : <p role="alert">{shownMessage}</p>}
+      {shownMessage === null ? null : (
+        <div role="alert" className={styles["failure"]}>
+          <span>{shownMessage}</span>
+          {presentation?.kind === "api_error" ? (
+            <ErrorReferences references={presentation.references} />
+          ) : null}
+        </div>
+      )}
       {state.kind === "editing" && state.refreshError !== null ? (
         <>
           <p role="alert">相关列表读取失败，请重试。</p>
@@ -227,6 +244,9 @@ export function ChapterCreateFormView({
       {state.kind === "settlement_pending" ? (
         <>
           <p>尚未确认创建结果；继续确认将复用原请求。</p>
+          {presentation?.kind === "api_error" ? (
+            <ErrorReferences references={presentation.references} />
+          ) : null}
           <button
             type="button"
             onClick={() => {

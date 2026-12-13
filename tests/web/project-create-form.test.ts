@@ -104,7 +104,8 @@ describe("CreateProjectForm", () => {
     await waitFor(() => {
       expect(execute).toHaveBeenCalledWith(
         expect.objectContaining({ title: canonicalTitle }),
-        expect.any(Object)
+        expect.any(Object),
+        expect.any(Function)
       );
     });
   });

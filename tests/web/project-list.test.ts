@@ -24,7 +24,10 @@ import { SessionQueryClientProvider } from "../../apps/web/app/providers.tsx";
 import { ApiClientContractError, ApiError } from "../../apps/web/src/api/client.ts";
 import { disposeDefaultAuthEpochCoordinator } from "../../apps/web/src/api/browser-auth-epoch-platform.ts";
 import { qk } from "../../apps/web/src/api/query-keys.ts";
-import { PROJECT_LIST_PAGE_SIZE } from "../../apps/web/src/api/query-options.ts";
+import {
+  createProjectListInfiniteQueryOptions,
+  PROJECT_LIST_PAGE_SIZE
+} from "../../apps/web/src/api/query-options.ts";
 import { createAppQueryClient } from "../../apps/web/src/api/query-policy.ts";
 import { createSessionQueryClientOwner } from "../../apps/web/src/api/session-query-client.ts";
 import {
@@ -122,6 +125,13 @@ function createTestQueryClient(): ReturnType<typeof createAppQueryClient> {
   const client = createAppQueryClient("browser");
   queryClients.add(client);
   return client;
+}
+
+// 布局/交接测试需要一份已完成读取的首页。手写缓存不能替代这次提交。
+async function primeProjects(client: ReturnType<typeof createAppQueryClient>, next: string): Promise<void> {
+  await client.infiniteQuery(
+    createProjectListInfiniteQueryOptions(() => Promise.resolve(projectPage([project(1)], null, next)))
+  );
 }
 
 beforeEach(() => {
@@ -283,6 +293,88 @@ describe("Project authoritative projection", () => {
 });
 
 describe("useProjectList", () => {
+  it("重复项目使第二页投影失败后撤销旧行，不能沿损坏的游标继续读取", async () => {
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(successEnvelope([project(1)], null, "next"))
+      .mockResolvedValueOnce(successEnvelope([project(1)], "next", "damaged"))
+      .mockResolvedValueOnce(errorEnvelope("request.invalid_cursor", 400));
+    vi.stubGlobal("fetch", read);
+    const client = createTestQueryClient();
+    const wrapper = ({ children }: PropsWithChildren): ReactElement =>
+      createElement(QueryClientProvider, { client }, children);
+    const view = renderHook(useProjectList, { wrapper });
+    try {
+      await waitFor(() => {
+        expect(view.result.current.hasNextPage).toBe(true);
+      });
+      await act(() => view.result.current.loadMore());
+      await waitFor(() => {
+        expect(view.result.current.isError).toBe(true);
+      });
+      expect.soft(view.result.current.projects).toEqual([]);
+      expect.soft(view.result.current.hasNextPage).toBe(false);
+      await act(() => view.result.current.loadMore());
+      expect(read).toHaveBeenCalledTimes(2);
+      expect.soft(client.getQueryData(qk.projects())).toMatchObject({ pageParams: [null] });
+      await act(async () => {
+        const refresh = await view.result.current.refetch();
+        expect.soft(refresh.error).toMatchObject({ errorCode: "request.invalid_cursor" });
+      });
+      await waitFor(() => {
+        expect(view.result.current.error).toMatchObject({ errorCode: "request.invalid_cursor" });
+      });
+    } finally {
+      view.unmount();
+    }
+  });
+
+  it("未翻页的项目列表在刷新中失效后被取消，续页必须从新首页开始", async () => {
+    const held = deferred<Response>();
+    const read = vi
+      .fn<(input: string) => Promise<Response>>()
+      .mockResolvedValueOnce(successEnvelope([project(1)], null, "old"))
+      .mockReturnValueOnce(held.promise)
+      .mockResolvedValueOnce(successEnvelope([project(2)], null, "new"))
+      .mockResolvedValueOnce(successEnvelope([project(3)], "new", null));
+    vi.stubGlobal("fetch", read);
+    const client = createTestQueryClient();
+    const filter = { queryKey: qk.projects(), exact: true };
+    const wrapper = ({ children }: PropsWithChildren): ReactElement =>
+      createElement(QueryClientProvider, { client }, children);
+    const view = renderHook(useProjectList, { wrapper });
+    try {
+      await waitFor(() => {
+        expect(view.result.current.hasNextPage).toBe(true);
+      });
+      const refresh = view.result.current.refetch();
+      await waitFor(() => {
+        expect(read).toHaveBeenCalledTimes(2);
+      });
+      await act(async () => {
+        await client.invalidateQueries({ ...filter, refetchType: "none" });
+        await client.cancelQueries(filter);
+        await refresh;
+      });
+      await waitFor(() => {
+        expect(view.result.current.isFetching).toBe(false);
+      });
+      expect.soft(view.result.current.projects).toEqual([]);
+      expect.soft(view.result.current.isSuccess).toBe(false);
+      await act(() => view.result.current.loadMore());
+      expect(read.mock.calls.slice(2).map(([url]) => url)).toEqual([
+        "/api/v1/projects?limit=20",
+        "/api/v1/projects?limit=20&cursor=new"
+      ]);
+      await waitFor(() => {
+        expect(view.result.current.projects).toEqual([project(2), project(3)]);
+      });
+    } finally {
+      held.resolve(successEnvelope([], null, null));
+      view.unmount();
+    }
+  });
+
   it("连续临时翻页失败保留已验证项目，可用原游标重试", async () => {
     const cursors: (string | null)[] = [];
     vi.stubGlobal("fetch", (input: string) => {
@@ -538,13 +630,8 @@ describe("useProjectList", () => {
 
   it.each(["过期", "空", "新鲜"] as const)("布局阶段翻页先等订阅判断首页是否刷新，缓存%s", async (state) => {
     const client = createTestQueryClient();
-    if (state !== "空") {
-      client.setQueryData(
-        qk.projects(),
-        { pages: [projectPage([project(1)], null, "old")], pageParams: [null] },
-        { updatedAt: state === "过期" ? 1 : Date.now() }
-      );
-    }
+    if (state === "过期") client.setQueryDefaults(qk.projects(), { staleTime: 0 });
+    if (state !== "空") await primeProjects(client, "old");
     const cursors: (string | null)[] = [];
     vi.stubGlobal("fetch", (url: string) => {
       const cursor = new URL(url, "http://test").searchParams.get("cursor");
@@ -590,7 +677,7 @@ describe("useProjectList", () => {
     async (scenario) => {
       const client = createTestQueryClient();
       const queryKey = qk.projects();
-      client.setQueryData(queryKey, { pages: [projectPage([project(1)], null, "next")], pageParams: [null] });
+      await primeProjects(client, "next");
       const read = vi.fn(() => Promise.resolve(successEnvelope([project(2)], "next", null)));
       vi.stubGlobal("fetch", read);
       const calls: Promise<void>[] = [];
@@ -641,7 +728,7 @@ describe("useProjectList", () => {
   it("同项目视图交接保留在途翻页，旧视图立即结束等待", async () => {
     const client = createTestQueryClient();
     const queryKey = qk.projects();
-    client.setQueryData(queryKey, { pages: [projectPage([project(1)], null, "next")], pageParams: [null] });
+    await primeProjects(client, "next");
     const page = deferred<Response>();
     const read = vi.fn<typeof fetch>(() => page.promise);
     vi.stubGlobal("fetch", read);
@@ -680,7 +767,7 @@ describe("useProjectList", () => {
   it.each([false, true])("Activity 隐藏只结束本视图的等待，另一视图共享首页=%s", async (shared) => {
     const client = createTestQueryClient();
     const queryKey = qk.projects();
-    client.setQueryData(queryKey, { pages: [projectPage([project(1)], null, "old")], pageParams: [null] });
+    await primeProjects(client, "old");
     const head = deferred<Response>();
     const read = vi.fn<(url: string, init?: RequestInit) => Promise<Response>>((url) => {
       const cursor = new URL(url, "http://test").searchParams.get("cursor");

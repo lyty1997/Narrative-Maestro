@@ -386,6 +386,120 @@ describe("Chapter create controller", () => {
     expect(execute).not.toHaveBeenCalled();
   });
 
+  it.each([false, true])("CSRF 加载失败后首次有效发送仍复核规则，透明重试=%s", async (retry) => {
+    const fetchMock = vi.fn<(input: string, init: RequestInit) => Promise<Response>>();
+    if (retry) {
+      fetchMock
+        .mockResolvedValueOnce(envelope({ csrf_token: "expired" }))
+        .mockResolvedValueOnce(
+          Response.json(
+            { error_code: "auth.csrf_invalid", params: {}, request_id: REQUEST, trace_id: TRACE },
+            { status: 403 }
+          )
+        );
+    }
+    fetchMock
+      .mockResolvedValueOnce(new Response("offline", { status: 503 }))
+      .mockResolvedValueOnce(envelope({ csrf_token: "fresh" }))
+      .mockResolvedValueOnce(envelope(chapter(), 201));
+    vi.stubGlobal("fetch", fetchMock);
+    const controller = owner(appClient(), {
+      createKey: vi.fn().mockReturnValueOnce(KEY).mockReturnValueOnce(KEY2)
+    });
+    controller.setForm(form());
+    controller.selectRule(RULE);
+    let rows: readonly RuleResource[] = [rule()];
+    await controller.submit(() => rows);
+    rows = [{ ...rule(VOLUME, PROJECT, ""), revision: 2 }];
+    await controller.continueCreate();
+    const posts = () => fetchMock.mock.calls.filter(([url]) => url.endsWith("/chapters"));
+    expect(posts()).toHaveLength(retry ? 1 : 0);
+    expect(controller.getSnapshot()).toMatchObject({ kind: "editing", form: { ...form(), rule_id: RULE } });
+    await controller.submit(() => rows);
+    expect(posts()).toHaveLength(retry ? 2 : 1);
+    expect(controller.getSnapshot()).toMatchObject({
+      kind: "succeeded",
+      operation: { ruleRevision: 2, writerUnavailable: true, identity: { idempotencyKey: KEY2 } }
+    });
+  });
+
+  it("等待首次 CSRF 超时仍可编辑，迟到令牌不能触发写入", async () => {
+    const csrf = deferred<Response>();
+    const fetchMock = vi.fn(() => csrf.promise);
+    vi.stubGlobal("fetch", fetchMock);
+    const controller = owner(appClient());
+    controller.setForm(form());
+    vi.useFakeTimers();
+    try {
+      const pending = controller.submit();
+      await vi.advanceTimersByTimeAsync(30_000);
+      await pending;
+      expect(controller.getSnapshot()).toMatchObject({ kind: "editing", form: form() });
+      expect(fetchMock).toHaveBeenCalledWith("/api/auth/csrf", expect.anything());
+      await controller.continueCreate();
+    } finally {
+      csrf.resolve(envelope({ csrf_token: "late" }));
+      vi.useRealTimers();
+    }
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("等待首次 CSRF 的交接只保留编辑表单，不能用继续确认绕过规则复核", async () => {
+    const csrf = deferred<Response>();
+    const fetchMock = vi.fn(() => csrf.promise);
+    vi.stubGlobal("fetch", fetchMock);
+    const controller = owner(appClient());
+    controller.setForm(form());
+    controller.selectRule(RULE);
+    const pending = controller.submit(() => [rule()]);
+    await vi.waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledOnce();
+    });
+    const handoff = controller.getHandoff();
+    controller.dispose();
+    csrf.resolve(envelope({ csrf_token: "late" }));
+    await pending;
+    expect(handoff).toMatchObject({ kind: "editing", form: { ...form(), rule_id: RULE } });
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("真实 POST 断线后继续确认时 CSRF 轮换失败，仍保留原写入和规则断言", async () => {
+    const fetchMock = vi
+      .fn<(input: string, init: RequestInit) => Promise<Response>>()
+      .mockResolvedValueOnce(envelope({ csrf_token: "expired" }))
+      .mockRejectedValueOnce(new TypeError("offline"))
+      .mockResolvedValueOnce(
+        Response.json(
+          { error_code: "auth.csrf_invalid", params: {}, request_id: REQUEST, trace_id: TRACE },
+          { status: 403 }
+        )
+      )
+      .mockResolvedValueOnce(new Response("offline", { status: 503 }))
+      .mockResolvedValueOnce(envelope({ csrf_token: "fresh" }))
+      .mockResolvedValueOnce(envelope(chapter(), 201));
+    vi.stubGlobal("fetch", fetchMock);
+    const controller = owner(appClient());
+    controller.setForm(form());
+    controller.selectRule(RULE);
+    await controller.submit(() => [rule()]);
+    const state = controller.getSnapshot();
+    if (state.kind !== "settlement_pending") throw new Error("期望结果未知");
+    await controller.continueCreate();
+    expect(controller.getSnapshot()).toMatchObject({
+      kind: "settlement_pending",
+      operation: state.operation
+    });
+    await controller.continueCreate();
+    expect(controller.getSnapshot()).toMatchObject({ kind: "succeeded", operation: state.operation });
+    const posts = fetchMock.mock.calls.filter(([url]) => url.endsWith("/chapters"));
+    expect(posts).toHaveLength(3);
+    for (const [, init] of posts) {
+      expect(new Headers(init.headers).get("Idempotency-Key")).toBe(KEY);
+      expect(new Headers(init.headers).get("X-Trace-Id")).toBe(TRACE);
+      expect(jsonBody(init)).toEqual(state.operation.body);
+    }
+  });
+
   it("等待 CSRF 时规则失效，POST 前再次检查并保留表单", async () => {
     const csrf = deferred<Response>();
     const fetchMock = vi.fn((input: string) =>

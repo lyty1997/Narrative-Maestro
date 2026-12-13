@@ -98,11 +98,13 @@ type ContextFor<TPolicy extends IdempotencyPolicy> = TPolicy extends "required"
   ? OperationIdentity
   : RequestContext & { readonly idempotencyKey?: never };
 
+export type RequestGuard = (stage?: "preparing" | "sending") => void;
+
 export interface EndpointRequestOptions<TRequestSchema extends z.ZodType, TPolicy extends IdempotencyPolicy> {
   readonly input: z.input<TRequestSchema>;
   readonly context: ContextFor<TPolicy>;
   /** 操作所有者可在每次实际发请求前再次检查生命周期。 */
-  readonly assertActive?: () => void;
+  readonly assertActive?: RequestGuard;
 }
 
 export interface ResponseMeta {
@@ -358,7 +360,7 @@ interface PreparedRequest {
   readonly bodyText: string | undefined;
   readonly context: PreparedContext;
   readonly policy: EndpointPolicy;
-  readonly assertActive: (() => void) | undefined;
+  readonly assertActive: RequestGuard | undefined;
 }
 
 function prepareContext(rawContext: unknown, policy: IdempotencyPolicy): PreparedContext {
@@ -533,7 +535,6 @@ async function fetchOnce(
   csrfToken?: string,
   signal: AbortSignal | undefined = prepared.context.signal
 ): Promise<Response> {
-  prepared.assertActive?.();
   const init: RequestInit = {
     method: prepared.method,
     credentials: "include",
@@ -545,6 +546,7 @@ async function fetchOnce(
   if (prepared.bodyText !== undefined) {
     init.body = prepared.bodyText;
   }
+  prepared.assertActive?.("sending");
   return fetchBeforeResponse(prepared.path, init);
 }
 
@@ -944,7 +946,7 @@ async function requestWithPolicy(prepared: PreparedRequest): Promise<PolicyRespo
   }
 
   // 唯一透明 replay：只换 CSRF token；prepared 中的 path/body/trace/key 已在首次 fetch 前冻结。
-  prepared.assertActive?.();
+  prepared.assertActive?.("preparing");
   invalidateCsrfToken(epoch, firstToken);
   const secondToken = await getOrLoadCsrfToken(
     epoch,
@@ -1110,6 +1112,7 @@ export async function requestJson<
 ): Promise<JsonSuccessResponse<z.output<TResponseSchema>>> {
   assertResponseKind(endpoint, "json");
   const prepared = prepareRequest(endpoint, options);
+  if (prepared.policy.csrf === "required") prepared.assertActive?.("preparing");
   return runWithinBusinessAuthBoundary(prepared.pathname, async () => {
     const { response, sessionEpoch, epochCoordinator } = await requestWithPolicy(prepared);
     return consumeResponseWithinSessionEpoch(response, epochCoordinator, sessionEpoch, () =>

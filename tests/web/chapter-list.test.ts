@@ -204,6 +204,13 @@ describe("Chapter list GET", () => {
     });
   });
 
+  it("列表也拒绝主状态与草稿子状态矛盾的行", async () => {
+    vi.stubGlobal("fetch", () => Promise.resolve(success([{ ...chapter(1), draft_substate: "streaming" }])));
+    await expect(
+      fetchChapterListPage({ project_id: PROJECT, limit: CHAPTER_LIST_PAGE_SIZE }, CONTEXT)
+    ).rejects.toBeInstanceOf(ApiClientContractError);
+  });
+
   it("发送后修改原请求不能改变响应项目或游标的校验基准", async () => {
     const pending = deferred<Response>();
     vi.stubGlobal(
@@ -267,6 +274,139 @@ describe("Chapter authoritative projection", () => {
 });
 
 describe("useChapterList", () => {
+  it.each(["原对象", "整链重读的中间页"])("回填%s不能取得新的读取证明", async (mode) => {
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(success([chapter(1)], null, "next"))
+      .mockResolvedValueOnce(success([chapter(2)], "next"))
+      .mockResolvedValueOnce(success([chapter(3)], null, "new"))
+      .mockResolvedValueOnce(success([chapter(4)], "new"))
+      .mockResolvedValueOnce(failure("project.not_found", 404));
+    vi.stubGlobal("fetch", read);
+    const client = appClient();
+    const key = qk.chapters(PROJECT);
+    const view = renderHook(() => useChapterList(PROJECT), { wrapper: wrapperFor(client) });
+    try {
+      await waitFor(() => {
+        expect(view.result.current.hasNextPage).toBe(true);
+      });
+      await act(() => view.result.current.loadMore());
+      await act(async () => {
+        await view.result.current.refetch();
+      });
+      await waitFor(() => {
+        expect(view.result.current.chapters).toEqual([chapter(3), chapter(4)]);
+      });
+      const data = client.getQueryData<InfiniteData<ChapterListPage>>(key);
+      if (!data) throw new Error("缺少列表");
+      await act(async () => {
+        await view.result.current.refetch();
+      });
+      await waitFor(() => {
+        expect(view.result.current.chapters).toEqual([]);
+      });
+      act(() => {
+        client.setQueryData(
+          key,
+          mode === "原对象" ? data : { pages: data.pages.slice(0, 1), pageParams: [null] },
+          { updatedAt: Date.now() + 1 }
+        );
+      });
+      await waitFor(() => {
+        expect(view.result.current.error).toMatchObject({ name: "ChapterListAuthorityError" });
+      });
+      expect(view.result.current.chapters).toEqual([]);
+      expect(view.result.current.hasNextPage).toBe(false);
+    } finally {
+      view.unmount();
+    }
+  });
+
+  it.each([false, true])("取消首次刷新不能恢复失效前的章节或游标，显式失效=%s", async (invalidate) => {
+    const held = deferred<Response>();
+    const cursors: (string | null)[] = [];
+    vi.stubGlobal("fetch", (url: string) => {
+      const cursor = new URL(url, "http://test").searchParams.get("cursor");
+      cursors.push(cursor);
+      if (cursors.length === 1) return Promise.resolve(success([chapter(1)], null, "old"));
+      if (cursors.length === 2) return held.promise;
+      return Promise.resolve(
+        cursor === null ? success([chapter(2)], null, "new") : success([chapter(3)], cursor)
+      );
+    });
+    const client = appClient();
+    const filter = { queryKey: qk.chapters(PROJECT), exact: true };
+    const view = renderHook(() => useChapterList(PROJECT), { wrapper: wrapperFor(client) });
+    try {
+      await waitFor(() => {
+        expect(view.result.current.hasNextPage).toBe(true);
+      });
+      const refresh = view.result.current.refetch();
+      await waitFor(() => {
+        expect(cursors).toHaveLength(2);
+      });
+      await act(async () => {
+        if (invalidate) await client.invalidateQueries({ ...filter, refetchType: "none" });
+        await client.cancelQueries(filter);
+        await refresh;
+      });
+      await waitFor(() => {
+        expect(view.result.current.isFetching).toBe(false);
+      });
+      expect.soft(view.result.current.isSuccess).toBe(!invalidate);
+      expect.soft(view.result.current.hasNextPage).toBe(!invalidate);
+      expect.soft(view.result.current.chapters).toEqual(invalidate ? [] : [chapter(1)]);
+      await act(() => view.result.current.loadMore());
+      expect(cursors).toEqual(invalidate ? [null, null, null, "new"] : [null, null, "old"]);
+      await waitFor(() => {
+        expect(view.result.current.chapters).toEqual([chapter(invalidate ? 2 : 1), chapter(3)]);
+      });
+    } finally {
+      held.resolve(success([]));
+      view.unmount();
+    }
+  });
+
+  it("活动条目被移除即关闭列表，刷新重建后继续接收分页与失效通知", async () => {
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(success([chapter(1)], null, "old"))
+      .mockResolvedValueOnce(success([chapter(2)], null, "new"))
+      .mockResolvedValueOnce(success([chapter(3)], "new"));
+    vi.stubGlobal("fetch", read);
+    const client = appClient();
+    const filter = { queryKey: qk.chapters(PROJECT), exact: true };
+    const view = renderHook(() => useChapterList(PROJECT), { wrapper: wrapperFor(client) });
+    try {
+      await waitFor(() => {
+        expect(view.result.current.chapters).toEqual([chapter(1)]);
+      });
+      act(() => {
+        client.removeQueries(filter);
+      });
+      expect(view.result.current.chapters).toEqual([]);
+      expect(view.result.current.isSuccess).toBe(false);
+      expect(view.result.current.isError).toBe(true);
+      expect(view.result.current.hasNextPage).toBe(false);
+      expect(client.getQueryState(filter.queryKey)).toBeUndefined();
+      await act(async () => {
+        await view.result.current.refetch();
+      });
+      await waitFor(() => {
+        expect(view.result.current.chapters).toEqual([chapter(2)]);
+      });
+      await act(() => view.result.current.loadMore());
+      await waitFor(() => {
+        expect(view.result.current.chapters).toEqual([chapter(2), chapter(3)]);
+      });
+      expect(read).toHaveBeenCalledTimes(3);
+      await act(() => client.invalidateQueries({ ...filter, refetchType: "none" }));
+      expect(view.result.current.chapters).toEqual([]);
+    } finally {
+      view.unmount();
+    }
+  });
+
   it("临时翻页失败后再显式失效，立即撤销原前缀", async () => {
     vi.stubGlobal(
       "fetch",

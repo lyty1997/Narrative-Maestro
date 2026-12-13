@@ -116,6 +116,17 @@ afterEach(async () => {
 });
 
 describe("Rule create", () => {
+  it("首次 CSRF 读取失败不能把未发出的规则写入交接为未知结果", async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(new Response("offline", { status: 503 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const owner = controller(appClient());
+    owner.setForm(form());
+    await owner.submit();
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(owner.getSnapshot()).toMatchObject({ kind: "editing", form: form() });
+    expect(owner.getHandoff()?.kind).not.toBe("settlement_pending");
+  });
+
   it("写请求无响应时保留身份，只有显式继续才同身份重放", async () => {
     vi.useFakeTimers();
     let resolveWrite!: (rule: RuleResource) => void;

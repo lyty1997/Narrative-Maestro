@@ -51,6 +51,10 @@
   font-size: 1.15rem;
 }
 
+.missingReferences {
+  margin-top: 1rem;
+}
+
 .hint {
   margin: 0.5rem 0 1rem;
   line-height: 1.6;

@@ -21,7 +21,8 @@ import {
   freezeOperationJson,
   parseFormJsonObject,
   waitForOperation,
-  waitForWriteOperation
+  waitForWriteOperation,
+  WriteDispatch
 } from "../../api/operation-utils.ts";
 import { invalidateRuleLists } from "../../api/query-cache.ts";
 import { projectCreateOwners } from "../../api/project-create-owner.ts";
@@ -177,6 +178,8 @@ export function createRuleCreateController(
   let disposed = false;
   const listeners = new Set<() => void>();
   interface Attempt {
+    dispatch: WriteDispatch;
+    editing: Extract<RuleCreateState, { kind: "editing" }> | null;
     abort: AbortController;
     promise: Promise<RuleResource | undefined>;
     confirmed?: RuleResource;
@@ -204,7 +207,12 @@ export function createRuleCreateController(
     const promise = new Promise<RuleResource | undefined>((resolve) => {
       settle = resolve;
     });
-    const current: Attempt = { abort, promise };
+    const current: Attempt = {
+      abort,
+      promise,
+      dispatch: new WriteDispatch(),
+      editing: state.kind === "editing" ? state : null
+    };
     active = current;
     const valid = (): boolean =>
       active === current && !retired && !isRetiredSessionQueryClient(client) && !abort.signal.aborted;
@@ -263,17 +271,18 @@ export function createRuleCreateController(
           (signal, assertWriteActive) =>
             execute(projectId, operation.body, { ...operation.identity, signal }, assertWriteActive),
           abort.signal,
-          assertActive
+          assertActive,
+          current.dispatch
         );
         rule = validateRuleCreateResponse(result, operation.projectId, operation.body);
       } catch (error: unknown) {
         if (!valid()) return undefined;
-        const failure = classifyIdempotentWriteFailure(error, wasPending, [
-          "rule.chapter_conflict",
-          "project.not_found",
-          "outline.not_found",
-          "volume.not_found"
-        ]);
+        const failure = classifyIdempotentWriteFailure(
+          error,
+          wasPending,
+          ["rule.chapter_conflict", "project.not_found", "outline.not_found", "volume.not_found"],
+          current.dispatch
+        );
         if (failure === "settled" && error instanceof ApiError && error.errorCode === "rule.chapter_conflict")
           return readConflict(error);
         active = null;
@@ -282,7 +291,10 @@ export function createRuleCreateController(
             kind: "editing",
             form,
             error,
-            baseline: failure === "settled" ? Object.freeze({ operation, error }) : null,
+            baseline:
+              failure === "settled"
+                ? Object.freeze({ operation, error })
+                : (current.editing?.baseline ?? null),
             conflictRule: null,
             conflictRefreshError: null
           });
@@ -373,6 +385,7 @@ export function createRuleCreateController(
           conflictRule: null,
           conflictRefreshError: new Error("冲突规则读取已中断")
         };
+      if (active?.editing && !active.dispatch.mayHaveWritten) return active.editing;
       return { ...state, kind: "settlement_pending", error: null };
     },
     confirmRefresh(operation) {

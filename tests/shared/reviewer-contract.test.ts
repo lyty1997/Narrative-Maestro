@@ -224,6 +224,23 @@ describe("审核状态所有权、幂等 scope 与错误 ABI", () => {
     ).toBe(false);
   });
 
+  it.each([
+    ["BACKLOG", "streaming", false],
+    ["BACKLOG", "done", false],
+    ["REVISING", "done", false],
+    ["REVISING", null, true],
+    ["DRAFTING", "done", true],
+    ["DRAFTING", "streaming", true],
+    ["USER_REVIEW", "paused", false],
+    ["USER_REVIEW", "done", true],
+    ["APPROVED", "done", true],
+    ["BLOCKED", "done", true]
+  ] as const)("章节与摘要对 %s / %s 的判断一致", (status, draft_substate, valid) => {
+    const chapter = { ...CHAPTER_RESOURCE, status, draft_substate };
+    expect(ChapterResourceSchema.safeParse(chapter).success).toBe(valid);
+    expect(ChapterSummarySchema.safeParse(chapter).success).toBe(valid);
+  });
+
   it("章节详情仅 REVIEWING 可且必须携带严格自动审核摘要，列表不携带", () => {
     const autoReview = { request_id: REPORT_ID, source: "writer_generated", status: "queued" };
     expect(ChapterResourceSchema.safeParse(CHAPTER_RESOURCE).success).toBe(false);

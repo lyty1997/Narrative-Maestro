@@ -20,6 +20,7 @@ import {
   isRetiredSessionQueryClient,
   subscribeSessionQueryClientRetirement
 } from "../../api/session-query-client.ts";
+import { WriteDispatch } from "../../api/operation-utils.ts";
 import { equalOutlineJson, waitForOutlineOperation, waitForWriteOperation } from "./operation-utils.ts";
 import { OutlinePatchResponseError, submitOutlinePatch } from "./patch-api.ts";
 import {
@@ -278,6 +279,7 @@ export function createOutlinePatchController(
     const task = async (): Promise<OutlineNodeResource | undefined> => {
       if (!valid()) return undefined;
       if (mode === "read") return reconcile(originalError);
+      const dispatch = new WriteDispatch();
       let updated: OutlineNodeResource;
       try {
         updated = checkedNode(
@@ -291,7 +293,8 @@ export function createOutlinePatchController(
                 assertWriteActive
               ),
             abort.signal,
-            assertActive
+            assertActive,
+            dispatch
           )
         );
         const expectedRevision = attempt.base.revision + (Object.keys(attempt.body).length > 1 ? 1 : 0);
@@ -364,7 +367,7 @@ export function createOutlinePatchController(
             });
           return undefined;
         }
-        if (unknownFailure(error)) {
+        if (dispatch.mayHaveWritten && unknownFailure(error)) {
           publish({ kind: "reconciling", attempt });
           return reconcile(error);
         }

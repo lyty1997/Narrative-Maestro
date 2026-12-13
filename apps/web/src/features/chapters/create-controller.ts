@@ -8,12 +8,14 @@ import { createUuidV7, UuidSchema, type ChapterResource, type RuleResource } fro
 import type { QueryClient } from "@tanstack/react-query";
 
 import { ApiError, type OperationIdentity } from "../../api/client.ts";
+import { missingProjectError, type KnownApiErrorPresentation } from "../../api/errors.ts";
 import { createIdempotencyKey, type IdempotencyKey } from "../../api/idempotency.ts";
 import {
   classifyIdempotentWriteFailure,
   equalOperationJson,
   waitForOperation,
-  waitForWriteOperation
+  waitForWriteOperation,
+  WriteDispatch
 } from "../../api/operation-utils.ts";
 import { projectCreateOwners } from "../../api/project-create-owner.ts";
 import { invalidateChapterList, invalidateRuleLists } from "../../api/query-cache.ts";
@@ -82,6 +84,16 @@ export type ChapterCreateState =
       chapter: Readonly<ChapterResource>;
       refreshError: unknown;
     }>;
+
+export function chapterCreateMissingProject(
+  state: ChapterCreateState | null
+): KnownApiErrorPresentation | null {
+  if (state?.kind !== "editing" && state?.kind !== "succeeded") return null;
+  return (
+    (state.kind === "editing" ? missingProjectError(state.baseline?.error) : null) ??
+    missingProjectError(state.refreshError)
+  );
+}
 
 export interface ChapterCreateController {
   readonly projectId: string;
@@ -201,6 +213,8 @@ export function createChapterCreateController(
   let disposed = false;
   const listeners = new Set<() => void>();
   interface Attempt {
+    dispatch: WriteDispatch;
+    editing: Extract<ChapterCreateState, { kind: "editing" }> | null;
     abort: AbortController;
     promise: Promise<Readonly<ChapterResource> | undefined>;
     confirmed?: Readonly<ChapterResource>;
@@ -230,7 +244,12 @@ export function createChapterCreateController(
     const promise = new Promise<Readonly<ChapterResource> | undefined>((resolve) => {
       settle = resolve;
     });
-    const attempt: Attempt = { abort, promise };
+    const attempt: Attempt = {
+      abort,
+      promise,
+      dispatch: new WriteDispatch(),
+      editing: state.kind === "editing" ? state : null
+    };
     active = attempt;
     const valid = (): boolean =>
       active === attempt && !retired && !isRetiredSessionQueryClient(client) && !abort.signal.aborted;
@@ -295,7 +314,8 @@ export function createChapterCreateController(
           (signal, assertWriteActive) =>
             execute(projectId, operation.body, { ...operation.identity, signal }, assertWriteActive),
           abort.signal,
-          assertActive
+          assertActive,
+          attempt.dispatch
         );
         chapter = validateChapterCreateResponse(result, projectId, operation.body);
       } catch (error: unknown) {
@@ -303,16 +323,23 @@ export function createChapterCreateController(
         const failure =
           error instanceof ChapterCreateAuthorityError && !wasPending
             ? "rejected"
-            : classifyIdempotentWriteFailure(error, wasPending, [
-                "chapter.number_conflict",
-                "rule.not_found",
-                "volume.not_found",
-                "project.not_found"
-              ]);
+            : classifyIdempotentWriteFailure(
+                error,
+                wasPending,
+                ["chapter.number_conflict", "rule.not_found", "volume.not_found", "project.not_found"],
+                attempt.dispatch
+              );
         if (failure === "settled" && error instanceof ApiError) return settleFailure(error);
         active = null;
         if (failure === "unknown") publish({ kind: "settlement_pending", form, operation, error });
-        else publish({ kind: "editing", form, error, baseline: null, refreshError: null });
+        else
+          publish({
+            kind: "editing",
+            form,
+            error,
+            baseline: attempt.editing?.baseline ?? null,
+            refreshError: null
+          });
         return undefined;
       }
       if (!valid()) return undefined;
@@ -333,6 +360,8 @@ export function createChapterCreateController(
           active = null;
           if (attempt.confirmed)
             publish({ kind: "succeeded", form, operation, chapter: attempt.confirmed, refreshError: error });
+          else if (attempt.editing && !attempt.dispatch.mayHaveWritten)
+            publish({ ...attempt.editing, error });
           else publish({ kind: "settlement_pending", form, operation, error });
         }
         settle?.(undefined);
@@ -349,6 +378,8 @@ export function createChapterCreateController(
     projectId,
     getSnapshot: () => state,
     getHandoff() {
+      // 路由资源已不可访问，已结算的旧操作不能在下次权威读成功后再触发 404 或导航。
+      if (chapterCreateMissingProject(state)) return undefined;
       if (state.kind === "editing" && state.baseline !== null) return state;
       if (state.kind === "settlement_pending" || state.kind === "succeeded") return state;
       if (state.kind !== "submitting") return undefined;
@@ -367,6 +398,7 @@ export function createChapterCreateController(
           baseline: { operation: state.operation, error: active.failure },
           refreshError: new Error("列表读取已中断")
         };
+      if (active?.editing && !active.dispatch.mayHaveWritten) return active.editing;
       return { ...state, kind: "settlement_pending", error: null };
     },
     subscribe(listener) {

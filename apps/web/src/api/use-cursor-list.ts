@@ -13,34 +13,68 @@ import {
   type InfiniteQueryObserverOptions,
   type InfiniteQueryObserverResult,
   type Query,
-  type QueryKey
+  type QueryKey,
+  type RefetchOptions
 } from "@tanstack/react-query";
-import {
-  useCallback,
-  useInsertionEffect,
-  useLayoutEffect,
-  useMemo,
-  useState,
-  useSyncExternalStore
-} from "react";
+import { useCallback, useInsertionEffect, useLayoutEffect, useMemo, useSyncExternalStore } from "react";
 
 import { waitForOperation } from "./operation-utils.ts";
 import { queuedQueryRequests, registerBeforeQueryCreation } from "./queued-query-requests.ts";
-import type { CursorPage } from "./query-options.ts";
+import { CursorReadAuthorityError, hasVerifiedCursorPages, type CursorPage } from "./query-options.ts";
 import { queryInvalidationGeneration, subscribeQueryInvalidations } from "./query-policy.ts";
 import { isRetiredSessionQueryClient } from "./session-query-client.ts";
+import { useLayoutGeneration } from "./use-view-refetch.ts";
 
 type PageAccess = "next" | "refresh" | "stop";
 type CursorObserverResult<Rows> = InfiniteQueryObserverResult<Rows>;
+export type CursorListResult<Rows> = Pick<
+  CursorObserverResult<Rows>,
+  | "error"
+  | "status"
+  | "fetchStatus"
+  | "isPending"
+  | "isError"
+  | "isSuccess"
+  | "isFetching"
+  | "isRefetching"
+  | "isFetchingNextPage"
+  | "isFetchNextPageError"
+  | "hasNextPage"
+> & {
+  readonly loadMore: () => Promise<void>;
+  readonly refetch: (
+    settings?: RefetchOptions
+  ) => Promise<
+    | { status: "success"; isSuccess: true; isError: false; data: Rows; error: null }
+    | { status: "error"; isSuccess: false; isError: true; data: undefined; error: Error }
+  >;
+};
 
-export function useCursorList<Page extends CursorPage, Rows, Key extends QueryKey>(
-  options: InfiniteQueryObserverOptions<Page, Error, Rows, Key, string | null>,
-  pageAccess?: (query: Query<Page, Error, InfiniteData<Page, string | null>, Key>) => PageAccess
+// removeQueries 不会清空活动 observer 的 result。缺少条目时立即撤下旧行和加载指示，
+// 保持可显式刷新，不在渲染或移除通知内重建 Query。
+const removed = {
+  data: undefined,
+  error: new CursorReadAuthorityError("列表缓存已移除，请重新读取"),
+  status: "error",
+  fetchStatus: "idle",
+  isPending: false,
+  isSuccess: false,
+  isError: true,
+  isFetching: false,
+  isRefetching: false,
+  isFetchingNextPage: false,
+  isFetchNextPageError: false,
+  hasNextPage: false
+} as const;
+
+export function useCursorList<Page extends CursorPage, Row, Key extends QueryKey>(
+  options: InfiniteQueryObserverOptions<Page, Error, readonly Row[] | Error, Key, string | null>,
+  pageAccess: (query: Query<Page, Error, InfiniteData<Page, string | null>, Key>) => PageAccess,
+  invalidated: () => Error
 ): {
-  query: CursorObserverResult<Rows>;
+  result: CursorListResult<readonly Row[]>;
+  rows: readonly Row[] | undefined;
   current: () => boolean;
-  loadMore: () => Promise<void>;
-  refetch: CursorObserverResult<Rows>["refetch"];
 } {
   const client = useQueryClient();
   const subscribeInvalidations = useCallback(
@@ -52,14 +86,7 @@ export function useCursorList<Page extends CursorPage, Rows, Key extends QueryKe
     return entry === undefined ? undefined : queryInvalidationGeneration(client, entry);
   }, [client, options.queryKey]);
   useSyncExternalStore(subscribeInvalidations, readInvalidationGeneration, () => undefined);
-  const [layoutGeneration, setLayoutGeneration] = useState(0);
-  useLayoutEffect(() => {
-    // 同次提交内 StrictMode 会立即重放布局。真正隐藏后再显示时才换命令引用。
-    setLayoutGeneration(layoutGeneration);
-    return () => {
-      setLayoutGeneration(layoutGeneration + 1);
-    };
-  }, [layoutGeneration]);
+  const layoutGeneration = useLayoutGeneration();
   const owner = useMemo(() => {
     const reader = new InfiniteQueryObserver(client, options);
     const cache = client.getQueryCache();
@@ -135,7 +162,7 @@ export function useCursorList<Page extends CursorPage, Rows, Key extends QueryKe
           let forward = active?.direction === "forward";
           if (!active) {
             if (entry.state.data?.pages.at(-1)?.next_cursor == null) return;
-            const access = pageAccess?.(entry) ?? "next";
+            const access = pageAccess(entry);
             if (access === "stop") return;
             forward = access === "next";
           }
@@ -146,7 +173,7 @@ export function useCursorList<Page extends CursorPage, Rows, Key extends QueryKe
           if (entry.promise) load.waitingFor = entry.promise;
           const result = await waitForOperation(read, signal);
           if (forward || result.isError) return;
-          if (entry.state.fetchStatus === "idle" && pageAccess?.(entry) === "refresh") return;
+          if (entry.state.fetchStatus === "idle" && pageAccess(entry) === "refresh") return;
         }
       };
       load.done = advance()
@@ -160,10 +187,14 @@ export function useCursorList<Page extends CursorPage, Rows, Key extends QueryKe
       return load.done;
     }
 
-    const refetch: CursorObserverResult<Rows>["refetch"] = async (settings) => {
+    const refetch: CursorListResult<readonly Row[]>["refetch"] = async (settings) => {
       if (!available()) throw new DOMException("列表视图已切换", "AbortError");
       const attaching = !mounted || !subscribed;
       let signal = view.signal;
+      const failure = (error: Error) => {
+        if (settings?.throwOnError) throw error;
+        return { status: "error", isSuccess: false, isError: true, data: undefined, error } as const;
+      };
       try {
         if (attaching || !cached()) {
           // added 和 observerAdded 通知都可以同步取消命令，构建与实际读取之间必须再检查一次。
@@ -183,10 +214,26 @@ export function useCursorList<Page extends CursorPage, Rows, Key extends QueryKe
             unregister();
           }
         }
+        const entry = cached();
+        const updates = entry?.state.dataUpdateCount;
         const request = reader.refetch(attaching ? { cancelRefetch: false, ...settings } : settings);
-        return await waitForOperation(request, signal);
+        const result = await waitForOperation(request, signal);
+        // 取消时 refetch 也可兑现为旧 success。命令与视图共用提交证明，不泄露原始 observer 命令。
+        if (result.error) return failure(result.error);
+        if (result.data instanceof Error) return failure(result.data);
+        if (
+          !result.isSuccess ||
+          !current() ||
+          !entry ||
+          cached() !== entry ||
+          entry.state.dataUpdateCount === updates ||
+          !hasVerifiedCursorPages(client, entry) ||
+          result.data !== reader.getCurrentResult().data
+        )
+          return failure(new CursorReadAuthorityError("列表尚未完成权威读取"));
+        return { status: "success", isSuccess: true, isError: false, data: result.data, error: null };
       } catch (error) {
-        if (signal.aborted && !settings?.throwOnError) return reader.getCurrentResult();
+        if (signal.aborted) return failure(new DOMException("列表刷新已取消", "AbortError"));
         throw error;
       }
     };
@@ -202,6 +249,7 @@ export function useCursorList<Page extends CursorPage, Rows, Key extends QueryKe
     }
 
     return {
+      cached,
       current,
       refetch,
       loadMore,
@@ -224,7 +272,9 @@ export function useCursorList<Page extends CursorPage, Rows, Key extends QueryKe
       subscribe: (listener: () => void) => {
         // 相同筛选的另一消费者也能重建条目。仅在新条目已经存在时移交订阅。
         const stop = cache.subscribe((event) => {
-          if (event.type === "added" && event.query.queryHash === hash) rebind();
+          if (event.query.queryHash !== hash) return;
+          if (event.type === "added") rebind();
+          if (event.type === "removed" || event.type === "added") listener();
         });
         if (current() && cached() !== reader.getCurrentQuery()) reader.setOptions(options);
         const unsubscribe = reader.subscribe(notifyManager.batchCalls(listener));
@@ -240,11 +290,39 @@ export function useCursorList<Page extends CursorPage, Rows, Key extends QueryKe
           unsubscribe();
         };
       },
-      snapshot: () => reader.getCurrentResult()
+      snapshot: () => (cached() === reader.getCurrentQuery() ? reader.getCurrentResult() : removed)
     };
   }, [client, options, pageAccess, layoutGeneration]);
   useInsertionEffect(owner.commit, [owner]);
   useLayoutEffect(owner.layout, [owner]);
   const query = useSyncExternalStore(owner.subscribe, owner.snapshot, owner.snapshot);
-  return { query, current: owner.current, refetch: owner.refetch, loadMore: owner.loadMore };
+  const entry = owner.cached();
+  const projection = query.data;
+  // select 返回的投影错误不能覆盖后续请求的实际错误。临时续页失败也要核对同一份前缀。
+  const damaged = projection instanceof Error;
+  const verified = entry !== undefined && hasVerifiedCursorPages(client, entry);
+  const unverified = query.isSuccess && !damaged && !verified;
+  const waiting = unverified && entry !== undefined && entry.state.fetchStatus !== "idle";
+  const error =
+    query.error ?? (damaged ? projection : null) ?? (unverified && !waiting ? invalidated() : null);
+  const usable = !damaged && verified;
+  return {
+    current: owner.current,
+    rows: usable ? projection : undefined,
+    result: {
+      error,
+      status: error ? "error" : waiting ? "pending" : query.status,
+      fetchStatus: query.fetchStatus,
+      isPending: query.isPending || waiting,
+      isError: error !== null,
+      isSuccess: query.isSuccess && usable,
+      isFetching: query.isFetching,
+      isRefetching: query.isRefetching,
+      isFetchingNextPage: query.isFetchingNextPage,
+      isFetchNextPageError: query.isFetchNextPageError,
+      hasNextPage: usable && query.hasNextPage,
+      refetch: owner.refetch,
+      loadMore: owner.loadMore
+    }
+  };
 }

@@ -94,6 +94,53 @@ afterEach(async () => {
 });
 
 describe("Rule cursor list", () => {
+  it("精确章节规则在首次刷新中失效后被取消，不得重新交给选择器", async () => {
+    const client = appClient();
+    const filter = { queryKey: qk.rules(PROJECT, { chapter_number: 1 }), exact: true };
+    let finish!: (response: Response) => void;
+    const held = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(success([rule(1)]))
+      .mockReturnValueOnce(held)
+      .mockResolvedValueOnce(success([rule(1)]));
+    vi.stubGlobal("fetch", read);
+    const view = renderHook(() => useRuleList(PROJECT, { chapter_number: 1 }), {
+      wrapper: wrapperFor(client)
+    });
+    try {
+      await waitFor(() => {
+        expect(view.result.current.rules).toEqual([rule(1)]);
+      });
+      const refresh = view.result.current.refetch();
+      await waitFor(() => {
+        expect(read).toHaveBeenCalledTimes(2);
+      });
+      await act(async () => {
+        await client.invalidateQueries({ ...filter, refetchType: "none" });
+        await client.cancelQueries(filter);
+        const result = await refresh;
+        expect(result.isSuccess).toBe(false);
+        expect(result.data).toBeUndefined();
+      });
+      expect(view.result.current.readCurrentRules()).toBeUndefined();
+      await waitFor(() => {
+        expect(view.result.current.rules).toEqual([]);
+      });
+      await act(async () => {
+        await view.result.current.refetch();
+      });
+      await waitFor(() => {
+        expect(view.result.current.readCurrentRules()).toEqual([rule(1)]);
+      });
+    } finally {
+      finish(success([]));
+      view.unmount();
+    }
+  });
+
   it("临时翻页失败后再显式失效，立即撤销原规则前缀", async () => {
     vi.stubGlobal(
       "fetch",

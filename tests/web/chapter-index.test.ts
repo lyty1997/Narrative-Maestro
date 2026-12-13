@@ -25,6 +25,10 @@ import { chapterDetailPath } from "../../apps/web/src/features/workspace/routes.
 
 const { push } = vi.hoisted(() => ({ push: vi.fn() }));
 vi.mock("../../apps/web/src/api/navigation.ts", () => ({ useAppRouter: () => ({ push }) }));
+const session = vi.hoisted(() => ({ user: { timezone: "Asia/Shanghai" } }));
+vi.mock("../../apps/web/src/features/auth/provider.tsx", () => ({
+  useAuthSession: () => ({ state: { kind: "authenticated", session } })
+}));
 
 const PROJECT = "018f0000-0000-7000-8000-000000000b01";
 const OTHER = "018f0000-0000-7000-8000-000000000b02";
@@ -187,6 +191,7 @@ function fillForm(number = "2", title = "新章节") {
 }
 
 beforeEach(() => {
+  session.user.timezone = "Asia/Shanghai";
   push.mockReset();
   window.localStorage.clear();
   Object.defineProperty(window.navigator, "locks", {
@@ -208,6 +213,163 @@ afterEach(async () => {
 });
 
 describe("Chapter Index", () => {
+  it.each([
+    ["Asia/Shanghai", "2026-08-02"],
+    ["America/Los_Angeles", "2026-08-01"],
+    ["invalid/timezone", "2026-08-02"]
+  ])("章节卡片按登录时区 %s 显示草稿日期，保留原始时间戳", async (zone, date) => {
+    session.user.timezone = zone;
+    const instant = "2026-08-01T17:00:01.000Z";
+    vi.stubGlobal("fetch", backend([{ ...chapter(1), draft_updated_at: instant }]).fetchMock);
+    mount();
+    const link = await screen.findByRole("link", { name: /进入第 1 章/u });
+    expect(within(link).getByText(date)).toHaveAttribute("datetime", instant);
+  });
+
+  it.each(["创建", "规则选择", "成功后刷新"] as const)(
+    "%s 确认项目不存在后撤销章节与创建入口，切换项目后恢复",
+    async (source) => {
+      const api = backend([chapter(1)]);
+      if (source === "创建") api.setMode("project.not_found");
+      vi.stubGlobal("fetch", (input: string, init?: RequestInit) => {
+        if (input.includes(OTHER))
+          return Promise.resolve(
+            success([], { cursor: null, next_cursor: null, limit: 50, has_more: false })
+          );
+        if (
+          (source === "规则选择" && input.includes("/rules?")) ||
+          (source === "成功后刷新" && api.writes.length > 0 && input.includes("/chapters?"))
+        )
+          return Promise.resolve(failure("project.not_found", 404));
+        return api.fetchMock(input, init);
+      });
+      const { view, element } = mount();
+      await screen.findByRole("link", { name: /进入第 1 章/u });
+      const form = fillForm();
+      if (source !== "规则选择") fireEvent.click(form.getByRole("button", { name: "创建章节" }));
+      expect(await screen.findByText("找不到该项目")).toBeVisible();
+      expect(screen.queryByRole("link", { name: /进入第 1 章/u })).not.toBeInTheDocument();
+      expect(screen.queryByRole("form", { name: "创建章节" })).not.toBeInTheDocument();
+      expect(screen.queryByText(/仍可不选规则创建/u)).not.toBeInTheDocument();
+      expect(push).not.toHaveBeenCalled();
+      expect(api.writes).toHaveLength(source === "规则选择" ? 0 : 1);
+      view.rerender(element(OTHER));
+      expect(await screen.findByText("从第一章开始")).toBeVisible();
+      expect(await screen.findByRole("form", { name: "创建章节" })).toBeVisible();
+    }
+  );
+
+  it("规则确认项目已删除后立即重进页面，旧列表不能在重新确认项目之前开放创建", async () => {
+    const api = backend([chapter(1)]);
+    const held = deferred<Response>();
+    let missing = false;
+    vi.stubGlobal("fetch", (input: string, init?: RequestInit) => {
+      if (input.includes("/rules?")) {
+        missing = true;
+        return Promise.resolve(failure("project.not_found", 404));
+      }
+      if (missing && input.includes("/chapters?")) return held.promise;
+      return api.fetchMock(input, init);
+    });
+    const { client, view } = mount();
+    await screen.findByRole("link", { name: /进入第 1 章/u });
+    fillForm();
+    await screen.findByText("找不到该项目");
+    view.unmount();
+    mount(PROJECT, client);
+    try {
+      expect.soft(screen.queryByRole("list", { name: "章节列表" })).not.toBeInTheDocument();
+      expect.soft(screen.queryByRole("form", { name: "创建章节" })).not.toBeInTheDocument();
+    } finally {
+      held.resolve(failure("project.not_found", 404));
+    }
+    expect(await screen.findByText("找不到该项目")).toBeVisible();
+  });
+
+  it.each(["创建", "规则选择", "成功后刷新"])(
+    "%s 的项目缺失信号在重新进入并取得新列表后解除",
+    async (source) => {
+      const api = backend([chapter(1)]);
+      if (source === "创建") api.setMode("project.not_found");
+      let recovered = false;
+      vi.stubGlobal("fetch", (input: string, init?: RequestInit) => {
+        if (
+          !recovered &&
+          ((source === "规则选择" && input.includes("/rules?")) ||
+            (source === "成功后刷新" && api.writes.length > 0 && input.includes("/chapters?")))
+        )
+          return Promise.resolve(failure("project.not_found", 404));
+        return api.fetchMock(input, init);
+      });
+      const { client, view } = mount();
+      await screen.findByRole("link", { name: /进入第 1 章/u });
+      const form = fillForm();
+      if (source !== "规则选择") fireEvent.click(form.getByRole("button", { name: "创建章节" }));
+      await screen.findByText("找不到该项目");
+      view.unmount();
+      recovered = true;
+      mount(PROJECT, client);
+      await waitFor(() => {
+        expect(api.reads).toHaveLength(2);
+      });
+      expect(await screen.findByRole("link", { name: /进入第 1 章/u })).toBeVisible();
+      expect(screen.getByRole("form", { name: "创建章节" })).toBeVisible();
+      expect(push).not.toHaveBeenCalled();
+    }
+  );
+
+  it("等待 CSRF 时规则读取确认项目已删除，停止尚未发送的无规则创建", async () => {
+    const api = backend([chapter(1)]);
+    const csrf = deferred<Response>();
+    const rules = deferred<Response>();
+    const fetchMock = vi.fn((input: string, init?: RequestInit) => {
+      if (input === "/api/auth/csrf") return csrf.promise;
+      if (input.includes("/rules?")) return rules.promise;
+      return api.fetchMock(input, init);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    mount();
+    await screen.findByRole("link", { name: /进入第 1 章/u });
+    fireEvent.click(fillForm().getByRole("button", { name: "创建章节" }));
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith("/api/auth/csrf", expect.anything());
+    });
+    rules.resolve(failure("project.not_found", 404));
+    try {
+      expect(await screen.findByText("找不到该项目")).toBeVisible();
+    } finally {
+      await act(async () => {
+        csrf.resolve(success({ csrf_token: "late" }));
+        await csrf.promise;
+      });
+    }
+    expect(api.writes).toHaveLength(0);
+    expect(push).not.toHaveBeenCalled();
+  });
+
+  it.each(["chapter.number_conflict", "rule.not_found"] as const)(
+    "局部失败 %s 显示脱敏编号，保留章节和表单",
+    async (code) => {
+      const api = backend([chapter(1)]);
+      api.setMode(code);
+      vi.stubGlobal("fetch", api.fetchMock);
+      mount();
+      await screen.findByRole("link", { name: /进入第 1 章/u });
+      const form = fillForm();
+      fireEvent.click(form.getByRole("button", { name: "创建章节" }));
+      const error = await form.findByRole("alert");
+      expect(error).toHaveTextContent("请求编号");
+      expect(error).toHaveTextContent("018f0000…0b05");
+      expect(error).toHaveTextContent("追踪编号");
+      expect(error).toHaveTextContent("018f0000…0b06");
+      expect(error).not.toHaveTextContent(REQUEST);
+      expect(error).not.toHaveTextContent(TRACE);
+      expect(await screen.findByRole("link", { name: /进入第 1 章/u })).toBeVisible();
+      expect(form.getByLabelText("章节号")).toBeEnabled();
+      expect(form.queryByText("继续确认")).not.toBeInTheDocument();
+    }
+  );
+
   it("读取尚未完成时呈现加载态，不把未知列表当作空列表", async () => {
     const held = deferred<Response>();
     vi.stubGlobal("fetch", () => held.promise);
