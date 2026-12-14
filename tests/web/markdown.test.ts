@@ -7,7 +7,8 @@
 import { describe, it, expect, vi } from "vitest";
 import { DraftPatchRequestSchema } from "@narrative-maestro/shared";
 import { supported, unsupported } from "../helpers/markdown-samples.ts";
-import { openMarkdown, checkDraftText } from "../../apps/web/src/features/editor/markdown.ts";
+import { checkDraftText } from "../../apps/web/src/features/editor/draft-text.ts";
+import { openMarkdown } from "../../apps/web/src/features/editor/markdown.ts";
 import { authorMarkdown } from "../../apps/web/src/features/editor/markdown-format.ts";
 
 function rich(input: string) {

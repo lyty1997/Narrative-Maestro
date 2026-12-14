@@ -10,7 +10,8 @@ import type { Editor } from "@tiptap/core";
 import * as React from "react";
 import { CopyText } from "../versions/copy-text.tsx";
 import { EditorToolbar } from "./editor-toolbar.tsx";
-import { checkDraftText, openMarkdown, type MarkdownDocument } from "./markdown.ts";
+import { checkDraftText } from "./draft-text.ts";
+import { openMarkdown, type MarkdownDocument } from "./markdown.ts";
 import { mountRichText, type RichDocument } from "./rich-text.ts";
 import styles from "./markdown-editor.module.css";
 

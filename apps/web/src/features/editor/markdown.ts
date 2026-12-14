@@ -4,25 +4,17 @@
  * 文件摘要：在进入富文本前检查原文和完整标记流，按共享草稿上限与可逆性选择编辑面。
  */
 
-import { DraftPatchRequestSchema } from "@narrative-maestro/shared";
 import { getSchema } from "@tiptap/core";
 import type { Node as EditorNode } from "@tiptap/pm/model";
 import MarkdownIt, { type Token } from "markdown-it";
 import { MarkdownParser } from "prosemirror-markdown";
+import { checkDraftText } from "./draft-text.ts";
 import { editorExtensions } from "./editor-extensions.ts";
 import { authorMarkdown, guardedMarkdown } from "./markdown-format.ts";
 
 export type MarkdownDocument =
   | { readonly kind: "rich"; readonly source: string; readonly doc: EditorNode }
   | { readonly kind: "source" | "read-only"; readonly source: string; readonly reason: string };
-
-export function checkDraftText(source: string): string | null {
-  const result = DraftPatchRequestSchema.shape.draft_content_temp.safeParse(source);
-  if (result.success) return null;
-  return result.error.issues.some((i) => i.code === "too_big")
-    ? "正文超过 500,000 个 Unicode 码点。"
-    : "正文含有不能保存的字符。";
-}
 
 class UnsupportedMarkdown extends Error {}
 function unsupported(): never {

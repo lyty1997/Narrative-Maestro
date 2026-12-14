@@ -8,7 +8,8 @@ import { Editor, type JSONContent } from "@tiptap/core";
 import { Plugin } from "@tiptap/pm/state";
 import type { Node as EditorNode } from "@tiptap/pm/model";
 import { editorExtensions } from "./editor-extensions.ts";
-import { checkDraftText, serializeMarkdown, type MarkdownDocument } from "./markdown.ts";
+import { checkDraftText } from "./draft-text.ts";
+import { serializeMarkdown, type MarkdownDocument } from "./markdown.ts";
 
 export type RichDocument = Extract<MarkdownDocument, { kind: "rich" }>;
 

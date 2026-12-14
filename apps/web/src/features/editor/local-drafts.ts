@@ -139,6 +139,7 @@ export class LocalDraftStore {
   #issue({ working, backup }: LocalDraftRecord): LocalCopies {
     const copies: LocalCopies = Object.freeze({
       kind: "ready",
+      scope: this.lock.scope,
       working: working && Object.freeze(working),
       backup: backup && Object.freeze(backup)
     });

@@ -62,6 +62,8 @@ export type WorkingCopy = Readonly<z.infer<typeof working>>;
 export type PublishedBackup = Readonly<z.infer<typeof backup>>;
 export interface LocalCopies {
   readonly kind: "ready";
+  /** 发放这次读取的账号和登录代次。仅保存在内存中，原稿的 auth_epoch 仍是写入时的值。 */
+  readonly scope: ChapterPartition;
   readonly working: WorkingCopy | null;
   readonly backup: PublishedBackup | null;
 }

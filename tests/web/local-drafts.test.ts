@@ -192,7 +192,7 @@ describe("#208 账号分区与独立副本", () => {
       expect(key).not.toBe(store.key);
       const held = await take(other.lock);
       try {
-        expect(other.read()).toEqual({ kind: "ready", working: null, backup: null });
+        expect(other.read()).toEqual({ kind: "ready", scope: other.lock.scope, working: null, backup: null });
         expect(other.delete(held, original, "backup")).toMatchObject({ kind: "failure", reason: "denied" });
         expect(await other.collect(signal())).toBe("kept");
         expect(
@@ -220,9 +220,10 @@ describe("#208 账号分区与独立副本", () => {
     try {
       expect(again.confirm(held, { ...notice })).toEqual({ kind: "failure", reason: "denied" });
       expect(again.delete(held, a, "backup")).toMatchObject({ kind: "failure" });
-      expect(again.confirm(held, notice)).toEqual(b);
+      const confirmed = { ...b, scope: again.lock.scope };
+      expect(again.confirm(held, notice)).toEqual(confirmed);
       expect(again.confirm(held, notice)).toMatchObject({ kind: "failure" });
-      expect(again.read()).toEqual(b);
+      expect(again.read()).toEqual(confirmed);
       expect(raw()).toBe(bytes);
       const next = copies(again.checkpoint(held, { expected: copies(again.read()), input }));
       expect(next.working?.auth_epoch).toBe(EVENT);
@@ -575,7 +576,8 @@ describe("#208 同章独占与原编辑者收尾", () => {
     expect(store.read()).toEqual({ kind: "failure", reason: "denied" });
     if (bad) expect(raw()).toBe(old);
     else expect(stored().working).toMatchObject({ content: "编辑器的最后版本", auth_epoch: RULE });
-    expect(env.store({ userId: EVENT }).read()).toEqual({ kind: "ready", working: null, backup: null });
+    const other = env.store({ userId: EVENT });
+    expect(other.read()).toEqual({ kind: "ready", scope: other.lock.scope, working: null, backup: null });
     expect(env.store({ authEpoch: EVENT }).read()).toEqual({ kind: "needs_confirmation" });
   });
   it("持有期结束后迟到的认证清理不取快照、不回写", async () => {

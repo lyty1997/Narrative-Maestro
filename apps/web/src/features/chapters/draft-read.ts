@@ -14,6 +14,7 @@ import { z } from "zod";
 import { defineEndpoint, requestJson } from "../../api/client.ts";
 import { waitForOperation } from "../../api/operation-utils.ts";
 import { createQueryOperationContextOwner } from "../../api/query-options.ts";
+import { draftOrigin, sameDraftVersion } from "./draft-basis.ts";
 
 const readDraftEndpoint = defineEndpoint({
   method: "GET",
@@ -52,12 +53,7 @@ export function matchesChapterDraft(
   chapter: Readonly<ChapterResource>,
   draft: Readonly<DraftResource>
 ): boolean {
-  return (
-    chapter.id.toLowerCase() === draft.chapter_id.toLowerCase() &&
-    chapter.draft_revision === draft.draft_revision &&
-    chapter.has_unpublished_draft === draft.has_unpublished_draft &&
-    chapter.draft_updated_at === draft.draft_updated_at
-  );
+  return sameDraftVersion(chapter, draft) && chapter.draft_updated_at === draft.draft_updated_at;
 }
 
 /** 审核或回退只改变正式版。来源未知与已知的未发布章节（空 Git 引用）含义不同。 */
@@ -66,10 +62,5 @@ export function draftBaseStatus(
   draft: Readonly<DraftResource>
 ): "empty" | "unknown" | "changed" | "current" {
   if (!matchesChapterDraft(chapter, draft)) throw new DraftReadMismatchError();
-  if (!draft.has_unpublished_draft) return "empty";
-  if (draft.draft_base_chapter_revision === null) return "unknown";
-  return draft.draft_base_chapter_revision === chapter.revision &&
-    draft.draft_base_git_ref === chapter.git_ref
-    ? "current"
-    : "changed";
+  return draftOrigin(chapter, draft);
 }
