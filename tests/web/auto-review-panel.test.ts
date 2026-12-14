@@ -347,7 +347,9 @@ describe("#250 自动刷新与交接", () => {
     async (status) => {
       let current: ChapterResource = queued;
       const { client, requests } = await mountChapterWorkspace((path) =>
-        path.includes("/rules?") ? pageReply([writerRule()]) : writerJson(current)
+        path.includes("/rules?")
+          ? pageReply([writerRule()])
+          : writerJson(path.endsWith("=true") ? { ...current, content_markdown: "权威送审正文" } : current)
       );
       await screen.findByText("本页会自动更新审核状态。");
       setHidden(true);
@@ -358,25 +360,41 @@ describe("#250 自动刷新与交接", () => {
         expect(screen.queryByText("等待自动审核")).toBeNull();
       });
       expect(readCurrentChapterDetail(client, route, false)).toEqual(current);
-      expect(document.body.textContent).not.toMatch(/确认通过|修改章节|阻塞并修复|审核结论|刷新状态/u);
-      expect(document.body.textContent).not.toContain(current.latest_review?.id);
+      expect(panel().textContent).not.toMatch(/确认通过|修改章节|阻塞并修复|审核结论|刷新状态/u);
+      expect(panel().textContent).not.toContain(current.latest_review?.id);
+      if (status === "USER_REVIEW") {
+        await screen.findByText("权威送审正文");
+        expect(screen.getByText("历史报告，审核基线不可验证")).toBeVisible();
+        expect(screen.getByText(current.latest_review?.id ?? "缺少报告")).toBeVisible();
+        expect(screen.getByRole("button", { name: "准备审核决定" })).toBeEnabled();
+      } else expect(document.body.textContent).not.toMatch(/审核结论|准备审核决定/u);
+      expect(document.body.textContent).not.toMatch(/确认通过|修改章节|阻塞并修复/u);
       assertReads(
-        requests.filter((r) => !r.path.includes("/rules?")),
+        requests.filter((r) => !r.path.includes("/rules?") && !r.path.endsWith("=true")),
         3
+      );
+      expect(requests.filter((r) => r.path.endsWith("=true")).map((r) => r.path)).toEqual(
+        status === "USER_REVIEW" ? [path.replace("false", "true")] : []
       );
       expect(requests.every((r) => r.init.method === "GET")).toBe(true);
     }
   );
   it.each(["focus", "reconnect", "in-flight"] as const)(
-    "隐藏超过缓存期，%s 与交接只更新元数据，保留已验证正文",
+    "隐藏超过缓存期，%s 交接仅刷新一次正文，旧结果只能查看",
     async (mode) => {
       let current = queued;
       let resolve!: (response: Response) => void;
       const pending = new Promise<Response>((done) => {
         resolve = done;
       });
+      let handoff = false;
+      let accept!: (r: Response) => void;
+      const fresh = new Promise<Response>((done) => {
+        accept = done;
+      });
       const { requests, client } = await mountSavedChapter((content) => {
         if (!content) return writerJson(current);
+        if (handoff) return fresh;
         return current === queued ? writerJson({ ...current, content_markdown: "渡口有一盏灯。" }) : pending;
       });
       let refetch: Promise<void> | undefined;
@@ -394,6 +412,7 @@ describe("#250 自动刷新与交接", () => {
           expect(requests.at(-1)?.path).toContain("include_content=true");
         }
         const before = requests.length;
+        handoff = true;
         if (mode === "reconnect") onlineManager.setOnline(true);
         setHidden(false);
         if (mode === "focus") focusManager.setFocused(true);
@@ -404,11 +423,24 @@ describe("#250 自动刷新与交接", () => {
         expect(screen.getByText("渡口有一盏灯。")).toBeVisible();
         expect(screen.queryByText(/迟到的响应|发生未预期错误/u)).toBeNull();
         if (mode === "in-flight") expect(requests[before - 1]?.init.signal?.aborted).toBe(true);
-        assertReads(requests.slice(before), 1);
+        assertReads(requests.slice(before, before + 1), 1);
+        expect(requests.slice(before + 1).map((r) => [r.init.method, r.path])).toEqual([
+          ["GET", path.replace("false", "true")]
+        ]);
         expect(
           readCurrentChapterDetail(client, { chapterId: CHAPTER, projectId: PROJECT }, true)
         ).toBeUndefined();
+        expect(screen.queryByText("准备审核决定")).toBeNull();
+        accept(writerJson({ ...current, content_markdown: "渡口有一盏灯。" }));
+        await advance();
+        expect(screen.getByText("准备审核决定")).toBeVisible();
+        expect(
+          readCurrentChapterDetail(client, { chapterId: CHAPTER, projectId: PROJECT }, true, "command")
+            ?.revision
+        ).toBe(6);
+        expect(requests).toHaveLength(before + 2);
       } finally {
+        accept(writerJson(current));
         resolve(writerJson(queued));
         await refetch;
         focusManager.setFocused(undefined);
@@ -437,14 +469,15 @@ describe("#250 自动刷新与交接", () => {
     expect(screen.queryByText("等待自动审核")).toBeNull();
     expect(screen.queryByText("渡口有一盏灯。") !== null).toBe(sameRef);
     expect(screen.queryByText("重新读取正文") !== null).toBe(!sameRef);
-    expect(client.getQueryState(qk.chapter(CHAPTER, true))?.isInvalidated).toBe(true);
+    if (sameRef) await screen.findByText("准备审核决定");
+    expect(client.getQueryState(qk.chapter(CHAPTER, true))?.isInvalidated).toBe(!sameRef);
     expect(
-      readCurrentChapterDetail(client, { chapterId: CHAPTER, projectId: PROJECT }, true)
-    ).toBeUndefined();
+      readCurrentChapterDetail(client, { chapterId: CHAPTER, projectId: PROJECT }, true, "command")?.revision
+    ).toBe(sameRef ? 6 : undefined);
     expect(requests.filter((r) => r.init.method === "POST").map((r) => r.path)).toEqual([
       `/api/v1/chapters/${CHAPTER}/generate`
     ]);
-    expect(requests.filter((r) => r.path.endsWith("=true"))).toHaveLength(1);
+    expect(requests.filter((r) => r.path.endsWith("=true"))).toHaveLength(sameRef ? 2 : 1);
     if (sameRef) {
       denied = true;
       await act(async () => {
@@ -460,7 +493,7 @@ describe("#250 自动刷新与交接", () => {
       await screen.findByText("江上有一叶舟。");
       expect(screen.queryByText("渡口有一盏灯。")).toBeNull();
     }
-    expect(requests.filter((r) => r.path.endsWith("=true"))).toHaveLength(2);
+    expect(requests.filter((r) => r.path.endsWith("=true"))).toHaveLength(sameRef ? 3 : 2);
   });
   it.each([
     ["auth.session_expired", 401, "登录状态已失效"],

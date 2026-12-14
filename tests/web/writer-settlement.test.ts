@@ -8,6 +8,7 @@ import { QueryObserver } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { disposeDefaultAuthEpochCoordinator } from "../../apps/web/src/api/browser-auth-epoch-platform.ts";
 import { createAppQueryClient } from "../../apps/web/src/api/query-policy.ts";
+import { delayedRead } from "../helpers/browser-chapter-locks.ts";
 import { qk } from "../../apps/web/src/api/query-keys.ts";
 import { readFreshChapterDetail } from "../../apps/web/src/features/chapters/use-chapter-detail.ts";
 import { observeAutoReview } from "../../apps/web/src/features/auto-review/polling.ts";
@@ -361,6 +362,50 @@ describe("#243 Writer 结算", () => {
       }
     }
   );
+
+  it("元数据追上版本期间正文被接管又取消，不能以回滚值结束结算", async () => {
+    const input = await terminal();
+    const { signal } = controller();
+    stub(() => writerJson(writerChapter()));
+    await readFreshChapterDetail(client, route, false, signal);
+    const stop = observeMode(false);
+    const metadataRead = delayedRead<Response>();
+    const cancelled = delayedRead<Response>();
+    const final = writerReviewed({ content_markdown: "重读后确认" });
+    let first = true;
+    let bodies = 0;
+    const requests = stub((path) => {
+      if (path.endsWith("false")) {
+        if (!first) return metadataRead.promise;
+        first = false;
+        return writerJson(writerReviewing());
+      }
+      bodies++;
+      if (bodies === 1) return writerJson(writerReviewed({ content_markdown: "回滚前" }));
+      return bodies === 2 ? cancelled.promise : writerJson(final);
+    });
+    try {
+      const result = settleWriter(client, input, signal);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(requests.map((r) => r.path.split("=")[1])).toEqual(["false", "true", "false"]);
+      const replacement = controller();
+      const abort = expect(
+        readFreshChapterDetail(client, route, true, replacement.signal)
+      ).rejects.toMatchObject({ name: "AbortError" });
+      await vi.advanceTimersByTimeAsync(0);
+      replacement.abort();
+      await abort;
+      cancelled.resolve(writerJson(writerReviewed({ content_markdown: "忽略取消的响应" })));
+      metadataRead.resolve(writerJson(writerReviewed()));
+      await vi.advanceTimersByTimeAsync(1000);
+      await expect(result).resolves.toEqual({ kind: "durable", chapter: final });
+      expect(bodies).toBe(3);
+      expect(client.getQueryData(detail)).toEqual(final);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      stop();
+    }
+  });
 
   it("低版本按原窗口重读，最后一次 GET 才是正式结果", async () => {
     const result = await terminal();

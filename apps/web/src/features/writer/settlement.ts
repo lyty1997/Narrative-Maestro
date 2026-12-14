@@ -16,8 +16,11 @@ import {
   invalidateChapterDetails,
   invalidateChapterList,
   isInterruptedQuery,
+  UncommittedQueryError,
   invalidateChapterVersionList
 } from "../../api/query-cache.ts";
+import { waitForOperation } from "../../api/operation-utils.ts";
+import { qk } from "../../api/query-keys.ts";
 import { subscribeSessionQueryClientRetirement } from "../../api/session-query-client.ts";
 import {
   ChapterReadBehindError,
@@ -25,6 +28,7 @@ import {
   readCurrentChapterDetail,
   readFreshChapterDetail
 } from "../chapters/use-chapter-detail.ts";
+import { scheduleChapterBody } from "../chapters/chapter-observation.ts";
 import { requireWriterOperation } from "./action.ts";
 import type { WriterTerminal } from "./attempt.ts";
 import { runWriterWindow } from "./window.ts";
@@ -163,8 +167,11 @@ export async function settleWriter(
     retired.abort();
   });
   const lifetime = AbortSignal.any([owner, retired.signal]);
+  const releaseRead =
+    done.status === "succeeded" ? scheduleChapterBody(client, operation.chapterId) : undefined;
   let invalidated = false;
   let cause: unknown;
+  let checkedBody: Readonly<ChapterResource> | undefined;
   try {
     const settled = await runWriterWindow<Confirmed>(lifetime, async (signal, _round, assertOpen) => {
       const readCurrent = (content: boolean) => {
@@ -186,15 +193,25 @@ export async function settleWriter(
           invalidated = true;
         }
         if (done.status !== "succeeded") {
-          const chapter = readCurrentChapterDetail(client, operation, false) ?? (await readCurrent(false));
+          const chapter =
+            readCurrentChapterDetail(client, operation, false, "command") ?? (await readCurrent(false));
           return { kind: "failed", chapter, ...done };
         }
-        // 已挂载的正文观察者可在根失效时完成本轮 GET，不重复发起一次读取。
-        const current = first ? readCurrentChapterDetail(client, operation, true) : undefined;
-        const chapter = current ?? (await readCurrent(true));
+        // 审核交接可能已取消前一轮 GET，并由正式正文的观察者接手。这里只等待，
+        // 不接管它的取消信号，也不能把重试前已判定落后的同一快照反复当成新结果。
+        const entry = client
+          .getQueryCache()
+          .find({ queryKey: qk.chapter(operation.chapterId, true), exact: true });
+        if (entry?.promise && entry.state.fetchStatus !== "idle") {
+          await waitForOperation(entry.promise, signal);
+          assertOpen();
+        }
+        const current = readCurrentChapterDetail(client, operation, true, "command");
+        const chapter = current && current !== checkedBody ? current : await readCurrent(true);
+        checkedBody = chapter;
         verifyCurrent(chapter, done);
         // 页面可能只观察元数据，也可能两种模式各自先返回。较早的摘要不能让旧生成入口重新可用。
-        let metadata = readCurrentChapterDetail(client, operation, false);
+        let metadata = readCurrentChapterDetail(client, operation, false, "command");
         if (metadata && metadata.revision < chapter.revision) {
           invalidated = false;
           metadata = await readCurrent(false);
@@ -206,6 +223,9 @@ export async function settleWriter(
             throw new ChapterReadBehindError("权威正文尚未追上章节版本");
           if (metadata.git_ref !== chapter.git_ref) throw new WriterSettlementError("git");
         }
+        // 摘要追平期间正文可能再次被接管又取消。即使回滚对象未变也须等新提交。
+        if (readCurrentChapterDetail(client, operation, true, "command") !== chapter)
+          throw new UncommittedQueryError("正文读取已变化，需要重新核对");
         return { kind: "durable", chapter };
       } catch (error) {
         signal.throwIfAborted();
@@ -219,10 +239,13 @@ export async function settleWriter(
       if (cause instanceof ChapterReadBehindError) throw new WriterSettlementError("revision");
       return { kind: "outcome_unknown", cause };
     }
-    if (readCurrentChapterDetail(client, operation, settled.kind === "durable") !== settled.chapter)
+    if (
+      readCurrentChapterDetail(client, operation, settled.kind === "durable", "command") !== settled.chapter
+    )
       return { kind: "outcome_unknown", cause: new Error("读取结果已被更新，需要重新确认") };
     return settled;
   } finally {
+    releaseRead?.();
     stop();
   }
 }

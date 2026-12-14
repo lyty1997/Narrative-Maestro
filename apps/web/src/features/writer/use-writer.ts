@@ -99,6 +99,8 @@ export function useWriter({
     canRecover,
     // 重新进入页面或只读观察结束时没有本地终态；暂停章节仍可引用上一次成功的 Git 正文。
     showBody:
+      // 进入用户审核后，正式正文只由核对报告的同一读取者展示。
+      chapter.status !== "USER_REVIEW" &&
       chapter.git_ref !== null &&
       (view.phase === "saved" ||
         view.phase === "failed" ||

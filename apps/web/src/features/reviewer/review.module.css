@@ -1,0 +1,162 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：按正文、冻结报告与作者决定划分阅读层级，窄屏保留完整标识及焦点。
+ */
+
+.panel,
+.report,
+.decision,
+.context,
+.manuscript {
+  display: grid;
+  gap: 0.85rem;
+  min-width: 0;
+  color: #202b27;
+  overflow-wrap: anywhere;
+  line-height: 1.65;
+}
+.panel {
+  gap: 1.3rem;
+}
+.panel h2,
+.panel h3,
+.panel p,
+.decision p,
+.panel dd,
+.panel dl {
+  margin: 0;
+}
+.panel h2 {
+  font-size: 1.25rem;
+}
+.panel h3 {
+  font-size: 1.05rem;
+}
+.heading,
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.heading {
+  justify-content: space-between;
+}
+.meta,
+.facts {
+  font-size: 0.91rem;
+  color: #496454;
+}
+.text {
+  max-height: min(50vh, 34rem);
+  padding: 1rem 1.1rem;
+  white-space: pre-wrap;
+  overflow: auto;
+  background: #faf9f5;
+  border-left: 3px solid #b7cdb8;
+  line-height: 1.95;
+}
+.tag {
+  border-radius: 1rem;
+  padding: 0.2rem 0.72rem;
+  font-size: 0.91rem;
+  background: #ecf2ec;
+  color: #29563e;
+  font-weight: 650;
+}
+.facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 0.35rem 1rem;
+}
+.facts dt {
+  font-weight: 600;
+}
+.warning {
+  padding: 0.65rem 0.8rem;
+  background: #fff2dc;
+  color: #7a401f;
+  border-radius: 0.45rem;
+}
+.report details {
+  border-top: 1px solid #dae4dc;
+  padding: 0.48rem 0.1rem;
+}
+.report summary {
+  cursor: pointer;
+  font-weight: 650;
+  min-height: 2rem;
+}
+.report ol {
+  padding-left: 1.5rem;
+  margin: 0.45rem 0;
+}
+.report li {
+  white-space: pre-wrap;
+  padding: 0.35rem 0;
+}
+.report b {
+  font-size: 0.9rem;
+  color: #445e51;
+}
+.report b[data-severity="blocking"] {
+  color: #972f20;
+}
+.report b[data-severity="major"] {
+  color: #8a4d05;
+}
+.decision,
+.context {
+  border-top: 1px solid #ccdacf;
+  padding-top: 1rem;
+}
+.panel button,
+.decision button {
+  min-height: 2.75rem;
+  max-width: 100%;
+  width: fit-content;
+  font: inherit;
+  font-weight: 600;
+  border: 1px solid #9bbca9;
+  border-radius: 0.55rem;
+  color: #23543f;
+  background: #f8fbf8;
+  padding: 0.45rem 0.8rem;
+  cursor: pointer;
+}
+.panel button:hover,
+.decision button:hover {
+  background: #deefe2;
+}
+.decision button.primary,
+.decision button[aria-pressed="true"] {
+  color: white;
+  background: #23543f;
+  border-color: #23543f;
+}
+.decision button[aria-pressed="true"]::before {
+  content: "✓ ";
+}
+.decision button.primary:hover,
+.decision button[aria-pressed="true"]:hover {
+  background: #153f2d;
+}
+.panel :focus-visible,
+.decision :focus-visible {
+  outline: 3px solid #528565;
+  outline-offset: 3px;
+}
+@media (max-width: 520px) {
+  .facts {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.1rem;
+  }
+  .facts dd + dt {
+    margin-top: 0.4rem;
+  }
+  .text {
+    padding: 0.75rem;
+  }
+}

@@ -12,12 +12,20 @@ import { VersionPanel } from "../versions/version-panel.tsx";
 import { WriterPanel } from "../writer/writer-panel.tsx";
 import { ChapterDetail, type ChapterDetailSlots } from "./chapter-detail.tsx";
 
+import { ReviewerSlot } from "./reviewer-slot.tsx";
+import { ChapterWritingProvider } from "./writing-context.tsx";
+
 const slots = {
   writer: WriterPanel,
   autoReview: AutoReviewPanel,
+  reviewer: ReviewerSlot,
   versions: VersionPanel
 } satisfies ChapterDetailSlots;
 
 export function ChapterWorkspace({ chapterId }: Readonly<{ chapterId: string }>): React.ReactElement {
-  return <ChapterDetail chapterId={chapterId} slots={slots} />;
+  return (
+    <ChapterWritingProvider chapterId={chapterId}>
+      <ChapterDetail chapterId={chapterId} slots={slots} />
+    </ChapterWritingProvider>
+  );
 }

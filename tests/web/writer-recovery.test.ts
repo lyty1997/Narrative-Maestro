@@ -706,12 +706,15 @@ describe("生成后章节读取", () => {
     await act(async () => {
       await client.refetchQueries({ queryKey: metadata });
     });
-    expect(client.getQueryState(body)?.isInvalidated).toBe(true);
+    await screen.findByText("准备审核决定");
+    expect(client.getQueryState(body)?.isInvalidated).toBe(false);
+    expect(readCurrentChapterDetail(client, route, true, "command")?.revision).toBe(6);
     current = published;
     await act(async () => {
       await client.refetchQueries({ queryKey: body });
     });
-    const retry = await screen.findByRole("button", { name: "重新读取正文" });
+    const retry = await screen.findByRole("button", { name: "重新读取正文与报告" });
+    expect(screen.queryByText("准备审核决定")).toBeNull();
     expect(screen.queryByText(/作者新版本|原生成版本/u)).toBeNull();
     const before = reads().length;
     fireEvent.click(retry);

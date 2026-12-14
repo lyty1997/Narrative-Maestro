@@ -49,7 +49,11 @@ export function pageReply(data: readonly unknown[], limit = 20): Response {
   });
 }
 
-export async function mountChapterWorkspace(serve: Parameters<typeof writerFetch>[0], strict = false) {
+export async function mountChapterWorkspace(
+  serve: Parameters<typeof writerFetch>[0],
+  strict = false,
+  status: "WRITING" | "OUTLINE" = "WRITING"
+) {
   const client = createAppQueryClient("browser");
   clients.add(client);
   const { requests, fetcher } = writerFetch(serve);
@@ -64,7 +68,7 @@ export async function mountChapterWorkspace(serve: Parameters<typeof writerFetch
           id: PROJECT,
           title: "夜雨",
           template_id: "xuanhuan",
-          status: "WRITING",
+          status,
           guidance_level: "balanced",
           auto_advance: false,
           git_repo_ready: true,

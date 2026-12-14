@@ -10,6 +10,26 @@ import { qk } from "../../api/query-keys.ts";
 
 type Handoff = (chapter: Readonly<ChapterResource>) => boolean;
 const observations = new WeakMap<object, Set<Handoff>>();
+const pendingBodies = new WeakMap<object, Set<symbol>>();
+
+// Writer 成功终态的 5 分钟窗口已在重试。新挂载的观察者不能在同一拍再重试一次。
+// 归属跟随当前的元数据查询，旧操作结束不能清掉接手者的重试资格。
+export function scheduleChapterBody(client: QueryClient, chapterId: string): () => void {
+  const entry = client.getQueryCache().find({ queryKey: qk.chapter(chapterId, false), exact: true });
+  if (!entry) return () => undefined;
+  const active = pendingBodies.get(entry) ?? new Set<symbol>();
+  const token = Symbol();
+  active.add(token);
+  pendingBodies.set(entry, active);
+  return () => {
+    active.delete(token);
+  };
+}
+
+export function canRetryChapterBody(client: QueryClient, chapterId: string): boolean {
+  const entry = client.getQueryCache().find({ queryKey: qk.chapter(chapterId, false), exact: true });
+  return !entry || !pendingBodies.get(entry)?.size;
+}
 
 /** 仅绑定已由详情验证过的查询对象。条目移除或会话切换后同名 key 不继承旧观察。 */
 export function observeChapterMetadata(query: object, handoff: Handoff): () => void {

@@ -30,7 +30,11 @@ import { createChapterDetailQueryOptions } from "../../api/query-options.ts";
 import { queryInvalidationGeneration, subscribeQueryInvalidations } from "../../api/query-policy.ts";
 import { isRetiredSessionQueryClient } from "../../api/session-query-client.ts";
 import { useViewRefetch } from "../../api/use-view-refetch.ts";
-import { allowAutomaticRefetch, invalidateOnChapterHandoff } from "./chapter-observation.ts";
+import {
+  allowAutomaticRefetch,
+  canRetryChapterBody,
+  invalidateOnChapterHandoff
+} from "./chapter-observation.ts";
 import {
   ChapterDetailContractError,
   ChapterProjectMismatchError,
@@ -144,6 +148,9 @@ function chapterDetailOptions(client: QueryClient, chapterId: string, includeCon
       return chapter;
     }),
     enabled: () => !isRetiredSessionQueryClient(client),
+    retryOnMount: () => !includeContent || canRetryChapterBody(client, chapterId),
+    refetchOnMount: () =>
+      !includeContent || cached()?.state.status !== "error" || canRetryChapterBody(client, chapterId),
     refetchOnWindowFocus: canAutoRefresh,
     refetchOnReconnect: canAutoRefresh,
     structuralSharing(_previous: unknown, next: unknown): unknown {
@@ -324,7 +331,9 @@ export function useChapterDetail(
           error: new ChapterProjectMismatchError("章节不属于当前项目")
         };
       // 校验后的快照只随原始数据或身份变化；单纯代次变化不能重置下游 effect。
-      return { chapter, error: null, continuity: proof.continuity };
+      // 展示与控制器必须能以同一冻结对象核对读取身份。再次校验只作检查，
+      // 不能让新解析的副本切断相同内容的两次 GET 之间的区别。
+      return { chapter: proof.chapter, error: null, continuity: proof.continuity };
     } catch (error: unknown) {
       return {
         chapter: null,
@@ -381,7 +390,7 @@ export function useChapterDetail(
   // 不保留读取失败、会话退出或条目被替换时的数据，也不改变当前版本与交互授权的判定。
   const body = projection.chapter;
   const publishedVersion =
-    includeContent && !isPending && query.isSuccess && body?.git_ref && body.content_markdown !== undefined
+    includeContent && !retired && query.isSuccess && body?.git_ref && body.content_markdown !== undefined
       ? { gitRef: body.git_ref, markdown: body.content_markdown }
       : null;
   return {

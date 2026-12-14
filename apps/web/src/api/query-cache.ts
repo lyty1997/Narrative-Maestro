@@ -6,6 +6,7 @@
 
 import {
   CancelledError,
+  QueryObserver,
   matchQuery,
   type Query,
   type QueryClient,
@@ -140,13 +141,24 @@ export async function readWithQuerySignal<T>(
   const pending = startRead(client, filters, read, traceId);
   // 同一事件循环发起的刷新可能共享 TanStack 的 promise；后发 owner 接管其取消权。
   const owner = {};
-  for (const query of client.getQueryCache().findAll(filters))
+  const subscriptions: (() => void)[] = [];
+  for (const query of client.getQueryCache().findAll(filters)) {
     if (query.promise)
       refreshOwners.set(query.promise, {
         owner,
         signal,
         generation: queryInvalidationGeneration(client, query)
       });
+    // 元数据先返回时可令原正文视图卸载。最后一个观察者退出会取消在途请求，
+    // 因此有独立取消信号的读取各自保留已有的订阅，直到本轮结束。被接手时
+    // 新读取有自己的订阅，旧清理不会连带取消它。禁用自动读取，避免改变请求次数。
+    if (signal && query.state.fetchStatus !== "idle" && query.getObserversCount() > 0)
+      subscriptions.push(
+        new QueryObserver(client, { ...query.options, queryKey: query.queryKey, enabled: false }).subscribe(
+          () => undefined
+        )
+      );
+  }
   let cancellation: Promise<void> | undefined;
   const cancelOwnedReads = (): Promise<void> =>
     (cancellation ??= client.cancelQueries({
@@ -168,6 +180,7 @@ export async function readWithQuerySignal<T>(
     throw error;
   } finally {
     signal?.removeEventListener("abort", abort);
+    for (const release of subscriptions) release();
   }
 }
 

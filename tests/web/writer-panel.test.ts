@@ -109,16 +109,22 @@ describe("#244 真实章节路由挂载 Writer 面板", () => {
     writerChapter({ status: "APPROVED" }),
     writerChapter({ status: "BLOCKED" })
   ])("$status 无生成入口", async (chapter) => {
-    const { requests } = await mountChapterWorkspace(() => writerJson(chapter));
+    const { requests } = await mountChapterWorkspace((path) =>
+      writerJson(path.endsWith("=true") ? { ...chapter, content_markdown: "待审核内容" } : chapter)
+    );
     await screen.findByRole("heading", { name: chapter.title });
     expect(screen.queryByRole("button", { name: /生成|停止接收/u })).toBeNull();
-    // 已进入审核的页面还会立即观察同一个请求。两次均不得触发 Writer、规则或正文读取。
-    const count = chapter.status === "REVIEWING" ? 2 : 1;
+    // REVIEWING 只跟踪元数据，USER_REVIEW 额外读取正式正文。均不得触发 Writer 或规则读取。
+    const content = chapter.status === "USER_REVIEW";
+    const count = chapter.status === "REVIEWING" || content ? 2 : 1;
     await waitFor(() => {
       expect(requests).toHaveLength(count);
     });
-    for (const { path, init } of requests) {
-      expect([path, init.method]).toEqual([`/api/v1/chapters/${CHAPTER}?include_content=false`, "GET"]);
+    for (const [index, { path, init }] of requests.entries()) {
+      expect([path, init.method]).toEqual([
+        `/api/v1/chapters/${CHAPTER}?include_content=${String(content && index === 1)}`,
+        "GET"
+      ]);
       expect(new Headers(init.headers).has("Idempotency-Key")).toBe(false);
     }
   });
@@ -309,6 +315,12 @@ describe("#244 真实章节路由挂载 Writer 面板", () => {
     expect(screen.getByText(/继续对账只会重新读取章节/u)).toBeVisible();
     expect(screen.queryByRole("button", { name: "生成章节" })).toBeNull();
     expect(requests.filter((r) => r.path.endsWith("include_content=true"))).toHaveLength(23);
+    const bodyTraces = requests
+      .filter((r) => r.path.endsWith("=true"))
+      .map((r) => new Headers(r.init.headers).get("X-Trace-Id"));
+    expect(new Set(bodyTraces)).toEqual(
+      new Set([new Headers(requests.find((r) => r.init.method === "POST")?.init.headers).get("X-Trace-Id")])
+    );
     available = true;
     fireEvent.click(screen.getByRole("button", { name: "继续对账" }));
     await act(async () => {
