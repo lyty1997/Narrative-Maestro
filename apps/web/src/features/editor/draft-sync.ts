@@ -57,6 +57,7 @@ type UnloadTarget = Pick<Window, "addEventListener" | "removeEventListener">;
 export class DraftSync implements AuthTransitionCheckpointConsumer {
   #state: SyncState;
   #held: DraftHold | null = null;
+  #leaving = false;
   #flight: Promise<SaveResult> | undefined;
   #due: "idle" | "limit" | null = null;
   #latest: SavedDraft | null = null;
@@ -145,7 +146,7 @@ export class DraftSync implements AuthTransitionCheckpointConsumer {
     };
   };
   readonly conflictState = (): ActiveDraftState | null =>
-    !this.#held && this.#active() && this.#state.kind === "conflict" ? this.#state : null;
+    !this.#leaving && !this.#held && this.#active() && this.#state.kind === "conflict" ? this.#state : null;
 
   #active(): boolean {
     const { store, lease } = this.#backup;
@@ -188,12 +189,17 @@ export class DraftSync implements AuthTransitionCheckpointConsumer {
 
   #writable(): ActiveDraftState | null {
     const state = this.#state;
-    return !this.#held &&
+    return !this.#leaving &&
+      !this.#held &&
       this.#active() &&
       (state.kind === "ready" || state.kind === "saving") &&
       !state.conflict
       ? state
       : null;
+  }
+
+  canInput(edit: DraftEdit): boolean {
+    return this.#writable()?.edit === edit;
   }
 
   change(content: string): boolean {
@@ -207,10 +213,61 @@ export class DraftSync implements AuthTransitionCheckpointConsumer {
     return true;
   }
 
+  /** 离开只要求保住未同步输入。未决请求不因此成为成功，也不给其它命令授权。 */
+  recoverable(): boolean {
+    const state = this.#state;
+    if (state.kind === "stopped" || !this.#active()) return false;
+    return !state.dirty || (!!state.edit && this.#backup.protected(state.edit, state.snapshot.baseline));
+  }
+
+  preserve(): boolean {
+    if (this.recoverable()) return true;
+    const state = this.#state;
+    if (state.kind === "stopped" || !state.edit || this.#held || !this.#active() || !this.#backup.available())
+      return false;
+    // 云端结果不明时，只尝试按输入的原依据备份。已冻结的冲突或在途采用不得改写工作稿。
+    if (state.conflict) return false;
+    this.#backup.checkpoint(state.edit, state.snapshot.baseline);
+    this.#notify({});
+    return this.recoverable();
+  }
+
+  /** 外部进展使原依据过期。只保全一次，失败后仍可复制或显式重试，不再按旧依据定时写入。 */
+  preserveAfterChange(seen: ActiveDraftState): boolean {
+    if (
+      seen !== this.#state ||
+      seen.kind !== "ready" ||
+      !this.#writable() ||
+      this.ports.current(seen.snapshot)
+    )
+      return false;
+    if (this.preserve()) return true;
+    this.#fail(new DraftReadMismatchError());
+    return false;
+  }
+
+  /** 主动退出尚未触发认证切换。停止新输入和自动任务，取消后恢复计时器剩余时间。 */
+  pauseForLogout(): (() => void) | null {
+    if (!this.#active() || this.#leaving) return null;
+    this.#leaving = true;
+    const restore = this.#schedule.pause();
+    let pending = true;
+    return () => {
+      if (!pending) return;
+      pending = false;
+      this.#leaving = false;
+      if (this.#writable()?.dirty) {
+        restore();
+        if (this.#due && !this.#flight) this.#auto();
+      }
+    };
+  }
+
   /** 在真实动作发生时重新核实。上一次成功、备份槽、请求已发出或正在对账均不保证最新修改。 */
   isProtected(): boolean {
     const state = this.#state;
     if (
+      this.#leaving ||
       this.#held ||
       !this.#active() ||
       state.kind !== "ready" ||
@@ -252,6 +309,7 @@ export class DraftSync implements AuthTransitionCheckpointConsumer {
   hold(state: ActiveDraftState): DraftHold | null {
     if (
       state !== this.#state ||
+      this.#leaving ||
       this.#flight ||
       this.#held ||
       !this.#active() ||
@@ -598,7 +656,14 @@ export class DraftSync implements AuthTransitionCheckpointConsumer {
 
   /** 结果未知只接受新读取。没见到本次会话、全文、版本都匹配的结果时，交作者比较，不重试 PATCH。 */
   async check(): Promise<void> {
-    if (!this.#uncertain || !this.#active() || this.#flight || this.#state.kind !== "unknown") return;
+    if (
+      !this.#uncertain ||
+      this.#leaving ||
+      !this.#active() ||
+      this.#flight ||
+      this.#state.kind !== "unknown"
+    )
+      return;
     const { attempt, mustCompare } = this.#uncertain;
     this.#notify({ kind: "checking" });
     try {

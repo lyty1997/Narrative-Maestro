@@ -6,6 +6,10 @@
 
 import type { ChapterResource, DraftResource } from "@narrative-maestro/shared";
 
+export function editableStatus(status: ChapterResource["status"]): status is "USER_REVIEW" | "APPROVED" {
+  return status === "USER_REVIEW" || status === "APPROVED";
+}
+
 export function sameDraftVersion(
   chapter: Readonly<ChapterResource>,
   draft: Readonly<DraftResource>

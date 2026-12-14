@@ -121,14 +121,18 @@ function CurrentReview({
 }>): React.ReactElement {
   const reading = useReviewReading(slot, session);
   const action = reading.controls.action;
-  const hasDraft = action.kind === "choose" ? action.hasDraft : slot.chapter.has_unpublished_draft;
+  const access = useChapterWriting();
+  // 返回比较时先取消决定，只有本机稿也应继续显示。修改代次变化即卸载旧比较。
+  const local = React.useSyncExternalStore(access.subscribe, access.localGeneration, () => null);
+  const hasDraft =
+    action.kind === "choose" ? action.hasDraft : slot.chapter.has_unpublished_draft || local !== null;
   const comparison =
     reading.current &&
     reading.markdown !== null &&
     hasDraft &&
     (action.kind === "choose" || action.kind === "acquire") ? (
       <Comparison
-        key={`${slot.chapter.revision}:${slot.chapter.draft_revision}:${slot.chapter.git_ref}:${slot.chapter.latest_review?.id}`}
+        key={`${slot.chapter.revision}:${slot.chapter.draft_revision}:${slot.chapter.git_ref}:${slot.chapter.latest_review?.id}:${local}`}
         chapter={slot.chapter}
         markdown={reading.markdown}
         release={action.kind === "choose" ? action.cancel : null}

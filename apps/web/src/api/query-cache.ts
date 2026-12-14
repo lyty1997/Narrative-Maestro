@@ -15,7 +15,7 @@ import {
 } from "@tanstack/react-query";
 
 import { waitForOperation } from "./operation-utils.ts";
-import { qk } from "./query-keys.ts";
+import { chapterReadPrefixes, qk } from "./query-keys.ts";
 import { queryInvalidationGeneration } from "./query-policy.ts";
 import { isRetiredSessionQueryClient } from "./session-query-client.ts";
 
@@ -301,4 +301,9 @@ export async function invalidateChapterDraft(
     signal,
     traceId
   );
+}
+
+/** 仅撤下已失去访问权的这一章。不得失效后自动重读，也不改变本机副本。 */
+export function removeRevokedChapter(client: QueryClient, chapterId: string): void {
+  for (const queryKey of chapterReadPrefixes(chapterId)) client.removeQueries({ queryKey });
 }

@@ -4,10 +4,15 @@
  * 文件摘要：在同章独占权下精确变更本地副本，并保留不可识别或写入失败时的原值。
  */
 
-import { createUuidV7 } from "@narrative-maestro/shared";
+import { createUuidV7, UuidSchema } from "@narrative-maestro/shared";
 import { equalOperationJson } from "../../api/operation-utils.ts";
 import type { AuthTransitionCheckpointConsumer } from "../auth/cleanup.ts";
-import { chapterPartitionKey, type ChapterLock } from "../chapters/chapter-lock.ts";
+import {
+  chapterPartitionKey,
+  projectPartitionKey,
+  type ChapterLock,
+  type ProjectPartition
+} from "../chapters/chapter-lock.ts";
 import type { ChapterWriteLease } from "../chapters/write-access.ts";
 import {
   LocalDraftSchema,
@@ -18,6 +23,24 @@ import {
   type LocalDraftRecord,
   type LocalInput
 } from "./draft-record.ts";
+
+const PREFIX = "nm:drafts:v2:";
+
+/** 只枚举当前范围的键名。获准访问对应章节后才能通过 store 读取值。 */
+export function localChapterIds(
+  scope: ProjectPartition,
+  keys: Pick<Storage, "length" | "key">
+): readonly string[] {
+  const prefix = PREFIX + projectPartitionKey(scope) + ":";
+  const ids = new Set<string>();
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys.key(i);
+    if (!key?.startsWith(prefix)) continue;
+    const id = key.slice(prefix.length);
+    if (id === id.toLowerCase() && UuidSchema.safeParse(id).success) ids.add(id);
+  }
+  return [...ids];
+}
 
 const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 type StoragePort = Pick<Storage, "getItem" | "setItem" | "removeItem">;
@@ -96,7 +119,7 @@ export class LocalDraftStore {
     readonly lock: ChapterLock,
     private readonly platform: DraftPlatform = browser
   ) {
-    this.key = "nm:drafts:v2:" + chapterPartitionKey(lock.scope);
+    this.key = PREFIX + chapterPartitionKey(lock.scope);
   }
 
   /** 由认证管线在最后一次同步备份后调用，销毁本页确认与旧副本引用，不修改持久记录。 */

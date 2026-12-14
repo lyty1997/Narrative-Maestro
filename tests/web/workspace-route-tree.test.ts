@@ -12,6 +12,7 @@ import { describe, expect, it } from "vitest";
 
 import ProjectWorkspaceLayout from "../../apps/web/app/projects/[projectId]/layout.tsx";
 import ProjectWorkspaceIndex from "../../apps/web/app/projects/[projectId]/page.tsx";
+import { ProjectBackups } from "../../apps/web/src/features/chapters/project-backups.tsx";
 import { InspirationChat } from "../../apps/web/src/features/director/director-chat.tsx";
 import {
   InspirationWorkspace,
@@ -68,7 +69,10 @@ describe("Next Workspace route boundary", () => {
     const shell = element.props.children;
     if (!isValidElement<{ projectId: string; children: unknown }>(shell)) throw new Error("缺少工作台 Shell");
     expect(shell.type).toBe(WorkspaceShell);
-    expect(shell.props).toMatchObject({ projectId: PROJECT_ID, children: "业务子页" });
+    expect(shell.props).toMatchObject({
+      projectId: PROJECT_ID,
+      children: [{ type: ProjectBackups, props: { projectId: PROJECT_ID } }, "业务子页"]
+    });
   });
 
   it("非法 Project URL 在挂 Shell/query 前触发 Next notFound", async () => {

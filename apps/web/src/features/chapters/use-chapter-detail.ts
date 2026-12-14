@@ -252,6 +252,32 @@ export async function readFreshChapterDetail(
   return chapter;
 }
 
+/** 只观察其它槽位已提交的正文，不发起读取。提示可用性与批准写操作的核验分开。 */
+export function useAvailableChapterBody(route: ChapterRoute): Readonly<ChapterResource> | undefined {
+  const client = useQueryClient();
+  const hash = hashKey(qk.chapter(route.chapterId, true));
+  const subscribe = useCallback(
+    (listener: () => void) =>
+      client.getQueryCache().subscribe((event) => {
+        if (event.query.queryHash === hash && (event.type === "updated" || event.type === "removed"))
+          listener();
+      }),
+    [client, hash]
+  );
+  return useSyncExternalStore(
+    subscribe,
+    () => {
+      try {
+        return readCurrentChapterDetail(client, route, true);
+      } catch (error) {
+        if (error instanceof ChapterProjectMismatchError) return undefined;
+        throw error;
+      }
+    },
+    () => undefined
+  );
+}
+
 export function useChapterDetail(
   projectId: string,
   chapterId: string,

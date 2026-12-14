@@ -6,6 +6,7 @@
 
 import type { ChapterResource, ChapterVersionContentResource } from "@narrative-maestro/shared";
 import type { QueryClient } from "@tanstack/react-query";
+import { captureChapterFailure } from "../chapters/chapter-request.ts";
 import { ApiError } from "../../api/client.ts";
 import {
   classifyIdempotentWriteFailure,
@@ -244,6 +245,7 @@ export class RevertController {
   }
 
   async #send(operation: RevertOperation, lease: ChapterWriteLease, held?: Held): Promise<void> {
+    const report = captureChapterFailure(this.client, this.route.chapterId);
     const dispatch = new WriteDispatch();
     this.#pending = operation;
     // 继续核对时原请求可能已生效。只有首次确定尚未出站，离页才可保留已有读取证明。
@@ -267,6 +269,7 @@ export class RevertController {
       result = Object.freeze({ operation, version });
     } catch (error) {
       if (this.#owner.signal.aborted) return;
+      report(error);
       const failure = classifyIdempotentWriteFailure(error, !held, finalErrors, dispatch);
       if (failure === "unknown") {
         this.#show({ kind: "outcome_unknown", operation, error });

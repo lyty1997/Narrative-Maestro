@@ -1,0 +1,330 @@
+// @vitest-environment jsdom
+
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：验证真实章节路由的编辑准入、恢复授权、比较与各显式命令的组合。
+ */
+
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import { qk } from "../../apps/web/src/api/query-keys.ts";
+import { readFreshChapterDetail } from "../../apps/web/src/features/chapters/use-chapter-detail.ts";
+import { draftSamples as d } from "../helpers/draft-fixture.ts";
+import { official, backup } from "../helpers/editor-startup.ts";
+import {
+  editorAuth,
+  setupEditorRoute,
+  editorFixture,
+  entry,
+  source,
+  shell,
+  button,
+  click,
+  change,
+  me,
+  project,
+  publish,
+  discard,
+  seedLocal,
+  savedLocal,
+  storageKey
+} from "../helpers/editor-session.ts";
+import { userSession } from "../helpers/local-drafts.ts";
+import { route, info, body, draft } from "../helpers/revert.ts";
+import { CHAPTER, OTHER, RULE, SHA, writerChapter, writerReviewing } from "../helpers/writer-fixture.ts";
+import { writerJson, writerFailure } from "../helpers/writer-stream.ts";
+vi.mock("../../apps/web/src/features/auth/provider.tsx", () => ({ useAuthSession: () => editorAuth }));
+setupEditorRoute();
+
+const work = "在城门下等他。\n第二封信𠮷。";
+const old = "上次登录的私稿。";
+const field = () => screen.findByRole("textbox", { name: "富文本正文" });
+const action = (name: string) => screen.queryByRole("button", { name });
+const confirm = "允许检查本机副本";
+
+describe("#214 权威读取与实际章节槽位", () => {
+  it.each(["USER_REVIEW", "APPROVED"] as const)("从 %s 进入，分开三份缓存，原文保留", async (status) => {
+    const t = editorFixture(d.absent, { status });
+    const app = await t.open();
+    await screen.findByRole("button", { name: entry });
+    expect(t.locks.claims).toHaveLength(0);
+    expect(t.read).not.toHaveBeenCalled();
+    await click(entry);
+    await field();
+    expect(t.locks.held.size).toBe(1);
+    const paths = app.requests.map((r) => r.path);
+    const checks = paths.slice(paths.indexOf(me));
+    expect(checks.slice(0, 2)).toEqual([me, project]);
+    expect(checks).toContain(info);
+    expect(checks).toContain(body);
+    expect(checks.at(-1)).toBe(draft);
+    expect(app.client.getQueryData(qk.chapter(CHAPTER, false))).not.toHaveProperty("content_markdown");
+    expect(app.client.getQueryData(qk.chapter(CHAPTER, true))).toMatchObject({ content_markdown: official });
+    expect(app.client.getQueryData(qk.chapterDraft(CHAPTER))).toEqual(d.absent);
+    await click("查看源码");
+    expect(source()).toHaveValue(official.replaceAll("\r\n", "\n"));
+    await click("退出编辑");
+    await click("保留草稿稍后再编");
+    await waitFor(() => {
+      expect(t.locks.held.size).toBe(0);
+    });
+    expect(t.writes).toEqual([]);
+    expect(savedLocal()).toBeNull();
+    expect(app.client.getQueryData(qk.chapterDraft(CHAPTER))).toBeUndefined();
+    expect(button(entry)).toHaveFocus();
+  });
+  it.each(["BACKLOG", "DRAFTING", "REVIEWING", "REVISING", "BLOCKED"] as const)(
+    "%s 不授予编辑权",
+    async (status) => {
+      const t = editorFixture(d.absent, {
+        ...(status === "REVIEWING" ? writerReviewing() : writerChapter()),
+        status,
+        draft_substate: status === "DRAFTING" ? "paused" : null
+      });
+      await t.open();
+      await screen.findByRole("heading", { name: "章节概况" });
+      expect(action(entry)).toBeNull();
+      expect(action("继续编辑")).toBeNull();
+      expect(t.locks.claims).toEqual([]);
+      expect(t.read).not.toHaveBeenCalled();
+      expect(t.writes).toEqual([]);
+    }
+  );
+  it.each([d.empty, d.known])("有稿的空字符串和缺稿不同 %#", async (draft) => {
+    const t = editorFixture(draft);
+    await t.open();
+    await click("继续编辑");
+    await click("查看源码");
+    expect(source()).toHaveValue(draft.draft_content_temp.replaceAll("\r\n", "\n"));
+    expect(shell().getByText("有未发布的云端草稿")).toBeVisible();
+    expect(shell().getByText(/最后修改于/u)).toBeVisible();
+    expect(t.writes).toEqual([]);
+  });
+  it.each([d.unknown, { ...d.known, draft_base_chapter_revision: 6 }])(
+    "无 L1 的旧云端稿 %# 只交冲突面板",
+    async (draft) => {
+      const t = editorFixture(draft);
+      await t.open();
+      await click("继续编辑");
+      const dialog = await screen.findByRole("dialog");
+      expect(dialog).toHaveTextContent("比较冲突正文");
+      expect(dialog).toHaveTextContent("待比较的原稿");
+      expect(dialog).toHaveTextContent("正式版 A");
+      expect(button("保存版本")).toBeDisabled();
+      await click("稍后处理");
+      expect(screen.queryByRole("textbox")).toBeNull();
+      expect(t.writes).toEqual([]);
+    }
+  );
+  it.each(["busy", "disabled"] as const)("独占锁 %s 只能只读，接手须重读", async (kind) => {
+    const t = editorFixture(d.known);
+    t.locks.state[kind] = true;
+    const app = await t.open();
+    await click("继续编辑");
+    await screen.findByRole("button", { name: "接手编辑" });
+    expect(shell().getByRole("region", { name: "本地逐行对比" })).toBeInTheDocument();
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(action("保存版本")).toBeNull();
+    expect(action("丢弃")).toBeNull();
+    expect(t.writes).toHaveLength(0);
+    t.locks.state[kind] = false;
+    t.f.draft = { ...d.known, draft_revision: 5, draft_content_temp: work };
+    await click("接手编辑");
+    await click("查看源码");
+    expect(source()).toHaveValue(work);
+    expect(t.read).toHaveBeenCalledTimes(2);
+    expect(t.account).toHaveBeenCalledTimes(2);
+    expect(t.workspace).toHaveBeenCalledTimes(2);
+    expect(app.requests.some((r) => r.path.includes("diff"))).toBe(false);
+  });
+  it("只读对比无需申请锁，当前正式版在前，不发送正文", async () => {
+    const t = editorFixture(d.known);
+    const app = await t.open();
+    await click("对比当前版本");
+    const view = await screen.findByRole("region", { name: "本地逐行对比" });
+    expect(view.textContent.indexOf("正式版 A")).toBeLessThan(view.textContent.indexOf("云端草稿 B"));
+    expect(t.locks.claims).toEqual([]);
+    await click("返回章节");
+    expect(t.writes).toEqual([]);
+    expect(app.client.getQueryData(qk.chapterDraft(CHAPTER))).toBeUndefined();
+    expect(app.requests.some((r) => r.path.includes("diff"))).toBe(false);
+  });
+  it("新元数据、旧草稿只补读一轮", async () => {
+    const t = editorFixture();
+    t.read.mockImplementationOnce(() => writerJson({ ...d.absent, draft_revision: 3 }));
+    await t.open();
+    await click(entry);
+    await field();
+    expect(t.read).toHaveBeenCalledTimes(2);
+    expect(t.writes).toEqual([]);
+  });
+  it("两轮都不一致拒绝开放，作者重试另起读取", async () => {
+    const t = editorFixture();
+    t.read.mockImplementation(() => writerJson({ ...d.absent, draft_revision: 3 }));
+    await t.open();
+    await click(entry);
+    await screen.findByRole("button", { name: "重新核对" });
+    expect(t.read).toHaveBeenCalledTimes(2);
+    expect(t.locks.held.size).toBe(0);
+    t.read.mockImplementation(() => writerJson(d.absent));
+    await click("重新核对");
+    await field();
+    expect(t.read).toHaveBeenCalledTimes(3);
+    expect(t.writes).toEqual([]);
+  });
+});
+
+describe("#214 本地账号隔离与恢复", () => {
+  it.each(["tenant", "user", "project", "chapter"] as const)(
+    "%s 不匹配或撤权，旧内容零读取和回写",
+    async (kind) => {
+      const t = editorFixture();
+      const raw = seedLocal(old);
+      const reads = vi.spyOn(Storage.prototype, "getItem");
+      if (kind === "project") t.workspace.mockImplementation(() => writerFailure("project.not_found", 404));
+      else if (kind !== "chapter")
+        t.account.mockImplementation(() =>
+          writerJson({ ...userSession, [kind]: { ...userSession[kind], id: RULE } })
+        );
+      await t.open();
+      await screen.findByRole("button", { name: entry });
+      if (kind === "chapter") t.metadata.mockImplementation(() => writerFailure("chapter.not_found", 404));
+      await click(entry);
+      await waitFor(() => {
+        expect(t.account).toHaveBeenCalled();
+      });
+      await waitFor(() => {
+        expect(t.locks.held.size).toBe(0);
+      });
+      expect(reads).not.toHaveBeenCalledWith(storageKey);
+      expect(document.body).not.toHaveTextContent(old);
+      expect(action(confirm)).toBeNull();
+      expect(t.writes).toEqual([]);
+      expect(localStorage.getItem(storageKey)).toBe(raw);
+    }
+  );
+  it.each(["拒绝", "允许", "换稿", "撤权"] as const)("旧账号本人重登 %s", async (mode) => {
+    const t = editorFixture();
+    const raw = seedLocal(old, false, true);
+    await t.open();
+    await click(entry);
+    await screen.findByRole("button", { name: confirm });
+    expect(document.body).not.toHaveTextContent(old);
+    expect(screen.queryByRole("textbox")).toBeNull();
+    if (mode === "拒绝") await click("暂不检查");
+    else {
+      if (mode === "换稿") seedLocal(work, false, true);
+      if (mode === "撤权") t.workspace.mockImplementation(() => writerFailure("project.not_found", 404));
+      await click(confirm);
+    }
+    if (mode === "允许") {
+      await click("查看源码");
+      expect(source()).toHaveValue(old);
+      expect(t.account).toHaveBeenCalledTimes(2);
+      expect(t.read).toHaveBeenCalledTimes(2);
+    } else {
+      if (mode !== "拒绝") await screen.findByRole("button", { name: "重新核对" });
+      expect(document.body).not.toHaveTextContent(old);
+      expect(document.body).not.toHaveTextContent(work);
+      expect(screen.queryByRole("textbox")).toBeNull();
+    }
+    expect(t.writes).toEqual([]);
+    if (mode !== "换稿") expect(localStorage.getItem(storageKey)).toBe(raw);
+  });
+  it("本人同意检查不授权采用不同基线", async () => {
+    const t = editorFixture(d.unknown);
+    const raw = seedLocal(old, false, true);
+    await t.open();
+    await click("继续编辑");
+    await click(confirm);
+    await screen.findByText("比较冲突正文");
+    expect(document.body).toHaveTextContent(old);
+    expect(t.writes).toEqual([]);
+    expect(localStorage.getItem(storageKey)).toBe(raw);
+  });
+  it.each(["{", "{}", "旧格式", JSON.stringify({ user_id: OTHER, content: old })])(
+    "损坏或未知记录保留 %#",
+    async (raw) => {
+      const t = editorFixture();
+      localStorage.setItem(storageKey, raw);
+      await t.open();
+      await click(entry);
+      await screen.findByText(/无法识别本机副本/u);
+      expect(screen.queryByRole("textbox")).toBeNull();
+      expect(document.body).not.toHaveTextContent(old);
+      expect(action("丢弃")).toBeNull();
+      expect(t.locks.held.size).toBe(0);
+      await click("返回章节");
+      expect(localStorage.getItem(storageKey)).toBe(raw);
+      expect(t.writes).toEqual([]);
+    }
+  );
+});
+
+describe("#214 作者命令组合", () => {
+  it.each(["普通", "重送", "源码"] as const)("从页面保存 %s", async (mode) => {
+    const text = mode === "源码" ? "<mark>原文</mark>\r\n" : official;
+    const t = editorFixture(d.absent, { content_markdown: text });
+    t.f.fast = true;
+    await t.open();
+    await click(entry);
+    if (mode === "普通") {
+      await click("查看源码");
+      change(work);
+    }
+    if (mode === "源码") await screen.findByRole("textbox", { name: "Markdown 源码" });
+    await click("保存版本");
+    const check = await screen.findByRole("checkbox", { name: "保存后重新提交审核" });
+    if (mode === "重送") fireEvent.click(check);
+    expect(t.writes).toEqual([]);
+    await click("确认保存");
+    await screen.findByText(/已保存版本/u);
+    expect(t.writes.map((w) => w.path)).toEqual([draft, publish]);
+    expect(t.writes[0]?.data).toMatchObject({
+      draft_content_temp: mode === "普通" ? work : text,
+      draft_revision: 4
+    });
+    expect(t.writes[1]?.data).toMatchObject({ draft_revision: 5, submit_for_review: mode === "重送" });
+    expect(savedLocal()?.working).toBeNull();
+    expect(savedLocal()?.backup?.content).toEqual(mode === "普通" ? work : text);
+    expect(t.locks.held.size).toBe(0);
+  });
+  it.each(["草稿横幅", "编辑器"] as const)("从%s丢弃仅处理工作稿", async (from) => {
+    const t = editorFixture(d.known);
+    seedLocal(work, true);
+    await t.open();
+    if (from === "编辑器") {
+      await click("继续编辑");
+      await click("查看源码");
+      change("追加的修改");
+    }
+    await click("丢弃");
+    await screen.findByRole("dialog");
+    expect(t.writes).toEqual([]);
+    await click("确认丢弃");
+    await screen.findByText(/已丢弃草稿/u);
+    expect(t.writes).toMatchObject([{ path: discard, data: { draft_revision: 4 } }]);
+    expect(t.writes[0]?.key).toMatch(/^chapter\.draft\.discard:/u);
+    expect(savedLocal()?.working).toBeNull();
+    expect(savedLocal()?.backup?.content).toBe(backup.content);
+  });
+  it("状态更新后停写并保留最后不足五秒的输入", async () => {
+    const t = editorFixture();
+    const app = await t.open();
+    await click(entry);
+    await click("查看源码");
+    change(work);
+    t.f.changes = { ...t.f.changes, revision: 8, status: "BLOCKED", git_ref: SHA };
+    await act(async () => {
+      await readFreshChapterDetail(app.client, route, false, new AbortController().signal, "once");
+    });
+    await waitFor(() => {
+      expect(t.locks.held.size).toBe(0);
+    });
+    expect(action(entry)).toBeNull();
+    expect(action("保存版本")).toBeNull();
+    expect(savedLocal()?.working?.content).toBe(work);
+    expect(t.writes).toEqual([]);
+  });
+});

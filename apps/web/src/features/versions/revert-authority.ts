@@ -4,6 +4,7 @@
  * 文件摘要：在章节编辑权内复核已选版本、正式章节和同章规则，拒绝保留值与旧确认。
  */
 
+import { editableStatus } from "../chapters/draft-basis.ts";
 import type { ChapterResource, ChapterVersionContentResource } from "@narrative-maestro/shared";
 import type { QueryClient } from "@tanstack/react-query";
 import { qk } from "../../api/query-keys.ts";
@@ -38,7 +39,7 @@ export class RevertChangedError extends Error {
 }
 
 export function revertAllowed(chapter: Readonly<ChapterResource>): boolean {
-  return chapter.status === "USER_REVIEW" || chapter.status === "APPROVED";
+  return editableStatus(chapter.status);
 }
 
 /** 必须是本工作台已提交的详情、已登记的历史项目和读到的那份正文。 */

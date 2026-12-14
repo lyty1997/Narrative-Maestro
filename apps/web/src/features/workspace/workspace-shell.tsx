@@ -6,7 +6,7 @@
  * 文件摘要：装配 Project detail 准入、固定模块导航与服务端权威阶段的稳定工作台外壳。
  */
 
-import LinkModule from "next/link.js";
+import { WorkspaceLink as Link } from "../../ui/workspace-link.tsx";
 import * as React from "react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
@@ -35,8 +35,6 @@ import {
 } from "./routes.ts";
 import { useProjectDetail } from "./use-project-detail.ts";
 import styles from "./workspace-shell.module.css";
-
-const Link = LinkModule.default;
 
 export interface WorkspaceActivitySlots {
   readonly generationStatus?: React.ReactNode;

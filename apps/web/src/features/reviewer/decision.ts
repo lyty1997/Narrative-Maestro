@@ -6,6 +6,7 @@
 
 import { ReviewDecisionSchema, type ReviewDecision } from "@narrative-maestro/shared";
 import type { QueryClient } from "@tanstack/react-query";
+import { captureChapterFailure } from "../chapters/chapter-request.ts";
 import {
   classifyIdempotentWriteFailure,
   waitForOperation,
@@ -314,6 +315,7 @@ export class ReviewDecisionController {
   }
 
   async #send(operation: DecisionOperation, lease: ChapterWriteLease, first?: Authority): Promise<void> {
+    const report = captureChapterFailure(this.client, this.route.chapterId);
     const dispatch = new WriteDispatch();
     const check = (): void => {
       if (!holdsChapter(lease, this.route)) throw new ReviewChangedError();
@@ -333,6 +335,7 @@ export class ReviewDecisionController {
       result = { operation, outcome: "confirmed" };
     } catch (error) {
       if (this.#owner.signal.aborted) return;
+      report(error);
       const failure = classifyIdempotentWriteFailure(error, !first, FINAL_ERRORS, dispatch);
       if (failure === "rejected") {
         this.#show({ kind: error instanceof ReviewChangedError ? "changed" : "rejected", error });

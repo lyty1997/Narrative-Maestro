@@ -7079,3 +7079,11 @@ Chrome 145 在 1440px 与 390px 通过真实丢弃、过期、无稿与同键重
 [首审](../../tests/web/publish-api.test.ts)及关联反例共十四项，修复缓存退役与编辑期不同步、新建版本作者失配及[发布和回退](../../apps/web/src/features/versions/refresh-version.ts)接受不可能的审核进度。
 [二审](../../tests/web/publish-dialog.test.ts)实测异步打开会丢失触发按钮，改为读取规则前记录焦点。[持锁期](../../apps/web/src/features/editor/draft-hold.ts)拒绝按推算的版本号标记本机稿。十五次单项消融均被检出。
 Chrome 145 以 1440px 和 390px 实测同文对照、发布换版、切断成功响应、明确同键重送与审核完成后决定。隔离 PG 和 Gitea 核实一次关联请求、零新增重送版本。另测已批准后写入配额不足，保留旧备份并报告降级。正式页面与退出流程交 #214。
+
+### 2026-12-14 | #214 章节作者编辑与同章交接
+
+[章节工作台](../../apps/web/src/features/chapters/chapter-workspace.tsx)挂载[作者编辑区](../../apps/web/src/features/editor/editor-slot.tsx)。进入和接手都复核登录、项目与章节，在本次独占权内读取正式版、草稿及本人认可的本机副本。
+[退出与导航](../../apps/web/src/features/editor/leave-editor.tsx)按保全结果交给原命令。真实后退先于 Next 处理，主动登出先暂停输入。会话失效后备份失败仍清理内存并告知风险。
+[首审](../../tests/web/editor-progress.test.ts)用六个反例修复进度误关编辑、结果未知时开放输入及配额失败反复备份。审核同页借锁只针对正式版，保留最新工作稿，换依据需重新确认。
+[二审](../../tests/web/editor-privacy.test.ts)覆盖草稿、审核、历史、回退与规则入口的撤权信号。先保留本机原字节，撤下整章各面板并清理本会话对应缓存，避免发布成功后仍从审核区看到原文。
+Chrome 145 在 1440px 和 390px 联测键盘重送、原文保真、双页交接、冻结与崩溃、两设备 409、退出与本人重登。真实服务端验证 50 万码点，超长旧稿用受控读取，原文完整可对比。侧栏经可撤销的编辑资格交 #188。

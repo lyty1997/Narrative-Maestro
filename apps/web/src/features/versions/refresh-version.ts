@@ -166,7 +166,7 @@ async function readAfterWrite(
 ) {
   const current = (mode: boolean) => readCurrentChapterDetail(client, operation, mode, "command");
   const check = async (chapter: Readonly<ChapterResource>) => {
-    const draft = await readChapterDraft(operation.chapterId, signal, operation.identity.traceId);
+    const draft = await readChapterDraft(client, operation.chapterId, signal, operation.identity.traceId);
     signal.throwIfAborted();
     const content = current(true);
     if (

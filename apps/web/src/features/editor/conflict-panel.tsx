@@ -18,6 +18,7 @@ import styles from "./conflict.module.css";
 
 export interface DraftConflictPanelProps {
   readonly sync: DraftSync;
+  readonly readOnly?: boolean;
   readonly compare: React.ComponentType<ComparisonProps>;
   /** 仅移交给丢弃确认流程，本组件不能调用云端丢弃。 */
   readonly onRequestDiscard?: (conflict: DraftConflict) => void;
@@ -331,10 +332,12 @@ export function DraftConflictPanel(props: Readonly<DraftConflictPanelProps>): Re
   const view = React.useMemo(() => {
     if (!conflict || issue === "foreign" || issue === "denied" || issue === "lock") return null;
     const result = conflictView(conflict);
+    if (result && props.readOnly)
+      return { ...result, canAccept: false, readOnly: "章节依据已更新，请先保留草稿并重新进入。" };
     if (result && (issue === "changed" || issue === "invalid" || issue === "corrupt"))
       return { ...result, canAccept: false, readOnly: "本机工作稿已变化或不可核实，请重新打开编辑器。" };
     return result;
-  }, [conflict, issue]);
+  }, [conflict, issue, props.readOnly]);
   if (!state) return null;
   if (
     !conflict ||

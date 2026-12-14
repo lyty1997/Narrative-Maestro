@@ -6,15 +6,13 @@
  * 文件摘要：展示章节生成入口、临时预览、进度、用量与经核对的当前正文。
  */
 
-import LinkModule from "next/link.js";
+import { WorkspaceLink as Link } from "../../ui/workspace-link.tsx";
 import * as React from "react";
 import { presentApiError } from "../../api/errors.ts";
 import type { ChapterDetailSlotProps } from "../chapters/chapter-detail.tsx";
 import { workspaceModulePath } from "../workspace/routes.ts";
 import { useWriter, useWriterBody, useWriterEntry } from "./use-writer.ts";
 import styles from "./writer-panel.module.css";
-
-const Link = LinkModule.default;
 
 function Entry({
   slot,

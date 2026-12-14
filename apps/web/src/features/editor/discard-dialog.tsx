@@ -80,9 +80,7 @@ export function DiscardDialog({ controller, state }: Readonly<BoundDiscard>): Re
     case "checking":
       return <p role="status">正在核对云端草稿和本机工作稿…</p>;
     case "succeeded":
-      return (
-        <p role="status">{state.discarded ? "已丢弃草稿。" : "已确认云端无稿。"}最近的本机发布备份已保留。</p>
-      );
+      return <Discarded discarded={state.discarded} />;
     case "unknown":
     case "read_failed":
     case "failed":
@@ -116,4 +114,8 @@ export function DiscardDialog({ controller, state }: Readonly<BoundDiscard>): Re
     case "stopped":
       return null;
   }
+}
+
+export function Discarded({ discarded }: Readonly<{ discarded: boolean }>): React.ReactElement {
+  return <p role="status">{discarded ? "已丢弃草稿。" : "已确认云端无稿。"}最近的本机发布备份已保留。</p>;
 }

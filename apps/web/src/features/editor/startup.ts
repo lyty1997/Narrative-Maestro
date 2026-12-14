@@ -6,7 +6,7 @@
 
 import type { ChapterResource, DraftResource } from "@narrative-maestro/shared";
 import type { ChapterPartition } from "../chapters/chapter-lock.ts";
-import { draftOrigin, sameDraftVersion } from "../chapters/draft-basis.ts";
+import { draftOrigin, editableStatus, sameDraftVersion } from "../chapters/draft-basis.ts";
 import type { LocalBasis, LocalCopies } from "./draft-record.ts";
 import { checkDraftText } from "./draft-text.ts";
 import type { LocalRead } from "./local-drafts.ts";
@@ -136,8 +136,7 @@ export function resolveEditorStartup(input: StartupInput): EditorStartup {
   if (!input.exclusive) return { kind: "read_only", reason: "lock" };
   // 只允许当前仍可编辑且章节读取一致的页面请求本人查看旧稿。
   if (!consistentEditorRead(input)) return { kind: "reread" };
-  if (chapter.status !== "USER_REVIEW" && chapter.status !== "APPROVED")
-    return { kind: "read_only", reason: "status" };
+  if (!editableStatus(chapter.status)) return { kind: "read_only", reason: "status" };
   if (local.kind === "ready") {
     if (!sameOwner(identity, local.scope)) return denied;
     if (identity.authEpoch !== local.scope.authEpoch) return { kind: "needs_confirmation" };

@@ -25,7 +25,7 @@ export function testWebAppParent(root) {
 /** Next 会在应用根写 next-env.d.ts 和 tsconfig，测试必须拥有整个应用根。
  * @param {string} web @param {string} directory */
 export async function prepareTestWebApp(web, directory) {
-  for (const name of ["app", "src", "next.config.ts", "package.json"]) {
+  for (const name of ["app", "src", "instrumentation-client.ts", "next.config.ts", "package.json"]) {
     await cp(join(web, name), join(directory, name), { recursive: true });
   }
   // 位于独立目录的夹具复用 Web 的 pnpm 依赖，配置、类型和构建输出由夹具自己持有。

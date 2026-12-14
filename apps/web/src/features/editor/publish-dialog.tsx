@@ -145,21 +145,12 @@ export function PublishDialog({ controller, state, trigger }: Readonly<BoundPubl
       return <p role="status">正在核对正式版、草稿与审核进度…</p>;
     case "succeeded":
       return (
-        <div role="status">
-          <p>
-            已保存版本。{state.publication.reused ? "已复用原版本。" : null}
-            {state.submitted ? "已提交审核，请查看最新审核进度。" : null}
-          </p>
-          {state.backedUp ? (
-            <p>已更新本机发布备份，保留 7 天。</p>
-          ) : (
-            <p className={styles["warning"]}>
-              {state.publication.basis
-                ? "未能确认本机发布备份，请检查本机存储及工作稿。"
-                : "服务器已有后续修改，未替换本机备份。"}
-            </p>
-          )}
-        </div>
+        <Published
+          reused={state.publication.reused}
+          matched={!!state.publication.basis}
+          backedUp={state.backedUp}
+          submitted={state.submitted}
+        />
       );
     case "failed":
     case "unknown":
@@ -194,4 +185,34 @@ export function PublishDialog({ controller, state, trigger }: Readonly<BoundPubl
     case "stopped":
       return null;
   }
+}
+
+export function Published({
+  reused,
+  matched,
+  backedUp,
+  submitted
+}: Readonly<{
+  reused: boolean;
+  matched: boolean;
+  backedUp: boolean;
+  submitted: boolean;
+}>): React.ReactElement {
+  return (
+    <div role="status">
+      <p>
+        已保存版本。{reused ? "已复用原版本。" : null}
+        {submitted ? "已提交审核，请查看最新审核进度。" : null}
+      </p>
+      {backedUp ? (
+        <p>已更新本机发布备份，保留 7 天。</p>
+      ) : (
+        <p className={styles["warning"]}>
+          {matched
+            ? "未能确认本机发布备份，请检查本机存储及工作稿。"
+            : "服务器已有后续修改，未替换本机备份。"}
+        </p>
+      )}
+    </div>
+  );
 }

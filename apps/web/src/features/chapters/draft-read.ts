@@ -10,6 +10,8 @@ import {
   type ChapterResource,
   type DraftResource
 } from "@narrative-maestro/shared";
+import type { QueryClient } from "@tanstack/react-query";
+import { captureChapterFailure } from "./chapter-request.ts";
 import { z } from "zod";
 import { defineEndpoint, requestJson } from "../../api/client.ts";
 import { waitForOperation } from "../../api/operation-utils.ts";
@@ -26,28 +28,35 @@ const readDraftEndpoint = defineEndpoint({
 
 export class DraftReadMismatchError extends Error {
   override readonly name = "DraftReadMismatchError";
-  constructor() {
-    super("工作稿与当前章节信息不一致，请重新读取。");
+  constructor(message = "工作稿与当前章节信息不一致，请重新读取。") {
+    super(message);
   }
 }
 
 export async function readChapterDraft(
+  client: QueryClient,
   chapterId: string,
   signal: AbortSignal,
   traceId?: string
 ): Promise<Readonly<DraftResource>> {
   signal.throwIfAborted();
-  // 与章节查询共用取消边界。离页或超时后，即使响应迟到也不再等待和消费。
-  const response = await waitForOperation(
-    requestJson(readDraftEndpoint, {
-      input: { chapter_id: chapterId },
-      context: createQueryOperationContextOwner()(signal, traceId)
-    }),
-    signal
-  );
-  signal.throwIfAborted();
-  if (response.data.chapter_id.toLowerCase() !== chapterId) throw new DraftReadMismatchError();
-  return Object.freeze(response.data);
+  const report = captureChapterFailure(client, chapterId);
+  try {
+    // 与章节查询共用取消边界。离页或超时后，即使响应迟到也不再等待和消费。
+    const response = await waitForOperation(
+      requestJson(readDraftEndpoint, {
+        input: { chapter_id: chapterId },
+        context: createQueryOperationContextOwner()(signal, traceId)
+      }),
+      signal
+    );
+    signal.throwIfAborted();
+    if (response.data.chapter_id.toLowerCase() !== chapterId) throw new DraftReadMismatchError();
+    return Object.freeze(response.data);
+  } catch (error) {
+    if (!signal.aborted) report(error);
+    throw error;
+  }
 }
 
 export function matchesChapterDraft(

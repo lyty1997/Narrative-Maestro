@@ -34,6 +34,7 @@ import {
 
 vi.mock("../../apps/web/src/features/auth/provider.tsx", () => ({
   useAuthSession: () => ({
+    registerMemoryConsumer: () => () => undefined,
     state: { kind: "authenticated", session: { user: { timezone: "Asia/Shanghai" } } }
   })
 }));

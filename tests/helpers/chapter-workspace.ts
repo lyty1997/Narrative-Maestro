@@ -14,6 +14,7 @@ import { disposeDefaultAuthEpochCoordinator } from "../../apps/web/src/api/brows
 import { createAppQueryClient } from "../../apps/web/src/api/query-policy.ts";
 import { WorkspaceProjectProvider } from "../../apps/web/src/features/workspace/project-context.tsx";
 import { CHAPTER, PROJECT, OTHER, TASK } from "./writer-fixture.ts";
+import { LeaveContext, LeaveGuard } from "../../apps/web/src/ui/leave-guard.tsx";
 import { writerFetch } from "./writer-stream.ts";
 
 const originalLocks = Object.getOwnPropertyDescriptor(window.navigator, "locks");
@@ -49,11 +50,28 @@ export function pageReply(data: readonly unknown[], limit = 20): Response {
   });
 }
 
+export const workspaceProject = {
+  id: PROJECT,
+  title: "夜雨",
+  template_id: "xuanhuan",
+  status: "OUTLINE",
+  guidance_level: "balanced",
+  auto_advance: false,
+  git_repo_ready: true,
+  model_preferences: {},
+  style_config: {},
+  monthly_cost_limit_microunits: 30_000_000,
+  currency: "CNY",
+  created_at: "2026-09-01T10:00:00Z",
+  updated_at: "2026-09-01T10:00:00Z"
+} as const;
+
 export async function mountChapterWorkspace(
   serve: Parameters<typeof writerFetch>[0],
   strict = false,
   status: "WRITING" | "OUTLINE" = "WRITING"
 ) {
+  const guard = new LeaveGuard();
   const client = createAppQueryClient("browser");
   clients.add(client);
   const { requests, fetcher } = writerFetch(serve);
@@ -64,22 +82,8 @@ export async function mountChapterWorkspace(
       QueryClientProvider,
       { client },
       createElement(WorkspaceProjectProvider, {
-        project: {
-          id: PROJECT,
-          title: "夜雨",
-          template_id: "xuanhuan",
-          status,
-          guidance_level: "balanced",
-          auto_advance: false,
-          git_repo_ready: true,
-          model_preferences: {},
-          style_config: {},
-          monthly_cost_limit_microunits: 30_000_000,
-          currency: "CNY",
-          created_at: "2026-09-01T10:00:00Z",
-          updated_at: "2026-09-01T10:00:00Z"
-        },
-        children: view
+        project: { ...workspaceProject, status },
+        children: createElement(LeaveContext.Provider, { value: guard }, view)
       })
     );
     return strict ? createElement(StrictMode, null, element) : element;
@@ -89,6 +93,7 @@ export async function mountChapterWorkspace(
     client,
     requests,
     rendered,
+    guard,
     navigate: async (chapterId: string) => {
       rendered.rerender(await page(chapterId));
     }

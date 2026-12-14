@@ -31,7 +31,10 @@ import {
 } from "../helpers/writer-fixture.ts";
 import { writerFailure, writerJson, writerStream, writerSuccess } from "../helpers/writer-stream.ts";
 vi.mock("../../apps/web/src/features/auth/provider.tsx", () => ({
-  useAuthSession: () => ({ state: { kind: "authenticated", session: userSession } })
+  useAuthSession: () => ({
+    registerMemoryConsumer: () => () => undefined,
+    state: { kind: "authenticated", session: userSession }
+  })
 }));
 setupChapterBrowser();
 const route = { chapterId: CHAPTER, projectId: PROJECT };

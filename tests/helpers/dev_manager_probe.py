@@ -656,7 +656,7 @@ def runtime_shutdown(mode: str) -> None:
         web = root / 'apps/web'
         for name in ['app', 'src', '.next/dev/types']:
             (web / name).mkdir(parents=True, exist_ok=True)
-        for name in ['next.config.ts', 'tsconfig.json']:
+        for name in ['instrumentation-client.ts', 'next.config.ts', 'tsconfig.json']:
             (web / name).write_text('{}')
         types = web / '.next/dev/types/routes.d.ts'
         types.write_text('export {};')

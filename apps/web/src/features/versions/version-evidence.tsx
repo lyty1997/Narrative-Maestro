@@ -6,6 +6,7 @@
 
 "use client";
 
+import { downloadText } from "../../ui/download-text.ts";
 import * as React from "react";
 import type { ChapterDiffResource, ChapterVersionContentResource } from "@narrative-maestro/shared";
 import { presentApiError } from "../../api/errors.ts";
@@ -110,15 +111,10 @@ function ExportDiff({ diff }: Readonly<{ diff: ChapterDiffResource }>): React.Re
   function save(): void {
     setFailed(false);
     try {
-      const url = URL.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" }));
-      try {
-        const link = document.createElement("a");
-        link.href = url;
-        link.download = `版本对比-${diff.base_sha}-至-${diff.head_sha}${diff.diff_truncated ? "-不完整" : ""}.txt`;
-        link.click();
-      } finally {
-        URL.revokeObjectURL(url);
-      }
+      downloadText(
+        text,
+        `版本对比-${diff.base_sha}-至-${diff.head_sha}${diff.diff_truncated ? "-不完整" : ""}.txt`
+      );
     } catch {
       setFailed(true);
     }

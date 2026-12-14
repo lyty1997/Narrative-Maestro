@@ -34,8 +34,14 @@ export function chapterPartition(
   });
 }
 
+export type ProjectPartition = Pick<ChapterPartition, "tenantId" | "userId" | "projectId">;
+
+export function projectPartitionKey(scope: ProjectPartition): string {
+  return [scope.tenantId, scope.userId, scope.projectId].map(canonical).join(":");
+}
+
 export function chapterPartitionKey(scope: ChapterPartition): string {
-  return [scope.tenantId, scope.userId, scope.projectId, scope.chapterId].map(canonical).join(":");
+  return projectPartitionKey(scope) + ":" + canonical(scope.chapterId);
 }
 
 export class ChapterLockUnavailableError extends Error {

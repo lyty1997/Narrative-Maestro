@@ -7,6 +7,7 @@
 import { notFound } from "next/navigation.js";
 import * as React from "react";
 
+import { ProjectBackups } from "../../../src/features/chapters/project-backups.tsx";
 import { StageAdvanceWorkspace } from "../../../src/features/director/stage-advance-view.tsx";
 import { canonicalizeWorkspaceProjectId } from "../../../src/features/workspace/routes.ts";
 import { WorkspaceShell } from "../../../src/features/workspace/workspace-shell.tsx";
@@ -23,7 +24,10 @@ export default async function ProjectWorkspaceLayout({
   if (projectId === null) notFound();
   return (
     <StageAdvanceWorkspace projectId={projectId}>
-      <WorkspaceShell projectId={projectId}>{children}</WorkspaceShell>
+      <WorkspaceShell projectId={projectId}>
+        <ProjectBackups projectId={projectId} />
+        {children}
+      </WorkspaceShell>
     </StageAdvanceWorkspace>
   );
 }

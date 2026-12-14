@@ -33,7 +33,10 @@ import {
 } from "../helpers/revert.ts";
 
 vi.mock("../../apps/web/src/features/auth/provider.tsx", () => ({
-  useAuthSession: () => ({ state: { kind: "authenticated", session: userSession } })
+  useAuthSession: () => ({
+    registerMemoryConsumer: () => () => undefined,
+    state: { kind: "authenticated", session: userSession }
+  })
 }));
 const showModal = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, "showModal");
 const close = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, "close");
@@ -447,7 +450,7 @@ describe("#216 恢复说明和草稿提示边界", () => {
 describe("#216 本机工作稿和上一份发布备份", () => {
   it("回退后两份本地原文、来源与时间逐字节不变，旧稿不自动采用新版本", async () => {
     const f = await setup();
-    const { store } = new ChapterWriting(route, userSession);
+    const { store } = new ChapterWriting(f.client, route, userSession);
     const lease = await take(store.lock);
     const expected = copies(store.read());
     const before = { chapter_revision: 6, base_git_ref: BASE, draft_revision: 1 };

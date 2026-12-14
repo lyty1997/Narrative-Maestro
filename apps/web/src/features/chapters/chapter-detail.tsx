@@ -7,7 +7,7 @@
  */
 
 import type { ChapterResource } from "@narrative-maestro/shared";
-import LinkModule from "next/link.js";
+import { WorkspaceLink as Link } from "../../ui/workspace-link.tsx";
 import * as React from "react";
 
 import { ApiClientContractError, isTemporaryApiReadFailure } from "../../api/client.ts";
@@ -22,8 +22,6 @@ import { workspaceModulePath } from "../workspace/routes.ts";
 import { ChapterProjectMismatchError } from "./detail-api.ts";
 import { useChapterDetail } from "./use-chapter-detail.ts";
 import styles from "./chapter-detail.module.css";
-
-const Link = LinkModule.default;
 
 export interface ChapterDetailSlotProps {
   readonly projectId: string;
