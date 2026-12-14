@@ -15,7 +15,15 @@ import { ReadFailure, VersionDiff, VersionText, Waiting, type VersionAction } fr
 import { useVersions } from "./use-versions.ts";
 import styles from "./versions.module.css";
 
-type Props = ChapterDetailSlotProps & { readonly action?: VersionAction };
+export interface VersionSelection {
+  readonly key: string;
+  readonly from: string | null;
+  readonly to: string;
+}
+type Props = ChapterDetailSlotProps & {
+  readonly action?: VersionAction | undefined;
+  readonly selection?: VersionSelection | undefined;
+};
 const sources = { author: "作者发布", writer: "生成", revert: "回退" } satisfies Record<
   HistoryItem["source"],
   string
@@ -23,12 +31,22 @@ const sources = { author: "作者发布", writer: "生成", revert: "回退" } s
 
 function ComparePicker({
   versions,
-  chapterId
-}: Readonly<{ versions: readonly HistoryItem[]; chapterId: string }>): React.ReactElement {
-  const [base, setBase] = React.useState("");
-  const [head, setHead] = React.useState("");
-  const [compare, setCompare] = React.useState(false);
-  const has = (sha: string): boolean => versions.some((version) => version.sha === sha);
+  chapterId,
+  selection
+}: Readonly<{
+  versions: readonly HistoryItem[];
+  chapterId: string;
+  selection: VersionSelection | undefined;
+}>): React.ReactElement {
+  const changed = selection?.from && selection.from !== selection.to ? selection : null;
+  const [base, setBase] = React.useState(changed?.from ?? "");
+  const [head, setHead] = React.useState(changed?.to ?? "");
+  const [compare, setCompare] = React.useState(!!changed);
+  // 历史可能已翻页，仍可按两次详情证实的 SHA 读取差异，不假造版本列表行。
+  const choices = versions.map((item) => ({ sha: item.sha, label: item.message || sources[item.source] }));
+  const has = (sha: string): boolean => choices.some((version) => version.sha === sha);
+  if (changed?.from && !has(changed.from)) choices.push({ sha: changed.from, label: "回退前" });
+  if (changed && !has(changed.to)) choices.push({ sha: changed.to, label: "重新核对时" });
   const from = has(base) ? base : "";
   const to = has(head) ? head : "";
   const valid = !!from && !!to && from !== to;
@@ -44,9 +62,9 @@ function ComparePicker({
           }}
         >
           <option value="">请选择版本</option>
-          {versions.map((item) => (
+          {choices.map((item) => (
             <option key={item.sha} value={item.sha}>
-              {item.message || sources[item.source]} · {item.sha}
+              {item.label} · {item.sha}
             </option>
           ))}
         </select>
@@ -93,12 +111,13 @@ function ComparePicker({
   );
 }
 
-function History({ chapter, interactive, action }: Props): React.ReactElement {
+function History({ chapter, interactive, action, selection }: Props): React.ReactElement {
   const chapterId = chapter.id.toLowerCase();
   const query = useVersions(chapterId);
-  const [picked, setPicked] = React.useState<string | null>(null);
+  const [picked, setPicked] = React.useState<string | null>(selection?.to ?? null);
   const { versions } = query;
   const selected = versions.find((item) => item.sha === picked);
+  const selectedSha = selected?.sha ?? (picked === selection?.to ? picked : null);
   if (query.isPending) return <Waiting name="版本列表" />;
   if (query.isError && !versions.length)
     return <ReadFailure name="版本列表" error={query.error} retry={query.refetch} />;
@@ -177,14 +196,16 @@ function History({ chapter, interactive, action }: Props): React.ReactElement {
           {query.isFetchingNextPage ? "正在加载…" : "加载更多版本"}
         </button>
       ) : null}
-      {selected ? (
+      {selectedSha ? (
         <VersionText
-          key={selected.sha}
-          input={{ chapter_id: chapterId, sha: selected.sha }}
-          action={interactive && query.isSuccess && !query.isFetching ? action : undefined}
+          key={selectedSha}
+          input={{ chapter_id: chapterId, sha: selectedSha }}
+          action={selected && interactive && query.isSuccess && !query.isFetching ? action : undefined}
         />
       ) : null}
-      {versions.length >= 2 ? <ComparePicker versions={versions} chapterId={chapterId} /> : null}
+      {versions.length >= 2 || (selection?.from && selection.from !== selection.to) ? (
+        <ComparePicker versions={versions} chapterId={chapterId} selection={selection} />
+      ) : null}
     </>
   );
 }
@@ -208,7 +229,7 @@ function Explorer(props: Props): React.ReactElement {
         </button>
       </div>
       <div id={region} hidden={!open}>
-        {open ? <History {...props} /> : null}
+        {open ? <History key={props.selection?.key ?? "initial"} {...props} /> : null}
       </div>
     </div>
   );

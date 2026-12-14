@@ -8,10 +8,9 @@
 
 import * as React from "react";
 import { AutoReviewPanel } from "../auto-review/auto-review-panel.tsx";
-import { VersionPanel } from "../versions/version-panel.tsx";
+import { RevertSlot } from "../versions/revert-slot.tsx";
 import { WriterPanel } from "../writer/writer-panel.tsx";
 import { ChapterDetail, type ChapterDetailSlots } from "./chapter-detail.tsx";
-
 import { ReviewerSlot } from "./reviewer-slot.tsx";
 import { ChapterWritingProvider } from "./writing-context.tsx";
 
@@ -19,7 +18,7 @@ const slots = {
   writer: WriterPanel,
   autoReview: AutoReviewPanel,
   reviewer: ReviewerSlot,
-  versions: VersionPanel
+  versions: RevertSlot
 } satisfies ChapterDetailSlots;
 
 export function ChapterWorkspace({ chapterId }: Readonly<{ chapterId: string }>): React.ReactElement {

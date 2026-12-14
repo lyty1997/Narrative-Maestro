@@ -1,0 +1,151 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：限制恢复弹窗高度与长标识宽度，保留取消、确认和回执焦点。
+ */
+
+.dialog,
+.notice {
+  color: #202b27;
+  overflow-wrap: anywhere;
+  line-height: 1.6;
+  min-width: 0;
+}
+.dialog {
+  box-sizing: border-box;
+  width: min(33rem, calc(100% - 2rem));
+  max-height: calc(100dvh - 2rem);
+  padding: clamp(1rem, 4vw, 1.6rem);
+  border: 1px solid #a6beb0;
+  border-radius: 1rem;
+  background: white;
+  box-shadow: 0 1rem 4rem #16251c33;
+  overflow: auto;
+  scroll-padding-block: 1rem;
+}
+.dialog::backdrop {
+  background: #112a20a1;
+}
+.dialog h2 {
+  font-size: 1.3rem;
+  margin: 0;
+}
+.dialog p,
+.notice p {
+  margin: 0.65rem 0;
+}
+.dialog dl {
+  margin: 0.9rem 0;
+  padding: 0.75rem 1rem;
+  background: #f3f6f3;
+  border-radius: 0.6rem;
+}
+.dialog dt,
+.label {
+  font-weight: 650;
+}
+.dialog dt:not(:first-child) {
+  margin-top: 0.45rem;
+}
+.dialog dd {
+  margin: 0;
+  font-size: 0.92rem;
+  color: #405c4c;
+  white-space: pre-wrap;
+}
+.dialog code {
+  font-size: 0.92em;
+}
+.warning {
+  padding: 0.65rem 0.8rem;
+  background: #fff1db;
+  color: #783b17;
+  border-radius: 0.45rem;
+}
+.label {
+  display: grid;
+  gap: 0.35rem;
+  margin-top: 1rem;
+}
+.label input {
+  font: inherit;
+  font-weight: 400;
+  min-width: 0;
+  border-radius: 0.5rem;
+  color: inherit;
+  padding: 0.6rem;
+  border: 1px solid #9eb3a7;
+}
+.hint {
+  color: #446152;
+  font-size: 0.9rem;
+}
+.option,
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+}
+.option {
+  font-weight: 600;
+  min-height: 2.7rem;
+}
+.option input {
+  height: 1.2rem;
+  width: 1.2rem;
+  accent-color: #23543f;
+  margin: 0;
+}
+.actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  margin-top: 1rem;
+}
+.actions button,
+.notice button {
+  min-height: 2.75rem;
+  border-radius: 0.55rem;
+  padding: 0.5rem 1rem;
+  font: inherit;
+  font-weight: 600;
+  background: #f6faf7;
+  color: #23543f;
+  border: 1px solid #a7b9af;
+  cursor: pointer;
+}
+.actions button.confirm {
+  background: #23543f;
+  border-color: #23543f;
+  color: white;
+}
+.actions button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.actions button:hover:enabled,
+.notice button:hover {
+  filter: brightness(0.94);
+}
+.notice {
+  border-top: 1px solid #c2d7cb;
+  margin-top: 0.75rem;
+  padding-top: 0.65rem;
+}
+.dialog :focus-visible,
+.notice :focus-visible,
+.notice:focus-visible {
+  outline: 3px solid #528565;
+  outline-offset: 3px;
+}
+@media (max-width: 520px) {
+  .dialog dl {
+    padding: 0.65rem 0.75rem;
+  }
+  .actions {
+    justify-content: space-between;
+  }
+  .dialog {
+    font-size: 0.96rem;
+    line-height: 1.5;
+  }
+}

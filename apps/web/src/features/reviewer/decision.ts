@@ -17,7 +17,7 @@ import { qk } from "../../api/query-keys.ts";
 import { subscribeSessionQueryClientRetirement } from "../../api/session-query-client.ts";
 import { refreshChapterAfterWrite, retireChapterWrite } from "../chapters/refresh-after-write.ts";
 import { readFreshChapterDetail, type ChapterRoute } from "../chapters/use-chapter-detail.ts";
-import { holdsChapter, type ChapterWriteLease } from "../chapters/write-access.ts";
+import { holdsChapter, waitForChapterWrite, type ChapterWriteLease } from "../chapters/write-access.ts";
 import { freezeDecision, sendDecision, type DecisionOperation } from "./decision-api.ts";
 import {
   rereadForDecision,
@@ -168,20 +168,7 @@ export class ReviewDecisionController {
   }
 
   async #acquire(signal: AbortSignal): Promise<ChapterWriteLease | null> {
-    const pending = this.access.acquire(signal);
-    let lease: ChapterWriteLease | null;
-    try {
-      lease = await waitForOperation(pending, signal);
-    } catch (error) {
-      // ifAvailable 不能同时携带 signal。等候被取消的一方负责归还未能递交的锁。
-      void pending.then(
-        (late) => {
-          late?.release();
-        },
-        () => undefined
-      );
-      throw error;
-    }
+    const lease = await waitForChapterWrite((owner) => this.access.acquire(owner), signal);
     if (signal.aborted || (lease && !holdsChapter(lease, this.route))) {
       lease?.release();
       throw new ReviewChangedError();

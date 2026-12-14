@@ -124,17 +124,52 @@ function assertKey(key: readonly unknown[], mode: "versions" | "diff", size: num
 }
 
 type ReadOptions<T, Key extends readonly string[]> = UseQueryOptions<Readonly<T>, Error, Readonly<T>, Key>;
+// 只登记本会话内真实 GET 返回的不可变对象。形状相同的缓存注入只能用作无授权的展示。
+const versionReads = new WeakMap<object, object>();
+
+export function readVersionTarget(
+  client: QueryClient,
+  chapterId: string,
+  sha: string
+): Readonly<ChapterVersionContentResource> | undefined {
+  const key = qk.chapterVersionContent(chapterId, sha);
+  const query = client
+    .getQueryCache()
+    .find<Readonly<ChapterVersionContentResource>>({ queryKey: key, exact: true });
+  const version = query?.state.data;
+  if (
+    !query ||
+    !version ||
+    isRetiredSessionQueryClient(client) ||
+    versionReads.get(version) !== query ||
+    query.state.fetchStatus !== "idle" ||
+    query.state.status !== "success" ||
+    query.state.isInvalidated ||
+    version.chapter_id.toLowerCase() !== chapterId ||
+    version.sha !== sha
+  )
+    return undefined;
+  return version;
+}
+
 export function versionContentOptions(
   input: VersionRequest
 ): ReadOptions<ChapterVersionContentResource, ReturnType<typeof qk.chapterVersionContent>> {
   const context = createQueryOperationContextOwner();
   return queryOptions({
     queryKey: qk.chapterVersionContent(input.chapter_id, input.sha),
-    queryFn: ({ client, queryKey, signal }) => {
+    structuralSharing: false,
+    queryFn: async ({ client, queryKey, signal }) => {
       if (isRetiredSessionQueryClient(client)) throw new VersionIdentityError("章节会话已失效");
       assertKey(queryKey, "versions", 4);
       const [, , chapter_id, sha] = queryKey;
-      return fetchVersion({ chapter_id, sha }, context(signal, queryReadTrace(client, queryKey)));
+      const entry = client.getQueryCache().find({ queryKey, exact: true });
+      const result = await fetchVersion(
+        { chapter_id, sha },
+        context(signal, queryReadTrace(client, queryKey))
+      );
+      if (entry) versionReads.set(result, entry);
+      return result;
     }
   });
 }

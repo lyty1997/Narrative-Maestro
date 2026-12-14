@@ -12,6 +12,7 @@ import {
 } from "@narrative-maestro/shared";
 import { z } from "zod";
 import { defineEndpoint, requestJson } from "../../api/client.ts";
+import { waitForOperation } from "../../api/operation-utils.ts";
 import { createQueryOperationContextOwner } from "../../api/query-options.ts";
 
 const readDraftEndpoint = defineEndpoint({
@@ -33,10 +34,15 @@ export async function readChapterDraft(
   chapterId: string,
   signal: AbortSignal
 ): Promise<Readonly<DraftResource>> {
-  const response = await requestJson(readDraftEndpoint, {
-    input: { chapter_id: chapterId },
-    context: createQueryOperationContextOwner()(signal)
-  });
+  signal.throwIfAborted();
+  // 与章节查询共用取消边界。离页或超时后，即使响应迟到也不再等待和消费。
+  const response = await waitForOperation(
+    requestJson(readDraftEndpoint, {
+      input: { chapter_id: chapterId },
+      context: createQueryOperationContextOwner()(signal)
+    }),
+    signal
+  );
   signal.throwIfAborted();
   if (response.data.chapter_id.toLowerCase() !== chapterId) throw new DraftReadMismatchError();
   return Object.freeze(response.data);
@@ -52,4 +58,18 @@ export function matchesChapterDraft(
     chapter.has_unpublished_draft === draft.has_unpublished_draft &&
     chapter.draft_updated_at === draft.draft_updated_at
   );
+}
+
+/** 审核或回退只改变正式版。来源未知与已知的未发布章节（空 Git 引用）含义不同。 */
+export function draftBaseStatus(
+  chapter: Readonly<ChapterResource>,
+  draft: Readonly<DraftResource>
+): "empty" | "unknown" | "changed" | "current" {
+  if (!matchesChapterDraft(chapter, draft)) throw new DraftReadMismatchError();
+  if (!draft.has_unpublished_draft) return "empty";
+  if (draft.draft_base_chapter_revision === null) return "unknown";
+  return draft.draft_base_chapter_revision === chapter.revision &&
+    draft.draft_base_git_ref === chapter.git_ref
+    ? "current"
+    : "changed";
 }
