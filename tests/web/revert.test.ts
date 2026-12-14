@@ -5,7 +5,11 @@
  */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ChapterResource, ChapterVersionResource } from "@narrative-maestro/shared";
+import {
+  ChapterRevertRequestSchema,
+  type ChapterResource,
+  type ChapterVersionResource
+} from "@narrative-maestro/shared";
 import { createSessionQueryClientOwner } from "../../apps/web/src/api/session-query-client.ts";
 import { createAppQueryClient } from "../../apps/web/src/api/query-policy.ts";
 import * as keys from "../../apps/web/src/api/idempotency.ts";
@@ -158,6 +162,39 @@ const fixture = () => {
   };
 };
 describe("#216 冻结意图与刷新", () => {
+  it("恢复说明与两个重审分支共用完整的码点和无损编码边界", async () => {
+    const f = fixture();
+    const ready = await f.prepare();
+    for (const subject of [
+      "𠮷".repeat(143),
+      "文".repeat(143),
+      "e\u0301".repeat(71) + "𠮷",
+      "e\u0301".repeat(72),
+      "𠮷".repeat(144),
+      "\ud800",
+      "\udfff",
+      "\u0000"
+    ]) {
+      const message = "[author] revert: " + subject;
+      for (const review of [
+        { submit_for_review: false },
+        { submit_for_review: true, review_rule_id: RULE, review_rule_revision: 7 }
+      ]) {
+        const wire = ChapterRevertRequestSchema.safeParse({
+          chapter_revision: 7,
+          target_sha: BASE,
+          commit_message: message,
+          ...review
+        });
+        if (wire.success) expect(revertMessage(subject)).toBe(wire.data.commit_message);
+        else expect(() => revertMessage(subject)).toThrow();
+      }
+    }
+    await f.controller.confirm(ready, "𠮷".repeat(143), false);
+    expect(f.posts).toHaveLength(1);
+    expect(f.posts[0]?.body.commit_message).toBe("[author] revert: " + "𠮷".repeat(143));
+    expect(f.expectState("succeeded").result.current).toBe(forward.sha);
+  });
   it.each(["USER_REVIEW", "APPROVED"] as const)(
     "从 %s 恢复新版本，失效不触碰已读目标，正文和草稿均重读",
     async (status) => {

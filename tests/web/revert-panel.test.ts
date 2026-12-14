@@ -390,6 +390,26 @@ describe("#216 与自动审核并发交接", () => {
 });
 
 describe("#216 恢复说明和草稿提示边界", () => {
+  it("回退弹窗允许含前缀恰好 160 个码点，超限或残缺代理项不能提交", async () => {
+    const f = await setup();
+    const dialog = await open();
+    const field = dialog.getByRole("textbox");
+    const input = (value: string) => {
+      fireEvent.change(field, { target: { value } });
+    };
+    const exact = "𠮷".repeat(143);
+    input(exact + "a");
+    expect(chooseElement(submit)).toBeDisabled();
+    input("\ud800");
+    expect(chooseElement(submit)).toBeDisabled();
+    input(exact);
+    expect(chooseElement(submit)).toBeEnabled();
+    expect(field).toHaveValue(exact);
+    click(submit);
+    await screen.findByText(/回退已确认，已记录新版本/u);
+    expect(f.posts).toHaveLength(1);
+    expect(f.posts[0]?.body.commit_message).toBe("[author] revert: " + exact);
+  });
   it("未发布草稿不存在时不提示，空备注不冒充恢复说明", async () => {
     const web = revertServer();
     web.state.draft = draftSamples.absent;

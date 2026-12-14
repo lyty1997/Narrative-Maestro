@@ -44,12 +44,16 @@ export class RevertInputError extends Error {
   override readonly name = "RevertInputError";
 }
 
+// 两个送审分支使用同一说明字段。直接复用共享校验，避免按 UTF-16 长度提前拒绝非 BMP 字符。
+const messageSchema = ChapterRevertRequestSchema.options[0].shape.commit_message;
+
 export function revertMessage(subject: string): string {
   const value = subject.trim();
   const message = "[author] revert: " + value;
-  if (!value || /[\r\n]/u.test(value) || value.includes("\0") || message.length > 160)
-    throw new RevertInputError("请填写一行恢复说明，连同前缀最长 160 个字符。");
-  return message;
+  const parsed = messageSchema.safeParse(message);
+  if (!value || /[\r\n]/u.test(value) || !parsed.success)
+    throw new RevertInputError("请填写一行有效的恢复说明，连同前缀最长 160 个字符。");
+  return parsed.data;
 }
 
 export function freezeRevert(
