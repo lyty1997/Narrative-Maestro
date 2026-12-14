@@ -19,7 +19,7 @@ export function sameDraftVersion(
 
 /** 先确认是同章同一份草稿，再区分没有稿、历史来源未知与来源明确但尚无正式版。 */
 export function draftOrigin(
-  chapter: Readonly<ChapterResource>,
+  chapter: Readonly<Pick<ChapterResource, "revision" | "git_ref">>,
   draft: Readonly<DraftResource>
 ): "empty" | "unknown" | "changed" | "current" {
   if (!draft.has_unpublished_draft) return "empty";

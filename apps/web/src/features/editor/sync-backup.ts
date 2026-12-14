@@ -106,6 +106,13 @@ export class SyncBackup {
     return this.copies;
   }
 
+  forgetWorking(expected: LocalCopies): boolean {
+    if (this.copies !== expected || !expected.working) return false;
+    if (!this.#receive(this.store.delete(this.lease, expected, "working"))) return false;
+    this.#recorded = null;
+    return true;
+  }
+
   snapshot(snapshot: EditorSnapshot): EditorSnapshot {
     return Object.freeze({ ...snapshot, local: this.copies });
   }

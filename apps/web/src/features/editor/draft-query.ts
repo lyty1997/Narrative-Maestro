@@ -15,7 +15,7 @@ import { DraftReadMismatchError, readChapterDraft } from "../chapters/draft-read
 import { refreshChapterAfterWrite } from "../chapters/refresh-after-write.ts";
 import { readCurrentChapterDetail } from "../chapters/use-chapter-detail.ts";
 import { sendDraft, type DraftPorts } from "./draft-transport.ts";
-import { consistentEditorRead, sameEditorScope, type EditorRead } from "./startup.ts";
+import { consistentEditorRead, matchesEditorRead, type EditorRead } from "./startup.ts";
 
 // 结构共享可能把新读到的同内容副本复用为原对象。缓存的归属取决于哪一次读取提交了它。
 const holders = new WeakMap<object, symbol>();
@@ -59,7 +59,7 @@ export function createDraftQuery(client: QueryClient, scope: ChapterPartition): 
   return {
     send: sendDraft,
     current(expected): boolean {
-      if (!active() || !isOwner() || !sameEditorScope(scope, expected.scope)) return false;
+      if (!active() || !isOwner()) return false;
       const metadata = detail(false);
       const chapter = metadata?.git_ref ? detail(true) : metadata;
       const draft = cached();
@@ -75,18 +75,7 @@ export function createDraftQuery(client: QueryClient, scope: ChapterPartition): 
         state.isInvalidated
       )
         return false;
-      return (
-        consistentEditorRead({ scope, metadata, chapter, draft }) &&
-        expected.status === chapter.status &&
-        expected.baseline.chapter_revision === chapter.revision &&
-        expected.baseline.base_git_ref === chapter.git_ref &&
-        expected.baseline.draft_revision === draft.draft_revision &&
-        expected.published === (chapter.content_markdown ?? null) &&
-        expected.draft.draft_content_temp === draft.draft_content_temp &&
-        expected.draft.draft_base_chapter_revision === draft.draft_base_chapter_revision &&
-        expected.draft.draft_base_git_ref === draft.draft_base_git_ref &&
-        expected.draft.draft_session_id === draft.draft_session_id
-      );
+      return matchesEditorRead(expected, { scope, metadata, chapter, draft });
     },
     async reread(owner, traceId = createUuidV7()): Promise<EditorRead> {
       return withQueryReadTimeout(owner, async (signal) => {

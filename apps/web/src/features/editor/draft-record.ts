@@ -20,6 +20,7 @@ const basis = {
   base_git_ref: GitRefSchema.nullable(),
   draft_revision: ChapterResourceSchema.shape.draft_revision
 };
+export const LocalBasisSchema = z.object(basis);
 export const LocalInputSchema = z.strictObject({
   ...basis,
   content: PostgresTextSchema,
@@ -32,7 +33,7 @@ const fields = {
   last_local_save_at: timestamp,
   attempts: z.number().int().nonnegative()
 };
-const working = z.strictObject({
+export const WorkingCopySchema = z.strictObject({
   ...fields,
   sync_status: z.enum(["pending_save", "sync_failed", "synced_to_l2"]),
   last_synced_at: timestamp.optional()
@@ -50,7 +51,7 @@ export const LocalDraftSchema = z
     user_id: id,
     project_id: id,
     chapter_id: id,
-    working: working.nullable(),
+    working: WorkingCopySchema.nullable(),
     backup: backup.nullable()
   })
   .refine((value) => !value.working || value.working.generation !== value.backup?.generation);
@@ -58,7 +59,7 @@ export const LocalDraftSchema = z
 export type LocalDraftRecord = z.infer<typeof LocalDraftSchema>;
 export type LocalInput = Readonly<z.infer<typeof LocalInputSchema>>;
 export type LocalBasis = Omit<LocalInput, "content" | "draft_session_id">;
-export type WorkingCopy = Readonly<z.infer<typeof working>>;
+export type WorkingCopy = Readonly<z.infer<typeof WorkingCopySchema>>;
 export type PublishedBackup = Readonly<z.infer<typeof backup>>;
 export interface LocalCopies {
   readonly kind: "ready";

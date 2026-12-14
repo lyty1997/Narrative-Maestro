@@ -1,0 +1,99 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：约束草稿比较和确认区域的列宽、键盘焦点及移动端换行。
+ */
+
+.content {
+  color: #334155;
+  display: grid;
+  gap: 14px;
+  margin-block: 14px;
+  line-height: 1.6;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.content p {
+  margin: 0;
+}
+.content details,
+.content label {
+  min-width: 0;
+}
+.content summary {
+  color: #334155;
+  cursor: pointer;
+  font-weight: 650;
+}
+.content label {
+  display: grid;
+  gap: 6px;
+  font-weight: 650;
+}
+.content select {
+  display: block;
+  font: inherit;
+  font-weight: 400;
+  min-height: 40px;
+  width: 100%;
+  min-width: 0;
+  color: #15273f;
+  background: #fff;
+  border: 1px solid #94a3b8;
+  padding: 6px 10px;
+  border-radius: 8px;
+}
+.content button,
+.open {
+  font: inherit;
+  cursor: pointer;
+  color: #244d85;
+  background: #fff;
+  border: 1px solid #b8cee7;
+  padding: 6px 10px;
+  border-radius: 8px;
+  min-height: 36px;
+  width: fit-content;
+  max-width: 100%;
+}
+.content :is(button, select, summary):focus-visible,
+.open:focus-visible {
+  outline: 3px solid #316dc8;
+  outline-offset: 2px;
+}
+.content .warning {
+  background: #fff7ed;
+  padding: 10px 12px;
+  border-radius: 8px;
+  color: #853310;
+}
+.sources {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.source {
+  display: grid;
+  align-content: start;
+  gap: 6px;
+  font-size: 13px;
+  color: #43526b;
+}
+.source small,
+.source time {
+  font-size: 12px;
+}
+.current {
+  font-size: 13px;
+}
+@media (max-width: 600px) {
+  .sources {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .content select {
+    font-size: 16px;
+  }
+}

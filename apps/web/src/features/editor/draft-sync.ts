@@ -11,20 +11,24 @@ import { withQueryReadTimeout } from "../../api/query-cache.ts";
 import type { AuthTransitionCheckpointConsumer } from "../auth/cleanup.ts";
 import type { ChapterWriteLease } from "../chapters/write-access.ts";
 import { DraftReadMismatchError } from "../chapters/draft-read.ts";
+import { conflictView } from "./draft-conflict.ts";
 import { DraftSchedule } from "./draft-schedule.ts";
 import { checkDraftText } from "./draft-text.ts";
 import { confirmsDraft, draftWrite, type DraftPorts, type DraftWrite } from "./draft-transport.ts";
 import type { LocalDraftStore } from "./local-drafts.ts";
 import {
   resolveEditorStartup,
+  matchesEditorRead,
   sameEditorScope,
+  type EditorRead,
   type EditorSnapshot,
   type EditorStartup,
   type WritableStartup
 } from "./startup.ts";
 import { SyncBackup } from "./sync-backup.ts";
 import {
-  conflictText,
+  acceptedLocal,
+  renewedConflict,
   savedExactly,
   startupConflict,
   type ActiveDraftState,
@@ -121,6 +125,19 @@ export class DraftSync implements AuthTransitionCheckpointConsumer {
     };
   };
   readonly getSnapshot = (): SyncState => this.#state;
+
+  /** 弹窗也要观察持有期的结束。失锁后不再向旧界面交付正文。 */
+  readonly observeConflict = (listener: () => void): (() => void) => {
+    const stop = this.subscribe(listener);
+    const { signal } = this.#stop;
+    signal.addEventListener("abort", listener, { once: true });
+    return () => {
+      signal.removeEventListener("abort", listener);
+      stop();
+    };
+  };
+  readonly conflictState = (): ActiveDraftState | null =>
+    this.#active() && this.#state.kind === "conflict" ? this.#state : null;
 
   #active(): boolean {
     const { store, lease } = this.#backup;
@@ -244,20 +261,63 @@ export class DraftSync implements AuthTransitionCheckpointConsumer {
 
   /** 不接收外部拼接的正文、版本号或采用开关。只使用眼前这份冲突中的明确选择。 */
   async adopt(conflict: DraftConflict, source: DraftSource): Promise<SaveResult> {
-    const state = this.#state;
-    if (
-      !this.#active() ||
-      this.#flight ||
-      state.kind !== "conflict" ||
-      state.conflict !== conflict ||
-      conflict.current.textIssue !== null ||
-      conflict.current.localIssue === "corrupt"
-    )
-      return null;
-    const content = conflictText(conflict, source);
-    if (typeof content !== "string" || checkDraftText(content) !== null) return null;
+    const state = this.conflictState();
+    if (!state || this.#flight || state.conflict !== conflict) return null;
+    const view = conflictView(conflict);
+    if (view?.readOnly !== null) return null;
+    const content = view.copies.find((copy) => copy.source === source)?.content;
+    if (content === undefined) return null;
     const edit = Object.freeze({ generation: (state.edit?.generation ?? 0) + 1, content });
     return this.#start(edit, conflict.current, conflict, true);
+  }
+
+  /** 明确放弃的是已展示的工作稿。重读时有竞争就重新比较，不改云端，也不改本机。 */
+  async acceptServer(conflict: DraftConflict): Promise<boolean> {
+    if (this.#flight || this.conflictState()?.conflict !== conflict || !conflictView(conflict)?.canAccept)
+      return false;
+    const expected = conflict.current.local;
+    if (!expected) return false;
+    this.#notify({ kind: "checking", error: null });
+    try {
+      if (!this.#backup.available()) throw new DraftReadMismatchError();
+      const { snapshot, read } = await this.#read(createUuidV7());
+      if (!this.#active()) return false;
+      if (!this.ports.current(conflict.current) || !matchesEditorRead(conflict.current, read)) {
+        this.#notify({
+          kind: "conflict",
+          conflict: renewedConflict(conflict, snapshot)
+        });
+        return false;
+      }
+      if (!this.#backup.forgetWorking(expected)) throw new DraftReadMismatchError();
+      const next = this.#resolve(read);
+      if (next.kind === "conflict") {
+        this.#notify({
+          kind: "conflict",
+          snapshot: next.snapshot,
+          conflict: acceptedLocal(conflict, next),
+          edit: null,
+          dirty: false,
+          error: null
+        });
+      } else if (next.kind === "load_l2" || next.kind === "load_l3") {
+        this.#notify({
+          kind: "ready",
+          snapshot: next.snapshot,
+          conflict: null,
+          edit: Object.freeze({ generation: 0, content: next.content }),
+          dirty: false,
+          error: null
+        });
+      } else {
+        this.#fail(new DraftReadMismatchError());
+        return false;
+      }
+      return true;
+    } catch (error) {
+      if (this.#active()) this.#notify({ kind: "conflict", conflict: Object.freeze({ ...conflict }), error });
+      return false;
+    }
   }
 
   #start(
@@ -274,7 +334,9 @@ export class DraftSync implements AuthTransitionCheckpointConsumer {
     if (!conflict && (!stale || (this.#state.kind !== "stopped" && this.#state.dirty)))
       this.#backup.checkpoint(edit, seen.baseline, force);
     if (!this.#backup.available()) {
-      this.#fail(new DraftReadMismatchError());
+      const error = new DraftReadMismatchError();
+      if (conflict) this.#notify({ kind: "conflict", conflict: Object.freeze({ ...conflict }), error });
+      else this.#fail(error);
       return Promise.resolve(null);
     }
     const write = draftWrite(seen, edit.content, this.#backup.session, conflict ? "adopt" : "save");
@@ -343,24 +405,28 @@ export class DraftSync implements AuthTransitionCheckpointConsumer {
     return this.#settle(attempt, "accepted", null);
   }
 
-  async #read(traceId: string): Promise<EditorSnapshot> {
+  async #read(traceId: string): Promise<{ snapshot: EditorSnapshot; read: EditorRead }> {
     const read = await withQueryReadTimeout(this.#stop.signal, (signal) =>
       waitForOperation(this.ports.reread(signal, traceId), signal)
     );
     if (!this.#active() || !this.#backup.available()) throw new DraftReadMismatchError();
+    const start = this.#resolve(read);
+    if (!("snapshot" in start) || !this.ports.current(start.snapshot)) throw new DraftReadMismatchError();
+    return { snapshot: start.snapshot, read };
+  }
+
+  #resolve(read: EditorRead): EditorStartup {
     const local = this.#backup.copies ?? {
       kind: "failure" as const,
       reason: this.#backup.failure ?? ("storage" as const)
     };
-    const start = resolveEditorStartup({
+    return resolveEditorStartup({
       ...read,
       local,
       identity: this.#backup.store.lock.scope,
       authorised: true,
       exclusive: true
     });
-    if (!("snapshot" in start) || !this.ports.current(start.snapshot)) throw new DraftReadMismatchError();
-    return start.snapshot;
   }
 
   #freeze(attempt: Attempt): void {
@@ -381,7 +447,15 @@ export class DraftSync implements AuthTransitionCheckpointConsumer {
       : state.edit && (state.dirty || this.#backup.copies?.working)
         ? Object.freeze({ basis: original.baseline, content: state.edit.content })
         : null;
-    const conflict = Object.freeze({ reason: "competition" as const, original, current, work });
+    const conflict = attempt.conflict
+      ? renewedConflict(attempt.conflict, current)
+      : Object.freeze({
+          reason: "competition" as const,
+          original,
+          current,
+          work,
+          previous: Object.freeze([])
+        });
     this.#uncertain = null;
     this.#notify({ kind: "conflict", conflict, error });
   }
@@ -393,7 +467,7 @@ export class DraftSync implements AuthTransitionCheckpointConsumer {
     }
     let fresh: EditorSnapshot;
     try {
-      fresh = await this.#read(attempt.write.traceId);
+      fresh = (await this.#read(attempt.write.traceId)).snapshot;
     } catch (cause) {
       if (!this.#active()) return null;
       if (result === "accepted") this.#freeze(attempt);
@@ -452,7 +526,7 @@ export class DraftSync implements AuthTransitionCheckpointConsumer {
     const { attempt, mustCompare } = this.#uncertain;
     this.#notify({ kind: "checking" });
     try {
-      const fresh = await this.#read(createUuidV7());
+      const { snapshot: fresh } = await this.#read(createUuidV7());
       if (!this.#active()) return;
       if (!mustCompare && savedExactly(attempt.write, attempt.seen, fresh)) this.#commit(attempt, fresh);
       else this.#conflict(attempt, fresh, null);
