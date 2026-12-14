@@ -19,6 +19,9 @@ export const supported = {
   brackets: "站在 a_b_c 边。\\*不斜\\*，\\# 标题\n\n\\> 文本\n\n1\\. 次数",
   link: '[中文链接](https://example.org/%E9%9B%A8?q=(a)&k=b "引文")',
   ref: '[链接][名]\n\n[名]: https://example.com/abc "说明"',
+  sharedUrl: '[甲][One]、[two][]、[two]\n\n[one]: /a "甲"\n[two]: /a "乙"',
+  deepQuote: "首段\n\n" + "> ".repeat(19) + "keep",
+  literalQuote: "```\n" + "> ".repeat(20) + "keep\n```",
   entity: "&amp; &lt;div&gt; &gt; &#x1F642;",
   hr: "---\n\n正文\n\n***\n",
   ordered: "3. 梨\n4. 橘\n",
@@ -71,5 +74,10 @@ export const unsupported = {
   custom: ":::note\n**作者**\n:::",
   struck: "前文 ~~删除~~ 后文",
   unused: "[note]: https://example.org\n\n还没写正文",
+  unusedWithInline: '[unused]: /a "hidden"\n\n[link](/a)',
+  unusedWithReference: "[unused]: /a\n[used]: /a\n\n[link][used]",
+  duplicateLabel: '[one]: /a\n[ONE]: /b "hidden"\n\n[one]',
+  truncatedQuote: "> ".repeat(20) + "keep",
+  truncatedList: "> ".repeat(18) + "- keep",
   emptyLink: "[](https://example.org)"
 } as const;

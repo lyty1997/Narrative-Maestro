@@ -11,6 +11,7 @@ import { LocalDraftStore } from "../editor/local-drafts.ts";
 import { sameBasis } from "../editor/startup.ts";
 import type { ReviewAccess, ReviewDraft } from "../reviewer/decision-authority.ts";
 import { ChapterLock, chapterPartition, ChapterLockUnavailableError } from "./chapter-lock.ts";
+import { lostChapterAccess, observeChapterQueries, observeChapterRequests } from "./chapter-request.ts";
 import { draftOrigin } from "./draft-basis.ts";
 import { DraftReadMismatchError, matchesChapterDraft, readChapterDraft } from "./draft-read.ts";
 import type { ChapterRoute } from "./use-chapter-detail.ts";
@@ -36,11 +37,11 @@ export function chapterStore(route: ChapterRoute, session: AuthMeResponse): Loca
 }
 
 export class ChapterWriting implements ReviewAccess {
-  #revoked = false;
-  readonly revoked = (): boolean => this.#revoked;
-  revoke(): void {
+  #revoked: "missing" | "unverified" | null = null;
+  readonly revoked = (): "missing" | "unverified" | null => this.#revoked;
+  revoke(reason: "missing" | "unverified" = "unverified"): void {
     if (this.#revoked) return;
-    this.#revoked = true;
+    this.#revoked = reason;
     this.clearForAuthTransition();
     this.#notify();
   }
@@ -69,6 +70,44 @@ export class ChapterWriting implements ReviewAccess {
     readonly route: ChapterRoute,
     private readonly session: AuthMeResponse | null
   ) {}
+
+  #stopRequests: (() => void) | undefined;
+  #stopEditor: (() => void) | undefined;
+
+  /** 查看历史和独立审核都可能先于编辑器取得原文。监听期覆盖整个工作台。 */
+  observeAccess(): () => void {
+    this.#watchRequests();
+    const stopQueries = observeChapterQueries(this.client, this.route, (reason) => {
+      // 编辑期先同步停写并归还锁。单独的元数据格式错误仍由详情页展示原有错误说明。
+      if (this.#stopEditor) this.#stopEditor();
+      else if (reason !== "invalid_metadata") this.revoke(reason);
+    });
+    return () => {
+      stopQueries();
+      this.#stopRequests?.();
+      this.#stopRequests = undefined;
+    };
+  }
+
+  #watchRequests(): void {
+    this.#stopRequests?.();
+    this.#stopRequests = observeChapterRequests(this.client, this.route.chapterId, (error) => {
+      if (lostChapterAccess(error)) {
+        if (this.#stopEditor) this.#stopEditor();
+        else this.revoke();
+      } else if (error instanceof DraftReadMismatchError) this.#stopEditor?.();
+    });
+  }
+
+  /** 新编辑期已重读并核实权限。换掉旧请求的接收者，防止迟到的失败撤下接手页。 */
+  bindEditorView(stop: () => void): () => void {
+    this.#stopEditor = stop;
+    if (this.#stopRequests) this.#watchRequests();
+    return () => {
+      // 仅退出编辑没有重新核实访问权。同页尚未结束的读取仍能撤下审核与历史正文。
+      if (this.#stopEditor === stop) this.#stopEditor = undefined;
+    };
+  }
 
   // 普通阅读不占用锁。首次操作绑定已验证的账号与本次登录，不随下一次登录迁移。
   get store(): LocalDraftStore {

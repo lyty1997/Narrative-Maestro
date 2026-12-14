@@ -125,6 +125,22 @@ describe("#207 保持原始正文和作者主动切换", () => {
       expect(f.changes).toHaveLength(2);
     }
   );
+  it.each([unsupported.truncatedQuote, unsupported.truncatedList, unsupported.unusedWithInline])(
+    "编辑首段不丢失后续原文 %s",
+    (tail) => {
+      const input = "首段\n\n" + tail;
+      const f = setup(input);
+      if (screen.queryByRole("textbox", { name: "富文本正文" })) typeText("新");
+      else change("新" + input);
+      expect(f.latest()).toBe("新" + input);
+      expect(button("切换到富文本")).toBeDisabled();
+    }
+  );
+  it("未触及嵌套上限的引文仍可富文本编辑", () => {
+    const f = setup(supported.deepQuote);
+    typeText("新");
+    expect(f.latest()).toBe("新" + supported.deepQuote);
+  });
   it("源码可清空为字符串，撤回到原始文字恢复原始行尾", () => {
     const f = setup(supported.crlf);
     showSource();

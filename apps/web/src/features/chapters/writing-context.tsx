@@ -11,6 +11,7 @@ import { removeRevokedChapter } from "../../api/query-cache.ts";
 import { AppStateFrame } from "../../ui/app-state-frame.tsx";
 import { useAuthSession } from "../auth/provider.tsx";
 import { useWorkspaceProject } from "../workspace/project-context.tsx";
+import { MissingChapter } from "./chapter-detail.tsx";
 import { ChapterWriting } from "./chapter-writing.ts";
 
 const WritingContext = React.createContext<ChapterWriting | null>(null);
@@ -30,9 +31,13 @@ export function ChapterWritingProvider({
   React.useLayoutEffect(() => registerMemoryConsumer(access), [access, registerMemoryConsumer]);
   const revoked = React.useSyncExternalStore(access.subscribe, access.revoked, access.revoked);
   React.useLayoutEffect(() => {
+    if (!revoked) return access.observeAccess();
+  }, [access, revoked]);
+  React.useLayoutEffect(() => {
     // 先撤下整个章节。发布已经落库时，审核面板也可能在展示相同正文。
     if (revoked) removeRevokedChapter(client, chapterId);
   }, [client, chapterId, revoked]);
+  if (revoked === "missing") return <MissingChapter />;
   if (revoked)
     return (
       <AppStateFrame

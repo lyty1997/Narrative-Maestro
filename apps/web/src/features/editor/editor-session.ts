@@ -9,6 +9,7 @@ import type { QueryClient } from "@tanstack/react-query";
 import { createQueryOperationContextOwner } from "../../api/query-options.ts";
 import { withQueryReadTimeout, UncommittedQueryError } from "../../api/query-cache.ts";
 import { ChapterLockUnavailableError } from "../chapters/chapter-lock.ts";
+import { lostChapterAccess } from "../chapters/chapter-request.ts";
 import type { ChapterWriting } from "../chapters/chapter-writing.ts";
 import { editableStatus } from "../chapters/draft-basis.ts";
 import { ChapterDetailContractError } from "../chapters/detail-api.ts";
@@ -17,11 +18,11 @@ import { readCurrentChapterDetail } from "../chapters/use-chapter-detail.ts";
 import { waitForChapterWrite, type ChapterWriteLease } from "../chapters/write-access.ts";
 import { createDraftQuery, type DraftQuery } from "./draft-query.ts";
 import { DraftSync } from "./draft-sync.ts";
-import { editorAccess, lostEditorAccess, observeEditorAccess, verifyEditorAccess } from "./editor-access.ts";
+import { editorAccess, verifyEditorAccess } from "./editor-access.ts";
 import type { LocalRead } from "./local-drafts.ts";
 import { resolveEditorStartup, type EditorRead, type EditorSnapshot } from "./startup.ts";
 
-export type EditorIntent = "edit" | "compare" | "discard";
+export type EditorIntent = "edit" | "compare" | "inspect" | "discard";
 export type EditorView =
   | { readonly kind: "loading" }
   | { readonly kind: "failed"; readonly error: unknown }
@@ -183,7 +184,7 @@ export class EditorSession {
     });
     owner.throwIfAborted();
     if (!store.lock.canRead() || !editableStatus(read.chapter.status)) throw new DraftReadMismatchError();
-    this.#stopWatching ??= observeEditorAccess(this.client, this.access.route, this.#revoke);
+    this.#stopWatching ??= this.access.bindEditorView(this.#revoke);
     if (!lease) {
       const reason = this.intent === "compare" ? "compare" : unavailable ? "unavailable" : "busy";
       this.#show({ kind: "reading", reason, read });
@@ -218,6 +219,13 @@ export class EditorSession {
       this.#show({ kind: "reading", reason: "unpublished", read });
       return;
     }
+    // 本人仅授权核对副本。即使重读时正式版已变短，也不能借此次取锁启动编辑和自动同步。
+    if (this.intent === "inspect") {
+      if (!("snapshot" in start)) throw new DraftReadMismatchError();
+      this.#release();
+      this.#show({ kind: "reading", reason: "compare", read, snapshot: start.snapshot });
+      return;
+    }
     const sync = DraftSync.open(start, store, lease, query);
     if (!sync) throw new DraftReadMismatchError("无法核实工作稿归属或当前版本，已停止编辑。");
     const attach = editorAccess(
@@ -235,7 +243,7 @@ export class EditorSession {
       const detach = this.access.attach(attach);
       const stop = sync.subscribe(() => {
         const state = sync.getSnapshot();
-        if (state.kind !== "stopped" && lostEditorAccess(state.error)) this.#revoke();
+        if (state.kind !== "stopped" && lostChapterAccess(state.error)) this.#revoke();
       });
       this.#detach = () => {
         stop();
@@ -262,7 +270,7 @@ export class EditorSession {
     this.#detach = undefined;
     this.#release();
     this.#query?.release();
-    if (lostEditorAccess(error)) this.access.revoke();
+    if (lostChapterAccess(error)) this.access.revoke();
     this.#show({ kind: "failed", error });
   }
 

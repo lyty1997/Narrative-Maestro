@@ -168,6 +168,19 @@ function ChapterReadFailure({
   return <AppState model={{ kind: "error", title: "章节读取失败", error, actions }} />;
 }
 
+export function MissingChapter(): React.ReactElement {
+  return (
+    <AppState
+      model={{
+        kind: "not_found",
+        title: "找不到该章节",
+        description: "章节可能已删除，或不属于当前项目。",
+        actions: []
+      }}
+    />
+  );
+}
+
 function ProjectChapterDetail({
   projectId,
   chapterId,
@@ -198,16 +211,7 @@ function ProjectChapterDetail({
         presentation.httpStatus === 404 &&
         presentation.errorCode === "chapter.not_found")
     )
-      return (
-        <AppState
-          model={{
-            kind: "not_found",
-            title: "找不到该章节",
-            description: "章节可能已删除，或不属于当前项目。",
-            actions: []
-          }}
-        />
-      );
+      return <MissingChapter />;
     if (presentation.kind === "api_error" && presentation.httpStatus === 401)
       return (
         <AppState

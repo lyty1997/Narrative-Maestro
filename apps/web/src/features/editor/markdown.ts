@@ -23,11 +23,26 @@ function unsupported(): never {
 
 // HTML 仅用于识别标记，不渲染。检查发生在 ProseMirror 构造节点之前，代码中的符号是原文。
 const tokenizer = new MarkdownIt("commonmark", { html: true }).enable(["table", "strikethrough"]);
+tokenizer.core.ruler.before("strip_references", "author_blocks", (state) => {
+  let definitions = 0;
+  for (const token of state.tokens) {
+    // 引用和列表项进入下一层块解析时，markdown-it 会在上限处跳过余下正文。
+    // 段落的 inline 标记也能达到同一深度，但不会再进入块解析。
+    if (
+      (token.type === "blockquote_open" || token.type === "list_item_open") &&
+      token.level + 1 >= state.md.options.maxNesting
+    )
+      unsupported();
+    if (token.type === "reference_definition") definitions++;
+  }
+  // 同名定义只有第一份进入引用表，移除定义标记后就无法发现被覆盖的原文。
+  if (definitions !== Object.keys(state.env.references ?? {}).length) unsupported();
+});
 const extension =
   /(?:^|\n)\s*(?:\[[xX ]\](?:\s|$)|:{2,}|\$\$)|\[\^|\[\[|\{\{|\{[.#][^{}\n]+\}|\$[^\s$][^$\n]*\$|==[^=\n]+==/u;
 // 在转义和实体还未并入纯文本时识别扩展，避免把作者明确转义的符号误判成扩展。
 tokenizer.core.ruler.before("text_join", "author_markdown", (state) => {
-  const links = new Set<string>();
+  const usedLabels = new Set<string>();
   if (/^---[ \t]*\n[^\n:]+:\s/u.test(state.src)) unsupported();
   for (const token of state.tokens) {
     if (token.type === "heading_open" && !/^h[1-4]$/u.test(token.tag)) unsupported();
@@ -37,13 +52,15 @@ tokenizer.core.ruler.before("text_join", "author_markdown", (state) => {
       if (child.type === "text" && extension.test(child.content)) unsupported();
       if (child.type === "link_open") {
         if (children[index + 1]?.type === "link_close") unsupported();
-        links.add(String(child.attrGet("href")));
+        // 仅引用式链接有解析器规范化过的标签。相同 URL 的行内链接不能证明定义已使用。
+        const label = child.meta?.["label"];
+        if (typeof label === "string") usedLabels.add(label);
       }
     }
   }
   // 未引用的定义会被分词器直接省去。脚注也可能被解释成普通引用链接。
-  for (const [key, ref] of Object.entries(state.env.references ?? {})) {
-    if (key.startsWith("^") || !links.has(ref.href)) unsupported();
+  for (const key of Object.keys(state.env.references ?? {})) {
+    if (key.startsWith("^") || !usedLabels.has(key)) unsupported();
   }
 });
 

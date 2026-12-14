@@ -32,7 +32,7 @@ import {
   savedLocal,
   storageKey
 } from "../helpers/editor-session.ts";
-import { route, revertServer } from "../helpers/revert.ts";
+import { history, route, revertServer } from "../helpers/revert.ts";
 import { mountChapterWorkspace } from "../helpers/chapter-workspace.ts";
 import { BASE } from "../helpers/versions.ts";
 import { draftSamples } from "../helpers/draft-fixture.ts";
@@ -218,6 +218,80 @@ describe("#214 平行入口读取草稿遇到撤权", () => {
 });
 
 describe("#214 章内其他面板发现撤权", () => {
+  it("独立审核中元数据确认缺章，仍显示缺章提示且清理两种详情和历史缓存", async () => {
+    const t = editorFixture(draftSamples.known);
+    const app = await t.open();
+    await click("对比正式版与工作稿");
+    await screen.findByRole("region", { name: "本地逐行对比" });
+    app.client.setQueryData(qk.chapterVersionContent(CHAPTER, BASE), { text });
+    t.metadata.mockImplementationOnce(() => writerFailure("chapter.not_found", 404));
+    await act(async () => {
+      await expect(
+        readFreshChapterDetail(app.client, route, false, new AbortController().signal, "once")
+      ).rejects.toThrow();
+    });
+    await screen.findByText("找不到该章节");
+    expect(document.body).not.toHaveTextContent("待比较的原稿");
+    expect(app.client.getQueryState(qk.chapter(CHAPTER, true))).toBeUndefined();
+    expect(app.client.getQueryState(qk.chapter(CHAPTER, false))).toBeUndefined();
+    expect(app.client.getQueryState(qk.chapterVersionContent(CHAPTER, BASE))).toBeUndefined();
+    expect(t.writes).toEqual([]);
+  });
+  it.each(["internal_error", "gitea.version_not_found"])(
+    "独立审核时版本接口返回 %s 不撤下仍获授权的对比",
+    async (error) => {
+      const t = editorFixture(draftSamples.known);
+      const reply = vi.fn(() => writerFailure(error, error === "internal_error" ? 503 : 404));
+      const app = await mountChapterWorkspace(
+        (path, init) => (path === history ? reply() : t.serve(path, init)),
+        true,
+        "OUTLINE"
+      );
+      await click("对比正式版与工作稿");
+      const comparison = await screen.findByRole("region", { name: "本地逐行对比" });
+      await click("查看版本历史");
+      await waitFor(() => {
+        expect(app.client.getQueryState(qk.chapterVersions(CHAPTER))?.status).toBe("error");
+      });
+      expect(comparison).toBeVisible();
+      expect(button("准备审核决定")).toBeEnabled();
+      expect(t.writes).toEqual([]);
+    }
+  );
+  it.each(["历史", "审核取稿", "退出编辑后查看历史"] as const)(
+    "无编辑器时%s发现本章不可访问，撤下正文、对比与复制并清理缓存",
+    async (mode) => {
+      const t = editorFixture(draftSamples.known, { content_markdown: "当前正式正文" });
+      const denied = () => writerFailure("chapter.not_found", 404);
+      const app = await mountChapterWorkspace(
+        (path, init) => (path === history ? denied() : t.serve(path, init)),
+        true,
+        "OUTLINE"
+      );
+      if (mode === "退出编辑后查看历史") {
+        await click("继续编辑");
+        await click("退出编辑");
+        await click("保留草稿稍后再编");
+        await screen.findByRole("button", { name: "继续编辑" });
+      }
+      await click("对比正式版与工作稿");
+      const comparison = await screen.findByRole("region", { name: "本地逐行对比" });
+      expect(comparison.querySelectorAll("pre")[1]?.textContent).toBe(draftSamples.known.draft_content_temp);
+      expect(t.locks.held.size).toBe(0);
+      if (mode === "审核取稿") {
+        t.read.mockImplementationOnce(denied);
+        await click("准备审核决定");
+      } else await click("查看版本历史");
+      await screen.findByText(/无法继续核实章节访问权限/u);
+      expect(comparison).not.toBeInTheDocument();
+      expect(document.body).not.toHaveTextContent(/当前正式正文|待比较的原稿/u);
+      expect(screen.queryAllByRole("button", { name: /复制/u })).toHaveLength(0);
+      for (const key of [qk.chapter(CHAPTER, true), qk.chapter(CHAPTER, false), qk.chapterVersions(CHAPTER)])
+        expect(app.client.getQueryState(key)).toBeUndefined();
+      expect(t.locks.held.size).toBe(0);
+      expect(t.writes).toEqual([]);
+    }
+  );
   it.each(["历史", "回退", "决定", "规则"] as const)(
     "%s 读取或提交被拒绝，编辑器停写并卸载",
     async (mode) => {
@@ -348,6 +422,32 @@ describe("#214 撤权的影响范围", () => {
     change(text);
     expect(button("保存版本")).toBeEnabled();
     expect(t.locks.held.size).toBe(1);
+    expect(t.writes).toEqual([]);
+  });
+
+  it("仅退出编辑仍在查看原章节，先前同页请求的撤权结果继续有效", async () => {
+    const t = editorFixture(draftSamples.known);
+    const app = await t.open();
+    await click("继续编辑");
+    await screen.findByRole("button", { name: "退出编辑" });
+    const hold = delayedRead<Response>();
+    t.read.mockImplementationOnce(() => hold.promise);
+    const response = readChapterDraft(app.client, CHAPTER, new AbortController().signal);
+    try {
+      await waitFor(() => {
+        expect(t.read).toHaveBeenCalledTimes(2);
+      });
+      await click("退出编辑");
+      await click("保留草稿稍后再编");
+      await screen.findByRole("button", { name: "继续编辑" });
+    } finally {
+      await act(async () => {
+        hold.resolve(writerFailure("chapter.not_found", 404));
+        await expect(response).rejects.toThrow();
+      });
+    }
+    await screen.findByText(/无法继续核实章节访问权限/u);
+    expect(app.client.getQueryState(qk.chapter(CHAPTER, true))).toBeUndefined();
     expect(t.writes).toEqual([]);
   });
 

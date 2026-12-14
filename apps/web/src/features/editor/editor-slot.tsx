@@ -57,6 +57,9 @@ function ReadOnly({
       <p role="status">
         {issue}
         {reasons[view.reason]}
+        {session.intent === "inspect" && view.snapshot?.local && chapter.status === "USER_REVIEW"
+          ? "已核对本机副本。可在审核区再次选择“准备审核决定”以复核提交条件。"
+          : null}
       </p>
       {published !== undefined && cloud !== null ? (
         <LocalComparison
@@ -138,6 +141,17 @@ export function EditorSlot({
     setOpened({ session: next, view: next.view });
     void next.open(chapter);
   }
+  const inspect = (
+    <button
+      type="button"
+      disabled={!interactive || !eligible}
+      onClick={() => {
+        start("inspect");
+      }}
+    >
+      核对本机副本
+    </button>
+  );
 
   React.useLayoutEffect(() => {
     if (restore.current) {
@@ -193,13 +207,13 @@ export function EditorSlot({
         {eligible ? (
           <>
             <h2>作者编辑</h2>
-            {issue ? <p role="status">{issue}仅可查看和对比。</p> : null}
+            {issue ? <p role="status">{issue}正文只读。审核前如需确认上次登录的副本，可在此核对。</p> : null}
             {chapter.has_unpublished_draft ? (
               <DraftBanner updated={chapter.draft_updated_at}>
                 <div className={styles["actions"]}>
                   <button
                     type="button"
-                    ref={entry}
+                    ref={issue ? undefined : entry}
                     className={styles["primary"]}
                     disabled={!interactive || !!issue}
                     onClick={() => {
@@ -219,6 +233,7 @@ export function EditorSlot({
                   </button>
                   <button
                     type="button"
+                    ref={issue ? entry : undefined}
                     disabled={!interactive}
                     onClick={() => {
                       start("compare");
@@ -226,6 +241,7 @@ export function EditorSlot({
                   >
                     对比当前版本
                   </button>
+                  {issue ? inspect : null}
                 </div>
               </DraftBanner>
             ) : (
@@ -241,6 +257,7 @@ export function EditorSlot({
                 >
                   {issue ? "查看只读原文" : "编辑章节正文"}
                 </button>
+                {issue ? inspect : null}
               </div>
             )}
             <LocalPrivacy />
@@ -290,23 +307,28 @@ export function EditorSlot({
       ) : null}
       {view.kind === "reading" ? <ReadOnly session={session} view={view} Sidebar={Sidebar} /> : null}
       <div className={styles["actions"]}>
+        {view.kind === "reading" && view.reason === "compare" && issue ? inspect : null}
         {view.kind === "reading" && (view.reason === "busy" || view.reason === "unavailable") ? (
-          <button
-            type="button"
-            disabled={!interactive || !eligible}
-            onClick={() => {
-              start("edit");
-            }}
-          >
-            接手编辑
-          </button>
+          session.intent === "inspect" ? (
+            inspect
+          ) : (
+            <button
+              type="button"
+              disabled={!interactive || !eligible}
+              onClick={() => {
+                start("edit");
+              }}
+            >
+              接手编辑
+            </button>
+          )
         ) : null}
         {view.kind === "failed" ? (
           <button
             type="button"
             disabled={!interactive || !eligible}
             onClick={() => {
-              start("edit");
+              start(session.intent === "discard" ? "edit" : session.intent);
             }}
           >
             重新核对

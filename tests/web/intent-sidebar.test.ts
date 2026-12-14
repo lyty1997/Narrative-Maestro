@@ -42,6 +42,23 @@ vi.mock("../../apps/web/src/features/auth/provider.tsx", () => ({ useAuthSession
 setupEditorRoute();
 
 describe("#188 本章创作意图", () => {
+  it("简述按去除两端空白后的码点计数，计数与保存边界一致", async () => {
+    const t = intentFixture();
+    await t.open();
+    const exact = "𠮷".repeat(500);
+    await add("  " + exact + "  ");
+    expect(panel().getByText("500 / 500")).toBeVisible();
+    expect(button(saveIntent)).toBeEnabled();
+    fill(summary(), exact + "夜");
+    expect(panel().getByText("501 / 500")).toBeVisible();
+    expect(button(saveIntent)).toBeDisabled();
+    fill(summary(), "𠮷".repeat(498) + "e\u0301");
+    expect(panel().getByText("500 / 500")).toBeVisible();
+    fill(summary(), exact);
+    await click(saveIntent);
+    await panel().findByText(updated);
+    expect(t.patches[0]?.body.hook_design?.["author_intents"]).toMatchObject([{ summary: exact }]);
+  });
   it("进入编辑后精确读取卷和章节，展开才读大纲，折叠保留输入和焦点", async () => {
     const t = intentFixture();
     const app = await t.open(false);

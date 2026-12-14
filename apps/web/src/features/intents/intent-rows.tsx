@@ -7,6 +7,7 @@
 "use client";
 import * as React from "react";
 import { AuthorIntentKindSchema, type OutlineTreeResponse } from "@narrative-maestro/shared";
+import { z } from "zod";
 import { projectOutlineNodes } from "../outline/outline-tree.tsx";
 import { allowsPayoff, intentLabels, newIntent, type IntentInput } from "./intent-fields.ts";
 import styles from "./intent-sidebar.module.css";
@@ -85,7 +86,7 @@ export function IntentRows({ rows, outline, change, editable }: IntentRowsProps)
                       update({ summary: event.currentTarget.value });
                     }}
                   />
-                  <small>{row.summary.trim().length} / 500</small>
+                  <small>{z.util.codePointLength(row.summary.trim())} / 500</small>
                 </label>
                 <label>
                   关联大纲（可选）
