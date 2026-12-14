@@ -1,0 +1,154 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：在进入富文本前检查原文和完整标记流，按共享草稿上限与可逆性选择编辑面。
+ */
+
+import { DraftPatchRequestSchema } from "@narrative-maestro/shared";
+import { getSchema } from "@tiptap/core";
+import type { Node as EditorNode } from "@tiptap/pm/model";
+import MarkdownIt, { type Token } from "markdown-it";
+import { MarkdownParser } from "prosemirror-markdown";
+import { editorExtensions } from "./editor-extensions.ts";
+import { authorMarkdown, guardedMarkdown } from "./markdown-format.ts";
+
+export type MarkdownDocument =
+  | { readonly kind: "rich"; readonly source: string; readonly doc: EditorNode }
+  | { readonly kind: "source" | "read-only"; readonly source: string; readonly reason: string };
+
+export function checkDraftText(source: string): string | null {
+  const result = DraftPatchRequestSchema.shape.draft_content_temp.safeParse(source);
+  if (result.success) return null;
+  return result.error.issues.some((i) => i.code === "too_big")
+    ? "正文超过 500,000 个 Unicode 码点。"
+    : "正文含有不能保存的字符。";
+}
+
+class UnsupportedMarkdown extends Error {}
+function unsupported(): never {
+  throw new UnsupportedMarkdown();
+}
+
+// HTML 仅用于识别标记，不渲染。检查发生在 ProseMirror 构造节点之前，代码中的符号是原文。
+const tokenizer = new MarkdownIt("commonmark", { html: true }).enable(["table", "strikethrough"]);
+const extension =
+  /(?:^|\n)\s*(?:\[[xX ]\](?:\s|$)|:{2,}|\$\$)|\[\^|\[\[|\{\{|\{[.#][^{}\n]+\}|\$[^\s$][^$\n]*\$|==[^=\n]+==/u;
+// 在转义和实体还未并入纯文本时识别扩展，避免把作者明确转义的符号误判成扩展。
+tokenizer.core.ruler.before("text_join", "author_markdown", (state) => {
+  const links = new Set<string>();
+  if (/^---[ \t]*\n[^\n:]+:\s/u.test(state.src)) unsupported();
+  for (const token of state.tokens) {
+    if (token.type === "heading_open" && !/^h[1-4]$/u.test(token.tag)) unsupported();
+    if (token.type !== "inline") continue;
+    const children = token.children ?? [];
+    for (const [index, child] of children.entries()) {
+      if (child.type === "text" && extension.test(child.content)) unsupported();
+      if (child.type === "link_open") {
+        if (children[index + 1]?.type === "link_close") unsupported();
+        links.add(String(child.attrGet("href")));
+      }
+    }
+  }
+  // 未引用的定义会被分词器直接省去。脚注也可能被解释成普通引用链接。
+  for (const [key, ref] of Object.entries(state.env.references ?? {})) {
+    if (key.startsWith("^") || !links.has(ref.href)) unsupported();
+  }
+});
+
+function tight(tokens: Token[], i: number): boolean {
+  return tokens[i + 2]?.hidden ?? true;
+}
+const parser = new MarkdownParser(getSchema(editorExtensions()), tokenizer, {
+  paragraph: { block: "paragraph" },
+  blockquote: { block: "blockquote" },
+  heading: { block: "heading", getAttrs: (t) => ({ level: Number(t.tag.slice(1)) }) },
+  hr: { node: "horizontalRule" },
+  list_item: { block: "listItem" },
+  bullet_list: {
+    block: "bulletList",
+    getAttrs: (t, tokens, i) => ({ bullet: t.markup, tight: tight(tokens, i) })
+  },
+  ordered_list: {
+    block: "orderedList",
+    getAttrs: (t, tokens, i) => ({
+      start: Number(t.attrGet("start") ?? 1),
+      delimiter: t.markup,
+      tight: tight(tokens, i)
+    })
+  },
+  code_block: { block: "codeBlock" },
+  fence: { block: "codeBlock", getAttrs: (t) => ({ language: t.info.trim() || null }) },
+  hardbreak: { node: "hardBreak" },
+  softbreak: { node: "hardBreak", attrs: { soft: true } },
+  em: { mark: "italic" },
+  strong: { mark: "bold" },
+  code_inline: { mark: "code" },
+  link: { mark: "link", getAttrs: (t) => ({ href: t.attrGet("href"), title: t.attrGet("title") }) }
+});
+
+// 界面保有插入点用的空段、末尾换行和从上下文继承的换行标记。它们不增加 Markdown 正文。
+function contentOf(node: EditorNode): readonly EditorNode[] {
+  const children = node.content.content.filter((item) => item.type.name !== "paragraph" || item.content.size);
+  while (children.at(-1)?.type.name === "hardBreak") children.pop();
+  return children;
+}
+
+// 比对实际正文、块顺序、层级与文内格式。来自粘贴的 DOM class、target 等展示属性不写入 Markdown。
+function represents(a: EditorNode, b: EditorNode): boolean {
+  if (a.type.name !== b.type.name || a.text !== b.text) return false;
+  if (a.isText)
+    return (
+      a.marks.length === b.marks.length &&
+      a.marks.every((m, i) => {
+        const other = b.marks[i];
+        if (m.type.name !== other?.type.name) return false;
+        return (
+          m.type.name !== "link" ||
+          (m.attrs["href"] === other.attrs["href"] && m.attrs["title"] === other.attrs["title"])
+        );
+      })
+    );
+  if (a.type.name === "hardBreak") return a.attrs["soft"] === b.attrs["soft"];
+  for (const key of ["level", "start", "language"]) if (a.attrs[key] !== b.attrs[key]) return false;
+  const left = contentOf(a);
+  const right = contentOf(b);
+  return (
+    left.length === right.length &&
+    left.every((child, index) => {
+      const match = right[index];
+      return !!match && represents(child, match);
+    })
+  );
+}
+
+export function serializeMarkdown(doc: EditorNode): string | null {
+  for (const serializer of [authorMarkdown, guardedMarkdown]) {
+    const markdown = serializer.serialize(doc);
+    try {
+      const next = parser.parse(markdown);
+      if (doc.type.schema === parser.schema ? doc.eq(next) : represents(doc, next)) return markdown;
+    } catch {
+      // 某些选区组合与扩展语法有歧义，若两种标准写法都不保真，保留编辑前的值。
+    }
+  }
+  return null;
+}
+
+export function openMarkdown(source: string): MarkdownDocument {
+  const issue = checkDraftText(source);
+  if (issue) return { kind: "read-only", source, reason: issue };
+  try {
+    const doc = parser.parse(source);
+    doc.check();
+    // 检查转换结果只用于证明可逆。打开、聚焦与切换视图始终交还原始字符串。
+    if (serializeMarkdown(doc) === null) unsupported();
+    return { kind: "rich", doc, source };
+  } catch (error) {
+    const reason =
+      error instanceof UnsupportedMarkdown ||
+      (error instanceof Error && error.message.includes("not supported by Markdown parser"))
+        ? "含有暂不支持的 Markdown 结构。"
+        : "无法安全转换这份 Markdown。";
+    return { kind: "source", source, reason };
+  }
+}
