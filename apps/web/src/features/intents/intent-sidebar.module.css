@@ -1,0 +1,149 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：在桌面侧栏和窄屏单列内排布审核依据、意图字段和保存操作。
+ */
+
+.panel,
+.stack,
+.entries,
+.item,
+.item label,
+.basis {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  gap: 0.75rem;
+}
+.panel {
+  color: #183c2b;
+  background: #f6faf6;
+  border: 1px solid #bfd3c5;
+  border-radius: 0.85rem;
+  padding: 0.95rem;
+  align-self: start;
+  font-size: 0.94rem;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.panel p,
+.panel ul,
+.item {
+  margin: 0;
+}
+.panel button,
+.panel select,
+.panel textarea,
+.panel input {
+  font: inherit;
+  color: inherit;
+  border-radius: 0.55rem;
+  min-height: 2.75rem;
+  padding: 0.5rem 0.7rem;
+  min-width: 0;
+  max-width: 100%;
+  border: 1px solid #86a693;
+  background: #fff;
+}
+.panel select,
+.panel textarea,
+.panel input {
+  width: 100%;
+  box-sizing: border-box;
+}
+.panel textarea {
+  resize: vertical;
+}
+.panel :is(button, summary, select):not(:disabled) {
+  cursor: pointer;
+}
+.panel button {
+  font-weight: 600;
+}
+.panel :disabled {
+  cursor: default;
+  color: #4f6759;
+  background: #eef2ee;
+}
+.panel :focus-visible {
+  outline: 3px solid #17613e;
+  outline-offset: 2px;
+}
+.panel .toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: #194f35;
+  font-size: 1.05rem;
+}
+.toggle span {
+  font-size: 1.4rem;
+}
+.muted,
+.panel small,
+.basis details {
+  color: #466452;
+  font-size: 0.875rem;
+}
+.basis {
+  gap: 0.3rem;
+  border-left: 0.2rem solid #388361;
+  padding-left: 0.75rem;
+}
+.basis summary {
+  font-weight: 600;
+  padding: 0.3rem 0;
+}
+.panel [role="alert"],
+.pending {
+  background: #fff2d5;
+  color: #614316;
+  padding: 0.6rem 0.75rem;
+  border-radius: 0.5rem;
+}
+/* 多条意图共享一段滚动区域，给键盘焦点和浏览器自动滚动留出边缘。 */
+.entries[data-multiple="true"] {
+  max-block-size: clamp(23rem, 68dvh, 45rem);
+  overflow-y: auto;
+  grid-auto-rows: max-content;
+  scroll-padding-block: 1rem;
+  padding: 0.35rem;
+}
+.item {
+  border: 1px solid #c2d3c5;
+  background: white;
+  border-radius: 0.65rem;
+  padding: 0.75rem;
+}
+.item legend {
+  font-weight: 700;
+  padding: 0 0.35rem;
+}
+.item label {
+  gap: 0.25rem;
+}
+.item label small {
+  justify-self: end;
+}
+.bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+  justify-content: space-between;
+}
+.bar small {
+  min-width: 0;
+  flex: 1 1 6rem;
+}
+.bar .save:not(:disabled) {
+  background: #17613e;
+  border-color: #17613e;
+  color: white;
+}
+.panel button:not(:disabled):hover {
+  box-shadow: inset 0 0 0 2px #398462;
+}

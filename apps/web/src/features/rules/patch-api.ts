@@ -11,7 +11,7 @@ import {
   type RuleResource
 } from "@narrative-maestro/shared";
 import { z } from "zod";
-import { defineEndpoint, requestJson, type RequestContext } from "../../api/client.ts";
+import { defineEndpoint, requestJson, type RequestContext, type RequestGuard } from "../../api/client.ts";
 
 const CanonicalUuid = UuidSchema.refine((id) => id === id.toLowerCase());
 const requestSchema = z.strictObject({
@@ -35,7 +35,7 @@ export async function submitRulePatch(
   ruleId: string,
   body: RulePatchRequest,
   context: RequestContext,
-  assertActive: () => void
+  assertActive: RequestGuard
 ): Promise<RuleResource> {
   const response = await requestJson(rulePatchEndpoint, {
     input: { project_id: projectId, rule_id: ruleId, body },

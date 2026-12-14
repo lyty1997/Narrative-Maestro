@@ -9,6 +9,8 @@ import type * as React from "react";
 
 export interface EditorSidebarProps {
   readonly chapter: Readonly<ChapterResource>;
+  readonly inputAllowed: boolean;
+  readonly canInput: () => boolean;
   readonly writable: boolean;
   readonly signal: AbortSignal;
   readonly canWrite: () => boolean;

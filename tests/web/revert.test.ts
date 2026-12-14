@@ -434,6 +434,30 @@ describe("#216 只接受已提交的目标和有效持有期", () => {
   });
 });
 
+describe("#188 侧栏所见依据与回退拒绝同步", () => {
+  it.each(["review.intent_requires_review", "rule.revision_conflict"] as const)(
+    "%s 后立即重读报告和精确规则，不能等到下次回退才切换依据",
+    async (code) => {
+      const f = fixture();
+      const selected = await f.prepare();
+      const read = vi.spyOn(f.server, "rule");
+      const currentInfo = vi.spyOn(f.server, "info");
+      f.server.revert = () => {
+        f.state.rule = writerRule({ revision: 8 });
+        return revertFailure(code);
+      };
+      await f.controller.confirm(selected, decision, false);
+      expect(f.expectState("failed").error).toMatchObject({ errorCode: code });
+      expect(read).toHaveBeenCalledOnce();
+      expect(currentInfo).toHaveBeenCalledOnce();
+      expect(f.posts).toHaveLength(1);
+      expect(f.state.draft).toBe(draftSamples.known);
+      expect(f.release).toHaveBeenCalledOnce();
+      expect((await f.prepare()).policy.forced).toBe(true);
+    }
+  );
+});
+
 const stopped = () => writerFailure("system.dependency_unavailable", 503);
 describe("#216 不确定响应与明确失败的身份边界", () => {
   it.each([

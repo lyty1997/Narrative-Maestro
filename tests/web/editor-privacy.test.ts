@@ -223,6 +223,7 @@ describe("#214 章内其他面板发现撤权", () => {
     async (mode) => {
       const server = revertServer();
       const t = editorFixture();
+      let editing = false;
       const denied = vi.fn((kind = "chapter") =>
         writerFailure(kind === "chapter" ? "chapter.not_found" : "project.not_found", 404)
       );
@@ -232,7 +233,7 @@ describe("#214 章内其他面板发现撤权", () => {
           if (mode === "历史" && path.startsWith("/api/v1/chapters/" + CHAPTER + "/versions?"))
             return denied();
           if (mode === "回退" && path.endsWith("/revert")) return denied();
-          if (mode === "规则" && path.startsWith(project + "/rules?")) return denied("project");
+          if (editing && mode === "规则" && path.startsWith(project + "/rules?")) return denied("project");
           if (mode === "回退" && path !== me && path !== project) return server.serve(path, init);
           return t.serve(path, init);
         },
@@ -242,6 +243,7 @@ describe("#214 章内其他面板发现撤权", () => {
       await click(mode === "回退" ? "继续编辑" : entry);
       await click("查看源码");
       change(text);
+      editing = true;
       if (mode === "决定") {
         await click("准备审核决定");
         await click("确认通过");

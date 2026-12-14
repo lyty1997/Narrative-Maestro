@@ -92,6 +92,15 @@ export class EditorSession {
     );
   }
 
+  /** 自动保存期间仍能接收新一代本地输入，任何新写请求仍须通过完整的读取校验。 */
+  canInput(view: Editing): boolean {
+    const state = view.sync.getSnapshot();
+    if (state.kind !== "saving") return this.canWrite(view);
+    return (
+      !this.#blocked && !view.borrowed && this.owns(view) && !!state.edit && view.sync.canInput(state.edit)
+    );
+  }
+
   canWrite(view: Editing): boolean {
     if (this.#blocked || view.borrowed || !this.matches(view)) return false;
     const state = view.sync.getSnapshot();

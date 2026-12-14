@@ -123,14 +123,28 @@ export function chapterRuleScope(
   };
 }
 
+function ruleListKey(scope: Readonly<RuleListScope>) {
+  return qk.rules(scope.projectId, { chapter_number: scope.chapterNumber, volume_id: scope.volumeId });
+}
+
 function ruleListOptions(client: QueryClient, scope: Readonly<RuleListScope>) {
   const filters = { chapter_number: scope.chapterNumber, volume_id: scope.volumeId };
-  const key = qk.rules(scope.projectId, filters);
+  const key = ruleListKey(scope);
   return createRuleListInfiniteQueryOptions(
     scope.projectId,
     filters,
     withCursorChain(client, key, fetchRuleListPage, () => new RulePageChain(scope))
   );
+}
+
+/** 接手编辑前已经在途的精确列表仍属于旧操作。只等它结束，不能用它签发新编辑期。 */
+export function precedingChapterRuleRead(
+  client: QueryClient,
+  chapter: Readonly<ChapterResource>
+): Promise<unknown> | undefined {
+  const queryKey = ruleListKey(chapterRuleScope(chapter));
+  const entry = client.getQueryCache().find({ queryKey, exact: true });
+  return entry?.state.fetchStatus === "idle" ? undefined : entry?.promise;
 }
 
 /** 创建冲突和 PATCH 对账都要求重读唯一章节。离线暂停也归查询 owner 管理。 */
@@ -174,10 +188,7 @@ export function readCurrentRuleList(
   client: QueryClient,
   scope: Readonly<RuleListScope>
 ): RuleRows | undefined {
-  const queryKey = qk.rules(scope.projectId, {
-    chapter_number: scope.chapterNumber,
-    volume_id: scope.volumeId
-  });
+  const queryKey = ruleListKey(scope);
   const query = client.getQueryCache().find<RuleListPage, Error, RulePages>({ queryKey, exact: true });
   if (
     !query?.state.data ||

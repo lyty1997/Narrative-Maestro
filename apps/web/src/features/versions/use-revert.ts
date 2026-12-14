@@ -25,6 +25,7 @@ export function useRevert(
 ): (BoundRevert & { readonly eligible: boolean }) | null {
   const client = useQueryClient();
   const access = useChapterWriting();
+  const pending = React.useSyncExternalStore(access.subscribe, access.sidebarPending, access.sidebarPending);
   const [binding, setBinding] = React.useState<(BoundRevert & { readonly access: typeof access }) | null>(
     null
   );
@@ -44,6 +45,7 @@ export function useRevert(
   }, [client, access]);
   if (binding?.access !== access) return null;
   const eligible =
+    !pending &&
     slot.interactive &&
     revertAllowed(slot.chapter) &&
     readCurrentChapterDetail(client, access.route, false, "command") === slot.chapter;

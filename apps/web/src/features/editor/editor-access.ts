@@ -61,6 +61,7 @@ export function observeEditorAccess(
         [
           ...chapterReadPrefixes(route.chapterId),
           qk.rulesRoot(route.projectId),
+          qk.outlineTree(route.projectId),
           qk.project(route.projectId)
         ].some((queryKey) => matchQuery({ queryKey }, event.query))
       )

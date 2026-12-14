@@ -20,6 +20,7 @@ import styles from "./editor-dialog.module.css";
 export type FinishEditor = (notice: React.ReactNode, abandon?: boolean) => void;
 interface Prompt {
   readonly logout: boolean;
+  readonly backedUp: boolean;
   readonly proceed: () => void;
   readonly trigger: Element | null;
   readonly restore: () => void;
@@ -30,6 +31,7 @@ interface Actions {
   readonly finish: FinishEditor;
   readonly publish: BoundPublish | null;
   readonly discard: BoundDiscard | null;
+  readonly pending: boolean;
   readonly canPublish: boolean;
   readonly canDiscard: boolean;
 }
@@ -39,7 +41,7 @@ export function useEditorExit(actions: Actions): {
   readonly exit: () => void;
   readonly asking: boolean;
 } {
-  const { session, view, finish, publish, discard, canPublish, canDiscard } = actions;
+  const { session, view, finish, publish, discard, pending, canPublish, canDiscard } = actions;
   const guard = React.useContext(LeaveContext);
   const { sync } = view;
   const [prompt, ask] = React.useState<Prompt | null>(null);
@@ -59,6 +61,17 @@ export function useEditorExit(actions: Actions): {
     proceed?.();
   }
 
+  React.useEffect(() => {
+    if (!pending) return;
+    function warn(event: BeforeUnloadEvent): void {
+      if (!sync.signal.aborted) event.preventDefault();
+    }
+    window.addEventListener("beforeunload", warn);
+    return () => {
+      window.removeEventListener("beforeunload", warn);
+    };
+  }, [pending, sync]);
+
   React.useLayoutEffect(() => {
     const owner: LeaveRequest = (reason, proceed) => {
       if (awaiting.current || !session.owns(view)) return;
@@ -67,11 +80,12 @@ export function useEditorExit(actions: Actions): {
       const logout = reason === "logout";
       const restore = logout ? sync.pauseForLogout() : () => undefined;
       if (!restore) return;
-      if (logout && sync.preserve()) {
+      const backedUp = logout && sync.preserve();
+      if (backedUp && !pending) {
         end(null, proceed);
         return;
       }
-      const current = { logout, proceed, trigger: document.activeElement, restore };
+      const current = { logout, backedUp, proceed, trigger: document.activeElement, restore };
       awaiting.current = current;
       report(null);
       ask(current);
@@ -134,7 +148,12 @@ export function useEditorExit(actions: Actions): {
     if (!active()) return;
     if (sync.preserve() && active())
       end(
-        current.logout ? null : <p role="status">已退出编辑，保留现有副本。重新进入时会核对云端状态。</p>,
+        current.logout ? null : (
+          <p role="status">
+            已退出编辑，保留现有副本。{pending ? "已离开本页意图表单，请重新核对规则。" : null}
+            重新进入时会核对云端状态。
+          </p>
+        ),
         current.proceed
       );
     else report("retry");
@@ -151,7 +170,7 @@ export function useEditorExit(actions: Actions): {
   }
   const state = sync.getSnapshot();
   const edit = state.kind === "stopped" ? null : state.edit;
-  const cannotSave = prompt.logout || message !== null;
+  const cannotSave = (prompt.logout && !prompt.backedUp) || message !== null;
   const dialog = (
     <EditorDialog
       title={prompt.logout ? "退出前请先保全最新修改" : "离开正文编辑？"}
@@ -171,9 +190,9 @@ export function useEditorExit(actions: Actions): {
                   keep(prompt);
                 }}
               >
-                重试备份并退出
+                {cannotSave ? "重试备份并退出" : "保留正文并退出登录"}
               </button>
-              {edit ? (
+              {edit && cannotSave ? (
                 <button
                   type="button"
                   onClick={() => {
@@ -201,15 +220,17 @@ export function useEditorExit(actions: Actions): {
                   我已核实导出文件，退出登录
                 </button>
               ) : null}
-              <button
-                type="button"
-                className={styles["danger"]}
-                onClick={() => {
-                  if (active()) end(null, prompt.proceed, true);
-                }}
-              >
-                放弃未保全部分并退出登录
-              </button>
+              {cannotSave ? (
+                <button
+                  type="button"
+                  className={styles["danger"]}
+                  onClick={() => {
+                    if (active()) end(null, prompt.proceed, true);
+                  }}
+                >
+                  放弃未保全部分并退出登录
+                </button>
+              ) : null}
             </>
           ) : (
             <>
@@ -245,13 +266,21 @@ export function useEditorExit(actions: Actions): {
         </>
       }
     >
+      {pending ? (
+        <p role="alert" className={styles["warning"]}>
+          创作意图有待处理的修改。正文备份和导出不包含这份表单，离开将丢失本地输入。在途保存结果请重新核对。
+        </p>
+      ) : null}
       {cannotSave ? (
         <p role="alert" className={styles["warning"]}>
           最新修改尚无可靠副本。上一次本机备份和云端草稿将保留。
         </p>
       ) : null}
       {prompt.logout ? (
-        <p>取消可以回到当前正文。选择导出后，请先打开文件核对内容，浏览器无法确认文件已保存。</p>
+        <p>
+          取消可以回到当前正文。
+          {cannotSave ? "选择导出后，请先打开文件核对内容，浏览器无法确认文件已保存。" : null}
+        </p>
       ) : (
         <p>
           保留草稿时会先核实最新副本，不会发布。

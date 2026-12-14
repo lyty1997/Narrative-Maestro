@@ -9,6 +9,7 @@ import * as React from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { ChapterDetailSlotProps } from "../chapters/chapter-detail.tsx";
 import { editableStatus } from "../chapters/draft-basis.ts";
+import { useChapterWriting } from "../chapters/writing-context.tsx";
 import { LocalComparison } from "../versions/local-comparison.tsx";
 import { DraftConflictPanel } from "./conflict-panel.tsx";
 import { canRequestDiscard } from "./discard.ts";
@@ -47,7 +48,14 @@ export function EditorPane({
   const discard = useDiscard(sync);
   const state = React.useSyncExternalStore(sync.subscribe, sync.getSnapshot, sync.getSnapshot);
   const [compare, show] = React.useState(false);
-  const [pending, setPending] = React.useState(false);
+  const access = useChapterWriting();
+  const pending = React.useSyncExternalStore(access.subscribe, access.sidebarPending, access.sidebarPending);
+  const setPending = React.useCallback(
+    (value: boolean) => {
+      if (!sync.signal.aborted && session.sync === sync) access.setSidebarPending(value);
+    },
+    [access, session, sync]
+  );
   const first = React.useRef(true);
   const heading = React.useRef<HTMLHeadingElement>(null);
   const busy = !publish || !discard || !canRequestPublish(publish.state) || !canRequestDiscard(discard.state);
@@ -64,13 +72,33 @@ export function EditorPane({
     publish,
     discard,
     canPublish,
+    pending,
     canDiscard
   });
   const active = writable && !asking;
   const activeNow = React.useCallback(() => session.canWrite(view), [session, view]);
+  const savingInput =
+    state.kind === "saving" &&
+    !busy &&
+    !view.borrowed &&
+    !asking &&
+    editableStatus(slot.chapter.status) &&
+    session.owns(view) &&
+    !!state.edit &&
+    sync.canInput(state.edit);
+  const inputAllowed = active || savingInput;
+  const canInput = React.useCallback(() => session.canInput(view), [session, view]);
+  const { onEditorInputChange } = slot;
   React.useLayoutEffect(() => {
-    session.block(!active);
-  }, [session, active]);
+    session.block(!inputAllowed);
+  }, [session, inputAllowed]);
+  React.useLayoutEffect(() => {
+    if (!savingInput || !onEditorInputChange) return;
+    onEditorInputChange(true);
+    return () => {
+      onEditorInputChange(false);
+    };
+  }, [onEditorInputChange, savingInput]);
 
   React.useLayoutEffect(() => {
     if (busy || view.borrowed || asking || !slot.interactive || session.signal.aborted) return;
@@ -88,7 +116,7 @@ export function EditorPane({
       chapter.git_ref !== seen.baseline.base_git_ref;
     // 结果未知与冲突拥有各自的核实入口，元数据先更新不能代替作者处理。
     if (changed && !current && state.kind === "ready") {
-      if (sync.preserveAfterChange(state))
+      if (sync.preserveAfterChange(state) && !pending)
         finish(
           <p role="status">
             章节或草稿版本已更新。已保留工作稿，
@@ -123,7 +151,7 @@ export function EditorPane({
           className={styles["primary"]}
           disabled={!canPublish}
           onClick={() => {
-            if (publish && activeNow() && !pending) void publish.controller.request(state);
+            if (publish && activeNow() && !access.sidebarPending()) void publish.controller.request(state);
           }}
         >
           保存版本
@@ -132,12 +160,17 @@ export function EditorPane({
           type="button"
           disabled={!canDiscard || state.kind === "conflict"}
           onClick={() => {
-            if (canDiscard && session.matches(view)) discard.controller.request(state);
+            if (canDiscard && !access.sidebarPending() && session.matches(view))
+              discard.controller.request(state);
           }}
         >
           丢弃
         </button>
-        <button type="button" disabled={view.borrowed || (busy && !awaiting)} onClick={exit}>
+        <button
+          type="button"
+          disabled={!slot.interactive || view.borrowed || (busy && !awaiting)}
+          onClick={exit}
+        >
           退出编辑
         </button>
       </div>
@@ -177,50 +210,55 @@ export function EditorPane({
             : {})}
         />
       ) : null}
-      {edit && !state.conflict ? (
-        <div className={styles["workspace"]} data-sidebar={!!Sidebar}>
-          <div className={styles["main"]}>
-            {snapshot.published !== null ? (
-              <button
-                type="button"
-                aria-expanded={compare}
-                onClick={() => {
-                  if (session.owns(view)) show(!compare);
-                }}
-              >
-                {compare ? "收起对比" : "对比当前版本"}
-              </button>
-            ) : null}
-            {compare && snapshot.published !== null ? (
-              <LocalComparison
-                base={{ label: "正式版 A", markdown: snapshot.published }}
-                head={{ label: "本页工作稿 B", markdown: edit.content }}
-              />
-            ) : null}
-            <div
-              inert={
-                !active && (busy || view.borrowed || asking || !slot.interactive || state.kind === "saving")
-              }
-            >
-              <MarkdownEditor
-                value={edit.content}
-                mode={
-                  state.kind === "failed" ||
-                  state.kind === "unknown" ||
-                  state.kind === "checking" ||
-                  (!current && slot.interactive && state.kind === "ready" && !busy && !view.borrowed)
-                    ? "read-only"
-                    : "edit"
+      {edit || pending ? (
+        <div className={styles["workspace"]} data-sidebar={!!Sidebar && !state.conflict}>
+          {edit && !state.conflict ? (
+            <div className={styles["main"]}>
+              {snapshot.published !== null ? (
+                <button
+                  type="button"
+                  aria-expanded={compare}
+                  onClick={() => {
+                    if (session.owns(view)) show(!compare);
+                  }}
+                >
+                  {compare ? "收起对比" : "对比当前版本"}
+                </button>
+              ) : null}
+              {compare && snapshot.published !== null ? (
+                <LocalComparison
+                  base={{ label: "正式版 A", markdown: snapshot.published }}
+                  head={{ label: "本页工作稿 B", markdown: edit.content }}
+                />
+              ) : null}
+              <div
+                inert={
+                  !inputAllowed &&
+                  (busy || view.borrowed || asking || !slot.interactive || state.kind === "saving")
                 }
-                onChange={(value) => {
-                  if (activeNow()) sync.change(value);
-                }}
-              />
+              >
+                <MarkdownEditor
+                  value={edit.content}
+                  mode={
+                    state.kind === "failed" ||
+                    state.kind === "unknown" ||
+                    state.kind === "checking" ||
+                    (!current && slot.interactive && state.kind === "ready" && !busy && !view.borrowed)
+                      ? "read-only"
+                      : "edit"
+                  }
+                  onChange={(value) => {
+                    if (canInput()) sync.change(value);
+                  }}
+                />
+              </div>
             </div>
-          </div>
+          ) : null}
           {Sidebar ? (
             <Sidebar
               chapter={slot.chapter}
+              inputAllowed={inputAllowed}
+              canInput={canInput}
               writable={active}
               signal={sync.signal}
               canWrite={activeNow}

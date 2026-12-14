@@ -43,6 +43,13 @@ export class ChapterWriting implements ReviewAccess {
     this.#notify();
   }
   #editor: ChapterEditorAccess | undefined;
+  #pending = false;
+  readonly sidebarPending = (): boolean => this.#pending;
+  setSidebarPending(value: boolean): void {
+    if (!this.#editor || this.#pending === value) return;
+    this.#pending = value;
+    this.#notify();
+  }
   readonly #listeners = new Set<() => void>();
   readonly localGeneration = (): number | null => this.#editor?.localGeneration() ?? null;
   readonly subscribe = (listener: () => void): (() => void) => {
@@ -69,6 +76,7 @@ export class ChapterWriting implements ReviewAccess {
 
   clearForAuthTransition(): void {
     this.#store?.clearForAuthTransition();
+    this.#pending = false;
     this.#editor = undefined;
   }
 
@@ -80,6 +88,7 @@ export class ChapterWriting implements ReviewAccess {
     return () => {
       stop();
       if (this.#editor === editor) {
+        this.#pending = false;
         this.#editor = undefined;
         this.#notify();
       }
@@ -88,6 +97,8 @@ export class ChapterWriting implements ReviewAccess {
 
   readonly acquire: AcquireChapterWrite = async (signal) => {
     if (signal.aborted || this.#revoked) return null;
+    // 回退或决定可能切换章节状态。侧栏本地输入未决时，不允许借出编辑权。
+    if (this.#pending) throw new DraftReadMismatchError("请先处理本章创作意图中的修改。");
     return this.#editor ? this.#editor.borrow() : this.store.lock.acquire(signal);
   };
 

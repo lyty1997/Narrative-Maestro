@@ -11,7 +11,12 @@ import {
 } from "@narrative-maestro/shared";
 import type { QueryClient } from "@tanstack/react-query";
 
-import { ApiClientContractError, ApiError, type RequestContext } from "../../api/client.ts";
+import {
+  ApiClientContractError,
+  ApiError,
+  type RequestContext,
+  type RequestGuard
+} from "../../api/client.ts";
 import {
   equalOperationJson,
   waitForOperation,
@@ -80,7 +85,7 @@ export interface RulePatchDependencies {
     ruleId: string,
     body: RulePatchRequest,
     context: RequestContext,
-    assertActive: () => void
+    assertActive: RequestGuard
   ) => Promise<RuleResource>;
   readonly readCurrent?: (
     client: QueryClient,

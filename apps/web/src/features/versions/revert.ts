@@ -7,6 +7,7 @@
 import type { ChapterResource, ChapterVersionContentResource } from "@narrative-maestro/shared";
 import type { QueryClient } from "@tanstack/react-query";
 import { captureChapterFailure } from "../chapters/chapter-request.ts";
+import { chapterRuleScope, readFreshRuleChapter } from "../rules/use-rule-list.ts";
 import { ApiError } from "../../api/client.ts";
 import {
   classifyIdempotentWriteFailure,
@@ -276,15 +277,36 @@ export class RevertController {
         return;
       }
       this.#pending = undefined;
-      if (error instanceof ApiError && error.errorCode.startsWith("chapter.")) {
+      const basisChanged =
+        error instanceof ApiError &&
+        (error.errorCode === "review.intent_requires_review" || error.errorCode === "rule.revision_conflict");
+      if (basisChanged || (error instanceof ApiError && error.errorCode.startsWith("chapter."))) {
         this.#show({ kind: "refreshing" });
         try {
-          await refreshChapterAfterWrite(
-            this.client,
-            operation,
-            this.#owner.signal,
-            operation.identity.traceId
-          );
+          if (basisChanged) {
+            // 回退被拒绝时侧栏仍在原页。核实当前报告与规则，不让无关的草稿缓存失效。
+            await withQueryReadTimeout(
+              AbortSignal.any([this.#owner.signal, lease.signal]),
+              async (signal) => {
+                const chapter = await readFreshChapterDetail(
+                  this.client,
+                  this.route,
+                  false,
+                  signal,
+                  "once",
+                  operation.identity.traceId
+                );
+                await readFreshRuleChapter(this.client, chapterRuleScope(chapter), signal);
+              }
+            );
+          } else {
+            await refreshChapterAfterWrite(
+              this.client,
+              operation,
+              this.#owner.signal,
+              operation.identity.traceId
+            );
+          }
         } catch (refreshError) {
           this.#show({ kind: "failed", error, readError: refreshError });
           return;

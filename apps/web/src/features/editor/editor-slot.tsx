@@ -79,6 +79,8 @@ function ReadOnly({
       {Sidebar ? (
         <Sidebar
           chapter={chapter}
+          inputAllowed={false}
+          canInput={() => false}
           writable={false}
           canWrite={() => false}
           onPendingChange={() => undefined}

@@ -32,7 +32,15 @@ import {
 } from "../helpers/editor-session.ts";
 import { userSession } from "../helpers/local-drafts.ts";
 import { route, info, body, draft } from "../helpers/revert.ts";
-import { CHAPTER, OTHER, RULE, SHA, writerChapter, writerReviewing } from "../helpers/writer-fixture.ts";
+import {
+  CHAPTER,
+  OTHER,
+  RULE,
+  SHA,
+  VOLUME,
+  writerChapter,
+  writerReviewing
+} from "../helpers/writer-fixture.ts";
 import { writerJson, writerFailure } from "../helpers/writer-stream.ts";
 vi.mock("../../apps/web/src/features/auth/provider.tsx", () => ({ useAuthSession: () => editorAuth }));
 setupEditorRoute();
@@ -58,7 +66,13 @@ describe("#214 权威读取与实际章节槽位", () => {
     expect(checks.slice(0, 2)).toEqual([me, project]);
     expect(checks).toContain(info);
     expect(checks).toContain(body);
-    expect(checks.at(-1)).toBe(draft);
+    // 启动三份正文读取结束后，侧栏才核对本次编辑期的精确规则。
+    const exactRule = project + "/rules?limit=20&chapter_number=4&volume_id=" + VOLUME;
+    expect(checks.slice(checks.indexOf(draft))).toEqual([draft, exactRule, exactRule]);
+    expect(app.requests.filter((r) => r.path === exactRule).map((r) => r.init.signal?.aborted)).toEqual([
+      true,
+      false
+    ]);
     expect(app.client.getQueryData(qk.chapter(CHAPTER, false))).not.toHaveProperty("content_markdown");
     expect(app.client.getQueryData(qk.chapter(CHAPTER, true))).toMatchObject({ content_markdown: official });
     expect(app.client.getQueryData(qk.chapterDraft(CHAPTER))).toEqual(d.absent);

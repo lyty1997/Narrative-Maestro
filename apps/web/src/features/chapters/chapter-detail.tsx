@@ -32,6 +32,8 @@ export interface ChapterDetailSlotProps {
   // 只允许原操作从新一轮读取恢复。保留的快照不能授权写入。
   readonly allowWriterRecovery?: boolean;
   readonly onWriterReceivingChange?: (receiving: boolean) => void;
+  // 仅保留当前编辑期在自动保存回读期间的本地输入，仍由 interactive 约束全部写命令。
+  readonly onEditorInputChange?: (saving: boolean) => void;
 }
 
 export type ChapterDetailSlots = Readonly<
@@ -176,6 +178,7 @@ function ProjectChapterDetail({
   const chapter = query.chapter ?? query.retainedChapter;
   const interaction = useSlotInteractionGuard(query.retainedChapter !== null);
   const [writerReceiving, setWriterReceiving] = React.useState(false);
+  const [editorInput, setEditorInput] = React.useState(false);
   if (query.isPending && chapter === null)
     return (
       <AppState
@@ -249,7 +252,11 @@ function ProjectChapterDetail({
           <h2 id="chapter-summary-title">章节概况</h2>
           {query.retainedChapter !== null && query.fetchStatus !== "idle" ? (
             <p role="status">
-              {writerReceiving ? "正在刷新章节信息，仍可停止接收。" : "正在刷新章节信息，操作暂不可用。"}
+              {writerReceiving
+                ? "正在刷新章节信息，仍可停止接收。"
+                : editorInput && query.isFetching
+                  ? "正在核对草稿，仍可在本页输入。"
+                  : "正在刷新章节信息，操作暂不可用。"}
             </p>
           ) : null}
         </div>
@@ -300,14 +307,17 @@ function ProjectChapterDetail({
       {SLOT_LABELS.map(([name, label]) => {
         const Slot = slots?.[name];
         // Writer 自行隔离命令。保留期间允许随时关闭本地接收，读取停止后才允许恢复对账。
-        // 父容器的 inert 无法由子按钮解除，其它槽位仍整体冻结。
+        // 父容器的 inert 会让输入框直接失焦。只保留已持锁编辑器的在途输入，其它槽位仍整体冻结。
+        const allowInput = name === "editor" && editorInput && query.isFetching;
         const allowWriterRecovery =
           name === "writer" && query.retainedChapter !== null && query.fetchStatus === "idle";
         return Slot === undefined ? null : (
           <section
             className={styles["slot"]}
             aria-label={label}
-            {...(allowWriterRecovery || (name === "writer" && writerReceiving) ? {} : interaction)}
+            {...(allowInput || allowWriterRecovery || (name === "writer" && writerReceiving)
+              ? {}
+              : interaction)}
             key={name}
           >
             <Slot
@@ -316,6 +326,7 @@ function ProjectChapterDetail({
               interactive={query.chapter !== null}
               allowWriterRecovery={allowWriterRecovery}
               {...(name === "writer" ? { onWriterReceivingChange: setWriterReceiving } : {})}
+              {...(name === "editor" ? { onEditorInputChange: setEditorInput } : {})}
             />
           </section>
         );
