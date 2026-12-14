@@ -107,7 +107,9 @@ function assertCurrentRevision(client: QueryClient, chapter: Readonly<ChapterRes
       accepted &&
       entry.state.data === accepted.chapter &&
       accepted.chapter.project_id.toLowerCase() === chapter.project_id.toLowerCase() &&
-      accepted.chapter.revision > chapter.revision
+      // 云端草稿正常保存不推进主版本。两个读取模式都不能把已见的草稿版本回退。
+      (accepted.chapter.revision > chapter.revision ||
+        accepted.chapter.draft_revision > chapter.draft_revision)
     )
       throw new ChapterReadBehindError("章节读取早于已知版本，请重新读取");
   }

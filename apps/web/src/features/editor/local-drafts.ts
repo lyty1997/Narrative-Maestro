@@ -73,6 +73,14 @@ const browser: DraftPlatform = {
   stringify: (value) => JSON.stringify(value)
 };
 
+function confirmsBasis(sent: LocalBasis, saved: LocalBasis): boolean {
+  return (
+    saved.chapter_revision === sent.chapter_revision &&
+    saved.base_git_ref === sent.base_git_ref &&
+    saved.draft_revision === sent.draft_revision + 1
+  );
+}
+
 type Slot = "working" | "backup" | "both";
 
 export class LocalDraftStore {
@@ -175,16 +183,9 @@ export class LocalDraftStore {
     return this.#approved;
   }
 
-  /** 在同章独占期内复核目标位置。写另一位置时只保留刚读到的值，不能把旧快照整条写回。 */
-  #change(
-    lease: ChapterWriteLease,
-    expected: LocalCopies,
-    slot: Slot,
-    edit: (record: LocalDraftRecord) => boolean,
-    final = false
-  ): LocalResult {
-    const owns = () => (final ? this.lock.holdsEditor(lease) : this.lock.owns(lease));
-    if (!owns() || this.#issued.get(expected) !== this.lock.period) return failure("denied");
+  /** 读取和写入用同一份签发证明。空槽即使重新变空也不能沿用先前的许可。 */
+  #matching(expected: LocalCopies, slot: Slot): Stored | LocalFailure {
+    if (!this.lock.period || this.#issued.get(expected) !== this.lock.period) return failure("denied");
     const stored = this.#read();
     if (stored.kind === "failure") return stored;
     const { record } = stored;
@@ -196,6 +197,29 @@ export class LocalDraftStore {
       (slot !== "working" && !equalOperationJson(record.backup, expected.backup))
     )
       return failure("changed");
+    return stored;
+  }
+
+  verify(lease: ChapterWriteLease, expected: LocalCopies): LocalFailure | null {
+    if (!this.lock.owns(lease)) return failure("denied");
+    const stored = this.#matching(expected, "working");
+    if (!this.lock.owns(lease)) return failure("denied");
+    return stored.kind === "failure" ? stored : null;
+  }
+
+  /** 在同章独占期内复核目标位置。写另一位置时只保留刚读到的值，不能把旧快照整条写回。 */
+  #change(
+    lease: ChapterWriteLease,
+    expected: LocalCopies,
+    slot: Slot,
+    edit: (record: LocalDraftRecord) => boolean,
+    final = false
+  ): LocalResult {
+    const owns = () => (final ? this.lock.holdsEditor(lease) : this.lock.owns(lease));
+    if (!owns()) return failure("denied");
+    const stored = this.#matching(expected, slot);
+    if (stored.kind === "failure") return stored;
+    const { record } = stored;
     let next: string | null;
     try {
       if (!edit(record) || !LocalDraftSchema.safeParse(record).success) return failure("invalid");
@@ -223,7 +247,18 @@ export class LocalDraftStore {
     return this.#checkpoint(lease, checkpoint, false);
   }
 
-  #checkpoint(lease: ChapterWriteLease, { expected, input }: LocalCheckpoint, final: boolean): LocalResult {
+  /** 采用时作者可能选了云端或正式版。只在准确回读之后一次替换，不能留下虚构的中间工作稿。 */
+  adoptSaved(lease: ChapterWriteLease, checkpoint: LocalCheckpoint, saved: LocalBasis): LocalResult {
+    if (!confirmsBasis(checkpoint.input, saved)) return failure("invalid");
+    return this.#checkpoint(lease, checkpoint, false, saved);
+  }
+
+  #checkpoint(
+    lease: ChapterWriteLease,
+    { expected, input }: LocalCheckpoint,
+    final: boolean,
+    saved?: LocalBasis
+  ): LocalResult {
     return this.#change(
       lease,
       expected,
@@ -231,14 +266,21 @@ export class LocalDraftStore {
       (record) => {
         const parsed = LocalInputSchema.safeParse(input);
         if (!parsed.success) return false;
-        record.working = {
+        const base = {
           ...parsed.data,
           generation: createUuidV7(),
           auth_epoch: this.lock.scope.authEpoch,
-          sync_status: "pending_save",
-          last_local_save_at: this.platform.now(),
-          attempts: 0
+          last_local_save_at: this.platform.now()
         };
+        record.working = saved
+          ? {
+              ...base,
+              draft_revision: saved.draft_revision,
+              sync_status: "synced_to_l2",
+              last_synced_at: base.last_local_save_at,
+              attempts: 1
+            }
+          : { ...base, sync_status: "pending_save", attempts: 0 };
         return true;
       },
       final
@@ -280,13 +322,7 @@ export class LocalDraftStore {
       if (!old || old.sync_status === "synced_to_l2") return false;
       // 普通回执必须对应原稿。只有明确采用新基线的那次写入才以当时确认的三个值核验回执。
       const sent = adopted ?? old;
-      if (
-        saved &&
-        (saved.chapter_revision !== sent.chapter_revision ||
-          saved.base_git_ref !== sent.base_git_ref ||
-          saved.draft_revision !== sent.draft_revision + 1)
-      )
-        return false;
+      if (saved && !confirmsBasis(sent, saved)) return false;
       const base = {
         ...old,
         generation: createUuidV7(),

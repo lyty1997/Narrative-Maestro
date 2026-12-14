@@ -76,6 +76,10 @@ function sameOwner(left: ChapterPartition, right: ChapterPartition): boolean {
   );
 }
 
+export function sameEditorScope(left: ChapterPartition, right: ChapterPartition): boolean {
+  return sameOwner(left, right) && left.authEpoch === right.authEpoch;
+}
+
 export function sameBasis(left: LocalBasis, right: LocalBasis): boolean {
   return (
     left.chapter_revision === right.chapter_revision &&
@@ -110,8 +114,7 @@ function select(choice: WritableStartup): EditorStartup {
 export function resolveEditorStartup(input: StartupInput): EditorStartup {
   const { identity, scope, chapter, draft, local } = input;
   const denied = { kind: "read_only", reason: "denied" } as const;
-  if (!identity || !input.authorised || !sameOwner(identity, scope) || identity.authEpoch !== scope.authEpoch)
-    return denied;
+  if (!identity || !input.authorised || !sameEditorScope(identity, scope)) return denied;
   if (!input.exclusive) return { kind: "read_only", reason: "lock" };
   // 只允许当前仍可编辑且章节读取一致的页面请求本人查看旧稿。
   if (!consistentEditorRead(input)) return { kind: "reread" };

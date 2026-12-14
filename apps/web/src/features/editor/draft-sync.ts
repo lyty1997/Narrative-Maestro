@@ -1,0 +1,519 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：在同一章独占编辑期内串行保存、对账未知结果并保全最新修改。
+ */
+
+import { createUuidV7 } from "@narrative-maestro/shared";
+import { ApiError } from "../../api/client.ts";
+import { waitForOperation, waitForWriteOperation } from "../../api/operation-utils.ts";
+import { withQueryReadTimeout } from "../../api/query-cache.ts";
+import type { AuthTransitionCheckpointConsumer } from "../auth/cleanup.ts";
+import type { ChapterWriteLease } from "../chapters/write-access.ts";
+import { DraftReadMismatchError } from "../chapters/draft-read.ts";
+import { DraftSchedule } from "./draft-schedule.ts";
+import { checkDraftText } from "./draft-text.ts";
+import { confirmsDraft, draftWrite, type DraftPorts, type DraftWrite } from "./draft-transport.ts";
+import type { LocalDraftStore } from "./local-drafts.ts";
+import {
+  resolveEditorStartup,
+  sameEditorScope,
+  type EditorSnapshot,
+  type EditorStartup,
+  type WritableStartup
+} from "./startup.ts";
+import { SyncBackup } from "./sync-backup.ts";
+import {
+  conflictText,
+  savedExactly,
+  startupConflict,
+  type ActiveDraftState,
+  type ConflictStart,
+  type DraftConflict,
+  type DraftEdit,
+  type DraftSource,
+  type SavedDraft,
+  type SyncState
+} from "./sync-state.ts";
+
+interface Attempt {
+  readonly write: DraftWrite;
+  readonly edit: DraftEdit;
+  readonly seen: EditorSnapshot;
+  readonly conflict: DraftConflict | null;
+}
+
+class Superseded extends Error {}
+type SaveResult = SavedDraft | null;
+type ResultKind = "accepted" | "conflict" | "unknown" | "failed";
+type UnloadTarget = Pick<Window, "addEventListener" | "removeEventListener">;
+
+/** 持锁期与控制器一一对应。收尾后旧回调和旧输入对象均不能交给下一任持有者。 */
+export class DraftSync implements AuthTransitionCheckpointConsumer {
+  #state: SyncState;
+  #flight: Promise<SaveResult> | undefined;
+  #due: "idle" | "limit" | null = null;
+  #latest: SavedDraft | null = null;
+  #uncertain: { attempt: Attempt; mustCompare: boolean } | null = null;
+  readonly #schedule = new DraftSchedule(
+    () => this.checkpoint(),
+    (reason) => {
+      this.#auto(reason);
+    }
+  );
+  readonly #listeners = new Set<() => void>();
+  readonly #stop = new AbortController();
+  readonly #backup: SyncBackup;
+  readonly #exit: AuthTransitionCheckpointConsumer;
+
+  static open(
+    start: EditorStartup,
+    store: LocalDraftStore,
+    lease: ChapterWriteLease,
+    ports: DraftPorts,
+    target: UnloadTarget | undefined = globalThis.window
+  ): DraftSync | null {
+    if (
+      !("snapshot" in start) ||
+      start.kind === "read_only" ||
+      !sameEditorScope(store.lock.scope, start.snapshot.scope)
+    )
+      return null;
+    const backup = new SyncBackup(store, lease, start.snapshot);
+    if (!backup.available() || !ports.current(start.snapshot)) return null;
+    return new DraftSync(start, backup, ports, target);
+  }
+
+  private constructor(
+    start: WritableStartup | ConflictStart,
+    backup: SyncBackup,
+    private readonly ports: DraftPorts,
+    private readonly target: UnloadTarget | undefined
+  ) {
+    this.#backup = backup;
+    this.#state = Object.freeze({
+      kind: start.kind === "conflict" ? "conflict" : "ready",
+      dirty: start.kind === "restore_local",
+      edit: start.kind === "conflict" ? null : Object.freeze({ generation: 0, content: start.content }),
+      snapshot: start.snapshot,
+      conflict: start.kind === "conflict" ? startupConflict(start) : null,
+      error: null,
+      localFailure: backup.failure
+    });
+    this.#exit = backup.store.exitCheckpoint(backup.lease, () => {
+      const state = this.#state;
+      if (state.kind === "stopped" || !state.edit || !state.dirty) return null;
+      // 已冻结的精确冲突副本不换代。若先前备份失败，仍给原持有者一次保全在途输入的机会。
+      if (state.conflict && !backup.failure && backup.copies?.working?.content === state.edit.content)
+        return null;
+      const last = backup.pending(state.edit, state.snapshot.baseline);
+      if (!last) throw new Error("本机无法备份最新正文。");
+      return last;
+    });
+    backup.lease.signal.addEventListener("abort", this.#retire, { once: true });
+    this.#watchUnload();
+  }
+
+  readonly subscribe = (onChange: () => void): (() => void) => {
+    if (this.#state.kind !== "stopped") this.#listeners.add(onChange);
+    return () => {
+      this.#listeners.delete(onChange);
+    };
+  };
+  readonly getSnapshot = (): SyncState => this.#state;
+
+  #active(): boolean {
+    const { store, lease } = this.#backup;
+    return !this.#stop.signal.aborted && store.lock.holdsEditor(lease) && store.lock.owns(lease);
+  }
+
+  #notify(changes: Partial<ActiveDraftState>): void {
+    if (!this.#active() || this.#state.kind === "stopped") return;
+    const state = { ...this.#state, ...changes };
+    this.#state = Object.freeze({
+      ...state,
+      localFailure: this.#backup.failure,
+      snapshot: this.#backup.snapshot(state.snapshot)
+    });
+    this.#watchUnload();
+    for (const cb of this.#listeners) cb();
+  }
+
+  #watchUnload(): void {
+    this.target?.removeEventListener("beforeunload", this.#beforeUnload);
+    const state = this.#state;
+    if (state.kind !== "stopped" && (state.dirty || state.kind !== "ready"))
+      this.target?.addEventListener("beforeunload", this.#beforeUnload);
+  }
+
+  readonly #beforeUnload = (event: BeforeUnloadEvent): void => {
+    const state = this.#state;
+    if (!this.#active() || state.kind === "stopped") return;
+    // 浏览器可直接终止页面。这里只同步尝试本机备份，云端仍走同一条单飞链。
+    if (state.dirty) {
+      if (this.#flight) this.checkpoint();
+      this.#auto();
+    }
+    if (!this.isProtected() || state.kind !== "ready") event.preventDefault();
+  };
+
+  #writable(): ActiveDraftState | null {
+    const state = this.#state;
+    return this.#active() && (state.kind === "ready" || state.kind === "saving") && !state.conflict
+      ? state
+      : null;
+  }
+
+  change(content: string): boolean {
+    const state = this.#writable();
+    if (!state?.edit || checkDraftText(content) !== null) return false;
+    if (state.edit.content === content) return true;
+    this.#latest = null;
+    if (this.#due === "idle") this.#due = null;
+    this.#schedule.changed();
+    this.#notify({ dirty: true, edit: Object.freeze({ generation: state.edit.generation + 1, content }) });
+    return true;
+  }
+
+  /** 在真实动作发生时重新核实。上一次成功、备份槽、请求已发出或正在对账均不保证最新修改。 */
+  isProtected(): boolean {
+    const state = this.#state;
+    if (
+      !this.#active() ||
+      state.kind !== "ready" ||
+      !state.edit ||
+      !this.#backup.available() ||
+      !this.ports.current(state.snapshot)
+    )
+      return false;
+    if (state.dirty) return this.#backup.protected(state.edit, state.snapshot.baseline);
+    const { draft, published } = state.snapshot;
+    return state.edit.content === (draft.draft_content_temp ?? published);
+  }
+
+  current(saved: SavedDraft): boolean {
+    const state = this.#state;
+    return (
+      this.#latest === saved &&
+      state.kind === "ready" &&
+      state.edit === saved.edit &&
+      !state.dirty &&
+      this.#active() &&
+      this.#backup.available() &&
+      this.ports.current(saved.snapshot)
+    );
+  }
+
+  /** 允许 UI 在主动离开前重试本机备份。成功只说明这一步已完成。 */
+  checkpoint(): boolean {
+    const state = this.#writable();
+    if (!state?.edit || !state.dirty) return false;
+    const local = this.#backup.checkpoint(state.edit, state.snapshot.baseline);
+    if (!this.#backup.available()) {
+      this.#fail(new DraftReadMismatchError());
+      return false;
+    }
+    this.#notify({});
+    return local !== null;
+  }
+
+  #auto(reason: "idle" | "limit" = "limit"): void {
+    const state = this.#writable();
+    if (!state?.edit || !state.dirty) return;
+    if (this.#flight) {
+      if (this.#due !== "limit") this.#due = reason;
+      return;
+    }
+    void this.#start(state.edit, state.snapshot, null, false);
+  }
+
+  /** 显式确认绑定到看到的输入代次。空稿和未修改的原文也要取得这次真实保存的回执。 */
+  async force(edit: DraftEdit): Promise<SaveResult> {
+    if (this.#writable()?.edit !== edit) return null;
+    const pending = this.#flight;
+    if (pending) {
+      const saved = await pending;
+      if (this.#writable()?.edit !== edit) return null;
+      if (saved?.edit === edit && this.current(saved)) return saved;
+      if (this.#flight) return this.force(edit);
+    }
+    const state = this.#writable();
+    if (state?.edit !== edit) return null;
+    return this.#start(edit, state.snapshot, null, true);
+  }
+
+  /** 不接收外部拼接的正文、版本号或采用开关。只使用眼前这份冲突中的明确选择。 */
+  async adopt(conflict: DraftConflict, source: DraftSource): Promise<SaveResult> {
+    const state = this.#state;
+    if (
+      !this.#active() ||
+      this.#flight ||
+      state.kind !== "conflict" ||
+      state.conflict !== conflict ||
+      conflict.current.textIssue !== null ||
+      conflict.current.localIssue === "corrupt"
+    )
+      return null;
+    const content = conflictText(conflict, source);
+    if (typeof content !== "string" || checkDraftText(content) !== null) return null;
+    const edit = Object.freeze({ generation: (state.edit?.generation ?? 0) + 1, content });
+    return this.#start(edit, conflict.current, conflict, true);
+  }
+
+  #start(
+    edit: DraftEdit,
+    seen: EditorSnapshot,
+    conflict: DraftConflict | null,
+    force: boolean
+  ): Promise<SaveResult> {
+    this.#schedule.clear();
+    this.#due = null;
+    this.#latest = null;
+    // 保存冲突选择时保留旧依据和本机原件。先复核旧工作稿，成功重读后再替换它。
+    const stale = !this.ports.current(seen);
+    if (!conflict && (!stale || (this.#state.kind !== "stopped" && this.#state.dirty)))
+      this.#backup.checkpoint(edit, seen.baseline, force);
+    if (!this.#backup.available()) {
+      this.#fail(new DraftReadMismatchError());
+      return Promise.resolve(null);
+    }
+    const write = draftWrite(seen, edit.content, this.#backup.session, conflict ? "adopt" : "save");
+    const attempt = { edit, seen, write, conflict };
+    const flight = Promise.resolve()
+      .then(() =>
+        stale ? this.#settle(attempt, "conflict", new DraftReadMismatchError()) : this.#perform(attempt)
+      )
+      .catch((error: unknown) => {
+        this.#fail(error);
+        return null;
+      })
+      .finally(() => {
+        if (this.#flight !== flight) return;
+        this.#flight = undefined;
+        if (this.#due) this.#auto();
+      });
+    this.#flight = flight;
+    this.#notify({ kind: "saving", error: null });
+    return flight;
+  }
+
+  #assertSend(attempt: Attempt): void {
+    const state = this.#state;
+    if (
+      !this.#active() ||
+      state.kind !== "saving" ||
+      !this.#backup.available() ||
+      !this.ports.current(attempt.seen)
+    )
+      throw new DraftReadMismatchError();
+    // 令牌预取、CSRF 重新准备以及真实出站之间都可能产生了新输入。尚未发送的旧内容直接作废。
+    if (!attempt.conflict && state.edit !== attempt.edit) throw new Superseded();
+  }
+
+  async #perform(attempt: Attempt): Promise<SaveResult> {
+    try {
+      const receipt = await waitForWriteOperation(
+        (signal, guard) => this.ports.send(attempt.write, signal, guard),
+        this.#stop.signal,
+        () => {
+          this.#assertSend(attempt);
+        }
+      );
+      if (!this.#active()) return null;
+      if (!confirmsDraft(attempt.write, receipt)) throw new Error("草稿保存回执与原请求不符。");
+    } catch (error) {
+      if (!this.#active()) return null;
+      if (error instanceof Superseded) {
+        this.#notify({ kind: "ready" });
+        return null;
+      }
+      const status = error instanceof ApiError ? error.httpStatus : undefined;
+      if (status === 401 || status === 403 || status === 404) {
+        this.#fail(error);
+        return null;
+      }
+      const type =
+        status === 409 || error instanceof DraftReadMismatchError
+          ? "conflict"
+          : status !== undefined && status >= 400 && status < 500 && status !== 408
+            ? "failed"
+            : "unknown";
+      return this.#settle(attempt, type, error);
+    }
+    return this.#settle(attempt, "accepted", null);
+  }
+
+  async #read(traceId: string): Promise<EditorSnapshot> {
+    const read = await withQueryReadTimeout(this.#stop.signal, (signal) =>
+      waitForOperation(this.ports.reread(signal, traceId), signal)
+    );
+    if (!this.#active() || !this.#backup.available()) throw new DraftReadMismatchError();
+    const local = this.#backup.copies ?? {
+      kind: "failure" as const,
+      reason: this.#backup.failure ?? ("storage" as const)
+    };
+    const start = resolveEditorStartup({
+      ...read,
+      local,
+      identity: this.#backup.store.lock.scope,
+      authorised: true,
+      exclusive: true
+    });
+    if (!("snapshot" in start) || !this.ports.current(start.snapshot)) throw new DraftReadMismatchError();
+    return start.snapshot;
+  }
+
+  #freeze(attempt: Attempt): void {
+    this.#schedule.clear();
+    this.#due = null;
+    const state = this.#state;
+    if (state.kind === "stopped" || !state.edit || attempt.conflict) return;
+    if (state.edit !== attempt.edit) this.#backup.checkpoint(state.edit, state.snapshot.baseline);
+    else this.#backup.mark(attempt.edit, null);
+  }
+
+  #conflict(attempt: Attempt, current: EditorSnapshot, error: unknown): void {
+    const state = this.#state;
+    if (state.kind === "stopped") return;
+    const original = attempt.conflict?.original ?? attempt.seen;
+    const work = attempt.conflict
+      ? attempt.conflict.work
+      : state.edit && (state.dirty || this.#backup.copies?.working)
+        ? Object.freeze({ basis: original.baseline, content: state.edit.content })
+        : null;
+    const conflict = Object.freeze({ reason: "competition" as const, original, current, work });
+    this.#uncertain = null;
+    this.#notify({ kind: "conflict", conflict, error });
+  }
+
+  async #settle(attempt: Attempt, result: ResultKind, error: unknown): Promise<SaveResult> {
+    if (result !== "accepted") {
+      this.#freeze(attempt);
+      this.#notify({ kind: "checking", error });
+    }
+    let fresh: EditorSnapshot;
+    try {
+      fresh = await this.#read(attempt.write.traceId);
+    } catch (cause) {
+      if (!this.#active()) return null;
+      if (result === "accepted") this.#freeze(attempt);
+      this.#pause(attempt, result === "failed" ? "failed" : "unknown", error ?? cause, result === "conflict");
+      return null;
+    }
+    if (!this.#active()) return null;
+    if (result === "failed" || result === "unknown") {
+      this.#pause(attempt, result, error);
+      return null;
+    }
+    if (result === "conflict" || !savedExactly(attempt.write, attempt.seen, fresh)) {
+      if (result === "accepted") this.#freeze(attempt);
+      this.#conflict(attempt, fresh, error);
+      return null;
+    }
+    return this.#commit(attempt, fresh);
+  }
+
+  #commit(attempt: Attempt, fresh: EditorSnapshot): SaveResult {
+    const state = this.#state;
+    if (state.kind === "stopped") return null;
+    this.#uncertain = null;
+    if (!attempt.conflict && state.edit !== attempt.edit) {
+      // 在途输入只能保持 pending，绝不能把旧回执套在新正文上。用已确认的基线保全最新一代。
+      if (state.edit) this.#backup.checkpoint(state.edit, fresh.baseline);
+      if (state.kind === "checking") this.#schedule.changed();
+      this.#notify({ kind: "ready", snapshot: fresh, dirty: true, error: null, conflict: null });
+      return null;
+    }
+    const synced = attempt.conflict
+      ? this.#backup.adopted(attempt.edit, attempt.seen.baseline, fresh.baseline)
+      : this.#backup.mark(attempt.edit, fresh.baseline);
+    const snapshot = this.#backup.snapshot(fresh);
+    const saved = Object.freeze({ edit: attempt.edit, snapshot, write: attempt.write, synced });
+    this.#latest = saved;
+    this.#notify({ kind: "ready", dirty: false, edit: attempt.edit, snapshot, conflict: null, error: null });
+    return this.current(saved) ? saved : null;
+  }
+
+  #pause(attempt: Attempt, kind: "unknown" | "failed", error: unknown, mustCompare = false): void {
+    // 409 已明确拒绝。以后哪怕读回同一会话的相同正文，也可能只是更早的请求延迟提交。
+    this.#uncertain = kind === "unknown" ? { attempt, mustCompare } : null;
+    this.#notify({ kind, error });
+  }
+
+  #fail(error: unknown): void {
+    this.#schedule.clear();
+    this.#due = null;
+    this.#notify({ kind: "failed", error });
+  }
+
+  /** 结果未知只接受新读取。没见到本次会话、全文、版本都匹配的结果时，交作者比较，不重试 PATCH。 */
+  async check(): Promise<void> {
+    if (!this.#uncertain || !this.#active() || this.#flight || this.#state.kind !== "unknown") return;
+    const { attempt, mustCompare } = this.#uncertain;
+    this.#notify({ kind: "checking" });
+    try {
+      const fresh = await this.#read(createUuidV7());
+      if (!this.#active()) return;
+      if (!mustCompare && savedExactly(attempt.write, attempt.seen, fresh)) this.#commit(attempt, fresh);
+      else this.#conflict(attempt, fresh, null);
+    } catch (error) {
+      if (this.#active()) this.#pause(attempt, "unknown", error, mustCompare);
+    }
+  }
+
+  #halt(): void {
+    this.#schedule.clear();
+    this.#due = null;
+    this.target?.removeEventListener("beforeunload", this.#beforeUnload);
+    this.#stop.abort();
+  }
+
+  readonly #retire = (): void => {
+    const state = this.#state;
+    if (state.kind === "stopped") return;
+    this.#halt();
+    this.#state = Object.freeze({
+      kind: "stopped",
+      uncertain: state.kind === "saving" || state.kind === "checking" || state.kind === "unknown"
+    });
+    this.#flight = undefined;
+    this.#latest = null;
+    this.#uncertain = null;
+    this.#backup.clear();
+    this.#listeners.clear();
+    this.#backup.lease.signal.removeEventListener("abort", this.#retire);
+  };
+
+  checkpointForAuthTransition(): void | Promise<void> {
+    if (this.#state.kind === "stopped") return;
+    // 认证已在切换中。仅原编辑者最后同步备份一次，禁止等待网络或用新身份补发。
+    this.#halt();
+    try {
+      return this.#exit.checkpointForAuthTransition();
+    } finally {
+      this.#retire();
+    }
+  }
+
+  /** 交接前保全尚未到期的输入。失锁或被动切换时只有对应清理管线可写。 */
+  destroy(): void {
+    const state = this.#state;
+    if (state.kind === "stopped") return;
+    const canFinish = this.#active();
+    this.#halt();
+    try {
+      if (
+        canFinish &&
+        state.dirty &&
+        state.edit &&
+        !state.conflict &&
+        (state.kind === "ready" || state.kind === "saving") &&
+        !this.#backup.protected(state.edit, state.snapshot.baseline)
+      )
+        this.#backup.checkpoint(state.edit, state.snapshot.baseline);
+    } finally {
+      this.#retire();
+      this.#backup.lease.release();
+    }
+  }
+}
