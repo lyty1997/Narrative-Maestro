@@ -33,14 +33,15 @@ export class DraftReadMismatchError extends Error {
 
 export async function readChapterDraft(
   chapterId: string,
-  signal: AbortSignal
+  signal: AbortSignal,
+  traceId?: string
 ): Promise<Readonly<DraftResource>> {
   signal.throwIfAborted();
   // 与章节查询共用取消边界。离页或超时后，即使响应迟到也不再等待和消费。
   const response = await waitForOperation(
     requestJson(readDraftEndpoint, {
       input: { chapter_id: chapterId },
-      context: createQueryOperationContextOwner()(signal)
+      context: createQueryOperationContextOwner()(signal, traceId)
     }),
     signal
   );

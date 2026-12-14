@@ -7062,3 +7062,12 @@ Chrome 使用临时受控页面、模拟 API 与测试编辑槽，在 1440×900 
 [首审](../../tests/web/draft-conflict.test.ts)修正二次竞争、仅接受本机删除、草稿会话改变与同文换代等五项失败。
 [二审](../../tests/web/draft-conflict-panel.test.ts)复现可变依据、空串和失权遮罩前的复制与拖放，补充跨账号独立样本后十三次单项消融均可检出。
 Chrome 145 在 1440px 和 390px 以两设备验证审批后的依据变化、旧选择再冲突和再次明确采用。接受服务端保留云端草稿及 Git 历史。#214 负责整页接入。
+
+### 2026-12-14 | #212 幂等丢弃与工作副本清理
+
+[确认窗口](../../apps/web/src/features/editor/discard-dialog.tsx)展示本页、本机与云端原文。[丢弃操作](../../apps/web/src/features/editor/discard.ts)冻结原键与草稿版本，未知只同键对账，成功后读取失败只重读。
+[持有期核验](../../apps/web/src/features/editor/draft-hold.ts)要求本次无稿读回、原身份和工作稿凭据。只清理工作稿，不修改发布备份。
+[真实请求测试](../../tests/web/discard-api.test.ts)发现草稿 GET 丢失追踪编号，保存和回退同源，九个反例均已修正。
+[首审](../../tests/web/discard.test.ts)修正旧读取可复用、拒绝后误传、在途卸载保全和暂停时旧凭据外借。
+[二审](../../tests/web/discard-dialog.test.ts)修正取消重置截止时间、依据误报、失权残留和矮屏焦点不可见。十五次单项消融均能检出。
+Chrome 145 在 1440px 与 390px 通过真实丢弃、过期、无稿与同键重放，六次请求只追加三条清理事件，接手页新稿及原发布备份不变。整页接入交 #214。

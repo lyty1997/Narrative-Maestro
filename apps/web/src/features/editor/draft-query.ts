@@ -86,7 +86,7 @@ export function createDraftQuery(client: QueryClient, scope: ChapterPartition): 
         );
         const chapter = metadata.git_ref ? detail(true) : metadata;
         if (!chapter || !active()) throw new DraftReadMismatchError();
-        const draft = await readChapterDraft(scope.chapterId, signal);
+        const draft = await readChapterDraft(scope.chapterId, signal, traceId);
         const read = { scope, metadata, chapter, draft };
         signal.throwIfAborted();
         if (

@@ -35,6 +35,7 @@ function setup() {
   const read = vi.fn((): Response | Promise<Response> => writerJson(f.draft));
   const wire: { headers: Headers; body: string }[] = [];
   const calls: string[] = [];
+  const draftTraces: (string | null)[] = [];
   const write = vi.fn((data: string): Response | Promise<Response> =>
     writerJson(
       f.committed({
@@ -50,7 +51,10 @@ function setup() {
     if (url === chapter + "?include_content=false") return writerJson(f.snapshot().metadata);
     if (url === chapter + "?include_content=true") return writerJson(f.snapshot().chapter);
     if (url === chapter + "/draft") {
-      if (init.method === "GET") return read();
+      if (init.method === "GET") {
+        draftTraces.push(new Headers(init.headers).get("x-trace-id"));
+        return read();
+      }
       if (init.method === "PATCH" && typeof init.body === "string") {
         wire.push({ headers: new Headers(init.headers), body: init.body });
         return write(init.body);
@@ -75,7 +79,7 @@ function setup() {
     calls.length = 0;
     return sync;
   }
-  return { owner, client, f, query, wire, calls, read, write, csrf, enter };
+  return { owner, client, f, query, wire, calls, draftTraces, read, write, csrf, enter };
 }
 let t: ReturnType<typeof setup>;
 beforeEach(() => {
@@ -104,6 +108,7 @@ describe("#210 真实请求管线与 QueryClient", () => {
     expect(sent.headers.get("x-csrf-token")).toBe("test-csrf");
     expect(sent.headers.get("idempotency-key")).toBeNull();
     expect(sent.headers.get("x-trace-id")).toBe(result.write.traceId);
+    expect(t.draftTraces.at(-1)).toBe(result.write.traceId);
     expect(JSON.parse(sent.body)).toEqual(result.write.body);
     expect(result.write.body.draft_content_temp).toBe(draft.draft_content_temp ?? official);
     expect(t.calls).toEqual([

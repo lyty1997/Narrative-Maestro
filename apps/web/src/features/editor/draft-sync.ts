@@ -12,6 +12,7 @@ import type { AuthTransitionCheckpointConsumer } from "../auth/cleanup.ts";
 import type { ChapterWriteLease } from "../chapters/write-access.ts";
 import { DraftReadMismatchError } from "../chapters/draft-read.ts";
 import { conflictView } from "./draft-conflict.ts";
+import { DraftHold, type HoldResult } from "./draft-hold.ts";
 import { DraftSchedule } from "./draft-schedule.ts";
 import { checkDraftText } from "./draft-text.ts";
 import { confirmsDraft, draftWrite, type DraftPorts, type DraftWrite } from "./draft-transport.ts";
@@ -55,6 +56,7 @@ type UnloadTarget = Pick<Window, "addEventListener" | "removeEventListener">;
 /** 持锁期与控制器一一对应。收尾后旧回调和旧输入对象均不能交给下一任持有者。 */
 export class DraftSync implements AuthTransitionCheckpointConsumer {
   #state: SyncState;
+  #held: DraftHold | null = null;
   #flight: Promise<SaveResult> | undefined;
   #due: "idle" | "limit" | null = null;
   #latest: SavedDraft | null = null;
@@ -137,7 +139,7 @@ export class DraftSync implements AuthTransitionCheckpointConsumer {
     };
   };
   readonly conflictState = (): ActiveDraftState | null =>
-    this.#active() && this.#state.kind === "conflict" ? this.#state : null;
+    !this.#held && this.#active() && this.#state.kind === "conflict" ? this.#state : null;
 
   #active(): boolean {
     const { store, lease } = this.#backup;
@@ -159,13 +161,17 @@ export class DraftSync implements AuthTransitionCheckpointConsumer {
   #watchUnload(): void {
     this.target?.removeEventListener("beforeunload", this.#beforeUnload);
     const state = this.#state;
-    if (state.kind !== "stopped" && (state.dirty || state.kind !== "ready"))
+    if (state.kind !== "stopped" && (this.#held || state.dirty || state.kind !== "ready"))
       this.target?.addEventListener("beforeunload", this.#beforeUnload);
   }
 
   readonly #beforeUnload = (event: BeforeUnloadEvent): void => {
     const state = this.#state;
     if (!this.#active() || state.kind === "stopped") return;
+    if (this.#held) {
+      event.preventDefault();
+      return;
+    }
     // 浏览器可直接终止页面。这里只同步尝试本机备份，云端仍走同一条单飞链。
     if (state.dirty) {
       if (this.#flight) this.checkpoint();
@@ -176,7 +182,10 @@ export class DraftSync implements AuthTransitionCheckpointConsumer {
 
   #writable(): ActiveDraftState | null {
     const state = this.#state;
-    return this.#active() && (state.kind === "ready" || state.kind === "saving") && !state.conflict
+    return !this.#held &&
+      this.#active() &&
+      (state.kind === "ready" || state.kind === "saving") &&
+      !state.conflict
       ? state
       : null;
   }
@@ -196,6 +205,7 @@ export class DraftSync implements AuthTransitionCheckpointConsumer {
   isProtected(): boolean {
     const state = this.#state;
     if (
+      this.#held ||
       !this.#active() ||
       state.kind !== "ready" ||
       !state.edit ||
@@ -211,6 +221,7 @@ export class DraftSync implements AuthTransitionCheckpointConsumer {
   current(saved: SavedDraft): boolean {
     const state = this.#state;
     return (
+      !this.#held &&
       this.#latest === saved &&
       state.kind === "ready" &&
       state.edit === saved.edit &&
@@ -219,6 +230,46 @@ export class DraftSync implements AuthTransitionCheckpointConsumer {
       this.#backup.available() &&
       this.ports.current(saved.snapshot)
     );
+  }
+
+  /** 同步保留作者眼前这一代，暂停普通输入、定时器及其它显式操作。 */
+  hold(state: ActiveDraftState): DraftHold | null {
+    if (
+      state !== this.#state ||
+      this.#flight ||
+      this.#held ||
+      !this.#active() ||
+      (state.kind !== "ready" && state.kind !== "conflict")
+    )
+      return null;
+    const seen = state.conflict?.current ?? state.snapshot;
+    if (seen.textIssue !== null || !this.ports.current(seen) || !this.#backup.available()) return null;
+    const restore = this.#schedule.pause();
+    const done = (result: HoldResult): void => {
+      if (!hold.active()) return;
+      this.#held = null;
+      if (result.kind === "complete") {
+        this.#retire();
+        this.#backup.lease.release();
+      } else if (result.kind === "failed") this.#fail(result.error);
+      else if (result.kind === "conflict")
+        this.#compare(state.conflict, state.snapshot, result.snapshot, result.error);
+      else {
+        if (result.kind === "resume") restore();
+        this.#notify({});
+      }
+    };
+    const hold: DraftHold = new DraftHold(
+      state,
+      this.#stop.signal,
+      this.#backup,
+      this.ports,
+      () => this.#held === hold && this.#state === state && this.#active(),
+      done
+    );
+    this.#held = hold;
+    this.#watchUnload();
+    return hold;
   }
 
   /** 允许 UI 在主动离开前重试本机备份。成功只说明这一步已完成。 */
@@ -439,16 +490,25 @@ export class DraftSync implements AuthTransitionCheckpointConsumer {
   }
 
   #conflict(attempt: Attempt, current: EditorSnapshot, error: unknown): void {
+    this.#compare(attempt.conflict, attempt.seen, current, error);
+  }
+
+  #compare(
+    previous: DraftConflict | null,
+    seen: EditorSnapshot,
+    current: EditorSnapshot,
+    error: unknown
+  ): void {
     const state = this.#state;
     if (state.kind === "stopped") return;
-    const original = attempt.conflict?.original ?? attempt.seen;
-    const work = attempt.conflict
-      ? attempt.conflict.work
+    const original = previous?.original ?? seen;
+    const work = previous
+      ? previous.work
       : state.edit && (state.dirty || this.#backup.copies?.working)
         ? Object.freeze({ basis: original.baseline, content: state.edit.content })
         : null;
-    const conflict = attempt.conflict
-      ? renewedConflict(attempt.conflict, current)
+    const conflict = previous
+      ? renewedConflict(previous, current)
       : Object.freeze({
           reason: "competition" as const,
           original,
@@ -553,6 +613,7 @@ export class DraftSync implements AuthTransitionCheckpointConsumer {
     this.#flight = undefined;
     this.#latest = null;
     this.#uncertain = null;
+    this.#held = null;
     this.#backup.clear();
     this.#listeners.clear();
     this.#backup.lease.signal.removeEventListener("abort", this.#retire);
@@ -581,7 +642,8 @@ export class DraftSync implements AuthTransitionCheckpointConsumer {
         state.dirty &&
         state.edit &&
         !state.conflict &&
-        (state.kind === "ready" || state.kind === "saving") &&
+        // 显式命令可能先于编辑器卸载并停写。末次备份仍由原持有者按原始依据完成。
+        (state.kind === "ready" || state.kind === "saving" || state.kind === "failed") &&
         !this.#backup.protected(state.edit, state.snapshot.baseline)
       )
         this.#backup.checkpoint(state.edit, state.snapshot.baseline);

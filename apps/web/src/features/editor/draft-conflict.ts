@@ -40,6 +40,15 @@ export function basisLabel(basis: LocalBasis): string {
   );
 }
 
+export function draftOriginNote({ baseline, draft }: EditorSnapshot): string | null {
+  const origin = draftOrigin({ revision: baseline.chapter_revision, git_ref: baseline.base_git_ref }, draft);
+  if (origin === "unknown") return "云端草稿的原始依据未知。";
+  if (origin !== "changed") return null;
+  return draft.draft_base_git_ref === baseline.base_git_ref && baseline.base_git_ref !== null
+    ? "正文未变，章节状态已更新。"
+    : "云端草稿所依据的正式版已变化。";
+}
+
 function valid(snapshot: EditorSnapshot): boolean {
   const { scope, baseline, draft, local, published, localIssue, textIssue } = snapshot;
   if (
@@ -178,18 +187,10 @@ function classify(conflict: DraftConflict): ConflictView | null {
   }
   if (!copies.length) return null;
 
-  const origin = draftOrigin({ revision: baseline.chapter_revision, git_ref: baseline.base_git_ref }, draft);
-  const cloudConflict = origin === "unknown" || origin === "changed";
+  const warning = draftOriginNote(current);
+  const cloudConflict = warning !== null;
   const note =
-    origin === "unknown"
-      ? "云端草稿的原始依据未知。"
-      : origin === "changed"
-        ? draft.draft_base_git_ref === baseline.base_git_ref && baseline.base_git_ref !== null
-          ? "正文未变，章节状态已更新。"
-          : "云端草稿所依据的正式版已变化。"
-        : reason === "competition"
-          ? "版本已更新，请重新比较。"
-          : "本机与服务端的记录不一致。";
+    warning ?? (reason === "competition" ? "版本已更新，请重新比较。" : "本机与服务端的记录不一致。");
   const readOnly =
     current.localIssue === "corrupt"
       ? "本机记录损坏，请先核实原件。"

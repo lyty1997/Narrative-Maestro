@@ -137,7 +137,7 @@ async function readAfterRevert(
 ) {
   const current = (mode: boolean) => readCurrentChapterDetail(client, operation, mode, "command");
   const check = async (chapter: Readonly<ChapterResource>) => {
-    const draft = await readChapterDraft(operation.chapterId, signal);
+    const draft = await readChapterDraft(operation.chapterId, signal, operation.identity.traceId);
     signal.throwIfAborted();
     const content = current(true);
     if (

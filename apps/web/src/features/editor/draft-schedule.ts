@@ -4,13 +4,21 @@
  * 文件摘要：分别约束本地备份的最迟尝试、输入静默和连续编辑的最长同步间隔。
  */
 
+import { operationTimeRemaining } from "../../api/operation-utils.ts";
+
 const IDLE = 5_000;
 const LIMIT = 60_000;
 
+function timer(ms: number, callback: () => void) {
+  const remaining = operationTimeRemaining(ms);
+  const handle = setTimeout(callback, ms);
+  return { handle, remaining };
+}
+
 export class DraftSchedule {
-  #local: ReturnType<typeof setTimeout> | undefined;
-  #idle: ReturnType<typeof setTimeout> | undefined;
-  #limit: ReturnType<typeof setTimeout> | undefined;
+  #local: ReturnType<typeof timer> | undefined;
+  #idle: ReturnType<typeof timer> | undefined;
+  #limit: ReturnType<typeof timer> | undefined;
 
   constructor(
     private readonly backup: () => void,
@@ -18,21 +26,41 @@ export class DraftSchedule {
   ) {}
 
   changed(): void {
-    // 输入只推迟静默保存。第一个未落盘的输入固定本机截止，持续输入不能推迟整批的云端截止。
-    // 同时到期时，静默保存会自行先尝试本地备份并清除多余定时器。在途时仍保留本地截止。
-    clearTimeout(this.#idle);
-    this.#idle = setTimeout(this.save, IDLE, "idle");
-    this.#local ??= setTimeout(() => {
-      this.#local = undefined;
-      this.backup();
-    }, IDLE);
-    this.#limit ??= setTimeout(this.save, LIMIT, "limit");
+    // 输入只推迟静默保存。持续输入不能推迟首笔备份与整批同步的截止时间。
+    clearTimeout(this.#idle?.handle);
+    this.#arm(IDLE, IDLE, LIMIT);
+  }
+
+  #arm(idle: number, local: number | undefined, limit: number): void {
+    // 同时到期先走保存，保存本身先备份并清除其它定时器。
+    this.#idle = timer(idle, () => {
+      this.save("idle");
+    });
+    if (local !== undefined)
+      this.#local ??= timer(local, () => {
+        this.#local = undefined;
+        this.backup();
+      });
+    this.#limit ??= timer(limit, () => {
+      this.save("limit");
+    });
+  }
+
+  pause(): () => void {
+    const idle = this.#idle?.remaining(),
+      local = this.#local?.remaining(),
+      limit = this.#limit?.remaining();
+    this.clear();
+    // 取消不算新输入。不能让反复打开确认窗口拖延原来的截止时间或给恢复稿新建定时器。
+    return () => {
+      if (idle !== undefined && limit !== undefined) this.#arm(idle, local, limit);
+    };
   }
 
   clear(): void {
-    clearTimeout(this.#local);
-    clearTimeout(this.#idle);
-    clearTimeout(this.#limit);
+    clearTimeout(this.#local?.handle);
+    clearTimeout(this.#idle?.handle);
+    clearTimeout(this.#limit?.handle);
     this.#local = this.#idle = this.#limit = undefined;
   }
 }

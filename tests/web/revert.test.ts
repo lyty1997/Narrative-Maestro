@@ -84,10 +84,12 @@ const fixture = () => {
   const web = revertServer(),
     { serve } = web;
   const paths: string[] = [];
+  const draftTraces: (string | null)[] = [];
   const token = vi.fn((): Response | Promise<Response> => writerJson({ csrf_token: "test-revert" }));
   vi.stubGlobal("fetch", async (path: string, init: RequestInit): Promise<Response> => {
     if (path === "/api/auth/csrf") return token();
     paths.push(path);
+    if (path === draft) draftTraces.push(new Headers(init.headers).get("x-trace-id"));
     return serve(path, init);
   });
   const owner = createSessionQueryClientOwner(() => createAppQueryClient("server"));
@@ -147,6 +149,7 @@ const fixture = () => {
     client,
     key,
     paths,
+    draftTraces,
     changes,
     token,
     loss,
@@ -238,6 +241,7 @@ describe("#216 冻结意图与刷新", () => {
       expect(f.release).toHaveBeenCalledTimes(1);
       expect(f.key).toHaveBeenCalledTimes(1);
       expect(f.paths.slice(begin).sort()).toEqual([endpoint, history, info, body, draft].sort());
+      expect(f.draftTraces.at(-1)).toBe(f.posts[0]?.trace);
       expect(f.state.draft).toBe(draftSamples.known);
       expect(f.client.getQueryState(qk.chapters(PROJECT))?.isInvalidated).toBe(true);
       expect(f.client.getQueryState(qk.chapterDraft(CHAPTER))?.isInvalidated).toBe(true);
