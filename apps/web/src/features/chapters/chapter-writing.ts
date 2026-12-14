@@ -4,12 +4,14 @@
  * 文件摘要：在已认证的章节工作台共享短期独占权与只读草稿来源，分离查看和决定资格。
  */
 
-import type { AuthMeResponse, ChapterResource } from "@narrative-maestro/shared";
+import type { AuthMeResponse, ChapterResource, DraftResource } from "@narrative-maestro/shared";
 import type { QueryClient } from "@tanstack/react-query";
 import { getDefaultAuthEpochCoordinator } from "../../api/browser-auth-epoch-platform.ts";
 import { LocalDraftStore } from "../editor/local-drafts.ts";
+import { sameBasis } from "../editor/startup.ts";
 import type { ReviewAccess, ReviewDraft } from "../reviewer/decision-authority.ts";
 import { ChapterLock, chapterPartition, ChapterLockUnavailableError } from "./chapter-lock.ts";
+import { draftOrigin } from "./draft-basis.ts";
 import { DraftReadMismatchError, matchesChapterDraft, readChapterDraft } from "./draft-read.ts";
 import type { ChapterRoute } from "./use-chapter-detail.ts";
 import type { AcquireChapterWrite, ChapterWriteLease } from "./write-access.ts";
@@ -102,7 +104,10 @@ export class ChapterWriting implements ReviewAccess {
     return this.#editor ? this.#editor.borrow() : this.store.lock.acquire(signal);
   };
 
-  async #cloud(chapter: Readonly<ChapterResource>, signal: AbortSignal): Promise<string | null> {
+  async #cloud(
+    chapter: Readonly<ChapterResource>,
+    signal: AbortSignal
+  ): Promise<Readonly<DraftResource> | null> {
     const { lock } = this.store;
     if (
       !lock.canRead() ||
@@ -113,12 +118,12 @@ export class ChapterWriting implements ReviewAccess {
     if (!chapter.has_unpublished_draft) return null;
     const draft = await readChapterDraft(this.client, this.route.chapterId, signal);
     if (!lock.canRead() || !matchesChapterDraft(chapter, draft)) throw new DraftReadMismatchError();
-    return draft.draft_content_temp;
+    return draft;
   }
 
   async preview(chapter: Readonly<ChapterResource>, signal: AbortSignal): Promise<string | null> {
     const editor = this.#editor;
-    const cloud = await this.#cloud(chapter, signal);
+    const cloud = (await this.#cloud(chapter, signal))?.draft_content_temp ?? null;
     signal.throwIfAborted();
     if (editor !== this.#editor) throw new DraftReadMismatchError();
     if (!editor) return cloud;
@@ -135,16 +140,31 @@ export class ChapterWriting implements ReviewAccess {
     const store = this.store;
     if (!store.lock.owns(lease)) return { kind: "unsafe" };
     const editor = this.#editor;
-    const markdown = await this.#cloud(chapter, signal);
+    const draft = await this.#cloud(chapter, signal);
+    const markdown = draft?.draft_content_temp ?? null;
     signal.throwIfAborted();
     if (editor !== this.#editor || !store.lock.owns(lease)) return { kind: "unsafe" };
     if (editor) return editor.work(chapter, markdown);
-    const isCurrent = (): boolean => {
-      if (!store.lock.owns(lease)) return false;
-      const copies = store.read();
-      // 独立审核页没有编辑器的启动裁决与内存备份证明，不能擅自忽略或载入本地工作稿。
-      return copies.kind === "ready" && !copies.working;
-    };
+    // 独立审核只使用刚读取的云端原文。退出编辑留下的已同步副本必须能与它逐项对应。
+    const copies = store.read();
+    if (copies.kind !== "ready") return { kind: "unsafe" };
+    const { working } = copies;
+    if (
+      working &&
+      (!draft ||
+        draftOrigin(chapter, draft) !== "current" ||
+        working.sync_status !== "synced_to_l2" ||
+        !sameBasis(working, {
+          chapter_revision: chapter.revision,
+          base_git_ref: chapter.git_ref,
+          draft_revision: draft.draft_revision
+        }) ||
+        working.draft_session_id !== draft.draft_session_id ||
+        working.content !== markdown)
+    )
+      return { kind: "unsafe" };
+    // 确认及真正发送前核对同一持有期和工作副本代次，同文的后来副本也不能沿用旧授权。
+    const isCurrent = (): boolean => store.verify(lease, copies) === null;
     return isCurrent() ? { kind: "protected", markdown, isCurrent } : { kind: "unsafe" };
   }
 }

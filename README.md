@@ -116,6 +116,12 @@ pnpm check:docs
 
 `pnpm verify` 会依次执行文档、文件内容、格式、类型、lint 和默认测试检查。默认测试不包含真实 PostgreSQL 和 Valkey 专项测试；本地可分别运行 `pnpm test:db`、`pnpm test:valkey`、`pnpm test:migrations` 和 `pnpm test:runtime`。数据库和运行时测试在原有本机服务内创建并回收专属测试资源，不使用原有业务库或共享角色；测试账号需要创建数据库和角色的权限。本机测试会映射迁移副本中的角色名，原始迁移的验证仍由 CI 配置负责。边界和异常清理见[本机统一服务与测试数据边界](docs/cross-cutting/deployment-and-operations.md#本机统一服务与测试数据边界)。
 
+### 单章浏览器验收
+
+本机服务就绪后运行 `pnpm test:e2e:chapters`。需要上面的测试权限、可用的 Gitea 测试管理员、Valkey 和 Chrome。默认使用本机 Chrome，可用 `CHAPTERS_E2E_CHROME` 指定兼容的可执行文件。检查程序自行启动临时 Web 和 API，使用本轮独立的开发账号与模拟模型。它通过 API 准备项目、章节和规则，随后从真实章节列表进入工作台。
+
+在 1440px 和 390px 下分别运行首次生成与通过、小改后原文重送、双页交接并通过正式版保留工作稿。脚本同时核对请求、PostgreSQL 记录和 Gitea 提交。终端打印本轮临时目录，每个场景保留截图与计数 JSON，测试数据随监督进程回收。此项须单独运行，`pnpm verify` 和 `pnpm test:runtime` 不包含它。
+
 ## 文档与反馈
 
 - [本地试用手册](docs/user-guide.md)：从启动到体验创作工作台。

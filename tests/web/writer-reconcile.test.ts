@@ -73,6 +73,39 @@ afterEach(async () => {
 });
 
 describe("#242 Writer 未知结果", () => {
+  it.each(["eof", "refresh"] as const)(
+    "#162 A %s 持续生成时两个完整窗口均停在结果未知，只有显式继续才再观察",
+    async (entry) => {
+      const input = entry === "eof" ? await interrupted() : refresh;
+      // 原生成请求由 interrupted 发出，此处只计对账，不把硬刷新虚构为一次生成。
+      const requests = stub(() => writerJson(streaming));
+      const owner = new WriterReconciler(client, input, noop);
+      try {
+        for (const window of [1, 2]) {
+          const pending = window === 1 ? owner.start() : owner.continue();
+          await advance(299_999);
+          expect(requests).toHaveLength(23 * window);
+          expect(vi.getTimerCount()).toBeGreaterThan(0);
+          await advance(1);
+          await expect(pending).resolves.toMatchObject({ kind: "outcome_unknown" });
+          expect(vi.getTimerCount()).toBe(0);
+          await advance(60_000);
+          expect(requests).toHaveLength(23 * window);
+          expect(
+            requests.every(
+              ({ path, init }) =>
+                path === `/api/v1/chapters/${CHAPTER}?include_content=false` &&
+                init.method === "GET" &&
+                !new Headers(init.headers).has("idempotency-key")
+            )
+          ).toBe(true);
+        }
+      } finally {
+        owner.dispose();
+      }
+    }
+  );
+
   it("先读后写精确到 300 秒，两次窗口同一操作，不重发 streaming", async () => {
     const input = await interrupted();
     const times: number[] = [];

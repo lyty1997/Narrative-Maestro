@@ -271,6 +271,11 @@ async function verifyRace(fixture: Fixture, cleanup: Cleanup, saveFirst: boolean
   });
   if (saveFirst) expect(after.draftUpdatedAt).toBeInstanceOf(Date);
   else expect(after.draftUpdatedAt).toBeNull();
+  // HEAD 可能已经移动，但用户看到的正式正文只取已在 PG 登记的引用。
+  const visible = await service.getChapterWithContent(ctx, chapterId);
+  expect(visible.chapter.gitRef).toBe(after.gitRef);
+  expect(visible.content).toBe(published ? oldContent : original);
+
   const current = {
     chapter_id: chapterId,
     draft_revision: 5,
