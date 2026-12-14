@@ -102,3 +102,51 @@
   outline: 3px solid #1c6a50;
   outline-offset: 2px;
 }
+
+.subject {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.4rem;
+  margin: 1rem 0 0.5rem;
+  font-weight: 600;
+}
+.subject input {
+  min-width: 0;
+  border-radius: 0.5rem;
+  border: 1px solid #7a9485;
+  font: inherit;
+  font-size: 1rem;
+  font-weight: 400;
+  min-height: 2.75rem;
+  padding: 0 0.7rem;
+}
+.choice {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  min-height: 2.75rem;
+}
+.choice input {
+  width: 1.15rem;
+  height: 1.15rem;
+  accent-color: #186344;
+}
+.copy summary {
+  cursor: pointer;
+  color: #23543f;
+}
+.suggestion {
+  color: #23543f;
+  background: #e5f3e9;
+  border-radius: 0.5rem;
+  padding: 0.65rem 0.85rem;
+}
+.actions button.primary {
+  background: #195738;
+  border-color: #195738;
+  color: white;
+}
+.actions button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}

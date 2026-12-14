@@ -14,6 +14,7 @@ import styles from "./editor-dialog.module.css";
 interface EditorDialogProps {
   readonly title: string;
   readonly cancelLabel: string;
+  readonly trigger?: Element | null;
   readonly cancel: () => void;
   readonly active: () => boolean;
   readonly children: React.ReactNode;
@@ -23,6 +24,7 @@ interface EditorDialogProps {
 export function EditorDialog({
   title,
   cancelLabel,
+  trigger,
   cancel,
   active,
   children,
@@ -32,7 +34,7 @@ export function EditorDialog({
   const ref = React.useRef<HTMLDialogElement>(null);
   const back = React.useRef<HTMLButtonElement>(null);
   const heading = React.useId();
-  const original = React.useRef<Element | null>(null);
+  const original = React.useRef<Element | null>(trigger ?? null);
   // 关闭要等调用方撤掉触发按钮的 disabled，才能按原键盘位置继续。
   React.useEffect(() => {
     const dialog = ref.current;

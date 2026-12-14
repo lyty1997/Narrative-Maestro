@@ -117,6 +117,12 @@ export class DraftSync implements AuthTransitionCheckpointConsumer {
       return last;
     });
     backup.lease.signal.addEventListener("abort", this.#retire, { once: true });
+    // 认证清理已在轮换查询前执行末次备份。单独轮换也要立即终止本编辑期，
+    // 否则同键核对会绕开为首次写入准备的缓存版本检查。
+    const unsubscribe = ports.onSessionRetired?.(() => {
+      this.destroy();
+    });
+    if (unsubscribe) this.#stop.signal.addEventListener("abort", unsubscribe, { once: true });
     this.#watchUnload();
   }
 
@@ -216,6 +222,16 @@ export class DraftSync implements AuthTransitionCheckpointConsumer {
     if (state.dirty) return this.#backup.protected(state.edit, state.snapshot.baseline);
     const { draft, published } = state.snapshot;
     return state.edit.content === (draft.draft_content_temp ?? published);
+  }
+
+  /** 确认窗口不暂停正常保存，但必须始终绑定同一份可写输入。 */
+  canPublish(edit: DraftEdit): boolean {
+    const state = this.#writable();
+    return state?.edit === edit && state.snapshot.textIssue === null && state.snapshot.published !== null;
+  }
+
+  get signal(): AbortSignal {
+    return this.#stop.signal;
   }
 
   current(saved: SavedDraft): boolean {

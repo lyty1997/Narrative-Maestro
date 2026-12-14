@@ -7071,3 +7071,11 @@ Chrome 145 在 1440px 和 390px 以两设备验证审批后的依据变化、旧
 [首审](../../tests/web/discard.test.ts)修正旧读取可复用、拒绝后误传、在途卸载保全和暂停时旧凭据外借。
 [二审](../../tests/web/discard-dialog.test.ts)修正取消重置截止时间、依据误报、失权残留和矮屏焦点不可见。十五次单项消融均能检出。
 Chrome 145 在 1440px 与 390px 通过真实丢弃、过期、无稿与同键重放，六次请求只追加三条清理事件，接手页新稿及原发布备份不变。整页接入交 #214。
+
+### 2026-12-14 | #213 作者保存版本与原文重送
+
+[确认弹窗](../../apps/web/src/features/editor/publish-dialog.tsx)沿用 #206 策略，改动建议只影响可选重审。
+[版本保存](../../apps/web/src/features/editor/publish.ts)先经 #210 核实最新正文，再重读规则、冻结请求。未知只重放原操作，已收到成功回执只重读。
+[首审](../../tests/web/publish-api.test.ts)及关联反例共十四项，修复缓存退役与编辑期不同步、新建版本作者失配及[发布和回退](../../apps/web/src/features/versions/refresh-version.ts)接受不可能的审核进度。
+[二审](../../tests/web/publish-dialog.test.ts)实测异步打开会丢失触发按钮，改为读取规则前记录焦点。[持锁期](../../apps/web/src/features/editor/draft-hold.ts)拒绝按推算的版本号标记本机稿。十五次单项消融均被检出。
+Chrome 145 以 1440px 和 390px 实测同文对照、发布换版、切断成功响应、明确同键重送与审核完成后决定。隔离 PG 和 Gitea 核实一次关联请求、零新增重送版本。另测已批准后写入配额不足，保留旧备份并报告降级。正式页面与退出流程交 #214。

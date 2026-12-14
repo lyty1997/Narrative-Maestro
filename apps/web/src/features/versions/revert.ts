@@ -13,11 +13,8 @@ import {
   WriteDispatch
 } from "../../api/operation-utils.ts";
 import { withQueryReadTimeout } from "../../api/query-cache.ts";
-import { qk } from "../../api/query-keys.ts";
-import {
-  isRetiredSessionQueryClient,
-  subscribeSessionQueryClientRetirement
-} from "../../api/session-query-client.ts";
+import { retireVersionWrite } from "./refresh-version.ts";
+import { subscribeSessionQueryClientRetirement } from "../../api/session-query-client.ts";
 import { readFreshChapterDetail, type ChapterRoute } from "../chapters/use-chapter-detail.ts";
 import {
   holdsChapter,
@@ -25,7 +22,7 @@ import {
   type AcquireChapterWrite,
   type ChapterWriteLease
 } from "../chapters/write-access.ts";
-import { refreshChapterAfterWrite, retireChapterWrite } from "../chapters/refresh-after-write.ts";
+import { refreshChapterAfterWrite } from "../chapters/refresh-after-write.ts";
 import { freezeRevert, sendRevert, type RevertOperation } from "./revert-api.ts";
 import {
   checkedTarget,
@@ -128,19 +125,8 @@ export class RevertController {
     if (this.#owner.signal.aborted) return;
     this.#owner.abort();
     this.#release();
-    if (
-      this.#pending &&
-      this.#attempt?.mayHaveWritten !== false &&
-      !isRetiredSessionQueryClient(this.client)
-    ) {
-      retireChapterWrite(this.client, this.#pending);
-      void this.client.invalidateQueries({
-        queryKey: qk.chapterVersions(this.route.chapterId),
-        exact: true,
-        fetchStatus: "idle",
-        refetchType: "none"
-      });
-    }
+    if (this.#pending && this.#attempt?.mayHaveWritten !== false)
+      retireVersionWrite(this.client, this.#pending);
     this.#state = { kind: "idle" };
     this.#pending = undefined;
   }

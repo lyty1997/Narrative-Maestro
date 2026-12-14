@@ -9,7 +9,10 @@ import { QueryObserver, type QueryClient } from "@tanstack/react-query";
 import { waitForOperation } from "../../api/operation-utils.ts";
 import { removeChapterDraft, withQueryReadTimeout } from "../../api/query-cache.ts";
 import { qk } from "../../api/query-keys.ts";
-import { isRetiredSessionQueryClient } from "../../api/session-query-client.ts";
+import {
+  isRetiredSessionQueryClient,
+  subscribeSessionQueryClientRetirement
+} from "../../api/session-query-client.ts";
 import type { ChapterPartition } from "../chapters/chapter-lock.ts";
 import { DraftReadMismatchError, readChapterDraft } from "../chapters/draft-read.ts";
 import { refreshChapterAfterWrite } from "../chapters/refresh-after-write.ts";
@@ -57,6 +60,7 @@ export function createDraftQuery(client: QueryClient, scope: ChapterPartition): 
   const cached = () => client.getQueryData<Readonly<DraftResource>>(key);
 
   return {
+    onSessionRetired: (listener) => subscribeSessionQueryClientRetirement(client, listener),
     send: sendDraft,
     current(expected): boolean {
       if (!active() || !isOwner()) return false;

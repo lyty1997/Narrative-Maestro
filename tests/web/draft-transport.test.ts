@@ -322,3 +322,15 @@ describe("#210 二审 缓存与出站", () => {
     expect(t.client.getQueryData(key)).toBeUndefined();
   });
 });
+
+it("#213 同源检查 缓存退役即停止旧页输入和保存，新会话不接收旧稿", async () => {
+  const sync = await t.enter(d.known);
+  sync.change("待保全");
+  t.owner.rotateSession();
+  expect(sync.change("旧页面继续输入")).toBe(false);
+  await vi.advanceTimersByTimeAsync(61000);
+  expect(t.wire).toHaveLength(0);
+  expect(t.f.copies.working?.content).toBe("待保全");
+  expect(t.owner.getSnapshot().client.getQueryData(key)).toBeUndefined();
+  expect(t.f.lease.signal.aborted).toBe(true);
+});

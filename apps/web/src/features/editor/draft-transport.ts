@@ -35,6 +35,7 @@ export interface DraftWrite {
 }
 
 export interface DraftPorts {
+  readonly onSessionRetired?: (listener: () => void) => () => void;
   readonly current: (expected: EditorSnapshot) => boolean;
   readonly send: (
     write: DraftWrite,

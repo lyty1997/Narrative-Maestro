@@ -8,11 +8,14 @@ import { DraftResourceSchema, type DraftDiscardResponse } from "@narrative-maest
 import { waitForOperation } from "../../api/operation-utils.ts";
 import { withQueryReadTimeout } from "../../api/query-cache.ts";
 import { DraftReadMismatchError } from "../chapters/draft-read.ts";
+import type { LocalBasis } from "./draft-record.ts";
 import { confirmsDiscard } from "./discard-api.ts";
+import type { VersionRead } from "../versions/refresh-version.ts";
+import { verifyPublication, type PublishReceipt, type Publication } from "./publish-refresh.ts";
 import type { DraftPorts } from "./draft-transport.ts";
 import { resolveEditorStartup, type EditorSnapshot } from "./startup.ts";
 import type { SyncBackup } from "./sync-backup.ts";
-import type { ActiveDraftState } from "./sync-state.ts";
+import type { ActiveDraftState, SavedDraft } from "./sync-state.ts";
 
 export type HoldResult =
   | { kind: "resume" | "complete" | "rejected" }
@@ -23,6 +26,7 @@ export type HoldResult =
 export class DraftHold {
   readonly seen: EditorSnapshot;
   #checked: EditorSnapshot | null = null;
+  #publication: { saved: SavedDraft; basis: LocalBasis | null } | undefined;
   constructor(
     state: ActiveDraftState,
     readonly signal: AbortSignal,
@@ -68,6 +72,37 @@ export class DraftHold {
     if (!("snapshot" in start) || !this.current(start.snapshot)) throw new DraftReadMismatchError();
     this.#checked = start.snapshot;
     return start.snapshot;
+  }
+
+  /** 配额或本地存储不可用仍允许在线发布，已知换代和失权不能降级。 */
+  available(): boolean {
+    return this.active() && this.backup.available() && this.active();
+  }
+
+  /** 不凭推算的下一版本清稿。本持有期内核实的发布结果仅适用于送出的这次保存。 */
+  checkPublication(saved: SavedDraft, receipt: PublishReceipt, read: VersionRead): Publication {
+    this.#publication = undefined;
+    if (!this.active() || this.seen.draft !== saved.snapshot.draft) throw new DraftReadMismatchError();
+    const publication = verifyPublication(saved, receipt, read);
+    this.#publication = { saved, basis: publication.basis };
+    return publication;
+  }
+
+  /** 服务器成功与本机备份分开结算。重放不能认领新副本，失败也不回写旧备份。 */
+  published(saved: SavedDraft, basis: LocalBasis | null): boolean {
+    if (!this.active() || this.#publication?.saved !== saved || this.#publication.basis !== basis)
+      return false;
+    this.#publication = undefined;
+    const { synced } = saved;
+    const committed =
+      !!basis &&
+      !!synced &&
+      this.seen.local === synced &&
+      this.exact() &&
+      synced.working?.content === saved.edit.content &&
+      this.backup.store.published(this.backup.lease, synced, basis).kind === "ready";
+    if (this.active()) this.settle({ kind: "complete" });
+    return committed;
   }
 
   resume(): void {

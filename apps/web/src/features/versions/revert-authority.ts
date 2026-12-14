@@ -19,7 +19,7 @@ import {
   type ReviewSubmissionPolicy,
   type ReviewSubmissionFields
 } from "../chapters/review-submission-policy.ts";
-import { readFreshRuleChapter, readCurrentRuleList } from "../rules/use-rule-list.ts";
+import { chapterRuleScope, readFreshRuleChapter, readCurrentRuleList } from "../rules/use-rule-list.ts";
 import { projectVersions, readVersionTarget, type VersionPages } from "./queries.ts";
 import type { VersionPage } from "./api.ts";
 
@@ -35,13 +35,6 @@ export class RevertChangedError extends Error {
   constructor(message = "章节、规则、目标版本或编辑权已变化，请重新选择并确认。") {
     super(message);
   }
-}
-function scope(chapter: Readonly<ChapterResource>) {
-  return {
-    projectId: chapter.project_id.toLowerCase(),
-    volumeId: chapter.volume_id.toLowerCase(),
-    chapterNumber: chapter.chapter_number
-  };
 }
 
 export function revertAllowed(chapter: Readonly<ChapterResource>): boolean {
@@ -104,7 +97,7 @@ export async function prepareRevert(
     chapter.latest_review?.id !== expected.latest_review?.id
   )
     throw new RevertChangedError();
-  const currentRule = await readFreshRuleChapter(client, scope(chapter), signal);
+  const currentRule = await readFreshRuleChapter(client, chapterRuleScope(chapter), signal);
   signal.throwIfAborted();
   if (checkedTarget(client, route, chapter, target) !== target) throw new RevertChangedError();
   const policy = deriveReviewSubmissionPolicy({
@@ -124,7 +117,7 @@ export function revertFields(
 ): ReviewSubmissionFields {
   const { chapter, target, policy } = proposal;
   if (checkedTarget(client, route, chapter, target) !== target) throw new RevertChangedError();
-  const rule = readCurrentRuleList(client, scope(chapter))?.[0];
+  const rule = readCurrentRuleList(client, chapterRuleScope(chapter))?.[0];
   if (!rule) throw new RevertChangedError();
   try {
     return buildReviewSubmissionFields(

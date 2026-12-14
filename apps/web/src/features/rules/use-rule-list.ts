@@ -6,7 +6,7 @@
  * 文件摘要：按完整项目与筛选身份读取 Rule 无限分页，投影权威列表与精确章节选择。
  */
 
-import { UuidSchema, type RuleResource } from "@narrative-maestro/shared";
+import { UuidSchema, type RuleResource, type ChapterResource } from "@narrative-maestro/shared";
 import { type Query, type QueryClient, useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import { useCallback, useMemo } from "react";
 
@@ -110,6 +110,17 @@ export function projectAuthoritativeRules(data: RulePages, scope: Readonly<RuleL
   const chain = new RulePageChain(scope);
   chain.restore(data);
   return Object.freeze(chain.rows);
+}
+
+/** 回退、保存版本与侧栏只按当前章节的整组卷和章号读取规则。 */
+export function chapterRuleScope(
+  chapter: Readonly<ChapterResource>
+): RuleListScope & { chapterNumber: number } {
+  return {
+    projectId: chapter.project_id.toLowerCase(),
+    volumeId: chapter.volume_id.toLowerCase(),
+    chapterNumber: chapter.chapter_number
+  };
 }
 
 function ruleListOptions(client: QueryClient, scope: Readonly<RuleListScope>) {

@@ -221,3 +221,17 @@ describe("#212 序列化丢弃和权威读回", () => {
     expect(t.client.getQueryData(draftKey)).toBeUndefined();
   });
 });
+
+it("#213 同源检查 旧查询已退役时即使锁尚未释放也不能重放丢弃", async () => {
+  const { command, previous } = await t.enter();
+  t.submit.mockRejectedValueOnce(new TypeError());
+  await command.confirm(previous);
+  const uncertain = command.state;
+  if (uncertain.kind !== "unknown") throw new Error("未保持意图");
+  const before = t.f.raw;
+  t.owner.rotateSession();
+  await command.reconcile(uncertain);
+  expect(t.submit).toHaveBeenCalledOnce();
+  expect(t.f.raw).toBe(before);
+  expect(command.state.kind).toBe("stopped");
+});

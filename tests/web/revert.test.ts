@@ -934,3 +934,17 @@ describe("#216 二审交接与可见错误", () => {
     expect(f.release).toHaveBeenCalledOnce();
   });
 });
+
+it("#213 同源检查 回退后的审核高一版但仍为旧报告，不能宣布读回成功", async () => {
+  const f = fixture(),
+    ready = await f.prepare();
+  const revert = f.server.revert;
+  f.server.revert = async (input) => {
+    const result = await revert(input);
+    f.state.chapter = { ...current, revision: 10, git_ref: forward.sha };
+    return result;
+  };
+  await f.controller.confirm(ready, decision, true);
+  expect(f.controller.state.kind).toBe("refresh_failed");
+  expect(f.posts).toHaveLength(1);
+});
