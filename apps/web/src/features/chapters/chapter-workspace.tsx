@@ -8,10 +8,15 @@
 
 import * as React from "react";
 import { AutoReviewPanel } from "../auto-review/auto-review-panel.tsx";
+import { VersionPanel } from "../versions/version-panel.tsx";
 import { WriterPanel } from "../writer/writer-panel.tsx";
 import { ChapterDetail, type ChapterDetailSlots } from "./chapter-detail.tsx";
 
-const slots = { writer: WriterPanel, autoReview: AutoReviewPanel } satisfies ChapterDetailSlots;
+const slots = {
+  writer: WriterPanel,
+  autoReview: AutoReviewPanel,
+  versions: VersionPanel
+} satisfies ChapterDetailSlots;
 
 export function ChapterWorkspace({ chapterId }: Readonly<{ chapterId: string }>): React.ReactElement {
   return <ChapterDetail chapterId={chapterId} slots={slots} />;

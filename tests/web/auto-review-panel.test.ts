@@ -309,7 +309,8 @@ describe("#250 自动刷新与交接", () => {
     await advance(360_000);
     expect(panel()).toHaveTextContent("自动审核失败");
     expect(screen.getByRole("alert")).toHaveTextContent("生成服务暂时不可用");
-    expect(screen.queryByRole("button")).toBeNull();
+    expect(within(panel()).queryByRole("button")).toBeNull();
+    expect(screen.getAllByRole("button")).toEqual([screen.getByRole("button", { name: "查看版本历史" })]);
     expect(document.body.textContent).not.toMatch(/本次刷新未成功|追踪编号|private/u);
     expect(panel()).not.toHaveTextContent(forbidden);
     assertReads(requests, 26);

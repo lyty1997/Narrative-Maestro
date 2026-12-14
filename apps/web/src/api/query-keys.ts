@@ -92,4 +92,5 @@ export type ProjectDetailQueryKey = ReturnType<typeof qk.project>;
 export type OutlineTreeQueryKey = ReturnType<typeof qk.outlineTree>;
 export type RuleListQueryKey = ReturnType<typeof qk.rules>;
 export type ChapterListQueryKey = ReturnType<typeof qk.chapters>;
+export type ChapterVersionListKey = ReturnType<typeof qk.chapterVersions>;
 export type ChapterDetailQueryKey = ReturnType<typeof qk.chapter>;
