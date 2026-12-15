@@ -58,7 +58,16 @@
   opacity: 0.6;
   cursor: default;
 }
-.panel :is(button, a, .body):focus-visible {
+.cost {
+  min-width: 0;
+}
+.cost summary {
+  width: fit-content;
+  color: #42634f;
+  cursor: pointer;
+  font-size: 0.9rem;
+}
+.panel :is(button, a, .body, summary):focus-visible {
   outline: 3px solid #548968;
   outline-offset: 3px;
 }
@@ -81,6 +90,11 @@
   display: grid;
   gap: 0.55rem;
   min-width: 0;
+}
+.manuscript:first-child h3 {
+  font-size: 1.1rem;
+}
+.manuscript:not(:first-child) {
   border-top: 1px solid #e1e9e3;
   padding-top: 1rem;
 }

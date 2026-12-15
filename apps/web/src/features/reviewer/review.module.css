@@ -17,7 +17,7 @@
   line-height: 1.65;
 }
 .panel {
-  gap: 1.3rem;
+  gap: 1rem;
 }
 .panel h2,
 .panel h3,
@@ -66,6 +66,21 @@
   color: #29563e;
   font-weight: 650;
 }
+.tag[data-conclusion="blocked"],
+.tag[data-conclusion="needs_revision"] {
+  background: #fff2dc;
+  color: #85461a;
+}
+.basis {
+  color: #496454;
+  font-size: 0.9rem;
+}
+.basis summary {
+  cursor: pointer;
+}
+.basis .facts {
+  margin-top: 0.6rem;
+}
 .facts {
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr);
@@ -79,6 +94,9 @@
   background: #fff2dc;
   color: #7a401f;
   border-radius: 0.45rem;
+}
+.report {
+  gap: 0.35rem;
 }
 .report details {
   border-top: 1px solid #dae4dc;
@@ -106,6 +124,9 @@
 }
 .report b[data-severity="major"] {
   color: #8a4d05;
+}
+.decision {
+  scroll-margin: 1rem;
 }
 .decision,
 .context {

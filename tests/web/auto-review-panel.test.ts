@@ -366,6 +366,8 @@ describe("#250 自动刷新与交接", () => {
       if (status === "USER_REVIEW") {
         await screen.findByText("权威送审正文");
         expect(screen.getByText("历史报告，审核基线不可验证")).toBeVisible();
+        expect(screen.getByText(current.latest_review?.id ?? "缺少报告")).not.toBeVisible();
+        fireEvent.click(screen.getByText("查看审核依据"));
         expect(screen.getByText(current.latest_review?.id ?? "缺少报告")).toBeVisible();
         expect(screen.getByRole("button", { name: "准备审核决定" })).toBeEnabled();
       } else expect(document.body.textContent).not.toMatch(/审核结论|准备审核决定/u);
@@ -374,9 +376,13 @@ describe("#250 自动刷新与交接", () => {
         requests.filter((r) => !r.path.includes("/rules?") && !r.path.endsWith("=true")),
         3
       );
-      expect(requests.filter((r) => r.path.endsWith("=true")).map((r) => r.path)).toEqual(
-        status === "USER_REVIEW" ? [path.replace("false", "true")] : []
-      );
+      // 审核轮询仍然只读元数据。交接后，审核区或只读正文区恰有一个读取者。
+      const manuscript = await screen.findByRole("region", { name: "当前已保存正文" });
+      expect(manuscript.textContent).toBe("权威送审正文");
+      expect(panel().contains(manuscript)).toBe(false);
+      expect(requests.filter((r) => r.path.endsWith("=true")).map((r) => r.path)).toEqual([
+        path.replace("false", "true")
+      ]);
       expect(requests.every((r) => r.init.method === "GET")).toBe(true);
     }
   );

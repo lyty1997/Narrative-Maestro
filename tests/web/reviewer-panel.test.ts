@@ -49,6 +49,11 @@ const click = (name: string) => {
 };
 const labels = ["确认通过", "修改章节", "阻塞并修复上游"] as const;
 const prepare = "准备审核决定";
+function showBasis(): void {
+  const summary = reviewer().getByText("查看审核依据");
+  expect(summary.closest("details")).not.toHaveAttribute("open");
+  fireEvent.click(summary);
+}
 async function choose(label = prepare) {
   fireEvent.click(await screen.findByRole("button", { name: label }));
   await screen.findByRole("group", { name: "选择本次决定" });
@@ -127,6 +132,8 @@ describe("#247 报告、确认与实际写入分开", () => {
       await pending.promise;
     });
     await screen.findByText("重新读取正文与报告");
+    expect(reviewer().getByText(RULE)).not.toBeVisible();
+    showBasis();
     expect(reviewer().getByText(RULE)).toBeVisible();
     expect(screen.queryByText(prepare)).toBeNull();
     server.content = () => writerJson({ ...reviewed, content_markdown: "" });
@@ -150,14 +157,17 @@ describe("#247 报告、确认与实际写入分开", () => {
     expect([...zone.querySelectorAll("summary")].map((n) => n.textContent)).toEqual([
       "文风 · 2 项",
       "人物行为 · 1 项",
-      "文本一致性 · 1 项"
+      "文本一致性 · 1 项",
+      "查看审核依据"
     ]);
-    for (const node of zone.querySelectorAll("details")) {
-      expect(node.open).toBe(false);
-      const title = node.querySelector("summary");
-      if (!title) throw Error("缺少标题");
-      fireEvent.click(title);
-    }
+    expect(reviewer().getByText(EVENT)).not.toBeVisible();
+    expect(reviewer().getByText("阻断")).toBeVisible();
+    const style = reviewer().getByText("文风 · 2 项");
+    fireEvent.click(style);
+    expect(reviewer().getByText("阻断")).not.toBeVisible();
+    fireEvent.click(style);
+    showBasis();
+    expect(reviewer().getByText(EVENT)).toBeVisible();
     expect(
       reviewer()
         .getAllByRole("listitem")
@@ -198,6 +208,7 @@ describe("#247 报告、确认与实际写入分开", () => {
     expect(button("对比正式版与工作稿")).toHaveFocus();
     await choose();
     expect(button("确认通过")).toHaveFocus();
+    expect(screen.getByText(/整章重新生成/u)).toBeVisible();
     expect(locks.held.size).toBe(1);
     click("确认通过");
     click("对比正式版与工作稿");
@@ -252,7 +263,11 @@ describe("#247 报告、确认与实际写入分开", () => {
         pending.resolve(writerJson(server.current));
         await pending.promise;
       });
-      expect(await screen.findByText(/本次决定已确认/u)).toBeVisible();
+      const decision = await screen.findByText(/本次决定已确认/u);
+      expect(decision).toBeVisible();
+      expect(decision).toHaveTextContent(
+        { APPROVED: "通过正式版", BLOCKED: "暂停本章创作", REVISING: "退回修改" }[status]
+      );
       expect(locks.held.size).toBe(0);
       expect(currentReviewPair(client, route)).toBeNull();
       expect(reviewer().queryByText("文本审核报告")).toBeNull();
@@ -270,6 +285,29 @@ describe("#247 报告、确认与实际写入分开", () => {
 });
 
 describe("#247 历史快照与决定权限", () => {
+  it("退回重生成后新报告不沿用旧决定，即使正文和 Git 引用相同也要重新选择", async () => {
+    const { server, mount, posts } = fixture();
+    const { client } = await mount();
+    await choose();
+    click("修改章节");
+    click("提交决定 · 修改章节");
+    await waitFor(() => {
+      expect(screen.getByText(/你选择了退回修改/u)).toBeVisible();
+      expect(screen.getByText("修订中")).toBeVisible();
+    });
+    server.current = {
+      ...reviewed,
+      revision: 12,
+      latest_review: { ...reportWithBasis, id: TASK, reviewed_chapter_revision: 11 }
+    };
+    await act(async () => {
+      await client.refetchQueries({ queryKey: qk.chapterRoot(CHAPTER), type: "active" });
+    });
+    expect(await screen.findByRole("button", { name: prepare })).toBeEnabled();
+    expect(screen.queryByText(/本次决定已确认/u)).toBeNull();
+    await choose();
+    expect(posts).toHaveLength(1);
+  });
   it.each([false, true])("另一页持锁或本机不支持独占 %s 时只读，显式接手必重读", async (disabled) => {
     const { key, locks, posts, mount } = fixture();
     locks.state.busy = !disabled;
@@ -342,6 +380,7 @@ describe("#247 历史快照与决定权限", () => {
     await reload();
     await choose();
     expect(screen.queryByText(hint)).toBeNull();
+    showBasis();
     expect(reviewer().getByText(TASK)).toBeVisible();
     expect(key).not.toHaveBeenCalled();
     expect(posts).toEqual([]);
@@ -370,6 +409,7 @@ describe("#247 历史快照与决定权限", () => {
     fireEvent.click(stale);
     expect(key).not.toHaveBeenCalled();
     expect(posts).toHaveLength(0);
+    showBasis();
     expect(reviewer().getByText(TASK)).toBeVisible();
   });
   it("草稿读到空串同样明确保留，原锁在切换路由时归还", async () => {
@@ -406,6 +446,7 @@ describe("#247 已发送决定的归属", () => {
     click("修改章节");
     click("提交决定 · 修改章节");
     const retry = await screen.findByRole("button", { name: "继续确认" });
+    showBasis();
     expect(reviewer().getByText(TASK)).toBeVisible();
     const actions = reviewer()
       .getAllByRole("button")
@@ -499,6 +540,7 @@ describe("#247 已发送决定的归属", () => {
     const stale = button("提交决定 · 修改章节");
     fireEvent.click(stale);
     await screen.findByText(/请重新阅读当前报告/u);
+    showBasis();
     expect(reviewer().getByText(TASK)).toBeVisible();
     expect(screen.queryByText("继续确认")).toBeNull();
     expect(reviewer().queryByText(labels[1])).toBeNull();
@@ -517,7 +559,17 @@ describe("#247 已发送决定的归属", () => {
         server.content = () => slow.promise;
         return success(status);
       };
-      const { client, requests } = await mount();
+      const { client, requests, rendered } = await mount();
+      async function checkReader(expected: string) {
+        // 已通过的正式正文由只读区接手。审核区不能残留观察者，离页后两者都必须退出。
+        const bodyQuery = client.getQueryCache().find({ queryKey: qk.chapter(CHAPTER, true), exact: true });
+        const visible = await screen.findByRole("region", { name: "当前已保存正文" });
+        expect(visible.textContent).toBe(expected);
+        expect(reviewer().queryByRole("region", { name: "当前已保存正文" })).toBeNull();
+        expect(bodyQuery?.getObserversCount()).toBe(1);
+        rendered.unmount();
+        expect(bodyQuery?.getObserversCount()).toBe(0);
+      }
       await choose();
       click("确认通过");
       click("提交决定 · 确认通过");
@@ -551,12 +603,8 @@ describe("#247 已发送决定的归属", () => {
         expect(cancelled).toBe(false);
         expect(next).toMatchObject({ content_markdown: "接手后的正文" });
         expect(client.getQueryData(qk.chapter(CHAPTER, true))).toBe(next);
-        expect(
-          client
-            .getQueryCache()
-            .find({ queryKey: qk.chapter(CHAPTER, true), exact: true })
-            ?.getObserversCount()
-        ).toBe(0);
+        await checkReader("接手后的正文");
+        expect(requests.filter((r) => r.path === body)).toHaveLength(4);
         expect(posts).toHaveLength(1);
         return;
       }
@@ -566,12 +614,7 @@ describe("#247 已发送决定的归属", () => {
       });
       expect(wasAborted).toBe(false);
       expect(await screen.findByText(/本次决定已确认/u)).toBeVisible();
-      expect(
-        client
-          .getQueryCache()
-          .find({ queryKey: qk.chapter(CHAPTER, true), exact: true })
-          ?.getObserversCount()
-      ).toBe(0);
+      await checkReader("最终正文");
       expect(client.getQueryData(qk.chapter(CHAPTER, true))).toMatchObject({
         status: "APPROVED",
         content_markdown: "最终正文"

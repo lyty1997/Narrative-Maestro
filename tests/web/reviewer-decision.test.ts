@@ -347,6 +347,46 @@ describe.each(decisions)("#246 %s 的显式授权", (decision) => {
 });
 
 describe("#246 未知、重放与失效", () => {
+  it.each(["成功", "同键重放", "报告过期", "读回失败", "读回中离页"] as const)(
+    "%s 时持有本次编辑权直到核对结束或取消，只归还一次",
+    async (mode) => {
+      const choice = await f.choose();
+      if (mode === "同键重放") {
+        f.respond.mockImplementationOnce(unavailable);
+        await f.controller.confirm(choice);
+        expect(f.release).toHaveBeenCalledOnce();
+        f.release.mockClear();
+      }
+      if (mode === "报告过期") f.respond.mockImplementationOnce(() => failure("review.report_stale"));
+      else f.succeed("APPROVED");
+      const pending = deferred<Response>();
+      f.full.mockReturnValueOnce(pending.promise);
+      const run =
+        mode === "同键重放"
+          ? f.controller.continue(f.state("outcome_unknown"))
+          : f.controller.confirm(choice);
+      await vi.advanceTimersByTimeAsync(0);
+      const duringRead = [f.controller.state.kind, f.release.mock.calls.length];
+      if (mode === "读回中离页") f.controller.dispose();
+      pending.resolve(
+        mode === "读回失败"
+          ? unavailable()
+          : writerJson({ ...f.server.current, content_markdown: f.server.text })
+      );
+      await run;
+      expect(duringRead).toEqual(["refreshing", 0]);
+      expect(f.release).toHaveBeenCalledOnce();
+      const expected = {
+        成功: "succeeded",
+        同键重放: "succeeded",
+        报告过期: "changed",
+        读回失败: "refresh_failed",
+        读回中离页: "idle"
+      };
+      expect(f.controller.state.kind).toBe(expected[mode]);
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  );
   it.each(["断线", "处理中", "503", "超时", "失锁", "坏响应"] as const)(
     "%s 即使读到预期终态也须原身份显式对账",
     async (reason) => {

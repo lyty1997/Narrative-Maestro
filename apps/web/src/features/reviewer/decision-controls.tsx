@@ -8,6 +8,7 @@
 
 import type { ReviewDecision } from "@narrative-maestro/shared";
 import * as React from "react";
+import { scrollToPanel } from "../../ui/use-form-focus.ts";
 import type { DecisionControls } from "./use-reviewer.ts";
 import styles from "./review.module.css";
 
@@ -16,9 +17,9 @@ const choices = { APPROVED: "确认通过", REVISING: "修改章节", BLOCKED: "
   string
 >;
 const consequences = {
-  APPROVED: "只通过正式版 A。",
+  APPROVED: "只通过上方的正式正文。",
   REVISING: "章节将退回修改，下一步由作者发起重新生成。",
-  BLOCKED: "章节将暂停，待上游问题修复。"
+  BLOCKED: "本章将暂停，暂不能编辑或重新生成。修改大纲或本章安排后，本章也不会自动恢复。"
 } satisfies Record<ReviewDecision, string>;
 
 export function DecisionArea({
@@ -27,13 +28,21 @@ export function DecisionArea({
   const { action, state, message } = controls;
   const section = React.useRef<HTMLElement>(null);
   const restore = React.useRef(false);
+  const selected = action.kind === "choose" ? action.selected : null;
+  React.useLayoutEffect(() => {
+    const container = section.current;
+    if (!selected || !container?.contains(container.ownerDocument.activeElement)) return;
+    scrollToPanel(container, "nearest");
+  }, [selected]);
   React.useLayoutEffect(() => {
     if (!restore.current || action.kind === "none" || !section.current) return;
     restore.current = false;
     const doc = section.current.ownerDocument;
     // 异步核对时作者可能已经移开焦点，此时不把焦点抢回。
-    if (doc.activeElement === doc.body || doc.activeElement === section.current)
+    if (doc.activeElement === doc.body || doc.activeElement === section.current) {
       section.current.querySelector("button")?.focus();
+      scrollToPanel(section.current, "nearest");
+    }
   }, [action.kind]);
   if (!message && action.kind === "none") return null;
   const alert =
@@ -47,7 +56,9 @@ export function DecisionArea({
       {message ? <p role={alert ? "alert" : "status"}>{message}</p> : null}
       {action.kind === "none" ? null : action.kind === "choose" ? (
         <>
-          <p>请选择本次决定。审核建议仅供参考。</p>
+          <p>
+            审核建议仅供参考。选「修改章节」会退回本章，下一步是整章重新生成。想亲手改字，请取消决定后到下方编辑正文。
+          </p>
           <div className={styles["actions"]} role="group" aria-label="选择本次决定">
             {action.decisions.map((value) => (
               <button

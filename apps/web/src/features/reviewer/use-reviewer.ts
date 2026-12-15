@@ -67,7 +67,7 @@ export function useReviewSession(
   return { bound: bound?.access === access ? bound : null, report, route };
 }
 
-function notice(state: DecisionState): string | null {
+function notice(state: DecisionState, chapter: ChapterDetailSlotProps["chapter"]): string | null {
   switch (state.kind) {
     case "idle":
     case "ready":
@@ -96,18 +96,34 @@ function notice(state: DecisionState): string | null {
     case "refresh_failed":
       return "最新章节读取失败。请重新读取，无需再次提交决定。";
     case "succeeded":
-      return "本次决定已确认，请以当前章节状态为准。";
+      // 旧确认只证明原操作成功。同文重新送审也会换报告，不能把决定贴到新的审核上。
+      if (
+        chapter.latest_review?.id.toLowerCase() !== state.operation.reportId ||
+        chapter.status === "USER_REVIEW"
+      )
+        return null;
+      if (
+        chapter.revision !== state.operation.revision + 1 ||
+        chapter.git_ref !== state.operation.gitRef ||
+        chapter.status !== state.operation.body.decision
+      )
+        return "本次决定已确认。章节已继续更新，请查看当前状态。";
+      return {
+        APPROVED: "本次决定已确认。你选择了通过正式版。",
+        REVISING: "本次决定已确认。你选择了退回修改。",
+        BLOCKED: "本次决定已确认。你选择了暂停本章创作。"
+      }[state.operation.body.decision];
   }
 }
 
 export function bindDecisions(
   bound: BoundController | null,
   pair: ReviewPair | null,
-  interactive: boolean
+  slot: ChapterDetailSlotProps
 ): DecisionControls {
   const state = bound?.state ?? { kind: "idle" };
-  const action = bound && interactive ? bindAction(bound, pair) : { kind: "none" as const };
-  return { state, action, message: notice(state) };
+  const action = bound && slot.interactive ? bindAction(bound, pair) : { kind: "none" as const };
+  return { state, action, message: notice(state, slot.chapter) };
 }
 
 function bindAction(bound: BoundController, pair: ReviewPair | null): DecisionControls["action"] {
@@ -188,7 +204,7 @@ export function useReviewReading(
   const pair = read?.metadata === chapter && read.content === query.chapter ? read : null;
   const current = !!pair;
   const pending = query.isPending || !interactive;
-  const controls = bindDecisions(bound, pair, interactive);
+  const controls = bindDecisions(bound, pair, slot);
   const managed =
     controls.action.kind === "refresh" ||
     controls.action.kind === "continue" ||

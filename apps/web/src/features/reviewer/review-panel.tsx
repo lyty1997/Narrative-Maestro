@@ -29,7 +29,7 @@ const conclusion = { pass: "建议通过", needs_revision: "建议修改", block
   string
 >;
 
-function Report({ report }: Pick<ReviewReading, "report">): React.ReactElement {
+function Report({ report, gitRef }: Pick<ReviewReading, "report" | "gitRef">): React.ReactElement {
   if (report.kind === "unavailable")
     return report.reason === "version_changed" ? (
       <p className={styles["warning"]} role="status">
@@ -44,35 +44,13 @@ function Report({ report }: Pick<ReviewReading, "report">): React.ReactElement {
     <div className={styles["report"]}>
       <header className={styles["heading"]}>
         <h3>文本审核报告</h3>
-        <p className={styles["tag"]}>审核结论 · {conclusion[report.conclusion]}</p>
+        <p className={styles["tag"]} data-conclusion={report.conclusion}>
+          审核结论 · {conclusion[report.conclusion]}
+        </p>
       </header>
-      <dl className={styles["facts"]}>
-        <dt>报告 ID</dt>
-        <dd>{report.reportId}</dd>
-        <dt>审核章节版本</dt>
-        <dd>{report.reviewedRevision}</dd>
-        <dt>审核正文</dt>
-        <dd>
-          <code>{report.reviewedGitRef}</code>
-        </dd>
-        {report.basis.kind === "legacy" ? null : (
-          <>
-            <dt>审核规则 ID</dt>
-            <dd>{report.basis.ruleId}</dd>
-            <dt>规则版本</dt>
-            <dd>{report.basis.revision}</dd>
-            <dt>创作意图 ID</dt>
-            <dd>
-              {report.basis.intentIds.length === 0
-                ? "无"
-                : report.basis.intentIds.map((id) => <div key={id}>{id}</div>)}
-            </dd>
-          </>
-        )}
-      </dl>
       {report.basis.kind === "legacy" ? <p className={styles["warning"]}>{report.basis.message}</p> : null}
       {report.groups.map((group) => (
-        <details key={group.dimension}>
+        <details key={group.dimension} open={group.issues.length > 0}>
           <summary>
             {dimensions[group.dimension]} · {group.issues.length} 项
           </summary>
@@ -89,6 +67,38 @@ function Report({ report }: Pick<ReviewReading, "report">): React.ReactElement {
           )}
         </details>
       ))}
+      <details className={styles["basis"]}>
+        <summary>查看审核依据</summary>
+        {gitRef ? (
+          <p>
+            正式版 A · <code>{gitRef}</code>
+          </p>
+        ) : null}
+        <dl className={styles["facts"]}>
+          <dt>报告 ID</dt>
+          <dd>{report.reportId}</dd>
+          <dt>审核章节版本</dt>
+          <dd>{report.reviewedRevision}</dd>
+          <dt>审核正文</dt>
+          <dd>
+            <code>{report.reviewedGitRef}</code>
+          </dd>
+          {report.basis.kind === "legacy" ? null : (
+            <>
+              <dt>审核规则 ID</dt>
+              <dd>{report.basis.ruleId}</dd>
+              <dt>规则版本</dt>
+              <dd>{report.basis.revision}</dd>
+              <dt>创作意图 ID</dt>
+              <dd>
+                {report.basis.intentIds.length === 0
+                  ? "无"
+                  : report.basis.intentIds.map((id) => <div key={id}>{id}</div>)}
+              </dd>
+            </>
+          )}
+        </dl>
+      </details>
     </div>
   );
 }
@@ -106,10 +116,11 @@ export function ReviewPanel({
       </header>
       <div className={styles["manuscript"]}>
         <h3>当前已保存正文</h3>
-        {gitRef ? (
-          <p className={styles["meta"]}>
-            正式版 A · <code>{gitRef}</code>
-          </p>
+        {report.kind === "unavailable" && gitRef ? (
+          <details className={styles["basis"]}>
+            <summary>查看正式版编号</summary>
+            <code>{gitRef}</code>
+          </details>
         ) : null}
         {markdown !== null ? (
           <div tabIndex={0} role="region" aria-label="当前已保存正文" className={styles["text"]}>
@@ -125,7 +136,11 @@ export function ReviewPanel({
           </p>
         ) : null}
       </div>
-      <Report report={report} key={report.kind === "visible" ? report.reportId : report.reason} />
+      <Report
+        report={report}
+        gitRef={gitRef}
+        key={report.kind === "visible" ? report.reportId : report.reason}
+      />
       {retry ? (
         <button type="button" onClick={retry}>
           重新读取正文与报告

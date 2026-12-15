@@ -145,6 +145,6 @@ export function ReviewerSlot(slot: ChapterDetailSlotProps): React.ReactElement |
   const access = useChapterWriting();
   const session = useReviewSession(slot, access);
   if (session.report.kind === "hidden")
-    return <DecisionArea controls={bindDecisions(session.bound, null, slot.interactive)} />;
+    return <DecisionArea controls={bindDecisions(session.bound, null, slot)} />;
   return <CurrentReview slot={slot} session={{ ...session, report: session.report }} />;
 }

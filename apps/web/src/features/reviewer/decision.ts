@@ -315,6 +315,21 @@ export class ReviewDecisionController {
   }
 
   async #send(operation: DecisionOperation, lease: ChapterWriteLease, first?: Authority): Promise<void> {
+    try {
+      const result = await this.#submit(operation, lease, first);
+      if (result) await this.#refresh(result);
+    } finally {
+      // 归还借用会恢复草稿倒计时。首发和同键重放都须等写后核对结束，避免自动保存取消详情读取。
+      if (first) this.#release();
+      else lease.release();
+    }
+  }
+
+  async #submit(
+    operation: DecisionOperation,
+    lease: ChapterWriteLease,
+    first?: Authority
+  ): Promise<KnownResult | undefined> {
     const report = captureChapterFailure(this.client, this.route.chapterId);
     const dispatch = new WriteDispatch();
     const check = (): void => {
@@ -323,7 +338,6 @@ export class ReviewDecisionController {
     };
     this.#sending = { dispatch, operation };
     this.#show({ kind: "sending", operation });
-    let result: KnownResult;
     try {
       await waitForWriteOperation(
         (signal, guard) => sendDecision(operation, signal, guard),
@@ -332,7 +346,7 @@ export class ReviewDecisionController {
         dispatch
       );
       this.#unresolved = operation;
-      result = { operation, outcome: "confirmed" };
+      return { operation, outcome: "confirmed" };
     } catch (error) {
       if (this.#owner.signal.aborted) return;
       report(error);
@@ -356,13 +370,10 @@ export class ReviewDecisionController {
         this.#show({ kind: "outcome_unknown", operation, error, readError });
         return;
       }
-      result = { operation, outcome: "stale", error };
+      return { operation, outcome: "stale", error };
     } finally {
       this.#sending = undefined;
-      if (first) this.#release();
-      else lease.release();
     }
-    await this.#refresh(result);
   }
 
   async retryRefresh(previous: RefreshFailure): Promise<void> {

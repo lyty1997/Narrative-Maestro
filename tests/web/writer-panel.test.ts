@@ -12,6 +12,8 @@ import { describe, expect, it, vi } from "vitest";
 import type { ChapterResource, WriterSseChunk } from "@narrative-maestro/shared";
 
 import { qk } from "../../apps/web/src/api/query-keys.ts";
+import { readWriterChapter } from "../../apps/web/src/features/writer/flow.ts";
+import { delayedRead } from "../helpers/browser-chapter-locks.ts";
 import { mountChapterWorkspace, pageReply, setupChapterBrowser } from "../helpers/chapter-workspace.ts";
 import {
   CHAPTER,
@@ -36,12 +38,14 @@ import {
   writerSuccess
 } from "../helpers/writer-stream.ts";
 
-vi.mock("../../apps/web/src/features/auth/provider.tsx", () => ({
-  useAuthSession: () => ({
+vi.mock("../../apps/web/src/features/auth/provider.tsx", () => {
+  // 同一会话的重新渲染必须保持身份，否则撤权通知本身就会创建另一套工作台。
+  const auth = {
     registerMemoryConsumer: () => () => undefined,
     state: { kind: "authenticated", session: { user: { timezone: "Asia/Shanghai" } } }
-  })
-}));
+  };
+  return { useAuthSession: () => auth };
+});
 setupChapterBrowser();
 
 const paused = writerChapter({ status: "DRAFTING", draft_substate: "paused", revision: 4, git_ref: SHA });
@@ -81,7 +85,7 @@ describe("#244 真实章节路由挂载 Writer 面板", () => {
     const server = respond(chapter, () => writerFailure("chapter.streaming_locked", 423));
     const { requests } = await mountChapterWorkspace(server.serve);
     const button = await screen.findByRole("button", { name: label });
-    expect(screen.getByText(/本章规则第 7 版/u)).toBeVisible();
+    expect(screen.getByText(/本章安排第 7 版/u)).toBeVisible();
     expect(requests.filter((r) => r.init.method === "POST")).toHaveLength(0);
     const rule = requests.find((r) => rulesRequest(r.path));
     expect(rule?.path).toContain("chapter_number=4");
@@ -130,6 +134,181 @@ describe("#244 真实章节路由挂载 Writer 面板", () => {
     }
   });
 
+  it.each(["APPROVED", "BLOCKED", "REVISING"] as const)(
+    "直接打开 %s 仍能读到当前正式版，不依赖本页生成记录或编辑资格",
+    async (status) => {
+      const chapter = writerReviewed({ status, revision: 7, has_unpublished_draft: true });
+      const server = respond(
+        chapter,
+        () => {
+          throw new Error("不应生成");
+        },
+        "重开后读到的正式版。𠮷"
+      );
+      const { requests } = await mountChapterWorkspace(server.serve);
+      const body = await screen.findByRole("region", { name: "当前已保存正文" });
+      expect(body.textContent).toBe("重开后读到的正式版。𠮷");
+      if (status === "BLOCKED") {
+        expect(screen.getByText(/不会自动恢复本章/u)).toBeVisible();
+        expect(screen.getByRole("link", { name: "查看大纲" })).toHaveAttribute(
+          "href",
+          `/projects/${PROJECT}/outline`
+        );
+        expect(screen.getByRole("link", { name: "查看本章安排" })).toHaveAttribute(
+          "href",
+          `/projects/${PROJECT}/rules`
+        );
+      } else expect(screen.queryByRole("complementary", { name: "本章已暂停" })).toBeNull();
+      expect(screen.queryByText(/本次生成已保存|生成预览|准备审核决定/u)).toBeNull();
+      expect(requests.filter((r) => r.path.endsWith("=true"))).toHaveLength(1);
+      expect(requests.some((r) => r.path.endsWith("/draft") || r.init.method !== "GET")).toBe(false);
+    }
+  );
+
+  it.each([
+    [writerReviewed({ status: "REVISING", revision: 7 }), "按当前 Rule 重新生成"],
+    [paused, "重新生成"]
+  ] as const)("旧正文不可用时仍可点击「$1」按当前章节与规则生成", async (chapter, label) => {
+    const { requests } = await mountChapterWorkspace((path, init) => {
+      if (rulesRequest(path)) return pageReply([writerRule()]);
+      if (path.endsWith("=true")) return writerFailure("gitea.unavailable", 503);
+      if (init.method === "POST") return writerFailure("chapter.streaming_locked", 423);
+      return writerJson(chapter);
+    });
+    expect(await screen.findByRole("button", { name: "重新读取正文" })).toBeEnabled();
+    const retry = await screen.findByRole("button", { name: label });
+    expect(retry).toBeEnabled();
+    expect(requests.every((r) => r.init.method === "GET")).toBe(true);
+    fireEvent.click(retry);
+    await screen.findByText(/章节正在生成中/u);
+    const posts = requests.filter((r) => r.init.method === "POST");
+    expect(posts).toHaveLength(1);
+    expect(posts[0]?.init.body).toBe(
+      JSON.stringify({
+        chapter_revision: chapter.revision,
+        rule_id: RULE,
+        rule_revision: 7,
+        model_override: null
+      })
+    );
+  });
+
+  it("本页生成取消后，旧正文仍在读取或不可用都不阻塞新任务", async () => {
+    const body = delayedRead<Response>();
+    let sent = 0;
+    const { requests } = await mountChapterWorkspace((path, init) => {
+      if (rulesRequest(path)) return pageReply([writerRule()]);
+      if (init.method === "POST")
+        return ++sent === 1
+          ? writerStream(...writerLive(fromRequest(init), "cancelled"))
+          : writerFailure("chapter.streaming_locked", 423);
+      if (path.endsWith("=true")) return body.promise;
+      return writerJson(sent ? paused : writerChapter());
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "生成章节" }));
+    try {
+      expect(await screen.findByRole("button", { name: "重新生成" })).toBeEnabled();
+      expect(screen.getByText(/正在读取已保存正文/u)).toBeVisible();
+      expect(sent).toBe(1);
+    } finally {
+      body.resolve(writerFailure("gitea.unavailable", 503));
+    }
+    await screen.findByRole("button", { name: "重新读取正文" });
+    fireEvent.click(screen.getByRole("button", { name: "重新生成" }));
+    await screen.findByText(/章节正在生成中/u);
+    const posts = requests.filter((r) => r.init.method === "POST");
+    expect(posts).toHaveLength(2);
+    const keys = posts.map((r) => new Headers(r.init.headers).get("idempotency-key"));
+    expect(keys).not.toContain(null);
+    expect(keys[0]).not.toBe(keys[1]);
+    expect(posts[1]?.init.body).toBe(
+      JSON.stringify({
+        chapter_revision: paused.revision,
+        rule_id: RULE,
+        rule_revision: 7,
+        model_override: null
+      })
+    );
+  });
+
+  it.each([writerReviewed({ status: "APPROVED", revision: 7 }), paused])(
+    "$status 正式版引用不匹配时不展示正文或生成入口，显式重读后再显示",
+    async (chapter) => {
+      let outdated = true;
+      const { requests } = await mountChapterWorkspace((path) =>
+        rulesRequest(path)
+          ? pageReply([writerRule()])
+          : writerJson(
+              path.endsWith("=true")
+                ? {
+                    ...chapter,
+                    git_ref: outdated ? "b".repeat(40) : SHA,
+                    content_markdown: outdated ? "另一份正文" : ""
+                  }
+                : chapter
+            )
+      );
+      const retry = await screen.findByRole("button", { name: "重新读取正文" });
+      expect(document.body.textContent).not.toContain("另一份正文");
+      expect(screen.queryByRole("button", { name: "重新生成" })).toBeNull();
+      outdated = false;
+      fireEvent.click(retry);
+      await screen.findByText("正式正文为空。");
+      if (chapter.status === "DRAFTING")
+        expect(await screen.findByRole("button", { name: "重新生成" })).toBeEnabled();
+      expect(requests.filter((r) => r.path.endsWith("=true"))).toHaveLength(2);
+      expect(requests.every((r) => r.init.method === "GET")).toBe(true);
+    }
+  );
+
+  it("旧正文先证明元数据已过期，再暂时读不到时仍须先核实版本", async () => {
+    const newer = { ...paused, revision: paused.revision + 1 };
+    let metadata = paused;
+    let unavailable = false;
+    const { client, requests } = await mountChapterWorkspace((path) => {
+      if (rulesRequest(path)) return pageReply([writerRule()]);
+      if (!path.endsWith("=true")) return writerJson(metadata);
+      return unavailable
+        ? writerFailure("gitea.unavailable", 503)
+        : writerJson({ ...newer, content_markdown: "新版本" });
+    });
+    await screen.findByText(/章节版本已变化/u);
+    unavailable = true;
+    await act(async () => {
+      await client.refetchQueries({ queryKey: qk.chapter(CHAPTER, true), exact: true });
+    });
+    await screen.findByText(/版本存储服务暂时不可用/u);
+    expect(readWriterChapter(client, { projectId: PROJECT, chapterId: CHAPTER })).toBeUndefined();
+    expect(screen.queryByRole("button", { name: "重新生成" })).toBeNull();
+    unavailable = false;
+    metadata = newer;
+    fireEvent.click(screen.getByRole("button", { name: "重新读取正文" }));
+    expect(await screen.findByText("新版本")).toBeVisible();
+    expect(await screen.findByRole("button", { name: "重新生成" })).toBeEnabled();
+    expect(requests.every((r) => r.init.method === "GET")).toBe(true);
+  });
+
+  it("重开后只读正式版，正文权限撤销时同时移除旧文字和编辑入口", async () => {
+    const chapter = writerReviewed({ status: "APPROVED", revision: 7 });
+    let allowed = true;
+    const { client, requests } = await mountChapterWorkspace((path) => {
+      if (!path.endsWith("=true")) return writerJson(chapter);
+      return allowed
+        ? writerJson({ ...chapter, content_markdown: "不能在撤权后留下" })
+        : writerFailure("chapter.not_found", 404);
+    });
+    await screen.findByText("不能在撤权后留下");
+    expect(screen.getByRole("button", { name: "编辑章节正文" })).toBeEnabled();
+    allowed = false;
+    await act(async () => {
+      await client.refetchQueries({ queryKey: qk.chapter(CHAPTER, true), exact: true });
+    });
+    await screen.findByText("无法继续核实章节访问权限");
+    expect(document.body.textContent).not.toContain("不能在撤权后留下");
+    expect(screen.queryByRole("button", { name: "编辑章节正文" })).toBeNull();
+    expect(requests.every((r) => r.init.method === "GET")).toBe(true);
+  });
+
   it.each(["missing", "empty", "wrong", "unauthorized", "invalid"] as const)(
     "规则或章节 %s 时不发起生成",
     async (mode) => {
@@ -143,8 +322,13 @@ describe("#244 真实章节路由挂载 Writer 面板", () => {
             : [writerRule(mode === "empty" ? { detailed_outline: " " } : { volume_id: OTHER })]
         );
       });
-      if (mode === "missing" || mode === "empty") await screen.findByText(/请先/u);
-      else if (mode === "invalid") await screen.findByText("章节读取失败");
+      if (mode === "missing" || mode === "empty") {
+        expect(await screen.findByText(/请先.*第 4 章.*写什么/u)).toBeVisible();
+        expect(screen.getByRole("link", { name: "前往创作规则" })).toHaveAttribute(
+          "href",
+          `/projects/${PROJECT}/rules`
+        );
+      } else if (mode === "invalid") await screen.findByText("章节读取失败");
       else await screen.findByRole("alert");
       expect(screen.queryByRole("button", { name: /生成/u })).toBeNull();
       expect(requests.every((r) => r.init.method === "GET")).toBe(true);
@@ -188,7 +372,9 @@ describe("#244 真实章节路由挂载 Writer 面板", () => {
       expect(document.body.textContent).not.toMatch(/仅用于阶段判断|风险词/u);
       expect(JSON.stringify(log.mock.calls)).not.toContain("仅用于阶段判断");
       if (mode === "success") {
-        expect(screen.getByText(/输入 100 \/ 输出 50/u)).toBeVisible();
+        expect(screen.getByText(/输入 100 \/ 输出 50/u)).not.toBeVisible();
+        fireEvent.click(screen.getByText("查看生成用量"));
+        expect(screen.getByText(/输入 100 /u)).toBeVisible();
         expect(screen.getByText(/本次生成已保存/u)).toBeVisible();
       } else {
         expect(await screen.findByRole("button", { name: "重新生成" })).toBeEnabled();
@@ -239,7 +425,8 @@ describe("#244 真实章节路由挂载 Writer 面板", () => {
     );
     const { requests } = await mountChapterWorkspace(server.serve);
     expect(await screen.findByRole("button", { name: "重新生成" })).toBeEnabled();
-    expect(screen.queryByText("正式章节内容") !== null).toBe(gitRef !== null);
+    if (gitRef) expect(await screen.findByText("正式章节内容")).toBeVisible();
+    else expect(screen.queryByText("正式章节内容")).toBeNull();
     expect(screen.queryByText(/生成预览|本次生成已保存/u)).toBeNull();
     expect(requests.filter((r) => r.path.endsWith("=true"))).toHaveLength(gitRef ? 1 : 0);
     expect(requests.every((r) => r.init.method === "GET")).toBe(true);
@@ -258,7 +445,7 @@ describe("#244 真实章节路由挂载 Writer 面板", () => {
     expect(screen.queryByRole("button", { name: /停止接收|生成/u })).toBeNull();
     server.set(paused);
     await screen.findByRole("button", { name: "重新生成" }, { timeout: 2500 });
-    expect(screen.getByText("正式章节内容")).toBeVisible();
+    expect(await screen.findByText("正式章节内容")).toBeVisible();
     expect(requests.some((r) => r.init.method === "POST")).toBe(false);
   });
 

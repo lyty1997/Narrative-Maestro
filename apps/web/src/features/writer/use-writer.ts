@@ -11,6 +11,7 @@ import { qk } from "../../api/query-keys.ts";
 import type { ChapterDetailSlotProps } from "../chapters/chapter-detail.tsx";
 import {
   ChapterReadBehindError,
+  hasConflictingChapterBody,
   readCurrentChapterDetail,
   useChapterDetail
 } from "../chapters/use-chapter-detail.ts";
@@ -25,17 +26,18 @@ export function useWriterBody({
 }: ChapterDetailSlotProps): Pick<
   ReturnType<typeof useChapterDetail>,
   "isPending" | "error" | "publishedVersion"
-> & { readonly retry: () => void; readonly ahead: boolean } {
+> & { readonly retry: () => void; readonly conflict: boolean } {
   const client = useQueryClient();
   const chapterId = chapter.id.toLowerCase();
   const current = useChapterDetail(projectId, chapterId, true);
+  const conflict = hasConflictingChapterBody(client, chapter);
   return {
     ...current,
-    ahead: current.chapter !== null && current.chapter.revision > chapter.revision,
+    conflict,
     retry: () => {
       if (!interactive) return;
       // 两个模式可因焦点、审核交接而单独刷新。版本矛盾时无法只凭一侧断定应保留哪个提交。
-      if (current.publishedVersion || current.error instanceof ChapterReadBehindError)
+      if (conflict || current.publishedVersion || current.error instanceof ChapterReadBehindError)
         void client.refetchQueries({ queryKey: qk.chapterRoot(chapterId), type: "active" });
       else void current.refetch();
     }
@@ -97,14 +99,18 @@ export function useWriter({
     view,
     background,
     canRecover,
-    // 重新进入页面或只读观察结束时没有本地终态；暂停章节仍可引用上一次成功的 Git 正文。
+    // 刷新会清空本页生成记录。已作决定的章节和暂停的任务仍能按登记版本阅读，
+    // 不从工作稿补正文。待作者审核时只由审核区读正文，后台观察仍只轮询元数据。
     showBody:
-      // 进入用户审核后，正式正文只由核对报告的同一读取者展示。
       chapter.status !== "USER_REVIEW" &&
       chapter.git_ref !== null &&
       (view.phase === "saved" ||
         view.phase === "failed" ||
-        (view.phase === "idle" && chapter.status === "DRAFTING" && chapter.draft_substate === "paused")),
+        (view.phase === "idle" &&
+          (chapter.status === "APPROVED" ||
+            chapter.status === "BLOCKED" ||
+            chapter.status === "REVISING" ||
+            (chapter.status === "DRAFTING" && chapter.draft_substate === "paused")))),
     offerRule: entry.kind === "unavailable" && entry.reason === "rule" && ready,
     generate: (operation) => {
       if (interactive) ref.current?.generate(operation);
@@ -158,8 +164,8 @@ export function useWriterEntry(
       kind: "missing",
       message:
         action.kind === "unavailable" && action.reason === "empty_outline"
-          ? "本章规则还没有细纲。请先填写细纲。"
-          : "请先为本章创建同一分卷的创作规则。"
+          ? `请先到「创作规则」补充第 ${chapter.chapter_number} 章写什么，保存后回到这里生成正文。`
+          : `请先到「创作规则」新建第 ${chapter.chapter_number} 章的安排。用几句话告诉 AI 这章写什么，保存后回到这里生成正文。`
     };
   return {
     kind: "action",

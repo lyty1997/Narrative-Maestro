@@ -20,6 +20,7 @@ import {
   subscribeSessionQueryClientRetirement
 } from "../../api/session-query-client.ts";
 import {
+  hasConflictingChapterBody,
   isTemporaryChapterReadFailure,
   readCurrentChapterDetail,
   readFreshChapterDetail,
@@ -97,15 +98,7 @@ export function readWriterChapter(
   route: ChapterRoute
 ): ReturnType<typeof readCurrentChapterDetail> {
   const chapter = readCurrentChapterDetail(client, route, false);
-  if (!chapter) return undefined;
-  const body = readCurrentChapterDetail(client, route, true);
-  if (
-    body &&
-    (body.revision > chapter.revision ||
-      (body.revision === chapter.revision && body.git_ref !== chapter.git_ref))
-  )
-    return undefined;
-  return chapter;
+  return chapter && !hasConflictingChapterBody(client, chapter) ? chapter : undefined;
 }
 
 /** 一个挂载周期只持有当前操作。React 只接收显示模型，流、重试身份和部分片段不进入持久存储。 */
