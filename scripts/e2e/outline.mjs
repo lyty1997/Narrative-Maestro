@@ -113,6 +113,8 @@ try {
   let form = page.getByRole("form", { name: "编辑大纲节点" });
   await form.getByLabel("标题").fill("E2E 子已编辑");
   await form.getByLabel("正文").fill("正文真实往返");
+  assert.equal(await form.getByLabel("Metadata JSON").isVisible(), false);
+  await form.getByText("更多设置（可选）").click();
   await form.getByLabel("数字排序").fill("7");
   await form.getByLabel("Metadata JSON").fill('{"mood":"紧张"}');
   const editResponse = page.waitForResponse(
@@ -222,6 +224,15 @@ try {
   await mobile.goto(base + path);
   await mobile.getByRole("heading", { name: "大纲规划" }).waitFor();
   await mobile.getByRole("button", { name: "E2E 根" }).click();
+  const title = mobile.getByRole("form", { name: "编辑大纲节点" }).getByLabel("标题");
+  await title.waitFor();
+  assert.ok(
+    await title.evaluate((node) => {
+      const rect = node.getBoundingClientRect();
+      return rect.top >= 0 && rect.bottom <= innerHeight && document.activeElement === node;
+    }),
+    "选中大纲后应直接定位到标题"
+  );
   const metrics = await mobile.evaluate(() => ({
     viewport: innerWidth,
     document: document.documentElement.scrollWidth

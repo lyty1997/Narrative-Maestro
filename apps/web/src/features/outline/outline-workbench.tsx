@@ -16,7 +16,11 @@ import * as React from "react";
 
 import { presentApiError } from "../../api/errors.ts";
 import { isTemporaryApiReadFailure } from "../../api/client.ts";
+import { useFormFocus } from "../../ui/use-form-focus.ts";
+import { WorkspaceLink } from "../../ui/workspace-link.tsx";
+import { workspaceModulePath } from "../workspace/routes.ts";
 import { AppState } from "../../ui/app-state.tsx";
+import forms from "../workspace/author-forms.module.css";
 import { useWorkspaceProject } from "../workspace/project-context.tsx";
 import { OutlineConflictView } from "./conflict-view.tsx";
 import {
@@ -112,10 +116,12 @@ function parentsFromTree(
 }
 
 function OutlineSelectionPane({
+  panel,
   node,
   session,
   refresh
 }: Readonly<{
+  panel: React.RefObject<HTMLElement | null>;
   node: OutlineTreeNodeResource;
   session: OutlineSelectionSession;
   refresh: () => void;
@@ -127,7 +133,7 @@ function OutlineSelectionPane({
     session.syncNode(node);
   }, [node, session, state.patch]);
   return (
-    <section aria-label="当前节点" className={styles["editor"]}>
+    <section ref={panel} tabIndex={-1} aria-label="当前节点" className={styles["editor"]}>
       <div className={styles["sectionHeading"]}>
         <div>
           <p className={styles["eyebrow"]}>当前节点</p>
@@ -247,6 +253,8 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
   const client = useQueryClient();
   const query = useOutlineTree(projectId);
   const [showCreate, setShowCreate] = React.useState(false);
+  const creation = useFormFocus();
+  const editing = useFormFocus();
   const create = useCreateOwner(projectId, client, setShowCreate);
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
   const selectedRef = React.useRef<string | null>(null);
@@ -404,6 +412,7 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
 
   const startCreate = (parentId: string | null): void => {
     if (create.owner === null || create.state === null) return;
+    creation.focus();
     if (create.state.kind === "succeeded") {
       if (create.state.refreshError !== null) {
         setShowCreate(true);
@@ -494,12 +503,11 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
   const recovered =
     create.state.kind === "succeeded" && recoveredCreate === create.state.operation.identity.idempotencyKey;
   return (
-    <section className={styles["workbench"]} aria-label="大纲工作台">
+    <section className={`${styles["workbench"]} ${forms["forms"]}`} aria-label="大纲工作台">
       <header className={styles["header"]}>
         <div>
-          <p className={styles["eyebrow"]}>OUTLINE</p>
           <h1>大纲规划</h1>
-          <p>组织故事节点，按数字排序维护结构。</p>
+          <p>一个节点可以是一幕戏、一次转折，或一段故事。先写标题，情节可以慢慢补。</p>
         </div>
         <div className={styles["headerActions"]}>
           <button type="button" disabled={refreshing} onClick={refresh}>
@@ -510,75 +518,21 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
             onClick={() => {
               startCreate(exactSelectedNode?.id ?? null);
             }}
+            className={forms["primary"]}
           >
             新建节点
           </button>
         </div>
       </header>
-      {selectionError !== null ? <p role="alert">无法安全选择该节点，请重新读取大纲。</p> : null}
-      {refreshError !== null ? <p role="alert">大纲读取失败，请稍后重试。</p> : null}
-      <div className={styles["layout"]}>
-        <section className={styles["treePanel"]} aria-label="大纲树">
-          <div className={styles["sectionHeading"]}>
-            <h2>故事结构</h2>
-            <span>{parents.length} 个节点</span>
-          </div>
-          {tree.nodes.length === 0 ? (
-            <AppState
-              model={{
-                kind: "empty",
-                title: "还没有大纲节点",
-                description: "从第一个节点开始组织故事。",
-                actions: [
-                  {
-                    kind: "action",
-                    id: "create-first",
-                    label: "创建首个节点",
-                    intent: "primary",
-                    onSelect: () => {
-                      startCreate(null);
-                    }
-                  }
-                ]
-              }}
-            />
-          ) : (
-            <OutlineTree
-              nodes={tree.nodes}
-              renderNode={(node) => (
-                <button
-                  type="button"
-                  className={styles["treeNode"]}
-                  aria-pressed={selectedId === node.id}
-                  onClick={() => {
-                    select(node.id);
-                  }}
-                >
-                  <span>{node.title}</span>
-                  {entries.get(node.id)?.session.isClean() === false ? <small>有未完成操作</small> : null}
-                </button>
-              )}
-            />
-          )}
-        </section>
-        {exactSelectedNode !== undefined && selectedEntry !== undefined ? (
-          <OutlineSelectionPane
-            key={selectedId}
-            node={exactSelectedNode}
-            session={selectedEntry.session}
-            refresh={refresh}
-          />
-        ) : (
-          <section className={styles["editor"]}>
-            <h2>选择一个节点</h2>
-            <p>选择故事结构中的节点，查看或编辑其内容。</p>
-          </section>
-        )}
-      </div>
       {showCreate ? (
-        <section className={styles["createPanel"]} aria-label="新建大纲节点">
+        <section
+          ref={creation.panel}
+          tabIndex={-1}
+          className={styles["createPanel"]}
+          aria-label="新建大纲节点"
+        >
           <div className={styles["sectionHeading"]}>
-            <h2>新建节点</h2>
+            <h2>{create.state.kind === "succeeded" ? "已创建节点" : "新建节点"}</h2>
             <button
               type="button"
               onClick={() => {
@@ -588,8 +542,11 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
               收起
             </button>
           </div>
-          {recovered ? (
-            <p>节点已创建，权威树已重新读取。</p>
+          {create.state.kind === "succeeded" && (recovered || create.state.refreshError === null) ? (
+            <div className={forms["success"]} role="status">
+              <p>已把「{create.state.node.title}」加入大纲。可以继续构思，也可以安排每章的内容。</p>
+              <WorkspaceLink href={workspaceModulePath(projectId, "rules")}>前往创作规则</WorkspaceLink>
+            </div>
           ) : (
             <OutlineCreateFormView
               controller={create.owner}
@@ -615,6 +572,68 @@ function ProjectOutlineWorkbench({ projectId }: Readonly<{ projectId: string }>)
           ) : null}
         </section>
       ) : null}
+      {selectionError !== null ? <p role="alert">无法安全选择该节点，请重新读取大纲。</p> : null}
+      {refreshError !== null ? <p role="alert">大纲读取失败，请稍后重试。</p> : null}
+      <div className={styles["layout"]} hidden={showCreate && tree.nodes.length === 0}>
+        <section className={styles["treePanel"]} aria-label="大纲树">
+          <div className={styles["sectionHeading"]}>
+            <h2>故事结构</h2>
+            <span>{parents.length} 个节点</span>
+          </div>
+          {tree.nodes.length === 0 ? (
+            <AppState
+              model={{
+                kind: "empty",
+                title: "还没有大纲节点",
+                description: "给开头起个名字，再写下你想讲的故事。",
+                actions: [
+                  {
+                    kind: "action",
+                    id: "create-first",
+                    label: "创建首个节点",
+                    intent: "primary",
+                    onSelect: () => {
+                      startCreate(null);
+                    }
+                  }
+                ]
+              }}
+            />
+          ) : (
+            <OutlineTree
+              nodes={tree.nodes}
+              renderNode={(node) => (
+                <button
+                  type="button"
+                  className={styles["treeNode"]}
+                  aria-pressed={selectedId === node.id}
+                  onClick={() => {
+                    select(node.id);
+                    editing.focus();
+                  }}
+                >
+                  <span>{node.title}</span>
+                  {entries.get(node.id)?.session.isClean() === false ? <small>有未完成操作</small> : null}
+                </button>
+              )}
+            />
+          )}
+        </section>
+        {exactSelectedNode !== undefined && selectedEntry !== undefined ? (
+          <OutlineSelectionPane
+            panel={editing.panel}
+            key={selectedId}
+            node={exactSelectedNode}
+            session={selectedEntry.session}
+            refresh={refresh}
+          />
+        ) : (
+          <section className={styles["editor"]} hidden={tree.nodes.length === 0}>
+            <h2>选择一个节点</h2>
+            <p>打开一个节点，就能接着写它的内容。</p>
+          </section>
+        )}
+      </div>
       {retained.length > 0 ? (
         <aside className={styles["retained"]} aria-label="保留的操作">
           <h2>待处理的节点操作</h2>

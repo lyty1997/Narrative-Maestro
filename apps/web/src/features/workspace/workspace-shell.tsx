@@ -36,6 +36,13 @@ import {
 import { useProjectDetail } from "./use-project-detail.ts";
 import styles from "./workspace-shell.module.css";
 
+const moduleHelp: Record<WorkspaceModule, string> = {
+  inspiration: "和 Director 聊故事",
+  outline: "梳理故事脉络",
+  rules: "安排每章写什么",
+  chapters: "写作、修改与审核"
+};
+
 export interface WorkspaceActivitySlots {
   readonly generationStatus?: React.ReactNode;
   readonly recentSaveStatus?: React.ReactNode;
@@ -251,7 +258,8 @@ function WorkspaceShellScaffold({
                     ) : (
                       <Link
                         aria-current={active ? "page" : undefined}
-                        aria-label={`${item.label} · ${item.technicalLabel}`}
+                        aria-label={item.label}
+                        aria-description={moduleHelp[item.module]}
                         className={styles["navigationLink"]}
                         data-workspace-module={item.module}
                         href={workspaceModulePath(project.id, item.module)}
@@ -261,7 +269,7 @@ function WorkspaceShellScaffold({
                         </span>
                         <span className={styles["navigationCopy"]}>
                           <strong>{item.label}</strong>
-                          <span>{item.technicalLabel}</span>
+                          <span>{moduleHelp[item.module]}</span>
                         </span>
                       </Link>
                     )}
@@ -282,9 +290,11 @@ function WorkspaceShellScaffold({
             ) : (
               <>
                 <span className={styles["sidebarFooterMark"]} aria-hidden="true">
-                  项
+                  书
                 </span>
-                <span className={styles["sidebarFooterCopy"]}>项目上下文已锁定</span>
+                <Link href="/projects" className={styles["sidebarFooterCopy"]}>
+                  返回项目列表
+                </Link>
               </>
             )}
           </div>
@@ -297,7 +307,8 @@ function WorkspaceShellScaffold({
                 {loading ? (
                   <span className={`${styles["loadingBlock"]} ${styles["loadingEyebrow"]}`} />
                 ) : (
-                  <>当前模块 · {currentNavItem?.technicalLabel ?? "UNKNOWN"}</>
+                  // 当前组合根只装配示例模型。接入真实模型时需随能力一起更新此提示。
+                  "试用版 · AI 回复、起草和审核使用示例"
                 )}
               </p>
               <h1 className={styles["projectTitle"]}>
@@ -314,7 +325,7 @@ function WorkspaceShellScaffold({
                   {loading ? (
                     <span className={`${styles["loadingBlock"]} ${styles["loadingStageLabel"]}`} />
                   ) : (
-                    "服务端当前阶段"
+                    "作品阶段"
                   )}
                 </span>
                 <strong

@@ -66,6 +66,7 @@ export function OutlinePatchFormView({
         />
         <label htmlFor={`${id}-body`}>正文</label>
         <textarea
+          placeholder="例如，末班车停在一座地图上不存在的车站。写下这段故事里发生的事。"
           id={`${id}-body`}
           name="body"
           value={form.body}
@@ -73,25 +74,30 @@ export function OutlinePatchFormView({
             update({ body: event.currentTarget.value });
           }}
         />
-        <label htmlFor={`${id}-order`}>数字排序</label>
-        <input
-          id={`${id}-order`}
-          name="order_index"
-          inputMode="numeric"
-          value={form.order_index}
-          onChange={(event) => {
-            update({ order_index: event.currentTarget.value });
-          }}
-        />
-        <label htmlFor={`${id}-metadata`}>Metadata JSON</label>
-        <textarea
-          id={`${id}-metadata`}
-          name="metadata"
-          value={form.metadata}
-          onChange={(event) => {
-            update({ metadata: event.currentTarget.value });
-          }}
-        />
+        <details>
+          <summary>更多设置（可选）</summary>
+          <div>
+            <label htmlFor={`${id}-order`}>数字排序</label>
+            <input
+              id={`${id}-order`}
+              name="order_index"
+              inputMode="numeric"
+              value={form.order_index}
+              onChange={(event) => {
+                update({ order_index: event.currentTarget.value });
+              }}
+            />
+            <label htmlFor={`${id}-metadata`}>Metadata JSON</label>
+            <textarea
+              id={`${id}-metadata`}
+              name="metadata"
+              value={form.metadata}
+              onChange={(event) => {
+                update({ metadata: event.currentTarget.value });
+              }}
+            />
+          </div>
+        </details>
       </fieldset>
       {errorMessage !== null ? <p role="alert">{errorMessage}</p> : null}
       {state.kind === "conflict" ? <p role="alert">节点已发生版本冲突，请先查看服务端版本。</p> : null}

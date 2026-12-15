@@ -12,7 +12,11 @@ import * as React from "react";
 
 import { presentApiError } from "../../api/errors.ts";
 import type { RuleQueryFilters } from "../../api/query-keys.ts";
+import { useFormFocus } from "../../ui/use-form-focus.ts";
+import { WorkspaceLink } from "../../ui/workspace-link.tsx";
+import { workspaceModulePath } from "../workspace/routes.ts";
 import { AppState } from "../../ui/app-state.tsx";
+import forms from "../workspace/author-forms.module.css";
 import { useWorkspaceProject } from "../workspace/project-context.tsx";
 import { RuleConflictView } from "./conflict-view.tsx";
 import {
@@ -58,10 +62,12 @@ function useCreateOwner(
 }
 
 function SelectionPane({
+  panel,
   rule,
   session,
   refresh
 }: Readonly<{
+  panel: React.RefObject<HTMLElement | null>;
   rule: Readonly<RuleResource>;
   session: RuleSelectionSession;
   refresh: () => void;
@@ -69,12 +75,15 @@ function SelectionPane({
   const state = React.useSyncExternalStore(session.subscribe, session.getSnapshot, session.getSnapshot);
   const displayed = state.patch.kind === "editing" ? state.patch.base : state.patch.attempt.base;
   return (
-    <section className={styles["editor"]} aria-label="当前章节规则">
+    <section ref={panel} tabIndex={-1} className={styles["editor"]} aria-label="当前章节规则">
       <h2>第 {rule.chapter_number} 章</h2>
-      <p>
-        卷 {rule.volume_id} · 版本 {displayed.revision}
-      </p>
-      {displayed.detailed_outline.trim() === "" ? <p>细纲为空，尚不能用于 Writer。</p> : null}
+      <details>
+        <summary>版本 {displayed.revision} · 查看分卷</summary>卷 {rule.volume_id}
+      </details>
+      {state.ownerVersion > 0 && session.isClean() ? (
+        <p role="status">已载入第 {displayed.revision} 版安排。</p>
+      ) : null}
+      {displayed.detailed_outline.trim() === "" ? <p>补充本章细纲并保存，就能生成正文。</p> : null}
       {state.error === null ? null : <p role="alert">规则操作状态异常，请重新读取。</p>}
       {state.error === null && state.authorityChanged && state.patch.kind === "editing" ? (
         <div className={styles["notice"]}>
@@ -161,6 +170,8 @@ function ProjectRulesWorkbench({ projectId }: Readonly<{ projectId: string }>): 
   const [filterError, setFilterError] = React.useState<string | null>(null);
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
   const [showCreate, setShowCreate] = React.useState(false);
+  const creation = useFormFocus();
+  const editing = useFormFocus();
   const [pendingCreate, setPendingCreate] = React.useState<{
     id: string;
     chapter: number;
@@ -358,6 +369,7 @@ function ProjectRulesWorkbench({ projectId }: Readonly<{ projectId: string }>): 
   };
   const startCreate = (): void => {
     if (create.owner === null || create.state === null) return;
+    creation.focus();
     if (create.state.kind === "succeeded") create.owner.startNew();
     setShowCreate(true);
   };
@@ -421,48 +433,98 @@ function ProjectRulesWorkbench({ projectId }: Readonly<{ projectId: string }>): 
     ([id, entry]) => (id !== selectedId || selected === undefined) && !entry.session.isClean()
   );
   return (
-    <section className={styles["workbench"]} aria-label="规则工作台">
+    <section className={`${styles["workbench"]} ${forms["forms"]}`} aria-label="规则工作台">
       <header className={styles["header"]}>
         <div>
-          <p className={styles["eyebrow"]}>RULES</p>
           <h1>章节规则</h1>
-          <p>维护细纲、写作约束和章节钩子。</p>
+          <p>每章一份写作安排。用几句话写下谁做了什么、故事在哪里转折，生成正文时会用到。</p>
         </div>
         <div className={styles["actions"]}>
           <button type="button" disabled={query.isFetching} onClick={refresh}>
             重新读取
           </button>
-          <button type="button" onClick={startCreate}>
+          <button className={forms["primary"]} type="button" onClick={startCreate}>
             新建规则
           </button>
         </div>
       </header>
-      <form className={styles["filters"]} onSubmit={applyFilters} aria-label="规则筛选">
-        <label>
-          章节号
-          <input
-            inputMode="numeric"
-            value={chapterInput}
-            onChange={(event) => {
-              setChapterInput(event.currentTarget.value);
-            }}
-          />
-        </label>
-        <label>
-          卷 ID
-          <input
-            value={volumeInput}
-            onChange={(event) => {
-              setVolumeInput(event.currentTarget.value);
-            }}
-          />
-        </label>
-        <button type="submit">应用筛选</button>
+      {showCreate ? (
+        <section
+          ref={creation.panel}
+          tabIndex={-1}
+          className={styles["createPanel"]}
+          aria-label="新建章节规则"
+        >
+          <div className={styles["sectionHeading"]}>
+            <h2>{create.state.kind === "succeeded" ? "已创建规则" : "新建规则"}</h2>
+            <button
+              type="button"
+              onClick={() => {
+                setShowCreate(false);
+              }}
+            >
+              收起
+            </button>
+          </div>
+          {create.state.kind === "succeeded" &&
+          (create.state.refreshError === null ||
+            recoveredCreate === create.state.operation.identity.idempotencyKey) ? (
+            <div className={forms["success"]} role="status">
+              <p>
+                已保存第 {create.state.rule.chapter_number} 章的安排。
+                {create.state.writerUnavailable
+                  ? "还没有填写本章细纲，补充后就能生成正文。"
+                  : "可在章节列表打开或创建这一章。"}
+              </p>
+              <WorkspaceLink href={workspaceModulePath(projectId, "chapters")}>前往章节创作</WorkspaceLink>
+            </div>
+          ) : (
+            <RuleCreateFormView controller={create.owner} />
+          )}
+          {create.state.kind === "succeeded" ? (
+            <button type="button" onClick={startCreate}>
+              继续新建
+            </button>
+          ) : null}
+        </section>
+      ) : null}
+      <form onSubmit={applyFilters} aria-label="规则筛选">
+        <details>
+          <summary>
+            筛选章节{filters.chapter_number ? ` · 第 ${filters.chapter_number} 章` : ""}
+            {filters.volume_id ? " · 已限定分卷" : ""}
+          </summary>
+          <div className={styles["filters"]}>
+            <label>
+              章节号
+              <input
+                inputMode="numeric"
+                value={chapterInput}
+                onChange={(event) => {
+                  setChapterInput(event.currentTarget.value);
+                }}
+              />
+            </label>
+            <label>
+              卷 ID
+              <input
+                value={volumeInput}
+                onChange={(event) => {
+                  setVolumeInput(event.currentTarget.value);
+                }}
+              />
+            </label>
+            <button type="submit">应用筛选</button>
+          </div>
+        </details>
       </form>
       {filterError === null ? null : <p role="alert">{filterError}</p>}
       {selectionError === null ? null : <p role="alert">无法安全定位规则，请重新读取。</p>}
       {refreshError === null ? null : <p role="alert">规则读取失败，请稍后重试。</p>}
-      <div className={styles["layout"]}>
+      <div
+        className={styles["layout"]}
+        hidden={showCreate && query.rules.length === 0 && !query.isFetchNextPageError}
+      >
         <section className={styles["list"]} aria-label="章节规则列表">
           <h2>规则列表</h2>
           {query.rules.length === 0 ? (
@@ -470,7 +532,7 @@ function ProjectRulesWorkbench({ projectId }: Readonly<{ projectId: string }>): 
               model={{
                 kind: "empty",
                 title: "没有章节规则",
-                description: "创建一条规则开始维护本章细纲。",
+                description: "新建规则，写下这章想讲的事。",
                 actions: [
                   {
                     kind: "action",
@@ -488,13 +550,18 @@ function ProjectRulesWorkbench({ projectId }: Readonly<{ projectId: string }>): 
                 <li key={rule.id}>
                   <button
                     type="button"
+                    aria-label={`第 ${rule.chapter_number} 章`}
                     aria-pressed={selectedId === rule.id}
                     disabled={query.fetchStatus !== "idle"}
                     onClick={() => {
                       select(rule.id);
+                      editing.focus();
                     }}
                   >
-                    第 {rule.chapter_number} 章 · 卷 {rule.volume_id}
+                    第 {rule.chapter_number} 章
+                    <span className={styles["preview"]}>
+                      {rule.detailed_outline.trim() || "还没写本章细纲"}
+                    </span>
                   </button>
                   {entries.get(rule.id)?.session.isClean() === false ? <small>有未完成操作</small> : null}
                 </li>
@@ -515,40 +582,24 @@ function ProjectRulesWorkbench({ projectId }: Readonly<{ projectId: string }>): 
           ) : null}
         </section>
         {selected !== undefined && selectedEntry !== undefined ? (
-          <SelectionPane key={selectedId} rule={selected} session={selectedEntry.session} refresh={refresh} />
+          <SelectionPane
+            panel={editing.panel}
+            key={selectedId}
+            rule={selected}
+            session={selectedEntry.session}
+            refresh={refresh}
+          />
+        ) : selectedEntry && query.fetchStatus !== "idle" ? (
+          <section className={styles["refreshing"]} role="status">
+            正在读取最新的章节安排…
+          </section>
         ) : (
-          <section className={styles["editor"]}>
+          <section className={styles["editor"]} hidden={query.rules.length === 0}>
             <h2>选择一条规则</h2>
-            <p>选择章节后查看或编辑其完整字段。</p>
+            <p>打开一章，查看或修改写作安排。</p>
           </section>
         )}
       </div>
-      {showCreate ? (
-        <section className={styles["createPanel"]} aria-label="新建章节规则">
-          <div className={styles["sectionHeading"]}>
-            <h2>新建规则</h2>
-            <button
-              type="button"
-              onClick={() => {
-                setShowCreate(false);
-              }}
-            >
-              收起
-            </button>
-          </div>
-          {create.state.kind === "succeeded" &&
-          recoveredCreate === create.state.operation.identity.idempotencyKey ? (
-            <p>规则已创建，权威列表已重新读取。</p>
-          ) : (
-            <RuleCreateFormView controller={create.owner} />
-          )}
-          {create.state.kind === "succeeded" ? (
-            <button type="button" onClick={startCreate}>
-              继续新建
-            </button>
-          ) : null}
-        </section>
-      ) : null}
       {retained.length > 0 ? (
         <aside className={styles["retained"]} aria-label="待处理规则操作">
           <h2>待处理的规则操作</h2>

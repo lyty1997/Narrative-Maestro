@@ -74,17 +74,9 @@ export function RuleCreateFormView({
             update({ chapter_number: event.currentTarget.value });
           }}
         />
-        <label htmlFor={`${id}-volume`}>卷 ID（留空使用默认卷）</label>
-        <input
-          id={`${id}-volume`}
-          name="volume_id"
-          value={form.volume_id}
-          onChange={(event) => {
-            update({ volume_id: event.currentTarget.value });
-          }}
-        />
         <label htmlFor={`${id}-outline`}>本章细纲</label>
         <textarea
+          placeholder="例如，售票员遇见年轻时的自己。结尾让她发现两张同号车票。"
           id={`${id}-outline`}
           name="detailed_outline"
           value={form.detailed_outline}
@@ -92,30 +84,48 @@ export function RuleCreateFormView({
             update({ detailed_outline: event.currentTarget.value });
           }}
         />
-        <label htmlFor={`${id}-constraints`}>写作约束 JSON</label>
-        <textarea
-          id={`${id}-constraints`}
-          name="writing_constraints"
-          value={form.writing_constraints}
-          onChange={(event) => {
-            update({ writing_constraints: event.currentTarget.value });
-          }}
-        />
-        <label htmlFor={`${id}-hook`}>钩子设计 JSON</label>
-        <textarea
-          id={`${id}-hook`}
-          name="hook_design"
-          value={form.hook_design}
-          onChange={(event) => {
-            update({ hook_design: event.currentTarget.value });
-          }}
-        />
+        <details>
+          <summary>更多设置（可选）</summary>
+          <div>
+            <label htmlFor={`${id}-volume`}>卷 ID（留空使用默认卷）</label>
+            <input
+              id={`${id}-volume`}
+              name="volume_id"
+              value={form.volume_id}
+              onChange={(event) => {
+                update({ volume_id: event.currentTarget.value });
+              }}
+            />
+            <label htmlFor={`${id}-constraints`}>写作约束 JSON</label>
+            <textarea
+              id={`${id}-constraints`}
+              name="writing_constraints"
+              value={form.writing_constraints}
+              onChange={(event) => {
+                update({ writing_constraints: event.currentTarget.value });
+              }}
+            />
+            <label htmlFor={`${id}-hook`}>钩子设计 JSON</label>
+            <textarea
+              id={`${id}-hook`}
+              name="hook_design"
+              value={form.hook_design}
+              onChange={(event) => {
+                update({ hook_design: event.currentTarget.value });
+              }}
+            />
+          </div>
+        </details>
       </fieldset>
       {errorMessage === null ? null : <p role="alert">{errorMessage}</p>}
       {state.kind === "editing" && state.conflictRule !== null ? (
-        <p>
-          此章节已有规则：第 {state.conflictRule.chapter_number} 章，卷 {state.conflictRule.volume_id}。
-        </p>
+        <div>
+          <p>第 {state.conflictRule.chapter_number} 章已有安排，请在规则列表中打开这一章。</p>
+          <details>
+            <summary>查看已有安排的分卷</summary>
+            {state.conflictRule.volume_id}
+          </details>
+        </div>
       ) : null}
       {state.kind === "editing" && state.conflictRefreshError !== null ? (
         <>
@@ -148,7 +158,9 @@ export function RuleCreateFormView({
               : "创建规则"}
         </button>
       )}
-      {state.kind === "succeeded" && state.writerUnavailable ? <p>细纲为空，暂不能用于 Writer。</p> : null}
+      {state.kind === "succeeded" && state.writerUnavailable ? (
+        <p>还没有填写本章细纲，补充后就能生成正文。</p>
+      ) : null}
       {state.kind === "succeeded" && state.refreshError !== null ? (
         <p role="alert">规则已创建，但列表刷新失败。</p>
       ) : null}

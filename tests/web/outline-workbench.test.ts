@@ -695,6 +695,11 @@ describe("Outline workspace page", () => {
     });
     fireEvent.click(await screen.findByRole("button", { name: "创建首个节点" }));
     let createForm = screen.getByRole("form", { name: "创建大纲节点" });
+    expect(within(createForm).getByLabelText("标题")).toHaveFocus();
+    expect(within(createForm).getByLabelText("正文")).toBeVisible();
+    for (const label of ["数字排序", "节点类型", "Metadata JSON"]) {
+      expect(within(createForm).getByLabelText(label)).not.toBeVisible();
+    }
     fireEvent.change(within(createForm).getByLabelText("标题"), { target: { value: "第一幕" } });
     fireEvent.click(within(createForm).getByRole("button", { name: "创建节点" }));
     await waitFor(() =>
@@ -711,6 +716,9 @@ describe("Outline workspace page", () => {
     const edit = screen.getByRole("form", { name: "编辑大纲节点" });
     fireEvent.change(within(edit).getByLabelText("标题"), { target: { value: "场景二" } });
     fireEvent.change(within(edit).getByLabelText("正文"), { target: { value: "正文内容" } });
+    expect(within(edit).getByLabelText("Metadata JSON")).not.toBeVisible();
+    fireEvent.click(within(edit).getByText("更多设置（可选）"));
+    expect(within(edit).getByLabelText("Metadata JSON")).toBeVisible();
     fireEvent.change(within(edit).getByLabelText("数字排序"), { target: { value: "7" } });
     fireEvent.change(within(edit).getByLabelText("Metadata JSON"), { target: { value: '{"tone":"明亮"}' } });
     fireEvent.click(within(edit).getByRole("button", { name: "保存" }));

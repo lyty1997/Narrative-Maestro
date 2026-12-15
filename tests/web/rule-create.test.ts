@@ -517,7 +517,7 @@ describe("Rule create", () => {
         conflictRule: null
       });
       fireEvent.click(retry());
-      await screen.findByText(/此章节已有规则/u);
+      await screen.findByText(/章已有安排/u);
       expect(owner.getSnapshot()).toMatchObject({
         kind: "editing",
         form: draft,
@@ -645,7 +645,7 @@ describe("Rule create", () => {
     fireEvent.change(screen.getByLabelText("章节号"), { target: { value: "2" } });
     fireEvent.click(screen.getByRole("button", { name: "创建规则" }));
     await waitFor(() => {
-      expect(screen.getByText("细纲为空，暂不能用于 Writer。")).toBeTruthy();
+      expect(screen.getByText("还没有填写本章细纲，补充后就能生成正文。")).toBeTruthy();
     });
   });
 

@@ -72,40 +72,36 @@ export function OutlineCreateFormView({
       }}
     >
       <fieldset disabled={!editable}>
-        <label htmlFor={`${id}-parent`}>父节点</label>
-        <select
-          id={`${id}-parent`}
-          name="parent_id"
-          value={form.parent_id ?? ""}
-          onChange={(event) => {
-            update({ parent_id: event.currentTarget.value || null });
-          }}
-        >
-          <option value="">根节点</option>
-          {!parentAvailable ? (
-            <option value={form.parent_id} disabled>
-              父节点已不存在
-            </option>
-          ) : null}
-          {parents.map((parent) => (
-            <option key={parent.id} value={parent.id}>
-              {parent.title}
-            </option>
-          ))}
-        </select>
-        <label htmlFor={`${id}-type`}>节点类型</label>
-        <input
-          id={`${id}-type`}
-          name="node_type"
-          value={form.node_type}
-          onChange={(event) => {
-            update({ node_type: event.currentTarget.value });
-          }}
-        />
+        {parents.length > 0 || form.parent_id !== null ? (
+          <>
+            <label htmlFor={`${id}-parent`}>父节点</label>
+            <select
+              id={`${id}-parent`}
+              name="parent_id"
+              value={form.parent_id ?? ""}
+              onChange={(event) => {
+                update({ parent_id: event.currentTarget.value || null });
+              }}
+            >
+              <option value="">独立的故事段落</option>
+              {!parentAvailable ? (
+                <option value={form.parent_id} disabled>
+                  父节点已不存在
+                </option>
+              ) : null}
+              {parents.map((parent) => (
+                <option key={parent.id} value={parent.id}>
+                  {parent.title}
+                </option>
+              ))}
+            </select>
+          </>
+        ) : null}
         <label htmlFor={`${id}-title`}>标题</label>
         <input
           id={`${id}-title`}
           name="title"
+          placeholder="例如，末班车多停了一站"
           value={form.title}
           onChange={(event) => {
             update({ title: event.currentTarget.value });
@@ -113,6 +109,7 @@ export function OutlineCreateFormView({
         />
         <label htmlFor={`${id}-body`}>正文</label>
         <textarea
+          placeholder="例如，末班车停在一座地图上不存在的车站。写下这段故事里发生的事。"
           id={`${id}-body`}
           name="body"
           value={form.body}
@@ -120,25 +117,39 @@ export function OutlineCreateFormView({
             update({ body: event.currentTarget.value });
           }}
         />
-        <label htmlFor={`${id}-order`}>数字排序</label>
-        <input
-          id={`${id}-order`}
-          name="order_index"
-          inputMode="numeric"
-          value={form.order_index}
-          onChange={(event) => {
-            update({ order_index: event.currentTarget.value });
-          }}
-        />
-        <label htmlFor={`${id}-metadata`}>Metadata JSON</label>
-        <textarea
-          id={`${id}-metadata`}
-          name="metadata"
-          value={form.metadata}
-          onChange={(event) => {
-            update({ metadata: event.currentTarget.value });
-          }}
-        />
+        <details>
+          <summary>更多设置（可选）</summary>
+          <div>
+            <label htmlFor={`${id}-type`}>节点类型</label>
+            <input
+              id={`${id}-type`}
+              name="node_type"
+              value={form.node_type}
+              onChange={(event) => {
+                update({ node_type: event.currentTarget.value });
+              }}
+            />
+            <label htmlFor={`${id}-order`}>数字排序</label>
+            <input
+              id={`${id}-order`}
+              name="order_index"
+              inputMode="numeric"
+              value={form.order_index}
+              onChange={(event) => {
+                update({ order_index: event.currentTarget.value });
+              }}
+            />
+            <label htmlFor={`${id}-metadata`}>Metadata JSON</label>
+            <textarea
+              id={`${id}-metadata`}
+              name="metadata"
+              value={form.metadata}
+              onChange={(event) => {
+                update({ metadata: event.currentTarget.value });
+              }}
+            />
+          </div>
+        </details>
       </fieldset>
       {errorMessage !== null ? <p role="alert">{errorMessage}</p> : null}
       {state.kind === "editing" && state.refreshError != null ? (

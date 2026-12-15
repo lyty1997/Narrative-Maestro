@@ -9,6 +9,7 @@
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import LinkModule from "next/link.js";
 import * as React from "react";
+import { scrollToPanel } from "../../ui/use-form-focus.ts";
 
 import { chapterProjectMissing } from "../../api/chapter-project.ts";
 import { presentApiError } from "../../api/errors.ts";
@@ -78,9 +79,9 @@ function ChapterCard({ chapter }: Readonly<{ chapter: ChapterListItem }>): React
         </span>
         <strong className={styles["title"]}>{chapter.title}</strong>
         <span className={styles["details"]}>
-          <span>{draft.label}</span>
+          {chapter.draft_substate === null ? null : <span>{draft.label}</span>}
           <span>{chapter.git_ref === null ? "暂无版本" : "已有版本"}</span>
-          <span>{chapter.has_unpublished_draft ? "有未发布草稿" : "无未发布草稿"}</span>
+          {chapter.has_unpublished_draft ? <span>有未发布草稿</span> : null}
         </span>
         {chapter.draft_updated_at === null ? null : (
           <span className={styles["draftTime"]}>
@@ -247,9 +248,8 @@ function AvailableProjectChapters({
   return (
     <section className={styles["index"]} aria-labelledby="chapter-index-title">
       <header className={styles["header"]}>
-        <p className={styles["eyebrow"]}>WRITING</p>
         <h1 id="chapter-index-title">章节创作</h1>
-        <p>在这里安排故事的章节，逐步完成创作。</p>
+        <p>打开一章，起草、修改或查看之前的版本。</p>
       </header>
       {navigationError ? (
         <div className={styles["navigationError"]} role="alert">
@@ -270,7 +270,15 @@ function AvailableProjectChapters({
           <h2 id="chapter-list-title">章节列表</h2>
           <ChapterList
             query={query}
-            focusCreate={destination === null ? () => createRef.current?.focus() : null}
+            focusCreate={
+              destination === null
+                ? () => {
+                    const panel = createRef.current;
+                    panel?.focus({ preventScroll: true });
+                    scrollToPanel(panel);
+                  }
+                : null
+            }
           />
         </section>
         <section
@@ -280,7 +288,7 @@ function AvailableProjectChapters({
           tabIndex={-1}
         >
           <h2 id="chapter-create-title">创建章节</h2>
-          <p className={styles["hint"]}>从章节号和标题开始，规则可以稍后补充。</p>
+          <p className={styles["hint"]}>先填章节号和标题。写过本章安排时，请用相同的章节号。</p>
           {destination !== null ? (
             <div className={styles["confirmed"]} role="status">
               <p>章节已创建，正在进入详情。</p>
