@@ -148,7 +148,7 @@ export function observe(
   writes: Request[];
   reads: Request[];
   expectRead: (page: Page, start: number, what: "metadata" | "content" | "draft") => void;
-  check: (expected: readonly string[]) => void;
+  check: (expected: readonly string[], history?: { base: string; head: string }) => void;
 } {
   const writes: Request[] = [],
     reads: Request[] = [],
@@ -177,7 +177,7 @@ export function observe(
       });
       assert.ok(match, "当前页面未发起需要的章节读取 " + what);
     },
-    check(expected) {
+    check(expected, history) {
       assert.deepEqual(errors, []);
       // 比对完整顺序，额外的 generate、人工 review 或另一个标签发出的写入也会失败。
       assert.deepEqual(
@@ -199,9 +199,16 @@ export function observe(
         assert.ok(checked.startsWith(operation + ":") && !keys.has(checked), "首发幂等键作用域错误或重复");
         keys.add(checked);
       }
-      assert.ok(
-        !reads.some((req) => new URL(req.url()).pathname === chapterUrl + "/diff"),
-        "工作稿比较不得调用 Git 历史差异接口"
+      const comparisons = reads
+        .map((req) => new URL(req.url()))
+        .filter(({ pathname }) => pathname === chapterUrl + "/diff");
+      assert.deepEqual(
+        comparisons.map(({ searchParams }) => ({
+          base: searchParams.get("base"),
+          head: searchParams.get("head")
+        })),
+        history ? [history] : [],
+        "仅在主动对比历史版本时按选定方向请求一次差异，工作稿比较必须在本地完成"
       );
     }
   };

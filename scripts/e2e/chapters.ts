@@ -13,7 +13,14 @@ import { chromium, type Browser } from "playwright-core";
 import postgres from "postgres";
 import { createGiteaClient } from "../../packages/core/src/adapters/gitea/client.ts";
 import { chapterEnvironment, observe, prepareChapter, capture } from "./chapter-fixture.ts";
-import { approve, generate, keepWorkingDraft, publish, verifyAdoption } from "./chapter-actions.ts";
+import {
+  approve,
+  checkHistory,
+  generate,
+  keepWorkingDraft,
+  publish,
+  verifyAdoption
+} from "./chapter-actions.ts";
 import {
   checkPreservation,
   verifyChapter,
@@ -94,7 +101,19 @@ async function exercise(browser: Browser, scenario: Scenario, width: number): Pr
       expected.push("draft", "draft");
       evidence["continued"] = await verifyChapter(sql, git, fixture, await fixture.read(), rounds);
     }
-    traffic.check(expected);
+    // 审核通过后刷新，页面已没有本地生成记录。正式版仍须可读，不能借用留存的工作稿。
+    const start = traffic.reads.length;
+    await actor.reload();
+    const body = actor.getByRole("region", { name: "当前已保存正文" });
+    await body.waitFor();
+    assert.ok((await body.textContent()) === approved.content_markdown, "刷新后没有读到已通过的正式版");
+    traffic.expectRead(actor, start, "metadata");
+    traffic.expectRead(actor, start, "content");
+    assert.equal(await actor.getByRole("button", { name: "准备审核决定" }).count(), 0);
+    const direction = await checkHistory(actor, first, approved, () => {
+      traffic.check(expected);
+    });
+    traffic.check(expected, direction);
     await verifyCommands(sql, fixture.chapter.project_id, traffic.writes);
     const result = {
       scenario,

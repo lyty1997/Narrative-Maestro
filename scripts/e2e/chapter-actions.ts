@@ -24,7 +24,28 @@ const submit = "提交决定 · 确认通过";
 
 async function edit(page: Page): Promise<void> {
   await button(page, "编辑章节正文").click();
-  await editor(page).locator('[contenteditable="true"]').waitFor();
+  await expectWritingArea(page);
+}
+
+async function expectWritingArea(page: Page): Promise<void> {
+  const field = editor(page).locator('[contenteditable="true"]');
+  await field.waitFor();
+  assert.ok(
+    await field.evaluate((element) => {
+      const rect = element.getBoundingClientRect();
+      return !element.closest("[inert]") && rect.top >= 0 && rect.top + 48 <= innerHeight;
+    }),
+    "点编辑后应立即看见可输入的正文"
+  );
+  assert.doesNotMatch(await editor(page).innerText(), /Git [0-9a-f]{40}/u);
+  const tools = editor(page).getByRole("group", { name: "正文格式" });
+  const more = tools.locator("summary");
+  const code = tools.getByRole("button", { name: "代码块", exact: true });
+  assert.equal(await code.isVisible(), false);
+  await more.click();
+  await code.waitFor();
+  await more.click();
+  await code.waitFor({ state: "hidden" });
 }
 
 function payload(request: Request | undefined): unknown {
@@ -41,7 +62,17 @@ export async function expectReview(page: Page, fixture: ChapterFixture): Promise
   assert.equal(row.latest_review.reviewed_rule_id, fixture.rule.id);
   assert.equal(row.latest_review.reviewed_rule_revision, fixture.rule.revision);
   const panel = reviewer(page);
-  await panel.getByText(row.latest_review.id, { exact: true }).waitFor();
+  await panel.getByText(/审核结论 · /u).waitFor();
+  const basis = panel.getByText("查看审核依据", { exact: true });
+  const reportId = panel.getByText(row.latest_review.id, { exact: true });
+  await reportId.waitFor({ state: "attached" });
+  assert.equal(await reportId.isVisible(), false, "报告默认先呈现审核意见");
+  assert.ok(!(await panel.innerText()).includes(row.git_ref), "正文前不应默认展示长版本号");
+  await basis.click();
+  await reportId.waitFor();
+  assert.ok((await panel.innerText()).includes(row.git_ref));
+  await basis.click();
+  await reportId.waitFor({ state: "hidden" });
   const original = panel.getByRole("region", { name: "当前已保存正文" });
   assert.ok((await original.textContent()) === row.content_markdown, "报告下方须为匹配的完整正文");
   assert.equal(await page.getByRole("button", { name: /开始审核/u }).count(), 0);
@@ -58,7 +89,15 @@ export async function generate(
   await page.goto("/projects/" + chapter.project_id + "/chapters");
   await page.getByRole("link", { name: /秋雨入城/u }).click();
   const start = traffic.reads.length;
-  await button(page, "生成章节").click();
+  const startButton = button(page, "生成章节");
+  await startButton.waitFor();
+  const firstScreen = await startButton.evaluate((node) => {
+    const rect = node.getBoundingClientRect();
+    return rect.bottom + window.scrollY <= window.innerHeight && rect.right <= window.innerWidth;
+  });
+  assert.ok(firstScreen, "生成章节应位于首屏，无需滚过章节编号");
+  assert.ok(!(await page.locator("main").innerText()).includes(chapter.id));
+  await startButton.click();
   const first = await expectReview(page, fixture);
   traffic.check(["generate"]);
   assert.equal(first.revision, chapter.revision + 4);
@@ -91,6 +130,17 @@ export async function publish(
   const on = dialog.getByRole("checkbox", { name: "保存后重新提交审核" });
   const resubmit = change === undefined;
   await on.waitFor();
+  assert.ok(before.git_ref && !(await dialog.innerText()).includes(before.git_ref));
+  const details = dialog.getByText("查看保存依据", { exact: true });
+  await details.click();
+  assert.ok((await dialog.innerText()).includes(before.git_ref));
+  await details.click();
+  const remark = dialog.getByRole("textbox", { name: "版本备注（可选）" });
+  assert.equal(await remark.isVisible(), false);
+  const optional = dialog.getByText("填写版本备注（可选）", { exact: true });
+  await optional.click();
+  assert.match(await remark.inputValue(), /^Manual edit at \d\d:\d\d$/u);
+  await optional.click();
   assert.ok(await on.isEnabled());
   await on.setChecked(resubmit);
   const text = change ?? before.content_markdown;
@@ -133,6 +183,44 @@ export async function publish(
   return after;
 }
 
+export async function checkHistory(
+  page: Page,
+  first: ChapterResource,
+  current: ChapterResource,
+  checkLocalOnly: () => void
+): Promise<{ base: string; head: string } | undefined> {
+  assert.ok(first.git_ref && current.git_ref);
+  await button(page, "查看版本历史").click();
+  const list = page.getByRole("list", { name: "版本列表" });
+  await list.waitFor();
+  const row = list.getByRole("listitem").filter({ has: page.getByText(first.git_ref, { exact: true }) });
+  const summary = row.getByText("版本详情", { exact: true });
+  await summary.waitFor();
+  assert.doesNotMatch(await list.innerText(), /NM-Task-Id|NM-Content-SHA256|Manual edit at|[0-9a-f]{40}/u);
+  await summary.click();
+  const record = await row.innerText();
+  assert.ok(
+    record.includes(first.git_ref) && record.includes("NM-Task-Id") && record.includes("NM-Content-SHA256")
+  );
+  await summary.click();
+  await row.getByRole("button", { name: /查看正文/u }).click();
+  const history = page.getByRole("region", { name: "历史正文" });
+  await history.waitFor();
+  assert.equal(await history.locator("pre").textContent(), first.content_markdown);
+  if (first.git_ref !== current.git_ref) {
+    await page.getByRole("combobox", { name: "起点版本" }).selectOption(first.git_ref);
+    await page.getByRole("combobox", { name: "终点版本" }).selectOption(current.git_ref);
+    checkLocalOnly();
+    await button(page, "查看差异").click();
+    const diff = page.getByRole("region", { name: "历史版本差异" });
+    await diff.getByText("查看对比的版本编号", { exact: true }).click();
+    assert.equal(await diff.locator("code").textContent(), first.git_ref + " → " + current.git_ref);
+    assert.match(await diff.locator("pre").innerText(), /钟声惊动了旅人/u);
+  }
+  await button(page, "收起版本历史").click();
+  return first.git_ref === current.git_ref ? undefined : { base: first.git_ref, head: current.git_ref };
+}
+
 async function stale(page: Page, fixture: ChapterFixture): Promise<ChapterResource> {
   await reviewer(page)
     .getByText(/本次审核对应旧版本/u)
@@ -162,6 +250,14 @@ export async function approve(
   assert.equal(await reviewer(page).locator('[aria-pressed="false"]').count(), 3);
   assert.equal(await button(page, confirmation).count(), 0);
   await button(page, "确认通过").click();
+  await button(page, confirmation).waitFor();
+  assert.ok(
+    await button(page, confirmation).evaluate((node) => {
+      const rect = node.getBoundingClientRect();
+      return rect.top >= 0 && rect.bottom <= window.innerHeight;
+    }),
+    "选择后应能看见真正提交决定的按钮"
+  );
   await capture(shots, "approve", reviewer(page));
   assert.equal(traffic.writes.length, count);
   const refresh = traffic.reads.length;
@@ -234,7 +330,7 @@ export async function verifyAdoption(page: Page, fixture: ChapterFixture, traffi
   await button(page, "确认采用这份正文").waitFor();
   const sent = traffic.writes.length;
   await button(page, "确认采用这份正文").click();
-  await editor(page).locator('[contenteditable="true"]').waitFor();
+  await expectWritingArea(page);
   const adopted = DraftPatchRequestSchema.parse(payload(traffic.writes[sent]));
   assert.equal(adopted.adopt_current_base, true);
   assert.equal(adopted.draft_revision, 4);
