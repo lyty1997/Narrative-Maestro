@@ -712,6 +712,11 @@ M1 规则：
 
 ### 7.5 Director JSON 写操作：消息 exactly-once 与持久化 fencing
 
+> [委托协议候选](../api/m1-api-contract.md)拟扩展有 `workspace` 的主会话。用户消息提交时冻结动作、范围与依据，回复提交时再次核实。
+> 主回复、至多一项写作请求、事件与幂等结果在同一事务落库。Writer 不持有主会话锁，独立短事务认领。
+> 使用递增代次防旧执行者写回。先核对任务状态、权限及原依据，再一次性登记结果与完成事件。失败和接手都不清工作稿。
+> 阶段推进的成功消息对查询须同时核验 user 行的 `workspace_context IS NULL`，排除委托，保持原灵感门槛。旧请求重放沿用初始身份，不能从历史回复再次派发。
+
 `director.message.create` 固定同步 HTTP，但 provider 内部走 stream。它不能套用“一个 PG 回调完成全部工作”的普通 UoW，
 因为安全 user message 必须先提交，provider 可能随后失败；因此复用同一 IdempotencyRepository 状态机并采用以下分段事务：
 

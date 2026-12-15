@@ -453,7 +453,7 @@ conversation_messages   # 主会话消息行；不用 JSONB 数组承载唯一�
 ├── reply_to_message_id # 与 tenant/project/conversation 组成复合 FK → conversation_messages；user 必须 null，director 必须指向同 task user
 ├── created_at
 
-inspirations            # 灵感记录（append-only 数据流，详见 ../../frontend/pwa-offline.md §6）
+inspirations            # M3 账号级灵感集的原始字段提案，详见 ../../frontend/pwa-offline.md §6
 ├── id (PK)              # UUIDv7（客户端生成，全局唯一）
 ├── project_id (FK，nullable)   # 散记可不绑定项目
 ├── content              # text，自由文本
@@ -479,6 +479,17 @@ inspirations            # 灵感记录（append-only 数据流，详见 ../../fr
 `conversation_messages(sequence=新 revision)` 并追加 `conversation.message_added`。Director 最终回复额外以
 `revision == anchor.sequence AND last_message_id == anchor.id` 做 CAS，并在同一事务复核项目仍为 `INSPIRATION`；CAS
 失败不得插入回复。这样 Valkey lease 过期后的旧 holder 即使迟到，也不能越过持久化 fence 形成乱序双写。
+
+**待确认的 Director 委托增量**。按[候选协议 §10.1](../api/m1-api-contract.md)扩展主会话，保留原始序号和配对。
+
+- `conversation_messages` 拟新增 `workspace_context jsonb`（user 行的规范动作、范围、阶段和来源引用）及 `proposal jsonb`
+  （director 行的结构候选或写作请求引用）。两者均带格式版本，按角色约束。旧行均为 NULL，不根据正文猜测或回填。
+- 拟增加 `director_writings`，主键 `id`，持有租户、发起者、项目、章节、主会话回复和唯一 `writer_task_id`。租户与项目复合关联，
+  同一回复最多一条。保存动作、受控的候选计划、来源版本、状态、认领代次与租约到期、脱敏失败码、创建和更新时间。
+  `text` 只在 ready 存完整候选。它是该次委托的不可变结果，不参与工作稿恢复和正式版本读取，不复制到对话列表或审计日志。
+  对同一发起者和可见作品执行 RLS 及服务端校验。按状态与到期时间索引待恢复项。按请求、任务、每次实际尝试分别核实，未知外呼不能因租约过期再次执行。
+- 任务类型拟增加 `director_planning`、`writer_proposal`。迁移需同步计量、事件校验、严格旧客户端兼容和任务恢复。
+  未确认前不执行迁移。作者首稿复用现有章节与草稿列，已知来源允许空 Git 引用，不增加章节状态或第二份活动工作稿。
 
 #### 1.4.1 #137 Director ephemeral 旁路线程（Valkey，不建 PG 表）
 
@@ -865,7 +876,7 @@ CREATE POLICY <table_name>_tenant_delete ON <table_name>
 | 审核与图谱 pending | `review_reports` / `graph_pending_patches` | 启用默认 tenant policy。后台 GraphBuilder / Reviewer 写入时也必须设置 `app.tenant_id`。 |
 | 历史审核依据缺失 | `legacy_review_unresolved` | 启用并强制 tenant RLS；运行时 app/system 角色仅可读取，标记只由迁移管理事务写入。 |
 | 事件与快照 | `event_store` / `snapshots` | 启用默认 tenant policy。EventStore append / replay / query 都必须在事务中设置 `app.tenant_id`。 |
-| 灵感与离线同步 | `inspirations` | 启用默认 tenant policy。`project_id nullable` 不影响 tenant 隔离；跨端同步冲突处理仍以 `tenant_id + id + revision` 为边界。 |
+| 灵感与离线同步 | `inspirations` | #347 要求核实当前登录用户及租户归属。未绑定作品的灵感仍仅属于本人。关联作品时也核实作者权限，不能只靠项目为空、项目编号或租户内可见判断。归属键、分类、归档、检索及同步冲突的数据契约待确认。 |
 | 扩展 Agent 配置 | `extension_agent_configs` | 启用默认 tenant policy。启停扩展、模型覆盖、优先级调整必须同时走 service 层权限校验。 |
 | 系统字典 / migration 元数据 | enum 类型、内部 schema version 表（**M1 已落地** `nm_meta.schema_migrations`，#36；runner 的 fail-closed 与往返语义见 [`deployment-and-operations.md`](../../cross-cutting/deployment-and-operations.md) §8） | 不启用 tenant RLS。只允许 migration / maintenance role（dev 下超级用户 `narrative`）访问。 |
 

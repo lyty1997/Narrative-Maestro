@@ -58,23 +58,26 @@ GraphBuilder 与其他 Agent 的边界由 `../../architecture.md §4.1.1` 协作
 
 - Writer 产出 DRAFT 后 GraphBuilder 才被触发；Writer 不写图谱
 - Reviewer 消费 GraphBuilder 的 pending patch 做一致性审核，**不直接修改 pending 内容**——有异议通过审核报告反馈，最终修改由用户决策
-- Director 是唯一的触发入口（章节路径与导入路径）与唯一的 merge 决策入口
+- Director 负责协调章节、导入和确认规划后的抽取。正式合并必须遵守作者决定。
 - Stylist 不与 GraphBuilder 交互
 
 ---
 
 ## 3. 触发时机与工作流位置
 
-### 3.1 触发入口（仅两路）
+### 3.1 触发入口与跨阶段补跑
 
-Phase 1 中 GraphBuilder 仅有两路触发入口，**不开放手动全量重建**：
+产品要求覆盖下表三种场景。M1 不运行 GraphBuilder，M2 首次接入消费 M1 记录。完整导入分析流程后续复用相同来源约束。
 
 | 入口 | 触发方 | 触发时机 | 输出 |
 |---|---|---|---|
 | **章节路径** | Director | Writer DRAFT 完成后（章节状态从 `DRAFTING` 进入 `REVIEWING` 之前） | 单章节的 pending patch |
 | **导入路径** | Director（导入流程中） | 用户导入既有素材并完成 `IMPORT_ANALYSIS` 阶段的语义解析后 | 多章节、多素材的 pending patch（详见 §9） |
+| **确认大纲或分章细纲** | Director 协调 | 首次接入补跑此前待整理内容，之后在作者定下变更时重跑 | 绑定准确原文、版本、受影响范围的候选，不把规划写成已发生事实 |
 
-不开放"手动全量重建"的原因：新手用户容易在无意识中触发全量重抽，导致已 APPROVED 的图谱被覆盖或被一堆候选替代——这种破坏几乎无法回退。如果未来确实需要修订某个实体，走"前端图谱页手动编辑 → 写入 EventStore"路径，不走 GraphBuilder。
+普通编辑、预览、撤销、重做和自动暂存不能单独触发抽取。恢复旧稿后以本次确认版为准。先核对作者、作品、原件、版本与本次任务，重复处理不产生重复结果。失败或新确认先到时保留当前待整理状态，旧任务不能替新版本结案。由图谱回到原件修订，不开放手动全量重建或直接改图。
+
+迁入的原件与作者已确认的规划须能按准确版本补跑。只处理许可范围，保留材料性质。现有章节和导入的来源类型、段落证据示例没有定义规划变更的持久化契约。[#333](https://github.com/lyty1997/Narrative-Maestro/issues/333) 实施前确认来源标识、证据定位、幂等、计量、任务及状态变更。禁止把规划伪装成正文或导入调用。
 
 ### 3.2 章节抽取的工作流时序
 
@@ -285,7 +288,7 @@ interface PendingPatch {
   patch_id: string;
   project_id: string;
   chapter_id: string;
-  source: 'chapter_extract' | 'import_analysis';   // 区分两路触发入口
+  source: 'chapter_extract' | 'import_analysis';   // 原有两种来源，规划的契约待确认
   status: 'pending' | 'merged' | 'discarded';
   created_at: string;
   resolved_at?: string;
@@ -445,7 +448,7 @@ GraphBuilder 的输出严格遵循 `../../architecture.md §7.0 证据链驱动�
 
 ### 9.1 导入触发
 
-导入路径下，GraphBuilder 在 Director 完成 `IMPORT_ANALYSIS` 阶段（详见 `../../architecture.md §9.3`）后被触发，对**全部已识别的素材文档**做语义抽取——可能涉及多章节、多设定文档、多人物档案。
+导入路径下，GraphBuilder 在 Director 完成 `IMPORT_ANALYSIS` 阶段（详见 `../../architecture.md §9.3`）后被触发，对**全部已识别且获准分析的素材文档**做语义抽取——可能涉及多章节、多设定文档、多人物档案。
 
 ### 9.2 导入抽取的特殊性
 
@@ -460,7 +463,7 @@ GraphBuilder 的输出严格遵循 `../../architecture.md §7.0 证据链驱动�
 
 导入 patch 的 `source` 字段为 `'import_analysis'`。Phase 1 的合并策略：
 
-- 用户在 IMPORT_ANALYSIS 阶段确认导入结果后，Director 一次性触发所有导入 patch 合并
+- Director 仅对作者已明确采纳、来源仍有效的候选发起合并。确认导入结构、同意分析、批量批准已有正文均不等同于采纳全部推断。未确认或有歧义的候选单独保留。
 - 合并失败的 patch（如对齐冲突、跨 patch 引用断裂）保留为 `pending`，提示用户分批处理
 - 导入 patch 的 EventStore 事件 `kind = 'graph.patch_merged'`，`cause_event_id` 指向 `import.analysis_confirmed`
 
@@ -508,7 +511,7 @@ LLM 调用失败（超时、网络中断、内容拦截）时：
 
 ## 11. Phase 1 边界与约束
 
-- 仅两路触发入口：章节路径 + 导入路径；不开放手动全量重建
+- 触发与补跑见 §3.1。作者从原件修订，图谱只读。
 - 不出 LLM 自评置信度数值；改用规则化结构化标签（`provenance` / `alignment_status` / `requires_review`）
 - 不做实体自动合并的最终判定——`candidate_match` / `ambiguous` 一律 `requires_review: true`
 - 单次抽取覆盖 10 类实体 + 关系层（单 LLM 调用，prompt 内部分段）

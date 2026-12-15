@@ -810,7 +810,9 @@ packages/shared/src/api/
 
 ## 6. M1 API 范围与清单
 
-M1 API 只服务“单用户单项目最小闭环”：登录态 → 默认 tenant → 创建项目 → Director 灵感对话 → 简化大纲 / 规则 → 创建章节 → Writer 生成 → Reviewer textual → 用户保存版本。GraphBuilder pending、Stylist、导入、图谱可视化、完整结构化审核、支付与管理后台不进入 M1 API。
+本节描述已交付或已定义的基础链路，从登录和项目创建到灵感对话、大纲、章节写作、文本审核及作者决定。当前接口不含五类材料迁入、GraphBuilder、Stylist、图谱可视化、完整结构化审核、支付或管理后台。
+
+**M1 产品增量与接口分开验收。** [验收范围 §4.5](../../implementation-plan.md)已纳入 #350–#355。§10.1 仅为委托和手写的契约候选。历史恢复、Markdown 迁入、批量确认既有定稿、完整阅读和故障自助恢复仍需确认各自接口、状态、数据与错误语义。不得把既有定稿确认伪装成平台审核通过，或据此开放新写章节跳过审核。
 
 M1 认证由**后端自管 session**（方案甲，见 §1.3a）：dev-only 登录写 `sessions` 表 + 下发 cookie，后端校验 session 推导 `TenantContext`。本项目不自研注册、邮箱验证、密码 hash；M1 不跑 NextAuth 运行时（`sessions` 表保持 NextAuth 兼容，真 OAuth 留 Phase 2）。
 
@@ -2559,6 +2561,92 @@ M1 API 相关任务完成时必须满足：
 - `publish` / `revert` 不使用 git reset，必须通过新 commit 表达版本变化。
 - 后端结构化日志覆盖 request start / completed / failed，且不包含正文全文、完整 prompt、cookie、CSRF token、provider key。
 - 前端 fetch wrapper 自动生成 / 传递 `trace_id`，并保留 `request_id` / `trace_id` 供错误 toast 展示“错误编号”。
+
+### 10.1 Director 组织起草与作者手写的契约候选
+
+[产品方向](../../frontend/director-and-author.md)已确认。以下是对 §7.1–7.5、§8.3–8.4、§9 的待确认增量。尚未开放新协议。
+用明确的委托动作区分讨论、写候选稿、采用和送审。作者的一次起草委托足以让 Director 组织内部任务，不要求逐步确认。
+
+#### 无输入启动
+
+- 登录后在允许新建时从空作品列表点“帮我写第一章”即授权创建新作品、空白章和发起本轮起草。已有作品从确定的项目和目标章开始。
+  新书名缺省为“未命名作品”，重复时提供递增序号。创建参数沿用现有模板与引导默认值，不能把自动填入的题材当成作者确认的创作要求。项目创建重放复用冻结的书名，
+  只有明确 `project.title_conflict` 时才可换名重试。新章缺省为“第一章”。有同章安排时精确匹配其卷，否则按 §7.5 用默认卷。
+- 复用项目与章节创建命令，各步冻结独立操作身份和请求。发消息前核实已返回的项目和章节，不预造大纲、Rule、灵感消息或阶段事件。
+  同一委托连点只执行一次。网络未知先用原键核对。部分完成则回到已建作品从未完成步骤继续，不靠名字认领其他作品或重复创建。
+  “我自己写”只走必要的创建与恢复，不进入模型路径。
+  自动创建只保留本次启动的操作标识、缺省参数、已确认的资源引用和进度，按登录代次与本人分区。重载后先核实权限并对账，
+  不从书名反查身份。失去记录时回到可见作品，不能再自动新建一本。
+- 起草只授权产出候选，不打开 `auto_advance`，不修改已确认结构、工作稿或正式版本，不触发审核决定。三种引导档位都可直接委托。
+
+#### 主会话管理委托
+
+沿用唯一主会话、同步 POST 与历史 GET。请求可带 `workspace`，省略时完全沿用 §7.3 灵感协议和请求哈希。提供时限普通项目
+`INSPIRATION / OUTLINE`。支持先写再问，不以推进项目阶段为前提。快捷操作使用按钮表达的自然语言作为 `content`，无需作者键入。
+使用已有 `client_message_id`、幂等键、同步响应和聊天文本上限。项目、权限和身份仍由服务端核实。
+
+| workspace.kind | 意图与目标 | 可选的 assistant_message.proposal |
+|---|---|---|
+| `outline` | 编辑用 `node_id + revision`，新建用 `parent_id`，根为 null | `{kind: "outline", title, body}`，单个条目 |
+| `chapter_plan` | `chapter_number + volume_id`，默认卷用 null。修改带 `rule_id + revision`。可选 `outline_id + outline_revision` | `{kind: "chapter_plan", plot?, narration?, ending?}`，至少一项 |
+| `chapter` | `chapter_id + chapter_revision + base_git_ref + draft_revision`。动作 `action` 为 `auto / discuss / draft / continue / rewrite`。范围 `scope` 为 `book / chapter / selection` | 讨论可以仅回复文字。委托写作返回 `{kind: "writing", writing_id}`，指向本次任务 |
+
+- `draft` 输出完整一章，`continue` 只输出续文，`rewrite` 按本章或选段范围改写。快捷操作直接携带明确动作。
+  自由对话使用 `auto`，由 Director 理解意图，明确的本章起草请求可在本轮内派发候选任务。`discuss` 只读。目标不明先请作者点选。不得从历史消息、引文、书稿或模型返回的标识中推导授权。
+  只问问题不产生写作任务。每次委托最多一个 Writer 子任务。只读旁路不参与调度。
+- 范围缺省为本书。按任务读取同项目大纲、安排、相关角色与前文、当前可用工作稿或正式稿、相关报告，以实际可读材料为准。
+  当前章优先使用经核实的最新工作稿，空串仍是稿。作者本地有更新先同步或选择使用哪一版，冲突、来源未知或超限不能悄悄改用旧版。
+  `chapter` 仅取本章及对应安排。`selection` 仅提供作者问题与选段，不带其余正文、安排或历史。
+  仅该范围带 `selection: {start, end}`，指向已核实正文的 Unicode 码点左闭右开区间。必须非空、未越界，无法映射则保留原文并要求重选。
+  正文由服务端按引用读取，聊天 `content` 只载作者问题，沿用 4,000 上限。历史仅保留版本与范围，不额外复制正文。
+- 采用 `director_planning` 任务，复用 §7.3 的主会话租约、计量、配对、重放与恢复。先核实归属、可见性、去重和版本，冻结阶段、目标、实际依据和对应版本。
+  声明新安排但已有同章记录用 `rule.chapter_conflict`。身份和版本错误沿用对应资源的 not_found、revision_conflict、git_ref_conflict。
+  锚点取得后阶段或所依据资源发生变化，沿用 `409 director.turn_superseded`，保留已存问题，不派发旧任务。成功重放返回原结果。
+- POST 和 GET 的 user 行可带 `workspace`，director 行可带 `proposal`，旧行省略新增字段。历史 GET 用可选 `include_workspace=true` 显式请求扩展，
+  默认仍兼容严格旧客户端。只返回经校验的作者可见解释和类型匹配的候选，额外命令、无效结构或越界输出记内部 `llm.schema_validation_failed`，
+  重试耗尽沿用 `503 llm.gateway_circuit_tripped`。回复、计划和正文分别做安全检查。裸模型结构不得直出。
+
+#### Writer 候选和恢复
+
+1. Director 归纳需求。无已有安排且作者要求代拟时，起草所需的临时方向、开篇情节、人物及写法一次形成。任务内使用这份候选安排，
+   不写正式设定。Writer 仅执行该任务。主回复与唯一写作请求同一事务提交，随后释放主会话的回合锁。任务进度附着于原回复，不向对话尾部乱插消息。
+2. 新增只读 `GET /api/v1/projects/{project_id}/director/writings/{writing_id}`，按登录用户、租户、项目与未删除目标章校验。不可见统一
+   `404 director.writing_not_found`。使用 `Cache-Control: no-store`。响应含 `writing_id, chapter_id, action, status, basis`，
+   `basis` 给出实际使用的材料及其版本。状态为 `queued / running / outcome_unknown / ready / failed / superseded`。仅 ready 返回
+   `text` 及可选的 `outline, chapter_plan`，失败给出可转译的原因，不把长正文放入消息列表。正文遵守编辑器 500,000 码点上限。
+3. 受管任务以稳定的 `writer_task_id` 认领、续租和恢复。使用 `writer_proposal`，沿用 Writer 的上下文、网关、计量和内容检查，
+   不走 §7.5 会自动写版本并触发审核的 `/generate`。外呼前登记本次尝试，物理调用逐次计量。租约过期只允许接手核对。
+   无法证明外呼结果时进入 `outcome_unknown`，只读对账，不盲目重发。确认未执行或已有可核对结果后，才按原身份继续或恢复。写回前复核执行权、作品可写性与依据。
+   依据变化则标记 superseded。已完成后又修改的候选只供对照。任务不能重写或清理作者稿件。
+4. 重连先按原消息身份与写作引用读取，不重新派发。明确终态失败后再发起的新委托用新键。“换一版”同理。主消息成功只表示已安排，
+   Writer 结果 ready 才能表示已经写好。无论在哪一步失败，均能继续手写。
+5. 采纳走已有编辑器，复核当前身份、章、原始依据、编辑代次、范围与选区。整章先对比，续写只插入新增部分，选段改写只替换选中原文。
+   导入前校验合并后的整章码点和请求字节上限。超限可读、可另存，不截断。导入为工作稿后可撤销和继续编辑。保存本章安排、首版送审与最终通过分别由作者确认。任何重放均不能再次应用。审核后由 Director 解释结果。
+
+#### 手改与采纳共用的数据路径
+
+- 保留 §7.4 的完整对象替换语义。新大纲的元数据默认留空，修改时省略。节点类型、父级与顺序取自操作位置，建议不能更改。
+  情节映射到 `detailed_outline`，叙述要求与结尾分别映射到 `writing_constraints.author_note` 和 `hook_design.ending` 字符串。
+  新建未填项省略。修改时以该 revision 的完整快照为基础，仅替换明确编辑的文字，显式清空仅删该键，其余顶层字段省略。
+- 兼容历史 `ending_hook` 单一文本，按原键修改。历史视角、语气等独立设置按原义显示，枚举用作者能读懂的词，禁止当成作者备注重建。遇到同名非文本、多个同义来源或无损往返无法证明时，保留原对象，提示哪项无法直接修改。
+  其他安全字段仍可单独保存。未触及的历史数据、作者意图及其顺序原样保留，复用现有深层对象安全处理与完整大小校验。
+  `author_intents` 仍由意图编辑器维护。版本冲突先保留手改再重读，禁止自动覆盖或把未选择的字段置空。
+
+#### 允许作者从空白起稿
+
+- 使用 §7.5 现有创建章节命令，`rule_id` 可省略。除原有可编辑状态外，仅对 `BACKLOG` 且 `draft_substate=null`、
+  `git_ref=null` 且无正式历史的章节开放草稿 PATCH 和 discard。服务端在同一章节锁内核实，保留 #329 冲突优先级与显式采用约束。
+  已知章节 revision 配 null 引用是合法依据，依据未知仍拒绝。空串是稿，打开空白时不主动 PATCH。
+- 旧 `/generate` 同章保护双向生效。Writer 从 BACKLOG 开始前，在状态迁移锁内检查无服务端工作稿，已有稿含空串拒绝直接生成正式版本，
+  沿用 `409 chapter.invalid_transition`。先进入生成则后到的手稿写入沿用 `422 chapter.edit_not_allowed`，保留本地稿。
+  本机另有未同步稿时先阻止本机生成。其他设备不可见的本地稿一旦发现依据变化必须提供取回途径。
+- 仅作者首次 publish 可由上述无正式版的 BACKLOG 进入 REVIEWING。要求非空白已同步草稿、`submit_for_review=true`、
+  本章 `review_rule_id + review_rule_revision`。空白正文沿用 `400 request.validation_failed`，未选择送审沿用
+  `422 review.intent_requires_review`。安排可以手写，Writer 的细纲必填条件不用于工作稿保存。
+  不放开 revert、审核决定或普通状态更新命令。既有状态上的版本保存规则保持不变。
+- 在外部写入前及最终事务分别核实来源、三项版本、状态与本章安排。沿用内容安全、幂等、失败恢复与关联事件。
+  首版来源为作者，版本登记、当前稿清理、状态推进与 `review.auto_requested` 只在同一最终事务成功后生效。
+  失败、断线或其他写者抢先提交均不可误清新稿，禁止补造 Writer 任务和审核结论。
 
 ## 关联文档
 

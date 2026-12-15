@@ -163,6 +163,10 @@ HTTP JSON。它不能为了“HTTP 是 sync”改走 `call()` / `meteredLlmCall`
 标识所有权：`task_id` 来自 Agent Runtime，`trace_id` 来自请求管线；Gateway 在每个物理 attempt
 外呼前生成新的 UUIDv7 `call_id` 与递增 `attempt_no`。provider 响应 request ID 只作诊断，不能替代系统 `call_id`，也不得进入 prompt。
 
+[直接起草候选](../api/m1-api-contract.md)拟使 `director_planning` 与 `writer_proposal` 分别使用 Director 与 Writer 的路由和预算，
+各有自己的任务身份与计量。父子任务在服务端协调。候选写作消费内部流并独立校验输出，通过后才登记完整结果，不能提前宣告正式生成成功。
+每次物理调用照常计量，明确区分演示与真实调用。未配置真实模型时不能将预设文本声称为针对作者作品的实际生成。
+
 ### 3.2 流式协议（SSE）
 
 ProviderAdapter 用原生 `fetch` 消费上游 SSE；Gateway 与 Agent 之间使用 transport-neutral observer，

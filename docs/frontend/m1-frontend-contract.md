@@ -574,6 +574,10 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
 
 ### 10.3 Workspace Shell
 
+> §10.3–10.6 保留 M1 已交付基线。[作者工作台](director-and-author.md)定义后续交互。
+> 实施增量时以自然语言输入和对话预览取代下文的 JSON 文本框、内部状态导航及冲突对象直出。
+> 继续复用原来的校验、冲突、对账与恢复协议，范围和接口以[候选 §10.1](../backend/api/m1-api-contract.md)确认为准。
+
 - 左侧导航：INSPIRATION、OUTLINE、RULES、WRITING；M1 不显示 Settings，后续由 #180 恢复。
 - 顶部显示项目标题、当前阶段、最近保存 / 生成状态。
 - 左侧名称表示工作台模块，其中 WRITING 导航到 Chapters；点击 Rules / WRITING 只切 URL 与主内容，不写项目状态。
@@ -735,8 +739,8 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
   `USER_REVIEW + latest_review`，invalidate `chapterRoot` false/true 与 chapter list，并把权威 current 交给 Reviewer feature；若其它 tab
   已推进到更高 revision 的 APPROVED/REVISING/BLOCKED 等后续状态，直接接受当前状态，不强求本 tab 必须观察到 USER_REVIEW。
 - failed-final 只显示 #191 的安全错误文案与缩短的 `request_id / task_id`；当前 DTO 没有 `trace_id`，禁止伪造 trace。章节仍锁在
-  REVIEWING，M1 不显示不可达的“修改正文/重新生成/重新审核”按钮，也不无限 polling。显式 retry 或退出 REVIEWING 的状态/API/event/
-  成本边界由非阻塞后续设计 #251 处理。
+  REVIEWING，现有 #162 不显示不可达的“修改正文/重新生成/重新审核”按钮，也不无限 polling。显式 retry 或退出 REVIEWING 的状态/API/event/
+  成本边界由 #251 设计。M1 整体验收另由 [#354](https://github.com/lyty1997/Narrative-Maestro/issues/354) 核对已保存文字的取回、手改与作者主动恢复，不能凭当前只读界面签收。
 - AutoReview 所有权止于上述 REVIEWING 状态、GET 轮询与 handoff；它不渲染报告字段，也不拥有 decision endpoint、action matrix、
   frozen request 或 settlement，这些只归 #165（#245–#247）。
 - Reviewer 折叠面板只消费当前 `USER_REVIEW + latest_review`，M1 固定展示 textual
