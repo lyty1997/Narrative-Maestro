@@ -287,6 +287,135 @@ describe("#210 二审 缓存与出站", () => {
     expect(t.f.draft.draft_content_temp).toBe("新");
     expect(t.f.copies.working?.content).toBe("新");
   });
+  it.each(["匹配", "换会话", "正文变化"] as const)(
+    "令牌预取期间读取失效，重读%s后再决定是否允许首次发送",
+    async (mode) => {
+      const sync = await t.enter(d.known);
+      const token = blocked<Response>();
+      t.csrf.mockReturnValueOnce(token.promise);
+      sync.change("我的稿件");
+      const save = sync.force(t.f.edit);
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        expect(t.csrf).toHaveBeenCalledOnce();
+        await t.client.invalidateQueries({ queryKey: body, refetchType: "none" });
+        if (mode === "换会话") t.f.draft = { ...d.known, draft_session_id: OTHER };
+        if (mode === "正文变化") t.f.changes = { content_markdown: "另一版" };
+      } finally {
+        token.finish(writerJson({ csrf_token: "later" }));
+      }
+      const result = await save;
+      expect(t.draftTraces[1]).toBeDefined();
+      if (mode === "匹配") {
+        expect(result?.write.body.draft_content_temp).toBe("我的稿件");
+        expect(t.wire).toHaveLength(1);
+        expect(t.f.copies.working?.sync_status).toBe("synced_to_l2");
+      } else {
+        expect(result).toBeNull();
+        expect(t.wire).toHaveLength(0);
+        expect(t.f.state.conflict?.work?.content).toBe("我的稿件");
+      }
+    }
+  );
+  it("无改动强制同步等待重新核实，仍先备份后写入", async () => {
+    const sync = await t.enter(d.known);
+    await t.client.invalidateQueries({ queryKey: key, refetchType: "none" });
+    const result = await sync.force(t.f.edit);
+    expect(result?.synced?.working?.content).toBe(d.known.draft_content_temp);
+    expect(t.wire).toHaveLength(1);
+    expect(t.calls.slice(2, 4)).toEqual(["GET " + chapter + "/draft", "PATCH " + chapter + "/draft"]);
+  });
+  it.each(["接手", "再次失效", "退役"] as const)("补读前后发生%s时旧输入没有发送资格", async (mode) => {
+    const sync = await t.enter(d.known);
+    const next = createDraftQuery(t.client, partition);
+    const original = t.f.state.snapshot;
+    sync.change("本页工作稿");
+    try {
+      if (mode === "接手") await next.reread(seen(), createUuidV7());
+      else {
+        await t.client.invalidateQueries({ queryKey: key, refetchType: "none" });
+        t.read.mockImplementationOnce(async () => {
+          if (mode === "退役") t.owner.rotateSession();
+          else await t.client.invalidateQueries({ queryKey: key, refetchType: "none" });
+          return writerJson(d.known);
+        });
+      }
+      await vi.advanceTimersByTimeAsync(6_000);
+      expect(t.wire).toHaveLength(0);
+      expect(t.query.current(original)).toBe(false);
+      if (mode === "接手") expect(next.current(original)).toBe(true);
+      expect(t.f.copies.working?.content).toBe("本页工作稿");
+    } finally {
+      next.release();
+    }
+  });
+  it("重读时输入换代，只保存新正文", async () => {
+    const sync = await t.enter(d.known);
+    const read = blocked<Response>();
+    t.read.mockReturnValueOnce(read.promise);
+    sync.change("旧");
+    await t.client.invalidateQueries({ queryKey: meta, refetchType: "none" });
+    try {
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(t.wire).toHaveLength(0);
+      expect(sync.change("新")).toBe(true);
+    } finally {
+      read.finish(writerJson(d.known));
+    }
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(t.wire).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(t.wire).toHaveLength(1);
+    expect(t.f.draft.draft_content_temp).toBe("新");
+  });
+  it("补读期间的最新输入在读取失败后仍有本机副本，不误报写入冲突", async () => {
+    const sync = await t.enter(d.known);
+    sync.change("先前");
+    await t.client.invalidateQueries({ queryKey: meta, refetchType: "none" });
+    t.read.mockImplementationOnce(() => {
+      sync.change("最新");
+      return writerFailure("system.dependency_unavailable", 503);
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(t.wire).toHaveLength(0);
+    expect(t.f.state).toMatchObject({ kind: "failed", dirty: true, conflict: null });
+    expect(t.f.copies.working).toMatchObject({ content: "最新", sync_status: "pending_save" });
+  });
+  it("补读期间主动退出先停发，取消退出后继续此次待同步输入", async () => {
+    const sync = await t.enter(d.known);
+    sync.change("最新");
+    await t.client.invalidateQueries({ queryKey: meta, refetchType: "none" });
+    const read = blocked<Response>();
+    t.read.mockReturnValueOnce(read.promise);
+    await vi.advanceTimersByTimeAsync(5_000);
+    const restore = sync.pauseForLogout();
+    read.finish(writerJson(d.known));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(t.wire).toHaveLength(0);
+    restore?.();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(t.wire).toHaveLength(1);
+    expect(t.f.draft.draft_content_temp).toBe("最新");
+  });
+  it("真实 409 后即使重读与原依据完全匹配，也不自动重发", async () => {
+    const sync = await t.enter(d.known);
+    t.write.mockReturnValueOnce(
+      Response.json(
+        {
+          error_code: "chapter.draft_revision_conflict",
+          params: {},
+          request_id: OTHER,
+          trace_id: TASK,
+          current: d.known
+        },
+        { status: 409 }
+      )
+    );
+    sync.change("我的稿件");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(t.f.state.kind).toBe("conflict");
+    expect(t.wire).toHaveLength(1);
+  });
   it("重读正文缺失或草稿不一致不能制造已确认的发布凭据", async () => {
     const sync = await t.enter();
     t.read.mockReturnValueOnce(writerJson(d.absent));

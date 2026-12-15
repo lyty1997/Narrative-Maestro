@@ -8,8 +8,10 @@
 
 import * as React from "react";
 import { presentApiError } from "../../api/errors.ts";
+import { QueryReadTimeoutError } from "../../api/query-cache.ts";
 import { ErrorReferences } from "../../ui/app-error-state.tsx";
 import type { DraftSync } from "./draft-sync.ts";
+import styles from "./editor.module.css";
 import { sameBasis } from "./startup.ts";
 import type { SyncState } from "./sync-state.ts";
 
@@ -45,9 +47,15 @@ function label(state: SyncState): string {
 
 export function SyncStatus({ sync }: Readonly<{ sync: DraftSync }>): React.ReactElement {
   const state = React.useSyncExternalStore(sync.subscribe, sync.getSnapshot, sync.getSnapshot);
-  const error = state.kind !== "stopped" && state.error ? presentApiError(state.error) : null;
+  const failure = state.kind === "stopped" ? null : state.error;
+  const error =
+    failure instanceof QueryReadTimeoutError
+      ? { message: "核实草稿超时。", references: [] }
+      : failure
+        ? presentApiError(failure)
+        : null;
   return (
-    <div>
+    <div className={styles["main"]}>
       <span role="status">
         {label(state)}
         {state.kind !== "stopped" && state.localFailure ? " 本地备份失败。" : null}

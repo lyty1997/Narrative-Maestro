@@ -120,7 +120,11 @@ export class EditorSession {
       const current = readCurrentChapterDetail(this.client, this.access.route, false, "command");
       if (current !== chapter || !editableStatus(chapter.status)) throw new DraftReadMismatchError();
       const store = this.access.store;
-      this.#query = createDraftQuery(this.client, store.lock.scope);
+      this.#query = createDraftQuery(this.client, store.lock.scope, () => {
+        // 回退结果重读不再借锁，草稿晚于章节返回时也要通知编辑面。借用中的界面由归还时更新。
+        const view = this.#view;
+        if (view.kind === "editing" && !view.borrowed && this.matches(view)) this.#show({ ...view });
+      });
       let unavailable = false;
       if (this.intent !== "compare") {
         try {

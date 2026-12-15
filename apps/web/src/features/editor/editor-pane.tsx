@@ -6,6 +6,7 @@
 
 "use client";
 import * as React from "react";
+import { scrollToPanel } from "../../ui/use-form-focus.ts";
 import { useQueryClient } from "@tanstack/react-query";
 import type { ChapterDetailSlotProps } from "../chapters/chapter-detail.tsx";
 import { editableStatus } from "../chapters/draft-basis.ts";
@@ -125,9 +126,14 @@ export function EditorPane({
         );
       return;
     }
+    if (state.kind === "conflict" || state.conflict) {
+      first.current = session.intent !== "discard";
+      return;
+    }
     if (first.current && current) {
       first.current = false;
-      if (state.kind !== "conflict") heading.current?.focus();
+      heading.current?.focus({ preventScroll: true });
+      if (session.intent !== "discard") scrollToPanel(heading.current);
       if (session.intent === "discard" && state.kind === "ready" && canDiscard)
         discard.controller.request(state);
     }
@@ -181,7 +187,10 @@ export function EditorPane({
           </p>
         </DraftBanner>
       ) : null}
-      <p className={styles["hint"]}>{basisLabel(visible.baseline)}</p>
+      <details className={styles["hint"]}>
+        <summary>查看工作稿的版本信息</summary>
+        <p>{basisLabel(visible.baseline)}</p>
+      </details>
       {view.borrowed ? <p role="status">本页正在核实审核决定或版本恢复，已暂停编辑。</p> : null}
       {!busy ? <SyncStatus sync={sync} /> : null}
       {!current &&

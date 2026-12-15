@@ -111,11 +111,7 @@ export function IntentRows({ rows, outline, change, editable }: IntentRowsProps)
                       </option>
                     ))}
                   </select>
-                  {linked ? (
-                    <small>
-                      {selected?.node.title ?? "未能读取关联节点"} · {linked}
-                    </small>
-                  ) : null}
+                  {linked && !selected ? <small>未能读取关联节点，请核对原关联。</small> : null}
                 </label>
                 {allowsPayoff(row.kind) || row.payoff !== "" ? (
                   <label>
@@ -133,7 +129,15 @@ export function IntentRows({ rows, outline, change, editable }: IntentRowsProps)
                   </label>
                 ) : null}
                 <div className={styles["bar"]}>
-                  <small>标识 {row.id}</small>
+                  <details>
+                    <summary>查看编号</summary>
+                    <small>标识 {row.id}</small>
+                    {linked ? (
+                      <small>
+                        {selected?.node.title ?? "原关联"} · {linked}
+                      </small>
+                    ) : null}
+                  </details>
                   <button
                     type="button"
                     aria-label={"移除" + label}

@@ -104,6 +104,18 @@ export function consistentEditorRead({ scope, metadata, chapter, draft }: Editor
 }
 
 /** 只使用草稿身份、依据与原文。展示时间不能决定是否是作者刚看到的那一份。 */
+export function sameEditorDraft(expected: Readonly<DraftResource>, draft: Readonly<DraftResource>): boolean {
+  return (
+    expected.chapter_id.toLowerCase() === draft.chapter_id.toLowerCase() &&
+    expected.draft_revision === draft.draft_revision &&
+    expected.has_unpublished_draft === draft.has_unpublished_draft &&
+    expected.draft_content_temp === draft.draft_content_temp &&
+    expected.draft_base_chapter_revision === draft.draft_base_chapter_revision &&
+    expected.draft_base_git_ref === draft.draft_base_git_ref &&
+    expected.draft_session_id === draft.draft_session_id
+  );
+}
+
 export function matchesEditorRead(expected: EditorSnapshot, read: EditorRead): boolean {
   const { scope, chapter, draft } = read;
   return (
@@ -114,10 +126,7 @@ export function matchesEditorRead(expected: EditorSnapshot, read: EditorRead): b
     expected.baseline.base_git_ref === chapter.git_ref &&
     expected.baseline.draft_revision === draft.draft_revision &&
     expected.published === (chapter.content_markdown ?? null) &&
-    expected.draft.draft_content_temp === draft.draft_content_temp &&
-    expected.draft.draft_base_chapter_revision === draft.draft_base_chapter_revision &&
-    expected.draft.draft_base_git_ref === draft.draft_base_git_ref &&
-    expected.draft.draft_session_id === draft.draft_session_id
+    sameEditorDraft(expected.draft, draft)
   );
 }
 

@@ -6,7 +6,7 @@
 
 import { createUuidV7 } from "@narrative-maestro/shared";
 import { ApiError } from "../../api/client.ts";
-import { waitForOperation, waitForWriteOperation } from "../../api/operation-utils.ts";
+import { waitForOperation, waitForWriteOperation, WriteDispatch } from "../../api/operation-utils.ts";
 import { withQueryReadTimeout } from "../../api/query-cache.ts";
 import type { AuthTransitionCheckpointConsumer } from "../auth/cleanup.ts";
 import type { ChapterWriteLease } from "../chapters/write-access.ts";
@@ -49,6 +49,7 @@ interface Attempt {
 }
 
 class Superseded extends Error {}
+class MissingDraftRead extends DraftReadMismatchError {}
 type SaveResult = SavedDraft | null;
 type ResultKind = "accepted" | "conflict" | "unknown" | "failed";
 type UnloadTarget = Pick<Window, "addEventListener" | "removeEventListener">;
@@ -467,10 +468,10 @@ export class DraftSync implements AuthTransitionCheckpointConsumer {
     const write = draftWrite(seen, edit.content, this.#backup.session, conflict ? "adopt" : "save");
     const attempt = { edit, seen, write, conflict };
     const flight = Promise.resolve()
-      .then(() =>
-        stale ? this.#settle(attempt, "conflict", new DraftReadMismatchError()) : this.#perform(attempt)
-      )
+      .then(() => this.#perform(attempt, stale))
       .catch((error: unknown) => {
+        // 补读失败也会清掉后续定时器，先按原依据保全等待期间的新输入。
+        if (this.#active() && this.#state.kind === "saving" && this.#state.dirty) this.#freeze(attempt);
         this.#fail(error);
         return null;
       })
@@ -486,32 +487,54 @@ export class DraftSync implements AuthTransitionCheckpointConsumer {
 
   #assertSend(attempt: Attempt): void {
     const state = this.#state;
-    if (
-      !this.#active() ||
-      state.kind !== "saving" ||
-      !this.#backup.available() ||
-      !this.ports.current(attempt.seen)
-    )
+    if (!this.#active() || state.kind !== "saving" || !this.#backup.available())
       throw new DraftReadMismatchError();
     // 令牌预取、CSRF 重新准备以及真实出站之间都可能产生了新输入。尚未发送的旧内容直接作废。
-    if (!attempt.conflict && state.edit !== attempt.edit) throw new Superseded();
+    if (!attempt.conflict && (this.#leaving || state.edit !== attempt.edit)) throw new Superseded();
+    if (!this.ports.current(attempt.seen)) throw new MissingDraftRead();
   }
 
-  async #perform(attempt: Attempt): Promise<SaveResult> {
+  async #perform(attempt: Attempt, recheck: boolean): Promise<SaveResult> {
+    if (!this.#active()) return null;
+    if (recheck) {
+      // 后台 GET 也会短暂撤销写入资格。仅未发送的普通保存可补读一次，冲突选择须重新确认。
+      if (attempt.conflict) return this.#settle(attempt, "conflict", new DraftReadMismatchError());
+      const { snapshot, read } = await this.#read(attempt.write.traceId);
+      if (!this.#active()) return null;
+      if (!matchesEditorRead(attempt.seen, read)) {
+        this.#freeze(attempt);
+        this.#conflict(attempt, snapshot, new DraftReadMismatchError());
+        return null;
+      }
+      // 未修改的强制同步在确认原依据之前不能创建或覆盖工作稿。
+      const state = this.#writable();
+      if (state?.edit === attempt.edit && !state.dirty)
+        this.#backup.checkpoint(attempt.edit, attempt.seen.baseline);
+    }
+    const dispatch = new WriteDispatch();
     try {
       const receipt = await waitForWriteOperation(
         (signal, guard) => this.ports.send(attempt.write, signal, guard),
         this.#stop.signal,
         () => {
           this.#assertSend(attempt);
-        }
+        },
+        dispatch
       );
       if (!this.#active()) return null;
       if (!confirmsDraft(attempt.write, receipt)) throw new Error("草稿保存回执与原请求不符。");
     } catch (error) {
       if (!this.#active()) return null;
       if (error instanceof Superseded) {
+        // 主动退出取消后，恢复已到期、但仍未出站的保存。更新的输入有自己的计时器。
+        if (this.#leaving && this.#state.kind === "saving" && this.#state.edit === attempt.edit)
+          this.#due = "limit";
         this.#notify({ kind: "ready" });
+        return null;
+      }
+      if (error instanceof MissingDraftRead && !dispatch.mayHaveWritten) {
+        if (!recheck) return this.#perform(attempt, true);
+        this.#fail(error);
         return null;
       }
       const status = error instanceof ApiError ? error.httpStatus : undefined;

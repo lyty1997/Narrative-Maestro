@@ -73,7 +73,11 @@ const click = (name: string): void => {
   fireEvent.click(button(name));
 };
 const toggle = () => screen.getByRole("checkbox", { name: "保存后重新提交审核" });
-const subject = () => screen.getByRole("textbox", { name: "版本备注（可选）" });
+function subject(): HTMLElement {
+  const label = screen.getByText("填写版本备注（可选）");
+  if (!label.closest("details")?.open) fireEvent.click(label);
+  return screen.getByRole("textbox", { name: "版本备注（可选）" });
+}
 const change = (value: string): void => {
   fireEvent.change(subject(), { target: { value } });
 };
@@ -96,6 +100,11 @@ describe("#213 作者确认与重审选项", () => {
     const dialog = screen.getByRole("dialog");
     expect(button(back)).toHaveFocus();
     expect(toggle()).not.toBeChecked();
+    expect(screen.getByLabelText("版本备注（可选）")).not.toBeVisible();
+    const basis = screen.getByText("查看保存依据");
+    expect(basis.closest("details")?.open).toBe(false);
+    fireEvent.click(basis);
+    expect(basis.closest("details")).toHaveTextContent(/Git /u);
     expect(subject()).toHaveDisplayValue(/^Manual edit at \d\d:\d\d$/u);
     expect(dialog).toHaveTextContent("原报告将不能用于审核决定");
     expect(dialog.querySelector("pre")?.textContent).toBe(official);
@@ -156,9 +165,11 @@ describe("#213 作者确认与重审选项", () => {
     expect(toggle()).not.toBeChecked();
     expect(screen.getByRole("dialog")).toHaveTextContent("保留已通过状态");
     change("𠮷".repeat(140));
+    fireEvent.click(screen.getByText("填写版本备注（可选）"));
     expect(button(confirm)).toBeEnabled();
     fireEvent.click(toggle());
     expect(button(confirm)).toBeDisabled();
+    expect(screen.getByRole("alert")).toBeVisible();
     expect(screen.getByRole("alert")).toHaveTextContent("160");
     expect(screen.getByRole("dialog")).toHaveTextContent("重新进入审核");
     expect(f.attempts).toHaveLength(0);

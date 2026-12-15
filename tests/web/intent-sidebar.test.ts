@@ -135,6 +135,8 @@ describe("#188 本章创作意图", () => {
       expect(panel().getByText(/当前规则第 8 版/u)).toBeVisible();
       expect(panel().getByText(/最近报告使用规则第 7 版/u)).toBeVisible();
       expect(panel().getByText(/必须重新审核/u)).toBeVisible();
+      expect(panel().getByText("标识 " + id)).not.toBeVisible();
+      fireEvent.click(panel().getByText("查看编号"));
       expect(panel().getByText("标识 " + id)).toBeVisible();
       expect(button("保存版本")).toBeEnabled();
       expect(t.writes).toEqual([]);

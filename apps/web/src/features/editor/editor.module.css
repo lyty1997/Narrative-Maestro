@@ -21,6 +21,15 @@
   margin: 0;
   line-height: 1.4;
 }
+.pane h2 {
+  scroll-margin-top: 0.75rem;
+}
+.pane summary {
+  width: fit-content;
+  cursor: pointer;
+  font-weight: 600;
+  padding-block: 0.35rem;
+}
 .pane h2:focus {
   outline-offset: 0.3rem;
 }
@@ -88,6 +97,26 @@
 }
 .pane {
   container-type: inline-size;
+}
+@container (max-width:32rem) {
+  .main {
+    gap: 0.5rem;
+  }
+  .actions {
+    gap: 0.4rem;
+  }
+  .actions button {
+    padding-inline: 0.45rem;
+  }
+  .draft {
+    gap: 0.35rem;
+    padding: 0.6rem;
+  }
+}
+@media (max-width: 540px) {
+  .pane {
+    gap: 0.5rem;
+  }
 }
 @container (min-width:54rem) {
   .workspace[data-sidebar="true"] {

@@ -57,9 +57,6 @@ function Confirm({
         </button>
       }
     >
-      <p className={styles["basis"]}>
-        {basisLabel(seen.baseline)} · 规则第 {policy.rule?.revision} 版
-      </p>
       <p>
         {proposal.edit.content === seen.published
           ? "正文与当前正式版相同，保存时仍会同步这份原文。"
@@ -69,24 +66,33 @@ function Confirm({
         <summary>查看待保存的正文</summary>
         <pre tabIndex={0}>{proposal.edit.content === "" ? "（空内容）" : proposal.edit.content}</pre>
       </details>
-      <label className={styles["subject"]}>
-        版本备注（可选）
-        <input
-          value={subject}
-          autoComplete="off"
-          placeholder={proposal.subject}
-          onChange={(e) => {
-            setSubject(e.currentTarget.value);
-          }}
-          aria-invalid={!!warning}
-          aria-describedby={warning ? note : undefined}
-        />
-      </label>
+      <details className={styles["copy"]}>
+        <summary>填写版本备注（可选）</summary>
+        <label className={styles["subject"]}>
+          版本备注（可选）
+          <input
+            value={subject}
+            autoComplete="off"
+            placeholder={proposal.subject}
+            onChange={(e) => {
+              setSubject(e.currentTarget.value);
+            }}
+            aria-invalid={!!warning}
+            aria-describedby={warning ? note : undefined}
+          />
+        </label>
+      </details>
       {warning ? (
         <p id={note} role="alert" className={styles["warning"]}>
           {warning}
         </p>
       ) : null}
+      <details className={styles["copy"]}>
+        <summary>查看保存依据</summary>
+        <p className={styles["basis"]}>
+          {basisLabel(seen.baseline)} · 规则第 {policy.rule?.revision} 版
+        </p>
+      </details>
       <label className={styles["choice"]}>
         <input
           type="checkbox"

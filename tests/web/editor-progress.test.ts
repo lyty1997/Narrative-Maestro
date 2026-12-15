@@ -6,7 +6,8 @@
  * 文件摘要：审核章节刷新、保存结果未知与保全失败交织时的写入和离开限制。
  */
 
-import { act, screen, waitFor } from "@testing-library/react";
+import { focusManager } from "@tanstack/react-query";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, it, expect, vi } from "vitest";
 import { readFreshChapterDetail } from "../../apps/web/src/features/chapters/use-chapter-detail.ts";
 import { delayedRead } from "../helpers/browser-chapter-locks.ts";
@@ -18,13 +19,14 @@ import {
   button,
   click,
   change,
+  source,
   shell,
   savedLocal,
   storageKey,
   denyBackup
 } from "../helpers/editor-session.ts";
-import { draft, route } from "../helpers/revert.ts";
-import { writerJson } from "../helpers/writer-stream.ts";
+import { draft, info, route } from "../helpers/revert.ts";
+import { writerFailure, writerJson } from "../helpers/writer-stream.ts";
 vi.mock("../../apps/web/src/features/auth/provider.tsx", () => ({ useAuthSession: () => editorAuth }));
 setupEditorRoute();
 
@@ -52,6 +54,153 @@ async function open() {
   return { app, t, go, ask, refresh };
 }
 describe("#214 跨模块进度与写入权", () => {
+  it.each(["正文先失败", "元数据先成功", "元数据超时", "正文失败后连续超时"] as const)(
+    "自动保存回读时%s，本机配额不足仍能核实并保存后续输入",
+    async (order) => {
+      const t = editorFixture();
+      const app = await t.open();
+      await click(entry);
+      await click("查看源码");
+      const metadata = delayedRead<Response>();
+      const retryMetadata = delayedRead<Response>();
+      const body = delayedRead<Response>();
+      t.metadata.mockReturnValueOnce(metadata.promise);
+      t.chapter.mockReturnValueOnce(body.promise);
+      const quota = denyBackup();
+      vi.useFakeTimers();
+      const tick = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+      try {
+        change("内容一");
+        await tick(5_050);
+        expect(t.f.draft).toMatchObject({ draft_content_temp: "内容一", draft_revision: 5 });
+        const request = app.requests.findLast((r) => r.path === info);
+        expect(source().closest("[inert]")).toBeNull();
+        change(work);
+        expect(source()).toHaveValue(work);
+        const current = t.f.snapshot();
+        if (order === "元数据先成功") {
+          metadata.resolve(writerJson(current.metadata));
+          await tick(20);
+        }
+        body.resolve(
+          order === "元数据超时" ? writerJson(current.chapter) : writerFailure("gitea.unavailable", 503)
+        );
+        await tick(20);
+        if (order === "元数据超时" || order === "正文失败后连续超时") {
+          await tick(30_000);
+          expect(request?.init.signal?.aborted).toBe(true);
+          expect(button(check).closest("[inert]")).not.toBeNull();
+          if (order === "正文失败后连续超时") {
+            t.metadata.mockReturnValueOnce(retryMetadata.promise);
+            fireEvent.click(button("重新读取"));
+            await tick(30_050);
+            expect(app.requests.findLast((r) => r.path === info)?.init.signal?.aborted).toBe(true);
+          }
+          expect(screen.getByText("章节信息刷新超时")).toBeVisible();
+          expect(shell().getByText("核实草稿超时。")).toBeVisible();
+          const retry = button("重新读取");
+          expect(retry.closest("[inert]")).toBeNull();
+          const before = app.requests.length;
+          fireEvent.click(retry);
+          await tick(50);
+          expect(app.requests.slice(before).map((r) => r.path)).toEqual([info]);
+        } else if (order === "正文先失败") {
+          expect(request?.init.signal?.aborted).toBe(false);
+          metadata.resolve(writerJson(current.metadata));
+          await tick(20);
+        }
+        expect(t.locks.held.size).toBe(1);
+        expect(savedLocal()?.working).toBeFalsy();
+        expect(shell().getByText(work)).toBeVisible();
+        expect(button(check).closest("[inert]")).toBeNull();
+        expect(button("保存版本")).toBeDisabled();
+        await tick(5_100);
+        expect(t.writes).toHaveLength(1);
+        quota.mockRestore();
+        fireEvent.click(button(check));
+        await tick(50);
+        expect(source()).toHaveValue(work);
+        expect(t.writes).toHaveLength(1);
+        await tick(5_100);
+        expect(t.writes.map((w) => w.path)).toEqual([draft, draft]);
+        expect(t.f.draft).toMatchObject({ draft_content_temp: work, draft_revision: 6 });
+        expect(savedLocal()?.working).toMatchObject({
+          content: work,
+          sync_status: "synced_to_l2",
+          draft_revision: 6
+        });
+      } finally {
+        metadata.resolve(writerJson(t.f.snapshot().metadata));
+        retryMetadata.resolve(writerJson(t.f.snapshot().metadata));
+        body.resolve(writerJson(t.f.snapshot().chapter));
+        await tick(50);
+        vi.useRealTimers();
+      }
+    }
+  );
+  it("元数据先临时失败也要接收随后正文的撤权结果，清除编辑面并归还锁", async () => {
+    const { t } = await open();
+    const body = delayedRead<Response>();
+    t.metadata.mockImplementationOnce(() => writerFailure("system.dependency_unavailable", 503));
+    t.chapter.mockReturnValueOnce(body.promise);
+    vi.useFakeTimers();
+    try {
+      change("保存后核实访问权限");
+      await act(() => vi.advanceTimersByTimeAsync(5_050));
+      expect(t.writes).toHaveLength(1);
+      expect(t.locks.held.size).toBe(1);
+      body.resolve(writerFailure("chapter.not_found", 404));
+      await act(() => vi.advanceTimersByTimeAsync(100));
+      expect(screen.getByText(/无法继续核实章节访问权限/u)).toBeVisible();
+      expect(screen.queryByRole("region", { name: "作者编辑" })).toBeNull();
+      expect(t.locks.held.size).toBe(0);
+      expect(t.writes).toHaveLength(1);
+    } finally {
+      body.resolve(writerJson(t.f.snapshot().chapter));
+      vi.useRealTimers();
+    }
+  });
+  it("聚焦重读跨过五秒保存，原依据核实后只同步一次", async () => {
+    const t = editorFixture();
+    await t.open();
+    await click(entry);
+    await click("查看源码");
+    vi.useFakeTimers();
+    const tick = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+    const pending = delayedRead<undefined>();
+    const before = t.metadata.mock.calls.length;
+    try {
+      await tick(15_001);
+      change(work);
+      await tick(4_850);
+      t.metadata.mockImplementation(async () => {
+        await pending.promise;
+        return writerJson(t.f.snapshot().metadata);
+      });
+      await act(async () => {
+        focusManager.setFocused(false);
+        focusManager.setFocused(true);
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(t.metadata.mock.calls.length).toBeGreaterThan(before);
+      await tick(600);
+      expect(t.writes).toEqual([]);
+      expect(savedLocal()?.working?.content).toBe(work);
+    } finally {
+      await act(async () => {
+        pending.resolve(undefined);
+        focusManager.setFocused(undefined);
+        await vi.advanceTimersByTimeAsync(100);
+      });
+      vi.useRealTimers();
+    }
+    expect(t.writes.map((w) => w.path)).toEqual([draft]);
+    expect(t.f.draft).toMatchObject({ draft_revision: 5, draft_content_temp: work });
+    expect(savedLocal()?.working).toMatchObject({ sync_status: "synced_to_l2", draft_revision: 5 });
+    expect(shell().getByText(/草稿已保存到云端/u)).toBeVisible();
+    expect(shell().getByRole("textbox", { name: "Markdown 源码" })).toHaveValue(work);
+    expect(button("保存版本")).toBeEnabled();
+  });
   it.each(["已提交", "从未提交", "其他端进度"] as const)(
     "保存丢响应 %s，不因元数据改变自动离开或再发，手动核实前保持只读",
     async (mode) => {

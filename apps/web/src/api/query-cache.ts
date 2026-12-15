@@ -184,9 +184,12 @@ export async function readWithQuerySignal<T>(
   }
 }
 
+type ReadFailurePolicy = "cancel-siblings" | "settle-all";
+
 async function invalidateAndConfirmReads(
   client: QueryClient,
   filters: QueryFilters,
+  failurePolicy: ReadFailurePolicy,
   signal?: AbortSignal
 ): Promise<void> {
   const cache = client.getQueryCache();
@@ -201,7 +204,12 @@ async function invalidateAndConfirmReads(
       return Promise.reject(new Error("活动查询尚未完成，网络读取已暂停"));
     return query.promise;
   });
-  await Promise.all([invalidation, ...reads]);
+  const pending = [invalidation, ...reads.filter((read) => read !== undefined)];
+  if (failurePolicy === "settle-all") {
+    const results = await Promise.allSettled(pending);
+    const failure = results.find((result) => result.status === "rejected");
+    if (failure) throw failure.reason;
+  } else await Promise.all(pending);
   for (const { query, updates } of active) {
     const state = query.state;
     if (state.status === "error")
@@ -217,7 +225,8 @@ async function replaceActiveReads(
   client: QueryClient,
   filters: QueryFilters,
   signal?: AbortSignal,
-  traceId?: string
+  traceId?: string,
+  failurePolicy: ReadFailurePolicy = "cancel-siblings"
 ): Promise<void> {
   signal?.throwIfAborted();
   if (isRetiredSessionQueryClient(client)) throw new DOMException("Session 已轮换", "AbortError");
@@ -226,7 +235,7 @@ async function replaceActiveReads(
     client,
     filters,
     signal,
-    () => invalidateAndConfirmReads(client, filters, signal),
+    () => invalidateAndConfirmReads(client, filters, failurePolicy, signal),
     traceId
   );
 }
@@ -266,7 +275,15 @@ export async function invalidateChapterDetails(
   signal?: AbortSignal,
   traceId?: string
 ): Promise<void> {
-  await replaceActiveReads(queryClient, { queryKey: qk.chapterRoot(chapterId) }, signal, traceId);
+  // 两种详情一起失效，但各自提交。正文暂时不可用时，取消元数据会使整页失去挂载依据，
+  // 连带销毁尚未备份的编辑内容。仍由同一 signal 限制等待，任一失败都不能确认写入。
+  await replaceActiveReads(
+    queryClient,
+    { queryKey: qk.chapterRoot(chapterId) },
+    signal,
+    traceId,
+    "settle-all"
+  );
 }
 
 export async function invalidateChapterVersionList(

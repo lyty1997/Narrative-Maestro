@@ -12,6 +12,7 @@ import { afterEach, beforeEach, vi } from "vitest";
 import ChapterDetailPage from "../../apps/web/app/projects/[projectId]/chapters/[chapterId]/page.tsx";
 import { disposeDefaultAuthEpochCoordinator } from "../../apps/web/src/api/browser-auth-epoch-platform.ts";
 import { createAppQueryClient } from "../../apps/web/src/api/query-policy.ts";
+import { WorkspaceActivityPublisherProvider } from "../../apps/web/src/features/workspace/activity-context.tsx";
 import { WorkspaceProjectProvider } from "../../apps/web/src/features/workspace/project-context.tsx";
 import { CHAPTER, PROJECT, OTHER, TASK } from "./writer-fixture.ts";
 import { LeaveContext, LeaveGuard } from "../../apps/web/src/ui/leave-guard.tsx";
@@ -76,6 +77,7 @@ export async function mountChapterWorkspace(
   clients.add(client);
   const { requests, fetcher } = writerFetch(serve);
   vi.stubGlobal("fetch", fetcher);
+  const publisher = { register: () => () => undefined };
   async function page(chapterId: string) {
     const view = await ChapterDetailPage({ params: Promise.resolve({ chapterId }) });
     const element = createElement(
@@ -83,7 +85,10 @@ export async function mountChapterWorkspace(
       { client },
       createElement(WorkspaceProjectProvider, {
         project: { ...workspaceProject, status },
-        children: createElement(LeaveContext.Provider, { value: guard }, view)
+        children: createElement(WorkspaceActivityPublisherProvider, {
+          publisher,
+          children: createElement(LeaveContext.Provider, { value: guard }, view)
+        })
       })
     );
     return strict ? createElement(StrictMode, null, element) : element;

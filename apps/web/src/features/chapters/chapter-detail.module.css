@@ -7,7 +7,8 @@
 .detail {
   display: grid;
   min-width: 0;
-  gap: 1.2rem;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.9rem;
   color: #202b27;
 }
 
@@ -18,19 +19,27 @@
   text-decoration: none;
 }
 
-.back:focus-visible {
+.back:focus-visible,
+.summary summary:focus-visible {
   outline: 3px solid rgb(47 109 84 / 30%);
   outline-offset: 3px;
 }
 
-.header h1,
-.summary h2 {
+.header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem 0.8rem;
+}
+
+.header h1 {
+  font-size: clamp(1.35rem, 3vw, 1.7rem);
   margin: 0;
   overflow-wrap: anywhere;
 }
 
 .eyebrow {
-  margin: 0 0 0.4rem;
+  margin: 0;
   color: #557263;
   font-weight: 700;
 }
@@ -39,7 +48,7 @@
   display: flex;
   flex-wrap: wrap;
   gap: 0.5rem;
-  margin: 0.8rem 0 0;
+  margin: 0;
 }
 
 .badges span {
@@ -60,7 +69,6 @@
   display: none;
 }
 
-.summary,
 .slot {
   min-width: 0;
   padding: 1.25rem;
@@ -69,29 +77,36 @@
   background: #fff;
 }
 
-.summaryHeading {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  gap: 0.5rem;
+.summary {
+  color: #42634f;
 }
 
-.summaryHeading p {
-  margin: 0;
-  font-size: 0.8rem;
-  color: #52665a;
+.summary summary {
+  cursor: pointer;
+  width: fit-content;
+  padding-block: 0.4rem;
 }
 
 .summary h2 {
-  font-size: 1.15rem;
+  display: inline;
+  margin: 0;
+  font-size: 0.92rem;
+}
+
+.refresh {
+  margin: 0;
+  font-size: 0.85rem;
+  color: #52665a;
 }
 
 .summary dl {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 1rem 1.5rem;
-  margin: 1.2rem 0 0;
+  padding: 1rem;
+  border-radius: 0.75rem;
+  background: #f6f8f5;
+  margin: 0.4rem 0 0;
 }
 
 .summary dt {
@@ -105,12 +120,44 @@
 }
 
 @media (max-width: 760px) {
-  .summary,
+  .detail {
+    gap: 0.65rem;
+  }
+
   .slot {
-    padding: 1rem;
+    padding: 0.85rem;
   }
 
   .summary dl {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.blocked {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem 1rem;
+  padding: 0.85rem;
+  background: #fff4e9;
+  color: #743e17;
+  border-radius: 0.7rem;
+}
+.blocked p {
+  flex-basis: 100%;
+  margin: 0;
+  line-height: 1.6;
+}
+.blocked a {
+  color: #215a42;
+  font-weight: 650;
+  text-underline-offset: 0.2em;
+}
+
+@media (max-width: 360px) {
+  .detail {
+    gap: 0.5rem;
+  }
+  .slot {
+    padding: 0.7rem;
   }
 }

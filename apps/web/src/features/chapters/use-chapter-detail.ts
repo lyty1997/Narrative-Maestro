@@ -18,12 +18,14 @@ import {
 import { useCallback, useLayoutEffect, useMemo, useState, useSyncExternalStore } from "react";
 
 import { isTemporaryApiReadFailure } from "../../api/client.ts";
+import { waitForOperation } from "../../api/operation-utils.ts";
 import {
   isTimedOutRefresh,
   QueryReadTimeoutError,
   readCommittedQuery,
   readWithQuerySignal,
-  UncommittedQueryError
+  UncommittedQueryError,
+  withQueryReadTimeout
 } from "../../api/query-cache.ts";
 import { qk } from "../../api/query-keys.ts";
 import { createChapterDetailQueryOptions } from "../../api/query-options.ts";
@@ -115,7 +117,12 @@ function assertCurrentRevision(client: QueryClient, chapter: Readonly<ChapterRes
   }
 }
 
-function chapterDetailOptions(client: QueryClient, chapterId: string, includeContent: boolean) {
+function chapterDetailOptions(
+  client: QueryClient,
+  chapterId: string,
+  includeContent: boolean,
+  source: "view" | "operation"
+) {
   const key = qk.chapter(chapterId, includeContent);
   const cached = () => client.getQueryCache().find({ queryKey: key, exact: true });
   // 审核观察期由元数据调度器独占可见性刷新。正文也要检查同章当前的元数据 Query，
@@ -134,7 +141,17 @@ function chapterDetailOptions(client: QueryClient, chapterId: string, includeCon
       // 取消会恢复原数据和 success 状态。旧正文还可保留展示，命令授权必须等新读取真正提交。
       const previous = committedReads.get(query);
       if (previous) previous.superseded = true;
-      const chapter = await fetchChapterDetail(request, context);
+      // 页面在原代次重试时，上一轮写后刷新的截止信号已经结束。只限时这次元数据 GET，
+      // 不取消其它观察者接手的新读取，也不缩短后续新一轮结算的等待窗口。
+      const recovering =
+        source === "view" &&
+        !includeContent &&
+        (previous?.timeoutGeneration === generation || previous?.temporaryFailureGeneration === generation);
+      const chapter = recovering
+        ? await withQueryReadTimeout(context.signal, (signal) =>
+            waitForOperation(fetchChapterDetail(request, { ...context, signal }), signal)
+          )
+        : await fetchChapterDetail(request, context);
       context.signal.throwIfAborted();
       if (isRetiredSessionQueryClient(client) || cached() !== query)
         throw new ChapterDetailContractError("章节查询已被替换，请重新读取");
@@ -212,6 +229,20 @@ export function readCurrentChapterDetail(
   return proof.chapter;
 }
 
+/** 旧正文不能授权写入，但它已证明的版本矛盾不能因重读挂起或临时失败而消失。 */
+export function hasConflictingChapterBody(client: QueryClient, chapter: Readonly<ChapterResource>): boolean {
+  const query = client
+    .getQueryCache()
+    .find({ queryKey: qk.chapter(chapter.id.toLowerCase(), true), exact: true });
+  const body = query && committedReads.get(query)?.chapter;
+  if (!body || body !== query.state.data) return false;
+  return (
+    body.project_id.toLowerCase() !== chapter.project_id.toLowerCase() ||
+    body.revision > chapter.revision ||
+    (body.revision === chapter.revision && body.git_ref !== chapter.git_ref)
+  );
+}
+
 /** 对账和结算必须见到本轮真实提交的 GET。复用详情的查询配置，不以先前的 15 秒缓存替代重读。 */
 export async function readFreshChapterDetail(
   client: QueryClient,
@@ -225,7 +256,7 @@ export async function readFreshChapterDetail(
   assertDetailRoute(projectId, chapterId, includeContent);
   signal.throwIfAborted();
   if (isRetiredSessionQueryClient(client)) throw new DOMException("Session 已轮换", "AbortError");
-  const options = chapterDetailOptions(client, chapterId, includeContent);
+  const options = chapterDetailOptions(client, chapterId, includeContent, "operation");
   const exact = { queryKey: options.queryKey, exact: true };
   await client.cancelQueries(exact);
   const chapter = await readCommittedQuery(client, options.queryKey, () =>
@@ -286,7 +317,7 @@ export function useChapterDetail(
   const client = useQueryClient();
   assertDetailRoute(projectId, chapterId, includeContent);
   const options = useMemo(
-    () => chapterDetailOptions(client, chapterId, includeContent),
+    () => chapterDetailOptions(client, chapterId, includeContent, "view"),
     [client, chapterId, includeContent]
   );
   const key = options.queryKey;
@@ -316,7 +347,8 @@ export function useChapterDetail(
           const proof = committedReads.get(event.query);
           const generation = queryInvalidationGeneration(client, event.query);
           if (proof && generation !== undefined && isTemporaryChapterReadFailure(event.action.error)) {
-            delete proof.timeoutGeneration;
+            if (event.action.error instanceof QueryReadTimeoutError) proof.timeoutGeneration = generation;
+            else delete proof.timeoutGeneration;
             proof.temporaryFailureGeneration = generation;
           } else committedReads.delete(event.query);
         }

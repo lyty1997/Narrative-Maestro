@@ -147,3 +147,13 @@
 .panel button:not(:disabled):hover {
   box-shadow: inset 0 0 0 2px #398462;
 }
+
+.bar details {
+  min-width: 0;
+  color: #47614f;
+  font-size: 0.9rem;
+}
+.bar details small {
+  display: block;
+  overflow-wrap: anywhere;
+}
