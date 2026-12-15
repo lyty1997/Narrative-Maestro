@@ -6,6 +6,7 @@
 
 "use client";
 import * as React from "react";
+import { scrollToPanel } from "../../ui/use-form-focus.ts";
 import { presentApiError } from "../../api/errors.ts";
 import type { ChapterDetailSlotProps } from "../chapters/chapter-detail.tsx";
 import { ChapterLockUnavailableError } from "../chapters/chapter-lock.ts";
@@ -94,7 +95,10 @@ export function RevertSlot(slot: ChapterDetailSlotProps): React.ReactElement {
       return;
     restore.current = false;
     if (step === "idle") trigger.current?.focus();
-    else feedback.current?.focus();
+    else if (feedback.current) {
+      feedback.current.focus({ preventScroll: true });
+      scrollToPanel(feedback.current);
+    }
   }, [step, slot.interactive]);
   if (!binding) return <VersionPanel {...slot} />;
   const { state, controller, eligible, selection } = binding;
@@ -117,18 +121,6 @@ export function RevertSlot(slot: ChapterDetailSlotProps): React.ReactElement {
   const message = notice(state, slot.chapter);
   return (
     <>
-      <VersionPanel {...slot} action={action} selection={selection} />
-      {state.kind === "ready" && eligible ? (
-        <RevertDialog
-          proposal={state}
-          cancel={() => {
-            controller.cancel(state);
-          }}
-          confirm={(subject, submit) => {
-            void controller.confirm(state, subject, submit);
-          }}
-        />
-      ) : null}
       {message ? (
         <section aria-label="版本回退" className={styles["notice"]} ref={feedback} tabIndex={-1}>
           <p
@@ -163,6 +155,18 @@ export function RevertSlot(slot: ChapterDetailSlotProps): React.ReactElement {
             </button>
           ) : null}
         </section>
+      ) : null}
+      <VersionPanel {...slot} action={action} selection={selection} />
+      {state.kind === "ready" && eligible ? (
+        <RevertDialog
+          proposal={state}
+          cancel={() => {
+            controller.cancel(state);
+          }}
+          confirm={(subject, submit) => {
+            void controller.confirm(state, subject, submit);
+          }}
+        />
       ) : null}
     </>
   );

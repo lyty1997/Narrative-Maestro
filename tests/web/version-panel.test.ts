@@ -69,6 +69,59 @@ afterEach(() => {
   else Reflect.deleteProperty(navigator, "clipboard");
 });
 describe("#215 版本工作台", () => {
+  it("列表保留作者备注，生成记录和完整编号按需展开，同秒的不同版本也能分别选择", async () => {
+    const generated = {
+      ...initial,
+      message: "[writer] draft: chapter 1\n\nNM-Task-Id: " + OTHER + "\nNM-Content-SHA256: " + "a".repeat(64)
+    };
+    const note = { ...revision, message: "[author] edit: 灯下初见" };
+    const earlier = { ...note, sha: SHA, message: "[author] edit: Manual edit at 16:20" };
+    await readOnly(() => historyReply([note, earlier, generated]));
+    await open();
+    const list = within(await screen.findByRole("list", { name: "版本列表" }));
+    expect(list.getByText("灯下初见")).toBeVisible();
+    expect(list.getByText(OLDER)).not.toBeVisible();
+    const message = list.getByText(/NM-Task-Id/u);
+    expect(message).not.toBeVisible();
+    expect(list.getByText(earlier.message)).not.toBeVisible();
+    const detail = message.closest("details");
+    if (!detail) throw new Error("生成记录应保留在版本详情中");
+    fireEvent.click(within(detail).getByText("版本详情"));
+    expect(message).toBeVisible();
+    expect(message.textContent).toBe(generated.message);
+    expect(list.getByText(OLDER)).toBeVisible();
+    const choices = within(screen.getByRole("combobox", { name: "起点版本" })).getAllByRole("option");
+    const labels = choices.map((option) => option.textContent);
+    expect(new Set(labels).size).toBe(4);
+    expect(labels.join(" ")).not.toMatch(/NM-Task-Id|\[author\]|Manual edit|[a-f0-9]{40}/u);
+    select("起点版本", BASE);
+    select("终点版本", SHA);
+    expect(screen.getByLabelText("已选择的版本方向").textContent).toBe(BASE + " → " + SHA);
+  });
+
+  it("只精简相符的差异头，保留正文里的三连号、空行和未换行提示，可切换回原文", async () => {
+    const raw =
+      "====\n--- " +
+      BASE +
+      "\n+++ " +
+      SHA +
+      "\n@@ -1,2 +1,2 @@\n----\n++++\n \n\\ No newline at end of file\n";
+    const diff = { ...difference(BASE, SHA), diff_unified: raw };
+    await readOnly((path) => (path.includes("/diff?") ? writerJson(diff) : historyReply([latest, revision])));
+    await open();
+    await screen.findByText(latest.message);
+    select("起点版本", BASE);
+    select("终点版本", SHA);
+    fireEvent.click(button("查看差异"));
+    const view = await screen.findByRole("region", { name: "历史版本差异" });
+    const body = view.querySelector("pre");
+    expect(body?.textContent).not.toContain(SHA);
+    expect(body?.textContent).toContain("----\n++++\n \n");
+    expect(body?.textContent).toContain("末尾没有换行");
+    fireEvent.click(button("查看原始差异"));
+    expect(view.querySelector("pre")?.textContent).toBe(raw);
+    expect(diffText(diff)).toContain(raw);
+  });
   it("截断正文的选区标注不泄露邻区，导出失败回收地址且报告失败", async () => {
     await readOnly((path) =>
       path.includes("/diff?") ? writerJson(difference(BASE, SHA, true)) : historyReply([latest, revision])

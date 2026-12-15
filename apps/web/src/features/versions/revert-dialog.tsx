@@ -7,6 +7,8 @@
 "use client";
 
 import * as React from "react";
+import { SessionDate } from "../auth/session-date.tsx";
+import { versionNote } from "./version-evidence.tsx";
 import { RevertInputError, revertMessage } from "./revert-api.ts";
 import type { RevertProposal } from "./revert-authority.ts";
 import styles from "./revert.module.css";
@@ -21,6 +23,7 @@ export function RevertDialog({
   confirm: (subject: string, submit: boolean) => void;
 }>): React.ReactElement {
   const { target, chapter, policy } = proposal;
+  const note = versionNote(target);
   const dialog = React.useRef<HTMLDialogElement>(null);
   const back = React.useRef<HTMLButtonElement>(null);
   const heading = React.useId();
@@ -68,10 +71,21 @@ export function RevertDialog({
         </dd>
         <dt>目标版本</dt>
         <dd>
+          <SessionDate instant={target.created_at} withTime />
+        </dd>
+        <dd>
           <code>{target.sha}</code>
         </dd>
         <dt>目标版本备注</dt>
-        <dd>{target.message || "未提供版本说明"}</dd>
+        <dd>{note || "未提供版本说明"}</dd>
+        {note !== target.message ? (
+          <dd>
+            <details>
+              <summary>查看完整记录</summary>
+              <p>{target.message}</p>
+            </details>
+          </dd>
+        ) : null}
       </dl>
       {chapter.has_unpublished_draft ? (
         <p className={styles["warning"]}>回退会保留草稿，版本变化后需确认草稿来源。</p>

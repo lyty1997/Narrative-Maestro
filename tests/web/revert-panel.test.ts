@@ -413,6 +413,20 @@ describe("#216 恢复说明和草稿提示边界", () => {
     expect(f.posts).toHaveLength(1);
     expect(f.posts[0]?.body.commit_message).toBe("[author] revert: " + exact);
   });
+  it("回退目标日期和编号保持可见，生成记录可按需核对", async () => {
+    const web = revertServer();
+    const message = "[writer] draft: chapter 1\n\nNM-Task-Id: " + TASK;
+    web.state.versions[1] = { ...revision, source: "writer", message };
+    const f = await setup(web);
+    const dialog = await open();
+    expect(dialog.getByText(BASE)).toBeVisible();
+    expect(dialog.getByText("按本章安排生成的正文")).toBeVisible();
+    expect(dialog.getByText(/NM-Task-Id/u)).not.toBeVisible();
+    fireEvent.click(dialog.getByText("查看完整记录"));
+    expect(dialog.getByText(/NM-Task-Id/u).textContent).toBe(message);
+    click(cancel);
+    expect(f.posts).toEqual([]);
+  });
   it("未发布草稿不存在时不提示，空备注不冒充恢复说明", async () => {
     const web = revertServer();
     web.state.draft = draftSamples.absent;

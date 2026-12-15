@@ -42,15 +42,24 @@ export async function refreshRevert(
   receipt: RevertReceipt,
   owner: AbortSignal
 ): Promise<RevertResult> {
-  const { chapter, content, draft, current: valid } = await refreshWrittenVersion(client, receipt, owner);
+  const read = await refreshWrittenVersion(client, receipt, owner);
   owner.throwIfAborted();
-  if (!valid()) throw new UncommittedQueryError("核对回退时章节已变化。");
+  if (!read.current()) throw new UncommittedQueryError("核对回退时章节已变化。");
+  const { chapter, content, draft } = read;
   const current = verifyCurrent(receipt, chapter, content);
+  const origin = draftBaseStatus(chapter, draft);
+  // 不重审且沿用原版本时，编辑器仍持有同一份草稿。换版或重审必须沿原流程重新裁决。
+  if (
+    chapter.revision === receipt.operation.revision &&
+    (origin === "current" || origin === "empty") &&
+    draftBaseStatus(content, draft) === origin
+  )
+    read.confirmDraft();
   return Object.freeze({
     ...receipt,
     current,
     revision: chapter.revision,
     draftRevision: chapter.draft_revision,
-    draft: draftBaseStatus(chapter, draft)
+    draft: origin
   });
 }

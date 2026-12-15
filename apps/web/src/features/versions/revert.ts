@@ -259,7 +259,6 @@ export class RevertController {
         revertFields(this.client, this.route, held.proposal, operation.body.submit_for_review);
       }
     };
-    let result: RevertReceipt;
     try {
       const version = await waitForWriteOperation(
         (signal, guard) => sendRevert(operation, signal, guard),
@@ -267,7 +266,8 @@ export class RevertController {
         check,
         dispatch
       );
-      result = Object.freeze({ operation, version });
+      // 借用的编辑权覆盖写后读回。过早归还会让到期的自动保存抢占这轮章节和草稿读取。
+      await this.#refresh(Object.freeze({ operation, version }));
     } catch (error) {
       if (this.#owner.signal.aborted) return;
       report(error);
@@ -319,7 +319,6 @@ export class RevertController {
       if (held) this.#release();
       else lease.release();
     }
-    await this.#refresh(result);
   }
 
   async retryRead(previous: NotRefreshed): Promise<void> {

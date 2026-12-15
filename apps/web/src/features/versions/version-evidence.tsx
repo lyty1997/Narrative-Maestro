@@ -11,21 +11,40 @@ import * as React from "react";
 import type { ChapterDiffResource, ChapterVersionContentResource } from "@narrative-maestro/shared";
 import { presentApiError } from "../../api/errors.ts";
 import { AppState } from "../../ui/app-state.tsx";
+import { SessionDate } from "../auth/session-date.tsx";
 import { CopyText } from "./copy-text.tsx";
 import { useVersion, useVersionDiff } from "./use-versions.ts";
-import { VersionIdentityError, type DiffRequest, type VersionRequest } from "./api.ts";
+import { VersionIdentityError, type DiffRequest, type HistoryItem, type VersionRequest } from "./api.ts";
 import styles from "./versions.module.css";
+
+export const sources = { author: "作者发布", writer: "生成", revert: "回退" } satisfies Record<
+  HistoryItem["source"],
+  string
+>;
+
+// 摘要仅用于展示。完整备注和编号仍由服务端原值展示、复制和提交。
+export function versionNote({ source, message }: HistoryItem): string {
+  if (source === "writer" && /^\[writer\] draft: chapter \d+(?:\r?\n|$)/u.test(message))
+    return "按本章安排生成的正文";
+  const note = message.replace(/^\[author\] (?:edit|re-review|revert): /u, "");
+  if (note === message) return message;
+  if (/^Manual edit at \d\d:\d\d(?: \(re-review after approved\))?$/u.test(note))
+    return message.startsWith("[author] re-review: ") ? "保存后重新提交审核" : "手动保存";
+  return note;
+}
 
 export function Waiting({ name }: { readonly name: string }): React.ReactElement {
   return (
-    <AppState
-      model={{
-        kind: "loading",
-        title: `正在读取${name}`,
-        description: "正在核对版本信息。",
-        skeletonRows: 2
-      }}
-    />
+    <div className={styles["waiting"]}>
+      <AppState
+        model={{
+          kind: "loading",
+          title: `正在读取${name}`,
+          description: "正在核对版本信息。",
+          skeletonRows: 2
+        }}
+      />
+    </div>
   );
 }
 export function ReadFailure({
@@ -83,9 +102,14 @@ export function VersionText({
         <h3>历史正文</h3>
         <CopyText text={version.content_markdown} label="复制版本正文" />
       </div>
-      <p className={styles["direction"]}>
-        <code>{version.sha}</code>
-      </p>
+      <div className={styles["actions"]}>
+        <span>{sources[version.source]}</span>
+        <SessionDate instant={version.created_at} withTime />
+        <details className={styles["direction"]}>
+          <summary>查看版本编号</summary>
+          <code>{version.sha}</code>
+        </details>
+      </div>
       {version.content_markdown === "" ? (
         <p>此版本正文为空。</p>
       ) : (
@@ -134,8 +158,24 @@ function ExportDiff({ diff }: Readonly<{ diff: ChapterDiffResource }>): React.Re
   );
 }
 
+// 只识别本服务生成且与本次方向严格一致的文件头。正文中的 ---、+++ 不是头。
+function readingDiff(diff: Readonly<ChapterDiffResource>): string | null {
+  const data = diff.diff_unified.replace(/^=+\n/u, "");
+  const header = "--- " + diff.base_sha + "\n+++ " + diff.head_sha + "\n";
+  if (!data.startsWith(header)) return null;
+  const hunks = data.slice(header.length);
+  if (!hunks && !diff.diff_truncated && !diff.stats.added_lines && !diff.stats.removed_lines)
+    return "两版正文相同。";
+  if (!hunks.startsWith("@@ ")) return null;
+  return hunks
+    .replace(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@$/gmu, "起点第 $1 行 → 终点第 $2 行")
+    .replace(/^\\ No newline at end of file$/gmu, "（末尾没有换行）");
+}
+
 export function VersionDiff({ input }: Readonly<{ input: DiffRequest }>): React.ReactElement {
   const query = useVersionDiff(input);
+  const [original, showOriginal] = React.useState(false);
+  const reading = React.useMemo(() => (query.data ? readingDiff(query.data) : null), [query.data]);
   if (query.isPending) return <Waiting name="版本差异" />;
   if (query.isError) return <ReadFailure name="版本差异" error={query.error} retry={query.refetch} />;
   const diff = query.data;
@@ -160,19 +200,31 @@ export function VersionDiff({ input }: Readonly<{ input: DiffRequest }>): React.
           新增 {diff.stats.added_lines} 行 · 删除 {diff.stats.removed_lines} 行
         </span>
       </div>
-      <p className={styles["direction"]}>
+      <p>从起点到终点，带「+」的行是新增内容，带「-」的行是删去的内容。</p>
+      <details className={styles["direction"]}>
+        <summary>查看对比的版本编号</summary>
         <code>
           {diff.base_sha} → {diff.head_sha}
         </code>
-      </p>
+      </details>
       {diff.diff_truncated ? (
         <p className={styles["warning"]} role="alert">
           对比不完整。差异已截断，统计为服务端返回的总行数。
         </p>
       ) : null}
       <pre tabIndex={0} onCopy={copySelection} className={styles["text"]}>
-        {diff.diff_unified}
+        {original || reading === null ? diff.diff_unified : reading}
       </pre>
+      {reading !== null ? (
+        <button
+          type="button"
+          onClick={() => {
+            showOriginal(!original);
+          }}
+        >
+          {original ? "返回正文变化" : "查看原始差异"}
+        </button>
+      ) : null}
       <ExportDiff diff={diff} />
     </section>
   );

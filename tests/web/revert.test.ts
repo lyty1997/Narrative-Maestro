@@ -20,6 +20,8 @@ import {
   readCurrentChapterDetail
 } from "../../apps/web/src/features/chapters/use-chapter-detail.ts";
 import type { ChapterWriteLease } from "../../apps/web/src/features/chapters/write-access.ts";
+import { createDraftQuery } from "../../apps/web/src/features/editor/draft-query.ts";
+import { resolveEditorStartup } from "../../apps/web/src/features/editor/startup.ts";
 import {
   versionContentOptions,
   versionListOptions,
@@ -47,6 +49,8 @@ import {
   revertFailure
 } from "../helpers/revert.ts";
 import { draftSamples } from "../helpers/draft-fixture.ts";
+import { localRead } from "../helpers/editor-startup.ts";
+import { partition } from "../helpers/local-drafts.ts";
 import {
   CHAPTER,
   PROJECT,
@@ -644,6 +648,51 @@ describe("#216 不确定响应与明确失败的身份边界", () => {
 });
 
 describe("#216 读取真实现状，保留所有草稿字段", () => {
+  it.each(["原稿", "无稿", "仅展示时间变化", "换会话", "异文", "再失效", "离开", "重审"] as const)(
+    "同版回退核实编辑器持有的读取，%s",
+    async (mode) => {
+      const f = fixture();
+      if (mode === "无稿") {
+        f.state.draft = draftSamples.absent;
+        f.state.chapter = { ...current, has_unpublished_draft: false, draft_updated_at: null };
+      }
+      const query = createDraftQuery(f.client, partition);
+      cleanups.unshift(query.release);
+      const read = await query.reread(new AbortController().signal, TASK);
+      const start = resolveEditorStartup({
+        ...read,
+        identity: partition,
+        authorised: true,
+        exclusive: true,
+        local: localRead()
+      });
+      if (!("snapshot" in start)) throw Error("缺少编辑依据");
+      const key = qk.chapterDraft(CHAPTER);
+      const ready = await f.prepare(latest);
+      expect(query.current(start.snapshot)).toBe(true);
+      if (mode === "仅展示时间变化") {
+        const stamp = "2026-05-26T00:00:01.000000Z";
+        f.state.chapter = { ...current, draft_updated_at: stamp };
+        f.state.draft = { ...draftSamples.known, draft_updated_at: stamp };
+      }
+      const original = f.state.draft;
+      f.server.draft = async () => {
+        expect(query.current(start.snapshot)).toBe(false);
+        if (mode === "离开") query.release();
+        if (mode === "再失效") await f.client.invalidateQueries({ queryKey: key, refetchType: "none" });
+        if (mode === "换会话") return writerJson({ ...original, draft_session_id: OTHER });
+        if (mode === "异文") return writerJson({ ...original, draft_content_temp: "另一份稿" });
+        return writerJson(original);
+      };
+      await f.controller.confirm(ready, decision, mode === "重审");
+      f.expectState("succeeded");
+      const matched = mode === "原稿" || mode === "无稿" || mode === "仅展示时间变化";
+      expect(query.current(start.snapshot)).toBe(matched);
+      expect(f.client.getQueryData(key)).toEqual(mode === "离开" ? undefined : original);
+      if (mode !== "离开") expect(f.client.getQueryState(key)?.isInvalidated).toBe(!matched);
+      expect(f.paths.filter((p) => p === draft)).toHaveLength(2);
+    }
+  );
   it.each(["unknown", "absent", "unpublished", "empty"] as const)(
     "无变化 %s 按实际来源判定",
     async (kind) => {

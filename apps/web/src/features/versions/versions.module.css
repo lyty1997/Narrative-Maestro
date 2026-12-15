@@ -11,6 +11,19 @@
   color: #202b27;
   line-height: 1.6;
 }
+.panel,
+.panel [tabindex="-1"] {
+  scroll-margin-top: 0.9rem;
+}
+.waiting {
+  min-block-size: min(25rem, 46dvh);
+}
+.panel summary {
+  width: fit-content;
+  padding-block: 0.4rem;
+  cursor: pointer;
+  font-weight: 600;
+}
 .panel > div:not([hidden]):last-child,
 .evidence,
 .comparison {
@@ -226,7 +239,11 @@
   margin-top: 0.45rem;
 }
 @media (max-width: 640px) {
+  .versions {
+    max-height: min(25rem, 46dvh);
+  }
   .versions li {
+    gap: 0.3rem;
     grid-template-columns: minmax(0, 1fr);
     padding: 0.75rem;
   }

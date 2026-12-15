@@ -25,6 +25,7 @@ import {
   readFreshChapterDetail
 } from "../chapters/use-chapter-detail.ts";
 import { readChapterDraft } from "../chapters/draft-read.ts";
+import { captureDraftConfirmation } from "../editor/draft-query.ts";
 import {
   readVersionTarget,
   versionContentOptions,
@@ -166,6 +167,7 @@ async function readAfterWrite(
 ) {
   const current = (mode: boolean) => readCurrentChapterDetail(client, operation, mode, "command");
   const check = async (chapter: Readonly<ChapterResource>) => {
+    const confirm = captureDraftConfirmation(client, operation.chapterId);
     const draft = await readChapterDraft(client, operation.chapterId, signal, operation.identity.traceId);
     signal.throwIfAborted();
     const content = current(true);
@@ -182,6 +184,7 @@ async function readAfterWrite(
       chapter,
       content,
       draft,
+      confirmDraft: () => confirm?.(draft),
       current: () => chapter === current(false) && content === current(true)
     };
   };
@@ -217,7 +220,7 @@ export async function refreshWrittenVersion(
   client: QueryClient,
   receipt: VersionReceipt,
   owner: AbortSignal
-): Promise<VersionRead> {
+): Promise<VersionRead & { readonly confirmDraft: () => void }> {
   const { operation } = receipt;
   return withQueryReadTimeout(owner, async (signal) => {
     const [detail, history] = await Promise.allSettled([

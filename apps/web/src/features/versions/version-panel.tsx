@@ -8,10 +8,20 @@
 
 import * as React from "react";
 import { AppState } from "../../ui/app-state.tsx";
-import { SessionDate } from "../auth/session-date.tsx";
+import { scrollToPanel, usePanelFocus } from "../../ui/use-form-focus.ts";
+import { formatSessionDate, SessionDate } from "../auth/session-date.tsx";
+import { useAuthSession } from "../auth/provider.tsx";
 import type { ChapterDetailSlotProps } from "../chapters/chapter-detail.tsx";
 import { type HistoryItem } from "./api.ts";
-import { ReadFailure, VersionDiff, VersionText, Waiting, type VersionAction } from "./version-evidence.tsx";
+import {
+  ReadFailure,
+  sources,
+  versionNote,
+  VersionDiff,
+  VersionText,
+  Waiting,
+  type VersionAction
+} from "./version-evidence.tsx";
 import { useVersions } from "./use-versions.ts";
 import styles from "./versions.module.css";
 
@@ -24,10 +34,20 @@ type Props = ChapterDetailSlotProps & {
   readonly action?: VersionAction | undefined;
   readonly selection?: VersionSelection | undefined;
 };
-const sources = { author: "作者发布", writer: "生成", revert: "回退" } satisfies Record<
-  HistoryItem["source"],
-  string
->;
+function VersionInfo({ item }: Readonly<{ item: HistoryItem }>): React.ReactElement {
+  const note = versionNote(item);
+  return (
+    <>
+      <p>{note || "未提供版本说明"}</p>
+      <details className={styles["meta"]}>
+        <summary>版本详情</summary>
+        <code>{item.sha}</code>
+        <p>作者 · {item.author_user_id ?? "未记录"}</p>
+        {note !== item.message ? <p>{item.message}</p> : null}
+      </details>
+    </>
+  );
+}
 
 function ComparePicker({
   versions,
@@ -43,7 +63,18 @@ function ComparePicker({
   const [head, setHead] = React.useState(changed?.to ?? "");
   const [compare, setCompare] = React.useState(!!changed);
   // 历史可能已翻页，仍可按两次详情证实的 SHA 读取差异，不假造版本列表行。
-  const choices = versions.map((item) => ({ sha: item.sha, label: item.message || sources[item.source] }));
+  const { state } = useAuthSession();
+  const difference = usePanelFocus<HTMLDivElement>();
+  if (state.kind !== "authenticated") return <></>;
+  const seen = new Map<string, number>();
+  const choices = versions.map((item) => {
+    const when = formatSessionDate(item.created_at, state.session.user.timezone, "-", true);
+    const key = sources[item.source] + " · " + when;
+    const count = (seen.get(key) ?? 0) + 1;
+    seen.set(key, count);
+    const label = count === 1 ? key : key + "（" + String(count) + "）";
+    return { sha: item.sha, label };
+  });
   const has = (sha: string): boolean => choices.some((version) => version.sha === sha);
   if (changed?.from && !has(changed.from)) choices.push({ sha: changed.from, label: "回退前" });
   if (changed && !has(changed.to)) choices.push({ sha: changed.to, label: "重新核对时" });
@@ -64,7 +95,7 @@ function ComparePicker({
           <option value="">请选择版本</option>
           {choices.map((item) => (
             <option key={item.sha} value={item.sha}>
-              {item.label} · {item.sha}
+              {item.label}
             </option>
           ))}
         </select>
@@ -91,21 +122,25 @@ function ComparePicker({
           disabled={!valid}
           onClick={() => {
             setCompare(true);
+            difference.focus();
           }}
         >
           查看差异
         </button>
       </div>
       {!compare && (from || to) ? (
-        <p className={styles["direction"]} aria-label="已选择的版本方向">
-          <code>
+        <details className={styles["direction"]}>
+          <summary>查看已选的版本编号</summary>
+          <code aria-label="已选择的版本方向">
             {from || "未选起点"} → {to || "未选终点"}
           </code>
-        </p>
+        </details>
       ) : null}
       {from && to && from === to ? <p role="status">请选择两个不同的版本。</p> : null}
       {compare && valid ? (
-        <VersionDiff key={`${from}:${to}`} input={{ chapter_id: chapterId, base: from, head: to }} />
+        <div ref={difference.panel} tabIndex={-1}>
+          <VersionDiff key={`${from}:${to}`} input={{ chapter_id: chapterId, base: from, head: to }} />
+        </div>
       ) : null}
     </>
   );
@@ -116,6 +151,7 @@ function History({ chapter, interactive, action, selection }: Props): React.Reac
   const query = useVersions(chapterId);
   const [picked, setPicked] = React.useState<string | null>(selection?.to ?? null);
   const { versions } = query;
+  const reading = usePanelFocus<HTMLDivElement>();
   const selected = versions.find((item) => item.sha === picked);
   const selectedSha = selected?.sha ?? (picked === selection?.to ? picked : null);
   if (query.isPending) return <Waiting name="版本列表" />;
@@ -161,9 +197,7 @@ function History({ chapter, interactive, action, selection }: Props): React.Reac
                 {item.sha === chapter.git_ref ? <span className={styles["current"]}>当前正式版</span> : null}
                 <SessionDate instant={item.created_at} withTime />
               </div>
-              <p>{item.message || "未提供版本说明"}</p>
-              <code>{item.sha}</code>
-              <p className={styles["meta"]}>作者 · {item.author_user_id ?? "未记录"}</p>
+              <VersionInfo item={item} />
             </div>
             <button
               type="button"
@@ -171,6 +205,7 @@ function History({ chapter, interactive, action, selection }: Props): React.Reac
               aria-label={`查看正文 ${item.sha}`}
               onClick={() => {
                 setPicked(item.sha);
+                reading.focus();
               }}
             >
               查看正文
@@ -197,11 +232,13 @@ function History({ chapter, interactive, action, selection }: Props): React.Reac
         </button>
       ) : null}
       {selectedSha ? (
-        <VersionText
-          key={selectedSha}
-          input={{ chapter_id: chapterId, sha: selectedSha }}
-          action={selected && interactive && query.isSuccess && !query.isFetching ? action : undefined}
-        />
+        <div ref={reading.panel} tabIndex={-1}>
+          <VersionText
+            key={selectedSha}
+            input={{ chapter_id: chapterId, sha: selectedSha }}
+            action={selected && interactive && query.isSuccess && !query.isFetching ? action : undefined}
+          />
+        </div>
       ) : null}
       {versions.length >= 2 || (selection?.from && selection.from !== selection.to) ? (
         <ComparePicker versions={versions} chapterId={chapterId} selection={selection} />
@@ -213,8 +250,12 @@ function History({ chapter, interactive, action, selection }: Props): React.Reac
 function Explorer(props: Props): React.ReactElement {
   const [open, setOpen] = React.useState(false);
   const region = React.useId();
+  const panel = React.useRef<HTMLDivElement>(null);
+  React.useLayoutEffect(() => {
+    if (open) scrollToPanel(panel.current);
+  }, [open]);
   return (
-    <div className={styles["panel"]}>
+    <div className={styles["panel"]} ref={panel}>
       <div className={styles["header"]}>
         <h2>版本历史</h2>
         <button
