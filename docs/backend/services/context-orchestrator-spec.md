@@ -140,7 +140,7 @@ type TaskKind =
 // 99% 场景下 assembly_template === task_kind（缺省即可）；仅 'chapter_review' 任务下分两轮装配
 type AssemblyTemplate =
   | TaskKind                        // 与 task_kind 同形（默认）
-  | 'reviewer_textual'              // chapter_review 任务的第 1 轮：文本层装配（不带大纲/图谱/pending）
+  | 'reviewer_textual'              // chapter_review 任务的第 1 轮：文本层装配（揭晓约束见 §4，不装配完整大纲/图谱/pending）
   | 'reviewer_structural';          // chapter_review 任务的第 2 轮：结构层装配（带大纲/图谱/pending/metrics）
 
 // 为什么拆两层（2026-05-28 review 决议）：
@@ -301,7 +301,7 @@ type AgentStopReason =
 
 1. AutoReviewCoordinator 消费 durable request，Reviewer 开任务：
    `const ctx1 = await assemble(tenantContext, { agent: 'reviewer', task_kind: 'chapter_review', assembly_template: 'reviewer_textual', chapter_id, chapter_revision, git_ref, auto_review_request_id, frozen_review_basis, input_budget_tokens })`
-   → Orchestrator 分配新 `task_id`，按 textual 模板装配（带当前章 frozen Rule/intent basis，不带其它大纲 / 图谱 / pending）
+   → Orchestrator 分配新 `task_id`，原路径按 textual 模板装配（带当前章 frozen Rule/intent basis，不带其它大纲 / 图谱 / pending）
 2. Reviewer 用 ctx1 跑第 1 轮 LLM 调用，产出 textual issues
 3. Reviewer 继续追加装配第 2 轮：
    `const ctx2 = await assemble(tenantContext, { agent: 'reviewer', task_kind: 'chapter_review', assembly_template: 'reviewer_structural', chapter_id, pending_patch_id, input_budget_tokens, task_id: ctx1.task_id })`
@@ -319,15 +319,19 @@ provider 调用前再选定最近三章，并把 auto request ID、当前章/Rul
 执行“最近章节”选择查询或重读 current Rule。`metadata.source_snapshot` 必须原样回传并由 Reviewer service 逐项校验。这样
 最近章或 Rule 在任务期间重新发布/更新只影响下一 request，不会让同一报告混合多个证据基线。
 
+M1 跳写或补写的新增揭晓约束遵守 [Reviewer §4.2](../agents/reviewer-spec.md)。同一审核请求的分段、重试与恢复不得混入后来改变的揭晓时点。须能核实原始出处与裁剪后的实际输入，不能把检索命中当作模型已读。上述现行快照不证明已覆盖新增来源。
+
 ---
 
 ## 4. 装配策略
+
+**非线性取材的产品要求。** 依 [Director §5](../agents/director-spec.md)和[章节编排](../../frontend/editor-and-author-mode.md)选择材料。以有效目录顺序、目标写作位置和发生及揭晓时间判断用途。禁止仅按章号大小、同卷或保存先后确定前情。分别交付已批准前文、当前工作稿、明确标注的补充摘要与未来约束。跨卷同号时仍须回到准确原件和版本。裁剪、摘要或恢复任务不能抹去来源差异。现有近期章节快照继续用于原路径，新增来源和装配契约另行确认。
 
 ### 4.1 通用基线（引用单一真相源）
 
 **M1 正式前情的产品约束**。#350 和 #353 需要对 Director、Writer、Reviewer 核实实际取材。下列新增条件须在确认来源与版本契约后实现，不能仅以当前查询能取到正文作为验收依据。
 
-- **之前发生了什么**。先按登录身份、作品、卷章、原文版本和使用范围核对来源。只有作者明确批准且仍是当前有效版本的前文可作为正式前情。仅有已发布引用、AI 审核通过、历史批准或同名同文都不足以证明。迁入已有定稿时按[批量确认的逐章结果](../agents/director-spec.md)判断。若只有未确认新稿，不得悄悄退回旧批准。
+- **之前发生了什么**。先按登录身份、作品、卷章、原文版本和使用范围核对来源。前文须符合[当前定稿判据](../../frontend/editor-and-author-mode.md)，再检查剧情归属、发生和揭晓位置。已确认的旧作补充摘要另列，争议未决的事实不得取用。仅有已发布引用、AI 审核通过、历史批准或同名同文都不足以证明。迁入已有定稿时按[批量确认的逐章结果](../agents/director-spec.md)判断。若只有未确认新稿，不得悄悄退回旧批准。
 - **本次写什么、查什么**。半章手稿可供本章接写，送审原件可作为检查对象，材料中的线索可用于分析和请作者核实。均须标明各自用途。已确认大纲只说明计划，人物的说法不证明事情发生。摘要、缓存和作品档案不得绕过原始依据的限制。
 - **怎样验证**。固定任务只换前章的批准状态，在实际输入和引用中核对变化。保留原有报告的历史快照。新任务不能用过期结论。迁入后第二卷必须能取到第一卷的唯一线索，不能只看同卷最近章节。来源缺失、撤权或过时时明确标出，不能从后来章节倒推出当时已知。
 
@@ -405,7 +409,7 @@ metadata 转成 provider function tools；未来若接 `resolveEvidence()`，只
 | Agent | 取材权重 | 附加强基线 | 说明 |
 |---|---|---|---|
 | **Writer** | 最近几章原文 ↑↑、当前场景语境 ↑↑、在场角色状态 ↑ | 当前章节细纲（强约束） | 紧扣文本惯性与人物声线；远期伏笔、非在场人物优先压缩 |
-| **Reviewer（textual 轮）** | 本章原文 ↑↑、最近几章原文 ↑↑、在场角色声线 ↑ | 当前 Arc 摘要 + 最近章节 continuity 片段 + frozen Rule/author intents | 第 1 轮：关注文本层；当前章 intent 用于区分有意变化与随机偏离，不装配其它大纲 / 图谱 / pending |
+| **Reviewer（textual 轮）** | 本章原文 ↑↑、最近几章原文 ↑↑、在场角色声线 ↑ | 当前 Arc 摘要 + 最近章节 continuity 片段 + frozen Rule/author intents | 第 1 轮：关注文本层；当前章 intent 用于区分有意变化与随机偏离，跳写或补写可另取 §4 指定的揭晓约束，排除其余大纲 / 图谱 / pending |
 | **Reviewer（structural 轮）** | 当前章节细纲 ↑↑、图谱快照 ↑↑、历史章节事实 ↑ | 已确认大纲 + 已确认细纲 + 正式图谱快照 + pending 增量 + 规则化 metrics 预计算结果 | 第 2 轮：关注结构层（structure / pacing / foreshadowing / world_rules / plotline_progress / consistency_structural + 跨章节奏），需要联合正式图谱与 pending |
 | **Director（inspiration）** | 截至 anchor.sequence 的主会话历史 ↑↑、项目当前状态 ↑、用户历史决策 ↑ | `guidance_level` + 当前 user message | `conversation_id + anchor_message_id` 固定快照；验证 anchor 属于该项目唯一主 conversation，不装配后到消息，不赋予阶段推进权限 |
 | **Director（side query）** | fork anchor 前的主线程历史（reference-only）↑、显式证据指针 ↑↑ | side boundary + boundary 后的旁路问题 | 只读检索问答；不继承主任务，不回写主 transcript / Brief / 状态机 |

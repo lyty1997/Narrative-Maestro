@@ -103,7 +103,7 @@ Phase 1 事件 kind 以本节为准；当前约 45 种 kind。
 | `chapter.generated` | Writer 生成完成并提交初稿到 Gitea | `{ git_ref, task_id, rule_id, rule_revision, base_git_ref, content_hash, change_size }`；记录实际 prompt 使用的 Rule 快照版本与 Gitea 起点 |
 | `chapter.published` | L3 用户主动 commit 到 git | `{ git_ref, idempotency_key, commit_message, content_hash, change_size }` |
 | `chapter.review_resubmitted` | publish/revert 内容无变化、版本已登记且用户重新提交审核 | v1 严格 `{ chapter_id, git_ref, source:'author_publish'\|'chapter_revert', idempotency_key }`；user actor 与章节流，gitRef 列同 payload；cause 为同事务 `review.auto_requested` 的前置事实，不含正文或 prompt，不表示新版本 |
-| `chapter.approved` | 用户通过独立决策接口明确选择 APPROVED | `{ review_report_id }`；`cause_event_id` 指向同事务的 `review.user_decided` |
+| `chapter.approved` | 现行送审路径中用户通过独立决策接口明确选择 APPROVED | `{ review_report_id }`；`cause_event_id` 指向同事务的 `review.user_decided` |
 
 Writer streaming 起始 v2 的 `review_basis` 是 `auto-review-spec §4` 的完整冻结 Rule/intent 结构，和章节进入 streaming
 同事务写入，供该 task 恢复与最终 request 使用；不得包含章节正文、prompt 或密钥。历史 v1 事件保持可读且不回填，
@@ -142,8 +142,10 @@ revision 匹配但本来就没有草稿时返回成功 no-op，不推进 revisio
 | kind | payload 概览 |
 |---|---|
 | `graph.patch_created` | `{ pending_patch_id, by_type, relationships, metadata }`（详见 graphbuilder-spec §7） |
-| `graph.patch_merged` | `{ pending_patch_id, merged_entities, cause_event_id → chapter.approved }` |
+| `graph.patch_merged` | `{ pending_patch_id, merged_entities, cause_event_id → chapter.approved }`（同次送审并明确采纳的路径） |
 | `graph.patch_discarded` | `{ pending_patch_id, reason }` |
+
+[自主定稿与旧作确认](../../frontend/editor-and-author-mode.md)可能没有报告。[图谱候选核对](../agents/graphbuilder-spec.md)须区分原文批准与推断采纳。无同次报告或事后抽取时，合并需追溯本次原件、候选范围和作者选择，不得伪造 `review.user_decided`、报告编号或沿用旧 `chapter.approved` 代签。新增事件、因果引用和事务边界待确认。
 
 ### 4.4 review.* — 审核流程
 
@@ -170,7 +172,7 @@ snapshot 与状态迁移任一失败
 `review.auto_failed(cause=request)` 同事务提交，章节保持 REVIEWING。一个 request 最多存在一条 cause-linked
 `review.report_created | review.auto_failed` settlement；二者并存或重复都属于不变量错误。
 
-**用户决策事件链**：决策 Service 在同一 tenant transaction 内锁定章节、校验当前 revision、`USER_REVIEW` 状态、报告归属 / 最新身份及 `reviewed_git_ref` 后，先形成 `review.user_decided`，再写 `chapter.status_changed(USER_REVIEW→decision)`；后者的 `cause_event_id` 指向前者。仅 `decision='APPROVED'` 时追加 `chapter.approved`，其 `cause_event_id` 同样指向该 `review.user_decided`；`REVISING / BLOCKED` 禁止伪造 `chapter.approved`。三个业务写与幂等成功快照原子提交，same-key replay 不重复追加任何事件。
+**送审后的用户决策事件链**：决策 Service 在同一 tenant transaction 内锁定章节、校验当前 revision、`USER_REVIEW` 状态、报告归属 / 最新身份及 `reviewed_git_ref` 后，先形成 `review.user_decided`，再写 `chapter.status_changed(USER_REVIEW→decision)`；后者的 `cause_event_id` 指向前者。仅 `decision='APPROVED'` 时追加 `chapter.approved`，其 `cause_event_id` 同样指向该 `review.user_decided`；`REVISING / BLOCKED` 禁止伪造 `chapter.approved`。三个业务写与幂等成功快照原子提交，same-key replay 不重复追加任何事件。
 
 ### 4.5 agent.* — Agent 任务
 

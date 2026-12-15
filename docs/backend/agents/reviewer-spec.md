@@ -150,9 +150,11 @@ end
 @enduml
 ```
 
-这张图同时揭示了 Reviewer 在系统里的几条硬约束：它不会被跳过（生成完由 durable request 自动进审核）、不会直接对用户发声（报告展示/解释仍经 UI/Director）、也不会基于孤立章节下判断（每次都由 Context Orchestrator 从冻结基线装配上下文）。**关键约束**：structural 轮消费的永远是"**正式图谱 + pending**"联合视图——正式图谱保证判断基于已审核事实，pending 保证本章新引入实体也能纳入审核；任何未经 APPROVED 的抽取结论都不会污染正式图谱。
+既有生成送审路径由持久审核请求触发。Reviewer 从冻结的依据装配上下文，报告由 UI 或 Director 展示和解释。结构审核同时读取正式图谱和待确认候选，既能核对本章新增实体，也不会把未经批准的抽取结论写入正式图谱。无同次报告的已确认正文和规划另按 [GraphBuilder §7.4](graphbuilder-spec.md)核对抽取候选，无须补造报告。
 
-**两轮的独立性与合并**：textual 轮的 LLM 调用完全不依赖大纲 / 图谱 / pending，可以在 structural 基线还在装配时并行发起（实现时的常见优化，不是必须）；两轮之间通过 `task_id` 共享任务上下文（Layer B 运行齿轮管理跨轮 tool_result 的预算与折旧）；Reviewer 合并两轮 issues 时保持各自的 `dimension` 不变，仅在 `ReviewReport` 顶层对 `conclusion` 与 `overall_recommendation` 做综合评估。
+[自主定稿](../../frontend/editor-and-author-mode.md)本次不触发送审或生成报告，保留同版已有报告及其原依据。审核跳写或补写章节时按 [Director §5](director-spec.md)核对未来剧情、揭晓时点与人物所知，指出提前泄露或破坏铺垫的风险，不能要求角色提前履行未来计划。
+
+**两轮的独立性与合并。** textual 轮备齐 §4.2 的冻结材料后即可发起，不等待完整结构基线、正式图谱或 pending。此时可并行装配 structural 轮所需材料。两轮通过 `task_id` 共享任务上下文，Layer B 管理跨轮工具结果的预算与折旧。合并问题时保留各自的 `dimension`，只在 `ReviewReport` 顶层综合评估 `conclusion` 与 `overall_recommendation`。
 
 **两轮内部允许自驱查证**：textual / structural 是装配模板与审核层次，不是固定死的工具轮次。Reviewer 在同一个 `chapter_review` 任务内可以根据当前证据自主决定是否继续调用 `resolveEvidence`、`computeMetrics`、pending patch 对照或补充上下文，直到足以产出报告、达到预算 / tool round 上限，或触发 `uncertain_needs_user` / `circuit_breaker`。这一自驱循环必须遵循 `../../architecture.md §8.7.2.1` 与 `../services/context-orchestrator-spec.md §5.2`，每轮继续查证都要有结构化 `rationale`。
 
@@ -186,8 +188,8 @@ Reviewer 的两轮审核（见 §6.1）各自有**不同的附加强基线**—�
 - 当前 Arc 摘要
 - auto request 冻结的当前章 `review_basis`：Rule detailed outline、writing constraints、hook design 与 author intents；它只用于解释
   用户明确意图和 textual consistency，不提前执行 structural 六维
-- **不装配其它大纲节点 / 正式图谱 / pending 增量**——textual 轮仍只关心文本表达层；当前章冻结 basis 是防止把用户有意
-  新增悬念/伏笔误判为随机偏离的 M1 必需例外
+- M1 跳写、补写新增一项有限例外。只从获准且当前适用的已确认计划、可引用的后文中选取与本章相关的揭晓约束。逐项保留原句、稳定出处、版本、适用位置，以及哪名角色或读者在何时可以知道什么。未来安排只能用于对照。仍不装配其余大纲节点、正式图谱或 pending 增量。
+- 本次请求首次取材时固定上述依据，后续分段和恢复沿用同一份。核对裁剪后实际进入审核的内容。计划改动或撤回后，旧报告只说明当时所查，新请求重新取材。授权不足、证据缺失、互相冲突或被裁掉时明确提示无法核实。新增装配和持久化契约另行确认。
 
 **structural 轮的附加强基线**（`assembly_template: 'reviewer_structural'`，同一 `chapter_review` 任务的第 2 轮）：
 - 已确认大纲 + 已确认细纲（提供结构真相）
@@ -249,7 +251,7 @@ Reviewer 在 Phase 1 中采用**统一角色、分层两轮**的审核框架—�
 |---|---|---|---|
 | **textual** | `style` | — | 本章 + 最近几章原文、角色声线 |
 | **textual** | `character_behavior` | `behavior_consistency_score`（若有） | 角色状态快照（基础项，不需要图谱全量） |
-| **textual** | `consistency_textual` | — | 本章 + 最近几章原文（前后矛盾、代词指代、对话连贯性） |
+| **textual** | `consistency_textual` | — | 本章 + 最近几章原文（前后矛盾、代词指代、对话连贯性），跳写或补写另见 §4.2 的揭晓约束 |
 | **structural** | `structure` | — | 已确认细纲、卷目标 |
 | **structural** | `consistency_structural` | — | 已确认大纲 + 细纲 + 正式图谱 + pending 增量 |
 | **structural** | `pacing` | `word_density` / `event_interval` / `hook_position_score` | 细纲 + Arc 结构 + 最近 N 章 plot_event |
@@ -300,7 +302,7 @@ Reviewer 在 Phase 1 中采用**统一角色、分层两轮**的审核框架—�
 
 #### 6.2.3 consistency_textual 审核
 
-目标：识别**文本内部**的前后矛盾，不涉及与已确认大纲、图谱的对照。
+目标是识别文本内部和近期衔接的矛盾。M1 跳写与补写另核对 §4.2 中有明确依据的揭晓时点。
 
 重点关注：
 - 本章内前后段落是否出现逻辑自相否定
@@ -309,7 +311,9 @@ Reviewer 在 Phase 1 中采用**统一角色、分层两轮**的审核框架—�
 - 本章时间顺序、场景切换是否出现文本层错乱
 - 与最近几章原文的 continuity 衔接（人物位置、物品持有、伤势状态等短期事实）
 
-> 与 `consistency_structural` 的边界：本维度的判断依据**只来自章节原文本身与最近几章原文**；凡需要引用已确认大纲、细纲、图谱、角色长期设定的判断，都归 structural 轮。
+> 除当前章已冻结的写作意图和有限揭晓约束外，跨大纲节点、完整图谱和长期设定的系统对照归 M2 的 `consistency_structural`。建议须能定位原句和适用依据，允许作者改变计划，不阻断手写、保存或自主定稿。
+
+固定第 30 章“她叫出了父亲的真名”、最近三章和本章安排。若她到第 80 章才知真名，应指出角色提前知情。若她第 20 章已知真名、读者第 80 章才知亲属关系，应另核读者是否提前获知关系，不能再指称角色提前知情。只露出一枚刻字戒指不单凭物件出场判泄露。验收对照原始依据、审核实际输入和展示给作者的建议。
 
 ### 6.3 structural 轮维度
 
@@ -338,7 +342,7 @@ Reviewer 在 Phase 1 中采用**统一角色、分层两轮**的审核框架—�
 
 - `by_type.<type>.creates` 段（新实体）：判断是否合理、是否真为新实体、命名是否冲突
 - `by_type.<type>.updates` 段（`exact_match` 自动对齐）：判断更新内容是否与既有事实矛盾
-- `by_type.<type>.candidates` 段（`requires_review: true` 的 `candidate_match` / `ambiguous`）：**优先重点审核**——确认建议的目标实体 ID 是否正确、列出的多候选中应选哪一个；这类条目若 Reviewer 无法决定，应在 issue 的 `suggestion` 中明确请用户决策
+- `by_type.<type>.candidates` 段（`requires_review: true` 的 `candidate_match` / `ambiguous`）优先核对建议目标与证据，在 `suggestion` 说明歧义。对齐目标由作者明确选择，Reviewer 的建议不能代替采纳。
 - `relationships` 段：检查关系两端的节点引用是否合理、`rel_type` 是否符合本章语境
 - `metadata.partial_segments`（GraphBuilder 抽取不齐）：在审核报告里标明"图谱抽取不完整"作为一条 `severity: important` 的 issue
 - `metadata.alignment_warning`（对齐冲突过多）：触发更高敏感度的人物 / plotline 一致性核查
@@ -416,13 +420,13 @@ Reviewer 的审核结论至少应包含明确等级，用于支撑后续流程�
 
 - **一般问题**：对体验有影响，但不破坏结构骨架。
 - **重要问题**：会削弱章节质量或后续稳定性，需要优先处理。
-- **阻塞问题**：会破坏长期一致性或既定结构，必须阻止下一章推进。
+- **阻塞问题**涉及长期一致性或既定结构，报告应醒目指出风险、出处与受影响的剧情。
 
 ---
 
 ## 8. 阻塞性问题定义
 
-当 Reviewer 发现以下问题时，应将其视为**阻塞性问题**，暂停下一章推进，要求先处理当前问题：
+出现下列问题时，Reviewer 应建议先处理，是否接受由作者决定。报告不限制作者手写、保存或定稿。M2 受影响的 AI 续写另按[源章重审规则](../../phase1-scope.md)暂停与恢复。
 - 吃书剧情
 - 违反设定
 - 角色崩坏
@@ -532,7 +536,7 @@ Reviewer 每次审核是一次**独立、无状态**的调用，严格遵循 `..
 - **事实只走持久化渠道**：跨越任务边界需要保留的信息全部走结构化渠道——`ReviewReport` 进 `review_reports` 表、证据指针写入 `evidence_refs` 字段、规则化指标写入 `metrics` 字段、整份报告作为 `review.report_created` 事件进 EventStore
 - **任务内来源只冻结一次**：`review.auto_requested` 先冻结 chapter/git + Rule/intent snapshot，`agent.task_started(kind_version=3)`
   再固定 auto request ID、当前章 revision/ref 与最近章 ID/ref；textual continuation 和 retryable reclaim 都只按该 snapshot 重装，
-  禁止每片重新选择“最近三章”或重读 current Rule 后把不同基线合入同一报告
+  禁止每片重新选择“最近三章”或重读 current Rule 后把不同基线合入同一报告。§4.2 的揭晓约束也须随请求冻结，现行快照的扩展契约另行确认。
 - **与多轮工具调用的关系**：Reviewer 若在单次审核内调用 `computeMetrics` 填充 `metrics`、或调用 `resolveEvidence` 对 pending 增量做交叉核验，这些多轮过程的 live context 治理由 `../services/context-orchestrator-spec.md §5.2 Layer B` 承担
 - **自驱停止条件**：Reviewer 结束审核时必须给出 `stop_reason`。证据足够时使用 `enough_evidence` 或 `task_complete`；证据不足但继续查证已无新增信息时使用 `no_new_information`；预算或熔断触发时使用 `budget_near_limit` / `circuit_breaker` 并交由 Director 转译。
 

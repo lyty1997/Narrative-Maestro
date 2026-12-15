@@ -29,7 +29,7 @@ GraphBuilder 是知识图谱体系（`../../architecture.md §6`）的**唯一�
 
 ### 2.1 核心角色
 
-GraphBuilder 是**从文本到结构**的转换器——它读章节正文（或导入的素材文档），输出**候选**的结构化实体与关系增量，写入 `graph_pending_patches` 表，等待 Reviewer 审核与用户确认后才合并进正式图谱。
+GraphBuilder 是**从文本到结构**的转换器——它读章节正文（或导入的素材文档），输出**候选**的结构化实体与关系增量，写入 `graph_pending_patches` 表，按 §7.4 核对来源和作者决定后才可合并进正式图谱。
 
 它的核心职责：
 
@@ -43,10 +43,10 @@ GraphBuilder 是**从文本到结构**的转换器——它读章节正文（或
 
 GraphBuilder **不承担**以下职责：
 
-- 不做"是否合并进正式图谱"的最终决策——那是用户在 Reviewer 报告基础上的决定，由 Director 引导
+- 不决定是否采纳。Director 组织核对，有同次报告时一并展示，由作者决定
 - 不做 LLM 自评置信度数值（避免系统性过度自信偏差）
-- 不直接写入正式图谱（任何写入都必须经 pending → review → APPROVED → merge 通路）
-- 不做主归属判定的最终结论——只产出规则化候选 + 证据指针，最终结论由用户在前端图谱页确认或覆盖
+- 不直接写入正式图谱。所有候选先隔离，再核对，只有作者明确采纳的有效范围可合并
+- 主归属判定只产出规则化候选和证据指针，作者在核对流程中决定，图谱页只读
 - 不做"手动全量重建"——Phase 1 不开放此入口（避免新手用户误把全篇炸掉）
 - 不做内容合规审核（那是 ContentSafetyService，详见 `../../cross-cutting/content-safety.md`）、不做质量审核（那是 Reviewer）、不生成文本（那是 Writer）、不做前期引导（那是 Director）
 
@@ -56,7 +56,7 @@ GraphBuilder 与其他 Agent 的边界由 `../../architecture.md §4.1.1` 协作
 
 关键边界：
 
-- Writer 产出 DRAFT 后 GraphBuilder 才被触发；Writer 不写图谱
+- 正常生成送审时在 Writer 产出 DRAFT 后抽取。其他入口见 §3.1，Writer 不写图谱
 - Reviewer 消费 GraphBuilder 的 pending patch 做一致性审核，**不直接修改 pending 内容**——有异议通过审核报告反馈，最终修改由用户决策
 - Director 负责协调章节、导入和确认规划后的抽取。正式合并必须遵守作者决定。
 - Stylist 不与 GraphBuilder 交互
@@ -67,17 +67,20 @@ GraphBuilder 与其他 Agent 的边界由 `../../architecture.md §4.1.1` 协作
 
 ### 3.1 触发入口与跨阶段补跑
 
-产品要求覆盖下表三种场景。M1 不运行 GraphBuilder，M2 首次接入消费 M1 记录。完整导入分析流程后续复用相同来源约束。
+M1 只保留材料与待整理记录。M2 首次接入与后续更新均由 Director 核对本次分析许可、来源和版本，按授权范围组织处理。未获许可不发起模型调用，定稿、迁入、重开或重新激活本身均不授权分析。作者仍可完全手写。
 
 | 入口 | 触发方 | 触发时机 | 输出 |
 |---|---|---|---|
-| **章节路径** | Director | Writer DRAFT 完成后（章节状态从 `DRAFTING` 进入 `REVIEWING` 之前） | 单章节的 pending patch |
-| **导入路径** | Director（导入流程中） | 用户导入既有素材并完成 `IMPORT_ANALYSIS` 阶段的语义解析后 | 多章节、多素材的 pending patch（详见 §9） |
-| **确认大纲或分章细纲** | Director 协调 | 首次接入补跑此前待整理内容，之后在作者定下变更时重跑 | 绑定准确原文、版本、受影响范围的候选，不把规划写成已发生事实 |
+| **正常生成送审** | Director | Writer DRAFT 完成后、进入 `REVIEWING` 前 | 关联本次审核的单章候选 |
+| **已确认正文** | Director | 首次补跑及后续确认新版本时，含审后定稿、自主定稿和批量迁入旧作 | 按章核对[当前定稿](../../frontend/editor-and-author-mode.md)，即使没有细纲或同次报告也可出候选 |
+| **大纲或分章细纲** | Director | 首次补跑待整理内容，之后在作者确认变更时重跑 | 绑定确认版和受影响范围，规划不作已发生事实 |
+| **M4 完整导入分析** | Director | 完成 `IMPORT_ANALYSIS` 阶段后 | 多章节、多素材候选，见 §9。M2 接入旧作无须此阶段 |
 
 普通编辑、预览、撤销、重做和自动暂存不能单独触发抽取。恢复旧稿后以本次确认版为准。先核对作者、作品、原件、版本与本次任务，重复处理不产生重复结果。失败或新确认先到时保留当前待整理状态，旧任务不能替新版本结案。由图谱回到原件修订，不开放手动全量重建或直接改图。
 
-迁入的原件与作者已确认的规划须能按准确版本补跑。只处理许可范围，保留材料性质。现有章节和导入的来源类型、段落证据示例没有定义规划变更的持久化契约。[#333](https://github.com/lyty1997/Narrative-Maestro/issues/333) 实施前确认来源标识、证据定位、幂等、计量、任务及状态变更。禁止把规划伪装成正文或导入调用。
+迁入的原件与作者已确认的规划须能按准确版本补跑。只处理许可范围，保留材料性质。现有章节和导入的来源类型、段落证据示例未覆盖规划变更、无报告来源及其确认链的持久化契约。[#333](https://github.com/lyty1997/Narrative-Maestro/issues/333) 实施前确认来源标识、证据定位、幂等、计量、任务及状态变更。禁止把规划伪装成正文或导入调用。
+
+补跑时按[迁入与取材规则](director-spec.md)保留原件性质和稳定章节身份。自主定稿不伪造送审证据，缺章摘要不能冒充正文原句，预写和未来约束不能直接变成事实。[场景卡片](../../frontend/director-and-author.md)在 #336、#338 完成后交付。拖动卡片或标记进展不直接改写正式图谱，涉及大纲、细纲的调整仍以作者最终确认的版本为准。补跑不要求给旧作补做整书评审，也不解除 [#339 的续写暂停](../../phase1-scope.md)。
 
 ### 3.2 章节抽取的工作流时序
 
@@ -236,7 +239,7 @@ Phase 2 NARM-5 时：10 个节点子抽取器并行 → 全部完成后由 1 个
    - `primary_plotline_alignment_status`: `'exact_match'` | `'candidate_match'` | `'ambiguous'` | `'new'`
    - `primary_plotline_evidence_ref`：支撑此推断的章节段落指针 + 候选 plotline 描述指针
 
-主归属的最终确认权在用户——前端图谱页支持手动覆盖（`source: user_overridden` 永久优先）。
+主归属由作者在核对流程中结合原文裁决。图谱页只能定位和回源。换版后重新核对，历史选择不能永久覆盖新证据。
 
 ---
 
@@ -275,7 +278,7 @@ Phase 2 NARM-5 时：10 个节点子抽取器并行 → 全部完成后由 1 个
 - `candidate_match` 或 `ambiguous` → 写入 `by_type.<type>.candidates` 段，`requires_review: true`，包含候选列表
 - `new` → 写入 `by_type.<type>.creates` 段
 
-Reviewer 在 structural 轮的 `consistency_structural` 维度审核时，特别关注 `requires_review: true` 的条目（详见 `reviewer-spec.md §6.3.2`）；用户决策后由 Director 触发 merge。
+Reviewer 在 structural 轮重点核对 `requires_review: true` 的条目，见 `reviewer-spec.md §6.3.2`。有无同次报告均按 §7.4 复核作者实际采纳的范围。
 
 ---
 
@@ -288,7 +291,7 @@ interface PendingPatch {
   patch_id: string;
   project_id: string;
   chapter_id: string;
-  source: 'chapter_extract' | 'import_analysis';   // 原有两种来源，规划的契约待确认
+  source: 'chapter_extract' | 'import_analysis';   // 原有两种来源，新增来源与确认依据的契约待确认
   status: 'pending' | 'merged' | 'discarded';
   created_at: string;
   resolved_at?: string;
@@ -385,19 +388,25 @@ interface RelationshipDelta {
 
 ### 7.4 patch 生命周期
 
-`pending` → `merged` 或 `discarded`，状态变更全部走 EventStore 事件：
+**作者核对的共同规则（#336）。** 获准分析、确认正文、采纳推断是三个决定。原文按[前情规则](../services/context-orchestrator-spec.md)独立取用。未确认推断不得进入正式图、已发生时间线或作为后续事实。Director 在审核流程中展示可回查的原句、位置、版本及关系两端，允许分组采纳、逐项拒绝或搁置。同名、有歧义或端点未决时必须单独明确对齐，不能默认合并。
+
+- 同次审核包含候选时，核对报告、目标正文、上游依据和本次批准所涵盖的具体候选。修改或阻塞不合并本次候选。
+- 没有同次报告时，含自主定稿、旧作确认、规划及事后补跑，直接依据有效原件与作者本次对候选的明确选择。不得借旧报告、正文批准或分析许可代签。无需补造审核请求。批准后产生的意图候选另按 #185 核对。
+- 合并前再次核对授权、原件、候选版本、对齐对象与作者决定。迟到、撤权、换稿或重放不能多写或错写。拒绝与搁置保留记录，独立有效的既有事实不受影响。
+
+下表为已有同次送审路径的事件映射。无同次报告、部分采纳和搁置需要可追溯到各自决定，具体事件、状态和事务边界另行确认。
 
 | 状态变更 | 触发 | EventStore 事件 |
 |---|---|---|
 | 创建（pending） | GraphBuilder 完成抽取 | `graph.patch_created` |
-| pending → merged | 用户 APPROVED 章节后 Director 触发 | `graph.patch_merged`（带 `cause_event_id` 指向 `chapter.approved`） |
+| pending → merged | Director 仅提交作者在本次 APPROVED 中明确采纳的有效范围 | `graph.patch_merged`（带 `cause_event_id` 指向 `chapter.approved`） |
 | pending → discarded | 章节进入 REVISING / BLOCKED | `graph.patch_discarded` |
 
-merge 是原子操作（PG 事务 + AGE 图写入），由 Knowledge Graph Service 承担：
+Knowledge Graph Service 对已核实获准的范围原子合并（PG 事务 + AGE 图写入）。
 
 - `creates` 段直接 `INSERT`
 - `updates` 段对目标实体做合并 update
-- `candidates` 段需要用户在前端图谱页或 Reviewer 报告交互中**显式确认对齐目标**后才能合并；用户未确认的条目**不合并**，留在 EventStore 作为待解决候选
+- `candidates` 段须由作者**显式确认对齐目标**后才能合并。搁置项保留待核记录，拒绝项保留决定，两者均不合并。
 
 ### 7.5 实体状态机迁移规则（伏笔）
 
@@ -444,7 +453,7 @@ GraphBuilder 的输出严格遵循 `../../architecture.md §7.0 证据链驱动�
 
 ---
 
-## 9. 导入路径中的 GraphBuilder 职责
+## 9. M4 完整导入路径中的 GraphBuilder 职责
 
 ### 9.1 导入触发
 
@@ -465,7 +474,7 @@ GraphBuilder 的输出严格遵循 `../../architecture.md §7.0 证据链驱动�
 
 - Director 仅对作者已明确采纳、来源仍有效的候选发起合并。确认导入结构、同意分析、批量批准已有正文均不等同于采纳全部推断。未确认或有歧义的候选单独保留。
 - 合并失败的 patch（如对齐冲突、跨 patch 引用断裂）保留为 `pending`，提示用户分批处理
-- 导入 patch 的 EventStore 事件 `kind = 'graph.patch_merged'`，`cause_event_id` 指向 `import.analysis_confirmed`
+- 导入 patch 的 EventStore 事件 `kind = 'graph.patch_merged'`，`cause_event_id` 指向 `import.analysis_confirmed`，该决定须能核实具体采纳范围。M2 的旧作接入按 §7.4 独立核对。
 
 Phase 2 的 NARM-6 会做"导入语义重建的文件级子 agent 并发"——每个文件交给一个子抽取器并行处理，最后合并 patch。Phase 1 的导入 patch schema 已经为此预留（每个 patch 自带 `source` 与文档来源标识）。
 
