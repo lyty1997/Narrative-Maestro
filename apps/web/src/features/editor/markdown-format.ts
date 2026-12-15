@@ -30,6 +30,12 @@ function inline(text: string, opening: boolean): string {
   return pad ? (opening ? fence + " " : " " + fence) : fence;
 }
 
+// ProseMirror 默认把普通方括号写成 \[...\]，重开时与 TeX 公式无法区分。
+// 只处理已转义的文本，不改动链接语法、目标地址或代码。
+function literalBrackets(escaped: string): string {
+  return escaped.replaceAll("\\[", "&#91;").replaceAll("\\]", "&#93;");
+}
+
 export const authorMarkdown = new MarkdownSerializer(
   {
     paragraph: rule(nodes, "paragraph"),
@@ -88,12 +94,15 @@ export const authorMarkdown = new MarkdownSerializer(
       const value = node.textContent;
       const tail =
         parent.type.name === "heading" && index === parent.childCount - 1 && /(?:^|[ \t])#+$/u.test(value);
-      if (tail || afterBreak || (atStart && /^\d{1,9}\)\s/u.test(value))) {
+      const brackets =
+        value.includes("[") &&
+        !node.marks.some((m) => m.type.name === "link" && !m.attrs["title"] && m.attrs["href"] === value);
+      if (brackets || tail || afterBreak || (atStart && /^\d{1,9}\)\s/u.test(value))) {
         // 内联渲染默认只转义段首。软硬换行后也不能把普通字符变成新标题、引用或列表。
         let escaped = state.esc(value, atStart);
         if (atStart) escaped = escaped.replace(/^(\d{1,9})\)(?=\s)/u, "$1\\)");
         if (tail) escaped = escaped.slice(0, -1) + "\\#";
-        state.text(escaped, false);
+        state.text(literalBrackets(escaped), false);
       } else rule(nodes, "text")(state, node, parent, index);
     }
   },
@@ -142,7 +151,10 @@ export const guardedMarkdown = new MarkdownSerializer(
         value.slice(first.length, value.length - last.length),
         !first && index === 0 && parent.type.name === "paragraph"
       );
-      state.text((first ? reference(first) : "") + inner + (last ? reference(last) : ""), false);
+      state.text(
+        (first ? reference(first) : "") + literalBrackets(inner) + (last ? reference(last) : ""),
+        false
+      );
     }
   },
   {

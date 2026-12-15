@@ -115,7 +115,8 @@ describe("#207 保持原始正文和作者主动切换", () => {
       showRich();
       expect(f.changes).toEqual([]);
       change(input + "\n夜色");
-      expect(f.latest()).toBe(input + "\n夜色");
+      // textarea 只回送 LF，原有结构与后文之间的 CRLF 没有被编辑。
+      expect(f.latest()).toBe(input + "\r\n夜色");
       expect(button("切换到富文本")).toBeDisabled();
       change("**夜色**\n");
       expect(button("切换到富文本")).toBeEnabled();
@@ -141,6 +142,33 @@ describe("#207 保持原始正文和作者主动切换", () => {
     typeText("新");
     expect(f.latest()).toBe("新" + supported.deepQuote);
   });
+  it.each([
+    unsupported.nestedStrong,
+    unsupported.nestedEm,
+    unsupported.nestedMixed,
+    unsupported.nestedLink,
+    unsupported.nestedAutoLink,
+    unsupported.yamlComment,
+    unsupported.mathEmphasis,
+    unsupported.texInline,
+    unsupported.texMarkup,
+    unsupported.texDisplay,
+    unsupported.inlineNote,
+    unsupported.formattedNote,
+    unsupported.markedEmphasis,
+    unsupported.attrEmphasis
+  ])("仅修改第二段时保全首段未支持的标记 %s", (first) => {
+    const original = first + "\n\n末段";
+    const f = setup(original);
+    if (screen.queryByRole("textbox", { name: "富文本正文" })) {
+      act(() => {
+        native().commands.setTextSelection(native().state.doc.content.size - 1);
+      });
+      typeText("新");
+    } else change(original + "新");
+    expect(f.latest()).toBe(original + "新");
+    expect(button("切换到富文本")).toBeDisabled();
+  });
   it("源码可清空为字符串，撤回到原始文字恢复原始行尾", () => {
     const f = setup(supported.crlf);
     showSource();
@@ -150,6 +178,35 @@ describe("#207 保持原始正文和作者主动切换", () => {
     expect(f.latest()).toBe(supported.crlf);
     showRich();
     expect(field().querySelector("ul")).not.toBeNull();
+  });
+  it("源码连续修改不同段落，只改变编辑范围内的换行", () => {
+    const formula = "公式 \\(a+b\\)\r\n";
+    const original = formula + "\r\n中段\r尾段\n𠮷\r\n";
+    const f = setup(original);
+    change("新" + original);
+    expect(f.latest()).toBe("新" + original);
+    change("新" + original.replace("中段", "中\n间"));
+    expect(f.latest()).toBe("新" + formula + "\r\n中\n间\r尾段\n𠮷\r\n");
+    change(original);
+    expect(f.latest()).toBe(original);
+  });
+  it("删除两种换行之间的文字仍保留两次换行", () => {
+    const f = setup("^[注释]\r中段\n尾段");
+    change("^[注释]\n\n尾段");
+    expect(f.latest()).toBe("^[注释]\r\n\n尾段");
+    expect(source()).toHaveValue("^[注释]\n\n尾段");
+  });
+  it("源码按保留 CRLF 后的实际长度校验粘贴，恰好达到上限仍可替换一个字", () => {
+    const prefix = unsupported.texDisplay + "\r\n";
+    const full = prefix + "字".repeat(500_000 - prefix.length);
+    const f = setup(full);
+    const field = source() as HTMLTextAreaElement;
+    field.setSelectionRange(field.value.length - 1, field.value.length);
+    expect(fireEvent.paste(field, { clipboardData: { getData: () => "𠮷字" } })).toBe(false);
+    expect(f.changes).toEqual([]);
+    expect(fireEvent.paste(field, { clipboardData: { getData: () => "𠮷" } })).toBe(true);
+    change(field.value.slice(0, -1) + "𠮷");
+    expect(f.latest() === full.slice(0, -1) + "𠮷").toBe(true);
   });
   it("源码添加表格即销毁富文本，回到纯文本后需明确进入", () => {
     const f = setup("文字");
@@ -317,6 +374,17 @@ describe("#207 原子拒绝越界输入和只读边界", () => {
 });
 
 describe("#207 换稿和销毁", () => {
+  it("源码移除嵌套后，短暂只读不能代替作者切回富文本", () => {
+    const f = setup(unsupported.nestedStrong);
+    change("**甲乙丙**");
+    f.lock(true);
+    expect(f.container.querySelector("textarea,[contenteditable]")).toBeNull();
+    f.lock(false);
+    expect(source()).toHaveValue("**甲乙丙**");
+    showRich();
+    expect(field().querySelector("strong")).toHaveTextContent("甲乙丙");
+    expect(f.changes).toEqual(["**甲乙丙**"]);
+  });
   it("主动只读再恢复编辑时继续显示最新输入", () => {
     const f = setup("雨");
     typeText("夜");

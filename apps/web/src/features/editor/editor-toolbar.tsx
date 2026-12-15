@@ -153,12 +153,17 @@ export function EditorToolbar({ editor }: { readonly editor: Editor }): React.Re
       {control("无序列表", "• 列表", () => editor.chain().focus().toggleBulletList().run(), "bulletList")}
       {control("有序列表", "1. 列表", () => editor.chain().focus().toggleOrderedList().run(), "orderedList")}
       {control("引用", "引用", () => editor.chain().focus().toggleBlockquote().run(), "blockquote")}
-      {control("行内代码", "行内代码", () => editor.chain().focus().toggleCode().run(), "code")}
-      {control("代码块", "代码块", () => editor.chain().focus().toggleCodeBlock().run(), "codeBlock")}
-      <LinkControls editor={editor} />
-      {control("分隔线", "分隔线", () => editor.chain().focus().setHorizontalRule().run())}
       {control("撤销", "↶", () => editor.chain().focus().undo().run(), undefined, !editor.can().undo())}
       {control("重做", "↷", () => editor.chain().focus().redo().run(), undefined, !editor.can().redo())}
+      <details className={styles["extra"]}>
+        <summary aria-label="更多格式">更多</summary>
+        <div className={styles["extraTools"]}>
+          {control("行内代码", "行内代码", () => editor.chain().focus().toggleCode().run(), "code")}
+          {control("代码块", "代码块", () => editor.chain().focus().toggleCodeBlock().run(), "codeBlock")}
+          <LinkControls editor={editor} />
+          {control("分隔线", "分隔线", () => editor.chain().focus().setHorizontalRule().run())}
+        </div>
+      </details>
     </div>
   );
 }

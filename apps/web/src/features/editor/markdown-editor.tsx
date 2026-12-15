@@ -82,6 +82,31 @@ function textareaText(value: string): string {
   return value.replace(/\r\n?/gu, "\n");
 }
 
+// 只替换实际变动的区间。浏览器将 CRLF 和单独的 CR 都显示成一个 LF，
+// 用原文两端定位未变的部分，避免修改末段时连带改写前面的公式或代码。
+function sourceEdit(value: string, next: string, origin: string): string {
+  if (next === textareaText(origin)) return origin;
+  if (!value.includes("\r")) return next;
+  let left = 0;
+  let start = 0;
+  while (left < value.length && (value[left] === "\r" ? "\n" : value[left]) === next[start]) {
+    left += value.startsWith("\r\n", left) ? 2 : 1;
+    start++;
+  }
+  let right = value.length;
+  let end = next.length;
+  while (right > left && end > start) {
+    const last = value[right - 1];
+    if ((last === "\r" ? "\n" : last) !== next[end - 1]) break;
+    right -= value.endsWith("\r\n", right) ? 2 : 1;
+    end--;
+  }
+  const tail = next.slice(start, end) + value.slice(right);
+  // 两个独立换行在编辑后相邻时，不能意外合并成一个 CRLF。
+  const split = value[left - 1] === "\r" && tail.startsWith("\n") ? "\n" : "";
+  return value.slice(0, left) + split + tail;
+}
+
 // Chromium 145 在自动折行的超长单段中替换一个字也会终止页面。只切换显示方式，不在原文里插入换行。
 function hasLongLine(value: string): boolean {
   const limit = 16_384;
@@ -111,7 +136,10 @@ export function MarkdownEditor({
   const preview = React.useMemo(() => initial ?? openMarkdown(value), [value, initial]);
   // 父组件换稿或拒绝了输入时，旧编辑器、历史和提示一同丢弃。正常回显保留原选区和撤销栈。
   if (view.value !== value || view.mode !== mode) {
-    setView(start(value, mode));
+    // 仅因读回核实而短暂只读时，保留作者的源码选择。富文本须按最新正文重建。
+    setView(
+      view.value === value && source ? { ...view, mode, initial: null, warning: null } : start(value, mode)
+    );
     return null;
   }
   function reject(reason: string): void {
@@ -198,7 +226,7 @@ export function MarkdownEditor({
               const paste = textareaText(event.clipboardData.getData("text/plain"));
               const text =
                 field.value.slice(0, field.selectionStart) + paste + field.value.slice(field.selectionEnd);
-              const issue = checkDraftText(text);
+              const issue = checkDraftText(sourceEdit(value, text, sourceOrigin));
               if (issue) {
                 event.preventDefault();
                 reject(issue);
@@ -206,7 +234,7 @@ export function MarkdownEditor({
             }}
             onChange={(event) => {
               const next = event.currentTarget.value;
-              const raw = next === textareaText(sourceOrigin) ? sourceOrigin : next;
+              const raw = sourceEdit(value, next, sourceOrigin);
               const issue = checkDraftText(raw);
               if (issue) reject(issue);
               else commit(raw);
