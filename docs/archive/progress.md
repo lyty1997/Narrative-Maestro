@@ -7182,3 +7182,17 @@ Web 生产构建通过。Chrome 145 使用受控接口在 1440px 和 390px 各�
 - 同一组 251 项测试在修复前的工作树副本上失败 25 项，修复后全部通过。`pnpm build` 通过。生产构建配受控接口在 1440px、390px、320px 下通过 18 个场景，核对实际写入、编辑锁与恢复按钮。本机配额一直不足时，核实后仍可将最新输入写到云端，页面继续提示本地备份失败。
 - `pnpm test:e2e:chapters` 另通过 6 个场景，使用本机 PostgreSQL、Gitea、Valkey 和模拟模型，专属资源已回收。
 - `pnpm verify` 通过，4,168 项测试通过，跳过 1 项真实模型测试。本轮仅本地修复与验证，未提交或推送。
+
+### 2026-12-15 | 单作者创作、迁入导出与场景卡片的验收边界
+
+- [M1 #72](https://github.com/lyty1997/Narrative-Maestro/issues/72) 补入 [#357 章节编排](https://github.com/lyty1997/Narrative-Maestro/issues/357)、[#358 自主定稿与跳章](https://github.com/lyty1997/Narrative-Maestro/issues/358)和 [#359 创作资料导出](https://github.com/lyty1997/Narrative-Maestro/issues/359)。[作者编辑](../frontend/editor-and-author-mode.md)区分自由创作、顺序定稿和历史原件。保留 #162 已定义的交付边界。
+- [Director 取材](../backend/agents/director-spec.md)区分 Markdown 与 TXT 迁入、旧作摘要、准确批准版本及未来计划。预写随大纲和细纲保存。补全文件往返、缺章、原件冲突和跨卷同号的[组合验收](../implementation-plan.md)。
+- [M2 #330](https://github.com/lyty1997/Narrative-Maestro/issues/330) 新增 [#360 场景卡片](https://github.com/lyty1997/Narrative-Maestro/issues/360)，待 #336、#338 完成后交付，纳入 #346。作者可接受剧情偏离，受影响的 AI 续写仍须按原条件恢复。
+- 已回读 GitHub 新增 4 项、更新 14 项及新增 4 条父子关系、9 条依赖。仅回写产品设计与验收，不变更运行时、批准接口或执行付费评测。
+
+### 2026-12-15 | M1、M2 需求评审结论与组合验收
+
+- [M1 #72](https://github.com/lyty1997/Narrative-Maestro/issues/72) 统一[当前定稿与导出](../frontend/editor-and-author-mode.md)的版本判据。补入候选迟到后的只读对照、揭晓时点、缺章裁决和稳定归属。[#355](https://github.com/lyty1997/Narrative-Maestro/issues/355) 汇合真实入口与文件往返，M1.D.04 单独核对 CI 冒烟。保留 #162 已验收范围。
+- [M2 #330](https://github.com/lyty1997/Narrative-Maestro/issues/330) 明确[无同次报告的候选采纳](../backend/agents/graphbuilder-spec.md)和[源章退出时的进度交接](../phase1-scope.md)。保留独立段和手改，新任务默认手动。[#346](https://github.com/lyty1997/Narrative-Maestro/issues/346) 在正式盲测与独立容量复验前核对共同候选，判据见[实施路线](../implementation-plan.md)。
+- 回读全部 65 个开放 Issue，更新的 27 个正文与预期一致。#72 新增 9 项、#330 直接子项 19 项的父项与直接前置逐一相符。64 条开放阻塞关系及 44 条开放父子关系未变，合并检查无环。未新增或关闭 Issue。
+- 复算示例中，100 题取回 95 题、遵循 90 题、同时满足 85 题。千章样本仅第 887 章出错时，前 250 章抽查漏检，全量核对检出。两例仅检验验收方法。未改运行时，未批准接口、数值门槛或评测支出。

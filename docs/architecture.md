@@ -242,18 +242,18 @@ Phase 1 不引入不成熟的 TypeScript LLM SDK，也不把 LiteLLM Proxy 作�
 | 生成章节正文 / 续写 / 改写 | ❌ | ✅ 唯一 | ❌ | ❌ | ❌ |
 | 多维质量审核与阻塞决策（9 维分 textual / structural 两轮） | 消费结论 | ❌ | ✅ 唯一（内部两轮对外一份报告） | ❌ | ❌ |
 | 图谱抽取与更新 | ❌ | ❌ | 消费图谱 | ✅ 唯一 | ❌ |
-| 图谱 pending 增量产出 | ❌ | ❌ | 消费 pending + 正式图谱 | ✅ 审核前只出 pending | ❌ |
-| 正式图谱合并（merge pending） | 确认入口 | ❌ | ❌ | ✅ APPROVED 后写入 | ❌ |
+| 图谱 pending 增量产出 | 协调授权范围 | ❌ | 审核时消费 pending + 正式图谱 | ✅ 只出候选 | ❌ |
+| 正式图谱合并（merge pending） | 组织作者确认，发起合并 | ❌ | ❌ | ❌ 由图谱服务写入 | ❌ |
 | 文风层优化 | ❌ | 基础稳定 | 低权重识别 | ❌ | ✅ 专项（post_draft 扩展点；用户可启用 / 禁用 / 选模型） |
 | 审核结果转译与处理路径 | ✅ 唯一 | ❌ | 提供证据指针 | ❌ | ❌ |
 | 独立核验（按指针读原件 / 规则化度量 / 反质询） | ✅ 唯一 | ❌ | 响应反质询 | ❌ | ❌ |
 | 宏观节奏 / 风险提醒 | ✅ 聚合转译 + 规则化独立度量 | ❌ | 产出节奏信号（章内 + 跨章） | ❌ | ❌ |
-| 修改已确认大纲 / 细纲 / 图谱 | ❌ 需用户确认 | ❌ | ❌ | ❌ 经确认后写入 | ❌ |
+| 修改已确认大纲 / 细纲 / 图谱 | ❌ 需用户确认 | ❌ | ❌ | ❌ 只提供待核候选 | ❌ |
 
 这张表是三份 spec 之间所有"边界条款"的唯一真相源。任何新 Agent 接入、任何职责搬迁，都应先更新这张表，再反向同步到各 spec。
 
 **六条关键时序约束**（由本矩阵派生）：
-1. **Reviewer 审核前 GraphBuilder 不写入正式图谱**：Writer DRAFT 后 GraphBuilder 只产出 pending 增量；Reviewer 拿"正式图谱 + pending"联合判断；APPROVED 才合并，REVISING/BLOCKED 则丢弃 pending。
+1. **GraphBuilder 只产出候选**。生成送审时 Reviewer 联合核对正式图谱和 pending，作者批准后仅合并其明确采纳的范围。REVISING / BLOCKED 丢弃本次 pending。无同次报告的来源见 [GraphBuilder §3.1、§7.4](backend/agents/graphbuilder-spec.md)。
 2. **Director 保留独立核验权**：Director 不盲信 Reviewer 结论，需要时可按证据指针读原件、运行规则化度量做代码侧对照，或触发 Reviewer 反质询。
 3. **节奏职责**：Reviewer 统一产出章内 + 跨章节奏信号（带证据指针 + 规则化指标，归属 structural 轮）；Director 做跨时间窗口聚合、独立规则化度量对照、转译给用户。Director 不独立做文本层节奏判断。
 4. **Reviewer 分层两轮**：Phase 1 中一次章节审核 = 一次任务（Layer C 任务边界），任务内部先 textual 轮（3 维）后 structural 轮（6 维）。两轮 context 差异化装配、共享 `task_id`、由 Layer B 运行齿轮管理跨轮 tool_result；Reviewer 合并两轮 issues 产出一份 `ReviewReport`，Director 不感知内部两轮。Phase 2 `NARM-3` 继续从"2 路"拆到"9 路并行"。
@@ -346,9 +346,9 @@ COMPLETED --> [*]
 ### 5.4 章节级状态机
 
 > 下图描述已定义的生成与审核路径。[作者首稿候选](backend/api/m1-api-contract.md)拟增加受限的 BACKLOG → REVIEWING。
-> 起稿、保存工作稿与讨论均不推进项目或章节的状态。仅本人明确保存首版并送审才进入审核。
+> 起稿、保存工作稿与讨论均不推进项目或章节的状态。作者选择送审才走首版送审路径。[自主定稿与目录顺序](frontend/editor-and-author-mode.md)是 M1 增量，具体接口与状态迁移须另行确认。
 
-章节级状态机是 Phase 1 的生产主循环。它把"backlog 排期 → Writer 生成 → Reviewer 审核 → Director 转译 → 用户阅读与决策"串成一个可随时中断、可恢复的闭环，确保任何一章都必须经过用户明确阅读后才能进入下一章。
+本节描述章节生成、审阅与作者决定的闭环。作者可提前写后文，主线顺序限制新增定稿。展示编号与章节身份分开，跨卷重排保留历史。按 [Director 取材规则](backend/agents/director-spec.md)区分前情与未来约束。M1 预写保存在大纲或细纲中，M2 完成图谱与只读时间线后再交付[场景卡片](frontend/director-and-author.md)。
 
 Phase 1 采用 **6 个对外状态 + 1 个子状态字段** 的极简建模。6 个主状态是：`BACKLOG / DRAFTING / REVIEWING / USER_REVIEW / APPROVED / REVISING / BLOCKED`（其中 APPROVED / REVISING / BLOCKED 是 USER_REVIEW 的分支）。`DRAFTING` 内部通过 `draft_substate` 字段承载生产过程的细节（`streaming | paused | done`），对外不单独建模为状态——这是因为"选中→生成中→暂停→已生成"这些中间过渡对用户视角没有增量信息，作为子状态更贴近心智。
 
@@ -397,8 +397,8 @@ M1 进入 REVIEWING 不等待用户点“开始审核”：Writer generated，�
 
 章节状态机的并发与一致性约束（多 tab / 多设备同时操作的处理）详见 §8.8。
 
-作者在 USER_REVIEW / APPROVED 下可手动编辑。审核决定针对已加载的正式版本，保留未发布工作稿。保存版本默认保留状态，
-作者选择重审或 Rule 策略要求重审时进入 REVIEWING。详见[章节页面](frontend/m1-frontend-contract.md)与[作者编辑](frontend/editor-and-author-mode.md)。
+现行生成送审路径中，作者在 USER_REVIEW / APPROVED 下可手动编辑。审核决定针对已加载的正式版本，保留未发布工作稿。保存版本默认保留状态，
+作者选择重审或 Rule 策略要求重审时进入 REVIEWING。保留状态不能证明替换的正式版已定稿。新增自主定稿、旧作确认与跨卷顺序复核均按[当前定稿判据](frontend/editor-and-author-mode.md)执行，具体状态和审批契约另行确认。详见[章节页面](frontend/m1-frontend-contract.md)与[作者编辑](frontend/editor-and-author-mode.md)。
 
 作者临时加入悬念、伏笔或结构调整时，通过编辑器“本章创作意图”侧栏修改当前 Rule 的版本化 `author_intents`。Reviewer 对冻结
 intent 不以“旧 Outline 未出现”单因子判错，但仍审查硬冲突与执行质量；Rule basis 新于 latest report 时 L3 重审 toggle 强制
@@ -436,14 +436,14 @@ Phase 1 的图谱划分为两层：**核心结构层**包含参与长期一致�
 
 ### 6.0 派生性原则（果不能倒因）
 
-知识图谱是**派生层**，不是真相源——它由大纲、细纲、章节正文（以及导入素材的语义重建结果）抽取生成，由 GraphBuilder 维护，由 Reviewer 与用户在 pending 增量层面确认。
+知识图谱从大纲、细纲、章节正文和获准的迁入材料派生。GraphBuilder 负责抽取，Director 组织核对，作者决定采纳范围。
 
 由此派生的硬约束：
-- **图谱视图 Phase 1 完全只读**：不开放任何手动编辑入口（既不做拖拽编辑器，也不做实体属性表单 PATCH）。任何对图谱内容的"调整诉求"，必须回到大纲 / 细纲 / 章节正文这些**真相源**修改，由 GraphBuilder 重新抽取后图谱自动同步。
+- **图谱视图 Phase 1 完全只读**：不开放任何手动编辑入口（既不做拖拽编辑器，也不做实体属性表单 PATCH）。任何对图谱内容的"调整诉求"，必须回到大纲 / 细纲 / 章节正文这些**真相源**修改，经授权重新抽取并由作者核对采纳后更新图谱。
 - **不允许"改图谱让正文对齐"**：违背派生方向。如果作者认为图谱里某个人物动机不对，正确的处理是回到角色卡 / 大纲 / 已写章节修改源头描述，而不是直接改图谱节点字段。
 - **图谱表不加并发控制字段**：与 W+ 方案的"图谱实体表暂不加 revision"决议一致（详见 `cross-cutting/concurrency-w-plus.md §1`）——既然图谱不可手动编辑，没有用户级并发问题；GraphBuilder 的 pending 机制（§6.6）已经覆盖机器抽取层的并发。
 
-Phase 2 如果要支持"用户在图谱页定位 + 跳转回源头工作台"的可视化引导，本节原则仍然成立：图谱页只是定位入口，修改动作回源头。
+M2 的只读图谱和多轨时间线支持定位原件。修改在源头工作台完成，候选裁决回核对流程。
 
 ### 6.1 核心结构层
 
@@ -550,22 +550,22 @@ Phase 1 的 `plotline`：
 - `primary_plotline_alignment_status`：`'exact_match'` / `'candidate_match'` / `'ambiguous'` / `'new'`（与 §6.6 的实体对齐状态共用枚举）
 - `primary_plotline_evidence_ref`：支撑此推断的章节段落指针 + 候选 plotline 描述指针
 
-Reviewer 在 structural 轮的 `consistency_structural` 维度审核中将主归属判定作为审核重点；`requires_review: true` 的条目优先呈现。用户在前端知识图谱页可手动覆盖推断结果（`source` 字段从 `auto_inferred` 改为 `user_overridden`，手动结果永久优先）。
+Reviewer 在 structural 轮的 `consistency_structural` 维度重点核对主归属，优先呈现 `requires_review: true` 的条目。作者在核对流程中选择对齐目标。图谱页只读，历史选择随证据变化重新核对。
 
 完整推断 / 审核 / 用户覆盖流程挂在 §6.6 的 pending 增量机制与 §7.0 的证据链原则之上，不新增独立路径。具体规则化对齐算法、四档状态判定逻辑见 `docs/backend/agents/graphbuilder-spec.md §6`。
 
 ### 6.6 图谱 pending 增量机制
 
-Writer 产出 DRAFT 之后、Reviewer 审核通过之前的这段时间窗口，任何从文本抽取的新实体与新关系都不能直接写入正式图谱——**否则未经审核的错误事实会污染图谱**，并被下一章的 Reviewer 当作真相消费，造成污染放大。Phase 1 通过 pending 增量机制严格隔离这段未确认状态。
+所有抽取结果先进入待核范围，未经作者采纳不得成为正式图谱事实。已批准正文可依取材规则直接引用，正文批准不代替对模型推断的核对。
 
-工作流程：
+以下为正常生成送审路径。
 
-1. **Writer DRAFT → GraphBuilder 产出 pending**。GraphBuilder 从新章节中抽取候选实体（新人物、新地点、新物品、新 plot_event 等）与候选关系（人物参与事件、伏笔 setup、plotline 推进等），连同**证据指针**（章节段落范围）与**规则化结构化标签**（`provenance` / `alignment_status` / `requires_review`）一起写入 `graph_pending_patches` 表，**不动正式图谱**。GraphBuilder 不出 LLM 自评置信度数值——对齐判定走规则化算法（名字 / 别名 / 外观 / 上下文匹配），最终判断权在 Reviewer 与用户。
+1. **Writer DRAFT → GraphBuilder 产出 pending**。GraphBuilder 从新章节中抽取候选实体（新人物、新地点、新物品、新 plot_event 等）与候选关系（人物参与事件、伏笔 setup、plotline 推进等），连同**证据指针**（章节段落范围）与**规则化结构化标签**（`provenance` / `alignment_status` / `requires_review`）一起写入 `graph_pending_patches` 表，**不动正式图谱**。GraphBuilder 不出 LLM 自评置信度数值——对齐判定走规则化算法（名字 / 别名 / 外观 / 上下文匹配），Reviewer 提示风险，作者决定。
 2. **Reviewer 审核**。Context Orchestrator 为 Reviewer 装配"**正式图谱 + 对应 pending patch**"的联合视图；Reviewer 在 structural 轮的 `consistency_structural` 维度优先审核 `requires_review: true` 的条目。
-3. **用户 APPROVED → GraphBuilder 合并 pending 进正式图谱**。Knowledge Graph Service 负责原子合并（PG 事务 + AGE 图写入），并把合并事件写入 EventStore。`creates` 段直接 INSERT；`updates` 段做合并 update；`candidates` 段需要用户**显式确认对齐目标**后才合并，未确认条目留在 EventStore 作为待解决候选。
+3. **用户 APPROVED → Director 提交本次明确采纳的候选**。Knowledge Graph Service 负责原子合并（PG 事务 + AGE 图写入），并把合并事件写入 EventStore。`creates` 段直接 INSERT；`updates` 段做合并 update；`candidates` 段需要用户**显式确认对齐目标**后才合并，未确认条目留在 EventStore 作为待解决候选。
 4. **REVISING / BLOCKED → 丢弃 pending**。章节进入重写或被阻塞时对应的 pending patch 被标记为 `discarded`，不污染正式图谱；章节重写产生的新 DRAFT 会产出新的 pending。
 
-这个机制同时解决了主归属判定、新实体引入、伏笔 setup/payoff 推断的所有场景——任何"**需要写入正式图谱的结论**"都走同一条 pending → review → merge 通路，不存在绕过审核的旁路。
+自主定稿、迁入旧作、规划或事后补跑没有同次报告时，按 [GraphBuilder §7.4](backend/agents/graphbuilder-spec.md)由作者对照原件另行采纳。合并必须可追溯到相应决定，不能补造报告或复用旧批准。
 
 pending patch 内部按实体类型分段（`by_type.characters / .plot_events / ...` 各自包含 `creates / updates / candidates` 三段），关系层独立一段；这是为 Phase 2 NARM-5 的"按实体类型并行子抽取器"预留的结构化口子——届时多个子抽取器各自填充对应段，最终合成一个大 patch 提交，schema 与生命周期不变。详细 schema、对齐算法、异常处置见 `docs/backend/agents/graphbuilder-spec.md`。
 
@@ -630,16 +630,17 @@ Reviewer 的审核结果不是以"自由文本评论"交给 Director，而是以
 
 ### 7.1 Reviewer 的系统角色
 
-Phase 1 中，Reviewer 对外仍是**一个统一审核角色**，不拆分为多个独立审核子 Agent（子审核器并行化属于 Phase 2 `NARM-3`）；但其内部采用**分层两轮**的审核流程——textual 轮 + structural 轮，两轮对 Director 透明，Director 只看到一份合并后的 `ReviewReport`。详细分工见 `reviewer-spec.md §6.1`。
+Reviewer 对外仍是统一审核角色。M1 只交付文字审核，M2 加入结构审核。两轮各自判断，Director 读取合并后的 `ReviewReport`。子审核器并行化仍归 Phase 2 `NARM-3`。详细分工见 [Reviewer §6.1](backend/agents/reviewer-spec.md)。
 
 ### 7.2 审核维度（9 维分层）
 
 Reviewer 覆盖 9 个维度，分到两轮：
 
-**textual 轮（3 维）**——只依赖章节原文与最近几章，不装配大纲 / 图谱 / pending：
+**textual 轮（3 维）**以本章和近期原文为主，核对冻结的本章安排及作者意图。跳写或补写仅按 [Reviewer §4.2](backend/agents/reviewer-spec.md)另取明确的揭晓约束，不装配完整大纲、图谱或 pending。
+
 - `style`（文风）
 - `character_behavior`（角色行为文本层）
-- `consistency_textual`（文本内部前后矛盾、代词指代、短期 continuity）
+- `consistency_textual`（文本内部前后矛盾、代词指代、短期衔接、有据可查的提前揭晓）
 
 **structural 轮（6 维）**——装配大纲 / 细纲 / 图谱 / pending / 预计算 metrics：
 - `structure`（章节是否符合细纲）
@@ -866,7 +867,7 @@ main lease。完整规约见 `docs/backend/agents/director-spec.md §6.1.2`、
 
 ## 9. 导入 / 导出与语义重建
 
-[迁入与确认规则](backend/agents/director-spec.md)按里程碑生效。M1 交付五类 Markdown 原件、卷章归属、确认版、分批阅读和跨卷续写。M2 由 [GraphBuilder](backend/agents/graphbuilder-spec.md) 补跑并区分候选与正式事实。M4 扩展格式及完整导入阶段。下图与 §9.1–9.4 描述完整流程，不要求 M1 先建图或开启自动推进。
+[迁入与确认规则](backend/agents/director-spec.md)按里程碑生效。M1 交付五类 Markdown 和 TXT 原件、卷章归属、确认版、缺章摘要、分批阅读和跨卷续写。M2 由 [GraphBuilder](backend/agents/graphbuilder-spec.md) 补跑并区分候选与正式事实。M4 扩展格式及完整导入阶段。下图与 §9.1–9.4 描述完整流程，不要求 M1 先建图或开启自动推进。
 
 导入能力在 Phase 1 被定位为"让用户无缝迁入既有素材"的核心能力——不是简单的文件上传，而是要把散落的 Word、Markdown、自有设定文档，转化为可以立刻继续创作的结构化项目状态。整个导入流程可以用下图概括：
 
@@ -876,7 +877,7 @@ main lease。完整规约见 `docs/backend/agents/director-spec.md §6.1.2`、
 
 ### 9.1 导入识别策略
 
-Phase 1 采用**双轨导入识别策略**：外部迁移进入系统的素材（Word、Markdown、纯文本等）由用户手动标注其类型，明确区分大纲、正文、设定、章节草稿；从本平台导出的项目数据包则由系统基于 `meta head` 识别头自动恢复。无论走哪条轨道，平台导出格式都必须保证用户**随时可直接获得原始文本**，不能形成封闭黑盒。
+外部原稿和 M1 导出的可编辑创作资料按[文件核对规则](backend/agents/director-spec.md)预览、纠正、比较，作者决定类型与采纳版本。后续含 `meta head` 的项目恢复包另走自动识别流程。读者可直接取得原始文字，普通文本导入不继承原系统审批。
 
 ### 9.2 导入分析与语义重建
 
@@ -906,18 +907,20 @@ M1 普通创建路径不消费该开关：无论 `auto_advance` 为何，`INSPIR
 3. **达到门槛 且 `auto_advance = false`**（默认）：Director 在 IMPORT_ANALYSIS 确认页**建议用户打开 auto_advance**，解释含义与收益；由用户显式打开后才跳过后续阶段确认。
 4. **达到门槛 且 `auto_advance = true`**：跳过 INSPIRATION / OUTLINE / RULES / KNOWLEDGE_GRAPH 的阶段确认，直接进入 WRITING。
 
-`auto_advance` 不只服务于导入场景——未来可扩展到"审核阻塞是否自动尝试修复"、"图谱 pending 增量是否自动合并"等细粒度流程开关。Phase 1 只实现导入场景一路，但接口预留开关粒度。
+Phase 1 的 `auto_advance` 只用于上述导入阶段推进。它不授权分析、批准正文或采纳图谱候选。保留未来按流程细分开关的扩展点，新增行为另行设计。
 
 ### 9.5 导出策略
 
-Phase 1 优先支持以下导出对象：
+M1 [创作资料导出](frontend/editor-and-author-mode.md)支持 Markdown、TXT 和可直接解压阅读的 ZIP。M5 项目恢复包包含版本库和结构化数据，两种 ZIP 的用途、内容和回流能力分开验证。
+
+Phase 1 支持以下导出对象
 - 纯正文导出
 - 按章节导出
 - 按卷导出
 - 项目数据包导出
 
 导出格式优先级：
-- 第一阶段：Markdown / DOCX
+- M1 支持 Markdown / TXT，M5 增加 DOCX
 - 后续扩展：PDF / EPUB
 
 项目数据包导出既服务于平台内迁移、备份与恢复，也不能妨碍用户直接访问原始文本。
@@ -927,13 +930,13 @@ Phase 1 优先支持以下导出对象：
 **所有导出走后端 API，前端只触发 + 下载**：
 
 - DOCX 是二进制格式，服务端用稳定 lib（`docx` npm 包或 pandoc 子进程）生成；前端做不可靠
-- AI 生成内容标识（`Generated with AI assistance` 元数据）由服务端注入，防用户篡改
+- 服务端按[来源标识要求](cross-cutting/content-safety.md)核实实际采纳情况。M1 标识与可编辑源文分离，载体另行确认。
 - 项目数据包 zip 含 git bundle + JSON 元数据，前端拿不到 git 数据
 - 大型导出（整卷 / 整项目）需 SSE 流式或 chunked transfer，避免内存爆
-- 内容合规 L3（git commit hook）已在导出前置完成，导出层不再过滤
+- 已提交正文沿用提交时检查。未提交工作稿、预写等材料不能假定已走过相同流程，随导出契约核对材料来源、标识与保真。预览与实际下载须对应同一份[导出清单](frontend/editor-and-author-mode.md)。
 - 统一计费监控（导出消耗存储与流量，按 §11.5 计费规则记 `cost_microunits`，但 Phase 1 内测期不收导出费）
 
-**Phase 1 接口契约**：
+**既有 Phase 1 导出接口规划**。下表未覆盖 M1 新增的 TXT、版本选择和可编辑资料包。具体新增接口须单独确认。
 
 | 接口 | 形式 | 说明 |
 |---|---|---|
@@ -1006,7 +1009,7 @@ M1 Outline / Rule PATCH 的 revision 409 采用 reload-only：保留本地快照
 
 其中：
 - 时间线视图在 Phase 1 必做，并以只读多轨视图为主要呈现方式
-- **知识图谱视图 Phase 1 完全只读**——不开放任何手动编辑入口（不做拖拽编辑器，也不做实体属性表单 PATCH）。图谱是大纲 / 细纲 / 章节正文派生出的结构层（§6.0 派生性原则），作者希望调整图谱内容时应通过图谱视图定位回源头（哪一段大纲 / 细纲 / 正文产生的实体），到对应工作台修改源头，图谱由 GraphBuilder 重新抽取后自动同步
+- **知识图谱视图 Phase 1 完全只读**——不开放任何手动编辑入口（不做拖拽编辑器，也不做实体属性表单 PATCH）。图谱是大纲 / 细纲 / 章节正文派生出的结构层（§6.0 派生性原则），作者希望调整图谱内容时应通过图谱视图定位回源头（哪一段大纲 / 细纲 / 正文产生的实体），到对应工作台修改源头，获准重抽并由作者采纳后更新正式图谱
 
 ### 10.6 审核报告呈现
 

@@ -32,6 +32,7 @@ Phase 1 章节正文走 Gitea 仓库存储，git 操作对用户**完全不可�
   - source：`writer` / `author` / `system` / `graphbuilder` / `stylist`
   - action：`draft` / `edit` / `revert` / `re-review` / `merge`
   - 示例：`[writer] draft: chapter 1 first version` / `[author] edit: typo fix in paragraph 3` / `[author] re-review: revised character motivation after approved` / `[system] revert: rollback to ch-01-003-approved-r1` / `[graphbuilder] merge: pending patch 42 merged after approved`
+  - `source` 表示本次提交来源。作者保存过的稿件可能包含采纳的 AI 片段，导出时另核对[实际采纳情况](content-safety.md)。
 - **commit author**：用户的显示名 + 内部邮箱 `<user_id@nm.local>`（外部不可见）
 - **commit committer**：平台账号 `narrative-maestro <noreply@nm.local>`
 - **commit body**：可选，作者填写的版本备注（../frontend/editor-and-author-mode.md A4 决议中的"版本备注"输入框）
@@ -47,6 +48,8 @@ Phase 1 章节正文走 Gitea 仓库存储，git 操作对用户**完全不可�
 | 章节 APPROVED | `ch-{vol:02d}-{ch:03d}-approved-r{rev}` | 例：`ch-01-005-approved-r2` |
 | 卷 COMPLETED | `vol-{N:02d}-completed` | 例：`vol-01-completed` |
 
+历史 tag 只用于定位当时的版本。保存、调卷、回退或重编号后均按[当前定稿判据](../frontend/editor-and-author-mode.md)重新核对，不以 tag 名、相同正文或最后提交人恢复批准。
+
 **不打 tag 的情况**：
 - chapter.published 过程（已有 commit SHA + EventStore 事件双轴对齐，无需 tag）
 - "回 / 幕"等网文专项粒度（Phase 1 通用范围之外，留 Phase 2 网文模块）
@@ -57,7 +60,7 @@ Phase 1 章节正文走 Gitea 仓库存储，git 操作对用户**完全不可�
 - **服务端是唯一写入方**：Phase 1 用户**不能**直接 git push；写入必须走平台 API
 - **用户不感知 git**：不暴露 access token；用户视角只有"保存版本 / 版本历史 / 回退 / 导出"业务概念
 - **离线工作流**通过 §10.9 PWA + IndexedDB + Background Sync 支持（覆盖高铁 / 航班场景），不靠 git clone
-- **原始文本获取**通过 §9.5 导出能力（.md / .zip / .docx）满足
+- **原始文本获取**通过[创作资料导出](../frontend/editor-and-author-mode.md)及[后续项目恢复包](../architecture.md)满足，M1 的 Markdown、TXT 和 ZIP 无需用户操作版本库。
 
 ### 5. 容量与 git 维护
 

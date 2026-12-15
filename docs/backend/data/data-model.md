@@ -284,7 +284,7 @@ plot_events             # 剧情事件
 ├── primary_plotline_id (FK → plotlines)
 ├── primary_plotline_provenance       # 'direct_text' | 'inferred_from_context'  (source=auto_inferred 时有意义)
 ├── primary_plotline_alignment_status # 'exact_match' | 'candidate_match' | 'ambiguous' | 'new'
-├── primary_plotline_source           # 'auto_inferred' | 'user_overridden'
+├── primary_plotline_source           # 'auto_inferred' | 'user_overridden'  (记录来源，不能据此开放图谱编辑或跨版本继承确认)
 ├── primary_plotline_evidence_ref     # jsonb (证据指针)
 ├── flags               # jsonb ({is_climax, is_highlight, is_reward, is_twist})
 ├── deleted_at          # timestamptz NULL；soft delete 标记（同上）
@@ -616,13 +616,15 @@ novel.git/
 └── README.md           # 可选，项目元信息人类可读版本
 ```
 
+> **适用边界。** 下方为现行物理存储契约。[章节编排 #357](../../frontend/editor-and-author-mode.md)要求稳定章节身份、有效目录顺序与显示编号分开。不同卷可显示相同章号，改号不能复用旧路径或改变历史引用。已有章的细纲和迟到建议跟随原章。未建章的计划需要独立归属，明确关联后才随章移动，禁止按显示位置自动绑定。跨卷定位、排序与兼容迁移另行设计，现有唯一索引保持有效。
+
 - 章节正文按 `chapters/v{volume_number}/ch{chapter_number:03d}.md` 组织
 - 路径键在 `chapter_number` 上，故 `chapter_number` **全局唯一且永不复用**（§13 唯一索引为全量、含软删行，code review #2）：软删一个章节后其号不可再被新章节占用，保证文件路径稳定不与旧章节正文串台，并保护 `rules↔chapter_number` 关联（代价：软删后该号不可回收，由后续软删功能配套硬删 / renumber）
 - `chapters.git_ref` 字段保存当前正文对应的 commit SHA
 - 版本历史 = `git log`；版本对比 = `git diff`
 - TypeScript 端通过 `simple-git` 或 `isomorphic-git` 封装操作
 - **git 操作对用户完全不可见**——所有 git lifecycle（init / commit / tag / branch / clone）由系统封装；用户视角只有"保存版本 / 版本历史 / 回退"等业务概念
-- §9.1 的"必须可直接获取原始文本"约束由 §9.5 导出能力（.md 单章 / .zip 项目数据包 / .docx）满足，不依赖用户 git clone
+- §9.1 的"必须可直接获取原始文本"约束由 §9.5 导出能力（M1 的 Markdown、TXT 和创作资料 ZIP，后续的项目恢复包与 DOCX）满足，不依赖用户 git clone
 - 详细治理规约（仓库 lifecycle / 分支 / commit / tag / 备份 / HA / 用户 access）见 §12.6
 
 ## 4. 实体关系 ERD
@@ -796,7 +798,7 @@ event_store "1" <-- "*" event_store : cause_event_id
 | `plot_events` | `index(tenant_id, project_id, chapter_id) where deleted_at is null`；`index(tenant_id, project_id, primary_plotline_id) where deleted_at is null` | 支持章节事件列表和按叙事线查事件。 |
 | `foreshadowings` | `index(tenant_id, project_id, status) where deleted_at is null`；`index(tenant_id, setup_event_id) where deleted_at is null`；`index(tenant_id, payoff_event_id) where deleted_at is null` | 伏笔常按状态、埋设事件、兑现事件追踪，不按标题唯一。 |
 | `review_reports` | `index(tenant_id, project_id, chapter_id, created_at desc, id desc)`；`index(tenant_id, project_id, reviewed_rule_id, reviewed_rule_revision)` | 每章可保留多份审核历史；Rule/intent 基线与 reviewed git ref 一起冻结。 |
-| `graph_pending_patches` | `index(tenant_id, project_id, status, created_at desc, id desc)`；`index(tenant_id, project_id, chapter_id, status)` | 支持后台扫描 pending patch 和章节页展示待处理图谱增量。 |
+| `graph_pending_patches` | `index(tenant_id, project_id, status, created_at desc, id desc)`；`index(tenant_id, project_id, chapter_id, status)` | 支持后台扫描 pending patch 和章节页展示待处理图谱增量。[规划和无同次报告的候选](../agents/graphbuilder-spec.md)所需的来源、版本及作者采纳范围尚待确认，不能以章节外键代替核对。 |
 | `event_store` | `primary key(event_id)`；`unique(tenant_id, project_id, stream_id, stream_revision)`；`index(tenant_id, project_id, created_at desc, event_id desc)`；`index(tenant_id, project_id, kind, created_at desc, event_id desc)`；`index(kind, created_at, event_id)`（system auto-review scan）；`index(tenant_id, cause_event_id)`；`index(tenant_id, trace_id, created_at desc)` | EventStore 是审计和 replay 底座；同一 stream 的 revision 不能重复，system scan 只枚举 durable intent 后再回 tenant transaction。 |
 | `event_store` 章节历史检索 | 只读生成列 `chapter_stream_key` 保存章节物理流的归一化名称；部分索引 `index(tenant_id, chapter_stream_key) where chapter_stream_key is not null` | 在租户 RLS 内定位章节规范流和大小写不同的历史物理流；不改变原始流名或 revision 身份。新增存储生成列会持表锁并重写既有行，升级应选择合适的维护窗口。 |
 | `event_store` 审核请求检索 | 0020 添加只读生成列 `review_stream_key`、`review_entity_key`、`review_payload_key`。部分索引分别使用租户与流键、租户与项目及实体键、租户与项目及载荷键 | 仅存储可匹配章节标识长度的归一化归属提示，原始事件保留完整内容。普通角色仍按原表 RLS 读取。 |
