@@ -19,6 +19,7 @@ import type {
   GenerateChapterCommand,
   PublishChapterCommand,
   CreateChapterReviewDecisionCommand,
+  DiscardDraftCommand,
   ReviewChapterCommand,
   RevertChapterCommand,
   SaveDraftCommand,
@@ -30,6 +31,7 @@ import {
   ChapterGenerateRequestSchema,
   ChapterPublishWireSchema,
   ChapterRevertWireSchema,
+  DraftDiscardRequestSchema,
   DraftPatchRequestSchema,
   GitRefSchema,
   ReviewCreateRequestSchema,
@@ -48,7 +50,9 @@ import {
   chapterVersionContentToResource,
   chapterVersionDiffToResource,
   chapterVersionListItemToResource,
-  draftSaveResultToResource
+  draftDiscardToResponse,
+  draftSaveResultToResource,
+  draftToResource
 } from "../lib/wire/chapter-mapper.ts";
 import { WriterSseMapper, encodeWriterSseChunk } from "../lib/wire/llm-stream-mapper.ts";
 import { reviewReportRecordToSummary } from "../lib/wire/reviewer-mapper.ts";
@@ -124,6 +128,13 @@ export function createChapterRoutes(deps: Readonly<ChapterRouteDeps>): Hono<AppE
     return ok(c, chapterDetailToResource(detail));
   });
 
+  // 专用恢复入口会返回未发布全文，禁止 HTTP 缓存跨会话重用。
+  routes.get("/:chapterId/draft", async (c) => {
+    const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found", "chapter_id");
+    const draft = await deps.chapterService.getDraft(c.get("tenantContext"), chapterId);
+    return ok(c, draftToResource(draft));
+  });
+
   // PATCH /api/v1/chapters/{chapterId}/draft：保存作者编辑中的 L2 草稿（draft_revision 乐观锁，不推进主 revision）。
   // 非幂等写（无 Idempotency-Key）；CSRF 由 boundary 中间件覆盖非安全方法、body-limit 走 draft 档（json-body-limit）。
   // 不扫内容安全（L2 高频草稿，违禁内容由 L3 publish/revert 兜底，content-safety.md）。成功统一 200 DraftPatchResponse。
@@ -132,15 +143,32 @@ export function createChapterRoutes(deps: Readonly<ChapterRouteDeps>): Hono<AppE
     const ctx = c.get("tenantContext");
     const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found", "chapter_id");
     const body = await parseJsonBody(c, DraftPatchRequestSchema);
-    // client_updated_at 已由 schema 校验存在，但 M1 服务端不消费（draft_revision 才是并发权威锁）——不入 command。
+    // 时间仅用于排障。缺少任一比较值时 schema 已拒绝，绝不代填当前值。
     const command: SaveDraftCommand = {
       chapterId,
       draftContentTemp: body.draft_content_temp,
+      expectedRevision: body.chapter_revision,
+      expectedBaseGitRef: body.base_git_ref,
+      ...(body.adopt_current_base === true ? { adoptCurrentBase: true } : {}),
       expectedDraftRevision: body.draft_revision,
       draftSessionId: body.draft_session_id
     };
     const result = await deps.chapterService.saveDraft(ctx, command);
     return ok(c, draftSaveResultToResource(result));
+  });
+
+  routes.post("/:chapterId/draft/discard", async (c) => {
+    const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found", "chapter_id");
+    const body = await parseJsonBody(c, DraftDiscardRequestSchema);
+    const command: DiscardDraftCommand = { chapterId, expectedDraftRevision: body.draft_revision };
+    const outcome = await deps.chapterService.discardDraft(
+      c.get("tenantContext"),
+      c.get("requestContext"),
+      command,
+      requireCommandContext(c, "chapter.draft.discard")
+    );
+    if (outcome.replayed) return replayResponse(c, outcome.responseBody, outcome.responseStatus);
+    return ok(c, draftDiscardToResponse(outcome.result));
   });
 
   // POST /api/v1/chapters/{chapterId}/generate：建连前完成全部快照/CAS 门禁，200 后才启动 provider。

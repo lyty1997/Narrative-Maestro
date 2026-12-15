@@ -10,6 +10,8 @@ import { PHASE_DEVELOPMENT_SERVER } from "next/constants.js";
 import { resolveWebApiProxyTarget } from "./src/server/web-api-proxy.ts";
 
 const baseConfig: NextConfig = {
+  // 本地试用也要能点到左下角的正文操作，诊断错误仍由 Next 展示。
+  devIndicators: false,
   allowedDevOrigins: ["127.0.0.1"],
   // Next 内建 gzip 会等待压缩窗口，令小 SSE chunk 看起来像 terminal 后才返回；外层 Caddy 负责静态压缩。
   compress: false,

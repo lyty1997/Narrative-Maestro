@@ -127,8 +127,8 @@ function classifyFailure(err: unknown): FailureClassification {
       blockedTermsTruncated: err.blockedTermsTruncated
     };
   }
-  // ConflictDomainError 必须先于 DomainError：三类章节冲突的 current 是首次失败时的冻结快照，必须随失败体一起落库，
-  // replay 不得重新读库。专用类型由构造器钉死 final=true；这里仍显式写 true，避免未来父类字段改动破坏契约。
+  // ConflictDomainError 必须先于 DomainError：并发冲突的 current 是首次失败时的冻结快照，必须随失败体一起落库，
+  // 重放不得重建 current。专用类型由构造器钉死 final=true；这里仍显式写 true，避免未来父类字段改动破坏契约。
   if (err instanceof ConflictDomainError) {
     // 泛型 class 经 instanceof 收窄会丢成 ConflictDomainError<any>；构造器已把 C 约束为 ConflictErrorCode，
     // 这里恢复该静态上界，避免 any 逃逸到持久化分类。

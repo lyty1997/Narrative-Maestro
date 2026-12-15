@@ -12,7 +12,7 @@
  * 二者一致性由测试守护：枚举值由 `tests/core/db/schema-enum-consistency.test.ts`（Drizzle pgEnum == migration CREATE TYPE == 契约 zod 枚举）；
  * 列名 / 可空由 `tests/db-integration/schema-guards.test.ts`（Drizzle 列 vs 真 PG information_schema）。类型 / 默认值仍需人工与 migration 核对。
  *
- * 注意：我们**不**用 drizzle-kit 从本文件生成 migration（migration 是手写 SQL），故此处不复刻索引 / CHECK / RLS。
+ * 手写迁移是约束真相源，不用 drizzle-kit 生成 migration。仅镜像有专项一致性测试的 L2 CHECK。
  * auth 表：M1 方案甲后端自管 session，故 `users` / `sessions` 镜像在此（供 AuthRepository 写带类型查询）；
  * `accounts` / `verification_tokens`（OAuth / 邮箱验证）M1 不用，留 Phase 2 接 NextAuth 时补，暂不在 core schema。
  */
@@ -22,6 +22,7 @@ import {
   bigint,
   boolean,
   char,
+  check,
   customType,
   date,
   integer,
@@ -266,35 +267,53 @@ export const rules = pgTable("rules", {
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
 });
 
-export const chapters = pgTable("chapters", {
-  id: uuid("id").primaryKey(),
-  tenantId: uuid("tenant_id")
-    .notNull()
-    .references(() => tenants.id, { onDelete: "restrict" }),
-  projectId: uuid("project_id")
-    .notNull()
-    .references(() => projects.id, { onDelete: "restrict" }),
-  // volume_id：真实卷 UUID，0003 已为旧数据回填默认卷并收紧 NOT NULL + 同 tenant/project 复合 FK。
-  volumeId: uuid("volume_id")
-    .notNull()
-    .references(() => volumes.id, { onDelete: "restrict" }),
-  chapterNumber: integer("chapter_number").notNull(),
-  title: text("title").notNull(),
-  status: chapterStatusEnum("status").notNull().default("BACKLOG"),
-  draftSubstate: draftSubstateEnum("draft_substate"),
-  gitRef: text("git_ref"),
-  storyArcId: uuid("story_arc_id"),
-  summary: text("summary"),
-  draftContentTemp: text("draft_content_temp"),
-  // draft_revision：草稿乐观锁，与主行 revision 分离，初值 1。
-  draftRevision: integer("draft_revision").notNull().default(1),
-  draftSessionId: uuid("draft_session_id"),
-  draftUpdatedAt: timestamp("draft_updated_at", { withTimezone: true }),
-  revision: integer("revision").notNull().default(1),
-  deletedAt: timestamp("deleted_at", { withTimezone: true }),
-  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
-});
+export const chapters = pgTable(
+  "chapters",
+  {
+    id: uuid("id").primaryKey(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "restrict" }),
+    projectId: uuid("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "restrict" }),
+    // volume_id：真实卷 UUID，0003 已为旧数据回填默认卷并收紧 NOT NULL + 同 tenant/project 复合 FK。
+    volumeId: uuid("volume_id")
+      .notNull()
+      .references(() => volumes.id, { onDelete: "restrict" }),
+    chapterNumber: integer("chapter_number").notNull(),
+    title: text("title").notNull(),
+    status: chapterStatusEnum("status").notNull().default("BACKLOG"),
+    draftSubstate: draftSubstateEnum("draft_substate"),
+    gitRef: text("git_ref"),
+    storyArcId: uuid("story_arc_id"),
+    summary: text("summary"),
+    draftContentTemp: text("draft_content_temp"),
+    // draft_revision：草稿乐观锁，与主行 revision 分离，初值 1。
+    draftRevision: integer("draft_revision").notNull().default(1),
+    draftSessionId: uuid("draft_session_id"),
+    draftUpdatedAt: timestamp("draft_updated_at", { withTimezone: true }),
+    draftBaseChapterRevision: integer("draft_base_chapter_revision"),
+    draftBaseGitRef: text("draft_base_git_ref"),
+    revision: integer("revision").notNull().default(1),
+    deletedAt: timestamp("deleted_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
+  },
+  (table) => [
+    check(
+      "chapters_draft_consistency",
+      sql`num_nonnulls(${table.draftContentTemp}, ${table.draftSessionId}, ${table.draftUpdatedAt}) IN (0, 3)`
+    ),
+    check(
+      "chapters_draft_base_consistency",
+      sql`(${table.draftBaseChapterRevision} IS NULL AND ${table.draftBaseGitRef} IS NULL)
+        OR (${table.draftContentTemp} IS NOT NULL AND ${table.draftBaseChapterRevision} IS NOT NULL
+            AND ${table.draftBaseChapterRevision} > 0
+            AND (${table.draftBaseGitRef} IS NULL OR ${table.draftBaseGitRef} ~ '^[0-9a-fA-F]{7,64}$'))`
+    )
+  ]
+);
 
 export const chapterVersions = pgTable("chapter_versions", {
   id: uuid("id").primaryKey(),

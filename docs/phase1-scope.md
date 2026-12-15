@@ -30,6 +30,8 @@ GitHub：https://github.com/lyty1997
 
 **SaaS 优先**——内测期面向邀请用户开放；后续做收费 / 订阅 / 双轨定价测试。
 
+**一个账号、一位作者、同一时间至多一部在创作品。** 不同用户可以同时写各自的书。作品归属和访问权限由服务端核实，正文、历史、图谱、草稿、索引、任务与用量均按用户隔离。M1 以单作者单书验收，M2 落实在创数量与完结规则。账号级灵感不占用在创名额。
+
 **为什么 SaaS 优先**：
 - 商业化路径完整
 - 集中收集用户行为数据为 Phase 2 决策提供依据
@@ -74,47 +76,48 @@ Phase 1 编码顺序调整为：先把**改动代价最高的业务地基**固�
 
 Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——每个里程碑都能跑通完整 INSPIRATION → APPROVED 闭环，只是覆盖度递进。
 
-### M1：单用户单项目最小闭环
+### M1：新书创作和已有作品迁入
 
-**能做什么**：注册 → 创建项目 → INSPIRATION 与 Director 对话 → 简化 OUTLINE → 跳过 KNOWLEDGE_GRAPH → WRITING 单章 → 简化 Reviewer → APPROVED
+作者能在网页里从灵感写到第一章定稿，也能迁入已有长篇，继续手写或请 Director 协助。两条路径都须真实验收。详见[实施路线 §4.5](implementation-plan.md)及 [M1 总项 #72](https://github.com/lyty1997/Narrative-Maestro/issues/72)。
 
-**简化项**：
-- Reviewer 仅 textual 轮（structural 留 M2）
-- 无 GraphBuilder pending（章节直接进 Reviewer）
-- 无 Stylist 扩展
-- 无导入路径
-- 无图谱可视化
-- 用户中心仅基础信息
+| 场景 | M1 必须交付 |
+|---|---|
+| 开始和接手 | [Director 陪写与手写](frontend/director-and-author.md)。讨论能直接产出可编辑大纲和分章细纲，也能从空白保存手稿。写到一半可随时换方式。 |
+| 退回修改与恢复 | 用作者听得懂的话指出改哪里，不加解锁步骤。[三类材料的历史](frontend/editor-and-author-mode.md)可比较恢复，保留准确确认版和待整理范围。 |
+| 迁入和续写 | [Director 导入规则 §5](backend/agents/director-spec.md)。五类 Markdown、保留分卷和半章、批量确认已有定稿、读完获准材料、带出处的档案与冲突裁决、按版本从前卷取材。 |
+| 正式前情 | 只有作者明确批准且仍是当前有效版本的正文可以作为正式前情。换版、撤回或退回后不沿用旧批准。当前手稿可以用于本章接写。规划、角色认知和模型推断各自保留性质。 |
+| 故障 | 写作进程中断、审核最终失败后能找回已存内容并继续手改。是否再次生成或检查由作者决定。费用未知时停止重发并核对。 |
 
-**目标**：验证整体框架能跑通
+M1 保留文本审核。正式图谱、结构审核、只读时间线及全书一致性在 M2，Stylist 与账号级灵感集在 M3。新稿免审定稿、完整 Markdown 导出前移、跳章创作仍待裁决。产品决议不代表新增接口、状态、存储和错误码已经批准。
 
-### M2：完整审核与图谱
+### M2：长篇一致性、完整审核与作品生命周期
 
-**新增**：
-- Reviewer 完整两轮（textual + structural 9 维）
-- GraphBuilder pending 增量机制
-- 图谱可视化（sigma.js + graphology）
-- KNOWLEDGE_GRAPH 阶段完整工作台
-- 用户介入路径（手动换模型 / 跳过 / 稍后重试）
+**长篇一致性是硬性验收条件。** 作者在后卷写作时能追溯前卷证据。调整早期章节后，系统从提交后的首次读取起隔离失效依据。图谱页面或九维报告单独通过无法证明续写质量。验收分档及证据见[实施路线 §5](implementation-plan.md)和 [#330](https://github.com/lyty1997/Narrative-Maestro/issues/330)。
 
-**目标**：核心审核质量保障到位
+- **作品生命周期**。作者可正常完结，也可在任一创作阶段明确提前完结。无需写完、补缺或解决审核问题。完结保留原作身份、历史、手稿及进度，并允许开始下一部。本人没有在创作品时才可显式重新激活原作。完结与删除分开，旧窗口、旧任务和消费授权均不得复活。并发新建或激活也不能产生两部在创作品。
+- **依据与作者决定**。接续 M1 的准确版本和待整理记录。GraphBuilder 生成待核候选，经作者确认后合并。提供只读图谱工作台和多轨时间线，可回到对应原文。跨卷写作、故事弧摘要、两轮九维审核和 Director 独立核验须区分规划、已发生事实、人物所知与推断。保留冲突双方证据。允许用户选择换模型、跳过或稍后重试，跳过不授予批准。
+- **改稿影响**。暂不重审时只暂停依赖变化事实的 AI 续写，独立段和作者手写继续。每个受影响源章的最新全文必须整章重审并获作者明确批准。不能以勾选一条事实或恢复旧审批替代。
+- **续写进度**。每章仅一份未完成进度，独立于手稿，已完成段和待核实位置不设过期。关页后重新核对版本，仅补仍缺的段落。同章串行，其他章节可独立执行。交付核实成功或作者主动放弃后才清理。空间紧张先停新增 AI 暂存，保护手稿和正式保存，已有进度仍可读、按原条件交付或放弃。具体容量待测。多分支剧情推演归 [#314](https://github.com/lyty1997/Narrative-Maestro/issues/314)。
+- **补写费用**。默认手动。本次任务开始时作者可主动选择批准后自动补写，从勾选起最长 24 小时，单任务累计最多 ¥2，可调低。包括补写、相关编排、抽取、审核、工具和重试。到期、预算不足、撤销、完结、权限变化、改计划或再改源章均停止自动补写。请求结果或扣费不明时保留原尝试和费用待核记录，避免自动重发。作者知悉风险并明确确认后才可另试一次。此上限与评测经费分开。
 
-### M3：扩展 Agent 与 Stylist
+
+### M3：扩展 Agent、Stylist 与账号级灵感集
 
 **新增**：
 - 可插拔扩展 Agent 框架（Extension Registry）
 - Stylist 注册到 `post_draft` 扩展点
 - 项目设置面板含 Stylist 启用 + 模型选择
 - 五层兜底恢复链完整实现
+- [账号级灵感集](frontend/pwa-offline.md)支持手机即时记录、离线保存、跨设备同步、分类、标签、搜索、归档和选择素材用于作品。与 M1 作品内讨论分开。
 
-**目标**：差异化 + 文风层质量
+作者可把尚未决定归属的创意留给未来作品。外部 Agent 和本地客户端按[架构 §2](architecture.md)单独跟踪，未列入 M3 必交范围。
 
-### M4：导入路径 + 移动端 review
+### M4：扩展导入格式与移动端审阅
 
 **新增**：
-- 导入分析 IMPORT_ANALYSIS 全流程（md / docx / txt）
+- 在 M1 已有 Markdown 迁入基础上扩展 DOCX、TXT 和完整导入分析流程。
 - GraphBuilder 导入语义重建
-- 移动端简化 UI（灵感记录 + 章节阅读 + 审核报告 + 与 Director 交互做决策）
+- 移动端章节阅读、审核报告和 Director 决策，复用 M3 灵感集
 - 项目操作日志页
 
 **目标**：覆盖既有作者迁入 + 随时随地交互
@@ -233,7 +236,7 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 - [x] M1 状态入口：BACKLOG 首次生成；REVISING / DRAFTING.paused 以新 key/task 完整重生成；streaming 只停止本地接收；
   未知结果沿原 key 对账，失败 partial 不覆盖 durable 正文
 - [x] M1 Writer 初稿、author publish/revert 重审都在进入 REVIEWING 的同事务写 durable auto-review request；Reviewer 无人工
-  “开始”按钮，重启/重复唤醒同 key恢复，failed-final 可见且不无限外呼；M1 无假恢复按钮，显式恢复状态/API 留 #251
+  “开始”按钮。重启或重复唤醒按原请求核对，最终失败可见且不无限外呼。#162 不提供无效按钮，恢复设计由 #251 负责，#354 验证作者实际恢复。
 - [x] Writer 暂停 / 恢复
 - [x] Writer 局部改写 / 整章重写
 - [x] 章节细纲消费
@@ -254,7 +257,7 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 
 ### 5.6 图谱抽取（GraphBuilder）
 
-- [x] 触发入口仅两路：章节路径 + 导入路径（不开放手动全量重建）
+- [ ] 章节、导入和已确认大纲或分章细纲变更的抽取。M2 补跑规则见 [GraphBuilder §3.1](backend/agents/graphbuilder-spec.md)。不开放手动全量重建。
 - [x] 抽取 10 类节点 + 关系层
 - [x] prompt 内部按实体类型分段（Phase 2 NARM-5 留口）
 - [x] 主归属 plotline 候选推断（规则化标签，不出 LLM 自评置信度）
@@ -297,15 +300,17 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 
 ### 5.10 版本管理
 
+- [ ] M1 新增 [#351](https://github.com/lyty1997/Narrative-Maestro/issues/351) 三类材料的历史及恢复，下面既有章节接口仅覆盖部分需求。
+
 - [x] 章节正文 git（Gitea 服务，每项目一仓库）
 - [x] 结构化数据 EventStore（不可变事件 + cause_event_id）
 - [x] git_ref 对齐两套存储
 - [x] 按需快照（章节 APPROVED / 卷结束 / 用户手动 / Arc 摘要生成时）
 - [x] 版本历史前端页面（list / restore / diff）
 - [x] 版本历史 API（薄封装 git）：`GET /chapters/{id}/versions`、`GET /chapters/{id}/versions/{sha}`、`GET /chapters/{id}/diff?base=&head=`、`POST /chapters/{id}/revert`
-- [x] 章节作者编辑能力（一等公民）：L1 localStorage 暂存 + L2 服务端草稿字段 + L3 用户主动 commit；多 tab 走 `draft_revision` 独立乐观锁；详见 `frontend/editor-and-author-mode.md`
+- [x] 章节作者编辑能力（一等公民）：L1 localStorage 暂存 + L2 服务端草稿字段 + L3 用户主动 commit；同浏览器分区同章独占，跨设备验证三项版本和草稿依据，详见[作者编辑](frontend/editor-and-author-mode.md)
 - [x] EventStore 跨存储一致性：PG `idempotency_keys` + `request_hash` + `content_hash` 三层保护（重试不产生重复业务记录或孤立 commit）；后台 reconciler 月度兜底；详见 `eventstore-spec.md §8`
-- [x] 章节正文草稿 L1 增强：保留所有未同步草稿 + 同步失败永久保留；已 commit 到 git 的草稿 7 天后自动清理；用户主动导出的 .md 文件不在缓存范围
+- [x] 章节正文草稿 L1 增强：保留所有未同步草稿 + 同步失败永久保留；独立保留最近一份已确认发布备份，超过 7 天后清理；用户主动导出的 .md 文件不在缓存范围
 - [x] EventStore 完整 schema（含 tenant_id / kind_version / actor_id / trace_id）+ 35+ 事件 kind 命名空间目录 + Schema 演进策略（双向兼容 + versioned deserializer）+ 查询 API；详见 `eventstore-spec.md`
 - [x] **Gitea 治理**（git 操作对用户完全不可见）：仓库 lifecycle（POST /projects 同步建 + uuid 命名 + 不随项目改名）/ Phase 1 仅 main 分支 / commit 规约 `[source] action: subject`（5 source × 5 action）/ 自动 tag（章节 APPROVED 与卷 COMPLETED）/ 用户不能 git push / 备份策略（每日 git bundle 增量 + 每周全量；RPO 24h / RTO 4h）/ Phase 1 单实例 + 备份兜底；详见 `cross-cutting/git-governance.md`
 
@@ -323,7 +328,7 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 
 ### 5.12 导入导出
 
-- [x] 导入格式：md / docx / txt
+- [ ] Markdown 迁入在 M1，DOCX、TXT 扩展在 M4。下列导出能力按原路线安排，完整 Markdown 导出是否前移尚待确认。
 - [x] 导出格式：md / docx（Phase 2 加 PDF / EPUB）
 - [x] 项目整体打包导出：项目目录 + git bundle + JSON 数据 → zip
 - [x] **导出全后端 API**：前端只触发 + 下载（详见 `architecture.md §9.5.1`）
@@ -335,17 +340,19 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 
 ### 5.13 前端展示
 
+- [ ] [Director 组织创作与作者手改](frontend/director-and-author.md)。作者可零输入委托写出完整首章、在对话里共同创作或全程手写。大纲和本章安排可交给 Director，作者界面不暴露内部数据结构。
+
 - [x] 项目工作台
 - [x] 故事结构工作台；M1 Outline / Rule revision 409 保留本地快照但禁用 stale 保存，仅在用户明确加载服务端 current 后
   恢复编辑并手工重做，不提供一键覆盖、自动 retry/rebase/merge
 - [x] 章节编辑器“本章创作意图”侧栏：版本化保存悬念/伏笔/情节/角色意图到 Rule；basis 改变强制自动重审，Reviewer 消费
   冻结 snapshot 而非 current Rule；正式图谱提升后移 GraphBuilder #185
-- [x] 章节审阅区（含作者编辑模式入口；详见 §5.15）
+- [x] 章节审阅区（M1.C.07 D1–D3）。取得同章独占权并成功读取与最新报告匹配的正式版才可决定。通过正式版 A 可保留草稿 B，详见 §5.15
 - [x] 知识图谱区（静态可视化，**完全只读**——修改入口在大纲 / 细纲 / 章节正文，详见 `architecture.md §6.0 派生性原则`）
 - [x] 审核报告区（折叠面板）
 - [x] 时间线工作台
 - [x] 导入分析确认页
-- [x] 版本历史区；M1 全状态可读 list/read/diff，revert 仅 USER_REVIEW / APPROVED，重审默认开启、创建前向 commit 且保留 L2
+- [x] 版本历史区；M1 全状态可读 list/read/diff，revert 仅 USER_REVIEW / APPROVED，重审默认开启，换版创建前向提交，已登记同正文可复用，完整保留 L2
 - [x] 项目设置面板（M1 后移且直接 URL 404；Phase 1 后续 #180）
 - [x] 项目操作日志页（基于 EventStore 渲染时间线）
 - [x] 用户中心页
@@ -366,15 +373,18 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 
 ### 5.15 章节编辑器 UI（作者编辑模式，A1-A6 决议）
 
-- [x] **进入入口**：章节状态为 USER_REVIEW / APPROVED 时章节审阅区右上角 `[编辑章节正文]` 按钮；其他状态无此入口
+- [ ] 从空白独立写第一稿，随时请 Director 讨论。下列 M1 入口限制的扩展见[首稿候选](frontend/editor-and-author-mode.md)，尚未交付。
+
+- [x] **进入入口**。USER_REVIEW 或 APPROVED 在审阅区右上角显示 `[编辑章节正文]`，其他状态无此入口。每章一份工作稿，审核决定不发布、不删除草稿。继续编辑前核对原始依据。
+- [x] **保真与上限**。未修改保留原始字节，实际编辑后允许对支持的 Markdown 规范化。超过 50 万字符只读，不截断。
 - [x] **编辑器**：TipTap WYSIWYG markdown（默认隐藏源码，作者只见富文本，类 Word 体验）；顶部工具栏 `[B] [I] [H1▾] [• 列表] [❝ 引用] [↶] [↷]` + `[</> 源码]` toggle（默认关闭）；Ctrl+B / Ctrl+I 等快捷键；Word / Docs 粘贴自动转 markdown；编辑器内置字符级 undo / redo（Ctrl+Z/Y），不与 D4 项目级 undo/redo 决议冲突
 - [x] **草稿横幅**：进入章节若 `draft_content_temp ≠ null` 顶部黄色横幅"你有未保存草稿（最后修改于 X / 来自另一台设备）" + `[继续编辑] [丢弃] [对比当前版本]`
 - [x] **实时指示器**：编辑器右上角 Google Docs 风格 🟢 已保存到云 / ⚪ 保存中… / 🔴 保存失败 [重试] / 🟡 离线 - 已存本机
 - [x] **三按钮**：工具栏右侧 `[保存版本]`（主） / `[丢弃]`（次，二次确认） / `[退出编辑]`（有未保存改动弹三选项弹窗：保存为版本 / 保留草稿稍后再编 / 丢弃改动）
 - [x] **保存版本弹窗**：版本备注输入框 + 永久 toggle `[ ] 保存后重新提交审核`（默认 off + 启发式自动勾选 + commit 后重置）
-- [x] **多 tab 冲突弹窗**：左右对比 + 3 按钮 `[用本端覆盖] [接受对端] [稍后处理]`（手动合并 = 编辑器内复制粘贴后覆盖）
-- [x] **启动恢复围栏**：L1 保存 chapter revision + base git ref + draft revision；恢复只比较版本围栏，不按客户端/服务端时间戳
-  猜最新。围栏不一致、同 revision 正文不同或本地记录损坏均 fail loud，publish 后 L1 保留 7 天，discard 成功才立即删除
+- [x] **逐行对比**。本地高亮正式版与草稿的新增、删除和修改。不提供逐段采纳、多份并行草稿或自动合并。
+- [x] **恢复与备份**。同一分区同章单写，跨登录本人确认。核对章节版本、Git 引用、草稿版本和 L2 原始依据。
+  版本不符或来源未知先比较再明确选择。独立保留本地工作稿与最近一次发布备份，丢弃工作稿不删除发布备份。
 - [x] **状态机过渡**：默认 commit 不改 status；toggle 开启时 USER_REVIEW / APPROVED → REVIEWING
 
 详见 `frontend/editor-and-author-mode.md`。
@@ -403,12 +413,12 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 - [x] **后台同步**：Service Worker + Background Sync API；网络恢复后遍历 pending_sync 队列按顺序 PATCH L2，幂等保证
 - [x] **离线限制**：不支持新建章节 / 跑 LLM / 图谱编辑 / 章节状态切换；尝试时 toast"离线状态，此操作需要网络"
 - [x] **离线累积内容的服务端检查**：网络恢复后服务端 ContentSafetyService 检查（§8.9）；拦截走多 tab §10.8.3 A5 冲突弹窗流程
-- [x] **灵感离线编辑合并**（详见 `frontend/pwa-offline.md §6`）：append-only + 服务端权威时间 + revision 冲突处理
+- [ ] **M3 账号级灵感集与离线编辑合并**（详见 `frontend/pwa-offline.md §6`）：服务端权威时间 + revision 冲突处理
   - 多端新增 → 各自独立 INSERT（UUIDv7 客户端生成）
   - UPDATE 冲突 → 不信任客户端时间直接裁决；服务端返回当前版本，默认保留服务端版本，必要时用户确认覆盖；败方写 EventStore `inspiration.update_conflict_discarded` 留痕
   - DELETE + 远端有更新 → 一次性 toast 二选一（`[确认删除]` / `[保留远端]`）
-  - **不做手动合并冲突弹窗**（与章节正文 §10.8.3 区分）—— 灵感是流水账，不值得用户花精力 resolve
-- [x] `inspirations` 表加 `device_id` / `client_updated_at` / `revision` 字段
+  - 不要求逐字合并。发生冲突时保留可找回的原文，让作者决定如何处理。
+- [ ] [灵感同步的字段提案](frontend/pwa-offline.md)随 #347 确认账号归属、版本与同步条件。
 
 详见 `frontend/pwa-offline.md`。
 

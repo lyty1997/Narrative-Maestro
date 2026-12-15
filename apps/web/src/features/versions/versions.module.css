@@ -1,0 +1,272 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：为历史证据与本地行差异提供窄屏排版和文字标记。
+ */
+
+.panel,
+.comparison {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: #202b27;
+  line-height: 1.6;
+}
+.panel,
+.panel [tabindex="-1"] {
+  scroll-margin-top: 0.9rem;
+}
+.waiting {
+  min-block-size: min(25rem, 46dvh);
+}
+.panel summary {
+  width: fit-content;
+  padding-block: 0.4rem;
+  cursor: pointer;
+  font-weight: 600;
+}
+.panel > div:not([hidden]):last-child,
+.evidence,
+.comparison {
+  display: grid;
+  min-width: 0;
+  gap: 0.9rem;
+}
+.panel > div:not([hidden]):last-child {
+  margin-top: 1rem;
+}
+.header,
+.actions,
+.picker {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem 0.8rem;
+}
+.header {
+  justify-content: space-between;
+}
+.header h2,
+.header h3,
+.panel p,
+.comparison p {
+  margin: 0;
+}
+.header h2 {
+  font-size: 1.2rem;
+}
+.header h3 {
+  font-size: 1.05rem;
+}
+.panel button,
+.comparison button,
+.picker select {
+  min-height: 2.65rem;
+  max-width: 100%;
+  padding: 0.46rem 0.8rem;
+  border-radius: 0.58rem;
+  border: 1px solid #b6cbbd;
+  font: inherit;
+  font-size: 0.94rem;
+  line-height: 1.42;
+  background: #f5faf5;
+  color: #21543e;
+  cursor: pointer;
+}
+.panel button,
+.comparison button {
+  justify-self: start;
+  font-weight: 650;
+}
+.panel button:hover:enabled,
+.comparison button:hover:enabled,
+.versions button[aria-pressed="true"] {
+  background: #e4f2e7;
+  border-color: #628a73;
+}
+.panel button:disabled,
+.comparison button:disabled {
+  color: #62746b;
+  cursor: default;
+  background: #f4f5f4;
+}
+.panel :focus-visible,
+.comparison :focus-visible {
+  outline: 3px solid #418960;
+  outline-offset: 2px;
+}
+.versions,
+.lines {
+  display: grid;
+  list-style: none;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  max-height: 25rem;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.versions {
+  gap: 0.5rem;
+  padding: 0.3rem;
+}
+.versions li {
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.75rem;
+  border: 1px solid #dbe4de;
+  border-radius: 0.8rem;
+  padding: 0.85rem 1rem;
+}
+.versions li[data-picked="true"] {
+  background: #f3f8f4;
+  border-color: #638571;
+}
+.versions p {
+  white-space: pre-wrap;
+}
+.versions code,
+.direction code {
+  font-size: 0.85rem;
+  color: #38644f;
+}
+.current {
+  font-size: 0.78rem;
+  font-weight: 650;
+  color: #24593e;
+  border-radius: 1rem;
+  background: #d9ebdb;
+  padding: 0.05rem 0.55rem;
+}
+.meta,
+.versions time,
+.actions [role="status"] {
+  color: #4c6559;
+  font-size: 0.87rem;
+}
+.actions [role="status"]:empty {
+  display: none;
+}
+.picker {
+  align-items: end;
+  border-top: 1px solid #dbe4de;
+  padding-top: 0.9rem;
+}
+.picker label {
+  flex: 1 1 13rem;
+  min-width: 0;
+  font-size: 0.91rem;
+  font-weight: 650;
+}
+.picker select {
+  display: block;
+  width: 100%;
+  margin-top: 0.3rem;
+  text-overflow: ellipsis;
+  background: white;
+}
+.evidence,
+.comparison {
+  padding: 0.95rem;
+  border-radius: 0.85rem;
+  background: #f7f9f7;
+  border: 1px solid #dbe4de;
+}
+.direction {
+  color: #325b49;
+  font-weight: 650;
+}
+.text {
+  margin: 0;
+  min-width: 0;
+  max-height: 24rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 0.9rem;
+  border-radius: 0.6rem;
+  color: #182e24;
+  background: white;
+  border: 1px solid #dce4de;
+  line-height: 1.75;
+  font-size: 0.92rem;
+}
+.warning {
+  padding: 0.6rem 0.8rem;
+  border-left: 3px solid #ae612d;
+  color: #783715;
+  background: #fff1df;
+}
+.lines {
+  border-radius: 0.55rem;
+  background: white;
+  font-size: 0.875rem;
+}
+.lines li {
+  display: grid;
+  grid-template-columns: 5rem 7rem minmax(0, 1fr) 4rem;
+  align-items: baseline;
+  gap: 0.5rem;
+  padding: 0.4rem 0.6rem;
+  font-variant-numeric: tabular-nums;
+}
+.lines li[data-change="added"],
+.lines li[data-change="after"] {
+  background: #ddf3df;
+  color: #154e32;
+}
+.lines li[data-change="removed"],
+.lines li[data-change="before"] {
+  background: #fce7df;
+  color: #853c25;
+}
+.lines code {
+  white-space: pre-wrap;
+  font-size: 0.94rem;
+}
+.lines li span:first-child {
+  font-weight: 700;
+}
+.lines small {
+  text-align: right;
+}
+.source summary {
+  font-weight: 650;
+  cursor: pointer;
+}
+.source[open] > * + * {
+  margin-top: 0.45rem;
+}
+@media (max-width: 640px) {
+  .versions {
+    max-height: min(25rem, 46dvh);
+  }
+  .versions li {
+    gap: 0.3rem;
+    grid-template-columns: minmax(0, 1fr);
+    padding: 0.75rem;
+  }
+  .picker label {
+    flex-basis: 100%;
+  }
+  .lines li {
+    grid-template-columns: auto 1fr auto;
+    gap: 0.25rem 0.55rem;
+  }
+  .lines code {
+    grid-column: 1/-1;
+    grid-row: 2;
+  }
+  .lines small {
+    grid-column: 3;
+    grid-row: 1;
+  }
+  .lines li {
+    font-size: 0.8rem;
+  }
+  .comparison,
+  .evidence {
+    padding: 0.65rem;
+  }
+}

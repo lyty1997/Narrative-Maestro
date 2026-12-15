@@ -18,11 +18,13 @@ import {
 
 import { trackChapterProjectRead } from "./chapter-project.ts";
 import { isTemporaryApiReadFailure } from "./client.ts";
+import { queryReadTrace } from "./query-cache.ts";
 import {
   canonicalizeRuleListFilters,
   qk,
   type ChapterDetailQueryKey,
   type ChapterListQueryKey,
+  type ChapterVersionListKey,
   type OutlineTreeQueryKey,
   type ProjectDetailQueryKey,
   type ProjectListQueryKey,
@@ -36,6 +38,7 @@ import { isRetiredSessionQueryClient } from "./session-query-client.ts";
 export const PROJECT_LIST_PAGE_SIZE = 20 as const;
 export const RULE_LIST_PAGE_SIZE = 20 as const;
 export const CHAPTER_LIST_PAGE_SIZE = 50 as const;
+export const VERSION_PAGE_SIZE = 20 as const;
 
 export type QueryInputContractFailure = "malformed_query_key" | "invalid_page_param";
 
@@ -66,6 +69,7 @@ interface CursorReadProof {
 }
 
 interface CursorCommit {
+  readonly nextCursor: string | null;
   readonly data: unknown;
   readonly generation: number;
   readonly updateCount: number;
@@ -128,11 +132,23 @@ async function readCursorPage<TPage extends CursorPage>(
     trackChapterProjectRead(client, query, generation, () => hasVerifiedCursorPages(client, query));
     // 仅首个请求已有 cursor 时才是续页。整链重读的后续页共用本轮的 signal。
     const prefix = pageParam === null ? undefined : cursorCommits.get(query);
-    if (pageParam !== null && !prefix) throw new CursorReadAuthorityError("列表缺少已验证的首页");
+    // 重建整链必须从首页开始。续页只有在追加到原前缀的操作中才有效，
+    // 即使游标恰好相同，拿它充当 initialPageParam 也会丢掉之前的行。
+    if (pageParam !== null && (!prefix || query.state.fetchMeta?.fetchMore?.direction !== "forward"))
+      throw new CursorReadAuthorityError("列表缺少可追加的已验证前缀");
     proof = { client, query, generation, ...(prefix ? { prefix } : {}) };
     cursorReads.set(signal, proof);
   }
   assertCursorReadProof(proof);
+  // 续页必须来自这条链的末页。只原样比较不透明游标，不能借另一列表的游标跳过中间版本。
+  const expected = proof.lastPage ? proof.lastPage.next_cursor : (proof.prefix?.nextCursor ?? null);
+  if (
+    proof.client !== client ||
+    client.getQueryCache().find({ queryKey, exact: true }) !== proof.query ||
+    pageParam !== expected ||
+    (pageParam === null && (proof.prefix !== undefined || proof.lastPage !== undefined))
+  )
+    throw new CursorReadAuthorityError("游标与本次列表读取不一致");
   try {
     const page = await fetchPage();
     signal.throwIfAborted();
@@ -159,6 +175,7 @@ function commitCursorRead(_previous: unknown, next: unknown): unknown {
   cursorReadProofs.delete(last);
   assertCursorReadProof(proof);
   cursorCommits.set(proof.query, {
+    nextCursor: proof.lastPage?.next_cursor ?? null,
     data: next,
     generation: proof.generation,
     updateCount: proof.query.state.dataUpdateCount + 1
@@ -197,6 +214,12 @@ export interface RuleListPageRequest {
 export interface ChapterListPageRequest {
   readonly project_id: string;
   readonly limit: typeof CHAPTER_LIST_PAGE_SIZE;
+  readonly cursor?: string;
+}
+
+export interface ChapterVersionListRequest {
+  readonly chapter_id: string;
+  readonly limit: typeof VERSION_PAGE_SIZE;
   readonly cursor?: string;
 }
 
@@ -262,11 +285,11 @@ const contextBySignal = new WeakMap<AbortSignal, QueryOperationContext>();
 
 export function createQueryOperationContextOwner(
   createTraceId: QueryTraceIdFactory = createUuidV7
-): (signal: AbortSignal) => QueryOperationContext {
-  return (signal) => {
+): (signal: AbortSignal, traceId?: string) => QueryOperationContext {
+  return (signal, traceId) => {
     let context = contextBySignal.get(signal);
     if (context === undefined) {
-      context = Object.freeze({ signal, traceId: createTraceId() });
+      context = Object.freeze({ signal, traceId: traceId ?? createTraceId() });
       contextBySignal.set(signal, context);
     }
     return context;
@@ -401,6 +424,14 @@ export function chapterListPageRequestFromContext(
   };
 }
 
+export function chapterVersionListRequest(context: CursorQueryContext<QueryKey>): ChapterVersionListRequest {
+  const key = context.queryKey;
+  if (key.length !== 3 || key[0] !== "chapters" || key[1] !== "versions")
+    throw malformedQueryKey("版本列表需要明确章节");
+  assertStringDimension(key[2], "chapterId");
+  return { chapter_id: key[2], limit: VERSION_PAGE_SIZE, ...cursorField(context.pageParam) };
+}
+
 export function chapterDetailRequestFromQueryKey(queryKey: QueryKey): ChapterDetailRequest {
   if (queryKey.length !== 4 || queryKey[0] !== "chapters" || queryKey[1] !== "detail") {
     throw malformedQueryKey("Chapter detail query key 必须来自 qk.chapter(chapterId, includeContent)");
@@ -512,19 +543,33 @@ export function createChapterListInfiniteQueryOptions<TPage extends CursorPage>(
   fetchPage: CursorPageFetcher<ChapterListPageRequest, TPage>,
   createTraceId: QueryTraceIdFactory = createUuidV7
 ): CursorInfiniteQueryOptions<TPage, ChapterListQueryKey> {
+  return chapterPages(qk.chapters(projectId), chapterListPageRequestFromContext, fetchPage, createTraceId);
+}
+
+export function createVersionListQueryOptions<TPage extends CursorPage>(
+  chapterId: string,
+  fetchPage: CursorPageFetcher<ChapterVersionListRequest, TPage>,
+  createTraceId: QueryTraceIdFactory = createUuidV7
+): CursorInfiniteQueryOptions<TPage, ChapterVersionListKey> {
+  return chapterPages(qk.chapterVersions(chapterId), chapterVersionListRequest, fetchPage, createTraceId);
+}
+
+function chapterPages<Key extends QueryKey, Request, TPage extends CursorPage>(
+  queryKey: Key,
+  request: (context: CursorQueryContext<Key>) => Request,
+  fetchPage: CursorPageFetcher<Request, TPage>,
+  createTraceId: QueryTraceIdFactory
+): CursorInfiniteQueryOptions<TPage, Key> {
   const operationContext = createQueryOperationContextOwner(createTraceId);
-  return infiniteQueryOptions<
-    TPage,
-    Error,
-    InfiniteData<TPage, string | null>,
-    ChapterListQueryKey,
-    string | null
-  >({
-    queryKey: qk.chapters(projectId),
+  return infiniteQueryOptions<TPage, Error, InfiniteData<TPage, string | null>, Key, string | null>({
+    queryKey,
     initialPageParam: null as string | null,
     queryFn: (context) =>
       readCursorPage(context, () =>
-        fetchPage(chapterListPageRequestFromContext(context), operationContext(context.signal))
+        fetchPage(
+          request(context),
+          operationContext(context.signal, queryReadTrace(context.client, context.queryKey))
+        )
       ),
     structuralSharing: commitCursorRead,
     getNextPageParam: (lastPage) => lastPage.next_cursor
@@ -542,6 +587,9 @@ export function createChapterDetailQueryOptions<TData>(
     queryKey: qk.chapter(chapterId, includeContent),
     // ID 和内容模式仅来自完整 key，不能从当前视图闭包重建请求。
     queryFn: (context) =>
-      fetchResource(chapterDetailRequestFromQueryKey(context.queryKey), operationContext(context.signal))
+      fetchResource(
+        chapterDetailRequestFromQueryKey(context.queryKey),
+        operationContext(context.signal, queryReadTrace(context.client, context.queryKey))
+      )
   });
 }

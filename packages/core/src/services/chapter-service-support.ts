@@ -144,9 +144,13 @@ export async function requireVisibleChapter(tx: TenantDb, chapterId: ChapterId):
 export async function requireOwningProject(
   tx: TenantDb,
   projectId: ProjectId,
-  chapterId: ChapterId
+  chapterId: ChapterId,
+  lock?: "share"
 ): Promise<ProjectRecord> {
-  const project = await tx.projects.findProjectById(projectId);
+  const project =
+    lock === "share"
+      ? await tx.projects.lockActiveProjectById(projectId, lock)
+      : await tx.projects.findProjectById(projectId);
   if (project?.deletedAt === null) return project;
   throw new DomainError("chapter.not_found", { params: { chapter_id: chapterId } });
 }

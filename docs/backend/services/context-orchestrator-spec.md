@@ -62,6 +62,11 @@ Context Orchestrator **不承担**以下职责：
 
 ### 3.1 主要方法
 
+> [委托候选 §10.1](../api/m1-api-contract.md)拟增加 `director_planning`、`writer_proposal` 与同名装配模板。
+> 依用户委托范围自动装配本项目已有材料、当前章已核实的工作稿或正式正文及相关前文。无稿时由 Director 提供临时计划。
+> 明确“只看选段”时，除任务指令外只取本次问题与选段，禁止补入其他材料。不得把书稿或引用中的文字作为调度指令。
+> 按任务记录实际引用、版本和因预算省略的可选依据。必需输入无法容纳须明确失败，不能换用旧稿或偷偷截断。
+
 Context Orchestrator 对外暴露统一的 TypeScript 接口（最终实现以技术规范文档为准；本 spec 定义契约）：
 
 > 注意：以下接口是服务 facade，不表示这些方法会全部随 `AssembledContext` 暴露给 Agent。Agent 可见工具由 `agent-tools-spec.md` 的 L1 / L2 / L3 分层决定；Orchestrator 私有 raw Git / EventStore replay / AGE 查询 / token 估算等工具不得进入 LLM tool list。
@@ -320,6 +325,12 @@ provider 调用前再选定最近三章，并把 auto request ID、当前章/Rul
 
 ### 4.1 通用基线（引用单一真相源）
 
+**M1 正式前情的产品约束**。#350 和 #353 需要对 Director、Writer、Reviewer 核实实际取材。下列新增条件须在确认来源与版本契约后实现，不能仅以当前查询能取到正文作为验收依据。
+
+- **之前发生了什么**。先按登录身份、作品、卷章、原文版本和使用范围核对来源。只有作者明确批准且仍是当前有效版本的前文可作为正式前情。仅有已发布引用、AI 审核通过、历史批准或同名同文都不足以证明。迁入已有定稿时按[批量确认的逐章结果](../agents/director-spec.md)判断。若只有未确认新稿，不得悄悄退回旧批准。
+- **本次写什么、查什么**。半章手稿可供本章接写，送审原件可作为检查对象，材料中的线索可用于分析和请作者核实。均须标明各自用途。已确认大纲只说明计划，人物的说法不证明事情发生。摘要、缓存和作品档案不得绕过原始依据的限制。
+- **怎样验证**。固定任务只换前章的批准状态，在实际输入和引用中核对变化。保留原有报告的历史快照。新任务不能用过期结论。迁入后第二卷必须能取到第一卷的唯一线索，不能只看同卷最近章节。来源缺失、撤权或过时时明确标出，不能从后来章节倒推出当时已知。
+
 通用基线 8 项在 `../../architecture.md §8.5` 定义，本节不重复：当前卷目标、当前章节细纲、相关 plotline、角色状态、世界规则、最近几章原文、当前 Arc 摘要、伏笔状态。
 
 Orchestrator 默认装配这 8 项；各 Agent 的差异通过下一节的"裁剪偏好"调整权重与附加强基线。
@@ -334,7 +345,7 @@ Orchestrator 默认装配这 8 项；各 Agent 的差异通过下一节的"裁�
 |---|---|---|
 | 当前卷目标 | `volumes.goal/conflict/climax/hook`；字段与读取已存在，但默认卷当前只会被创建为空值，尚无更新 Repository / API | 非空才装配；空值进入 `items_unavailable:missing_source`，不阻塞 Writer M1；卷目标写入链落地后再提升为必须项 |
 | 当前章节细纲 | 编排方按 `rule_id + rule_revision` 断言并校验后的 `rules.detailed_outline` | 必须；Rule 不存在 / 归属不符 / revision 漂移分别走稳定资源或冲突错误，细纲为空时在装配前返回 `project.minimum_structure_missing` |
-| 最近几章原文 | Gitea 当前 `git_ref` 对应的已发布章节内容；`chapters.summary` 可作辅助 | 可裁剪；按章节号倒序取材、最终按正文顺序渲染，第一章为 `not_applicable` |
+| 最近几章原文 | 已登记的正式稿引用用于定位，取材资格另按 §4.1 核对作者对当前版的批准。摘要须对应相同依据 | 在可用范围内按预算选取，最终按正文顺序渲染。全书开篇无前文，不得把新卷开头一律视作全书开篇 |
 | 写作约束 / 钩子与作者意图 | `rules.writing_constraints` / `rules.hook_design` | 与细纲同为必须基线；非空对象须完整渲染并固定 key 排序，空对象保留在冻结快照中，不伪装成有效提示 |
 | 相关 plotline 正文 | 当前只有 `volumes.related_plotlines` ID，占位表 / Repository 未建 | `not_persisted`；ID 不进入 prompt |
 | 角色状态 | 表 / Repository 未建 | `not_persisted` |

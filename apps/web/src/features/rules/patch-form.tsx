@@ -66,34 +66,40 @@ export function RulePatchFormView({
       <fieldset disabled={!editable}>
         <label htmlFor={`${id}-outline`}>本章细纲</label>
         <textarea
+          placeholder="例如，售票员遇见年轻时的自己。结尾让她发现两张同号车票。"
           id={`${id}-outline`}
           value={form.detailed_outline}
           onChange={(event) => {
             update({ detailed_outline: event.currentTarget.value });
           }}
         />
-        <label htmlFor={`${id}-constraints`}>写作约束 JSON</label>
-        <textarea
-          id={`${id}-constraints`}
-          value={form.writing_constraints}
-          onChange={(event) => {
-            update({ writing_constraints: event.currentTarget.value });
-          }}
-        />
-        <label htmlFor={`${id}-hook`}>钩子设计 JSON</label>
-        {intents !== undefined ? (
-          <small id={`${id}-intent-hint`}>
-            省略 author_intents 会保留已有创作意图。要清空意图，请将该字段设为 []。
-          </small>
-        ) : null}
-        <textarea
-          id={`${id}-hook`}
-          aria-describedby={intents === undefined ? undefined : `${id}-intent-hint`}
-          value={form.hook_design}
-          onChange={(event) => {
-            update({ hook_design: event.currentTarget.value });
-          }}
-        />
+        <details>
+          <summary>更多设置（可选）</summary>
+          <div>
+            <label htmlFor={`${id}-constraints`}>写作约束 JSON</label>
+            <textarea
+              id={`${id}-constraints`}
+              value={form.writing_constraints}
+              onChange={(event) => {
+                update({ writing_constraints: event.currentTarget.value });
+              }}
+            />
+            <label htmlFor={`${id}-hook`}>钩子设计 JSON</label>
+            {intents !== undefined ? (
+              <small id={`${id}-intent-hint`}>
+                省略 author_intents 会保留已有创作意图。要清空意图，请将该字段设为 []。
+              </small>
+            ) : null}
+            <textarea
+              id={`${id}-hook`}
+              aria-describedby={intents === undefined ? undefined : `${id}-intent-hint`}
+              value={form.hook_design}
+              onChange={(event) => {
+                update({ hook_design: event.currentTarget.value });
+              }}
+            />
+          </div>
+        </details>
       </fieldset>
       {errorMessage === null ? null : <p role="alert">{errorMessage}</p>}
       {state.kind === "conflict" ? <p role="alert">规则已发生版本冲突，请先查看服务端版本。</p> : null}

@@ -1,0 +1,24 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：展示不含敏感信息的本地备份风险提示。
+ */
+
+.warning {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.6rem 1rem;
+  padding: 0.75rem 1rem;
+  background: #fff3dd;
+  color: #713501;
+  border-bottom: 1px solid #d2a461;
+}
+.warning button {
+  border: 1px solid currentColor;
+  color: inherit;
+  border-radius: 0.4rem;
+  background: white;
+  padding: 0.5rem 0.85rem;
+  cursor: pointer;
+}

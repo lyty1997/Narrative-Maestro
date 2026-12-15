@@ -42,6 +42,7 @@ docs/
 │
 ├── frontend/                              前端模块
 │   ├── m1-frontend-contract.md            M1 路由 / API client / 状态 / SSE / 错误处理
+│   ├── director-and-author.md             Director 组织起草 / 手写 / 采纳
 │   ├── editor-and-author-mode.md          TipTap 编辑器 + 三层草稿保护
 │   └── pwa-offline.md                     PWA 离线 + 灵感合并
 │
@@ -81,6 +82,10 @@ docs/
 |---|---|
 | 如何启动并试用当前网页 | [user-guide.md](user-guide.md) |
 | Phase 1 要做什么 / 不做什么 | `phase1-scope.md` |
+| M1 新书和旧书怎样验收，M2 长篇质量、容量如何分开签收 | [实施路线 §4.5、§5](implementation-plan.md) |
+| Markdown 迁入、正式前情、档案采纳与冲突怎么判 | [迁入规则 §5](backend/agents/director-spec.md) · [产品边界 §2](phase1-scope.md) |
+| 改大纲后怎样恢复旧稿，何时更新图谱 | [版本恢复](frontend/editor-and-author-mode.md) · [GraphBuilder §3.1](backend/agents/graphbuilder-spec.md) |
+| 账号级灵感集、手机、外部 Agent 和本地服务怎样分工 | [M3 灵感集 §6](frontend/pwa-offline.md) · [客户端边界 §2.5](architecture.md) |
 | 这周 sprint 干哪些 task / 工日估算 | `implementation-plan.md` |
 | 系统总架构 / 模块清单 / 创作流程状态机 | `architecture.md` |
 | M1 API / DTO / SSE / 前后端日志契约 | `backend/api/m1-api-contract.md` |
@@ -94,6 +99,7 @@ docs/
 | PG 表结构 / AGE 图 schema / Git 布局 / ERD | `backend/data/data-model.md` |
 | M1 Repository / 事务 / RLS / 幂等请求管线 | `backend/data/repository-and-transaction-contract.md` |
 | M1 前端路由 / API client / 状态 / SSE / 错误处理 | `frontend/m1-frontend-contract.md` |
+| 怎样让 AI 直接写第一章、和 Director 商量或独立手写 | [对话与手写](frontend/director-and-author.md) |
 | TipTap 编辑器 / 三层草稿 / A1-A6 决议 | `frontend/editor-and-author-mode.md` |
 | PWA 离线 / Service Worker / 灵感合并 | `frontend/pwa-offline.md` |
 | 多 tab 并发 / W+ 行级乐观锁 | `cross-cutting/concurrency-w-plus.md` |

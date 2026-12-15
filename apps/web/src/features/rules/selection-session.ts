@@ -38,6 +38,7 @@ export interface RuleSelectionSession {
   readonly getSnapshot: () => RuleSelectionSnapshot;
   readonly subscribe: (listener: () => void) => () => void;
   readonly isClean: () => boolean;
+  readonly canWrite: () => boolean;
   readonly canEvict: () => boolean;
   readonly sync: (freshlyRead?: boolean) => void;
   readonly reloadAuthoritative: () => void;
@@ -221,7 +222,8 @@ export function createRuleSelectionSession(
     if (disposed || isRetiredSessionQueryClient(client)) return;
     const found = current();
     const state = patch.getSnapshot();
-    const snapshot = base();
+    // 取得成功回执后，同版列表必须与回执逐字段一致。旧基线不能证明新版本的内容。
+    const snapshot = state.kind === "succeeded" ? state.rule : base();
     if (error !== null) {
       // 只对权威数据完整性错误开放恢复，且必须由用户触发一次新读取来重新证明原始基线。
       if (
@@ -282,6 +284,7 @@ export function createRuleSelectionSession(
       };
     },
     isClean,
+    canWrite,
     canEvict() {
       // 手工加载只更新这条规则的编辑基线。单个筛选追上后，其他筛选仍可能持有旧行。
       return isClean() && !allowOlderList;

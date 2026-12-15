@@ -91,6 +91,8 @@ GitHub：https://github.com/lyty1997
 
 ### 1.2 里程碑工期估算
 
+> 下表、冲刺示例及原任务工日保留为扩围前的估算基线。M1 新增验收、M2 长篇质量与恢复、M3 灵感集和 M4 剩余迁移均须重估，旧合计不能用于承诺交期。当前交付范围以[产品范围 §2](phase1-scope.md)和下文 §4.5–7 为准。
+
 > M1 估算口径已按 §4 任务清单**逐 task 求和重核**：Track A 28.5 PD + Track B 13 PD + Track C 14 PD + Track D 8 PD = **63.5 PD 裸工日**；#137 作为新增的 M1.B.03b 占 3 PD，W6 仍留 1 周（10 PD）作为缓冲位，因此 M1 计划工日 = 63.5 + 10 = **73.5 PD**，历时按 2 人团队约 7.5 周。M2-M5 仍为 PoR 粒度估算（数字含 20% 缓冲）。
 
 | 里程碑 | 主要交付 | 估算工日（人·日） | 历时（2 人团队） | 历时（单人） | 累计周数（2 人 / 单人） |
@@ -195,11 +197,11 @@ Track 标识：
 
 ## 4. M1 详细任务清单
 
-> **目标**：单用户单项目最小闭环 — 登录态 / 默认租户 → 创建项目 → INSPIRATION 与 Director 对话 → 简化 OUTLINE → WRITING 单章 → 简化 Reviewer textual → APPROVED
+> 新作者从空白进入写作，已有作者迁入 Markdown 后继续创作。保留登录、创建项目、灵感对话、大纲、正文、文本审核到明确批准的基础链路。新增必验场景见 §4.5。
 >
-> **不做项**（已在 `phase1-scope.md §2 M1`）：自研注册 / 密码 / 邮件验证、Reviewer structural、GraphBuilder pending、Stylist、导入、图谱可视化、完整用户中心、完整 i18n 运行时。
+> M1 不包括公开注册、密码和邮件验证、结构审核、GraphBuilder 正式抽取、Stylist、DOCX 或 TXT 迁入、图谱可视化、完整用户中心及完整 i18n 运行时。
 >
-> **总工日**：63.5 PD 裸工日（Track A 28.5 / Track B 13 / Track C 14 / Track D 8；#137 新增 3 PD）+ 10 PD 缓冲位（§附录 A 末尾 W6）= **73.5 PD**；2 人团队历时约 7.5 周，单人换算约 15 周。已完成项按 2026-05-20 工作区状态标记。
+> **原任务估算**：63.5 PD 裸工日（Track A 28.5 / Track B 13 / Track C 14 / Track D 8；#137 新增 3 PD）+ 10 PD 缓冲位（§附录 A 末尾 W6）= **73.5 PD**；2 人团队历时约 7.5 周，单人换算约 15 周。已完成项按 2026-05-20 工作区状态标记。
 
 ### 4.0 当前 Codex 编码入口
 
@@ -397,10 +399,35 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   风险：`order_index` 只是可重编号排序键，M1 只提供数字输入；metadata 与 Rule JSON 字段仅 object 文本输入。Rule JSON PATCH 是完整字段替换，不能误做 nested merge；Rules 页不得复制 #188 的 AuthorIntent/basis UI。根层 NULL sibling 唯一和复合 parent FK 必须在数据库真实约束；Outline / Rule 不提供一键覆盖或自动 merge，不能与章节 L2 冲突策略混用。
 
 - [ ] **M1.C.07** 章节生成 / 审阅 UI（原 3 PD，待 #162/#166/#167/#179/#183 子树重估）
-  描述：#169 为 Chapter 基座 #236–#239；#168 为 Writer UI tracker #240–#244；#165 为 Reviewer UI tracker #245–#247。#186 为 AutoReview 后端 tracker：#252 三源 Trigger、#253 canonical Dispatch、#254 Reviewer settlement/projection、#255 Coordinator runtime。#187 为 AutoReview UI tracker：#248 strict State、#249 GET-only Polling/handoff、#250 Panel；它不复制报告/决策，#250 才阻塞 #247。failed-final M1 只读可见，显式恢复状态/API/event设计另见非阻塞 #251。其后 Versions 与作者编辑；#179为L2后端#200–#205，#166为作者编辑#207–#214，#167为Versions#215/#216，#206统一review-basis policy。
+  **M1.C.07 D1–D8 产品方向已确认，交付仍待验收。** [#162](https://github.com/lyty1997/Narrative-Maestro/issues/162)
+  按原生依赖推进。选项为 D1.A、D2.B（方案一，单工作稿）、D3.A、D4.A、D5.A、D6.B、D7.B、D8.A。
+  A 验证[正式正文和审核决定](frontend/m1-frontend-contract.md)，B 验证[保真与草稿保护](frontend/editor-and-author-mode.md)，
+  C 验证保留工作稿、换版和无修改重送，D 在同一 dev 提交跑真实依赖与模拟模型的浏览器回归。四组不新增串行依赖。
+  [#329](https://github.com/lyty1997/Narrative-Maestro/issues/329) 单独提供 B/C 所需的真实服务端证据。
+  前端可先使用约定样本。首次采用[协调升级](cross-cutting/deployment-and-operations.md)，生产混合版本留待评估。
+  具体字段、冲突码和顺序见[API 候选](backend/api/m1-api-contract.md)，编码前确认。
+
+  描述：#169 为 Chapter 基座 #236–#239；#168 为 Writer UI tracker #240–#244；#165 为 Reviewer UI tracker #245–#247。#186 为 AutoReview 后端 tracker：#252 三源 Trigger、#253 canonical Dispatch、#254 Reviewer settlement/projection、#255 Coordinator runtime。#187 为 AutoReview UI tracker：#248 strict State、#249 GET-only Polling/handoff、#250 Panel；它不复制报告/决策，#250 才阻塞 #247。终局失败在 #162 内只读可见。#251 负责恢复设计，#354 负责 M1 自助恢复验收。其后 Versions 与作者编辑；#179为L2后端#200–#205，#166为作者编辑#207–#214，#167为Versions#215/#216，#206统一review-basis policy。
   依赖：AutoReview后端为`#181/#200 → #252`、`#181 → #253 → #254`、`#252/#254 → #255`。Chapter基座为`#18/#173 → #236`、`#18/#173/#227 → #237`、`#236/#237/#160/#191 → #238`、`#18/#19/#160/#173/#191 → #239`。Writer为`#239/#227/#101 → #240`、`#240/#164/#190 → #241`、`#241/#239/#173 → #242`、`#241/#242/#239/#173/#252/#254 → #243`、`#240–#243/#191 → #244`。AutoReview UI为`#181 → #248`、`#248/#173/#239/#254 → #249`、`#248/#249/#191 → #250`；Reviewer为`#181/#239 → #245`、`#164/#173/#239/#135 → #246`、`#245/#246/#250/#244/#191 → #247`；`#252/#254 → #213/#216`，其余DAG见#162。
-  DoD：Chapter list/create/Detail cache mode成立。Writer三入口只冻结合法Chapter/Rule基线；同operation单reader、错task/chapter/trace fail loud、local abort零后台取消；unknown按immediate/1/2/4/8/15秒后每15秒至5分钟GET-first，continue同identity且hard refresh无持久ledger。partial/failed/cancelled/safety blocked零durable写；success/replay失效chapterRoot两mode/list/versions并处理低/同/高revision与快速USER_REVIEW；普通Panel不显示raw thinking。AutoReview strict四态与5分钟GET-only request epoch成立，hidden/unmount收敛，failed零假trace/恢复动作，USER_REVIEW或更高revision current完成handoff。Reviewer三维/basis只读投影不产生决定；三个用户终态只由current USER_REVIEW+latest report显式授权，unknown只same-key，stale/missing/revision冲突不换报告重放，success以refetch current收敛。单章BACKLOG到APPROVED及其余policy/version/editor/L2证据独立成立。
+  DoD：Chapter list/create/Detail cache mode成立。Writer三入口只冻结合法Chapter/Rule基线；同operation单reader、错task/chapter/trace fail loud、local abort零后台取消；unknown按immediate/1/2/4/8/15秒后每15秒至5分钟GET-first，continue同identity且hard refresh无持久ledger。partial/failed/cancelled/safety blocked零durable写；success/replay失效chapterRoot两mode/list/versions并处理低/同/高revision与快速USER_REVIEW；普通Panel不显示raw thinking。AutoReview strict四态与5分钟GET-only request epoch成立，hidden/unmount收敛，failed零假trace/恢复动作，USER_REVIEW或更高revision current完成handoff。Reviewer三维/basis只读投影不产生决定；三个用户终态仅在同章持锁、USER_REVIEW、正式正文已加载且匹配最新报告时显式授权，unknown只same-key，stale/missing/revision冲突不换报告重放，success以refetch current收敛。单章BACKLOG到APPROVED及其余policy/version/editor/L2证据独立成立。
   风险：`chapter.draft_autosaved` 仍按 #19 的既有决定留独立 follow-up；局部改写、整章重写、复杂 diff 交互与完整 PWA 后移。
+
+#### M1 独立增量 · 从零输入委托到作者手写
+
+[产品方向](frontend/director-and-author.md)已确认，[接口、数据与状态变更](backend/api/m1-api-contract.md)待确认。
+单列验收，不回写 #162 的历史范围和工期。按依赖组织实施。
+
+1. 启用不需输入书名的新建、确定目标章和恢复。大纲与本章安排用自然语言新建、修改和处理冲突，验证旧作品无损。
+2. 打通空白起稿、退出恢复、与正式生成互斥、作者首版送审。无模型时仍可写和存。
+3. 主会话支持按委托查阅作品、代拟大纲和章节安排、派发写作及恢复结果。核对身份、隔离、来源、预算和失败语义。
+4. Director 交回 Writer 完整候选，复用第二步的编辑器采纳、接写、改写和撤销。由 Director 解释审核结果。
+5. 从空作品列表只点击一次拿到完整首章，另验纯手写、交替接手、并发改稿与恢复。真实模型和计量以 #17、#38 为依赖，模拟与真实效果分别留证。
+
+后续与 [#330](https://github.com/lyty1997/Narrative-Maestro/issues/330) 的职责边界如下。
+
+- 作品列表尊重既有在创作品。引入 [#331](https://github.com/lyty1997/Narrative-Maestro/issues/331) 的单一在创限制后，只从空列表或允许新建时直接建书，不能代替作者完结或重新激活。
+- 委托结果沿用 [#153](https://github.com/lyty1997/Narrative-Maestro/issues/153) 的任务归属与执行权约束、[#145](https://github.com/lyty1997/Narrative-Maestro/issues/145) 的未知结果处理。委托只提交一次候选，不能兼作 [#340](https://github.com/lyty1997/Narrative-Maestro/issues/340) 的缺段暂存、自动补写或正式交付。
+- M1 能读取迁入的前卷原文并据此续写。M2 扩展完整分卷创作、全书冲突核验、改稿传播与长篇质量。不得让 #72 等待以其为前置的 M2 任务。
 
 ### 4.4 Track D — DevOps + 验证（8 PD）
 
@@ -437,11 +464,32 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
 - 手动验收：fresh 环境 docker-compose 起，单人完整跑通登录态 / 默认租户 → APPROVED 路径，无阻塞错误
 - `progress.md` 追加 M1 完成条目；本文档更新对应任务状态
 
+#### 作者路径与新增必验项
+
+[M1 总项 #72](https://github.com/lyty1997/Narrative-Maestro/issues/72) 直接跟踪以下六项。#157、#162 原边界和验收保持不变。新增接口、状态、数据、错误和费用处理先确认设计，再拆实施任务。模拟回归、单独试调和网页实测分别留证。
+
+| 功能 | 正常路径和反例 |
+|---|---|
+| [#350 Director 陪写](https://github.com/lyty1997/Narrative-Maestro/issues/350) | [作者交互](frontend/director-and-author.md)覆盖一键拿到完整候选、从讨论起草大纲和细纲、零模型手写、交替接手和局部采纳。改剧情无需另解锁，迟到回复不能覆盖手稿。 |
+| [#351 三类历史](https://github.com/lyty1997/Narrative-Maestro/issues/351) | [正文、大纲、分章细纲](frontend/editor-and-author-mode.md)逐项撤销重做、重开、比较和恢复。大纲改到第 10 章还钥匙，能识别仍写第 8 章的旧细纲，按作者选择使用，核对待整理原件。 |
+| [#352 迁入](https://github.com/lyty1997/Narrative-Maestro/issues/352) | 逐文件核对五类原文、卷章、歧义、半稿和批量勾选。更换预览版后旧确认无效，换账号不能读取同名作品。 |
+| [#353 作品档案](https://github.com/lyty1997/Narrative-Maestro/issues/353) | 在 #352 上按 [Director §5](backend/agents/director-spec.md) 验证阅读覆盖、来源与冲突。只改变前卷唯一线索，核对答案和续文依据随之变化。漏读、缺证、撤权、旧结果均不得误报完成。 |
+| [#354 自助恢复](https://github.com/lyty1997/Narrative-Maestro/issues/354) | [#328](https://github.com/lyty1997/Narrative-Maestro/issues/328) 核对写作进程意外退出。[#251](https://github.com/lyty1997/Narrative-Maestro/issues/251) 交审核失败恢复设计，另拆实现。实际演练重新打开、找回已存内容、继续手改与主动重试。两窗口、结果或费用未知时不重复扣费、不误清新稿。 |
+| [#355 实测与对照](https://github.com/lyty1997/Narrative-Maestro/issues/355) | 汇合 #350、#351、#353、#354 和真实模型及配额前置 #17、#38。下述路径缺一不可。 |
+
+#### 真实验收如何判定
+
+- **开跑前**。预先锁定独立测试故事、原文答案、模型、对照任务、统计与判退规则。先报材料范围、授权、预计用量和费用上限，另获项目负责人明确确认后才可运行。不得代用作者私人作品。日常自动化使用模拟模型。
+- **新书**。在网页用真实模型从灵感对话起草并定下大纲和分章细纲，完成一章写作、实际审核及作者明确批准。核对作品、章、正文版本、审核报告和审批资格。
+- **已有作品**。独立故事含五类 Markdown、至少两卷、30 章完整正文和第 31 章半稿。用真实模型查人物、设定、进展与伏笔，回到前卷唯一证据。保留原文接完半章并起草下一章。修改前文并重新确认，隔日重登无需重述背景，按最新有效证据回答、续写。核对实际写作输入。
+- **大材料**。约 50 万正文字符也用真实模型验证分批读取、覆盖清单、中断续读、版本变化和增量更新。核对重试、未读范围与实际费用。此规模不限制作者导入规模，也不能代替 M2 质量试验。
+- **通用 Agent 对照**。选定一款常用通用 Agent，直接提供相同测试材料和任务，约束相近资源，不给对照组提供本产品档案或工具。匿名评阅人物状态、伏笔与回收、原文定位、续写遵循程度，记录重复解释和纠正次数。产品漏掉对照找出的预定关键事实即判退。双方同时遗漏必要事实也判退。保留独立判据、输入版本、原文位置、脱敏结果和费用。无需先实现外部客户端接入。
+
 ---
 
-## 5. M2 PoR — 完整审核 + 图谱（50 PD / 5 周）
+## 5. M2 长篇一致性、完整审核、图谱与作品生命周期
 
-> **目标**：把 M1 的"简化"项补齐 — Reviewer 9 维分层两轮 / GraphBuilder pending 增量 / 图谱可视化 / KNOWLEDGE_GRAPH 工作台 / 用户介入路径
+> [M2 总项 #330](https://github.com/lyty1997/Narrative-Maestro/issues/330) 维护功能树和直接依赖。§5.1 保留原有技术分项，§5.2 是新增的必验范围。完整作者行为见[产品范围 §2](phase1-scope.md)。
 >
 > 临近启动时（M1 完成 80% 时）按 §4 模板细化到任务粒度
 
@@ -466,13 +514,23 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
 | M2.C.04 | 用户介入路径 UI（手动换模型 / 跳过 / 稍后重试 + Director 决策入口） | 2 PD | M2.B.05 |
 | M2.D.01 | M2 e2e 用例追加（含 KNOWLEDGE_GRAPH 阶段 + 9 维审核） | 2 PD | 全部 |
 
-**M2 DoD**：9 维报告产出稳定；图谱抽取后 pending → Reviewer → 用户确认 → merge 主图谱链路通；Story Arc 摘要触发 + 装配验证
+### 5.2 长篇一致性验收
+
+同一候选版本须同时具备下列证据。按作者实际操作核对图谱候选、两轮九维审核、作者决定、合并、故事弧摘要和下一章取材。运行基础 #134 和后台任务 #153 保持现有职责。
+
+1. **身份与作品**（#331）。不同作者同时写作，分别尝试读取同名资料。双窗口同时建书或重新激活至多成功一次。提前完结甲、开启乙、完结乙、重新激活甲，原稿仍在，旧任务不能写回或扣费。
+2. **全链路取材**（#332–#338、#185）。迁入后首次接入补跑待整理版本。分清计划、正文、人物所知和推断。改变早期唯一事实，验证跨卷实际输入、冲突两端原文、候选归属、作者确认、只读图谱与多轨时间线、Director 解释和下一章写作。过期结果不得冒充新证据。
+3. **局部恢复**（#339–#342）。首次新读立即隔离直接、间接依赖及新增事实覆盖的判断，仅暂停相关 AI 段。两窗重开保持一份进度，每个受影响源章最新全文完成两轮重审且作者批准后，只补仍缺段。核对每段版本，完整交付和整章审核均不重复。验证手稿预留、授权撤销、过期、余额不足、待核费用、修改计划和重启。对照[补写限制](phase1-scope.md)。
+4. **经费与抽查**（[#343](https://github.com/lyty1997/Narrative-Maestro/issues/343)）。金额未定。先报独立开发集小试预算，确认后小试。按实际费用、人工和失败重试另报正式范围、上限及抽查规则，再次确认才可正式执行。两轮均无预授权。
+5. **真实质量**（[#344](https://github.com/lyty1997/Narrative-Maestro/issues/344)）。100 章、300 章分档验证真实写审、跨卷与远距证据及连续创作。事前固定判据并隔离开发材料。程序与独立评测模型分别全查，独立读取原件。先隐藏分组、预期答案和产品报告，人工复核全部疑点并抽查未报错结果。锁定初判后对照作者作决定前可见的报告。对同一主体、时间和条件下无法与原文并存的断言逐项裁决，排除谎言、倒叙、有据转变。包括题外新发现的硬冲突，真实初稿确证漏报一处即判退。保留独立复核证据与共同漏检风险。
+6. **千章容量**（[#345](https://github.com/lyty1997/Narrative-Maestro/issues/345)）。2 核 2 GiB 单机、同作者同书双窗口、可控模型。第 220 章新增归还钥匙，首次新读起停用第 221–1,000 章的 780 处依赖，另 780 个独立段仍可写。按任务负载分别记录读、存、重算与资源峰值。限值待开发集实测后确认并独立复验。当前未签收容量，不外推千章叙事质量或全站吞吐。
+7. **终验**（[#346](https://github.com/lyty1997/Narrative-Maestro/issues/346)）。汇合 #338、#344、#345 及上游的同版证据，独立复查组合失败。确定性故障回归、分档质量、连续创作和千章传播任一失败、缺证或跳过均不能签收。
 
 ---
 
-## 6. M3 PoR — 扩展 Agent + Stylist + 五层兜底（35 PD / 3.5 周）
+## 6. M3 扩展 Agent、Stylist、模型恢复与灵感集
 
-> **目标**：可插拔扩展框架完整 + Stylist 首个实例 + LLM Gateway 五层兜底完整
+> 保留扩展框架、Stylist 和模型恢复。账号级灵感集从 M4.C.03、M4.C.04 前移，本期单独验收。
 
 | 编号 | 任务 | 估工日 | 依赖 |
 |---|---|---|---|
@@ -487,33 +545,34 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
 | M3.C.01 | 项目设置面板：Stylist 启用 + 模型选择 + 风格参数 + 路由覆盖 + 降级开关 | 3 PD | M3.A.02 / M3.A.06 |
 | M3.C.02 | Stylist 失败 toast + billing polish_failed 标注 + 熔断横幅 | 2 PD | M3.A.04 |
 | M3.C.03 | 用户介入对话框（手动换模型 / 跳过 / 稍后重试 / 联系客服） | 2 PD | M3.A.05 |
+| M3.C.04 | [账号级灵感集 #347](https://github.com/lyty1997/Narrative-Maestro/issues/347)，手机离线记录、分类、标签、搜索、归档与作者选择素材 | 待估 | 账号与作品归属 |
+| M3.C.05 | [灵感同步 §6](frontend/pwa-offline.md)，跨设备重放、版本冲突、离线换书与换账号验证 | 待估 | M3.C.04 |
 | M3.D.01 | M3 e2e 追加（启用 Stylist + 故意触发 F2 验证降级 + 熔断） | 2 PD | 全部 |
 
-**M3 DoD**：Stylist 启用后 polish 链路稳定；故意触发 F1/F2 降级成功；五层兜底各层可单独验证
+M3 核验 Stylist 正常润色、F1/F2 降级和五层恢复。另验手机离线记录、跨端取回、账号隔离、未来素材选入和改稿冲突。家里电脑关机仍能记录，不因同步触发 AI。[外部入口 #348](https://github.com/lyty1997/Narrative-Maestro/issues/348) 与[常驻服务 #349](https://github.com/lyty1997/Narrative-Maestro/issues/349) 的交付期次另定。
 
 ---
 
-## 7. M4 PoR — 导入路径 + 移动端 review（40 PD / 4 周）
+## 7. M4 扩展导入格式与移动端审阅
 
-> **目标**：覆盖既有作者迁入 + 移动端随时随地决策
+> 复用 M1 Markdown 原稿与档案、M2 已确认来源的抽取和 M3 灵感集，扩展格式及移动端审阅。原 M4.C.03、M4.C.04 已分别迁到 M3.C.04、M3.C.05。
 
 | 编号 | 任务 | 估工日 | 依赖 |
 |---|---|---|---|
-| M4.A.01 | 导入解析器（md / docx / txt → 统一 IR） | 4 PD | M3 完成 |
+| M4.A.01 | 在现有 Markdown 基础上增加 DOCX、TXT，验证统一表示的保真性 | 待估 | M3 完成 |
 | M4.A.02 | 双轨识别（meta head 自动 / 用户手动标注） | 3 PD | M4.A.01 |
 | M4.A.03 | IMPORT_ANALYSIS 状态机 + 分析结果落 EventStore | 2 PD | M4.A.01 |
-| M4.A.04 | GraphBuilder 导入语义重建（多文档 + 跨章关联） | 5 PD | M4.A.03 |
-| M4.A.05 | Director 导入分析协商（缺失项 / 建议 / 用户确认） | 3 PD | M4.A.03 |
+| M4.A.04 | 扩展格式沿用 M2 GraphBuilder 的语义重建、来源核对和候选审批 | 待估 | M4.A.03 |
+| M4.A.05 | 将 M1 的 Director 分级采纳和冲突裁决扩到新增格式 | 待估 | M4.A.03 |
 | M4.A.06 | 跨阶段跳转能力（IMPORT_ANALYSIS → 任意阶段 + auto_advance 开关） | 2 PD | M4.A.05 |
 | M4.A.07 | AI 生成内容标识注入（导出元数据 `Generated with AI assistance`） | 1 PD | M3 完成 |
 | M4.C.01 | 导入分析确认页（解析结果 + 缺失项 + 用户决策 UI） | 4 PD | M4.A.03 |
 | M4.C.02 | 移动端响应式简化 UI（项目列表 + 章节阅读 + 审核报告 + Director 决策） | 5 PD | M3 完成 |
-| M4.C.03 | 灵感记录页（移动端优先，自由文本 + 离线本地缓存）+ inspirations 表 | 3 PD | — |
-| M4.C.04 | 灵感离线合并（revision 冲突处理 + 轻量用户确认）+ pending_sync 队列 | 3 PD | M4.C.03 |
+| M4.C.03、M4.C.04 | 已移至 §6，原编号保留用于查阅历史 | 不再计入 | — |
 | M4.C.05 | 项目操作日志页（基于 EventStore 渲染时间线 + 折叠 + 搜索） | 3 PD | M3 完成 |
 | M4.D.01 | M4 e2e 追加（导入 docx → 重建 → 跳到 WRITING 阶段） | 2 PD | 全部 |
 
-**M4 DoD**：导入路径全流程跑通；移动端 review 决策可用；灵感离线编辑合并验证
+M4 验证新增格式导入、完整分析与原文回读，移动端阅读和审核决定可用。回归 M1 的 Markdown 及 M3 的灵感同步，不能把两者首次交付推迟到 M4。
 
 ---
 

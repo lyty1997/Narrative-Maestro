@@ -535,7 +535,11 @@ describe("requestJson", () => {
             context: { traceId: TRACE_ID }
           })
       })
-    ).rejects.toThrow("response body failed");
+    ).rejects.toMatchObject({
+      name: "ApiResponseReadError",
+      httpStatus: 200,
+      cause: { name: "TypeError", message: "response body failed" }
+    });
     expect(fetchMock).toHaveBeenCalledOnce();
     client.clear();
   });

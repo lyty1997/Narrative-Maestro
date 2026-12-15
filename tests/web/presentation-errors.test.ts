@@ -27,6 +27,13 @@ describe("API error presentation", () => {
     }
   });
 
+  it("草稿来源未知、已变化有各自提示，拒绝回显未识别原因", () => {
+    const message = (reason: string) => formatErrorMessage("chapter.draft_base_conflict", { reason });
+    expect(message("unknown")).toContain("无法确认");
+    expect(message("changed")).toContain("已变化");
+    expect(message("私有内容")).toBe(ERROR_MESSAGES["chapter.draft_base_conflict"]);
+  });
+
   it("把已知 ApiError 映射为确定文案和两个缩短关联编号", () => {
     const error = new ApiError({
       errorCode: "request.body_too_large",

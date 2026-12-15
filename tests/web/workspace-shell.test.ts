@@ -177,12 +177,15 @@ describe("WorkspaceShellView", () => {
     );
 
     expect(screen.getByRole("heading", { name: "长夜将明" })).toBeVisible();
-    expect(screen.getByText("服务端当前阶段").nextElementSibling).toHaveTextContent("大纲规划");
+    expect(screen.getByText("作品阶段").nextElementSibling).toHaveTextContent("大纲规划");
     expect(screen.getByText("大纲规划", { selector: "strong[data-project-status='OUTLINE']" })).toBeVisible();
     const navigation = screen.getByRole("navigation", { name: "创作模块" });
     const links = within(navigation).getAllByRole("link");
     expect(links).toHaveLength(4);
-    expect(within(navigation).getByRole("link", { name: /创作规则.*RULES/u })).toHaveAttribute(
+    expect(within(navigation).getByText("安排每章写什么")).toBeVisible();
+    expect(screen.getByText(/AI 回复、起草和审核使用示例/u)).toBeVisible();
+    expect(screen.queryByText(/项目上下文已锁定|当前模块 · RULES/u)).toBeNull();
+    expect(within(navigation).getByRole("link", { name: "创作规则" })).toHaveAttribute(
       "aria-current",
       "page"
     );
@@ -208,7 +211,7 @@ describe("WorkspaceShellView", () => {
         children: createElement("section", {}, "规则业务插槽")
       })
     );
-    expect(screen.getByRole("link", { name: "创作规则 · RULES" })).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("link", { name: "创作规则" })).toHaveAttribute("aria-current", "page");
     expect(screen.getByRole("button", { name: "展开工作台导航" })).toHaveAttribute("aria-expanded", "false");
   });
 
@@ -240,14 +243,11 @@ describe("WorkspaceShellView", () => {
           .getAllByRole("link")
           .map((link) => link.getAttribute("href"))
       ).toEqual(expectedHrefs);
-      expect(within(navigation).getByRole("link", { name: /章节创作.*WRITING/u })).toHaveAttribute(
+      expect(within(navigation).getByRole("link", { name: "章节创作" })).toHaveAttribute(
         "aria-current",
         "page"
       );
-      expect(screen.getByText("服务端当前阶段").nextElementSibling).toHaveAttribute(
-        "data-project-status",
-        status
-      );
+      expect(screen.getByText("作品阶段").nextElementSibling).toHaveAttribute("data-project-status", status);
     });
 
     view.rerender(
@@ -259,14 +259,8 @@ describe("WorkspaceShellView", () => {
         children: createElement("p", {}, "灵感插槽")
       })
     );
-    expect(screen.getByRole("link", { name: /灵感构思.*INSPIRATION/u })).toHaveAttribute(
-      "aria-current",
-      "page"
-    );
-    expect(screen.getByText("服务端当前阶段").nextElementSibling).toHaveAttribute(
-      "data-project-status",
-      "RULES"
-    );
+    expect(screen.getByRole("link", { name: "灵感构思" })).toHaveAttribute("aria-current", "page");
+    expect(screen.getByText("作品阶段").nextElementSibling).toHaveAttribute("data-project-status", "RULES");
   });
 
   it("unsupported pathname 保留固定导航但不挂业务 child", () => {
@@ -303,10 +297,7 @@ describe("WorkspaceShellView", () => {
       expect(screen.getByText("规则已保存")).toBeVisible();
       expect(screen.getByText("规则页未生成")).toBeVisible();
     });
-    expect(screen.getByText("服务端当前阶段").nextElementSibling).toHaveAttribute(
-      "data-project-status",
-      "OUTLINE"
-    );
+    expect(screen.getByText("作品阶段").nextElementSibling).toHaveAttribute("data-project-status", "OUTLINE");
 
     view.rerender(
       createElement(WorkspaceShellView, {

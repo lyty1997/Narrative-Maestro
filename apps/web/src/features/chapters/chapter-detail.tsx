@@ -7,20 +7,22 @@
  */
 
 import type { ChapterResource } from "@narrative-maestro/shared";
-import LinkModule from "next/link.js";
+import { WorkspaceLink as Link } from "../../ui/workspace-link.tsx";
 import * as React from "react";
 
+import { ApiClientContractError, isTemporaryApiReadFailure } from "../../api/client.ts";
 import { presentApiError } from "../../api/errors.ts";
 import { presentChapterStatus, presentDraftStatus } from "../../api/statuses.ts";
+import { ApiResponseReadError } from "../../api/transport-errors.ts";
 import { AppState } from "../../ui/app-state.tsx";
+import { AppStateFrame } from "../../ui/app-state-frame.tsx";
 import { SessionDate } from "../auth/session-date.tsx";
+import { useWorkspaceActivityStatus } from "../workspace/activity-context.tsx";
 import { useWorkspaceProject } from "../workspace/project-context.tsx";
 import { workspaceModulePath } from "../workspace/routes.ts";
 import { ChapterProjectMismatchError } from "./detail-api.ts";
-import { useChapterDetail } from "./use-chapter-detail.ts";
+import { useChapterDetail, type ChapterDetailQueryResult } from "./use-chapter-detail.ts";
 import styles from "./chapter-detail.module.css";
-
-const Link = LinkModule.default;
 
 export interface ChapterDetailSlotProps {
   readonly projectId: string;
@@ -28,6 +30,11 @@ export interface ChapterDetailSlotProps {
   readonly chapter: Readonly<ChapterResource>;
   // Portal 的实际容器需同步 inert，编辑器和非 DOM 命令也依此暂停交互。
   readonly interactive: boolean;
+  // 只允许原操作从新一轮读取恢复。保留的快照不能授权写入。
+  readonly allowWriterRecovery?: boolean;
+  readonly onWriterReceivingChange?: (receiving: boolean) => void;
+  // 仅保留当前编辑期在自动保存回读期间的本地输入，仍由 interactive 约束全部写命令。
+  readonly onEditorInputChange?: (saving: boolean) => void;
 }
 
 export type ChapterDetailSlots = Readonly<
@@ -43,8 +50,8 @@ const SLOT_LABELS = [
   ["writer", "章节生成"],
   ["autoReview", "自动审核"],
   ["reviewer", "章节审核"],
-  ["versions", "章节版本"],
-  ["editor", "作者编辑"]
+  ["editor", "作者编辑"],
+  ["versions", "章节版本"]
 ] as const satisfies readonly (readonly [keyof ChapterDetailSlots, string])[];
 
 /** Portal 在槽位 DOM 外，焦点事件仍沿 React 树抵达槽位。只冻结本视图拥有的焦点，不影响外部控件。 */
@@ -123,28 +130,79 @@ function useSlotInteractionGuard(retained: boolean): React.HTMLAttributes<HTMLEl
 
 function ChapterReadFailure({
   error,
-  retry
-}: Readonly<{ error: unknown; retry: () => Promise<unknown> }>): React.ReactElement {
+  refetch,
+  refreshTimedOut
+}: Pick<ChapterDetailQueryResult, "error" | "refetch" | "refreshTimedOut">): React.ReactElement {
+  // 损坏的成功响应在数据进入各槽位之前已被拒绝。这里不能假装成可重试的网络错误。
+  if (error instanceof ApiClientContractError && error.reason === "malformed_success_envelope")
+    return (
+      <AppStateFrame
+        eyebrow="章节详情"
+        title="章节读取失败"
+        description="章节数据格式不符合要求，暂时无法显示。请联系维护者。"
+        tone="danger"
+        role="alert"
+        actions={[]}
+      />
+    );
+  const actions = [
+    {
+      kind: "action",
+      id: "retry-chapter-detail",
+      label: "重新读取",
+      intent: "primary",
+      onSelect: () => {
+        void refetch().catch(() => undefined);
+      }
+    }
+  ] as const;
+  if (refreshTimedOut || (error instanceof ApiResponseReadError && isTemporaryApiReadFailure(error)))
+    return (
+      <AppStateFrame
+        eyebrow="章节详情"
+        title={refreshTimedOut ? "章节信息刷新超时" : "章节读取失败"}
+        description={
+          refreshTimedOut
+            ? "当前显示的是上次读取的版本。请重新读取后继续操作。"
+            : "章节信息接收中断，请重新读取。"
+        }
+        tone="warning"
+        role="alert"
+        actions={actions}
+      />
+    );
+  return <AppState model={{ kind: "error", title: "章节读取失败", error, actions }} />;
+}
+
+export function MissingChapter(): React.ReactElement {
   return (
     <AppState
       model={{
-        kind: "error",
-        title: "章节读取失败",
-        error,
-        actions: [
-          {
-            kind: "action",
-            id: "retry-chapter-detail",
-            label: "重新读取",
-            intent: "primary",
-            onSelect: () => {
-              void retry().catch(() => undefined);
-            }
-          }
-        ]
+        kind: "not_found",
+        title: "找不到该章节",
+        description: "章节可能已删除，或不属于当前项目。",
+        actions: []
       }}
     />
   );
+}
+
+// 顶栏只描述服务端已确认的版本，不为编辑器里尚未同步的输入背书。
+function chapterActivity(chapter: Readonly<ChapterResource> | null) {
+  if (!chapter) return {};
+  return {
+    generationStatus:
+      chapter.draft_substate !== null
+        ? presentDraftStatus(chapter.draft_substate).label
+        : chapter.status === "BACKLOG"
+          ? "尚未开始"
+          : "未在生成",
+    recentSaveStatus: chapter.has_unpublished_draft
+      ? "有云端草稿"
+      : chapter.git_ref
+        ? "已有正式版"
+        : "尚无正文"
+  };
 }
 
 function ProjectChapterDetail({
@@ -155,7 +213,10 @@ function ProjectChapterDetail({
   // 基座只读取元数据；下游正文消费者必须另行使用 includeContent=true。
   const query = useChapterDetail(projectId, chapterId, false);
   const chapter = query.chapter ?? query.retainedChapter;
+  useWorkspaceActivityStatus(chapterActivity(query.chapter));
   const interaction = useSlotInteractionGuard(query.retainedChapter !== null);
+  const [writerReceiving, setWriterReceiving] = React.useState(false);
+  const [editorInput, setEditorInput] = React.useState(false);
   if (query.isPending && chapter === null)
     return (
       <AppState
@@ -175,16 +236,7 @@ function ProjectChapterDetail({
         presentation.httpStatus === 404 &&
         presentation.errorCode === "chapter.not_found")
     )
-      return (
-        <AppState
-          model={{
-            kind: "not_found",
-            title: "找不到该章节",
-            description: "章节可能已删除，或不属于当前项目。",
-            actions: []
-          }}
-        />
-      );
+      return <MissingChapter />;
     if (presentation.kind === "api_error" && presentation.httpStatus === 401)
       return (
         <AppState
@@ -196,7 +248,7 @@ function ProjectChapterDetail({
           }}
         />
       );
-    return <ChapterReadFailure error={query.error} retry={query.refetch} />;
+    return <ChapterReadFailure {...query} />;
   }
   if (chapter === null) {
     return (
@@ -221,12 +273,27 @@ function ProjectChapterDetail({
         <h1 id="chapter-detail-title">{chapter.title}</h1>
         <p className={styles["badges"]}>
           <span data-tone={status.tone}>{status.label}</span>
-          <span>{draft.label}</span>
+          {chapter.has_unpublished_draft ? <span data-tone="warning">有未发布草稿</span> : null}
         </p>
       </header>
-      <section className={styles["summary"]} aria-labelledby="chapter-summary-title">
-        <h2 id="chapter-summary-title">章节概况</h2>
+      {query.retainedChapter !== null && query.fetchStatus !== "idle" ? (
+        <p className={styles["refresh"]} role="status">
+          {writerReceiving
+            ? "正在刷新章节信息，仍可停止接收。"
+            : editorInput && query.isFetching
+              ? "正在核对草稿，仍可在本页输入。"
+              : "正在刷新章节信息，操作暂不可用。"}
+        </p>
+      ) : null}
+      <details className={styles["summary"]}>
+        <summary>
+          <h2>章节概况</h2>
+        </summary>
         <dl>
+          <div>
+            <dt>生成状态</dt>
+            <dd>{draft.label}</dd>
+          </div>
           <div>
             <dt>章节 ID</dt>
             <dd>{chapter.id}</dd>
@@ -262,17 +329,43 @@ function ProjectChapterDetail({
             </dd>
           </div>
         </dl>
-      </section>
-      {query.retainedChapter === null ? null : query.fetchStatus !== "idle" ? (
-        <p role="status">正在刷新章节信息，操作暂不可用。</p>
-      ) : (
-        <ChapterReadFailure error={query.error} retry={query.refetch} />
-      )}
+      </details>
+      {query.retainedChapter !== null && query.fetchStatus === "idle" ? (
+        <ChapterReadFailure {...query} />
+      ) : null}
+      {chapter.status === "BLOCKED" && query.chapter ? (
+        <aside className={styles["blocked"]} aria-label="本章已暂停">
+          <p>
+            本章已暂停，暂不能编辑或重新生成。可以先检查故事大纲和本章安排。保存这些修改不会自动恢复本章。
+          </p>
+          <Link href={workspaceModulePath(projectId, "outline")}>查看大纲</Link>
+          <Link href={workspaceModulePath(projectId, "rules")}>查看本章安排</Link>
+        </aside>
+      ) : null}
       {SLOT_LABELS.map(([name, label]) => {
         const Slot = slots?.[name];
+        // Writer 自行隔离命令。保留期间允许随时关闭本地接收，读取停止后才允许恢复对账。
+        // 父容器的 inert 会让输入框直接失焦。只保留已持锁编辑器的在途输入，其它槽位仍整体冻结。
+        const allowInput = name === "editor" && editorInput && query.isFetching;
+        const allowWriterRecovery =
+          name === "writer" && query.retainedChapter !== null && query.fetchStatus === "idle";
         return Slot === undefined ? null : (
-          <section className={styles["slot"]} aria-label={label} {...interaction} key={name}>
-            <Slot projectId={projectId} chapter={chapter} interactive={query.chapter !== null} />
+          <section
+            className={styles["slot"]}
+            aria-label={label}
+            {...(allowInput || allowWriterRecovery || (name === "writer" && writerReceiving)
+              ? {}
+              : interaction)}
+            key={name}
+          >
+            <Slot
+              projectId={projectId}
+              chapter={chapter}
+              interactive={query.chapter !== null}
+              allowWriterRecovery={allowWriterRecovery}
+              {...(name === "writer" ? { onWriterReceivingChange: setWriterReceiving } : {})}
+              {...(name === "editor" ? { onEditorInputChange: setEditorInput } : {})}
+            />
           </section>
         );
       })}

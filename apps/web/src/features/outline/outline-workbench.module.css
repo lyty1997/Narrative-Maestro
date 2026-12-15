@@ -60,6 +60,12 @@
   list-style: none;
 }
 
+.treePanel > ul {
+  max-height: min(42dvh, 29rem);
+  overflow-y: auto;
+  scroll-padding-block: 0.4rem;
+}
+
 .treePanel li {
   min-width: 0;
 }

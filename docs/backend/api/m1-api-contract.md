@@ -237,11 +237,11 @@ M1 默认 cursor pagination；禁止 offset pagination 暴露给前端，避免�
 | `OutlineCreateRequest.body` / `OutlinePatchRequest.body` | 0-20_000 字符 | 大纲正文块，M1 不接超大设定集；create 缺省为空字符串 |
 | `RuleCreateRequest.detailed_outline` / `RulePatchRequest.detailed_outline` | 0-20_000 字符 | 单章细纲；create 必须显式提供（允许空字符串），patch 可选 |
 | `AuthorIntent.summary` | 新增或实际修改时 trim 后 1-500 字符；最多 20 条 intent | PATCH 原样保留未修改的历史 intent；正文与完整 prompt 不进入该字段 |
-| `DraftPatchRequest.draft_content_temp` | 0-500_000 字符 | L2 临时草稿；正式版本仍走 Gitea |
+| `DraftPatchRequest.draft_content_temp` | 0–500_000 个 Unicode 码点 | M1.C.07 D7 保持既有上限，超限正文只读，禁止截断提交 |
 | `ChapterPublishRequest.commit_message` / `ChapterRevertRequest.commit_message` | trim 后 1-160 字符 | 走 Gitea commit message；前缀规约见 git-governance |
 | `ReviewReportSummary.issues[].summary` | 1-1_000 字符 | 前端折叠面板摘要 |
 | `ReviewDecisionCreateRequest.reason` | 可选；trim 后 1-2_000 字符 | 用户补充决策理由；省略表示未提供，空白字符串拒绝 |
-| `ChapterVersionContentResource.content_markdown` | 出站最大 1_000_000 字符 | 单章正文读取；超限后续走下载/stream，不在 M1 普通 JSON 返回 |
+| `ChapterResource.content_markdown` / `ChapterVersionContentResource.content_markdown` | 出站最大 1_000_000 个 Unicode 码点 | 单章正文读取；超限后续走下载/stream，不在 M1 普通 JSON 返回 |
 | `ChapterDiffResource.diff_unified` | 出站最大 1_000_000 字符 | 超限返回 `diff_truncated: true`（实现 DTO 时补字段） |
 
 #### 1.5.3 JSONB / 配置字段
@@ -265,7 +265,7 @@ JSON object 入站必须拒绝 `null`、array 顶层、循环结构（JSON 本�
 | compact（默认） | 32 KiB | auth、chapter create/publish/revert 等小型命令；未来未显式分类的 JSON 路由默认落此档，fail closed |
 | project | 64 KiB | Project create/patch；容纳两个各 16 KiB 的配置对象及 envelope |
 | long-config | 256 KiB | Rule create/patch、Outline 等含 20,000 字符文本与 32/16 KiB JSONB 的请求 |
-| draft | 4 MiB | `DraftPatchRequest.draft_content_temp`；现契约是 500,000 **字符**，最坏 JSON 转义约 6 bytes/UTF-16 code unit，故不能误设为 500 KiB/1 MiB |
+| draft | 4 MiB | 草稿最多 500,000 个 Unicode 码点。请求体另按序列化后的 UTF-8 字节数设限，过度转义仍可能超过 4 MiB |
 
 中间件顺序固定为 `request-context → auth → CSRF → dynamic body limit → JSON parse → zod → service`；因此超限请求不进入 service、UoW 或 DB。`/api/auth/*` 不经业务 auth/CSRF，单独使用 compact 档。Hono body-limit 的 `onError` 必须抛统一 `AppError("request.body_too_large", { params:{ max_bytes } })`，由全局 error handler 生成标准错误封套；不得直接返回纯文本，也不得落成 `system.unknown`。
 
@@ -292,7 +292,7 @@ JSON object 入站必须拒绝 `null`、array 顶层、循环结构（JSON 本�
 
 ### 2.2 409 冲突错误
 
-本节只约束 `ConflictErrorCode` 所列的 revision / git ref 乐观锁冲突；它们必须带服务端当前值。唯一约束、非法状态迁移、幂等冲突等其它 409 走普通错误封套，不带 `current`。
+本节只约束 `ConflictErrorCode` 所列的 revision / git ref 及草稿来源冲突；它们必须带服务端当前值。唯一约束、非法状态迁移、幂等冲突等其它 409 走普通错误封套，不带 `current`。
 
 ```json
 {
@@ -306,6 +306,8 @@ JSON object 入站必须拒绝 `null`、array 顶层、循环结构（JSON 本�
     "chapter_id": "018f...",
     "draft_revision": 4,
     "draft_content_temp": "服务端当前草稿",
+    "draft_base_chapter_revision": 7,
+    "draft_base_git_ref": "9fceb02",
     "draft_updated_at": "2026-05-26T00:00:01.000Z",
     "draft_session_id": "018f..."
   },
@@ -324,6 +326,7 @@ type ConflictErrorCode =
   | "rule.revision_conflict"
   | "chapter.revision_conflict"
   | "chapter.draft_revision_conflict"
+  | "chapter.draft_base_conflict" // 见 §7.5
   | "chapter.git_ref_conflict";
 
 interface ConflictErrorResponse<C extends ConflictErrorCode, TCurrent> {
@@ -339,11 +342,13 @@ interface ConflictErrorResponse<C extends ConflictErrorCode, TCurrent> {
 |---|---|---|
 | `outline.revision_conflict` | `OutlineNodeResource` | 前端冻结本地表单并展示当前节点；用户明确加载 current 后手工重做，不提供一键覆盖 / 自动 merge |
 | `rule.revision_conflict` | `RuleResource` | 前端冻结本地表单并展示当前细纲 / 约束 / hook；用户明确加载 current 后手工重做 |
-| `chapter.revision_conflict` | `ChapterResource`（不含 `content_markdown`） | 章节元数据或 publish/revert 基于旧主 revision |
-| `chapter.draft_revision_conflict` | `DraftConflictCurrent` | L2 草稿多 tab / 多设备冲突 |
-| `chapter.git_ref_conflict` | `GitRefConflictCurrent` | L3 publish 基于旧正文版本，需用户先对比最新 git_ref |
+| `chapter.revision_conflict` | `ChapterResource`（不含 `content_markdown`） | 草稿保存、审核决定、元数据或 publish/revert 基于旧主 revision |
+| `chapter.draft_revision_conflict` | `DraftConflictCurrent` | 请求所用草稿版本已变化 |
+| `chapter.draft_base_conflict` | `DraftConflictCurrent` | 请求版本都匹配，但已有草稿的来源未知或不同 |
+| `chapter.git_ref_conflict` | `GitRefConflictCurrent` | PATCH 或 publish 基于旧正文引用，需先对比最新 git_ref |
 
-章节冲突参数固定为：revision / draft 冲突携 `chapter_id`、`expected_revision`、`actual_revision`；git ref 冲突携 `chapter_id`、`expected_git_ref`、`actual_git_ref`。
+章节及草稿版本冲突携 `chapter_id`、`expected_revision`、`actual_revision`。引用冲突携 `chapter_id`、`expected_git_ref`、`actual_git_ref`。
+草稿来源冲突使用 §7.5 的 `chapter_id` 与 `reason`，不复用版本号差异参数。
 
 Outline / Rule 的 `current` 只提供重新建立编辑基线所需的权威资源，不授权客户端把旧 payload 换成 current revision 自动重放。
 M1 前端必须保留本次本地快照供查看/复制，同时禁用旧 revision 保存；用户明确加载 current 并手工重做后才产生新的 PATCH。
@@ -351,6 +356,8 @@ M1 前端必须保留本次本地快照供查看/复制，同时禁用旧 revisi
 
 ```typescript
 interface DraftConflictCurrent {
+  draft_base_chapter_revision: number | null;
+  draft_base_git_ref: string | null;
   chapter_id: UUIDv7;
   draft_revision: number;
   draft_content_temp: string | null;
@@ -366,7 +373,7 @@ interface GitRefConflictCurrent {
 }
 ```
 
-`current` 不得包含完整 provider prompt、cookie、CSRF token、provider key。`chapter.draft_revision_conflict.current.draft_content_temp` 允许包含正文草稿，因为这是用户明确编辑的同一章节冲突处理所必需；其他冲突默认不返回完整正文。
+`current` 不得包含完整 provider prompt、cookie、CSRF token、provider key。`DraftConflictCurrent` 允许包含正文草稿，因为这是用户明确编辑的同一章节冲突处理所必需；其他冲突默认不返回完整正文。
 
 core 以必带 `current` 的专用冲突错误承载本族错误；UoW 将 `{ error_code, params, current }` 冻结入 `failed_final`，首次响应与 replay 共用该快照且 replay 不重查数据库。冲突码若缺 `current`，边界必须 fail closed 为 `system.unknown` 500。
 
@@ -803,7 +810,9 @@ packages/shared/src/api/
 
 ## 6. M1 API 范围与清单
 
-M1 API 只服务“单用户单项目最小闭环”：登录态 → 默认 tenant → 创建项目 → Director 灵感对话 → 简化大纲 / 规则 → 创建章节 → Writer 生成 → Reviewer textual → 用户保存版本。GraphBuilder pending、Stylist、导入、图谱可视化、完整结构化审核、支付与管理后台不进入 M1 API。
+本节描述已交付或已定义的基础链路，从登录和项目创建到灵感对话、大纲、章节写作、文本审核及作者决定。当前接口不含五类材料迁入、GraphBuilder、Stylist、图谱可视化、完整结构化审核、支付或管理后台。
+
+**M1 产品增量与接口分开验收。** [验收范围 §4.5](../../implementation-plan.md)已纳入 #350–#355。§10.1 仅为委托和手写的契约候选。历史恢复、Markdown 迁入、批量确认既有定稿、完整阅读和故障自助恢复仍需确认各自接口、状态、数据与错误语义。不得把既有定稿确认伪装成平台审核通过，或据此开放新写章节跳过审核。
 
 M1 认证由**后端自管 session**（方案甲，见 §1.3a）：dev-only 登录写 `sessions` 表 + 下发 cookie，后端校验 session 推导 `TenantContext`。本项目不自研注册、邮箱验证、密码 hash；M1 不跑 NextAuth 运行时（`sessions` 表保持 NextAuth 兼容，真 OAuth 留 Phase 2）。
 
@@ -836,7 +845,7 @@ M1 认证由**后端自管 session**（方案甲，见 §1.3a）：dev-only 登�
 | Chapters | `POST` | `/api/v1/projects/{project_id}/chapters` | 创建章节 |
 | Chapters | `GET` | `/api/v1/chapters/{chapter_id}` | 章节元数据 + 当前正文引用 |
 | Draft | `GET` | `/api/v1/chapters/{chapter_id}/draft` | 读取完整 L2 草稿；跨设备 / 刷新恢复入口 |
-| Draft | `PATCH` | `/api/v1/chapters/{chapter_id}/draft` | L2 草稿保存，draft_revision 乐观锁 |
+| Draft | `PATCH` | `/api/v1/chapters/{chapter_id}/draft` | L2 草稿保存，三项版本与已有来源校验（#329） |
 | Draft | `POST` | `/api/v1/chapters/{chapter_id}/draft/discard` | 显式、幂等地丢弃当前 L2 草稿 |
 | Writer | `POST` | `/api/v1/chapters/{chapter_id}/generate` | 触发 Writer 流式生成 |
 | Reviewer | `POST` | `/api/v1/chapters/{chapter_id}/review` | 受控 wake/replay 已存在的 auto-review request；M1 浏览器不手动触发 |
@@ -1530,16 +1539,20 @@ subtree delete 可在显式命令上增加非默认 mode；restore、模板批�
 
 #### GET `/api/v1/chapters/{chapter_id}/draft`
 
+**草稿原始依据（#329）**。接口、仓储与前端使用下述字段、单次采用标记和冲突顺序。
+按[协调升级流程](../../cross-cutting/deployment-and-operations.md)先停写再切换。
+
 读取完整 L2 服务端草稿，供刷新、崩溃恢复和跨设备继续编辑。普通 `ChapterResource` 仍只暴露草稿摘要，避免列表或详情
-默认携带最多 500,000 字符正文；编辑器必须显式调用本端点，不能从 409 `current` 反向充当正常读取通道。
+默认携带最多 500,000 个 Unicode 码点的正文；编辑器必须显式调用本端点，不能从 409 `current` 反向充当正常读取通道。
 
 **Response `200`**：`DraftResource`，并设置 `Cache-Control: no-store`。active chapter 无论当前状态是否可编辑都允许读取，
 避免工作流并发变化后让用户草稿不可见；写入/丢弃仍按各自状态门禁执行。没有 L2 草稿时返回 200，
-`draft_content_temp / draft_session_id / draft_updated_at` 全为 `null`，`has_unpublished_draft=false`。
+`draft_content_temp / draft_session_id / draft_updated_at` 和两项原始依据全为 `null`，`has_unpublished_draft=false`。
+有稿时 `draft_base_chapter_revision / draft_base_git_ref` 表示保存时的章节版本，区别于当前章节的 `revision / git_ref`。
+有稿且两项都为空表示历史来源未知，正整数版本配空引用是已知来源。组合约束见[数据模型](../data/data-model.md)。
 
-`draft_updated_at` 只供“最后修改于”展示和排障，不是跨 tab / 跨设备的覆盖顺序。编辑器恢复必须同时使用
-`ChapterResource.revision + git_ref + DraftResource.draft_revision` 与 L1 基线做版本围栏比较；禁止用客户端或服务端时间戳做
-last-write-wins。
+`draft_updated_at` 只用于展示和排障。恢复时先核对 Chapter 与 Draft 中同一章的草稿版本和有稿标志。
+读取结果相互矛盾时先重读。快照一致后独立检查 L2 来源与 L1 三项基线，冲突交作者处理，禁止按时间戳覆盖。
 
 **Errors**：`chapter.not_found`。跨 tenant、项目已软删或章节已软删统一按不存在处理。
 
@@ -1553,6 +1566,8 @@ last-write-wins。
 
 ```json
 {
+  "chapter_revision": 7,
+  "base_git_ref": "9fceb02",
   "draft_content_temp": "这一章的临时正文……",
   "draft_revision": 4,
   "draft_session_id": "018f0000-0000-7000-8000-000000000401",
@@ -1560,8 +1575,10 @@ last-write-wins。
 }
 ```
 
-`client_updated_at` 是客户端 UI / 同设备排障弱信号，不参与 service 的 revision 校验、跨设备顺序或覆盖选择；服务端不得因
-它晚于 `draft_updated_at` 就接受 stale `draft_revision`。
+`chapter_revision`、`base_git_ref`（必传，可为 null）、`draft_revision` 是作者所见的当前三项版本。
+缺项、非法组合或把来源响应字段当作输入均返回 `400 request.validation_failed`。服务端不代填，`client_updated_at` 只作排障。
+普通与强制保存省略 `adopt_current_base`。仅在作者比较后明确选定正文时，一次 PATCH 可额外携带 `adopt_current_base: true`，
+仍须匹配刚展示的三项版本。这只允许采用新依据，不允许跳过状态、权限或并发检查。若再次竞争必须重新确认，不自动重试。
 
 **Response `200`**：`DraftPatchResponse`
 
@@ -1570,6 +1587,8 @@ last-write-wins。
   "data": {
     "chapter_id": "018f...",
     "draft_revision": 5,
+    "draft_base_chapter_revision": 7,
+    "draft_base_git_ref": "9fceb02",
     "draft_updated_at": "2026-05-26T00:00:01.000Z",
     "sync_status": "saved_to_l2"
   },
@@ -1580,11 +1599,26 @@ last-write-wins。
 }
 ```
 
-**Errors**：`chapter.not_found`、`chapter.draft_revision_conflict`、`chapter.edit_not_allowed`。
+**错误顺序**。可见性不符为 `404 chapter.not_found`，锁内状态非法为 `422 chapter.edit_not_allowed`。
+PATCH 随后依次比较以下条件，第一项失败即返回对应 409，保留全部原始事实。
 
-> L2 草稿保存**不触发内容安全扫描**（不调 `ContentSafetyService`）：草稿是编辑过程中的临时态、约 5 秒一次高频写入，实时扫描既有性能开销、又会打断作者输入。违禁内容由 L3 正文 commit 前置 hook 兜底：Writer 自动 commit 走 generate 流内扫描，用户 publish / revert 在主动 `[保存版本]` / 回退时扫描（见 `../../cross-cutting/content-safety.md` §L3 与"应用时机"）；故本草稿端点错误面**不含** `content_safety.blocked`。`draft_content_temp` 上限（500,000 字符）与 `draft_revision` 乐观锁仍在本端点校验。
+| 检查 | 错误码 | 对照 |
+|---|---|---|
+| 草稿版本 | `chapter.draft_revision_conflict` | 保持 #205 的旧保存与发布清理同时竞争时的错误优先级 |
+| 章节主版本 | `chapter.revision_conflict` | 仅审核通过，引用相同，主版本已变 |
+| 当前 Git 引用 | `chapter.git_ref_conflict` | 仅引用不同，包括 null 变化 |
+| 已有 L2 来源 | `chapter.draft_base_conflict` | 请求三项均匹配，草稿来源仍未知或过期，且没有本次明确采用 |
 
-**409 current**：必须返回当前 `draft_revision`、`draft_content_temp`、`draft_updated_at`、`draft_session_id`。
+来源冲突的 `params` 为 `{chapter_id, reason: "unknown" | "changed"}`，不虚构不相等的草稿版本。
+无稿可正常首存。成功时服务端从锁内章节取两项依据，仅推进草稿版本。
+
+> L2 草稿保存**不触发内容安全扫描**（不调 `ContentSafetyService`）：草稿是编辑过程中的临时态、约 5 秒一次高频写入，实时扫描既有性能开销、又会打断作者输入。违禁内容由 L3 正文 commit 前置 hook 兜底：Writer 自动 commit 走 generate 流内扫描，用户 publish / revert 在主动 `[保存版本]` / 回退时扫描（见 `../../cross-cutting/content-safety.md` §L3 与"应用时机"）；故本草稿端点错误面**不含** `content_safety.blocked`。本端点仍校验 `draft_content_temp` 上限（500,000 个 Unicode 码点）、三项版本和已有草稿来源。
+
+**409 current** 按 §2.2a 分型。草稿冲突快照包含原始依据，主版本与引用冲突不附草稿正文。
+草稿读取、保存、丢弃和发布入口统一设置 `Cache-Control: no-store`，覆盖失败响应和幂等重放。
+冲突后须重读 Chapter 和 Draft。发布和丢弃返回草稿冲突快照前（含同键重放），须与 GET 一样确认调用方仍可见章节和项目。
+失去访问权限时返回 `404 chapter.not_found`，不改变已冻结的结果。可见时按原样重放，包括升级前冻结的旧幂等错误快照。
+缺来源时仅用于解释历史结果，禁止补填来源或授权写入。
 
 #### POST `/api/v1/chapters/{chapter_id}/draft/discard`
 
@@ -1606,7 +1640,7 @@ last-write-wins。
 
 `draft_session_id` 不由客户端提交：它是服务端当前草稿的审计来源，不是授权或第二把锁；并发权威仍是单调
 `draft_revision`。revision 匹配且存在草稿时，单条 UPDATE 清空 `draft_content_temp` / `draft_session_id` /
-`draft_updated_at`、推进 `draft_revision`，不修改章节主 `revision / status / git_ref`。revision 匹配但本来就无草稿时，
+`draft_updated_at` 和两项原始依据，推进 `draft_revision`，不修改章节主 `revision / status / git_ref`。revision 匹配但本来就无草稿时，
 返回成功 no-op，不推进 revision、不写事件。
 
 **Response `200`**：`DraftDiscardResponse`。首次真实清理 `discarded=true`；匹配 revision 的无草稿 no-op 为
@@ -1618,8 +1652,8 @@ stale revision 即使当前已无草稿也返回 409 + `DraftConflictCurrent`，
 **Side effects**：真实清理与 `chapter.draft_discarded`、幂等成功快照同一 PostgreSQL 事务提交；EventStore 失败时清理
 一并回滚。无草稿 no-op 不写事件。丢弃不做内容安全扫描，因为内容不会进入已发布正文线。
 
-**L1 顺序**：前端只有收到首次成功或 same-key success replay，并确认响应 `has_unpublished_draft=false` 后才删除对应
-localStorage；409、422、5xx 或未知结果一律保留 L1 并先对账。
+**L1 清理**。仅在首次或同键成功重放后，重读核实返回的草稿版本、无稿及空基线，才可删除本人仍匹配的工作副本。
+独立发布备份保留。409、422、5xx 或结果未知时保留本地内容并先对账。
 
 #### POST `/api/v1/chapters/{chapter_id}/generate`
 
@@ -1778,6 +1812,10 @@ ReviewerService 时执行同一校验。合法 settled request 的 same-key 调�
 
 **Errors**：`chapter.not_found`、`chapter.revision_conflict`、`chapter.invalid_transition`、`review.report_not_found`、`review.report_stale`。随机、跨 tenant / project / chapter 或已软删 report 统一 `review.report_not_found`(404)；可见但不是当前最新报告，或其 `reviewed_git_ref` 已不等于当前正文时返回 `review.report_stale`(409) 并由客户端 refetch，不把未知报告降级为最新报告。
 
+**M1.C.07 D1–D3**。审核决定只针对当前正式正文。服务端允许存在未发布工作稿，原样保留正文、会话、时间、草稿版本和原始依据。
+主版本推进后即使 SHA 不变，后续继续保存旧稿也要重新确认依据。前端的同章独占、正文读取与保留草稿确认见
+[审核页面契约](../../frontend/m1-frontend-contract.md)，不把浏览器锁标识或草稿正文加入决定请求。
+
 **Side effects**：同一 PostgreSQL 事务内更新章节 `status / revision`，追加 `review.user_decided` 与 `chapter.status_changed`；仅 `decision='APPROVED'` 时再追加 `chapter.approved`。`chapter.status_changed` / `chapter.approved` 的 `cause_event_id` 指向同次 `review.user_decided`，完整 payload 见 `../data/eventstore-spec.md §4.1 / §4.4`。`REVISING / BLOCKED` 不写 `chapter.approved`，任一步失败则状态、事件与幂等成功终态整体回滚。
 
 #### POST `/api/v1/chapters/{chapter_id}/publish`
@@ -1804,10 +1842,16 @@ snapshot 到 `review.auto_requested`；false 时两字段必须省略。如果�
 
 **Response `201`**：`ChapterVersionResource`。
 
-**Errors**：`chapter.not_found`、`chapter.revision_conflict`、`chapter.draft_revision_conflict`、`chapter.git_ref_conflict`、`chapter.invalid_transition`（仅 `submit_for_review=true` 且当前状态不可迁 `REVIEWING` 时）、`chapter.edit_not_allowed`（关闭重审的写入会改变在审版本）、`rule.not_found`、`rule.revision_conflict`、`review.intent_requires_review`、`content_safety.blocked`、`gitea.unavailable`。
+**发布前与最终事务（#329）**。publish 既有冲突顺序保持章节 revision → Git 引用 → 草稿 revision，然后校验持久来源。
+在 Git 写入前及最终事务都要检查。三项相符但已有来源未知或变化时返回 `409 chapter.draft_base_conflict`。
+publish 不接受采用标记，冲突时回编辑器显式处理。无 L2 时沿用现有无稿拒绝。
 
-**Side effects**：Gitea commit；更新 `chapters.git_ref`、`revision`；清空 `draft_content_temp / draft_session_id / draft_updated_at` 并推进 `draft_revision`；追加 `chapter.published` 事件。true 时同一最终事务再迁 REVIEWING 并追加 cause-linked
-`review.auto_requested`；request 写入失败则版本最终事务与幂等成功一起回滚，不能只留“待审核”状态。
+**Errors**：`chapter.not_found`、`chapter.revision_conflict`、`chapter.draft_revision_conflict`、`chapter.git_ref_conflict`、`chapter.draft_base_conflict`、`chapter.invalid_transition`（仅 `submit_for_review=true` 且当前状态不可迁 `REVIEWING` 时）、`chapter.edit_not_allowed`（关闭重审的写入会改变在审版本）、`rule.not_found`、`rule.revision_conflict`、`review.intent_requires_review`、`content_safety.blocked`、`gitea.unavailable`。
+
+**发布结果**。新增版本时更新 `git_ref`、推进章节 revision 并追加 `chapter.published`。已登记的同正文复用原版本。
+两条路径都原子清空 L2 正文、会话、时间和两项依据并推进草稿版本。送审时在同一最终事务迁入 REVIEWING，
+追加关联的 `review.auto_requested`。复用版本送审以 `chapter.review_resubmitted` 为原因，不新增 Git 提交、版本行或发布事件。
+请求事件写入失败时版本最终事务与幂等成功一起回滚。
 
 #### GET `/api/v1/chapters/{chapter_id}/versions`
 
@@ -1852,14 +1896,13 @@ snapshot 到 `review.auto_requested`；false 时两字段必须省略。如果�
 
 **Errors**：`chapter.not_found`、`chapter.revision_conflict`、`chapter.invalid_transition`（仅 `submit_for_review=true` 且当前状态不可迁 `REVIEWING` 时）、`chapter.edit_not_allowed`（关闭重审的写入会改变在审版本）、`rule.not_found`、`rule.revision_conflict`、`review.intent_requires_review`、`content_safety.revert_blocked`（目标历史版本含黑名单命中，L3 拦截、commit 前拒，#99）、`gitea.version_not_found`、`gitea.unavailable`。冲突族只暴露 `chapter.revision_conflict`（不外露 `draft_revision_conflict` / `git_ref_conflict`——revert 仅主行单锁、不碰草稿）。
 
-**Side effects**：Gitea commit；更新 `chapters.git_ref`、`revision`；追加 `chapter.reverted` 事件；`submit_for_review` 为 true 时
-同一最终事务进入 `REVIEWING` 并追加冻结 Rule/intent snapshot 的 `review.auto_requested`。false 同样受最新报告 Rule basis
-检查；revert 始终完整保留 L2。
+**回退结果**。正文变化时新建前向提交，更新 `git_ref`、推进章节 revision 并追加 `chapter.reverted`。
+已登记同正文可复用，零新增提交、版本行及回退事件。true 时以新版本事件或同版重审事实为原因进入审核，false 仍须符合 Rule 策略。
+回退不修改任何 L2 字段，包括原始依据。按实际主版本和 Git 引用判断后续冲突。
 
-**M1 UI 消费约束**：版本 list/read/diff 对任意可读章节开放，但前端 revert 按钮只在 USER_REVIEW / APPROVED 显示；这只是
-M1 产品入口收敛，不改变服务端资源/状态校验。确认弹窗的 `submit_for_review` 默认 true，用户明确关闭才发送 false。一次点击
-冻结 `chapter.revert:<uuidv7>` 与完整 request；HTTP 未知结果只 same-key replay，未对账前不得发第二次 revert。成功后客户端
-invalidate/refetch chapter/versions/diff/draft；服务端继续完整保留 L2，新的主 revision/git ref 会让旧 L1 基线进入前端围栏冲突。
+**M1 UI**。版本读对任意可读章节开放。回退仅限 USER_REVIEW / APPROVED 且持有同章写入资格，默认重审。
+一次点击冻结 `chapter.revert:<uuidv7>` 与完整请求。结果未知仅同键重放。成功后刷新章节、版本列表、草稿与审核状态，
+按实际 SHA 选择正文与差异，不主动失效不可变内容。
 `content_safety.revert_blocked` 与任何失败都不得改变当前版本或草稿。
 
 ---
@@ -2265,6 +2308,9 @@ type AutoReviewSummary =
 type AutoReviewSource = 'writer_generated' | 'author_publish' | 'chapter_revert';
 
 interface DraftPatchRequest {
+  chapter_revision: number;
+  base_git_ref: string | null;
+  adopt_current_base?: true;
   draft_content_temp: string;
   draft_revision: number;
   draft_session_id: UUIDv7;
@@ -2272,6 +2318,8 @@ interface DraftPatchRequest {
 }
 
 interface DraftPatchResponse {
+  draft_base_chapter_revision: number;
+  draft_base_git_ref: string | null;
   chapter_id: UUIDv7;
   draft_revision: number;
   draft_updated_at: ISODate;
@@ -2279,6 +2327,8 @@ interface DraftPatchResponse {
 }
 
 interface DraftResource {
+  draft_base_chapter_revision: number | null;
+  draft_base_git_ref: string | null;
   chapter_id: UUIDv7;
   draft_content_temp: string | null;
   draft_revision: number;
@@ -2299,7 +2349,8 @@ interface DraftDiscardResponse {
 }
 
 // DraftResource 必须 refine：has_unpublished_draft === (draft_content_temp !== null)；无草稿时
-// content/session/updated_at 三者全部为 null。空字符串是合法、明确存在的草稿，不能用 truthiness 判无草稿。
+// content/session/updated_at 与两项依据全部为 null。空串是有稿。有稿时会话和时间必须存在。
+// DraftResource 与 DraftConflictCurrent 都核对 §7.5 的来源组合。新响应必须显式提供两项依据。
 
 interface ChapterGenerateRequest {
   chapter_revision: number;
@@ -2462,6 +2513,7 @@ interface ChapterRevertRequest {
 | `chapter.number_conflict` | 409 | 同项目章节号冲突 |
 | `chapter.revision_conflict` | 409 | 章节主 revision 不一致 |
 | `chapter.draft_revision_conflict` | 409 | L2 草稿 revision 不一致 |
+| `chapter.draft_base_conflict` | 409 | 已有草稿来源未知或已变化，须由作者处理 |
 | `chapter.git_ref_conflict` | 409 | publish 的 base_git_ref 不是当前 git_ref |
 | `chapter.invalid_transition` | 409 | 章节状态机非法跳转 |
 | `chapter.streaming_locked` | 423 | Writer 正在流式生成，同章拒绝重复生成 |
@@ -2509,6 +2561,92 @@ M1 API 相关任务完成时必须满足：
 - `publish` / `revert` 不使用 git reset，必须通过新 commit 表达版本变化。
 - 后端结构化日志覆盖 request start / completed / failed，且不包含正文全文、完整 prompt、cookie、CSRF token、provider key。
 - 前端 fetch wrapper 自动生成 / 传递 `trace_id`，并保留 `request_id` / `trace_id` 供错误 toast 展示“错误编号”。
+
+### 10.1 Director 组织起草与作者手写的契约候选
+
+[产品方向](../../frontend/director-and-author.md)已确认。以下是对 §7.1–7.5、§8.3–8.4、§9 的待确认增量。尚未开放新协议。
+用明确的委托动作区分讨论、写候选稿、采用和送审。作者的一次起草委托足以让 Director 组织内部任务，不要求逐步确认。
+
+#### 无输入启动
+
+- 登录后在允许新建时从空作品列表点“帮我写第一章”即授权创建新作品、空白章和发起本轮起草。已有作品从确定的项目和目标章开始。
+  新书名缺省为“未命名作品”，重复时提供递增序号。创建参数沿用现有模板与引导默认值，不能把自动填入的题材当成作者确认的创作要求。项目创建重放复用冻结的书名，
+  只有明确 `project.title_conflict` 时才可换名重试。新章缺省为“第一章”。有同章安排时精确匹配其卷，否则按 §7.5 用默认卷。
+- 复用项目与章节创建命令，各步冻结独立操作身份和请求。发消息前核实已返回的项目和章节，不预造大纲、Rule、灵感消息或阶段事件。
+  同一委托连点只执行一次。网络未知先用原键核对。部分完成则回到已建作品从未完成步骤继续，不靠名字认领其他作品或重复创建。
+  “我自己写”只走必要的创建与恢复，不进入模型路径。
+  自动创建只保留本次启动的操作标识、缺省参数、已确认的资源引用和进度，按登录代次与本人分区。重载后先核实权限并对账，
+  不从书名反查身份。失去记录时回到可见作品，不能再自动新建一本。
+- 起草只授权产出候选，不打开 `auto_advance`，不修改已确认结构、工作稿或正式版本，不触发审核决定。三种引导档位都可直接委托。
+
+#### 主会话管理委托
+
+沿用唯一主会话、同步 POST 与历史 GET。请求可带 `workspace`，省略时完全沿用 §7.3 灵感协议和请求哈希。提供时限普通项目
+`INSPIRATION / OUTLINE`。支持先写再问，不以推进项目阶段为前提。快捷操作使用按钮表达的自然语言作为 `content`，无需作者键入。
+使用已有 `client_message_id`、幂等键、同步响应和聊天文本上限。项目、权限和身份仍由服务端核实。
+
+| workspace.kind | 意图与目标 | 可选的 assistant_message.proposal |
+|---|---|---|
+| `outline` | 编辑用 `node_id + revision`，新建用 `parent_id`，根为 null | `{kind: "outline", title, body}`，单个条目 |
+| `chapter_plan` | `chapter_number + volume_id`，默认卷用 null。修改带 `rule_id + revision`。可选 `outline_id + outline_revision` | `{kind: "chapter_plan", plot?, narration?, ending?}`，至少一项 |
+| `chapter` | `chapter_id + chapter_revision + base_git_ref + draft_revision`。动作 `action` 为 `auto / discuss / draft / continue / rewrite`。范围 `scope` 为 `book / chapter / selection` | 讨论可以仅回复文字。委托写作返回 `{kind: "writing", writing_id}`，指向本次任务 |
+
+- `draft` 输出完整一章，`continue` 只输出续文，`rewrite` 按本章或选段范围改写。快捷操作直接携带明确动作。
+  自由对话使用 `auto`，由 Director 理解意图，明确的本章起草请求可在本轮内派发候选任务。`discuss` 只读。目标不明先请作者点选。不得从历史消息、引文、书稿或模型返回的标识中推导授权。
+  只问问题不产生写作任务。每次委托最多一个 Writer 子任务。只读旁路不参与调度。
+- 范围缺省为本书。按任务读取同项目大纲、安排、相关角色与前文、当前可用工作稿或正式稿、相关报告，以实际可读材料为准。
+  当前章优先使用经核实的最新工作稿，空串仍是稿。作者本地有更新先同步或选择使用哪一版，冲突、来源未知或超限不能悄悄改用旧版。
+  `chapter` 仅取本章及对应安排。`selection` 仅提供作者问题与选段，不带其余正文、安排或历史。
+  仅该范围带 `selection: {start, end}`，指向已核实正文的 Unicode 码点左闭右开区间。必须非空、未越界，无法映射则保留原文并要求重选。
+  正文由服务端按引用读取，聊天 `content` 只载作者问题，沿用 4,000 上限。历史仅保留版本与范围，不额外复制正文。
+- 采用 `director_planning` 任务，复用 §7.3 的主会话租约、计量、配对、重放与恢复。先核实归属、可见性、去重和版本，冻结阶段、目标、实际依据和对应版本。
+  声明新安排但已有同章记录用 `rule.chapter_conflict`。身份和版本错误沿用对应资源的 not_found、revision_conflict、git_ref_conflict。
+  锚点取得后阶段或所依据资源发生变化，沿用 `409 director.turn_superseded`，保留已存问题，不派发旧任务。成功重放返回原结果。
+- POST 和 GET 的 user 行可带 `workspace`，director 行可带 `proposal`，旧行省略新增字段。历史 GET 用可选 `include_workspace=true` 显式请求扩展，
+  默认仍兼容严格旧客户端。只返回经校验的作者可见解释和类型匹配的候选，额外命令、无效结构或越界输出记内部 `llm.schema_validation_failed`，
+  重试耗尽沿用 `503 llm.gateway_circuit_tripped`。回复、计划和正文分别做安全检查。裸模型结构不得直出。
+
+#### Writer 候选和恢复
+
+1. Director 归纳需求。无已有安排且作者要求代拟时，起草所需的临时方向、开篇情节、人物及写法一次形成。任务内使用这份候选安排，
+   不写正式设定。Writer 仅执行该任务。主回复与唯一写作请求同一事务提交，随后释放主会话的回合锁。任务进度附着于原回复，不向对话尾部乱插消息。
+2. 新增只读 `GET /api/v1/projects/{project_id}/director/writings/{writing_id}`，按登录用户、租户、项目与未删除目标章校验。不可见统一
+   `404 director.writing_not_found`。使用 `Cache-Control: no-store`。响应含 `writing_id, chapter_id, action, status, basis`，
+   `basis` 给出实际使用的材料及其版本。状态为 `queued / running / outcome_unknown / ready / failed / superseded`。仅 ready 返回
+   `text` 及可选的 `outline, chapter_plan`，失败给出可转译的原因，不把长正文放入消息列表。正文遵守编辑器 500,000 码点上限。
+3. 受管任务以稳定的 `writer_task_id` 认领、续租和恢复。使用 `writer_proposal`，沿用 Writer 的上下文、网关、计量和内容检查，
+   不走 §7.5 会自动写版本并触发审核的 `/generate`。外呼前登记本次尝试，物理调用逐次计量。租约过期只允许接手核对。
+   无法证明外呼结果时进入 `outcome_unknown`，只读对账，不盲目重发。确认未执行或已有可核对结果后，才按原身份继续或恢复。写回前复核执行权、作品可写性与依据。
+   依据变化则标记 superseded。已完成后又修改的候选只供对照。任务不能重写或清理作者稿件。
+4. 重连先按原消息身份与写作引用读取，不重新派发。明确终态失败后再发起的新委托用新键。“换一版”同理。主消息成功只表示已安排，
+   Writer 结果 ready 才能表示已经写好。无论在哪一步失败，均能继续手写。
+5. 采纳走已有编辑器，复核当前身份、章、原始依据、编辑代次、范围与选区。整章先对比，续写只插入新增部分，选段改写只替换选中原文。
+   导入前校验合并后的整章码点和请求字节上限。超限可读、可另存，不截断。导入为工作稿后可撤销和继续编辑。保存本章安排、首版送审与最终通过分别由作者确认。任何重放均不能再次应用。审核后由 Director 解释结果。
+
+#### 手改与采纳共用的数据路径
+
+- 保留 §7.4 的完整对象替换语义。新大纲的元数据默认留空，修改时省略。节点类型、父级与顺序取自操作位置，建议不能更改。
+  情节映射到 `detailed_outline`，叙述要求与结尾分别映射到 `writing_constraints.author_note` 和 `hook_design.ending` 字符串。
+  新建未填项省略。修改时以该 revision 的完整快照为基础，仅替换明确编辑的文字，显式清空仅删该键，其余顶层字段省略。
+- 兼容历史 `ending_hook` 单一文本，按原键修改。历史视角、语气等独立设置按原义显示，枚举用作者能读懂的词，禁止当成作者备注重建。遇到同名非文本、多个同义来源或无损往返无法证明时，保留原对象，提示哪项无法直接修改。
+  其他安全字段仍可单独保存。未触及的历史数据、作者意图及其顺序原样保留，复用现有深层对象安全处理与完整大小校验。
+  `author_intents` 仍由意图编辑器维护。版本冲突先保留手改再重读，禁止自动覆盖或把未选择的字段置空。
+
+#### 允许作者从空白起稿
+
+- 使用 §7.5 现有创建章节命令，`rule_id` 可省略。除原有可编辑状态外，仅对 `BACKLOG` 且 `draft_substate=null`、
+  `git_ref=null` 且无正式历史的章节开放草稿 PATCH 和 discard。服务端在同一章节锁内核实，保留 #329 冲突优先级与显式采用约束。
+  已知章节 revision 配 null 引用是合法依据，依据未知仍拒绝。空串是稿，打开空白时不主动 PATCH。
+- 旧 `/generate` 同章保护双向生效。Writer 从 BACKLOG 开始前，在状态迁移锁内检查无服务端工作稿，已有稿含空串拒绝直接生成正式版本，
+  沿用 `409 chapter.invalid_transition`。先进入生成则后到的手稿写入沿用 `422 chapter.edit_not_allowed`，保留本地稿。
+  本机另有未同步稿时先阻止本机生成。其他设备不可见的本地稿一旦发现依据变化必须提供取回途径。
+- 仅作者首次 publish 可由上述无正式版的 BACKLOG 进入 REVIEWING。要求非空白已同步草稿、`submit_for_review=true`、
+  本章 `review_rule_id + review_rule_revision`。空白正文沿用 `400 request.validation_failed`，未选择送审沿用
+  `422 review.intent_requires_review`。安排可以手写，Writer 的细纲必填条件不用于工作稿保存。
+  不放开 revert、审核决定或普通状态更新命令。既有状态上的版本保存规则保持不变。
+- 在外部写入前及最终事务分别核实来源、三项版本、状态与本章安排。沿用内容安全、幂等、失败恢复与关联事件。
+  首版来源为作者，版本登记、当前稿清理、状态推进与 `review.auto_requested` 只在同一最终事务成功后生效。
+  失败、断线或其他写者抢先提交均不可误清新稿，禁止补造 Writer 任务和审核结论。
 
 ## 关联文档
 

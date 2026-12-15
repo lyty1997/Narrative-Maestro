@@ -133,7 +133,7 @@ renumber 的每个 sibling 制造虚假用户动作。
 保持轻量，而每份 Reviewer 输入仍可在 current Rule 改变后确定恢复。
 
 **L2 discard 事件边界（#175）**：service 锁定 active chapter 并校验可编辑状态与 expected `draft_revision`；真实清理把
-三列草稿状态归一为 NULL、推进 `draft_revision` 并追加一条 `chapter.draft_discarded`，三者与幂等成功快照原子提交。
+草稿正文、会话、时间与原始基线归一为 NULL、推进 `draft_revision` 并追加一条 `chapter.draft_discarded`，三者与幂等成功快照原子提交。
 revision 匹配但本来就没有草稿时返回成功 no-op，不推进 revision、不写事件；stale revision 即使当前已无草稿也必须 409，
 不得猜测是本次命令造成的结果。
 
@@ -539,12 +539,13 @@ async function replayEvents(entityRef: EntityRef, ts: ISODate) {
       - processing → 返回 request.idempotency_in_progress
       - 同 key 不同 request_hash → 返回 request.idempotency_conflict
       - failed_retryable + 同 request_hash → 允许继续重试
-   b. 读 draft_content_temp 作正文；预校验三锁（不符即 commit 前拒，无孤儿）；content_hash = sha256(正文)
+   b. 读 draft_content_temp 作正文；预校验三锁及 L2 来源（不符即 commit 前拒，无孤儿）；content_hash = sha256(正文)
    c. getFile(本章节 filePath) 比对当前文件内容
       - 命中 content_hash → 复用该**文件 last_commit_sha**（不新 commit；非 repo 分支 HEAD）
       - 否则 → 首发走 POST /contents（不带 sha 创建）/ 更新走 PUT /contents（带 blob sha）→ 新 commit SHA（P6 真 Gitea 校准：PUT 无 sha → 422「[SHA]: Required」）
    d. PG 同事务（业务表 + chapter_versions + event_store + idempotency_keys 原子）：
-      - UPDATE chapters SET git_ref=新SHA, revision++, draft_revision++, draft_content_temp=null
+      - 再核对三锁与原始基线。新增版本时推进 git_ref、revision，两种发布都清空草稿及基线并推进 draft_revision
+      - 已登记同正文跳过下行版本登记，重送时追加 chapter.review_resubmitted 与关联的 review.auto_requested
       - INSERT chapter_versions + event_store (kind='chapter.published', payload={ git_ref, idempotency_key, commit_message, content_hash, change_size })
       - UPDATE idempotency_keys SET status=succeeded, response_status=201, response_body={...}, resource_type='chapter_version', resource_id=...
    e. 失败 → DomainError(final 并发冲突)→failed_final / 抛错(崩溃·5xx)→failed_retryable
@@ -569,38 +570,42 @@ async function replayEvents(entityRef: EntityRef, ts: ISODate) {
 
 | 层 | 保护 |
 |---|---|
-| **L1 localStorage**（增强） | 编辑器 onChange 节流 5s + 同步状态变化触发；最近成功 checkpoint 前最多 5s 内存窗口；保留所有未同步草稿 + **同步失败永久保留**；已 commit 到 git 的草稿 7 天后自动清理（每次进入项目工作台时扫描 `nm:drafts:*`）；同步失败的草稿永久保留直到用户手动丢弃；**用户主动导出的 .md 文件不在缓存范围**（用户文件系统） |
-| L2 服务端 draft_content_temp | 跨设备 + 多 tab 共享 |
-| L3 git commit | 正式版本 |
+M1.C.07 D2、D5 的[工作稿与备份规则](../../frontend/editor-and-author-mode.md)适用于每个已授权分区。
+L1 在本机保存可恢复副本，L2 是服务端一份工作稿，L3 是 Git 正式版本。正文和本地恢复数据均不进入 EventStore。
 
-L1 缓存数据结构：
+本地记录按 `nm:drafts:v2:{tenant_id}:{user_id}:{project_id}:{chapter_id}` 分区。以下是供 #208 评审的存储格式，
+采用同一键下两个独立位置，可用一次 `setItem` 完成发布时的替换，避免先删工作稿再写备份。
 
 ```typescript
-interface LocalDraft {
-  schema_version: 1;
+interface LocalDraftV2 {
+  schema_version: 2;
+  tenant_id: string;
+  user_id: string;
+  project_id: string;
   chapter_id: string;
-  content: string;
-  chapter_revision: number; // 本地编辑起点的章节主 revision
-  base_git_ref: string | null; // 本地编辑起点的已发布正文 ref
-  draft_revision: number; // 本地正文所基于的服务端 L2 revision
-  last_local_save_at: number;
-  last_synced_at?: number;
-  sync_status: 'pending_save' | 'synced_to_l2' | 'committed_to_git' | 'sync_failed';
-  attempts: number;
+  working: LocalCopy<'pending_save' | 'sync_failed' | 'synced_to_l2'> | null;
+  backup: (LocalCopy<'committed_to_git'> & { last_synced_at: number }) | null;
 }
 
-// localStorage key: 'nm:drafts:{project_id}:{chapter_id}'
-// 清理规则（每次进入项目工作台时扫描）：
-//   - sync_status === 'committed_to_git' && (now - last_synced_at) > 7 days → 删除
-//   - sync_status === 'sync_failed' → 永久保留（直到用户手动丢弃或同步成功）
-//   - 其他状态 → 保留
+interface LocalCopy<S> {
+  generation: string; // 每次替换生成新值，重建同一键也不复用
+  auth_epoch: string; // 登录代次标识，不存令牌
+  draft_session_id: string;
+  content: string;
+  chapter_revision: number;
+  base_git_ref: string | null;
+  draft_revision: number;
+  last_local_save_at: number;
+  last_synced_at?: number;
+  sync_status: S;
+  attempts: number;
+}
 ```
 
-L1 启动恢复以 `(chapter_revision, base_git_ref, draft_revision)` 对比当前 Chapter + Draft 形成的服务端围栏；时间字段只服务
-UI、排障与上述 GC，不参与内容新旧裁决。围栏完全一致的 `pending_save / sync_failed` 可恢复为本地未同步正文；围栏或同 revision
-正文不一致时必须进入显式冲突流程。`committed_to_git` 不自动恢复为未发布正文；publish 成功/refetch 后只更新为该状态并保留
-7 天，显式 discard 成功/replay 才立即删除。损坏或未知 `schema_version` 的原始值不得被自动覆盖，完整行为以
-`../../frontend/editor-and-author-mode.md` 的启动矩阵为准。
+键和值的身份必须一致。工作稿记录所依据的版本，发布备份记录本次确认后的版本，备份的 `last_synced_at` 必填，
+固定为首次确认发布的时间。丢弃只动匹配的 working，7 天清理只动匹配的 backup，均保留另一位置。
+仅当两处都空且原记录仍匹配时可移除整个键。旧无账号键、损坏数据、未知结构保持原样，不能猜归属或覆盖。
+写失败不得把新值标记为已备份。跨登录和敏感内存清理见[前端契约](../../frontend/m1-frontend-contract.md)。
 
 ### 8.5 Reconciler（后台兜底，零用户感知）
 

@@ -1,0 +1,94 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：统一大纲与章节安排的普通输入、可选字段和操作反馈。
+ */
+
+.forms {
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+
+.forms > [hidden],
+.forms section[hidden] {
+  display: none;
+}
+
+.forms header p {
+  margin: 0.45rem 0 0;
+  line-height: 1.6;
+}
+
+.forms details {
+  min-width: 0;
+  color: #456153;
+  font-size: 0.93rem;
+}
+
+.forms summary {
+  width: fit-content;
+  cursor: pointer;
+  padding: 0.55rem 0;
+  font-weight: 600;
+}
+
+.forms summary:focus-visible,
+.forms a:focus-visible {
+  outline: 3px solid #568467;
+  outline-offset: 2px;
+}
+
+.forms fieldset details > div {
+  display: grid;
+  min-width: 0;
+  padding: 0.85rem;
+  gap: 0.55rem;
+  border-radius: 0.75rem;
+  background: #f4f7f1;
+}
+
+.forms fieldset > textarea {
+  min-height: 7rem;
+  line-height: 1.65;
+}
+
+.forms fieldset details textarea {
+  font-family: monospace;
+}
+
+.forms section[tabindex="-1"] {
+  scroll-margin-top: 0.9rem;
+}
+
+.forms .primary,
+.forms fieldset:not(:disabled) ~ button[type="submit"]:enabled {
+  color: white;
+  background: #245e43;
+  border-color: #245e43;
+  font-weight: 650;
+}
+
+.forms .primary:hover:not(:disabled),
+.forms button[type="submit"]:enabled:hover {
+  background: #17472e;
+  color: white;
+}
+
+.success {
+  margin: 0.6rem 0;
+  padding: 0.8rem;
+  border-radius: 0.65rem;
+  background: #eef5ee;
+  color: #234934;
+}
+
+.success p {
+  margin: 0 0 0.6rem;
+  line-height: 1.55;
+}
+
+.success a {
+  color: #204c38;
+  font-weight: 700;
+  text-underline-offset: 0.23rem;
+}

@@ -12,6 +12,7 @@
 import type { ChapterStatus, DraftSubstate } from "@narrative-maestro/shared";
 
 import type { ChapterId, Page, PageQuery, ProjectId, TenantId, VolumeId } from "../context.ts";
+import type { SaveDraftCommand } from "../domain/commands.ts";
 import type { ChapterRecord } from "../domain/records.ts";
 
 export type ChapterRecordPage = Page<ChapterRecord>;
@@ -38,17 +39,18 @@ export interface ChapterStatusTransition {
   expectedRevision: number;
 }
 
-// L2 草稿保存（draft_revision 乐观锁）
-export interface DraftSaveInput {
+// 服务与仓储必须沿用同次作者意图和同一组预期值。
+export type DraftSaveInput = SaveDraftCommand;
+export interface DraftDiscardInput {
   chapterId: ChapterId;
-  draftContentTemp: string;
   expectedDraftRevision: number;
-  draftSessionId: string;
 }
 export interface DraftSaveResult {
   chapterId: ChapterId;
   draftRevision: number;
   draftUpdatedAt: Date;
+  draftBaseChapterRevision: number;
+  draftBaseGitRef: string | null;
 }
 
 // publish：在同一条 UPDATE 内原子校验三把锁 + 清草稿（§6.3）；service 从 PublishChapterCommand 映射各 expected*。
@@ -112,9 +114,10 @@ export interface ChapterRepository {
   updateChapterStatus(input: ChapterStatusTransition): Promise<ChapterRecord | null>;
   // 用户审核决策的线性化点：无 revision 条件锁住 active 行，service 在锁内按固定优先级校验 revision / status / report。
   lockChapterForReviewDecision(chapterId: ChapterId): Promise<ChapterRecord | null>;
-  // L2 草稿状态门禁线性化点：无 revision 条件锁 active 行，service 在锁内检查可编辑状态后再保存。
-  lockChapterForDraftSave(chapterId: ChapterId): Promise<ChapterRecord | null>;
+  // L2 草稿状态门禁线性化点：无 revision 条件锁 active 行，service 在锁内检查可编辑状态后再保存或丢弃。
+  lockChapterForDraftWrite(chapterId: ChapterId): Promise<ChapterRecord | null>;
   saveDraft(input: DraftSaveInput): Promise<DraftSaveResult>;
+  discardDraftIfCurrent(input: DraftDiscardInput): Promise<ChapterRecord | null>;
   publishGitRef(input: ChapterPublishInput): Promise<ChapterRecord | null>;
   // 无变化发布收口（#74）：三锁原子匹配才清草稿 + 推 draft_revision；任一失配返 null。
   clearPublishedDraftIfCurrent(input: ClearPublishedDraftIfCurrentInput): Promise<ChapterRecord | null>;

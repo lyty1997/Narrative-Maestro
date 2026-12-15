@@ -1,0 +1,125 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：在窄栏与短屏内换行排列编辑操作、未发布提示和对比内容。
+ */
+
+.entry,
+.pane,
+.main {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1rem;
+  color: #193b2c;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.entry h2,
+.pane h2 {
+  font-size: 1.22rem;
+  margin: 0;
+  line-height: 1.4;
+}
+.pane h2 {
+  scroll-margin-top: 0.75rem;
+}
+.pane summary {
+  width: fit-content;
+  cursor: pointer;
+  font-weight: 600;
+  padding-block: 0.35rem;
+}
+.pane h2:focus {
+  outline-offset: 0.3rem;
+}
+.entry p,
+.pane p {
+  margin: 0;
+}
+.hint {
+  font-size: 0.875rem;
+  color: #496454;
+}
+.draft {
+  padding: 0.85rem 1rem;
+  background: #fff6d7;
+  border: 1px solid #e0c576;
+  color: #5b4615;
+  border-radius: 0.75rem;
+  display: grid;
+  gap: 0.7rem;
+  min-width: 0;
+}
+.draft span {
+  font-size: 0.88rem;
+}
+.actions {
+  display: flex;
+  gap: 0.65rem;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.actions button,
+.main > button {
+  justify-self: start;
+  min-height: 2.75rem;
+  border: 1px solid #86a693;
+  color: #20533d;
+  background: white;
+  border-radius: 0.6rem;
+  padding: 0.5rem 1rem;
+  cursor: pointer;
+  font: inherit;
+  font-weight: 600;
+  line-height: 1.35;
+}
+.actions .primary {
+  color: white;
+  background: #17613e;
+  border-color: #17613e;
+}
+.actions button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.actions button:focus-visible,
+.main > button:focus-visible {
+  outline: 3px solid #1c6a50;
+  outline-offset: 2px;
+}
+.workspace {
+  min-width: 0;
+  display: grid;
+  align-items: start;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1rem;
+}
+.pane {
+  container-type: inline-size;
+}
+@container (max-width:32rem) {
+  .main {
+    gap: 0.5rem;
+  }
+  .actions {
+    gap: 0.4rem;
+  }
+  .actions button {
+    padding-inline: 0.45rem;
+  }
+  .draft {
+    gap: 0.35rem;
+    padding: 0.6rem;
+  }
+}
+@media (max-width: 540px) {
+  .pane {
+    gap: 0.5rem;
+  }
+}
+@container (min-width:54rem) {
+  .workspace[data-sidebar="true"] {
+    grid-template-columns: minmax(0, 1fr) minmax(18rem, 33%);
+  }
+}

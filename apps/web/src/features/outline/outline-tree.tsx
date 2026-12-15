@@ -23,7 +23,7 @@ interface ProjectedNode {
 
 const MAX_VISUAL_INDENT = 8;
 
-function projectNodes(nodes: readonly OutlineTreeNodeResource[]): readonly ProjectedNode[] {
+export function projectOutlineNodes(nodes: readonly OutlineTreeNodeResource[]): readonly ProjectedNode[] {
   const projected: ProjectedNode[] = [];
   const pending: ProjectedNode[] = [];
   const pushGroup = (group: readonly OutlineTreeNodeResource[], level: number): void => {
@@ -45,7 +45,7 @@ function projectNodes(nodes: readonly OutlineTreeNodeResource[]): readonly Proje
 export function OutlineTree({ nodes, renderNode }: OutlineTreeProps): React.ReactElement {
   return (
     <ul>
-      {projectNodes(nodes).map(({ node, level, position, setSize }) => (
+      {projectOutlineNodes(nodes).map(({ node, level, position, setSize }) => (
         // 深树以平面 DOM 表达层级，避免嵌套 DOM/组件随深度耗尽栈；真实层级和同级位置由 ARIA 保留。
         // 限制视觉缩进，避免极深节点被挤出窄视口。
         <li

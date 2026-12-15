@@ -36,6 +36,15 @@
   font: inherit;
 }
 
+.preview {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: auto;
+  max-block-size: 7rem;
+  line-height: 1.55;
+  color: #47634f;
+}
+
 .ruleOptions {
   display: grid;
   min-width: 0;

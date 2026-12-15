@@ -170,7 +170,8 @@ M1 新增错误码必须同时更新：`backend/api/m1-api-contract.md §9`、sh
 | 错误码 | HTTP | 触发场景 |
 |---|---|---|
 | `chapter.not_found` | 404 | 访问不存在的章节 |
-| `chapter.draft_revision_conflict` | 409 | 多 tab 编辑 draft_revision 不一致（W+ §8.8） |
+| `chapter.draft_revision_conflict` | 409 | 所见草稿版本已变化 |
+| `chapter.draft_base_conflict` | 409 | 来源未知或已变化。保留草稿，提示对比后明确选择。见[接口契约](../backend/api/m1-api-contract.md) |
 | `outline.has_children` | 409 | M1 叶子删除命中仍有 active 子节点；提示先自底向上删除，不提供级联兜底 |
 | `chapter.streaming_locked` | 423 | DRAFTING.streaming Valkey 短租约被另一端持有 |
 | `review.auto_request_not_found` | 404 | 自动审核 durable request 不存在、跨作用域、损坏或与受控 wake 不匹配；合法终态 same-key 仍 replay |

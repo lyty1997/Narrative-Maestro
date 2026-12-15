@@ -193,6 +193,16 @@
   }
 }
 
+.preview {
+  display: block;
+  margin-top: 0.2rem;
+  font-size: 0.9rem;
+  color: #4b6656;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
 .filters {
   display: flex;
   flex-wrap: wrap;
@@ -216,6 +226,9 @@
 }
 .list ul {
   display: grid;
+  max-height: min(42dvh, 29rem);
+  overflow-y: auto;
+  scroll-padding-block: 0.4rem;
   list-style: none;
   gap: 0.5rem;
   margin: 0;
@@ -227,10 +240,18 @@
   gap: 0.2rem;
 }
 .list li button {
+  min-width: 0;
   text-align: left;
   overflow-wrap: anywhere;
 }
 .list li button[aria-pressed="true"] {
   border-color: #39765f;
   background: #edf7f1;
+}
+
+/* 刷新中撤下写表单，保留同等阅读空间，避免短暂收起把手机视口推回页首。 */
+.refreshing {
+  min-height: 23rem;
+  padding: 1rem;
+  color: #47614f;
 }

@@ -55,7 +55,7 @@ function ChapterRuleSelector({
   const selectedVisible = selectedId === null || rule?.id.toLowerCase() === selectedId;
   return (
     <fieldset className={styles["ruleOptions"]}>
-      <legend>本章规则（可选）</legend>
+      <legend>本章安排（可选）</legend>
       <label className={styles["choice"]} htmlFor={`${id}-none`}>
         <input
           id={`${id}-none`}
@@ -112,6 +112,7 @@ function ChapterRuleSelector({
           使用本章规则{rule.detailed_outline.trim() === "" ? "（细纲为空）" : ""}
         </label>
       )}
+      {rule?.detailed_outline.trim() ? <p className={styles["preview"]}>{rule.detailed_outline}</p> : null}
       {selectedVisible ? null : <p role="alert">所选规则已不可用，请重新选择。</p>}
       {selectionError === null ? null : <p role="alert">{selectionError}</p>}
     </fieldset>
@@ -224,7 +225,7 @@ export function ChapterCreateFormView({
           />
         )}
       </fieldset>
-      <p>未选择规则或细纲为空时仍可创建，生成前需补充规则和细纲。</p>
+      <p>“规则”就是这章打算写什么。可以先建章，生成正文前再到「创作规则」补充。</p>
       {shownMessage === null ? null : (
         <div role="alert" className={styles["failure"]}>
           <span>{shownMessage}</span>

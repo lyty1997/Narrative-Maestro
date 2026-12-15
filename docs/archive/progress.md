@@ -6837,3 +6837,348 @@ Chrome 使用临时受控页面、模拟 API 与测试编辑槽，在 1440×900 
 另用临时夹具联调独立运行的 Next 生产构建、Chrome、Hono 真实登录与 CSRF、规则和章节服务及隔离 PostgreSQL。在等待 CSRF 时软删除测试项目，规则 GET 返回 404，章节 POST 和落库行数均为 0。恢复测试项目后在同页触发可见性刷新，列表与原章号规则均返回 200。手动创建一次返回 201，仅写入一行，详情页 ID 与数据库记录一致。最初两次进程内启动 Next 均在加载配置时退出，改用 Web 目录的独立进程后通过。测试进程及监听已关闭，临时夹具已移出工作区。只读复核本次 5 次数据库运行，临时库、专属角色及相关连接残留均为 0。
 
 本地 `VITEST_MAX_WORKERS=5 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过，137 个文件共 2,270 项通过，按配置跳过 1 项真实模型调用。沙箱下两项 Next 代理测试监听回环端口报 EPERM，正常本机权限下该文件 7 项全过。Web 生产构建通过。另跑章节、Writer 和 Reviewer 的 7 个 PostgreSQL 套件，通过 272 项，主进程跳过 2 个由父用例另启进程调用的入口。未调用外部 Gitea 或真实模型，未提交、推送或运行远端 CI。
+
+### 2026-12-13 | #201 L2 草稿三列一致性
+
+基线 `6b32b13` 的真实 PostgreSQL 缺少草稿检查约束，只有更新时间的记录可以写入。核对 #200 两条发布清理及 save 后，按 [PostgreSQL 的空值计数函数](https://www.postgresql.org/docs/16/functions-comparison.html)及 [Drizzle 表级检查](https://orm.drizzle.team/docs/indexes-constraints)落地 0022。迁移在事务内持表锁，只清理无正文记录的残留会话和时间。正文存在但缺来源时，具名约束 `chapters_draft_consistency` 拒绝升级，前面的清理也回滚。down 仅撤销约束，不伪造历史元数据。
+
+两轮审查核对写入方、事务、目录、Drizzle 声明和最终行。基线两项失败，新增 `tests/db-integration/draft-schema.test.ts` 六项通过。六种部分 NULL 均报 23514，三种历史残留归一，空串和非空正文、草稿版本原样保留，三种损坏升级均完整回滚。临时表 up/down/up 和 `pnpm test:migrations` 通过。首次全量数据库测试误继承 6 个 worker，其他套件的审核协调器同时扫描共享数据，候选保留断言失败。定向用例通过，Vitest 实测及处理见 DB-11。取消该变量后 `pnpm test:db` 串行通过 556 项，3 个条件入口跳过。7 次隔离运行的临时库、角色和连接残留均为零。
+
+修正测试中的类型和 lint 问题后，`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过 2,270 项，1 项真实模型调用跳过。未操作业务库。#203/#204 应以三列同时为空或同时有值为前提，空串保留。远端结果按提交归档到子任务。
+
+### 2026-12-13 | #202 共享草稿读取和丢弃契约
+
+按 API §1.5.1、§7.5、§8.4，在 `packages/shared/src/api/chapters.ts` 使用 [Zod 严格对象和判别联合](https://zod.dev/api)区分完整草稿与规范空状态。空字符串是草稿，读取保留原文。丢弃请求只含版本；成功与 no-op 均须明确确认无草稿。沿用共享 UUID 格式、日期、版本和 PostgreSQL 文本约束。既有 PATCH、409 current、错误码及幂等操作集合不变。
+
+两轮审查覆盖根导出、必填、多余字段、int4 上下界及 16 种标记和数据组合。临时放宽无草稿分支的会话，只有会话的反例变红；恢复文件核对哈希后 shared 和冲突映射 187 项通过。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过 2,282 项，跳过 1 项真实模型调用。#203/#204 负责真实读写，#209 按权威资源处理恢复。
+
+### 2026-12-13 | #203 可见章节的只读草稿快照
+
+按 API §7.5 / §8.4、[RFC 9111](https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2.2.5) 和 [Hono Context](https://hono.dev/docs/api/context)，GET /chapters/{chapter_id}/draft 返回严格校验的 DraftResource 及 `Cache-Control: no-store`。复用章节和项目可见性检查，所有可见状态可读。普通详情仅有摘要。#210 可据此区分无草稿和真实空字符串。
+
+两轮审查覆盖非法三列、普通详情、隐藏资源、错误响应及只读性。入口补齐前的两项反例变绿。真实认证及 PostgreSQL 验证七种状态、50 万字符、跨租户和软删，读取前后 xmin、事件数和幂等行数不变。mapper、API 和 shared 定向 142 项、数据库 6 套件 207 项通过，临时库、角色、连接无残留。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过 2,286 项，跳过 1 项真实模型调用。
+
+### 2026-12-13 | #204 草稿显式丢弃与幂等重放
+
+按仓储 §6.3/7.2/8.2c、API §7.5 和事件 §4.1，复用 [PostgreSQL 行锁](https://www.postgresql.org/docs/16/explicit-locking.html#LOCKING-ROWS)、[读已提交隔离行为](https://www.postgresql.org/docs/16/transaction-iso.html#XACT-READ-COMMITTED) 与 [Drizzle 事务](https://orm.drizzle.team/docs/transactions)。`chapter-draft.ts` 对保存和丢弃共用行锁，锁内看状态再看版本。三种清理共用原子更新列。POST /draft/discard 实际清理时只记录锁内会话和版本，匹配空态只冻成功回执，旧版本即使当前为空也返回带 current 的 409。#212 只在确认成功后清对应 L1。
+
+两轮审查覆盖从真实登录、保存、读取、丢弃到新保存后重放，及同键换参数、越权、软删、状态迁移和事务回滚。入口从两项 404 变绿。临时把门禁改读加锁前状态，保存和丢弃均错误成功，两个迁移反例变红；恢复并核对哈希。事件或快照 SQL 后注入故障保留原行，无成功记录，原键可重试。相同版本 CAS 零行则冻结 500。定向 API 144 项、数据库 19 项通过。全量 `pnpm test:db -- --reporter=verbose` 566 项通过，3 个条件入口跳过，4 次运行的隔离库、角色和连接零残留。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 2,288 项通过，1 项真实模型调用跳过。跨命令时序交 #205。
+
+### 2026-12-13 | #205 保存与三条草稿清理路径的并发验收
+
+在 `tests/helpers/chapter-draft-race.ts` 用两条 PostgreSQL 连接运行真实命令。持锁者通过 [pg_blocking_pids](https://www.postgresql.org/docs/16/functions-info.html) 确认目标 SQL 正在等待自己，[vi.waitUntil](https://vitest.dev/api/vi.html#vi-waituntil) 只等条件成立。两轮审查后独立准备基线，排除先前清理错误掩盖竞争和后续 UPDATE 也阻塞的假阳性。最终版在 chapter-service 和 chapter-publish-e2e 跑三轮，36/36 通过，覆盖真实 PG 与真实 Gitea。
+
+初始主版本 2、草稿 4。保存胜出时三类清理均冻结 409，正文、会话、时间与草稿版本 5 完整保留，PG 版本和事件不增加。清理胜出时三列归空、草稿版本 5，迟到保存 409。丢弃只写丢弃事件，普通发布主版本 3 且登记新 SHA，无变化发布复用原版本。重放均维持终态。按发布规范 D9 / §3.5，普通发布可能先推进 Gitea 再在 PG 最终写入败给保存，实测剩余提交未登记为权威版本，仍需对账。
+
+消融删除清理版本条件触发两个发布反例与 #204 独立 CAS 失败，漏推进使三种清理先提交用例失败，移除共享行锁使六种顺序全部失败。每次核对恢复哈希。未改生产代码。#179 集成回归 `pnpm test:migrations`、定向 shared/API 144 项通过。`pnpm test:db -- --reporter=verbose` 覆盖 33 文件，578 通过、3 个条件入口跳过。13 组隔离库、角色和连接均已回收。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过 2,288 项，跳过 1 项真实模型调用。
+
+### 2026-12-13 | #206 统一发布与回退的重审判定
+
+按编辑器、前端 §10.6 与自动审核 §3–5，在 `apps/web/src/features/chapters/review-submission-policy.ts` 复用 [Zod 解析](https://zod.dev/basics)和 [TypeScript 判别联合](https://www.typescriptlang.org/docs/handbook/2/narrowing.html#discriminated-unions)。对齐后端 requireReviewedCurrentRule。仅规则 ID、版本及持久化意图 ID 序列一致时允许免审，发布默认关、回退默认开。缺少当前规则禁用确认。展示排序、时间和编辑器建议不改变判定。确认时须重新读取后再校验，不接受旧身份或伪造选择。#213、#216、#188 接入同一模块。
+
+两轮审查检查了字段组合、冻结身份、陈旧选择、展示无关性及 Web 源码归属。本次尚无其他消费者。删掉版本比较有 8 项失败，绕过最新判定有 28 项失败，恢复后 `pnpm test tests/web/review-submission-policy.test.ts` 全部 54 项通过。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过 2,342 项，1 项真实模型调用跳过。Web 生产构建通过。
+
+### 2026-12-13 | #240 冻结 Writer 新生成动作与请求
+
+对照前端 §9 和 API §7.5，复用 #239 详情校验、#227 精确同章同卷规则与 #101 幂等键。[MDN 的浅冻结说明](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Object/freeze)与 [TanStack Query 的缓存默认行为](https://tanstack.com/query/latest/docs/framework/react/guides/important-defaults)用于核查点击时重新读依据及逐层冻结。仅首次、修改后重生成、暂停后完整重生成可创建新身份。流中、审核、终态、未知、非交互、缺失或错位规则均不能发起。操作只保留路径、标量请求正文和独立 key、trace。出站前须核验签发对象，防止替换同键正文。
+
+两轮审查补充跨路由、旧视图、来源突变与无关时间变化。单独删除规则版本复核、放宽签发检查为浅冻结时各有 1 项失败。恢复后 `pnpm test tests/web/writer-action.test.ts tests/web/chapter-detail.test.ts tests/web/idempotency.test.ts` 通过 102 项，其中新动作测试 20 项。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过 2,362 项，1 项真实模型调用跳过。Web 生产构建通过。网络和实际渲染分属 #241、#244。
+
+### 2026-12-13 | #241 隔离 Writer 流身份与接收生命周期
+
+核对 [AbortController](https://developer.mozilla.org/en-US/docs/Web/API/AbortController/abort)、[releaseLock](https://developer.mozilla.org/en-US/docs/Web/API/ReadableStreamDefaultReader/releaseLock) 与前端 §9、API §3.2、§4、§7.5。仅接受 #240 的原请求，经 openSse、parseSse、reduceWriterStream 交付过程、终态或对账输入。单次 HTTP 锁定 request_id，同键跨握手锁定 task 和 trace，done 必须同章。停止只终止本地接收，换代和卸载隔离旧响应。已缓冲迟到帧由 reducer 拒绝，收到终态后不无限等对端关流。
+
+两轮审查发现单请求换号初版误收终态，修复并验证合法跨请求换号。移除任务绑定时 2 项失败，移除换代检查时 1 项失败。恢复后核验流锁、取消、监听器最终集合、请求次数、无缓存写入。接收专项 24 项，连同 API client、解析器、归约器及动作共 137 项通过。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过 2,386 项，1 项真实模型调用跳过。Web 生产构建通过。真实 mock SSE/API 由 #168 集成验收。
+
+### 2026-12-13 | #242 按原操作身份有界对账 Writer 未知结果
+
+按前端 §6、§9 和 API §7.5，核对 [TanStack Query 取消语义](https://tanstack.com/query/latest/docs/framework/react/guides/query-cancellation)、[单调时间](https://developer.mozilla.org/en-US/docs/Web/API/Performance/now)与 [Vitest 假时钟](https://vitest.dev/api/vi#vi-advancetimersbytimeasync)。复用 #239 同代详情证明和 #173 已提交查询校验。每轮先 GET 元数据，仍在生成只读，其余状态才把同键、同 trace、同正文交 #241。第 300 秒进入稳定未知状态并清理资源，继续沿原操作。硬刷新无身份，只读至权威状态改变。
+
+持续生成完整窗口 23 次 GET、零 POST。专项 19 项覆盖串行间隔、超时、迟到、重放和权限轮换。首审修复同一操作跨实例重复对账。二审单独改变生成中判定或跳过上一窗口 POST 退出等待各捕获 1 个失败，恢复并复查哈希。定向回归 133 项通过。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过 2405 项，1 项真实模型调用跳过。Web 生产构建通过。
+
+### 2026-12-13 | #243 从权威章节确认 Writer 终态
+
+核对 [TanStack Query 前缀与精确失效](https://tanstack.com/query/latest/docs/framework/react/guides/query-invalidation)、[并行结果核验](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Promise/allSettled)、前端 §9、API §7.5 与自动审核 §5–7。成功与重放先核验身份，再失效两种章节模式、项目列表和精确版本列表。只取权威正文，同版要求 Git 与审核来源一致，低版有界重读，高版接受已完成的审核及后续演进。失败只刷新元数据与列表，保留旧正文。
+
+两轮审查复现 8→7 旧版本写入、元数据先返回后摘要滞后、同版两种模式的 Git 矛盾及列表失败吞掉元数据读取。修复在详情提交和结算层。原 #239 与 #242 两处测试时间线改为单调版本，保留原断言并补四种倒退组合。初次生成三次状态迁移与后端一致。专项 44 项通过，删除同版 Git 或来源核对各有 1 项失败，还原后核对哈希。定向回归 189 项通过。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过 2449 项，1 项真实模型调用跳过。Web 生产构建通过。
+
+### 2026-12-13 | #244 章节页接入 Writer 生成面板
+
+沿用 #240–#243 的入口、读流、对账和版本核对。参考 [React 的 Effect 清理约定](https://react.dev/reference/react/useEffect) 和 [Playwright 可操作性检查](https://playwright.dev/docs/actionability)，验证握手前禁停、跨章卸载、停止仅关本地、短重放及正式正文读取。首次模拟 423 时旧 BACKLOG 会重开生成，改为先重读章节和可用规则。已收到成功终态但正文不可读时，5 分钟内 23 次读取，继续对账不重发生成。把思考字段接到预览的反例引发两项 DOM 泄露断言失败，恢复后通过。Chrome 配合生产包和受控流检查 1440×900、390×844 两种视口的入口、预览、已保存正文和停止，未见横向溢出，4 条流全部关闭。定向回归 214 项通过。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过 2476 项，1 项真实模型调用跳过。Web 生产构建通过。
+
+### 2026-12-13 | #244 修复 CI 开发进程探针错过退出事件
+
+[首次 dev CI](https://github.com/lyty1997/Narrative-Maestro/actions/runs/49112271033/job/151074562344) 仅 suspend_worker_kill 失败。Web 替身看到组信号后才监听子进程退出，先退出时漏收事件，导致清理等待超时。依据 [Node 子进程状态](https://nodejs.org/api/child_process.html#subprocesssignalcode) 与 [事件分发顺序](https://nodejs.org/api/events.html#asynchronous-vs-synchronous)，改为启动时监听，收到关闭信号才等待清理完成。新增固定子进程先退出的黑盒反例，旧替身重现缺少 WEB_CLEANED。保留 2.5 秒强退阈值并检查服务信号、清理标记和进程组回收。未改动开发服务。两种时序各跑 3 次通过，完整开发进程套件 36 项通过。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 2477 项通过，1 项真实模型调用跳过。Web 生产构建通过。
+
+### 2026-12-13 | #248 自动审核状态的只读投影
+
+用现有 [Zod 判别联合](https://zod.dev/api#discriminated-unions) 解析章节和审核摘要，按 [TypeScript 穷尽分支](https://www.typescriptlang.org/docs/handbook/2/narrowing.html#exhaustiveness-checking) 输出三种来源及各阶段所需字段。错误参数与返回对象独立冻结，所有状态关闭人工审核入口。早期 Issue 未列出已有的 `legacy_unresolved`，依据前端 §10.6、API §8.4 和 AutoReview §7.3 保留无请求、无任务的独立历史状态。测试覆盖字段缺失、额外字段、未知枚举、外层状态和路由归属。去掉路由校验后，跨项目、跨章节两项错误通过了投影，测试均转红，恢复后通过。定向回归 236 项通过。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过 2535 项，1 项真实模型调用跳过。Web 生产构建通过。
+
+### 2026-12-13 | #249 自动审核限时观察与状态交接
+
+参考 [Page Visibility](https://developer.mozilla.org/en-US/docs/Web/API/Page_Visibility_API)、[浏览器时钟](https://developer.mozilla.org/en-US/docs/Web/API/Performance/now) 与 TanStack [焦点刷新](https://tanstack.com/query/latest/docs/framework/react/guides/window-focus-refetching)、[网络模式](https://tanstack.com/query/latest/docs/framework/react/guides/network-mode)和 [QueryObserver](https://tanstack.com/query/latest/docs/reference/QueryObserver)，按已验证的章节与审核请求串行观察元数据。首次立即读取，随后等待 1、2、4、8、15 秒，再按 15 秒间隔读取。隐藏时释放定时器和在途读取，恢复时沿用绝对截止。五分钟后只允许手工单读。离开审核时在本次提交中失效两种详情和列表，不触发正文请求。
+
+两轮审查验证同请求读取被替换、断网单读、时钟回拨和恢复后清除旧错误。回拨 60 秒曾让实际 GET 从 23 降至 17，改为显式刷新并同时限制单调时间和墙钟时间。审核交接若使 Writer 在途正文失效，由 Writer 在原窗口内重新读取，未确认的写操作仍须拒绝失效证据。隔离 PostgreSQL 两组回归 91 项通过，2 个子进程入口按条件跳过。两个独立客户端 4 次真实元数据 GET，Git 与模型调用为零，事件和幂等记录数不变。定向回归 274 项通过。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过 2571 项，1 项真实模型调用跳过。Web 生产构建通过。
+
+### 2026-12-13 | #250 自动审核面板与章节状态交接
+
+按 [W3C 状态消息](https://www.w3.org/WAI/WCAG22/Understanding/status-messages.html)、MDN [inert](https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Global_attributes/inert) 与 [focus](https://developer.mozilla.org/en-US/docs/Web/API/HTMLElement/focus) 检查读屏标签与键盘操作。章节工作台用 #248 和 #249 显示审核阶段、来源、短编号与安全失败文案。历史记录只提示缺失依据，损坏的成功响应关闭操作。暂停后的刷新只读一次，同一请求可恢复按钮焦点，用户已移开时不抢回。离开审核即撤下面板，报告和用户决策由 #165 跟进。
+
+两轮审查修正交接导致同一 Git 版本正文消失、新版本提示错误和轮询期间页面跳动。Writer 只能显示本章同一提交的已校验正文，不恢复已失效的读取或写入权限。单独传入错误参数、移除版本核对均触发回归。Chrome 生产构建在 1440 与 390 像素宽度用可控响应、[时钟](https://playwright.dev/docs/clock)和可见性事件各验证十种页面，合计 20 次章节元数据 GET，零写入和幂等键。读取时操作锁定，面板位移由约 43 像素降至 0。
+
+#187 阶段联测使用隔离的 Hono、PostgreSQL、Valkey、Gitea 和模拟模型，运行桌面提前关第二页、窄屏双页等待与不延迟审核的单页场景。每轮仅一次生成，自动审核请求、关联报告各一，页面显示待作者审核和同一提交的已保存正文。定向回归 310 项通过。`VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify` 通过 2601 项，1 项真实模型调用跳过。Web 生产构建通过。
+
+### 2026-12-14 | #187 阶段复核 · Writer 请求、恢复与正文交接
+
+按 [Writer 生成与对账](../frontend/m1-frontend-contract.md) 和 [API 幂等契约](../backend/api/m1-api-contract.md) 复核 11 条意见。在 `4031729` 上加入反例，首批五套测试 134 项中 28 项失败、106 项通过。核对 [响应体读取](https://developer.mozilla.org/en-US/docs/Web/API/Response/text)、[流取消](https://developer.mozilla.org/en-US/docs/Web/API/ReadableStreamDefaultReader/cancel) 和 [浏览器时钟](https://developer.mozilla.org/en-US/docs/Web/API/Performance/now) 后，首次握手复用 30 秒写等待，实际出站前复核章节与规则。未发送时只恢复手动操作，已发送而结果未知时保留原请求。同键争锁消耗原窗口的一轮，墙钟或单调时钟任一到期就停止。已接纳的终态在旧读者关闭后交给原操作。
+
+按 [TanStack Query 取消语义](https://tanstack.com/query/latest/docs/framework/react/guides/query-cancellation) 和 [React 外部订阅](https://react.dev/reference/react/useSyncExternalStore) 核对缓存。生成派生的读取沿用本次 trace，离开未结算章节时撤销两种详情。限时读取回滚后只保留当前视图的恢复资格，旧快照不能授权写入。已知终态只重读，未知结果先读元数据。允许审核后继续发布并保留上一份报告，正文与元数据提交不符时重读两者。
+
+两轮审查补充旧窗口迟到拒绝、CSRF 等待期间基线变化、200 响应体中断、正文领先时旧按钮再次提交、503 后超时或退避耗尽时无法继续，以及移除活动查询时重复通知 React。最终七套测试逐文件比对，在隔离的 `4031729` 上 42 项失败、226 项通过，当前补丁 268 项全通过。扩大到 16 套定向回归，530 项通过。运行 `VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify`，2633 项通过、1 项真实模型调用跳过。`pnpm build` 通过。Chrome 1440 / 390 像素各验证五个场景，包括 15 秒缓存期内返回原章、断流后同键 423、元数据读取超时、聚焦读到新正文和服务暂不可用。重进时旧流关闭，读回后台生成状态，未重复生成。
+
+`pnpm test:db` 使用隔离 PostgreSQL，579 项通过、3 项条件跳过。另用本机 Hono、PostgreSQL、Valkey、Gitea、Chrome 与模拟模型分别验证首次响应丢失后重放和成功后元数据超时。两轮均实测生成版本 4、审核版本 5、作者以 `submit_for_review=false` 发布版本 6，旧报告保留，最终页面正文与新提交一致。每轮只有一次生成事件、一次自动审核请求和一份报告。重放链两次 POST 与三次派生 GET 共用 trace，独立读取换号。临时仓库、测试库、专属角色和连接已回收。
+
+### 2026-12-14 | 章节草稿并发、生成流与自动审核复核
+
+按[仓储与事务契约](../backend/data/repository-and-transaction-contract.md)和[章节页面契约](../frontend/m1-frontend-contract.md)核实 8 条意见。对照 [PostgreSQL 行锁](https://www.postgresql.org/docs/current/explicit-locking.html)，保存与丢弃共用的入口先对仍可见的项目加共享锁，再锁章节并检查可编辑状态。隔离 PostgreSQL 的两条回归在旧版分别覆盖、清空了草稿，修复后软删先取得锁时都返回 `chapter.not_found`，内容、会话、时间和草稿版本不变，无丢弃事件。另用三个独立事务控制审核状态迁移、丢弃与项目软删。通过 `pg_blocking_pids` 确认丢弃已等待章节锁，旧版允许软删先提交，修复后软删被丢弃事务阻塞，项目仍可见时才允许清理。运行 `pnpm test:db`，33 个文件中 581 项通过，3 项条件跳过。测试库和专属角色已回收。
+
+按 [TextDecoder 流式解码](https://encoding.spec.whatwg.org/#interface-textdecoder)区分尾行缺字节与非法编码。合法事件截断在字段、JSON 或中文字符内时先读元数据，必要时按原请求重放，完整坏帧仍报错。按 [TanStack Query 取消语义](https://tanstack.com/query/latest/docs/framework/react/guides/query-cancellation)核对交接时序。自动审核期间统一两种详情的聚焦和重连刷新，交接前回滚在途正文读取。暂停章节重进后只展示与 Git 引用相符的正式正文。元数据刷新挂起或失败时可停止本地接收，离开未结算的生成页面同步失效所属项目的章节列表。
+
+审核暂停后的手工刷新、跨截止补读，以及生成被拒绝后的章节与规则重读各有 30 秒上限。超时只取消当前持有的请求，保留重试入口，不重开审核窗口或重发生成。复核中补测了提示与操作一致性。四个前端测试文件逐一比对，在隔离的 `92d746d` 上 21 项失败、116 项通过，修复后 137 项全通过。扩展到 19 个文件，585 项全通过。`pnpm build` 通过。生产构建配合受控 HTTP 和 SSE 响应，用 Chrome 在 1440 和 390 像素宽度各验证 8 个场景，覆盖刷新、断流、停止接收、读取重试、审核交接和列表返回。没有遗留挂起连接。
+
+一次全量测试收到终止信号后，单独重跑 `VITEST_MAX_WORKERS=6 LLM_DEEPSEEK_SMOKE=0 pnpm verify`，正常退出。文档、NUL 字节、格式、类型和 lint 检查通过，2660 项测试通过，1 项真实模型测试跳过。
+
+### 2026-12-13（UTC−04:00） | M1.C.07 章节审核与编辑决议回写
+
+在 dev `221fec4` 核对 [#162](https://github.com/lyty1997/Narrative-Maestro/issues/162) 的原生子树和 [#329](https://github.com/lyty1997/Narrative-Maestro/issues/329)。
+产品方向 D1–D8 已确认。同步[审核页面](../frontend/m1-frontend-contract.md)、[编辑器](../frontend/editor-and-author-mode.md)、
+[草稿来源](../backend/data/data-model.md)与[停写升级](../cross-cutting/deployment-and-operations.md)。前端、接口和数据层共同区分
+“通过 A 并保留 B”与“发布换版后无改动重送”。仅状态推进也保留旧稿来源，继续编辑须本人确认。具体接口字段、冲突顺序及
+`chapter.draft_base_conflict` 是[编码前待确认的候选](../backend/api/m1-api-contract.md)。
+
+对照 [Web Locks](https://developer.mozilla.org/en-US/docs/Web/API/LockManager/request)、[本地存储并发边界](https://html.spec.whatwg.org/multipage/webstorage.html)
+与 [PostgreSQL 行锁](https://www.postgresql.org/docs/current/explicit-locking.html)，把同分区互斥和跨设备竞争分开验收。
+参考 [TipTap Markdown](https://tiptap.dev/docs/editor/markdown) 与 [jsdiff](https://github.com/kpdecker/jsdiff)，
+原始字节、富文本语义与草稿逐行差异分别验证。更新并回读 18 个开放 Issue，补 22 项待验收用例，未改变原生依赖或关闭状态。
+
+本地 Node 24.18.0。起初按 UTF-16 长度推断，25 万个单码点非 BMP 字符加一个汉字仍能通过草稿校验。
+核对锁定的 Zod 4.6.7 与共享 schema，按 Unicode 码点重测空串、中文、代理对及组合字符的 13 组读写输入，
+并验证 5 组逐行对比均可还原两端原文。现有草稿 PATCH 严格拒绝候选新增字段，不能当作 #329 已实现。
+`pnpm exec vitest run --no-cache --maxWorkers=3` 定向运行共享草稿、重审策略、章节详情、认证清理与会话、版本读接口，
+6 个文件 165 项通过。本次仅更新文档和 Issue。未执行数据库迁移、浏览器联测或新功能验收。
+
+### 2026-12-14 | #245 章节审核报告
+
+[报告投影](../../apps/web/src/features/reviewer/report.ts)复用共享章节校验，只展示同项目、同章、同正文的最新 textual 报告。
+旧版报告解释正文换版，历史基线缺失保留提示。首审核对后端按最新报告和 Git 引用判定的顺序。
+[定向测试](../../tests/web/reviewer-report.test.ts) 29 项通过，隔离移除版本检查、误用审核前后 revision 相等、忽略跨章分别使 4、6、2 项失败。
+二审确认三维顺序、严重级稳定排序、冻结依据与零请求，含相邻模块共 215 项通过，Web 构建通过。
+#246 仍须独立校验正式正文与独占权，#247 负责页面。
+
+### 2026-12-14 | #246 审核决定与同键确认
+
+[审核决定](../../apps/web/src/features/reviewer/decision.ts)须先取得同章资格，重读正式正文并核对草稿保全。
+三种结论均不预选。最终点击冻结章节版本、报告与决定。未知结果仅可显式沿原键确认，成功或已知冲突均重读。
+首审复现并修复锁在递交间隙未归还、读取取消回滚可恢复旧授权。观察仍可展示上次结果。
+二审复现并修复离页取消接手者、撤销更高版本的问题。[定向测试](../../tests/web/reviewer-decision.test.ts)
+105 项通过，分别移除报告 SHA、最新 ID、正文读取轮次检查使 1、1、2 项失败。
+相邻模块合计 676 项、真实审核事务与 Writer 联测 13 项通过。此处使用可控锁与草稿，#208 和 #247 接入实际页面。
+
+### 2026-12-14 | #208 本地工作稿、发布备份与章节锁
+
+[章节锁](../../apps/web/src/features/chapters/chapter-lock.ts)让同页命令借用编辑权，同账号同章跨页互斥。
+[本地存储](../../apps/web/src/features/editor/local-drafts.ts)分开校验工作稿与发布备份，重新登录先确认，存储失败保留原始证据。
+首审修复空稿旧回调、释放瞬间的借用写入和错误回执。二审修复持有期交接、取消、失效时钟与写后回读。
+[定向测试](../../tests/web/local-drafts.test.ts) 61 项，含认证和审核共 346 项通过。
+隔离 Chrome 145 两页 20 轮均只有一个持有者，配额不足原值不变，异常关页可接手。账号分区仅限制应用内访问。
+#209 处理版本裁决，#214 接工作台与认证切换，#162 验证完整链路。
+
+### 2026-12-14 | #329 L2 原始依据与显式采用
+
+[0023 迁移](../../packages/core/migrations/0023_chapter_draft_base.sql)保留旧草稿未知来源，拒绝未停写升级和有损降级。
+[保存](../../packages/core/src/services/chapter-draft.ts)与[发布](../../packages/core/src/services/chapter-publish.ts)核对请求和原稿依据，只有显式采用可认领，回退与审核保留原稿。
+真 PG 和 Gitea 的[并发对照](../../tests/helpers/chapter-draft-race.ts)复现旧实现会在回退后发布旧稿。
+分别移除保存来源、主版本或发布预检使 2、3、3 项失败。首审修复失去项目访问后仍可返回冲突稿及落版的问题。
+二审补齐提前拒绝的禁缓存响应，验证降级等待并发写入后拒绝丢失来源。
+[跨层样本](../../tests/helpers/draft-fixture.ts)供 #209 至 #216 复用，部署前仍须按 D8 停写并阻止旧进程重连。
+
+### 2026-12-14 | #215 版本历史与本地逐行对比
+
+[版本面板](../../apps/web/src/features/versions/version-panel.tsx)按章节加载，独立核对列表游标、不可变正文和有向差异。
+[本地对比](../../apps/web/src/features/versions/local-comparison.tsx)只接收两份原文，限制行数、编辑距离和计算时间，受限时仍可逐份查看。
+首审用真实追加和伪首页复现游标越界与前缀丢失，补齐追加校验和章节 UUID 规范化。隔离移除五项身份或续页校验均能复现失败。
+二审区分空白与同形字符，截断提示保留到选区、剪贴板、导出和回执。Chrome 145 在 1440 与 390 宽验证，工作稿不触发历史读取。
+隔离 Web、API、PG、Valkey 和 Gitea 以模拟生成的章节核对三个版本，正文和正反向差异与接口一致。#216 接回退，#214 接工作稿比较。
+
+### 2026-12-14 | #247 作者审核与正文交接
+
+[审核面板](../../apps/web/src/features/reviewer/review-panel.tsx)按最新报告、正文与本次独占权区分只读和显式确认。有工作稿时可先对比原文。
+[交接测试](../../tests/web/reviewer-handoff.test.ts)覆盖 Writer、自动审核与刷新交错。首审修复旧订阅误撤接手读取及元数据追平时误收取消回滚值。
+[决定测试](../../tests/web/reviewer-panel.test.ts)覆盖草稿保留、接手、失锁和三种终态。二审复现后台换报告时出现两种重读入口，未知结果只留原操作继续确认。
+移除身份、等待或复用检查的六个隔离对照均失败。相关 Web 908 项和真实依赖 41 项通过。
+独立页遇到未确认的本地工作稿暂停决定。#214 接入编辑器持有权和最新副本，#162 总验收覆盖真实跨页与跨设备路径。
+
+### 2026-12-14 | #216 版本回退、重审与草稿保留
+
+[回退控制器](../../apps/web/src/features/versions/revert.ts)在同章独占权内复核历史目标、章节和规则。确认冻结恢复说明、重审策略和幂等键，未知结果只核对原请求。
+[回执测试](../../tests/web/revert.test.ts)覆盖同版复用、前向提交、重放和原稿来源。首审修复了不一致回执被采信及自动审核抢先完成时误报读取失败。
+[工作台测试](../../tests/web/revert-panel.test.ts)覆盖决定占用、只读对比、接手、取消与真实方向。二审复现补读抢占接手者、未发送就失效和错误被遮蔽，已逐项修复。
+九个隔离消融均检出故障。真实浏览器、PG、Valkey、Gitea 与模拟模型核对前向恢复只新增一个版本，同版关闭重审不新增请求，开启只新增一组重审事实。
+另一设备仍读到原稿和原始依据，旧保存与隐式采用均被拒绝。#214 接编辑器持有期与启动裁决，#162 汇合跨模块验收。
+
+### 2026-12-14 | #216 恢复说明长度复核
+
+[恢复说明校验](../../apps/web/src/features/versions/revert-api.ts)改用共享请求的原字段。包含前缀恰好 160 个码点的说明可能超过 160 个 UTF-16 单元。
+[两种重审请求](../../tests/web/revert.test.ts)与[弹窗](../../tests/web/revert-panel.test.ts)复现了合法说明被拒和残缺代理项可点确认，修复后按同一字段判定并原样送出。
+
+### 2026-12-14 | #207 作者正文编辑器
+
+[编辑面](../../apps/web/src/features/editor/markdown-editor.tsx)接收受控的原始 Markdown，切换、撤销与显式源码编辑按输入版本隔离。
+[转换测试](../../tests/web/markdown.test.ts)逐项核对 M1 节点、组合语义和未知结构，未支持结构保留源码。首审修正列表中的占位段、换行后的转义、相邻列表和代码围栏。
+[组件测试](../../tests/web/markdown-editor.test.ts)复现局部强调多写空格、快速撤销漏回调、只读再进入和源码接手后重用旧正文。二审后逐项转绿，八次单项消融均能检出。
+独立 Chrome 145 在桌面及 390px 验证粘贴、撤销、只读与共享草稿码点上限。超长源码行允许横滚，避免原生折行时浏览器在替换单字时异常退出。
+#214 负责接入章节和草稿生命周期。编辑组件没有持久化及网络请求。
+
+### 2026-12-14 | #209 编辑器启动恢复
+
+[启动判定](../../apps/web/src/features/editor/startup.ts)按当前账号、编辑权、授权读取与三项版本选择正文。原账号确认旧副本后仍需核实来源。
+[本地凭据](../../apps/web/src/features/editor/local-drafts.ts)在内存附带签发分区，磁盘格式不变。备份不进入工作稿优先级。云端来源未知、审批后仅主版本改变也会保留冲突双方。
+[恢复矩阵](../../tests/web/editor-startup.test.ts)首审复现不可编辑时提示跨登录确认、交接期过早确认及无锁页要求重读。修正顺序后通过。
+二审验证 80 次时间变形，逐一撤去三项围栏、签发身份、登录代次、来源、字节核对和长度保护或加入时钟比较，九次均能检出。
+#210 使用已裁决快照，#214 编排实际获取编辑权、重读和本人确认。
+
+### 2026-12-14 | #210 同章草稿同步
+
+[控制器](../../apps/web/src/features/editor/draft-sync.ts)先尝试本地备份，按单一路径提交当前正文和三项版本。
+[查询适配器](../../apps/web/src/features/editor/draft-query.ts)复核两种章节详情和云端草稿，编辑结束只移除本页提交的专用缓存。未知结果暂停写入，409 即使重读失败也保留比较义务。
+[首审](../../tests/web/draft-sync.test.ts)修正到期后又输入、对账后未续存和旧凭据认领新稿等七项失败。
+[二审](../../tests/web/draft-transport.test.ts)与重审修正同内容缓存交接、闲置回收、确认前替换原稿和迟到提交掩盖冲突等八项失败。十二次单项消融均在相应层检出。
+独立浏览器在 1440px 和 390px 检查同域双页、跨会话竞争和成功响应丢失，草稿版本由 6 推进到 11，Git 历史不变。#211 处理选择，#213 使用强制同步凭据，#214 接入页面和认证退出。
+
+### 2026-12-14 | #211 草稿冲突比较与裁决
+
+[冲突模型](../../apps/web/src/features/editor/draft-conflict.ts)保留本机工作稿、旧云端草稿与当前正式版，重复竞争时保留已经看过的中间版本。
+[确认面板](../../apps/web/src/features/editor/conflict-panel.tsx)沿用通用对话框，比较和复制不授权写入。采用只使用当前展示的三项版本，放弃本机工作稿前重读并复核原始凭据。云端丢弃另交 #212 确认。
+[首审](../../tests/web/draft-conflict.test.ts)修正二次竞争、仅接受本机删除、草稿会话改变与同文换代等五项失败。
+[二审](../../tests/web/draft-conflict-panel.test.ts)复现可变依据、空串和失权遮罩前的复制与拖放，补充跨账号独立样本后十三次单项消融均可检出。
+Chrome 145 在 1440px 和 390px 以两设备验证审批后的依据变化、旧选择再冲突和再次明确采用。接受服务端保留云端草稿及 Git 历史。#214 负责整页接入。
+
+### 2026-12-14 | #212 幂等丢弃与工作副本清理
+
+[确认窗口](../../apps/web/src/features/editor/discard-dialog.tsx)展示本页、本机与云端原文。[丢弃操作](../../apps/web/src/features/editor/discard.ts)冻结原键与草稿版本，未知只同键对账，成功后读取失败只重读。
+[持有期核验](../../apps/web/src/features/editor/draft-hold.ts)要求本次无稿读回、原身份和工作稿凭据。只清理工作稿，不修改发布备份。
+[真实请求测试](../../tests/web/discard-api.test.ts)发现草稿 GET 丢失追踪编号，保存和回退同源，九个反例均已修正。
+[首审](../../tests/web/discard.test.ts)修正旧读取可复用、拒绝后误传、在途卸载保全和暂停时旧凭据外借。
+[二审](../../tests/web/discard-dialog.test.ts)修正取消重置截止时间、依据误报、失权残留和矮屏焦点不可见。十五次单项消融均能检出。
+Chrome 145 在 1440px 与 390px 通过真实丢弃、过期、无稿与同键重放，六次请求只追加三条清理事件，接手页新稿及原发布备份不变。整页接入交 #214。
+
+### 2026-12-14 | #213 作者保存版本与原文重送
+
+[确认弹窗](../../apps/web/src/features/editor/publish-dialog.tsx)沿用 #206 策略，改动建议只影响可选重审。
+[版本保存](../../apps/web/src/features/editor/publish.ts)先经 #210 核实最新正文，再重读规则、冻结请求。未知只重放原操作，已收到成功回执只重读。
+[首审](../../tests/web/publish-api.test.ts)及关联反例共十四项，修复缓存退役与编辑期不同步、新建版本作者失配及[发布和回退](../../apps/web/src/features/versions/refresh-version.ts)接受不可能的审核进度。
+[二审](../../tests/web/publish-dialog.test.ts)实测异步打开会丢失触发按钮，改为读取规则前记录焦点。[持锁期](../../apps/web/src/features/editor/draft-hold.ts)拒绝按推算的版本号标记本机稿。十五次单项消融均被检出。
+Chrome 145 以 1440px 和 390px 实测同文对照、发布换版、切断成功响应、明确同键重送与审核完成后决定。隔离 PG 和 Gitea 核实一次关联请求、零新增重送版本。另测已批准后写入配额不足，保留旧备份并报告降级。正式页面与退出流程交 #214。
+
+### 2026-12-14 | #214 章节作者编辑与同章交接
+
+[章节工作台](../../apps/web/src/features/chapters/chapter-workspace.tsx)挂载[作者编辑区](../../apps/web/src/features/editor/editor-slot.tsx)。进入和接手都复核登录、项目与章节，在本次独占权内读取正式版、草稿及本人认可的本机副本。
+[退出与导航](../../apps/web/src/features/editor/leave-editor.tsx)按保全结果交给原命令。真实后退先于 Next 处理，主动登出先暂停输入。会话失效后备份失败仍清理内存并告知风险。
+[首审](../../tests/web/editor-progress.test.ts)用六个反例修复进度误关编辑、结果未知时开放输入及配额失败反复备份。审核同页借锁只针对正式版，保留最新工作稿，换依据需重新确认。
+[二审](../../tests/web/editor-privacy.test.ts)覆盖草稿、审核、历史、回退与规则入口的撤权信号。先保留本机原字节，撤下整章各面板并清理本会话对应缓存，避免发布成功后仍从审核区看到原文。
+Chrome 145 在 1440px 和 390px 联测键盘重送、原文保真、双页交接、冻结与崩溃、两设备 409、退出与本人重登。真实服务端验证 50 万码点，超长旧稿用受控读取，原文完整可对比。侧栏经可撤销的编辑资格交 #188。
+
+### 2026-12-14 | #188 本章创作意图与审核依据
+
+[编辑侧栏](../../apps/web/src/features/intents/intent-sidebar.tsx)读取本章和分卷的精确规则，六类意图按稳定标识保留顺序、其他钩子和未改的历史原文。
+[保存](../../apps/web/src/features/intents/use-intent-rule.ts)复用规则冲突及未知结果处理，同项目全部筛选失效，核对成功回执和权威列表。送审与回退复用同一策略，拒绝后重读当前规则和报告。
+[首审](../../tests/web/intent-reconcile.test.ts)复现自动保存回读打断正文及意图输入，分别保留持锁本页的键入与写命令的完整校验。失效关联不能重发，未决结果不宣称可关闭重审，未改内容单独提示。
+[二审](../../tests/web/intent-handoff.test.ts)在关闭 StrictMode 后复现接手时沿用先前在途读取，等原操作结束再重新核实。准备请求和令牌刷新期间重新验证编辑权、规则和大纲。
+Chrome 145 在 1440px、390px 验证二十条键盘焦点与滚动，实跑双页接手、跨设备冲突、迟到响应、六类意图保存及自动审核。另用受控身份响应核对用户和租户隔离。组合验收交 #183、#162。
+
+### 2026-12-14 | #162 单章生成、审核、工作稿与版本的组合验收
+
+[工作台浏览器验收](../../scripts/e2e/chapters.ts)从章节列表进入隔离的真实 Web 和 API。运行 `pnpm test:e2e:chapters`，在 1440px 和 390px 分别核对首次审核、小改重送和双页接手。
+[首审](../../tests/web/chapter-integration.test.ts)发现，退出编辑后即使本机工作稿与云端完全一致，也无法通过正式版。[独立审核入口](../../apps/web/src/features/chapters/chapter-writing.ts)现复查本次登录、独占权、原始依据、会话和原文，确认和实际发送前再核对本机副本。未同步、跨登录和同文换代的旧回调仍不能提交。
+[二审](../../scripts/e2e/chapter-evidence.ts)从 Git、PG、用量和请求逐笔追溯。旧报告失效后，同文重送仅增加一份报告。通过正式版保留本机工作稿、发布备份和云端原件，明确采用新依据后才续写。另测修改决定回执丢失、原键核对、同文重新生成及新报告再确认。
+[断线与刷新](../../tests/web/writer-reconcile.test.ts)各走两个 300 秒窗口，均为 46 次读取、零重发，结果未知。[六种草稿并发顺序](../../tests/helpers/chapter-draft-race.ts)核对正式正文始终来自 PG 已登记引用。十四项前端单独消融均检出。
+受控读取[500,001 码点正式版](issue-162/390-500001.png)，完整保留只读原文和比较。对同一份[500,000 码点工作稿](issue-162/1440-500000.png)，仅改变同步状态就能区分可保留与应阻断的决定。
+提交前以 Chrome 145 和模拟模型实跑。三个场景各用独立测试项目，图中标识随运行变化。桌面查看[首次报告](issue-162/1440-report.png)、[旧报告失效](issue-162/1440-stale.png)和[同版重送后重新决定](issue-162/1440-resubmitted.png)。窄屏查看[本地对比](issue-162/390-comparison.png)和[通过并保留草稿](issue-162/390-preserved.png)。#162 保留给用户复核。
+
+### 2026-12-14 | Director 组织起草与作者手写的设计复核
+
+[作者工作台](../frontend/director-and-author.md)从空作品列表开始。作者点一次可以委托整章起草，也可以先聊或直接手写。
+现有[试用手册](../user-guide.md)更正了章节页的说明。试用保留表单默认设置，实际创作内容用普通文字写入细纲。
+[接口候选 §10.1](../backend/api/m1-api-contract.md)与已交付的 #162 分开评审。
+
+**首轮复核**。把“只写林晚看得见的事。”分别输入大纲元数据、写作约束、钩子设计，当前三个表单都拒绝提交。
+同一文字放入细纲，保留其他默认值即可创建。直接重建结尾对象能保留既有作者意图，却会丢掉陌生的同级字段。
+用原对象只改结尾的对照保留同级字段、意图摘要空白和未编辑的 5,000 层嵌套数据。故新交互需在完整快照上做定点修改。
+实际前端构建配内存接口在 1440px 和 390px 验证到“生成章节”，没有调用真实模型或改动作品库。
+
+**二轮复核**。只要求作者选段会让没有想法的作者无从开始。按[角色分工](../architecture.md)改成由 Director 查阅相关作品材料、安排 Writer 起草并交回结果。
+现有消息读取器拒绝新增字段，候选保留原读取形状并按需请求扩展。现有服务用同一正文和内存事务替身验证，
+BACKLOG 禁止保存和送审，USER_REVIEW、APPROVED 允许。仅放开编辑按钮无法写首稿。仅检查章节版本也挡不住首次生成与草稿保存竞争。
+新方案将写作建议与直接提交正式版本的生成流程分开，要求在状态更新时同时核实有无稿件。
+
+**交接**。预设短章的独立交互示例在 1024、736、390、320 像素下走通。记录到从首页到完整一章仅一次点击，
+零键盘与输入事件。另验空白手写、对话拟稿、只采用结尾、改后续写、选段变化、拒绝与撤销。
+现有界面与共享契约测试 822 项、试用启动命令测试 2 项通过。以上为现状与设计验证。
+新协议、服务端调度、数据库迁移、真实模型质量与首次使用者的独立试用尚未验收。
+
+### 2026-12-14 | 章节编辑与独立审核的五项审查修复
+
+[Markdown 转换](../../apps/web/src/features/editor/markdown.ts)在块解析触及嵌套上限、引用定义重复或未使用时保留源码。用 19 层与 20 层引文、混合列表和同址不同标签验证，改首段不再丢后文。
+[工作台](../../apps/web/src/features/chapters/chapter-writing.ts)在独立审核和历史读取确认撤权时撤下正文与复制入口，清理本章缓存。复核发现元数据缺章原先仍留有历史缓存。再用[迟到响应](../../tests/web/editor-privacy.test.ts)区分仅退出编辑与重新核实权限后接手，前者仍会处理撤权。
+[超限正文](../../tests/web/editor-limits.test.ts)可在本人确认后只读核对上次登录的本机副本。核对结束归还独占权，正文变短也不进入编辑。拒绝、锁忙、副本换代和未同步均不能绕过审核校验。
+[意图简述](../../tests/web/intent-sidebar.test.ts)与共享校验统一按去除首尾空白后的码点计数，核对 500 与 501 的保存边界和实际请求。
+同一组 228 项用例在 `3265fe5` 上失败 21 项，修复后全部通过。`pnpm verify` 通过，4,064 项测试通过，跳过 1 项真实模型测试。
+Web 生产构建通过。Chrome 145 使用受控接口在 1440px 和 390px 各验证五个场景，未连接真实后端或模型。
+
+### 2026-12-14 | 章节编辑的格式保真、自动保存与同版回退
+
+- [Markdown 转换](../../apps/web/src/features/editor/markdown.ts)原先会在内层粗体结束时提前关闭外层粗体，仅改第二段也会把首段 `**甲 **乙** 丙**` 改成 `**甲 乙** 丙`。现在建树前识别同类粗体或斜体嵌套，保留源码。混排、相邻标记和行内代码仍可富文本编辑。
+- [草稿同步](../../apps/web/src/features/editor/draft-sync.ts)原先把聚焦刷新跨过五秒保存时限误判为冲突，实际未发送 PATCH。现在仅首次发送前可补读一次，核对章节、正式正文、草稿来源、会话与原文。真实 409 和结果未知均不得自动重发。
+- [同版回退](../../apps/web/src/features/versions/revert-refresh.ts)未重审时，核实一致的草稿由原编辑器接收，保留本页工作稿与独占权。首轮复核用读回慢于保存时限、缓存再次失效和编辑权交接复现了重复读取与旧页抢写，现已覆盖[交接](../../tests/web/editor-handoff.test.ts)和[出站](../../tests/web/draft-transport.test.ts)路径。
+- 二轮复核确认补读失败仍保留新输入，取消退出能恢复保存。单独移除编辑器通知后，回退成功但首次读回失败时，手动重读成功仍无法保存，因此保留通知。浏览器复现短暂只读后自行切回富文本，[恢复编辑](../../apps/web/src/features/editor/markdown-editor.tsx)现保留作者的源码选择。
+- 用同一组 317 项测试对照，`6570418` 失败 22 项，修复后全部通过。`pnpm verify` 通过，4,097 项测试通过，跳过 1 项真实模型测试。Web 生产构建通过。Chrome 145 在 1440px 和 390px 分别验证嵌套原文、聚焦后仅保存一次、同版回退后续写与保存，使用受控接口，未连接真实后端或模型。
+
+### 2026-12-14 | 审核决定与草稿自动保存、Markdown 原文保真
+
+- [审核决定](../../apps/web/src/features/reviewer/decision.ts)原先在写入后立即归还编辑权，恢复的自动保存可取消正在核对的章节读取。[同页对照](../../tests/web/editor-handoff.test.ts)固定读回延迟 500 毫秒，输入后立即申请能通过，等待 4,690 毫秒再申请则丢失确认。现在持有编辑权到核对结束，覆盖首发、同键重放和报告过期。读回失败或离页也只归还一次。
+- [Markdown 检查](../../apps/web/src/features/editor/markdown.ts)原先漏掉内嵌自动链接、以注释开头的 YAML 文档头和分词后被强调标记拆开的公式。仅改末段，首段就会丢失外层链接目标、改成标题或多出转义符。现在建树前核对同类标记、头部边界和跨标记的成对定界符，含未支持结构时保留源码。高亮和标题属性也走同一检查。
+- 首轮复核发现第一版会误拦相邻分隔线、分隔线间的标题和含强调的金额，也漏掉跨软换行的公式。修正后用[正反样本](../../tests/helpers/markdown-samples.ts)核对代码、转义、实体、相邻链接和普通金额。二轮在隔离副本保留修复前工作区已有的嵌套强调检查，同组 310 项测试修复前失败 22 项，修复后全部通过。
+- Web 生产构建通过。Chrome 145 在 1440px 和 390px 各核对三类源码末段编辑及审批。审批各一次 POST、元数据和正文各一次 GET，没有草稿 PATCH，本机工作稿和云端旧稿均保留，章节锁已释放。浏览器使用受控接口，未连接真实后端或模型。
+- `pnpm verify` 通过，4,130 项测试通过，跳过 1 项真实模型测试。另以 500,000 码点验证长注释文档头和末尾公式保留源码，行内代码里的公式字面量仍可富文本编辑。
+
+### 2026-12-15 | 新书与迁入、长篇一致性、灵感集及外部创作边界
+
+- [范围 §2](../phase1-scope.md)和[路线 §4.5–7](../implementation-plan.md)按作者决定更新。[M1 #72](https://github.com/lyty1997/Narrative-Maestro/issues/72) 新增 #350–#355，分别跟踪 Director 与手写、历史恢复、五类 Markdown 迁入、带出处的作品档案、自助恢复、真实模型与对照验收。#251、#328 归 #354，保留 #162 原边界。
+- [迁入 §5](../backend/agents/director-spec.md)区分阅读范围、批准正文和采纳推断。[图谱 §3.1](../backend/agents/graphbuilder-spec.md)承接确认过的大纲与分章细纲。[M2 #330](https://github.com/lyty1997/Narrative-Maestro/issues/330)核对跨卷证据、补跑、只读多轨时间线、恢复与分档验收。
+- [M3 灵感集](../frontend/pwa-offline.md)从 M4 前移至 #347。[外部入口和常驻服务](../architecture.md)分别归 #348、#349，产品不反向驱动第三方 Agent。新稿免审、完整 Markdown 导出前移、跳章仍待裁决。
+- 本次只记录产品设计与验收责任。未批准新接口或数据契约，未实施、使用私人稿件、调用付费模型或签收功能。
+
+### 2026-12-15 | #162 已交付部分的浏览器复验
+
+基于 dev `65704185` 和已有本地改动，在隔离账号及临时项目中使用 Chrome 145、真实 Web、API、PostgreSQL、Valkey 和 Gitea。生成、Director 对话与审核使用内置示例。范围为本地体验复验，保留 #162 供作者试用。
+
+| 环节 | 首轮反例与修复 | 第二轮复核与交接 |
+| --- | --- | --- |
+| 正式正文 | 审批后刷新，历史里有正文，详情却只显示元数据。详情改为读取与当前正式版本匹配的原文。 | 核对撤权、错版、空正文和重新读取失败。修订时旧稿暂不可读仍能发起允许的重新生成。 |
+| 章节与审核 | 390 × 844 的生成按钮起点在第 1436 像素，审核正文排在整段编号之后。将完整元数据、用量、审核依据收进可展开区域，保留过期提示。 | 同一书名和章节名复测，按钮起点在第 524 像素，320 × 568 也可见。退回再生成时同文新报告不再带上次决定，确认与手改各有入口。 |
+| 大纲与章节安排 | 新建表单落在手机首屏外，普通路径出现 JSON。常用输入前置，可选字段折起，保留所有校验。 | 长列表选中后标题、细纲未聚焦的两项浏览器反例先失败，补齐主动定位后大纲和规则两套验收均通过。展开输入无效 JSON 后收起仍阻止保存。 |
+| 编辑、保存与版本 | 打开编辑、解决冲突后正文仍在屏外，历史列表展示机器备注，回退回执被后载入内容挤走。精简工具栏与默认信息，保留完整依据。 | 核对备注超长、同秒版本、正文三连号、截断与复制。工作稿比较不读历史差异，主动比较两版只按选定方向读取一次。320 和 390 像素均实测回退及自动重审结束后可见回执。 |
+
+- 独立组合复核从空项目进入灵感、大纲、安排、建章、生成、退回、手改、送审、历史对比、恢复和审批。两页交接时只通过正式版，草稿未混入。选择草稿并确认新依据后，另一页刷新可继续读到草稿。实际回退保留历史，再次审批后刷新正文匹配。
+- `pnpm verify` 通过，4,141 项通过，跳过 1 项需真实密钥的模型测试。`pnpm build` 通过。[章节 Chrome 验收](../../scripts/e2e/chapters.ts) 在 1440 和 390 像素下的首次审批、换版后同文重送、保留草稿通过共 6/6 通过，临时库已回收。使用阶段交接摘要，未主动压缩上下文。
+- 本轮未重复执行 #329 的全套升级与降级演练，也未验收真实模型、从空白手写或 Director 编排起草。未推送、未触发远端 CI、未关闭父任务。
+
+### 2026-12-15 | 章节读回、重新生成和 Markdown 原文保真
+
+- [自动保存](../../tests/web/editor-progress.test.ts)在本地配额不足时先写入“内容一”，读回期间再输入“内容二”。正文先返回 503 会取消元数据读取、销毁编辑器并提前归还锁。现在[两种详情分别结算](../../apps/web/src/api/query-cache.ts)，任一失败仍须核实保存结果。元数据先失败、正文随后返回 404 时仍会撤销访问。
+- 元数据超时曾把恢复按钮一起冻结。[章节页](../../apps/web/src/features/chapters/chapter-detail.tsx)现在可单独重读元数据。首轮复核发现重读再次挂起时没有截止时间，统一限时又会截短 Writer 对账。只给页面同一代次的恢复读取加期限，连续超时后仍能核实并保存最新输入。
+- [暂停章节和退回修改](../../tests/web/writer-panel.test.ts)使用当前章节与规则启动新任务，旧正文加载慢或暂时不可用时仍能生成。第二轮复核发现正文已读到更高版本后再返回 503 会放行旧依据。[按钮和实际出站](../../apps/web/src/features/writer/flow.ts)现在共同拦截已证实的版本矛盾，重读一致后才恢复。
+- [Markdown](../../apps/web/src/features/editor/markdown.ts)在分词合并前识别反斜杠公式和行内脚注。普通方括号避免写成公式，源码编辑保留未修改区间的换行。用[真实编辑器](../../tests/web/markdown-editor.test.ts)改末段、撤销、粘贴并核对 500,000 码点边界。
+- 同一组 251 项测试在修复前的工作树副本上失败 25 项，修复后全部通过。`pnpm build` 通过。生产构建配受控接口在 1440px、390px、320px 下通过 18 个场景，核对实际写入、编辑锁与恢复按钮。本机配额一直不足时，核实后仍可将最新输入写到云端，页面继续提示本地备份失败。
+- `pnpm test:e2e:chapters` 另通过 6 个场景，使用本机 PostgreSQL、Gitea、Valkey 和模拟模型，专属资源已回收。
+- `pnpm verify` 通过，4,168 项测试通过，跳过 1 项真实模型测试。本轮仅本地修复与验证，未提交或推送。

@@ -18,7 +18,9 @@ import {
   ChapterVersionContentResourceSchema,
   ChapterVersionResourceSchema,
   DraftConflictCurrentSchema,
+  DraftDiscardResponseSchema,
   DraftPatchResponseSchema,
+  DraftResourceSchema,
   GitRefConflictCurrentSchema
 } from "@narrative-maestro/shared";
 import type {
@@ -28,18 +30,22 @@ import type {
   ChapterSummary,
   ChapterVersionContentResource,
   ChapterVersionResource,
-  DraftPatchResponse
+  DraftDiscardResponse,
+  DraftPatchResponse,
+  DraftResource
 } from "@narrative-maestro/shared";
 
 import type {
   ChapterConflictErrorCode,
   ChapterDetail,
+  ChapterDraft,
   ChapterPublishResult,
   ChapterRecord,
   ChapterVersionContent,
   ChapterVersionDiff,
   ChapterVersionListItem,
   ChapterVersionRecord,
+  DraftDiscardResult,
   DraftSaveResult
 } from "@narrative-maestro/core";
 
@@ -95,6 +101,35 @@ export function chapterRecordToSummary(chapter: Readonly<ChapterRecord>): Chapte
   return ChapterSummarySchema.parse(baseChapterFields(chapter));
 }
 
+// 读取与冲突证据共用原始列映射，只有专用 GET 返回已校验的草稿存在标记。
+function draftFields(draft: ChapterDraft) {
+  return {
+    chapter_id: draft.id,
+    draft_revision: draft.draftRevision,
+    draft_content_temp: draft.draftContentTemp,
+    draft_base_chapter_revision: draft.draftBaseChapterRevision,
+    draft_base_git_ref: draft.draftBaseGitRef,
+    draft_updated_at: draft.draftUpdatedAt === null ? null : draft.draftUpdatedAt.toISOString(),
+    draft_session_id: draft.draftSessionId
+  };
+}
+
+export function draftToResource(draft: ChapterDraft): DraftResource {
+  return DraftResourceSchema.parse({
+    ...draftFields(draft),
+    has_unpublished_draft: draft.draftContentTemp !== null
+  });
+}
+
+export function draftDiscardToResponse(result: DraftDiscardResult): DraftDiscardResponse {
+  return DraftDiscardResponseSchema.parse({
+    chapter_id: result.chapterId,
+    draft_revision: result.draftRevision,
+    discarded: result.discarded,
+    has_unpublished_draft: false
+  });
+}
+
 /**
  * L2 草稿保存结果 → DraftPatchResponse（#19 PATCH /draft）。sync_status 恒为 "saved_to_l2"——本端点只写
  * 服务端 L2 草稿（draft_content_temp），不触发 Gitea/L3；draft_updated_at 是服务端权威时刻（非客户端提示）。
@@ -105,6 +140,8 @@ export function draftSaveResultToResource(result: Readonly<DraftSaveResult>): Dr
     chapter_id: result.chapterId,
     draft_revision: result.draftRevision,
     draft_updated_at: result.draftUpdatedAt.toISOString(),
+    draft_base_chapter_revision: result.draftBaseChapterRevision,
+    draft_base_git_ref: result.draftBaseGitRef,
     sync_status: "saved_to_l2"
   });
 }
@@ -127,13 +164,8 @@ export function toChapterConflictCurrent(
         ...(autoReview === undefined ? {} : { auto_review: autoReview })
       });
     case "chapter.draft_revision_conflict":
-      return DraftConflictCurrentSchema.parse({
-        chapter_id: chapter.id,
-        draft_revision: chapter.draftRevision,
-        draft_content_temp: chapter.draftContentTemp,
-        draft_updated_at: chapter.draftUpdatedAt === null ? null : chapter.draftUpdatedAt.toISOString(),
-        draft_session_id: chapter.draftSessionId
-      });
+    case "chapter.draft_base_conflict":
+      return DraftConflictCurrentSchema.parse(draftFields(chapter));
     case "chapter.git_ref_conflict":
       return GitRefConflictCurrentSchema.parse({
         chapter_id: chapter.id,

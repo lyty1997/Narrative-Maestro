@@ -21,7 +21,7 @@ import { Buffer } from "node:buffer";
 
 import { Hono } from "hono";
 import postgres from "postgres";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import {
   buildSystemDb,
@@ -66,7 +66,11 @@ import type {
 } from "@narrative-maestro/core";
 import type { ChapterStatus, OperationType } from "@narrative-maestro/shared";
 import { createUuidV7, RuleCreateRequestSchema } from "@narrative-maestro/shared";
-import { chapterDetailToResource } from "../../apps/api/src/lib/wire/chapter-mapper.ts";
+import {
+  chapterDetailToResource,
+  draftDiscardToResponse
+} from "../../apps/api/src/lib/wire/chapter-mapper.ts";
+import { defineDraftCleanupRaces } from "../helpers/chapter-draft-race.ts";
 import { onError } from "../../apps/api/src/middleware/error-handler.ts";
 import { requestContext } from "../../apps/api/src/middleware/request-context.ts";
 import { createChapterRoutes } from "../../apps/api/src/routes/chapters.ts";
@@ -267,6 +271,7 @@ function createTestChapterService(
     gitHistoryReader,
     contentSafetyService,
     toChapterSnapshot: (c): unknown => ({ id: c.id, chapter_number: c.chapterNumber, title: c.title }),
+    toDraftDiscardSnapshot: draftDiscardToResponse,
     toChapterReviewDecisionSnapshot: (result): unknown => ({ id: result.chapter.id }),
     toChapterVersionSnapshot: (r): unknown => ({
       sha: r.version.gitRef,
@@ -301,12 +306,29 @@ async function seedReviewVersionWrite(
 ) {
   const ctx = await seedTenant();
   const projectId = await seedProject(ctx);
-  const { chapterId } = await seedChapterWithDraft(ctx, projectId, 1, "已审核基线正文");
+  const created = await service.createChapter(
+    ctx,
+    mkReq(),
+    mkCmd(projectId, 1, "审核基线"),
+    mkOpts("chapter.create")
+  );
+  if (created.replayed) throw new Error("创建章节意外重放");
+  const chapterId = created.result.id;
+  await seedReviewedRule(ctx, projectId, chapterId, 1);
   const ruleId = reviewedRuleByChapter.get(chapterId);
   if (ruleId === undefined) throw new Error("缺少审核 Rule fixture");
   await transitionChapter(ctx, chapterId, "BACKLOG", "DRAFTING");
   await transitionChapter(ctx, chapterId, "DRAFTING", "REVIEWING");
   await transitionChapter(ctx, chapterId, "REVIEWING", "USER_REVIEW");
+  // 先走完工作流再首次保存，确保发布的正文确实基于当前可编辑版本。
+  await service.saveDraft(ctx, {
+    chapterId,
+    expectedDraftRevision: 1,
+    expectedRevision: 4,
+    expectedBaseGitRef: null,
+    draftContentTemp: "已审核基线正文",
+    draftSessionId: createUuidV7()
+  });
   const beforeFirst = await mustReadChapter(ctx, chapterId);
   const first = await service.publish(
     ctx,
@@ -327,6 +349,8 @@ async function seedReviewVersionWrite(
     await withTenantTransaction(ctx, (db) =>
       db.chapters.saveDraft({
         chapterId,
+        expectedRevision: chapter.revision,
+        expectedBaseGitRef: chapter.gitRef,
         expectedDraftRevision: chapter.draftRevision,
         draftSessionId: createUuidV7(),
         draftContentTemp: noChange ? "已审核基线正文" : "提交审核的新正文"
@@ -355,6 +379,33 @@ async function seedReviewVersionWrite(
 }
 
 describe("#252 publish / revert 审核事实与跨存储恢复", () => {
+  it.each(["publish", "revert"] as const)("#329 %s 写 Git 后项目变为不可见，最终事务不提交", async (mode) => {
+    const fixture = await seedReviewVersionWrite(mode, false);
+    const { ctx, chapterId, projectId, before } = fixture;
+    const commit = fakeGit.port.commitFile.bind(fakeGit.port);
+    const versions = () =>
+      withTenantTransaction(ctx, (db) => db.chapterVersions.listVersions(chapterId, { limit: 10 }));
+    const events = await chapterEventKinds(ctx, chapterId);
+    const original = await versions();
+    const calls = fakeGit.putCount();
+    const store = {
+      ...fakeGit.port,
+      commitFile: async (input: Parameters<typeof commit>[0]) => {
+        const result = await commit(input);
+        await client.system`UPDATE projects SET deleted_at=now() WHERE id=${projectId}`;
+        return result;
+      }
+    };
+    const target = createTestChapterService(store);
+    const outcome = await fixture.execute(target).catch((err: unknown) => err);
+    expect.soft(outcome).toMatchObject({ code: "chapter.not_found", httpStatus: 404 });
+    expect.soft(await mustReadChapter(ctx, chapterId)).toEqual(before);
+    expect.soft(await versions()).toEqual(original);
+    expect.soft(await chapterEventKinds(ctx, chapterId)).toEqual(events);
+    expect.soft(await fixture.execute(target)).toMatchObject({ replayed: true, responseStatus: 404 });
+    expect(fakeGit.putCount()).toBe(calls + 1);
+  });
+
   it.each(["publish", "revert"] as const)("%s 大写 Rule UUID 按同一冻结基线恢复", async (mode) => {
     const fixture = await seedReviewVersionWrite(mode, false, "rule");
     const first = await fixture.execute(service);
@@ -365,70 +416,85 @@ describe("#252 publish / revert 审核事实与跨存储恢复", () => {
     );
   });
   it.each([
-    { mode: "publish", drift: false },
-    { mode: "revert", drift: false },
-    { mode: "publish", drift: true },
-    { mode: "revert", drift: true }
-  ] as const)("$mode 在审版本的只读复用校验文件 SHA 与正文 drift=$drift", async ({ mode, drift }) => {
-    // 无变化 revert 发起重审且保留草稿，两个 false 入口随后都确实有可用输入。
-    const fixture = await seedReviewVersionWrite("revert", true);
-    const { ctx, chapterId, projectId } = fixture;
-    const content = "已审核基线正文";
-    await service.saveDraft(ctx, {
-      chapterId,
-      expectedDraftRevision: fixture.before.draftRevision,
-      draftSessionId: createUuidV7(),
-      draftContentTemp: content
-    });
-    await fixture.execute(service);
-    const before = await service.getChapterDetail(ctx, chapterId);
-    const { revision, draftRevision, gitRef } = before.chapter;
-    if (gitRef === null || before.autoReview === undefined) throw new Error("缺少在审版本");
-    if (drift) {
-      // 模拟 Gitea 领先于 PG：即使 HEAD 最终有相同正文，文件的 commit 已变，不能当作当前在审版本。
-      for (const body of ["中间稿", content]) {
-        await fakeGit.port.commitFile({
-          gitRepoPath: `repos/${projectId}`,
-          filePath: "chapters/v01/ch001.md",
-          content: body,
-          contentHash: sha256Hex(body),
-          message: "外部提交",
-          author: { name: "test", email: "test@nm.local" }
-        });
+    { mode: "publish", drift: false, fresh: false },
+    { mode: "publish", drift: true, fresh: false },
+    { mode: "publish", drift: false, fresh: true },
+    { mode: "publish", drift: true, fresh: true },
+    { mode: "revert", drift: false, fresh: false },
+    { mode: "revert", drift: true, fresh: false }
+  ] as const)(
+    "$mode 在审版本的只读复用校验文件 SHA 与正文 drift=$drift fresh=$fresh",
+    async ({ mode, drift, fresh }) => {
+      // 无变化 revert 发起重审且保留草稿，两个 false 入口随后都确实有可用输入。
+      const fixture = await seedReviewVersionWrite("revert", true);
+      const { ctx, chapterId, projectId } = fixture;
+      const content = "已审核基线正文";
+      await service.saveDraft(ctx, {
+        chapterId,
+        expectedRevision: fixture.before.revision,
+        expectedBaseGitRef: fixture.before.gitRef,
+        expectedDraftRevision: fixture.before.draftRevision,
+        draftSessionId: createUuidV7(),
+        draftContentTemp: content
+      });
+      await fixture.execute(service);
+      // 在审状态不接受 PATCH。用数据库对照组独立固定来源，验证匹配时原只读保护仍生效。
+      if (fresh)
+        await client.system`UPDATE chapters SET draft_base_chapter_revision=revision WHERE id=${chapterId}`;
+      const before = await service.getChapterDetail(ctx, chapterId);
+      const { revision, draftRevision, gitRef } = before.chapter;
+      if (gitRef === null || before.autoReview === undefined) throw new Error("缺少在审版本");
+      if (drift) {
+        // 模拟 Gitea 领先于 PG：即使 HEAD 最终有相同正文，文件的 commit 已变，不能当作当前在审版本。
+        for (const body of ["中间稿", content]) {
+          await fakeGit.port.commitFile({
+            gitRepoPath: `repos/${projectId}`,
+            filePath: "chapters/v01/ch001.md",
+            content: body,
+            contentHash: sha256Hex(body),
+            message: "外部提交",
+            author: { name: "test", email: "test@nm.local" }
+          });
+        }
       }
+      const calls = fakeGit.commitFileCount();
+      const events = await chapterEventKinds(ctx, chapterId);
+      const write =
+        mode === "publish"
+          ? service.publish(
+              ctx,
+              mkReq(),
+              pubCmd({ chapterId, chapterRevision: revision, draftRevision, baseGitRef: gitRef }),
+              mkOpts("chapter.publish")
+            )
+          : service.revert(
+              ctx,
+              mkReq(),
+              revCmd({ chapterId, chapterRevision: revision, targetSha: gitRef }),
+              mkOpts("chapter.revert")
+            );
+      if (mode === "publish" && !fresh) {
+        await expect(write).rejects.toMatchObject({
+          code: "chapter.draft_base_conflict",
+          params: { reason: "changed" }
+        });
+      } else if (drift) {
+        await expect(write).rejects.toMatchObject({ code: "chapter.edit_not_allowed" });
+      } else {
+        await expect(write).resolves.toMatchObject({ replayed: false, result: { version: { gitRef } } });
+      }
+      const after = await service.getChapterDetail(ctx, chapterId);
+      expect(after.chapter).toMatchObject({
+        revision,
+        gitRef,
+        draftContentTemp: fresh && !drift ? null : content,
+        draftRevision: draftRevision + (fresh && !drift ? 1 : 0)
+      });
+      expect(after.autoReview).toEqual(before.autoReview);
+      expect(await chapterEventKinds(ctx, chapterId)).toEqual(events);
+      expect(fakeGit.commitFileCount()).toBe(calls);
     }
-    const calls = fakeGit.commitFileCount();
-    const events = await chapterEventKinds(ctx, chapterId);
-    const write =
-      mode === "publish"
-        ? service.publish(
-            ctx,
-            mkReq(),
-            pubCmd({ chapterId, chapterRevision: revision, draftRevision, baseGitRef: gitRef }),
-            mkOpts("chapter.publish")
-          )
-        : service.revert(
-            ctx,
-            mkReq(),
-            revCmd({ chapterId, chapterRevision: revision, targetSha: gitRef }),
-            mkOpts("chapter.revert")
-          );
-    if (drift) {
-      await expect(write).rejects.toMatchObject({ code: "chapter.edit_not_allowed" });
-    } else {
-      await expect(write).resolves.toMatchObject({ replayed: false, result: { version: { gitRef } } });
-    }
-    const after = await service.getChapterDetail(ctx, chapterId);
-    expect(after.chapter).toMatchObject({
-      revision,
-      gitRef,
-      draftContentTemp: !drift && mode === "publish" ? null : content,
-      draftRevision: draftRevision + (!drift && mode === "publish" ? 1 : 0)
-    });
-    expect(after.autoReview).toEqual(before.autoReview);
-    expect(await chapterEventKinds(ctx, chapterId)).toEqual(events);
-    expect(fakeGit.commitFileCount()).toBe(calls);
-  });
+  );
 
   it.each([
     { mode: "publish", retry: false },
@@ -1121,6 +1187,8 @@ async function seedChapterWithDraft(
     db.chapters.saveDraft({
       chapterId,
       draftContentTemp: draftContent,
+      expectedRevision: 1,
+      expectedBaseGitRef: null,
       expectedDraftRevision: 1, // 新章节初值 1
       draftSessionId: createUuidV7()
     })
@@ -1238,6 +1306,8 @@ async function publishContent(
     db.chapters.saveDraft({
       chapterId,
       draftContentTemp: content,
+      expectedRevision: before.revision,
+      expectedBaseGitRef: before.gitRef,
       expectedDraftRevision: before.draftRevision,
       draftSessionId: createUuidV7()
     })
@@ -1260,6 +1330,21 @@ async function publishContent(
 }
 
 describe("A.08 ChapterService 真 PG", () => {
+  defineDraftCleanupRaces(async () => {
+    const ctx = await seedTenant();
+    const projectId = await seedProject(ctx);
+    const out = await service.createChapter(
+      ctx,
+      mkReq(),
+      mkCmd(projectId, 1, "草稿竞争"),
+      mkOpts("chapter.create")
+    );
+    if (out.replayed) throw new Error("创建章节意外重放");
+    const chapterId = out.result.id;
+    await seedReviewedRule(ctx, projectId, chapterId, 1);
+    return { client, ctx, chapterId, store: fakeGit.port };
+  });
+
   it("createChapter 首次缺省落库 + 同 key 用显式 null 重放命中", async () => {
     const ctx = await seedTenant();
     const projectId = await seedProject(ctx);
@@ -1916,6 +2001,8 @@ describe("A.08 ChapterService 真 PG", () => {
       db.chapters.saveDraft({
         chapterId,
         draftContentTemp: "稳定正文",
+        expectedRevision: afterFirst.revision,
+        expectedBaseGitRef: afterFirst.gitRef,
         expectedDraftRevision: afterFirst.draftRevision,
         draftSessionId: createUuidV7()
       })
@@ -2012,6 +2099,8 @@ describe("A.08 ChapterService 真 PG", () => {
       db.chapters.saveDraft({
         chapterId,
         draftContentTemp: "并发稳定正文",
+        expectedRevision: beforeDraft.revision,
+        expectedBaseGitRef: beforeDraft.gitRef,
         expectedDraftRevision: beforeDraft.draftRevision,
         draftSessionId: createUuidV7()
       })
@@ -2129,6 +2218,8 @@ describe("A.08 ChapterService 真 PG", () => {
       db.chapters.saveDraft({
         chapterId,
         draftContentTemp: "审后修订正文",
+        expectedRevision: 4,
+        expectedBaseGitRef: null,
         expectedDraftRevision: 1,
         draftSessionId: createUuidV7()
       })
@@ -2238,6 +2329,8 @@ describe("A.08 ChapterService 真 PG", () => {
         db.chapters.saveDraft({
           chapterId,
           draftContentTemp: "失败后的新草稿",
+          expectedRevision: 1,
+          expectedBaseGitRef: null,
           expectedDraftRevision: 2,
           draftSessionId: createUuidV7()
         })
@@ -2301,7 +2394,8 @@ describe("A.08 ChapterService 真 PG", () => {
           insertChapter: db.chapters.insertChapter.bind(db.chapters),
           updateChapterStatus: db.chapters.updateChapterStatus.bind(db.chapters),
           lockChapterForReviewDecision: db.chapters.lockChapterForReviewDecision.bind(db.chapters),
-          lockChapterForDraftSave: db.chapters.lockChapterForDraftSave.bind(db.chapters),
+          lockChapterForDraftWrite: db.chapters.lockChapterForDraftWrite.bind(db.chapters),
+          discardDraftIfCurrent: db.chapters.discardDraftIfCurrent.bind(db.chapters),
           saveDraft: db.chapters.saveDraft.bind(db.chapters),
           publishGitRef: () => Promise.resolve(null),
           clearPublishedDraftIfCurrent: db.chapters.clearPublishedDraftIfCurrent.bind(db.chapters),
@@ -2382,6 +2476,8 @@ describe("A.08 ChapterService 真 PG", () => {
       db.chapters.saveDraft({
         chapterId,
         draftContentTemp: stable,
+        expectedRevision: 4,
+        expectedBaseGitRef: null,
         expectedDraftRevision: 1,
         draftSessionId: createUuidV7()
       })
@@ -2402,6 +2498,8 @@ describe("A.08 ChapterService 真 PG", () => {
       db.chapters.saveDraft({
         chapterId,
         draftContentTemp: stable,
+        expectedRevision: 5,
+        expectedBaseGitRef: sha,
         expectedDraftRevision: 3,
         draftSessionId: createUuidV7()
       })
@@ -2444,6 +2542,8 @@ describe("A.08 ChapterService 真 PG", () => {
       db.chapters.saveDraft({
         chapterId,
         draftContentTemp: longer,
+        expectedRevision: 2,
+        expectedBaseGitRef: first.result.version.gitRef,
         expectedDraftRevision: 3,
         draftSessionId: createUuidV7()
       })
@@ -2573,6 +2673,8 @@ describe("A.08 ChapterService 真 PG", () => {
         db.chapters.saveDraft({
           chapterId,
           draftContentTemp: "事务草稿",
+          expectedRevision: current.revision,
+          expectedBaseGitRef: current.gitRef,
           expectedDraftRevision: current.draftRevision,
           draftSessionId: createUuidV7()
         })
@@ -3073,6 +3175,8 @@ describe("A.08 ChapterService 真 PG", () => {
       db.chapters.saveDraft({
         chapterId,
         draftContentTemp: "未发布草稿",
+        expectedRevision: afterPub.revision,
+        expectedBaseGitRef: afterPub.gitRef,
         expectedDraftRevision: afterPub.draftRevision,
         draftSessionId: createUuidV7()
       })
@@ -3244,6 +3348,8 @@ describe("A.08 ChapterService 真 PG", () => {
       db.chapters.saveDraft({
         chapterId,
         draftContentTemp: "revert 失败后的新草稿",
+        expectedRevision: before.revision,
+        expectedBaseGitRef: before.gitRef,
         expectedDraftRevision: before.draftRevision,
         draftSessionId: createUuidV7()
       })
@@ -3422,6 +3528,8 @@ describe("A.08 ChapterService 真 PG", () => {
       db.chapters.saveDraft({
         chapterId,
         draftContentTemp: "保留草稿",
+        expectedRevision: afterPub.revision,
+        expectedBaseGitRef: afterPub.gitRef,
         expectedDraftRevision: afterPub.draftRevision,
         draftSessionId: createUuidV7()
       })
@@ -3470,6 +3578,8 @@ describe("A.08 ChapterService 真 PG", () => {
       db.chapters.saveDraft({
         chapterId,
         draftContentTemp: "revert 并发保留草稿",
+        expectedRevision: afterPublish.revision,
+        expectedBaseGitRef: afterPublish.gitRef,
         expectedDraftRevision: afterPublish.draftRevision,
         draftSessionId: createUuidV7()
       })
@@ -3727,7 +3837,7 @@ describe("#27 复核补测：chapter / version 列表游标错误路径 → requ
     ).resolves.toEqual({ items: [], nextCursor: null });
   });
 
-  describe("saveDraft L2 草稿保存（#19）", () => {
+  describe("L2 草稿写入（#19 / #204）", () => {
     // 建章节并推进到编辑入口状态（USER_REVIEW / APPROVED），返回 chapterId。BACKLOG→DRAFTING→REVIEWING→USER_REVIEW 主 revision 1→4。
     async function seedEditableChapter(
       ctx: TenantContext,
@@ -3752,6 +3862,41 @@ describe("#27 复核补测：chapter / version 列表游标错误路径 → requ
       return chapterId;
     }
 
+    it.each([
+      ["旧请求", 4, null, "chapter.revision_conflict"],
+      ["只换章节版本", 5, null, "chapter.draft_base_conflict"],
+      ["只换引用", 5, "abcdef1", "chapter.git_ref_conflict"]
+    ] as const)(
+      "#329 只推进章节版本后拒绝%s且原稿不变",
+      async (_, expectedRevision, expectedBaseGitRef, code) => {
+        const ctx = await seedTenant();
+        const chapterId = await seedEditableChapter(ctx, await seedProject(ctx), 1, "USER_REVIEW");
+        await service.saveDraft(ctx, {
+          chapterId,
+          draftContentTemp: "原稿",
+          expectedDraftRevision: 1,
+          expectedRevision: 4,
+          expectedBaseGitRef: null,
+          draftSessionId: createUuidV7()
+        });
+        await transitionChapter(ctx, chapterId, "USER_REVIEW", "APPROVED");
+        const before = await mustReadChapter(ctx, chapterId);
+        expect(before).toMatchObject({ revision: 5, gitRef: null, draftRevision: 2 });
+        const result = await service
+          .saveDraft(ctx, {
+            chapterId,
+            expectedDraftRevision: 2,
+            expectedRevision,
+            expectedBaseGitRef,
+            draftContentTemp: "覆盖",
+            draftSessionId: createUuidV7()
+          })
+          .catch((error: unknown) => error);
+        expect.soft(result).toMatchObject({ code, httpStatus: 409 });
+        expect(await mustReadChapter(ctx, chapterId)).toEqual(before);
+      }
+    );
+
     it("幸福路径：写 draft_content_temp + 推进 draft_revision，不动主 revision 与状态", async () => {
       const ctx = await seedTenant();
       const projectId = await seedProject(ctx);
@@ -3764,6 +3909,8 @@ describe("#27 复核补测：chapter / version 列表游标错误路径 → requ
       const result = await service.saveDraft(ctx, {
         chapterId,
         draftContentTemp: "作者编辑中的草稿正文",
+        expectedRevision: 4,
+        expectedBaseGitRef: null,
         expectedDraftRevision: 1,
         draftSessionId: sessionId
       });
@@ -3788,6 +3935,8 @@ describe("#27 复核补测：chapter / version 列表游标错误路径 → requ
       const result = await service.saveDraft(ctx, {
         chapterId,
         draftContentTemp: "APPROVED 后继续微调",
+        expectedRevision: 5,
+        expectedBaseGitRef: null,
         expectedDraftRevision: 1,
         draftSessionId: createUuidV7()
       });
@@ -3795,81 +3944,273 @@ describe("#27 复核补测：chapter / version 列表游标错误路径 → requ
       expect((await mustReadChapter(ctx, chapterId)).status).toBe("APPROVED");
     });
 
-    it("并发迁入 REVIEWING 后必须按锁内新状态拒绝，不能凭旧快照保存草稿", async () => {
-      const ctx = await seedTenant();
-      const projectId = await seedProject(ctx);
-      const chapterId = await seedEditableChapter(ctx, projectId, 1, "USER_REVIEW");
-      const firstReadCompleted = createDeferredSignal();
-      const releaseFirstRead = createDeferredSignal();
-      let shouldBlockFirstRead = true;
-
-      // 把 service 的首次章节读取卡住，确定性打开「旧 USER_REVIEW 快照 → 并发 REVIEWING → saveDraft」窗口。
-      const gatedTransaction: WithTenantTransaction = (tenantCtx, fn) =>
-        withTenantTransaction(tenantCtx, (db) => {
-          const chapters: ChapterRepository = {
-            listChapters: db.chapters.listChapters.bind(db.chapters),
-            findChapterById: async (id) => {
-              const found = await db.chapters.findChapterById(id);
-              if (shouldBlockFirstRead) {
-                shouldBlockFirstRead = false;
+    it.each(["save", "discard"] as const)(
+      "#204 %s 并发迁入 REVIEWING 后必须按锁内新状态拒绝",
+      async (operation) => {
+        const ctx = await seedTenant();
+        const projectId = await seedProject(ctx);
+        const chapterId = await seedEditableChapter(ctx, projectId, 1, "USER_REVIEW");
+        if (operation === "discard") {
+          await service.saveDraft(ctx, {
+            chapterId,
+            draftContentTemp: "不得清理",
+            draftSessionId: createUuidV7(),
+            expectedRevision: 4,
+            expectedBaseGitRef: null,
+            expectedDraftRevision: 1
+          });
+        }
+        const firstReadCompleted = createDeferredSignal();
+        const releaseFirstRead = createDeferredSignal();
+        // 让另一事务在首次可见性读和持锁读取之间提交状态迁移。
+        const gatedTransaction: WithTenantTransaction = (tenantCtx, fn, options) =>
+          withTenantTransaction(
+            tenantCtx,
+            async (db) => {
+              const read = db.chapters.findChapterById.bind(db.chapters);
+              const spy = vi.spyOn(db.chapters, "findChapterById").mockImplementationOnce(async (id) => {
+                const found = await read(id);
                 firstReadCompleted.resolve();
                 await releaseFirstRead.promise;
+                return found;
+              });
+              try {
+                return await fn(db);
+              } finally {
+                spy.mockRestore();
               }
-              return found;
             },
-            findRecentPublishedBefore: db.chapters.findRecentPublishedBefore.bind(db.chapters),
-            insertChapter: db.chapters.insertChapter.bind(db.chapters),
-            updateChapterStatus: db.chapters.updateChapterStatus.bind(db.chapters),
-            lockChapterForReviewDecision: db.chapters.lockChapterForReviewDecision.bind(db.chapters),
-            lockChapterForDraftSave: db.chapters.lockChapterForDraftSave.bind(db.chapters),
-            saveDraft: db.chapters.saveDraft.bind(db.chapters),
-            publishGitRef: db.chapters.publishGitRef.bind(db.chapters),
-            clearPublishedDraftIfCurrent: db.chapters.clearPublishedDraftIfCurrent.bind(db.chapters),
-            lockChapterRevision: db.chapters.lockChapterRevision.bind(db.chapters),
-            revertGitRef: db.chapters.revertGitRef.bind(db.chapters),
-            transitionChapterState: db.chapters.transitionChapterState.bind(db.chapters)
-          };
-          return fn({ ...db, chapters });
-        });
-      const gatedService = createTestChapterService(
-        fakeGit.port,
-        testConflictCurrent,
-        withIdempotentUnitOfWork,
-        gatedTransaction
-      );
-      const saveOutcome = gatedService
-        .saveDraft(ctx, {
-          chapterId,
-          draftContentTemp: "不应落库的并发草稿",
-          expectedDraftRevision: 1,
-          draftSessionId: createUuidV7()
-        })
-        .then(
-          (value) => ({ kind: "resolved" as const, value }),
+            options
+          );
+        const gatedService = createTestChapterService(
+          fakeGit.port,
+          testConflictCurrent,
+          createIdempotentUnitOfWork({ withTenantTransaction: gatedTransaction }).withIdempotentUnitOfWork,
+          gatedTransaction
+        );
+        const command =
+          operation === "save"
+            ? gatedService.saveDraft(ctx, {
+                chapterId,
+                draftContentTemp: "不应落库的并发草稿",
+                expectedRevision: 4,
+                expectedBaseGitRef: null,
+                expectedDraftRevision: 1,
+                draftSessionId: createUuidV7()
+              })
+            : gatedService.discardDraft(
+                ctx,
+                mkReq(),
+                { chapterId, expectedDraftRevision: 2 },
+                mkOpts("chapter.draft.discard")
+              );
+        const outcome = command.then(
+          () => ({ kind: "resolved" as const }),
           (error: unknown) => ({ kind: "rejected" as const, error })
         );
-
-      await firstReadCompleted.promise;
-      try {
-        await transitionChapter(ctx, chapterId, "USER_REVIEW", "REVIEWING");
-      } finally {
-        releaseFirstRead.resolve();
+        try {
+          await Promise.race([
+            firstReadCompleted.promise,
+            outcome.then(() => {
+              throw new Error("草稿命令绕过可见性读取");
+            })
+          ]);
+          await transitionChapter(ctx, chapterId, "USER_REVIEW", "REVIEWING");
+        } finally {
+          releaseFirstRead.resolve();
+          await outcome;
+        }
+        expect(await outcome).toMatchObject({
+          kind: "rejected",
+          error: {
+            code: "chapter.edit_not_allowed",
+            httpStatus: 422,
+            params: { chapter_id: chapterId, status: "REVIEWING" }
+          }
+        });
+        expect(await mustReadChapter(ctx, chapterId)).toMatchObject({
+          status: "REVIEWING",
+          draftContentTemp: operation === "save" ? null : "不得清理",
+          draftRevision: operation === "save" ? 1 : 2
+        });
+        expect(await chapterEventKinds(ctx, chapterId)).not.toContain("chapter.draft_discarded");
       }
+    );
 
-      const outcome = await saveOutcome;
-      expect(outcome.kind).toBe("rejected");
-      if (outcome.kind !== "rejected") throw new Error("并发迁入 REVIEWING 后 saveDraft 不应成功");
-      expect(outcome.error).toMatchObject({
-        code: "chapter.edit_not_allowed",
-        httpStatus: 422,
-        params: { chapter_id: chapterId, status: "REVIEWING" }
+    it.each(["save", "discard"] as const)(
+      "%s 等锁期间项目软删且章节刚变为可编辑，不能拼接两个时点的权限",
+      async (operation) => {
+        const ctx = await seedTenant();
+        const projectId = await seedProject(ctx);
+        const { chapterId, draftRevision } = await seedChapterWithDraft(ctx, projectId, 1, "保留草稿");
+        await transitionChapter(ctx, chapterId, "BACKLOG", "DRAFTING");
+        await transitionChapter(ctx, chapterId, "DRAFTING", "REVIEWING");
+        const before = await mustReadChapter(ctx, chapterId);
+        let outcome: Promise<unknown> | undefined;
+        try {
+          await client.system.begin(async (tx) => {
+            // 原子切换可见状态。旧实现会先读到尚未软删的项目，再等到新的 USER_REVIEW 行。
+            await tx`UPDATE projects SET deleted_at=now() WHERE id=${projectId}`;
+            await tx`UPDATE chapters SET status='USER_REVIEW', revision=revision+1 WHERE id=${chapterId}`;
+            const command =
+              operation === "save"
+                ? service.saveDraft(ctx, {
+                    chapterId,
+                    draftContentTemp: "不能覆盖",
+                    draftSessionId: createUuidV7(),
+                    expectedRevision: 1,
+                    expectedBaseGitRef: null,
+                    expectedDraftRevision: draftRevision
+                  })
+                : service.discardDraft(
+                    ctx,
+                    mkReq(),
+                    { chapterId, expectedDraftRevision: draftRevision },
+                    mkOpts("chapter.draft.discard")
+                  );
+            outcome = command.catch((error: unknown) => error);
+            await vi.waitUntil(
+              async () => {
+                const [row] = await tx`
+                  SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+                `;
+                return row !== undefined;
+              },
+              { interval: 10, timeout: 5_000 }
+            );
+          });
+        } finally {
+          await outcome;
+        }
+        expect(await mustReadChapter(ctx, chapterId)).toMatchObject({
+          status: "USER_REVIEW",
+          draftRevision,
+          draftContentTemp: before.draftContentTemp,
+          draftSessionId: before.draftSessionId,
+          draftUpdatedAt: before.draftUpdatedAt
+        });
+        expect(await chapterEventKinds(ctx, chapterId)).not.toContain("chapter.draft_discarded");
+        expect(await outcome).toMatchObject({
+          code: "chapter.not_found",
+          httpStatus: 404,
+          params: { chapter_id: chapterId }
+        });
+      }
+    );
+
+    it("#204 仓储 CAS 单独拒绝旧版本，服务拒绝非丢弃 scope", async () => {
+      const ctx = await seedTenant();
+      const projectId = await seedProject(ctx);
+      const chapterId = await seedEditableChapter(ctx, projectId, 1, "APPROVED");
+      await service.saveDraft(ctx, {
+        chapterId,
+        draftContentTemp: "真实内容",
+        draftSessionId: createUuidV7(),
+        expectedRevision: 5,
+        expectedBaseGitRef: null,
+        expectedDraftRevision: 1
       });
-      expect(await mustReadChapter(ctx, chapterId)).toMatchObject({
-        status: "REVIEWING",
-        draftContentTemp: null,
-        draftRevision: 1
+      const before = await mustReadChapter(ctx, chapterId);
+      expect(
+        await withTenantTransaction(ctx, (db) =>
+          db.chapters.discardDraftIfCurrent({
+            chapterId,
+            expectedDraftRevision: 1
+          })
+        )
+      ).toBeNull();
+      await expect(async () =>
+        service.discardDraft(ctx, mkReq(), { chapterId, expectedDraftRevision: 2 }, mkOpts("chapter.publish"))
+      ).rejects.toMatchObject({
+        code: "request.invalid_idempotency_key"
       });
+      expect(await mustReadChapter(ctx, chapterId)).toEqual(before);
     });
+
+    it.each(["CAS", "event", "snapshot"] as const)(
+      "#204 %s 故障完整回滚 L2、事件和成功快照",
+      async (fault) => {
+        const ctx = await seedTenant();
+        const projectId = await seedProject(ctx);
+        const chapterId = await seedEditableChapter(ctx, projectId, 1, "USER_REVIEW");
+        await service.saveDraft(ctx, {
+          chapterId,
+          draftContentTemp: "不能丢失",
+          expectedRevision: 4,
+          expectedBaseGitRef: null,
+          expectedDraftRevision: 1,
+          draftSessionId: createUuidV7()
+        });
+        const before = await mustReadChapter(ctx, chapterId);
+        const events = await chapterEventKinds(ctx, chapterId);
+        const command = { chapterId, expectedDraftRevision: 2 };
+        const opts = mkOpts("chapter.draft.discard");
+        let reached = 0;
+        const injected: WithTenantTransaction = (tenantCtx, fn, options) =>
+          withTenantTransaction(
+            tenantCtx,
+            async (db) => {
+              const append = db.eventStore.append.bind(db.eventStore);
+              const mark = db.idempotency.markSucceeded.bind(db.idempotency);
+              // 在真实 SQL 已执行、事务尚未提交的边界注入故障。CAS 模拟锁值仍命中却返回零行。
+              const spy =
+                fault === "CAS"
+                  ? vi.spyOn(db.chapters, "discardDraftIfCurrent").mockImplementationOnce(() => {
+                      reached++;
+                      return Promise.resolve(null);
+                    })
+                  : fault === "event"
+                    ? vi.spyOn(db.eventStore, "append").mockImplementationOnce(async (event) => {
+                        await append(event);
+                        reached++;
+                        throw new Error("event fault");
+                      })
+                    : vi.spyOn(db.idempotency, "markSucceeded").mockImplementationOnce(async (input) => {
+                        await mark(input);
+                        reached++;
+                        throw new Error("snapshot fault");
+                      });
+              try {
+                return await fn(db);
+              } finally {
+                spy.mockRestore();
+              }
+            },
+            options
+          );
+        const failing = createTestChapterService(
+          fakeGit.port,
+          testConflictCurrent,
+          createIdempotentUnitOfWork({ withTenantTransaction: injected }).withIdempotentUnitOfWork,
+          injected
+        );
+        const result = failing.discardDraft(ctx, mkReq(), command, opts);
+        if (fault === "CAS")
+          await expect(result).rejects.toMatchObject({ code: "system.unknown", httpStatus: 500 });
+        else await expect(result).rejects.toThrow(fault + " fault");
+        expect(reached).toBe(1);
+        expect(await mustReadChapter(ctx, chapterId)).toEqual(before);
+        expect(await chapterEventKinds(ctx, chapterId)).toEqual(events);
+        const records = await client.system`SELECT status, response_status, error_code FROM idempotency_keys
+          WHERE tenant_id=${ctx.tenantId} AND idempotency_key=${opts.idempotencyKey}`;
+        expect(records).toEqual([
+          {
+            status: fault === "CAS" ? "failed_final" : "failed_retryable",
+            response_status: 500,
+            error_code: "system.unknown"
+          }
+        ]);
+        if (fault !== "CAS") {
+          await expect(service.discardDraft(ctx, mkReq(), command, opts)).resolves.toMatchObject({
+            replayed: false,
+            result: { chapterId, discarded: true, draftRevision: 3 }
+          });
+          expect(
+            (await chapterEventKinds(ctx, chapterId)).filter((kind) => kind === "chapter.draft_discarded")
+          ).toHaveLength(1);
+        }
+      }
+    );
 
     it.each(["BACKLOG", "DRAFTING", "REVIEWING", "REVISING", "BLOCKED"] as const)(
       "状态门禁：%s 状态 → chapter.edit_not_allowed(422)，草稿不落库",
@@ -3901,6 +4242,8 @@ describe("#27 复核补测：chapter / version 列表游标错误路径 → requ
           service.saveDraft(ctx, {
             chapterId,
             draftContentTemp: "不该被保存",
+            expectedRevision: 1,
+            expectedBaseGitRef: null,
             expectedDraftRevision: 1,
             draftSessionId: createUuidV7()
           })
@@ -3923,6 +4266,8 @@ describe("#27 复核补测：chapter / version 列表游标错误路径 → requ
       await service.saveDraft(ctx, {
         chapterId,
         draftContentTemp: "第一次保存",
+        expectedRevision: 4,
+        expectedBaseGitRef: null,
         expectedDraftRevision: 1,
         draftSessionId: firstSession
       });
@@ -3932,6 +4277,8 @@ describe("#27 复核补测：chapter / version 列表游标错误路径 → requ
         service.saveDraft(ctx, {
           chapterId,
           draftContentTemp: "第二次（陈旧锁，应被拒）",
+          expectedRevision: 4,
+          expectedBaseGitRef: null,
           expectedDraftRevision: 1,
           draftSessionId: createUuidV7()
         })
@@ -3976,6 +4323,8 @@ describe("#27 复核补测：chapter / version 列表游标错误路径 → requ
       const result = await draftScanService.saveDraft(ctx, {
         chapterId,
         draftContentTemp: "这段正文含违禁草稿词但仍应保存",
+        expectedRevision: 4,
+        expectedBaseGitRef: null,
         expectedDraftRevision: 1,
         draftSessionId: createUuidV7()
       });
@@ -3993,6 +4342,8 @@ describe("#27 复核补测：chapter / version 列表游标错误路径 → requ
         service.saveDraft(ctxA, {
           chapterId: createUuidV7(),
           draftContentTemp: "x",
+          expectedRevision: 1,
+          expectedBaseGitRef: null,
           expectedDraftRevision: 1,
           draftSessionId: createUuidV7()
         })
@@ -4004,6 +4355,8 @@ describe("#27 复核补测：chapter / version 列表游标错误路径 → requ
         service.saveDraft(ctxB, {
           chapterId,
           draftContentTemp: "x",
+          expectedRevision: 4,
+          expectedBaseGitRef: null,
           expectedDraftRevision: 1,
           draftSessionId: createUuidV7()
         })

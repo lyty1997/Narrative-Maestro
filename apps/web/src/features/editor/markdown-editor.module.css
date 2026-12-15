@@ -1,0 +1,229 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：为富文本和源码提供可换行布局、可辨格式和紧凑的窄屏工具栏。
+ */
+
+.editor {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.8rem;
+  line-height: 1.6;
+  color: #202b27;
+  overflow-wrap: anywhere;
+}
+.header,
+.tools,
+.extraTools,
+.link {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  min-width: 0;
+  gap: 0.4rem;
+}
+.header {
+  justify-content: space-between;
+}
+.editor p {
+  margin: 0;
+}
+.editor :is(button, select, input) {
+  background: #fff;
+  color: #214936;
+  border: 1px solid #bacac0;
+  border-radius: 0.5rem;
+  font: inherit;
+  font-size: 0.91rem;
+  min-height: 2.5rem;
+  min-width: 2.4rem;
+  padding: 0.35rem 0.65rem;
+  max-width: 100%;
+}
+.editor :is(button, select) {
+  cursor: pointer;
+}
+.editor :is(button, select):hover:not(:disabled) {
+  background: #edf5ee;
+}
+.editor button[aria-pressed="true"]:not(:disabled) {
+  color: #fff;
+  background: #235b44;
+  border-color: #235b44;
+}
+.editor :disabled {
+  color: #667269;
+  background: #f5f6f5;
+  cursor: not-allowed;
+}
+.editor :focus-visible {
+  outline: 3px solid #317252;
+  outline-offset: 2px;
+}
+.tools {
+  border-bottom: 1px solid #d6e1d9;
+  background: #f6f9f6;
+  border-radius: 0.8rem 0.8rem 0 0;
+  padding: 0.6rem;
+}
+.extra {
+  min-width: 0;
+}
+.extra summary {
+  padding: 0.55rem 0.25rem;
+  cursor: pointer;
+  color: #214936;
+  font-size: 0.91rem;
+  font-weight: 600;
+}
+.extra[open] {
+  flex-basis: 100%;
+}
+.extraTools {
+  border-top: 1px solid #d6e1d9;
+  padding-top: 0.4rem;
+}
+.link {
+  flex-basis: 100%;
+  order: 1;
+}
+.link label {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+  min-width: 0;
+  flex: 1 1 16rem;
+}
+.link input {
+  flex: 1 1 10rem;
+  min-width: 0;
+}
+.link span {
+  color: #902e20;
+}
+.source,
+.surface {
+  margin: 0;
+  min-width: 0;
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid #b9cec0;
+  border-radius: 0.8rem;
+  background: #fff;
+}
+.source,
+.rich :global(.tiptap) {
+  min-height: 19rem;
+  max-height: 65vh;
+  overflow: auto;
+  padding: clamp(0.9rem, 2.5vw, 1.65rem);
+  line-height: 1.95;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  color: inherit;
+}
+.source {
+  font:
+    0.95rem/1.8 ui-monospace,
+    monospace;
+  resize: vertical;
+}
+/* 在创建 ProseMirror 之前就确定超长段落的断行方式，避免反复扫描同一个长词。 */
+.editor[data-long-line="true"] :is(.rich [contenteditable], pre) {
+  line-break: anywhere;
+}
+textarea.source[wrap="off"] {
+  white-space: pre;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+textarea.source {
+  height: 50vh;
+}
+.rich :global(.tiptap) {
+  font-size: 1.07rem;
+  border-radius: 0 0 0.8rem 0.8rem;
+  position: relative;
+}
+.rich :global(.tiptap):focus-visible {
+  outline-offset: -3px;
+}
+.rich :is(p, ul, ol, blockquote, h1, h2, h3, h4, pre, hr) {
+  margin: 0.7em 0;
+}
+.rich :is(h1, h2, h3, h4) {
+  line-height: 1.45;
+  letter-spacing: 0.02em;
+}
+.rich :is(ul, ol) {
+  padding-inline-start: 1.7em;
+}
+.rich li p {
+  margin: 0.15rem 0;
+}
+.rich blockquote {
+  padding: 0.25rem 0.85rem;
+  color: #38584a;
+  border-left: 3px solid #88a695;
+  background: #f5f8f3;
+}
+.rich :is(code, pre) {
+  font-family: ui-monospace, monospace;
+  border-radius: 0.4rem;
+  background: #eff3f1;
+  white-space: pre-wrap;
+}
+.rich code {
+  padding: 0.12rem 0.25rem;
+}
+.rich pre {
+  padding: 0.85rem;
+}
+.rich a {
+  color: #135e55;
+  text-decoration: underline;
+}
+.rich hr {
+  border: none;
+  border-top: 1px solid #849b8d;
+}
+.rich :global(.ProseMirror-selectednode) {
+  outline: 2px solid #317252;
+}
+.hint,
+.error {
+  padding: 0.75rem 0.95rem;
+  background: #fff6df;
+  color: #704817;
+  border-radius: 0.65rem;
+}
+.error {
+  background: #fff1ee;
+  color: #882f23;
+}
+@media (max-width: 540px) {
+  .editor :is(button, select, input) {
+    font-size: 1rem;
+    min-height: 2.75rem;
+  }
+  .tools {
+    gap: 0.16rem;
+    padding: 0.2rem;
+  }
+  .tools :is(button, select),
+  .extra summary {
+    padding-inline: 0.16rem;
+  }
+  .tools button {
+    font-size: 0.91rem;
+  }
+  .editor {
+    gap: 0.45rem;
+  }
+  .rich :global(.tiptap) {
+    font-size: 1rem;
+  }
+}

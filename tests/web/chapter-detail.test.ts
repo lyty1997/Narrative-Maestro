@@ -23,6 +23,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { disposeDefaultAuthEpochCoordinator } from "../../apps/web/src/api/browser-auth-epoch-platform.ts";
 import { ApiClientContractError } from "../../apps/web/src/api/client.ts";
+import { WorkspaceActivityPublisherProvider } from "../../apps/web/src/features/workspace/activity-context.tsx";
 import { qk } from "../../apps/web/src/api/query-keys.ts";
 import { createAppQueryClient } from "../../apps/web/src/api/query-policy.ts";
 import { createSessionQueryClientOwner } from "../../apps/web/src/api/session-query-client.ts";
@@ -140,17 +141,21 @@ const slots: ChapterDetailSlots = {
 };
 
 function mount(id = PROJECT, client = appClient(), providedSlots: ChapterDetailSlots = slots) {
+  const publisher = { register: vi.fn(() => () => undefined) };
   const element = (projectId: string) =>
     createElement(
       QueryClientProvider,
       { client },
       createElement(WorkspaceProjectProvider, {
         project: project(projectId),
-        children: createElement(ChapterDetail, { chapterId: CHAPTER, slots: providedSlots })
+        children: createElement(WorkspaceActivityPublisherProvider, {
+          publisher,
+          children: createElement(ChapterDetail, { chapterId: CHAPTER, slots: providedSlots })
+        })
       })
     );
   const view = render(element(id));
-  return { client, view, element };
+  return { client, view, element, publisher };
 }
 
 beforeEach(() => {
@@ -613,12 +618,16 @@ describe("Chapter detail cache", () => {
     clients.add(client);
     mount(PROJECT, client);
     await screen.findByRole("heading", { name: "流放诏书" });
-    act(() => {
-      client.removeQueries({ queryKey: qk.chapter(CHAPTER, false), exact: true });
-    });
-    await waitFor(() => {
+    const errors = vi.spyOn(console, "error");
+    try {
+      act(() => {
+        client.removeQueries({ queryKey: qk.chapter(CHAPTER, false), exact: true });
+      });
       expect(screen.queryByRole("button", { name: /slot/u })).not.toBeInTheDocument();
-    });
+      expect(errors).not.toHaveBeenCalled();
+    } finally {
+      errors.mockRestore();
+    }
     act(() => {
       clients.add(session.rotateSession().client);
     });
@@ -731,7 +740,7 @@ describe("Chapter detail 页面与槽位", () => {
       if (mode === "中间成功尚未渲染") read.mockResolvedValueOnce(success(chapter({ revision: 2 })));
       read
         .mockResolvedValueOnce(failure("system.dependency_unavailable", 503))
-        .mockResolvedValueOnce(success(chapter({ title: "重新确认的章节" })));
+        .mockResolvedValueOnce(success(chapter({ revision: 3, title: "重新确认的章节" })));
       vi.stubGlobal("fetch", read);
       const { client } = mount();
       await screen.findByRole("heading", { name: "流放诏书" });
@@ -1193,9 +1202,17 @@ describe("Chapter detail 页面与槽位", () => {
       reads.push(input);
       return Promise.resolve(success(resource));
     });
-    mount();
+    const { publisher } = mount();
     expect(await screen.findByRole("heading", { name: "流放诏书" })).toBeVisible();
     expect(screen.getByText(label)).toBeVisible();
+    expect(screen.getByText(VOLUME)).not.toBeVisible();
+    expect(publisher.register).toHaveBeenLastCalledWith({
+      generationStatus:
+        draftSubstate === null ? (status === "BACKLOG" ? "尚未开始" : "未在生成") : draftLabel,
+      recentSaveStatus:
+        status === "DRAFTING" ? "有云端草稿" : status === "BACKLOG" ? "尚无正文" : "已有正式版"
+    });
+    fireEvent.click(screen.getByText("章节概况"));
     expect(screen.getByText(draftLabel)).toBeVisible();
     expect(screen.getByText(VOLUME)).toBeVisible();
     expect(screen.getAllByRole("button", { name: `slot ${PROJECT} ${CHAPTER}` })).toHaveLength(5);

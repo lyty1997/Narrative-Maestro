@@ -8,7 +8,7 @@ import { UuidSchema } from "@narrative-maestro/shared";
 import { notFound } from "next/navigation.js";
 import * as React from "react";
 
-import { ChapterDetail } from "../../../../../src/features/chapters/chapter-detail.tsx";
+import { ChapterWorkspace } from "../../../../../src/features/chapters/chapter-workspace.tsx";
 
 export default async function ChapterDetailPage({
   params
@@ -16,5 +16,5 @@ export default async function ChapterDetailPage({
   const { chapterId } = await params;
   const parsed = UuidSchema.safeParse(chapterId);
   if (!parsed.success) notFound();
-  return <ChapterDetail chapterId={parsed.data.toLowerCase()} />;
+  return <ChapterWorkspace chapterId={parsed.data.toLowerCase()} />;
 }

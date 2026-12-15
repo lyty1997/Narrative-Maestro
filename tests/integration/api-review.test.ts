@@ -20,6 +20,7 @@ import type {
 import { DomainError } from "@narrative-maestro/core";
 
 import { createApp } from "../../apps/api/src/app.ts";
+import { createUnexpectedChapterService } from "../helpers/chapter-service.ts";
 import { createUnexpectedOutlineService } from "../helpers/outline-service.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
 import { createUnexpectedDirectorSideService } from "../helpers/director-side-service.ts";
@@ -129,6 +130,8 @@ const DECIDED_CHAPTER: ChapterRecord = {
   draftRevision: 1,
   draftSessionId: null,
   draftUpdatedAt: null,
+  draftBaseChapterRevision: null,
+  draftBaseGitRef: null,
   revision: 9,
   deletedAt: null,
   createdAt: NOW,
@@ -149,20 +152,7 @@ const projectService: ProjectService = {
   patchProject: reject,
   deleteProject: reject
 };
-const chapterService: ChapterService = {
-  createChapter: reject,
-  createReviewDecision: reject,
-  saveDraft: reject,
-  getChapter: reject,
-  getChapterDetail: reject,
-  getChapterWithContent: reject,
-  listChapters: reject,
-  publish: reject,
-  revert: reject,
-  listVersions: reject,
-  getVersion: reject,
-  diffVersions: reject
-};
+const chapterService: ChapterService = createUnexpectedChapterService();
 const ruleService: RuleService = {
   createRule: reject,
   listRules: reject,

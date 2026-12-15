@@ -12,7 +12,7 @@ import { describe, expect, it } from "vitest";
 
 import type { ChapterConflictErrorCode, ChapterRecord } from "@narrative-maestro/core";
 
-import { toChapterConflictCurrent } from "../../apps/api/src/lib/wire/chapter-mapper.ts";
+import { draftToResource, toChapterConflictCurrent } from "../../apps/api/src/lib/wire/chapter-mapper.ts";
 
 const TS = new Date("2026-07-16T01:02:03.000Z");
 const DRAFT_TS = new Date("2026-07-16T04:05:06.000Z");
@@ -37,11 +37,41 @@ const chapter: ChapterRecord = {
   draftRevision: 4,
   draftSessionId: DRAFT_SESSION_ID,
   draftUpdatedAt: DRAFT_TS,
+  draftBaseChapterRevision: 2,
+  draftBaseGitRef: "abcdeff",
   revision: 3,
   deletedAt: null,
   createdAt: TS,
   updatedAt: TS
 };
+
+describe("draftToResource", () => {
+  it("完整草稿只含八个公开字段，空串不会被当作无草稿", () => {
+    expect(draftToResource({ ...chapter, draftContentTemp: "" })).toEqual({
+      chapter_id: CHAPTER_ID,
+      draft_content_temp: "",
+      draft_revision: 4,
+      draft_base_chapter_revision: 2,
+      draft_base_git_ref: "abcdeff",
+      draft_session_id: DRAFT_SESSION_ID,
+      draft_updated_at: DRAFT_TS.toISOString(),
+      has_unpublished_draft: true
+    });
+  });
+
+  it("拒绝六种内部不一致，不能自动清除元数据或臆造草稿来源", () => {
+    for (let mask = 1; mask < 7; mask++) {
+      expect(() =>
+        draftToResource({
+          ...chapter,
+          draftContentTemp: mask & 4 ? "" : null,
+          draftSessionId: mask & 2 ? DRAFT_SESSION_ID : null,
+          draftUpdatedAt: mask & 1 ? DRAFT_TS : null
+        })
+      ).toThrow();
+    }
+  });
+});
 
 describe("toChapterConflictCurrent", () => {
   it("revision_conflict → ChapterSummary，不含正文、latest_review 或 domain 内部字段", () => {
@@ -69,15 +99,20 @@ describe("toChapterConflictCurrent", () => {
     expect(current).not.toHaveProperty("summary");
   });
 
-  it("draft_revision_conflict → DraftConflictCurrent", () => {
-    expect(toChapterConflictCurrent("chapter.draft_revision_conflict", chapter)).toEqual({
-      chapter_id: CHAPTER_ID,
-      draft_revision: 4,
-      draft_content_temp: "未发布正文",
-      draft_updated_at: DRAFT_TS.toISOString(),
-      draft_session_id: DRAFT_SESSION_ID
-    });
-  });
+  it.each(["chapter.draft_revision_conflict", "chapter.draft_base_conflict"] as const)(
+    "%s → DraftConflictCurrent",
+    (code) => {
+      expect(toChapterConflictCurrent(code, chapter)).toEqual({
+        chapter_id: CHAPTER_ID,
+        draft_revision: 4,
+        draft_content_temp: "未发布正文",
+        draft_updated_at: DRAFT_TS.toISOString(),
+        draft_base_chapter_revision: 2,
+        draft_base_git_ref: "abcdeff",
+        draft_session_id: DRAFT_SESSION_ID
+      });
+    }
+  );
 
   it("git_ref_conflict → GitRefConflictCurrent，且不访问外部系统补 latest_version", () => {
     const current = toChapterConflictCurrent("chapter.git_ref_conflict", chapter);
@@ -93,6 +128,7 @@ describe("toChapterConflictCurrent", () => {
   it.each<ChapterConflictErrorCode>([
     "chapter.revision_conflict",
     "chapter.draft_revision_conflict",
+    "chapter.draft_base_conflict",
     "chapter.git_ref_conflict"
   ])("$code 分支都经共享 schema.parse 校验", (code) => {
     expect(() => toChapterConflictCurrent(code, { ...chapter, revision: 0, draftRevision: 0 })).toThrow();

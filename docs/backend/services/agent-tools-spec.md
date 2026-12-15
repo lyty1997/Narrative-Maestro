@@ -132,6 +132,10 @@ L2 表描述的是每个 Agent 的**最大能力命名空间**，不是该 Agent
 `workflow.transition` / `user_decision.apply`。用户确认推进由独立的 `project.stage.advance` application service
 处理，不是 Agent tool call；模型即使输出同名工具请求也必须被 Tool Registry 拒绝。
 
+[直接委托候选 §10.1](../api/m1-api-contract.md)拟给 `director_planning` 限定的 `agent.dispatch`。
+服务端按发起者、项目、当前目标和本次明确意图核实，允许派发一次对应的 `writer_proposal`。只读讨论、灵感和旁路不获派发权。
+Writer 只能返回该次候选，无再派发、直接写入书稿、送审或审批能力。额外工具请求拒绝执行。
+
 `director_side_query` 同样 `agent_tools` 为空，并在 L1 / Context facade 内继续收窄为只读能力：允许统一 LLM 调用、
 上下文请求、证据解析、任务日志与 tool result 审计；禁止业务写入、Agent 调度、用户决策应用和 side-of-side。继承自
 主线程的历史 tool call / result 只是 reference context，不能被 Runtime 当作待执行动作恢复。

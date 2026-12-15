@@ -1,0 +1,283 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：组合受控 Markdown、同步状态、冲突、逐行比较、保存及丢弃命令。
+ */
+
+"use client";
+import * as React from "react";
+import { scrollToPanel } from "../../ui/use-form-focus.ts";
+import { useQueryClient } from "@tanstack/react-query";
+import type { ChapterDetailSlotProps } from "../chapters/chapter-detail.tsx";
+import { editableStatus } from "../chapters/draft-basis.ts";
+import { useChapterWriting } from "../chapters/writing-context.tsx";
+import { LocalComparison } from "../versions/local-comparison.tsx";
+import { DraftConflictPanel } from "./conflict-panel.tsx";
+import { canRequestDiscard } from "./discard.ts";
+import { DiscardDialog } from "./discard-dialog.tsx";
+import { DraftBanner, LocalPrivacy } from "./draft-banner.tsx";
+import { basisLabel } from "./draft-conflict.ts";
+import type { EditorSidebar } from "./editor-sidebar.ts";
+import type { EditorSession, EditorView } from "./editor-session.ts";
+import { useEditorExit, type FinishEditor } from "./leave-editor.tsx";
+import { MarkdownEditor } from "./markdown-editor.tsx";
+import { canRequestPublish } from "./publish.ts";
+import { createPublishPorts } from "./publish-authority.ts";
+import { PublishDialog } from "./publish-dialog.tsx";
+import { SyncStatus } from "./sync-status.tsx";
+import { useDiscard } from "./use-discard.ts";
+import { usePublish } from "./use-publish.ts";
+import styles from "./editor.module.css";
+
+export function EditorPane({
+  session,
+  view,
+  slot,
+  finish,
+  Sidebar
+}: Readonly<{
+  session: EditorSession;
+  view: Extract<EditorView, { kind: "editing" }>;
+  slot: ChapterDetailSlotProps;
+  finish: FinishEditor;
+  Sidebar: EditorSidebar | undefined;
+}>): React.ReactNode {
+  const { sync } = view;
+  const client = useQueryClient();
+  const ports = React.useMemo(() => createPublishPorts(client), [client]);
+  const publish = usePublish(sync, ports);
+  const discard = useDiscard(sync);
+  const state = React.useSyncExternalStore(sync.subscribe, sync.getSnapshot, sync.getSnapshot);
+  const [compare, show] = React.useState(false);
+  const access = useChapterWriting();
+  const pending = React.useSyncExternalStore(access.subscribe, access.sidebarPending, access.sidebarPending);
+  const setPending = React.useCallback(
+    (value: boolean) => {
+      if (!sync.signal.aborted && session.sync === sync) access.setSidebarPending(value);
+    },
+    [access, session, sync]
+  );
+  const first = React.useRef(true);
+  const heading = React.useRef<HTMLHeadingElement>(null);
+  const busy = !publish || !discard || !canRequestPublish(publish.state) || !canRequestDiscard(discard.state);
+  const current = slot.interactive && editableStatus(slot.chapter.status) && session.matches(view);
+  const free = current && !busy && !view.borrowed;
+  const writable =
+    free && (state.kind === "ready" || state.kind === "saving") && !state.conflict && !!state.edit;
+  const canPublish = writable && !pending && sync.canPublish(state.edit);
+  const canDiscard = free && !pending && (state.kind === "ready" || state.kind === "conflict");
+  const { asking, exit, dialog } = useEditorExit({
+    session,
+    view,
+    finish,
+    publish,
+    discard,
+    canPublish,
+    pending,
+    canDiscard
+  });
+  const active = writable && !asking;
+  const activeNow = React.useCallback(() => session.canWrite(view), [session, view]);
+  const savingInput =
+    state.kind === "saving" &&
+    !busy &&
+    !view.borrowed &&
+    !asking &&
+    editableStatus(slot.chapter.status) &&
+    session.owns(view) &&
+    !!state.edit &&
+    sync.canInput(state.edit);
+  const inputAllowed = active || savingInput;
+  const canInput = React.useCallback(() => session.canInput(view), [session, view]);
+  const { onEditorInputChange } = slot;
+  React.useLayoutEffect(() => {
+    session.block(!inputAllowed);
+  }, [session, inputAllowed]);
+  React.useLayoutEffect(() => {
+    if (!savingInput || !onEditorInputChange) return;
+    onEditorInputChange(true);
+    return () => {
+      onEditorInputChange(false);
+    };
+  }, [onEditorInputChange, savingInput]);
+
+  React.useLayoutEffect(() => {
+    if (busy || view.borrowed || asking || !slot.interactive || session.signal.aborted) return;
+    if (state.kind === "stopped") {
+      finish(<p role="alert">编辑权已结束，请重新进入并核对最新稿件。</p>);
+      return;
+    }
+    const seen = state.conflict?.current ?? state.snapshot;
+    const chapter = slot.chapter;
+    // 把本次保存读回的临时版本交还控制器。外部审批、回退或另一设备的进展须重新裁决。
+    const changed =
+      chapter.status !== seen.status ||
+      chapter.revision !== seen.baseline.chapter_revision ||
+      chapter.draft_revision !== seen.baseline.draft_revision ||
+      chapter.git_ref !== seen.baseline.base_git_ref;
+    // 结果未知与冲突拥有各自的核实入口，元数据先更新不能代替作者处理。
+    if (changed && !current && state.kind === "ready") {
+      if (sync.preserveAfterChange(state) && !pending)
+        finish(
+          <p role="status">
+            章节或草稿版本已更新。已保留工作稿，
+            {editableStatus(chapter.status) ? "重新编辑前请核对依据。" : "当前状态暂不能编辑。"}
+          </p>
+        );
+      return;
+    }
+    if (state.kind === "conflict" || state.conflict) {
+      first.current = session.intent !== "discard";
+      return;
+    }
+    if (first.current && current) {
+      first.current = false;
+      heading.current?.focus({ preventScroll: true });
+      if (session.intent !== "discard") scrollToPanel(heading.current);
+      if (session.intent === "discard" && state.kind === "ready" && canDiscard)
+        discard.controller.request(state);
+    }
+  });
+  if (state.kind === "stopped") return null;
+  const { edit, snapshot } = state;
+  const visible = state.conflict?.current ?? snapshot;
+  const awaiting =
+    publish?.state.kind === "unknown" ||
+    publish?.state.kind === "read_failed" ||
+    discard?.state.kind === "unknown" ||
+    discard?.state.kind === "read_failed";
+  return (
+    <section className={styles["pane"]} aria-label="编辑工作稿">
+      <h2 ref={heading} tabIndex={-1}>
+        编辑章节正文
+      </h2>
+      <div className={styles["actions"]} role="group" aria-label="工作稿操作">
+        <button
+          type="button"
+          className={styles["primary"]}
+          disabled={!canPublish}
+          onClick={() => {
+            if (publish && activeNow() && !access.sidebarPending()) void publish.controller.request(state);
+          }}
+        >
+          保存版本
+        </button>
+        <button
+          type="button"
+          disabled={!canDiscard || state.kind === "conflict"}
+          onClick={() => {
+            if (canDiscard && !access.sidebarPending() && session.matches(view))
+              discard.controller.request(state);
+          }}
+        >
+          丢弃
+        </button>
+        <button
+          type="button"
+          disabled={!slot.interactive || view.borrowed || (busy && !awaiting)}
+          onClick={exit}
+        >
+          退出编辑
+        </button>
+      </div>
+      {visible.draft.has_unpublished_draft ? (
+        <DraftBanner updated={visible.draft.draft_updated_at}>
+          <p>
+            云端草稿第 {visible.draft.draft_revision} 版{state.dirty ? "。本页还有未同步修改。" : null}
+          </p>
+        </DraftBanner>
+      ) : null}
+      <details className={styles["hint"]}>
+        <summary>查看工作稿的版本信息</summary>
+        <p>{basisLabel(visible.baseline)}</p>
+      </details>
+      {view.borrowed ? <p role="status">本页正在核实审核决定或版本恢复，已暂停编辑。</p> : null}
+      {!busy ? <SyncStatus sync={sync} /> : null}
+      {!current &&
+      !busy &&
+      slot.interactive &&
+      !view.borrowed &&
+      state.kind !== "saving" &&
+      state.kind !== "unknown" &&
+      state.kind !== "checking" ? (
+        <p role="alert">本页依据已变化，已暂停编辑。请保全最新正文后重新进入。</p>
+      ) : null}
+      {publish ? <PublishDialog {...publish} /> : null}
+      {discard ? <DiscardDialog {...discard} /> : null}
+      {state.kind === "conflict" && !busy ? (
+        <DraftConflictPanel
+          sync={sync}
+          compare={LocalComparison}
+          readOnly={!current}
+          {...(canDiscard
+            ? {
+                onRequestDiscard: (seen) => {
+                  const live = sync.conflictState();
+                  if (live?.conflict === seen && session.matches(view)) discard.controller.request(live);
+                }
+              }
+            : {})}
+        />
+      ) : null}
+      {edit || pending ? (
+        <div className={styles["workspace"]} data-sidebar={!!Sidebar && !state.conflict}>
+          {edit && !state.conflict ? (
+            <div className={styles["main"]}>
+              {snapshot.published !== null ? (
+                <button
+                  type="button"
+                  aria-expanded={compare}
+                  onClick={() => {
+                    if (session.owns(view)) show(!compare);
+                  }}
+                >
+                  {compare ? "收起对比" : "对比当前版本"}
+                </button>
+              ) : null}
+              {compare && snapshot.published !== null ? (
+                <LocalComparison
+                  base={{ label: "正式版 A", markdown: snapshot.published }}
+                  head={{ label: "本页工作稿 B", markdown: edit.content }}
+                />
+              ) : null}
+              <div
+                inert={
+                  !inputAllowed &&
+                  (busy || view.borrowed || asking || !slot.interactive || state.kind === "saving")
+                }
+              >
+                <MarkdownEditor
+                  value={edit.content}
+                  mode={
+                    state.kind === "failed" ||
+                    state.kind === "unknown" ||
+                    state.kind === "checking" ||
+                    (!current && slot.interactive && state.kind === "ready" && !busy && !view.borrowed)
+                      ? "read-only"
+                      : "edit"
+                  }
+                  onChange={(value) => {
+                    if (canInput()) sync.change(value);
+                  }}
+                />
+              </div>
+            </div>
+          ) : null}
+          {Sidebar ? (
+            <Sidebar
+              chapter={slot.chapter}
+              inputAllowed={inputAllowed}
+              canInput={canInput}
+              writable={active}
+              signal={sync.signal}
+              canWrite={activeNow}
+              onPendingChange={setPending}
+            />
+          ) : null}
+        </div>
+      ) : null}
+      <LocalPrivacy />
+      {dialog}
+    </section>
+  );
+}

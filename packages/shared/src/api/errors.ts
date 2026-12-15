@@ -65,6 +65,7 @@ export const ERROR_CODES = [
   "chapter.number_conflict",
   "chapter.revision_conflict",
   "chapter.draft_revision_conflict",
+  "chapter.draft_base_conflict",
   "chapter.git_ref_conflict",
   "chapter.invalid_transition",
   "chapter.streaming_locked",
@@ -129,6 +130,7 @@ export const ERROR_HTTP_STATUS: Readonly<Record<ErrorCode, number>> = {
   "chapter.number_conflict": 409,
   "chapter.revision_conflict": 409,
   "chapter.draft_revision_conflict": 409,
+  "chapter.draft_base_conflict": 409,
   "chapter.git_ref_conflict": 409,
   "chapter.invalid_transition": 409,
   "chapter.streaming_locked": 423,
@@ -155,6 +157,7 @@ export const CONFLICT_ERROR_CODES = [
   "rule.revision_conflict",
   "chapter.revision_conflict",
   "chapter.draft_revision_conflict",
+  "chapter.draft_base_conflict",
   "chapter.git_ref_conflict"
 ] as const satisfies readonly ErrorCode[];
 export type ConflictErrorCode = (typeof CONFLICT_ERROR_CODES)[number];

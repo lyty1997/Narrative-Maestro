@@ -46,6 +46,7 @@ export function canonicalizeRuleListFilters(filters: RuleQueryFilters = {}): Can
 }
 
 const ruleListRootKey = (projectId: string) => ["rules", "list", projectId] as const;
+const chapterDiffRootKey = (chapterId: string) => ["chapters", "diff", chapterId] as const;
 const chapterDetailRootKey = (chapterId: string) => ["chapters", "detail", chapterId] as const;
 
 function chapterDetailKey(
@@ -84,12 +85,23 @@ export const qk = {
   chapterVersionContent: (chapterId: string, sha: string) =>
     ["chapters", "versions", chapterId, sha] as const,
   chapterDiff: (chapterId: string, baseSha: string, headSha: string) =>
-    ["chapters", "diff", chapterId, baseSha, headSha] as const
+    [...chapterDiffRootKey(chapterId), baseSha, headSha] as const
 } as const;
+
+/** 本章访问已被撤销时同时覆盖详情、草稿、历史正文和比较。前缀只用于匹配与清理。 */
+export function chapterReadPrefixes(chapterId: string): readonly (readonly string[])[] {
+  return [
+    qk.chapterRoot(chapterId),
+    qk.chapterDraft(chapterId),
+    qk.chapterVersions(chapterId),
+    chapterDiffRootKey(chapterId)
+  ];
+}
 
 export type ProjectListQueryKey = ReturnType<typeof qk.projects>;
 export type ProjectDetailQueryKey = ReturnType<typeof qk.project>;
 export type OutlineTreeQueryKey = ReturnType<typeof qk.outlineTree>;
 export type RuleListQueryKey = ReturnType<typeof qk.rules>;
 export type ChapterListQueryKey = ReturnType<typeof qk.chapters>;
+export type ChapterVersionListKey = ReturnType<typeof qk.chapterVersions>;
 export type ChapterDetailQueryKey = ReturnType<typeof qk.chapter>;

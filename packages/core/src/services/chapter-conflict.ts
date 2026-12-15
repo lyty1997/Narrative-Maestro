@@ -21,7 +21,10 @@ import { ConflictDomainError, DomainError } from "../errors.ts";
 
 export type ChapterConflictErrorCode = Extract<
   ConflictErrorCode,
-  "chapter.revision_conflict" | "chapter.draft_revision_conflict" | "chapter.git_ref_conflict"
+  | "chapter.revision_conflict"
+  | "chapter.draft_revision_conflict"
+  | "chapter.draft_base_conflict"
+  | "chapter.git_ref_conflict"
 >;
 
 export type ChapterConflictCurrentMapper = (
@@ -40,6 +43,11 @@ type ChapterConflictInput =
       readonly code: "chapter.draft_revision_conflict";
       readonly chapter: Readonly<ChapterRecord>;
       readonly expectedRevision: number;
+    }
+  | {
+      readonly code: "chapter.draft_base_conflict";
+      readonly chapter: Readonly<ChapterRecord>;
+      readonly reason: "unknown" | "changed";
     }
   | {
       readonly code: "chapter.git_ref_conflict";
@@ -85,6 +93,10 @@ export function makeChapterConflictError(
           actual_revision: input.chapter.draftRevision
         }
       });
+    case "chapter.draft_base_conflict":
+      return new ConflictDomainError(input.code, current, {
+        params: { chapter_id: input.chapter.id, reason: input.reason }
+      });
     case "chapter.git_ref_conflict":
       return new ConflictDomainError(input.code, current, {
         params: {
@@ -94,6 +106,21 @@ export function makeChapterConflictError(
         }
       });
   }
+}
+
+/** 保存与两次发布检查都要核对这份 L2 最初的依据。即使 SHA 没变，审核仍可能推进主版本。 */
+export function draftBaseConflict(
+  toCurrent: ChapterConflictCurrentMapper,
+  chapter: Readonly<ChapterRecord>
+): ConflictDomainError<ChapterConflictErrorCode> | null {
+  if (chapter.draftContentTemp === null) return null;
+  if (chapter.draftBaseChapterRevision === chapter.revision && chapter.draftBaseGitRef === chapter.gitRef)
+    return null;
+  return makeChapterConflictError(toCurrent, {
+    code: "chapter.draft_base_conflict",
+    chapter,
+    reason: chapter.draftBaseChapterRevision === null ? "unknown" : "changed"
+  });
 }
 
 /** 在同一事务内冻结 revision 冲突所需的在审进度，避免详情和 409 的 DTO 漂移。 */

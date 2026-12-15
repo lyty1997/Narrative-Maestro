@@ -68,6 +68,8 @@ Phase 1 采用**偏连载型生产流**。
 - 外部平台同步
 - 平台运营节奏后台
 
+同一 SaaS 可服务多位作者。每人一次创作一部作品，允许提前完结后开新书。作品生命周期、正式前情、暂停与补写边界由[交付范围 §2](phase1-scope.md)约束。M2 质量、容量和预算各有[独立验收](implementation-plan.md)，不能从图谱页面可用推定长篇一致。
+
 ### 2.3 Phase 1 核心目标与非目标
 
 Phase 1 的核心目标是：
@@ -87,6 +89,20 @@ Phase 1 的核心目标是：
 - **中文网文特色能力**
 
 其中，Phase 1 以通用长篇写作系统为统一底座；中文网文相关能力以**题材模板族 + 规则包 + 节奏模块**的形式接入，而不是复制一套独立状态机、知识图谱与 Agent 体系。
+
+### 2.5 手机、外部 Agent 和可选本地服务
+
+网页是可独立使用的创作入口。M3 手机端的[账号级灵感集](frontend/pwa-offline.md)不要求桌面安装或在线。以下两个功能分别跟踪，未排入 M1 或 M2 的交付条件。
+
+| 作者动作 | 允许的行为 | 必须排除的行为 |
+|---|---|---|
+| 在手机上记灵感或添加待办 | 保存、同步、提醒。作者可主动使用平台 AI 或自行打开厂商官方远程入口 | 从笔记、待办、重连或文件变化推断模型调用授权 |
+| [作者主动使用外部 Agent #348](https://github.com/lyty1997/Narrative-Maestro/issues/348) | 作者在自己的客户端发起对话，能以 Director 分工查阅获准材料、提交候选和审阅建议，网页回读同一作品 | 产品直接启动、反向调度或控制第三方 Agent，代管个人订阅登录态，自动批准，隐性追加平台审核费用 |
+| [可选本地常驻服务 #349](https://github.com/lyty1997/Narrative-Maestro/issues/349) | 监听作者选定的 Markdown，双向同步、本地缓存与索引、提醒。可配合 Obsidian、VS Code、Typora | 静默覆盖别处新稿、跨账号索引、擅自切换作品、因文件内容执行指令 |
+
+- 网页、外部客户端和文件同步共享同一份作品及服务端授权与版本检查。断线重传、换书、换账号、撤权、旧任务迟到均要复核。外部建议标明来源，不能替代作者批准。第三方接入方式、正式审核资格、客户端清单、会员权益和交付期次待决。CLI 与 Skill 只是候选。
+- 后台若要进一步处理手机发起的任务，可另评估按 Token 计费的正式模型 API。尚未确定付费主体、授权和上限。不得自动切换到收费路径。平台调用继续遵守[模型网关](backend/services/llm-gateway-spec.md)与[用量规则](cross-cutting/quota-billing.md)。
+- 本地推理只提供约定接口，用户自备 Ollama 等服务。不承诺安装、托管、逐模型适配、硬件支持或调优。按[Ollama 兼容说明](https://docs.ollama.com/api/openai-compatibility)核对所需能力，缺失时明确提示，禁止静默改用云端。接口细节另行确认。
 
 补充：Phase 1 的模板与引导能力优先服务于通用长篇创作场景；中文网文相关能力在第一阶段主要以可扩展接口与少量兼容性结构预留为主，而不作为独立主模式完整落地。
 
@@ -329,6 +345,9 @@ COMPLETED --> [*]
 
 ### 5.4 章节级状态机
 
+> 下图描述已定义的生成与审核路径。[作者首稿候选](backend/api/m1-api-contract.md)拟增加受限的 BACKLOG → REVIEWING。
+> 起稿、保存工作稿与讨论均不推进项目或章节的状态。仅本人明确保存首版并送审才进入审核。
+
 章节级状态机是 Phase 1 的生产主循环。它把"backlog 排期 → Writer 生成 → Reviewer 审核 → Director 转译 → 用户阅读与决策"串成一个可随时中断、可恢复的闭环，确保任何一章都必须经过用户明确阅读后才能进入下一章。
 
 Phase 1 采用 **6 个对外状态 + 1 个子状态字段** 的极简建模。6 个主状态是：`BACKLOG / DRAFTING / REVIEWING / USER_REVIEW / APPROVED / REVISING / BLOCKED`（其中 APPROVED / REVISING / BLOCKED 是 USER_REVIEW 的分支）。`DRAFTING` 内部通过 `draft_substate` 字段承载生产过程的细节（`streaming | paused | done`），对外不单独建模为状态——这是因为"选中→生成中→暂停→已生成"这些中间过渡对用户视角没有增量信息，作为子状态更贴近心智。
@@ -373,12 +392,13 @@ M1 进入 REVIEWING 不等待用户点“开始审核”：Writer generated，�
 事务追加冻结 chapter/git + Rule/author-intent snapshot 的 `review.auto_requested`。AutoReviewCoordinator 以 request event ID
 派生唯一 Reviewer key，页面只显示 queued/running/retrying/failed。正常/重启/重复唤醒最终至多一份报告；failed-final 不无限
 调用模型，章节保持 REVIEWING 并显示稳定失败。M1 UI 只做最长 5 分钟的 GET-only 观察与错误/request/task 披露，不伪造 trace或
-当前状态机不存在的修改/重试入口；显式 failed-final 恢复通道留非阻塞设计 #251。完整恢复见
+当前状态机不存在的修改或重试入口。#162 维持该验收边界。#251 负责另行设计终局失败后的操作，#354 验证 M1 作者可以找回已存文字、继续手改并决定是否重试。原自动审核机制见
 `backend/services/auto-review-spec.md`。
 
 章节状态机的并发与一致性约束（多 tab / 多设备同时操作的处理）详见 §8.8。
 
-作者在 USER_REVIEW / APPROVED 状态下手动编辑章节正文（详见 `frontend/editor-and-author-mode.md`）默认**不改 status**（保留原状态 + commit message `[author] edit: <subject>`），仅在编辑器 toolbar 显式开启 `[ ] 保存后重新提交审核` toggle 时回到 REVIEWING 走二次审核（commit message `[author] re-review: <subject>`）。详细 commit 规约见 `cross-cutting/git-governance.md §2`。
+作者在 USER_REVIEW / APPROVED 下可手动编辑。审核决定针对已加载的正式版本，保留未发布工作稿。保存版本默认保留状态，
+作者选择重审或 Rule 策略要求重审时进入 REVIEWING。详见[章节页面](frontend/m1-frontend-contract.md)与[作者编辑](frontend/editor-and-author-mode.md)。
 
 作者临时加入悬念、伏笔或结构调整时，通过编辑器“本章创作意图”侧栏修改当前 Rule 的版本化 `author_intents`。Reviewer 对冻结
 intent 不以“旧 Outline 未出现”单因子判错，但仍审查硬冲突与执行质量；Rule basis 新于 latest report 时 L3 重审 toggle 强制
@@ -846,6 +866,8 @@ main lease。完整规约见 `docs/backend/agents/director-spec.md §6.1.2`、
 
 ## 9. 导入 / 导出与语义重建
 
+[迁入与确认规则](backend/agents/director-spec.md)按里程碑生效。M1 交付五类 Markdown 原件、卷章归属、确认版、分批阅读和跨卷续写。M2 由 [GraphBuilder](backend/agents/graphbuilder-spec.md) 补跑并区分候选与正式事实。M4 扩展格式及完整导入阶段。下图与 §9.1–9.4 描述完整流程，不要求 M1 先建图或开启自动推进。
+
 导入能力在 Phase 1 被定位为"让用户无缝迁入既有素材"的核心能力——不是简单的文件上传，而是要把散落的 Word、Markdown、自有设定文档，转化为可以立刻继续创作的结构化项目状态。整个导入流程可以用下图概括：
 
 [![导入与语义重建流程静态预览](diagrams/import-semantic-rebuild.archify.png)](diagrams/import-semantic-rebuild.archify.html)
@@ -934,6 +956,10 @@ Phase 1 优先支持以下导出对象：
 Phase 1 的产品理念是：**聊天是主入口，但不是唯一入口**。
 
 系统仍以 Director 对话为主要交互入口，但复杂结构查看、结构编辑、章节审阅、审核处理与版本恢复等能力应落在结构化工作台中完成。
+
+[作者工作台](frontend/director-and-author.md)细化这一原则。作者点“帮我写第一章”就能从空作品拿到一章，
+也可先讨论或直接自己写。Director 管理作者与内部 AI 的对话，按委托读取当前作品并组织 Writer 写作与 Reviewer 审核。
+委托起草的候选与作者工作稿分离，直到作者采纳。作者可以随时接手、改稿和决定是否送审。
 
 **M1 Settings 例外**：M1 最短闭环不注册项目 Settings 导航与 `/projects/{id}/settings`，直接访问固定 404，不放占位页；
 Project PATCH API 保留。完整 Phase 1 设置面板没有取消，由 #180 在 #160 工作台外壳完成后单独确认字段分组、并发/未知结果与
@@ -1080,18 +1106,11 @@ reducer 才处理 sequence / usage / terminal / partial preview；feature hook �
 > **完整规约已拆出**：详见 `docs/frontend/editor-and-author-mode.md`
 >
 > 摘要：
-> - 编辑器：**TipTap** WYSIWYG markdown（基于 ProseMirror，类 Word 体验）
-> - 超出 M1 Markdown 子集的正文保留原文并进入 source-only fail-closed，不允许富文本 round-trip 静默丢结构
-> - 三层草稿保护：L1 localStorage（5s 节流）+ L2 服务端 `draft_content_temp` 字段（5s 静默 / 60s 强制 / beforeunload）+ L3 用户主动 git commit
-> - 启动恢复按 `chapter revision + base git ref + draft revision` 三项围栏裁决；时间戳只展示/排障/GC，不做 last-write-wins
-> - 同 session L2 save 单 in-flight + dirty coalesce；publish 前必须成功 flush 最新 L2 后才冻结请求
-> - L2 完整正文走专用 `GET /chapters/{id}/draft` 且 no-store；显式 discard 以 draft revision + Idempotency-Key 防止 stale tab/未知结果误删，成功后前端才清 L1
-> - publish / 无变化 publish / discard 统一把 L2 content/session/server timestamp 清为 NULL并推进 draft revision；revert 保留草稿
-> - A1 编辑入口：USER_REVIEW + APPROVED 状态显示 `[编辑章节正文]` 按钮
-> - A3 实时指示器（Google Docs 风格）/ A4 三按钮工具栏 / A5 多 tab 冲突弹窗 / A6 状态机过渡
-> - 4 个版本 API：`GET versions` / `GET versions/{sha}` / `GET diff` / `POST revert`
-> - M1 revert 只在 USER_REVIEW / APPROVED 开放；以新前向 commit 恢复，重审 toggle 默认开启且 L2 完整保留，成功后旧 L1/L2
->   基线按新 git ref 进入围栏冲突
+> - [审核决定 D1–D3](frontend/m1-frontend-contract.md)要求取得同章独占权、成功读取正式正文并核对最新报告。通过 A 可保留工作稿 B。
+> - [作者编辑 D4–D7](frontend/editor-and-author-mode.md)保留未修改原文，提供草稿逐行对比。超过 50 万字符仅可阅读正文。
+> - [三层保护](backend/data/eventstore-spec.md)区分本机工作副本与最近发布备份、服务端单份草稿和 Git 正式版本。发布须先同步，回退与审核决定保留草稿。
+> - [跨设备并发](cross-cutting/concurrency-w-plus.md)核对三项版本与原始依据。来源未知或仅章节版本号变化也须重新确认。
+> - [D8 协调升级](cross-cutting/deployment-and-operations.md)先停写。接口与数据模型增量见 [#329](https://github.com/lyty1997/Narrative-Maestro/issues/329)。
 
 #### 10.8.4 Phase 2 演进
 

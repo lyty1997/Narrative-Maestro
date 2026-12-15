@@ -165,7 +165,7 @@ try {
   releaseLost();
   await page.getByText("尚未确认创建结果；继续确认将复用原请求。").waitFor();
   await page.getByRole("button", { name: "继续确认" }).click();
-  await page.getByText("细纲为空，暂不能用于 Writer。").waitFor();
+  await page.getByText(/还没有填写本章细纲/u).waitFor();
   await page.getByRole("button", { name: /第 1 章/u }).waitFor();
   const creates = writes.filter((write) => write.method === "POST");
   assert.equal(creates.length, 2);
@@ -182,6 +182,8 @@ try {
   await page.getByRole("button", { name: "继续新建" }).click();
   create = page.getByRole("form", { name: "创建章节规则" });
   await create.getByLabel("章节号").fill("2");
+  assert.equal(await create.getByLabel("钩子设计 JSON").isVisible(), false);
+  await create.getByText("更多设置（可选）").click();
   await create.getByLabel("卷 ID（留空使用默认卷）").fill(secondVolume);
   await create.getByLabel("本章细纲").fill("第二章细纲");
   const secondResponse = page.waitForResponse(
@@ -223,6 +225,7 @@ try {
   /** @param {number | null} chapter @param {string | null} volume @param {number} expectedCount */
   async function filter(chapter, volume, expectedCount) {
     const form = page.getByRole("form", { name: "规则筛选" });
+    if (!(await form.getByLabel("章节号").isVisible())) await form.getByText(/^筛选章节/u).click();
     await form.getByLabel("章节号").fill(chapter === null ? "" : String(chapter));
     await form.getByLabel("卷 ID").fill(volume ?? "");
     await form.getByRole("button", { name: "应用筛选" }).click();
@@ -281,7 +284,7 @@ try {
     assert.ok(record, `缺少章节 ${chapter} 测试规则`);
     await filter(chapter, record.volume_id, 1);
     const button = page.getByRole("button", {
-      name: `第 ${chapter} 章 · 卷 ${record.volume_id}`,
+      name: `第 ${chapter} 章`,
       exact: true
     });
     await button.click();
@@ -306,6 +309,8 @@ try {
   let edit = page.getByRole("form", { name: "编辑章节规则" });
   const intent = { id: newId(), kind: "suspense", summary: "保留浏览器意图" };
   await edit.getByLabel("本章细纲").fill("断线后匹配的细纲");
+  assert.equal(await edit.getByLabel("写作约束 JSON").isVisible(), false);
+  await edit.getByText("更多设置（可选）").click();
   await edit.getByLabel("写作约束 JSON").fill('{"pov":"second","nested":{"keep":true}}');
   await edit.getByLabel("钩子设计 JSON").fill(JSON.stringify({ ending: "新结尾", author_intents: [intent] }));
   patchFault = { id: matched.id, kind: "matched" };
@@ -397,7 +402,17 @@ try {
   await mobile.goto(`${base}/projects/${project}/rules`);
   await mobile.getByRole("heading", { name: "章节规则", exact: true }).waitFor();
   await mobile.getByRole("button", { name: /第 1 章/u }).click();
-  await mobile.getByRole("form", { name: "编辑章节规则" }).waitFor();
+  const visibleEdit = mobile.getByRole("form", { name: "编辑章节规则" });
+  await visibleEdit.waitFor();
+  const field = visibleEdit.getByLabel("本章细纲");
+  assert.ok(
+    await field.evaluate((node) => {
+      const rect = node.getBoundingClientRect();
+      return rect.top >= 0 && rect.bottom <= innerHeight && document.activeElement === node;
+    }),
+    "点第一章后，编辑区不应留在二十条规则下方的屏幕外"
+  );
+  await mobile.screenshot({ path: join(artifacts, "selected.png") });
   const narrow = await mobile.evaluate(() => ({
     width: window.innerWidth,
     document: document.documentElement.scrollWidth

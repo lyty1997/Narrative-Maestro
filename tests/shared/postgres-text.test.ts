@@ -81,6 +81,8 @@ describe("PostgreSQL text/jsonb wire 边界（#86）", () => {
       DraftPatchRequestSchema.safeParse({
         draft_content_temp: "坏\u0000草稿",
         draft_revision: 1,
+        chapter_revision: 1,
+        base_git_ref: null,
         draft_session_id: UUID,
         client_updated_at: "2026-07-18T00:00:00.000Z"
       }).success

@@ -95,6 +95,7 @@ import {
   chapterPublishResultToVersionResource,
   chapterDetailToResource,
   chapterRecordToResource,
+  draftDiscardToResponse,
   toChapterConflictCurrent
 } from "./lib/wire/chapter-mapper.ts";
 import { directorTurnResultToResponse } from "./lib/wire/director-mapper.ts";
@@ -521,8 +522,9 @@ export async function buildContainer(
       // 版本读（A.11-P4）用同一 GiteaClient 的 GitHistoryReader 面（取 commit message）。
       gitHistoryReader: giteaClient,
       toChapterSnapshot: chapterRecordToResource,
+      toDraftDiscardSnapshot: draftDiscardToResponse,
       toChapterReviewDecisionSnapshot: chapterDetailToResource,
-      // 三类乐观锁冲突的 current 由 wire 边界构造；core 只依赖注入的纯 mapper，不反向依赖 API DTO。
+      // 乐观锁和草稿来源冲突的 current 由 wire 边界构造；core 只依赖注入的纯 mapper，不反向依赖 API DTO。
       toChapterConflictCurrent,
       toRuleConflictCurrent: ruleRecordToResource,
       // publish 结果 → ChapterVersionResource（幂等快照 + 首次响应同一份映射）。

@@ -6,9 +6,9 @@
 
 /**
  * ChapterRepository 的 PG 实现（§6.3）。状态迁移合法性由 service 先校验，本层只做带乐观锁的原子写。
- * 三类乐观锁：updateChapterStatus 用主行 revision；saveDraft 用 draft_revision；publishGitRef 同条 UPDATE 校验三把锁。
+ * 保存、发布和无变化发布同条 UPDATE 校验三把锁和 L2 原始依据。显式丢弃只校验草稿版本。
  */
-import { and, asc, desc, eq, isNotNull, isNull, lt, sql } from "drizzle-orm";
+import { and, asc, desc, eq, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import { z } from "zod";
 
 import type { ChapterId, ProjectId } from "../../context.ts";
@@ -25,6 +25,7 @@ import type {
   ChapterStatusTransition,
   ChapterStateTransition,
   ClearPublishedDraftIfCurrentInput,
+  DraftDiscardInput,
   DraftSaveInput,
   DraftSaveResult,
   LockChapterRevisionInput
@@ -32,6 +33,37 @@ import type {
 import { decodeAndParseCursor, encodeCursor, toPage } from "./cursor.ts";
 import { DraftRevisionConflictError, isUniqueViolation, RepositoryConflictError } from "./errors.ts";
 import { requireRow } from "./mappers.ts";
+
+// 三个入口的 SQL 约束同源。必须区分合法的空引用和未知的原始版本。
+function matchesDraftRequest(input: ClearPublishedDraftIfCurrentInput) {
+  return and(
+    eq(chapters.id, input.chapterId),
+    eq(chapters.revision, input.expectedRevision),
+    eq(chapters.draftRevision, input.expectedDraftRevision),
+    sql`${chapters.gitRef} IS NOT DISTINCT FROM ${input.expectedBaseGitRef}`,
+    isNull(chapters.deletedAt)
+  );
+}
+
+function currentDraft() {
+  return and(
+    isNotNull(chapters.draftContentTemp),
+    eq(chapters.draftBaseChapterRevision, chapters.revision),
+    sql`${chapters.draftBaseGitRef} IS NOT DISTINCT FROM ${chapters.gitRef}`
+  );
+}
+
+// 三条清理路径都在同一次 UPDATE 清除正文、会话、时间和依据，让在途的旧保存失效。
+function clearedDraftColumns() {
+  return {
+    draftContentTemp: null,
+    draftSessionId: null,
+    draftUpdatedAt: null,
+    draftBaseChapterRevision: null,
+    draftBaseGitRef: null,
+    draftRevision: sql`${chapters.draftRevision} + 1`
+  };
+}
 
 const PgPositiveIntegerSchema = z.number().int().positive().max(2_147_483_647);
 // M1 固定 cursor ABI；id 是同 chapter_number 的稳定次级键。旧 shorthand {n} 一次性失效。
@@ -158,8 +190,8 @@ export class PgChapterRepository implements ChapterRepository {
     return rows[0] ?? null;
   }
 
-  async lockChapterForDraftSave(chapterId: ChapterId): Promise<ChapterRecord | null> {
-    // 不带主 revision 条件：草稿命令本身没有主 revision 前置，必须一次锁到最新 active 行后再做状态门禁。
+  async lockChapterForDraftWrite(chapterId: ChapterId): Promise<ChapterRecord | null> {
+    // 锁定最新可见行后才能按状态、请求版本和持久来源分类，不能在这里过滤掉过期请求。
     const rows = await this.tx
       .select()
       .from(chapters)
@@ -177,8 +209,42 @@ export class PgChapterRepository implements ChapterRepository {
         draftContentTemp: input.draftContentTemp,
         draftRevision: sql`${chapters.draftRevision} + 1`,
         draftSessionId: input.draftSessionId,
-        draftUpdatedAt: now
+        draftUpdatedAt: now,
+        draftBaseChapterRevision: sql`${chapters.revision}`,
+        draftBaseGitRef: sql`${chapters.gitRef}`
       })
+      .where(
+        and(
+          matchesDraftRequest(input),
+          input.adoptCurrentBase === true ? undefined : or(isNull(chapters.draftContentTemp), currentDraft())
+        )
+      )
+      .returning({
+        chapterId: chapters.id,
+        draftRevision: chapters.draftRevision,
+        draftBaseChapterRevision: chapters.draftBaseChapterRevision,
+        draftBaseGitRef: chapters.draftBaseGitRef,
+        draftUpdatedAt: chapters.draftUpdatedAt
+      });
+    const row = rows[0];
+    if (row === undefined) {
+      // 保持仓储既有冲突信号。具体冲突由持有行锁的服务按协议分类。
+      throw new DraftRevisionConflictError("草稿条件写入未命中");
+    }
+    if (row.draftUpdatedAt === null || row.draftBaseChapterRevision === null) {
+      throw new Error("草稿条件写入未返回实际时间和来源");
+    }
+    return {
+      ...row,
+      draftBaseChapterRevision: row.draftBaseChapterRevision,
+      draftUpdatedAt: row.draftUpdatedAt
+    };
+  }
+
+  async discardDraftIfCurrent(input: DraftDiscardInput): Promise<ChapterRecord | null> {
+    const rows = await this.tx
+      .update(chapters)
+      .set(clearedDraftColumns())
       .where(
         and(
           eq(chapters.id, input.chapterId),
@@ -186,30 +252,12 @@ export class PgChapterRepository implements ChapterRepository {
           isNull(chapters.deletedAt)
         )
       )
-      .returning({
-        chapterId: chapters.id,
-        draftRevision: chapters.draftRevision,
-        draftUpdatedAt: chapters.draftUpdatedAt
-      });
-    const row = rows[0];
-    if (row === undefined) {
-      // 接口无 null 档，草稿锁冲突只能抛错（service 映射 chapter.draft_revision_conflict）。
-      throw new DraftRevisionConflictError();
-    }
-    return {
-      chapterId: row.chapterId,
-      draftRevision: row.draftRevision,
-      draftUpdatedAt: row.draftUpdatedAt ?? now
-    };
+      .returning();
+    return rows[0] ?? null;
   }
 
   async publishGitRef(input: ChapterPublishInput): Promise<ChapterRecord | null> {
-    // 三锁原子 UPDATE：revision + draft_revision + base git_ref 同时匹配才发布；同条 UPDATE 清空草稿。
-    // 任一不匹配返回 null，service 再读现状区分 revision_conflict / draft_revision_conflict / git_ref_conflict。
-    const baseGitRefCond =
-      input.expectedBaseGitRef === null
-        ? isNull(chapters.gitRef)
-        : eq(chapters.gitRef, input.expectedBaseGitRef);
+    // 最终事务重新核对请求和持久来源后，才允许发布及清理。
     const rows = await this.tx
       .update(chapters)
       .set({
@@ -217,23 +265,10 @@ export class PgChapterRepository implements ChapterRepository {
         // 主行 revision 内部自增（与 updateChapterStatus 一致 + 对齐 eventstore-spec 发布流程的 revision++）：
         // 不接受 caller 传入，杜绝传错跳号 / 回写同版本 / 污染 EventStore before-after revision 证据链。
         revision: sql`${chapters.revision} + 1`,
-        draftContentTemp: null,
-        draftSessionId: null,
-        draftUpdatedAt: null,
-        // 推进草稿锁：发布成功须使所有在途 saveDraft（持发布前 draft_revision）的乐观锁失效，
-        // 否则在途自动保存会把发布前旧草稿写回 draft_content_temp（草稿"诈尸"，lost update）。见契约 §6.3。
-        draftRevision: sql`${chapters.draftRevision} + 1`,
+        ...clearedDraftColumns(),
         updatedAt: new Date()
       })
-      .where(
-        and(
-          eq(chapters.id, input.chapterId),
-          eq(chapters.revision, input.expectedRevision),
-          eq(chapters.draftRevision, input.expectedDraftRevision),
-          baseGitRefCond,
-          isNull(chapters.deletedAt)
-        )
-      )
+      .where(and(matchesDraftRequest(input), currentDraft()))
       .returning();
     return rows[0] ?? null;
   }
@@ -243,28 +278,13 @@ export class PgChapterRepository implements ChapterRepository {
   ): Promise<ChapterRecord | null> {
     // #74：reused+existing 也必须在 tx2 重验与正常 publish 相同的三把锁。单条 UPDATE 既是最终校验，
     // 也是清草稿的线性化点；任一锁失配都不能先清草稿再报冲突。
-    const baseGitRefCond =
-      input.expectedBaseGitRef === null
-        ? isNull(chapters.gitRef)
-        : eq(chapters.gitRef, input.expectedBaseGitRef);
     const rows = await this.tx
       .update(chapters)
       .set({
-        draftContentTemp: null,
-        draftSessionId: null,
-        draftUpdatedAt: null,
-        draftRevision: sql`${chapters.draftRevision} + 1`,
+        ...clearedDraftColumns(),
         updatedAt: new Date()
       })
-      .where(
-        and(
-          eq(chapters.id, input.chapterId),
-          eq(chapters.revision, input.expectedRevision),
-          eq(chapters.draftRevision, input.expectedDraftRevision),
-          baseGitRefCond,
-          isNull(chapters.deletedAt)
-        )
-      )
+      .where(and(matchesDraftRequest(input), currentDraft()))
       .returning();
     return rows[0] ?? null;
   }

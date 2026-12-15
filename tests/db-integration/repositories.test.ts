@@ -615,6 +615,84 @@ describe("A.05-5 Repository 运行时行为", () => {
     expect(events.map((e) => e.streamRevision)).toEqual([3, 2, 1]);
   });
 
+  it("#329 独立仓储：三项请求与持久来源逐一失配时拒绝，空引用与空正文分开", async () => {
+    const ctx = await seedTenant();
+    const insert = makeProjectInsert(ctx.tenantId);
+    const volumeId = await insertProjectWithDefaultVolume(ctx, insert);
+    const chapterId = createUuidV7();
+    await withTenantTransaction(ctx, (db) =>
+      db.chapters.insertChapter({
+        id: chapterId,
+        projectId: insert.id,
+        tenantId: ctx.tenantId,
+        volumeId,
+        chapterNumber: 1,
+        title: "草稿依据"
+      })
+    );
+    const read = () => withTenantTransaction(ctx, (db) => db.chapters.findChapterById(chapterId));
+    const basis = { chapterId, expectedRevision: 1, expectedDraftRevision: 1, expectedBaseGitRef: null };
+    const input = { ...basis, draftSessionId: createUuidV7(), draftContentTemp: "" };
+    const empty = await read();
+    // 无稿时即使预期值全都命中，也不能直接登记版本或凭空清稿。
+    expect(
+      await withTenantTransaction(ctx, (db) =>
+        db.chapters.publishGitRef({ ...basis, gitRef: "a".repeat(40) })
+      )
+    ).toBeNull();
+    expect(
+      await withTenantTransaction(ctx, (db) => db.chapters.clearPublishedDraftIfCurrent(basis))
+    ).toBeNull();
+    for (const mismatch of [
+      { expectedRevision: 2 },
+      { expectedDraftRevision: 2 },
+      { expectedBaseGitRef: "abcdeff" }
+    ]) {
+      await expect(
+        withTenantTransaction(ctx, (db) =>
+          db.chapters.saveDraft({ ...input, ...mismatch, adoptCurrentBase: true })
+        )
+      ).rejects.toThrow(DraftRevisionConflictError);
+      expect(await read()).toEqual(empty);
+    }
+    const first = await withTenantTransaction(ctx, (db) => db.chapters.saveDraft(input));
+    expect(first).toMatchObject({ draftRevision: 2, draftBaseChapterRevision: 1, draftBaseGitRef: null });
+    const update = { ...input, expectedDraftRevision: 2, draftContentTemp: "更新" };
+    for (const [rev, ref] of [
+      [null, null],
+      [2, null],
+      [1, "abcdef0"]
+    ] as const) {
+      await client.system`UPDATE chapters SET draft_base_chapter_revision=${rev},draft_base_git_ref=${ref} WHERE id=${chapterId}`;
+      const before = await read();
+      await expect(withTenantTransaction(ctx, (db) => db.chapters.saveDraft(update))).rejects.toThrow(
+        DraftRevisionConflictError
+      );
+      expect(
+        await withTenantTransaction(ctx, (db) =>
+          db.chapters.publishGitRef({ ...update, gitRef: "b".repeat(40) })
+        )
+      ).toBeNull();
+      expect(
+        await withTenantTransaction(ctx, (db) => db.chapters.clearPublishedDraftIfCurrent(update))
+      ).toBeNull();
+      expect(await read()).toEqual(before);
+    }
+    expect(
+      await withTenantTransaction(ctx, (db) => db.chapters.saveDraft({ ...update, adoptCurrentBase: true }))
+    ).toMatchObject({
+      draftRevision: 3,
+      draftBaseChapterRevision: 1,
+      draftBaseGitRef: null
+    });
+    expect(await read()).toMatchObject({
+      draftContentTemp: "更新",
+      draftRevision: 3,
+      draftBaseChapterRevision: 1,
+      draftBaseGitRef: null
+    });
+  });
+
   // 回归：publishGitRef 必须推进 draft_revision，使发布前抢读到旧 draft_revision 的在途 saveDraft 失效，
   // 否则在途自动保存会把发布前旧草稿写回 draft_content_temp（草稿"诈尸"）。
   it("publishGitRef 推进 draft_revision，使发布前在途 saveDraft 失效（防草稿诈尸）", async () => {
@@ -637,6 +715,8 @@ describe("A.05-5 Repository 运行时行为", () => {
       db.chapters.saveDraft({
         chapterId,
         draftContentTemp: "草稿正文",
+        expectedRevision: 1,
+        expectedBaseGitRef: null,
         expectedDraftRevision: 1,
         draftSessionId: createUuidV7()
       })
@@ -662,6 +742,8 @@ describe("A.05-5 Repository 运行时行为", () => {
         db.chapters.saveDraft({
           chapterId,
           draftContentTemp: "发布前旧草稿（不应被写回）",
+          expectedRevision: 1,
+          expectedBaseGitRef: null,
           expectedDraftRevision: 2,
           draftSessionId: createUuidV7()
         })

@@ -331,7 +331,7 @@ Chapter detail 的 `include_content` 会改变响应字段、Gitea 访问与错�
 | 规则 | stale 15s；cursor 只进 infinite `pageParams` | create/PATCH 不乐观改写任一分页 cache；成功或对账确认目标已达成后失效 `qk.rulesRoot(projectId)` 下全部 filter 变体 |
 | 章节列表 | stale 15s；M1 固定 50 条、cursor 只进 infinite pageParam | create / generate done / review / decision / publish / revert 后按契约 invalidate 当前项目 list |
 | 章节详情 | stale 15s；`include_content` 显式进入 key | 详情变化时 prefix-invalidate `qk.chapterRoot(chapterId)` 下 false/true 两种模式；不得互相覆盖 |
-| L2 chapter draft | 仅编辑器打开期间内存缓存；browser `gcTime` 有界，不持久化；SSR request-local client 为 `Infinity` | save 后写回 revision；discard/publish/logout 后 remove；revert 后 invalidate/refetch 但不清内容，409 时以 current 对账 |
+| L2 chapter draft | 仅在获授权的草稿查看、编辑或确认期间保留在内存，浏览器 `gcTime` 有界，SSR 仅本请求 | save 后更新版本与来源，discard/publish 后核实清理结果，revert/decision 后重新校验，退出清内存 |
 | version content by sha | immutable；`staleTime: Infinity` | sha 内容不可变，不主动失效 |
 
 Retry 规则只作用于 query：只有 transport 在 `fetch` 自身尚未返回 HTTP `Response` 时包装的
@@ -391,8 +391,9 @@ Zustand 只存 UI 状态：当前侧栏折叠、当前打开的弹窗、当前�
 | `*.not_found` | 对路由资源显示 404；对嵌套资源显示局部空态。 |
 | `*.revision_conflict` | 打开 conflict dialog；M1 Outline / Rule 只允许查看/复制本地快照或明确加载服务端版本，不提供一键覆盖、自动 retry / merge。章节草稿走下方独立策略。 |
 | `outline.has_children` | 保留节点与本地表单，refetch tree 并提示先自底向上删除；不得改成级联确认。 |
-| `chapter.draft_revision_conflict` | 走编辑器多 tab 冲突弹窗，详见 `editor-and-author-mode.md`。 |
-| `chapter.git_ref_conflict` | 提示先查看最新版本 / diff，再重新发布。 |
+| `chapter.draft_revision_conflict` | 暂停保存与发布，重读 Chapter 和 Draft，按[编辑器冲突流程](editor-and-author-mode.md)处理。 |
+| `chapter.draft_base_conflict` | 区分原始依据未知与已变化，保留各方并引导显式处理。 |
+| `chapter.git_ref_conflict` | 草稿保存或发布时版本已变，冻结输入，重读后由作者裁决。 |
 | `review.report_not_found` | 不猜测或替换报告；refetch 章节详情，若仍不存在则隐藏决策按钮并显示报告已不可用。 |
 | `review.report_stale` | 当前正文或最新报告已变化；立即 refetch 章节详情，禁止用旧报告自动重试决策。 |
 | `review.auto_request_not_found` | 浏览器不应创建该请求；refetch chapter/auto-review 状态并上报契约损坏，不生成新 review key。 |
@@ -524,6 +525,8 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
 - M1 不支持登录态账号热切换：已认证访问 `/login` 直接回当前应用；过期表单或直接调用 dev-login 若携带有效 session，服务端返回
   `auth.session_already_active` 且不改 cookie，前端只做一次 `auth/me` 对账。切换账号必须严格执行全局 logout → 所有 tab
   anonymous/stale_session → 再 login，新账号不得继承旧操作或页面内存。
+- 本页主动退出须先让编辑器核实最新修改可恢复，或取得本人对未保全部分的明确处置。取消时不进入 transitioning，不发 logout。
+  被动失效及另一页已经启动的退出立即隔离，最后一次本地备份失败也要清内存并提示风险。认证锁不等待章节锁。
 - Auth feature 用 `nm.auth_epoch` 持久 marker 协调 tab。每次 login/logout 在 fetch 前写新的 transitioning epoch；本 tab同步失效，其他 tab 的
   `storage` handler 立即遮住旧 UI、关闭业务 admission、abort 请求/SSE/CSRF、先 checkpoint 可恢复 L1，再清 Query/Zustand/内存 L2
   与 token，但在 marker settled 前不 reload 成旧 cookie 对应页面。发起方完成 auth/me 后以 epoch_id 条件提交 settled，其他 tab 才
@@ -538,7 +541,7 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
 - 每次成功 login/logout/session-expired 都在显示下一页面前轮换上一 epoch 的整个 QueryClient identity，并以 generation key
   remount provider 子树，同时清 Zustand 敏感 UI 与内存 L2 draft；`QueryClient.clear()` 只用于释放退休 client 的 cache/timer，
   不能充当 session isolation。旧 observer 或迟到 mutation callback 即使继续运行也只能访问永久退休的 client，绝不能回填新
-  epoch。该轮换仍必须排在可恢复 L1 checkpoint 之后，不得为提前清 L2 丢失 dirty 正文；不得只 invalidate `authMe` 后让
+  epoch。该轮换排在原持有者最后一次同步本地备份尝试之后。不得只 invalidate `authMe` 后让
   project/chapter/rule 正文短暂暴露给下一用户。L1 作者草稿继续按编辑器版本围栏保留，不在本项无条件删除或跨账号自动恢复。
   持有 auth transition capability 的 controller 必须位于 keyed QueryClientProvider 子树之外、session owner context 之内，不能在
   轮换时把负责完成 auth/me/settled 的自身一起卸载；普通 page/feature 不得直接推进 QueryClient generation。
@@ -570,6 +573,10 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
   delete unknown/确认策略进入 #180 设计门禁，restore 仍需未来独立后端/产品设计，不能把“软删除”描述成已有可恢复 UI。
 
 ### 10.3 Workspace Shell
+
+> §10.3–10.6 保留 M1 已交付基线。[作者工作台](director-and-author.md)定义后续交互。
+> 实施增量时以自然语言输入和对话预览取代下文的 JSON 文本框、内部状态导航及冲突对象直出。
+> 继续复用原来的校验、冲突、对账与恢复协议，范围和接口以[候选 §10.1](../backend/api/m1-api-contract.md)确认为准。
 
 - 左侧导航：INSPIRATION、OUTLINE、RULES、WRITING；M1 不显示 Settings，后续由 #180 恢复。
 - 顶部显示项目标题、当前阶段、最近保存 / 生成状态。
@@ -707,7 +714,7 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
   dialog；`rule.not_found/volume.not_found` refetch Rule selector，不能自动替换 Rule/默认卷重放。结果确认前零 optimistic row；
   success/replay 后 invalidate list，由 Index 按响应精确 chapter ID 导航详情。
 - Chapter base detail 固定 GET `include_content=false` 与 `qk.chapter(chapterId,false)`，不得访问 Gitea或把缺正文视为错误；
-  Writer/Editor 的正文读取使用独立 `qk.chapter(chapterId,true)`。URL projectId 必须等于返回
+  Writer、Reviewer 和 Editor 的正文读取使用独立 `qk.chapter(chapterId,true)`。URL projectId 必须等于返回
   `ChapterResource.project_id`，同 tenant 下跨项目 chapter ID 也按 not-found 收敛并关闭全部 feature slot。
 - 详情基座展示 `chapter_number`、title、status、draft_substate、revision、git_ref 是否存在、未发布草稿摘要；unknown/malformed
   status/substate fail closed。它只提供 Writer、AutoReview/Reviewer、Versions、Editor 的挂载槽，不复制各 feature 的按钮矩阵、
@@ -732,8 +739,8 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
   `USER_REVIEW + latest_review`，invalidate `chapterRoot` false/true 与 chapter list，并把权威 current 交给 Reviewer feature；若其它 tab
   已推进到更高 revision 的 APPROVED/REVISING/BLOCKED 等后续状态，直接接受当前状态，不强求本 tab 必须观察到 USER_REVIEW。
 - failed-final 只显示 #191 的安全错误文案与缩短的 `request_id / task_id`；当前 DTO 没有 `trace_id`，禁止伪造 trace。章节仍锁在
-  REVIEWING，M1 不显示不可达的“修改正文/重新生成/重新审核”按钮，也不无限 polling。显式 retry 或退出 REVIEWING 的状态/API/event/
-  成本边界由非阻塞后续设计 #251 处理。
+  REVIEWING，现有 #162 不显示不可达的“修改正文/重新生成/重新审核”按钮，也不无限 polling。显式 retry 或退出 REVIEWING 的状态/API/event/
+  成本边界由 #251 设计。M1 整体验收另由 [#354](https://github.com/lyty1997/Narrative-Maestro/issues/354) 核对已保存文字的取回、手改与作者主动恢复，不能凭当前只读界面签收。
 - AutoReview 所有权止于上述 REVIEWING 状态、GET 轮询与 handoff；它不渲染报告字段，也不拥有 decision endpoint、action matrix、
   frozen request 或 settlement，这些只归 #165（#245–#247）。
 - Reviewer 折叠面板只消费当前 `USER_REVIEW + latest_review`，M1 固定展示 textual
@@ -742,15 +749,24 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
 - 报告元信息显示 `reviewed_chapter_revision / reviewed_git_ref` 与冻结的 Rule/intent basis。新报告三项
   `reviewed_rule_id / reviewed_rule_revision / reviewed_author_intent_ids` 必须原样显示摘要；legacy all-absent 只提示“历史报告，审核
   基线不可验证”，不得读取 current Rule/intent 伪造历史审核依据，也不因此禁止用户对仍属当前正文的报告作显式决定。
-- 任意合法 summary 成功后章节都只进入 `USER_REVIEW`。前端必须取得 refetch 后的当前 `revision + git_ref + latest_review.id`，并校验
-  `latest_review.chapter_id` 与 route chapter 一致、`latest_review.reviewed_git_ref === chapter.git_ref` 后才启用决策按钮；不能把 review
-  request 的旧 revision 当成 decision revision，也不能只凭 report id 猜测正文仍一致。
-- 仅在上述条件成立时显示 `[确认通过]`、`[修改章节]`、`[阻塞并修复上游]`，分别发送 `APPROVED / REVISING / BLOCKED`。三项对每种
-  conclusion 都可由用户独立选择；M1 不提供可选 `reason` 输入，request 省略该字段。一次点击同步冻结
-  `chapter.review.decision.create:<uuidv7>`、trace 与 `{chapter_revision, review_report_id, decision}`，double-click / in-flight 不能创建
-  第二个 operation。
+- **M1.C.07 D3，先展示本次审核的正式正文**。直接进入、刷新及从 Writer / AutoReview 交接均须成功读取
+  `include_content=true` 的当前正式正文。复用同一轮已验证的结果，不依赖 Writer 曾挂载。核对项目、章节、当前 revision、
+  非空 Git 引用及最新报告 ID 一致，`content_markdown` 字段必须存在，空串与缺字段分开。
+  只在 `USER_REVIEW` 且同章最新报告的 `reviewed_git_ref === chapter.git_ref` 时才具备报告资格。
+  决定使用当前 revision，审核记录的 revision 可以更早。换版时说明原报告失效并指引作者从编辑器明确重送。
+  仅有元数据、编辑器草稿、读取失败、过期缓存、取消后的回滚值和迟到响应都不能授权。正文加载成功无需证明滚动或阅读时长。
+- **D1，审核决定共用同章独占权**。阅读报告、正文及对比不占用写锁。独立发起决定先取[同章锁](../cross-cutting/concurrency-w-plus.md)，
+  正在编辑的本页复用现有持有权。另一页持锁或锁不可用时只读。接手后重读，确认和每次实际发送前复核身份、持有权及操作归属。
+  另一页、旧回调或失锁前未发送的操作均不得提交。未取得资格时最多提供申请入口，不创建业务键。
+- **D2，决定只针对正式版 A**。有未发布草稿 B 时说明对象、提供对比和返回，确认前核实本页最新修改已有可靠副本。
+  备份失败且无可靠副本时保留输入，停止新决定。用户可选“通过并保留草稿”。审批不发布、不删除、不批准 B，也不更新它的来源。
+  `APPROVED` 后可按[启动恢复规则](editor-and-author-mode.md)重新确认后继续编辑。`REVISING / BLOCKED` 决定前须提示
+  B 仍保留但暂不可编辑。`REVISING` 的下一步是由 Writer 重新生成。已有本地草稿的跨登录授权仍独立生效。
+- `[确认通过]`、`[修改章节]`、`[阻塞并修复上游]` 分别对应 `APPROVED / REVISING / BLOCKED`。每项都由作者主动选择，任何结论均不预选。M1 省略 `reason`。
+  首次明确提交时同步冻结 `chapter.review.decision.create:<uuidv7>`、trace 与 `{chapter_revision, review_report_id, decision}`。
+  等待锁、确认及发送期间防重入。首发前任一依据失效即撤销本次授权，不能把旧决定改投新报告。
 - 普通网络 unknown 或 `request.idempotency_in_progress` 后进入 `outcome_unknown`，禁用三个新决定且不自动 POST；一次只读 Chapter
-  refetch 可更新上下文但不能证明原 operation 成败。“继续确认”只能以冻结的 same-key、same-trace、same-body replay。硬刷新不建立
+  refetch 可更新上下文但不能证明原 operation 成败。“继续确认”须仍持有或重新取得同章独占权，只能以本次已发送操作的原 key、trace、body 显式对账。硬刷新不建立
   浏览器持久 operation ledger，只读当前 durable Chapter；若仍需决定，必须由用户重新点击形成新授权。
 - decision success / same-key replay 先校验响应 chapter/project/report identity 与所选终态，再 invalidate/refetch
   `chapterRoot` 的 false/true 两种模式及 chapter list；幂等冻结响应不得直接覆盖当前 cache。其它 tab 已推进的更高 revision/current
@@ -762,24 +778,22 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
   状态可用，revert 按钮只在 USER_REVIEW / APPROVED 显示。
 - revert 确认弹窗冻结 `chapter.revert:<uuidv7>`、当前 chapter revision、target SHA、commit message 与
   `submit_for_review`；“恢复后重新提交审核”默认开启，用户明确关闭才保持原状态。HTTP 未知结果复用原 key 且禁用再次 revert，
-  明确失败后的新操作才生成新 key。revert 永远创建前向 commit，不使用 reset。
-- 当前存在 L2 时，弹窗必须提示“恢复已发布版本不会删除未发布草稿；成功后草稿会因 base git ref 改变进入版本围栏冲突”。
-  成功后 invalidate/refetch chapter、version list、diff 与 draft，L2 原文/session/time/revision 均保留；L1/L2 下次初始化按新
-  chapter revision/git ref 进入围栏裁决。revert 只展示 `chapter.revision_conflict`，不得伪造 `git_ref_conflict`。
+  明确失败后新操作才生成新 key。正文变化创建前向提交，已登记的同正文可复用。回退同样要求同章独占权。
+- 存在 L2 时提示“回退会保留草稿，版本变化后需确认草稿来源”。重读 Chapter、版本列表、Draft 和审核状态，
+  按实际 SHA 及方向选取不可变正文和 diff，不能把历史目标冒充当前版本。旧 L1/L2 保留原始依据，版本变化或来源未知时才处理冲突。
+  回退的版本冲突仍只有 `chapter.revision_conflict`。未发布稿与正式版的逐行差异按 D6 在浏览器内计算。
 - `content_safety.revert_blocked` 不改变当前版本、chapter 或 L2，引导用户选择其它历史版本；M1 不编辑、删除或合并历史版本。
 - 作者编辑器提供“本章创作意图”侧栏，复用 Rule PATCH 编辑 `hook_design.author_intents`；保存成功前不进入审核基线。Rule
   revision 新于 latest review basis 时，publish/revert 的 submit toggle 强制 on，true 请求携 expected Rule ID/revision；Reviewer
   消费后端冻结 snapshot，不读取一版后来变化的 current Rule。
-- 作者编辑器打开时显式 `GET /chapters/{id}/draft` 读取完整 L2，不从 ChapterResource 摘要或 409 current 猜正文；draft query
-  只在内存存在，logout 时清理。丢弃操作冻结 `chapter.draft.discard:<uuidv7>`，只有首次成功或 same-key success replay
-  确认服务端无草稿后才删除 L1；409/422/未知结果保留本地正文。
-- 编辑器初始化同时读取 Chapter 与 Draft，以 L1 的 `chapter_revision + base_git_ref + draft_revision` 对比服务端围栏；时间戳
-  只作 UI/排障/7 天 GC。围栏一致的未同步 L1 可恢复，任一不一致或同 revision 正文不同进入显式冲突；publish 后 L1 标为
-  `committed_to_git` 保留 7 天，不能成功即删。完整启动矩阵以 `editor-and-author-mode.md` 为准。
+- 侧栏继承编辑权、身份及只读限制。编辑前显式 `GET /chapters/{id}/draft`，核实原始基线，禁止从章节摘要或冲突快照推测。
+  丢弃冻结 `chapter.draft.discard:<uuidv7>`，仅成功或同键成功重放且重读确认精确清理后才能删除对应工作稿，保留独立发布备份。
+- [编辑器契约](editor-and-author-mode.md)规定 D4–D7。未修改保留原始字节，工作稿和发布备份独立，本地逐行对比，
+  超过 500,000 个 Unicode 码点禁止编辑及通过草稿重送。可完整读取时，仍按 D1–D3 判断审核决定。
 - 同一 editor session 最多一个 L2 save in-flight，新 dirty 内容 coalesce 后必须用成功返回的新 draft revision 续写；旧响应、
   重叠 timer、unmount callback 不得回退权威 revision。conflict/unknown 状态停止自动 PATCH，beforeunload 仍只属 best effort。
 - 超出 M1 Markdown 子集的输入保留原始字节并进入 source-only fail-closed；不得先 round-trip 再发现 table/HTML 已丢失。
-- publish 确认前强制完成最新 L1 checkpoint + L2 flush，只有 L2 success 的 revision 可进入冻结请求；L2 conflict/failure/unknown
+- publish 确认后先尝试最新 L1 checkpoint，再强制同步 L2。仅 L1 失败可提示降级并继续，只有 L2 成功的版本可用于发布；L2 conflict/failure/unknown
   阻止提交。publish/revert/intent 共用唯一 review-basis policy，legacy/missing/changed basis 强制重审且 conditional fields 统一生成。
 - 作者编辑入口、TipTap、三层保存与冲突细节全部引用 `editor-and-author-mode.md`，本手册不重复定义。
 
@@ -813,21 +827,21 @@ M1.C.* 完成时至少覆盖：
   false/true/list/versions。current同revision/git匹配、低revision重读、高revision后续演进、快速USER_REVIEW均有会变红的fixture；
   普通UI不渲染raw thinking.text。
 - Version/Revert 测试：所有可读状态可 list/read/diff，只有 USER_REVIEW/APPROVED 可 revert；重审 toggle 默认 on、未知结果
-  same-key、revision conflict 无 git-ref 伪码、content-safety 零改动、成功新 commit 且 L2 字节级保留并触发围栏冲突。
+  same-key、revision conflict 无 git-ref 伪码、content-safety 零改动、正文变化新建提交且 L2 连同来源保留，已登记同正文复用，分别验证基线是否仍匹配。
 - Auto-review 状态测试：三 source 与 legacy_unresolved/queued/running/retrying/failed 判别联合 golden；缺/多余字段、unknown enum、REVIEWING 缺 summary、
   非 REVIEWING 带 summary 均 fail closed。failed 只显示 error/request/task，不伪造 trace、恢复按钮、review POST/key 或报告/decision UI。
 - Auto-review polling 测试：同 `(chapter,request)` immediate/1/2/4/8/15 秒后每 15 秒至 5 分钟、单 GET in-flight、request epoch/迟到
   response fence、hidden/visible/unmount/timer cleanup与 `refresh_paused` 手工单 GET；USER_REVIEW handoff及直接观察到更高 revision 后续
   状态都停止旧窗口并收敛权威 Chapter。actual render覆盖四态、paused/error、desktop/390px。
 - Reviewer 测试：textual 三维与 frozen Rule/intent basis 原样投影，legacy all-absent 保守提示且不从 current Rule 补写；conclusion/severity
-  零 mutation/零预选。只有 current USER_REVIEW + same-chapter latest report + matching git ref 开放三个决定；一次点击冻结 key/trace/body，
+  零 mutation/零预选。合法当前报告还须满足 D1–D3。双页争锁、无正文、失效及迟到响应均不能首发。确认冻结 key/trace/body，
   double-click 与 unknown 不创建第二 operation，“继续确认”只 same-key/body。success/replay 不把冻结响应写成 current，统一 refetch；
   revision/transition/stale/missing 后不替换报告重放，actual render 覆盖桌面与 390px。
 - Author-intent 测试：六类 kind、Rule revision/reload-only、跨项目 outline/重复 ID/越界反例、basis 改变强制重审、冻结 snapshot
   在后续 Rule PATCH 后不漂移；Reviewer 不以“旧 Outline 未出现”单因子判错，但硬冲突仍可报告。
 - Auth/session 测试：root/login/AuthGate 的 anonymous/authenticated/expired；login unknown 先 auth/me、不重复 POST；logout unknown
   保持阻塞且可幂等继续；有效 session 的 dev-login 409 且零 cookie/session 变化；双 realm 的 transition-start、`storage` 即时失效、
-  错过事件后 focus/pageshow 补检、旧 CSRF/write/GET/SSE 零 replay/交付；epoch 切换先 checkpoint L1 再清全部内存
+  错过事件后 focus/pageshow 补检、旧 CSRF/write/GET/SSE 零 replay/交付；epoch 切换先尝试本地备份，失败仍清全部内存
   query/Zustand/L2；QueryClient identity 轮换须以 active observer 与迟到 mutation callback 证明新 provider 零旧数据；shared/exclusive
   Web Lock 顺序、并发 transition 单 owner、marker 损坏/Storage/Locks 不可用 fail closed、dispose
   零 listener/channel/lock 残留；非法 external/protocol-relative `next` 只回退 `/projects`。
@@ -845,8 +859,8 @@ M1.C.* 完成时至少覆盖：
   same-key unknown、PATCH refetch 三分支、leaf-only delete/unknown/has_children、零 optimistic tree write，以及 reload 前 stale
   PATCH/delete 均禁用；Rules 额外覆盖四种 filter、默认卷 null 与 filter null 分离、create same-key/chapter-conflict、PATCH
   unknown 三分支、全 filter prefix invalidation、零 optimistic page write、完整 JSON 字段保留 key 与 reload-only；编辑器覆盖
-  围栏一致恢复、三类围栏不一致、同 revision 异文、损坏/未知 L1、publish 7 天保留、draft
-  read/discard replay/stale 且失败不删 L1。
+  三项版本和原始依据、同版本已同步却异文、损坏或待本人确认的记录。验证发布 A 后编辑、丢弃 B 仍保留 A，
+  7 天清理不动工作稿，读回不符不清理。检查未编辑原文的字节、本地逐行差异与 500,000 / 500,001 的可写边界。
 - Playwright 冒烟：login -> projects -> create project -> director -> outline -> create chapter -> generate -> review -> approve。
 
 UI 任务完成前必须做实际渲染验证；涉及响应式布局时至少检查桌面宽度和 390px 移动宽度，确保文字和控件不重叠。

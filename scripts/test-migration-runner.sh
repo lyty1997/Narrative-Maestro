@@ -196,6 +196,8 @@ for down in \
   packages/core/migrations/0013_rule_json_replay_boundary.down.sql \
   packages/core/migrations/0014_review_report_basis.down.sql \
   packages/core/migrations/0018_auto_review_workset.down.sql \
+  packages/core/migrations/0023_chapter_draft_base.down.sql \
+  packages/core/migrations/0022_chapter_draft_consistency.down.sql \
   packages/core/migrations/0021_chapter_stream_history.down.sql \
   packages/core/migrations/0020_review_request_streams.down.sql \
   packages/core/migrations/0019_legacy_review_unresolved.down.sql; do
@@ -414,6 +416,105 @@ assert_equals "$index_state" "true" "0007 二次 up"
 psql_db "$ROUNDTRIP_DB" <<< "DROP TABLE llm_usage_events;"
 psql_db "$ROUNDTRIP_DB" \
   < packages/core/migrations/0007_llm_usage_task_chapter_index.down.sql
+
+echo "▶ #329 验证 0023 停写、未知来源、迁移中断、账本及有损降级保护"
+draft_migration=packages/core/migrations/0023_chapter_draft_base
+cp "$draft_migration.sql" "$draft_migration.down.sql" "$ROUNDTRIP_FIXTURE/packages/core/migrations/"
+psql_db "$ROUNDTRIP_DB" <<'SQL'
+CREATE TABLE chapters(draft_revision int PRIMARY KEY, draft_content_temp text, draft_session_id uuid,
+  draft_updated_at timestamptz, revision int, git_ref text);
+INSERT INTO chapters VALUES (1,NULL,NULL,NULL,2,NULL),(4,'',gen_random_uuid(),now(),8,'abcdef0'),
+                            (7,'旧稿',gen_random_uuid(),now(),10,'abcdef1');
+CREATE TABLE original AS SELECT * FROM chapters;
+SQL
+draft_state() {
+  psql_db "$ROUNDTRIP_DB" -tAX <<'SQL'
+SELECT (SELECT count(*) FROM nm_meta.schema_migrations WHERE version='0023_chapter_draft_base'),
+       (SELECT count(*) FROM pg_attribute WHERE attrelid='public.chapters'::regclass
+        AND attname IN ('draft_base_chapter_revision','draft_base_git_ref') AND NOT attisdropped),
+       (SELECT count(*) FROM chapters JOIN original USING(draft_revision)
+        WHERE (to_jsonb(chapters) - 'draft_base_chapter_revision' - 'draft_base_git_ref') = to_jsonb(original));
+SQL
+}
+
+# 保持旧进程独立连接存活，不持有章节表锁，单测只靠 DDL 互斥无法发现的写入池。
+psql_db "$ROUNDTRIP_DB" <<'SQL' &
+SET LOCAL statement_timeout = '30s';
+SET LOCAL application_name = 'nm-app';
+DO $$ BEGIN
+  WHILE NOT EXISTS (SELECT FROM public.original WHERE draft_revision=0) LOOP
+    PERFORM pg_sleep(0.02);
+  END LOOP;
+END $$;
+SQL
+legacy_writer=$!
+psql_db "$ROUNDTRIP_DB" <<'SQL'
+SET LOCAL statement_timeout = '15s';
+DO $$ BEGIN
+  LOOP
+    PERFORM pg_stat_clear_snapshot();
+    EXIT WHEN EXISTS (SELECT FROM pg_stat_activity WHERE datname=current_database() AND application_name='nm-app');
+    PERFORM pg_sleep(0.02);
+  END LOOP;
+END $$;
+SQL
+if output="$(cd "$ROUNDTRIP_FIXTURE" && bash scripts/db-migrate.sh 2>&1)"; then
+  echo "✗ 旧写入池未停仍完成了升级" >&2
+  exit 1
+fi
+assert_contains "$output" "stop chapter writers" "0023 旧连接门禁"
+assert_equals "$(draft_state)" "0|0|3" "0023 旧连接拦截后结构、账本、原文均不变"
+psql_db "$ROUNDTRIP_DB" <<< "INSERT INTO original(draft_revision) VALUES (0)"
+wait "$legacy_writer"
+legacy_writer=""
+
+printf '\nSELECT 1/0;\n' >> "$ROUNDTRIP_FIXTURE/$draft_migration.sql"
+if output="$(cd "$ROUNDTRIP_FIXTURE" && bash scripts/db-migrate.sh 2>&1)"; then
+  echo "✗ 0023 注入中断后仍记账" >&2
+  exit 1
+fi
+assert_contains "$output" "division by zero" "0023 DDL 后注入异常"
+assert_equals "$(draft_state)" "0|0|3" "0023 中断后原子回滚"
+cp "$draft_migration.sql" "$ROUNDTRIP_FIXTURE/$draft_migration.sql"
+(cd "$ROUNDTRIP_FIXTURE" && bash scripts/db-migrate.sh)
+assert_equals "$(draft_state)" "1|2|3" "0023 历史事实完整"
+assert_equals "$(psql_db "$ROUNDTRIP_DB" -tAX <<< "SELECT count(*) FROM chapters WHERE draft_base_chapter_revision IS NULL AND draft_base_git_ref IS NULL")" "3" "0023 不推测已有草稿来源"
+(cd "$ROUNDTRIP_FIXTURE" && bash scripts/db-rollback.sh)
+psql_db "$ROUNDTRIP_DB" < "$draft_migration.down.sql"
+assert_equals "$(draft_state)" "0|0|3" "0023 无来源可往返、可重复 down"
+(cd "$ROUNDTRIP_FIXTURE" && bash scripts/db-migrate.sh)
+# 一次已进入事务的保存尚未提交。等到 0023 down 真正被它挡住时才放行，
+# 这样先读空再抢 DDL 锁的错误顺序会丢失刚提交的来源。
+psql_db "$ROUNDTRIP_DB" <<'SQL' &
+SET LOCAL statement_timeout = '30s';
+UPDATE chapters SET draft_base_chapter_revision=7 WHERE draft_revision=4;
+DO $$ BEGIN
+  WHILE NOT EXISTS (SELECT FROM pg_locks WHERE relation='public.chapters'::regclass
+                    AND NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))) LOOP
+    PERFORM pg_sleep(0.02);
+  END LOOP;
+END $$;
+SQL
+legacy_writer=$!
+psql_db "$ROUNDTRIP_DB" <<'SQL'
+SET LOCAL statement_timeout = '15s';
+DO $$ BEGIN
+  WHILE NOT EXISTS (SELECT FROM pg_locks WHERE relation='public.chapters'::regclass
+                    AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+                    AND mode='RowExclusiveLock' AND granted) LOOP
+    PERFORM pg_sleep(0.02);
+  END LOOP;
+END $$;
+SQL
+if output="$(cd "$ROUNDTRIP_FIXTURE" && bash scripts/db-rollback.sh 2>&1)"; then
+  echo "✗ 0023 删除了已有的草稿来源" >&2
+  exit 1
+fi
+wait "$legacy_writer"
+legacy_writer=""
+assert_contains "$output" "cannot remove persisted chapter draft bases" "0023 有版本但无引用也必须保护"
+assert_equals "$(draft_state)" "1|2|3" "0023 拒绝后仍保留结构和账本"
+assert_equals "$(psql_db "$ROUNDTRIP_DB" -tAX <<< 'SELECT draft_base_chapter_revision FROM chapters WHERE draft_revision=4')" "7" "0023 拒绝后来源仍在"
 
 echo "▶ 用真实 PostgreSQL 畸形账本验证查询失败必须阻断"
 psql_db "$BROKEN_DB" <<'SQL'

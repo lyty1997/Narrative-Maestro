@@ -52,6 +52,7 @@ import type { OperationType } from "@narrative-maestro/shared";
 import { createUuidV7, ProjectPatchRequestSchema } from "@narrative-maestro/shared";
 
 import { createApp } from "../../apps/api/src/app.ts";
+import { createUnexpectedChapterService } from "../helpers/chapter-service.ts";
 import { createUnexpectedOutlineService } from "../helpers/outline-service.ts";
 import { projectRecordToResource } from "../../apps/api/src/lib/wire/project-mapper.ts";
 import { createUnexpectedDirectorSideService } from "../helpers/director-side-service.ts";
@@ -168,20 +169,7 @@ function createProjectApi(ctx: TenantContext) {
     resolveSession: (token) => Promise.resolve(token === "good" ? { user, tenant } : null),
     endSession: () => Promise.resolve()
   };
-  const chapterService: ChapterService = {
-    createChapter: reject,
-    createReviewDecision: reject,
-    saveDraft: reject,
-    getChapter: reject,
-    getChapterDetail: reject,
-    getChapterWithContent: reject,
-    listChapters: reject,
-    publish: reject,
-    revert: reject,
-    listVersions: reject,
-    getVersion: reject,
-    diffVersions: reject
-  };
+  const chapterService: ChapterService = createUnexpectedChapterService();
   const ruleService: RuleService = {
     createRule: reject,
     listRules: reject,

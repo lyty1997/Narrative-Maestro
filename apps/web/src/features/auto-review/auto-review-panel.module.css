@@ -1,0 +1,106 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：为自动审核提供清晰的阶段、短编号和窄屏可用的刷新控件。
+ */
+
+.panel {
+  display: grid;
+  min-width: 0;
+  gap: 0.8rem;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.panel :is(h2, dl, dd, p),
+.notice {
+  margin: 0;
+}
+.row,
+.stage {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+}
+.row {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.stage::before {
+  content: "";
+  width: 0.62rem;
+  height: 0.62rem;
+  border-radius: 50%;
+  background: #317154;
+  box-shadow: 0 0 0 0.26rem #e6f3ea;
+  margin-inline-start: 0.26rem;
+}
+.stage[data-stage="queued"]::before {
+  background: #60796a;
+  box-shadow: 0 0 0 0.26rem #edf1ed;
+}
+.stage:is([data-stage="failed"], [data-stage="retrying"])::before {
+  background: #995324;
+  box-shadow: 0 0 0 0.26rem #fbe9d8;
+}
+.stage h2 {
+  font-size: 1.15rem;
+}
+.facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem 2rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid #e1e9e3;
+}
+.facts dt,
+.note {
+  color: #52665a;
+  font-size: 0.9rem;
+}
+.facts dd {
+  font-variant-numeric: tabular-nums;
+  font-weight: 550;
+}
+.notice {
+  color: #793e17;
+  background: #fff4e9;
+  border-inline-start: 3px solid #a86533;
+  padding: 0.65rem 0.8rem;
+  line-height: 1.6;
+}
+.row button {
+  min-height: 2.75rem;
+  padding: 0.5rem 1rem;
+  font: inherit;
+  font-weight: 650;
+  color: #23543d;
+  background: #fff;
+  border: 1px solid #95b19d;
+  border-radius: 0.65rem;
+  cursor: pointer;
+}
+.row button:hover {
+  background: #e9f3ec;
+}
+.row button:focus-visible {
+  outline: 3px solid #356e4e;
+  outline-offset: 3px;
+}
+@media (max-width: 520px) {
+  .facts {
+    display: grid;
+    gap: 0.4rem;
+  }
+  .facts div {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.25rem 0.75rem;
+  }
+  .facts dt {
+    min-width: 4.5em;
+  }
+  .row button {
+    width: 100%;
+  }
+}

@@ -38,6 +38,7 @@ export interface ConflictDialogModel {
 export interface ConflictDialogProps {
   readonly model: ConflictDialogModel;
   readonly onDismiss?: () => void;
+  readonly children?: React.ReactNode;
 }
 
 interface NormalizedConflictDialogModel {
@@ -132,7 +133,7 @@ function ConflictSnapshotPanel({ snapshot }: Readonly<{ snapshot: ConflictSnapsh
     <section className={styles["snapshot"]} data-snapshot-kind={snapshot.kind}>
       <h3>{snapshot.label}</h3>
       {snapshot.kind === "text" ? (
-        <pre>{snapshot.content.length > 0 ? snapshot.content : "（空内容）"}</pre>
+        <pre tabIndex={0}>{snapshot.content.length > 0 ? snapshot.content : "（空内容）"}</pre>
       ) : (
         <p>{snapshot.description}</p>
       )}
@@ -140,7 +141,11 @@ function ConflictSnapshotPanel({ snapshot }: Readonly<{ snapshot: ConflictSnapsh
   );
 }
 
-export function ConflictDialog({ model, onDismiss }: Readonly<ConflictDialogProps>): React.ReactNode {
+export function ConflictDialog({
+  model,
+  onDismiss,
+  children
+}: Readonly<ConflictDialogProps>): React.ReactNode {
   const normalized = normalizeConflictDialogModel(model);
   const titleId = React.useId();
   const descriptionId = React.useId();
@@ -212,6 +217,8 @@ export function ConflictDialog({ model, onDismiss }: Readonly<ConflictDialogProp
         <ConflictSnapshotPanel snapshot={normalized.localSnapshot} />
         <ConflictSnapshotPanel snapshot={normalized.serverSnapshot} />
       </div>
+      {/* 仅给已核实且显式提供动作的调用方补充来源、选择和只读比较。 */}
+      {normalized.integrity === "verified" && normalized.actions.length > 0 ? children : null}
       {normalized.actions.length === 0 ? (
         <p className={styles["readOnlyNote"]}>当前为只读视图，未提供可执行动作。</p>
       ) : (

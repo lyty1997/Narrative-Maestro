@@ -42,6 +42,7 @@ import type {
 
 import {
   chapterDetailToResource,
+  draftDiscardToResponse,
   toChapterConflictCurrent
 } from "../../apps/api/src/lib/wire/chapter-mapper.ts";
 
@@ -127,6 +128,7 @@ function createDecisionService(transaction: WithTenantTransaction = withTenantTr
       { term: "__review_decision_test_only__", severity: "critical", category: "test" }
     ]),
     toChapterSnapshot: (chapter): unknown => ({ id: chapter.id }),
+    toDraftDiscardSnapshot: draftDiscardToResponse,
     toChapterReviewDecisionSnapshot: chapterDetailToResource,
     toChapterVersionSnapshot: (result): unknown => ({ sha: result.version.gitRef }),
     toChapterConflictCurrent,
@@ -710,4 +712,134 @@ describe("ChapterService 用户审核决策真 PG 纵切", () => {
       ]);
     }
   );
+});
+
+describe("#329 D2 正式版决定与独立草稿", () => {
+  it.each(["APPROVED", "REVISING", "BLOCKED"] as const)(
+    "保存 B 后决定 A 为 %s，保留 B 的各列",
+    async (decision) => {
+      const seed = await seedDecision({ chapterRevision: 7 });
+      const { ctx, chapterId } = seed;
+      const initial = {
+        chapterId,
+        expectedRevision: 7,
+        expectedBaseGitRef: GIT_REF,
+        expectedDraftRevision: 1,
+        draftContentTemp: "另存的 B\r\n",
+        draftSessionId: createUuidV7()
+      };
+      await service.saveDraft(ctx, initial);
+      const before = await service.getDraft(ctx, chapterId);
+      expect(before).toMatchObject({
+        draftBaseChapterRevision: 7,
+        draftBaseGitRef: GIT_REF,
+        draftContentTemp: initial.draftContentTemp,
+        draftRevision: 2,
+        draftSessionId: initial.draftSessionId
+      });
+      expect(before.draftUpdatedAt).toBeInstanceOf(Date);
+      const key = commandContext();
+      const decide = () =>
+        service.createReviewDecision(ctx, requestContext(), decisionCommand(seed, decision), key);
+      await expect(decide()).resolves.toMatchObject({
+        replayed: false,
+        result: { chapter: { status: decision, revision: 8, gitRef: GIT_REF } }
+      });
+      await expect(decide()).resolves.toMatchObject({ replayed: true });
+      expect(await service.getDraft(ctx, chapterId)).toEqual(before);
+      const evidence = await readEvidence(seed);
+      const old = {
+        ...initial,
+        expectedDraftRevision: 2,
+        draftSessionId: createUuidV7(),
+        draftContentTemp: "竞争正文"
+      };
+      const fresh = { ...old, expectedRevision: 8 };
+      const adopt = { ...fresh, adoptCurrentBase: true as const };
+      if (decision !== "APPROVED") {
+        for (const cmd of [old, fresh, adopt])
+          await expect(service.saveDraft(ctx, cmd)).rejects.toMatchObject({
+            code: "chapter.edit_not_allowed",
+            httpStatus: 422
+          });
+      } else {
+        await expect(service.saveDraft(ctx, old)).rejects.toMatchObject({
+          code: "chapter.revision_conflict"
+        });
+        const conflict = {
+          code: "chapter.draft_base_conflict",
+          httpStatus: 409,
+          params: { chapter_id: chapterId, reason: "changed" },
+          current: {
+            draft_base_chapter_revision: 7,
+            draft_base_git_ref: GIT_REF,
+            draft_content_temp: initial.draftContentTemp
+          }
+        };
+        await expect(service.saveDraft(ctx, fresh)).rejects.toMatchObject(conflict);
+        await expect(
+          service.publish(
+            ctx,
+            requestContext(),
+            {
+              chapterId,
+              chapterRevision: 8,
+              baseGitRef: GIT_REF,
+              draftRevision: 2,
+              commitMessage: "[author] edit: 发布旧稿",
+              submitForReview: false
+            },
+            { operationType: "chapter.publish", idempotencyKey: `chapter.publish:${createUuidV7()}` }
+          )
+        ).rejects.toMatchObject(conflict);
+      }
+      expect(await readEvidence(seed)).toEqual(evidence);
+      expect(await service.getDraft(ctx, chapterId)).toEqual(before);
+      if (decision === "APPROVED") {
+        await expect(service.saveDraft(ctx, adopt)).resolves.toMatchObject({
+          draftBaseChapterRevision: 8,
+          draftBaseGitRef: GIT_REF,
+          draftRevision: 3
+        });
+        await expect(service.saveDraft(ctx, adopt)).rejects.toMatchObject({
+          code: "chapter.draft_revision_conflict"
+        });
+        const continued = { ...fresh, expectedDraftRevision: 3, draftContentTemp: "接着写 B" };
+        await expect(service.saveDraft(ctx, continued)).resolves.toMatchObject({ draftRevision: 4 });
+        expect(await service.getDraft(ctx, chapterId)).toMatchObject({
+          draftBaseChapterRevision: 8,
+          draftBaseGitRef: GIT_REF,
+          draftRevision: 4,
+          draftContentTemp: continued.draftContentTemp
+        });
+      }
+    }
+  );
+
+  it("决定先提交，旧首存即使带采用标记也不得创建草稿", async () => {
+    const seed = await seedDecision({ chapterRevision: 7 });
+    const { ctx, chapterId } = seed;
+    const before = await service.getDraft(ctx, chapterId);
+    await service.createReviewDecision(
+      ctx,
+      requestContext(),
+      decisionCommand(seed, "APPROVED"),
+      commandContext()
+    );
+    const old = {
+      chapterId,
+      expectedRevision: 7,
+      expectedBaseGitRef: GIT_REF,
+      expectedDraftRevision: 1,
+      draftSessionId: createUuidV7(),
+      draftContentTemp: "迟到的 B"
+    };
+    for (const input of [old, { ...old, adoptCurrentBase: true as const }]) {
+      await expect(service.saveDraft(ctx, input)).rejects.toMatchObject({
+        code: "chapter.revision_conflict",
+        httpStatus: 409
+      });
+    }
+    expect(await service.getDraft(ctx, chapterId)).toEqual(before);
+  });
 });

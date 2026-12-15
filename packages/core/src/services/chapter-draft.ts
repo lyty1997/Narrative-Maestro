@@ -1,0 +1,185 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：集中 L2 草稿写入的可见性、行锁、冲突判定和显式丢弃事务。
+ */
+
+import type { ChapterId, CommandContext, RequestContext, TenantContext } from "../context.ts";
+import type {
+  IdempotentOutcome,
+  TenantDb,
+  WithIdempotentUnitOfWork,
+  WithTenantTransaction
+} from "../db/transaction.ts";
+import type { DiscardDraftCommand, SaveDraftCommand } from "../domain/commands.ts";
+import type { ChapterRecord } from "../domain/records.ts";
+import { DomainError } from "../errors.ts";
+import type { DraftSaveResult } from "../repositories/chapter-repository.ts";
+import { DraftRevisionConflictError } from "../repositories/pg/errors.ts";
+import {
+  chapterWriteInvariant,
+  chapterRevisionConflict,
+  draftBaseConflict,
+  makeChapterConflictError,
+  type ChapterConflictCurrentMapper
+} from "./chapter-conflict.ts";
+import { requireOwningProject, requireVisibleChapter } from "./chapter-service-support.ts";
+import { computeRequestHash } from "./request-hash.ts";
+
+export interface DraftDiscardResult {
+  readonly chapterId: ChapterId;
+  readonly draftRevision: number;
+  readonly discarded: boolean;
+}
+
+interface DraftWriteDeps {
+  readonly withTenantTransaction: WithTenantTransaction;
+  readonly withIdempotentUnitOfWork: WithIdempotentUnitOfWork;
+  readonly toChapterConflictCurrent: ChapterConflictCurrentMapper;
+  readonly toDraftDiscardSnapshot: (result: DraftDiscardResult) => unknown;
+}
+
+export interface DraftWriteMethods {
+  saveDraft(ctx: TenantContext, command: SaveDraftCommand): Promise<DraftSaveResult>;
+  discardDraft(
+    ctx: TenantContext,
+    requestContext: RequestContext,
+    command: DiscardDraftCommand,
+    opts: CommandContext
+  ): Promise<IdempotentOutcome<DraftDiscardResult>>;
+}
+
+// 不能拿首次可见性读到的状态做门禁。并发工作流迁移可以改变 status 而不推进 draft_revision。
+async function lockEditableChapter(tx: TenantDb, chapterId: ChapterId): Promise<ChapterRecord> {
+  const visible = await requireVisibleChapter(tx, chapterId);
+  // 等待章节锁期间也要阻止项目软删，确保项目可见与章节可编辑在同一时刻成立。
+  await requireOwningProject(tx, visible.projectId, chapterId, "share");
+  const locked = await tx.chapters.lockChapterForDraftWrite(chapterId);
+  if (locked === null) {
+    await requireVisibleChapter(tx, chapterId);
+    throw chapterWriteInvariant(`草稿写入锁返回 null，但同事务重读章节仍可见：${chapterId}`);
+  }
+  if (locked.status !== "USER_REVIEW" && locked.status !== "APPROVED") {
+    throw new DomainError("chapter.edit_not_allowed", {
+      params: { chapter_id: chapterId, status: locked.status }
+    });
+  }
+  return locked;
+}
+
+function draftConflict(deps: DraftWriteDeps, current: ChapterRecord, expectedRevision: number) {
+  if (current.draftRevision === expectedRevision) {
+    throw chapterWriteInvariant(`草稿写入更新 0 行但重读 draft_revision 仍等于 expected：${current.id}`);
+  }
+  return makeChapterConflictError(deps.toChapterConflictCurrent, {
+    code: "chapter.draft_revision_conflict",
+    chapter: current,
+    expectedRevision
+  });
+}
+
+export function createDraftWriteMethods(deps: DraftWriteDeps): DraftWriteMethods {
+  return {
+    // 高频 PATCH 无持久幂等键。清理与旧保存竞争时，先报草稿冲突（#205）。
+    saveDraft(ctx, command) {
+      return deps.withTenantTransaction(ctx, async (tx) => {
+        const current = await lockEditableChapter(tx, command.chapterId);
+        if (current.draftRevision !== command.expectedDraftRevision) {
+          throw draftConflict(deps, current, command.expectedDraftRevision);
+        }
+        if (current.revision !== command.expectedRevision) {
+          throw await chapterRevisionConflict(
+            deps.toChapterConflictCurrent,
+            ctx,
+            tx,
+            current,
+            command.expectedRevision
+          );
+        }
+        if (current.gitRef !== command.expectedBaseGitRef) {
+          throw makeChapterConflictError(deps.toChapterConflictCurrent, {
+            code: "chapter.git_ref_conflict",
+            chapter: current,
+            expectedGitRef: command.expectedBaseGitRef,
+            actualGitRef: current.gitRef
+          });
+        }
+        if (command.adoptCurrentBase !== true) {
+          const conflict = draftBaseConflict(deps.toChapterConflictCurrent, current);
+          if (conflict !== null) throw conflict;
+        }
+        try {
+          return await tx.chapters.saveDraft(command);
+        } catch (err) {
+          if (!(err instanceof DraftRevisionConflictError)) throw err;
+          // 上述 FOR UPDATE 的锁一直保留到提交。已全部核对却没更新时不能虚构客户端版本冲突。
+          throw chapterWriteInvariant(`草稿锁内核验通过后条件写入未命中：${current.id}`);
+        }
+      });
+    },
+
+    discardDraft(ctx, requestContext, command, opts) {
+      if (opts.operationType !== "chapter.draft.discard") {
+        throw new DomainError("request.invalid_idempotency_key", {
+          message: "丢弃草稿要求 operation_type=chapter.draft.discard"
+        });
+      }
+      return deps.withIdempotentUnitOfWork<DraftDiscardResult>(
+        ctx,
+        {
+          operationType: opts.operationType,
+          idempotencyKey: opts.idempotencyKey,
+          requestHash: computeRequestHash(opts.operationType, command),
+          successStatus: 200,
+          resourceType: "chapter",
+          resourceIdOf: (result) => result.chapterId,
+          toSnapshot: deps.toDraftDiscardSnapshot
+        },
+        async (tx) => {
+          const { chapterId, expectedDraftRevision } = command;
+          const before = await lockEditableChapter(tx, chapterId);
+          // 即使已经为空，其他命令产生的新版本也不能冒充本次成功。
+          if (before.draftRevision !== expectedDraftRevision) {
+            throw draftConflict(deps, before, expectedDraftRevision);
+          }
+          if (before.draftContentTemp === null) {
+            return { chapterId, draftRevision: before.draftRevision, discarded: false };
+          }
+          if (before.draftSessionId === null || before.draftUpdatedAt === null) {
+            throw chapterWriteInvariant(`待丢弃草稿缺少来源：${chapterId}`);
+          }
+          const after = await tx.chapters.discardDraftIfCurrent(command);
+          if (after === null) {
+            throw draftConflict(deps, await requireVisibleChapter(tx, chapterId), expectedDraftRevision);
+          }
+          if (
+            after.draftRevision !== before.draftRevision + 1 ||
+            after.draftContentTemp !== null ||
+            after.draftSessionId !== null ||
+            after.draftUpdatedAt !== null ||
+            after.draftBaseChapterRevision !== null ||
+            after.draftBaseGitRef !== null
+          ) {
+            throw chapterWriteInvariant(`丢弃草稿后版本或空状态异常：${chapterId}`);
+          }
+          await tx.eventStore.append({
+            tenantId: ctx.tenantId,
+            projectId: before.projectId,
+            kind: "chapter.draft_discarded",
+            actorType: "user",
+            actorId: ctx.userId,
+            entityRef: { kind: "chapter", id: chapterId },
+            payload: {
+              chapter_id: chapterId,
+              before_draft_revision: before.draftRevision,
+              after_draft_revision: after.draftRevision,
+              draft_session_id: before.draftSessionId
+            },
+            traceId: requestContext.traceId
+          });
+          return { chapterId, draftRevision: after.draftRevision, discarded: true };
+        }
+      );
+    }
+  };
+}

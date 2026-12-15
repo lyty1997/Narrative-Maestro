@@ -152,6 +152,8 @@ export interface ChapterRecord {
   draftRevision: number; // NOT NULL DEFAULT 1；「无草稿」用 has_unpublished_draft 表示（不靠 null）
   draftSessionId: UUIDv7 | null;
   draftUpdatedAt: Date | null;
+  draftBaseChapterRevision: number | null;
+  draftBaseGitRef: string | null;
   revision: number;
   deletedAt: Date | null;
   createdAt: Date;

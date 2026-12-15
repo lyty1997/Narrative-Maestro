@@ -215,6 +215,8 @@ chapters                # 章节元数据（正文走 git，不落这张表）
 ├── draft_revision      # int NOT NULL DEFAULT 1，draft_content_temp 自己的乐观锁版本号（与 chapters.revision 分离，避免高频草稿 PATCH 影响主行）
 ├── draft_session_id    # uuid NULL，最后写入草稿的会话 ID
 ├── draft_updated_at    # timestamptz NULL，服务端权威草稿更新时间
+├── draft_base_chapter_revision  # integer NULL，保存本稿时的章节主版本（#329）
+├── draft_base_git_ref           # text NULL，同一时刻的 Git 引用，可为合法空引用
 ├── deleted_at          # timestamptz NULL；soft delete 标记（详见 §5 删除策略 + §6.2 partial unique index）
 ├── created_at / updated_at
 ```
@@ -235,14 +237,24 @@ revision，不另建时间戳胜负或隐式 merge。ReviewReport 冻结的 `rev
 默认把多个 NULL 视为不同值。实现使用 `NULLS NOT DISTINCT`（或语义等价的受控表达式索引），确保 active 根层与子层都满足
 `(tenant_id, project_id, parent_id, order_index)` 唯一。
 
-**L2 草稿规范空状态（#175）**：`draft_content_temp IS NULL` 当且仅当没有未发布草稿；此时
-`draft_session_id / draft_updated_at` 也必须为 NULL。保存草稿（空字符串也算存在）写入 content/session/server timestamp 并推进
-`draft_revision`；publish、无变化 publish 与显式 discard 均在最终 CAS 命中时清空三列并推进 `draft_revision`，使所有在途旧
-save 失效；只有真正产生新版本的 publish 才按既有契约推进章节主 `revision/git_ref`，无变化 publish 与 discard 不推进。
-`draft_updated_at` 是服务端展示/排障时间，不是内容版本；跨设备恢复和冲突必须按章节 revision + git ref + draft revision
-围栏裁决，禁止时间戳 last-write-wins。
-落地 migration 必须先把历史
-`draft_content_temp IS NULL` 行的残留 session/time 归一为 NULL，再增加三列一致性 CHECK；`draft_revision` 永不置空或归零。
+**一章一份 L2（M1.C.07 D2、D8）**。沿用 `chapters` 行，不增加平行工作稿。#329 要求保留草稿原始依据。
+`0023` 新增两列与来源约束。既有 `0022` 对正文、会话、时间三列全空或全有的约束继续生效。
+
+| 情形 | 正文 / 会话 / 时间 | `draft_base_chapter_revision` | `draft_base_git_ref` |
+|---|---|---|---|
+| 无草稿 | 全 NULL | NULL | NULL |
+| 历史有稿，来源未知 | 全有 | NULL | NULL |
+| 已知来源，当时章节无 Git 引用 | 全有 | 正整数 | NULL |
+| 已知来源，当时已有正式版 | 全有 | 正整数 | 合法 GitRef |
+
+空串是有稿。新增 CHECK 排除无稿带基线、无原始 revision 却有引用、非正 revision 及非法引用。
+不得要求原始依据永远等于当前章节。回退或审核决定推进章节后仍要能读回旧稿及其真实来源。
+`draft_revision` 独立、非空、单调递增。成功保存从锁内当前行取依据，仅推进草稿版本。
+真实丢弃、普通发布和无变化发布原子清空正文、会话、时间和两项依据并推进草稿版本。无稿丢弃不推进。
+时间戳只供展示和排障。写入与竞争见[仓储契约](repository-and-transaction-contract.md)。
+
+**迁移**。新增可空列，无默认当前值。存量稿保留正文、时间、会话和版本，缺证据时两项均为 NULL。
+禁止按当前引用、时间或内容相同推断来源。迁移不改变正式版、不触发审核。协调升级与安全降级按[部署规约 §8](../../cross-cutting/deployment-and-operations.md)执行。
 
 **M1 默认卷不变量**：`ProjectService.createProject` 必须在创建 `projects` 行的同一 PG 事务内创建一条真实 `volumes` 行：`volume_number=1`、`title='第一卷'`、`chapter_range='[1,100001)'::int4range`，其余文本为空字符串、`related_plotlines=[]`、`metadata={}`。它不是全局占位 UUID，也不在 `volume_id` 中保存 `default` / 全零 UUID 等哨兵值；每个项目拥有自己的默认卷 ID。M1 不提供删除或改号默认卷的接口；后续正式分卷切片可调整 `chapter_range`。
 
@@ -441,7 +453,7 @@ conversation_messages   # 主会话消息行；不用 JSONB 数组承载唯一�
 ├── reply_to_message_id # 与 tenant/project/conversation 组成复合 FK → conversation_messages；user 必须 null，director 必须指向同 task user
 ├── created_at
 
-inspirations            # 灵感记录（append-only 数据流，详见 ../../frontend/pwa-offline.md §6）
+inspirations            # M3 账号级灵感集的原始字段提案，详见 ../../frontend/pwa-offline.md §6
 ├── id (PK)              # UUIDv7（客户端生成，全局唯一）
 ├── project_id (FK，nullable)   # 散记可不绑定项目
 ├── content              # text，自由文本
@@ -467,6 +479,17 @@ inspirations            # 灵感记录（append-only 数据流，详见 ../../fr
 `conversation_messages(sequence=新 revision)` 并追加 `conversation.message_added`。Director 最终回复额外以
 `revision == anchor.sequence AND last_message_id == anchor.id` 做 CAS，并在同一事务复核项目仍为 `INSPIRATION`；CAS
 失败不得插入回复。这样 Valkey lease 过期后的旧 holder 即使迟到，也不能越过持久化 fence 形成乱序双写。
+
+**待确认的 Director 委托增量**。按[候选协议 §10.1](../api/m1-api-contract.md)扩展主会话，保留原始序号和配对。
+
+- `conversation_messages` 拟新增 `workspace_context jsonb`（user 行的规范动作、范围、阶段和来源引用）及 `proposal jsonb`
+  （director 行的结构候选或写作请求引用）。两者均带格式版本，按角色约束。旧行均为 NULL，不根据正文猜测或回填。
+- 拟增加 `director_writings`，主键 `id`，持有租户、发起者、项目、章节、主会话回复和唯一 `writer_task_id`。租户与项目复合关联，
+  同一回复最多一条。保存动作、受控的候选计划、来源版本、状态、认领代次与租约到期、脱敏失败码、创建和更新时间。
+  `text` 只在 ready 存完整候选。它是该次委托的不可变结果，不参与工作稿恢复和正式版本读取，不复制到对话列表或审计日志。
+  对同一发起者和可见作品执行 RLS 及服务端校验。按状态与到期时间索引待恢复项。按请求、任务、每次实际尝试分别核实，未知外呼不能因租约过期再次执行。
+- 任务类型拟增加 `director_planning`、`writer_proposal`。迁移需同步计量、事件校验、严格旧客户端兼容和任务恢复。
+  未确认前不执行迁移。作者首稿复用现有章节与草稿列，已知来源允许空 Git 引用，不增加章节状态或第二份活动工作稿。
 
 #### 1.4.1 #137 Director ephemeral 旁路线程（Valkey，不建 PG 表）
 
@@ -853,7 +876,7 @@ CREATE POLICY <table_name>_tenant_delete ON <table_name>
 | 审核与图谱 pending | `review_reports` / `graph_pending_patches` | 启用默认 tenant policy。后台 GraphBuilder / Reviewer 写入时也必须设置 `app.tenant_id`。 |
 | 历史审核依据缺失 | `legacy_review_unresolved` | 启用并强制 tenant RLS；运行时 app/system 角色仅可读取，标记只由迁移管理事务写入。 |
 | 事件与快照 | `event_store` / `snapshots` | 启用默认 tenant policy。EventStore append / replay / query 都必须在事务中设置 `app.tenant_id`。 |
-| 灵感与离线同步 | `inspirations` | 启用默认 tenant policy。`project_id nullable` 不影响 tenant 隔离；跨端同步冲突处理仍以 `tenant_id + id + revision` 为边界。 |
+| 灵感与离线同步 | `inspirations` | #347 要求核实当前登录用户及租户归属。未绑定作品的灵感仍仅属于本人。关联作品时也核实作者权限，不能只靠项目为空、项目编号或租户内可见判断。归属键、分类、归档、检索及同步冲突的数据契约待确认。 |
 | 扩展 Agent 配置 | `extension_agent_configs` | 启用默认 tenant policy。启停扩展、模型覆盖、优先级调整必须同时走 service 层权限校验。 |
 | 系统字典 / migration 元数据 | enum 类型、内部 schema version 表（**M1 已落地** `nm_meta.schema_migrations`，#36；runner 的 fail-closed 与往返语义见 [`deployment-and-operations.md`](../../cross-cutting/deployment-and-operations.md) §8） | 不启用 tenant RLS。只允许 migration / maintenance role（dev 下超级用户 `narrative`）访问。 |
 

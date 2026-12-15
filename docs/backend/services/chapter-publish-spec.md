@@ -26,6 +26,8 @@ GitHub：https://github.com/lyty1997
 
 ## 2. 关键决策汇总（动手前锁定）
 
+本表 D1–D15 属于后端 A.11。编辑与审核页面另用 M1.C.07 D1–D8 编号，见[前端契约](../../frontend/m1-frontend-contract.md)。
+
 | #   | 抉择                            | 决定                                                                                                                                                                                                                                                                                                                                      | 依据                                                                                                                   |
 | --- | ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
 | D1  | Gitea commit 相对 PG 事务的位置 | **扩展 UoW，在 tx1 与 tx2 之间加外部副作用钩子**（用户拍板）；并迁移现有 `createProject.createRepo` 到同一钩子                                                                                                                                                                                                                            | `repo-contract §7.3` 理想时序：PG 业务事务不在 HTTP 调用期间持有连接                                                   |
@@ -33,12 +35,12 @@ GitHub：https://github.com/lyty1997
 | D3  | Gitea commit 幂等               | commit 前算 `content_hash=sha256(正文)`，`getFile` 比对当前文件内容：命中→复用本文件 `last_commit_sha`（非 repo HEAD，见 D12）不新 commit；否则首发走 `POST /contents`（不带 sha 创建）、更新走 `PUT /contents`（带 blob sha）——P6 真 Gitea 校准：PUT 无 sha 会 422                                                                       | `eventstore-spec §8.2c` / `repo-contract §7.3`                                                                         |
 | D4  | 正文来源                        | publish 请求体**不含正文**；正文 = 服务端 L2 草稿 `chapters.draft_content_temp`（钩子内读）                                                                                                                                                                                                                                               | `m1-api-contract` `ChapterPublishRequest`（无 content 字段）                                                           |
 | D5  | 版本列表数据源                  | PG `chapter_versions`（source/author/sha 权威 + 游标分页）**联** Gitea 取 commit message                                                                                                                                                                                                                                                  | `ChapterVersionResource.message`(commit msg) ≠ domain `note`(版本备注)；故 GET /versions 有 `gitea.unavailable` 错误码 |
-| D6  | revert 语义                     | **不是 git reset**：读 target_sha 正文 → 作为新 commit 重提 → 新 SHA + `chapter.reverted` 事件；用**新 `revertGitRef`**（仅校主行 `revision`、**不碰草稿**），错误面仅 `chapter.revision_conflict`，与 API 矩阵一致。M1 UI 只在 USER_REVIEW / APPROVED 开放按钮，`submit_for_review` 默认 true；这是前端入口策略，不新增后端状态门禁。 | `m1-api-contract` §7.5 revert                                                                                          |
+| D6  | revert 语义                     | 正文变化时前向提交并追加 `chapter.reverted`，已登记同正文按 D13 复用；用**新 `revertGitRef`**（仅校主行 `revision`、**不碰草稿**），错误面仅 `chapter.revision_conflict`，与 API 矩阵一致。M1 UI 只在 USER_REVIEW / APPROVED 开放按钮，`submit_for_review` 默认 true；这是前端入口策略，不新增后端状态门禁。 | `m1-api-contract` §7.5 revert                                                                                          |
 | D7  | `chapter.reverted` 事件         | **已定 + 已改真相源**（2026-06-14）：对齐 `chapter.published` 形状 + revert 专属 `target_sha`/`from_git_ref`；`eventstore-spec §4.1` catalog + zod registry 已更新（见 §6.2）                                                                                                                                                             | —                                                                                                                      |
 | D8  | 章节文件路径                    | `chapters/v{vol:02d}/ch{num:03d}.md`；volume 为 null → 默认 `v01`。路径键在 `chapter_number`——该号**全局唯一且永不复用**（`chapters_tenant_project_number_idx` 全量唯一索引，**含软删行**，回应 code review #2）：软删后同号不可再建，故按号拼路径不会因「软删+复用号」与旧章节正文串台，也保护 `rules↔chapter_number` 关联不被复用号串台 | `data-model.md §3 / §13`                                                                                               |
 | D9  | 一致性 / 孤儿处理               | commit 前预校验三锁（常见冲突无孤儿）；残留分 (a)崩溃/抖动→retryable 自愈 / (b)真并发→tx2 null 冲突(final)+对账，**不假装并发也能同 key 自愈**（见 §3.5，回应 review #3）                                                                                                                                                                 | `eventstore-spec §8.3`                                                                                                 |
 | D10 | 无变化发布                      | 正文 == 当前文件内容（`reused=true`）且 `findByGitRef` 命中：**不新增版本或 published 事件**，但仍以 revision + base git_ref + draft_revision 三锁原子 `clearPublishedDraftIfCurrent`（清草稿+推 draft_revision）；提交审核时另写重审事实，状态统一 **201**；复用本文件 `last_commit_sha` 非 repo HEAD                     | 本设计 / #74                                                                                                           |
-| D14 | L2 规范空状态（#175）           | 正常 publish、无变化 publish 与显式 discard 的最终 CAS 命中均把 `draft_content_temp / draft_session_id / draft_updated_at` 三列一起清为 NULL并推进 `draft_revision`；只清正文而残留 session/time 非法。publish 既有主 revision/git ref/版本/事件语义不变，revert 仍完整保留草稿。 | `data-model.md §1.1` / `m1-api-contract.md §7.5`                                                                        |
+| D14 | L2 规范空状态（#175、#329） | 发布、无变化发布和实际丢弃都在命中时清空正文、会话、时间与两项来源并推进草稿版本。回退保留全部草稿事实。 | [数据模型](../data/data-model.md) |
 | D15 | 自动审核与 Rule basis           | submit_for_review=true 在 Gitea 前校验 expected Rule ID/revision 并冻结完整 Rule/author-intent snapshot；最终 tx 与 REVIEWING 同时追加 cause-linked `review.auto_requested`。false 但 current Rule revision 未被 latest report 审核时以 `review.intent_requires_review` 在 Gitea 前拒绝。 | `auto-review-spec.md` / `m1-api-contract.md §7.5`                                                                      |
 | D12 | 版本 SHA 语义                   | 一仓多文件，复用/登记的 SHA 必须是**本章节文件的 commit**（contents `last_commit_sha` / `PUT` 响应 `commit.sha`），绝不用 repo 分支 HEAD（review #4）                                                                                                                                                                                     | 运行实例 swagger                                                                                                       |
 | D11 | diff 计算                       | Gitea 1.24.6 `/compare` **不返回 diff 文本**（仅 commits）；章节单文件 → diff 在 **TS 端**用两版 raw 正文计算（unified + 增删行 + 1e6 截断）                                                                                                                                                                                              | 运行实例 swagger 校准                                                                                                  |
@@ -80,7 +82,7 @@ fn: (tx, effect: E) => Promise<R>           // effect 为钩子产出（如 { sh
 | 钩子内**预校验**三锁失败（常见：客户端 stale revision/draft/base）          | commit **前** | 抛必带 expected/actual + current 的 `ConflictDomainError(final)`；同 key 重放冻结的 409；**无 Gitea 副作用 → 无孤儿**  |
 | 钩子 Gitea 调用抛错（不可用/超时）                                          | commit 中     | `markFailedRetryable`（→ `gitea.unavailable` 503）；**绝不删幂等行**——副作用「可能已发生」                             |
 | reused+existing 的 tx2 最终条件失配（#74）                                  | commit **后** | publish 三锁 UPDATE / revert revision 行锁拒绝，返回带 current 的对应 final 409；publish 不清草稿，revert 不返回旧成功 |
-| tx2 `publishGitRef` 返回 **null**（WHERE 未命中＝预校验后被**真并发改写**） | commit **后** | 同事务重读章节后抛带 current 的冲突；若三锁仍匹配则 final 500。commit 残留交对账，**同 key 不承诺自愈**                |
+| tx2 `publishGitRef` 返回 **null**（WHERE 未命中＝预校验后被**真并发改写**） | commit **后** | 同事务重读章节后抛带 current 的冲突；若全部条件含来源均匹配则 final 500。commit 残留交对账，**同 key 不承诺自愈**                |
 | tx2 **抛错**（DB 抖动 / 进程崩溃，PG 状态未变）                             | commit 后     | `markFailedRetryable`；同 key 重试时锁仍匹配 → content_hash 复用 SHA 自愈补登（§3.5-③）                                |
 | 重放命中（replay_success/failure）                                          | tx1           | **不执行钩子**，直接回快照（避免重复 commit）                                                                          |
 
@@ -109,6 +111,8 @@ Gitea commit 无法与 PG 事务原子绑定，故**诚实地**界定保证边�
 ---
 
 ## 4. publish 跨存储时序（切片 P3 / #22）
+
+下图展示 A.11 的跨存储顺序。#329 在图中的两处三锁检查同时核实 L2 原始依据，分别见 §4.1 和 §4.2。
 
 ```plantuml
 @startuml
@@ -166,7 +170,9 @@ end note
 
 ### 4.1 钩子内（PG 事务外；预校验 + Gitea commit）
 
-1. **读 + 预校验**（只读短事务）：读章节，校验属当前 tenant、未软删、状态前置（§7）；三锁不符时用本次读取的 `ChapterRecord` 构造 `ConflictDomainError`，携精确 expected/actual + current（**commit 前拒绝 → 无孤儿**）。读 `draft_content_temp` 作待提交正文（D4）；无草稿可发 → `chapter.not_found`（M1 场景）。
+1. **读与预校验**。在只读短事务内核实租户、项目、活动章节、请求三项版本、状态及 L2 存在性。
+   无稿沿用 `chapter.not_found`。#329 要求先核实持久来源，再扫描原文并调用 Gitea。普通发布和无变化重送都适用。
+   即使请求比较值全新，历史未知或过期草稿仍不能发布。冲突顺序和错误快照按[接口契约 §7.5](../api/m1-api-contract.md)。
 2. `content_hash = sha256(正文)`（`change_size` 改在 commitFile 之后算，见 step 4——commitFile 内部那次 `getFile` 已读到 HEAD 正文，顺带带出其长度 `previousContentLength`，钩子**不再单独读一次 HEAD**，消除双读，code review #9/#10）。
 3. `GiteaClient.commitFile`（D3 幂等）返回 `{ sha, reused, previousContentLength }`：
    - `getFile(repoPath, filePath, "main")` → `{ content, blobSha, lastCommitSha }` 或 **`null`（404=文件不存在=首次发布，review #5）**；`lastCommitSha` = contents API 的 `last_commit_sha`（**最后改动本文件的 commit，非 repo 分支 HEAD**——review #4：本项目一仓多文件，HEAD 可能是别章节的 commit）。`previousContentLength` = 这次读到的当前正文长度（首发=`null`），既是 content_hash 幂等判据的副产物、又供钩子算 `change_size`（单次读两用，故无需第二次 HEAD 读）。
@@ -196,16 +202,20 @@ replay、冲突或 reclaim。不存在时只读构造与章节、expected Rule I
 tx2 回滚后即使 Rule 被 PATCH，原 key 仍以首次基线恢复。旧在途 true 记录缺少或损坏该快照时 fail loud；已结算的 success / final
 replay 不依赖 current Rule。升级前已结算的 true 命令仍可按原 key、原请求体精确重放；缺少 Rule 字段的请求只查历史终态，首次执行与未结算的重领均要求完整基线。context 只含操作身份与 Rule/intent，不含正文、prompt、cookie 或密钥。
 
-首次执行在 Gitea 前仍验证章节归属、乐观锁和冻结基线；false 无需快照，但必须在 Gitea 前比较 current Rule 与 latest
+发布和回退首次执行在 Gitea 前先核实项目与章节可见性，再检查锁值和冻结基线。不可见返回 `chapter.not_found`，不附 `current`。
+false 无需快照，但必须在 Gitea 前比较 current Rule 与 latest
 ReviewReport basis，未审核的新 revision 以 `review.intent_requires_review` 终止。最终事务再次验证最新报告并对对应 Rule 持有共享行锁至提交，
-锁顺序为 Rule 后章节，覆盖普通写入、无变化短路与重试恢复。预检通过后 Rule 已变更时，PG 最终事务拒绝并回滚，已产生的 Gitea commit 按现有孤儿对账处理。
+两种提交意图在最终事务都先锁定可见的归属项目，再依次取得所需的 Rule 锁和章节锁，覆盖普通写入、无变化短路与重试恢复。预检通过后 Rule 已变更时，PG 最终事务拒绝并回滚，已产生的 Gitea commit 按现有孤儿对账处理。
 true 的冻结 snapshot 随 effect 进入 tx2，不在外部写后以 current Rule 替换。
 
-0. **无变化短路（D10 / #74 / #175）**：当 `reused=true`（正文 == 当前已发布文件内容）且 `findByGitRef(chapterId, sha)` 命中既有版本行 → **无新版本**，但必须在 tx2 调 `clearPublishedDraftIfCurrent({ chapterId, expectedRevision, expectedDraftRevision, expectedBaseGitRef })`，以单条 UPDATE 原子重验三锁并清 `draft_content_temp / draft_session_id / draft_updated_at` + 推 `draft_revision`。成功仍**不动主行 `revision`/`git_ref`、不插版本行、不发 `chapter.published`**；任一锁失配时 UPDATE 不得清草稿，service 同事务重读并按 revision → git ref → draft 优先级返回带 current 的 final 409，若三锁仍匹配则 final 500。**未命中既有版本**才继续 1–4。
+0. **无变化短路（D10 / #74 / #175 / #329）**。`reused=true` 且 `findByGitRef(chapterId, sha)` 命中已登记版本时，
+   调用 `clearPublishedDraftIfCurrent`，同一 UPDATE 重验三锁和 L2 持久来源，按 D14 清理。清理本身不改主版本或 Git 引用，
+   不插版本行、不发 `chapter.published`。失配时不得清理，按下述普通发布相同的顺序返回冲突。未命中既有版本才继续 1–4。
    - **submit_for_review 仍生效（review-P3 收口）**：短路收口 `clearPublishedDraftIfCurrent` 后，若 `submit_for_review===true` **照常执行 step 4 的状态迁移**（`USER_REVIEW|APPROVED → REVIEWING` + `chapter.status_changed`）。同事务追加 `chapter.review_resubmitted(source=author_publish)` 和以它为 cause 的 `review.auto_requested`；不伪造新版本或 `chapter.published`。内容短路本身不自增主行 `revision`，但真实状态迁移仍可推进 revision。
    - **快照 `message` 取值（review-P3 语义澄清）**：短路 / §3.5-③ 自愈复用既有 commit SHA 时，返回的 `ChapterVersionResource.message` 填**当次请求的 `commit_message`**，而非该既有 commit 的真实 git message——故 `sha`（旧 commit）与 `message`（新文案）在「内容未变但改了 commit_message 文案」时可能不一致。这是 M1 取舍：`message` 仅 POST /publish 即时响应展示用，**权威 message 以 `GET /versions`（联 Gitea 按 sha 取）为准**（D5），后者会自我纠正。
-1. `publishGitRef({ chapterId, gitRef: sha, expectedRevision, expectedDraftRevision, expectedBaseGitRef })`——三锁原子 UPDATE。返回 `null` 时同事务重读，按 revision → git ref → draft 优先级构造冲突；若重读后三锁仍匹配则 final 500，不伪造 409。
-   - 命中时除 set git_ref、推进主 revision/draft revision 外，必须按 D14 同条清空 L2 content/session/time；当前实现若仅清 content，#200 先修正 normal/no-change publish producer，#201 再归一历史残留并启用 CHECK，禁止倒序制造不可运行中间态。
+1. `publishGitRef` 在同一条 UPDATE 复核主版本、Git 引用、草稿版本及持久来源。命中时更新引用、推进主版本并按 D14 清理。
+   两条路径未命中都在同事务重读，依次区分主版本、引用、草稿版本、原始来源。全部匹配仍未命中才报内部错误。
+   Git 已写但数据库拒绝时不追加业务事件。以数据库已登记的引用读取，未登记提交交 #37 对账。
 2. `insertVersion(...)`——append-only；防御性 git_ref 23505 无可信 committed current，按 final `system.unknown` 500 处理并保留 cause。
 3. `eventStore.append({ kind:"chapter.published", entityRef, gitRef: sha, payload:{ git_ref, idempotency_key, commit_message, content_hash, change_size }, traceId })`。
 4. `submit_for_review===true` 时：`updateChapterStatus(USER_REVIEW|APPROVED → REVIEWING)` + append `chapter.status_changed`（APPROVED→REVIEWING 仅在编辑器 toggle 开启时合法，否则 `chapter.invalid_transition`），随后 append
@@ -308,8 +318,9 @@ cause-linked auto request；false 但 current Rule basis 尚未被 latest report
 ## 7. 状态前置与错误码
 
 - **状态前置**：publish 默认不改 `status`（只 `submit_for_review=true` 触发迁移）。M1 publish 入口对齐 `m1-api-contract`：草稿编辑入口仅 `USER_REVIEW`/`APPROVED`（编辑器 toggle）；service 校验后再调 repo。
-- **内容安全顺序**：先在只读短事务完成资源可见性、三把乐观锁、`submit_for_review` 状态和草稿存在性校验；随后对权威 `draft_content_temp` 以 source=`commit` 扫描。命中时不调用 Gitea，UoW 在同一失败事务原子写 `failed_final` 快照与脱敏 `content_safety.blocked` 事件；首次响应和 replay 返回同一 `blocked_terms_truncated + blocked_terms`。只有扫描通过才计算正文 hash 并进入 Gitea commit。
-- **错误码**（均已在 `shared/src/api/errors.ts` ABI）：`chapter.not_found`、`chapter.revision_conflict`/`draft_revision_conflict`/`git_ref_conflict`(409)、`content_safety.blocked`(422)、`gitea.unavailable`(503)、`gitea.version_not_found`(404)。
+- **内容安全顺序**：先在只读短事务完成资源可见性、三把乐观锁、`submit_for_review` 状态、草稿存在性和持久来源校验；随后对权威 `draft_content_temp` 以 source=`commit` 扫描。命中时不调用 Gitea，UoW 在同一失败事务原子写 `failed_final` 快照与脱敏 `content_safety.blocked` 事件；首次响应和 replay 返回同一 `blocked_terms_truncated + blocked_terms`。只有扫描通过才计算正文 hash 并进入 Gitea commit。
+- 已有草稿来源未知或已变化时返回 `409 chapter.draft_base_conflict`，见[API 契约](../api/m1-api-contract.md) §7.5。
+- **既有错误码**：`chapter.not_found`、`chapter.revision_conflict`/`draft_revision_conflict`/`git_ref_conflict`(409)、`content_safety.blocked`(422)、`gitea.unavailable`(503)、`gitea.version_not_found`(404)。
 - DomainError → AppError 经全局 `onError` 翻译（沿用「Hono 子 app 抛错父中间件 catch 不到」的修法）。
 
 ---
@@ -325,7 +336,8 @@ cause-linked auto request；false 但 current Rule basis 尚未被 latest report
 | 崩溃自愈 (a)   | commit 成功但 tx2 **抛错**（PG 未变）→ `failed_retryable` → 同 key 重试预校验仍过 → content_hash 复用 SHA 补登版本行 + 事件（§3.5-③），不留重复                                                           |
 | 真并发冲突 (b) | 窗口内另一发布成功 → tx2 `publishGitRef` 返回 null → **409 final**，残留 commit 交对账；同 key 重试在预校验阶段返 409（**不自愈**，review #3）                                                            |
 | 无变化并发窗口 | fake Gitea barrier 卡在 effect 完成、tx2 前：并发推进主线后，publish 三锁拒绝且草稿不清；revert revision 锁拒绝，不组合当前 chapter + 旧 version 返回成功                                                 |
-| 冲突           | publish：revision/draft_revision/git_ref 三类 409（commit 前预校验拒，无孤儿）；revert：仅 revision_conflict；跨租户 404                                                                                  |
+| 来源失配（#329） | 两种 publish 分别验证预检失败零 Git 写入，最终事务拒绝保留新草稿及来源。审核仅推进主版本、回退换版、历史来源未知均需覆盖。 |
+| 冲突           | publish 依次为 revision、git_ref、draft_revision、draft_base 四类 409（commit 前预校验拒，无孤儿）；revert：仅 revision_conflict；跨租户 404                                                                                  |
 | 边界           | diff 超 1e6 截断；revert 到不存在 SHA → `gitea.version_not_found`                                                                                                                                         |
 | revert 保草稿  | 有未发布草稿时 revert：草稿 `draft_content_temp`/`draft_revision` 不变（review #3）                                                                                                                       |
 | 版本 SHA 语义  | 一仓多文件：另一章节刚 commit 后，本章节无变化发布/登记的 SHA 仍指向**本文件** commit，非他章 HEAD（review #4）                                                                                           |

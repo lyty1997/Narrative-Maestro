@@ -207,6 +207,9 @@ export async function* parseSse<TEventSchema extends z.ZodType>(
         sourceDone = true;
         const finalLine = framer.finish();
         if (finalLine !== undefined) {
+          // 只有未遇到行分隔符的尾行可以是字段前缀。完整的同名坏行仍由 completeLine 拒绝。
+          if (finalLine.text.length > 0 && "data".startsWith(finalLine.text))
+            throw new SseParserError("truncated_event", "SSE stream 在 data 字段内结束");
           const completed = completeLine(finalLine);
           if (completed !== undefined) {
             throwIfAbortRequested();
@@ -234,7 +237,11 @@ export async function* parseSse<TEventSchema extends z.ZodType>(
     primaryError =
       error instanceof SseLineFramingError
         ? new SseParserError(
-            error.reason === "invalid_utf8" ? "invalid_utf8" : "malformed_framing",
+            error.incompleteAtEof
+              ? "truncated_event"
+              : error.reason === "invalid_utf8"
+                ? "invalid_utf8"
+                : "malformed_framing",
             error.message,
             { cause: error }
           )

@@ -9,6 +9,7 @@
 import * as React from "react";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 
+import { BackupWarning, LeaveContext, LeaveGuard } from "../../ui/leave-guard.tsx";
 import { getDefaultAuthEpochCoordinator } from "../../api/browser-auth-epoch-platform.ts";
 import type { SessionQueryClientOwner } from "../../api/session-query-client.ts";
 import {
@@ -70,6 +71,7 @@ export function AuthSessionProvider({
   queryClientOwner: SessionQueryClientOwner;
   controllerFactory?: AuthSessionControllerFactory;
 }>): React.ReactElement {
+  const [guard] = useState(() => new LeaveGuard());
   const controllerRef = useRef<AuthSessionController | undefined>(undefined);
   const checkpointRegistrationsRef = useRef(new Set<BufferedCheckpointRegistration>());
   const memoryRegistrationsRef = useRef(new Set<BufferedMemoryRegistration>());
@@ -175,8 +177,17 @@ export function AuthSessionProvider({
     return controllerRef.current?.login(credentials) ?? Promise.resolve();
   }, []);
   const logout = useCallback((): Promise<void> => {
-    return controllerRef.current?.logout() ?? Promise.resolve();
-  }, []);
+    const controller = controllerRef.current;
+    if (!controller) return Promise.resolve();
+    if (
+      guard.intercept("logout", () => {
+        if (controllerRef.current === controller && controller.getSnapshot().kind === "authenticated")
+          void controller.logout();
+      })
+    )
+      return Promise.resolve();
+    return controller.logout();
+  }, [guard]);
   const resumeLogin = useCallback((): Promise<void> => {
     return controllerRef.current?.resumeLogin() ?? Promise.resolve();
   }, []);
@@ -197,7 +208,14 @@ export function AuthSessionProvider({
     [state, login, logout, resumeLogin, resumeLogout, registerCheckpointConsumer, registerMemoryConsumer]
   );
 
-  return <AuthSessionContext.Provider value={value}>{children}</AuthSessionContext.Provider>;
+  return (
+    <AuthSessionContext.Provider value={value}>
+      <LeaveContext.Provider value={guard}>
+        <BackupWarning guard={guard} />
+        {children}
+      </LeaveContext.Provider>
+    </AuthSessionContext.Provider>
+  );
 }
 
 export function useAuthSession(): AuthSessionContextValue {
