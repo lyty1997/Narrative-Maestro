@@ -10,10 +10,10 @@ import { CliContributionReceiptSchema, CliContextSchema, createUuidV7 } from "@n
 import type { Page } from "playwright-core";
 import { checkBrowsers, api, env } from "./cli-browser.ts";
 import { useSample, type SampleBook } from "./cli-manuscript.ts";
-import { authorize, revoke, viewProducts, checkSample, confirm, type Product } from "./cli-approval.ts";
+import { authorize, revoke, viewProducts, checkSample, type Product } from "./cli-approval.ts";
 import { button } from "./chapter-fixture.ts";
 import { author } from "./cli-author.ts";
-import { withTerminal } from "./cli-terminal.ts";
+import { confirm, withTerminal } from "./cli-terminal.ts";
 
 const question = "请另写一版结尾，说说构思，再给一条审阅意见。";
 const original = "女船工在灯下验信，封蜡正中压着一瓣小小的梅花。\n她没拆信，转身去找从未见过的寄信人。";

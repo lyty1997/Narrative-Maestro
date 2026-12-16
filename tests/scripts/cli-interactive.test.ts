@@ -1,0 +1,179 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：覆盖终端联验的输入边界和判退条件，单元夹具不作为助手实答证据。
+ */
+
+import { Readable } from "node:stream";
+import { expect, it } from "vitest";
+import { createUuidV7, type CliContributionReceipt, type CliStatus } from "@narrative-maestro/shared";
+import { interactiveCli } from "../../scripts/lib/cli-input-mode.mjs";
+import { original, task, writingPair, checkWriting } from "../../scripts/e2e/cli-clues.ts";
+import { takeWriting } from "../../scripts/e2e/cli-writing.ts";
+import { commands, type Foreground } from "../../scripts/maestro/commands.ts";
+import { lines } from "../../scripts/maestro/input.ts";
+
+it("只为显式指定的 CLI 终端演练传输入，选项有误和重定向时不得改跑固定场景", () => {
+  expect(interactiveCli(["cli-m1"], false, false)).toBe(false);
+  expect(interactiveCli(["m1", "--interactive"], true, true)).toBe(false);
+  for (const argv of [
+    ["cli-m1", "--interactive"],
+    ["cli-m1", "--", "--interactive"]
+  ]) {
+    expect(interactiveCli(argv, true, true)).toBe(true);
+    expect(() => interactiveCli(argv, true, false)).toThrow("终端");
+    expect(() => interactiveCli(argv, false, true)).toThrow("终端");
+  }
+  for (const extra of [["--interactive", "--interactive"], ["--"], ["--auto"], ["yes", "--interactive"]]) {
+    expect(() => interactiveCli(["cli-m1", ...extra], true, true)).toThrow("用法");
+  }
+});
+
+it("只有一处线索变化。原答复、重复题面、只换物件、混入旧线索均判退", () => {
+  const [a, b] = writingPair();
+  expect(a).not.toBe(b);
+  expect(original(a).replace(a, b)).toBe(original(b));
+  for (const kind of ["draft", "review_note"] as const) {
+    const old = { kind, text: "试写" + a + "，未变。" };
+    const prior = { clue: a, answers: [old] };
+    for (const text of [
+      old.text,
+      b,
+      original(b),
+      "试写" + b + "，未变！",
+      "试写" + b + "，未变。\u200b",
+      b + "还有" + a
+    ]) {
+      expect(checkWriting({ kind, text }, b, prior)).toBeTruthy();
+    }
+    expect(checkWriting({ kind, text: "另一个问题" + b }, b, prior)).toBeUndefined();
+  }
+});
+
+const id = createUuidV7;
+function fixture() {
+  const chapter = id();
+  const grant: CliStatus = {
+    scope: "project",
+    state: "active",
+    allow: ["draft", "review_note"],
+    title: "单元样本",
+    chapter_id: chapter,
+    grant_id: id(),
+    project_id: id(),
+    basis_id: id(),
+    created_at: new Date().toISOString(),
+    expires_at: new Date(Date.now() + 60000).toISOString(),
+    materials: [{ kind: "draft", id: chapter, revision: 1 }]
+  };
+  const clue = "单元标记";
+  const sheet = {
+    question: task,
+    basis_id: grant.basis_id,
+    materials: grant.materials.map((m) => ({ ...m, text: original(clue) }))
+  };
+  const records: CliContributionReceipt[] = [];
+  const sent: string[] = [];
+  const t = {
+    code: "",
+    async send(input: object) {
+      const next = await commands(
+        lines(Readable.from([Buffer.from(JSON.stringify(input) + "\n")])),
+        null
+      ).next();
+      if (next.done || !("op" in next.value)) throw new Error("指令不能解析");
+      const cmd = next.value;
+      sent.push(cmd.op);
+      if (cmd.op === "context") return sheet;
+      if (cmd.op === "submit") {
+        const r: CliContributionReceipt = {
+          source: "external_cli",
+          kind: cmd.kind,
+          chapter_id: chapter,
+          project_id: grant.project_id,
+          contribution_id: id(),
+          operation_id: cmd.operation_id,
+          basis_id: cmd.basis_id,
+          created_at: new Date().toISOString()
+        };
+        records.push(r);
+        return r;
+      }
+      if (cmd.op === "receipt") return records.find((r) => r.operation_id === cmd.operation_id);
+      throw new Error("意外操作");
+    }
+  };
+  const display: string[] = [];
+  function run(rows: Iterable<string>) {
+    const foreground: Foreground = {
+      print(text) {
+        display.push(text);
+        return Promise.resolve();
+      },
+      basisId: id()
+    };
+    async function* issue() {
+      for (const row of rows) yield await Promise.resolve(row);
+    }
+    return takeWriting({ foreground, stream: commands(issue(), foreground) }, t, grant, clue);
+  }
+  return { run, sent, records, sheet, display };
+}
+
+it("未重新读取原件、粘贴中断、取消及提前退出均不提交", async () => {
+  for (const rows of [
+    ["submit 候选稿 单元标记未读", "exit"],
+    ["context", "submit 候选稿", "单元标记未确认"],
+    ["context", "submit 候选稿", "单元标记未确认", "/取消", "exit"]
+  ]) {
+    const { run, sent } = fixture();
+    await expect(run(rows)).rejects.toThrow("演练未完成");
+    expect(sent).not.toContain("submit");
+  }
+});
+
+it("只收到同一份回执两次无法完成，另一类要用自己的回执", async () => {
+  for (const complete of [false, true]) {
+    const { run, sent, records } = fixture();
+    function* input() {
+      yield "context";
+      yield "submit 候选稿 单元标记甲";
+      yield "submit 候选稿 单元标记乙";
+      yield "submit 审阅意见 单元标记甲";
+      yield "submit 审阅意见 单元标记甲！\u200b";
+      yield "submit 审阅意见 单元标记丙";
+      const [draft, note] = records;
+      if (!draft || !note) throw new Error("未交回");
+      yield "receipt " + id();
+      yield "receipt " + draft.operation_id;
+      yield "receipt " + draft.operation_id;
+      if (complete) yield "receipt " + note.operation_id;
+    }
+    if (complete) await expect(run(input())).resolves.toHaveLength(2);
+    else await expect(run(input())).rejects.toThrow("演练未完成");
+    expect(sent).toEqual([
+      "context",
+      "submit",
+      "submit",
+      "receipt",
+      "receipt",
+      ...(complete ? ["receipt"] : [])
+    ]);
+  }
+});
+
+it("依据不同或返回额外原件时停止，不把不符内容打印到终端", async () => {
+  for (const extra of [true, false]) {
+    const { run, display, sheet, sent } = fixture();
+    const first = sheet.materials[0];
+    if (!first) throw new Error("夹具缺少原件");
+    if (extra) sheet.materials.push({ ...first, id: id(), text: "未选资料" });
+    else {
+      sheet.basis_id = id();
+      first.text = "未选资料";
+    }
+    await expect(run(["context"])).rejects.toThrow("原件与本次授权不符");
+    expect(display.join("")).not.toContain("未选资料");
+    expect(sent).toEqual(["context"]);
+  }
+});

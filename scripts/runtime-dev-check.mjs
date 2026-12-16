@@ -7,6 +7,7 @@ import { spawn } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { interactiveCli } from "./lib/cli-input-mode.mjs";
 import { cancelledDuringStartup } from "./lib/process-group.mjs";
 import {
   managedNextEnvironment,
@@ -19,7 +20,7 @@ import { cleanupTestDirectory } from "./lib/test-directories.mjs";
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const profile = process.argv[2] ?? "smoke";
 const cliAudit = profile === "cli-m1";
-if (cliAudit && process.argv.length !== 3) throw new Error("本次联验不接受额外参数");
+const interactive = interactiveCli(process.argv.slice(2));
 /** @param {string[]} names */
 function selectedEnvironment(names) {
   /** @type {Record<string,string>} */
@@ -272,7 +273,11 @@ try {
     browser
       ? [
           "--experimental-transform-types",
-          join(root, "scripts/e2e", cli ? profile + ".ts" : "chapters.ts"),
+          join(
+            root,
+            "scripts/e2e",
+            interactive ? "cli-interactive.ts" : cli ? profile + ".ts" : "chapters.ts"
+          ),
           profile
         ]
       : [join(root, "scripts/runtime-check.mjs"), "--profile", profile],

@@ -8,7 +8,11 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline";
-import { CliPairCodeSchema } from "@narrative-maestro/shared";
+import {
+  CliPairCodeSchema,
+  CliContributionReceiptSchema,
+  type CliContributionReceipt
+} from "@narrative-maestro/shared";
 import { z } from "zod";
 
 export interface Terminal {
@@ -100,4 +104,11 @@ export async function withTerminal(
       lines.close();
     }
   }
+}
+
+export async function confirm(t: Terminal, record: CliContributionReceipt) {
+  const read = CliContributionReceiptSchema.parse(
+    await t.send({ op: "receipt", operation_id: record.operation_id })
+  );
+  assert.deepEqual(read, record);
 }

@@ -651,7 +651,8 @@ def runtime_shutdown(mode: str) -> None:
     try:
         script = (repo / 'scripts/runtime-dev-check.mjs').read_text().replace('50_000', '400')
         (root / 'scripts/runtime-dev-check.mjs').write_text(script)
-        shutil.copyfile(repo / 'scripts/lib/test-directories.mjs', root / 'scripts/lib/test-directories.mjs')
+        for module in ('test-directories.mjs', 'cli-input-mode.mjs'):
+            shutil.copyfile(repo / 'scripts/lib' / module, root / 'scripts/lib' / module)
         (root / 'scripts/runtime-check.mjs').write_text("console.log('PROBE_DONE')")
         web = root / 'apps/web'
         for name in ['app', 'src', '.next/dev/types']:

@@ -6,12 +6,7 @@
 
 import assert from "node:assert/strict";
 import { sha256Hex } from "@narrative-maestro/core";
-import {
-  CliContributionReceiptSchema,
-  CliStatusSchema,
-  type CliContributionReceipt,
-  type CliKind
-} from "@narrative-maestro/shared";
+import { CliStatusSchema, type CliContributionReceipt, type CliKind } from "@narrative-maestro/shared";
 import type { Page } from "playwright-core";
 import { button } from "./chapter-fixture.ts";
 import { reenter } from "./cli-author.ts";
@@ -99,12 +94,6 @@ export async function viewProducts(
   await button(page, "关闭").click();
 }
 
-export async function confirm(t: Terminal, record: CliContributionReceipt) {
-  const read = CliContributionReceiptSchema.parse(
-    await t.send({ op: "receipt", operation_id: record.operation_id })
-  );
-  assert.deepEqual(read, record);
-}
 export type Snapshot = Awaited<ReturnType<SampleBook["audit"]>>;
 export async function checkSample(
   book: SampleBook,

@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 
 import postgres from "postgres";
 import { z } from "zod";
+import { interactiveCli } from "./lib/cli-input-mode.mjs";
 import { processRows, signalGroup, waitForGroup } from "./lib/process-group.mjs";
 import { testWebAppParent } from "./lib/next-options.mjs";
 import {
@@ -406,6 +407,7 @@ async function worker(grant: z.infer<typeof handoff>): Promise<void> {
     )
       throw new Error("测试 worker 没有监督者分配的独立进程组");
     const runtime = args[0] === "--runtime";
+    const interactive = runtime && interactiveCli(args.slice(1));
     const migration = args[0] === "--migration";
     const version = args[1];
     if (
@@ -468,7 +470,7 @@ async function worker(grant: z.infer<typeof handoff>): Promise<void> {
       cwd: root,
       env,
       shell: false,
-      stdio: runtime ? ["ignore", "inherit", "inherit", "ipc"] : "inherit"
+      stdio: runtime ? [interactive ? "inherit" : "ignore", "inherit", "inherit", "ipc"] : "inherit"
     });
     if (runtime) {
       child.on("message", (message: unknown) => {
@@ -524,6 +526,7 @@ async function worker(grant: z.infer<typeof handoff>): Promise<void> {
 }
 
 async function controller(args: readonly string[]): Promise<void> {
+  const interactive = args[0] === "--runtime" && interactiveCli(args.slice(1));
   const originalParent = process.ppid;
   const info = await target(databaseUrls().admin);
   const item = resources(randomBytes(12).toString("hex"), await needsTestGitea(args));
@@ -532,7 +535,7 @@ async function controller(args: readonly string[]): Promise<void> {
     cwd: root,
     detached: true,
     shell: false,
-    stdio: ["ignore", "inherit", "inherit", "ipc"]
+    stdio: [interactive ? "inherit" : "ignore", "inherit", "inherit", "ipc"]
   });
   const pgid = child.pid;
   if (!pgid) throw new Error("数据库测试监督者启动失败");

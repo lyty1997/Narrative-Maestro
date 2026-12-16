@@ -6,4 +6,7 @@
 
 set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-exec bash "$ROOT_DIR/scripts/test-db.sh" --runtime "${1:-smoke}"
+if [[ "$#" -eq 0 ]]; then
+  set -- smoke
+fi
+exec bash "$ROOT_DIR/scripts/test-db.sh" --runtime "$@"

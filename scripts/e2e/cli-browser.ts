@@ -25,7 +25,8 @@ export async function open(page: Page): Promise<Locator> {
   return dialog;
 }
 export async function checkBrowsers(
-  check: (context: BrowserContext, peer: BrowserContext, width: number) => Promise<void>
+  check: (context: BrowserContext, peer: BrowserContext, width: number) => Promise<void>,
+  widths: readonly number[] = [1440, 390]
 ): Promise<void> {
   const browser = await chromium.launch({
     ...(env.chrome ? { executablePath: env.chrome } : { channel: "chrome" }),
@@ -34,7 +35,7 @@ export async function checkBrowsers(
     env: { HOME: process.env["HOME"] ?? tmpdir(), PATH: process.env["PATH"] ?? "" }
   });
   try {
-    for (const width of [1440, 390]) {
+    for (const width of widths) {
       const context = await browser.newContext({
         baseURL: env.web,
         locale: "zh-CN",
