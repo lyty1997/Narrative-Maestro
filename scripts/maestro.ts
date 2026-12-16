@@ -6,19 +6,14 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
-import type {
-  CliAccess,
-  CliProject,
-  CliContext,
-  CliOriginal,
-  CliContributionReceipt
-} from "@narrative-maestro/shared";
+import type { CliAccess, CliProject, CliContext, CliOriginal, CliReceipt } from "@narrative-maestro/shared";
 
 import { lines } from "./maestro/input.ts";
 import {
   context,
   status,
   submit,
+  sendTurn,
   receipt,
   projects,
   project,
@@ -94,12 +89,17 @@ function showOriginal(item: CliOriginal): string {
     ...extra
   ].join("\n");
 }
-type Result = FailureResult | CliAccess | CliContext | CliContributionReceipt | CliProject | ProjectPage;
+type Result = FailureResult | CliAccess | CliContext | CliReceipt | CliProject | ProjectPage;
 function bookLine(item: CliProject): string {
   return `《${safe(item.title).replace(/\s/gu, " ")}》 · ${new Date(item.updated_at).toLocaleString("zh-CN")} 更新 · 作品编号 ${item.project_id}`;
 }
 const titles = { draft: "候选稿", discussion: "讨论建议", review_note: "审阅意见" };
 function explain(result: Result, action?: Command["op"]): string {
+  if ("operation" in result) {
+    if (result.operation === "cli.director.chat")
+      return `已登记提问「${safe(result.content)}」。${action === "receipt" ? "请输入 status 核对当前进度。" : "等外部助手回答。"}操作号 ${result.operation_id}。`;
+    return `已核对，这一问一答已保存到 Director 对话。操作号 ${result.operation_id}。`;
+  }
   if ("items" in result)
     return result.items.length ? result.items.map(bookLine).join("\n") : "获准的书目中没有找到匹配的作品。";
   if ("scope" in result && result.scope === "catalog")
@@ -120,9 +120,22 @@ function explain(result: Result, action?: Command["op"]): string {
     return [
       `已获准协作《${title}》，有效至 ${new Date(result.expires_at).toLocaleString("zh-CN")}。`,
       `已选材料：${result.materials.map((m) => materials[m.kind] + " 第" + String(m.revision) + "版").join("、") || "无"}。`,
-      `允许交回：${result.allow.map((k) => titles[k]).join("、") || "仅供阅读"}。`
+      ...(result.director_chat
+        ? [result.pending_turn_id ? "有一条问题等待外部助手回答。" : "可以用 director chat 提问。"]
+        : []),
+      result.allow.length
+        ? `允许交回：${result.allow.map((k) => titles[k]).join("、")}。`
+        : result.director_chat
+          ? "可接话，不能另交候选稿或建议。"
+          : "仅供阅读。"
     ].join("\n");
   }
+  if (result.error_code === "director.turn_in_progress")
+    return "还有一轮对话在进行，请输入 status 核对进度。";
+  if (result.error_code === "director.turn_superseded")
+    return "对话已有更新，请先看看新消息，再用 status 核对当前进度。";
+  if (result.error_code === "director.message_id_conflict") return "这条消息已使用，请先核对原问题。";
+  if (result.error_code === "project.invalid_transition") return "只有在灵感或大纲阶段才能发起这段讨论。";
   if (result.error_code === "cli.grant_invalid")
     return "尚未配对或授权已失效。请在作品网页核对配对码和授权范围。";
   if (result.error_code === "cli.basis_changed") return "原章或选定材料已变更，请回到网页重新核对并授权。";
@@ -144,6 +157,11 @@ function explain(result: Result, action?: Command["op"]): string {
       : "所选原件已找不到，请回到网页重新选择。";
   if (result.error_code === "gitea.unavailable") return "暂时读不到正式版，请稍后重试。";
   if (result.error_code === "request.body_too_large") return "内容过长，请缩短输入或在网页减少要分享的材料。";
+  if (
+    result.error_code === "request.validation_failed" &&
+    (action === "director.chat" || action === "director.reply")
+  )
+    return "请核对问题或回答，内容不能为空。作者问题最多 4,000 字。";
   if (result.error_code === "request.validation_failed")
     return "请输入 status 查看授权，context 读取原文，submit 后加候选稿、讨论建议或审阅意见交稿，receipt 后加操作号核对，exit 退出。正文须有内容且不超过 50 万个字符。";
   return "无法核实本机授权，请检查服务是否已开启。";
@@ -171,7 +189,7 @@ async function main(): Promise<number> {
     await print(
       jsonl
         ? JSON.stringify({ pair_code: pairCode })
-        : `本次配对码：${pairCode}\n仅在自己的作品网页确认。输入 status 查看授权。project list 列书目，project search 加书名查找，project show 加作品编号核对。\n在书内授权后用 context 读取原文，submit 候选稿、submit 讨论建议或 submit 审阅意见交稿，receipt 加操作号核对，exit 退出。`
+        : `本次配对码：${pairCode}\n仅在自己的作品网页确认。输入 status 查看授权。project list 列书目，project search 加书名查找，project show 加作品编号核对。\n在书内授权后用 context 读取原文，director chat 提问，director reply 交回答案，submit 候选稿、submit 讨论建议或 submit 审阅意见交稿，receipt 加操作号核对，exit 退出。`
     );
     const human: Foreground | null = jsonl ? null : { print };
     const connection = { port, secret, signal: controller.signal };
@@ -196,11 +214,25 @@ async function main(): Promise<number> {
           await human.print(explain(result));
           result = await projects(connection, { ...command, cursor: result.next_cursor });
         }
-      } else if (command.op === "submit" || command.op === "receipt") {
+      } else if (
+        command.op === "submit" ||
+        command.op === "receipt" ||
+        command.op === "director.chat" ||
+        command.op === "director.reply"
+      ) {
         if (human && command.op === "submit") await human.print("本次交稿的操作号 " + command.operation_id);
+        if (human && (command.op === "director.chat" || command.op === "director.reply"))
+          await human.print("本次对话的操作号 " + command.operation_id);
         try {
           if (command.op === "receipt") result = await receipt(connection, command.operation_id);
-          else {
+          else if (command.op === "director.chat" || command.op === "director.reply") {
+            result = await sendTurn(connection, command);
+            if (human && "operation" in result)
+              human.dialog = {
+                revision: result.conversation_revision,
+                pending: result.operation === "cli.director.chat" ? result.turn_id : null
+              };
+          } else {
             const { operation_id, basis_id, kind, text } = command;
             result = await submit(connection, operation_id, { basis_id, kind, text });
           }
@@ -211,6 +243,15 @@ async function main(): Promise<number> {
         }
       } else {
         result = command.op === "context" ? await context(connection) : await status(connection);
+        if (human && command.op === "status") {
+          delete human.dialog;
+          delete human.basisId;
+          if ("scope" in result && result.scope === "project" && result.conversation_revision !== undefined)
+            human.dialog = {
+              revision: result.conversation_revision,
+              pending: result.pending_turn_id ?? null
+            };
+        }
         if (human && "basis_id" in result) human.basisId = result.basis_id;
       }
       await print(jsonl ? JSON.stringify(result) : explain(result, command.op));

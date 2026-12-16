@@ -33,10 +33,12 @@ export async function requireCliAccess(
   pairCode: string,
   mode: "share" | "update" = "share"
 ): Promise<CliAccessRecord> {
-  const ref = await tx.cli.lockByCode(pairCode, mode);
+  // 先识别作品，再按作品、授权的固定次序加锁，避免交回问答与撤回许可互等。
+  const ref = await tx.cli.findByCode(pairCode);
   if (ref) {
     if (!(await tx.projects.lockActiveProjectById(ref.projectId, "share")))
       throw new DomainError("cli.grant_invalid");
+    if ((await tx.cli.lockByCode(pairCode, mode))?.id !== ref.id) throw new DomainError("cli.grant_invalid");
     return currentCliGrant(tx, ref);
   }
   const id = await tx.cli.catalog.lockByCode(pairCode);

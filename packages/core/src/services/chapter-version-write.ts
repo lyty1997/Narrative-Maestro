@@ -190,6 +190,7 @@ export function buildVersionUowOptions<E>(args: {
 export function buildContentSafetyAudit(args: {
   readonly ctx: TenantContext;
   readonly requestContext: RequestContext;
+  readonly actorType?: "user" | "director";
   /** 只讨论作品时没有目标章，按当前作品登记。 */
   readonly chapterId: ChapterId | null;
   readonly resolveBlockedProjectId: () => ProjectId | null;
@@ -206,7 +207,7 @@ export function buildContentSafetyAudit(args: {
       tenantId: args.ctx.tenantId,
       projectId,
       kind: "content_safety.blocked",
-      actorType: "user",
+      actorType: args.actorType ?? "user",
       actorId: args.ctx.userId,
       entityRef:
         args.chapterId === null

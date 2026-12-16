@@ -17,6 +17,7 @@ import type {
 import { ContentSafetyDomainError, DomainError } from "../errors.ts";
 import type {
   CliGrantInput,
+  CliTurnReceiptRecord,
   CliCatalogRecord,
   CliGrantRecord,
   CliContributionInput,
@@ -26,14 +27,27 @@ import type {
 } from "../repositories/cli-repository.ts";
 import { buildContentSafetyAudit } from "./chapter-version-write.ts";
 import { parseContentSafetyResult, type ContentSafetyService } from "./content-safety-service.ts";
-import { currentCliGrant, lockCliBasis, readCliOriginals, requireCliBasis } from "./cli-basis.ts";
+import {
+  confirmCliWrite,
+  currentCliGrant,
+  lockCliBasis,
+  readCliOriginals,
+  requireCliBasis
+} from "./cli-basis.ts";
 import type { GitContentStore } from "./git-content-store.ts";
 import { computeRequestHash } from "./request-hash.ts";
 
 import { requireCliAccess, requireCliGrant, cliActor, type CliAccessRecord } from "./cli-access.ts";
 import { createCatalogService, type CliCatalogService } from "./cli-catalog.ts";
 
+import { cliMain, createCliDirectorService, type CliDirectorService } from "./cli-director.ts";
+import type { DirectorMainTurnLeaseService } from "./director-main-turn-lease.ts";
+export type CliStatusRecord = CliAccessRecord & {
+  readonly conversationRevision?: number;
+  readonly pendingTurnId?: string | null;
+};
 export interface CliService {
+  readonly director: CliDirectorService;
   readonly catalog: CliCatalogService;
   create(
     ctx: TenantContext,
@@ -48,9 +62,9 @@ export interface CliService {
     id: string,
     opts: CommandContext
   ): Promise<IdempotentOutcome<CliGrantRecord>>;
-  status(pairCode: string): Promise<CliAccessRecord>;
+  status(pairCode: string): Promise<CliStatusRecord>;
   context(pairCode: string): Promise<CliContext>;
-  receipt(pairCode: string, operationId: string): Promise<CliReceiptRecord>;
+  receipt(pairCode: string, operationId: string): Promise<CliReceiptRecord | CliTurnReceiptRecord>;
   contributions(
     ctx: TenantContext,
     projectId: string,
@@ -66,6 +80,9 @@ export interface CliService {
 }
 
 export interface CliServiceDeps {
+  readonly leaseService: DirectorMainTurnLeaseService;
+  readonly onBackgroundError?: (context: string, error: unknown) => void;
+  readonly toTurnSnapshot: (receipt: CliTurnReceiptRecord) => unknown;
   readonly withTenantTransaction: WithTenantTransaction;
   readonly withSystemTransaction: WithSystemTransaction;
   readonly withIdempotentUnitOfWork: WithIdempotentUnitOfWork;
@@ -88,6 +105,7 @@ async function readGrant(tx: TenantDb, projectId: string, id: string): Promise<C
 export function createCliService(deps: CliServiceDeps): CliService {
   return {
     catalog: createCatalogService(deps),
+    director: createCliDirectorService(deps),
     async create(ctx, sessionDigest, input, opts) {
       const grant = structuredClone(input);
       return deps.withIdempotentUnitOfWork<CliGrantRecord>(
@@ -137,7 +155,14 @@ export function createCliService(deps: CliServiceDeps): CliService {
     },
     async status(pairCode) {
       const actor = await cliActor(deps, pairCode);
-      return deps.withTenantTransaction(actor, (tx) => requireCliAccess(tx, pairCode));
+      return deps.withTenantTransaction(actor, async (tx) => {
+        const grant = await requireCliAccess(tx, pairCode);
+        if (!("projectId" in grant) || !grant.directorChat) return grant;
+        const main = await cliMain(tx, grant);
+        const pending = await tx.cli.director.pending(grant, main.revision);
+        await currentCliGrant(tx, grant);
+        return { ...grant, conversationRevision: main.revision, pendingTurnId: pending?.id ?? null };
+      });
     },
     async context(pairCode) {
       const actor = await cliActor(deps, pairCode);
@@ -198,7 +223,9 @@ export function createCliService(deps: CliServiceDeps): CliService {
       const actor = await cliActor(deps, pairCode);
       return deps.withTenantTransaction(actor, async (tx) => {
         const grant = await requireCliGrant(tx, pairCode);
-        const receipt = await tx.cli.receipt(grant, operationId);
+        const receipt =
+          (await tx.cli.receipt(grant, operationId)) ??
+          (grant.directorChat ? await tx.cli.director.receipt(grant, operationId) : null);
         // 换稿不抹去已交稿的事实。即使查无，也不能向已失权的调用者披露。
         await currentCliGrant(tx, grant);
         if (!receipt) throw new DomainError("cli.resource_not_found");
@@ -231,6 +258,8 @@ export function createCliService(deps: CliServiceDeps): CliService {
         async (tx) => {
           const current = await requireCliGrant(tx, pairCode, "update");
           if (current.id !== grant.id) throw new DomainError("cli.grant_invalid");
+          if (current.directorChat && (await tx.cli.director.receipt(current, operationId)))
+            throw new DomainError("request.idempotency_conflict");
           if (!current.allow.includes(input.kind)) throw new DomainError("cli.scope_denied");
           if (current.basisId !== input.basisId) throw new DomainError("cli.basis_changed");
           await requireCliBasis(tx, current);
@@ -239,7 +268,11 @@ export function createCliService(deps: CliServiceDeps): CliService {
           const checked = parseContentSafetyResult(await deps.contentSafetyService.check(input.text, source));
           if (!checked.ok) throw new ContentSafetyDomainError(source, checked);
           await currentCliGrant(tx, current);
-          return tx.cli.contribute(current, operationId, input.kind, input.text);
+          return confirmCliWrite(
+            tx,
+            current,
+            await tx.cli.contribute(current, operationId, input.kind, input.text)
+          );
         }
       );
       // 命中幂等快照时没有执行写事务。撤权后不交付历史回执，原章后来变更不抹去成功事实。

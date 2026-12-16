@@ -176,6 +176,7 @@ function ProjectDialog({ project, owner, close }: DialogProps): React.ReactEleme
           />
         ) : editing ? (
           <GrantEditor
+            canChat={project.status === "INSPIRATION" || project.status === "OUTLINE"}
             menu={menu}
             busy={busy}
             submit={(body) => {
@@ -226,7 +227,10 @@ function ProjectDialog({ project, owner, close }: DialogProps): React.ReactEleme
                     {stateNames[grant.state]} · {when(grant.created_at)}
                   </h3>
                   <p>
-                    {target?.label ?? (grant.chapter_id ? "已指定原章" : "不指定章节")} · {scopeText(grant)}
+                    {target?.label ?? (grant.chapter_id ? "已指定原章" : "不指定章节")} ·{" "}
+                    {grant.director_chat
+                      ? "Director 对话" + (grant.allow.length ? "、" + scopeText(grant) : "")
+                      : scopeText(grant)}
                   </p>
                   {grant.materials.length ? (
                     <ul>

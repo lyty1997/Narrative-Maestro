@@ -20,6 +20,7 @@ export interface ConversationInsert {
 }
 
 export interface ConversationUserMessageAppend {
+  readonly externalRevision?: number;
   readonly projectId: ProjectId;
   readonly conversationId: ConversationId;
   readonly clientMessageId: ConversationMessageId;
@@ -28,6 +29,7 @@ export interface ConversationUserMessageAppend {
 }
 
 export interface ConversationDirectorMessageAppend {
+  readonly externalRevision?: number;
   readonly projectId: ProjectId;
   readonly conversationId: ConversationId;
   readonly directorMessageId: ConversationMessageId;

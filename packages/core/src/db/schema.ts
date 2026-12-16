@@ -512,11 +512,34 @@ export const cliGrants = pgTable("cli_grants", {
   materials: jsonb("materials").notNull(),
   target: jsonb("target"),
   allowed: text("allowed").array().notNull(),
+  directorChat: boolean("director_chat").notNull().default(false),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
   expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
   revokedAt: timestamp("revoked_at", { withTimezone: true })
 });
 
+export const cliDirectorTurns = pgTable("cli_director_turns", {
+  id: uuid("id").primaryKey(),
+  tenantId: uuid("tenant_id").notNull(),
+  userId: uuid("user_id").notNull(),
+  projectId: uuid("project_id").notNull(),
+  grantId: uuid("grant_id").notNull(),
+  basisId: uuid("basis_id").notNull(),
+  conversationId: uuid("conversation_id").notNull(),
+  expectedRevision: integer("expected_revision").notNull(),
+  clientMessageId: uuid("client_message_id").notNull(),
+  question: text("question").notNull(),
+  operationId: uuid("operation_id").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .default(sql`clock_timestamp()`),
+  source: text("source").notNull().default("external_cli"),
+  replyOperationId: uuid("reply_operation_id"),
+  userMessageId: uuid("user_message_id"),
+  assistantMessageId: uuid("assistant_message_id"),
+  executor: text("executor"),
+  answeredAt: timestamp("answered_at", { withTimezone: true })
+});
 export const cliCatalogGrants = pgTable("cli_catalog_grants", {
   id: uuid("id").primaryKey(),
   tenantId: uuid("tenant_id").notNull(),

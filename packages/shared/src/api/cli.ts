@@ -14,6 +14,7 @@ import {
   CliPairCodeSchema
 } from "../cli.ts";
 import { IsoDateSchema, UuidSchema } from "./common.ts";
+import { DirectorMessageCreateRequestSchema } from "./director.ts";
 import { PostgresTextSchema } from "./postgres.ts";
 
 const Question = PostgresTextSchema.refine(
@@ -22,6 +23,7 @@ const Question = PostgresTextSchema.refine(
 export const CliGrantRequestSchema = z
   .strictObject({
     pair_code: CliPairCodeSchema,
+    director_chat: z.boolean().optional(),
     question: Question,
     materials: CliMaterialsSchema,
     allow: CliAllowSchema,
@@ -37,6 +39,7 @@ export const CliGrantRequestSchema = z
 export type CliGrantRequest = z.infer<typeof CliGrantRequestSchema>;
 export const CliGrantSchema = z.strictObject({
   scope: z.literal("project"),
+  director_chat: z.literal(true).optional(),
   grant_id: UuidSchema,
   project_id: UuidSchema,
   title: z.string(),
@@ -49,7 +52,16 @@ export const CliGrantSchema = z.strictObject({
   basis_id: UuidSchema
 });
 export type CliGrant = z.infer<typeof CliGrantSchema>;
-export const CliStatusSchema = CliGrantSchema.extend({ state: z.literal("active") });
+const Revision = z.int().min(0).max(2147483647);
+export const CliStatusSchema = CliGrantSchema.extend({
+  state: z.literal("active"),
+  conversation_revision: Revision.optional(),
+  pending_turn_id: UuidSchema.nullable().optional()
+}).refine((s) =>
+  s.director_chat
+    ? s.conversation_revision !== undefined && s.pending_turn_id !== undefined
+    : s.conversation_revision === undefined && s.pending_turn_id === undefined
+);
 export type CliStatus = z.infer<typeof CliStatusSchema>;
 export const CliCatalogRequestSchema = z.strictObject({
   pair_code: CliPairCodeSchema,
@@ -154,3 +166,48 @@ export const CliContributionDetailSchema = CliContributionReceiptSchema.extend({
   stale: z.boolean()
 });
 export type CliContributionDetail = z.infer<typeof CliContributionDetailSchema>;
+
+const BaseTurn = z.strictObject({ basis_id: UuidSchema.toLowerCase(), expected_revision: Revision });
+export const CliDirectorChatSchema = BaseTurn.extend({
+  client_message_id: UuidSchema.toLowerCase(),
+  content: DirectorMessageCreateRequestSchema.shape.content
+});
+const Executor = z.enum(["codex", "codex_subagent"]);
+export const CliDirectorReplySchema = BaseTurn.extend({
+  content: PostgresTextSchema.refine((text) => text.trim().length > 0),
+  executor: Executor
+});
+const TurnReceipt = z.strictObject({
+  operation_id: CliOperationIdSchema,
+  turn_id: UuidSchema,
+  basis_id: UuidSchema,
+  project_id: UuidSchema,
+  source: z.literal("external_cli"),
+  conversation_revision: Revision,
+  created_at: IsoDateSchema
+});
+export const CliChatReceiptSchema = TurnReceipt.extend({
+  operation: z.literal("cli.director.chat"),
+  content: CliDirectorChatSchema.shape.content,
+  client_message_id: UuidSchema
+});
+export const CliReplyReceiptSchema = TurnReceipt.extend({
+  operation: z.literal("cli.director.reply"),
+  executor: Executor,
+  user_message_id: UuidSchema,
+  assistant_message_id: UuidSchema,
+  user_sequence: Revision.positive(),
+  assistant_sequence: Revision.positive()
+}).refine(
+  (r) =>
+    r.assistant_sequence === r.conversation_revision &&
+    r.user_sequence + 1 === r.assistant_sequence &&
+    r.user_message_id !== r.assistant_message_id
+);
+export const CliTurnReceiptSchema = z.discriminatedUnion("operation", [
+  CliChatReceiptSchema,
+  CliReplyReceiptSchema
+]);
+export const CliReceiptSchema = z.union([CliContributionReceiptSchema, CliTurnReceiptSchema]);
+export type CliTurnReceipt = z.infer<typeof CliTurnReceiptSchema>;
+export type CliReceipt = z.infer<typeof CliReceiptSchema>;

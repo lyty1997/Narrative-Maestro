@@ -8,6 +8,11 @@ import { request } from "node:http";
 import { z } from "zod";
 import {
   CliAccessSchema,
+  CliChatReceiptSchema,
+  CliReplyReceiptSchema,
+  CliReceiptSchema,
+  type CliReceipt,
+  type CliTurnReceipt,
   CliProjectSchema,
   type CliAccess,
   type CliProject,
@@ -23,6 +28,7 @@ import {
   type ErrorCode
 } from "@narrative-maestro/shared";
 
+import type { Command } from "./commands.ts";
 const Failure = z.object({ error_code: ErrorCodeSchema, request_id: UuidSchema, trace_id: UuidSchema });
 export interface CliConnection {
   readonly port: number;
@@ -40,14 +46,46 @@ export function status(connection: CliConnection): Promise<CliAccess | FailureRe
 export function context(connection: CliConnection): Promise<CliContext | FailureResult> {
   return exchange(connection, "context", CliContextSchema);
 }
-export async function receipt(
-  connection: CliConnection,
-  id: string
-): Promise<CliContributionReceipt | FailureResult> {
+export async function receipt(connection: CliConnection, id: string): Promise<CliReceipt | FailureResult> {
   const operationId = CliOperationIdSchema.parse(id);
-  const data = await exchange(connection, `receipts/${operationId}`, CliContributionReceiptSchema);
+  const data = await exchange(connection, `receipts/${operationId}`, CliReceiptSchema);
   if (!("error_code" in data) && data.operation_id !== operationId) throw new Error("回执与操作号不符");
   return data;
+}
+export async function sendTurn(
+  connection: CliConnection,
+  command: Extract<Command, { op: "director.reply" | "director.chat" }>
+): Promise<CliTurnReceipt | FailureResult> {
+  const { operation_id, basis_id, content, expected_revision } = command;
+  const shared = { basis_id, content, expected_revision };
+  const result =
+    command.op === "director.chat"
+      ? await exchange(connection, "director/turns", CliChatReceiptSchema, {
+          body: JSON.stringify({ ...shared, client_message_id: command.client_message_id }),
+          key: "cli.director.chat:" + operation_id,
+          success: 201
+        })
+      : await exchange(connection, `director/turns/${command.turn_id}/reply`, CliReplyReceiptSchema, {
+          body: JSON.stringify({ ...shared, executor: command.executor }),
+          key: "cli.director.reply:" + operation_id,
+          success: 201
+        });
+  if ("error_code" in result) return result;
+  if (
+    result.operation_id !== operation_id ||
+    result.basis_id !== basis_id ||
+    (command.op === "director.chat"
+      ? result.operation !== "cli.director.chat" ||
+        result.conversation_revision !== expected_revision ||
+        result.client_message_id !== command.client_message_id ||
+        result.content !== content
+      : result.operation !== "cli.director.reply" ||
+        result.conversation_revision !== expected_revision + 2 ||
+        result.turn_id !== command.turn_id ||
+        result.executor !== command.executor)
+  )
+    throw new Error("回执与本轮对话不符");
+  return result;
 }
 export async function submit(
   connection: CliConnection,
@@ -109,7 +147,14 @@ export async function project(connection: CliConnection, id: string): Promise<Cl
   return result;
 }
 type Path =
-  "status" | "context" | "contributions" | `receipts/${string}` | `projects?${string}` | `projects/${string}`;
+  | "director/turns"
+  | `director/turns/${string}/reply`
+  | "status"
+  | "context"
+  | "contributions"
+  | `receipts/${string}`
+  | `projects?${string}`
+  | `projects/${string}`;
 interface Write {
   key: string;
   body: string;

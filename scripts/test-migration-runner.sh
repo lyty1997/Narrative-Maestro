@@ -196,6 +196,7 @@ for down in \
   packages/core/migrations/0013_rule_json_replay_boundary.down.sql \
   packages/core/migrations/0014_review_report_basis.down.sql \
   packages/core/migrations/0018_auto_review_workset.down.sql \
+  packages/core/migrations/0027_cli_director.down.sql \
   packages/core/migrations/0026_cli_catalog.down.sql \
   packages/core/migrations/0025_cli_contributions.down.sql \
   packages/core/migrations/0024_cli_grants.down.sql \
@@ -584,6 +585,25 @@ if output="$(psql_db "$BROKEN_DB" < "$catalog_migration.down.sql" 2>&1)"; then
 fi
 assert_contains "$output" "cannot remove persisted CLI catalog grants" "书目许可不可丢失"
 assert_equals "$(psql_db "$BROKEN_DB" -tAX <<< 'SELECT count(*) FROM cli_pair_codes')" "2" "两类配对均保留"
+
+echo "▶ 对话上线前的交稿也占用操作号，对话许可不可丢失"
+director_migration=packages/core/migrations/0027_cli_director
+psql_db "$BROKEN_DB" <<'SQL'
+CREATE TABLE conversations (tenant_id uuid,project_id uuid,id uuid, UNIQUE (tenant_id,project_id,id));
+CREATE TABLE conversation_messages (tenant_id uuid,project_id uuid,conversation_id uuid,id uuid,role text,
+  sequence integer,content text,task_id uuid,reply_to_message_id uuid,UNIQUE (tenant_id,project_id,conversation_id,id));
+SQL
+map_migration_test_file "$director_migration.sql" | psql_db "$BROKEN_DB"
+assert_equals "$(psql_db "$BROKEN_DB" -tAX <<< 'SELECT count(*) FROM cli_operation_ids')" "1" "交稿操作号必须回填"
+psql_db "$BROKEN_DB" < "$director_migration.down.sql"
+assert_equals "$(psql_db "$BROKEN_DB" -tAX <<< "SELECT to_regclass('public.cli_director_turns') IS NULL AND (SELECT count(*) FROM cli_contributions)=1")" "t" "回退只移除空对话"
+map_migration_test_file "$director_migration.sql" | psql_db "$BROKEN_DB"
+psql_db "$BROKEN_DB" <<< 'UPDATE cli_grants SET director_chat=true'
+if output="$(psql_db "$BROKEN_DB" < "$director_migration.down.sql" 2>&1)"; then
+  echo "✗ 0027 意外删除对话许可" >&2
+  exit 1
+fi
+assert_contains "$output" "cannot remove persisted CLI Director" "已开启的对话许可不可丢失"
 
 echo "▶ 用真实 PostgreSQL 畸形账本验证查询失败必须阻断"
 psql_db "$BROKEN_DB" <<'SQL'

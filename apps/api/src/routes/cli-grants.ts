@@ -9,6 +9,7 @@ import { Hono, type Context } from "hono";
 import { getCookie } from "hono/cookie";
 import {
   CliGrantRequestSchema,
+  CliDirectorChatSchema,
   CliCatalogRequestSchema,
   CliRevokeRequestSchema,
   CliContributionDetailSchema,
@@ -21,10 +22,42 @@ import { AppError } from "../lib/app-error.ts";
 import { requireCommandContext } from "../lib/idempotency.ts";
 import { ok, okList, replayResponse } from "../lib/response.ts";
 import { parsePageQuery, toPageMeta } from "../lib/route-helpers.ts";
-import { grantResource, catalogResource, contributionReceipt } from "../lib/wire/cli-mapper.ts";
+import { grantResource, catalogResource, turnReceipt, contributionReceipt } from "../lib/wire/cli-mapper.ts";
 import type { AppEnv } from "../types.ts";
 import { parseJsonBody } from "../lib/parse.ts";
 
+export function cliOperationId(
+  c: Context<AppEnv>,
+  operation: "cli.director.chat" | "cli.director.reply" | "cli.contribution.create"
+) {
+  const { idempotencyKey } = requireCommandContext(c, operation);
+  const parsed = CliOperationIdSchema.safeParse(idempotencyKey.slice(operation.length + 1));
+  if (!parsed.success) throw new AppError("request.invalid_idempotency_key");
+  return parsed.data;
+}
+export async function askDirector(
+  c: Context<AppEnv>,
+  service: CliService,
+  origin: Parameters<CliService["director"]["chat"]>[0]
+) {
+  strictQuery(c);
+  const id = cliOperationId(c, "cli.director.chat");
+  const body = await parseJsonBody(c, CliDirectorChatSchema, { strictUtf8: true });
+  const outcome = await service.director.chat(
+    origin,
+    id,
+    {
+      basisId: body.basis_id,
+      expectedRevision: body.expected_revision,
+      clientMessageId: body.client_message_id,
+      content: body.content
+    },
+    c.get("requestContext")
+  );
+  return outcome.replayed
+    ? replayResponse(c, outcome.responseBody, outcome.responseStatus)
+    : ok(c, turnReceipt(outcome.result), 201);
+}
 export function resourceId(value: string | undefined): string {
   if (!value || !UuidSchema.safeParse(value).success) throw new AppError("cli.resource_not_found");
   return value.toLowerCase();
@@ -127,6 +160,7 @@ export function createGrantRoutes(service: CliService, config: AppConfig): Hono<
         question: body.question,
         materials: body.materials,
         allow: body.allow,
+        ...(body.director_chat && { directorChat: true }),
         chapterId: body.chapter_id ?? null
       },
       requireCommandContext(c, "cli.grant.create")
@@ -141,6 +175,13 @@ export function createGrantRoutes(service: CliService, config: AppConfig): Hono<
     const page = await service.list(c.get("tenantContext"), projectId, query);
     return okList(c, page.items.map(grantResource), toPageMeta(page.nextCursor, query.limit, cursor));
   });
+  routes.post("/:projectId/cli-grants/:grantId/director/turns", (c) =>
+    askDirector(c, service, {
+      actor: c.get("tenantContext"),
+      projectId: resourceId(c.req.param("projectId")),
+      grantId: resourceId(c.req.param("grantId"))
+    })
+  );
   routes.post("/:projectId/cli-grants/:grantId/revoke", async (c) => {
     strictQuery(c);
     const projectId = resourceId(c.req.param("projectId"));

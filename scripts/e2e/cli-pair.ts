@@ -12,6 +12,11 @@ import type { BrowserContext, Locator } from "playwright-core";
 import { z } from "zod";
 import {
   CliStatusSchema,
+  CliGrantSchema,
+  DirectorMessageCreateResponseSchema,
+  CliChatReceiptSchema,
+  CliReplyReceiptSchema,
+  DirectorMessageResourceSchema,
   CliContextSchema,
   createUuidV7,
   ProjectResourceSchema,
@@ -142,12 +147,17 @@ async function check(context: BrowserContext, peer: BrowserContext, width: numbe
       await button(page, "取消").click();
       dialog = await open(page);
       await emptyQuestion(dialog, first.code);
+      const chat = dialog.getByRole("checkbox", { name: "让外部助手接着聊" });
+      assert.ok(!(await chat.isChecked()));
+      await chat.check();
       await dialog.getByRole("checkbox", { name: "讨论建议" }).check();
       await button(page, "核对授权").click();
       await button(page, "返回修改").click();
       await dialog.getByLabel("配对码").fill(second.code);
       await button(page, "核对授权").click();
       await dialog.getByText(/只交出问题/u).waitFor();
+      await dialog.getByText(/上面的问题不会自动发送/u).waitFor();
+      await cleanShot(dialog, String(width) + "-chat");
       await button(page, "确认授权").click();
       await button(page, "收回授权").waitFor();
       const status = CliStatusSchema.parse(await second.send({ op: "status" }));
@@ -155,6 +165,35 @@ async function check(context: BrowserContext, peer: BrowserContext, width: numbe
       assert.equal(status.chapter_id, null);
       assert.deepEqual(status.materials, []);
       assert.deepEqual(status.allow, ["discussion"]);
+      assert.equal(status.director_chat, true);
+      assert.equal(status.conversation_revision, 2);
+      assert.equal(status.pending_turn_id, null);
+      const input = { basis_id: status.basis_id, expected_revision: 2 };
+      const question = CliChatReceiptSchema.parse(
+        await second.send({
+          ...input,
+          op: "director.chat",
+          operation_id: createUuidV7(),
+          client_message_id: createUuidV7(),
+          content: "雨夜来信的署名怎么处理？"
+        })
+      );
+      const result = CliReplyReceiptSchema.parse(
+        await second.send({
+          ...input,
+          op: "director.reply",
+          operation_id: createUuidV7(),
+          turn_id: question.turn_id,
+          executor: "codex",
+          content: "等到守桥人现身再揭晓。"
+        })
+      );
+      const { data } = z
+        .object({ data: z.array(DirectorMessageResourceSchema).length(4) })
+        .parse(await (await request.get("/api/v1/projects/" + project + "/director/messages")).json());
+      assert.equal(data[0]?.id, result.assistant_message_id);
+      assert.equal(data[0].reply_to_message_id, question.client_message_id);
+      assert.equal(data[1]?.task_id, result.turn_id);
       assert.deepEqual(CliContextSchema.parse(await second.send({ op: "context" })), {
         question: "请帮我看看这个故事的开场。",
         basis_id: status.basis_id,
@@ -199,6 +238,7 @@ async function check(context: BrowserContext, peer: BrowserContext, width: numbe
       assert.equal(read.project_id, project);
       assert.equal(read.chapter_id, fixture.chapter.id);
       assert.deepEqual(read.allow, []);
+      assert.equal(read.director_chat, undefined);
       assert.deepEqual(read.materials, [
         { kind: "rule", id: fixture.rule.id, revision: fixture.rule.revision }
       ]);
@@ -242,6 +282,65 @@ async function check(context: BrowserContext, peer: BrowserContext, width: numbe
       assert.equal(writes, 4);
     })
   );
+  // 问题等待期间由真实站内入口先推进。冲突后旧问题可核对，但只能按新版本重提。
+  await withTerminal(api, async ({ send, code }) => {
+    const base = "projects/" + other.id + "/";
+    const g = CliGrantSchema.parse(
+      await post(base + "cli-grants", "cli.grant.create", {
+        pair_code: code,
+        question: "只讨论开头。",
+        materials: [],
+        allow: [],
+        director_chat: true
+      })
+    );
+    const command = {
+      op: "director.chat",
+      operation_id: createUuidV7(),
+      basis_id: g.basis_id,
+      expected_revision: 0,
+      content: "开头先写哪一盏灯？",
+      client_message_id: createUuidV7()
+    };
+    const waiting = CliChatReceiptSchema.parse(await send(command));
+    const internal = DirectorMessageCreateResponseSchema.parse(
+      await post(base + "director/messages", "director.message.create", {
+        content: "这次先考虑叙事视角。",
+        client_message_id: createUuidV7(),
+        response_mode: "sync"
+      })
+    );
+    assert.equal(internal.assistant_message.sequence, 2);
+    assert.deepEqual(
+      await send({
+        op: "director.reply",
+        turn_id: waiting.turn_id,
+        operation_id: createUuidV7(),
+        basis_id: g.basis_id,
+        expected_revision: 0,
+        content: "旧回复不应落库",
+        executor: "codex"
+      }),
+      { error_code: "director.turn_superseded" }
+    );
+    assert.deepEqual(await send({ op: "receipt", operation_id: command.operation_id }), waiting);
+    const status = CliStatusSchema.parse(await send({ op: "status" }));
+    assert.equal(status.conversation_revision, 2);
+    assert.equal(status.pending_turn_id, null);
+    const resumed = CliChatReceiptSchema.parse(
+      await send({
+        ...command,
+        expected_revision: 2,
+        operation_id: createUuidV7(),
+        client_message_id: createUuidV7()
+      })
+    );
+    assert.notEqual(resumed.turn_id, waiting.turn_id);
+    const history = z
+      .object({ data: z.array(DirectorMessageResourceSchema).length(2) })
+      .parse(await (await request.get("/api/v1/" + base + "director/messages")).json());
+    assert.equal(history.data[0]?.id, internal.assistant_message.id);
+  });
   // 先用隔离的模拟写作流程产生正式版本，再独立通过网页选取。读出的版本和字节必须与作者看到的一致。
   const traffic = observe(context, fixture.url);
   await page.getByRole("link", { name: /秋雨入城/u }).click();

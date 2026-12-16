@@ -6,6 +6,8 @@
 
 import {
   CliContributionRequestSchema,
+  CliDirectorChatSchema,
+  CliDirectorReplySchema,
   CLI_TEXT_LIMIT,
   CliOperationIdSchema,
   CliKindSchema,
@@ -25,6 +27,12 @@ const paging = {
     .optional()
 };
 const Command = z.union([
+  CliDirectorChatSchema.extend({ op: z.literal("director.chat"), operation_id: CliOperationIdSchema }),
+  CliDirectorReplySchema.extend({
+    op: z.literal("director.reply"),
+    operation_id: CliOperationIdSchema,
+    turn_id: UuidSchema.toLowerCase()
+  }),
   z.strictObject({ op: z.literal("project.list"), ...paging }),
   z.strictObject({ op: z.literal("project.search"), q: CliProjectSearchSchema, ...paging }),
   z.strictObject({ op: z.literal("project.show"), project_id: UuidSchema.toLowerCase() }),
@@ -36,6 +44,7 @@ export type Command = z.infer<typeof Command>;
 export interface Foreground {
   readonly print: (text: string) => Promise<void>;
   basisId?: string;
+  dialog?: { revision: number; pending: string | null };
 }
 const invalid: FailureResult = { error_code: "request.validation_failed" };
 const large: FailureResult = { error_code: "request.body_too_large" };
@@ -89,6 +98,29 @@ async function humanCommand(
           : { op: "project.show", project_id: project[2] }
       ).data ?? invalid
     );
+  const turn = /^director\s+(chat|reply)(?:[ \t](.*))?$/su.exec(text);
+  if (turn) {
+    if (!human.basisId || !human.dialog) {
+      await human.print("请在网页允许外部助手参与 Director 对话，再输入 status 核对。");
+      return { error_code: "cli.scope_denied" };
+    }
+    const answering = turn[1] === "reply";
+    if ((answering && !human.dialog.pending) || (!answering && human.dialog.pending))
+      return { error_code: answering ? "director.turn_superseded" : "director.turn_in_progress" };
+    const content = turn[2] ?? (await paragraph(stream, human));
+    if (typeof content !== "string") return content;
+    return (
+      Command.safeParse({
+        operation_id: createUuidV7(),
+        basis_id: human.basisId,
+        expected_revision: human.dialog.revision,
+        content,
+        ...(answering
+          ? { op: "director.reply", turn_id: human.dialog.pending, executor: "codex" }
+          : { op: "director.chat", client_message_id: createUuidV7() })
+      }).data ?? invalid
+    );
+  }
   const read = /^receipt\s+(\S+)$/u.exec(text.trim());
   if (read) return Command.safeParse({ op: "receipt", operation_id: read[1] }).data ?? invalid;
   const match = /^submit\s+(\S+)(?:[ \t](.*))?$/su.exec(text);

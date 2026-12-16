@@ -29,7 +29,8 @@ import type {
   CliReceiptRecord
 } from "../cli-repository.ts";
 import { decodeAndParseCursor, encodeCursor, toPage, PostgresTimestamptzCursorSchema } from "./cursor.ts";
-import { isInsufficientPrivilege } from "./errors.ts";
+import { PgCliDirectorRepository } from "./cli-director.ts";
+import { isInsufficientPrivilege, isUniqueViolation } from "./errors.ts";
 
 import {
   tenantId,
@@ -99,6 +100,7 @@ function mapGrant(row: { record: typeof grants.$inferSelect; title: string; stat
     basisId: g.basisId,
     title: row.title,
     question: g.question,
+    ...(g.directorChat && { directorChat: true }),
     materials: CliMaterialsSchema.parse(g.materials),
     allow: CliAllowSchema.parse(g.allowed),
     target: Target.nullable().parse(g.target),
@@ -109,8 +111,10 @@ function mapGrant(row: { record: typeof grants.$inferSelect; title: string; stat
 }
 export class PgCliRepository implements CliRepository {
   readonly catalog: PgCliCatalogRepository;
+  readonly director: PgCliDirectorRepository;
   constructor(private readonly tx: DbTransaction) {
     this.catalog = new PgCliCatalogRepository(tx);
+    this.director = new PgCliDirectorRepository(tx);
   }
   private query() {
     return this.tx
@@ -142,6 +146,7 @@ export class PgCliRepository implements CliRepository {
         pairCode: input.pairCode,
         basisId: input.basisId,
         question: input.question,
+        directorChat: input.directorChat ?? false,
         materials: input.materials,
         target: input.target,
         allowed: [...input.allow]
@@ -151,15 +156,21 @@ export class PgCliRepository implements CliRepository {
       .catch(pairConflict);
     if (!created) throw new DomainError("cli.pair_used");
   }
+  private byCode(pairCode: string) {
+    return this.tx
+      .select({ id: grants.id, projectId: grants.projectId })
+      .from(grants)
+      .where(and(owner, eq(grants.pairCode, pairCode), isNull(grants.revokedAt)));
+  }
+  async findByCode(pairCode: string) {
+    const [ref] = await this.byCode(pairCode);
+    return ref ?? null;
+  }
   async lockByCode(
     pairCode: string,
     mode: "share" | "update"
   ): Promise<Pick<CliGrantRecord, "id" | "projectId"> | null> {
-    const [row] = await this.tx
-      .select({ id: grants.id, projectId: grants.projectId })
-      .from(grants)
-      .where(and(owner, eq(grants.pairCode, pairCode), isNull(grants.revokedAt)))
-      .for(mode);
+    const [row] = await this.byCode(pairCode).for(mode);
     return row ?? null;
   }
   async findById(projectId: string, id: string): Promise<CliGrantRecord | null> {
@@ -303,6 +314,8 @@ export class PgCliRepository implements CliRepository {
           (await this.findById(grant.projectId, grant.id))?.state !== "active"
         )
           throw new DomainError("cli.grant_invalid");
+        if (isUniqueViolation(error, "cli_operation_ids_pkey"))
+          throw new DomainError("request.idempotency_conflict");
         throw error;
       });
     if (!row) throw new DomainError("request.idempotency_conflict");

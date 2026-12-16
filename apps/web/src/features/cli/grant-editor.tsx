@@ -25,6 +25,7 @@ import {
 import styles from "./assistant.module.css";
 
 interface EditorProps {
+  readonly canChat: boolean;
   readonly menu: SelectionMenu | null;
   readonly busy: boolean;
   readonly submit: (body: CliGrantRequest) => void;
@@ -32,9 +33,10 @@ interface EditorProps {
 }
 const kinds: readonly CliKind[] = ["discussion", "draft", "review_note"];
 
-export function GrantEditor({ menu, busy, submit, cancel }: EditorProps): React.ReactElement {
+export function GrantEditor({ canChat, menu, busy, submit, cancel }: EditorProps): React.ReactElement {
   const [code, setCode] = React.useState("");
   const [question, setQuestion] = React.useState("");
+  const [chat, setChat] = React.useState(false);
   const [chapter, setChapter] = React.useState("");
   const [selected, setSelected] = React.useState<CliMaterial[]>([]);
   const [actions, setActions] = React.useState<CliKind[]>([]);
@@ -45,6 +47,7 @@ export function GrantEditor({ menu, busy, submit, cancel }: EditorProps): React.
   const allow = actions.filter(permitted);
   const parsed = CliGrantRequestSchema.safeParse({
     pair_code: code,
+    ...(canChat && chat && { director_chat: true }),
     question,
     materials: selected,
     allow,
@@ -69,7 +72,7 @@ export function GrantEditor({ menu, busy, submit, cancel }: EditorProps): React.
         </p>
         <div className={styles["excerpt"]}>{preview.question}</div>
         {preview.materials.length === 0 ? (
-          <p>只交出问题，不交出原文。</p>
+          <p>只交出问题，不交出原稿。</p>
         ) : (
           <>
             <ul>
@@ -82,7 +85,18 @@ export function GrantEditor({ menu, busy, submit, cancel }: EditorProps): React.
             </p>
           </>
         )}
-        <p>{preview.allow.length ? "允许交回 · " + scopeText(preview) : "仅供阅读，不能交回内容。"}</p>
+        {preview.director_chat ? (
+          <p>
+            允许外部助手接着聊。你主动发问后，本次问答会写入这本书的 Director 对话。上面的问题不会自动发送。
+          </p>
+        ) : null}
+        <p>
+          {preview.allow.length
+            ? "允许交回 · " + scopeText(preview)
+            : preview.director_chat
+              ? "不允许另交候选稿或建议。"
+              : "仅供阅读，不能交回内容。"}
+        </p>
         <p>最多 1 小时，退出当前账号后提前失效。收回授权后，已经交出的内容无法远程收回。</p>
         <div className={styles["buttons"]}>
           <button type="button" onClick={cancel} disabled={busy}>
@@ -185,6 +199,22 @@ export function GrantEditor({ menu, busy, submit, cancel }: EditorProps): React.
         </div>
         {selected.length >= 16 ? <p role="status">已选满 16 项，取消一项后可换选。</p> : null}
       </details>
+      {canChat ? (
+        <fieldset>
+          <legend>Director 对话</legend>
+          <label>
+            <input
+              type="checkbox"
+              checked={chat}
+              onChange={(e) => {
+                setChat(e.target.checked);
+              }}
+            />
+            让外部助手接着聊
+          </label>
+          <p>只共享这次授权内的问答。你主动发问后，助手才能接话。不会自动发送问题或调用站内模型。</p>
+        </fieldset>
+      ) : null}
       <fieldset>
         <legend>允许交回的内容</legend>
         {kinds.map((kind) => (
@@ -200,7 +230,7 @@ export function GrantEditor({ menu, busy, submit, cancel }: EditorProps): React.
             {verbs[kind]}
           </label>
         ))}
-        <p>不勾选时仅供阅读。起草需要目标章，审阅还需勾选该章的原文。</p>
+        <p>这些选项与对话分开。起草需要目标章，审阅还需勾选该章的原文。</p>
       </fieldset>
       <div className={styles["buttons"]}>
         <button type="button" onClick={cancel}>

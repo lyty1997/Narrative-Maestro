@@ -110,6 +110,12 @@ export async function currentCliGrant(
   return current;
 }
 
+// AFTER 触发器登记操作号可能等待到授权截止时间之后。三类写入共享最后一次核验，失败让整个业务事务回滚。
+export async function confirmCliWrite<T>(tx: TenantDb, grant: CliGrantRecord, result: T): Promise<T> {
+  await currentCliGrant(tx, grant);
+  return result;
+}
+
 export async function requireCliBasis(tx: TenantDb, grant: CliGrantRecord): Promise<CliBasis> {
   const basis = await lockCliBasis(tx, grant);
   if (!isDeepStrictEqual(basis.target, grant.target)) changed();

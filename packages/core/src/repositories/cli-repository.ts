@@ -16,6 +16,7 @@ export interface CliTarget {
 export interface CliGrantInput {
   readonly projectId: string;
   readonly chapterId: string | null;
+  readonly directorChat?: true;
   readonly pairCode: string;
   readonly question: string;
   readonly materials: readonly CliMaterial[];
@@ -98,7 +99,59 @@ export interface CliCatalogRepository {
   find(ids: readonly string[], id: string): Promise<CliBook | null>;
   search(grantId: string, ids: readonly string[], query: CliSearch): Promise<Page<CliBook>>;
 }
+export interface CliChatInput {
+  readonly basisId: string;
+  readonly expectedRevision: number;
+  readonly clientMessageId: string;
+  readonly content: string;
+}
+export interface CliReplyInput {
+  readonly basisId: string;
+  readonly expectedRevision: number;
+  readonly turnId: string;
+  readonly content: string;
+  readonly executor: "codex" | "codex_subagent";
+}
+interface TurnBase {
+  readonly id: string;
+  readonly projectId: string;
+  readonly basisId: string;
+  readonly operationId: string;
+  readonly expectedRevision: number;
+  readonly createdAt: Date;
+}
+export interface CliQuestionRecord extends TurnBase {
+  readonly operation: "cli.director.chat";
+  readonly clientMessageId: string;
+  readonly content: string;
+}
+export interface CliAnswerRecord extends TurnBase {
+  readonly operation: "cli.director.reply";
+  readonly clientMessageId: string;
+  readonly assistantMessageId: string;
+  readonly executor: CliReplyInput["executor"];
+}
+export type CliTurnReceiptRecord = CliQuestionRecord | CliAnswerRecord;
+export interface CliDirectorRepository {
+  pending(grant: CliGrantRecord, revision: number): Promise<CliQuestionRecord | null>;
+  question(grant: CliGrantRecord, turnId: string): Promise<CliQuestionRecord | null>;
+  receipt(grant: CliGrantRecord, operationId: string): Promise<CliTurnReceiptRecord | null>;
+  ask(
+    grant: CliGrantRecord,
+    conversationId: string,
+    operationId: string,
+    input: CliChatInput
+  ): Promise<CliQuestionRecord>;
+  answer(
+    grant: CliGrantRecord,
+    operationId: string,
+    input: CliReplyInput,
+    assistantId: string
+  ): Promise<CliAnswerRecord>;
+}
 export interface CliRepository {
+  readonly director: CliDirectorRepository;
+  findByCode(pairCode: string): Promise<Pick<CliGrantRecord, "id" | "projectId"> | null>;
   readonly catalog: CliCatalogRepository;
   insert(grant: CliGrantInsert): Promise<void>;
   lockByCode(

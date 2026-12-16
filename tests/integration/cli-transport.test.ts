@@ -11,6 +11,7 @@ import { createServer, get, type IncomingMessage, type Server } from "node:http"
 import { createRequire } from "node:module";
 import { Readable } from "node:stream";
 
+import { z } from "zod";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DomainError } from "@narrative-maestro/core";
 import { createUuidV7 } from "@narrative-maestro/shared";
@@ -49,6 +50,10 @@ afterEach(async () => {
   }
 });
 const cliService: NonNullable<AppDeps["cliService"]> = {
+  director: {
+    chat: () => Promise.reject(new Error("意外提问")),
+    reply: () => Promise.reject(new Error("意外交回答案"))
+  },
   catalog: {
     authorize: () => Promise.reject(new Error("意外签发书目许可")),
     revoke: () => Promise.reject(new Error("意外收回书目许可")),
@@ -135,6 +140,94 @@ async function cli(
 }
 
 describe("#410 本机协作", () => {
+  it("#513 只允许对话的中文终端能连续接话，故障回执不回显也不自动重发", async () => {
+    const project_id = createUuidV7(),
+      grant_id = createUuidV7(),
+      basis_id = createUuidV7(),
+      turn_id = createUuidV7(),
+      created_at = new Date().toISOString();
+    const writes: unknown[] = [];
+    const server = await start(
+      createServer((req, res) => {
+        const meta = { request_id: createUuidV7(), trace_id: createUuidV7() };
+        const headers = { "Content-Type": "application/json" };
+        if (req.url === "/api/cli/v1/status") {
+          res.writeHead(200, headers);
+          res.end(
+            JSON.stringify({
+              meta,
+              data: {
+                scope: "project",
+                grant_id,
+                basis_id,
+                project_id,
+                chapter_id: null,
+                title: "过桥",
+                materials: [],
+                allow: [],
+                director_chat: true,
+                conversation_revision: 4,
+                pending_turn_id: null,
+                state: "active",
+                created_at,
+                expires_at: new Date(Date.now() + 60000).toISOString()
+              }
+            })
+          );
+          return;
+        }
+        let raw = "";
+        req.setEncoding("utf8").on("data", (part: string) => {
+          raw += part;
+        });
+        req.on("end", () => {
+          const body = z
+            .object({ client_message_id: z.string().optional(), content: z.string() })
+            .parse(JSON.parse(raw) as unknown);
+          writes.push(JSON.parse(raw) as unknown);
+          const operation_id = req.headers["idempotency-key"]?.toString().split(":")[1];
+          const shared = { operation_id, project_id, turn_id, basis_id, created_at, source: "external_cli" };
+          const data = req.url?.endsWith("/reply")
+            ? {
+                ...shared,
+                operation: "cli.director.reply",
+                user_message_id: createUuidV7(),
+                assistant_message_id: createUuidV7(),
+                executor: "codex",
+                user_sequence: 5,
+                assistant_sequence: 6,
+                conversation_revision: 6
+              }
+            : {
+                ...shared,
+                operation: "cli.director.chat",
+                client_message_id: body.client_message_id,
+                conversation_revision: writes.length === 1 ? 4 : 6,
+                content: writes.length === 1 ? body.content : "不应出现在终端的伪造问题"
+              };
+          res.writeHead(201, headers);
+          res.end(JSON.stringify({ meta, data }));
+        });
+      })
+    );
+    const input =
+      "status\ndirector chat 谁在桥上？\ndirector reply\n他走近了。\n/取消\ndirector reply\n守桥人\n等着来客。  \n/交回\ndirector chat 后来呢？\nexit\n";
+    const r = await cli(server, input, {}, false);
+    expect(r.code).toBe(0);
+    expect(r.err).toBe("");
+    expect(writes).toHaveLength(3);
+    expect(writes[0]).toMatchObject({ content: "谁在桥上？", expected_revision: 4, basis_id });
+    expect(writes[1]).toEqual({
+      content: "守桥人\n等着来客。  ",
+      expected_revision: 4,
+      executor: "codex",
+      basis_id
+    });
+    expect(writes[2]).toMatchObject({ content: "后来呢？", expected_revision: 6, basis_id });
+    expect(r.out).toContain("已保存到 Director 对话");
+    expect(r.out).toContain("暂时无法确认结果");
+    expect(r.out).not.toMatch(/不应出现在终端|仅供阅读|operation_id|turn_id|basis_id|守桥人/u);
+  });
   it("#512 中文查书只发送书名和作品号，控制字符与伪造的附加字段不能进入终端", async () => {
     const first = {
       project_id: createUuidV7(),

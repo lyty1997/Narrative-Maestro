@@ -35,6 +35,10 @@ const ConversationCursorSchema = z
   })
   .strict();
 
+// 站内旧协议保留灵感阶段限制。外部问答两次追加均绑定原版，且必须同事务完成。
+function stageAllows(project: ProjectRecord, externalRevision: number | undefined): boolean {
+  return project.status === "INSPIRATION" || (externalRevision !== undefined && project.status === "OUTLINE");
+}
 function isExactUserMessage(
   message: ConversationMessageRecord,
   conversation: ConversationRecord,
@@ -182,7 +186,10 @@ export class PgConversationRepository implements ConversationRepository {
         ? { kind: "reused", conversation, message: existing }
         : { kind: "message_id_conflict" };
     }
-    if (project.status !== "INSPIRATION") {
+    if (
+      !stageAllows(project, input.externalRevision) ||
+      (input.externalRevision !== undefined && conversation.revision !== input.externalRevision)
+    ) {
       return { kind: "stage_mismatch", status: project.status };
     }
 
@@ -247,7 +254,8 @@ export class PgConversationRepository implements ConversationRepository {
     }
 
     if (
-      project.status !== "INSPIRATION" ||
+      !stageAllows(project, input.externalRevision) ||
+      (input.externalRevision !== undefined && conversation.revision !== input.externalRevision + 1) ||
       conversation.revision !== input.anchorSequence ||
       conversation.lastMessageId !== input.anchorMessageId
     ) {

@@ -6,21 +6,22 @@
 
 import { IncomingMessage } from "node:http";
 import { createHash } from "node:crypto";
-import { Hono } from "hono";
+import { Hono, type Context, type Next } from "hono";
 import type { CliService } from "@narrative-maestro/core";
 import {
   CliPairCodeSchema,
+  CliDirectorReplySchema,
+  CliStatusSchema,
   CliProjectSearchSchema,
   CliContributionRequestSchema,
   CliOperationIdSchema
 } from "@narrative-maestro/shared";
-import { grantResource, cliProject, contributionReceipt } from "../lib/wire/cli-mapper.ts";
+import { turnReceipt, grantResource, cliProject, contributionReceipt } from "../lib/wire/cli-mapper.ts";
 import { ok, okList, replayResponse } from "../lib/response.ts";
 import { parsePageQuery, toPageMeta } from "../lib/route-helpers.ts";
-import { strictQuery, resourceId } from "./cli-grants.ts";
+import { cliOperationId, askDirector, strictQuery, resourceId } from "./cli-grants.ts";
 import { dynamicJsonBodyLimit } from "../middleware/json-body-limit.ts";
 import { parseJsonBody } from "../lib/parse.ts";
-import { requireCommandContext } from "../lib/idempotency.ts";
 
 import { AppError } from "../lib/app-error.ts";
 import type { AppEnv } from "../types.ts";
@@ -87,7 +88,13 @@ export function createCliRoutes(service: CliService): Hono<AppEnv> {
     return ok(
       c,
       "projectId" in access
-        ? grantResource(access)
+        ? CliStatusSchema.parse({
+            ...grantResource(access),
+            ...(access.directorChat && {
+              conversation_revision: access.conversationRevision,
+              pending_turn_id: access.pendingTurnId
+            })
+          })
         : { scope: "catalog", expires_at: access.expiresAt.toISOString() }
     );
   });
@@ -118,7 +125,36 @@ export function createCliRoutes(service: CliService): Hono<AppEnv> {
     if (new URL(c.req.url).search) throw new AppError("request.validation_failed");
     const operation = CliOperationIdSchema.safeParse(c.req.param("operationId"));
     if (!operation.success) throw new AppError("cli.resource_not_found");
-    return ok(c, contributionReceipt(await service.receipt(pairCode, operation.data)));
+    const record = await service.receipt(pairCode, operation.data);
+    return ok(c, "operation" in record ? turnReceipt(record) : contributionReceipt(record));
+  });
+
+  const auth = (c: Context<AppEnv>) => digest(c.req.header("Authorization"));
+  async function requireChat(c: Context<AppEnv>, next: Next) {
+    const grant = await service.status(auth(c));
+    if (!("projectId" in grant) || !grant.directorChat) throw new AppError("cli.scope_denied");
+    await next();
+  }
+  routes.post("/director/turns", requireChat, dynamicJsonBodyLimit, (c) => askDirector(c, service, auth(c)));
+  routes.post("/director/turns/:turnId/reply", requireChat, dynamicJsonBodyLimit, async (c) => {
+    strictQuery(c);
+    const id = cliOperationId(c, "cli.director.reply");
+    const body = await parseJsonBody(c, CliDirectorReplySchema, { strictUtf8: true });
+    const outcome = await service.director.reply(
+      auth(c),
+      id,
+      {
+        turnId: resourceId(c.req.param("turnId")),
+        basisId: body.basis_id,
+        expectedRevision: body.expected_revision,
+        content: body.content,
+        executor: body.executor
+      },
+      c.get("requestContext")
+    );
+    return outcome.replayed
+      ? replayResponse(c, outcome.responseBody, outcome.responseStatus)
+      : ok(c, turnReceipt(outcome.result), 201);
   });
   routes.post(
     "/contributions",
@@ -130,16 +166,13 @@ export function createCliRoutes(service: CliService): Hono<AppEnv> {
     dynamicJsonBodyLimit,
     async (c) => {
       if (new URL(c.req.url).search) throw new AppError("request.validation_failed");
-      const operation = "cli.contribution.create";
-      const { idempotencyKey } = requireCommandContext(c, operation);
-      const operationId = CliOperationIdSchema.safeParse(idempotencyKey.slice(operation.length + 1));
-      if (!operationId.success) throw new AppError("request.invalid_idempotency_key");
+      const operationId = cliOperationId(c, "cli.contribution.create");
       const { basis_id, kind, text } = await parseJsonBody(c, CliContributionRequestSchema, {
         strictUtf8: true
       });
       const outcome = await service.submit(
         digest(c.req.header("Authorization")),
-        operationId.data,
+        operationId,
         { basisId: basis_id, kind, text },
         c.get("requestContext")
       );

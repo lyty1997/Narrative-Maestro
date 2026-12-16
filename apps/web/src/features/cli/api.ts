@@ -64,6 +64,7 @@ export async function createGrant(
   const { data } = await requestJson(create, { input: { projectId, body: snapshot }, ...operation });
   if (
     data.project_id !== projectId ||
+    Boolean(data.director_chat) !== Boolean(snapshot.director_chat) ||
     data.chapter_id !== (snapshot.chapter_id ?? null) ||
     JSON.stringify(data.materials) !== JSON.stringify(snapshot.materials) ||
     JSON.stringify(data.allow) !== JSON.stringify(snapshot.allow)

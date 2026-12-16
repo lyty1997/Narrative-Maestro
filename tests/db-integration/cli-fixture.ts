@@ -12,6 +12,10 @@ import postgres from "postgres";
 import { z } from "zod";
 import {
   createAuthService,
+  createValkeyClient,
+  loadValkeyConfigFromEnv,
+  createDirectorMainTurnLeaseService,
+  type DirectorMainTurnLeaseService,
   createCliService,
   createContentSafetyService,
   createDbClient,
@@ -27,6 +31,7 @@ import { createUuidV7 } from "@narrative-maestro/shared";
 import { createApp, type AppDeps } from "../../apps/api/src/app.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
 import {
+  turnReceipt,
   grantResource,
   catalogResource,
   contributionReceipt
@@ -62,6 +67,7 @@ interface ResponseData {
 }
 export interface CliFixture {
   readonly admin: postgres.Sql;
+  readonly leaseService: DirectorMainTurnLeaseService;
   readonly origin: string;
   author: (title?: string) => Promise<CliAuthor>;
   web: (
@@ -88,48 +94,70 @@ export async function openCliFixture(
   },
   dropResponse?: (method: string, path: string, status: number) => boolean
 ): Promise<CliFixture> {
-  const admin = postgres(z.url().parse(process.env["DATABASE_URL"]), { max: 3, onnotice: () => undefined });
-  const client = await createDbClient(loadDbPoolConfigFromEnv(process.env));
-  const tx = createPgTransactions({ client, buildSystemDb, buildTenantDb });
-  const authService = createAuthService({ ...tx, sessionTtlMs: 86400000 });
-  const { withIdempotentUnitOfWork } = createIdempotentUnitOfWork(tx);
-  const cliService = createCliService({
-    ...tx,
-    contentSafetyService: createContentSafetyService([
-      { term: "示例拦截词", category: "fixture", severity: "critical" }
-    ]),
-    toReceiptSnapshot: contributionReceipt,
-    gitContentStore,
-    withIdempotentUnitOfWork,
-    toCatalogSnapshot: catalogResource,
-    toGrantSnapshot: grantResource
-  });
-  const config = loadAppConfig({ NODE_ENV: "test", LOCAL_CLI_ENABLED: "true" });
-  const app = createApp({ config, authService, cliService } as AppDeps);
-  const server = adapter.createAdaptorServer({
-    async fetch(req, env) {
-      const response = await app.fetch(req, env);
-      // 真实 API 已经结束事务，在 HTTP 适配器写出前断开。观察者不接触请求头与正文。
-      if (dropResponse?.(req.method, new URL(req.url).pathname, response.status) && env && "incoming" in env)
-        env.incoming.socket.destroy();
-      return response;
-    },
-    overrideGlobalObjects: false
-  });
-  const close = async (): Promise<void> => {
-    if (server.listening) {
-      const closed = once(server, "close");
-      server.close();
-      server.closeAllConnections();
-      await closed;
+  // 服务、租约和连接按创建逆序释放。初始化中断也须关闭先前已就绪的资源。
+  const disposers: (() => Promise<void>)[] = [];
+  async function close(): Promise<void> {
+    const errors: unknown[] = [];
+    for (const dispose of disposers.splice(0).reverse()) {
+      try {
+        await dispose();
+      } catch (error) {
+        errors.push(error);
+      }
     }
-    try {
-      await client.close();
-    } finally {
-      await admin.end();
-    }
-  };
+    if (errors.length) throw new AggregateError(errors, "未能回收本机协作测试资源");
+  }
   try {
+    const admin = postgres(z.url().parse(process.env["DATABASE_URL"]), { max: 3, onnotice: () => undefined });
+    disposers.push(() => admin.end());
+    const client = await createDbClient(loadDbPoolConfigFromEnv(process.env));
+    disposers.push(() => client.close());
+    const tx = createPgTransactions({ client, buildSystemDb, buildTenantDb });
+    const authService = createAuthService({ ...tx, sessionTtlMs: 86400000 });
+    const { withIdempotentUnitOfWork } = createIdempotentUnitOfWork(tx);
+    const valkey = await createValkeyClient(loadValkeyConfigFromEnv(process.env), {
+      logger: { info: () => undefined, warn: () => undefined, error: () => undefined }
+    });
+    disposers.push(() => valkey.close());
+    const leaseService = createDirectorMainTurnLeaseService({ client: valkey });
+    disposers.push(() => leaseService.close());
+    const cliService = createCliService({
+      leaseService,
+      toTurnSnapshot: turnReceipt,
+      ...tx,
+      contentSafetyService: createContentSafetyService([
+        { term: "示例拦截词", category: "fixture", severity: "critical" }
+      ]),
+      toReceiptSnapshot: contributionReceipt,
+      gitContentStore,
+      withIdempotentUnitOfWork,
+      toCatalogSnapshot: catalogResource,
+      toGrantSnapshot: grantResource
+    });
+    const config = loadAppConfig({ NODE_ENV: "test", LOCAL_CLI_ENABLED: "true" });
+    const app = createApp({ config, authService, cliService } as AppDeps);
+    const server = adapter.createAdaptorServer({
+      async fetch(req, env) {
+        const response = await app.fetch(req, env);
+        // 真实 API 已经结束事务，在 HTTP 适配器写出前断开。观察者不接触请求头与正文。
+        if (
+          dropResponse?.(req.method, new URL(req.url).pathname, response.status) &&
+          env &&
+          "incoming" in env
+        )
+          env.incoming.socket.destroy();
+        return response;
+      },
+      overrideGlobalObjects: false
+    });
+    disposers.push(async () => {
+      if (server.listening) {
+        const closed = once(server, "close");
+        server.close();
+        server.closeAllConnections();
+        await closed;
+      }
+    });
     server.listen(0, "127.0.0.1");
     await once(server, "listening");
     const address = server.address();
@@ -137,6 +165,7 @@ export async function openCliFixture(
     const origin = `http://127.0.0.1:${address.port}`;
     return {
       admin,
+      leaseService,
       origin,
       close,
       logout: (token) => authService.endSession(token),

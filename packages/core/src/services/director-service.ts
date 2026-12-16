@@ -55,14 +55,16 @@ import type { IdempotencyBeginResult } from "../repositories/idempotency-reposit
 import type { IdempotentOutcome } from "../db/transaction.ts";
 import type { AssembledContext, ContextOrchestrator } from "./context-orchestrator.ts";
 import { BudgetExceededError, ContextSourceContractError } from "./context-orchestrator.ts";
+import {
+  appendMessageEvent,
+  DirectorLeaseLostError,
+  mainTurnGuard,
+  type LeaseExecution
+} from "./director-turn.ts";
 import { sha256Hex } from "./content-hash.ts";
 import type { ContentSafetyService } from "./content-safety-service.ts";
 import { parseContentSafetyResult } from "./content-safety-service.ts";
-import type {
-  DirectorLeaseRenewalSupervisor,
-  DirectorMainTurnLease,
-  DirectorMainTurnLeaseService
-} from "./director-main-turn-lease.ts";
+import type { DirectorMainTurnLeaseService } from "./director-main-turn-lease.ts";
 import {
   DirectorMainTurnLeaseServiceClosedError,
   DirectorMainTurnLeaseUnavailableError
@@ -334,34 +336,12 @@ interface FailureSettlementContext {
   readonly taskStartedAt: Date;
 }
 
-class DirectorLeaseLostError extends Error {
-  constructor(cause?: unknown) {
-    super("Director 主 turn 租约已失效", cause === undefined ? undefined : { cause });
-    this.name = "DirectorLeaseLostError";
-  }
-}
-
 function sameIds(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((id, index) => id === right[index]);
 }
 
 function taskStreamId(taskId: UUIDv7): string {
   return `agent_task:${taskId}`;
-}
-
-function messageEventPayload(message: Readonly<ConversationMessageRecord>): unknown {
-  const base = {
-    conversation_id: message.conversationId,
-    message_id: message.id,
-    sequence: message.sequence,
-    role: message.role,
-    task_id: message.taskId,
-    content_hash: sha256Hex(message.content),
-    char_count: message.content.length
-  };
-  return message.role === "user"
-    ? { ...base, client_message_id: message.id }
-    : { ...base, reply_to_message_id: message.replyToMessageId };
 }
 
 function contentSafetyAuditPayload(
@@ -795,25 +775,6 @@ async function recoverTurnState(
   };
 }
 
-async function appendMessageEvent(
-  tx: TenantDb,
-  ctx: Readonly<TenantContext>,
-  requestContext: Readonly<RequestContext>,
-  message: Readonly<ConversationMessageRecord>
-): Promise<void> {
-  await tx.eventStore.append({
-    tenantId: ctx.tenantId,
-    projectId: message.projectId,
-    kind: "conversation.message_added",
-    kindVersion: 2,
-    actorType: message.role === "user" ? "user" : "director",
-    actorId: ctx.userId,
-    entityRef: { kind: "conversation", id: message.conversationId },
-    payload: messageEventPayload(message),
-    traceId: requestContext.traceId
-  });
-}
-
 async function appendTaskStarted(
   tx: TenantDb,
   ctx: Readonly<TenantContext>,
@@ -1076,13 +1037,6 @@ async function settleFailureUntilDurable(
   }
 }
 
-interface LeaseExecution {
-  readonly lease: DirectorMainTurnLease;
-  readonly signal: AbortSignal;
-  readonly assertActive: () => Promise<void>;
-  readonly loss: () => Error | null;
-}
-
 async function withMainTurnLease<T>(
   deps: Readonly<DirectorServiceDeps>,
   ctx: Readonly<TenantContext>,
@@ -1090,59 +1044,13 @@ async function withMainTurnLease<T>(
   fn: (execution: Readonly<LeaseExecution>) => Promise<T>,
   onFailure: (failure: unknown) => Promise<T>
 ): Promise<T> {
-  let lease: DirectorMainTurnLease | undefined;
-  let supervisor: DirectorLeaseRenewalSupervisor | undefined;
-  let loss: Error | null = null;
-  const controller = new AbortController();
-  let watcher: Promise<void> | undefined;
-  const assertNotLost = (): void => {
-    if (loss !== null) throw new DirectorLeaseLostError(loss);
-  };
+  const guard = mainTurnGuard(deps, ctx, conversationId);
   try {
-    const acquired = await deps.leaseService.acquire(ctx.tenantId, conversationId);
-    if (!acquired.acquired) {
-      throw new DomainError("director.turn_in_progress", {
-        params: { conversation_id: conversationId },
-        idempotencyFinal: false
-      });
-    }
-    const acquiredLease = acquired.lease;
-    lease = acquiredLease;
-    supervisor = deps.leaseService.startRenewal(acquiredLease);
-    watcher = supervisor.outcome.then((outcome) => {
-      if (outcome.kind === "stopped") return;
-      loss = outcome.kind === "dependency_unavailable" ? outcome.error : new DirectorLeaseLostError();
-      controller.abort(loss);
-    });
-    return await fn({
-      lease: acquiredLease,
-      signal: controller.signal,
-      loss: () => loss,
-      assertActive: async () => {
-        assertNotLost();
-        const owned = await deps.leaseService.isOwner(acquiredLease);
-        // renewal watcher 可能在 owner probe await 期间已判定失权；旧 probe 的 true 不能重新放行业务写。
-        assertNotLost();
-        if (!owned) {
-          loss = new DirectorLeaseLostError();
-          controller.abort(loss);
-          throw loss;
-        }
-      }
-    });
+    return await fn(await guard.acquire());
   } catch (failure) {
-    // 失败处理仍位于 finally 之前，因此续租与 owner token 会持有到幂等终态持久化。
     return await onFailure(failure);
   } finally {
-    if (supervisor !== undefined) await supervisor.stop();
-    if (watcher !== undefined) await watcher;
-    if (lease !== undefined) {
-      try {
-        await deps.leaseService.release(lease);
-      } catch (releaseError) {
-        deps.onBackgroundError?.("director.lease.release", releaseError);
-      }
-    }
+    await guard.close();
   }
 }
 
