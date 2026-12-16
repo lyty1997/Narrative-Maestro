@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { createGiteaClient, sha256Hex } from "@narrative-maestro/core";
 import {
   ChapterResourceSchema,
+  type CliHistory,
   DraftPatchRequestSchema,
   DraftResourceSchema,
   createUuidV7
@@ -179,5 +180,27 @@ async function prepare(
     );
     return snapshot;
   }
-  return { id, path: a.path, url, chapterId, draft, save, audit };
+  async function verifyConversation(messages: CliHistory["messages"]) {
+    await sql.begin(async (tx) => {
+      await guard(tx);
+      const heads = await tx`SELECT id,revision,last_message_id FROM conversations WHERE project_id=${id}`;
+      assert.equal(heads.length, 1);
+      const [head] = heads;
+      assert.ok(
+        head?.["revision"] === messages.length && head["last_message_id"] === (messages.at(-1)?.id ?? null),
+        "主会话版本或末条消息不符"
+      );
+      const history = await tx`SELECT m.id,m.sequence,m.role,m.reply_to_message_id,
+         encode(sha256(convert_to(m.content,'UTF8')),'hex') AS digest,t.source,t.executor
+         FROM conversation_messages m JOIN cli_director_turns t
+         ON t.conversation_id=m.conversation_id AND t.project_id=m.project_id AND t.id=m.task_id
+           AND m.id IN (t.user_message_id,t.assistant_message_id)
+         WHERE m.project_id=${id} AND m.conversation_id=${String(head["id"])} ORDER BY m.sequence`;
+      assert.deepEqual(
+        Array.from(history),
+        messages.map(({ content, ...message }) => ({ ...message, digest: sha256Hex(content) }))
+      );
+    });
+  }
+  return { id, path: a.path, url, chapterId, draft, save, audit, verifyConversation };
 }

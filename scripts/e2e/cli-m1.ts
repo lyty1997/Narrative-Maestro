@@ -29,7 +29,7 @@ async function pendingOnly(page: Page, book: SampleBook) {
   await withTerminal(
     api,
     async (t) => {
-      const grant = await authorize(page, book, t, question, true);
+      const grant = await authorize(page, book, t, question, { chat: true });
       selected = grant.grant_id;
       assert.ok(!grant.pending_turn_id && grant.conversation_revision === 0);
       await checkSample(book, before, []);

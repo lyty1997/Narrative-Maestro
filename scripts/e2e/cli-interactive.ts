@@ -1,13 +1,12 @@
 /**
  * 作者：lyty1997（Vincent-lu）
  * GitHub：https://github.com/lyty1997
- * 文件摘要：在同一部临时样书中仅更换线索，分别配对，由当前助手实际读稿、交回和重登核对。
+ * 文件摘要：从真实终端选择亲自答题或专职 Director 接话，平台不启动外部助手。
  */
 
 import assert from "node:assert/strict";
-import { interactiveCli } from "../lib/cli-input-mode.mjs";
-import { commands, type Foreground } from "../maestro/commands.ts";
-import { lines } from "../maestro/input.ts";
+import { inTerminal } from "./cli-console.ts";
+import { checkDirector } from "./cli-director.ts";
 import { checkBrowsers, api } from "./cli-browser.ts";
 import { withTerminal } from "./cli-terminal.ts";
 import { useSample } from "./cli-manuscript.ts";
@@ -15,24 +14,12 @@ import { authorize, revoke, viewProducts, checkSample, type Product } from "./cl
 import { writingPair, original, task, type LastRound } from "./cli-clues.ts";
 import { takeWriting } from "./cli-writing.ts";
 
-assert.ok(interactiveCli(["cli-m1", "--interactive"]));
-const foreground: Foreground = {
-  print(text) {
-    console.log(text);
-    return Promise.resolve();
-  }
-};
-const stream = commands(lines(process.stdin), foreground);
-const session = { stream, foreground };
-// 浏览器会处理退出信号，单靠它关闭页面无法中止正等待下一行的前台输入。
-const cancellation = new AbortController();
-const signals = ["SIGTERM", "SIGINT", "SIGHUP"] as const;
-function cancel() {
-  cancellation.abort();
-  process.stdin.destroy();
-}
-for (const signal of signals) process.on(signal, cancel);
-try {
+await inTerminal(async (session) => {
+  const scenario = await session.prompt(
+    "请输入 1 亲自写两份稿，或 2 验证 Director 子代理接话。输入 exit 停止。"
+  );
+  if (scenario === "2") return checkDirector(session);
+  if (scenario !== "1") throw new Error("未选择演练场景。");
   await checkBrowsers(
     async (context) => {
       const page = await context.newPage();
@@ -84,11 +71,4 @@ try {
     },
     [1440]
   );
-} catch (error) {
-  if (!cancellation.signal.aborted) throw error;
-  console.error("演练已中断，本次验收未完成。");
-  process.exitCode = 1;
-} finally {
-  for (const signal of signals) process.off(signal, cancel);
-  await stream.return(undefined);
-}
+});

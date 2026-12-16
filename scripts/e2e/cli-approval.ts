@@ -24,7 +24,13 @@ const names: Record<CliKind, RegExp> = {
   review_note: /外部审阅意见/u
 };
 
-export async function authorize(page: Page, book: SampleBook, t: Terminal, question: string, chat = false) {
+export async function authorize(
+  page: Page,
+  book: SampleBook,
+  t: Terminal,
+  question: string,
+  { chat = false, submissions = true }: { chat?: boolean; submissions?: boolean } = {}
+) {
   const dialog = await open(page);
   const add = button(page, "新增授权");
   await dialog.getByLabel("配对码").or(add).first().waitFor();
@@ -40,8 +46,9 @@ export async function authorize(page: Page, book: SampleBook, t: Terminal, quest
   await dialog.locator("summary").click();
   await dialog.getByRole("checkbox", { name: /渡口来信 · 工作稿/u }).check();
   if (chat) await dialog.getByRole("checkbox", { name: "让外部助手接着聊" }).check();
-  for (const name of ["整章候选稿", "讨论建议", "审阅意见"])
-    await dialog.getByRole("checkbox", { name, exact: true }).check();
+  if (submissions)
+    for (const name of ["整章候选稿", "讨论建议", "审阅意见"])
+      await dialog.getByRole("checkbox", { name, exact: true }).check();
   await button(page, "核对授权").click();
   await button(page, "确认授权").click();
   await button(page, "收回授权").waitFor();
@@ -50,6 +57,7 @@ export async function authorize(page: Page, book: SampleBook, t: Terminal, quest
   assert.equal(g.project_id, book.id);
   assert.equal(g.chapter_id, book.chapterId);
   assert.equal(Boolean(g.director_chat), chat);
+  assert.equal(g.allow.length, submissions ? 3 : 0);
   assert.deepEqual(g.materials, [
     { id: book.chapterId, kind: "draft", revision: (await book.draft()).draft_revision }
   ]);
