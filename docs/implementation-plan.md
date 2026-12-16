@@ -479,12 +479,13 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
 |---|---|---|
 | [#404 本机配对与撤回](https://github.com/lyty1997/Narrative-Maestro/issues/404) | 无 | 当前会话由作者授权，撤回或换账号后不能继续取用 |
 | [#405 读取材料](https://github.com/lyty1997/Narrative-Maestro/issues/405) | #404 | 只读所选版本，另一部同名书与后来的稿件都不能顶替 |
+| [#518 共享写操作清单](https://github.com/lyty1997/Narrative-Maestro/issues/518) | 无 | 统一登记本机协作写操作并限制浏览器权限。直接阻塞 #406 下的 [#413](https://github.com/lyty1997/Narrative-Maestro/issues/413)、#512、#513 |
 | [#406 交回结果](https://github.com/lyty1997/Narrative-Maestro/issues/406) | #405 | 讨论、候选、意见可查回。重放不重复入库，不改稿或送审 |
 | [#407 网页查看](https://github.com/lyty1997/Narrative-Maestro/issues/407) | #406 | 重登可见原依据、外部来源和换稿提醒 |
 | [#408 当前助手直接联验](https://github.com/lyty1997/Narrative-Maestro/issues/408) | #407、#512、#515 | 完成 #516 跨端交接并查回结果，平台模型调用为零。#17 和 #369 都依赖此项 |
 | [#409 作者采纳](https://github.com/lyty1997/Narrative-Maestro/issues/409) | #407、#381 | 仅明确选择才进入工作稿，可撤销并追溯来源 |
-| [#512 作品检索](https://github.com/lyty1997/Narrative-Maestro/issues/512) | #404 | 按作者允许的书目检索和核对同名书，不授予读稿权 |
-| [#513 多轮讨论](https://github.com/lyty1997/Narrative-Maestro/issues/513) | #405 | 逐轮提问、交回答复，版本变化时拒收迟到回答 |
+| [#512 作品检索](https://github.com/lyty1997/Narrative-Maestro/issues/512) | #404、#518 | 按作者允许的书目检索和核对同名书，不授予读稿权 |
+| [#513 多轮讨论](https://github.com/lyty1997/Narrative-Maestro/issues/513) | #405、#518 | 逐轮提问、交回答复，版本变化时拒收迟到回答 |
 | [#514 共享历史](https://github.com/lyty1997/Narrative-Maestro/issues/514) | #513 | 网页与 CLI 接续唯一主会话，只有获准问答可交给助手 |
 | [#515 Director 子代理](https://github.com/lyty1997/Narrative-Maestro/issues/515) | #514 | 当前 Codex 创建隔离子代理接管，换助手可继续，凭据留在主助手 |
 
