@@ -8,6 +8,7 @@ import { and, desc, eq, isNull, lt, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   CliAllowSchema,
+  CliKindSchema,
   createUuidV7,
   type CliKind,
   CliGrantStateSchema,
@@ -149,6 +150,30 @@ export class PgCliRepository implements CliRepository {
       .update(grants)
       .set({ revokedAt: sql`clock_timestamp()` })
       .where(and(owner, eq(grants.projectId, projectId), eq(grants.id, id), isNull(grants.revokedAt)));
+  }
+  async receipt(grant: CliGrantRecord, operationId: string): Promise<CliReceiptRecord | null> {
+    // 只读同一授权已落库的回执字段。原章来自不可修改的授权，查询不取正文。
+    const [row] = await this.tx
+      .select({
+        id: contributions.id,
+        operationId: contributions.operationId,
+        kind: contributions.kind,
+        projectId: contributions.projectId,
+        basisId: contributions.basisId,
+        createdAt: contributions.createdAt
+      })
+      .from(contributions)
+      .where(
+        and(
+          eq(contributions.tenantId, tenantId),
+          eq(contributions.userId, userId),
+          eq(contributions.grantId, grant.id),
+          eq(contributions.operationId, operationId),
+          eq(contributions.projectId, grant.projectId),
+          eq(contributions.basisId, grant.basisId)
+        )
+      );
+    return row ? { ...row, kind: CliKindSchema.parse(row.kind), chapterId: grant.chapterId } : null;
   }
   async contribute(
     grant: CliGrantRecord,

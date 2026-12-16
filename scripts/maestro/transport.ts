@@ -12,6 +12,7 @@ import {
   CliContextSchema,
   type CliContext,
   CliContributionReceiptSchema,
+  CliOperationIdSchema,
   type CliContributionReceipt,
   type CliContributionRequest,
   ERROR_HTTP_STATUS,
@@ -37,6 +38,15 @@ export function status(connection: CliConnection): Promise<CliStatus | FailureRe
 export function context(connection: CliConnection): Promise<CliContext | FailureResult> {
   return exchange(connection, "context", CliContextSchema);
 }
+export async function receipt(
+  connection: CliConnection,
+  id: string
+): Promise<CliContributionReceipt | FailureResult> {
+  const operationId = CliOperationIdSchema.parse(id);
+  const data = await exchange(connection, `receipts/${operationId}`, CliContributionReceiptSchema);
+  if (!("error_code" in data) && data.operation_id !== operationId) throw new Error("回执与操作号不符");
+  return data;
+}
 export async function submit(
   connection: CliConnection,
   operationId: string,
@@ -56,7 +66,7 @@ export async function submit(
 }
 async function exchange<T>(
   connection: CliConnection,
-  path: "status" | "context" | "contributions",
+  path: "status" | "context" | "contributions" | `receipts/${string}`,
   schema: z.ZodType<T>,
   write?: { key: string; body: string; success: 200 | 201 }
 ): Promise<T | FailureResult> {

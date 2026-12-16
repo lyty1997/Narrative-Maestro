@@ -9,8 +9,8 @@ import { z } from "zod";
 import type { CliStatus, CliContext, CliOriginal, CliContributionReceipt } from "@narrative-maestro/shared";
 
 import { lines } from "./maestro/input.ts";
-import { context, status, submit, type FailureResult } from "./maestro/transport.ts";
-import { commands, type Foreground } from "./maestro/commands.ts";
+import { context, status, submit, receipt, type FailureResult } from "./maestro/transport.ts";
+import { commands, type Command, type Foreground } from "./maestro/commands.ts";
 
 const Options = z
   .tuple([z.literal("--api"), z.string().regex(/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/u)])
@@ -81,9 +81,14 @@ function showOriginal(item: CliOriginal): string {
 }
 type Result = FailureResult | CliStatus | CliContext | CliContributionReceipt;
 const titles = { draft: "候选稿", discussion: "讨论建议", review_note: "审阅意见" };
-function explain(result: Result): string {
-  if ("contribution_id" in result)
+function explain(result: Result, action?: Command["op"]): string {
+  if ("contribution_id" in result) {
+    if (action === "receipt") {
+      const time = new Date(result.created_at).toLocaleString("zh-CN");
+      return `已核对，${time} 已收到外部助手的${titles[result.kind]}。本次查询不会改稿。操作号 ${result.operation_id}。`;
+    }
     return `已收到外部助手的${titles[result.kind]}。原稿未改动。操作号 ${result.operation_id}。`;
+  }
   if ("question" in result)
     return ["作者的问题", safe(result.question), ...result.materials.map(showOriginal)].join("\n\n");
   if (!("error_code" in result)) {
@@ -104,12 +109,15 @@ function explain(result: Result): string {
     result.error_code === "request.idempotency_in_progress" ||
     result.error_code === "system.dependency_unavailable"
   )
-    return "暂时无法确认结果，请保留操作号核对，不要重复交回。";
-  if (result.error_code === "cli.resource_not_found") return "所选原件已找不到，请回到网页重新选择。";
+    return "暂时无法确认结果，请输入 receipt 加上原操作号核对，不要重复交回。";
+  if (result.error_code === "cli.resource_not_found")
+    return action === "receipt"
+      ? "本次授权下还没有这条回执。请核对操作号，稍后再查，不要重复交稿。"
+      : "所选原件已找不到，请回到网页重新选择。";
   if (result.error_code === "gitea.unavailable") return "暂时读不到正式版，请稍后重试。";
   if (result.error_code === "request.body_too_large") return "内容过长，请缩短输入或在网页减少要分享的材料。";
   if (result.error_code === "request.validation_failed")
-    return "请输入 status 查看授权，context 读取原文，submit 后加候选稿、讨论建议或审阅意见交稿，exit 退出。正文须有内容且不超过 50 万个字符。";
+    return "请输入 status 查看授权，context 读取原文，submit 后加候选稿、讨论建议或审阅意见交稿，receipt 后加操作号核对，exit 退出。正文须有内容且不超过 50 万个字符。";
   return "无法核实本机授权，请检查服务是否已开启。";
 }
 
@@ -135,7 +143,7 @@ async function main(): Promise<number> {
     await print(
       jsonl
         ? JSON.stringify({ pair_code: pairCode })
-        : `本次配对码：${pairCode}\n仅在自己的作品网页确认。输入 status 查看授权，context 读取原文，submit 候选稿、submit 讨论建议或 submit 审阅意见交稿，exit 退出。`
+        : `本次配对码：${pairCode}\n仅在自己的作品网页确认。输入 status 查看授权，context 读取原文，submit 候选稿、submit 讨论建议或 submit 审阅意见交稿，receipt 加操作号核对，exit 退出。`
     );
     const human: Foreground | null = jsonl ? null : { print };
     const connection = { port, secret, signal: controller.signal };
@@ -150,11 +158,14 @@ async function main(): Promise<number> {
         break;
       }
       let result: Result;
-      if (command.op === "submit") {
-        if (human) await human.print("本次交稿的操作号 " + command.operation_id);
-        const { operation_id, basis_id, kind, text } = command;
+      if (command.op === "submit" || command.op === "receipt") {
+        if (human && command.op === "submit") await human.print("本次交稿的操作号 " + command.operation_id);
         try {
-          result = await submit(connection, operation_id, { basis_id, kind, text });
+          if (command.op === "receipt") result = await receipt(connection, command.operation_id);
+          else {
+            const { operation_id, basis_id, kind, text } = command;
+            result = await submit(connection, operation_id, { basis_id, kind, text });
+          }
         } catch {
           controller.signal.throwIfAborted();
           // 断线不代表没有提交。保留进程及本次授权，绝不自行重试。
@@ -164,7 +175,7 @@ async function main(): Promise<number> {
         result = command.op === "context" ? await context(connection) : await status(connection);
         if (human && "basis_id" in result) human.basisId = result.basis_id;
       }
-      await print(jsonl ? JSON.stringify(result) : explain(result));
+      await print(jsonl ? JSON.stringify(result) : explain(result, command.op));
     }
     return 0;
   } catch {

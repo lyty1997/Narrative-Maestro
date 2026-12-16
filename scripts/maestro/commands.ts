@@ -17,6 +17,7 @@ import { MAX_LINE_BYTES, type InputLine } from "./input.ts";
 
 const Command = z.union([
   z.strictObject({ op: z.enum(["status", "context", "exit"]) }),
+  z.strictObject({ op: z.literal("receipt"), operation_id: CliOperationIdSchema }),
   CliContributionRequestSchema.extend({ op: z.literal("submit"), operation_id: CliOperationIdSchema })
 ]);
 export type Command = z.infer<typeof Command>;
@@ -66,6 +67,8 @@ async function humanCommand(
   human: Foreground,
   stream: AsyncIterator<InputLine>
 ): Promise<Command | FailureResult> {
+  const read = /^receipt\s+(\S+)$/u.exec(text.trim());
+  if (read) return Command.safeParse({ op: "receipt", operation_id: read[1] }).data ?? invalid;
   const match = /^submit\s+(\S+)(?:[ \t](.*))?$/su.exec(text);
   if (!match) return Command.safeParse({ op: text.trim() }).data ?? invalid;
   const name = match[1] ?? "";

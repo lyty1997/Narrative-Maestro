@@ -6,14 +6,20 @@
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { z } from "zod";
-import { CliGrantSchema, createUuidV7, type CliKind } from "@narrative-maestro/shared";
+import {
+  CliContributionReceiptSchema,
+  CliGrantSchema,
+  createUuidV7,
+  type CliKind
+} from "@narrative-maestro/shared";
 import { openCliFixture, pairing, type CliAuthor, type CliFixture } from "./cli-fixture.ts";
 import { roles } from "./test-roles.ts";
 import { withTerminal } from "../../scripts/e2e/cli-terminal.ts";
 
 let f: CliFixture;
+let intercept: ((method: string, path: string, status: number) => boolean) | undefined;
 beforeAll(async () => {
-  f = await openCliFixture();
+  f = await openCliFixture(undefined, (...args) => intercept?.(...args) ?? false);
 });
 afterAll(async () => {
   await f.close();
@@ -68,7 +74,115 @@ async function untouched(a: CliAuthor) {
     other_events: 0
   });
 }
-describe("#413 外部助手交回", () => {
+async function expireWhileWaiting(grantId: string, start: () => ReturnType<CliFixture["cli"]>) {
+  await f.admin`UPDATE cli_grants SET expires_at=clock_timestamp()+interval '2 seconds' WHERE id=${grantId}`;
+  let pending: ReturnType<CliFixture["cli"]> | undefined;
+  await f.admin.begin(async (tx) => {
+    await tx`LOCK TABLE cli_contributions IN ACCESS EXCLUSIVE MODE`;
+    pending = start();
+    for (let trial = 0; trial < 140; trial++) {
+      const [row] =
+        await tx`SELECT EXISTS(SELECT FROM pg_stat_activity WHERE datname=current_database() AND pg_backend_pid()=ANY(pg_blocking_pids(pid))) AS waiting`;
+      if (row?.["waiting"] === true) {
+        await tx`SELECT pg_sleep_until(expires_at+interval '5 milliseconds') FROM cli_grants WHERE id=${grantId}`;
+        return;
+      }
+      await tx`SELECT pg_stat_clear_snapshot(),pg_sleep(0.01)`;
+    }
+    throw new Error("未观测到请求被锁阻塞");
+  });
+  if (!pending) throw new Error("未发出请求");
+  return pending;
+}
+describe("#406 外部助手交回与回执", () => {
+  it("#414 真实写入已提交才断开，独立进程只查询，不补交或修改历史", async () => {
+    const a = await f.author(),
+      operation_id = createUuidV7();
+    const calls: string[] = [];
+    await withTerminal(f.origin, async ({ code, send }) => {
+      const p = await pair(a, kinds, true, { code, secret: "" });
+      intercept = (method, path, status) => {
+        calls.push([method, path, status].join(" "));
+        return method === "POST" && status === 201;
+      };
+      try {
+        expect(await send({ op: "submit", ...p.body, operation_id })).toEqual({
+          error_code: "system.dependency_unavailable"
+        });
+        const [original] =
+          await f.admin`SELECT response_body FROM idempotency_keys WHERE idempotency_key=${key(operation_id)} AND status='succeeded'`;
+        const expected = CliContributionReceiptSchema.parse(original?.["response_body"]);
+        expect(expected.operation_id).toBe(operation_id);
+        for (let i = 0; i < 2; i++) expect(await send({ op: "receipt", operation_id })).toEqual(expected);
+        const read = "GET /api/cli/v1/receipts/" + operation_id + " 200";
+        expect(calls).toEqual(["POST /api/cli/v1/contributions 201", read, read]);
+        const rows = await f.admin`SELECT id,body FROM cli_contributions WHERE grant_id=${p.grant_id}`;
+        expect([...rows]).toEqual([{ id: expected.contribution_id, body: text }]);
+      } finally {
+        intercept = undefined;
+      }
+    });
+    await untouched(a);
+  }, 30000);
+  it.each([true, false])("#414 核对期间授权到期，不能披露是否有回执，原记录存在 %s", async (exists) => {
+    const a = await f.author(),
+      p = await pair(a),
+      op = createUuidV7();
+    if (exists) expect((await f.cli(p.secret, path, p.body, key(op))).status).toBe(201);
+    const result = await expireWhileWaiting(p.grant_id, () => f.cli(p.secret, "receipts/" + op));
+    expect(result).toMatchObject({ status: 401, body: { error_code: "cli.grant_invalid" } });
+    await untouched(a);
+  });
+  it("#414 同一操作号只还原本次授权的回执，换稿可对账，原登录失效及撤权后不可见", async () => {
+    const a = await f.author(),
+      b = await f.author();
+    const p = await pair(a),
+      second = await pair(a),
+      other = await pair(b);
+    const op = createUuidV7(),
+      get = "receipts/" + op;
+    const first = await f.cli(p.secret, path, p.body, key(op));
+    expect(first.status).toBe(201);
+    const receipt = z.object({ data: CliContributionReceiptSchema }).parse(first.body).data;
+    expect(await f.cli(p.secret, get)).toMatchObject({
+      status: 200,
+      cache: "no-store",
+      body: { data: receipt }
+    });
+    for (const target of [second, other]) {
+      const denied = await f.cli(target.secret, get);
+      expect(denied).toMatchObject({ status: 404, body: { error_code: "cli.resource_not_found" } });
+      expect(JSON.stringify(denied)).not.toContain(receipt.contribution_id);
+    }
+    const independent = await f.cli(other.secret, path, { ...other.body, kind: "review_note" }, key(op));
+    expect(independent.status).toBe(201);
+    expect(await f.cli(other.secret, get)).toMatchObject({
+      status: 200,
+      body: { data: { kind: "review_note", project_id: b.project } }
+    });
+    await f.admin`UPDATE chapters SET draft_content_temp='另一种结尾',draft_revision=3 WHERE id=${a.chapter}`;
+    for (const id of [op, op.toUpperCase()]) {
+      const read = await f.cli(p.secret, "receipts/" + id);
+      expect(read.status).toBe(200);
+      expect(z.object({ data: z.unknown() }).parse(read.body).data).toEqual(receipt);
+    }
+    expect((await f.cli(p.secret, get + "?chapter_id=" + a.chapter)).status).toBe(400);
+    for (const id of [createUuidV7(), "00000000-0000-4000-8000-000000000001", "不是操作号"]) {
+      expect(await f.cli(p.secret, "receipts/" + encodeURIComponent(id))).toMatchObject({
+        status: 404,
+        body: { error_code: "cli.resource_not_found" }
+      });
+    }
+    expect((await p.revoke()).status).toBe(200);
+    await f.logout(b.token);
+    for (const target of [p, other]) {
+      expect(await f.cli(target.secret, get)).toMatchObject({
+        status: 401,
+        body: { error_code: "cli.grant_invalid" }
+      });
+    }
+    expect(await f.admin`SELECT id FROM cli_contributions WHERE operation_id=${op}`).toHaveLength(2);
+  });
   it("独立前台进程按问题依据交回三类内容，逐字回查而工具只收回执", async () => {
     const a = await f.author();
     await withTerminal(f.origin, async (terminal) => {
@@ -117,23 +231,7 @@ describe("#413 外部助手交回", () => {
     const a = await f.author(),
       p = await pair(a),
       op = key();
-    await f.admin`UPDATE cli_grants SET expires_at=clock_timestamp()+interval '2 seconds' WHERE id=${p.grant_id}`;
-    let pending: ReturnType<CliFixture["cli"]> | undefined;
-    await f.admin.begin(async (tx) => {
-      await tx`LOCK TABLE cli_contributions IN ACCESS EXCLUSIVE MODE`;
-      pending = f.cli(p.secret, path, p.body, op);
-      for (let trial = 0; trial < 140; trial++) {
-        const [row] =
-          await tx`SELECT EXISTS(SELECT FROM pg_stat_activity WHERE datname=current_database() AND pg_backend_pid()=ANY(pg_blocking_pids(pid))) AS waiting`;
-        if (row?.["waiting"] === true) {
-          await tx`SELECT pg_sleep_until(expires_at+interval '5 milliseconds') FROM cli_grants WHERE id=${p.grant_id}`;
-          return;
-        }
-        await tx`SELECT pg_stat_clear_snapshot(),pg_sleep(0.01)`;
-      }
-      throw new Error("未观测到交稿被锁阻塞");
-    });
-    const result = await pending;
+    const result = await expireWhileWaiting(p.grant_id, () => f.cli(p.secret, path, p.body, op));
     expect(result).toMatchObject({ status: 401, body: { error_code: "cli.grant_invalid" } });
     expect(await f.admin`SELECT id FROM cli_contributions WHERE grant_id=${p.grant_id}`).toHaveLength(0);
     expect(

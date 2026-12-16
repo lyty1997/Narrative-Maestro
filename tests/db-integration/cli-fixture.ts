@@ -81,7 +81,8 @@ export interface CliFixture {
 export async function openCliFixture(
   gitContentStore: Pick<GitContentStore, "getFile"> = {
     getFile: () => Promise.reject(new Error("意外读取章节"))
-  }
+  },
+  dropResponse?: (method: string, path: string, status: number) => boolean
 ): Promise<CliFixture> {
   const admin = postgres(z.url().parse(process.env["DATABASE_URL"]), { max: 3, onnotice: () => undefined });
   const client = await createDbClient(loadDbPoolConfigFromEnv(process.env));
@@ -100,7 +101,16 @@ export async function openCliFixture(
   });
   const config = loadAppConfig({ NODE_ENV: "test", LOCAL_CLI_ENABLED: "true" });
   const app = createApp({ config, authService, cliService } as AppDeps);
-  const server = adapter.createAdaptorServer({ fetch: app.fetch, overrideGlobalObjects: false });
+  const server = adapter.createAdaptorServer({
+    async fetch(req, env) {
+      const response = await app.fetch(req, env);
+      // 真实 API 已经结束事务，在 HTTP 适配器写出前断开。观察者不接触请求头与正文。
+      if (dropResponse?.(req.method, new URL(req.url).pathname, response.status) && env && "incoming" in env)
+        env.incoming.socket.destroy();
+      return response;
+    },
+    overrideGlobalObjects: false
+  });
   const close = async (): Promise<void> => {
     if (server.listening) {
       const closed = once(server, "close");

@@ -23,7 +23,7 @@ import type {
 } from "../repositories/cli-repository.ts";
 import { buildContentSafetyAudit } from "./chapter-version-write.ts";
 import { parseContentSafetyResult, type ContentSafetyService } from "./content-safety-service.ts";
-import { lockCliBasis, readCliOriginals, requireCliBasis } from "./cli-basis.ts";
+import { currentCliGrant, lockCliBasis, readCliOriginals, requireCliBasis } from "./cli-basis.ts";
 import type { GitContentStore } from "./git-content-store.ts";
 import { computeRequestHash } from "./request-hash.ts";
 
@@ -43,6 +43,7 @@ export interface CliService {
   ): Promise<IdempotentOutcome<CliGrantRecord>>;
   status(pairCode: string): Promise<CliGrantRecord>;
   context(pairCode: string): Promise<CliContext>;
+  receipt(pairCode: string, operationId: string): Promise<CliReceiptRecord>;
   submit(
     pairCode: string,
     operationId: string,
@@ -79,9 +80,7 @@ export async function requireCliGrant(
   const ref = await tx.cli.lockByCode(pairCode, mode);
   if (!ref || !(await tx.projects.lockActiveProjectById(ref.projectId, "share")))
     throw new DomainError("cli.grant_invalid");
-  const grant = await tx.cli.findById(ref.projectId, ref.id);
-  if (grant?.state !== "active") throw new DomainError("cli.grant_invalid");
-  return grant;
+  return currentCliGrant(tx, ref);
 }
 
 export async function cliActor(
@@ -172,6 +171,17 @@ export function createCliService(deps: CliServiceDeps): CliService {
       );
       return { question: original.question, basis_id: original.basis_id, materials };
     },
+    async receipt(pairCode, operationId) {
+      const actor = await cliActor(deps, pairCode);
+      return deps.withTenantTransaction(actor, async (tx) => {
+        const grant = await requireCliGrant(tx, pairCode);
+        const receipt = await tx.cli.receipt(grant, operationId);
+        // 换稿不抹去已交稿的事实。即使查无，也不能向已失权的调用者披露。
+        await currentCliGrant(tx, grant);
+        if (!receipt) throw new DomainError("cli.resource_not_found");
+        return receipt;
+      });
+    },
     async submit(pairCode, operationId, command, requestContext) {
       const input = { ...command };
       const actor = await cliActor(deps, pairCode);
@@ -205,8 +215,7 @@ export function createCliService(deps: CliServiceDeps): CliService {
           const source = input.kind === "draft" ? "chapter_draft" : "inspiration";
           const checked = parseContentSafetyResult(await deps.contentSafetyService.check(input.text, source));
           if (!checked.ok) throw new ContentSafetyDomainError(source, checked);
-          if ((await tx.cli.findById(current.projectId, current.id))?.state !== "active")
-            throw new DomainError("cli.grant_invalid");
+          await currentCliGrant(tx, current);
           return tx.cli.contribute(current, operationId, input.kind, input.text);
         }
       );

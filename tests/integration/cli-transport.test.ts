@@ -18,6 +18,7 @@ import { rootLogger } from "../../apps/api/src/lib/logger.ts";
 import { createApp, type AppDeps } from "../../apps/api/src/app.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
 import { lines, MAX_LINE_BYTES } from "../../scripts/maestro/input.ts";
+import { withTerminal } from "../../scripts/e2e/cli-terminal.ts";
 import { commands, type Command } from "../../scripts/maestro/commands.ts";
 import type { FailureResult } from "../../scripts/maestro/transport.ts";
 
@@ -51,6 +52,7 @@ const cliService: NonNullable<AppDeps["cliService"]> = {
   status: () => Promise.reject(new DomainError("cli.grant_invalid")),
   context: () => Promise.reject(new DomainError("cli.grant_invalid")),
   submit: () => Promise.reject(new Error("意外交稿")),
+  receipt: () => Promise.reject(new Error("意外核对回执")),
   create: () => Promise.reject(new Error("unexpected create")),
   list: () => Promise.reject(new Error("unexpected list")),
   revoke: () => Promise.reject(new Error("unexpected revoke"))
@@ -124,6 +126,107 @@ async function cli(
 }
 
 describe("#410 本机协作", () => {
+  it("#414 中文终端依次核对错号、夹带正文、重定向、未知和正确的历史回执", async () => {
+    const operation_id = createUuidV7();
+    const receipt = {
+      operation_id,
+      contribution_id: createUuidV7(),
+      project_id: createUuidV7(),
+      chapter_id: null,
+      basis_id: createUuidV7(),
+      kind: "discussion",
+      source: "external_cli",
+      created_at: "2025-11-10T00:00:00.000Z"
+    };
+    const paths: string[] = [];
+    const origin = await start(
+      createServer((req, res) => {
+        paths.push((req.method ?? "") + " " + (req.url ?? ""));
+        const meta = { request_id: createUuidV7(), trace_id: createUuidV7() };
+        const index = paths.length;
+        const status = index === 3 ? 302 : index === 4 ? 404 : 200;
+        res.writeHead(status, {
+          "Content-Type": "application/json",
+          ...(index === 3 ? { Location: "/elsewhere" } : {})
+        });
+        const data =
+          index === 1
+            ? { ...receipt, operation_id: createUuidV7() }
+            : index === 2
+              ? { ...receipt, text: "伪造回执正文" }
+              : receipt;
+        res.end(
+          JSON.stringify(index === 4 ? { ...meta, error_code: "cli.resource_not_found" } : { meta, data })
+        );
+      })
+    );
+    const result = await cli(
+      origin,
+      ["receipt ../context", ...Array<string>(5).fill("receipt " + operation_id), "exit"].join("\n"),
+      {},
+      false
+    );
+    expect(result.code).toBe(0);
+    expect(result.err).toBe("");
+    expect(paths).toEqual(Array<string>(5).fill("GET /api/cli/v1/receipts/" + operation_id));
+    expect(result.out.match(/暂时无法确认结果/gu)).toHaveLength(3);
+    expect(result.out).toContain("本次授权下还没有这条回执");
+    expect(result.out).toContain("讨论建议");
+    expect(result.out).toContain("2025");
+    expect(result.out).not.toMatch(
+      /external_cli|原稿未改动|伪造回执正文|basis_id|operation_id|\.{2}\/context/u
+    );
+  }, 30000);
+  it("#414 丢失提交响应时只发一个 POST，查回两次都能定位首条记录", async () => {
+    const operation_id = createUuidV7(),
+      basis_id = createUuidV7();
+    const receipt = {
+      operation_id,
+      basis_id,
+      contribution_id: createUuidV7(),
+      project_id: createUuidV7(),
+      chapter_id: createUuidV7(),
+      created_at: new Date().toISOString(),
+      kind: "draft",
+      source: "external_cli"
+    };
+    const reads = "/api/cli/v1/receipts/" + operation_id;
+    const calls: string[] = [];
+    let submitted = false;
+    const origin = await start(
+      createServer((req, res) => {
+        calls.push((req.method ?? "") + " " + (req.url ?? ""));
+        if (req.method === "POST") {
+          req.resume().on("end", () => {
+            submitted = req.headers["idempotency-key"] === "cli.contribution.create:" + operation_id;
+            res.destroy();
+          });
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({ data: receipt, meta: { request_id: createUuidV7(), trace_id: createUuidV7() } })
+        );
+      })
+    );
+    await withTerminal(origin, async ({ send }) => {
+      expect(
+        await send({ op: "submit", operation_id, basis_id, kind: "draft", text: "原笔迹不可重交" })
+      ).toEqual({ error_code: "system.dependency_unavailable" });
+      expect(submitted).toBe(true);
+      for (const id of [operation_id.toUpperCase(), operation_id]) {
+        expect(await send({ op: "receipt", operation_id: id })).toEqual(receipt);
+      }
+      for (const bad of [
+        { operation_id, project_id: createUuidV7() },
+        { operation_id: "00000000-0000-4000-8000-000000000001" },
+        {}
+      ]) {
+        expect(await send({ op: "receipt", ...bad })).toEqual({ error_code: "request.validation_failed" });
+      }
+    });
+    expect(calls).toEqual(["POST /api/cli/v1/contributions", "GET " + reads, "GET " + reads]);
+  }, 30000);
   it("#413 非法编码整段丢弃并恢复，原文行首的字节序标记仍是正文", async () => {
     const input = Readable.from([
       Buffer.from("submit 候选稿\n已写部分\n"),

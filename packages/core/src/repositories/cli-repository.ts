@@ -61,6 +61,7 @@ export interface CliRepository {
   findById(projectId: string, id: string): Promise<CliGrantRecord | null>;
   list(projectId: string, input: PageQuery): Promise<Page<CliGrantRecord>>;
   revoke(projectId: string, id: string): Promise<void>;
+  receipt(grant: CliGrantRecord, operationId: string): Promise<CliReceiptRecord | null>;
   contribute(
     grant: CliGrantRecord,
     operationId: string,

@@ -100,12 +100,20 @@ export async function lockCliBasis(tx: TenantDb, input: CliGrantInput): Promise<
   };
 }
 
+// 已锁定授权和作品后，查回原登录和实际时限。任何额外的锁等待都可能跨过截止时间。
+export async function currentCliGrant(
+  tx: TenantDb,
+  ref: Pick<CliGrantRecord, "projectId" | "id">
+): Promise<CliGrantRecord> {
+  const current = await tx.cli.findById(ref.projectId, ref.id);
+  if (current?.state !== "active") throw new DomainError("cli.grant_invalid");
+  return current;
+}
+
 export async function requireCliBasis(tx: TenantDb, grant: CliGrantRecord): Promise<CliBasis> {
   const basis = await lockCliBasis(tx, grant);
   if (!isDeepStrictEqual(basis.target, grant.target)) changed();
-  // 选中的行可能经历锁等待，此时先前的时钟和登录检查已不能代签。
-  const current = await tx.cli.findById(grant.projectId, grant.id);
-  if (current?.state !== "active") throw new DomainError("cli.grant_invalid");
+  await currentCliGrant(tx, grant);
   return basis;
 }
 

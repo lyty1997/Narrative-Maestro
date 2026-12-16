@@ -87,6 +87,13 @@ export function createCliRoutes(service: CliService): Hono<AppEnv> {
     if (new URL(c.req.url).search) throw new AppError("request.validation_failed");
     return ok(c, await service.context(pairCode));
   });
+  routes.get("/receipts/:operationId", async (c) => {
+    const pairCode = digest(c.req.header("Authorization"));
+    if (new URL(c.req.url).search) throw new AppError("request.validation_failed");
+    const operation = CliOperationIdSchema.safeParse(c.req.param("operationId"));
+    if (!operation.success) throw new AppError("cli.resource_not_found");
+    return ok(c, contributionReceipt(await service.receipt(pairCode, operation.data)));
+  });
   routes.post(
     "/contributions",
     async (c, next) => {
