@@ -228,7 +228,7 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   描述：`deploy/docker-compose.dev.yml` 提供 PG16+AGE、Valkey、Gitea、Maildev；`0001_business_foundation.sql` 固定 NextAuth/Auth.js 表、tenant、project、chapter、chapter_versions、llm_usage_events、quota_monthly_buckets、idempotency_keys、RLS 与 append-only trigger。
   依赖：M1.A.01
   DoD：dev-up / migrate / rollback / check 脚本存在；migration 明确 `llm_usage_events` 不可变、`quota_monthly_buckets` 可重算、`idempotency_keys` 以 PG 为真相源、业务表带 tenant RLS。
-  风险：docker-compose 服务启动与 Gitea admin token 仍需在本机 dev 环境做一次实机验收。
+  实测见 [M1.D.03](https://github.com/lyty1997/Narrative-Maestro/issues/362#issuecomment-7758432165)。独立空卷验证了 Gitea 管理令牌初始化、重置失效与重新生成。
 
 - [ ] **M1.A.03** TenantContext + Repository / Service domain contracts 重建（2 PD）
   描述：旧 `InMemoryBusinessStore` 草稿已删除；按 `backend/data/repository-and-transaction-contract.md` 和 `backend/api/m1-api-contract.md` 重建 TenantContext、Project / Chapter domain record、Repository input / output 类型与 service facade 边界。
@@ -338,7 +338,11 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   DoD：审核成功同事务写 `review_reports`、`review.report_created`、`llm.stream_completed`、`agent.task_completed` 与 `chapter.status_changed(REVIEWING→USER_REVIEW)`；任何 conclusion 都不直达终态。用户另通过显式、幂等、校验当前 revision + report 身份的决策入口进入 `APPROVED / REVISING / BLOCKED`，并写 `review.user_decided` / `chapter.status_changed`，APPROVED 专属写 `chapter.approved`。
   风险：Reviewer conclusion / severity 仅是报告建议；unknown internal 枚举 fail closed，禁止默认映射。Director 文本、`auto_advance` 与 replay 均不能替代用户授权。
 
-### 4.3 Track C — 前端最小闭环（任务拆解已冻结，待逐叶重估）
+### 4.3 Track C — 前端最小闭环（原范围已验收）
+
+> [#157](https://github.com/lyty1997/Narrative-Maestro/issues/157) 汇总原任务树的 7 个直接子项、94 个后代与组合复验。
+> 交付覆盖登录建书、Director 灵感对话、明确推进、编写大纲与章节安排、首章生成、作者审核、草稿与版本。
+> [#72](https://github.com/lyty1997/Narrative-Maestro/issues/72) 另验新增创作路径、自助恢复、真实模型与覆盖率。M1 整体仍待签收。
 
 > 与 Track A 并行，但只做服务业务地基的 UI。完整 i18n、复杂设计系统、图谱视图和移动端 review 后移。
 > Track C 编码前统一对照 `docs/frontend/m1-frontend-contract.md`；前端不得绕过该手册直接手写 fetch、query key、SSE parser 或错误码渲染逻辑。
@@ -354,7 +358,7 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
 > ⚠️ #175/#178 的后端补链、#183 自动审核/创作意图、#158 的 transport/query/parser/reducer/presentation 拆分、
 > #176 的 Outline 后端七叶子、#161 的 Auth/Projects 四叶子、#169 的 Chapter 基座四叶子、#168 的 Writer UI 五叶子、#165 的 Reviewer UI 三叶子、#172 的 Outline UI 六叶子、#174 的 Rules UI 五叶子、#179 的 L2 后端六叶子、#166 的作者编辑八叶子、#167 的 Versions 两叶子、#177 的 Director Chat 四叶子与 #206 L3 policy、新增 OperationType shared ABI 叶子，已使原 Track C
 > 14 PD、C.02 2 PD、C.05 2 PD、C.06 2 PD、C.07 3 PD 失效；这些数字只保留历史基线，
-> 不再用于排期承诺。任务树冻结后按 76 个终端叶逐项重估，再同步 M1 总工日。
+> 不再用于排期承诺。本次按 76 个终端叶的交付记录验收，不以原始估算反推实际工日。
 
 - [x] **M1.C.01** Next.js App Router smoke shell（1 PD）
   描述：apps/web Next.js App Router、基础 layout / page / styles、生产 build 可通过。
@@ -362,19 +366,19 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   DoD：`pnpm --filter @narrative-maestro/web build` 通过；首页能作为后续工作台挂载点。
   风险：Tailwind / React Query / Zustand 尚未接入，留给后续 UI task。
 
-- [x] **M1.C.Shared** OperationType 持久幂等 ABI 收口（#192；待逐叶重估）
+- [x] **M1.C.Shared** OperationType 持久幂等 ABI 收口（#192）
   描述：把 transport-neutral `OPERATION_TYPES / OperationTypeSchema / OperationType` 从 `api/common.ts` 收敛到 `packages/shared/src/idempotency.ts`，精确保留 13 个真实持久幂等操作，新增 outline create/delete 与 draft discard，移除 4 个无 key 遗留成员。业务纵切只消费，不能以“先触碰者”身份修改全局闭集。
   依赖：#175 / #178 已确认设计；原生 blocks #164 / #196 / #198 / #204。
   DoD：exact-set golden、新增/移除反例、PG shape-vs-app semantic boundary、mapper fail-loud 与 request-hash 合法样例通过；根包 import 路径不变；不新增 migration 或业务 endpoint。
   风险：未来新增 operation 必须先指定 shared ABI owner；不能为兼容从未落地的 writer 保留假成员。
 
-- [x] **M1.C.02** API client 与前端数据边界（原 2 PD，待 #158 子树重估）
+- [x] **M1.C.02** API client 与前端数据边界（#158，原估 2 PD）
   描述：#158 按独立判定中心拆为 typed JSON/SSE transport（#164）、query/cache policy（#173）、纯 SSE framing/parser（#170）、纯 Writer stream reducer（#190）与通用错误/状态展示基元（#191）。feature `api.ts` 显式声明 endpoint policy，feature hook 持有 operation key/trace、mutation 对账与 invalidation；transport 只允许 CSRF 一次原样重放，query 只对 transport 标记的 pre-response 网络错误最多 retry 一次，mutation 与成功 SSE 均无通用自动 retry。
   依赖：M1.A.06；#164 额外 blocked-by #192。
   DoD：真实代理下 login cookie、CSRF、JSON success/error 与 Writer SSE 首个非终态事件可达；endpoint response/idempotency/CSRF 组合矛盾在出站前 fail loud；parser、reducer、query policy 与通用 presentation 各有独立 normal/counterexample 证据；Writer feature 能消费 reducer effect 做 durable refetch，而 parser/reducer 不越权修改 cache 或发起 retry。
   风险：Rule list key 已冻结为 project + canonical chapter/volume filters，cursor 只走 pageParam、固定 limit=20；未来开放可变 limit 时必须同步进入 key。完整 `TranslationKey` / locale UI 与安全专题 #189 后移且不阻塞 #158；Web 生产部署仍不在本任务，代理失败不得用直连/CORS 兜底。
 
-- [x] **M1.C.03** Auth / Projects（原 2 PD，待 #161 子树逐叶重估）
+- [x] **M1.C.03** Auth / Projects（#161，原估 2 PD）
   描述：#161 已转父 tracker：#232 dev auth 单账号 session epoch/route guard/跨 tab `auth_epoch` + Web Locks/cache isolation、#233 Project cursor list、#234 same-key create/unknown settlement、#235 Projects Hub。M1 create UI 只有 title/template/guidance/auto_advance；model/style 不是 Create DTO，monthly cost 省略用服务端默认；Project PATCH/delete/restore 不在 M1 Hub，Settings/Danger Zone 后续归 #180。
   依赖：`#173/#191 → #232`、`#18/#173 → #233/#234`、`#232–#234/#191 → #235 → #160`；#161 不保留宽 blocked-by。
   DoD：anonymous/login/authenticated/logout/expired 与 login/logout unknown 状态机成立；不支持登录态热切换，有效 session 的 409 只 auth/me；login/logout fetch 前推进 transitioning `auth_epoch`，transition-owner exclusive → 写 marker/abort → cookie-barrier exclusive 的双锁顺序保证旧 CSRF load 收敛、无死锁且跨 tab 单 owner，双 tab 旧 generation 即时遮罩/abort/checkpoint L1/轮换 QueryClient identity/清 Zustand/L2、settled 后才 reload，休眠恢复补检且旧 observer/mutation/request 零回填/replay/交付；marker/Storage/Locks 故障 fail closed，auth/me 后才开放新 epoch，next 只接受站内 path。Project 空态/20 条 cursor pages、五模板四字段 create、same-key unknown/processing/Gitea 与 title/template known failure 成立；零 optimistic row，只有精确 success/replay ID 跳 inspiration；无 status filter、advanced create 字段或 delete UI。
@@ -386,26 +390,26 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   DoD：路由切换稳定；当前阶段高亮；项目状态来自 API；Settings 无导航且 `/projects/{id}/settings` 固定 404，无占位页。
   风险：不做 landing page，第一屏就是可用工作台；Project PATCH 保留，完整设置面板由 Phase 1 #180 承接且不阻塞 M1。
 
-- [ ] **M1.C.05** Director 对话 UI（原 2 PD，待 #163/#177 子树逐叶重估）
+- [x] **M1.C.05** Director 对话 UI（[#163](https://github.com/lyty1997/Narrative-Maestro/issues/163#issuecomment-7372078741)，原估 2 PD）
   描述：#177 已转 Chat tracker：#217 DESC cursor history→ASC identity projection、#218 optimistic/authoritative pure reconciler、#219 sync turn + 即时及累计 5/11/19/29 秒读取的 bounded unknown controller、#220 Inspiration Chat shell；#171 只在 #220 提供权威成功 pair 且无 pending turn 后允许用户显式进入 OUTLINE。跨页 reply target 未加载时保持 unresolved，全历史耗尽仍缺失才 fail loud；M1 不接 Director SSE。
   依赖：M1.B.03 / M1.C.04
   DoD：多页消息不重不漏且不按相邻配对；optimistic/response/GET 任意排列收敛同一 pair；abort/processing/unknown 只 same-key，30 秒后稳定停止 timer且继续对账仍复用身份；页面卸载无资源泄漏；用户确认后 project status 只跳一次 OUTLINE。
   风险：公开 Director SSE / 流式 UI 留 #134，M1 仅完整同步回复与有界 refetch 对账。
 
-- [ ] **M1.C.06** OUTLINE 简化工作台（原 2 PD，待 #176/#172 子树逐叶重估）
+- [x] **M1.C.06** OUTLINE 简化工作台（[#159](https://github.com/lyty1997/Narrative-Maestro/issues/159#issuecomment-7425650144)，原估 2 PD）
   描述：#178 已确认“完整规范化树模型 + M1 受限命令面”：空树起步、根/子节点幂等创建、title/body/metadata/数字 order PATCH、active 叶子幂等 soft-delete；parent/type 修改、跨层 move、批量 reorder、subtree delete/restore 后移。#176 为后端 tracker：#193–#199；#172 为 Outline UI tracker：#221 权威 tree、#222 create、#223 PATCH、#224 delete、#225 conflict、#226 Workbench。#174 已转 Rules UI tracker：#227 canonical cursor list、#228 same-key create、#229 revision PATCH/unknown、#230 reload-only conflict、#231 Workbench。
   依赖：Outline 后端 DAG 为 `#178 → #193/#194`、`#193/#194 → #195/#197`、`#193/#194/#192 → #196/#198`、`#196/#198 → #199`；Outline UI 为 `#194/#195/#173 → #221`、`#194/#196/#173 → #222`、`#194/#197/#173 → #223`、`#194/#198/#173 → #224`、`#194/#191 → #225`、`#221–#225/#160 → #226`。Rules UI 为 `#18/#173/#181 → #227/#228/#229`、`#181/#191 → #230`、`#227–#230/#160 → #231`；#168 只等 #227，#188 等 #227/#229/#230。#172/#174 均不保留宽 blocked-by，#199 不阻塞 UI。
   DoD：Outline 空树/递归树与增删改成立；create/delete unknown 不换 key，PATCH unknown 三分支无自动重发，全部 mutation 零 optimistic tree write。Rules 四种 canonical filter/cursor 不串；默认卷 null 与 filter null 分离；create same-key/chapter-conflict、PATCH full-object/no-op/unknown 三分支成立；create/PATCH 零 optimistic page write且只 prefix-invalidate 本项目全部 filter；hook 更新不擦 author_intents，专用 intent UI 只归 #188。Outline/Rule stale 均冻结 local/current，load current 后才允许手工新操作；后端 has-children 与 create-delete 串行化反例成立。
   风险：`order_index` 只是可重编号排序键，M1 只提供数字输入；metadata 与 Rule JSON 字段仅 object 文本输入。Rule JSON PATCH 是完整字段替换，不能误做 nested merge；Rules 页不得复制 #188 的 AuthorIntent/basis UI。根层 NULL sibling 唯一和复合 parent FK 必须在数据库真实约束；Outline / Rule 不提供一键覆盖或自动 merge，不能与章节 L2 冲突策略混用。
 
-- [ ] **M1.C.07** 章节生成 / 审阅 UI（原 3 PD，待 #162/#166/#167/#179/#183 子树重估）
-  **M1.C.07 D1–D8 产品方向已确认，交付仍待验收。** [#162](https://github.com/lyty1997/Narrative-Maestro/issues/162)
-  按原生依赖推进。选项为 D1.A、D2.B（方案一，单工作稿）、D3.A、D4.A、D5.A、D6.B、D7.B、D8.A。
+- [x] **M1.C.07** 章节生成 / 审阅 UI（原估 3 PD，仅作历史记录）
+  [#162](https://github.com/lyty1997/Narrative-Maestro/issues/162) 归档 dev 单章组合验收、浏览器计数与目标提交 CI。
+  已落实 D1.A、D2.B（方案一，单工作稿）、D3.A、D4.A、D5.A、D6.B、D7.B、D8.A。
   A 验证[正式正文和审核决定](frontend/m1-frontend-contract.md)，B 验证[保真与草稿保护](frontend/editor-and-author-mode.md)，
   C 验证保留工作稿、换版和无修改重送，D 在同一 dev 提交跑真实依赖与模拟模型的浏览器回归。四组不新增串行依赖。
   [#329](https://github.com/lyty1997/Narrative-Maestro/issues/329) 单独提供 B/C 所需的真实服务端证据。
-  前端可先使用约定样本。首次采用[协调升级](cross-cutting/deployment-and-operations.md)，生产混合版本留待评估。
-  具体字段、冲突码和顺序见[API 候选](backend/api/m1-api-contract.md)，编码前确认。
+  首次采用[停写协调升级](cross-cutting/deployment-and-operations.md)，生产混合版本留待评估。
+  具体字段、冲突码和顺序见 [API 契约](backend/api/m1-api-contract.md) §7.5、§8.4。
 
   描述：#169 为 Chapter 基座 #236–#239；#168 为 Writer UI tracker #240–#244；#165 为 Reviewer UI tracker #245–#247。#186 为 AutoReview 后端 tracker：#252 三源 Trigger、#253 canonical Dispatch、#254 Reviewer settlement/projection、#255 Coordinator runtime。#187 为 AutoReview UI tracker：#248 strict State、#249 GET-only Polling/handoff、#250 Panel；它不复制报告/决策，#250 才阻塞 #247。终局失败在 #162 内只读可见。#251 负责恢复设计，#354 负责 M1 自助恢复验收。其后 Versions 与作者编辑；#179为L2后端#200–#205，#166为作者编辑#207–#214，#167为Versions#215/#216，#206统一review-basis policy。
   依赖：AutoReview后端为`#181/#200 → #252`、`#181 → #253 → #254`、`#252/#254 → #255`。Chapter基座为`#18/#173 → #236`、`#18/#173/#227 → #237`、`#236/#237/#160/#191 → #238`、`#18/#19/#160/#173/#191 → #239`。Writer为`#239/#227/#101 → #240`、`#240/#164/#190 → #241`、`#241/#239/#173 → #242`、`#241/#242/#239/#173/#252/#254 → #243`、`#240–#243/#191 → #244`。AutoReview UI为`#181 → #248`、`#248/#173/#239/#254 → #249`、`#248/#249/#191 → #250`；Reviewer为`#181/#239 → #245`、`#164/#173/#239/#135 → #246`、`#245/#246/#250/#244/#191 → #247`；`#252/#254 → #213/#216`，其余DAG见#162。
@@ -441,26 +445,27 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   描述：GitHub Actions 跑 format/typecheck/lint/test/integration/build/runtime smoke；新增 `tests/integration/api-healthz.test.ts` 防止集成测试空跑。
   依赖：M1.A.01 / M1.C.01
   DoD：`pnpm verify`、`pnpm test:integration`、`pnpm build` 本地通过；CI 执行 build。
-  风险：Playwright e2e、覆盖率阈值、自定义 i18n/raw SQL lint 规则后续补。
+  Playwright 端到端冒烟已接入 M1.D.04。覆盖率核查见 §4.5。自定义 i18n/raw SQL lint 规则另行跟进。
 
-- [ ] **M1.D.03** Dev services 实机验收与 README（1 PD）
-  描述：fresh clone 后 `pnpm install && pnpm dev:services && pnpm db:migrate && pnpm db:check`，补 Gitea admin token / reset 流程说明。
+- [x] **M1.D.03** Dev services 实机验收与 README（1 PD）
+  描述：按 [README](../README.md) 安装、启动并等待依赖就绪，再迁移、设置角色与检查。已补 Gitea 管理令牌与重置说明。
   依赖：M1.A.02 / M1.A.05
   DoD：PG / AGE / Valkey / Gitea / Maildev 均可启动；migration 和 rollback 在本地真实服务通过。
-  风险：当前 Codex 沙箱可能不能直接启动 Docker；需要在用户本机或可用 dev 环境验收。
+  证据：新克隆、独立容器和空卷实跑 23 项迁移往返及重置，见[进度记录](archive/progress.md)。回退和重置不得在保留数据的开发环境练习。
 
-- [ ] **M1.D.04** M1 Playwright 端到端冒烟（3 PD）
+- [x] **M1.D.04** M1 Playwright 端到端冒烟（3 PD）
   描述：dev session 登录 → 创建项目 → Director 对话 → 用户显式进入 OUTLINE → 维护 Outline / Rule → 创建并生成章节 → Reviewer textual → APPROVED；LLM 使用 mock provider。Rules / Chapters 模块可用不等于项目状态已进入 `RULES / WRITING`。
   本项只依赖登录与建书、Director 会话与显式阶段推进、大纲与规则维护、建章与生成、文字审核和作者决策的可用入口。
   本地 dev 可预验，M1 由 CI 的 mock e2e 签收。项目只产生一次 `INSPIRATION → OUTLINE` 推进且后续保持权威 OUTLINE，章节链仍可完成。失败时能定位到 API / SSE / Agent / UI 哪层。#355 另验真实网页和模型。
-  风险：真 provider 联调单独手测，M1 e2e 以 mock 稳定性优先。
+  入口：[`pnpm test:e2e:m1`](../README.md#浏览器验收)，对应 [#363](https://github.com/lyty1997/Narrative-Maestro/issues/363)。单章对照另跑 `pnpm test:e2e:chapters`。
+  [dev CI 实跑](https://github.com/lyty1997/Narrative-Maestro/actions/runs/49712507629/job/153136196830)在桌面与 390px 各通过一次，均为一个阶段推进、三笔模拟调用、一次作者决定。真实模型另验。
 
 ### 4.5 M1 验收标准（Definition of Done）
 
 - 所有 task 状态 `[x]`，对应 PR 已合主干
 - `pnpm verify && pnpm test:integration && pnpm build` 在 main 分支全绿
 - e2e 冒烟用例（M1.D.04）CI 跑通
-- 单测覆盖率：核心模块（TenantContext / Project / Chapter / usage ledger / EventStore / Gitea client / Agent 骨架）≥ 70%
+- 单测覆盖率：核心模块（TenantContext / Project / Chapter / usage ledger / EventStore / Gitea client / Agent 骨架）≥ 70%。[核查结果及文件范围](archive/m1-coverage.md)另列工程规则要求的 80% 核心项。当前仍有缺口，见 [#364](https://github.com/lyty1997/Narrative-Maestro/issues/364) 和 [#72](https://github.com/lyty1997/Narrative-Maestro/issues/72)。
 - 手动验收：fresh 环境 docker-compose 起，单人完整跑通登录态 / 默认租户 → APPROVED 路径，无阻塞错误
 - `progress.md` 追加 M1 完成条目；本文档更新对应任务状态
 
@@ -735,7 +740,7 @@ W5 (审核 + 收尾 UI)
   Track C: C.07 (依赖 B.04+B.05)
 
 W6 (联调 + 冒烟)
-  Track D: D.04 (依赖 M1 全部)
+  Track D: D.04 (依赖登录建书、对话推进、大纲与规则、建章生成、审核与作者决定)
   全员: bug 修复 + DoD 验收
 ```
 

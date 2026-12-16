@@ -79,6 +79,61 @@ describe("dev compose 默认暴露面", () => {
   });
 });
 
+describe("开发 Gitea 初始化", () => {
+  it.each([
+    [201, 0, "created", "private", true],
+    [422, 200, "nm-platform", "private", true],
+    [422, 404, "missing", "private", false],
+    [422, 200, "other", "private", false],
+    [422, 200, "nm-platform", "public", false],
+    [422, 302, "nm-platform", "private", false],
+    [401, 0, "invalid-token", "private", false]
+  ] as const)("创建 %i、回查 %i、组织 %s、可见性 %s", (created, lookup, owner, visibility, success) => {
+    const { dir, envFile } = fixture();
+    mkdirSync(path.join(dir, "scripts/lib"), { recursive: true });
+    cpSync(ENV_HELPER, path.join(dir, "scripts/lib/env-file.sh"));
+    cpSync("scripts/gitea-init.sh", path.join(dir, "scripts/gitea-init.sh"));
+    const token = "dummy-platform-secret";
+    const config = [
+      "GITEA_ADMIN_USER=admin",
+      "GITEA_ADMIN_PASSWORD=placeholder",
+      "GITEA_ADMIN_EMAIL=admin@example.test",
+      "GITEA_BASE_URL=http://127.0.0.1:3001",
+      "GITEA_ORG=nm-platform",
+      "GITEA_ADMIN_TOKEN=" + token
+    ].join("\n");
+    writeFileSync(envFile, config, { mode: 0o600 });
+    writeFileSync(path.join(dir, "docker"), "#!/bin/sh\necho '1 admin'\n", { mode: 0o700 });
+    writeFileSync(
+      path.join(dir, "curl"),
+      `#!/bin/sh
+case "$*" in
+  *dummy-platform-secret*) exit 9 ;;
+  *api/healthz*) exit 0 ;;
+esac
+read -r header
+[ "$header" = "Authorization: token dummy-platform-secret" ] || exit 8
+case "$*" in
+  *api/v1/orgs/nm-platform*) echo '{"username":"${owner}","visibility":"${visibility}"}'; printf '%s' '${lookup}' ;;
+  *api/v1/orgs*) printf '%s' '${created}' ;;
+  *) exit 2 ;;
+esac
+`,
+      { mode: 0o700 }
+    );
+    const result = spawnSync("bash", ["scripts/gitea-init.sh"], {
+      cwd: dir,
+      encoding: "utf8",
+      env: { ...process.env, PATH: `${dir}:${process.env["PATH"] ?? ""}` }
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(success ? 0 : 1);
+    expect(result.stdout.includes("Gitea bootstrap 完成")).toBe(success);
+    expect(result.stdout + result.stderr).not.toContain(token);
+    expect(readFileSync(envFile, "utf8")).toBe(config);
+  });
+});
+
 describe(".env owner-only 生命周期", () => {
   it.each(["README.md", "docs/user-guide.md"])("%s 的试用命令只使用当前用户独占的普通文件", (manual) => {
     const command = [...readFileSync(manual, "utf8").matchAll(/```bash\n([\s\S]*?)```/gu)]

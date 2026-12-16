@@ -2,7 +2,7 @@
 
 # 作者：lyty1997（Vincent-lu）
 # GitHub：https://github.com/lyty1997
-# 文件摘要：检查开发数据库扩展、表结构、角色权限、RLS 与 Drizzle 镜像一致性。
+# 文件摘要：确认目标开发库已有必需扩展、用量与配额表，并核对双角色权限。
 
 set -euo pipefail
 
@@ -17,20 +17,24 @@ set -a
 source_private_env_file ./.env
 set +a
 
+# 角色是集群级的，LOAD 也只证明动态库可加载。即使相邻业务库已初始化，指向空库仍必须失败。
 docker compose --env-file .env -f deploy/docker-compose.dev.yml exec -T postgres \
-  psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-narrative}" -d "${POSTGRES_DB:-narrative_maestro}" \
-  -c "LOAD 'age'; SELECT extname FROM pg_extension WHERE extname IN ('age', 'citext') ORDER BY extname;" \
-  -c "SELECT to_regclass('public.llm_usage_events') AS llm_usage_events, to_regclass('public.quota_monthly_buckets') AS quota_monthly_buckets;"
-
-# M1.A.05：断言双角色属性正确（业务池 NOBYPASSRLS / 系统池 BYPASSRLS）。
-# 用 quoted heredoc（<<'SQL'）避免 shell 展开 $$；ON_ERROR_STOP=1 下 RAISE EXCEPTION 会让 psql 退出非零、CI 变红。
-docker compose --env-file .env -f deploy/docker-compose.dev.yml exec -T postgres \
-  psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-narrative}" -d "${POSTGRES_DB:-narrative_maestro}" <<'SQL'
+  psql -X -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-narrative}" -d "${POSTGRES_DB:-narrative_maestro}" <<'SQL'
+LOAD 'age';
 DO $$
 DECLARE
   v_super boolean;
   v_bypass boolean;
 BEGIN
+  IF (SELECT count(*) FROM pg_extension WHERE extname IN ('age', 'citext')) <> 2 THEN
+    RAISE EXCEPTION '目标库 % 缺少 age 或 citext 扩展，请核对目标与迁移记录', current_database();
+  END IF;
+  IF (SELECT count(*) FROM pg_tables WHERE schemaname = 'public'
+      AND tablename IN ('llm_usage_events', 'quota_monthly_buckets')) <> 2 THEN
+    RAISE EXCEPTION '目标库 % 缺少用量或配额表，请核对目标与迁移记录', current_database();
+  END IF;
+  RAISE NOTICE '目标库 % 的 age、citext、用量和配额表检查通过', current_database();
+
   SELECT rolsuper, rolbypassrls INTO v_super, v_bypass FROM pg_roles WHERE rolname = 'app_user';
   IF v_super IS NULL THEN
     RAISE EXCEPTION 'app_user 角色不存在（migration 未建角色）';

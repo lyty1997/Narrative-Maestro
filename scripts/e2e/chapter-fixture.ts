@@ -73,15 +73,31 @@ export interface ChapterFixture {
   draft: () => Promise<z.infer<typeof DraftResourceSchema>>;
 }
 
-// Director 和阶段推进只建立可写项目。生成、发布、重送、对比、接手及决定全部经过浏览器控件。
+export function chapterFixture(
+  request: APIRequestContext,
+  chapter: ChapterResource,
+  rule: RuleResource
+): ChapterFixture {
+  assert.equal(chapter.status, "BACKLOG");
+  assert.equal(chapter.project_id, rule.project_id);
+  assert.equal(chapter.chapter_number, rule.chapter_number);
+  assert.equal(chapter.volume_id, rule.volume_id);
+  const url = "/api/v1/chapters/" + chapter.id;
+  return {
+    chapter,
+    rule,
+    url,
+    read: async () => ChapterResourceSchema.parse(await data(request.get(url + "?include_content=true"))),
+    draft: async () => DraftResourceSchema.parse(await data(request.get(url + "/draft")))
+  };
+}
+
+// 单章专项仅通过 API 建立前置。M1 冒烟从登录起全部经过浏览器控件。
 export async function prepareChapter(
   request: APIRequestContext,
   env: ReturnType<typeof chapterEnvironment>,
   title: string
 ): Promise<ChapterFixture> {
-  const marker = await request.get("/nm-runtime-owner.txt", { maxRedirects: 0 });
-  assert.equal(marker.status(), 200);
-  assert.equal(await marker.text(), env.marker);
   await data(request.post("/api/auth/dev-login", { data: env.credentials, maxRedirects: 0 }));
   const { csrf_token: csrf } = z
     .object({ csrf_token: z.string().min(1) })
@@ -120,7 +136,6 @@ export async function prepareChapter(
   const chapter = ChapterResourceSchema.parse(
     await post(base + "chapters", "chapter.create", { chapter_number: 1, title: "秋雨入城" })
   );
-  assert.equal(chapter.status, "BACKLOG");
   assert.equal(chapter.project_id, project.id);
   const rule = RuleResourceSchema.parse(
     await post(base + "rules", "rule.create", {
@@ -130,15 +145,7 @@ export async function prepareChapter(
       hook_design: { ending: "新的钟声响起" }
     })
   );
-  assert.equal(rule.volume_id, chapter.volume_id);
-  const url = "/api/v1/chapters/" + chapter.id;
-  return {
-    chapter,
-    rule,
-    url,
-    read: async () => ChapterResourceSchema.parse(await data(request.get(url + "?include_content=true"))),
-    draft: async () => DraftResourceSchema.parse(await data(request.get(url + "/draft")))
-  };
+  return chapterFixture(request, chapter, rule);
 }
 
 export function observe(

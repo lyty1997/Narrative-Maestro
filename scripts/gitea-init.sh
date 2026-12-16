@@ -39,7 +39,7 @@ for _ in $(seq 1 60); do
   sleep 1
 done
 if ! curl -fsS "${GITEA_BASE_URL}/api/healthz" >/dev/null 2>&1; then
-  echo "[fatal] Gitea 60s 内未就绪，请先 'pnpm dev:up' 起服务后重试。" >&2
+  echo "[fatal] Gitea 60s 内未就绪，请先用 'pnpm dev:services' 启动服务并核对 GITEA_BASE_URL。" >&2
   exit 1
 fi
 
@@ -76,15 +76,38 @@ else
   echo "  token 已生成并写回 .env。"
 fi
 
-# 4) 建承载 org（幂等）：201 创建成功 / 422 已存在 都算 OK，其余非 2xx 报错。
+# 4) 422 也可能是组织名非法。只有能回读同名私有组织，才能认作重复初始化。
+# 使用标准输入传认证头，避免令牌进入 curl 的命令行参数。
+gitea_api() {
+  printf 'Authorization: token %s\n' "$TOKEN" | curl -sS --max-time 15 -H @- "$@"
+}
 echo "确保 org '${GITEA_ORG}' 存在…"
-ORG_STATUS="$(curl -s -o /dev/null -w '%{http_code}' -X POST "${GITEA_BASE_URL}/api/v1/orgs" \
-  -H "Authorization: token ${TOKEN}" \
+ORG_BODY="$(node -e 'console.log(JSON.stringify({username: process.argv[1], visibility: "private"}))' -- "$GITEA_ORG")"
+ORG_STATUS="$(gitea_api -o /dev/null -w '%{http_code}' -X POST "${GITEA_BASE_URL}/api/v1/orgs" \
   -H 'content-type: application/json' \
-  -d "{\"username\":\"${GITEA_ORG}\",\"visibility\":\"private\"}")"
+  -d "$ORG_BODY")"
 case "$ORG_STATUS" in
   201) echo "  org 已创建。" ;;
-  422) echo "  org 已存在，跳过。" ;;
+  422)
+    org_path="$(node -e 'console.log(encodeURIComponent(process.argv[1]))' -- "$GITEA_ORG")"
+    if [[ "$org_path" == "." || "$org_path" == ".." ]] ||
+       ! gitea_api -w "\n%{http_code}" "${GITEA_BASE_URL}/api/v1/orgs/${org_path}" | node -e '
+         try {
+           const response = require("node:fs").readFileSync(0, "utf8");
+           const org = JSON.parse(response.slice(0, -4));
+           if (!response.endsWith("\n200") || org.username !== process.argv[1] || org.visibility !== "private")
+             process.exitCode = 1;
+         } catch { process.exitCode = 1; }
+       ' -- "$GITEA_ORG"; then
+      echo "[fatal] 创建组织返回 422，未能核实同名私有组织。请检查 GITEA_ORG、可见性和令牌权限。" >&2
+      exit 1
+    fi
+    echo "  已核实同名私有组织，跳过创建。"
+    ;;
+  401)
+    echo "[fatal] Gitea 拒绝令牌（401）。请核对目标实例与 GITEA_ADMIN_TOKEN，重置后的步骤见 README。" >&2
+    exit 1
+    ;;
   *)
     echo "[fatal] 建 org 返回意外状态 ${ORG_STATUS}（检查 token scopes / Gitea 状态）。" >&2
     exit 1

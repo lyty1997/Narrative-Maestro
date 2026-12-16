@@ -117,9 +117,9 @@ try {
   await writeFile(join(output, "public/nm-runtime-owner.txt"), ownerMarker);
   if (stopping) throw new Error("运行时检查已中止");
   const profile = process.argv[2] ?? "smoke";
-  const chapters = profile === "chapters";
-  // 只有受管章节检查需要登录。每轮生成独立作者，凭据只传给 API 和检查进程。
-  const actor = chapters
+  const browser = profile === "chapters" || profile === "m1";
+  // 只有受管浏览器检查需要登录。每轮生成独立作者，凭据只传给 API 和检查进程。
+  const actor = browser
     ? {
         AUTH_DEV_CREDENTIALS_ENABLED: "true",
         DEV_AUTH_EMAIL: `chapters-${match[1]}@example.test`,
@@ -179,8 +179,8 @@ try {
   if (stopping || failed) throw new Error("运行时探测已取消");
   const check = spawn(
     process.execPath,
-    chapters
-      ? ["--experimental-transform-types", join(root, "scripts/e2e/chapters.ts")]
+    browser
+      ? ["--experimental-transform-types", join(root, "scripts/e2e/chapters.ts"), profile]
       : [join(root, "scripts/runtime-check.mjs"), "--profile", profile],
     { cwd: root, env: { ...env, ...actor, NM_RUNTIME_WEB_URL: web }, shell: false, stdio: "inherit" }
   );

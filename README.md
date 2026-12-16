@@ -86,6 +86,17 @@ Narrative Maestro 是一个面向长篇作品的 AI 辅助创作项目。它希�
 
    网页和开发 API 默认都只监听 `127.0.0.1`。打开 <http://127.0.0.1:3000>，使用 `.env` 里的开发邮箱和密码登录。默认 API 端口为 `3002`；如更改 API 端口，还需相应配置 `WEB_API_PROXY_TARGET`。按 `Ctrl+C` 停止网页和 API；Docker 数据服务和数据卷会保留。
 
+### Gitea 初始化与开发环境重置
+
+`pnpm dev:services` 会调用 `pnpm gitea:init`。首次运行时，脚本使用 `.env` 中的 `GITEA_ADMIN_USER`、`GITEA_ADMIN_EMAIL` 和 `GITEA_ADMIN_PASSWORD` 创建本地管理员。应用使用名为 `nm-api` 的访问令牌建立私有组织和项目仓库。令牌只需 `write:organization` 和 `write:repository` 两项权限。脚本将它写入仅当前用户可读写的 `.env`，重复启动会沿用已有值。网页作者请使用 `DEV_AUTH_*` 登录。
+
+- 启动失败时先核对 `GITEA_BASE_URL` 和 `GITEA_ORG`。创建返回 422 时，脚本会回查同名私有组织，查不到就停止。先排查名称、可见性与权限。
+- 若令牌丢失或被拒，且需要保留数据，请先核对实例、备份并停写。使用本地管理员登录 Gitea，在「设置 → 应用」确认旧 `nm-api` 没有其他使用者后撤销它。将 `.env` 中这一行改成 `GITEA_ADMIN_TOKEN=`，再运行 `pnpm gitea:init`。成功后重新加载配置启动应用。不要在终端打印令牌。
+
+**只在确定整套开发数据均可丢弃时才重置。** `pnpm dev:reset` 会停止当前开发服务，并删除该 Compose 项目的数据卷，包括数据库、Gitea 仓库和配置。它会保留本地 `.env`。换目录不能隔离默认开发服务。`pnpm db:rollback` 也会撤销全部已应用迁移，仅用于空库往返验证。
+
+重置前停止所有使用这套服务的进程，确认备份和 Docker 目标。可用 `docker compose --env-file .env -f deploy/docker-compose.dev.yml ps -a` 核对容器。确需清空时执行 `pnpm dev:reset`。确认本地 Gitea 卷已删除后，将原 `.env` 的令牌值置空，保留其余配置，重新执行上面的第 3、4 步。旧令牌无法用于重建后的实例。
+
 ## 技术与目录
 
 项目使用 TypeScript 和 pnpm workspace，主要组件如下：
@@ -116,11 +127,26 @@ pnpm check:docs
 
 `pnpm verify` 会依次执行文档、文件内容、格式、类型、lint 和默认测试检查。默认测试不包含真实 PostgreSQL 和 Valkey 专项测试；本地可分别运行 `pnpm test:db`、`pnpm test:valkey`、`pnpm test:migrations` 和 `pnpm test:runtime`。数据库和运行时测试在原有本机服务内创建并回收专属测试资源，不使用原有业务库或共享角色；测试账号需要创建数据库和角色的权限。本机测试会映射迁移副本中的角色名，原始迁移的验证仍由 CI 配置负责。边界和异常清理见[本机统一服务与测试数据边界](docs/cross-cutting/deployment-and-operations.md#本机统一服务与测试数据边界)。
 
-### 单章浏览器验收
+### M1 核心模块覆盖率
 
-本机服务就绪后运行 `pnpm test:e2e:chapters`。需要上面的测试权限、可用的 Gitea 测试管理员、Valkey 和 Chrome。默认使用本机 Chrome，可用 `CHAPTERS_E2E_CHROME` 指定兼容的可执行文件。检查程序自行启动临时 Web 和 API，使用本轮独立的开发账号与模拟模型。它通过 API 准备项目、章节和规则，随后从真实章节列表进入工作台。
+在仓库根目录运行下列命令。前两项不需要开发服务，第三项需要上述数据库权限和本机测试依赖。每次分别保存 V8 摘要，在终端列出目录和各模块的行、分支覆盖数。未执行的业务源码也计入分母。
 
-在 1440px 和 390px 下分别运行首次生成与通过、小改后原文重送、双页交接并通过正式版保留工作稿。脚本同时核对请求、PostgreSQL 记录和 Gitea 提交。终端打印本轮临时目录，每个场景保留截图与计数 JSON，测试数据随监督进程回收。此项须单独运行，`pnpm verify` 和 `pnpm test:runtime` 不包含它。
+```bash
+pnpm coverage:m1
+pnpm coverage:m1 default
+pnpm coverage:m1 db
+```
+
+依次测量核心单测、默认测试、真实 PostgreSQL 集成测试。命令成功表示测试和报表校验完成。单测是否达到要求须逐个模块核对，见[覆盖率核查](docs/archive/m1-coverage.md)。
+
+### 浏览器验收
+
+本机服务就绪后，需要上面的测试权限、可用的 Gitea 测试管理员、Valkey 和 Chrome。默认使用本机 Chrome，可用 `CHAPTERS_E2E_CHROME` 指定兼容的可执行文件。检查程序自行启动临时 Web 和 API，使用本轮独立的开发账号与模拟模型。
+
+- `pnpm test:e2e:m1` 从网页登录开始。通过控件建书、与 Director 对话、选择进入大纲阶段，创建并修改大纲与规则，按最新安排建章、生成、查看文字审核、明确通过并刷新。脚本核对项目仅推进一次、设置入口隐藏且直达返回 404。CI 在开发服务任务中执行此项。
+- `pnpm test:e2e:chapters` 通过 API 准备项目、章节和规则，随后从真实章节列表进入工作台。分别验证首次生成与通过、小改后原文重送、双页交接并通过正式版保留工作稿。
+
+两项都在 1440px 和 390px 下核对页面请求、生成事件流、PostgreSQL 记录和 Gitea 提交。终端打印本轮临时目录，每个场景保留截图与计数 JSON，测试数据随监督进程回收。`pnpm verify` 和 `pnpm test:runtime` 不包含这两项。排查时先看最后一条步骤日志，核对 HTTP 状态、SSE 终帧、自动审核任务和报告，再对照页面及请求记录。
 
 ## 文档与反馈
 

@@ -182,6 +182,15 @@ jobs:
       - name: Wait for dev services
         run: pnpm dev:wait
 
+      - name: Verify repeated Gitea bootstrap and reject an empty database
+        run: |
+          pnpm gitea:init
+          if result=$(pnpm db:check 2>&1); then
+            echo "空库不应通过检查" >&2
+            exit 1
+          fi
+          echo "$result" | grep -F '缺少 age 或 citext 扩展'
+
       - name: Verify migration up
         run: |
           pnpm db:migrate
@@ -191,6 +200,12 @@ jobs:
       - name: Verify migration rollback and re-apply
         run: |
           pnpm db:rollback
+          # 当前 down 保留扩展，缺表的库也不能通过。
+          if result=$(pnpm db:check 2>&1); then
+            echo "回退后的库不应通过检查" >&2
+            exit 1
+          fi
+          echo "$result" | grep -F '缺少用量或配额表'
           pnpm db:migrate
           pnpm db:roles
           pnpm db:check
@@ -241,6 +256,11 @@ jobs:
       # 后 server.ts 依赖真 DB），quality job 无 PG 故起不来；这里 PG 已起 + migrate + db:roles，server 能正常 boot。
       - name: Run runtime smoke check
         run: pnpm test:runtime
+
+      - name: Run M1 browser journey with mock models
+        run: |
+          google-chrome --version
+          pnpm test:e2e:m1
 
       - name: Stop local dev services
         if: always()
