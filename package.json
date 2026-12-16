@@ -34,7 +34,7 @@
     "typecheck": "tsc --noEmit",
     "format": "prettier --write \"**/*.{ts,tsx,js,mjs,cjs,json,yml,yaml,css}\"",
     "format:check": "prettier --check \"**/*.{ts,tsx,js,mjs,cjs,json,yml,yaml,css}\"",
-    "lint": "eslint .",
+    "lint": "eslint apps packages && eslint . --ignore-pattern \"apps/**\" --ignore-pattern \"packages/**\"",
     "check:docs": "node scripts/check-doc-links.mjs",
     "archify:doctor": "node .claude/skills/archify/bin/archify.mjs doctor",
     "check:diagrams": "node scripts/quality/check-diagrams.mjs",
