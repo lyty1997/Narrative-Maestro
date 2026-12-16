@@ -4,7 +4,8 @@
  * 文件摘要：将单次配对与原登录绑定，集中处理授权、状态、撤回和租户内再次裁决。
  */
 
-import { createUuidV7 } from "@narrative-maestro/shared";
+import { isDeepStrictEqual } from "node:util";
+import { createUuidV7, type CliContext } from "@narrative-maestro/shared";
 import type { TenantContext, CommandContext, PageQuery, Page } from "../context.ts";
 import type {
   IdempotentOutcome,
@@ -15,7 +16,8 @@ import type {
 } from "../db/transaction.ts";
 import { DomainError } from "../errors.ts";
 import type { CliGrantInput, CliGrantRecord } from "../repositories/cli-repository.ts";
-import { lockCliBasis } from "./cli-basis.ts";
+import { lockCliBasis, readCliOriginals, requireCliBasis } from "./cli-basis.ts";
+import type { GitContentStore } from "./git-content-store.ts";
 import { computeRequestHash } from "./request-hash.ts";
 
 export interface CliService {
@@ -33,6 +35,7 @@ export interface CliService {
     opts: CommandContext
   ): Promise<IdempotentOutcome<CliGrantRecord>>;
   status(pairCode: string): Promise<CliGrantRecord>;
+  context(pairCode: string): Promise<CliContext>;
 }
 
 export interface CliServiceDeps {
@@ -40,6 +43,7 @@ export interface CliServiceDeps {
   readonly withSystemTransaction: WithSystemTransaction;
   readonly withIdempotentUnitOfWork: WithIdempotentUnitOfWork;
   readonly toGrantSnapshot: (grant: CliGrantRecord) => unknown;
+  readonly gitContentStore: Pick<GitContentStore, "getFile">;
 }
 async function checkProject(tx: TenantDb, projectId: string): Promise<void> {
   if (!(await tx.projects.lockActiveProjectById(projectId, "share")))
@@ -65,6 +69,15 @@ export async function requireCliGrant(
   return grant;
 }
 
+export async function cliActor(
+  deps: Pick<CliServiceDeps, "withSystemTransaction">,
+  pairCode: string
+): Promise<TenantContext> {
+  const actor = await deps.withSystemTransaction((tx) => tx.cliIdentity.resolve(pairCode));
+  if (!actor) throw new DomainError("cli.grant_invalid");
+  return actor;
+}
+
 export function createCliService(deps: CliServiceDeps): CliService {
   return {
     async create(ctx, sessionDigest, input, opts) {
@@ -81,7 +94,7 @@ export function createCliService(deps: CliServiceDeps): CliService {
         },
         async (tx) => {
           await checkProject(tx, grant.projectId);
-          const target = await lockCliBasis(tx, grant);
+          const { target } = await lockCliBasis(tx, grant);
           const id = createUuidV7();
           await tx.cli.insert({ ...grant, id, sessionDigest, basisId: createUuidV7(), target });
           const created = await readGrant(tx, grant.projectId, id);
@@ -115,9 +128,34 @@ export function createCliService(deps: CliServiceDeps): CliService {
       );
     },
     async status(pairCode) {
-      const actor = await deps.withSystemTransaction((tx) => tx.cliIdentity.resolve(pairCode));
-      if (!actor) throw new DomainError("cli.grant_invalid");
+      const actor = await cliActor(deps, pairCode);
       return deps.withTenantTransaction(actor, (tx) => requireCliGrant(tx, pairCode));
+    },
+    async context(pairCode) {
+      const actor = await cliActor(deps, pairCode);
+      const snapshot = () =>
+        deps.withTenantTransaction(actor, async (tx) => {
+          const grant = await requireCliGrant(tx, pairCode);
+          const project = await tx.projects.findProjectById(grant.projectId);
+          if (project?.deletedAt !== null) throw new DomainError("cli.grant_invalid");
+          const { sources } = await requireCliBasis(tx, grant);
+          return { repo: project.gitRepoPath, basis_id: grant.basisId, question: grant.question, sources };
+        });
+      // 读文件不能占着撤权与改稿需要的行锁。真正交付前再次核对原登录和同一批原件。
+      const original = await snapshot();
+      const materials = await readCliOriginals(
+        deps.gitContentStore,
+        original.repo,
+        original.sources,
+        async (lastFile) => {
+          if (lastFile) {
+            if (!isDeepStrictEqual(original, await snapshot())) throw new DomainError("cli.basis_changed");
+          } else {
+            await deps.withTenantTransaction(actor, (tx) => requireCliGrant(tx, pairCode));
+          }
+        }
+      );
+      return { question: original.question, basis_id: original.basis_id, materials };
     }
   };
 }

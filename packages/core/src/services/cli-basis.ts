@@ -4,16 +4,47 @@
  * 文件摘要：在租户事务中锁定被选原件，分开核对章节版本、文件引用与工作稿版本。
  */
 
+import { isDeepStrictEqual } from "node:util";
+import {
+  CLI_TEXT_LIMIT,
+  cliOriginalSize,
+  type CliOriginal,
+  type CliMaterial
+} from "@narrative-maestro/shared";
 import type { TenantDb } from "../db/transaction.ts";
-import type { ChapterRecord } from "../domain/records.ts";
+import type { ChapterRecord, RuleRecord } from "../domain/records.ts";
 import { DomainError } from "../errors.ts";
-import type { CliGrantInput, CliTarget } from "../repositories/cli-repository.ts";
+import type { CliGrantInput, CliGrantRecord, CliTarget } from "../repositories/cli-repository.ts";
+import { buildChapterFilePath, callGitea } from "./chapter-service-support.ts";
+import type { GitContentStore } from "./git-content-store.ts";
 
 function changed(): never {
   throw new DomainError("cli.basis_changed");
 }
 
-export async function lockCliBasis(tx: TenantDb, input: CliGrantInput): Promise<CliTarget | null> {
+type Source =
+  | Exclude<CliOriginal, { kind: "chapter" }>
+  | (CliMaterial & { kind: "chapter"; gitRef: string; chapterNumber: number });
+interface CliBasis {
+  readonly target: CliTarget | null;
+  readonly sources: readonly Source[];
+}
+
+// 只选可读的原文字段。禁止透传 metadata、任意 JSON、意图 ID 和内部提示。
+function plan(m: CliMaterial, row: RuleRecord): Source {
+  const result: Extract<CliOriginal, { kind: "rule" }> = { ...m, kind: "rule", text: row.detailedOutline };
+  for (const key of ["author_note", "perspective", "pov", "tone"] as const) {
+    const value = row.writingConstraints[key];
+    if (typeof value === "string") result[key] = value;
+  }
+  for (const key of ["ending", "ending_hook"] as const) {
+    const value = row.hookDesign[key];
+    if (typeof value === "string") result[key] = value;
+  }
+  return result;
+}
+
+export async function lockCliBasis(tx: TenantDb, input: CliGrantInput): Promise<CliBasis> {
   // 以固定顺序锁定各章，避免把作者勾选的先后顺序变成数据库的加锁顺序。
   const ids = new Set(
     input.materials.filter((m) => m.kind === "draft" || m.kind === "chapter").map((m) => m.id)
@@ -26,7 +57,10 @@ export async function lockCliBasis(tx: TenantDb, input: CliGrantInput): Promise<
       throw new DomainError("cli.resource_not_found");
     chapters.set(id, chapter);
   }
-  for (const m of [...input.materials].sort((a, b) => a.id.localeCompare(b.id))) {
+  const sources = new Map<CliMaterial, Source>();
+  for (const m of [...input.materials].sort(
+    (a, b) => a.id.localeCompare(b.id) || a.kind.localeCompare(b.kind)
+  )) {
     if (m.kind === "outline" || m.kind === "rule") {
       const row =
         m.kind === "outline"
@@ -35,21 +69,71 @@ export async function lockCliBasis(tx: TenantDb, input: CliGrantInput): Promise<
       if (row?.projectId !== input.projectId || row.deletedAt !== null)
         throw new DomainError("cli.resource_not_found");
       if (row.revision !== m.revision) changed();
+      sources.set(
+        m,
+        "body" in row ? { ...m, kind: "outline", title: row.title, text: row.body } : plan(m, row)
+      );
       continue;
     }
     const chapter = chapters.get(m.id);
     if (!chapter) changed();
     if (m.kind === "draft") {
       if (chapter.draftRevision !== m.revision || chapter.draftContentTemp === null) changed();
-    } else if (chapter.revision !== m.revision || chapter.gitRef === null) changed();
+      sources.set(m, { ...m, kind: "draft", text: chapter.draftContentTemp });
+    } else {
+      if (chapter.revision !== m.revision || chapter.gitRef === null) changed();
+      sources.set(m, { ...m, kind: "chapter", chapterNumber: chapter.chapterNumber, gitRef: chapter.gitRef });
+    }
   }
-  if (input.chapterId === null) return null;
+  const ordered = input.materials.map((m) => sources.get(m) ?? changed());
+  if (input.chapterId === null) return { target: null, sources: ordered };
   const target = chapters.get(input.chapterId);
   if (!target) changed();
   return {
-    revision: target.revision,
-    gitRef: target.gitRef,
-    draftRevision: target.draftRevision,
-    hasDraft: target.draftContentTemp !== null
+    sources: ordered,
+    target: {
+      revision: target.revision,
+      gitRef: target.gitRef,
+      draftRevision: target.draftRevision,
+      hasDraft: target.draftContentTemp !== null
+    }
   };
+}
+
+export async function requireCliBasis(tx: TenantDb, grant: CliGrantRecord): Promise<CliBasis> {
+  const basis = await lockCliBasis(tx, grant);
+  if (!isDeepStrictEqual(basis.target, grant.target)) changed();
+  // 选中的行可能经历锁等待，此时先前的时钟和登录检查已不能代签。
+  const current = await tx.cli.findById(grant.projectId, grant.id);
+  if (current?.state !== "active") throw new DomainError("cli.grant_invalid");
+  return basis;
+}
+
+export async function readCliOriginals(
+  store: Pick<GitContentStore, "getFile">,
+  repo: string,
+  sources: readonly Source[],
+  recheck: (lastFile: boolean) => Promise<void>
+): Promise<CliOriginal[]> {
+  const originals: CliOriginal[] = [];
+  let files = sources.filter((m) => m.kind === "chapter").length;
+  let remaining = CLI_TEXT_LIMIT;
+  for (const source of sources) {
+    let original: CliOriginal;
+    if (source.kind === "chapter") {
+      const { chapterNumber, gitRef, ...identity } = source;
+      // 先重新验权，再处理文件内容或失败。撤回后连文件是否存在也不能披露。
+      files--;
+      const file = await callGitea("cli context getFile", () =>
+        store.getFile(repo, buildChapterFilePath(chapterNumber), gitRef)
+      ).finally(() => recheck(files === 0));
+      if (!file) throw new DomainError("cli.resource_not_found");
+      if (file.lastCommitSha !== gitRef) changed();
+      original = { ...identity, text: file.content };
+    } else original = source;
+    remaining -= cliOriginalSize(original);
+    if (remaining < 0) throw new DomainError("request.body_too_large");
+    originals.push(original);
+  }
+  return originals;
 }

@@ -9,6 +9,8 @@ import { z } from "zod";
 import {
   CliStatusSchema,
   type CliStatus,
+  CliContextSchema,
+  type CliContext,
   ERROR_HTTP_STATUS,
   ErrorCodeSchema,
   UuidSchema,
@@ -26,17 +28,27 @@ export interface FailureResult {
   readonly error_code: ErrorCode;
 }
 
-export async function status(connection: CliConnection): Promise<CliStatus | FailureResult> {
+export function status(connection: CliConnection): Promise<CliStatus | FailureResult> {
+  return exchange(connection, "status", CliStatusSchema);
+}
+export function context(connection: CliConnection): Promise<CliContext | FailureResult> {
+  return exchange(connection, "context", CliContextSchema);
+}
+async function exchange<T>(
+  connection: CliConnection,
+  path: "status" | "context",
+  schema: z.ZodType<T>
+): Promise<T | FailureResult> {
   const { port, secret, signal } = connection;
   const timeout = AbortSignal.timeout(15000);
   // 每条命令只打开一次指定的 IPv4 直连。禁用全局代理连接池，不跟随 Location。
-  const result = await new Promise<CliStatus | FailureResult>((resolve, reject) => {
+  const result = await new Promise<T | FailureResult>((resolve, reject) => {
     const req = request(
       {
         host: "127.0.0.1",
         port,
         agent: false,
-        path: "/api/cli/v1/status",
+        path: "/api/cli/v1/" + path,
         signal: AbortSignal.any([signal, timeout]),
         headers: {
           Host: `127.0.0.1:${port}`,
@@ -48,16 +60,18 @@ export async function status(connection: CliConnection): Promise<CliStatus | Fai
         let size = 0;
         res.on("error", reject);
         if (
-          (res.statusCode !== 401 && res.statusCode !== 200) ||
+          !res.statusCode ||
+          (res.statusCode !== 200 && res.statusCode < 400) ||
           res.headers["content-type"]?.split(";")[0] !== "application/json"
         ) {
           res.destroy();
           reject(new Error("本机接口返回异常"));
           return;
         }
+        const limit = path === "context" && res.statusCode === 200 ? 4 * 1024 * 1024 : 32768;
         res.on("data", (chunk: Buffer) => {
           size += chunk.length;
-          if (size > 32768) {
+          if (size > limit) {
             res.destroy(new Error("响应过大"));
             return;
           }
@@ -65,11 +79,13 @@ export async function status(connection: CliConnection): Promise<CliStatus | Fai
         });
         res.on("end", () => {
           try {
-            const body: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+            const body: unknown = JSON.parse(
+              new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks))
+            );
             if (res.statusCode === 200) {
               const response = z
                 .strictObject({
-                  data: CliStatusSchema,
+                  data: schema,
                   meta: z.strictObject({ request_id: UuidSchema, trace_id: UuidSchema })
                 })
                 .parse(body);

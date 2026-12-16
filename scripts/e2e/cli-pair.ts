@@ -12,11 +12,13 @@ import { chromium, type Page, type BrowserContext, type Locator } from "playwrig
 import { z } from "zod";
 import {
   CliStatusSchema,
+  CliContextSchema,
   createUuidV7,
   ProjectResourceSchema,
   type OperationType
 } from "@narrative-maestro/shared";
-import { chapterEnvironment, prepareChapter, button } from "./chapter-fixture.ts";
+import { chapterEnvironment, prepareChapter, button, observe } from "./chapter-fixture.ts";
+import { generate } from "./chapter-actions.ts";
 import { withTerminal, type Terminal } from "./cli-terminal.ts";
 
 const env = chapterEnvironment(process.env);
@@ -31,7 +33,9 @@ const peerApi = z
 const artifacts = await mkdtemp(join(tmpdir(), "nm-cli-pair-"));
 console.log("本机协作截图", artifacts);
 async function denied(terminal: Terminal): Promise<void> {
-  z.strictObject({ error_code: z.literal("cli.grant_invalid") }).parse(await terminal.send({ op: "status" }));
+  for (const op of ["status", "context"]) {
+    z.strictObject({ error_code: z.literal("cli.grant_invalid") }).parse(await terminal.send({ op }));
+  }
 }
 async function open(page: Page): Promise<Locator> {
   await button(page, "外部助手").click();
@@ -165,6 +169,11 @@ async function check(context: BrowserContext, peer: BrowserContext, width: numbe
       assert.equal(status.chapter_id, null);
       assert.deepEqual(status.materials, []);
       assert.deepEqual(status.allow, ["discussion"]);
+      assert.deepEqual(CliContextSchema.parse(await second.send({ op: "context" })), {
+        question: "请帮我看看这个故事的开场。",
+        basis_id: status.basis_id,
+        materials: []
+      });
       await denied(first);
       assert.equal(writes, 1);
       await button(page, "收回授权").click();
@@ -207,6 +216,17 @@ async function check(context: BrowserContext, peer: BrowserContext, width: numbe
       assert.deepEqual(read.materials, [
         { kind: "rule", id: fixture.rule.id, revision: fixture.rule.revision }
       ]);
+      const contextResult = CliContextSchema.parse(await first.send({ op: "context" }));
+      assert.equal(contextResult.basis_id, read.basis_id);
+      assert.equal(contextResult.question, "请帮我看看这个故事的开场。");
+      assert.deepEqual(contextResult.materials, [
+        {
+          ...read.materials[0],
+          text: fixture.rule.detailed_outline,
+          perspective: "third_person",
+          ending: "新的钟声响起"
+        }
+      ]);
       assert.ok(Date.parse(read.expires_at) - Date.parse(read.created_at) <= 3600000);
       assert.equal(writes, 3);
       await page.reload();
@@ -236,6 +256,11 @@ async function check(context: BrowserContext, peer: BrowserContext, width: numbe
       assert.equal(writes, 4);
     })
   );
+  // 先用隔离的模拟写作流程产生正式版本，再独立通过网页选取。读出的版本和字节必须与作者看到的一致。
+  const traffic = observe(context, fixture.url);
+  await page.getByRole("link", { name: /秋雨入城/u }).click();
+  const saved = await generate(page, fixture, traffic);
+  await page.goto("/projects/" + project + "/chapters");
   // 独立组合验证。一个工具已经获准，另一个停在确认页。跨标签退出必须同时切断两条路径。
   await withTerminal(api, async (active) => {
     const original = await open(page);
@@ -243,7 +268,7 @@ async function check(context: BrowserContext, peer: BrowserContext, width: numbe
     await emptyQuestion(original, active.code);
     await original.getByLabel("目标章节").selectOption(fixture.chapter.id);
     await original.locator("summary").click();
-    await original.getByRole("checkbox", { name: /第1章安排/u }).check();
+    await original.getByRole("checkbox", { name: /秋雨入城 · 正式版/u }).check();
     await original.getByRole("checkbox", { name: "整章候选稿" }).check();
     await button(page, "核对授权").click();
     await button(page, "确认授权").click();
@@ -252,9 +277,11 @@ async function check(context: BrowserContext, peer: BrowserContext, width: numbe
     assert.equal(live.project_id, project);
     assert.equal(live.chapter_id, fixture.chapter.id);
     assert.deepEqual(live.allow, ["draft"]);
-    assert.deepEqual(live.materials, [
-      { kind: "rule", id: fixture.rule.id, revision: fixture.rule.revision }
-    ]);
+    const current = CliContextSchema.parse(await active.send({ op: "context" }));
+    assert.equal(current.basis_id, live.basis_id);
+    assert.equal(current.materials.length, 1);
+    assert.ok(current.materials[0]?.text === saved.content_markdown && saved.content_markdown);
+    assert.deepEqual(live.materials, [{ kind: "chapter", id: saved.id, revision: saved.revision }]);
     assert.equal((await request.get("/api/cli/v1/status", { maxRedirects: 0 })).status(), 404);
     await button(page, "关闭").click();
     await withTerminal(api, async (pending) => {

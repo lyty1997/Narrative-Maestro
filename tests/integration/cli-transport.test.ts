@@ -13,6 +13,7 @@ import { Readable } from "node:stream";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DomainError } from "@narrative-maestro/core";
+import { createUuidV7 } from "@narrative-maestro/shared";
 import { rootLogger } from "../../apps/api/src/lib/logger.ts";
 import { createApp, type AppDeps } from "../../apps/api/src/app.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
@@ -46,6 +47,7 @@ afterEach(async () => {
 });
 const cliService: NonNullable<AppDeps["cliService"]> = {
   status: () => Promise.reject(new DomainError("cli.grant_invalid")),
+  context: () => Promise.reject(new DomainError("cli.grant_invalid")),
   create: () => Promise.reject(new Error("unexpected create")),
   list: () => Promise.reject(new Error("unexpected list")),
   revoke: () => Promise.reject(new Error("unexpected revoke"))
@@ -99,8 +101,8 @@ async function cli(
   });
   let out = "",
     err = "";
-  child.stdout.on("data", (chunk: Buffer) => {
-    out += chunk.toString();
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+    out += chunk;
   });
   child.stderr.on("data", (chunk: Buffer) => {
     err += chunk.toString();
@@ -119,6 +121,53 @@ async function cli(
 }
 
 describe("#410 本机协作", () => {
+  it("#405 只有 context 会读正文，机器可逐字回读，中文终端不执行作品中的控制字符", async () => {
+    const suffix = "\r\nexit\n\u001b[2J\u202e  ";
+    const text = "🪁".repeat(500_000 - Array.from(suffix).length - "third_person".length) + suffix;
+    const data = {
+      question: "请查新线索",
+      basis_id: createUuidV7(),
+      materials: [
+        { kind: "draft", id: createUuidV7(), revision: 2, text },
+        { kind: "rule", id: createUuidV7(), revision: 1, text: "", perspective: "third_person" }
+      ]
+    };
+    const paths: (string | undefined)[] = [];
+    const origin = await start(
+      createServer((req, res) => {
+        paths.push(req.url);
+        const changed = paths.length === 1;
+        res.writeHead(changed ? 409 : 200, { "Content-Type": "application/json" });
+        const meta = { request_id: createUuidV7(), trace_id: createUuidV7() };
+        res.end(
+          JSON.stringify(
+            changed
+              ? { ...meta, error_code: "cli.basis_changed", params: { text: "不应出现在报错里" } }
+              : { data, meta }
+          )
+        );
+      })
+    );
+    const tool = await cli(
+      origin,
+      '{"op":"context","id":"extra"}\n{"op":"context"}\n{"op":"context"}\n{"op":"exit"}\n'
+    );
+    expect(tool.code).toBe(0);
+    expect(tool.err).toBe("");
+    const rows = tool.out.trimEnd().split("\n");
+    expect(rows).toHaveLength(5);
+    expect(rows[1]).toBe('{"error_code":"request.validation_failed"}');
+    expect(rows[2]).toBe('{"error_code":"cli.basis_changed"}');
+    expect(rows[3] === JSON.stringify(data)).toBe(true);
+    const human = await cli(origin, "context\nexit\n", {}, false);
+    expect(human.code).toBe(0);
+    expect(human.out.includes("查新线索")).toBe(true);
+    expect(human.out.includes("第三人称") && !human.out.includes("third_person")).toBe(true);
+    expect(
+      human.out.includes("\u001b") || human.out.includes("\u202e") || human.out.includes("basis_id")
+    ).toBe(false);
+    expect(paths).toEqual(Array<string>(3).fill("/api/cli/v1/context"));
+  }, 30000);
   it("未知命令路径不进入诊断，缺失套接字元数据也不信任自报 Host", async () => {
     const app = createApp({
       config: loadAppConfig({ NODE_ENV: "test", LOCAL_CLI_ENABLED: "true" }),

@@ -75,5 +75,10 @@ export function createCliRoutes(service: CliService): Hono<AppEnv> {
     if (new URL(c.req.url).search) throw new AppError("request.validation_failed");
     return ok(c, grantResource(await service.status(pairCode)));
   });
+  routes.get("/context", async (c) => {
+    const pairCode = digest(c.req.header("Authorization"));
+    if (new URL(c.req.url).search) throw new AppError("request.validation_failed");
+    return ok(c, await service.context(pairCode));
+  });
   return routes;
 }

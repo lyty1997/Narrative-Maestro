@@ -5,14 +5,23 @@
  */
 
 import { z } from "zod";
-import { CliAllowSchema, CliGrantStateSchema, CliMaterialsSchema, CliPairCodeSchema } from "../cli.ts";
+import {
+  CliAllowSchema,
+  CliGrantStateSchema,
+  CliMaterialSchema,
+  CliMaterialsSchema,
+  CliPairCodeSchema
+} from "../cli.ts";
 import { IsoDateSchema, UuidSchema } from "./common.ts";
 import { PostgresTextSchema } from "./postgres.ts";
 
+const Question = PostgresTextSchema.refine(
+  (text) => text.trim().length > 0 && Array.from(text).length <= 4000
+);
 export const CliGrantRequestSchema = z
   .strictObject({
     pair_code: CliPairCodeSchema,
-    question: PostgresTextSchema.refine((text) => text.trim().length > 0 && Array.from(text).length <= 4000),
+    question: Question,
     materials: CliMaterialsSchema,
     allow: CliAllowSchema,
     chapter_id: UuidSchema.toLowerCase().optional()
@@ -42,3 +51,48 @@ export type CliGrant = z.infer<typeof CliGrantSchema>;
 export const CliStatusSchema = CliGrantSchema.extend({ state: z.literal("active") });
 export type CliStatus = z.infer<typeof CliStatusSchema>;
 export const CliRevokeRequestSchema = z.strictObject({});
+
+export const CLI_TEXT_LIMIT = 500_000;
+const Source = CliMaterialSchema.extend({ text: PostgresTextSchema });
+const Original = z.discriminatedUnion("kind", [
+  Source.extend({ kind: z.literal("draft") }),
+  Source.extend({ kind: z.literal("chapter") }),
+  Source.extend({ kind: z.literal("outline"), title: PostgresTextSchema }),
+  Source.extend({
+    kind: z.literal("rule"),
+    author_note: PostgresTextSchema.optional(),
+    ending: PostgresTextSchema.optional(),
+    ending_hook: PostgresTextSchema.optional(),
+    perspective: PostgresTextSchema.optional(),
+    pov: PostgresTextSchema.optional(),
+    tone: PostgresTextSchema.optional()
+  })
+]);
+export type CliOriginal = z.infer<typeof Original>;
+
+// 按 Unicode 码点统计实际交付的文字。来源编号、版本与问题均不挤占原文额度。
+export function cliOriginalSize(item: CliOriginal): number {
+  let size = 0;
+  for (const [name, value] of Object.entries(item)) {
+    if (name === "kind" || name === "id" || typeof value !== "string") continue;
+    for (let i = 0; i < value.length; i++) {
+      if ((value.codePointAt(i) ?? 0) > 0xffff) i++;
+      if (++size > CLI_TEXT_LIMIT) return size;
+    }
+  }
+  return size;
+}
+
+export const CliContextSchema = z.strictObject({
+  question: Question,
+  basis_id: UuidSchema,
+  materials: z
+    .array(Original)
+    .max(16)
+    .refine(
+      (items) =>
+        new Set(items.map((m) => m.kind + ":" + m.id)).size === items.length &&
+        items.reduce((n, m) => n + cliOriginalSize(m), 0) <= CLI_TEXT_LIMIT
+    )
+});
+export type CliContext = z.infer<typeof CliContextSchema>;

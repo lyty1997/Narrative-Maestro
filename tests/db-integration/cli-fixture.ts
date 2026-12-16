@@ -19,6 +19,7 @@ import {
   buildTenantDb,
   buildSystemDb,
   loadDbPoolConfigFromEnv,
+  type GitContentStore,
   type TenantContext
 } from "@narrative-maestro/core";
 import { createUuidV7 } from "@narrative-maestro/shared";
@@ -76,13 +77,22 @@ export interface CliFixture {
   close: () => Promise<void>;
 }
 
-export async function openCliFixture(): Promise<CliFixture> {
+export async function openCliFixture(
+  gitContentStore: Pick<GitContentStore, "getFile"> = {
+    getFile: () => Promise.reject(new Error("意外读取章节"))
+  }
+): Promise<CliFixture> {
   const admin = postgres(z.url().parse(process.env["DATABASE_URL"]), { max: 3, onnotice: () => undefined });
   const client = await createDbClient(loadDbPoolConfigFromEnv(process.env));
   const tx = createPgTransactions({ client, buildSystemDb, buildTenantDb });
   const authService = createAuthService({ ...tx, sessionTtlMs: 86400000 });
   const { withIdempotentUnitOfWork } = createIdempotentUnitOfWork(tx);
-  const cliService = createCliService({ ...tx, withIdempotentUnitOfWork, toGrantSnapshot: grantResource });
+  const cliService = createCliService({
+    ...tx,
+    gitContentStore,
+    withIdempotentUnitOfWork,
+    toGrantSnapshot: grantResource
+  });
   const config = loadAppConfig({ NODE_ENV: "test", LOCAL_CLI_ENABLED: "true" });
   const app = createApp({ config, authService, cliService } as AppDeps);
   const server = adapter.createAdaptorServer({ fetch: app.fetch, overrideGlobalObjects: false });

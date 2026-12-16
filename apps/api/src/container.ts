@@ -503,11 +503,16 @@ export async function buildContainer(
       withSystemTransaction: tx.withSystemTransaction,
       sessionTtlMs: config.session.ttlMs
     });
-    const cliService = createCliService({ ...tx, withIdempotentUnitOfWork, toGrantSnapshot: grantResource });
 
     // GiteaClient：一个实例同时实现 GitRepoProvisioner（建仓，项目级）+ GitContentStore（读/提交文件，章节级）。
     // 配置缺 token → loadGiteaConfigFromEnv 抛 ZodError → 启动失败。
     const giteaClient = createGiteaClient(loadGiteaConfigFromEnv(envSource));
+    const cliService = createCliService({
+      ...tx,
+      gitContentStore: giteaClient,
+      withIdempotentUnitOfWork,
+      toGrantSnapshot: grantResource
+    });
 
     const projectService = createProjectService({
       withTenantTransaction: tx.withTenantTransaction,
