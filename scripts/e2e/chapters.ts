@@ -1,7 +1,7 @@
 /**
  * 作者：lyty1997（Vincent-lu）
  * GitHub：https://github.com/lyty1997
- * 文件摘要：从真实章节入口验证首次审核、同文重送与通过正式版时保留工作稿。
+ * 文件摘要：从网页登录或章节列表验证首次审核、同文重送与通过正式版时保留工作稿。
  */
 
 import assert from "node:assert/strict";
@@ -13,6 +13,7 @@ import { chromium, type Browser } from "playwright-core";
 import postgres from "postgres";
 import { createGiteaClient } from "../../packages/core/src/adapters/gitea/client.ts";
 import { chapterEnvironment, observe, prepareChapter, capture } from "./chapter-fixture.ts";
+import { createInWorkspace } from "./m1-workspace.ts";
 import {
   approve,
   checkHistory,
@@ -37,7 +38,7 @@ const sql = postgres(env.database, {
   connect_timeout: 5,
   connection: { statement_timeout: 5000, default_transaction_read_only: true }
 });
-const scenarios = ["first", "resubmit", "retain"] as const;
+const scenarios = process.argv[2] === "m1" ? (["m1"] as const) : (["first", "resubmit", "retain"] as const);
 type Scenario = (typeof scenarios)[number];
 
 async function exercise(browser: Browser, scenario: Scenario, width: number): Promise<void> {
@@ -50,16 +51,27 @@ async function exercise(browser: Browser, scenario: Scenario, width: number): Pr
   });
   context.setDefaultTimeout(30_000);
   try {
-    const fixture = await prepareChapter(context.request, env, `夜行手记 ${scenario} ${width}`);
-    const traffic = observe(context, fixture.url);
+    const marker = await context.request.get("/nm-runtime-owner.txt", { maxRedirects: 0 });
+    assert.equal(marker.status(), 200);
+    assert.equal(await marker.text(), env.marker);
     const page = await context.newPage();
+    const title = `夜行手记 ${scenario} ${width}`;
+    const workspace = scenario === "m1" ? await createInWorkspace(page, env, title, shots, sql) : null;
+    const fixture =
+      workspace === null ? await prepareChapter(context.request, env, title) : workspace.fixture;
+    const traffic = observe(context, fixture.url);
+    if (!workspace) {
+      await page.goto("/projects/" + fixture.chapter.project_id + "/chapters");
+      await page.getByRole("link", { name: /秋雨入城/u }).click();
+    }
+    console.log("Writer 生成与自动审核");
     const first = await generate(page, fixture, traffic);
     const rounds = [first];
     const evidence: Record<string, ChapterEvidence> = {};
     const expected = ["generate"];
     const panel = page.getByRole("region", { name: "章节审核" });
     evidence["generated"] = await verifyChapter(sql, git, fixture, first, rounds);
-    if (scenario === "first") await capture(shots, "report", panel);
+    if (scenario === "first" || scenario === "m1") await capture(shots, "report", panel);
     let current = first;
     if (scenario === "resubmit") {
       current = await publish(page, fixture, traffic, first, "- 钟声惊动了旅人。\n- 雨中有人提灯而来。𠮷\n");
@@ -68,7 +80,7 @@ async function exercise(browser: Browser, scenario: Scenario, width: number): Pr
       evidence["changed"] = await verifyChapter(sql, git, fixture, current, rounds);
       await capture(shots, "stale", panel);
     }
-    if (scenario !== "first") {
+    if (scenario === "resubmit" || scenario === "retain") {
       // 一个场景复用 B，另一个仍在同一 A 上换报告。检查额外的提交和登记不能只比较文本。
       current = await publish(page, fixture, traffic, current);
       rounds.push(current);
@@ -85,6 +97,7 @@ async function exercise(browser: Browser, scenario: Scenario, width: number): Pr
     const draft = await fixture.draft();
     traffic.check(expected);
     const checkRetained = scenario === "retain" ? await checkPreservation(sql, actor, fixture) : null;
+    console.log("作者明确通过与刷新回读");
     await approve(actor, traffic, ready, shots);
     expected.push("review-decisions");
     traffic.check(expected);
@@ -115,8 +128,10 @@ async function exercise(browser: Browser, scenario: Scenario, width: number): Pr
     });
     traffic.check(expected, direction);
     await verifyCommands(sql, fixture.chapter.project_id, traffic.writes);
+    const journey = await workspace?.verify();
     const result = {
       scenario,
+      journey,
       width,
       browser: browser.version(),
       node: process.version,

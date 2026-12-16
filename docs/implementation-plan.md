@@ -453,6 +453,7 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   描述：dev session 登录 → 创建项目 → Director 对话 → 用户显式进入 OUTLINE → 维护 Outline / Rule → 创建并生成章节 → Reviewer textual → APPROVED；LLM 使用 mock provider。Rules / Chapters 模块可用不等于项目状态已进入 `RULES / WRITING`。
   本项只依赖登录与建书、Director 会话与显式阶段推进、大纲与规则维护、建章与生成、文字审核和作者决策的可用入口。
   本地 dev 可预验，M1 由 CI 的 mock e2e 签收。项目只产生一次 `INSPIRATION → OUTLINE` 推进且后续保持权威 OUTLINE，章节链仍可完成。失败时能定位到 API / SSE / Agent / UI 哪层。#355 另验真实网页和模型。
+  入口：[`pnpm test:e2e:m1`](../README.md#浏览器验收)，对应 [#363](https://github.com/lyty1997/Narrative-Maestro/issues/363)。单章对照另跑 `pnpm test:e2e:chapters`。
   风险：真 provider 联调单独手测，M1 e2e 以 mock 稳定性优先。
 
 ### 4.5 M1 验收标准（Definition of Done）
@@ -735,7 +736,7 @@ W5 (审核 + 收尾 UI)
   Track C: C.07 (依赖 B.04+B.05)
 
 W6 (联调 + 冒烟)
-  Track D: D.04 (依赖 M1 全部)
+  Track D: D.04 (依赖登录建书、对话推进、大纲与规则、建章生成、审核与作者决定)
   全员: bug 修复 + DoD 验收
 ```
 

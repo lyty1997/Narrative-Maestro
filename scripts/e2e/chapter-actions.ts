@@ -11,8 +11,12 @@ import {
   ChapterPublishRequestSchema,
   DraftPatchRequestSchema,
   ReviewDecisionCreateRequestSchema,
-  type ChapterResource
+  WRITER_SSE_FRAMING_LIMITS,
+  WriterSseChunkSchema,
+  type ChapterResource,
+  type WriterSseChunk
 } from "@narrative-maestro/shared";
+import { parseSse } from "../../apps/web/src/api/sse.ts";
 import { button, capture, type ChapterFixture, type observe } from "./chapter-fixture.ts";
 
 type Traffic = ReturnType<typeof observe>;
@@ -80,14 +84,42 @@ export async function expectReview(page: Page, fixture: ChapterFixture): Promise
   return row;
 }
 
+// 页面在断流时仍可回读正式版。单看最终页面会漏报流被截断、重排或错配。
+async function writerStream(request: Request, chapterId: string): Promise<string> {
+  const response = await request.response();
+  assert.ok(response?.status() === 200, "API 生成请求未返回 200");
+  assert.match(response.headers()["content-type"] ?? "", /^text\/event-stream\b/iu, "Writer 应使用 SSE");
+  const body = new Response(Uint8Array.from(await response.body())).body;
+  assert.ok(body);
+  const chunks: WriterSseChunk[] = [];
+  for await (const chunk of parseSse(body, WriterSseChunkSchema, { limits: WRITER_SSE_FRAMING_LIMITS })) {
+    assert.equal(chunk.sequence, chunks.length + 1, "SSE 序号不连续");
+    assert.equal(chunk.trace_id, request.headers()["x-trace-id"], "SSE 来自其它请求");
+    assert.notEqual(chunk.type, "error", "Writer Agent 返回流内错误");
+    assert.notEqual(chunks.at(-1)?.type, "done", "SSE 终帧后仍有事件");
+    chunks.push(chunk);
+  }
+  const last = chunks.at(-1);
+  assert.ok(last?.type === "done" && last.payload.completion_status === "succeeded", "SSE 缺少成功终帧");
+  assert.ok(chunks.every((chunk) => chunk.task_id === last.task_id && chunk.request_id === last.request_id));
+  assert.equal(last.payload.chapter_id, chapterId);
+  const usage = chunks.filter((chunk) => chunk.type === "usage");
+  assert.equal(usage.length, 1, "模拟 Writer 应只有一次用量");
+  assert.deepEqual(
+    last.payload.usage_event_ids,
+    usage.map((chunk) => chunk.payload.usage_event_id)
+  );
+  assert.ok(last.payload.git_ref && chunks.some((chunk) => chunk.type === "content"));
+  console.log("Writer SSE 完整，等待 Reviewer 自动审核并核对页面报告");
+  return last.payload.git_ref;
+}
+
 export async function generate(
   page: Page,
   fixture: ChapterFixture,
   traffic: Traffic
 ): Promise<ChapterResource> {
   const { chapter, rule } = fixture;
-  await page.goto("/projects/" + chapter.project_id + "/chapters");
-  await page.getByRole("link", { name: /秋雨入城/u }).click();
   const start = traffic.reads.length;
   const startButton = button(page, "生成章节");
   await startButton.waitFor();
@@ -97,8 +129,16 @@ export async function generate(
   });
   assert.ok(firstScreen, "生成章节应位于首屏，无需滚过章节编号");
   assert.ok(!(await page.locator("main").innerText()).includes(chapter.id));
-  await startButton.click();
+  const [request] = await Promise.all([
+    page.waitForEvent(
+      "requestfinished",
+      (r) => r.method() === "POST" && new URL(r.url()).pathname === fixture.url + "/generate"
+    ),
+    startButton.click()
+  ]);
+  const ref = await writerStream(request, chapter.id);
   const first = await expectReview(page, fixture);
+  assert.equal(first.git_ref, ref, "自动审核所用的正式版必须与 SSE 成功终帧一致");
   traffic.check(["generate"]);
   assert.equal(first.revision, chapter.revision + 4);
   assert.equal(first.draft_revision, chapter.draft_revision);

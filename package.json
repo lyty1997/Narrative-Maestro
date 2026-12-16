@@ -45,6 +45,7 @@
     "test:e2e:outline": "node scripts/e2e/outline.mjs",
     "test:e2e:rules": "node scripts/e2e/rules.mjs",
     "test:e2e:chapters": "exec bash scripts/runtime-dev-check.sh chapters",
+    "test:e2e:m1": "exec bash scripts/runtime-dev-check.sh m1",
     "test:db": "exec bash scripts/test-db.sh",
     "test:valkey": "bash scripts/test-valkey.sh",
     "test:migrations": "exec bash scripts/test-migration-runner.sh",

@@ -257,6 +257,11 @@ jobs:
       - name: Run runtime smoke check
         run: pnpm test:runtime
 
+      - name: Run M1 browser journey with mock models
+        run: |
+          google-chrome --version
+          pnpm test:e2e:m1
+
       - name: Stop local dev services
         if: always()
         run: docker compose --env-file .env -f deploy/docker-compose.dev.yml down -v --remove-orphans
