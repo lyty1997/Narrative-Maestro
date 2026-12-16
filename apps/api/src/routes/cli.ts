@@ -10,11 +10,14 @@ import { Hono } from "hono";
 import type { CliService } from "@narrative-maestro/core";
 import {
   CliPairCodeSchema,
+  CliProjectSearchSchema,
   CliContributionRequestSchema,
   CliOperationIdSchema
 } from "@narrative-maestro/shared";
-import { grantResource, contributionReceipt } from "../lib/wire/cli-mapper.ts";
-import { ok, replayResponse } from "../lib/response.ts";
+import { grantResource, cliProject, contributionReceipt } from "../lib/wire/cli-mapper.ts";
+import { ok, okList, replayResponse } from "../lib/response.ts";
+import { parsePageQuery, toPageMeta } from "../lib/route-helpers.ts";
+import { strictQuery, resourceId } from "./cli-grants.ts";
 import { dynamicJsonBodyLimit } from "../middleware/json-body-limit.ts";
 import { parseJsonBody } from "../lib/parse.ts";
 import { requireCommandContext } from "../lib/idempotency.ts";
@@ -80,7 +83,30 @@ export function createCliRoutes(service: CliService): Hono<AppEnv> {
   routes.get("/status", async (c) => {
     const pairCode = digest(c.req.header("Authorization"));
     if (new URL(c.req.url).search) throw new AppError("request.validation_failed");
-    return ok(c, grantResource(await service.status(pairCode)));
+    const access = await service.status(pairCode);
+    return ok(
+      c,
+      "projectId" in access
+        ? grantResource(access)
+        : { scope: "catalog", expires_at: access.expiresAt.toISOString() }
+    );
+  });
+  routes.get("/projects", async (c) => {
+    const code = digest(c.req.header("Authorization"));
+    strictQuery(c, ["q", "cursor", "limit"]);
+    const q = CliProjectSearchSchema.optional().safeParse(c.req.query("q"));
+    if (!q.success) throw new AppError("request.validation_failed");
+    const { query, cursor } = parsePageQuery(c, { maxLimit: 50 });
+    const page = await service.catalog.search(code, {
+      ...query,
+      ...(q.data !== undefined ? { q: q.data } : {})
+    });
+    return okList(c, page.items.map(cliProject), toPageMeta(page.nextCursor, query.limit, cursor));
+  });
+  routes.get("/projects/:id", async (c) => {
+    const code = digest(c.req.header("Authorization"));
+    strictQuery(c);
+    return ok(c, cliProject(await service.catalog.show(code, resourceId(c.req.param("id")))));
   });
   routes.get("/context", async (c) => {
     const pairCode = digest(c.req.header("Authorization"));
@@ -98,7 +124,7 @@ export function createCliRoutes(service: CliService): Hono<AppEnv> {
     "/contributions",
     async (c, next) => {
       const grant = await service.status(digest(c.req.header("Authorization")));
-      if (grant.allow.length === 0) throw new AppError("cli.scope_denied");
+      if (!("allow" in grant) || grant.allow.length === 0) throw new AppError("cli.scope_denied");
       await next();
     },
     dynamicJsonBodyLimit,

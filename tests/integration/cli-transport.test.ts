@@ -49,6 +49,13 @@ afterEach(async () => {
   }
 });
 const cliService: NonNullable<AppDeps["cliService"]> = {
+  catalog: {
+    authorize: () => Promise.reject(new Error("意外签发书目许可")),
+    revoke: () => Promise.reject(new Error("意外收回书目许可")),
+    list: () => Promise.reject(new Error("意外读取书目许可")),
+    search: () => Promise.reject(new Error("意外检索作品")),
+    show: () => Promise.reject(new Error("意外取书名"))
+  },
   status: () => Promise.reject(new DomainError("cli.grant_invalid")),
   context: () => Promise.reject(new DomainError("cli.grant_invalid")),
   submit: () => Promise.reject(new Error("意外交稿")),
@@ -128,6 +135,51 @@ async function cli(
 }
 
 describe("#410 本机协作", () => {
+  it("#512 中文查书只发送书名和作品号，控制字符与伪造的附加字段不能进入终端", async () => {
+    const first = {
+      project_id: createUuidV7(),
+      title: "雨%_夜\u001b[2J",
+      updated_at: new Date().toISOString()
+    };
+    const seen: string[] = [];
+    const origin = await start(
+      createServer((req, res) => {
+        const url = new URL(req.url ?? "/", "http://127.0.0.1");
+        seen.push(url.pathname + " " + (url.searchParams.get("q") ?? ""));
+        const meta = { request_id: createUuidV7(), trace_id: createUuidV7() };
+        const page = { cursor: null, next_cursor: null, limit: 20, has_more: false };
+        const response = url.pathname.endsWith("/projects")
+          ? { data: [first], page, meta }
+          : { data: seen.length === 3 ? first : { ...first, text: "不应显示的原文" }, meta };
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(response));
+      })
+    );
+    const user = await cli(
+      origin,
+      [
+        "project list",
+        "project search 雨%_",
+        "project show ../context",
+        "project show " + first.project_id,
+        "exit"
+      ].join("\n"),
+      {},
+      false
+    );
+    expect(user.code).toBe(0);
+    expect(user.err).toBe("");
+    expect(user.out).not.toContain("\u001b");
+    expect(user.out.match(/雨%_夜\\u001b/gu)).toHaveLength(3);
+    const path = "/api/cli/v1/projects";
+    expect(seen).toEqual([path + " ", path + " 雨%_", path + "/" + first.project_id + " "]);
+    const fake = await cli(
+      origin,
+      JSON.stringify({ op: "project.show", project_id: first.project_id }) + "\n"
+    );
+    expect(fake.code).toBe(1);
+    expect(fake.out + fake.err).not.toContain("不应显示的原文");
+  });
   it("#414 中文终端依次核对错号、夹带正文、重定向、未知和正确的历史回执", async () => {
     const operation_id = createUuidV7();
     const receipt = {

@@ -26,7 +26,11 @@ import {
 import { createUuidV7 } from "@narrative-maestro/shared";
 import { createApp, type AppDeps } from "../../apps/api/src/app.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
-import { grantResource, contributionReceipt } from "../../apps/api/src/lib/wire/cli-mapper.ts";
+import {
+  grantResource,
+  catalogResource,
+  contributionReceipt
+} from "../../apps/api/src/lib/wire/cli-mapper.ts";
 
 const adapter = createRequire(new URL("../../apps/api/package.json", import.meta.url))(
   "@hono/node-server"
@@ -97,6 +101,7 @@ export async function openCliFixture(
     toReceiptSnapshot: contributionReceipt,
     gitContentStore,
     withIdempotentUnitOfWork,
+    toCatalogSnapshot: catalogResource,
     toGrantSnapshot: grantResource
   });
   const config = loadAppConfig({ NODE_ENV: "test", LOCAL_CLI_ENABLED: "true" });

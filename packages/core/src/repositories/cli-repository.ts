@@ -66,7 +66,40 @@ export interface CliContributionDetailRecord extends CliReceiptRecord {
 export interface CliIdentityReader {
   resolve(pairCode: string): Promise<TenantContext | null>;
 }
+export interface CliCatalogInput {
+  readonly pairCode: string;
+  readonly projectIds: readonly string[];
+}
+export interface CliCatalogInsert extends CliCatalogInput {
+  readonly id: string;
+  readonly sessionDigest: string;
+}
+export interface CliCatalogRecord {
+  readonly id: string;
+  readonly projectIds: readonly string[];
+  readonly state: CliGrantState;
+  readonly createdAt: Date;
+  readonly expiresAt: Date;
+}
+export interface CliBook {
+  readonly id: string;
+  readonly title: string;
+  readonly updatedAt: Date;
+}
+export interface CliSearch extends PageQuery {
+  readonly q?: string;
+}
+export interface CliCatalogRepository {
+  insert(input: CliCatalogInsert): Promise<void>;
+  lockByCode(code: string): Promise<string | null>;
+  get(id: string): Promise<CliCatalogRecord | null>;
+  list(query: PageQuery): Promise<Page<CliCatalogRecord>>;
+  revoke(id: string): Promise<void>;
+  find(ids: readonly string[], id: string): Promise<CliBook | null>;
+  search(grantId: string, ids: readonly string[], query: CliSearch): Promise<Page<CliBook>>;
+}
 export interface CliRepository {
+  readonly catalog: CliCatalogRepository;
   insert(grant: CliGrantInsert): Promise<void>;
   lockByCode(
     pairCode: string,

@@ -72,6 +72,10 @@
 }
 
 .accountAction {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.65rem;
   flex: none;
   padding-bottom: 0.25rem;
 }

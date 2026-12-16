@@ -517,6 +517,18 @@ export const cliGrants = pgTable("cli_grants", {
   revokedAt: timestamp("revoked_at", { withTimezone: true })
 });
 
+export const cliCatalogGrants = pgTable("cli_catalog_grants", {
+  id: uuid("id").primaryKey(),
+  tenantId: uuid("tenant_id").notNull(),
+  userId: uuid("user_id").notNull(),
+  pairCode: text("pair_code").notNull(),
+  sessionDigest: text("session_digest").notNull(),
+  projectIds: uuid("project_ids").array().notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  revokedAt: timestamp("revoked_at", { withTimezone: true })
+});
+
 export const cliContributions = pgTable("cli_contributions", {
   id: uuid("id").primaryKey(),
   tenantId: uuid("tenant_id").notNull(),

@@ -31,14 +31,23 @@ import type {
 import { decodeAndParseCursor, encodeCursor, toPage, PostgresTimestamptzCursorSchema } from "./cursor.ts";
 import { isInsufficientPrivilege } from "./errors.ts";
 
+import {
+  tenantId,
+  userId,
+  sessionFields,
+  pairConflict,
+  grantState,
+  cursorTime,
+  before
+} from "./cli-common.ts";
+import { PgCliCatalogRepository } from "./cli-catalog.ts";
+
 const Target = z.strictObject({
   revision: z.int().positive(),
   gitRef: z.string().nullable(),
   draftRevision: z.int().positive(),
   hasDraft: z.boolean()
 });
-const tenantId = sql<string>`current_setting('app.tenant_id', true)::uuid`;
-const userId = sql<string>`current_setting('app.user_id', true)::uuid`;
 const owner = and(eq(grants.tenantId, tenantId), eq(grants.userId, userId));
 const historyFields = {
   id: contributions.id,
@@ -68,16 +77,6 @@ const HistoryCursor = CreatedCursor.extend({
   chapter: UuidSchema.optional(),
   operation: UuidSchema.optional()
 });
-// JS Date 会丢掉最后三位微秒，不能用它生成数据库分页键。
-function pageTime(table: typeof grants | typeof contributions) {
-  return sql<string>`to_char(${table.createdAt} AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
-}
-function before(table: typeof grants | typeof contributions, cursor: z.infer<typeof CreatedCursor> | null) {
-  return cursor
-    ? sql`(${table.createdAt},${table.id}) < (${cursor.created_at}::timestamptz,${cursor.id}::uuid)`
-    : undefined;
-}
-
 export class PgCliIdentityReader implements CliIdentityReader {
   constructor(private readonly tx: DbTransaction) {}
   async resolve(pairCode: string): Promise<TenantContext | null> {
@@ -109,17 +108,17 @@ function mapGrant(row: { record: typeof grants.$inferSelect; title: string; stat
   };
 }
 export class PgCliRepository implements CliRepository {
-  constructor(private readonly tx: DbTransaction) {}
+  readonly catalog: PgCliCatalogRepository;
+  constructor(private readonly tx: DbTransaction) {
+    this.catalog = new PgCliCatalogRepository(tx);
+  }
   private query() {
     return this.tx
       .select({
         record: grants,
-        time: pageTime(grants),
+        time: cursorTime(grants.createdAt),
         title: projects.title,
-        state: sql<string>`CASE WHEN ${grants.revokedAt} IS NOT NULL THEN 'revoked'
-        WHEN public.cli_session_deadline(${grants.sessionDigest}) IS NULL THEN 'session_ended'
-        WHEN ${grants.expiresAt} <= clock_timestamp() THEN 'expired'
-        ELSE 'active' END`
+        state: grantState(grants)
       })
       .from(grants)
       .innerJoin(
@@ -132,30 +131,24 @@ export class PgCliRepository implements CliRepository {
       );
   }
   async insert(input: CliGrantInsert): Promise<void> {
-    const [session] = await this.tx.execute(
-      sql`SELECT public.cli_session_deadline(${input.sessionDigest}) > clock_timestamp() AS live`
-    );
-    if (session?.["live"] !== true) throw new DomainError("auth.session_expired");
+    const fields = await sessionFields(this.tx, input.sessionDigest);
     const [created] = await this.tx
       .insert(grants)
       .values({
         id: input.id,
-        tenantId,
-        userId,
+        ...fields,
         projectId: input.projectId,
         chapterId: input.chapterId,
         pairCode: input.pairCode,
-        sessionDigest: input.sessionDigest,
         basisId: input.basisId,
         question: input.question,
         materials: input.materials,
         target: input.target,
-        allowed: [...input.allow],
-        createdAt: sql`transaction_timestamp()`,
-        expiresAt: sql`least(public.cli_session_deadline(${input.sessionDigest}), transaction_timestamp()+interval '60 minutes')`
+        allowed: [...input.allow]
       })
       .onConflictDoNothing({ target: grants.pairCode })
-      .returning({ id: grants.id });
+      .returning({ id: grants.id })
+      .catch(pairConflict);
     if (!created) throw new DomainError("cli.pair_used");
   }
   async lockByCode(
@@ -240,7 +233,7 @@ export class PgCliRepository implements CliRepository {
     const rows = await this.tx
       .select({
         record: historyFields,
-        time: pageTime(contributions)
+        time: cursorTime(contributions.createdAt)
       })
       .from(contributions)
       .innerJoin(grants, historyLink)

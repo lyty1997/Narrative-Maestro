@@ -116,7 +116,7 @@ export function buildMenu(
   return { choices, targets };
 }
 // 不在页面间缓存共享材料。翻页时若出现重复身份，拒绝拼接不一致的目录。
-async function pages<T extends { id: string }>(
+export async function pages<T extends { id: string }>(
   read: (input: { cursor?: string }) => Promise<{ items: readonly T[]; next_cursor: string | null }>
 ): Promise<T[]> {
   const all = new Map<string, T>();

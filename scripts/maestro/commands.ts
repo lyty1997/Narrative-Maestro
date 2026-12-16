@@ -9,13 +9,25 @@ import {
   CLI_TEXT_LIMIT,
   CliOperationIdSchema,
   CliKindSchema,
+  CliProjectSearchSchema,
+  UuidSchema,
   createUuidV7
 } from "@narrative-maestro/shared";
 import { z } from "zod";
 import type { FailureResult } from "./transport.ts";
 import { MAX_LINE_BYTES, type InputLine } from "./input.ts";
 
+const paging = {
+  limit: z.int().positive().optional(),
+  cursor: z
+    .string()
+    .regex(/^[A-Za-z0-9_-]{1,2048}$/u)
+    .optional()
+};
 const Command = z.union([
+  z.strictObject({ op: z.literal("project.list"), ...paging }),
+  z.strictObject({ op: z.literal("project.search"), q: CliProjectSearchSchema, ...paging }),
+  z.strictObject({ op: z.literal("project.show"), project_id: UuidSchema.toLowerCase() }),
   z.strictObject({ op: z.enum(["status", "context", "exit"]) }),
   z.strictObject({ op: z.literal("receipt"), operation_id: CliOperationIdSchema }),
   CliContributionRequestSchema.extend({ op: z.literal("submit"), operation_id: CliOperationIdSchema })
@@ -67,6 +79,16 @@ async function humanCommand(
   human: Foreground,
   stream: AsyncIterator<InputLine>
 ): Promise<Command | FailureResult> {
+  if (text.trim() === "project list") return { op: "project.list" };
+  const project = /^project\s+(search|show)\s+(.+)$/u.exec(text.trim());
+  if (project)
+    return (
+      Command.safeParse(
+        project[1] === "search"
+          ? { op: "project.search", q: project[2] }
+          : { op: "project.show", project_id: project[2] }
+      ).data ?? invalid
+    );
   const read = /^receipt\s+(\S+)$/u.exec(text.trim());
   if (read) return Command.safeParse({ op: "receipt", operation_id: read[1] }).data ?? invalid;
   const match = /^submit\s+(\S+)(?:[ \t](.*))?$/su.exec(text);

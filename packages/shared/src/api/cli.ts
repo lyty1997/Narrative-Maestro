@@ -51,6 +51,35 @@ export const CliGrantSchema = z.strictObject({
 export type CliGrant = z.infer<typeof CliGrantSchema>;
 export const CliStatusSchema = CliGrantSchema.extend({ state: z.literal("active") });
 export type CliStatus = z.infer<typeof CliStatusSchema>;
+export const CliCatalogRequestSchema = z.strictObject({
+  pair_code: CliPairCodeSchema,
+  project_ids: z
+    .array(UuidSchema.toLowerCase())
+    .nonempty()
+    .transform((ids) => [...new Set(ids)].sort())
+});
+export type CliCatalogRequest = z.infer<typeof CliCatalogRequestSchema>;
+export const CliCatalogGrantSchema = z.strictObject({
+  grant_id: UuidSchema,
+  project_ids: z.array(UuidSchema).nonempty(),
+  state: CliGrantStateSchema,
+  created_at: IsoDateSchema,
+  expires_at: IsoDateSchema
+});
+export type CliCatalogGrant = z.infer<typeof CliCatalogGrantSchema>;
+// 命令行查状态不能得知未查询的书名、作品总数或作者身份。
+export const CliAccessSchema = z.discriminatedUnion("scope", [
+  CliStatusSchema,
+  z.strictObject({ scope: z.literal("catalog"), expires_at: IsoDateSchema })
+]);
+export type CliAccess = z.infer<typeof CliAccessSchema>;
+export const CliProjectSchema = z.strictObject({
+  project_id: UuidSchema,
+  title: PostgresTextSchema,
+  updated_at: IsoDateSchema
+});
+export type CliProject = z.infer<typeof CliProjectSchema>;
+export const CliProjectSearchSchema = PostgresTextSchema.refine((q) => q.trim().length > 0);
 export const CliRevokeRequestSchema = z.strictObject({});
 
 export const CLI_TEXT_LIMIT = 500_000;

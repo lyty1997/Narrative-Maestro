@@ -9,6 +9,7 @@ import { Hono, type Context } from "hono";
 import { getCookie } from "hono/cookie";
 import {
   CliGrantRequestSchema,
+  CliCatalogRequestSchema,
   CliRevokeRequestSchema,
   CliContributionDetailSchema,
   CliOperationIdSchema,
@@ -20,7 +21,7 @@ import { AppError } from "../lib/app-error.ts";
 import { requireCommandContext } from "../lib/idempotency.ts";
 import { ok, okList, replayResponse } from "../lib/response.ts";
 import { parsePageQuery, toPageMeta } from "../lib/route-helpers.ts";
-import { grantResource, contributionReceipt } from "../lib/wire/cli-mapper.ts";
+import { grantResource, catalogResource, contributionReceipt } from "../lib/wire/cli-mapper.ts";
 import type { AppEnv } from "../types.ts";
 import { parseJsonBody } from "../lib/parse.ts";
 
@@ -32,6 +33,50 @@ export function strictQuery(c: Context<AppEnv>, allowed: readonly string[] = [])
   for (const [key, values] of Object.entries(c.req.queries())) {
     if (!allowed.includes(key) || values.length !== 1) throw new AppError("request.validation_failed");
   }
+}
+
+function issuingSession(c: Context<AppEnv>, config: AppConfig): string {
+  const token = getCookie(c, config.session.cookieName);
+  if (!token) throw new AppError("auth.session_expired");
+  return createHash("sha256").update(token).digest("hex");
+}
+export function createCatalogGrantRoutes(service: CliService, config: AppConfig): Hono<AppEnv> {
+  const routes = new Hono<AppEnv>();
+  routes.get("/", async (c) => {
+    strictQuery(c, ["limit", "cursor"]);
+    const { query, cursor } = parsePageQuery(c);
+    const page = await service.catalog.list(c.get("tenantContext"), query);
+    return okList(c, page.items.map(catalogResource), toPageMeta(page.nextCursor, query.limit, cursor));
+  });
+  routes.post("/", async (c) => {
+    strictQuery(c);
+    const body = await parseJsonBody(c, CliCatalogRequestSchema);
+    const outcome = await service.catalog.authorize(
+      c.get("tenantContext"),
+      issuingSession(c, config),
+      {
+        pairCode: body.pair_code,
+        projectIds: body.project_ids
+      },
+      requireCommandContext(c, "cli.catalog.authorize")
+    );
+    return outcome.replayed
+      ? replayResponse(c, outcome.responseBody, outcome.responseStatus)
+      : ok(c, catalogResource(outcome.result), 201);
+  });
+  routes.post("/:id/revoke", async (c) => {
+    strictQuery(c);
+    await parseJsonBody(c, CliRevokeRequestSchema);
+    const outcome = await service.catalog.revoke(
+      c.get("tenantContext"),
+      resourceId(c.req.param("id")),
+      requireCommandContext(c, "cli.catalog.revoke")
+    );
+    return outcome.replayed
+      ? replayResponse(c, outcome.responseBody, outcome.responseStatus)
+      : ok(c, catalogResource(outcome.result));
+  });
+  return routes;
 }
 
 export function createGrantRoutes(service: CliService, config: AppConfig): Hono<AppEnv> {
@@ -71,9 +116,7 @@ export function createGrantRoutes(service: CliService, config: AppConfig): Hono<
   routes.post("/:projectId/cli-grants", async (c) => {
     strictQuery(c);
     const projectId = resourceId(c.req.param("projectId"));
-    const token = getCookie(c, config.session.cookieName);
-    if (!token) throw new AppError("auth.session_expired");
-    const sessionDigest = createHash("sha256").update(token).digest("hex");
+    const sessionDigest = issuingSession(c, config);
     const body = await parseJsonBody(c, CliGrantRequestSchema);
     const outcome = await service.create(
       c.get("tenantContext"),

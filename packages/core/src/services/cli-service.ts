@@ -17,6 +17,7 @@ import type {
 import { ContentSafetyDomainError, DomainError } from "../errors.ts";
 import type {
   CliGrantInput,
+  CliCatalogRecord,
   CliGrantRecord,
   CliContributionInput,
   CliContributionQuery,
@@ -29,7 +30,11 @@ import { currentCliGrant, lockCliBasis, readCliOriginals, requireCliBasis } from
 import type { GitContentStore } from "./git-content-store.ts";
 import { computeRequestHash } from "./request-hash.ts";
 
+import { requireCliAccess, requireCliGrant, cliActor, type CliAccessRecord } from "./cli-access.ts";
+import { createCatalogService, type CliCatalogService } from "./cli-catalog.ts";
+
 export interface CliService {
+  readonly catalog: CliCatalogService;
   create(
     ctx: TenantContext,
     sessionDigest: string,
@@ -43,7 +48,7 @@ export interface CliService {
     id: string,
     opts: CommandContext
   ): Promise<IdempotentOutcome<CliGrantRecord>>;
-  status(pairCode: string): Promise<CliGrantRecord>;
+  status(pairCode: string): Promise<CliAccessRecord>;
   context(pairCode: string): Promise<CliContext>;
   receipt(pairCode: string, operationId: string): Promise<CliReceiptRecord>;
   contributions(
@@ -64,6 +69,7 @@ export interface CliServiceDeps {
   readonly withTenantTransaction: WithTenantTransaction;
   readonly withSystemTransaction: WithSystemTransaction;
   readonly withIdempotentUnitOfWork: WithIdempotentUnitOfWork;
+  readonly toCatalogSnapshot: (grant: CliCatalogRecord) => unknown;
   readonly toGrantSnapshot: (grant: CliGrantRecord) => unknown;
   readonly gitContentStore: Pick<GitContentStore, "getFile">;
   readonly contentSafetyService: ContentSafetyService;
@@ -79,29 +85,9 @@ async function readGrant(tx: TenantDb, projectId: string, id: string): Promise<C
   return grant;
 }
 
-// SELECT 的投影可能早于锁等待。先固定授权和当前作品，再以数据库实时时钟核对原登录及截止点。
-export async function requireCliGrant(
-  tx: TenantDb,
-  pairCode: string,
-  mode: "share" | "update" = "share"
-): Promise<CliGrantRecord> {
-  const ref = await tx.cli.lockByCode(pairCode, mode);
-  if (!ref || !(await tx.projects.lockActiveProjectById(ref.projectId, "share")))
-    throw new DomainError("cli.grant_invalid");
-  return currentCliGrant(tx, ref);
-}
-
-export async function cliActor(
-  deps: Pick<CliServiceDeps, "withSystemTransaction">,
-  pairCode: string
-): Promise<TenantContext> {
-  const actor = await deps.withSystemTransaction((tx) => tx.cliIdentity.resolve(pairCode));
-  if (!actor) throw new DomainError("cli.grant_invalid");
-  return actor;
-}
-
 export function createCliService(deps: CliServiceDeps): CliService {
   return {
+    catalog: createCatalogService(deps),
     async create(ctx, sessionDigest, input, opts) {
       const grant = structuredClone(input);
       return deps.withIdempotentUnitOfWork<CliGrantRecord>(
@@ -151,7 +137,7 @@ export function createCliService(deps: CliServiceDeps): CliService {
     },
     async status(pairCode) {
       const actor = await cliActor(deps, pairCode);
-      return deps.withTenantTransaction(actor, (tx) => requireCliGrant(tx, pairCode));
+      return deps.withTenantTransaction(actor, (tx) => requireCliAccess(tx, pairCode));
     },
     async context(pairCode) {
       const actor = await cliActor(deps, pairCode);

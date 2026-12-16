@@ -196,6 +196,7 @@ for down in \
   packages/core/migrations/0013_rule_json_replay_boundary.down.sql \
   packages/core/migrations/0014_review_report_basis.down.sql \
   packages/core/migrations/0018_auto_review_workset.down.sql \
+  packages/core/migrations/0026_cli_catalog.down.sql \
   packages/core/migrations/0025_cli_contributions.down.sql \
   packages/core/migrations/0024_cli_grants.down.sql \
   packages/core/migrations/0023_chapter_draft_base.down.sql \
@@ -560,6 +561,29 @@ if output="$(psql_db "$BROKEN_DB" < "$contribution_migration.down.sql" 2>&1)"; t
 fi
 assert_contains "$output" "cannot remove persisted CLI contributions" "外部提交不可丢失"
 assert_equals "$(psql_db "$BROKEN_DB" -tAX <<< 'SELECT count(*) FROM cli_contributions')" "1" "回退被拒后保留交稿"
+
+echo "▶ 书目上线前的单书配对也不可复用，回退不能遗失书目许可"
+catalog_migration=packages/core/migrations/0026_cli_catalog
+psql_db "$BROKEN_DB" <<'SQL'
+CREATE TABLE tenants(id uuid PRIMARY KEY);
+INSERT INTO tenants SELECT tenant_id FROM projects;
+ALTER TABLE projects ADD COLUMN deleted_at timestamptz;
+SQL
+map_migration_test_file "$catalog_migration.sql" | psql_db "$BROKEN_DB"
+assert_equals "$(psql_db "$BROKEN_DB" -tAX <<< 'SELECT count(*) FROM cli_pair_codes')" "1" "回填已占用配对码"
+psql_db "$BROKEN_DB" < "$catalog_migration.down.sql"
+assert_equals "$(psql_db "$BROKEN_DB" -tAX <<< "SELECT count(*) FROM cli_principal(repeat('A',43))")" "1" "空书目回退后原单书配对可用"
+map_migration_test_file "$catalog_migration.sql" | psql_db "$BROKEN_DB"
+psql_db "$BROKEN_DB" <<'SQL'
+INSERT INTO cli_catalog_grants(id,tenant_id,user_id,pair_code,session_digest,project_ids,created_at,expires_at)
+SELECT gen_random_uuid(),tenant_id,user_id,repeat('B',42)||'A',session_digest,ARRAY[project_id],now(),now()+interval '30 minutes' FROM cli_grants;
+SQL
+if output="$(psql_db "$BROKEN_DB" < "$catalog_migration.down.sql" 2>&1)"; then
+  echo "✗ 0026 意外删除书目许可" >&2
+  exit 1
+fi
+assert_contains "$output" "cannot remove persisted CLI catalog grants" "书目许可不可丢失"
+assert_equals "$(psql_db "$BROKEN_DB" -tAX <<< 'SELECT count(*) FROM cli_pair_codes')" "2" "两类配对均保留"
 
 echo "▶ 用真实 PostgreSQL 畸形账本验证查询失败必须阻断"
 psql_db "$BROKEN_DB" <<'SQL'

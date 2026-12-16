@@ -32,7 +32,7 @@ import { requestContext } from "./middleware/request-context.ts";
 import { createAuthLifecycleRoutes, createAuthMeRoutes } from "./routes/auth.ts";
 import { createChapterRoutes } from "./routes/chapters.ts";
 import { createCliRoutes } from "./routes/cli.ts";
-import { createGrantRoutes } from "./routes/cli-grants.ts";
+import { createGrantRoutes, createCatalogGrantRoutes } from "./routes/cli-grants.ts";
 import { createDirectorRoutes } from "./routes/director.ts";
 import { createProjectRoutes } from "./routes/projects.ts";
 import { createOutlineRoutes } from "./routes/outlines.ts";
@@ -66,6 +66,7 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
   // 授权材料不可缓存，含认证、CSRF 和输入限制提前返回的失败。
   if (cliEnabled)
     for (const scopedPath of [
+      "/api/v1/cli-catalog-grants/*",
       "/api/v1/projects/:projectId/cli-grants/*",
       "/api/v1/projects/:projectId/cli-contributions/*"
     ]) {
@@ -96,8 +97,10 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
   app.use("/api/v1/*", authBoundary(deps.authService, deps.config));
   app.use("/api/v1/*", csrfProtection(deps.config));
   app.use("/api/v1/*", dynamicJsonBodyLimit);
-  if (cliEnabled && deps.cliService)
+  if (cliEnabled && deps.cliService) {
+    app.route("/api/v1/cli-catalog-grants", createCatalogGrantRoutes(deps.cliService, deps.config));
     app.route("/api/v1/projects", createGrantRoutes(deps.cliService, deps.config));
+  }
   app.route("/api/v1/auth", createAuthMeRoutes());
   app.route("/api/v1/projects", createDirectorRoutes(deps));
   app.route("/api/v1/projects", createProjectRoutes(deps));

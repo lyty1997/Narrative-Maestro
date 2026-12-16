@@ -7,8 +7,10 @@
 import { request } from "node:http";
 import { z } from "zod";
 import {
-  CliStatusSchema,
-  type CliStatus,
+  CliAccessSchema,
+  CliProjectSchema,
+  type CliAccess,
+  type CliProject,
   CliContextSchema,
   type CliContext,
   CliContributionReceiptSchema,
@@ -32,8 +34,8 @@ export interface FailureResult {
   readonly error_code: ErrorCode;
 }
 
-export function status(connection: CliConnection): Promise<CliStatus | FailureResult> {
-  return exchange(connection, "status", CliStatusSchema);
+export function status(connection: CliConnection): Promise<CliAccess | FailureResult> {
+  return exchange(connection, "status", CliAccessSchema);
 }
 export function context(connection: CliConnection): Promise<CliContext | FailureResult> {
   return exchange(connection, "context", CliContextSchema);
@@ -64,11 +66,69 @@ export async function submit(
     throw new Error("回执与本次交稿不符");
   return data;
 }
+const meta = z.strictObject({ request_id: UuidSchema, trace_id: UuidSchema });
+const cursor = z
+  .string()
+  .regex(/^[A-Za-z0-9_-]{1,2048}$/u)
+  .nullable();
+const bookPage = z.strictObject({
+  data: z.array(CliProjectSchema).max(50),
+  page: z.strictObject({ cursor, next_cursor: cursor, limit: z.int().min(1).max(50), has_more: z.boolean() }),
+  meta
+});
+export interface ProjectPage {
+  items: CliProject[];
+  next_cursor: string | null;
+}
+export async function projects(
+  connection: CliConnection,
+  query: { q?: string; limit?: number | undefined; cursor?: string | undefined }
+): Promise<ProjectPage | FailureResult> {
+  const parameters = new URLSearchParams();
+  if (query.q !== undefined) parameters.set("q", query.q);
+  if (query.limit !== undefined) parameters.set("limit", String(query.limit));
+  if (query.cursor) parameters.set("cursor", query.cursor);
+  const result = await requestBody(connection, `projects?${parameters.toString()}`, bookPage);
+  if ("error_code" in result) return result;
+  const { data, page } = result;
+  if (
+    page.cursor !== (query.cursor ?? null) ||
+    page.limit !== Math.min(50, query.limit ?? 20) ||
+    data.length > page.limit ||
+    page.has_more !== (page.next_cursor !== null) ||
+    (page.has_more && (page.next_cursor === page.cursor || data.length !== page.limit)) ||
+    new Set(data.map((p) => p.project_id)).size !== data.length ||
+    (query.q !== undefined && data.some((p) => !p.title.includes(query.q ?? "")))
+  )
+    throw new Error("书目返回不匹配");
+  return { items: data, next_cursor: page.next_cursor };
+}
+export async function project(connection: CliConnection, id: string): Promise<CliProject | FailureResult> {
+  const result = await exchange(connection, `projects/${UuidSchema.parse(id)}`, CliProjectSchema);
+  if (!("error_code" in result) && result.project_id !== id) throw new Error("书名与所选作品不符");
+  return result;
+}
+type Path =
+  "status" | "context" | "contributions" | `receipts/${string}` | `projects?${string}` | `projects/${string}`;
+interface Write {
+  key: string;
+  body: string;
+  success: 200 | 201;
+}
 async function exchange<T>(
   connection: CliConnection,
-  path: "status" | "context" | "contributions" | `receipts/${string}`,
+  path: Path,
   schema: z.ZodType<T>,
-  write?: { key: string; body: string; success: 200 | 201 }
+  write?: Write
+): Promise<T | FailureResult> {
+  const result = await requestBody(connection, path, z.strictObject({ data: schema, meta }), write);
+  return "error_code" in result ? result : result.data;
+}
+async function requestBody<T>(
+  connection: CliConnection,
+  path: Path,
+  schema: z.ZodType<T>,
+  write?: Write
 ): Promise<T | FailureResult> {
   const { port, secret, signal } = connection;
   const success = write?.success ?? 200;
@@ -109,7 +169,10 @@ async function exchange<T>(
           return;
         }
         const limit =
-          (path === "context" && res.statusCode === 200) || res.statusCode === 422 ? 4 * 1024 * 1024 : 32768;
+          ((path === "context" || path.startsWith("projects?")) && res.statusCode === 200) ||
+          res.statusCode === 422
+            ? 4 * 1024 * 1024
+            : 32768;
         res.on("data", (chunk: Buffer) => {
           size += chunk.length;
           if (size > limit) {
@@ -124,13 +187,7 @@ async function exchange<T>(
               new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks))
             );
             if (res.statusCode === success) {
-              const response = z
-                .strictObject({
-                  data: schema,
-                  meta: z.strictObject({ request_id: UuidSchema, trace_id: UuidSchema })
-                })
-                .parse(body);
-              resolve(response.data);
+              resolve(schema.parse(body));
               return;
             }
             const { error_code } = Failure.parse(body);

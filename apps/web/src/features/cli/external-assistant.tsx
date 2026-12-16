@@ -10,11 +10,11 @@ import * as React from "react";
 import type { CliGrant, CliGrantRequest, ProjectResource } from "@narrative-maestro/shared";
 import { presentApiError } from "../../api/errors.ts";
 import { createQueryOperationContextOwner } from "../../api/query-options.ts";
-import { useAuthSession } from "../auth/provider.tsx";
+import { CliLauncher } from "./launcher.tsx";
 import { createGrant, grantPage, revokeGrant, type CliMutation } from "./api.ts";
 import { GrantEditor } from "./grant-editor.tsx";
 import { Suggestions } from "./suggestions.tsx";
-import { beginCliLifetime, cliMutation, type CliLifetime } from "./lifetime.ts";
+import { cliMutation, type CliLifetime } from "./lifetime.ts";
 import { loadMenu, materialKey, materialLabel, scopeText, type SelectionMenu } from "./materials.ts";
 import styles from "./assistant.module.css";
 
@@ -278,57 +278,10 @@ function ProjectDialog({ project, owner, close }: DialogProps): React.ReactEleme
   );
 }
 
-function Launcher({ project }: ProjectProps): React.ReactElement {
-  const [owner, setOwner] = React.useState<CliLifetime | null>(null);
-  const [failed, setFailed] = React.useState(false);
-  React.useLayoutEffect(() => {
-    if (!owner) return;
-    const dismiss = (): void => {
-      setOwner(null);
-    };
-    owner.signal.addEventListener("abort", dismiss, { once: true });
-    return () => {
-      owner.signal.removeEventListener("abort", dismiss);
-      owner.close();
-    };
-  }, [owner]);
-  return (
-    <>
-      <button
-        type="button"
-        className={styles["open"]}
-        aria-haspopup="dialog"
-        onClick={() => {
-          try {
-            setOwner(beginCliLifetime());
-            setFailed(false);
-          } catch {
-            setFailed(true);
-          }
-        }}
-      >
-        外部助手
-      </button>
-      {failed ? <span role="alert">请重新登录后再试。</span> : null}
-      {owner ? (
-        <ProjectDialog
-          owner={owner}
-          project={project}
-          close={() => {
-            owner.close();
-          }}
-        />
-      ) : null}
-    </>
-  );
-}
 export function ExternalAssistant({ project }: ProjectProps): React.ReactNode {
-  const { state } = useAuthSession();
-  if (state.kind !== "authenticated") return null;
   return (
-    <Launcher
-      key={state.session.tenant.id + ":" + state.session.user.id + ":" + project.id}
-      project={project}
-    />
+    <CliLauncher label="外部助手" scope={project.id}>
+      {(owner) => <ProjectDialog owner={owner} project={project} close={owner.close} />}
+    </CliLauncher>
   );
 }

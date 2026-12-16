@@ -103,7 +103,7 @@ import {
 import { directorTurnResultToResponse } from "./lib/wire/director-mapper.ts";
 import { outlineDeleteToResponse, outlineRecordToResource } from "./lib/wire/outline-mapper.ts";
 import { projectRecordToResource } from "./lib/wire/project-mapper.ts";
-import { grantResource, contributionReceipt } from "./lib/wire/cli-mapper.ts";
+import { grantResource, catalogResource, contributionReceipt } from "./lib/wire/cli-mapper.ts";
 import { reviewReportRecordToSummary } from "./lib/wire/reviewer-mapper.ts";
 import { ruleRecordToResource } from "./lib/wire/rule-mapper.ts";
 import {
@@ -513,6 +513,7 @@ export async function buildContainer(
       toReceiptSnapshot: contributionReceipt,
       gitContentStore: giteaClient,
       withIdempotentUnitOfWork,
+      toCatalogSnapshot: catalogResource,
       toGrantSnapshot: grantResource
     });
 

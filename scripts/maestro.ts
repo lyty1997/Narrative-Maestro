@@ -6,10 +6,25 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
-import type { CliStatus, CliContext, CliOriginal, CliContributionReceipt } from "@narrative-maestro/shared";
+import type {
+  CliAccess,
+  CliProject,
+  CliContext,
+  CliOriginal,
+  CliContributionReceipt
+} from "@narrative-maestro/shared";
 
 import { lines } from "./maestro/input.ts";
-import { context, status, submit, receipt, type FailureResult } from "./maestro/transport.ts";
+import {
+  context,
+  status,
+  submit,
+  receipt,
+  projects,
+  project,
+  type ProjectPage,
+  type FailureResult
+} from "./maestro/transport.ts";
 import { commands, type Command, type Foreground } from "./maestro/commands.ts";
 
 const Options = z
@@ -79,9 +94,18 @@ function showOriginal(item: CliOriginal): string {
     ...extra
   ].join("\n");
 }
-type Result = FailureResult | CliStatus | CliContext | CliContributionReceipt;
+type Result = FailureResult | CliAccess | CliContext | CliContributionReceipt | CliProject | ProjectPage;
+function bookLine(item: CliProject): string {
+  return `《${safe(item.title).replace(/\s/gu, " ")}》 · ${new Date(item.updated_at).toLocaleString("zh-CN")} 更新 · 作品编号 ${item.project_id}`;
+}
 const titles = { draft: "候选稿", discussion: "讨论建议", review_note: "审阅意见" };
 function explain(result: Result, action?: Command["op"]): string {
+  if ("items" in result)
+    return result.items.length ? result.items.map(bookLine).join("\n") : "获准的书目中没有找到匹配的作品。";
+  if ("scope" in result && result.scope === "catalog")
+    return `已获准查找书名，有效至 ${new Date(result.expires_at).toLocaleString("zh-CN")}。请使用 project list 或 project search 加书名。读稿需要重新配对。`;
+  if ("project_id" in result && !("scope" in result) && !("contribution_id" in result))
+    return bookLine(result);
   if ("contribution_id" in result) {
     if (action === "receipt") {
       const time = new Date(result.created_at).toLocaleString("zh-CN");
@@ -102,7 +126,11 @@ function explain(result: Result, action?: Command["op"]): string {
   if (result.error_code === "cli.grant_invalid")
     return "尚未配对或授权已失效。请在作品网页核对配对码和授权范围。";
   if (result.error_code === "cli.basis_changed") return "原章或选定材料已变更，请回到网页重新核对并授权。";
-  if (result.error_code === "cli.scope_denied") return "当前授权没有允许交回这种内容。";
+  if (result.error_code === "cli.scope_denied")
+    return "当前许可未包含此操作。需要读稿或交稿时，请在书内另行授权。";
+  if (result.error_code === "request.invalid_cursor") return "书目或检索条件已变化，请从头查找。";
+  if (result.error_code === "cli.resource_not_found" && action === "project.show")
+    return "没有找到获准查看的这本书。";
   if (result.error_code === "content_safety.blocked") return "内容未通过检查，未交稿。请检查并修改后再交回。";
   if (result.error_code === "request.idempotency_conflict") return "这个操作号已有不同的内容，请核对原操作。";
   if (
@@ -143,7 +171,7 @@ async function main(): Promise<number> {
     await print(
       jsonl
         ? JSON.stringify({ pair_code: pairCode })
-        : `本次配对码：${pairCode}\n仅在自己的作品网页确认。输入 status 查看授权，context 读取原文，submit 候选稿、submit 讨论建议或 submit 审阅意见交稿，receipt 加操作号核对，exit 退出。`
+        : `本次配对码：${pairCode}\n仅在自己的作品网页确认。输入 status 查看授权。project list 列书目，project search 加书名查找，project show 加作品编号核对。\n在书内授权后用 context 读取原文，submit 候选稿、submit 讨论建议或 submit 审阅意见交稿，receipt 加操作号核对，exit 退出。`
     );
     const human: Foreground | null = jsonl ? null : { print };
     const connection = { port, secret, signal: controller.signal };
@@ -158,7 +186,17 @@ async function main(): Promise<number> {
         break;
       }
       let result: Result;
-      if (command.op === "submit" || command.op === "receipt") {
+      if (command.op === "project.show") result = await project(connection, command.project_id);
+      else if (command.op === "project.list" || command.op === "project.search") {
+        result = await projects(connection, command);
+        const visited = new Set<string>();
+        while (human && "items" in result && result.next_cursor) {
+          if (visited.has(result.next_cursor)) throw new Error("书目分页重复");
+          visited.add(result.next_cursor);
+          await human.print(explain(result));
+          result = await projects(connection, { ...command, cursor: result.next_cursor });
+        }
+      } else if (command.op === "submit" || command.op === "receipt") {
         if (human && command.op === "submit") await human.print("本次交稿的操作号 " + command.operation_id);
         try {
           if (command.op === "receipt") result = await receipt(connection, command.operation_id);

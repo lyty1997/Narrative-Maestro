@@ -96,7 +96,9 @@ Narrative Maestro 是一个面向长篇作品的 AI 辅助创作项目。它希�
 env -i HOME="$HOME" PATH="$PATH" pnpm --silent maestro --api http://127.0.0.1:3002
 ```
 
-1. 打开要协作的书，点「外部助手」。只粘贴本人刚启动的工具显示的配对码。不要把账号、登录信息或项目配置交给助手。
+如果要先找书，在「创作项目」点「允许查找书名」，粘贴新配对码，勾选书目并确认。工具只看到这些书的书名、作品编号和更新时间。勾选当前全部也不会包含以后新建的书。输入 `project list` 列出作品，`project search 雨夜` 按书名片段查找，`project show` 后加空格和作品编号核对。可在原页面「收回书目许可」。
+
+1. 打开要协作的书，点「外部助手」。只粘贴本人刚启动的工具显示的配对码。如果刚才查过书名，请重新启动工具获取新码。不要把账号、登录信息或项目配置交给助手。
 2. 写下问题，勾选要分享的已保存版本和允许交回的内容。选择目标章不会自动分享正文。点「核对授权」，检查书名、版本和范围后再确认。
 3. 在原终端输入 `status` 检查范围。确认终端适合展示原文后，输入 `context` 查看问题和选定的材料。没有勾选材料时只会显示问题。材料变更后需要重新确认，超过 50 万个字符时请减少选择。
 4. 在允许的范围内输入 `submit 候选稿`、`submit 讨论建议` 或 `submit 审阅意见`，换行后粘贴内容。另起一行输入 `/交回` 确认，或用 `/取消` 放弃。如果原文中有这样的整行，在行首多加一个 `/`。交回只留下建议或候选，原稿不变，也不会触发审核。请记下交稿前显示的操作号。断线时不要重复交稿。
@@ -106,7 +108,9 @@ env -i HOME="$HOME" PATH="$PATH" pnpm --silent maestro --api http://127.0.0.1:30
 
 编写工具时可加 `--jsonl`，按 [API §10.7](docs/backend/api/m1-api-contract.md#107-本机外部协作348接口已确认) 逐行从标准输入传入命令。每次新交稿都要生成独立的 UUIDv7 操作号，正文、配对密钥和登录信息均不得写进启动参数或诊断。
 
-仅验证配对可在本机服务和 Chrome 就绪后运行 `bash scripts/runtime-dev-check.sh cli-pair`。该命令使用独立的临时作者和虚构样书。
+工具模式下，`project.list` 和 `project.search` 可带 `limit` 与 `cursor`，搜索还需 `q`。沿用原查询并原样回传 `next_cursor` 翻页，空值表示已读完。`project.show` 只附 `project_id`。只配对单书时，以上命令只能查到这本书。
+
+本机服务和 Chrome 就绪后，运行 `bash scripts/runtime-dev-check.sh cli-catalog` 核对书目，`bash scripts/runtime-dev-check.sh cli-pair` 核对单书授权，`bash scripts/runtime-dev-check.sh cli-results` 核对网页回看。三个命令都使用临时作者和虚构样书。
 
 ### Gitea 初始化与开发环境重置
 
