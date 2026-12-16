@@ -6,6 +6,7 @@
 
 import assert from "node:assert/strict";
 import { inTerminal } from "./cli-console.ts";
+import { checkJourney } from "./cli-journey.ts";
 import { checkDirector } from "./cli-director.ts";
 import { checkBrowsers, api } from "./cli-browser.ts";
 import { withTerminal } from "./cli-terminal.ts";
@@ -16,8 +17,9 @@ import { takeWriting } from "./cli-writing.ts";
 
 await inTerminal(async (session) => {
   const scenario = await session.prompt(
-    "请输入 1 亲自写两份稿，或 2 验证 Director 子代理接话。输入 exit 停止。"
+    "输入 1 亲自写稿，2 验证 Director 子代理接话，3 从查书到交稿做跨端联验。输入 exit 停止。"
   );
+  if (scenario === "3") return checkJourney(session);
   if (scenario === "2") return checkDirector(session);
   if (scenario !== "1") throw new Error("未选择演练场景。");
   await checkBrowsers(

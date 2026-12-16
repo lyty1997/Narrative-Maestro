@@ -8,7 +8,14 @@ import { Readable } from "node:stream";
 import { expect, it } from "vitest";
 import { createUuidV7, type CliContributionReceipt, type CliStatus } from "@narrative-maestro/shared";
 import { interactiveCli } from "../../scripts/lib/cli-input-mode.mjs";
-import { original, task, writingPair, checkWriting } from "../../scripts/e2e/cli-clues.ts";
+import {
+  original,
+  task,
+  writingPair,
+  checkWriting,
+  sameQuestion,
+  newAnswer
+} from "../../scripts/e2e/cli-clues.ts";
 import { takeWriting } from "../../scripts/e2e/cli-writing.ts";
 import { commands, type Foreground } from "../../scripts/maestro/commands.ts";
 import { lines } from "../../scripts/maestro/input.ts";
@@ -40,14 +47,67 @@ it("只有一处线索变化。原答复、重复题面、只换物件、混入�
       old.text,
       b,
       original(b),
+      "缺少逐字原件" + b.replace("「", "［"),
       "试写" + b + "，未变！",
       "试写" + b + "，未变。\u200b",
-      b + "还有" + a
+      b + "还有" + a,
+      b + "还有" + a.slice(0, 1) + "\u200b" + a.slice(1)
     ]) {
       expect(checkWriting({ kind, text }, b, prior)).toBeTruthy();
     }
     expect(checkWriting({ kind, text: "另一个问题" + b }, b, prior)).toBeUndefined();
   }
+});
+
+it("换稿后两份交接材料只允许物件及其工作稿版本变化，追问与共享问答须逐字一致", () => {
+  const [a, b] = writingPair();
+  const frame = (clue: string, revision: number) => ({
+    clue,
+    revision,
+    packet:
+      "作品出处 · 《样书》 · 渡口来信 · 工作稿第" +
+      String(revision) +
+      "版\n" +
+      original(clue) +
+      "\n获准提问 · 前问\n获准回答 · 前答\n本轮问题 · 继续吗？"
+  });
+  const first = frame(a, 8);
+  const next = frame(b, 9);
+  expect(sameQuestion(first, next)).toBe(true);
+  for (const changed of [
+    frame(a, 9),
+    frame(b, 8),
+    frame(b, 10),
+    ...["前问", "前答", "样书", "继续吗？", b].map((part) => ({
+      ...next,
+      packet: next.packet.replace(part, "不同")
+    })),
+    { ...next, packet: next.packet + "\n另有旧问答" },
+    { ...next, packet: next.packet.replace("第9版", "第8版") }
+  ])
+    expect(sameQuestion(first, changed)).toBe(false);
+  expect(
+    sameQuestion(
+      { ...first, packet: first.packet.replace(a, "删除") },
+      { ...next, packet: next.packet.replace(b, "删除") }
+    )
+  ).toBe(false);
+});
+
+it("相同问题照搬原答、只替换物件或夹带旧物件都不能冒充新答复", () => {
+  const [a, b] = writingPair();
+  const prev = { clue: a, answer: "他把" + a + "拿来，递给船家。" };
+  for (const answer of [
+    prev.answer,
+    b.slice(0, 1) + "\u200b" + b.slice(1) + "未原样交回",
+    prev.answer.replace(a, b) + "\u200b！",
+    b + "旁边还有" + a,
+    b + "旁边还有" + a.replace("「", "　［"),
+    prev.answer.replace(a, b) + b.slice(0, 1) + "\u200b" + b.slice(1),
+    b
+  ])
+    expect(newAnswer(answer, b, prev)).toBe(false);
+  expect(newAnswer("她解下小艇，举起" + b + "。", b, prev)).toBe(true);
 });
 
 const id = createUuidV7;

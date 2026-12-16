@@ -42,22 +42,53 @@ export interface LastRound {
   answers: readonly Answer[];
 }
 
+function comparable(text: string) {
+  return text.normalize("NFKC").replace(/[\p{P}\p{Z}\p{Default_Ignorable_Code_Point}\s]/gu, "");
+}
+
 export function bodyWithoutClue(text: string, clue: string) {
-  return text
-    .replaceAll(clue, "")
-    .normalize("NFKC")
-    .replace(/[\p{P}\p{Z}\p{Default_Ignorable_Code_Point}\s]/gu, "");
+  return comparable(text).replaceAll(comparable(clue), "");
 }
 
 // 只裁决可机械验证的条件。线索是否真的改变情节及意见还需核对两轮原文。
 export function checkWriting(answer: Answer, clue: string, prior?: LastRound): string | undefined {
   if (answer.kind === "discussion") return "本轮只收候选稿和审阅意见。";
-  const text = answer.text;
+  return problem(answer.text, clue, prior);
+}
+
+interface Reading {
+  packet: string;
+  revision: number;
+  clue: string;
+}
+
+export function sameQuestion(first: Reading, next: Reading) {
+  const marker = (r: Reading) => " · 工作稿第" + String(r.revision) + "版\n" + original(r.clue) + "\n";
+  return (
+    next.revision === first.revision + 1 &&
+    first.clue !== next.clue &&
+    first.packet.includes(marker(first)) &&
+    first.packet.split(first.clue).length === 2 &&
+    next.packet.split(next.clue).length === 2 &&
+    !next.packet.includes(first.clue) &&
+    first.packet.replace(marker(first), marker(next)) === next.packet
+  );
+}
+
+export function newAnswer(text: string, clue: string, prior?: { clue: string; answer: string }) {
+  return problem(text, clue, prior && { clue: prior.clue, answers: [{ text: prior.answer }] }) === undefined;
+}
+
+function problem(
+  text: string,
+  clue: string,
+  prior?: { clue: string; answers: readonly { text: string }[] }
+): string | undefined {
   if (!text.includes(clue)) return "未引用本轮物件的完整特征和编号。";
   const body = bodyWithoutClue(text, clue);
   if (!body || body === bodyWithoutClue(original(clue), clue)) return "请给出新的内容。";
   if (prior) {
-    if (text.includes(prior.clue)) return "请勿混入上一轮的物件。";
+    if (comparable(text).includes(comparable(prior.clue))) return "请勿混入上一轮的物件。";
     if (prior.answers.some((a) => body === bodyWithoutClue(a.text, prior.clue)))
       return "只替换物件不算新答复，请重新推敲。";
   }

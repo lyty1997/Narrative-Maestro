@@ -35,7 +35,7 @@ export interface Dialogue {
   seen: Set<string>;
 }
 
-async function command(session: Rehearsal, hint: string, op: Command["op"]) {
+export async function command(session: Rehearsal, hint: string, op: Command["op"]) {
   for (;;) {
     await session.foreground.print(hint);
     const next = await readCommand(session);
@@ -141,8 +141,7 @@ export async function prepareDelegate(talk: Dialogue, before: Transfer) {
 export async function reply(
   talk: Dialogue,
   before: Transfer,
-  verification?: string,
-  required: readonly string[] = []
+  delegate?: { proof: string; validate: (text: string) => void }
 ) {
   const { session, t, auth, revision } = talk;
   const input = await command(session, "核对答复后输入 director reply 加回答。", "director.reply");
@@ -154,12 +153,11 @@ export async function reply(
   );
   const latest = await current(talk, before.pending);
   assert.ok(isDeepStrictEqual(before, latest), "停止接收变化前的回答");
-  assert.ok(
-    required.every((item) => input.content.includes(item)),
-    "答复未承接本轮所需线索"
-  );
-  const executor = verification === undefined ? "codex" : "codex_subagent";
-  if (verification !== undefined) verifyReturn(before, latest, verification, input.content, talk.seen);
+  if (delegate) {
+    delegate.validate(input.content);
+    verifyReturn(before, latest, delegate.proof, input.content, talk.seen);
+  }
+  const executor = delegate ? "codex_subagent" : "codex";
   const r = CliReplyReceiptSchema.parse(await t.send({ ...input, executor }));
   assert.ok(
     r.operation_id === input.operation_id &&

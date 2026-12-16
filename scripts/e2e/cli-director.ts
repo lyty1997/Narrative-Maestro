@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { randomInt } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { createUuidV7, type PendingQuestion } from "@narrative-maestro/shared";
+import { createUuidV7 } from "@narrative-maestro/shared";
 import type { Page } from "playwright-core";
 import { authorize, checkSample, revoke } from "./cli-approval.ts";
 import { author } from "./cli-author.ts";
@@ -23,7 +23,7 @@ import {
   selectedHistory,
   type Dialogue
 } from "./cli-dialogue.ts";
-import type { SharedMessage } from "./cli-handoff.ts";
+import type { SharedMessage, Transfer } from "./cli-handoff.ts";
 import { chapterTitle, useSample, type SampleBook } from "./cli-manuscript.ts";
 import { withTerminal, type Terminal } from "./cli-terminal.ts";
 import { transcript } from "./cli-transcript.ts";
@@ -38,7 +38,7 @@ async function connect(
 ) {
   await page.goto("/projects/" + book.id + "/chapters");
   const purpose = "在这部书的原对话中接着讨论。";
-  const grant = await authorize(page, book, t, purpose, { chat: true, submissions: false });
+  const grant = await authorize(page, book, t, purpose, { chat: true, allow: [] });
   assert.ok(
     !grant.history_message_ids?.length && grant.conversation_revision === revision && !grant.pending_turn_id
   );
@@ -71,7 +71,7 @@ export async function privateOpening(page: Page, session: Rehearsal, book: Sampl
   return messages;
 }
 
-async function takeover(talk: Dialogue, before: Awaited<ReturnType<typeof review>>) {
+async function takeover(talk: Dialogue, before: Transfer) {
   assert.ok(isDeepStrictEqual((await selectedHistory(talk.t)).pending_turn, before.pending));
   await talk.session.foreground.print(
     "已停止委派。原题仍待答，可由主助手回答或输入 exit 结束。主助手接手不计作子代理返回。"
@@ -79,14 +79,13 @@ async function takeover(talk: Dialogue, before: Awaited<ReturnType<typeof review
   return await reply(talk, before);
 }
 
-export async function delegated(talk: Dialogue, q: PendingQuestion, required: readonly string[]) {
-  const before = await review(talk, q);
+export async function delegated(talk: Dialogue, before: Transfer, validate: (text: string) => void) {
   await prepareDelegate(talk, before);
   const proof = await talk.session.prompt(
     "仅在确认隔离并收到答复后输入独立会话指纹、交接摘要和答复摘要，空格分隔。不能隔离时输入 停止委派。"
   );
   if (proof === "停止委派") return await takeover(talk, before);
-  return await reply(talk, before, proof, required);
+  return await reply(talk, before, { proof, validate });
 }
 
 async function late(page: Page, talk: Dialogue) {
@@ -162,7 +161,11 @@ export async function checkDirector(session: Rehearsal) {
                   "轮。请新建空白 Director，要求它从获准历史找出首问暗号，并在回答中原样引用暗号及工作稿物件和编号。追问请勿重写这两条线索。"
               );
               assert.ok(!next.content.includes(secret) && !next.content.includes(clue));
-              messages.push(...(await delegated(talk, next, [secret, clue])));
+              messages.push(
+                ...(await delegated(talk, await review(talk, next), (answer) => {
+                  assert.ok(answer.includes(secret) && answer.includes(clue), "答复未承接本轮所需线索");
+                }))
+              );
               await checkSample(book, initial, [], messages.length);
               await book.verifyConversation(messages);
             }

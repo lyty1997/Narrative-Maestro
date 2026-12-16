@@ -12,6 +12,7 @@ import { button } from "./chapter-fixture.ts";
 import { reenter } from "./cli-author.ts";
 import { open } from "./cli-browser.ts";
 import type { SampleBook } from "./cli-manuscript.ts";
+import type { SharedMessage } from "./cli-handoff.ts";
 import type { Terminal } from "./cli-terminal.ts";
 
 export interface Product {
@@ -24,12 +25,23 @@ const names: Record<CliKind, RegExp> = {
   review_note: /外部审阅意见/u
 };
 
+const actionNames: Record<CliKind, string> = {
+  draft: "整章候选稿",
+  discussion: "讨论建议",
+  review_note: "审阅意见"
+};
+interface Permissions {
+  chat?: boolean;
+  allow?: readonly CliKind[];
+  history?: readonly SharedMessage[];
+}
+
 export async function authorize(
   page: Page,
   book: SampleBook,
   t: Terminal,
   question: string,
-  { chat = false, submissions = true }: { chat?: boolean; submissions?: boolean } = {}
+  { chat = false, allow = ["draft", "discussion", "review_note"], history = [] }: Permissions = {}
 ) {
   const dialog = await open(page);
   const add = button(page, "新增授权");
@@ -46,10 +58,33 @@ export async function authorize(
   await dialog.locator("summary").click();
   await dialog.getByRole("checkbox", { name: /渡口来信 · 工作稿/u }).check();
   if (chat) await dialog.getByRole("checkbox", { name: "让外部助手接着聊" }).check();
-  if (submissions)
-    for (const name of ["整章候选稿", "讨论建议", "审阅意见"])
-      await dialog.getByRole("checkbox", { name, exact: true }).check();
+  for (const kind of allow)
+    await dialog.getByRole("checkbox", { name: actionNames[kind], exact: true }).check();
+  if (history.length) {
+    await button(page, "预览旧对话").click();
+    // 这本样书最多四组旧问答。重问同一句时按完整问答定位，仍有歧义就停止。
+    const pair = dialog.locator("div:has(> label > input[type=checkbox])");
+    for (let index = 0; index < history.length; index += 2) {
+      const q = history[index];
+      const a = history[index + 1];
+      assert.ok(q?.role === "user" && a?.role === "director" && a.reply_to_message_id === q.id);
+      const row = pair
+        .filter({ has: page.getByText(q.content, { exact: true }) })
+        .filter({ has: page.getByText(a.content, { exact: true }) });
+      await row.getByRole("checkbox", { name: "共享这组问答" }).check();
+    }
+  }
   await button(page, "核对授权").click();
+  if (history.length) {
+    await dialog
+      .getByRole("heading", { name: "共享以下 " + String(history.length / 2) + " 组完整问答" })
+      .waitFor();
+    const text = await dialog.textContent();
+    assert.ok(
+      text && !text.includes("私签") && history.every((m) => text.includes(m.content)),
+      "历史预览不符"
+    );
+  }
   await button(page, "确认授权").click();
   await button(page, "收回授权").waitFor();
   await button(page, "关闭").click();
@@ -57,7 +92,8 @@ export async function authorize(
   assert.equal(g.project_id, book.id);
   assert.equal(g.chapter_id, book.chapterId);
   assert.equal(Boolean(g.director_chat), chat);
-  assert.equal(g.allow.length, submissions ? 3 : 0);
+  assert.deepEqual(new Set(g.allow), new Set(allow));
+  assert.deepEqual(new Set(g.history_message_ids), new Set(history.map((m) => m.id)));
   assert.deepEqual(g.materials, [
     { id: book.chapterId, kind: "draft", revision: (await book.draft()).draft_revision }
   ]);
@@ -73,7 +109,8 @@ export async function viewProducts(
   page: Page,
   book: SampleBook,
   products: readonly Product[],
-  question: string
+  question: string,
+  stale = false
 ) {
   await reenter(page);
   await page.goto("/projects/" + book.id + "/chapters");
@@ -95,7 +132,8 @@ export async function viewProducts(
     assert.ok((await document.textContent()) === text, "网页查回的内容有变");
     const visible = await dialog.innerText();
     assert.ok(visible.includes(question) && visible.includes("工作稿") && names[receipt.kind].test(visible));
-    assert.ok(!/原稿或材料有变化|审核通过|external_cli|operation_id|basis_id|grant_id/u.test(visible));
+    assert.equal(visible.includes("原稿或材料有变化"), stale);
+    assert.ok(!/审核通过|external_cli|operation_id|basis_id|grant_id/u.test(visible));
     if (receipt.kind === "review_note") assert.ok(visible.includes("仅供参考"));
     await button(page, "返回建议列表").click();
   }
