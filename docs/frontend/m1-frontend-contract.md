@@ -576,7 +576,12 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
 
 > §10.3–10.6 保留 M1 已交付基线。[作者工作台](director-and-author.md)定义后续交互。
 > 实施增量时以自然语言输入和对话预览取代下文的 JSON 文本框、内部状态导航及冲突对象直出。
-> 继续复用原来的校验、冲突、对账与恢复协议，范围和接口以[候选 §10.1](../backend/api/m1-api-contract.md)确认为准。
+> 保留原来的校验、冲突、对账与恢复协议。新增写作、审核、历史和取材以[接口 §10.1–10.6](../backend/api/m1-api-contract.md)及[作者编辑规范](editor-and-author-mode.md)为准。
+> [外部助手 §3.1](director-and-author.md)与[接口 §10.7](../backend/api/m1-api-contract.md)限定 #348。本机网页使用站内会话分别管理书目、材料、历史和对话授权，按主会话序号展示已接受的问答与来源。待答问题按原轮核对，外部追问不走站内模型发送接口。读取建议和采纳保持分开。网页不持有 CLI 私密凭据。切书、登出或访问失效时清空旧作品预览，迟到响应不得显示在新作品中。
+
+**新增工作台。** 同时展示当前定稿、正在写的稿和送去检查的原件。重开按授权回读，分别核对目录、章节与稿件版本。使用原稿身份显示进度、停止和结果，不用章号或最后到达的报告推断。主动停止与结束本机等待分开。原请求已结束时保留结果。送审、停止和定稿的响应丢失，先按原操作查回，恢复焦点到选择的位置。失败不清手稿。
+
+**恢复与取回。** 告诉作者哪些字已保存、哪些只在本机、可以做什么。单独提供“先自己改”和“按原稿再检查一次”，费用或执行未明先查，不能用新操作偷偷再发。历史预览、导出和阅读范围分别显示版本、未同步范围和未读部分。只展示安全查询编号和可执行说明。桌面及 390px 分别核对重开、另一窗竞争和权限收回。
 
 - 左侧导航：INSPIRATION、OUTLINE、RULES、WRITING；M1 不显示 Settings，后续由 #180 恢复。
 - 顶部显示项目标题、当前阶段、最近保存 / 生成状态。
@@ -740,7 +745,7 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
   已推进到更高 revision 的 APPROVED/REVISING/BLOCKED 等后续状态，直接接受当前状态，不强求本 tab 必须观察到 USER_REVIEW。
 - failed-final 只显示 #191 的安全错误文案与缩短的 `request_id / task_id`；当前 DTO 没有 `trace_id`，禁止伪造 trace。章节仍锁在
   REVIEWING，现有 #162 不显示不可达的“修改正文/重新生成/重新审核”按钮，也不无限 polling。显式 retry 或退出 REVIEWING 的状态/API/event/
-  成本边界由 #251 设计。M1 整体验收另由 [#354](https://github.com/lyty1997/Narrative-Maestro/issues/354) 核对已保存文字的取回、手改与作者主动恢复，不能凭当前只读界面签收。
+  成本边界见 [#251 设计与审核恢复](../backend/services/auto-review-spec.md)。M1 整体验收另由 [#354](https://github.com/lyty1997/Narrative-Maestro/issues/354) 核对已保存文字的取回、手改与作者主动恢复，不能凭当前只读界面签收。
 - AutoReview 所有权止于上述 REVIEWING 状态、GET 轮询与 handoff；它不渲染报告字段，也不拥有 decision endpoint、action matrix、
   frozen request 或 settlement，这些只归 #165（#245–#247）。
 - Reviewer 折叠面板只消费当前 `USER_REVIEW + latest_review`，M1 固定展示 textual

@@ -69,12 +69,11 @@ Reviewer 在 Phase 1 中**不承担**以下职责：
 在 Phase 1 中，Reviewer 的默认触发时机包括：
 - 每章初稿生成完成并进入 REVIEWING 后自动触发；
 - 作者 publish / revert 且 `submit_for_review=true` 后自动触发；
-- Rule / author intent basis 已改变时，下一次 L3 变更必须重审，不能关闭 toggle 绕过。
+- 旧式发布或回退时若安排或创作意图变化，沿用原命令的重审约束。独立自主定稿另走[接口 §10.4](../api/m1-api-contract.md)，无需报告，更不能给新稿套用旧结论。
 
 M1 不要求用户点击“开始审核”。进入 REVIEWING 与 `review.auto_requested` 同事务，AutoReviewCoordinator 用 request event ID
 派生唯一幂等 key，浏览器断开/多 tab/进程重启都不能漏审或重复 provider。完整协调契约见
-`../services/auto-review-spec.md`。确定性 failed-final 不无限重试，保持 REVIEWING 并向 UI 暴露失败摘要；新正文/Rule revision
-进入 REVIEWING 后才形成新的 request。
+`../services/auto-review-spec.md`。旧自动审核最终失败后保留失败事实。[新增独立送审和恢复](../services/auto-review-spec.md)冻结送去的准确原件，作者能继续手改、单独停止审核或在安全条件下按原件重试。审核交回只产生对应报告，不能切换当前定稿。旧报告与安排不符时仅供对照。
 
 ### 3.2 在章节工作流中的位置
 

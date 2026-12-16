@@ -78,22 +78,23 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 
 ### M1：新书创作和已有作品迁入
 
-作者能在网页里从灵感写到第一章定稿，也能迁入已有长篇，继续手写或请 Director 协助。两条路径都须真实验收。详见[实施路线 §4.5](implementation-plan.md)及 [M1 总项 #72](https://github.com/lyty1997/Narrative-Maestro/issues/72)。
+作者能在网页里从灵感写到第一章定稿，也能迁入已有长篇，继续手写或请 Director 协助。两条路径都在隔离的本地网页实际登录、创作并核对模型用量。费用保护独立验收，公开登录与限流监控另在对外开放前把关。真实调用须先确认独立材料和费用上限。详见[实施路线 §4.5](implementation-plan.md)及 [M1 总项 #72](https://github.com/lyty1997/Narrative-Maestro/issues/72)。
 
 **作者对剧情有最终决定权。** 可以改变设定、放弃伏笔、拒绝建议或明确接受偏离。保留作者决定，相同依据下不重复打扰。AI 发现剧情分歧时可说明后果、提出调整，但不能以此限制手写、保存或自主定稿。主线顺序检查与 M2 受影响 AI 续写的恢复条件分别适用。
 
 | 场景 | M1 必须交付 |
 |---|---|
+| 模型接入前协作 | [本机 CLI #348](backend/services/agent-tools-spec.md)由当前助手主动调用，检索授权书目、读取所选材料，由 Codex 或其子代理接管 Director，多轮讨论与网页共享主会话历史。候选和审阅意见由网页核对。开发联调用独立样书。作者明确采纳才改工作稿。不能自动调起第三方客户端或追加平台费用。 |
 | 开始和接手 | [Director 陪写与手写](frontend/director-and-author.md)。讨论能直接产出可编辑大纲和分章细纲，也能从空白保存手稿。写到一半可随时换方式。 |
-| 退回修改与恢复 | 用作者听得懂的话指出改哪里，不加解锁步骤。[三类材料的历史](frontend/editor-and-author-mode.md)可比较恢复，保留准确确认版和待整理范围。 |
+| 退回修改与恢复 | 用作者听得懂的话指出改哪里，不加解锁步骤。[三类材料历史](frontend/editor-and-author-mode.md)支持每日首尾和有变化时每 15 分钟留稿，阶段稿 30 天、主动留稿长期可恢复。保留准确确认版和待整理范围。 |
 | 规划及预写 | 支持[渐进式规划](frontend/director-and-author.md)。预写随大纲或细纲走，正文改变可反向提议调整。 |
-| 编排和定稿 | [章节编排与定稿](frontend/editor-and-author-mode.md)覆盖两种编号、跨卷移动、独立篇章、自由跳写、按顺序定稿。作者可不调模型直接定稿，也可请 AI 审阅后决定。 |
-| 迁入和续写 | [Director §5](backend/agents/director-spec.md)规定五类 Markdown 与 TXT 迁入、分卷和半章、批量确认、缺章摘要、全量阅读、带出处档案与冲突裁决、按版本从前卷取材。 |
+| 编排和定稿 | [章节编排与定稿](frontend/editor-and-author-mode.md)覆盖两种编号、跨卷移动、独立篇章、自由跳写、按顺序定稿。作者可不调模型直接定稿，也可请 AI 审阅后决定。审核中继续写、保存、定稿，并可主动停止指定审核。 |
+| 迁入和续写 | [Director §5](backend/agents/director-spec.md)规定五类 Markdown 与 TXT 迁入、分卷和半章、批量确认、缺章摘要、全量阅读、带出处档案与冲突裁决、按版本从前卷取材。已选章节的新定稿沿用阅读授权，新增材料另选。 |
 | 导出 | [创作资料导出](frontend/editor-and-author-mode.md)提供 Markdown 和 TXT、最新工作稿、已定稿版本及分开保存两者的创作资料包。 |
-| 正式前情 | 只有作者明确批准且仍是当前有效版本的正文可作正式前情。换版或撤回不沿用旧批准。半稿只供本章接写。迁入缺章的作者确认摘要单列来源。按写作位置区分未来约束、已发生事实、角色认知、读者已知与推断。 |
+| 正式前情 | 只有作者明确批准且仍是当前有效版本的正文可作正式前情。另存、留历史、送审和收到报告都沿用旧定稿，作者明确用新版定稿才切换。旧数据已换版但未批准时保留缺口。半稿只供本章接写。迁入缺章的作者确认摘要单列来源。按写作位置区分未来约束、已发生事实、角色认知、读者已知与推断。 |
 | 故障 | 写作进程中断、审核最终失败后能找回已存内容并继续手改。是否再次生成或检查由作者决定。费用未知时停止重发并核对。 |
 
-M1 保留文本审核。正式图谱、结构审核、只读时间线、场景卡片及全书一致性在 M2，Stylist 与账号级灵感集在 M3。产品决议不代表新增接口、状态、存储和错误码已经批准。
+M1 保留文本审核。2026-12-16 已确认本轮增量的[接口与错误 §10](backend/api/m1-api-contract.md)、[存储 §8](backend/data/data-model.md)、[审核与恢复 §11](backend/services/auto-review-spec.md)和[费用保护 §3.1](cross-cutting/quota-billing.md)，实施与验收分别跟踪。正式图谱、结构审核、只读时间线、场景卡片及全书一致性在 M2，Stylist 与账号级灵感集在 M3。后续里程碑的新增契约另行确认。
 
 ### M2：长篇一致性、完整审核与作品生命周期
 
@@ -119,7 +120,7 @@ M1 保留文本审核。正式图谱、结构审核、只读时间线、场景�
 - 五层兜底恢复链完整实现
 - [账号级灵感集](frontend/pwa-offline.md)支持手机即时记录、离线保存、跨设备同步、分类、标签、搜索、归档和选择素材用于作品。与 M1 作品内讨论分开。
 
-作者可把尚未决定归属的创意留给未来作品。外部 Agent 和本地客户端按[架构 §2](architecture.md)单独跟踪，未列入 M3 必交范围。
+作者可把尚未决定归属的创意留给未来作品。[本机 CLI #348](architecture.md)已列入 M1。可选常驻服务 #349 单独跟踪，未列入 M3 必交范围。
 
 ### M4：扩展导入格式与移动端审阅
 
@@ -241,6 +242,7 @@ M1 保留文本审核。正式图谱、结构审核、只读时间线、场景�
 
 ### 5.4 章节生成（WRITING 阶段）
 
+- [ ] [Director 组织起草](frontend/director-and-author.md)产出可选候选，保留作者手稿。作者选择送审时才检查所选原件。下方进入 REVIEWING 即自动检查的规则沿用 #162 既有入口。
 - [x] Writer 流式 SSE 输出
 - [x] M1 状态入口：BACKLOG 首次生成；REVISING / DRAFTING.paused 以新 key/task 完整重生成；streaming 只停止本地接收；
   未知结果沿原 key 对账，失败 partial 不覆盖 durable 正文
@@ -337,7 +339,7 @@ M1 保留文本审核。正式图谱、结构审核、只读时间线、场景�
 
 ### 5.12 导入导出
 
-- [ ] M1 交付 [Markdown / TXT 迁入](backend/agents/director-spec.md)和[可直接编辑的创作资料包](frontend/editor-and-author-mode.md)。M4 增加 DOCX 迁入，M5 扩展项目恢复包与 DOCX 导出。下方为既有高级导出设计，M1 新增接口待确认。
+- [ ] M1 按[接口 §10.5](backend/api/m1-api-contract.md)交付 [Markdown / TXT 迁入](backend/agents/director-spec.md)和[可直接编辑的创作资料包](frontend/editor-and-author-mode.md)。单章 TXT 或 Markdown 直接下载正文，页面显示可另存的来源说明，完整资料包附说明。下方为既有高级导出设计。M4 增加 DOCX 迁入，M5 扩展项目恢复包与 DOCX 导出。
 - [ ] Phase 1 格式范围含 Markdown、TXT、DOCX（Phase 2 加 PDF / EPUB）
 - [x] 项目整体打包导出：项目目录 + git bundle + JSON 数据 → zip
 - [x] **导出全后端 API**：前端只触发 + 下载（详见 `architecture.md §9.5.1`）
@@ -354,8 +356,8 @@ M1 保留文本审核。正式图谱、结构审核、只读时间线、场景�
 - [x] 项目工作台
 - [x] 故事结构工作台；M1 Outline / Rule revision 409 保留本地快照但禁用 stale 保存，仅在用户明确加载服务端 current 后
   恢复编辑并手工重做，不提供一键覆盖、自动 retry/rebase/merge
-- [x] 章节编辑器“本章创作意图”侧栏：版本化保存悬念/伏笔/情节/角色意图到 Rule；basis 改变强制自动重审，Reviewer 消费
-  冻结 snapshot 而非 current Rule；正式图谱提升后移 GraphBuilder #185
+- [x] #162 章节编辑器“本章创作意图”侧栏将悬念、伏笔、情节、角色意图按版本保存到 Rule。旧发布入口在依据改变时要求重审，Reviewer 使用冻结快照。正式图谱提升后移 GraphBuilder #185。
+- [ ] [自主定稿 #358](frontend/editor-and-author-mode.md)允许作者改动安排或意图后自行核对并直接定稿，标明“本次未送审”。旧报告只供回看。
 - [x] 章节审阅区（M1.C.07 D1–D3）。取得同章独占权并成功读取与最新报告匹配的正式版才可决定。通过正式版 A 可保留草稿 B，详见 §5.15
 - [x] 知识图谱区（静态可视化，**完全只读**——修改入口在大纲 / 细纲 / 章节正文，详见 `architecture.md §6.0 派生性原则`）
 - [x] 审核报告区（折叠面板）
@@ -436,23 +438,18 @@ M1 保留文本审核。正式图谱、结构审核、只读时间线、场景�
 - [x] **唯一入口**：所有 LLM 调用必须走 `meteredLlmCall(input)`；业务代码禁止直接调用 provider SDK / fetch。
 - [x] **不可变流水**：每次成功、失败、partial 失败都写 `llm_usage_events`；记录 `tenant_id` / `user_id` / `project_id` / `task_kind` / `provider` / `model_requested` / `model_used` / token / `cost_microunits` / `trace_id`。
 - [x] **月度聚合**：`quota_monthly_buckets` 是聚合缓存，不是真相源；可从 `llm_usage_events` 重算。M1 只做月度 reset，不接真实支付。
-- [x] **Token 计费粒度**：分项统计 input / output / 缓存命中 token + provider 加价系数，折算为整数 `cost_microunits` + `currency`
-  - `input_tokens` × 1.0 / `output_tokens` × 1.0（按各模型 input/output 官方价）
-  - DeepSeek `prompt_cache_hit_tokens` × 0.1（DeepSeek 上下文硬盘缓存命中折扣，详见 `cross-cutting/quota-billing.md §1`）
-  - Kimi / GLM 当前无 prompt cache 公开接口，按 input/output 全额计费
+- [x] **既有 Token 分类计量。** 输入、输出和缓存命中分开统计，成本使用整数 `cost_microunits` 和 `currency`。
   - 中转站 `cost_multiplier` 叠加（详见 `llm-gateway-spec.md §7`）
   - 失败 partial token 仍计入；BYOK Phase 1 不开放给客户（运维内部使用），按官方 API 调用模式收费
 - [x] **降级模型计价**：自动降级（家族内 reasoner→chat / 128k→32k→8k / plus→4→flash）按实际执行模型计价（不按用户请求模型）；前端弹「本次使用降级模型，按 X 单价计费」提示
-- [x] **M1 配额边界**：
-  - 项目月度成本上限（软）：先记录与阻塞，不做复杂 UI。
-  - 用户月度 token 上限（软）：先按月度 bucket reset，不做日配额。
-  - 项目数 / 存储上限：只保留 schema 字段与后续扩展点。
+- [ ] [#367](https://github.com/lyty1997/Narrative-Maestro/issues/367) 按实际模型、时段及缓存命中、未命中、输出的独立价格验证费用。见[计量规范 §2–3](cross-cutting/quota-billing.md)。
+- [ ] [#368](https://github.com/lyty1997/Narrative-Maestro/issues/368) 验证每次外呼前预留、软提示、硬限和未决费用核对。用户月度输入、输出、项目月度费用和本次明确授权共同约束。项目数和存储仅保留扩展点。
 - [x] **存量保留原则**：任何上限触发都不删除已生成内容（章节正文 / 草稿 / 大纲 / 图谱 / 版本历史全保留），仅阻塞"产生新消耗"动作
 - [x] **内测期占位数值**（MVP 后真实数据校准）：
-  - 用户月度 token 软上限：input 500K + output 100K（约 3-5 章 Kimi-128k 级，MVP 后按真实数据校准）
+  - 用户每月输入 50 万 token，输出 10 万 token。真实试用前另核材料、价格与实际限额。
   - 项目数上限：5 个 / 用户
   - 存储上限：500 MB / 用户
-  - 项目月度成本上限默认：¥30 / 项目（DeepSeek + Kimi + GLM 平均单价远低于 Claude，实际可下调）
+  - 每个项目月度成本上限默认 30 元。该值不代表验收消费授权。
 - [x] **EventStore 计量事件**：`cost.threshold_reached`（scope / scope_id / threshold / current）
 - [x] **前端展示后移**：M1 不做成本浮窗和 `/billing`；先保证后端流水完整、可查、可重算。
 

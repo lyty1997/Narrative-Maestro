@@ -252,8 +252,7 @@ usage 的 `call_id`；`total_chunks` 是本次 Gateway 逻辑流实际交给 Wri
 同 key reclaim 无论命中“file ref 已前进且 trailer 精确归因”还是“file ref 仍等于 `base_git_ref` 且正文无变化”，都必须
 存在该 task 的唯一检查点；当前正文实算 SHA-256 必须等于 `content_hash`，检查点的 task / chapter / base、
 `usage_event_ids`、`final_call_id` 与 `total_chunks` 均须和当前 append-only usage journal / 任务证据精确一致。匹配检查点
-多义或字段不一致必须 fail closed；仅在 file ref 未前进时，检查点缺失或正文哈希不同才表示此前没有可恢复输出，可按
-同 key 正常重试 provider，但不得凭哈希反推正文或假装 Git 已写入。
+多义或字段不一致时停止自动处理。文件引用未前进、检查点缺失或原文摘要不同不构成未执行的证据。沿原尝试核对，禁止凭哈希反推正文、猜测文件已提交或自动重发。见[恢复边界](../agents/writer-spec.md)。
 
 ### 4.6 llm.* — LLM 调用聚合
 
@@ -329,7 +328,7 @@ Writer M1 的同一 `task_id` 最多允许累计 6 条已提交 usage 的物理 
 | kind | 触发场景 | payload |
 |---|---|---|
 | `conversation.created` | 新项目创建其唯一持久主会话 | `{ conversation_id, project_id }` |
-| `conversation.message_added` | 用户或 Director 追加一条对话消息 | v2：`{ conversation_id, message_id, sequence, role, client_message_id?, task_id, reply_to_message_id?, content_hash, char_count }` |
+| `conversation.message_added` | 用户或 Director 追加一条对话消息（#348 外部问答成对提交，task_id 用外部轮次 ID，来源见[数据 §8.1](data-model.md)，不推断站内执行或费用） | v2：`{ conversation_id, message_id, sequence, role, client_message_id?, task_id, reply_to_message_id?, content_hash, char_count }` |
 
 ## 5. 事件命名规约
 
@@ -739,6 +738,15 @@ interface EventStoreService {
 - 全表 RLS 强制 tenant_id 过滤
 - 所有事件先 zod 校验再 INSERT
 - replay 失败的单条事件降级（不阻塞整体）
+
+### 11.1 M1 新增版本、送审与恢复证据
+
+按[接口 §10](../api/m1-api-contract.md)关联作者操作、原章、准确版本或快照、来源和对应请求。事件只记必要引用及结果，不复制正文、模型输入、令牌或内部错误。沿用租户和原发起人归属。重放原操作不增加事件。迁移时须一并更新载荷校验、投影、索引和重启扫描。
+
+- 留历史和送审都不产生正式换版或作者批准。独立送审的 `review.auto_requested` 绑定原件及冻结依据，报告仍关联该请求。新恢复请求有新任务与 `retry_of_request_id`，通过原因链指回原失败。原 `review.auto_failed` 保持不可变。
+- `review.auto_cancelled` 仅在取消赢得该请求裁决时追加。与已完成报告、最终失败互斥。后到的原尝试用量或结果只记历史证据，不能以第二个业务终态反转取消。明确继续手改写 `review.editing_resumed`，不派发模型，不抹掉原失败。
+- 审后决定保留 `review.user_decided` 与 `chapter.approved` 的依据。直接定稿、旧作确认分别保留独立作者决定事件及其方式，不伪造审核。真实换版、对应决定、精确命中的草稿清理和勾选的旧审核停止在同一次最终事务提交，失败均不生效。
+- 历史恢复、调整编排、授权收回、摘要确认或撤销、争议裁决各自保留原件、前后依据及实际操作者。历史记录不能恢复执行权或阅读授权。计量归原尝试，业务完成不意味着费用已知。
 
 ## 12. Phase 2 演进路径
 

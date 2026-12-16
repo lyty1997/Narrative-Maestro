@@ -177,11 +177,11 @@ Track 标识：
 
 ## 3. 外部依赖与 blocker
 
-不开工编码也不影响推进（运营 / 采购 / 配置类），但**晚一天就阻塞一天对应 task** —— 必须**在 M1 W1 启动前**全部 ready，否则起跑就卡。
+按下表对应的使用时点准备运营、采购和配置项。作品开发、命令行联验与模拟模型回归均可在没有模型密钥时执行。
 
 | 依赖项 | 阻塞 task | 准备工作 | 责任方 | 截止 |
 |---|---|---|---|---|
-| **DeepSeek API key**（M1 起步用，官方 + 中转站可选） | M1.A.12 LLM Gateway 简化版 | 申请 + 充值 + 验证可用 | 运维 | M1 W1 D1 |
+| **DeepSeek 官方密钥** | #17 单独真实试调及 #369、#355 真实调用 | 核对授权、独立材料、模型、价格和费用上限 | 运维 | #408 后，实际外呼前 |
 | **Moonshot Kimi API key + 智谱 GLM API key**（M3 完整路由表用） | M3.A.05 完整路由表 + Provider Pool | 申请 + 充值 + 验证可用 + 至少 1 个多家族中转站 | 运维 | M3 W1 D1 |
 | **Gitea 实例**（dev 环境优先） | M1.A.11 Gitea HTTP client | docker-compose 起 + 初始 admin token | DevOps | M1 W1 D1 |
 | **GitHub 组织 + 仓库** | M1.D.01 仓库初始化 | 建组织 + 默认分支策略 + 设 main 保护 | 业主 | M1 W1 D1 |
@@ -191,7 +191,7 @@ Track 标识：
 | **PostHog 自托管实例** | M5.A.* 埋点接入 | docker-compose 起 + 创建 project | DevOps | M5 启动前 |
 | **对象存储**（PG / Gitea 备份目标） | M5.D.* 备份脚本 | 申请 + 配 access key | 运维 | M5 启动前 |
 
-**风险预案**：M1.A.12 LLM Gateway 在 key 池没就绪时可先用 mock provider（固定文本回复 + SSE 模拟）开工，但端到端联调必须等真 key 到位。
+**验证顺序。** 先在 [#348](https://github.com/lyty1997/Narrative-Maestro/issues/348) 下直接调用项目 CLI，模拟模型继续覆盖确定性回归。模型网关的流式协议和计价用本地样例回放。真实试调和网页实测各自核对调用及计费。
 
 ---
 
@@ -287,8 +287,8 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   风险：Gitea API 限流和失败重试必须集中在 client 内，不让业务层直接拼 HTTP。
 
 - [→] **M1.A.12** LLM Gateway 简化版 + DeepSeek/mock streaming（2026-07-18 起 / 3 PD）
-  描述：`callStream(request, observer)` 由 Gateway 持有 provider 流并实时输出 transport-neutral event，Promise 仅在 terminal usage 落账后 resolve；HTTP/Writer 层映射为 SSE。M1 先支持 mock provider + `DeepSeek / deepseek-v4-flash` OpenAI-compatible adapter；Gateway 为每次物理请求生成 call_id + concrete attempt，adapter 内不重试 / 降级；只有尚未输出 content/thinking 的 429 / 网络错误 / provider timeout 可 retry 1 次，完整五层兜底留 M3。
-  依赖：M1.A.04 / M1.A.06 / M1.A.10；真实 provider 端到端联调另需 DeepSeek key ready，接口与 mock 验收不依赖真实 key
+  `callStream(request, observer)` 流式返回进度，实际用量落账后才完成。开发、CI 默认模拟，隔离网页实测用 `deepseek-flash`。每次物理请求使用独立身份。仅明确未受理或有未执行证据的可重试故障允许安全重试一次。执行或费用不明先核对，已收到文字时不拼接重试结果。详见[网关 §4、§10](backend/services/llm-gateway-spec.md)。
+  依赖 M1.A.04 / M1.A.06 / M1.A.10。真实试调另需 [#408 命令行联验](https://github.com/lyty1997/Narrative-Maestro/issues/408)、独立授权与可用密钥。接口与模拟验收无需密钥。
   DoD：Gateway event → SSE DTO 映射符合 m1-api-contract.md；纯 `planCall` 按模型 / task 返回 `input_budget_tokens + max_output_tokens + context_window_tokens`，provider 请求只消费 `max_output_tokens`；每个有准确 usage 的 attempt 独立写 `llm_usage_events`；Gateway 返回 `attempts / usage_event_ids / 类型化终态`，供 Writer / Agent 在最终业务事务分别写 `llm.stream_completed` 或 `llm.error_occurred`（实际业务接线归对应 Track B 任务）；observer detach 不取消 provider；provider 失败返回稳定流错误码；mock provider 可用于 e2e。
   风险：真实 key 未就绪时先用 mock 推进端到端；#102 已把输入预算 / provider 输出上限拆为 `inputBudgetTokens` / `maxOutputTokens`，#101 接线不得重新合并；DeepSeek adapter 必须请求 terminal usage，`input_tokens` 取 `prompt_cache_miss_tokens`、`cache_hit_tokens` 取 `prompt_cache_hit_tokens`，不得用总 `prompt_tokens` 造成重复计费；成功流缺 usage 或响应 model 不符均 fail closed。
 
@@ -418,14 +418,14 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
 
 #### M1 独立增量 · 从零输入委托到作者手写
 
-[产品方向](frontend/director-and-author.md)已确认，[接口、数据与状态变更](backend/api/m1-api-contract.md)待确认。
+[产品方向](frontend/director-and-author.md)、[接口 §10](backend/api/m1-api-contract.md)、[数据模型 §8](backend/data/data-model.md)和[审核恢复 §11](backend/services/auto-review-spec.md)于 2026-12-16 确认。
 单列验收，不回写 #162 的历史范围和工期。按依赖组织实施。
 
 1. 启用不需输入书名的新建、确定目标章和恢复。大纲与本章安排用自然语言新建、修改和处理冲突，验证旧作品无损。
-2. 打通空白起稿、退出恢复、与正式生成互斥、作者首版送审。无模型时也可以手写、保存和自主定稿，见 #358。
+2. 打通空白起稿、退出恢复、与正式生成互斥、独立送审和按准确原件回读报告。无模型时也可以手写、保存和自主定稿，见 #358。
 3. 主会话支持按委托查阅作品、代拟大纲和章节安排、派发写作及恢复结果。核对身份、隔离、来源、预算和失败语义。
 4. Director 交回 Writer 完整候选，复用第二步的编辑器采纳、接写、改写和撤销。由 Director 解释审核结果。
-5. 从空作品列表零键盘输入、点击一次拿到 Writer 的完整首章候选，另验纯手写、交替接手、并发改稿与恢复。真实模型和计量以 #17、#38 为依赖，模拟与真实效果分别留证。
+5. 从空作品列表零键盘输入、点击一次拿到 Writer 的完整首章候选，另验纯手写、交替接手、并发改稿与恢复。真实模型依赖 #17、#368、#369，模拟与真实效果分别留证。
 
 后续与 [#330](https://github.com/lyty1997/Narrative-Maestro/issues/330) 的职责边界如下。
 
@@ -465,13 +465,64 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
 - 所有 task 状态 `[x]`，对应 PR 已合主干
 - `pnpm verify && pnpm test:integration && pnpm build` 在 main 分支全绿
 - e2e 冒烟用例（M1.D.04）CI 跑通
-- 单测覆盖率：核心模块（TenantContext / Project / Chapter / usage ledger / EventStore / Gitea client / Agent 骨架）≥ 70%。[核查结果及文件范围](archive/m1-coverage.md)另列工程规则要求的 80% 核心项。当前仍有缺口，见 [#364](https://github.com/lyty1997/Narrative-Maestro/issues/364) 和 [#72](https://github.com/lyty1997/Narrative-Maestro/issues/72)。
+- 单测覆盖率：核心模块（TenantContext / Project / Chapter / usage ledger / EventStore / Gitea client / Agent 骨架）≥ 70%。[核查结果及文件范围](archive/m1-coverage.md)另列工程规则要求的 80% 核心项。沿用 [#364](https://github.com/lyty1997/Narrative-Maestro/issues/364) 的 12 组范围，行与分支分别按各组 70% 或 80% 的目标验收。由 [#370](https://github.com/lyty1997/Narrative-Maestro/issues/370) 补测并在主干候选重算。默认集和数据库集成不得混入单测分母。
 - 手动验收：fresh 环境 docker-compose 起，单人完整跑通登录态 / 默认租户 → APPROVED 路径，无阻塞错误
 - `progress.md` 追加 M1 完成条目；本文档更新对应任务状态
 
+#### 模型接入前的命令行协作
+
+[#348](https://github.com/lyty1997/Narrative-Maestro/issues/348) 从独立设计项前移为 [M1 总项 #72](https://github.com/lyty1997/Narrative-Maestro/issues/72) 的直接子项。先建立[本机 CLI](backend/services/agent-tools-spec.md)，用已有作品与章节走通开发验证。真实模型试调 #17 和网页接入 #369 各自等待首次 CLI 联验。#366、#367 的本地回放及 #368 的费用保护可独立推进。常驻服务 #349 不在本轮。
+
+2026-12-16 作者已确认 #348 的命令、授权、接口、数据与验收顺序，包括搜书、共享历史和 Director 子代理接管。实现与试用结果按下表分别验收。网页和 CLI 的权限分别核对。开发联验只接触独立测试材料。作者使用自己的书时须主动选择愿意交给外部助手的内容。
+
+| #348 直接子任务 | 直接前置 | 可独立核对的结果 |
+|---|---|---|
+| [#404 本机配对与撤回](https://github.com/lyty1997/Narrative-Maestro/issues/404) | 无 | 当前会话由作者授权，撤回或换账号后不能继续取用 |
+| [#405 读取材料](https://github.com/lyty1997/Narrative-Maestro/issues/405) | #404 | 只读所选版本，另一部同名书与后来的稿件都不能顶替 |
+| [#406 交回结果](https://github.com/lyty1997/Narrative-Maestro/issues/406) | #405 | 讨论、候选、意见可查回。重放不重复入库，不改稿或送审 |
+| [#407 网页查看](https://github.com/lyty1997/Narrative-Maestro/issues/407) | #406 | 重登可见原依据、外部来源和换稿提醒 |
+| [#408 当前助手直接联验](https://github.com/lyty1997/Narrative-Maestro/issues/408) | #407、#512、#515 | 完成 #516 跨端交接并查回结果，平台模型调用为零。#17 和 #369 都依赖此项 |
+| [#409 作者采纳](https://github.com/lyty1997/Narrative-Maestro/issues/409) | #407、#381 | 仅明确选择才进入工作稿，可撤销并追溯来源 |
+| [#512 作品检索](https://github.com/lyty1997/Narrative-Maestro/issues/512) | #404 | 按作者允许的书目检索和核对同名书，不授予读稿权 |
+| [#513 多轮讨论](https://github.com/lyty1997/Narrative-Maestro/issues/513) | #405 | 逐轮提问、交回答复，版本变化时拒收迟到回答 |
+| [#514 共享历史](https://github.com/lyty1997/Narrative-Maestro/issues/514) | #513 | 网页与 CLI 接续唯一主会话，只有获准问答可交给助手 |
+| [#515 Director 子代理](https://github.com/lyty1997/Narrative-Maestro/issues/515) | #514 | 当前 Codex 创建隔离子代理接管，换助手可继续，凭据留在主助手 |
+
+1. 直接授权单书，或先授权书目检索，再以新码核对一本书。CLI 首问、网页追问、当前 Codex 委派子代理回答，重新授权后从指定问答接续。只读选中的准确版本。交回讨论建议、候选或审阅意见，本人从网页查回。逐项验撤权、换书、迟到提交、同键重放和结果未知时的核对。
+2. 首次联验由 `pnpm test:cli:m1` 在现有隔离运行器内用可重复输入检验命令和网页。再以 `--interactive` 让当前 Codex 主动调用同一工具，依据临时样书中的独有线索写一份候选和一条意见，重登核对原文、来源和原稿。只改变线索再做一次。固定答复、助手实际调用与真实网页模型用量分别留证。不得预填答案冒充当前助手参与。
+3. 采纳外部候选复用 #381。此项不阻塞更早的 CLI 联验。#348 父项最后独立复核换稿、撤权和采纳组合。#355 仍验真实网页和用量，#402 的通用助手对照组不能接触本产品工具或答案。真实调用的材料和预算仍须单独批准。
+
+交互验证需从实际终端开始。当前 [隔离测试运行器](../scripts/test-db-runner.ts)忽略运行时子进程的标准输入，不能据现有浏览器脚本成功就判定可以交互。#408 核对输入确实到达前台工具、退出和中断可回收资源、测试用数据库与登录凭据不传给 CLI。
+
+#### 2026-12-16 契约与任务分工
+
+两张表按能力列出直接子项。按 [Issue 拆解规范](../codex-rules/rules/issue-workflow.md)复核时，原有 46 项中 40 项转为组合验收，6 项继续独立验收。首次拆分新增 102 项，后为 #348 增补 #512–#516 五项。沿 [#72](https://github.com/lyty1997/Narrative-Maestro/issues/72) 的子任务和直接前置去重，本轮共有 113 个待验收叶子。父子关系表示范围归属，各叶子仅等待自身列出的直接前置。父级另验组合、失败处理与全量回归。以 GitHub 当前任务树和依赖为准。
+
+- **先用 CLI 联验。** [#410](https://github.com/lyty1997/Narrative-Maestro/issues/410) 验本机连接边界，#411、#412 分别验授权裁决和网页操作。#405 取材后，#413、#414 分别验交回和回执，#407 验网页查阅。[#415](https://github.com/lyty1997/Narrative-Maestro/issues/415) 的固定回归通过后，由当前助手实际完成 [#416](https://github.com/lyty1997/Narrative-Maestro/issues/416)。[跨端联验 #516](https://github.com/lyty1997/Narrative-Maestro/issues/516) 在 #416、#512、#515 后实际验证同名搜书、重登续问和子代理接管，三项实测与回归均汇入 #408。技术契约已确认。
+- **可独立准备。** #417 验流式结束，#423 验计价，#424 验原章定位，#444 验零输入建书建章，#448 验原件解码，#464 验孤立写作扫描，#489 验离线评分，#251 只验恢复设计。#370 下的 #496–#506 分别补测 11 个未达标组，父项重算全部 12 组。无任务前置不代表已获外呼或交付授权。
+
+| 直接父项 | 直接子项 | 按子任务顺序列出的责任 |
+|---|---|---|
+| [#17](https://github.com/lyty1997/Narrative-Maestro/issues/17) 模型网关 | [#366](https://github.com/lyty1997/Narrative-Maestro/issues/366)、[#367](https://github.com/lyty1997/Narrative-Maestro/issues/367)、[#511](https://github.com/lyty1997/Narrative-Maestro/issues/511) | 流式终帧和重试、计价版本、授权后的单独真实试调 |
+| [#38](https://github.com/lyty1997/Narrative-Maestro/issues/38) 费用保护 | [#368](https://github.com/lyty1997/Narrative-Maestro/issues/368) | 独立预留与核对。生产保护继续由 #38 负责 |
+| [#72](https://github.com/lyty1997/Narrative-Maestro/issues/72) 公共能力 | [#369](https://github.com/lyty1997/Narrative-Maestro/issues/369)、[#370](https://github.com/lyty1997/Narrative-Maestro/issues/370)、[#374](https://github.com/lyty1997/Narrative-Maestro/issues/374) | 本地网页接线、核心覆盖率、有效批准读取 |
+| [#357](https://github.com/lyty1997/Narrative-Maestro/issues/357) 原章与目录 | [#371](https://github.com/lyty1997/Narrative-Maestro/issues/371)、[#372](https://github.com/lyty1997/Narrative-Maestro/issues/372)、[#373](https://github.com/lyty1997/Narrative-Maestro/issues/373) | 稳定定位、编排恢复、顺序与剧情归属 |
+| [#351](https://github.com/lyty1997/Narrative-Maestro/issues/351) 三类历史 | [#375](https://github.com/lyty1997/Narrative-Maestro/issues/375)、[#378](https://github.com/lyty1997/Narrative-Maestro/issues/378)、[#379](https://github.com/lyty1997/Narrative-Maestro/issues/379) | 留稿、恢复、安排确认与待整理范围 |
+| [#350](https://github.com/lyty1997/Narrative-Maestro/issues/350) 作者工作台 | [#376](https://github.com/lyty1997/Narrative-Maestro/issues/376)、[#377](https://github.com/lyty1997/Narrative-Maestro/issues/377)、[#380](https://github.com/lyty1997/Narrative-Maestro/issues/380)、[#381](https://github.com/lyty1997/Narrative-Maestro/issues/381)、[#382](https://github.com/lyty1997/Narrative-Maestro/issues/382)、[#383](https://github.com/lyty1997/Narrative-Maestro/issues/383) | 手写、计划提案、候选、采纳、零输入、交替接手 |
+| [#352](https://github.com/lyty1997/Narrative-Maestro/issues/352) 旧作迁入 | [#384](https://github.com/lyty1997/Narrative-Maestro/issues/384)、[#385](https://github.com/lyty1997/Narrative-Maestro/issues/385)、[#386](https://github.com/lyty1997/Narrative-Maestro/issues/386) | 原件、预览后采用、原定稿与缺章摘要 |
+| [#353](https://github.com/lyty1997/Narrative-Maestro/issues/353) 档案取材 | [#387](https://github.com/lyty1997/Narrative-Maestro/issues/387)、[#388](https://github.com/lyty1997/Narrative-Maestro/issues/388)、[#389](https://github.com/lyty1997/Narrative-Maestro/issues/389)、[#390](https://github.com/lyty1997/Narrative-Maestro/issues/390) | 授权、分批阅读、裁决、跨卷与揭晓 |
+| [#354](https://github.com/lyty1997/Narrative-Maestro/issues/354) 故障恢复 | [#251](https://github.com/lyty1997/Narrative-Maestro/issues/251)、[#328](https://github.com/lyty1997/Narrative-Maestro/issues/328)、[#391](https://github.com/lyty1997/Narrative-Maestro/issues/391)、[#392](https://github.com/lyty1997/Narrative-Maestro/issues/392)、[#393](https://github.com/lyty1997/Narrative-Maestro/issues/393)、[#394](https://github.com/lyty1997/Narrative-Maestro/issues/394) | 设计、写作进程、受审原件、停止、重试与实际演练 |
+| [#358](https://github.com/lyty1997/Narrative-Maestro/issues/358) 定稿 | [#395](https://github.com/lyty1997/Narrative-Maestro/issues/395)、[#396](https://github.com/lyty1997/Narrative-Maestro/issues/396) | 按准确版本联动、提交时的顺序复核 |
+| [#359](https://github.com/lyty1997/Narrative-Maestro/issues/359) 导出 | [#397](https://github.com/lyty1997/Narrative-Maestro/issues/397)、[#398](https://github.com/lyty1997/Narrative-Maestro/issues/398) | 清单一致、文件和来源保真 |
+| [#355](https://github.com/lyty1997/Narrative-Maestro/issues/355) 组合验收 | [#399](https://github.com/lyty1997/Narrative-Maestro/issues/399)、[#400](https://github.com/lyty1997/Narrative-Maestro/issues/400)、[#401](https://github.com/lyty1997/Narrative-Maestro/issues/401)、[#402](https://github.com/lyty1997/Narrative-Maestro/issues/402)、[#403](https://github.com/lyty1997/Narrative-Maestro/issues/403) | 网页新书、旧作续写、大材料、匿名对照、同一候选回归 |
+
+**先解除共同依赖。** #371 稳定原章后，#372、#374、#375 分别交付目录、当前决定读取和准确快照。#374 使用固定决定记录，不等 #395 的写入，避免陪写与定稿互相等待。#375 的 #432 先支持手写与计划，之后 #378 和 #379 分别验证恢复及待整理。#328 可先查孤立任务，其中 #469 等写作尝试 #446 和扫描 #464，避免把未派发、失权和外呼结果未知混为一类。
+
+**本地实测。** #408 先验助手主动使用 CLI，#368 独立验每次外发前的费用保护。二者通过后 #369 验隔离配置、网页请求和账本回读。#17 下的 #511 等 #408、#366、#367 通过后单独试调真实服务。网页实测只在隔离的本地网页登录，沿用会话与租户隔离。#38 的一般限流、正式登录保护、安全审计与监控继续把关公开试用，不阻塞本机试用。#343 的门槛不变。真实外呼先提交独立故事、模型与价格版本、调用范围、重试及费用上限，单独确认后再执行。
+
 #### 作者路径与新增必验项
 
-[M1 总项 #72](https://github.com/lyty1997/Narrative-Maestro/issues/72) 直接跟踪以下九项。#157、#162 原边界和验收保持不变。新增接口、状态、数据、错误和费用处理先确认设计，再拆实施任务。模拟回归、单独试调和网页实测分别留证。
+[M1 总项 #72](https://github.com/lyty1997/Narrative-Maestro/issues/72) 直接跟踪上文的 #348、以下九个功能项，以及 #369、#370、#374。#157、#162 原边界和验收保持不变。模拟回归、命令行联验、单独试调和网页实测分别留证。
 
 | 功能 | 正常路径和反例 |
 |---|---|
@@ -479,16 +530,18 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
 | [#351 三类历史](https://github.com/lyty1997/Narrative-Maestro/issues/351) | [正文、大纲、分章细纲](frontend/editor-and-author-mode.md)逐项撤销重做、重开、比较和恢复。大纲改到第 10 章还钥匙，能识别仍写第 8 章的旧细纲，按作者选择使用，核对待整理原件。 |
 | [#352 迁入](https://github.com/lyty1997/Narrative-Maestro/issues/352) | 五类 Markdown 与 TXT、单章与整书、三种编码、卷章切分修正、同章差异、半稿、批量确认和缺章摘要。换稿后旧勾选不能批准，换账号不可读。 |
 | [#353 作品档案](https://github.com/lyty1997/Narrative-Maestro/issues/353) | 在 #352 上按 [Director §5](backend/agents/director-spec.md) 验证阅读覆盖、来源与冲突。只改变前卷唯一线索，核对答案和续文依据随之变化。漏读、缺证、撤权、旧结果均不得误报完成。 |
-| [#354 自助恢复](https://github.com/lyty1997/Narrative-Maestro/issues/354) | [#328](https://github.com/lyty1997/Narrative-Maestro/issues/328) 核对写作进程意外退出。[#251](https://github.com/lyty1997/Narrative-Maestro/issues/251) 交审核失败恢复设计，另拆实现。实际演练重新打开、找回已存内容、继续手改与主动重试。两窗口、结果或费用未知时不重复扣费、不误清新稿。 |
+| [#354 自助恢复](https://github.com/lyty1997/Narrative-Maestro/issues/354) | [#328](https://github.com/lyty1997/Narrative-Maestro/issues/328) 核对写作进程意外退出。[#251](https://github.com/lyty1997/Narrative-Maestro/issues/251) 交审核失败恢复设计，#391–#394 分别交付受审原件、主动停止、恢复与故障演练。实际演练重新打开、找回已存内容、继续手改与主动重试。两窗口、结果或费用未知时不重复扣费、不误清新稿。 |
 | [#357 编排](https://github.com/lyty1997/Narrative-Maestro/issues/357) | [编辑规范](frontend/editor-and-author-mode.md)核对两卷同号、跨卷移动、插入、删除恢复、历史回源。番外是否参与顺序与是否属于剧情分别验证。 |
 | [#358 自主定稿与跳写](https://github.com/lyty1997/Narrative-Maestro/issues/358) | 接 #350、#357。关模型后独立定稿，重开核对准确版本与零调用。缺前章可写可存，新增定稿不能抢先。预写与未来章约束后续、不能泄露秘密。 |
 | [#359 导出](https://github.com/lyty1997/Narrative-Maestro/issues/359) | 接 #357。核对三种选择、两种格式、章卷全书与 ZIP，缺章和未同步提示。同名同号不串稿。 |
-| [#355 实测与对照](https://github.com/lyty1997/Narrative-Maestro/issues/355) | 汇合 #350、#351、#353、#354、#357–#359 和真实模型及配额前置 #17、#38。下述路径缺一不可。 |
+| [#355 实测与对照](https://github.com/lyty1997/Narrative-Maestro/issues/355) | 汇合 #350、#351、#353、#354、#357–#359 和真实模型及费用前置 #17、#368、#369。下述路径缺一不可。 |
 
 **分项和组合验收。** #351 用固定卷章记录验证历史和计划归属，#352 用既定文件验证迁入，#357 给出稳定身份、顺序、独立篇分类与选章结果，#359 核对文件。独立篇真实定稿归 #358，实际下载归 #359。下列需要多入口的往返由 #355 在同一候选上完成，不增加反向前置。
 
 - 两卷同号，先拟后移、插章占号、旧建议迟到和未建章计划均不串章。旧报告仍能回源。双窗口交换插章与批准顺序，自主定稿和审后批准各跑一次。未完成番外不误挡主线。
-- 依[定稿判据](frontend/editor-and-author-mode.md)依次另存 B、换正式版、取回历史 A、批准 B。每步重开核对目录、顺序、下一章实际输入和导出，结果依次为 A、缺口、缺口、B。同文回退不继承批准。
+- A 已定稿，保存 B、送审 B、收到报告仍按 A，作者决定采用 B 后才按 B。审核 A 时写 B 可定稿并选择同时停止 A。分别交换插章、定稿、取消、交回、服务重启的先后。定稿失败不取消 A，取消成功后不重发。送审 B 后写到 C，明确用 B 定稿仍保留 C。修改意图后可直接定稿并保留旧报告。
+- 三类材料按编辑日留开头和收尾，持续写作每 15 分钟保留有变化的版本。跨日及 30 天边界核对阶段稿、手动留稿、被引用稿与本机待同步稿。授权第一卷后改定稿、插章、调卷及撤权，检查取材只跟随已授权原章的新定稿。下载正文和另存说明对应同一清单。
+- 旧数据兼容组按[定稿判据](frontend/editor-and-author-mode.md)依次另存 B、换正式版、取回历史 A、批准 B。每步重开核对目录、顺序、下一章实际输入和导出，结果依次为 A、缺口、缺口、B。同文回退不继承批准。
 - 交换改稿与完整候选返回的先后，重开均可只读对照，旧范围零写入、原委托零重发。另撤权验证不可读。无模型时验手写、恢复和自主定稿。
 - 迁入百章缺第 37 章，先确认其余 99 章。按[缺章规则](backend/agents/director-spec.md)补摘要、找回矛盾原件、搁置再撤销摘要，分别核对顺序占位和取材。按 [Reviewer §6.2](backend/agents/reviewer-spec.md)变更角色与读者揭晓时点，另验合理铺垫、撤销、换卷同号及审核中改计划。
 - 迁入、修改、导出并重新迁入。单独正文核对清单与原文，完整 ZIP 另核五类归属、同章两稿、预写和摘要。下载期间换稿调卷、空稿、未同步、同名文件和四类来源标识均纳入。确定性回归与下列真实验收分别留证。
@@ -499,7 +552,7 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
 - **新书**。真实网页分别验两条路径。从空列表零键盘一键委托，核对唯一任务和 Writer 的完整首章候选。另从灵感对话起草并定下大纲和分章细纲，完成一章写作、实际审核及作者明确批准。两条路径分别留存模型、调用、计量、作品、章与结果，后一路另核正文版本、审核报告和审批资格。模拟、预设演示或另一条路径不能代签。
 - **已有作品**。独立故事含五类 Markdown、至少两卷、30 章完整正文和第 31 章半稿。用真实模型查人物、设定、进展与伏笔，回到前卷唯一证据。保留原文接完半章并起草下一章。修改前文并重新确认，隔日重登无需重述背景，按最新有效证据回答、续写。核对实际写作输入。
 - **大材料**。约 50 万正文字符也用真实模型验证分批读取、覆盖清单、中断续读、版本变化和增量更新。核对重试、未读范围与实际费用。此规模不限制作者导入规模，也不能代替 M2 质量试验。
-- **通用 Agent 对照**。选定一款常用通用 Agent，直接提供相同测试材料和任务，约束相近资源，不给对照组提供本产品档案或工具。匿名评阅人物状态、伏笔与回收、原文定位、续写遵循程度，记录重复解释和纠正次数。产品漏掉对照找出的预定关键事实即判退。用独立答案预列必要事实，加入产品与对照共同遗漏的反例，双方都漏也判退。保留独立判据、输入版本、原文位置、脱敏结果和费用。无需先实现外部客户端接入。
+- **通用 Agent 对照**。选定一款常用通用 Agent，直接提供相同测试材料和任务，约束相近资源，不给对照组提供本产品档案或工具。匿名评阅人物状态、伏笔与回收、原文定位、续写遵循程度，记录重复解释和纠正次数。产品漏掉对照找出的预定关键事实即判退。用独立答案预列必要事实，加入产品与对照共同遗漏的反例，双方都漏也判退。保留独立判据、输入版本、原文位置、脱敏结果和费用。另开干净会话，排除 #408 联验历史、答案和工具权限。
 
 ---
 
@@ -575,7 +628,7 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
 | M3.C.05 | [灵感同步 §6](frontend/pwa-offline.md)，跨设备重放、版本冲突、离线换书与换账号验证 | 待估 | M3.C.04 |
 | M3.D.01 | M3 e2e 追加（启用 Stylist + 故意触发 F2 验证降级 + 熔断） | 2 PD | 全部 |
 
-M3 核验 Stylist 正常润色、F1/F2 降级和五层恢复。另验手机离线记录、跨端取回、账号隔离、未来素材选入和改稿冲突。家里电脑关机仍能记录，不因同步触发 AI。[外部入口 #348](https://github.com/lyty1997/Narrative-Maestro/issues/348) 与[常驻服务 #349](https://github.com/lyty1997/Narrative-Maestro/issues/349) 的交付期次另定。
+M3 核验 Stylist 正常润色、F1/F2 降级和五层恢复。另验手机离线记录、跨端取回、账号隔离、未来素材选入和改稿冲突。家里电脑关机仍能记录，不因同步触发 AI。[外部入口 #348](https://github.com/lyty1997/Narrative-Maestro/issues/348) 的本机 CLI 归 M1，[常驻服务 #349](https://github.com/lyty1997/Narrative-Maestro/issues/349) 的交付期次另定。
 
 ---
 

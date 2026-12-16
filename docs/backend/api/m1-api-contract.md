@@ -26,7 +26,7 @@ DTO 是跨网络传输的数据结构体。它类似 C 里的 `struct`：字段�
 
 ### 1.1 Base URL 与版本
 
-- API base path：`/api/v1`
+- 网页业务 API base path 为 `/api/v1`。本机 CLI 专用路径只适用 §10.7。
 - 健康检查：`GET /healthz`（不放在 `/api/v1` 下，便于负载均衡和容器探活）
 - 请求 / 响应默认都是 JSON：`Content-Type: application/json; charset=utf-8`
 - 时间字段统一 ISO 8601 UTC 字符串，例如 `2026-05-09T13:20:00.000Z`
@@ -812,7 +812,7 @@ packages/shared/src/api/
 
 本节描述已交付或已定义的基础链路，从登录和项目创建到灵感对话、大纲、章节写作、文本审核及作者决定。当前接口不含五类材料迁入、GraphBuilder、Stylist、图谱可视化、完整结构化审核、支付或管理后台。
 
-**M1 产品增量与接口分开验收。** [验收范围 §4.5](../../implementation-plan.md)纳入 #350–#355 和 #357–#359。§10.1 仅为委托和手写送审的候选契约。历史恢复、Markdown / TXT 迁入导出、批量确认、缺章摘要、完整阅读、故障自助恢复、目录编排、顺序检查与自主定稿尚需确认各自接口、状态、数据和错误语义。已有定稿确认和自主定稿都不得伪造审核通过。
+**范围与交付状态。** 表中是既有入口。2026-12-16 确认的 [M1 增量](../../implementation-plan.md)见 §10.1–10.6，包含对 §7–9 的专门扩展。实现按 [#72](https://github.com/lyty1997/Narrative-Maestro/issues/72) 分项验收，确认设计不代表已经部署。既有请求和存量结果按原契约读取，遇到旧命令不能证明作者本次授权的情形按 §10.4 拒绝。
 
 M1 认证由**后端自管 session**（方案甲，见 §1.3a）：dev-only 登录写 `sessions` 表 + 下发 cookie，后端校验 session 推导 `TenantContext`。本项目不自研注册、邮箱验证、密码 hash；M1 不跑 NextAuth 运行时（`sessions` 表保持 NextAuth 兼容，真 OAuth 留 Phase 2）。
 
@@ -1036,7 +1036,7 @@ M1 固定同步返回，`response_mode` 只接受字面量 `"sync"`。`"stream"`
 输入被阻断时不写消息、不调用 provider；provider、计量或输出安全失败时已持久化的安全 user message 保留，且不得
 伪装成整次操作未发生。同 key 的 `failed_retryable` reclaim 复用原 `task_id`、user anchor 与 Director message ID，
 不创建新任务、不重复 user/event；若完整 reply 与成功证据已提交，则严格恢复 success；若只有 user 且 anchor 仍为当前
-末尾，才允许同 task 重试 provider。anchor 已后移或项目已推进时，同 key 也必须 final
+末尾，还须确认原尝试没有执行且费用许可仍有效，才能按[网关 §4](../services/llm-gateway-spec.md)受控重试。anchor 已后移或项目已推进时，同 key 也必须 final
 `director.turn_superseded`。物理 provider attempt 可能多次，usage 必须逐次记账；消息对保持 exactly-once。
 
 **终态证明**：同 key 命中已持久化 `failed_final` 并重放错误时，响应附带
@@ -1732,8 +1732,7 @@ Rule 快照。Rule 必须命中 Chapter 的 tenant / project / `chapter_number` 
   `writer.output_prepared` 检查点校验 chapter / base / 当前正文实算 hash，并要求检查点的 `final_call_id /
   usage_event_ids` 与 append-only usage journal 精确一致。证据全部一致才可复用对应 SHA 补做最终事务且不再调用
   provider。ref 已前进却证据缺失，或检查点多义 / 与 usage 不一致时必须 fail closed，交冲突 / #37 对账；ref 未前进
-  且没有匹配检查点（包括哈希不同）只表示没有可恢复输出，可按同 key 正常重试 provider。任何路径都禁止仅凭“当前正文
-  看起来相同”猜测归属。
+  且没有匹配检查点（包括哈希不同）只表示没有可恢复输出。先按原尝试核对，不能凭此重新外呼或按同文猜测归属。可安全重试的前提见[网关 §4](../services/llm-gateway-spec.md)，孤立任务按[服务端恢复](../agents/writer-spec.md)处理。
 - M1 同一 `task_id` 的计量重试预算固定为最多 6 条已提交 usage 的物理 attempt；当前单次 Gateway 调用最多产生 2 条，
   因此严格恢复未命中后，Writer 必须在 plan / Context / streaming 状态迁移 / provider 之前按 append-only usage journal
   预留最坏 2 条容量。已有数量加 2 超过 6 时，不得再次调用 provider，返回
@@ -2564,9 +2563,9 @@ M1 API 相关任务完成时必须满足：
 - 后端结构化日志覆盖 request start / completed / failed，且不包含正文全文、完整 prompt、cookie、CSRF token、provider key。
 - 前端 fetch wrapper 自动生成 / 传递 `trace_id`，并保留 `request_id` / `trace_id` 供错误 toast 展示“错误编号”。
 
-### 10.1 Director 组织起草与作者手写的契约候选
+### 10.1 Director 组织起草与作者手写
 
-[产品方向](../../frontend/director-and-author.md)已确认。以下是对 §7.1–7.5、§8.3–8.4、§9 的待确认增量。尚未开放新协议。
+[作者操作](../../frontend/director-and-author.md)和以下接口已确认。新增命令的权限、写入和错误约束见 §10.2–10.6。
 用明确的委托动作区分讨论、写候选稿、采用和送审。作者的一次起草委托足以让 Director 组织内部任务，不要求逐步确认。
 
 #### 无输入启动
@@ -2593,7 +2592,7 @@ M1 API 相关任务完成时必须满足：
 | `chapter_plan` | 已有章按稳定身份定位，未建章按独立计划归属定位。`chapter_number + volume_id` 仅作原路径位置提示，不能在重排后用来认领目标。修改带 `rule_id + revision`。可选 `outline_id + outline_revision` | `{kind: "chapter_plan", plot?, narration?, ending?}`，至少一项 |
 | `chapter` | `chapter_id + chapter_revision + base_git_ref + draft_revision`。动作 `action` 为 `auto / discuss / draft / continue / rewrite`。范围 `scope` 为 `book / chapter / selection` | 讨论可以仅回复文字。委托写作返回 `{kind: "writing", writing_id}`，指向本次任务 |
 
-- 新建与修改都要在采纳时复核原目标、版本和归属。另一章占用原显示号时不得改到该章。未建章计划的标识和后续关联契约随 #357、#351 确认。
+- 新建与修改都要在采纳时复核原目标、版本和归属。另一章占用原显示号时不得改到该章。未建章先用独立计划身份，作者确认关联后才绑定原章，见 §10.3。
 - `draft` 输出完整一章，`continue` 只输出续文，`rewrite` 按本章或选段范围改写。快捷操作直接携带明确动作。
   自由对话使用 `auto`，由 Director 理解意图，明确的本章起草请求可在本轮内派发候选任务。`discuss` 只读。目标不明先请作者点选。不得从历史消息、引文、书稿或模型返回的标识中推导授权。
   只问问题不产生写作任务。每次委托最多一个 Writer 子任务。只读旁路不参与调度。
@@ -2615,16 +2614,16 @@ M1 API 相关任务完成时必须满足：
    不写正式设定。Writer 仅执行该任务。主回复与唯一写作请求同一事务提交，随后释放主会话的回合锁。任务进度附着于原回复，不向对话尾部乱插消息。
 2. 新增只读 `GET /api/v1/projects/{project_id}/director/writings/{writing_id}`，按登录用户、租户、项目与未删除目标章校验。不可见统一
    `404 director.writing_not_found`。使用 `Cache-Control: no-store`。响应含 `writing_id, chapter_id, action, status, basis`，
-   `basis` 给出实际使用的材料及其版本。状态候选为 `queued / running / outcome_unknown / ready / failed / superseded`。
+   `basis` 给出实际使用的材料及其版本。状态为 `queued / running / outcome_unknown / ready / failed / superseded`。
    `ready` 或下述仅供对照的合格结果可读 `text` 及可选的 `outline, chapter_plan`。失败给出可转译的原因，不把长正文放入消息列表。正文遵守编辑器 500,000 码点上限。
 3. 受管任务以稳定的 `writer_task_id` 认领、续租和恢复。使用 `writer_proposal`，沿用 Writer 的上下文、网关、计量和内容检查，
    不走 §7.5 会自动写版本并触发审核的 `/generate`。外呼前登记本次尝试，物理调用逐次计量。租约过期只允许接手核对。
    无法证明外呼结果时进入 `outcome_unknown`，只读对账，不盲目重发。确认未执行或已有可核对结果后，才按原身份继续或恢复。写回前复核执行权、作品可写性与依据。
    `superseded` 不能直接应用。只有原任务已派发、归属可核实、交回时执行权有效，且唯一变化是作者改稿，才可保留经检查的完整结果供只读比较。先回结果后改稿、先改稿再回结果，两种顺序重开时均能看到原依据和候选，均不得用旧选区写回。未派发、执行权已失的迟到提交、残缺或检查未通过的输出不产生可读候选。每次读取重新验权，撤权后原文和候选一并隐藏。不得借对照恢复执行权或清理作者稿件。
 4. 重连先按原消息身份与写作引用读取，不重新派发。明确终态失败后再发起的新委托用新键。“换一版”同理。主消息成功只表示已安排，
-   只有可应用的 `ready` 结果才提示可以采纳。只读比较与可应用的具体响应表达待确认。无论在哪一步失败，均能继续手写。
+   只有可应用的 `ready` 结果才提示可以采纳。新增 `usage_mode`，取 `apply / compare / none`。只有仍匹配的 `ready` 可为 `apply`。仅因改稿失效且满足上条全部条件时为 `compare`。其余为 `none`，不回传正文。无论在哪一步失败，均能继续手写。
 5. 采纳走已有编辑器，复核当前身份、章、原始依据、编辑代次、范围与选区。整章先对比，续写只插入新增部分，选段改写只替换选中原文。
-   导入前校验合并后的整章码点和请求字节上限。超限可读、可另存，不截断。导入为工作稿后可撤销和继续编辑。实际采纳的文字保留来源，单纯讨论、查看、拒绝或撤销不能冒充成稿采用。保存本章安排、首版送审与最终通过分别由作者确认。任何重放均不能再次应用。审核后由 Director 解释结果。
+   导入前校验合并后的整章码点和请求字节上限。超限可读、可另存，不截断。导入为工作稿后可撤销和继续编辑。实际采纳的文字保留来源，单纯讨论、查看、拒绝或撤销不能冒充成稿采用。保存本章安排、送审与定稿分别由作者确认。任何重放均不能再次应用。审核后由 Director 解释结果。
 
 #### 手改与采纳共用的数据路径
 
@@ -2637,19 +2636,92 @@ M1 API 相关任务完成时必须满足：
 
 #### 允许作者从空白起稿
 
-- 使用 §7.5 现有创建章节命令，`rule_id` 可省略。除原有可编辑状态外，仅对 `BACKLOG` 且 `draft_substate=null`、
-  `git_ref=null` 且无正式历史的章节开放草稿 PATCH 和 discard。服务端在同一章节锁内核实，保留 #329 冲突优先级与显式采用约束。
-  已知章节 revision 配 null 引用是合法依据，依据未知仍拒绝。空串是稿，打开空白时不主动 PATCH。
-- 旧 `/generate` 同章保护双向生效。Writer 从 BACKLOG 开始前，在状态迁移锁内检查无服务端工作稿，已有稿含空串拒绝直接生成正式版本，
-  沿用 `409 chapter.invalid_transition`。先进入生成则后到的手稿写入沿用 `422 chapter.edit_not_allowed`，保留本地稿。
-  本机另有未同步稿时先阻止本机生成。其他设备不可见的本地稿一旦发现依据变化必须提供取回途径。
-- 仅在本节的首版送审路径中，作者首次 publish 可由上述无正式版的 BACKLOG 进入 REVIEWING。要求非空白已同步草稿、`submit_for_review=true`、
-  本章 `review_rule_id + review_rule_revision`。空白正文沿用 `400 request.validation_failed`，未选择送审沿用
-  `422 review.intent_requires_review`。安排可以手写，Writer 的细纲必填条件不用于工作稿保存。
-  不放开 revert、审核决定或普通状态更新命令。既有状态上的版本保存规则保持不变。
-- 在外部写入前及最终事务分别核实来源、三项版本、状态与本章安排。沿用内容安全、幂等、失败恢复与关联事件。
-  首版来源为作者，版本登记、当前稿清理、状态推进与 `review.auto_requested` 只在同一最终事务成功后生效。
-  失败、断线或其他写者抢先提交均不可误清新稿，禁止补造 Writer 任务和审核结论。
+- 复用 §7.5 创建章节，`rule_id` 可省略。工作稿读、改、弃扩展到从未有正式版的 BACKLOG、审核中的独立稿、退回修改、搁置后手改以及核实安全的暂停态。旧 USER_REVIEW / APPROVED 保持支持。打开空白不发写请求，空串表示作者已存的空稿。未决外部写入不得放行相冲突的操作。
+- 沿用 #329。保存依次核对草稿版本、章节版本、文件引用和原始依据。把工作稿换成正式版依次核对章节版本、文件引用、草稿版本和原始依据。已知版本的空引用合法，缺证不能当成首次创建。只有作者比较并确认后的那次 PATCH 可以带 `adopt_current_base: true`，丢弃和定稿不得顺便采用。
+- 旧 `/generate` 开始时持同一章节锁检查无服务端工作稿。已存空稿也拒绝整章直写，返回 `409 chapter.invalid_transition`。直写先进入 streaming，后到 PATCH 仍返回 `422 chapter.edit_not_allowed`，保留本机稿。只产候选的任务不占工作稿。安全恢复见[写作服务](../agents/writer-spec.md)。
+- 首次请 AI 检查也走 §10.4，提交非空白、已同步的准确原稿和作者核对的本章安排。检查不写正式版，不清工作稿。自主定稿无需先送审或填写安排。
+
+### 10.2 通用读写与身份
+
+下表简称 P 为 `/api/v1/projects/{project_id}`，C 为 `/api/v1/chapters/{chapter_id}`。在 §1 的登录会话、跨站请求防护、请求追踪与幂等规则下执行。调用方只传要操作的业务对象，不选择账号和租户。新增业务对象由服务端分配 UUID。沿用已有版本类型和首版空值语义。所有读取和回放重新核实可见性，正文、候选、历史和下载响应禁止缓存。资源跨作者、跨作品或归属失配统一返回对应 404。
+
+- 新增 POST 的操作名按本节各表登记到共享幂等清单。键仍为操作名加 UUIDv7。请求摘要覆盖目标、动作、全部预期版本、选择范围、授权和可选联动的准确请求。相同操作同参回原回执，异参沿用冲突码。异键仍核对资源的业务唯一性，GET 不发起任务。原有高频 PATCH 沿用版本比对。后续只读查回不得暗中重试。
+- `GET C/workbench` 并列回读章节版本、文件依据、当前正式版本、工作稿或无稿、有效作者决定或待核原因、送审原件与进度、当前可用报告、未结核对项。审核交回不代替作者决定。区分章节行版本、正文版本、目录版本、审核请求身份。§7 既有严格响应不追加未知字段。
+- 先核实身份、操作和选择，再按作品目录与顺序、目标章、关联决定和请求的固定次序加锁。外部写入前核一次，最终事务再核一次。不要持数据库锁等待模型或文件服务。失败保留原稿及核对证据。只有最终提交成功才生效、清理精确匹配的稿并回读结果。存储和相同内容复用见[数据模型 §8](../data/data-model.md)。
+
+### 10.3 目录、历史与采纳
+
+| 接口和操作名 | 调用条件 | 结果与竞争处理 |
+|---|---|---|
+| `GET P/catalog`、`POST P/catalog/changes` · `catalog.change` | 写入带目录版本、动作和稳定目标。插入、移动或恢复带目标卷及相邻章锚点。显示编号、顺序参与和剧情归属分别设置 | 返回目录版本、原章、显示号、卷、有效顺序与两项归类。缺失锚点或并发重排返回 `409 catalog.revision_conflict`。纯改显示号不阻止定稿 |
+| `GET P/materials/{kind}/{id}/versions` 与其下 `/{version_id}` | 正文、大纲条目、本章安排各自按稳定身份分页，取回所选原文 | 预览零写入，含来源、时间、操作与可恢复性。相同内容不代表同一决定 |
+| 同一材料下 `POST .../versions`、`POST .../restorations` · `material.version.create`、`material.restore` | 手动留稿引用准确已存版本，可选名称。恢复带所选历史和当前编辑依据，正文还比工作稿 | 保留恢复前原件与较新历史。只产生工作稿或待确认编辑版。竞争沿用章、草稿、大纲、安排版本错误 |
+| 同一材料下 `POST .../confirmations` · `material.confirm` | 确认大纲或安排的准确版本、关联与作者选定的变更，未建章计划使用独立身份 | 保存该次原文、上游版本与待整理范围。不能以确认安排批准正文，普通暂存不触发分析 |
+| `POST C/draft/adoptions` · `chapter.draft.adopt` | 候选、章节和草稿版本、文件引用、动作、源和目标范围。按 Unicode 码点左闭右开，整章替换先对比 | 原依据仍匹配才把采纳、来源与新工作稿一起写入。冲突沿用精确版本码，其他过期选区返回 `409 director.proposal_stale`。不能按相同句子猜位置或重复应用 |
+
+### 10.4 送审、定稿、取消与恢复
+
+| 命令和操作名 | 明确输入 | 生效边界 |
+|---|---|---|
+| `POST C/review-requests` · `chapter.review.request` | 准确章节版本与原文件引用，选择已同步工作稿及其版本或当前正式版本，带作者核对的本章安排及版本 | 冻结原文、意图和实际依据，返回请求、受审对象与进度。同一在审原件重放原请求。空白正文拒绝。首次送审可没有正式版 |
+| `POST C/finalizations` · `chapter.finalize` | 选择 `direct` 或 `reviewed`，带章节版本及明确原件。当前工作稿带草稿版本与文件依据，正式版带版本身份。审后另带请求、报告、送审稿与作者核对时的当前依据 | 当前版本与明确决定一起提交，回读本次方式、批准原件与保留的其他稿。可选 `stop_review_request_id` 和对应原版身份，精确指定要联动停止的旧审核 |
+| `POST C/review-requests/{request_id}/cancel` · `chapter.review.cancel` | 只针对指定请求及原件，不能改用最近一条 | 返回已取消或原已结束状态。取消不撤回批准，不删除报告，不保证已发出的调用免费 |
+| `POST C/review-recoveries` · `chapter.review.recover` | 章节版本、当前失败请求、终局失败事件、`retry_original` 或 `resume_editing`。重试另验本次额度与授权 | 202 新请求关联原失败，或 200 继续手改。旧失败不可改写。重放、冲突、冷却和待核按[审核服务 §11](../services/auto-review-spec.md) |
+
+1. 直接定稿由作者核对准确原文，不要求有报告、安排或模型。保留已有报告，标明“本次未送审”。安排或意图变了也可选择此路。审后决定须匹配受审原文、报告及仍有效的依据，失配用 `409 review.report_stale`。不得悄悄改走直接定稿。
+2. A 已批，送审 B，再保存 C。显示 B 与 C 的差异。若只有工作稿变成 C，可明确选择检查过的 B 定稿，保留 C 及其原始依据。之后 C 按 #329 复核。作者确认后另一窗口又写 D 时冲突，禁止清理或批准 D。当前无正式版也不得靠审核结果填补。
+3. 两条路径均执行内容安全检查并在决定生效时读取最新跨卷前序。缺口返回 `409 chapter.predecessor_gap` 与首个可见缺口，决定和联动取消同时失败。定稿成功时对指定旧请求同事务裁决，已经结束的保留真实结局。单独取消不要求定稿成功。
+4. 旧 `/review-decisions` 只处理可由旧协议证明的当前正式版，仍须重查顺序。旧 `/publish` 和 `/revert` 的关闭重审限制不转嫁到新命令。旧式发布、回退或生成会替换有效定稿却无法证明这次替换选择时，外写前返回 `409 chapter.invalid_transition`。保留旧回执及真实的未批准历史换版，见[定稿判据](../../frontend/editor-and-author-mode.md)。普通状态迁移无权批准。
+
+### 10.5 迁入、授权、阅读与导出
+
+| 接口与操作名 | 需要核对的依据和返回结果 |
+|---|---|
+| `POST P/imports` · `import.create`，`GET P/imports/{id}` | 普通可写作品接受五类原件，返回可核对的编码、分段、卷章、版本与待处理项。迁入本身不启动付费分析 |
+| `POST P/imports/{id}/apply` · `import.apply` | 携预览版本、选中项、目标身份与原版本。采用原件、确认旧定稿、确认或撤销缺章摘要须分别明确选择，逐章关联准确版本。受影响的陈旧选择返回 `409 import.preview_stale`，不重复建章 |
+| `POST P/reading-grants`、`POST P/reading-grants/{id}/revoke` · `reading.authorize`、`reading.revoke` | 按当时清单授权或撤回，返回材料身份、范围及授权代次。已选原章可沿用新定稿。新增材料另选。读取许可与本次费用许可分别记录 |
+| `POST P/readings` · `reading.start`，`GET P/readings/{id}` | 授权代次、估算时的材料版本和范围、费用估算及本次上限。回读实际采用的文件、卷章、版本、区间、进度和遗漏。只继续仍获准且缺失或受影响的范围 |
+| `POST P/evidence/{id}/decisions` · `evidence.decide` | 携争议双方准确版本、作者选择或解释或搁置。原文另行修改。阅读或裁决依据变化返回 `409 evidence.source_changed`，不得继承旧费用许可 |
+| `POST P/exports` · `export.create`，`GET P/exports/{id}/download` 和 `GET P/exports/{id}/sources` | 选择章、卷或全书、工作稿或定稿或资料包、格式。返回有序清单、来源和缺口。下载和另存说明均重新验权且复用同一清单。无法复现返回 `409 export.snapshot_unavailable`，不拼接后来的版本 |
+
+### 10.6 新错误的边界
+
+本节各表及 §10.1 定义的状态码增补 §9。另有 `409 review.recovery_stale`、`409 review.reconciliation_required`、`429 review.retry_limited` 和 `429 quota.monthly_token_limit_reached`。冷却返回最早可重试时间，月度额度指出输入或输出。项目月度上限沿用 `quota.project_monthly_cost_limit_reached`。无有效价格或账本不可用停止外发。材料归属、重放冲突、文件与版本、内容安全仍先用原有准确错误，未知状态不得映射为成功。新旧客户端都只显示可翻译的原因和安全查询编号。支付前提见[费用保护](../../cross-cutting/quota-billing.md)。
+
+### 10.7 本机外部协作（#348，接口已确认）
+
+[CLI 行为](../services/agent-tools-spec.md)与[授权边界](../../cross-cutting/security-boundary.md)共同适用。P 沿用 §10.2，X 指仅本机开放的 `/api/cli/v1`。P 仍须网页登录和原写入防护。X 仅接受本次配对凭据。两者沿用 §1 的追踪、严格字段、大小限制、错误封套及禁止缓存规则。服务端推导作者、租户、来源和权限，客户端不得指定。网页操作均针对当前作品。
+
+| 路由及操作名 | 必填输入和结果 |
+|---|---|
+| `POST P/cli-grants` · `cli.grant.create` | `pair_code`、`question`、`materials[]`、`allow[]`。每项含种类、ID 及网页核对过的版本。可选目标 `chapter_id`。返回授权 ID、标题、材料清单、有效期和 `basis_id` |
+| `GET P/cli-grants`、`POST P/cli-grants/{id}/revoke` · `cli.grant.revoke` | 列本人的授权范围和状态，撤回只影响指定授权。撤回后不得重新激活原码 |
+| `GET X/status`、`GET X/context` | 前者返回授权类型和期限，单书另返回获准作品、原章和清单，开启对话时同时给出 conversation_revision 和本授权待答轮次 ID。后者仅在单书授权下返回问题与逐项来源、版本、原文及 `basis_id`。不提供全库搜索或未选中的历史 |
+| `POST X/contributions` · `cli.contribution.create` | `basis_id`、`kind`、`text`。操作号生成 §1 幂等键。成功只返回回执，含操作号、贡献 ID、种类、原目标、依据、`source=external_cli` 和时间 |
+| `GET X/receipts/{operation_id}` | 限原授权和本次操作，按授权及操作号唯一，贡献和问答之间不可复用同号，返回原回执或明确未找到。授权失效后的核对由本人在网页完成 |
+| `GET P/cli-contributions`、`GET P/cli-contributions/{id}` | 按 §1 游标列出本人作品的结果，可按原章或操作号定位。详情显示问题、原文依据引用、提交内容和是否已过时，不能因展示触发模型 |
+| 网页复用 `POST C/draft/adoptions`（#409） | 只允许本人从本章已收到的 `draft` 选择候选。用 `cli_contribution_id` 代替站内 Writer 候选引用，两者互斥。服务端核对作品、原章、依据及当前授权用户的编辑权限，沿用 §10.3 采纳与冲突规则。稿件来源取自保存的贡献，不能由调用方指定 |
+
+1. `materials` 可为空，最多 16 项，种类为 `outline | rule | draft | chapter`。只允许本作品明确选定的记录。目标章一并核对当时章节版本、文件引用和工作稿版本，未选中的正文不返回。没有既有正文也可指定新章。只讨论可以不指定章。总原文至多 500,000 个 Unicode 码点，超限请缩小选择，不自动截断。问题非空、至多 4,000 码点。
+2. `allow` 为可提交种类的无重复子集，空集只读。`kind` 为 `discussion | draft | review_note`。整章候选和审阅意见必须有目标章，审阅须指定被检查的准确原文。提交正文非空白、保留原换行和尾部空格，至多 500,000 码点。提交路由按 §1.5.4 使用 4 MiB 档，其他新增写入沿用 32 KiB。现有内容安全规则适用。
+3. `--jsonl` 每行一个严格对象，`op` 取 `status | context | submit | receipt | exit`。提交附 `operation_id`（UUIDv7）和表内三字段，查回附 `operation_id`。启动输出配对码。随后每次只输出一行成功数据或脱敏错误，正文仅出现在明确请求的结果中。不得将配对密钥、登录信息或正文塞入进程参数、诊断或测试报告。退出码 0 表示正常结束，2 表示启动参数错误，1 表示不可恢复的运行错误。逐条业务拒绝有独立错误结果。
+4. 先验当前授权再查幂等。摘要覆盖服务端解析的授权 ID、依据、种类及未改写的原文。原操作同参重放仅回原回执，异参沿用 `409 request.idempotency_conflict`，不同授权不得重放他次回执。新提交在最终事务内复核授权、目标和所有依据。同一授权的每个操作号至多落一份贡献。撤权先提交则迟到结果不落库，贡献先提交则保留作者网页记录。换稿不能使已存贡献覆盖新稿。网页明确采纳候选走 #381 的版本、保全和来源检查。外部意见永远不走 `review.user_decided`。
+5. 缺失、过期或撤回的凭据统一 `401 cli.grant_invalid`，操作超范围 `403 cli.scope_denied`，跨归属或未知资源 `404 cli.resource_not_found`，依据变化 `409 cli.basis_changed`，重复绑定配对码 `409 cli.pair_used`。字段、体积、内容安全及幂等失败沿用现有错误。任何拒绝均不得派发模型或改稿。
+
+#### 作品检索与 Director 共享会话（M1 已确认）
+
+以下操作扩展上文命令集。JSONL 的 `op` 另允许 `project.list`、`project.search`、`project.show`、`director.history`、`director.chat`、`director.reply`。敏感输入只走标准输入，网页使用登录和 CSRF。所有列表沿用 §1 游标，游标绑定授权和查询。写入按 §10.2 幂等，CLI 写操作必带 UUIDv7 操作号，重放先验授权。
+
+| 接口及操作 | 输入、结果和边界 |
+|---|---|
+| 网页 `POST /api/v1/cli-catalog-grants`、`POST /api/v1/cli-catalog-grants/{id}/revoke` | `cli.catalog.authorize` 必填 pair_code 与非空 project_ids（本人当前租户内的 UUID 数组，去重），可勾选当前全部。返回授权 ID 与到期时间。网页 GET /api/v1/cli-catalog-grants 仅列本人授权、范围、状态与到期时间，供重登后撤回。`cli.catalog.revoke` 撤回指定书目许可。书目与单书分别配对，复用原码拒绝 |
+| `GET X/projects`、`GET X/projects/{project_id}` | list、search（可选 q，非空标题子串）、show。仅返回获准且仍可见的 project_id、title、updated_at。无书目权时单书许可仅见本书。未知或越界 ID 统一 404 cli.resource_not_found，不泄露全库总数 |
+| 扩展 `POST P/cli-grants` | 可选 director_chat 布尔值，默认 false。可选 history_message_ids 为经本人预览的完整问答 ID 数组，默认空。可单独只读历史。允许对话即共享本次授权内的外部问答，不自动开放其他历史、站内新消息、稿件或提交种类 |
+| `GET X/director/history` | 按主会话 sequence 分页，返回允许的成对消息（id、role、content、sequence、reply_to_message_id、来源）、当前 conversation_revision 及本授权待答问题或空。仅读取，不返回隐藏提案、提示词和旁路线程。网页原 GET P/director/messages 的扩展读取返回来源，旧协议保持字段兼容 |
+| `POST X/director/turns` 或网页 `POST P/cli-grants/{id}/director/turns` | `cli.director.chat` 需要对话权、basis_id、expected_revision（非负整数，空会话为 0）、client_message_id（UUID）、content（沿用 §7.3 作者问题限制）。返回 turn_id、原问题和会话版本。网页明确选择外部助手，CLI 仅传作者实际提出的问题。授权时的问题不会自动发出 |
+| `POST X/director/turns/{turn_id}/reply` | `cli.director.reply` 需要原 basis_id、expected_revision、非空 content（沿用 Director 回复限制）及 executor（codex 或 codex_subagent，客户端声明）。服务端固定来源 external_cli，回问答 ID、顺序、版本及操作回执。两种写入均支持原键核对，CLI 复用 receipt，按操作类型区分回执。普通 submit discussion 仍只留建议，不重复发主消息 |
+
+仅在 §10.1 可用阶段讨论。授权已包含的初始问题须由作者明确发送。一个授权至多一条当前待答问题，同版本竞争返回 `409 director.turn_in_progress`。等待外部作答不占站内租约。交回时复核当前授权、材料、原轮、会话版本和主会话写权，按原有输入输出安全规则检查。站内先推进则旧轮失效，返回 `409 director.turn_superseded`，保留问题供作者重提，不拼接过期答案。材料变化返回 `409 cli.basis_changed`，失权、越界、同键异参按上文。换版后旧待答轮次不再占用提问位置。成功重放只查回原结果。网页用本人权限读已提交问答，撤权不删除历史，CLI 再次读取须有有效授权。不得以历史授权隐式恢复撤销的取材权。
 
 ## 关联文档
 
