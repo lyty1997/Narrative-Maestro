@@ -23,4 +23,4 @@ echo "Bootstrapping Gitea (admin / token / org)…"
 "$ROOT_DIR/scripts/gitea-init.sh"
 
 echo
-echo "Dev services are starting. Run 'pnpm db:check' after health checks settle."
+echo "请运行 pnpm dev:wait 等待就绪。首次初始化及已有库升级步骤见 README。"

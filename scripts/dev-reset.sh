@@ -16,3 +16,4 @@ ensure_private_env_file "$ROOT_DIR/.env" "$ROOT_DIR/.env.example"
 # 只用于本地开发：删除 compose volumes，相当于把 PG / Valkey / Gitea 的本地磁盘清空。
 docker compose --env-file .env -f deploy/docker-compose.dev.yml down -v --remove-orphans
 echo "Local dev services and volumes have been removed."
+echo "已保留 .env。确认本地 Gitea 数据卷已删除后，清空 GITEA_ADMIN_TOKEN 的值再启动。详见 README。"

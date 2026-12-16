@@ -443,11 +443,11 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   DoD：`pnpm verify`、`pnpm test:integration`、`pnpm build` 本地通过；CI 执行 build。
   风险：Playwright e2e、覆盖率阈值、自定义 i18n/raw SQL lint 规则后续补。
 
-- [ ] **M1.D.03** Dev services 实机验收与 README（1 PD）
-  描述：fresh clone 后 `pnpm install && pnpm dev:services && pnpm db:migrate && pnpm db:check`，补 Gitea admin token / reset 流程说明。
+- [x] **M1.D.03** Dev services 实机验收与 README（1 PD）
+  描述：按 [README](../README.md) 安装、启动并等待依赖就绪，再迁移、设置角色与检查。已补 Gitea 管理令牌与重置说明。
   依赖：M1.A.02 / M1.A.05
   DoD：PG / AGE / Valkey / Gitea / Maildev 均可启动；migration 和 rollback 在本地真实服务通过。
-  风险：当前 Codex 沙箱可能不能直接启动 Docker；需要在用户本机或可用 dev 环境验收。
+  证据：新克隆、独立容器和空卷实跑 23 项迁移往返及重置，见[进度记录](archive/progress.md)。回退和重置不得在保留数据的开发环境练习。
 
 - [ ] **M1.D.04** M1 Playwright 端到端冒烟（3 PD）
   描述：dev session 登录 → 创建项目 → Director 对话 → 用户显式进入 OUTLINE → 维护 Outline / Rule → 创建并生成章节 → Reviewer textual → APPROVED；LLM 使用 mock provider。Rules / Chapters 模块可用不等于项目状态已进入 `RULES / WRITING`。

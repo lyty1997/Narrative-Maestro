@@ -86,6 +86,17 @@ Narrative Maestro 是一个面向长篇作品的 AI 辅助创作项目。它希�
 
    网页和开发 API 默认都只监听 `127.0.0.1`。打开 <http://127.0.0.1:3000>，使用 `.env` 里的开发邮箱和密码登录。默认 API 端口为 `3002`；如更改 API 端口，还需相应配置 `WEB_API_PROXY_TARGET`。按 `Ctrl+C` 停止网页和 API；Docker 数据服务和数据卷会保留。
 
+### Gitea 初始化与开发环境重置
+
+`pnpm dev:services` 会调用 `pnpm gitea:init`。首次运行时，脚本使用 `.env` 中的 `GITEA_ADMIN_USER`、`GITEA_ADMIN_EMAIL` 和 `GITEA_ADMIN_PASSWORD` 创建本地管理员。应用使用名为 `nm-api` 的访问令牌建立私有组织和项目仓库。令牌只需 `write:organization` 和 `write:repository` 两项权限。脚本将它写入仅当前用户可读写的 `.env`，重复启动会沿用已有值。网页作者请使用 `DEV_AUTH_*` 登录。
+
+- 启动失败时先核对 `GITEA_BASE_URL` 和 `GITEA_ORG`。创建返回 422 时，脚本会回查同名私有组织，查不到就停止。先排查名称、可见性与权限。
+- 若令牌丢失或被拒，且需要保留数据，请先核对实例、备份并停写。使用本地管理员登录 Gitea，在「设置 → 应用」确认旧 `nm-api` 没有其他使用者后撤销它。将 `.env` 中这一行改成 `GITEA_ADMIN_TOKEN=`，再运行 `pnpm gitea:init`。成功后重新加载配置启动应用。不要在终端打印令牌。
+
+**只在确定整套开发数据均可丢弃时才重置。** `pnpm dev:reset` 会停止当前开发服务，并删除该 Compose 项目的数据卷，包括数据库、Gitea 仓库和配置。它会保留本地 `.env`。换目录不能隔离默认开发服务。`pnpm db:rollback` 也会撤销全部已应用迁移，仅用于空库往返验证。
+
+重置前停止所有使用这套服务的进程，确认备份和 Docker 目标。可用 `docker compose --env-file .env -f deploy/docker-compose.dev.yml ps -a` 核对容器。确需清空时执行 `pnpm dev:reset`。确认本地 Gitea 卷已删除后，将原 `.env` 的令牌值置空，保留其余配置，重新执行上面的第 3、4 步。旧令牌无法用于重建后的实例。
+
 ## 技术与目录
 
 项目使用 TypeScript 和 pnpm workspace，主要组件如下：
