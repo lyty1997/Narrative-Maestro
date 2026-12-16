@@ -398,14 +398,14 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
   DoD：Outline 空树/递归树与增删改成立；create/delete unknown 不换 key，PATCH unknown 三分支无自动重发，全部 mutation 零 optimistic tree write。Rules 四种 canonical filter/cursor 不串；默认卷 null 与 filter null 分离；create same-key/chapter-conflict、PATCH full-object/no-op/unknown 三分支成立；create/PATCH 零 optimistic page write且只 prefix-invalidate 本项目全部 filter；hook 更新不擦 author_intents，专用 intent UI 只归 #188。Outline/Rule stale 均冻结 local/current，load current 后才允许手工新操作；后端 has-children 与 create-delete 串行化反例成立。
   风险：`order_index` 只是可重编号排序键，M1 只提供数字输入；metadata 与 Rule JSON 字段仅 object 文本输入。Rule JSON PATCH 是完整字段替换，不能误做 nested merge；Rules 页不得复制 #188 的 AuthorIntent/basis UI。根层 NULL sibling 唯一和复合 parent FK 必须在数据库真实约束；Outline / Rule 不提供一键覆盖或自动 merge，不能与章节 L2 冲突策略混用。
 
-- [ ] **M1.C.07** 章节生成 / 审阅 UI（原 3 PD，待 #162/#166/#167/#179/#183 子树重估）
-  **M1.C.07 D1–D8 产品方向已确认，交付仍待验收。** [#162](https://github.com/lyty1997/Narrative-Maestro/issues/162)
-  按原生依赖推进。选项为 D1.A、D2.B（方案一，单工作稿）、D3.A、D4.A、D5.A、D6.B、D7.B、D8.A。
+- [x] **M1.C.07** 章节生成 / 审阅 UI（原估 3 PD，仅作历史记录）
+  [#162](https://github.com/lyty1997/Narrative-Maestro/issues/162) 归档 dev 单章组合验收、浏览器计数与目标提交 CI。
+  已落实 D1.A、D2.B（方案一，单工作稿）、D3.A、D4.A、D5.A、D6.B、D7.B、D8.A。
   A 验证[正式正文和审核决定](frontend/m1-frontend-contract.md)，B 验证[保真与草稿保护](frontend/editor-and-author-mode.md)，
   C 验证保留工作稿、换版和无修改重送，D 在同一 dev 提交跑真实依赖与模拟模型的浏览器回归。四组不新增串行依赖。
   [#329](https://github.com/lyty1997/Narrative-Maestro/issues/329) 单独提供 B/C 所需的真实服务端证据。
-  前端可先使用约定样本。首次采用[协调升级](cross-cutting/deployment-and-operations.md)，生产混合版本留待评估。
-  具体字段、冲突码和顺序见[API 候选](backend/api/m1-api-contract.md)，编码前确认。
+  首次采用[停写协调升级](cross-cutting/deployment-and-operations.md)，生产混合版本留待评估。
+  具体字段、冲突码和顺序见 [API 契约](backend/api/m1-api-contract.md) §7.5、§8.4。
 
   描述：#169 为 Chapter 基座 #236–#239；#168 为 Writer UI tracker #240–#244；#165 为 Reviewer UI tracker #245–#247。#186 为 AutoReview 后端 tracker：#252 三源 Trigger、#253 canonical Dispatch、#254 Reviewer settlement/projection、#255 Coordinator runtime。#187 为 AutoReview UI tracker：#248 strict State、#249 GET-only Polling/handoff、#250 Panel；它不复制报告/决策，#250 才阻塞 #247。终局失败在 #162 内只读可见。#251 负责恢复设计，#354 负责 M1 自助恢复验收。其后 Versions 与作者编辑；#179为L2后端#200–#205，#166为作者编辑#207–#214，#167为Versions#215/#216，#206统一review-basis policy。
   依赖：AutoReview后端为`#181/#200 → #252`、`#181 → #253 → #254`、`#252/#254 → #255`。Chapter基座为`#18/#173 → #236`、`#18/#173/#227 → #237`、`#236/#237/#160/#191 → #238`、`#18/#19/#160/#173/#191 → #239`。Writer为`#239/#227/#101 → #240`、`#240/#164/#190 → #241`、`#241/#239/#173 → #242`、`#241/#242/#239/#173/#252/#254 → #243`、`#240–#243/#191 → #244`。AutoReview UI为`#181 → #248`、`#248/#173/#239/#254 → #249`、`#248/#249/#191 → #250`；Reviewer为`#181/#239 → #245`、`#164/#173/#239/#135 → #246`、`#245/#246/#250/#244/#191 → #247`；`#252/#254 → #213/#216`，其余DAG见#162。

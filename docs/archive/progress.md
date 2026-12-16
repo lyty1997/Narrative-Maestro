@@ -7216,3 +7216,11 @@ Web 生产构建通过。Chrome 145 使用受控接口在 1440px 和 390px 各�
 - [#364](https://github.com/lyty1997/Narrative-Maestro/issues/364) 的[核查记录](m1-coverage.md)列出 12 组文件范围、各自目标、命中数和分母。`pnpm coverage:m1`、`pnpm coverage:m1 default`、`pnpm coverage:m1 db` 分别通过 535、4,181、615 项，跳过 1、1、3 项。真实模型未调用。全局连接耗尽另在独立 PostgreSQL 验证，释放后扫描恢复，库和角色均无残留。
 - 首轮核对 172 个源文件，遗漏 60 个零命中文件会把行覆盖率从 37.04% 抬到 47.88%。二轮核对文件归属，单独查看用量落库发现只执行了常量声明，计量调用的高覆盖会掩盖这一点。补入 6 项汇总回归。固定脚本哈希重新跑完数据库专项，两次独立核算的文件集和分母一致。
 - 单测中 10 组行覆盖、11 组分支覆盖低于目标，须在 [#72](https://github.com/lyty1997/Narrative-Maestro/issues/72) 继续跟进。未调整验收值、业务代码、接口或数据模型。默认及真实数据库覆盖保留为独立对照。
+
+### 2026-12-16（UTC−04:00）| M1.C.07 单章组合复验
+
+- [#162](https://github.com/lyty1997/Narrative-Maestro/issues/162) 的 9 个直属节点在内共 50 个后代（41 叶）均已完成。核对 116 条前置，父子与阻塞关系合并无环。以下复验现有交付，不含 [#350](https://github.com/lyty1997/Narrative-Maestro/issues/350) 的空白起稿与 Director 编排。
+- **首轮从作者操作检查授权。** 在 `369a9a4` 的独立副本，对[退出编辑后的决定](../../apps/web/src/features/chapters/chapter-writing.ts)每次只改一处。忽略来源有 2 项失败，忽略逐字比较有 1 项失败，一律阻止有本机工作稿的作者决定有 7 项失败。逐次还原，校验原文件后 7 份[组合与交接测试](../../tests/web/chapter-integration.test.ts)共 262 项通过。[断流与硬刷新](../../tests/web/writer-reconcile.test.ts)各经两个 300 秒窗口，各 46 次 GET、零 POST，停在结果未知。
+- **二轮从最终存储回查。** [#205 与 #329](../../tests/helpers/chapter-draft-race.ts) 定向 31 项通过。真实 PG 分别配合 Gitea 和内存 Git，覆盖保存与三种清理的六种次序、回退、旧来源及再竞争。Git 先写而 PG 拒绝可留下未登记的提交，正式正文仍按 PG 引用读取，原键重放不追加提交。对账归 #37。停写升级与降级保护沿用 [#329 的演练](https://github.com/lyty1997/Narrative-Maestro/issues/329#issuecomment-7681934662)。
+- **真实网页交接。** `pnpm test:e2e:chapters` 用 Chrome 145、真实 Web/API、PG、Valkey、Gitea 与模拟模型，在 1440px、390px 各跑首次通过、[小改后旧报告失效](issue-162/1440-stale-current.png)并重送、[通过正式版保留工作稿](issue-162/390-retain-current.png)。六份结果逐项对比。另用临时脚本复测 18 组锁、身份、故障、版本与保真场景。[50 万码点](issue-162/1440-limit-current.png)含非 BMP 字符，两种宽度读回原文相同。多一个码点时输入被拒，另以[受控的超长正式版响应](issue-162/390-readonly-current.png)验证只读和本地比较。
+- 新版界面默认折叠版本和审核编号。旧脚本等待隐藏字段超时，改为先展开再比对原编号和双向差异。一次复测收到终止信号，退出期间另有 Turbopack 错误，未确定原因。已核对临时资源回收，单独复跑完成。临时故障脚本和历史演练均与仓库常驻命令分开记录。作者自助恢复由 #354 验收，真实模型与长篇验收归 #355。
