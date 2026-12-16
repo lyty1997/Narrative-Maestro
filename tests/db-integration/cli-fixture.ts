@@ -177,7 +177,9 @@ export async function openCliFixture(
         return {
           status: response.status,
           cache: response.headers.get("cache-control"),
-          body: (await response.json()) as unknown
+          body: response.headers.get("content-type")?.startsWith("application/json")
+            ? ((await response.json()) as unknown)
+            : null
         };
       },
       cli(secret, path = "status", body, key, headers) {

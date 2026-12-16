@@ -7,14 +7,20 @@
 import { createHash } from "node:crypto";
 import { Hono, type Context } from "hono";
 import { getCookie } from "hono/cookie";
-import { CliGrantRequestSchema, CliRevokeRequestSchema, UuidSchema } from "@narrative-maestro/shared";
+import {
+  CliGrantRequestSchema,
+  CliRevokeRequestSchema,
+  CliContributionDetailSchema,
+  CliOperationIdSchema,
+  UuidSchema
+} from "@narrative-maestro/shared";
 import type { CliService } from "@narrative-maestro/core";
 import type { AppConfig } from "../config/env.ts";
 import { AppError } from "../lib/app-error.ts";
 import { requireCommandContext } from "../lib/idempotency.ts";
 import { ok, okList, replayResponse } from "../lib/response.ts";
 import { parsePageQuery, toPageMeta } from "../lib/route-helpers.ts";
-import { grantResource } from "../lib/wire/cli-mapper.ts";
+import { grantResource, contributionReceipt } from "../lib/wire/cli-mapper.ts";
 import type { AppEnv } from "../types.ts";
 import { parseJsonBody } from "../lib/parse.ts";
 
@@ -30,6 +36,38 @@ export function strictQuery(c: Context<AppEnv>, allowed: readonly string[] = [])
 
 export function createGrantRoutes(service: CliService, config: AppConfig): Hono<AppEnv> {
   const routes = new Hono<AppEnv>();
+  routes.get("/:projectId/cli-contributions", async (c) => {
+    strictQuery(c, ["cursor", "limit", "chapter_id", "operation_id"]);
+    const projectId = resourceId(c.req.param("projectId"));
+    const { query, cursor } = parsePageQuery(c);
+    const chapterId = UuidSchema.toLowerCase().optional().safeParse(c.req.query("chapter_id"));
+    const operationId = CliOperationIdSchema.optional().safeParse(c.req.query("operation_id"));
+    if (!chapterId.success || !operationId.success) throw new AppError("request.validation_failed");
+    const page = await service.contributions(c.get("tenantContext"), projectId, {
+      ...query,
+      ...(chapterId.data ? { chapterId: chapterId.data } : {}),
+      ...(operationId.data ? { operationId: operationId.data } : {})
+    });
+    return okList(c, page.items.map(contributionReceipt), toPageMeta(page.nextCursor, query.limit, cursor));
+  });
+  routes.get("/:projectId/cli-contributions/:id", async (c) => {
+    strictQuery(c);
+    const detail = await service.contribution(
+      c.get("tenantContext"),
+      resourceId(c.req.param("projectId")),
+      resourceId(c.req.param("id"))
+    );
+    return ok(
+      c,
+      CliContributionDetailSchema.parse({
+        ...contributionReceipt(detail),
+        question: detail.question,
+        materials: detail.materials,
+        text: detail.text,
+        stale: detail.stale
+      })
+    );
+  });
   routes.post("/:projectId/cli-grants", async (c) => {
     strictQuery(c);
     const projectId = resourceId(c.req.param("projectId"));

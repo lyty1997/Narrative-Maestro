@@ -60,6 +60,12 @@ describe("本机助手的单书确认", () => {
       targets: [{ id: chapter.id, label: "第1章 风" }]
     });
     const menu = buildMenu([], [], [{ ...chapter, has_unpublished_draft: true, git_ref: "0123456" }]);
+    expect(materialLabel({ kind: "draft", id: chapter.id, revision: 7 }, menu.choices, menu.targets)).toBe(
+      "当前章名「第1章 风」 · 工作稿 · 第7版"
+    );
+    expect(
+      materialLabel({ kind: "draft", id: createUuidV7(), revision: 7 }, menu.choices, menu.targets)
+    ).toBe("工作稿 · 第7版");
     expect(menu.choices.map((c) => c.ref)).toEqual([
       { kind: "draft", id: chapter.id, revision: 8 },
       { kind: "chapter", id: chapter.id, revision: 3 }

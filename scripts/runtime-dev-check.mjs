@@ -117,7 +117,7 @@ try {
   await writeFile(join(output, "public/nm-runtime-owner.txt"), ownerMarker);
   if (stopping) throw new Error("运行时检查已中止");
   const profile = process.argv[2] ?? "smoke";
-  const cli = profile === "cli-pair";
+  const cli = profile === "cli-pair" || profile === "cli-results";
   const browser = profile === "chapters" || profile === "m1" || cli;
   const switches = { LOCAL_CLI_ENABLED: cli ? "true" : "false" };
   // 只有受管浏览器检查需要登录。每轮生成独立作者，凭据只传给 API 和检查进程。
@@ -207,7 +207,14 @@ try {
     browser
       ? [
           "--experimental-transform-types",
-          join(root, cli ? "scripts/e2e/cli-pair.ts" : "scripts/e2e/chapters.ts"),
+          join(
+            root,
+            profile === "cli-results"
+              ? "scripts/e2e/cli-results.ts"
+              : cli
+                ? "scripts/e2e/cli-pair.ts"
+                : "scripts/e2e/chapters.ts"
+          ),
           profile
         ]
       : [join(root, "scripts/runtime-check.mjs"), "--profile", profile],

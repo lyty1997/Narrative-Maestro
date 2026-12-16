@@ -65,13 +65,18 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
 
   // 授权材料不可缓存，含认证、CSRF 和输入限制提前返回的失败。
   if (cliEnabled)
-    app.use("/api/v1/projects/:projectId/cli-grants/*", async (c, next) => {
-      await next();
-      const { requestId, traceId } = c.get("requestContext");
-      c.res.headers.set("Cache-Control", "no-store");
-      c.res.headers.set("X-Request-Id", requestId);
-      c.res.headers.set("X-Trace-Id", traceId);
-    });
+    for (const scopedPath of [
+      "/api/v1/projects/:projectId/cli-grants/*",
+      "/api/v1/projects/:projectId/cli-contributions/*"
+    ]) {
+      app.use(scopedPath, async (c, next) => {
+        await next();
+        const { requestId, traceId } = c.get("requestContext");
+        c.res.headers.set("Cache-Control", "no-store");
+        c.res.headers.set("X-Request-Id", requestId);
+        c.res.headers.set("X-Trace-Id", traceId);
+      });
+    }
 
   // /api/auth/*：登录 / 登出 / CSRF token——刻意不经 auth-boundary（登录前还没 session）。
   app.use("/api/auth/*", dynamicJsonBodyLimit);

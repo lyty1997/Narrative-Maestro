@@ -116,3 +116,12 @@ export const CliContributionReceiptSchema = z.strictObject({
   created_at: IsoDateSchema
 });
 export type CliContributionReceipt = z.infer<typeof CliContributionReceiptSchema>;
+
+// 只有作者点开一份具体建议时才读取原问题、依据引用和交回全文。列表及工具回执均不带正文。
+export const CliContributionDetailSchema = CliContributionReceiptSchema.extend({
+  question: Question,
+  materials: CliMaterialsSchema,
+  text: CliContributionRequestSchema.shape.text,
+  stale: z.boolean()
+});
+export type CliContributionDetail = z.infer<typeof CliContributionDetailSchema>;

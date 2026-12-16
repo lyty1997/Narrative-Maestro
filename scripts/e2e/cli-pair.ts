@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chromium, type Page, type BrowserContext, type Locator } from "playwright-core";
+import type { BrowserContext, Locator } from "playwright-core";
 import { z } from "zod";
 import {
   CliStatusSchema,
@@ -17,31 +17,17 @@ import {
   ProjectResourceSchema,
   type OperationType
 } from "@narrative-maestro/shared";
-import { chapterEnvironment, prepareChapter, button, observe } from "./chapter-fixture.ts";
+import { prepareChapter, button, observe } from "./chapter-fixture.ts";
+import { env, api, peerApi, open, checkBrowsers } from "./cli-browser.ts";
 import { generate } from "./chapter-actions.ts";
 import { withTerminal, type Terminal } from "./cli-terminal.ts";
 
-const env = chapterEnvironment(process.env);
-const api = z
-  .string()
-  .regex(/^http:\/\/127\.0\.0\.1:\d+$/u)
-  .parse(process.env["NM_RUNTIME_API_URL"]);
-const peerApi = z
-  .string()
-  .regex(/^http:\/\/127\.0\.0\.1:\d+$/u)
-  .parse(process.env["NM_PEER_API"]);
 const artifacts = await mkdtemp(join(tmpdir(), "nm-cli-pair-"));
 console.log("本机协作截图", artifacts);
 async function denied(terminal: Terminal): Promise<void> {
   for (const op of ["status", "context"]) {
     z.strictObject({ error_code: z.literal("cli.grant_invalid") }).parse(await terminal.send({ op }));
   }
-}
-async function open(page: Page): Promise<Locator> {
-  await button(page, "外部助手").click();
-  const dialog = page.getByRole("dialog", { name: "外部助手" });
-  await dialog.waitFor();
-  return dialog;
 }
 async function emptyQuestion(dialog: Locator, code: string): Promise<void> {
   await dialog.getByLabel("配对码").fill(code);
@@ -320,32 +306,4 @@ async function check(context: BrowserContext, peer: BrowserContext, width: numbe
     "两本同名书、取消、换码、换账号、16 项上限、只读版本、丢回执、撤回和重开"
   );
 }
-const browser = await chromium.launch({
-  ...(env.chrome ? { executablePath: env.chrome } : { channel: "chrome" }),
-  headless: true,
-  args: ["--disable-background-networking"],
-  env: { HOME: process.env["HOME"] ?? tmpdir(), PATH: process.env["PATH"] ?? "" }
-});
-try {
-  for (const width of [1440, 390]) {
-    const context = await browser.newContext({
-      baseURL: env.web,
-      locale: "zh-CN",
-      viewport: { width, height: width === 390 ? 844 : 960 }
-    });
-    context.setDefaultTimeout(20000);
-    const peer = await browser.newContext({
-      baseURL: peerApi,
-      locale: "zh-CN",
-      viewport: { width, height: width === 390 ? 844 : 960 }
-    });
-    try {
-      await check(context, peer, width);
-    } finally {
-      await peer.close();
-      await context.close();
-    }
-  }
-} finally {
-  await browser.close();
-}
+await checkBrowsers(check);

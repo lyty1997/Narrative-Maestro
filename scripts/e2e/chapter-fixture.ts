@@ -99,6 +99,13 @@ export async function prepareChapter(
   title: string
 ): Promise<ChapterFixture> {
   await data(request.post("/api/auth/dev-login", { data: env.credentials, maxRedirects: 0 }));
+  return prepareChapterInSession(request, title);
+}
+
+export async function prepareChapterInSession(
+  request: APIRequestContext,
+  title: string
+): Promise<ChapterFixture> {
   const { csrf_token: csrf } = z
     .object({ csrf_token: z.string().min(1) })
     .parse(await data(request.get("/api/auth/csrf")));

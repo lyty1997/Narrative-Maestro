@@ -19,6 +19,8 @@ import type {
   CliGrantInput,
   CliGrantRecord,
   CliContributionInput,
+  CliContributionQuery,
+  CliContributionDetailRecord,
   CliReceiptRecord
 } from "../repositories/cli-repository.ts";
 import { buildContentSafetyAudit } from "./chapter-version-write.ts";
@@ -44,6 +46,12 @@ export interface CliService {
   status(pairCode: string): Promise<CliGrantRecord>;
   context(pairCode: string): Promise<CliContext>;
   receipt(pairCode: string, operationId: string): Promise<CliReceiptRecord>;
+  contributions(
+    ctx: TenantContext,
+    projectId: string,
+    query: CliContributionQuery
+  ): Promise<Page<CliReceiptRecord>>;
+  contribution(ctx: TenantContext, projectId: string, id: string): Promise<CliContributionDetailRecord>;
   submit(
     pairCode: string,
     operationId: string,
@@ -170,6 +178,35 @@ export function createCliService(deps: CliServiceDeps): CliService {
         }
       );
       return { question: original.question, basis_id: original.basis_id, materials };
+    },
+    contributions(ctx, projectId, query) {
+      return deps.withTenantTransaction(ctx, async (tx) => {
+        await checkProject(tx, projectId);
+        return tx.cli.contributions(projectId, query);
+      });
+    },
+    contribution(ctx, projectId, id) {
+      return deps.withTenantTransaction(ctx, async (tx) => {
+        await checkProject(tx, projectId);
+        const received = await tx.cli.contribution(projectId, id);
+        if (!received) throw new DomainError("cli.resource_not_found");
+        // 作者核对已收到的历史无需激活原授权。只比对保存的版本，不重新读取文件或启动助手。
+        const { grantId, ...record } = received;
+        const original = await readGrant(tx, projectId, grantId);
+        let stale: boolean;
+        try {
+          const { target } = await lockCliBasis(tx, original);
+          stale = !isDeepStrictEqual(target, original.target);
+        } catch (error) {
+          if (
+            !(error instanceof DomainError) ||
+            !(error.code === "cli.resource_not_found" || error.code === "cli.basis_changed")
+          )
+            throw error;
+          stale = true;
+        }
+        return { ...record, question: original.question, materials: original.materials, stale };
+      });
     },
     async receipt(pairCode, operationId) {
       const actor = await cliActor(deps, pairCode);

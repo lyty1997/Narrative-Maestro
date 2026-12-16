@@ -191,7 +191,83 @@
   gap: 0.55rem;
   flex-wrap: wrap;
 }
+.historyBar,
+.dialog button.suggestion {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.7rem;
+}
+.filters,
+.results {
+  display: grid;
+  gap: 0.65rem;
+  grid-template-columns: minmax(0, 1fr);
+}
+.filters {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  align-items: end;
+  padding-bottom: 0.9rem;
+  border-bottom: 1px solid #d9e2d7;
+}
+.filters label,
+.stack h4 {
+  font-size: 0.9rem;
+  color: #415749;
+  margin: 0;
+}
+.filters select,
+.filters input,
+.filters button {
+  min-height: 2.65rem;
+  min-width: 0;
+}
+.dialog button.suggestion {
+  padding: 0.9rem 1rem;
+  white-space: normal;
+  text-align: left;
+  line-height: 1.5;
+  border-color: #d3dfd5;
+  background: #f6f9f4;
+}
+.suggestion > span:first-child {
+  display: grid;
+  min-width: 0;
+  font-weight: 400;
+  gap: 0.13rem;
+}
+.suggestion > span:last-child {
+  flex-shrink: 0;
+}
+.suggestion strong {
+  font-size: 1rem;
+}
+.suggestion small,
+.muted {
+  color: #536559;
+  font-size: 0.85rem;
+  font-weight: 400;
+}
+.manuscript,
+.original {
+  white-space: break-spaces;
+  overflow-wrap: anywhere;
+  unicode-bidi: plaintext;
+}
+.manuscript {
+  padding: 1rem 1.15rem;
+  border-radius: 0.8rem;
+  background: #f6f3eb;
+  font-size: 1rem;
+  line-height: 1.95;
+}
 @media (max-width: 530px) {
+  .filters {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .filters label:first-child {
+    grid-column: 1/-1;
+  }
   .header,
   .body {
     padding: 0.9rem;

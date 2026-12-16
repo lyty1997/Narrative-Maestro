@@ -4,7 +4,7 @@
  * 文件摘要：按摘要引导 CLI 身份，租户事务内锁定授权、检查原登录并保存一次性配对。
  */
 
-import { and, desc, eq, isNull, lt, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   CliAllowSchema,
@@ -24,9 +24,11 @@ import type {
   CliGrantRecord,
   CliIdentityReader,
   CliRepository,
+  CliContributionQuery,
+  CliStoredContribution,
   CliReceiptRecord
 } from "../cli-repository.ts";
-import { decodeAndParseCursor, encodeCursor, toPage } from "./cursor.ts";
+import { decodeAndParseCursor, encodeCursor, toPage, PostgresTimestamptzCursorSchema } from "./cursor.ts";
 import { isInsufficientPrivilege } from "./errors.ts";
 
 const Target = z.strictObject({
@@ -35,10 +37,46 @@ const Target = z.strictObject({
   draftRevision: z.int().positive(),
   hasDraft: z.boolean()
 });
-const Cursor = z.strictObject({ v: z.literal(1), project: UuidSchema, last: UuidSchema });
 const tenantId = sql<string>`current_setting('app.tenant_id', true)::uuid`;
 const userId = sql<string>`current_setting('app.user_id', true)::uuid`;
 const owner = and(eq(grants.tenantId, tenantId), eq(grants.userId, userId));
+const historyFields = {
+  id: contributions.id,
+  operationId: contributions.operationId,
+  projectId: contributions.projectId,
+  chapterId: grants.chapterId,
+  basisId: contributions.basisId,
+  kind: contributions.kind,
+  createdAt: contributions.createdAt
+};
+const historyOwner = and(owner, eq(contributions.tenantId, tenantId), eq(contributions.userId, userId));
+const historyLink = and(
+  eq(contributions.grantId, grants.id),
+  eq(contributions.projectId, grants.projectId),
+  eq(contributions.basisId, grants.basisId)
+);
+const CreatedCursor = z.strictObject({
+  v: z.literal(1),
+  sort: z.literal("created_at_desc"),
+  created_at: PostgresTimestamptzCursorSchema,
+  id: UuidSchema,
+  project: UuidSchema
+});
+const GrantCursor = CreatedCursor.extend({ list: z.literal("grants") });
+const HistoryCursor = CreatedCursor.extend({
+  list: z.literal("contributions"),
+  chapter: UuidSchema.optional(),
+  operation: UuidSchema.optional()
+});
+// JS Date 会丢掉最后三位微秒，不能用它生成数据库分页键。
+function pageTime(table: typeof grants | typeof contributions) {
+  return sql<string>`to_char(${table.createdAt} AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
+}
+function before(table: typeof grants | typeof contributions, cursor: z.infer<typeof CreatedCursor> | null) {
+  return cursor
+    ? sql`(${table.createdAt},${table.id}) < (${cursor.created_at}::timestamptz,${cursor.id}::uuid)`
+    : undefined;
+}
 
 export class PgCliIdentityReader implements CliIdentityReader {
   constructor(private readonly tx: DbTransaction) {}
@@ -76,6 +114,7 @@ export class PgCliRepository implements CliRepository {
     return this.tx
       .select({
         record: grants,
+        time: pageTime(grants),
         title: projects.title,
         state: sql<string>`CASE WHEN ${grants.revokedAt} IS NOT NULL THEN 'revoked'
         WHEN public.cli_session_deadline(${grants.sessionDigest}) IS NULL THEN 'session_ended'
@@ -135,15 +174,23 @@ export class PgCliRepository implements CliRepository {
     return row ? mapGrant(row) : null;
   }
   async list(projectId: string, input: PageQuery): Promise<Page<CliGrantRecord>> {
-    const cursor = input.cursor === undefined ? null : decodeAndParseCursor(input.cursor, Cursor);
+    const cursor = input.cursor === undefined ? null : decodeAndParseCursor(input.cursor, GrantCursor);
     if (cursor && cursor.project !== projectId) throw new DomainError("request.invalid_cursor");
     const rows = await this.query()
-      .where(and(owner, eq(grants.projectId, projectId), cursor ? lt(grants.id, cursor.last) : undefined))
-      .orderBy(desc(grants.id))
+      .where(and(owner, eq(grants.projectId, projectId), before(grants, cursor)))
+      .orderBy(desc(grants.createdAt), desc(grants.id))
       .limit(input.limit + 1);
-    return toPage(rows.map(mapGrant), input.limit, (row) =>
-      encodeCursor({ v: 1, project: projectId, last: row.id })
+    const page = toPage(rows, input.limit, (row) =>
+      encodeCursor({
+        v: 1,
+        list: "grants",
+        project: projectId,
+        sort: "created_at_desc",
+        created_at: row.time,
+        id: row.record.id
+      })
     );
+    return { ...page, items: page.items.map(mapGrant) };
   }
   async revoke(projectId: string, id: string): Promise<void> {
     await this.tx
@@ -174,6 +221,62 @@ export class PgCliRepository implements CliRepository {
         )
       );
     return row ? { ...row, kind: CliKindSchema.parse(row.kind), chapterId: grant.chapterId } : null;
+  }
+  async contributions(projectId: string, input: CliContributionQuery): Promise<Page<CliReceiptRecord>> {
+    const filter = {
+      project: projectId,
+      ...(input.chapterId ? { chapter: input.chapterId } : {}),
+      ...(input.operationId ? { operation: input.operationId } : {})
+    };
+    const cursor = input.cursor === undefined ? null : decodeAndParseCursor(input.cursor, HistoryCursor);
+    if (
+      cursor &&
+      (cursor.project !== filter.project ||
+        cursor.chapter !== filter.chapter ||
+        cursor.operation !== filter.operation)
+    )
+      throw new DomainError("request.invalid_cursor");
+    // 列表不读取交稿正文。
+    const rows = await this.tx
+      .select({
+        record: historyFields,
+        time: pageTime(contributions)
+      })
+      .from(contributions)
+      .innerJoin(grants, historyLink)
+      .where(
+        and(
+          historyOwner,
+          eq(contributions.projectId, projectId),
+          input.chapterId ? eq(grants.chapterId, input.chapterId) : undefined,
+          input.operationId ? eq(contributions.operationId, input.operationId) : undefined,
+          before(contributions, cursor)
+        )
+      )
+      .orderBy(desc(contributions.createdAt), desc(contributions.id))
+      .limit(input.limit + 1);
+    const page = toPage(rows, input.limit, (r) =>
+      encodeCursor({
+        v: 1,
+        list: "contributions",
+        sort: "created_at_desc",
+        created_at: r.time,
+        id: r.record.id,
+        ...filter
+      })
+    );
+    return {
+      ...page,
+      items: page.items.map(({ record }) => ({ ...record, kind: CliKindSchema.parse(record.kind) }))
+    };
+  }
+  async contribution(projectId: string, id: string): Promise<CliStoredContribution | null> {
+    const [row] = await this.tx
+      .select({ ...historyFields, grantId: contributions.grantId, text: contributions.body })
+      .from(contributions)
+      .innerJoin(grants, historyLink)
+      .where(and(historyOwner, eq(contributions.projectId, projectId), eq(contributions.id, id)));
+    return row ? { ...row, kind: CliKindSchema.parse(row.kind) } : null;
   }
   async contribute(
     grant: CliGrantRecord,

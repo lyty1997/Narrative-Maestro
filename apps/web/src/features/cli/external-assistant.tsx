@@ -13,6 +13,7 @@ import { createQueryOperationContextOwner } from "../../api/query-options.ts";
 import { useAuthSession } from "../auth/provider.tsx";
 import { createGrant, grantPage, revokeGrant, type CliMutation } from "./api.ts";
 import { GrantEditor } from "./grant-editor.tsx";
+import { Suggestions } from "./suggestions.tsx";
 import { beginCliLifetime, cliMutation, type CliLifetime } from "./lifetime.ts";
 import { loadMenu, materialKey, materialLabel, scopeText, type SelectionMenu } from "./materials.ts";
 import styles from "./assistant.module.css";
@@ -42,6 +43,8 @@ function ProjectDialog({ project, owner, close }: DialogProps): React.ReactEleme
   const [items, setItems] = React.useState<CliGrant[]>([]);
   const [next, setNext] = React.useState<string | null>(null);
   const [editing, setEditing] = React.useState(false);
+  const [reading, setReading] = React.useState(false);
+  const historyButton = React.useRef<HTMLButtonElement>(null);
   const [error, setError] = React.useState("");
   const [busy, setBusy] = React.useState(true);
   const saving = React.useRef(false);
@@ -152,8 +155,26 @@ function ProjectDialog({ project, owner, close }: DialogProps): React.ReactEleme
         </button>
       </header>
       <div className={styles["body"]}>
-        {menuFailed ? <p role="alert">暂时无法核对材料，仍可只发问题。请重新打开再选择原稿。</p> : null}
-        {editing ? (
+        {menuFailed ? (
+          <p role="alert">
+            {reading
+              ? "暂时读不到材料名称。仍可核对当时的版本与交回内容。"
+              : "暂时无法核对材料，仍可只发问题。请重新打开再选择原稿。"}
+          </p>
+        ) : null}
+        {reading ? (
+          <Suggestions
+            projectId={id}
+            owner={owner}
+            menu={menu}
+            back={() => {
+              setReading(false);
+              requestAnimationFrame(() => {
+                historyButton.current?.focus();
+              });
+            }}
+          />
+        ) : editing ? (
           <GrantEditor
             menu={menu}
             busy={busy}
@@ -174,6 +195,17 @@ function ProjectDialog({ project, owner, close }: DialogProps): React.ReactEleme
           <div className={styles["stack"]}>
             {items.length > 0 ? (
               <div className={styles["buttons"]}>
+                <button
+                  type="button"
+                  ref={historyButton}
+                  className={styles["primary"]}
+                  disabled={busy}
+                  onClick={() => {
+                    setReading(true);
+                  }}
+                >
+                  外部助手的建议
+                </button>
                 <button
                   type="button"
                   disabled={busy}
@@ -199,7 +231,7 @@ function ProjectDialog({ project, owner, close }: DialogProps): React.ReactEleme
                   {grant.materials.length ? (
                     <ul>
                       {grant.materials.map((m) => (
-                        <li key={materialKey(m)}>{materialLabel(m, menu?.choices ?? [])}</li>
+                        <li key={materialKey(m)}>{materialLabel(m, menu?.choices ?? [], menu?.targets)}</li>
                       ))}
                     </ul>
                   ) : (

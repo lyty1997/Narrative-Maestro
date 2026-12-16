@@ -49,6 +49,20 @@ export interface CliReceiptRecord {
   readonly basisId: string;
   readonly createdAt: Date;
 }
+export interface CliContributionQuery extends PageQuery {
+  readonly chapterId?: string;
+  readonly operationId?: string;
+}
+export interface CliStoredContribution extends CliReceiptRecord {
+  readonly grantId: string;
+  readonly text: string;
+}
+export interface CliContributionDetailRecord extends CliReceiptRecord {
+  readonly text: string;
+  readonly question: string;
+  readonly materials: readonly CliMaterial[];
+  readonly stale: boolean;
+}
 export interface CliIdentityReader {
   resolve(pairCode: string): Promise<TenantContext | null>;
 }
@@ -62,6 +76,8 @@ export interface CliRepository {
   list(projectId: string, input: PageQuery): Promise<Page<CliGrantRecord>>;
   revoke(projectId: string, id: string): Promise<void>;
   receipt(grant: CliGrantRecord, operationId: string): Promise<CliReceiptRecord | null>;
+  contributions(projectId: string, input: CliContributionQuery): Promise<Page<CliReceiptRecord>>;
+  contribution(projectId: string, id: string): Promise<CliStoredContribution | null>;
   contribute(
     grant: CliGrantRecord,
     operationId: string,

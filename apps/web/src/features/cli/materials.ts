@@ -49,11 +49,20 @@ function excerpt(text: string): string {
 export function versionLabel(item: CliMaterial, label: string): string {
   return label + " · 第" + String(item.revision) + "版";
 }
-export function materialLabel(item: CliMaterial, choices: readonly MaterialChoice[]): string {
+export function materialLabel(
+  item: CliMaterial,
+  choices: readonly MaterialChoice[],
+  targets: SelectionMenu["targets"] = []
+): string {
   const known = choices.find(
     (c) => materialKey(c.ref) === materialKey(item) && c.ref.revision === item.revision
   );
-  return versionLabel(item, known?.label ?? names[item.kind]);
+  if (known) return versionLabel(item, known.label);
+  const chapter =
+    item.kind === "chapter" || item.kind === "draft" ? targets.find((t) => t.id === item.id) : null;
+  // 只用当前章节名定位原章，不把新稿标题、梗概或正文冒充旧版内容。
+  const location = chapter ? "当前章名「" + chapter.label + "」 · " : "";
+  return versionLabel(item, location + names[item.kind]);
 }
 export function scopeText(grant: Pick<CliGrant, "allow">): string {
   return grant.allow.map((k) => verbs[k]).join("、") || "仅供阅读";
