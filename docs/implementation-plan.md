@@ -461,7 +461,7 @@ M1.A.09 草稿保存 + 章节状态机紧跟这一批之后做；它依赖 Proje
 - 所有 task 状态 `[x]`，对应 PR 已合主干
 - `pnpm verify && pnpm test:integration && pnpm build` 在 main 分支全绿
 - e2e 冒烟用例（M1.D.04）CI 跑通
-- 单测覆盖率：核心模块（TenantContext / Project / Chapter / usage ledger / EventStore / Gitea client / Agent 骨架）≥ 70%
+- 单测覆盖率：核心模块（TenantContext / Project / Chapter / usage ledger / EventStore / Gitea client / Agent 骨架）≥ 70%。[核查结果及文件范围](archive/m1-coverage.md)另列工程规则要求的 80% 核心项。当前仍有缺口，见 [#364](https://github.com/lyty1997/Narrative-Maestro/issues/364) 和 [#72](https://github.com/lyty1997/Narrative-Maestro/issues/72)。
 - 手动验收：fresh 环境 docker-compose 起，单人完整跑通登录态 / 默认租户 → APPROVED 路径，无阻塞错误
 - `progress.md` 追加 M1 完成条目；本文档更新对应任务状态
 

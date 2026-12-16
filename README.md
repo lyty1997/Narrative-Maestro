@@ -127,6 +127,18 @@ pnpm check:docs
 
 `pnpm verify` 会依次执行文档、文件内容、格式、类型、lint 和默认测试检查。默认测试不包含真实 PostgreSQL 和 Valkey 专项测试；本地可分别运行 `pnpm test:db`、`pnpm test:valkey`、`pnpm test:migrations` 和 `pnpm test:runtime`。数据库和运行时测试在原有本机服务内创建并回收专属测试资源，不使用原有业务库或共享角色；测试账号需要创建数据库和角色的权限。本机测试会映射迁移副本中的角色名，原始迁移的验证仍由 CI 配置负责。边界和异常清理见[本机统一服务与测试数据边界](docs/cross-cutting/deployment-and-operations.md#本机统一服务与测试数据边界)。
 
+### M1 核心模块覆盖率
+
+在仓库根目录运行下列命令。前两项不需要开发服务，第三项需要上述数据库权限和本机测试依赖。每次分别保存 V8 摘要，在终端列出目录和各模块的行、分支覆盖数。未执行的业务源码也计入分母。
+
+```bash
+pnpm coverage:m1
+pnpm coverage:m1 default
+pnpm coverage:m1 db
+```
+
+依次测量核心单测、默认测试、真实 PostgreSQL 集成测试。命令成功表示测试和报表校验完成。单测是否达到要求须逐个模块核对，见[覆盖率核查](docs/archive/m1-coverage.md)。
+
 ### 浏览器验收
 
 本机服务就绪后，需要上面的测试权限、可用的 Gitea 测试管理员、Valkey 和 Chrome。默认使用本机 Chrome，可用 `CHAPTERS_E2E_CHROME` 指定兼容的可执行文件。检查程序自行启动临时 Web 和 API，使用本轮独立的开发账号与模拟模型。

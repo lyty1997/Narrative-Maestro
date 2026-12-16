@@ -42,6 +42,7 @@
     "check:nul": "node scripts/check-no-nul.mjs",
     "test": "vitest run",
     "test:integration": "vitest run tests/integration",
+    "coverage:m1": "bash scripts/quality/m1-coverage.sh",
     "test:e2e:outline": "node scripts/e2e/outline.mjs",
     "test:e2e:rules": "node scripts/e2e/rules.mjs",
     "test:e2e:chapters": "exec bash scripts/runtime-dev-check.sh chapters",
