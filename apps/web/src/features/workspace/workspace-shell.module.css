@@ -348,6 +348,20 @@
   white-space: nowrap;
 }
 
+.localActions {
+  display: flex;
+  gap: 0.55rem;
+  align-items: center;
+}
+
+@media (max-width: 800px) {
+  .localActions {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.3rem;
+  }
+}
+
 .activityBar {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

@@ -117,7 +117,9 @@ try {
   await writeFile(join(output, "public/nm-runtime-owner.txt"), ownerMarker);
   if (stopping) throw new Error("运行时检查已中止");
   const profile = process.argv[2] ?? "smoke";
-  const browser = profile === "chapters" || profile === "m1";
+  const cli = profile === "cli-pair";
+  const browser = profile === "chapters" || profile === "m1" || cli;
+  const switches = { LOCAL_CLI_ENABLED: cli ? "true" : "false" };
   // 只有受管浏览器检查需要登录。每轮生成独立作者，凭据只传给 API 和检查进程。
   const actor = browser
     ? {
@@ -131,11 +133,34 @@ try {
     "API",
     ["--experimental-transform-types", join(root, "scripts/runtime-api.ts")],
     root,
-    { ...process.env, ...actor }
+    { ...process.env, ...actor, ...switches }
   );
   while (!apiOrigin()) await waitForService();
   const api = apiOrigin();
-  const env = { ...process.env, WEB_API_PROXY_TARGET: api, NM_RUNTIME_API_URL: api };
+  // 同一租户内书名唯一。用第二个受管登录入口验证两位作者各自的同名作品。
+  /** @type {Record<string, string>} */
+  const second = {};
+  if (cli) {
+    const credentials = {
+      ...actor,
+      DEV_AUTH_EMAIL: `other-${match[1]}@example.test`,
+      DEV_AUTH_PASSWORD: crypto.randomUUID()
+    };
+    const peer = start(
+      "API",
+      ["--experimental-transform-types", join(root, "scripts/runtime-api.ts")],
+      root,
+      {
+        ...process.env,
+        ...credentials,
+        LOCAL_CLI_ENABLED: "false"
+      }
+    );
+    while (!peer()) await waitForService();
+    second["NM_PEER_API"] = peer();
+    second["NM_PEER_PASSWORD"] = credentials.DEV_AUTH_PASSWORD;
+  }
+  const env = { ...process.env, ...switches, WEB_API_PROXY_TARGET: api, NM_RUNTIME_API_URL: api };
   const webOrigin = start(
     "Web",
     [join(webDirectory, "node_modules/next/dist/bin/next"), "dev", "--hostname", "127.0.0.1", "--port", "0"],
@@ -180,9 +205,18 @@ try {
   const check = spawn(
     process.execPath,
     browser
-      ? ["--experimental-transform-types", join(root, "scripts/e2e/chapters.ts"), profile]
+      ? [
+          "--experimental-transform-types",
+          join(root, cli ? "scripts/e2e/cli-pair.ts" : "scripts/e2e/chapters.ts"),
+          profile
+        ]
       : [join(root, "scripts/runtime-check.mjs"), "--profile", profile],
-    { cwd: root, env: { ...env, ...actor, NM_RUNTIME_WEB_URL: web }, shell: false, stdio: "inherit" }
+    {
+      cwd: root,
+      env: { ...env, ...actor, ...second, NM_RUNTIME_WEB_URL: web },
+      shell: false,
+      stdio: "inherit"
+    }
   );
   /** @type {Promise<number>} */
   const checked = new Promise((resolvePromise) => {

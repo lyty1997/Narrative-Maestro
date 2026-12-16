@@ -1,0 +1,300 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：在临时样书、真实浏览器和两个独立命令行进程之间核对选择、确认、撤回和失效。
+ */
+
+import assert from "node:assert/strict";
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { chromium, type Page, type BrowserContext, type Locator } from "playwright-core";
+import { z } from "zod";
+import {
+  CliStatusSchema,
+  createUuidV7,
+  ProjectResourceSchema,
+  type OperationType
+} from "@narrative-maestro/shared";
+import { chapterEnvironment, prepareChapter, button } from "./chapter-fixture.ts";
+import { withTerminal, type Terminal } from "./cli-terminal.ts";
+
+const env = chapterEnvironment(process.env);
+const api = z
+  .string()
+  .regex(/^http:\/\/127\.0\.0\.1:\d+$/u)
+  .parse(process.env["NM_RUNTIME_API_URL"]);
+const peerApi = z
+  .string()
+  .regex(/^http:\/\/127\.0\.0\.1:\d+$/u)
+  .parse(process.env["NM_PEER_API"]);
+const artifacts = await mkdtemp(join(tmpdir(), "nm-cli-pair-"));
+console.log("本机协作截图", artifacts);
+async function denied(terminal: Terminal): Promise<void> {
+  z.strictObject({ error_code: z.literal("cli.grant_invalid") }).parse(await terminal.send({ op: "status" }));
+}
+async function open(page: Page): Promise<Locator> {
+  await button(page, "外部助手").click();
+  const dialog = page.getByRole("dialog", { name: "外部助手" });
+  await dialog.waitFor();
+  return dialog;
+}
+async function emptyQuestion(dialog: Locator, code: string): Promise<void> {
+  await dialog.getByLabel("配对码").fill(code);
+  await dialog.getByLabel("想请助手做什么").fill("请帮我看看这个故事的开场。");
+}
+async function cleanShot(dialog: Locator, label: string): Promise<void> {
+  const text = await dialog.innerText();
+  assert.ok(
+    !/grant_id|project_id|external_cli|basis_id|authorization:|chapter_id|pair_code|[a-zA-Z0-9_-]{43}|[a-f0-9]{8}-[a-f0-9-]{27}/iu.test(
+      text
+    )
+  );
+  assert.ok(
+    await dialog.evaluate(
+      (el) =>
+        el.scrollWidth <= el.clientWidth + 1 && document.documentElement.scrollWidth <= window.innerWidth + 1
+    )
+  );
+  await dialog.screenshot({ path: join(artifacts, label + ".png"), animations: "disabled" });
+}
+async function check(context: BrowserContext, peer: BrowserContext, width: number): Promise<void> {
+  const request = context.request;
+  const marker = await request.get("/nm-runtime-owner.txt", { maxRedirects: 0 });
+  assert.equal(marker.status(), 200);
+  assert.equal(await marker.text(), env.marker);
+  const title = "灯火过桥 · " + String(width);
+  const fixture = await prepareChapter(request, env, title);
+  const same = await prepareChapter(
+    peer.request,
+    {
+      ...env,
+      credentials: {
+        email: env.credentials.email.replace("chapters-", "other-"),
+        password: z.uuid().parse(process.env["NM_PEER_PASSWORD"])
+      }
+    },
+    title
+  );
+  const samePath = "/api/v1/projects/" + same.chapter.project_id + "/cli-grants";
+  const peerPage = await peer.newPage();
+  await peerPage.goto(env.web + "/projects/" + same.chapter.project_id + "/chapters");
+  await (await open(peerPage)).getByLabel("配对码").waitFor();
+  await button(peerPage, "取消").click();
+  assert.equal((await request.get(samePath)).status(), 404);
+  const project = fixture.chapter.project_id;
+  const {
+    data: { csrf_token: csrf }
+  } = z
+    .object({ data: z.object({ csrf_token: z.string().min(1) }) })
+    .parse(await (await request.get("/api/auth/csrf")).json());
+  const post = async (path: string, operation: OperationType, data: object): Promise<unknown> => {
+    const response = await request.post("/api/v1/" + path, {
+      headers: { "X-CSRF-Token": csrf, "Idempotency-Key": operation + ":" + createUuidV7() },
+      data
+    });
+    assert.ok(response.ok(), operation + " HTTP " + String(response.status()));
+    return z.object({ data: z.unknown() }).parse(await response.json()).data;
+  };
+  const other = ProjectResourceSchema.parse(
+    await post("projects", "project.create", {
+      title: title + "（另一卷）",
+      template_id: "xuanhuan",
+      guidance_level: "balanced",
+      auto_advance: true
+    })
+  );
+  assert.notEqual(other.id, project);
+  for (let index = 1; index <= 17; index++) {
+    await post("projects/" + project + "/outlines", "outline.create", {
+      node_type: "chapter",
+      title: "场景 " + String(index),
+      body: "样书片段。"
+    });
+  }
+  const page = await context.newPage();
+  const grants = "/api/v1/projects/" + project + "/cli-grants";
+  let writes = 0;
+  const keys: (string | undefined)[] = [];
+  const errors: string[] = [];
+  page.on("request", (r) => {
+    if (r.method() === "POST" && new URL(r.url()).pathname === grants) {
+      writes++;
+      keys.push(r.headers()["idempotency-key"]);
+    }
+  });
+  page.on("pageerror", (e) => {
+    errors.push(e.name);
+  });
+  await page.goto("/projects/" + project + "/chapters");
+  await button(page, "外部助手").waitFor();
+  await page.screenshot({ path: join(artifacts, String(width) + "-workspace.png"), animations: "disabled" });
+  await withTerminal(api, (first) =>
+    withTerminal(api, async (second) => {
+      await denied(first);
+      let dialog = await open(page);
+      await emptyQuestion(dialog, first.code);
+      await button(page, "核对授权").click();
+      await button(page, "取消").click();
+      await dialog.waitFor({ state: "hidden" });
+      await denied(first);
+      assert.equal(writes, 0);
+      dialog = await open(page);
+      assert.equal(await dialog.getByLabel("配对码").inputValue(), "");
+      await cleanShot(dialog, String(width) + "-form");
+      await emptyQuestion(dialog, first.code);
+      await dialog.locator("summary").click();
+      const boxes = dialog.getByRole("checkbox", { name: /大纲 · 场景/u });
+      await boxes.nth(16).waitFor();
+      for (let n = 0; n < 16; n++) await boxes.nth(n).check();
+      assert.ok(await boxes.nth(16).isDisabled());
+      assert.equal(writes, 0);
+      await button(page, "取消").click();
+      dialog = await open(page);
+      await emptyQuestion(dialog, first.code);
+      await dialog.getByRole("checkbox", { name: "讨论建议" }).check();
+      await button(page, "核对授权").click();
+      await button(page, "返回修改").click();
+      await dialog.getByLabel("配对码").fill(second.code);
+      await button(page, "核对授权").click();
+      await dialog.getByText(/只交出问题/u).waitFor();
+      await button(page, "确认授权").click();
+      await button(page, "收回授权").waitFor();
+      const status = CliStatusSchema.parse(await second.send({ op: "status" }));
+      assert.equal(status.project_id, project);
+      assert.equal(status.chapter_id, null);
+      assert.deepEqual(status.materials, []);
+      assert.deepEqual(status.allow, ["discussion"]);
+      await denied(first);
+      assert.equal(writes, 1);
+      await button(page, "收回授权").click();
+      await dialog.getByText(/已收回/u).waitFor();
+      await denied(second);
+      await button(page, "新增授权").click();
+      await emptyQuestion(dialog, first.code);
+      await dialog.getByLabel("目标章节").selectOption(fixture.chapter.id);
+      await dialog.locator("summary").click();
+      await dialog.getByRole("checkbox", { name: /第1章安排/u }).check();
+      await button(page, "核对授权").click();
+      await dialog.getByText(/只交出上面/u).waitFor();
+      await cleanShot(dialog, String(width) + "-review");
+      // 后端已经提交，浏览器却丢失回执。重试同一份已核对的内容应取回同一个授权。
+      await page.route(
+        env.web + grants,
+        async (route) => {
+          const committed = await route.fetch();
+          assert.equal(committed.status(), 201);
+          await committed.dispose();
+          await route.abort("failed");
+        },
+        { times: 1 }
+      );
+      await button(page, "确认授权").click();
+      await dialog.getByRole("alert").waitFor();
+      const before = CliStatusSchema.parse(await first.send({ op: "status" }));
+      const retried = page.waitForResponse(
+        (r) => r.url() === env.web + grants && r.request().method() === "POST"
+      );
+      await button(page, "确认授权").click();
+      assert.equal((await retried).status(), 201);
+      assert.ok(keys[1] && keys[1] === keys[2]);
+      await button(page, "收回授权").waitFor();
+      const read = CliStatusSchema.parse(await first.send({ op: "status" }));
+      assert.equal(before.grant_id, read.grant_id);
+      assert.equal(read.project_id, project);
+      assert.equal(read.chapter_id, fixture.chapter.id);
+      assert.deepEqual(read.allow, []);
+      assert.deepEqual(read.materials, [
+        { kind: "rule", id: fixture.rule.id, revision: fixture.rule.revision }
+      ]);
+      assert.ok(Date.parse(read.expires_at) - Date.parse(read.created_at) <= 3600000);
+      assert.equal(writes, 3);
+      await page.reload();
+      dialog = await open(page);
+      await dialog.getByText(/第1章安排/u).waitFor();
+      await cleanShot(dialog, String(width) + "-reopen");
+      const response = await request.get("/api/v1/projects/" + other.id + "/cli-grants");
+      z.object({ data: z.array(z.unknown()).length(0) }).parse(await response.json());
+      z.object({ data: z.array(z.unknown()).length(0) }).parse(
+        await (await peer.request.get(env.web + samePath)).json()
+      );
+      assert.equal((await peer.request.get(env.web + grants)).status(), 404);
+      await button(page, "收回授权").click();
+      await dialog
+        .getByText(/已收回/u)
+        .nth(1)
+        .waitFor();
+      await denied(first);
+      await denied(second);
+      await button(page, "新增授权").click();
+      await emptyQuestion(dialog, first.code);
+      await button(page, "核对授权").click();
+      await button(page, "确认授权").click();
+      await dialog.getByText(/这个配对码已用过/u).waitFor();
+      await denied(first);
+      await button(page, "关闭").click();
+      assert.equal(writes, 4);
+    })
+  );
+  await withTerminal(api, async (pending) => {
+    const dialog = await open(page);
+    await button(page, "新增授权").click();
+    await emptyQuestion(dialog, pending.code);
+    await button(page, "核对授权").click();
+    await button(page, "确认授权").waitFor();
+    const tab = await context.newPage();
+    await tab.goto("/projects/" + project + "/chapters");
+    const logout = tab.waitForResponse((r) => new URL(r.url()).pathname === "/api/auth/logout");
+    await button(tab, "退出登录").click();
+    assert.ok((await logout).ok());
+    await dialog.waitFor({ state: "hidden" });
+    assert.equal(writes, 4);
+    await denied(pending);
+    const login = await request.post(peerApi + "/api/auth/dev-login", {
+      data: {
+        email: env.credentials.email.replace("chapters-", "other-"),
+        password: z.uuid().parse(process.env["NM_PEER_PASSWORD"])
+      },
+      maxRedirects: 0
+    });
+    assert.equal(login.status(), 200);
+    await page.goto("/projects/" + same.chapter.project_id + "/chapters");
+    assert.equal(await (await open(page)).getByLabel("配对码").inputValue(), "");
+    await denied(pending);
+  });
+  assert.deepEqual(errors, []);
+  console.log(
+    "配对验收通过",
+    width,
+    "两本同名书、取消、换码、换账号、16 项上限、只读版本、丢回执、撤回和重开"
+  );
+}
+const browser = await chromium.launch({
+  ...(env.chrome ? { executablePath: env.chrome } : { channel: "chrome" }),
+  headless: true,
+  args: ["--disable-background-networking"],
+  env: { HOME: process.env["HOME"] ?? tmpdir(), PATH: process.env["PATH"] ?? "" }
+});
+try {
+  for (const width of [1440, 390]) {
+    const context = await browser.newContext({
+      baseURL: env.web,
+      locale: "zh-CN",
+      viewport: { width, height: width === 390 ? 844 : 960 }
+    });
+    context.setDefaultTimeout(20000);
+    const peer = await browser.newContext({
+      baseURL: peerApi,
+      locale: "zh-CN",
+      viewport: { width, height: width === 390 ? 844 : 960 }
+    });
+    try {
+      await check(context, peer, width);
+    } finally {
+      await peer.close();
+      await context.close();
+    }
+  }
+} finally {
+  await browser.close();
+}

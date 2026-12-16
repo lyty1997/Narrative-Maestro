@@ -1,0 +1,211 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：在桌面和手机上清晰呈现助手授权、核对结果与收回入口。
+ */
+
+.open,
+.dialog button {
+  color: #294f41;
+  background: #fffef9;
+  border: 1px solid #a9bcb0;
+  padding: 0.59rem 0.85rem;
+  font: inherit;
+  font-size: 0.9rem;
+  font-weight: 600;
+  border-radius: 0.65rem;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.open:hover,
+.dialog button:hover:not(:disabled) {
+  background: #e7efe8;
+}
+.dialog button.primary {
+  background: #255543;
+  color: white;
+  border-color: #255543;
+}
+.dialog button.primary:hover:not(:disabled) {
+  background: #193c31;
+}
+.dialog button:disabled {
+  opacity: 0.56;
+  cursor: default;
+}
+.dialog {
+  width: min(35rem, calc(100vw - 1.6rem));
+  max-width: none;
+  max-height: calc(100dvh - 2.2rem);
+  padding: 0;
+  border: 1px solid #d4ded1;
+  border-radius: 1.2rem;
+  background: #fffefa;
+  color: #232e28;
+  box-shadow: 0 1.5rem 5rem #14261d38;
+  overflow: auto;
+  font-size: 0.94rem;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+}
+.dialog::backdrop {
+  background: #12201966;
+}
+.header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.8rem;
+  padding: 1rem 1.3rem;
+  background: #eff4eb;
+  border-bottom: 1px solid #dae0d5;
+}
+.header span,
+.header small {
+  color: #496252;
+  font-size: 0.83rem;
+}
+.header h2 {
+  margin: 0.2rem 0;
+  font-size: 1.35rem;
+  line-height: 1.4;
+}
+.body {
+  padding: 1.2rem 1.35rem;
+}
+.stack,
+.grant {
+  display: grid;
+  gap: 0.85rem;
+  grid-template-columns: minmax(0, 1fr);
+}
+.grant {
+  gap: 0.4rem;
+  padding: 1rem;
+  background: #f5f7f2;
+  border-radius: 0.8rem;
+  border: 1px solid #d9e2d7;
+}
+.grant button {
+  justify-self: start;
+  color: #864038;
+  border-color: #ceaaa2;
+}
+.body p,
+.body ul,
+.body h3 {
+  margin: 0;
+}
+.body ul {
+  padding-left: 1.2rem;
+}
+.body h3 {
+  font-size: 1.04rem;
+}
+.stack label,
+.stack legend,
+.picker summary {
+  font-weight: 600;
+}
+.stack select,
+.stack textarea,
+.stack input:not([type="checkbox"]) {
+  width: 100%;
+  max-width: 100%;
+  display: block;
+  color: #22332a;
+  background: white;
+  margin-top: 0.3rem;
+  padding: 0.53rem 0.67rem;
+  border: 1px solid #acbbac;
+  font: inherit;
+  font-weight: 400;
+  border-radius: 0.55rem;
+}
+.stack textarea {
+  resize: vertical;
+}
+.stack input:focus-visible,
+.stack textarea:focus-visible,
+.stack select:focus-visible,
+.dialog button:focus-visible,
+.open:focus-visible {
+  outline: 3px solid #498574;
+  outline-offset: 2px;
+}
+.stack input[type="checkbox"] {
+  width: 1rem;
+  height: 1rem;
+  accent-color: #275741;
+  flex-shrink: 0;
+}
+.picker,
+.stack fieldset {
+  margin: 0;
+  border: 1px solid #d6dfd3;
+  border-radius: 0.75rem;
+  padding: 0.65rem 0.85rem;
+  min-width: 0;
+}
+.picker summary {
+  cursor: pointer;
+}
+.choices {
+  max-height: 12.6rem;
+  overflow: auto;
+}
+.picker label,
+.stack fieldset label {
+  display: flex;
+  align-items: center;
+  font-weight: 400;
+  gap: 0.5rem;
+  padding: 0.2rem 0;
+  cursor: pointer;
+}
+.picker p,
+.stack fieldset p {
+  font-size: 0.86rem;
+  color: #526459;
+  margin: 0.35rem 0 0;
+}
+.excerpt {
+  padding: 0.8rem 1rem;
+  white-space: pre-wrap;
+  max-height: 11rem;
+  overflow: auto;
+  background: #f4f5f0;
+  border-radius: 0.7rem;
+}
+.warning {
+  color: #853e22;
+  background: #fff1df;
+  padding: 0.6rem 0.8rem;
+  border-radius: 0.6rem;
+}
+.buttons {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 0.55rem;
+  flex-wrap: wrap;
+}
+@media (max-width: 530px) {
+  .header,
+  .body {
+    padding: 0.9rem;
+  }
+  .open,
+  .dialog button {
+    padding: 0.55rem 0.66rem;
+  }
+  .stack select,
+  .stack input:not([type="checkbox"]),
+  .stack textarea {
+    font-size: 1rem;
+  }
+  .stack {
+    gap: 0.7rem;
+  }
+}

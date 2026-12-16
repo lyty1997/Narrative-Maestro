@@ -18,6 +18,7 @@ import { presentProjectStatus } from "../../api/statuses.ts";
 import { useWorkspaceUiStore } from "../../stores/workspace-ui-store.ts";
 import { AppState } from "../../ui/app-state.tsx";
 import { LogoutButton } from "../auth/components.tsx";
+import { ExternalAssistant } from "../cli/external-assistant.tsx";
 import {
   WorkspaceActivityPublisherProvider,
   type WorkspaceActivityPresentation,
@@ -581,8 +582,9 @@ export function WorkspaceProjectBoundary({
 
 export function WorkspaceShell({
   children,
+  localCli = false,
   projectId
-}: Readonly<{ children: React.ReactNode; projectId: string }>): React.ReactElement {
+}: Readonly<{ children: React.ReactNode; projectId: string; localCli?: boolean }>): React.ReactElement {
   const canonicalProjectId = requireCanonicalShellProjectId(projectId);
   const query = useProjectDetail(canonicalProjectId);
   const pathname = useAppPathname();
@@ -605,7 +607,16 @@ export function WorkspaceShell({
 
   return (
     <WorkspaceProjectBoundary
-      accountAction={<LogoutButton />}
+      accountAction={
+        localCli && query.project?.id === canonicalProjectId ? (
+          <div className={styles["localActions"]}>
+            <ExternalAssistant key={canonicalProjectId} project={query.project} />
+            <LogoutButton />
+          </div>
+        ) : (
+          <LogoutButton />
+        )
+      }
       onBackToProjects={backToProjects}
       onToggleSidebar={toggleSidebar}
       pathname={pathname}
