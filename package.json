@@ -51,6 +51,7 @@
     "test:db": "exec bash scripts/test-db.sh",
     "test:valkey": "bash scripts/test-valkey.sh",
     "test:migrations": "exec bash scripts/test-migration-runner.sh",
+    "test:cli:m1": "exec bash scripts/test-db.sh --runtime cli-m1",
     "test:runtime": "exec bash scripts/runtime-dev-check.sh smoke",
     "test:stability": "exec bash scripts/runtime-dev-check.sh stability",
     "test:load": "exec bash scripts/runtime-dev-check.sh load",

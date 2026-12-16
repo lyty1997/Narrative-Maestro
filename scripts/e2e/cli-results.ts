@@ -29,6 +29,7 @@ import {
 import { generate } from "./chapter-actions.ts";
 import { withTerminal } from "./cli-terminal.ts";
 
+import { reenter } from "./cli-author.ts";
 import { env, api, peerApi, open, checkBrowsers } from "./cli-browser.ts";
 
 const artifacts = await mkdtemp(join(tmpdir(), "nm-cli-history-"));
@@ -52,23 +53,6 @@ async function writeDraft(request: APIRequestContext, fixture: ChapterFixture, t
   assert.equal(result.status(), 200);
   assert.ok((await fixture.draft()).draft_content_temp === text);
 }
-async function reenter(page: Page) {
-  const logout = page.waitForResponse((r) => new URL(r.url()).pathname === "/api/auth/logout");
-  await button(page, "退出登录").click();
-  assert.ok((await logout).ok());
-  await page.getByLabel("邮箱").fill(env.credentials.email);
-  await page
-    .getByLabel("密码")
-    .fill(env.credentials.password)
-    .catch(() => {
-      throw new Error("未能登录临时作者");
-    });
-  const me = page.waitForResponse((r) => r.ok() && new URL(r.url()).pathname === "/api/v1/auth/me");
-  await button(page, "登录").click();
-  await me;
-  await page.getByRole("form", { name: "创建项目" }).waitFor();
-}
-
 const names = { draft: "外部助手起草", discussion: "外部助手的讨论建议", review_note: "外部审阅意见" };
 const products: Record<CliKind, string> = {
   draft: "潮水托起一颗星。🌙\r\n她把信折成船。\n  天色将明。  ",

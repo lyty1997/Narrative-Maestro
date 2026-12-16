@@ -6,4 +6,8 @@
 import { startApiServer } from "../apps/api/src/start-server.ts";
 
 if (!process.connected) throw new Error("运行时 API 缺少监督者连接");
+if (process.argv[2] === "--audit-cli") {
+  const { auditExternalCliRun } = await import("./lib/cli-api-audit.ts");
+  auditExternalCliRun();
+}
 await startApiServer({ hostname: "127.0.0.1", port: 0 });

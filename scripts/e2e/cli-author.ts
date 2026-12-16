@@ -6,7 +6,8 @@
 
 import assert from "node:assert/strict";
 import { createUuidV7, ProjectResourceSchema, type OperationType } from "@narrative-maestro/shared";
-import type { APIRequestContext } from "playwright-core";
+import { button } from "./chapter-fixture.ts";
+import type { APIRequestContext, Page } from "playwright-core";
 import { z } from "zod";
 import { env } from "./cli-browser.ts";
 
@@ -51,4 +52,21 @@ export async function author(request: APIRequestContext, title: string, peer = f
   );
   const path = "/api/v1/projects/" + project.id;
   return { project, path, post, headers };
+}
+
+export async function reenter(page: Page) {
+  const logout = page.waitForResponse((r) => new URL(r.url()).pathname === "/api/auth/logout");
+  await button(page, "退出登录").click();
+  assert.ok((await logout).ok());
+  await page.getByLabel("邮箱").fill(env.credentials.email);
+  await page
+    .getByLabel("密码")
+    .fill(env.credentials.password)
+    .catch(() => {
+      throw new Error("未能登录临时作者");
+    });
+  const me = page.waitForResponse((r) => r.ok() && new URL(r.url()).pathname === "/api/v1/auth/me");
+  await button(page, "登录").click();
+  await me;
+  await page.getByRole("form", { name: "创建项目" }).waitFor();
 }

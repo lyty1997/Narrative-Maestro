@@ -17,6 +17,48 @@ import {
 import { cleanupTestDirectory } from "./lib/test-directories.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const profile = process.argv[2] ?? "smoke";
+const cliAudit = profile === "cli-m1";
+if (cliAudit && process.argv.length !== 3) throw new Error("本次联验不接受额外参数");
+/** @param {string[]} names */
+function selectedEnvironment(names) {
+  /** @type {Record<string,string>} */
+  const selected = {};
+  for (const name of names) {
+    const value = process.env[name];
+    if (value !== undefined) selected[name] = value;
+  }
+  return selected;
+}
+/** @type {NodeJS.ProcessEnv} */
+const plain = cliAudit
+  ? {
+      ...selectedEnvironment(["PATH", "HOME", "TMPDIR", "TZ", "LANG", "LC_ALL"]),
+      NEXT_TELEMETRY_DISABLED: "1",
+      NODE_ENV: "development"
+    }
+  : process.env;
+const storage = cliAudit
+  ? selectedEnvironment(["SYSTEM_DATABASE_URL", "GITEA_BASE_URL", "GITEA_ADMIN_TOKEN", "GITEA_ORG"])
+  : {};
+/** @type {NodeJS.ProcessEnv} */
+const apiEnv = cliAudit
+  ? { ...plain, ...storage, ...selectedEnvironment(["APP_DATABASE_URL", "VALKEY_URL"]), NODE_ENV: "test" }
+  : process.env;
+/** @type {NodeJS.ProcessEnv} */
+const checkEnv = cliAudit
+  ? {
+      ...plain,
+      ...storage,
+      ...selectedEnvironment([
+        "NM_TEST_APP_ROLE",
+        "NM_TEST_CLUSTER_ID",
+        "DATABASE_URL",
+        "CHAPTERS_E2E_CHROME"
+      ]),
+      NODE_ENV: "test"
+    }
+  : process.env;
 const match = /^nm_test_app_([a-f0-9]{24})$/u.exec(process.env["NM_TEST_APP_ROLE"] ?? "");
 if (!match?.[1]) throw new Error("运行时检查必须使用本次专属测试资源");
 const leaf = `nm-runtime-${match[1]}`;
@@ -39,16 +81,37 @@ let stopTimer;
 /** @param {string} name @param {string[]} args @param {string} cwd @param {NodeJS.ProcessEnv} env */
 function start(name, args, cwd, env) {
   if (stopping || failed) throw new Error("运行时服务启动已取消");
-  const child = spawn(process.execPath, args, {
+  const audited = cliAudit && name === "API";
+  const command = audited
+    ? [
+        "--permission",
+        ...[
+          "node_modules",
+          "apps/api",
+          "packages",
+          "package.json",
+          "scripts/runtime-api.ts",
+          "scripts/lib"
+        ].map((path) => "--allow-fs-read=" + join(root, path)),
+        ...args,
+        "--audit-cli"
+      ]
+    : args;
+  const child = spawn(process.execPath, command, {
     cwd,
     env,
     shell: false,
-    stdio: ["ignore", "pipe", "inherit", "ipc"]
+    stdio: audited ? ["ignore", "pipe", "inherit", "ipc", "pipe"] : ["ignore", "pipe", "inherit", "ipc"]
   });
+  let report = "";
+  if (audited)
+    child.stdio[4]?.on("data", (chunk) => {
+      report = (report + String(chunk)).slice(0, 128);
+    });
   let origin = "";
   let outputTail = "";
   child.stdout?.on("data", (chunk) => {
-    process.stdout.write(chunk);
+    if (!cliAudit) process.stdout.write(chunk);
     if (name === "Web" && !origin) {
       outputTail = (outputTail + String(chunk)).slice(-8_192);
       origin = nextOriginFromLogs(outputTail) ?? "";
@@ -76,7 +139,10 @@ function start(name, args, cwd, env) {
       failed = true;
     });
     child.once("close", (code, signal) => {
-      const ok = stopping && (code === 0 || cancelledDuringStartup(child, origin !== "", signal));
+      const verified = !audited || report === "ready\nmodel=0 child=0\n";
+      if (!verified) console.error("API 未能证明模型调用和子进程均为零");
+      if (audited && verified) console.log("隔离 API 退出核对通过，模型计划及调用 0，派生进程 0。");
+      const ok = verified && stopping && (code === 0 || cancelledDuringStartup(child, origin !== "", signal));
       if (!ok) {
         failed = true;
         console.error(`${name} 异常退出（code=${String(code)} signal=${String(signal)}）。`);
@@ -85,7 +151,7 @@ function start(name, args, cwd, env) {
     });
   });
   children.push({ child, closed });
-  return () => origin;
+  return () => (!audited || report.startsWith("ready\n") ? origin : "");
 }
 function stop() {
   if (stopping) return;
@@ -116,8 +182,7 @@ try {
   await mkdir(join(output, "public"), { recursive: true });
   await writeFile(join(output, "public/nm-runtime-owner.txt"), ownerMarker);
   if (stopping) throw new Error("运行时检查已中止");
-  const profile = process.argv[2] ?? "smoke";
-  const cli = ["cli-pair", "cli-results", "cli-catalog", "cli-history"].includes(profile);
+  const cli = cliAudit || ["cli-pair", "cli-results", "cli-catalog", "cli-history"].includes(profile);
   const browser = profile === "chapters" || profile === "m1" || cli;
   const switches = { LOCAL_CLI_ENABLED: cli ? "true" : "false" };
   // 只有受管浏览器检查需要登录。每轮生成独立作者，凭据只传给 API 和检查进程。
@@ -133,7 +198,7 @@ try {
     "API",
     ["--experimental-transform-types", join(root, "scripts/runtime-api.ts")],
     root,
-    { ...process.env, ...actor, ...switches }
+    { ...apiEnv, ...actor, ...switches }
   );
   while (!apiOrigin()) await waitForService();
   const api = apiOrigin();
@@ -151,7 +216,7 @@ try {
       ["--experimental-transform-types", join(root, "scripts/runtime-api.ts")],
       root,
       {
-        ...process.env,
+        ...apiEnv,
         ...credentials,
         LOCAL_CLI_ENABLED: "false"
       }
@@ -160,7 +225,7 @@ try {
     second["NM_PEER_API"] = peer();
     second["NM_PEER_PASSWORD"] = credentials.DEV_AUTH_PASSWORD;
   }
-  const env = { ...process.env, ...switches, WEB_API_PROXY_TARGET: api, NM_RUNTIME_API_URL: api };
+  const env = { ...plain, ...switches, WEB_API_PROXY_TARGET: api, NM_RUNTIME_API_URL: api };
   const webOrigin = start(
     "Web",
     [join(webDirectory, "node_modules/next/dist/bin/next"), "dev", "--hostname", "127.0.0.1", "--port", "0"],
@@ -213,7 +278,15 @@ try {
       : [join(root, "scripts/runtime-check.mjs"), "--profile", profile],
     {
       cwd: root,
-      env: { ...env, ...actor, ...second, NM_RUNTIME_WEB_URL: web },
+      env: {
+        ...checkEnv,
+        WEB_API_PROXY_TARGET: api,
+        ...actor,
+        ...second,
+        NM_RUNTIME_WEB_URL: web,
+        NM_RUNTIME_API_URL: api,
+        ...switches
+      },
       shell: false,
       stdio: "inherit"
     }

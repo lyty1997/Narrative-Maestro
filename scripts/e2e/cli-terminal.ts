@@ -6,6 +6,7 @@
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { CliPairCodeSchema } from "@narrative-maestro/shared";
 import { z } from "zod";
@@ -16,12 +17,28 @@ export interface Terminal {
 }
 export async function withTerminal(
   origin: string,
-  work: (terminal: Terminal) => Promise<void>
+  work: (terminal: Terminal) => Promise<void>,
+  run: "pnpm" | "isolated" | "interrupt" = "pnpm"
 ): Promise<void> {
   assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/u.test(origin));
-  const child = spawn("pnpm", ["--silent", "maestro", "--api", origin, "--jsonl"], {
+  // 受管演练直接执行 maestro 的 Node 入口，避免中断包管理器后留下孤立的前台工具。
+  const direct = run !== "pnpm";
+  const args = direct
+    ? [
+        "--permission",
+        ...["node_modules", "packages/shared", "scripts/maestro", "scripts/maestro.ts", "package.json"].map(
+          (path) => "--allow-fs-read=" + resolve(path)
+        ),
+        "--disable-warning=ExperimentalWarning",
+        "--experimental-strip-types",
+        "scripts/maestro.ts"
+      ]
+    : ["--silent", "maestro"];
+  const child = spawn(direct ? process.execPath : "pnpm", [...args, "--api", origin, "--jsonl"], {
     shell: false,
-    env: { NODE_ENV: "test", PATH: process.env["PATH"], HOME: process.env["HOME"] },
+    env: direct
+      ? { NODE_ENV: "test" }
+      : { NODE_ENV: "test", PATH: process.env["PATH"], HOME: process.env["HOME"] },
     stdio: ["pipe", "pipe", "pipe"]
   });
   const closed = new Promise<number | null>((resolve) => {
@@ -60,10 +77,14 @@ export async function withTerminal(
     child.stdin.write(JSON.stringify(input) + "\n");
     return read();
   };
+  let interrupted = false;
   try {
     const { pair_code: code } = z.strictObject({ pair_code: CliPairCodeSchema }).parse(await read());
     await work({ code, send });
-    z.strictObject({ ok: z.literal(true) }).parse(await send({ op: "exit" }));
+    if (run === "interrupt") {
+      assert.ok(child.kill("SIGKILL"));
+      interrupted = true;
+    } else z.strictObject({ ok: z.literal(true) }).parse(await send({ op: "exit" }));
   } finally {
     child.stdin.end();
     const timeout = setTimeout(() => {
@@ -71,7 +92,8 @@ export async function withTerminal(
     }, 5000);
     try {
       const status = await closed;
-      assert.equal(status, 0);
+      assert.equal(status, interrupted ? null : 0);
+      if (interrupted) assert.equal(child.signalCode, "SIGKILL");
       assert.equal(failed, false);
     } finally {
       clearTimeout(timeout);
