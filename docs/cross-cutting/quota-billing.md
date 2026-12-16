@@ -36,11 +36,11 @@ GitHub：https://github.com/lyty1997
 |---|---|---|---|
 | `input_tokens` | × 1.0 | DeepSeek / Kimi / GLM / mock | 按实际执行模型 input 单价 |
 | `output_tokens` | × 1.0 | DeepSeek / Kimi / GLM / mock | 按实际执行模型 output 单价 |
-| `cache_hit_tokens` | × 0.1 | 仅 DeepSeek | 来自 `prompt_cache_hit_tokens`；Kimi / GLM 当前按 0 |
+| `cache_hit_tokens` | 按当期命中单价 | DeepSeek | 来自 `prompt_cache_hit_tokens`，单列价格，不套未命中价格的固定倍率 |
 | `cache_creation_tokens` | × 1.0 | 预留 | M1 先记录字段，后续按 provider 明细校准 |
 
 附加规则：
-- `input_tokens` / `cache_hit_tokens` / `cache_creation_tokens` 三者**互不相交**：`input_tokens` 仅指未命中缓存的 prompt token（DeepSeek 取 `prompt_cache_miss_tokens`，**非** `prompt_tokens` 总量），否则命中部分会被同时按 ×1.0（混入 input）与 ×0.1 计两遍 → 超额计费。adapter（A.12）落地时须遵此拆分。
+- 输入侧三项互斥。`input_tokens` 只取未命中部分，DeepSeek 使用 `prompt_cache_miss_tokens`。输入额度按未命中、命中、写缓存三者之和只计一次。输出单独计数。以当次实际模型、价格版本和适用时段分别计价。
 - 中转站按 `ProviderPool.cost_multiplier` 叠加。
 - 失败请求的 partial token 仍计入流水。
 - 自动降级按实际执行模型计价，不按用户请求模型计价。
@@ -63,9 +63,23 @@ M1 只实现月度 period：`period_month = 用户 timezone 对齐后的当月 1
 - 项目数上限：5 个 / 用户
 - 存储上限：500 MB / 用户
 
+### 3.1 M1 调用前保护与结算
+
+[#368](https://github.com/lyty1997/Narrative-Maestro/issues/368) 从 [#38](https://github.com/lyty1997/Narrative-Maestro/issues/38) 拆出独立验收。实际网页接入和隔离条件见[网关 §10](../backend/services/llm-gateway-spec.md)。本节覆盖 Director、Writer、Reviewer、分批阅读以及所有重试。已确认的试用规则如下。
+
+[本机 CLI #348](../backend/services/agent-tools-spec.md)检索书目、取回获准材料与历史，由 Codex 或其子代理承担 Director 对话并提交外部结果。平台没有发出模型请求，不创建模型预留、用量或零价结算记录。外部助手自身的额度与费用由其客户端处理。作者以后明确发起站内模型操作，仍按下列规则独立核对。
+
+1. 真实调用前先确认独立材料、模型、范围、当次输入输出及费用上限。授权读取材料不等于授权付费整书重读。配置价缺失、实际模型映射无法核实或账本不可用均停止新外发。
+2. 每次物理尝试先以唯一身份登记原任务、作者、授权、计价依据与预留月份。使用可证实的输入上界、最大输出、最高适用价格和全未命中情形预留，向上取到微元。对用户月输入和输出、项目月费用、当次授权分别在并发保护下核对已消耗、仍预留、待核和本次新增，三种在账状态不重复累加。超出任一硬限不派发。达到软提示线时提示余量，不代替硬限。
+3. 用户输入或输出月度到限返回 `429 quota.monthly_token_limit_reached` 并注明维度。项目月度沿用 `429 quota.project_monthly_cost_limit_reached`。不得用“今日用完”解释月度上限。原尝试按预留时的作者月份结算，跨月重试重新核对当次授权和新月份额度。
+4. 每次实际发生的分项用量按对应价格合计、叠加倍率，单次汇总后取整为微元。流水与月度累计按同一尝试核对，只结算一次，释放差额。只有确证未执行才可无消耗释放。费用未明转待核，保留相应占用。断线、无文字、服务重启、主动停止均不能证明免费。不得改键重发。核对沿原尝试，不触发模型。
+5. 价格时段按[服务方计价规则](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)核实，独立于作者月份。2026-12-16 的 Flash 验收样例按每百万 token 计，空闲时段命中、未命中、输出分别为 0.02、1、4 元，高峰分别为 0.04、2、8 元。只作回归样本，实测重新核价。保留请求名、响应名、价表、倍率和原始计数，旧账不随新价格重算。
+
+反例取剩余 1 元，两个窗口各申请 0.8 元，最多一个能发出。再验首字前断线、部分用量、取消后迟到回执、跨月重启、用户和项目先后到限。计数约 50 万正文字符与月输入 token 上限分开，不能假设已有占位额度足够。
+
 ## 4. 存量保留原则
 
-任何上限触发都不删除已生成内容：章节正文、草稿、大纲、图谱、EventStore、Git 版本历史全部保留。限额只阻塞“产生新消耗”的动作，例如 LLM 调用、新建章节或 commit。
+达到限额仍保留章节正文、草稿、大纲、图谱、事件和 Git 版本历史。模型额度只阻止新的模型消耗。手写、保存、留稿、恢复、导出和自主定稿不消耗模型额度，不因模型到限而停用。
 
 ## 5. 关联文档
 

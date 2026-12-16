@@ -14,7 +14,7 @@ GitHub：https://github.com/lyty1997
 
 ## 1. 定位
 
-M1 的正常章节链不要求用户点击“开始审核”。Writer 初稿落盘，或作者 publish / revert 并选择重新审核后，系统必须在浏览器
+旧式生成送审链不要求用户再次点击“开始审核”。Writer 直接生成正式版，或作者 publish / revert 并选择重新审核后，系统必须在浏览器
 断开、页面关闭、进程重启和重复唤醒下，自动把**精确的正文 + Rule + 作者创作意图快照**交给 Reviewer，并至多形成一份当前
 审核报告。
 
@@ -22,7 +22,7 @@ M1 的正常章节链不要求用户点击“开始审核”。Writer 初稿落�
 用户明确授权的当前章计划，而不是拿一份陈旧细纲机械判偏离。创作意图不是质量豁免，Reviewer 仍检查硬冲突与执行质量。
 
 M1 使用 EventStore durable intent + 现有 PostgreSQL idempotency 实现专用 `AutoReviewCoordinator`，不提前实现 #153 的通用
-Managed Agent Jobs、queue API、取消状态机或多业务 Artifact 平台。
+Managed Agent Jobs、queue API 或多业务 Artifact 平台。作者从工作稿独立送审、取消指定审核、恢复终局失败时以 §11 为准。该路径保留准确受审原件，不以章节主状态表达并行的检查进度。
 
 ## 2. 主要不变量
 
@@ -33,7 +33,7 @@ Managed Agent Jobs、queue API、取消状态机或多业务 Artifact 平台。
 3. **至多一个结果**：`review.auto_requested.event_id` 唯一派生 `chapter.review:<event_id>`；重复 wake、多 tab、多实例和进程恢复
    只能 reclaim/replay 同一 Reviewer task/report。
 4. **浏览器非所有者**：React 不触发正常审核，也不生成 review key；关页、停止 Writer SSE 或没有任何在线浏览器都不影响审核。
-5. **失败可见且有界**：retryable 失败沿原 key 自动恢复；failed-final 不无限调用模型，写稳定失败事实并在章节详情可见。
+5. **失败可见且有界。** 仅在 §6.2 和 §11 的执行权、授权和费用条件均满足时恢复。最终失败产生稳定事实，章节详情可回读。
 6. **状态所有权不变**：Reviewer 成功仍只迁 `REVIEWING → USER_REVIEW`；conclusion 仍不能代替用户选择
    `APPROVED / REVISING / BLOCKED`。
 
@@ -269,8 +269,7 @@ Coordinator 必须逐项报告损坏并继续派发合法项和翻页；重复�
 
 - `agent.task_started` 与成功 `review.report_created` 的 `cause_event_id` 均指向 auto request；报告、usage、task completion、
   `REVIEWING → USER_REVIEW` 继续保持原最终事务原子性；
-- retryable 失败不写 settlement，idempotency 维持 failed_retryable，由后续扫描沿原 key恢复；既有单 task usage 上限最终会
-  以 `llm.gateway_circuit_tripped` 收敛，禁止无限成本；
+- 可重试失败保留旧操作记录。后续扫描只在原执行权、期限、预算和[网关安全条件](llm-gateway-spec.md)都满足时沿原键恢复。取消或终局失败不得重新派发，执行或费用不明仅核对。不得靠新键或扫描重置次数。
 - failed-final 与 `review.auto_failed` 在同一失败事务提交，payload 为
   `{ auto_review_request_id, task_id, chapter_id, error_code, params }`，不含 prompt/正文；随后扫描不再调用 provider；
 - failed-final 时章节保持 REVIEWING，ChapterResource 暴露失败摘要。用户修订 Rule/正文并通过新的 publish/revert/generate
@@ -320,8 +319,7 @@ status 与字段组合由 shared zod 判别联合严格校验。审核成功后
 - 轮询只发 metadata GET，identity 为 `(chapter_id, request_id)`；固定 immediate、1/2/4/8/15 秒，随后每 15 秒，单窗口最长
   5 分钟且单 in-flight。request identity 变化建立新 epoch并 fence 旧响应；hidden/unmount 清 timer，deadline 后进入只允许手工单次
   GET 的 `refresh_paused`，不启动 provider；
-- failed 立即停止 timer，只显示安全 error 与 request/task 短编号；`AutoReviewSummary` 无 trace 字段，UI 不得伪造。M1 没有合法的
-  failed REVIEWING 自助恢复 transition/endpoint，因此不展示“修改/重新生成/重新审核”假入口；恢复通道设计独立留 #251；
+- failed 立即停止计时器，只显示安全原因与短编号。`AutoReviewSummary` 无 trace 字段，UI 不得伪造。#162 的只读失败验收保持原边界，新增恢复动作见 §11。
 - AutoReview UI 的所有权止于 REVIEWING 状态投影、GET 轮询和 handoff：进入 USER_REVIEW 后 invalidate/refetch Chapter root/list，
   把 `USER_REVIEW + latest_review` 权威资源交给独立 Reviewer UI；若其它 tab 已推进到更高 revision 的后续状态，接受 current而不
   强求观察中间态。本 feature 不解析报告内部字段，也不拥有 decision endpoint/key；
@@ -342,7 +340,7 @@ Valkey、provider 原始异常或堆栈放进 HTTP。
 
 M1 范围：textual Reviewer、三类 REVIEWING 触发源、专用 coordinator、author intent 侧栏、冻结 Rule snapshot、状态摘要与恢复矩阵。
 
-M1 非范围：通用 Managed Jobs、用户取消审核、Reviewer 流式进度、GraphBuilder 正式图谱提升、intent 自动改 Outline、多人协作、
+M1 另含作者独立送审和主动停止指定审核，见 §11。非范围包括通用 Managed Jobs、Reviewer 流式进度、GraphBuilder 正式图谱提升、intent 自动改 Outline、多人协作、
 模型自主创建 intent、自动替用户做 APPROVED/REVISING/BLOCKED。
 
 ### 9.1 #186 后端工程所有权冻结
@@ -371,3 +369,41 @@ M1 非范围：通用 Managed Jobs、用户取消审核、Reviewer 流式进度�
   hidden/unmount cleanup、refresh_paused 与 USER_REVIEW/更高 revision handoff 全覆盖；failed 零假 trace/恢复动作；报告投影与
   decision controller 由独立 Reviewer UI 验收，AutoReview 不复制其 endpoint/key/settlement；
 - `pnpm verify`、真 PG/并发/恢复集成、Web build、actual render 与目标分支 CI 全绿。
+
+## 11. M1 送审、停止与失败恢复
+
+2026-12-16 确认。前文 §1–10 保留已经交付的自动审核路径和证据。独立送审、终止、取消后扫描和失败恢复按本节扩展，覆盖旧版只按报告与失败判定终态的限制。[#251](https://github.com/lyty1997/Narrative-Maestro/issues/251) 交设计，[#391](https://github.com/lyty1997/Narrative-Maestro/issues/391)–[#394](https://github.com/lyty1997/Narrative-Maestro/issues/394) 交实现与演练。公开命令见[接口 §10.4](../api/m1-api-contract.md)，原件和约束见[数据模型 §8](../data/data-model.md)，事件见[事件记录 §11.1](../data/eventstore-spec.md)。
+
+### 11.1 原件与状态
+
+一次送审只锁定一份不可变工作稿快照或明确的正式版本，冻结核对过的安排、意图、实际前情和版本。独立审核的等待、执行、重试及终态随请求记录，不占工作稿、不改正式文件或已有批准。旧式 REVIEWING 成功仍只进入 USER_REVIEW，前提是原请求仍有权推动该流程。其他情形只在原件下回读报告。不能按时间倒序把旧报告认作当前依据。
+
+| 起点和作者动作 | 同一事务内核对与处理 | 页面与后续 |
+|---|---|---|
+| 已有定稿 A，送审 B 后另存 C | B 的请求、报告仅绑定 B。C 变化不改写 B，也不批准 C | 同时显示 A、受审 B 和正在写的 C。比较后可明确用 B 定稿并保留 C |
+| 作者停止指定审核 | 在该请求上串行裁决。仅未终结的请求可追加一次 `review.auto_cancelled`。若报告或终局失败先到，保留实际结局 | 只返回已取消或已结束。无自动退款、回退或再派发。关页只结束本机等待 |
+| B 定稿时勾选同时停止 A | 在[定稿事务](chapter-publish-spec.md)核对目标、原件、前序、准确旧请求与原版。B 通过才记录决定和停止要求，A 已结束保留实际结果 | B 或目录冲突则两项都不生效，可另行停止。不得取消另一窗口新建的审核 |
+| 费用未明或取消后交回 | 禁止把迟到结果当成第二个业务终态。保留归属可证的完整原件、尝试与用量，残缺响应不构成报告 | 旧报告只供历史回看。费用待核时只对账，不自动重发 |
+
+派发前与重试前都查业务终态和执行权。等待中的请求停止后零调用，已派发的尽力中止，不能等待第三方回执才允许新稿生效。迁移要覆盖唯一结算、旧请求、工作集扫描、索引、触发器、已领取任务的提交守卫与读投影。取消后重启、重复唤醒、异键竞争、原操作重放均零新增派发。失效的旧审核不得为新稿产生决定。
+
+### 11.2 最终失败的两个出口
+
+继续编辑解决的是文字被占用，重试解决的是原检查未完成。两者不能互相代替。以章节版本 r、请求 F 和已持久化的 `review.auto_failed` 为起点，先验本人、作品、原章、版本、最新相关请求、失败事件、原件、权限与本次明确意图。登录与防伪造校验同其他写命令。相同操作按原摘要回放，异键抢占同一失败时只允许一个直接后继。F 永不重开或改写。
+
+| 初态与动作 | HTTP、事件与最终结果 | 新增模型调用和费用 |
+|---|---|---|
+| 暂时故障已排除，原稿仍适用，作者确认重试 | 202，新请求 R 以 `retry_of_request_id` 关联 F，原因指向原失败。只追加一次 `review.auto_requested`，新任务、新报告，沿用 F 的冻结原文、安排和意图 | 一份新授权，尝试各自归 R。成功最多一份业务报告。费用按当前价格重验 |
+| 需要修订内容或安排，或作者选先手改 | 200，写 `review.editing_resumed`。仍独占旧流程的终局失败可由 REVIEWING 进入 REVISING。独立检查只结束失败提示，原批准不动 | 零调用。改后另送审用新原件，不沿用 F 的授权 |
+| 仍在自动重试、版本变化、F 已有后继或请求不再适用 | 409 `review.recovery_stale`。重新读取准确状态 | 拒绝方零调用，不用当前安排重解释旧请求 |
+| 费用或执行未明、证据损坏、未知错误 | 409 `review.reconciliation_required`，保全可读副本并移交核对。缺失历史依据与坏响应不得冒充最终失败 | 零新调用。手写不释放原占用，不自动再检查 |
+| 冷却、次数或额度已到 | 429 `review.retry_limited` 或对应额度码，提示下次可试时间 | 不建任务。到期仍由作者决定 |
+| 归属不符或不可见 | 404 `review.auto_request_not_found` | 零调用，不透露他人信息 |
+
+试用初值为同一送审稿的失败链最多两次人工重试，间隔至少 60 秒。每章滚动一小时最多两次，每位作者最多十次。按原件、章节和作者共同检查，不能靠换键或换任务清零。每次逻辑请求最多两次物理尝试。实际输入、输出和成本按模型上界、月度剩余与当次授权中最严者限制，计入自动纠错、后台重试和未决占用。无上界或失去授权不派发。限额说明见[费用保护](../../cross-cutting/quota-billing.md)。
+
+### 11.3 处置与验收
+
+页面给出已保留稿件、允许的动作和安全查询编号。维护人核实原任务、执行权、原件摘要、用量与服务方凭证，按确认未执行、找回结果、仅费用确认或仍未决留证。处置后复读请求、稿件、决定、报告和费用。不可暴露内部输入、正文、第三方原始异常或密钥。只展示联系提示不算恢复。
+
+同一 r 和 F 上分别测试正常重试、先编辑、响应丢失、旧键回放、两窗异键、冷却或额度到限、旧依据变化和失败证据受损。再交换报告交回、主动取消、插入前序缺口和重启顺序。逐项记下事件数、实际派发次数、新旧费用与最终可见稿。移除原件复核或取消扫描条件时相应反例必须失败。设计、模拟与真实故障演练分别验收。

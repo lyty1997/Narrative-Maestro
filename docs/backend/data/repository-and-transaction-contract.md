@@ -695,7 +695,7 @@ M1 规则：
   `final_call_id / usage_event_ids / total_chunks` 必须和 append-only usage journal 及任务检查点精确一致。两条路径都还须证明 Chapter revision /
   git base 符合原命令，才可复用对应 SHA 并补做最终业务 / EventStore / `markSucceeded` 事务，不得再次调用 provider。
   ref 已前进却证据不全，或检查点多义 / 字段不一致时 fail closed，并把残留状态留给 #37 对账；ref 未前进且检查点
-  缺失 / 哈希不同只表示没有可恢复输出，可按同 key 正常重试 provider。
+  缺失或哈希不同只表示没有可恢复输出。操作重放、执行权和费用分开核对。缺乏未执行证据时不得重新外呼，已冻结的原键只回读。孤立任务按[写作恢复](../agents/writer-spec.md)裁决，所有物理尝试先按[费用保护](../../cross-cutting/quota-billing.md)预留。
 - 严格恢复未命中后，同一 Writer `task_id` 最多累计 6 条已提交 usage 的物理 attempt。M1 单次 Gateway 最多产生 2 条，
   Writer 在任何 plan / Context / streaming 状态迁移 / provider 之前以 `listTaskUsage` 的稳定 journal 数量预留最坏 2 条；
   `used + 2 > 6` 时以 final `llm.gateway_circuit_tripped` / 503 冻结当前 key，不调用 provider，调用方须以新 key 建立新
@@ -748,7 +748,7 @@ M1 规则：
 
 严格恢复先于再次调用 provider：若冻结的 Director message、配对 user message、两条 message event、terminal usage 与
 task-completed 证据唯一且完全一致，而 idempotency 仍非 success，则在短事务补 `markSucceeded` 并 replay；任一证据缺损或
-多义必须 fail closed。若只有 user message 且 anchor 仍是当前末尾，可在同 task 下重试 provider；若 anchor 已被后续消息
+多义必须停止自动处理。只有用户消息且仍为当前末尾时还须核对原尝试。确认未执行且费用许可有效才可按[网关 §4](../services/llm-gateway-spec.md)受控重试。若 anchor 已被后续消息
 替代或项目已推进，则直接 final `director.turn_superseded`。这里的 exactly-once 指**一个逻辑 turn 最多一条 user 与一条
 Director 消息、一个稳定 task 和一份成功响应**；物理 provider attempt 仍可能因明确回滚后重试而多次发生，每次实际 usage
 都必须如实记账，不能声称 provider exactly-once。

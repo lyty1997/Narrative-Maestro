@@ -217,11 +217,9 @@ Gateway 的重试不是盲目"再试一次"——按错误类型走**针对性�
 | **空响应** | 输出为空字符串 | 重试同模型同 provider 一次；仍空则降级模型 | 1 |
 | **token 超出 max_output** | provider 截断 | 提示调用方分段或换更大模型；不自动重试 | 0 |
 
-> **M1.A.12 实施切片**：本表是完整 Gateway 目标策略；M1 简化版只为 429 / 网络错误 / provider timeout 共享一次
-> 自动 retry（同一逻辑请求最多 2 个物理 attempt）。只有首个 attempt 尚未向 observer 发送任何
-> `content` 或 `thinking` 时才允许透明 retry；已有语义输出后必须以 `partial_failed` 结束，禁止拼接第二份开头。
-> 429 的有效 `Retry-After` 超过 5 秒时直接返回可重试错误；缺失时等待 1 秒，网络错误与 provider timeout 也固定等待 1 秒。
-> 完整纠错、切 provider、降级、切片与熔断留 M3。
+> **M1.A.12 实施切片。** 上表是后续完整策略。M1 只允许明确未受理的 429、能证明没有实际执行的网络故障或超时共享一次安全重试。同一逻辑请求最多两次物理尝试。已收到正文或思考片段禁止拼接第二次结果。首字前断线也可能已经被执行，无法核实时保留原尝试、停止派发并对账。不能以无文字、租约已过、页面刷新、原键过期或已取消推定零费用。
+>
+> 确认安全后仍遵守原等待规则。429 的有效 `Retry-After` 超过 5 秒不自动重试，缺失时等待 1 秒。其他可安全重试的传输错误等待 1 秒。重试前重新检查执行权、费用授权和额度，取消优先。自动纠错、切换渠道和多级降级留到 M3。
 
 ### 4.2 主动纠错的重试 prompt 增强
 
@@ -340,7 +338,7 @@ Phase 1 采用**默认 + 覆盖（混合方案）**：
 
 ### 6.2 Phase 1 默认路由表
 
-> **M1 接线基线**：M1.A.12 先只接 `DeepSeek / deepseek-v4-flash`（加 mock provider），所有已开放的 M1 task 暂由该模型承接；下表是多 provider 路由完整落地后的目标配置。旧兼容名 `deepseek-chat` / `deepseek-reasoner` 不作为新实现的 wire model id。
+> **M1 接线基线。** 隔离网页实测使用 `deepseek-flash`。通常开发和 CI 默认只使用模拟模型。保留旧请求的原始名称与价格版本。下表供后续多模型路由使用。
 
 > 模型选型原则：长文本生成走 Kimi 128k（128k 上下文 + 中文文学语感）；复杂推理走 DeepSeek reasoner（R1 系列推理能力强）；中等结构化任务走 DeepSeek chat（V3，速度 + 性价比）；轻量任务走 GLM-4-flash（最便宜）。
 
@@ -476,7 +474,7 @@ M1 起，Gateway 对外只暴露 `meteredLlmCall(input)`（同步）与 `metered
 interface TokenUsage {
   input_tokens: number;
   output_tokens: number;
-  cache_hit_tokens?: number;        // DeepSeek `prompt_cache_hit_tokens`（命中上下文硬盘缓存，× 0.1 折扣）
+  cache_hit_tokens?: number;        // DeepSeek `prompt_cache_hit_tokens`（缓存命中，按命中单价）
                                     // Kimi / GLM 当前无 prompt cache 公开接口，此字段为 0
 }
 
@@ -497,9 +495,9 @@ interface LlmUsageEvent {
   is_byok: boolean;                 // Phase 1 仅运维内部使用；用户走平台 key 池
   
   usage: TokenUsage;
-  cost_microunits: bigint;          // 按 cross-cutting/quota-billing.md §1 token 系数 × 模型官方定价 × provider cost_multiplier 折算
+  cost_microunits: bigint;          // 按 cross-cutting/quota-billing.md §2 的分项价和倍率折算
   currency: 'CNY';                  // 金额字段统一整数化，禁止 float
-                                    // input × 1.0 / output × 1.0 / cache_hit × 0.1（仅 DeepSeek）
+                                    // 未命中输入、输出、命中输入分别按当时模型价格计算
                                     // 失败 partial token 仍计入；家族内降级按实际执行模型计价（quota-billing.md §2）
   
   context_capacity: {                // 实时 context 容量（用于前端右上角显示）
@@ -547,8 +545,8 @@ interface ProviderAttemptPlan {
 - provider 流式 `usage` 是 adapter Promise 的**唯一终态结果**，不是普通 delta；`meteredLlmStream` 提交 ledger 并取得 `usage_event_id` 后，Gateway 才能向 observer 发 `usage`。
 - provider 失败但返回准确 usage 时仍独立落 usage event；terminal usage 前的传输 / 协议失败不允许估算或写零值流水，由业务层记录 `llm.error_occurred { usage_available: false }` 后，Gateway 按 §4 决定是否 retry。
 - DeepSeek adapter 必须发送 `stream_options.include_usage=true`；缺 terminal usage 的“成功”响应属于协议错误。`inputTokens` 取 `prompt_cache_miss_tokens`，`cacheHitTokens` 取 `prompt_cache_hit_tokens`，并校验 `prompt_tokens = miss + hit`。
-- concrete adapter 必须核验流内 provider request id 一致，并核验响应 `model` 与 plan.model 相同；不一致时 fail closed，禁止按计划模型价格给暗中换模的调用计费。
-- 路由、价格查表和 adapter 选择均为进程内操作，不新增 LLM HTTP 往返，也不改写 prompt，因而不增加 token；每个已消耗 token 的 attempt 结束后会多一次必要的本地记账事务。Gateway 对同一 `LLMRequest` 内不变的归因 / 用户时区查询做 request-scoped memoize，重试时不得重复访问 DB。
+- 适配器核验同一流内的请求身份。响应模型须与执行计划一致或符合 §10 明确允许的对应关系。未知名称停止交付，保留待核证据，不套计划价格。
+- 路由与适配器选择不额外调用模型。归属和时区等不变信息可以在一次逻辑请求内复用。每次物理尝试必须重新核对价格时段、授权和可用额度，持久预留后才可外发。按[费用保护](../../cross-cutting/quota-billing.md)结算或转待核。
 
 #### 8.1.2 成本归因校验（调用前 fail-fast）
 
@@ -673,16 +671,20 @@ HTTP body 不进入 wire。每个错误对应明确处理建议，调用方据�
 
 ## 10. Phase 1 边界与约束
 
-- **M1 concrete provider**：先接 `mock` 与 DeepSeek 官方 OpenAI-compatible API，canonical model 为 `deepseek-v4-flash`；Kimi / GLM、多渠道中转与完整三家族路由留 M3，Anthropic Claude / GPT / Gemini 留 Phase 2
+- **开发顺序。** [#408](https://github.com/lyty1997/Narrative-Maestro/issues/408) 由作者主动使用的助手运行[本机 CLI](agent-tools-spec.md)并核对网页结果。该路径不进入模型网关，平台模型派发、预留和用量增量均为零。#17 单独真实试调与 #369 网页真实接入等这项联验完成。#366–#368 的本地回放、计价和保护验证各按现有前置推进。
+
+- **M1 模型。** 模拟模型与 DeepSeek 官方接口并存。新试调用 `deepseek-flash`，按[官方更新](https://api-docs.deepseek.com/zh-cn/updates/)和[计价表](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)核对实际服务版本。历史 `deepseek-v4-flash` 只接受明确允许的映射，不放开任意模型。分别留存请求名、实际响应名、调用时间与计价版本。其他供应商及完整路由后移。
+- **流式结束。** 按[官方示例](https://api-docs.deepseek.com/zh-cn/api/create-chat-completion/)兼容最后一个选择与用量同帧、用量单独一帧两种格式。只提交一次有证据的用量。缺失、重复或冲突数据、未知模型、请求身份变化和提前断流都不能宣告成功。`aborted` 属中断，有用量照实归属，没有回执标待核。零正文不代表零费用。
+- **隔离网页。** [#366](https://github.com/lyty1997/Narrative-Maestro/issues/366) 验响应及安全重试，[#367](https://github.com/lyty1997/Narrative-Maestro/issues/367) 验价格，[#368](https://github.com/lyty1997/Narrative-Maestro/issues/368) 验调用前保护，[#369](https://github.com/lyty1997/Narrative-Maestro/issues/369) 验本机网页配置及用量回读。实测要求独立作者与材料、仅本机可达、明确启用、有效凭据和当次预算。缺少任何条件都不发真实请求，禁止静默换模拟回复。#17 的单独试调和 #355 的真实网页另留证据。
 - **ProviderAdapter 适配**：Gateway 内部用 TypeScript 原生 OpenAI-compatible ProviderAdapter + fetch 封装多 provider 差异；不依赖 LiteLLM TS SDK。LiteLLM Proxy / New API 仅作为外部 OpenAI-compatible provider adapter 预留，避免与本文档 §5 兜底链 / §6 路由表重复实现冲突
 - **BYOK 不暴露给用户**：Phase 1 所有 LLM 调用走平台 key 池；BYOK 仅作为平台运维侧的内部 key 管理能力
 - **官方 key 池规模**：M1 只要求 DeepSeek 官方配置入口；Moonshot / 智谱与多家族中转站随 M3 路由任务接入
 - **M1 配置装配**：provider 凭据（`DEEPSEEK_API_KEY` / base URL / 超时）与缺省模型经 `packages/llm/src/env.ts` 的 `loadLlmConfigFromEnv` 在系统边界 zod 校验（key **可选**：缺则无真实 provider，本地可注入 mock 跑通链路）；`createLlmGateway`（`packages/llm/src/gateway-factory.ts`）是 Gateway **唯一装配点**——注册 provider、钉死 M1 极简路由、注入计量依赖，缺 key 且不注入 mock 时**装配期 fail-fast**（不静默降级到假流）。同一 Gateway 内 `providerId` 必须唯一，真实 adapter 与注入 mock 等任意重复 ID 均在装配期 fail-fast，禁止后注册实例覆盖既有 provider 后仍沿用旧路由 family / 计量身份。模型**单价表**是官方定价配置数据、不进 env loader，由组合根注入（`cost.ts`「不内置假价」）；完整多渠道路由 / §6.3 `ModelRoutingConfig` 落地留 M3
 - **流式断线恢复**：M1 断线后服务端继续拉取并完成业务，但不持久化 / 重放 chunk；刷新读取章节最终状态。chunk 持久化与 sequence 续传留 Phase 2
 - **多实例流式路由**：Phase 1 用 sticky session 让 SSE 连接绑定到处理它的实例；消息总线模式留 Phase 2
-- **成本预警**：M1 启用项目月度成本上限（软）+ 用户月度 token 上限（按 input/output/cache_hit 分项 + 总成本 ¥ 双重统计）；日配额和用户级跨项目月度成本上限留后续
+- **成本预警。** 用户月输入、月输出、项目月费用和本次授权共同约束，保留余量提示，达到硬限不得新增外呼。日配额和跨项目月成本上限后移。
 - **健康检查**：provider pool 健康窗口随 M3 完整路由接入；M1 只记录单次调用结果与可观测错误
-- **重试与兜底**：M1 只实现“尚未输出语义 delta 的 429 / 网络错误 / provider timeout retry 1 次”；完整 5 层兜底、provider 切换、模型降级和任务切片留 M3
+- **重试。** M1 受 §4 的执行证据、输出、授权和次数共同约束。完整降级与任务切片留 M3。
 - **缓存**：Phase 1 仅自动消费 DeepSeek `prompt_cache_hit_tokens` 折扣；不主动做 provider-specific `cache_control` 优化（Kimi / GLM 当前无公开 prompt cache 接口）。但 Orchestrator 必须按 `context-orchestrator-spec.md §4.4` 做 prompt-cache-friendly 确定性装配，Gateway 必须记录 cache 诊断字段；高级显式缓存策略留 Phase 2
 
 ---

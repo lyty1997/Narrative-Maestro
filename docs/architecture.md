@@ -92,15 +92,15 @@ Phase 1 的核心目标是：
 
 ### 2.5 手机、外部 Agent 和可选本地服务
 
-网页是可独立使用的创作入口。M3 手机端的[账号级灵感集](frontend/pwa-offline.md)不要求桌面安装或在线。以下两个功能分别跟踪，未排入 M1 或 M2 的交付条件。
+网页是可独立使用的创作入口。M1 把[本机 CLI](backend/services/agent-tools-spec.md)纳入交付，先由当前助手调用工具进行开发验证，再接入真实模型服务。M3 手机端的[账号级灵感集](frontend/pwa-offline.md)不要求桌面安装或在线。常驻服务单独跟踪。
 
 | 作者动作 | 允许的行为 | 必须排除的行为 |
 |---|---|---|
 | 在手机上记灵感或添加待办 | 保存、同步、提醒。作者可主动使用平台 AI 或自行打开厂商官方远程入口 | 从笔记、待办、重连或文件变化推断模型调用授权 |
-| [作者主动使用外部 Agent #348](https://github.com/lyty1997/Narrative-Maestro/issues/348) | 作者在自己的客户端发起对话，能以 Director 分工查阅获准材料、提交候选和审阅建议，网页回读同一作品 | 产品直接启动、反向调度或控制第三方 Agent，代管个人订阅登录态，自动批准，隐性追加平台审核费用 |
+| [作者主动使用外部 Agent #348](https://github.com/lyty1997/Narrative-Maestro/issues/348) | 作者授权检索书目和阅读材料。当前 Codex 可自行或委派子代理承担 Director，与网页共享主会话、交回候选和审阅建议 | 产品直接启动、反向调度或控制第三方 Agent，代管个人订阅登录态，自动批准，隐性追加平台审核费用 |
 | [可选本地常驻服务 #349](https://github.com/lyty1997/Narrative-Maestro/issues/349) | 监听作者选定的 Markdown，双向同步、本地缓存与索引、提醒。可配合 Obsidian、VS Code、Typora | 静默覆盖别处新稿、跨账号索引、擅自切换作品、因文件内容执行指令 |
 
-- 网页、外部客户端和文件同步共享同一份作品及服务端授权与版本检查。断线重传、换书、换账号、撤权、旧任务迟到均要复核。外部建议标明来源，不能替代作者批准。第三方接入方式、正式审核资格、客户端清单、会员权益和交付期次待决。CLI 与 Skill 只是候选。
+- 网页、外部客户端和文件同步共享同一份作品及服务端授权与版本检查。断线重传、换书、换账号、撤权、旧任务迟到均要复核。M1 先验当前 Codex 主动调用项目 CLI 及网页回读。外部建议注明来源，不能替代正式审核、作者批准或真实模型计量。[配对和权限](cross-cutting/security-boundary.md)与[业务接口](backend/api/m1-api-contract.md)分别定义。MCP、独立 Skill、更多客户端及会员权益另定。
 - 后台若要进一步处理手机发起的任务，可另评估按 Token 计费的正式模型 API。尚未确定付费主体、授权和上限。不得自动切换到收费路径。平台调用继续遵守[模型网关](backend/services/llm-gateway-spec.md)与[用量规则](cross-cutting/quota-billing.md)。
 - 本地推理只提供约定接口，用户自备 Ollama 等服务。不承诺安装、托管、逐模型适配、硬件支持或调优。按[Ollama 兼容说明](https://docs.ollama.com/api/openai-compatibility)核对所需能力，缺失时明确提示，禁止静默改用云端。接口细节另行确认。
 
@@ -345,12 +345,11 @@ COMPLETED --> [*]
 
 ### 5.4 章节级状态机
 
-> 下图描述已定义的生成与审核路径。[作者首稿候选](backend/api/m1-api-contract.md)拟增加受限的 BACKLOG → REVIEWING。
-> 起稿、保存工作稿与讨论均不推进项目或章节的状态。作者选择送审才走首版送审路径。[自主定稿与目录顺序](frontend/editor-and-author-mode.md)是 M1 增量，具体接口与状态迁移须另行确认。
+> 起稿、保存和讨论不会推进项目阶段。[独立送审](backend/api/m1-api-contract.md)检查准确快照，不推进当前定稿。作者选定新稿后，按[定稿与目录顺序](frontend/editor-and-author-mode.md)核对决定和前序。
 
 本节描述章节生成、审阅与作者决定的闭环。作者可提前写后文，主线顺序限制新增定稿。展示编号与章节身份分开，跨卷重排保留历史。按 [Director 取材规则](backend/agents/director-spec.md)区分前情与未来约束。M1 预写保存在大纲或细纲中，M2 完成图谱与只读时间线后再交付[场景卡片](frontend/director-and-author.md)。
 
-Phase 1 采用 **6 个对外状态 + 1 个子状态字段** 的极简建模。6 个主状态是：`BACKLOG / DRAFTING / REVIEWING / USER_REVIEW / APPROVED / REVISING / BLOCKED`（其中 APPROVED / REVISING / BLOCKED 是 USER_REVIEW 的分支）。`DRAFTING` 内部通过 `draft_substate` 字段承载生产过程的细节（`streaming | paused | done`），对外不单独建模为状态——这是因为"选中→生成中→暂停→已生成"这些中间过渡对用户视角没有增量信息，作为子状态更贴近心智。
+已有流程保留七个主状态 `BACKLOG / DRAFTING / REVIEWING / USER_REVIEW / APPROVED / REVISING / BLOCKED`。其中 APPROVED、REVISING 和 BLOCKED 是作者决定的分支。DRAFTING 通过 `draft_substate` 表示 `streaming / paused / done`。下图保留原生成与审阅流程。新增独立送审的进度按请求记录，当前正式版本及其有效作者决定另行判断。一个主状态不能同时代替这三种信息。
 
 ```plantuml
 @startuml
@@ -398,13 +397,12 @@ M1 进入 REVIEWING 不等待用户点“开始审核”：Writer generated，�
 章节状态机的并发与一致性约束（多 tab / 多设备同时操作的处理）详见 §8.8。
 
 现行生成送审路径中，作者在 USER_REVIEW / APPROVED 下可手动编辑。审核决定针对已加载的正式版本，保留未发布工作稿。保存版本默认保留状态，
-作者选择重审或 Rule 策略要求重审时进入 REVIEWING。保留状态不能证明替换的正式版已定稿。新增自主定稿、旧作确认与跨卷顺序复核均按[当前定稿判据](frontend/editor-and-author-mode.md)执行，具体状态和审批契约另行确认。详见[章节页面](frontend/m1-frontend-contract.md)与[作者编辑](frontend/editor-and-author-mode.md)。
+作者选择重审或 Rule 策略要求重审时进入 REVIEWING。保留状态不能证明替换的正式版已定稿。新增自主定稿、旧作确认与跨卷顺序复核均按[当前定稿判据](frontend/editor-and-author-mode.md)及[接口 §10.4](backend/api/m1-api-contract.md)执行。详见[章节页面](frontend/m1-frontend-contract.md)与[作者编辑](frontend/editor-and-author-mode.md)。
 
 作者临时加入悬念、伏笔或结构调整时，通过编辑器“本章创作意图”侧栏修改当前 Rule 的版本化 `author_intents`。Reviewer 对冻结
-intent 不以“旧 Outline 未出现”单因子判错，但仍审查硬冲突与执行质量；Rule basis 新于 latest report 时 L3 重审 toggle 强制
-开启。M1 审核后只保留 Rule/事件事实，正式图谱提升由后续 GraphBuilder #185 承接，不挂 M1 tracker。
+intent 不以“旧 Outline 未出现”单因子判错，但仍审查硬冲突与执行质量。安排晚于报告时旧发布入口要求重审。作者可另选自主定稿，明确标明“本次未送审”。M1 审核后只保留 Rule/事件事实，正式图谱提升由后续 GraphBuilder #185 承接，不挂 M1 tracker。
 
-**状态所有权硬约束**：Reviewer 审核成功后，无论报告的 `conclusion` / `severity` 是什么，章节都只允许从 `REVIEWING` 进入 `USER_REVIEW`。报告结论是质量判断与处理建议，不是状态迁移授权；只有用户通过独立、显式、幂等并校验当前章节 revision 与报告身份的决策操作，才能再从 `USER_REVIEW` 进入 `APPROVED / REVISING / BLOCKED`。Director 转译文本、`auto_advance`、Reviewer 结论与请求重放均不得代替该用户授权；具体 wire 契约见 `backend/api/m1-api-contract.md §7.5`。
+**决定由作者作出。** 旧式自动检查的成功只把 REVIEWING 推向 USER_REVIEW，后续决定核对准确报告。独立检查不切换正式版本。继续手改、停止指定审核、用检查过的稿件定稿和直接定稿分别按[审核恢复](backend/services/auto-review-spec.md)及[章节服务](backend/services/chapter-publish-spec.md)执行。审核与手写可以并行。批准当前准确版本时才允许定稿，并重查作品前序。Director 转述、自动推进、模型判断或请求重放均不具有批准权。
 
 ### 5.5 WRITING 阶段交互约束
 
@@ -930,13 +928,13 @@ Phase 1 支持以下导出对象
 **所有导出走后端 API，前端只触发 + 下载**：
 
 - DOCX 是二进制格式，服务端用稳定 lib（`docx` npm 包或 pandoc 子进程）生成；前端做不可靠
-- 服务端按[来源标识要求](cross-cutting/content-safety.md)核实实际采纳情况。M1 标识与可编辑源文分离，载体另行确认。
+- 服务端按[来源标识要求](cross-cutting/content-safety.md)核实实际采纳情况。M1 单章直接取原文，来源说明在预览页面展示且可另存，完整资料包附说明。
 - 项目数据包 zip 含 git bundle + JSON 元数据，前端拿不到 git 数据
 - 大型导出（整卷 / 整项目）需 SSE 流式或 chunked transfer，避免内存爆
 - 已提交正文沿用提交时检查。未提交工作稿、预写等材料不能假定已走过相同流程，随导出契约核对材料来源、标识与保真。预览与实际下载须对应同一份[导出清单](frontend/editor-and-author-mode.md)。
 - 统一计费监控（导出消耗存储与流量，按 §11.5 计费规则记 `cost_microunits`，但 Phase 1 内测期不收导出费）
 
-**既有 Phase 1 导出接口规划**。下表未覆盖 M1 新增的 TXT、版本选择和可编辑资料包。具体新增接口须单独确认。
+**既有 Phase 1 导出接口规划。** 下表保留后续格式的规划。M1 的 TXT、Markdown、版本选择和可编辑资料包按[接口 §10.5](backend/api/m1-api-contract.md)执行。
 
 | 接口 | 形式 | 说明 |
 |---|---|---|
@@ -1146,7 +1144,7 @@ reducer 才处理 sequence / usage / terminal / partial preview；feature hook �
 - **Phase 1 LLM 范围（中文优化优先）**：DeepSeek（V3 / R1）+ Moonshot Kimi（v1-8k / 32k / 128k）+ 智谱 GLM（4 / 4-flash / 4-plus）。**主流目标用户为中文创作者**——这三家在中文叙事质量、价格、合规适配上是最优组合
 - **Anthropic Claude 留 Phase 2**：Phase 1 不接 Claude（成本不可控、对中文创作非必要、合规审批麻烦）；Phase 2 视用户反馈再评估
 - **Gateway 内部使用 TypeScript 原生 OpenAI-compatible ProviderAdapter** 作为多 provider 适配层：DeepSeek / Kimi / GLM / New API 类中转站都支持或基本兼容 OpenAI Chat Completions + stream；Gateway 通过原生 `fetch` 统一 SSE chunk、usage、错误映射、超时和 abort。LiteLLM TS SDK 不作为依赖；LiteLLM Proxy 可作为后续外部 provider adapter 预留
-- **M1 接线先用 `DeepSeek / deepseek-v4-flash` + mock**：Gateway 在外呼前确定单次物理 attempt 的 call_id / provider / model 并校验价格；adapter 不在内部重试或降级，每个带准确 usage 的实际 attempt 独立计量。流式 usage 先完成 ledger 事务再对外发送；完整多模型路由仍按后续阶段接入
+- **M1 模型接入。** 开发与 CI 默认模拟，隔离网页仅在实际试用获准后使用 `deepseek-flash`。以[网关 §10](backend/services/llm-gateway-spec.md)记录实际模型和价格身份，执行前先过[费用保护](cross-cutting/quota-billing.md)。
 - **统一走平台 key 池**：所有 LLM 调用经平台维护的 key 池（DeepSeek / Kimi / GLM 官方 + 中转站），通过路由表 + 健康度管理保证稳定；用户层不暴露 BYOK 配置——避免不稳定 key 影响体验 + 调用流量集中便于商业化结算
 - **BYOK 仅运维内部使用**：BYOK 作为平台 admin 配置 key 池中多渠道凭证的内部能力保留，不暴露给最终用户。Phase 2 视产品需要再考虑对高级用户开放
 - **统一走 LLM Gateway**：所有 Agent 的 LLM 调用都经 Gateway；接口契约由本系统定义，provider adapter / fetch / 可选 LiteLLM Proxy 都是内部实现细节
@@ -1204,7 +1202,7 @@ Phase 1 默认按下表分层（详细路由表见 `backend/services/llm-gateway
 >
 > 摘要（5 子节）：
 > - **§1 核心原则** — `meteredLlmCall` 唯一入口；`llm_usage_events` 是不可变流水；`quota_monthly_buckets` 是可重算缓存
-> - **§2 Token 计费粒度** — input × 1.0 / output × 1.0 / DeepSeek `cache_hit_tokens` × 0.1；失败 partial token 仍计入
+> - **§2 Token 计费粒度**。未命中、缓存命中、输出分别按当期价格计量，保留失败时已发生的用量。
 > - **§3 月度 reset 与限额** — M1 先做用户月度 token + 项目月度成本
 > - **§4 存量保留原则** — 任何上限触发都不删除已生成内容
 > - **§5 关联文档** — 数据模型、LLM Gateway 与进度日志

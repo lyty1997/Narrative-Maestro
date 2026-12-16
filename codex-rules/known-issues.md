@@ -44,6 +44,8 @@ GitHub：https://github.com/lyty1997
 | ------ | ---------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
 | LLM-01 | `LLM_DEFAULT_MODEL`、`contextLimits`、`llm.provider_unsupported`、未外呼 | 模型 wire id 覆盖必须同时携带该模型的容量元数据，并保持 route、pricing、context-limit 使用同一 id；回归测试须证明请求已进入 provider I/O。 |
 | LLM-02 | Gateway success、post-call protocol/schema/NUL、空白回复、`attempt_no=0`             | Agent 窄端口的成功结果必须保留共用 `finalAttempt(callId/attemptNo/retryCount)`；provider 返回后的任何校验失败都用该身份写 error audit，不得从 progress 猜测或退回 0；自由文本成功还须在 service 边界校验 trim 后非空。 |
+| LLM-03 | DeepSeek、terminal usage、非空 choices、缓存命中价 | 按[网关 §10](../docs/backend/services/llm-gateway-spec.md)回放官方结束帧及独立用量帧，按当次模型和时段的分项价核算。不能仅凭历史夹具或固定缓存系数判断可用。 |
+| LLM-04 | 首字前断流、零用量事件、超时重试、取消后重启 | 无输出不证明未执行。按[费用保护](../docs/cross-cutting/quota-billing.md)保留尝试和待核占用，用已接收请求但丢失响应的替身核对真实派发次数。 |
 
 ## Web 状态与传输
 

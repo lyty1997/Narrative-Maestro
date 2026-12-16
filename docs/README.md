@@ -83,6 +83,10 @@ docs/
 | 如何启动并试用当前网页 | [user-guide.md](user-guide.md) |
 | Phase 1 要做什么 / 不做什么 | `phase1-scope.md` |
 | M1 新书和旧书怎样验收，M2 长篇质量、容量如何分开签收 | [实施路线 §4.5、§5](implementation-plan.md) |
+| M1 新增命令、版本存储与失败证据 | [接口 §10.1–10.6](backend/api/m1-api-contract.md) · [数据 §8](backend/data/data-model.md) · [事件 §11.1](backend/data/eventstore-spec.md) |
+| 怎样用 CLI 搜书、让 Codex 或子代理接管 Director 并共享历史（M1 #348 已确认） | [命令与分工 §3.4](backend/services/agent-tools-spec.md) · [网页 §3.1](frontend/director-and-author.md) · [授权 §2.1](cross-cutting/security-boundary.md) · [接口 §10.7](backend/api/m1-api-contract.md) · [存储 §8.1](backend/data/data-model.md) |
+| 送审后继续写、取消旧审核、换稿和故障重试 | [作者操作](frontend/editor-and-author-mode.md) · [审核 §11](backend/services/auto-review-spec.md) · [写作进程恢复](backend/agents/writer-spec.md) |
+| 本地网页真实试用、计价和费用未明的处理 | [模型网关 §10](backend/services/llm-gateway-spec.md) · [费用保护 §3.1](cross-cutting/quota-billing.md) · [对外开放边界](cross-cutting/security-boundary.md) |
 | Markdown / TXT 迁入、缺章摘要、未来约束与正式前情 | [迁入与取材 §5](backend/agents/director-spec.md) · [产品边界 §2](phase1-scope.md) |
 | 如何编排卷章、判断换稿后哪版已定稿，分别导出工作稿和定稿 | [章节编排、定稿与导出](frontend/editor-and-author-mode.md) |
 | 预写情节怎样随大纲调整，何时能使用场景卡片 | [渐进规划与场景卡片 §5](frontend/director-and-author.md) |
