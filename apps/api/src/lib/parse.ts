@@ -14,10 +14,17 @@ import type { z } from "zod";
 import { AppError } from "./app-error.ts";
 import type { AppEnv } from "../types.ts";
 
-export async function parseJsonBody<T>(c: Context<AppEnv>, schema: z.ZodType<T>): Promise<T> {
+export async function parseJsonBody<T>(
+  c: Context<AppEnv>,
+  schema: z.ZodType<T>,
+  options?: { strictUtf8: true }
+): Promise<T> {
   let raw: unknown;
   try {
-    raw = await c.req.json();
+    // 逐字交稿时，拒绝损坏的编码，不能默默以替换字符改写原文。
+    raw = options?.strictUtf8
+      ? JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(await c.req.arrayBuffer()))
+      : await c.req.json();
   } catch {
     throw new AppError("request.validation_failed", { logMessage: "请求体不是合法 JSON" });
   }

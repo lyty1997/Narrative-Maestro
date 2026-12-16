@@ -6,7 +6,7 @@
 
 import { isDeepStrictEqual } from "node:util";
 import { createUuidV7, type CliContext } from "@narrative-maestro/shared";
-import type { TenantContext, CommandContext, PageQuery, Page } from "../context.ts";
+import type { TenantContext, CommandContext, PageQuery, Page, RequestContext } from "../context.ts";
 import type {
   IdempotentOutcome,
   TenantDb,
@@ -14,8 +14,15 @@ import type {
   WithSystemTransaction,
   WithTenantTransaction
 } from "../db/transaction.ts";
-import { DomainError } from "../errors.ts";
-import type { CliGrantInput, CliGrantRecord } from "../repositories/cli-repository.ts";
+import { ContentSafetyDomainError, DomainError } from "../errors.ts";
+import type {
+  CliGrantInput,
+  CliGrantRecord,
+  CliContributionInput,
+  CliReceiptRecord
+} from "../repositories/cli-repository.ts";
+import { buildContentSafetyAudit } from "./chapter-version-write.ts";
+import { parseContentSafetyResult, type ContentSafetyService } from "./content-safety-service.ts";
 import { lockCliBasis, readCliOriginals, requireCliBasis } from "./cli-basis.ts";
 import type { GitContentStore } from "./git-content-store.ts";
 import { computeRequestHash } from "./request-hash.ts";
@@ -36,6 +43,12 @@ export interface CliService {
   ): Promise<IdempotentOutcome<CliGrantRecord>>;
   status(pairCode: string): Promise<CliGrantRecord>;
   context(pairCode: string): Promise<CliContext>;
+  submit(
+    pairCode: string,
+    operationId: string,
+    input: CliContributionInput,
+    request: RequestContext
+  ): Promise<IdempotentOutcome<CliReceiptRecord>>;
 }
 
 export interface CliServiceDeps {
@@ -44,6 +57,8 @@ export interface CliServiceDeps {
   readonly withIdempotentUnitOfWork: WithIdempotentUnitOfWork;
   readonly toGrantSnapshot: (grant: CliGrantRecord) => unknown;
   readonly gitContentStore: Pick<GitContentStore, "getFile">;
+  readonly contentSafetyService: ContentSafetyService;
+  readonly toReceiptSnapshot: (receipt: CliReceiptRecord) => unknown;
 }
 async function checkProject(tx: TenantDb, projectId: string): Promise<void> {
   if (!(await tx.projects.lockActiveProjectById(projectId, "share")))
@@ -156,6 +171,48 @@ export function createCliService(deps: CliServiceDeps): CliService {
         }
       );
       return { question: original.question, basis_id: original.basis_id, materials };
+    },
+    async submit(pairCode, operationId, command, requestContext) {
+      const input = { ...command };
+      const actor = await cliActor(deps, pairCode);
+      const active = () => deps.withTenantTransaction(actor, (tx) => requireCliGrant(tx, pairCode));
+      const grant = await active();
+      const operationType = "cli.contribution.create";
+      const outcome = await deps.withIdempotentUnitOfWork<CliReceiptRecord>(
+        actor,
+        {
+          operationType,
+          idempotencyKey: operationType + ":" + operationId,
+          requestHash: computeRequestHash(operationType, { grantId: grant.id, ...input }),
+          successStatus: 201,
+          resourceType: "cli_contribution",
+          resourceIdOf: (row) => row.id,
+          toSnapshot: deps.toReceiptSnapshot,
+          onFinalFailure: buildContentSafetyAudit({
+            ctx: actor,
+            chapterId: grant.chapterId,
+            requestContext,
+            resolveBlockedProjectId: () => grant.projectId
+          })
+        },
+        async (tx) => {
+          const current = await requireCliGrant(tx, pairCode, "update");
+          if (current.id !== grant.id) throw new DomainError("cli.grant_invalid");
+          if (!current.allow.includes(input.kind)) throw new DomainError("cli.scope_denied");
+          if (current.basisId !== input.basisId) throw new DomainError("cli.basis_changed");
+          await requireCliBasis(tx, current);
+          // 沿用本机同步扫描，不调用站内模型。正文不写入幂等成功快照。
+          const source = input.kind === "draft" ? "chapter_draft" : "inspiration";
+          const checked = parseContentSafetyResult(await deps.contentSafetyService.check(input.text, source));
+          if (!checked.ok) throw new ContentSafetyDomainError(source, checked);
+          if ((await tx.cli.findById(current.projectId, current.id))?.state !== "active")
+            throw new DomainError("cli.grant_invalid");
+          return tx.cli.contribute(current, operationId, input.kind, input.text);
+        }
+      );
+      // 命中幂等快照时没有执行写事务。撤权后不交付历史回执，原章后来变更不抹去成功事实。
+      if (outcome.replayed) await active();
+      return outcome;
     }
   };
 }

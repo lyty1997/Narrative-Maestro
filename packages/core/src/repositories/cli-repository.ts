@@ -35,6 +35,20 @@ export interface CliGrantRecord extends CliGrantInsert {
   readonly title: string;
 }
 
+export interface CliContributionInput {
+  readonly basisId: string;
+  readonly kind: CliKind;
+  readonly text: string;
+}
+export interface CliReceiptRecord {
+  readonly operationId: string;
+  readonly id: string;
+  readonly kind: CliKind;
+  readonly projectId: string;
+  readonly chapterId: string | null;
+  readonly basisId: string;
+  readonly createdAt: Date;
+}
 export interface CliIdentityReader {
   resolve(pairCode: string): Promise<TenantContext | null>;
 }
@@ -47,4 +61,10 @@ export interface CliRepository {
   findById(projectId: string, id: string): Promise<CliGrantRecord | null>;
   list(projectId: string, input: PageQuery): Promise<Page<CliGrantRecord>>;
   revoke(projectId: string, id: string): Promise<void>;
+  contribute(
+    grant: CliGrantRecord,
+    operationId: string,
+    kind: CliKind,
+    text: string
+  ): Promise<CliReceiptRecord>;
 }

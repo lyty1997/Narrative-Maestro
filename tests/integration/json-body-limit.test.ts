@@ -48,6 +48,10 @@ describe("#77 动态 JSON body limit", () => {
     ["PATCH", "/api/v1/outlines/id", "longConfig"],
     ["POST", "/api/v1/projects/id/outlines", "longConfig"],
     ["PATCH", "/api/v1/chapters/id/draft", "draft"],
+    ["POST", "/api/cli/v1/contributions", "draft"],
+    ["POST", "/api/cli/v1/director/turns", "compact"],
+    ["POST", "/api/v1/projects/id/cli-grants", "compact"],
+    ["PATCH", "/api/cli/v1/contributions", "compact"],
     ["POST", "/api/v1/future-json-route", "compact"]
   ] as const)("%s %s → %s 档", (method, path, tier) => {
     expect(selectJsonBodyLimitTier(method, path)).toBe(tier);

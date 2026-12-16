@@ -18,6 +18,8 @@ import { rootLogger } from "../../apps/api/src/lib/logger.ts";
 import { createApp, type AppDeps } from "../../apps/api/src/app.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
 import { lines, MAX_LINE_BYTES } from "../../scripts/maestro/input.ts";
+import { commands, type Command } from "../../scripts/maestro/commands.ts";
+import type { FailureResult } from "../../scripts/maestro/transport.ts";
 
 // 适配器仅属 API 包，用该包的解析路径，测试也走真实 Node 套接字。
 const adapter = createRequire(new URL("../../apps/api/package.json", import.meta.url))(
@@ -48,6 +50,7 @@ afterEach(async () => {
 const cliService: NonNullable<AppDeps["cliService"]> = {
   status: () => Promise.reject(new DomainError("cli.grant_invalid")),
   context: () => Promise.reject(new DomainError("cli.grant_invalid")),
+  submit: () => Promise.reject(new Error("意外交稿")),
   create: () => Promise.reject(new Error("unexpected create")),
   list: () => Promise.reject(new Error("unexpected list")),
   revoke: () => Promise.reject(new Error("unexpected revoke"))
@@ -121,6 +124,107 @@ async function cli(
 }
 
 describe("#410 本机协作", () => {
+  it("#413 非法编码整段丢弃并恢复，原文行首的字节序标记仍是正文", async () => {
+    const input = Readable.from([
+      Buffer.from("submit 候选稿\n已写部分\n"),
+      Buffer.from([0xff]),
+      Buffer.from("\nexit\n/交回\nsubmit 候选稿\n\ufeff后续  \n/交回\nexit\n")
+    ]);
+    const seen: (Command | FailureResult)[] = [];
+    for await (const cmd of commands(lines(input), {
+      basisId: createUuidV7(),
+      print: () => Promise.resolve()
+    })) {
+      seen.push(cmd);
+    }
+    expect(seen).toMatchObject([
+      { error_code: "request.validation_failed" },
+      { op: "submit", text: "\ufeff后续  " },
+      { op: "exit" }
+    ]);
+  });
+  it("#413 中文终端多行输入保留正文里的命令和换行，取消、断尾不能提交", async () => {
+    const basis = createUuidV7(),
+      project = createUuidV7(),
+      chapter = createUuidV7();
+    const bodies: unknown[] = [];
+    const origin = await start(
+      createServer((req, res) => {
+        const meta = { request_id: createUuidV7(), trace_id: createUuidV7() };
+        const headers = { "Content-Type": "application/json" };
+        if (req.url === "/api/cli/v1/status") {
+          res.writeHead(200, headers);
+          res.end(
+            JSON.stringify({
+              meta,
+              data: {
+                scope: "project",
+                grant_id: createUuidV7(),
+                basis_id: basis,
+                project_id: project,
+                chapter_id: chapter,
+                title: "潮水",
+                materials: [],
+                allow: ["draft"],
+                state: "active",
+                created_at: new Date().toISOString(),
+                expires_at: new Date(Date.now() + 3600000).toISOString()
+              }
+            })
+          );
+          return;
+        }
+        let text = "";
+        req.setEncoding("utf8").on("data", (chunk: string) => {
+          text += chunk;
+        });
+        req.on("end", () => {
+          bodies.push(JSON.parse(text) as unknown);
+          const operation_id = req.headers["idempotency-key"]?.toString().split(":")[1];
+          res.writeHead(201, headers);
+          res.end(
+            JSON.stringify({
+              meta,
+              data: {
+                operation_id,
+                contribution_id: createUuidV7(),
+                project_id: project,
+                chapter_id: chapter,
+                basis_id: basis,
+                source: "external_cli",
+                kind: "draft",
+                created_at: new Date().toISOString()
+              }
+            })
+          );
+        });
+      })
+    );
+    for (const eol of ["\n", "\r\n"]) {
+      const lines = [
+        "status",
+        "submit 候选稿",
+        "取消前的内容",
+        "/取消",
+        "submit 候选稿",
+        "exit",
+        "//交回",
+        "尾行🌘  ",
+        "/交回",
+        "submit 候选稿",
+        "未完成的内容"
+      ];
+      const response = await cli(origin, lines.join(eol), {}, false);
+      expect(response.code).toBe(0);
+      expect(bodies.splice(0)).toEqual([
+        { basis_id: basis, kind: "draft", text: ["exit", "/交回", "尾行🌘  "].join(eol) }
+      ]);
+      expect(response.out.includes("已收到外部助手的候选稿")).toBe(true);
+      expect(response.out + response.err).not.toMatch(
+        /尾行|未完成的内容|取消前的内容|basis_id|external_cli/u
+      );
+    }
+  }, 30000);
   it("#405 只有 context 会读正文，机器可逐字回读，中文终端不执行作品中的控制字符", async () => {
     const suffix = "\r\nexit\n\u001b[2J\u202e  ";
     const text = "🪁".repeat(500_000 - Array.from(suffix).length - "third_person".length) + suffix;

@@ -13,6 +13,7 @@ import { z } from "zod";
 import {
   createAuthService,
   createCliService,
+  createContentSafetyService,
   createDbClient,
   createIdempotentUnitOfWork,
   createPgTransactions,
@@ -25,7 +26,7 @@ import {
 import { createUuidV7 } from "@narrative-maestro/shared";
 import { createApp, type AppDeps } from "../../apps/api/src/app.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
-import { grantResource } from "../../apps/api/src/lib/wire/cli-mapper.ts";
+import { grantResource, contributionReceipt } from "../../apps/api/src/lib/wire/cli-mapper.ts";
 
 const adapter = createRequire(new URL("../../apps/api/package.json", import.meta.url))(
   "@hono/node-server"
@@ -89,6 +90,10 @@ export async function openCliFixture(
   const { withIdempotentUnitOfWork } = createIdempotentUnitOfWork(tx);
   const cliService = createCliService({
     ...tx,
+    contentSafetyService: createContentSafetyService([
+      { term: "示例拦截词", category: "fixture", severity: "critical" }
+    ]),
+    toReceiptSnapshot: contributionReceipt,
     gitContentStore,
     withIdempotentUnitOfWork,
     toGrantSnapshot: grantResource
@@ -167,7 +172,7 @@ export async function openCliFixture(
       },
       cli(secret, path = "status", body, key, headers) {
         return new Promise((resolve, reject) => {
-          const data = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
+          const data = body === undefined || Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body));
           const req = request(
             origin + "/api/cli/v1/" + path,
             {

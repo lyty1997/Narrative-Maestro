@@ -8,9 +8,16 @@ import { IncomingMessage } from "node:http";
 import { createHash } from "node:crypto";
 import { Hono } from "hono";
 import type { CliService } from "@narrative-maestro/core";
-import { CliPairCodeSchema } from "@narrative-maestro/shared";
-import { grantResource } from "../lib/wire/cli-mapper.ts";
-import { ok } from "../lib/response.ts";
+import {
+  CliPairCodeSchema,
+  CliContributionRequestSchema,
+  CliOperationIdSchema
+} from "@narrative-maestro/shared";
+import { grantResource, contributionReceipt } from "../lib/wire/cli-mapper.ts";
+import { ok, replayResponse } from "../lib/response.ts";
+import { dynamicJsonBodyLimit } from "../middleware/json-body-limit.ts";
+import { parseJsonBody } from "../lib/parse.ts";
+import { requireCommandContext } from "../lib/idempotency.ts";
 
 import { AppError } from "../lib/app-error.ts";
 import type { AppEnv } from "../types.ts";
@@ -80,5 +87,32 @@ export function createCliRoutes(service: CliService): Hono<AppEnv> {
     if (new URL(c.req.url).search) throw new AppError("request.validation_failed");
     return ok(c, await service.context(pairCode));
   });
+  routes.post(
+    "/contributions",
+    async (c, next) => {
+      const grant = await service.status(digest(c.req.header("Authorization")));
+      if (grant.allow.length === 0) throw new AppError("cli.scope_denied");
+      await next();
+    },
+    dynamicJsonBodyLimit,
+    async (c) => {
+      if (new URL(c.req.url).search) throw new AppError("request.validation_failed");
+      const operation = "cli.contribution.create";
+      const { idempotencyKey } = requireCommandContext(c, operation);
+      const operationId = CliOperationIdSchema.safeParse(idempotencyKey.slice(operation.length + 1));
+      if (!operationId.success) throw new AppError("request.invalid_idempotency_key");
+      const { basis_id, kind, text } = await parseJsonBody(c, CliContributionRequestSchema, {
+        strictUtf8: true
+      });
+      const outcome = await service.submit(
+        digest(c.req.header("Authorization")),
+        operationId.data,
+        { basisId: basis_id, kind, text },
+        c.get("requestContext")
+      );
+      if (outcome.replayed) return replayResponse(c, outcome.responseBody, outcome.responseStatus);
+      return ok(c, contributionReceipt(outcome.result), 201);
+    }
+  );
   return routes;
 }

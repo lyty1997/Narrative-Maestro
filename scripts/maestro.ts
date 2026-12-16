@@ -6,24 +6,16 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
-import type { CliStatus, CliContext, CliOriginal } from "@narrative-maestro/shared";
+import type { CliStatus, CliContext, CliOriginal, CliContributionReceipt } from "@narrative-maestro/shared";
 
 import { lines } from "./maestro/input.ts";
-import { context, status, type FailureResult } from "./maestro/transport.ts";
+import { context, status, submit, type FailureResult } from "./maestro/transport.ts";
+import { commands, type Foreground } from "./maestro/commands.ts";
 
 const Options = z
   .tuple([z.literal("--api"), z.string().regex(/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/u)])
   .rest(z.literal("--jsonl"))
   .refine((args) => args.length <= 3 && Number(args[1].split(":")[2]) <= 65535);
-const Command = z.strictObject({ op: z.enum(["status", "context", "exit"]) });
-
-function parse(text: string, jsonl: boolean): z.infer<typeof Command> | null {
-  try {
-    return Command.safeParse(jsonl ? JSON.parse(text) : { op: text.trim() }).data ?? null;
-  } catch {
-    return null;
-  }
-}
 
 function print(text: string): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -87,12 +79,14 @@ function showOriginal(item: CliOriginal): string {
     ...extra
   ].join("\n");
 }
-type Result = FailureResult | CliStatus | CliContext;
+type Result = FailureResult | CliStatus | CliContext | CliContributionReceipt;
+const titles = { draft: "候选稿", discussion: "讨论建议", review_note: "审阅意见" };
 function explain(result: Result): string {
+  if ("contribution_id" in result)
+    return `已收到外部助手的${titles[result.kind]}。原稿未改动。操作号 ${result.operation_id}。`;
   if ("question" in result)
     return ["作者的问题", safe(result.question), ...result.materials.map(showOriginal)].join("\n\n");
   if (!("error_code" in result)) {
-    const titles = { draft: "候选稿", discussion: "讨论建议", review_note: "审阅意见" };
     const title = safe(result.title).replace(/\s/gu, " ");
     return [
       `已获准协作《${title}》，有效至 ${new Date(result.expires_at).toLocaleString("zh-CN")}。`,
@@ -103,11 +97,19 @@ function explain(result: Result): string {
   if (result.error_code === "cli.grant_invalid")
     return "尚未配对或授权已失效。请在作品网页核对配对码和授权范围。";
   if (result.error_code === "cli.basis_changed") return "原章或选定材料已变更，请回到网页重新核对并授权。";
+  if (result.error_code === "cli.scope_denied") return "当前授权没有允许交回这种内容。";
+  if (result.error_code === "content_safety.blocked") return "内容未通过检查，未交稿。请检查并修改后再交回。";
+  if (result.error_code === "request.idempotency_conflict") return "这个操作号已有不同的内容，请核对原操作。";
+  if (
+    result.error_code === "request.idempotency_in_progress" ||
+    result.error_code === "system.dependency_unavailable"
+  )
+    return "暂时无法确认结果，请保留操作号核对，不要重复交回。";
   if (result.error_code === "cli.resource_not_found") return "所选原件已找不到，请回到网页重新选择。";
   if (result.error_code === "gitea.unavailable") return "暂时读不到正式版，请稍后重试。";
   if (result.error_code === "request.body_too_large") return "内容过长，请缩短输入或在网页减少要分享的材料。";
   if (result.error_code === "request.validation_failed")
-    return "请输入 status 查看授权，context 读取原文，或 exit 退出。";
+    return "请输入 status 查看授权，context 读取原文，submit 后加候选稿、讨论建议或审阅意见交稿，exit 退出。正文须有内容且不超过 50 万个字符。";
   return "无法核实本机授权，请检查服务是否已开启。";
 }
 
@@ -133,22 +135,35 @@ async function main(): Promise<number> {
     await print(
       jsonl
         ? JSON.stringify({ pair_code: pairCode })
-        : `本次配对码：${pairCode}\n仅在自己的作品网页确认。输入 status 查看授权，context 读取原文，exit 退出。`
+        : `本次配对码：${pairCode}\n仅在自己的作品网页确认。输入 status 查看授权，context 读取原文，submit 候选稿、submit 讨论建议或 submit 审阅意见交稿，exit 退出。`
     );
-    for await (const line of lines(process.stdin)) {
+    const human: Foreground | null = jsonl ? null : { print };
+    const connection = { port, secret, signal: controller.signal };
+    for await (const command of commands(lines(process.stdin), human)) {
       if (controller.signal.aborted) break;
-      const command = line === null ? null : parse(line, jsonl);
-      if (command?.op === "exit") {
+      if ("error_code" in command) {
+        await print(jsonl ? JSON.stringify(command) : explain(command));
+        continue;
+      }
+      if (command.op === "exit") {
         await print(jsonl ? '{"ok":true}' : "已退出。");
         break;
       }
-      const connection = { port, secret, signal: controller.signal };
-      const result: Result =
-        command === null
-          ? { error_code: line === null ? "request.body_too_large" : "request.validation_failed" }
-          : command.op === "context"
-            ? await context(connection)
-            : await status(connection);
+      let result: Result;
+      if (command.op === "submit") {
+        if (human) await human.print("本次交稿的操作号 " + command.operation_id);
+        const { operation_id, basis_id, kind, text } = command;
+        try {
+          result = await submit(connection, operation_id, { basis_id, kind, text });
+        } catch {
+          controller.signal.throwIfAborted();
+          // 断线不代表没有提交。保留进程及本次授权，绝不自行重试。
+          result = { error_code: "system.dependency_unavailable" };
+        }
+      } else {
+        result = command.op === "context" ? await context(connection) : await status(connection);
+        if (human && "basis_id" in result) human.basisId = result.basis_id;
+      }
       await print(jsonl ? JSON.stringify(result) : explain(result));
     }
     return 0;

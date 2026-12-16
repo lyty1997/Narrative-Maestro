@@ -190,7 +190,8 @@ export function buildVersionUowOptions<E>(args: {
 export function buildContentSafetyAudit(args: {
   readonly ctx: TenantContext;
   readonly requestContext: RequestContext;
-  readonly chapterId: ChapterId;
+  /** 只讨论作品时没有目标章，按当前作品登记。 */
+  readonly chapterId: ChapterId | null;
   readonly resolveBlockedProjectId: () => ProjectId | null;
 }): IdempotentFinalFailureFn {
   return async (tx, error) => {
@@ -207,7 +208,10 @@ export function buildContentSafetyAudit(args: {
       kind: "content_safety.blocked",
       actorType: "user",
       actorId: args.ctx.userId,
-      entityRef: { kind: "chapter", id: args.chapterId },
+      entityRef:
+        args.chapterId === null
+          ? { kind: "project", id: projectId }
+          : { kind: "chapter", id: args.chapterId },
       payload: {
         source: error.source,
         severity: error.severity,

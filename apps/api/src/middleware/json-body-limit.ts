@@ -40,6 +40,7 @@ function normalizedPath(path: string): string {
 export function selectJsonBodyLimitTier(method: string, rawPath: string): JsonBodyLimitTier {
   const verb = method.toUpperCase();
   const path = normalizedPath(rawPath);
+  if (verb === "POST" && path === "/api/cli/v1/contributions") return "draft";
   if (verb === "PATCH" && DRAFT_RE.test(path)) return "draft";
   if (
     (verb === "POST" && (RULE_CREATE_RE.test(path) || OUTLINE_CREATE_RE.test(path))) ||

@@ -196,6 +196,7 @@ for down in \
   packages/core/migrations/0013_rule_json_replay_boundary.down.sql \
   packages/core/migrations/0014_review_report_basis.down.sql \
   packages/core/migrations/0018_auto_review_workset.down.sql \
+  packages/core/migrations/0025_cli_contributions.down.sql \
   packages/core/migrations/0024_cli_grants.down.sql \
   packages/core/migrations/0023_chapter_draft_base.down.sql \
   packages/core/migrations/0022_chapter_draft_consistency.down.sql \
@@ -543,6 +544,22 @@ if output="$(psql_db "$BROKEN_DB" < "$grant_migration.down.sql" 2>&1)"; then
 fi
 assert_contains "$output" "cannot remove persisted CLI grants" "配对记录不可丢失"
 assert_equals "$(psql_db "$BROKEN_DB" -tAX <<< 'SELECT count(*) FROM cli_grants')" "1" "回退被拒后保留配对"
+
+contribution_migration=packages/core/migrations/0025_cli_contributions
+map_migration_test_file "$contribution_migration.sql" | psql_db "$BROKEN_DB"
+psql_db "$BROKEN_DB" < "$contribution_migration.down.sql"
+assert_equals "$(psql_db "$BROKEN_DB" -tAX <<< "SELECT to_regclass('public.cli_contributions') IS NULL")" "t" "空表回退只移除外部提交"
+map_migration_test_file "$contribution_migration.sql" | psql_db "$BROKEN_DB"
+psql_db "$BROKEN_DB" <<'SQL'
+INSERT INTO cli_contributions(id,tenant_id,user_id,project_id,grant_id,basis_id,operation_id,kind,body,source)
+SELECT gen_random_uuid(),tenant_id,user_id,project_id,id,basis_id,'00000000-0000-7000-8000-000000000001','discussion','样本','external_cli' FROM cli_grants;
+SQL
+if output="$(psql_db "$BROKEN_DB" < "$contribution_migration.down.sql" 2>&1)"; then
+  echo "✗ 0025 意外删除外部提交" >&2
+  exit 1
+fi
+assert_contains "$output" "cannot remove persisted CLI contributions" "外部提交不可丢失"
+assert_equals "$(psql_db "$BROKEN_DB" -tAX <<< 'SELECT count(*) FROM cli_contributions')" "1" "回退被拒后保留交稿"
 
 echo "▶ 用真实 PostgreSQL 畸形账本验证查询失败必须阻断"
 psql_db "$BROKEN_DB" <<'SQL'

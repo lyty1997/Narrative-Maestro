@@ -8,16 +8,25 @@ import { and, desc, eq, isNull, lt, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   CliAllowSchema,
+  createUuidV7,
+  type CliKind,
   CliGrantStateSchema,
   CliMaterialsSchema,
   UuidSchema
 } from "@narrative-maestro/shared";
 import type { Page, PageQuery, TenantContext } from "../../context.ts";
 import type { DbTransaction } from "../../db/transaction.ts";
-import { cliGrants as grants, projects } from "../../db/schema.ts";
+import { cliGrants as grants, cliContributions as contributions, projects } from "../../db/schema.ts";
 import { DomainError } from "../../errors.ts";
-import type { CliGrantInsert, CliGrantRecord, CliIdentityReader, CliRepository } from "../cli-repository.ts";
+import type {
+  CliGrantInsert,
+  CliGrantRecord,
+  CliIdentityReader,
+  CliRepository,
+  CliReceiptRecord
+} from "../cli-repository.ts";
 import { decodeAndParseCursor, encodeCursor, toPage } from "./cursor.ts";
+import { isInsufficientPrivilege } from "./errors.ts";
 
 const Target = z.strictObject({
   revision: z.int().positive(),
@@ -140,5 +149,49 @@ export class PgCliRepository implements CliRepository {
       .update(grants)
       .set({ revokedAt: sql`clock_timestamp()` })
       .where(and(owner, eq(grants.projectId, projectId), eq(grants.id, id), isNull(grants.revokedAt)));
+  }
+  async contribute(
+    grant: CliGrantRecord,
+    operationId: string,
+    kind: CliKind,
+    text: string
+  ): Promise<CliReceiptRecord> {
+    // RLS 在真正写入时才判定时限。回滚本次 INSERT 后用原事务复查，不能将其他权限错误吞作过期。
+    const [row] = await this.tx
+      .transaction(async (tx) =>
+        tx
+          .insert(contributions)
+          .values({
+            id: createUuidV7(),
+            tenantId,
+            userId,
+            projectId: grant.projectId,
+            grantId: grant.id,
+            basisId: grant.basisId,
+            operationId,
+            kind,
+            body: text,
+            source: "external_cli"
+          })
+          .onConflictDoNothing({ target: [contributions.grantId, contributions.operationId] })
+          .returning({ id: contributions.id, createdAt: contributions.createdAt })
+      )
+      .catch(async (error: unknown) => {
+        if (
+          isInsufficientPrivilege(error) &&
+          (await this.findById(grant.projectId, grant.id))?.state !== "active"
+        )
+          throw new DomainError("cli.grant_invalid");
+        throw error;
+      });
+    if (!row) throw new DomainError("request.idempotency_conflict");
+    return {
+      ...row,
+      operationId,
+      kind,
+      projectId: grant.projectId,
+      chapterId: grant.chapterId,
+      basisId: grant.basisId
+    };
   }
 }

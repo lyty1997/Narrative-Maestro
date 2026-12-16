@@ -8,6 +8,7 @@ import { z } from "zod";
 import {
   CliAllowSchema,
   CliGrantStateSchema,
+  CliKindSchema,
   CliMaterialSchema,
   CliMaterialsSchema,
   CliPairCodeSchema
@@ -96,3 +97,22 @@ export const CliContextSchema = z.strictObject({
     )
 });
 export type CliContext = z.infer<typeof CliContextSchema>;
+
+export const CliOperationIdSchema = z.uuidv7().toLowerCase();
+export const CliContributionRequestSchema = z.strictObject({
+  basis_id: UuidSchema.toLowerCase(),
+  kind: CliKindSchema,
+  text: PostgresTextSchema.refine((text) => text.trim() !== "" && Array.from(text).length <= CLI_TEXT_LIMIT)
+});
+export type CliContributionRequest = z.infer<typeof CliContributionRequestSchema>;
+export const CliContributionReceiptSchema = z.strictObject({
+  operation_id: CliOperationIdSchema,
+  contribution_id: UuidSchema,
+  project_id: UuidSchema,
+  chapter_id: UuidSchema.nullable(),
+  basis_id: UuidSchema,
+  kind: CliKindSchema,
+  source: z.literal("external_cli"),
+  created_at: IsoDateSchema
+});
+export type CliContributionReceipt = z.infer<typeof CliContributionReceiptSchema>;
