@@ -30,6 +30,7 @@ import { dynamicJsonBodyLimit } from "./middleware/json-body-limit.ts";
 import { requestContext } from "./middleware/request-context.ts";
 import { createAuthLifecycleRoutes, createAuthMeRoutes } from "./routes/auth.ts";
 import { createChapterRoutes } from "./routes/chapters.ts";
+import { createCliRoutes } from "./routes/cli.ts";
 import { createDirectorRoutes } from "./routes/director.ts";
 import { createProjectRoutes } from "./routes/projects.ts";
 import { createOutlineRoutes } from "./routes/outlines.ts";
@@ -54,6 +55,10 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
 
   // 管线第一道（§4.1）：request-context（request_id / trace_id / 请求级 logger）。全路由适用。
   app.use("*", requestContext);
+
+  if (!deps.config.isProduction && deps.config.localCliEnabled) {
+    app.route("/api/cli/v1", createCliRoutes());
+  }
 
   // /api/auth/*：登录 / 登出 / CSRF token——刻意不经 auth-boundary（登录前还没 session）。
   app.use("/api/auth/*", dynamicJsonBodyLimit);

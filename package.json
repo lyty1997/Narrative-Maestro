@@ -20,6 +20,7 @@
     }
   },
   "scripts": {
+    "maestro": "exec node --disable-warning=ExperimentalWarning --experimental-strip-types scripts/maestro.ts",
     "dev": "exec bash scripts/dev.sh",
     "dev:services": "bash scripts/dev-up.sh",
     "dev:wait": "bash scripts/dev-wait.sh",

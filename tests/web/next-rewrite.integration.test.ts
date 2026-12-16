@@ -85,6 +85,7 @@ interface FixtureState {
   readonly projectDetailRequests: CapturedRequest[];
   projectListRequests: number;
   readyProbeRequests: number;
+  cliRequests: number;
   anonymousAuthMeRequests: number;
   authenticatedAuthMeRequests: number;
   loginRequests: number;
@@ -228,6 +229,7 @@ function createFixtureState(): FixtureState {
     projectDetailRequests: [],
     projectListRequests: 0,
     readyProbeRequests: 0,
+    cliRequests: 0,
     anonymousAuthMeRequests: 0,
     authenticatedAuthMeRequests: 0,
     loginRequests: 0,
@@ -259,6 +261,7 @@ function schedule(state: FixtureState, delayMs: number, callback: () => void): v
 function createUpstreamFixture(state: FixtureState): Server {
   return createServer((request, response) => {
     const path = request.url ?? "";
+    if (path.startsWith("/api/cli/")) state.cliRequests += 1;
     if (request.method === "GET" && path === "/api/v1/ready-probe") {
       state.readyProbeRequests += 1;
       response.writeHead(200, { "content-type": "application/json" });
@@ -1015,6 +1018,12 @@ describe("Next.js real rewrite", () => {
       next = await startNextDev(`http://127.0.0.1:${String(upstreamPort)}`);
       const webOrigin = next.origin;
       expect(state.readyProbeRequests).toBeGreaterThan(0);
+
+      // 上游对未知路径也回 404，必须另外核实请求从未到达该进程。
+      const cli = await fetch(`${webOrigin}/api/cli/v1/status`, { redirect: "manual" });
+      await cli.body?.cancel();
+      expect(state.cliRequests).toBe(0);
+      expect(cli.status).toBe(404);
 
       const loginResponse = await fetch(`${webOrigin}/api/auth/dev-login`, {
         method: "POST",

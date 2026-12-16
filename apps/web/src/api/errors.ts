@@ -19,6 +19,7 @@ export const ERROR_MESSAGES = {
   "auth.session_already_active": "当前浏览器已有登录会话，如需切换请先退出。",
   "auth.csrf_invalid": "安全校验已失效，请刷新后重试。",
   "auth.dev_provider_disabled": "当前环境未启用开发登录。",
+  "cli.grant_invalid": "外部助手尚未获得授权或授权已失效，请重新配对。",
   "project.not_found": "项目不存在或已不可访问。",
   "project.title_conflict": "已有同名项目，请修改标题。",
   "project.invalid_transition": "项目当前阶段不允许执行此操作。",

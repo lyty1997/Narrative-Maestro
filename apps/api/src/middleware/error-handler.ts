@@ -16,7 +16,7 @@ import { ERROR_HTTP_STATUS } from "@narrative-maestro/shared";
 
 import { AppError, ConflictError, ContentSafetyError } from "../lib/app-error.ts";
 import { isDomainError, translateDomainError } from "../lib/domain-error-translator.ts";
-import { errorLogFields } from "../lib/logger.ts";
+import { errorLogFields, logPath } from "../lib/logger.ts";
 import { stringifyJsonWithFallback } from "../lib/stack-safe-json.ts";
 import type { AppEnv } from "../types.ts";
 
@@ -44,7 +44,7 @@ export function onError(err: Error, c: Context<AppEnv>): Response {
       {
         event: "api.request_failed",
         method: c.req.method,
-        path: c.req.path,
+        path: logPath(c.req.path),
         status: normalized.httpStatus,
         error_code: normalized.code,
         ...database
@@ -78,7 +78,7 @@ export function onError(err: Error, c: Context<AppEnv>): Response {
     {
       event: "api.request_failed",
       method: c.req.method,
-      path: c.req.path,
+      path: logPath(c.req.path),
       status,
       error_code: "system.unknown",
       ...errorLogFields(err)

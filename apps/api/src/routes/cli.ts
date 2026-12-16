@@ -1,0 +1,65 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：只在本机直连的 HTTP 请求上接收命令行凭据，隔离网页会话和转发入口。
+ */
+
+import { IncomingMessage } from "node:http";
+import { Hono } from "hono";
+
+import { AppError } from "../lib/app-error.ts";
+import type { AppEnv } from "../types.ts";
+
+// 从 Node 套接字和原始请求目标核实，不能把代理提供的来源当作本机。
+// 允许普通 HTTP 客户端的常用头，拒绝浏览器来源、Cookie 和各种代理附加头。
+const CLI_HEADERS = new Set([
+  "host",
+  "connection",
+  "accept",
+  "accept-encoding",
+  "accept-language",
+  "user-agent",
+  "authorization",
+  "content-length",
+  "content-type",
+  "x-trace-id",
+  "idempotency-key"
+]);
+
+export function isDirectCliRequest(env: AppEnv["Bindings"] | undefined): boolean {
+  const request = env?.incoming;
+  if (!(request instanceof IncomingMessage)) return false;
+  const socket = request.socket;
+  if (
+    socket.remoteAddress !== "127.0.0.1" ||
+    socket.localAddress !== "127.0.0.1" ||
+    socket.localPort === undefined ||
+    !request.url?.startsWith("/api/cli/v1/")
+  ) {
+    return false;
+  }
+  const headers = request.headersDistinct;
+  return (
+    headers["host"]?.[0] === `127.0.0.1:${socket.localPort}` &&
+    Object.entries(headers).every(([name, values]) => CLI_HEADERS.has(name) && values?.length === 1)
+  );
+}
+
+export function createCliRoutes(): Hono<AppEnv> {
+  const routes = new Hono<AppEnv>();
+  routes.use("*", async (c, next) => {
+    await next();
+    const { requestId, traceId } = c.get("requestContext");
+    c.res.headers.set("Cache-Control", "no-store");
+    c.res.headers.set("X-Request-Id", requestId);
+    c.res.headers.set("X-Trace-Id", traceId);
+  });
+  routes.use("*", async (c, next) => {
+    if (!isDirectCliRequest(c.env)) return c.notFound();
+    await next();
+  });
+  routes.get("/status", () => {
+    throw new AppError("cli.grant_invalid");
+  });
+  return routes;
+}

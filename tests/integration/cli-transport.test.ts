@@ -1,0 +1,295 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：独立运行前台工具与真实 Hono 适配器，核对本机请求次数、凭据边界和进程退出。
+ */
+
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { createServer, get, type IncomingMessage, type Server } from "node:http";
+import { createRequire } from "node:module";
+import { Readable } from "node:stream";
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { rootLogger } from "../../apps/api/src/lib/logger.ts";
+import { createApp, type AppDeps } from "../../apps/api/src/app.ts";
+import { loadAppConfig } from "../../apps/api/src/config/env.ts";
+import { lines, MAX_LINE_BYTES } from "../../scripts/maestro/input.ts";
+
+// 适配器仅属 API 包，用该包的解析路径，测试也走真实 Node 套接字。
+const adapter = createRequire(new URL("../../apps/api/package.json", import.meta.url))(
+  "@hono/node-server"
+) as {
+  createAdaptorServer(options: {
+    fetch: ReturnType<typeof createApp>["fetch"];
+    overrideGlobalObjects: false;
+  }): Server;
+};
+const servers: Server[] = [];
+async function start(server: Server): Promise<string> {
+  servers.push(server);
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("未监听");
+  return `http://127.0.0.1:${address.port}`;
+}
+afterEach(async () => {
+  for (const server of servers.splice(0)) {
+    const closed = once(server, "close");
+    server.close();
+    server.closeAllConnections();
+    await closed;
+  }
+});
+function api(env: Record<string, string>): Server {
+  // 仅走无登录态的边界，任何业务依赖调用都会让本测试失败。
+  const app = createApp({ config: loadAppConfig(env) } as AppDeps);
+  return adapter.createAdaptorServer({ fetch: app.fetch, overrideGlobalObjects: false });
+}
+function probe(
+  origin: string,
+  headers: Record<string, string> = {},
+  localAddress = "127.0.0.1"
+): Promise<{
+  status: number | undefined;
+  body: string;
+  cache?: string | undefined;
+  requestId?: string | string[] | undefined;
+}> {
+  return new Promise((resolve, reject) => {
+    const req = get(origin + "/api/cli/v1/status", { headers, localAddress, agent: false }, (res) => {
+      let body = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk: string) => {
+        body += chunk;
+      });
+      res.on("error", reject);
+      res.on("end", () => {
+        resolve({
+          status: res.statusCode,
+          body,
+          cache: res.headers["cache-control"],
+          requestId: res.headers["x-request-id"]
+        });
+      });
+    });
+    req.on("error", reject);
+  });
+}
+
+async function cli(
+  origin: string,
+  input: string,
+  extra: Record<string, string> = {},
+  jsonl = true
+): Promise<{ code: number | null; out: string; err: string }> {
+  const args = ["--silent", "maestro", "--api", origin, ...(jsonl ? ["--jsonl"] : [])];
+  const child = spawn("pnpm", args, {
+    shell: false,
+    env: { NODE_ENV: "test", PATH: process.env["PATH"], HOME: process.env["HOME"], ...extra }
+  });
+  let out = "",
+    err = "";
+  child.stdout.on("data", (chunk: Buffer) => {
+    out += chunk.toString();
+  });
+  child.stderr.on("data", (chunk: Buffer) => {
+    err += chunk.toString();
+  });
+  const closed = once(child, "close");
+  const timeout = setTimeout(() => {
+    child.kill("SIGTERM");
+  }, 12000);
+  try {
+    child.stdin.end(input);
+    const [code] = (await closed) as [number | null];
+    return { code, out, err };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+describe("#410 本机协作", () => {
+  it("未知命令路径不进入诊断，缺失套接字元数据也不信任自报 Host", async () => {
+    const app = createApp({
+      config: loadAppConfig({ NODE_ENV: "test", LOCAL_CLI_ENABLED: "true" })
+    } as AppDeps);
+    const factory: { child(fields: object): typeof rootLogger } = rootLogger;
+    vi.spyOn(factory, "child").mockReturnValue(rootLogger);
+    const info = vi.spyOn(rootLogger, "info").mockImplementation(() => undefined);
+    const forged = await app.request("/api/cli/v1/status", { headers: { Host: "127.0.0.1:3002" } });
+    expect(forged.status).toBe(404);
+    await app.request("/api/cli/v1/path-marker");
+    expect(JSON.stringify(info.mock.calls)).not.toContain("path-marker");
+  });
+
+  it("取消正在等待的请求时，进程退出，套接字确实关闭", async () => {
+    const service = createServer();
+    const origin = await start(service);
+    const child = spawn(
+      process.execPath,
+      ["--experimental-strip-types", "scripts/maestro.ts", "--api", origin, "--jsonl"],
+      {
+        shell: false,
+        env: { NODE_ENV: "test" }
+      }
+    );
+    const closed = once(child, "close");
+    child.stdout.resume();
+    child.stderr.resume();
+    const timeout = setTimeout(() => {
+      child.kill("SIGKILL");
+    }, 10000);
+    try {
+      const arrived = once(service, "request", { signal: AbortSignal.timeout(7000) });
+      child.stdin.write('{"op":"status"}\n');
+      const [request] = (await arrived) as [IncomingMessage];
+      const disconnected = once(request.socket, "close", { signal: AbortSignal.timeout(5000) });
+      child.kill("SIGINT");
+      expect((await closed)[0]).toBe(0);
+      await disconnected;
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+      await closed;
+      clearTimeout(timeout);
+    }
+  }, 15000);
+
+  it("只有显式开启的本机才能到达 status，浏览器、转发、异机不进入", async () => {
+    for (const config of [
+      { NODE_ENV: "development" },
+      { NODE_ENV: "production", LOCAL_CLI_ENABLED: "true" }
+    ]) {
+      expect((await probe(await start(api(config)))).status).toBe(404);
+    }
+    const origin = await start(api({ NODE_ENV: "test", LOCAL_CLI_ENABLED: "true" }));
+    const direct = await probe(origin);
+    expect(direct.status).toBe(401);
+    expect(direct.cache).toBe("no-store");
+    expect(direct.requestId).toBeTruthy();
+    expect(JSON.parse(direct.body)).toMatchObject({
+      error_code: "cli.grant_invalid",
+      params: {},
+      request_id: direct.requestId
+    });
+    for (const header of [
+      "Cookie",
+      "Origin",
+      "X-Forwarded-For",
+      "Forwarded",
+      "X-Real-IP",
+      "Via",
+      "Proxy-Authorization",
+      "X-CSRF-Token",
+      "Host"
+    ]) {
+      const blocked = await probe(origin, { [header]: "other.test" });
+      expect(blocked.status, header).toBe(404);
+      expect(blocked.body).not.toContain("other.test");
+    }
+    expect((await probe(origin, {}, "127.0.0.2")).status).toBe(404);
+  });
+
+  it("独立进程仅显式 status 发出一次请求，公开码可核验且标准流与诊断无密钥", async () => {
+    const service = api({ NODE_ENV: "development", LOCAL_CLI_ENABLED: "true" });
+    const origin = await start(service);
+    let hits = 0,
+      credential = "";
+    service.prependListener("request", (req) => {
+      hits++;
+      credential = req.headers.authorization?.slice("Maestro ".length) ?? "";
+    });
+    let forwards = 0;
+    const proxy = await start(
+      createServer((_, res) => {
+        forwards++;
+        res.end();
+      })
+    );
+    const result = await cli(
+      origin,
+      '{"op":"status","bad":1}\n{"op":"status"}\n{"op":"exit"}\n{"op":"status"}\n',
+      { NODE_USE_ENV_PROXY: "1", HTTP_PROXY: proxy, http_proxy: proxy, NO_PROXY: "", NODE_DEBUG: "http" }
+    );
+    expect(result.code).toBe(0);
+    expect(forwards).toBe(0);
+    expect(hits).toBe(1);
+    const bytes = Buffer.from(credential, "base64url");
+    expect(bytes.length).toBe(32);
+    // 只让断言输出布尔值，不打印密钥、原始日志或环境。
+    expect((result.out + result.err).includes(credential)).toBe(false);
+    const pair_code = createHash("sha256").update(bytes).digest("base64url");
+    expect(
+      result.out
+        .trim()
+        .split("\n")
+        .map((s) => JSON.parse(s) as unknown)
+    ).toEqual([
+      { pair_code },
+      { error_code: "request.validation_failed" },
+      { error_code: "cli.grant_invalid" },
+      { ok: true }
+    ]);
+  }, 20000);
+
+  it("不解析替代目标、不跟随重定向、不回显响应或无效参数", async () => {
+    let hits = 0;
+    const origin = await start(
+      createServer((_req, res) => {
+        hits++;
+        res.writeHead(307, { location: "/elsewhere" });
+        res.end("server-marker");
+      })
+    );
+    const response = await cli(origin, '{"op":"status"}\n');
+    expect(hits).toBe(1);
+    expect(response.code).toBe(1);
+    expect(response.out + response.err).not.toContain("server-marker");
+    for (const target of [
+      origin.replace("127.0.0.1", "localhost"),
+      origin + "/extra-marker",
+      "http://127.0.0.1:65536"
+    ]) {
+      const rejected = await cli(target, "status\n", {}, false);
+      expect(rejected.code).toBe(2);
+      expect(rejected.out + rejected.err).not.toContain("extra-marker");
+    }
+    expect(hits).toBe(1);
+    const end = await cli(origin, "", {}, false);
+    expect(end.code).toBe(0);
+    expect(end.out).toContain("配对码");
+    expect(end.out).not.toContain("{");
+  }, 30000);
+
+  it("单行上限、上限加一、无末尾换行和错误后恢复", async () => {
+    const limit = Buffer.alloc(MAX_LINE_BYTES, 97);
+    const source = Readable.from([limit, Buffer.from("\n"), limit, Buffer.from("b\nexit")]);
+    const results: (number | null)[] = [];
+    for await (const text of lines(source)) results.push(text?.length ?? null);
+    expect(results).toEqual([MAX_LINE_BYTES, null, 4]);
+  });
+
+  it("拒绝切换协议与超长错误响应，退出一次且只输出脱敏结果", async () => {
+    for (const upgrade of [true, false]) {
+      const origin = await start(
+        createServer((_req, res) => {
+          if (upgrade) {
+            res.writeHead(101, { Connection: "Upgrade", Upgrade: "example" });
+            res.end();
+          } else {
+            res.writeHead(401, { "content-type": "application/json" });
+            res.end("marker".repeat(6000));
+          }
+        })
+      );
+      const result = await cli(origin, '{"op":"status"}\n');
+      expect(result.code).toBe(1);
+      expect(result.out.trim().split("\n").slice(1)).toEqual([
+        '{"error_code":"system.dependency_unavailable"}'
+      ]);
+      expect(result.err).not.toContain("marker");
+    }
+  }, 30000);
+});

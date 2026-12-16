@@ -32,6 +32,9 @@ function loadConfigOrExit(): AppConfig {
 
 export async function startApiServer(bind?: { port: number; hostname: string }): Promise<void> {
   const config = loadConfigOrExit();
+  if (config.localCliEnabled && bind !== undefined && bind.hostname !== "127.0.0.1") {
+    throw new Error("本机协作只能绑定 127.0.0.1");
+  }
   const container = await buildContainer(config, process.env);
   const app = createApp({
     authService: container.authService,
