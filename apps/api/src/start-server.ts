@@ -38,6 +38,7 @@ export async function startApiServer(bind?: { port: number; hostname: string }):
   const container = await buildContainer(config, process.env);
   const app = createApp({
     authService: container.authService,
+    cliService: container.cliService,
     projectService: container.projectService,
     chapterService: container.chapterService,
     ruleService: container.ruleService,

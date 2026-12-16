@@ -1,0 +1,144 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：按摘要引导 CLI 身份，租户事务内锁定授权、检查原登录并保存一次性配对。
+ */
+
+import { and, desc, eq, isNull, lt, sql } from "drizzle-orm";
+import { z } from "zod";
+import {
+  CliAllowSchema,
+  CliGrantStateSchema,
+  CliMaterialsSchema,
+  UuidSchema
+} from "@narrative-maestro/shared";
+import type { Page, PageQuery, TenantContext } from "../../context.ts";
+import type { DbTransaction } from "../../db/transaction.ts";
+import { cliGrants as grants, projects } from "../../db/schema.ts";
+import { DomainError } from "../../errors.ts";
+import type { CliGrantInsert, CliGrantRecord, CliIdentityReader, CliRepository } from "../cli-repository.ts";
+import { decodeAndParseCursor, encodeCursor, toPage } from "./cursor.ts";
+
+const Target = z.strictObject({
+  revision: z.int().positive(),
+  gitRef: z.string().nullable(),
+  draftRevision: z.int().positive(),
+  hasDraft: z.boolean()
+});
+const Cursor = z.strictObject({ v: z.literal(1), project: UuidSchema, last: UuidSchema });
+const tenantId = sql<string>`current_setting('app.tenant_id', true)::uuid`;
+const userId = sql<string>`current_setting('app.user_id', true)::uuid`;
+const owner = and(eq(grants.tenantId, tenantId), eq(grants.userId, userId));
+
+export class PgCliIdentityReader implements CliIdentityReader {
+  constructor(private readonly tx: DbTransaction) {}
+  async resolve(pairCode: string): Promise<TenantContext | null> {
+    const rows = await this.tx.execute(sql`SELECT tenant_id, user_id FROM public.cli_principal(${pairCode})`);
+    const row = rows[0];
+    return row
+      ? { tenantId: UuidSchema.parse(row["tenant_id"]), userId: UuidSchema.parse(row["user_id"]) }
+      : null;
+  }
+}
+
+function mapGrant(row: { record: typeof grants.$inferSelect; title: string; state: string }): CliGrantRecord {
+  const g = row.record;
+  return {
+    id: g.id,
+    projectId: g.projectId,
+    chapterId: g.chapterId,
+    pairCode: g.pairCode,
+    sessionDigest: g.sessionDigest,
+    basisId: g.basisId,
+    title: row.title,
+    question: g.question,
+    materials: CliMaterialsSchema.parse(g.materials),
+    allow: CliAllowSchema.parse(g.allowed),
+    target: Target.nullable().parse(g.target),
+    createdAt: g.createdAt,
+    expiresAt: g.expiresAt,
+    state: CliGrantStateSchema.parse(row.state)
+  };
+}
+export class PgCliRepository implements CliRepository {
+  constructor(private readonly tx: DbTransaction) {}
+  private query() {
+    return this.tx
+      .select({
+        record: grants,
+        title: projects.title,
+        state: sql<string>`CASE WHEN ${grants.revokedAt} IS NOT NULL THEN 'revoked'
+        WHEN public.cli_session_deadline(${grants.sessionDigest}) IS NULL THEN 'session_ended'
+        WHEN ${grants.expiresAt} <= clock_timestamp() THEN 'expired'
+        ELSE 'active' END`
+      })
+      .from(grants)
+      .innerJoin(
+        projects,
+        and(
+          eq(projects.id, grants.projectId),
+          eq(projects.tenantId, grants.tenantId),
+          isNull(projects.deletedAt)
+        )
+      );
+  }
+  async insert(input: CliGrantInsert): Promise<void> {
+    const [session] = await this.tx.execute(
+      sql`SELECT public.cli_session_deadline(${input.sessionDigest}) > clock_timestamp() AS live`
+    );
+    if (session?.["live"] !== true) throw new DomainError("auth.session_expired");
+    const [created] = await this.tx
+      .insert(grants)
+      .values({
+        id: input.id,
+        tenantId,
+        userId,
+        projectId: input.projectId,
+        chapterId: input.chapterId,
+        pairCode: input.pairCode,
+        sessionDigest: input.sessionDigest,
+        basisId: input.basisId,
+        question: input.question,
+        materials: input.materials,
+        target: input.target,
+        allowed: [...input.allow],
+        createdAt: sql`transaction_timestamp()`,
+        expiresAt: sql`least(public.cli_session_deadline(${input.sessionDigest}), transaction_timestamp()+interval '60 minutes')`
+      })
+      .onConflictDoNothing({ target: grants.pairCode })
+      .returning({ id: grants.id });
+    if (!created) throw new DomainError("cli.pair_used");
+  }
+  async lockByCode(
+    pairCode: string,
+    mode: "share" | "update"
+  ): Promise<Pick<CliGrantRecord, "id" | "projectId"> | null> {
+    const [row] = await this.tx
+      .select({ id: grants.id, projectId: grants.projectId })
+      .from(grants)
+      .where(and(owner, eq(grants.pairCode, pairCode), isNull(grants.revokedAt)))
+      .for(mode);
+    return row ?? null;
+  }
+  async findById(projectId: string, id: string): Promise<CliGrantRecord | null> {
+    const [row] = await this.query().where(and(owner, eq(grants.projectId, projectId), eq(grants.id, id)));
+    return row ? mapGrant(row) : null;
+  }
+  async list(projectId: string, input: PageQuery): Promise<Page<CliGrantRecord>> {
+    const cursor = input.cursor === undefined ? null : decodeAndParseCursor(input.cursor, Cursor);
+    if (cursor && cursor.project !== projectId) throw new DomainError("request.invalid_cursor");
+    const rows = await this.query()
+      .where(and(owner, eq(grants.projectId, projectId), cursor ? lt(grants.id, cursor.last) : undefined))
+      .orderBy(desc(grants.id))
+      .limit(input.limit + 1);
+    return toPage(rows.map(mapGrant), input.limit, (row) =>
+      encodeCursor({ v: 1, project: projectId, last: row.id })
+    );
+  }
+  async revoke(projectId: string, id: string): Promise<void> {
+    await this.tx
+      .update(grants)
+      .set({ revokedAt: sql`clock_timestamp()` })
+      .where(and(owner, eq(grants.projectId, projectId), eq(grants.id, id), isNull(grants.revokedAt)));
+  }
+}

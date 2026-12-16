@@ -23,7 +23,9 @@ export const OPERATION_TYPES = [
   "project.stage.advance",
   "outline.create",
   "outline.delete",
-  "rule.create"
+  "rule.create",
+  "cli.grant.create",
+  "cli.grant.revoke"
 ] as const;
 
 export const OperationTypeSchema = z.enum(OPERATION_TYPES);

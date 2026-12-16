@@ -12,6 +12,7 @@ import { createRequire } from "node:module";
 import { Readable } from "node:stream";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { DomainError } from "@narrative-maestro/core";
 import { rootLogger } from "../../apps/api/src/lib/logger.ts";
 import { createApp, type AppDeps } from "../../apps/api/src/app.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
@@ -43,9 +44,15 @@ afterEach(async () => {
     await closed;
   }
 });
+const cliService: NonNullable<AppDeps["cliService"]> = {
+  status: () => Promise.reject(new DomainError("cli.grant_invalid")),
+  create: () => Promise.reject(new Error("unexpected create")),
+  list: () => Promise.reject(new Error("unexpected list")),
+  revoke: () => Promise.reject(new Error("unexpected revoke"))
+};
 function api(env: Record<string, string>): Server {
   // 仅走无登录态的边界，任何业务依赖调用都会让本测试失败。
-  const app = createApp({ config: loadAppConfig(env) } as AppDeps);
+  const app = createApp({ config: loadAppConfig(env), cliService } as AppDeps);
   return adapter.createAdaptorServer({ fetch: app.fetch, overrideGlobalObjects: false });
 }
 function probe(
@@ -114,7 +121,8 @@ async function cli(
 describe("#410 本机协作", () => {
   it("未知命令路径不进入诊断，缺失套接字元数据也不信任自报 Host", async () => {
     const app = createApp({
-      config: loadAppConfig({ NODE_ENV: "test", LOCAL_CLI_ENABLED: "true" })
+      config: loadAppConfig({ NODE_ENV: "test", LOCAL_CLI_ENABLED: "true" }),
+      cliService
     } as AppDeps);
     const factory: { child(fields: object): typeof rootLogger } = rootLogger;
     vi.spyOn(factory, "child").mockReturnValue(rootLogger);

@@ -1,0 +1,78 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：通过网页登录与写入防护管理本书的外部协作权限，登录令牌仅在此处取摘要。
+ */
+
+import { createHash } from "node:crypto";
+import { Hono, type Context } from "hono";
+import { getCookie } from "hono/cookie";
+import { CliGrantRequestSchema, CliRevokeRequestSchema, UuidSchema } from "@narrative-maestro/shared";
+import type { CliService } from "@narrative-maestro/core";
+import type { AppConfig } from "../config/env.ts";
+import { AppError } from "../lib/app-error.ts";
+import { requireCommandContext } from "../lib/idempotency.ts";
+import { ok, okList, replayResponse } from "../lib/response.ts";
+import { parsePageQuery, toPageMeta } from "../lib/route-helpers.ts";
+import { grantResource } from "../lib/wire/cli-mapper.ts";
+import type { AppEnv } from "../types.ts";
+import { parseJsonBody } from "../lib/parse.ts";
+
+export function resourceId(value: string | undefined): string {
+  if (!value || !UuidSchema.safeParse(value).success) throw new AppError("cli.resource_not_found");
+  return value.toLowerCase();
+}
+export function strictQuery(c: Context<AppEnv>, allowed: readonly string[] = []): void {
+  for (const [key, values] of Object.entries(c.req.queries())) {
+    if (!allowed.includes(key) || values.length !== 1) throw new AppError("request.validation_failed");
+  }
+}
+
+export function createGrantRoutes(service: CliService, config: AppConfig): Hono<AppEnv> {
+  const routes = new Hono<AppEnv>();
+  routes.post("/:projectId/cli-grants", async (c) => {
+    strictQuery(c);
+    const projectId = resourceId(c.req.param("projectId"));
+    const token = getCookie(c, config.session.cookieName);
+    if (!token) throw new AppError("auth.session_expired");
+    const sessionDigest = createHash("sha256").update(token).digest("hex");
+    const body = await parseJsonBody(c, CliGrantRequestSchema);
+    const outcome = await service.create(
+      c.get("tenantContext"),
+      sessionDigest,
+      {
+        projectId,
+        pairCode: body.pair_code,
+        question: body.question,
+        materials: body.materials,
+        allow: body.allow,
+        chapterId: body.chapter_id ?? null
+      },
+      requireCommandContext(c, "cli.grant.create")
+    );
+    if (outcome.replayed) return replayResponse(c, outcome.responseBody, outcome.responseStatus);
+    return ok(c, grantResource(outcome.result), 201);
+  });
+  routes.get("/:projectId/cli-grants", async (c) => {
+    strictQuery(c, ["cursor", "limit"]);
+    const projectId = resourceId(c.req.param("projectId"));
+    const { query, cursor } = parsePageQuery(c);
+    const page = await service.list(c.get("tenantContext"), projectId, query);
+    return okList(c, page.items.map(grantResource), toPageMeta(page.nextCursor, query.limit, cursor));
+  });
+  routes.post("/:projectId/cli-grants/:grantId/revoke", async (c) => {
+    strictQuery(c);
+    const projectId = resourceId(c.req.param("projectId"));
+    const id = resourceId(c.req.param("grantId"));
+    await parseJsonBody(c, CliRevokeRequestSchema);
+    const outcome = await service.revoke(
+      c.get("tenantContext"),
+      projectId,
+      id,
+      requireCommandContext(c, "cli.grant.revoke")
+    );
+    if (outcome.replayed) return replayResponse(c, outcome.responseBody, outcome.responseStatus);
+    return ok(c, grantResource(outcome.result));
+  });
+  return routes;
+}

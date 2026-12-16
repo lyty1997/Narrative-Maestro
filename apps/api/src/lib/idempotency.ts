@@ -47,7 +47,7 @@ export function requireCommandContext(c: Context<AppEnv>, operationType: Operati
   const id = colonIndex >= 0 ? key.slice(colonIndex + 1) : "";
   if (scope !== operationType || !UuidSchema.safeParse(id).success) {
     throw new AppError("request.invalid_idempotency_key", {
-      logMessage: `Idempotency-Key 形态非法：期望 ${operationType}:<id>，实得 scope=${scope}`
+      logMessage: `Idempotency-Key 形态非法：期望 ${operationType}:<id>`
     });
   }
   return { operationType, idempotencyKey: key };

@@ -24,7 +24,9 @@ const EXPECTED_OPERATION_TYPES = [
   "project.stage.advance",
   "outline.create",
   "outline.delete",
-  "rule.create"
+  "rule.create",
+  "cli.grant.create",
+  "cli.grant.revoke"
 ] as const satisfies readonly OperationType[];
 
 const ADDED_OPERATION_TYPES = ["chapter.draft.discard", "outline.create", "outline.delete"] as const;
@@ -65,7 +67,7 @@ function relativeSourcesMatching(pattern: RegExp): readonly string[] {
 }
 
 describe("OperationType 持久幂等 ABI", () => {
-  it("OPERATION_TYPES 与 schema options 精确等于冻结的 13 项有序闭集", () => {
+  it("OPERATION_TYPES 与 schema options 精确等于冻结的有序闭集", () => {
     expect(OPERATION_TYPES).toEqual(EXPECTED_OPERATION_TYPES);
     expect(OperationTypeSchema.options).toEqual(EXPECTED_OPERATION_TYPES);
   });

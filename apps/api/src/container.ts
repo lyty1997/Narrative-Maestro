@@ -20,6 +20,8 @@ import {
   createAutoReviewScanPool,
   createAutoReviewSettlementPool,
   createChapterService,
+  createCliService,
+  type CliService,
   createChapterStreamLeaseService,
   createContextOrchestrator,
   createDbClient,
@@ -101,6 +103,7 @@ import {
 import { directorTurnResultToResponse } from "./lib/wire/director-mapper.ts";
 import { outlineDeleteToResponse, outlineRecordToResource } from "./lib/wire/outline-mapper.ts";
 import { projectRecordToResource } from "./lib/wire/project-mapper.ts";
+import { grantResource } from "./lib/wire/cli-mapper.ts";
 import { reviewReportRecordToSummary } from "./lib/wire/reviewer-mapper.ts";
 import { ruleRecordToResource } from "./lib/wire/rule-mapper.ts";
 import {
@@ -109,6 +112,7 @@ import {
 } from "./lib/wire/writer-terminal-mapper.ts";
 
 export interface Container {
+  readonly cliService: CliService;
   readonly authService: AuthService;
   readonly projectService: ProjectService;
   readonly chapterService: ChapterService;
@@ -499,6 +503,7 @@ export async function buildContainer(
       withSystemTransaction: tx.withSystemTransaction,
       sessionTtlMs: config.session.ttlMs
     });
+    const cliService = createCliService({ ...tx, withIdempotentUnitOfWork, toGrantSnapshot: grantResource });
 
     // GiteaClient：一个实例同时实现 GitRepoProvisioner（建仓，项目级）+ GitContentStore（读/提交文件，章节级）。
     // 配置缺 token → loadGiteaConfigFromEnv 抛 ZodError → 启动失败。
@@ -779,6 +784,7 @@ export async function buildContainer(
     autoReviewCoordinator.start();
     return {
       authService,
+      cliService,
       projectService,
       chapterService,
       ruleService,

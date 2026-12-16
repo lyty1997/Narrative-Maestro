@@ -11,6 +11,8 @@
  * 全部传输无关，不含 PG 实现（A.05）、不含 wire DTO（只在 apps/api 边界映射）。
  */
 export * from "./context.ts";
+export * from "./repositories/cli-repository.ts";
+export * from "./services/cli-service.ts";
 export * from "./domain/records.ts";
 export * from "./domain/review-report.ts";
 export * from "./domain/auto-review-events.ts";

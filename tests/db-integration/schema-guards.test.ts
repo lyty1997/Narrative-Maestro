@@ -5,7 +5,7 @@
  */
 
 /**
- * schema / RLS 守护（code review #11 + #12）。需真 PG（information_schema + pg_catalog），用 `pnpm test:db` 跑。
+ * schema / RLS 守护（code review #11 + #12）。需真 PG（pg_catalog），用 `pnpm test:db` 跑。
  *
  * #11：Drizzle schema 是手维护的 migration「查询层镜像」，过去只有枚举一致性测试守护，
  *      列名 / 可空的漂移无人抓。这里对每张表把 Drizzle 列（名 + 可空）与真 PG 比对，漂移即红。
@@ -24,6 +24,7 @@ import type { DbClient } from "@narrative-maestro/core";
 import {
   autoReviewScanWorkset,
   chapters,
+  cliGrants,
   chapterVersions,
   conversationMessages,
   conversations,
@@ -54,6 +55,7 @@ const TABLES: readonly Table[] = [
   volumes,
   rules,
   chapters,
+  cliGrants,
   chapterVersions,
   eventStore,
   autoReviewScanWorkset,
@@ -83,15 +85,15 @@ describe("数据库测试隔离", () => {
   });
 });
 
-describe("#11 schema 漂移守护：Drizzle 镜像 vs 真 PG information_schema", () => {
+describe("#11 schema 漂移守护：Drizzle 镜像 vs 真 PG pg_catalog", () => {
   for (const table of TABLES) {
     const tableName = getTableName(table);
     it(`${tableName} 列名与可空一致`, async () => {
       const cols = Object.values(getTableColumns(table));
       const pgCols = await client.system<{ column_name: string; is_nullable: string }[]>`
-        select column_name, is_nullable
-        from information_schema.columns
-        where table_schema = 'public' and table_name = ${tableName}
+        select attname as column_name, case when attnotnull then 'NO' else 'YES' end as is_nullable
+        from pg_catalog.pg_attribute
+        where attrelid = ${"public." + tableName}::regclass and attnum > 0 and not attisdropped
       `;
       // 列名集合一致（抓「Drizzle 漏列 / 多列」）。
       expect(cols.map((c) => c.name).sort()).toEqual(pgCols.map((c) => c.column_name).sort());
@@ -106,10 +108,12 @@ describe("#11 schema 漂移守护：Drizzle 镜像 vs 真 PG information_schema"
 
 describe("#12 RLS 完整性守护：带 tenant_id 的表都 FORCE RLS + 有 policy", () => {
   it("无 tenant_id 表缺 ENABLE/FORCE RLS 或 policy", async () => {
+    // information_schema 会漏掉只授予业务池访问的表。直接核对物理目录，避免为测试扩大系统池权限。
     const tenantTables = await client.system<{ table_name: string }[]>`
-      select table_name
-      from information_schema.columns
-      where table_schema = 'public' and column_name = 'tenant_id'
+      select c.relname as table_name
+      from pg_catalog.pg_attribute a join pg_catalog.pg_class c on c.oid=a.attrelid
+      where c.relnamespace='public'::regnamespace and c.relkind in ('r','p')
+        and a.attname='tenant_id' and a.attnum>0 and not a.attisdropped
       order by table_name
     `;
     expect(tenantTables.length).toBeGreaterThan(0);

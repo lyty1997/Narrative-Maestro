@@ -22,6 +22,7 @@ import type { AuthRepository } from "../repositories/auth-repository.ts";
 import type { AutoReviewScanRepository } from "../repositories/auto-review-scan-repository.ts";
 import type { AutoReviewProjectionRepository } from "../repositories/auto-review-projection-repository.ts";
 import type { ChapterRepository } from "../repositories/chapter-repository.ts";
+import type { CliRepository, CliIdentityReader } from "../repositories/cli-repository.ts";
 import type { ChapterVersionRepository } from "../repositories/chapter-version-repository.ts";
 import type { ConversationRepository } from "../repositories/conversation-repository.ts";
 import type { EventStoreRepository } from "../repositories/eventstore-repository.ts";
@@ -40,6 +41,7 @@ import * as schema from "./schema.ts";
 
 // 绑定到单一事务 + RLS ctx 的 Repository 工厂（§5.2）。
 export interface TenantDb {
+  cli: CliRepository;
   projects: ProjectRepository;
   conversations: ConversationRepository;
   volumes: VolumeRepository;
@@ -60,6 +62,7 @@ export interface TenantDb {
 // 系统事务：仅 migration / maintenance / 测试 fixture（§5.3），不绕 RLS 跑普通业务。
 // 系统池仅开放 bootstrap/auth 和自动审核最小只读工作集；业务写入必须走 withTenantTransaction。
 export interface SystemDb {
+  cliIdentity: CliIdentityReader;
   tenants: TenantRepository;
   // auth：sessions / users 读写（方案甲后端自管 session）。与 tenants 同属系统池——都是全局无 RLS 表，
   // 登录期还没 tenantId，必须 BYPASSRLS 才能按 user/session 查。不暴露业务 project/chapter（见上注）。

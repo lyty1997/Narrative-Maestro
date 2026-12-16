@@ -10,7 +10,7 @@
  * 真相源仍是手写的 `migrations/0001_business_foundation.sql`（索引 / 约束 / RLS / 触发器以它为准）；
  * 本文件只把「表 + 列类型 + 枚举」翻成 Drizzle 类型，供 Repository（A.05-4）写带类型的查询。
  * 二者一致性由测试守护：枚举值由 `tests/core/db/schema-enum-consistency.test.ts`（Drizzle pgEnum == migration CREATE TYPE == 契约 zod 枚举）；
- * 列名 / 可空由 `tests/db-integration/schema-guards.test.ts`（Drizzle 列 vs 真 PG information_schema）。类型 / 默认值仍需人工与 migration 核对。
+ * 列名 / 可空由 `tests/db-integration/schema-guards.test.ts`（Drizzle 列 vs 真 PG pg_catalog）。类型 / 默认值仍需人工与 migration 核对。
  *
  * 手写迁移是约束真相源，不用 drizzle-kit 生成 migration。仅镜像有专项一致性测试的 L2 CHECK。
  * auth 表：M1 方案甲后端自管 session，故 `users` / `sessions` 镜像在此（供 AuthRepository 写带类型查询）；
@@ -497,4 +497,22 @@ export const idempotencyKeys = pgTable("idempotency_keys", {
   expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
+});
+
+export const cliGrants = pgTable("cli_grants", {
+  id: uuid("id").primaryKey(),
+  tenantId: uuid("tenant_id").notNull(),
+  userId: uuid("user_id").notNull(),
+  projectId: uuid("project_id").notNull(),
+  chapterId: uuid("chapter_id"),
+  pairCode: text("pair_code").notNull(),
+  sessionDigest: text("session_digest").notNull(),
+  basisId: uuid("basis_id").notNull(),
+  question: text("question").notNull(),
+  materials: jsonb("materials").notNull(),
+  target: jsonb("target"),
+  allowed: text("allowed").array().notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  revokedAt: timestamp("revoked_at", { withTimezone: true })
 });

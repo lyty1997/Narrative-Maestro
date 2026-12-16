@@ -150,8 +150,8 @@ describe("operation_type shared 语义闭集 ⊂ migration shape 允许集", () 
   const IDEMPOTENCY_KEY_GRAMMAR = new RegExp(keyGrammarSource);
   const UUID = "00000000-0000-7000-8000-000000000001";
 
-  it("migration 的 text 长度与 key scope 文法放行全部 13 项", () => {
-    expect(OPERATION_TYPES).toHaveLength(13);
+  it("migration 的 text 长度与 key scope 文法放行全部已登记操作", () => {
+    expect(OPERATION_TYPES).toHaveLength(15);
     for (const operationType of OPERATION_TYPES) {
       expect(operationType.length).toBeGreaterThanOrEqual(1);
       expect(operationType.length).toBeLessThanOrEqual(64);

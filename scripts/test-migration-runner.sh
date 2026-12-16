@@ -196,6 +196,7 @@ for down in \
   packages/core/migrations/0013_rule_json_replay_boundary.down.sql \
   packages/core/migrations/0014_review_report_basis.down.sql \
   packages/core/migrations/0018_auto_review_workset.down.sql \
+  packages/core/migrations/0024_cli_grants.down.sql \
   packages/core/migrations/0023_chapter_draft_base.down.sql \
   packages/core/migrations/0022_chapter_draft_consistency.down.sql \
   packages/core/migrations/0021_chapter_stream_history.down.sql \
@@ -515,6 +516,33 @@ legacy_writer=""
 assert_contains "$output" "cannot remove persisted chapter draft bases" "0023 有版本但无引用也必须保护"
 assert_equals "$(draft_state)" "1|2|3" "0023 拒绝后仍保留结构和账本"
 assert_equals "$(psql_db "$ROUNDTRIP_DB" -tAX <<< 'SELECT draft_base_chapter_revision FROM chapters WHERE draft_revision=4')" "7" "0023 拒绝后来源仍在"
+
+echo "▶ #411 验证本机授权可空库往返、有配对记录时禁止有损降级"
+psql_db "$BROKEN_DB" <<'SQL'
+CREATE TABLE users(id uuid PRIMARY KEY);
+CREATE TABLE sessions(user_id uuid, session_token text, expires timestamptz);
+CREATE TABLE tenant_members(tenant_id uuid, user_id uuid, role text);
+CREATE TABLE projects(tenant_id uuid,id uuid,PRIMARY KEY(tenant_id,id));
+CREATE TABLE chapters(tenant_id uuid,project_id uuid,id uuid,PRIMARY KEY(tenant_id,project_id,id));
+SQL
+grant_migration=packages/core/migrations/0024_cli_grants
+map_migration_test_file "$grant_migration.sql" | psql_db "$BROKEN_DB"
+psql_db "$BROKEN_DB" < "$grant_migration.down.sql"
+assert_equals "$(psql_db "$BROKEN_DB" -tAX <<< "SELECT to_regclass('public.cli_grants') IS NULL AND to_regprocedure('public.cli_principal(text)') IS NULL AND to_regprocedure('public.cli_session_deadline(text)') IS NULL")" "t" "配对表及验权函数一同回退"
+map_migration_test_file "$grant_migration.sql" | psql_db "$BROKEN_DB"
+psql_db "$BROKEN_DB" <<'SQL'
+INSERT INTO users VALUES(gen_random_uuid());
+INSERT INTO projects VALUES(gen_random_uuid(),gen_random_uuid());
+INSERT INTO cli_grants(id,tenant_id,user_id,project_id,pair_code,session_digest,basis_id,question,materials,allowed,created_at,expires_at)
+SELECT gen_random_uuid(),p.tenant_id,u.id,p.id,repeat('A',43),repeat('0',64),gen_random_uuid(),'样书','[]','{}',now(),now()+interval '1 hour'
+FROM users u CROSS JOIN projects p;
+SQL
+if output="$(psql_db "$BROKEN_DB" < "$grant_migration.down.sql" 2>&1)"; then
+  echo "✗ 0024 意外删除配对记录" >&2
+  exit 1
+fi
+assert_contains "$output" "cannot remove persisted CLI grants" "配对记录不可丢失"
+assert_equals "$(psql_db "$BROKEN_DB" -tAX <<< 'SELECT count(*) FROM cli_grants')" "1" "回退被拒后保留配对"
 
 echo "▶ 用真实 PostgreSQL 畸形账本验证查询失败必须阻断"
 psql_db "$BROKEN_DB" <<'SQL'

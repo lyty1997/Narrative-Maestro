@@ -5,7 +5,12 @@
  */
 
 import { IncomingMessage } from "node:http";
+import { createHash } from "node:crypto";
 import { Hono } from "hono";
+import type { CliService } from "@narrative-maestro/core";
+import { CliPairCodeSchema } from "@narrative-maestro/shared";
+import { grantResource } from "../lib/wire/cli-mapper.ts";
+import { ok } from "../lib/response.ts";
 
 import { AppError } from "../lib/app-error.ts";
 import type { AppEnv } from "../types.ts";
@@ -45,7 +50,14 @@ export function isDirectCliRequest(env: AppEnv["Bindings"] | undefined): boolean
   );
 }
 
-export function createCliRoutes(): Hono<AppEnv> {
+function digest(header: string | undefined): string {
+  if (!header?.startsWith("Maestro ")) throw new AppError("cli.grant_invalid");
+  const key = CliPairCodeSchema.safeParse(header.slice(8));
+  if (!key.success) throw new AppError("cli.grant_invalid");
+  return createHash("sha256").update(Buffer.from(key.data, "base64url")).digest("base64url");
+}
+
+export function createCliRoutes(service: CliService): Hono<AppEnv> {
   const routes = new Hono<AppEnv>();
   routes.use("*", async (c, next) => {
     await next();
@@ -58,8 +70,10 @@ export function createCliRoutes(): Hono<AppEnv> {
     if (!isDirectCliRequest(c.env)) return c.notFound();
     await next();
   });
-  routes.get("/status", () => {
-    throw new AppError("cli.grant_invalid");
+  routes.get("/status", async (c) => {
+    const pairCode = digest(c.req.header("Authorization"));
+    if (new URL(c.req.url).search) throw new AppError("request.validation_failed");
+    return ok(c, grantResource(await service.status(pairCode)));
   });
   return routes;
 }

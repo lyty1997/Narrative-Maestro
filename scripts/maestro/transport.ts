@@ -6,7 +6,14 @@
 
 import { request } from "node:http";
 import { z } from "zod";
-import { ERROR_HTTP_STATUS, ErrorCodeSchema, UuidSchema, type ErrorCode } from "@narrative-maestro/shared";
+import {
+  CliStatusSchema,
+  type CliStatus,
+  ERROR_HTTP_STATUS,
+  ErrorCodeSchema,
+  UuidSchema,
+  type ErrorCode
+} from "@narrative-maestro/shared";
 
 const Failure = z.object({ error_code: ErrorCodeSchema, request_id: UuidSchema, trace_id: UuidSchema });
 export interface CliConnection {
@@ -19,11 +26,11 @@ export interface FailureResult {
   readonly error_code: ErrorCode;
 }
 
-export async function status(connection: CliConnection): Promise<FailureResult> {
+export async function status(connection: CliConnection): Promise<CliStatus | FailureResult> {
   const { port, secret, signal } = connection;
   const timeout = AbortSignal.timeout(15000);
   // 每条命令只打开一次指定的 IPv4 直连。禁用全局代理连接池，不跟随 Location。
-  const result = await new Promise<FailureResult>((resolve, reject) => {
+  const result = await new Promise<CliStatus | FailureResult>((resolve, reject) => {
     const req = request(
       {
         host: "127.0.0.1",
@@ -40,7 +47,10 @@ export async function status(connection: CliConnection): Promise<FailureResult> 
         const chunks: Buffer[] = [];
         let size = 0;
         res.on("error", reject);
-        if (res.statusCode !== 401 || res.headers["content-type"]?.split(";")[0] !== "application/json") {
+        if (
+          (res.statusCode !== 401 && res.statusCode !== 200) ||
+          res.headers["content-type"]?.split(";")[0] !== "application/json"
+        ) {
           res.destroy();
           reject(new Error("本机接口返回异常"));
           return;
@@ -55,7 +65,18 @@ export async function status(connection: CliConnection): Promise<FailureResult> 
         });
         res.on("end", () => {
           try {
-            const { error_code } = Failure.parse(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+            const body: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+            if (res.statusCode === 200) {
+              const response = z
+                .strictObject({
+                  data: CliStatusSchema,
+                  meta: z.strictObject({ request_id: UuidSchema, trace_id: UuidSchema })
+                })
+                .parse(body);
+              resolve(response.data);
+              return;
+            }
+            const { error_code } = Failure.parse(body);
             if (ERROR_HTTP_STATUS[error_code] !== res.statusCode) throw new Error("响应状态不匹配");
             resolve({ error_code });
           } catch {

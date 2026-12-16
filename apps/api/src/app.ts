@@ -13,6 +13,7 @@ import { Hono } from "hono";
 import type {
   AuthService,
   ChapterService,
+  CliService,
   DirectorService,
   DirectorSideService,
   OutlineService,
@@ -31,6 +32,7 @@ import { requestContext } from "./middleware/request-context.ts";
 import { createAuthLifecycleRoutes, createAuthMeRoutes } from "./routes/auth.ts";
 import { createChapterRoutes } from "./routes/chapters.ts";
 import { createCliRoutes } from "./routes/cli.ts";
+import { createGrantRoutes } from "./routes/cli-grants.ts";
 import { createDirectorRoutes } from "./routes/director.ts";
 import { createProjectRoutes } from "./routes/projects.ts";
 import { createOutlineRoutes } from "./routes/outlines.ts";
@@ -38,6 +40,7 @@ import { createRuleRoutes } from "./routes/rules.ts";
 import type { AppEnv } from "./types.ts";
 
 export interface AppDeps {
+  readonly cliService?: CliService;
   readonly authService: AuthService;
   readonly projectService: ProjectService;
   readonly chapterService: ChapterService;
@@ -56,9 +59,19 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
   // 管线第一道（§4.1）：request-context（request_id / trace_id / 请求级 logger）。全路由适用。
   app.use("*", requestContext);
 
-  if (!deps.config.isProduction && deps.config.localCliEnabled) {
-    app.route("/api/cli/v1", createCliRoutes());
-  }
+  const cliEnabled = !deps.config.isProduction && deps.config.localCliEnabled;
+  if (cliEnabled && !deps.cliService) throw new Error("本机协作缺少授权服务");
+  if (cliEnabled && deps.cliService) app.route("/api/cli/v1", createCliRoutes(deps.cliService));
+
+  // 授权材料不可缓存，含认证、CSRF 和输入限制提前返回的失败。
+  if (cliEnabled)
+    app.use("/api/v1/projects/:projectId/cli-grants/*", async (c, next) => {
+      await next();
+      const { requestId, traceId } = c.get("requestContext");
+      c.res.headers.set("Cache-Control", "no-store");
+      c.res.headers.set("X-Request-Id", requestId);
+      c.res.headers.set("X-Trace-Id", traceId);
+    });
 
   // /api/auth/*：登录 / 登出 / CSRF token——刻意不经 auth-boundary（登录前还没 session）。
   app.use("/api/auth/*", dynamicJsonBodyLimit);
@@ -78,6 +91,8 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
   app.use("/api/v1/*", authBoundary(deps.authService, deps.config));
   app.use("/api/v1/*", csrfProtection(deps.config));
   app.use("/api/v1/*", dynamicJsonBodyLimit);
+  if (cliEnabled && deps.cliService)
+    app.route("/api/v1/projects", createGrantRoutes(deps.cliService, deps.config));
   app.route("/api/v1/auth", createAuthMeRoutes());
   app.route("/api/v1/projects", createDirectorRoutes(deps));
   app.route("/api/v1/projects", createProjectRoutes(deps));

@@ -15,6 +15,7 @@ import { PgAuthRepository } from "./auth-repository.ts";
 import { PgAutoReviewScanRepository } from "./auto-review-scan-repository.ts";
 import { PgAutoReviewProjectionRepository } from "./auto-review-projection-repository.ts";
 import { PgChapterRepository } from "./chapter-repository.ts";
+import { PgCliIdentityReader, PgCliRepository } from "./cli-repository.ts";
 import { PgChapterVersionRepository } from "./chapter-version-repository.ts";
 import { PgConversationRepository } from "./conversation-repository.ts";
 import { PgEventStoreRepository } from "./eventstore-repository.ts";
@@ -30,6 +31,7 @@ import { PgVolumeRepository } from "./volume-repository.ts";
 
 export function buildTenantDb(tx: DbTransaction): TenantDb {
   return {
+    cli: new PgCliRepository(tx),
     projects: new PgProjectRepository(tx),
     conversations: new PgConversationRepository(tx),
     volumes: new PgVolumeRepository(tx),
@@ -52,6 +54,7 @@ export function buildSystemDb(tx: DbTransaction): SystemDb {
   return {
     tenants: new PgTenantRepository(tx),
     auth: new PgAuthRepository(tx),
+    cliIdentity: new PgCliIdentityReader(tx),
     autoReviewScan: new PgAutoReviewScanRepository(tx)
   };
 }

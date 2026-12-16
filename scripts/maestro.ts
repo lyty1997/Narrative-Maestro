@@ -6,6 +6,7 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
+import type { CliStatus } from "@narrative-maestro/shared";
 
 import { lines } from "./maestro/input.ts";
 import { status, type FailureResult } from "./maestro/transport.ts";
@@ -33,7 +34,17 @@ function print(text: string): Promise<void> {
   });
 }
 
-function explain(result: FailureResult): string {
+function explain(result: FailureResult | CliStatus): string {
+  if (!("error_code" in result)) {
+    const titles = { draft: "候选稿", discussion: "讨论建议", review_note: "审阅意见" };
+    const materials = { draft: "工作稿", chapter: "正式版", outline: "大纲", rule: "本章安排" };
+    const title = result.title.replace(/\p{Cc}/gu, " ");
+    return [
+      `已获准协作《${title}》，有效至 ${new Date(result.expires_at).toLocaleString("zh-CN")}。`,
+      `已选材料：${result.materials.map((m) => materials[m.kind] + " 第" + String(m.revision) + "版").join("、") || "无"}。`,
+      `允许交回：${result.allow.map((k) => titles[k]).join("、") || "仅供阅读"}。`
+    ].join("\n");
+  }
   if (result.error_code === "cli.grant_invalid")
     return "尚未配对或授权已失效。请在作品网页核对配对码和授权范围。";
   if (result.error_code === "request.body_too_large") return "这一行太长，请缩短后重新输入。";
@@ -72,7 +83,7 @@ async function main(): Promise<number> {
         await print(jsonl ? '{"ok":true}' : "已退出。");
         break;
       }
-      const result: FailureResult =
+      const result: FailureResult | CliStatus =
         command === null
           ? { error_code: line === null ? "request.body_too_large" : "request.validation_failed" }
           : await status({ port, secret, signal: controller.signal });
