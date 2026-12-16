@@ -22,9 +22,13 @@ import {
   verbs,
   type SelectionMenu
 } from "./materials.ts";
+import { HistoryPicker, SharedHistory, type SharedPair } from "./history-picker.tsx";
+import type { CliLifetime } from "./lifetime.ts";
 import styles from "./assistant.module.css";
 
 interface EditorProps {
+  readonly projectId: string;
+  readonly owner: CliLifetime;
   readonly canChat: boolean;
   readonly menu: SelectionMenu | null;
   readonly busy: boolean;
@@ -33,9 +37,18 @@ interface EditorProps {
 }
 const kinds: readonly CliKind[] = ["discussion", "draft", "review_note"];
 
-export function GrantEditor({ canChat, menu, busy, submit, cancel }: EditorProps): React.ReactElement {
+export function GrantEditor({
+  projectId,
+  owner,
+  canChat,
+  menu,
+  busy,
+  submit,
+  cancel
+}: EditorProps): React.ReactElement {
   const [code, setCode] = React.useState("");
   const [question, setQuestion] = React.useState("");
+  const [history, setHistory] = React.useState<SharedPair[]>([]);
   const [chat, setChat] = React.useState(false);
   const [chapter, setChapter] = React.useState("");
   const [selected, setSelected] = React.useState<CliMaterial[]>([]);
@@ -47,6 +60,7 @@ export function GrantEditor({ canChat, menu, busy, submit, cancel }: EditorProps
   const allow = actions.filter(permitted);
   const parsed = CliGrantRequestSchema.safeParse({
     pair_code: code,
+    ...(history.length && { history_message_ids: history.flatMap((p) => [p.questionId, p.answerId]) }),
     ...(canChat && chat && { director_chat: true }),
     question,
     materials: selected,
@@ -72,7 +86,7 @@ export function GrantEditor({ canChat, menu, busy, submit, cancel }: EditorProps
         </p>
         <div className={styles["excerpt"]}>{preview.question}</div>
         {preview.materials.length === 0 ? (
-          <p>只交出问题，不交出原稿。</p>
+          <p>{history.length ? "没有另选原稿。" : "只交出问题，不交出原稿。"}</p>
         ) : (
           <>
             <ul>
@@ -85,6 +99,7 @@ export function GrantEditor({ canChat, menu, busy, submit, cancel }: EditorProps
             </p>
           </>
         )}
+        <SharedHistory selected={history} />
         {preview.director_chat ? (
           <p>
             允许外部助手接着聊。你主动发问后，本次问答会写入这本书的 Director 对话。上面的问题不会自动发送。
@@ -199,6 +214,7 @@ export function GrantEditor({ canChat, menu, busy, submit, cancel }: EditorProps
         </div>
         {selected.length >= 16 ? <p role="status">已选满 16 项，取消一项后可换选。</p> : null}
       </details>
+      <HistoryPicker projectId={projectId} owner={owner} selected={history} change={setHistory} />
       {canChat ? (
         <fieldset>
           <legend>Director 对话</legend>
@@ -212,7 +228,9 @@ export function GrantEditor({ canChat, menu, busy, submit, cancel }: EditorProps
             />
             让外部助手接着聊
           </label>
-          <p>只共享这次授权内的问答。你主动发问后，助手才能接话。不会自动发送问题或调用站内模型。</p>
+          <p>
+            除上面选中的旧对话外，只共享这次授权内的问答。你主动发问后，助手才能接话。不会自动发送问题或调用站内模型。
+          </p>
         </fieldset>
       ) : null}
       <fieldset>

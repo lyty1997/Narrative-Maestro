@@ -27,6 +27,7 @@ const paging = {
     .optional()
 };
 const Command = z.union([
+  z.strictObject({ op: z.literal("director.history"), ...paging }),
   CliDirectorChatSchema.extend({ op: z.literal("director.chat"), operation_id: CliOperationIdSchema }),
   CliDirectorReplySchema.extend({
     op: z.literal("director.reply"),
@@ -44,6 +45,7 @@ export type Command = z.infer<typeof Command>;
 export interface Foreground {
   readonly print: (text: string) => Promise<void>;
   basisId?: string;
+  older?: string;
   dialog?: { revision: number; pending: string | null };
 }
 const invalid: FailureResult = { error_code: "request.validation_failed" };
@@ -88,6 +90,11 @@ async function humanCommand(
   human: Foreground,
   stream: AsyncIterator<InputLine>
 ): Promise<Command | FailureResult> {
+  if (text.trim() === "director history") return { op: "director.history" };
+  if (text.trim() === "director history earlier") {
+    if (!human.older) return { error_code: "request.invalid_cursor" };
+    return { op: "director.history", cursor: human.older };
+  }
   if (text.trim() === "project list") return { op: "project.list" };
   const project = /^project\s+(search|show)\s+(.+)$/u.exec(text.trim());
   if (project)

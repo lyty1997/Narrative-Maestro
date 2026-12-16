@@ -8,7 +8,7 @@ import type { InfiniteData } from "@tanstack/react-query";
 
 import type { DirectorMessageResource } from "@narrative-maestro/shared";
 
-import type { DirectorHistoryPage } from "./api.ts";
+import type { DirectorHistoryPage, MessageOrigin } from "./api.ts";
 import {
   DirectorHistoryIntegrityError,
   DirectorMessageIndex,
@@ -28,6 +28,8 @@ export function recordDirectorPageCursor(seen: Set<string | null>, page: Directo
 export class DirectorHistory implements DirectorHistorySnapshot {
   readonly messages: DirectorHistorySnapshot["messages"];
   readonly hasNextPage: boolean;
+  readonly #origins = new Map<string, MessageOrigin>();
+  readonly conversationRevision: number | undefined;
   readonly #index: DirectorMessageIndex;
 
   constructor(
@@ -36,6 +38,7 @@ export class DirectorHistory implements DirectorHistorySnapshot {
     historyUnknown = false
   ) {
     if (pages.length !== pageParams.length) throw new DirectorHistoryIntegrityError("invalid_page_chain");
+    this.conversationRevision = pages[0]?.conversationRevision;
     const seenCursors = new Set<string | null>();
     let nextCursor: string | null = null;
     for (const [index, page] of pages.entries()) {
@@ -46,6 +49,7 @@ export class DirectorHistory implements DirectorHistorySnapshot {
       ) {
         throw new DirectorHistoryIntegrityError("invalid_page_chain");
       }
+      for (const origin of page.origins ?? []) this.#origins.set(origin.id, origin);
       recordDirectorPageCursor(seenCursors, page);
       nextCursor = page.next_cursor;
     }
@@ -66,6 +70,10 @@ export class DirectorHistory implements DirectorHistorySnapshot {
       });
     }
     Object.freeze(this);
+  }
+
+  origin(id: string): MessageOrigin | undefined {
+    return this.#origins.get(id);
   }
 
   messageById(id: string): ReturnType<DirectorMessageIndex["messageById"]> {

@@ -20,9 +20,16 @@ import type { CliService } from "@narrative-maestro/core";
 import type { AppConfig } from "../config/env.ts";
 import { AppError } from "../lib/app-error.ts";
 import { requireCommandContext } from "../lib/idempotency.ts";
-import { ok, okList, replayResponse } from "../lib/response.ts";
+import { okPage, ok, okList, replayResponse } from "../lib/response.ts";
 import { parsePageQuery, toPageMeta } from "../lib/route-helpers.ts";
-import { grantResource, catalogResource, turnReceipt, contributionReceipt } from "../lib/wire/cli-mapper.ts";
+import {
+  webHistory,
+  listedGrant,
+  grantResource,
+  catalogResource,
+  turnReceipt,
+  contributionReceipt
+} from "../lib/wire/cli-mapper.ts";
 import type { AppEnv } from "../types.ts";
 import { parseJsonBody } from "../lib/parse.ts";
 
@@ -114,6 +121,19 @@ export function createCatalogGrantRoutes(service: CliService, config: AppConfig)
 
 export function createGrantRoutes(service: CliService, config: AppConfig): Hono<AppEnv> {
   const routes = new Hono<AppEnv>();
+  // 仅显式请求来源时使用问答分页。默认 GET 继续由既有的 Director 路由按原协议响应。
+  routes.get("/:projectId/director/messages", async (c, next) => {
+    if (c.req.query("include_source") === undefined) return next();
+    strictQuery(c, ["cursor", "limit", "include_source"]);
+    if (c.req.query("include_source") !== "true") throw new AppError("request.validation_failed");
+    const { query, cursor } = parsePageQuery(c);
+    const page = await service.history.author(
+      c.get("tenantContext"),
+      resourceId(c.req.param("projectId")),
+      query
+    );
+    return okPage(c, webHistory(page), toPageMeta(page.nextCursor, query.limit, cursor));
+  });
   routes.get("/:projectId/cli-contributions", async (c) => {
     strictQuery(c, ["cursor", "limit", "chapter_id", "operation_id"]);
     const projectId = resourceId(c.req.param("projectId"));
@@ -161,6 +181,7 @@ export function createGrantRoutes(service: CliService, config: AppConfig): Hono<
         materials: body.materials,
         allow: body.allow,
         ...(body.director_chat && { directorChat: true }),
+        ...(body.history_message_ids?.length && { historyMessageIds: [...body.history_message_ids].sort() }),
         chapterId: body.chapter_id ?? null
       },
       requireCommandContext(c, "cli.grant.create")
@@ -173,7 +194,7 @@ export function createGrantRoutes(service: CliService, config: AppConfig): Hono<
     const projectId = resourceId(c.req.param("projectId"));
     const { query, cursor } = parsePageQuery(c);
     const page = await service.list(c.get("tenantContext"), projectId, query);
-    return okList(c, page.items.map(grantResource), toPageMeta(page.nextCursor, query.limit, cursor));
+    return okList(c, page.items.map(listedGrant), toPageMeta(page.nextCursor, query.limit, cursor));
   });
   routes.post("/:projectId/cli-grants/:grantId/director/turns", (c) =>
     askDirector(c, service, {

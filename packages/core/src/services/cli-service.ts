@@ -17,6 +17,7 @@ import type {
 import { ContentSafetyDomainError, DomainError } from "../errors.ts";
 import type {
   CliGrantInput,
+  CliListedGrantRecord,
   CliTurnReceiptRecord,
   CliCatalogRecord,
   CliGrantRecord,
@@ -42,12 +43,14 @@ import { createCatalogService, type CliCatalogService } from "./cli-catalog.ts";
 
 import { cliMain, createCliDirectorService, type CliDirectorService } from "./cli-director.ts";
 import type { DirectorMainTurnLeaseService } from "./director-main-turn-lease.ts";
+import { createCliHistoryService, type CliHistoryService } from "./cli-history.ts";
 export type CliStatusRecord = CliAccessRecord & {
   readonly conversationRevision?: number;
   readonly pendingTurnId?: string | null;
 };
 export interface CliService {
   readonly director: CliDirectorService;
+  readonly history: CliHistoryService;
   readonly catalog: CliCatalogService;
   create(
     ctx: TenantContext,
@@ -55,7 +58,7 @@ export interface CliService {
     grant: CliGrantInput,
     opts: CommandContext
   ): Promise<IdempotentOutcome<CliGrantRecord>>;
-  list(ctx: TenantContext, projectId: string, query: PageQuery): Promise<Page<CliGrantRecord>>;
+  list(ctx: TenantContext, projectId: string, query: PageQuery): Promise<Page<CliListedGrantRecord>>;
   revoke(
     ctx: TenantContext,
     projectId: string,
@@ -106,6 +109,7 @@ export function createCliService(deps: CliServiceDeps): CliService {
   return {
     catalog: createCatalogService(deps),
     director: createCliDirectorService(deps),
+    history: createCliHistoryService(deps),
     async create(ctx, sessionDigest, input, opts) {
       const grant = structuredClone(input);
       return deps.withIdempotentUnitOfWork<CliGrantRecord>(
@@ -121,6 +125,7 @@ export function createCliService(deps: CliServiceDeps): CliService {
         async (tx) => {
           await checkProject(tx, grant.projectId);
           const { target } = await lockCliBasis(tx, grant);
+          await tx.cli.history.checkSelection(grant.projectId, grant.historyMessageIds ?? []);
           const id = createUuidV7();
           await tx.cli.insert({ ...grant, id, sessionDigest, basisId: createUuidV7(), target });
           const created = await readGrant(tx, grant.projectId, id);
@@ -132,7 +137,15 @@ export function createCliService(deps: CliServiceDeps): CliService {
     list(ctx, projectId, query) {
       return deps.withTenantTransaction(ctx, async (tx) => {
         await checkProject(tx, projectId);
-        return tx.cli.list(projectId, query);
+        const page = await tx.cli.list(projectId, query);
+        const turns = await tx.cli.director.latest(
+          page.items.filter((g) => g.directorChat && g.state === "active").map((g) => g.id)
+        );
+        const items = page.items.map((g) => {
+          const pendingTurn = turns.get(g.id);
+          return pendingTurn ? { ...g, pendingTurn } : g;
+        });
+        return { ...page, items };
       });
     },
     revoke(ctx, projectId, id, opts) {

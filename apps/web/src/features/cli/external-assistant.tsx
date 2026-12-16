@@ -14,7 +14,7 @@ import { CliLauncher } from "./launcher.tsx";
 import { createGrant, grantPage, revokeGrant, type CliMutation } from "./api.ts";
 import { GrantEditor } from "./grant-editor.tsx";
 import { Suggestions } from "./suggestions.tsx";
-import { cliMutation, type CliLifetime } from "./lifetime.ts";
+import { cliMutation, grantChangeEvent, type CliLifetime } from "./lifetime.ts";
 import { loadMenu, materialKey, materialLabel, scopeText, type SelectionMenu } from "./materials.ts";
 import styles from "./assistant.module.css";
 
@@ -119,6 +119,7 @@ function ProjectDialog({ project, owner, close }: DialogProps): React.ReactEleme
         await refresh(null, owner.signal);
       }
       pending.current = null;
+      if (!owner.signal.aborted) window.dispatchEvent(new Event(grantChangeEvent(id)));
     } catch (reason) {
       if (!owner.signal.aborted) {
         const info = presentApiError(reason);
@@ -176,6 +177,8 @@ function ProjectDialog({ project, owner, close }: DialogProps): React.ReactEleme
           />
         ) : editing ? (
           <GrantEditor
+            projectId={id}
+            owner={owner}
             canChat={project.status === "INSPIRATION" || project.status === "OUTLINE"}
             menu={menu}
             busy={busy}
@@ -225,6 +228,15 @@ function ProjectDialog({ project, owner, close }: DialogProps): React.ReactEleme
                 <article className={styles["grant"]} key={grant.grant_id}>
                   <h3>
                     {stateNames[grant.state]} · {when(grant.created_at)}
+                    {grant.director_chat &&
+                    items.some(
+                      (g) =>
+                        g.director_chat &&
+                        g.grant_id !== grant.grant_id &&
+                        g.created_at.slice(0, 19) === grant.created_at.slice(0, 19)
+                    )
+                      ? " · " + grant.grant_id.slice(-6)
+                      : ""}
                   </h3>
                   <p>
                     {target?.label ?? (grant.chapter_id ? "已指定原章" : "不指定章节")} ·{" "}
@@ -232,6 +244,9 @@ function ProjectDialog({ project, owner, close }: DialogProps): React.ReactEleme
                       ? "Director 对话" + (grant.allow.length ? "、" + scopeText(grant) : "")
                       : scopeText(grant)}
                   </p>
+                  {grant.history_message_ids?.length ? (
+                    <p>已共享 {grant.history_message_ids.length / 2} 组旧对话</p>
+                  ) : null}
                   {grant.materials.length ? (
                     <ul>
                       {grant.materials.map((m) => (
@@ -239,7 +254,7 @@ function ProjectDialog({ project, owner, close }: DialogProps): React.ReactEleme
                       ))}
                     </ul>
                   ) : (
-                    <p>未交出原文</p>
+                    <p>{grant.history_message_ids?.length ? "未另选原稿" : "未交出原文"}</p>
                   )}
                   <p>授权到期时间 · {when(grant.expires_at)}</p>
                   {grant.state === "active" ? (

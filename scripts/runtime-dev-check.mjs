@@ -117,7 +117,7 @@ try {
   await writeFile(join(output, "public/nm-runtime-owner.txt"), ownerMarker);
   if (stopping) throw new Error("运行时检查已中止");
   const profile = process.argv[2] ?? "smoke";
-  const cli = ["cli-pair", "cli-results", "cli-catalog"].includes(profile);
+  const cli = ["cli-pair", "cli-results", "cli-catalog", "cli-history"].includes(profile);
   const browser = profile === "chapters" || profile === "m1" || cli;
   const switches = { LOCAL_CLI_ENABLED: cli ? "true" : "false" };
   // 只有受管浏览器检查需要登录。每轮生成独立作者，凭据只传给 API 和检查进程。

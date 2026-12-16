@@ -8,6 +8,8 @@ import { request } from "node:http";
 import { z } from "zod";
 import {
   CliAccessSchema,
+  CliHistorySchema,
+  type CliHistory,
   CliChatReceiptSchema,
   CliReplyReceiptSchema,
   CliReceiptSchema,
@@ -114,6 +116,33 @@ const bookPage = z.strictObject({
   page: z.strictObject({ cursor, next_cursor: cursor, limit: z.int().min(1).max(50), has_more: z.boolean() }),
   meta
 });
+const historyPage = z.strictObject({
+  data: CliHistorySchema,
+  page: bookPage.shape.page.extend({ limit: z.int().min(1).max(100) }),
+  meta
+});
+export type HistoryPage = CliHistory & { next_cursor: string | null };
+export async function history(
+  connection: CliConnection,
+  query: Extract<Command, { op: "director.history" }>
+): Promise<HistoryPage | FailureResult> {
+  const parameters = new URLSearchParams();
+  if (query.limit !== undefined) parameters.set("limit", String(query.limit));
+  if (query.cursor) parameters.set("cursor", query.cursor);
+  const result = await requestBody(connection, `director/history?${parameters.toString()}`, historyPage);
+  if ("error_code" in result) return result;
+  const { data, page } = result;
+  const count = data.messages.length / 2;
+  if (
+    page.cursor !== (query.cursor ?? null) ||
+    page.limit !== Math.min(100, query.limit ?? 20) ||
+    count > page.limit ||
+    page.has_more !== (page.next_cursor !== null) ||
+    (page.has_more && (page.next_cursor === page.cursor || count !== page.limit))
+  )
+    throw new Error("历史分页不匹配");
+  return { ...data, next_cursor: page.next_cursor };
+}
 export interface ProjectPage {
   items: CliProject[];
   next_cursor: string | null;
@@ -147,6 +176,7 @@ export async function project(connection: CliConnection, id: string): Promise<Cl
   return result;
 }
 type Path =
+  | `director/history?${string}`
   | "director/turns"
   | `director/turns/${string}/reply`
   | "status"
@@ -214,10 +244,14 @@ async function requestBody<T>(
           return;
         }
         const limit =
-          ((path === "context" || path.startsWith("projects?")) && res.statusCode === 200) ||
-          res.statusCode === 422
-            ? 4 * 1024 * 1024
-            : 32768;
+          path.startsWith("director/history?") && res.statusCode === 200
+            ? 8 * 1024 * 1024
+            : path === "status" && res.statusCode === 200
+              ? 65536
+              : ((path === "context" || path.startsWith("projects?")) && res.statusCode === 200) ||
+                  res.statusCode === 422
+                ? 4 * 1024 * 1024
+                : 32768;
         res.on("data", (chunk: Buffer) => {
           size += chunk.length;
           if (size > limit) {

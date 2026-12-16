@@ -4,7 +4,7 @@
  * 文件摘要：以原授权和主会话版本为边界保存外部问题，只允许同一轮登记一次回答。
  */
 
-import { and, eq, isNull, or, sql } from "drizzle-orm";
+import { desc, inArray, and, eq, isNull, or, sql } from "drizzle-orm";
 import { createUuidV7 } from "@narrative-maestro/shared";
 import { cliDirectorTurns as turns, cliGrants } from "../../db/schema.ts";
 import type { DbTransaction } from "../../db/transaction.ts";
@@ -68,6 +68,19 @@ function replyReceipt(row: Row): CliAnswerRecord {
 }
 export class PgCliDirectorRepository implements CliDirectorRepository {
   constructor(private readonly tx: DbTransaction) {}
+  async latest(grantIds: readonly string[]) {
+    const pending = new Map<string, CliQuestionRecord>();
+    if (!grantIds.length) return pending;
+    const rows = await this.tx
+      .selectDistinctOn([turns.grantId])
+      .from(turns)
+      .where(
+        and(eq(turns.tenantId, tenantId), eq(turns.userId, userId), inArray(turns.grantId, [...grantIds]))
+      )
+      .orderBy(turns.grantId, desc(turns.expectedRevision));
+    for (const row of rows) if (row.replyOperationId === null) pending.set(row.grantId, chatReceipt(row));
+    return pending;
+  }
   async pending(g: CliGrantRecord, revision: number) {
     const [row] = await this.tx
       .select()

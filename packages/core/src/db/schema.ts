@@ -513,6 +513,7 @@ export const cliGrants = pgTable("cli_grants", {
   target: jsonb("target"),
   allowed: text("allowed").array().notNull(),
   directorChat: boolean("director_chat").notNull().default(false),
+  historyMessageIds: uuid("history_message_ids").array().notNull().default([]),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
   expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
   revokedAt: timestamp("revoked_at", { withTimezone: true })

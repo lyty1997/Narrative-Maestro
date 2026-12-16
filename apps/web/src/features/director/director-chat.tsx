@@ -16,6 +16,7 @@ import type { IdempotencyKey } from "../../api/idempotency.ts";
 import { qk } from "../../api/query-keys.ts";
 import { isRetiredSessionQueryClient } from "../../api/session-query-client.ts";
 import { useLocalQueryValue } from "../../api/use-local-query-value.ts";
+import { DirectorDestination } from "../cli/director-destination.tsx";
 import { useWorkspaceProject } from "../workspace/project-context.tsx";
 import {
   canContinueDirectorTurn,
@@ -143,6 +144,7 @@ function ErrorDetails({ error }: Readonly<{ error: unknown }>): React.ReactEleme
 }
 
 export interface DirectorChatViewProps {
+  readonly localCli?: boolean;
   readonly projectId: string;
   readonly projectStatus: unknown;
   readonly history: DirectorHistoryQuery;
@@ -154,6 +156,7 @@ export interface DirectorChatViewProps {
 }
 
 export function DirectorChatView({
+  localCli = false,
   projectId,
   projectStatus,
   history,
@@ -289,6 +292,61 @@ export function DirectorChatView({
   const firstId = messages[0]?.id ?? optimistic[0]?.turn.view.user?.id;
   const lastId = optimistic.at(-1)?.turn.view.user?.id ?? messages.at(-1)?.id;
 
+  const canUseCli = localCli && (projectStatus === "INSPIRATION" || projectStatus === "OUTLINE");
+  const composer = (
+    <form
+      className={styles["composer"]}
+      onSubmit={(event) => {
+        event.preventDefault();
+        send(false);
+      }}
+    >
+      <label htmlFor={inputId}>你的想法</label>
+      <textarea
+        id={inputId}
+        aria-describedby={helpId}
+        aria-invalid={inputError ? "true" : undefined}
+        maxLength={4000}
+        placeholder="写下你的故事灵感……"
+        rows={3}
+        value={draft}
+        onChange={(event) => {
+          const value = event.currentTarget.value;
+          updateDraft((current) => ({ ...(current ?? EMPTY_DRAFT), value }));
+          setInputError(null);
+        }}
+      />
+      <div className={styles["composerFooter"]}>
+        <span id={helpId}>{inputError ?? "保留草稿，直到本轮发送得到服务端确认。"}</span>
+        <div className={styles["composerActions"]}>
+          {draft ? (
+            <button
+              type="button"
+              onClick={() => {
+                updateDraft(() => EMPTY_DRAFT);
+              }}
+            >
+              清空草稿
+            </button>
+          ) : null}
+          {explicitChoice ? (
+            <button
+              disabled={!explicitSend}
+              type="button"
+              onClick={() => {
+                send(true);
+              }}
+            >
+              作为新一轮发送
+            </button>
+          ) : null}
+          <button className={styles["send"]} disabled={!ordinarySend} type="submit">
+            发送消息 <span aria-hidden="true">↑</span>
+          </button>
+        </div>
+      </div>
+    </form>
+  );
   return (
     <section className={styles["chat"]} aria-labelledby={titleId}>
       <header className={styles["header"]}>
@@ -387,7 +445,22 @@ export function DirectorChatView({
               key={message.id}
             >
               <div className={styles["messageMeta"]}>
-                <strong>{message.role === "user" ? "你" : "Director"}</strong>
+                <strong>
+                  {message.role === "user"
+                    ? "你"
+                    : !localCli
+                      ? "Director"
+                      : projection?.origin(message.id)?.source === "external_cli"
+                        ? "外部助手 · Director"
+                        : projection?.origin(message.id)?.source === "platform"
+                          ? "站内 Director"
+                          : "Director"}
+                </strong>
+                {localCli &&
+                message.role === "director" &&
+                projection?.origin(message.id)?.executor === "codex_subagent" ? (
+                  <span>助手申报由专职子代理回答</span>
+                ) : null}
                 {message.role === "user" && !pairedUserIds.has(message.id) ? (
                   <span>已送达 · 回复尚未确认</span>
                 ) : null}
@@ -485,7 +558,9 @@ export function DirectorChatView({
 
       {projectStatus !== "INSPIRATION" ? (
         <p className={styles["readOnly"]} role="status">
-          当前项目阶段不支持发送 Director 消息。
+          {canUseCli
+            ? "在大纲阶段，请选择已授权的外部助手继续提问。"
+            : "当前项目阶段不支持发送 Director 消息。"}
         </p>
       ) : null}
       {explicitChoice ? (
@@ -500,71 +575,30 @@ export function DirectorChatView({
           <ErrorDetails error={commandError} />
         </div>
       ) : null}
-      <form
-        className={styles["composer"]}
-        onSubmit={(event) => {
-          event.preventDefault();
-          send(false);
-        }}
-      >
-        <label htmlFor={inputId}>你的想法</label>
-        <textarea
-          id={inputId}
-          aria-describedby={helpId}
-          aria-invalid={inputError ? "true" : undefined}
-          maxLength={4000}
-          placeholder="写下你的故事灵感……"
-          rows={3}
-          value={draft}
-          onChange={(event) => {
-            const value = event.currentTarget.value;
-            updateDraft((current) => ({ ...(current ?? EMPTY_DRAFT), value }));
-            setInputError(null);
-          }}
-        />
-        <div className={styles["composerFooter"]}>
-          <span id={helpId}>{inputError ?? "保留草稿，直到本轮发送得到服务端确认。"}</span>
-          <div className={styles["composerActions"]}>
-            {draft ? (
-              <button
-                type="button"
-                onClick={() => {
-                  updateDraft(() => EMPTY_DRAFT);
-                }}
-              >
-                清空草稿
-              </button>
-            ) : null}
-            {explicitChoice ? (
-              <button
-                disabled={!explicitSend}
-                type="button"
-                onClick={() => {
-                  send(true);
-                }}
-              >
-                作为新一轮发送
-              </button>
-            ) : null}
-            <button className={styles["send"]} disabled={!ordinarySend} type="submit">
-              发送消息 <span aria-hidden="true">↑</span>
-            </button>
-          </div>
-        </div>
-      </form>
+      {canUseCli ? (
+        <DirectorDestination projectId={projectId} history={history}>
+          {composer}
+        </DirectorDestination>
+      ) : (
+        composer
+      )}
     </section>
   );
 }
 
-export function InspirationChat({ stageSlot }: Pick<DirectorChatViewProps, "stageSlot">): React.ReactElement {
+export function InspirationChat({
+  localCli = false,
+  stageSlot
+}: Pick<DirectorChatViewProps, "stageSlot" | "localCli">): React.ReactElement {
   const project = useWorkspaceProject();
   const { controller, snapshot } = useProjectTurn(project.id);
-  const history = useDirectorHistory(project.id, snapshot);
+  const history = useDirectorHistory(project.id, snapshot, localCli);
   const draftControl = useSessionDirectorDraft(project.id);
   return (
     <DirectorChatView
       key={project.id}
       projectId={project.id}
+      localCli={localCli}
       projectStatus={project.status}
       history={history}
       controller={controller}

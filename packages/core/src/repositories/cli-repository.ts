@@ -5,6 +5,7 @@
  */
 
 import type { CliGrantState, CliKind, CliMaterial } from "@narrative-maestro/shared";
+import type { ConversationMessageRecord } from "../domain/records.ts";
 import type { TenantContext, PageQuery, Page } from "../context.ts";
 
 export interface CliTarget {
@@ -17,6 +18,7 @@ export interface CliGrantInput {
   readonly projectId: string;
   readonly chapterId: string | null;
   readonly directorChat?: true;
+  readonly historyMessageIds?: readonly string[];
   readonly pairCode: string;
   readonly question: string;
   readonly materials: readonly CliMaterial[];
@@ -132,7 +134,28 @@ export interface CliAnswerRecord extends TurnBase {
   readonly executor: CliReplyInput["executor"];
 }
 export type CliTurnReceiptRecord = CliQuestionRecord | CliAnswerRecord;
+export interface CliListedGrantRecord extends CliGrantRecord {
+  readonly pendingTurn?: CliQuestionRecord;
+}
+export interface SourcedMessage {
+  readonly message: ConversationMessageRecord;
+  readonly executor: CliReplyInput["executor"] | null;
+}
+export interface CliHistoryPage extends Page<SourcedMessage> {
+  readonly revision: number;
+  readonly pending: CliQuestionRecord | null;
+}
+export interface CliHistoryRepository {
+  checkSelection(projectId: string, ids: readonly string[]): Promise<void>;
+  messages(
+    projectId: string,
+    conversationId: string,
+    query: PageQuery,
+    grant: CliGrantRecord | null
+  ): Promise<Page<SourcedMessage>>;
+}
 export interface CliDirectorRepository {
+  latest(grantIds: readonly string[]): Promise<ReadonlyMap<string, CliQuestionRecord>>;
   pending(grant: CliGrantRecord, revision: number): Promise<CliQuestionRecord | null>;
   question(grant: CliGrantRecord, turnId: string): Promise<CliQuestionRecord | null>;
   receipt(grant: CliGrantRecord, operationId: string): Promise<CliTurnReceiptRecord | null>;
@@ -151,6 +174,7 @@ export interface CliDirectorRepository {
 }
 export interface CliRepository {
   readonly director: CliDirectorRepository;
+  readonly history: CliHistoryRepository;
   findByCode(pairCode: string): Promise<Pick<CliGrantRecord, "id" | "projectId"> | null>;
   readonly catalog: CliCatalogRepository;
   insert(grant: CliGrantInsert): Promise<void>;

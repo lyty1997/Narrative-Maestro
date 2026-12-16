@@ -13,6 +13,7 @@
 export * from "./api/common.ts";
 export * from "./cli.ts";
 export * from "./api/cli.ts";
+export * from "./api/cli-history.ts";
 export * from "./idempotency.ts";
 export * from "./api/postgres.ts";
 export * from "./api/errors.ts";

@@ -16,8 +16,14 @@ import {
   CliContributionRequestSchema,
   CliOperationIdSchema
 } from "@narrative-maestro/shared";
-import { turnReceipt, grantResource, cliProject, contributionReceipt } from "../lib/wire/cli-mapper.ts";
-import { ok, okList, replayResponse } from "../lib/response.ts";
+import {
+  cliHistory,
+  turnReceipt,
+  grantResource,
+  cliProject,
+  contributionReceipt
+} from "../lib/wire/cli-mapper.ts";
+import { okPage, ok, okList, replayResponse } from "../lib/response.ts";
 import { parsePageQuery, toPageMeta } from "../lib/route-helpers.ts";
 import { cliOperationId, askDirector, strictQuery, resourceId } from "./cli-grants.ts";
 import { dynamicJsonBodyLimit } from "../middleware/json-body-limit.ts";
@@ -114,6 +120,13 @@ export function createCliRoutes(service: CliService): Hono<AppEnv> {
     const code = digest(c.req.header("Authorization"));
     strictQuery(c);
     return ok(c, cliProject(await service.catalog.show(code, resourceId(c.req.param("id")))));
+  });
+  routes.get("/director/history", async (c) => {
+    const code = digest(c.req.header("Authorization"));
+    strictQuery(c, ["cursor", "limit"]);
+    const { query, cursor } = parsePageQuery(c);
+    const page = await service.history.read(code, query);
+    return okPage(c, cliHistory(page), toPageMeta(page.nextCursor, query.limit, cursor));
   });
   routes.get("/context", async (c) => {
     const pairCode = digest(c.req.header("Authorization"));

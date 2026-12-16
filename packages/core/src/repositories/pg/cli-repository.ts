@@ -29,6 +29,7 @@ import type {
   CliReceiptRecord
 } from "../cli-repository.ts";
 import { decodeAndParseCursor, encodeCursor, toPage, PostgresTimestamptzCursorSchema } from "./cursor.ts";
+import { PgCliHistoryRepository } from "./cli-history.ts";
 import { PgCliDirectorRepository } from "./cli-director.ts";
 import { isInsufficientPrivilege, isUniqueViolation } from "./errors.ts";
 
@@ -101,6 +102,7 @@ function mapGrant(row: { record: typeof grants.$inferSelect; title: string; stat
     title: row.title,
     question: g.question,
     ...(g.directorChat && { directorChat: true }),
+    ...(g.historyMessageIds.length > 0 && { historyMessageIds: g.historyMessageIds }),
     materials: CliMaterialsSchema.parse(g.materials),
     allow: CliAllowSchema.parse(g.allowed),
     target: Target.nullable().parse(g.target),
@@ -112,9 +114,11 @@ function mapGrant(row: { record: typeof grants.$inferSelect; title: string; stat
 export class PgCliRepository implements CliRepository {
   readonly catalog: PgCliCatalogRepository;
   readonly director: PgCliDirectorRepository;
+  readonly history: PgCliHistoryRepository;
   constructor(private readonly tx: DbTransaction) {
     this.catalog = new PgCliCatalogRepository(tx);
     this.director = new PgCliDirectorRepository(tx);
+    this.history = new PgCliHistoryRepository(tx);
   }
   private query() {
     return this.tx
@@ -147,6 +151,7 @@ export class PgCliRepository implements CliRepository {
         basisId: input.basisId,
         question: input.question,
         directorChat: input.directorChat ?? false,
+        historyMessageIds: [...(input.historyMessageIds ?? [])],
         materials: input.materials,
         target: input.target,
         allowed: [...input.allow]

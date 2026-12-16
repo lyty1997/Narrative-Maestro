@@ -1,0 +1,165 @@
+"use client";
+
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：只有作者主动展开才读取旧主会话，授权前逐对预览并保留完整的提问与回答。
+ */
+
+import * as React from "react";
+import { createQueryOperationContextOwner } from "../../api/query-options.ts";
+import { fetchSourcedDirectorPage } from "../director/api.ts";
+import type { CliLifetime } from "./lifetime.ts";
+import styles from "./assistant.module.css";
+
+export interface SharedPair {
+  readonly questionId: string;
+  readonly answerId: string;
+  readonly question: string;
+  readonly answer: string;
+  readonly source: "platform" | "external_cli";
+}
+
+function PairText({ pair }: { pair: SharedPair }): React.ReactElement {
+  return (
+    <div className={styles["excerpt"]}>
+      <strong>你</strong>
+      <div>{pair.question}</div>
+      <strong>{pair.source === "platform" ? "站内 Director" : "外部助手 · Director"}</strong>
+      <div>{pair.answer}</div>
+    </div>
+  );
+}
+export function SharedHistory({ selected }: { selected: SharedPair[] }): React.ReactElement | null {
+  if (!selected.length) return null;
+  return (
+    <>
+      <h3>共享以下 {selected.length} 组完整问答</h3>
+      {selected.map((pair) => (
+        <PairText key={pair.questionId} pair={pair} />
+      ))}
+    </>
+  );
+}
+
+interface PickerProps {
+  projectId: string;
+  owner: CliLifetime;
+  selected: SharedPair[];
+  change: (selection: SharedPair[]) => void;
+}
+
+export function HistoryPicker({ projectId, owner, selected, change }: PickerProps): React.ReactElement {
+  const [opened, open] = React.useState(false);
+  const [pairs, setPairs] = React.useState<SharedPair[]>([]);
+  const [next, setNext] = React.useState<string | null>(null);
+  const [busy, setBusy] = React.useState(false);
+  const [failed, setFailed] = React.useState(false);
+  const reading = React.useRef<AbortController | null>(null);
+  React.useEffect(
+    () => () => {
+      reading.current?.abort();
+    },
+    []
+  );
+  async function load(): Promise<void> {
+    reading.current?.abort();
+    const controller = new AbortController();
+    reading.current = controller;
+    const signal = AbortSignal.any([owner.signal, controller.signal]);
+    setBusy(true);
+    setFailed(false);
+    try {
+      owner.check();
+      const page = await fetchSourcedDirectorPage(
+        { project_id: projectId, limit: 5, ...(next !== null && { cursor: next }) },
+        createQueryOperationContextOwner()(AbortSignal.any([signal, AbortSignal.timeout(20000)])),
+        owner.check
+      );
+      if (signal.aborted) return;
+      const complete: SharedPair[] = [];
+      for (const [index, answer] of page.messages.entries()) {
+        if (answer.role !== "director") continue;
+        const question = page.messages[index + 1];
+        if (question?.id !== answer.reply_to_message_id) throw new Error("对话不完整");
+        complete.push({
+          questionId: question.id,
+          answerId: answer.id,
+          question: question.content,
+          answer: answer.content,
+          source: answer.source
+        });
+      }
+      setPairs((previous) => [...previous, ...complete]);
+      setNext(page.next_cursor);
+    } catch {
+      if (!signal.aborted) setFailed(true);
+    } finally {
+      if (!signal.aborted) setBusy(false);
+    }
+  }
+  const visible = [
+    ...selected.filter((p) => !pairs.some((item) => item.questionId === p.questionId)),
+    ...pairs
+  ];
+  return (
+    <fieldset>
+      <legend>共享这些对话 · 已选 {selected.length} 组</legend>
+      <p>默认不分享旧对话。问答里可能引用原稿，请先逐组核对。只允许看旧对话也可以。</p>
+      <button
+        type="button"
+        aria-expanded={opened}
+        onClick={() => {
+          if (!opened && !pairs.length && !next && !busy) void load();
+          open(!opened);
+        }}
+      >
+        {opened ? "收起旧对话" : "预览旧对话"}
+      </button>
+      {opened ? (
+        <div className={styles["stack"]}>
+          {visible.map((pair) => {
+            const checked = selected.some((item) => item.questionId === pair.questionId);
+            return (
+              <div key={pair.questionId}>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={(e) => {
+                      change(
+                        e.target.checked
+                          ? [...selected, pair]
+                          : selected.filter((item) => item.questionId !== pair.questionId)
+                      );
+                    }}
+                  />
+                  共享这组问答
+                </label>
+                <PairText pair={pair} />
+              </div>
+            );
+          })}
+          {busy ? (
+            <p role="status">正在读取对话…</p>
+          ) : failed ? (
+            <p role="alert">暂时读不到这页对话。</p>
+          ) : !visible.length ? (
+            <p>这页还没有完整的问答。</p>
+          ) : null}
+          {next || failed ? (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                void load();
+              }}
+            >
+              {failed ? "重试读取" : "更早的问答"}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+    </fieldset>
+  );
+}

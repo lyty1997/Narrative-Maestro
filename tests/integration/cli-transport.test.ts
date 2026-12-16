@@ -50,6 +50,10 @@ afterEach(async () => {
   }
 });
 const cliService: NonNullable<AppDeps["cliService"]> = {
+  history: {
+    read: () => Promise.reject(new Error("意外读取助手历史")),
+    author: () => Promise.reject(new Error("意外读取作者历史"))
+  },
   director: {
     chat: () => Promise.reject(new Error("意外提问")),
     reply: () => Promise.reject(new Error("意外交回答案"))
@@ -140,6 +144,80 @@ async function cli(
 }
 
 describe("#410 本机协作", () => {
+  it("#514 中文历史仅在明确请求后翻页，来源逐条区分，破损的回指和未授权字段拒显", async () => {
+    const requests: string[] = [];
+    let fault = "";
+    const base = await start(
+      createServer((req, res) => {
+        const url = new URL(req.url ?? "/", "http://127.0.0.1");
+        requests.push(url.search);
+        const older = url.searchParams.get("cursor");
+        const messages = [];
+        const offset = older ? 0 : 2;
+        for (let i = offset; i < (older ? offset + 2 : 42); i += 2) {
+          const shared =
+            i === 0 ? { source: "platform", executor: null } : { source: "external_cli", executor: "codex" };
+          const id = createUuidV7();
+          messages.push({
+            ...shared,
+            sequence: i + 1,
+            id,
+            role: "user",
+            reply_to_message_id: null,
+            content: fault ? "伪造的私信" : "开门\u001b[2J？"
+          });
+          messages.push({
+            ...shared,
+            sequence: i + 2,
+            id: createUuidV7(),
+            role: "director",
+            reply_to_message_id: fault === "reply" ? createUuidV7() : id,
+            content: "等一等。"
+          });
+        }
+        const page = { cursor: older, next_cursor: older ? null : "next", limit: 20, has_more: !older };
+        const meta = { request_id: createUuidV7(), trace_id: createUuidV7() };
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            meta,
+            page,
+            data: {
+              conversation_revision: 42,
+              messages,
+              pending_turn: {
+                turn_id: createUuidV7(),
+                basis_id: createUuidV7(),
+                client_message_id: createUuidV7(),
+                content: "门闩在哪里？",
+                expected_revision: 42
+              },
+              ...(fault === "extra" ? { prompt: "原始内部指令" } : {})
+            }
+          })
+        );
+      })
+    );
+    const r = await cli(
+      base,
+      "director history earlier\ndirector history\ndirector history earlier\ndirector history earlier\nexit\n",
+      {},
+      false
+    );
+    expect(r.code).toBe(0);
+    expect(r.err).toBe("");
+    expect(requests).toEqual(["", "?cursor=next"]);
+    expect(r.out.match(/外部助手 · Director/gu)).toHaveLength(20);
+    expect(r.out.match(/站内 Director/gu)).toHaveLength(1);
+    expect(r.out).toContain("开门\\u001b[2J？");
+    expect(r.out).toContain("门闩在哪里？");
+    expect(r.out).not.toMatch(/\u001b|turn_id|prompt|client_message_id|pending_turn/u);
+    for (fault of ["extra", "reply"]) {
+      const broken = await cli(base, "director history\nexit\n", {}, false);
+      expect(broken.code).toBe(1);
+      expect(broken.out + broken.err).not.toMatch(/伪造的私信|原始内部指令|门闩/u);
+    }
+  }, 30000);
   it("#513 只允许对话的中文终端能连续接话，故障回执不回显也不自动重发", async () => {
     const project_id = createUuidV7(),
       grant_id = createUuidV7(),

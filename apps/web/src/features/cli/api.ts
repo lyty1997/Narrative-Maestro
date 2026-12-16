@@ -7,6 +7,10 @@
 import {
   CliGrantRequestSchema,
   CliGrantSchema,
+  CliListedGrantSchema,
+  CliDirectorChatSchema,
+  CliChatReceiptSchema,
+  type CliListedGrant,
   UuidSchema,
   type CliGrant,
   type CliGrantRequest
@@ -48,7 +52,7 @@ const list = defineEndpoint({
     if (cursor !== null) query.set("cursor", cursor);
     return grantPath(projectId) + "?" + query.toString();
   },
-  responseSchema: z.array(CliGrantSchema).max(limit),
+  responseSchema: z.array(CliListedGrantSchema).max(limit),
   policy: { csrf: "none", idempotency: "forbidden", response: "json" }
 });
 export interface CliMutation {
@@ -65,6 +69,8 @@ export async function createGrant(
   if (
     data.project_id !== projectId ||
     Boolean(data.director_chat) !== Boolean(snapshot.director_chat) ||
+    JSON.stringify([...(data.history_message_ids ?? [])].sort()) !==
+      JSON.stringify([...(snapshot.history_message_ids ?? [])].sort()) ||
     data.chapter_id !== (snapshot.chapter_id ?? null) ||
     JSON.stringify(data.materials) !== JSON.stringify(snapshot.materials) ||
     JSON.stringify(data.allow) !== JSON.stringify(snapshot.allow)
@@ -82,7 +88,7 @@ export async function grantPage(
   projectId: string,
   cursor: string | null,
   context: RequestContext
-): Promise<{ items: CliGrant[]; next: string | null }> {
+): Promise<{ items: CliListedGrant[]; next: string | null }> {
   const { data, page } = await requestJson(list, { input: { projectId, cursor }, context });
   const checked = validateCursorPageMeta(
     page,
@@ -91,4 +97,32 @@ export async function grantPage(
   );
   if (data.some((grant) => grant.project_id !== projectId)) throw new Error("授权列表与作品不符");
   return { items: data, next: checked.next_cursor };
+}
+
+const ask = defineEndpoint({
+  method: "POST",
+  requestSchema: z.strictObject({ projectId: UuidSchema, id: UuidSchema, body: CliDirectorChatSchema }),
+  path: ({ projectId, id }) => grantPath(projectId) + "/" + encodeURIComponent(id) + "/director/turns",
+  body: ({ body }) => body,
+  responseSchema: CliChatReceiptSchema,
+  policy: writePolicy
+});
+
+export async function askExternalDirector(
+  projectId: string,
+  id: string,
+  body: z.infer<typeof CliDirectorChatSchema>,
+  operation: CliMutation
+) {
+  const { data } = await requestJson(ask, { input: { projectId, id, body }, ...operation });
+  if (
+    data.project_id !== projectId ||
+    data.basis_id !== body.basis_id ||
+    data.content !== body.content ||
+    data.client_message_id !== body.client_message_id ||
+    data.conversation_revision !== body.expected_revision ||
+    data.operation + ":" + data.operation_id !== operation.context.idempotencyKey
+  )
+    throw new Error("待答问题与回执不符");
+  return data;
 }

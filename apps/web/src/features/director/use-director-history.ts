@@ -38,12 +38,10 @@ type HistoryKey = ReturnType<typeof qk.directorMessages>;
 const operationContext = createQueryOperationContextOwner();
 const cursorsByFetch = new WeakMap<AbortSignal, Set<string | null>>();
 
-async function fetchHistoryPage({
-  client,
-  queryKey,
-  pageParam,
-  signal
-}: QueryFunctionContext<HistoryKey, string | null>): Promise<DirectorHistoryPage> {
+async function fetchHistoryPage(
+  withSource: boolean,
+  { client, queryKey, pageParam, signal }: QueryFunctionContext<HistoryKey, string | null>
+): Promise<DirectorHistoryPage> {
   signal.throwIfAborted();
   // 同一次刷新按新首屏重建游标链；独立翻页则从已提交的 pageParams 接续。网络重试共用本次 signal。
   let seen = cursorsByFetch.get(signal);
@@ -57,7 +55,9 @@ async function fetchHistoryPage({
       limit: DIRECTOR_HISTORY_PAGE_SIZE,
       ...(pageParam === null ? {} : { cursor: pageParam })
     },
-    operationContext(signal)
+    operationContext(signal),
+    undefined,
+    withSource
   );
   recordDirectorPageCursor(seen, page);
   return page;
@@ -126,7 +126,7 @@ function disposeObserver(current: CommandOwner): void {
   observer?.destroy();
 }
 
-function createHistoryScope(client: QueryClient, canonicalProjectId: string) {
+function createHistoryScope(client: QueryClient, canonicalProjectId: string, withSource: boolean) {
   const queryKey = qk.directorMessages(canonicalProjectId);
   const cache = client.getQueryCache();
   const { queryHash } = client.defaultQueryOptions({ queryKey });
@@ -134,7 +134,8 @@ function createHistoryScope(client: QueryClient, canonicalProjectId: string) {
   const options = infiniteQueryOptions({
     queryKey,
     initialPageParam: null as string | null,
-    queryFn: fetchHistoryPage,
+    queryFn: (context: QueryFunctionContext<HistoryKey, string | null>) =>
+      fetchHistoryPage(withSource, context),
     getNextPageParam: (page) => page.next_cursor,
     select: projectHistory
   });
@@ -380,7 +381,8 @@ function createHistoryScope(client: QueryClient, canonicalProjectId: string) {
 
 export function useDirectorHistory(
   canonicalProjectId: string,
-  turnSnapshot?: DirectorTurnSnapshot
+  turnSnapshot?: DirectorTurnSnapshot,
+  withSource = false
 ): DirectorHistoryQuery {
   const client = useQueryClient();
   const [layoutGeneration, setLayoutGeneration] = useState(0);
@@ -392,8 +394,8 @@ export function useDirectorHistory(
     };
   }, [layoutGeneration]);
   const scope = useMemo(
-    () => createHistoryScope(client, canonicalProjectId),
-    [client, canonicalProjectId, layoutGeneration]
+    () => createHistoryScope(client, canonicalProjectId, withSource),
+    [client, canonicalProjectId, withSource, layoutGeneration]
   );
   const query = useInfiniteQuery(scope.options);
   const evidenceKey = useMemo(() => qk.directorMessageEvidence(canonicalProjectId), [canonicalProjectId]);

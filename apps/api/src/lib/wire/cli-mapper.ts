@@ -4,6 +4,19 @@
  * 文件摘要：白名单映射可披露的配对范围，不将问题、会话摘要、配对码或原文交给状态接口。
  */
 
+import { conversationMessageRecordToResource } from "./director-mapper.ts";
+import type {
+  CliHistoryPage,
+  CliListedGrantRecord,
+  CliQuestionRecord,
+  SourcedMessage
+} from "@narrative-maestro/core";
+import {
+  SourcedDirectorHistorySchema,
+  CliHistorySchema,
+  CliListedGrantSchema,
+  PendingQuestionSchema
+} from "@narrative-maestro/shared";
 import type {
   CliTurnReceiptRecord,
   CliGrantRecord,
@@ -57,6 +70,7 @@ export function grantResource(grant: CliGrantRecord): CliGrant {
     scope: "project",
     grant_id: grant.id,
     ...(grant.directorChat && { director_chat: true }),
+    ...(grant.historyMessageIds?.length && { history_message_ids: grant.historyMessageIds }),
     project_id: grant.projectId,
     title: grant.title,
     chapter_id: grant.chapterId,
@@ -97,4 +111,44 @@ export function turnReceipt(row: CliTurnReceiptRecord): CliTurnReceipt {
           assistant_sequence: row.expectedRevision + 2
         }
   );
+}
+
+function pending(row: CliQuestionRecord) {
+  return PendingQuestionSchema.parse({
+    turn_id: row.id,
+    client_message_id: row.clientMessageId,
+    basis_id: row.basisId,
+    expected_revision: row.expectedRevision,
+    content: row.content
+  });
+}
+export function listedGrant(row: CliListedGrantRecord) {
+  return CliListedGrantSchema.parse({
+    ...grantResource(row),
+    ...(row.pendingTurn && { pending_turn: pending(row.pendingTurn) })
+  });
+}
+function sourced({ message, executor }: SourcedMessage) {
+  return {
+    ...conversationMessageRecordToResource(message),
+    source: executor === null ? "platform" : "external_cli",
+    executor
+  };
+}
+export function webHistory(page: CliHistoryPage) {
+  return SourcedDirectorHistorySchema.parse({
+    conversation_revision: page.revision,
+    messages: page.items.map(sourced)
+  });
+}
+export function cliHistory(page: CliHistoryPage) {
+  const messages = page.items.map((row) => {
+    const { id, role, content, sequence, reply_to_message_id, source, executor } = sourced(row);
+    return { id, role, content, sequence, reply_to_message_id, source, executor };
+  });
+  return CliHistorySchema.parse({
+    conversation_revision: page.revision,
+    messages,
+    pending_turn: page.pending ? pending(page.pending) : null
+  });
 }

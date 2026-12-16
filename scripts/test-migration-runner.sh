@@ -196,6 +196,7 @@ for down in \
   packages/core/migrations/0013_rule_json_replay_boundary.down.sql \
   packages/core/migrations/0014_review_report_basis.down.sql \
   packages/core/migrations/0018_auto_review_workset.down.sql \
+  packages/core/migrations/0028_cli_history.down.sql \
   packages/core/migrations/0027_cli_director.down.sql \
   packages/core/migrations/0026_cli_catalog.down.sql \
   packages/core/migrations/0025_cli_contributions.down.sql \
@@ -604,6 +605,19 @@ if output="$(psql_db "$BROKEN_DB" < "$director_migration.down.sql" 2>&1)"; then
   exit 1
 fi
 assert_contains "$output" "cannot remove persisted CLI Director" "已开启的对话许可不可丢失"
+
+echo "▶ 旧授权不自动共享历史，历史许可不得静默丢弃"
+history_migration=packages/core/migrations/0028_cli_history
+map_migration_test_file "$history_migration.sql" | psql_db "$BROKEN_DB"
+assert_equals "$(psql_db "$BROKEN_DB" -tAX <<< 'SELECT cardinality(history_message_ids) FROM cli_grants')" "0" "旧许可未选择消息"
+psql_db "$BROKEN_DB" < "$history_migration.down.sql"
+map_migration_test_file "$history_migration.sql" | psql_db "$BROKEN_DB"
+psql_db "$BROKEN_DB" <<< 'UPDATE cli_grants SET history_message_ids=ARRAY[gen_random_uuid(),gen_random_uuid()]'
+if output="$(psql_db "$BROKEN_DB" < "$history_migration.down.sql" 2>&1)"; then
+  echo "✗ 0028 意外删除历史共享范围" >&2
+  exit 1
+fi
+assert_contains "$output" "cannot remove persisted CLI history" "历史授权不可丢失"
 
 echo "▶ 用真实 PostgreSQL 畸形账本验证查询失败必须阻断"
 psql_db "$BROKEN_DB" <<'SQL'

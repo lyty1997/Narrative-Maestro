@@ -230,6 +230,11 @@ export function StageAdvanceAction({
   );
 }
 
-export function InspirationWorkspace(): React.ReactElement {
-  return <InspirationChat stageSlot={(readiness) => <StageAdvanceAction readiness={readiness} />} />;
+export function InspirationWorkspace({ localCli = false }: { localCli?: boolean } = {}): React.ReactElement {
+  return (
+    <InspirationChat
+      localCli={localCli}
+      stageSlot={(readiness) => <StageAdvanceAction readiness={readiness} />}
+    />
+  );
 }

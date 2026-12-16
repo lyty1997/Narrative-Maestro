@@ -143,7 +143,8 @@ export function createDirectorTurnPorts(client: QueryClient, projectId: string):
                 ...(cursor === null ? {} : { cursor })
               },
               { signal: context.signal, traceId: context.traceId },
-              context.assertActive
+              context.assertActive,
+              before?.pages[0]?.origins !== undefined
             );
             assertReadActive(context);
             recordDirectorPageCursor(seen, page);

@@ -68,7 +68,8 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
     for (const scopedPath of [
       "/api/v1/cli-catalog-grants/*",
       "/api/v1/projects/:projectId/cli-grants/*",
-      "/api/v1/projects/:projectId/cli-contributions/*"
+      "/api/v1/projects/:projectId/cli-contributions/*",
+      "/api/v1/projects/:projectId/director/messages"
     ]) {
       app.use(scopedPath, async (c, next) => {
         await next();

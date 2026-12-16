@@ -20,10 +20,14 @@ import { PostgresTextSchema } from "./postgres.ts";
 const Question = PostgresTextSchema.refine(
   (text) => text.trim().length > 0 && Array.from(text).length <= 4000
 );
+const HistoryIds = z
+  .array(UuidSchema.toLowerCase())
+  .refine((ids) => ids.length % 2 === 0 && new Set(ids).size === ids.length);
 export const CliGrantRequestSchema = z
   .strictObject({
     pair_code: CliPairCodeSchema,
     director_chat: z.boolean().optional(),
+    history_message_ids: HistoryIds.optional(),
     question: Question,
     materials: CliMaterialsSchema,
     allow: CliAllowSchema,
@@ -40,6 +44,7 @@ export type CliGrantRequest = z.infer<typeof CliGrantRequestSchema>;
 export const CliGrantSchema = z.strictObject({
   scope: z.literal("project"),
   director_chat: z.literal(true).optional(),
+  history_message_ids: HistoryIds.optional(),
   grant_id: UuidSchema,
   project_id: UuidSchema,
   title: z.string(),

@@ -8,6 +8,7 @@ import { createUuidV7 } from "@narrative-maestro/shared";
 import { getDefaultAuthEpochCoordinator } from "../../api/browser-auth-epoch-platform.ts";
 import { createIdempotencyKey, type BrowserGeneratedOperationType } from "../../api/idempotency.ts";
 import type { CliMutation } from "./api.ts";
+export const grantChangeEvent = (projectId: string): string => "nm:cli-grant-changed:" + projectId;
 export interface CliLifetime {
   readonly signal: AbortSignal;
   readonly close: () => void;
