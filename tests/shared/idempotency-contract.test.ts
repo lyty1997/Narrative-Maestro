@@ -26,10 +26,20 @@ const EXPECTED_OPERATION_TYPES = [
   "outline.delete",
   "rule.create",
   "cli.grant.create",
-  "cli.grant.revoke"
+  "cli.grant.revoke",
+  "cli.contribution.create",
+  "cli.catalog.authorize",
+  "cli.catalog.revoke",
+  "cli.director.chat",
+  "cli.director.reply"
 ] as const satisfies readonly OperationType[];
 
-const ADDED_OPERATION_TYPES = ["chapter.draft.discard", "outline.create", "outline.delete"] as const;
+const ADDED_OPERATION_TYPES = [
+  "chapter.draft.discard",
+  "outline.create",
+  "outline.delete",
+  ...EXPECTED_OPERATION_TYPES.filter((name) => name.startsWith("cli."))
+] as const;
 
 const REMOVED_OPERATION_TYPES = [
   "project.update",
@@ -67,6 +77,22 @@ function relativeSourcesMatching(pattern: RegExp): readonly string[] {
 }
 
 describe("OperationType 持久幂等 ABI", () => {
+  it("本机写操作与 API §10.7 精确对应", () => {
+    const doc = readFileSync(path.join(REPO_ROOT, "docs/backend/api/m1-api-contract.md"), "utf8");
+    const section = doc.split("### 10.7 ")[1]?.split("## 关联文档")[0] ?? "";
+    const commands = [...section.matchAll(/`(cli\.[a-z_]+\.[a-z_]+)`/gu)].map((match) => match[1]);
+    expect(OPERATION_TYPES.filter((name) => name.startsWith("cli.")).sort()).toEqual(
+      [...new Set(commands)].sort()
+    );
+  });
+  it("事务契约 §8 定义的操作顺序与根出口一致", () => {
+    const doc = readFileSync(
+      path.join(REPO_ROOT, "docs/backend/data/repository-and-transaction-contract.md"),
+      "utf8"
+    );
+    const block = /type OperationType =([^;]+);/u.exec(doc)?.[1] ?? "";
+    expect([...block.matchAll(/"([^"]+)"/gu)].map((match) => match[1])).toEqual(OPERATION_TYPES);
+  });
   it("OPERATION_TYPES 与 schema options 精确等于冻结的有序闭集", () => {
     expect(OPERATION_TYPES).toEqual(EXPECTED_OPERATION_TYPES);
     expect(OperationTypeSchema.options).toEqual(EXPECTED_OPERATION_TYPES);
@@ -77,12 +103,21 @@ describe("OperationType 持久幂等 ABI", () => {
     expect(parsed).toBe(operationType);
   });
 
-  it.each([...REMOVED_OPERATION_TYPES, "future.operation", "Project.create", "project/create", ""])(
-    "拒绝遗留、未知或非法 operation：%s",
-    (operationType) => {
-      expect(OperationTypeSchema.safeParse(operationType).success).toBe(false);
-    }
-  );
+  it.each([
+    ...REMOVED_OPERATION_TYPES,
+    "cli.context",
+    "cli.project.search",
+    "cli.receipt",
+    "cli.director.history",
+    "cli.review.approve",
+    "cli.submit",
+    "future.operation",
+    "Project.create",
+    "project/create",
+    ""
+  ])("拒绝遗留、未知或非法 operation：%s", (operationType) => {
+    expect(OperationTypeSchema.safeParse(operationType).success).toBe(false);
+  });
 
   it("OperationType 的元组、schema 与类型只由 idempotency.ts 定义", () => {
     const owner = ["packages/shared/src/idempotency.ts"];

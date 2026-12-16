@@ -5,6 +5,7 @@
  */
 
 import { describe, expect, it } from "vitest";
+import { OPERATION_TYPES } from "@narrative-maestro/shared";
 
 import type { idempotencyKeys } from "../../../packages/core/src/db/schema.ts";
 import { toIdempotencyRecord } from "../../../packages/core/src/repositories/pg/mappers.ts";
@@ -34,14 +35,19 @@ function makeRow(operationType: string): IdempotencyRow {
 }
 
 describe("toIdempotencyRecord operation_type 边界", () => {
-  it("合法持久值映射为 domain OperationType", () => {
-    expect(toIdempotencyRecord(makeRow("outline.create")).operationType).toBe("outline.create");
+  it.each(OPERATION_TYPES)("合法持久值映射为 domain OperationType：%s", (operation) => {
+    expect(toIdempotencyRecord(makeRow(operation)).operationType).toBe(operation);
   });
 
-  it.each(["project.update", "project.delete", "chapter.draft.save", "outline.update", "future.operation"])(
-    "遗留或未知持久值 fail loud：%s",
-    (operationType) => {
-      expect(() => toIdempotencyRecord(makeRow(operationType))).toThrow();
-    }
-  );
+  it.each([
+    "project.update",
+    "project.delete",
+    "chapter.draft.save",
+    "outline.update",
+    "cli.context",
+    "cli.submit",
+    "future.operation"
+  ])("遗留或未知持久值 fail loud：%s", (operationType) => {
+    expect(() => toIdempotencyRecord(makeRow(operationType))).toThrow();
+  });
 });

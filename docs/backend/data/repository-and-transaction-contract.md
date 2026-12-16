@@ -804,7 +804,14 @@ type OperationType =
   | "project.stage.advance"
   | "outline.create"
   | "outline.delete"
-  | "rule.create";
+  | "rule.create"
+  | "cli.grant.create"
+  | "cli.grant.revoke"
+  | "cli.contribution.create"
+  | "cli.catalog.authorize"
+  | "cli.catalog.revoke"
+  | "cli.director.chat"
+  | "cli.director.reply";
 
 interface CommandContext {
   operationType: OperationType; // 业务操作标识；唯一约束与 request_hash 的权威来源
@@ -819,7 +826,7 @@ Project PATCH/DELETE 不属于 `OperationType`，直接走 tenant transaction；
 
 `OperationType` 的**唯一物理 ABI owner** 是 `packages/shared/src/idempotency.ts`：`OPERATION_TYPES` 是精确常量元组，
 `OperationTypeSchema` 与 TypeScript `OperationType` 只能从它派生，并继续由 `@narrative-maestro/shared` 根出口导出。该文件必须精确
-等于上方 13 项，不允许保留 `project.update / project.delete / chapter.draft.save / outline.update` 等无持久 key 的“兼容成员”。
+等于上方清单，不允许保留 `project.update / project.delete / chapter.draft.save / outline.update` 等无持久 key 的“兼容成员”。
 数据库列刻意保持 `text + 长度/文法 CHECK`：PG 只拒绝结构非法值，当前应用可执行的语义闭集由 shared ABI 拒绝；二者不是两份
 重复枚举，也不为每次新增 operation 改成 PG enum migration。
 
@@ -827,6 +834,11 @@ M1.C 由独立 shared ABI 叶子一次性收口该文件、根 export、exact-se
 顺手增删枚举。#194 独占 Outline DTO 与 `outline.has_children` 等 Outline 专属 ABI，#202 独占 DraftResource / Discard DTO，
 #181 独占 AuthorIntent / ReviewBasis。未来若新增持久幂等操作，必须先建立或明确指定 shared ABI owner 并让业务纵切 blocked-by，
 禁止恢复“先触碰者负责”。
+
+本机协作 #348 的共享操作清单独立维护[已确认的本机协作写入](../api/m1-api-contract.md)。
+其中单书授权与撤回已在 #411 使用。#413 提交、#512 书目授权及撤回、#513 对话提问及交回应在本清单验证通过后接入。
+读取材料、书目检索、回执查询和历史回看没有写入键。网页和 CLI 发起同一种对话操作时沿用同一操作名。
+网页可为作者提问生成键。交回成果与回答的操作键仅由前台 CLI 提供。每次写入和重放仍须验证当前授权。
 
 `chapter.review` 的 M1 例外：key 固定 `chapter.review:<review.auto_requested.event_id>`，不是浏览器新建的用户操作 ID；受控 HTTP
 wake 也必须携同一 key/request ID。该例外只改变身份来源，不改变 `(tenant,user,operation,key)` 唯一作用域、request hash、

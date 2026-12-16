@@ -11,8 +11,24 @@
 import { describe, expect, it } from "vitest";
 
 import { computeRequestHash } from "@narrative-maestro/core";
+import { OPERATION_TYPES } from "@narrative-maestro/shared";
 
 describe("computeRequestHash（§7.1）", () => {
+  it("本机协作的不同动作、授权、依据和原文各自影响摘要", () => {
+    const input = { grantId: "g", basisId: "b", kind: "draft", text: "线索\r\n " };
+    const commands = OPERATION_TYPES.filter((name) => name.startsWith("cli."));
+    expect(new Set(commands.map((name) => computeRequestHash(name, input))).size).toBe(commands.length);
+    const hash = computeRequestHash("cli.contribution.create", input);
+    for (const change of [
+      { grantId: "g2" },
+      { basisId: "b2" },
+      { kind: "discussion" },
+      { text: "线索\r\n" },
+      { text: "线索\n " }
+    ]) {
+      expect(computeRequestHash("cli.contribution.create", { ...input, ...change })).not.toBe(hash);
+    }
+  });
   it("同 operationType + 同输入 → 同 hash（确定性）", () => {
     const a = computeRequestHash("project.create", { title: "x", templateId: "xuanhuan" });
     const b = computeRequestHash("project.create", { title: "x", templateId: "xuanhuan" });

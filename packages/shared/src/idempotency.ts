@@ -25,7 +25,12 @@ export const OPERATION_TYPES = [
   "outline.delete",
   "rule.create",
   "cli.grant.create",
-  "cli.grant.revoke"
+  "cli.grant.revoke",
+  "cli.contribution.create",
+  "cli.catalog.authorize",
+  "cli.catalog.revoke",
+  "cli.director.chat",
+  "cli.director.reply"
 ] as const;
 
 export const OperationTypeSchema = z.enum(OPERATION_TYPES);

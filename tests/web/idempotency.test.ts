@@ -14,7 +14,10 @@ import {
   parseIdempotencyKey
 } from "../../apps/web/src/api/idempotency.ts";
 
-const BROWSER_GENERATED_OPERATION_TYPES = OPERATION_TYPES.filter((scope) => scope !== "chapter.review");
+const BROWSER_GENERATED_OPERATION_TYPES = OPERATION_TYPES.filter(
+  (scope) =>
+    scope !== "chapter.review" && scope !== "cli.contribution.create" && scope !== "cli.director.reply"
+);
 const SERVER_DERIVED_REVIEW_KEY = "chapter.review:00000000-0000-7000-8000-000000000001";
 
 describe("Web idempotency helper", () => {
@@ -27,6 +30,16 @@ describe("Web idempotency helper", () => {
     }
   });
 
+  it.each(["cli.contribution.create", "cli.director.reply"])(
+    "网页不能代外部助手生成或解析 %s 操作号",
+    (scope) => {
+      const key = scope + ":00000000-0000-7000-8000-000000000001";
+      expect(() => {
+        Reflect.apply(createIdempotencyKey, undefined, [scope]);
+      }).toThrow();
+      expect(() => parseIdempotencyKey(key)).toThrow();
+    }
+  );
   it("允许浏览器生成用户审核决定 key", () => {
     const key = createIdempotencyKey("chapter.review.decision.create");
     expect(key.startsWith("chapter.review.decision.create:")).toBe(true);
