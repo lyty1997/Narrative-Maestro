@@ -6,13 +6,20 @@
 
 import assert from "node:assert/strict";
 import { isDeepStrictEqual } from "node:util";
-import { CliContributionReceiptSchema, CliContextSchema, createUuidV7 } from "@narrative-maestro/shared";
+import {
+  CliChatReceiptSchema,
+  CliContributionReceiptSchema,
+  CliContextSchema,
+  createUuidV7
+} from "@narrative-maestro/shared";
 import type { Page } from "playwright-core";
+import { z } from "zod";
 import { checkBrowsers, api, env } from "./cli-browser.ts";
 import { useSample, type SampleBook } from "./cli-manuscript.ts";
 import { authorize, revoke, viewProducts, checkSample, type Product } from "./cli-approval.ts";
 import { button } from "./chapter-fixture.ts";
-import { author } from "./cli-author.ts";
+import { author, login, reenter, signOut } from "./cli-author.ts";
+import { selectedHistory } from "./cli-dialogue.ts";
 import { confirm, withTerminal } from "./cli-terminal.ts";
 
 const question = "请另写一版结尾，说说构思，再给一条审阅意见。";
@@ -49,6 +56,86 @@ async function pendingOnly(page: Page, book: SampleBook) {
   await checkSample(book, before, [], 0, 1);
   await revoke(page);
   await checkSample(book, before, [], 0, 1);
+}
+
+// 不关闭前台，也不先撤权。另一页退出后切到同名书，原问题不能被看到或补答。
+async function switchAuthor(page: Page, book: SampleBook, twin: string) {
+  const before = await book.audit();
+  const content = "这句只和第一本书的作者讨论。";
+  await withTerminal(
+    api,
+    async (t) => {
+      const g = await authorize(page, book, t, question, { chat: true, allow: ["draft"] });
+      const basis_id = g.basis_id;
+      const expected_revision = before.messages;
+      const asked = CliChatReceiptSchema.parse(
+        await t.send({
+          op: "director.chat",
+          basis_id,
+          expected_revision,
+          content,
+          operation_id: createUuidV7(),
+          client_message_id: createUuidV7()
+        })
+      );
+      const check = { op: "receipt", operation_id: asked.operation_id };
+      assert.ok(isDeepStrictEqual(await t.send(check), asked));
+      assert.equal((await selectedHistory(t)).pending_turn?.turn_id, asked.turn_id);
+      await page.goto("/projects/" + book.id + "/inspiration");
+      await page.getByLabel("提问对象").selectOption(g.grant_id);
+      await page.getByText(content, { exact: true }).waitFor();
+      const draft = page.getByLabel("问外部助手", { exact: true });
+      await draft.fill("作者还没发出的追问");
+      assert.ok((await draft.inputValue()) === "作者还没发出的追问");
+      const tab = await page.context().newPage();
+      await tab.goto("/projects/" + book.id + "/chapters");
+      await signOut(tab);
+      await draft.waitFor({ state: "detached" });
+      await page.getByText(content, { exact: true }).waitFor({ state: "detached" });
+      await login(page.request, true);
+      const [other] = await Promise.all([
+        page.waitForResponse(
+          (r) =>
+            r.request().method() === "GET" &&
+            new URL(r.url()).pathname === "/api/v1/projects/" + twin + "/cli-grants"
+        ),
+        page.goto("/projects/" + twin + "/inspiration")
+      ]);
+      assert.equal(other.status(), 200);
+      z.object({ data: z.tuple([]) }).parse(await other.json());
+      await page.getByLabel("提问对象").waitFor();
+      assert.equal(await page.getByLabel("提问对象").locator("option").count(), 1);
+      assert.ok(!(await page.locator("body").innerText()).includes(content));
+      assert.equal((await page.request.get(book.path + "/cli-grants")).status(), 404);
+      for (const cmd of [
+        { op: "status" },
+        { op: "context" },
+        { op: "director.history" },
+        check,
+        {
+          op: "director.reply",
+          basis_id,
+          expected_revision,
+          turn_id: asked.turn_id,
+          operation_id: createUuidV7(),
+          content: "换号前的迟到回答",
+          executor: "codex"
+        },
+        { op: "submit", basis_id, kind: "draft", operation_id: createUuidV7(), text: "不得代交" }
+      ])
+        assert.ok(
+          isDeepStrictEqual(await t.send(cmd), { error_code: "cli.grant_invalid" }),
+          "旧前台仍有权限"
+        );
+      // 同一作者登录回来也不能恢复绑定在旧登录上的权限。
+      await reenter(page);
+      assert.ok((await book.draft()).draft_content_temp === original);
+      assert.ok(isDeepStrictEqual(await t.send(check), { error_code: "cli.grant_invalid" }));
+      assert.ok(isDeepStrictEqual(await t.send({ op: "context" }), { error_code: "cli.grant_invalid" }));
+    },
+    "isolated"
+  );
+  await checkSample(book, before, [], before.messages, before.pending + 1);
 }
 
 await checkBrowsers(async (context, peer, width) => {
@@ -141,12 +228,13 @@ await checkBrowsers(async (context, peer, width) => {
     await viewProducts(page, book, received, question);
     assert.ok((await book.draft()).draft_content_temp === original);
     await checkSample(book, initial, received);
+    await switchAuthor(page, book, twin.project.id);
     assert.deepEqual(errors, []);
     console.log(
       "固定回归通过",
       width,
       "工作稿和 Git 旧版不变，讨论、候选、意见各 1，主消息、正式报告、调用用量与预留均为 0。"
     );
-    console.log("已核对只存待办、终止前台进程、网页待答、收回、重登和同名异书。");
+    console.log("已核对只存待办、终止前台进程、网页待答、收回、重登及待答期间跨窗口换号。");
   });
 });

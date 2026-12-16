@@ -9,7 +9,7 @@ import { createUuidV7, ProjectResourceSchema, type OperationType } from "@narrat
 import { button } from "./chapter-fixture.ts";
 import type { APIRequestContext, Page } from "playwright-core";
 import { z } from "zod";
-import { env } from "./cli-browser.ts";
+import { env, peerApi } from "./cli-browser.ts";
 
 export async function login(request: APIRequestContext, peer = false) {
   const data = peer
@@ -18,7 +18,7 @@ export async function login(request: APIRequestContext, peer = false) {
         password: z.uuid().parse(process.env["NM_PEER_PASSWORD"])
       }
     : env.credentials;
-  const res = await request.post("/api/auth/dev-login", { data, maxRedirects: 0 });
+  const res = await request.post((peer ? peerApi : "") + "/api/auth/dev-login", { data, maxRedirects: 0 });
   assert.ok(res.ok(), "隔离登录失败");
 }
 export async function author(request: APIRequestContext, title: string, peer = false) {
@@ -54,10 +54,14 @@ export async function author(request: APIRequestContext, title: string, peer = f
   return { project, path, post, headers };
 }
 
-export async function reenter(page: Page) {
+export async function signOut(page: Page) {
   const logout = page.waitForResponse((r) => new URL(r.url()).pathname === "/api/auth/logout");
   await button(page, "退出登录").click();
   assert.ok((await logout).ok());
+  await page.getByLabel("邮箱").waitFor();
+}
+export async function reenter(page: Page) {
+  await signOut(page);
   await page.getByLabel("邮箱").fill(env.credentials.email);
   await page
     .getByLabel("密码")
