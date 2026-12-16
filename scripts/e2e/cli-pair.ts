@@ -236,31 +236,55 @@ async function check(context: BrowserContext, peer: BrowserContext, width: numbe
       assert.equal(writes, 4);
     })
   );
-  await withTerminal(api, async (pending) => {
-    const dialog = await open(page);
+  // 独立组合验证。一个工具已经获准，另一个停在确认页。跨标签退出必须同时切断两条路径。
+  await withTerminal(api, async (active) => {
+    const original = await open(page);
     await button(page, "新增授权").click();
-    await emptyQuestion(dialog, pending.code);
+    await emptyQuestion(original, active.code);
+    await original.getByLabel("目标章节").selectOption(fixture.chapter.id);
+    await original.locator("summary").click();
+    await original.getByRole("checkbox", { name: /第1章安排/u }).check();
+    await original.getByRole("checkbox", { name: "整章候选稿" }).check();
     await button(page, "核对授权").click();
-    await button(page, "确认授权").waitFor();
-    const tab = await context.newPage();
-    await tab.goto("/projects/" + project + "/chapters");
-    const logout = tab.waitForResponse((r) => new URL(r.url()).pathname === "/api/auth/logout");
-    await button(tab, "退出登录").click();
-    assert.ok((await logout).ok());
-    await dialog.waitFor({ state: "hidden" });
-    assert.equal(writes, 4);
-    await denied(pending);
-    const login = await request.post(peerApi + "/api/auth/dev-login", {
-      data: {
-        email: env.credentials.email.replace("chapters-", "other-"),
-        password: z.uuid().parse(process.env["NM_PEER_PASSWORD"])
-      },
-      maxRedirects: 0
+    await button(page, "确认授权").click();
+    await button(page, "收回授权").waitFor();
+    const live = CliStatusSchema.parse(await active.send({ op: "status" }));
+    assert.equal(live.project_id, project);
+    assert.equal(live.chapter_id, fixture.chapter.id);
+    assert.deepEqual(live.allow, ["draft"]);
+    assert.deepEqual(live.materials, [
+      { kind: "rule", id: fixture.rule.id, revision: fixture.rule.revision }
+    ]);
+    assert.equal((await request.get("/api/cli/v1/status", { maxRedirects: 0 })).status(), 404);
+    await button(page, "关闭").click();
+    await withTerminal(api, async (pending) => {
+      const dialog = await open(page);
+      await button(page, "新增授权").click();
+      await emptyQuestion(dialog, pending.code);
+      await button(page, "核对授权").click();
+      await button(page, "确认授权").waitFor();
+      const tab = await context.newPage();
+      await tab.goto("/projects/" + project + "/chapters");
+      const logout = tab.waitForResponse((r) => new URL(r.url()).pathname === "/api/auth/logout");
+      await button(tab, "退出登录").click();
+      assert.ok((await logout).ok());
+      await dialog.waitFor({ state: "hidden" });
+      assert.equal(writes, 5);
+      await denied(active);
+      await denied(pending);
+      const login = await request.post(peerApi + "/api/auth/dev-login", {
+        data: {
+          email: env.credentials.email.replace("chapters-", "other-"),
+          password: z.uuid().parse(process.env["NM_PEER_PASSWORD"])
+        },
+        maxRedirects: 0
+      });
+      assert.equal(login.status(), 200);
+      await page.goto("/projects/" + same.chapter.project_id + "/chapters");
+      assert.equal(await (await open(page)).getByLabel("配对码").inputValue(), "");
+      await denied(pending);
+      await denied(active);
     });
-    assert.equal(login.status(), 200);
-    await page.goto("/projects/" + same.chapter.project_id + "/chapters");
-    assert.equal(await (await open(page)).getByLabel("配对码").inputValue(), "");
-    await denied(pending);
   });
   assert.deepEqual(errors, []);
   console.log(

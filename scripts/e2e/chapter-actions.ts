@@ -18,6 +18,7 @@ import {
 } from "@narrative-maestro/shared";
 import { parseSse } from "../../apps/web/src/api/sse.ts";
 import { button, capture, type ChapterFixture, type observe } from "./chapter-fixture.ts";
+import { captureWriter } from "./writer-capture.ts";
 
 type Traffic = ReturnType<typeof observe>;
 const editor = (page: Page) => page.getByRole("region", { name: "作者编辑", exact: true });
@@ -85,11 +86,8 @@ export async function expectReview(page: Page, fixture: ChapterFixture): Promise
 }
 
 // 页面在断流时仍可回读正式版。单看最终页面会漏报流被截断、重排或错配。
-async function writerStream(request: Request, chapterId: string): Promise<string> {
-  const response = await request.response();
-  assert.ok(response?.status() === 200, "API 生成请求未返回 200");
-  assert.match(response.headers()["content-type"] ?? "", /^text\/event-stream\b/iu, "Writer 应使用 SSE");
-  const body = new Response(Uint8Array.from(await response.body())).body;
+async function writerStream(request: Request, bytes: Buffer, chapterId: string): Promise<string> {
+  const body = new Response(Uint8Array.from(bytes)).body;
   assert.ok(body);
   const chunks: WriterSseChunk[] = [];
   for await (const chunk of parseSse(body, WriterSseChunkSchema, { limits: WRITER_SSE_FRAMING_LIMITS })) {
@@ -129,14 +127,8 @@ export async function generate(
   });
   assert.ok(firstScreen, "生成章节应位于首屏，无需滚过章节编号");
   assert.ok(!(await page.locator("main").innerText()).includes(chapter.id));
-  const [request] = await Promise.all([
-    page.waitForEvent(
-      "requestfinished",
-      (r) => r.method() === "POST" && new URL(r.url()).pathname === fixture.url + "/generate"
-    ),
-    startButton.click()
-  ]);
-  const ref = await writerStream(request, chapter.id);
+  const { request, bytes } = await captureWriter(page, fixture.url + "/generate", () => startButton.click());
+  const ref = await writerStream(request, bytes, chapter.id);
   const first = await expectReview(page, fixture);
   assert.equal(first.git_ref, ref, "自动审核所用的正式版必须与 SSE 成功终帧一致");
   traffic.check(["generate"]);

@@ -86,6 +86,22 @@ Narrative Maestro 是一个面向长篇作品的 AI 辅助创作项目。它希�
 
    网页和开发 API 默认都只监听 `127.0.0.1`。打开 <http://127.0.0.1:3000>，使用 `.env` 里的开发邮箱和密码登录。默认 API 端口为 `3002`；如更改 API 端口，还需相应配置 `WEB_API_PROXY_TARGET`。按 `Ctrl+C` 停止网页和 API；Docker 数据服务和数据卷会保留。
 
+### 让本机助手配对
+
+仅在隔离的开发环境试用。完成上面的迁移后，把第 4 步中的 `pnpm dev` 换成 `LOCAL_CLI_ENABLED=true pnpm dev`。默认关闭，生产环境不可用。
+
+另开一个未加载项目 `.env` 的终端，在仓库根目录运行以下命令。端口应当指向本机 API。
+
+```bash
+env -i HOME="$HOME" PATH="$PATH" pnpm --silent maestro --api http://127.0.0.1:3002
+```
+
+1. 打开要协作的书，点「外部助手」。只粘贴本人刚启动的工具显示的配对码。不要把账号、登录信息或项目配置交给助手。
+2. 写下问题，勾选要分享的已保存版本和允许交回的内容。选择目标章不会自动分享正文。点「核对授权」，检查书名、版本和范围后再确认。
+3. 在原终端输入 `status` 检查结果。最长一小时，可在网页随时「收回授权」。退出原登录也会使授权失效，已经交出的材料无法远程收回。输入 `exit` 结束前台工具，再次合作需要新码。
+
+仅验证配对可在本机服务和 Chrome 就绪后运行 `bash scripts/runtime-dev-check.sh cli-pair`。该命令使用独立的临时作者和虚构样书。
+
 ### Gitea 初始化与开发环境重置
 
 `pnpm dev:services` 会调用 `pnpm gitea:init`。首次运行时，脚本使用 `.env` 中的 `GITEA_ADMIN_USER`、`GITEA_ADMIN_EMAIL` 和 `GITEA_ADMIN_PASSWORD` 创建本地管理员。应用使用名为 `nm-api` 的访问令牌建立私有组织和项目仓库。令牌只需 `write:organization` 和 `write:repository` 两项权限。脚本将它写入仅当前用户可读写的 `.env`，重复启动会沿用已有值。网页作者请使用 `DEV_AUTH_*` 登录。
