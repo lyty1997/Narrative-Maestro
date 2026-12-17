@@ -25,6 +25,7 @@ import {
   type RuleCreateState
 } from "./create-controller.ts";
 import { RuleCreateFormView } from "./create-form.tsx";
+import { PlanLink } from "./plan-link.tsx";
 import { RulePatchFormView } from "./patch-form.tsx";
 import { createRuleSelectionSession, type RuleSelectionSession } from "./selection-session.ts";
 import { useRuleList } from "./use-rule-list.ts";
@@ -82,6 +83,9 @@ function SelectionPane({
       </details>
       {state.ownerVersion > 0 && session.isClean() ? (
         <p role="status">已载入第 {displayed.revision} 版安排。</p>
+      ) : null}
+      {!state.patchBlocked && session.isClean() ? (
+        <PlanLink key={displayed.revision} rule={displayed} session={session} />
       ) : null}
       {displayed.detailed_outline.trim() === "" ? <p>补充本章细纲并保存，就能生成正文。</p> : null}
       {state.error === null ? null : <p role="alert">规则操作状态异常，请重新读取。</p>}

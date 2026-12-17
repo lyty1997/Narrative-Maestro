@@ -73,6 +73,7 @@ export * from "./adapters/valkey/client.ts";
 export * from "./adapters/valkey/env.ts";
 export * from "./services/project-service.ts";
 export * from "./services/rule-service.ts";
+export * from "./services/material-service.ts";
 export * from "./services/outline-service.ts";
 export * from "./services/chapter-service.ts";
 export * from "./services/auth-service.ts";

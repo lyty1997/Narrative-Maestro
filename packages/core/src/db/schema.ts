@@ -17,6 +17,7 @@
  * `accounts` / `verification_tokens`（OAuth / 邮箱验证）M1 不用，留 Phase 2 接 NextAuth 时补，暂不在 core schema。
  */
 import { sql } from "drizzle-orm";
+import type { PlanOriginal } from "../repositories/material-repository.ts";
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import {
   bigint,
@@ -271,6 +272,22 @@ export const rules = pgTable("rules", {
   deletedAt: timestamp("deleted_at", { withTimezone: true }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
+});
+
+export const materialVersions = pgTable("material_versions", {
+  id: uuid("id").primaryKey(),
+  tenantId: uuid("tenant_id").notNull(),
+  userId: uuid("user_id").notNull(),
+  projectId: uuid("project_id").notNull(),
+  ruleId: uuid("rule_id").notNull(),
+  chapterId: uuid("chapter_id").notNull(),
+  revision: integer("revision").notNull(),
+  chapterRevision: integer("chapter_revision").notNull(),
+  catalogRevision: integer("catalog_revision").notNull(),
+  operation: text("operation").$type<"link">().notNull(),
+  original: jsonb("original").$type<PlanOriginal>().notNull(),
+  traceId: uuid("trace_id").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true, precision: 3 }).notNull().defaultNow()
 });
 
 export const chapters = pgTable(

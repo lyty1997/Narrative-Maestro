@@ -41,6 +41,7 @@ import {
   createProjectService,
   createReviewerContextSource,
   createReviewerService,
+  createMaterialService,
   createRuleService,
   createValkeyClient,
   createWriterContextSource,
@@ -71,6 +72,7 @@ import type {
   ProjectService,
   ReviewerLlmGatewayPort,
   ReviewerService,
+  MaterialService,
   RuleService,
   WriterGenerationService,
   WriterLlmGatewayPort,
@@ -105,6 +107,7 @@ import { outlineDeleteToResponse, outlineRecordToResource } from "./lib/wire/out
 import { projectRecordToResource } from "./lib/wire/project-mapper.ts";
 import { grantResource, catalogResource, turnReceipt, contributionReceipt } from "./lib/wire/cli-mapper.ts";
 import { reviewReportRecordToSummary } from "./lib/wire/reviewer-mapper.ts";
+import { planSummary } from "./lib/wire/material-mapper.ts";
 import { ruleRecordToResource } from "./lib/wire/rule-mapper.ts";
 import {
   writerTerminalOutcomeToSnapshot,
@@ -116,6 +119,7 @@ export interface Container {
   readonly authService: AuthService;
   readonly projectService: ProjectService;
   readonly chapterService: ChapterService;
+  readonly materialService: MaterialService;
   readonly ruleService: RuleService;
   readonly outlineService: OutlineService;
   readonly directorService: DirectorService;
@@ -549,6 +553,13 @@ export async function buildContainer(
       toChapterVersionSnapshot: chapterPublishResultToVersionResource
     });
 
+    const materialService = createMaterialService({
+      withTenantTransaction: tx.withTenantTransaction,
+      withIdempotentUnitOfWork,
+      toRuleConflictCurrent: ruleRecordToResource,
+      toChapterConflictCurrent,
+      toPlanSnapshot: planSummary
+    });
     const ruleService = createRuleService({
       withTenantTransaction: tx.withTenantTransaction,
       withIdempotentUnitOfWork,
@@ -800,6 +811,7 @@ export async function buildContainer(
       cliService,
       projectService,
       chapterService,
+      materialService,
       ruleService,
       outlineService,
       directorService,

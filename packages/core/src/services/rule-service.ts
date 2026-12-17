@@ -225,7 +225,8 @@ export function createRuleService(deps: Readonly<RuleServiceDeps>): RuleService 
           } catch (err) {
             translateRepositoryConflict(err, "rule.chapter_conflict", "rule.chapter_conflict", {
               project_id: command.projectId,
-              chapter_number: command.chapterNumber
+              chapter_number: command.chapterNumber,
+              volume_id: volume.id
             });
             throw err;
           }

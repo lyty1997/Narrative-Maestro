@@ -52,7 +52,10 @@ import type { OperationType } from "@narrative-maestro/shared";
 import { createUuidV7, ProjectPatchRequestSchema } from "@narrative-maestro/shared";
 
 import { createApp } from "../../apps/api/src/app.ts";
-import { createUnexpectedChapterService } from "../helpers/chapter-service.ts";
+import {
+  createUnexpectedMaterialService,
+  createUnexpectedChapterService
+} from "../helpers/chapter-service.ts";
 import { createUnexpectedOutlineService } from "../helpers/outline-service.ts";
 import { projectRecordToResource } from "../../apps/api/src/lib/wire/project-mapper.ts";
 import { createUnexpectedDirectorSideService } from "../helpers/director-side-service.ts";
@@ -176,6 +179,7 @@ function createProjectApi(ctx: TenantContext) {
     patchRule: reject
   };
   return createApp({
+    materialService: createUnexpectedMaterialService(),
     authService,
     projectService: service,
     chapterService,

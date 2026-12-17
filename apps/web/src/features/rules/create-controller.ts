@@ -112,7 +112,8 @@ export interface RuleCreateDependencies {
     client: QueryClient,
     projectId: string,
     chapterNumber: number,
-    signal: AbortSignal
+    signal: AbortSignal,
+    volumeId: string | null
   ) => Promise<RuleResource | null>;
 }
 
@@ -162,8 +163,8 @@ export function createRuleCreateController(
     });
   const findConflict: NonNullable<RuleCreateDependencies["findConflict"]> =
     dependencies.findConflict ??
-    ((queryClient, id, chapterNumber, signal) =>
-      readFreshRuleChapter(queryClient, { projectId: id, chapterNumber, volumeId: null }, signal));
+    ((queryClient, id, chapterNumber, signal, volumeId) =>
+      readFreshRuleChapter(queryClient, { projectId: id, chapterNumber, volumeId }, signal));
   let state: RuleCreateState =
     restored ??
     Object.freeze({
@@ -231,14 +232,19 @@ export function createRuleCreateController(
       let conflictRefreshError: unknown = null;
       try {
         assertActive();
+        const resolved = UuidSchema.optional().parse(error.params["volume_id"])?.toLowerCase();
+        const volume = operation.body.volume_id ?? resolved ?? null;
+        if (resolved !== undefined && volume !== resolved)
+          throw new RuleCreateControllerError("冲突回执与选定的卷不一致");
         const candidate = await waitForOperation(
-          findConflict(client, projectId, operation.body.chapter_number, signal),
+          findConflict(client, projectId, operation.body.chapter_number, signal, volume),
           signal
         );
         if (candidate === null) throw new RuleCreateControllerError("精确章节查询没有返回已有规则");
         const checked = RuleResourceSchema.parse(candidate);
         if (
           checked.project_id.toLowerCase() !== projectId ||
+          (volume !== null && checked.volume_id.toLowerCase() !== volume) ||
           checked.chapter_number !== operation.body.chapter_number
         )
           throw new RuleCreateControllerError("冲突查询返回了其他项目或章节");
@@ -353,6 +359,7 @@ export function createRuleCreateController(
       state.conflictRule !== null ||
       !(baseline?.error instanceof ApiError) ||
       baseline.error.errorCode !== "rule.chapter_conflict" ||
+      state.form.volume_id.toLowerCase() !== (baseline.operation.body.volume_id ?? "") ||
       state.form.chapter_number !== String(baseline.operation.body.chapter_number)
     )
       return Promise.resolve(undefined);
@@ -406,7 +413,9 @@ export function createRuleCreateController(
     setForm(form) {
       ensureActive();
       if (state.kind !== "editing") throw new RuleCreateControllerError("未结算的创建表单必须冻结");
-      const sameChapter = form.chapter_number === state.form.chapter_number;
+      const sameChapter =
+        form.chapter_number === state.form.chapter_number &&
+        form.volume_id.toLowerCase() === state.form.volume_id.toLowerCase();
       publish({
         ...state,
         form: Object.freeze({ ...form }),

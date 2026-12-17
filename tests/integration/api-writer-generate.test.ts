@@ -19,7 +19,10 @@ import type {
 import { WriterSseChunkSchema, type WriterSseChunk } from "@narrative-maestro/shared";
 
 import { createApp } from "../../apps/api/src/app.ts";
-import { createUnexpectedChapterService } from "../helpers/chapter-service.ts";
+import {
+  createUnexpectedMaterialService,
+  createUnexpectedChapterService
+} from "../helpers/chapter-service.ts";
 import { createUnexpectedOutlineService } from "../helpers/outline-service.ts";
 import { createUnexpectedDirectorSideService } from "../helpers/director-side-service.ts";
 import { createUnexpectedReviewerService } from "../helpers/reviewer-service.ts";
@@ -79,6 +82,7 @@ const config = loadAppConfig({ NODE_ENV: "test" });
 
 function buildApp(writerGenerationService: WriterGenerationService) {
   return createApp({
+    materialService: createUnexpectedMaterialService(),
     authService,
     projectService,
     chapterService,

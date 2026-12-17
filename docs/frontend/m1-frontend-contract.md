@@ -674,12 +674,13 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
   请求；若冲突来自 delete，用户之后再次确认删除是基于 current revision 的新操作并生成新 key。章节 L2 草稿继续按编辑器三选项处理。
 - Outline 三种 mutation 均以完整权威 tree refetch 收敛，不能由各 feature 分别维护 optimistic 树补丁；失效只命中当前项目的
   `qk.outlineTree(projectId)`，不得污染其它项目。
+- #427 打开已存安排，可查看关联或从目录按标题、位置选择原章。必须在选择后取得章节版本，由作者再点一次确认，不能默认选中同号章。安排未保存先保存。未知结果只查关系，旧窗口冲突须重新选择。关联后可看当时细纲，目录变化仍按原章查回。
 - Rule list 固定 20 条/页；完整 cache identity 是 project + 规范化 `chapter_number/volume_id`。Rules 页、Writer Rule 选择和作者意图
   侧栏必须复用 `qk.rules()`，不得自己拼 key；cursor 只走 infinite pageParam。切换筛选时不展示旧 filter rows 冒充新结果。
 - Rule create 一次点击冻结 `rule.create:<uuidv7>`、trace 与 request body；unknown 保留表单/identity，继续确认只允许
   same-key、same-body replay，不能按 chapter/内容猜测由本请求创建。create 的 `volume_id` 省略/null 表示让服务端解析默认卷，
   但 list filter 的 null 表示不过滤并在 HTTP query 省略该字段，两种 null 语义必须走不同 builder。已知 success/replay 后采用响应
-  的真实 volume/Rule ID 并 prefix-invalidate；`rule.chapter_conflict` 没有 `current`，保留表单、refetch 精确 chapter filter 并
+  的真实 volume/Rule ID 并 prefix-invalidate；`rule.chapter_conflict` 没有 `current`，保留表单、按卷和章号精确重查。默认卷以服务端解析的卷为准。旧回执没有卷且查询不唯一时禁止猜测，只有结果唯一才
   展示已有行，不得误入 revision conflict dialog。create 允许空 `detailed_outline`，但页面明确提示该 Rule 尚不能用于 Writer。
 - Rules 页继续按完整字段保存：`writing_constraints` 与 `hook_design` 使用 JSON object 文本输入，非法 JSON、array/primitive、
   大小或 shared schema 不合法时零请求。二者在 PATCH 中都是完整字段替换，不是嵌套 merge；调用方必须从当前 Rule snapshot

@@ -5,6 +5,7 @@
  */
 
 import type { WithTenantTransaction } from "../db/transaction.ts";
+import { selectChapterRule } from "./chapter-plan.ts";
 import { DomainError } from "../errors.ts";
 import type { ContextSourcePort, WriterRecentChapterSource } from "./context-orchestrator.ts";
 import type { GitContentStore } from "./git-content-store.ts";
@@ -29,7 +30,7 @@ export function createWriterContextSource(deps: Readonly<WriterContextSourceDeps
         async (tx) => {
           const project = await tx.projects.findProjectById(input.projectId);
           const chapter = await tx.chapters.findChapterById(input.chapterId);
-          const rule = await tx.rules.findRuleById(input.ruleId);
+          const rule = chapter === null ? null : await selectChapterRule(tx, chapter, input.ruleId);
           const volume = chapter === null ? null : await tx.volumes.findActiveById(chapter.volumeId);
           const recent =
             chapter === null

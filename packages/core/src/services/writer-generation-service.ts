@@ -44,6 +44,7 @@ import type {
 import { ConflictDomainError, DomainError, IdempotencyFailureSnapshotError } from "../errors.ts";
 import type { ChapterConflictCurrentMapper } from "./chapter-conflict.ts";
 import { makeChapterConflictError, chapterRevisionConflict } from "./chapter-conflict.ts";
+import { selectChapterRule } from "./chapter-plan.ts";
 import { buildCommitAuthor } from "./chapter-service-support.ts";
 import type {
   ChapterStreamLease,
@@ -880,16 +881,9 @@ export function createWriterGenerationService(
         if (project.deletedAt !== null) {
           throw new DomainError("chapter.not_found", { params: { chapter_id: command.chapterId } });
         }
-        const rule = await tx.rules.findRuleById(command.ruleId);
+        const rule = await selectChapterRule(tx, chapter, command.ruleId);
         executionSignal.throwIfAborted();
         if (rule === null) {
-          throw new DomainError("rule.not_found", { params: { rule_id: command.ruleId } });
-        }
-        if (
-          rule.projectId !== chapter.projectId ||
-          rule.volumeId !== chapter.volumeId ||
-          rule.chapterNumber !== chapter.chapterNumber
-        ) {
           throw new DomainError("rule.not_found", { params: { rule_id: command.ruleId } });
         }
         const volume = await tx.volumes.findActiveById(chapter.volumeId);
@@ -1230,15 +1224,10 @@ export function createWriterGenerationService(
         if (current.deletedAt !== null) {
           throw new DomainError("chapter.not_found", { params: { chapter_id: command.chapterId } });
         }
-        const rule = await tx.rules.lockRuleForReviewBasis(command.ruleId);
+        if ((await tx.materials.lockCatalog(current.projectId, "share")) === null)
+          throw new DomainError("chapter.not_found", { params: { chapter_id: current.id } });
+        const rule = await selectChapterRule(tx, current, command.ruleId, true);
         if (rule === null) {
-          throw new DomainError("rule.not_found", { params: { rule_id: command.ruleId } });
-        }
-        if (
-          rule.projectId !== current.projectId ||
-          rule.volumeId !== current.volumeId ||
-          rule.chapterNumber !== current.chapterNumber
-        ) {
           throw new DomainError("rule.not_found", { params: { rule_id: command.ruleId } });
         }
 

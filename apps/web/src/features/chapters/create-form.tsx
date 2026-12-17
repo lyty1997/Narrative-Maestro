@@ -51,8 +51,8 @@ function ChapterRuleSelector({
   // 项目缺失由查询提交时统一处理。恢复后重进同一章时，首次渲染仍可能读到上次的 404。
   const previousMissing = missingProjectError(query.error);
   const failure = query.isError && !previousMissing ? presentApiError(query.error) : null;
-  const rule = query.rules[0];
-  const selectedVisible = selectedId === null || rule?.id.toLowerCase() === selectedId;
+  const selectedVisible =
+    selectedId === null || query.rules.some((rule) => rule.id.toLowerCase() === selectedId);
   return (
     <fieldset className={styles["ruleOptions"]}>
       <legend>本章安排（可选）</legend>
@@ -88,31 +88,45 @@ function ChapterRuleSelector({
           </button>
         </>
       ) : null}
-      {query.isSuccess && rule === undefined ? <p>本章暂无规则。</p> : null}
-      {rule === undefined ? null : (
-        <label className={styles["choice"]} htmlFor={`${id}-selected`}>
-          <input
-            id={`${id}-selected`}
-            type="radio"
-            name={`${id}-rule`}
-            checked={selectedId === rule.id.toLowerCase()}
-            disabled={query.fetchStatus !== "idle" || query.isError}
-            onChange={() => {
-              const current = query
-                .readCurrentRules()
-                ?.find((item) => item.id.toLowerCase() === rule.id.toLowerCase());
-              if (!current) {
-                setSelectionError("规则已变化，请重新读取。");
-                return;
-              }
-              controller.selectRule(current.id);
-              setSelectionError(null);
-            }}
-          />
-          使用本章规则{rule.detailed_outline.trim() === "" ? "（细纲为空）" : ""}
-        </label>
-      )}
-      {rule?.detailed_outline.trim() ? <p className={styles["preview"]}>{rule.detailed_outline}</p> : null}
+      {query.isSuccess && query.rules.length === 0 ? <p>本章暂无规则。</p> : null}
+      {query.rules.map((rule, index) => (
+        <React.Fragment key={rule.id}>
+          <label className={styles["choice"]} htmlFor={`${id}-selected-${rule.id}`}>
+            <input
+              id={`${id}-selected-${rule.id}`}
+              type="radio"
+              name={`${id}-rule`}
+              checked={selectedId === rule.id.toLowerCase()}
+              disabled={query.fetchStatus !== "idle" || query.isError}
+              onChange={() => {
+                const current = query
+                  .readCurrentRules()
+                  ?.find((item) => item.id.toLowerCase() === rule.id.toLowerCase());
+                if (!current) {
+                  setSelectionError("规则已变化，请重新读取。");
+                  return;
+                }
+                controller.selectRule(current.id);
+                setSelectionError(null);
+              }}
+            />
+            使用本章规则{query.rules.length > 1 ? ` · 安排 ${index + 1}` : ""}
+            {rule.detailed_outline.trim() === "" ? "（细纲为空）" : ""}
+          </label>
+          {rule.detailed_outline.trim() ? <p className={styles["preview"]}>{rule.detailed_outline}</p> : null}
+        </React.Fragment>
+      ))}
+      {query.hasNextPage ? (
+        <button
+          type="button"
+          disabled={query.fetchStatus !== "idle"}
+          onClick={() => {
+            void query.loadMore();
+          }}
+        >
+          查看更多同号安排
+        </button>
+      ) : null}
       {selectedVisible ? null : <p role="alert">所选规则已不可用，请重新选择。</p>}
       {selectionError === null ? null : <p role="alert">{selectionError}</p>}
     </fieldset>

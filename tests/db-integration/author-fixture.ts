@@ -13,6 +13,8 @@ import {
   createDbClient,
   createIdempotentUnitOfWork,
   createPgTransactions,
+  createRuleService,
+  createMaterialService,
   loadDbPoolConfigFromEnv,
   type TenantContext,
   type DbClient,
@@ -28,6 +30,7 @@ import {
   draftDiscardToResponse,
   toChapterConflictCurrent
 } from "../../apps/api/src/lib/wire/chapter-mapper.ts";
+import { planSummary } from "../../apps/api/src/lib/wire/material-mapper.ts";
 import { ruleRecordToResource } from "../../apps/api/src/lib/wire/rule-mapper.ts";
 
 export interface AuthorBook extends TenantContext {
@@ -86,7 +89,15 @@ export async function openAuthorFixture(): Promise<AuthorFixture> {
     });
     const config = loadAppConfig({ NODE_ENV: "test" });
     // 只接本夹具实际请求的业务路由，模型与外部存储写端口不可达。
-    const app = createApp({ config, authService, chapterService } as AppDeps);
+    const ruleService = createRuleService({ ...tx, ...uow, toRuleSnapshot: ruleRecordToResource });
+    const materialService = createMaterialService({
+      ...tx,
+      ...uow,
+      toChapterConflictCurrent,
+      toRuleConflictCurrent: ruleRecordToResource,
+      toPlanSnapshot: planSummary
+    });
+    const app = createApp({ config, authService, chapterService, ruleService, materialService } as AppDeps);
     const sql = client.system;
     return {
       sql,

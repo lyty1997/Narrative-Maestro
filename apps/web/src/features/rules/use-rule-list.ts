@@ -78,7 +78,11 @@ class RulePageChain {
     ) {
       throw new RuleListProjectionError("Rule cursor 无法推进或发生回环");
     }
-    if (scope.chapterNumber !== null && (page.items.length > 1 || page.next_cursor !== null))
+    if (
+      scope.chapterNumber !== null &&
+      scope.volumeId !== null &&
+      (page.items.length > 1 || page.next_cursor !== null)
+    )
       throw new RuleListProjectionError("唯一章节的 Rule 查询返回多行或额外页");
     for (const rule of page.items) {
       const id = rule.id.toLowerCase();
@@ -166,6 +170,9 @@ export async function readFreshRuleChapter(
   signal.throwIfAborted();
   if (isRetiredSessionQueryClient(client)) throw new DOMException("Session 已轮换", "AbortError");
   const rows = projectAuthoritativeRules(data, scope);
+  // 旧冲突回执可能缺少默认卷。不得按排序或分页的第一条自动选定安排。
+  if (rows.length > 1 || data.pages.at(-1)?.next_cursor != null)
+    throw new RuleListProjectionError("多个卷使用了相同章号，请选择卷后重试");
   return rows[0] ?? null;
 }
 

@@ -20,7 +20,10 @@ import type {
 } from "@narrative-maestro/core";
 
 import { createApp } from "../../apps/api/src/app.ts";
-import { createUnexpectedChapterService } from "../helpers/chapter-service.ts";
+import {
+  createUnexpectedMaterialService,
+  createUnexpectedChapterService
+} from "../helpers/chapter-service.ts";
 import { createUnexpectedOutlineService } from "../helpers/outline-service.ts";
 import { createUnexpectedDirectorSideService } from "../helpers/director-side-service.ts";
 import { createUnexpectedReviewerService } from "../helpers/reviewer-service.ts";
@@ -131,6 +134,7 @@ function buildApp(overrides: Partial<DirectorService> = {}) {
     ...overrides
   };
   return createApp({
+    materialService: createUnexpectedMaterialService(),
     authService,
     projectService,
     chapterService,

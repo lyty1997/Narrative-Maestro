@@ -13,6 +13,7 @@ import { chromium, type Browser } from "playwright-core";
 import postgres from "postgres";
 import { createGiteaClient } from "../../packages/core/src/adapters/gitea/client.ts";
 import { chapterEnvironment, observe, prepareChapter, capture } from "./chapter-fixture.ts";
+import { checkPlanChoice } from "./plan-choice.ts";
 import { createInWorkspace } from "./m1-workspace.ts";
 import {
   approve,
@@ -129,6 +130,7 @@ async function exercise(browser: Browser, scenario: Scenario, width: number): Pr
     traffic.check(expected, direction);
     await verifyCommands(sql, fixture.chapter.project_id, traffic.writes);
     const journey = await workspace?.verify();
+    if (workspace) await checkPlanChoice(page, fixture, env, shots);
     const result = {
       scenario,
       journey,

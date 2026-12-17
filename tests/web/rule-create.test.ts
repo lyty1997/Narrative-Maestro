@@ -81,10 +81,10 @@ function envelope(data: unknown, status = 200, page?: unknown): Response {
     { status, headers: { "content-type": "application/json" } }
   );
 }
-function conflict(): ApiError {
+function conflict(volume?: string): ApiError {
   return new ApiError({
     errorCode: "rule.chapter_conflict",
-    params: {},
+    params: volume ? { volume_id: volume } : {},
     httpStatus: 409,
     requestId: REQUEST,
     traceId: TRACE
@@ -430,7 +430,7 @@ describe("Rule create", () => {
     expect(state.error).toBeInstanceOf(Error);
   });
 
-  it("章节冲突保留表单，只查询章节并展示已有卷，不伪造 current", async () => {
+  it("显式选卷遇同号冲突只查该卷，拒绝其他卷的安排", async () => {
     const client = appClient();
     const execute = vi.fn<NonNullable<RuleCreateDependencies["execute"]>>().mockRejectedValue(conflict());
     const findConflict = vi
@@ -439,11 +439,12 @@ describe("Rule create", () => {
     const owner = controller(client, { execute, findConflict });
     owner.setForm({ ...form(), volume_id: VOLUME });
     await owner.submit();
-    expect(findConflict).toHaveBeenCalledWith(client, PROJECT, 2, expect.any(AbortSignal));
+    expect(findConflict).toHaveBeenCalledWith(client, PROJECT, 2, expect.any(AbortSignal), VOLUME);
     expect(owner.getSnapshot()).toMatchObject({
       kind: "editing",
       form: { volume_id: VOLUME },
-      conflictRule: { id: RULE, volume_id: VOLUME2 },
+      conflictRule: null,
+      conflictRefreshError: expect.any(Error) as Error,
       error: { errorCode: "rule.chapter_conflict" }
     });
     expect(client.getQueryData(qk.rules(PROJECT, {}))).toBeUndefined();
@@ -453,7 +454,7 @@ describe("Rule create", () => {
     expect(owner.getSnapshot()).toMatchObject({ kind: "editing", conflictRule: null });
   });
 
-  it("章节冲突通过真实列表端点重查所有卷的精确章节", async () => {
+  it("未指定卷发生冲突，用回执提供的默认卷重读", async () => {
     const calls: string[] = [];
     vi.stubGlobal(
       "fetch",
@@ -465,18 +466,44 @@ describe("Rule create", () => {
       })
     );
     const client = appClient();
-    const owner = controller(client, { execute: () => Promise.reject(conflict()) });
-    owner.setForm({ ...form(), volume_id: VOLUME });
+    const owner = controller(client, { execute: () => Promise.reject(conflict(VOLUME2)) });
+    owner.setForm(form());
     await owner.submit();
     expect(calls).toHaveLength(1);
     const url = new URL(calls[0] ?? "", "https://example.invalid");
     expect(url.searchParams.get("chapter_number")).toBe("2");
-    expect(url.searchParams.has("volume_id")).toBe(false);
+    expect(url.searchParams.get("volume_id")).toBe(VOLUME2);
     expect(owner.getSnapshot()).toMatchObject({
       kind: "editing",
       conflictRule: { id: RULE, volume_id: VOLUME2 }
     });
-    expect(client.getQueryData(qk.rules(PROJECT, { chapter_number: 2, volume_id: null }))).toBeDefined();
+    expect(client.getQueryData(qk.rules(PROJECT, { chapter_number: 2, volume_id: VOLUME2 }))).toBeDefined();
+    owner.setForm({ ...form(), volume_id: VOLUME });
+    expect(owner.getSnapshot()).toMatchObject({ conflictRule: null });
+  });
+
+  it("缺少卷的旧回执不能用跨卷同号列表的第一行冒充冲突结果", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() =>
+        Promise.resolve(
+          envelope([resource(), { ...resource(VOLUME2), id: VOLUME2 }], 200, {
+            cursor: null,
+            next_cursor: null,
+            limit: 20,
+            has_more: false
+          })
+        )
+      )
+    );
+    const owner = controller(appClient(), { execute: () => Promise.reject(conflict()) });
+    owner.setForm(form());
+    await owner.submit();
+    expect(owner.getSnapshot()).toMatchObject({
+      kind: "editing",
+      conflictRule: null,
+      conflictRefreshError: expect.any(Error) as Error
+    });
   });
 
   it("同项目写入取消冲突重读后不展示回滚行，保留草稿和精确重读入口", async () => {
@@ -595,7 +622,7 @@ describe("Rule create", () => {
       );
     vi.stubGlobal("fetch", fetchMock);
     const client = appClient();
-    const filters = { chapter_number: 2, volume_id: null };
+    const filters = { chapter_number: 2, volume_id: VOLUME2 };
     const old = client
       .infiniteQuery(createRuleListInfiniteQueryOptions(PROJECT, filters, fetchRuleListPage))
       .catch(() => undefined);
@@ -603,7 +630,7 @@ describe("Rule create", () => {
       expect(fetchMock).toHaveBeenCalledTimes(1);
     });
     const owner = controller(client, { execute: () => Promise.reject(conflict()) });
-    owner.setForm({ ...form(), volume_id: VOLUME });
+    owner.setForm({ ...form(), volume_id: VOLUME2 });
     await owner.submit();
     expect(owner.getSnapshot()).toMatchObject({ kind: "editing", conflictRule: { volume_id: VOLUME2 } });
     finishOld?.(

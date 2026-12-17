@@ -20,7 +20,10 @@ import type {
 import { DomainError } from "@narrative-maestro/core";
 
 import { createApp } from "../../apps/api/src/app.ts";
-import { createUnexpectedChapterService } from "../helpers/chapter-service.ts";
+import {
+  createUnexpectedMaterialService,
+  createUnexpectedChapterService
+} from "../helpers/chapter-service.ts";
 import { createUnexpectedOutlineService } from "../helpers/outline-service.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
 import { createUnexpectedDirectorSideService } from "../helpers/director-side-service.ts";
@@ -165,6 +168,7 @@ function buildApp(
   chapterOverrides: Readonly<Partial<ChapterService>> = {}
 ) {
   return createApp({
+    materialService: createUnexpectedMaterialService(),
     authService,
     projectService,
     chapterService: { ...chapterService, ...chapterOverrides },

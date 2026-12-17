@@ -255,3 +255,29 @@
   padding: 1rem;
   color: #47614f;
 }
+
+.binding {
+  margin: 0.8rem 0;
+  padding: 0.8rem;
+  border-radius: 0.75rem;
+  background: #f1f7f4;
+  overflow-wrap: anywhere;
+}
+.binding select {
+  margin: 0.5rem 0;
+  padding: 0.55rem;
+  display: block;
+  width: 100%;
+  min-width: 0;
+  border: 1px solid #aac7ba;
+  border-radius: 0.5rem;
+  font: inherit;
+  color: inherit;
+  background: white;
+}
+.binding button + button {
+  margin-left: 0.4rem;
+}
+.original {
+  white-space: pre-wrap;
+}

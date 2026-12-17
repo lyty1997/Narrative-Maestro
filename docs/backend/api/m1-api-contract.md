@@ -1460,7 +1460,7 @@ subtree delete 可在显式命令上增加非默认 mode；restore、模板批�
 
 提交的作者意图引用了不存在、已软删或不属于当前租户和项目的大纲节点时，返回 404 `outline.not_found`。
 
-**Side effects**：在同一 PG 事务内写 `rules`、追加 `rules.created`，并冻结幂等成功快照。同一项目同一 `chapter_number` 只能存在一条未删除 Rule；唯一约束竞争统一返回 `rule.chapter_conflict`（普通 409，无 `current`）。
+**Side effects**：在同一 PG 事务内写 `rules`、追加 `rules.created`，并冻结幂等成功快照。按 §10.3 的独立计划，原位置提示在作品、卷、`chapter_number` 内只留一条未删除 Rule。只筛章号可以跨卷返回多条。卷内竞争统一返回 `rule.chapter_conflict`（普通 409，无 `current`，`params.volume_id` 为解析后的卷，旧回执可缺）。
 
 #### PATCH `/api/v1/rules/{rule_id}`
 
@@ -2507,7 +2507,7 @@ interface ChapterRevertRequest {
 | `outline.order_conflict` | 409 | 同级 order_index 冲突 |
 | `outline.has_children` | 409 | M1 叶子删除命令命中仍有 active 子节点的节点；不级联删除 |
 | `rule.not_found` | 404 | 规则不存在或跨租户 |
-| `rule.chapter_conflict` | 409 | 同一项目同一章节号已有未删除 Rule |
+| `rule.chapter_conflict` | 409 | 同一作品卷内该位置已有安排，或本次确认的计划或原章已有明确关联 |
 | `rule.revision_conflict` | 409 | 规则 revision 不一致 |
 | `volume.not_found` | 404 | 显式卷不存在、已删除、跨 tenant 或不属于当前项目 |
 | `chapter.not_found` | 404 | 章节不存在、已删除或跨租户 |
@@ -2660,6 +2660,10 @@ M1 API 相关任务完成时必须满足：
 | `POST C/draft/adoptions` · `chapter.draft.adopt` | 候选、章节和草稿版本、文件引用、动作、源和目标范围。按 Unicode 码点左闭右开，整章替换先对比 | 原依据仍匹配才把采纳、来源与新工作稿一起写入。冲突沿用精确版本码，其他过期选区返回 `409 director.proposal_stale`。不能按相同句子猜位置或重复应用 |
 
 **读取目录（#424）。** `GET P/catalog` 返回同一快照的 `catalog_revision`、`story_order_revision`、`numbering`（全书连续 `continuous` 或卷内重排 `per_volume`）和有序 `chapters`。每项含 `chapter_id`、`title`、`volume_id`、`display_number`、`effective_order`、`in_main_order`、`in_story`。显示号和有效顺序从 1 起算，两项归类独立。空作品返回空数组。仅改变编号策略不会推进剧情顺序版本。§7.5 的 `chapter_number` 继续表示不可复用的内部章号。
+
+**作者确认独立计划与原章的关联（#427）。** `POST P/materials/chapter_plan/{rule_id}/confirmations` 带计划的 `revision`、作者选定的 `chapter_id` 和 `chapter_revision`，使用 `material.confirm`。按作品、原章、计划核对可见性与准确版本。身份失配为相应资源 404，版本过期用既有章或安排版本冲突。已有明确归属再以不同操作重绑返回 `rule.chapter_conflict`。这次选择只确认关联，不改正文、批准状态或其他材料。
+
+返回 201 和该次历史条目。按 `GET P/materials/chapter_plan/{rule_id}/versions` 查列表，按其下 `/{version_id}` 读原件。条目记录身份、原章、双方版本、当时目录版本、操作、来源、发生时间和可恢复性。确认原件含当时位置和完整安排，原计划后续编辑不改变旧证据。旧建章断言和单次送审或写作的显式选用不产生这项关联，也不能越过已有明确归属。
 
 ### 10.4 送审、定稿、取消与恢复
 

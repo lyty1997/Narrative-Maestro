@@ -1,0 +1,43 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：统一核实原章与本章安排的稳定关联，隔离旧版 API 的单次显式选用。
+ */
+
+import type { RuleId } from "../context.ts";
+import type { TenantDb } from "../db/transaction.ts";
+import type { RuleRecord, ChapterRecord } from "../domain/records.ts";
+
+export type SelectedRule = RuleRecord & { readonly confirmedChapterId?: string };
+export function matchesChapter(rule: Readonly<SelectedRule>, chapter: Readonly<ChapterRecord>): boolean {
+  if (rule.projectId !== chapter.projectId || rule.tenantId !== chapter.tenantId) return false;
+  if (rule.confirmedChapterId !== undefined) return rule.confirmedChapterId === chapter.id;
+  return rule.volumeId === chapter.volumeId && rule.chapterNumber === chapter.chapterNumber;
+}
+
+export async function linkStatus(
+  tx: TenantDb,
+  chapter: Readonly<ChapterRecord>,
+  ruleId: RuleId
+): Promise<"confirmed" | "unbound" | "conflict"> {
+  const links = await tx.materials.links(chapter.projectId, ruleId, chapter.id);
+  if (links.length === 0) return "unbound";
+  return links.length === 1 && links[0]?.chapterId === chapter.id && links[0].ruleId === ruleId
+    ? "confirmed"
+    : "conflict";
+}
+
+// §7 要求显式传入规则 ID。旧的单次选用只能用于尚未关联的两端，不产生长期关系。
+export async function selectChapterRule(
+  tx: TenantDb,
+  chapter: Readonly<ChapterRecord>,
+  ruleId: RuleId,
+  lock = false
+): Promise<SelectedRule | null> {
+  const rule = lock ? await tx.rules.lockRuleForReviewBasis(ruleId) : await tx.rules.findRuleById(ruleId);
+  if (rule?.projectId !== chapter.projectId || rule.tenantId !== chapter.tenantId) return null;
+  const status = await linkStatus(tx, chapter, rule.id);
+  if (status === "conflict") return null;
+  if (status === "confirmed") return { ...rule, confirmedChapterId: chapter.id };
+  return matchesChapter(rule, chapter) ? rule : null;
+}

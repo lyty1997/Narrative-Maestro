@@ -41,6 +41,7 @@ export async function startApiServer(bind?: { port: number; hostname: string }):
     cliService: container.cliService,
     projectService: container.projectService,
     chapterService: container.chapterService,
+    materialService: container.materialService,
     ruleService: container.ruleService,
     outlineService: container.outlineService,
     directorService: container.directorService,

@@ -489,14 +489,15 @@ describe("RuleService 真 PG", () => {
   it("同项目同章 duplicate → rule.chapter_conflict(final)，同 key 重放冻结原 409", async () => {
     const ctx = await seedTenant();
     const projectId = await seedProject(ctx);
-    await service.createRule(ctx, mkReq(), mkCmd(projectId, 7, "原细纲"), mkOpts());
+    const original = await service.createRule(ctx, mkReq(), mkCmd(projectId, 7, "原细纲"), mkOpts());
+    if (original.replayed) throw new Error("意外重放");
     const duplicate = mkCmd(projectId, 7, "重复细纲");
     const opts = mkOpts();
 
     await expect(service.createRule(ctx, mkReq(), duplicate, opts)).rejects.toMatchObject({
       code: "rule.chapter_conflict",
       httpStatus: 409,
-      params: { project_id: projectId, chapter_number: 7 }
+      params: { project_id: projectId, chapter_number: 7, volume_id: original.result.volumeId }
     });
     const replay = await service.createRule(ctx, mkReq(), duplicate, opts);
     expect(replay).toEqual({
@@ -504,7 +505,7 @@ describe("RuleService 真 PG", () => {
       responseStatus: 409,
       responseBody: {
         error_code: "rule.chapter_conflict",
-        params: { project_id: projectId, chapter_number: 7 }
+        params: { project_id: projectId, chapter_number: 7, volume_id: original.result.volumeId }
       }
     });
     expect((await service.listRules(ctx, projectId, { limit: 50 })).items).toHaveLength(1);

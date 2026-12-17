@@ -11,7 +11,10 @@ import { test } from "vitest";
 import type { AuthService, ChapterService, ProjectService, RuleService } from "@narrative-maestro/core";
 
 import { createApp } from "../../apps/api/src/app.ts";
-import { createUnexpectedChapterService } from "../helpers/chapter-service.ts";
+import {
+  createUnexpectedMaterialService,
+  createUnexpectedChapterService
+} from "../helpers/chapter-service.ts";
 import { createUnexpectedOutlineService } from "../helpers/outline-service.ts";
 import { createUnexpectedDirectorSideService } from "../helpers/director-side-service.ts";
 import { createUnexpectedReviewerService } from "../helpers/reviewer-service.ts";
@@ -45,6 +48,7 @@ const config = loadAppConfig({ NODE_ENV: "test" });
 // 它守住 API 最小运行契约：路由注册、中间件链和 JSON 响应必须能一起工作。
 test("GET /healthz returns the API health contract", async () => {
   const app = createApp({
+    materialService: createUnexpectedMaterialService(),
     authService: stubAuthService,
     projectService: stubProjectService,
     chapterService: stubChapterService,

@@ -19,6 +19,7 @@ import type {
   OutlineService,
   ProjectService,
   ReviewerService,
+  MaterialService,
   RuleService,
   WriterGenerationService
 } from "@narrative-maestro/core";
@@ -36,6 +37,7 @@ import { createGrantRoutes, createCatalogGrantRoutes } from "./routes/cli-grants
 import { createDirectorRoutes } from "./routes/director.ts";
 import { createProjectRoutes } from "./routes/projects.ts";
 import { createOutlineRoutes } from "./routes/outlines.ts";
+import { createMaterialRoutes } from "./routes/materials.ts";
 import { createRuleRoutes } from "./routes/rules.ts";
 import type { AppEnv } from "./types.ts";
 
@@ -44,6 +46,7 @@ export interface AppDeps {
   readonly authService: AuthService;
   readonly projectService: ProjectService;
   readonly chapterService: ChapterService;
+  readonly materialService: MaterialService;
   readonly ruleService: RuleService;
   readonly outlineService: OutlineService;
   readonly directorService: DirectorService;
@@ -87,6 +90,7 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
   // 在认证前登记，同时覆盖未登录、冲突和成功响应，防止同一浏览器换号后复用正文或目录。
   for (const path of [
     "/api/v1/projects/:projectId/catalog",
+    "/api/v1/projects/:projectId/materials/*",
     "/api/v1/chapters/:chapterId",
     "/api/v1/chapters/:chapterId/*"
   ]) {
@@ -108,6 +112,7 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
   }
   app.route("/api/v1/auth", createAuthMeRoutes());
   app.route("/api/v1/projects", createDirectorRoutes(deps));
+  app.route("/api/v1/projects", createMaterialRoutes(deps.materialService));
   app.route("/api/v1/projects", createProjectRoutes(deps));
   app.route("/api/v1/outlines", createOutlineRoutes(deps));
   app.route("/api/v1/chapters", createChapterRoutes(deps));

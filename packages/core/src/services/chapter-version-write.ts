@@ -39,6 +39,7 @@ import { appendAutoReviewRequest, reviewSubmissionStream } from "./auto-review-t
 import type { AutoReviewWakeSink } from "./auto-review-trigger.ts";
 import { ChapterReviewResubmittedV1Schema } from "../domain/auto-review-events.ts";
 import type { ChapterReviewOperationContext } from "./chapter-review-basis.ts";
+import { linkStatus } from "./chapter-plan.ts";
 import { requireReviewedCurrentRule } from "./chapter-review-basis.ts";
 import {
   applySubmitForReview,
@@ -306,6 +307,10 @@ export function buildVersionTx2Handler<E extends VersionEffect>(
       const chapter = await requireVisibleChapter(tx, chapterId);
       // 与 Writer 一致，先锁 Rule 再锁章节，避免 Rule PATCH 越过最终提交边界。
       await requireReviewedCurrentRule(tx, chapter, true);
+    } else if (effect.reviewBasis !== null) {
+      const chapter = await requireVisibleChapter(tx, chapterId);
+      if ((await linkStatus(tx, chapter, effect.reviewBasis.rule_id)) === "conflict")
+        throw new DomainError("rule.not_found", { params: { rule_id: effect.reviewBasis.rule_id } });
     }
     // step0 无变化短路（D10 / review #1）：reused 且版本行已存在 → 不新增版本/事件，按操作语义收口后返回既有版本。
     if (effect.versionAction !== "created") {
@@ -437,7 +442,8 @@ export function createChapterOp(
         if (
           rule?.projectId !== command.projectId ||
           rule.chapterNumber !== command.chapterNumber ||
-          rule.volumeId !== volume.id
+          rule.volumeId !== volume.id ||
+          (await tx.materials.links(command.projectId, ruleId)).length > 0
         ) {
           throw new DomainError("rule.not_found", { params: { rule_id: ruleId } });
         }

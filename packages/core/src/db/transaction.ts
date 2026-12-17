@@ -21,6 +21,7 @@ import type { CommandContext, TenantContext } from "../context.ts";
 import type { AuthRepository } from "../repositories/auth-repository.ts";
 import type { AutoReviewScanRepository } from "../repositories/auto-review-scan-repository.ts";
 import type { AutoReviewProjectionRepository } from "../repositories/auto-review-projection-repository.ts";
+import type { MaterialRepository } from "../repositories/material-repository.ts";
 import type { CatalogRepository } from "../repositories/catalog-repository.ts";
 import type { ChapterRepository } from "../repositories/chapter-repository.ts";
 import type { CliRepository, CliIdentityReader } from "../repositories/cli-repository.ts";
@@ -50,6 +51,7 @@ export interface TenantDb {
   outlines: OutlineRepository;
   chapters: ChapterRepository;
   catalog: CatalogRepository;
+  materials: MaterialRepository;
   // chapter_versions 台账（A.11）：与 chapters 同租户事务内写，append chapter.published 同事务原子（§7.2）。
   chapterVersions: ChapterVersionRepository;
   // Reviewer 完整内部报告历史；#130 与事件/章节状态在本 tenant transaction 内原子组合。

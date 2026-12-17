@@ -53,7 +53,10 @@ import {
 } from "../../apps/api/src/lib/wire/outline-mapper.ts";
 import { ruleRecordToResource } from "../../apps/api/src/lib/wire/rule-mapper.ts";
 import * as schema from "../../packages/core/src/db/schema.ts";
-import { createUnexpectedChapterService } from "../helpers/chapter-service.ts";
+import {
+  createUnexpectedMaterialService,
+  createUnexpectedChapterService
+} from "../helpers/chapter-service.ts";
 import { createUnexpectedDirectorSideService } from "../helpers/director-side-service.ts";
 import { createUnexpectedReviewerService } from "../helpers/reviewer-service.ts";
 
@@ -140,6 +143,7 @@ function makeApp(ctx: TenantContext, override?: OutlineService) {
     endSession: () => Promise.resolve()
   };
   return createApp({
+    materialService: createUnexpectedMaterialService(),
     authService,
     outlineService:
       override ??

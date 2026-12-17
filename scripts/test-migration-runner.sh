@@ -196,6 +196,7 @@ for down in \
   packages/core/migrations/0013_rule_json_replay_boundary.down.sql \
   packages/core/migrations/0014_review_report_basis.down.sql \
   packages/core/migrations/0018_auto_review_workset.down.sql \
+  packages/core/migrations/0030_plan_links.down.sql \
   packages/core/migrations/0029_chapter_catalog.down.sql \
   packages/core/migrations/0028_cli_history.down.sql \
   packages/core/migrations/0027_cli_director.down.sql \
@@ -646,6 +647,44 @@ if output="$(psql_db "$BROKEN_DB" < "$catalog_paths.down.sql" 2>&1)"; then
 fi
 assert_contains "$output" "cannot remove changed chapter catalog" "防止丢失新目录"
 assert_equals "$(psql_db "$BROKEN_DB" -tAX <<< "SELECT file_path FROM chapters WHERE catalog_position=1")" "chapters/v01/ch10001.md" "降级拒绝后保留原章"
+
+echo "▶ #427 同号旧章、旧安排和建章提示不能补造作者确认"
+plan_links=packages/core/migrations/0030_plan_links
+psql_db "$BROKEN_DB" <<'SQL'
+ALTER TABLE tenants ADD COLUMN owner_user_id uuid;
+UPDATE tenants SET owner_user_id=(SELECT id FROM users LIMIT 1);
+ALTER TABLE tenant_members ADD PRIMARY KEY(tenant_id,user_id);
+INSERT INTO tenant_members SELECT id,owner_user_id,'owner' FROM tenants;
+CREATE TABLE rules(tenant_id uuid,project_id uuid,id uuid,volume_id uuid,chapter_number integer,deleted_at timestamptz,UNIQUE(tenant_id,project_id,id));
+CREATE UNIQUE INDEX rules_tenant_project_chapter_active_idx ON rules(tenant_id,project_id,chapter_number) WHERE deleted_at IS NULL;
+INSERT INTO rules SELECT tenant_id,project_id,gen_random_uuid(),volume_id,chapter_number FROM chapters WHERE deleted_at IS NULL;
+SQL
+for pass in 1 2; do
+  map_migration_test_file "$plan_links.sql" | psql_db "$BROKEN_DB"
+  assert_equals "$(psql_db "$BROKEN_DB" -tAX <<< 'SELECT (SELECT count(*) FROM rules),(SELECT count(*) FROM material_versions)')" "1|0" "旧安排无关联 $pass"
+  if [[ $pass == 1 ]]; then
+    psql_db "$BROKEN_DB" < "$plan_links.down.sql"
+    psql_db "$BROKEN_DB" < "$plan_links.down.sql"
+  fi
+done
+psql_db "$BROKEN_DB" <<< 'INSERT INTO rules SELECT tenant_id,project_id,gen_random_uuid(),gen_random_uuid(),chapter_number FROM rules'
+if output="$(psql_db "$BROKEN_DB" < "$plan_links.down.sql" 2>&1)"; then
+  echo "✗ 0030 意外丢失跨卷同号安排" >&2
+  exit 1
+fi
+assert_contains "$output" "cannot remove plan links" "旧约束无法还原时拒绝降级"
+psql_db "$BROKEN_DB" <<'SQL'
+DELETE FROM rules WHERE NOT EXISTS(SELECT FROM chapters c WHERE c.volume_id=rules.volume_id);
+INSERT INTO material_versions(id,tenant_id,user_id,project_id,rule_id,chapter_id,revision,chapter_revision,catalog_revision,operation,original,trace_id)
+SELECT gen_random_uuid(),r.tenant_id,t.owner_user_id,r.project_id,r.id,c.id,1,1,1,'link','{}',gen_random_uuid()
+  FROM rules r JOIN tenants t ON t.id=r.tenant_id JOIN chapters c ON c.volume_id=r.volume_id;
+SQL
+if output="$(psql_db "$BROKEN_DB" < "$plan_links.down.sql" 2>&1)"; then
+  echo "✗ 0030 意外删除作者确认" >&2
+  exit 1
+fi
+assert_contains "$output" "cannot remove plan links" "作者确认不可删除"
+assert_equals "$(psql_db "$BROKEN_DB" -tAX <<< 'SELECT count(*) FROM material_versions')" "1" "拒绝降级仍保留依据"
 
 echo "▶ 用真实 PostgreSQL 畸形账本验证查询失败必须阻断"
 psql_db "$BROKEN_DB" <<'SQL'

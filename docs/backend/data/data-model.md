@@ -790,7 +790,7 @@ event_store "1" <-- "*" event_store : cause_event_id
 | `projects` | `index(tenant_id, updated_at desc, id desc) where deleted_at is null`；`index(tenant_id, status, updated_at desc, id desc) where deleted_at is null`；`unique(tenant_id, title) where deleted_at is null`；`unique(git_repo_path)`；未来如加 `slug`，加 `unique(tenant_id, slug) where deleted_at is null` | 同一租户下未删除项目标题不允许重复；标题写入前必须 `trim`，软删除项目不继续占用标题。`git_repo_path` 全局唯一，确保一个项目只绑定一个 Gitea 仓库路径。 |
 | `outlines` | `unique(tenant_id, project_id, id)`；`index(tenant_id, project_id, parent_id, order_index, id) where deleted_at is null`；`unique nulls not distinct(tenant_id, project_id, parent_id, order_index) where deleted_at is null`；复合自 FK `(tenant_id, project_id, parent_id) → outlines(tenant_id, project_id, id)` | 同一父节点下排序不能撞车，根层 NULL 同样唯一；复合 FK 从结构上禁止跨项目挂父节点；同级标题允许重复。 |
 | `volumes` | `unique(tenant_id, project_id, volume_number) where deleted_at is null`；`unique(tenant_id, project_id, id)`（供同项目复合 FK） | 同一项目内卷号唯一；active `volume_number=1` 是项目默认卷。partial unique 索引同时承载默认卷与按卷号查询，不再维护列、顺序和谓词完全相同的普通索引。 |
-| `rules` | `unique(tenant_id, project_id, chapter_number) where deleted_at is null`；`index(tenant_id, project_id, chapter_number, id) where deleted_at is null`；`index(tenant_id, project_id, volume_id, chapter_number, id) where deleted_at is null` | 一章只有一份当前细纲 / 写作规则；两个索引分别支持全项目与按卷的 keyset 列表。 |
+| `rules` | `unique(tenant_id, project_id, volume_id, chapter_number) where deleted_at is null`；`index(tenant_id, project_id, chapter_number, id) where deleted_at is null`；`index(tenant_id, project_id, volume_id, chapter_number, id) where deleted_at is null` | 卷内同一原位置只建一份活动计划。两个索引分别支持全项目与按卷的 keyset 列表。 |
 | `chapters` | `unique(tenant_id, project_id, chapter_number)`（**全量、含软删行**，code review #2：chapter_number 永不复用，使按号拼的 git 文件路径稳定、且 rules↔chapter_number 关联不被软删复用号串台）；`unique(tenant_id, project_id, id)`（供 review report 同项目复合 FK）；`index(tenant_id, project_id, status, chapter_number) where deleted_at is null`；`index(tenant_id, project_id, volume_id, chapter_number) where deleted_at is null`；`index(tenant_id, project_id, draft_updated_at desc, id desc) where draft_content_temp is not null and deleted_at is null` | 支持章节号唯一（永不复用）、按状态筛选、卷内排序、恢复未提交草稿，并从结构上阻止审核报告串接同租户另一项目的章节。 |
 | `characters` / `locations` / `items` / `factions` | `unique(tenant_id, project_id, name) where deleted_at is null`；`index(tenant_id, project_id, name) where deleted_at is null` | 强命名实体在同一项目内不允许同名，降低图谱合并歧义。 |
 | `plotlines` | `index(tenant_id, project_id, type) where deleted_at is null` | 叙事线按类型筛选，不按名称唯一。 |
@@ -936,6 +936,8 @@ EXISTS (
 | 模型尝试 | 在外发前持久记录执行身份、原任务、授权上限、价格依据、月份及预留。每次物理尝试有唯一身份，与使用流水及待核状态关联。以[计量规范](../../cross-cutting/quota-billing.md)核对结算和释放，不能靠超时删除未决记录 |
 
 升级需验证旧数据可读、错配归属拒绝、完整性约束、迁移往返和同一原件并发决定。旧记录没有充分证据时保留原文和旧回执，不从章号、最新报告、相同正文或 `APPROVED` 推断批准。当前读取和正式写入遵循[章节版本服务](../services/chapter-publish-spec.md)。
+
+#427 的 0030 迁移沿用 `rules.id` 标识独立计划。调整按原位置防重的索引以保留不同卷的同号安排。`material_versions` 追加作者确认的关联原件，计划和原章用租户、作品复合外键校验，原章与计划各自只能有一次初始关联。记录双方版本、目录版本、原位置、完整约束与意图、操作者、追踪标识和时间。没有独立确认时保持未关联，旧号和建章断言不作回填依据。有跨卷同号或确认原件时阻止有损回退。
 
 ### 8.1 本机外部协作（#348，存储契约已确认）
 

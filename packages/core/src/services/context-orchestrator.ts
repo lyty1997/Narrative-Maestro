@@ -29,6 +29,7 @@ import type {
   RuleRecord,
   VolumeRecord
 } from "../domain/records.ts";
+import { matchesChapter, type SelectedRule } from "./chapter-plan.ts";
 import { ConflictDomainError, DomainError } from "../errors.ts";
 import { canonicalJson } from "./json-semantics.ts";
 import { sha256Hex } from "./content-hash.ts";
@@ -251,7 +252,7 @@ export interface WriterRecentChapterSource {
 export interface WriterContextSources {
   readonly project: ProjectRecord | null;
   readonly chapter: ChapterRecord | null;
-  readonly rule: RuleRecord | null;
+  readonly rule: SelectedRule | null;
   readonly volume: VolumeRecord | null;
   readonly recentChapters: readonly WriterRecentChapterSource[];
 }
@@ -706,8 +707,7 @@ function validateWriterSources(input: {
     currentRule.deletedAt !== null ||
     currentRule.id !== ruleId ||
     currentRule.projectId !== projectId ||
-    currentRule.volumeId !== chapter.volumeId ||
-    currentRule.chapterNumber !== chapter.chapterNumber
+    !matchesChapter(currentRule, chapter)
   ) {
     throw new DomainError("rule.not_found", { params: { rule_id: ruleId } });
   }

@@ -4,6 +4,7 @@
  * 文件摘要：以实际章节服务、Hono 和隔离 PostgreSQL 验证详情与草稿读写边界。
  */
 
+import { createUnexpectedMaterialService } from "../helpers/chapter-service.ts";
 import { Hono } from "hono";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
@@ -329,6 +330,7 @@ describe("Chapter 详情与草稿 Hono + PG", () => {
     });
     const authService = createAuthService({ withSystemTransaction, sessionTtlMs: config.session.ttlMs });
     const app = createApp({
+      materialService: createUnexpectedMaterialService(),
       authService,
       chapterService,
       projectService: {
