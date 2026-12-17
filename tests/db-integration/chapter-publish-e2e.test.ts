@@ -25,6 +25,7 @@ import {
   toChapterConflictCurrent,
   draftDiscardToResponse
 } from "../../apps/api/src/lib/wire/chapter-mapper.ts";
+import { defineCurrentApprovalHistory } from "../helpers/current-approval-history.ts";
 import { defineDraftCleanupRaces } from "../helpers/chapter-draft-race.ts";
 
 import {
@@ -360,6 +361,20 @@ describe.skipIf(!giteaConfigured)("A.11-P6 真 Gitea + 真 PG e2e", () => {
   }
 
   // ── 矩阵 ─────────────────────────────────────────────────────────────────────
+  defineCurrentApprovalHistory(async () => {
+    const ctx = await seedTenant();
+    const projectId = await createRealProject(ctx);
+    const chapterId = await createChapter(ctx, projectId, 1);
+    return {
+      ctx,
+      projectId,
+      chapterId,
+      client,
+      chapterService,
+      withTenantTransaction,
+      seedDraft: (text, revision) => saveDraft(ctx, chapterId, text, revision)
+    };
+  });
   defineDraftCleanupRaces(async () => {
     const ctx = await seedTenant();
     const projectId = await createRealProject(ctx);
