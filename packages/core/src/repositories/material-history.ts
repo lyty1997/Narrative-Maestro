@@ -51,7 +51,21 @@ export interface MaterialEntry extends MaterialTarget {
   readonly name: string | null;
   readonly createdAt: Date;
 }
+export type ReferencePurpose = "review" | "approval" | "import" | "dispute" | "unsynced";
+export interface MaterialReference extends MaterialTarget {
+  readonly snapshotId: string;
+  readonly purpose: ReferencePurpose;
+  readonly referenceId: string;
+}
+export interface PrunedHistory {
+  readonly points: number;
+  readonly snapshots: number;
+}
 export interface MaterialHistoryRepository {
+  protectSnapshot(reference: MaterialReference): Promise<boolean>;
+  releaseSnapshot(reference: MaterialReference): Promise<boolean>;
+  readReference(reference: MaterialReference): Promise<MaterialCopy | null>;
+  pruneHistory(target: MaterialTarget): Promise<PrunedHistory>;
   recordEdit(ctx: TenantContext, before: MaterialCopy | null, after: MaterialCopy): Promise<void>;
   retain(input: RetainInput): Promise<MaterialEntry>;
   listHistory(target: MaterialTarget, query: PageQuery): Promise<Page<MaterialEntry>>;

@@ -370,4 +370,26 @@ if output="$(psql_db "$TEST_DB" < "$stages_down" 2>&1)"; then
 fi
 grep -Fq 'cannot remove material stages' <<< "$output"
 expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM material_history WHERE operation='day_end'")" "1" "保护阶段稿"
-echo "✓ 旧库升级、回退保护及 0020–0033 升级通过"
+link_migrations 34 34
+retention_down=packages/core/migrations/0034_material_retention.down.sql
+for pass in 1 2; do
+  (cd "$TEST_ROOT" && bash scripts/db-migrate.sh)
+  expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM material_history")" "3" "保留原件和独立用途"
+  if [[ "$pass" == 1 ]]; then
+    { cat "$retention_down"
+      printf "DELETE FROM nm_meta.schema_migrations WHERE version='0034_material_retention';\n"
+    } | psql_db "$TEST_DB"
+    psql_db "$TEST_DB" < "$retention_down"
+  fi
+done
+psql_db "$TEST_DB" <<'SQL'
+INSERT INTO material_references(tenant_id,user_id,project_id,kind,material_id,snapshot_id,purpose,reference_id)
+ SELECT tenant_id,user_id,project_id,kind,material_id,id,'review',gen_random_uuid() FROM material_snapshots;
+SQL
+if output="$(psql_db "$TEST_DB" < "$retention_down" 2>&1)"; then
+  echo "✗ 0034 回退丢失引用" >&2
+  exit 1
+fi
+grep -Fq 'cannot remove material references' <<< "$output"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM material_references")" "1" "保护原件引用"
+echo "✓ 旧库升级、回退保护及 0020–0034 升级通过"

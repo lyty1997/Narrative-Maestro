@@ -18,33 +18,43 @@ import type { DbTransaction } from "../../db/transaction.ts";
 import type {
   MaterialHistoryRepository,
   MaterialEntry,
+  MaterialReference,
   MaterialTarget,
   MaterialCopy,
   RetainInput
 } from "../material-history.ts";
+import {
+  material,
+  visibleHistory,
+  pruneHistory,
+  readReference,
+  releaseSnapshot,
+  protectSnapshot
+} from "./material-retention.ts";
 import { recordStage } from "./material-stage.ts";
 import { decodeAndParseCursor, encodeCursor, PostgresTimestamptzCursorSchema, toPage } from "./cursor.ts";
 
 const tenantId = sql`current_setting('app.tenant_id',true)::uuid`;
-const userId = sql`current_setting('app.user_id',true)::uuid`;
-function material(t: typeof history | typeof snapshots, scope: MaterialTarget) {
-  return and(
-    eq(t.tenantId, tenantId),
-    eq(t.userId, userId),
-    eq(t.projectId, scope.projectId),
-    eq(t.kind, scope.kind),
-    eq(t.materialId, scope.materialId)
-  );
-}
 export class PgMaterialHistory implements MaterialHistoryRepository {
   constructor(
     protected readonly tx: DbTransaction,
     private readonly clock: () => Date = () => new Date()
   ) {}
   async recordEdit(ctx: TenantContext, before: MaterialCopy | null, after: MaterialCopy) {
-    await recordStage(this.tx, ctx, before, after, this.clock(), (copy) =>
-      this.snapshot({ ...ctx, ...copy })
-    );
+    const now = this.clock();
+    await recordStage(this.tx, ctx, before, after, now, (copy) => this.snapshot({ ...ctx, ...copy }));
+  }
+  protectSnapshot(ref: MaterialReference) {
+    return protectSnapshot(this.tx, ref);
+  }
+  readReference(ref: MaterialReference) {
+    return readReference(this.tx, ref);
+  }
+  releaseSnapshot(ref: MaterialReference) {
+    return releaseSnapshot(this.tx, ref);
+  }
+  pruneHistory(target: MaterialTarget) {
+    return pruneHistory(this.tx, target, this.clock());
   }
   private async snapshot(input: TenantContext & MaterialCopy) {
     const { original, sourceRanges } = input;
@@ -146,7 +156,7 @@ export class PgMaterialHistory implements MaterialHistoryRepository {
       .from(history)
       .where(
         and(
-          material(history, target),
+          visibleHistory(target, this.clock()),
           cursor
             ? sql`(${history.createdAt},${history.revision},${history.id}) < (${cursor.created_at}::timestamptz,coalesce(${cursor.revision ?? null}::integer,${history.revision}),${cursor.id}::uuid)`
             : undefined
@@ -167,7 +177,7 @@ export class PgMaterialHistory implements MaterialHistoryRepository {
     const [record] = await this.tx
       .select()
       .from(history)
-      .where(and(material(history, target), eq(history.id, id)))
+      .where(and(visibleHistory(target, this.clock()), eq(history.id, id)))
       .limit(1);
     return record ?? null;
   }

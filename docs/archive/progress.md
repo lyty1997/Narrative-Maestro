@@ -7491,3 +7491,10 @@ Web 生产构建通过。Chrome 145 使用受控接口在 1440px 和 390px 各�
 - 一审按 `tests/db-integration/material-stage.test.ts` 从北京时间 23:25 开写，到 23:39:59.999、23:40、23:54:34、23:59:59.999 和次日 00:00，核对三类材料重连后均可逐字回读起点、两份阶段、前夜收尾与今晨首尾。隔夜同一原件两次留存。洛杉矶的夏季午夜也准确。旧断言曾把整个清单当关联、把已有收尾当新建回滚，改验具体操作和全新版本。三类“留灯→熄灯→留灯”都曾重复，按固定原文、依据和来源比较后去重。同文不同来源仍两份。验证同毫秒翻页、标题和约束、断连回滚、未改和原样保存不续期。
 - 二审 `tests/db-integration/material-stage-race.test.ts` 固定普通改写已锁住材料再发同版清空，初版两例 200/500，PG 40P01。条件写入先取得材料锁，再以旧行追加保全和更换收尾，失败一起回滚。原例两路均 200/409，只有胜方写入。中间一次保全位置错放到创建已由类型检查发现并修正。原大纲测试缺成员关系触发 23503，补足真实 owner 数据，未放宽归属校验。定向 `pnpm test:db material-stage material-history chapter-plan-link schema-guards chapter-detail-http rule-service outline-service` 132 项通过。
 - Node 22 `pnpm verify` 4279 通过、1 条件跳过，`pnpm test:db` 722 通过、3 条件跳过，`pnpm test:migrations` 和 `bash scripts/test-migration-0019.sh` 通过。旧确认和手留稿保真，有阶段稿时拒绝有损回退。无付费模型。#438 接续过期与引用保护，本机未同步文字仍由本机备份保管。
+
+### 2026-12-17 | #375 → #438 三十天清理的引用保护
+
+- 基线 `dev 4364ab3`。正文、大纲、安排 6 例过期仍返回 200 或继续列稿。0034 增加原件引用与行锁保护，`packages/core/src/repositories/pg/material-retention.ts` 按准确时点过滤，读操作零写入。实际改稿后分批清理该材料，也可在受管租户事务单独清理。真实 PostgreSQL 以 23:59:59.999 与次日零点两份记录为锚点，恰满 720 小时仍可取，+1ms 昨晚 404、今早 200，+2ms 才回收该原件。手留、清空前和活动稿仍可回读。
+- 一审用 `tests/db-integration/material-retention.test.ts` 验证审核、批准、迁入、争议与待同步依据依次解除，原文和来源到最后一份引用释放才回收。普通角色可加锁但不能更改原件，异作者读写拒绝。新增引用在途时另一事务跳过原件，提交后保护，回滚后重入可清。固定重复登记与解除的锁等待，先删引用会触发 PG 40P01，改为一律先锁原件再动引用，原例两个事务均完成。
+- 二审复现已有阶段点全部过期、活动版本随后因原样保存推进，原件未能回收。每日首笔编辑和独立清理复查无引用原件后旧版清除、当前正文仍在且不续期。134 点分 128 和 6 两批，首批未破坏后续引用，次批回收，重入零删除。清理中断无部分提交，空稿与来源保持。定向 `pnpm test:db material-retention material-stage material-history schema-guards chapter-plan-link` 76 过。
+- Node 22 `pnpm verify` 4279 通过、1 条件跳过，`pnpm test:db` 738 通过、3 条件跳过，`pnpm test:migrations` 和 `bash scripts/test-migration-0019.sh` 通过。旧确认、原件、手留和阶段稿保真，有引用时拒绝有损降级。引用用途用隔离夹具接真实仓储，未启动后续审核、迁入或定时任务。未送达服务端的文字仍由本机备份保管。无付费模型。交 #375 组合核实跨日共稿、重连、只读与并发。

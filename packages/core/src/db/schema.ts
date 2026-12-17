@@ -20,6 +20,7 @@ import { sql } from "drizzle-orm";
 import type {
   MaterialOriginal,
   MaterialKind,
+  ReferencePurpose,
   StageOperation,
   RetentionOperation
 } from "../repositories/material-history.ts";
@@ -314,6 +315,25 @@ export const materialPoints = pgTable("material_points", {
   traceId: uuid("trace_id"),
   createdAt: timestamp("created_at", { withTimezone: true, precision: 3 }).notNull().defaultNow()
 });
+export const materialReferences = pgTable(
+  "material_references",
+  {
+    tenantId: uuid("tenant_id").notNull(),
+    userId: uuid("user_id").notNull(),
+    projectId: uuid("project_id").notNull(),
+    kind: text("kind").$type<MaterialKind>().notNull(),
+    materialId: uuid("material_id").notNull(),
+    purpose: text("purpose").$type<ReferencePurpose>().notNull(),
+    referenceId: uuid("reference_id").notNull(),
+    snapshotId: uuid("snapshot_id").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true, precision: 3 }).notNull().defaultNow()
+  },
+  (t) => [
+    primaryKey({
+      columns: [t.tenantId, t.userId, t.projectId, t.kind, t.materialId, t.purpose, t.referenceId]
+    })
+  ]
+);
 export const materialStages = pgTable("material_stages", {
   ...pointIdentity(),
   kind: text("kind").$type<MaterialKind>().notNull(),

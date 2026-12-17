@@ -46,6 +46,7 @@ export interface AuthorBook extends TenantContext {
 }
 export interface AuthorFixture {
   readonly sql: DbClient["system"];
+  readonly appSql: DbClient["app"];
   readonly tx: WithTenantTransaction;
   readonly files: Map<string, string>;
   readonly author: () => Promise<AuthorBook>;
@@ -126,6 +127,7 @@ export async function openAuthorFixture(materialClock?: () => Date): Promise<Aut
     const sql = client.system;
     return {
       sql,
+      appSql: client.app,
       tx: tx.withTenantTransaction,
       files,
       close: () => client.close(),

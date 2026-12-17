@@ -4,17 +4,13 @@
  * 文件摘要：按作者时区在原写事务内固定阶段稿，在下次变化前始终保留已同步收尾。
  */
 
-import { and, desc, eq, inArray, sql, notExists, type SQL } from "drizzle-orm";
+import { and, desc, eq, inArray, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { createUuidV7 } from "@narrative-maestro/shared";
 import type { TenantContext } from "../../context.ts";
-import {
-  materialStages as stages,
-  materialSnapshots as snapshots,
-  materialPoints as points,
-  users
-} from "../../db/schema.ts";
+import { materialStages as stages, materialSnapshots as snapshots, users } from "../../db/schema.ts";
 import type { DbTransaction } from "../../db/transaction.ts";
+import { reclaimOne, pruneHistory } from "./material-retention.ts";
 import type { MaterialCopy } from "../material-history.ts";
 
 const interval = 15 * 60 * 1000;
@@ -51,25 +47,7 @@ async function removeTransient(tx: DbTransaction, previous: Mark) {
     .where(and(eq(stages.id, previous.id), eq(stages.operation, "day_end")))
     .returning({ id: stages.id });
   if (!removed) throw new Error("阶段稿收尾已变化");
-  await tx.delete(snapshots).where(
-    and(
-      eq(snapshots.id, previous.snapshotId),
-      notExists(
-        tx
-          .select({ id: points.id })
-          .from(points)
-          .where(
-            and(
-              eq(points.tenantId, previous.tenantId),
-              eq(points.userId, previous.userId),
-              eq(points.projectId, previous.projectId),
-              eq(points.snapshotId, previous.snapshotId)
-            )
-          )
-      ),
-      notExists(tx.select({ id: stages.id }).from(stages).where(eq(stages.snapshotId, previous.snapshotId)))
-    )
-  );
+  await reclaimOne(tx, previous, previous.snapshotId);
 }
 
 async function freeze(tx: DbTransaction, previous: Mark, operation: "day_start" | "checkpoint") {
@@ -139,4 +117,5 @@ export async function recordStage(
     operation: "day_end",
     snapshotId: await snapshot(after)
   });
+  await pruneHistory(tx, scope, createdAt, !previous);
 }
