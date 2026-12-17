@@ -44,6 +44,10 @@ describe("toIdempotencyRecord operation_type 边界", () => {
     "project.delete",
     "chapter.draft.save",
     "outline.update",
+    "material.version.read",
+    "cli.draft.adopt",
+    "chapter.draft.adoption",
+    "material.confirmation",
     "cli.context",
     "cli.submit",
     "future.operation"

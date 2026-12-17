@@ -31,10 +31,16 @@ const EXPECTED_OPERATION_TYPES = [
   "cli.catalog.authorize",
   "cli.catalog.revoke",
   "cli.director.chat",
-  "cli.director.reply"
+  "cli.director.reply",
+  "material.confirm",
+  "material.version.create",
+  "chapter.draft.adopt"
 ] as const satisfies readonly OperationType[];
 
 const ADDED_OPERATION_TYPES = [
+  "material.confirm",
+  "material.version.create",
+  "chapter.draft.adopt",
   "chapter.draft.discard",
   "outline.create",
   "outline.delete",
@@ -77,6 +83,23 @@ function relativeSourcesMatching(pattern: RegExp): readonly string[] {
 }
 
 describe("OperationType 持久幂等 ABI", () => {
+  it("三项作者写操作与 API §10.3 的对应 POST 精确对齐", () => {
+    const doc = readFileSync(path.join(REPO_ROOT, "docs/backend/api/m1-api-contract.md"), "utf8");
+    const section = doc.split("### 10.3 ")[1]?.split("### 10.4 ")[0] ?? "";
+    for (const [endpoint, operation] of [
+      [".../versions", "material.version.create"],
+      [".../confirmations", "material.confirm"],
+      ["C/draft/adoptions", "chapter.draft.adopt"]
+    ] as const) {
+      const row = section.split("\n").find((line) => line.includes("`POST " + endpoint + "`"));
+      const cell = row?.split("|")[1] ?? "";
+      const [paths, names] = cell.split(" · ");
+      const index = paths?.split("、").findIndex((entry) => entry.includes("`POST " + endpoint + "`")) ?? -1;
+      expect(index).toBeGreaterThanOrEqual(0);
+      expect(names?.trim().split("、")[index]).toBe("`" + operation + "`");
+      expect(OperationTypeSchema.parse(operation)).toBe(operation);
+    }
+  });
   it("本机写操作与 API §10.7 精确对应", () => {
     const doc = readFileSync(path.join(REPO_ROOT, "docs/backend/api/m1-api-contract.md"), "utf8");
     const section = doc.split("### 10.7 ")[1]?.split("## 关联文档")[0] ?? "";
@@ -105,6 +128,10 @@ describe("OperationType 持久幂等 ABI", () => {
 
   it.each([
     ...REMOVED_OPERATION_TYPES,
+    "material.version.read",
+    "cli.draft.adopt",
+    "chapter.draft.adoption",
+    "material.confirmation",
     "cli.context",
     "cli.project.search",
     "cli.receipt",

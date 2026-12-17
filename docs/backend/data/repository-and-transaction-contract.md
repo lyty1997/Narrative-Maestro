@@ -811,7 +811,10 @@ type OperationType =
   | "cli.catalog.authorize"
   | "cli.catalog.revoke"
   | "cli.director.chat"
-  | "cli.director.reply";
+  | "cli.director.reply"
+  | "material.confirm"
+  | "material.version.create"
+  | "chapter.draft.adopt";
 
 interface CommandContext {
   operationType: OperationType; // 业务操作标识；唯一约束与 request_hash 的权威来源
@@ -839,6 +842,10 @@ M1.C 由独立 shared ABI 叶子一次性收口该文件、根 export、exact-se
 其中单书授权与撤回已在 #411 使用。#413 提交、#512 书目授权及撤回、#513 对话提问及交回应在本清单验证通过后接入。
 读取材料、书目检索、回执查询和历史回看没有写入键。网页和 CLI 发起同一种对话操作时沿用同一操作名。
 网页可为作者提问生成键。交回成果与回答的操作键仅由前台 CLI 提供。每次写入和重放仍须验证当前授权。
+
+#519 独立登记[作者操作 §10.3](../api/m1-api-contract.md)中的确认关联、主动留稿和采纳。#427、#432、#452 依次使用
+`material.confirm`、`material.version.create` 和 `chapter.draft.adopt`。外部候选与站内候选共用作者采纳命令，
+外部助手没有采纳权限。材料列表、原文预览和普通暂存均不领持久操作键。
 
 `chapter.review` 的 M1 例外：key 固定 `chapter.review:<review.auto_requested.event_id>`，不是浏览器新建的用户操作 ID；受控 HTTP
 wake 也必须携同一 key/request ID。该例外只改变身份来源，不改变 `(tenant,user,operation,key)` 唯一作用域、request hash、

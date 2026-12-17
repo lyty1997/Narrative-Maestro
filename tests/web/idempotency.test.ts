@@ -30,16 +30,19 @@ describe("Web idempotency helper", () => {
     }
   });
 
-  it.each(["cli.contribution.create", "cli.director.reply"])(
-    "网页不能代外部助手生成或解析 %s 操作号",
-    (scope) => {
-      const key = scope + ":00000000-0000-7000-8000-000000000001";
-      expect(() => {
-        Reflect.apply(createIdempotencyKey, undefined, [scope]);
-      }).toThrow();
-      expect(() => parseIdempotencyKey(key)).toThrow();
-    }
-  );
+  it.each([
+    "cli.contribution.create",
+    "cli.director.reply",
+    "cli.draft.adopt",
+    "chapter.draft.save",
+    "material.version.read"
+  ])("网页拒绝为外部助手、普通暂存或读取生成和解析 %s 操作号", (scope) => {
+    const key = scope + ":00000000-0000-7000-8000-000000000001";
+    expect(() => {
+      Reflect.apply(createIdempotencyKey, undefined, [scope]);
+    }).toThrow();
+    expect(() => parseIdempotencyKey(key)).toThrow();
+  });
   it("允许浏览器生成用户审核决定 key", () => {
     const key = createIdempotencyKey("chapter.review.decision.create");
     expect(key.startsWith("chapter.review.decision.create:")).toBe(true);
@@ -54,6 +57,8 @@ describe("Web idempotency helper", () => {
   });
 
   it.each([
+    "chapter.draft.adoption:00000000-0000-7000-8000-000000000001",
+    "material.confirmation:00000000-0000-7000-8000-000000000001",
     "project.update:00000000-0000-7000-8000-000000000001",
     "project.create:00000000-0000-4000-8000-000000000001",
     "project.create:not-a-uuid",

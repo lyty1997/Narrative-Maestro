@@ -30,7 +30,10 @@ export const OPERATION_TYPES = [
   "cli.catalog.authorize",
   "cli.catalog.revoke",
   "cli.director.chat",
-  "cli.director.reply"
+  "cli.director.reply",
+  "material.confirm",
+  "material.version.create",
+  "chapter.draft.adopt"
 ] as const;
 
 export const OperationTypeSchema = z.enum(OPERATION_TYPES);
