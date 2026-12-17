@@ -19,7 +19,12 @@
  * 每个用例造全新 tenant/project（真仓 nm-platform/{projectId}），afterAll best-effort 删仓清理（dev Gitea 卫生）。
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { draftDiscardToResponse } from "../../apps/api/src/lib/wire/chapter-mapper.ts";
+import { planSummary } from "../../apps/api/src/lib/wire/material-mapper.ts";
+import { ruleRecordToResource } from "../../apps/api/src/lib/wire/rule-mapper.ts";
+import {
+  toChapterConflictCurrent,
+  draftDiscardToResponse
+} from "../../apps/api/src/lib/wire/chapter-mapper.ts";
 import { defineDraftCleanupRaces } from "../helpers/chapter-draft-race.ts";
 
 import {
@@ -31,6 +36,7 @@ import {
   createGiteaClient,
   createIdempotentUnitOfWork,
   createPgTransactions,
+  createMaterialService,
   createProjectService,
   createRuleService,
   loadDbPoolConfigFromEnv,
@@ -359,6 +365,181 @@ describe.skipIf(!giteaConfigured)("A.11-P6 真 Gitea + 真 PG e2e", () => {
     const projectId = await createRealProject(ctx);
     const chapterId = await createChapter(ctx, projectId, 1);
     return { client, ctx, chapterId, store: gitea };
+  });
+
+  it("#371 两卷同号、两窗口和软删重建均不改变 Gitea 原件或计划归属", async () => {
+    const ctx = await seedTenant();
+    const projectId = await createRealProject(ctx);
+    const detail = "桥头拾到🔑，留一封未拆的信。\r\n ";
+    const chapterId = await createChapter(ctx, projectId, 18, detail);
+    const chapter = await mustReadChapter(ctx, chapterId);
+    const volumeId = createUuidV7();
+    await client.system`insert into volumes(id,tenant_id,project_id,volume_number,title,chapter_range)
+      values(${volumeId},${ctx.tenantId},${projectId},2,'后卷','[1,50)')`;
+    const ruleId = await withTenantTransaction(
+      ctx,
+      async (db) => (await db.rules.listRules(projectId, { chapterNumber: 18, limit: 1 })).items[0]?.id
+    );
+    if (!ruleId) throw new Error("缺少原安排");
+    const plans = createMaterialService({
+      withTenantTransaction,
+      ...createIdempotentUnitOfWork({ withTenantTransaction }),
+      toChapterConflictCurrent,
+      toRuleConflictCurrent: ruleRecordToResource,
+      toPlanSnapshot: planSummary
+    });
+    const original = { projectId, ruleId };
+    const linked = await plans.confirmPlan(
+      ctx,
+      mkReq(),
+      { ...original, chapterId, chapterRevision: chapter.revision, revision: 1 },
+      mkOpts("material.confirm")
+    );
+    if (linked.replayed) throw new Error("关联被意外重放");
+    const preparePlan = (volume: string, detailedOutline: string) =>
+      withTenantTransaction(ctx, (db) =>
+        db.rules.insertRule({
+          id: createUuidV7(),
+          tenantId: ctx.tenantId,
+          projectId,
+          volumeId: volume,
+          chapterNumber: 1,
+          detailedOutline,
+          writingConstraints: {},
+          hookDesign: {}
+        })
+      );
+    const independent = await preparePlan(chapter.volumeId, "上卷预写");
+    const create = (number: number, volume: string, plan?: string) =>
+      chapterService.createChapter(
+        ctx,
+        mkReq(),
+        {
+          projectId,
+          title: "同名",
+          chapterNumber: number,
+          volumeId: volume,
+          ...(plan ? { ruleId: plan } : {})
+        },
+        mkOpts("chapter.create")
+      );
+    const race = await Promise.allSettled([
+      create(1, chapter.volumeId, independent.id),
+      create(1, chapter.volumeId, independent.id)
+    ]);
+    expect(race.filter((r) => r.status === "rejected")).toMatchObject([
+      { reason: { code: "chapter.number_conflict" } }
+    ]);
+    const winner = race.find((r) => r.status === "fulfilled");
+    if (!winner || winner.value.replayed) throw new Error("建章未分胜负");
+    const otherId = winner.value.result.id;
+    const next = await preparePlan(volumeId, "下卷预写");
+    // 同一仓库的同一提交同时含这两份文件。只核对 SHA 会读错行文。
+    const distractor = "同号章的正文。\n";
+    const gitRepoPath = "repos/" + projectId;
+    const wrongPath = "chapters/v01/ch001.md";
+    const oldPath = "chapters/v01/ch018.md";
+    await gitea.commitFile({
+      gitRepoPath,
+      filePath: wrongPath,
+      content: distractor,
+      contentHash: sha256Hex(distractor),
+      message: "[author] edit: 另一章",
+      author: { name: "x", email: "x@nm.local" }
+    });
+    async function publish(text: string) {
+      const before = await mustReadChapter(ctx, chapterId);
+      const draftRevision = await saveDraft(ctx, chapterId, text, before.draftRevision);
+      const out = await chapterService.publish(
+        ctx,
+        mkReq(),
+        {
+          chapterId,
+          chapterRevision: before.revision,
+          draftRevision,
+          baseGitRef: before.gitRef,
+          commitMessage: "[author] edit: 原章",
+          submitForReview: false
+        },
+        mkOpts("chapter.publish")
+      );
+      if (out.replayed) throw new Error("发布被意外重放");
+      return out.result.version;
+    }
+    const first = "信上写着旧日的渡口。\n";
+    const last = "信上写着旧日的渡口。\n桥头有一枚🔑。\n";
+    const a = await publish(first);
+    expect((await chapterService.getCatalog(ctx, projectId)).chapters).toMatchObject([
+      { id: otherId, displayNumber: 1 },
+      { id: chapterId, displayNumber: 2 }
+    ]);
+    // #372 前使用固定目录记录。换卷和切换编号后，再经真实发布链写第二版。
+    await client.system`update chapters set volume_id=${volumeId},catalog_position=1 where id=${chapterId}`;
+    await client.system`update projects set chapter_numbering='per_volume' where id=${projectId}`;
+    const b = await publish(last);
+    expect(b.id).not.toBe(a.id);
+    expect(b.gitRef).not.toBe(a.gitRef);
+    expect((await chapterService.getCatalog(ctx, projectId)).chapters).toMatchObject([
+      { id: otherId, volumeId: chapter.volumeId, displayNumber: 1 },
+      { id: chapterId, volumeId, displayNumber: 1 }
+    ]);
+    for (const [version, content] of [
+      [a, first],
+      [b, last]
+    ] as const) {
+      expect((await gitea.getFile(gitRepoPath, wrongPath, version.gitRef))?.content).toBe(distractor);
+      expect((await gitea.getFile(gitRepoPath, oldPath, version.gitRef))?.content).toBe(content);
+      expect(await chapterService.getVersion(ctx, chapterId, version.gitRef)).toMatchObject({
+        version: { id: version.id, chapterId },
+        content
+      });
+      await expect(chapterService.getVersion(ctx, otherId, version.gitRef)).rejects.toMatchObject({
+        code: "gitea.version_not_found"
+      });
+    }
+    expect(await chapterService.getChapterWithContent(ctx, chapterId)).toMatchObject({
+      content: last,
+      chapter: { filePath: oldPath }
+    });
+    expect(await plans.getPlan(ctx, original, linked.result.id)).toMatchObject({
+      chapterId,
+      ruleId,
+      revision: 1,
+      chapterRevision: 1,
+      original: { volumeId: chapter.volumeId, detailedOutline: detail }
+    });
+    await client.system`update chapters set deleted_at=now() where id=${chapterId}`;
+    await expect(create(18, volumeId)).rejects.toMatchObject({ code: "chapter.number_conflict" });
+    await expect(chapterService.getVersion(ctx, chapterId, a.gitRef)).rejects.toMatchObject({
+      code: "chapter.not_found"
+    });
+    const fresh = await create(19, volumeId);
+    if (fresh.replayed) throw new Error("重建被意外重放");
+    expect(fresh.result.filePath).toBe("chapters/v01/ch019.md");
+    expect((await chapterService.getCatalog(ctx, projectId)).chapters).toMatchObject([
+      { id: otherId, displayNumber: 1 },
+      { id: fresh.result.id, displayNumber: 1 }
+    ]);
+    await expect(chapterService.getVersion(ctx, fresh.result.id, b.gitRef)).rejects.toMatchObject({
+      code: "gitea.version_not_found"
+    });
+    await expect(chapterService.getChapterWithContent(ctx, fresh.result.id)).rejects.toMatchObject({
+      code: "gitea.version_not_found"
+    });
+    expect((await gitea.getFile(gitRepoPath, oldPath, b.gitRef))?.content).toBe(last);
+    for (const rule of [independent, next]) {
+      expect((await plans.listPlans(ctx, { projectId, ruleId: rule.id }, { limit: 10 })).items).toEqual([]);
+    }
+    expect((await plans.listPlans(ctx, original, { limit: 10 })).items).toMatchObject([
+      { id: linked.result.id, chapterId }
+    ]);
+    expect(
+      await client.system`select c.file_path,v.id from chapters c join chapter_versions v on v.chapter_id=c.id
+      where c.id=${chapterId} order by v.created_at,v.id`
+    ).toEqual([
+      { file_path: oldPath, id: a.id },
+      { file_path: oldPath, id: b.id }
+    ]);
   });
 
   it("#73 真 Gitea/PG：建仓成功后 tx2 失败，同 key 重试只复用首次 project/default-volume/path", async () => {
