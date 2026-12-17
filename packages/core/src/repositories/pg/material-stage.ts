@@ -4,14 +4,31 @@
  * 文件摘要：按作者时区在原写事务内固定阶段稿，在下次变化前始终保留已同步收尾。
  */
 
-import { and, desc, eq, inArray, sql, type SQL } from "drizzle-orm";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  gte,
+  inArray,
+  notInArray,
+  or,
+  sql,
+  type SQL,
+  type SQLWrapper
+} from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { createUuidV7 } from "@narrative-maestro/shared";
 import type { TenantContext } from "../../context.ts";
-import { materialStages as stages, materialSnapshots as snapshots, users } from "../../db/schema.ts";
+import {
+  materialStages as stages,
+  materialHistory as history,
+  materialSnapshots as snapshots,
+  users
+} from "../../db/schema.ts";
 import type { DbTransaction } from "../../db/transaction.ts";
-import { reclaimOne, pruneHistory } from "./material-retention.ts";
-import type { MaterialCopy } from "../material-history.ts";
+import { material, reclaimOne, pruneHistory } from "./material-retention.ts";
+import type { MaterialCopy, MaterialTarget } from "../material-history.ts";
 
 const interval = 15 * 60 * 1000;
 type Mark = typeof stages.$inferSelect;
@@ -23,13 +40,48 @@ function sampled(start: Date, previous: Date, next: Date): boolean {
   return start.getTime() + tick * interval < next.getTime();
 }
 
-// 期间来回编辑，采样时仅版本计数或编辑会话变化不重复留稿。原始依据、结构和来源都参与比较。
+interface Version {
+  original: SQLWrapper;
+  sourceRanges: SQLWrapper;
+}
+// 采样和阶段清单采用同一语义。只忽略编辑版本计数和会话，原始依据、结构和来源都参与比较。
+function unchanged(a: Version, b: Version) {
+  return sql<boolean>`(${a.original} - 'revision' - 'draftSessionId',${a.sourceRanges}) IS NOT DISTINCT FROM
+ (${b.original} - 'revision' - 'draftSessionId',${b.sourceRanges})`;
+}
+
+// 在翻页前只比较紧接着的一个阶段点，不能让后面折返的同文掩盖中间的修改。
+// 收尾仍按原 ID 独立留存和到期，手留、操作前和关联记录也各自保留。
+export function listedStage(tx: DbTransaction, target: MaterialTarget) {
+  const current = alias(snapshots, "earlier");
+  const next = tx
+    .select({
+      same: sql<boolean>`${stages.snapshotId}=${history.snapshotId} or ${unchanged(current, snapshots)}`
+    })
+    .from(stages)
+    .innerJoin(snapshots, eq(snapshots.id, stages.snapshotId))
+    .innerJoin(current, eq(current.id, history.snapshotId))
+    .where(
+      and(
+        material(stages, target),
+        gte(stages.createdAt, history.createdAt),
+        sql`(${stages.createdAt},${snapshots.revision},${stages.id}) >
+      (${history.createdAt},${history.revision},${history.id})`
+      )
+    )
+    .orderBy(asc(stages.createdAt), asc(snapshots.revision), asc(stages.id))
+    .limit(1);
+  return or(
+    notInArray(history.operation, ["day_start", "checkpoint", "day_end"]),
+    sql`(${next}) is not true`
+  );
+}
+
 async function changedSinceFixed(tx: DbTransaction, sameDay: SQL | undefined, previous: Mark) {
   const candidate = alias(snapshots, "candidate");
   const [row] = await tx
     .select({
-      changed: sql<boolean>`(${candidate.original} - 'revision' - 'draftSessionId',${candidate.sourceRanges})
-    IS DISTINCT FROM (${snapshots.original} - 'revision' - 'draftSessionId',${snapshots.sourceRanges})`
+      same: unchanged(candidate, snapshots)
     })
     .from(stages)
     .innerJoin(snapshots, eq(snapshots.id, stages.snapshotId))
@@ -38,7 +90,7 @@ async function changedSinceFixed(tx: DbTransaction, sameDay: SQL | undefined, pr
     .orderBy(desc(stages.createdAt), desc(sql`${stages.operation}='checkpoint'`))
     .limit(1);
   if (!row) throw new Error("无法核对上次阶段稿");
-  return row.changed;
+  return !row.same;
 }
 
 async function removeTransient(tx: DbTransaction, previous: Mark) {

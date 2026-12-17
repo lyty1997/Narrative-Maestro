@@ -31,7 +31,7 @@ it.each(kinds)("%s 跨日共文，首点过期不带走次日开头，最后活�
   if (!opening) throw new Error("次日起点不存在");
   expect(original?.sourceRanges).toMatchObject([{ start: 0, end: 6 }]);
   clock.move(day * 30);
-  expect(await b.list()).toHaveLength(4);
+  expect(await b.list()).toHaveLength(3);
   expect((await b.detail(night.id)).status).toBe(200);
   clock.move(day * 30 + 1);
   expect((await b.detail(night.id)).status).toBe(404);

@@ -31,7 +31,7 @@ import {
   releaseSnapshot,
   protectSnapshot
 } from "./material-retention.ts";
-import { recordStage } from "./material-stage.ts";
+import { listedStage, recordStage } from "./material-stage.ts";
 import { decodeAndParseCursor, encodeCursor, PostgresTimestamptzCursorSchema, toPage } from "./cursor.ts";
 
 const tenantId = sql`current_setting('app.tenant_id',true)::uuid`;
@@ -157,6 +157,7 @@ export class PgMaterialHistory implements MaterialHistoryRepository {
       .where(
         and(
           visibleHistory(target, this.clock()),
+          listedStage(this.tx, target),
           cursor
             ? sql`(${history.createdAt},${history.revision},${history.id}) < (${cursor.created_at}::timestamptz,coalesce(${cursor.revision ?? null}::integer,${history.revision}),${cursor.id}::uuid)`
             : undefined

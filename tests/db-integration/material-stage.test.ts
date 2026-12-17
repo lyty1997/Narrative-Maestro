@@ -145,6 +145,8 @@ describe("作者的编辑日", () => {
     expect((await x.write(kind, 5, "半小时🔑  \r\n")).status).toBe(200);
     at("10T15:59:59.999");
     expect((await x.write(kind, 6, "昨晚收尾")).status).toBe(200);
+    const night = (await stages(x, kind)).at(-1);
+    if (!night?.snapshot_id) throw new Error("缺少前夜收尾");
     at("10T16:00:00");
     expect((await x.write(kind, 7, "今早第一笔")).status).toBe(200);
     const rows = await stages(x, kind);
@@ -152,14 +154,13 @@ describe("作者的编辑日", () => {
       "day_start",
       "checkpoint",
       "checkpoint",
-      "day_end",
       "day_start",
       "day_end"
     ]);
     expect(rows[1]?.id).toBe(due?.id);
     expect(rows[3]?.snapshot_id).toBeTruthy();
-    expect(rows[3]?.snapshot_id).toEqual(rows[4]?.snapshot_id);
-    expect(rows[3]?.id).not.toEqual(rows[4]?.id);
+    expect(rows[3]?.snapshot_id).toEqual(night.snapshot_id);
+    expect(rows[3]?.id).not.toEqual(night.id);
     await f.close();
     at("13T16:00:01");
     f = await openAuthorFixture(() => now);
@@ -171,9 +172,12 @@ describe("作者的编辑日", () => {
       "十五分钟",
       "半小时🔑  \r\n",
       "昨晚收尾",
-      "昨晚收尾",
       "今早第一笔"
     ];
+    expect(await f.request(x.w, x.path(kind) + "/" + night.id)).toMatchObject({
+      status: 200,
+      body: { data: { operation: "day_end", original: { [field]: "昨晚收尾" } } }
+    });
     for (const [i, item] of rows.entries()) {
       expect(await f.request(x.w, x.path(kind) + "/" + item.id)).toMatchObject({
         status: 200,
@@ -203,10 +207,11 @@ describe("作者的编辑日", () => {
     await f.sql`UPDATE users SET timezone='America/Los_Angeles' WHERE id=${x.w.userId}`;
     at("11T06:59:59");
     expect((await x.write("manuscript", 1, "入夜")).status).toBe(200);
+    const night = (await stages(x, "manuscript")).at(-1);
     at("11T07:00:00");
     expect((await x.write("manuscript", 2, "次日")).status).toBe(200);
     const rows = await stages(x, "manuscript");
-    expect(rows.map((r) => r.operation)).toEqual(["day_start", "day_end", "day_start", "day_end"]);
-    expect(rows[2]?.snapshot_id).toBe(rows[1]?.snapshot_id);
+    expect(rows.map((r) => r.operation)).toEqual(["day_start", "day_start", "day_end"]);
+    expect(night?.snapshot_id).toBe(rows[1]?.snapshot_id);
   });
 });
