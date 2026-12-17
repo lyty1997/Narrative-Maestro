@@ -21,10 +21,9 @@ import {
   DirectorMessageCreateResponseSchema,
   ProjectResourceSchema,
   ReviewReportSummarySchema,
-  RuleResourceSchema,
-  WriterSseChunkSchema
+  RuleResourceSchema
 } from "@narrative-maestro/shared";
-import type { WriterSseChunk } from "@narrative-maestro/shared";
+import { readSseChunks } from "./writer-sse.ts";
 
 import { createApp } from "../../apps/api/src/app.ts";
 import { createUnexpectedDirectorSideService } from "../helpers/director-side-service.ts";
@@ -99,16 +98,6 @@ async function readData<T>(response: Response, schema: RuntimeSchema<T>): Promis
     throw new Error(`Writer e2e 收到非法成功封套：${JSON.stringify(envelope)}`);
   }
   return schema.parse(envelope.data);
-}
-
-function readSseChunks(text: string): readonly WriterSseChunk[] {
-  return text
-    .split("\n")
-    .filter((line) => line.startsWith("data: "))
-    .map((line) => {
-      const value: unknown = JSON.parse(line.slice("data: ".length));
-      return WriterSseChunkSchema.parse(value);
-    });
 }
 
 function payloadString(payload: unknown, key: string): string {

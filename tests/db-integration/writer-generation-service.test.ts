@@ -4,6 +4,9 @@
  * 文件摘要：以真实 PostgreSQL 验证 Writer 生成编排、失败收敛、orphan 接管与严格恢复。
  */
 
+import { freezeReviewBasis } from "../../packages/core/src/services/frozen-review-basis.ts";
+import { openAuthorFixture } from "./author-fixture.ts";
+import { materialBook } from "./material-book.ts";
 import { RulePatchRequestSchema } from "@narrative-maestro/shared";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
@@ -565,15 +568,7 @@ function createHarness(seed: Readonly<WriterSeed>, options: Readonly<HarnessOpti
             chapterRevision: chapter.revision,
             ruleRevision: request.writerBasis?.rule_revision ?? rule.revision,
             baseGitRef: chapter.gitRef,
-            reviewBasis: request.writerBasis ?? {
-              v: 1 as const,
-              rule_id: rule.id,
-              rule_revision: rule.revision,
-              detailed_outline: rule.detailedOutline,
-              writing_constraints: rule.writingConstraints,
-              hook_design: rule.hookDesign,
-              author_intent_ids: []
-            }
+            reviewBasis: request.writerBasis ?? freezeReviewBasis(rule)
           };
         });
         await options.afterContextSnapshot?.(executionOptions?.executionSignal);
@@ -3056,5 +3051,208 @@ describe("WriterGenerationService（真 PG）", () => {
       where tenant_id = ${seed.ctx.tenantId} and idempotency_key = ${cmdCtx.idempotencyKey}
     `;
     expect(idempotency[0]).toEqual({ status: "succeeded", resource_id: seed.chapterId });
+  });
+});
+
+describe("旧整章生成和手稿共用章锁", () => {
+  async function setup(status = "BACKLOG", failure?: FakeGatewayOptions["failure"]) {
+    const editor = await openAuthorFixture();
+    const x = await materialBook(editor);
+    const seed = {
+      ctx: x.w,
+      projectId: x.w.project,
+      volumeId: x.w.volume,
+      ruleId: x.ids.chapter_plan,
+      chapterId: x.ids.manuscript
+    };
+    const { chapterId, ruleId } = seed;
+    await editor.sql`update chapters set status=${status} where id=${chapterId}`;
+    const usage = createTestBarrier();
+    const gateway = createFakeGateway(seed, {
+      afterUsage: () => usage.wait(),
+      ...(failure ? { failure } : {})
+    });
+    const h = createHarness(seed, { gateway });
+    const api = await openAuthorFixture(undefined, h.service);
+    const key = commandContext().idempotencyKey;
+    const generate = (revision = 1, requestKey = key) =>
+      api.request(
+        x.w,
+        x.chapterPath + "/generate",
+        { chapter_revision: revision, rule_id: ruleId, rule_revision: 1 },
+        requestKey
+      );
+    const save = (text: string) => x.write("manuscript", 1, text);
+    const counts = async () => ({
+      calls: gateway.calls,
+      writes: h.git.commitCalls,
+      ...(
+        await editor.sql`select
+      (select count(*)::int from event_store where project_id=${seed.projectId} and actor_type='writer') writer_events,
+      (select count(*)::int from llm_usage_events where chapter_id=${chapterId}) usage,
+      (select count(*)::int from chapter_versions where chapter_id=${chapterId}) versions,
+      (select count(*)::int from event_store where project_id=${seed.projectId} and kind='review.auto_requested') reviews`
+      )[0]
+    });
+    return {
+      editor,
+      x,
+      seed,
+      h,
+      generate,
+      save,
+      usage,
+      counts,
+      close: async () => {
+        usage.release();
+        await h.service.close();
+        await Promise.all([editor.close(), api.close()]);
+      }
+    };
+  }
+  const denied = { status: 409, body: { error_code: "chapter.invalid_transition" } };
+  const idle = { calls: 0, writes: 0, writer_events: 0, usage: 0, versions: 0, reviews: 0 };
+  it.each([
+    ["BACKLOG", ""],
+    ["BACKLOG", "留下的初稿"],
+    ["REVISING", "退回后手改"]
+  ] as const)("%s 首读已有工作稿 %s，重放也不拿租约或读外部文件", async (status, text) => {
+    const a = await setup(status);
+    a.usage.release();
+    try {
+      expect((await a.save(text)).status).toBe(200);
+      expect(await a.generate()).toMatchObject(denied);
+      expect(await a.generate()).toMatchObject(denied);
+      expect(await a.counts()).toEqual(idle);
+      expect([a.h.lease.acquireCalls, a.h.git.readCalls]).toEqual([0, 0]);
+      expect(await readChapter(a.seed)).toMatchObject({
+        status,
+        revision: 1,
+        draftRevision: 2,
+        draftContentTemp: text
+      });
+    } finally {
+      await a.close();
+    }
+  });
+  it("生成明确失败后改写，原请求和新生成都不能再覆盖工作稿", async () => {
+    const a = await setup("BACKLOG", { code: "llm.provider_timeout", retryable: true });
+    a.usage.release();
+    try {
+      expect((await a.generate()).status).toBe(200);
+      expect(await readChapter(a.seed)).toMatchObject({
+        status: "DRAFTING",
+        draftSubstate: "paused",
+        revision: 3
+      });
+      const before = await a.counts();
+      expect(before).toMatchObject({ calls: 1, writes: 0, versions: 0, reviews: 0 });
+      const r = await a.editor.request(
+        a.x.w,
+        a.x.chapterPath + "/draft",
+        {
+          draft_revision: 1,
+          chapter_revision: 3,
+          base_git_ref: null,
+          draft_content_temp: "改由我写",
+          draft_session_id: a.x.session,
+          client_updated_at: new Date().toISOString()
+        },
+        undefined,
+        "PATCH"
+      );
+      expect(r.status).toBe(200);
+      expect(await a.generate(3, commandContext().idempotencyKey)).toMatchObject(denied);
+      const [terminal] = await readEventPayloads(a.seed, "agent.task_failed");
+      const task = requireEventPayload(terminal);
+      if (!("task_id" in task)) throw Error("缺少失败记录");
+      expect(await a.generate()).toMatchObject({
+        status: 200,
+        body: [
+          { type: "progress", task_id: task.task_id, payload: { stage: "completed" } },
+          { type: "error", task_id: task.task_id, payload: { error_code: "llm.provider_timeout" } },
+          { type: "done", task_id: task.task_id, payload: { completion_status: "failed" } }
+        ]
+      });
+      expect(await a.counts()).toEqual(before);
+      expect(await readChapter(a.seed)).toMatchObject({
+        status: "DRAFTING",
+        draftSubstate: "paused",
+        revision: 3,
+        draftRevision: 2,
+        draftContentTemp: "改由我写",
+        gitRef: null
+      });
+    } finally {
+      await a.close();
+    }
+  });
+  it.each(["先存空稿", "先存正文", "先生成"] as const)("双连接排队 %s，失败方不改先到版本", async (order) => {
+    const a = await setup(),
+      first = order === "先生成",
+      text = order === "先存空稿" ? "" : "雨夜未归。";
+    let write: ReturnType<typeof a.save> | undefined, run: ReturnType<typeof a.generate> | undefined;
+    try {
+      await a.editor.sql.begin(async (hold) => {
+        // 仲裁连接先持行锁。两个 HTTP 请求各自在业务事务里真实等待后才放行。
+        await hold`select id from chapters where id=${a.seed.chapterId} for update`;
+        const waiting = async (pid?: number) => {
+          const [r] = await hold<{ pid: number }[]>`select pid from pg_locks where not granted
+          and (pg_backend_pid()=any(pg_blocking_pids(pid)) or ${pid ?? 0} = any(pg_blocking_pids(pid))) and pid<>${pid ?? 0}`;
+          expect(r).toBeDefined();
+          return r?.pid;
+        };
+        if (first) run = a.generate();
+        else write = a.save(text);
+        const one = await vi.waitFor(() => waiting(), { interval: 10, timeout: 1200 });
+        if (first) write = a.save(text);
+        else run = a.generate();
+        const two = await vi.waitFor(() => waiting(one), { interval: 10, timeout: 1200 });
+        expect(one).not.toBe(two);
+      });
+      if (!run || !write) throw Error("缺少竞争请求");
+      if (!first) {
+        expect((await write).status).toBe(200);
+        a.usage.release();
+        expect(await run).toMatchObject(denied);
+        expect(await a.generate()).toMatchObject(denied);
+        expect(await a.counts()).toEqual(idle);
+        expect(await readChapter(a.seed)).toMatchObject({
+          status: "BACKLOG",
+          revision: 1,
+          draftRevision: 2,
+          draftContentTemp: text,
+          gitRef: null
+        });
+        return;
+      }
+      await Promise.race([
+        a.usage.entered,
+        run.then(() => {
+          throw Error("未进入模型屏障");
+        })
+      ]);
+      expect(await write).toMatchObject({ status: 422, body: { error_code: "chapter.edit_not_allowed" } });
+      expect(await readChapter(a.seed)).toMatchObject({
+        status: "DRAFTING",
+        draftSubstate: "streaming",
+        draftRevision: 1,
+        draftContentTemp: null
+      });
+      expect(await a.counts()).toMatchObject({ calls: 1, writes: 0, versions: 0, reviews: 0 });
+      a.usage.release();
+      expect((await run).status).toBe(200);
+      expect((await a.generate()).status).toBe(200);
+      expect(await a.counts()).toMatchObject({ calls: 1, writes: 1, usage: 1, versions: 1, reviews: 1 });
+      expect(await readChapter(a.seed)).toMatchObject({
+        status: "REVIEWING",
+        draftRevision: 1,
+        draftContentTemp: null
+      });
+    } finally {
+      a.usage.release();
+      await Promise.allSettled([write, run]);
+      await a.close();
+    }
   });
 });

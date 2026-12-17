@@ -21,6 +21,7 @@ import {
   type DbClient,
   type WithTenantTransaction
 } from "@narrative-maestro/core";
+import { readSseChunks } from "./writer-sse.ts";
 import { createUuidV7 } from "@narrative-maestro/shared";
 import { createApp, type AppDeps } from "../../apps/api/src/app.ts";
 import { loadAppConfig } from "../../apps/api/src/config/env.ts";
@@ -61,7 +62,10 @@ export interface AuthorFixture {
   readonly close: () => Promise<void>;
 }
 
-export async function openAuthorFixture(materialClock?: () => Date): Promise<AuthorFixture> {
+export async function openAuthorFixture(
+  materialClock?: () => Date,
+  writerGenerationService?: AppDeps["writerGenerationService"]
+): Promise<AuthorFixture> {
   const client = await createDbClient(loadDbPoolConfigFromEnv(process.env));
   try {
     const tx = createPgTransactions({
@@ -122,7 +126,8 @@ export async function openAuthorFixture(materialClock?: () => Date): Promise<Aut
       chapterService,
       ruleService,
       outlineService,
-      materialService
+      materialService,
+      writerGenerationService
     } as AppDeps);
     const sql = client.system;
     return {
@@ -157,18 +162,22 @@ export async function openAuthorFixture(materialClock?: () => Date): Promise<Aut
           method,
           headers: {
             Cookie: who.cookie,
+            Accept: path.endsWith("/generate") ? "text/event-stream" : "application/json",
             "X-CSRF-Token": csrf,
             "Content-Type": "application/json",
             ...(key ? { "Idempotency-Key": key } : {})
           },
           ...(body === undefined ? {} : { body: JSON.stringify(body) })
         });
+        const content = response.headers.get("content-type") ?? "";
         return {
           status: response.status,
           cache: response.headers.get("cache-control"),
-          body: response.headers.get("content-type")?.startsWith("application/json")
-            ? ((await response.json()) as unknown)
-            : null
+          body: content.startsWith("text/event-stream")
+            ? readSseChunks(await response.text())
+            : content.startsWith("application/json")
+              ? ((await response.json()) as unknown)
+              : null
         };
       }
     };

@@ -39,7 +39,7 @@ interface WriterBasis {
 type WriterEntry = "initial" | "revision" | "restart";
 const LABELS = {
   initial: "生成章节",
-  revision: "按当前 Rule 重新生成",
+  revision: "按本章安排重新生成",
   restart: "重新生成"
 } as const satisfies Record<WriterEntry, string>;
 
@@ -97,6 +97,7 @@ export function deriveWriterAction(source: WriterActionSource): WriterAction {
     return { kind: "unavailable", reason: "chapter" };
   const entry = writerEntry(chapter);
   if (entry === "hidden" || entry === "streaming") return { kind: entry };
+  if (chapter.has_unpublished_draft) return { kind: "hidden" };
   if (source.rules?.length !== 1) return { kind: "unavailable", reason: "rule" };
   const rule = RuleResourceSchema.safeParse(source.rules[0]);
   const volumeId = chapter.volume_id.toLowerCase();

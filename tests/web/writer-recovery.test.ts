@@ -738,7 +738,7 @@ describe("生成后章节读取", () => {
       return writerJson(path.endsWith("true") ? { ...current, content_markdown: "校验正文" } : current);
     });
     fireEvent.click(button);
-    const regenerate = await screen.findByRole("button", { name: "按当前 Rule 重新生成" });
+    const regenerate = await screen.findByRole("button", { name: "按本章安排重新生成" });
     await screen.findByText("校验正文");
     current = { ...published, revision: 8 };
     await act(async () => {
@@ -747,7 +747,7 @@ describe("生成后章节读取", () => {
     });
     expect(posts()).toHaveLength(1);
     const retry = await screen.findByRole("button", { name: "重新读取正文" });
-    expect(screen.queryByRole("button", { name: "按当前 Rule 重新生成" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "按本章安排重新生成" })).toBeNull();
     fireEvent.click(retry);
     await screen.findByText("校验正文");
     expect(readCurrentChapterDetail(client, route, false)).toEqual(current);

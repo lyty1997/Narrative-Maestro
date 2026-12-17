@@ -29,8 +29,22 @@ import {
 
 describe("#240 Writer 点击准入", () => {
   it.each([
+    ["BACKLOG", null],
+    ["DRAFTING", "paused"],
+    ["REVISING", null]
+  ] as const)("%s 保存手稿后新旧按钮均不能生成", (status, draft_substate) => {
+    const source = writerSource(writerChapter({ status, draft_substate }));
+    const stale = deriveWriterAction(source);
+    expect(stale.kind).toBe("ready");
+    const saved = writerSource(
+      writerChapter({ status, draft_substate, has_unpublished_draft: true, draft_revision: 2 })
+    );
+    expect(deriveWriterAction(saved)).toEqual({ kind: "hidden" });
+    expect(prepareWriterOperation(stale, saved).kind).toBe("blocked");
+  });
+  it.each([
     ["BACKLOG", null, "生成章节"],
-    ["REVISING", null, "按当前 Rule 重新生成"],
+    ["REVISING", null, "按本章安排重新生成"],
     ["DRAFTING", "paused", "重新生成"]
   ] as const)("%s.%s 每次显式点击产生新的完整操作", (status, draft_substate, label) => {
     const source = writerSource(writerChapter({ status, draft_substate }));

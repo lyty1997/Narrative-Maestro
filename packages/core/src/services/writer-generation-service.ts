@@ -845,6 +845,17 @@ async function appendWriterStatusEvent(
   });
 }
 
+function invalidWriterStart(chapter: Readonly<ChapterRecord>): DomainError {
+  return new DomainError("chapter.invalid_transition", {
+    params: {
+      from_status: chapter.status,
+      from_draft_substate: chapter.draftSubstate,
+      to_status: "DRAFTING",
+      to_draft_substate: "streaming"
+    }
+  });
+}
+
 export function createWriterGenerationService(
   deps: Readonly<WriterGenerationServiceDeps>
 ): WriterGenerationService {
@@ -932,6 +943,8 @@ export function createWriterGenerationService(
         if (rule.revision !== command.ruleRevision && !reclaimOwnsCurrentState) {
           throw requireRuleConflictCurrent(deps.toRuleConflictCurrent, rule, command.ruleRevision);
         }
+        // 已知有工作稿就不申请租约或访问文件。空串同样是作者保存的手稿。
+        if (chapter.draftContentTemp !== null) throw invalidWriterStart(chapter);
         if (rule.revision === command.ruleRevision && normalizeText(rule.detailedOutline).length === 0) {
           throw new DomainError("project.minimum_structure_missing", {
             params: { project_id: chapter.projectId, chapter_id: chapter.id }
@@ -1217,15 +1230,14 @@ export function createWriterGenerationService(
     deps.withTenantTransaction(
       ctx,
       async (tx) => {
-        let current = await tx.chapters.findChapterById(command.chapterId);
-        if (current === null) {
+        // 上下文准备不持锁。回到短事务时按目录、原章、本章安排顺序锁定，
+        // 与 PATCH 共用行锁并重读工作稿，不能依赖准备时的章节版本。
+        if ((await tx.materials.lockCatalog(resources.project.id, "share")) === null)
           throw new DomainError("chapter.not_found", { params: { chapter_id: command.chapterId } });
-        }
-        if (current.deletedAt !== null) {
+        let current = await tx.chapters.lockChapterForDraftWrite(command.chapterId);
+        if (current?.projectId !== resources.project.id)
           throw new DomainError("chapter.not_found", { params: { chapter_id: command.chapterId } });
-        }
-        if ((await tx.materials.lockCatalog(current.projectId, "share")) === null)
-          throw new DomainError("chapter.not_found", { params: { chapter_id: current.id } });
+        if (current.draftContentTemp !== null) throw invalidWriterStart(current);
         const rule = await selectChapterRule(tx, current, command.ruleId, true);
         if (rule === null) {
           throw new DomainError("rule.not_found", { params: { rule_id: command.ruleId } });
@@ -1339,16 +1351,7 @@ export function createWriterGenerationService(
             (current.status === "BACKLOG" && current.draftSubstate === null) ||
             (current.status === "REVISING" && current.draftSubstate === null) ||
             (current.status === "DRAFTING" && current.draftSubstate === "paused");
-          if (!startAllowed) {
-            throw new DomainError("chapter.invalid_transition", {
-              params: {
-                from_status: current.status,
-                from_draft_substate: current.draftSubstate,
-                to_status: "DRAFTING",
-                to_draft_substate: "streaming"
-              }
-            });
-          }
+          if (!startAllowed) throw invalidWriterStart(current);
           const streaming = await tx.chapters.transitionChapterState({
             chapterId: current.id,
             fromStatus: current.status,
@@ -1361,15 +1364,7 @@ export function createWriterGenerationService(
           if (streaming === null) {
             const latest = await tx.chapters.findChapterById(current.id);
             if (latest === null) throw new DomainError("chapter.not_found");
-            if (latest.draftContentTemp !== null)
-              throw new DomainError("chapter.invalid_transition", {
-                params: {
-                  from_status: latest.status,
-                  from_draft_substate: latest.draftSubstate,
-                  to_status: "DRAFTING",
-                  to_draft_substate: "streaming"
-                }
-              });
+            if (latest.draftContentTemp !== null) throw invalidWriterStart(latest);
             throw await chapterRevisionConflict(
               deps.toChapterConflictCurrent,
               ctx,

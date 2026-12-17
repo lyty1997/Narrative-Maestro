@@ -465,9 +465,9 @@ M1 generate 动作矩阵：
 
 | Chapter 状态 | UI 动作 |
 |---|---|
-| `BACKLOG` | 显示“生成章节”，以当前 chapter revision + 用户选择的非空 Rule revision 创建新 `chapter.generate` key/task。 |
-| `REVISING` | 显示“按当前 Rule 重新生成”；这是用户选择“修改章节”后的 M1 出路，仍是完整新任务，不是作者编辑或局部改写。 |
-| `DRAFTING.paused` | 显示“重新生成”，使用当前 durable Chapter/Rule 基线创建新 key/task；文案不得写“继续/恢复”，也不带入旧 chunk。 |
+| `BACKLOG` | 无工作稿时显示“生成章节”，以当前 chapter revision + 用户选择的非空 Rule revision 创建新 `chapter.generate` key/task。 |
+| `REVISING` | 无工作稿时可“按本章安排重新生成”。作者也可直接手改。 |
+| `DRAFTING.paused` | 无工作稿时显示“重新生成”，使用当前 durable Chapter/Rule 基线创建新 key/task；文案不得写“继续/恢复”，也不带入旧 chunk。 |
 | `DRAFTING.streaming` | 只显示进度与“停止接收”；generate 禁用，停止接收仅 abort 本地 reader。 |
 | `REVIEWING / USER_REVIEW / APPROVED / BLOCKED` | 不显示 generate；分别走审核、用户决策、终态或上游修复入口。 |
 

@@ -222,6 +222,28 @@ describe("#214 权威读取与实际章节槽位", () => {
     expect(app.requests.filter((r) => r.path === body)).toEqual([]);
     expect(t.writes).toHaveLength(2);
   });
+  it("另一设备已开始整章生成，拒绝迟到保存但保留本机工作稿", async () => {
+    const t = editorFixture(d.absent, { status: "BACKLOG", git_ref: null });
+    await t.open();
+    await click("开始写作");
+    await click("查看源码");
+    change(work);
+    t.save.mockImplementationOnce(() => {
+      t.f.changes = { ...t.f.changes, status: "DRAFTING", draft_substate: "streaming", revision: 8 };
+      return writerFailure("chapter.edit_not_allowed", 422);
+    });
+    await click("保存工作稿");
+    await screen.findByText(/未能保存。请重新核实/u);
+    expect(savedLocal()?.working).toMatchObject({
+      content: work,
+      chapter_revision: 7,
+      draft_revision: 4,
+      base_git_ref: null
+    });
+    expect(savedLocal()?.working?.sync_status).not.toBe("synced_to_l2");
+    expect(t.writes).toHaveLength(1);
+    expect(t.f.draft).toEqual(d.absent);
+  });
   it.each([d.empty, d.known])("有稿的空字符串和缺稿不同 %#", async (draft) => {
     const t = editorFixture(draft);
     await t.open();

@@ -79,7 +79,7 @@ function respond(chapter: ChapterResource, plan: (init: RequestInit) => Response
 describe("#244 真实章节路由挂载 Writer 面板", () => {
   it.each([
     [writerChapter(), "生成章节"],
-    [writerChapter({ status: "REVISING", git_ref: SHA }), "按当前 Rule 重新生成"],
+    [writerChapter({ status: "REVISING", git_ref: SHA }), "按本章安排重新生成"],
     [paused, "重新生成"]
   ] as const)("$1 只按明确点击提交当前规则，不复用上一次任务", async (chapter, label) => {
     const server = respond(chapter, () => writerFailure("chapter.streaming_locked", 423));
@@ -166,7 +166,7 @@ describe("#244 真实章节路由挂载 Writer 面板", () => {
   );
 
   it.each([
-    [writerReviewed({ status: "REVISING", revision: 7 }), "按当前 Rule 重新生成"],
+    [writerReviewed({ status: "REVISING", revision: 7 }), "按本章安排重新生成"],
     [paused, "重新生成"]
   ] as const)("旧正文不可用时仍可点击「$1」按当前章节与规则生成", async (chapter, label) => {
     const { requests } = await mountChapterWorkspace((path, init) => {
