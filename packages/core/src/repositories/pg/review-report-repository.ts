@@ -78,7 +78,11 @@ export class PgReviewReportRepository implements ReviewReportRepository {
     return row === undefined ? null : toReviewReportRecord(row);
   }
 
-  async findLatestByChapter(projectId: ProjectId, chapterId: ChapterId): Promise<ReviewReportRecord | null> {
+  async findLatestByChapter(
+    projectId: ProjectId,
+    chapterId: ChapterId,
+    reviewedGitRef?: string
+  ): Promise<ReviewReportRecord | null> {
     const rows = await this.tx
       .select()
       .from(reviewReports)
@@ -86,6 +90,7 @@ export class PgReviewReportRepository implements ReviewReportRepository {
         and(
           eq(reviewReports.projectId, projectId),
           eq(reviewReports.chapterId, chapterId),
+          reviewedGitRef === undefined ? undefined : eq(reviewReports.reviewedGitRef, reviewedGitRef),
           isNull(reviewReports.deletedAt)
         )
       )

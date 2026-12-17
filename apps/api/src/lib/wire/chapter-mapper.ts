@@ -17,6 +17,8 @@ import {
   ChapterSummarySchema,
   ChapterVersionContentResourceSchema,
   ChapterVersionResourceSchema,
+  ChapterWorkbenchSchema,
+  unresolvedReviewChecks,
   DraftConflictCurrentSchema,
   DraftDiscardResponseSchema,
   DraftPatchResponseSchema,
@@ -24,6 +26,7 @@ import {
   GitRefConflictCurrentSchema
 } from "@narrative-maestro/shared";
 import type {
+  ChapterWorkbenchResource,
   AutoReviewSummary,
   ChapterDiffResource,
   ChapterResource,
@@ -37,6 +40,7 @@ import type {
 
 import type {
   ChapterConflictErrorCode,
+  ChapterWorkbench,
   ChapterDetail,
   ChapterDraft,
   ChapterPublishResult,
@@ -118,6 +122,38 @@ export function draftToResource(draft: ChapterDraft): DraftResource {
   return DraftResourceSchema.parse({
     ...draftFields(draft),
     has_unpublished_draft: draft.draftContentTemp !== null
+  });
+}
+
+export function chapterWorkbenchToResource(current: Readonly<ChapterWorkbench>): ChapterWorkbenchResource {
+  const { chapter, approval, review, report } = current;
+  return ChapterWorkbenchSchema.parse({
+    project_id: chapter.projectId,
+    chapter_id: chapter.id,
+    chapter_revision: chapter.revision,
+    catalog_revision: current.catalogRevision,
+    story_order_revision: current.storyOrderRevision,
+    git_ref: chapter.gitRef,
+    current_version_id: chapter.currentVersionId,
+    draft: draftToResource(chapter),
+    approval: approval
+      ? {
+          id: approval.id,
+          mode: approval.mode,
+          version_id: approval.versionId,
+          review_report_id: approval.reviewReportId,
+          decided_at: approval.createdAt.toISOString()
+        }
+      : null,
+    pending_reason: current.pendingReason,
+    review: review
+      ? {
+          version_id: review.status === "legacy_unresolved" ? null : chapter.currentVersionId,
+          progress: review
+        }
+      : null,
+    report: report ? reviewReportRecordToSummary(report) : null,
+    unresolved: unresolvedReviewChecks(review)
   });
 }
 

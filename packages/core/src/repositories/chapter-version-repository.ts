@@ -16,7 +16,7 @@
 import type { UUIDv7 } from "@narrative-maestro/shared";
 
 import type { ChapterId, Page, PageQuery, ProjectId, TenantId, UserId } from "../context.ts";
-import type { ChapterVersionRecord } from "../domain/records.ts";
+import type { ChapterRecord, ChapterVersionRecord } from "../domain/records.ts";
 
 export type ChapterVersionRecordPage = Page<ChapterVersionRecord>;
 
@@ -35,7 +35,23 @@ export interface ChapterVersionInsert {
   createdByUserId: UserId;
 }
 
+export interface ApprovalFact {
+  readonly id: UUIDv7;
+  readonly mode: "reviewed" | "direct" | "imported";
+  readonly versionId: UUIDv7;
+  readonly reviewReportId: string | null;
+  readonly createdAt: Date;
+}
+export interface CurrentChapterApproval {
+  readonly chapter: ChapterRecord;
+  readonly catalogRevision: number;
+  readonly storyOrderRevision: number;
+  readonly approval: ApprovalFact | null;
+  readonly pendingReason: "no_version" | "version_unverified" | "not_approved" | "invalidated" | null;
+}
+
 export interface ChapterVersionRepository {
+  readCurrentApproval(chapterId: ChapterId): Promise<CurrentChapterApproval | null>;
   // append-only 插入。唯一约束 (tenant_id, project_id, chapter_id, git_ref)——正常流程下调用方已用
   // findByGitRef（无变化短路）+ publishGitRef 乐观锁串行化，使该冲突近乎不可达；真撞上即按 final 冲突拒（见实现注释）。
   insertVersion(input: ChapterVersionInsert): Promise<ChapterVersionRecord>;

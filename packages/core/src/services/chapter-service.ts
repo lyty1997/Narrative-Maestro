@@ -26,6 +26,7 @@ import type {
   WithTenantTransaction
 } from "../db/transaction.ts";
 import type { CreateChapterReviewDecisionCommand } from "../domain/commands.ts";
+import type { CurrentChapterApproval } from "../repositories/chapter-version-repository.ts";
 import type { ChapterCatalog } from "../repositories/catalog-repository.ts";
 import type { ChapterRecord, RuleRecord } from "../domain/records.ts";
 import type { ReviewReportRecord } from "../domain/review-report.ts";
@@ -66,6 +67,11 @@ export type { ChapterPublishResult, ChapterVersionContent, ChapterVersionDiff, C
 export type { ChapterConflictErrorCode };
 export type { ChapterReviewDecisionResult, DraftDiscardResult };
 
+export interface ChapterWorkbench extends CurrentChapterApproval {
+  readonly review: AutoReviewSummary | null;
+  readonly report: ReviewReportRecord | null;
+}
+
 export interface ChapterDetail {
   readonly chapter: ChapterRecord;
   readonly latestReview: ReviewReportRecord | null;
@@ -93,6 +99,7 @@ export type ChapterDraft = Readonly<
 // 继承 ChapterWriteMethods / ChapterVersionReadMethods 而非重抄签名 → 子模块工厂返回类型与本契约同源、不漂移。
 export interface ChapterService extends ChapterWriteMethods, ChapterVersionReadMethods, DraftWriteMethods {
   // 读：不存在 / 软删 / 跨租户 → chapter.not_found；列章节先校验 project 属租户（跨租户 404 而非空列表）。
+  getWorkbench(ctx: TenantContext, chapterId: ChapterId): Promise<ChapterWorkbench>;
   getCatalog(ctx: TenantContext, projectId: ProjectId): Promise<ChapterCatalog>;
   getChapter(ctx: TenantContext, chapterId: ChapterId): Promise<ChapterRecord>;
   getDraft(ctx: TenantContext, chapterId: ChapterId): Promise<ChapterDraft>;
@@ -153,6 +160,23 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
   // 版本读三方法由工厂返回后展开。
   const versionRead = createChapterVersionReadMethods(deps);
   const drafts = createDraftWriteMethods(deps);
+  async function getWorkbench(ctx: TenantContext, chapterId: ChapterId): Promise<ChapterWorkbench> {
+    return deps.withTenantTransaction(
+      ctx,
+      async (tx) => {
+        const current = await tx.chapterVersions.readCurrentApproval(chapterId);
+        if (!current) throw new DomainError("chapter.not_found", { params: { chapter_id: chapterId } });
+        const { chapter } = current;
+        const summary = await readAutoReviewSummary(ctx, tx, chapter);
+        const report =
+          chapter.currentVersionId === null || chapter.gitRef === null
+            ? null
+            : await tx.reviewReports.findLatestByChapter(chapter.projectId, chapter.id, chapter.gitRef);
+        return { ...current, report, review: summary ?? null };
+      },
+      { readSnapshot: true }
+    );
+  }
   function getChapter(ctx: TenantContext, chapterId: ChapterId): Promise<ChapterRecord> {
     return deps.withTenantTransaction(ctx, async (tx) => {
       const chapter = await requireVisibleChapter(tx, chapterId);
@@ -198,6 +222,7 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
       checkDraftReplay(ctx, command.chapterId, drafts.discardDraft(ctx, requestContext, command, opts)),
 
     getChapter,
+    getWorkbench,
     getCatalog(ctx, projectId) {
       return deps.withTenantTransaction(ctx, async (tx) => {
         const catalog = await tx.catalog.read(projectId);

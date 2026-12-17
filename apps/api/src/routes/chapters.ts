@@ -47,6 +47,7 @@ import { parsePageQuery, requireUuidParam, toPageMeta } from "../lib/route-helpe
 import {
   chapterPublishResultToVersionResource,
   chapterDetailToResource,
+  chapterWorkbenchToResource,
   chapterVersionContentToResource,
   chapterVersionDiffToResource,
   chapterVersionListItemToResource,
@@ -126,6 +127,12 @@ export function createChapterRoutes(deps: Readonly<ChapterRouteDeps>): Hono<AppE
     }
     const detail = await deps.chapterService.getChapterDetail(ctx, chapterId);
     return ok(c, chapterDetailToResource(detail));
+  });
+
+  routes.get("/:chapterId/workbench", async (c) => {
+    const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found", "chapter_id");
+    const current = await deps.chapterService.getWorkbench(c.get("tenantContext"), chapterId);
+    return ok(c, chapterWorkbenchToResource(current));
   });
 
   // 专用恢复入口会返回未发布全文，禁止 HTTP 缓存跨会话重用。

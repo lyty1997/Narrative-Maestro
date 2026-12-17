@@ -79,6 +79,8 @@ export type TenantTransactionFn<T> = (tx: TenantDb) => Promise<T>;
 export type SystemTransactionFn<T> = (tx: SystemDb) => Promise<T>;
 
 export interface TenantTransactionOptions {
+  /** 需要将多条只读查询合并成同一时点时使用。不会放宽写事务。 */
+  readonly readSnapshot?: true;
   /** 当前 tenant transaction 的单条 SQL 上限；省略时沿用 app pool 的全局 statement_timeout。 */
   readonly statementTimeoutMs?: number;
 }
@@ -242,13 +244,16 @@ export function createPgTransactions(deps: Readonly<PgTransactionDeps>): PgTrans
   const systemDb = drizzle(deps.client.system, { schema });
 
   const withTenantTransaction: WithTenantTransaction = (ctx, fn, options) =>
-    appDb.transaction(async (tx) => {
-      if (options?.statementTimeoutMs !== undefined) {
-        await setLocalStatementTimeout(tx, options.statementTimeoutMs);
-      }
-      await setTenantSession(tx, ctx);
-      return fn(deps.buildTenantDb(tx));
-    });
+    appDb.transaction(
+      async (tx) => {
+        if (options?.statementTimeoutMs !== undefined) {
+          await setLocalStatementTimeout(tx, options.statementTimeoutMs);
+        }
+        await setTenantSession(tx, ctx);
+        return fn(deps.buildTenantDb(tx));
+      },
+      options?.readSnapshot ? { isolationLevel: "repeatable read", accessMode: "read only" } : undefined
+    );
 
   const withSystemTransaction: WithSystemTransaction = (fn) =>
     systemDb.transaction(async (tx) => fn(deps.buildSystemDb(tx)));

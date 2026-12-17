@@ -772,6 +772,11 @@ describe.skipIf(!giteaConfigured)("A.11-P6 真 Gitea + 真 PG e2e", () => {
     if (submit.replayed) throw new Error("复审应首次执行");
     const reviewing = await chapterService.getChapterDetail(ctx, chapterId);
     expect(reviewing.autoReview).toMatchObject({ status: "queued" });
+    const workbench = await chapterService.getWorkbench(ctx, chapterId);
+    expect(workbench.chapter.currentVersionId).toBe(rev.result.version.id);
+    expect(workbench.review).toEqual(reviewing.autoReview);
+    expect(workbench.report).toBeNull();
+    expect(workbench.approval).toBeNull();
     const noReview = {
       chapterId,
       chapterRevision: reviewing.chapter.revision,
