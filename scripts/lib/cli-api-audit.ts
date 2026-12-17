@@ -1,7 +1,7 @@
 /**
  * 作者：lyty1997（Vincent-lu）
  * GitHub：https://github.com/lyty1997
- * 文件摘要：仅在隔离 CLI 联验中阻断模型计划与派发，核对 API 派生进程权限，并在退出时独立报告计数。
+ * 文件摘要：仅在隔离 CLI 与无模型手写联验中阻断模型计划与派发，核对 API 派生进程权限，并在退出时独立报告计数。
  */
 
 import { subscribe } from "node:diagnostics_channel";

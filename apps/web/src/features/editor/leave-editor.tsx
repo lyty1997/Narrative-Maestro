@@ -33,6 +33,7 @@ interface Actions {
   readonly discard: BoundDiscard | null;
   readonly pending: boolean;
   readonly canPublish: boolean;
+  readonly offerVersion: boolean;
   readonly canDiscard: boolean;
 }
 
@@ -245,22 +246,25 @@ export function useEditorExit(actions: Actions): {
               </button>
               <button
                 type="button"
+                className={actions.offerVersion ? undefined : styles["primary"]}
                 onClick={() => {
                   keep(prompt);
                 }}
               >
                 保留草稿稍后再编
               </button>
-              <button
-                type="button"
-                className={styles["primary"]}
-                disabled={!canPublish}
-                onClick={() => {
-                  command(prompt, "publish");
-                }}
-              >
-                保存为版本
-              </button>
+              {actions.offerVersion ? (
+                <button
+                  type="button"
+                  className={styles["primary"]}
+                  disabled={!canPublish}
+                  onClick={() => {
+                    command(prompt, "publish");
+                  }}
+                >
+                  保存为版本
+                </button>
+              ) : null}
             </>
           )}
         </>

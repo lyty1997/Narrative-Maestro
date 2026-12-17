@@ -265,7 +265,10 @@ describe("#188 读取校验", () => {
       t.rules.mockImplementation(wrong);
       await t.open(false);
       await click(title);
-      expect(await panel().findByRole("alert")).toBeVisible();
+      if (why === "缺失") {
+        expect(await panel().findByText(/可以直接写正文/u)).toBeVisible();
+        expect(panel().queryByRole("alert")).toBeNull();
+      } else expect(await panel().findByRole("alert")).toBeVisible();
       expect(panel().queryByRole("form")).toBeNull();
       t.rules.mockImplementation(() => pageReply([t.f.rule]));
       await click("重新读取规则");

@@ -46,6 +46,17 @@ function unique(events: readonly EventRow[], kind: string, cause?: string): Even
   return event;
 }
 
+export async function readLocalCopy(page: Page, id: string): Promise<string | null> {
+  return page.evaluate((chapter) => {
+    const names = Object.keys(localStorage).filter(
+      (key) => key.startsWith("nm:drafts:v2:") && key.endsWith(":" + chapter)
+    );
+    if (!names.length) return null;
+    if (names.length !== 1 || !names[0]) throw new Error("应有且仅有本章副本");
+    return localStorage.getItem(names[0]);
+  }, id);
+}
+
 // 决定前后逐项检查服务端原始记录。本地两槽按原始字符串比较，不把工作稿或会话写入证据文件。
 export async function checkPreservation(
   sql: postgres.Sql,
@@ -53,14 +64,7 @@ export async function checkPreservation(
   fixture: ChapterFixture
 ): Promise<() => Promise<void>> {
   const id = fixture.chapter.id;
-  const readLocal = () =>
-    page.evaluate((chapter) => {
-      const names = Object.keys(localStorage).filter(
-        (key) => key.startsWith("nm:drafts:v2:") && key.endsWith(":" + chapter)
-      );
-      if (names.length !== 1 || !names[0]) throw new Error("应有且仅有本章副本");
-      return localStorage.getItem(names[0]);
-    }, id);
+  const readLocal = () => readLocalCopy(page, id);
   const readStored = async () => {
     const [row] = await sql`SELECT draft_content_temp,draft_session_id,draft_updated_at::text AS saved,
       draft_revision,draft_base_chapter_revision,draft_base_git_ref FROM chapters WHERE id=${id}`;

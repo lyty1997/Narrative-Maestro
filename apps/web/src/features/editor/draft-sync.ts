@@ -10,7 +10,6 @@ import { waitForOperation, waitForWriteOperation, WriteDispatch } from "../../ap
 import { withQueryReadTimeout } from "../../api/query-cache.ts";
 import type { AuthTransitionCheckpointConsumer } from "../auth/cleanup.ts";
 import type { ChapterWriteLease } from "../chapters/write-access.ts";
-import { legacyVersionStatus } from "../chapters/draft-basis.ts";
 import { DraftReadMismatchError } from "../chapters/draft-read.ts";
 import { conflictView } from "./draft-conflict.ts";
 import { DraftHold, type HoldResult } from "./draft-hold.ts";
@@ -20,6 +19,7 @@ import { confirmsDraft, draftWrite, type DraftPorts, type DraftWrite } from "./d
 import type { LocalDraftStore } from "./local-drafts.ts";
 import {
   resolveEditorStartup,
+  offersVersionSave,
   matchesEditorRead,
   sameEditorScope,
   type EditorRead,
@@ -286,12 +286,7 @@ export class DraftSync implements AuthTransitionCheckpointConsumer {
   /** 确认窗口不暂停正常保存，但必须始终绑定同一份可写输入。 */
   canPublish(edit: DraftEdit): boolean {
     const state = this.#writable();
-    return (
-      state?.edit === edit &&
-      state.snapshot.textIssue === null &&
-      state.snapshot.published !== null &&
-      legacyVersionStatus(state.snapshot.status)
-    );
+    return state?.edit === edit && state.snapshot.textIssue === null && offersVersionSave(state.snapshot);
   }
 
   get signal(): AbortSignal {

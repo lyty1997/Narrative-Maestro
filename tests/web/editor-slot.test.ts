@@ -128,7 +128,7 @@ describe("#214 权威读取与实际章节槽位", () => {
       await click("查看源码");
       expect(source()).toHaveValue(blank ? "" : official.replaceAll("\r\n", "\n"));
       expect(t.writes).toEqual([]);
-      expect(button("保存版本")).toBeDisabled();
+      expect(action("保存版本")).toBeNull();
       change(work);
       await click("保存工作稿");
       await screen.findByText(/草稿已保存到云端/u);
@@ -149,7 +149,7 @@ describe("#214 权威读取与实际章节槽位", () => {
         }
       ]);
       if (blank) expect(app.requests.filter((r) => r.path === body)).toEqual([]);
-      expect(button("保存版本")).toBeDisabled();
+      expect(action("保存版本")).toBeNull();
       change("");
       await click("保存工作稿");
       await screen.findByText(/草稿已保存到云端/u);
@@ -208,6 +208,7 @@ describe("#214 权威读取与实际章节槽位", () => {
     await screen.findByText(/草稿已保存到云端/u);
     expect(t.writes).toMatchObject([{ path: draft, data: { draft_content_temp: "", base_git_ref: null } }]);
     await click("退出编辑");
+    expect(action("保存为版本")).toBeNull();
     await click("保留草稿稍后再编");
     await click("继续编辑");
     await click("查看源码");

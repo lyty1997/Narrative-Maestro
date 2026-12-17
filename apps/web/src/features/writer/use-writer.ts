@@ -164,8 +164,8 @@ export function useWriterEntry(
       kind: "missing",
       message:
         action.kind === "unavailable" && action.reason === "empty_outline"
-          ? `请先到「创作规则」补充第 ${chapter.chapter_number} 章写什么，保存后回到这里生成正文。`
-          : `请先到「创作规则」新建第 ${chapter.chapter_number} 章的安排。用几句话告诉 AI 这章写什么，保存后回到这里生成正文。`
+          ? `可以先自己写。想请助手生成正文时，再到“创作规则”补充第 ${chapter.chapter_number} 章写什么。`
+          : `可以先自己写。想请助手生成正文时，再到“创作规则”用几句话安排第 ${chapter.chapter_number} 章写什么。`
     };
   return {
     kind: "action",

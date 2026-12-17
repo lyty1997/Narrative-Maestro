@@ -101,7 +101,8 @@ describe("#214 编辑与审核共用一份持有权", () => {
     await click("继续编辑");
     const conflict = await screen.findByRole("dialog");
     expect(conflict).toHaveTextContent(work);
-    expect(button("保存版本")).toBeDisabled();
+    if (status === "APPROVED") expect(button("保存版本")).toBeDisabled();
+    else expect(action("保存版本")).toBeNull();
     expect(t.writes).toHaveLength(1);
     fireEvent.change(screen.getByRole("combobox", { name: "选择要保留的正文" }), { target: { value: "l1" } });
     await click("基于当前版本继续编辑");

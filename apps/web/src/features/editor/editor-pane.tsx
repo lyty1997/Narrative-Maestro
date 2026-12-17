@@ -9,6 +9,7 @@ import * as React from "react";
 import { scrollToPanel } from "../../ui/use-form-focus.ts";
 import { useQueryClient } from "@tanstack/react-query";
 import type { ChapterDetailSlotProps } from "../chapters/chapter-detail.tsx";
+import { offersVersionSave } from "./startup.ts";
 import { canOpenDraft } from "../chapters/draft-basis.ts";
 import { useChapterWriting } from "../chapters/writing-context.tsx";
 import { LocalComparison } from "../versions/local-comparison.tsx";
@@ -64,6 +65,7 @@ export function EditorPane({
   const free = current && !busy && !view.borrowed;
   const writable =
     free && (state.kind === "ready" || state.kind === "saving") && !state.conflict && !!state.edit;
+  const offerVersion = state.kind !== "stopped" && offersVersionSave(state.snapshot);
   const canPublish = writable && !pending && sync.canPublish(state.edit);
   const canDiscard = free && !pending && (state.kind === "ready" || state.kind === "conflict");
   const { asking, exit, dialog } = useEditorExit({
@@ -73,6 +75,7 @@ export function EditorPane({
     publish,
     discard,
     canPublish,
+    offerVersion,
     pending,
     canDiscard
   });
@@ -148,6 +151,8 @@ export function EditorPane({
   if (state.kind === "stopped") return null;
   const { edit, snapshot } = state;
   const visible = state.conflict?.current ?? snapshot;
+  const offerSave =
+    writable && (state.dirty || (!visible.draft.has_unpublished_draft && visible.published === null));
   const awaiting =
     publish?.state.kind === "unknown" ||
     publish?.state.kind === "read_failed" ||
@@ -159,7 +164,7 @@ export function EditorPane({
         编辑章节正文
       </h2>
       <div className={styles["actions"]} role="group" aria-label="工作稿操作">
-        {writable && (state.dirty || (!visible.draft.has_unpublished_draft && visible.published === null)) ? (
+        {offerSave ? (
           <button
             type="button"
             className={styles["primary"]}
@@ -172,15 +177,25 @@ export function EditorPane({
             保存工作稿
           </button>
         ) : null}
+        {offerVersion ? (
+          <button
+            type="button"
+            className={state.dirty ? undefined : styles["primary"]}
+            disabled={!canPublish}
+            onClick={() => {
+              if (publish && activeNow() && !access.sidebarPending()) void publish.controller.request(state);
+            }}
+          >
+            保存版本
+          </button>
+        ) : null}
         <button
           type="button"
-          className={state.dirty ? undefined : styles["primary"]}
-          disabled={!canPublish}
-          onClick={() => {
-            if (publish && activeNow() && !access.sidebarPending()) void publish.controller.request(state);
-          }}
+          disabled={!slot.interactive || view.borrowed || (busy && !awaiting)}
+          className={!offerVersion && !offerSave ? styles["primary"] : undefined}
+          onClick={exit}
         >
-          保存版本
+          退出编辑
         </button>
         <button
           type="button"
@@ -191,13 +206,6 @@ export function EditorPane({
           }}
         >
           丢弃
-        </button>
-        <button
-          type="button"
-          disabled={!slot.interactive || view.borrowed || (busy && !awaiting)}
-          onClick={exit}
-        >
-          退出编辑
         </button>
       </div>
       {visible.draft.has_unpublished_draft ? (

@@ -3241,6 +3241,157 @@ describe("ReviewerService textual 真 PG 纵切", () => {
     }
   });
 
+  it("在审 A 和异窗改写 B：旧审核交回、刷新和确认 A 均不采用或覆盖 B", async () => {
+    const seed = await seedReviewer();
+    const { chapterId, ctx, projectId, chapterRevision, gitRef } = seed;
+    const versionId = createUuidV7();
+    await withTenantTransaction(ctx, (tx) =>
+      tx.chapterVersions.insertVersion({
+        id: versionId,
+        chapterId,
+        tenantId: ctx.tenantId,
+        projectId,
+        gitRef,
+        source: "writer",
+        createdByUserId: ctx.userId
+      })
+    );
+    const entered = reviewBarrier(),
+      resume = reviewBarrier();
+    const h = createHarness({
+      afterCall: () => {
+        entered.resolve();
+        return resume.promise;
+      }
+    });
+    const git = createGitStore();
+    const chapters = createDecisionService(git.store);
+    const second = createDecisionService(git.store);
+    const contents = "门🔑后  \r\n获救。\n";
+    const input = {
+      chapterId,
+      expectedRevision: chapterRevision,
+      expectedDraftRevision: 1,
+      expectedBaseGitRef: gitRef,
+      draftContentTemp: contents,
+      draftSessionId: createUuidV7()
+    };
+    const inspect = () => chapters.getWorkbench(ctx, chapterId);
+    const review = () =>
+      h.service.review(ctx, requestContext(), command(seed), commandContext(seed.autoReviewRequestId));
+    const running = review();
+    try {
+      await Promise.race([
+        entered.promise,
+        running.then(() => {
+          throw Error("未进入审核屏障");
+        })
+      ]);
+      expect(await inspect()).toMatchObject({
+        chapter: {
+          status: "REVIEWING",
+          currentVersionId: versionId,
+          revision: chapterRevision,
+          draftContentTemp: null
+        },
+        approval: null,
+        report: null
+      });
+      expect(await chapters.saveDraft(ctx, input)).toMatchObject({ draftRevision: 2 });
+      const draft = await second.getDraft(ctx, chapterId);
+      expect(draft).toMatchObject({
+        draftRevision: 2,
+        draftContentTemp: contents,
+        draftBaseChapterRevision: chapterRevision,
+        draftBaseGitRef: gitRef
+      });
+      expect(await inspect()).toMatchObject({
+        chapter: { status: "REVIEWING", draftContentTemp: contents },
+        report: null
+      });
+      resume.resolve();
+      expect(await running).toMatchObject({
+        replayed: false,
+        result: { id: h.reportId, reviewedChapterRevision: chapterRevision, reviewedGitRef: gitRef }
+      });
+      expect(await second.getDraft(ctx, chapterId)).toEqual(draft);
+      expect(await inspect()).toMatchObject({
+        chapter: { status: "USER_REVIEW", revision: chapterRevision + 1 },
+        approval: null,
+        report: { id: h.reportId }
+      });
+      // 另一页拿的旧版本不能凭刷新绕过原依据核对。
+      for (const [d, c, g, code] of [
+        [1, chapterRevision, null, "draft_revision_conflict"],
+        [2, chapterRevision, null, "revision_conflict"],
+        [2, chapterRevision + 1, null, "git_ref_conflict"],
+        [2, chapterRevision + 1, gitRef, "draft_base_conflict"]
+      ] as const) {
+        await expect(
+          second.saveDraft(ctx, {
+            ...input,
+            draftContentTemp: "另一页",
+            draftSessionId: createUuidV7(),
+            expectedDraftRevision: d,
+            expectedRevision: c,
+            expectedBaseGitRef: g
+          })
+        ).rejects.toMatchObject({ code: "chapter." + code });
+      }
+      expect(await second.getDraft(ctx, chapterId)).toEqual(draft);
+      await chapters.createReviewDecision(
+        ctx,
+        requestContext(),
+        {
+          chapterId,
+          chapterRevision: chapterRevision + 1,
+          reviewReportId: h.reportId,
+          decision: "APPROVED"
+        },
+        decisionCommandContext()
+      );
+      const approved = await inspect();
+      expect(approved).toMatchObject({
+        chapter: { status: "APPROVED", revision: chapterRevision + 2, currentVersionId: versionId },
+        approval: { versionId, reviewReportId: h.reportId },
+        report: { id: h.reportId }
+      });
+      expect(await second.getDraft(ctx, chapterId)).toEqual(draft);
+      const updated = {
+        ...input,
+        expectedDraftRevision: 2,
+        expectedRevision: chapterRevision + 2,
+        draftContentTemp: contents + "再改"
+      };
+      await expect(chapters.saveDraft(ctx, updated)).rejects.toMatchObject({
+        code: "chapter.draft_base_conflict"
+      });
+      expect(await second.saveDraft(ctx, { ...updated, adoptCurrentBase: true })).toMatchObject({
+        draftRevision: 3
+      });
+      expect(await review()).toMatchObject({ replayed: true });
+      expect(h.gateway.calls).toBe(1);
+      expect(await inspect()).toMatchObject({
+        chapter: {
+          draftContentTemp: updated.draftContentTemp,
+          draftBaseChapterRevision: chapterRevision + 2
+        },
+        approval: approved.approval,
+        report: approved.report
+      });
+      expect((await second.getChapterWithContent(ctx, chapterId)).content).toBe(CURRENT_BODY);
+      const rows = await client.system`select
+          (select count(*)::int from chapter_versions where chapter_id=${chapterId}) versions,
+          (select count(*)::int from review_reports where chapter_id=${chapterId}) reports,
+          (select count(*)::int from llm_usage_events where chapter_id=${chapterId}) calls`;
+      expect(rows).toEqual([{ versions: 1, reports: 1, calls: 1 }]);
+    } finally {
+      resume.resolve();
+      await Promise.allSettled([running]);
+      await h.service.close();
+    }
+  });
+
   it("真实 Reviewer 报告经显式用户决策进入终态，旧审核 revision 不得跨阶段复用", async () => {
     const seed = await seedReviewer();
     const harness = createHarness({

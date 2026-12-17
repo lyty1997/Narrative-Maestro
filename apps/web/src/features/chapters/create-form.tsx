@@ -239,7 +239,7 @@ export function ChapterCreateFormView({
           />
         )}
       </fieldset>
-      <p>“规则”就是这章打算写什么。可以先建章，生成正文前再到「创作规则」补充。</p>
+      <p>创建章节后就能自己写。想让助手生成正文时，再到“创作规则”填写本章安排。</p>
       {shownMessage === null ? null : (
         <div role="alert" className={styles["failure"]}>
           <span>{shownMessage}</span>
@@ -288,7 +288,7 @@ export function ChapterCreateFormView({
         </button>
       )}
       {state.kind === "succeeded" && state.operation.writerUnavailable ? (
-        <p>章节已创建；生成前请先补充规则和细纲。</p>
+        <p>章节已创建。可以直接开始写作。</p>
       ) : null}
       {state.kind === "succeeded" && state.refreshError !== null ? (
         <p role="alert">章节已创建，但列表刷新失败。</p>

@@ -136,7 +136,7 @@ function ChapterList({
         model={{
           kind: "empty",
           title: "从第一章开始",
-          description: "当前项目还没有章节，可以先创建章节再补充创作规则。",
+          description: "创建第一章就能开始写作，以后再补本章安排也可以。",
           actions:
             focusCreate === null
               ? []

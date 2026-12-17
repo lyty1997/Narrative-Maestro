@@ -20,6 +20,7 @@ import { cleanupTestDirectory } from "./lib/test-directories.mjs";
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const profile = process.argv[2] ?? "smoke";
 const cliAudit = profile === "cli-m1";
+const noModels = cliAudit || profile === "handwrite";
 const interactive = interactiveCli(process.argv.slice(2));
 /** @param {string[]} names */
 function selectedEnvironment(names) {
@@ -32,22 +33,22 @@ function selectedEnvironment(names) {
   return selected;
 }
 /** @type {NodeJS.ProcessEnv} */
-const plain = cliAudit
+const plain = noModels
   ? {
       ...selectedEnvironment(["PATH", "HOME", "TMPDIR", "TZ", "LANG", "LC_ALL"]),
       NEXT_TELEMETRY_DISABLED: "1",
       NODE_ENV: "development"
     }
   : process.env;
-const storage = cliAudit
+const storage = noModels
   ? selectedEnvironment(["SYSTEM_DATABASE_URL", "GITEA_BASE_URL", "GITEA_ADMIN_TOKEN", "GITEA_ORG"])
   : {};
 /** @type {NodeJS.ProcessEnv} */
-const apiEnv = cliAudit
+const apiEnv = noModels
   ? { ...plain, ...storage, ...selectedEnvironment(["APP_DATABASE_URL", "VALKEY_URL"]), NODE_ENV: "test" }
   : process.env;
 /** @type {NodeJS.ProcessEnv} */
-const checkEnv = cliAudit
+const checkEnv = noModels
   ? {
       ...plain,
       ...storage,
@@ -82,7 +83,7 @@ let stopTimer;
 /** @param {string} name @param {string[]} args @param {string} cwd @param {NodeJS.ProcessEnv} env */
 function start(name, args, cwd, env) {
   if (stopping || failed) throw new Error("运行时服务启动已取消");
-  const audited = cliAudit && name === "API";
+  const audited = noModels && name === "API";
   const command = audited
     ? [
         "--permission",
@@ -112,7 +113,7 @@ function start(name, args, cwd, env) {
   let origin = "";
   let outputTail = "";
   child.stdout?.on("data", (chunk) => {
-    if (!cliAudit) process.stdout.write(chunk);
+    if (!noModels) process.stdout.write(chunk);
     if (name === "Web" && !origin) {
       outputTail = (outputTail + String(chunk)).slice(-8_192);
       origin = nextOriginFromLogs(outputTail) ?? "";
@@ -184,7 +185,7 @@ try {
   await writeFile(join(output, "public/nm-runtime-owner.txt"), ownerMarker);
   if (stopping) throw new Error("运行时检查已中止");
   const cli = cliAudit || ["cli-pair", "cli-results", "cli-catalog", "cli-history"].includes(profile);
-  const browser = profile === "chapters" || profile === "m1" || cli;
+  const browser = profile === "handwrite" || profile === "chapters" || profile === "m1" || cli;
   const switches = { LOCAL_CLI_ENABLED: cli ? "true" : "false" };
   // 只有受管浏览器检查需要登录。每轮生成独立作者，凭据只传给 API 和检查进程。
   const actor = browser

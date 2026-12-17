@@ -223,13 +223,13 @@ export function IntentSidebar(access: EditorSidebarProps): React.ReactElement {
           <p role="status">等待联网核对本章规则…</p>
         ) : read.reading ? (
           <p role="status">正在核对本章规则…</p>
+        ) : !current && !read.error && binding && !binding.failed && !binding.session ? (
+          <p className={styles["muted"]}>
+            可以直接写正文。想记录伏笔或人物变化时，再到“创作规则”填写本章安排。
+          </p>
         ) : !current ? (
           <p role="alert">
-            {read.error
-              ? presentApiError(read.error).message
-              : binding?.failed
-                ? "无法核实本章规则，请重新读取。"
-                : "未找到本章对应的创作规则。"}
+            {read.error ? presentApiError(read.error).message : "无法核实本章安排，请重新读取。"}
           </p>
         ) : null}
         {binding?.session ? (

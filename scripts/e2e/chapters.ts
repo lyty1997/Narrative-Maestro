@@ -13,6 +13,7 @@ import { chromium, type Browser } from "playwright-core";
 import postgres from "postgres";
 import { createGiteaClient } from "../../packages/core/src/adapters/gitea/client.ts";
 import { chapterEnvironment, observe, prepareChapter, capture } from "./chapter-fixture.ts";
+import { verifyHandwriting } from "./handwrite.ts";
 import { checkPlanChoice } from "./plan-choice.ts";
 import { createInWorkspace } from "./m1-workspace.ts";
 import {
@@ -39,7 +40,12 @@ const sql = postgres(env.database, {
   connect_timeout: 5,
   connection: { statement_timeout: 5000, default_transaction_read_only: true }
 });
-const scenarios = process.argv[2] === "m1" ? (["m1"] as const) : (["first", "resubmit", "retain"] as const);
+const scenarios =
+  process.argv[2] === "handwrite"
+    ? (["handwrite"] as const)
+    : process.argv[2] === "m1"
+      ? (["m1"] as const)
+      : (["first", "resubmit", "retain"] as const);
 type Scenario = (typeof scenarios)[number];
 
 async function exercise(browser: Browser, scenario: Scenario, width: number): Promise<void> {
@@ -57,6 +63,16 @@ async function exercise(browser: Browser, scenario: Scenario, width: number): Pr
     assert.equal(await marker.text(), env.marker);
     const page = await context.newPage();
     const title = `夜行手记 ${scenario} ${width}`;
+    if (scenario === "handwrite") {
+      const facts = await verifyHandwriting(page, env, title, shots, sql, git);
+      const result = { scenario, width, browser: browser.version(), node: process.version, ...facts };
+      await writeFile(join(shots, String(width) + "-facts.json"), JSON.stringify(result, null, 2) + "\n", {
+        flag: "wx",
+        mode: 0o600
+      });
+      console.log("手写验收通过", JSON.stringify(result));
+      return;
+    }
     const workspace = scenario === "m1" ? await createInWorkspace(page, env, title, shots, sql) : null;
     const fixture =
       workspace === null ? await prepareChapter(context.request, env, title) : workspace.fixture;

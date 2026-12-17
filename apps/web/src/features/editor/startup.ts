@@ -6,7 +6,7 @@
 
 import type { ChapterResource, DraftResource } from "@narrative-maestro/shared";
 import type { ChapterPartition } from "../chapters/chapter-lock.ts";
-import { draftOrigin, canOpenDraft, sameDraftVersion } from "../chapters/draft-basis.ts";
+import { draftOrigin, canOpenDraft, sameDraftVersion, legacyVersionStatus } from "../chapters/draft-basis.ts";
 import type { LocalBasis, LocalCopies } from "./draft-record.ts";
 import { checkDraftText } from "./draft-text.ts";
 import type { LocalRead } from "./local-drafts.ts";
@@ -37,6 +37,10 @@ export interface EditorSnapshot {
   readonly local: LocalCopies | null;
   readonly localIssue: "corrupt" | "quota" | "storage" | "security" | null;
   readonly textIssue: string | null;
+}
+
+export function offersVersionSave(snapshot: EditorSnapshot): boolean {
+  return snapshot.published !== null && legacyVersionStatus(snapshot.status);
 }
 
 interface Selection {

@@ -323,7 +323,7 @@ describe("#244 真实章节路由挂载 Writer 面板", () => {
         );
       });
       if (mode === "missing" || mode === "empty") {
-        expect(await screen.findByText(/请先.*第 4 章.*写什么/u)).toBeVisible();
+        expect(await screen.findByText(/可以先自己写.*第 4 章.*写什么/u)).toBeVisible();
         expect(screen.getByRole("link", { name: "前往创作规则" })).toHaveAttribute(
           "href",
           `/projects/${PROJECT}/rules`

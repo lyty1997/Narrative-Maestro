@@ -802,7 +802,7 @@ describe("Chapter create form", () => {
         expect(controller.getSnapshot().kind).toBe("succeeded");
       });
       expect(writes).toEqual([{ chapter_number: 2, title: "章节标题", volume_id: null, rule_id: null }]);
-      expect(screen.getByText("章节已创建；生成前请先补充规则和细纲。")).toBeInTheDocument();
+      expect(screen.getByText("章节已创建。可以直接开始写作。")).toBeInTheDocument();
     } finally {
       rules.resolve(envelope([], 200, { cursor: null, next_cursor: null, limit: 20, has_more: false }));
       view.unmount();

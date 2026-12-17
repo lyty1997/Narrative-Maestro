@@ -33,7 +33,7 @@ interface Workspace {
 }
 
 // 先订阅再点击，所有写入都由页面触发。只输出失败层和状态，不能打印登录请求或响应正文。
-async function submit(page: Page, target: Locator, path: string, method = "POST"): Promise<Response> {
+export async function submit(page: Page, target: Locator, path: string, method = "POST"): Promise<Response> {
   const [response] = await Promise.all([
     page.waitForResponse((r) => r.request().method() === method && new URL(r.url()).pathname === path),
     target.click()
@@ -42,8 +42,28 @@ async function submit(page: Page, target: Locator, path: string, method = "POST"
   return response;
 }
 
-async function data(response: Response): Promise<unknown> {
+export async function data(response: Response): Promise<unknown> {
   return z.object({ data: z.unknown() }).parse(await response.json()).data;
+}
+
+export async function loginAuthor(
+  page: Page,
+  env: ReturnType<typeof chapterEnvironment>
+): Promise<ReturnType<typeof AuthMeResponseSchema.parse>> {
+  await page.getByLabel("邮箱").fill(env.credentials.email);
+  await page
+    .getByLabel("密码")
+    .fill(env.credentials.password)
+    .catch(() => {
+      throw new Error("UI 登录密码输入失败");
+    });
+  const [me] = await Promise.all([
+    page.waitForResponse((r) => r.ok() && new URL(r.url()).pathname === "/api/v1/auth/me"),
+    submit(page, button(page, "登录"), "/api/auth/dev-login")
+  ]);
+  const author = AuthMeResponseSchema.parse(await data(me));
+  assert.ok(author.user.email === env.credentials.email);
+  return author;
 }
 
 async function checkNavigation(page: Page): Promise<void> {
@@ -84,19 +104,7 @@ export async function createInWorkspace(
 
   console.log("网页登录和新建作品");
   await page.goto("/");
-  await page.getByLabel("邮箱").fill(env.credentials.email);
-  await page
-    .getByLabel("密码")
-    .fill(env.credentials.password)
-    .catch(() => {
-      throw new Error("UI 登录密码输入失败");
-    });
-  const [me] = await Promise.all([
-    page.waitForResponse((r) => r.ok() && new URL(r.url()).pathname === "/api/v1/auth/me"),
-    submit(page, button(page, "登录"), "/api/auth/dev-login")
-  ]);
-  const author = AuthMeResponseSchema.parse(await data(me));
-  assert.ok(author.user.email === env.credentials.email);
+  const author = await loginAuthor(page, env);
   const create = page.getByRole("form", { name: "创建项目" });
   await create.getByLabel("项目标题").fill(title);
   await create.getByLabel("启用自动流程建议").check();
