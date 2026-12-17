@@ -1581,8 +1581,9 @@ export function createWriterGenerationService(
     );
 
     const existingVersion = await tx.chapterVersions.findByGitRef(command.chapterId, effect.sha);
-    if (existingVersion === null) {
-      await tx.chapterVersions.insertVersion({
+    const registered =
+      existingVersion ??
+      (await tx.chapterVersions.insertVersion({
         id: createVersionId(),
         tenantId: ctx.tenantId,
         projectId: effect.projectId,
@@ -1591,8 +1592,7 @@ export function createWriterGenerationService(
         source: "writer",
         note: null,
         createdByUserId: ctx.userId
-      });
-    }
+      }));
 
     const usageRows = assertWriterUsageEvidence(
       await tx.usage.listTaskUsage(effect.taskId, command.chapterId),
@@ -1665,6 +1665,7 @@ export function createWriterGenerationService(
       expectedGitRef: effect.sha
     });
     if (reviewing === null) throw new Error("Writer done → REVIEWING 同事务 CAS 未命中");
+    if (reviewing.currentVersionId !== registered.id) throw new Error("Writer 正式版本与原章登记不一致");
     await appendWriterStatusEvent(
       tx,
       ctx,

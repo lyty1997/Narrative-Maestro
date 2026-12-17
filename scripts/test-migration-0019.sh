@@ -279,4 +279,31 @@ expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT md5(string_agg(to_jsonb(e)::
 expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM nm_meta.schema_migrations")" "21" "0021 重新升级账本"
 expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT md5(string_agg((to_jsonb(e)-'chapter_stream_key')::text,',' ORDER BY e.event_id)) FROM event_store e")" \
   "$event_hash_0020" "0021 重新升级保留原始事件"
-echo "✓ 0019 旧库升级、回退保护及 0020–0021 升级通过"
+echo "▶ #507 经正式预检升级到 0030，再验证九章审批数据与 0031 往返"
+link_migrations 22 30
+(cd "$TEST_ROOT" && bash scripts/db-migrate.sh)
+psql_db "$TEST_DB" < tests/db-integration/fixtures/0031-before.sql
+link_migrations 31 31
+decision_down=packages/core/migrations/0031_chapter_decisions.down.sql
+for pass in 1 2; do
+  (cd "$TEST_ROOT" && bash scripts/db-migrate.sh)
+  psql_db "$TEST_DB" < tests/db-integration/fixtures/0031-after.sql
+  if [[ "$pass" == 1 ]]; then
+    { cat "$decision_down"
+      printf "DELETE FROM nm_meta.schema_migrations WHERE version='0031_chapter_decisions';\n"
+    } | psql_db "$TEST_DB"
+    psql_db "$TEST_DB" < "$decision_down"
+  fi
+done
+psql_db "$TEST_DB" <<'SQL'
+INSERT INTO chapter_decisions(id,tenant_id,project_id,chapter_id,user_id,version_id,git_ref,mode)
+  SELECT gen_random_uuid(),c.tenant_id,c.project_id,c.id,t.owner_user_id,c.current_version_id,c.git_ref,'direct'
+    FROM chapters c JOIN tenants t ON t.id=c.tenant_id WHERE chapter_number=2 AND t.name='迁移样书';
+SQL
+if output="$(psql_db "$TEST_DB" < "$decision_down" 2>&1)"; then
+  echo "✗ 0031 回退丢失自主决定" >&2
+  exit 1
+fi
+grep -Fq 'cannot remove chapter decisions' <<< "$output"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM chapter_decisions WHERE mode='direct'")" "1" "保护自主决定"
+echo "✓ 旧库升级、回退保护及 0020–0031 升级通过"

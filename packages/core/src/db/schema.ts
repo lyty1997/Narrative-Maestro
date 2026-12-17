@@ -318,6 +318,7 @@ export const chapters = pgTable(
     status: chapterStatusEnum("status").notNull().default("BACKLOG"),
     draftSubstate: draftSubstateEnum("draft_substate"),
     gitRef: text("git_ref"),
+    currentVersionId: uuid("current_version_id"),
     storyArcId: uuid("story_arc_id"),
     summary: text("summary"),
     draftContentTemp: text("draft_content_temp"),
@@ -346,6 +347,21 @@ export const chapters = pgTable(
     )
   ]
 );
+
+export const chapterDecisions = pgTable("chapter_decisions", {
+  id: uuid("id").primaryKey(),
+  tenantId: uuid("tenant_id").notNull(),
+  projectId: uuid("project_id").notNull(),
+  chapterId: uuid("chapter_id").notNull(),
+  userId: uuid("user_id").notNull(),
+  versionId: uuid("version_id").notNull(),
+  gitRef: text("git_ref").notNull(),
+  mode: text("mode").$type<"reviewed" | "direct" | "imported" | "invalidated">().notNull(),
+  reviewReportId: uuid("review_report_id"),
+  approvedEventId: uuid("approved_event_id"),
+  invalidatesId: uuid("invalidates_id"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+});
 
 export const chapterVersions = pgTable("chapter_versions", {
   id: uuid("id").primaryKey(),

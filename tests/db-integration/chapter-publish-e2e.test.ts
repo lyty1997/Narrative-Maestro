@@ -737,6 +737,11 @@ describe.skipIf(!giteaConfigured)("A.11-P6 真 Gitea + 真 PG e2e", () => {
     );
     if (rev.replayed) throw new Error("期望首次执行");
     const shaR = rev.result.version.gitRef;
+    expect(new Set([pub1.result.version.id, pub2.result.version.id, rev.result.version.id]).size).toBe(3);
+    for (const published of [pub1.result, pub2.result, rev.result]) {
+      expect(published.chapter.currentVersionId).toBe(published.version.id);
+    }
+    expect((await mustReadChapter(ctx, chapterId)).currentVersionId).toBe(rev.result.version.id);
     expect(rev.result.version.source).toBe("revert");
     expect(shaR).not.toBe(sha1); // 新 commit（非 git reset 回旧 sha）
     expect(shaR).not.toBe(sha2);

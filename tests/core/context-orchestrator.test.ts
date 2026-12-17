@@ -115,6 +115,7 @@ function fullSources(tenantId: string = IDS.tenant): WriterContextSources {
       status: "DRAFTING",
       draftSubstate: null,
       gitRef: "c".repeat(40),
+      currentVersionId: null,
       storyArcId: null,
       summary: null,
       draftContentTemp: null,

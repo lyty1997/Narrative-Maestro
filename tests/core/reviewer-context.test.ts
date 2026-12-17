@@ -77,6 +77,7 @@ const CHAPTER: ChapterRecord = {
   status: "REVIEWING",
   draftSubstate: null,
   gitRef: GIT_REF,
+  currentVersionId: null,
   storyArcId: null,
   summary: null,
   draftContentTemp: null,

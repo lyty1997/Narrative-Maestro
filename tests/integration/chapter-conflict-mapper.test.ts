@@ -32,6 +32,7 @@ const chapter: ChapterRecord = {
   status: "DRAFTING",
   draftSubstate: "paused",
   gitRef: "9fceb02d0ae598e95dc970b74767f19372d61af8",
+  currentVersionId: null,
   storyArcId: null,
   summary: "不得进入 wire current 的内部摘要",
   draftContentTemp: "未发布正文",

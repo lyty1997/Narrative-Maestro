@@ -328,6 +328,63 @@ async function readIdempotency(ctx: TenantContext, key: string) {
 }
 
 describe("ChapterService 用户审核决策真 PG 纵切", () => {
+  it("#507 真实旧接口在两窗审批中只为准确版本保存一次完整决定", async () => {
+    const seed = await seedDecision();
+    const { ctx, chapterId, projectId, report } = seed;
+    const versionId = createUuidV7();
+    await withTenantTransaction(ctx, (db) =>
+      db.chapterVersions.insertVersion({
+        id: versionId,
+        tenantId: ctx.tenantId,
+        projectId,
+        chapterId,
+        gitRef: GIT_REF,
+        source: "author",
+        createdByUserId: ctx.userId
+      })
+    );
+    const approve = () =>
+      service.createReviewDecision(
+        ctx,
+        requestContext(),
+        decisionCommand(seed, "APPROVED"),
+        commandContext()
+      );
+    const outcomes = await Promise.allSettled([approve(), approve()]);
+    expect(outcomes.filter((x) => x.status === "fulfilled")).toHaveLength(1);
+    expect(outcomes.filter((x) => x.status === "rejected")).toMatchObject([
+      { reason: { code: "chapter.revision_conflict" } }
+    ]);
+    const { events } = await readEvidence(seed);
+    expect(
+      await client.system`select id,user_id,version_id,mode,review_report_id,approved_event_id from chapter_decisions where chapter_id=${chapterId}`
+    ).toEqual([
+      {
+        id: events[0]?.eventId,
+        user_id: ctx.userId,
+        version_id: versionId,
+        mode: "reviewed",
+        review_report_id: report.id,
+        approved_event_id: events[2]?.eventId
+      }
+    ]);
+    const inspect = (userId: string) =>
+      client.app.begin(async (sql) => {
+        await sql`select set_config('app.tenant_id',${ctx.tenantId},true),set_config('app.user_id',${userId},true)`;
+        return sql`select (select count(*)::int from chapter_reviewed_proofs where chapter_id=${chapterId}) proofs,
+          (select count(*)::int from chapter_decisions where chapter_id=${chapterId}) decisions`;
+      });
+    expect(await inspect(ctx.userId)).toEqual([{ proofs: 1, decisions: 1 }]);
+    expect(await inspect(createUuidV7())).toEqual([{ proofs: 0, decisions: 0 }]);
+    await client.system`update chapters set git_ref=${OTHER_GIT_REF} where id=${chapterId}`;
+    expect(await client.system`select current_version_id from chapters where id=${chapterId}`).toEqual([
+      { current_version_id: null }
+    ]);
+    expect(
+      await client.system`select version_id from chapter_decisions where chapter_id=${chapterId}`
+    ).toEqual([{ version_id: versionId }]);
+  });
+
   it.each(["APPROVED", "REVISING", "BLOCKED"] as const)(
     "%s 只执行一次合法迁移并写完整用户事件链",
     async (decision) => {

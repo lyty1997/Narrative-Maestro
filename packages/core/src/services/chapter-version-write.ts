@@ -377,7 +377,11 @@ export function buildVersionTx2Handler<E extends VersionEffect>(
     const streamId = submitForReview ? await reviewSubmissionStream(tx, updated) : undefined;
     const cause = await plan.appendEvent(tx, effect, updated.id, streamId);
     // step4 submit_for_review 迁移（与短路分支共用 helper）。
-    const finalChapter = await requestReview(tx, updated, effect, cause);
+    // insertVersion 把刚登记的准确版本写回原章。未送审时也要返回同一事务的最终行。
+    const finalChapter = submitForReview
+      ? await requestReview(tx, updated, effect, cause)
+      : await requireVisibleChapter(tx, chapterId);
+    if (finalChapter.currentVersionId !== version.id) throw chapterWriteInvariant("正式版本与章节登记不一致");
     return { chapter: finalChapter, version, commitMessage };
   };
 }

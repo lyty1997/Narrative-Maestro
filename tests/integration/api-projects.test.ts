@@ -119,6 +119,7 @@ const fakeChapter: ChapterRecord = {
   status: "BACKLOG",
   draftSubstate: null,
   gitRef: null,
+  currentVersionId: null,
   storyArcId: null,
   summary: null,
   draftContentTemp: null,

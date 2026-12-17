@@ -128,6 +128,7 @@ const DECIDED_CHAPTER: ChapterRecord = {
   status: "APPROVED",
   draftSubstate: null,
   gitRef: GIT_REF,
+  currentVersionId: null,
   storyArcId: null,
   summary: null,
   draftContentTemp: null,

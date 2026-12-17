@@ -607,6 +607,7 @@ describe.skipIf(!giteaConfigured)("#127 Track B mock API 真依赖 e2e", () => {
         decisionTraceEvents,
         staleDecisionTraceEvents,
         reports: reports.items,
+        registeredVersion: await db.chapterVersions.findByGitRef(chapter.id, writerGitRef),
         currentChapter: await db.chapters.findChapterById(chapter.id),
         firstDirectorUsage: await db.usage.listProjectTaskUsage(firstTurn.task_id, project.id),
         secondDirectorUsage: await db.usage.listProjectTaskUsage(secondTurn.task_id, project.id),
@@ -780,7 +781,9 @@ describe.skipIf(!giteaConfigured)("#127 Track B mock API 真依赖 e2e", () => {
       reviewedGitRef: writerGitRef,
       conclusion: "must_revise"
     });
+    expect(evidence.registeredVersion?.id).toBeDefined();
     expect(evidence.currentChapter).toMatchObject({
+      currentVersionId: evidence.registeredVersion?.id,
       id: chapter.id,
       status: "APPROVED",
       revision: writerChapterRevision + 2,

@@ -148,6 +148,8 @@ export interface ChapterRecord {
   status: ChapterStatus;
   draftSubstate: DraftSubstate; // null | 'streaming' | 'paused' | 'done'
   gitRef: string | null;
+  /** 当前正式版本。旧文件证据不足时留空，不可据此猜测批准。 */
+  currentVersionId: UUIDv7 | null;
   storyArcId: StoryArcId | null; // chapters.story_arc_id；story_arcs 表 M1 未建，列可空、暂无 FK，一般为 null
   summary: string | null; // chapters.summary；章节摘要，创建时 null，由后续流程回填
   draftContentTemp: string | null;
