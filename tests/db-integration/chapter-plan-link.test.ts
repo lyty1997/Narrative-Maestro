@@ -97,11 +97,18 @@ describe("作者确认的本章安排", () => {
         )
       ).status
     ).toBe(200);
-    const history = await f.request(who, link + "/versions?limit=1");
+    const history = await f.request(who, link + "/versions?limit=3");
     expect(history).toMatchObject({
       status: 200,
       cache: "no-store",
-      body: { data: [{ id: version, chapter_id: id, revision: 1 }], page: { has_more: false } }
+      body: {
+        data: [
+          { operation: "day_end", revision: 2 },
+          { id: version, chapter_id: id, revision: 1, operation: "link" },
+          { operation: "day_start", revision: 1 }
+        ],
+        page: { has_more: false }
+      }
     });
     expect(JSON.stringify(history.body)).not.toContain("救人");
     const original = await f.request(who, link + "/versions/" + version);
@@ -129,7 +136,7 @@ describe("作者确认的本章安排", () => {
     });
     expect(await f.request(who, url(who, b) + "/versions")).toMatchObject({
       status: 200,
-      body: { data: [] }
+      body: { data: [{ operation: "day_end", revision: 1, chapter_id: null }] }
     });
     expect(await f.request(who, url(who, b) + "/versions/" + version)).toMatchObject({ status: 404 });
     expect(await f.request(who, link + "/confirmations", input(id), operation)).toMatchObject({
@@ -153,7 +160,10 @@ describe("作者确认的本章安排", () => {
     );
     const id = idOf(r.body),
       endpoint = p + "/confirmations";
-    expect(await f.request(w, p + "/versions")).toMatchObject({ status: 200, body: { data: [] } });
+    expect(await f.request(w, p + "/versions")).toMatchObject({
+      status: 200,
+      body: { data: [{ operation: "day_end", revision: 1, chapter_id: null }] }
+    });
     expect(await f.request(w, endpoint, { ...input(id), revision: 2 }, key())).toMatchObject({
       status: 409,
       body: { error_code: "rule.revision_conflict", current: { id: a, revision: 1 } }
@@ -163,7 +173,10 @@ describe("作者确认的本章安排", () => {
       status: 409,
       body: { error_code: "chapter.revision_conflict", current: { id, revision: 2 } }
     });
-    expect(await f.request(w, p + "/versions")).toMatchObject({ status: 200, body: { data: [] } });
+    expect(await f.request(w, p + "/versions")).toMatchObject({
+      status: 200,
+      body: { data: [{ operation: "day_end", revision: 1, chapter_id: null }] }
+    });
   });
   it("计划绑到别章后，同号建章不能再断言它是自己的安排", async () => {
     const w = await f.author(),
@@ -220,7 +233,12 @@ describe("作者确认的本章安排", () => {
     const selected = ids[outcomes.findIndex((r) => r.status === 201)];
     expect(await f.request(w, p + "/versions")).toMatchObject({
       status: 200,
-      body: { data: [{ chapter_id: selected }] }
+      body: {
+        data: [
+          { chapter_id: selected, operation: "link" },
+          { operation: "day_end", chapter_id: null }
+        ]
+      }
     });
   });
   it("同作者跨书不能串用原件，两份安排抢一章时只有赢家留下证据", async () => {
@@ -255,10 +273,17 @@ describe("作者确认的本章安排", () => {
       expect(replay.status).toBe(result.status);
       if (result.status === 201) {
         expect(idOf(replay.body)).toBe(idOf(result.body));
-        expect(history.body).toMatchObject({ data: [{ id: idOf(result.body) }] });
+        expect(history.body).toMatchObject({
+          data: [
+            { id: idOf(result.body), operation: "link" },
+            { operation: "day_end", chapter_id: null }
+          ]
+        });
       } else {
         expect(replay.body).toMatchObject({ error_code: "rule.chapter_conflict" });
-        expect(history.body).toMatchObject({ data: [] });
+        expect(history.body).toMatchObject({
+          data: [{ operation: "day_end", revision: 1, chapter_id: null }]
+        });
       }
     }
     const other = await f.author();

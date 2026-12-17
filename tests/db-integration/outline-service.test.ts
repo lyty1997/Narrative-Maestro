@@ -94,6 +94,7 @@ async function seedProject(): Promise<Fixture> {
   const projectId = createUuidV7();
   await client.system`insert into users (id, email) values (${userId}, ${`${userId}@outline-read.test`})`;
   await client.system`insert into tenants (id, name, owner_user_id) values (${tenantId}, ${tenantId}, ${userId})`;
+  await client.system`insert into tenant_members (tenant_id, user_id) values (${tenantId}, ${userId})`;
   await client.system`
     insert into projects (id, tenant_id, title, template_id, git_repo_path)
     values (${projectId}, ${tenantId}, ${projectId}, 'xuanhuan', ${`repos/${projectId}`})

@@ -116,6 +116,7 @@ GitHub：https://github.com/lyty1997
 | DB-10 | RLS、`lower`、JSON 归属提示、查询计划 | 管理角色命中表达式索引不能证明业务角色可用同一索引。审核详情在普通租户角色下用真实形状请求运行 `EXPLAIN ANALYZE`，验证三个检索键及移除索引后的对照。 |
 | DB-11 | `VITEST_MAX_WORKERS`、`auto-review-scan`、超时后候选消失 | Vitest 4.1.12 最后用该环境变量覆盖 `fileParallelism: false` 设置的单 worker。共享测试库时其他文件启动的协调器会扫描同一批候选。仅给普通门禁单独设置并发，用 `env -u VITEST_MAX_WORKERS pnpm test:db` 串行验证。 |
 | DB-12 | 草稿保存与丢弃、项目软删、章节等锁 | 先锁定仍可见的项目，再锁章节并核验可编辑状态。普通 SELECT 与等锁后的状态可能分别成立，却从未同时成立。用 `pg_blocking_pids` 确认服务已等待，再提交并发事务，核对草稿内容、版本、事件和返回码。 |
+| DB-13 | `40P01`、清空与改写、阶段稿外键 | 在同一事务内先对材料行加锁或完成版本条件更新，再保全旧原件并替换临时收尾。先追加原件引用会取得外键行锁，与先锁材料再回收原件的写入互等。用 `material-stage-race.test.ts` 复现两窗竞争。 |
 
 ## 章节、Gitea 与跨存储
 

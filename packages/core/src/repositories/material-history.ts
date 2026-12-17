@@ -34,6 +34,7 @@ export interface MaterialCopy {
   readonly sourceRanges: readonly SourceRange[];
 }
 export type RetentionOperation = "manual" | "before_replace" | "before_discard";
+export type StageOperation = "day_start" | "day_end" | "checkpoint";
 export interface RetainInput extends MaterialCopy, TenantContext {
   readonly operation: RetentionOperation;
   readonly name: string | null;
@@ -42,7 +43,7 @@ export interface RetainInput extends MaterialCopy, TenantContext {
 export interface MaterialEntry extends MaterialTarget {
   readonly id: string;
   readonly revision: number;
-  readonly operation: RetentionOperation | "link";
+  readonly operation: RetentionOperation | StageOperation | "link";
   readonly chapterId: string | null;
   readonly chapterRevision: number | null;
   readonly snapshotId: string | null;
@@ -51,6 +52,7 @@ export interface MaterialEntry extends MaterialTarget {
   readonly createdAt: Date;
 }
 export interface MaterialHistoryRepository {
+  recordEdit(ctx: TenantContext, before: MaterialCopy | null, after: MaterialCopy): Promise<void>;
   retain(input: RetainInput): Promise<MaterialEntry>;
   listHistory(target: MaterialTarget, query: PageQuery): Promise<Page<MaterialEntry>>;
   findEntry(target: MaterialTarget, id: string): Promise<MaterialEntry | null>;

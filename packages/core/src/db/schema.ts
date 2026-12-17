@@ -17,7 +17,12 @@
  * `accounts` / `verification_tokens`（OAuth / 邮箱验证）M1 不用，留 Phase 2 接 NextAuth 时补，暂不在 core schema。
  */
 import { sql } from "drizzle-orm";
-import type { MaterialOriginal, MaterialKind, RetentionOperation } from "../repositories/material-history.ts";
+import type {
+  MaterialOriginal,
+  MaterialKind,
+  StageOperation,
+  RetentionOperation
+} from "../repositories/material-history.ts";
 import type { SourceRange } from "../domain/records.ts";
 import type { PlanOriginal } from "../repositories/material-repository.ts";
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
@@ -309,12 +314,21 @@ export const materialPoints = pgTable("material_points", {
   traceId: uuid("trace_id"),
   createdAt: timestamp("created_at", { withTimezone: true, precision: 3 }).notNull().defaultNow()
 });
+export const materialStages = pgTable("material_stages", {
+  ...pointIdentity(),
+  kind: text("kind").$type<MaterialKind>().notNull(),
+  materialId: uuid("material_id").notNull(),
+  editDay: date("edit_day").notNull(),
+  snapshotId: uuid("snapshot_id").notNull(),
+  operation: text("operation").$type<StageOperation>().notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true, precision: 3 }).notNull()
+});
 export const materialHistory = pgView("material_history", {
   ...pointIdentity(),
   ...materialRevision(),
   snapshotId: uuid("snapshot_id"),
   chapterId: uuid("chapter_id"),
-  operation: text("operation").$type<RetentionOperation | "link">().notNull(),
+  operation: text("operation").$type<RetentionOperation | StageOperation | "link">().notNull(),
   name: text("name"),
   createdAt: timestamp("created_at", { withTimezone: true, precision: 3 }).notNull()
 }).existing();

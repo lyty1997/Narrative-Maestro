@@ -232,6 +232,7 @@ export function createRuleService(deps: Readonly<RuleServiceDeps>): RuleService 
             throw err;
           }
 
+          await tx.materials.recordEdit(ctx, null, planCopy(rule));
           await tx.eventStore.append({
             tenantId: ctx.tenantId,
             projectId: command.projectId,
@@ -312,15 +313,6 @@ export function createRuleService(deps: Readonly<RuleServiceDeps>): RuleService 
           return current;
         }
 
-        if (patch.detailedOutline === "" && current.detailedOutline !== "") {
-          await tx.materials.retain({
-            ...ctx,
-            ...planCopy(current),
-            operation: "before_replace",
-            name: null,
-            traceId: requestContext.traceId
-          });
-        }
         const updated = await tx.rules.updateRule({
           ruleId: command.ruleId,
           expectedRevision: command.revision,
@@ -334,6 +326,17 @@ export function createRuleService(deps: Readonly<RuleServiceDeps>): RuleService 
           throw revisionConflict(deps, latest, command.revision);
         }
 
+        // 先比较版本并锁定材料，再为旧行追加保全引用，和收尾替换保持同一锁序。失败时整笔回滚。
+        if (patch.detailedOutline === "" && current.detailedOutline !== "") {
+          await tx.materials.retain({
+            ...ctx,
+            ...planCopy(current),
+            operation: "before_replace",
+            name: null,
+            traceId: requestContext.traceId
+          });
+        }
+        await tx.materials.recordEdit(ctx, planCopy(current), planCopy(updated));
         await tx.eventStore.append({
           tenantId: ctx.tenantId,
           projectId: updated.projectId,

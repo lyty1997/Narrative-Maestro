@@ -281,6 +281,7 @@ export function createOutlineService(deps: {
             );
             throw err;
           }
+          await tx.materials.recordEdit(ctx, null, outlineCopy(outline));
           await tx.eventStore.append({
             tenantId: ctx.tenantId,
             projectId: project.id,
@@ -336,15 +337,6 @@ export function createOutlineService(deps: {
         const changes = changedFields(current, intent);
         if (changes.names.length === 0) return current;
 
-        if (changes.patch.body === "" && current.body !== "") {
-          await tx.materials.retain({
-            ...ctx,
-            ...outlineCopy(current),
-            operation: "before_replace",
-            name: null,
-            traceId: requestContext.traceId
-          });
-        }
         let updated: OutlineRecord | null;
         try {
           updated = await tx.outlines.updateOutline({
@@ -368,6 +360,17 @@ export function createOutlineService(deps: {
           if (changedFields(latest, intent).names.length === 0) return latest;
           throw new Error("Outline CAS 未更新且当前 revision 仍匹配");
         }
+        // 先比较版本并锁定材料，再为旧行追加保全引用，和收尾替换保持同一锁序。失败时整笔回滚。
+        if (changes.patch.body === "" && current.body !== "") {
+          await tx.materials.retain({
+            ...ctx,
+            ...outlineCopy(current),
+            operation: "before_replace",
+            name: null,
+            traceId: requestContext.traceId
+          });
+        }
+        await tx.materials.recordEdit(ctx, outlineCopy(current), outlineCopy(updated));
         await tx.eventStore.append({
           tenantId: ctx.tenantId,
           projectId: updated.projectId,

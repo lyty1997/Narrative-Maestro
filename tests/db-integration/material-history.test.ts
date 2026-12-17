@@ -178,6 +178,8 @@ describe("长期保留作者选定的原件", () => {
   });
   it("原件与留稿点之间失败回滚。留稿完成后中断替换也不得清空原作者文字", async () => {
     const x = await materialBook(f);
+    // 模拟升级前已有编辑版本，确保失败事务需要新建原件，不能命中创建日已有的收尾。
+    await f.sql`update rules set revision=revision+1,detailed_outline='新安排' where id=${x.ids.chapter_plan}`;
     const before = await f.tx(x.w, (tx) => tx.rules.findRuleById(x.ids.chapter_plan));
     if (!before) throw new Error("缺少安排");
     const copy = planCopy(before);
@@ -219,14 +221,14 @@ describe("长期保留作者选定的原件", () => {
       .spyOn(PgMaterialHistory.prototype, "findEntry")
       .mockRejectedValueOnce(new Error("模拟操作未提交"));
     try {
-      expect((await x.write("chapter_plan", 1, "")).status).toBe(500);
+      expect((await x.write("chapter_plan", before.revision, "")).status).toBe(500);
       expect(fail).toHaveBeenCalledTimes(1);
     } finally {
       fail.mockRestore();
     }
     expect(await read()).toEqual(start);
     expect(await f.tx(x.w, (tx) => tx.rules.findRuleById(before.id))).toEqual(before);
-    expect((await x.keep("chapter_plan", 1)).status).toBe(201);
+    expect((await x.keep("chapter_plan", before.revision)).status).toBe(201);
   });
   it("同稿异键留下两个决定，同文异源不能合并。丢弃与重放只保留一次准确原件", async () => {
     const x = await materialBook(f);

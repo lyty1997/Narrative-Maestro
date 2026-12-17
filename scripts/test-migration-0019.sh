@@ -347,4 +347,27 @@ if output="$(psql_db "$TEST_DB" < "$material_down" 2>&1)"; then
 fi
 grep -Fq 'cannot remove material history' <<< "$output"
 expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM material_history WHERE operation='manual'")" "1" "保护主动留稿"
-echo "✓ 旧库升级、回退保护及 0020–0032 升级通过"
+link_migrations 33 33
+stages_down=packages/core/migrations/0033_material_stages.down.sql
+for pass in 1 2; do
+  (cd "$TEST_ROOT" && bash scripts/db-migrate.sh)
+  expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM material_history")" "2" "保留确认与主动留稿"
+  if [[ "$pass" == 1 ]]; then
+    { cat "$stages_down"
+      printf "DELETE FROM nm_meta.schema_migrations WHERE version='0033_material_stages';\n"
+    } | psql_db "$TEST_DB"
+    psql_db "$TEST_DB" < "$stages_down"
+  fi
+done
+psql_db "$TEST_DB" <<'SQL'
+INSERT INTO material_stages(id,tenant_id,user_id,project_id,kind,material_id,snapshot_id,operation,edit_day,created_at)
+  SELECT gen_random_uuid(),tenant_id,user_id,project_id,kind,material_id,id,'day_end',current_date,now()
+  FROM material_snapshots;
+SQL
+if output="$(psql_db "$TEST_DB" < "$stages_down" 2>&1)"; then
+  echo "✗ 0033 回退丢失阶段稿" >&2
+  exit 1
+fi
+grep -Fq 'cannot remove material stages' <<< "$output"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM material_history WHERE operation='day_end'")" "1" "保护阶段稿"
+echo "✓ 旧库升级、回退保护及 0020–0033 升级通过"

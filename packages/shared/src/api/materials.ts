@@ -61,7 +61,7 @@ const Saved = z
     chapter_id: UuidSchema.nullable(),
     chapter_revision: revision.nullable(),
     catalog_revision: revision,
-    operation: z.enum(["manual", "before_replace", "before_discard"]),
+    operation: z.enum(["manual", "before_replace", "before_discard", "day_start", "checkpoint", "day_end"]),
     source: z.literal("author"),
     name: z.string().nullable(),
     snapshot_id: UuidSchema,

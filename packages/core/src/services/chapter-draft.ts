@@ -123,10 +123,22 @@ export function createDraftWriteMethods(deps: DraftWriteDeps): DraftWriteMethods
           });
         }
         try {
-          return await tx.chapters.saveDraft({
-            ...command,
-            draftSources: handWrittenSources(current, command.draftContentTemp)
-          });
+          const draftSources = handWrittenSources(current, command.draftContentTemp);
+          const saved = await tx.chapters.saveDraft({ ...command, draftSources });
+          if (current.draftContentTemp !== command.draftContentTemp) {
+            await tx.materials.recordEdit(
+              ctx,
+              manuscriptCopy(current),
+              manuscriptCopy({
+                ...current,
+                ...saved,
+                draftSources,
+                draftContentTemp: command.draftContentTemp,
+                draftSessionId: command.draftSessionId
+              })
+            );
+          }
+          return saved;
         } catch (err) {
           if (!(err instanceof DraftRevisionConflictError)) throw err;
           // 上述 FOR UPDATE 的锁一直保留到提交。已全部核对却没更新时不能虚构客户端版本冲突。
@@ -186,6 +198,7 @@ export function createDraftWriteMethods(deps: DraftWriteDeps): DraftWriteMethods
           ) {
             throw chapterWriteInvariant(`丢弃草稿后版本或空状态异常：${chapterId}`);
           }
+          await tx.materials.recordEdit(ctx, manuscriptCopy(before), manuscriptCopy(after));
           await tx.eventStore.append({
             tenantId: ctx.tenantId,
             projectId: before.projectId,

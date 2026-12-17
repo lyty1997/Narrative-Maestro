@@ -60,10 +60,14 @@ export interface AuthorFixture {
   readonly close: () => Promise<void>;
 }
 
-export async function openAuthorFixture(): Promise<AuthorFixture> {
+export async function openAuthorFixture(materialClock?: () => Date): Promise<AuthorFixture> {
   const client = await createDbClient(loadDbPoolConfigFromEnv(process.env));
   try {
-    const tx = createPgTransactions({ client, buildSystemDb, buildTenantDb });
+    const tx = createPgTransactions({
+      client,
+      buildSystemDb,
+      buildTenantDb: (t) => buildTenantDb(t, materialClock)
+    });
     const authService = createAuthService({ ...tx, sessionTtlMs: 86400000 });
     const uow = createIdempotentUnitOfWork(tx);
     const files = new Map<string, string>();

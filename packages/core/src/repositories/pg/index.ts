@@ -31,7 +31,7 @@ import { PgTenantMemberReader } from "./tenant-member-reader.ts";
 import { PgUsageRepository } from "./usage-repository.ts";
 import { PgVolumeRepository } from "./volume-repository.ts";
 
-export function buildTenantDb(tx: DbTransaction): TenantDb {
+export function buildTenantDb(tx: DbTransaction, materialClock?: () => Date): TenantDb {
   return {
     cli: new PgCliRepository(tx),
     projects: new PgProjectRepository(tx),
@@ -41,7 +41,7 @@ export function buildTenantDb(tx: DbTransaction): TenantDb {
     outlines: new PgOutlineRepository(tx),
     chapters: new PgChapterRepository(tx),
     catalog: new PgCatalogRepository(tx),
-    materials: new PgMaterialRepository(tx),
+    materials: new PgMaterialRepository(tx, materialClock),
     chapterVersions: new PgChapterVersionRepository(tx),
     reviewReports: new PgReviewReportRepository(tx),
     usage: new PgUsageRepository(tx),
