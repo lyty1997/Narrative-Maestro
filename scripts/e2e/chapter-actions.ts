@@ -342,7 +342,7 @@ export async function keepWorkingDraft(
   await button(page, prepare).click();
   await button(page, "修改章节").click();
   await reviewer(page)
-    .getByText(/暂不可编辑/u)
+    .getByText(/继续编辑前请核对变化/u)
     .waitFor();
   await button(other, prepare).click();
   await button(other, "接手并重新核对").waitFor();

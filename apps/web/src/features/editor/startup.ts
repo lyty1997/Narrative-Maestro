@@ -6,7 +6,7 @@
 
 import type { ChapterResource, DraftResource } from "@narrative-maestro/shared";
 import type { ChapterPartition } from "../chapters/chapter-lock.ts";
-import { draftOrigin, editableStatus, sameDraftVersion } from "../chapters/draft-basis.ts";
+import { draftOrigin, canOpenDraft, sameDraftVersion } from "../chapters/draft-basis.ts";
 import type { LocalBasis, LocalCopies } from "./draft-record.ts";
 import { checkDraftText } from "./draft-text.ts";
 import type { LocalRead } from "./local-drafts.ts";
@@ -28,7 +28,8 @@ export interface StartupInput extends EditorRead {
 
 export interface EditorSnapshot {
   readonly scope: ChapterPartition;
-  readonly status: "USER_REVIEW" | "APPROVED";
+  readonly status: ChapterResource["status"];
+  readonly draftSubstate: ChapterResource["draft_substate"];
   readonly baseline: LocalBasis;
   readonly published: string | null;
   readonly draft: Readonly<DraftResource>;
@@ -45,6 +46,7 @@ interface Selection {
 
 export type WritableStartup = Selection &
   (
+    | { readonly kind: "blank"; readonly source: "blank" }
     | { readonly kind: "restore_local"; readonly source: "l1" }
     | { readonly kind: "load_l2"; readonly source: "l2" }
     | { readonly kind: "load_l3"; readonly source: "l3" }
@@ -95,6 +97,7 @@ export function consistentEditorRead({ scope, metadata, chapter, draft }: Editor
     chapter.id.toLowerCase() === scope.chapterId &&
     metadata.project_id.toLowerCase() === scope.projectId &&
     metadata.status === chapter.status &&
+    metadata.draft_substate === chapter.draft_substate &&
     metadata.revision === chapter.revision &&
     metadata.git_ref === chapter.git_ref &&
     (chapter.git_ref === null) === (chapter.content_markdown === undefined) &&
@@ -122,6 +125,7 @@ export function matchesEditorRead(expected: EditorSnapshot, read: EditorRead): b
     sameEditorScope(expected.scope, scope) &&
     consistentEditorRead(read) &&
     expected.status === chapter.status &&
+    expected.draftSubstate === chapter.draft_substate &&
     expected.baseline.chapter_revision === chapter.revision &&
     expected.baseline.base_git_ref === chapter.git_ref &&
     expected.baseline.draft_revision === draft.draft_revision &&
@@ -145,7 +149,7 @@ export function resolveEditorStartup(input: StartupInput): EditorStartup {
   if (!input.exclusive) return { kind: "read_only", reason: "lock" };
   // 只允许当前仍可编辑且章节读取一致的页面请求本人查看旧稿。
   if (!consistentEditorRead(input)) return { kind: "reread" };
-  if (!editableStatus(chapter.status)) return { kind: "read_only", reason: "status" };
+  if (!canOpenDraft(chapter)) return { kind: "read_only", reason: "status" };
   if (local.kind === "ready") {
     if (!sameOwner(identity, local.scope)) return denied;
     if (identity.authEpoch !== local.scope.authEpoch) return { kind: "needs_confirmation" };
@@ -193,6 +197,7 @@ export function resolveEditorStartup(input: StartupInput): EditorStartup {
   const snapshot: EditorSnapshot = Object.freeze({
     scope: Object.freeze({ ...scope }),
     status: chapter.status,
+    draftSubstate: chapter.draft_substate,
     baseline,
     published,
     draft: Object.freeze({ ...draft }),
@@ -213,5 +218,8 @@ export function resolveEditorStartup(input: StartupInput): EditorStartup {
   }
   if (cloud !== null) return select({ kind: "load_l2", source: "l2", content: cloud, snapshot });
   if (published !== null) return select({ kind: "load_l3", source: "l3", content: published, snapshot });
+  // 两层都确证无稿才打开空白，缺少本机读取凭据不能当作空。暂停后的手写不续用旧输出。
+  if (copies && (chapter.status === "BACKLOG" || chapter.status === "DRAFTING"))
+    return select({ kind: "blank", source: "blank", content: "", snapshot });
   return { kind: "read_only", reason: "unpublished" };
 }

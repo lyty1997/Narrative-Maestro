@@ -18,8 +18,8 @@ const choices = { APPROVED: "确认通过", REVISING: "修改章节", BLOCKED: "
 >;
 const consequences = {
   APPROVED: "只通过上方的正式正文。",
-  REVISING: "章节将退回修改，下一步由作者发起重新生成。",
-  BLOCKED: "本章将暂停，暂不能编辑或重新生成。修改大纲或本章安排后，本章也不会自动恢复。"
+  REVISING: "章节将退回修改，你可以继续手写。",
+  BLOCKED: "本章将暂停自动生成，仍可手写。修改大纲或本章安排不会自动恢复生成。"
 } satisfies Record<ReviewDecision, string>;
 
 export function DecisionArea({
@@ -79,7 +79,7 @@ export function DecisionArea({
               {action.hasDraft
                 ? action.selected === "APPROVED"
                   ? "工作稿 B 将保留，不会发布或通过。"
-                  : "工作稿 B 将保留，但暂不可编辑。"
+                  : "工作稿 B 将保留，继续编辑前请核对变化。"
                 : null}
             </p>
           ) : null}

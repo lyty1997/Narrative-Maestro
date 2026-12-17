@@ -53,6 +53,29 @@ export type ChapterStatus = z.infer<typeof ChapterStatusSchema>;
 export const DraftSubstateSchema = z.enum(["streaming", "paused", "done"]).nullable();
 export type DraftSubstate = z.infer<typeof DraftSubstateSchema>;
 
+/** 仅描述工作稿入口。首次开写的历史和暂停直写的终止证据还要由服务在章锁内确认。 */
+export function permitsWorkingDraft(
+  status: ChapterStatus,
+  substate: DraftSubstate,
+  gitRef: string | null
+): boolean {
+  switch (status) {
+    case "BACKLOG":
+      return substate === null && gitRef === null;
+    case "REVISING":
+      return substate === null;
+    case "DRAFTING":
+      return substate === "paused";
+    case "REVIEWING":
+    case "BLOCKED":
+    case "USER_REVIEW":
+    case "APPROVED":
+      return substate === null || substate === "done";
+    default:
+      return false;
+  }
+}
+
 export const GuidanceLevelSchema = z.enum(["guided", "balanced", "autonomous"]);
 export type GuidanceLevel = z.infer<typeof GuidanceLevelSchema>;
 

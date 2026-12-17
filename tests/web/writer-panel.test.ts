@@ -149,7 +149,7 @@ describe("#244 真实章节路由挂载 Writer 面板", () => {
       const body = await screen.findByRole("region", { name: "当前已保存正文" });
       expect(body.textContent).toBe("重开后读到的正式版。𠮷");
       if (status === "BLOCKED") {
-        expect(screen.getByText(/不会自动恢复本章/u)).toBeVisible();
+        expect(screen.getByText(/可以继续写工作稿.*不会自动恢复生成/u)).toBeVisible();
         expect(screen.getByRole("link", { name: "查看大纲" })).toHaveAttribute(
           "href",
           `/projects/${PROJECT}/outline`

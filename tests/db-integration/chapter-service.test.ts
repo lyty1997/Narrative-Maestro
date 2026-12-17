@@ -438,7 +438,7 @@ describe("#252 publish / revert 审核事实与跨存储恢复", () => {
         draftContentTemp: content
       });
       await fixture.execute(service);
-      // 在审状态不接受 PATCH。用数据库对照组独立固定来源，验证匹配时原只读保护仍生效。
+      // 用数据库对照组独立固定来源，验证匹配时原只读保护仍生效。
       if (fresh)
         await client.system`UPDATE chapters SET draft_base_chapter_revision=revision WHERE id=${chapterId}`;
       const before = await service.getChapterDetail(ctx, chapterId);
@@ -3947,7 +3947,7 @@ describe("#27 复核补测：chapter / version 列表游标错误路径 → requ
     });
 
     it.each(["save", "discard"] as const)(
-      "#204 %s 并发迁入 REVIEWING 后必须按锁内新状态拒绝",
+      "#204 %s 并发迁入 DRAFTING.streaming 后必须按锁内新状态拒绝",
       async (operation) => {
         const ctx = await seedTenant();
         const projectId = await seedProject(ctx);
@@ -4017,7 +4017,7 @@ describe("#27 复核补测：chapter / version 列表游标错误路径 → requ
               throw new Error("草稿命令绕过可见性读取");
             })
           ]);
-          await transitionChapter(ctx, chapterId, "USER_REVIEW", "REVIEWING");
+          await client.system`UPDATE chapters SET status='DRAFTING',draft_substate='streaming',revision=revision+1 WHERE id=${chapterId}`;
         } finally {
           releaseFirstRead.resolve();
           await outcome;
@@ -4027,11 +4027,11 @@ describe("#27 复核补测：chapter / version 列表游标错误路径 → requ
           error: {
             code: "chapter.edit_not_allowed",
             httpStatus: 422,
-            params: { chapter_id: chapterId, status: "REVIEWING" }
+            params: { chapter_id: chapterId, status: "DRAFTING" }
           }
         });
         expect(await mustReadChapter(ctx, chapterId)).toMatchObject({
-          status: "REVIEWING",
+          status: "DRAFTING",
           draftContentTemp: operation === "save" ? null : "不得清理",
           draftRevision: operation === "save" ? 1 : 2
         });
@@ -4214,48 +4214,33 @@ describe("#27 复核补测：chapter / version 列表游标错误路径 → requ
       }
     );
 
-    it.each(["BACKLOG", "DRAFTING", "REVIEWING", "REVISING", "BLOCKED"] as const)(
-      "状态门禁：%s 状态 → chapter.edit_not_allowed(422)，草稿不落库",
-      async (status) => {
-        const ctx = await seedTenant();
-        const projectId = await seedProject(ctx);
-        const out = await service.createChapter(
-          ctx,
-          mkReq(),
-          mkCmd(projectId, 1, "第一章"),
-          mkOpts("chapter.create")
-        );
-        if (out.replayed) throw new Error("应首次执行");
-        const chapterId = out.result.id;
-        // 推进到目标（非编辑入口）状态；BACKLOG 无需迁移。
-        if (status === "DRAFTING") {
-          await transitionChapter(ctx, chapterId, "BACKLOG", "DRAFTING");
-        } else if (status === "REVIEWING") {
-          await transitionChapter(ctx, chapterId, "BACKLOG", "DRAFTING");
-          await transitionChapter(ctx, chapterId, "DRAFTING", "REVIEWING");
-        } else if (status === "REVISING" || status === "BLOCKED") {
-          await transitionChapter(ctx, chapterId, "BACKLOG", "DRAFTING");
-          await transitionChapter(ctx, chapterId, "DRAFTING", "REVIEWING");
-          await transitionChapter(ctx, chapterId, "REVIEWING", "USER_REVIEW");
-          await transitionChapter(ctx, chapterId, "USER_REVIEW", status);
-        }
+    it("状态门禁：DRAFTING 缺少暂停证据拒绝保存，草稿不落库", async () => {
+      const ctx = await seedTenant();
+      const projectId = await seedProject(ctx);
+      const out = await service.createChapter(
+        ctx,
+        mkReq(),
+        mkCmd(projectId, 1, "第一章"),
+        mkOpts("chapter.create")
+      );
+      if (out.replayed) throw new Error("应首次执行");
+      const chapterId = out.result.id;
+      await transitionChapter(ctx, chapterId, "BACKLOG", "DRAFTING");
+      await expect(
+        service.saveDraft(ctx, {
+          chapterId,
+          draftContentTemp: "不该被保存",
+          expectedRevision: 1,
+          expectedBaseGitRef: null,
+          expectedDraftRevision: 1,
+          draftSessionId: createUuidV7()
+        })
+      ).rejects.toMatchObject({ code: "chapter.edit_not_allowed", httpStatus: 422 });
 
-        await expect(
-          service.saveDraft(ctx, {
-            chapterId,
-            draftContentTemp: "不该被保存",
-            expectedRevision: 1,
-            expectedBaseGitRef: null,
-            expectedDraftRevision: 1,
-            draftSessionId: createUuidV7()
-          })
-        ).rejects.toMatchObject({ code: "chapter.edit_not_allowed", httpStatus: 422 });
-
-        const after = await mustReadChapter(ctx, chapterId);
-        expect(after.draftContentTemp).toBeNull(); // 门禁在写库前拒，草稿零副作用
-        expect(after.draftRevision).toBe(1);
-      }
-    );
+      const after = await mustReadChapter(ctx, chapterId);
+      expect(after.draftContentTemp).toBeNull(); // 门禁在写库前拒，草稿零副作用
+      expect(after.draftRevision).toBe(1);
+    });
 
     it("草稿锁失配：陈旧 expectedDraftRevision → chapter.draft_revision_conflict(409) 带 current，不覆盖已存草稿", async () => {
       const ctx = await seedTenant();

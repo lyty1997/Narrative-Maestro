@@ -98,10 +98,6 @@ describe("#214 编辑与审核共用一份持有权", () => {
     ]);
     expect(t.f.draft).toEqual(d.known);
     expect(action("保存版本")).toBeNull();
-    if (status !== "APPROVED") {
-      expect(action("继续编辑")).toBeNull();
-      return;
-    }
     await click("继续编辑");
     const conflict = await screen.findByRole("dialog");
     expect(conflict).toHaveTextContent(work);

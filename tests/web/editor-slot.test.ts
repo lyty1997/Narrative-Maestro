@@ -9,7 +9,10 @@
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { qk } from "../../apps/web/src/api/query-keys.ts";
-import { readFreshChapterDetail } from "../../apps/web/src/features/chapters/use-chapter-detail.ts";
+import {
+  readCurrentChapterDetail,
+  readFreshChapterDetail
+} from "../../apps/web/src/features/chapters/use-chapter-detail.ts";
 import { draftSamples as d } from "../helpers/draft-fixture.ts";
 import { official, backup } from "../helpers/editor-startup.ts";
 import {
@@ -30,17 +33,10 @@ import {
   savedLocal,
   storageKey
 } from "../helpers/editor-session.ts";
+import { delayedRead } from "../helpers/browser-chapter-locks.ts";
 import { userSession } from "../helpers/local-drafts.ts";
 import { route, info, body, draft } from "../helpers/revert.ts";
-import {
-  CHAPTER,
-  OTHER,
-  RULE,
-  SHA,
-  VOLUME,
-  writerChapter,
-  writerReviewing
-} from "../helpers/writer-fixture.ts";
+import { CHAPTER, OTHER, RULE, SHA, VOLUME, writerChapter } from "../helpers/writer-fixture.ts";
 import { writerJson, writerFailure } from "../helpers/writer-stream.ts";
 vi.mock("../../apps/web/src/features/auth/provider.tsx", () => ({ useAuthSession: () => editorAuth }));
 setupEditorRoute();
@@ -88,23 +84,144 @@ describe("#214 权威读取与实际章节槽位", () => {
     expect(app.client.getQueryData(qk.chapterDraft(CHAPTER))).toBeUndefined();
     expect(button(entry)).toHaveFocus();
   });
+  it.each(["streaming", "done"] as const)("正在整章直写 %s 不授予编辑权", async (draft_substate) => {
+    const t = editorFixture(d.absent, {
+      ...writerChapter(),
+      status: "DRAFTING",
+      draft_substate
+    });
+    await t.open();
+    await screen.findByRole("heading", { name: "章节概况" });
+    expect(action(entry)).toBeNull();
+    expect(action("继续编辑")).toBeNull();
+    expect(t.locks.claims).toEqual([]);
+    expect(t.read).not.toHaveBeenCalled();
+    expect(t.writes).toEqual([]);
+  });
   it.each(["BACKLOG", "DRAFTING", "REVIEWING", "REVISING", "BLOCKED"] as const)(
-    "%s 不授予编辑权",
+    "%s 可保存工作稿，不调用旧发布",
     async (status) => {
+      const blank = status === "BACKLOG" || status === "DRAFTING";
       const t = editorFixture(d.absent, {
-        ...(status === "REVIEWING" ? writerReviewing() : writerChapter()),
+        ...(status === "REVIEWING"
+          ? {
+              auto_review: {
+                status: "queued" as const,
+                source: "writer_generated" as const,
+                request_id: OTHER
+              }
+            }
+          : {}),
         status,
+        revision: 7,
+        git_ref: blank ? null : SHA,
         draft_substate: status === "DRAFTING" ? "paused" : null
       });
-      await t.open();
-      await screen.findByRole("heading", { name: "章节概况" });
-      expect(action(entry)).toBeNull();
-      expect(action("继续编辑")).toBeNull();
-      expect(t.locks.claims).toEqual([]);
-      expect(t.read).not.toHaveBeenCalled();
+      const app = await t.open();
+      if (status === "REVIEWING")
+        await waitFor(() => {
+          expect(t.metadata.mock.calls.length).toBeGreaterThan(1);
+          expect(readCurrentChapterDetail(app.client, route, false, "command")).toBeDefined();
+          expect(button(entry)).toBeEnabled();
+        });
+      await click(status === "BACKLOG" ? "开始写作" : status === "DRAFTING" ? "改为手写" : entry);
+      await click("查看源码");
+      expect(source()).toHaveValue(blank ? "" : official.replaceAll("\r\n", "\n"));
       expect(t.writes).toEqual([]);
+      expect(button("保存版本")).toBeDisabled();
+      change(work);
+      await click("保存工作稿");
+      await screen.findByText(/草稿已保存到云端/u);
+      expect(savedLocal()?.working).toMatchObject({
+        content: work,
+        sync_status: "synced_to_l2",
+        draft_revision: 5
+      });
+      expect(t.writes).toMatchObject([
+        {
+          path: draft,
+          data: {
+            draft_revision: 4,
+            chapter_revision: 7,
+            base_git_ref: blank ? null : SHA,
+            draft_content_temp: work
+          }
+        }
+      ]);
+      if (blank) expect(app.requests.filter((r) => r.path === body)).toEqual([]);
+      expect(button("保存版本")).toBeDisabled();
+      change("");
+      await click("保存工作稿");
+      await screen.findByText(/草稿已保存到云端/u);
+      expect(savedLocal()?.working).toMatchObject({
+        content: "",
+        sync_status: "synced_to_l2",
+        draft_revision: 6
+      });
+      expect(t.writes.map((x) => x.path)).toEqual([draft, draft]);
     }
   );
+  it("审核状态读取过程中继续输入，核实最新状态前不借用旧回调写云端", async () => {
+    const t = editorFixture(d.absent, {
+      status: "REVIEWING",
+      auto_review: { status: "queued", source: "writer_generated", request_id: OTHER }
+    });
+    const app = await t.open();
+    await waitFor(() => {
+      expect(t.metadata.mock.calls.length).toBeGreaterThan(1);
+      expect(readCurrentChapterDetail(app.client, route, false, "command")).toBeDefined();
+      expect(button(entry)).toBeEnabled();
+    });
+    await click(entry);
+    await click("查看源码");
+    change("未完");
+    const old = button("保存工作稿");
+    const held = delayedRead<Response>();
+    t.metadata.mockImplementationOnce(() => held.promise);
+    const refreshing = readFreshChapterDetail(app.client, route, false, new AbortController().signal, "once");
+    try {
+      await screen.findByText(/正在(核对草稿|刷新章节信息)/u);
+      expect(source().closest("[inert]")).toBeNull();
+      change(work);
+      expect(source()).toHaveValue(work);
+      fireEvent.click(old);
+      expect(t.writes).toEqual([]);
+    } finally {
+      await act(async () => {
+        held.resolve(writerJson(t.f.snapshot().metadata));
+        await refreshing;
+      });
+    }
+    await click("保存工作稿");
+    await screen.findByText(/草稿已保存到云端/u);
+    expect(t.writes).toMatchObject([{ path: draft, data: { draft_content_temp: work } }]);
+  });
+  it("先开空白不发写请求，明确保存空稿后可重进、丢弃并重开空白", async () => {
+    const t = editorFixture(d.absent, { status: "BACKLOG", git_ref: null });
+    const app = await t.open();
+    await click("开始写作");
+    await field();
+    expect(t.writes).toEqual([]);
+    expect(savedLocal()).toBeNull();
+    expect(shell().queryByText(/当前为正式版/u)).toBeNull();
+    await click("保存工作稿");
+    await screen.findByText(/草稿已保存到云端/u);
+    expect(t.writes).toMatchObject([{ path: draft, data: { draft_content_temp: "", base_git_ref: null } }]);
+    await click("退出编辑");
+    await click("保留草稿稍后再编");
+    await click("继续编辑");
+    await click("查看源码");
+    expect(source()).toHaveValue("");
+    await click("丢弃");
+    await click("确认丢弃");
+    await screen.findByText(/已丢弃草稿/u);
+    expect(t.writes.map((x) => x.path)).toEqual([draft, discard]);
+    expect(savedLocal()?.working ?? null).toBeNull();
+    await click("开始写作");
+    await field();
+    expect(app.requests.filter((r) => r.path === body)).toEqual([]);
+    expect(t.writes).toHaveLength(2);
+  });
   it.each([d.empty, d.known])("有稿的空字符串和缺稿不同 %#", async (draft) => {
     const t = editorFixture(draft);
     await t.open();
@@ -336,7 +453,7 @@ describe("#214 作者命令组合", () => {
     await waitFor(() => {
       expect(t.locks.held.size).toBe(0);
     });
-    expect(action(entry)).toBeNull();
+    expect(button(entry)).toBeEnabled();
     expect(action("保存版本")).toBeNull();
     expect(savedLocal()?.working?.content).toBe(work);
     expect(t.writes).toEqual([]);

@@ -9,7 +9,7 @@ import * as React from "react";
 import { scrollToPanel } from "../../ui/use-form-focus.ts";
 import { useQueryClient } from "@tanstack/react-query";
 import type { ChapterDetailSlotProps } from "../chapters/chapter-detail.tsx";
-import { editableStatus } from "../chapters/draft-basis.ts";
+import { canOpenDraft } from "../chapters/draft-basis.ts";
 import { useChapterWriting } from "../chapters/writing-context.tsx";
 import { LocalComparison } from "../versions/local-comparison.tsx";
 import { DraftConflictPanel } from "./conflict-panel.tsx";
@@ -60,7 +60,7 @@ export function EditorPane({
   const first = React.useRef(true);
   const heading = React.useRef<HTMLHeadingElement>(null);
   const busy = !publish || !discard || !canRequestPublish(publish.state) || !canRequestDiscard(discard.state);
-  const current = slot.interactive && editableStatus(slot.chapter.status) && session.matches(view);
+  const current = slot.interactive && canOpenDraft(slot.chapter) && session.matches(view);
   const free = current && !busy && !view.borrowed;
   const writable =
     free && (state.kind === "ready" || state.kind === "saving") && !state.conflict && !!state.edit;
@@ -78,28 +78,34 @@ export function EditorPane({
   });
   const active = writable && !asking;
   const activeNow = React.useCallback(() => session.canWrite(view), [session, view]);
-  const savingInput =
-    state.kind === "saving" &&
+  // 轮询开始前就通知父层保留输入焦点，避免第一个刷新帧把正文置为 inert。
+  const reviewInput =
+    state.kind === "ready" &&
+    state.snapshot.status === "REVIEWING" &&
+    slot.chapter.status === "REVIEWING" &&
+    (current || session.observingReview(view));
+  const retainingInput =
+    (state.kind === "saving" || reviewInput) &&
     !busy &&
     !view.borrowed &&
     !asking &&
-    editableStatus(slot.chapter.status) &&
+    canOpenDraft(slot.chapter) &&
     session.owns(view) &&
     !!state.edit &&
     sync.canInput(state.edit);
-  const inputAllowed = active || savingInput;
+  const inputAllowed = active || retainingInput;
   const canInput = React.useCallback(() => session.canInput(view), [session, view]);
   const { onEditorInputChange } = slot;
   React.useLayoutEffect(() => {
     session.block(!inputAllowed);
   }, [session, inputAllowed]);
   React.useLayoutEffect(() => {
-    if (!savingInput || !onEditorInputChange) return;
+    if (!retainingInput || !onEditorInputChange) return;
     onEditorInputChange(true);
     return () => {
       onEditorInputChange(false);
     };
-  }, [onEditorInputChange, savingInput]);
+  }, [onEditorInputChange, retainingInput]);
 
   React.useLayoutEffect(() => {
     if (busy || view.borrowed || asking || !slot.interactive || session.signal.aborted) return;
@@ -112,6 +118,7 @@ export function EditorPane({
     // 把本次保存读回的临时版本交还控制器。外部审批、回退或另一设备的进展须重新裁决。
     const changed =
       chapter.status !== seen.status ||
+      chapter.draft_substate !== seen.draftSubstate ||
       chapter.revision !== seen.baseline.chapter_revision ||
       chapter.draft_revision !== seen.baseline.draft_revision ||
       chapter.git_ref !== seen.baseline.base_git_ref;
@@ -121,7 +128,7 @@ export function EditorPane({
         finish(
           <p role="status">
             章节或草稿版本已更新。已保留工作稿，
-            {editableStatus(chapter.status) ? "重新编辑前请核对依据。" : "当前状态暂不能编辑。"}
+            {canOpenDraft(chapter) ? "重新编辑前请核对依据。" : "当前状态暂不能编辑。"}
           </p>
         );
       return;
@@ -152,9 +159,22 @@ export function EditorPane({
         编辑章节正文
       </h2>
       <div className={styles["actions"]} role="group" aria-label="工作稿操作">
+        {writable && (state.dirty || (!visible.draft.has_unpublished_draft && visible.published === null)) ? (
+          <button
+            type="button"
+            className={styles["primary"]}
+            disabled={state.kind !== "ready" || pending || asking}
+            onClick={() => {
+              if (state.edit && sync.getSnapshot() === state && activeNow() && !access.sidebarPending())
+                void sync.force(state.edit);
+            }}
+          >
+            保存工作稿
+          </button>
+        ) : null}
         <button
           type="button"
-          className={styles["primary"]}
+          className={state.dirty ? undefined : styles["primary"]}
           disabled={!canPublish}
           onClick={() => {
             if (publish && activeNow() && !access.sidebarPending()) void publish.controller.request(state);

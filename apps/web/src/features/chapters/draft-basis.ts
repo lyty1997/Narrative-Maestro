@@ -4,9 +4,14 @@
  * 文件摘要：核对工作稿的版本和原始章节依据，不依赖传输方式或时间。
  */
 
-import type { ChapterResource, DraftResource } from "@narrative-maestro/shared";
+import { permitsWorkingDraft, type ChapterResource, type DraftResource } from "@narrative-maestro/shared";
 
-export function editableStatus(status: ChapterResource["status"]): status is "USER_REVIEW" | "APPROVED" {
+export function canOpenDraft(chapter: Readonly<ChapterResource>): boolean {
+  return permitsWorkingDraft(chapter.status, chapter.draft_substate, chapter.git_ref);
+}
+
+// 旧发布和回退仍有单独的入口限制。
+export function legacyVersionStatus(status: ChapterResource["status"]): status is "USER_REVIEW" | "APPROVED" {
   return status === "USER_REVIEW" || status === "APPROVED";
 }
 

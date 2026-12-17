@@ -31,7 +31,11 @@ function label(state: SyncState): string {
       return "正在保存草稿…";
     case "ready": {
       if (!state.dirty)
-        return state.snapshot.draft.has_unpublished_draft ? "草稿已保存到云端。" : "当前为正式版。";
+        return state.snapshot.draft.has_unpublished_draft
+          ? "草稿已保存到云端。"
+          : state.snapshot.published === null
+            ? "还没有工作稿。开始输入后会自动保存。"
+            : "当前为正式版。";
       const work = state.snapshot.local?.working;
       if (
         !state.localFailure &&

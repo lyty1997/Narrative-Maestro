@@ -11,7 +11,11 @@ import type { DraftWrite } from "./draft-transport.ts";
 
 export type ConflictStart = Extract<EditorStartup, { kind: "conflict" }>;
 export type DraftSource =
-  WritableStartup["source"] | "original_l2" | "original_l3" | "stored" | `older_${"l2" | "l3"}_${number}`;
+  | Exclude<WritableStartup["source"], "blank">
+  | "original_l2"
+  | "original_l3"
+  | "stored"
+  | `older_${"l2" | "l3"}_${number}`;
 
 export interface DraftEdit {
   readonly content: string;
@@ -84,6 +88,7 @@ export function savedExactly(write: DraftWrite, seen: EditorSnapshot, snapshot: 
   const { draft, baseline } = snapshot;
   return (
     seen.status === snapshot.status &&
+    seen.draftSubstate === snapshot.draftSubstate &&
     seen.published === snapshot.published &&
     draft.has_unpublished_draft &&
     baseline.draft_revision === body.draft_revision + 1 &&

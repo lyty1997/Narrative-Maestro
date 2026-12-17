@@ -355,6 +355,10 @@ export class PgChapterRepository implements ChapterRepository {
           eq(chapters.id, input.chapterId),
           eq(chapters.status, input.fromStatus),
           fromSubstate,
+          // 手写不推进章节版本。在启动正式直写的条件更新中一并拦住已存空稿和非空稿。
+          input.toStatus === "DRAFTING" && input.toDraftSubstate === "streaming"
+            ? isNull(chapters.draftContentTemp)
+            : undefined,
           eq(chapters.revision, input.expectedRevision),
           expectedGitRef,
           isNull(chapters.deletedAt)

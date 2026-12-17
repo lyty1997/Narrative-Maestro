@@ -1081,8 +1081,13 @@ describe("Chapter 详情与草稿 Hono + PG", () => {
     };
     await reject(other, 404, "chapter.not_found");
     expect(await row()).toEqual(before);
-    for (const status of ["BACKLOG", "DRAFTING", "REVIEWING", "REVISING", "BLOCKED"]) {
-      const substate = status === "DRAFTING" ? "paused" : null;
+    // BACKLOG 仍带正式引用，或直写暂停缺证、尚未结束，不能丢弃。
+    for (const [status, substate] of [
+      ["BACKLOG", null],
+      ["DRAFTING", "paused"],
+      ["DRAFTING", "streaming"],
+      ["DRAFTING", "done"]
+    ] as const) {
       await client.system`UPDATE chapters SET status=${status}, draft_substate=${substate} WHERE id=${chapterId}`;
       const unchanged = await row();
       await reject(owner, 422, "chapter.edit_not_allowed");

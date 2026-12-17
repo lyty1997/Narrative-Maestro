@@ -1560,7 +1560,7 @@ subtree delete 可在显式命令上增加非默认 mode；restore、模板批�
 
 保存作者编辑中的 L2 草稿。这里使用独立 `draft_revision`，不推进章节主 `revision`，避免 5 秒一次的草稿写入把章节元数据版本号冲得很高。
 
-**状态门禁**：仅当章节 `status ∈ {USER_REVIEW, APPROVED}` 时允许保存草稿；其余状态（BACKLOG / DRAFTING / REVIEWING / REVISING / BLOCKED）返回 `chapter.edit_not_allowed`(422)。此门禁由**后端 service 层**强制（不变量守卫落 service 层、不依赖前端只渲染入口按钮，见 `editor-and-author-mode.md` 编辑入口决议），与前端"仅 USER_REVIEW / APPROVED 显示 `[编辑章节正文]`"一致。
+**状态门禁**按 §10.1 扩展。服务端锁章后允许从未有正式版的 `BACKLOG`、`REVIEWING`、`REVISING`、`BLOCKED`、`USER_REVIEW`、`APPROVED` 保存独立工作稿。`DRAFTING.paused` 须核实原任务起止、当前版本和文件基线，无法排除外部写入时拒绝。其他直写状态也返回 `422 chapter.edit_not_allowed`。保存不推进工作流，不替换在审原件或当前定稿。
 
 **Request**：`DraftPatchRequest`
 
@@ -1627,8 +1627,7 @@ PATCH 随后依次比较以下条件，第一项失败即返回对应 409，保�
 
 **Headers**：`Idempotency-Key: chapter.draft.discard:<uuidv7>`、`X-CSRF-Token`。
 
-**状态门禁**：与保存草稿一致，只允许 `USER_REVIEW / APPROVED`。service 必须先锁 active chapter，再在锁内校验状态和
-`draft_revision`；状态已变化时返回 `chapter.edit_not_allowed` 并保留 L1/L2，防止迟到 tab 删除工作流已前进后的草稿。
+**状态门禁**按 §10.1 与保存草稿一致。服务端持锁复核资格及 `draft_revision`，不允许写入时返回 `chapter.edit_not_allowed`。显式丢弃不采用新依据，先保全实际丢弃的原稿。
 
 **Request**：`DraftDiscardRequest`
 

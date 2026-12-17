@@ -10,6 +10,7 @@ import { waitForOperation, waitForWriteOperation, WriteDispatch } from "../../ap
 import { withQueryReadTimeout } from "../../api/query-cache.ts";
 import type { AuthTransitionCheckpointConsumer } from "../auth/cleanup.ts";
 import type { ChapterWriteLease } from "../chapters/write-access.ts";
+import { legacyVersionStatus } from "../chapters/draft-basis.ts";
 import { DraftReadMismatchError } from "../chapters/draft-read.ts";
 import { conflictView } from "./draft-conflict.ts";
 import { DraftHold, type HoldResult } from "./draft-hold.ts";
@@ -279,13 +280,18 @@ export class DraftSync implements AuthTransitionCheckpointConsumer {
       return false;
     if (state.dirty) return this.#backup.protected(state.edit, state.snapshot.baseline);
     const { draft, published } = state.snapshot;
-    return state.edit.content === (draft.draft_content_temp ?? published);
+    return state.edit.content === (draft.draft_content_temp ?? published ?? "");
   }
 
   /** 确认窗口不暂停正常保存，但必须始终绑定同一份可写输入。 */
   canPublish(edit: DraftEdit): boolean {
     const state = this.#writable();
-    return state?.edit === edit && state.snapshot.textIssue === null && state.snapshot.published !== null;
+    return (
+      state?.edit === edit &&
+      state.snapshot.textIssue === null &&
+      state.snapshot.published !== null &&
+      legacyVersionStatus(state.snapshot.status)
+    );
   }
 
   get signal(): AbortSignal {
@@ -426,7 +432,7 @@ export class DraftSync implements AuthTransitionCheckpointConsumer {
           dirty: false,
           error: null
         });
-      } else if (next.kind === "load_l2" || next.kind === "load_l3") {
+      } else if (next.kind === "load_l2" || next.kind === "load_l3" || next.kind === "blank") {
         this.#notify({
           kind: "ready",
           snapshot: next.snapshot,

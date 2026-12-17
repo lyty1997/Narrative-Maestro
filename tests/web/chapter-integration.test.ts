@@ -170,7 +170,7 @@ describe("#162 退出编辑后决定的依据", () => {
     expect(t.writes).toEqual([]);
     await click(prepare);
     await click(label);
-    if (status !== "APPROVED") await screen.findByText(/暂不可编辑/u);
+    if (status !== "APPROVED") await screen.findByText(/继续编辑前请核对变化/u);
     await click(submit);
     await screen.findByText(/本次决定已确认/u);
     expect(t.writes).toMatchObject([

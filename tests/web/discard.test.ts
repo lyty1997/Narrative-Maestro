@@ -323,7 +323,7 @@ describe("#212 错误与迟到结果均保留原件", () => {
     await f.open(d.known, pending);
     const raw = f.raw;
     f.reply = () => {
-      if (why === "status") f.changes = { status: "REVIEWING", revision: 8 };
+      if (why === "status") f.changes = { status: "DRAFTING", draft_substate: "streaming", revision: 8 };
       else f.draft = { ...(why === "empty" ? d.absent : d.known), draft_revision: 5 };
       throw why === "status" ? denied(422, "chapter.edit_not_allowed") : denied();
     };

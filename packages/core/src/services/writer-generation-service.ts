@@ -1361,6 +1361,15 @@ export function createWriterGenerationService(
           if (streaming === null) {
             const latest = await tx.chapters.findChapterById(current.id);
             if (latest === null) throw new DomainError("chapter.not_found");
+            if (latest.draftContentTemp !== null)
+              throw new DomainError("chapter.invalid_transition", {
+                params: {
+                  from_status: latest.status,
+                  from_draft_substate: latest.draftSubstate,
+                  to_status: "DRAFTING",
+                  to_draft_substate: "streaming"
+                }
+              });
             throw await chapterRevisionConflict(
               deps.toChapterConflictCurrent,
               ctx,

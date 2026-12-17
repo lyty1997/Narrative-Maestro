@@ -11,7 +11,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { LeaveContext } from "../../ui/leave-guard.tsx";
 import { useAuthSession } from "../auth/provider.tsx";
 import type { ChapterDetailSlotProps } from "../chapters/chapter-detail.tsx";
-import { editableStatus } from "../chapters/draft-basis.ts";
+import { canOpenDraft } from "../chapters/draft-basis.ts";
 import { DraftReadMismatchError } from "../chapters/draft-read.ts";
 import { useAvailableChapterBody } from "../chapters/use-chapter-detail.ts";
 import { useChapterWriting } from "../chapters/writing-context.tsx";
@@ -108,7 +108,7 @@ export function EditorSlot({
   const [notice, inform] = React.useState<React.ReactNode>(null);
   const entry = React.useRef<HTMLButtonElement>(null);
   const restore = React.useRef(false);
-  const eligible = editableStatus(chapter.status);
+  const eligible = canOpenDraft(chapter);
   const { session, view } = opened ?? {};
   const body = useAvailableChapterBody(access.route);
   const content = eligible && interactive ? body : undefined;
@@ -207,6 +207,13 @@ export function EditorSlot({
         {eligible ? (
           <>
             <h2>作者编辑</h2>
+            {chapter.status === "BACKLOG" && !chapter.has_unpublished_draft ? (
+              <p>直接动笔即可，停笔后自动保存工作稿。</p>
+            ) : null}
+            {chapter.status === "REVIEWING" ? <p>可以继续改稿。检查只针对送去的那一版。</p> : null}
+            {chapter.status === "DRAFTING" ? (
+              <p>整章生成已暂停。手写时会先核对上次生成的结果，未确认保存前请保留本机副本。</p>
+            ) : null}
             {issue ? <p role="status">{issue}正文只读。审核前如需确认上次登录的副本，可在此核对。</p> : null}
             {chapter.has_unpublished_draft ? (
               <DraftBanner updated={chapter.draft_updated_at}>
@@ -255,7 +262,13 @@ export function EditorSlot({
                     start(issue ? "compare" : "edit");
                   }}
                 >
-                  {issue ? "查看只读原文" : "编辑章节正文"}
+                  {issue
+                    ? "查看只读原文"
+                    : chapter.status === "BACKLOG"
+                      ? "开始写作"
+                      : chapter.status === "DRAFTING"
+                        ? "改为手写"
+                        : "编辑章节正文"}
                 </button>
                 {issue ? inspect : null}
               </div>

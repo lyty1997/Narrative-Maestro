@@ -766,8 +766,7 @@ upsert，并 invalidate `directorMessages`。provider stream 只在服务端内�
   另一页、旧回调或失锁前未发送的操作均不得提交。未取得资格时最多提供申请入口，不创建业务键。
 - **D2，决定只针对正式版 A**。有未发布草稿 B 时说明对象、提供对比和返回，确认前核实本页最新修改已有可靠副本。
   备份失败且无可靠副本时保留输入，停止新决定。用户可选“通过并保留草稿”。审批不发布、不删除、不批准 B，也不更新它的来源。
-  `APPROVED` 后可按[启动恢复规则](editor-and-author-mode.md)重新确认后继续编辑。`REVISING / BLOCKED` 决定前须提示
-  B 仍保留但暂不可编辑。`REVISING` 的下一步是由 Writer 重新生成。已有本地草稿的跨登录授权仍独立生效。
+  三种决定都保留 B。按[启动恢复规则](editor-and-author-mode.md)重新核对后可继续手写。跨登录仍须本人授权，尚有工作稿时禁止旧式整章直写。
 - `[确认通过]`、`[修改章节]`、`[阻塞并修复上游]` 分别对应 `APPROVED / REVISING / BLOCKED`。每项都由作者主动选择，任何结论均不预选。M1 省略 `reason`。
   首次明确提交时同步冻结 `chapter.review.decision.create:<uuidv7>`、trace 与 `{chapter_revision, review_report_id, decision}`。
   等待锁、确认及发送期间防重入。首发前任一依据失效即撤销本次授权，不能把旧决定改投新报告。

@@ -25,6 +25,7 @@ import {
 } from "./chapter-conflict.ts";
 import { requireOwningProject, requireVisibleChapter } from "./chapter-service-support.ts";
 import { manuscriptCopy, handWrittenSources } from "./material-snapshot.ts";
+import { canWriteLockedDraft } from "./draft-write-guard.ts";
 import { computeRequestHash } from "./request-hash.ts";
 
 export interface DraftDiscardResult {
@@ -51,7 +52,11 @@ export interface DraftWriteMethods {
 }
 
 // 不能拿首次可见性读到的状态做门禁。并发工作流迁移可以改变 status 而不推进 draft_revision。
-async function lockEditableChapter(tx: TenantDb, chapterId: ChapterId): Promise<ChapterRecord> {
+export async function lockEditableChapter(
+  tx: TenantDb,
+  ctx: TenantContext,
+  chapterId: ChapterId
+): Promise<ChapterRecord> {
   const visible = await requireVisibleChapter(tx, chapterId);
   // 等待章节锁期间也要阻止项目软删，确保项目可见与章节可编辑在同一时刻成立。
   await requireOwningProject(tx, visible.projectId, chapterId, "share");
@@ -60,7 +65,7 @@ async function lockEditableChapter(tx: TenantDb, chapterId: ChapterId): Promise<
     await requireVisibleChapter(tx, chapterId);
     throw chapterWriteInvariant(`草稿写入锁返回 null，但同事务重读章节仍可见：${chapterId}`);
   }
-  if (locked.status !== "USER_REVIEW" && locked.status !== "APPROVED") {
+  if (!(await canWriteLockedDraft(tx, ctx, locked))) {
     throw new DomainError("chapter.edit_not_allowed", {
       params: { chapter_id: chapterId, status: locked.status }
     });
@@ -84,7 +89,7 @@ export function createDraftWriteMethods(deps: DraftWriteDeps): DraftWriteMethods
     // 高频 PATCH 无持久幂等键。清理与旧保存竞争时，先报草稿冲突（#205）。
     saveDraft(ctx, command) {
       return deps.withTenantTransaction(ctx, async (tx) => {
-        const current = await lockEditableChapter(tx, command.chapterId);
+        const current = await lockEditableChapter(tx, ctx, command.chapterId);
         if (current.draftRevision !== command.expectedDraftRevision) {
           throw draftConflict(deps, current, command.expectedDraftRevision);
         }
@@ -166,7 +171,7 @@ export function createDraftWriteMethods(deps: DraftWriteDeps): DraftWriteMethods
         },
         async (tx) => {
           const { chapterId, expectedDraftRevision } = command;
-          const before = await lockEditableChapter(tx, chapterId);
+          const before = await lockEditableChapter(tx, ctx, chapterId);
           // 即使已经为空，其他命令产生的新版本也不能冒充本次成功。
           if (before.draftRevision !== expectedDraftRevision) {
             throw draftConflict(deps, before, expectedDraftRevision);

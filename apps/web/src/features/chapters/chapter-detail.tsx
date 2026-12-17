@@ -33,7 +33,7 @@ export interface ChapterDetailSlotProps {
   // 只允许原操作从新一轮读取恢复。保留的快照不能授权写入。
   readonly allowWriterRecovery?: boolean;
   readonly onWriterReceivingChange?: (receiving: boolean) => void;
-  // 仅保留当前编辑期在自动保存回读期间的本地输入，仍由 interactive 约束全部写命令。
+  // 保留当前编辑期在自动保存回读及在审轮询期间的本地输入，仍由 interactive 约束全部写命令。
   readonly onEditorInputChange?: (saving: boolean) => void;
 }
 
@@ -336,7 +336,7 @@ function ProjectChapterDetail({
       {chapter.status === "BLOCKED" && query.chapter ? (
         <aside className={styles["blocked"]} aria-label="本章已暂停">
           <p>
-            本章已暂停，暂不能编辑或重新生成。可以先检查故事大纲和本章安排。保存这些修改不会自动恢复本章。
+            本章已暂停自动生成。你可以继续写工作稿，也可以检查故事大纲和本章安排。保存修改不会自动恢复生成。
           </p>
           <Link href={workspaceModulePath(projectId, "outline")}>查看大纲</Link>
           <Link href={workspaceModulePath(projectId, "rules")}>查看本章安排</Link>

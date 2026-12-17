@@ -245,7 +245,7 @@ describe("#247 报告、确认与实际写入分开", () => {
       click(label);
       expect(button(label)).toHaveAttribute("aria-pressed", "true");
       if (status === "APPROVED") expect(reviewer().getByText(/不会发布或通过/u)).toBeVisible();
-      else expect(reviewer().getByText(/但暂不可编辑/u)).toBeVisible();
+      else expect(reviewer().getByText(/继续编辑前请核对变化/u)).toBeVisible();
       expect(posts).toHaveLength(0);
       const submit = button(confirm);
       fireEvent.click(submit);

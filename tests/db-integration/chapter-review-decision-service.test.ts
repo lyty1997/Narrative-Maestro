@@ -813,63 +813,53 @@ describe("#329 D2 正式版决定与独立草稿", () => {
       };
       const fresh = { ...old, expectedRevision: 8 };
       const adopt = { ...fresh, adoptCurrentBase: true as const };
-      if (decision !== "APPROVED") {
-        for (const cmd of [old, fresh, adopt])
-          await expect(service.saveDraft(ctx, cmd)).rejects.toMatchObject({
-            code: "chapter.edit_not_allowed",
-            httpStatus: 422
-          });
-      } else {
-        await expect(service.saveDraft(ctx, old)).rejects.toMatchObject({
-          code: "chapter.revision_conflict"
-        });
-        const conflict = {
-          code: "chapter.draft_base_conflict",
-          httpStatus: 409,
-          params: { chapter_id: chapterId, reason: "changed" },
-          current: {
-            draft_base_chapter_revision: 7,
-            draft_base_git_ref: GIT_REF,
-            draft_content_temp: initial.draftContentTemp
-          }
-        };
-        await expect(service.saveDraft(ctx, fresh)).rejects.toMatchObject(conflict);
-        await expect(
-          service.publish(
-            ctx,
-            requestContext(),
-            {
-              chapterId,
-              chapterRevision: 8,
-              baseGitRef: GIT_REF,
-              draftRevision: 2,
-              commitMessage: "[author] edit: 发布旧稿",
-              submitForReview: false
-            },
-            { operationType: "chapter.publish", idempotencyKey: `chapter.publish:${createUuidV7()}` }
-          )
-        ).rejects.toMatchObject(conflict);
-      }
+      await expect(service.saveDraft(ctx, old)).rejects.toMatchObject({
+        code: "chapter.revision_conflict"
+      });
+      const conflict = {
+        code: "chapter.draft_base_conflict",
+        httpStatus: 409,
+        params: { chapter_id: chapterId, reason: "changed" },
+        current: {
+          draft_base_chapter_revision: 7,
+          draft_base_git_ref: GIT_REF,
+          draft_content_temp: initial.draftContentTemp
+        }
+      };
+      await expect(service.saveDraft(ctx, fresh)).rejects.toMatchObject(conflict);
+      await expect(
+        service.publish(
+          ctx,
+          requestContext(),
+          {
+            chapterId,
+            chapterRevision: 8,
+            baseGitRef: GIT_REF,
+            draftRevision: 2,
+            commitMessage: "[author] edit: 发布旧稿",
+            submitForReview: false
+          },
+          { operationType: "chapter.publish", idempotencyKey: `chapter.publish:${createUuidV7()}` }
+        )
+      ).rejects.toMatchObject(conflict);
       expect(await readEvidence(seed)).toEqual(evidence);
       expect(await service.getDraft(ctx, chapterId)).toEqual(before);
-      if (decision === "APPROVED") {
-        await expect(service.saveDraft(ctx, adopt)).resolves.toMatchObject({
-          draftBaseChapterRevision: 8,
-          draftBaseGitRef: GIT_REF,
-          draftRevision: 3
-        });
-        await expect(service.saveDraft(ctx, adopt)).rejects.toMatchObject({
-          code: "chapter.draft_revision_conflict"
-        });
-        const continued = { ...fresh, expectedDraftRevision: 3, draftContentTemp: "接着写 B" };
-        await expect(service.saveDraft(ctx, continued)).resolves.toMatchObject({ draftRevision: 4 });
-        expect(await service.getDraft(ctx, chapterId)).toMatchObject({
-          draftBaseChapterRevision: 8,
-          draftBaseGitRef: GIT_REF,
-          draftRevision: 4,
-          draftContentTemp: continued.draftContentTemp
-        });
-      }
+      await expect(service.saveDraft(ctx, adopt)).resolves.toMatchObject({
+        draftBaseChapterRevision: 8,
+        draftBaseGitRef: GIT_REF,
+        draftRevision: 3
+      });
+      await expect(service.saveDraft(ctx, adopt)).rejects.toMatchObject({
+        code: "chapter.draft_revision_conflict"
+      });
+      const continued = { ...fresh, expectedDraftRevision: 3, draftContentTemp: "接着写 B" };
+      await expect(service.saveDraft(ctx, continued)).resolves.toMatchObject({ draftRevision: 4 });
+      expect(await service.getDraft(ctx, chapterId)).toMatchObject({
+        draftBaseChapterRevision: 8,
+        draftBaseGitRef: GIT_REF,
+        draftRevision: 4,
+        draftContentTemp: continued.draftContentTemp
+      });
     }
   );
 

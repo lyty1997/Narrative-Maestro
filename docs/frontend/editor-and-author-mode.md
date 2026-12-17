@@ -122,9 +122,9 @@ GitHub：https://github.com/lyty1997
 
 ### 启动恢复与显式处理（P1-2 至 P1-4、D2）
 
-1. 用 `auth/me` 核实身份和登录代次，验证项目、章节权限。仅 `USER_REVIEW / APPROVED` 可进入作者编辑。
+1. 用 `auth/me` 核实身份和登录代次，验证项目、章节权限。工作稿按[接口 §10.1](../backend/api/m1-api-contract.md)核对状态，旧式保存版本和回退入口仍限 `USER_REVIEW / APPROVED`。
    取得同章独占 Web Lock 后才可写。其余页面可读、比较，不能经快捷键、侧栏或旧回调写入。原页释放后显式接手并重读。
-2. 读取带正文的 Chapter 和专用 Draft，核对同章、版本和有稿标志。主 revision 相等但元数据已见草稿 5、正文响应仍为草稿 4 时，
+2. 读取 Chapter 和专用 Draft，有正式引用才读取带正文的 Chapter，核对同章、版本和有稿标志。主 revision 相等但元数据已见草稿 5、正文响应仍为草稿 4 时，
    暂停写入并重读。有限次重读仍不一致则提示重试，禁止拼接不同快照。
 3. 只要有 L2 就核对保存时的章节 revision 和 Git 引用，即使没有 L1 也执行。已知 revision 配合法 `null` 引用与历史未知分开处理。
    空字符串是有稿。L1 以 `(chapter_revision, base_git_ref, draft_revision)` 记录编辑所依据的 L3 和 L2。时间只用于展示、排障和清理。
@@ -136,7 +136,7 @@ GitHub：https://github.com/lyty1997
 | 输入 | 编辑器行为 |
 |---|---|
 | L2 来源未知或与当前章节不同 | 优先保留 L2、当前 L3 和所有已授权的本地修改，暂停自动保存和发布 |
-| 没有工作副本，仅有发布备份或无 L1 | 有有效 L2 时加载 L2，否则读 L3 |
+| 没有工作副本，仅有发布备份或无 L1 | 有有效 L2 时加载 L2，否则有 L3 才读 L3。新章两处都无稿才打开空白 |
 | `pending_save / sync_failed` 且三项一致 | 恢复本地未同步正文，它可以与原 L2 不同 |
 | `synced_to_l2` 且三项一致、与 L2 字节一致 | 使用 L2 初始化 |
 | 任一版本不符、本地超前、声称已同步但异文或 L2 缺失 | 冻结各方，等待本人处理 |
@@ -208,7 +208,7 @@ off，revert 默认 on；启发式只能建议 on，不能降级 forced。condit
 **L2 正常读取**：编辑器打开先 `GET /api/v1/chapters/{id}/draft`，读取完整正文、草稿版本、会话、服务端时间和原始依据；
 `ChapterResource.has_unpublished_draft` 只用于列表/横幅摘要，409 current 只用于冲突，不得被当作正常读接口。无草稿固定返回
 正文、会话、时间及原始依据均为 null；空字符串仍是存在的草稿。GET 对任何 visible active chapter 可读，避免状态并发变化后草稿失联，
-但编辑入口与写命令仍只允许 USER_REVIEW / APPROVED。server timestamp 只用于横幅“最后修改于”提示，不参与上面的恢复裁决。
+写工作稿和丢弃按接口 §10.1 核对状态。server timestamp 只用于横幅“最后修改于”提示，不参与上面的恢复裁决。
 
 **明确采用（#329）**。有稿但 `draft_base_chapter_revision=null` 表示原始依据未知。正整数配 `draft_base_git_ref=null`
 仍是已知版本。比较后作者明确选定正文，才在单次 PATCH 携带 `adopt_current_base: true` 及当时所见三项版本。
@@ -263,11 +263,11 @@ off，revert 默认 on；启发式只能建议 on，不能降级 forced。condit
 
 | # | 规约 |
 |---|---|
-| **进入入口** | USER_REVIEW 或 APPROVED 显示 `[编辑章节正文]`。只读条件命中时说明原因，其他状态无编辑入口。 |
+| **进入入口** | 新章从 `[开始写作]` 进入。已存稿用 `[继续编辑]`，暂停后手改须核实直写已安全终止。审核期间刷新保留独占编辑器的本地输入，服务端命令仍须核实最新依据。 |
 | **编辑器** | **TipTap** WYSIWYG markdown 编辑器（基于 ProseMirror，默认隐藏 markdown 源码，作者只见富文本视觉，类 Word 体验）；顶部工具栏 `[B] [I] [H1▾] [• 列表] [❝ 引用] [↶] [↷]`；右侧 `[</> 源码]` toggle 默认关闭，供懂 markdown 的高级作者用；支持 Ctrl+B / Ctrl+I 等快捷键 + Word / Docs 粘贴自动转 markdown；编辑器内置字符级 undo / redo（Ctrl+Z/Y），与项目级 undo/redo 分开；支持的 markdown 子集：段落 / H1-H4 / 粗体 / 斜体 / 有序无序列表 / 引用 / 行内代码 / 代码块 / 链接 / 分隔线。输入含表格 / raw HTML / 自定义扩展等未支持结构时，必须原字节保留并进入带明确提示的 source-only fail-closed；用户移除全部未支持结构前不得走富文本 serializer，禁止静默丢内容。 |
 | **本章创作意图** | 编辑器内侧栏直接编辑当前 Rule 的 author intents；显示 Rule revision 与保存状态。新增/修改意图后重审 toggle 强制 on；Reviewer 把它视为有意变化而非豁免。M1 不自动写 Outline/图谱。 |
 | **草稿状态指示** | 有未发布草稿时显示黄色横幅、最后修改时间和可用操作 `[继续编辑] [丢弃] [对比当前版本]`。编辑区区分已保存到云、保存中、失败可重试和仅存本机。未核实保存成功不得展示成功状态。 |
-| **退出 / 保存按钮** | 工具栏右侧三按钮 `[保存版本]`（主，触发 L3） / `[丢弃]`（次，二次确认后调用服务端 discard，重读核实后仅清工作副本） / `[退出编辑]`（点击或导航离开时若有未保存改动弹三选项弹窗：保存为版本 / 保留草稿稍后再编 / 丢弃改动） |
+| **退出 / 保存按钮** | `[保存工作稿]` 立即同步 L2，不发布。既有操作包括 `[保存版本]`（主，触发 L3） / `[丢弃]`（次，二次确认后调用服务端 discard，重读核实后仅清工作副本） / `[退出编辑]`（点击或导航离开时若有未保存改动弹三选项弹窗：保存为版本 / 保留草稿稍后再编 / 丢弃改动） |
 | **保存版本弹窗** | 输入框 `版本备注（可选）` 默认 `Manual edit at HH:MM` + 永久 toggle `[ ] 保存后重新提交审核`（Rule basis 未变化时默认 off，commit 后自动重置） + 启发式建议（改动 > 200 字符 / 改动段落数 > 2 / 涉及对话引号 / 涉及人物名时自动勾选并提示"建议重审"）；Rule/intent revision 新于 latest report 时 toggle 强制 on 且不可关闭 + `[确认保存]` |
 | **多 tab / 启动恢复冲突弹窗** | 按上方启动矩阵列出实际版本。支持逐行查看、复制、明确选择和稍后处理，不自动合并。 |
 | **#162 状态机过渡** | 该状态不证明换版后的定稿资格。默认 commit 不改 status（USER_REVIEW → USER_REVIEW、APPROVED → APPROVED），commit message `[author] edit: <subject>`；toggle 开启时 USER_REVIEW / APPROVED → REVIEWING，commit message `[author] re-review: <subject>`；APPROVED 后走重审需明确开启 toggle 避免误触，commit message 含 `re-review after approved` 上下文（详细规约见 ../cross-cutting/git-governance.md §2） |
