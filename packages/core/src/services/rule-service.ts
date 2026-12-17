@@ -30,6 +30,7 @@ import { ConflictDomainError, DomainError } from "../errors.ts";
 import type { RuleListQuery, RuleRecordPage, RuleRevisionPatch } from "../repositories/rule-repository.ts";
 import { translateRepositoryConflict } from "./conflict-translation.ts";
 import { jsonValuesEqual } from "./json-semantics.ts";
+import { planCopy } from "./material-snapshot.ts";
 import { computeRequestHash } from "./request-hash.ts";
 
 export interface RuleService {
@@ -311,6 +312,15 @@ export function createRuleService(deps: Readonly<RuleServiceDeps>): RuleService 
           return current;
         }
 
+        if (patch.detailedOutline === "" && current.detailedOutline !== "") {
+          await tx.materials.retain({
+            ...ctx,
+            ...planCopy(current),
+            operation: "before_replace",
+            name: null,
+            traceId: requestContext.traceId
+          });
+        }
         const updated = await tx.rules.updateRule({
           ruleId: command.ruleId,
           expectedRevision: command.revision,

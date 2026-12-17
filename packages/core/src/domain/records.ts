@@ -135,6 +135,13 @@ export interface RuleRecord {
   updatedAt: Date;
 }
 
+export type SourceRange = Readonly<
+  { start: number; end: number } & (
+    | { source: "author" | "unknown" }
+    | { source: "writer" | "external_cli"; sourceId: string; sourceStart: number }
+  )
+>;
+
 // chapters 表（正文走 git，不在此表）
 export interface ChapterRecord {
   id: ChapterId;
@@ -153,6 +160,7 @@ export interface ChapterRecord {
   storyArcId: StoryArcId | null; // chapters.story_arc_id；story_arcs 表 M1 未建，列可空、暂无 FK，一般为 null
   summary: string | null; // chapters.summary；章节摘要，创建时 null，由后续流程回填
   draftContentTemp: string | null;
+  readonly draftSources?: readonly SourceRange[] | null;
   draftRevision: number; // NOT NULL DEFAULT 1；「无草稿」用 has_unpublished_draft 表示（不靠 null）
   draftSessionId: UUIDv7 | null;
   draftUpdatedAt: Date | null;

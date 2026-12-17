@@ -608,6 +608,7 @@ async function verifyOldDraft(fixture: Fixture) {
       draftBaseChapterRevision: 8,
       draftBaseGitRef: before.chapter.gitRef,
       draftContentTemp: next.draftContentTemp,
+      draftSources: [{ source: "unknown", start: 0, end: Array.from(next.draftContentTemp).length }],
       revision: 8,
       gitRef: before.chapter.gitRef
     }

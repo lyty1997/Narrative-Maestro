@@ -18,6 +18,7 @@ import type { OutlineRecord, ProjectRecord } from "../domain/records.ts";
 import { ConflictDomainError, DomainError } from "../errors.ts";
 import { translateRepositoryConflict } from "./conflict-translation.ts";
 import { jsonValuesEqual } from "./json-semantics.ts";
+import { outlineCopy } from "./material-snapshot.ts";
 import { computeRequestHash } from "./request-hash.ts";
 
 const MAX_ORDER_INDEX = 1_000_000;
@@ -335,6 +336,15 @@ export function createOutlineService(deps: {
         const changes = changedFields(current, intent);
         if (changes.names.length === 0) return current;
 
+        if (changes.patch.body === "" && current.body !== "") {
+          await tx.materials.retain({
+            ...ctx,
+            ...outlineCopy(current),
+            operation: "before_replace",
+            name: null,
+            traceId: requestContext.traceId
+          });
+        }
         let updated: OutlineRecord | null;
         try {
           updated = await tx.outlines.updateOutline({

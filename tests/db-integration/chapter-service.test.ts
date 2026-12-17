@@ -1977,6 +1977,7 @@ describe("A.08 ChapterService 真 PG", () => {
     expect(await mustReadChapter(ctx, chapterId)).toMatchObject({
       draftRevision: afterFirstChapter.draftRevision,
       draftContentTemp: null,
+      draftSources: null,
       draftSessionId: null,
       draftUpdatedAt: null
     });
@@ -2755,6 +2756,7 @@ describe("A.08 ChapterService 真 PG", () => {
     expect(await mustReadChapter(ctx, chapterId)).toMatchObject({
       draftRevision: before.draftRevision + 1,
       draftContentTemp: null,
+      draftSources: null,
       draftSessionId: null,
       draftUpdatedAt: null
     });

@@ -19,12 +19,13 @@
  * 每个用例造全新 tenant/project（真仓 nm-platform/{projectId}），afterAll best-effort 删仓清理（dev Gitea 卫生）。
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { planSummary } from "../../apps/api/src/lib/wire/material-mapper.ts";
+import { planSummary, entryToResource } from "../../apps/api/src/lib/wire/material-mapper.ts";
 import { ruleRecordToResource } from "../../apps/api/src/lib/wire/rule-mapper.ts";
 import {
   toChapterConflictCurrent,
   draftDiscardToResponse
 } from "../../apps/api/src/lib/wire/chapter-mapper.ts";
+import { outlineRecordToResource } from "../../apps/api/src/lib/wire/outline-mapper.ts";
 import { defineCurrentApprovalHistory } from "../helpers/current-approval-history.ts";
 import { defineDraftCleanupRaces } from "../helpers/chapter-draft-race.ts";
 
@@ -401,6 +402,9 @@ describe.skipIf(!giteaConfigured)("A.11-P6 真 Gitea + 真 PG e2e", () => {
       ...createIdempotentUnitOfWork({ withTenantTransaction }),
       toChapterConflictCurrent,
       toRuleConflictCurrent: ruleRecordToResource,
+      chapterService,
+      toMaterialSnapshot: entryToResource,
+      toOutlineConflictCurrent: outlineRecordToResource,
       toPlanSnapshot: planSummary
     });
     const original = { projectId, ruleId };

@@ -4,6 +4,8 @@
  * 文件摘要：确认本章安排与原章的关系，读取当时准确的安排及版本证据。
  */
 
+import { createMaterialHistory, type MaterialHistoryMethods, type HistoryDeps } from "./material-history.ts";
+export type { MaterialDetail, KeepMaterialCommand } from "./material-history.ts";
 import { createUuidV7 } from "@narrative-maestro/shared";
 import type {
   ChapterId,
@@ -13,16 +15,11 @@ import type {
   RequestContext,
   TenantContext
 } from "../context.ts";
-import type {
-  IdempotentOutcome,
-  TenantDb,
-  WithIdempotentUnitOfWork,
-  WithTenantTransaction
-} from "../db/transaction.ts";
+import type { IdempotentOutcome, TenantDb } from "../db/transaction.ts";
 import type { RuleRecord } from "../domain/records.ts";
 import { ConflictDomainError, DomainError } from "../errors.ts";
 import type { PlanDetail, PlanTarget, PlanVersion } from "../repositories/material-repository.ts";
-import { chapterRevisionConflict, type ChapterConflictCurrentMapper } from "./chapter-conflict.ts";
+import { chapterRevisionConflict } from "./chapter-conflict.ts";
 import { computeRequestHash } from "./request-hash.ts";
 export type { PlanDetail, PlanVersion, PlanTarget } from "../repositories/material-repository.ts";
 
@@ -31,14 +28,10 @@ export interface ConfirmPlanCommand extends PlanTarget {
   readonly revision: number;
   readonly chapterRevision: number;
 }
-interface MaterialServiceDeps {
-  readonly withTenantTransaction: WithTenantTransaction;
-  readonly withIdempotentUnitOfWork: WithIdempotentUnitOfWork;
-  readonly toChapterConflictCurrent: ChapterConflictCurrentMapper;
-  readonly toRuleConflictCurrent: (rule: Readonly<RuleRecord>) => unknown;
+interface MaterialServiceDeps extends HistoryDeps {
   readonly toPlanSnapshot: (item: PlanVersion) => unknown;
 }
-export interface MaterialService {
+export interface MaterialService extends MaterialHistoryMethods {
   confirmPlan(
     ctx: TenantContext,
     request: RequestContext,
@@ -70,6 +63,7 @@ async function binding(tx: TenantDb, command: ConfirmPlanCommand, write: boolean
 }
 export function createMaterialService(deps: Readonly<MaterialServiceDeps>): MaterialService {
   return {
+    ...createMaterialHistory(deps),
     async confirmPlan(ctx, request, command, opts) {
       if (opts.operationType !== "material.confirm") throw new DomainError("request.invalid_idempotency_key");
       const outcome = await deps.withIdempotentUnitOfWork<PlanVersion>(

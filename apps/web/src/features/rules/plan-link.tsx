@@ -10,6 +10,7 @@ import {
   ChapterCatalogSchema,
   PlanConfirmationSchema,
   PlanVersionSchema,
+  MaterialEntrySchema,
   PlanDetailSchema,
   UuidSchema,
   createUuidV7,
@@ -40,7 +41,7 @@ const versions = defineEndpoint({
   path: (input) =>
     path(input) + "/versions?limit=100" + (input.cursor ? "&cursor=" + encodeURIComponent(input.cursor) : ""),
   requestSchema: target.extend({ cursor: z.string().nullable() }),
-  responseSchema: z.array(PlanVersionSchema).max(100),
+  responseSchema: z.array(MaterialEntrySchema).max(100),
   policy: read
 });
 const original = defineEndpoint({
@@ -82,8 +83,9 @@ async function inspect(rule: Readonly<RuleResource>, signal: AbortSignal): Promi
   do {
     const { data, page } = await requestJson(versions, { input: { ...scope, cursor }, context });
     const meta = validateCursorPageMeta(page, { limit: 100, ...(cursor ? { cursor } : {}) }, data.length);
-    if (data.some((item) => item.material_id !== scope.ruleId)) throw new Error("安排身份不符");
-    const link = data[0];
+    if (data.some((item) => item.kind !== "chapter_plan" || item.material_id !== scope.ruleId))
+      throw new Error("安排身份不符");
+    const link = data.find((item) => item.operation === "link");
     if (link) {
       const result = await requestJson(original, { input: { ...scope, id: link.id }, context });
       const detail = result.data;

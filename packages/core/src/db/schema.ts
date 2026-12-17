@@ -17,6 +17,8 @@
  * `accounts` / `verification_tokens`（OAuth / 邮箱验证）M1 不用，留 Phase 2 接 NextAuth 时补，暂不在 core schema。
  */
 import { sql } from "drizzle-orm";
+import type { MaterialOriginal, MaterialKind, RetentionOperation } from "../repositories/material-history.ts";
+import type { SourceRange } from "../domain/records.ts";
 import type { PlanOriginal } from "../repositories/material-repository.ts";
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import {
@@ -30,6 +32,7 @@ import {
   jsonb,
   pgEnum,
   pgTable,
+  pgView,
   primaryKey,
   text,
   timestamp,
@@ -274,6 +277,48 @@ export const rules = pgTable("rules", {
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
 });
 
+const pointIdentity = () => ({
+  id: uuid("id").primaryKey(),
+  tenantId: uuid("tenant_id").notNull(),
+  userId: uuid("user_id").notNull(),
+  projectId: uuid("project_id").notNull()
+});
+const materialRevision = () => ({
+  kind: text("kind").$type<MaterialKind>().notNull(),
+  materialId: uuid("material_id").notNull(),
+  revision: integer("revision").notNull(),
+  chapterRevision: integer("chapter_revision"),
+  catalogRevision: integer("catalog_revision").notNull()
+});
+export const materialSnapshots = pgTable("material_snapshots", {
+  ...pointIdentity(),
+  ...materialRevision(),
+  original: jsonb("original").$type<MaterialOriginal>().notNull(),
+  sourceRanges: jsonb("source_ranges").$type<readonly SourceRange[]>().notNull(),
+  chapterId: uuid("chapter_id").generatedAlwaysAs(sql`CASE WHEN kind='manuscript' THEN material_id END`),
+  outlineId: uuid("outline_id").generatedAlwaysAs(sql`CASE WHEN kind='outline' THEN material_id END`),
+  ruleId: uuid("rule_id").generatedAlwaysAs(sql`CASE WHEN kind='chapter_plan' THEN material_id END`),
+  versionId: uuid("version_id").generatedAlwaysAs(sql`(original->>'versionId')::uuid`),
+  gitRef: text("git_ref").generatedAlwaysAs(sql`original->>'gitRef'`)
+});
+export const materialPoints = pgTable("material_points", {
+  ...pointIdentity(),
+  snapshotId: uuid("snapshot_id").notNull(),
+  operation: text("operation").$type<RetentionOperation>().notNull(),
+  name: text("name"),
+  traceId: uuid("trace_id"),
+  createdAt: timestamp("created_at", { withTimezone: true, precision: 3 }).notNull().defaultNow()
+});
+export const materialHistory = pgView("material_history", {
+  ...pointIdentity(),
+  ...materialRevision(),
+  snapshotId: uuid("snapshot_id"),
+  chapterId: uuid("chapter_id"),
+  operation: text("operation").$type<RetentionOperation | "link">().notNull(),
+  name: text("name"),
+  createdAt: timestamp("created_at", { withTimezone: true, precision: 3 }).notNull()
+}).existing();
+
 export const materialVersions = pgTable("material_versions", {
   id: uuid("id").primaryKey(),
   tenantId: uuid("tenant_id").notNull(),
@@ -322,6 +367,7 @@ export const chapters = pgTable(
     storyArcId: uuid("story_arc_id"),
     summary: text("summary"),
     draftContentTemp: text("draft_content_temp"),
+    draftSources: jsonb("draft_sources").$type<readonly SourceRange[]>(),
     // draft_revision：草稿乐观锁，与主行 revision 分离，初值 1。
     draftRevision: integer("draft_revision").notNull().default(1),
     draftSessionId: uuid("draft_session_id"),

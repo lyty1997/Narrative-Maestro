@@ -4,6 +4,7 @@
  * 文件摘要：定义作者的材料原件、历史和稳定章计划关联读取。
  */
 
+import type { MaterialHistoryRepository } from "./material-history.ts";
 import type { ChapterId, Page, PageQuery, ProjectId, RuleId, TenantContext } from "../context.ts";
 import type { RuleRecord } from "../domain/records.ts";
 
@@ -28,7 +29,7 @@ export interface PlanDetail extends PlanVersion {
 }
 export type LinkPlanInput = Omit<PlanDetail, "createdAt"> &
   Pick<TenantContext, "tenantId" | "userId"> & { readonly traceId: string };
-export interface MaterialRepository {
+export interface MaterialRepository extends MaterialHistoryRepository {
   // 先锁有权操作的作品，获取关联时的目录基线。读和回放只持共享锁。
   lockCatalog(projectId: ProjectId, mode: "update" | "share"): Promise<number | null>;
   insertLink(input: LinkPlanInput): Promise<PlanVersion | null>;

@@ -306,4 +306,45 @@ if output="$(psql_db "$TEST_DB" < "$decision_down" 2>&1)"; then
 fi
 grep -Fq 'cannot remove chapter decisions' <<< "$output"
 expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM chapter_decisions WHERE mode='direct'")" "1" "保护自主决定"
-echo "✓ 旧库升级、回退保护及 0020–0031 升级通过"
+echo "▶ #432 旧稿及关联保真，新留稿阻止有损回退"
+psql_db "$TEST_DB" <<'SQL'
+UPDATE chapters SET draft_content_temp=E'甲🔑  \r\n',draft_session_id=gen_random_uuid(),draft_updated_at=now()
+ WHERE chapter_number=1 AND tenant_id=(SELECT id FROM tenants WHERE name='迁移样书');
+INSERT INTO material_versions(id,tenant_id,user_id,project_id,rule_id,chapter_id,revision,chapter_revision,catalog_revision,operation,original,trace_id)
+ SELECT gen_random_uuid(),c.tenant_id,t.owner_user_id,c.project_id,r.id,c.id,r.revision,c.revision,1,'link','{"old":true}',gen_random_uuid()
+ FROM chapters c JOIN tenants t ON t.id=c.tenant_id JOIN rules r ON r.project_id=c.project_id AND r.chapter_number=c.chapter_number
+ WHERE c.chapter_number=1 AND t.name='迁移样书';
+SQL
+link_migrations 32 32
+material_down=packages/core/migrations/0032_material_history.down.sql
+for pass in 1 2; do
+  (cd "$TEST_ROOT" && bash scripts/db-migrate.sh)
+  expect_equal "$(psql_db "$TEST_DB" -tAX <<< "select count(*) from material_history where operation='link' and snapshot_id is null")" "1" "既有确认"
+  expect_equal "$(psql_db "$TEST_DB" -tAX <<< "select count(*) from chapters where draft_content_temp=E'甲🔑  \r\n' and draft_sources is null")" "1" "旧稿文本及缺证"
+  if [[ "$pass" == 1 ]]; then
+    { cat "$material_down"
+      printf "DELETE FROM nm_meta.schema_migrations WHERE version='0032_material_history';\n"
+    } | psql_db "$TEST_DB"
+    psql_db "$TEST_DB" < "$material_down"
+  fi
+done
+psql_db "$TEST_DB" <<'SQL'
+WITH snap AS (
+  INSERT INTO material_snapshots(id,tenant_id,user_id,project_id,kind,material_id,revision,chapter_revision,catalog_revision,original,source_ranges)
+   SELECT gen_random_uuid(),c.tenant_id,t.owner_user_id,c.project_id,'manuscript',c.id,c.draft_revision,c.revision,1,
+    jsonb_build_object('kind','manuscript','id',c.id,'projectId',c.project_id,'revision',c.draft_revision,'chapterRevision',c.revision,
+     'content',c.draft_content_temp,'gitRef',c.git_ref,'versionId',c.current_version_id),
+    jsonb_build_array(jsonb_build_object('start',0,'end',char_length(c.draft_content_temp),'source','unknown'))
+   FROM chapters c JOIN tenants t ON t.id=c.tenant_id WHERE chapter_number=1 AND t.name='迁移样书'
+  RETURNING *
+)
+INSERT INTO material_points(id,tenant_id,user_id,project_id,snapshot_id,operation,trace_id)
+ SELECT gen_random_uuid(),tenant_id,user_id,project_id,id,'manual',gen_random_uuid() FROM snap;
+SQL
+if output="$(psql_db "$TEST_DB" < "$material_down" 2>&1)"; then
+  echo "✗ 0032 回退丢失留稿" >&2
+  exit 1
+fi
+grep -Fq 'cannot remove material history' <<< "$output"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM material_history WHERE operation='manual'")" "1" "保护主动留稿"
+echo "✓ 旧库升级、回退保护及 0020–0032 升级通过"

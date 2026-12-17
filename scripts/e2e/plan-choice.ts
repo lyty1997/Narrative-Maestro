@@ -7,7 +7,12 @@
 import assert from "node:assert/strict";
 import postgres from "postgres";
 import type { Page } from "playwright-core";
-import { createUuidV7, PlanVersionSchema, RuleResourceSchema } from "@narrative-maestro/shared";
+import {
+  createUuidV7,
+  PlanVersionSchema,
+  RuleResourceSchema,
+  MaterialEntrySchema
+} from "@narrative-maestro/shared";
 import { z } from "zod";
 import { type ChapterFixture, type chapterEnvironment, button, capture } from "./chapter-fixture.ts";
 
@@ -84,6 +89,27 @@ export async function checkPlanChoice(
   assert.equal(result.chapter_id, chapter.id);
   assert.equal(result.revision, rule.revision);
   await region.getByText(/已关联目录/u).waitFor();
+  // 两张安排都新增普通留稿。第一张仍须找到稍早的确认，第二张不能凭留稿被关联。
+  for (const selected of [rule, next]) {
+    const versions = "/api/v1/projects/" + p + "/materials/chapter_plan/" + selected.id + "/versions";
+    const kept = await page.request.post(versions, {
+      headers: {
+        "X-CSRF-Token": csrf.data.csrf_token,
+        "Idempotency-Key": "material.version.create:" + createUuidV7()
+      },
+      data: { revision: selected.revision, name: "关联复核" }
+    });
+    assert.equal(kept.status(), 201);
+    const entries = z
+      .object({ data: z.array(MaterialEntrySchema) })
+      .parse(await (await page.request.get(versions)).json()).data;
+    assert.equal(entries[0]?.operation, "manual");
+    assert.equal(
+      entries.find((item) => item.operation === "link")?.id,
+      selected === rule ? result.id : undefined
+    );
+  }
+  console.log("普通留稿不遮住旧确认，不为同号安排新增关联");
   await page.reload();
   await pick(rule.detailed_outline);
   await region.getByText(/已关联目录/u).waitFor();

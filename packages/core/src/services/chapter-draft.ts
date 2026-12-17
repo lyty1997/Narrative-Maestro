@@ -24,6 +24,7 @@ import {
   type ChapterConflictCurrentMapper
 } from "./chapter-conflict.ts";
 import { requireOwningProject, requireVisibleChapter } from "./chapter-service-support.ts";
+import { manuscriptCopy, handWrittenSources } from "./material-snapshot.ts";
 import { computeRequestHash } from "./request-hash.ts";
 
 export interface DraftDiscardResult {
@@ -108,8 +109,24 @@ export function createDraftWriteMethods(deps: DraftWriteDeps): DraftWriteMethods
           const conflict = draftBaseConflict(deps.toChapterConflictCurrent, current);
           if (conflict !== null) throw conflict;
         }
+        if (
+          current.draftContentTemp !== null &&
+          current.draftContentTemp !== command.draftContentTemp &&
+          (command.adoptCurrentBase || command.draftContentTemp === "")
+        ) {
+          await tx.materials.retain({
+            ...ctx,
+            ...manuscriptCopy(current),
+            operation: "before_replace",
+            name: null,
+            traceId: null
+          });
+        }
         try {
-          return await tx.chapters.saveDraft(command);
+          return await tx.chapters.saveDraft({
+            ...command,
+            draftSources: handWrittenSources(current, command.draftContentTemp)
+          });
         } catch (err) {
           if (!(err instanceof DraftRevisionConflictError)) throw err;
           // 上述 FOR UPDATE 的锁一直保留到提交。已全部核对却没更新时不能虚构客户端版本冲突。
@@ -148,6 +165,13 @@ export function createDraftWriteMethods(deps: DraftWriteDeps): DraftWriteMethods
           if (before.draftSessionId === null || before.draftUpdatedAt === null) {
             throw chapterWriteInvariant(`待丢弃草稿缺少来源：${chapterId}`);
           }
+          await tx.materials.retain({
+            ...ctx,
+            ...manuscriptCopy(before),
+            operation: "before_discard",
+            name: null,
+            traceId: requestContext.traceId
+          });
           const after = await tx.chapters.discardDraftIfCurrent(command);
           if (after === null) {
             throw draftConflict(deps, await requireVisibleChapter(tx, chapterId), expectedDraftRevision);

@@ -2667,6 +2667,10 @@ M1 API 相关任务完成时必须满足：
 
 返回 201 和该次历史条目。按 `GET P/materials/chapter_plan/{rule_id}/versions` 查列表，按其下 `/{version_id}` 读原件。条目记录身份、原章、双方版本、当时目录版本、操作、来源、发生时间和可恢复性。确认原件含当时位置和完整安排，原计划后续编辑不改变旧证据。旧建章断言和单次送审或写作的显式选用不产生这项关联，也不能越过已有明确归属。
 
+**手动留稿与操作前原件（#432）。** `kind` 为 `manuscript`（原章 ID）、`outline`（条目 ID）或 `chapter_plan`（安排 ID）。`POST .../versions` 只接受已保存的依据和可选非空 `name`。正文带 `draft_revision`、`chapter_revision`、`git_ref`，按此顺序校验。优先保留已存工作稿，包括空串及当时的原始依据。没有工作稿时须有准确登记的正式版。大纲和安排带 `revision`。无可留原件用 `request.validation_failed`，按对象区分 404 和版本冲突。回执 201，不包含原文。重放只返回原决定并重新核实可见性。
+
+`GET .../versions` 返回时间倒序的独立留稿记录。沿用已有 `link` 记录，只有它能证明关联。新条目以 `snapshot_id` 定位准确原件，区分主动留稿 `manual` 和替换、丢弃前的 `before_replace`、`before_discard`。正文的 `revision` 为当时草稿版本，另含 `chapter_revision`。详情给出 `original` 和按原文码点标记的 `source_ranges`。大纲、安排沿用完整节点和安排资源，文字范围分别对应正文栏与情节栏。正文有稿与无稿分开，正式版按准确版本取文件。来源不明的旧文字保留未知。留稿不批准正文、不派发任务。
+
 ### 10.4 送审、定稿、取消与恢复
 
 | 命令和操作名 | 明确输入 | 生效边界 |

@@ -635,6 +635,7 @@ describe("Chapter 详情与草稿 Hono + PG", () => {
         ...before,
         draftRevision: 3,
         draftContentTemp: null,
+        draftSources: null,
         draftSessionId: null,
         draftBaseChapterRevision: null,
         draftBaseGitRef: null,
@@ -699,6 +700,18 @@ describe("Chapter 详情与草稿 Hono + PG", () => {
       await stale();
       expect(await row()).toEqual(newer);
       expect(await snapshots()).toEqual(frozen);
+      await withTenantTransaction(ctx, async (db) => {
+        const target = { projectId, materialId: chapterId, kind: "manuscript" as const };
+        const page = await db.materials.listHistory(target, { limit: 20 });
+        const kept = page.items.filter((item) => item.operation === "before_discard");
+        expect(kept).toHaveLength(1);
+        const snap = kept[0]?.snapshotId;
+        if (!snap) throw new Error("缺少准确丢弃前副本");
+        expect(await db.materials.readSnapshot(target, snap)).toMatchObject({
+          original: { content, draftSessionId: session, revision: 2 },
+          sourceRanges: before.draftSources
+        });
+      });
       const events = await withTenantTransaction(ctx, (db) =>
         db.eventStore.list({ entityRef: { kind: "chapter", id: chapterId }, limit: 10 })
       );

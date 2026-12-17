@@ -14,6 +14,7 @@ import {
   createIdempotentUnitOfWork,
   createPgTransactions,
   createRuleService,
+  createOutlineService,
   createMaterialService,
   loadDbPoolConfigFromEnv,
   type TenantContext,
@@ -30,7 +31,11 @@ import {
   draftDiscardToResponse,
   toChapterConflictCurrent
 } from "../../apps/api/src/lib/wire/chapter-mapper.ts";
-import { planSummary } from "../../apps/api/src/lib/wire/material-mapper.ts";
+import {
+  outlineRecordToResource,
+  outlineDeleteToResponse
+} from "../../apps/api/src/lib/wire/outline-mapper.ts";
+import { planSummary, entryToResource } from "../../apps/api/src/lib/wire/material-mapper.ts";
 import { ruleRecordToResource } from "../../apps/api/src/lib/wire/rule-mapper.ts";
 
 export interface AuthorBook extends TenantContext {
@@ -90,14 +95,30 @@ export async function openAuthorFixture(): Promise<AuthorFixture> {
     const config = loadAppConfig({ NODE_ENV: "test" });
     // 只接本夹具实际请求的业务路由，模型与外部存储写端口不可达。
     const ruleService = createRuleService({ ...tx, ...uow, toRuleSnapshot: ruleRecordToResource });
+    const outlineService = createOutlineService({
+      ...tx,
+      ...uow,
+      toOutlineSnapshot: outlineRecordToResource,
+      toOutlineDeleteSnapshot: outlineDeleteToResponse
+    });
     const materialService = createMaterialService({
       ...tx,
       ...uow,
       toChapterConflictCurrent,
       toRuleConflictCurrent: ruleRecordToResource,
+      chapterService,
+      toMaterialSnapshot: entryToResource,
+      toOutlineConflictCurrent: outlineRecordToResource,
       toPlanSnapshot: planSummary
     });
-    const app = createApp({ config, authService, chapterService, ruleService, materialService } as AppDeps);
+    const app = createApp({
+      config,
+      authService,
+      chapterService,
+      ruleService,
+      outlineService,
+      materialService
+    } as AppDeps);
     const sql = client.system;
     return {
       sql,

@@ -22,6 +22,7 @@ export * from "./repositories/auto-review-scan-repository.ts";
 export * from "./domain/commands.ts";
 export * from "./repositories/project-repository.ts";
 export * from "./repositories/volume-repository.ts";
+export * from "./repositories/material-history.ts";
 export * from "./repositories/rule-repository.ts";
 export * from "./repositories/outline-repository.ts";
 export * from "./repositories/chapter-repository.ts";

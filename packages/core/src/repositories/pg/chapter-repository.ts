@@ -57,6 +57,7 @@ function currentDraft() {
 function clearedDraftColumns() {
   return {
     draftContentTemp: null,
+    draftSources: null,
     draftSessionId: null,
     draftUpdatedAt: null,
     draftBaseChapterRevision: null,
@@ -208,6 +209,7 @@ export class PgChapterRepository implements ChapterRepository {
       .update(chapters)
       .set({
         draftContentTemp: input.draftContentTemp,
+        draftSources: input.draftSources ?? null,
         draftRevision: sql`${chapters.draftRevision} + 1`,
         draftSessionId: input.draftSessionId,
         draftUpdatedAt: now,

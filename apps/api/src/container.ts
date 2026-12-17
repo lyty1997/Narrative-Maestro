@@ -107,7 +107,7 @@ import { outlineDeleteToResponse, outlineRecordToResource } from "./lib/wire/out
 import { projectRecordToResource } from "./lib/wire/project-mapper.ts";
 import { grantResource, catalogResource, turnReceipt, contributionReceipt } from "./lib/wire/cli-mapper.ts";
 import { reviewReportRecordToSummary } from "./lib/wire/reviewer-mapper.ts";
-import { planSummary } from "./lib/wire/material-mapper.ts";
+import { planSummary, entryToResource } from "./lib/wire/material-mapper.ts";
 import { ruleRecordToResource } from "./lib/wire/rule-mapper.ts";
 import {
   writerTerminalOutcomeToSnapshot,
@@ -558,6 +558,9 @@ export async function buildContainer(
       withIdempotentUnitOfWork,
       toRuleConflictCurrent: ruleRecordToResource,
       toChapterConflictCurrent,
+      chapterService,
+      toMaterialSnapshot: entryToResource,
+      toOutlineConflictCurrent: outlineRecordToResource,
       toPlanSnapshot: planSummary
     });
     const ruleService = createRuleService({

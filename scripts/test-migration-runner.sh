@@ -196,6 +196,7 @@ for down in \
   packages/core/migrations/0013_rule_json_replay_boundary.down.sql \
   packages/core/migrations/0014_review_report_basis.down.sql \
   packages/core/migrations/0018_auto_review_workset.down.sql \
+  packages/core/migrations/0032_material_history.down.sql \
   packages/core/migrations/0031_chapter_decisions.down.sql \
   packages/core/migrations/0030_plan_links.down.sql \
   packages/core/migrations/0029_chapter_catalog.down.sql \
