@@ -84,9 +84,13 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
   app.use("/api/auth/*", dynamicJsonBodyLimit);
   app.route("/api/auth", createAuthLifecycleRoutes(deps));
 
-  // 草稿读取和三种可返回私稿冲突的写入统一禁止缓存。注册在认证之前以覆盖提前拒绝和 onError 响应。
-  for (const suffix of ["draft", "draft/discard", "publish"]) {
-    app.use(`/api/v1/chapters/:chapterId/${suffix}`, async (c, next) => {
+  // 在认证前登记，同时覆盖未登录、冲突和成功响应，防止同一浏览器换号后复用正文或目录。
+  for (const path of [
+    "/api/v1/projects/:projectId/catalog",
+    "/api/v1/chapters/:chapterId",
+    "/api/v1/chapters/:chapterId/*"
+  ]) {
+    app.use(path, async (c, next) => {
       await next();
       c.res.headers.set("Cache-Control", "no-store");
     });

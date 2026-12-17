@@ -408,7 +408,8 @@ export function createChapterOp(
     },
     async (tx) => {
       // 校验父项目属当前 tenant（RLS + service 双保险）：不存在 / 软删 / 跨租户 RLS 返 null → project.not_found。
-      const project = await tx.projects.findProjectById(command.projectId);
+      // 先锁作品再分配内部定位，避免并发建章持有外键锁后反向升级目录锁。
+      const project = await tx.projects.lockActiveProjectById(command.projectId, "update");
       if (project?.deletedAt !== null) {
         throw new DomainError("project.not_found", { params: { project_id: command.projectId } });
       }

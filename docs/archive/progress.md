@@ -7426,3 +7426,11 @@ Web 生产构建通过。Chrome 145 使用受控接口在 1440px 和 390px 各�
 - 复审。独立串读 `test-db-runner.ts`、`cli-terminal.ts`、`maestro.ts`、服务与 PostgreSQL 的 `cli-director.ts`、`cli-history.ts` 和网页 `director-destination.tsx`。只有明选且两端为终端才透传输入。实查两个运行中的前台，环境仅有 `NODE_ENV=test`，无文件写、工作线程和派生进程授权，目标为本机回环。原登录、材料与主会话版本分别复核，获准问答按回复关系筛选。另跑 `bash scripts/runtime-dev-check.sh` 的 `cli-catalog`、`cli-pair`、`cli-history`、`cli-results`，两种宽度均通过，抽查截图。响应丢失后原号核对只留一个问题，站内模拟先推进时旧答报 409，网页保留旧题供主动重提。
 - Node 22.22.0、Chrome 145。另在候选输入中按 Ctrl+C，按预期退出 1，未判通过。共回查 15 轮，包括失败对照和中断，临时数据库、专属角色、目录、进程组均无残留，Gitea 组织均返回 404。`pnpm verify` 4,256 项通过，跳过真实模型 1 项。`pnpm test:integration` 318 项、`pnpm build`、`pnpm test:valkey` 19 项、`pnpm test:migrations` 通过。`pnpm test:db` 668 项通过，两个子进程入口及共享库连接上限专项按条件跳过。`pnpm test:runtime` 和 `pnpm test:e2e:m1` 通过，后者使用另库模拟模型。
 - 交接给 #348。#408 只证明隔离样书路径。#17、#369 的真实调用另需明确材料与预算。网页采纳、来源区间和撤销由 #409 等 #381 后独立验收。
+
+### 2026-12-17 | #371 → #424 原章身份与历史文件定位
+
+- 基线 `dev a6baa55`，归档前补丁 SHA-256 前 14 位 `90d5cbe94a78b1`。原 `GET P/catalog` 返回 404，直接将内部章号 1 改成 10 也成功。0029 保留含软删的全量唯一索引并拒绝改号（23514），持久化 `file_path` 后，章节读写、历史、Writer、Reviewer 和 CLI 都从原章取路径。目录只按作者、作品、卷和位置读取，§7 响应保持原形。
+- 一审查历史和归属。原有单列外键允许把甲书原章写入乙书版本。真实插入先成功，增加租户、作品和原章的复合外键后报 23503，错误记录为零。用 `tests/db-integration/chapter-catalog.test.ts` 验登录、跨作者、双卷第 1 章、历史稿和新稿，软删后重复内部号 409，两个窗口同号分别 201、409。全量另检出两张临时草稿测试表未复制生成列和建章触发器，改为复制生成表达式并显式设置目录位置，原断言与目录共 12 项通过。
+- 二审查组合顺序。只调整卷顺序时，新顺序配上了旧版本 5/4。增加卷次序与删除触发器后同例返回 6/5，单改编号仍只从 4/4 到 5/4。对照原链接逐字回读，原章内容版本仍为 1。旧第 7 章和 10001 章迁移往返分别定位 `ch007.md` 和 `ch10001.md`，有目录变更时拒绝降级。复核全链路未发现其他待处理缺陷。
+- 验证使用 Node 22、隔离 PostgreSQL 和本机 Gitea。`pnpm test:db chapter-catalog chapter-publish-e2e schema-guards` 50 项通过。跨卷场景使用固定目录记录和按路径、提交号提供的测试原文，真实发布套件验证实际文件服务。`pnpm test:migrations`、`pnpm verify`（4256 通过，1 条件跳过）、`pnpm test:db`（672 通过，3 条件跳过）和差异检查通过。未调用真实模型。
+- 交接 #427 按原章 ID 关联独立计划，显示号不能作外键。实际目录写入归 #372，旧接口遇内部号冲突仍返回 `chapter.number_conflict`。交接节点使用语义摘要，未手动压缩上下文。

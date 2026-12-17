@@ -145,6 +145,7 @@ export class PgChapterRepository implements ChapterRepository {
           projectId: input.projectId,
           volumeId: input.volumeId,
           chapterNumber: input.chapterNumber,
+          catalogPosition: input.chapterNumber,
           title: input.title
         })
         .returning();

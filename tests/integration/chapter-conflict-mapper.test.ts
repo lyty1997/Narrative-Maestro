@@ -27,6 +27,7 @@ const chapter: ChapterRecord = {
   projectId: PROJECT_ID,
   volumeId: VOLUME_ID,
   chapterNumber: 7,
+  filePath: "chapters/v01/ch007.md",
   title: "潮汐之后",
   status: "DRAFTING",
   draftSubstate: "paused",

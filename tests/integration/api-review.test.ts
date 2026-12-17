@@ -120,6 +120,7 @@ const DECIDED_CHAPTER: ChapterRecord = {
   projectId: IDS.project,
   volumeId: IDS.volume,
   chapterNumber: 1,
+  filePath: "chapters/v01/ch001.md",
   title: "旧宅钟声",
   status: "APPROVED",
   draftSubstate: null,

@@ -2659,6 +2659,8 @@ M1 API 相关任务完成时必须满足：
 | 同一材料下 `POST .../confirmations` · `material.confirm` | 确认大纲或安排的准确版本、关联与作者选定的变更，未建章计划使用独立身份 | 保存该次原文、上游版本与待整理范围。不能以确认安排批准正文，普通暂存不触发分析 |
 | `POST C/draft/adoptions` · `chapter.draft.adopt` | 候选、章节和草稿版本、文件引用、动作、源和目标范围。按 Unicode 码点左闭右开，整章替换先对比 | 原依据仍匹配才把采纳、来源与新工作稿一起写入。冲突沿用精确版本码，其他过期选区返回 `409 director.proposal_stale`。不能按相同句子猜位置或重复应用 |
 
+**读取目录（#424）。** `GET P/catalog` 返回同一快照的 `catalog_revision`、`story_order_revision`、`numbering`（全书连续 `continuous` 或卷内重排 `per_volume`）和有序 `chapters`。每项含 `chapter_id`、`title`、`volume_id`、`display_number`、`effective_order`、`in_main_order`、`in_story`。显示号和有效顺序从 1 起算，两项归类独立。空作品返回空数组。仅改变编号策略不会推进剧情顺序版本。§7.5 的 `chapter_number` 继续表示不可复用的内部章号。
+
 ### 10.4 送审、定稿、取消与恢复
 
 | 命令和操作名 | 明确输入 | 生效边界 |

@@ -15,6 +15,7 @@ export function createUnexpectedChapterService(): ChapterService {
     discardDraft: unexpected,
     getDraft: unexpected,
     getChapter: unexpected,
+    getCatalog: unexpected,
     getChapterDetail: unexpected,
     getChapterWithContent: unexpected,
     listChapters: unexpected,

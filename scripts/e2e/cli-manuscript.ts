@@ -16,7 +16,6 @@ import {
 import type { APIRequestContext } from "playwright-core";
 import postgres from "postgres";
 import { z } from "zod";
-import { buildChapterFilePath } from "../../packages/core/src/services/chapter-service-support.ts";
 import { parseTestDatabaseUrl, verifyTestAdmin } from "../lib/test-database-target.ts";
 import { env } from "./cli-browser.ts";
 import { author } from "./cli-author.ts";
@@ -72,7 +71,7 @@ async function prepare(
   assert.equal(chapter.project_id, id);
   const git = createGiteaClient(env.git),
     gitRepoPath = "repos/" + id,
-    filePath = buildChapterFilePath(1);
+    filePath = "chapters/v01/ch001.md";
   const { sha } = await git.commitFile({
     gitRepoPath,
     filePath,

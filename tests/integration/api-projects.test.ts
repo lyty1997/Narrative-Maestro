@@ -111,6 +111,7 @@ const fakeChapter: ChapterRecord = {
   projectId: PROJECT_ID,
   volumeId: VOLUME_ID,
   chapterNumber: 1,
+  filePath: "chapters/v01/ch001.md",
   title: "第一章",
   status: "BACKLOG",
   draftSubstate: null,

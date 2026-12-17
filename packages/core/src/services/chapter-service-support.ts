@@ -44,15 +44,6 @@ export interface VersionEffect extends CommitMeasure {
   reviewBasis: FrozenReviewBasisV1 | null;
 }
 
-// D8 / data-model §3：章节文件路径 chapters/v{vol:02d}/ch{num:03d}.md。当前 M1 只创建且只对外可达项目的
-// 真实默认 1 号卷，故卷段固定 v01；以后开放 Volume 创建 / 拆卷 API 时，本函数须接收 service 从 VolumeRepository
-// 解析出的 volume_number，不能拿 UUID 猜卷号。
-// 按 chapter_number 拼路径是安全的：该号全局唯一且**永不复用**（chapters_tenant_project_number_idx 全量唯一索引、
-// 含软删行，code review #2）——软删后同号不可再建，故路径不会与旧章节的历史正文串台。
-export function buildChapterFilePath(chapterNumber: number): string {
-  return `chapters/v01/ch${String(chapterNumber).padStart(3, "0")}.md`;
-}
-
 // git-governance §2：author = 用户显示名 + 内部邮箱 <user_id@nm.local>。显示名缺省（未注入 / null / 空）回退 userId，保证非空。
 export function buildCommitAuthor(ctx: TenantContext): CommitAuthor {
   const name =

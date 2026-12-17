@@ -9,7 +9,6 @@ import type { ChapterRecord } from "../domain/records.ts";
 import { DomainError } from "../errors.ts";
 import { chapterRevisionConflict } from "./chapter-conflict.ts";
 import type { ChapterConflictCurrentMapper } from "./chapter-conflict.ts";
-import { buildChapterFilePath } from "./chapter-service-support.ts";
 import {
   ContextSourceContractError,
   type ReviewerChapterSource,
@@ -104,6 +103,7 @@ export function createReviewerContextSource(
         readonly projectId: string;
         readonly volumeId: string;
         readonly chapterNumber: number;
+        readonly filePath: string;
         readonly title: string;
         readonly gitRef: string | null;
       }): Promise<ReviewerChapterSource> => {
@@ -117,7 +117,7 @@ export function createReviewerContextSource(
         try {
           file = await deps.gitContentStore.getFile(
             snapshot.project.gitRepoPath,
-            buildChapterFilePath(chapter.chapterNumber),
+            chapter.filePath,
             gitRef,
             options?.executionSignal === undefined ? undefined : { executionSignal: options.executionSignal }
           );

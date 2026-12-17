@@ -194,7 +194,8 @@ afterAll(async () => {
 });
 
 async function seedReviewer(
-  streamCase: "canonical" | "uppercase" | "uppercase_ids" = "canonical"
+  streamCase: "canonical" | "uppercase" | "uppercase_ids" = "canonical",
+  chapterNumber = 1
 ): Promise<ReviewerSeed> {
   const userId = createUuidV7();
   const tenantId = createUuidV7();
@@ -245,7 +246,7 @@ async function seedReviewer(
       tenantId,
       projectId,
       volumeId,
-      chapterNumber: 1,
+      chapterNumber,
       title: "旧宅钟声"
     });
     const basis = {
@@ -325,7 +326,7 @@ async function seedReviewer(
 }
 
 async function seedReviewerWithRecentChapters(): Promise<ReviewerRecentSeed> {
-  const seed = await seedReviewer();
+  const seed = await seedReviewer("canonical", 5);
   const recentChapters: readonly RecentChapterFixture[] = [
     {
       id: createUuidV7(),
@@ -352,11 +353,6 @@ async function seedReviewerWithRecentChapters(): Promise<ReviewerRecentSeed> {
   const otherProjectVolumeId = createUuidV7();
   const otherProjectChapterId = createUuidV7();
 
-  await client.system`
-    update chapters
-    set chapter_number = 5
-    where id = ${seed.chapterId}
-  `;
   await withTenantTransaction(seed.ctx, async (db) => {
     for (const recent of recentChapters) {
       await db.chapters.insertChapter({

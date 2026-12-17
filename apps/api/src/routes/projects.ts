@@ -32,6 +32,7 @@ import type {
 } from "@narrative-maestro/core";
 import {
   ChapterCreateRequestSchema,
+  ChapterCatalogSchema,
   ChapterListFiltersSchema,
   OutlineCreateRequestSchema,
   ProjectCreateRequestSchema,
@@ -71,6 +72,28 @@ export interface BusinessRouteDeps {
 
 export function createProjectRoutes(deps: Readonly<BusinessRouteDeps>): Hono<AppEnv> {
   const routes = new Hono<AppEnv>();
+
+  routes.get("/:projectId/catalog", async (c) => {
+    const projectId = requireUuidParam(c, "projectId", "project.not_found", "project_id");
+    const catalog = await deps.chapterService.getCatalog(c.get("tenantContext"), projectId);
+    return ok(
+      c,
+      ChapterCatalogSchema.parse({
+        catalog_revision: catalog.revision,
+        story_order_revision: catalog.storyOrderRevision,
+        numbering: catalog.numbering,
+        chapters: catalog.chapters.map((chapter) => ({
+          chapter_id: chapter.id,
+          volume_id: chapter.volumeId,
+          title: chapter.title,
+          display_number: chapter.displayNumber,
+          effective_order: chapter.effectiveOrder,
+          in_main_order: chapter.inMainOrder,
+          in_story: chapter.inStory
+        }))
+      })
+    );
+  });
 
   // GET /api/v1/projects/{projectId}/outline：完整活动树；损坏时不返回部分成功。
   routes.get("/:projectId/outline", async (c) => {

@@ -142,6 +142,8 @@ export interface ChapterRecord {
   projectId: ProjectId;
   volumeId: VolumeId; // chapters.volume_id；真实卷 UUID，NOT NULL + 同 tenant/project 复合 FK
   chapterNumber: number;
+  /** 持久化的仓库相对路径，与可变的目录和显示号无关。 */
+  readonly filePath: string;
   title: string;
   status: ChapterStatus;
   draftSubstate: DraftSubstate; // null | 'streaming' | 'paused' | 'done'

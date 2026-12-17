@@ -14,6 +14,7 @@ import type { DbTransaction, SystemDb, TenantDb } from "../../db/transaction.ts"
 import { PgAuthRepository } from "./auth-repository.ts";
 import { PgAutoReviewScanRepository } from "./auto-review-scan-repository.ts";
 import { PgAutoReviewProjectionRepository } from "./auto-review-projection-repository.ts";
+import { PgCatalogRepository } from "./catalog-repository.ts";
 import { PgChapterRepository } from "./chapter-repository.ts";
 import { PgCliIdentityReader, PgCliRepository } from "./cli-repository.ts";
 import { PgChapterVersionRepository } from "./chapter-version-repository.ts";
@@ -38,6 +39,7 @@ export function buildTenantDb(tx: DbTransaction): TenantDb {
     rules: new PgRuleRepository(tx),
     outlines: new PgOutlineRepository(tx),
     chapters: new PgChapterRepository(tx),
+    catalog: new PgCatalogRepository(tx),
     chapterVersions: new PgChapterVersionRepository(tx),
     reviewReports: new PgReviewReportRepository(tx),
     usage: new PgUsageRepository(tx),

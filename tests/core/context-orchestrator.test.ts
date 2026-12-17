@@ -110,6 +110,7 @@ function fullSources(tenantId: string = IDS.tenant): WriterContextSources {
       projectId: IDS.project,
       volumeId: IDS.volume,
       chapterNumber: 3,
+      filePath: "chapters/v01/ch003.md",
       title: "被抹去的记录",
       status: "DRAFTING",
       draftSubstate: null,

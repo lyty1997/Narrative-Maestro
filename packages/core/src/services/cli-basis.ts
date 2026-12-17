@@ -15,7 +15,7 @@ import type { TenantDb } from "../db/transaction.ts";
 import type { ChapterRecord, RuleRecord } from "../domain/records.ts";
 import { DomainError } from "../errors.ts";
 import type { CliGrantInput, CliGrantRecord, CliTarget } from "../repositories/cli-repository.ts";
-import { buildChapterFilePath, callGitea } from "./chapter-service-support.ts";
+import { callGitea } from "./chapter-service-support.ts";
 import type { GitContentStore } from "./git-content-store.ts";
 
 function changed(): never {
@@ -24,7 +24,7 @@ function changed(): never {
 
 type Source =
   | Exclude<CliOriginal, { kind: "chapter" }>
-  | (CliMaterial & { kind: "chapter"; gitRef: string; chapterNumber: number });
+  | (CliMaterial & { kind: "chapter"; gitRef: string; filePath: string });
 interface CliBasis {
   readonly target: CliTarget | null;
   readonly sources: readonly Source[];
@@ -82,7 +82,7 @@ export async function lockCliBasis(tx: TenantDb, input: CliGrantInput): Promise<
       sources.set(m, { ...m, kind: "draft", text: chapter.draftContentTemp });
     } else {
       if (chapter.revision !== m.revision || chapter.gitRef === null) changed();
-      sources.set(m, { ...m, kind: "chapter", chapterNumber: chapter.chapterNumber, gitRef: chapter.gitRef });
+      sources.set(m, { ...m, kind: "chapter", filePath: chapter.filePath, gitRef: chapter.gitRef });
     }
   }
   const ordered = input.materials.map((m) => sources.get(m) ?? changed());
@@ -135,11 +135,11 @@ export async function readCliOriginals(
   for (const source of sources) {
     let original: CliOriginal;
     if (source.kind === "chapter") {
-      const { chapterNumber, gitRef, ...identity } = source;
+      const { filePath, gitRef, ...identity } = source;
       // 先重新验权，再处理文件内容或失败。撤回后连文件是否存在也不能披露。
       files--;
       const file = await callGitea("cli context getFile", () =>
-        store.getFile(repo, buildChapterFilePath(chapterNumber), gitRef)
+        store.getFile(repo, filePath, gitRef)
       ).finally(() => recheck(files === 0));
       if (!file) throw new DomainError("cli.resource_not_found");
       if (file.lastCommitSha !== gitRef) changed();

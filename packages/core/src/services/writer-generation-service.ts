@@ -44,7 +44,7 @@ import type {
 import { ConflictDomainError, DomainError, IdempotencyFailureSnapshotError } from "../errors.ts";
 import type { ChapterConflictCurrentMapper } from "./chapter-conflict.ts";
 import { makeChapterConflictError, chapterRevisionConflict } from "./chapter-conflict.ts";
-import { buildChapterFilePath, buildCommitAuthor } from "./chapter-service-support.ts";
+import { buildCommitAuthor } from "./chapter-service-support.ts";
 import type {
   ChapterStreamLease,
   ChapterStreamLeaseService,
@@ -377,6 +377,7 @@ interface PreparedWriterState {
   readonly projectId: ProjectId;
   readonly gitRepoPath: string;
   readonly chapterNumber: number;
+  readonly filePath: string;
   readonly expectedBaseGitRef: string | null;
   readonly streamingRevision: number;
   readonly reviewBasis: FrozenReviewBasisV1;
@@ -965,7 +966,7 @@ export function createWriterGenerationService(
     try {
       return await deps.gitContentStore.getFile(
         resources.project.gitRepoPath,
-        buildChapterFilePath(resources.chapter.chapterNumber),
+        resources.chapter.filePath,
         WRITER_BRANCH,
         { executionSignal }
       );
@@ -1073,7 +1074,7 @@ export function createWriterGenerationService(
     try {
       commits = await deps.gitHistoryReader.listCommits(
         resources.project.gitRepoPath,
-        buildChapterFilePath(resources.chapter.chapterNumber),
+        resources.chapter.filePath,
         { ref: currentFile.lastCommitSha, limit: 1 },
         { executionSignal }
       );
@@ -1397,6 +1398,7 @@ export function createWriterGenerationService(
           projectId: current.projectId,
           gitRepoPath: resources.project.gitRepoPath,
           chapterNumber: current.chapterNumber,
+          filePath: current.filePath,
           expectedBaseGitRef: baseGitRef,
           streamingRevision: current.revision,
           reviewBasis
@@ -2384,7 +2386,7 @@ export function createWriterGenerationService(
                   commit = await deps.gitContentStore.commitFile(
                     {
                       gitRepoPath: prepared.gitRepoPath,
-                      filePath: buildChapterFilePath(prepared.chapterNumber),
+                      filePath: prepared.filePath,
                       content: gatewayResult.content,
                       contentHash,
                       message: buildWriterCommitMessage(

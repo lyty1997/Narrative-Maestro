@@ -196,6 +196,7 @@ for down in \
   packages/core/migrations/0013_rule_json_replay_boundary.down.sql \
   packages/core/migrations/0014_review_report_basis.down.sql \
   packages/core/migrations/0018_auto_review_workset.down.sql \
+  packages/core/migrations/0029_chapter_catalog.down.sql \
   packages/core/migrations/0028_cli_history.down.sql \
   packages/core/migrations/0027_cli_director.down.sql \
   packages/core/migrations/0026_cli_catalog.down.sql \
@@ -618,6 +619,33 @@ if output="$(psql_db "$BROKEN_DB" < "$history_migration.down.sql" 2>&1)"; then
   exit 1
 fi
 assert_contains "$output" "cannot remove persisted CLI history" "历史授权不可丢失"
+
+echo "▶ #424 旧章含已删行与长章号，往返保留旧路径，目录改变后禁止无损假象"
+catalog_paths=packages/core/migrations/0029_chapter_catalog
+psql_db "$BROKEN_DB" <<'SQL'
+CREATE TABLE volumes(id uuid,tenant_id uuid,project_id uuid,volume_number integer,deleted_at timestamptz);
+CREATE TABLE chapter_versions(tenant_id uuid,project_id uuid,chapter_id uuid);
+ALTER TABLE chapters ADD COLUMN chapter_number integer, ADD COLUMN volume_id uuid, ADD COLUMN deleted_at timestamptz;
+INSERT INTO chapters(tenant_id,project_id,id,chapter_number,volume_id,deleted_at)
+SELECT tenant_id,id,gen_random_uuid(),n,gen_random_uuid(),CASE WHEN n=7 THEN now() END
+FROM projects CROSS JOIN (VALUES(7),(10001)) numbers(n);
+SQL
+for pass in 1 2; do
+  psql_db "$BROKEN_DB" < "$catalog_paths.sql"
+  assert_equals "$(psql_db "$BROKEN_DB" -tAX <<< "SELECT string_agg(catalog_position||':'||file_path,',' ORDER BY chapter_number) FROM chapters")" "7:chapters/v01/ch007.md,10001:chapters/v01/ch10001.md" "旧文件定位 $pass"
+  if [[ $pass == 1 ]]; then
+    psql_db "$BROKEN_DB" < "$catalog_paths.down.sql"
+    psql_db "$BROKEN_DB" < "$catalog_paths.down.sql"
+    assert_equals "$(psql_db "$BROKEN_DB" -tAX <<< 'SELECT count(*) FROM chapters WHERE deleted_at IS NOT NULL')" "1" "旧章回退保留软删除"
+  fi
+done
+psql_db "$BROKEN_DB" <<< "UPDATE chapters SET catalog_position=1 WHERE chapter_number=10001"
+if output="$(psql_db "$BROKEN_DB" < "$catalog_paths.down.sql" 2>&1)"; then
+  echo "✗ 0029 误删变更后的目录" >&2
+  exit 1
+fi
+assert_contains "$output" "cannot remove changed chapter catalog" "防止丢失新目录"
+assert_equals "$(psql_db "$BROKEN_DB" -tAX <<< "SELECT file_path FROM chapters WHERE catalog_position=1")" "chapters/v01/ch10001.md" "降级拒绝后保留原章"
 
 echo "▶ 用真实 PostgreSQL 畸形账本验证查询失败必须阻断"
 psql_db "$BROKEN_DB" <<'SQL'

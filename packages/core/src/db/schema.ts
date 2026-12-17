@@ -161,6 +161,12 @@ export const projects = pgTable("projects", {
     .default(30000000),
   currency: currencyCodeEnum("currency").notNull().default("CNY"),
   gitRepoPath: text("git_repo_path").notNull(),
+  catalogRevision: integer("catalog_revision").notNull().default(1),
+  storyOrderRevision: integer("story_order_revision").notNull().default(1),
+  chapterNumbering: text("chapter_numbering")
+    .$type<"continuous" | "per_volume">()
+    .notNull()
+    .default("continuous"),
   deletedAt: timestamp("deleted_at", { withTimezone: true }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
@@ -282,6 +288,15 @@ export const chapters = pgTable(
       .notNull()
       .references(() => volumes.id, { onDelete: "restrict" }),
     chapterNumber: integer("chapter_number").notNull(),
+    filePath: text("file_path")
+      .generatedAlwaysAs(
+        sql`'chapters/v01/ch' || repeat('0', greatest(0, 3-length(chapter_number::text))) || chapter_number::text || '.md'`
+      )
+      .notNull(),
+    catalogPosition: integer("catalog_position").notNull(),
+    importedNumber: text("imported_number"),
+    inMainOrder: boolean("in_main_order").notNull().default(true),
+    inStory: boolean("in_story").notNull().default(true),
     title: text("title").notNull(),
     status: chapterStatusEnum("status").notNull().default("BACKLOG"),
     draftSubstate: draftSubstateEnum("draft_substate"),

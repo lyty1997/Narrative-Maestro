@@ -175,6 +175,25 @@ export const ChapterSummarySchema = ChapterResourceFieldsSchema.omit({
 }).superRefine(validateDraftState);
 export type ChapterSummary = z.infer<typeof ChapterSummarySchema>;
 
+// §10.3 整份目录与同一目录版本一起读取。显示号可跨卷重复，不能作为请求目标。
+export const ChapterCatalogSchema = z.strictObject({
+  catalog_revision: RevisionSchema,
+  story_order_revision: RevisionSchema,
+  numbering: z.enum(["continuous", "per_volume"]),
+  chapters: z.array(
+    z.strictObject({
+      chapter_id: UuidSchema,
+      title: PostgresTextSchema,
+      volume_id: UuidSchema,
+      display_number: RevisionSchema,
+      effective_order: RevisionSchema,
+      in_main_order: z.boolean(),
+      in_story: z.boolean()
+    })
+  )
+});
+export type ChapterCatalogResource = z.infer<typeof ChapterCatalogSchema>;
+
 export const ChapterCreateRequestSchema = z
   .object({
     chapter_number: z.number().int().min(1).max(100_000),

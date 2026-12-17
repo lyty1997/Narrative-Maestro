@@ -26,6 +26,7 @@ import type {
   WithTenantTransaction
 } from "../db/transaction.ts";
 import type { CreateChapterReviewDecisionCommand } from "../domain/commands.ts";
+import type { ChapterCatalog } from "../repositories/catalog-repository.ts";
 import type { ChapterRecord, RuleRecord } from "../domain/records.ts";
 import type { ReviewReportRecord } from "../domain/review-report.ts";
 import { DomainError } from "../errors.ts";
@@ -40,7 +41,6 @@ import {
   type ChapterConflictErrorCode
 } from "./chapter-conflict.ts";
 import {
-  buildChapterFilePath,
   callGitea,
   type ChapterPublishResult,
   requireOwningProject,
@@ -93,6 +93,7 @@ export type ChapterDraft = Readonly<
 // 继承 ChapterWriteMethods / ChapterVersionReadMethods 而非重抄签名 → 子模块工厂返回类型与本契约同源、不漂移。
 export interface ChapterService extends ChapterWriteMethods, ChapterVersionReadMethods, DraftWriteMethods {
   // 读：不存在 / 软删 / 跨租户 → chapter.not_found；列章节先校验 project 属租户（跨租户 404 而非空列表）。
+  getCatalog(ctx: TenantContext, projectId: ProjectId): Promise<ChapterCatalog>;
   getChapter(ctx: TenantContext, chapterId: ChapterId): Promise<ChapterRecord>;
   getDraft(ctx: TenantContext, chapterId: ChapterId): Promise<ChapterDraft>;
   // API 详情读取：在同一 tenant transaction 返回章节与最近未删除审核报告。
@@ -197,6 +198,13 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
       checkDraftReplay(ctx, command.chapterId, drafts.discardDraft(ctx, requestContext, command, opts)),
 
     getChapter,
+    getCatalog(ctx, projectId) {
+      return deps.withTenantTransaction(ctx, async (tx) => {
+        const catalog = await tx.catalog.read(projectId);
+        if (!catalog) throw new DomainError("project.not_found", { params: { project_id: projectId } });
+        return catalog;
+      });
+    },
     async getDraft(ctx, chapterId) {
       // 工作流可能在保存后继续前进。恢复仅读章节同一行的 L2 快照，不依赖可编辑状态、Git 或审核进度。
       const {
@@ -245,7 +253,7 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
           latestReview,
           ...(autoReview === undefined ? {} : { autoReview }),
           gitRepoPath: project.gitRepoPath,
-          filePath: buildChapterFilePath(chapter.chapterNumber),
+          filePath: chapter.filePath,
           gitRef: chapter.gitRef
         };
       });

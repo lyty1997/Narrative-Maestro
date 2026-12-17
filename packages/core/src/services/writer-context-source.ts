@@ -7,7 +7,6 @@
 import type { WithTenantTransaction } from "../db/transaction.ts";
 import { DomainError } from "../errors.ts";
 import type { ContextSourcePort, WriterRecentChapterSource } from "./context-orchestrator.ts";
-import { buildChapterFilePath } from "./chapter-service-support.ts";
 import type { GitContentStore } from "./git-content-store.ts";
 
 const RECENT_CHAPTER_LIMIT = 3;
@@ -69,7 +68,7 @@ export function createWriterContextSource(deps: Readonly<WriterContextSourceDeps
         try {
           file = await deps.gitContentStore.getFile(
             snapshot.project.gitRepoPath,
-            buildChapterFilePath(recent.chapterNumber),
+            recent.filePath,
             gitRef,
             options?.executionSignal === undefined ? undefined : { executionSignal: options.executionSignal }
           );

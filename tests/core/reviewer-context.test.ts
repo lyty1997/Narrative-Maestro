@@ -72,6 +72,7 @@ const CHAPTER: ChapterRecord = {
   projectId: IDS.project,
   volumeId: IDS.volume,
   chapterNumber: 3,
+  filePath: "chapters/v01/ch003.md",
   title: "第三章",
   status: "REVIEWING",
   draftSubstate: null,
