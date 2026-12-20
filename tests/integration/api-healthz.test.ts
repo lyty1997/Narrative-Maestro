@@ -55,6 +55,7 @@ test("GET /healthz returns the API health contract", async () => {
     ruleService: stubRuleService,
     outlineService: createUnexpectedOutlineService(),
     directorService: {
+      getWriting: reject,
       listMessages: reject,
       createMessage: reject,
       advanceStage: reject,

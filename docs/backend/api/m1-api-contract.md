@@ -2615,6 +2615,7 @@ M1 API 相关任务完成时必须满足：
    `404 director.writing_not_found`。使用 `Cache-Control: no-store`。响应含 `writing_id, chapter_id, action, status, basis`，
    `basis` 给出实际使用的材料及其版本。状态为 `queued / running / outcome_unknown / ready / failed / superseded`。
    `ready` 或下述仅供对照的合格结果可读 `text` 及可选的 `outline, chapter_plan`。失败给出可转译的原因，不把长正文放入消息列表。正文遵守编辑器 500,000 码点上限。
+   #449 的 `basis` 沿用原 `workspace`，另列 `stage, current_version_id, has_draft, story_order_revision`，已关联的 `plan`（`rule_id, revision, link_id`）、`outlines`（`id, revision`）、`previous`（`chapter_id, version_id, git_ref, decision_id`）和 `report_id`。未取用的材料为空或空列表。顶层 `action` 为实际动作。读取失败终态仅给可转译的 `error_code`，不带模型输出。仅改稿时即使原任务已完成，当前读取也显示 `superseded / compare`。不改写原任务，不触发调度。
 3. 受管任务以稳定的 `writer_task_id` 认领、续租和恢复。使用 `writer_proposal`，沿用 Writer 的上下文、网关、计量和内容检查，
    不走 §7.5 会自动写版本并触发审核的 `/generate`。外呼前登记本次尝试，物理调用逐次计量。租约过期只允许接手核对。
    无法证明外呼结果时进入 `outcome_unknown`，只读对账，不盲目重发。确认未执行或已有可核对结果后，才按原身份继续或恢复。写回前复核执行权、作品可写性与依据。

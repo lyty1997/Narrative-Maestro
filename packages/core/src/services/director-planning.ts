@@ -62,6 +62,10 @@ const readable = PostgresTextSchema.trim()
   .min(1)
   .max(4000)
   .refine((t) => !containsModelStructure(t));
+export const storedWritingPlan = z.strictObject({
+  outline: readable.optional(),
+  chapterPlan: readable.optional()
+});
 const answer = z.strictObject({ reply: readable });
 const plan = answer.extend({ outline: readable.optional(), chapter_plan: readable.optional() });
 

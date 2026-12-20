@@ -19,7 +19,8 @@ import {
   DirectorMessageCreateRequestSchema,
   DirectorSideMessageCreateRequestSchema,
   DirectorSideThreadCreateRequestSchema,
-  StageAdvanceRequestSchema
+  StageAdvanceRequestSchema,
+  UuidSchema
 } from "@narrative-maestro/shared";
 
 import { requireCommandContext } from "../lib/idempotency.ts";
@@ -30,7 +31,8 @@ import {
   conversationMessageRecordToResource,
   directorSideMessageResultToResponse,
   directorSideThreadToResource,
-  directorTurnResultToResponse
+  directorTurnResultToResponse,
+  writingToResource
 } from "../lib/wire/director-mapper.ts";
 import { projectRecordToResource } from "../lib/wire/project-mapper.ts";
 import type { AppEnv } from "../types.ts";
@@ -45,6 +47,18 @@ export interface DirectorRouteDeps {
 
 export function createDirectorRoutes(deps: Readonly<DirectorRouteDeps>): Hono<AppEnv> {
   const routes = new Hono<AppEnv>();
+
+  routes.get("/:projectId/director/writings/:writingId", async (c) => {
+    const projectId = UuidSchema.safeParse(c.req.param("projectId"));
+    const writingId = UuidSchema.safeParse(c.req.param("writingId"));
+    if (!projectId.success || !writingId.success) throw new DomainError("director.writing_not_found");
+    const writing = await deps.directorService.getWriting(
+      c.get("tenantContext"),
+      projectId.data,
+      writingId.data
+    );
+    return ok(c, writingToResource(writing));
+  });
 
   routes.put("/:projectId/director/side-threads/:sideThreadId", async (c) => {
     const ctx = c.get("tenantContext");

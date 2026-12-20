@@ -64,9 +64,9 @@ export async function requireWritingTarget(
   tx: TenantDb,
   projectId: string,
   chapterId: string,
-  mode: "share" | "update"
+  mode: "share" | "update" | "snapshot"
 ) {
-  if ((await tx.materials.lockCatalog(projectId, mode)) === null)
+  if (mode !== "snapshot" && (await tx.materials.lockCatalog(projectId, mode)) === null)
     throw new DomainError("project.not_found", { params: { project_id: projectId } });
   const chapter = await tx.chapters.findChapterById(chapterId);
   if (
@@ -78,26 +78,30 @@ export async function requireWritingTarget(
 }
 
 // 事务内只固定引用，锁定顺序跟随作品、原章、关联、任务，模型和文件 I/O 均在事务外。
-export async function lockWritingBasis(
+export async function resolveWritingBasis(
   tx: TenantDb,
   ctx: TenantContext,
   projectId: string,
   requested: ChapterWorkspaceInput,
   question: string,
   sources: WritingSources,
-  allowDraftChange = false
+  check: "dispatch" | "delivery" | "snapshot" = "dispatch"
 ) {
-  await requireWritingTarget(tx, projectId, requested.chapterId, "update");
+  // 只有已经按原作者和主会话定位到写作请求的只读快照可以省略行锁。
+  const snapshot = check === "snapshot";
+  await requireWritingTarget(tx, projectId, requested.chapterId, snapshot ? "snapshot" : "update");
   const project = await tx.projects.findProjectById(projectId);
   if (project?.deletedAt !== null) throw new DomainError("project.not_found");
   if (project.status !== "INSPIRATION" && project.status !== "OUTLINE")
     throw new DomainError("project.invalid_transition", {
       params: { from_status: project.status, to_status: "OUTLINE" }
     });
-  const chapter = await tx.chapters.lockChapterForDraftWrite(requested.chapterId);
+  const chapter = snapshot
+    ? await tx.chapters.findChapterById(requested.chapterId)
+    : await tx.chapters.lockChapterForDraftWrite(requested.chapterId);
   if (chapter?.projectId !== projectId)
     throw new DomainError("chapter.not_found", { params: { chapter_id: requested.chapterId } });
-  const w = allowDraftChange ? { ...requested, draftRevision: chapter.draftRevision } : requested;
+  const w = check !== "dispatch" ? { ...requested, draftRevision: chapter.draftRevision } : requested;
   const map = sources.toChapterConflictCurrent;
   if (chapter.draftRevision !== w.draftRevision)
     throw makeChapterConflictError(map, {
@@ -105,8 +109,11 @@ export async function lockWritingBasis(
       chapter,
       expectedRevision: w.draftRevision
     });
-  if (chapter.revision !== w.chapterRevision)
+  if (chapter.revision !== w.chapterRevision) {
+    // 仅委托命令需要带当前审核进度的冲突快照。判断旧结果的用途时不生成 409，也不索取审核写锁。
+    if (check !== "dispatch") throw new DomainError("director.turn_superseded");
     throw await chapterRevisionConflict(map, ctx, tx, chapter, w.chapterRevision);
+  }
   if (chapter.gitRef !== w.baseGitRef)
     throw makeChapterConflictError(map, {
       code: "chapter.git_ref_conflict",
@@ -125,13 +132,19 @@ export async function lockWritingBasis(
   const book = w.scope === "book",
     selected = w.scope === "selection";
   const link = selected ? null : await tx.writings.linkedPlan(projectId, w.chapterId);
-  const rule = link ? await tx.rules.lockRuleForReviewBasis(link.id) : null;
+  const rule = !link
+    ? null
+    : snapshot
+      ? await tx.rules.findRuleById(link.id)
+      : await tx.rules.lockRuleForReviewBasis(link.id);
   if (link && (rule?.projectId !== projectId || rule.deletedAt !== null))
     throw new DomainError("rule.not_found", { params: { rule_id: link.id } });
   const outlines = book ? await tx.outlines.listActiveByProject(projectId) : [];
   const current = book ? await tx.chapterVersions.readCurrentApproval(chapter.id) : null;
   if (book && !current) throw new DomainError("chapter.not_found", { params: { chapter_id: chapter.id } });
-  const earlier = book ? await tx.writings.preceding(projectId, chapter.id) : [];
+  const earlier = book
+    ? await tx.writings.preceding(projectId, chapter.id, snapshot ? "snapshot" : "share")
+    : [];
   const previous = [];
   for (const id of earlier) {
     const r = await tx.chapterVersions.readCurrentApproval(id);
@@ -186,7 +199,7 @@ export async function lockWritingBasis(
   };
 }
 
-export type WritingContext = Awaited<ReturnType<typeof lockWritingBasis>>;
+export type WritingContext = Awaited<ReturnType<typeof resolveWritingBasis>>;
 export async function loadWritingMaterials(
   ctx: TenantContext,
   sources: WritingSources,
@@ -199,7 +212,7 @@ export async function loadWritingMaterials(
     if (
       result.version.id !== versionId ||
       result.version.gitRef !== sha ||
-      result.version.chapterId !== id ||
+      result.version.chapterId.toLowerCase() !== id.toLowerCase() ||
       result.version.tenantId !== ctx.tenantId
     )
       throw new DomainError("gitea.version_not_found", { params: { chapter_id: id, sha } });
@@ -234,7 +247,7 @@ export async function recheckWritingBasis(
   sources: WritingSources
 ) {
   try {
-    const current = await lockWritingBasis(tx, ctx, projectId, expected.workspace, question, sources);
+    const current = await resolveWritingBasis(tx, ctx, projectId, expected.workspace, question, sources);
     return jsonValuesEqual(current.basis, expected) ? current : null;
   } catch (error) {
     if (error instanceof DomainError && error.httpStatus >= 400 && error.httpStatus < 500) return null;
@@ -249,10 +262,19 @@ export async function writingUse(
   projectId: string,
   question: string,
   expected: WritingBasis,
-  sources: WritingSources
+  sources: WritingSources,
+  mode: "delivery" | "snapshot" = "delivery"
 ): Promise<"apply" | "compare" | "none"> {
   try {
-    const { basis } = await lockWritingBasis(tx, ctx, projectId, expected.workspace, question, sources, true);
+    const { basis } = await resolveWritingBasis(
+      tx,
+      ctx,
+      projectId,
+      expected.workspace,
+      question,
+      sources,
+      mode
+    );
     if (jsonValuesEqual(basis, expected)) return "apply";
     if (basis.workspace.draftRevision <= expected.workspace.draftRevision) return "none";
     const withoutDraftChange = {

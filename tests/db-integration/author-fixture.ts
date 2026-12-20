@@ -51,6 +51,7 @@ export interface AuthorFixture {
   readonly tx: WithTenantTransaction;
   readonly files: Map<string, string>;
   readonly author: () => Promise<AuthorBook>;
+  readonly relogin: (book: AuthorBook) => Promise<AuthorBook>;
   readonly request: (
     who: AuthorBook,
     path: string,
@@ -158,6 +159,19 @@ export async function openAuthorFixture(
           cookie: `nm.session=${session.sessionToken}; nm.csrf=fixture`,
           p: `/api/v1/projects/${project}`
         };
+      },
+      async relogin(book) {
+        const token = /^nm\.session=([^;]+)/u.exec(book.cookie)?.[1];
+        const owner = token ? await authService.resolveSession(token) : null;
+        if (!token || owner?.user.id !== book.userId || owner.tenant.id !== book.tenantId)
+          throw new Error("无法重新登录原样书");
+        await authService.endSession(token);
+        const { sessionToken, userId } = await authService.startSession({
+          email: owner.user.email,
+          name: "作者"
+        });
+        if (userId !== book.userId || sessionToken === token) throw new Error("样书重登不符");
+        return { ...book, cookie: `nm.session=${sessionToken}; nm.csrf=fixture` };
       },
       async request(who, path, body, key, method = body === undefined ? "GET" : "POST", csrf = "fixture") {
         const response = await app.request(path, {

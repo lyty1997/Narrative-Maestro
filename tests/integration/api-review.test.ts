@@ -176,6 +176,7 @@ function buildApp(
     ruleService,
     outlineService: createUnexpectedOutlineService(),
     directorService: {
+      getWriting: reject,
       listMessages: reject,
       createMessage: reject,
       advanceStage: reject,

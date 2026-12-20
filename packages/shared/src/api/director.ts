@@ -7,6 +7,7 @@
 import { z } from "zod";
 
 import { IsoDateSchema, UuidSchema } from "./common.ts";
+import { WriterStreamErrorCodeSchema } from "./llm-stream.ts";
 import { GitRefSchema } from "./chapters.ts";
 import { PostgresTextSchema } from "./postgres.ts";
 
@@ -33,6 +34,74 @@ export const ChapterWorkspaceSchema = z
   .refine((w) => (w.scope === "selection") === (w.selection !== undefined), { path: ["selection"] });
 export type ChapterWorkspace = z.infer<typeof ChapterWorkspaceSchema>;
 export const WritingProposalSchema = z.strictObject({ kind: z.literal("writing"), writing_id: UuidSchema });
+
+const writingIdentity = {
+  writing_id: UuidSchema,
+  chapter_id: UuidSchema,
+  action: z.enum(["draft", "continue", "rewrite"]),
+  basis: z.strictObject({
+    workspace: ChapterWorkspaceSchema,
+    stage: z.enum(["INSPIRATION", "OUTLINE"]),
+    current_version_id: UuidSchema.nullable(),
+    has_draft: z.boolean(),
+    story_order_revision: MessageSequenceSchema.nullable(),
+    plan: z
+      .strictObject({ rule_id: UuidSchema, revision: MessageSequenceSchema, link_id: UuidSchema })
+      .nullable(),
+    outlines: z.array(z.strictObject({ id: UuidSchema, revision: MessageSequenceSchema })),
+    previous: z
+      .array(
+        z.strictObject({
+          chapter_id: UuidSchema,
+          version_id: UuidSchema,
+          git_ref: GitRefSchema,
+          decision_id: UuidSchema
+        })
+      )
+      .max(3),
+    report_id: UuidSchema.nullable()
+  })
+};
+const direction = PostgresTextSchema.min(1).max(4000);
+const writingContent = {
+  text: PostgresTextSchema.min(1)
+    .max(1_000_000)
+    .refine((t) => t.trim().length > 0 && Array.from(t).length <= 500_000),
+  outline: direction.optional(),
+  chapter_plan: direction.optional()
+};
+export const WritingResourceSchema = z
+  .union([
+    z.strictObject({
+      ...writingIdentity,
+      status: z.enum(["queued", "running", "outcome_unknown", "superseded"]),
+      usage_mode: z.literal("none")
+    }),
+    z.strictObject({
+      ...writingIdentity,
+      status: z.literal("failed"),
+      usage_mode: z.literal("none"),
+      error_code: WriterStreamErrorCodeSchema
+    }),
+    z.strictObject({
+      ...writingIdentity,
+      status: z.literal("ready"),
+      usage_mode: z.literal("apply"),
+      ...writingContent
+    }),
+    z.strictObject({
+      ...writingIdentity,
+      status: z.literal("superseded"),
+      usage_mode: z.literal("compare"),
+      ...writingContent
+    })
+  ])
+  .refine(
+    (r) =>
+      r.chapter_id.toLowerCase() === r.basis.workspace.chapter_id.toLowerCase() &&
+      (r.basis.workspace.action === "auto" || r.basis.workspace.action === r.action)
+  );
+export type WritingResource = z.infer<typeof WritingResourceSchema>;
 
 export const DirectorMessageCreateRequestSchema = z
   .object({

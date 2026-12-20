@@ -161,3 +161,21 @@ export async function writingBook(f: AuthorFixture) {
     });
   return { w, c, path, chapter, session, edit, input, send, tasks, messages };
 }
+
+export async function registerBookVersion(
+  f: AuthorFixture,
+  book: Awaited<ReturnType<typeof writingBook>>,
+  text: string,
+  ref = "c".repeat(40)
+): Promise<{ id: string; ref: string; revision: number }> {
+  const { w, chapter } = book,
+    id = uuid();
+  const [row] = await f.sql<
+    { revision: number }[]
+  >`update chapters set status='APPROVED',git_ref=${ref},revision=revision+1 where id=${chapter} returning revision`;
+  if (!row) throw new Error("找不到样书章节");
+  await f.sql`insert into chapter_versions(id,tenant_id,project_id,chapter_id,git_ref,source,created_by_user_id)
+   values(${id},${w.tenantId},${w.project},${chapter},${ref},'author',${w.userId})`;
+  f.files.set(w.project + ":chapters/v01/ch001.md:" + ref, text);
+  return { id, ref, revision: row.revision };
+}

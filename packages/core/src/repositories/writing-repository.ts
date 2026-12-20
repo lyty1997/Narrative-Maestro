@@ -22,5 +22,5 @@ export interface WritingRepository {
   enqueue(request: WritingRequest): Promise<void>;
   matchesReply(projectId: string, replyId: string, writingId: string): Promise<boolean>;
   linkedPlan(projectId: string, chapterId: string): Promise<{ linkId: string; id: string } | null>;
-  preceding(projectId: string, chapterId: string): Promise<readonly string[]>;
+  preceding(projectId: string, chapterId: string, mode: "share" | "snapshot"): Promise<readonly string[]>;
 }

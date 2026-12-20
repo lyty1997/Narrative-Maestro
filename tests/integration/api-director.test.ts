@@ -127,6 +127,7 @@ const ruleService: RuleService = {
 
 function buildApp(overrides: Partial<DirectorService> = {}) {
   const directorService: DirectorService = {
+    getWriting: reject,
     listMessages: reject,
     createMessage: reject,
     advanceStage: reject,

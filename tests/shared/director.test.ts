@@ -7,6 +7,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  WritingResourceSchema,
   DirectorMessageCreateRequestSchema,
   DirectorMessageCreateResponseSchema,
   DirectorMessageResourceSchema,
@@ -52,6 +53,53 @@ function responseFixture() {
 }
 
 describe("Director wire schemas", () => {
+  it("写作查回结果按用途限制字段，拒绝给过期稿应用权、错误章和未核实的文本", () => {
+    const workspace = {
+      kind: "chapter",
+      action: "auto",
+      chapter_id: IDS.task,
+      chapter_revision: 2,
+      base_git_ref: null,
+      draft_revision: 3,
+      scope: "book"
+    };
+    const base = {
+      writing_id: IDS.decision,
+      chapter_id: IDS.task,
+      action: "draft",
+      basis: {
+        workspace,
+        stage: "OUTLINE",
+        current_version_id: null,
+        has_draft: true,
+        story_order_revision: 1,
+        plan: null,
+        outlines: [],
+        previous: [],
+        report_id: null
+      }
+    };
+    const ready = { ...base, status: "ready", usage_mode: "apply", text: "保留尾空格  \r\n" };
+    const pending = { ...base, status: "outcome_unknown", usage_mode: "none" };
+    expect(WritingResourceSchema.parse(ready)).toEqual(ready);
+    expect(WritingResourceSchema.parse(pending)).toEqual(pending);
+    expect(WritingResourceSchema.safeParse({ ...ready, text: "🔑".repeat(500000) }).success).toBe(true);
+    for (const rejected of [
+      { ...pending, text: "残缺" },
+      { ...pending, chapter_plan: "提前展示" },
+      { ...pending, status: "failed" },
+      { ...pending, status: "failed", error_code: "未审核的原始错误正文" },
+      { ...ready, text: " " },
+      { ...ready, text: "🔑".repeat(500001) },
+      { ...ready, writer_task_id: IDS.task },
+      { ...ready, usage_mode: "compare" },
+      { ...ready, status: "superseded" },
+      { ...ready, chapter_id: IDS.userMessage },
+      { ...ready, basis: { ...base.basis, workspace: { ...workspace, action: "discuss" } } }
+    ])
+      expect(WritingResourceSchema.safeParse(rejected).success).toBe(false);
+  });
+
   it("请求只接受严格 sync 联合，拒绝 stream、空正文和额外字段", () => {
     const valid = {
       client_message_id: IDS.userMessage,

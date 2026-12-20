@@ -89,6 +89,7 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
 
   // 在认证前登记，同时覆盖未登录、冲突和成功响应，防止同一浏览器换号后复用正文或目录。
   for (const path of [
+    "/api/v1/projects/:projectId/director/writings/*",
     "/api/v1/projects/:projectId/catalog",
     "/api/v1/projects/:projectId/materials/*",
     "/api/v1/chapters/:chapterId",

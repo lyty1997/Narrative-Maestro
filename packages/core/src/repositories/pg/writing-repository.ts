@@ -36,10 +36,10 @@ export class PgWritingRepository implements WritingRepository {
       );
     return link ?? null;
   }
-  async preceding(projectId: string, chapterId: string) {
+  async preceding(projectId: string, chapterId: string, mode: "share" | "snapshot") {
     const target = alias(chapters, "target"),
       vol = alias(volumes, "target_volume");
-    const rows = await this.tx
+    const query = this.tx
       .select({ id: chapters.id })
       .from(chapters)
       .innerJoin(volumes, and(eq(volumes.id, chapters.volumeId), isNull(volumes.deletedAt)))
@@ -58,8 +58,8 @@ export class PgWritingRepository implements WritingRepository {
         )
       )
       .orderBy(desc(volumes.volumeNumber), desc(chapters.catalogPosition), desc(chapters.id))
-      .limit(3)
-      .for("share", { of: chapters });
+      .limit(3);
+    const rows = await (mode === "share" ? query.for("share", { of: chapters }) : query);
     return rows.map((r) => r.id).reverse();
   }
 }

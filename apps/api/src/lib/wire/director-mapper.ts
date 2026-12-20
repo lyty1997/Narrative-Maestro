@@ -5,6 +5,7 @@
  */
 
 import {
+  WritingResourceSchema,
   DirectorMessageCreateResponseSchema,
   DirectorMessageResourceSchema,
   DirectorSideMessageCreateResponseSchema,
@@ -12,6 +13,7 @@ import {
   DirectorSideThreadResourceSchema
 } from "@narrative-maestro/shared";
 import type {
+  WritingResource,
   DirectorMessageCreateResponse,
   DirectorMessageResource,
   DirectorSideMessageCreateResponse,
@@ -20,6 +22,7 @@ import type {
 } from "@narrative-maestro/shared";
 
 import type {
+  WritingView,
   ChapterWorkspaceInput,
   ConversationMessageRecord,
   DirectorSideMessageRecord,
@@ -40,6 +43,43 @@ function workspaceToResource(w: ChapterWorkspaceInput) {
     ...(w.selection ? { selection: w.selection } : {})
   };
 }
+export function writingToResource(view: WritingView): WritingResource {
+  const { basis } = view;
+  return WritingResourceSchema.parse({
+    writing_id: view.id,
+    chapter_id: view.chapterId,
+    action: view.action,
+    status: view.status,
+    usage_mode: view.usageMode,
+    basis: {
+      workspace: workspaceToResource(basis.workspace),
+      stage: basis.stage,
+      current_version_id: basis.versionId,
+      has_draft: basis.hasDraft,
+      story_order_revision: basis.storyOrderRevision,
+      plan: basis.plan
+        ? { rule_id: basis.plan.id, revision: basis.plan.revision, link_id: basis.plan.linkId }
+        : null,
+      outlines: basis.outlines.map(({ id, revision }) => ({ id, revision })),
+      previous: basis.previous.map((c) => ({
+        chapter_id: c.id,
+        version_id: c.versionId,
+        git_ref: c.gitRef,
+        decision_id: c.decisionId
+      })),
+      report_id: basis.reportId
+    },
+    ...(view.status === "failed" ? { error_code: view.errorCode } : {}),
+    ...(view.usageMode !== "none"
+      ? {
+          text: view.text,
+          ...(view.plan.chapterPlan ? { chapter_plan: view.plan.chapterPlan } : {}),
+          ...(view.plan.outline ? { outline: view.plan.outline } : {})
+        }
+      : {})
+  });
+}
+
 export function conversationMessageRecordToResource(
   message: Readonly<ConversationMessageRecord>,
   includeWorkspace = false

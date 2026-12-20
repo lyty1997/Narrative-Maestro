@@ -343,6 +343,7 @@ describe("Chapter 详情与草稿 Hono + PG", () => {
       ruleService: { createRule: unexpected, listRules: unexpected, patchRule: unexpected },
       outlineService: createUnexpectedOutlineService(),
       directorService: {
+        getWriting: unexpected,
         listMessages: unexpected,
         createMessage: unexpected,
         advanceStage: unexpected,

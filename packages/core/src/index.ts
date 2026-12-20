@@ -30,6 +30,7 @@ export * from "./repositories/chapter-version-repository.ts";
 export * from "./domain/director-writing.ts";
 export * from "./domain/writing-attempt.ts";
 export type { WritingJob } from "./repositories/writing-attempts.ts";
+export type { WritingView } from "./services/writing-query.ts";
 export * from "./services/writing-context.ts";
 export * from "./services/writing-execution.ts";
 export * from "./services/writing-coordinator.ts";

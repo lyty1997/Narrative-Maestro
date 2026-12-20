@@ -73,9 +73,10 @@ import {
 import { computeRequestHash } from "./request-hash.ts";
 import type { GatewayAttemptEvidence } from "./llm-gateway-evidence.ts";
 import { jsonValuesEqual } from "./json-semantics.ts";
+import { readWriting, type WritingView } from "./writing-query.ts";
 import { planningInput, planningOutput } from "./director-planning.ts";
 import {
-  lockWritingBasis,
+  resolveWritingBasis,
   recheckWritingBasis,
   loadWritingMaterials,
   requireWritingTarget,
@@ -279,6 +280,7 @@ export type DirectorMessageOutcome =
   { readonly replayed: false; readonly result: DirectorTurnResult } | DirectorReplayOutcome;
 
 export interface DirectorService {
+  getWriting(ctx: TenantContext, projectId: ProjectId, writingId: string): Promise<WritingView>;
   listMessages(
     ctx: TenantContext,
     projectId: ProjectId,
@@ -1339,7 +1341,7 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
               ? await deps.withTenantTransaction(ctx, (tx) =>
                   expected
                     ? verify(tx, expected)
-                    : lockWritingBasis(tx, ctx, command.projectId, workspace, command.content, sources)
+                    : resolveWritingBasis(tx, ctx, command.projectId, workspace, command.content, sources)
                 )
               : null;
           const materials = frozen && sources ? await loadWritingMaterials(ctx, sources, frozen) : null;
@@ -1371,7 +1373,7 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
                   throw superseded();
                 await verify(tx, frozen.basis);
               } else {
-                const latest = await lockWritingBasis(
+                const latest = await resolveWritingBasis(
                   tx,
                   ctx,
                   command.projectId,
@@ -1850,6 +1852,14 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
   };
 
   return {
+    getWriting(ctx, projectId, writingId) {
+      assertOpen();
+      return deps.withTenantTransaction(
+        ctx,
+        (tx) => readWriting(tx, ctx, { projectId, id: writingId }, deps, "snapshot"),
+        { readSnapshot: true }
+      );
+    },
     listMessages(ctx, projectId, query) {
       assertOpen();
       return deps.withTenantTransaction(ctx, async (tx) => {

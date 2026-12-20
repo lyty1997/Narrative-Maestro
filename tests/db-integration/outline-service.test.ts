@@ -165,6 +165,7 @@ function makeApp(ctx: TenantContext, override?: OutlineService) {
     ruleService: { createRule: reject, listRules: reject, patchRule: reject },
     chapterService: createUnexpectedChapterService(),
     directorService: {
+      getWriting: reject,
       listMessages: reject,
       createMessage: reject,
       advanceStage: reject,

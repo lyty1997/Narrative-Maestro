@@ -1,0 +1,367 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：通过实际登录和只读 HTTP 核对写作任务的归属、完整性和当前用途。
+ */
+
+import { idOf } from "./material-book.ts";
+import { registerBookVersion, writingBook } from "./writing-fixture.ts";
+import { afterEach, beforeEach, expect, it } from "vitest";
+import { createUuidV7 as uuid } from "@narrative-maestro/shared";
+import { LlmProviderError } from "@narrative-maestro/llm";
+import { candidate, proposalFixture, queuedBook } from "./writer-proposal-fixture.ts";
+import { createBarrier } from "./director-fakes.ts";
+
+let f: Awaited<ReturnType<typeof proposalFixture>>;
+type Book = Awaited<ReturnType<typeof queuedBook>>;
+const url = (b: Book) => b.w.p + "/director/writings/" + b.id;
+const read = (b: Book) => f.request(b.w, url(b));
+const fresh = async (b: Book) => {
+  const other = await f.relogin(b.w);
+  expect(await read(b)).toMatchObject({ status: 401, cache: "no-store" });
+  return f.request(other, url(b));
+};
+beforeEach(async () => {
+  f = await proposalFixture();
+});
+afterEach(async () => {
+  await f.close();
+});
+
+it("仅可应用的完整交回给出精确依据、原文和建议，原回复只含引用。重登查回不再次执行", async () => {
+  const b = await queuedBook(f);
+  const initial = await read(b);
+  expect(initial).toMatchObject({
+    status: 200,
+    cache: "no-store",
+    body: { data: { status: "queued", usage_mode: "none" } }
+  });
+  expect(JSON.stringify(initial.body)).not.toContain("天明");
+  expect(f.calls).toHaveLength(0);
+  await f.run(b.job);
+  const before = await b.events();
+  const result = await read(b);
+  expect(result).toMatchObject({
+    status: 200,
+    cache: "no-store",
+    body: {
+      data: {
+        writing_id: b.id,
+        chapter_id: b.chapter,
+        action: "draft",
+        status: "ready",
+        usage_mode: "apply",
+        text: candidate,
+        outline: "三声钟响",
+        chapter_plan: "让守门人守到天明。",
+        basis: {
+          workspace: {
+            chapter_id: b.chapter,
+            chapter_revision: 1,
+            draft_revision: 1,
+            base_git_ref: null,
+            scope: "book"
+          },
+          stage: "INSPIRATION",
+          story_order_revision: 2,
+          current_version_id: null,
+          has_draft: false,
+          plan: null,
+          outlines: [],
+          previous: [],
+          report_id: null
+        }
+      }
+    }
+  });
+  for (const secret of [
+    b.job.writerTaskId,
+    b.w.userId,
+    b.w.tenantId,
+    "call_id",
+    "usage_id",
+    "generation",
+    "question",
+    "lease_expires_at"
+  ])
+    expect(JSON.stringify(result.body)).not.toContain(secret);
+  const messages = await f.request(b.w, b.path + "?include_workspace=true");
+  expect(JSON.stringify(messages.body)).toContain(b.id);
+  expect(JSON.stringify(messages.body)).not.toContain(candidate);
+  expect(await fresh(b)).toMatchObject({
+    status: 200,
+    cache: "no-store",
+    body: { data: { text: candidate, usage_mode: "apply" } }
+  });
+  expect(await b.events()).toEqual(before);
+  expect(await b.usage()).toHaveLength(1);
+  expect(f.calls).toHaveLength(1);
+});
+
+it.each(["先改稿", "先交回"])("%s 后重登仅能与原选段对照，改短后不按新文解释旧区间", async (order) => {
+  const b = await queuedBook(f, async (book) => {
+    expect((await book.edit("门🔑后")).status).toBe(200);
+    return book.input("rewrite", "改写选段", 2, { scope: "selection", selection: { start: 1, end: 2 } });
+  });
+  const change = async () => {
+    expect((await b.edit("锁", 2)).status).toBe(200);
+  };
+  await f.run(b.job, { content: "🗝️", ...(order === "先改稿" ? { afterMeter: change } : {}) });
+  if (order === "先交回") {
+    expect(await read(b)).toMatchObject({ body: { data: { status: "ready", usage_mode: "apply" } } });
+    await change();
+  }
+  expect(await b.state()).toMatchObject({ status: order === "先改稿" ? "superseded" : "ready" });
+  const result = await fresh(b);
+  expect(result).toMatchObject({
+    status: 200,
+    cache: "no-store",
+    body: {
+      data: {
+        usage_mode: "compare",
+        status: "superseded",
+        text: "🗝️",
+        basis: {
+          workspace: { draft_revision: 2, scope: "selection", selection: { start: 1, end: 2 } },
+          has_draft: true,
+          story_order_revision: null
+        }
+      }
+    }
+  });
+  expect(JSON.stringify(result.body)).not.toContain("门🔑后");
+  expect(
+    await f.sql`select draft_content_temp,draft_revision from chapters where id=${b.chapter}`
+  ).toMatchObject([{ draft_content_temp: "锁", draft_revision: 3 }]);
+  expect(f.calls).toHaveLength(1);
+});
+it("空凭据、跨作者、跨作品、错误身份和撤回后都不能靠原引用找回正文", async () => {
+  const b = await queuedBook(f),
+    other = await f.author();
+  await f.run(b.job);
+  const denied = { status: 404, cache: "no-store", body: { error_code: "director.writing_not_found" } };
+  expect(await f.request({ ...b.w, cookie: "" }, url(b))).toMatchObject({ status: 401, cache: "no-store" });
+  expect(await f.request(other, url(b))).toMatchObject(denied);
+  for (const path of [
+    other.p + "/director/writings/" + b.id,
+    url(b).replace(b.id, uuid()),
+    url(b).replace(b.id, "x"),
+    url(b).replace(b.w.project, "x")
+  ])
+    expect(await f.request(b.w, path)).toMatchObject(denied);
+  await f.sql`update chapters set deleted_at=now() where id=${b.chapter}`;
+  const response = await read(b);
+  expect(response).toMatchObject(denied);
+  expect(JSON.stringify(response.body)).not.toContain(candidate);
+  expect(await b.state()).toBeNull();
+});
+
+it("已记账但未交回、待核期间查回均不重发也无正文与计划", async () => {
+  const b = await queuedBook(f);
+  const barrier = createBarrier();
+  const active = f.run(b.job, { afterMeter: () => barrier.wait() });
+  try {
+    await Promise.race([barrier.entered, active]);
+    expect(await b.usage()).toHaveLength(1);
+    expect(await read(b)).toMatchObject({ body: { data: { status: "running", usage_mode: "none" } } });
+  } finally {
+    barrier.release();
+    await active;
+  }
+  const c = await queuedBook(f);
+  await f.run(c.job, {
+    provider: () =>
+      Promise.reject(new LlmProviderError("首字前断开", { code: "llm.network_error", retryable: true }))
+  });
+  for (const r of [await read(c), await fresh(c)]) {
+    expect(r).toMatchObject({
+      status: 200,
+      body: { data: { status: "outcome_unknown", usage_mode: "none" } }
+    });
+    expect(JSON.stringify(r.body)).not.toMatch(/"text"|三声钟响|天明/u);
+  }
+  expect(f.calls).toHaveLength(2);
+  expect(await c.attempts()).toHaveLength(1);
+});
+it("执行前改稿、只交回片段、被拦截和输出越界都没有候选", async () => {
+  const unsent = await queuedBook(f);
+  await f.run(unsent.job, {
+    beforeProvider: async () => {
+      expect((await unsent.edit("已手写")).status).toBe(200);
+    }
+  });
+  expect(await read(unsent)).toMatchObject({ body: { data: { status: "superseded", usage_mode: "none" } } });
+  expect(await unsent.attempts()).toHaveLength(0);
+  for (const options of [
+    { provider: () => Promise.resolve({ finishReason: "length" as const }) },
+    { content: "示例拦截词" },
+    { content: "多".repeat(500001) }
+  ]) {
+    const b = await queuedBook(f);
+    await f.run(b.job, options);
+    const r = await read(b);
+    expect(r).toMatchObject({ status: 200, body: { data: { usage_mode: "none" } } });
+    expect(JSON.stringify(r.body)).not.toMatch(/"text"|三声钟响|天明|示例拦截词/u);
+  }
+  expect(f.calls).toHaveLength(3);
+});
+it("仅作者改稿允许对照，再改变写作依据即隐藏正文，原交回不改写", async () => {
+  const b = await queuedBook(f);
+  await f.run(b.job);
+  expect((await b.edit("我的结尾")).status).toBe(200);
+  expect(await read(b)).toMatchObject({ body: { data: { usage_mode: "compare" } } });
+  await f.sql`update projects set status='OUTLINE' where id=${b.w.project}`;
+  const r = await read(b);
+  expect(r).toMatchObject({ status: 200, body: { data: { usage_mode: "none", status: "superseded" } } });
+  expect(JSON.stringify(r.body)).not.toMatch(/"text"|三声钟响|天明/u);
+  expect(await b.state()).toMatchObject({ status: "ready", resultText: candidate });
+});
+
+it("模拟已计量但漏写任务完成事件的异常交回，不能把结果状态或费用当成完整凭据", async () => {
+  const b = await queuedBook(f);
+  await f.run(b.job, {
+    afterMeter: async () => {
+      const state = await b.state();
+      if (!state?.live) throw new Error("测试需要原执行人");
+      expect(
+        await f.tx(b.job, (tx) =>
+          tx.writingAttempts.finish(state, { status: "ready", failureCode: null, text: "未经完整交回" })
+        )
+      ).toBe(true);
+    }
+  });
+  expect(await b.usage()).toHaveLength(1);
+  expect(await b.state()).toMatchObject({ status: "ready", resultText: "未经完整交回" });
+  expect((await b.events()).map((e) => e.kind)).toEqual(["agent.task_started"]);
+  const r = await fresh(b);
+  expect(r).toMatchObject({
+    status: 200,
+    body: { data: { status: "failed", error_code: "llm.provider_protocol_error", usage_mode: "none" } }
+  });
+  expect(JSON.stringify(r.body)).not.toMatch(/"text"|未经完整交回|三声钟响/u);
+});
+
+it("来自问题的 UUID 大写拼法与数据库回读的原章身份一致", async () => {
+  const b = await queuedBook(f, (book) =>
+    Promise.resolve(book.input("draft", "起草本章", 1, { chapter_id: book.chapter.toUpperCase() }))
+  );
+  await f.run(b.job);
+  expect(await b.state()).toMatchObject({ status: "ready", resultText: candidate });
+  const r = await f.request(b.w, url(b).replace(b.id, b.id.toUpperCase()));
+  expect(r).toMatchObject({
+    status: 200,
+    body: { data: { writing_id: b.id, chapter_id: b.chapter, usage_mode: "apply", text: candidate } }
+  });
+});
+it.each(["selection", "chapter", "book"])(
+  "依据只含 %s 实际用到的材料。改安排后选段仍可用，其他范围不可读",
+  async (scope) => {
+    let rule = "",
+      link = "",
+      outline = "";
+    const b = await queuedBook(f, async (book) => {
+      const { w, chapter } = book;
+      expect((await book.edit("门🔑后")).status).toBe(200);
+      outline = idOf(
+        (
+          await f.request(
+            w,
+            w.p + "/outlines",
+            { node_type: "chapter", title: "章名", body: "只在大纲的树", metadata: {} },
+            "outline.create:" + uuid()
+          )
+        ).body
+      );
+      rule = idOf(
+        (
+          await f.request(
+            w,
+            w.p + "/rules",
+            { volume_id: w.volume, chapter_number: 1, detailed_outline: "只在安排的钟楼" },
+            "rule.create:" + uuid()
+          )
+        ).body
+      );
+      link = idOf(
+        (
+          await f.request(
+            w,
+            w.p + "/materials/chapter_plan/" + rule + "/confirmations",
+            { revision: 1, chapter_id: chapter, chapter_revision: 1 },
+            "material.confirm:" + uuid()
+          )
+        ).body
+      );
+      return book.input("rewrite", "重写", 2, {
+        scope,
+        ...(scope === "selection" ? { selection: { start: 1, end: 2 } } : {})
+      });
+    });
+    await f.run(b.job);
+    const before = await read(b);
+    expect(before).toMatchObject({
+      status: 200,
+      body: {
+        data: {
+          usage_mode: "apply",
+          basis: {
+            outlines: scope === "book" ? [{ id: outline, revision: 1 }] : [],
+            plan: scope === "selection" ? null : { rule_id: rule, link_id: link, revision: 1 }
+          }
+        }
+      }
+    });
+    const seen = JSON.stringify(f.calls[0]?.messages);
+    expect(seen.includes("只在大纲的树")).toBe(scope === "book");
+    expect(seen.includes("只在安排的钟楼")).toBe(scope !== "selection");
+    expect(JSON.stringify(before.body)).not.toMatch(/只在大纲的树|只在安排的钟楼/u);
+    expect(
+      (
+        await f.request(
+          b.w,
+          "/api/v1/rules/" + rule,
+          { revision: 1, detailed_outline: "门前只剩月色" },
+          undefined,
+          "PATCH"
+        )
+      ).status
+    ).toBe(200);
+    expect(await fresh(b)).toMatchObject({
+      status: 200,
+      body: { data: { usage_mode: scope === "selection" ? "apply" : "none" } }
+    });
+  }
+);
+
+it("已有正式稿时也使用同一章的版本，后续换版不能读回正文", async () => {
+  const b = await writingBook(f);
+  const version = await registerBookVersion(f, b, "钉在门上的纸条");
+  const request = b.input("continue", "接着写", 1, {
+    chapter_id: b.chapter.toUpperCase(),
+    chapter_revision: version.revision,
+    base_git_ref: version.ref
+  });
+  expect((await b.send(request)).status).toBe(200);
+  const [task] = await b.tasks();
+  if (!task) throw new Error("缺少委托");
+  await f.run({ tenantId: b.w.tenantId, userId: b.w.userId, writerTaskId: task.writer_task_id });
+  expect(JSON.stringify(f.calls[0]?.messages)).toContain("钉在门上的纸条");
+  const path = b.w.p + "/director/writings/" + task.id;
+  expect(await f.request(b.w, path)).toMatchObject({
+    status: 200,
+    body: { data: { usage_mode: "apply", basis: { current_version_id: version.id } } }
+  });
+  await registerBookVersion(f, b, "已经被雨水冲走", "d".repeat(40));
+  const after = await f.request(b.w, path);
+  expect(after).toMatchObject({ status: 200, body: { data: { usage_mode: "none" } } });
+  expect(JSON.stringify(after.body)).not.toContain(candidate);
+});
+
+it("新版本已送审，读取旧候选不索取审核写锁，只报告失效", async () => {
+  const b = await queuedBook(f);
+  await f.run(b.job);
+  await f.sql`update chapters set status='REVIEWING',revision=2,git_ref='ab1c2345' where id=${b.chapter}`;
+  const result = await read(b);
+  expect(result).toMatchObject({ status: 200, body: { data: { status: "superseded", usage_mode: "none" } } });
+  expect(JSON.stringify(result.body)).not.toContain(candidate);
+});

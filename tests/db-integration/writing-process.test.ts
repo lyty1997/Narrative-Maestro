@@ -151,5 +151,17 @@ it("真实续租与失权接手，分别暂停在外发前、已外发与已计�
   expect(await b.usage()).toEqual(before);
   expect(await c.attempts()).toEqual(settled);
   expect(await c.usage()).toEqual(after);
+  for (const book of [a, b, c, d]) {
+    const response = await f.request(book.w, book.w.p + "/director/writings/" + book.id);
+    expect(response).toMatchObject({ status: 200, cache: "no-store" });
+    if (book === a || book === d)
+      expect(response.body).toMatchObject({ data: { usage_mode: "apply", text: candidate } });
+    else {
+      expect(response.body).toMatchObject({
+        data: { usage_mode: "none", status: book === b ? "outcome_unknown" : "failed" }
+      });
+      expect(JSON.stringify(response.body)).not.toMatch(/"text"|三声钟响|天明/u);
+    }
+  }
   expect(await cost()).toEqual(amounts);
 }, 85000);

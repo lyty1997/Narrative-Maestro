@@ -156,6 +156,7 @@ function app(service: DirectorSideService) {
     ruleService,
     outlineService: createUnexpectedOutlineService(),
     directorService: {
+      getWriting: reject,
       listMessages: reject,
       createMessage: reject,
       advanceStage: reject,

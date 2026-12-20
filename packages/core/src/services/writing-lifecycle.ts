@@ -4,6 +4,7 @@
  * 文件摘要：把候选结果、计量凭据与任务事件留在同一条任务流中。
  */
 
+import type { LlmUsageEventRecord } from "../domain/records.ts";
 import type { TenantDb } from "../db/transaction.ts";
 import type { WritingAttempt, WritingCompletion, WritingTask } from "../repositories/writing-attempts.ts";
 import { WritingError, type WritingOutput } from "./writing-context.ts";
@@ -72,6 +73,53 @@ export async function recordFailure(
   return true;
 }
 
+export async function settledWritingUsage(
+  tx: TenantDb,
+  task: WritingTask
+): Promise<LlmUsageEventRecord | null> {
+  const a = await tx.writingAttempts.latest(task.writerTaskId);
+  if (
+    a?.generation !== task.generation ||
+    a.writerTaskId !== task.writerTaskId ||
+    !a.responseSeen ||
+    a.unexecutedReceipt !== null ||
+    !a.usageId ||
+    a.finishReason !== "stop"
+  )
+    return null;
+  const usage = await tx.usage.listTaskUsage(task.writerTaskId, task.chapterId);
+  const [u] = usage;
+  if (
+    !u ||
+    usage.length !== 1 ||
+    u.id !== a.usageId ||
+    u.callId !== a.callId ||
+    u.status !== "succeeded" ||
+    u.taskKind !== "writer_proposal" ||
+    u.taskId !== task.writerTaskId ||
+    u.userId !== task.userId ||
+    u.projectId !== task.projectId ||
+    u.chapterId !== task.chapterId ||
+    u.tenantId !== task.tenantId ||
+    u.traceId !== task.traceId
+  )
+    return null;
+  return u;
+}
+
+export function writingStreamReceipt(u: LlmUsageEventRecord, chunks: number): Record<string, unknown> {
+  return {
+    task_id: u.taskId,
+    final_call_id: u.callId,
+    usage_event_ids: [u.id],
+    total_chunks: chunks,
+    total_tokens: u.inputTokens + u.outputTokens,
+    cost_microunits: u.costMicrounits,
+    currency: u.currency,
+    completion_status: "succeeded"
+  };
+}
+
 export async function completeWriting(
   tx: TenantDb,
   task: WritingTask,
@@ -79,24 +127,10 @@ export async function completeWriting(
   mode: "apply" | "compare" | "none",
   assertLease: () => Promise<void>
 ): Promise<void> {
-  const a = await tx.writingAttempts.latest(task.writerTaskId);
-  const usage = await tx.usage.listTaskUsage(task.writerTaskId, task.chapterId);
-  const [u] = usage;
+  const u = await settledWritingUsage(tx, task);
   if (
-    a?.generation !== task.generation ||
-    a.usageId !== output.usageId ||
-    a.callId !== output.callId ||
-    a.finishReason !== "stop" ||
-    !u ||
-    usage.length !== 1 ||
-    u.id !== output.usageId ||
+    u?.id !== output.usageId ||
     u.callId !== output.callId ||
-    u.status !== "succeeded" ||
-    u.taskKind !== "writer_proposal" ||
-    u.userId !== task.userId ||
-    u.projectId !== task.projectId ||
-    u.tenantId !== task.tenantId ||
-    u.traceId !== task.traceId ||
     !Number.isSafeInteger(output.chunks) ||
     output.chunks < 1
   )
@@ -104,16 +138,7 @@ export async function completeWriting(
   await tx.eventStore.append({
     ...event(task),
     kind: "llm.stream_completed",
-    payload: {
-      task_id: task.writerTaskId,
-      final_call_id: u.callId,
-      usage_event_ids: [u.id],
-      total_chunks: output.chunks,
-      total_tokens: u.inputTokens + u.outputTokens,
-      cost_microunits: u.costMicrounits,
-      currency: u.currency,
-      completion_status: "succeeded"
-    }
+    payload: writingStreamReceipt(u, output.chunks)
   });
   const completion: WritingCompletion =
     mode === "none"
