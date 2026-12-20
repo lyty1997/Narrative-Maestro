@@ -13,6 +13,7 @@ import { chromium, type Browser } from "playwright-core";
 import postgres from "postgres";
 import { createGiteaClient } from "../../packages/core/src/adapters/gitea/client.ts";
 import { chapterEnvironment, observe, prepareChapter, capture } from "./chapter-fixture.ts";
+import { verifyAdoptionJourney } from "./adoption-journey.ts";
 import { verifyProposals } from "./draft-proposals.ts";
 import { verifyEditHistory } from "./edit-history.ts";
 import { verifyHandwriting } from "./handwrite.ts";
@@ -164,8 +165,12 @@ async function exercise(browser: Browser, scenario: Scenario, width: number): Pr
     const proposals = workspace
       ? await verifyProposals(await context.newPage(), env, title + " 的另稿", shots)
       : undefined;
+    const choices = workspace
+      ? await verifyAdoptionJourney(await context.newPage(), env, title + " 的选段", shots)
+      : undefined;
     const result = {
       scenario,
+      choices,
       journey,
       proposals,
       width,

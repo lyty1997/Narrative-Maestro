@@ -21,7 +21,7 @@ import { button, capture, type chapterEnvironment } from "./chapter-fixture.ts";
 import { data, loginAuthor, submit } from "./m1-workspace.ts";
 
 type Env = ReturnType<typeof chapterEnvironment>;
-async function read(page: Page, path: string) {
+export async function readProposalData(page: Page, path: string) {
   const response = await page.request.get(path, { maxRedirects: 0 });
   assert.equal(response.status(), 200);
   assert.equal(response.headers()["cache-control"], "no-store");
@@ -64,7 +64,7 @@ export async function openProposals(page: Page, title: string) {
   const candidate = editor.getByRole("textbox", { name: "建议正文" });
   const history = editor.getByRole("region", { name: "上次采纳" });
   const at = async () =>
-    ChapterWorkbenchSchema.parse(await read(page, api + "/workbench?include_adoptions=true"));
+    ChapterWorkbenchSchema.parse(await readProposalData(page, api + "/workbench?include_adoptions=true"));
   const save = async (text: string) => {
     if (!(await source.isVisible())) await button(page, "查看源码").click();
     await source.fill(text);
@@ -224,7 +224,10 @@ export async function verifyProposals(page: Page, env: Env, title: string, shots
   );
   assert.deepEqual(empty.last_adoption, again.last_adoption);
   const first = SavedMaterialSchema.parse(
-    await read(page, base + "/materials/manuscript/" + chapter.id + "/versions/" + result.before_version_id)
+    await readProposalData(
+      page,
+      base + "/materials/manuscript/" + chapter.id + "/versions/" + result.before_version_id
+    )
   );
   assert.ok("chapter_id" in first.original && first.original.content === text);
   assert.deepEqual(writes, [api + "/draft/adoptions", api + "/draft/adoptions"]);
@@ -286,6 +289,7 @@ export async function verifyProposals(page: Page, env: Env, title: string, shots
   assert.equal(signedOut, false);
   assert.deepEqual(errors, []);
   console.log("重登撤销和删空通过");
+  await page.close();
   return {
     adoptions: writes.length,
     recovered: true,

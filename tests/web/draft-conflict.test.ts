@@ -75,6 +75,7 @@ describe("#211 比较来源与版本", () => {
       d.known.draft_content_temp
     ]);
     expect(first.copies[0]?.origin).toContain(advance.git_ref);
+    expect(first.current).not.toContain("Git");
     expect(first.copies[1]?.origin).toContain(SHA);
     expect(first.copies[2]?.origin).toContain(SHA);
     expect(first.note).toContain("正式版已变化");
@@ -98,7 +99,7 @@ describe("#211 比较来源与版本", () => {
   it("无正式版时区分无引用与未知来源，只有云端一份仍可选择", async () => {
     const s = await f.open(d.unpublished, null, { ...after, git_ref: null });
     expect(visible().copies.map((copy) => copy.source)).toEqual(["l2"]);
-    expect(visible().copies[0]?.origin).toContain("尚无 Git 引用");
+    expect(visible().copies[0]?.origin).toContain("尚无正式版");
     expect(visible().note).not.toContain("未知");
     expect(await s.adopt(conflict(), "l3")).toBeNull();
     expect((await s.adopt(conflict(), "l2"))?.write.body).toMatchObject({

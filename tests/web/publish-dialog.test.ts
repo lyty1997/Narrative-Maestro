@@ -104,7 +104,7 @@ describe("#213 作者确认与重审选项", () => {
     const basis = screen.getByText("查看保存依据");
     expect(basis.closest("details")?.open).toBe(false);
     fireEvent.click(basis);
-    expect(basis.closest("details")).toHaveTextContent(/Git /u);
+    expect(basis.closest("details")).toHaveTextContent(/正式版标识 [0-9a-f]{40} · 草稿第 4 版/u);
     expect(subject()).toHaveDisplayValue(/^Manual edit at \d\d:\d\d$/u);
     expect(dialog).toHaveTextContent("原报告将不能用于审核决定");
     expect(dialog.querySelector("pre")?.textContent).toBe(official);

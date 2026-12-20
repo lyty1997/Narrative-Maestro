@@ -11,7 +11,7 @@ import { LocalComparison } from "../versions/local-comparison.tsx";
 import { EditorDialog } from "./editor-dialog.tsx";
 import type { ActiveDraftState } from "./sync-state.ts";
 import { applies, compareCandidate, type Candidate, type Comparison } from "./proposal-model.ts";
-import { readRange, visibleText, whole } from "./proposal-selection.ts";
+import { moveInProposal, readRange, visibleText, whole } from "./proposal-selection.ts";
 import styles from "./draft-proposals.module.css";
 
 interface Props {
@@ -40,6 +40,12 @@ export function ProposalPreview({
   const [place, setPlace] = React.useState(false);
   const source = React.useRef<HTMLTextAreaElement>(null);
   const target = React.useRef<HTMLTextAreaElement>(null);
+  // 浏览器会给从未触碰的文本框一个默认光标。仅在本次选择框里明确定位后才可插入。
+  const positioned = React.useRef<HTMLTextAreaElement | null>(null);
+  function position(event: React.SyntheticEvent<HTMLTextAreaElement>) {
+    positioned.current = event.currentTarget;
+    setNotice("");
+  }
   const text = state.edit?.content ?? "";
   const valid = applies(state, candidate);
   const append = candidate.mode === "continue";
@@ -54,6 +60,10 @@ export function ProposalPreview({
   }
   function compare() {
     if (!current()) return;
+    if (movable && place && positioned.current !== target.current) {
+      setNotice("请在原稿中点选插入处或选中要替换的文字。");
+      return;
+    }
     const chosen = ranges();
     const result = chosen && compareCandidate(state, candidate, chosen.from, chosen.to);
     setNotice(
@@ -80,7 +90,14 @@ export function ProposalPreview({
   return (
     <section className={styles["draft"]} aria-label="建议稿">
       <h4>{append ? "续写建议" : candidate.mode === "rewrite" ? "改写建议" : "另拟的一稿"}</h4>
-      <textarea readOnly aria-label="建议正文" ref={source} rows={5} value={visibleText(candidate.text)} />
+      <textarea
+        readOnly
+        aria-label="建议正文"
+        ref={source}
+        onKeyDown={moveInProposal}
+        rows={5}
+        value={visibleText(candidate.text)}
+      />
       {valid ? (
         <>
           <label className={styles["option"]}>
@@ -100,6 +117,8 @@ export function ProposalPreview({
                   type="checkbox"
                   checked={place}
                   onChange={(event) => {
+                    positioned.current = null;
+                    setNotice("");
                     setPlace(event.target.checked);
                   }}
                 />
@@ -112,6 +131,14 @@ export function ProposalPreview({
                     key={state.edit?.generation}
                     aria-label="选择放入位置"
                     ref={target}
+                    onClick={position}
+                    onSelect={(event) => {
+                      const field = event.currentTarget;
+                      if (field.selectionStart !== field.selectionEnd) position(event);
+                    }}
+                    onKeyDown={(event) => {
+                      if (moveInProposal(event)) position(event);
+                    }}
                     readOnly
                     rows={5}
                     value={visibleText(text)}

@@ -33,8 +33,12 @@ export interface ConflictView {
   readonly cloudConflict: boolean;
 }
 
+export function formalLabel(git: string | null) {
+  return git === null ? "尚无正式版" : "正式版标识 " + git;
+}
+
 function chapterLabel(revision: number, git: string | null): string {
-  return `章节第 ${String(revision)} 版 · ${git === null ? "尚无 Git 引用" : "Git " + git}`;
+  return `章节第 ${String(revision)} 版 · ${formalLabel(git)}`;
 }
 export function basisLabel(basis: LocalBasis): string {
   return (

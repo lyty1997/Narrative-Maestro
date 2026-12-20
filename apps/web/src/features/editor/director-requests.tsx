@@ -11,7 +11,7 @@ import { ApiError } from "../../api/client.ts";
 import { presentApiError } from "../../api/errors.ts";
 import { askDirector, chapterTurns, readTurns, type RequestAction } from "./proposal-director.ts";
 import { readCandidate } from "./proposal-api.ts";
-import { readRange, visibleText } from "./proposal-selection.ts";
+import { moveInProposal, readRange, visibleText } from "./proposal-selection.ts";
 import { asCandidate, type Candidate } from "./proposal-model.ts";
 import type { ActiveDraftState } from "./sync-state.ts";
 import styles from "./draft-proposals.module.css";
@@ -202,6 +202,7 @@ export function DirectorRequests({ state, enabled, owner, current, choose }: Pro
               readOnly
               rows={5}
               ref={target}
+              onKeyDown={moveInProposal}
               value={visibleText(text)}
             />
           </label>

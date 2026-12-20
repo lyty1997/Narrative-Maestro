@@ -7,7 +7,9 @@
  */
 
 import { createElement } from "react";
-import { render } from "@testing-library/react";
+import { render, fireEvent } from "@testing-library/react";
+import { setupEditorDialogs } from "../helpers/editor-dialog.ts";
+import { ProposalPreview } from "../../apps/web/src/features/editor/proposal-preview.tsx";
 import { it, expect, vi } from "vitest";
 import { AdoptionHistory } from "../../apps/web/src/features/editor/adoption-history.tsx";
 import { readLatest } from "../../apps/web/src/features/editor/proposal-api.ts";
@@ -96,6 +98,68 @@ it.each(["", null, "门🔑后\r\n"])("撤销区分已有空稿、仅有正式�
     expect(canUndo(f.state, old)).toBe(false);
     await sync.force(f.edit);
     expect(canUndo(f.state, old)).toBe(false);
+  } finally {
+    f.close();
+  }
+});
+
+it("只读建议用键盘跨过完整图形和换行，反向选择及边界均不越过文本框", async () => {
+  const f = new DraftFixture();
+  try {
+    await f.open(d.known);
+    const text = "门🔑后\r\n春e\u0301。";
+    const view = render(
+      createElement(ProposalPreview, {
+        candidate: {
+          chapterId: partition.chapterId,
+          ref: { writing_id: uuid() },
+          mode: "draft",
+          text,
+          basis: f.state.snapshot.baseline,
+          applicable: true
+        },
+        state: f.state,
+        enabled: true,
+        current: () => true,
+        dismiss: vi.fn(),
+        accept: vi.fn()
+      })
+    );
+    try {
+      const field = view.getByLabelText("建议正文");
+      if (!(field instanceof HTMLTextAreaElement)) throw new Error("未取得建议");
+      expect(field.readOnly).toBe(true);
+      field.focus();
+      const key = (key: string, shiftKey = false, ctrlKey = false) =>
+        fireEvent.keyDown(field, { key, shiftKey, ctrlKey });
+      const range = () => [field.selectionStart, field.selectionEnd];
+      field.setSelectionRange(0, 0);
+      key("ArrowLeft", true);
+      expect(range()).toEqual([0, 0]);
+      key("ArrowRight");
+      key("ArrowRight", true);
+      expect(range()).toEqual([1, 3]);
+      key("ArrowRight");
+      expect(range()).toEqual([3, 3]);
+      key("End");
+      expect(range()).toEqual([4, 4]);
+      key("ArrowRight");
+      key("Home");
+      expect(range()).toEqual([5, 5]);
+      key("End", false, true);
+      key("ArrowRight");
+      expect(range()).toEqual([9, 9]);
+      key("ArrowLeft", true);
+      key("ArrowLeft", true);
+      expect(range()).toEqual([6, 9]);
+      key("ArrowRight", true);
+      expect(range()).toEqual([8, 9]);
+      key("Home", false, true);
+      expect(range()).toEqual([0, 0]);
+      expect(field.value).toBe("门🔑后\n春e\u0301。");
+    } finally {
+      view.unmount();
+    }
   } finally {
     f.close();
   }
@@ -190,6 +254,66 @@ it("首次从空白起稿再有正式版，回看仍按采纳前原件说明，�
       expect(view.queryByText(/当时从正式版开始/u)).toBeNull();
       expect(view.getByText(/当时还没有工作稿/u)).toBeTruthy();
       expect(view.queryByRole("button", { name: "撤销这次采纳" })).toBeNull();
+    } finally {
+      view.unmount();
+    }
+  } finally {
+    f.close();
+  }
+});
+
+setupEditorDialogs();
+
+it("指定位置后不猜插入点。作者可以明确选开头，重新打开选择框不能沿用旧位置", async () => {
+  const f = new DraftFixture();
+  try {
+    await f.open({ ...d.known, draft_content_temp: "门🔑后" });
+    const candidate: Candidate = {
+      chapterId: partition.chapterId,
+      ref: { writing_id: uuid() },
+      mode: "draft",
+      text: "雨",
+      basis: f.state.snapshot.baseline,
+      applicable: true
+    };
+    const accept = vi.fn();
+    const view = render(
+      createElement(ProposalPreview, {
+        candidate,
+        state: f.state,
+        enabled: true,
+        current: () => true,
+        dismiss: vi.fn(),
+        accept
+      })
+    );
+    try {
+      const choose = view.getByLabelText("指定放入原稿的位置");
+      const compare = view.getByRole("button", { name: "对比原稿" });
+      fireEvent.click(choose);
+      fireEvent.click(compare);
+      expect(view.queryByRole("dialog")).toBeNull();
+      const area = view.getByLabelText("选择放入位置");
+      if (!(area instanceof HTMLTextAreaElement)) throw new Error("未显示原稿");
+      area.setSelectionRange(1, 3);
+      fireEvent.click(area);
+      fireEvent.click(compare);
+      // 对比的是替换钥匙，确认前原稿光标已移至开头，需要重新对比。
+      area.setSelectionRange(0, 0);
+      fireEvent.click(view.getByRole("button", { name: "采用到工作稿" }));
+      expect(accept).not.toHaveBeenCalled();
+      expect(view.getByText(/文字或选择有变化/u)).toBeTruthy();
+      fireEvent.click(area);
+      fireEvent.click(compare);
+      fireEvent.click(view.getByRole("button", { name: "采用到工作稿" }));
+      expect(accept).toHaveBeenCalledWith(
+        expect.objectContaining({ action: "insert", content: "雨门🔑后", target: { start: 0, end: 0 } })
+      );
+      fireEvent.click(choose);
+      fireEvent.click(choose);
+      fireEvent.click(compare);
+      expect(view.queryByRole("dialog")).toBeNull();
+      expect(accept).toHaveBeenCalledTimes(1);
     } finally {
       view.unmount();
     }

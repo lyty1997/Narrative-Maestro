@@ -11,7 +11,7 @@ import { ConflictDialog, type ConflictSnapshot } from "../../ui/conflict-dialog.
 import type { AppStateAction } from "../../ui/app-state-model.ts";
 import { CopyText } from "../versions/copy-text.tsx";
 import type { ComparisonProps } from "../versions/local-comparison.tsx";
-import { conflictView, type ConflictCopy, type ConflictView } from "./draft-conflict.ts";
+import { conflictView, formalLabel, type ConflictCopy, type ConflictView } from "./draft-conflict.ts";
 import type { DraftSync } from "./draft-sync.ts";
 import type { DraftConflict } from "./sync-state.ts";
 import styles from "./conflict.module.css";
@@ -48,7 +48,7 @@ function snapshot(copy: ConflictCopy | undefined): ConflictSnapshot {
 function Source({ copy, git }: Readonly<{ copy: ConflictCopy; git: string | null }>): React.ReactElement {
   const origin = copy.origin
     .split(" · ")
-    .map((item) => (git && item === "Git " + git ? "与当前 Git 引用相同" : item))
+    .map((item) => (git && item === formalLabel(git) ? "与当前正式版相同" : item))
     .join(" · ");
   return (
     <div className={styles["source"]}>
