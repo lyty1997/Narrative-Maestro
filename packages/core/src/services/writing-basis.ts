@@ -82,20 +82,22 @@ export async function lockWritingBasis(
   tx: TenantDb,
   ctx: TenantContext,
   projectId: string,
-  w: ChapterWorkspaceInput,
+  requested: ChapterWorkspaceInput,
   question: string,
-  sources: WritingSources
+  sources: WritingSources,
+  allowDraftChange = false
 ) {
-  await requireWritingTarget(tx, projectId, w.chapterId, "update");
+  await requireWritingTarget(tx, projectId, requested.chapterId, "update");
   const project = await tx.projects.findProjectById(projectId);
   if (project?.deletedAt !== null) throw new DomainError("project.not_found");
   if (project.status !== "INSPIRATION" && project.status !== "OUTLINE")
     throw new DomainError("project.invalid_transition", {
       params: { from_status: project.status, to_status: "OUTLINE" }
     });
-  const chapter = await tx.chapters.lockChapterForDraftWrite(w.chapterId);
+  const chapter = await tx.chapters.lockChapterForDraftWrite(requested.chapterId);
   if (chapter?.projectId !== projectId)
-    throw new DomainError("chapter.not_found", { params: { chapter_id: w.chapterId } });
+    throw new DomainError("chapter.not_found", { params: { chapter_id: requested.chapterId } });
+  const w = allowDraftChange ? { ...requested, draftRevision: chapter.draftRevision } : requested;
   const map = sources.toChapterConflictCurrent;
   if (chapter.draftRevision !== w.draftRevision)
     throw makeChapterConflictError(map, {
@@ -236,6 +238,31 @@ export async function recheckWritingBasis(
     return jsonValuesEqual(current.basis, expected) ? current : null;
   } catch (error) {
     if (error instanceof DomainError && error.httpStatus >= 400 && error.httpStatus < 500) return null;
+    throw error;
+  }
+}
+
+/** 交回和读取复用同一判断。改稿不掩盖换版、变更安排、失权或章节状态变化。 */
+export async function writingUse(
+  tx: TenantDb,
+  ctx: TenantContext,
+  projectId: string,
+  question: string,
+  expected: WritingBasis,
+  sources: WritingSources
+): Promise<"apply" | "compare" | "none"> {
+  try {
+    const { basis } = await lockWritingBasis(tx, ctx, projectId, expected.workspace, question, sources, true);
+    if (jsonValuesEqual(basis, expected)) return "apply";
+    if (basis.workspace.draftRevision <= expected.workspace.draftRevision) return "none";
+    const withoutDraftChange = {
+      ...basis,
+      workspace: { ...basis.workspace, draftRevision: expected.workspace.draftRevision },
+      hasDraft: expected.hasDraft
+    };
+    return jsonValuesEqual(withoutDraftChange, expected) ? "compare" : "none";
+  } catch (error) {
+    if (error instanceof DomainError && error.httpStatus >= 400 && error.httpStatus < 500) return "none";
     throw error;
   }
 }

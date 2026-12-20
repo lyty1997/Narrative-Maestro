@@ -147,7 +147,7 @@ export async function writingBook(f: AuthorFixture) {
           reply_id: string;
           generation: number;
           failure_code: string | null;
-          lease_expires_at: Date | null;
+          lease_expires_at: string | null;
           result_text: string | null;
           plan: unknown;
         }[]

@@ -55,10 +55,13 @@ export function planningInput(
   return { messages, metadata: { totalTokensUsed } };
 }
 
+export function containsModelStructure(t: string): boolean {
+  return /(?:^[{\[]|```|<\/?tool_call\b|\{\s*["\u201c][^"\u201d\n]+["\u201d]\s*:)/imu.test(t);
+}
 const readable = PostgresTextSchema.trim()
   .min(1)
   .max(4000)
-  .refine((t) => !/(?:^[{\[]|```|<\/?tool_call\b|\{\s*["\u201c][^"\u201d\n]+["\u201d]\s*:)/imu.test(t));
+  .refine((t) => !containsModelStructure(t));
 const answer = z.strictObject({ reply: readable });
 const plan = answer.extend({ outline: readable.optional(), chapter_plan: readable.optional() });
 

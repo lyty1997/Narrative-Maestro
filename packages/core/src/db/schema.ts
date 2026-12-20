@@ -271,6 +271,29 @@ export const directorWritings = pgTable("director_writings", {
   updatedAt: timestamp("updated_at", { withTimezone: true, precision: 3 }).notNull().defaultNow()
 });
 
+export const writingAttempts = pgTable("writing_attempts", {
+  callId: uuid("call_id").primaryKey(),
+  tenantId: uuid("tenant_id").notNull(),
+  userId: uuid("user_id").notNull(),
+  projectId: uuid("project_id").notNull(),
+  writerTaskId: uuid("writer_task_id").notNull(),
+  generation: integer("generation").notNull(),
+  attemptNo: integer("attempt_no").notNull(),
+  provider: text("provider").notNull(),
+  model: text("model").notNull(),
+  periodMonth: date("period_month").notNull(),
+  maxInputTokens: integer("max_input_tokens").notNull(),
+  maxOutputTokens: integer("max_output_tokens").notNull(),
+  pricing: jsonb("pricing").notNull(),
+  reservedMicrounits: bigint("reserved_microunits", { mode: "number" }).notNull().default(0),
+  usageId: uuid("usage_id").unique(),
+  finishReason: text("finish_reason"),
+  responseSeen: boolean("response_seen").notNull().default(false),
+  unexecutedReceipt: uuid("unexecuted_receipt").unique(),
+  createdAt: timestamp("created_at", { withTimezone: true, precision: 3 }).notNull().defaultNow(),
+  resolvedAt: timestamp("resolved_at", { withTimezone: true, precision: 3 })
+});
+
 export const volumes = pgTable("volumes", {
   id: uuid("id").primaryKey(),
   tenantId: uuid("tenant_id")

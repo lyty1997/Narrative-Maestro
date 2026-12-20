@@ -99,6 +99,7 @@ export type CurrencyCode = z.infer<typeof CurrencyCodeSchema>;
 // 扩展槽 Phase 1 唯一实例是 'extension_stylist'（post_draft 扩展点）。
 export const FIXED_TASK_KINDS = [
   "writer_chapter_draft", // Writer 章节生成
+  "writer_proposal", // 单次委托的候选写作，不提交版本
   "chapter_review", // Reviewer 章节审核（内部含 textual + structural 两轮装配，对外是一个任务）
   "director_planning", // 作者在主会话发起的工作区讨论或委托
   "director_inspiration", // Director 主线程 INSPIRATION 引导（每个安全用户意图一个任务）

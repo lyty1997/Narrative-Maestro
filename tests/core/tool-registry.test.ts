@@ -28,6 +28,7 @@ const LEGAL_COMBINATIONS = [
   ["director", "director_translate"],
   ["director", "director_verify"],
   ["writer", "writer_chapter_draft"],
+  ["writer", "writer_proposal"],
   ["reviewer", "chapter_review"],
   ["graphbuilder", "graphbuilder_extract"],
   ["graphbuilder", "import_analysis"],
@@ -173,6 +174,13 @@ describe("STATIC_TOOL_REGISTRY（#128）", () => {
       "style.validate_polish",
       "style.rollback_to_original"
     ]);
+  });
+
+  it("候选 Writer 只有公共工具，不能直接写章或送审", () => {
+    const args = request("writer", "writer_proposal");
+    const toolbox = STATIC_TOOL_REGISTRY.getToolbox(args);
+    expect(toolbox.agent_tools).toEqual([]);
+    expect(STATIC_TOOL_REGISTRY.getLlmToolList(args)).toEqual(toolbox.public_tools);
   });
 
   it("跨 Agent L2 权限不可见", () => {

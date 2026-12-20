@@ -46,6 +46,9 @@ import {
   createValkeyClient,
   createWriterContextSource,
   createWriterGenerationService,
+  createWritingScan,
+  createWritingCoordinator,
+  executeWriting,
   DirectorGatewayError,
   DomainError,
   loadContentSafetyService,
@@ -94,6 +97,7 @@ import type {
 
 import type { AppConfig } from "./config/env.ts";
 import { errorLogFields, rootLogger } from "./lib/logger.ts";
+import { writingGateway } from "./lib/writing-gateway.ts";
 import { deterministicReviewerMockContent } from "./lib/reviewer-mock.ts";
 import {
   chapterPublishResultToVersionResource,
@@ -142,7 +146,7 @@ function deterministicMockResult(request: Readonly<LlmProviderRequest>): LlmProv
       ? JSON.stringify(
           request.messages[0]?.content.startsWith("为本轮写作委托")
             ? {
-                reply: "我会根据你的要求准备一份候选稿，原稿会保留。你可以继续写，稍后再比较。",
+                reply: "当前是模拟演示。我会准备一份示例稿，你可以继续写，稍后再比较。原稿会保留。",
                 outline: "城里最后一次钟响时，守门人必须选出下一位接班人。",
                 chapter_plan: "从守门人收到一封没有署名的信写起，以钟声打断他的决定。"
               }
@@ -635,6 +639,8 @@ export async function buildContainer(
           }
           return 1;
         },
+        resolveUserTimezone: (ctx) =>
+          tx.withTenantTransaction(ctx, (db) => db.tenantMembers.billingTimezone()),
         resolveChapterProjectId: (tenantContext, chapterId) =>
           tx.withTenantTransaction(tenantContext, async (tenantDb) => {
             const chapter = await tenantDb.chapters.findChapterById(chapterId);
@@ -726,7 +732,33 @@ export async function buildContainer(
         rootLogger.warn(diagnostic, "自动审核协调器需要关注");
       }
     });
+    const proposals = createChapterStreamLeaseService({
+      client: connectedValkeyClient,
+      purpose: "writer-proposal"
+    });
+    const proposalGateway = writingGateway(llmGateway);
+    const writingCoordinator = createWritingCoordinator({
+      scan: createWritingScan(dbClient),
+      execute: (job, signal) =>
+        executeWriting(
+          {
+            withTenantTransaction: tx.withTenantTransaction,
+            sources: { chapterService, toChapterConflictCurrent },
+            contentSafetyService,
+            leases: proposals,
+            gateway: proposalGateway
+          },
+          job,
+          signal
+        ),
+      onError(operation, taskId) {
+        rootLogger.warn({ event: "writing.coordinator_failure", operation, taskId }, "候选写作需要核对");
+      }
+    });
     const directorService = createDirectorService({
+      onWritingQueued: () => {
+        writingCoordinator.wake();
+      },
       writingSources: { chapterService, toChapterConflictCurrent },
       withTenantTransaction: tx.withTenantTransaction,
       contextOrchestrator,
@@ -800,6 +832,7 @@ export async function buildContainer(
         // 先同步停止协调器接单，同时触发 Reviewer abort；之后再停租约与连接。
         const agentErrors = await collectCloseErrors([
           async () => autoReviewCoordinator.close(),
+          async () => writingCoordinator.close(),
           async () => writerGenerationService.close(),
           async () => reviewerService.close(),
           async () => directorService.close(),
@@ -807,6 +840,7 @@ export async function buildContainer(
         ]);
         const leaseErrors = await collectCloseErrors([
           async () => chapterStreamLeaseService.close(),
+          async () => proposals.close(),
           async () => directorMainTurnLeaseService.close(),
           async () => directorSideTurnLeaseService.close()
         ]);
@@ -823,6 +857,7 @@ export async function buildContainer(
     };
 
     autoReviewCoordinator.start();
+    if (!config.isProduction) writingCoordinator.start();
     return {
       authService,
       cliService,

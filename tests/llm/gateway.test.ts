@@ -91,6 +91,63 @@ describe("LlmGateway.planCall", () => {
 });
 
 describe("LlmGateway.callStream", () => {
+  it.each(["director_planning", "writer_proposal"] as const)(
+    "%s 首字前掉线且无未执行证明时不重发",
+    async (taskKind) => {
+      const store = makeUsageTestStore();
+      let calls = 0;
+      const gateway = makeGateway(
+        new MockLlmProvider("mock", () => {
+          calls += 1;
+          throw new LlmProviderError("连接断开", { code: "llm.network_error", retryable: true });
+        }),
+        store,
+        {
+          sleep: () => Promise.resolve(),
+          metering: {
+            resolveChapterProjectId: () => Promise.resolve(IDS.project),
+            pricing: { "mock-chat": { inputPerToken: 0, outputPerToken: 0 } }
+          }
+        }
+      );
+      const attempt = gateway
+        .callStream(
+          { ...METER_CTX, chapterId: IDS.chapter },
+          { ...REQUEST, taskKind },
+          { onEvent: () => undefined },
+          {
+            writingAttempt: {
+              number: 1,
+              reserve: () => Promise.resolve(),
+              observe: () => Promise.resolve(),
+              settle: () => Promise.resolve()
+            }
+          }
+        )
+        .catch((err: unknown) => err);
+      const error = await attempt;
+      expect(calls).toBe(1);
+      expect(error).toMatchObject({ code: "llm.network_error", retryable: false });
+      expect(store.events).toHaveLength(0);
+    }
+  );
+  it("候选只有在物理尝试已登记时才能进入 provider", async () => {
+    const store = makeUsageTestStore();
+    let calls = 0;
+    const provider = new MockLlmProvider("mock", (request) => {
+      calls++;
+      return providerResult(request);
+    });
+    const gateway = makeGateway(provider, store);
+    await expect(
+      gateway.callStream(METER_CTX, { ...REQUEST, taskKind: "writer_proposal" }, { onEvent: () => undefined })
+    ).rejects.toBeInstanceOf(LlmGatewayError);
+    expect(calls).toBe(0);
+    expect(store.events).toHaveLength(0);
+    expect(gateway.planCall({ taskKind: "writer_proposal" })).toEqual(
+      gateway.planCall({ taskKind: "writer_chapter_draft" })
+    );
+  });
   it("输入估算 + 输出上限超过 context window 时在 provider 前返回 prompt_too_long", async () => {
     const store = makeUsageTestStore();
     let providerCalls = 0;

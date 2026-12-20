@@ -176,7 +176,7 @@ const TOOLBOX_BY_AGENT = Object.freeze({
   stylist: createRegistryEntry("stylist")
 } as const satisfies Readonly<Record<AgentType, RegistryEntry>>);
 
-const DIRECTOR_PUBLIC_ONLY_TOOLBOX = createPublicOnlyRegistryEntry();
+const PUBLIC_ONLY_TOOLBOX = createPublicOnlyRegistryEntry();
 
 interface StaticAuthorizedTaskByAgent {
   readonly director:
@@ -185,7 +185,7 @@ interface StaticAuthorizedTaskByAgent {
     | "director_side_query"
     | "director_translate"
     | "director_verify";
-  readonly writer: "writer_chapter_draft";
+  readonly writer: "writer_chapter_draft" | "writer_proposal";
   readonly reviewer: "chapter_review";
   readonly graphbuilder: "graphbuilder_extract" | "import_analysis";
   readonly stylist: "extension_stylist";
@@ -200,12 +200,13 @@ type StaticAuthorizationKey = {
  * GraphBuilder / Stylist 即使执行器尚未落地，也必须保留显式映射，不能以空分支回退到全量工具。
  */
 const STATIC_AUTHORIZATION_TABLE = Object.freeze({
-  "director:director_planning": DIRECTOR_PUBLIC_ONLY_TOOLBOX,
-  "director:director_inspiration": DIRECTOR_PUBLIC_ONLY_TOOLBOX,
-  "director:director_side_query": DIRECTOR_PUBLIC_ONLY_TOOLBOX,
+  "director:director_planning": PUBLIC_ONLY_TOOLBOX,
+  "director:director_inspiration": PUBLIC_ONLY_TOOLBOX,
+  "director:director_side_query": PUBLIC_ONLY_TOOLBOX,
   "director:director_translate": TOOLBOX_BY_AGENT.director,
   "director:director_verify": TOOLBOX_BY_AGENT.director,
   "writer:writer_chapter_draft": TOOLBOX_BY_AGENT.writer,
+  "writer:writer_proposal": PUBLIC_ONLY_TOOLBOX,
   "reviewer:chapter_review": TOOLBOX_BY_AGENT.reviewer,
   "graphbuilder:graphbuilder_extract": TOOLBOX_BY_AGENT.graphbuilder,
   "graphbuilder:import_analysis": TOOLBOX_BY_AGENT.graphbuilder,

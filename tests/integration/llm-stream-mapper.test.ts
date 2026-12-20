@@ -32,6 +32,7 @@ function meteredResult(): MeteredLlmCallResult {
     content: "正文",
     usage: { inputTokens: 60, outputTokens: 30, cacheHitTokens: 40, cacheCreationTokens: 0 },
     status: "succeeded",
+    finishReason: "stop",
     errorCode: null,
     costMicrounits: 300,
     currency: "CNY",

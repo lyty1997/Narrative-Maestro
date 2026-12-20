@@ -422,4 +422,46 @@ if output="$(psql_db "$TEST_DB" < "$writing_down" 2>&1)"; then
   exit 1
 fi
 grep -Fq 'cannot remove director workspace' <<< "$output"
-echo "✓ 旧库升级、回退保护及 0020–0035 升级通过"
+link_migrations 36 36
+attempt_down=packages/core/migrations/0036_writing_attempts.down.sql
+psql_db "$TEST_DB" <<'SQL'
+DO $turn$
+DECLARE
+  c conversations%ROWTYPE; u uuid:=gen_random_uuid(); r uuid:=gen_random_uuid(); w uuid:=gen_random_uuid();
+  d uuid:=gen_random_uuid(); basis jsonb:='{"v":1,"workspace":{"kind":"chapter","chapterId":"00000000-0000-7000-8000-000000000121","action":"draft"},"stage":"OUTLINE","action":"draft"}';
+BEGIN
+  SELECT * INTO STRICT c FROM conversations WHERE project_id='00000000-0000-7000-8000-000000000100';
+  INSERT INTO conversation_messages(id,tenant_id,project_id,conversation_id,sequence,role,content,task_id,workspace_context)
+   VALUES (u,c.tenant_id,c.project_id,c.id,3,'user','写本章',d,basis);
+  INSERT INTO conversation_messages(id,tenant_id,project_id,conversation_id,sequence,role,content,task_id,reply_to_message_id,proposal)
+   VALUES (r,c.tenant_id,c.project_id,c.id,4,'director','稍后比较',d,u,jsonb_build_object('v',1,'kind','writing','writingId',w));
+  INSERT INTO director_writings(id,tenant_id,user_id,project_id,chapter_id,conversation_id,reply_id,writer_task_id,trace_id,action,plan,basis)
+    VALUES(w,c.tenant_id,'00000000-0000-7000-8000-000000000001',c.project_id,'00000000-0000-7000-8000-000000000121',
+      c.id,r,gen_random_uuid(),gen_random_uuid(),'draft','{}',basis);
+END
+$turn$;
+SQL
+for pass in 1 2; do
+  (cd "$TEST_ROOT" && bash scripts/db-migrate.sh)
+  expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM director_writings WHERE status='queued' AND generation=0")" "1" "保留旧委托"
+  expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM pending_writing_jobs")" "1" "可调度的旧委托"
+  expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM writing_attempts")" "0" "升级不推定外呼"
+  if [[ "$pass" == 1 ]]; then
+    { cat "$attempt_down"
+      printf "DELETE FROM nm_meta.schema_migrations WHERE version='0036_writing_attempts';\n"
+    } | psql_db "$TEST_DB"
+    psql_db "$TEST_DB" < "$attempt_down"
+  fi
+done
+psql_db "$TEST_DB" <<'SQL'
+UPDATE director_writings SET generation=1,status='running',lease_expires_at=clock_timestamp()+interval '30 seconds';
+INSERT INTO writing_attempts(call_id,tenant_id,user_id,project_id,writer_task_id,generation,attempt_no,provider,model,period_month,max_input_tokens,max_output_tokens)
+ SELECT gen_random_uuid(),tenant_id,user_id,project_id,writer_task_id,generation,1,'mock','demo','2026-12-01',10,20 FROM director_writings;
+SQL
+if output="$(psql_db "$TEST_DB" < "$attempt_down" 2>&1)"; then
+  echo "✗ 0036 回退丢失外呼依据" >&2
+  exit 1
+fi
+grep -Fq 'cannot remove writing executions' <<< "$output"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM writing_attempts")" "1" "保护外呼依据"
+echo "✓ 旧库升级、回退保护及 0020–0036 升级通过"

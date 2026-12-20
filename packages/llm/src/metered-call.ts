@@ -28,10 +28,12 @@ import type {
   QuotaScope,
   TenantContext,
   UsageDelta,
+  WritingAttemptGuard,
   WithTenantTransaction
 } from "@narrative-maestro/core";
 import { UuidSchema, type CurrencyCode } from "@narrative-maestro/shared";
 
+import { MockLlmProvider } from "./mock-provider.ts";
 import type {
   LlmProvider,
   LlmProviderCallOptions,
@@ -90,6 +92,7 @@ export class InvalidProviderCostMultiplierError extends Error {
 }
 
 export interface MeteredLlmCallDeps {
+  readonly writingAttempt?: WritingAttemptGuard | undefined;
   provider: LlmProvider;
   // 记账短事务：开 PG 事务 → SET LOCAL RLS → 给 UsageRepository（appendUsageEvent / upsertMonthlyBucket）。
   withTenantTransaction: WithTenantTransaction;
@@ -380,6 +383,11 @@ async function finalizeMeteredAttempt(
           )
         );
       }
+      if (input.taskKind === "writer_proposal") {
+        if (!deps.writingAttempt) throw new ProviderAttemptError("缺少写作尝试");
+        // 租约失效或不再是原代次时，一并回滚流水和两级月度累计。
+        await deps.writingAttempt.settle(tx, appended, result.finishReason);
+      }
       return appended;
     });
   } catch (err) {
@@ -390,6 +398,7 @@ async function finalizeMeteredAttempt(
   return {
     callId: result.callId,
     usageEventId: usageRecord.id,
+    finishReason: result.finishReason,
     attemptNo: input.attempt.attemptNo,
     modelRequested: input.modelRequested,
     modelUsed: input.attempt.model,
@@ -411,6 +420,7 @@ export async function meteredLlmCall(
   input: Readonly<MeteredLlmCallInput>,
   options?: Readonly<LlmProviderCallOptions>
 ): Promise<MeteredLlmCallResult> {
+  if (input.taskKind === "writer_proposal") throw new ProviderAttemptError("候选写作只允许受管流式调用");
   const prepared = await prepareMeteredAttempt(deps, meterCtx, input);
   const request = toProviderRequest(input);
   const result =
@@ -427,9 +437,54 @@ export async function meteredLlmStream(
 ): Promise<MeteredLlmCallResult> {
   const prepared = await prepareMeteredAttempt(deps, meterCtx, input);
   const request = toProviderRequest(input);
+  if (input.taskKind === "writer_proposal") {
+    const guard = deps.writingAttempt;
+    // 这里只验收模拟预留，真实渠道必须等独立的费用保护。不能把缺配置当成零价。
+    if (
+      !guard ||
+      !(deps.provider instanceof MockLlmProvider) ||
+      !meterCtx.projectId ||
+      !meterCtx.chapterId ||
+      input.attempt.attemptNo !== guard.number ||
+      guard.number > 2 ||
+      prepared.isByok ||
+      prepared.modelPricing.inputPerToken !== 0 ||
+      prepared.modelPricing.outputPerToken !== 0 ||
+      prepared.providerCostMultiplier !== 1 ||
+      input.modelRequested !== input.attempt.model
+    )
+      throw new ProviderAttemptError("候选写作缺少受管模拟尝试或计价依据");
+    await guard.reserve({
+      ...prepared.tenantCtx,
+      projectId: meterCtx.projectId,
+      chapterId: meterCtx.chapterId,
+      writerTaskId: input.taskId,
+      traceId: input.traceId,
+      callId: input.attempt.callId,
+      attemptNo: guard.number,
+      provider: input.attempt.providerId,
+      model: input.attempt.model,
+      periodMonth: prepared.periodMonth,
+      maxInputTokens: Math.max(
+        1,
+        input.messages.reduce((sum, m) => sum + Buffer.byteLength(m.content, "utf8"), 0)
+      ),
+      maxOutputTokens: input.maxOutputTokens
+    });
+    options?.signal?.throwIfAborted();
+  }
+  // 一旦收到正文、思考片段或终态，就不能凭一张相互矛盾的回执释放预留。
+  // 单独提交这一事实，不保留片段，后续用量事务失败也不能抹去它。
+  let observed: Promise<void> | undefined;
+  function recordResponse() {
+    if (input.taskKind === "writer_proposal" && deps.writingAttempt)
+      observed ??= deps.writingAttempt.observe(input.attempt.callId);
+    return observed;
+  }
   let streamedContent = "";
   const validatingObserver: LlmProviderStreamObserver = {
     onDelta: async (delta) => {
+      if (delta.text.length) await recordResponse();
       if (delta.type === "content") streamedContent += delta.text;
       await observer.onDelta(delta);
     }
@@ -438,6 +493,7 @@ export async function meteredLlmStream(
     options === undefined
       ? await deps.provider.callStream(request, validatingObserver)
       : await deps.provider.callStream(request, validatingObserver, options);
+  await recordResponse();
   if (result.content !== streamedContent) {
     throw new ProviderAttemptError("provider stream delta 与终态 content 不一致");
   }

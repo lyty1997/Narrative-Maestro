@@ -301,6 +301,7 @@ export interface DirectorService {
 
 export interface DirectorServiceDeps {
   readonly writingSources?: WritingSources;
+  readonly onWritingQueued?: () => void;
   readonly withTenantTransaction: WithTenantTransaction;
   readonly contextOrchestrator: ContextOrchestrator;
   readonly gateway: DirectorLlmGatewayPort;
@@ -1862,7 +1863,19 @@ export function createDirectorService(deps: Readonly<DirectorServiceDeps>): Dire
     },
     createMessage(ctx, requestContext, command, commandContext) {
       assertOpen();
-      return track(executeCreateMessage(ctx, requestContext, command, commandContext));
+      return track(
+        executeCreateMessage(ctx, requestContext, command, commandContext).then((outcome) => {
+          // 回复、引用和回执均已提交，主会话租约已经释放。通知失败只影响唤醒，后台按持久请求恢复。
+          if (!outcome.replayed && outcome.result.assistantMessage.proposal) {
+            try {
+              deps.onWritingQueued?.();
+            } catch (error) {
+              deps.onBackgroundError?.("director.writing.wake", error);
+            }
+          }
+          return outcome;
+        })
+      );
     },
     advanceStage(ctx, requestContext, command, commandContext) {
       assertOpen();

@@ -46,6 +46,7 @@ interface M1TaskBudgetProfile {
 
 function m1TaskBudgetProfile(taskKind: TaskKind): M1TaskBudgetProfile {
   switch (taskKind) {
+    case "writer_proposal":
     case "writer_chapter_draft":
       return { inputBudgetTokens: 100_000, maxOutputTokens: 16_000 };
     case "director_planning":
@@ -143,6 +144,7 @@ export interface LlmGatewayStreamResult {
 }
 
 export interface LlmGatewayCallOptions {
+  readonly writingAttempt?: MeteredLlmCallDeps["writingAttempt"];
   readonly executionSignal?: AbortSignal;
 }
 
@@ -385,7 +387,10 @@ export class LlmGateway {
       }
     };
 
-    for (let attemptNo = 1; attemptNo <= MAX_M1_ATTEMPTS; attemptNo += 1) {
+    // 规划和写作委托的重试必须先核对原尝试。连接失败以及未收到 delta 都不是未执行证明。
+    const managed = request.taskKind === "writer_proposal" || request.taskKind === "director_planning";
+    const writingAttempt = request.taskKind === "writer_proposal" ? options?.writingAttempt : undefined;
+    for (let attemptNo: number = writingAttempt?.number ?? 1; attemptNo <= MAX_M1_ATTEMPTS; attemptNo += 1) {
       if (isAborted(options?.executionSignal)) {
         throw new LlmGatewayError("LLM 任务在外呼前被取消", {
           code: "llm.cancelled",
@@ -434,7 +439,7 @@ export class LlmGateway {
       } as const;
 
       try {
-        const deps: MeteredLlmCallDeps = { ...metering, provider };
+        const deps: MeteredLlmCallDeps = { ...metering, provider, writingAttempt };
         const result =
           options?.executionSignal === undefined
             ? await meteredLlmStream(deps, meterCtx, input, providerObserver)
@@ -467,7 +472,8 @@ export class LlmGateway {
         }
 
         const code = result.errorCode ?? "llm.provider_protocol_error";
-        const canRetry = attemptNo < MAX_M1_ATTEMPTS && !readHasSemanticOutput() && isM1RetryableCode(code);
+        const canRetry =
+          !managed && attemptNo < MAX_M1_ATTEMPTS && !readHasSemanticOutput() && isM1RetryableCode(code);
         attempts.push({
           callId,
           attemptNo,
@@ -483,7 +489,7 @@ export class LlmGateway {
         if (!canRetry) {
           throw new LlmGatewayError("provider attempt 以失败终态结束", {
             code,
-            retryable: isM1RetryableCode(code),
+            retryable: !managed && isM1RetryableCode(code),
             params: { provider_id: route.providerId },
             attempts,
             usageEventIds
@@ -529,6 +535,7 @@ export class LlmGateway {
         if (error instanceof LlmProviderError) {
           const delay = retryDelay(error);
           const canRetry =
+            !managed &&
             attemptNo < MAX_M1_ATTEMPTS &&
             !readHasSemanticOutput() &&
             error.retryable &&
@@ -562,7 +569,7 @@ export class LlmGateway {
           }
           throw new LlmGatewayError("provider 流式调用失败", {
             code: error.code,
-            retryable: error.retryable,
+            retryable: !managed && error.retryable,
             params: error.params,
             attempts,
             usageEventIds,
