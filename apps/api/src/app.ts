@@ -116,7 +116,7 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
   app.route("/api/v1/projects", createMaterialRoutes(deps.materialService));
   app.route("/api/v1/projects", createProjectRoutes(deps));
   app.route("/api/v1/outlines", createOutlineRoutes(deps));
-  app.route("/api/v1/chapters", createChapterRoutes(deps));
+  app.route("/api/v1/chapters", createChapterRoutes(deps, cliEnabled));
   app.route("/api/v1/rules", createRuleRoutes(deps));
 
   // healthz 保持裸 { ok, service }（基础设施健康检查，不走业务 envelope、不经 auth）。

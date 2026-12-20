@@ -11,7 +11,7 @@ import { ConflictDialog, type ConflictSnapshot } from "../../ui/conflict-dialog.
 import type { AppStateAction } from "../../ui/app-state-model.ts";
 import { CopyText } from "../versions/copy-text.tsx";
 import type { ComparisonProps } from "../versions/local-comparison.tsx";
-import { conflictView, formalLabel, type ConflictCopy, type ConflictView } from "./draft-conflict.ts";
+import { conflictView, versionCaption, type ConflictCopy, type ConflictView } from "./draft-conflict.ts";
 import type { DraftSync } from "./draft-sync.ts";
 import type { DraftConflict } from "./sync-state.ts";
 import styles from "./conflict.module.css";
@@ -45,15 +45,27 @@ function snapshot(copy: ConflictCopy | undefined): ConflictSnapshot {
     ? { kind: "text", label: copy.label, content: copy.content }
     : { kind: "unavailable", label: "另一份正文", description: "当前没有其他可比较的正文。" };
 }
+function VersionCaption({ label, compareTo }: Readonly<{ label: string; compareTo?: string | null }>) {
+  const { description, number } = versionCaption(label, compareTo);
+  return (
+    <>
+      {description}
+      {number ? (
+        <details key={number}>
+          <summary>查看版本编号</summary>
+          <code>{number}</code>
+        </details>
+      ) : null}
+    </>
+  );
+}
 function Source({ copy, git }: Readonly<{ copy: ConflictCopy; git: string | null }>): React.ReactElement {
-  const origin = copy.origin
-    .split(" · ")
-    .map((item) => (git && item === formalLabel(git) ? "与当前正式版相同" : item))
-    .join(" · ");
   return (
     <div className={styles["source"]}>
       <CopyText label={`复制${copy.label}`} text={copy.content} />
-      <small>{origin}</small>
+      <div>
+        <VersionCaption label={copy.origin} compareTo={git} />
+      </div>
       {copy.updatedAt ? (
         <time dateTime={copy.updatedAt}>
           保存于 {new Date(copy.updatedAt).toLocaleString("zh-CN", { hour12: false })}
@@ -226,9 +238,9 @@ function Comparison({
               上次操作未完成，请重新核实版本和本机备份。
             </p>
           ) : null}
-          <p className={styles["current"]}>
-            <strong>当前版本</strong> · {view.current}
-          </p>
+          <div className={styles["current"]}>
+            <strong>当前版本</strong> · <VersionCaption label={view.current} />
+          </div>
           {comparing && pairs.length > 1 ? (
             <label>
               比较方向

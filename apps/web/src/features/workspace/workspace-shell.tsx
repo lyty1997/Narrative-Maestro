@@ -18,6 +18,7 @@ import { presentProjectStatus } from "../../api/statuses.ts";
 import { useWorkspaceUiStore } from "../../stores/workspace-ui-store.ts";
 import { AppState } from "../../ui/app-state.tsx";
 import { LogoutButton } from "../auth/components.tsx";
+import { LocalCliContext } from "../cli/local-context.ts";
 import { ExternalAssistant } from "../cli/external-assistant.tsx";
 import {
   WorkspaceActivityPublisherProvider,
@@ -624,7 +625,7 @@ export function WorkspaceShell({
       query={query}
       sidebarCollapsed={sidebarCollapsed}
     >
-      {children}
+      <LocalCliContext.Provider value={localCli}>{children}</LocalCliContext.Provider>
     </WorkspaceProjectBoundary>
   );
 }

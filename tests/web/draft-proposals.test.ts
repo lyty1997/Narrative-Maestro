@@ -12,7 +12,8 @@ import { setupEditorDialogs } from "../helpers/editor-dialog.ts";
 import { ProposalPreview } from "../../apps/web/src/features/editor/proposal-preview.tsx";
 import { it, expect, vi } from "vitest";
 import { AdoptionHistory } from "../../apps/web/src/features/editor/adoption-history.tsx";
-import { readLatest } from "../../apps/web/src/features/editor/proposal-api.ts";
+import { adoptedDraft } from "../../apps/web/src/features/cli/history-api.ts";
+import { readLatest, readCandidate } from "../../apps/web/src/features/editor/proposal-api.ts";
 import { createUuidV7 as uuid, ChapterWorkbenchSchema, SavedMaterialSchema } from "@narrative-maestro/shared";
 import {
   canUndo,
@@ -229,6 +230,7 @@ it("只按委托时的原区间替换。异章、过期、仅可对比、续写�
   }
 });
 
+vi.mock("../../apps/web/src/features/cli/history-api.ts", () => ({ adoptedDraft: vi.fn() }));
 vi.mock("../../apps/web/src/features/editor/proposal-api.ts", () => ({
   readLatest: vi.fn(),
   readCandidate: vi.fn().mockResolvedValue({ usage_mode: "none" })
@@ -262,6 +264,44 @@ it("首次从空白起稿再有正式版，回看仍按采纳前原件说明，�
   }
 });
 
+it("关闭本机协作后仍能找回原稿且不向站内或外部请求建议内容", async () => {
+  const f = new DraftFixture();
+  try {
+    const sync = await f.open(d.known);
+    const { current, detail, last } = sample("原句");
+    const old = readOriginal(
+      {
+        ...current,
+        last_adoption: {
+          adoption_id: last.adoption_id,
+          before_version_id: last.before_version_id,
+          chapter_revision: last.chapter_revision,
+          draft_revision: last.draft_revision,
+          cli_contribution_id: uuid()
+        }
+      },
+      SavedMaterialSchema.parse(detail)
+    );
+    const undo = vi.fn();
+    vi.mocked(readLatest).mockResolvedValueOnce(old);
+    vi.mocked(readCandidate).mockClear();
+    const view = render(
+      createElement(AdoptionHistory, { state: f.state, owner: sync.signal, enabled: true, undo })
+    );
+    try {
+      await view.findByText(/本机协作关闭/u);
+      expect(readCandidate).not.toHaveBeenCalled();
+      expect(adoptedDraft).not.toHaveBeenCalled();
+      expect(view.queryByText("当时选用的建议")).toBeNull();
+      fireEvent.click(view.getByRole("button", { name: "撤销这次采纳" }));
+      expect(undo).toHaveBeenCalledWith(old);
+    } finally {
+      view.unmount();
+    }
+  } finally {
+    f.close();
+  }
+});
 setupEditorDialogs();
 
 it("指定位置后不猜插入点。作者可以明确选开头，重新打开选择框不能沿用旧位置", async () => {

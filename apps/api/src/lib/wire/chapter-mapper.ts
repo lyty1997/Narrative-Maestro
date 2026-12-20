@@ -144,7 +144,9 @@ export function chapterWorkbenchToResource(current: Readonly<ChapterWorkbench>):
       : {
           last_adoption: last && {
             adoption_id: last.id,
-            writing_id: last.writingId,
+            ...(last.writingId !== undefined
+              ? { writing_id: last.writingId }
+              : { cli_contribution_id: last.cliContributionId }),
             before_version_id: last.beforeVersionId,
             chapter_revision: last.chapterRevision,
             draft_revision: last.resultRevision

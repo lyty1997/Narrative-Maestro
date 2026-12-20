@@ -33,8 +33,23 @@ export interface ConflictView {
   readonly cloudConflict: boolean;
 }
 
-export function formalLabel(git: string | null) {
-  return git === null ? "尚无正式版" : "正式版标识 " + git;
+const prefix = "正式版标识 ";
+function formalLabel(git: string | null) {
+  return git === null ? "尚无正式版" : prefix + git;
+}
+// 只拆分上面生成的展示文本。所有版本判断和写入仍使用原始快照。
+export function versionCaption(value: string, compareTo?: string | null) {
+  const parts = value.split(" · ");
+  const full = parts.find((part) => part.startsWith(prefix));
+  if (!full) return { description: value, number: null };
+  const number = full.slice(prefix.length);
+  const same = number === compareTo;
+  const description = parts
+    .flatMap((part) =>
+      part !== full ? [part] : compareTo === undefined ? [] : [same ? "与当前正式版相同" : "依据其他正式版"]
+    )
+    .join(" · ");
+  return { description, number: same ? null : number };
 }
 
 function chapterLabel(revision: number, git: string | null): string {

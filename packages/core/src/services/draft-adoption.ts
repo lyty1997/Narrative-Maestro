@@ -17,6 +17,8 @@ import type { IdempotentOutcome, TenantDb } from "../db/transaction.ts";
 import type { SaveDraftCommand } from "../domain/commands.ts";
 import type { ChapterRecord } from "../domain/records.ts";
 import { DomainError } from "../errors.ts";
+import { readReceived, requireReceived } from "./cli-contribution.ts";
+import type { AdoptionSource } from "../repositories/material-repository.ts";
 import type { DraftSaveResult } from "../repositories/chapter-repository.ts";
 import { checkDraftBasis, lockEditableChapter, saveLockedDraft } from "./chapter-draft.ts";
 import { requireVisibleChapter } from "./chapter-service-support.ts";
@@ -28,16 +30,14 @@ import { manuscriptCopy } from "./material-snapshot.ts";
 import { computeRequestHash } from "./request-hash.ts";
 import { readWriting } from "./writing-query.ts";
 
-export interface AdoptDraftCommand extends Readonly<
-  Omit<SaveDraftCommand, "draftContentTemp" | "adoptCurrentBase">
-> {
-  readonly writingId: string;
-  readonly baseSha256: string;
-  readonly action: "insert" | "replace";
-  readonly source: TextRange;
-  readonly target: TextRange;
-  readonly compared: boolean;
-}
+export type AdoptDraftCommand = AdoptionSource &
+  Readonly<Omit<SaveDraftCommand, "draftContentTemp" | "adoptCurrentBase">> & {
+    readonly baseSha256: string;
+    readonly action: "insert" | "replace";
+    readonly source: TextRange;
+    readonly target: TextRange;
+    readonly compared: boolean;
+  };
 export interface AdoptionReceipt {
   readonly adoptionId: string;
   readonly beforeVersionId: string;
@@ -68,6 +68,10 @@ async function visible(tx: TenantDb, ctx: TenantContext, cmd: AdoptDraftCommand)
     !(await tx.tenantMembers.isCurrentTenantMember(ctx.userId))
   )
     throw new DomainError("chapter.not_found", { params: { chapter_id: cmd.chapterId } });
+  if (cmd.cliContributionId !== undefined) {
+    await requireReceived(tx, projectId, cmd.cliContributionId, chapter.id);
+    return chapter;
+  }
   const candidate = await tx.writingAttempts.find({ id: cmd.writingId, projectId });
   if (
     candidate?.chapterId !== chapter.id ||
@@ -111,32 +115,48 @@ function originalText(current: ChapterRecord, file: ChapterVersionContent | null
   return file.content;
 }
 
-async function selected(
+async function writingCandidate(
   tx: TenantDb,
   ctx: TenantContext,
   deps: AdoptionDeps,
-  cmd: AdoptDraftCommand,
   chapter: ChapterRecord,
-  text: string
+  writingId: string
 ) {
-  const { source, target, action } = cmd;
   const proposal = await readWriting(
     tx,
     ctx,
-    { id: cmd.writingId, projectId: chapter.projectId },
+    { id: writingId, projectId: chapter.projectId },
     { writingSources: deps, contentSafetyService: deps.contentSafetyService },
     "delivery"
   );
   if (proposal.chapterId !== chapter.id) throw new DomainError("director.writing_not_found");
-  if (proposal.usageMode !== "apply" || sha256Hex(text) !== cmd.baseSha256) stale();
+  if (proposal.usageMode !== "apply") stale();
+  return {
+    text: proposal.text,
+    appendOnly: proposal.action === "continue",
+    selection: proposal.basis.workspace.selection
+  };
+}
+
+function selected(
+  cmd: AdoptDraftCommand,
+  text: string,
+  proposal: {
+    readonly text: string;
+    readonly appendOnly?: boolean;
+    readonly selection?: TextRange | null | undefined;
+  }
+) {
+  const { source, target, action } = cmd;
+  if (sha256Hex(text) !== cmd.baseSha256) stale();
   const total = z.util.codePointLength(text);
   const from = utf16Range(proposal.text, source),
     to = utf16Range(text, target);
   const whole = target.start === 0 && target.end === total;
   if (!from || !to || source.start >= source.end || (whole && !cmd.compared)) stale();
   if (action === "insert" ? target.start !== target.end : target.start === target.end && !whole) stale();
-  const selection = proposal.basis.workspace.selection;
-  if (proposal.action === "continue") {
+  const selection = proposal.selection;
+  if (proposal.appendOnly) {
     if (action !== "insert" || target.start !== total) stale();
   } else if (
     selection &&
@@ -172,12 +192,23 @@ export function createDraftAdoptions(deps: AdoptionDeps): AdoptionMethods {
           externalEffect: () => originalFile(deps, ctx, cmd, before)
         },
         async (tx, file) => {
-          if ((await tx.materials.lockCatalog(before.projectId, "update")) === null)
+          if (
+            (await tx.materials.lockCatalog(before.projectId, "update")) === null ||
+            !(await tx.materials.lockAdoptionOwner())
+          )
             throw new DomainError("chapter.not_found", { params: { chapter_id: cmd.chapterId } });
+          // 外部建议可能同时依据多章。先按统一顺序锁定所选材料，再按草稿保存顺序报告冲突。
+          const external =
+            cmd.cliContributionId !== undefined
+              ? await readReceived(tx, before.projectId, cmd.cliContributionId, cmd.chapterId)
+              : null;
           const current = await lockEditableChapter(tx, ctx, cmd.chapterId);
           if (current.projectId !== before.projectId) stale();
           await checkDraftBasis(deps, tx, ctx, current, cmd);
-          const content = await selected(tx, ctx, deps, cmd, current, originalText(current, file));
+          if (external?.stale) stale();
+          const proposal =
+            external ?? (await writingCandidate(tx, ctx, deps, current, cmd.writingId ?? stale()));
+          const content = selected(cmd, originalText(current, file), proposal);
           const prior = await tx.materials.retain({
             ...ctx,
             ...manuscriptCopy(current),
@@ -206,7 +237,9 @@ export function createDraftAdoptions(deps: AdoptionDeps): AdoptionMethods {
             id: adoptionId,
             chapterId: current.id,
             projectId: current.projectId,
-            writingId: cmd.writingId,
+            ...(cmd.writingId !== undefined
+              ? { writingId: cmd.writingId }
+              : { cliContributionId: cmd.cliContributionId }),
             beforeVersionId: prior.id,
             draftRevision: current.draftRevision,
             resultRevision: draft.draftRevision,

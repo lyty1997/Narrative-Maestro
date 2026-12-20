@@ -501,4 +501,38 @@ if output="$(psql_db "$TEST_DB" < "$adoption_down" 2>&1)"; then
 fi
 grep -Fq 'cannot remove draft adoptions' <<< "$output"
 expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM draft_adoptions")" "1" "保护采纳记录与原稿"
-echo "✓ 旧库升级、回退保护及 0020–0037 升级通过"
+link_migrations 38 38
+external_down=packages/core/migrations/0038_external_adoptions.down.sql
+for pass in 1 2; do
+  (cd "$TEST_ROOT" && bash scripts/db-migrate.sh)
+  expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM draft_adoptions WHERE writing_id IS NOT NULL AND cli_contribution_id IS NULL")" "1" "旧采纳不变"
+  if [[ "$pass" == 1 ]]; then
+    { cat "$external_down"
+      printf "DELETE FROM nm_meta.schema_migrations WHERE version='0038_external_adoptions';\n"
+    } | psql_db "$TEST_DB"
+    psql_db "$TEST_DB" < "$external_down"
+    expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT to_regprocedure('public.lock_draft_adoption_owner()') IS NULL")" "t" "回退时移除采纳专用的资格核对"
+    expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(writing_id) FROM draft_adoptions")" "1" "仅有站内采纳可无损回退"
+  fi
+done
+# 用管理员将隔离样本的建议切换成外部交付，检查降级不会清除引用或原稿。
+psql_db "$TEST_DB" <<'SQL'
+WITH permission AS (
+  INSERT INTO cli_grants(id,tenant_id,user_id,project_id,chapter_id,pair_code,session_digest,basis_id,
+    question,materials,target,allowed,created_at,expires_at)
+    SELECT gen_random_uuid(),tenant_id,user_id,project_id,chapter_id,repeat('A',43),repeat('a',64),gen_random_uuid(),
+      '另拟结局','[]','{}',ARRAY['draft'],now(),now()+interval '10 minutes' FROM draft_adoptions RETURNING *
+), received AS (
+  INSERT INTO cli_contributions(id,tenant_id,user_id,project_id,grant_id,basis_id,operation_id,kind,body,source)
+    SELECT gen_random_uuid(),tenant_id,user_id,project_id,id,basis_id,'018f0000-0000-7000-8000-000000000abc',
+      'draft','门开了。','external_cli' FROM permission RETURNING id
+)
+UPDATE draft_adoptions SET writing_id=NULL,cli_contribution_id=received.id FROM received;
+SQL
+if output="$(psql_db "$TEST_DB" < "$external_down" 2>&1)"; then
+  echo "✗ 0038 回退丢失外部采纳" >&2
+  exit 1
+fi
+grep -Fq 'cannot remove external adoptions' <<< "$output"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM draft_adoptions a JOIN cli_contributions c ON c.id=a.cli_contribution_id JOIN material_points p ON p.id=a.before_version_id")" "1" "保护外部建议和原稿"
+echo "✓ 旧库升级、回退保护及 0020–0038 升级通过"

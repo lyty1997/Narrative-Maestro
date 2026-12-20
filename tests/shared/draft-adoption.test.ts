@@ -5,7 +5,12 @@
  */
 
 import { expect, it } from "vitest";
-import { createUuidV7, DraftAdoptionRequestSchema, utf16Range } from "@narrative-maestro/shared";
+import {
+  createUuidV7,
+  LastAdoptionSchema,
+  DraftAdoptionRequestSchema,
+  utf16Range
+} from "@narrative-maestro/shared";
 
 it("以每个 Unicode 码点作为锚点，包含组合字符、换行与末尾插入，不擅自夹取越界值", () => {
   const text = "门🔑后\r\n🗝️𠮷e\u0301";
@@ -51,4 +56,38 @@ it("提交范围和完整依据，禁止越权更改候选正文或署名", () =
     { action: "approve" }
   ])
     expect(DraftAdoptionRequestSchema.safeParse({ ...input, ...change }).success).toBe(false);
+});
+
+it("外部交付和站内建议只能保留其一，提交和重登查回使用相同规则", () => {
+  const input = {
+    chapter_revision: 1,
+    draft_revision: 2,
+    base_git_ref: null,
+    draft_session_id: createUuidV7(),
+    base_sha256: "a".repeat(64),
+    action: "insert",
+    target: { start: 0, end: 0 },
+    source: { start: 0, end: 2 }
+  };
+  const history = {
+    adoption_id: createUuidV7(),
+    before_version_id: createUuidV7(),
+    chapter_revision: 1,
+    draft_revision: 3
+  };
+  const writing_id = createUuidV7(),
+    cli_contribution_id = createUuidV7();
+  for (const ref of [{ writing_id }, { cli_contribution_id }]) {
+    expect(DraftAdoptionRequestSchema.parse({ ...input, ...ref })).toEqual({ ...input, ...ref });
+    expect(LastAdoptionSchema.parse({ ...history, ...ref })).toEqual({ ...history, ...ref });
+  }
+  for (const ref of [
+    {},
+    { cli_contribution_id, writing_id },
+    { cli_contribution_id, source_ranges: [] },
+    { cli_contribution_id: null }
+  ]) {
+    expect(DraftAdoptionRequestSchema.safeParse({ ...input, ...ref }).success).toBe(false);
+    expect(LastAdoptionSchema.safeParse({ ...history, ...ref }).success).toBe(false);
+  }
 });

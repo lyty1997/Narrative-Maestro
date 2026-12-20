@@ -25,13 +25,16 @@ export function unresolvedReviewChecks(review: AutoReviewSummary | null): z.infe
   if (review?.status === "failed") return ["review_failed"];
   return [];
 }
-export const LastAdoptionSchema = z.strictObject({
+const lastAdoption = z.strictObject({
   adoption_id: UuidSchema,
-  writing_id: UuidSchema,
   before_version_id: UuidSchema,
   chapter_revision: Revision,
   draft_revision: Revision.min(2)
 });
+export const LastAdoptionSchema = z.union([
+  lastAdoption.extend({ writing_id: UuidSchema }),
+  lastAdoption.extend({ cli_contribution_id: UuidSchema })
+]);
 export type LastAdoption = z.infer<typeof LastAdoptionSchema>;
 export const ChapterWorkbenchSchema = z
   .strictObject({

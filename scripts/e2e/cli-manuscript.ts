@@ -201,5 +201,36 @@ async function prepare(
       );
     });
   }
-  return { id, path: a.path, url, chapterId, draft, save, audit, verifyConversation };
+  async function approveOriginal() {
+    return sql.begin(async (tx) => {
+      await guard(tx);
+      const decision = createUuidV7();
+      const created =
+        await tx`INSERT INTO chapter_decisions(id,tenant_id,project_id,chapter_id,user_id,version_id,git_ref,mode)
+      SELECT ${decision},tenant_id,project_id,chapter_id,created_by_user_id,id,git_ref,'direct' FROM chapter_versions
+      WHERE chapter_id=${chapterId} AND project_id=${id} AND git_ref=${sha} RETURNING id`;
+      assert.equal(created.length, 1);
+      return decision;
+    });
+  }
+  async function adoptions() {
+    return sql.begin(async (tx) => {
+      await guard(tx);
+      const rows = await tx`SELECT id,writing_id,cli_contribution_id,before_version_id,result_revision
+        FROM draft_adoptions WHERE chapter_id=${chapterId} ORDER BY result_revision`;
+      return Array.from(rows);
+    });
+  }
+  return {
+    id,
+    path: a.path,
+    url,
+    chapterId,
+    draft,
+    save,
+    audit,
+    verifyConversation,
+    approveOriginal,
+    adoptions
+  };
 }

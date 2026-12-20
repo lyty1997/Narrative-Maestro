@@ -13,8 +13,8 @@ import {
   type CliContributionReceipt
 } from "@narrative-maestro/shared";
 import { presentApiError } from "../../api/errors.ts";
-import { createQueryOperationContextOwner } from "../../api/query-options.ts";
-import { contributionDetail, contributionPage, type HistoryFilter } from "./history-api.ts";
+import { reading, useContributions } from "./use-contributions.ts";
+import { contributionDetail, type HistoryFilter } from "./history-api.ts";
 import type { CliLifetime } from "./lifetime.ts";
 import { materialKey, materialLabel, type SelectionMenu } from "./materials.ts";
 import styles from "./assistant.module.css";
@@ -32,12 +32,6 @@ function targetName(id: string | null, menu: SelectionMenu | null): string {
 }
 function received(when: string): string {
   return new Date(when).toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "medium", hour12: false });
-}
-function reading(owner: CliLifetime, controller: AbortController) {
-  owner.check();
-  const signal = AbortSignal.any([owner.signal, controller.signal]);
-  const context = createQueryOperationContextOwner()(AbortSignal.any([signal, AbortSignal.timeout(20000)]));
-  return { signal, context };
 }
 function ReadSuggestion({
   projectId,
@@ -130,6 +124,9 @@ function ReadSuggestion({
                 : "交回时已单独保存，未改动你的稿件。"}
             </p>
           </div>
+          {receipt.kind === "draft" && !suggestion.stale ? (
+            <p>想采用这份稿子，请在对应章节打开「外部助手的候选稿」，对比后再确认。</p>
+          ) : null}
           <div className={styles["manuscript"]} role="document" aria-label="建议原文">
             {suggestion.text}
           </div>
@@ -143,43 +140,7 @@ interface ResultsProps extends Omit<Props, "back"> {
   readonly open: (receipt: CliContributionReceipt) => void;
 }
 function Results({ projectId, filter, menu, owner, open }: ResultsProps): React.ReactElement {
-  const [rows, setRows] = React.useState<CliContributionReceipt[]>([]);
-  const [cursor, setCursor] = React.useState<string | null>(null);
-  const [next, setNext] = React.useState<string | null>(null);
-  const [busy, setBusy] = React.useState(true);
-  const [error, setError] = React.useState("");
-  const visited = React.useRef(new Set<string>());
-  const seen = React.useRef(new Set<string>());
-  React.useEffect(() => {
-    const controller = new AbortController();
-    const { signal, context } = reading(owner, controller);
-    void contributionPage(projectId, filter, cursor, context)
-      .then((page) => {
-        if (signal.aborted) return;
-        owner.check();
-        if (
-          (page.next && visited.current.has(page.next)) ||
-          page.items.some((row) => seen.current.has(row.contribution_id))
-        )
-          throw new Error("建议列表已变化");
-        for (const row of page.items) seen.current.add(row.contribution_id);
-        if (page.next) visited.current.add(page.next);
-        setRows((existing) => [...existing, ...page.items]);
-        setNext(page.next);
-      })
-      .catch((reason: unknown) => {
-        if (signal.aborted) return;
-        setRows([]);
-        setNext(null);
-        setError(presentApiError(reason).message + " 请重新查找。");
-      })
-      .finally(() => {
-        if (!signal.aborted) setBusy(false);
-      });
-    return () => {
-      controller.abort();
-    };
-  }, [projectId, filter, cursor, owner]);
+  const { rows, next, busy, error, more } = useContributions(projectId, filter, owner);
   return (
     <div className={styles["results"]}>
       {error ? <p role="alert">{error}</p> : null}
@@ -209,14 +170,7 @@ function Results({ projectId, filter, menu, owner, open }: ResultsProps): React.
         </p>
       ) : null}
       {next ? (
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() => {
-            setBusy(true);
-            setCursor(next);
-          }}
-        >
+        <button type="button" disabled={busy} onClick={more}>
           查看更多建议
         </button>
       ) : null}

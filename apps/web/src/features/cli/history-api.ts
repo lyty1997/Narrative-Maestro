@@ -87,3 +87,20 @@ export async function contributionDetail(
   }
   return data;
 }
+
+export async function adoptedDraft(
+  projectId: string,
+  chapterId: string,
+  id: string,
+  context: RequestContext
+): Promise<string> {
+  const { data } = await requestJson(detail, { input: { projectId, id }, context });
+  if (
+    data.kind !== "draft" ||
+    data.project_id !== projectId ||
+    data.chapter_id !== chapterId ||
+    data.contribution_id !== id
+  )
+    throw new Error("未取得上次采纳的候选稿");
+  return data.text;
+}

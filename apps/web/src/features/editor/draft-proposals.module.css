@@ -60,6 +60,8 @@
   height: 1.15rem;
 }
 .actions button {
+  max-width: 100%;
+  overflow-wrap: anywhere;
   font: inherit;
   font-weight: 600;
   color: #20533d;
@@ -70,6 +72,7 @@
   min-height: 2.75rem;
   cursor: pointer;
 }
+.actions button[aria-pressed="true"],
 .actions button[aria-expanded="true"],
 .draft .actions button:first-child {
   color: white;

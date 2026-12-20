@@ -6,6 +6,8 @@
 
 "use client";
 import * as React from "react";
+import { LocalCliContext } from "../cli/local-context.ts";
+import { ExternalDrafts } from "./external-drafts.tsx";
 import { AdoptionHistory } from "./adoption-history.tsx";
 import { DirectorRequests } from "./director-requests.tsx";
 import type { DraftSync } from "./draft-sync.ts";
@@ -24,10 +26,15 @@ interface Props {
 }
 
 export function DraftProposals({ sync, state, writable, canWrite, restoreEmpty }: Props): React.ReactNode {
-  const [talk, open] = React.useState(false);
-  const [history, review] = React.useState(false);
+  const localCli = React.useContext(LocalCliContext);
+  const [panel, open] = React.useState<"talk" | "external" | "history" | null>(null);
   const [candidate, choose] = React.useState<Candidate | null>(null);
   const [notice, say] = React.useState("");
+  function toggle(name: NonNullable<typeof panel>) {
+    say("");
+    choose(null);
+    open(name === panel ? null : name);
+  }
   const enabled = writable && synced(state);
   const current = () => enabled && state === sync.getSnapshot() && canWrite() && sync.isProtected();
   async function replace(content: string, preview?: Comparison) {
@@ -40,8 +47,7 @@ export function DraftProposals({ sync, state, writable, canWrite, restoreEmpty }
       return;
     }
     choose(null);
-    open(false);
-    review(false);
+    open(null);
     say(preview ? "已采用到工作稿。可查看原稿或撤销。" : "已恢复采纳前的工作稿。");
   }
   function undo(entry: Original) {
@@ -57,41 +63,56 @@ export function DraftProposals({ sync, state, writable, canWrite, restoreEmpty }
       <div className={styles["actions"]}>
         <button
           type="button"
-          aria-expanded={talk}
+          aria-expanded={panel === "talk"}
           onClick={() => {
-            open(!talk);
-            review(false);
-            say("");
+            toggle("talk");
           }}
         >
           和 Director 商量
         </button>
+        {localCli ? (
+          <button
+            type="button"
+            aria-expanded={panel === "external"}
+            onClick={() => {
+              toggle("external");
+            }}
+          >
+            外部助手的候选稿
+          </button>
+        ) : null}
         <button
           type="button"
-          aria-expanded={history}
+          aria-expanded={panel === "history"}
           onClick={() => {
-            review(!history);
-            open(false);
-            say("");
+            toggle("history");
           }}
         >
           查看上次采纳
         </button>
       </div>
       {notice ? <p role="status">{notice}</p> : null}
-      {talk ? (
+      {panel === "talk" || (panel === "external" && localCli) ? (
         <section className={styles["panel"]} aria-label="写作建议">
-          <DirectorRequests
-            state={state}
-            owner={sync.signal}
-            enabled={enabled}
-            current={current}
-            choose={choose}
-          />
-          {!enabled ? <p>等当前修改保存后，就能按这份稿子商量。</p> : null}
+          {panel === "external" ? (
+            <ExternalDrafts state={state} owner={sync.signal} choose={choose} candidate={candidate} />
+          ) : (
+            <>
+              <DirectorRequests
+                state={state}
+                owner={sync.signal}
+                enabled={enabled}
+                current={current}
+                choose={choose}
+              />
+              {!enabled ? <p>等当前修改保存后，就能按这份稿子商量。</p> : null}
+            </>
+          )}
           {candidate ? (
             <ProposalPreview
-              key={candidate.ref.writing_id}
+              key={
+                "writing_id" in candidate.ref ? candidate.ref.writing_id : candidate.ref.cli_contribution_id
+              }
               state={state}
               candidate={candidate}
               enabled={enabled}
@@ -104,7 +125,7 @@ export function DraftProposals({ sync, state, writable, canWrite, restoreEmpty }
           ) : null}
         </section>
       ) : null}
-      {history ? (
+      {panel === "history" ? (
         <AdoptionHistory
           key={state.snapshot.baseline.draft_revision}
           state={state}

@@ -29,21 +29,23 @@ export interface PlanDetail extends PlanVersion {
 }
 export type LinkPlanInput = Omit<PlanDetail, "createdAt"> &
   Pick<TenantContext, "tenantId" | "userId"> & { readonly traceId: string };
-export interface AdoptionInput extends Pick<TenantContext, "tenantId" | "userId"> {
-  readonly id: string;
-  readonly projectId: ProjectId;
-  readonly chapterId: ChapterId;
-  readonly writingId: string;
-  readonly beforeVersionId: string;
-  readonly chapterRevision: number;
-  readonly draftRevision: number;
-  readonly resultRevision: number;
-}
-export type LastDraftAdoption = Pick<
-  AdoptionInput,
-  "id" | "writingId" | "beforeVersionId" | "chapterRevision" | "resultRevision"
->;
+export type AdoptionSource =
+  | { readonly writingId: string; readonly cliContributionId?: never }
+  | { readonly cliContributionId: string; readonly writingId?: never };
+export type AdoptionInput = AdoptionSource &
+  Pick<TenantContext, "tenantId" | "userId"> & {
+    readonly id: string;
+    readonly projectId: ProjectId;
+    readonly chapterId: ChapterId;
+    readonly beforeVersionId: string;
+    readonly chapterRevision: number;
+    readonly draftRevision: number;
+    readonly resultRevision: number;
+  };
+export type LastDraftAdoption = AdoptionSource &
+  Pick<AdoptionInput, "id" | "beforeVersionId" | "chapterRevision" | "resultRevision">;
 export interface MaterialRepository extends MaterialHistoryRepository {
+  lockAdoptionOwner(): Promise<boolean>;
   latestAdoption(projectId: ProjectId, chapterId: ChapterId): Promise<LastDraftAdoption | null>;
   recordAdoption(input: AdoptionInput): Promise<void>;
   // 先锁有权操作的作品，获取关联时的目录基线。读和回放只持共享锁。

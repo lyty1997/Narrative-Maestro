@@ -126,6 +126,7 @@ async function race(page: Page, b: Book, env: Env, question: string, id: string,
     assert.ok(keys.every((k) => k.startsWith("chapter.draft.adopt:")) && new Set(keys).size === 2);
     const second = DraftAdoptionRequestSchema.parse(delayed.postDataJSON());
     for (const input of [selected.input, second]) {
+      assert.ok("writing_id" in input);
       assert.equal(input.writing_id, id);
       assert.equal(input.draft_revision, 5);
       assert.equal(input.action, "replace");
@@ -178,6 +179,7 @@ export async function verifyAdoptionJourney(page: Page, env: Env, title: string,
   const key = await b.apply();
   assert.deepEqual(key.input.target, { start: 1, end: 2 });
   assert.equal(key.input.action, "replace");
+  assert.ok("writing_id" in key.input);
   assert.equal(key.input.writing_id, id);
   const changed = await b.at();
   assert.equal(changed.draft.draft_content_temp, "门钟后");

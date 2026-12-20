@@ -66,6 +66,7 @@ interface ResponseData {
   readonly cache: string | null;
 }
 export interface CliFixture {
+  readonly cliService: ReturnType<typeof createCliService>;
   readonly admin: postgres.Sql;
   readonly leaseService: DirectorMainTurnLeaseService;
   readonly origin: string;
@@ -166,6 +167,7 @@ export async function openCliFixture(
     return {
       admin,
       leaseService,
+      cliService,
       origin,
       close,
       logout: (token) => authService.endSession(token),

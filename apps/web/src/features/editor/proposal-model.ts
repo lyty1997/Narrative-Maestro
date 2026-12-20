@@ -17,7 +17,7 @@ import type { ActiveDraftState } from "./sync-state.ts";
 import { spliceSelection, whole } from "./proposal-selection.ts";
 
 export interface Candidate {
-  readonly ref: { readonly writing_id: string };
+  readonly ref: { readonly writing_id: string } | { readonly cli_contribution_id: string };
   readonly chapterId: string;
   readonly basis: LocalBasis;
   readonly text: string;

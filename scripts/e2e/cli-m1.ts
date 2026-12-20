@@ -14,6 +14,10 @@ import {
 } from "@narrative-maestro/shared";
 import type { Page } from "playwright-core";
 import { z } from "zod";
+import { mkdtemp } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { verifyExternalAdoption } from "./cli-adoption.ts";
 import { checkBrowsers, api, env } from "./cli-browser.ts";
 import { useSample, type SampleBook } from "./cli-manuscript.ts";
 import { authorize, revoke, viewProducts, checkSample, type Product } from "./cli-approval.ts";
@@ -138,6 +142,8 @@ async function switchAuthor(page: Page, book: SampleBook, twin: string) {
   await checkSample(book, before, [], before.messages, before.pending + 1);
 }
 
+const shots = await mkdtemp(join(tmpdir(), "nm-cli-adopt-"));
+console.log("外部候选验收目录", shots);
 await checkBrowsers(async (context, peer, width) => {
   const title = "冬夜渡口 · " + String(width);
   const twin = await author(peer.request, title, true);
@@ -236,5 +242,14 @@ await checkBrowsers(async (context, peer, width) => {
       "工作稿和 Git 旧版不变，讨论、候选、意见各 1，主消息、正式报告、调用用量与预留均为 0。"
     );
     console.log("已核对只存待办、终止前台进程、网页待答、收回、重登及待答期间跨窗口换号。");
+    await signOut(page);
+    await page.close();
+  });
+  await useSample(context.request, title + " · 选稿", async (book) => {
+    const page = await context.newPage();
+    const errors: string[] = [];
+    page.on("pageerror", (e) => errors.push(e.name));
+    await verifyExternalAdoption(page, book, shots);
+    assert.deepEqual(errors, []);
   });
 });

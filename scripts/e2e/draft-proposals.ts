@@ -156,6 +156,7 @@ export async function verifyProposals(page: Page, env: Env, title: string, shots
   await capture(shots, "proposal", dialog);
   const { input, result } = await apply();
   assert.deepEqual(input.source, { start: offset, end: offset + 2 });
+  assert.ok("writing_id" in input);
   assert.equal(input.writing_id, id);
   assert.equal(input.action, "insert");
   assert.deepEqual(input.target, { start: Array.from(text).length, end: Array.from(text).length });
@@ -244,7 +245,12 @@ export async function verifyProposals(page: Page, env: Env, title: string, shots
     await candidate.waitFor();
     await button(page, "对比原稿").click();
     const saved = await apply();
-    assert.ok(saved.input.compared && saved.input.action === "replace" && saved.input.writing_id === version);
+    assert.ok(
+      saved.input.compared &&
+        saved.input.action === "replace" &&
+        "writing_id" in saved.input &&
+        saved.input.writing_id === version
+    );
     const adopted = await at();
     assert.ok(adopted.draft.draft_content_temp === proposal);
     await button(page, "查看上次采纳").click();

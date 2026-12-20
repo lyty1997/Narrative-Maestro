@@ -108,7 +108,7 @@ function requireGitRef(value: string | undefined, field: string): string {
   return parsed.data;
 }
 
-export function createChapterRoutes(deps: Readonly<ChapterRouteDeps>): Hono<AppEnv> {
+export function createChapterRoutes(deps: Readonly<ChapterRouteDeps>, cliEnabled = false): Hono<AppEnv> {
   const routes = new Hono<AppEnv>();
 
   // GET /api/v1/chapters/{chapterId}：单个章节（不存在 / 软删 / 跨租户 → chapter.not_found）。
@@ -152,12 +152,15 @@ export function createChapterRoutes(deps: Readonly<ChapterRouteDeps>): Hono<AppE
   routes.post("/:chapterId/draft/adoptions", async (c) => {
     const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found", "chapter_id").toLowerCase();
     const body = await parseJsonBody(c, DraftAdoptionRequestSchema, { strictUtf8: true });
+    if (!cliEnabled && "cli_contribution_id" in body) throw new AppError("cli.resource_not_found");
     const result = await deps.materialService.adoptDraft(
       c.get("tenantContext"),
       c.get("requestContext"),
       {
         chapterId,
-        writingId: body.writing_id.toLowerCase(),
+        ...("writing_id" in body
+          ? { writingId: body.writing_id.toLowerCase() }
+          : { cliContributionId: body.cli_contribution_id.toLowerCase() }),
         expectedRevision: body.chapter_revision,
         expectedDraftRevision: body.draft_revision,
         expectedBaseGitRef: body.base_git_ref,

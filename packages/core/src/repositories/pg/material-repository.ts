@@ -39,12 +39,17 @@ function plan(target: PlanTarget) {
   return and(owner, eq(versions.projectId, target.projectId), eq(versions.ruleId, target.ruleId));
 }
 export class PgMaterialRepository extends PgMaterialHistory implements MaterialRepository {
+  async lockAdoptionOwner(): Promise<boolean> {
+    const [row] = await this.tx.execute(sql`select public.lock_draft_adoption_owner() as allowed`);
+    return row?.["allowed"] === true;
+  }
   async latestAdoption(projectId: ProjectId, chapterId: ChapterId): Promise<LastDraftAdoption | null> {
     const a = draftAdoptions;
     const [row] = await this.tx
       .select({
         id: a.id,
         writingId: a.writingId,
+        cliContributionId: a.cliContributionId,
         beforeVersionId: a.beforeVersionId,
         chapterRevision: a.chapterRevision,
         resultRevision: a.resultRevision
@@ -60,7 +65,11 @@ export class PgMaterialRepository extends PgMaterialHistory implements MaterialR
       )
       .orderBy(desc(a.resultRevision))
       .limit(1);
-    return row ?? null;
+    if (!row) return null;
+    const { writingId, cliContributionId, ...rest } = row;
+    if (writingId !== null && cliContributionId === null) return { ...rest, writingId };
+    if (cliContributionId !== null && writingId === null) return { ...rest, cliContributionId };
+    throw new Error("采纳记录未指向唯一建议");
   }
   async recordAdoption(input: AdoptionInput): Promise<void> {
     await this.tx.insert(draftAdoptions).values(input);

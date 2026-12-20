@@ -95,6 +95,9 @@ describe("#211 查看和复制不会授权", () => {
       expect(popup()).toHaveTextContent("章节第 8 版");
       expect(popup().querySelector("time")).toHaveAttribute("datetime", draft.draft_updated_at);
       expect(popup()).toHaveTextContent(SHA);
+      const number = popup().querySelector("details code");
+      expect(number).toHaveTextContent(SHA);
+      expect(number).not.toBeVisible();
       expect(popup()).not.toHaveTextContent(backup.content);
       expect(screen.queryByRole("button", { name: accept })).toBeNull();
       expect(screen.queryByRole("button", { name: adopt })).toBeNull();

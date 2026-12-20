@@ -372,7 +372,8 @@ export const materialPoints = pgTable("material_points", {
 export const draftAdoptions = pgTable("draft_adoptions", {
   ...pointIdentity(),
   chapterId: uuid("chapter_id").notNull(),
-  writingId: uuid("writing_id").notNull(),
+  writingId: uuid("writing_id"),
+  cliContributionId: uuid("cli_contribution_id"),
   beforeVersionId: uuid("before_version_id").notNull(),
   chapterRevision: integer("chapter_revision").notNull(),
   draftRevision: integer("draft_revision").notNull(),

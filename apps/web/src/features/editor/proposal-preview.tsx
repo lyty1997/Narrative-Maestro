@@ -160,7 +160,11 @@ export function ProposalPreview({
           </p>
         </>
       ) : (
-        <p role="status">这份建议针对之前的稿子。可以对照，当前正文会保留。</p>
+        <p role="status">
+          {"cli_contribution_id" in candidate.ref
+            ? "原稿或参考材料已有变化。可以对照，当前正文会保留。"
+            : "这份建议针对之前的稿子。可以对照，当前正文会保留。"}
+        </p>
       )}
       <div className={styles["actions"]}>
         {valid ? (
