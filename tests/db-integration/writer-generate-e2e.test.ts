@@ -23,6 +23,7 @@ import {
   ReviewReportSummarySchema,
   RuleResourceSchema
 } from "@narrative-maestro/shared";
+import { journeys, verifyJourney } from "./writing-journey.ts";
 import { readSseChunks } from "./writer-sse.ts";
 
 import { createApp } from "../../apps/api/src/app.ts";
@@ -163,6 +164,14 @@ describe.skipIf(!giteaConfigured)("#127 Track B mock API 真依赖 e2e", () => {
     for (const repo of createdRepos) await deleteRepoBestEffort(repo);
     if (ready) await container.close();
   });
+
+  it.each(journeys)(
+    "#380 主会话委托与原稿回读 %s",
+    async (mode) => {
+      await verifyJourney({ container, app, login, cleanup: (id) => createdRepos.push(id) }, mode);
+    },
+    95000
+  );
 
   it("Director 多轮与显式推进 → Writer → Reviewer → USER_REVIEW → 显式 APPROVED", async () => {
     const session = await login();
