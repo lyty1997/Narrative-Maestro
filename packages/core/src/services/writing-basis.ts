@@ -1,0 +1,241 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：同一处核对章、草稿依据与已授权范围，事务外只取冻结的正式版本。
+ */
+
+import type { TenantContext } from "../context.ts";
+import type { TenantDb } from "../db/transaction.ts";
+import type { ChapterWorkspaceInput, WritingAction, WritingBasis } from "../domain/director-writing.ts";
+import type { ChapterService } from "./chapter-service.ts";
+import { DomainError } from "../errors.ts";
+import {
+  chapterRevisionConflict,
+  draftBaseConflict,
+  makeChapterConflictError,
+  type ChapterConflictCurrentMapper
+} from "./chapter-conflict.ts";
+import { canWriteLockedDraft } from "./draft-write-guard.ts";
+import { jsonValuesEqual } from "./json-semantics.ts";
+
+export interface WritingSources {
+  readonly chapterService: Pick<ChapterService, "getVersion">;
+  readonly toChapterConflictCurrent: ChapterConflictCurrentMapper;
+}
+
+// 自由对话的权限上限只来自本轮独立祈使句。引述、假设、提问和其他目标留在讨论，
+// 结构回复也不能把讨论升级为委托。按钮本身已经表达了作者选择的动作。
+export function authorizedAction(
+  w: ChapterWorkspaceInput,
+  question: string,
+  first: boolean
+): WritingAction | null {
+  if (w.action === "discuss") return null;
+  if (w.action !== "auto") return w.action;
+  const request = question
+    .trim()
+    .replace(/[。！!]+$/u, "")
+    .trim()
+    .replace(/^(?:请你|请|麻烦你|麻烦)?(?:帮我|替我|给我|为我)?(?:直接|现在)?/u, "");
+  if (
+    /^(?:起草|写|写出|写好|写一版|代写)(?:本章|这一章|这章|当前章)(?:的)?(?:正文|初稿|第一稿)?(?:吧)?$/u.test(
+      request
+    ) ||
+    (first && /^(?:起草|写|写出|写好|代写)第[一1]章(?:正文|初稿|第一稿)?(?:吧)?$/u.test(request))
+  )
+    return "draft";
+  if (
+    /^(?:(?:照着|接着|按)(?:我的稿子|这篇稿子|本章|我的手稿|这段|原文))?(?:续写|接着写|接下去|继续写|往下写|接着往下写)(?:本章|这章|下去|一段)?(?:吧)?$/u.test(
+      request
+    )
+  )
+    return "continue";
+  if (/^(?:重写|改写)(?:本章|这章|这一章|当前章)(?:吧)?$/u.test(request) && w.scope !== "selection")
+    return "rewrite";
+  if (
+    /^(?:重写|改写)(?:选段|选中部分|选中的文字|这段|这一段)(?:吧)?$/u.test(request) &&
+    w.scope === "selection"
+  )
+    return "rewrite";
+  return null;
+}
+
+export async function requireWritingTarget(
+  tx: TenantDb,
+  projectId: string,
+  chapterId: string,
+  mode: "share" | "update"
+) {
+  if ((await tx.materials.lockCatalog(projectId, mode)) === null)
+    throw new DomainError("project.not_found", { params: { project_id: projectId } });
+  const chapter = await tx.chapters.findChapterById(chapterId);
+  if (
+    chapter?.projectId !== projectId ||
+    chapter.deletedAt !== null ||
+    !(await tx.volumes.findActiveById(chapter.volumeId))
+  )
+    throw new DomainError("chapter.not_found", { params: { chapter_id: chapterId } });
+}
+
+// 事务内只固定引用，锁定顺序跟随作品、原章、关联、任务，模型和文件 I/O 均在事务外。
+export async function lockWritingBasis(
+  tx: TenantDb,
+  ctx: TenantContext,
+  projectId: string,
+  w: ChapterWorkspaceInput,
+  question: string,
+  sources: WritingSources
+) {
+  await requireWritingTarget(tx, projectId, w.chapterId, "update");
+  const project = await tx.projects.findProjectById(projectId);
+  if (project?.deletedAt !== null) throw new DomainError("project.not_found");
+  if (project.status !== "INSPIRATION" && project.status !== "OUTLINE")
+    throw new DomainError("project.invalid_transition", {
+      params: { from_status: project.status, to_status: "OUTLINE" }
+    });
+  const chapter = await tx.chapters.lockChapterForDraftWrite(w.chapterId);
+  if (chapter?.projectId !== projectId)
+    throw new DomainError("chapter.not_found", { params: { chapter_id: w.chapterId } });
+  const map = sources.toChapterConflictCurrent;
+  if (chapter.draftRevision !== w.draftRevision)
+    throw makeChapterConflictError(map, {
+      code: "chapter.draft_revision_conflict",
+      chapter,
+      expectedRevision: w.draftRevision
+    });
+  if (chapter.revision !== w.chapterRevision)
+    throw await chapterRevisionConflict(map, ctx, tx, chapter, w.chapterRevision);
+  if (chapter.gitRef !== w.baseGitRef)
+    throw makeChapterConflictError(map, {
+      code: "chapter.git_ref_conflict",
+      chapter,
+      expectedGitRef: w.baseGitRef,
+      actualGitRef: chapter.gitRef
+    });
+  const conflict = draftBaseConflict(map, chapter);
+  if (conflict) throw conflict;
+  if (chapter.gitRef !== null && chapter.currentVersionId === null)
+    throw makeChapterConflictError(map, { code: "chapter.draft_base_conflict", chapter, reason: "unknown" });
+  if (!(await canWriteLockedDraft(tx, ctx, chapter)))
+    throw new DomainError("chapter.edit_not_allowed", {
+      params: { chapter_id: w.chapterId, status: chapter.status }
+    });
+  const book = w.scope === "book",
+    selected = w.scope === "selection";
+  const link = selected ? null : await tx.writings.linkedPlan(projectId, w.chapterId);
+  const rule = link ? await tx.rules.lockRuleForReviewBasis(link.id) : null;
+  if (link && (rule?.projectId !== projectId || rule.deletedAt !== null))
+    throw new DomainError("rule.not_found", { params: { rule_id: link.id } });
+  const outlines = book ? await tx.outlines.listActiveByProject(projectId) : [];
+  const current = book ? await tx.chapterVersions.readCurrentApproval(chapter.id) : null;
+  if (book && !current) throw new DomainError("chapter.not_found", { params: { chapter_id: chapter.id } });
+  const earlier = book ? await tx.writings.preceding(projectId, chapter.id) : [];
+  const previous = [];
+  for (const id of earlier) {
+    const r = await tx.chapterVersions.readCurrentApproval(id);
+    if (r?.approval && r.chapter.gitRef && r.chapter.projectId === projectId)
+      previous.push({
+        id,
+        decisionId: r.approval.id,
+        versionId: r.approval.versionId,
+        gitRef: r.chapter.gitRef
+      });
+  }
+  const report =
+    book && chapter.gitRef
+      ? await tx.reviewReports.findLatestByChapter(projectId, chapter.id, chapter.gitRef)
+      : null;
+  const basis: WritingBasis = {
+    v: 1,
+    workspace: w,
+    stage: project.status,
+    action: authorizedAction(w, question, book && earlier.length === 0),
+    versionId: chapter.currentVersionId,
+    hasDraft: chapter.draftContentTemp !== null,
+    storyOrderRevision: current?.storyOrderRevision ?? null,
+    plan: rule && link ? { ...link, revision: rule.revision } : null,
+    outlines: outlines.map(({ id, revision }) => ({ id, revision })),
+    previous,
+    reportId: report?.id ?? null
+  };
+  return {
+    basis,
+    draft: chapter.draftContentTemp,
+    materials: selected
+      ? {}
+      : {
+          title: chapter.title,
+          ...(rule
+            ? {
+                plan: {
+                  plot: rule.detailedOutline,
+                  narration: rule.writingConstraints,
+                  ending: rule.hookDesign
+                }
+              }
+            : {}),
+          ...(book
+            ? {
+                outlines: outlines.map(({ title, body }) => ({ title, body })),
+                report: report?.issues.map((i) => i.summary) ?? []
+              }
+            : {})
+        }
+  };
+}
+
+export type WritingContext = Awaited<ReturnType<typeof lockWritingBasis>>;
+export async function loadWritingMaterials(
+  ctx: TenantContext,
+  sources: WritingSources,
+  current: WritingContext
+) {
+  const { basis, draft } = current;
+  const w = basis.workspace;
+  async function version(id: string, sha: string, versionId: string | null) {
+    const result = await sources.chapterService.getVersion(ctx, id, sha);
+    if (
+      result.version.id !== versionId ||
+      result.version.gitRef !== sha ||
+      result.version.chapterId !== id ||
+      result.version.tenantId !== ctx.tenantId
+    )
+      throw new DomainError("gitea.version_not_found", { params: { chapter_id: id, sha } });
+    return result.content;
+  }
+  const text =
+    draft ?? (w.baseGitRef === null ? "" : await version(w.chapterId, w.baseGitRef, basis.versionId));
+  if (w.scope === "selection") {
+    const chars = Array.from(text),
+      r = w.selection;
+    if (
+      !r ||
+      !Number.isSafeInteger(r.start) ||
+      !Number.isSafeInteger(r.end) ||
+      r.start < 0 ||
+      r.end <= r.start ||
+      r.end > chars.length
+    )
+      throw new DomainError("request.validation_failed", { params: { field: "workspace.selection" } });
+    return { selection: chars.slice(r.start, r.end).join("") };
+  }
+  const previous = await Promise.all(basis.previous.map((c) => version(c.id, c.gitRef, c.versionId)));
+  return { ...current.materials, text, ...(w.scope === "book" ? { approvedPrevious: previous } : {}) };
+}
+
+export async function recheckWritingBasis(
+  tx: TenantDb,
+  ctx: TenantContext,
+  projectId: string,
+  question: string,
+  expected: WritingBasis,
+  sources: WritingSources
+) {
+  try {
+    const current = await lockWritingBasis(tx, ctx, projectId, expected.workspace, question, sources);
+    return jsonValuesEqual(current.basis, expected) ? current : null;
+  } catch (error) {
+    if (error instanceof DomainError && error.httpStatus >= 400 && error.httpStatus < 500) return null;
+    throw error;
+  }
+}

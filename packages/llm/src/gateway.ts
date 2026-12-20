@@ -48,6 +48,7 @@ function m1TaskBudgetProfile(taskKind: TaskKind): M1TaskBudgetProfile {
   switch (taskKind) {
     case "writer_chapter_draft":
       return { inputBudgetTokens: 100_000, maxOutputTokens: 16_000 };
+    case "director_planning":
     case "chapter_review":
     case "director_verify":
       return { inputBudgetTokens: 80_000, maxOutputTokens: 8_000 };

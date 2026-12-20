@@ -12,6 +12,7 @@
  * ruleId 是 service 入参（校验同 tenant/project/chapter/volume，对应 rule.not_found），故进 command，但不存入
  * chapters 行（rule↔chapter 经 rules.chapter_number 关联，非 chapters 列）。
  */
+import type { ChapterWorkspaceInput } from "./director-writing.ts";
 import type { GuidanceLevel, ReviewDecision, TemplateId, UUIDv7 } from "@narrative-maestro/shared";
 
 import type {
@@ -174,6 +175,7 @@ export interface CreateChapterReviewDecisionCommand {
 
 /** Director 主线程的一次安全用户意图；responseMode 保留字面量以进入 request hash。 */
 export interface CreateDirectorMessageCommand {
+  readonly workspace?: ChapterWorkspaceInput;
   projectId: ProjectId;
   clientMessageId: ConversationMessageId;
   content: string;

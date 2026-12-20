@@ -64,7 +64,8 @@ export interface AuthorFixture {
 
 export async function openAuthorFixture(
   materialClock?: () => Date,
-  writerGenerationService?: AppDeps["writerGenerationService"]
+  writerGenerationService?: AppDeps["writerGenerationService"],
+  services?: (tx: WithTenantTransaction, chapterService: AppDeps["chapterService"]) => Partial<AppDeps>
 ): Promise<AuthorFixture> {
   const client = await createDbClient(loadDbPoolConfigFromEnv(process.env));
   try {
@@ -127,7 +128,8 @@ export async function openAuthorFixture(
       ruleService,
       outlineService,
       materialService,
-      writerGenerationService
+      writerGenerationService,
+      ...services?.(tx.withTenantTransaction, chapterService)
     } as AppDeps);
     const sql = client.system;
     return {

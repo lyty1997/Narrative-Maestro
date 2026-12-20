@@ -16,6 +16,13 @@
  * auth 表：M1 方案甲后端自管 session，故 `users` / `sessions` 镜像在此（供 AuthRepository 写带类型查询）；
  * `accounts` / `verification_tokens`（OAuth / 邮箱验证）M1 不用，留 Phase 2 接 NextAuth 时补，暂不在 core schema。
  */
+import type {
+  WritingBasis,
+  WritingReference,
+  WritingAction,
+  WritingPlan,
+  WritingStatus
+} from "../domain/director-writing.ts";
 import { sql } from "drizzle-orm";
 import type {
   MaterialOriginal,
@@ -230,6 +237,8 @@ export const conversationMessages = pgTable("conversation_messages", {
     .notNull()
     .references(() => conversations.id, { onDelete: "restrict" }),
   sequence: integer("sequence").notNull(),
+  workspaceContext: jsonb("workspace_context").$type<WritingBasis>(),
+  proposal: jsonb("proposal").$type<WritingReference>(),
   role: conversationMessageRoleEnum("role").notNull(),
   content: text("content").notNull(),
   taskId: uuid("task_id").notNull(),
@@ -238,6 +247,28 @@ export const conversationMessages = pgTable("conversation_messages", {
     onDelete: "restrict"
   }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+});
+
+export const directorWritings = pgTable("director_writings", {
+  id: uuid("id").primaryKey(),
+  tenantId: uuid("tenant_id").notNull(),
+  userId: uuid("user_id").notNull(),
+  projectId: uuid("project_id").notNull(),
+  chapterId: uuid("chapter_id").notNull(),
+  conversationId: uuid("conversation_id").notNull(),
+  replyId: uuid("reply_id").notNull().unique(),
+  writerTaskId: uuid("writer_task_id").notNull().unique(),
+  traceId: uuid("trace_id").notNull(),
+  action: text("action").$type<WritingAction>().notNull(),
+  plan: jsonb("plan").$type<WritingPlan>().notNull(),
+  basis: jsonb("basis").$type<WritingBasis>().notNull(),
+  status: text("status").$type<WritingStatus>().notNull().default("queued"),
+  generation: integer("generation").notNull().default(0),
+  leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true, precision: 3 }),
+  failureCode: text("failure_code"),
+  resultText: text("result_text"),
+  createdAt: timestamp("created_at", { withTimezone: true, precision: 3 }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true, precision: 3 }).notNull().defaultNow()
 });
 
 export const volumes = pgTable("volumes", {

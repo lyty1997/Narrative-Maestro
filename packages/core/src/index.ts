@@ -27,6 +27,7 @@ export * from "./repositories/rule-repository.ts";
 export * from "./repositories/outline-repository.ts";
 export * from "./repositories/chapter-repository.ts";
 export * from "./repositories/chapter-version-repository.ts";
+export * from "./domain/director-writing.ts";
 export * from "./repositories/conversation-repository.ts";
 export * from "./repositories/review-report-repository.ts";
 export * from "./repositories/usage-repository.ts";

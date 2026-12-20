@@ -138,17 +138,30 @@ export interface Container {
 
 function deterministicMockResult(request: Readonly<LlmProviderRequest>): LlmProviderResult {
   const content =
-    request.taskKind === "director_inspiration"
-      ? "这个核心愿望很清楚。接下来可以先确认：主角最想夺回的是权力、尊严，还是某个具体的人？不同答案会决定故事的第一重冲突。"
-      : request.taskKind === "director_side_query"
-        ? "这里的“第一阶段目标”指当前故事前段可验证的行动结果；它只用于解释既有主线信息，不会修改项目设定或推进阶段。"
-        : request.taskKind === "chapter_review"
-          ? deterministicReviewerMockContent(request.messages)
-          : [
-              "夜色沉入城墙，远处的钟声沿着石巷一层层传来。",
-              "",
-              "主人公停在门前，确认手中的线索仍与来路一致，才推门走进下一幕。"
-            ].join("\n");
+    request.taskKind === "director_planning"
+      ? JSON.stringify(
+          request.messages[0]?.content.startsWith("为本轮写作委托")
+            ? {
+                reply: "我会根据你的要求准备一份候选稿，原稿会保留。你可以继续写，稍后再比较。",
+                outline: "城里最后一次钟响时，守门人必须选出下一位接班人。",
+                chapter_plan: "从守门人收到一封没有署名的信写起，以钟声打断他的决定。"
+              }
+            : {
+                reply:
+                  "我们可以先聊聊人物的选择。要让我直接写一版，请选起草、接写或改写，并指定要写的章节或段落。"
+              }
+        )
+      : request.taskKind === "director_inspiration"
+        ? "这个核心愿望很清楚。接下来可以先确认：主角最想夺回的是权力、尊严，还是某个具体的人？不同答案会决定故事的第一重冲突。"
+        : request.taskKind === "director_side_query"
+          ? "这里的“第一阶段目标”指当前故事前段可验证的行动结果；它只用于解释既有主线信息，不会修改项目设定或推进阶段。"
+          : request.taskKind === "chapter_review"
+            ? deterministicReviewerMockContent(request.messages)
+            : [
+                "夜色沉入城墙，远处的钟声沿着石巷一层层传来。",
+                "",
+                "主人公停在门前，确认手中的线索仍与来路一致，才推门走进下一幕。"
+              ].join("\n");
   const inputCharacters = request.messages.reduce((total, message) => total + message.content.length, 0);
   const inputTokens = Math.max(1, Math.ceil(inputCharacters / 2));
   const outputTokens = Math.max(1, Math.ceil(content.length / 2));
@@ -714,6 +727,7 @@ export async function buildContainer(
       }
     });
     const directorService = createDirectorService({
+      writingSources: { chapterService, toChapterConflictCurrent },
       withTenantTransaction: tx.withTenantTransaction,
       contextOrchestrator,
       gateway: toDirectorGatewayPort(llmGateway),

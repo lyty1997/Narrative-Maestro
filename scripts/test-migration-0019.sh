@@ -392,4 +392,34 @@ if output="$(psql_db "$TEST_DB" < "$retention_down" 2>&1)"; then
 fi
 grep -Fq 'cannot remove material references' <<< "$output"
 expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM material_references")" "1" "保护原件引用"
-echo "✓ 旧库升级、回退保护及 0020–0034 升级通过"
+link_migrations 35 35
+writing_down=packages/core/migrations/0035_director_writings.down.sql
+psql_db "$TEST_DB" <<'SQL'
+INSERT INTO conversations(id,tenant_id,project_id)
+ SELECT gen_random_uuid(),tenant_id,id FROM projects WHERE id='00000000-0000-7000-8000-000000000100';
+INSERT INTO conversation_messages(id,tenant_id,project_id,conversation_id,sequence,role,content,task_id)
+ SELECT gen_random_uuid(),tenant_id,project_id,id,1,'user','旧提问',gen_random_uuid()
+ FROM conversations WHERE project_id='00000000-0000-7000-8000-000000000100';
+SQL
+for pass in 1 2; do
+  (cd "$TEST_ROOT" && bash scripts/db-migrate.sh)
+  expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM conversation_messages WHERE content='旧提问' AND workspace_context IS NULL AND proposal IS NULL")" "1" "保留旧提问，不补委托"
+  if [[ "$pass" == 1 ]]; then
+    { cat "$writing_down"
+      printf "DELETE FROM nm_meta.schema_migrations WHERE version='0035_director_writings';\n"
+    } | psql_db "$TEST_DB"
+    psql_db "$TEST_DB" < "$writing_down"
+  fi
+done
+psql_db "$TEST_DB" <<'SQL'
+INSERT INTO conversation_messages(id,tenant_id,project_id,conversation_id,sequence,role,content,task_id,workspace_context)
+ SELECT gen_random_uuid(),tenant_id,project_id,id,2,'user','本次提问',gen_random_uuid(),
+   '{"v":1,"workspace":{"kind":"chapter","chapterId":"00000000-0000-7000-8000-000000000120","action":"discuss"},"stage":"OUTLINE"}'
+ FROM conversations WHERE project_id='00000000-0000-7000-8000-000000000100';
+SQL
+if output="$(psql_db "$TEST_DB" < "$writing_down" 2>&1)"; then
+  echo "✗ 0035 回退丢失工作区" >&2
+  exit 1
+fi
+grep -Fq 'cannot remove director workspace' <<< "$output"
+echo "✓ 旧库升级、回退保护及 0020–0035 升级通过"

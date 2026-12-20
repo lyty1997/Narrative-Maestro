@@ -11,6 +11,7 @@
  * 这是 domain 形状，不是 wire DTO；A.05 落 Drizzle 时补「Drizzle $inferSelect == 本 record」一致性测试。
  * microunits：PG 列是 bigint，M1 用 number（§1.5.1 安全区间，远低于 2^53）。
  */
+import type { WritingBasis, WritingReference } from "./director-writing.ts";
 import type {
   ChapterStatus,
   CurrencyCode,
@@ -88,6 +89,8 @@ export type ConversationMessageRole = "user" | "director";
 
 // conversation_messages：正文逐行保存；同 task 的 user/director 通过 replyToMessageId 精确配对。
 export interface ConversationMessageRecord {
+  workspaceContext?: WritingBasis | null;
+  proposal?: WritingReference | null;
   id: ConversationMessageId;
   tenantId: TenantId;
   projectId: ProjectId;

@@ -22,6 +22,7 @@ const PROJECT_ID = "00000000-0000-7000-8000-000000000001";
 const TASK_ID = "00000000-0000-7000-8000-000000000002";
 
 const LEGAL_COMBINATIONS = [
+  ["director", "director_planning"],
   ["director", "director_inspiration"],
   ["director", "director_side_query"],
   ["director", "director_translate"],
@@ -135,7 +136,7 @@ describe("STATIC_TOOL_REGISTRY（#128）", () => {
   });
 
   it("Director 主线程与预留旁路线程只获得 L1 公共工具，不继承 Director L2 写能力", () => {
-    for (const taskKind of ["director_inspiration", "director_side_query"] as const) {
+    for (const taskKind of ["director_inspiration", "director_planning", "director_side_query"] as const) {
       const toolbox = STATIC_TOOL_REGISTRY.getToolbox(request("director", taskKind));
       expect(toolbox.agent_tools).toEqual([]);
       expect(STATIC_TOOL_REGISTRY.getLlmToolList(request("director", taskKind))).toEqual(

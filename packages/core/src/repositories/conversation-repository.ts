@@ -4,6 +4,7 @@
  * 文件摘要：定义项目唯一主会话、消息追加与持久化 fencing 仓储契约。
  */
 
+import type { WritingBasis, WritingReference } from "../domain/director-writing.ts";
 import type { ProjectStatus, UUIDv7 } from "@narrative-maestro/shared";
 
 import type { ConversationId, ConversationMessageId, Cursor, Page, ProjectId, TenantId } from "../context.ts";
@@ -20,6 +21,7 @@ export interface ConversationInsert {
 }
 
 export interface ConversationUserMessageAppend {
+  readonly workspaceContext?: WritingBasis;
   readonly externalRevision?: number;
   readonly projectId: ProjectId;
   readonly conversationId: ConversationId;
@@ -29,6 +31,8 @@ export interface ConversationUserMessageAppend {
 }
 
 export interface ConversationDirectorMessageAppend {
+  readonly proposal?: WritingReference;
+  readonly workspaceContext?: WritingBasis;
   readonly externalRevision?: number;
   readonly projectId: ProjectId;
   readonly conversationId: ConversationId;

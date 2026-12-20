@@ -20,6 +20,7 @@ import type {
 } from "@narrative-maestro/shared";
 
 import type {
+  ChapterWorkspaceInput,
   ConversationMessageRecord,
   DirectorSideMessageRecord,
   DirectorSideMessageResult,
@@ -27,8 +28,21 @@ import type {
   DirectorTurnResult
 } from "@narrative-maestro/core";
 
+function workspaceToResource(w: ChapterWorkspaceInput) {
+  return {
+    kind: w.kind,
+    chapter_id: w.chapterId,
+    chapter_revision: w.chapterRevision,
+    base_git_ref: w.baseGitRef,
+    draft_revision: w.draftRevision,
+    action: w.action,
+    scope: w.scope,
+    ...(w.selection ? { selection: w.selection } : {})
+  };
+}
 export function conversationMessageRecordToResource(
-  message: Readonly<ConversationMessageRecord>
+  message: Readonly<ConversationMessageRecord>,
+  includeWorkspace = false
 ): DirectorMessageResource {
   const common = {
     id: message.id,
@@ -42,12 +56,18 @@ export function conversationMessageRecordToResource(
       ? {
           ...common,
           role: "user",
+          ...(includeWorkspace && message.workspaceContext
+            ? { workspace: workspaceToResource(message.workspaceContext.workspace) }
+            : {}),
           client_message_id: message.id,
           reply_to_message_id: null
         }
       : {
           ...common,
           role: "director",
+          ...(includeWorkspace && message.proposal
+            ? { proposal: { kind: message.proposal.kind, writing_id: message.proposal.writingId } }
+            : {}),
           client_message_id: null,
           reply_to_message_id: message.replyToMessageId
         }
@@ -59,8 +79,8 @@ export function directorTurnResultToResponse(
 ): DirectorMessageCreateResponse {
   return DirectorMessageCreateResponseSchema.parse({
     mode: "sync",
-    user_message: conversationMessageRecordToResource(result.userMessage),
-    assistant_message: conversationMessageRecordToResource(result.assistantMessage),
+    user_message: conversationMessageRecordToResource(result.userMessage, true),
+    assistant_message: conversationMessageRecordToResource(result.assistantMessage, true),
     task_id: result.taskId
   });
 }

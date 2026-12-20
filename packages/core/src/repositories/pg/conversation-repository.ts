@@ -4,6 +4,7 @@
  * 文件摘要：实现项目唯一主会话、规范化消息与持久化 fencing 的 PostgreSQL 仓储。
  */
 
+import { jsonValuesEqual } from "../../services/json-semantics.ts";
 import { and, asc, desc, eq, isNull, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { z } from "zod";
@@ -36,7 +37,11 @@ const ConversationCursorSchema = z
   .strict();
 
 // 站内旧协议保留灵感阶段限制。外部问答两次追加均绑定原版，且必须同事务完成。
-function stageAllows(project: ProjectRecord, externalRevision: number | undefined): boolean {
+function stageAllows(
+  project: ProjectRecord,
+  { externalRevision, workspaceContext }: ConversationUserMessageAppend | ConversationDirectorMessageAppend
+): boolean {
+  if (workspaceContext) return externalRevision === undefined && project.status === workspaceContext.stage;
   return project.status === "INSPIRATION" || (externalRevision !== undefined && project.status === "OUTLINE");
 }
 function isExactUserMessage(
@@ -52,6 +57,7 @@ function isExactUserMessage(
     message.role === "user" &&
     message.content === input.content &&
     message.taskId === input.taskId &&
+    jsonValuesEqual(message.workspaceContext ?? null, input.workspaceContext ?? null) &&
     message.replyToMessageId === null
   );
 }
@@ -69,6 +75,7 @@ function isExactDirectorMessage(
     message.role === "director" &&
     message.content === input.content &&
     message.taskId === input.taskId &&
+    jsonValuesEqual(message.proposal ?? null, input.proposal ?? null) &&
     message.replyToMessageId === input.anchorMessageId
   );
 }
@@ -132,12 +139,28 @@ export class PgConversationRepository implements ConversationRepository {
         sql`(${conversationMessages.sequence}, ${conversationMessages.id}) < (${cursor.sequence}, ${cursor.id}::uuid)`
       );
     }
-    const rows = await this.tx
-      .select()
+    // 只保留历史对话原文。重新核实原章和候选可见性，删除后不再暴露可操作引用。
+    const visible = await this.tx
+      .select({
+        message: conversationMessages,
+        target: sql<boolean>`workspace_context IS NULL OR EXISTS (
+          SELECT FROM public.chapters c JOIN public.volumes v ON v.id=c.volume_id
+          WHERE c.id=(conversation_messages.workspace_context#>>'{workspace,chapterId}')::uuid
+            AND c.project_id=conversation_messages.project_id AND c.deleted_at IS NULL AND v.deleted_at IS NULL
+        )`,
+        task: sql<boolean>`proposal IS NULL OR EXISTS (
+          SELECT FROM public.director_writings w WHERE w.reply_id=conversation_messages.id
+        )`
+      })
       .from(conversationMessages)
       .where(and(...conditions))
       .orderBy(desc(conversationMessages.sequence), desc(conversationMessages.id))
       .limit(input.limit + 1);
+    const rows = visible.map(({ message, target, task }) => ({
+      ...message,
+      workspaceContext: target ? message.workspaceContext : null,
+      proposal: task ? message.proposal : null
+    }));
     return toPage(rows, input.limit, (row): string =>
       encodeCursor({
         v: 1,
@@ -187,7 +210,7 @@ export class PgConversationRepository implements ConversationRepository {
         : { kind: "message_id_conflict" };
     }
     if (
-      !stageAllows(project, input.externalRevision) ||
+      !stageAllows(project, input) ||
       (input.externalRevision !== undefined && conversation.revision !== input.externalRevision)
     ) {
       return { kind: "stage_mismatch", status: project.status };
@@ -203,6 +226,7 @@ export class PgConversationRepository implements ConversationRepository {
         conversationId: input.conversationId,
         sequence: nextRevision,
         role: "user",
+        workspaceContext: input.workspaceContext ?? null,
         content: input.content,
         taskId: input.taskId,
         replyToMessageId: null
@@ -254,7 +278,7 @@ export class PgConversationRepository implements ConversationRepository {
     }
 
     if (
-      !stageAllows(project, input.externalRevision) ||
+      !stageAllows(project, input) ||
       (input.externalRevision !== undefined && conversation.revision !== input.externalRevision + 1) ||
       conversation.revision !== input.anchorSequence ||
       conversation.lastMessageId !== input.anchorMessageId
@@ -275,7 +299,11 @@ export class PgConversationRepository implements ConversationRepository {
         )
       )
       .limit(1);
-    if (anchorRows[0] === undefined) return { kind: "fence_miss" };
+    if (
+      anchorRows[0] === undefined ||
+      !jsonValuesEqual(anchorRows[0].workspaceContext ?? null, input.workspaceContext ?? null)
+    )
+      return { kind: "fence_miss" };
 
     const existingTaskReply = await this.tx
       .select({ id: conversationMessages.id })
@@ -300,6 +328,7 @@ export class PgConversationRepository implements ConversationRepository {
         conversationId: input.conversationId,
         sequence: nextRevision,
         role: "director",
+        proposal: input.proposal ?? null,
         content: input.content,
         taskId: input.taskId,
         replyToMessageId: input.anchorMessageId

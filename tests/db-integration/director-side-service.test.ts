@@ -227,7 +227,7 @@ async function appendUsage(
   },
   request: {
     readonly taskId: UUIDv7;
-    readonly taskKind: "director_inspiration" | "director_side_query";
+    readonly taskKind: "director_inspiration" | "director_side_query" | "director_planning";
     readonly model?: string;
     readonly traceId: UUIDv7;
   }

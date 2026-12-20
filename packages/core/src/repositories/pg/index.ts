@@ -14,6 +14,7 @@ import type { DbTransaction, SystemDb, TenantDb } from "../../db/transaction.ts"
 import { PgAuthRepository } from "./auth-repository.ts";
 import { PgAutoReviewScanRepository } from "./auto-review-scan-repository.ts";
 import { PgAutoReviewProjectionRepository } from "./auto-review-projection-repository.ts";
+import { PgWritingRepository } from "./writing-repository.ts";
 import { PgMaterialRepository } from "./material-repository.ts";
 import { PgCatalogRepository } from "./catalog-repository.ts";
 import { PgChapterRepository } from "./chapter-repository.ts";
@@ -41,6 +42,7 @@ export function buildTenantDb(tx: DbTransaction, materialClock?: () => Date): Te
     outlines: new PgOutlineRepository(tx),
     chapters: new PgChapterRepository(tx),
     catalog: new PgCatalogRepository(tx),
+    writings: new PgWritingRepository(tx),
     materials: new PgMaterialRepository(tx, materialClock),
     chapterVersions: new PgChapterVersionRepository(tx),
     reviewReports: new PgReviewReportRepository(tx),

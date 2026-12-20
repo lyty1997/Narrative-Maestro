@@ -120,10 +120,12 @@ export function createDirectorRoutes(deps: Readonly<DirectorRouteDeps>): Hono<Ap
       defaultLimit: DIRECTOR_MESSAGES_DEFAULT_LIMIT,
       maxLimit: DIRECTOR_MESSAGES_MAX_LIMIT
     });
+    c.header("Cache-Control", "no-store");
+    const includeWorkspace = c.req.query("include_workspace") === "true";
     const page = await deps.directorService.listMessages(ctx, projectId, query);
     return okList(
       c,
-      page.items.map(conversationMessageRecordToResource),
+      page.items.map((item) => conversationMessageRecordToResource(item, includeWorkspace)),
       toPageMeta(page.nextCursor, query.limit, cursor)
     );
   });
@@ -133,7 +135,23 @@ export function createDirectorRoutes(deps: Readonly<DirectorRouteDeps>): Hono<Ap
     const requestContext = c.get("requestContext");
     const projectId = requireUuidParam(c, "projectId", "project.not_found", "project_id");
     const body = await parseJsonBody(c, DirectorMessageCreateRequestSchema);
+    c.header("Cache-Control", "no-store");
+    const w = body.workspace;
     const command: CreateDirectorMessageCommand = {
+      ...(w
+        ? {
+            workspace: {
+              kind: w.kind,
+              chapterId: w.chapter_id,
+              chapterRevision: w.chapter_revision,
+              baseGitRef: w.base_git_ref,
+              draftRevision: w.draft_revision,
+              action: w.action,
+              scope: w.scope,
+              ...(w.selection ? { selection: w.selection } : {})
+            }
+          }
+        : {}),
       projectId,
       clientMessageId: body.client_message_id,
       content: body.content,

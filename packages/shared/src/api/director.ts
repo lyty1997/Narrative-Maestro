@@ -7,6 +7,7 @@
 import { z } from "zod";
 
 import { IsoDateSchema, UuidSchema } from "./common.ts";
+import { GitRefSchema } from "./chapters.ts";
 import { PostgresTextSchema } from "./postgres.ts";
 
 /** 仅 Director 消息的持久失败重放返回该证明；错误 payload 仍保持首次快照。 */
@@ -15,11 +16,30 @@ export const DIRECTOR_FINAL_REPLAY_VALUE = "failed_final";
 
 const MessageSequenceSchema = z.number().int().positive().max(2_147_483_647);
 
+export const ChapterWorkspaceSchema = z
+  .strictObject({
+    kind: z.literal("chapter"),
+    chapter_id: UuidSchema,
+    chapter_revision: MessageSequenceSchema,
+    base_git_ref: GitRefSchema.nullable(),
+    draft_revision: MessageSequenceSchema,
+    action: z.enum(["auto", "discuss", "draft", "continue", "rewrite"]),
+    scope: z.enum(["book", "chapter", "selection"]).default("book"),
+    selection: z
+      .strictObject({ start: z.number().int().min(0), end: z.number().int().positive().max(500_000) })
+      .refine((s) => s.start < s.end)
+      .optional()
+  })
+  .refine((w) => (w.scope === "selection") === (w.selection !== undefined), { path: ["selection"] });
+export type ChapterWorkspace = z.infer<typeof ChapterWorkspaceSchema>;
+export const WritingProposalSchema = z.strictObject({ kind: z.literal("writing"), writing_id: UuidSchema });
+
 export const DirectorMessageCreateRequestSchema = z
   .object({
     client_message_id: UuidSchema,
     content: PostgresTextSchema.trim().min(1).max(4_000),
-    response_mode: z.literal("sync")
+    response_mode: z.literal("sync"),
+    workspace: ChapterWorkspaceSchema.optional()
   })
   .strict();
 export type DirectorMessageCreateRequest = z.infer<typeof DirectorMessageCreateRequestSchema>;
@@ -33,6 +53,7 @@ export const DirectorUserMessageResourceSchema = z
     client_message_id: UuidSchema,
     task_id: UuidSchema,
     reply_to_message_id: z.null(),
+    workspace: ChapterWorkspaceSchema.optional(),
     created_at: IsoDateSchema
   })
   .strict()
@@ -55,6 +76,7 @@ export const DirectorAssistantMessageResourceSchema = z
     client_message_id: z.null(),
     task_id: UuidSchema,
     reply_to_message_id: UuidSchema,
+    proposal: WritingProposalSchema.optional(),
     created_at: IsoDateSchema
   })
   .strict();
@@ -82,6 +104,14 @@ export const DirectorMessageCreateResponseSchema = z
         code: "custom",
         path: ["task_id"],
         message: "顶层 task_id 必须与两条消息一致"
+      });
+    }
+    const workspace = response.user_message.workspace;
+    if (response.assistant_message.proposal && (!workspace || workspace.action === "discuss")) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["assistant_message", "proposal"],
+        message: "只有作者本轮委托才能安排写作"
       });
     }
     if (response.assistant_message.reply_to_message_id !== response.user_message.id) {

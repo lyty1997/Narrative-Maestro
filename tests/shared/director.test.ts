@@ -68,6 +68,68 @@ describe("Director wire schemas", () => {
     );
   });
 
+  it("章节委托只允许本轮目标与匹配范围，旧请求与旁路不扩权", () => {
+    const workspace = {
+      kind: "chapter",
+      action: "auto",
+      chapter_id: IDS.decision,
+      chapter_revision: 2,
+      base_git_ref: null,
+      draft_revision: 3
+    };
+    const input = { client_message_id: IDS.userMessage, content: "帮我起草本章", response_mode: "sync" };
+    expect(DirectorMessageCreateRequestSchema.parse(input)).toEqual(input);
+    const valid = { ...input, workspace };
+    expect(DirectorMessageCreateRequestSchema.parse(valid).workspace).toMatchObject({
+      ...workspace,
+      scope: "book"
+    });
+    const selection = { start: 0, end: 2 };
+    const picked = { ...workspace, scope: "selection", selection };
+    expect(DirectorMessageCreateRequestSchema.parse({ ...input, workspace: picked }).workspace).toEqual(
+      picked
+    );
+    expect(DirectorSideMessageCreateRequestSchema.safeParse(valid).success).toBe(false);
+    for (const invalid of [
+      { selection },
+      { scope: "selection" },
+      { scope: "chapter", selection },
+      { ...picked, selection: { start: 1, end: 1 } },
+      { ...picked, selection: { start: -1, end: 1 } },
+      { action: "publish" },
+      { ...picked, writer_task_id: IDS.task },
+      { writing_id: IDS.task },
+      { chapter_id: null },
+      { draft_revision: 0 },
+      { base_git_ref: "no" }
+    ]) {
+      expect(
+        DirectorMessageCreateRequestSchema.safeParse({ ...input, workspace: { ...workspace, ...invalid } })
+          .success
+      ).toBe(false);
+    }
+    const pair = responseFixture();
+    const withProposal = {
+      ...pair,
+      assistant_message: {
+        ...pair.assistant_message,
+        proposal: { kind: "writing", writing_id: IDS.decision }
+      }
+    };
+    expect(DirectorMessageCreateResponseSchema.safeParse(withProposal).success).toBe(false);
+    expect(
+      DirectorMessageCreateResponseSchema.safeParse({
+        ...withProposal,
+        user_message: { ...pair.user_message, workspace: { ...workspace, action: "discuss" } }
+      }).success
+    ).toBe(false);
+    expect(
+      DirectorMessageCreateResponseSchema.safeParse({
+        ...withProposal,
+        user_message: { ...pair.user_message, workspace }
+      }).success
+    ).toBe(true);
+  });
   it("按 role 强制 client/reply 字段，并校验成功消息对共享 task 且精确 reply", () => {
     const valid = responseFixture();
     expect(DirectorMessageCreateResponseSchema.parse(valid)).toEqual(valid);
