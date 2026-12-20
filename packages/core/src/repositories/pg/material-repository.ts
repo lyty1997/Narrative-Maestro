@@ -11,6 +11,7 @@ import { PgMaterialHistory } from "./material-history.ts";
 import { draftAdoptions, materialVersions as versions, projects, tenants } from "../../db/schema.ts";
 import type {
   AdoptionInput,
+  LastDraftAdoption,
   LinkPlanInput,
   MaterialRepository,
   PlanDetail,
@@ -38,6 +39,29 @@ function plan(target: PlanTarget) {
   return and(owner, eq(versions.projectId, target.projectId), eq(versions.ruleId, target.ruleId));
 }
 export class PgMaterialRepository extends PgMaterialHistory implements MaterialRepository {
+  async latestAdoption(projectId: ProjectId, chapterId: ChapterId): Promise<LastDraftAdoption | null> {
+    const a = draftAdoptions;
+    const [row] = await this.tx
+      .select({
+        id: a.id,
+        writingId: a.writingId,
+        beforeVersionId: a.beforeVersionId,
+        chapterRevision: a.chapterRevision,
+        resultRevision: a.resultRevision
+      })
+      .from(a)
+      .where(
+        and(
+          eq(a.tenantId, tenantId),
+          eq(a.userId, userId),
+          eq(a.projectId, projectId),
+          eq(a.chapterId, chapterId)
+        )
+      )
+      .orderBy(desc(a.resultRevision))
+      .limit(1);
+    return row ?? null;
+  }
   async recordAdoption(input: AdoptionInput): Promise<void> {
     await this.tx.insert(draftAdoptions).values(input);
   }

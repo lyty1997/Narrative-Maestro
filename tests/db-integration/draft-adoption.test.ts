@@ -10,6 +10,7 @@ import { createUuidV7 as uuid, DraftAdoptionReceiptSchema } from "@narrative-mae
 import { z } from "zod";
 import { queuedBook, proposalFixture } from "./writer-proposal-fixture.ts";
 import { PgMaterialRepository } from "../../packages/core/src/repositories/pg/material-repository.ts";
+import { PgChapterVersionRepository } from "../../packages/core/src/repositories/pg/chapter-version-repository.ts";
 import { registerBookVersion } from "./writing-fixture.ts";
 
 let f: Awaited<ReturnType<typeof proposalFixture>>;
@@ -25,6 +26,7 @@ const point = (start: number, end: number) => ({ start, end });
 const key = () => "chapter.draft.adopt:" + uuid();
 const digest = (text: string) => createHash("sha256").update(text).digest("hex");
 const url = (b: Book) => b.c + "/draft/adoptions";
+const history = (b: Book) => b.c + "/workbench?include_adoptions=true";
 const original = (b: Book) => b.w.p + "/materials/manuscript/" + b.chapter + "/versions";
 const apply = (b: Book, input: unknown, k = key()) => f.request(b.w, url(b), input, k);
 const read = (b: Book) => f.tx(b.w, (tx) => tx.chapters.findChapterById(b.chapter));
@@ -91,6 +93,54 @@ it("按码点只替换钥匙，保留原稿和建议。同键重放及重登不�
   expect(await read(b)).toMatchObject({ draftContentTemp: "门🦊后", draftRevision: 3 });
   expect(await b.usage()).toHaveLength(1);
   expect(f.calls).toHaveLength(1);
+});
+
+it("按需在同一快照读取本章最近采纳，重登只取关联，不能拼入读取中途采纳的新版", async () => {
+  const { b, input } = await prepare();
+  const raw = b.c + "/workbench";
+  for (const query of ["", "?include_adoptions=false"]) {
+    const response = await f.request(b.w, raw + query);
+    expect(response.status).toBe(200);
+    expect(response.body).not.toHaveProperty("data.last_adoption");
+  }
+  expect((await f.request(b.w, raw + "?include_adoptions=yes")).status).toBe(400);
+  expect((await f.request(b.w, history(b) + "&include_adoptions=false")).status).toBe(400);
+  const spy = vi.spyOn(PgChapterVersionRepository.prototype, "readCurrentApproval");
+  let recorded: z.infer<typeof DraftAdoptionReceiptSchema> | undefined;
+  spy.mockImplementationOnce(async function (this: PgChapterVersionRepository, id) {
+    const value = await this.readCurrentApproval(id);
+    recorded = receipt.parse((await apply(b, input)).body).data;
+    return value;
+  });
+  try {
+    expect(await f.request(b.w, history(b))).toMatchObject({
+      status: 200,
+      cache: "no-store",
+      body: { data: { last_adoption: null, draft: { draft_revision: 2, draft_content_temp: "门🔑后" } } }
+    });
+  } finally {
+    spy.mockRestore();
+  }
+  if (!recorded) throw new Error("没有发生并发采纳");
+  const next = await f.relogin(b.w);
+  const last = {
+    adoption_id: recorded.adoption_id,
+    writing_id: b.id,
+    before_version_id: recorded.before_version_id,
+    chapter_revision: 1,
+    draft_revision: 3
+  };
+  const fresh = await f.request(next, history(b));
+  expect(fresh).toMatchObject({
+    status: 200,
+    cache: "no-store",
+    body: { data: { draft: { draft_revision: 3, draft_content_temp: "门🦊后" } } }
+  });
+  expect(
+    z.object({ data: z.object({ last_adoption: z.unknown() }) }).parse(fresh.body).data.last_adoption
+  ).toEqual(last);
+  expect((await f.request(next, raw)).body).not.toHaveProperty("data.last_adoption");
+  expect((await f.request(b.w, history(b))).status).toBe(401);
 });
 
 it("重复句只认冻结区间，未同步稿和越界不按同文猜位置", async () => {
@@ -306,8 +356,14 @@ it("本人作品、章节及可见委托逐一校验，写入成功和冲突回�
     failed = key();
   expect((await apply(b, input, valid)).status).toBe(201);
   expect((await changes(b, other.w)).list).toHaveLength(0);
+  expect((await f.request(other.w, history(b))).status).toBe(404);
+  expect(await f.request(b.w, history(b).replace(b.chapter, sibling))).toMatchObject({
+    status: 200,
+    body: { data: { last_adoption: null } }
+  });
   expect((await apply(b, input, failed)).status).toBe(409);
   await f.sql`update chapters set deleted_at=now() where id=${b.chapter}`;
+  expect((await f.request(b.w, history(b))).status).toBe(404);
   for (const k of [valid, failed]) {
     const r = await apply(b, input, k);
     expect(r).toMatchObject({ status: 404, cache: "no-store" });
@@ -322,6 +378,36 @@ it("章节所在卷被移除后不再向原键回放采纳回执或冲突原文"
   expect((await apply(b, input, k)).status).toBe(201);
   expect((await apply(b, input, failed)).status).toBe(409);
   await f.sql`update volumes set deleted_at=now() where id=${b.w.volume}`;
+  const before = (await changes(b)).list[0]?.before_version_id;
+  if (!before) throw new Error("缺少原稿条目");
+  const checks: Record<string, number> = {};
+  for (const [label, path] of Object.entries({
+    detail: b.c,
+    draft: b.c + "/draft",
+    workbench: b.c + "/workbench",
+    history: history(b),
+    versions: original(b),
+    original: original(b) + "/" + before
+  })) {
+    const response = await f.request(b.w, path);
+    checks[label] = response.status;
+    if (response.status === 404)
+      expect(JSON.stringify(response.body)).not.toMatch(/门|🦊|adoption_id|writing_id|before_version_id/u);
+  }
+  const list = await f.request(b.w, b.w.p + "/chapters");
+  expect(list.status).toBe(200);
+  checks["listed"] = JSON.stringify(list.body).includes(b.chapter) ? 1 : 0;
+  checks["lateUndo"] = (await b.edit("门🔑后", 3)).status;
+  expect(checks).toEqual({
+    detail: 404,
+    draft: 404,
+    workbench: 404,
+    history: 404,
+    versions: 404,
+    original: 404,
+    listed: 0,
+    lateUndo: 404
+  });
   for (const op of [k, failed, key()]) {
     const reply = await apply(b, input, op);
     expect(reply).toMatchObject({ status: 404, cache: "no-store" });
@@ -404,6 +490,15 @@ it("已有采纳后再次选择建议，两次原稿独立，手改与清空不�
   expect((await b.edit("", 5)).status).toBe(200);
   expect(await read(b)).toMatchObject({ draftContentTemp: "", draftRevision: 6 });
   expect((await changes(b)).list).toEqual(saved);
+  expect(await f.request(await f.relogin(b.w), history(b))).toMatchObject({
+    status: 200,
+    body: {
+      data: {
+        draft: { draft_revision: 6, draft_content_temp: "" },
+        last_adoption: { draft_revision: 4, writing_id: next.id, before_version_id: pre }
+      }
+    }
+  });
 });
 
 it("原文相同也不把浏览当成采用，明确采用后才留记录且收尾稿不标记建议片段", async () => {

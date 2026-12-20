@@ -135,7 +135,17 @@ export function createChapterRoutes(deps: Readonly<ChapterRouteDeps>): Hono<AppE
 
   routes.get("/:chapterId/workbench", async (c) => {
     const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found", "chapter_id");
-    const current = await deps.chapterService.getWorkbench(c.get("tenantContext"), chapterId);
+    const args = c.req.queries("include_adoptions") ?? [];
+    if (args.length > 1 || args.some((value) => value !== "true" && value !== "false"))
+      throw new AppError("request.validation_failed", {
+        params: { field: "include_adoptions" },
+        logMessage: "采纳记录开关应为单个布尔值"
+      });
+    const current = await deps.chapterService.getWorkbench(
+      c.get("tenantContext"),
+      chapterId,
+      args[0] === "true"
+    );
     return ok(c, chapterWorkbenchToResource(current));
   });
 

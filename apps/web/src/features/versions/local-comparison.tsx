@@ -18,6 +18,7 @@ export interface ComparisonSource {
 export interface ComparisonProps {
   readonly base: ComparisonSource;
   readonly head: ComparisonSource;
+  readonly plain?: boolean;
 }
 const names = {
   same: "相同",
@@ -54,25 +55,36 @@ function visibleSpaces(text: string): string {
     .replaceAll(" ", "·");
 }
 
-function Line({ line }: { readonly line: ComparisonLine }): React.ReactElement {
+function Line({
+  line,
+  marks
+}: {
+  readonly line: ComparisonLine;
+  readonly marks: boolean;
+}): React.ReactElement {
   return (
     <li data-change={line.kind}>
       <span>{names[line.kind]}</span>
       <span aria-label="起点行号与终点行号">
         {line.left ?? "—"} → {line.right ?? "—"}
       </span>
-      <code>{line.content === "" ? <i>空行</i> : visibleSpaces(line.content)}</code>
-      <small>{line.ending}</small>
+      <code>{line.content === "" ? <i>空行</i> : marks ? visibleSpaces(line.content) : line.content}</code>
+      {marks ? <small>{line.ending}</small> : null}
     </li>
   );
 }
 
-export function LocalComparison({ base, head }: Readonly<ComparisonProps>): React.ReactElement {
+export function LocalComparison({
+  base,
+  head,
+  plain = false
+}: Readonly<ComparisonProps>): React.ReactElement {
   // 仅在传入的原文上计算。任何一次换稿都使旧方向失效，即便两次选择名称相同。
   const identity = React.useMemo(
     () => Symbol("本次对比"),
     [base.markdown, head.markdown, base.label, head.label]
   );
+  const [marks, setMarks] = React.useState(!plain);
   const [reverse, setReverse] = React.useState<symbol | null>(null);
   const reversed = reverse === identity;
   const [left, right] = reversed ? [head, base] : [base, head];
@@ -104,13 +116,27 @@ export function LocalComparison({ base, head }: Readonly<ComparisonProps>): Reac
         </p>
       ) : (
         <>
-          <p className={styles["meta"]}>
-            仅在本机计算。行号从起点指向终点，· 表示空格，⇥ 表示制表符，␍
-            表示回车。原文中的这些符号和反斜线前加反斜线。
-          </p>
+          {plain ? (
+            <label>
+              <input
+                type="checkbox"
+                checked={marks}
+                onChange={(e) => {
+                  setMarks(e.target.checked);
+                }}
+              />{" "}
+              显示空格和换行符
+            </label>
+          ) : null}
+          {marks ? (
+            <p className={styles["meta"]}>
+              仅在本机计算。行号从起点指向终点，· 表示空格，⇥ 表示制表符，␍
+              表示回车。原文中的这些符号和反斜线前加反斜线。
+            </p>
+          ) : null}
           <ol aria-label="逐行变化" className={styles["lines"]} tabIndex={0}>
             {comparison.lines.map((line) => (
-              <Line key={`${line.left}-${line.right}`} line={line} />
+              <Line key={`${line.left}-${line.right}`} line={line} marks={marks} />
             ))}
           </ol>
         </>

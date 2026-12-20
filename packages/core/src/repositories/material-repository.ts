@@ -39,7 +39,12 @@ export interface AdoptionInput extends Pick<TenantContext, "tenantId" | "userId"
   readonly draftRevision: number;
   readonly resultRevision: number;
 }
+export type LastDraftAdoption = Pick<
+  AdoptionInput,
+  "id" | "writingId" | "beforeVersionId" | "chapterRevision" | "resultRevision"
+>;
 export interface MaterialRepository extends MaterialHistoryRepository {
+  latestAdoption(projectId: ProjectId, chapterId: ChapterId): Promise<LastDraftAdoption | null>;
   recordAdoption(input: AdoptionInput): Promise<void>;
   // 先锁有权操作的作品，获取关联时的目录基线。读和回放只持共享锁。
   lockCatalog(projectId: ProjectId, mode: "update" | "share"): Promise<number | null>;

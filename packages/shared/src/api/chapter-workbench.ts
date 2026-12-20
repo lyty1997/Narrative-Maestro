@@ -25,6 +25,14 @@ export function unresolvedReviewChecks(review: AutoReviewSummary | null): z.infe
   if (review?.status === "failed") return ["review_failed"];
   return [];
 }
+export const LastAdoptionSchema = z.strictObject({
+  adoption_id: UuidSchema,
+  writing_id: UuidSchema,
+  before_version_id: UuidSchema,
+  chapter_revision: Revision,
+  draft_revision: Revision.min(2)
+});
+export type LastAdoption = z.infer<typeof LastAdoptionSchema>;
 export const ChapterWorkbenchSchema = z
   .strictObject({
     project_id: UuidSchema,
@@ -35,6 +43,7 @@ export const ChapterWorkbenchSchema = z
     git_ref: GitRefSchema.nullable(),
     current_version_id: UuidSchema.nullable(),
     draft: DraftResourceSchema,
+    last_adoption: LastAdoptionSchema.nullable().optional(),
     approval: Approval.nullable(),
     pending_reason: z.enum(["no_version", "version_unverified", "not_approved", "invalidated"]).nullable(),
     review: z
@@ -46,6 +55,12 @@ export const ChapterWorkbenchSchema = z
   .refine(
     (value) => {
       if (value.chapter_id !== value.draft.chapter_id) return false;
+      const last = value.last_adoption;
+      if (
+        last &&
+        (last.chapter_revision > value.chapter_revision || last.draft_revision > value.draft.draft_revision)
+      )
+        return false;
       if (value.current_version_id !== null && value.git_ref === null) return false;
       if (
         value.report &&

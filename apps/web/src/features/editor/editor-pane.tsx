@@ -13,6 +13,7 @@ import { offersVersionSave } from "./startup.ts";
 import { canOpenDraft } from "../chapters/draft-basis.ts";
 import { useChapterWriting } from "../chapters/writing-context.tsx";
 import { LocalComparison } from "../versions/local-comparison.tsx";
+import { DraftProposals } from "./draft-proposals.tsx";
 import { DraftConflictPanel } from "./conflict-panel.tsx";
 import { canRequestDiscard } from "./discard.ts";
 import { DiscardDialog } from "./discard-dialog.tsx";
@@ -251,6 +252,16 @@ export function EditorPane({
         <div className={styles["workspace"]} data-sidebar={!!Sidebar && !state.conflict}>
           {edit && !state.conflict ? (
             <div className={styles["main"]}>
+              <DraftProposals
+                sync={sync}
+                state={state}
+                writable={active && !pending}
+                canWrite={() => activeNow() && !access.sidebarPending()}
+                restoreEmpty={() => {
+                  if (canDiscard && activeNow() && !access.sidebarPending())
+                    discard.controller.request(state, "undo");
+                }}
+              />
               {snapshot.published !== null ? (
                 <button
                   type="button"

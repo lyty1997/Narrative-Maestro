@@ -47,6 +47,8 @@ interface Attempt {
   readonly edit: DraftEdit;
   readonly seen: EditorSnapshot;
   readonly conflict: DraftConflict | null;
+  // 采纳通过独立命令写入。保留原稿，只有请求和整份重读都吻合才切换编辑代次。
+  readonly replacement?: DraftPorts["send"];
 }
 
 class Superseded extends Error {}
@@ -386,6 +388,26 @@ export class DraftSync implements AuthTransitionCheckpointConsumer {
     return this.#start(edit, state.snapshot, null, true);
   }
 
+  /** 采纳走选段命令，恢复已有原稿走普通保存。都不更换章节依据，且重读前保留当前稿。 */
+  async replaceSynced(
+    state: ActiveDraftState,
+    content: string,
+    send: DraftPorts["send"] = this.ports.send
+  ): Promise<SaveResult> {
+    if (
+      state !== this.#writable() ||
+      this.#flight ||
+      state.kind !== "ready" ||
+      state.dirty ||
+      !state.edit ||
+      !this.isProtected() ||
+      checkDraftText(content) !== null
+    )
+      return null;
+    const edit = Object.freeze({ generation: state.edit.generation + 1, content });
+    return this.#start(edit, state.snapshot, null, true, send);
+  }
+
   /** 不接收外部拼接的正文、版本号或采用开关。只使用眼前这份冲突中的明确选择。 */
   async adopt(conflict: DraftConflict, source: DraftSource): Promise<SaveResult> {
     const state = this.conflictState();
@@ -451,14 +473,15 @@ export class DraftSync implements AuthTransitionCheckpointConsumer {
     edit: DraftEdit,
     seen: EditorSnapshot,
     conflict: DraftConflict | null,
-    force: boolean
+    force: boolean,
+    replacement?: DraftPorts["send"]
   ): Promise<SaveResult> {
     this.#schedule.clear();
     this.#due = null;
     this.#latest = null;
     // 保存冲突选择时保留旧依据和本机原件。先复核旧工作稿，成功重读后再替换它。
     const stale = !this.ports.current(seen);
-    if (!conflict && (!stale || (this.#state.kind !== "stopped" && this.#state.dirty)))
+    if (!replacement && !conflict && (!stale || (this.#state.kind !== "stopped" && this.#state.dirty)))
       this.#backup.checkpoint(edit, seen.baseline, force);
     if (!this.#backup.available()) {
       const error = new DraftReadMismatchError();
@@ -467,7 +490,7 @@ export class DraftSync implements AuthTransitionCheckpointConsumer {
       return Promise.resolve(null);
     }
     const write = draftWrite(seen, edit.content, this.#backup.session, conflict ? "adopt" : "save");
-    const attempt = { edit, seen, write, conflict };
+    const attempt: Attempt = { edit, seen, write, conflict, ...(replacement ? { replacement } : {}) };
     const flight = Promise.resolve()
       .then(() => this.#perform(attempt, stale))
       .catch((error: unknown) => {
@@ -482,16 +505,21 @@ export class DraftSync implements AuthTransitionCheckpointConsumer {
         if (this.#due) this.#auto();
       });
     this.#flight = flight;
-    this.#notify({ kind: "saving", error: null });
+    this.#notify({ kind: replacement ? "checking" : "saving", error: null });
     return flight;
   }
 
   #assertSend(attempt: Attempt): void {
     const state = this.#state;
-    if (!this.#active() || state.kind !== "saving" || !this.#backup.available())
+    if (
+      !this.#active() ||
+      state.kind !== (attempt.replacement ? "checking" : "saving") ||
+      !this.#backup.available()
+    )
       throw new DraftReadMismatchError();
     // 令牌预取、CSRF 重新准备以及真实出站之间都可能产生了新输入。尚未发送的旧内容直接作废。
-    if (!attempt.conflict && (this.#leaving || state.edit !== attempt.edit)) throw new Superseded();
+    if (!attempt.conflict && (this.#leaving || (!attempt.replacement && state.edit !== attempt.edit)))
+      throw new Superseded();
     if (!this.ports.current(attempt.seen)) throw new MissingDraftRead();
   }
 
@@ -499,7 +527,8 @@ export class DraftSync implements AuthTransitionCheckpointConsumer {
     if (!this.#active()) return null;
     if (recheck) {
       // 后台 GET 也会短暂撤销写入资格。仅未发送的普通保存可补读一次，冲突选择须重新确认。
-      if (attempt.conflict) return this.#settle(attempt, "conflict", new DraftReadMismatchError());
+      if (attempt.conflict || attempt.replacement)
+        return this.#settle(attempt, "conflict", new DraftReadMismatchError());
       const { snapshot, read } = await this.#read(attempt.write.traceId);
       if (!this.#active()) return null;
       if (!matchesEditorRead(attempt.seen, read)) {
@@ -515,7 +544,7 @@ export class DraftSync implements AuthTransitionCheckpointConsumer {
     const dispatch = new WriteDispatch();
     try {
       const receipt = await waitForWriteOperation(
-        (signal, guard) => this.ports.send(attempt.write, signal, guard),
+        (signal, guard) => (attempt.replacement ?? this.ports.send)(attempt.write, signal, guard),
         this.#stop.signal,
         () => {
           this.#assertSend(attempt);
@@ -582,7 +611,7 @@ export class DraftSync implements AuthTransitionCheckpointConsumer {
     this.#schedule.clear();
     this.#due = null;
     const state = this.#state;
-    if (state.kind === "stopped" || !state.edit || attempt.conflict) return;
+    if (state.kind === "stopped" || !state.edit || attempt.conflict || attempt.replacement) return;
     if (state.edit !== attempt.edit) this.#backup.checkpoint(state.edit, state.snapshot.baseline);
     else this.#backup.mark(attempt.edit, null);
   }
@@ -624,8 +653,11 @@ export class DraftSync implements AuthTransitionCheckpointConsumer {
       this.#notify({ kind: "checking", error });
     }
     let fresh: EditorSnapshot;
+    let unchanged: boolean;
     try {
-      fresh = (await this.#read(attempt.write.traceId)).snapshot;
+      const resultRead = await this.#read(attempt.write.traceId);
+      fresh = resultRead.snapshot;
+      unchanged = matchesEditorRead(attempt.seen, resultRead.read);
     } catch (cause) {
       if (!this.#active()) return null;
       if (result === "accepted") this.#freeze(attempt);
@@ -633,6 +665,11 @@ export class DraftSync implements AuthTransitionCheckpointConsumer {
       return null;
     }
     if (!this.#active()) return null;
+    // 候选被明确拒绝且原稿仍有效时，保留可编辑的原文。结果未定时只允许重新核实。
+    if (attempt.replacement && (result === "failed" || result === "conflict") && unchanged) {
+      this.#notify({ kind: "ready", snapshot: fresh, error: null });
+      return null;
+    }
     if (result === "failed" || result === "unknown") {
       this.#pause(attempt, result, error);
       return null;
@@ -649,16 +686,17 @@ export class DraftSync implements AuthTransitionCheckpointConsumer {
     const state = this.#state;
     if (state.kind === "stopped") return null;
     this.#uncertain = null;
-    if (!attempt.conflict && state.edit !== attempt.edit) {
+    if (!attempt.replacement && !attempt.conflict && state.edit !== attempt.edit) {
       // 在途输入只能保持 pending，绝不能把旧回执套在新正文上。用已确认的基线保全最新一代。
       if (state.edit) this.#backup.checkpoint(state.edit, fresh.baseline);
       if (state.kind === "checking") this.#schedule.changed();
       this.#notify({ kind: "ready", snapshot: fresh, dirty: true, error: null, conflict: null });
       return null;
     }
-    const synced = attempt.conflict
-      ? this.#backup.adopted(attempt.edit, attempt.seen.baseline, fresh.baseline)
-      : this.#backup.mark(attempt.edit, fresh.baseline);
+    const synced =
+      attempt.conflict || attempt.replacement
+        ? this.#backup.adopted(attempt.edit, attempt.seen.baseline, fresh.baseline)
+        : this.#backup.mark(attempt.edit, fresh.baseline);
     const snapshot = this.#backup.snapshot(fresh);
     const saved = Object.freeze({ edit: attempt.edit, snapshot, write: attempt.write, synced });
     this.#latest = saved;

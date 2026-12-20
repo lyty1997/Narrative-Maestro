@@ -5,14 +5,22 @@
  */
 
 /** VolumeRepository 的 PG 实现。所有查询运行于已注入 RLS 上下文的 tenant transaction。 */
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 
 import type { ProjectId, VolumeId } from "../../context.ts";
-import { volumes } from "../../db/schema.ts";
+import { chapters, volumes } from "../../db/schema.ts";
 import type { DbTransaction } from "../../db/transaction.ts";
 import type { VolumeRecord } from "../../domain/records.ts";
 import type { VolumeInsert, VolumeRepository } from "../volume-repository.ts";
 import { requireRow } from "./mappers.ts";
+
+// 章节与卷的复合外键保证同一作品。目录、工作台、原稿和写入前的行锁都只认仍可见的卷。
+export function inActiveVolume(tx: DbTransaction) {
+  return inArray(
+    chapters.volumeId,
+    tx.select({ id: volumes.id }).from(volumes).where(isNull(volumes.deletedAt))
+  );
+}
 
 export class PgVolumeRepository implements VolumeRepository {
   constructor(private readonly tx: DbTransaction) {}

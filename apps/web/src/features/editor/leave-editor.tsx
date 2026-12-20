@@ -123,7 +123,7 @@ export function useEditorExit(actions: Actions): {
       );
     } else if (dis?.kind === "succeeded") {
       end(
-        <Discarded discarded={dis.discarded} />,
+        <Discarded discarded={dis.discarded} undo={dis.undo === true} />,
         next.current?.command === "discard" ? next.current.proceed : undefined
       );
     } else if (next.current) {

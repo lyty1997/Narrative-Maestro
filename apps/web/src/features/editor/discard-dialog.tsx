@@ -25,53 +25,67 @@ export function DiscardDialog({ controller, state }: Readonly<BoundDiscard>): Re
   switch (state.kind) {
     case "confirming": {
       if (!controller.active(state)) return null;
-      const { seen, modified } = state.proposal;
+      const { seen, modified, undo } = state.proposal;
       const { draft, baseline } = seen;
       const working = seen.local?.working;
       const warning = draftOriginNote(seen);
       return (
         <EditorDialog
-          title="确认丢弃草稿？"
-          cancelLabel="取消丢弃"
+          title={undo ? "撤销这次采纳？" : "确认丢弃草稿？"}
+          cancelLabel={undo ? "保留工作稿" : "取消丢弃"}
           active={() => controller.active(state)}
           cancel={() => {
             controller.cancel(state);
           }}
           action={
             <button type="button" className={styles["danger"]} onClick={() => void controller.confirm(state)}>
-              确认丢弃
+              {undo ? "确认撤销" : "确认丢弃"}
             </button>
           }
         >
-          <p>将放弃下列修改并退出编辑。不会先上传本页修改。正式版和最近的本机发布备份会保留。</p>
-          <p className={styles["basis"]}>当前版本 · {basisLabel(baseline)}</p>
-          {modified !== null && modified !== working?.content ? (
-            <Content label="本页修改" text={modified} />
-          ) : null}
-          {working ? (
+          {undo ? (
             <>
-              <Content label="本机工作稿" text={working.content} />
-              <p className={styles["basis"]}>{basisLabel(working)}</p>
-            </>
-          ) : null}
-          {draft.has_unpublished_draft ? (
-            <>
-              <Content label="云端草稿" text={draft.draft_content_temp} />
-              <p className={styles["basis"]}>
-                {draft.draft_base_chapter_revision === null
-                  ? "云端草稿的原始依据未知。"
-                  : (warning ? warning + "原始依据 · " : "与当前版本一致 · ") +
-                    basisLabel({
-                      chapter_revision: draft.draft_base_chapter_revision,
-                      base_git_ref: draft.draft_base_git_ref,
-                      draft_revision: draft.draft_revision
-                    })}
+              <p>
+                采纳前没有单独的工作稿。确认后将移除下方这份工作稿并退出编辑，
+                {seen.published === null ? "回到空白章节。" : "保留原来的正式版。"}
               </p>
+              {draft.has_unpublished_draft ? (
+                <Content label="即将移除的工作稿" text={draft.draft_content_temp} />
+              ) : null}
             </>
           ) : (
-            <p>云端当前没有草稿。仍会核对草稿版本。</p>
+            <>
+              <p>将放弃下列修改并退出编辑。不会先上传本页修改。正式版和最近的本机发布备份会保留。</p>
+              <p className={styles["basis"]}>当前版本 · {basisLabel(baseline)}</p>
+              {modified !== null && modified !== working?.content ? (
+                <Content label="本页修改" text={modified} />
+              ) : null}
+              {working ? (
+                <>
+                  <Content label="本机工作稿" text={working.content} />
+                  <p className={styles["basis"]}>{basisLabel(working)}</p>
+                </>
+              ) : null}
+              {draft.has_unpublished_draft ? (
+                <>
+                  <Content label="云端草稿" text={draft.draft_content_temp} />
+                  <p className={styles["basis"]}>
+                    {draft.draft_base_chapter_revision === null
+                      ? "云端草稿的原始依据未知。"
+                      : (warning ? warning + "原始依据 · " : "与当前版本一致 · ") +
+                        basisLabel({
+                          chapter_revision: draft.draft_base_chapter_revision,
+                          base_git_ref: draft.draft_base_git_ref,
+                          draft_revision: draft.draft_revision
+                        })}
+                  </p>
+                </>
+              ) : (
+                <p>云端当前没有草稿。仍会核对草稿版本。</p>
+              )}
+              <p className={styles["warning"]}>丢弃后无法从这里撤销。</p>
+            </>
           )}
-          <p className={styles["warning"]}>丢弃后无法从这里撤销。</p>
         </EditorDialog>
       );
     }
@@ -80,7 +94,7 @@ export function DiscardDialog({ controller, state }: Readonly<BoundDiscard>): Re
     case "checking":
       return <p role="status">正在核对云端草稿和本机工作稿…</p>;
     case "succeeded":
-      return <Discarded discarded={state.discarded} />;
+      return <Discarded discarded={state.discarded} undo={state.undo === true} />;
     case "unknown":
     case "read_failed":
     case "failed":
@@ -116,6 +130,10 @@ export function DiscardDialog({ controller, state }: Readonly<BoundDiscard>): Re
   }
 }
 
-export function Discarded({ discarded }: Readonly<{ discarded: boolean }>): React.ReactElement {
+export function Discarded({
+  discarded,
+  undo
+}: Readonly<{ discarded: boolean; undo?: boolean }>): React.ReactElement {
+  if (undo) return <p role="status">已撤销这次采纳。章节已恢复到采纳前的状态。</p>;
   return <p role="status">{discarded ? "已丢弃草稿。" : "已确认云端无稿。"}最近的本机发布备份已保留。</p>;
 }

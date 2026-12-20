@@ -26,6 +26,7 @@ import type {
   WithTenantTransaction
 } from "../db/transaction.ts";
 import type { CreateChapterReviewDecisionCommand } from "../domain/commands.ts";
+import type { LastDraftAdoption } from "../repositories/material-repository.ts";
 import type { CurrentChapterApproval } from "../repositories/chapter-version-repository.ts";
 import type { ChapterCatalog } from "../repositories/catalog-repository.ts";
 import type { ChapterRecord, RuleRecord } from "../domain/records.ts";
@@ -68,6 +69,7 @@ export type { ChapterConflictErrorCode };
 export type { ChapterReviewDecisionResult, DraftDiscardResult };
 
 export interface ChapterWorkbench extends CurrentChapterApproval {
+  readonly lastAdoption?: LastDraftAdoption | null;
   readonly review: AutoReviewSummary | null;
   readonly report: ReviewReportRecord | null;
 }
@@ -99,7 +101,11 @@ export type ChapterDraft = Readonly<
 // 继承 ChapterWriteMethods / ChapterVersionReadMethods 而非重抄签名 → 子模块工厂返回类型与本契约同源、不漂移。
 export interface ChapterService extends ChapterWriteMethods, ChapterVersionReadMethods, DraftWriteMethods {
   // 读：不存在 / 软删 / 跨租户 → chapter.not_found；列章节先校验 project 属租户（跨租户 404 而非空列表）。
-  getWorkbench(ctx: TenantContext, chapterId: ChapterId): Promise<ChapterWorkbench>;
+  getWorkbench(
+    ctx: TenantContext,
+    chapterId: ChapterId,
+    includeAdoptions?: boolean
+  ): Promise<ChapterWorkbench>;
   getCatalog(ctx: TenantContext, projectId: ProjectId): Promise<ChapterCatalog>;
   getChapter(ctx: TenantContext, chapterId: ChapterId): Promise<ChapterRecord>;
   getDraft(ctx: TenantContext, chapterId: ChapterId): Promise<ChapterDraft>;
@@ -160,7 +166,11 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
   // 版本读三方法由工厂返回后展开。
   const versionRead = createChapterVersionReadMethods(deps);
   const drafts = createDraftWriteMethods(deps);
-  async function getWorkbench(ctx: TenantContext, chapterId: ChapterId): Promise<ChapterWorkbench> {
+  async function getWorkbench(
+    ctx: TenantContext,
+    chapterId: ChapterId,
+    includeAdoptions = false
+  ): Promise<ChapterWorkbench> {
     return deps.withTenantTransaction(
       ctx,
       async (tx) => {
@@ -172,7 +182,10 @@ export function createChapterService(deps: Readonly<ChapterServiceDeps>): Chapte
           chapter.currentVersionId === null || chapter.gitRef === null
             ? null
             : await tx.reviewReports.findLatestByChapter(chapter.projectId, chapter.id, chapter.gitRef);
-        return { ...current, report, review: summary ?? null };
+        const result = { ...current, report, review: summary ?? null };
+        return includeAdoptions
+          ? { ...result, lastAdoption: await tx.materials.latestAdoption(chapter.projectId, chapter.id) }
+          : result;
       },
       { readSnapshot: true }
     );

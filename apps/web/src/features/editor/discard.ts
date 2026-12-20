@@ -22,6 +22,7 @@ import type { ActiveDraftState } from "./sync-state.ts";
 export interface DiscardProposal {
   readonly seen: EditorSnapshot;
   readonly modified: string | null;
+  readonly undo?: true;
 }
 
 interface Confirming {
@@ -49,7 +50,7 @@ export type DiscardState =
   | Uncertain
   | Unread
   | { readonly kind: "failed"; readonly error: unknown; readonly readError?: unknown }
-  | { readonly kind: "succeeded"; readonly discarded: boolean };
+  | { readonly kind: "succeeded"; readonly discarded: boolean; readonly undo?: true };
 
 const finalErrors = [
   "chapter.not_found",
@@ -64,6 +65,7 @@ export function canRequestDiscard(state: DiscardState): boolean {
 export class DiscardController {
   #state: DiscardState = Object.freeze({ kind: "idle" });
   #held: DraftHold | null = null;
+  #undo = false;
   readonly #stop = new AbortController();
 
   constructor(
@@ -107,21 +109,36 @@ export class DiscardController {
     return this.#state === previous && !this.#stop.signal.aborted && !!this.#held?.active();
   }
 
-  request(state: ActiveDraftState): void {
+  request(state: ActiveDraftState, purpose?: "undo"): void {
     if (!canRequestDiscard(this.#state) || this.#stop.signal.aborted || state !== this.sync.getSnapshot())
       return;
     if (state.kind === "conflict" && (!state.conflict || conflictView(state.conflict)?.readOnly !== null))
       return;
+    if (purpose === "undo") {
+      const { draft, local } = state.snapshot;
+      if (
+        state.kind !== "ready" ||
+        state.dirty ||
+        !draft.has_unpublished_draft ||
+        state.edit?.content !== draft.draft_content_temp ||
+        (local?.working && local.working.content !== draft.draft_content_temp)
+      )
+        return;
+    }
     const held = this.sync.hold(state);
     if (!held?.exact()) {
       held?.block(new DraftReadMismatchError());
       this.#show({ kind: "failed", error: new DraftReadMismatchError() });
       return;
     }
+    this.#undo = purpose === "undo";
     this.#held = held;
     held.signal.addEventListener("abort", this.#retire, { once: true });
     const modified = state.conflict?.work?.content ?? (state.dirty ? (state.edit?.content ?? null) : null);
-    this.#show({ kind: "confirming", proposal: Object.freeze({ seen: held.seen, modified }) });
+    this.#show({
+      kind: "confirming",
+      proposal: Object.freeze({ seen: held.seen, modified, ...(purpose ? { undo: true as const } : {}) })
+    });
   }
 
   cancel(previous: Confirming): void {
@@ -220,6 +237,10 @@ export class DiscardController {
       return;
     }
     this.#held = null;
-    this.#show({ kind: "succeeded", discarded: receipt.result.discarded });
+    this.#show({
+      kind: "succeeded",
+      discarded: receipt.result.discarded,
+      ...(this.#undo ? { undo: true as const } : {})
+    });
   }
 }

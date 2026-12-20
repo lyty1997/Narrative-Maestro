@@ -13,6 +13,7 @@ import { chromium, type Browser } from "playwright-core";
 import postgres from "postgres";
 import { createGiteaClient } from "../../packages/core/src/adapters/gitea/client.ts";
 import { chapterEnvironment, observe, prepareChapter, capture } from "./chapter-fixture.ts";
+import { verifyProposals } from "./draft-proposals.ts";
 import { verifyEditHistory } from "./edit-history.ts";
 import { verifyHandwriting } from "./handwrite.ts";
 import { checkPlanChoice } from "./plan-choice.ts";
@@ -155,10 +156,18 @@ async function exercise(browser: Browser, scenario: Scenario, width: number): Pr
     traffic.check(expected, direction);
     await verifyCommands(sql, fixture.chapter.project_id, traffic.writes);
     const journey = await workspace?.verify();
-    if (workspace) await checkPlanChoice(page, fixture, env, shots);
+    if (workspace) {
+      await checkPlanChoice(page, fixture, env, shots);
+      // 前一本书已经核验完成。后面的重登不再让旧验证页跟随账号变化。
+      await page.close();
+    }
+    const proposals = workspace
+      ? await verifyProposals(await context.newPage(), env, title + " 的另稿", shots)
+      : undefined;
     const result = {
       scenario,
       journey,
+      proposals,
       width,
       browser: browser.version(),
       node: process.version,

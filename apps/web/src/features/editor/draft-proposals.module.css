@@ -1,0 +1,108 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：在正文旁按需展开本章对话、建议稿和采纳前对照，窄屏保持可点选。
+ */
+
+.panel,
+.draft,
+.turns {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  gap: 0.75rem;
+  overflow-wrap: anywhere;
+}
+.panel .panel,
+.draft {
+  border: 1px solid #c7dacf;
+  border-radius: 0.85rem;
+  padding: clamp(0.65rem, 2.5cqw, 1.1rem);
+  background: #f7faf7;
+}
+.panel .draft {
+  background: white;
+}
+.panel h4,
+.panel p {
+  margin: 0;
+}
+.panel textarea,
+.panel pre {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  margin: 0.35rem 0 0;
+  padding: 0.65rem 0.8rem;
+  border: 1px solid #89a999;
+  border-radius: 0.55rem;
+  font: inherit;
+  color: #193b2c;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: auto;
+  max-height: 55dvh;
+  background: white;
+}
+.panel textarea {
+  resize: vertical;
+}
+.option,
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+.option input {
+  width: 1.15rem;
+  height: 1.15rem;
+}
+.actions button {
+  font: inherit;
+  font-weight: 600;
+  color: #20533d;
+  border: 1px solid #86a693;
+  background: white;
+  border-radius: 0.6rem;
+  padding: 0.45rem 0.8rem;
+  min-height: 2.75rem;
+  cursor: pointer;
+}
+.actions button[aria-expanded="true"],
+.draft .actions button:first-child {
+  color: white;
+  background: #17613e;
+  border-color: #17613e;
+}
+.panel :focus-visible {
+  outline: 3px solid #1c6a50;
+  outline-offset: 2px;
+}
+.panel button:disabled {
+  opacity: 0.58;
+  cursor: default;
+}
+.turns {
+  overflow: auto;
+  max-height: 35dvh;
+}
+.turns article {
+  display: grid;
+  gap: 0.45rem;
+  white-space: pre-wrap;
+  min-width: 0;
+}
+.turns article + article {
+  border-top: 1px solid #c7dacf;
+  padding-top: 0.6rem;
+}
+@container (max-width:32rem) {
+  .actions button {
+    padding: 0.4rem 0.55rem;
+  }
+  .actions {
+    gap: 0.35rem;
+  }
+}

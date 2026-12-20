@@ -38,6 +38,7 @@ import {
   toPage
 } from "./cursor.ts";
 import { isUniqueViolation, RepositoryConflictError } from "./errors.ts";
+import { inActiveVolume } from "./volume-repository.ts";
 import { requireRow } from "./mappers.ts";
 
 // 游标形状：(created_at ISO, git_ref)。对应 ORDER BY created_at DESC, git_ref DESC 的 keyset。
@@ -133,6 +134,7 @@ export class PgChapterVersionRepository implements ChapterVersionRepository {
       .where(
         and(
           eq(chapters.id, chapterId),
+          inActiveVolume(this.tx),
           eq(chapters.tenantId, sql`current_setting('app.tenant_id',true)::uuid`),
           isNull(chapters.deletedAt)
         )

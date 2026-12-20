@@ -29,12 +29,13 @@ const PageRequest = z.strictObject({
 
 const messagesEndpoint = defineEndpoint({
   method: "GET",
-  path: ({ project_id, limit, cursor }) => {
+  path: ({ project_id, limit, cursor, include_workspace }) => {
     const query = new URLSearchParams({ limit: String(limit) });
+    if (include_workspace) query.set("include_workspace", "true");
     if (cursor !== undefined) query.set("cursor", cursor);
     return `/api/v1/projects/${project_id}/director/messages?${query}`;
   },
-  requestSchema: PageRequest,
+  requestSchema: PageRequest.extend({ include_workspace: z.literal(true).optional() }),
   responseSchema: z.array(DirectorMessageResourceSchema).max(DIRECTOR_HISTORY_PAGE_SIZE),
   policy: { csrf: "none", idempotency: "forbidden", response: "json" }
 });
@@ -97,7 +98,8 @@ export async function fetchDirectorMessagesPage(
   request: Readonly<{ project_id: string; limit: typeof DIRECTOR_HISTORY_PAGE_SIZE; cursor?: string }>,
   context: QueryOperationContext,
   assertActive?: () => void,
-  withSource = false
+  withSource = false,
+  includeWorkspace = false
 ): Promise<DirectorHistoryPage> {
   if (withSource) {
     const { messages, conversation_revision, cursor, next_cursor } = await fetchSourcedDirectorPage(
@@ -114,7 +116,7 @@ export async function fetchDirectorMessagesPage(
     return { items, origins, conversationRevision: conversation_revision, cursor, next_cursor };
   }
   const response = await requestJson(messagesEndpoint, {
-    input: request,
+    input: includeWorkspace ? { ...request, include_workspace: true } : request,
     context,
     ...(assertActive ? { assertActive } : {})
   });

@@ -32,6 +32,7 @@ import type {
 } from "../chapter-repository.ts";
 import { decodeAndParseCursor, encodeCursor, toPage } from "./cursor.ts";
 import { DraftRevisionConflictError, isUniqueViolation, RepositoryConflictError } from "./errors.ts";
+import { inActiveVolume } from "./volume-repository.ts";
 import { requireRow } from "./mappers.ts";
 
 // 三个入口的 SQL 约束同源。必须区分合法的空引用和未知的原始版本。
@@ -81,7 +82,7 @@ export class PgChapterRepository implements ChapterRepository {
   constructor(private readonly tx: DbTransaction) {}
 
   async listChapters(projectId: ProjectId, input: ChapterListQuery): Promise<ChapterRecordPage> {
-    const conds = [eq(chapters.projectId, projectId), isNull(chapters.deletedAt)];
+    const conds = [eq(chapters.projectId, projectId), isNull(chapters.deletedAt), inActiveVolume(this.tx)];
     if (input.status !== undefined) conds.push(eq(chapters.status, input.status));
     if (input.volumeId !== undefined) conds.push(eq(chapters.volumeId, input.volumeId));
     if (input.cursor !== undefined) {
@@ -107,7 +108,11 @@ export class PgChapterRepository implements ChapterRepository {
   }
 
   async findChapterById(chapterId: ChapterId): Promise<ChapterRecord | null> {
-    const rows = await this.tx.select().from(chapters).where(eq(chapters.id, chapterId)).limit(1);
+    const rows = await this.tx
+      .select()
+      .from(chapters)
+      .where(and(eq(chapters.id, chapterId), inActiveVolume(this.tx)))
+      .limit(1);
     return rows[0] ?? null;
   }
 
@@ -127,6 +132,7 @@ export class PgChapterRepository implements ChapterRepository {
         and(
           eq(chapters.projectId, input.projectId),
           eq(chapters.volumeId, input.volumeId),
+          inActiveVolume(this.tx),
           lt(chapters.chapterNumber, input.chapterNumber),
           isNotNull(chapters.gitRef),
           isNull(chapters.deletedAt)
@@ -186,7 +192,7 @@ export class PgChapterRepository implements ChapterRepository {
     const rows = await this.tx
       .select()
       .from(chapters)
-      .where(and(eq(chapters.id, chapterId), isNull(chapters.deletedAt)))
+      .where(and(eq(chapters.id, chapterId), isNull(chapters.deletedAt), inActiveVolume(this.tx)))
       .limit(1)
       .for("update");
     return rows[0] ?? null;
@@ -197,7 +203,7 @@ export class PgChapterRepository implements ChapterRepository {
     const rows = await this.tx
       .select()
       .from(chapters)
-      .where(and(eq(chapters.id, chapterId), isNull(chapters.deletedAt)))
+      .where(and(eq(chapters.id, chapterId), isNull(chapters.deletedAt), inActiveVolume(this.tx)))
       .limit(1)
       .for("update");
     return rows[0] ?? null;

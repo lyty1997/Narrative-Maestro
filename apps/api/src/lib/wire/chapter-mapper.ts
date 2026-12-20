@@ -129,7 +129,7 @@ export function draftToResource(draft: ChapterDraft): DraftResource {
 }
 
 export function chapterWorkbenchToResource(current: Readonly<ChapterWorkbench>): ChapterWorkbenchResource {
-  const { chapter, approval, review, report } = current;
+  const { chapter, approval, review, report, lastAdoption: last } = current;
   return ChapterWorkbenchSchema.parse({
     project_id: chapter.projectId,
     chapter_id: chapter.id,
@@ -139,6 +139,17 @@ export function chapterWorkbenchToResource(current: Readonly<ChapterWorkbench>):
     git_ref: chapter.gitRef,
     current_version_id: chapter.currentVersionId,
     draft: draftToResource(chapter),
+    ...(last === undefined
+      ? {}
+      : {
+          last_adoption: last && {
+            adoption_id: last.id,
+            writing_id: last.writingId,
+            before_version_id: last.beforeVersionId,
+            chapter_revision: last.chapterRevision,
+            draft_revision: last.resultRevision
+          }
+        }),
     approval: approval
       ? {
           id: approval.id,
