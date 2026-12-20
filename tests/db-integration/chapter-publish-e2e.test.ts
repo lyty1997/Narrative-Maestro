@@ -23,6 +23,7 @@ import { planSummary, entryToResource } from "../../apps/api/src/lib/wire/materi
 import { ruleRecordToResource } from "../../apps/api/src/lib/wire/rule-mapper.ts";
 import {
   toChapterConflictCurrent,
+  adoptionToReceipt,
   draftDiscardToResponse
 } from "../../apps/api/src/lib/wire/chapter-mapper.ts";
 import { outlineRecordToResource } from "../../apps/api/src/lib/wire/outline-mapper.ts";
@@ -74,6 +75,9 @@ let withTenantTransaction: WithTenantTransaction;
 let withSystemTransaction: WithSystemTransaction;
 let projectService: ProjectService;
 let chapterService: ChapterService;
+const contentSafetyService = createContentSafetyService([
+  { term: "__content_safety_test_only__", severity: "critical", category: "test" }
+]);
 // 真 GiteaClient（一实例实现三端口交集），同时供崩溃自愈用例直接造孤儿 commit。
 let gitea: GitRepoProvisioner & GitContentStore & GitHistoryReader;
 const createdRepos: string[] = []; // 跟踪建过的真仓名（=projectId），afterAll 清理。
@@ -136,9 +140,7 @@ describe.skipIf(!giteaConfigured)("A.11-P6 真 Gitea + 真 PG e2e", () => {
       withIdempotentUnitOfWork,
       gitContentStore: gitea,
       gitHistoryReader: gitea,
-      contentSafetyService: createContentSafetyService([
-        { term: "__content_safety_test_only__", severity: "critical", category: "test" }
-      ]),
+      contentSafetyService,
       toChapterSnapshot: (c): unknown => ({ id: c.id, chapter_number: c.chapterNumber, title: c.title }),
       toDraftDiscardSnapshot: draftDiscardToResponse,
       toChapterReviewDecisionSnapshot: (result): unknown => ({ id: result.chapter.id }),
@@ -403,6 +405,8 @@ describe.skipIf(!giteaConfigured)("A.11-P6 真 Gitea + 真 PG e2e", () => {
       toChapterConflictCurrent,
       toRuleConflictCurrent: ruleRecordToResource,
       chapterService,
+      toAdoptionSnapshot: adoptionToReceipt,
+      contentSafetyService,
       toMaterialSnapshot: entryToResource,
       toOutlineConflictCurrent: outlineRecordToResource,
       toPlanSnapshot: planSummary
@@ -929,9 +933,7 @@ describe.skipIf(!giteaConfigured)("A.11-P6 真 Gitea + 真 PG e2e", () => {
         }
       },
       gitHistoryReader: gitea,
-      contentSafetyService: createContentSafetyService([
-        { term: "__content_safety_test_only__", severity: "critical", category: "test" }
-      ]),
+      contentSafetyService,
       toChapterSnapshot: (chapter) => ({ id: chapter.id }),
       toDraftDiscardSnapshot: draftDiscardToResponse,
       toChapterReviewDecisionSnapshot: (result) => ({ id: result.chapter.id }),

@@ -77,6 +77,7 @@ import {
   readCurrentChapterDetail,
   readFreshChapterDetail
 } from "../../apps/web/src/features/chapters/use-chapter-detail.ts";
+import { createUnexpectedMaterialService } from "../helpers/chapter-service.ts";
 import { createUnexpectedOutlineService } from "../helpers/outline-service.ts";
 import { ReviewerTaskStartedV3Schema } from "../../packages/core/src/domain/auto-review-events.ts";
 
@@ -823,6 +824,7 @@ function reviewHttpApp(
   app.route(
     "/chapters",
     createChapterRoutes({
+      materialService: createUnexpectedMaterialService(),
       chapterService: chapters,
       reviewerService: harness.service,
       writerGenerationService: { startGeneration: unexpected, close: () => Promise.resolve() },

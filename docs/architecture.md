@@ -928,7 +928,7 @@ Phase 1 支持以下导出对象
 **所有导出走后端 API，前端只触发 + 下载**：
 
 - DOCX 是二进制格式，服务端用稳定 lib（`docx` npm 包或 pandoc 子进程）生成；前端做不可靠
-- 服务端按[来源标识要求](cross-cutting/content-safety.md)核实实际采纳情况。M1 单章直接取原文，来源说明在预览页面展示且可另存，完整资料包附说明。
+- 服务端按[来源标识要求](cross-cutting/content-safety.md)核实所选版本的建议采纳历史，保留采纳前原稿，不逐字追踪。M1 单章直接取原文，说明在预览页面展示且可另存，完整资料包附说明。
 - 项目数据包 zip 含 git bundle + JSON 元数据，前端拿不到 git 数据
 - 大型导出（整卷 / 整项目）需 SSE 流式或 chunked transfer，避免内存爆
 - 已提交正文沿用提交时检查。未提交工作稿、预写等材料不能假定已走过相同流程，随导出契约核对材料来源、标识与保真。预览与实际下载须对应同一份[导出清单](frontend/editor-and-author-mode.md)。

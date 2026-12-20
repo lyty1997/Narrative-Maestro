@@ -23,6 +23,8 @@ export * from "./api/auth.ts";
 export * from "./api/projects.ts";
 export * from "./api/director.ts";
 export * from "./api/chapters.ts";
+export * from "./api/draft-adoption.ts";
+export * from "./draft-ranges.ts";
 export * from "./api/chapter-workbench.ts";
 export * from "./api/rules.ts";
 export * from "./api/materials.ts";

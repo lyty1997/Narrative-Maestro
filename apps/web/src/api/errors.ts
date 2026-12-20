@@ -30,6 +30,7 @@ export const ERROR_MESSAGES = {
   "project.minimum_structure_missing": "项目尚缺少进入下一阶段所需的内容。",
   "director.writing_not_found": "找不到这份候选稿，或你已无法查看它。",
   "director.turn_in_progress": "当前对话仍有回复正在生成，请稍候。",
+  "director.proposal_stale": "原稿或选中的文字有变化。这次没有改稿，请重新对比。",
   "director.turn_superseded": "本次回复已被更新的对话状态取代，请刷新查看。",
   "director.message_id_conflict": "消息身份发生冲突，请刷新后重新发起。",
   "director.side_thread_anchor_not_found": "无法找到这条旁路对话的起点。",

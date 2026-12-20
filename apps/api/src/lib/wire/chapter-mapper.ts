@@ -21,6 +21,8 @@ import {
   unresolvedReviewChecks,
   DraftConflictCurrentSchema,
   DraftDiscardResponseSchema,
+  DraftAdoptionReceiptSchema,
+  type DraftAdoptionReceipt,
   DraftPatchResponseSchema,
   DraftResourceSchema,
   GitRefConflictCurrentSchema
@@ -50,6 +52,7 @@ import type {
   ChapterVersionListItem,
   ChapterVersionRecord,
   DraftDiscardResult,
+  AdoptionReceipt,
   DraftSaveResult
 } from "@narrative-maestro/core";
 
@@ -163,6 +166,14 @@ export function draftDiscardToResponse(result: DraftDiscardResult): DraftDiscard
     draft_revision: result.draftRevision,
     discarded: result.discarded,
     has_unpublished_draft: false
+  });
+}
+
+export function adoptionToReceipt(result: AdoptionReceipt): DraftAdoptionReceipt {
+  return DraftAdoptionReceiptSchema.parse({
+    adoption_id: result.adoptionId,
+    before_version_id: result.beforeVersionId,
+    draft: draftSaveResultToResource(result.draft)
   });
 }
 

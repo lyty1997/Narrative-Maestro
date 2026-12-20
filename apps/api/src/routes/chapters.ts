@@ -16,6 +16,7 @@
 import { Hono } from "hono";
 
 import type {
+  MaterialService,
   GenerateChapterCommand,
   PublishChapterCommand,
   CreateChapterReviewDecisionCommand,
@@ -32,6 +33,7 @@ import {
   ChapterPublishWireSchema,
   ChapterRevertWireSchema,
   DraftDiscardRequestSchema,
+  DraftAdoptionRequestSchema,
   DraftPatchRequestSchema,
   GitRefSchema,
   ReviewCreateRequestSchema,
@@ -51,6 +53,7 @@ import {
   chapterVersionContentToResource,
   chapterVersionDiffToResource,
   chapterVersionListItemToResource,
+  adoptionToReceipt,
   draftDiscardToResponse,
   draftSaveResultToResource,
   draftToResource
@@ -66,6 +69,7 @@ const VERSIONS_MAX_LIMIT = 50;
 const HTTP_QVALUE_RE = /^(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/;
 
 interface ChapterRouteDeps extends BusinessRouteDeps {
+  readonly materialService: MaterialService;
   readonly writerGenerationService: WriterGenerationService;
   readonly reviewerService: ReviewerService;
 }
@@ -133,6 +137,32 @@ export function createChapterRoutes(deps: Readonly<ChapterRouteDeps>): Hono<AppE
     const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found", "chapter_id");
     const current = await deps.chapterService.getWorkbench(c.get("tenantContext"), chapterId);
     return ok(c, chapterWorkbenchToResource(current));
+  });
+
+  routes.post("/:chapterId/draft/adoptions", async (c) => {
+    const chapterId = requireUuidParam(c, "chapterId", "chapter.not_found", "chapter_id").toLowerCase();
+    const body = await parseJsonBody(c, DraftAdoptionRequestSchema, { strictUtf8: true });
+    const result = await deps.materialService.adoptDraft(
+      c.get("tenantContext"),
+      c.get("requestContext"),
+      {
+        chapterId,
+        writingId: body.writing_id.toLowerCase(),
+        expectedRevision: body.chapter_revision,
+        expectedDraftRevision: body.draft_revision,
+        expectedBaseGitRef: body.base_git_ref,
+        draftSessionId: body.draft_session_id.toLowerCase(),
+        baseSha256: body.base_sha256,
+        source: body.source,
+        target: body.target,
+        action: body.action,
+        compared: body.compared === true
+      },
+      requireCommandContext(c, "chapter.draft.adopt")
+    );
+    return result.replayed
+      ? replayResponse(c, result.responseBody, result.responseStatus)
+      : ok(c, adoptionToReceipt(result.result), 201);
   });
 
   // 专用恢复入口会返回未发布全文，禁止 HTTP 缓存跨会话重用。

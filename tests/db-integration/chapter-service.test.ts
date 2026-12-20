@@ -4365,6 +4365,7 @@ describe("历史审核依据缺失的章节详情", () => {
     app.route(
       "/api/v1/chapters",
       createChapterRoutes({
+        materialService: unused,
         chapterService,
         projectService: unused,
         ruleService: unused,

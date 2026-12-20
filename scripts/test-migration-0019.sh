@@ -464,4 +464,41 @@ if output="$(psql_db "$TEST_DB" < "$attempt_down" 2>&1)"; then
 fi
 grep -Fq 'cannot remove writing executions' <<< "$output"
 expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM writing_attempts")" "1" "保护外呼依据"
-echo "✓ 旧库升级、回退保护及 0020–0036 升级通过"
+link_migrations 37 37
+adoption_down=packages/core/migrations/0037_draft_adoptions.down.sql
+for pass in 1 2; do
+  (cd "$TEST_ROOT" && bash scripts/db-migrate.sh)
+  expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM draft_adoptions")" "0" "升级不推定采纳"
+  expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM writing_attempts")" "1" "保留旧委托尝试"
+  if [[ "$pass" == 1 ]]; then
+    { cat "$adoption_down"
+      printf "DELETE FROM nm_meta.schema_migrations WHERE version='0037_draft_adoptions';\n"
+    } | psql_db "$TEST_DB"
+    psql_db "$TEST_DB" < "$adoption_down"
+  fi
+done
+# 管理员构造持久引用仅验证非空回退保护。作者资格及工作稿写入在实际 API 下另验。
+psql_db "$TEST_DB" <<'SQL'
+WITH snap AS (
+  INSERT INTO material_snapshots(id,tenant_id,user_id,project_id,kind,material_id,revision,chapter_revision,catalog_revision,original,source_ranges)
+    SELECT gen_random_uuid(),w.tenant_id,w.user_id,w.project_id,'manuscript',c.id,c.draft_revision,c.revision,1,
+     jsonb_build_object('kind','manuscript','id',c.id,'projectId',c.project_id,'revision',c.draft_revision,
+       'chapterRevision',c.revision,'content',null,'gitRef',c.git_ref,'versionId',c.current_version_id),'[]'
+    FROM director_writings w JOIN chapters c ON c.id=w.chapter_id RETURNING *
+), point AS (
+  INSERT INTO material_points(id,tenant_id,user_id,project_id,snapshot_id,operation,trace_id)
+    SELECT gen_random_uuid(),tenant_id,user_id,project_id,id,'before_replace',gen_random_uuid() FROM snap RETURNING *
+)
+INSERT INTO draft_adoptions(id,tenant_id,user_id,project_id,chapter_id,writing_id,before_version_id,
+  chapter_revision,draft_revision,result_revision)
+  SELECT gen_random_uuid(),w.tenant_id,w.user_id,w.project_id,w.chapter_id,w.id,p.id,
+    s.chapter_revision,s.revision,s.revision+1
+  FROM point p JOIN snap s ON s.id=p.snapshot_id JOIN director_writings w ON w.chapter_id=s.chapter_id;
+SQL
+if output="$(psql_db "$TEST_DB" < "$adoption_down" 2>&1)"; then
+  echo "✗ 0037 回退丢失采纳记录" >&2
+  exit 1
+fi
+grep -Fq 'cannot remove draft adoptions' <<< "$output"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM draft_adoptions")" "1" "保护采纳记录与原稿"
+echo "✓ 旧库升级、回退保护及 0020–0037 升级通过"

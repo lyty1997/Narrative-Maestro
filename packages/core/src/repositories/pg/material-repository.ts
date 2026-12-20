@@ -8,8 +8,9 @@ import { and, desc, eq, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { ChapterId, Page, PageQuery, ProjectId, RuleId } from "../../context.ts";
 import { PgMaterialHistory } from "./material-history.ts";
-import { materialVersions as versions, projects, tenants } from "../../db/schema.ts";
+import { draftAdoptions, materialVersions as versions, projects, tenants } from "../../db/schema.ts";
 import type {
+  AdoptionInput,
   LinkPlanInput,
   MaterialRepository,
   PlanDetail,
@@ -37,6 +38,9 @@ function plan(target: PlanTarget) {
   return and(owner, eq(versions.projectId, target.projectId), eq(versions.ruleId, target.ruleId));
 }
 export class PgMaterialRepository extends PgMaterialHistory implements MaterialRepository {
+  async recordAdoption(input: AdoptionInput): Promise<void> {
+    await this.tx.insert(draftAdoptions).values(input);
+  }
   async lockCatalog(projectId: ProjectId, mode: "update" | "share"): Promise<number | null> {
     const [row] = await this.tx
       .select({ revision: projects.catalogRevision })

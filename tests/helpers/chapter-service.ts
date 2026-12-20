@@ -31,6 +31,7 @@ export function createUnexpectedChapterService(): ChapterService {
 export function createUnexpectedMaterialService(): MaterialService {
   const unexpected = (): Promise<never> => Promise.reject(new Error("当前测试不应调用 MaterialService"));
   return {
+    adoptDraft: unexpected,
     keepVersion: unexpected,
     listHistory: unexpected,
     readVersion: unexpected,

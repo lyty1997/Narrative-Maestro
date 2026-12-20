@@ -29,7 +29,18 @@ export interface PlanDetail extends PlanVersion {
 }
 export type LinkPlanInput = Omit<PlanDetail, "createdAt"> &
   Pick<TenantContext, "tenantId" | "userId"> & { readonly traceId: string };
+export interface AdoptionInput extends Pick<TenantContext, "tenantId" | "userId"> {
+  readonly id: string;
+  readonly projectId: ProjectId;
+  readonly chapterId: ChapterId;
+  readonly writingId: string;
+  readonly beforeVersionId: string;
+  readonly chapterRevision: number;
+  readonly draftRevision: number;
+  readonly resultRevision: number;
+}
 export interface MaterialRepository extends MaterialHistoryRepository {
+  recordAdoption(input: AdoptionInput): Promise<void>;
   // 先锁有权操作的作品，获取关联时的目录基线。读和回放只持共享锁。
   lockCatalog(projectId: ProjectId, mode: "update" | "share"): Promise<number | null>;
   insertLink(input: LinkPlanInput): Promise<PlanVersion | null>;

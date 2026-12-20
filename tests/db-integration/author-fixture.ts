@@ -29,6 +29,7 @@ import {
   chapterDetailToResource,
   chapterRecordToResource,
   chapterPublishResultToVersionResource,
+  adoptionToReceipt,
   draftDiscardToResponse,
   toChapterConflictCurrent
 } from "../../apps/api/src/lib/wire/chapter-mapper.ts";
@@ -78,6 +79,9 @@ export async function openAuthorFixture(
     const authService = createAuthService({ ...tx, sessionTtlMs: 86400000 });
     const uow = createIdempotentUnitOfWork(tx);
     const files = new Map<string, string>();
+    const contentSafetyService = createContentSafetyService([
+      { term: "示例拦截词", category: "fixture", severity: "critical" }
+    ]);
     const chapterService = createChapterService({
       ...tx,
       ...uow,
@@ -93,9 +97,7 @@ export async function openAuthorFixture(
       gitHistoryReader: {
         listCommits: (_repo, _path, { ref }) => Promise.resolve([{ sha: ref, message: "留存版本" }])
       },
-      contentSafetyService: createContentSafetyService([
-        { term: "示例拦截词", category: "fixture", severity: "critical" }
-      ]),
+      contentSafetyService,
       toChapterSnapshot: chapterRecordToResource,
       toDraftDiscardSnapshot: draftDiscardToResponse,
       toChapterReviewDecisionSnapshot: chapterDetailToResource,
@@ -118,6 +120,8 @@ export async function openAuthorFixture(
       toChapterConflictCurrent,
       toRuleConflictCurrent: ruleRecordToResource,
       chapterService,
+      toAdoptionSnapshot: adoptionToReceipt,
+      contentSafetyService,
       toMaterialSnapshot: entryToResource,
       toOutlineConflictCurrent: outlineRecordToResource,
       toPlanSnapshot: planSummary

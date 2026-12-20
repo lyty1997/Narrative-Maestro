@@ -103,6 +103,7 @@ import {
   chapterPublishResultToVersionResource,
   chapterDetailToResource,
   chapterRecordToResource,
+  adoptionToReceipt,
   draftDiscardToResponse,
   toChapterConflictCurrent
 } from "./lib/wire/chapter-mapper.ts";
@@ -576,6 +577,8 @@ export async function buildContainer(
       toRuleConflictCurrent: ruleRecordToResource,
       toChapterConflictCurrent,
       chapterService,
+      toAdoptionSnapshot: adoptionToReceipt,
+      contentSafetyService,
       toMaterialSnapshot: entryToResource,
       toOutlineConflictCurrent: outlineRecordToResource,
       toPlanSnapshot: planSummary

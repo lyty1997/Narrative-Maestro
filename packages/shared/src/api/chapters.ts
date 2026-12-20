@@ -8,6 +8,7 @@
  * Chapter / Draft / Review / Version DTO（wire，snake_case）。
  * 对齐 `docs/backend/api/m1-api-contract.md §8.4` + 字段约束 `§1.5`，409 current 形状对齐 `§2.2a`。
  */
+import { DRAFT_CODE_POINT_LIMIT } from "../draft-ranges.ts";
 import { z } from "zod";
 
 import { ChapterStatusSchema, DraftSubstateSchema, IsoDateSchema, UuidSchema } from "./common.ts";
@@ -225,7 +226,7 @@ export const DraftPatchRequestSchema = z
     chapter_revision: RevisionSchema,
     base_git_ref: GitRefSchema.nullable(),
     adopt_current_base: z.literal(true).optional(),
-    draft_content_temp: PostgresTextSchema.max(500_000),
+    draft_content_temp: PostgresTextSchema.max(DRAFT_CODE_POINT_LIMIT),
     draft_revision: RevisionSchema,
     draft_session_id: UuidSchema,
     client_updated_at: IsoDateSchema

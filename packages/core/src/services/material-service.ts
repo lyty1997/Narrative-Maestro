@@ -1,10 +1,12 @@
 /**
  * 作者：lyty1997（Vincent-lu）
  * GitHub：https://github.com/lyty1997
- * 文件摘要：确认本章安排与原章的关系，读取当时准确的安排及版本证据。
+ * 文件摘要：提供本章安排关联、留稿和建议采纳，按材料和原版本复核。
  */
 
-import { createMaterialHistory, type MaterialHistoryMethods, type HistoryDeps } from "./material-history.ts";
+import { createDraftAdoptions, type AdoptionDeps, type AdoptionMethods } from "./draft-adoption.ts";
+export type { AdoptionReceipt, AdoptDraftCommand } from "./draft-adoption.ts";
+import { createMaterialHistory, type MaterialHistoryMethods } from "./material-history.ts";
 export type { MaterialDetail, KeepMaterialCommand } from "./material-history.ts";
 import { createUuidV7 } from "@narrative-maestro/shared";
 import type {
@@ -28,10 +30,10 @@ export interface ConfirmPlanCommand extends PlanTarget {
   readonly revision: number;
   readonly chapterRevision: number;
 }
-interface MaterialServiceDeps extends HistoryDeps {
+interface MaterialServiceDeps extends AdoptionDeps {
   readonly toPlanSnapshot: (item: PlanVersion) => unknown;
 }
-export interface MaterialService extends MaterialHistoryMethods {
+export interface MaterialService extends MaterialHistoryMethods, AdoptionMethods {
   confirmPlan(
     ctx: TenantContext,
     request: RequestContext,
@@ -64,6 +66,7 @@ async function binding(tx: TenantDb, command: ConfirmPlanCommand, write: boolean
 export function createMaterialService(deps: Readonly<MaterialServiceDeps>): MaterialService {
   return {
     ...createMaterialHistory(deps),
+    ...createDraftAdoptions(deps),
     async confirmPlan(ctx, request, command, opts) {
       if (opts.operationType !== "material.confirm") throw new DomainError("request.invalid_idempotency_key");
       const outcome = await deps.withIdempotentUnitOfWork<PlanVersion>(

@@ -12,7 +12,8 @@ import type {
   WithTenantTransaction
 } from "../db/transaction.ts";
 import type { DiscardDraftCommand, SaveDraftCommand } from "../domain/commands.ts";
-import type { ChapterRecord } from "../domain/records.ts";
+import { jsonValuesEqual } from "./json-semantics.ts";
+import type { ChapterRecord, SourceRange } from "../domain/records.ts";
 import { DomainError } from "../errors.ts";
 import type { DraftSaveResult } from "../repositories/chapter-repository.ts";
 import { DraftRevisionConflictError } from "../repositories/pg/errors.ts";
@@ -73,7 +74,8 @@ export async function lockEditableChapter(
   return locked;
 }
 
-function draftConflict(deps: DraftWriteDeps, current: ChapterRecord, expectedRevision: number) {
+type ConflictDeps = Pick<DraftWriteDeps, "toChapterConflictCurrent">;
+function draftConflict(deps: ConflictDeps, current: ChapterRecord, expectedRevision: number) {
   if (current.draftRevision === expectedRevision) {
     throw chapterWriteInvariant(`草稿写入更新 0 行但重读 draft_revision 仍等于 expected：${current.id}`);
   }
@@ -84,36 +86,81 @@ function draftConflict(deps: DraftWriteDeps, current: ChapterRecord, expectedRev
   });
 }
 
+// 普通保存与采纳共用锁内校验，任何一次采纳均无权采用变化后的基线。
+export async function checkDraftBasis(
+  deps: ConflictDeps,
+  tx: TenantDb,
+  ctx: TenantContext,
+  current: ChapterRecord,
+  command: Pick<
+    SaveDraftCommand,
+    "expectedRevision" | "expectedDraftRevision" | "expectedBaseGitRef" | "adoptCurrentBase"
+  >
+): Promise<void> {
+  if (current.draftRevision !== command.expectedDraftRevision) {
+    throw draftConflict(deps, current, command.expectedDraftRevision);
+  }
+  if (current.revision !== command.expectedRevision) {
+    throw await chapterRevisionConflict(
+      deps.toChapterConflictCurrent,
+      ctx,
+      tx,
+      current,
+      command.expectedRevision
+    );
+  }
+  if (current.gitRef !== command.expectedBaseGitRef) {
+    throw makeChapterConflictError(deps.toChapterConflictCurrent, {
+      code: "chapter.git_ref_conflict",
+      chapter: current,
+      expectedGitRef: command.expectedBaseGitRef,
+      actualGitRef: current.gitRef
+    });
+  }
+  if (command.adoptCurrentBase !== true) {
+    const conflict = draftBaseConflict(deps.toChapterConflictCurrent, current);
+    if (conflict !== null) throw conflict;
+  }
+}
+
+export async function saveLockedDraft(
+  tx: TenantDb,
+  ctx: TenantContext,
+  current: ChapterRecord,
+  command: SaveDraftCommand,
+  draftSources: readonly SourceRange[] | null
+): Promise<DraftSaveResult> {
+  try {
+    const before = manuscriptCopy(current);
+    const saved = await tx.chapters.saveDraft({ ...command, draftSources });
+    const after = manuscriptCopy({
+      ...current,
+      ...saved,
+      draftSources,
+      draftContentTemp: command.draftContentTemp,
+      draftSessionId: command.draftSessionId
+    });
+    if (
+      current.draftContentTemp !== command.draftContentTemp ||
+      !jsonValuesEqual(before.sourceRanges, after.sourceRanges)
+    ) {
+      await tx.materials.recordEdit(ctx, before, after);
+    }
+    return saved;
+  } catch (err) {
+    if (!(err instanceof DraftRevisionConflictError)) throw err;
+    // 上述 FOR UPDATE 的锁一直保留到提交。已全部核对却没更新时不能虚构客户端版本冲突。
+    throw chapterWriteInvariant(`草稿锁内核验通过后条件写入未命中：${current.id}`);
+  }
+}
+
 export function createDraftWriteMethods(deps: DraftWriteDeps): DraftWriteMethods {
   return {
     // 高频 PATCH 无持久幂等键。清理与旧保存竞争时，先报草稿冲突（#205）。
     saveDraft(ctx, command) {
       return deps.withTenantTransaction(ctx, async (tx) => {
         const current = await lockEditableChapter(tx, ctx, command.chapterId);
-        if (current.draftRevision !== command.expectedDraftRevision) {
-          throw draftConflict(deps, current, command.expectedDraftRevision);
-        }
-        if (current.revision !== command.expectedRevision) {
-          throw await chapterRevisionConflict(
-            deps.toChapterConflictCurrent,
-            ctx,
-            tx,
-            current,
-            command.expectedRevision
-          );
-        }
-        if (current.gitRef !== command.expectedBaseGitRef) {
-          throw makeChapterConflictError(deps.toChapterConflictCurrent, {
-            code: "chapter.git_ref_conflict",
-            chapter: current,
-            expectedGitRef: command.expectedBaseGitRef,
-            actualGitRef: current.gitRef
-          });
-        }
-        if (command.adoptCurrentBase !== true) {
-          const conflict = draftBaseConflict(deps.toChapterConflictCurrent, current);
-          if (conflict !== null) throw conflict;
-        }
+        await checkDraftBasis(deps, tx, ctx, current, command);
         if (
           current.draftContentTemp !== null &&
           current.draftContentTemp !== command.draftContentTemp &&
@@ -127,28 +174,13 @@ export function createDraftWriteMethods(deps: DraftWriteDeps): DraftWriteMethods
             traceId: null
           });
         }
-        try {
-          const draftSources = handWrittenSources(current, command.draftContentTemp);
-          const saved = await tx.chapters.saveDraft({ ...command, draftSources });
-          if (current.draftContentTemp !== command.draftContentTemp) {
-            await tx.materials.recordEdit(
-              ctx,
-              manuscriptCopy(current),
-              manuscriptCopy({
-                ...current,
-                ...saved,
-                draftSources,
-                draftContentTemp: command.draftContentTemp,
-                draftSessionId: command.draftSessionId
-              })
-            );
-          }
-          return saved;
-        } catch (err) {
-          if (!(err instanceof DraftRevisionConflictError)) throw err;
-          // 上述 FOR UPDATE 的锁一直保留到提交。已全部核对却没更新时不能虚构客户端版本冲突。
-          throw chapterWriteInvariant(`草稿锁内核验通过后条件写入未命中：${current.id}`);
-        }
+        return saveLockedDraft(
+          tx,
+          ctx,
+          current,
+          command,
+          handWrittenSources(current, command.draftContentTemp)
+        );
       });
     },
 
