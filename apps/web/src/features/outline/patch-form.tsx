@@ -8,6 +8,7 @@
 
 import { stringifyJsonData } from "@narrative-maestro/shared";
 import * as React from "react";
+import { useFormHistory } from "../workspace/use-edit-history.tsx";
 
 import { presentApiError } from "../../api/errors.ts";
 import { type OutlinePatchController } from "./patch-controller.ts";
@@ -25,9 +26,7 @@ export function OutlinePatchFormView({
   const id = React.useId();
   const editable = state.kind === "editing" && !disabled;
   const form = state.kind === "editing" ? state.form : state.attempt.form;
-  const update = (patch: Partial<OutlinePatchForm>): void => {
-    controller.setForm({ ...form, ...patch });
-  };
+  const { update, bind, controls } = useFormHistory<OutlinePatchForm>(controller, form, editable);
   let valid = false;
   let validationError: OutlinePatchInputError | null = null;
   if (state.kind === "editing") {
@@ -54,7 +53,8 @@ export function OutlinePatchFormView({
         if (editable && valid) void controller.submit();
       }}
     >
-      <fieldset disabled={!editable}>
+      <fieldset disabled={!editable} {...bind}>
+        {controls}
         <label htmlFor={`${id}-title`}>标题</label>
         <input
           id={`${id}-title`}

@@ -8,6 +8,8 @@
 
 import type { Editor } from "@tiptap/core";
 import * as React from "react";
+import { reverseText } from "../workspace/edit-history.ts";
+import { useEditHistory } from "../workspace/use-edit-history.tsx";
 import { CopyText } from "../versions/copy-text.tsx";
 import { EditorToolbar } from "./editor-toolbar.tsx";
 import { checkDraftText } from "./draft-text.ts";
@@ -118,6 +120,63 @@ function hasLongLine(value: string): boolean {
   return false;
 }
 
+function SourceInput({
+  value,
+  sourceOrigin,
+  longLine,
+  commit,
+  reject
+}: Readonly<{
+  value: string;
+  sourceOrigin: string | null;
+  longLine: boolean;
+  commit: (value: string) => void;
+  reject: (reason: string) => void;
+}>): React.ReactElement | null {
+  const { record, bind, controls } = useEditHistory(
+    null,
+    value,
+    sourceOrigin !== null,
+    (next) => {
+      commit(next);
+      return next;
+    },
+    reverseText
+  );
+  // 只看另一视图时沿用同一份输入。捕获器放在父级，防止历史事件再进入同一文本框的 onChange。
+  if (sourceOrigin === null) return null;
+  return (
+    <div {...bind} className={styles["editor"]}>
+      {controls}
+      <textarea
+        className={styles["source"]}
+        wrap={longLine ? "off" : "soft"}
+        aria-label="Markdown 源码"
+        spellCheck={false}
+        value={textareaText(value)}
+        onPaste={(event) => {
+          const field = event.currentTarget;
+          const paste = textareaText(event.clipboardData.getData("text/plain"));
+          const text =
+            field.value.slice(0, field.selectionStart) + paste + field.value.slice(field.selectionEnd);
+          const issue = checkDraftText(sourceEdit(value, text, sourceOrigin));
+          if (issue) {
+            event.preventDefault();
+            reject(issue);
+          }
+        }}
+        onChange={(event) => {
+          const next = event.currentTarget.value;
+          const raw = sourceEdit(value, next, sourceOrigin);
+          const issue = checkDraftText(raw);
+          if (issue) reject(issue);
+          else record(raw);
+        }}
+      />
+    </div>
+  );
+}
+
 export function MarkdownEditor({
   value,
   onChange,
@@ -215,33 +274,15 @@ export function MarkdownEditor({
           {longLine ? (
             <p className={styles["hint"]}>源码含有超长行，已保留原始行，可在输入框内横向滚动。</p>
           ) : null}
-          <textarea
-            className={styles["source"]}
-            wrap={longLine ? "off" : "soft"}
-            aria-label="Markdown 源码"
-            spellCheck={false}
-            value={textareaText(value)}
-            onPaste={(event) => {
-              const field = event.currentTarget;
-              const paste = textareaText(event.clipboardData.getData("text/plain"));
-              const text =
-                field.value.slice(0, field.selectionStart) + paste + field.value.slice(field.selectionEnd);
-              const issue = checkDraftText(sourceEdit(value, text, sourceOrigin));
-              if (issue) {
-                event.preventDefault();
-                reject(issue);
-              }
-            }}
-            onChange={(event) => {
-              const next = event.currentTarget.value;
-              const raw = sourceEdit(value, next, sourceOrigin);
-              const issue = checkDraftText(raw);
-              if (issue) reject(issue);
-              else commit(raw);
-            }}
-          />
         </>
       ) : null}
+      <SourceInput
+        value={value}
+        sourceOrigin={sourceOrigin}
+        longLine={longLine}
+        commit={commit}
+        reject={reject}
+      />
     </section>
   );
 }

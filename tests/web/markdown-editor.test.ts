@@ -606,3 +606,106 @@ describe("#207 多个事务和粘贴边界", () => {
     expect(ta.value === full).toBe(true);
   });
 });
+
+describe("#440 源码按当前编辑代次精确撤销", () => {
+  it("清空、连续撤销、重做和新分支，逐字恢复原始 CRLF、尾空格及非 BMP 字符", () => {
+    const raw = "门🔑后  \r\n𠮷\r\n",
+      next = "门🔑后  \r\n𠮷，雨停了。\r\n";
+    const f = setup(raw);
+    showSource();
+    expect(button("撤销")).toBeDisabled();
+    change(next.replaceAll("\r\n", "\n"));
+    change("");
+    click("撤销");
+    expect(f.latest()).toBe(next);
+    fireEvent.keyDown(source(), { key: "z", metaKey: true });
+    expect(f.latest()).toBe(raw);
+    fireEvent.keyDown(source(), { key: "Z", ctrlKey: true, shiftKey: true });
+    expect(f.latest()).toBe(next);
+    click("重做");
+    expect(source()).toHaveValue("");
+    click("撤销");
+    change("另写一稿");
+    expect(button("重做")).toBeDisabled();
+    fireEvent.keyDown(source(), { key: "y", ctrlKey: true });
+    expect(f.latest()).toBe("另写一稿");
+    expect(f.changes).toEqual([next, "", next, raw, next, "", next, "另写一稿"]);
+  });
+  it("输入法一轮只占一步，系统菜单撤销不再写入浏览器私有历史", () => {
+    const f = setup("雪");
+    showSource();
+    const area = source();
+    change("雪落");
+    fireEvent.compositionStart(area);
+    change("雪落w");
+    change("雪落wu");
+    fireEvent.keyDown(area, { key: "z", ctrlKey: true, isComposing: true });
+    expect(f.latest()).toBe("雪落wu");
+    change("雪落无");
+    fireEvent.compositionEnd(area);
+    const action = (inputType: string) =>
+      fireEvent(area, new InputEvent("beforeinput", { inputType, cancelable: true, bubbles: true }));
+    expect(action("historyUndo")).toBe(false);
+    expect(f.latest()).toBe("雪落");
+    expect(action("historyRedo")).toBe(false);
+    expect(f.latest()).toBe("雪落无");
+    click("撤销");
+    fireEvent.compositionStart(area);
+    change("雪落x");
+    change("雪落");
+    fireEvent.compositionEnd(area);
+    expect(button("重做")).toBeEnabled();
+    click("重做");
+    expect(f.latest()).toBe("雪落无");
+  });
+  it("越界输入不占步骤，父级更换原稿时销毁旧栈", () => {
+    const changeA = vi.fn(),
+      changeB = vi.fn();
+    const mount = (value: string, onChange: (v: string) => void) =>
+      createElement(MarkdownEditor, { value, onChange });
+    const view = render(mount("甲", changeA));
+    showSource();
+    const old = source();
+    change("甲乙");
+    view.rerender(mount("乙", changeB));
+    showSource();
+    fireEvent.keyDown(old, { key: "z", ctrlKey: true });
+    change("甲".repeat(500001));
+    expect(button("撤销")).toBeDisabled();
+    expect(source()).toHaveValue("乙");
+    expect(changeB).not.toHaveBeenCalled();
+  });
+});
+
+it("#440 浏览器只发不可取消的历史 input 时，忽略其他稿件的值并执行当前编辑的撤销", () => {
+  const f = setup("初稿");
+  showSource();
+  const history = (inputType: string) =>
+    fireEvent.input(source(), { inputType, target: { value: "其他稿件" } });
+  history("historyUndo");
+  expect(f.changes).toEqual([]);
+  expect(source()).toHaveValue("初稿");
+  change("改写");
+  history("historyUndo");
+  expect(f.latest()).toBe("初稿");
+  history("historyRedo");
+  expect(f.latest()).toBe("改写");
+  expect(f.changes).toEqual(["改写", "初稿", "改写"]);
+});
+
+it("#440 只切换查看富文本不换原稿，回源码还能撤销，富文本真实改动后不再复用旧操作", () => {
+  const f = setup("本章");
+  showSource();
+  change("本章的夜");
+  showRich();
+  showSource();
+  click("撤销");
+  expect(f.latest()).toBe("本章");
+  click("重做");
+  showRich();
+  typeText("又");
+  expect(f.latest()).toBe("又本章的夜");
+  showSource();
+  expect(button("撤销")).toBeDisabled();
+  expect(button("重做")).toBeDisabled();
+});

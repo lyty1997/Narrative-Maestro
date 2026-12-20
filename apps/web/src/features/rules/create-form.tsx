@@ -6,6 +6,7 @@
  * 文件摘要：渲染 Rule 创建输入、章节冲突和未知结果继续确认。
  */
 import * as React from "react";
+import { useFormHistory } from "../workspace/use-edit-history.tsx";
 
 import { presentApiError } from "../../api/errors.ts";
 import {
@@ -28,9 +29,7 @@ export function RuleCreateFormView({
   const id = React.useId();
   const form = state.form;
   const editable = state.kind === "editing";
-  const update = (patch: Partial<RuleCreateForm>): void => {
-    controller.setForm({ ...form, ...patch });
-  };
+  const { update, bind, controls } = useFormHistory<RuleCreateForm>(controller, form, editable);
   let valid = false;
   let validationError: RuleCreateInputError | null = null;
   if (editable) {
@@ -63,7 +62,8 @@ export function RuleCreateFormView({
         if (editable && valid) void controller.submit();
       }}
     >
-      <fieldset disabled={!editable}>
+      <fieldset disabled={!editable} {...bind}>
+        {controls}
         <label htmlFor={`${id}-chapter`}>章节号</label>
         <input
           id={`${id}-chapter`}

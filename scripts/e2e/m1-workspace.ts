@@ -224,6 +224,15 @@ export async function createInWorkspace(
   };
 }
 
+// PATCH 回执先于权威清单刷新。识别新编辑期后再取证，避免对着已卸载的旧表单截图。
+async function verifySavedForm(form: Locator, label: string, expected: string): Promise<void> {
+  const area = form.getByLabel(label).and(form.locator("textarea:enabled"));
+  await area.waitFor();
+  assert.equal(await area.inputValue(), expected);
+  for (const name of ["撤销", "重做"])
+    assert.ok(await form.getByRole("button", { name, exact: true }).isDisabled());
+}
+
 async function editOutline(page: Page, base: string, shots: string): Promise<OutlineNodeResource> {
   console.log("创建并修改大纲节点");
   await button(page, "创建首个节点").click();
@@ -243,6 +252,7 @@ async function editOutline(page: Page, base: string, shots: string): Promise<Out
     await data(await submit(page, save, "/api/v1/outlines/" + node.id, "PATCH"))
   );
   assert.ok(changed.id === node.id && changed.revision === node.revision + 1 && changed.body === body);
+  await verifySavedForm(form, "正文", body);
   await capture(shots, "outline", form);
   return changed;
 }
@@ -269,6 +279,7 @@ async function editRule(page: Page, base: string, shots: string, body: string): 
   assert.ok(
     rule.id === initial.id && rule.revision === initial.revision + 1 && rule.detailed_outline === plan
   );
+  await verifySavedForm(form, "本章细纲", plan);
   await capture(shots, "rule", form);
   return rule;
 }

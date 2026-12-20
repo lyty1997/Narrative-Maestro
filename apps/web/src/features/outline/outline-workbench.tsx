@@ -156,7 +156,11 @@ function OutlineSelectionPane({
         </div>
       ) : null}
       <div className={styles["formPanel"]}>
-        <OutlinePatchFormView controller={state.patchController} disabled={state.patchBlocked} />
+        <OutlinePatchFormView
+          key={state.ownerVersion}
+          controller={state.patchController}
+          disabled={state.patchBlocked}
+        />
       </div>
       {state.patch.kind === "succeeded" && state.patch.refreshError !== null ? (
         <button type="button" onClick={refresh}>

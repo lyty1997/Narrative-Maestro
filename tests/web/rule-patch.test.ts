@@ -5,7 +5,7 @@
  * GitHub：https://github.com/lyty1997
  * 文件摘要：验证 Rule PATCH 完整字段、版本冲突与未知结果对账。
  */
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { createElement } from "react";
 import { onlineManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -98,6 +98,7 @@ beforeEach(() => {
   });
 });
 afterEach(async () => {
+  cleanup();
   controllers.forEach((item) => {
     item.dispose();
   });
@@ -632,4 +633,30 @@ describe("Rule PATCH", () => {
     });
     expect(screen.getByRole("button", { name: "确认后再次保存" })).toBeTruthy();
   });
+});
+
+it("#440 本章安排更换控制器后同文也不借用另一章的操作，冻结时不能撤销", () => {
+  const first = controller(appClient()),
+    second = controller(appClient());
+  const show = (c: RulePatchController, disabled = false) =>
+    createElement(RulePatchFormView, { controller: c, disabled });
+  const view = render(show(first));
+  const body = () => screen.getByLabelText("本章细纲");
+  const update = (value: string) => fireEvent.change(body(), { target: { value } });
+  const undo = () => screen.getByRole("button", { name: "撤销" });
+  update("另一稿");
+  update("原细纲");
+  view.rerender(show(first, true));
+  expect(undo()).toBeDisabled();
+  fireEvent.keyDown(body(), { key: "z", ctrlKey: true });
+  expect(body()).toHaveValue("原细纲");
+  view.rerender(show(first));
+  fireEvent.click(undo());
+  expect(body()).toHaveValue("另一稿");
+  fireEvent.click(screen.getByRole("button", { name: "重做" }));
+  expect(body()).toHaveValue("原细纲");
+  view.rerender(show(second));
+  expect(undo()).toBeDisabled();
+  fireEvent.keyDown(body(), { key: "z", ctrlKey: true });
+  expect(body()).toHaveValue("原细纲");
 });

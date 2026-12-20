@@ -13,6 +13,7 @@ import { chromium, type Browser } from "playwright-core";
 import postgres from "postgres";
 import { createGiteaClient } from "../../packages/core/src/adapters/gitea/client.ts";
 import { chapterEnvironment, observe, prepareChapter, capture } from "./chapter-fixture.ts";
+import { verifyEditHistory } from "./edit-history.ts";
 import { verifyHandwriting } from "./handwrite.ts";
 import { checkPlanChoice } from "./plan-choice.ts";
 import { createInWorkspace } from "./m1-workspace.ts";
@@ -65,7 +66,15 @@ async function exercise(browser: Browser, scenario: Scenario, width: number): Pr
     const title = `夜行手记 ${scenario} ${width}`;
     if (scenario === "handwrite") {
       const facts = await verifyHandwriting(page, env, title, shots, sql, git);
-      const result = { scenario, width, browser: browser.version(), node: process.version, ...facts };
+      const history = await verifyEditHistory(await context.newPage(), title, shots, sql);
+      const result = {
+        scenario,
+        width,
+        browser: browser.version(),
+        node: process.version,
+        ...facts,
+        history
+      };
       await writeFile(join(shots, String(width) + "-facts.json"), JSON.stringify(result, null, 2) + "\n", {
         flag: "wx",
         mode: 0o600

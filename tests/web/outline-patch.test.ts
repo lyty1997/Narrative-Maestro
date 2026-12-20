@@ -627,3 +627,54 @@ describe("Outline PATCH form", () => {
     });
   });
 });
+
+it("#440 大纲标题与正文共用本节点的顺序，外部重置同文也要丢弃旧记录", () => {
+  const { owner } = setup();
+  render(createElement(OutlinePatchFormView, { controller: owner }));
+  const title = screen.getByLabelText("标题"),
+    body = screen.getByLabelText("正文");
+  const set = (field: HTMLElement, value: string) => fireEvent.change(field, { target: { value } });
+  const undo = () => screen.getByRole("button", { name: "撤销" });
+  set(title, "重逢");
+  set(body, "雨。\n雪。  ");
+  set(body, "");
+  fireEvent.click(undo());
+  expect(body).toHaveValue("雨。\n雪。  ");
+  fireEvent.keyDown(title, { key: "z", ctrlKey: true });
+  expect(body).toHaveValue("旧正文");
+  expect(title).toHaveValue("重逢");
+  fireEvent.keyDown(body, { key: "y", ctrlKey: true });
+  expect(body).toHaveValue("雨。\n雪。  ");
+  const seen = owner.getSnapshot();
+  if (seen.kind !== "editing") throw new Error("未进入编辑");
+  act(() => {
+    owner.setForm({ ...seen.form });
+  });
+  expect(undo()).toBeDisabled();
+  expect(screen.getByRole("button", { name: "重做" })).toBeDisabled();
+  fireEvent.keyDown(body, { key: "z", ctrlKey: true });
+  expect(body).toHaveValue("雨。\n雪。  ");
+});
+
+it("#440 另窗改动后控制器在点击瞬间拒写，当前内容和可撤销步骤都保持", () => {
+  const { owner } = setup();
+  let current = true;
+  const guarded: OutlinePatchController = {
+    ...owner,
+    setForm(next) {
+      if (current) owner.setForm(next);
+    }
+  };
+  render(createElement(OutlinePatchFormView, { controller: guarded }));
+  const area = screen.getByLabelText("正文");
+  fireEvent.change(area, { target: { value: "本地" } });
+  const undo = screen.getByRole("button", { name: "撤销" });
+  current = false;
+  fireEvent.click(undo);
+  expect(area).toHaveValue("本地");
+  expect(undo).toBeEnabled();
+  expect(screen.getByRole("button", { name: "重做" })).toBeDisabled();
+  current = true;
+  fireEvent.click(undo);
+  expect(area).toHaveValue("旧正文");
+});

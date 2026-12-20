@@ -6,6 +6,7 @@
  * 文件摘要：渲染 Rule 字段修改和未知结果的显式复核入口。
  */
 import * as React from "react";
+import { useFormHistory } from "../workspace/use-edit-history.tsx";
 import { AuthorIntentListSchema, stringifyJsonData, type RulePatchRequest } from "@narrative-maestro/shared";
 import { presentApiError } from "../../api/errors.ts";
 import type { RulePatchController } from "./patch-controller.ts";
@@ -23,9 +24,7 @@ export function RulePatchFormView({
   const id = React.useId();
   const editable = state.kind === "editing" && !disabled;
   const form = state.kind === "editing" ? state.form : state.attempt.form;
-  const update = (patch: Partial<RulePatchForm>): void => {
-    controller.setForm({ ...form, ...patch });
-  };
+  const { update, bind, controls } = useFormHistory<RulePatchForm>(controller, form, editable);
   const intents = state.kind === "editing" ? state.base.hook_design["author_intents"] : undefined;
   let body: RulePatchRequest | undefined;
   let validationError: RulePatchInputError | null = null;
@@ -63,7 +62,8 @@ export function RulePatchFormView({
         void controller.submit();
       }}
     >
-      <fieldset disabled={!editable}>
+      <fieldset disabled={!editable} {...bind}>
+        {controls}
         <label htmlFor={`${id}-outline`}>本章细纲</label>
         <textarea
           placeholder="例如，售票员遇见年轻时的自己。结尾让她发现两张同号车票。"

@@ -8,6 +8,7 @@
 
 import type { OutlineNodeResource } from "@narrative-maestro/shared";
 import * as React from "react";
+import { useFormHistory } from "../workspace/use-edit-history.tsx";
 
 import { presentApiError } from "../../api/errors.ts";
 import {
@@ -37,9 +38,7 @@ export function OutlineCreateFormView({
   const form = state.form;
   const editable = state.kind === "editing";
   const parentAvailable = form.parent_id === null || parents.some((parent) => parent.id === form.parent_id);
-  const update = (patch: Partial<OutlineCreateForm>): void => {
-    controller.setForm({ ...form, ...patch });
-  };
+  const { update, bind, controls } = useFormHistory<OutlineCreateForm>(controller, form, editable);
   let valid = false;
   let validationError: OutlineCreateInputError | null = null;
   if (editable) {
@@ -71,7 +70,8 @@ export function OutlineCreateFormView({
         if (editable && valid && parentAvailable && treeReady) void controller.submit();
       }}
     >
-      <fieldset disabled={!editable}>
+      <fieldset disabled={!editable} {...bind}>
+        {controls}
         {parents.length > 0 || form.parent_id !== null ? (
           <>
             <label htmlFor={`${id}-parent`}>父节点</label>
