@@ -43,7 +43,8 @@ export function foregroundChecks(
   };
   session.signal.addEventListener("abort", stop, { once: true });
   async function start(result: Result) {
-    if ("error_code" in result || "state" in result) return;
+    // 单书授权生效后仍带 state，书目授权则没有该字段。
+    if ("error_code" in result || ("state" in result && result.state === "pending")) return;
     // 也允许作者授权后直接取材。先查原委托，不能从材料和回执推算剩余时间。
     let initial: string | CliRenewActive;
     if ("binding" in result) initial = result.expires_at;

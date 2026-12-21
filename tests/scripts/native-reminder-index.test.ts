@@ -17,7 +17,8 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
-import { createUuidV7 as uuid } from "@narrative-maestro/shared";
+import { CliSessionStatusSchema, createUuidV7 as uuid } from "@narrative-maestro/shared";
+import { example } from "../../scripts/native-check/writing.ts";
 import {
   client,
   notice,
@@ -201,7 +202,7 @@ function windowProbe() {
     }
   };
 }
-it("前台只借原连接，提醒与读写逐帧排队。原会话关闭取消尚未发送的核对", async () => {
+async function checkQueue(scope: "project" | "catalog") {
   vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
   const { row, index } = setup(),
     session_id = uuid();
@@ -212,12 +213,22 @@ it("前台只借原连接，提醒与读写逐帧排队。原会话关闭取消�
     device_name: "测试",
     mode: "foreground"
   } as const;
-  const active = {
-    scope: "catalog",
+  const { allowed } = example();
+  const expires_at = new Date(Date.now() + 120000).toISOString();
+  const active = CliSessionStatusSchema.parse({
+    ...(scope === "project" ? allowed : {}),
+    scope,
     binding,
-    expires_at: new Date(Date.now() + 120000).toISOString()
-  } as const;
-  let stop!: () => void, release: Promise<void> | undefined;
+    expires_at
+  });
+  const minimal = {
+    scope,
+    binding,
+    expires_at,
+    grant_id: allowed.grant_id,
+    ...(scope === "project" ? { title: allowed.title } : {})
+  };
+  let stop: (() => void) | undefined, release: Promise<void> | undefined;
   const orders: string[] = [];
   function waitCommand() {
     release = new Promise<void>((done) => {
@@ -239,7 +250,7 @@ it("前台只借原连接，提醒与读写逐帧排队。原会话关闭取消�
           await release;
           return Buffer.from(
             JSON.stringify({
-              data: { ...active, grant_id: session_id },
+              data: minimal,
               meta: { trace_id: uuid(), request_id: uuid() }
             })
           );
@@ -250,8 +261,11 @@ it("前台只借原连接，提醒与读写逐帧排队。原会话关闭取消�
     screen.desk
   );
   try {
-    await notices.run(() => Promise.resolve({ state: "pending", pending_until: active.expires_at }));
+    await notices.run(() => Promise.resolve({ error_code: "cli.grant_invalid" }));
+    await notices.run(() => Promise.resolve({ state: "pending", pending_until: expires_at }));
+    await vi.advanceTimersByTimeAsync(1);
     expect(orders).toHaveLength(0);
+    expect(screen.views).toHaveLength(0);
     waitCommand();
     await notices.run(() => Promise.resolve(active));
     const work = notices.run(() => {
@@ -260,14 +274,14 @@ it("前台只借原连接，提醒与读写逐帧排队。原会话关闭取消�
     });
     await vi.advanceTimersByTimeAsync(1);
     expect(orders).toEqual(["minimal"]);
-    stop();
+    stop?.();
     await work;
     expect(orders).toEqual(["minimal", "book"]);
     await vi.advanceTimersByTimeAsync(1);
-    expect(screen.views.at(-1)?.kind).toBe("offer");
+    expect(screen.views).toEqual([{ kind: "offer", until: Date.parse(expires_at) }]);
     screen.choose("open");
     await vi.advanceTimersByTimeAsync(1);
-    expect(screen.views.at(-1)?.kind).toBe("review");
+    expect(screen.views.at(-1)).toEqual({ kind: "review", current: minimal, until: Date.parse(expires_at) });
     waitCommand();
     const blocked = notices.run(async () => {
       orders.push("book");
@@ -277,17 +291,21 @@ it("前台只借原连接，提醒与读写逐帧排队。原会话关闭取消�
     await vi.advanceTimersByTimeAsync(50000);
     expect(orders).toEqual(["minimal", "book", "minimal", "book"]);
     control.abort();
-    stop();
+    stop?.();
     await blocked;
   } finally {
-    stop();
+    stop?.();
     await notices.close();
   }
   expect(orders).toHaveLength(4);
   expect(existsSync(index.dir)).toBe(false);
   expect(vi.getTimerCount()).toBe(0);
   expect(screen.closed).toBe(true);
-});
+}
+it.each(["project", "catalog"] as const)(
+  "前台 %s 确认授权后只用原连接排队核对，关闭时取消尚未发送的请求",
+  checkQueue
+);
 it("一台写作机失联不阻塞另一份提醒。终端退出不影响独立模式，注销取消读取并回收持锁进程", async () => {
   const { row, other, index, peer } = setup(),
     a = uuid(),
