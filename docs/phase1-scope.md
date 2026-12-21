@@ -85,7 +85,7 @@ Phase 1 按**端到端流程**切里程碑（不按"功能完整度"切）——
 | 场景 | M1 必须交付 |
 |---|---|
 | 模型接入前协作 | [本机 CLI #348](backend/services/agent-tools-spec.md)由当前助手主动调用，检索授权书目、读取所选材料，由 Codex 或其子代理接管 Director，多轮讨论与网页共享主会话历史。候选和审阅意见由网页核对。开发联调用独立样书。作者明确采纳才改工作稿。不能自动调起第三方客户端或追加平台费用。 |
-| 外部助手接入（#348，M1 必验，技术增量待确认） | Windows 和 Linux 均须在仓库外原生运行[独立 CLI](backend/services/agent-tools-spec.md#35-发现与连接提案)，Windows 无需 WSL。两端分别验收。Windows 上的 Antigravity 经预设受限 SSH 连接作者自管的 Linux 写作机，网页分别授权并核对回答和交稿的执行方。保留本机 Codex 路径。书目和单书权限按作者连续一小时无操作自动收回。首次配置、移除设备、跨进程调用和 Skill 发现按[增补验收](implementation-plan.md#348-m1-增补验收)分项跟踪，技术细节待确认。仅安装 Skill、仅模拟跨机或仅验证客户端声明均不能替代实机验收。MCP 和其他宿主的实机兼容性另验。 |
+| 外部助手接入（#348，M1 必验，产品决定已确认） | Windows 和 Linux [独立 CLI](backend/services/agent-tools-spec.md#35-发现与连接提案)在仓库外运行。Windows 原生 Antigravity 自动发现官方 Skill，经向导登记受限 SSH 目标。保留本机 Codex，支持前台和跨进程调用。写作机网页控制材料、单书交接及逐条署名。书目与各书独立按空闲一小时收权，Windows 到期前本人可确认继续，不随登录启动。[增补验收](implementation-plan.md#348-m1-增补验收)含撤销在线设备和实机联验，技术契约已确认。MCP 和更多宿主另验。 |
 | 开始和接手 | [Director 陪写与手写](frontend/director-and-author.md)。讨论能直接产出可编辑大纲和分章细纲，也能从空白保存手稿。写到一半可随时换方式。 |
 | 退回修改与恢复 | 用作者听得懂的话指出改哪里，不加解锁步骤。[三类材料历史](frontend/editor-and-author-mode.md)支持每日首尾和有变化时每 15 分钟留稿，阶段稿 30 天、主动留稿长期可恢复。保留准确确认版和待整理范围。 |
 | 规划及预写 | 支持[渐进式规划](frontend/director-and-author.md)。预写随大纲或细纲走，正文改变可反向提议调整。 |

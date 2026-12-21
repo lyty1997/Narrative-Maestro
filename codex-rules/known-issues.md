@@ -37,6 +37,7 @@ GitHub：https://github.com/lyty1997
 | ENV-18 | Next production rewrite、`WEB_API_PROXY_TARGET`、`next build`、`next start`、API 404 | production rewrite 清单在 build 产物中冻结；真实代理验收须在 `next build` 时提供显式 target，不能只给后续 `next start` 设置环境变量。 |
 | ENV-19 | Next dev、`Local:`、`Ready in`、`next-env.d.ts`、`.next/dev/lock`、并行测试 | 让实际服务绑定 OS 分配的端口，核对本次实例标记及真实 HTTP 响应。Next 会改写应用根的类型入口，生产构建还会清理整个 distDir。将独立测试应用放在两者之外。rewrite 测试须读回经代理的精确标记。 |
 | ENV-20 | pnpm parallel、`SIGINT`、`tsx watch`、孤儿进程、优雅关闭 | pnpm 10 的信号退出可能误报 `Failed`，且 tsx 4.23.12 只等 5 秒就强杀；需核对实际子进程和连接，不能仅凭日志或 pnpm 退出认定清理完成。 |
+| ENV-22 | Bun 1.3.11、`bun build --compile`、`node:http`、`agent: false`、`HTTP_PROXY` | 用实际发行程序对照直连和有代理的环境，分别核对回环服务与代理收到的次数。使用临时凭据，只记录请求计数和鉴权头是否存在。源码进程直连通过不能代替发行程序的检查。 |
 
 ## LLM 配置与 Provider
 

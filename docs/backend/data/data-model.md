@@ -962,12 +962,27 @@ EXISTS (
 - #409 的 0038 将 `draft_adoptions` 的 `writing_id` 和 `cli_contribution_id` 限为恰有一项且各自唯一。外部建议须为同作者、同书、对应原章的候选，章由交付时的授权和依据确定。最终事务在版本比较前锁定当前作者的成员资格，`lock_draft_adoption_owner()` 只核对该事务本人，业务角色仍无权修改成员表。回退保留既有站内采纳，若已有外部采纳则拒绝降级。
 - 同一授权的撤权和提交在事务中串行裁决，写入前核对原会话与当前依据。提交和幂等成功快照原子落库，原件读取不长持数据库锁。换稿、重放与撤权竞争需以数据库最终事实和网页重登核对。
 - 书目许可独立保存授权时明确选中的作品 ID 集合，与单书共用配对摘要唯一性、登录绑定、到期及撤回检查。单书授权增加对话开关及批准共享的历史消息对引用。未授权时默认均关闭。新书、未选消息不随时间自动加入。
-- **#348 [空闲计时增量](../../cross-cutting/security-boundary.md#作者离开后自动收回授权)，待确认。** 为 `cli_grants` 与 `cli_catalog_grants` 增加 `last_author_activity_at timestamptz NOT NULL`，初值为 `created_at`。旧行按创建时间回填，原截止时间与撤回记录不动。两张表的期限约束改为 `created_at <= last_author_activity_at AND last_author_activity_at < expires_at AND expires_at <= last_author_activity_at + interval '60 minutes'`。降级若会缩短仍有效的授权则拒绝，不能重新开放失效授权。
-- 锁定同一租户、作者、原登录摘要下的有效记录，固定表序及主键顺序，锁后以数据库当前时间复核仍未撤回、未到期且原登录有效。只允许专用受限写入同时推进活动时间及截止时间，取活动时间加 60 分钟与原登录截止的较早值。不得授予业务角色任意改期或改范围权限。过期后即使没有写入 `revoked_at` 也永久拒绝访问。现有按截止时间裁决的身份查询、读写策略、提交和回执复核继续适用。
+- **#348 [空闲计时增量](../../cross-cutting/security-boundary.md#作者离开后自动收回授权)，已确认。** 为 `cli_grants` 与 `cli_catalog_grants` 增加 `last_author_activity_at timestamptz NOT NULL`，初值为 `created_at`。旧行按创建时间回填，原截止时间与撤回记录不动。两张表的期限约束改为 `created_at <= last_author_activity_at AND last_author_activity_at < expires_at AND expires_at <= last_author_activity_at + interval '60 minutes'`。降级若会缩短仍有效的授权则拒绝，不能重新开放失效授权。
+- 按[事务 §8](repository-and-transaction-contract.md#8-service-facade)锁定指定的一份授权，锁后复核原登录、范围和截止点。时间由数据库生成。只准专用受限过程变更活动和截止字段，保留 0024、0026 的撤回限制与行级安全。身份解析、0025、0027 的写入策略、材料读取及回执全部重验。
 - 外部轮次绑定原授权、依据、主会话、起始版本、问题、客户端消息 ID 和操作号。问题待答期间与已提交历史分开，不占用站内任务。交回时复用主会话租约和事务版本比较，同一事务连续追加 user 与 director 两行、两个 `conversation.message_added` v2、完成状态和幂等回执。复用服务端生成的轮次 UUID 作为两行 task_id 关联键，不产生平台 Agent 任务。以同归属轮次记录标明 external_cli 来源和声明的执行方，旧行不变。客户端消息、原轮回复和原操作分别防重。CLI 贡献、提问与回复共用授权内的操作号唯一约束，摘要含动作，异参异动作均拒绝。失败回滚两行，禁止孤立答复。未答问题因换版失效可重新提问，过期或撤回后不可继续提交。
 - 历史读取按原权限过滤完整问答，按服务端序号排序，分页不拆对。新授权不继承旧授权可见范围。主会话已接受的外部问答只作对话内容，不作为新的操作授权、作者决定或可绕过材料撤权的依据。
 
-**#348 多 Agent 署名纳入 M1，迁移契约待确认。** 依[执行方契约](../api/m1-api-contract.md#多-agent-署名增量)分两项新增迁移。#522 扩展 `cli_director_turns.executor` 的检查约束，增加 `antigravity`、`claude_code` 和 `external_agent`。#523 为 `cli_contributions` 增加可空 `executor text`，非空时只接受同一五值集合。旧贡献为空表示无声明，禁止回填。原件、含声明的摘要与回执同事务持久化，旧摘要及旧回执原样保留。保留待答时为空、已回复字段成组存在、原租户与撤权条件，老记录不改写。降级前如已有新增取值则拒绝降级，不改署名或丢失问答。专用 SSH 账号、主机配置和 Skill 都不写入业务库。
+**#348 多 Agent 署名纳入 M1，迁移契约已确认。** 依[执行方契约](../api/m1-api-contract.md#多-agent-署名增量)分两项新增迁移。#522 扩展 `cli_director_turns.executor` 的检查约束，增加 `antigravity`、`claude_code` 和 `external_agent`。#523 为 `cli_contributions` 增加可空 `executor text`，非空时只接受同一五值集合。旧贡献为空表示无声明，禁止回填。原件、含声明的摘要与回执同事务持久化，旧摘要及旧回执原样保留。保留待答时为空、已回复字段成组存在、原租户与撤权条件，老记录不改写。降级前如已有新增取值则拒绝降级，不改署名或丢失问答。专用 SSH 账号、主机配置和 Skill 都不写入业务库。
+
+#### 委托与交接增量
+
+以下为 #541–#544 的迁移设计，须新增迁移，历史迁移不改。连接和待授权申请属于写作机的受限登记区，不能假定已经有作者身份。业务授权继续依 §7 隔离。以下 ID 均为 UUID，时间为 timestamptz，除注明外必填。
+
+| 记录 | 字段及约束 |
+|---|---|
+| cli_devices | id 主键、display_name、唯一 ssh_key_fingerprint、可空 hello_public_key、created_at、可空 disabled_at。只保存识别和本人验证所需的公开信息。系统账号、密钥文件与主机配置留在机器上。本机入口由服务端标识，禁止外部伪造 |
+| cli_pair_sessions | id 即 session_id，主键。device_id（本机可空）、entry_id、assistant、mode、pair_code 唯一、proof_digest 唯一、created_at、pending_until、可空 bound_at 与 ended_at。取值见[接口](../api/m1-api-contract.md#单书交接和委托绑定)。申请按原 ID 和相同摘要防重。旧码和新码共用唯一保留机制，不因过期重用 |
+| cli_grants 与 cli_catalog_grants | 各增加可空 pair_session_id，旧前台为空。新记录通过 session_id 与 pair_code 的组合外键绑定同一申请。沿用 0026 跨表配对唯一性。每份申请只允许从未绑定到已绑定一次，不得改绑。原登录、租户和作者不可变 |
+| cli_renewal_challenges | id 主键、session_id、operation_id、grant_id、scope、expected_expires_at、challenge（随机 32 字节）、created_at、expires_at、可空 consumed_at。按委托和操作号唯一，授权必须属于同一委托，设备与入口由它确定。只保留短期挑战，签名不入日志或快照 |
+
+1. 专用入口管理设备和申请，普通业务角色无跨租户枚举权限。0026 的 cli_pair_codes 在新迁移补唯一可空 session_id 和 consumed_at，存量码视为已消费。申请时先保留公开码，签发时触发器仅允许绑定匹配且未消费的预留行，旧码路径仍须新插入且当场消费。两个授权表竞争同码只能成功一次。到期申请仅留防重摘要，不释放旧码。受信入口按凭据摘要匹配并验证设备，绑定后才解析租户作者。旧身份函数排除 v2。关闭、禁用、撤权和过期均不得进入业务事务。已收历史不得级联删除。挑战到期后保留原操作号的防重记录，不允许旧号换新挑战。
+2. 单书按 `(tenant_id,user_id,project_id)` 建未撤回记录的部分唯一索引，为保留自然到期和会话结束的历史状态，另加可空 `retired_at`，最终索引谓词为 `revoked_at IS NULL AND retired_at IS NULL`。重发前只归档已确定失效行，归档行永久不可用。迁移在停写窗口锁表，先按原会话与时钟归档失效旧行，遇同书多个仍有效授权时整笔回滚并给出脱敏数量，请作者先收回，不能按最新时间代选。书目不加单书约束。
+3. 行级写入策略只放行锁后判定的授权，普通角色无直接改期、改归属或恢复失效记录权限。休眠和无流量时也按时钟拒绝。降级若会丢掉绑定、恢复禁用设备或权限、损失署名或缩短有效期则拒绝。空库往返和含旧数据升级分别验证。
 
 ## 关联文档
 
