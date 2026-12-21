@@ -26,6 +26,7 @@ import type {
 
 import type { AppConfig } from "./config/env.ts";
 import { authBoundary } from "./middleware/auth-boundary.ts";
+import { guardCliGrantKeys } from "./lib/idempotency.ts";
 import { csrfProtection } from "./middleware/csrf.ts";
 import { onError } from "./middleware/error-handler.ts";
 import { dynamicJsonBodyLimit } from "./middleware/json-body-limit.ts";
@@ -84,6 +85,7 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
     }
 
   // /api/auth/*：登录 / 登出 / CSRF token——刻意不经 auth-boundary（登录前还没 session）。
+  app.use("/api/auth/*", guardCliGrantKeys);
   app.use("/api/auth/*", dynamicJsonBodyLimit);
   app.route("/api/auth", createAuthLifecycleRoutes(deps));
 
@@ -106,6 +108,7 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
   // 业务 DomainError → AppError 的翻译在全局 onError 里做（经 app.route 挂载的子 app handler 抛错直达根 onError）。
   app.use("/api/v1/*", authBoundary(deps.authService, deps.config));
   app.use("/api/v1/*", csrfProtection(deps.config));
+  app.use("/api/v1/*", guardCliGrantKeys);
   app.use("/api/v1/*", dynamicJsonBodyLimit);
   if (cliEnabled && deps.cliService) {
     app.route("/api/v1/cli-catalog-grants", createCatalogGrantRoutes(deps.cliService, deps.config));

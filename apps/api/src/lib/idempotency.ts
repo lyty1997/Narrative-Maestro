@@ -13,10 +13,15 @@
  * 本函数只做边界校验（存在性 / 长度 / scope 一致），不算 request_hash——hash 由 service 用 domain command 算
  * （§1.3b：hash 含 command 全字段，不含 HTTP 概念），职责分明。
  */
-import type { Context } from "hono";
+import type { Context, MiddlewareHandler } from "hono";
 
 import type { CommandContext } from "@narrative-maestro/core";
-import { UuidSchema } from "@narrative-maestro/shared";
+import {
+  permitsCliGrantKey,
+  CliOperationIdSchema,
+  HttpOperationTypeSchema,
+  UuidSchema
+} from "@narrative-maestro/shared";
 import type { OperationType } from "@narrative-maestro/shared";
 
 import { AppError } from "./app-error.ts";
@@ -24,6 +29,19 @@ import type { AppEnv } from "../types.ts";
 
 // 幂等键总长上限（§1.5.2）：scope 2-64 + 冒号 + uuid，整体不超过 128。
 const MAX_KEY_LENGTH = 128;
+
+function assertCliGrantKeyRoute(c: Context<AppEnv>): void {
+  const key = c.req.header("Idempotency-Key");
+  if (key === undefined) return; // 写路由自行区分缺失与非法。
+  const url = new URL(c.req.url);
+  if (!permitsCliGrantKey(c.req.method, url.pathname + url.search, key))
+    throw new AppError("request.invalid_idempotency_key");
+}
+
+export const guardCliGrantKeys: MiddlewareHandler<AppEnv> = async (c, next) => {
+  assertCliGrantKeyRoute(c);
+  await next();
+};
 
 /**
  * 从请求头取 Idempotency-Key 并校验，产出 service 所需的 CommandContext。
@@ -41,14 +59,26 @@ export function requireCommandContext(c: Context<AppEnv>, operationType: Operati
       logMessage: `Idempotency-Key 超长（${String(key.length)} > ${String(MAX_KEY_LENGTH)}）`
     });
   }
+  assertCliGrantKeyRoute(c);
   // 以第一个冒号分隔 scope 与 id；scope 必须等于权威 operation_type，且冒号后须有非空 id。
   const colonIndex = key.indexOf(":");
   const scope = colonIndex >= 0 ? key.slice(0, colonIndex) : "";
   const id = colonIndex >= 0 ? key.slice(colonIndex + 1) : "";
-  if (scope !== operationType || !UuidSchema.safeParse(id).success) {
+  if (
+    scope !== operationType ||
+    !HttpOperationTypeSchema.safeParse(scope).success ||
+    !UuidSchema.safeParse(id).success
+  ) {
     throw new AppError("request.invalid_idempotency_key", {
       logMessage: `Idempotency-Key 形态非法：期望 ${operationType}:<id>`
     });
+  }
+  if (operationType === "cli.grant.activity") {
+    const activityId = CliOperationIdSchema.safeParse(id);
+    if (!activityId.success) {
+      throw new AppError("request.invalid_idempotency_key");
+    }
+    return { operationType, idempotencyKey: operationType + ":" + activityId.data };
   }
   return { operationType, idempotencyKey: key };
 }

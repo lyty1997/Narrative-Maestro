@@ -2776,7 +2776,7 @@ M1 API 相关任务完成时必须满足：
 
 #### 作者活动与自动收回
 
-**#527–#529、#543、#544 的计时契约。** [计时规则](../../cross-cutting/security-boundary.md#作者离开后自动收回授权)和[拟登记操作](../data/repository-and-transaction-contract.md#8-service-facade)同时适用。#527 先登记共享清单并同步本节及契约测试。
+**#527–#529、#543、#544 的计时契约。** [计时规则](../../cross-cutting/security-boundary.md#作者离开后自动收回授权)和[已登记操作](../data/repository-and-transaction-contract.md#8-service-facade)同时适用。#527 只登记操作与校验规则。网页活动使用 `cli.grant.activity`，设备本人确认使用 `cli.grant.renew`，当前委托退出使用 `cli.grant.end`。三个键后缀均为 UUIDv7。后两者由服务端按原 operation_id 派生，不接受网页请求头指定。
 
 - 网页 `POST /api/v1/cli-grant-activity` 的严格请求体二选一。书内为 `{scope:"project",project_id:UUID,grant_id:UUID}`，书目页为 `{scope:"catalog",grant_id:UUID}`。每次只对页面已知的一份授权报告，书目页有多份时分别发送。校验原登录、作者、种类和原授权归属，客户端不得传时间、正文或登录标识。旧标签页发来的操作不能续新授权。空对象和混合字段返回 400。CLI 不开放此入口。
 - 成功为 200 `{updated:boolean}`，无匹配有效授权或无法再延长为 false，不披露其他人的授权。原键重放读取原结果，查询列表才代表现状。服务端在锁后复核并计时，不接受过期后补报。

@@ -1225,6 +1225,31 @@ describe("endpoint policy fail loud", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it("网页传输层在取 CSRF 前拦截活动键和路径错配", async () => {
+    const { fetchMock } = stubFetch(() => successEnvelope({ value: "unexpected" }));
+    for (const [path, scope, method] of [
+      ["/api/v1/probe", "cli.grant.activity", "POST"],
+      ["/api/v1/cli-grant-activity", "project.create", "POST"],
+      ["/api/v1/cli-grant-activity", "cli.grant.activity", "PATCH"],
+      ["/api/v1/cli-grant-activity?scope=project", "cli.grant.activity", "POST"]
+    ] as const) {
+      const endpoint = defineEndpoint({
+        method,
+        path: () => path,
+        requestSchema: EMPTY_REQUEST_SCHEMA,
+        responseSchema: VALUE_SCHEMA,
+        policy: { csrf: "required", idempotency: "required", response: "json" }
+      });
+      await expect(
+        requestJson(endpoint, {
+          input: {},
+          context: { traceId: TRACE_ID, idempotencyKey: createIdempotencyKey(scope) }
+        })
+      ).rejects.toMatchObject({ reason: "policy_conflict" });
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("/api/v1 写请求缺 CSRF、required/forbidden key 参数矛盾都在 fetch 前拒绝", async () => {
     const { fetchMock } = stubFetch(() => successEnvelope({ value: "never" }));
     const noCsrfEndpoint = defineEndpoint({

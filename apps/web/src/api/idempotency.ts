@@ -4,11 +4,11 @@
  * 文件摘要：校验并生成 Web 持久幂等 key，不持有业务 operation 生命周期或重试状态。
  */
 
-import { createUuidV7, OperationTypeSchema } from "@narrative-maestro/shared";
+import { createUuidV7, HttpOperationTypeSchema } from "@narrative-maestro/shared";
 import { z } from "zod";
 
 const UUID_V7_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
-const BrowserGeneratedOperationTypeSchema = OperationTypeSchema.exclude([
+const BrowserGeneratedOperationTypeSchema = HttpOperationTypeSchema.exclude([
   "chapter.review",
   "cli.contribution.create",
   "cli.director.reply"

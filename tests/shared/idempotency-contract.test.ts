@@ -34,7 +34,10 @@ const EXPECTED_OPERATION_TYPES = [
   "cli.director.reply",
   "material.confirm",
   "material.version.create",
-  "chapter.draft.adopt"
+  "chapter.draft.adopt",
+  "cli.grant.activity",
+  "cli.grant.renew",
+  "cli.grant.end"
 ] as const satisfies readonly OperationType[];
 
 const ADDED_OPERATION_TYPES = [

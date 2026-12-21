@@ -16,7 +16,11 @@ import {
 
 const BROWSER_GENERATED_OPERATION_TYPES = OPERATION_TYPES.filter(
   (scope) =>
-    scope !== "chapter.review" && scope !== "cli.contribution.create" && scope !== "cli.director.reply"
+    scope !== "chapter.review" &&
+    scope !== "cli.contribution.create" &&
+    scope !== "cli.director.reply" &&
+    scope !== "cli.grant.renew" &&
+    scope !== "cli.grant.end"
 );
 const SERVER_DERIVED_REVIEW_KEY = "chapter.review:00000000-0000-7000-8000-000000000001";
 
@@ -33,6 +37,8 @@ describe("Web idempotency helper", () => {
   it.each([
     "cli.contribution.create",
     "cli.director.reply",
+    "cli.grant.renew",
+    "cli.grant.end",
     "cli.draft.adopt",
     "chapter.draft.save",
     "material.version.read"
@@ -42,6 +48,11 @@ describe("Web idempotency helper", () => {
       Reflect.apply(createIdempotencyKey, undefined, [scope]);
     }).toThrow();
     expect(() => parseIdempotencyKey(key)).toThrow();
+  });
+  it("网页为一份活动生成一次操作号，核对原请求时保留原键", () => {
+    const key = createIdempotencyKey("cli.grant.activity");
+    expect(parseIdempotencyKey(key)).toBe(key);
+    expect(createIdempotencyKey("cli.grant.activity")).not.toBe(key);
   });
   it("允许浏览器生成用户审核决定 key", () => {
     const key = createIdempotencyKey("chapter.review.decision.create");

@@ -30,6 +30,7 @@ import { dynamicJsonBodyLimit } from "../middleware/json-body-limit.ts";
 import { parseJsonBody } from "../lib/parse.ts";
 
 import { AppError } from "../lib/app-error.ts";
+import { guardCliGrantKeys } from "../lib/idempotency.ts";
 import type { AppEnv } from "../types.ts";
 
 // 从 Node 套接字和原始请求目标核实，不能把代理提供的来源当作本机。
@@ -87,6 +88,7 @@ export function createCliRoutes(service: CliService): Hono<AppEnv> {
     if (!isDirectCliRequest(c.env)) return c.notFound();
     await next();
   });
+  routes.use("*", guardCliGrantKeys);
   routes.get("/status", async (c) => {
     const pairCode = digest(c.req.header("Authorization"));
     if (new URL(c.req.url).search) throw new AppError("request.validation_failed");

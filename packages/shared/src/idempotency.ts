@@ -33,8 +33,15 @@ export const OPERATION_TYPES = [
   "cli.director.reply",
   "material.confirm",
   "material.version.create",
-  "chapter.draft.adopt"
+  "chapter.draft.adopt",
+  "cli.grant.activity",
+  "cli.grant.renew",
+  "cli.grant.end"
 ] as const;
 
 export const OperationTypeSchema = z.enum(OPERATION_TYPES);
 export type OperationType = z.infer<typeof OperationTypeSchema>;
+
+// 这两种操作从已核验的委托及 operation_id 派生，不能接受普通请求头指定的键。
+export const DELEGATED_GRANT_OPERATIONS = ["cli.grant.renew", "cli.grant.end"] as const;
+export const HttpOperationTypeSchema = OperationTypeSchema.exclude(DELEGATED_GRANT_OPERATIONS);

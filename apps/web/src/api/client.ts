@@ -11,6 +11,7 @@ import {
   DIRECTOR_FINAL_REPLAY_HEADER,
   DIRECTOR_FINAL_REPLAY_VALUE,
   ErrorCodeSchema,
+  permitsCliGrantKey,
   SseFramingLimitsSchema,
   UuidSchema,
   type ContentSafetyBlockedTerm,
@@ -501,7 +502,10 @@ function prepareRequest<TRequestSchema extends z.ZodType, TPolicy extends Endpoi
   const pathname = canonicalApiPathname(path);
   assertPathPolicy(endpoint.method, pathname, endpoint.policy);
 
-  const rawContext: unknown = options.context;
+  const context = prepareContext(options.context, endpoint.policy.idempotency);
+  if (!permitsCliGrantKey(endpoint.method, path, context.idempotencyKey)) {
+    throw contractError("policy_conflict", "授权操作号与请求入口不匹配");
+  }
   const assertActive = options.assertActive;
   if (assertActive !== undefined && typeof assertActive !== "function") {
     throw contractError("invalid_request_context", "assertActive 必须是函数");
@@ -511,7 +515,7 @@ function prepareRequest<TRequestSchema extends z.ZodType, TPolicy extends Endpoi
     path,
     pathname,
     bodyText: serializeBody(body),
-    context: prepareContext(rawContext, endpoint.policy.idempotency),
+    context,
     policy: endpoint.policy,
     assertActive
   };

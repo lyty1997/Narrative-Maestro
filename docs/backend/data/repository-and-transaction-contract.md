@@ -814,7 +814,10 @@ type OperationType =
   | "cli.director.reply"
   | "material.confirm"
   | "material.version.create"
-  | "chapter.draft.adopt";
+  | "chapter.draft.adopt"
+  | "cli.grant.activity"
+  | "cli.grant.renew"
+  | "cli.grant.end";
 
 interface CommandContext {
   operationType: OperationType; // 业务操作标识；唯一约束与 request_hash 的权威来源
@@ -843,9 +846,9 @@ M1.C 由独立 shared ABI 叶子一次性收口该文件、根 export、exact-se
 读取材料、书目检索、回执查询和历史回看没有写入键。网页和 CLI 发起同一种对话操作时沿用同一操作名。
 网页可为作者提问生成键。交回成果与回答的操作键仅由前台 CLI 提供。每次写入和重放仍须验证当前授权。
 
-**#348 已确认的增量，尚未登记。** #527 独立维护下表三种受限操作的唯一清单、数据库映射、摘要、入口白名单与浏览器可用子集。登记时一并更新上方闭集、共享契约测试和[接口 §10.7](../api/m1-api-contract.md#作者活动与自动收回)。[配对与交接](../api/m1-api-contract.md#单书交接和委托绑定)沿用既有授权操作，增加显式传入的 session_id、expected_grant_id 到摘要，缺省的旧请求不变。
+**#348 受限写入。** #527 独立登记下表三种操作并维护数据库映射、摘要、入口白名单与浏览器可用子集。业务接入见[接口 §10.7](../api/m1-api-contract.md#作者活动与自动收回)。[配对与交接](../api/m1-api-contract.md#单书交接和委托绑定)沿用既有授权操作，增加显式传入的 session_id、expected_grant_id 到摘要，缺省的旧请求不变。
 
-| 拟登记操作 | 唯一入口和键 | 摘要中的服务端身份与输入 |
+| 已登记操作 | 唯一入口和键 | 摘要中的服务端身份与输入 |
 |---|---|---|
 | `cli.grant.activity` | 原登录网页，前缀加冒号和 UUIDv7 | 原登录摘要、scope、grant_id、单书 project_id。跨登录或改范围同键不同参 |
 | `cli.grant.renew` | 仅设备通道本人确认，后缀为 operation_id | 设备、入口、委托、授权、challenge_id 和签名摘要。不可从网页或助手命令生成 |
