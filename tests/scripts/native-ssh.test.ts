@@ -23,7 +23,7 @@ import {
 } from "../../scripts/native/package.ts";
 import { authorizedKey } from "../../scripts/remote/restrictions.ts";
 import { authenticatedKey, sshFingerprint } from "../../scripts/remote/authenticated-key.ts";
-import { sshArgs, knownHost, hostAlias, connectionFiles } from "../../scripts/native/ssh.ts";
+import { sshArgs, knownHost, hostAlias, connectionFiles, sshEnvironment } from "../../scripts/native/ssh.ts";
 import { CLI_GATE, SshTargetSchema, createUuidV7 } from "@narrative-maestro/shared";
 const prefix = Buffer.from("0000000b7373682d6564323535313900000020", "hex");
 const ssh =
@@ -91,6 +91,14 @@ it("只选择管理员登记的主机、非交互的系统身份和相对专用�
   expect(authorizedKey(ssh)).toBe('restrict,command="' + CLI_GATE + '" ' + ssh + "\n");
   for (const value of ["-T", " user", "127.0.0.1:2222", "x\n", "x%h", "@myhost", "1.2.345.67"])
     expect(() => sshArgs({ ...target, host: value })).toThrow();
+});
+it("Windows 的两个 OpenSSH 程序都要能初始化系统路径，不携带用户搜索路径或代理", () => {
+  expect(sshEnvironment("win32")).toEqual({
+    NODE_ENV: "production",
+    SystemRoot: "C:\\Windows",
+    ProgramData: "C:\\ProgramData"
+  });
+  expect(sshEnvironment("linux")).toEqual({ NODE_ENV: "production" });
 });
 const linux = it.runIf(process.platform === "linux");
 linux("只解析登录用户独占的 OpenSSH 单行认证记录，拒绝附加环境、其他认证和多个公钥", () => {

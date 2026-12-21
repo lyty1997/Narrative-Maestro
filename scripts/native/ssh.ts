@@ -29,6 +29,15 @@ export function sshProgram(): string {
   return "C:\\Windows\\System32\\OpenSSH\\ssh.exe";
 }
 
+export function sshEnvironment(platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {
+  // Win32 OpenSSH 的 w32fd.c 在解析任何选项之前就要求 ProgramData。
+  // 与系统程序使用同一固定安装布局。登录文件仍由受管目录和 -F none 限定。
+  return {
+    NODE_ENV: "production",
+    ...(platform === "win32" && { SystemRoot: "C:\\Windows", ProgramData: "C:\\ProgramData" })
+  };
+}
+
 export function connectionFiles(root: string, target: SshTarget): string {
   const selected = SshTargetSchema.parse(target);
   const folder = directory(join(root, "devices", selected.device_id));
@@ -116,7 +125,7 @@ export function connectSsh(
     shell: false,
     windowsHide: true,
     stdio: ["pipe", "pipe", "ignore"],
-    env: { NODE_ENV: "production", ...(windows && { SystemRoot: "C:\\Windows" }) }
+    env: sshEnvironment()
   });
   return exchangeSsh(child, signal, disconnected);
 }

@@ -20,7 +20,7 @@ import {
 } from "@narrative-maestro/shared";
 import { readRegistration } from "../native/files.ts";
 import { assistant, encode, receipt, setup, type Registration } from "../native/package.ts";
-import { knownHost, sshProgram, sshArgs } from "../native/ssh.ts";
+import { knownHost, sshProgram, sshArgs, sshEnvironment } from "../native/ssh.ts";
 import { clean, runChild, win } from "../native-check/process.ts";
 import { check, lostOperation, original, question, suggestion, unknown, writerName } from "./scenario.ts";
 
@@ -49,11 +49,31 @@ export async function prepareSeat(temp: string, distribution: string): Promise<S
   const credentials = join(root, "devices", deviceId);
   mkdirSync(credentials, { recursive: true, mode: 0o700 });
   const sshKeygen = join(dirname(sshProgram()), win ? "ssh-keygen.exe" : "ssh-keygen");
+  if (win) {
+    // 只查本机版本。分别记录缺少系统目录的旧环境与正式程序所用的最小环境。
+    const env = sshEnvironment();
+    const before = { ...env };
+    delete before["ProgramData"];
+    const probe = (vars: NodeJS.ProcessEnv) =>
+      spawnSync(sshProgram(), ["-V"], { cwd: credentials, env: vars, encoding: "utf8", timeout: 10000 });
+    const old = probe(before);
+    const current = probe(env);
+    const version = /OpenSSH_for_Windows_[0-9.p]+/u.exec(current.stderr + current.stdout)?.[0];
+    check(current.status === 0 && version, "系统 OpenSSH 初始化失败");
+    console.log(
+      "系统 OpenSSH",
+      version,
+      "缺少 ProgramData 时状态",
+      old.status,
+      "正式环境状态",
+      current.status
+    );
+  }
   execFileSync(sshKeygen, ["-q", "-t", "ed25519", "-N", "", "-C", "nm-test", "-f", "identity"], {
     cwd: credentials,
     stdio: "ignore",
     timeout: 20000,
-    env: clean(cwd)
+    env: sshEnvironment()
   });
   const key = SshPublicKeySchema.parse(
     readFileSync(join(credentials, "identity.pub"), "utf8").trim().split(" ").slice(0, 2).join(" ")
@@ -102,7 +122,7 @@ export function refusedChannels(seat: Seat, target: SshTarget): void {
   check(target.host === "127.0.0.1", "隔离验收目标");
   const options = {
     cwd: seat.credentials,
-    env: clean(seat.cwd),
+    env: sshEnvironment(),
     input: "",
     timeout: 35000,
     windowsHide: true,
