@@ -157,6 +157,33 @@ async function rejected(dir: string) {
   console.log("错平台、损坏包与链接替换均被拒绝，原安装可运行");
 }
 
+// 与升级分开，在另一套一次性安装中核实操作系统本身是否会保护运行中的文件。
+async function removalControl(source: string, server: Awaited<ReturnType<typeof loopback>>) {
+  const sample = join(home, "卸载对照");
+  await program(source, ["1", sample, "1", String(server.port), "YES"]);
+  const row = readRegistration(sample);
+  assert.ok(row);
+  await server.changeWhilePaired(row, cwd, async () => {
+    assert.equal(versionInUse(row), true);
+    await program(source, ["3", sample, "YES"]);
+    assert.ok(!readRegistration(sample));
+    for (const name of releaseFiles(row.package))
+      assert.equal(fileHash(join(dirname(row.path), name)), row.package.files[name]);
+    assert.equal(versionInUse(row), true);
+    // 只对上面已卸载、仍等待输入的本次测试程序做对照，不再使用此目录。
+    assert.equal(row.path, installPath(realpathSync.native(sample), first));
+    try {
+      unlinkSync(row.path);
+      console.log("同机对照，Windows 允许运行中移除旧程序");
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "EBUSY" && code !== "EPERM" && code !== "EACCES") throw error;
+      console.log("同机对照，Windows 拒绝运行中移除旧程序", code);
+    }
+  });
+  assert.equal(versionInUse(row), false);
+}
+
 async function check(): Promise<void> {
   console.log("原生系统", version(), release(), machine(), process.platform, process.arch);
   if (win) {
@@ -225,32 +252,47 @@ async function check(): Promise<void> {
     assert.equal(server.count(), 0);
     for (const shell of shells) await server.pair(configured, cwd, shell);
     if (!win) await server.pair(configured, cwd, "direct", false);
-    if (win) {
-      const occupied = join(home, "占用中的旧版");
-      await program(a, ["1", occupied, "1", String(server.port), "YES"]);
-      const live = readRegistration(occupied);
-      assert.ok(live);
-      assert.equal(versionInUse(live), false);
-      const result = await runChild({
-        cwd,
-        exe: live.path,
-        args: ["connect", "--jsonl"],
-        input: '{"op":"status"}\n',
-        status: 1,
-        afterFirstLine: async () => {
-          assert.equal(versionInUse(live), true);
-          await program(b, ["1", occupied, "YES"]);
-          assert.equal(readRegistration(occupied)?.package.version, second);
-          for (const name of releaseFiles(live.package)) {
-            assert.equal(fileHash(join(dirname(live.path), name)), live.package.files[name]);
-          }
+    const occupied = join(home, "占用中的旧版");
+    await program(a, ["1", occupied, "1", String(server.port), "YES"]);
+    const live = readRegistration(occupied);
+    assert.ok(live);
+    assert.notEqual(configured.entry.entry_id, live.entry.entry_id);
+    // 回环拒绝时程序同样会输出一整行。这里绝不能进入升级回调。
+    let entered = false;
+    await server.separate(
+      (_request, reply) => {
+        reply(400, {});
+      },
+      async () => {
+        await assert.rejects(
+          server.changeWhilePaired(live, cwd, () => {
+            entered = true;
+            return Promise.resolve();
+          }),
+          /公开码或委托校验失败|首行后进程已退出/u
+        );
+      }
+    );
+    assert.equal(entered, false);
+    console.log("错误首行未进入升级回调");
+    if (win) assert.equal(versionInUse(live), false);
+    await server.changeWhilePaired(live, cwd, async () => {
+      if (win) assert.equal(versionInUse(live), true);
+      await program(b, ["1", occupied, "YES"]);
+      assert.equal(readRegistration(occupied)?.package.version, second);
+      if (win) {
+        for (const name of releaseFiles(live.package)) {
+          assert.equal(fileHash(join(dirname(live.path), name)), live.package.files[name]);
         }
-      });
-      assert.ok(result.endsWith('{"error_code":"cli.grant_invalid"}\n'));
-      assert.equal(versionInUse(live), false);
-      await program(b, ["3", occupied, "YES"]);
-      assert.ok(!readRegistration(occupied));
-      console.log("升级中仍在用的旧版保持完整，原前台拒绝新命令并退出");
+      } else assert.ok(!existsSync(live.path));
+    });
+    if (win) assert.equal(versionInUse(live), false);
+    await program(b, ["3", occupied, "YES"]);
+    assert.ok(!readRegistration(occupied));
+    console.log("独立安装已配对，升级后原前台拒绝新命令并退出");
+    if (win) {
+      console.log("升级中仍在用的旧版保持完整，退出后占用已释放");
+      await removalControl(a, server);
       const legacy = join(home, "尚无占用文件");
       await program(a, ["1", legacy, "1", "", "YES"]);
       const prior = readRegistration(legacy);
@@ -286,21 +328,10 @@ async function check(): Promise<void> {
       await offline(second, shell);
       await server.pair(upgraded, cwd, shell);
     }
-    const calls = server.count();
-    const switched = await runChild({
-      cwd,
-      exe: upgraded.path,
-      args: ["connect", "--jsonl"],
-      input: '{"op":"status"}\n',
-      status: 1,
-      afterFirstLine: async () => {
-        assert.equal(server.count(), calls + 1);
-        await program(b, ["2", root, "2", String(server.port), "YES"]);
-        assert.notEqual(current(second).entry.entry_id, upgraded.entry.entry_id);
-      }
+    await server.changeWhilePaired(upgraded, cwd, async () => {
+      await program(b, ["2", root, "2", String(server.port), "YES"]);
+      assert.notEqual(current(second).entry.entry_id, upgraded.entry.entry_id);
     });
-    assert.equal(server.count(), calls + 1);
-    assert.ok(switched.endsWith('{"error_code":"cli.grant_invalid"}\n'));
     console.log("更换入口后旧前台未发出下一次请求，进程已退出");
     await server.changeBeforeResponse(current(second), cwd, async () => {
       await program(b, ["2", root, "1", String(server.port), "YES"]);

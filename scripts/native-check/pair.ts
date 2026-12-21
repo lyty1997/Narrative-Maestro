@@ -209,6 +209,28 @@ export async function loopback() {
         trial = undefined;
       }
     },
+    async changeWhilePaired(row: Registration, cwd: string, change: () => Promise<void>) {
+      // 安装位置不同就可能是另一个入口，不能沿用上一轮会话的登记或公开码。
+      entry = row.entry;
+      current = undefined;
+      const before = calls;
+      const output = await runChild({
+        cwd,
+        exe: row.path,
+        args: ["connect", "--jsonl"],
+        input: '{"op":"status"}\n',
+        status: 1,
+        afterFirstLine: async (line) => {
+          confirmPair(current, line, rejected);
+          if (line !== JSON.stringify({ pair_code: current.code }) || !current.pending)
+            throw new Error("未收到本次配对的第一帧");
+          assert.equal(calls - before, 1);
+          await change();
+        }
+      });
+      assert.equal(calls - before, 1);
+      assert.ok(output.endsWith('{"error_code":"cli.grant_invalid"}\n'));
+    },
     async changeBeforeResponse(row: Registration, cwd: string, change: () => Promise<void>) {
       entry = row.entry;
       delay = change;

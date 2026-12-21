@@ -35,7 +35,7 @@ export interface Run {
   shell?: Shell;
   status?: number;
   env?: NodeJS.ProcessEnv;
-  afterFirstLine?: () => Promise<void>;
+  afterFirstLine?: (line: string) => Promise<void>;
   terminate?: AbortSignal;
   onExited?: (pid: number, diagnostic: Buffer) => void;
 }
@@ -73,6 +73,8 @@ function command(run: Run): { file: string; args: string[]; input: string } {
 
 export async function runChild(run: Run): Promise<string> {
   const { file, args, input } = command(run);
+  const start = performance.now();
+  let stdoutAt: number | undefined, stderrAt: number | undefined;
   const child = spawn(file, args, {
     cwd: run.cwd,
     env: run.env ?? clean(run.cwd),
@@ -86,6 +88,7 @@ export async function runChild(run: Run): Promise<string> {
   let size = 0;
   const state = { failed: false, terminated: false };
   child.stdout.on("data", (chunk: Buffer) => {
+    stdoutAt ??= performance.now();
     size += chunk.length;
     if (size > 8 * 1024 * 1024) {
       state.failed = true;
@@ -95,6 +98,7 @@ export async function runChild(run: Run): Promise<string> {
   // 仅识别已知阶段，不把标准错误、路径或请求内容转到 CI 日志。
   let diagnostic = Buffer.alloc(0);
   child.stderr.on("data", (chunk: Buffer) => {
+    stderrAt ??= performance.now();
     if (diagnostic.length < 1024)
       diagnostic = Buffer.concat([diagnostic, chunk.subarray(0, 1024 - diagnostic.length)]);
   });
@@ -115,7 +119,7 @@ export async function runChild(run: Run): Promise<string> {
   run.terminate?.addEventListener("abort", terminate, { once: true });
   const ready = run.afterFirstLine;
   if (ready) {
-    // 收到公开配对结果后再让另一个进程改变入口。等待旧进程退出时保留发生顺序。
+    // 收到整行后由调用方核对内容。错误回复也可能有换行，不能据此推断配对成功。
     const first = await Promise.race([
       new Promise<boolean>((resolve) => {
         child.stdout.on("data", (chunk: Buffer) => {
@@ -126,7 +130,9 @@ export async function runChild(run: Run): Promise<string> {
     ]);
     if (!first) throw new Error("配对前进程已退出");
     try {
-      await ready();
+      if (child.exitCode !== null || child.signalCode !== null) throw new Error("首行后进程已退出");
+      const bytes = Buffer.concat(output);
+      await ready(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, bytes.indexOf(10))));
     } catch (cause) {
       child.kill("SIGKILL");
       await status;
@@ -135,6 +141,18 @@ export async function runChild(run: Run): Promise<string> {
   }
   child.stdin.end(input);
   const actual = await status;
+  if (run.shell === "PowerShell" && run.args?.[0] === "connect") {
+    const elapsed = (at?: number) => (at === undefined ? "未收到" : Math.round(at - start));
+    console.log(
+      "PowerShell 前台毫秒",
+      "首个提示",
+      elapsed(stderrAt),
+      "首个输出",
+      elapsed(stdoutAt),
+      "退出",
+      elapsed(performance.now())
+    );
+  }
   run.terminate?.removeEventListener("abort", terminate);
   if (run.terminate) {
     if (!state.terminated || size || state.failed || actual === 0) throw new Error("进程中断反例未命中");

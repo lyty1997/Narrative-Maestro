@@ -9,7 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import { checkedBytes, inspect, requireCurrent, sameFile } from "./files.ts";
 import { windowsUse, type Registration } from "./package.ts";
 
-// Windows 允许安装器删除运行中的文件，不能用删除是否失败来判断占用。
+// 升级先核实已登记的 Windows 进程是否仍在使用本版，避免靠尝试删除来探测。
 // 只借 SQLite 的跨进程读锁和独占锁。空文件不建表、不写入，进程意外退出也会释放。
 function lock(row: Registration, exclusive: boolean) {
   const path = join(dirname(row.path), windowsUse);
