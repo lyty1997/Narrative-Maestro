@@ -82,6 +82,20 @@ export function ComputerGuide(): React.ReactElement {
                   <p>按提示重启写作服务，再由管理员检查状态。确认已就绪后，在另一台电脑发起连接申请。</p>
                   <code className={styles["instruction"]}>sudo ./maestro-writer status</code>
                 </li>
+                <li>
+                  <strong>允许另一台电脑连接</strong>
+                  <p>
+                    在另一台电脑的安装程序选
+                    4，生成连接申请。请管理员在写作机导入申请，核对设备、助手和两边的完整校验码后再允许。
+                  </p>
+                  <code className={styles["instruction"]}>sudo ./maestro-writer approve</code>
+                </li>
+                <li>
+                  <strong>回到申请电脑测试</strong>
+                  <p>
+                    导入写作机的答复，核对主机和答复校验码。测试通过后才切换写作机。两次传递都可以用文件。
+                  </p>
+                </li>
               </ol>
               <p className={styles["muted"]}>添加电脑不会分享作品。不要把登录口令或私钥交给助手。</p>
               <div className={styles["buttons"]}>

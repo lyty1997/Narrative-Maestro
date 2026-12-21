@@ -40,7 +40,10 @@ export function sshEnvironment(platform: NodeJS.Platform = process.platform): No
 
 export function connectionFiles(root: string, target: SshTarget): string {
   const selected = SshTargetSchema.parse(target);
-  const folder = directory(join(root, "devices", selected.device_id));
+  return checkFolder(join(root, "devices", selected.device_id), selected);
+}
+function checkFolder(path: string, selected: SshTarget): string {
+  const folder = directory(path);
   const identity = inspect(join(folder, "identity"));
   if (
     !identity?.isFile() ||
@@ -119,6 +122,21 @@ export function connectSsh(
   requireCurrent(registration);
   const target = SshTargetSchema.parse(registration.entry.target);
   const cwd = connectionFiles(dirname(dirname(registration.path)), target);
+  return openConnection(cwd, target, signal, disconnected);
+}
+
+export function testConnection(path: string, selected: SshTarget, signal: AbortSignal): SshConnection {
+  signal.throwIfAborted();
+  const target = SshTargetSchema.parse(selected);
+  return openConnection(checkFolder(path, target), target, signal, () => undefined);
+}
+
+function openConnection(
+  cwd: string,
+  target: SshTarget,
+  signal: AbortSignal,
+  disconnected: () => void
+): SshConnection {
   const executable = sshProgram();
   const child = spawn(executable, sshArgs(target), {
     cwd,

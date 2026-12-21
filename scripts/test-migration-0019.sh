@@ -772,7 +772,27 @@ SELECT has_function_privilege(:'app','cli_connected_device(text,uuid)','EXECUTE'
 SQL
 )"
 expect_equal "$privileges" "f|t|f" "0044 仅授予系统角色受限核对"
+echo "▶ #531 核对与激活不得自动分享作品"
+link_migrations 45 45
+(cd "$TEST_ROOT" && bash scripts/db-migrate.sh)
+privileges="$(psql_db "$TEST_DB" -tAX -v app="$TEST_APP_ROLE" -v sys="$TEST_SYSTEM_ROLE" <<'SQL'
+SELECT has_function_privilege(:'app','cli_device_state(uuid,text,text,text)','EXECUTE'),
+       has_function_privilege(:'sys','cli_device_state(uuid,text,text,text)','EXECUTE'),
+       has_function_privilege(:'app','cli_activate_device(uuid,text,text,text)','EXECUTE'),
+       has_function_privilege(:'sys','cli_activate_device(uuid,text,text,text)','EXECUTE'),
+       has_table_privilege(:'sys','cli_devices','INSERT');
+SQL
+)"
+expect_equal "$privileges" "f|t|f|t|f" "0045 只有系统服务能使用固定入口"
+device_args="'00000000-0000-7000-8000-000000000531','SHA256:'||repeat('A',43),'临时设备',NULL"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT cli_device_state($device_args)")" "pending" "0045 只读核对"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT cli_activate_device($device_args)")" "t" "0045 本人同意后激活"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT cli_device_state($device_args)")" "connected" "0045 状态更新"
+psql_db "$TEST_DB" < "$TEST_ROOT/packages/core/migrations/0045_cli_device_enrollment.down.sql"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT to_regprocedure('cli_activate_device(uuid,text,text,text)') IS NULL AND to_regprocedure('cli_device_state(uuid,text,text,text)') IS NULL")" "t" "0045 回退关闭入口"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM cli_devices WHERE display_name='临时设备'")" "1" "0045 保留新增设备"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM cli_pair_sessions")" "2" "0045 不增加委托"
 psql_db "$TEST_DB" < "$TEST_ROOT/packages/core/migrations/0044_cli_transport.down.sql"
 expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT to_regprocedure('cli_connected_device(text,uuid)') IS NULL")" "t" "0044 回退关闭核对"
 expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM cli_devices WHERE disabled_at IS NOT NULL")" "1" "0044 回退不重启设备"
-echo "✓ 旧库升级、回退保护及 0020–0044 升级通过"
+echo "✓ 旧库升级、回退保护及 0020–0045 升级通过"

@@ -31,16 +31,20 @@ import {
   type Registration
 } from "../../scripts/native/package.ts";
 import { checkedBytes, directory, localPath, readRegistration } from "../../scripts/native/files.ts";
+import { addComputer } from "../../scripts/native/wizard.ts";
+import { newRequest, storedRequest } from "../../scripts/native/device-request.ts";
+import { sshProgram } from "../../scripts/native/ssh.ts";
 import { apply, plan } from "../../scripts/native/install.ts";
 
 const write = vi.hoisted(() => ({ fail: false, changed: false }));
-const names = vi.hoisted(() => ({ short: "", long: "", resolved: "" }));
+const names = vi.hoisted(() => ({ short: "", long: "", resolved: "", missing: "" }));
 vi.mock("node:fs", async (load) => {
   const fs = await load<typeof Files>();
   return {
     ...fs,
     // 在 Linux 上只模拟 Windows 同一目录的两种拼法。文件号和链接类型来自真实临时目录。
     lstatSync(...args: Parameters<typeof fs.lstatSync>) {
+      if (names.missing && args[0] === names.missing) return;
       return fs.lstatSync(args[0] === names.short ? names.long : args[0], args[1]);
     },
     realpathSync: Object.assign(fs.realpathSync.bind(fs), {
@@ -60,6 +64,7 @@ vi.mock("node:fs", async (load) => {
 const areas: string[] = [];
 afterEach(() => {
   names.short = "";
+  names.missing = "";
   write.fail = false;
   for (const path of areas.splice(0)) rmSync(path, { recursive: true, force: true });
 });
@@ -197,5 +202,42 @@ it("重复安装遇同版清单冲突、旧版降级和已有独占文件时保�
     apply(plan(root, next, old, old.entry), source);
   }).toThrow();
   expect(readFileSync(lock, "utf8")).toBe("既有");
+  expect(readRegistration(root)).toEqual(old);
+});
+
+it("系统 OpenSSH 缺失会提示安装，不发起申请或改写已有目标", async () => {
+  const { old, root } = area();
+  names.missing = sshProgram();
+  const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  const ask = vi.fn(() => Promise.resolve("1"));
+  try {
+    expect(await addComputer(old, ask, new AbortController().signal)).toBe(1);
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("可选功能"));
+    expect(ask).not.toHaveBeenCalled();
+    expect(existsSync(join(root, "requests"))).toBe(false);
+    expect(readRegistration(root)).toEqual(old);
+  } finally {
+    error.mockRestore();
+  }
+});
+it("再次导出先核对原入口、专用文件权限和实际公钥，不能用另一份申请的身份", () => {
+  const { old, root, record } = area();
+  const first = newRequest(old, "第一份", false);
+  const second = newRequest(old, "第二份", false);
+  const folder = join(root, "requests", first.data.request_id);
+  const other = join(root, "requests", second.data.request_id);
+  expect(storedRequest(old, folder)).toEqual(first);
+  const changed = { ...old, entry: { ...old.entry, entry_id: createUuidV7() } };
+  writeFileSync(record, encode(changed));
+  expect(() => storedRequest(old, folder)).toThrow();
+  expect(() => storedRequest(changed, folder)).toThrow();
+  writeFileSync(record, encode(old));
+  const copy = join(folder, "copy");
+  linkSync(join(folder, "identity"), copy);
+  expect(() => storedRequest(old, folder)).toThrow();
+  rmSync(copy);
+  writeFileSync(join(folder, "identity"), readFileSync(join(other, "identity")));
+  expect(() => storedRequest(old, folder)).toThrow();
+  expect(storedRequest(old, other)).toEqual(second);
   expect(readRegistration(root)).toEqual(old);
 });

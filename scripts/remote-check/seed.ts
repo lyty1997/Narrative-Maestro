@@ -43,7 +43,9 @@ export async function seed(dir: string, deviceId: string, entryId: string, key: 
   };
   put("meta-data", "instance-id: nm521-test\nlocal-hostname: nm521\n");
   put("user-data", cloudInit);
-  put("guest.sh", readFileSync(join(import.meta.dirname, "guest.sh"), "utf8"));
+  // 两个脚本都在 Ubuntu 解析。Windows 检出时可能采用 CRLF。
+  for (const file of ["guest.sh", "prepare.sh"])
+    put(file, readFileSync(join(import.meta.dirname, file), "utf8"));
   put("keys", authorizedKey(key));
   put("writer", matchWriter);
   put("fixtures", [original, question, unknown.trim(), ...suggestion.trim().split(/\s+/u)].join("\n") + "\n");

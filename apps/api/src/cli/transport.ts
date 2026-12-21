@@ -8,7 +8,7 @@ import { once } from "node:events";
 import { chmodSync, lstatSync, readFileSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { dirname } from "node:path";
-import type { CliService } from "@narrative-maestro/core";
+import { deviceRegistry, type CliService } from "@narrative-maestro/core";
 import {
   CLI_CONFIG,
   CLI_WRITER_STATUS,
@@ -19,7 +19,6 @@ import {
   CLI_IDLE_MS,
   CLI_LIFETIME_MS,
   SshFingerprintSchema,
-  SshRegistrySchema,
   type SshRegistry
 } from "@narrative-maestro/shared";
 import { rootLogger } from "../lib/logger.ts";
@@ -48,7 +47,9 @@ function protectedRegistry(): SshRegistry {
     file.size > 1024 * 1024
   )
     throw new Error("受限连接登记必须由管理员独占维护");
-  return SshRegistrySchema.parse(JSON.parse(readFileSync(CLI_CONFIG, "utf8")));
+  return deviceRegistry(
+    new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(readFileSync(CLI_CONFIG))
+  );
 }
 
 export async function openCliTransport(service: CliService): Promise<CliTransport | undefined> {
@@ -81,11 +82,13 @@ function reply(socket: Socket, bytes: Buffer): Promise<void> {
 
 // 身份检查已在入口完成。这里仅在内核确认本机管理员后生成响应。
 export async function writerStatus(service: CliService, registry: SshRegistry): Promise<Buffer | undefined> {
-  if (!(await service.pairing.devicesReady(registry.devices))) return;
+  const pending = await service.pairing.pendingDevices(registry.devices);
+  if (!pending) return;
   const result = WriterStatusSchema.parse({
     v: 2,
     uid: process.getuid?.(),
-    transportUid: registry.transportUid
+    transportUid: registry.transportUid,
+    ...(pending.length && { pending })
   });
   return Buffer.from(JSON.stringify(result));
 }

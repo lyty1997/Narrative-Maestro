@@ -124,6 +124,29 @@ async function exercise(): Promise<void> {
     // 仅验收用作者。看到服务确认的待配对状态后，从本机预览并通过已登录的网页接口授权。
     bridge = await openCliTransport({
       ...service,
+      pairing: {
+        ...service.pairing,
+        async activateDevice(device) {
+          const result = await service.pairing.activateDevice(device);
+          const [state] = await f.admin`SELECT
+         (SELECT count(*)::int FROM cli_devices WHERE disabled_at IS NULL) AS devices,
+         (SELECT count(*)::int FROM cli_pair_sessions) AS delegations,
+         (SELECT count(*)::int FROM cli_grants) AS books,
+         (SELECT count(*)::int FROM cli_catalog_grants) AS catalogs,
+         (SELECT count(*)::int FROM llm_usage_events) AS usage`;
+          check(
+            result &&
+              state?.["devices"] === 2 &&
+              state["delegations"] === 0 &&
+              state["books"] === 0 &&
+              state["catalogs"] === 0 &&
+              state["usage"] === 0,
+            "测试连接不能创建授权或调用模型"
+          );
+          console.log("NM-ENROLLED");
+          return result;
+        }
+      },
       async sessionStatus(source) {
         const value = await service.sessionStatus(source);
         if ("pendingUntil" in value) {

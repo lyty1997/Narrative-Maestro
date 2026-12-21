@@ -156,6 +156,9 @@ async function check(): Promise<void> {
     await program(a, ["1", root, "YES"]);
     assert.deepEqual(current(first).entry, configured.entry);
     await rejected(b);
+    await program(b, ["4", root, "1", "未升级", "CREATE", "", ""], 1);
+    assert.ok(!existsSync(join(root, "requests")));
+    assert.deepEqual(current(first), configured);
     assert.equal(server.count(), 0);
     for (const shell of shells) await server.pair(configured, cwd, shell);
     if (!win) await server.pair(configured, cwd, "direct", false);
@@ -164,6 +167,9 @@ async function check(): Promise<void> {
     const upgraded = current(second);
     assert.deepEqual(upgraded.entry, configured.entry);
     await program(a, ["1", root, "YES"], 1);
+    await program(a, ["4", root, "1", "已升级", "CREATE", "", ""], 1);
+    assert.ok(!existsSync(join(root, "requests")));
+    assert.deepEqual(current(second), upgraded);
     for (const shell of shells) {
       await offline(second, shell);
       await server.pair(upgraded, cwd, shell);

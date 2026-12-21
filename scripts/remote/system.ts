@@ -98,7 +98,7 @@ export function parents(): void {
 
 export function rootText(path: string, gid?: number, mode?: number): string {
   owner(path, false, 0, gid, mode);
-  return new TextDecoder("utf-8", { fatal: true }).decode(checkedBytes(path, 1024 * 1024));
+  return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(checkedBytes(path, 1024 * 1024));
 }
 
 export interface User {

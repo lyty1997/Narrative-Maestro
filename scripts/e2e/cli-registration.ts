@@ -85,6 +85,8 @@ export async function verifyRegistration(page: Page, projectId: string, title: s
   await capture("settings");
   await button(page, "添加电脑").click();
   await guide.getByText("sudo ./maestro-writer prepare", { exact: true }).waitFor();
+  await guide.getByText("sudo ./maestro-writer approve", { exact: true }).waitFor();
+  await guide.getByText("回到申请电脑测试", { exact: true }).waitFor();
   await capture("computer");
   await button(page, "返回设置").click();
   await button(page, "添加电脑").waitFor();

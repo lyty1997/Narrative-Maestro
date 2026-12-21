@@ -13,6 +13,7 @@
 export * from "./context.ts";
 export * from "./repositories/cli-repository.ts";
 export type { CliCredential, CliSessionProof, CliChannel } from "./repositories/cli-pair.ts";
+export { deviceRegistry, enrollment, transfer } from "./services/cli-device.ts";
 export { cliSessionProof } from "./services/cli-pair.ts";
 export * from "./services/cli-service.ts";
 export * from "./domain/records.ts";

@@ -4,32 +4,44 @@
  * 文件摘要：同一套真实进程、虚构样书和隔离 Linux 写作机检查供原生验收使用。
  */
 
-import { copyFileSync, mkdirSync } from "node:fs";
+import { copyFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { prepareSeat, verifyHost, refusedChannels, session } from "./client.ts";
 import { check } from "./scenario.ts";
-import { withGuest, type Lab } from "./machine.ts";
+import { application, acceptAnswer } from "./enroll.ts";
+import { bundleSea, seaConfig } from "../native/sea.ts";
+import { withGuest, reservePort, type Lab } from "./machine.ts";
 import { seed } from "./seed.ts";
 
 export async function remote(lab: Lab, distribution: string, writer?: string): Promise<void> {
   const seat = await prepareSeat(lab.cwd, distribution);
   await seed(join(lab.cwd, "seed"), seat.deviceId, seat.row.entry.entry_id, seat.key);
+  const request = await application(seat, distribution, lab.cwd);
+  const port = await reservePort();
+  const dir = join(lab.cwd, "seed");
+  writeFileSync(join(dir, "port"), String(port), { flag: "wx" });
   if (writer) {
     check(process.platform === "linux", "只在受控 Linux 试验机验证准备程序");
     const directory = join(lab.cwd, "seed", "admin");
     mkdirSync(directory);
     for (const file of ["maestro-gate", "maestro-writer", "writer.conf", "NOTICE.txt", "SHA256SUMS"])
       copyFileSync(join(writer, file), join(directory, file));
-    copyFileSync(join(import.meta.dirname, "prepare.sh"), join(lab.cwd, "seed", "prepare.sh"));
+  } else {
+    // Windows 不能在宿主上生成 Linux 可执行文件。仅传构建输入，受限入口和向导在 Linux 来宾封装。
+    await bundleSea(dir, "writer", { __MAESTRO_GATE__: JSON.stringify("__NM_TEST_GATE_DIGEST__") });
+    writeFileSync(join(dir, "writer.json"), seaConfig("/opt/writer.mjs", "/opt/maestro-writer"), {
+      flag: "wx"
+    });
   }
-  await withGuest({ ...lab, prepared: !!writer }, async (port, key) => {
+  await withGuest({ ...lab, prepared: true, port }, async (port, key) => {
     const target = await verifyHost(seat, key, port);
     console.log("错指纹拒绝与离线诊断通过");
     refusedChannels(seat, target);
     console.log("专用账号拒绝转发、附加命令与文件子系统");
-    await session(seat, false);
+    const enrolled = await acceptAnswer(seat, distribution, lab.cwd, request, target);
+    await session(enrolled, false);
     console.log("配对、授权取材、交回、查回与撤权通过");
-    await session(seat, true);
+    await session(enrolled, true);
   });
   console.log("已验证虚拟网卡断开、两端回收、无重复交稿与网页查回");
 }

@@ -4,6 +4,7 @@
  * 文件摘要：通过真实 Unix 套接字逐帧核实系统对端、公钥、委托模式、网页授权和断开后的最终状态。
  */
 
+import { sampleDevice } from "../scripts/device-sample.ts";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, mkdtempSync, rmdirSync } from "node:fs";
@@ -96,6 +97,74 @@ linux("空登记可检查，磁盘和写作服务中的设备编号或禁用状�
     registry.devices = [first];
     await f.admin`UPDATE cli_devices SET disabled_at=clock_timestamp() WHERE id=${registered.deviceId}`;
     expect.soft(await ready()).toBeUndefined();
+  } finally {
+    await close();
+  }
+});
+
+linux("预登记只能在同一公钥和连接按序核对激活，确认与重试均无作品委托", async () => {
+  const { open, close, state } = await testSite();
+  const { device: pending, test, activate, answer, entry_id } = sampleDevice();
+  const key = pending.fingerprint;
+  state.devices.push(pending);
+  const count = async () =>
+    (
+      await f.admin`SELECT
+  (SELECT count(*)::int FROM cli_devices WHERE id=${pending.deviceId}) AS devices,
+  (SELECT count(*)::int FROM cli_pair_sessions WHERE device_id=${pending.deviceId}) AS sessions`
+    )[0];
+  const check = async () => {
+    const c = open(key);
+    const output = await c.send(test);
+    expect(
+      z
+        .object({ data: z.strictObject({ v: z.literal(2), host_key: z.literal(answer.data.host_key) }) })
+        .safeParse(output).success
+    ).toBe(true);
+    return c;
+  };
+  const invalid = { error_code: "cli.grant_invalid" };
+  const token = entry("antigravity", "independent", entry_id);
+  try {
+    expect(await f.cliService.pairing.pendingDevices(state.devices)).toEqual([pending.deviceId]);
+    expect((await local(f, test)).status).toBe(400);
+    expect((await local(f, activate)).status).toBe(400);
+    expect(await open(key).send(token.begin)).toMatchObject(invalid);
+    expect(await open(key).send(activate)).toMatchObject(invalid);
+    expect(await open().send(test)).toMatchObject(invalid);
+    expect(await open(key).send({ ...test, request_sha256: "f".repeat(64) })).toMatchObject(invalid);
+    for (const bad of [
+      { ...test, command: "ignored" },
+      { ...test, v: 1 },
+      { ...test, device_id: pending.deviceId },
+      JSON.stringify(test).replace('{"v":', '{"v":2,"v":')
+    ])
+      expect(await open(key).send(bad)).toHaveProperty("error_code", "request.validation_failed");
+    const misleading = await check();
+    expect(await misleading.send(token.begin)).toHaveProperty("error_code", "request.validation_failed");
+    await misleading.closed;
+    const swap = await check();
+    expect(await swap.send({ ...activate, answer_sha256: "c".repeat(64) })).toMatchObject(invalid);
+    await swap.closed;
+    const a = await check(),
+      b = await check();
+    expect(await open(key).send(activate)).toMatchObject(invalid);
+    expect(await count()).toEqual({ devices: 0, sessions: 0 });
+    for (const value of await Promise.all([a.send(activate), b.send(activate)]))
+      expect(value).toMatchObject({ data: { activated: true } });
+    await Promise.all([a.closed, b.closed]);
+    const retry = await check();
+    expect(await retry.send(activate)).toMatchObject({ data: { activated: true } });
+    await retry.closed;
+    expect(await count()).toEqual({ devices: 1, sessions: 0 });
+    expect(await f.cliService.pairing.pendingDevices(state.devices)).toEqual([]);
+    expect(await open(key).send(token.begin)).toHaveProperty("data");
+    const changed = await check();
+    await f.admin`UPDATE cli_devices SET disabled_at=clock_timestamp() WHERE id=${pending.deviceId}`;
+    expect(await changed.send(activate)).toMatchObject(invalid);
+    expect(await open(key).send(test)).toMatchObject(invalid);
+    expect(await open(key).send(token.frame("status"))).toMatchObject(invalid);
+    expect(await count()).toEqual({ devices: 1, sessions: 1 });
   } finally {
     await close();
   }

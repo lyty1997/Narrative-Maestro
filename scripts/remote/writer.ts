@@ -4,10 +4,12 @@
  * 文件摘要：本机管理员可检查和准备 Linux 写作机，网页与远程助手均没有系统管理入口。
  */
 
-import { CLI_CONFIG, CLI_GATE } from "@narrative-maestro/shared";
+import { CLI_CONFIG, CLI_GATE, DEVICE_BYTES } from "@narrative-maestro/shared";
 import { lines } from "../maestro/input.ts";
 import { inspect } from "../native/files.ts";
-import { emptySite, installation, online, writerPending } from "./installation.ts";
+import { emptySite, installation, pendingDevices, writerPending } from "./installation.ts";
+import { enrollment } from "../../packages/core/src/services/cli-device.ts";
+import { approve } from "./approve.ts";
 import { inspectSsh } from "./openssh.ts";
 import { prepare, preview } from "./prepare.ts";
 import { account } from "./restrictions.ts";
@@ -34,7 +36,12 @@ const stop = (): void => {
 async function ask(prompt: string): Promise<string> {
   console.log(prompt);
   const line = await input.next();
-  if (line.done || typeof line.value !== "string" || line.value.length > 256 || interrupted.signal.aborted)
+  if (
+    line.done ||
+    typeof line.value !== "string" ||
+    line.value.length > DEVICE_BYTES + 1 ||
+    interrupted.signal.aborted
+  )
     throw new SetupStop("未收到本人确认，已停止。");
   return line.value.replace(/\r$/u, "");
 }
@@ -47,10 +54,12 @@ async function run(args: string[]): Promise<number> {
   terminal();
   const action = args.length
     ? args[0]
-    : await ask("外部助手 · 添加电脑\n1 检查连接    2 准备连接    3 连接状态");
+    : await ask("外部助手 · 添加电脑\n1 检查连接    2 准备连接    3 连接状态    4 允许连接");
   insist(
-    args.length <= 1 && action && ["1", "2", "3", "inspect", "prepare", "status"].includes(action),
-    "请选择 inspect、prepare 或 status。"
+    args.length <= 1 &&
+      action &&
+      ["1", "2", "3", "4", "inspect", "prepare", "status", "approve"].includes(action),
+    "请选择 inspect、prepare、status 或 approve。"
   );
   const creating = action === "prepare" || action === "2";
   serviceRunning();
@@ -95,7 +104,16 @@ async function run(args: string[]): Promise<number> {
     }
     if (creating) console.log("已有专用入口，未改动现有配置。");
   }
-  if (!(await online(site))) throw new SetupStop(writerPending);
+  const waiting = await pendingDevices(site);
+  if (!waiting) throw new SetupStop(writerPending);
+  if (action === "approve" || action === "4") {
+    await approve(site, __MAESTRO_GATE__, ask, interrupted.signal);
+    return 0;
+  }
+  for (const device of site.registry.devices) {
+    const label = enrollment(device)?.request.data.device_name ?? "管理员预设";
+    console.log(label, waiting.includes(device.deviceId) ? "待核对" : "已连接");
+  }
   console.log("写作机已就绪。请在另一台电脑选择“连接另一台电脑”。添加电脑不会分享作品。");
   return 0;
 }

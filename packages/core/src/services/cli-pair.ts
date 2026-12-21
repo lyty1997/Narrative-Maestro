@@ -30,8 +30,11 @@ export function cliSessionProof(channel: CliChannel, sessionId: string, proof: s
 export function createPairService(withSystemTransaction: WithSystemTransaction) {
   return {
     // 只能由写作机受信通道传入，网页和回环接口都不提供按公钥查询设备的操作。
-    async devicesReady(devices: readonly SshDevice[]): Promise<boolean> {
-      return withSystemTransaction((tx) => tx.cliIdentity.devicesReady(devices));
+    async pendingDevices(devices: readonly SshDevice[]): Promise<string[] | null> {
+      return withSystemTransaction((tx) => tx.cliIdentity.pendingDevices(devices));
+    },
+    async activateDevice(device: SshDevice): Promise<boolean> {
+      return withSystemTransaction((tx) => tx.cliIdentity.activateDevice(device));
     },
     async connectedDevice(fingerprint: string, independentSession: string | null): Promise<string | null> {
       return withSystemTransaction((tx) => tx.cliIdentity.connectedDevice(fingerprint, independentSession));

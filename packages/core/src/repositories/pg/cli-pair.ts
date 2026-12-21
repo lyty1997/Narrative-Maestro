@@ -15,20 +15,41 @@ import {
 import type { TenantContext } from "../../context.ts";
 import type { DbTransaction } from "../../db/transaction.ts";
 import type { CliIdentityReader, CliSessionProof, CliPrincipal, CliPreviewRecord } from "../cli-pair.ts";
+import { enrollment } from "../../services/cli-device.ts";
 import { pairConflict } from "./cli-common.ts";
 
 const instant = z.union([z.date(), z.string()]).pipe(z.coerce.date());
 
 export class PgCliIdentityReader implements CliIdentityReader {
   constructor(private readonly tx: DbTransaction) {}
-  async devicesReady(devices: readonly SshDevice[]): Promise<boolean> {
-    // 只查当前受管文件中的公开身份。单条语句使用同一数据库快照，空登记也核实环境可用。
-    const ids = devices.map(({ deviceId, fingerprint }) => ({ id: deviceId, fingerprint }));
-    const [row] = await this.tx.execute(sql`SELECT NOT EXISTS (
-      SELECT FROM jsonb_to_recordset(${JSON.stringify(ids)}::jsonb) AS d(id uuid,fingerprint text)
-      WHERE public.cli_connected_device(d.fingerprint,NULL) IS DISTINCT FROM d.id
-    ) AS ready`);
-    return row?.["ready"] === true;
+  async pendingDevices(devices: readonly SshDevice[]): Promise<string[] | null> {
+    // 在同一快照区分已连接、可首次核对、配置与设备冲突。旧预设不得自动登记。
+    const ids = devices.map((device) => {
+      const data = enrollment(device)?.request.data;
+      return {
+        id: device.deviceId,
+        fingerprint: device.fingerprint,
+        label: data?.device_name,
+        hello: data?.hello_public_key
+      };
+    });
+    const rows = await this.tx
+      .execute(sql`SELECT d.id,public.cli_device_state(d.id,d.fingerprint,d.label,d.hello) AS state
+ FROM jsonb_to_recordset(${JSON.stringify(ids)}::jsonb) AS d(id uuid,fingerprint text,label text,hello text)`);
+    const pending: string[] = [];
+    for (const row of rows) {
+      if (row["state"] === "pending") pending.push(UuidSchema.parse(row["id"]));
+      else if (row["state"] !== "connected") return null;
+    }
+    return pending;
+  }
+  async activateDevice(device: SshDevice): Promise<boolean> {
+    const linked = enrollment(device);
+    if (!linked) return false;
+    const { device_name, hello_public_key } = linked.request.data;
+    const [row] = await this.tx.execute(sql`SELECT public.cli_activate_device(
+ ${device.deviceId}::uuid,${device.fingerprint},${device_name},${hello_public_key ?? null}) AS active`);
+    return row?.["active"] === true;
   }
   async connectedDevice(fingerprint: string, independentSession: string | null): Promise<string | null> {
     const [row] = await this.tx.execute(

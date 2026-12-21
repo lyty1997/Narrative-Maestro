@@ -7,6 +7,7 @@
 import { Hono } from "hono";
 import type { CliService } from "@narrative-maestro/core";
 import { CliBeginPayloadSchema, type SshDevice } from "@narrative-maestro/shared";
+import { checkingDevice } from "./device.ts";
 import { AppError } from "../lib/app-error.ts";
 import { onError } from "../middleware/error-handler.ts";
 import { dynamicJsonBodyLimit } from "../middleware/json-body-limit.ts";
@@ -21,6 +22,7 @@ export function writingConnection(
   lookup: () => SshDevice | undefined
 ): (input: Buffer) => Promise<{ body: Buffer; finish: boolean }> {
   const app = new Hono<AppEnv>();
+  const checking = checkingDevice(service, lookup);
   app.use("*", requestContext);
   app.onError(onError);
   let foreground: string | undefined;
@@ -32,7 +34,11 @@ export function writingConnection(
     // 新通道上的首个业务请求只允许独立委托。前台必须在同一条连接上先登记再使用。
     const recovering = foreground === undefined && op !== "pair.begin";
     const id = await service.pairing.connectedDevice(current.fingerprint, recovering ? session_id : null);
-    if (id !== current.deviceId) throw new AppError("cli.grant_invalid");
+    if (
+      id !== current.deviceId ||
+      (current.enrollment && (await service.pairing.pendingDevices([current]))?.length !== 0)
+    )
+      throw new AppError("cli.grant_invalid");
     const original = foreground;
     if (op === "pair.begin") {
       const begin = CliBeginPayloadSchema.safeParse(payload);
@@ -42,16 +48,25 @@ export function writingConnection(
     return { deviceId: id, entries: current.entries, ...(original && { foregroundSession: original }) };
   };
   // 仅在内存中匹配这一路由。远端没有 HTTP 连接，不能指定路径、请求头或入口身份。
-  app.post(path, dynamicJsonBodyLimit, (c) => handleCliFrame(c, service, resolve));
+  app.post(path, dynamicJsonBodyLimit, async (c) => {
+    if (!foreground) {
+      const checked = await checking.handle(c);
+      if (checked) return checked;
+    }
+    return handleCliFrame(c, service, resolve);
+  });
   return async (input) => {
     if (finished) throw new Error("连接已经结束");
+    const activating = checking.started();
     const first = foreground === undefined;
     const response = await app.request(path, {
       method: "POST",
       headers: { "Content-Type": "application/json", "Content-Length": String(input.byteLength) },
       body: new Uint8Array(input)
     });
-    finished = foreground === undefined || (first && response.status !== 201) || response.status === 401;
+    finished = checking.started()
+      ? activating || response.status !== 200
+      : foreground === undefined || (first && response.status !== 201) || response.status === 401;
     return { body: Buffer.from(await response.arrayBuffer()), finish: finished };
   };
 }

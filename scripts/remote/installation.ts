@@ -14,10 +14,10 @@ import {
   CLI_SOCKET,
   CLI_WRITER_STATUS,
   CLI_SHUTDOWN_MS,
-  SshRegistrySchema,
   WriterStatusSchema,
   type SshRegistry
 } from "@narrative-maestro/shared";
+import { deviceRegistry } from "../../packages/core/src/services/cli-device.ts";
 import { peerUid } from "../../apps/api/src/cli/peer.ts";
 import { fileHash, inspect } from "../native/files.ts";
 import { sshFingerprint } from "./authenticated-key.ts";
@@ -85,7 +85,7 @@ export function installation(hash: string): Installation {
   owner(CLI_GATE, false, 0, 0, 0o755);
   owner(fragment, false, 0, 0, 0o644);
   insist(readdirSync(home).length === 0 && fileHash(CLI_GATE) === hash, manual);
-  const registry = SshRegistrySchema.parse(JSON.parse(rootText(CLI_CONFIG, service.gid, 0o640)));
+  const registry = deviceRegistry(rootText(CLI_CONFIG, service.gid, 0o640));
   insist(
     login.uid === registry.transportUid && keysMatch(registry, rootText(keysFile, login.gid, 0o640)),
     manual
@@ -95,8 +95,8 @@ export function installation(hash: string): Installation {
 
 export const writerPending =
   "专用入口已核实，尚未连上写作服务或登记不一致。请用选定的普通账号启用本机协作并重启写作服务。若已启动，请管理员核对设备登记，再运行 status。";
-export async function online(site: Installation): Promise<boolean> {
-  if (!inspect(CLI_SOCKET)) return false;
+export async function pendingDevices(site: Installation): Promise<string[] | undefined> {
+  if (!inspect(CLI_SOCKET)) return;
   const item = lstatSync(CLI_SOCKET);
   insist(
     item.isSocket() &&
@@ -114,18 +114,21 @@ export async function online(site: Installation): Promise<boolean> {
   try {
     await once(socket, "connect");
     // 只向本人选定的写作服务发送固定状态请求。内核核对在双方分别进行。
-    if ((await peerUid(socket)) !== site.service.uid || socket.destroyed) return false;
+    if ((await peerUid(socket)) !== site.service.uid || socket.destroyed) return;
     socket.write(CLI_WRITER_STATUS + "\n");
     let received = "";
     for await (const chunk of socket) {
-      if (!Buffer.isBuffer(chunk) || chunk.length + received.length > 1024) return false;
+      if (!Buffer.isBuffer(chunk) || chunk.length + received.length > 1024 * 1024) return;
       received += chunk.toString("latin1");
     }
-    if (!/^[^\r\n]+\n$/u.test(received)) return false;
+    if (!/^[^\r\n]+\n$/u.test(received)) return;
     const status = WriterStatusSchema.parse(JSON.parse(received));
-    return status.uid === site.service.uid && status.transportUid === site.login.uid;
+    if (status.uid !== site.service.uid || status.transportUid !== site.login.uid) return;
+    const waiting = status.pending ?? [];
+    if (!waiting.every((id) => site.registry.devices.some((d) => d.deviceId === id && d.enrollment))) return;
+    return waiting;
   } catch {
-    return false;
+    return;
   } finally {
     clearTimeout(timeout);
     socket.destroy();

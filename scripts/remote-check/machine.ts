@@ -19,8 +19,9 @@ export interface Lab {
   env: NodeJS.ProcessEnv;
   firmware: string[];
   prepared?: boolean;
+  port?: number;
 }
-async function reservePort(): Promise<number> {
+export async function reservePort(): Promise<number> {
   const server = createServer();
   const ready = once(server, "listening");
   server.listen(0, "127.0.0.1");
@@ -36,7 +37,7 @@ export async function withGuest(
   lab: Lab,
   run: (port: number, hostKey: string) => Promise<void>
 ): Promise<void> {
-  const port = await reservePort();
+  const port = lab.port ?? (await reservePort());
   const serial = join(lab.cwd, "console.log");
   const vm = spawn(
     lab.exe,
@@ -65,12 +66,15 @@ export async function withGuest(
       "type=1,serial=nm-test-521",
       "-serial",
       "file:console.log",
+      "-serial",
+      "file:answer.json",
       "-device",
       "virtio-net-pci,id=writer,netdev=private,romfile=",
       "-netdev",
       "user,id=private,restrict=on,ipv6=off,hostfwd=tcp:127.0.0.1:" +
         String(port) +
-        (lab.prepared ? "-:22" : "-:2233"),
+        "-:" +
+        String(lab.port ?? (lab.prepared ? 22 : 2233)),
       "-drive",
       "file=ubuntu.img,format=qcow2,if=virtio,snapshot=on",
       "-drive",
@@ -123,7 +127,7 @@ export async function withGuest(
     const stage =
       output
         .match(
-          /^NM-(?:CHECK [a-z]+|PREPARED|VERIFIED|RUNTIME|GATE|MIGRATED \d+|ISOLATED|READY|REVOKED|ACCOUNT|COMMITTED|LINK-DOWN|REAPED \d+|RECEIVED-ONCE|LOGS|FINISHED)/gmu
+          /^NM-(?:CHECK [a-z]+|PREPARED|VERIFIED|ENROLLED|RUNTIME|GATE|MIGRATED \d+|ISOLATED|READY|REVOKED|ACCOUNT|COMMITTED|LINK-DOWN|REAPED \d+|RECEIVED-ONCE|LOGS|FINISHED)/gmu
         )
         ?.at(-1) ?? "启动";
     if (last !== stage) {
@@ -174,7 +178,7 @@ export async function withGuest(
     }
     const output = progress();
     const required = [
-      ...(lab.prepared ? ["PREPARED", "VERIFIED", "CHECK stopped"] : []),
+      ...(lab.prepared ? ["PREPARED", "VERIFIED", "ENROLLED", "CHECK stopped"] : []),
       "RUNTIME",
       "GATE",
       "MIGRATED",

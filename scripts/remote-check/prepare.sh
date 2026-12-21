@@ -14,8 +14,16 @@ authorized=/etc/narrative-maestro/authorized_keys
 tp=/etc/tmpfiles.d/narrative-maestro.conf
 setup=/opt/maestro-writer
 [[ ! -e "$frag" && ! -e "$custom" && ! -e "$tp" ]]
-(cd /mnt/admin && sha256sum -c SHA256SUMS)
-install -m 755 /mnt/admin/maestro-{writer,gate} /opt
+if [[ -d /mnt/admin ]]; then
+  (cd /mnt/admin && sha256sum -c SHA256SUMS)
+  install -m 755 /mnt/admin/maestro-{writer,gate} /opt
+else
+  /opt/node --build-sea /mnt/gate.json
+  gate_digest="$(sha256sum /opt/maestro-gate | cut -d' ' -f1)"
+  sed "s/__NM_TEST_GATE_DIGEST__/$gate_digest/g" /mnt/writer.mjs > /opt/writer.mjs
+  /opt/node --build-sea /mnt/writer.json
+  chmod 755 /opt/maestro-{writer,gate}
+fi
 # 两个服务盘使用来宾账号表看不到的 999。模拟其现有进程，准备时须避开此编号。
 if getent passwd 999; then exit 1; fi
 setpriv --reuid=999 --regid=999 --clear-groups /bin/sleep 1600 &
@@ -60,6 +68,12 @@ original(){
   sha256sum /home/author/.ssh/* /etc/ssh/sshd_config "$custom" /etc/ssh/sshd_config.d/5*.conf /etc/ssh/sshd_config.d/6*.conf
   /usr/sbin/sshd -T -C user=nobody,host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport=22 | sha256sum
 }
+# 仅在这台临时来宾上令内外端口一致，以原样传输答复。没有更改宿主服务。
+mapped="$(cat /mnt/port)"
+[[ "$mapped" =~ ^[0-9]{4,5}$ && "$mapped" -gt 1024 && "$mapped" -lt 65536 ]]
+printf 'Port %s\n' "$mapped" >/etc/ssh/sshd_config.d/79-isolated-port.conf
+systemctl daemon-reload
+systemctl restart ssh.socket
 systemctl start ssh.service
 sleep .5
 before="$(original)"
@@ -107,8 +121,8 @@ kill -TERM "$previous_service"
 wait "$previous_service" || test "$?" = 143
 echo NM-CHECK separate >&3
 test "$(original)" = "$before"
-cmp /mnt/admin/maestro-gate /usr/local/lib/narrative-maestro/maestro-gate
-cmp /mnt/admin/writer.conf "$frag"
+cmp /opt/maestro-gate /usr/local/lib/narrative-maestro/maestro-gate
+cmp /mnt/writer "$frag"
 # 模拟开机恢复运行目录，不启动新服务。
 rmdir /run/narrative-maestro
 systemd-tmpfiles --create "$tp"
@@ -150,4 +164,23 @@ verify_prepared_service() {
   test "$(managed)" = "$snapshot"
   test "$(original)" = "$before"
   echo NM-VERIFIED >&3
+  install -m 600 /mnt/request.json /opt/request.json
+  local code path
+  code="$(sha256sum /opt/request.json |cut -c1-12)"
+  path=/opt/request.json
+  tty_check verifywrong 1 "校验码不符" "$setup approve" "$path"$'\nwrong\n'
+  tty_check cancelapprove 0 "已取消" "$setup approve" "$path"$'\n'"$code"$'\nL\n隔离写作机\nNO\n'
+  test "$(managed)" = "$snapshot"
+  tty_check approve 0 "已导出连接信息" "$setup approve" "$path"$'\n'"$code"$'\nL\n隔离写作机\nALLOW\n/opt\n'
+  test "$(wc -l < "$authorized")" = 2
+  snapshot="$(managed)"
+  tty_check retry 0 "同一申请已经登记" "$setup approve" "$path"$'\n'"$code"$'\n\n'
+  printf ' ' >> "$path"
+  tty_check conflictrequest 1 "同号申请" "$setup approve" "$path"$'\n'
+  tty_check waiting 0 "待核对" "$setup status"
+  test "$(managed)" = "$snapshot" && test "$(original)" = "$before"
+  # 第二个只写串口仅导出答复文件原始字节，不经命令提示、日志或共享剪贴板。
+  test "$(find /opt -maxdepth 1 -name 'maestro-answer-*.json' | wc -l)" = 1
+  stty -F /dev/ttyS1 raw 115200
+  cat /opt/maestro-answer-*.json >/dev/ttyS1
 }

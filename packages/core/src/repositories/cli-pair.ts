@@ -30,7 +30,8 @@ export interface CliPreviewRecord {
 }
 
 export interface CliIdentityReader {
-  devicesReady(devices: readonly SshDevice[]): Promise<boolean>;
+  pendingDevices(devices: readonly SshDevice[]): Promise<string[] | null>;
+  activateDevice(device: SshDevice): Promise<boolean>;
   connectedDevice(fingerprint: string, independentSession: string | null): Promise<string | null>;
   resolve(pairCode: string): Promise<TenantContext | null>;
   begin(source: CliSessionProof, input: CliBeginPayload): Promise<Date | null>;

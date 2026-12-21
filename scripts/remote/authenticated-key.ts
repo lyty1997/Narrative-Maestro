@@ -4,17 +4,11 @@
  * 文件摘要：只从 OpenSSH 的单一公钥认证记录提取指纹，拒绝客户端命令、其他认证方式和终端。
  */
 
-import { createHash } from "node:crypto";
+import { sshFingerprint } from "../../packages/core/src/services/cli-device.ts";
 import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
-import { CLI_GATE, SshFingerprintSchema, SshPublicKeySchema } from "@narrative-maestro/shared";
+import { CLI_GATE } from "@narrative-maestro/shared";
 
-export function sshFingerprint(publicKey: string): string {
-  const bytes = Buffer.from(SshPublicKeySchema.parse(publicKey).slice("ssh-ed25519 ".length), "base64");
-  return SshFingerprintSchema.parse(
-    "SHA256:" + createHash("sha256").update(bytes).digest("base64").slice(0, -1)
-  );
-}
-
+export { sshFingerprint };
 export function authenticatedKey(argv: readonly string[], env: NodeJS.ProcessEnv): string {
   if (
     argv.length !== 2 ||
