@@ -148,7 +148,8 @@ describe("#411 单书授权", () => {
       if (reason === "session")
         await f.admin`UPDATE sessions SET expires=now()-interval '1 second' WHERE user_id=${a.userId}`;
       if (reason === "expired")
-        await f.admin`UPDATE cli_grants SET created_at=created_at-interval '61 minutes',expires_at=expires_at-interval '61 minutes' WHERE id=${data.grant_id}`;
+        await f.admin`UPDATE cli_grants SET created_at=created_at-interval '61 minutes',
+          last_author_activity_at=last_author_activity_at-interval '61 minutes',expires_at=expires_at-interval '61 minutes' WHERE id=${data.grant_id}`;
       if (reason === "project") await f.admin`UPDATE projects SET deleted_at=now() WHERE id=${a.project}`;
       expect(await f.cli(p.secret)).toMatchObject({ status: 401, body: { error_code: "cli.grant_invalid" } });
     }

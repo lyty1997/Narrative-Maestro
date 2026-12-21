@@ -29,6 +29,7 @@ export async function sessionFields(tx: DbTransaction, sessionDigest: string) {
     userId,
     sessionDigest,
     createdAt: sql`transaction_timestamp()`,
+    lastAuthorActivityAt: sql`transaction_timestamp()`,
     expiresAt: sql`least(public.cli_session_deadline(${sessionDigest}), transaction_timestamp()+interval '60 minutes')`
   };
 }

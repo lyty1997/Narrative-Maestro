@@ -38,6 +38,7 @@ import {
 import type { GitContentStore } from "./git-content-store.ts";
 import { readReceived, readGrant } from "./cli-contribution.ts";
 import { computeRequestHash } from "./request-hash.ts";
+import { cliGrantActivityCommand, type CliActivityTarget } from "./cli-grant-command.ts";
 
 import { requireCliAccess, requireCliGrant, cliActor, type CliAccessRecord } from "./cli-access.ts";
 import { createCatalogService, type CliCatalogService } from "./cli-catalog.ts";
@@ -53,6 +54,12 @@ export interface CliService {
   readonly director: CliDirectorService;
   readonly history: CliHistoryService;
   readonly catalog: CliCatalogService;
+  activity(
+    ctx: TenantContext,
+    sessionDigest: string,
+    target: CliActivityTarget,
+    opts: CommandContext
+  ): Promise<IdempotentOutcome<{ updated: boolean }>>;
   create(
     ctx: TenantContext,
     sessionDigest: string,
@@ -106,6 +113,22 @@ export function createCliService(deps: CliServiceDeps): CliService {
     catalog: createCatalogService(deps),
     director: createCliDirectorService(deps),
     history: createCliHistoryService(deps),
+    activity(ctx, sessionDigest, target, opts) {
+      const original = structuredClone(target);
+      const command = cliGrantActivityCommand(opts, sessionDigest, original);
+      const project = original.scope === "project" ? original.projectId : null;
+      return deps.withIdempotentUnitOfWork<{ updated: boolean }>(
+        ctx,
+        {
+          ...command,
+          successStatus: 200,
+          resourceType: project === null ? "cli_catalog_grant" : "cli_grant",
+          resourceIdOf: () => original.grantId,
+          toSnapshot: ({ updated }) => ({ updated })
+        },
+        async (tx) => ({ updated: await tx.cli.recordActivity(sessionDigest, original.grantId, project) })
+      );
+    },
     async create(ctx, sessionDigest, input, opts) {
       const grant = structuredClone(input);
       return deps.withIdempotentUnitOfWork<CliGrantRecord>(

@@ -155,6 +155,13 @@ export class PgCliRepository implements CliRepository {
         )
       );
   }
+  async recordActivity(sessionDigest: string, grantId: string, projectId: string | null): Promise<boolean> {
+    const scope = projectId === null ? "catalog" : "project";
+    const [row] = await this.tx.execute(sql`SELECT public.record_cli_author_activity(
+      ${scope}::text,${projectId}::uuid,${grantId}::uuid,${sessionDigest}::text
+    ) AS updated`);
+    return z.boolean().parse(row?.["updated"]);
+  }
   async insert(input: CliGrantInsert): Promise<void> {
     const fields = await sessionFields(this.tx, input.sessionDigest);
     const [created] = await this.tx

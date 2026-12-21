@@ -113,7 +113,8 @@ describe("#512 授权书目", () => {
     const crossed = await f.web(b, url);
     expect(JSON.stringify(crossed.body)).not.toContain(p.id);
     expect(crossed).toMatchObject({ status: 400, body: { error_code: "request.invalid_cursor" } });
-    await f.admin`UPDATE cli_catalog_grants SET created_at=created_at-interval '26 minutes',expires_at=expires_at-interval '26 minutes' WHERE id=${p.id}`;
+    await f.admin`UPDATE cli_catalog_grants SET created_at=created_at-interval '26 minutes',
+      last_author_activity_at=last_author_activity_at-interval '26 minutes',expires_at=expires_at-interval '26 minutes' WHERE id=${p.id}`;
     expect(await f.cli(p.secret, "projects")).toMatchObject({
       status: 401,
       body: { error_code: "cli.grant_invalid" }

@@ -126,6 +126,7 @@ describe("#407 本人的外部助手历史", () => {
     if (!latest || !earlier) throw new Error("授权样本不足");
     await f.admin`UPDATE cli_grants SET created_at=CASE WHEN id=${latest} THEN
         '2026-01-01T00:00:00.000456Z'::timestamptz ELSE '2026-01-01T00:00:00.000123Z'::timestamptz END,
+        last_author_activity_at='2026-01-01T00:00:01Z',
         expires_at='2026-01-01T00:30:00Z' WHERE project_id=${a.project}`;
     const grantPage = page.extend({ data: z.array(CliGrantSchema) });
     const head = grantPage.parse((await f.web(a, a.grants + "?limit=1")).body);

@@ -634,4 +634,48 @@ fi
 grep -Fq 'cannot remove persisted contribution executors' <<< "$output"
 expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT executor FROM cli_contributions")" "external_agent" "0040 保留通用助手声明"
 expect_equal "$(psql_db "$TEST_DB" -tAX <<< "$old_contributions")" "$prior_contributions" "0040 拒绝降级后原稿与采纳不变"
-echo "✓ 旧库升级、回退保护及 0020–0040 升级通过"
+echo "▶ #528 单书和书目保留原截止与撤回，不能缩短正在使用的权限"
+psql_db "$TEST_DB" <<'SQL'
+INSERT INTO cli_catalog_grants(id,tenant_id,user_id,pair_code,session_digest,project_ids,created_at,expires_at,revoked_at)
+  SELECT gen_random_uuid(),tenant_id,user_id,repeat('B',42)||'A',session_digest,ARRAY[project_id],
+    created_at,expires_at,now() FROM cli_grants;
+SQL
+old_grants="SELECT sha256(convert_to(jsonb_agg(payload ORDER BY payload::text)::text,'UTF8'))
+  FROM (SELECT to_jsonb(g)-'last_author_activity_at' AS payload FROM cli_grants g
+        UNION ALL SELECT to_jsonb(c)-'last_author_activity_at' FROM cli_catalog_grants c) x"
+prior_grants="$(psql_db "$TEST_DB" -tAX <<< "$old_grants")"
+link_migrations 41 41
+activity_down="$TEST_ROOT/packages/core/migrations/0041_cli_author_activity.down.sql"
+for pass in 1 2; do
+  (cd "$TEST_ROOT" && bash scripts/db-migrate.sh)
+  expect_equal "$(psql_db "$TEST_DB" -tAX <<< "$old_grants")" "$prior_grants" "0041 升级不改旧授权和撤回"
+  for grants in cli_grants cli_catalog_grants; do
+    expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM $grants WHERE last_author_activity_at=created_at")" "1" "0041 按原创建时间回填"
+  done
+  if [[ "$pass" == 1 ]]; then
+    { cat "$activity_down"
+      printf "DELETE FROM nm_meta.schema_migrations WHERE version='0041_cli_author_activity';\n"
+    } | psql_db "$TEST_DB"
+    psql_db "$TEST_DB" < "$activity_down"
+    expect_equal "$(psql_db "$TEST_DB" -tAX <<< "$old_grants")" "$prior_grants" "0041 未延期即可无损回退"
+  fi
+done
+for grants in cli_grants cli_catalog_grants; do
+  psql_db "$TEST_DB" <<< "UPDATE $grants SET created_at=now()-interval '50 minutes',
+    last_author_activity_at=now(),expires_at=now()+interval '60 minutes',revoked_at=NULL"
+  if output="$(psql_db "$TEST_DB" < "$activity_down" 2>&1)"; then
+    echo "✗ 0041 缩短了仍有效的 $grants 授权" >&2
+    exit 1
+  fi
+  grep -Fq 'cannot shorten active CLI grants' <<< "$output"
+  psql_db "$TEST_DB" <<< "UPDATE $grants SET revoked_at=now()"
+done
+psql_db "$TEST_DB" <<< "UPDATE cli_grants SET created_at=now()-interval '3 hours',
+  last_author_activity_at=now()-interval '1 hour',expires_at=now(),revoked_at=NULL"
+psql_db "$TEST_DB" < "$activity_down"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM cli_grants WHERE expires_at>clock_timestamp()")" "0" "0041 过期权限不复活"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM cli_catalog_grants WHERE revoked_at IS NULL")" "0" "0041 已撤回权限不复活"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "$old_contributions")" "$prior_contributions" "0041 保留已交回建议和采纳"
+psql_db "$TEST_DB" <<< "DELETE FROM nm_meta.schema_migrations WHERE version='0041_cli_author_activity'"
+(cd "$TEST_ROOT" && bash scripts/db-migrate.sh)
+echo "✓ 旧库升级、回退保护及 0020–0041 升级通过"

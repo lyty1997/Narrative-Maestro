@@ -9,6 +9,7 @@
  * 改工厂（而非模块级 app 单例）是为了注入依赖——生产用真 PG（server.ts），测试可注入真/假 service。
  */
 import { Hono } from "hono";
+import { CLI_GRANT_ACTIVITY_PATH } from "@narrative-maestro/shared";
 
 import type {
   AuthService,
@@ -34,7 +35,7 @@ import { requestContext } from "./middleware/request-context.ts";
 import { createAuthLifecycleRoutes, createAuthMeRoutes } from "./routes/auth.ts";
 import { createChapterRoutes } from "./routes/chapters.ts";
 import { createCliRoutes } from "./routes/cli.ts";
-import { createGrantRoutes, createCatalogGrantRoutes } from "./routes/cli-grants.ts";
+import { createActivityRoutes, createGrantRoutes, createCatalogGrantRoutes } from "./routes/cli-grants.ts";
 import { createDirectorRoutes } from "./routes/director.ts";
 import { createProjectRoutes } from "./routes/projects.ts";
 import { createOutlineRoutes } from "./routes/outlines.ts";
@@ -70,6 +71,7 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
   // 授权材料不可缓存，含认证、CSRF 和输入限制提前返回的失败。
   if (cliEnabled)
     for (const scopedPath of [
+      CLI_GRANT_ACTIVITY_PATH,
       "/api/v1/cli-catalog-grants/*",
       "/api/v1/projects/:projectId/cli-grants/*",
       "/api/v1/projects/:projectId/cli-contributions/*",
@@ -111,6 +113,7 @@ export function createApp(deps: Readonly<AppDeps>): Hono<AppEnv> {
   app.use("/api/v1/*", guardCliGrantKeys);
   app.use("/api/v1/*", dynamicJsonBodyLimit);
   if (cliEnabled && deps.cliService) {
+    app.route(CLI_GRANT_ACTIVITY_PATH, createActivityRoutes(deps.cliService, deps.config));
     app.route("/api/v1/cli-catalog-grants", createCatalogGrantRoutes(deps.cliService, deps.config));
     app.route("/api/v1/projects", createGrantRoutes(deps.cliService, deps.config));
   }

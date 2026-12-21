@@ -50,6 +50,7 @@ afterEach(async () => {
   }
 });
 const cliService: NonNullable<AppDeps["cliService"]> = {
+  activity: () => Promise.reject(new Error("旧 CLI 不应调用网页计时")),
   history: {
     read: () => Promise.reject(new Error("意外读取助手历史")),
     author: () => Promise.reject(new Error("意外读取作者历史"))

@@ -708,6 +708,7 @@ export const cliGrants = pgTable("cli_grants", {
   directorChat: boolean("director_chat").notNull().default(false),
   historyMessageIds: uuid("history_message_ids").array().notNull().default([]),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
+  lastAuthorActivityAt: timestamp("last_author_activity_at", { withTimezone: true }).notNull(),
   expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
   revokedAt: timestamp("revoked_at", { withTimezone: true })
 });
@@ -742,6 +743,7 @@ export const cliCatalogGrants = pgTable("cli_catalog_grants", {
   sessionDigest: text("session_digest").notNull(),
   projectIds: uuid("project_ids").array().notNull(),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
+  lastAuthorActivityAt: timestamp("last_author_activity_at", { withTimezone: true }).notNull(),
   expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
   revokedAt: timestamp("revoked_at", { withTimezone: true })
 });

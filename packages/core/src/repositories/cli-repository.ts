@@ -180,6 +180,7 @@ export interface CliRepository {
   findByCode(pairCode: string): Promise<Pick<CliGrantRecord, "id" | "projectId"> | null>;
   readonly catalog: CliCatalogRepository;
   insert(grant: CliGrantInsert): Promise<void>;
+  recordActivity(sessionDigest: string, grantId: string, projectId: string | null): Promise<boolean>;
   lockByCode(
     pairCode: string,
     mode: "share" | "update"

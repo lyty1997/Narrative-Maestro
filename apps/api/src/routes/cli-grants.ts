@@ -9,6 +9,8 @@ import { Hono, type Context } from "hono";
 import { getCookie } from "hono/cookie";
 import {
   CliGrantRequestSchema,
+  CliGrantActivitySchema,
+  CliGrantActivityResultSchema,
   CliDirectorChatSchema,
   CliCatalogRequestSchema,
   CliRevokeRequestSchema,
@@ -80,6 +82,28 @@ function issuingSession(c: Context<AppEnv>, config: AppConfig): string {
   if (!token) throw new AppError("auth.session_expired");
   return createHash("sha256").update(token).digest("hex");
 }
+
+export function createActivityRoutes(service: CliService, config: AppConfig): Hono<AppEnv> {
+  const routes = new Hono<AppEnv>();
+  routes.post("/", async (c) => {
+    strictQuery(c);
+    const context = requireCommandContext(c, "cli.grant.activity");
+    const body = await parseJsonBody(c, CliGrantActivitySchema, { strictUtf8: true });
+    const result = await service.activity(
+      c.get("tenantContext"),
+      issuingSession(c, config),
+      body.scope === "project"
+        ? { scope: "project", projectId: body.project_id, grantId: body.grant_id }
+        : { scope: "catalog", grantId: body.grant_id },
+      context
+    );
+    return result.replayed
+      ? replayResponse(c, result.responseBody, result.responseStatus)
+      : ok(c, CliGrantActivityResultSchema.parse(result.result));
+  });
+  return routes;
+}
+
 export function createCatalogGrantRoutes(service: CliService, config: AppConfig): Hono<AppEnv> {
   const routes = new Hono<AppEnv>();
   routes.get("/", async (c) => {
