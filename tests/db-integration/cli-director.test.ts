@@ -283,6 +283,17 @@ it("#522 五种执行方逐轮保真，混合历史完整分页，换署名和�
   await verify(a, 10);
 }, 30000);
 
+async function withBusyMain(a: CliAuthor, work: () => Promise<void>) {
+  const [main] = await f.admin`SELECT id FROM conversations WHERE project_id=${a.project}`;
+  const lease = await f.leaseService.acquire(a.tenantId, z.object({ id: z.uuid() }).parse(main).id);
+  if (!lease.acquired) throw new Error("等待外部回复不应占主会话");
+  try {
+    await work();
+  } finally {
+    expect(await f.leaseService.release(lease.lease)).toBe(true);
+  }
+}
+
 it("同版双问和双答只提交一对，旧轮失效，另一授权只能重提", async () => {
   const a = await author(),
     p = pairing(),
@@ -303,14 +314,44 @@ it("同版双问和双答只提交一对，旧轮失效，另一授权只能重�
   if (!selected) throw new Error("提问失败");
   const t = readTurn(selected);
   expect((await answer(other.secret, t, reply(h.basis_id))).status).toBe(401);
-  const replies = await Promise.all([
-    answer(p.secret, t, reply(g.basis_id)),
-    answer(p.secret, t, reply(g.basis_id, 0, "天亮时。"))
-  ]);
+  // 先获得真实租约的请求在写入前等竞争者返回。两者都看到原版本，
+  // 不再由 HTTP 请求到达的先后决定核对的是哪一种 409。
+  const attempts = [reply(g.basis_id), reply(g.basis_id, 0, "天亮时。")].map((body) => {
+    const id = uuid();
+    return { id, send: () => answer(p.secret, t, body, id) };
+  });
+  let resume!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    resume = resolve;
+  });
+  const acquire = f.leaseService.acquire.bind(f.leaseService);
+  const barrier = vi.spyOn(f.leaseService, "acquire").mockImplementation(async (...args) => {
+    const lease = await acquire(...args);
+    if (lease.acquired) await waiting;
+    return lease;
+  });
+  let replies;
+  try {
+    replies = await Promise.all(attempts.map((attempt) => attempt.send().finally(resume)));
+  } finally {
+    resume();
+    barrier.mockRestore();
+  }
   expect(replies.map((r) => r.status).sort()).toEqual([201, 409]);
   expect(replies.find((r) => r.status === 409)?.body).toMatchObject({
-    error_code: "director.turn_superseded"
+    error_code: "director.turn_in_progress"
   });
+  // 主会话已经推进。原先忙的回答按同一操作号再试，才是旧轮失效。
+  await verify(a, 2);
+  const late = attempts[replies.findIndex((r) => r.status === 409)];
+  if (!late) throw new Error("未找到竞争中的回答");
+  const stale = { status: 409, body: { error_code: "director.turn_superseded" } };
+  // 版本已改变时，即便另一写者正占用主会话，也不能提示旧轮稍后可继续。
+  await withBusyMain(a, async () => {
+    expect(await late.send()).toMatchObject(stale);
+  });
+  expect(await answer(p.secret, t, reply(g.basis_id))).toMatchObject(stale);
+  expect((await f.cli(p.secret, "receipts/" + late.id)).status).toBe(404);
   expect((await answer(other.secret, pending, reply(h.basis_id))).body).toMatchObject({
     error_code: "cli.grant_invalid"
   });
@@ -400,16 +441,11 @@ it("主租约忙或在完成写入后丢失都不留半对消息，原键仍能�
     p = pairing(),
     g = await grant(a, p.code);
   const t = readTurn(await question(p.secret, ask(g.basis_id)));
-  const [main] = await f.admin`SELECT id FROM conversations WHERE project_id=${a.project}`;
-  const lease = await f.leaseService.acquire(a.tenantId, z.object({ id: z.uuid() }).parse(main).id);
-  if (!lease.acquired) throw new Error("等待外部回复不应占主会话");
   const key = uuid();
   const send = () => answer(p.secret, t, reply(g.basis_id), key);
-  try {
+  await withBusyMain(a, async () => {
     expect(await send()).toMatchObject({ status: 409, body: { error_code: "director.turn_in_progress" } });
-  } finally {
-    await f.leaseService.release(lease.lease);
-  }
+  });
   const owner = f.leaseService.isOwner.bind(f.leaseService);
   const spy = vi
     .spyOn(f.leaseService, "isOwner")
