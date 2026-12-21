@@ -35,7 +35,7 @@ import {
   releaseFiles
 } from "../native/package.ts";
 import { runChild, system, win, type Shell } from "./process.ts";
-import { checkHelloProjection } from "../native/hello.ts";
+import { checkHelloProjection } from "./hello.ts";
 import { independentTrials } from "./independent.ts";
 import { loopback } from "./pair.ts";
 import { writing } from "./writing.ts";

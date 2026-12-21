@@ -75,23 +75,15 @@ function runtime(program: string) {
         SystemRoot: "C:\\Windows",
         WINDIR: "C:\\Windows",
         PATH: cwd,
+        PSModulePath: cwd + "\\WindowsPowerShell\\v1.0\\Modules",
         USERPROFILE: process.env["USERPROFILE"]
       }
     } as const
   };
 }
-// 在无人值守的 Windows 构建机验证加载、类型投影和输入结束。没有名称就退出，不创建或读取凭据。
-export function checkHelloProjection(): boolean {
-  return [create, sign].every((program) => {
-    const { exe, args, options } = runtime(program);
-    const result = spawnSync(exe, args, {
-      ...options,
-      timeout: 15000,
-      input: "\n",
-      stdio: ["pipe", "pipe", "ignore"]
-    });
-    return result.status === 42 && !result.error && !result.stdout.length;
-  });
+// 供 Windows 构建机以空输入核对两段受控脚本。没有名称就退出，不访问凭据。
+export function helloProjectionChecks() {
+  return [runtime(create), runtime(sign)];
 }
 export function bindHello(requestId: string): string {
   const { exe, args, options } = runtime(create);
