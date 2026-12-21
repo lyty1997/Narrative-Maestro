@@ -1,0 +1,195 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：用两个新原生包实跑独立用户环境的安装、诊断、配对、回退、升级和移除。
+ */
+
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import {
+  appendFileSync,
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync
+} from "node:fs";
+import { machine, release, tmpdir, version } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileHash, readRegistration } from "../native/files.ts";
+import { client, notice, receipt, setup, installPath, manifest } from "../native/package.ts";
+import { runChild, system, win, type Shell } from "./process.ts";
+import { loopback } from "./pair.ts";
+
+const temp = mkdtempSync(join(tmpdir(), "nm-native-"));
+const home = join(temp, "临时 用户");
+const cwd = join(home, "雨过 天晴");
+const root = join(home, "写作 工具");
+const config = join(root, "作者 偏好.txt");
+const shells: Shell[] = win ? ["PowerShell", "cmd.exe", "direct"] : ["direct"];
+const first = "1.0.0",
+  second = "1.1.0";
+
+function build(number: string): string {
+  const dir = join(temp, "package-" + number);
+  execFileSync(process.execPath, [resolve(import.meta.dirname, "../native/build.ts"), dir, number], {
+    stdio: "inherit",
+    timeout: 240000
+  });
+  const name = "narrative-maestro-" + number + "-" + process.platform + "-" + process.arch + ".tar.gz";
+  const archive = join(dir, name);
+  assert.equal(readFileSync(join(dir, "SHA256SUMS"), "utf8"), fileHash(archive) + "  " + name + "\n");
+  const destination = join(dir, "安装 包");
+  mkdirSync(destination);
+  const tar = win ? join(system, "tar.exe") : "/usr/bin/tar";
+  execFileSync(tar, ["-xzf", name, "-C", destination], { cwd: dir });
+  const bundle = manifest.parse(JSON.parse(readFileSync(join(destination, "manifest.json"), "utf8")));
+  assert.equal(bundle.version, number);
+  return destination;
+}
+
+const program = (dir: string, answers: string[], status = 0) =>
+  runChild({ cwd, exe: join(dir, setup), input: answers.join("\r\n") + "\r\n", status });
+function current(number: string) {
+  const row = readRegistration(root);
+  assert.ok(row);
+  assert.equal(row.path, installPath(root, number));
+  assert.equal(fileHash(row.path), row.package.files[client]);
+  return row;
+}
+async function offline(number: string, shell: Shell) {
+  const { path } = current(number);
+  const read = (arg: string) => runChild({ exe: path, shell, cwd, args: [arg] });
+  assert.equal((await read("--version")).trimEnd(), "Narrative Maestro " + number + " v2");
+  const result = await read("doctor");
+  assert.ok(result.includes(path) && result.includes("作品授权未核实"));
+  console.log("原生进程", shell, path, "离线诊断通过");
+}
+async function rejected(dir: string) {
+  const original = readFileSync(join(root, receipt));
+  const attempt = async () => {
+    await program(dir, ["1", root, "YES"], 1);
+    assert.deepEqual(readFileSync(join(root, receipt)), original);
+    await offline(first, "direct");
+  };
+  const file = join(dir, "manifest.json");
+  const data = readFileSync(file, "utf8");
+  const wrong = data.replace('"' + process.platform + '"', win ? '"linux"' : '"win32"');
+  assert.notEqual(data, wrong);
+  writeFileSync(file, wrong);
+  await attempt();
+  writeFileSync(file, data);
+  const app = join(dir, client);
+  const backup = app + ".test";
+  renameSync(app, backup);
+  writeFileSync(app, "bad");
+  await attempt();
+  unlinkSync(app);
+  renameSync(backup, app);
+  const elsewhere = join(temp, "其他目录");
+  mkdirSync(elsewhere);
+  const link = dirname(installPath(root, second));
+  symlinkSync(elsewhere, link, win ? "junction" : "dir");
+  await attempt();
+  assert.ok(!existsSync(join(elsewhere, client)));
+  unlinkSync(link);
+  console.log("错平台、损坏包与链接替换均被拒绝，原安装可运行");
+}
+
+async function check(): Promise<void> {
+  console.log("原生系统", version(), release(), machine(), process.platform, process.arch);
+  mkdirSync(home);
+  mkdirSync(cwd);
+  // 当前目录和 PATH 的同名文件都无法代替登记入口，工作区内也没有 Node 或 pnpm。
+  const fake = join(cwd, client);
+  if (win) copyFileSync(join(system, "where.exe"), fake);
+  else {
+    writeFileSync(fake, "#!/bin/sh\necho wrong > seen\nexit 91\n");
+    chmodSync(fake, 0o700);
+  }
+  writeFileSync(join(cwd, receipt), "{}");
+  const a = build(first),
+    b = build(second);
+  const server = await loopback();
+  try {
+    await program(a, ["1", root, "1", "", "NO"]);
+    assert.ok(!existsSync(root));
+    const installed = await program(a, ["1", root, "1", "", "YES"]);
+    assert.ok(installed.includes("连接另一台电脑"));
+    const row = current(first);
+    assert.equal(row.entry.target, null);
+    writeFileSync(config, "我的设置");
+    for (const shell of shells) {
+      await offline(first, shell);
+      await runChild({ cwd, exe: row.path, shell, args: ["connect"], status: 1 });
+    }
+    for (const args of [
+      ["--api", "http://127.0.0.1:" + String(server.port)],
+      ["connect", "--config", "foreign"],
+      ["doctor", "--jsonl"]
+    ]) {
+      await runChild({ cwd, exe: row.path, args, status: 2 });
+    }
+    await program(a, ["2", root, "1", String(server.port), "YES"]);
+    const configured = current(first);
+    assert.ok(configured.entry.entry_id !== row.entry.entry_id);
+    await program(a, ["1", root, "YES"]);
+    assert.deepEqual(current(first).entry, configured.entry);
+    await rejected(b);
+    assert.equal(server.count(), 0);
+    for (const shell of shells) await server.pair(configured, cwd, shell);
+    if (!win) await server.pair(configured, cwd, "direct", false);
+    await program(b, ["1", root, "YES"]);
+    assert.ok(!existsSync(row.path));
+    const upgraded = current(second);
+    assert.deepEqual(upgraded.entry, configured.entry);
+    await program(a, ["1", root, "YES"], 1);
+    for (const shell of shells) {
+      await offline(second, shell);
+      await server.pair(upgraded, cwd, shell);
+    }
+    const calls = server.count();
+    const switched = await runChild({
+      cwd,
+      exe: upgraded.path,
+      args: ["connect", "--jsonl"],
+      input: '{"op":"status"}\n',
+      status: 1,
+      afterFirstLine: async () => {
+        assert.equal(server.count(), calls + 1);
+        await program(b, ["2", root, "2", String(server.port), "YES"]);
+        assert.notEqual(current(second).entry.entry_id, upgraded.entry.entry_id);
+      }
+    });
+    assert.equal(server.count(), calls + 1);
+    assert.ok(switched.endsWith('{"error_code":"cli.grant_invalid"}\n'));
+    console.log("更换入口后旧前台未发出下一次请求，进程已退出");
+    await server.changeBeforeResponse(current(second), cwd, async () => {
+      await program(b, ["2", root, "1", String(server.port), "YES"]);
+    });
+    const changed = join(dirname(upgraded.path), notice);
+    appendFileSync(changed, "\n个人注释");
+    await program(b, ["3", root, "YES"]);
+    assert.ok(!existsSync(upgraded.path) && !existsSync(join(root, receipt)));
+    assert.equal(readFileSync(config, "utf8"), "我的设置");
+    assert.ok(readFileSync(changed, "utf8").endsWith("个人注释"));
+    assert.ok(!existsSync(join(cwd, "seen")));
+    console.log("取消、未配置、重复安装、升级、拒绝降级与卸载通过。用户文件和改写内容保留。");
+  } finally {
+    await server.close();
+  }
+}
+
+try {
+  await check();
+} finally {
+  rmSync(temp, { recursive: true, force: true, maxRetries: 3 });
+  assert.ok(!existsSync(temp));
+  console.log("专属临时用户、测试包与回环服务已清理");
+}

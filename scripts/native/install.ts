@@ -1,0 +1,207 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：预览后独占更新登记，新目录通过自检才切换，清理时按清单保留用户改动。
+ */
+
+import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import {
+  closeSync,
+  fstatSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  renameSync,
+  rmdirSync,
+  unlinkSync,
+  writeFileSync
+} from "node:fs";
+import { dirname, join } from "node:path";
+import {
+  client,
+  digest,
+  compareVersion,
+  encode,
+  files,
+  installPath,
+  receipt,
+  type Entry,
+  type Manifest,
+  type Registration
+} from "./package.ts";
+import {
+  checkedBytes,
+  directory,
+  fileHash,
+  inspect,
+  localPath,
+  readRegistration,
+  sameFile,
+  verifyFiles
+} from "./files.ts";
+
+interface Plan {
+  root: string;
+  prior: Registration | undefined;
+  next: Registration | undefined;
+}
+
+export function plan(
+  root: string,
+  release: Manifest,
+  prior: Registration | undefined,
+  entry: Entry | undefined
+): Plan {
+  localPath(root);
+  directory(dirname(root));
+  if (inspect(root)) directory(root);
+  if (!entry && !prior) throw new Error("没有可移除的登记");
+  if (prior && entry) {
+    if (compareVersion(release.version, prior.package.version) < 0) throw new Error("不能回退版本");
+    if (
+      release.version === prior.package.version &&
+      JSON.stringify(prior.package) !== JSON.stringify(release)
+    )
+      throw new Error("同版清单冲突");
+  }
+  const next = entry ? { path: installPath(root, release.version), package: release, entry } : undefined;
+  return { root, prior, next };
+}
+
+function unchanged({ root, prior }: Plan): boolean {
+  directory(root);
+  const row = readRegistration(root);
+  return row && prior ? encode(row) === encode(prior) : row === prior;
+}
+
+function leave(): void {
+  console.error("已保留有改动或正在使用的文件，请在本机核对。");
+}
+
+function removeVersion(row: Registration, names: readonly string[] = files): void {
+  const dir = dirname(row.path);
+  if (!inspect(dir)) return;
+  for (const name of names) {
+    const path = join(dir, name);
+    try {
+      directory(dir);
+      const before = inspect(path);
+      if (!before) continue;
+      if (row.package.files[name] !== fileHash(path) || !sameFile(before, inspect(path))) leave();
+      else unlinkSync(path);
+    } catch {
+      leave();
+    }
+  }
+  try {
+    directory(dir);
+    rmdirSync(dir); // 只移除空目录，用户文件留在原地。
+  } catch {
+    leave();
+  }
+}
+
+function selfCheck(row: Registration): void {
+  verifyFiles(dirname(row.path), row.package);
+  const actual = execFileSync(row.path, ["--version"], {
+    cwd: dirname(row.path),
+    timeout: 15000,
+    maxBuffer: 4096,
+    encoding: "utf8",
+    windowsHide: true,
+    stdio: ["ignore", "pipe", "pipe"],
+    env: {
+      NODE_ENV: "production",
+      ...(process.platform === "win32" ? { SystemRoot: process.env["SystemRoot"] } : {})
+    }
+  });
+  if (actual.trimEnd() !== "Narrative Maestro " + row.package.version + " v2")
+    throw new Error("新版本自检失败");
+}
+
+// 独占创建成功后写入仍可能因配额失败。只撤销原文件、且内容仍是本次写入的前缀。
+function stageFile(path: string, bytes: Buffer, mode: number): void {
+  const fd = openSync(path, "wx", mode);
+  const initial = fstatSync(fd);
+  try {
+    try {
+      writeFileSync(fd, bytes);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  } catch (cause) {
+    try {
+      const actual = checkedBytes(path, bytes.length);
+      if (sameFile(initial, inspect(path)) && actual.equals(bytes.subarray(0, actual.length)))
+        unlinkSync(path);
+      else leave();
+    } catch {
+      leave();
+    }
+    throw cause;
+  }
+}
+
+function replaceRegistration(job: Plan, next: Registration): void {
+  const temp = join(job.root, ".maestro-" + randomUUID());
+  const file = openSync(temp, "wx", 0o600);
+  const initial = fstatSync(file);
+  try {
+    try {
+      writeFileSync(file, encode(next));
+      fsyncSync(file);
+    } finally {
+      closeSync(file);
+    }
+    if (!sameFile(initial, inspect(temp)) || !unchanged(job)) throw new Error("预览后的登记已变化");
+    renameSync(temp, join(job.root, receipt));
+  } catch (cause) {
+    if (sameFile(initial, inspect(temp))) unlinkSync(temp);
+    throw cause;
+  }
+}
+
+function install(job: Plan, next: Registration, source: string): void {
+  const dir = dirname(next.path);
+  const staged: string[] = [];
+  const fresh = job.prior?.path !== next.path;
+  if (fresh) mkdirSync(dir, { mode: 0o700 });
+  try {
+    if (fresh) {
+      for (const name of files) {
+        const bytes = checkedBytes(join(source, name), 512 * 1024 * 1024);
+        if (digest(bytes) !== next.package.files[name]) throw new Error("安装包在预览后发生变化");
+        directory(dir);
+        stageFile(join(dir, name), bytes, name === client ? 0o700 : 0o600);
+        staged.push(name);
+      }
+    }
+    selfCheck(next);
+    verifyFiles(dir, next.package);
+    replaceRegistration(job, next);
+  } catch (cause) {
+    if (fresh) removeVersion(next, staged);
+    throw new Error("新版本未启用", { cause });
+  }
+}
+
+export function apply(job: Plan, source: string): void {
+  const { root, prior, next } = job;
+  directory(dirname(root));
+  if (!inspect(root) && !prior) mkdirSync(root, { mode: 0o700 });
+  directory(root);
+  const lock = join(root, ".maestro-install");
+  const fd = openSync(lock, "wx", 0o600);
+  const info = fstatSync(fd);
+  closeSync(fd);
+  try {
+    if (!unchanged(job)) throw new Error("登记已变化");
+    if (next) install(job, next, source);
+    else if (prior) unlinkSync(join(root, receipt));
+    if (prior && prior.path !== next?.path) removeVersion(prior);
+  } finally {
+    if (sameFile(info, inspect(lock))) unlinkSync(lock);
+  }
+}

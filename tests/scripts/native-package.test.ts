@@ -1,0 +1,180 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：用隔离文件验证清单、路径、预览冲突、故障保留旧登记及用户改写。
+ */
+
+import { afterEach, expect, it, vi } from "vitest";
+import type * as Files from "node:fs";
+import { join, dirname } from "node:path";
+import { tmpdir } from "node:os";
+import {
+  existsSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync
+} from "node:fs";
+import { createUuidV7 } from "@narrative-maestro/shared";
+import {
+  client,
+  notice,
+  digest,
+  encode,
+  manifest,
+  installPath,
+  receipt,
+  compareVersion,
+  type Registration
+} from "../../scripts/native/package.ts";
+import { checkedBytes, directory, localPath, readRegistration } from "../../scripts/native/files.ts";
+import { apply, plan } from "../../scripts/native/install.ts";
+
+const write = vi.hoisted(() => ({ fail: false, changed: false }));
+vi.mock("node:fs", async (load) => {
+  const fs = await load<typeof Files>();
+  return {
+    ...fs,
+    writeFileSync(...args: Parameters<typeof fs.writeFileSync>) {
+      const [file, data] = args;
+      if (write.fail && typeof file === "number" && Buffer.isBuffer(data)) {
+        fs.writeFileSync(file, write.changed ? "作者" : data.subarray(0, 3));
+        throw new Error("磁盘配额不足");
+      }
+      fs.writeFileSync(...args);
+    }
+  };
+});
+
+const areas: string[] = [];
+afterEach(() => {
+  write.fail = false;
+  for (const path of areas.splice(0)) rmSync(path, { recursive: true, force: true });
+});
+
+it.each([false, true])("撤销本次部分写入，同时保留已改写内容 %s", (changed) => {
+  const { root, source, old, next } = area();
+  writeFileSync(join(source, client), "已有程序");
+  writeFileSync(join(source, notice), "许可");
+  const path = installPath(root, next.version);
+  write.fail = true;
+  write.changed = changed;
+  expect(() => {
+    apply(plan(root, next, old, old.entry), source);
+  }).toThrow("新版本未启用");
+  expect(readRegistration(root)).toEqual(old);
+  expect(existsSync(join(root, ".maestro-install"))).toBe(false);
+  if (changed) expect(readFileSync(path, "utf8")).toBe("作者");
+  else expect(existsSync(dirname(path))).toBe(false);
+});
+function area() {
+  const base = mkdtempSync(join(tmpdir(), "nm-check-pkg-"));
+  areas.push(base);
+  const root = join(base, "用户 甲");
+  const source = join(base, "包");
+  const path = installPath(root, "1.0.0");
+  mkdirSync(dirname(path), { recursive: true });
+  mkdirSync(source);
+  const content = "已有程序";
+  const old: Registration = {
+    path,
+    entry: { entry_id: createUuidV7(), assistant: "antigravity", target: { kind: "local", port: 3002 } },
+    package: manifest.parse({
+      version: "1.0.0",
+      platform: process.platform,
+      arch: process.arch,
+      protocol: 2,
+      files: { [client]: digest(content), [notice]: digest("许可") }
+    })
+  };
+  const record = join(root, receipt);
+  writeFileSync(record, encode(old));
+  writeFileSync(path, content);
+  writeFileSync(join(dirname(path), notice), "许可");
+  const next = { ...old.package, version: "1.1.0" };
+  return { base, root, source, old, next, record };
+}
+
+it("清单严格限定平台、版本数字、架构、协议和固定文件", () => {
+  const { next } = area();
+  for (const extra of [
+    { arch: "arm64" },
+    { platform: process.platform === "linux" ? "win32" : "linux" },
+    { protocol: 1 },
+    { version: "01.0.1" },
+    { version: "1.1.0/../../x" },
+    { files: { ...next.files, "../用户": digest("改写") } },
+    { files: { ...next.files, [client]: "0" } },
+    { url: "https://example.invalid/" }
+  ])
+    expect(manifest.safeParse({ ...next, ...extra }).success).toBe(false);
+  expect(compareVersion("1.10.0", "1.9.8")).toBeGreaterThan(0);
+});
+
+it("不接受相对路径、软硬链接、超大或自定义目标的登记", () => {
+  const { base, root, record, old } = area();
+  for (const path of ["relative", root + "/../elsewhere", root + "\nsecond"])
+    expect(() => localPath(path)).toThrow();
+  const link = join(base, "link");
+  symlinkSync(root, link, process.platform === "win32" ? "junction" : "dir");
+  expect(() => {
+    directory(link);
+  }).toThrow();
+  const backup = join(base, "user");
+  linkSync(record, backup);
+  expect(() => readRegistration(root)).toThrow();
+  expect(() => checkedBytes(old.path, 2)).toThrow();
+  const another = area();
+  writeFileSync(another.record, encode({ ...another.old, path: old.path }));
+  expect(() => readRegistration(another.root)).toThrow();
+  writeFileSync(another.record, encode(another.old).replace("3002", "3003"));
+  expect(() => readRegistration(another.root)).toThrow();
+});
+
+it("预览被另一进程更新，旧操作不会覆盖当前登记", () => {
+  const { root, source, old, next, record } = area();
+  const candidate = plan(root, next, old, old.entry);
+  const replacement = { ...old, entry: { ...old.entry, entry_id: createUuidV7() } };
+  writeFileSync(record, encode(replacement));
+  expect(() => {
+    apply(candidate, source);
+  }).toThrow("登记已变化");
+  expect(readRegistration(root)).toEqual(replacement);
+  expect(existsSync(dirname(installPath(root, next.version)))).toBe(false);
+});
+
+it("包内文件变化和新程序自检失败都保留原登记并撤回新目录", () => {
+  const { root, source, old, next } = area();
+  const target = dirname(installPath(root, next.version));
+  const verify = () => {
+    expect(() => {
+      apply(plan(root, next, old, old.entry), source);
+    }).toThrow("新版本未启用");
+    expect(existsSync(target)).toBe(false);
+    expect(readRegistration(root)).toEqual(old);
+    expect(readFileSync(old.path, "utf8")).toBe("已有程序");
+  };
+  writeFileSync(join(source, client), "已替换");
+  verify();
+  writeFileSync(join(source, client), "已有程序");
+  writeFileSync(join(source, notice), "许可");
+  verify();
+});
+
+it("重复安装遇同版清单冲突、旧版降级和已有独占文件时保留现场", () => {
+  const { root, source, old, next } = area();
+  expect(() => plan(root, { ...next, version: "0.9.0" }, old, old.entry)).toThrow("回退");
+  expect(() =>
+    plan(root, { ...old.package, files: { ...old.package.files, [notice]: digest("其他") } }, old, old.entry)
+  ).toThrow("冲突");
+  const lock = join(root, ".maestro-install");
+  writeFileSync(lock, "既有");
+  expect(() => {
+    apply(plan(root, next, old, old.entry), source);
+  }).toThrow();
+  expect(readFileSync(lock, "utf8")).toBe("既有");
+  expect(readRegistration(root)).toEqual(old);
+});

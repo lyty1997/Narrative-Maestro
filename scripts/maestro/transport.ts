@@ -193,6 +193,19 @@ interface Write {
   body: string;
   success: 200 | 201;
 }
+
+interface Frame {
+  port: number;
+  signal: AbortSignal;
+  body: string;
+  success: 200 | 201;
+  limit: number;
+}
+
+export function sendFrame<T>(frame: Frame, schema: z.ZodType<T>): Promise<T | FailureResult> {
+  if (Buffer.byteLength(frame.body) > 4 * 1024 * 1024) throw new Error("单帧超过上限");
+  return requestBody(frame, "session", schema);
+}
 async function exchange<T>(
   connection: CliConnection,
   path: Path,
@@ -203,14 +216,17 @@ async function exchange<T>(
   return "error_code" in result ? result : result.data;
 }
 async function requestBody<T>(
-  connection: CliConnection,
-  path: Path,
+  connection: CliConnection | Frame,
+  path: Path | "session",
   schema: z.ZodType<T>,
   write?: Write
 ): Promise<T | FailureResult> {
-  const { port, secret, signal } = connection;
-  const success = write?.success ?? 200;
-  const timeout = AbortSignal.timeout(15000);
+  const { port, signal } = connection;
+  const frame = "body" in connection ? connection : undefined;
+  if (!!frame !== (path === "session")) throw new Error("客户端协议不匹配");
+  const body = frame?.body ?? write?.body;
+  const success = frame?.success ?? write?.success ?? 200;
+  const timeout = AbortSignal.timeout(frame ? 60000 : 15000);
   // 每条命令只打开一次指定的 IPv4 直连。禁用全局代理连接池，不跟随 Location。
   const result = await new Promise<T | FailureResult>((resolve, reject) => {
     const req = request(
@@ -218,17 +234,17 @@ async function requestBody<T>(
         host: "127.0.0.1",
         port,
         agent: false,
-        method: write ? "POST" : "GET",
+        method: body !== undefined ? "POST" : "GET",
         path: "/api/cli/v1/" + path,
         signal: AbortSignal.any([signal, timeout]),
         headers: {
           Host: `127.0.0.1:${port}`,
           Accept: "application/json",
-          ...(write
+          ...(body !== undefined
             ? {
                 "Content-Type": "application/json",
-                "Content-Length": Buffer.byteLength(write.body),
-                "Idempotency-Key": write.key
+                "Content-Length": Buffer.byteLength(body),
+                ...(write ? { "Idempotency-Key": write.key } : { "X-Maestro-Version": "2" })
               }
             : {})
         }
@@ -247,14 +263,16 @@ async function requestBody<T>(
           return;
         }
         const limit =
-          path.startsWith("director/history?") && res.statusCode === 200
-            ? 8 * 1024 * 1024
-            : path === "status" && res.statusCode === 200
-              ? 65536
-              : ((path === "context" || path.startsWith("projects?")) && res.statusCode === 200) ||
-                  res.statusCode === 422
-                ? 4 * 1024 * 1024
-                : 32768;
+          frame && res.statusCode === success
+            ? frame.limit
+            : path.startsWith("director/history?") && res.statusCode === 200
+              ? 8 * 1024 * 1024
+              : path === "status" && res.statusCode === 200
+                ? 65536
+                : ((path === "context" || path.startsWith("projects?")) && res.statusCode === 200) ||
+                    res.statusCode === 422
+                  ? 4 * 1024 * 1024
+                  : 32768;
         res.on("data", (chunk: Buffer) => {
           size += chunk.length;
           if (size > limit) {
@@ -287,8 +305,9 @@ async function requestBody<T>(
       socket.destroy();
       reject(new Error("本机接口不允许切换协议"));
     });
-    req.setHeader("Authorization", `Maestro ${secret.toString("base64url")}`);
-    req.end(write?.body);
+    if ("secret" in connection)
+      req.setHeader("Authorization", `Maestro ${connection.secret.toString("base64url")}`);
+    req.end(body);
   });
   return result;
 }

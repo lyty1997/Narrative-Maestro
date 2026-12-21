@@ -1,0 +1,69 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：严格核对原生客户端的清单、已登记绝对路径与单一助手目标。
+ */
+
+import { createHash } from "node:crypto";
+import { join } from "node:path";
+import { z } from "zod";
+import { CliAssistantSchema } from "@narrative-maestro/shared";
+
+export const client = process.platform === "win32" ? "narrative-maestro.exe" : "narrative-maestro";
+export const setup = process.platform === "win32" ? "maestro-setup.exe" : "maestro-setup";
+export const receipt = "narrative-maestro.json";
+export const notice = "NOTICE.txt";
+export const files = [client, notice] as const;
+export const digest = (data: string | Buffer): string => createHash("sha256").update(data).digest("hex");
+const sha = z.string().regex(/^[a-f0-9]{64}$/u);
+export const versionNumber = z.string().regex(/^(?:0|[1-9]\d{0,5})(?:\.(?:0|[1-9]\d{0,5})){2}$/u);
+export const manifest = z
+  .strictObject({
+    version: versionNumber,
+    platform: z.enum(["win32", "linux"]),
+    arch: z.literal("x64"),
+    protocol: z.literal(2),
+    files: z.strictObject({ [client]: sha, [notice]: sha })
+  })
+  .refine((row) => row.platform === process.platform && row.arch === process.arch);
+export type Manifest = z.infer<typeof manifest>;
+export const assistant = CliAssistantSchema;
+export const target = z.strictObject({ kind: z.literal("local"), port: z.int().min(1).max(65535) });
+const entry = z.strictObject({
+  entry_id: z.uuidv7(),
+  assistant,
+  target: target.nullable()
+});
+export type Entry = z.infer<typeof entry>;
+
+const registration = z.strictObject({
+  path: z.string(),
+  package: manifest,
+  entry
+});
+export type Registration = z.infer<typeof registration>;
+export const installPath = (root: string, version: string): string =>
+  join(root, "v" + versionNumber.parse(version), client);
+
+export function encode(row: Registration): string {
+  const data = registration.parse(row);
+  return JSON.stringify({ ...data, sha256: digest(JSON.stringify(data)) }, null, 2) + "\n";
+}
+
+// 校验值用于发现手工改写。可信来源必须在运行安装程序之前由作者独立核对。
+export function decode(text: string, root: string): Registration {
+  const { path, package: release, entry } = registration.extend({ sha256: sha }).parse(JSON.parse(text));
+  const data = { path, package: release, entry };
+  if (text !== encode(data) || data.path !== installPath(root, data.package.version))
+    throw new Error("登记内容已更改");
+  return data;
+}
+
+export function compareVersion(a: string, b: string): number {
+  const parts = versionNumber.parse(b).split(".");
+  for (const [index, part] of versionNumber.parse(a).split(".").entries()) {
+    const diff = Number(part) - Number(parts[index]);
+    if (diff) return diff;
+  }
+  return 0;
+}

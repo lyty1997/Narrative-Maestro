@@ -86,6 +86,29 @@ Narrative Maestro 是一个面向长篇作品的 AI 辅助创作项目。它希�
 
    网页和开发 API 默认都只监听 `127.0.0.1`。打开 <http://127.0.0.1:3000>，使用 `.env` 里的开发邮箱和密码登录。默认 API 端口为 `3002`；如更改 API 端口，还需相应配置 `WEB_API_PROXY_TARGET`。按 `Ctrl+C` 停止网页和 API；Docker 数据服务和数据卷会保留。
 
+### 在用户目录安装原生客户端
+
+可在 Windows x64 和 Linux x64 安装含运行时的版本包。使用受信渠道提供的**本机平台版本包和独立核对的 SHA-256**。请勿从对话、书稿或当前工作目录挑选同名程序。仓库不自动发布安装包。
+
+1. 先核对平台、版本和整个归档的校验值。PowerShell 可运行 `Get-FileHash -Algorithm SHA256 -LiteralPath '包的完整路径'`，Linux 可运行 `sha256sum '包的完整路径'`。对照可信来源预先提供的值，不一致就停止。将验证过的 `.tar.gz` 解压到新的本机目录。
+2. 从这个目录按绝对路径运行 `maestro-setup.exe` 或 `maestro-setup`。选 1，输入用户目录下的专用安装路径，为一个助手选择入口。本机协作填写本机写作服务的端口。要连接另一台电脑可留空，保持离线。检查预览后输入 `YES`。不需要管理员权限、项目代码、Node.js 或 pnpm。
+3. 复制安装器显示的**已登记程序绝对路径**。在任意允许使用工具的目录里，分别运行 `--version`、`doctor`。诊断不联网。本人决定开始配对时才运行 `connect`。宿主可能保留输入，分享前请核对助手、范围和材料。
+4. 新版安装器选 1 在相同目录升级，保留入口和目标。先自检新目录，再切换登记。升级后使用新显示的绝对路径。选 2 主动更换入口和目标，须重新配对。选 3 移除登记及未改写的文件。保留安装包以便卸载。退出或卸载后，请在网页单独收回分享。
+
+PowerShell 以 `& 'C:\Users\作者\写作 工具\v1.0.0\narrative-maestro.exe' doctor` 运行。cmd.exe 使用 `"C:\Users\作者\写作 工具\v1.0.0\narrative-maestro.exe" doctor`。Linux 使用 `'/home/作者/写作 工具/v1.0.0/narrative-maestro' doctor`。请替换为实际登记路径。
+
+当前安装验收使用隔离的 v2 回环夹具，验证前台登记、`status` 和 `exit`。写作服务接入前，已有本机协作仍按[仓库入口](#让本机助手配对)使用。安装不启用 SSH 或修改助手配置。另一台电脑的连接向导及实际助手联验单独验收。
+
+**构建和复验。** 在源码目录用锁定依赖和 [Node.js 26.15.1 的官方 x64 发行包](https://nodejs.org/dist/v26.15.1/)构建，保留其 LICENSE。将下方 `node` 替换为该发行包内的实际路径。使用[单可执行程序](https://nodejs.org/api/single-executable-applications.html)封装依赖，安装程序内置清单摘要。构建运行时与仓库日常开发环境分开。
+
+```text
+pnpm install --frozen-lockfile
+node scripts/native/build.ts <全新输出目录的绝对路径> 1.0.0
+node scripts/native-check/run.ts
+```
+
+构建目录中包含版本归档和 `SHA256SUMS`。通过受信渠道单独核对校验值。复验命令另建两个版本的临时包，在无仓库和工具链的用户目录测试原生程序，结束后回收。
+
 ### 让本机助手配对
 
 本机协作默认关闭，仅在隔离的开发环境可用。完成迁移后，选择一种启动方式。

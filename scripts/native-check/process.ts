@@ -1,0 +1,131 @@
+/**
+ * 作者：lyty1997（Vincent-lu）
+ * GitHub：https://github.com/lyty1997
+ * 文件摘要：从无工程、无工具链的临时用户环境启动登记的程序，限定子进程时长与输出。
+ */
+
+import { spawn } from "node:child_process";
+import { join } from "node:path";
+
+export const win = process.platform === "win32";
+const systemRoot = process.env["SystemRoot"];
+if (win && !systemRoot) throw new Error("缺少 Windows 系统目录");
+export const system = join(systemRoot ?? "", "System32");
+
+export function clean(home: string): NodeJS.ProcessEnv {
+  return {
+    NODE_ENV: "test",
+    PATH: home,
+    HOME: home,
+    USERPROFILE: home,
+    ...(win ? { SystemRoot: systemRoot, TEMP: home, TMP: home, LOCALAPPDATA: home, APPDATA: home } : {})
+  };
+}
+
+export type Shell = "direct" | "PowerShell" | "cmd.exe";
+export interface Run {
+  cwd: string;
+  exe: string;
+  args?: string[];
+  input?: string;
+  shell?: Shell;
+  status?: number;
+  env?: NodeJS.ProcessEnv;
+  afterFirstLine?: () => Promise<void>;
+}
+function command(run: Run): { file: string; args: string[]; input: string } {
+  const { exe: file, args = [], input = "" } = run;
+  if (!run.shell || run.shell === "direct") return { file, args, input };
+  if (!win || /[%"!\r\n]/u.test(file) || args.some((a) => !["--version", "doctor", "connect"].includes(a)))
+    throw new Error("无效原生验收命令");
+  if (run.shell === "cmd.exe")
+    return {
+      file: join(system, "cmd.exe"),
+      args: ["/d", "/v:off", "/s", "/c", '""' + file + '" ' + args.join(" ") + '"'],
+      input
+    };
+  const ps =
+    "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $OutputEncoding=[Console]::OutputEncoding; ";
+  return {
+    file: join(system, "WindowsPowerShell", "v1.0", "powershell.exe"),
+    args: [
+      "-NoLogo",
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      ps +
+        (input ? "@('status','status','exit') | " : "") +
+        "& '" +
+        file.replaceAll("'", "''") +
+        "' " +
+        args.join(" ") +
+        "; exit $LASTEXITCODE"
+    ],
+    input: ""
+  };
+}
+
+export async function runChild(run: Run): Promise<string> {
+  const { file, args, input } = command(run);
+  const child = spawn(file, args, {
+    cwd: run.cwd,
+    env: run.env ?? clean(run.cwd),
+    windowsHide: true,
+    windowsVerbatimArguments: run.shell === "cmd.exe",
+    stdio: ["pipe", "pipe", "pipe"],
+    timeout: 45000,
+    killSignal: "SIGKILL"
+  });
+  const output: Buffer[] = [];
+  let size = 0;
+  const state = { failed: false };
+  child.stdout.on("data", (chunk: Buffer) => {
+    size += chunk.length;
+    if (size > 8 * 1024 * 1024) {
+      state.failed = true;
+      child.kill("SIGKILL");
+    } else output.push(chunk);
+  });
+  child.stderr.resume();
+  child.stdin.on("error", () => {
+    state.failed = true;
+  });
+  const status = new Promise<number | null>((resolve) => {
+    child.once("error", () => {
+      state.failed = true;
+    });
+    child.once("close", resolve);
+  });
+  const ready = run.afterFirstLine;
+  if (ready) {
+    // 收到公开配对结果后再让另一个进程改变入口。等待旧进程退出时保留发生顺序。
+    const first = await Promise.race([
+      new Promise<boolean>((resolve) => {
+        child.stdout.on("data", (chunk: Buffer) => {
+          if (chunk.includes(10)) resolve(true);
+        });
+      }),
+      status.then(() => false)
+    ]);
+    if (!first) throw new Error("配对前进程已退出");
+    try {
+      await ready();
+    } catch (cause) {
+      child.kill("SIGKILL");
+      await status;
+      throw cause;
+    }
+  }
+  child.stdin.end(input);
+  const actual = await status;
+  if (state.failed || actual !== (run.status ?? 0))
+    throw new Error(
+      "原生进程异常 " +
+        (run.shell ?? "direct") +
+        " " +
+        (run.args?.[0] ?? "安装程序") +
+        " 退出码 " +
+        String(actual)
+    );
+  return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(output));
+}
