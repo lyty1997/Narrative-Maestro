@@ -65,13 +65,11 @@ export class VaultUnavailable extends Error {}
 function systemAdapter(): { file: string; cwd: string; args: string[]; env: NodeJS.ProcessEnv } {
   const env = process.env;
   if (process.platform === "win32" && env["SystemRoot"]?.toLowerCase() === "c:\\windows") {
-    const cwd = "C:\\Windows\\System32";
-    return {
-      file: cwd + "\\WindowsPowerShell\\v1.0\\powershell.exe",
-      cwd,
-      args: ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", windowsVault],
-      env: vaultEnvironment(env)
-    };
+    try {
+      return { file: windowsVault(), cwd: "C:\\Windows\\System32", args: [], env: vaultEnvironment() };
+    } catch {
+      throw new VaultUnavailable(vaultStage(21));
+    }
   }
   const address = env["DBUS_SESSION_BUS_ADDRESS"];
   if (process.platform !== "linux" || !address || !/^unix:(path|abstract)=[^;\r\n]+$/u.test(address))
@@ -97,7 +95,7 @@ function exchange(action: "get" | "put" | "drop", slot: string, secret?: Buffer)
       stdio: ["pipe", "pipe", "ignore"],
       shell: false,
       windowsHide: true,
-      timeout: process.platform === "win32" ? 40000 : 15000,
+      timeout: 15000,
       killSignal: "SIGKILL",
       maxBuffer: 256
     });

@@ -10,8 +10,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
-import { clean, win, system } from "./process.ts";
-import { loadVault, vaultEnvironment } from "../native/windows-vault.ts";
+import { clean, win } from "./process.ts";
 
 function ownProcess(child: ChildProcess) {
   let closed = false;
@@ -116,43 +115,4 @@ export function privateVault(cwd: string) {
     throw new Error("未能核对独立密钥环进程");
   }
   return { start, close };
-}
-
-// 在同一运行器只加载固定系统接口，隔离环境块的影响。没有输入，不读写任何凭据。
-export function checkWindowsHost(cwd: string): void {
-  if (!win || !testVaultAvailable()) return;
-  const current = vaultEnvironment(clean(cwd));
-  const { NODE_ENV, SystemRoot, WINDIR, PATH, TEMP, TMP, USERPROFILE } = current;
-  const prior = { NODE_ENV, SystemRoot, WINDIR, PATH, TEMP, TMP, USERPROFILE };
-  for (const [label, env] of [
-    ["原环境", prior],
-    ["系统目录", current]
-  ] as const) {
-    const start = Date.now();
-    const result = spawnSync(
-      join(system, "WindowsPowerShell", "v1.0", "powershell.exe"),
-      ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", loadVault + '[Console]::Write("ok")'],
-      {
-        env,
-        cwd: system,
-        windowsHide: true,
-        shell: false,
-        stdio: ["ignore", "pipe", "ignore"],
-        maxBuffer: 256,
-        timeout: 40000,
-        killSignal: "SIGKILL"
-      }
-    );
-    const problem: NodeJS.ErrnoException | undefined = result.error;
-    const ok = !problem && result.status === 0 && result.stdout.toString() === "ok";
-    console.log(
-      "Windows 存储接口",
-      label,
-      ok ? "加载成功" : problem?.code === "ETIMEDOUT" ? "加载超时" : "加载失败",
-      "状态",
-      result.status,
-      "毫秒",
-      Date.now() - start
-    );
-  }
 }

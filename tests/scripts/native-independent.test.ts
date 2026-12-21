@@ -13,13 +13,14 @@ import { createUuidV7 as uuid } from "@narrative-maestro/shared";
 import { invocation, InvalidInput, parseAction } from "../../scripts/native/invocation.ts";
 import { Delegation, clearRetired, LostSession } from "../../scripts/native/delegation.ts";
 import { reserve, refused, confirm } from "../../scripts/native/journal.ts";
-import { vaultEnvironment, vaultStage, loadVault, windowsVault } from "../../scripts/native/windows-vault.ts";
+import { vaultEnvironment, vaultStage, verifiedStore } from "../../scripts/native/windows-vault.ts";
 import { VaultUnavailable, type Vault } from "../../scripts/native/vault.ts";
 import { EntryChanged } from "../../scripts/native/files.ts";
 import { targets } from "../../scripts/native/targets.ts";
 import { knownHost } from "../../scripts/native/ssh.ts";
 import {
   client,
+  windowsStore,
   notice,
   digest,
   receipt,
@@ -310,30 +311,29 @@ it("同一提交的默认主助手和显式同名主助手共用原回执，异�
   expect(request({ text: item.text + " " })).toEqual({ error_code: "request.idempotency_conflict" });
 });
 
-it("Windows 存储只给固定系统路径和必要的用户目录，启动对照不调用凭据入口", () => {
-  const fixture = {
-    USERPROFILE: "C:\\Users\\临时 作者",
-    LOCALAPPDATA: "C:\\Users\\临时 作者\\AppData\\Local",
-    TEMP: "C:\\Users\\临时 作者\\Temp"
-  };
-  const env = vaultEnvironment({
-    ...fixture,
-    NODE_ENV: "test",
-    PATH: "工作目录",
-    ComSpec: "外部程序",
-    PSModulePath: "个人模块",
-    OTHER: "另一个应用"
+it("Windows 只运行随版本包固定的存储依赖，文件改写或出现额外配置都不能继续", () => {
+  const env = vaultEnvironment();
+  expect(env).toEqual({
+    NODE_ENV: "production",
+    SystemRoot: "C:\\Windows",
+    WINDIR: "C:\\Windows",
+    SystemDrive: "C:",
+    PATH: "C:\\Windows\\System32"
   });
-  expect(env).toMatchObject({
-    ...fixture,
-    PATH: "C:\\Windows\\System32",
-    ComSpec: "C:\\Windows\\System32\\cmd.exe",
-    PSModulePath: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules",
-    ProgramData: "C:\\ProgramData"
-  });
-  expect(env).not.toHaveProperty("OTHER");
-  expect(loadVault.includes("[MaestroVault]::Run()")).toBe(false);
-  expect(windowsVault.startsWith(loadVault)).toBe(true);
+  const dir = mkdtempSync(join(tmpdir(), "nm-vault-"));
+  try {
+    const path = join(dir, windowsStore),
+      expected = digest("固定组件");
+    expect(() => verifiedStore(dir, expected)).toThrow();
+    writeFileSync(path, "其他内容");
+    expect(() => verifiedStore(dir, expected)).toThrow();
+    writeFileSync(path, "固定组件");
+    expect(verifiedStore(dir, expected)).toBe(path);
+    writeFileSync(path + ".config", "其他设置");
+    expect(() => verifiedStore(dir, expected)).toThrow();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
   expect(new Set([21, 22, 23, 24, 25, 26, 27].map(vaultStage)).size).toBe(7);
   expect(vaultStage(290)).toBe("系统存储进程失败");
   expect(vaultStage(null)).toBe("系统存储进程中断");

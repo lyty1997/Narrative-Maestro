@@ -24,7 +24,7 @@ import {
   digest,
   compareVersion,
   encode,
-  files,
+  releaseFiles,
   installPath,
   receipt,
   type Entry,
@@ -80,7 +80,7 @@ function leave(): void {
   console.error("已保留有改动或正在使用的文件，请在本机核对。");
 }
 
-function removeVersion(row: Registration, names: readonly string[] = files): void {
+function removeVersion(row: Registration, names: readonly string[] = releaseFiles(row.package)): void {
   const dir = dirname(row.path);
   if (!inspect(dir)) return;
   for (const name of names) {
@@ -171,7 +171,7 @@ function install(job: Plan, next: Registration, source: string): void {
   if (fresh) mkdirSync(dir, { mode: 0o700 });
   try {
     if (fresh) {
-      for (const name of files) {
+      for (const name of releaseFiles(next.package)) {
         const bytes = checkedBytes(join(source, name), 512 * 1024 * 1024);
         if (digest(bytes) !== next.package.files[name]) throw new Error("安装包在预览后发生变化");
         directory(dir);

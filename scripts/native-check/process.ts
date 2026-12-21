@@ -79,7 +79,7 @@ export async function runChild(run: Run): Promise<string> {
     windowsHide: true,
     windowsVerbatimArguments: run.shell === "cmd.exe",
     stdio: ["pipe", "pipe", "pipe"],
-    timeout: win && run.args?.[0] === "auth" ? 105000 : 45000,
+    timeout: 45000,
     killSignal: "SIGKILL"
   });
   const output: Buffer[] = [];

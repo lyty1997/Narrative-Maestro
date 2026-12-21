@@ -7763,3 +7763,9 @@ Web 生产构建通过。Chrome 145 使用受控接口在 1440px 和 390px 各�
 - [3317ac3 的检查](https://github.com/lyty1997/Narrative-Maestro/actions/runs/50848251676)中 Windows 托管机在首次分次登录报告系统存储不可用。失败前等待约 31.7 秒，原记录未能区分两次 15 秒超时和其他接口错误。其余 5 项通过。
 - 首审按 [Windows PowerShell 模块路径](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_psmodulepath?view=powershell-5.1)补充系统目录，固定加载系统命令。二审核对管道、启动失败、中断、超时与清理失败的日志边界。无输入对照只加载接口，实际登录仍使用系统存储。只展示固定阶段，不输出异常原文或用户数据。
 - Linux 隔离原生包再次通过临时密钥环和独立进程验证。77 项回归通过。Ubuntu 24.04.5 实际 SSH 六个分次进程及服务端结束确认通过，前台断网后客户端 14,630 ms 退出，服务端 24,974 ms 回收，只交稿一次。Windows 两种环境的耗时与系统凭据结果以修复提交对应的 CI 为准。
+
+### 2026-12-22 | #533 Windows 系统存储随包交付
+
+- [13edf1f 的运行记录](https://github.com/lyty1997/Narrative-Maestro/actions/runs/50851156239)显示原环境 346 ms、补齐目录后 227 ms 均失败在系统接口加载阶段，尚未访问凭据。首次登录也命中同一阶段。排除本次启动超时，无法从固定日志确定 Windows PowerShell 内部编译失败的具体原因。
+- 保留 [Windows 凭据管理器](https://learn.microsoft.com/en-us/windows/win32/api/wincred/nf-wincred-credreadw)及原隔离槽位。构建时用 [C# 编译器](https://learn.microsoft.com/en-us/dotnet/csharp/language-reference/compiler-options/)生成固定依赖并写入清单。调用前按主程序或安装程序内置的摘要检查同目录文件。作者电脑无需运行编译器。系统存储单次调用回到 15 秒上限。
+- 首审核对双文件旧清单、升级和卸载。二审覆盖版本包改写、附加配置、同名文件、空输入和管道中断。隔离 Mono 6.8 以 C# 5、x64、警告视为错误构建，非法槽位返回 22、输出为空。原生及传输回归 77 项通过，叠加原工作区变动后复验通过。真实系统凭据、清理和独立 SSH 仍按 Windows CI 核实。

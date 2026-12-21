@@ -20,7 +20,7 @@ import {
   decode,
   digest,
   encode,
-  files,
+  releaseFiles,
   receipt,
   type Manifest,
   type Registration
@@ -106,7 +106,7 @@ export function fileHash(path: string): string {
 }
 
 export function verifyFiles(dir: string, release: Manifest): void {
-  for (const name of files) {
+  for (const name of releaseFiles(release)) {
     if (fileHash(join(dir, name)) !== release.files[name]) throw new Error("文件校验失败");
   }
 }

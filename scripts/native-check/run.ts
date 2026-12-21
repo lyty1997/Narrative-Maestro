@@ -24,7 +24,16 @@ import {
 import { machine, release, tmpdir, version } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileHash, readRegistration } from "../native/files.ts";
-import { client, notice, receipt, setup, installPath, manifest } from "../native/package.ts";
+import {
+  client,
+  notice,
+  receipt,
+  setup,
+  installPath,
+  manifest,
+  windowsStore,
+  releaseFiles
+} from "../native/package.ts";
 import { runChild, system, win, type Shell } from "./process.ts";
 import { independentTrials } from "./independent.ts";
 import { loopback } from "./pair.ts";
@@ -55,6 +64,9 @@ function build(number: string): string {
   execFileSync(tar, ["-xzf", join("..", name)], { cwd: destination, stdio: "inherit" });
   const bundle = manifest.parse(JSON.parse(readFileSync(join(destination, "manifest.json"), "utf8")));
   assert.equal(bundle.version, number);
+  assert.equal(releaseFiles(bundle).includes(windowsStore), win);
+  const prior = { ...bundle, files: { [client]: bundle.files[client], [notice]: bundle.files[notice] } };
+  assert.deepEqual(releaseFiles(manifest.parse(prior)), [client, notice]);
   return destination;
 }
 
@@ -63,6 +75,7 @@ const program = (dir: string, answers: string[], status = 0) =>
 function current(number: string) {
   const row = readRegistration(root);
   assert.ok(row);
+  if (win) assert.equal(fileHash(join(dirname(row.path), windowsStore)), row.package.files[windowsStore]);
   assert.equal(row.path, installPath(realpathSync.native(root), number));
   assert.equal(fileHash(row.path), row.package.files[client]);
   return row;
@@ -112,8 +125,10 @@ async function check(): Promise<void> {
   mkdirSync(cwd);
   // 当前目录和 PATH 的同名文件都无法代替登记入口，工作区内也没有 Node 或 pnpm。
   const fake = join(cwd, client);
-  if (win) copyFileSync(join(system, "where.exe"), fake);
-  else {
+  if (win) {
+    copyFileSync(join(system, "where.exe"), fake);
+    copyFileSync(join(system, "where.exe"), join(cwd, windowsStore));
+  } else {
     writeFileSync(fake, "#!/bin/sh\necho wrong > seen\nexit 91\n");
     chmodSync(fake, 0o700);
   }
@@ -165,6 +180,7 @@ async function check(): Promise<void> {
     if (!win) await server.pair(configured, cwd, "direct", false);
     await program(b, ["1", root, "YES"]);
     assert.ok(!existsSync(row.path));
+    if (win) assert.ok(!existsSync(join(dirname(row.path), windowsStore)));
     const upgraded = current(second);
     assert.deepEqual(upgraded.entry, configured.entry);
     await program(a, ["1", root, "YES"], 1);
@@ -218,6 +234,7 @@ async function check(): Promise<void> {
     appendFileSync(changed, "\n个人注释");
     await program(b, ["3", root, "YES"]);
     assert.ok(!existsSync(upgraded.path) && !existsSync(join(root, receipt)));
+    if (win) assert.ok(!existsSync(join(dirname(upgraded.path), windowsStore)));
     assert.equal(readFileSync(config, "utf8"), "我的设置");
     assert.ok(readFileSync(changed, "utf8").endsWith("个人注释"));
     assert.ok(!existsSync(join(cwd, "seen")));

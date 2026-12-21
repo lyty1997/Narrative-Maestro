@@ -10,7 +10,7 @@ import { matchWriter } from "../remote/restrictions.ts";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { sea, runtime } from "./sea.ts";
-import { client, digest, files, manifest, notice, setup, versionNumber } from "./package.ts";
+import { client, digest, files, manifest, notice, setup, versionNumber, windowsStore } from "./package.ts";
 import { fileHash, localPath } from "./files.ts";
 
 const win = process.platform === "win32";
@@ -20,8 +20,39 @@ if (process.argv.length !== 4) throw new Error("用法 node scripts/native/build
 const output = localPath(process.argv[2] ?? "");
 const version = versionNumber.parse(process.argv[3]);
 
+// 使用构建机上的 .NET Framework。安装和登录只执行随版本校验的依赖，不在作者电脑编译。
+function buildStore(dir: string) {
+  if (!win) return "";
+  const compiler = join(
+    process.env["SystemRoot"] ?? "C:\\Windows",
+    "Microsoft.NET",
+    "Framework64",
+    "v4.0.30319",
+    "csc.exe"
+  );
+  execFileSync(
+    compiler,
+    [
+      "/nologo",
+      "/noconfig",
+      "/target:exe",
+      "/platform:x64",
+      "/optimize+",
+      "/warnaserror+",
+      "/codepage:65001",
+      "/reference:System.dll",
+      "/out:" + windowsStore,
+      join(import.meta.dirname, "WindowsVault.cs")
+    ],
+    { cwd: dir, stdio: "inherit" }
+  );
+  const sha = fileHash(join(dir, windowsStore));
+  console.log("Windows 本机存储组件 SHA-256", sha);
+  return sha;
+}
 async function pack(dir: string): Promise<void> {
-  await sea(dir, "client", client, { __MAESTRO_VERSION__: JSON.stringify(version) });
+  const store = { __MAESTRO_VAULT_SHA__: JSON.stringify(buildStore(dir)) };
+  await sea(dir, "client", client, { ...store, __MAESTRO_VERSION__: JSON.stringify(version) });
   const licenses = [
     join(dirname(process.execPath), win ? "." : "..", "LICENSE"),
     join(dirname(fileURLToPath(import.meta.resolve("zod/package.json"))), "LICENSE")
@@ -40,7 +71,7 @@ async function pack(dir: string): Promise<void> {
       2
     ) + "\n";
   writeFileSync(join(dir, "manifest.json"), body);
-  await sea(dir, "setup", setup, { __MAESTRO_MANIFEST__: JSON.stringify(digest(body)) });
+  await sea(dir, "setup", setup, { ...store, __MAESTRO_MANIFEST__: JSON.stringify(digest(body)) });
   const archive = ["narrative-maestro", version, process.platform, process.arch].join("-") + ".tar.gz";
   const tar = win ? join(process.env["SystemRoot"] ?? "", "System32", "tar.exe") : "/usr/bin/tar";
   // 让系统创建进程时设置 Unicode 工作目录，避免 Windows tar.exe 将 -C 的中文参数转成问号。

@@ -11,12 +11,14 @@ import {
   CliGrantEndPayloadSchema,
   createUuidV7 as uuid
 } from "@narrative-maestro/shared";
-import type { Registration } from "../native/package.ts";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { windowsStore, type Registration } from "../native/package.ts";
 import type { loopback, Probe } from "./pair.ts";
 import { independentClient } from "./single.ts";
 import { example } from "./writing.ts";
 import { win, runChild } from "./process.ts";
-import { checkWindowsHost, testVaultAvailable } from "./keyring.ts";
+import { testVaultAvailable } from "./keyring.ts";
 
 export async function independentTrials(
   row: Registration,
@@ -30,7 +32,10 @@ export async function independentTrials(
   assert.ok(listed.includes("本机写作机"));
   await runChild({ exe, cwd, args: ["remote", "add"], input: "1\n", status: 2 });
   await runChild({ exe, cwd, args: ["remote", "add", "--jsonl"], input: "{}\n", status: 2 });
-  if (!win) {
+  const store = join(dirname(exe), windowsStore);
+  const original = win ? readFileSync(store) : undefined;
+  try {
+    if (win) appendFileSync(store, "changed");
     const failure = await runChild({
       exe,
       cwd,
@@ -43,10 +48,11 @@ export async function independentTrials(
     });
     assert.ok(failure.trim() === '{"error_code":"system.dependency_unavailable"}');
     console.log("系统安全存储不可用，未发起配对，须显式进入前台");
+  } finally {
+    if (original) writeFileSync(store, original);
   }
   assert.equal(server.count(), calls);
   if (!testVaultAvailable()) return;
-  checkWindowsHost(cwd);
   const c = await independentClient(exe, cwd);
   const { allowed, common } = example();
   let session = "",

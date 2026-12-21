@@ -13,7 +13,8 @@ export const client = process.platform === "win32" ? "narrative-maestro.exe" : "
 export const setup = process.platform === "win32" ? "maestro-setup.exe" : "maestro-setup";
 export const receipt = "narrative-maestro.json";
 export const notice = "NOTICE.txt";
-export const files = [client, notice] as const;
+export const windowsStore = "maestro-vault.exe";
+export const files = process.platform === "win32" ? [client, notice, windowsStore] : [client, notice];
 export const digest = (data: string | Buffer): string => createHash("sha256").update(data).digest("hex");
 const sha = z.string().regex(/^[a-f0-9]{64}$/u);
 export const versionNumber = z.string().regex(/^(?:0|[1-9]\d{0,5})(?:\.(?:0|[1-9]\d{0,5})){2}$/u);
@@ -23,10 +24,19 @@ export const manifest = z
     platform: z.enum(["win32", "linux"]),
     arch: z.literal("x64"),
     protocol: z.literal(2),
-    files: z.strictObject({ [client]: sha, [notice]: sha })
+    files: z.union([
+      z.strictObject({ [client]: sha, [notice]: sha }),
+      z
+        .strictObject({ [client]: sha, [notice]: sha, [windowsStore]: sha })
+        .refine(() => process.platform === "win32")
+    ])
   })
   .refine((row) => row.platform === process.platform && row.arch === process.arch);
 export type Manifest = z.infer<typeof manifest>;
+// 旧版本只有主程序和声明文件。升级、校验和卸载只处理该版登记的固定文件。
+export function releaseFiles(release: Manifest) {
+  return files.filter((name) => name !== windowsStore || Object.hasOwn(release.files, windowsStore));
+}
 export const assistant = CliAssistantSchema;
 export const target = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("local"), port: z.int().min(1).max(65535) }),

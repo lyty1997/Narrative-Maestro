@@ -105,7 +105,7 @@ PowerShell 以 `& 'C:\Users\作者\写作 工具\v1.0.0\narrative-maestro.exe' d
 
 #### 每次只做一件事
 
-从已安装的程序启动分次命令。每次命令结束后都可关闭窗口。Windows 使用[本机凭据管理器](https://learn.microsoft.com/en-us/windows/win32/api/wincred/ns-wincred-credentialw)，Linux 使用当前桌面的 [Secret Service](https://gnome.pages.gitlab.gnome.org/libsecret/) 和系统 Python 的 GI 绑定，需要已经解锁的默认密钥环。系统存储不可用时，请明确选择 `connect` 在同一前台完成。程序不会把凭据改存到文本文件。
+从已安装的程序启动分次命令。每次命令结束后都可关闭窗口。Windows 版本包中的 `maestro-vault.exe` 由主程序自动校验并调用。请保留它与主程序在同一目录。Windows 使用[本机凭据管理器](https://learn.microsoft.com/en-us/windows/win32/api/wincred/ns-wincred-credentialw)，Linux 使用当前桌面的 [Secret Service](https://gnome.pages.gitlab.gnome.org/libsecret/) 和系统 Python 的 GI 绑定，需要已经解锁的默认密钥环。系统存储不可用时，请明确选择 `connect` 在同一前台完成。程序不会把凭据改存到文本文件。
 
 1. 在本人终端运行 `remote list` 离线查看已核对的目标。添加或重新选择写作机用 `remote add`，核对两端身份后重新测试。更换入口或写作机后，原委托不能继续使用。
 2. 用 `auth login` 取得配对码和本次委托编号。只在写作机网页核对本次配对码。运行 `auth status`，按提示输入本次委托编号，核对授权范围和截止时间。若先查书，运行 `project list` 并输入书目委托编号。选书后用新码单独授权，记下**新的**委托编号。
@@ -128,7 +128,7 @@ PowerShell 以 `& 'C:\Users\作者\写作 工具\v1.0.0\narrative-maestro.exe' d
 
 `project list`、`director history`、`director chat`、`director reply`、`submit discussion` 与 `submit review_note` 用同样的委托编号，动作和其余字段见[命令契约](docs/backend/api/m1-api-contract.md#单书交接和委托绑定)。每次写入前分别固定操作号、当前材料依据和原问题。不得把上次使用的书当作默认目标。
 
-**构建和复验。** 在源码目录用锁定依赖和 [Node.js 26.15.1 的官方 x64 发行包](https://nodejs.org/dist/v26.15.1/)构建，保留其 LICENSE。将下方 `node` 替换为该发行包内的实际路径。使用[单可执行程序](https://nodejs.org/api/single-executable-applications.html)封装依赖，安装程序内置清单摘要。构建运行时与仓库日常开发环境分开。
+**构建和复验。** 在源码目录用锁定依赖和 [Node.js 26.15.1 的官方 x64 发行包](https://nodejs.org/dist/v26.15.1/)构建，保留其 LICENSE。将下方 `node` 替换为该发行包内的实际路径。使用[单可执行程序](https://nodejs.org/api/single-executable-applications.html)封装依赖，安装程序内置清单摘要。构建运行时与仓库日常开发环境分开。Windows 构建机还使用 64 位 .NET Framework 的 [C# 编译器](https://learn.microsoft.com/en-us/dotnet/csharp/language-reference/compiler-options/)生成本机存储组件。运行时只需系统自带的 .NET Framework 4.8 或更新版本。
 
 ```text
 pnpm install --frozen-lockfile
