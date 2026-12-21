@@ -14,7 +14,7 @@ import {
   realpathSync,
   type Stats
 } from "node:fs";
-import { dirname, isAbsolute, join, normalize, parse, relative, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize, parse, sep } from "node:path";
 import {
   client,
   decode,
@@ -51,7 +51,7 @@ export function localPath(path: string): string {
   return path;
 }
 
-export function directory(path: string): void {
+export function directory(path: string): string {
   const { root } = parse(localPath(path));
   let here = root;
   for (const piece of path.slice(root.length).split(sep)) {
@@ -59,7 +59,18 @@ export function directory(path: string): void {
     const info = lstatSync(here);
     if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("目录不能经过链接");
   }
-  if (relative(realpathSync.native(path), path) !== "") throw new Error("安装目录被替换");
+  // NTFS 短路径和长路径可指向同一个目录。逐层拒绝链接后核对卷与文件号，登记采用长路径。
+  const before = lstatSync(path, { bigint: true });
+  const canonical = localPath(realpathSync.native(path));
+  const resolved = lstatSync(canonical, { bigint: true });
+  if (
+    !before.isDirectory() ||
+    !resolved.isDirectory() ||
+    before.dev !== resolved.dev ||
+    before.ino !== resolved.ino
+  )
+    throw new Error("安装目录被替换");
+  return canonical;
 }
 
 export function sameFile(a: Stats, b: Stats | undefined): boolean {
@@ -84,10 +95,10 @@ export function checkedBytes(path: string, max = 64 * 1024): Buffer {
 
 export function readRegistration(root: string): Registration | undefined {
   if (!inspect(root)) return;
-  directory(root);
-  const path = join(root, receipt);
+  const location = directory(root);
+  const path = join(location, receipt);
   if (!inspect(path)) return;
-  return decode(checkedBytes(path).toString("utf8"), root);
+  return decode(checkedBytes(path).toString("utf8"), location);
 }
 
 export function fileHash(path: string): string {
@@ -101,10 +112,9 @@ export function verifyFiles(dir: string, release: Manifest): void {
 }
 
 export function installed(executable: string): Registration {
-  const dir = dirname(executable);
-  directory(dir);
+  const dir = directory(dirname(executable));
   const row = readRegistration(dirname(dir));
-  if (row?.path !== executable || fileHash(executable) !== row.package.files[client])
+  if (row?.path !== join(dir, basename(executable)) || fileHash(executable) !== row.package.files[client])
     throw new Error("入口与登记不符");
   return row;
 }

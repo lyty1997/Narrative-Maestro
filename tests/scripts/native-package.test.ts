@@ -34,10 +34,18 @@ import { checkedBytes, directory, localPath, readRegistration } from "../../scri
 import { apply, plan } from "../../scripts/native/install.ts";
 
 const write = vi.hoisted(() => ({ fail: false, changed: false }));
+const names = vi.hoisted(() => ({ short: "", long: "", resolved: "" }));
 vi.mock("node:fs", async (load) => {
   const fs = await load<typeof Files>();
   return {
     ...fs,
+    // 在 Linux 上只模拟 Windows 同一目录的两种拼法。文件号和链接类型来自真实临时目录。
+    lstatSync(...args: Parameters<typeof fs.lstatSync>) {
+      return fs.lstatSync(args[0] === names.short ? names.long : args[0], args[1]);
+    },
+    realpathSync: Object.assign(fs.realpathSync.bind(fs), {
+      native: (path: string) => (path === names.short ? names.resolved : fs.realpathSync.native(path))
+    }),
     writeFileSync(...args: Parameters<typeof fs.writeFileSync>) {
       const [file, data] = args;
       if (write.fail && typeof file === "number" && Buffer.isBuffer(data)) {
@@ -51,8 +59,21 @@ vi.mock("node:fs", async (load) => {
 
 const areas: string[] = [];
 afterEach(() => {
+  names.short = "";
   write.fail = false;
   for (const path of areas.splice(0)) rmSync(path, { recursive: true, force: true });
+});
+
+it("Windows 短路径与长路径指向同一目录时接受，指向另一目录时仍拒绝", () => {
+  const { base, root, source } = area();
+  names.short = join(base, "USERNA~1");
+  names.long = root;
+  names.resolved = root;
+  expect(directory(names.short)).toBe(root);
+  names.resolved = source;
+  expect(() => {
+    directory(names.short);
+  }).toThrow("安装目录被替换");
 });
 
 it.each([false, true])("撤销本次部分写入，同时保留已改写内容 %s", (changed) => {

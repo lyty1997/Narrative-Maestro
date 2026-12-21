@@ -17,7 +17,7 @@ import {
   unlinkSync,
   writeFileSync
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import {
   client,
   digest,
@@ -48,14 +48,14 @@ interface Plan {
 }
 
 export function plan(
-  root: string,
+  selected: string,
   release: Manifest,
   prior: Registration | undefined,
   entry: Entry | undefined
 ): Plan {
-  localPath(root);
-  directory(dirname(root));
-  if (inspect(root)) directory(root);
+  localPath(selected);
+  const parent = directory(dirname(selected));
+  const root = inspect(selected) ? directory(selected) : join(parent, basename(selected));
   if (!entry && !prior) throw new Error("没有可移除的登记");
   if (prior && entry) {
     if (compareVersion(release.version, prior.package.version) < 0) throw new Error("不能回退版本");

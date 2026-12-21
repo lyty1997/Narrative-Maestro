@@ -14,6 +14,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   symlinkSync,
@@ -59,7 +60,7 @@ const program = (dir: string, answers: string[], status = 0) =>
 function current(number: string) {
   const row = readRegistration(root);
   assert.ok(row);
-  assert.equal(row.path, installPath(root, number));
+  assert.equal(row.path, installPath(realpathSync.native(root), number));
   assert.equal(fileHash(row.path), row.package.files[client]);
   return row;
 }
