@@ -13,9 +13,14 @@ import type { Registration } from "./package.ts";
 
 // 私有索引只记录委托号、时限和查回所需的摘要。SQL 操作均在本机短事务中完成，
 // 网络、系统安全存储和用户输入不占锁。进程在提交后退出时保留已发操作号。
-function cacheFile(registration: Registration, create: boolean): string | undefined {
-  const root = directory(dirname(dirname(registration.path)));
-  const dir = join(root, ".maestro-sessions");
+export function protectedFile(
+  base: string,
+  folder: ".maestro-sessions" | ".maestro-reminders",
+  name: "checks" | "owner",
+  create: boolean
+): string | undefined {
+  const root = directory(base);
+  const dir = join(root, folder);
   if (!inspect(dir)) {
     if (!create) return;
     try {
@@ -28,7 +33,7 @@ function cacheFile(registration: Registration, create: boolean): string | undefi
   const info = inspect(dir);
   if (!info || (process.platform !== "win32" && (info.uid !== process.getuid?.() || info.mode & 0o077)))
     throw new Error("委托目录未受保护");
-  const path = join(dir, "checks");
+  const path = join(dir, name);
   if (!inspect(path)) {
     if (!create) return;
     try {
@@ -83,8 +88,12 @@ export function transaction<T>(
   run: (local: Index) => T,
   create = true
 ): T | undefined {
-  const path = cacheFile(registration, create);
+  const path = protectedFile(dirname(dirname(registration.path)), ".maestro-sessions", "checks", create);
   if (!path) return;
+  return inIndex(path, run);
+}
+
+export function inIndex<T>(path: string, run: (local: Index) => T): T {
   const db = new DatabaseSync(path, { defensive: true, allowExtension: false });
   try {
     db.exec("PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=3000; PRAGMA synchronous=EXTRA; BEGIN IMMEDIATE");

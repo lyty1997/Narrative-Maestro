@@ -136,7 +136,19 @@ PowerShell 以 `& 'C:\Users\作者\写作 工具\v1.0.0\narrative-maestro.exe' d
 
 `project list`、`director history`、`director chat`、`director reply`、`submit discussion` 与 `submit review_note` 用同样的委托编号，动作和其余字段见[命令契约](docs/backend/api/m1-api-contract.md#单书交接和委托绑定)。每次写入前分别固定操作号、当前材料依据和原问题。不得把上次使用的书当作默认目标。
 
-**构建和复验。** 在源码目录用锁定依赖和 [Node.js 26.15.1 的官方 x64 发行包](https://nodejs.org/dist/v26.15.1/)构建，保留其 LICENSE。将下方 `node` 替换为该发行包内的实际路径。使用[单可执行程序](https://nodejs.org/api/single-executable-applications.html)封装依赖，安装程序内置清单摘要。构建运行时与仓库日常开发环境分开。Windows 构建机还使用 64 位 .NET Framework 的 [C# 编译器](https://learn.microsoft.com/en-us/dotnet/csharp/language-reference/compiler-options/)生成本机存储组件。运行时只需系统自带的 .NET Framework 4.8 或更新版本。
+#### Windows 上核对到期提醒
+
+在已登记的 Windows 电脑上经专用 SSH 入口使用工具，网页同意后先运行 `auth status`，前台用 `status`。程序确认有有效分享后才安排提醒。每本书和书目分别计时。离截止还剩 5 分钟时，同一份分享在这个截止点只提示一次。助手聊天、读稿、交稿、查状态和提醒都不会延长分享。
+
+1. 选 **查看协作**，等写作机重新核对。确认助手、设备、书名或书目范围和截止时间。选 **暂不继续** 可关闭提示。要提前收回，请在网页结束分享。
+2. 想继续时，选 **继续协作** 并亲自完成 Windows Hello。只有写作机确认后才会显示新截止时间，最迟到原网页登录结束。没有登记 Hello、拒绝或未能核实时，回原网页检查。断网期间不要依赖旧截止时间判断是否续期。
+3. 分次命令关闭终端后仍可提醒，最后一份分享失效后退出。`connect` 的提醒随前台退出。重启后没有登录启动项，下次主动使用协作命令时再核对。`doctor` 和 `remote list` 不会启动提醒。
+
+保留版本目录内随包校验的 `maestro-reminder.exe`。窗口只在提示时出现，默认不显示书名。当前用户目录的 `.maestro-reminders` 存放本机调度和去重记录，不含书稿、配对码或凭据。请勿向助手转交验证信息。
+
+#### 构建和复验
+
+在源码目录用锁定依赖和 [Node.js 26.15.1 的官方 x64 发行包](https://nodejs.org/dist/v26.15.1/)构建，保留其 LICENSE。将下方 `node` 替换为该发行包内的实际路径。使用[单可执行程序](https://nodejs.org/api/single-executable-applications.html)封装依赖，安装程序内置清单摘要。构建运行时与仓库日常开发环境分开。Windows 构建机还使用 64 位 .NET Framework 的 [C# 编译器](https://learn.microsoft.com/en-us/dotnet/csharp/language-reference/compiler-options/)生成本机存储和提醒组件。运行时只需系统自带的 .NET Framework 4.8 或更新版本。
 
 ```text
 pnpm install --frozen-lockfile

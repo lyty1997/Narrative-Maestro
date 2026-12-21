@@ -36,7 +36,11 @@ export async function reservePort(): Promise<number> {
 }
 export async function withGuest(
   lab: Lab,
-  run: (port: number, hostKey: string, wait: (event: "KEYGONE" | "REMOVED") => Promise<void>) => Promise<void>
+  run: (
+    port: number,
+    hostKey: string,
+    wait: (event: "KEYGONE" | "REMOVED" | "REMINDER") => Promise<void>
+  ) => Promise<void>
 ): Promise<void> {
   const port = lab.port ?? (await reservePort());
   const serial = join(lab.cwd, "console.log");
@@ -128,7 +132,7 @@ export async function withGuest(
     const stage =
       output
         .match(
-          /^NM-(?:CHECK [a-z]+|PREPARED|VERIFIED|ENROLLED|RUNTIME|GATE|MIGRATED \d+|ISOLATED|READY|ENDED|REVOKED|REMOVEKEY|KEYGONE|STILLIVE|DISABLED|REMOVED|PRESERVED|ACCOUNT|COMMITTED|LINK-DOWN|REAPED \d+|RECEIVED-ONCE|LOGS|FINISHED)/gmu
+          /^NM-(?:CHECK [a-z]+|PREPARED|VERIFIED|ENROLLED|RUNTIME|GATE|MIGRATED \d+|ISOLATED|READY|REMINDER|ENDED|REVOKED|REMOVEKEY|KEYGONE|STILLIVE|DISABLED|REMOVED|PRESERVED|ACCOUNT|COMMITTED|LINK-DOWN|REAPED \d+|RECEIVED-ONCE|LOGS|FINISHED)/gmu
         )
         ?.at(-1) ?? "启动";
     if (last !== stage) {
@@ -147,9 +151,9 @@ export async function withGuest(
     }
     const hostKey = SshPublicKeySchema.parse(/NM-HOST (ssh-ed25519 [A-Za-z0-9+/]{68})/u.exec(read())?.[1]);
     const client = run(port, hostKey, async (event) => {
-      const end = Date.now() + 240000;
+      const end = Date.now() + (event === "REMINDER" ? 65000 : 240000);
       while (!marked(progress(), event)) {
-        check(!state.closed && Date.now() < end, "未等到移除阶段 " + event);
+        check(!state.closed && Date.now() < end, "未等到写作机确认 " + event);
         await delay(200);
       }
     });
@@ -199,6 +203,7 @@ export async function withGuest(
           ]
         : []),
       ...(lab.prepared && testVaultAvailable() ? ["ENDED"] : []),
+      ...(lab.prepared && testVaultAvailable() && process.platform === "win32" ? ["REMINDER"] : []),
       "RUNTIME",
       "GATE",
       "MIGRATED",

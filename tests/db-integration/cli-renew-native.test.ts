@@ -23,6 +23,7 @@ import {
 } from "../../scripts/native/package.ts";
 import { renewalFrames, type Session } from "../../scripts/native/session.ts";
 import { confirmOriginal, foregroundRenewal } from "../../scripts/native/renewal.ts";
+import { Reminder, type Decision, type Notice } from "../../scripts/native/reminder.ts";
 import { ephemeral } from "../scripts/device-sample.ts";
 
 let f: CliFixture;
@@ -149,6 +150,74 @@ it.each(["project", "catalog"] as const)(
       expect(await foregroundRenewal(session).continueAfterClick(now, controller.signal)).toBe("web");
       expect(calls.filter((c) => c === "renew.challenge")).toHaveLength(3);
       expect(calls.filter((c) => c === "renew.confirm")).toHaveLength(1);
+
+      // 通过提醒的实际按钮状态和原通道进入挑战。仅系统验证使用隔离签名。
+      // 书目组在写入后丢回执，纵使写作机已更新，客户端也不能提示已成功。
+      const views: (Notice | undefined)[] = [];
+      let click: (action: Decision) => void = () => undefined;
+      const stamps = new Set<number>();
+      const reminder = new Reminder(now.expires_at, {
+        channel: (signal) => ({
+          status: () => foregroundRenewal(session).status(),
+          continueAfterClick: (visible) => {
+            return confirmOriginal(
+              (fn) => fn(wire),
+              visible,
+              key,
+              signal,
+              (_key, data) =>
+                Promise.resolve(Buffer.from(g.signer.sign(data.toString("base64url")), "base64url"))
+            );
+          }
+        }),
+        claim(mark) {
+          if (stamps.has(mark)) return false;
+          stamps.add(mark);
+          return true;
+        },
+        display(view, next) {
+          views.push(view);
+          click = next;
+        },
+        deadline: () => undefined,
+        failed() {
+          throw new Error("提醒未完成");
+        }
+      });
+      try {
+        const prior = await g.state();
+        reminder.tick();
+        await reminder.settle();
+        expect(views.at(-1)?.kind).toBe("offer");
+        click("continue");
+        await reminder.settle();
+        expect(calls.filter((c) => c === "renew.challenge")).toHaveLength(3);
+        click("open");
+        await reminder.settle();
+        expect(views.at(-1)).toMatchObject({ kind: "review", current: { scope, grant_id: now.grant_id } });
+        expect(await g.state()).toEqual(prior);
+        const accept = click;
+        accept("continue");
+        accept("continue");
+        await reminder.settle();
+        expect(calls.filter((c) => c === "renew.challenge")).toHaveLength(4);
+        expect(calls.filter((c) => c === "renew.confirm")).toHaveLength(2);
+        const after = await g.state();
+        expect(after.full).toBe(true);
+        expect(Date.parse(after.deadline)).toBeGreaterThan(Date.parse(prior.deadline));
+        if (lose) {
+          expect(views.at(-1)?.kind).toBe("unknown");
+          expect(views.some((view) => view?.kind === "updated")).toBe(false);
+        } else expect(views.at(-1)).toEqual({ kind: "updated", until: Date.parse(after.deadline) });
+        reminder.tick(true);
+        await reminder.settle();
+        expect(views.at(-1)).toBeUndefined();
+        expect(await g.state()).toEqual(after);
+        expect(calls.filter((c) => c === "renew.confirm")).toHaveLength(2);
+      } finally {
+        reminder.end();
+        await reminder.settle();
+      }
     } finally {
       controller.abort();
       secret.fill(0);

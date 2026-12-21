@@ -58,9 +58,15 @@ export function independentRenewal(ref: Delegation, signal: AbortSignal): Renewa
 }
 
 // 前台只借原连接，不尝试用前台证明新开一次连接。
-export function foregroundRenewal(session: Session): Renewal {
+export function foregroundRenewal(
+  session: Session,
+  turn: <T>(send: () => Promise<T>) => Promise<T> = (send) => send()
+): Renewal {
   return renewal(session.registration, session.session_id, "foreground", (send) =>
-    send(renewalFrames(session))
+    turn(() => {
+      session.signal.throwIfAborted();
+      return send(renewalFrames(session));
+    })
   );
 }
 function renewal(row: Registration, id: string, mode: CliBinding["mode"], use: Use): Renewal {

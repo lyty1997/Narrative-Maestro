@@ -37,11 +37,15 @@ import { sshProgram } from "../../scripts/native/ssh.ts";
 import { apply, plan } from "../../scripts/native/install.ts";
 
 const write = vi.hoisted(() => ({ fail: false, changed: false }));
-const names = vi.hoisted(() => ({ short: "", long: "", resolved: "", missing: "" }));
+const names = vi.hoisted(() => ({ short: "", long: "", resolved: "", missing: "", busy: "" }));
 vi.mock("node:fs", async (load) => {
   const fs = await load<typeof Files>();
   return {
     ...fs,
+    unlinkSync(path: Files.PathLike) {
+      if (path === names.busy) throw Object.assign(new Error("正在运行"), { code: "EBUSY" });
+      fs.unlinkSync(path);
+    },
     // 在 Linux 上只模拟 Windows 同一目录的两种拼法。文件号和链接类型来自真实临时目录。
     lstatSync(...args: Parameters<typeof fs.lstatSync>) {
       if (names.missing && args[0] === names.missing) return;
@@ -65,6 +69,7 @@ const areas: string[] = [];
 afterEach(() => {
   names.short = "";
   names.missing = "";
+  names.busy = "";
   write.fail = false;
   for (const path of areas.splice(0)) rmSync(path, { recursive: true, force: true });
 });
@@ -123,6 +128,22 @@ function area() {
   const next = { ...old.package, version: "1.1.0" };
   return { base, root, source, old, next, record };
 }
+
+it("主程序仍占用时不拆掉同版本的依赖，仅移除原登记并提示核对", () => {
+  const { root, source, old, next, record } = area();
+  names.busy = old.path;
+  const noticePath = join(dirname(old.path), notice);
+  const warning = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  try {
+    apply(plan(root, next, old, undefined), source);
+    expect(existsSync(record)).toBe(false);
+    expect(existsSync(old.path)).toBe(true);
+    expect(warning).toHaveBeenCalledWith(expect.stringContaining("正在使用"));
+    expect(existsSync(noticePath)).toBe(true);
+  } finally {
+    warning.mockRestore();
+  }
+});
 
 it("清单严格限定平台、版本数字、架构、协议和固定文件", () => {
   const { next } = area();

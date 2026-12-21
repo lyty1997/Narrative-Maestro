@@ -10,7 +10,17 @@ import { matchWriter } from "../remote/restrictions.ts";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { sea, runtime } from "./sea.ts";
-import { client, digest, files, manifest, notice, setup, versionNumber, windowsStore } from "./package.ts";
+import {
+  client,
+  digest,
+  files,
+  manifest,
+  notice,
+  setup,
+  versionNumber,
+  windowsStore,
+  windowsReminder
+} from "./package.ts";
 import { fileHash, localPath } from "./files.ts";
 
 const win = process.platform === "win32";
@@ -21,7 +31,7 @@ const output = localPath(process.argv[2] ?? "");
 const version = versionNumber.parse(process.argv[3]);
 
 // 使用构建机上的 .NET Framework。安装和登录只执行随版本校验的依赖，不在作者电脑编译。
-function buildStore(dir: string) {
+function buildComponent(dir: string, name: typeof windowsStore | typeof windowsReminder) {
   if (!win) return "";
   const compiler = join(
     process.env["SystemRoot"] ?? "C:\\Windows",
@@ -41,17 +51,27 @@ function buildStore(dir: string) {
       "/warnaserror+",
       "/codepage:65001",
       "/reference:System.dll",
-      "/out:" + windowsStore,
-      join(import.meta.dirname, "WindowsVault.cs")
+      ...(name === windowsReminder
+        ? [
+            "/reference:System.Drawing.dll",
+            "/reference:System.Windows.Forms.dll",
+            "/reference:System.Core.dll"
+          ]
+        : []),
+      "/out:" + name,
+      join(import.meta.dirname, name === windowsStore ? "WindowsVault.cs" : "WindowsReminder.cs")
     ],
     { cwd: dir, stdio: "inherit" }
   );
-  const sha = fileHash(join(dir, windowsStore));
-  console.log("Windows 本机存储组件 SHA-256", sha);
+  const sha = fileHash(join(dir, name));
+  console.log("Windows 本机组件", name, "SHA-256", sha);
   return sha;
 }
 async function pack(dir: string): Promise<void> {
-  const store = { __MAESTRO_VAULT_SHA__: JSON.stringify(buildStore(dir)) };
+  const store = {
+    __MAESTRO_VAULT_SHA__: JSON.stringify(buildComponent(dir, windowsStore)),
+    __MAESTRO_REMINDER_SHA__: JSON.stringify(buildComponent(dir, windowsReminder))
+  };
   await sea(dir, "client", client, { ...store, __MAESTRO_VERSION__: JSON.stringify(version) });
   const licenses = [
     join(dirname(process.execPath), win ? "." : "..", "LICENSE"),

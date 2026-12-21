@@ -12,6 +12,7 @@ import { connectionFiles, sshProgram } from "./ssh.ts";
 import { installed, inspect } from "./files.ts";
 import { independent } from "./independent.ts";
 import { foreground } from "./foreground.ts";
+import { acceptReminder } from "./reminder-launch.ts";
 import { versionNumber, type Registration } from "./package.ts";
 
 declare const __MAESTRO_VERSION__: string;
@@ -39,6 +40,10 @@ async function main(args: string[]): Promise<number> {
     if (jsonl && !connected) console.log(JSON.stringify({ error_code: "cli.grant_invalid" }));
     console.error("入口未配置或安装内容与登记不符，请核对本机安装。");
     return 2;
+  }
+  if (!args.length) {
+    const reminder = await acceptReminder(args);
+    if (reminder !== undefined) return reminder;
   }
   if (!diagnose && !connected) return independent(current, jsonl ? args.slice(0, -1) : args, jsonl);
   const { entry } = current;

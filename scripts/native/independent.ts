@@ -16,6 +16,7 @@ import { begin, logout, runAction, verifyExecutor, single, type Session } from "
 import { checkScope } from "./scope.ts";
 import { EntryChanged, requireCurrent } from "./files.ts";
 import { clearRetired, Delegation, LostSession } from "./delegation.ts";
+import { follow, recover } from "./reminder-launch.ts";
 import { reserve, confirm, refused } from "./journal.ts";
 import { VaultUnavailable } from "./vault.ts";
 import { invocation, InvalidInput, type Invocation } from "./invocation.ts";
@@ -45,11 +46,29 @@ async function login(registration: Registration, signal: AbortSignal) {
   }
 }
 
-async function business(ref: Delegation, session: Session, action: Action): Promise<Result> {
+async function checkedStatus(ref: Delegation, session: Session) {
   const status = await single(session, (channel) => runAction(channel, { op: "status" }));
   if ("error_code" in status) return status;
   if (!("binding" in status || ("state" in status && status.state === "pending"))) throw new LostSession();
   ref.check(status);
+  return status;
+}
+
+export async function business(ref: Delegation, session: Session, action: Action): Promise<Result> {
+  let status = await checkedStatus(ref, session);
+  if ("error_code" in status) return status;
+  if ("binding" in status) {
+    await follow(ref, status.expires_at);
+    // 等待提醒进程接手时，另一终端可能已退出，原截止也可能刚过。
+    // 先查本机，再按需只读复核原委托，不交付等候前的旧状态。
+    session.signal.throwIfAborted();
+    const late = Date.parse(status.expires_at) <= Date.now();
+    if (late || action.op === "status") ref.current(() => undefined);
+    if (late) {
+      status = await checkedStatus(ref, session);
+      if ("error_code" in status) return status;
+    }
+  }
   if (action.op === "status") return status;
   if (!("binding" in status)) {
     console.error("委托仍等待网页确认，请先核对授权。");
@@ -74,10 +93,9 @@ async function business(ref: Delegation, session: Session, action: Action): Prom
   // 回执或正文在途期间可能越过最后确认的截止点。不重读原件、不重发写入。
   // 仅当写作机确认本人已延续同一份委托和范围，才交付已有结果。
   if (Date.parse(status.expires_at) <= Date.now()) {
-    const latest = await single(session, (channel) => runAction(channel, { op: "status" }));
+    const latest = await checkedStatus(ref, session);
     if ("error_code" in latest) return latest;
     if (!("binding" in latest)) throw new LostSession();
-    ref.check(latest);
   }
   return result;
 }
@@ -185,6 +203,7 @@ export async function independent(
     if (!("command" in input) || input.command.op !== "auth.logout") clearRetired(registration);
     if ("op" in input) {
       console.error("仅授权必要内容，助手宿主可能保留记录或将输入发送给模型。");
+      await recover(registration, signal);
       const pair = await login(registration, signal);
       if ("error_code" in pair) return await done(pair, "写作机未接受配对，请核对版本和入口。", 1);
       return await done(

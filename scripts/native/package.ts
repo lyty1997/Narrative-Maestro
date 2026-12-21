@@ -5,7 +5,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { z } from "zod";
 import { CliAssistantSchema, SshTargetSchema } from "@narrative-maestro/shared";
 
@@ -14,7 +14,9 @@ export const setup = process.platform === "win32" ? "maestro-setup.exe" : "maest
 export const receipt = "narrative-maestro.json";
 export const notice = "NOTICE.txt";
 export const windowsStore = "maestro-vault.exe";
-export const files = process.platform === "win32" ? [client, notice, windowsStore] : [client, notice];
+export const windowsReminder = "maestro-reminder.exe";
+export const files =
+  process.platform === "win32" ? [client, notice, windowsStore, windowsReminder] : [client, notice];
 export const digest = (data: string | Buffer): string => createHash("sha256").update(data).digest("hex");
 const sha = z.string().regex(/^[a-f0-9]{64}$/u);
 export const versionNumber = z.string().regex(/^(?:0|[1-9]\d{0,5})(?:\.(?:0|[1-9]\d{0,5})){2}$/u);
@@ -27,15 +29,20 @@ export const manifest = z
     files: z.union([
       z.strictObject({ [client]: sha, [notice]: sha }),
       z
-        .strictObject({ [client]: sha, [notice]: sha, [windowsStore]: sha })
+        .strictObject({
+          [client]: sha,
+          [notice]: sha,
+          [windowsStore]: sha,
+          [windowsReminder]: sha.optional()
+        })
         .refine(() => process.platform === "win32")
     ])
   })
   .refine((row) => row.platform === process.platform && row.arch === process.arch);
 export type Manifest = z.infer<typeof manifest>;
-// 旧版本只有主程序和声明文件。升级、校验和卸载只处理该版登记的固定文件。
+// 兼容没有凭据组件或提醒窗口的旧包。升级、校验和卸载只处理该版登记的固定文件。
 export function releaseFiles(release: Manifest) {
-  return files.filter((name) => name !== windowsStore || Object.hasOwn(release.files, windowsStore));
+  return files.filter((name) => Object.hasOwn(release.files, name));
 }
 export const assistant = CliAssistantSchema;
 export const target = z.discriminatedUnion("kind", [
@@ -57,6 +64,9 @@ const registration = z.strictObject({
   skill_sha256: sha.optional()
 });
 export type Registration = z.infer<typeof registration>;
+// 版本或 Skill 可升级。目录、入口、设备或目标变更时绝不接管历史委托。
+export const ownerOf = (registration: Registration) =>
+  digest(JSON.stringify([dirname(dirname(registration.path)), registration.entry]));
 export const installPath = (root: string, version: string): string =>
   join(root, "v" + versionNumber.parse(version), client);
 

@@ -106,6 +106,9 @@ function removeVersion(row: Registration, names: readonly string[] = releaseFile
       else unlinkSync(path);
     } catch {
       leave();
+      // Windows 上旧进程可能仍在服务其他委托。主程序在清单中排第一，
+      // 被占用时保留同版存储和提醒组件，避免留下仍在运行却无法核对的半套程序。
+      if (name === client) return;
     }
   }
   try {

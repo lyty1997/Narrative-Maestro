@@ -11,6 +11,8 @@ import { terminal } from "../maestro/terminal.ts";
 import { EntryChanged } from "./files.ts";
 import { connectSsh, type SshConnection } from "./ssh.ts";
 import { begin, actions, CommandDeclined } from "./session.ts";
+import { foregroundChecks } from "./reminder-foreground.ts";
+import { recover } from "./reminder-launch.ts";
 import type { Registration } from "./package.ts";
 
 export async function foreground(registration: Registration, jsonl: boolean): Promise<number> {
@@ -24,6 +26,7 @@ export async function foreground(registration: Registration, jsonl: boolean): Pr
     signal: controller.signal
   };
   let ssh: SshConnection | undefined;
+  let reminders: ReturnType<typeof foregroundChecks> | undefined;
   const state = { disconnected: false, writing: false };
   const stop = (): void => {
     controller.abort();
@@ -37,6 +40,7 @@ export async function foreground(registration: Registration, jsonl: boolean): Pr
   const write = async (value: unknown, label: string): Promise<void> =>
     print(jsonl ? JSON.stringify(value) : label);
   try {
+    await recover(registration, controller.signal);
     if (entry.target.kind === "ssh")
       ssh = connectSsh(registration, controller.signal, () => {
         state.disconnected = true;
@@ -59,6 +63,7 @@ export async function foreground(registration: Registration, jsonl: boolean): Pr
         "用 director chat 提问，director reply 回答，submit 交稿，receipt 加操作号核对，exit 退出。"
     );
     const run = actions(session, pair.pending_until);
+    if (process.platform === "win32" && ssh) reminders = foregroundChecks(session);
     const result = await terminal({
       jsonl,
       assistant: entry.assistant,
@@ -66,7 +71,7 @@ export async function foreground(registration: Registration, jsonl: boolean): Pr
       execute: async (command) => {
         state.writing =
           command.op === "submit" || command.op === "director.chat" || command.op === "director.reply";
-        const reply = await run(command);
+        const reply = reminders ? await reminders.run(() => run(command)) : await run(command);
         state.writing = false;
         return reply;
       },
@@ -107,11 +112,13 @@ export async function foreground(registration: Registration, jsonl: boolean): Pr
   } finally {
     clearTimeout(idle);
     clearTimeout(end);
-    credentials.secret.fill(0);
-    await ssh?.close();
+    const finished = ssh?.close();
     stop();
+    const closed = await Promise.allSettled([finished, reminders?.close()]);
+    credentials.secret.fill(0);
     process.off("SIGINT", stop);
     process.off("SIGTERM", stop);
     process.stdout.off("error", stop);
+    if (closed.some((result) => result.status === "rejected")) console.error("前台连接或提醒的退出未核实。");
   }
 }

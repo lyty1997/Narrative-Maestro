@@ -22,6 +22,24 @@ if (
 const temp = mkdtempSync(join(tmpdir(), "nm-builder-"));
 try {
   const exe = await runtimeFor(temp, win);
+  if (win && !remote) {
+    // 与原生包使用同一版 Windows 运行时。只改测试进程中的时间，不碰系统时钟或本人凭据。
+    const root = join(import.meta.dirname, "../..");
+    execFileSync(
+      exe,
+      [
+        join(root, "node_modules/vitest/vitest.mjs"),
+        "run",
+        "tests/scripts/native-reminder",
+        "--reporter=verbose"
+      ],
+      {
+        cwd: root,
+        stdio: "inherit",
+        timeout: 120000
+      }
+    );
+  }
   execFileSync(exe, [join(import.meta.dirname, "run.ts"), ...process.argv.slice(2)], {
     stdio: "inherit",
     timeout: remote || writer ? 2700000 : 720000

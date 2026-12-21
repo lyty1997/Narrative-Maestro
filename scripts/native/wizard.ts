@@ -149,7 +149,7 @@ export async function addComputer(row: Registration, ask: Ask, signal: AbortSign
           return 0;
         }
         issue = hello
-          ? "未完成 Windows Hello 绑定，请检查系统支持和本人验证。需要不带提醒的连接，可重新选择 CREATE。"
+          ? "未完成 Windows Hello 绑定，请检查系统支持和本人验证。选择 CREATE 可不绑定本人验证，到期请回原网页操作。"
           : "未创建连接申请。请核对显示名、目录权限和系统 OpenSSH。";
         signal.throwIfAborted();
         request = newRequest(row, name, hello);

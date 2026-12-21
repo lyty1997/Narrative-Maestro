@@ -4,14 +4,14 @@
  * 文件摘要：按安装、写作机、设备、入口、委托隔离本机凭据，只恢复明确选定的原委托。
  */
 
-import { dirname } from "node:path";
 import { z } from "zod";
 import { CLI_REQUEST_MS, IsoDateSchema, type CliSessionStatus } from "@narrative-maestro/shared";
-import { digest, type Registration } from "./package.ts";
+import { digest, ownerOf, type Registration } from "./package.ts";
 import { requireCurrent } from "./files.ts";
 import { identity } from "./scope.ts";
 import { transaction, type Index } from "./cache.ts";
 import { vault, type Vault } from "./vault.ts";
+import { removeReminder } from "./reminder-index.ts";
 
 export const checksum = z.string().regex(/^[0-9a-f]{64}$/u);
 const saved = z.strictObject({
@@ -24,8 +24,6 @@ const saved = z.strictObject({
   outstanding: z.uuidv7().optional()
 });
 export type Saved = z.infer<typeof saved>;
-const ownerOf = (registration: Registration) =>
-  digest(JSON.stringify([dirname(dirname(registration.path)), registration.entry]));
 const slotOf = (owner: string, session: string) => digest("maestro.v2/" + owner + "/" + session);
 
 export class LostSession extends Error {}
@@ -138,6 +136,7 @@ export class Delegation {
 }
 
 function erase(registration: Registration, id: string, owner: string, storage: Vault): void {
+  if (registration.entry.target?.kind === "ssh") removeReminder(id, owner);
   storage.drop(slotOf(owner, id));
   transaction(
     registration,

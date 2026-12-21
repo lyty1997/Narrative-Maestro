@@ -49,7 +49,7 @@ export async function remote(lab: Lab, distribution: string, writer?: string): P
     const prior = await verifyHost(applicant, key, port);
     const enrolled = await acceptAnswer(applicant, distribution, lab.cwd, request, prior);
     check(enrolled.key !== seat.key && enrolled.deviceId !== seat.deviceId, "两份独立连接身份");
-    await separate(enrolled);
+    await separate(enrolled, () => wait("REMINDER"));
     await session(enrolled, { mode: "revoke" });
     console.log("配对、授权取材、交回、查回与撤权通过");
     await session(seat, {

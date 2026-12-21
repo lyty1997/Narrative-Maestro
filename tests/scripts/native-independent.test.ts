@@ -17,6 +17,9 @@ import { vaultEnvironment, vaultStage, verifiedStore } from "../../scripts/nativ
 import { VaultUnavailable, type Vault } from "../../scripts/native/vault.ts";
 import { EntryChanged } from "../../scripts/native/files.ts";
 import { targets } from "../../scripts/native/targets.ts";
+import { business } from "../../scripts/native/independent.ts";
+import * as launch from "../../scripts/native/reminder-launch.ts";
+import * as transport from "../../scripts/native/session.ts";
 import { knownHost } from "../../scripts/native/ssh.ts";
 import {
   client,
@@ -348,4 +351,48 @@ it("Windows 只运行随版本包固定的存储依赖，文件改写或出现�
   expect(new Set([21, 22, 23, 24, 25, 26, 27].map(vaultStage)).size).toBe(7);
   expect(vaultStage(290)).toBe("系统存储进程失败");
   expect(vaultStage(null)).toBe("系统存储进程中断");
+});
+
+it.each(["退出", "到期", "网页延长"])("独立提醒交接期间发生%s，不交付已失效的状态", async (reason) => {
+  const { row, create } = isolated();
+  const ref = create(),
+    signal = new AbortController().signal;
+  const now = Date.now();
+  const active = {
+    scope: "catalog",
+    expires_at: new Date(now + 2500).toISOString(),
+    binding: {
+      session_id: ref.id,
+      assistant: row.entry.assistant,
+      device_name: "本人电脑",
+      mode: "independent"
+    }
+  } as const;
+  const later = { ...active, expires_at: new Date(now + 3600000).toISOString() };
+  const invalid = { error_code: "cli.grant_invalid" } as const;
+  const read = vi
+    .spyOn(transport, "runAction")
+    .mockResolvedValueOnce(active)
+    .mockResolvedValue(reason === "网页延长" ? later : invalid);
+  const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  const handoff = vi.spyOn(launch, "follow").mockImplementation(() => {
+    if (reason === "退出") ref.forget();
+    else clock.mockReturnValue(now + 2500);
+    return Promise.resolve();
+  });
+  try {
+    const result = business(
+      ref,
+      { registration: row, session_id: ref.id, secret: Buffer.alloc(32, 42), signal },
+      { op: "status" }
+    );
+    if (reason === "退出") await expect(result).rejects.toBeInstanceOf(LostSession);
+    else await expect(result).resolves.toEqual(reason === "网页延长" ? later : invalid);
+    expect(read).toHaveBeenCalledTimes(reason === "退出" ? 1 : 2);
+    expect(handoff).toHaveBeenCalledTimes(1);
+  } finally {
+    handoff.mockRestore();
+    read.mockRestore();
+    clock.mockRestore();
+  }
 });
