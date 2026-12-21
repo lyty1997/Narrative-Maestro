@@ -144,3 +144,4 @@ GitHub：https://github.com/lyty1997
 | CI-03 | Node 22、ESLint、heap out of memory、退出 134 | 根目录用 `pnpm lint` 顺序检查应用与包、其余文件，避免在同一个进程中累积所有类型信息。调整分组时，用 ESLint 的 JSON 结果逐路径比对并集与整仓检查，确认无遗漏、无重复。当前版本的命令行排除目录用相对路径模式，如 `apps/**`，用 `--print-config` 核实匹配。 |
 | GH-02 | 本机 `gh 2.45.0`、`gh pr edit --base`、GraphQL projectCards | 优先升级 CLI；旧版复现该错误且暂不能升级时，用 REST `gh api ... -X PATCH` 修改并回读确认。                                        |
 | CI-04 | `idempotency-contract.test.ts`、API §10.7、CLI 操作清单不一致 | API §10.7 的行内操作名会与已登记的 `OperationType` 精确比对。新增操作待确认时先在事务 §8 的提案段记录，接口引用提案。登记后再同步已交付清单。除文档链接检查外运行 `pnpm exec vitest run tests/shared/idempotency-contract.test.ts`。 |
+| CI-05 | `remote-check`、`NM-REMINDER`、来宾确认超时 | 写作机有响应而宿主未见确认时，逐项核对 `guest.ts` 发出的标记、`guest.sh` 整行筛选和 `machine.ts` 的等待条件。用原标记及带附加内容的反例验证，只转发固定状态，不打印来宾原始日志。 |
