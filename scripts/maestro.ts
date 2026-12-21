@@ -6,7 +6,14 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
-import type { CliAccess, CliProject, CliContext, CliOriginal, CliReceipt } from "@narrative-maestro/shared";
+import {
+  cliExecutorLabel,
+  type CliAccess,
+  type CliProject,
+  type CliContext,
+  type CliOriginal,
+  type CliReceipt
+} from "@narrative-maestro/shared";
 
 import { lines } from "./maestro/input.ts";
 import {
@@ -98,10 +105,15 @@ function bookLine(item: CliProject): string {
 const titles = { draft: "候选稿", discussion: "讨论建议", review_note: "审阅意见" };
 function explain(result: Result, action?: Command["op"]): string {
   if ("messages" in result) {
-    const output = result.messages.map(
-      (m) =>
-        `${m.role === "user" ? "你" : m.source === "external_cli" ? "外部助手 · Director" : "站内 Director"}\n${safe(m.content)}`
-    );
+    const output = result.messages.map((m) => {
+      const label =
+        m.role === "user"
+          ? "你"
+          : m.source === "external_cli"
+            ? cliExecutorLabel(m.executor)
+            : "站内 Director";
+      return `${label}\n${safe(m.content)}`;
+    });
     if (!output.length) output.push("这次尚未共享已完成的问答。");
     if (result.pending_turn) output.push("等外部助手回答\n" + safe(result.pending_turn.content));
     if (result.next_cursor) output.push("用 director history earlier 查看较早的问答。");
@@ -110,7 +122,7 @@ function explain(result: Result, action?: Command["op"]): string {
   if ("operation" in result) {
     if (result.operation === "cli.director.chat")
       return `已登记提问「${safe(result.content)}」。${action === "receipt" ? "请输入 status 核对当前进度。" : "等外部助手回答。"}操作号 ${result.operation_id}。`;
-    return `已核对，这一问一答已保存到 Director 对话。操作号 ${result.operation_id}。`;
+    return `${cliExecutorLabel(result.executor)} 的回答已保存到 Director 对话。操作号 ${result.operation_id}。`;
   }
   if ("items" in result)
     return result.items.length ? result.items.map(bookLine).join("\n") : "获准的书目中没有找到匹配的作品。";

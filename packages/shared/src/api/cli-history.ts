@@ -5,6 +5,7 @@
  */
 
 import { z } from "zod";
+import { CliExecutorSchema } from "../cli.ts";
 import { UuidSchema } from "./common.ts";
 import { CliDirectorChatSchema, CliGrantSchema } from "./cli.ts";
 import { DirectorUserMessageResourceSchema, DirectorAssistantMessageResourceSchema } from "./director.ts";
@@ -14,7 +15,7 @@ const Sequence = z.int().positive().max(2147483647);
 const Revision = z.int().min(0).max(2147483647);
 const origin = {
   source: z.enum(["platform", "external_cli"]),
-  executor: z.enum(["codex", "codex_subagent"]).nullable()
+  executor: CliExecutorSchema.nullable()
 };
 function correctSource(m: { source: string; executor: string | null }) {
   return (m.source === "platform") === (m.executor === null);

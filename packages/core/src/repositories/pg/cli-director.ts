@@ -5,7 +5,7 @@
  */
 
 import { desc, inArray, and, eq, isNull, or, sql } from "drizzle-orm";
-import { createUuidV7 } from "@narrative-maestro/shared";
+import { CliExecutorSchema, createUuidV7 } from "@narrative-maestro/shared";
 import { cliDirectorTurns as turns, cliGrants } from "../../db/schema.ts";
 import type { DbTransaction } from "../../db/transaction.ts";
 import { DomainError } from "../../errors.ts";
@@ -50,19 +50,15 @@ function chatReceipt(row: Row): CliQuestionRecord {
   };
 }
 function replyReceipt(row: Row): CliAnswerRecord {
-  if (
-    !row.replyOperationId ||
-    !row.assistantMessageId ||
-    !row.answeredAt ||
-    (row.executor !== "codex" && row.executor !== "codex_subagent")
-  )
+  const executor = CliExecutorSchema.safeParse(row.executor);
+  if (!row.replyOperationId || !row.assistantMessageId || !row.answeredAt || !executor.success)
     throw new Error("主会话交回记录不完整");
   return {
     ...base(row),
     operation: "cli.director.reply",
     operationId: row.replyOperationId,
     assistantMessageId: row.assistantMessageId,
-    executor: row.executor,
+    executor: executor.data,
     createdAt: row.answeredAt
   };
 }

@@ -7,6 +7,7 @@
 import { z } from "zod";
 import {
   CliAllowSchema,
+  CliExecutorSchema,
   CliGrantStateSchema,
   CliKindSchema,
   CliMaterialSchema,
@@ -177,10 +178,9 @@ export const CliDirectorChatSchema = BaseTurn.extend({
   client_message_id: UuidSchema.toLowerCase(),
   content: DirectorMessageCreateRequestSchema.shape.content
 });
-const Executor = z.enum(["codex", "codex_subagent"]);
 export const CliDirectorReplySchema = BaseTurn.extend({
   content: PostgresTextSchema.refine((text) => text.trim().length > 0),
-  executor: Executor
+  executor: CliExecutorSchema
 });
 const TurnReceipt = z.strictObject({
   operation_id: CliOperationIdSchema,
@@ -198,7 +198,7 @@ export const CliChatReceiptSchema = TurnReceipt.extend({
 });
 export const CliReplyReceiptSchema = TurnReceipt.extend({
   operation: z.literal("cli.director.reply"),
-  executor: Executor,
+  executor: CliExecutorSchema,
   user_message_id: UuidSchema,
   assistant_message_id: UuidSchema,
   user_sequence: Revision.positive(),

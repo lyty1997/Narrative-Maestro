@@ -8,6 +8,26 @@ import { z } from "zod";
 import { UuidSchema } from "./api/common.ts";
 
 export const CliPairCodeSchema = z.string().regex(/^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/u);
+// 只表示该条记录的声明来源，不授予助手任何权限。未知值不能回退成通用助手。
+export const CliExecutorSchema = z.enum([
+  "codex",
+  "codex_subagent",
+  "antigravity",
+  "claude_code",
+  "external_agent"
+]);
+export type CliExecutor = z.infer<typeof CliExecutorSchema>;
+const executorLabels: Readonly<Record<CliExecutor, string>> = {
+  codex: "外部助手 · Codex",
+  codex_subagent: "外部助手 · Codex 子代理",
+  antigravity: "外部助手 · Antigravity",
+  claude_code: "外部助手 · Claude Code",
+  external_agent: "外部助手"
+};
+/** 仅供外部记录展示。旧记录没有声明时保留通用名称。 */
+export function cliExecutorLabel(executor?: CliExecutor | null): string {
+  return executor == null ? "外部助手" : executorLabels[executor];
+}
 export const CliKindSchema = z.enum(["discussion", "draft", "review_note"]);
 export type CliKind = z.infer<typeof CliKindSchema>;
 export const CliAllowSchema = z

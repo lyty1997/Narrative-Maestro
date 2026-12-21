@@ -6,7 +6,13 @@
 
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { z } from "zod";
-import { createUuidV7 as uuid, CliGrantSchema } from "@narrative-maestro/shared";
+import {
+  createUuidV7 as uuid,
+  CliGrantSchema,
+  CliReplyReceiptSchema,
+  CliHistorySchema,
+  SourcedDirectorHistorySchema
+} from "@narrative-maestro/shared";
 import { roles } from "./test-roles.ts";
 import { withTerminal } from "../../scripts/e2e/cli-terminal.ts";
 import { openCliFixture, pairing, type CliFixture, type CliAuthor } from "./cli-fixture.ts";
@@ -129,7 +135,14 @@ it("前台与网页登录在同一主会话接两轮，丢响应只查原键，�
       expect(await statuses()).toMatchObject({ conversation_revision: i, pending_turn_id: turn_id });
       await verify(a, i);
       const text = i ? "灯芯遇水才会灭。" : "灯熄时。";
-      const command = { op: "director.reply", operation_id: uuid(), turn_id, ...reply(basis_id, i, text) };
+      const executor = i ? "antigravity" : "codex";
+      const command = {
+        op: "director.reply",
+        operation_id: uuid(),
+        turn_id,
+        ...reply(basis_id, i, text),
+        executor
+      };
       const result = i ? await send(command) : await check(command);
       expect(result).toMatchObject({
         operation: "cli.director.reply",
@@ -137,7 +150,7 @@ it("前台与网页登录在同一主会话接两轮，丢响应只查原键，�
         turn_id,
         basis_id,
         source: "external_cli",
-        executor: "codex",
+        executor,
         conversation_revision: i + 2,
         user_sequence: i + 1,
         assistant_sequence: i + 2,
@@ -174,6 +187,99 @@ it("前台与网页登录在同一主会话接两轮，丢响应只查原键，�
     await send({ op: "submit", operation_id: uuid(), basis_id, kind: "discussion", text: "保留为建议" });
     await verify(a, 4);
   });
+}, 30000);
+
+it("#522 五种执行方逐轮保真，混合历史完整分页，换署名和撤权都不能改写原件", async () => {
+  const a = await author();
+  const p = pairing();
+  const g = await grant(a, p.code);
+  const executors = ["codex", "antigravity", "codex_subagent", "claude_code", "external_agent"];
+  const messageIds: string[] = [];
+  const keys: string[] = [];
+  for (const [i, executor] of executors.entries()) {
+    const id = readTurn(await question(p.secret, ask(g.basis_id, i * 2)));
+    const input = { ...reply(g.basis_id, i * 2), executor };
+    const key = uuid();
+    keys.push(key);
+    if (i === 0) {
+      for (const invalid of [undefined, null, "unknown", "Codex"]) {
+        expect(await answer(p.secret, id, { ...input, executor: invalid }, key)).toMatchObject({
+          status: 400,
+          body: { error_code: "request.validation_failed" }
+        });
+      }
+      await verify(a, 0);
+    }
+    const accepted = await answer(p.secret, id, input, key);
+    expect(accepted.status, executor).toBe(201);
+    const receipt = z.object({ data: CliReplyReceiptSchema }).parse(accepted.body).data;
+    expect(receipt).toMatchObject({ executor, operation_id: key, turn_id: id, source: "external_cli" });
+    messageIds.push(receipt.user_message_id, receipt.assistant_message_id);
+    expect(await answer(p.secret, id, input, key)).toMatchObject({ status: 201, body: { data: receipt } });
+    expect(await f.cli(p.secret, "receipts/" + key)).toMatchObject({ status: 200, body: { data: receipt } });
+    expect(
+      await answer(p.secret, id, { ...input, executor: i === 0 ? "codex_subagent" : "codex" }, key)
+    ).toMatchObject({
+      status: 409,
+      body: { error_code: "request.idempotency_conflict" }
+    });
+  }
+  const rows =
+    await f.admin`SELECT executor FROM cli_director_turns WHERE grant_id=${g.grant_id} ORDER BY expected_revision`;
+  expect(rows).toEqual(executors.map((executor) => ({ executor })));
+  const revoke = await f.web(a, a.grants + "/" + g.grant_id + "/revoke", {}, "cli.grant.revoke:" + uuid());
+  expect(revoke.status).toBe(200);
+  for (const key of keys)
+    expect(await f.cli(p.secret, "receipts/" + key)).toMatchObject({
+      status: 401,
+      body: { error_code: "cli.grant_invalid" }
+    });
+  const web = await f.web(a, "/api/v1/projects/" + a.project + "/director/messages?include_source=true");
+  const page = z.object({ data: SourcedDirectorHistorySchema }).parse(web.body).data;
+  const expected = executors.flatMap((x) => [x, x]);
+  expect(page.messages.map((m) => m.executor)).toEqual(expected.toReversed());
+  expect(page.messages.map((m) => m.id)).toEqual(messageIds.toReversed());
+  // 每个值单独合法也不能让同一问答出现两种署名。
+  const mismatched = page.messages.map((m, i) => (i === 0 ? { ...m, executor: "codex" } : m));
+  expect(SourcedDirectorHistorySchema.safeParse({ ...page, messages: mismatched }).success).toBe(false);
+  // 新进程仅能看重新勾选的问答。CLI 的页内顺序与网页相反，均须保留成对署名。
+  await withTerminal(
+    f.origin,
+    async ({ send, code }) => {
+      expect(
+        (
+          await f.web(
+            a,
+            a.grants,
+            {
+              pair_code: code,
+              question: "核对问答",
+              materials: [],
+              allow: [],
+              history_message_ids: messageIds
+            },
+            "cli.grant.create:" + uuid()
+          )
+        ).status
+      ).toBe(201);
+      const read = async (limit: number, cursor?: string) =>
+        CliHistorySchema.safeExtend({
+          next_cursor: z.string().nullable()
+        }).parse(await send({ op: "director.history", limit, cursor }));
+      const head = await read(3);
+      expect(head.messages.map((m) => m.executor)).toEqual(expected.slice(4));
+      const tail = await read(3, z.string().parse(head.next_cursor));
+      expect(tail.messages.map((m) => m.executor)).toEqual(expected.slice(0, 4));
+      expect(tail.next_cursor).toBeNull();
+      const { next_cursor, ...all } = await read(5);
+      expect(next_cursor).toBeNull();
+      expect(all.messages.map((m) => m.id)).toEqual(messageIds);
+      const changed = all.messages.map((m, i) => (i === 0 ? { ...m, executor: "antigravity" } : m));
+      expect(CliHistorySchema.safeParse({ ...all, messages: changed }).success).toBe(false);
+    },
+    "isolated"
+  );
+  await verify(a, 10);
 }, 30000);
 
 it("同版双问和双答只提交一对，旧轮失效，另一授权只能重提", async () => {

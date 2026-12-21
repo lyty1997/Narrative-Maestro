@@ -4,7 +4,7 @@
  * 文件摘要：分离无租户的配对身份核验与限定作者、作品的授权记录。
  */
 
-import type { CliGrantState, CliKind, CliMaterial } from "@narrative-maestro/shared";
+import type { CliExecutor, CliGrantState, CliKind, CliMaterial } from "@narrative-maestro/shared";
 import type { ConversationMessageRecord } from "../domain/records.ts";
 import type { TenantContext, PageQuery, Page } from "../context.ts";
 
@@ -112,7 +112,7 @@ export interface CliReplyInput {
   readonly expectedRevision: number;
   readonly turnId: string;
   readonly content: string;
-  readonly executor: "codex" | "codex_subagent";
+  readonly executor: CliExecutor;
 }
 interface TurnBase {
   readonly id: string;

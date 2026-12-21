@@ -7,7 +7,12 @@
 import assert from "node:assert/strict";
 import { isDeepStrictEqual } from "node:util";
 import { sha256Hex } from "@narrative-maestro/core";
-import type { CliStatus, CliHistory, CliContext } from "@narrative-maestro/shared";
+import {
+  cliExecutorLabel,
+  type CliStatus,
+  type CliHistory,
+  type CliContext
+} from "@narrative-maestro/shared";
 
 export type SharedMessage = CliHistory["messages"][number];
 export interface Approved {
@@ -77,11 +82,7 @@ export function composeHandoff(
       m.role === "user"
         ? "获准提问 · " + m.content
         : "获准回答 · " +
-          (m.source === "platform"
-            ? "站内 Director"
-            : m.executor === "codex"
-              ? "外部主助手"
-              : "专职 Director 子代理") +
+          (m.source === "platform" ? "站内 Director" : cliExecutorLabel(m.executor)) +
           " · " +
           m.content
     ),

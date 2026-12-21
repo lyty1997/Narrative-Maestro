@@ -535,4 +535,62 @@ if output="$(psql_db "$TEST_DB" < "$external_down" 2>&1)"; then
 fi
 grep -Fq 'cannot remove external adoptions' <<< "$output"
 expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT count(*) FROM draft_adoptions a JOIN cli_contributions c ON c.id=a.cli_contribution_id JOIN material_points p ON p.id=a.before_version_id")" "1" "保护外部建议和原稿"
-echo "✓ 旧库升级、回退保护及 0020–0038 升级通过"
+echo "▶ #522 两类旧署名往返保真，新署名拒绝有损回退"
+psql_db "$TEST_DB" <<'SQL'
+DO $fixture$
+DECLARE
+  g cli_grants%ROWTYPE; c uuid; u uuid; r uuid; task uuid; n integer:=4;
+  original text;
+BEGIN
+  SELECT * INTO STRICT g FROM cli_grants WHERE pair_code=repeat('A',43);
+  SELECT id INTO STRICT c FROM conversations WHERE project_id=g.project_id;
+  UPDATE cli_grants SET director_chat=true WHERE id=g.id;
+  FOREACH original IN ARRAY ARRAY['codex','codex_subagent'] LOOP
+    u:=gen_random_uuid(); r:=gen_random_uuid(); task:=gen_random_uuid();
+    INSERT INTO conversation_messages(id,tenant_id,project_id,conversation_id,sequence,role,content,task_id,reply_to_message_id)
+      VALUES(u,g.tenant_id,g.project_id,c,n+1,'user','问题',task,NULL),
+            (r,g.tenant_id,g.project_id,c,n+2,'director','回答',task,u);
+    INSERT INTO cli_director_turns(id,tenant_id,user_id,project_id,grant_id,basis_id,conversation_id,
+      expected_revision,client_message_id,question,operation_id)
+      VALUES(task,g.tenant_id,g.user_id,g.project_id,g.id,g.basis_id,c,n,u,'问题',
+             ('018f0000-0000-7000-8000-000000000a'||n::text||'0')::uuid);
+    UPDATE cli_director_turns SET reply_operation_id=('018f0000-0000-7000-8000-000000000a'||n::text||'1')::uuid,
+      executor=original,user_message_id=u,assistant_message_id=r,answered_at=clock_timestamp() WHERE id=task;
+    n:=n+2;
+  END LOOP;
+END
+$fixture$;
+SQL
+link_migrations 39 39
+director_down=packages/core/migrations/0039_cli_director_executors.down.sql
+old_replies="SELECT sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY expected_revision)::text,'UTF8')) FROM cli_director_turns t"
+prior_replies="$(psql_db "$TEST_DB" -tAX <<< "$old_replies")"
+for pass in 1 2; do
+  (cd "$TEST_ROOT" && bash scripts/db-migrate.sh)
+  expect_equal "$(psql_db "$TEST_DB" -tAX <<< "$old_replies")" "$prior_replies" "0039 旧回答原样保留"
+  if [[ "$pass" == 1 ]]; then
+    { cat "$director_down"
+      printf "DELETE FROM nm_meta.schema_migrations WHERE version='0039_cli_director_executors';\n"
+    } | psql_db "$TEST_DB"
+    psql_db "$TEST_DB" < "$director_down"
+    expect_equal "$(psql_db "$TEST_DB" -tAX <<< "$old_replies")" "$prior_replies" "0039 两种旧署名均可回退"
+  fi
+done
+if output="$(psql_db "$TEST_DB" <<< "UPDATE cli_director_turns SET executor='unknown'" 2>&1)"; then
+  echo "✗ 0039 接受未知执行方" >&2
+  exit 1
+fi
+grep -Fq 'cli_director_executor_v2' <<< "$output"
+if output="$(psql_db "$TEST_DB" <<< "UPDATE cli_director_turns SET executor=NULL" 2>&1)"; then
+  echo "✗ 0039 允许已交回的回答缺少署名" >&2
+  exit 1
+fi
+grep -Fq 'cli_director_turns_check' <<< "$output"
+psql_db "$TEST_DB" <<< "UPDATE cli_director_turns SET executor='antigravity' WHERE expected_revision=6"
+if output="$(psql_db "$TEST_DB" < "$director_down" 2>&1)"; then
+  echo "✗ 0039 回退丢失新署名" >&2
+  exit 1
+fi
+grep -Fq 'cannot remove persisted Director executors' <<< "$output"
+expect_equal "$(psql_db "$TEST_DB" -tAX <<< "SELECT string_agg(executor,',' ORDER BY expected_revision) FROM cli_director_turns")" "codex,antigravity" "0039 拒绝回退后保留全部署名"
+echo "✓ 旧库升级、回退保护及 0020–0039 升级通过"

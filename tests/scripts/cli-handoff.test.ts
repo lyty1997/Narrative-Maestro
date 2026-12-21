@@ -88,11 +88,22 @@ it("交接只含出处、选中的原件和问答、本轮问题，不带账号�
       "作品出处 · 《授权样书》 · 原章 · 工作稿第7版",
       "船票上的暗号",
       "获准提问 · 前一问",
-      "获准回答 · 外部主助手 · 前一答",
+      "获准回答 · 外部助手 · Codex · 前一答",
       "本轮问题 · 这次怎么回答？"
     ].join("\n")
   );
   expect(digest).toBe(sha256Hex(packet));
+});
+
+it.each([
+  ["antigravity", "外部助手 · Antigravity"],
+  ["claude_code", "外部助手 · Claude Code"],
+  ["codex_subagent", "外部助手 · Codex 子代理"],
+  ["external_agent", "外部助手"]
+] as const)("#522 交接保留原轮声明 %s，不能把其他客户端误标为子代理", (executor, name) => {
+  const f = fixture();
+  for (const m of [...f.auth.shared, ...f.history.messages]) m.executor = executor;
+  expect(f.make().packet).toContain("获准回答 · " + name + " · 前一答");
 });
 
 it("授权范围变化、错稿、隐藏问答、多余材料以及问题换轮时均停止交接", () => {

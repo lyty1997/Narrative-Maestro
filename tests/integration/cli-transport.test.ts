@@ -156,7 +156,9 @@ describe("#410 本机协作", () => {
         const offset = older ? 0 : 2;
         for (let i = offset; i < (older ? offset + 2 : 42); i += 2) {
           const shared =
-            i === 0 ? { source: "platform", executor: null } : { source: "external_cli", executor: "codex" };
+            i === 0
+              ? { source: "platform", executor: null }
+              : { source: "external_cli", executor: i === 4 ? "antigravity" : "codex" };
           const id = createUuidV7();
           messages.push({
             ...shared,
@@ -207,7 +209,8 @@ describe("#410 本机协作", () => {
     expect(r.code).toBe(0);
     expect(r.err).toBe("");
     expect(requests).toEqual(["", "?cursor=next"]);
-    expect(r.out.match(/外部助手 · Director/gu)).toHaveLength(20);
+    expect(r.out.match(/外部助手 · Codex/gu)).toHaveLength(19);
+    expect(r.out.match(/外部助手 · Antigravity/gu)).toHaveLength(1);
     expect(r.out.match(/站内 Director/gu)).toHaveLength(1);
     expect(r.out).toContain("开门\\u001b[2J？");
     expect(r.out).toContain("门闩在哪里？");
